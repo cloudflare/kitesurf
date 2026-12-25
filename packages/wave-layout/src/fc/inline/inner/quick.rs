@@ -865,7 +865,8 @@ const MAX_PARA_BYTES: usize = 4 << 20;
 const MAX_LINE_ENTRIES: usize = 8192;
 
 /// Items of one paragraph in a fixed chunk, so the store never doubles and copies nothing.
-const PARA_CHUNK: usize = 1024;
+/// 32 items of 7 bytes stay in the small-allocation fast path instead of the large-bin tree.
+const PARA_CHUNK: usize = 32;
 
 /// One item of a cached paragraph, with its shared variant by index.
 #[repr(C, packed)]
@@ -1923,6 +1924,20 @@ pub(super) fn resolve_pick(
     let Some(qs) = quick.style_list.get_mut(qs_index as usize) else {
         return (-1, 0.0);
     };
+    let code = ch as u32;
+    let cached = if code < 128 {
+        qs.pick(code as usize)
+    } else {
+        qs.wide_picks
+            .iter()
+            .find(|entry| entry.0 == code)
+            .map(|entry| entry.1)
+    };
+    if let Some(pick) = cached {
+        if pick.font != -2 {
+            return (pick.font, pick.weight);
+        }
+    }
     resolve_pick_qs(qs, text, boxes, style_id, ch)
 }
 
@@ -2965,38 +2980,74 @@ fn load_v128(chunk: &[u8; 16]) -> core::arch::wasm32::v128 {
     core::arch::wasm32::u64x2(lo, hi)
 }
 
+/// Word byte classes by low nibble: a byte is a word byte when its nibble entries share a bit.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+const WORD_LO: [u8; 16] = [
+    168, 248, 252, 248, 248, 248, 248, 252, 248, 248, 240, 80, 80, 80, 80, 112,
+];
+
+/// Word byte classes by high nibble, one bit per nibble below eight; the rest match nothing.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+const WORD_HI: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0];
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+const _: () = {
+    let mut at = 0usize;
+    while at < 256 {
+        let byte = at as u8;
+        let hit = (WORD_LO[(byte & 0x0f) as usize] & WORD_HI[(byte >> 4) as usize]) != 0;
+        assert!(hit == (WORD_CLASS[at] == 1));
+        at += 1;
+    }
+};
+
+/// A 16-byte splat that stays in a register instead of being remade at each use.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+fn splat_byte(byte: u8) -> core::arch::wasm32::v128 {
+    core::arch::wasm32::u8x16_splat(std::hint::black_box(byte))
+}
+
+/// A 16-byte table held in a register across a scan loop.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+fn table_v128(table: &[u8; 16]) -> core::arch::wasm32::v128 {
+    let lo = u64::from_le_bytes([
+        table[0], table[1], table[2], table[3], table[4], table[5], table[6], table[7],
+    ]);
+    let hi = u64::from_le_bytes([
+        table[8], table[9], table[10], table[11], table[12], table[13], table[14], table[15],
+    ]);
+    core::arch::wasm32::u64x2(std::hint::black_box(lo), std::hint::black_box(hi))
+}
+
 /// The length of the leading run of word bytes of `bytes`.
 #[inline]
 fn word_run(bytes: &[u8]) -> usize {
     let mut at = 0usize;
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
-        use core::arch::wasm32::{
-            u8x16_bitmask, u8x16_eq, u8x16_ge, u8x16_le, u8x16_splat, v128_and, v128_or,
-        };
-        let case = u8x16_splat(0x20);
-        let (alpha_lo, alpha_hi) = (u8x16_splat(b'a'), u8x16_splat(b'z'));
-        let (digit_lo, digit_hi) = (u8x16_splat(b'0'), u8x16_splat(b'9'));
-        let under = u8x16_splat(b'_');
-        let quote = u8x16_splat(b'\'');
-        let dquote = u8x16_splat(b'"');
-        while at + 16 <= bytes.len() {
-            let Ok(chunk) = <&[u8; 16]>::try_from(&bytes[at..at + 16]) else {
-                break;
+        if bytes.len() >= 16 {
+            use core::arch::wasm32::{
+                u8x16_bitmask, u8x16_ne, u8x16_shr, u8x16_splat, u8x16_swizzle, v128_and,
             };
-            let value = load_v128(chunk);
-            // Folding the case bit keeps bytes above 0x7f out of the alpha range.
-            let lower = v128_or(value, case);
-            let alpha = v128_and(u8x16_ge(lower, alpha_lo), u8x16_le(lower, alpha_hi));
-            let digit = v128_and(u8x16_ge(value, digit_lo), u8x16_le(value, digit_hi));
-            let marks = v128_or(
-                v128_or(u8x16_eq(value, under), u8x16_eq(value, quote)),
-                u8x16_eq(value, dquote),
-            );
-            let run = (!u8x16_bitmask(v128_or(v128_or(alpha, digit), marks))).trailing_zeros();
-            at += run as usize;
-            if run < 16 {
-                return at;
+            let lo_table = table_v128(&WORD_LO);
+            let hi_table = table_v128(&WORD_HI);
+            let low_mask = splat_byte(0x0f);
+            let zero = u8x16_splat(0);
+            while at + 16 <= bytes.len() {
+                let Ok(chunk) = <&[u8; 16]>::try_from(&bytes[at..at + 16]) else {
+                    break;
+                };
+                let value = load_v128(chunk);
+                let lo = u8x16_swizzle(lo_table, v128_and(value, low_mask));
+                let hi = u8x16_swizzle(hi_table, u8x16_shr(value, 4));
+                let word = u8x16_ne(v128_and(lo, hi), zero);
+                let run = u8x16_bitmask(word).trailing_zeros();
+                at += run as usize;
+                if run < 16 {
+                    return at;
+                }
             }
         }
     }
@@ -3012,17 +3063,19 @@ fn find_byte(bytes: &[u8], needle: u8) -> usize {
     let mut at = 0usize;
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
-        use core::arch::wasm32::{u8x16_bitmask, u8x16_eq, u8x16_splat};
-        let target = u8x16_splat(needle);
-        while at + 16 <= bytes.len() {
-            let Ok(chunk) = <&[u8; 16]>::try_from(&bytes[at..at + 16]) else {
-                break;
-            };
-            let bits = u8x16_bitmask(u8x16_eq(load_v128(chunk), target));
-            if bits != 0 {
-                return at + bits.trailing_zeros() as usize;
+        if bytes.len() >= 16 {
+            use core::arch::wasm32::{u8x16_bitmask, u8x16_eq};
+            let target = splat_byte(needle);
+            while at + 16 <= bytes.len() {
+                let Ok(chunk) = <&[u8; 16]>::try_from(&bytes[at..at + 16]) else {
+                    break;
+                };
+                let bits = u8x16_bitmask(u8x16_eq(load_v128(chunk), target));
+                if bits != 0 {
+                    return at + bits.trailing_zeros() as usize;
+                }
+                at += 16;
             }
-            at += 16;
         }
     }
     while at < bytes.len() && bytes[at] != needle {
@@ -4881,6 +4934,7 @@ fn segment_text_event(
         ja_zh_locale: ja_zh,
     };
     let boundary = boundary_break(quick, flow, events, index, source, cfg);
+    let white_space = style.white_space;
     let text_event = TextEvent {
         flow,
         events,
@@ -4895,11 +4949,11 @@ fn segment_text_event(
         cfg,
         boundary,
         transform: quick.style_list[qs as usize].transform,
-        keep: !style.white_space.collapses_spaces(),
-        wrap: style.white_space.allows_wrap(),
-        prewrap: style.white_space == WhiteSpaceMode::PreWrap,
+        keep: !white_space.collapses_spaces(),
+        wrap: white_space.allows_wrap(),
+        prewrap: white_space == WhiteSpaceMode::PreWrap,
         // Spaces hang before a break, and stay in the width only when nothing wraps.
-        break_spaces: style.white_space == WhiteSpaceMode::BreakSpaces,
+        break_spaces: white_space == WhiteSpaceMode::BreakSpaces,
         rare,
     };
     let last_char = if style.word_break == WordBreak::Normal {
@@ -5897,6 +5951,7 @@ fn break_line_plain_para(
     'lines: while index < len {
         let (chunk, _) = items.chunk(index, len - index);
         for item in chunk {
+            let item = *item;
             let meta = item.meta;
             let kind = kind_from_code(meta & 7);
             let width = item.width;
