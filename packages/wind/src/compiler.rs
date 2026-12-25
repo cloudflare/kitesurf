@@ -213,12 +213,26 @@ fn expand_unfit_pass(f: &mut emit::FuncCtx, fused: bool) -> CResult<bool> {
     });
     let old_len = f.code.len();
     let mut new_code = Vec::with_capacity(old_len + expansions.len());
-    let mut new_spans = Vec::with_capacity(old_len + expansions.len());
+    let old_spans = f.spans.take_table();
+    let mut reader = old_spans.reader();
+    let mut rem = 0usize;
+    let mut cur_span = crate::error::Span::default();
+    let mut new_spans = bytecode::SpanWriter::with_capacity(old_spans.runs.len());
     let mut remap = vec![0usize; old_len + 1];
     let mut next = 0usize;
     for (pc, remap_slot) in remap.iter_mut().enumerate().take(old_len) {
         *remap_slot = new_code.len();
-        let span = f.spans.get(pc).copied().unwrap_or_default();
+        if rem == 0 {
+            if let Some(count) = reader.step_limited(old_len - pc) {
+                rem = count;
+                cur_span = reader.span();
+            } else {
+                rem = old_len - pc;
+                cur_span = crate::error::Span::default();
+            }
+        }
+        rem -= 1;
+        let span = cur_span;
         while next < order.len() && expansions[order[next]].old_pc < pc {
             next += 1;
         }
@@ -393,6 +407,35 @@ pub fn compile_script_in_vm(
         compiler.proposals = proposals;
         compiler.lazy_store = Some(std::mem::take(store));
         let result = compiler.compile_root(program, None, strict);
+        *store = compiler.lazy_store.take().unwrap_or_default();
+        result
+    });
+    result.map_err(PError::into_inner)
+}
+
+pub(crate) fn compile_script_in_vm_pending(
+    program: &Program,
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    chunks: &mut ChunkArena,
+    strict: bool,
+    store: &mut lazy_store::LazyStore,
+    script: u32,
+) -> Result<Box<buffers::PendingChunk>, JsError> {
+    let _nesting = crate::nesting::start();
+    store.begin();
+    let policy = store.policy;
+    let proposals = store.proposals;
+    let (arena, strings) = (&program.arena, &program.arena.strings);
+    let result = spill::compile_or_spill(heap, atoms, chunks, |heap, atoms, chunks, spill| {
+        chunks.body_bytes = chunks.body_bytes.saturating_sub(store.undo_pending());
+        let mut compiler = Compiler::new(arena, strings, heap, atoms, chunks, spill);
+        compiler.lazy_script = script;
+        compiler.lazy_origin = 0;
+        compiler.lazy_policy = policy;
+        compiler.proposals = proposals;
+        compiler.lazy_store = Some(std::mem::take(store));
+        let result = compiler.compile_root_pending(program, None, strict);
         *store = compiler.lazy_store.take().unwrap_or_default();
         result
     });

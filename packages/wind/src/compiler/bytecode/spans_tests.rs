@@ -5,7 +5,7 @@
 //! The packed list must answer like the plain one that it was made of, and those who read it must
 //! find the same as before.
 
-use super::{INDEXED_RUNS, LARGE_SPAN_RUNS, SpanTable};
+use super::{INDEXED_RUNS, LARGE_SPAN_RUNS, SpanTable, SpanWriter};
 use crate::compiler::bytecode::ChunkId;
 use crate::error::Span;
 use crate::{DefaultHost, Engine};
@@ -255,4 +255,81 @@ fn large_span_table_roundtrips_with_in_place_runs_shrink() {
     assert_eq!(table.verify(), Ok(()));
     assert_eq!(table, copied);
     assert_eq!(table.unpack(), spans);
+}
+
+#[test]
+fn span_writer_matches_pack_indexed_across_runs_checkpoints_and_insert() {
+    let mut empty = SpanWriter::new();
+    assert_eq!(empty.finish(false), (SpanTable::default(), Box::default()));
+    let mut empty = SpanWriter::new();
+    assert_eq!(empty.finish(true), (SpanTable::default(), Box::default()));
+
+    let mut runs = Vec::new();
+    let mut expected = Vec::new();
+    for i in 0..600u32 {
+        let span = if i % 20 == 0 {
+            Span::new(1000 - i, 1005 - i)
+        } else {
+            Span::new(2000 + i * 7, 2003 + i * 7)
+        };
+        let count = (i % 5 + 1) as usize;
+        runs.push((span, count));
+        expected.extend(core::iter::repeat_n(span, count));
+    }
+    let mut streamed = SpanWriter::new();
+    let mut indexed = SpanWriter::try_with_capacity(4096).expect("capacity");
+    for (i, &(span, count)) in runs.iter().enumerate() {
+        match i % 3 {
+            0 => {
+                for _ in 0..count {
+                    streamed.push(span);
+                }
+            }
+            1 => streamed.push_n(span, count),
+            _ => {
+                let new_len = streamed.len() + count;
+                streamed.resize(new_len, span);
+            }
+        }
+        indexed.push_n(span, count);
+    }
+    let expected_table = SpanTable::pack_indexed(&expected);
+    let (streamed_table, streamed_index) = streamed.finish(false);
+    assert_eq!(streamed_table, expected_table.0);
+    assert_eq!(streamed_index, expected_table.1);
+    assert_eq!(streamed_table.verify_indexed(&streamed_index), Ok(()));
+    let (indexed_table, indexed_index) = indexed.finish(true);
+    assert_eq!(indexed_table, expected_table.0);
+    assert_eq!(indexed_index, expected_table.1);
+    assert_eq!(indexed_table.verify_indexed(&indexed_index), Ok(()));
+
+    let mut w = SpanWriter::try_with_capacity(4096).expect("capacity");
+    w.push(Span::new(10, 12));
+    w.push(Span::new(10, 12));
+    w.push(Span::new(20, 25));
+    let ptr = w.runs_ptr();
+    w.insert(0, Span::new(1, 2));
+    w.insert(2, Span::new(15, 18));
+    w.insert(5, Span::new(30, 31));
+    assert_eq!(w.runs_ptr(), ptr);
+    let inserted = [
+        Span::new(1, 2),
+        Span::new(10, 12),
+        Span::new(15, 18),
+        Span::new(10, 12),
+        Span::new(20, 25),
+        Span::new(30, 31),
+    ];
+    let expected_inserted = SpanTable::pack_indexed(&inserted);
+    let (inserted_table, inserted_index) = w.finish(false);
+    assert_eq!(inserted_table, expected_inserted.0);
+    assert_eq!(inserted_index, expected_inserted.1);
+
+    let mut w = SpanWriter::new();
+    for &span in &expected {
+        w.push(span);
+    }
+    let table = w.take_table();
+    assert_eq!(w.len(), 0);
+    assert_eq!(table.unpack(), expected);
 }

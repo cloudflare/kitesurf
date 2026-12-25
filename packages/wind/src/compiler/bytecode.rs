@@ -18,7 +18,7 @@ pub use source_text::{SourceText, source_text_from_str, source_text_from_string}
 pub(crate) use source_text::WeakSourceText;
 mod spans;
 pub use spans::SpanTable;
-pub(crate) use spans::Checkpoint;
+pub(crate) use spans::{Checkpoint, SpanWriter};
 
 pub use known_error::KnownError;
 pub(crate) use known_error::{

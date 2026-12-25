@@ -45,7 +45,7 @@ pub(crate) struct FuncBuf {
 pub(crate) fn take_buf(ctx: &mut FuncCtx) -> FuncBuf {
     let buf = FuncBuf {
         code: core::mem::take(&mut ctx.code),
-        spans: core::mem::take(&mut ctx.spans),
+        spans: ctx.spans.unpack(),
         labels: core::mem::take(&mut ctx.labels),
         fixups: core::mem::take(&mut ctx.fixups),
         handlers_pending: core::mem::take(&mut ctx.handlers_pending),
@@ -79,7 +79,7 @@ pub(crate) fn take_buf(ctx: &mut FuncCtx) -> FuncBuf {
 pub(crate) fn take_prologue_buf(ctx: &mut FuncCtx) -> FuncBuf {
     FuncBuf {
         code: core::mem::take(&mut ctx.code),
-        spans: core::mem::take(&mut ctx.spans),
+        spans: ctx.spans.unpack(),
         labels: core::mem::take(&mut ctx.labels),
         fixups: core::mem::take(&mut ctx.fixups),
         handlers_pending: core::mem::take(&mut ctx.handlers_pending),

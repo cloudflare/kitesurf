@@ -149,7 +149,7 @@ fn jumps_within_range_do_not_expand() {
     with_test_ctx(|compiler| {
         let f = compiler.ctx_mut();
         f.code = vec![0, 0, 0];
-        f.spans = vec![Span::default(); 3];
+        f.spans = crate::compiler::bytecode::SpanWriter::from_slice(&[Span::default(); 3]);
         f.labels.push(Some(2));
         f.fixups.push(Fixup {
             pc: 0,
@@ -169,7 +169,7 @@ fn jumps_within_range_do_not_expand() {
     with_test_ctx(|compiler| {
         let f = compiler.ctx_mut();
         f.code = vec![0, 0, 0];
-        f.spans = vec![Span::default(); 3];
+        f.spans = crate::compiler::bytecode::SpanWriter::from_slice(&[Span::default(); 3]);
         f.labels.push(Some(2));
         f.fixups.push(Fixup {
             pc: 0,
@@ -862,7 +862,7 @@ fn impossible_24_bit_jump_reports_the_existing_error() {
     with_test_ctx(|compiler| {
         let f = compiler.ctx_mut();
         f.code = vec![0];
-        f.spans = vec![Span::default()];
+        f.spans = crate::compiler::bytecode::SpanWriter::from_slice(&[Span::default()]);
         f.labels.push(Some((1 << 23) + 1));
         f.fixups.push(Fixup {
             pc: 0,
