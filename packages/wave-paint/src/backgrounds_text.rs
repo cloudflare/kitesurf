@@ -977,6 +977,36 @@ fn font_bounds_cached(
     bounds
 }
 
+/// The advance total and the smallest and largest glyph offsets of a run. Every
+/// advance must be finite and non-negative, and an offset bound must be finite: a run
+/// of only non-finite offsets has no bounds. Selects in place of `f32::min`/`max` keep
+/// the loop vectorizable: NaN offsets are ignored, as the float minimum ignores them.
+fn run_extent(glyphs: &[FragmentGlyph]) -> Option<(f32, f32, f32, f32, f32)> {
+    let (mut total, mut min_x, mut max_x) = (0.0_f32, f32::INFINITY, f32::NEG_INFINITY);
+    let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
+    let mut bad = false;
+    for glyph in glyphs {
+        bad |= !glyph.advance.is_finite() | (glyph.advance < 0.0);
+        total += glyph.advance;
+        if glyph.x_offset < min_x {
+            min_x = glyph.x_offset;
+        }
+        if glyph.x_offset > max_x {
+            max_x = glyph.x_offset;
+        }
+        if glyph.y_offset < min_y {
+            min_y = glyph.y_offset;
+        }
+        if glyph.y_offset > max_y {
+            max_y = glyph.y_offset;
+        }
+    }
+    if bad || !total.is_finite() || !min_x.is_finite() || !min_y.is_finite() {
+        return None;
+    }
+    Some((total, min_x, max_x, min_y, max_y))
+}
+
 fn text_run_geometry_bounds(
     ctx: &LinePaintContext<'_>,
     view: LayoutView,
@@ -1003,21 +1033,7 @@ fn text_run_geometry_bounds(
     let end = start.checked_add(*glyph_len as usize)?;
     let glyphs = view.glyphs().get(start..end).unwrap_or(&[]);
     if !glyphs.is_empty() {
-        let (mut total, mut min_x, mut max_x) = (0.0_f32, f32::INFINITY, f32::NEG_INFINITY);
-        let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
-        for glyph in glyphs {
-            if !glyph.advance.is_finite() || glyph.advance < 0.0 {
-                return None;
-            }
-            total += glyph.advance;
-            min_x = min_x.min(glyph.x_offset);
-            max_x = max_x.max(glyph.x_offset);
-            min_y = min_y.min(glyph.y_offset);
-            max_y = max_y.max(glyph.y_offset);
-        }
-        if !total.is_finite() || !min_x.is_finite() || !min_y.is_finite() {
-            return None;
-        }
+        let (total, min_x, max_x, min_y, max_y) = run_extent(glyphs)?;
         let [fx0, fy0, fx1, fy1] = font_bounds_cached(ctx, cache, *font_id, *font_size_px)?;
         let span = total.max(width.max(0.0));
         let lean = LINE_CULL_SLANT * fy1.max(-fy0).max(0.0);
@@ -3540,6 +3556,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn run_extent_keeps_the_float_minimum_rules() {
+        use wave_layout::fragment::FragmentGlyph;
+        let glyph = |advance: f32, x_offset: f32, y_offset: f32| FragmentGlyph {
+            glyph_id: 1, cluster: 0, advance, x_offset, y_offset,
+        };
+        // What f32::min and f32::max gave: a NaN operand is ignored, an infinite bound is not.
+        let reference = |glyphs: &[FragmentGlyph]| -> Option<(f32, f32, f32, f32, f32)> {
+            let (mut total, mut min_x, mut max_x) = (0.0_f32, f32::INFINITY, f32::NEG_INFINITY);
+            let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
+            for glyph in glyphs {
+                if !glyph.advance.is_finite() || glyph.advance < 0.0 { return None; }
+                total += glyph.advance;
+                min_x = min_x.min(glyph.x_offset);
+                max_x = max_x.max(glyph.x_offset);
+                min_y = min_y.min(glyph.y_offset);
+                max_y = max_y.max(glyph.y_offset);
+            }
+            if !total.is_finite() || !min_x.is_finite() || !min_y.is_finite() { return None; }
+            Some((total, min_x, max_x, min_y, max_y))
+        };
+        let cases: Vec<Vec<FragmentGlyph>> = vec![
+            vec![glyph(2.0, 0.0, 0.0), glyph(3.0, -1.5, 2.5)],
+            vec![glyph(2.0, f32::NAN, 0.0), glyph(3.0, 1.0, f32::NAN)],
+            vec![glyph(2.0, f32::NAN, f32::NAN)],
+            vec![glyph(2.0, f32::INFINITY, 0.0)],
+            vec![glyph(2.0, 0.0, f32::NEG_INFINITY)],
+            vec![glyph(f32::NAN, 0.0, 0.0)],
+            vec![glyph(-1.0, 0.0, 0.0)],
+            vec![glyph(f32::INFINITY, 0.0, 0.0)],
+            vec![glyph(f32::MAX, 0.0, 0.0), glyph(f32::MAX, 0.0, 0.0)],
+            vec![],
+        ];
+        for (i, glyphs) in cases.iter().enumerate() {
+            assert_eq!(super::run_extent(glyphs), reference(glyphs), "case {i}");
+        }
+        let mixed = [glyph(2.0, f32::NAN, 0.0), glyph(3.0, 1.0, f32::NAN)];
+        assert_eq!(super::run_extent(&mixed), Some((5.0, 1.0, 1.0, 0.0, 0.0)));
     }
 
     #[test]
