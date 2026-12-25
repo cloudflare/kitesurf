@@ -113,6 +113,11 @@ fn scan_item(
         if source.is_empty() {
             continue;
         }
+        // Every class is above ASCII, so an ASCII part leaves no pair to trim.
+        if source.is_ascii() {
+            prev = None;
+            continue;
+        }
         let run = part.run;
         let mut cursor = 0usize;
         for (offset, ch) in source.char_indices() {

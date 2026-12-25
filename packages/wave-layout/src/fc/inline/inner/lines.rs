@@ -140,8 +140,8 @@ pub(crate) fn shape(
     let has_atomics = !atomic_nodes.is_empty();
     let mut out = ShapedLines {
         lines: Vec::with_capacity(s.plans.len()),
-        items: Vec::new(),
-        glyphs: Vec::new(),
+        items: Vec::with_capacity(s.items.len()),
+        glyphs: Vec::with_capacity(s.shaped.glyphs.len()),
         atomics: Vec::with_capacity(if has_atomics { atomic_nodes.len() } else { 0 }),
         atomic_ranges: Vec::with_capacity(if has_atomics { s.plans.len() } else { 0 }),
         height: 0.0,
