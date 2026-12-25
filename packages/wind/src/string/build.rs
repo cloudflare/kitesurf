@@ -687,11 +687,8 @@ impl StringArena {
     }
 
     pub(crate) fn concat(&mut self, left: StringId, right: StringId) -> Result<StringId, JsError> {
-        if left == StringId::EMPTY {
-            return Ok(right);
-        }
-        if right == StringId::EMPTY {
-            return Ok(left);
+        if let Some(id) = self.concat_short_ascii(left, right) {
+            return Ok(id);
         }
         if !right.is_gc_managed() {
             let byte = (right.0 - 1) as u8;
