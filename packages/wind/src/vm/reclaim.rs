@@ -43,6 +43,7 @@ impl Vm {
         }
         self.proto_cache.clear();
         self.heap.key_strings.clear();
+        self.heap.shapes.clear_pending_computed();
         let mut live = vec![false; self.atoms.len()];
         let pinned = self.pinned_atoms_end.min(live.len());
         for slot in &mut live[..pinned] {

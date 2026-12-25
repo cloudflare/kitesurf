@@ -13,7 +13,7 @@ use rustc_hash::FxBuildHasher;
 
 use super::PropertyFlags;
 use crate::atom::{Atom, table_hasher};
-use crate::value::Value;
+use crate::value::{ShapeId, Value};
 
 /// One insertion-ordered dictionary property entry.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -68,7 +68,49 @@ impl super::ShapeTable {
             shapes_for_deletes: super::MAX_SHAPES_FOR_DELETES,
             extra_bytes: 0,
             plain_array_word0: super::INVALID_PLAIN_ARRAY_WORD0,
+            pending_computed: [(ShapeId::EMPTY, Atom::INVALID); super::PENDING_COMPUTED_LEN],
+            pending_next: 0,
         }
+    }
+
+    /// Promotes a `(parent, atom)` pair past `MAX_COMPUTED_SHAPE_PROPS` only on its second miss,
+    /// leaving one-off maps at 16 shapes while letting repeated record clones stay shaped.
+    pub(super) fn confirm_computed(&mut self, parent: ShapeId, atom: Atom) -> bool {
+        for slot in &mut self.pending_computed {
+            if *slot == (parent, atom) {
+                *slot = (ShapeId::EMPTY, Atom::INVALID);
+                return true;
+            }
+        }
+        let index = usize::from(self.pending_next) % super::PENDING_COMPUTED_LEN;
+        self.pending_computed[index] = (parent, atom);
+        self.pending_next = ((index + 1) % super::PENDING_COMPUTED_LEN) as u8;
+        false
+    }
+
+    /// Extends `expects_computed` with the repeat gate so slow-path `set_element` writes match
+    /// `transition_computed` and keep repeated computed records out of dictionaries.
+    pub(crate) fn admit_computed(&mut self, shape: ShapeId, atom: Atom) -> bool {
+        if self.expects_computed(shape, atom) {
+            return true;
+        }
+        let Some(data) = self.shape(shape) else {
+            return true;
+        };
+        if data.prop_count >= super::MAX_SHAPE_PROPS
+            || data.computed_branches >= super::MAX_REPEATED_COMPUTED_BRANCHES
+            || self.shapes.len() >= super::MAX_TOTAL_SHAPES
+        {
+            return false;
+        }
+        self.confirm_computed(shape, atom)
+    }
+
+    /// Drops pending `(ShapeId, Atom)` pairs before atom reclamation so freed atom ids cannot
+    /// alias fresh keys and accidentally confirm an unrelated computed transition.
+    pub(crate) fn clear_pending_computed(&mut self) {
+        self.pending_computed.fill((ShapeId::EMPTY, Atom::INVALID));
+        self.pending_next = 0;
     }
 }
 

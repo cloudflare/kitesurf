@@ -60,6 +60,12 @@ const MAX_COMPUTED_SHAPE_PROPS: u16 = 16;
 /// How many computed keys may each lead from one shape to a new one. More of them are the keys
 /// of a map, even if it never holds many at once, and their shapes would pile up for ever.
 const MAX_COMPUTED_BRANCHES: u16 = 128;
+/// Cap branches past `MAX_COMPUTED_SHAPE_PROPS` tightly so repeated records stay shaped while
+/// accidental key collisions across maps cannot fan out the shape tree.
+const MAX_REPEATED_COMPUTED_BRANCHES: u16 = 8;
+/// Ring buffer of recent `(parent, atom)` misses past `MAX_COMPUTED_SHAPE_PROPS`; a second miss
+/// on the same pair proves the key sequence repeats and admits that transition up to 64 props.
+const PENDING_COMPUTED_LEN: usize = 16;
 /// How many properties an object may have to get `atom` as a computed key and keep its shape.
 /// Programs make few symbols, so one says nothing about a map.
 fn computed_limit(atom: Atom) -> u16 {
@@ -314,6 +320,8 @@ pub struct ShapeTable {
     own_accessor_epoch: u32,
     shapes_for_deletes: u16,
     extra_bytes: usize,
+    pending_computed: [(ShapeId, Atom); PENDING_COMPUTED_LEN],
+    pending_next: u8,
 }
 
 /// The symbol a property is named by, if the collector could free it.
@@ -345,6 +353,8 @@ impl ShapeTable {
             own_accessor_epoch: 0,
             shapes_for_deletes: MAX_SHAPES_FOR_DELETES,
             extra_bytes: 0,
+            pending_computed: [(ShapeId::EMPTY, Atom::INVALID); PENDING_COMPUTED_LEN],
+            pending_next: 0,
         }
     }
 
@@ -608,10 +618,20 @@ impl ShapeTable {
         if let Some(next) = self.find_transition(parent, atom, flags) {
             return next;
         }
-        let fits = self
-            .shape(parent)
-            .is_some_and(|shape| shape.prop_count < computed_limit(atom));
-        if (parent != ShapeId::EMPTY && !parent.is_dynamic()) || !fits {
+        if parent != ShapeId::EMPTY && !parent.is_dynamic() {
+            return ShapeId::DICT;
+        }
+        let Some(shape) = self.shape(parent) else {
+            return ShapeId::DICT;
+        };
+        if shape.prop_count < computed_limit(atom) {
+            return self.transition_bounded(parent, atom, flags);
+        }
+        if shape.prop_count >= MAX_SHAPE_PROPS
+            || shape.computed_branches >= MAX_REPEATED_COMPUTED_BRANCHES
+            || self.shapes.len() >= MAX_TOTAL_SHAPES
+            || !self.confirm_computed(parent, atom)
+        {
             return ShapeId::DICT;
         }
         self.transition_bounded(parent, atom, flags)
@@ -1192,5 +1212,49 @@ mod tests {
         assert_eq!(changed, Some(ShapeId::DICT));
         let same = table.with_attributes(ShapeId::DICT, |_, old| old);
         assert_eq!(same, Some(ShapeId::DICT));
+    }
+
+    #[test]
+    fn repeated_computed_keys_promote_past_sixteen_while_unique_stay_dict() {
+        let mut table = ShapeTable::new();
+        let flags = PropertyFlags::DEFAULT;
+        let mut base = ShapeId::EMPTY;
+        for index in 0..u32::from(MAX_COMPUTED_SHAPE_PROPS) {
+            base = table.transition(base, atom(index), flags);
+        }
+        assert_eq!(table.shape(base).map(Shape::prop_count), Some(16));
+        for k in 100..105u32 {
+            assert_eq!(table.transition_computed(base, atom(k)), ShapeId::DICT);
+        }
+        let k17 = atom(200);
+        assert_eq!(table.transition_computed(base, k17), ShapeId::DICT);
+        let s17 = table.transition_computed(base, k17);
+        assert!(s17.is_dynamic());
+        assert_eq!(table.transition_computed(base, k17), s17);
+        assert_eq!(table.lookup(s17, k17).map(|slot| slot.offset), Some(16));
+        for b in 1..MAX_REPEATED_COMPUTED_BRANCHES {
+            let name = atom(300 + u32::from(b));
+            assert_eq!(table.transition_computed(base, name), ShapeId::DICT);
+            assert!(table.transition_computed(base, name).is_dynamic());
+        }
+        let overflow = atom(400);
+        assert_eq!(table.transition_computed(base, overflow), ShapeId::DICT);
+        assert_eq!(table.transition_computed(base, overflow), ShapeId::DICT);
+        let mut full = ShapeId::EMPTY;
+        for index in 0..u32::from(MAX_SHAPE_PROPS) {
+            full = table.transition(full, atom(500 + index), flags);
+        }
+        let extra = atom(700);
+        assert_eq!(table.transition_computed(full, extra), ShapeId::DICT);
+        assert_eq!(table.transition_computed(full, extra), ShapeId::DICT);
+        assert!(!table.admit_computed(full, extra));
+        let cleared = atom(800);
+        assert_eq!(table.transition_computed(s17, cleared), ShapeId::DICT);
+        table.clear_pending_computed();
+        assert_eq!(table.transition_computed(s17, cleared), ShapeId::DICT);
+        assert!(table.transition_computed(s17, cleared).is_dynamic());
+        let slow = atom(850);
+        assert!(!table.admit_computed(s17, slow));
+        assert!(table.admit_computed(s17, slow));
     }
 }

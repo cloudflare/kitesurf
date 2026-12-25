@@ -22,7 +22,7 @@ pub(super) fn leave_shape_of_map(vm: &mut Vm, id: ObjectId, atom: Atom) -> Resul
     let is_map = header.kind == ObjectKind::Ordinary
         && header.flags & FLAG_IS_PROTO == 0
         && header.shape.is_dynamic()
-        && !vm.heap.shapes.expects_computed(header.shape, atom);
+        && !vm.heap.shapes.admit_computed(header.shape, atom);
     if is_map {
         convert_to_dict(vm, id)?;
     }
