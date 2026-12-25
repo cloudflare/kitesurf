@@ -41,9 +41,38 @@ pub struct CompiledContainerQuery {
     pub condition: ContainerCondition,
 }
 
+/// Smallest container type a query's size features need.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum ContainerRequirement {
+    StyleOnly,
+    InlineSize,
+    Size,
+}
+
 impl CompiledContainerQuery {
     pub fn has_style_queries(&self) -> bool {
         condition_has_style(&self.condition)
+    }
+
+    /// Container type needed by this query; style queries need no size type.
+    pub fn type_requirement(&self) -> ContainerRequirement {
+        condition_requirement(&self.condition)
+    }
+}
+
+fn condition_requirement(condition: &ContainerCondition) -> ContainerRequirement {
+    match condition {
+        ContainerCondition::And(items) | ContainerCondition::Or(items) => items
+            .iter()
+            .map(condition_requirement)
+            .max()
+            .unwrap_or(ContainerRequirement::StyleOnly),
+        ContainerCondition::Not(inner) => condition_requirement(inner),
+        ContainerCondition::StyleQuery { .. } => ContainerRequirement::StyleOnly,
+        ContainerCondition::SizeFeature { axis, .. } => match *axis {
+            "width" | "inline-size" => ContainerRequirement::InlineSize,
+            _ => ContainerRequirement::Size,
+        },
     }
 }
 
@@ -102,6 +131,15 @@ pub fn eval_compiled_container_query<'a>(
     let Some(container) = matched else {
         return false;
     };
+    eval_compiled_condition(&query.condition, container, lookup)
+}
+
+/// Evaluate a pre-parsed condition against one already-chosen container.
+pub fn eval_compiled_container_condition<'a>(
+    query: &CompiledContainerQuery,
+    container: &ContainerMetrics,
+    lookup: &dyn Fn(&str) -> Option<&'a str>,
+) -> bool {
     eval_compiled_condition(&query.condition, container, lookup)
 }
 

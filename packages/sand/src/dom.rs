@@ -201,6 +201,10 @@ pub trait DomView {
     fn assigned_slot(&self, _node: NodeId) -> Option<NodeId> {
         None
     }
+    /// Content-box size from the last layout; None before layout counts as 0 x 0.
+    fn container_size(&self, _node: NodeId) -> Option<(f32, f32)> {
+        None
+    }
 
     fn is_element(&self, node: NodeId) -> bool;
     fn is_text(&self, node: NodeId) -> bool;
@@ -262,6 +266,7 @@ pub trait DomView {
 pub struct TestDom {
     pub atoms: AtomTable,
     nodes: Vec<TestNode>,
+    container_sizes: Vec<(NodeId, f32, f32)>,
     pub quirks_mode: bool,
 }
 
@@ -311,6 +316,7 @@ impl TestDom {
         Self {
             atoms: AtomTable::new(),
             nodes: vec![root],
+            container_sizes: Vec::new(),
             quirks_mode: false,
         }
     }
@@ -398,6 +404,11 @@ impl TestDom {
         } else {
             attrs.push((key, value.to_owned()));
         }
+    }
+
+    pub fn set_container_size(&mut self, node: NodeId, size: (f32, f32)) {
+        self.container_sizes.retain(|(id, _, _)| *id != node);
+        self.container_sizes.push((node, size.0, size.1));
     }
 
     pub fn set_state(&mut self, node: NodeId, state: ElementState) {
@@ -558,6 +569,13 @@ impl DomView for TestDom {
             Some(TestNodeKind::Element { inline_style, .. }) => inline_style.as_deref(),
             _ => None,
         }
+    }
+    fn container_size(&self, node: NodeId) -> Option<(f32, f32)> {
+        self.container_sizes
+            .iter()
+            .rev()
+            .find(|(id, _, _)| *id == node)
+            .map(|&(_, width, height)| (width, height))
     }
     fn is_quirks_mode(&self) -> bool {
         self.quirks_mode

@@ -385,6 +385,10 @@ impl<'a> DomView for WaveDomAdapter<'a> {
     fn inline_style(&self, node: NodeId) -> Option<&str> {
         *self.inline_styles.get(node.as_usize())?
     }
+    fn container_size(&self, _node: NodeId) -> Option<(f32, f32)> {
+        // The oracle resolves before layout, where Stylo sees 0 x 0.
+        None
+    }
     #[inline]
     fn is_quirks_mode(&self) -> bool {
         self.doc.is_quirks_mode()

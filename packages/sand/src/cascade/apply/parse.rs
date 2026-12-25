@@ -10,11 +10,15 @@ use crate::computed::{
     AlignValue, BlendMode, BorderCollapse, BorderStyle, BoxSizing, CaptionSide, ClearSide,
     Direction, DisplayMode, FlexDirection, FlexWrap, FloatSide, FontStyle, GenericFamily,
     LengthPct, LengthPctAuto, LineBreakMode, LineHeightValue, ListStyleType, OverflowMode,
-    OverflowWrap, PositionKind, Rgba8, TableLayoutMode, TextAlign, TextOrientation, TextWrapStyle,
-    Visibility, WhiteSpaceMode, WordBreak, WritingMode,
+    OverflowWrap, PositionKind, Rgba8, StylePool, TableLayoutMode, TextAlign, TextOrientation,
+    TextWrapStyle, Visibility, WhiteSpaceMode, WordBreak, WritingMode,
 };
 use crate::limits::StyleLimits;
-use crate::values::calc::{eval_number, strip_prefix_ci};
+use crate::properties::{
+    parse_css_wide, PropertyId, CONTAINER_TYPE_INLINE_SIZE, CONTAINER_TYPE_NORMAL,
+    CONTAINER_TYPE_SIZE,
+};
+use crate::values::calc::{eval_number, parse_length_or_pct_tree, strip_prefix_ci, CalcLength};
 use crate::values::{parse_color, parse_length_or_pct, ColorValue, EvalContext, ResolvedLengthPct};
 
 fn find_ci<T: Copy>(table: &[T], as_str: fn(T) -> &'static str, trimmed: &str) -> Option<T> {
@@ -260,6 +264,35 @@ enum_parser!(
     [Row, RowReverse, Column, ColumnReverse,]
 );
 enum_parser!(parse_flex_wrap, FlexWrap, [NoWrap, Wrap, WrapReverse]);
+
+pub(super) fn parse_container_type(v: &str) -> Option<u8> {
+    let trimmed = v.trim_ascii();
+    if trimmed.eq_ignore_ascii_case("inline-size") {
+        return Some(CONTAINER_TYPE_INLINE_SIZE);
+    }
+    if trimmed.eq_ignore_ascii_case("size") {
+        return Some(CONTAINER_TYPE_SIZE);
+    }
+    trimmed
+        .eq_ignore_ascii_case("normal")
+        .then_some(CONTAINER_TYPE_NORMAL)
+}
+
+pub(super) fn parse_container_name(v: &str) -> Option<Vec<String>> {
+    let trimmed = v.trim_ascii();
+    if trimmed.eq_ignore_ascii_case("none") {
+        return Some(Vec::new());
+    }
+    let names: Vec<String> = trimmed
+        .split_ascii_whitespace()
+        .map(str::to_owned)
+        .collect();
+    let valid = names
+        .iter()
+        .all(|name| parse_css_wide(name).is_none() && !name.eq_ignore_ascii_case("none"));
+    (valid && !names.is_empty()).then_some(names)
+}
+
 pub(super) fn parse_align(v: &str) -> Option<AlignValue> {
     let trimmed = v.trim_ascii();
     let table: &[AlignValue] = &[
@@ -532,16 +565,36 @@ fn math_number(v: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<f32> 
     (num.is_finite() && num >= 0.0).then_some(num)
 }
 
+fn allows_negative(prop: PropertyId) -> bool {
+    matches!(
+        prop,
+        PropertyId::MarginTop
+            | PropertyId::MarginRight
+            | PropertyId::MarginBottom
+            | PropertyId::MarginLeft
+            | PropertyId::Top
+            | PropertyId::Right
+            | PropertyId::Bottom
+            | PropertyId::Left
+            | PropertyId::TextIndent
+    )
+}
+
 pub(super) fn parse_length_pct(
     v: &str,
     ctx: &EvalContext,
     limits: &StyleLimits,
+    pool: &mut StylePool,
+    prop: PropertyId,
 ) -> Option<LengthPct> {
-    let resolved = parse_length_or_pct(v, ctx, limits)?;
-    Some(match resolved {
-        ResolvedLengthPct::Px(px) => LengthPct::Px(px),
-        ResolvedLengthPct::Pct(pct) => LengthPct::Pct(pct),
-        ResolvedLengthPct::Calc { px, pct } => LengthPct::Calc { px, pct },
+    Some(match parse_length_or_pct_tree(v, ctx, limits)? {
+        CalcLength::Px(px) => LengthPct::Px(px),
+        CalcLength::Pct(pct) => LengthPct::Pct(pct),
+        CalcLength::Calc { px, pct } => LengthPct::Calc { px, pct },
+        CalcLength::Expr(node) if allows_negative(prop) => {
+            LengthPct::Expr(pool.intern_calc_expr(node))
+        }
+        CalcLength::Expr(node) => LengthPct::Expr(pool.intern_calc_expr(node.non_negative())),
     })
 }
 
@@ -549,6 +602,8 @@ pub(super) fn parse_length_pct_auto(
     v: &str,
     ctx: &EvalContext,
     limits: &StyleLimits,
+    pool: &mut StylePool,
+    prop: PropertyId,
 ) -> Option<LengthPctAuto> {
     let trimmed = v.trim_ascii();
     let keyword = if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("none") {
@@ -565,11 +620,12 @@ pub(super) fn parse_length_pct_auto(
     if let Some(value) = keyword {
         return Some(value);
     }
-    let value = parse_length_pct(trimmed, ctx, limits)?;
+    let value = parse_length_pct(trimmed, ctx, limits, pool, prop)?;
     Some(match value {
         LengthPct::Px(px) => LengthPctAuto::Px(px),
         LengthPct::Pct(pct) => LengthPctAuto::Pct(pct),
         LengthPct::Calc { px, pct } => LengthPctAuto::Calc { px, pct },
+        LengthPct::Expr(id) => LengthPctAuto::Expr(id),
     })
 }
 

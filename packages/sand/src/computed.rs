@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 use rustc_hash::{FxHashMap, FxHasher};
 
 use crate::atom::{AtomId, AtomTable};
+use crate::values::calc::CalcNode;
 
 pub mod bg_filters;
 pub mod grid;
@@ -57,7 +58,8 @@ pool_index!(
     CssomExtraId,
     FontFamilyId,
     GridStyleId,
-    EffectsStyleId
+    EffectsStyleId,
+    CalcExprId
 );
 
 fn hash_item<T: Hash>(value: &T) -> u32 {
@@ -300,6 +302,7 @@ struct ColdPools {
     font_families: Interner<Vec<String>, FontFamilyId>,
     grids: Interner<grid::GridStyle, GridStyleId>,
     effects: Interner<EffectsStyle, EffectsStyleId>,
+    calc_exprs: Interner<CalcNode, CalcExprId>,
 }
 
 impl ColdPools {
@@ -309,6 +312,7 @@ impl ColdPools {
             font_families: Interner::with_initial_lazy(Vec::new()),
             grids: Interner::with_initial_lazy(initial_grid().clone()),
             effects: Interner::with_initial_lazy(initial_effects().clone()),
+            calc_exprs: Interner::with_initial_lazy(CalcNode::Linear { px: 0.0, pct: 0.0 }),
         }
     }
 }
@@ -471,6 +475,25 @@ impl StylePool {
         self.cold_pools().effects.intern(value)
     }
 
+    pub(crate) fn intern_calc_expr(&mut self, expr: CalcNode) -> CalcExprId {
+        self.cold_pools().calc_exprs.intern(expr)
+    }
+
+    pub fn resolve_calc_expr(&self, id: CalcExprId, basis_px: f32) -> f32 {
+        match &self.cold {
+            Some(cold) => cold.calc_exprs.get(id).resolve(basis_px),
+            None => 0.0,
+        }
+    }
+
+    pub(crate) fn calc_expr(&self, id: CalcExprId) -> &CalcNode {
+        static INITIAL: CalcNode = CalcNode::Linear { px: 0.0, pct: 0.0 };
+        match &self.cold {
+            Some(cold) => cold.calc_exprs.get(id),
+            None => &INITIAL,
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn cold_pools(&mut self) -> &mut ColdPools {
@@ -504,6 +527,7 @@ impl StylePool {
             cold.font_families.release_lookup();
             cold.grids.release_lookup();
             cold.effects.release_lookup();
+            cold.calc_exprs.release_lookup();
         }
         self.atoms.release_lookup();
         self.custom_prop_values.release_lookup();
@@ -756,6 +780,25 @@ mod tests {
     #[test]
     fn computed_box_stays_compact() {
         assert!(std::mem::size_of::<ComputedBox>() <= 192);
+    }
+
+    #[test]
+    fn calc_exprs_dedup_and_resolve() {
+        let mut pool = StylePool::new();
+        let min = CalcNode::Min(vec![
+            CalcNode::Linear { px: 10.0, pct: 0.0 },
+            CalcNode::Linear { px: 0.0, pct: 50.0 },
+        ]);
+        let id = pool.intern_calc_expr(min.clone());
+        assert_eq!(pool.intern_calc_expr(min), id);
+        let max = CalcNode::Max(vec![
+            CalcNode::Linear { px: 10.0, pct: 0.0 },
+            CalcNode::Linear { px: 0.0, pct: 50.0 },
+        ]);
+        assert_ne!(pool.intern_calc_expr(max), id);
+        assert_eq!(pool.resolve_calc_expr(id, 0.0), 0.0);
+        assert_eq!(pool.resolve_calc_expr(id, 10.0), 5.0);
+        assert_eq!(pool.resolve_calc_expr(id, 100.0), 10.0);
     }
 
     #[test]

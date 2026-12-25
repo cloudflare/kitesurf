@@ -4,6 +4,8 @@
 
 //! CSS length units, length/percentage parsing, and calc()/min()/max()/clamp().
 
+use std::hash::{Hash, Hasher};
+
 use crate::limits::StyleLimits;
 use smallvec::SmallVec;
 use LengthUnit::*;
@@ -93,21 +95,114 @@ pub enum ResolvedLengthPct {
     Calc { px: f32, pct: f32 },
 }
 
+/// A basis-dependent length expression for min()/max()/clamp() over px and percentages.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CalcNode {
+    Linear { px: f32, pct: f32 },
+    Min(Vec<CalcNode>),
+    Max(Vec<CalcNode>),
+    Sum(Vec<CalcNode>),
+    Scale { factor: f32, child: Box<CalcNode> },
+}
+
+impl Eq for CalcNode {}
+
+impl Hash for CalcNode {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Self::Linear { px, pct } => {
+                px.to_bits().hash(state);
+                pct.to_bits().hash(state);
+            }
+            Self::Min(items) | Self::Max(items) | Self::Sum(items) => items.hash(state),
+            Self::Scale { factor, child } => {
+                factor.to_bits().hash(state);
+                child.hash(state);
+            }
+        }
+    }
+}
+
+impl CalcNode {
+    /// Resolve against a percentage basis in pixels.
+    pub fn resolve(&self, basis_px: f32) -> f32 {
+        match self {
+            Self::Linear { px, pct } => px + pct * basis_px / 100.0,
+            Self::Min(items) => items.iter().fold(f32::INFINITY, |best, child| {
+                best.min(child.resolve(basis_px))
+            }),
+            Self::Max(items) => items.iter().fold(f32::NEG_INFINITY, |best, child| {
+                best.max(child.resolve(basis_px))
+            }),
+            Self::Sum(items) => items.iter().map(|child| child.resolve(basis_px)).sum(),
+            Self::Scale { factor, child } => factor * child.resolve(basis_px),
+        }
+    }
+
+    /// Clamp to zero, for properties that do not allow negative values.
+    pub(crate) fn non_negative(self) -> Self {
+        let zero = Self::Linear { px: 0.0, pct: 0.0 };
+        Self::Max(vec![zero, self])
+    }
+
+    fn fits(&self, max_nodes: usize, max_depth: usize) -> bool {
+        fn walk(
+            node: &CalcNode,
+            depth: usize,
+            max_nodes: usize,
+            max_depth: usize,
+            count: &mut usize,
+        ) -> bool {
+            if depth > max_depth {
+                return false;
+            }
+            *count += 1;
+            if *count > max_nodes {
+                return false;
+            }
+            match node {
+                CalcNode::Linear { .. } => true,
+                CalcNode::Min(items) | CalcNode::Max(items) | CalcNode::Sum(items) => items
+                    .iter()
+                    .all(|child| walk(child, depth + 1, max_nodes, max_depth, count)),
+                CalcNode::Scale { child, .. } => {
+                    walk(child, depth + 1, max_nodes, max_depth, count)
+                }
+            }
+        }
+        let mut count = 0;
+        walk(self, 1, max_nodes, max_depth, &mut count)
+    }
+}
+
+/// Result of evaluating a length-percentage expression, including unresolved trees.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CalcLength {
+    Px(f32),
+    Pct(f32),
+    Calc { px: f32, pct: f32 },
+    Expr(CalcNode),
+}
+
+impl CalcLength {
+    fn into_resolved(self) -> Option<ResolvedLengthPct> {
+        match self {
+            Self::Px(px) => Some(ResolvedLengthPct::Px(px)),
+            Self::Pct(pct) => Some(ResolvedLengthPct::Pct(pct)),
+            Self::Calc { px, pct } => Some(ResolvedLengthPct::Calc { px, pct }),
+            Self::Expr(_) => None,
+        }
+    }
+}
+
 /// Parse a length or percentage, delegating math functions to eval_calc.
 pub fn parse_length_or_pct(
     input: &str,
     ctx: &EvalContext,
     limits: &StyleLimits,
 ) -> Option<ResolvedLengthPct> {
-    let trimmed = input.trim_ascii();
-    if let Some(raw) = trimmed.strip_suffix('%') {
-        if let Ok(pct) = raw.parse::<f32>() {
-            if pct.is_finite() {
-                return Some(ResolvedLengthPct::Pct(pct));
-            }
-        }
-    }
-    eval_calc(trimmed, ctx, limits)
+    parse_length_or_pct_tree(input, ctx, limits)?.into_resolved()
 }
 
 /// Evaluate calc(), min(), max(), or clamp() with a px/percentage basis.
@@ -116,7 +211,29 @@ pub fn eval_calc(
     ctx: &EvalContext,
     limits: &StyleLimits,
 ) -> Option<ResolvedLengthPct> {
-    into_resolved(eval_quantity(input, ctx, limits)?)
+    eval_calc_tree(input, ctx, limits)?.into_resolved()
+}
+
+/// Parse a length or percentage, keeping undecided min()/max() as a tree.
+pub fn parse_length_or_pct_tree(
+    input: &str,
+    ctx: &EvalContext,
+    limits: &StyleLimits,
+) -> Option<CalcLength> {
+    let trimmed = input.trim_ascii();
+    if let Some(raw) = trimmed.strip_suffix('%') {
+        if let Ok(pct) = raw.parse::<f32>() {
+            if pct.is_finite() {
+                return Some(CalcLength::Pct(pct));
+            }
+        }
+    }
+    eval_calc_tree(trimmed, ctx, limits)
+}
+
+/// Evaluate a math expression, keeping undecided min()/max() as a tree.
+pub fn eval_calc_tree(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<CalcLength> {
+    into_calc_length(eval_quantity(input, ctx, limits)?)
 }
 
 /// Evaluate a math expression to a finite number, accepting plain numeric input.
@@ -154,20 +271,22 @@ fn eval_quantity(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option
         return Some(value);
     }
     let toks = lex(trimmed, limits)?;
-    let max_depth = (limits.max_nesting_depth as usize)
-        .min(limits.max_calc_nodes)
-        .min(128);
+    let max_nodes = limits.max_calc_nodes;
+    let max_depth = (limits.max_nesting_depth as usize).min(max_nodes).min(128);
     let mut parser = Parser {
         toks: toks.as_slice(),
         pos: 0,
         nodes: 0,
-        max_nodes: limits.max_calc_nodes,
+        max_nodes,
         max_depth,
         ctx,
         size_basis: None,
     };
     let value = parser.parse_bp(0, 0)?;
     (parser.pos == toks.len()).then_some(())?;
+    if let Quantity::Expr(node) = &value {
+        node.fits(max_nodes, max_depth).then_some(())?;
+    }
     Some(value)
 }
 
@@ -388,10 +507,11 @@ fn lex(input: &str, limits: &StyleLimits) -> Option<SmallVec<[Tok; 8]>> {
     Some(toks)
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum Quantity {
     Num(f64),
     Len { px: f64, pct: f64 },
+    Expr(Box<CalcNode>),
 }
 
 fn finite_num(v: f64) -> Option<Quantity> {
@@ -402,10 +522,145 @@ fn finite_len(px: f64, pct: f64) -> Option<Quantity> {
     (px.is_finite() && pct.is_finite()).then_some(Quantity::Len { px, pct })
 }
 
-fn neg(q: Quantity) -> Quantity {
+fn canon(value: f32) -> f32 {
+    if value == 0.0 {
+        0.0
+    } else {
+        value
+    }
+}
+
+fn linear_node(px: f64, pct: f64) -> Option<CalcNode> {
+    let (px, pct) = (px as f32, pct as f32);
+    (px.is_finite() && pct.is_finite()).then_some(CalcNode::Linear {
+        px: canon(px),
+        pct: canon(pct),
+    })
+}
+
+fn to_node(q: Quantity) -> Option<CalcNode> {
     match q {
-        Quantity::Num(v) => Quantity::Num(-v),
-        Quantity::Len { px, pct } => Quantity::Len { px: -px, pct: -pct },
+        Quantity::Len { px, pct } => linear_node(px, pct),
+        Quantity::Expr(node) => Some(*node),
+        Quantity::Num(_) => None,
+    }
+}
+
+fn quantity_from_node(node: CalcNode) -> Option<Quantity> {
+    match node {
+        CalcNode::Linear { px, pct } => finite_len(f64::from(px), f64::from(pct)),
+        other => Some(Quantity::Expr(Box::new(other))),
+    }
+}
+
+fn combine_minmax(a: CalcNode, b: CalcNode, want_min: bool) -> Option<Quantity> {
+    if a == b {
+        return quantity_from_node(a);
+    }
+    let mut items = Vec::new();
+    for node in [a, b] {
+        match (want_min, node) {
+            (true, CalcNode::Min(mut inner)) => items.append(&mut inner),
+            (false, CalcNode::Max(mut inner)) => items.append(&mut inner),
+            (_, other) => items.push(other),
+        }
+    }
+    let node = if want_min {
+        CalcNode::Min(items)
+    } else {
+        CalcNode::Max(items)
+    };
+    Some(Quantity::Expr(Box::new(node)))
+}
+
+fn collect_sum(
+    node: CalcNode,
+    parts: &mut Vec<CalcNode>,
+    px: &mut f64,
+    pct: &mut f64,
+    has_linear: &mut bool,
+) -> Option<()> {
+    match node {
+        CalcNode::Sum(items) => {
+            for item in items {
+                collect_sum(item, parts, px, pct, has_linear)?;
+            }
+            Some(())
+        }
+        CalcNode::Linear { px: p, pct: q } => {
+            *px += f64::from(p);
+            *pct += f64::from(q);
+            *has_linear = true;
+            Some(())
+        }
+        other => {
+            parts.push(other);
+            Some(())
+        }
+    }
+}
+
+fn sum_nodes(a: CalcNode, b: CalcNode) -> Option<Quantity> {
+    let mut parts = Vec::new();
+    let (mut px, mut pct, mut has_linear) = (0.0, 0.0, false);
+    collect_sum(a, &mut parts, &mut px, &mut pct, &mut has_linear)?;
+    collect_sum(b, &mut parts, &mut px, &mut pct, &mut has_linear)?;
+    if has_linear && (px != 0.0 || pct != 0.0) {
+        parts.insert(0, linear_node(px, pct)?);
+    }
+    match parts.len() {
+        0 => finite_len(0.0, 0.0),
+        1 => quantity_from_node(parts.pop()?),
+        _ => Some(Quantity::Expr(Box::new(CalcNode::Sum(parts)))),
+    }
+}
+
+fn neg_node(node: CalcNode) -> Option<CalcNode> {
+    match node {
+        CalcNode::Linear { px, pct } => linear_node(-f64::from(px), -f64::from(pct)),
+        CalcNode::Scale { factor, child } => Some(CalcNode::Scale {
+            factor: canon(-factor),
+            child,
+        }),
+        other => Some(CalcNode::Scale {
+            factor: -1.0,
+            child: Box::new(other),
+        }),
+    }
+}
+
+fn scale_node(node: CalcNode, factor: f64) -> Option<Quantity> {
+    if !factor.is_finite() {
+        return None;
+    }
+    if factor == 0.0 {
+        return finite_len(0.0, 0.0);
+    }
+    if factor == 1.0 {
+        return quantity_from_node(node);
+    }
+    let factor_f32 = factor as f32;
+    if !factor_f32.is_finite() {
+        return None;
+    }
+    match node {
+        CalcNode::Linear { px, pct } => finite_len(f64::from(px) * factor, f64::from(pct) * factor),
+        CalcNode::Scale {
+            factor: inner,
+            child,
+        } => scale_node(*child, f64::from(inner) * factor),
+        other => Some(Quantity::Expr(Box::new(CalcNode::Scale {
+            factor: canon(factor_f32),
+            child: Box::new(other),
+        }))),
+    }
+}
+
+fn neg(q: Quantity) -> Option<Quantity> {
+    match q {
+        Quantity::Num(v) => finite_num(-v),
+        Quantity::Len { px, pct } => finite_len(-px, -pct),
+        Quantity::Expr(node) => quantity_from_node(neg_node(*node)?),
     }
 }
 
@@ -438,6 +693,19 @@ fn apply(op: u8, a: Quantity, b: Quantity) -> Option<Quantity> {
         (b'/', Quantity::Len { px, pct }, Quantity::Num(y)) if y != 0.0 => {
             finite_len(px / y, pct / y)
         }
+        (b'+', Quantity::Expr(a), b) => sum_nodes(*a, to_node(b)?),
+        (b'+', a, Quantity::Expr(b)) => sum_nodes(to_node(a)?, *b),
+        (b'-', Quantity::Expr(a), b) => {
+            let b = neg_node(to_node(b)?)?;
+            sum_nodes(*a, b)
+        }
+        (b'-', a, Quantity::Expr(b)) => {
+            let b = neg_node(*b)?;
+            sum_nodes(to_node(a)?, b)
+        }
+        (b'*', Quantity::Expr(node), Quantity::Num(n))
+        | (b'*', Quantity::Num(n), Quantity::Expr(node)) => scale_node(*node, n),
+        (b'/', Quantity::Expr(node), Quantity::Num(y)) if y != 0.0 => scale_node(*node, 1.0 / y),
         _ => None,
     }
 }
@@ -453,6 +721,7 @@ fn pick(a: f64, b: f64, want_min: bool) -> f64 {
 fn compare_pick(a: Quantity, b: Quantity, want_min: bool) -> Option<Quantity> {
     match (a, b) {
         (Quantity::Num(x), Quantity::Num(y)) => finite_num(pick(x, y, want_min)),
+        (Quantity::Num(_), _) | (_, Quantity::Num(_)) => None,
         (Quantity::Len { px: p1, pct: q1 }, Quantity::Len { px: p2, pct: q2 }) => {
             if q1 == 0.0 && q2 == 0.0 {
                 return finite_len(pick(p1, p2, want_min), 0.0);
@@ -460,16 +729,16 @@ fn compare_pick(a: Quantity, b: Quantity, want_min: bool) -> Option<Quantity> {
             if p1 == 0.0 && p2 == 0.0 {
                 return finite_len(0.0, pick(q1, q2, want_min));
             }
-            None
+            combine_minmax(linear_node(p1, q1)?, linear_node(p2, q2)?, want_min)
         }
-        _ => None,
+        (a, b) => combine_minmax(to_node(a)?, to_node(b)?, want_min),
     }
 }
 
 fn minmax(args: &[Quantity], want_min: bool) -> Option<Quantity> {
-    let mut best = *args.first()?;
-    for &arg in args.get(1..)? {
-        best = compare_pick(best, arg, want_min)?;
+    let mut best = args.first()?.clone();
+    for arg in args.get(1..)? {
+        best = compare_pick(best, arg.clone(), want_min)?;
     }
     Some(best)
 }
@@ -478,38 +747,42 @@ fn clamp_args(args: &[Quantity]) -> Option<Quantity> {
     if args.len() != 3 {
         return None;
     }
-    let upper = compare_pick(*args.get(1)?, *args.get(2)?, true)?;
-    compare_pick(*args.first()?, upper, false)
+    let upper = compare_pick(args.get(1)?.clone(), args.get(2)?.clone(), true)?;
+    compare_pick(args.first()?.clone(), upper, false)
+}
+
+fn num_arg(q: &Quantity) -> Option<f64> {
+    match q {
+        Quantity::Num(v) => Some(*v),
+        _ => None,
+    }
 }
 
 #[rustfmt::skip]
-fn num_arg(q: Quantity) -> Option<f64> { match q { Quantity::Num(v) => Some(v), _ => None } }
-
-#[rustfmt::skip]
 fn unary_num(args: &[Quantity], f: impl Fn(f64) -> f64) -> Option<Quantity> {
-    let &[q] = args else { return None; };
+    let [q] = args else { return None; };
     finite_num(f(num_arg(q)?))
 }
 
 #[rustfmt::skip]
-fn binary_map(a: Quantity, b: Quantity, f: impl Fn(f64, f64) -> Option<f64>) -> Option<Quantity> {
+fn binary_map(a: &Quantity, b: &Quantity, f: impl Fn(f64, f64) -> Option<f64>) -> Option<Quantity> {
     match (a, b) {
-        (Quantity::Num(x), Quantity::Num(y)) => finite_num(f(x, y)?),
-        (Quantity::Len { px: x, pct: p }, Quantity::Len { px: y, pct: q }) if p == 0.0 && q == 0.0 => finite_len(f(x, y)?, 0.0),
+        (Quantity::Num(x), Quantity::Num(y)) => finite_num(f(*x, *y)?),
+        (Quantity::Len { px: x, pct: p }, Quantity::Len { px: y, pct: q }) if *p == 0.0 && *q == 0.0 => finite_len(f(*x, *y)?, 0.0),
         _ => None,
     }
 }
 
 #[rustfmt::skip]
 fn binary_quantity(args: &[Quantity], f: impl Fn(f64, f64) -> Option<f64>) -> Option<Quantity> {
-    let &[a, b] = args else { return None; };
+    let [a, b] = args else { return None; };
     binary_map(a, b, f)
 }
 
 #[rustfmt::skip]
 fn eval_call(kind: FuncKind, args: &[Quantity]) -> Option<Quantity> {
     match kind {
-        FuncKind::Calc => match args { [q] => Some(*q), _ => None },
+        FuncKind::Calc => match args { [q] => Some(q.clone()), _ => None },
         FuncKind::Min => minmax(args, true),
         FuncKind::Max => minmax(args, false),
         FuncKind::Clamp => clamp_args(args),
@@ -520,11 +793,11 @@ fn eval_call(kind: FuncKind, args: &[Quantity]) -> Option<Quantity> {
             _ => None,
         },
         FuncKind::Sign => {
-            let &[q] = args else { return None; };
+            let [q] = args else { return None; };
             let v = match q {
-                Quantity::Num(v) => v,
-                Quantity::Len { px, pct: 0.0 } => px,
-                Quantity::Len { px: 0.0, pct } => pct,
+                Quantity::Num(v) => *v,
+                Quantity::Len { px, pct } if *pct == 0.0 => *px,
+                Quantity::Len { px, pct } if *px == 0.0 => *pct,
                 _ => return None,
             };
             finite_num((v > 0.0) as u8 as f64 - (v < 0.0) as u8 as f64)
@@ -549,7 +822,7 @@ fn eval_rare_call(kind: FuncKind, args: &[Quantity]) -> Option<Quantity> {
         FuncKind::Pow => binary_quantity(args, |x, y| Some(x.powf(y))),
         FuncKind::Sqrt => unary_num(args, f64::sqrt), FuncKind::Exp => unary_num(args, f64::exp),
         FuncKind::Hypot => {
-            let sum = args.iter().try_fold(0.0, |acc, q| Some(acc + num_arg(*q)?.powi(2)))?;
+            let sum = args.iter().try_fold(0.0, |acc, q| Some(acc + num_arg(q)?.powi(2)))?;
             finite_num(sum.sqrt())
         }
         FuncKind::Log => match args {
@@ -561,24 +834,25 @@ fn eval_rare_call(kind: FuncKind, args: &[Quantity]) -> Option<Quantity> {
     }
 }
 
-fn into_resolved(value: Quantity) -> Option<ResolvedLengthPct> {
+fn into_calc_length(value: Quantity) -> Option<CalcLength> {
     match value {
-        Quantity::Num(n) => (n == 0.0).then_some(ResolvedLengthPct::Px(0.0)),
+        Quantity::Num(n) => (n == 0.0).then_some(CalcLength::Px(0.0)),
         Quantity::Len { px, pct } => {
             if !px.is_finite() || !pct.is_finite() {
                 return None;
             }
             if pct == 0.0 {
-                return Some(ResolvedLengthPct::Px(px as f32));
+                return Some(CalcLength::Px(px as f32));
             }
             if px == 0.0 {
-                return Some(ResolvedLengthPct::Pct(pct as f32));
+                return Some(CalcLength::Pct(pct as f32));
             }
-            Some(ResolvedLengthPct::Calc {
+            Some(CalcLength::Calc {
                 px: px as f32,
                 pct: pct as f32,
             })
         }
+        Quantity::Expr(node) => Some(CalcLength::Expr(*node)),
     }
 }
 
@@ -642,7 +916,7 @@ impl Parser<'_> {
             Tok::Sym(b'-') => {
                 self.pos += 1;
                 self.count()?;
-                Some(neg(self.prefix(depth + 1)?))
+                neg(self.prefix(depth + 1)?)
             }
             Tok::Sym(b'(') => {
                 self.pos += 1;
@@ -672,7 +946,7 @@ impl Parser<'_> {
             Tok::Kw("size") => {
                 self.pos += 1;
                 self.count()?;
-                self.size_basis
+                self.size_basis.clone()
             }
             _ => None,
         }
@@ -712,7 +986,7 @@ impl Parser<'_> {
         };
         let args = self.parse_args(depth)?;
         if args.len() != 2 { return None; }
-        binary_map(*args.first()?, *args.get(1)?, |x, y| {
+        binary_map(args.first()?, args.get(1)?, |x, y| {
             if y == 0.0 { return None; }
             let q = x / y;
             let r = match kw { "up" => q.ceil(), "down" => q.floor(), "to-zero" => q.trunc(), _ => q.round() };
@@ -731,8 +1005,8 @@ impl Parser<'_> {
         let args = self.parse_args(depth);
         self.size_basis = previous;
         let args = args?;
-        let &[value] = args.as_slice() else { return None; };
-        Some(value)
+        let [value] = args.as_slice() else { return None; };
+        Some(value.clone())
     }
 }
 
@@ -775,6 +1049,50 @@ mod tests {
         assert_eq!(eval_calc("calc(1px / 0)", &c, &l), None);
         assert_eq!(eval_calc("calc(1px * 1px)", &c, &l), None);
         assert_eq!(eval_calc("calc(10px + 5)", &c, &l), None);
+    }
+
+    fn sample(expr: &str, basis: f32) -> f32 {
+        let (c, l) = (EvalContext::default(), StyleLimits::default());
+        match eval_calc_tree(expr, &c, &l).expect("expression") {
+            CalcLength::Expr(node) => node.resolve(basis),
+            _ => panic!("not an expression: {expr}"),
+        }
+    }
+
+    #[test]
+    fn undecided_min_max_builds_expression_tree() {
+        let (c, l) = (EvalContext::default(), StyleLimits::default());
+        assert!(matches!(
+            eval_calc_tree("min(10px, 50%)", &c, &l),
+            Some(CalcLength::Expr(_))
+        ));
+        assert!(matches!(
+            eval_calc_tree("max(10px, 50%)", &c, &l),
+            Some(CalcLength::Expr(_))
+        ));
+        assert_eq!(
+            eval_calc_tree("min(10px, 20px)", &c, &l),
+            Some(CalcLength::Px(10.0))
+        );
+        assert_eq!(eval_calc("min(10px, 50%)", &c, &l), None);
+        assert_eq!(eval_calc_tree("min(10px, 5)", &c, &l), None);
+        assert_eq!(eval_calc_tree("calc(0 - min(10px, 50%))", &c, &l), None);
+        assert_eq!(sample("calc(0px - min(10px, 50%))", 100.0), -10.0);
+        assert_eq!(sample("min(10px, 50%)", 0.0), 0.0);
+        assert_eq!(sample("min(10px, 50%)", 10.0), 5.0);
+        assert_eq!(sample("min(10px, 50%)", 100.0), 10.0);
+        assert_eq!(sample("max(10px, 50%)", 100.0), 50.0);
+        assert_eq!(sample("clamp(100px, 50%, 300px)", 0.0), 100.0);
+        assert_eq!(sample("clamp(100px, 50%, 300px)", 1000.0), 300.0);
+    }
+
+    #[test]
+    fn nested_sum_and_em_inside_expression() {
+        assert_eq!(sample("calc(10px + min(5%, 20px))", 100.0), 15.0);
+        assert_eq!(sample("calc(10px + min(5%, 20px))", 1000.0), 30.0);
+        assert_eq!(sample("min(1em, 50%)", 0.0), 0.0);
+        assert_eq!(sample("min(1em, 50%)", 100.0), 16.0);
+        assert_eq!(sample("max(1em, 50%)", 1000.0), 500.0);
     }
 
     #[test]

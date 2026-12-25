@@ -70,6 +70,8 @@ fn map_lp(value: SLen) -> WLen {
             px,
             pct: pct / 100.0,
         },
+        // The oracle diff evaluates sand expressions directly.
+        SLen::Expr(_) => WLen::Px(0.0),
     }
 }
 
@@ -85,6 +87,8 @@ fn map_lpa(value: SAuto) -> WAuto {
         SAuto::MinContent => WAuto::MinContent,
         SAuto::MaxContent => WAuto::MaxContent,
         SAuto::FitContent => WAuto::FitContent,
+        // The oracle diff evaluates sand expressions directly.
+        SAuto::Expr(_) => WAuto::Px(0.0),
     }
 }
 

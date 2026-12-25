@@ -12,10 +12,7 @@ use smallvec::SmallVec;
 
 use crate::atom::{AtomId, AtomTable};
 use crate::conditional::{eval_media_query_list, eval_supports_condition};
-use crate::cssom::container::{
-    compile_container_query, eval_compiled_container_query, CompiledContainerQuery,
-    ContainerMetrics,
-};
+use crate::cssom::container::{compile_container_query, CompiledContainerQuery};
 use crate::cssom::PropertyRegistry;
 use crate::dom::{DomView, ElementState, MediaEnv, NamespaceId, NodeId};
 use crate::limits::StyleLimits;
@@ -1204,28 +1201,6 @@ impl<M: MediaEnv> Builder<'_, M> {
             _ => prelude.to_owned(),
         };
         let compiled = compile_container_query(&text, self.limits);
-        if !compiled.has_style_queries() {
-            let (width, height) = (self.media.viewport_width(), self.media.viewport_height());
-            let metrics = ContainerMetrics {
-                name: None,
-                width: Some(width),
-                height: Some(height),
-                inline_size: Some(width),
-                block_size: Some(height),
-            };
-            let matches =
-                eval_compiled_container_query(&compiled, &[metrics], &no_style_lookup, self.limits);
-            if !matches {
-                return None;
-            }
-            return Some(RuleCtx::new(
-                ctx.origin,
-                ctx.layer_rank,
-                ctx.parent,
-                ctx.scope_id,
-                ctx.container_query.clone(),
-            ));
-        }
         Some(RuleCtx::new(
             ctx.origin,
             ctx.layer_rank,
@@ -2027,10 +2002,6 @@ fn is_host_only_selector(sel: &CompiledSelector) -> bool {
         .iter()
         .any(|op| matches!(op, SelectorOp::Pseudo(PseudoClass::HostContext(_))));
     host && !context
-}
-
-fn no_style_lookup(_: &str) -> Option<&'static str> {
-    None
 }
 
 fn is_child_nth(kind: &NthKind) -> bool {

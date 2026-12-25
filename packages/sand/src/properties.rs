@@ -82,6 +82,8 @@ properties! {
     ColumnCount "column-count" false Integer;
     ColumnGap "column-gap" false LengthPct;
     ColumnWidth "column-width" false LengthPct;
+    ContainerName "container-name" false Raw;
+    ContainerType "container-type" false Raw;
     Content "content" false Raw;
     Direction "direction" true Keyword;
     Display "display" false Keyword;
@@ -254,6 +256,7 @@ pub enum ShorthandId {
     GridArea,
     GridTemplate,
     Grid,
+    Container,
     All,
 }
 
@@ -266,6 +269,11 @@ pub enum CssWideKeyword {
     Revert,
     RevertLayer,
 }
+
+/// Values for the u8 stored in RareLayout::container_type.
+pub const CONTAINER_TYPE_NORMAL: u8 = 0;
+pub const CONTAINER_TYPE_INLINE_SIZE: u8 = 1;
+pub const CONTAINER_TYPE_SIZE: u8 = 2;
 
 /// Value grammar family used for validation and computed-value storage.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -344,6 +352,7 @@ static SHORTHANDS: &[(&str, ShorthandId)] = &[
     ("grid-area", ShorthandId::GridArea),
     ("grid-template", ShorthandId::GridTemplate),
     ("grid", ShorthandId::Grid),
+    ("container", ShorthandId::Container),
     ("all", ShorthandId::All),
 ];
 
@@ -442,6 +451,7 @@ pub fn lookup_shorthand(name: &str) -> Option<ShorthandId> {
     let candidates: &[(&str, ShorthandId)] = match (bytes.len(), bytes[0].to_ascii_lowercase()) {
         (3, b'a') => &[("all", All)],
         (3, b'g') => &[("gap", Gap)],
+        (9, b'c') => &[("container", Container)],
         (4, b'f') => &[("font", Font), ("flex", Flex)],
         (4, b'g') => &[("grid", Grid)],
         (5, b'i') => &[("inset", Inset)],

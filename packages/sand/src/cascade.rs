@@ -21,12 +21,14 @@ use crate::cascade::rule_index::{
     expand_raw_decl, with_ascii_lower, AttrShareKind, CascadeKey, CompiledValue, IndexedDecl,
     IndexedRule, Origin, RuleBuckets, RuleIndex,
 };
-use crate::computed::{DisplayMode, StyleId, StylePool};
-use crate::cssom::container::{eval_compiled_container_query, ContainerMetrics};
+use crate::computed::{DisplayMode, FontFamilyId, StyleId, StylePool};
+use crate::cssom::container::{
+    eval_compiled_container_condition, ContainerMetrics, ContainerRequirement,
+};
 use crate::dom::{DomView, ElementState, FontMetrics, MediaEnv, NodeId};
 use crate::hints::{collect_presentational_hints_into, is_presentational_hint_attr};
 use crate::limits::{SandConfig, StyleLimits};
-use crate::properties::{ExpandedDecl, PropertyId};
+use crate::properties::{ExpandedDecl, PropertyId, CONTAINER_TYPE_NORMAL, CONTAINER_TYPE_SIZE};
 use crate::selectors::matches_selector_with_has_cache;
 use crate::selectors::{
     scan_doc_presence, AncestorFilter, CompiledSelector, DocPresence, InvalidationScope,
@@ -239,6 +241,13 @@ fn resolve_env<M: MediaEnv, F: FontMetrics>(media: &M, fonts: &F) -> ResolveEnv 
 }
 
 #[derive(Clone, Copy)]
+struct ContainerEntry {
+    node: NodeId,
+    kind: u8,
+    names: FontFamilyId,
+}
+
+#[derive(Clone, Copy)]
 struct ShareKey {
     parent_equiv: u32,
     parent_style: StyleId,
@@ -248,6 +257,7 @@ struct ShareKey {
     inline_hash: u64,
     attr_hash: u64,
     pos_bits: u8,
+    container_chain: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -319,6 +329,7 @@ struct ShareEntry {
     inline_hash: u64,
     attr_hash: u64,
     pos_bits: u8,
+    container_chain: u64,
     node: NodeId,
     style: StyleId,
     equiv_id: u32,
@@ -333,6 +344,7 @@ struct PostMatchEntry {
     parent_style: StyleId,
     parent_flex_grid: bool,
     inline_hash: u64,
+    container_chain: u64,
     node: NodeId,
     match_start: u32,
     match_len: u16,
@@ -344,6 +356,7 @@ struct PseudoMatchEntry {
     hash: u64,
     parent_style: StyleId,
     parent_flex_grid: bool,
+    container_chain: u64,
     pseudo: u8,
     match_start: u32,
     match_len: u16,
@@ -359,6 +372,7 @@ struct EquivEntry {
     state: ElementState,
     attr_hash: u64,
     pos_bits: u8,
+    container_chain: u64,
     node: NodeId,
     equiv_id: u32,
 }
@@ -372,6 +386,7 @@ struct Frame {
     next: Option<NodeId>,
     depth: u32,
     scope_undo_len: usize,
+    container_undo_len: usize,
     anc_structural: bool,
     parent_structural: bool,
     table_has_cellpadding: bool,
@@ -398,6 +413,7 @@ impl Frame {
             next: Some(node),
             depth,
             scope_undo_len,
+            container_undo_len: 0,
             anc_structural,
             parent_structural: false,
             table_has_cellpadding: false,
@@ -416,6 +432,7 @@ fn push_frame(
     node: NodeId,
     depth: u32,
     scope_undo_len: usize,
+    container_undo_len: usize,
     anc_structural: bool,
     table_has_cellpadding: bool,
     parent_structural: bool,
@@ -429,10 +446,23 @@ fn push_frame(
         next: Some(node),
         depth,
         scope_undo_len,
+        container_undo_len,
         anc_structural,
         parent_structural,
         table_has_cellpadding,
     });
+}
+
+fn container_info(pool: &StylePool, style: StyleId) -> Option<(u8, FontFamilyId)> {
+    let rare = pool.rare_layout(pool.get(style).rare_layout);
+    let kind = rare.container_type;
+    let names = rare.container_name;
+    let is_normal = kind == CONTAINER_TYPE_NORMAL;
+    (!is_normal || !pool.font_families(names).is_empty()).then_some((kind, names))
+}
+
+fn names_contain(pool: &StylePool, names: FontFamilyId, query: &str) -> bool {
+    pool.font_families(names).iter().any(|name| name == query)
 }
 
 struct Resolver<'a, D: DomView> {
@@ -469,6 +499,9 @@ struct Resolver<'a, D: DomView> {
     doc_bloom: Option<AncestorFilter>,
     scope_stacks: Vec<SmallVec<[u32; 4]>>,
     scope_undo: Vec<usize>,
+    container_stack: Vec<ContainerEntry>,
+    /// Innermost container's node id plus one, or zero. It fixes the whole chain exactly.
+    container_chain_id: u64,
     node_path: Vec<NodeId>,
     current_depth: u32,
     has_scopes: bool,
@@ -532,12 +565,32 @@ impl<'a, D: DomView> Resolver<'a, D> {
             doc_bloom: presence.bloom,
             scope_stacks: vec![SmallVec::new(); index.scopes.len()],
             scope_undo: Vec::new(),
+            container_stack: Vec::new(),
+            container_chain_id: 0,
             node_path: Vec::new(),
             current_depth: 0,
             has_scopes: !index.scopes.is_empty(),
             has_lazy_rules,
             track_ancestor_filter,
         }
+    }
+
+    fn push_container(&mut self, node: NodeId, pool: &StylePool, style: StyleId) {
+        let Some((kind, names)) = container_info(pool, style) else {
+            return;
+        };
+        self.container_chain_id = u64::from(node.0) + 1;
+        self.container_stack
+            .push(ContainerEntry { node, kind, names });
+    }
+
+    fn pop_containers_to(&mut self, target: usize) {
+        if self.container_stack.len() <= target {
+            return;
+        }
+        self.container_stack.truncate(target);
+        let innermost = self.container_stack.last();
+        self.container_chain_id = innermost.map_or(0, |entry| u64::from(entry.node.0) + 1);
     }
 
     fn ensure_rule_decls(&mut self, rule_idx: usize) {
@@ -581,17 +634,25 @@ impl<'a, D: DomView> Resolver<'a, D> {
     fn walk_stack(&mut self, stack: &mut Vec<Frame>, styles: &mut DocumentStyles) -> usize {
         let mut visited = 0usize;
         let has_scopes = self.has_scopes;
+        let has_containers = self.index.has_container_rules;
         let has_sibling_cond = self.index.has_sibling_cond;
         while let Some(frame) = stack.last_mut() {
             let Some(node) = frame.next else {
                 if let Some(popped) = stack.pop() {
                     self.pop_scopes_to(popped.scope_undo_len);
+                    if has_containers {
+                        self.pop_containers_to(popped.container_undo_len);
+                    }
                 }
                 continue;
             };
             if has_scopes {
                 self.pop_scopes_to(frame.scope_undo_len);
                 frame.scope_undo_len = self.scope_undo.len();
+            }
+            if has_containers {
+                self.pop_containers_to(frame.container_undo_len);
+                frame.container_undo_len = self.container_stack.len();
             }
             let (depth, filter, sibling_bloom) = (frame.depth, frame.filter, frame.sibling_bloom);
             let pushed =
@@ -636,6 +697,10 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 (display != DisplayMode::Contents).then_some(is_flex_grid(display))
             })
             .unwrap_or(false);
+        if self.index.has_container_rules {
+            self.container_stack.clear();
+            self.container_chain_id = 0;
+        }
         let mut filter = AncestorFilter::new();
         let mut lower = String::new();
         let mut table_has_cellpadding = false;
@@ -644,6 +709,10 @@ impl<'a, D: DomView> Resolver<'a, D> {
         for (index, &node) in chain.iter().rev().enumerate() {
             let depth = index as u32 + 1;
             if dom.is_element(node) {
+                if self.index.has_container_rules {
+                    let style = styles.style_for(node.as_usize());
+                    self.push_container(node, &styles.pool, style);
+                }
                 if self.has_scopes {
                     self.set_path_node(node, depth);
                     self.enter_scopes(node, depth, filter);
@@ -673,6 +742,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             next: None,
             depth: root_depth,
             scope_undo_len: 0,
+            container_undo_len: 0,
             anc_structural,
             parent_structural,
             table_has_cellpadding,
@@ -723,6 +793,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                     child,
                     depth + 1,
                     undo_len,
+                    self.container_stack.len(),
                     anc_structural,
                     table_has_cellpadding,
                     false,
@@ -775,6 +846,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             inline_hash: attr_scan.inline_hash,
             attr_hash: attr_scan.attr_key.unwrap_or(0),
             pos_bits,
+            container_chain: self.container_chain_id,
         };
         let hit = if shareable {
             let slot = share_slot(&key) & self.share_mask;
@@ -794,6 +866,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                     key.state,
                     key.attr_hash,
                     key.pos_bits,
+                    key.container_chain,
                 )
             } else {
                 entry_equiv
@@ -812,6 +885,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
         };
         if let Some(slot) = styles.node_styles.get_mut(node.as_usize()) {
             *slot = style;
+        }
+        if self.index.has_container_rules {
+            self.push_container(node, &styles.pool, style);
         }
         if let Some(child) = first_child {
             let child_filter = filter.union(class_scan.bloom);
@@ -840,6 +916,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 child,
                 depth + 1,
                 undo_len,
+                self.container_stack.len(),
                 child_anc_structural,
                 child_table_has_cellpadding,
                 class_scan.triggers_parent_structural,
@@ -880,7 +957,14 @@ impl<'a, D: DomView> Resolver<'a, D> {
             is_flex_grid(display)
         };
         if self.index.has_pseudo_rules {
+            let before = self.container_stack.len();
+            if self.index.has_container_rules {
+                self.push_container(node, &styles.pool, style);
+            }
             self.resolve_pseudo_styles(node, filter, style, styles, key.state, child_flex_grid);
+            if self.index.has_container_rules {
+                self.pop_containers_to(before);
+            }
         }
         let my_equiv = if !flags.has(MissFlags::HAS_CHILDREN) {
             0
@@ -893,11 +977,15 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 key.state,
                 key.attr_hash,
                 key.pos_bits,
+                key.container_chain,
             )
         } else {
             self.alloc_equiv()
         };
-        if flags.has(MissFlags::SHAREABLE) {
+        let skip_share = self.index.has_container_rules
+            && container_info(&styles.pool, style)
+                .is_some_and(|(kind, _)| kind != CONTAINER_TYPE_NORMAL);
+        if flags.has(MissFlags::SHAREABLE) && !skip_share {
             self.store_miss_share(node, key, styles, style, my_equiv);
         }
         u64::from(style.0) | (u64::from(my_equiv) << 32)
@@ -945,6 +1033,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             inline_hash: key.inline_hash,
             attr_hash: key.attr_hash,
             pos_bits: key.pos_bits,
+            container_chain: key.container_chain,
             node,
             style,
             equiv_id,
@@ -1090,6 +1179,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 && entry.fingerprint == key.fingerprint
                 && entry.attr_hash == key.attr_hash
                 && entry.pos_bits == key.pos_bits
+                && entry.container_chain == key.container_chain
                 && self.dom.tag_name(entry.node) == self.dom.tag_name(node)
                 && same_classes_filtered(
                     self.dom,
@@ -1141,6 +1231,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         state: ElementState,
         attr_hash: u64,
         pos_bits: u8,
+        container_chain: u64,
     ) -> u32 {
         let hash = self.equiv_hash(
             node,
@@ -1150,6 +1241,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             state,
             attr_hash,
             pos_bits,
+            container_chain,
         );
         let slot = (hash as usize) & (self.equiv_cache.len() - 1);
         let cached = self.equiv_cache.get(slot).copied().flatten();
@@ -1162,6 +1254,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                     && entry.state == state
                     && entry.attr_hash == attr_hash
                     && entry.pos_bits == pos_bits
+                    && entry.container_chain == container_chain
                     && self.same_hashed_attrs(attr_hash, entry.node, node)
                     && self.same_equiv_features(entry.node, node) =>
             {
@@ -1182,6 +1275,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 state,
                 attr_hash,
                 pos_bits,
+                container_chain,
                 node,
                 equiv_id,
             });
@@ -1199,12 +1293,13 @@ impl<'a, D: DomView> Resolver<'a, D> {
         state: ElementState,
         attr_hash: u64,
         pos_bits: u8,
+        container_chain: u64,
     ) -> u32 {
         let mut hash = u64::from(parent_equiv).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         hash ^= u64::from(style.0).rotate_left(32);
         hash ^= u64::from(parent_flex_grid) << 63;
         hash = (hash ^ u64::from(state.0)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        hash ^= attr_hash.rotate_left(23);
+        hash ^= attr_hash.rotate_left(23) ^ container_chain.rotate_left(37);
         if self.index.has_universal_pos_pseudo {
             hash ^= u64::from(pos_bits) << 56;
         }
@@ -1370,9 +1465,15 @@ impl<'a, D: DomView> Resolver<'a, D> {
             };
             matched.push((idx, hops));
         }
+        let container_chain = self.container_chain_id;
         let post_cacheable = self.hints.is_empty() && matched.len() <= 64;
-        let post_hash =
-            post_match_hash(parent_style, parent_flex_grid, inline_hash, &matched) as u32;
+        let post_hash = post_match_hash(
+            parent_style,
+            parent_flex_grid,
+            inline_hash,
+            container_chain,
+            &matched,
+        ) as u32;
         let post_slot = (post_hash as usize) & self.post_mask;
         if post_cacheable {
             let hit = self.lookup_post_match(
@@ -1380,6 +1481,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 parent_style,
                 parent_flex_grid,
                 inline_hash,
+                container_chain,
                 node,
                 &matched,
             );
@@ -1397,6 +1499,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                     parent_style,
                     parent_flex_grid,
                     inline_hash,
+                    container_chain,
                     node,
                     match_start,
                     match_len: matched.len() as u16,
@@ -1498,6 +1601,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         parent_style: StyleId,
         parent_flex_grid: bool,
         inline_hash: u64,
+        container_chain: u64,
         node: NodeId,
         matched: &[(u32, u16)],
     ) -> Option<StyleId> {
@@ -1509,6 +1613,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             && entry.parent_style == parent_style
             && entry.parent_flex_grid == parent_flex_grid
             && entry.inline_hash == inline_hash
+            && entry.container_chain == container_chain
             && self.post_arena.get(start..end) == Some(matched)
             && (inline_hash == 0
                 || self.dom.inline_style(entry.node) == self.dom.inline_style(node));
@@ -1598,26 +1703,51 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let Some(query) = rule.container_query.as_ref() else {
             return true;
         };
-        let (width, height) = (self.env.viewport_width, self.env.viewport_height);
-        let metrics = ContainerMetrics {
-            name: None,
-            width: Some(width),
-            height: Some(height),
-            inline_size: Some(width),
-            block_size: Some(height),
+        let requirement = query.type_requirement();
+        let query_name = query.name.as_deref();
+        let selected = match requirement {
+            ContainerRequirement::StyleOnly => {
+                let named = query_name.is_none_or(|name| {
+                    self.container_stack
+                        .iter()
+                        .rev()
+                        .any(|entry| names_contain(pool, entry.names, name))
+                });
+                if !named {
+                    return false;
+                }
+                None
+            }
+            ContainerRequirement::InlineSize | ContainerRequirement::Size => {
+                let found = self.container_stack.iter().rev().find(|entry| {
+                    let kind_ok = match requirement {
+                        ContainerRequirement::Size => entry.kind == CONTAINER_TYPE_SIZE,
+                        _ => entry.kind != CONTAINER_TYPE_NORMAL,
+                    };
+                    kind_ok && query_name.is_none_or(|name| names_contain(pool, entry.names, name))
+                });
+                let Some(entry) = found else {
+                    return false;
+                };
+                Some(entry)
+            }
         };
-        fn no_lookup(_: &str) -> Option<&'static str> {
-            None
-        }
-        if !query.has_style_queries() {
-            return eval_compiled_container_query(query, &[metrics], &no_lookup, self.limits);
-        }
+        let metrics = selected.map_or_else(ContainerMetrics::default, |entry| {
+            let (width, height) = self.dom.container_size(entry.node).unwrap_or((0.0, 0.0));
+            ContainerMetrics {
+                name: None,
+                width: Some(width),
+                height: Some(height),
+                inline_size: Some(width),
+                block_size: Some(height),
+            }
+        });
         let custom = pool.get(parent_style).custom_props;
         let lookup = |name: &str| {
             pool.lookup_atom(name.trim())
                 .and_then(|atom| pool.get_custom_prop(custom, atom))
         };
-        eval_compiled_container_query(query, &[metrics], &lookup, self.limits)
+        eval_compiled_container_condition(query, &metrics, &lookup)
     }
 
     #[inline(never)]
@@ -1747,14 +1877,17 @@ impl<'a, D: DomView> Resolver<'a, D> {
             return;
         }
         let pseudo_slot = pseudo as u8;
+        let container_chain = self.container_chain_id;
         let seed = u64::from(parent_style.0).rotate_left(32)
             ^ u64::from(pseudo_slot)
+            ^ container_chain.rotate_left(19)
             ^ (u64::from(parent_flex_grid) << 40);
         let pseudo_hash = matched_hash(seed, &matched);
         if let Some(style) = self.lookup_pseudo_match(
             pseudo_hash,
             parent_style,
             parent_flex_grid,
+            container_chain,
             pseudo_slot,
             &matched,
         ) {
@@ -1811,6 +1944,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                         hash: pseudo_hash,
                         parent_style,
                         parent_flex_grid,
+                        container_chain,
                         pseudo: pseudo_slot,
                         match_start,
                         match_len,
@@ -1826,6 +1960,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         hash: u64,
         parent_style: StyleId,
         parent_flex_grid: bool,
+        container_chain: u64,
         pseudo: u8,
         matched: &[(u32, u16)],
     ) -> Option<StyleId> {
@@ -1836,6 +1971,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let same = entry.hash == hash
             && entry.parent_style == parent_style
             && entry.parent_flex_grid == parent_flex_grid
+            && entry.container_chain == container_chain
             && entry.pseudo == pseudo
             && self.pseudo_arena.get(start..end) == Some(matched);
         same.then_some(entry.style)
@@ -1965,10 +2101,12 @@ fn post_match_hash(
     parent_style: StyleId,
     parent_flex_grid: bool,
     inline_hash: u64,
+    container_chain: u64,
     matched: &[(u32, u16)],
 ) -> u64 {
     let seed = u64::from(parent_style.0).rotate_left(32)
         ^ inline_hash
+        ^ container_chain.rotate_left(21)
         ^ (u64::from(parent_flex_grid) << 40);
     matched_hash(seed, matched)
 }
@@ -1981,7 +2119,7 @@ fn share_slot(key: &ShareKey) -> usize {
     hash = hash.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ key.fingerprint;
     hash ^= key.inline_hash.rotate_left(17) ^ key.attr_hash.rotate_left(41);
     hash = hash.wrapping_mul(0x94D0_49BB_1331_11EB);
-    hash ^= u64::from(key.pos_bits) << 56;
+    hash ^= (u64::from(key.pos_bits) << 56) ^ key.container_chain.rotate_left(13);
     (hash ^ (hash >> 32)) as usize
 }
 
@@ -2863,26 +3001,97 @@ mod tests {
     }
 
     #[test]
-    fn container_query_matches_viewport_width() {
+    fn container_query_uses_layout_size_of_ancestor() {
         let mut dom = TestDom::new();
         let root = dom.root();
-        let card = element(&mut dom, root, "div", &[("class", "card")]);
-        let css = "@container (min-width: 400px) { .card { display: flex; } }";
-        let config = SandConfig::default();
-        let wide = DefaultMediaEnv {
-            width: 800.0,
-            height: 600.0,
-            ..Default::default()
-        };
-        let styles = resolve_document(&dom, &wide, &DefaultFontMetrics, &config, &[css]);
-        assert_eq!(computed(&styles, card).display, DisplayMode::Flex);
-        let narrow = DefaultMediaEnv {
-            width: 300.0,
-            height: 600.0,
-            ..Default::default()
-        };
-        let styles = resolve_document(&dom, &narrow, &DefaultFontMetrics, &config, &[css]);
-        assert_eq!(computed(&styles, card).display, DisplayMode::Inline);
+        let n = element(&mut dom, root, "div", &[("id", "n")]);
+        let b = element(&mut dom, n, "b", &[]);
+        let css = "#n { container-type: inline-size; } \
+                   @container (width < 720px) { #n b { display: flex; } }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(computed(&styles, b).display, DisplayMode::Flex);
+        dom.set_container_size(n, (800.0, 0.0));
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(computed(&styles, b).display, DisplayMode::Inline);
+    }
+
+    #[test]
+    fn container_query_uses_nearest_ancestor_container() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let outer = element(&mut dom, root, "div", &[("class", "outer")]);
+        let inner = element(&mut dom, outer, "div", &[("class", "inner")]);
+        let b = element(&mut dom, inner, "b", &[]);
+        dom.set_container_size(outer, (800.0, 0.0));
+        dom.set_container_size(inner, (100.0, 0.0));
+        let css = ".outer, .inner { container-type: inline-size; } \
+                   @container (width > 700px) { .inner b { display: flex; } } \
+                   @container (width < 200px) { .inner b { display: grid; } }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(computed(&styles, b).display, DisplayMode::Grid);
+    }
+
+    #[test]
+    fn named_container_query_skips_unnamed_nearer_container() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let outer = element(&mut dom, root, "div", &[("class", "outer")]);
+        let inner = element(&mut dom, outer, "div", &[("class", "inner")]);
+        let b = element(&mut dom, inner, "b", &[]);
+        dom.set_container_size(outer, (800.0, 0.0));
+        dom.set_container_size(inner, (100.0, 0.0));
+        let css = ".outer { container: card / inline-size; } \
+                   .inner { container-type: inline-size; } \
+                   @container card (width > 700px) { .inner b { display: flex; } }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(computed(&styles, b).display, DisplayMode::Flex);
+    }
+
+    #[test]
+    fn height_query_skips_inline_size_container() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let outer = element(&mut dom, root, "div", &[("class", "outer")]);
+        let inner = element(&mut dom, outer, "div", &[("class", "inner")]);
+        let b = element(&mut dom, inner, "b", &[]);
+        dom.set_container_size(outer, (100.0, 300.0));
+        dom.set_container_size(inner, (800.0, 0.0));
+        let css = ".outer { container-type: size; } \
+                   .inner { container-type: inline-size; } \
+                   @container (height > 200px) { .inner b { display: flex; } }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(computed(&styles, b).display, DisplayMode::Flex);
+    }
+
+    #[test]
+    fn container_query_needs_an_ancestor_container() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let bare = element(&mut dom, root, "div", &[("id", "bare")]);
+        let b = element(&mut dom, bare, "b", &[]);
+        let n = element(&mut dom, root, "div", &[("id", "n")]);
+        let css = "#n { container-type: inline-size; } \
+                   @container (width < 720px) { #bare b { display: flex; } #n { display: flex; } }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(computed(&styles, b).display, DisplayMode::Inline);
+        assert_eq!(computed(&styles, n).display, DisplayMode::Inline);
+    }
+
+    #[test]
+    fn equal_subtrees_under_different_containers_do_not_share() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let first = element(&mut dom, root, "div", &[("class", "box")]);
+        let item_a = element(&mut dom, first, "span", &[("class", "item")]);
+        let second = element(&mut dom, root, "div", &[("class", "box")]);
+        let item_b = element(&mut dom, second, "span", &[("class", "item")]);
+        dom.set_container_size(first, (100.0, 0.0));
+        dom.set_container_size(second, (900.0, 0.0));
+        let css = ".box { container-type: inline-size; } \
+                   @container (width < 500px) { .item { display: flex; } }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(computed(&styles, item_a).display, DisplayMode::Flex);
+        assert_eq!(computed(&styles, item_b).display, DisplayMode::Inline);
     }
 
     #[test]

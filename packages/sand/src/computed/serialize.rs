@@ -6,6 +6,7 @@
 
 use crate::computed::types::*;
 use crate::computed::StylePool;
+use crate::values::calc::CalcNode;
 
 impl StylePool {
     pub fn serialize_property(&self, id: StyleId, prop: &str) -> Option<String> {
@@ -35,16 +36,16 @@ impl StylePool {
             "box-sizing" => style.box_sizing.as_str().to_owned(),
             "writing-mode" => style.writing_mode.as_str().to_owned(),
             "direction" => style.direction.as_str().to_owned(),
-            "width" => fmt_lpa(style.width),
-            "height" => fmt_lpa(style.height),
-            "margin-top" => fmt_lpa(style.margin[0]),
-            "margin-right" => fmt_lpa(style.margin[1]),
-            "margin-bottom" => fmt_lpa(style.margin[2]),
-            "margin-left" => fmt_lpa(style.margin[3]),
-            "padding-top" => fmt_lp(rare.padding[0]),
-            "padding-right" => fmt_lp(rare.padding[1]),
-            "padding-bottom" => fmt_lp(rare.padding[2]),
-            "padding-left" => fmt_lp(rare.padding[3]),
+            "width" => fmt_lpa(self, style.width),
+            "height" => fmt_lpa(self, style.height),
+            "margin-top" => fmt_lpa(self, style.margin[0]),
+            "margin-right" => fmt_lpa(self, style.margin[1]),
+            "margin-bottom" => fmt_lpa(self, style.margin[2]),
+            "margin-left" => fmt_lpa(self, style.margin[3]),
+            "padding-top" => fmt_lp(self, rare.padding[0]),
+            "padding-right" => fmt_lp(self, rare.padding[1]),
+            "padding-bottom" => fmt_lp(self, rare.padding[2]),
+            "padding-left" => fmt_lp(self, rare.padding[3]),
             "border-top-width" => fmt_px(style.border_width[0]),
             "border-right-width" => fmt_px(style.border_width[1]),
             "border-bottom-width" => fmt_px(style.border_width[2]),
@@ -75,15 +76,15 @@ impl StylePool {
             "flex-wrap" => rare.flex_wrap.as_str().to_owned(),
             "flex-grow" => fmt_num(rare.flex_grow),
             "flex-shrink" => fmt_num(rare.flex_shrink),
-            "flex-basis" => fmt_lpa(rare.flex_basis),
+            "flex-basis" => fmt_lpa(self, rare.flex_basis),
             "align-items" => rare.align_items.as_str().to_owned(),
             "align-self" => rare.align_self.as_str().to_owned(),
             "align-content" => rare.align_content.as_str().to_owned(),
             "justify-content" => rare.justify_content.as_str().to_owned(),
             "justify-items" => rare.justify_items.as_str().to_owned(),
             "justify-self" => rare.justify_self.as_str().to_owned(),
-            "row-gap" => fmt_lp(rare.row_gap),
-            "column-gap" => fmt_lp(rare.column_gap),
+            "row-gap" => fmt_lp(self, rare.row_gap),
+            "column-gap" => fmt_lp(self, rare.column_gap),
             "outline-width" => fmt_px(paint.outline_width),
             "outline-style" => paint.outline_style.as_str().to_owned(),
             "outline-color" => fmt_opt_color(paint.outline_color),
@@ -106,17 +107,18 @@ fn fmt_px(value: f32) -> String {
     format!("{}px", fmt_num(value))
 }
 
-fn fmt_lp(value: LengthPct) -> String {
+fn fmt_lp(pool: &StylePool, value: LengthPct) -> String {
     match value {
         LengthPct::Px(px) => fmt_px(px),
         LengthPct::Pct(pct) => format!("{}%", fmt_num(pct)),
         LengthPct::Calc { px, pct } => {
             format!("calc({}px + {}%)", fmt_num(px), fmt_num(pct))
         }
+        LengthPct::Expr(id) => fmt_calc(pool.calc_expr(id)),
     }
 }
 
-fn fmt_lpa(value: LengthPctAuto) -> String {
+fn fmt_lpa(pool: &StylePool, value: LengthPctAuto) -> String {
     match value {
         LengthPctAuto::Auto => "auto".to_owned(),
         LengthPctAuto::Px(px) => fmt_px(px),
@@ -124,10 +126,39 @@ fn fmt_lpa(value: LengthPctAuto) -> String {
         LengthPctAuto::Calc { px, pct } => {
             format!("calc({}px + {}%)", fmt_num(px), fmt_num(pct))
         }
+        LengthPctAuto::Expr(id) => fmt_calc(pool.calc_expr(id)),
         LengthPctAuto::MinContent => "min-content".to_owned(),
         LengthPctAuto::MaxContent => "max-content".to_owned(),
         LengthPctAuto::FitContent => "fit-content".to_owned(),
     }
+}
+
+fn fmt_calc(node: &CalcNode) -> String {
+    match node {
+        CalcNode::Linear { px, pct } => {
+            if *pct == 0.0 {
+                fmt_px(*px)
+            } else if *px == 0.0 {
+                format!("{}%", fmt_num(*pct))
+            } else {
+                format!("calc({}px + {}%)", fmt_num(*px), fmt_num(*pct))
+            }
+        }
+        CalcNode::Min(items) => format!("min({})", fmt_calc_list(items)),
+        CalcNode::Max(items) => format!("max({})", fmt_calc_list(items)),
+        CalcNode::Sum(items) => format!("calc({})", fmt_calc_list_sep(items, " + ")),
+        CalcNode::Scale { factor, child } => {
+            format!("calc({} * {})", fmt_num(*factor), fmt_calc(child))
+        }
+    }
+}
+
+fn fmt_calc_list(items: &[CalcNode]) -> String {
+    fmt_calc_list_sep(items, ", ")
+}
+
+fn fmt_calc_list_sep(items: &[CalcNode], sep: &str) -> String {
+    items.iter().map(fmt_calc).collect::<Vec<_>>().join(sep)
 }
 
 fn fmt_color(color: Rgba8) -> String {

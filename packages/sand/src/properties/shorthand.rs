@@ -183,6 +183,7 @@ longhands! {
     GridTemplate "grid-template" => [GridTemplateAreas, GridTemplateRows, GridTemplateColumns];
     Grid "grid" => [GridTemplateAreas, GridTemplateRows, GridTemplateColumns, GridAutoFlow,
         GridAutoRows, GridAutoColumns];
+    Container "container" => [ContainerName, ContainerType];
 }
 
 /// Canonical lowercase name and longhands for a shorthand property name.
@@ -306,6 +307,7 @@ fn expand_tokens(
         TextDecoration => expand_text_decoration(tokens, out),
         ListStyle => expand_list_style(tokens, out),
         GridArea => expand_grid_area(tokens, out),
+        Container => expand_container(tokens, out),
         GridTemplate | Grid | All => None,
     }
 }
@@ -634,6 +636,27 @@ fn split_slash_parts(tokens: &[&str]) -> Option<Vec<String>> {
         parts.push(group.join(" "));
     }
     Some(parts)
+}
+
+fn expand_container(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
+    let parts = split_slash_parts(tokens)?;
+    let (names, kind) = match parts.as_slice() {
+        [names] => (names.as_str(), "normal"),
+        [names, kind] => (names.as_str(), kind.as_str()),
+        _ => return None,
+    };
+    if !keyword_in(kind, &["normal", "size", "inline-size"]) {
+        return None;
+    }
+    let none = names
+        .split_ascii_whitespace()
+        .any(|tok| tok.eq_ignore_ascii_case("none"));
+    if none && names.contains(' ') {
+        return None;
+    }
+    out.push(decl(ContainerName, names));
+    out.push(decl(ContainerType, kind));
+    Some(())
 }
 
 fn is_custom_ident(tok: &str) -> bool {

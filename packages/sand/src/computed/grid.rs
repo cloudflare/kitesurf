@@ -66,6 +66,11 @@ fn hash_length_pct<H: Hasher>(state: &mut H, value: &LengthPct) {
         LengthPct::Px(v) => (0u8, *v, 0.0),
         LengthPct::Pct(v) => (1u8, 0.0, *v),
         LengthPct::Calc { px, pct } => (2u8, *px, *pct),
+        LengthPct::Expr(id) => {
+            state.write_u8(3);
+            state.write_u32(id.0);
+            return;
+        }
     };
     (tag, canon_f32(first).to_bits(), canon_f32(second).to_bits()).hash(state);
 }

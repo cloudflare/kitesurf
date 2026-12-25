@@ -142,12 +142,17 @@ impl StyleId {
     pub const INITIAL: Self = Self(0);
 }
 
-/// Length with pixels, percentage, or a calc sum of both.
+/// Interned id of a basis-dependent calc expression in the style pool.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub struct CalcExprId(pub u32);
+
+/// Length with pixels, percentage, a calc sum of both, or an expression.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LengthPct {
     Px(f32),
     Pct(f32),
     Calc { px: f32, pct: f32 },
+    Expr(CalcExprId),
 }
 
 impl Default for LengthPct {
@@ -171,12 +176,14 @@ impl FieldOps for LengthPct {
                 px: canon_f32(px),
                 pct: canon_f32(pct),
             },
+            Self::Expr(id) => Self::Expr(id),
         }
     }
     fn is_canonical(&self) -> bool {
         match *self {
             Self::Px(px) | Self::Pct(px) => is_canonical_f32(px),
             Self::Calc { px, pct } => is_canonical_f32(px) && is_canonical_f32(pct),
+            Self::Expr(_) => true,
         }
     }
     fn hash_field<H: Hasher>(&self, state: &mut H) {
@@ -184,6 +191,11 @@ impl FieldOps for LengthPct {
             Self::Px(px) => (0, px, 0.0),
             Self::Pct(pct) => (1, 0.0, pct),
             Self::Calc { px, pct } => (2, px, pct),
+            Self::Expr(id) => {
+                state.write_u8(3);
+                state.write_u32(id.0);
+                return;
+            }
         };
         hash_length(state, tag, px, pct);
     }
@@ -200,6 +212,7 @@ pub enum LengthPctAuto {
         px: f32,
         pct: f32,
     },
+    Expr(CalcExprId),
     MinContent,
     MaxContent,
     FitContent,
@@ -221,7 +234,9 @@ impl FieldOps for LengthPctAuto {
         match *self {
             Self::Px(px) | Self::Pct(px) => is_canonical_f32(px),
             Self::Calc { px, pct } => is_canonical_f32(px) && is_canonical_f32(pct),
-            Self::Auto | Self::MinContent | Self::MaxContent | Self::FitContent => true,
+            Self::Auto | Self::Expr(_) | Self::MinContent | Self::MaxContent | Self::FitContent => {
+                true
+            }
         }
     }
     fn hash_field<H: Hasher>(&self, state: &mut H) {
@@ -230,6 +245,11 @@ impl FieldOps for LengthPctAuto {
             Self::Px(px) => (1, px, 0.0),
             Self::Pct(pct) => (2, 0.0, pct),
             Self::Calc { px, pct } => (3, px, pct),
+            Self::Expr(id) => {
+                state.write_u8(7);
+                state.write_u32(id.0);
+                return;
+            }
             Self::MinContent => (4, 0.0, 0.0),
             Self::MaxContent => (5, 0.0, 0.0),
             Self::FitContent => (6, 0.0, 0.0),
@@ -664,6 +684,7 @@ style_struct! {
         list_style_type: ListStyleType = ListStyleType::Disc,
         column_count: u16 = 0, column_width: Option<f32> = None,
         orphans: u8 = 2, widows: u8 = 2, grid: GridStyleId = GridStyleId(0),
+        container_type: u8 = 0, container_name: FontFamilyId = FontFamilyId(0),
     }
 }
 
@@ -715,6 +736,7 @@ impl PaintStyle {
 }
 
 const _: () = assert!(std::mem::size_of::<ComputedBox>() <= 192);
+const _: () = assert!(std::mem::size_of::<LengthPct>() == 12);
 
 #[cfg(target_pointer_width = "32")]
 const _: () = assert!(std::mem::size_of::<ComputedBox>() <= 168);

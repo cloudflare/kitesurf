@@ -404,6 +404,7 @@ fn op_matrix(op: &TransformOp, box_w: f32, box_h: f32) -> [f32; 6] {
         LengthPct::Px(px) => px,
         LengthPct::Pct(pct) => pct * 0.01 * basis,
         LengthPct::Calc { px, pct } => px + pct * 0.01 * basis,
+        LengthPct::Expr(_) => 0.0,
     };
     let translate = |x: f32, y: f32| [1.0, 0.0, 0.0, 1.0, x, y];
     let skew = |ax: f32, ay: f32| {

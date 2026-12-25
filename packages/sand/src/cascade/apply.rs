@@ -31,7 +31,7 @@ use crate::properties::{
     CssWideKeyword, ExpandedDecl, PropertyId,
 };
 use crate::values::var::try_borrow_simple_var;
-use crate::values::{substitute_vars, EvalContext};
+use crate::values::{parse_length_or_pct, substitute_vars, EvalContext, ResolvedLengthPct};
 
 /// Concrete media and font metrics extracted once per cascade pass.
 #[derive(Clone, Copy, Debug)]
@@ -1426,6 +1426,7 @@ fn apply_compiled_length(
                 LengthPct::Px(px) => px.max(0.0),
                 LengthPct::Pct(pct) => ctx.font_size * (pct / 100.0),
                 LengthPct::Calc { px, pct } => (px + ctx.font_size * pct / 100.0).max(0.0),
+                LengthPct::Expr(_) => return false,
             };
             s.box_style.font_size = size;
             s.box_style.flags &= !FLAG_FONT_SIZE_DEFAULT;
@@ -1436,6 +1437,7 @@ fn apply_compiled_length(
                 LengthPct::Px(px) => px,
                 LengthPct::Pct(pct) => ctx.font_size * pct / 100.0,
                 LengthPct::Calc { px, pct } => px + ctx.font_size * pct / 100.0,
+                LengthPct::Expr(_) => return false,
             };
             if px < 0.0 {
                 return false;
@@ -1455,6 +1457,7 @@ fn length_auto(length: LengthPct) -> LengthPctAuto {
         LengthPct::Px(px) => LengthPctAuto::Px(px),
         LengthPct::Pct(pct) => LengthPctAuto::Pct(pct),
         LengthPct::Calc { px, pct } => LengthPctAuto::Calc { px, pct },
+        LengthPct::Expr(id) => LengthPctAuto::Expr(id),
     }
 }
 
@@ -1797,6 +1800,12 @@ fn copy_rare_or_paint(
         Widows => {
             s.rare_mut(pool).widows = r.widows;
         }
+        ContainerType => {
+            s.rare_mut(pool).container_type = r.container_type;
+        }
+        ContainerName => {
+            s.rare_mut(pool).container_name = r.container_name;
+        }
         Color => {
             s.paint_mut(pool).color = p.color;
         }
@@ -1951,32 +1960,32 @@ fn apply_one(
             }
         }
         Width => {
-            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits) {
+            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits, pool, prop) {
                 s.box_style.width = x;
             }
         }
         Height => {
-            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits) {
+            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits, pool, prop) {
                 s.box_style.height = x;
             }
         }
         MarginTop => {
-            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits) {
+            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits, pool, prop) {
                 s.box_style.margin[0] = x;
             }
         }
         MarginRight => {
-            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits) {
+            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits, pool, prop) {
                 s.box_style.margin[1] = x;
             }
         }
         MarginBottom => {
-            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits) {
+            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits, pool, prop) {
                 s.box_style.margin[2] = x;
             }
         }
         MarginLeft => {
-            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits) {
+            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits, pool, prop) {
                 s.box_style.margin[3] = x;
             }
         }
@@ -2067,6 +2076,17 @@ fn apply_one(
                 s.box_style.line_break = x;
             }
         }
+        ContainerType => {
+            if let Some(x) = parse::parse_container_type(v) {
+                s.rare_mut(pool).container_type = x;
+            }
+        }
+        ContainerName => {
+            if let Some(names) = parse::parse_container_name(v) {
+                let id = pool.intern_font_families(names);
+                s.rare_mut(pool).container_name = id;
+            }
+        }
         _ => apply_rare_or_paint(s, prop, v, ctx, env, limits, pool),
     }
 }
@@ -2080,67 +2100,67 @@ fn apply_rare_or_paint(
     ctx: &EvalContext,
     env: ResolveEnv,
     limits: &StyleLimits,
-    pool: &StylePool,
+    pool: &mut StylePool,
 ) {
     use PropertyId::*;
     match prop {
         PaddingTop => {
-            if let Some(x) = parse::parse_length_pct(v, ctx, limits) {
+            if let Some(x) = parse::parse_length_pct(v, ctx, limits, pool, prop) {
                 s.rare_mut(pool).padding[0] = x;
             }
         }
         PaddingRight => {
-            if let Some(x) = parse::parse_length_pct(v, ctx, limits) {
+            if let Some(x) = parse::parse_length_pct(v, ctx, limits, pool, prop) {
                 s.rare_mut(pool).padding[1] = x;
             }
         }
         PaddingBottom => {
-            if let Some(x) = parse::parse_length_pct(v, ctx, limits) {
+            if let Some(x) = parse::parse_length_pct(v, ctx, limits, pool, prop) {
                 s.rare_mut(pool).padding[2] = x;
             }
         }
         PaddingLeft => {
-            if let Some(x) = parse::parse_length_pct(v, ctx, limits) {
+            if let Some(x) = parse::parse_length_pct(v, ctx, limits, pool, prop) {
                 s.rare_mut(pool).padding[3] = x;
             }
         }
         Top => {
-            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits) {
+            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits, pool, prop) {
                 s.rare_mut(pool).inset[0] = x;
             }
         }
         Right => {
-            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits) {
+            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits, pool, prop) {
                 s.rare_mut(pool).inset[1] = x;
             }
         }
         Bottom => {
-            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits) {
+            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits, pool, prop) {
                 s.rare_mut(pool).inset[2] = x;
             }
         }
         Left => {
-            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits) {
+            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits, pool, prop) {
                 s.rare_mut(pool).inset[3] = x;
             }
         }
         MinWidth => {
-            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits) {
+            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits, pool, prop) {
                 s.rare_mut(pool).min_width = x;
             }
         }
         MinHeight => {
-            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits) {
+            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits, pool, prop) {
                 s.rare_mut(pool).min_height = x;
             }
         }
         MaxWidth => {
-            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits) {
+            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits, pool, prop) {
                 s.rare_mut(pool).max_width = x;
             }
         }
         MaxHeight => {
-            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits) {
+            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits, pool, prop) {
                 s.rare_mut(pool).max_height = x;
             }
         }
@@ -2186,7 +2206,7 @@ fn apply_rare_or_paint(
             }
         }
         FlexBasis => {
-            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits) {
+            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits, pool, prop) {
                 s.rare_mut(pool).flex_basis = x;
             }
         }
@@ -2221,12 +2241,12 @@ fn apply_rare_or_paint(
             }
         }
         RowGap => {
-            if let Some(x) = parse::parse_length_pct(v, ctx, limits) {
+            if let Some(x) = parse::parse_length_pct(v, ctx, limits, pool, prop) {
                 s.rare_mut(pool).row_gap = x;
             }
         }
         ColumnGap => {
-            if let Some(x) = parse::parse_length_pct(v, ctx, limits) {
+            if let Some(x) = parse::parse_length_pct(v, ctx, limits, pool, prop) {
                 s.rare_mut(pool).column_gap = x;
             }
         }
@@ -2243,7 +2263,7 @@ fn apply_cold_rare_or_paint(
     ctx: &EvalContext,
     env: ResolveEnv,
     limits: &StyleLimits,
-    pool: &StylePool,
+    pool: &mut StylePool,
 ) {
     use PropertyId::*;
     match prop {
@@ -2274,7 +2294,7 @@ fn apply_cold_rare_or_paint(
             }
         }
         TextIndent => {
-            if let Some(x) = parse::parse_length_pct(v, ctx, limits) {
+            if let Some(x) = parse::parse_length_pct(v, ctx, limits, pool, prop) {
                 s.rare_mut(pool).text_indent = x;
             }
         }
@@ -2319,7 +2339,7 @@ fn apply_paint(
     ctx: &EvalContext,
     env: ResolveEnv,
     limits: &StyleLimits,
-    pool: &StylePool,
+    pool: &mut StylePool,
 ) {
     use PropertyId::*;
     match prop {
@@ -2388,22 +2408,22 @@ fn apply_paint(
             }
         }
         BorderTopLeftRadius => {
-            if let Some(x) = parse::parse_length_pct(v, ctx, limits) {
+            if let Some(x) = parse::parse_length_pct(v, ctx, limits, pool, prop) {
                 s.paint_mut(pool).border_radius[0] = x;
             }
         }
         BorderTopRightRadius => {
-            if let Some(x) = parse::parse_length_pct(v, ctx, limits) {
+            if let Some(x) = parse::parse_length_pct(v, ctx, limits, pool, prop) {
                 s.paint_mut(pool).border_radius[1] = x;
             }
         }
         BorderBottomRightRadius => {
-            if let Some(x) = parse::parse_length_pct(v, ctx, limits) {
+            if let Some(x) = parse::parse_length_pct(v, ctx, limits, pool, prop) {
                 s.paint_mut(pool).border_radius[2] = x;
             }
         }
         BorderBottomLeftRadius => {
-            if let Some(x) = parse::parse_length_pct(v, ctx, limits) {
+            if let Some(x) = parse::parse_length_pct(v, ctx, limits, pool, prop) {
                 s.paint_mut(pool).border_radius[3] = x;
             }
         }
@@ -2565,8 +2585,8 @@ fn parse_spacing(v: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<f32
     if v.trim_ascii().eq_ignore_ascii_case("normal") {
         return Some(0.0);
     }
-    match parse::parse_length_pct(v, ctx, limits)? {
-        crate::computed::LengthPct::Px(px) => Some(px),
+    match parse_length_or_pct(v, ctx, limits)? {
+        ResolvedLengthPct::Px(px) => Some(px),
         _ => None,
     }
 }
@@ -2675,6 +2695,24 @@ mod tests {
         assert_eq!(style(css).2.float, FloatSide::None);
         let css = "div { float: left; position: relative; }";
         assert_eq!(style(css).2.float, FloatSide::Left);
+    }
+
+    #[test]
+    fn math_min_max_mix_applies_and_invalid_falls_back() {
+        let css = "div { width: 50px; width: min(10px, 50%); \
+                   max-height: min(10px, 50%); margin-left: calc(10px + min(5%, 20px)); \
+                   padding-top: clamp(100px, 50%, 300px); }";
+        let (styles, _, b) = style(css);
+        let LengthPctAuto::Expr(id) = b.width else {
+            panic!("width should be an expression");
+        };
+        assert_eq!(styles.pool.resolve_calc_expr(id, 100.0), 10.0);
+        assert!(matches!(b.margin[3], LengthPctAuto::Expr(_)));
+        let rare = styles.pool.rare_layout(b.rare_layout);
+        assert!(matches!(rare.max_height, LengthPctAuto::Expr(_)));
+        assert!(matches!(rare.padding[0], LengthPct::Expr(_)));
+        let css = "div { width: 50px; width: min(10px, 5); }";
+        assert_eq!(style(css).2.width, LengthPctAuto::Px(50.0));
     }
 
     #[test]

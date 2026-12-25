@@ -12,7 +12,9 @@ use sand::computed::grid::{
     TrackListItem as STrackItem, TrackRepeatCount as STrackCount, TrackSize as STrack,
 };
 use sand::computed::shadows_transforms::TransformOp;
-use sand::computed::{ComputedBox, EffectsStyle, LengthPct, LengthPctAuto, PaintStyle, RareLayout};
+use sand::computed::{
+    ComputedBox, EffectsStyle, LengthPct, LengthPctAuto, PaintStyle, RareLayout, StylePool,
+};
 use style::properties::ComputedValues;
 use style::typed_om::{MathValue, NumericValue, ToTyped, TypedValue};
 use style::values::computed::basic_shape::{BasicShape, ClipPath};
@@ -106,6 +108,7 @@ struct Sand<'a>(
     &'a PaintStyle,
     &'a GridStyle,
     &'a EffectsStyle,
+    &'a StylePool,
 );
 
 pub fn diff_document(doc: &Document, ad: &WaveDomAdapter, st: &DocumentStyles) -> OracleReport {
@@ -125,7 +128,7 @@ pub fn diff_document(doc: &Document, ad: &WaveDomAdapter, st: &DocumentStyles) -
         let e = st.pool.effects(p.effects);
         let path = element_path(doc, node);
         c.elements += 1;
-        compare_element(&mut c, &path, &cv, &Sand(b, r, p, g, e));
+        compare_element(&mut c, &path, &cv, &Sand(b, r, p, g, e, &st.pool));
     }
     c.finish()
 }
@@ -143,11 +146,12 @@ fn compare_element(c: &mut Collector, p: &str, cv: &ComputedValues, s: &Sand) {
     dbg(c, "box-sizing", p, &w.box_sizing, &b.box_sizing);
     dbg(c, "writing-mode", p, &w.writing_mode, &b.writing_mode);
     dbg(c, "direction", p, &w.direction, &b.direction);
-    len(c, "width", p, wa(w.width), sa(b.width));
-    len(c, "height", p, wa(w.height), sa(b.height));
+    let pool = s.5;
+    len(c, "width", p, wa(w.width), sa(b.width, pool));
+    len(c, "height", p, wa(w.height), sa(b.height, pool));
     for i in 0..4 {
-        len(c, MARGIN[i], p, wa(w.margin[i]), sa(b.margin[i]));
-        len(c, PADDING[i], p, wl(wr.padding[i]), sl(r.padding[i]));
+        len(c, MARGIN[i], p, wa(w.margin[i]), sa(b.margin[i], pool));
+        len(c, PADDING[i], p, wl(wr.padding[i]), sl(r.padding[i], pool));
     }
     let border = computed_border_widths(cv);
     let edges = [border.top, border.right, border.bottom, border.left];
@@ -189,7 +193,7 @@ fn compare_element(c: &mut Collector, p: &str, cv: &ComputedValues, s: &Sand) {
     let ow = stylo_outline_width(cv);
     num(c, "outline-width", p, ow, pt.outline_width, 0.01);
     compare_sizing(c, p, &w, s);
-    compare_flex(c, p, &w, r);
+    compare_flex(c, p, &w, s);
     compare_text(c, p, &w, s);
     compare_table(c, p, &w, r);
     compare_paint(c, p, cv, pt);
@@ -199,18 +203,39 @@ fn compare_element(c: &mut Collector, p: &str, cv: &ComputedValues, s: &Sand) {
 
 fn compare_sizing(c: &mut Collector, p: &str, w: &BoxStyle, s: &Sand) {
     let r = s.1;
-    len(c, "min-width", p, wa(w.min_width()), sa(r.min_width));
-    len(c, "min-height", p, wa(w.min_height()), sa(r.min_height));
-    len(c, "max-width", p, wa(w.max_width()), sa(r.max_width));
-    len(c, "max-height", p, wa(w.max_height()), sa(r.max_height));
+    let pool = s.5;
+    len(c, "min-width", p, wa(w.min_width()), sa(r.min_width, pool));
+    len(
+        c,
+        "min-height",
+        p,
+        wa(w.min_height()),
+        sa(r.min_height, pool),
+    );
+    len(c, "max-width", p, wa(w.max_width()), sa(r.max_width, pool));
+    len(
+        c,
+        "max-height",
+        p,
+        wa(w.max_height()),
+        sa(r.max_height, pool),
+    );
     let inset = w.inset();
     for i in 0..4 {
-        len(c, INSET[i], p, wa(inset[i]), sa(r.inset[i]));
+        len(c, INSET[i], p, wa(inset[i]), sa(r.inset[i], pool));
     }
 }
 
-fn compare_flex(c: &mut Collector, p: &str, w: &BoxStyle, r: &RareLayout) {
-    len(c, "flex-basis", p, wa(w.flex_basis()), sa(r.flex_basis));
+fn compare_flex(c: &mut Collector, p: &str, w: &BoxStyle, s: &Sand) {
+    let r = s.1;
+    let pool = s.5;
+    len(
+        c,
+        "flex-basis",
+        p,
+        wa(w.flex_basis()),
+        sa(r.flex_basis, pool),
+    );
     dbg(c, "align-items", p, &w.align_items(), &r.align_items);
     dbg(c, "align-self", p, &w.align_self(), &r.align_self);
     dbg(c, "align-content", p, &w.align_content(), &r.align_content);
@@ -223,8 +248,14 @@ fn compare_flex(c: &mut Collector, p: &str, w: &BoxStyle, r: &RareLayout) {
     );
     dbg(c, "justify-items", p, &w.justify_items(), &r.justify_items);
     dbg(c, "justify-self", p, &w.justify_self(), &r.justify_self);
-    len(c, "row-gap", p, wl(w.row_gap()), sl(r.row_gap));
-    len(c, "column-gap", p, wl(w.column_gap()), sl(r.column_gap));
+    len(c, "row-gap", p, wl(w.row_gap()), sl(r.row_gap, pool));
+    len(
+        c,
+        "column-gap",
+        p,
+        wl(w.column_gap()),
+        sl(r.column_gap, pool),
+    );
 }
 
 fn compare_text(c: &mut Collector, p: &str, w: &BoxStyle, s: &Sand) {
@@ -238,7 +269,13 @@ fn compare_text(c: &mut Collector, p: &str, w: &BoxStyle, s: &Sand) {
         0.01,
     );
     num(c, "word-spacing", p, w.word_spacing(), r.word_spacing, 0.01);
-    len(c, "text-indent", p, wl(w.text_indent()), sl(r.text_indent));
+    len(
+        c,
+        "text-indent",
+        p,
+        wl(w.text_indent()),
+        sl(r.text_indent, s.5),
+    );
     num(c, "tab-size", p, w.tab_size(), r.tab_size, 0.01);
     let sand_wb = if s.0.word_break == sand::computed::WordBreak::BreakWord {
         sand::computed::WordBreak::Normal
@@ -311,14 +348,14 @@ fn compare_grid(c: &mut Collector, p: &str, w: &BoxStyle, s: &Sand) {
         "grid-template-columns",
         p,
         &cols,
-        &sand_tracks(&g.template_columns),
+        &sand_tracks(&g.template_columns, s.5),
     );
     txt(
         c,
         "grid-template-rows",
         p,
         &rows,
-        &sand_tracks(&g.template_rows),
+        &sand_tracks(&g.template_rows, s.5),
     );
     let (cs, ce) = w.grid_column();
     let (rs, re) = w.grid_row();
@@ -425,39 +462,47 @@ fn wave_track(track: &WTrack) -> String {
     }
 }
 
-fn sand_tracks(list: &STrackList) -> String {
+fn sand_tracks(list: &STrackList, pool: &StylePool) -> String {
     match list {
         STrackList::None => String::new(),
         STrackList::Subgrid => "subgrid".to_owned(),
-        STrackList::Tracks(items) => items.iter().map(sand_item).collect::<Vec<_>>().join(" "),
+        STrackList::Tracks(items) => items
+            .iter()
+            .map(|item| sand_item(item, pool))
+            .collect::<Vec<_>>()
+            .join(" "),
     }
 }
 
-fn sand_item(item: &STrackItem) -> String {
+fn sand_item(item: &STrackItem, pool: &StylePool) -> String {
     match item {
-        STrackItem::Track(size) => sand_track(size),
+        STrackItem::Track(size) => sand_track(size, pool),
         STrackItem::Repeat(STrackCount::Count(n), sizes) => (0..*n)
-            .map(|_| sand_list(sizes))
+            .map(|_| sand_list(sizes, pool))
             .collect::<Vec<_>>()
             .join(" "),
         STrackItem::Repeat(STrackCount::AutoFill, sizes) => {
-            format!("repeat(auto-fill, {})", sand_list(sizes))
+            format!("repeat(auto-fill, {})", sand_list(sizes, pool))
         }
         STrackItem::Repeat(STrackCount::AutoFit, sizes) => {
-            format!("repeat(auto-fit, {})", sand_list(sizes))
+            format!("repeat(auto-fit, {})", sand_list(sizes, pool))
         }
     }
 }
 
-fn sand_list(sizes: &[STrack]) -> String {
-    sizes.iter().map(sand_track).collect::<Vec<_>>().join(" ")
+fn sand_list(sizes: &[STrack], pool: &StylePool) -> String {
+    sizes
+        .iter()
+        .map(|track| sand_track(track, pool))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
-fn sand_track(track: &STrack) -> String {
+fn sand_track(track: &STrack, pool: &StylePool) -> String {
     match track {
         STrack::Single(b) => sand_breadth(b),
         STrack::MinMax(a, b) => format!("minmax({}, {})", sand_breadth(a), sand_breadth(b)),
-        STrack::FitContent(lp) => format!("fit-content({})", fmt_track_len(sl(*lp))),
+        STrack::FitContent(lp) => format!("fit-content({})", fmt_track_len(sl(*lp, pool))),
     }
 }
 
@@ -508,7 +553,7 @@ fn compare_effects(c: &mut Collector, p: &str, cv: &ComputedValues, s: &Sand) {
         txt(c, "box-shadow-inset", p, &wi, &ai);
     }
     compare_text_shadows(c, p, cv, fx, s.2);
-    compare_transforms(c, p, cv, fx);
+    compare_transforms(c, p, cv, fx, s.5);
     compare_filters(c, p, cv, fx, s.2);
     let wk = stylo_clip_kind(cv);
     let sk = sand_clip_kind(fx.clip_path.as_ref());
@@ -550,7 +595,13 @@ fn compare_text_shadows(
     }
 }
 
-fn compare_transforms(c: &mut Collector, p: &str, cv: &ComputedValues, fx: &EffectsStyle) {
+fn compare_transforms(
+    c: &mut Collector,
+    p: &str,
+    cv: &ComputedValues,
+    fx: &EffectsStyle,
+    pool: &StylePool,
+) {
     let ops = &cv.get_box().transform.0;
     txt(
         c,
@@ -560,21 +611,27 @@ fn compare_transforms(c: &mut Collector, p: &str, cv: &ComputedValues, fx: &Effe
         &fx.transforms.len().to_string(),
     );
     for (e, a) in ops.iter().zip(&fx.transforms) {
-        compare_transform(c, p, e, a);
+        compare_transform(c, p, e, a, pool);
     }
 }
 
-fn compare_transform(c: &mut Collector, p: &str, e: &TransformOperation, a: &TransformOp) {
+fn compare_transform(
+    c: &mut Collector,
+    p: &str,
+    e: &TransformOperation,
+    a: &TransformOp,
+    pool: &StylePool,
+) {
     match (e, a) {
         (TransformOperation::Translate(x, y), TransformOp::Translate(ax, ay)) => {
-            compare_lp(c, "transform-x", p, x, *ax);
-            compare_lp(c, "transform-y", p, y, *ay);
+            compare_lp(c, "transform-x", p, x, *ax, pool);
+            compare_lp(c, "transform-y", p, y, *ay, pool);
         }
         (TransformOperation::TranslateX(x), TransformOp::TranslateX(ax)) => {
-            compare_lp(c, "transform-x", p, x, *ax);
+            compare_lp(c, "transform-x", p, x, *ax, pool);
         }
         (TransformOperation::TranslateY(y), TransformOp::TranslateY(ay)) => {
-            compare_lp(c, "transform-y", p, y, *ay);
+            compare_lp(c, "transform-y", p, y, *ay, pool);
         }
         (TransformOperation::Scale(x, y), TransformOp::Scale(ax, ay)) => {
             num(c, "transform-x", p, *x, *ax, 0.02);
@@ -617,8 +674,15 @@ fn compare_transform(c: &mut Collector, p: &str, e: &TransformOperation, a: &Tra
     }
 }
 
-fn compare_lp(c: &mut Collector, prop: &'static str, p: &str, e: &LengthPercentage, a: LengthPct) {
-    len(c, prop, p, stylo_lp(e), sl(a));
+fn compare_lp(
+    c: &mut Collector,
+    prop: &'static str,
+    p: &str,
+    e: &LengthPercentage,
+    a: LengthPct,
+    pool: &StylePool,
+) {
+    len(c, prop, p, stylo_lp(e), sl(a, pool));
 }
 
 /// Stylo's computed font size before the font-size-adjust step.
@@ -641,9 +705,9 @@ fn stylo_lp(value: &LengthPercentage) -> Len {
         return Len::BAD;
     };
     match calc_numeric(&numeric) {
-        Some((px, 0.0)) => Len(1, px, 0.0),
-        Some((0.0, pct)) => Len(2, pct, 0.0),
-        Some((px, pct)) => Len(3, px, pct),
+        Some((px, 0.0)) => Len::simple(1, px, 0.0),
+        Some((0.0, pct)) => Len::simple(2, pct, 0.0),
+        Some((px, pct)) => Len::simple(3, px, pct),
         None => Len::BAD,
     }
 }
@@ -886,54 +950,129 @@ fn col(c: &mut Collector, prop: &'static str, p: &str, e: [u8; 4], a: [u8; 4]) {
     record(c, prop, p, e == a, fmt_col(e), fmt_col(a));
 }
 
+const BASES: [f32; 5] = [0.0, 100.0, 317.0, 1000.0, 5000.0];
+
 fn len(c: &mut Collector, prop: &'static str, p: &str, e: Len, a: Len) {
-    record(c, prop, p, e.close(a, 0.02), e.format(), a.format());
+    let ok = e.close(a, 0.02);
+    let (et, at) = if e.tag == 8 || a.tag == 8 {
+        (e.format_samples(), a.format_samples())
+    } else {
+        (e.format(), a.format())
+    };
+    record(c, prop, p, ok, et, at);
 }
 
 #[derive(Clone, Copy)]
-struct Len(u8, f32, f32);
+struct Len {
+    tag: u8,
+    x: f32,
+    y: f32,
+    samples: [f32; 5],
+}
 
 impl Len {
-    const AUTO: Self = Self(0, 0.0, 0.0);
-    const MIN: Self = Self(4, 0.0, 0.0);
-    const MAX: Self = Self(5, 0.0, 0.0);
-    const FIT: Self = Self(6, 0.0, 0.0);
-    const BAD: Self = Self(7, 0.0, 0.0);
+    const AUTO: Self = Self::simple(0, 0.0, 0.0);
+    const MIN: Self = Self::simple(4, 0.0, 0.0);
+    const MAX: Self = Self::simple(5, 0.0, 0.0);
+    const FIT: Self = Self::simple(6, 0.0, 0.0);
+    const BAD: Self = Self::simple(7, 0.0, 0.0);
+
+    const fn simple(tag: u8, x: f32, y: f32) -> Self {
+        Self {
+            tag,
+            x,
+            y,
+            samples: [0.0; 5],
+        }
+    }
+
+    fn eval_samples(self) -> Option<[f32; 5]> {
+        match self.tag {
+            1 => Some([self.x; 5]),
+            2 => Some(BASES.map(|basis| self.x * basis / 100.0)),
+            3 => Some(BASES.map(|basis| self.x + self.y * basis / 100.0)),
+            8 => Some(self.samples),
+            _ => None,
+        }
+    }
 
     fn close(self, other: Self, tol: f32) -> bool {
-        self.0 == other.0
-            && (self.0 >= 4 || close(self.1, other.1, tol) && close(self.2, other.2, tol))
+        if self.tag == 8 || other.tag == 8 {
+            let (Some(left), Some(right)) = (self.eval_samples(), other.eval_samples()) else {
+                return false;
+            };
+            return left.iter().zip(right).all(|(a, b)| close(*a, b, tol));
+        }
+        self.tag == other.tag
+            && (self.tag >= 4 || close(self.x, other.x, tol) && close(self.y, other.y, tol))
     }
 
     fn format(self) -> String {
-        match self.0 {
+        match self.tag {
             0 => "auto".to_owned(),
-            1 => format!("{}px", fmt_num(self.1)),
-            2 => format!("{}%", fmt_num(self.1)),
-            3 => format!("calc({}px + {}%)", fmt_num(self.1), fmt_num(self.2)),
+            1 => format!("{}px", fmt_num(self.x)),
+            2 => format!("{}%", fmt_num(self.x)),
+            3 => format!("calc({}px + {}%)", fmt_num(self.x), fmt_num(self.y)),
             4 => "min-content".to_owned(),
             5 => "max-content".to_owned(),
             6 => "fit-content".to_owned(),
+            8 => self.format_samples(),
             _ => "unsupported".to_owned(),
         }
+    }
+
+    fn format_samples(self) -> String {
+        let Some(samples) = self.eval_samples() else {
+            return self.format();
+        };
+        let parts: Vec<String> = BASES
+            .iter()
+            .zip(samples)
+            .map(|(basis, value)| format!("{}:{}", fmt_num(*basis), fmt_num(value)))
+            .collect();
+        format!("[{}]", parts.join(", "))
+    }
+}
+
+fn expr_len(sample: impl Fn(f32) -> Option<f32>) -> Len {
+    let mut samples = [0.0f32; 5];
+    for (slot, basis) in samples.iter_mut().zip(BASES) {
+        let Some(value) = sample(basis) else {
+            return Len::BAD;
+        };
+        if !value.is_finite() {
+            return Len::BAD;
+        }
+        *slot = value;
+    }
+    Len {
+        tag: 8,
+        x: 0.0,
+        y: 0.0,
+        samples,
     }
 }
 
 fn wl(v: WLen) -> Len {
     match v {
-        WLen::Px(px) => Len(1, px, 0.0),
-        WLen::Percent(pct) => Len(2, pct * 100.0, 0.0),
-        WLen::Calc { px, pct } => Len(3, px, pct * 100.0),
-        _ => Len::BAD,
+        WLen::Px(px) => Len::simple(1, px, 0.0),
+        WLen::Percent(pct) => Len::simple(2, pct * 100.0, 0.0),
+        WLen::Calc { px, pct } => Len::simple(3, px, pct * 100.0),
+        WLen::MinConstPct { .. } | WLen::MaxConstPct { .. } | WLen::CalcExpr(_) => {
+            expr_len(|basis| Some(v.resolve(basis)))
+        }
     }
 }
 
 fn wa(v: WAuto) -> Len {
     match v {
         WAuto::Auto => Len::AUTO,
-        WAuto::Px(px) => Len(1, px, 0.0),
-        WAuto::Percent(pct) => Len(2, pct * 100.0, 0.0),
-        WAuto::Calc { px, pct } => Len(3, px, pct * 100.0),
+        WAuto::Px(px) => Len::simple(1, px, 0.0),
+        WAuto::Percent(pct) => Len::simple(2, pct * 100.0, 0.0),
+        WAuto::Calc { px, pct } => Len::simple(3, px, pct * 100.0),
+        WAuto::MinConstPct { .. } | WAuto::MaxConstPct { .. } | WAuto::CalcExpr(_) => {
+            expr_len(|basis| v.resolve(Some(basis)))
+        }
         WAuto::MinContent => Len::MIN,
         WAuto::MaxContent => Len::MAX,
         WAuto::FitContent => Len::FIT,
@@ -941,20 +1080,22 @@ fn wa(v: WAuto) -> Len {
     }
 }
 
-fn sl(v: LengthPct) -> Len {
+fn sl(v: LengthPct, pool: &StylePool) -> Len {
     match v {
-        LengthPct::Px(px) => Len(1, px, 0.0),
-        LengthPct::Pct(pct) => Len(2, pct, 0.0),
-        LengthPct::Calc { px, pct } => Len(3, px, pct),
+        LengthPct::Px(px) => Len::simple(1, px, 0.0),
+        LengthPct::Pct(pct) => Len::simple(2, pct, 0.0),
+        LengthPct::Calc { px, pct } => Len::simple(3, px, pct),
+        LengthPct::Expr(id) => expr_len(|basis| Some(pool.resolve_calc_expr(id, basis))),
     }
 }
 
-fn sa(v: LengthPctAuto) -> Len {
+fn sa(v: LengthPctAuto, pool: &StylePool) -> Len {
     match v {
         LengthPctAuto::Auto => Len::AUTO,
-        LengthPctAuto::Px(px) => Len(1, px, 0.0),
-        LengthPctAuto::Pct(pct) => Len(2, pct, 0.0),
-        LengthPctAuto::Calc { px, pct } => Len(3, px, pct),
+        LengthPctAuto::Px(px) => Len::simple(1, px, 0.0),
+        LengthPctAuto::Pct(pct) => Len::simple(2, pct, 0.0),
+        LengthPctAuto::Calc { px, pct } => Len::simple(3, px, pct),
+        LengthPctAuto::Expr(id) => expr_len(|basis| Some(pool.resolve_calc_expr(id, basis))),
         LengthPctAuto::MinContent => Len::MIN,
         LengthPctAuto::MaxContent => Len::MAX,
         LengthPctAuto::FitContent => Len::FIT,
@@ -976,10 +1117,10 @@ fn fmt_track_px(value: f32) -> String {
 }
 
 fn fmt_track_len(v: Len) -> String {
-    match v.0 {
-        1 => format!("{}px", fmt_track_px(v.1)),
-        2 => format!("{}%", fmt_num(v.1)),
-        3 => format!("calc({}px + {}%)", fmt_track_px(v.1), fmt_num(v.2)),
+    match v.tag {
+        1 => format!("{}px", fmt_track_px(v.x)),
+        2 => format!("{}%", fmt_num(v.x)),
+        3 => format!("calc({}px + {}%)", fmt_track_px(v.x), fmt_num(v.y)),
         _ => v.format(),
     }
 }

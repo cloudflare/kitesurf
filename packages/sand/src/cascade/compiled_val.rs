@@ -490,6 +490,10 @@ mod tests {
             CompiledValue::RawNoVar
         );
         assert_eq!(
+            compile_value(P::Width, "min(10px, 50%)"),
+            CompiledValue::RawNoVar
+        );
+        assert_eq!(
             compile_value(P::BorderTopWidth, "thick"),
             CompiledValue::Px(5.0)
         );
