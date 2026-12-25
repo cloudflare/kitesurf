@@ -113,6 +113,8 @@ impl Session {
         // Pages run with a finite budget, which adds work to every loop back edge. Without
         // one the benchmark would report a speed that no page gets.
         vm.reset_fuel(1 << 60);
+        // Pages defer functions from this size (`LAZY_MIN_BYTES` in `wind_v8_host/realm.rs`).
+        vm.enable_lazy_compilation(256);
         Self {
             engine: AssertUnwindSafe(engine),
         }
