@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -29,7 +29,7 @@ use crate::selectors::{
     Specificity,
 };
 use crate::syntax::{
-    parse_stylesheet, scan_stylesheet_fast, AtRule, FastRule, RawDecl, Rule, Span, StyleRule,
+    parse_stylesheet, scan_stylesheet_fast, AtRule, FastRule, RawDecl, Rule, Span, StyleRule, Token,
 };
 
 #[path = "compiled_val.rs"]
@@ -329,6 +329,8 @@ pub struct RuleIndex {
     pub has_attr_rules: bool,
     feature_set: OnceCell<RuleFeatureSet>,
     feature_set_enabled: bool,
+    /// Token scratch reused while lazily compiling declaration blocks.
+    decl_tokens: RefCell<Vec<Token>>,
     pub properties: PropertyRegistry,
     pub referenced_attrs: FxHashSet<String>,
     pub value_referenced_attrs: FxHashSet<AtomId>,
@@ -581,11 +583,18 @@ impl RuleIndex {
         let Some(slice) = self.lazy_decl_arena.get(start as usize..end as usize) else {
             return;
         };
-        parse_declarations_fast(slice, limits, scratch, out, custom);
+        let mut tokens = self.decl_tokens.borrow_mut();
+        parse_declarations_fast(slice, limits, &mut tokens, scratch, out, custom);
+        tokens.clear();
+        if tokens.capacity() > MAX_LAZY_TOKENS {
+            tokens.shrink_to(MAX_LAZY_TOKENS);
+        }
     }
 }
 
 const IMPORTANT: &str = "important";
+/// Token scratch retained by a rule index between lazy declaration compiles.
+const MAX_LAZY_TOKENS: usize = 4096;
 // Declaration byte classes: 0 ordinary, 1 slow-parser fallback, 2 ';', 3 ':'.
 #[rustfmt::skip]
 const DECL_FALLBACK_BYTES: [u8; 256] = {
@@ -602,6 +611,7 @@ const DECL_FALLBACK_BYTES: [u8; 256] = {
 fn parse_declarations_fast(
     decl_text: &str,
     limits: &StyleLimits,
+    tokens: &mut Vec<Token>,
     scratch: &mut Vec<ExpandedDecl>,
     out: &mut Vec<IndexedDecl>,
     custom: &mut CustomNameSink<'_>,
@@ -613,7 +623,7 @@ fn parse_declarations_fast(
         scan_declarations_fast(decl_text, limits, scratch, out, custom);
         return;
     }
-    let parsed = crate::syntax::parse_declaration_list(decl_text, limits);
+    let parsed = crate::syntax::parser::parse_declaration_list_into(decl_text, limits, tokens);
     for decl in &parsed {
         let name = decl.name_span.slice(decl_text);
         let value = decl.value_span.slice(decl_text);
@@ -1364,7 +1374,8 @@ impl<M: MediaEnv> Builder<'_, M> {
         let scratch = &mut self.scratch_shorthand;
         let mut custom = CustomNameSink::new(&mut self.index.custom_names, 0);
         let out = &mut self.index.decls;
-        parse_declarations_fast(decl_text, limits, scratch, out, &mut custom);
+        let mut tokens = Vec::new();
+        parse_declarations_fast(decl_text, limits, &mut tokens, scratch, out, &mut custom);
         let len = (self.index.decls.len() as u32).saturating_sub(start);
         if len > 0 {
             self.push_rules(ctx, selectors, (start, len), has_content, None);
@@ -2575,15 +2586,43 @@ mod tests {
         )
     }
 
+    fn lazy_decls(index: &RuleIndex, raw: (u16, u32, u32)) -> String {
+        let limits = StyleLimits::default();
+        let mut scratch = Vec::new();
+        let mut out = Vec::new();
+        let mut names = Vec::new();
+        let mut sink = CustomNameSink::new(&mut names, 0);
+        index.compile_lazy_decls(raw, &limits, &mut scratch, &mut out, &mut sink);
+        format!("{out:?} / {names:?}")
+    }
+
+    #[test]
+    fn lazy_decls_reuse_the_token_buffer() {
+        let css = ".a { content: \"a;b\"; width: calc(1px + 2px) } .b { color: rgb(1, 2, 3) }";
+        let index = index_for(css);
+        let raws: Vec<(u16, u32, u32)> = index
+            .rules
+            .iter()
+            .filter_map(|rule| rule.raw_decl)
+            .collect();
+        assert_eq!(raws.len(), 2);
+        let first = lazy_decls(&index, raws[0]);
+        let second = lazy_decls(&index, raws[1]);
+        assert!(first.contains("Content") && second.contains("Color"));
+        assert_eq!(lazy_decls(&index, raws[0]), first);
+        assert_eq!(lazy_decls(&index, raws[1]), second);
+    }
+
     #[test]
     fn fast_declarations_match_parser() {
         let src = "color: red !important; margin: 10px 20px; --x: 1; display: flex ! IMPORTANT ;";
         let limits = StyleLimits::default();
         let (mut fast, mut t, mut slow) = (Vec::new(), Vec::new(), Vec::new());
         let (mut fa, mut fb) = (Vec::new(), Vec::new());
+        let mut tokens = Vec::new();
         let mut a = CustomNameSink::new(&mut fa, 0);
         let mut b = CustomNameSink::new(&mut fb, 0);
-        parse_declarations_fast(src, &limits, &mut t, &mut fast, &mut a);
+        parse_declarations_fast(src, &limits, &mut tokens, &mut t, &mut fast, &mut a);
         for decl in crate::syntax::parse_declaration_list(src, &limits) {
             let name = decl.name_span.slice(src);
             let value = decl.value_span.slice(src);
@@ -2595,11 +2634,12 @@ mod tests {
 
     fn declarations_fast(src: &str) -> Vec<IndexedDecl> {
         let limits = StyleLimits::default();
+        let mut tokens = Vec::new();
         let mut tmp = Vec::new();
         let mut out = Vec::new();
         let mut names = Vec::new();
         let mut sink = CustomNameSink::new(&mut names, 0);
-        parse_declarations_fast(src, &limits, &mut tmp, &mut out, &mut sink);
+        parse_declarations_fast(src, &limits, &mut tokens, &mut tmp, &mut out, &mut sink);
         out
     }
 
@@ -2609,7 +2649,8 @@ mod tests {
         let (mut tmp, mut out, mut names) = (Vec::new(), Vec::new(), Vec::new());
         let mut sink = CustomNameSink::new(&mut names, 0);
         let src = "--a: 1; --b: 2; width: calc(1px + 2px)";
-        parse_declarations_fast(src, &limits, &mut tmp, &mut out, &mut sink);
+        let mut tokens = Vec::new();
+        parse_declarations_fast(src, &limits, &mut tokens, &mut tmp, &mut out, &mut sink);
         let ids: Vec<u32> = out.iter().take(2).map(|decl| decl.custom_id).collect();
         assert_eq!(ids, [0, 1]);
         assert_eq!(names, ["--a", "--b"]);

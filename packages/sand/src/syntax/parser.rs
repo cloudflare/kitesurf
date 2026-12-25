@@ -60,11 +60,21 @@ pub fn parse_stylesheet_filtered(
 }
 
 pub fn parse_declaration_list(src: &str, limits: &StyleLimits) -> Vec<RawDecl> {
-    let (tokens, _) = tokenize(src, limits);
+    let mut tokens = Vec::new();
+    parse_declaration_list_into(src, limits, &mut tokens)
+}
+
+/// Same as `parse_declaration_list`, reusing `tokens` as the token buffer.
+pub fn parse_declaration_list_into(
+    src: &str,
+    limits: &StyleLimits,
+    tokens: &mut Vec<Token>,
+) -> Vec<RawDecl> {
+    let _ = super::tokenizer::tokenize_into(src, limits, tokens);
     let mut keep_all = |_: &str, _: &str| true;
     let mut parser = Parser {
         src,
-        tokens: &tokens,
+        tokens: tokens.as_slice(),
         limits,
         keep_at: &mut keep_all,
         decls: Vec::with_capacity((tokens.len() / 8).min(4096)),
@@ -539,6 +549,22 @@ mod tests {
         assert!(decls[0].important);
         assert_eq!(decls[1].value_span.slice(src), "calc(1px + (2px))");
         assert_eq!(decls[2].name_span.slice(src), "--x");
+    }
+
+    #[test]
+    fn declaration_list_reuses_the_token_buffer() {
+        let src = "color: red !IMPORTANT; width: calc(1px + (2px)); --x: {a: 1};";
+        let fresh = parse_declaration_list(src, &limits());
+        let mut tokens = Vec::new();
+        let first = parse_declaration_list_into(src, &limits(), &mut tokens);
+        assert_eq!(first, fresh);
+        let longer = ".a { color: rgb(1, 2, 3); content: \"x;y\" }";
+        let _ = parse_declaration_list_into(longer, &limits(), &mut tokens);
+        let again = parse_declaration_list_into(src, &limits(), &mut tokens);
+        assert_eq!(again, fresh);
+        let short = parse_declaration_list_into("a: b(1)", &limits(), &mut tokens);
+        assert_eq!(short.len(), 1);
+        assert_eq!(short[0].value_span.slice("a: b(1)"), "b(1)");
     }
 
     #[test]

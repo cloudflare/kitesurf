@@ -30,6 +30,21 @@ fn is_ident_byte(b: u8) -> bool {
     is_ident_start(b) || b.is_ascii_digit() || b == b'-'
 }
 
+// Ident continuation bytes: ASCII alphanumerics, '-', '_', and every non-ASCII
+// byte (whole UTF-8 sequences pass through).
+const IDENT_BYTE: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut index = 0usize;
+    while index < 256 {
+        let byte = index as u8;
+        if byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' || byte >= 0x80 {
+            table[index] = true;
+        }
+        index += 1;
+    }
+    table
+};
+
 fn skip_digits(bytes: &[u8], mut pos: usize) -> usize {
     while bytes.get(pos).is_some_and(u8::is_ascii_digit) {
         pos += 1;
@@ -56,24 +71,35 @@ fn skip_ws_byte(bytes: &[u8], i: usize) -> usize {
     i + 1 + usize::from(bytes.get(i) == Some(&b'\r') && bytes.get(i + 1) == Some(&b'\n'))
 }
 
-/// Tokenize `src`; the bool reports truncation at `limits.max_tokens` (no Eof pushed then).
-pub fn tokenize(src: &str, limits: &StyleLimits) -> (Vec<Token>, bool) {
-    let mut scanner = Scanner::new(src);
+/// Tokenize `src` into `out`, reusing its allocation; the bool reports truncation at
+/// `limits.max_tokens` (no Eof pushed then).
+pub fn tokenize_into(src: &str, limits: &StyleLimits, out: &mut Vec<Token>) -> bool {
+    out.clear();
     let capacity = (src.len() / 4).min(limits.max_tokens).min(65536);
-    let mut tokens = Vec::with_capacity(capacity);
+    if out.capacity() < capacity {
+        *out = Vec::with_capacity(capacity);
+    }
+    let mut scanner = Scanner::new(src);
     loop {
         scanner.skip_comments();
         if scanner.pos >= scanner.src.len() {
-            tokens.push(token(TokenKind::Eof, scanner.pos, scanner.pos));
-            return (tokens, false);
+            out.push(token(TokenKind::Eof, scanner.pos, scanner.pos));
+            return false;
         }
-        if tokens.len() >= limits.max_tokens {
-            return (tokens, true);
+        if out.len() >= limits.max_tokens {
+            return true;
         }
         let start = scanner.pos;
         let kind = scanner.scan_token(start);
-        tokens.push(token(kind, start, scanner.pos));
+        out.push(token(kind, start, scanner.pos));
     }
+}
+
+/// Tokenize `src`; the bool reports truncation at `limits.max_tokens` (no Eof pushed then).
+pub fn tokenize(src: &str, limits: &StyleLimits) -> (Vec<Token>, bool) {
+    let mut tokens = Vec::new();
+    let truncated = tokenize_into(src, limits, &mut tokens);
+    (tokens, truncated)
 }
 
 /// Decode CSS escapes in `raw`, borrowing when it has no backslash or NUL.
@@ -167,7 +193,7 @@ impl<'a> Scanner<'a> {
     }
 
     fn skip_comments(&mut self) {
-        while self.starts_with(b"/*") {
+        while self.peek(0) == Some(b'/') && self.starts_with(b"/*") {
             self.pos += 2;
             let rest = self.src.get(self.pos..).unwrap_or("");
             let close = rest.find("*/");
@@ -241,14 +267,12 @@ impl<'a> Scanner<'a> {
         let bytes = self.bytes;
         let mut pos = self.pos;
         while let Some(&b) = bytes.get(pos) {
-            if b < 0x80 && is_ident_byte(b) && b != b'\\' {
+            if IDENT_BYTE[b as usize] {
                 pos += 1;
             } else if b == b'\\' && self.valid_escape_at(pos) {
                 self.pos = pos + 1;
                 self.consume_escape();
                 pos = self.pos;
-            } else if b >= 0x80 {
-                pos += 1;
             } else {
                 break;
             }
@@ -468,6 +492,36 @@ mod tests {
         assert_eq!(cdo[0], TokenKind::Cdo);
         assert_eq!(cdo[2], TokenKind::Cdc);
         assert_eq!(kinds("@media")[0], TokenKind::AtKeyword);
+    }
+
+    #[test]
+    fn scans_ident_escapes_and_non_ascii() {
+        assert_eq!(kinds("a-b_c9"), vec![TokenKind::Ident, TokenKind::Eof]);
+        assert_eq!(kinds("\u{e9}-x"), vec![TokenKind::Ident, TokenKind::Eof]);
+        assert_eq!(kinds("a\\-b"), vec![TokenKind::Ident, TokenKind::Eof]);
+        let tail = kinds("a\\");
+        assert_eq!(tail[0], TokenKind::Ident);
+        assert_eq!(tail[1], TokenKind::Delim('\\'));
+    }
+
+    #[test]
+    fn reuses_the_token_buffer() {
+        let defaults = StyleLimits::default();
+        let (expected, _) = tokenize("a b", &defaults);
+        let mut buf = Vec::new();
+        assert!(!tokenize_into("a b", &defaults, &mut buf));
+        assert_eq!(buf, expected);
+        assert!(!tokenize_into("a b c", &defaults, &mut buf));
+        assert_eq!(buf.len(), 6);
+        assert!(!tokenize_into("x", &defaults, &mut buf));
+        assert_eq!(buf.len(), 2);
+        assert_eq!(buf[0].span, Span::new(0, 1));
+        let (capped, truncated) = tokenize("a b", &limits(1));
+        assert!(truncated);
+        assert!(tokenize_into("a b", &limits(1), &mut buf));
+        assert_eq!(buf, capped);
+        assert!(!tokenize_into("", &defaults, &mut buf));
+        assert_eq!(buf.len(), 1);
     }
 
     #[test]
