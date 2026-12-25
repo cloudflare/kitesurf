@@ -127,7 +127,9 @@ pub(crate) fn fast_return(vm: &mut Vm, value: Value) -> FastReturn {
             return FastReturn::Slow;
         }
         if flags & FRAME_IS_ROUND != 0 {
-            return if flags & FRAME_HAS_COLD == 0 && super::rounds::step_fast(vm, reg_base, value) {
+            return if flags & FRAME_HAS_COLD == 0
+                && super::rounds::step_fast(vm, reg_base, ret_dst, value)
+            {
                 FastReturn::Rewound
             } else {
                 FastReturn::Slow
