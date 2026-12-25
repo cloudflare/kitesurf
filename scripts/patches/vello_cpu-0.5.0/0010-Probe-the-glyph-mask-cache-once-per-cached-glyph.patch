@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 25 Dec 2026 05:56:45 +0000
+Subject: [PATCH] Probe the glyph mask cache once per cached glyph
+
+The cached-glyph loop looked each glyph up twice: once with contains_key to decide whether to populate misses, then again with get to read the entry. Read the entry once and only re-probe after a populate pass. Also skip the fallback batch flush call when the batch is empty.
+---
+ src/glyph_mask_cache.rs | 23 ++++++++++++++---------
+ 1 file changed, 14 insertions(+), 9 deletions(-)
+
+diff --git a/src/glyph_mask_cache.rs b/src/glyph_mask_cache.rs
+index 5aaa404..41641e4 100644
+--- a/src/glyph_mask_cache.rs
++++ b/src/glyph_mask_cache.rs
+@@ -819,7 +819,9 @@ fn fill_glyphs_cached_iter(
+             continue;
+         };
+
+-        if !resources.glyph_mask_cache.entries.contains_key(&key) && !populated_misses {
++        // One map probe per glyph: a hit never pays for a second lookup.
++        let mut entry = resources.glyph_mask_cache.entries.get(&key).copied();
++        if entry.is_none() && !populated_misses {
+             populated_misses = true;
+             let rest: Vec<Glyph> = (&mut *glyphs).collect();
+             if let Err(err) =
+@@ -828,9 +830,10 @@ fn fill_glyphs_cached_iter(
+                 first_error.get_or_insert(err);
+             }
+             drained = Some(rest);
++            entry = resources.glyph_mask_cache.entries.get(&key).copied();
+         }
+
+-        match resources.glyph_mask_cache.entries.get(&key).copied() {
++        match entry {
+             Some(CachedGlyphEntry::Empty) => {
+                 flush_fallback_batch(
+                     ctx,
+@@ -851,13 +854,15 @@ fn fill_glyphs_cached_iter(
+                 let max_x = vp_w.min(i32::from(u16::MAX & !3));
+                 let max_y = vp_h.min(i32::from(u16::MAX & !3));
+                 if dst_x >= 0 && dst_y >= 0 && dst_x + mw <= max_x && dst_y + mh <= max_y {
+-                    flush_fallback_batch(
+-                        ctx,
+-                        resources,
+-                        &cfg,
+-                        &mut fallback_batch,
+-                        &mut first_error,
+-                    );
++                    if !fallback_batch.is_empty() {
++                        flush_fallback_batch(
++                            ctx,
++                            resources,
++                            &cfg,
++                            &mut fallback_batch,
++                            &mut first_error,
++                        );
++                    }
+                     let start = m.arena_offset as usize;
+                     let cols_padded =
+                         &resources.glyph_mask_cache.arena[start..start + m.arena_len as usize];
