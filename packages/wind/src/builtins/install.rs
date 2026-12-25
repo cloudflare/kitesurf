@@ -186,6 +186,7 @@ pub fn install_all(
     intrinsics.map_proto = vm.intrinsics.map_proto;
     intrinsics.set_proto = vm.intrinsics.set_proto;
     intrinsics.map_entries = vm.intrinsics.map_entries;
+    intrinsics.set_values = vm.intrinsics.set_values;
     intrinsics.map_iterator = vm.intrinsics.map_iterator;
     intrinsics.set_iterator = vm.intrinsics.set_iterator;
     super::typed_array::install_typed_array_builtins(vm, &mut intrinsics);

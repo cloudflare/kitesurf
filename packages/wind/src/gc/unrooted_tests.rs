@@ -118,6 +118,7 @@ fn intrinsics_stay_alive_when_the_page_drops_every_path_to_them() {
         ("generator proto", intrinsics.generator.proto),
         ("iterator self", intrinsics.iterator_self),
         ("map entries", intrinsics.map_entries),
+        ("set values", intrinsics.set_values),
         (
             "aggregate error proto",
             intrinsics.promise.aggregate_error_proto,

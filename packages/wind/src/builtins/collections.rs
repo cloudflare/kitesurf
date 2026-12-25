@@ -585,6 +585,8 @@ fn install_all(vm: &mut Vm) {
         } else {
             vm.intrinsics.set_proto = Some(proto);
             vm.intrinsics.set_iterator = ids;
+            vm.intrinsics.set_values = crate::builtins::object::own_entry(vm, proto, symbol)
+                .and_then(|entry| entry.value.as_object());
         }
     }
     weak::install(vm, &mut host);

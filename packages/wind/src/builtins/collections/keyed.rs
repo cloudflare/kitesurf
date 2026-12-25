@@ -350,19 +350,47 @@ pub(crate) fn next_entry<E: Entry>(vm: &Vm, payload: u32, cursor: &mut u64) -> O
     E::arena(&vm.heap).get_raw(payload)?.next_live(cursor)
 }
 
-/// Creates a `Map` entries iterator already positioned at `cursor`.
-/// Used when a loop over a `Map` exits early after a `return` method was added.
-pub(crate) fn map_iterator_at(vm: &mut Vm, target: Value, cursor: u64) -> Value {
+fn collection_iterator_at(
+    vm: &mut Vm,
+    target: Value,
+    cursor: u64,
+    proto: Option<ObjectId>,
+    kind: u32,
+) -> Value {
     let mut header = ObjHeader::new(ObjectKind::Ordinary);
     header.shape = ShapeId::DICT;
     header.aux = vm.heap.dicts.alloc_raw(DictObject::new());
-    header.proto = vm.intrinsics.map_iterator.proto;
-    header.aux_u32 = super::weak::MAP_ENTRIES;
+    header.proto = proto;
+    header.aux_u32 = kind;
     let id = vm.rooted_alloc_object(SlabClass::Class1, header);
     vm.heap.set_inline_value(id, 0, target);
     vm.heap
         .set_inline_value(id, 1, Value::from_number(cursor as f64));
     Value::from_object(id)
+}
+
+/// Creates a `Map` entries iterator already positioned at `cursor`.
+/// Used when a loop over a `Map` exits early after a `return` method was added.
+pub(crate) fn map_iterator_at(vm: &mut Vm, target: Value, cursor: u64) -> Value {
+    collection_iterator_at(
+        vm,
+        target,
+        cursor,
+        vm.intrinsics.map_iterator.proto,
+        super::weak::MAP_ENTRIES,
+    )
+}
+
+/// Creates a `Set` values iterator already positioned at `cursor`.
+/// Used when a loop over a `Set` exits early after a `return` method was added.
+pub(crate) fn set_iterator_at(vm: &mut Vm, target: Value, cursor: u64) -> Value {
+    collection_iterator_at(
+        vm,
+        target,
+        cursor,
+        vm.intrinsics.set_iterator.proto,
+        super::weak::SET_VALUES,
+    )
 }
 
 /// Advances a `Map.prototype.entries()` iterator into `(key, value)` without an array.

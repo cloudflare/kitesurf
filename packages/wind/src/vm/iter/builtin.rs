@@ -22,6 +22,8 @@ use crate::vm::ic;
 mod tests;
 #[cfg(test)]
 mod unpack_tests;
+#[cfg(test)]
+mod set_tests;
 
 /// Registers of an iterator instruction. `iter` holds the iterator or a position, the next one
 /// its `next` method or the array, and the one after that whether it is done.
@@ -94,7 +96,12 @@ fn open(vm: &mut Vm, regs: BuiltinIter) -> bool {
             return false;
         }
         if header.kind == ObjectKind::Map {
-            return open_map(vm, id, header, regs);
+            let intact = map_is_intact(vm);
+            return open_collection(vm, id, header, regs, vm.intrinsics.map_proto, intact);
+        }
+        if header.kind == ObjectKind::Set {
+            let intact = set_is_intact(vm);
+            return open_collection(vm, id, header, regs, vm.intrinsics.set_proto, intact);
         }
     }
     let Some(next) = resume::iterates_itself(vm, source) else {
@@ -114,12 +121,17 @@ fn open_array(vm: &mut Vm, id: ObjectId, header: ObjHeader) -> bool {
 }
 
 #[inline(never)]
-fn open_map(vm: &mut Vm, id: ObjectId, header: ObjHeader, regs: BuiltinIter) -> bool {
-    let plain = header.proto == vm.intrinsics.map_proto
-        && own_entry(vm, id, iterator_atom()).is_none()
-        && map_is_intact(vm);
+fn open_collection(
+    vm: &mut Vm,
+    id: ObjectId,
+    header: ObjHeader,
+    regs: BuiltinIter,
+    proto: Option<ObjectId>,
+    intact: bool,
+) -> bool {
+    let plain = header.proto == proto && own_entry(vm, id, iterator_atom()).is_none() && intact;
     if plain {
-        write(vm, regs.iter, encode_map_cursor(0));
+        write(vm, regs.iter, encode_collection_cursor(0));
         write(vm, regs.iter + 1, Value::from_object(id));
     }
     plain
@@ -132,15 +144,16 @@ pub(crate) const ARRAY_CONCAT_INTACT: u8 = 8;
 pub(super) const GENERATOR_INTACT: u8 = 16;
 pub(super) const ASYNC_GENERATOR_INTACT: u8 = 32;
 pub(super) const GENERATOR_RETURN_INTACT: u8 = 64;
+pub(super) const SET_INTACT: u8 = 128;
 
-/// Cached epoch and bitmask for unchanged built-in array and map iteration prototypes.
+/// Cached epoch and bitmask for unchanged built-in array, map, and set iteration prototypes.
 /// Any write to a watched prototype bumps the epoch and invalidates this entry.
 pub(crate) type KnownIteration = Option<(u64, ObjectId, u8)>;
 
-/// Encodes a `Map` sequence cursor as a negative number so `Array` positions (`>= 0`)
+/// Encodes a `Map` or `Set` sequence cursor as a negative number so `Array` positions (`>= 0`)
 /// stay distinguishable without loading the iterable's heap header on every step.
 #[inline(always)]
-fn encode_map_cursor(cursor: u64) -> Value {
+fn encode_collection_cursor(cursor: u64) -> Value {
     if let Ok(int) = i32::try_from(cursor) {
         Value::from_i32(!int)
     } else {
@@ -149,7 +162,7 @@ fn encode_map_cursor(cursor: u64) -> Value {
 }
 
 #[inline(always)]
-fn decode_map_cursor(value: Value) -> Option<u64> {
+fn decode_collection_cursor(value: Value) -> Option<u64> {
     if let Some(int) = value.as_i32() {
         (int < 0).then_some((!int) as u64)
     } else if value.is_f64() {
@@ -230,6 +243,11 @@ fn map_is_intact(vm: &mut Vm) -> bool {
 }
 
 #[inline]
+fn set_is_intact(vm: &mut Vm) -> bool {
+    iteration_flags(vm) & SET_INTACT != 0
+}
+
+#[inline]
 pub(crate) fn array_species_intact(vm: &mut Vm) -> bool {
     iteration_flags(vm) & ARRAY_SPECIES_INTACT != 0
 }
@@ -255,6 +273,10 @@ fn check(vm: &mut Vm) -> u8 {
     if creates_map_iterators(vm) && inherits_no_return(vm, map_iter) {
         flags |= MAP_INTACT;
     }
+    let set_iter = vm.intrinsics.set_iterator.proto;
+    if creates_set_iterators(vm) && inherits_no_return(vm, set_iter) {
+        flags |= SET_INTACT;
+    }
     let (species_flags, array_ctor) = array::check_array_protocol_flags(vm, arrays);
     flags |= species_flags;
     if species_flags & ARRAY_CONCAT_INTACT != 0 {
@@ -270,6 +292,12 @@ fn check(vm: &mut Vm) -> u8 {
         ic::watch(vm, map_proto, Some(map_proto));
     }
     if let Some(iter) = map_iter {
+        ic::watch(vm, iter, None);
+    }
+    if let Some(set_proto) = vm.intrinsics.set_proto {
+        ic::watch(vm, set_proto, Some(set_proto));
+    }
+    if let Some(iter) = set_iter {
         ic::watch(vm, iter, None);
     }
     if let Some(gen_proto) = vm.intrinsics.generator.proto {
@@ -352,6 +380,16 @@ fn creates_map_iterators(vm: &Vm) -> bool {
         })
 }
 
+fn creates_set_iterators(vm: &Vm) -> bool {
+    let Some(set_proto) = vm.intrinsics.set_proto else {
+        return false;
+    };
+    holds_method(vm, set_proto, iterator_atom(), vm.intrinsics.set_values)
+        && vm.intrinsics.set_iterator.proto.is_some_and(|proto| {
+            holds_method(vm, proto, Atom::NEXT, vm.intrinsics.set_iterator.next)
+        })
+}
+
 fn inherits_no_return(vm: &Vm, start: Option<ObjectId>) -> bool {
     let mut current = start;
     while let Some(id) = current {
@@ -374,7 +412,7 @@ pub(in crate::vm) fn step_pair_fast(vm: &mut Vm, pin: Pin, word: u32, payload: u
     let iter_reg = usize::from(arg0 >> 8);
     let iterator = pin.reg(iter_reg);
     let source = pin.reg(iter_reg + 1);
-    let pair = if let Some(mut cursor) = decode_map_cursor(iterator) {
+    let pair = if let Some(mut cursor) = decode_collection_cursor(iterator) {
         if !is_intact(vm) {
             return fallthrough;
         }
@@ -386,7 +424,7 @@ pub(in crate::vm) fn step_pair_fast(vm: &mut Vm, pin: Pin, word: u32, payload: u
             return fallthrough;
         }
         let entry = collections::keyed::next_entry(vm, map_payload, &mut cursor);
-        pin.set_reg(iter_reg, encode_map_cursor(cursor));
+        pin.set_reg(iter_reg, encode_collection_cursor(cursor));
         entry
     } else if source.as_object() == vm.intrinsics.map_iterator.next && is_intact(vm) {
         match collections::keyed::map_entries_pair_step(vm, iterator) {
@@ -408,7 +446,7 @@ pub(in crate::vm) fn step_pair_fast(vm: &mut Vm, pin: Pin, word: u32, payload: u
 #[inline(never)]
 pub(crate) fn step_pair(vm: &mut Vm, regs: BuiltinIter) -> bool {
     let (iterator, source) = (read(vm, regs.iter), read(vm, regs.iter + 1));
-    let pair = if let Some(mut cursor) = decode_map_cursor(iterator) {
+    let pair = if let Some(mut cursor) = decode_collection_cursor(iterator) {
         if !is_intact(vm) {
             return false;
         }
@@ -420,7 +458,7 @@ pub(crate) fn step_pair(vm: &mut Vm, regs: BuiltinIter) -> bool {
             return false;
         }
         let entry = collections::keyed::next_entry(vm, payload, &mut cursor);
-        write(vm, regs.iter, encode_map_cursor(cursor));
+        write(vm, regs.iter, encode_collection_cursor(cursor));
         entry
     } else if source.as_object() == vm.intrinsics.map_iterator.next && is_intact(vm) {
         let Some(entry) = collections::keyed::map_entries_pair_step(vm, iterator) else {
@@ -440,15 +478,27 @@ pub(crate) fn step_pair(vm: &mut Vm, regs: BuiltinIter) -> bool {
 }
 
 #[inline(never)]
-fn step_map_cursor(vm: &mut Vm, iter_slot: usize, source: Value, mut cursor: u64) -> Option<Value> {
+fn step_collection_cursor(
+    vm: &mut Vm,
+    iter_slot: usize,
+    source: Value,
+    mut cursor: u64,
+) -> Option<Value> {
     let id = source.as_object()?;
     let (kind, payload) = vm.heap.kind_payload_of(id);
-    if kind != ObjectKind::Map {
-        return None;
+    match kind {
+        ObjectKind::Map => {
+            let entry = collections::keyed::next_entry(vm, payload, &mut cursor);
+            write(vm, iter_slot, encode_collection_cursor(cursor));
+            entry.map(|(k, v)| array_from_values(vm, &[k, v]))
+        }
+        ObjectKind::Set => {
+            let item = collections::keyed::next_entry::<Value>(vm, payload, &mut cursor);
+            write(vm, iter_slot, encode_collection_cursor(cursor));
+            item
+        }
+        _ => None,
     }
-    let entry = collections::keyed::next_entry(vm, payload, &mut cursor);
-    write(vm, iter_slot, encode_map_cursor(cursor));
-    entry.map(|(k, v)| array_from_values(vm, &[k, v]))
 }
 
 fn step(
@@ -462,8 +512,8 @@ fn step(
     let item = if let Some(position) = iterator.as_i32().filter(|&pos| pos >= 0) {
         write(vm, regs.iter, Value::from_i32(position.saturating_add(1)));
         array_item(vm, host, next, position)?
-    } else if let Some(cursor) = decode_map_cursor(iterator) {
-        step_map_cursor(vm, regs.iter, next, cursor)
+    } else if let Some(cursor) = decode_collection_cursor(iterator) {
+        step_collection_cursor(vm, regs.iter, next, cursor)
     } else if let Some(generator) = resume::original(vm, iterator, next) {
         match resume::step_loop(vm, host, generator, resume_pc)? {
             Step::Item(item) => item,
@@ -544,20 +594,31 @@ fn skip_close(
         write(vm, regs.iter, iterator);
         return Ok(false);
     }
-    Ok(skip_close_map(vm, raw, regs))
+    Ok(skip_close_collection(vm, raw, regs))
 }
 
 #[inline(never)]
-fn skip_close_map(vm: &mut Vm, raw: Value, regs: BuiltinIter) -> bool {
-    let Some(cursor) = decode_map_cursor(raw) else {
+fn skip_close_collection(vm: &mut Vm, raw: Value, regs: BuiltinIter) -> bool {
+    let Some(cursor) = decode_collection_cursor(raw) else {
         return false;
     };
-    let map_iter_proto = vm.intrinsics.map_iterator.proto;
-    if map_is_intact(vm) || inherits_no_return(vm, map_iter_proto) {
+    let source = read(vm, regs.iter + 1);
+    let Some(id) = source.as_object() else {
+        return false;
+    };
+    let (intact, proto) = match vm.heap.kind_of(id) {
+        ObjectKind::Map => (map_is_intact(vm), vm.intrinsics.map_iterator.proto),
+        ObjectKind::Set => (set_is_intact(vm), vm.intrinsics.set_iterator.proto),
+        _ => return false,
+    };
+    if intact || inherits_no_return(vm, proto) {
         return true;
     }
-    let map = read(vm, regs.iter + 1);
-    let iterator = collections::keyed::map_iterator_at(vm, map, cursor);
+    let iterator = match vm.heap.kind_of(id) {
+        ObjectKind::Map => collections::keyed::map_iterator_at(vm, source, cursor),
+        ObjectKind::Set => collections::keyed::set_iterator_at(vm, source, cursor),
+        _ => return false,
+    };
     write(vm, regs.iter, iterator);
     false
 }
@@ -580,13 +641,20 @@ fn open_other_fast(vm: &mut Vm, source: Value, header: ObjHeader) -> Option<(Val
                 && header.proto == vm.intrinsics.map_proto
                 && map_is_intact(vm) =>
         {
-            Some((encode_map_cursor(0), source))
+            Some((encode_collection_cursor(0), source))
+        }
+        ObjectKind::Set
+            if header.shape == ShapeId::EMPTY
+                && header.proto == vm.intrinsics.set_proto
+                && set_is_intact(vm) =>
+        {
+            Some((encode_collection_cursor(0), source))
         }
         _ => None,
     }
 }
 
-/// Opens an untouched array, generator, or map cursor without `exec_ext` or `own_entry`.
+/// Opens an untouched array, generator, map, or set cursor without `exec_ext` or `own_entry`.
 /// Returns the jump distance past the fallback, or `None` for any other iterable.
 #[inline]
 pub(in crate::vm) fn open_array_fast(
@@ -736,15 +804,57 @@ pub(in crate::vm) fn skip_close_array_fast(
         }
         return NonZeroI32::new(2 + super::super::sign_extend_24(payload) as i32);
     }
-    let intact = raw
-        .as_i32()
-        .filter(|&pos| pos >= 0)
-        .is_some_and(|_| is_intact(vm))
-        || (decode_map_cursor(raw).is_some() && map_is_intact(vm));
+    let intact = if raw.as_i32().is_some_and(|pos| pos >= 0) {
+        is_intact(vm)
+    } else if decode_collection_cursor(raw).is_some() {
+        let source = pin.reg(iter_slot + 1).as_object();
+        match source.map(|id| vm.heap.kind_of(id)) {
+            Some(ObjectKind::Map) => map_is_intact(vm),
+            Some(ObjectKind::Set) => set_is_intact(vm),
+            _ => false,
+        }
+    } else {
+        false
+    };
     if !intact {
         return None;
     }
     NonZeroI32::new(2 + super::super::sign_extend_24(payload) as i32)
+}
+
+/// Steps a register-backed `Set` cursor from `step_object_iter` without entering `exec_ext`.
+/// Leaves `Map` cursors to `exec_ext` because pair array creation can allocate and trigger GC.
+#[inline(never)]
+pub(super) fn step_set_iter(
+    vm: &mut Vm,
+    base: usize,
+    iter: usize,
+    arg0: u16,
+    payload: u32,
+    source: Value,
+    mut cursor: u64,
+) -> i32 {
+    let Some(id) = source.as_object() else {
+        return -1;
+    };
+    let (kind, set_payload) = vm.heap.kind_payload_of(id);
+    let val_slot = base + usize::from(arg0 as u8);
+    if kind != ObjectKind::Set || iter + 2 >= vm.regs.len() || val_slot >= vm.regs.len() {
+        return -1;
+    }
+    let item = collections::keyed::next_entry::<Value>(vm, set_payload, &mut cursor);
+    let base_delta = 2 + super::super::sign_extend_24(payload) as i32;
+    let skip = ((payload >> 24) & 1) as i32 * i32::from(item.is_some());
+    let step = base_delta + skip;
+    if step <= 0 {
+        return -1;
+    }
+    vm.regs[iter] = encode_collection_cursor(cursor);
+    vm.regs[val_slot] = item.unwrap_or(Value::UNDEFINED);
+    if item.is_none() {
+        vm.regs[iter + 2] = Value::TRUE;
+    }
+    step
 }
 
 /// Steps a packed array cursor straight from dispatch without `exec_ext` or `Result`.

@@ -300,16 +300,16 @@ pub(crate) fn step_iter_fast(
     instr_pc: u32,
     iter_val: Value,
 ) -> i32 {
-    if iter_val.is_object() {
-        return match step_object_iter(vm, word, payload, instr_pc) {
-            0 => i32::MIN,
-            2 => 2,
-            _ => 0,
+    if (iter_val.to_bits() >> 31) == (crate::value::TAG_INT32 >> 31) {
+        return match builtin::step_array_iter(vm, pin, word, payload, iter_val) {
+            Some(step) => step.get(),
+            None => 0,
         };
     }
-    match builtin::step_array_iter(vm, pin, word, payload, iter_val) {
-        Some(step) => step.get(),
-        None => 0,
+    match step_object_iter(vm, word, payload, instr_pc) {
+        0 => i32::MIN,
+        step if step > 0 => step,
+        _ => 0,
     }
 }
 

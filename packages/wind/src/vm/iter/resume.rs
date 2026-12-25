@@ -216,31 +216,32 @@ fn resume_plain(vm: &mut Vm, generator: ObjectId, sent: Value, consumer: Consume
 #[inline(never)]
 pub(crate) fn step_object_iter(vm: &mut Vm, word: u32, payload: u32, instr_pc: u32) -> i32 {
     let arg0 = decode_bx(word);
-    let iter = vm.top_reg_base() + usize::from(arg0 >> 8);
+    let base = vm.top_reg_base();
+    let iter = base + usize::from(arg0 >> 8);
     let Some(&[iterator, next]) = vm.regs.get(iter..iter + 2) else {
         return -1;
     };
     let next_id = next.as_object();
-    if let Some(id) = iterator.as_object()
-        && next_id.is_some()
-        && next_id == vm.intrinsics.generator.next
-    {
-        if parked::resume_parked(vm, id, arg0 as u8, payload, instr_pc) {
-            return 0;
+    if let Some(id) = iterator.as_object() {
+        if next_id.is_some() && next_id == vm.intrinsics.generator.next {
+            if parked::resume_parked(vm, id, arg0 as u8, payload, instr_pc) {
+                return 0;
+            }
+            if let Some(caller) = vm.frames.last_mut() {
+                caller.set_pc(instr_pc + 2);
+            }
+            let consumer = loop_consumer(arg0 as u8, payload);
+            if resume_plain(vm, id, Value::UNDEFINED, consumer).is_some() {
+                return 0;
+            }
+            return -1;
         }
-        if let Some(caller) = vm.frames.last_mut() {
-            caller.set_pc(instr_pc + 2);
-        }
-        let consumer = loop_consumer(arg0 as u8, payload);
-        if resume_plain(vm, id, Value::UNDEFINED, consumer).is_some() {
-            return 0;
-        }
-        return -1;
+        return if !is_builtin_next(vm, next_id) { 2 } else { -1 };
     }
-    if iterator.is_object() && !is_builtin_next(vm, next_id) {
-        return 2;
+    match iterator.as_i32().filter(|&p| p < 0) {
+        Some(pos) => builtin::step_set_iter(vm, base, iter, arg0, payload, next, (!pos) as u64),
+        None => -1,
     }
-    -1
 }
 
 #[inline(always)]
