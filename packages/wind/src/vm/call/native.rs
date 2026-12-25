@@ -9,7 +9,6 @@ use crate::atom::Atom;
 use crate::builtins::array::join;
 use crate::builtins::array_ops::{IndexEqMode, search_shortcut_fwd, search_shortcut_rev};
 use crate::builtins::collections::{keyed, weak};
-use crate::builtins::object::{get_global, own_entry};
 use crate::builtins::{date_math, math_ops};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_EXOTIC, ObjectKind};
@@ -37,244 +36,6 @@ macro_rules! miss {
             None => return Value::EMPTY,
         }
     };
-}
-
-/// Where the realm keeps a built-in: on a global object, or on the prototype of a global
-/// constructor.
-#[derive(Clone, Copy)]
-enum Owner {
-    Global,
-    Object(&'static str),
-    Prototype(&'static str),
-}
-
-#[rustfmt::skip]
-const MARKS: [(Owner, &[(&str, Shortcut)]); 23] = [
-    (
-        Owner::Global,
-        &[
-            ("String", Shortcut::STRING_CALL),
-            ("parseInt", Shortcut::PARSE_INT),
-            ("Number", Shortcut::NUMBER_CALL),
-            ("BigInt", Shortcut::BIGINT_CALL),
-        ],
-    ),
-    (
-        Owner::Prototype("Function"),
-        &[
-            ("call", Shortcut::FORWARD),
-            ("apply", Shortcut::FORWARD),
-            ("bind", Shortcut::BIND),
-        ],
-    ),
-    (
-        Owner::Object("Math"),
-        &[
-            ("floor", Shortcut::FLOOR),
-            ("ceil", Shortcut::CEIL),
-            ("trunc", Shortcut::TRUNC),
-            ("round", Shortcut::ROUND),
-            ("abs", Shortcut::ABS),
-            ("sqrt", Shortcut::SQRT),
-            ("min", Shortcut::MIN),
-            ("max", Shortcut::MAX),
-            ("imul", Shortcut::IMUL),
-            ("random", Shortcut::RANDOM),
-            ("clz32", Shortcut::CLZ32),
-        ],
-    ),
-    (
-        Owner::Prototype("String"),
-        &[
-            ("charCodeAt", Shortcut::CHAR_CODE_AT),
-            ("charAt", Shortcut::CHAR_AT),
-            ("toLowerCase", Shortcut::TO_LOWER_CASE),
-            ("toUpperCase", Shortcut::TO_UPPER_CASE),
-            ("replace", Shortcut::REPLACE),
-            ("codePointAt", Shortcut::CODE_POINT_AT),
-            ("slice", Shortcut::STRING_SLICE),
-            ("split", Shortcut::STRING_SPLIT),
-            ("indexOf", Shortcut::STRING_INDEX_OF),
-        ],
-    ),
-    (
-        Owner::Object("String"),
-        &[("fromCharCode", Shortcut::FROM_CHAR_CODE)],
-    ),
-    (
-        Owner::Prototype("Object"),
-        &[
-            ("hasOwnProperty", Shortcut::HAS_OWN_PROPERTY),
-            ("toString", Shortcut::OBJ_TO_STRING),
-        ],
-    ),
-    (
-        Owner::Object("Object"),
-        &[
-            ("hasOwn", Shortcut::HAS_OWN),
-            ("keys", Shortcut::OBJECT_KEYS),
-            ("entries", Shortcut::OBJECT_ENTRIES),
-            ("assign", Shortcut::OBJECT_ASSIGN),
-            ("defineProperty", Shortcut::OBJECT_DEFINE_PROPERTY),
-        ],
-    ),
-    (Owner::Object("Array"), &[("isArray", Shortcut::IS_ARRAY)]),
-    (
-        Owner::Object("JSON"),
-        &[
-            ("parse", Shortcut::JSON_PARSE),
-            ("stringify", Shortcut::JSON_STRINGIFY),
-        ],
-    ),
-    (
-        Owner::Prototype("Array"),
-        &[
-            ("push", Shortcut::PUSH),
-            ("pop", Shortcut::POP),
-            ("indexOf", Shortcut::INDEX_OF),
-            ("includes", Shortcut::INCLUDES),
-            ("lastIndexOf", Shortcut::LAST_INDEX_OF),
-            ("join", Shortcut::JOIN),
-            ("slice", Shortcut::ARRAY_SLICE),
-            ("concat", Shortcut::ARRAY_CONCAT),
-            ("forEach", Shortcut::round(Method::FOR_EACH)),
-            ("map", Shortcut::round(Method::MAP)),
-            ("filter", Shortcut::round(Method::FILTER)),
-            ("find", Shortcut::round(Method::FIND)),
-            ("findIndex", Shortcut::round(Method::FIND_INDEX)),
-            ("some", Shortcut::round(Method::SOME)),
-            ("every", Shortcut::round(Method::EVERY)),
-            ("reduce", Shortcut::round(Method::REDUCE)),
-        ],
-    ),
-    (
-        Owner::Prototype("Map"),
-        &[
-            ("get", Shortcut::MAP_GET),
-            ("has", Shortcut::MAP_HAS),
-            ("set", Shortcut::MAP_SET),
-            ("size", Shortcut::MAP_SIZE),
-            ("forEach", Shortcut::round(Method::FOR_EACH_ENTRY)),
-        ],
-    ),
-    (
-        Owner::Prototype("Set"),
-        &[
-            ("has", Shortcut::SET_HAS),
-            ("add", Shortcut::SET_ADD),
-            ("size", Shortcut::SET_SIZE),
-            ("forEach", Shortcut::round(Method::FOR_EACH_MEMBER)),
-        ],
-    ),
-    (
-        Owner::Prototype("WeakMap"),
-        &[
-            ("get", Shortcut::WEAK_MAP_GET),
-            ("has", Shortcut::WEAK_MAP_HAS),
-            ("set", Shortcut::WEAK_MAP_SET),
-        ],
-    ),
-    (Owner::Prototype("WeakSet"), &[("has", Shortcut::WEAK_SET_HAS)]),
-    (
-        Owner::Prototype("DataView"),
-        &[
-            ("getFloat64", Shortcut::DV_GET_F64),
-            ("setFloat64", Shortcut::DV_SET_F64),
-            ("byteLength", Shortcut::DV_BYTE_LENGTH),
-        ],
-    ),
-    (Owner::Object("Date"), &[("now", Shortcut::DATE_NOW)]),
-    (
-        Owner::Prototype("Date"),
-        &[
-            ("getTime", Shortcut::DATE_GET_TIME),
-            ("setTime", Shortcut::DATE_SET_TIME),
-            ("getFullYear", Shortcut::DATE_GET_FULL_YEAR),
-            ("getMonth", Shortcut::DATE_GET_MONTH),
-            ("getDate", Shortcut::DATE_GET_DATE),
-            ("getDay", Shortcut::DATE_GET_DAY),
-            ("getHours", Shortcut::DATE_GET_HOURS),
-            ("getMinutes", Shortcut::DATE_GET_MINUTES),
-            ("getSeconds", Shortcut::DATE_GET_SECONDS),
-            ("getMilliseconds", Shortcut::DATE_GET_MILLISECONDS),
-        ],
-    ),
-    (
-        Owner::Object("Reflect"),
-        &[
-            ("get", Shortcut::REFLECT_GET),
-            ("has", Shortcut::REFLECT_HAS),
-            ("set", Shortcut::REFLECT_SET),
-        ],
-    ),
-    (
-        Owner::Prototype("Number"),
-        &[
-            ("toFixed", Shortcut::TO_FIXED),
-            ("toString", Shortcut::NUMBER_TO_STRING),
-        ],
-    ),
-    (
-        Owner::Prototype("RegExp"),
-        &[
-            ("exec", Shortcut::REGEXP_EXEC),
-            ("test", Shortcut::REGEXP_TEST),
-        ],
-    ),
-    (
-        Owner::Prototype("ArrayBuffer"),
-        &[("byteLength", Shortcut::AB_BYTE_LENGTH)],
-    ),
-    (Owner::Prototype("Promise"),
-        &[("then", Shortcut::PROMISE_THEN), ("catch", Shortcut::PROMISE_CATCH)]),
-    (Owner::Object("Promise"), &[("resolve", Shortcut::PROMISE_RESOLVE)]),
-];
-
-/// Marks the built-ins of a new realm. This has to happen before a script can run, because the
-/// names in `MARKS` can lead to other functions afterwards.
-pub(crate) fn mark_shortcuts(vm: &mut Vm) {
-    for (owner, methods) in MARKS {
-        match owner {
-            Owner::Global => {
-                for &(name, shortcut) in methods {
-                    let method = get_global(vm, name).and_then(Value::as_object);
-                    mark(vm, method, shortcut);
-                }
-            }
-            _ => {
-                let Some(owner) = find_owner(vm, owner) else {
-                    continue;
-                };
-                for &(name, shortcut) in methods {
-                    let atom = vm.atoms.intern(name);
-                    let method =
-                        own_entry(vm, owner, atom).and_then(|entry| entry.value.as_object());
-                    mark(vm, method, shortcut);
-                }
-            }
-        }
-    }
-    mark(vm, vm.intrinsics.generator.next, Shortcut::NEXT);
-}
-
-fn mark(vm: &mut Vm, method: Option<ObjectId>, shortcut: Shortcut) {
-    let Some(id) = method.filter(|&id| vm.heap.kind_of(id) == ObjectKind::NativeFn) else {
-        return;
-    };
-    let mut header = vm.heap.header(id);
-    header.payload = u64::from(shortcut.0) << 32;
-    vm.heap.set_header(id, &header);
-}
-fn find_owner(vm: &mut Vm, owner: Owner) -> Option<ObjectId> {
-    match owner {
-        Owner::Global => None,
-        Owner::Object(name) => get_global(vm, name)?.as_object(),
-        Owner::Prototype(name) => {
-            let constructor = get_global(vm, name)?.as_object()?;
-            let prototype = own_entry(vm, constructor, vm.atom_prototype)?;
-            prototype.value.as_object()
-        }
-    }
 }
 
 /// What a call reads from the object of a built-in function. All of it is in one half of the
@@ -633,7 +394,7 @@ pub(super) fn run_shortcut(
             return weak::weak_set_shortcut(vm, this, first).to_bits();
         }
         if shortcut == Shortcut::PARSE_INT {
-            return date_string::parse_int_shortcut(vm, argc, first, second).to_bits();
+            return parse::parse_int_shortcut(vm, argc, first, second).to_bits();
         }
         if let Some(method) = Method::of(shortcut.0) {
             let a = site_bits as u8;
@@ -948,7 +709,13 @@ fn extreme(first: Value, second: Value, smaller: bool) -> Value {
 
 mod data_view;
 mod date_string;
+mod marks;
+mod parse;
+mod to_string;
 pub(crate) use date_string::{fast_getter_kind, raise_regexp_error, run_fast_getter};
+pub(crate) use marks::mark_shortcuts;
+#[cfg(test)]
+use marks::MARKS;
 
 /// A proxy is an array if its target is one, and only the host knows about its own objects.
 /// Both can also throw, which `Value::EMPTY` leaves to the function itself.
