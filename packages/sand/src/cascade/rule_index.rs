@@ -49,14 +49,9 @@ pub enum Origin {
     Inline = 3,
 }
 
+/// Packed cascade sort key: band | layer | scope | specificity | order.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct CascadeKey {
-    pub origin_band: u8,
-    pub layer_key: u16,
-    pub scope_proximity: u16,
-    pub specificity: u32,
-    pub source_order: u32,
-}
+pub struct CascadeKey(u128);
 
 impl CascadeKey {
     pub const fn new(
@@ -67,7 +62,7 @@ impl CascadeKey {
         specificity: Specificity,
         source_order: u32,
     ) -> Self {
-        let origin_band = match (important, origin) {
+        let origin_band: u128 = match (important, origin) {
             (false, Origin::UserAgent) => 0,
             (false, Origin::PresentationalHint) => 1,
             (false, Origin::Author) => 2,
@@ -77,14 +72,41 @@ impl CascadeKey {
             (true, Origin::PresentationalHint) => 6,
             (true, Origin::UserAgent) => 7,
         };
-        let layer_key = if important { !layer_rank } else { layer_rank };
-        Self {
-            origin_band,
-            layer_key,
-            scope_proximity: u16::MAX - scope_hops,
-            specificity: specificity.0,
-            source_order,
-        }
+        let layer_key = (if important { !layer_rank } else { layer_rank }) as u128;
+        let scope_proximity = (u16::MAX - scope_hops) as u128;
+        let specificity = (specificity.0 & 0x3fff_ffff) as u128;
+        Self(
+            (origin_band << 94)
+                | (layer_key << 78)
+                | (scope_proximity << 62)
+                | (specificity << 32)
+                | source_order as u128,
+        )
+    }
+
+    #[inline]
+    pub const fn origin_band(self) -> u8 {
+        ((self.0 >> 94) & 0x7) as u8
+    }
+
+    #[inline]
+    pub const fn layer_key(self) -> u16 {
+        ((self.0 >> 78) & 0xffff) as u16
+    }
+
+    #[inline]
+    pub const fn scope_proximity(self) -> u16 {
+        ((self.0 >> 62) & 0xffff) as u16
+    }
+
+    #[inline]
+    pub const fn specificity(self) -> u32 {
+        ((self.0 >> 32) & 0x3fff_ffff) as u32
+    }
+
+    #[inline]
+    pub const fn source_order(self) -> u32 {
+        self.0 as u32
     }
 }
 
@@ -141,6 +163,7 @@ pub struct RuleBuckets {
     pub tag_ranges: FxHashMap<AtomId, (u32, u32)>,
     pub attr_ranges: FxHashMap<AtomId, (u32, u32)>,
     pub universal: Vec<u32>,
+    pub universal_unconditional: Vec<u32>,
     pub universal_anc: Vec<(u32, [u64; 2])>,
     pub by_attr: Vec<u32>,
     pub root_rules: Vec<u32>,
@@ -168,6 +191,11 @@ impl RuleBuckets {
         &self.universal
     }
 
+    /// Universal rules with no scope, container or state predicates.
+    pub fn universal_unconditional_rules(&self) -> &[u32] {
+        &self.universal_unconditional
+    }
+
     pub fn universal_anc_rules(&self) -> &[(u32, [u64; 2])] {
         &self.universal_anc
     }
@@ -175,6 +203,7 @@ impl RuleBuckets {
     pub fn is_empty(&self) -> bool {
         self.bucket_rules.is_empty()
             && self.universal.is_empty()
+            && self.universal_unconditional.is_empty()
             && self.universal_anc.is_empty()
             && self.by_attr.is_empty()
             && self.root_rules.is_empty()
@@ -255,7 +284,7 @@ pub struct RuleIndex {
     pub atoms: AtomTable,
     pub normal: RuleBuckets,
     pub pseudo_buckets: [RuleBuckets; 3],
-    pub sheet_sources: Vec<String>,
+    pub lazy_decl_arena: String,
     pub scopes: Vec<ScopeDef>,
     pub has_structural_rules: bool,
     pub has_attr_rules: bool,
@@ -315,6 +344,10 @@ impl RuleIndex {
 
     pub fn universal_rules(&self) -> &[u32] {
         self.normal.universal_rules()
+    }
+
+    pub fn universal_unconditional_rules(&self) -> &[u32] {
+        self.normal.universal_unconditional_rules()
     }
 
     /// Whether any indexed selector references the attribute `name`.
@@ -464,7 +497,7 @@ impl RuleIndex {
             return true;
         }
         let complex = &matcher.complex.selectors;
-        let plain = complex.iter().all(|s| s.features.attrs.is_empty());
+        let plain = complex.iter().all(|s| !s.flags.has_attrs);
         let ctx = MatchContext {
             ancestor_filter: plain.then_some(filter),
             ..MatchContext::default()
@@ -502,10 +535,10 @@ impl RuleIndex {
         out: &mut Vec<IndexedDecl>,
     ) {
         let (sheet_idx, start, end) = raw;
-        let Some(source) = self.sheet_sources.get(sheet_idx as usize) else {
+        if sheet_idx != 0 {
             return;
-        };
-        let Some(slice) = source.get(start as usize..end as usize) else {
+        }
+        let Some(slice) = self.lazy_decl_arena.get(start as usize..end as usize) else {
             return;
         };
         parse_declarations_fast(slice, limits, scratch, out);
@@ -636,14 +669,19 @@ fn push_decl(
     out: &mut Vec<IndexedDecl>,
     property: PropertyId,
     custom_name: Option<String>,
-    value: String,
+    value: &str,
     important: bool,
     pending_shorthand: Option<&'static str>,
 ) {
     let compiled = if pending_shorthand.is_none() {
-        compile_value(property, &value)
+        compile_value(property, value)
     } else {
         CompiledValue::Raw
+    };
+    let value = if compiled_needs_raw_value(property, compiled) {
+        value.to_owned()
+    } else {
+        String::new()
     };
     out.push(IndexedDecl {
         property,
@@ -653,6 +691,52 @@ fn push_decl(
         pending_shorthand,
         compiled,
     });
+}
+
+/// Whether the raw value is still needed after a non-Raw compile.
+fn compiled_needs_raw_value(property: PropertyId, compiled: CompiledValue) -> bool {
+    use CompiledValue::*;
+    if property == PropertyId::Custom {
+        return true;
+    }
+    match compiled {
+        Raw | RawNoVar => true,
+        Wide(_) | None | Normal | EmptyContent | MinContent | MaxContent | FitContent | Auto
+        | Num(_) | Int(_) | Color(_) | CurrentColor | Display(_) | Position(_) | Float(_)
+        | Clear(_) | BoxSizing(_) | WritingMode(_) | TextOrientation(_) | Direction(_)
+        | Overflow(_) | TextAlign(_) | WhiteSpace(_) | TextWrap(_) | WordBreak(_)
+        | OverflowWrap(_) | LineBreak(_) | BorderStyle(_) | Visibility(_) | BlendMode(_)
+        | FlexDirection(_) | FlexWrap(_) | Align(_) | TableLayout(_) | BorderCollapse(_)
+        | CaptionSide(_) | ListStyle(_) | FontStyle(_) | FontFamily(_) | GridAutoFlow(_) => false,
+        Px(_) | Pct(_) | Em(_) | Rem(_) | Vw(_) | Vh(_) => {
+            length_needs_raw_value(property, compiled)
+        }
+    }
+}
+
+fn length_needs_raw_value(property: PropertyId, compiled: CompiledValue) -> bool {
+    use CompiledValue::*;
+    match property {
+        PropertyId::FontSize => false,
+        PropertyId::LineHeight => match compiled {
+            Px(v) | Pct(v) | Em(v) | Rem(v) | Vw(v) | Vh(v) => v < 0.0 || v.is_nan(),
+            _ => false,
+        },
+        PropertyId::BorderSpacing | PropertyId::ColumnWidth | PropertyId::OutlineOffset => {
+            !matches!(compiled, Px(v) if v >= 0.0)
+        }
+        PropertyId::LetterSpacing | PropertyId::WordSpacing => !matches!(compiled, Px(_)),
+        PropertyId::BorderTopWidth
+        | PropertyId::BorderRightWidth
+        | PropertyId::BorderBottomWidth
+        | PropertyId::BorderLeftWidth
+        | PropertyId::BorderBlockStartWidth
+        | PropertyId::BorderBlockEndWidth
+        | PropertyId::BorderInlineStartWidth
+        | PropertyId::BorderInlineEndWidth
+        | PropertyId::OutlineWidth => !matches!(compiled, Px(v) if v >= 0.0),
+        _ => false,
+    }
 }
 
 fn expand_raw_decl_into(
@@ -669,7 +753,7 @@ fn expand_raw_decl_into(
             out,
             PropertyId::Custom,
             Some(name.to_owned()),
-            value.to_owned(),
+            value,
             important,
             None,
         );
@@ -681,14 +765,7 @@ fn expand_raw_decl_into(
     if contains_substitution(value) {
         if let Some((canonical, longhands)) = shorthand_longhands(name) {
             for &property in longhands {
-                push_decl(
-                    out,
-                    property,
-                    None,
-                    value.to_owned(),
-                    important,
-                    Some(canonical),
-                );
+                push_decl(out, property, None, value, important, Some(canonical));
             }
             return;
         }
@@ -698,10 +775,15 @@ fn expand_raw_decl_into(
         expand_shorthand_into(shorthand, value, limits, scratch);
         for item in scratch.drain(..) {
             let compiled = compile_value(item.property, &item.value);
+            let value = if compiled_needs_raw_value(item.property, compiled) {
+                item.value
+            } else {
+                String::new()
+            };
             out.push(IndexedDecl {
                 property: item.property,
                 custom_name: None,
-                value: item.value,
+                value,
                 important,
                 pending_shorthand: None,
                 compiled,
@@ -710,7 +792,7 @@ fn expand_raw_decl_into(
         return;
     }
     if let Some(property) = lookup_property(name) {
-        push_decl(out, property, None, value.to_owned(), important, None);
+        push_decl(out, property, None, value, important, None);
     }
 }
 
@@ -784,6 +866,7 @@ struct BucketBuilder {
     tags: FxHashMap<AtomId, Vec<u32>>,
     attrs: FxHashMap<AtomId, Vec<u32>>,
     universal: Vec<u32>,
+    universal_unconditional: Vec<u32>,
     universal_anc: Vec<(u32, [u64; 2])>,
     by_attr: Vec<u32>,
     root_rules: Vec<u32>,
@@ -827,6 +910,7 @@ impl BucketBuilder {
         out.tag_ranges = pack_buckets(std::mem::take(&mut self.tags), &mut out.bucket_rules);
         out.attr_ranges = pack_buckets(std::mem::take(&mut self.attrs), &mut out.bucket_rules);
         out.universal = std::mem::take(&mut self.universal);
+        out.universal_unconditional = std::mem::take(&mut self.universal_unconditional);
         out.universal_anc = std::mem::take(&mut self.universal_anc);
         out.by_attr = std::mem::take(&mut self.by_attr);
         out.root_rules = std::mem::take(&mut self.root_rules);
@@ -1146,28 +1230,12 @@ impl<M: MediaEnv> Builder<'_, M> {
     }
 
     fn push_raw_decl(&mut self, decl_text: &str) -> Option<(u16, u32, u32)> {
-        let max_len = u32::MAX as usize;
-        if decl_text.len() > max_len {
-            return None;
-        }
-        let needs_new = self
-            .index
-            .sheet_sources
-            .last()
-            .is_none_or(|buf| buf.len().saturating_add(decl_text.len()) > max_len);
-        if needs_new {
-            if self.index.sheet_sources.len() > u16::MAX as usize {
-                return None;
-            }
-            self.index.sheet_sources.push(String::new());
-        }
-        let idx = self.index.sheet_sources.len().checked_sub(1)?;
-        let sheet_idx = u16::try_from(idx).ok()?;
-        let buf = self.index.sheet_sources.get_mut(idx)?;
+        let buf = &mut self.index.lazy_decl_arena;
         let start = u32::try_from(buf.len()).ok()?;
+        let len = u32::try_from(decl_text.len()).ok()?;
+        let end = start.checked_add(len)?;
         buf.push_str(decl_text);
-        let end = u32::try_from(buf.len()).ok()?;
-        Some((sheet_idx, start, end))
+        Some((0, start, end))
     }
 
     #[cold]
@@ -1336,7 +1404,7 @@ impl<M: MediaEnv> Builder<'_, M> {
         let source_order = self.source_order;
         self.source_order = self.source_order.wrapping_add(1);
         for selector in list {
-            let bloom_safe = selector.features.attrs.is_empty() && ctx.scope_id.is_none();
+            let bloom_safe = !selector.flags.has_attrs && ctx.scope_id.is_none();
             let is_trivial_single = selector_is_trivial_single(&selector, ctx);
             let requires_state = rightmost_compound_state(&selector.ops);
             let rule = IndexedRule {
@@ -1363,24 +1431,25 @@ impl<M: MediaEnv> Builder<'_, M> {
 
     fn bucket(&mut self, rule: IndexedRule) {
         let idx = self.index.rules.len() as u32;
-        let features = &rule.selector.features;
-        let has_attrs = !features.attrs.is_empty();
-        self.index.has_structural_rules |= features.uses_structural || features.uses_has;
+        let has_attrs = rule.selector.flags.has_attrs;
+        self.index.has_structural_rules |=
+            rule.selector.flags.uses_structural || rule.selector.flags.uses_has;
         self.index.has_scope_rules |= rule.scope_id.is_some();
         self.index.has_container_rules |= rule.container_query.is_some();
-        for attr in &features.attrs {
-            if !self.index.referenced_attrs.contains(attr) {
-                self.index
-                    .referenced_attrs
-                    .insert(attr.to_ascii_lowercase());
-            }
-        }
-        for id in &features.ids {
-            self.index.referenced_ids.insert(self.atoms.intern(id));
-            if id.bytes().any(|b| b.is_ascii_uppercase()) {
-                let lower = self.atoms.intern_ascii_lowercase(id);
-                self.index.referenced_ids.insert(lower);
-            }
+        {
+            let Self { index, atoms, .. } = self;
+            rule.selector.for_each_attr_name(&mut |attr| {
+                if !index.referenced_attrs.contains(attr) {
+                    index.referenced_attrs.insert(attr.to_ascii_lowercase());
+                }
+            });
+            rule.selector.for_each_id_name(&mut |id| {
+                index.referenced_ids.insert(atoms.intern(id));
+                if id.bytes().any(|b| b.is_ascii_uppercase()) {
+                    let lower = atoms.intern_ascii_lowercase(id);
+                    index.referenced_ids.insert(lower);
+                }
+            });
         }
         self.classify_structural(&rule.selector);
         self.record_ancestor_keys(&rule.selector.ops, false);
@@ -1409,12 +1478,20 @@ impl<M: MediaEnv> Builder<'_, M> {
             Some(slot) => &mut pseudo_buckets[slot],
             None => normal_buckets,
         };
+        let unconditional_universal =
+            matches!(rule.selector.ops.as_slice(), [SelectorOp::Universal])
+                && rule.scope_id.is_none()
+                && rule.container_query.is_none()
+                && rule.requires_state.is_empty();
         if root_only {
             target.root_rules.push(idx);
         } else {
             for_each_rightmost_key_with_presence(&rule.selector, presence, |key| {
                 target.push(atoms, key, idx, ancestor_mask);
             });
+            if unconditional_universal {
+                target.universal_unconditional.push(idx);
+            }
         }
         index.has_attr_rules |= has_attrs || !target.by_attr.is_empty();
         index.rules.push(rule);
@@ -2094,6 +2171,7 @@ fn selector_is_trivial_single(selector: &CompiledSelector, ctx: &RuleCtx<'_>) ->
             selector.ops.as_slice(),
             [SelectorOp::Class(_)]
                 | [SelectorOp::Id(_)]
+                | [SelectorOp::Universal]
                 | [SelectorOp::Tag {
                     ns: NamespaceMatch::Any,
                     ..

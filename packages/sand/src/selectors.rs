@@ -155,6 +155,14 @@ pub struct InvalidationFeatures {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SelectorFeatureFlags {
+    pub states: ElementState,
+    pub has_attrs: bool,
+    pub uses_structural: bool,
+    pub uses_has: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct AncestorFilter([u64; 2]);
 
 impl AncestorFilter {
@@ -185,28 +193,37 @@ impl AncestorFilter {
     }
 }
 
-const FNV_OFFSET_BASIS: u32 = 0x811c_9dc5;
-const FNV_PRIME: u32 = 0x0100_0193;
+const HASH64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const HASH64_PRIME: u64 = 0x517c_c1b7_2722_0a95;
 
-fn hash_step(mut hash: u32, bytes: &[u8]) -> u32 {
-    for &byte in bytes {
-        hash ^= u32::from(byte);
-        hash = hash.wrapping_mul(FNV_PRIME);
+pub fn hash_ascii_lower_64(s: &str) -> u64 {
+    let bytes = s.as_bytes();
+    let mut hash = HASH64_OFFSET_BASIS;
+    let mut chunks = bytes.chunks_exact(4);
+    for chunk in &mut chunks {
+        let Ok(word) = <[u8; 4]>::try_from(chunk) else {
+            break;
+        };
+        let lower = swar_lower_u32(u32::from_le_bytes(word));
+        hash = (hash ^ u64::from(lower)).wrapping_mul(HASH64_PRIME);
     }
-    hash
+    let mut tail = 0u32;
+    for (index, &byte) in chunks.remainder().iter().enumerate() {
+        tail |= u32::from(byte.to_ascii_lowercase()) << (index * 8);
+    }
+    hash = (hash ^ u64::from(tail)).wrapping_mul(HASH64_PRIME);
+    hash ^= bytes.len() as u64;
+    hash = hash.wrapping_mul(HASH64_PRIME);
+    hash ^ (hash >> 32)
 }
 
 pub fn hash_str(s: &str) -> u32 {
-    hash_step(FNV_OFFSET_BASIS, s.as_bytes())
+    // The 64-bit hash already folds its high half into the low 32 bits.
+    hash_ascii_lower_64(s) as u32
 }
 
 pub(crate) fn doc_bloom_hash(s: &str) -> u32 {
-    let mut hash = FNV_OFFSET_BASIS;
-    for &byte in s.as_bytes() {
-        hash ^= u32::from(byte.to_ascii_lowercase());
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
-    hash
+    hash_str(s)
 }
 
 pub fn push_doc_bloom_str(filter: &mut AncestorFilter, s: &str) {
@@ -214,8 +231,6 @@ pub fn push_doc_bloom_str(filter: &mut AncestorFilter, s: &str) {
 }
 
 const DOC_BLOOM_MASK: usize = 16_383;
-const DOC_BLOOM_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-const DOC_BLOOM_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 #[derive(Clone, Debug)]
 pub struct DocBloom(Box<[u64; 256]>);
@@ -260,12 +275,7 @@ impl DocBloom {
 }
 
 fn doc_bloom_hash64(s: &str) -> u64 {
-    let mut hash = DOC_BLOOM_OFFSET_BASIS;
-    for &byte in s.as_bytes() {
-        hash ^= u64::from(byte.to_ascii_lowercase());
-        hash = hash.wrapping_mul(DOC_BLOOM_PRIME);
-    }
-    hash
+    hash_ascii_lower_64(s)
 }
 
 #[inline]
@@ -279,30 +289,9 @@ const fn swar_lower_u32(word: u32) -> u32 {
 }
 
 fn insert_presence(bloom: &mut AncestorFilter, doc_bloom: &mut DocBloom, s: &str) {
-    let mut hash32 = FNV_OFFSET_BASIS;
-    let mut hash64 = DOC_BLOOM_OFFSET_BASIS;
-    // One bounds-checked 4-byte load + SWAR lowercase per word.
-    let bytes = s.as_bytes();
-    let mut chunks = bytes.chunks_exact(4);
-    for chunk in &mut chunks {
-        let Ok(word) = <[u8; 4]>::try_from(chunk) else {
-            break;
-        };
-        let mut word = swar_lower_u32(u32::from_le_bytes(word));
-        for _ in 0..4 {
-            let lower = word as u8;
-            hash32 = (hash32 ^ u32::from(lower)).wrapping_mul(FNV_PRIME);
-            hash64 = (hash64 ^ u64::from(lower)).wrapping_mul(DOC_BLOOM_PRIME);
-            word >>= 8;
-        }
-    }
-    for &byte in chunks.remainder() {
-        let lower = byte.to_ascii_lowercase();
-        hash32 = (hash32 ^ u32::from(lower)).wrapping_mul(FNV_PRIME);
-        hash64 = (hash64 ^ u64::from(lower)).wrapping_mul(DOC_BLOOM_PRIME);
-    }
-    set_mask_bit(&mut bloom.0, hash32);
-    doc_bloom.insert_hash(hash64);
+    let hash = hash_ascii_lower_64(s);
+    set_mask_bit(&mut bloom.0, hash as u32);
+    doc_bloom.insert_hash(hash);
 }
 
 #[derive(Clone, Debug)]
@@ -483,7 +472,94 @@ pub struct CompiledSelector {
     pub ancestor_hash_mask: [u64; 2],
     pub required_states: ElementState,
     pub doc_bloom_mask: [u64; 2],
-    pub features: InvalidationFeatures,
+    pub flags: SelectorFeatureFlags,
+}
+
+impl CompiledSelector {
+    pub fn extract_features(&self) -> InvalidationFeatures {
+        let mut features = InvalidationFeatures::default();
+        walk_nested_ops(&self.ops, &mut |op| match op {
+            SelectorOp::Id(id) => features.ids.push(id.clone()),
+            SelectorOp::Attr(attr) => features.attrs.push(attr.name.clone()),
+            SelectorOp::Pseudo(PseudoClass::State(state)) => {
+                features.states = features.states.union(*state);
+            }
+            SelectorOp::Pseudo(PseudoClass::AnyLink) => {
+                let link = ElementState::LINK.union(ElementState::VISITED);
+                features.states = features.states.union(link);
+            }
+            SelectorOp::Pseudo(PseudoClass::Nth { .. }) => features.uses_structural = true,
+            SelectorOp::Pseudo(pseudo) if is_structural_pseudo(pseudo) => {
+                features.uses_structural = true;
+            }
+            SelectorOp::Has(_) => features.uses_has = true,
+            _ => {}
+        });
+        features
+    }
+
+    pub fn for_each_attr_name(&self, f: &mut impl FnMut(&str)) {
+        walk_nested_ops(&self.ops, &mut |op| {
+            if let SelectorOp::Attr(attr) = op {
+                f(&attr.name);
+            }
+        });
+    }
+
+    pub fn for_each_id_name(&self, f: &mut impl FnMut(&str)) {
+        walk_nested_ops(&self.ops, &mut |op| {
+            if let SelectorOp::Id(id) = op {
+                f(id);
+            }
+        });
+    }
+
+    pub fn for_each_class_name(&self, f: &mut impl FnMut(&str)) {
+        walk_nested_ops(&self.ops, &mut |op| {
+            if let SelectorOp::Class(class) = op {
+                f(class);
+            }
+        });
+    }
+}
+
+fn walk_nested_ops(ops: &[SelectorOp], visit: &mut impl FnMut(&SelectorOp)) {
+    for op in ops {
+        visit(op);
+        match op {
+            SelectorOp::Is(list) | SelectorOp::Not(list) | SelectorOp::Has(list) => {
+                walk_selector_ops(list, visit);
+            }
+            SelectorOp::Pseudo(PseudoClass::Nth { of: Some(list), .. }) => {
+                walk_selector_ops(list, visit);
+            }
+            SelectorOp::Pseudo(PseudoClass::Host(Some(list)))
+            | SelectorOp::Pseudo(PseudoClass::HostContext(list)) => {
+                walk_selector_ops(list, visit);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn walk_selector_ops(list: &[CompiledSelector], visit: &mut impl FnMut(&SelectorOp)) {
+    for selector in list {
+        walk_nested_ops(&selector.ops, visit);
+    }
+}
+
+pub(crate) fn is_structural_pseudo(pseudo: &PseudoClass) -> bool {
+    matches!(
+        pseudo,
+        PseudoClass::Root
+            | PseudoClass::Empty
+            | PseudoClass::FirstChild
+            | PseudoClass::LastChild
+            | PseudoClass::OnlyChild
+            | PseudoClass::FirstOfType
+            | PseudoClass::LastOfType
+            | PseudoClass::OnlyOfType
+    )
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

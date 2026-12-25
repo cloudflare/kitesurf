@@ -113,9 +113,9 @@ impl RuleFeatureSet {
 
     fn collect_one<'a>(&mut self, sel: &'a CompiledSelector, names: &mut FeatureNames<'a>) {
         collect_selector_names(&sel.ops, names);
-        self.state_mask = self.state_mask.union(sel.features.states);
-        self.has_structural |= sel.features.uses_structural;
-        self.has_has |= sel.features.uses_has;
+        self.state_mask = self.state_mask.union(sel.flags.states);
+        self.has_structural |= sel.flags.uses_structural;
+        self.has_has |= sel.flags.uses_has;
         self.collect_ops(&sel.ops, Relation::SelfNode, names);
     }
 

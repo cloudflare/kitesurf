@@ -9,6 +9,7 @@ mod parse;
 use std::borrow::Cow;
 
 use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 
 use crate::atom::AtomId;
 use crate::cascade::rule_index::{contains_substitution, CascadeKey, CompiledValue};
@@ -214,7 +215,7 @@ impl<'s> ApplyState<'s> {
         );
         let ceiling = rollback_ceiling(decl.key, wide);
         for (candidate_idx, candidate) in earlier.iter().enumerate().rev() {
-            let below = (candidate.key.origin_band, candidate.key.layer_key) < ceiling;
+            let below = (candidate.key.origin_band(), candidate.key.layer_key()) < ceiling;
             if !below {
                 continue;
             }
@@ -429,16 +430,14 @@ pub(crate) fn apply_declarations_with_scratch<'a>(
     {
         return state.finish(pool);
     }
-    let sorted = winners.len() <= 1 || winners.is_sorted_by_key(|w| w.key);
+    let (has_custom_winner, has_early, sorted) = scan_winners(winners);
     if !sorted {
         winners.sort_by_key(|w| w.key);
     }
     let winners: &[WinnerDecl<'a>] = winners;
-    let mut has_custom_winner = false;
-    let mut has_early = false;
-    for decl in winners.iter() {
-        has_custom_winner |= decl.property == PropertyId::Custom;
-        has_early |= is_early_prop(decl.property);
+    let mut early_indices: EarlyIndices = SmallVec::new();
+    if has_early {
+        collect_early(winners, &mut early_indices);
     }
     if !registry.is_empty() || has_custom_winner {
         let reuse = !registry.is_empty() && !has_custom_winner && parent != StyleId::INITIAL;
@@ -455,16 +454,53 @@ pub(crate) fn apply_declarations_with_scratch<'a>(
     }
     let mut cache: Option<ShorthandCache<'a>> = None;
     if has_early || (state.box_style.flags & FLAG_FONT_SIZE_DEFAULT) != 0 {
-        apply_early_pass(&mut state, winners, env, limits, pool, &mut cache);
+        apply_early_pass(
+            &mut state,
+            winners,
+            &early_indices,
+            env,
+            limits,
+            pool,
+            &mut cache,
+        );
     }
     for (idx, decl) in winners.iter().enumerate() {
         if decl.property == PropertyId::Custom || is_early_prop(decl.property) {
             continue;
         }
-        let earlier = winners.get(..idx).unwrap_or_default();
-        apply_winner(&mut state, decl, earlier, env, limits, pool, &mut cache);
+        let cursor = WinnerCursor { winners, idx };
+        apply_winner(&mut state, decl, cursor, env, limits, pool, &mut cache);
     }
     state.finish(pool)
+}
+
+type EarlyIndices = SmallVec<[u32; 4]>;
+
+fn collect_early(winners: &[WinnerDecl<'_>], early: &mut EarlyIndices) {
+    early.clear();
+    for (idx, decl) in winners.iter().enumerate() {
+        if is_early_prop(decl.property) {
+            early.push(idx as u32);
+        }
+    }
+}
+
+fn scan_winners(winners: &[WinnerDecl<'_>]) -> (bool, bool, bool) {
+    let mut has_custom = false;
+    let mut has_early = false;
+    let mut sorted = true;
+    let mut iter = winners.iter();
+    if let Some(mut prev) = iter.next() {
+        has_custom = prev.property == PropertyId::Custom;
+        has_early = is_early_prop(prev.property);
+        for decl in iter {
+            has_custom |= decl.property == PropertyId::Custom;
+            has_early |= is_early_prop(decl.property);
+            sorted &= prev.key <= decl.key;
+            prev = decl;
+        }
+    }
+    (has_custom, has_early, sorted)
 }
 
 #[inline(never)]
@@ -583,9 +619,9 @@ fn resolve_winner_value<'a>(
 
 fn rollback_ceiling(key: CascadeKey, wide: CssWideKeyword) -> (u8, u16) {
     if wide == CssWideKeyword::RevertLayer {
-        return (key.origin_band, key.layer_key);
+        return (key.origin_band(), key.layer_key());
     }
-    let band = match key.origin_band {
+    let band = match key.origin_band() {
         3 => 2,
         5 => 4,
         other => other,
@@ -593,10 +629,16 @@ fn rollback_ceiling(key: CascadeKey, wide: CssWideKeyword) -> (u8, u16) {
     (band, 0)
 }
 
+#[derive(Clone, Copy)]
+struct WinnerCursor<'w, 'a> {
+    winners: &'w [WinnerDecl<'a>],
+    idx: usize,
+}
+
 fn apply_winner<'a>(
     state: &mut ApplyState,
     decl: &WinnerDecl<'a>,
-    earlier: &[WinnerDecl<'a>],
+    cursor: WinnerCursor<'_, 'a>,
     env: ResolveEnv,
     limits: &StyleLimits,
     pool: &mut StylePool,
@@ -606,10 +648,14 @@ fn apply_winner<'a>(
     let skip_fast = matches!(compiled, CompiledValue::Raw | CompiledValue::RawNoVar);
     if decl.pending_shorthand.is_none() && !skip_fast {
         if let CompiledValue::Wide(wide) = compiled {
-            if let Some((target, prefix)) =
-                apply_wide_or_rollback(state, decl, earlier, wide, limits, pool, cache)
+            if let Some(target) =
+                apply_wide_or_rollback(state, decl, cursor, wide, limits, pool, cache)
             {
-                apply_winner(state, target, prefix, env, limits, pool, cache);
+                let next = WinnerCursor {
+                    winners: cursor.winners,
+                    idx: target,
+                };
+                apply_winner_indexed(state, next, env, limits, pool, cache);
             }
             return;
         }
@@ -622,7 +668,20 @@ fn apply_winner<'a>(
             return;
         }
     }
-    apply_winner_slow(state, decl, earlier, env, limits, pool, cache);
+    apply_winner_slow(state, decl, cursor, env, limits, pool, cache);
+}
+
+fn apply_winner_indexed<'a>(
+    state: &mut ApplyState,
+    cursor: WinnerCursor<'_, 'a>,
+    env: ResolveEnv,
+    limits: &StyleLimits,
+    pool: &mut StylePool,
+    cache: &mut Option<ShorthandCache<'a>>,
+) {
+    if let Some(decl) = cursor.winners.get(cursor.idx) {
+        apply_winner(state, decl, cursor, env, limits, pool, cache);
+    }
 }
 
 #[cold]
@@ -630,7 +689,7 @@ fn apply_winner<'a>(
 fn apply_winner_slow<'a>(
     state: &mut ApplyState,
     decl: &WinnerDecl<'a>,
-    earlier: &[WinnerDecl<'a>],
+    cursor: WinnerCursor<'_, 'a>,
     env: ResolveEnv,
     limits: &StyleLimits,
     pool: &mut StylePool,
@@ -652,10 +711,13 @@ fn apply_winner_slow<'a>(
         None
     };
     if let Some(wide) = wide {
-        if let Some((target, prefix)) =
-            apply_wide_or_rollback(state, decl, earlier, wide, limits, pool, cache)
+        if let Some(target) = apply_wide_or_rollback(state, decl, cursor, wide, limits, pool, cache)
         {
-            apply_winner(state, target, prefix, env, limits, pool, cache);
+            let next = WinnerCursor {
+                winners: cursor.winners,
+                idx: target,
+            };
+            apply_winner_indexed(state, next, env, limits, pool, cache);
         }
         return;
     }
@@ -670,15 +732,15 @@ fn apply_winner_slow<'a>(
 
 #[cold]
 #[inline(never)]
-fn apply_wide_or_rollback<'a, 's>(
+fn apply_wide_or_rollback<'a>(
     state: &mut ApplyState,
     decl: &WinnerDecl<'a>,
-    earlier: &'s [WinnerDecl<'a>],
+    cursor: WinnerCursor<'_, 'a>,
     wide: CssWideKeyword,
     limits: &StyleLimits,
     pool: &mut StylePool,
     cache: &mut Option<ShorthandCache<'a>>,
-) -> Option<(&'s WinnerDecl<'a>, &'s [WinnerDecl<'a>])> {
+) -> Option<usize> {
     let physical = resolve_logical_property(
         decl.property,
         state.box_style.writing_mode,
@@ -686,12 +748,9 @@ fn apply_wide_or_rollback<'a, 's>(
     );
     match wide {
         CssWideKeyword::Revert | CssWideKeyword::RevertLayer => {
+            let earlier = cursor.winners.get(..cursor.idx).unwrap_or_default();
             match state.rollback_target(decl, earlier, wide, limits, pool, cache) {
-                Some(target) => {
-                    let target_decl = earlier.get(target)?;
-                    let prefix = earlier.get(..target)?;
-                    Some((target_decl, prefix))
-                }
+                Some(target) => Some(target),
                 None => {
                     apply_wide(state, physical, CssWideKeyword::Unset, pool);
                     None
@@ -795,15 +854,29 @@ fn apply_custom_pass(
             Some(CssWideKeyword::Initial) => pool.unset_custom_prop(current, atom),
             Some(_) => {
                 let parent_custom = state.parent_box(pool).custom_props;
-                match pool.get_custom_prop(parent_custom, atom) {
-                    Some(value) => pool.set_custom_prop(current, atom, value.to_owned()),
-                    None => pool.unset_custom_prop(current, atom),
-                }
+                inherit_custom_prop(pool, current, parent_custom, atom)
             }
             None => apply_typed_custom(decl.value, name, current, atom, limits, registry, pool),
         };
         state.box_style.custom_props = next;
     }
+}
+
+fn inherit_custom_prop(
+    pool: &mut StylePool,
+    current: CustomPropsId,
+    parent_custom: CustomPropsId,
+    atom: AtomId,
+) -> CustomPropsId {
+    let inherited = pool.get_custom_prop(parent_custom, atom);
+    if pool.get_custom_prop(current, atom) == inherited {
+        return current;
+    }
+    let Some(value) = inherited else {
+        return pool.unset_custom_prop(current, atom);
+    };
+    let copied = copy_or_own_str(value);
+    pool.set_custom_prop(current, atom, copied.as_str())
 }
 
 fn apply_registered_props(
@@ -817,12 +890,12 @@ fn apply_registered_props(
         let current = state.box_style.custom_props;
         let next = if !reg.inherits {
             match reg.initial_value.as_deref() {
-                Some(init) => pool.set_custom_prop(current, atom, init.to_owned()),
+                Some(init) => pool.set_custom_prop(current, atom, init),
                 None => pool.unset_custom_prop(current, atom),
             }
         } else if is_root && pool.get_custom_prop(current, atom).is_none() {
             match reg.initial_value.as_deref() {
-                Some(init) => pool.set_custom_prop(current, atom, init.to_owned()),
+                Some(init) => pool.set_custom_prop(current, atom, init),
                 None => current,
             }
         } else {
@@ -842,11 +915,11 @@ fn apply_typed_custom(
     pool: &mut StylePool,
 ) -> CustomPropsId {
     let Some(reg) = registry.get(name) else {
-        return pool.set_custom_prop(current, atom, raw.to_owned());
+        return pool.set_custom_prop(current, atom, raw);
     };
     match resolve_var_or_unset(raw, current, limits, pool) {
         Some(value) if PropertyRegistry::validate_value(reg.syntax, &value, limits) => {
-            pool.set_custom_prop(current, atom, value.into_owned())
+            pool.set_custom_prop(current, atom, value.as_ref())
         }
         _ => current,
     }
@@ -856,20 +929,22 @@ fn apply_typed_custom(
 fn apply_early_pass<'a>(
     state: &mut ApplyState,
     winners: &[WinnerDecl<'a>],
+    early_indices: &[u32],
     env: ResolveEnv,
     limits: &StyleLimits,
     pool: &mut StylePool,
     cache: &mut Option<ShorthandCache<'a>>,
 ) {
-    for (idx, decl) in winners.iter().enumerate() {
-        if !is_early_prop(decl.property) {
+    for &raw_idx in early_indices {
+        let idx = raw_idx as usize;
+        let Some(decl) = winners.get(idx) else {
             continue;
-        }
+        };
         if apply_early_compiled(state, decl, env, pool) {
             continue;
         }
-        let earlier = winners.get(..idx).unwrap_or_default();
-        apply_winner(state, decl, earlier, env, limits, pool, cache);
+        let cursor = WinnerCursor { winners, idx };
+        apply_winner(state, decl, cursor, env, limits, pool, cache);
     }
     if state.box_style.flags & FLAG_FONT_SIZE_DEFAULT != 0 {
         let pure_monospace = state.box_style.generic_family == GenericFamily::Monospace

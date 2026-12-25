@@ -7,6 +7,7 @@
 
 use super::calc::strip_suffix_ci;
 use super::named_colors::NAMED_COLORS;
+use smallvec::SmallVec;
 
 const MAX_COLOR_DEPTH: u8 = 32;
 
@@ -31,8 +32,8 @@ fn parse_color_depth(input: &str, dark_mode: bool, depth: u8) -> Option<ColorVal
     if s.is_empty() {
         return None;
     }
-    if s.as_bytes()[0] == b'#' {
-        return parse_hex(&s[1..]);
+    if let Some(hex) = s.strip_prefix('#') {
+        return parse_hex(hex);
     }
     if s.eq_ignore_ascii_case("transparent") {
         return Some(ColorValue::Rgba([0, 0, 0, 0]));
@@ -52,18 +53,31 @@ fn parse_color_depth(input: &str, dark_mode: bool, depth: u8) -> Option<ColorVal
     if name.eq_ignore_ascii_case("hsl") || name.eq_ignore_ascii_case("hsla") {
         return parse_hsl(args);
     }
-    let name = name.to_ascii_lowercase();
-    match name.as_str() {
-        "hwb" => parse_hwb(args),
-        "lab" => parse_lab_family(args, LabSpace::Lab),
-        "lch" => parse_lab_family(args, LabSpace::Lch),
-        "oklab" => parse_lab_family(args, LabSpace::Oklab),
-        "oklch" => parse_lab_family(args, LabSpace::Oklch),
-        "color" => parse_color_function(args),
-        "color-mix" => parse_color_mix(args, depth),
-        "light-dark" => parse_light_dark(args, dark_mode, depth),
-        _ => None,
+    if name.eq_ignore_ascii_case("hwb") {
+        return parse_hwb(args);
     }
+    if name.eq_ignore_ascii_case("lab") {
+        return parse_lab_family(args, LabSpace::Lab);
+    }
+    if name.eq_ignore_ascii_case("lch") {
+        return parse_lab_family(args, LabSpace::Lch);
+    }
+    if name.eq_ignore_ascii_case("oklab") {
+        return parse_lab_family(args, LabSpace::Oklab);
+    }
+    if name.eq_ignore_ascii_case("oklch") {
+        return parse_lab_family(args, LabSpace::Oklch);
+    }
+    if name.eq_ignore_ascii_case("color") {
+        return parse_color_function(args);
+    }
+    if name.eq_ignore_ascii_case("color-mix") {
+        return parse_color_mix(args, depth);
+    }
+    if name.eq_ignore_ascii_case("light-dark") {
+        return parse_light_dark(args, dark_mode, depth);
+    }
+    None
 }
 
 const fn hex_nibble(b: u8) -> u8 {
@@ -92,8 +106,11 @@ fn parse_hex(hex: &str) -> Option<ColorValue> {
         return Some(ColorValue::Rgba(out));
     }
     for (slot, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
-        let hi = hex_nibble(pair[0]);
-        let lo = hex_nibble(pair[1]);
+        let &[hi_b, lo_b] = pair else {
+            return None;
+        };
+        let hi = hex_nibble(hi_b);
+        let lo = hex_nibble(lo_b);
         if hi == 0xFF || lo == 0xFF {
             return None;
         }
@@ -196,8 +213,8 @@ fn hue(tok: &str) -> Option<f64> {
     deg.is_finite().then_some(deg)
 }
 
-fn split_top_level(s: &str, delim: u8) -> Vec<&str> {
-    let mut parts = Vec::new();
+fn split_top_level(s: &str, delim: u8) -> SmallVec<[&str; 4]> {
+    let mut parts: SmallVec<[&str; 4]> = SmallVec::new();
     let mut depth = 0i32;
     let mut quote = 0u8;
     let mut start = 0;
@@ -213,13 +230,13 @@ fn split_top_level(s: &str, delim: u8) -> Vec<&str> {
             b'(' => depth += 1,
             b')' => depth -= 1,
             _ if depth == 0 && c == delim => {
-                parts.push(&s[start..i]);
+                parts.push(s.get(start..i).unwrap_or_default());
                 start = i + 1;
             }
             _ => {}
         }
     }
-    parts.push(&s[start..]);
+    parts.push(s.get(start..).unwrap_or_default());
     parts
 }
 
@@ -323,21 +340,27 @@ fn parse_lab_family(inner: &str, space: LabSpace) -> Option<ColorValue> {
 }
 
 #[rustfmt::skip]
+fn mix_space(s: &str) -> Option<&'static str> {
+    const SPACES: [&str; 8] = ["srgb", "srgb-linear", "oklab", "oklch", "lab", "lch", "hsl", "hwb"];
+    SPACES.iter().copied().find(|name| s.eq_ignore_ascii_case(name))
+}
+
+#[rustfmt::skip]
+fn hue_method(s: &str) -> Option<&'static str> {
+    const METHODS: [&str; 4] = ["shorter", "longer", "increasing", "decreasing"];
+    METHODS.iter().copied().find(|name| s.eq_ignore_ascii_case(name))
+}
+
+#[rustfmt::skip]
 fn parse_mix_space(part: &str) -> Option<(&'static str, &'static str)> {
     let mut words = part.split_ascii_whitespace();
     if !words.next()?.eq_ignore_ascii_case("in") { return None; }
-    let space = match words.next()?.to_ascii_lowercase().as_str() {
-        "srgb" => "srgb", "srgb-linear" => "srgb-linear", "oklab" => "oklab", "oklch" => "oklch",
-        "lab" => "lab", "lch" => "lch", "hsl" => "hsl", "hwb" => "hwb", _ => return None,
-    };
+    let space = mix_space(words.next()?)?;
     let method = match words.next() {
         None => "shorter",
         Some(kind) => {
             if !words.next()?.eq_ignore_ascii_case("hue") || words.next().is_some() { return None; }
-            match kind.to_ascii_lowercase().as_str() {
-                "shorter" => "shorter", "longer" => "longer", "increasing" => "increasing",
-                "decreasing" => "decreasing", _ => return None,
-            }
+            hue_method(kind)?
         }
     };
     Some((space, method))
@@ -421,10 +444,11 @@ fn parse_color_function(inner: &str) -> Option<ColorValue> {
     let parts = split_top_level(inner, b'/');
     let (head, alpha) = match parts.as_slice() { [h] => (*h, None), [h, a] => (*h, Some(*a)), _ => return None };
     let mut toks = head.split_ascii_whitespace();
-    let space = toks.next()?.to_ascii_lowercase();
+    let mut buf = [0u8; 32];
+    let space = lower_ascii(toks.next()?, &mut buf)?;
     let rgb = [scaled(toks.next()?, 1.0)?, scaled(toks.next()?, 1.0)?, scaled(toks.next()?, 1.0)?];
     if toks.next().is_some() { return None; }
-    let out = color_to_srgb(&space, rgb)?;
+    let out = color_to_srgb(space, rgb)?;
     Some(rgba8(out[0], out[1], out[2], optional_alpha(alpha)?))
 }
 

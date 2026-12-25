@@ -43,10 +43,6 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b >= 0x80
 }
 
-fn special_class(b: u8) -> u8 {
-    SPECIAL.get(b as usize).copied().unwrap_or(0)
-}
-
 fn starts_ident(bytes: &[u8], i: usize, hi: usize) -> bool {
     i < hi
         && matches!(
@@ -75,27 +71,35 @@ fn at_rule(name: Span, prelude: Span, block: Option<Span>, nested: Vec<FastRule>
 
 #[inline(never)]
 fn skip_opaque(bytes: &[u8], i: usize, hi: usize) -> Option<usize> {
-    let b = *bytes.get(i)?;
+    let &b = bytes.get(i)?;
     if b == b'\\' {
         return Some((i + 2).min(hi));
     }
-    let mut j = i + 1;
     if b == b'"' || b == b'\'' {
+        let mut j = i + 1;
         while j < hi {
             let Some(&c) = bytes.get(j) else {
                 break;
             };
             if c == b {
-                break;
+                return Some((j + 1).min(hi));
             }
             j += if c == b'\\' { 2 } else { 1 };
         }
-        return Some((j + 1).min(hi));
+        return Some(hi);
     }
     if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-        let tail = bytes.get(i + 2..hi).unwrap_or(&[]);
-        let end = tail.windows(2).position(|w| w == b"*/");
-        return Some(end.map_or(hi, |p| i + 4 + p));
+        let mut j = i + 2;
+        while j + 1 < hi {
+            let Some(&c) = bytes.get(j) else {
+                break;
+            };
+            if c == b'*' && bytes.get(j + 1) == Some(&b'/') {
+                return Some(j + 2);
+            }
+            j += 1;
+        }
+        return Some(hi);
     }
     None
 }
@@ -103,13 +107,13 @@ fn skip_opaque(bytes: &[u8], i: usize, hi: usize) -> Option<usize> {
 fn skip_balanced(bytes: &[u8], mut i: usize, hi: usize, open: u8, close: u8) -> usize {
     let mut depth = 0u32;
     while i < hi {
-        if let Some(next) = skip_opaque(bytes, i, hi) {
-            i = next;
-            continue;
-        }
         let Some(&b) = bytes.get(i) else {
             break;
         };
+        if matches!(SPECIAL[b as usize], 6..=8) {
+            i = skip_opaque(bytes, i, hi).unwrap_or(i + 1);
+            continue;
+        }
         depth += u32::from(b == open);
         depth = depth.saturating_sub(u32::from(b == close));
         if b == close && depth == 0 {
@@ -129,12 +133,14 @@ fn skip_nested(bytes: &[u8], i: usize, hi: usize) -> Option<usize> {
     skip_opaque(bytes, i, hi)
 }
 
-#[inline(never)]
+#[inline]
 fn next_special(slice: &[u8]) -> Option<(usize, u8)> {
-    slice
-        .iter()
-        .enumerate()
-        .find_map(|(off, &b)| (special_class(b) != 0).then_some((off, b)))
+    for (off, &b) in slice.iter().enumerate() {
+        if SPECIAL[b as usize] != 0 {
+            return Some((off, b));
+        }
+    }
+    None
 }
 
 #[inline(never)]
@@ -145,7 +151,7 @@ fn scan_statement(bytes: &[u8], mut i: usize, hi: usize) -> (usize, u8) {
             break;
         };
         let pos = i + off;
-        if matches!(special_class(b), 1 | 3) {
+        if matches!(SPECIAL[b as usize], 1 | 3) {
             return (pos, b);
         }
         i = skip_nested(bytes, pos, hi).unwrap_or(pos + 1);
@@ -164,7 +170,7 @@ fn scan_block_has_nested_brace(bytes: &[u8], open: usize, hi: usize) -> (usize, 
             break;
         };
         let pos = i + off;
-        match special_class(b) {
+        match SPECIAL[b as usize] {
             1 => {
                 depth += 1;
                 has_inner = true;
@@ -186,14 +192,16 @@ fn scan_block_has_nested_brace(bytes: &[u8], open: usize, hi: usize) -> (usize, 
 #[inline(never)]
 fn skip_trivia(bytes: &[u8], mut i: usize, hi: usize) -> usize {
     while i < hi {
-        if let Some(next) = skip_opaque(bytes, i, hi) {
-            i = next;
-        } else if bytes
-            .get(i)
-            .copied()
-            .is_some_and(|b| b.is_ascii_whitespace() || b == b';')
-        {
+        let Some(&b) = bytes.get(i) else {
+            break;
+        };
+        if b.is_ascii_whitespace() || b == b';' {
             i += 1;
+        } else if b == b'/' || b == b'"' || b == b'\'' || b == b'\\' {
+            match skip_opaque(bytes, i, hi) {
+                Some(next) => i = next,
+                None => break,
+            }
         } else if i + 4 <= hi && bytes.get(i..i + 4) == Some(&b"<!--"[..]) {
             i += 4;
         } else if i + 3 <= hi && bytes.get(i..i + 3) == Some(&b"-->"[..]) {
@@ -208,11 +216,24 @@ fn skip_trivia(bytes: &[u8], mut i: usize, hi: usize) -> usize {
 #[inline(never)]
 fn trim_span(bytes: &[u8], lo: usize, hi: usize) -> Span {
     let slice = bytes.get(lo..hi).unwrap_or(&[]);
-    let lead = slice.iter().take_while(|b| b.is_ascii_whitespace()).count();
-    let rev = slice.iter().rev();
-    let trail = rev.take_while(|b| b.is_ascii_whitespace()).count();
-    let end = hi.saturating_sub(trail).max(lo + lead);
-    Span::new((lo + lead) as u32, end as u32)
+    let mut start = 0;
+    while let Some(&b) = slice.get(start) {
+        if !b.is_ascii_whitespace() {
+            break;
+        }
+        start += 1;
+    }
+    let mut end = slice.len();
+    while end > start {
+        let Some(&b) = slice.get(end - 1) else {
+            break;
+        };
+        if !b.is_ascii_whitespace() {
+            break;
+        }
+        end -= 1;
+    }
+    Span::new((lo + start) as u32, (lo + end) as u32)
 }
 
 struct Scanner<'a> {
@@ -230,9 +251,9 @@ impl Scanner<'_> {
             return;
         }
         let capacity = if self.depth == 0 {
-            (hi.saturating_sub(lo) / 96).min(4096)
+            (hi.saturating_sub(lo) / 64).min(4096)
         } else {
-            0
+            (hi.saturating_sub(lo) / 64).min(512)
         };
         out.reserve(capacity);
         self.depth += 1;

@@ -228,6 +228,7 @@ fn build_ops(
     (ops, specificity, pseudo_element)
 }
 
+#[inline(never)]
 fn try_parse_simple_complex(input: &str) -> Option<CompiledSelector> {
     if input.is_empty() {
         return None;
@@ -263,8 +264,8 @@ fn try_parse_simple_complex(input: &str) -> Option<CompiledSelector> {
         return None;
     }
     let (ops, specificity, pseudo_element) = build_ops(&mut compounds, combs.as_slice(), None);
-    let mut features = InvalidationFeatures::default();
-    collect_features(&ops, &mut features);
+    let mut flags = SelectorFeatureFlags::default();
+    collect_feature_flags(&ops, &mut flags);
     let (required_states, doc_bloom_mask) = selector_requirements(&ops);
     let rightmost = rightmost_key(&ops);
     let ancestor_hash_mask = ancestor_hash_mask(&ops);
@@ -276,7 +277,7 @@ fn try_parse_simple_complex(input: &str) -> Option<CompiledSelector> {
         ancestor_hash_mask,
         required_states,
         doc_bloom_mask,
-        features,
+        flags,
     };
     Some(selector)
 }
@@ -889,8 +890,8 @@ impl<'a> Parser<'a> {
         if self.ops > self.limits.max_selector_ops {
             return Err(TooManyOps);
         }
-        let mut features = InvalidationFeatures::default();
-        collect_features(&ops, &mut features);
+        let mut flags = SelectorFeatureFlags::default();
+        collect_feature_flags(&ops, &mut flags);
         let rightmost = rightmost_key(&ops);
         let mask = ancestor_hash_mask(&ops);
         let (required_states, doc_bloom_mask) = selector_requirements(&ops);
@@ -902,7 +903,7 @@ impl<'a> Parser<'a> {
             ancestor_hash_mask: mask,
             required_states,
             doc_bloom_mask,
-            features,
+            flags,
         })
     }
 }
@@ -1123,60 +1124,45 @@ fn selector_requirements(ops: &[SelectorOp]) -> (ElementState, [u64; 2]) {
     (states, bloom)
 }
 
-fn collect_features(ops: &[SelectorOp], features: &mut InvalidationFeatures) {
+fn collect_feature_flags(ops: &[SelectorOp], flags: &mut SelectorFeatureFlags) {
     for op in ops {
         match op {
-            SelectorOp::Id(id) => features.ids.push(id.clone()),
-            SelectorOp::Attr(attr) => features.attrs.push(attr.name.clone()),
+            SelectorOp::Attr(_) => flags.has_attrs = true,
             SelectorOp::Pseudo(PseudoClass::State(state)) => {
-                features.states = features.states.union(*state);
+                flags.states = flags.states.union(*state);
             }
             SelectorOp::Pseudo(PseudoClass::AnyLink) => {
                 let link = ElementState::LINK.union(ElementState::VISITED);
-                features.states = features.states.union(link);
+                flags.states = flags.states.union(link);
             }
             SelectorOp::Pseudo(PseudoClass::Nth { of, .. }) => {
-                features.uses_structural = true;
+                flags.uses_structural = true;
                 if let Some(list) = of {
-                    collect_list_features(list, features);
+                    collect_list_feature_flags(list, flags);
                 }
             }
-            SelectorOp::Pseudo(pseudo) if is_structural(pseudo) => {
-                features.uses_structural = true;
+            SelectorOp::Pseudo(pseudo) if is_structural_pseudo(pseudo) => {
+                flags.uses_structural = true;
             }
             SelectorOp::Pseudo(PseudoClass::Host(Some(list)))
             | SelectorOp::Pseudo(PseudoClass::HostContext(list)) => {
-                collect_list_features(list, features);
+                collect_list_feature_flags(list, flags);
             }
             SelectorOp::Is(list) | SelectorOp::Not(list) => {
-                collect_list_features(list, features);
+                collect_list_feature_flags(list, flags);
             }
             SelectorOp::Has(list) => {
-                features.uses_has = true;
-                collect_list_features(list, features);
+                flags.uses_has = true;
+                collect_list_feature_flags(list, flags);
             }
             _ => {}
         }
     }
 }
 
-fn is_structural(pseudo: &PseudoClass) -> bool {
-    matches!(
-        pseudo,
-        PseudoClass::Root
-            | PseudoClass::Empty
-            | PseudoClass::FirstChild
-            | PseudoClass::LastChild
-            | PseudoClass::OnlyChild
-            | PseudoClass::FirstOfType
-            | PseudoClass::LastOfType
-            | PseudoClass::OnlyOfType
-    )
-}
-
-fn collect_list_features(list: &[CompiledSelector], features: &mut InvalidationFeatures) {
+fn collect_list_feature_flags(list: &[CompiledSelector], flags: &mut SelectorFeatureFlags) {
     for selector in list {
-        collect_features(&selector.ops, features);
+        collect_feature_flags(&selector.ops, flags);
     }
 }
 

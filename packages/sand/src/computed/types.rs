@@ -482,11 +482,11 @@ identity_ops!(
 );
 
 /// One link in a copy-on-write custom property chain.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct CustomPropsEntry {
     pub parent: CustomPropsId,
     pub name: AtomId,
-    pub value: Option<String>,
+    pub value: Option<AtomId>,
 }
 
 /// Layout-unused CSSOM properties stored in a shared side table.

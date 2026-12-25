@@ -31,14 +31,6 @@ const BORDER_COLORS: [PropertyId; 4] = [
     BorderBottomColor,
     BorderLeftColor,
 ];
-const DIMENSION_TAGS: &[&str] = &[
-    "table", "td", "th", "img", "iframe", "canvas", "video", "hr", "col", "colgroup", "embed",
-    "object", "marquee",
-];
-const ROW_HEIGHT_TAGS: &[&str] = &["tr", "thead", "tbody", "tfoot"];
-const VALIGN_TAGS: &[&str] = &[
-    "tr", "td", "th", "thead", "tbody", "tfoot", "col", "colgroup",
-];
 const BODY_MARGINS: [(&str, &[PropertyId]); 6] = [
     ("marginwidth", &MARGIN_X),
     ("marginheight", &MARGIN_Y),
@@ -47,10 +39,14 @@ const BODY_MARGINS: [(&str, &[PropertyId]); 6] = [
     ("topmargin", &[MarginTop]),
     ("bottommargin", &[MarginBottom]),
 ];
-const ALIGN_TAGS: &[&str] = &[
-    "div", "p", "h1", "h2", "h3", "h4", "h5", "h6", "table", "tr", "td", "th", "thead", "tbody",
-    "tfoot", "col", "colgroup", "caption", "hr", "img", "center",
-];
+
+// Canonical spelling of the first `options` entry matching `value` ignoring ASCII case.
+fn ci_pick<'a>(value: &str, options: &[&'a str]) -> Option<&'a str> {
+    options
+        .iter()
+        .copied()
+        .find(|option| value.eq_ignore_ascii_case(option))
+}
 
 /// Whether `name_lower` is an HTML or SVG presentational hint attribute.
 pub fn is_presentational_hint_attr(name_lower: &str) -> bool {
@@ -117,7 +113,7 @@ pub fn collect_presentational_hints_into<D: DomView>(
         return;
     }
     let tag = dom.tag_name(node).unwrap_or("");
-    let cell = tag.eq_ignore_ascii_case("td") || tag.eq_ignore_ascii_case("th");
+    let cell = matches!(tag, "td" | "th");
     if !cell && !dom.has_any_attr_matching(node, is_presentational_hint_attr) {
         return;
     }
@@ -171,19 +167,32 @@ fn is_image_input<D: DomView>(dom: &D, node: NodeId, tag: &str) -> bool {
             .is_some_and(|kind| kind.eq_ignore_ascii_case("image"))
 }
 
-fn supports_dimensions<D: DomView>(dom: &D, node: NodeId, tag: &str) -> bool {
-    DIMENSION_TAGS.contains(&tag) || is_image_input(dom, node, tag)
-}
-
 fn dimensions<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
-    let supported = supports_dimensions(dom, node, tag);
+    let image_input = is_image_input(dom, node, tag);
+    let supported = image_input
+        || matches!(
+            tag,
+            "table"
+                | "td"
+                | "th"
+                | "img"
+                | "iframe"
+                | "canvas"
+                | "video"
+                | "hr"
+                | "col"
+                | "colgroup"
+                | "embed"
+                | "object"
+                | "marquee"
+        );
     if supported {
         push_dimension(dom, node, out, "width", &[Width]);
     }
-    if supported || ROW_HEIGHT_TAGS.contains(&tag) {
+    if supported || matches!(tag, "tr" | "thead" | "tbody" | "tfoot") {
         push_dimension(dom, node, out, "height", &[Height]);
     }
-    let has_ratio = is_image_input(dom, node, tag) || matches!(tag, "img" | "video" | "canvas");
+    let has_ratio = image_input || matches!(tag, "img" | "video" | "canvas");
     if has_ratio {
         let width = dom.attr_value(node, "width").and_then(positive_integer);
         let height = dom.attr_value(node, "height").and_then(positive_integer);
@@ -194,7 +203,7 @@ fn dimensions<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
 }
 
 fn positive_integer(raw: &str) -> Option<u32> {
-    let value = raw.trim();
+    let value = raw.trim_ascii();
     let digits = !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
     let number = value.parse::<u32>().ok().filter(|n| *n > 0);
     digits.then_some(number).flatten()
@@ -214,7 +223,7 @@ fn push_dimension<D: DomView>(
 }
 
 fn validate_dimension(raw: &str) -> Option<String> {
-    let value = raw.trim();
+    let value = raw.trim_ascii();
     let bytes = value.as_bytes();
     if value.is_empty()
         || !bytes.first().is_some_and(u8::is_ascii_digit)
@@ -228,13 +237,19 @@ fn validate_dimension(raw: &str) -> Option<String> {
         .find(|ch: char| !(ch.is_ascii_digit() || ch == '.'))
         .unwrap_or(value.len());
     let number = value.get(..end)?;
-    number.parse::<f32>().ok()?;
+    // Digit-and-dot text starting with a digit is a valid f32 iff it holds one dot.
+    if number.bytes().filter(|byte| *byte == b'.').count() > 1 {
+        return None;
+    }
     let unit = if value.get(end..) == Some("%") {
         "%"
     } else {
         "px"
     };
-    Some(format!("{number}{unit}"))
+    let mut out = String::with_capacity(number.len() + unit.len());
+    out.push_str(number);
+    out.push_str(unit);
+    Some(out)
 }
 
 fn spacing<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
@@ -276,7 +291,7 @@ fn colors<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
 }
 
 fn validate_color(raw: &str) -> Option<String> {
-    let value = raw.trim();
+    let value = raw.trim_ascii();
     if value.is_empty() {
         return None;
     }
@@ -286,7 +301,10 @@ fn validate_color(raw: &str) -> Option<String> {
     }
     let hex = value.len() == 6 && value.bytes().all(|b| b.is_ascii_hexdigit());
     if hex {
-        return Some(format!("#{}", value.to_ascii_lowercase()));
+        let mut out = String::with_capacity(7);
+        out.push('#');
+        out.extend(value.bytes().map(|b| b.to_ascii_lowercase() as char));
+        return Some(out);
     }
     let named = value.bytes().all(|b| b.is_ascii_alphabetic())
         && crate::values::parse_color(value, false).is_some();
@@ -303,37 +321,79 @@ fn align_value(align: &str) -> Option<&'static str> {
     })
 }
 
+fn align_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "div"
+            | "p"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "table"
+            | "tr"
+            | "td"
+            | "th"
+            | "thead"
+            | "tbody"
+            | "tfoot"
+            | "col"
+            | "colgroup"
+            | "caption"
+            | "hr"
+            | "img"
+            | "center"
+    )
+}
+
 fn alignment<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
-    if VALIGN_TAGS.contains(&tag) {
-        let raw = dom
+    let valign_tag = matches!(
+        tag,
+        "tr" | "td" | "th" | "thead" | "tbody" | "tfoot" | "col" | "colgroup"
+    );
+    if valign_tag {
+        let value = dom
             .attr_value(node, "valign")
-            .map(|v| v.trim().to_ascii_lowercase());
-        let valid = raw.filter(|v| matches!(v.as_str(), "top" | "middle" | "bottom" | "baseline"));
-        if let Some(value) = valid {
-            out.push((VerticalAlign, value));
+            .map(str::trim_ascii)
+            .and_then(|raw| ci_pick(raw, &["top", "middle", "bottom", "baseline"]));
+        if let Some(value) = value {
+            out.push((VerticalAlign, value.to_owned()));
         }
     }
     let replaced =
         is_image_input(dom, node, tag) || matches!(tag, "img" | "iframe" | "embed" | "object");
-    if !replaced && !ALIGN_TAGS.contains(&tag) {
+    if !replaced && !align_tag(tag) {
         return;
     }
     let Some(raw) = dom.attr_value(node, "align") else {
         return;
     };
-    let align = raw.trim().to_ascii_lowercase();
     if replaced {
-        push_replaced_align(&align, out);
+        push_replaced_align(raw, out);
         return;
     }
-    match (tag, align.as_str()) {
-        ("table", "left" | "right") => out.push((Float, align.to_owned())),
-        ("table", "center" | "middle") => push_all(out, &MARGIN_X, "auto"),
-        ("caption", "top" | "bottom") => out.push((CaptionSide, align.to_owned())),
-        ("hr", "left") => push_margin_x(out, "0", "auto"),
-        ("hr", "right") => push_margin_x(out, "auto", "0"),
-        ("hr", "center" | "middle") => push_all(out, &MARGIN_X, "auto"),
-        (_, side) => out.extend(align_value(side).map(|value| (TextAlign, value.to_owned()))),
+    let options = [
+        "left",
+        "right",
+        "center",
+        "middle",
+        "top",
+        "bottom",
+        "absmiddle",
+        "justify",
+    ];
+    let align = ci_pick(raw.trim_ascii(), &options);
+    match (tag, align) {
+        ("table", Some(side @ ("left" | "right"))) => out.push((Float, side.to_owned())),
+        ("table", Some("center" | "middle")) => push_all(out, &MARGIN_X, "auto"),
+        ("caption", Some(side @ ("top" | "bottom"))) => out.push((CaptionSide, side.to_owned())),
+        ("hr", Some("left")) => push_margin_x(out, "0", "auto"),
+        ("hr", Some("right")) => push_margin_x(out, "auto", "0"),
+        ("hr", Some("center" | "middle")) => push_all(out, &MARGIN_X, "auto"),
+        (_, Some(side)) => out.extend(align_value(side).map(|value| (TextAlign, value.to_owned()))),
+        (_, None) => {}
     }
 }
 
@@ -342,29 +402,41 @@ fn push_margin_x(out: &mut Hints, left: &str, right: &str) {
     out.push((MarginRight, right.to_owned()));
 }
 
-fn push_replaced_align(align: &str, out: &mut Hints) {
-    let vertical = match align {
-        "left" | "right" => {
-            out.push((Float, align.to_owned()));
-            "top"
-        }
-        "top" => "top",
-        "texttop" => "text-top",
-        "middle" | "center" | "absmiddle" | "abscenter" => "middle",
-        "bottom" => "baseline",
-        "absbottom" => "bottom",
+fn push_replaced_align(raw: &str, out: &mut Hints) {
+    let value = raw.trim_ascii();
+    if let Some(side) = ci_pick(value, &["left", "right"]) {
+        out.push((Float, side.to_owned()));
+        out.push((VerticalAlign, "top".to_owned()));
+        return;
+    }
+    let options = [
+        "top",
+        "texttop",
+        "middle",
+        "center",
+        "absmiddle",
+        "abscenter",
+        "bottom",
+        "absbottom",
+    ];
+    let vertical = ci_pick(value, &options);
+    let mapped = match vertical {
+        Some("top") => "top",
+        Some("texttop") => "text-top",
+        Some("middle" | "center" | "absmiddle" | "abscenter") => "middle",
+        Some("bottom") => "baseline",
+        Some("absbottom") => "bottom",
         _ => return,
     };
-    out.push((VerticalAlign, vertical.to_owned()));
+    out.push((VerticalAlign, mapped.to_owned()));
 }
 
 fn direction<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
     let Some(raw) = dom.attr_value(node, "dir") else {
         return;
     };
-    let value = raw.trim().to_ascii_lowercase();
-    if matches!(value.as_str(), "ltr" | "rtl") {
-        out.push((Direction, value));
+    if let Some(value) = ci_pick(raw.trim_ascii(), &["ltr", "rtl"]) {
+        out.push((Direction, value.to_owned()));
     }
 }
 
@@ -390,16 +462,20 @@ fn table_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
 }
 
 fn push_frame(out: &mut Hints, raw: &str) -> bool {
-    let sides = match raw.trim().to_ascii_lowercase().as_str() {
-        "void" => [false; 4],
-        "above" => [true, false, false, false],
-        "below" => [false, false, true, false],
-        "hsides" => [true, false, true, false],
-        "vsides" => [false, true, false, true],
-        "lhs" => [false, false, false, true],
-        "rhs" => [false, true, false, false],
-        "box" | "border" => [true; 4],
-        _ => return false,
+    let options = [
+        "void", "above", "below", "hsides", "vsides", "lhs", "rhs", "box", "border",
+    ];
+    let frame = ci_pick(raw.trim_ascii(), &options);
+    let sides = match frame {
+        Some("void") => [false; 4],
+        Some("above") => [true, false, false, false],
+        Some("below") => [false, false, true, false],
+        Some("hsides") => [true, false, true, false],
+        Some("vsides") => [false, true, false, true],
+        Some("lhs") => [false, false, false, true],
+        Some("rhs") => [false, true, false, false],
+        Some(_) => [true; 4],
+        None => return false,
     };
     push_all(out, &BORDER_WIDTHS, "1px");
     for (&prop, shown) in BORDER_STYLES.iter().zip(sides) {
@@ -416,7 +492,8 @@ fn is_rules_keyword_attr<D: DomView>(dom: &D, node: NodeId) -> bool {
 }
 
 fn parse_border_width(raw: &str) -> u32 {
-    if raw.trim_start().starts_with(|ch: char| ch.is_ascii_digit()) {
+    let first = raw.trim_ascii_start().as_bytes().first().copied();
+    if first.is_some_and(|byte| byte.is_ascii_digit()) {
         parse_leading_integer(raw)
     } else {
         1
@@ -461,7 +538,7 @@ fn font_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
 }
 
 fn validate_font_family(raw: &str) -> Option<String> {
-    let value = raw.trim();
+    let value = raw.trim_ascii();
     if value.is_empty() {
         return None;
     }
@@ -474,9 +551,10 @@ fn validate_font_family(raw: &str) -> Option<String> {
 fn font_size(raw: &str) -> Option<&'static str> {
     const SIZES: [&str; 7] = ["10px", "13px", "16px", "18px", "24px", "32px", "48px"];
     const DEFAULT: i64 = 3;
-    let value = raw.trim();
+    let value = raw.trim_ascii();
     let digits = value.trim_start_matches(['+', '-']);
-    if value.len() - digits.len() > 1 || !digits.starts_with(|ch: char| ch.is_ascii_digit()) {
+    let starts_digit = digits.as_bytes().first().is_some_and(u8::is_ascii_digit);
+    if value.len() - digits.len() > 1 || !starts_digit {
         return None;
     }
     let number = i64::from(parse_leading_integer(digits));
@@ -509,10 +587,11 @@ fn line_break_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
     let Some(raw) = dom.attr_value(node, "clear") else {
         return;
     };
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "all" | "both" => out.push((Clear, "both".to_owned())),
-        side @ ("left" | "right") => out.push((Clear, side.to_owned())),
-        _ => {}
+    let value = raw.trim_ascii();
+    if let Some(side) = ci_pick(value, &["left", "right"]) {
+        out.push((Clear, side.to_owned()));
+    } else if ci_pick(value, &["all", "both"]).is_some() {
+        out.push((Clear, "both".to_owned()));
     }
 }
 
@@ -575,7 +654,7 @@ fn collect_svg_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
         }
     }
     if let Some(display) = dom.attr_value(node, "display") {
-        let value = display.trim();
+        let value = display.trim_ascii();
         let valid = !value.is_empty()
             && value
                 .bytes()
@@ -587,7 +666,7 @@ fn collect_svg_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
 }
 
 fn svg_length(value: &str) -> Option<String> {
-    let value = value.trim();
+    let value = value.trim_ascii();
     let digits = value
         .find(|c: char| !(c.is_ascii_digit() || c == '.'))
         .unwrap_or(value.len());
@@ -602,7 +681,7 @@ fn svg_length(value: &str) -> Option<String> {
 }
 
 fn parse_leading_integer(raw: &str) -> u32 {
-    let value = raw.trim_start();
+    let value = raw.trim_ascii_start();
     let end = value
         .find(|ch: char| !ch.is_ascii_digit())
         .unwrap_or(value.len());

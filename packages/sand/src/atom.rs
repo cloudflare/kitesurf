@@ -4,10 +4,6 @@
 
 //! Compact single-threaded string interner shared across CSS parsing and DOM traits.
 
-use std::hash::{Hash, Hasher};
-
-use rustc_hash::FxHasher;
-
 /// Interned identifier index into an AtomTable. Zero is the empty string.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct AtomId(pub u32);
@@ -26,11 +22,37 @@ impl AtomId {
     }
 }
 
+const HASH_SEED: u64 = 0x517c_c1b7_2722_0a95;
+
+/// Hash UTF-8 bytes in 8/4/2/1-byte chunks so no byte is bounds-checked.
 #[inline]
 fn hash_str(value: &str) -> u32 {
-    let mut hasher = FxHasher::default();
-    value.hash(&mut hasher);
-    hasher.finish() as u32
+    let bytes = value.as_bytes();
+    let mut hash = HASH_SEED ^ (bytes.len() as u64);
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        if let Ok(word) = <[u8; 8]>::try_from(chunk) {
+            hash = (hash ^ u64::from_le_bytes(word)).wrapping_mul(HASH_SEED);
+        }
+    }
+    let mut tail = chunks.remainder();
+    if let Some((quad, rest)) = tail.split_at_checked(4) {
+        if let Ok(word) = <[u8; 4]>::try_from(quad) {
+            hash = (hash ^ u64::from(u32::from_le_bytes(word))).wrapping_mul(HASH_SEED);
+        }
+        tail = rest;
+    }
+    if let Some((pair, rest)) = tail.split_at_checked(2) {
+        if let Ok(word) = <[u8; 2]>::try_from(pair) {
+            hash = (hash ^ u64::from(u16::from_le_bytes(word))).wrapping_mul(HASH_SEED);
+        }
+        tail = rest;
+    }
+    if let Some(&byte) = tail.first() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(HASH_SEED);
+    }
+    hash ^= hash >> 29;
+    (hash.wrapping_mul(HASH_SEED) >> 32) as u32
 }
 
 const STACK_LOWER_LEN: usize = 64;
@@ -93,11 +115,12 @@ impl AtomTable {
     pub fn with_capacity(strings: usize, bytes: usize) -> Self {
         let mut offsets = Vec::with_capacity(strings.saturating_add(1));
         offsets.extend_from_slice(&[0, 0]);
-        let count = strings.saturating_add(1);
+        let mut slots = vec![(0u32, 0u32); table_capacity(strings.saturating_add(1))];
+        Self::place(&mut slots, hash_str(""), 1);
         Self {
             buf: String::with_capacity(bytes),
             offsets,
-            slots: vec![(0u32, 0u32); table_capacity(count)],
+            slots,
         }
     }
 
@@ -107,21 +130,18 @@ impl AtomTable {
             self.fill_slots(table_capacity(self.count()));
         }
         let hash = hash_str(value);
-        let found = self
-            .find_slot(hash, value)
-            .and_then(|pos| self.slots.get(pos));
-        if let Some(&(_, stored)) = found {
+        if let Some(stored) = self.find_stored(hash, value) {
             return AtomId(stored.saturating_sub(1));
         }
-        let id = AtomId(self.count() as u32);
+        let id = self.count() as u32;
         self.buf.push_str(value);
         self.offsets.push(self.buf.len() as u32);
-        if self.count() * 10 > self.slots.len() * 7 {
-            self.fill_slots(self.slots.len() * 2);
-        } else {
-            Self::place(&mut self.slots, hash, id.0 + 1);
+        let len = self.slots.len();
+        if (id as usize + 1) * 10 > len * 7 {
+            self.grow_slots(len * 2);
         }
-        id
+        Self::place(&mut self.slots, hash, id + 1);
+        AtomId(id)
     }
 
     /// Intern an ASCII-lowercased string without allocating for short uppercase input.
@@ -139,14 +159,19 @@ impl AtomTable {
     #[inline]
     pub fn get(&self, value: &str) -> Option<AtomId> {
         if self.slots.is_empty() {
-            return (0..self.count())
-                .find(|&index| self.entry(index) == value)
-                .map(|index| AtomId(index as u32));
+            return self.scan(value);
         }
         let hash = hash_str(value);
-        let pos = self.find_slot(hash, value)?;
-        let (_, stored) = *self.slots.get(pos)?;
-        Some(AtomId(stored.saturating_sub(1)))
+        self.find_stored(hash, value)
+            .map(|stored| AtomId(stored.saturating_sub(1)))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn scan(&self, value: &str) -> Option<AtomId> {
+        (0..self.count())
+            .find(|&index| self.entry(index) == value)
+            .map(|index| AtomId(index as u32))
     }
 
     /// Look up an interned string by its UTF-8 bytes without requiring a `str`.
@@ -181,6 +206,7 @@ impl AtomTable {
         self.slots = Vec::new();
     }
 
+    #[inline]
     fn count(&self) -> usize {
         self.offsets.len().saturating_sub(1)
     }
@@ -201,28 +227,47 @@ impl AtomTable {
             return;
         };
         let mut pos = hash as usize & mask;
-        while slots.get(pos).is_some_and(|&(_, s)| s != 0) {
+        loop {
+            let Some(&(_, existing)) = slots.get(pos) else {
+                return;
+            };
+            if existing == 0 {
+                if let Some(slot) = slots.get_mut(pos) {
+                    *slot = (hash, stored);
+                }
+                return;
+            }
             pos = (pos + 1) & mask;
-        }
-        if let Some(slot) = slots.get_mut(pos) {
-            *slot = (hash, stored);
         }
     }
 
     #[inline]
-    fn find_slot(&self, hash: u32, value: &str) -> Option<usize> {
+    fn find_stored(&self, hash: u32, value: &str) -> Option<u32> {
         let mask = self.slots.len().checked_sub(1)?;
         let mut pos = hash as usize & mask;
         loop {
-            let (slot_hash, stored) = *self.slots.get(pos)?;
+            let &(slot_hash, stored) = self.slots.get(pos)?;
             if stored == 0 {
                 return None;
             }
-            if slot_hash == hash && self.resolve(AtomId(stored - 1)) == value {
-                return Some(pos);
+            if slot_hash == hash && self.entry_eq(stored - 1, value) {
+                return Some(stored);
             }
             pos = (pos + 1) & mask;
         }
+    }
+
+    #[inline]
+    fn entry_eq(&self, index: u32, value: &str) -> bool {
+        let index = index as usize;
+        let (Some(&start), Some(&end)) = (self.offsets.get(index), self.offsets.get(index + 1))
+        else {
+            return false;
+        };
+        if end.saturating_sub(start) as usize != value.len() {
+            return false;
+        }
+        self.buf.get(start as usize..end as usize) == Some(value)
     }
 
     #[cold]
@@ -232,6 +277,18 @@ impl AtomTable {
         for index in 0..self.count() {
             let hash = hash_str(self.entry(index));
             Self::place(&mut slots, hash, index as u32 + 1);
+        }
+        self.slots = slots;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_slots(&mut self, cap: usize) {
+        let mut slots = vec![(0u32, 0u32); cap];
+        for &(hash, stored) in &self.slots {
+            if stored != 0 {
+                Self::place(&mut slots, hash, stored);
+            }
         }
         self.slots = slots;
     }

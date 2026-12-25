@@ -59,49 +59,67 @@ fn split_top_level(input: &str, sep: char) -> SmallVec<[&str; 4]> {
             '(' => depth += 1,
             ')' => depth = depth.saturating_sub(1),
             c if c == sep && depth == 0 => {
-                parts.push(input[start..idx].trim());
+                parts.push(input[start..idx].trim_ascii());
                 start = idx + c.len_utf8();
             }
             _ => {}
         }
     }
-    parts.push(input[start..].trim());
+    parts.push(input[start..].trim_ascii());
     parts
 }
 
-fn split_ws_top_level(input: &str) -> SmallVec<[&str; 8]> {
-    let mut parts = SmallVec::new();
-    let mut depth = 0usize;
-    let mut start = 0usize;
-    for (idx, ch) in input.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            c if c.is_whitespace() && depth == 0 => {
-                if idx > start {
-                    parts.push(&input[start..idx]);
-                }
-                start = idx + c.len_utf8();
-            }
-            _ => {}
+// Streaming whitespace tokenizer that keeps parenthesised groups together.
+struct WsTokens<'a> {
+    input: &'a str,
+    pos: usize,
+}
+
+fn ws_tokens(input: &str) -> WsTokens<'_> {
+    WsTokens { input, pos: 0 }
+}
+
+impl<'a> Iterator for WsTokens<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        let input = self.input;
+        let bytes = input.as_bytes();
+        while self.pos < bytes.len() && bytes[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
         }
+        let start = self.pos;
+        let mut depth = 0usize;
+        while self.pos < bytes.len() {
+            let byte = bytes[self.pos];
+            if byte == b'(' {
+                depth += 1;
+            } else if byte == b')' {
+                depth = depth.saturating_sub(1);
+            } else if depth == 0 && byte.is_ascii_whitespace() {
+                break;
+            }
+            self.pos += 1;
+        }
+        if start == self.pos {
+            return None;
+        }
+        input.get(start..self.pos)
     }
-    if start < input.len() {
-        parts.push(&input[start..]);
-    }
-    parts
 }
 
 fn parse_length_pct_arg(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<LengthPct> {
-    Some(match parse_length_or_pct(input.trim(), ctx, limits)? {
-        ResolvedLengthPct::Px(px) => LengthPct::Px(px),
-        ResolvedLengthPct::Pct(pct) => LengthPct::Pct(pct),
-        ResolvedLengthPct::Calc { px, pct } => LengthPct::Calc { px, pct },
-    })
+    Some(
+        match parse_length_or_pct(input.trim_ascii(), ctx, limits)? {
+            ResolvedLengthPct::Px(px) => LengthPct::Px(px),
+            ResolvedLengthPct::Pct(pct) => LengthPct::Pct(pct),
+            ResolvedLengthPct::Calc { px, pct } => LengthPct::Calc { px, pct },
+        },
+    )
 }
 
 fn resolve_px_arg(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<f32> {
-    let value = match parse_length_or_pct(input.trim(), ctx, limits)? {
+    let value = match parse_length_or_pct(input.trim_ascii(), ctx, limits)? {
         ResolvedLengthPct::Px(px) => px,
         ResolvedLengthPct::Calc { px, pct: 0.0 } => px,
         _ => return None,
@@ -110,18 +128,18 @@ fn resolve_px_arg(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> Optio
 }
 
 fn parse_finite(input: &str) -> Option<f32> {
-    let value = input.trim().parse::<f32>().ok()?;
+    let value = input.trim_ascii().parse::<f32>().ok()?;
     value.is_finite().then_some(value)
 }
 
 fn parse_scale_factor(input: &str) -> Option<f32> {
-    let s = input.trim();
+    let s = input.trim_ascii();
     let (number, scale) = s.strip_suffix('%').map_or((s, 1.0), |n| (n, 0.01));
     parse_finite(number).map(|value| value * scale)
 }
 
 fn parse_angle(input: &str) -> Option<f32> {
-    let s = input.trim();
+    let s = input.trim_ascii();
     let units = [
         ("deg", 1.0),
         ("grad", 0.9),
@@ -136,6 +154,7 @@ fn parse_angle(input: &str) -> Option<f32> {
     parse_finite(s).filter(|value| *value == 0.0)
 }
 
+#[inline(never)]
 fn parse_shadow_layers(
     input: &str,
     ctx: &EvalContext,
@@ -144,7 +163,7 @@ fn parse_shadow_layers(
     allow_inset: bool,
     max_lengths: usize,
 ) -> Option<Vec<BoxShadow>> {
-    let s = input.trim();
+    let s = input.trim_ascii();
     if s.is_empty() {
         return None;
     }
@@ -158,7 +177,7 @@ fn parse_shadow_layers(
     let mut out = Vec::with_capacity(parts.len());
     for part in parts {
         let (mut inset, mut color, mut lengths) = (false, None, SmallVec::<[f32; 4]>::new());
-        for token in split_ws_top_level(part) {
+        for token in ws_tokens(part) {
             if token.eq_ignore_ascii_case("inset") {
                 if !allow_inset {
                     return None;
@@ -244,6 +263,27 @@ fn pair_args(args: &str) -> Option<(&str, Option<&str>)> {
     }
 }
 
+const TRANSFORM_NAMES: [&str; 12] = [
+    "translate",
+    "translatex",
+    "translatey",
+    "scale",
+    "scalex",
+    "scaley",
+    "rotate",
+    "skew",
+    "skewx",
+    "skewy",
+    "matrix",
+    "perspective",
+];
+
+fn canonical_transform(name: &str) -> Option<&'static str> {
+    TRANSFORM_NAMES
+        .into_iter()
+        .find(|option| name.eq_ignore_ascii_case(option))
+}
+
 #[cold]
 #[inline(never)]
 fn parse_transform_op(
@@ -252,7 +292,7 @@ fn parse_transform_op(
     ctx: &EvalContext,
     limits: &StyleLimits,
 ) -> Option<TransformOp> {
-    match name.to_ascii_lowercase().as_str() {
+    match canonical_transform(name)? {
         "translate" => {
             let (x, y) = pair_args(args)?;
             let x = parse_length_pct_arg(x, ctx, limits)?;
@@ -316,7 +356,7 @@ pub fn parse_transform_list(
     ctx: &EvalContext,
     limits: &StyleLimits,
 ) -> Option<Vec<TransformOp>> {
-    let s = input.trim();
+    let s = input.trim_ascii();
     if s.is_empty() {
         return None;
     }
@@ -330,8 +370,8 @@ pub fn parse_transform_list(
             return None;
         }
         let open = rest.find('(')?;
-        let name = rest[..open].trim();
-        if name.is_empty() || name.chars().any(char::is_whitespace) {
+        let name = rest[..open].trim_ascii();
+        if name.is_empty() || name.bytes().any(|b| b.is_ascii_whitespace()) {
             return None;
         }
         let mut depth = 0usize;
@@ -354,7 +394,7 @@ pub fn parse_transform_list(
             ctx,
             limits,
         )?);
-        rest = rest[close + 1..].trim();
+        rest = rest[close + 1..].trim_ascii();
     }
     Some(ops)
 }

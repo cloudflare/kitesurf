@@ -32,6 +32,7 @@ fn passes_doc_presence(sel: &Sel, ctx: &Ctx) -> bool {
     true
 }
 
+#[inline]
 pub fn matches_selector<D: DomView>(dom: &D, node: NodeId, sel: &Sel, ctx: &Ctx) -> bool {
     matches_selector_inner(dom, node, sel, ctx, None)
 }
@@ -53,15 +54,13 @@ fn matches_selector_inner<D: DomView>(
     ctx: &Ctx,
     cache: Option<&mut HasCache>,
 ) -> bool {
-    if !passes_doc_presence(sel, ctx) {
+    if !passes_doc_presence(sel, ctx) || !dom.is_element(node) {
         return false;
     }
-    let allowed = ctx
-        .ancestor_filter
-        .as_ref()
-        .is_none_or(|filter| filter.matches_mask(sel.ancestor_hash_mask));
-    if !dom.is_element(node) || !allowed {
-        return false;
+    if let Some(filter) = ctx.ancestor_filter.as_ref() {
+        if !filter.matches_mask(sel.ancestor_hash_mask) {
+            return false;
+        }
     }
     match_ops(dom, node, &sel.ops, ctx, cache)
 }
@@ -193,10 +192,15 @@ fn match_compound<D: DomView>(
     ctx: &Ctx,
     mut cache: Option<&mut HasCache>,
 ) -> bool {
-    dom.is_element(node)
-        && ops
-            .iter()
-            .all(|op| match_op(dom, node, op, ctx, cache.as_deref_mut()))
+    if !dom.is_element(node) {
+        return false;
+    }
+    for op in ops {
+        if !match_op(dom, node, op, ctx, cache.as_deref_mut()) {
+            return false;
+        }
+    }
+    true
 }
 
 fn match_op<D: DomView>(
@@ -216,27 +220,36 @@ fn match_op<D: DomView>(
         SelectorOp::Part(part) => dom.has_part(node, part),
         SelectorOp::Is(list) => matches_any(dom, node, list, ctx, cache.as_deref_mut()),
         SelectorOp::Not(list) => !matches_any(dom, node, list, ctx, cache.as_deref_mut()),
-        SelectorOp::Has(list) => {
-            let Some(map) = cache else {
-                return list
-                    .iter()
-                    .any(|rel| match_relative(dom, node, rel, ctx, None));
-            };
-            let key = (node.as_usize() as u32, list.as_ptr() as usize);
-            if let Some(&hit) = map.get(&key) {
-                return hit;
-            }
-            let result = list
-                .iter()
-                .any(|rel| match_relative(dom, node, rel, ctx, Some(&mut *map)));
-            if map.len() < HAS_CACHE_MAX_ENTRIES {
-                map.insert(key, result);
-            }
-            result
-        }
+        SelectorOp::Has(list) => match_has(dom, node, list, ctx, cache),
         SelectorOp::Anchor => ctx.scope_root == Some(node),
         SelectorOp::Combinator(_) => false,
     }
+}
+
+#[inline(never)]
+fn match_has<D: DomView>(
+    dom: &D,
+    node: NodeId,
+    list: &[Sel],
+    ctx: &Ctx,
+    cache: Option<&mut HasCache>,
+) -> bool {
+    let Some(map) = cache else {
+        return list
+            .iter()
+            .any(|rel| match_relative(dom, node, rel, ctx, None));
+    };
+    let key = (node.as_usize() as u32, list.as_ptr() as usize);
+    if let Some(&hit) = map.get(&key) {
+        return hit;
+    }
+    let result = list
+        .iter()
+        .any(|rel| match_relative(dom, node, rel, ctx, Some(&mut *map)));
+    if map.len() < HAS_CACHE_MAX_ENTRIES {
+        map.insert(key, result);
+    }
+    result
 }
 
 fn match_tag<D: DomView>(dom: &D, node: NodeId, name: &str, ns: NamespaceMatch) -> bool {
@@ -245,12 +258,20 @@ fn match_tag<D: DomView>(dom: &D, node: NodeId, name: &str, ns: NamespaceMatch) 
         NamespaceMatch::None => dom.namespace(node) == NamespaceId::Other,
         NamespaceMatch::Id(expected) => dom.namespace(node) == expected,
     };
-    let tag_ok = match dom.tag_name(node) {
-        Some(tag) if dom.is_html_document() => tag.eq_ignore_ascii_case(name),
-        Some(tag) => tag == name,
-        None => false,
+    if !ns_ok {
+        return false;
+    }
+    if name.is_empty() {
+        return true;
+    }
+    let Some(tag) = dom.tag_name(node) else {
+        return false;
     };
-    ns_ok && (name.is_empty() || tag_ok)
+    if dom.is_html_document() {
+        tag.eq_ignore_ascii_case(name)
+    } else {
+        tag == name
+    }
 }
 
 fn matches_any<D: DomView>(
@@ -365,6 +386,7 @@ fn match_relative<D: DomView>(
     false
 }
 
+#[inline(never)]
 fn match_pseudo<D: DomView>(dom: &D, node: NodeId, pseudo: &PseudoClass, ctx: &Ctx) -> bool {
     match pseudo {
         PseudoClass::Root => is_root(dom, node),
@@ -383,12 +405,7 @@ fn match_pseudo<D: DomView>(dom: &D, node: NodeId, pseudo: &PseudoClass, ctx: &C
         PseudoClass::Scope => ctx
             .scope_root
             .map_or_else(|| is_root(dom, node), |scope| scope == node),
-        PseudoClass::Host(list) => {
-            dom.shadow_host(node).is_some()
-                && list
-                    .as_deref()
-                    .is_none_or(|l| matches_any(dom, node, l, ctx, None))
-        }
+        PseudoClass::Host(list) => match_host(dom, node, list.as_deref(), ctx),
         PseudoClass::HostContext(list) => host_context_matches(dom, node, list, ctx),
         PseudoClass::State(state) => dom.element_state(node).contains(*state),
         PseudoClass::AnyLink => {
@@ -398,6 +415,12 @@ fn match_pseudo<D: DomView>(dom: &D, node: NodeId, pseudo: &PseudoClass, ctx: &C
         PseudoClass::Lang(lang) => match_lang(dom, node, lang),
         PseudoClass::Nth { kind, anb, of } => match_nth(dom, node, *kind, *anb, of.as_deref(), ctx),
     }
+}
+
+#[cold]
+#[inline(never)]
+fn match_host<D: DomView>(dom: &D, node: NodeId, list: Option<&[Sel]>, ctx: &Ctx) -> bool {
+    dom.shadow_host(node).is_some() && list.is_none_or(|l| matches_any(dom, node, l, ctx, None))
 }
 
 fn is_root<D: DomView>(dom: &D, node: NodeId) -> bool {
@@ -425,6 +448,7 @@ fn element_sibling<D: DomView>(dom: &D, node: NodeId, forward: bool) -> Option<N
 }
 
 #[cold]
+#[inline(never)]
 fn has_sibling_of_type<D: DomView>(dom: &D, node: NodeId, forward: bool) -> bool {
     let Some(tag) = dom.tag_name(node) else {
         return false;
@@ -439,6 +463,8 @@ fn has_sibling_of_type<D: DomView>(dom: &D, node: NodeId, forward: bool) -> bool
     false
 }
 
+#[cold]
+#[inline(never)]
 fn host_context_matches<D: DomView>(dom: &D, node: NodeId, list: &[Sel], ctx: &Ctx) -> bool {
     let mut current = Some(node);
     while let Some(candidate) = current {
@@ -450,6 +476,8 @@ fn host_context_matches<D: DomView>(dom: &D, node: NodeId, list: &[Sel], ctx: &C
     false
 }
 
+#[cold]
+#[inline(never)]
 fn match_lang<D: DomView>(dom: &D, node: NodeId, lang: &str) -> bool {
     let mut current = Some(node);
     while let Some(candidate) = current {
@@ -466,6 +494,7 @@ fn match_lang<D: DomView>(dom: &D, node: NodeId, lang: &str) -> bool {
 }
 
 #[cold]
+#[inline(never)]
 fn match_nth<D: DomView>(
     dom: &D,
     node: NodeId,
@@ -511,13 +540,19 @@ fn eq(actual: &str, expected: &str, ci: bool) -> bool {
 }
 
 fn attr_starts(actual: &str, expected: &str, ci: bool) -> bool {
+    if actual.len() < expected.len() {
+        return false;
+    }
     actual
         .get(..expected.len())
         .is_some_and(|p| eq(p, expected, ci))
 }
 
 fn attr_ends(actual: &str, expected: &str, ci: bool) -> bool {
-    let start = actual.len().saturating_sub(expected.len());
+    if actual.len() < expected.len() {
+        return false;
+    }
+    let start = actual.len() - expected.len();
     actual.get(start..).is_some_and(|p| eq(p, expected, ci))
 }
 
@@ -525,9 +560,13 @@ fn attr_contains(actual: &str, expected: &str, ci: bool) -> bool {
     if !ci {
         return actual.contains(expected);
     }
-    let needle = expected.as_bytes();
+    contains_ignore_ascii_case(actual.as_bytes(), expected.as_bytes())
+}
+
+#[cold]
+#[inline(never)]
+fn contains_ignore_ascii_case(actual: &[u8], needle: &[u8]) -> bool {
     actual
-        .as_bytes()
         .windows(needle.len().max(1))
         .any(|window| window.eq_ignore_ascii_case(needle))
 }
@@ -539,7 +578,6 @@ pub(crate) fn eval_attr_matcher(
     case_insensitive: bool,
     actual: &str,
 ) -> bool {
-    let nonempty = !expected.is_empty();
     match op {
         AttrOp::Exists => true,
         AttrOp::Exact => eq(actual, expected, case_insensitive),
@@ -547,14 +585,16 @@ pub(crate) fn eval_attr_matcher(
             .split_ascii_whitespace()
             .any(|part| eq(part, expected, case_insensitive)),
         AttrOp::DashMatch => {
-            nonempty
+            !expected.is_empty()
                 && (eq(actual, expected, case_insensitive)
                     || (attr_starts(actual, expected, case_insensitive)
                         && actual.as_bytes().get(expected.len()) == Some(&b'-')))
         }
-        AttrOp::Prefix => nonempty && attr_starts(actual, expected, case_insensitive),
-        AttrOp::Suffix => nonempty && attr_ends(actual, expected, case_insensitive),
-        AttrOp::Substring => nonempty && attr_contains(actual, expected, case_insensitive),
+        AttrOp::Prefix => !expected.is_empty() && attr_starts(actual, expected, case_insensitive),
+        AttrOp::Suffix => !expected.is_empty() && attr_ends(actual, expected, case_insensitive),
+        AttrOp::Substring => {
+            !expected.is_empty() && attr_contains(actual, expected, case_insensitive)
+        }
     }
 }
 

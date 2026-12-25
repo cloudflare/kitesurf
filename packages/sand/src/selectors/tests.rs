@@ -221,13 +221,18 @@ fn bloom_filter_rejects_missing_ancestor_keys() {
 #[test]
 fn features_and_limits() {
     let selector = compile("#main.box[data-x] p:hover:first-child");
-    assert_eq!(selector.features.ids, vec!["main".to_owned()]);
-    assert!(selector.features.classes.is_empty());
-    assert_eq!(selector.features.attrs, vec!["data-x".to_owned()]);
-    assert!(selector.features.states.contains(ElementState::HOVER));
-    assert!(selector.features.uses_structural);
-    assert!(!selector.features.uses_has);
-    assert!(compile("div:has(.x)").features.uses_has);
+    let features = selector.extract_features();
+    assert_eq!(features.ids, vec!["main".to_owned()]);
+    assert!(features.classes.is_empty());
+    assert_eq!(features.attrs, vec!["data-x".to_owned()]);
+    assert!(features.states.contains(ElementState::HOVER));
+    assert!(features.uses_structural);
+    assert!(!features.uses_has);
+    assert!(selector.flags.has_attrs);
+    assert!(selector.flags.states.contains(ElementState::HOVER));
+    assert!(selector.flags.uses_structural);
+    assert!(!selector.flags.uses_has);
+    assert!(compile("div:has(.x)").flags.uses_has);
     let deep = format!("{}div{}", ":is(".repeat(80), ")".repeat(80));
     assert_eq!(
         parse_selector_list(&deep, &StyleLimits::default()).unwrap_err(),
@@ -249,6 +254,39 @@ fn features_and_limits() {
         parse_selector_list("div:bogus", &StyleLimits::default()).unwrap_err(),
         SelectorParseError::UnknownPseudoClass
     );
+}
+
+#[test]
+fn hash_is_case_insensitive_across_bloom_filters() {
+    assert_eq!(hash_str("DIV"), hash_str("div"));
+    let mut filter = AncestorFilter::new();
+    filter.push_str("AbC");
+    assert!(filter.contains_str("abc"));
+    let mut bloom = DocBloom::new();
+    bloom.insert_str("DiV");
+    assert!(bloom.contains_str("div"));
+}
+
+#[test]
+fn selector_name_walkers_reach_nested_lists() {
+    let selector = compile("#a.c[data-x]:is(.d, #e[data-y]):not(:has(.f)):nth-child(1 of .g)");
+    let mut attrs = Vec::new();
+    selector.for_each_attr_name(&mut |name| attrs.push(name.to_owned()));
+    let mut ids = Vec::new();
+    selector.for_each_id_name(&mut |name| ids.push(name.to_owned()));
+    let mut classes = Vec::new();
+    selector.for_each_class_name(&mut |name| classes.push(name.to_owned()));
+    assert_eq!(attrs, ["data-x", "data-y"]);
+    assert_eq!(ids, ["a", "e"]);
+    assert_eq!(classes, ["c", "d", "f", "g"]);
+    let features = selector.extract_features();
+    assert_eq!(features.attrs, attrs);
+    assert_eq!(features.ids, ids);
+    assert!(features.uses_has);
+    assert!(features.uses_structural);
+    assert!(selector.flags.has_attrs);
+    assert!(selector.flags.uses_has);
+    assert!(selector.flags.uses_structural);
 }
 
 #[test]
@@ -359,7 +397,7 @@ fn hex_escapes_in_identifiers() {
         RightmostKey::Id("a:b".to_owned())
     );
     assert_eq!(
-        compile("[data\\:x]").features.attrs,
+        compile("[data\\:x]").extract_features().attrs,
         vec!["data:x".to_owned()]
     );
     let mut dom = TestDom::new();

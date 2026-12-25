@@ -4,6 +4,8 @@
 
 //! Parsers for CSS filter lists, background images, and clip-path values.
 
+use smallvec::SmallVec;
+
 use crate::computed::types::{LengthPct, Rgba8};
 use crate::limits::StyleLimits;
 use crate::values::calc::{
@@ -91,14 +93,14 @@ pub fn parse_filter_list(
     dark_mode: bool,
     limits: &StyleLimits,
 ) -> Option<Vec<FilterOp>> {
-    let trimmed = input.trim();
+    let trimmed = input.trim_ascii();
     (!trimmed.is_empty()).then_some(())?;
     if trimmed.eq_ignore_ascii_case("none") {
         return Some(Vec::new());
     }
     let env = Env(ctx, dark_mode, limits);
     let mut ops = Vec::new();
-    for token in split(trimmed, &env, char::is_whitespace)? {
+    for token in split(trimmed, &env, Sep::Whitespace)? {
         ops.push(filter_token(token, &env)?);
     }
     Some(ops)
@@ -137,9 +139,9 @@ fn filter_token(token: &str, env: &Env) -> Option<FilterOp> {
 #[cold]
 #[inline(never)]
 fn drop_shadow(args: &str, env: &Env) -> Option<FilterOp> {
-    let mut lengths = Vec::new();
+    let mut lengths = SmallVec::<[f32; 3]>::new();
     let mut color = None;
-    for token in split(args, env, char::is_whitespace)? {
+    for token in split(args, env, Sep::Whitespace)? {
         match parse_color(token, env.1) {
             Some(ColorValue::Rgba(channels)) => color = Some(Rgba8(channels)),
             Some(_) => color = None,
@@ -157,7 +159,7 @@ fn drop_shadow(args: &str, env: &Env) -> Option<FilterOp> {
 }
 
 fn one<'a>(args: &'a str, env: &Env) -> Option<&'a str> {
-    let tokens = split(args, env, char::is_whitespace)?;
+    let tokens = split(args, env, Sep::Whitespace)?;
     match tokens.as_slice() {
         [only] => Some(*only),
         _ => None,
@@ -167,19 +169,19 @@ fn one<'a>(args: &'a str, env: &Env) -> Option<&'a str> {
 fn amount(args: &str, env: &Env) -> Option<f32> {
     let s = one(args, env)?;
     let (number, scale) = s.strip_suffix('%').map_or((s, 1.0), |n| (n, 0.01));
-    let value = number.trim().parse::<f32>().ok()? * scale;
+    let value = number.trim_ascii().parse::<f32>().ok()? * scale;
     (value.is_finite() && value >= 0.0).then_some(value)
 }
 
 fn angle(token: &str) -> Option<f32> {
-    let s = token.trim();
+    let s = token.trim_ascii();
     let pair = strip_suffix_ci(s, "deg")
         .map(|n| (n, 1.0))
         .or_else(|| strip_suffix_ci(s, "grad").map(|n| (n, 0.9)))
         .or_else(|| strip_suffix_ci(s, "rad").map(|n| (n, 57.295_78)))
         .or_else(|| strip_suffix_ci(s, "turn").map(|n| (n, 360.0)))
         .or_else(|| (s == "0" || s == "-0").then_some((s, 1.0)))?;
-    let value = pair.0.trim().parse::<f32>().ok()? * pair.1;
+    let value = pair.0.trim_ascii().parse::<f32>().ok()? * pair.1;
     value.is_finite().then_some(value)
 }
 
@@ -191,7 +193,7 @@ fn px(token: &str, env: &Env) -> Option<f32> {
 }
 
 fn length(token: &str, env: &Env) -> Option<LengthPct> {
-    let s = token.trim();
+    let s = token.trim_ascii();
     if s == "0" || s == "-0" {
         return Some(LengthPct::Px(0.0));
     }
@@ -210,11 +212,11 @@ pub fn parse_background_images(
     dark_mode: bool,
     limits: &StyleLimits,
 ) -> Option<Vec<BgImage>> {
-    let trimmed = input.trim();
+    let trimmed = input.trim_ascii();
     (!trimmed.is_empty()).then_some(())?;
     let env = Env(ctx, dark_mode, limits);
     let mut images = Vec::new();
-    for layer in split(trimmed, &env, |ch| ch == ',')? {
+    for layer in split(trimmed, &env, Sep::Comma)? {
         images.push(bg_layer(layer, &env)?);
     }
     Some(images)
@@ -223,7 +225,7 @@ pub fn parse_background_images(
 #[cold]
 #[inline(never)]
 fn bg_layer(layer: &str, env: &Env) -> Option<BgImage> {
-    let s = layer.trim();
+    let s = layer.trim_ascii();
     if s.eq_ignore_ascii_case("none") {
         return Some(BgImage::None);
     }
@@ -239,9 +241,9 @@ fn bg_layer(layer: &str, env: &Env) -> Option<BgImage> {
 }
 
 fn parse_url(token: &str) -> Option<String> {
-    let s = token.trim();
+    let s = token.trim_ascii();
     s.get(..4)?.eq_ignore_ascii_case("url(").then_some(())?;
-    let inner = s.get(4..)?.strip_suffix(')')?.trim();
+    let inner = s.get(4..)?.strip_suffix(')')?.trim_ascii();
     let quoted = ['"', '\'']
         .into_iter()
         .find_map(|quote| inner.strip_prefix(quote)?.strip_suffix(quote));
@@ -270,7 +272,7 @@ fn gradient_kind(kind: &str) -> Option<GradientKind> {
 #[inline(never)]
 fn gradient(kind: &str, args: &str, repeating: bool, env: &Env) -> Option<BgImage> {
     let kind = gradient_kind(kind)?;
-    let parts = split(args, env, |ch| ch == ',')?;
+    let parts = split(args, env, Sep::Comma)?;
     let first = *parts.first()?;
     let (angle_deg, rest) = match kind {
         GradientKind::Linear => match linear_dir(first) {
@@ -286,7 +288,7 @@ fn gradient(kind: &str, args: &str, repeating: bool, env: &Env) -> Option<BgImag
             (0.0, rest)
         }
         GradientKind::Conic => {
-            let tokens = split(first, env, char::is_whitespace)?;
+            let tokens = split(first, env, Sep::Whitespace)?;
             let keyword = *tokens.first()?;
             let is_from = keyword.eq_ignore_ascii_case("from");
             let rest = if is_from || keyword.eq_ignore_ascii_case("at") {
@@ -323,7 +325,7 @@ fn gradient(kind: &str, args: &str, repeating: bool, env: &Env) -> Option<BgImag
 #[cold]
 #[inline(never)]
 fn linear_dir(part: &str) -> Option<f32> {
-    let s = part.trim();
+    let s = part.trim_ascii();
     let fixed = [
         ("to top", 0.0),
         ("to right", 90.0),
@@ -347,7 +349,7 @@ fn linear_dir(part: &str) -> Option<f32> {
 #[cold]
 #[inline(never)]
 fn stop(part: &str, env: &Env) -> Option<GradientStop> {
-    let tokens = split(part, env, char::is_whitespace)?;
+    let tokens = split(part, env, Sep::Whitespace)?;
     (1..=3).contains(&tokens.len()).then_some(())?;
     let parsed = parse_color(tokens[0], env.1);
     let (color, rest) = match parsed {
@@ -366,7 +368,7 @@ pub fn parse_clip_path(
     ctx: &EvalContext,
     limits: &StyleLimits,
 ) -> Option<ClipPathSpec> {
-    let trimmed = input.trim();
+    let trimmed = input.trim_ascii();
     if trimmed.eq_ignore_ascii_case("none") {
         return Some(ClipPathSpec::None);
     }
@@ -390,7 +392,7 @@ pub fn parse_clip_path(
 #[cold]
 #[inline(never)]
 fn inset(args: &str, env: &Env) -> Option<ClipPathSpec> {
-    let tokens = split(args, env, char::is_whitespace)?;
+    let tokens = split(args, env, Sep::Whitespace)?;
     let round = tokens
         .iter()
         .position(|token| token.eq_ignore_ascii_case("round"));
@@ -415,7 +417,7 @@ fn inset(args: &str, env: &Env) -> Option<ClipPathSpec> {
 #[cold]
 #[inline(never)]
 fn rect(args: &str, env: &Env) -> Option<ClipPathSpec> {
-    let tokens = split(args, env, char::is_whitespace)?;
+    let tokens = split(args, env, Sep::Whitespace)?;
     let normalized: Vec<&str> = tokens
         .iter()
         .map(|token| {
@@ -458,7 +460,7 @@ fn ellipse(args: &str, env: &Env) -> Option<ClipPathSpec> {
 #[cold]
 #[inline(never)]
 fn shape_radii(args: &str, env: &Env) -> Option<Vec<Option<LengthPct>>> {
-    let tokens = split(args, env, char::is_whitespace)?;
+    let tokens = split(args, env, Sep::Whitespace)?;
     let mut radii = Vec::new();
     for token in tokens
         .iter()
@@ -478,13 +480,13 @@ fn shape_radii(args: &str, env: &Env) -> Option<Vec<Option<LengthPct>>> {
 #[cold]
 #[inline(never)]
 fn polygon(args: &str, env: &Env) -> Option<ClipPathSpec> {
-    let parts = split(args, env, |ch| ch == ',')?;
-    let first = parts.first()?.trim();
+    let parts = split(args, env, Sep::Comma)?;
+    let first = parts.first()?.trim_ascii();
     let skip =
         usize::from(first.eq_ignore_ascii_case("nonzero") || first.eq_ignore_ascii_case("evenodd"));
     let mut points = Vec::new();
     for part in &parts[skip..] {
-        let tokens = split(part, env, char::is_whitespace)?;
+        let tokens = split(part, env, Sep::Whitespace)?;
         (tokens.len() == 2).then_some(())?;
         points.push((length(tokens[0], env)?, length(tokens[1], env)?));
     }
@@ -493,28 +495,49 @@ fn polygon(args: &str, env: &Env) -> Option<ClipPathSpec> {
 
 fn function(token: &str) -> Option<(&str, &str)> {
     let open = token.find('(')?;
-    let name = token.get(..open)?.trim();
+    let name = token.get(..open)?.trim_ascii();
     let args = token.get(open + 1..)?.strip_suffix(')')?;
     (!name.is_empty()).then_some((name, args))
 }
 
-fn split<'a>(input: &'a str, env: &Env, sep: fn(char) -> bool) -> Option<Vec<&'a str>> {
-    let (mut out, mut depth, mut start) = (Vec::new(), 0usize, None);
-    for (index, ch) in input.char_indices() {
-        depth = match ch {
-            '(' => depth + 1,
-            ')' => depth.checked_sub(1)?,
+#[derive(Clone, Copy)]
+enum Sep {
+    Comma,
+    Whitespace,
+}
+
+impl Sep {
+    fn hit(self, byte: u8) -> bool {
+        match self {
+            Sep::Comma => byte == b',',
+            Sep::Whitespace => byte.is_ascii_whitespace(),
+        }
+    }
+}
+
+// ASCII byte scan; only ASCII delimiters and parens split or nest, so this
+// matches the char-based walk on every UTF-8 input while avoiding per-char work.
+fn split<'a>(input: &'a str, env: &Env, sep: Sep) -> Option<SmallVec<[&'a str; 4]>> {
+    let (mut out, mut depth, mut start) = (SmallVec::new(), 0usize, None);
+    let max_depth = usize::from(env.2.max_nesting_depth);
+    for (index, byte) in input.bytes().enumerate() {
+        depth = match byte {
+            b'(' => depth + 1,
+            b')' => depth.checked_sub(1)?,
             _ => depth,
         };
-        (depth <= usize::from(env.2.max_nesting_depth)).then_some(())?;
-        let cut = depth == 0 && sep(ch);
-        if cut {
+        if depth > max_depth {
+            return None;
+        }
+        if depth == 0 && sep.hit(byte) {
             out.extend(start.take().and_then(|begin| input.get(begin..index)));
             continue;
         }
         start.get_or_insert(index);
     }
-    (depth == 0).then_some(())?;
+    if depth != 0 {
+        return None;
+    }
     out.extend(start.and_then(|begin| input.get(begin..)));
     (out.len() <= env.2.max_tokens).then_some(out)
 }

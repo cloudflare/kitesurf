@@ -4,6 +4,7 @@
 
 //! Arena-backed computed style pool with structural dedup and copy-on-write chains.
 
+use std::cell::RefCell;
 use std::hash::{Hash, Hasher};
 use std::sync::OnceLock;
 
@@ -22,8 +23,11 @@ pub use types::*;
 /// Maximum number of chain links walked when resolving a custom property.
 const MAX_CUSTOM_PROP_WALK: usize = 4096;
 
-/// Chain depth interval at which custom property lookups store a checkpoint.
-const CHECKPOINT_DEPTH: u16 = 16;
+/// Chain steps walked before a lookup may build a checkpoint for its start id.
+const CHECKPOINT_WALK_STEPS: usize = 32;
+
+/// Deep walks a chain head needs before its checkpoint map is built.
+const CHECKPOINT_HOT_WALKS: u8 = 2;
 
 trait PoolIndex: Copy {
     fn from_index(index: usize) -> Self;
@@ -169,22 +173,23 @@ impl<T: Clone + Eq + Hash, Id: PoolIndex> Interner<T, Id> {
     }
 
     fn place(slots: &mut [(u32, u32)], hash: u32, stored: u32) {
-        if slots.is_empty() {
+        let Some(mask) = slots.len().checked_sub(1) else {
             return;
-        }
-        let mask = slots.len() - 1;
+        };
         let mut pos = hash as usize & mask;
-        while slots[pos].1 != 0 {
+        while slots.get(pos).is_some_and(|&(_, s)| s != 0) {
             pos = (pos + 1) & mask;
         }
-        slots[pos] = (hash, stored);
+        if let Some(slot) = slots.get_mut(pos) {
+            *slot = (hash, stored);
+        }
     }
 
     fn find_slot(&self, hash: u32, value: &T) -> Option<usize> {
         let mask = self.slots.len().checked_sub(1)?;
         let mut pos = hash as usize & mask;
         loop {
-            let (slot_hash, stored) = self.slots[pos];
+            let (slot_hash, stored) = *self.slots.get(pos)?;
             if stored == 0 {
                 return None;
             }
@@ -308,6 +313,23 @@ impl ColdPools {
     }
 }
 
+/// Result of consulting a custom property chain checkpoint.
+enum CheckpointHit {
+    /// The chain node has no checkpoint yet.
+    Miss,
+    /// The checkpoint resolves the name to an entry link.
+    Found(CustomPropsId),
+    /// The checkpoint proves the name is absent from the chain.
+    Absent,
+}
+
+/// Lazily built custom property chain checkpoints and deep-walk counters.
+#[derive(Clone, Debug, Default)]
+struct CustomPropIndex {
+    checkpoints: FxHashMap<CustomPropsId, FxHashMap<AtomId, CustomPropsId>>,
+    deep_walks: Vec<u8>,
+}
+
 /// Per-document style pool; every interned index 0 is the CSS initial value.
 #[derive(Clone, Debug)]
 pub struct StylePool {
@@ -315,9 +337,9 @@ pub struct StylePool {
     rares: InheritedInterner<RareLayout, RareLayoutId>,
     paints: InheritedInterner<PaintStyle, PaintStyleId>,
     custom_props: Interner<CustomPropsEntry, CustomPropsId>,
+    custom_prop_values: AtomTable,
     custom_prop_cache: FxHashMap<(CustomPropsId, u64), CustomPropsId>,
-    prop_depths: Vec<u16>,
-    prop_checkpoints: FxHashMap<CustomPropsId, FxHashMap<AtomId, CustomPropsId>>,
+    custom_prop_index: RefCell<CustomPropIndex>,
     inherited_custom_cache: FxHashMap<CustomPropsId, CustomPropsId>,
     cold: Option<Box<ColdPools>>,
     atoms: AtomTable,
@@ -335,14 +357,14 @@ impl StylePool {
             boxes: Interner::with_initial(ComputedBox::default()),
             rares: InheritedInterner::with_initial(RareLayout::default()),
             paints: InheritedInterner::with_initial(PaintStyle::default()),
-            custom_props: Interner::with_initial(CustomPropsEntry {
+            custom_props: Interner::with_initial_lazy(CustomPropsEntry {
                 parent: CustomPropsId(0),
                 name: AtomId::EMPTY,
                 value: None,
             }),
+            custom_prop_values: AtomTable::new(),
             custom_prop_cache: FxHashMap::default(),
-            prop_depths: vec![0],
-            prop_checkpoints: FxHashMap::default(),
+            custom_prop_index: RefCell::new(CustomPropIndex::default()),
             inherited_custom_cache: FxHashMap::default(),
             cold: None,
             atoms: AtomTable::new(),
@@ -470,7 +492,10 @@ impl StylePool {
         self.rares.release_lookup();
         self.paints.release_lookup();
         self.custom_props.release_lookup();
-        self.prop_checkpoints.clear();
+        let index = self.custom_prop_index.get_mut();
+        index.checkpoints.clear();
+        index.checkpoints.shrink_to_fit();
+        index.deep_walks.clear();
         self.custom_prop_cache.clear();
         self.custom_prop_cache.shrink_to_fit();
         self.inherited_custom_cache.clear();
@@ -481,38 +506,40 @@ impl StylePool {
             cold.effects.release_lookup();
         }
         self.atoms.release_lookup();
+        self.custom_prop_values.release_lookup();
     }
 
     pub fn set_custom_prop(
         &mut self,
         parent: CustomPropsId,
         name: AtomId,
-        value: String,
+        value: impl AsRef<str>,
     ) -> CustomPropsId {
-        if self.get_custom_prop(parent, name) == Some(value.as_str()) {
-            return parent;
-        }
-        if let Some(id) = self.cached_custom_prop(parent, name, Some(value.as_str())) {
+        let value = value.as_ref();
+        if let Some(id) = self.cached_custom_prop(parent, name, Some(value)) {
             return id;
         }
-        let key = (parent, custom_prop_key(name, Some(value.as_str())));
+        if self.get_custom_prop(parent, name) == Some(value) {
+            return parent;
+        }
+        let key = (parent, custom_prop_key(name, Some(value)));
+        let value_id = self.custom_prop_values.intern(value);
         let id = self.custom_props.intern(CustomPropsEntry {
             parent,
             name,
-            value: Some(value),
+            value: Some(value_id),
         });
         self.custom_prop_cache.insert(key, id);
-        self.track_custom_prop(parent, id);
         id
     }
 
     /// Shadow an inherited custom property with a tombstone that stops the walk.
     pub fn unset_custom_prop(&mut self, parent: CustomPropsId, name: AtomId) -> CustomPropsId {
-        if self.get_custom_prop(parent, name).is_none() {
-            return parent;
-        }
         if let Some(id) = self.cached_custom_prop(parent, name, None) {
             return id;
+        }
+        if self.get_custom_prop(parent, name).is_none() {
+            return parent;
         }
         let key = (parent, custom_prop_key(name, None));
         let id = self.custom_props.intern(CustomPropsEntry {
@@ -521,7 +548,6 @@ impl StylePool {
             value: None,
         });
         self.custom_prop_cache.insert(key, id);
-        self.track_custom_prop(parent, id);
         id
     }
 
@@ -534,9 +560,15 @@ impl StylePool {
         let key = (parent, custom_prop_key(name, value));
         let id = *self.custom_prop_cache.get(&key)?;
         let entry = self.custom_props.items.get(id.index())?;
-        let matches =
-            entry.parent == parent && entry.name == name && entry.value.as_deref() == value;
+        let matches = entry.parent == parent
+            && entry.name == name
+            && self.custom_prop_value(entry.value) == value;
         matches.then_some(id)
+    }
+
+    fn custom_prop_value(&self, value: Option<AtomId>) -> Option<&str> {
+        let atom = value?;
+        Some(self.custom_prop_values.resolve(atom))
     }
 
     pub fn cached_inherited_custom_props(&self, parent: CustomPropsId) -> Option<CustomPropsId> {
@@ -552,17 +584,44 @@ impl StylePool {
     }
 
     pub fn get_custom_prop(&self, id: CustomPropsId, name: AtomId) -> Option<&str> {
+        if id.0 == 0 {
+            return None;
+        }
+        let items = self.custom_props.items.as_slice();
         let mut current = id;
         let mut steps = 0usize;
-        while current.0 != 0 && steps < MAX_CUSTOM_PROP_WALK {
-            if let Some(checkpoint) = self.prop_checkpoints.get(&current) {
-                let entry_id = checkpoint.get(&name)?;
-                let entry = self.custom_props.items.get(entry_id.index())?;
-                return entry.value.as_deref();
+        let mut hit_deep = false;
+        {
+            let index = self.custom_prop_index.borrow();
+            let has_cp = !index.checkpoints.is_empty();
+            while current.0 != 0 && steps < MAX_CUSTOM_PROP_WALK {
+                if has_cp {
+                    if let Some(map) = index.checkpoints.get(&current) {
+                        let entry_id = *map.get(&name)?;
+                        let entry = items.get(entry_id.index())?;
+                        return self.custom_prop_value(entry.value);
+                    }
+                }
+                let entry = items.get(current.index())?;
+                if entry.name == name {
+                    return self.custom_prop_value(entry.value);
+                }
+                current = entry.parent;
+                steps += 1;
+                if steps == CHECKPOINT_WALK_STEPS {
+                    hit_deep = true;
+                    break;
+                }
             }
-            let entry = self.custom_props.items.get(current.index())?;
+        }
+        if hit_deep && self.note_deep_walk(id) {
+            self.build_prop_checkpoint(id);
+            return self.checkpoint_answer(id, name);
+        }
+        while current.0 != 0 && steps < MAX_CUSTOM_PROP_WALK {
+            let entry = items.get(current.index())?;
             if entry.name == name {
-                return entry.value.as_deref();
+                return self.custom_prop_value(entry.value);
             }
             current = entry.parent;
             steps += 1;
@@ -570,31 +629,60 @@ impl StylePool {
         None
     }
 
-    fn track_custom_prop(&mut self, parent: CustomPropsId, id: CustomPropsId) {
-        if self.prop_depths.len() >= self.custom_props.items.len() {
-            return;
-        }
-        let parent_depth = self.prop_depths.get(parent.index()).copied().unwrap_or(0);
-        let depth = parent_depth.saturating_add(1);
-        self.prop_depths.push(depth);
-        if depth >= CHECKPOINT_DEPTH && depth % CHECKPOINT_DEPTH == 0 {
-            self.build_prop_checkpoint(id);
+    fn lookup_checkpoint(&self, id: CustomPropsId, name: AtomId) -> CheckpointHit {
+        let index = self.custom_prop_index.borrow();
+        let Some(map) = index.checkpoints.get(&id) else {
+            return CheckpointHit::Miss;
+        };
+        match map.get(&name) {
+            Some(&entry_id) => CheckpointHit::Found(entry_id),
+            None => CheckpointHit::Absent,
         }
     }
 
-    fn build_prop_checkpoint(&mut self, id: CustomPropsId) {
+    fn checkpoint_answer(&self, id: CustomPropsId, name: AtomId) -> Option<&str> {
+        match self.lookup_checkpoint(id, name) {
+            CheckpointHit::Found(entry_id) => {
+                let entry = self.custom_props.get(entry_id);
+                self.custom_prop_value(entry.value)
+            }
+            CheckpointHit::Absent | CheckpointHit::Miss => None,
+        }
+    }
+
+    fn note_deep_walk(&self, id: CustomPropsId) -> bool {
+        let position = id.index();
+        let mut state = self.custom_prop_index.borrow_mut();
+        if state.deep_walks.len() <= position {
+            state.deep_walks.resize(position + 1, 0);
+        }
+        let Some(count) = state.deep_walks.get_mut(position) else {
+            return false;
+        };
+        *count = count.saturating_add(1);
+        *count >= CHECKPOINT_HOT_WALKS
+    }
+
+    fn build_prop_checkpoint(&self, id: CustomPropsId) {
+        let mut state = self.custom_prop_index.borrow_mut();
         let mut trail = Vec::new();
         let mut current = id;
-        while current.0 != 0 && !self.prop_checkpoints.contains_key(&current) {
+        let mut base = None;
+        while current.0 != 0 && trail.len() < MAX_CUSTOM_PROP_WALK {
+            if let Some(map) = state.checkpoints.get(&current) {
+                base = Some(map.clone());
+                break;
+            }
+            let entry = self.custom_props.get(current);
             trail.push(current);
-            current = self.custom_props.get(current).parent;
+            current = entry.parent;
         }
-        let checkpoint = self.prop_checkpoints.get(&current).cloned();
-        let mut map = checkpoint.unwrap_or_default();
+        let mut map = base.unwrap_or_default();
         for &link in trail.iter().rev() {
-            map.insert(self.custom_props.get(link).name, link);
+            let entry = self.custom_props.get(link);
+            map.insert(entry.name, link);
         }
-        self.prop_checkpoints.insert(id, map);
+        state.checkpoints.insert(id, map);
     }
 
     pub fn inherit_from(&self, parent: StyleId) -> ComputedBox {
@@ -734,7 +822,7 @@ mod tests {
         parent.border_width[1] = 2.0;
         parent.font_size = 20.0;
         parent.font_weight = 700.0;
-        parent.custom_props = pool.set_custom_prop(CustomPropsId(0), accent, "red".to_owned());
+        parent.custom_props = pool.set_custom_prop(CustomPropsId(0), accent, "red");
         parent.rare_layout = pool.intern_rare_layout(RareLayout {
             padding: [LengthPct::Px(5.0); 4],
             letter_spacing: 1.5,
@@ -771,16 +859,16 @@ mod tests {
         let mut pool = StylePool::new();
         let accent = pool.intern_atom("--accent");
         let bg = pool.intern_atom("--bg");
-        let p1 = pool.set_custom_prop(CustomPropsId(0), accent, "red".to_owned());
+        let p1 = pool.set_custom_prop(CustomPropsId(0), accent, "red");
         assert_eq!(pool.get_custom_prop(p1, accent), Some("red"));
         assert_eq!(pool.get_custom_prop(p1, bg), None);
-        let p2 = pool.set_custom_prop(p1, bg, "blue".to_owned());
-        let p3 = pool.set_custom_prop(p2, accent, "green".to_owned());
+        let p2 = pool.set_custom_prop(p1, bg, "blue");
+        let p3 = pool.set_custom_prop(p2, accent, "green");
         assert_eq!(pool.get_custom_prop(p3, accent), Some("green"));
         assert_eq!(pool.get_custom_prop(p3, bg), Some("blue"));
         assert_eq!(pool.get_custom_prop(p2, accent), Some("red"));
-        assert_eq!(pool.set_custom_prop(p2, accent, "green".to_owned()), p3);
-        assert_eq!(pool.set_custom_prop(p3, accent, "green".to_owned()), p3);
+        assert_eq!(pool.set_custom_prop(p2, accent, "green"), p3);
+        assert_eq!(pool.set_custom_prop(p3, accent, "green"), p3);
     }
 
     #[test]
@@ -801,8 +889,8 @@ mod tests {
         let mut pool = StylePool::new();
         let a = pool.intern_atom("--a");
         let b = pool.intern_atom("--b");
-        let parent = pool.set_custom_prop(CustomPropsId(0), a, "red".to_owned());
-        let parent = pool.set_custom_prop(parent, b, String::new());
+        let parent = pool.set_custom_prop(CustomPropsId(0), a, "red");
+        let parent = pool.set_custom_prop(parent, b, "");
         let unset = pool.unset_custom_prop(parent, a);
         assert_eq!(pool.get_custom_prop(unset, a), None);
         assert_eq!(pool.get_custom_prop(unset, b), Some(""));
@@ -813,9 +901,9 @@ mod tests {
     fn set_custom_prop_noop_preserves_id_and_table_size() {
         let mut pool = StylePool::new();
         let accent = pool.intern_atom("--accent");
-        let base = pool.set_custom_prop(CustomPropsId(0), accent, "red".to_owned());
+        let base = pool.set_custom_prop(CustomPropsId(0), accent, "red");
         let before = pool.custom_props.items.len();
-        assert_eq!(pool.set_custom_prop(base, accent, "red".to_owned()), base);
+        assert_eq!(pool.set_custom_prop(base, accent, "red"), base);
         assert_eq!(pool.custom_props.items.len(), before);
     }
 
@@ -823,10 +911,10 @@ mod tests {
     fn custom_prop_cache_shares_sibling_entries() {
         let mut pool = StylePool::new();
         let accent = pool.intern_atom("--accent");
-        let base = pool.set_custom_prop(CustomPropsId(0), accent, "red".to_owned());
+        let base = pool.set_custom_prop(CustomPropsId(0), accent, "red");
         let before = pool.custom_props.items.len();
-        let blue = pool.set_custom_prop(base, accent, "blue".to_owned());
-        assert_eq!(pool.set_custom_prop(base, accent, "blue".to_owned()), blue);
+        let blue = pool.set_custom_prop(base, accent, "blue");
+        assert_eq!(pool.set_custom_prop(base, accent, "blue"), blue);
         assert_eq!(pool.custom_props.items.len(), before + 1);
         let tomb = pool.unset_custom_prop(base, accent);
         assert_eq!(pool.unset_custom_prop(base, accent), tomb);
@@ -838,14 +926,55 @@ mod tests {
     fn custom_prop_override_then_unset_restores_parent_view() {
         let mut pool = StylePool::new();
         let a = pool.intern_atom("--a");
-        let base = pool.set_custom_prop(CustomPropsId(0), a, "red".to_owned());
-        let override_id = pool.set_custom_prop(base, a, "green".to_owned());
+        let base = pool.set_custom_prop(CustomPropsId(0), a, "red");
+        let override_id = pool.set_custom_prop(base, a, "green");
         assert_eq!(pool.get_custom_prop(override_id, a), Some("green"));
         let unset = pool.unset_custom_prop(override_id, a);
         assert_eq!(pool.get_custom_prop(unset, a), None);
         assert_eq!(pool.get_custom_prop(override_id, a), Some("green"));
         assert_eq!(pool.get_custom_prop(base, a), Some("red"));
         assert_eq!(pool.unset_custom_prop(unset, a), unset);
+    }
+
+    #[test]
+    fn custom_prop_entries_share_value_atoms() {
+        let mut pool = StylePool::new();
+        let a = pool.intern_atom("--a");
+        let b = pool.intern_atom("--b");
+        assert!(std::mem::size_of::<CustomPropsEntry>() <= 16);
+        let head = pool.set_custom_prop(CustomPropsId(0), a, "red");
+        let head = pool.set_custom_prop(head, b, "red");
+        assert_eq!(pool.get_custom_prop(head, a), Some("red"));
+        assert_eq!(pool.get_custom_prop(head, b), Some("red"));
+        assert_eq!(pool.custom_prop_values.len(), 2);
+        let empty = pool.set_custom_prop(head, b, "");
+        assert_eq!(pool.get_custom_prop(empty, b), Some(""));
+        assert_eq!(pool.get_custom_prop(empty, a), Some("red"));
+    }
+
+    #[test]
+    fn checkpoints_build_lazily_for_hot_deep_chains() {
+        let mut pool = StylePool::new();
+        let mut head = CustomPropsId(0);
+        let mut names = Vec::new();
+        for index in 0..64u32 {
+            let name = pool.intern_atom(&format!("--var-{index}"));
+            names.push(name);
+            head = pool.set_custom_prop(head, name, format!("value-{index}"));
+        }
+        assert!(pool.custom_prop_index.borrow().checkpoints.is_empty());
+        let oldest = names[0];
+        assert_eq!(pool.get_custom_prop(head, oldest), Some("value-0"));
+        assert!(pool.custom_prop_index.borrow().checkpoints.is_empty());
+        assert_eq!(pool.get_custom_prop(head, oldest), Some("value-0"));
+        assert_eq!(pool.custom_prop_index.borrow().checkpoints.len(), 1);
+        let missing = pool.intern_atom("--missing");
+        assert_eq!(pool.get_custom_prop(head, missing), None);
+        assert_eq!(pool.custom_prop_index.borrow().checkpoints.len(), 1);
+        let child = pool.set_custom_prop(head, missing, "child");
+        assert_eq!(pool.get_custom_prop(child, oldest), Some("value-0"));
+        assert_eq!(pool.get_custom_prop(child, missing), Some("child"));
+        assert_eq!(pool.custom_prop_index.borrow().checkpoints.len(), 1);
     }
 
     #[test]
@@ -920,8 +1049,7 @@ mod tests {
             pct: 50.0,
         };
         let accent = pool.intern_atom("--accent");
-        style.custom_props =
-            pool.set_custom_prop(CustomPropsId(0), accent, "rebeccapurple".to_owned());
+        style.custom_props = pool.set_custom_prop(CustomPropsId(0), accent, "rebeccapurple");
         style.paint = pool.intern_paint(PaintStyle {
             color: Rgba8::rgba(255, 0, 0, 128),
             ..PaintStyle::default()
@@ -973,7 +1101,7 @@ mod tests {
     fn release_lookup_tables_preserves_and_reinterns() {
         let mut pool = StylePool::new();
         let accent = pool.intern_atom("--accent");
-        let custom = pool.set_custom_prop(CustomPropsId(0), accent, "red".to_owned());
+        let custom = pool.set_custom_prop(CustomPropsId(0), accent, "red");
         let rare = RareLayout {
             padding: [LengthPct::Px(3.0); 4],
             ..RareLayout::default()
@@ -1026,10 +1154,10 @@ mod tests {
         assert_eq!(pool.intern_grid(grid.clone()), grid_id);
         assert_eq!(pool.intern_effects(effects.clone()), effects_id);
         assert_eq!(
-            pool.set_custom_prop(CustomPropsId(0), accent, "red".to_owned()),
+            pool.set_custom_prop(CustomPropsId(0), accent, "red"),
             custom
         );
-        let custom2 = pool.set_custom_prop(CustomPropsId(0), accent, "blue".to_owned());
+        let custom2 = pool.set_custom_prop(CustomPropsId(0), accent, "blue");
         assert_ne!(custom2, custom);
         assert_eq!(pool.get_custom_prop(custom2, accent), Some("blue"));
     }

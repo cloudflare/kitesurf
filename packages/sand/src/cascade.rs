@@ -27,8 +27,8 @@ use crate::limits::{SandConfig, StyleLimits};
 use crate::properties::{ExpandedDecl, PropertyId};
 use crate::selectors::matches_selector_with_has_cache;
 use crate::selectors::{
-    scan_doc_presence, AncestorFilter, DocPresence, InvalidationScope, MatchContext, PseudoElement,
-    Specificity,
+    scan_doc_presence, AncestorFilter, CompiledSelector, DocPresence, InvalidationScope,
+    MatchContext, PseudoClass, PseudoElement, SelectorOp, Specificity,
 };
 use crate::syntax::parse_declaration_list;
 
@@ -301,6 +301,7 @@ struct NodeClassScan {
     bloom: AncestorFilter,
     triggers_anc_structural: bool,
     triggers_parent_structural: bool,
+    referenced_id: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -455,6 +456,9 @@ struct Resolver<'a, D: DomView> {
     scope_undo: Vec<usize>,
     node_path: Vec<NodeId>,
     current_depth: u32,
+    has_scopes: bool,
+    has_lazy_rules: bool,
+    track_ancestor_filter: bool,
 }
 
 impl<'a, D: DomView> Resolver<'a, D> {
@@ -477,7 +481,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
         quirks: bool,
         presence: DocPresence,
     ) -> Self {
-        let caps = cache_caps(dom.node_count(), index.has_pseudo_rules);
+        let (has_lazy_rules, author_rules, track_ancestor_filter) = index_resolver_flags(index);
+        let caps = cache_caps(dom.node_count(), author_rules, index.has_pseudo_rules);
         Self {
             dom,
             index,
@@ -514,10 +519,20 @@ impl<'a, D: DomView> Resolver<'a, D> {
             scope_undo: Vec::new(),
             node_path: Vec::new(),
             current_depth: 0,
+            has_scopes: !index.scopes.is_empty(),
+            has_lazy_rules,
+            track_ancestor_filter,
         }
     }
 
     fn ensure_rule_decls(&mut self, rule_idx: usize) {
+        if self
+            .lazy_ranges
+            .get(rule_idx)
+            .is_some_and(|range| range.0 != u32::MAX)
+        {
+            return;
+        }
         let Some(raw) = self
             .index
             .rules
@@ -526,16 +541,12 @@ impl<'a, D: DomView> Resolver<'a, D> {
         else {
             return;
         };
-        if self.lazy_ranges.is_empty() {
-            let rule_count = self.index.rules.len();
-            self.lazy_ranges.resize(rule_count, (u32::MAX, 0));
-        }
-        let Some(&(start, _)) = self.lazy_ranges.get(rule_idx) else {
-            return;
-        };
-        if start != u32::MAX {
-            return;
-        }
+        self.compile_rule_decls(rule_idx, raw);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compile_rule_decls(&mut self, rule_idx: usize, raw: (u16, u32, u32)) {
         let new_start = self.lazy_decls.len() as u32;
         self.index.compile_lazy_decls(
             raw,
@@ -544,6 +555,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
             &mut self.lazy_decls,
         );
         let len = (self.lazy_decls.len() as u32).saturating_sub(new_start);
+        if self.lazy_ranges.len() <= rule_idx {
+            self.lazy_ranges.resize(rule_idx + 1, (u32::MAX, 0));
+        }
         if let Some(range) = self.lazy_ranges.get_mut(rule_idx) {
             *range = (new_start, len);
         }
@@ -551,6 +565,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
 
     fn walk_stack(&mut self, stack: &mut Vec<Frame>, styles: &mut DocumentStyles) -> usize {
         let mut visited = 0usize;
+        let has_scopes = self.has_scopes;
+        let has_sibling_cond = self.index.has_sibling_cond;
         while let Some(frame) = stack.last_mut() {
             let Some(node) = frame.next else {
                 if let Some(popped) = stack.pop() {
@@ -558,15 +574,18 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 }
                 continue;
             };
-            self.pop_scopes_to(frame.scope_undo_len);
-            frame.scope_undo_len = self.scope_undo.len();
+            if has_scopes {
+                self.pop_scopes_to(frame.scope_undo_len);
+                frame.scope_undo_len = self.scope_undo.len();
+            }
             let (depth, filter, sibling_bloom) = (frame.depth, frame.filter, frame.sibling_bloom);
-            let pushed = self.dom.is_element(node) && self.enter_scopes(node, depth, filter);
+            let pushed =
+                has_scopes && self.dom.is_element(node) && self.enter_scopes(node, depth, filter);
             let frame_index = stack.len() - 1;
             let bloom = self.visit_node(node, stack, styles, pushed, sibling_bloom);
             let dom = self.dom;
             if let Some(frame) = stack.get_mut(frame_index) {
-                if self.index.has_sibling_cond {
+                if has_sibling_cond {
                     frame.sibling_bloom = frame.sibling_bloom.union(bloom);
                 }
                 frame.next = dom.next_sibling(node);
@@ -604,7 +623,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         for (index, &node) in chain.iter().rev().enumerate() {
             let depth = index as u32 + 1;
             if dom.is_element(node) {
-                if !self.scope_stacks.is_empty() {
+                if self.has_scopes {
                     self.set_path_node(node, depth);
                     self.enter_scopes(node, depth, filter);
                 }
@@ -620,7 +639,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             }
         }
         let root_depth = chain.len() as u32 + 1;
-        let root_pushed = self.enter_scopes(root, root_depth, filter);
+        let root_pushed = self.has_scopes && self.enter_scopes(root, root_depth, filter);
         let anc_structural = chain_structural
             || (!self.index.structural_ancestor_masks.is_empty()
                 && self.ancestor_triggers_structural(filter));
@@ -679,17 +698,18 @@ impl<'a, D: DomView> Resolver<'a, D> {
             }
             return AncestorFilter::new();
         }
-        self.current_depth = depth;
-        self.set_path_node(node, depth);
+        if self.has_scopes {
+            self.current_depth = depth;
+            self.set_path_node(node, depth);
+        }
         let node_state = self.dom.element_state(node);
         let first_child = self.dom.first_child(node);
-        let class_scan = self.scan_node_classes(
-            node,
-            filter,
-            sib_bloom,
-            first_child.is_some() || self.index.has_sibling_cond,
-        );
-        let attr_scan = scan_node_attrs(self.dom, self.index, node, table_has_cellpadding);
+        let build_bloom =
+            (first_child.is_some() && self.track_ancestor_filter) || self.index.has_sibling_cond;
+        let class_scan = self.scan_node_classes(node, filter, sib_bloom, build_bloom);
+        let is_table = first_child.is_some() && is_table_element(self.dom, node);
+        let attr_scan =
+            scan_node_attrs(self.dom, self.index, node, table_has_cellpadding, is_table);
         let is_document_root = parent_style == StyleId::INITIAL
             && !self
                 .dom
@@ -697,10 +717,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 .is_some_and(|p| self.dom.is_element(p));
         let pos_bits = self.position_bits(node);
         let scoped = is_document_root || node_pushed_scope;
-        let has_referenced_id = self
-            .dom
-            .id_str(node)
-            .is_some_and(|id| self.index.is_referenced_id(id, self.quirks));
+        let has_referenced_id = class_scan.referenced_id;
         let base_shareable = !scoped
             && !self.index.has_unscoped_nth_or_sib
             && !anc_structural
@@ -726,8 +743,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
             attr_hash: attr_scan.attr_key.unwrap_or(0),
             pos_bits,
         };
-        let slot = share_slot(&key) & self.share_mask;
         let hit = if shareable {
+            let slot = share_slot(&key) & self.share_mask;
             self.lookup_share(slot, &key, node, styles)
         } else {
             u64::MAX
@@ -768,7 +785,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 || class_scan.triggers_anc_structural
                 || (!self.index.structural_ancestor_masks.is_empty()
                     && self.ancestor_triggers_structural(child_filter));
-            let child_table_has_cellpadding = if is_table_element(self.dom, node) {
+            let child_table_has_cellpadding = if is_table {
                 attr_scan.has_cellpadding
             } else {
                 table_has_cellpadding
@@ -921,22 +938,26 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let mut triggers_parent_structural = false;
         let exact_anc = index.has_structural_ancestor_exact;
         let exact_parent = index.has_structural_parent_exact;
+        let check_tags = !index.structural_tags.is_empty();
+        let check_classes = !index.structural_classes.is_empty();
         if let Some(tag) = dom.tag_name(node) {
-            with_ascii_lower(tag, |lower| {
-                fingerprint = fnv_str_lower(lower);
-                if build_bloom {
-                    bloom.push_str(lower);
-                }
-                if !index.structural_tags.is_empty() {
-                    structural = index.is_structural_tag_for(lower, filter, sib_bloom);
-                }
-                if exact_anc {
-                    triggers_anc_structural = index.is_structural_ancestor_tag(lower);
-                }
-                if exact_parent {
-                    triggers_parent_structural = index.is_structural_parent_tag(lower);
-                }
-            });
+            fingerprint = fnv_str_lower(tag);
+            if build_bloom || check_tags {
+                with_ascii_lower(tag, |lower| {
+                    if build_bloom {
+                        bloom.push_str(lower);
+                    }
+                    if check_tags {
+                        structural = index.is_structural_tag_for(lower, filter, sib_bloom);
+                    }
+                });
+            }
+            if exact_anc {
+                triggers_anc_structural = index.is_structural_ancestor_tag(tag);
+            }
+            if exact_parent {
+                triggers_parent_structural = index.is_structural_parent_tag(tag);
+            }
         }
         let id = dom.id_str(node);
         fingerprint = (fingerprint ^ u64::from(id.is_some())).wrapping_mul(0x0000_0100_0000_01B3);
@@ -949,7 +970,6 @@ impl<'a, D: DomView> Resolver<'a, D> {
         if let Some(id) = id.filter(|_| build_bloom) {
             bloom.push_str(id);
         }
-        let check_classes = !index.structural_classes.is_empty();
         dom.for_each_class(node, &mut |class| {
             for byte in class.bytes() {
                 fingerprint ^= u64::from(byte);
@@ -970,12 +990,16 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 bloom.push_str(class);
             }
         });
+        let referenced_id = id.is_some_and(|id| {
+            !index.referenced_ids.is_empty() && index.is_referenced_id(id, self.quirks)
+        });
         NodeClassScan {
             fingerprint,
             structural,
             bloom,
             triggers_anc_structural,
             triggers_parent_structural,
+            referenced_id,
         }
     }
 
@@ -1028,7 +1052,13 @@ impl<'a, D: DomView> Resolver<'a, D> {
                     || key.attr_hash == 0
                     || same_referenced_attrs(self.dom, self.index, entry.node, node));
             if same {
-                apply_shared_pseudos(styles, node, entry, self.is_restyle);
+                let has_pseudos = entry.before.is_some()
+                    || entry.after.is_some()
+                    || entry.marker.is_some()
+                    || !styles.pseudo_styles.is_empty();
+                if has_pseudos {
+                    apply_shared_pseudos(styles, node, entry, self.is_restyle);
+                }
                 return u64::from(entry.style.0) | (u64::from(entry.equiv_id) << 32);
             }
         }
@@ -1304,8 +1334,10 @@ impl<'a, D: DomView> Resolver<'a, D> {
     ) -> StyleId {
         let index = self.index;
         let dom = self.dom;
-        for &(idx, _) in matched {
-            self.ensure_rule_decls(idx as usize);
+        if self.has_lazy_rules {
+            for &(idx, _) in matched {
+                self.ensure_rule_decls(idx as usize);
+            }
         }
         let (env, limits) = (self.env, self.limits);
         let inline = dom.inline_style(node).map(|style_text| {
@@ -1606,8 +1638,10 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 .insert((node.as_usize() as u32, pseudo), style);
             return;
         }
-        for &(idx, _) in &matched {
-            self.ensure_rule_decls(idx as usize);
+        if self.has_lazy_rules {
+            for &(idx, _) in &matched {
+                self.ensure_rule_decls(idx as usize);
+            }
         }
         let mut winners: Winners<'_> = SmallVec::new();
         let lazy_decls: &[IndexedDecl] = &self.lazy_decls;
@@ -1684,6 +1718,7 @@ type Winners<'a> = SmallVec<[WinnerDecl<'a>; 16]>;
 
 const PSEUDO_CACHE_SLOTS: usize = 128;
 const ARENA_CAP: usize = 32_768;
+const SIMPLE_AUTHOR_RULES: usize = 32;
 
 struct CacheCaps {
     share: usize,
@@ -1692,33 +1727,44 @@ struct CacheCaps {
     pseudo: usize,
 }
 
-fn cache_caps(node_count: usize, has_pseudo_rules: bool) -> CacheCaps {
+fn sized(simple: bool, small: usize, large: usize) -> usize {
+    if simple {
+        small
+    } else {
+        large
+    }
+}
+
+fn cache_caps(node_count: usize, author_rules: usize, has_pseudo_rules: bool) -> CacheCaps {
+    let simple = author_rules <= SIMPLE_AUTHOR_RULES;
     let share = match node_count {
         0..64 => 16,
         64..256 => 32,
         256..512 => 64,
-        512..4096 => 1024,
-        _ => 2048,
+        512..4096 => sized(simple, 128, 1024),
+        _ => sized(simple, 256, 2048),
     };
     let equiv = match node_count {
         0..64 => 32,
-        64..256 => 128,
-        256..1024 => 256,
-        1024..4096 => 1024,
-        _ => 2048,
+        64..256 => sized(simple, 32, 128),
+        256..1024 => sized(simple, 64, 256),
+        1024..4096 => sized(simple, 128, 1024),
+        _ => sized(simple, 256, 2048),
     };
     let post = match node_count {
         0..64 => 32,
         64..256 => 64,
         256..512 => 128,
-        512..2048 => 512,
-        2048..8192 => 1024,
-        _ => 2048,
+        512..2048 => sized(simple, 128, 512),
+        2048..8192 => sized(simple, 256, 1024),
+        _ => sized(simple, 256, 2048),
     };
     let pseudo = if !has_pseudo_rules {
         0
     } else if node_count < 256 {
         32
+    } else if simple {
+        64
     } else {
         PSEUDO_CACHE_SLOTS
     };
@@ -1728,6 +1774,53 @@ fn cache_caps(node_count: usize, has_pseudo_rules: bool) -> CacheCaps {
         post,
         pseudo,
     }
+}
+
+fn index_resolver_flags(index: &RuleIndex) -> (bool, usize, bool) {
+    let mut has_lazy_rules = false;
+    let mut author_rules = 0usize;
+    let mut track_ancestor_filter = !index.ancestor_tags.is_empty()
+        || !index.ancestor_classes.is_empty()
+        || index.has_ancestor_attr_or_state
+        || !index.structural_ancestor_masks.is_empty()
+        || !index.structural_ancestor_classes.is_empty()
+        || !index.structural_ancestor_tags.is_empty()
+        || !index.structural_ancestor_ids.is_empty()
+        || index.has_structural_ancestor_exact
+        || !index.scopes.is_empty()
+        || !index.normal.universal_anc_rules().is_empty();
+    for rule in &index.rules {
+        has_lazy_rules |= rule.raw_decl.is_some();
+        if rule.origin == Origin::Author && author_rules <= SIMPLE_AUTHOR_RULES {
+            author_rules += 1;
+        }
+        if !track_ancestor_filter && selector_has_ancestor_mask(&rule.selector) {
+            track_ancestor_filter = true;
+        }
+        if has_lazy_rules && author_rules > SIMPLE_AUTHOR_RULES && track_ancestor_filter {
+            break;
+        }
+    }
+    (has_lazy_rules, author_rules, track_ancestor_filter)
+}
+
+fn selector_has_ancestor_mask(selector: &CompiledSelector) -> bool {
+    if selector.ancestor_hash_mask != [0, 0] {
+        return true;
+    }
+    selector.ops.iter().any(|op| match op {
+        SelectorOp::Is(list) | SelectorOp::Not(list) | SelectorOp::Has(list) => {
+            list.iter().any(selector_has_ancestor_mask)
+        }
+        SelectorOp::Pseudo(PseudoClass::Nth { of: Some(list), .. }) => {
+            list.iter().any(selector_has_ancestor_mask)
+        }
+        SelectorOp::Pseudo(PseudoClass::Host(Some(list)))
+        | SelectorOp::Pseudo(PseudoClass::HostContext(list)) => {
+            list.iter().any(selector_has_ancestor_mask)
+        }
+        _ => false,
+    })
 }
 
 fn matched_hash(seed: u64, matched: &[(u32, u16)]) -> u64 {
@@ -2115,10 +2208,25 @@ fn scan_node_attrs<D: DomView>(
     index: &RuleIndex,
     node: NodeId,
     table_has_cellpadding: bool,
+    is_table: bool,
 ) -> NodeAttrScan {
     let fast = index.attr_predicates.is_empty()
         && !index.attr_pred_overflow
         && index.structural_attrs.is_empty();
+    if fast {
+        let cell_hint = table_has_cellpadding
+            && dom.tag_name(node).is_some_and(|tag| {
+                tag.eq_ignore_ascii_case("td") || tag.eq_ignore_ascii_case("th")
+            });
+        let has_hints = cell_hint || dom.has_any_attr_matching(node, is_presentational_hint_attr);
+        let has_cellpadding = is_table && dom.attr_value(node, "cellpadding").is_some();
+        return NodeAttrScan {
+            inline_hash: hash_inline_style(dom.inline_style(node)),
+            attr_key: Some(0),
+            has_hints,
+            has_cellpadding,
+        };
+    }
     let is_cell = dom
         .tag_name(node)
         .is_some_and(|tag| tag.eq_ignore_ascii_case("td") || tag.eq_ignore_ascii_case("th"));
@@ -2134,7 +2242,7 @@ fn scan_node_attrs<D: DomView>(
         if name.eq_ignore_ascii_case("style") {
             has_style = true;
         }
-        if fast || rejected {
+        if rejected {
             return;
         }
         if index.is_structural_attr_for(name) {
@@ -2156,14 +2264,10 @@ fn scan_node_attrs<D: DomView>(
         }
     });
     if !supported {
-        let attr_key = if fast {
-            Some(0)
-        } else {
-            let referenced = |attr: &str| {
-                index.is_referenced_attr_for_sharing(attr) || index.is_structural_attr_for(attr)
-            };
-            (!dom.has_any_attr_matching(node, referenced)).then_some(0)
+        let referenced = |attr: &str| {
+            index.is_referenced_attr_for_sharing(attr) || index.is_structural_attr_for(attr)
         };
+        let attr_key = (!dom.has_any_attr_matching(node, referenced)).then_some(0);
         return NodeAttrScan {
             inline_hash: inline_style_hash(dom, node),
             attr_key,

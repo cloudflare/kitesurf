@@ -17,9 +17,19 @@ pub fn eval_media_query_list<M: MediaEnv>(prelude: &str, media: &M, limits: &Sty
     if trimmed.is_empty() {
         return true;
     }
-    split_top_level(trimmed, |_, _, ch| (ch == ',').then_some(1))
-        .into_iter()
-        .any(|query| eval_media_query(query.trim_ascii(), media, limits))
+    let mut any = false;
+    let split = visit_top_level(
+        trimmed,
+        |_, _, ch| (ch == ',').then_some(1),
+        |query| {
+            any = eval_media_query(query.trim_ascii(), media, limits);
+            any
+        },
+    );
+    if !split {
+        return eval_media_query(trimmed, media, limits);
+    }
+    any
 }
 
 /// Evaluate an @supports condition (declarations, selectors, and/or/not).
@@ -121,6 +131,36 @@ fn split_top_level(
     out
 }
 
+// Visit top-level parts split at `sep`, stopping when `visit` returns true.
+// Returns true when at least one separator was found; allocates nothing.
+fn visit_top_level(
+    s: &str,
+    sep: impl for<'a> Fn(&'a str, usize, char) -> Option<usize>,
+    mut visit: impl FnMut(&str) -> bool,
+) -> bool {
+    let (mut start, mut depth, mut split) = (0usize, 0i32, false);
+    for (i, ch) in s.char_indices() {
+        if ch == '(' {
+            depth += 1;
+        } else if ch == ')' {
+            depth -= 1;
+        } else if depth == 0 {
+            if let Some(len) = sep(s, i, ch) {
+                split = true;
+                if visit(&s[start..i]) {
+                    return true;
+                }
+                start = i + len;
+            }
+        }
+    }
+    if !split {
+        return false;
+    }
+    visit(&s[start..]);
+    true
+}
+
 fn eval_combination(s: &str, mut eval: impl FnMut(&str) -> bool) -> Option<bool> {
     let ors = split_top_level(s, |s, i, _| matches_keyword(s, i, "or").then_some(2));
     if ors.len() > 1 {
@@ -185,31 +225,43 @@ fn eval_media_comb<M: MediaEnv>(
     limits: &StyleLimits,
     depth: u16,
 ) -> Option<Option<bool>> {
-    let ors = split_top_level(s, |s, i, _| matches_keyword(s, i, "or").then_some(2));
-    if ors.len() > 1 {
-        let mut any_unknown = false;
-        for part in ors {
-            match eval_media_condition(part, media, limits, depth + 1) {
-                Some(true) => return Some(Some(true)),
-                Some(false) => {}
-                None => any_unknown = true,
-            }
-        }
-        return Some((!any_unknown).then_some(false));
+    let (mut unknown, mut decided) = (false, false);
+    let split = visit_top_level(
+        s,
+        |s, i, _| matches_keyword(s, i, "or").then_some(2),
+        |part| {
+            let verdict = eval_media_condition(part, media, limits, depth + 1);
+            unknown |= verdict.is_none();
+            decided |= verdict == Some(true);
+            decided
+        },
+    );
+    if split {
+        return Some(if decided {
+            Some(true)
+        } else {
+            (!unknown).then_some(false)
+        });
     }
-    let ands = split_top_level(s, |s, i, _| matches_keyword(s, i, "and").then_some(3));
-    if ands.len() > 1 {
-        let mut any_unknown = false;
-        for part in ands {
-            match eval_media_condition(part, media, limits, depth + 1) {
-                Some(false) => return Some(Some(false)),
-                Some(true) => {}
-                None => any_unknown = true,
-            }
-        }
-        return Some((!any_unknown).then_some(true));
+    let (mut unknown, mut decided) = (false, false);
+    let split = visit_top_level(
+        s,
+        |s, i, _| matches_keyword(s, i, "and").then_some(3),
+        |part| {
+            let verdict = eval_media_condition(part, media, limits, depth + 1);
+            unknown |= verdict.is_none();
+            decided |= verdict == Some(false);
+            decided
+        },
+    );
+    if !split {
+        return None;
     }
-    None
+    Some(if decided {
+        Some(false)
+    } else {
+        (!unknown).then_some(true)
+    })
 }
 
 fn eval_media_condition<M: MediaEnv>(

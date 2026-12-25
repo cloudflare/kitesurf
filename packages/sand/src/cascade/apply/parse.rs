@@ -341,6 +341,14 @@ pub(super) fn parse_font_size(
     })
 }
 
+fn parse_plain_number(text: &str) -> Option<f32> {
+    let first = text.as_bytes().first()?;
+    if !first.is_ascii_digit() && !matches!(first, b'.' | b'+' | b'-') {
+        return None;
+    }
+    text.parse::<f32>().ok()
+}
+
 pub(super) fn parse_font_weight(v: &str, parent_weight: f32) -> Option<f32> {
     let trimmed = v.trim_ascii();
     let keyword = if trimmed.eq_ignore_ascii_case("normal") {
@@ -357,7 +365,7 @@ pub(super) fn parse_font_weight(v: &str, parent_weight: f32) -> Option<f32> {
     if let Some(weight) = keyword {
         return Some(weight);
     }
-    let weight: f32 = trimmed.parse().ok()?;
+    let weight = parse_plain_number(trimmed)?;
     if weight.is_finite() {
         return Some(weight.clamp(1.0, 1000.0));
     }
@@ -398,6 +406,19 @@ fn generic_family(name: &str) -> Option<GenericFamily> {
         .find(|g| g.as_str().eq_ignore_ascii_case(name))
 }
 
+fn trim_ascii_quotes(text: &str) -> &str {
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    let mut end = bytes.len();
+    while start < end && matches!(bytes[start], b'"' | b'\'') {
+        start += 1;
+    }
+    while end > start && matches!(bytes[end - 1], b'"' | b'\'') {
+        end -= 1;
+    }
+    text.get(start..end).unwrap_or("")
+}
+
 pub(super) fn parse_font_family(v: &str) -> (Vec<String>, GenericFamily) {
     let trimmed = v.trim_ascii();
     if let Some(generic) = generic_family(trimmed) {
@@ -406,10 +427,7 @@ pub(super) fn parse_font_family(v: &str) -> (Vec<String>, GenericFamily) {
     let mut families = Vec::new();
     let mut generic: Option<GenericFamily> = None;
     for part in trimmed.split(',') {
-        let name = part
-            .trim_ascii()
-            .trim_matches(|c| c == '"' || c == '\'')
-            .trim_ascii();
+        let name = trim_ascii_quotes(part.trim_ascii()).trim_ascii();
         if name.is_empty() {
             continue;
         }
@@ -418,6 +436,9 @@ pub(super) fn parse_font_family(v: &str) -> (Vec<String>, GenericFamily) {
                 generic = Some(family);
             }
         } else {
+            if families.capacity() == 0 {
+                families.reserve_exact(1);
+            }
             families.push(name.to_owned());
         }
     }
@@ -434,7 +455,7 @@ pub(super) fn parse_line_height(
     if trimmed.eq_ignore_ascii_case("normal") {
         return Some(LineHeightValue::Normal);
     }
-    if let Ok(num) = trimmed.parse::<f32>() {
+    if let Some(num) = parse_plain_number(trimmed) {
         if num.is_finite() && num >= 0.0 {
             return Some(LineHeightValue::Number(num));
         }
@@ -541,8 +562,10 @@ pub(super) fn parse_aspect_ratio(v: &str) -> Option<Option<f32>> {
         return Some(None);
     }
     let rest = match strip_prefix_ci(trimmed, "auto") {
-        Some(after) if after.starts_with(char::is_whitespace) => after.trim_ascii(),
-        Some(_) => return None,
+        Some(after) => match after.as_bytes().first() {
+            Some(b) if b.is_ascii_whitespace() => after.trim_ascii(),
+            _ => return None,
+        },
         None => trimmed,
     };
     if rest.is_empty() {

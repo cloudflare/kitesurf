@@ -5,6 +5,7 @@
 //! var() substitution with cycle detection and expansion budgets.
 
 use crate::limits::StyleLimits;
+use smallvec::SmallVec;
 use std::marker::PhantomData;
 
 /// Failure modes of var() substitution.
@@ -18,42 +19,84 @@ pub enum VarError {
 /// Zero-alloc ASCII byte scan for a `var(` or `env(` call window. Inputs without one
 /// pass through unchanged, so the tokenizer and Expander are skipped entirely.
 fn contains_var_call(s: &str) -> bool {
-    s.as_bytes().windows(4).any(|w| {
-        let kind = (w[0] | 0x20, w[1] | 0x20, w[2] | 0x20);
-        matches!(kind, (b'v', b'a', b'r') | (b'e', b'n', b'v')) && w[3] == b'('
-    })
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while let Some(&[a, b, c, d]) = bytes.get(i..i + 4) {
+        let kind = (a | 0x20, b | 0x20, c | 0x20);
+        if matches!(kind, (b'v', b'a', b'r') | (b'e', b'n', b'v')) && d == b'(' {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
-/// Borrow the value of a lone `var(--name)` with no fallback or nested call.
+/// Split the inside of a `var(...)` at its first top-level comma, rejecting
+/// unbalanced parentheses so trailing content is never mistaken for a close.
+fn split_simple_var(inner: &str) -> Option<(&str, Option<&str>)> {
+    let bytes = inner.as_bytes();
+    let mut depth = 0i32;
+    let mut comma = None;
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'"' || b == b'\'' {
+            i = skip_quoted(bytes, i);
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i = skip_comment(bytes, i);
+            continue;
+        }
+        if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth -= 1;
+            if depth < 0 {
+                return None;
+            }
+        } else if b == b',' && depth == 0 && comma.is_none() {
+            comma = Some(i);
+        }
+        i += 1;
+    }
+    if depth != 0 {
+        return None;
+    }
+    match comma {
+        Some(pos) => Some((inner.get(..pos)?, Some(inner.get(pos + 1..)?))),
+        None => Some((inner, None)),
+    }
+}
+
+/// Borrow the value of a lone `var(--name[, fallback])` with no nested call.
 /// Returns `None` for anything the full expander must handle.
-pub fn try_borrow_simple_var<'a, F>(input: &str, lookup: F) -> Option<&'a str>
+pub fn try_borrow_simple_var<'a, F>(input: &'a str, lookup: F) -> Option<&'a str>
 where
     F: Fn(&str) -> Option<&'a str>,
 {
     let trimmed = input.trim_ascii();
     let bytes = trimmed.as_bytes();
-    if bytes.len() < 5 || bytes[bytes.len() - 1] != b')' {
+    if bytes.len() < 5 || bytes.last() != Some(&b')') {
         return None;
     }
     if !bytes.get(..4)?.eq_ignore_ascii_case(b"var(") {
         return None;
     }
     let inner = trimmed.get(4..trimmed.len() - 1)?;
-    if inner.bytes().any(|b| matches!(b, b'(' | b')' | b',')) {
+    let (name, fallback) = split_simple_var(inner)?;
+    let name = name.trim_ascii();
+    validate_name(name).ok()?;
+    if let Some(value) = lookup(name) {
+        if contains_var_call(value) {
+            return None;
+        }
+        return Some(value);
+    }
+    let fallback = fallback?.trim_ascii();
+    if contains_var_call(fallback) {
         return None;
     }
-    let name = inner.trim_ascii();
-    if name.len() <= 2 || !name.starts_with("--") {
-        return None;
-    }
-    if name.bytes().any(|b| b.is_ascii_whitespace()) {
-        return None;
-    }
-    let val = lookup(name)?;
-    if contains_var_call(val) {
-        return None;
-    }
-    Some(val)
+    Some(fallback)
 }
 
 /// Substitute every var() call in input using lookup for custom property values.
@@ -71,7 +114,7 @@ where
     let mut expander = Expander {
         lookup,
         limits,
-        stack: Vec::new(),
+        stack: SmallVec::new(),
         cycle_entry: None,
         depth: 0,
         produced: 0,
@@ -85,7 +128,7 @@ where
 struct Expander<'l, 'a, F> {
     lookup: &'l F,
     limits: &'l StyleLimits,
-    stack: Vec<String>,
+    stack: SmallVec<[String; 4]>,
     cycle_entry: Option<usize>,
     depth: usize,
     produced: usize,
@@ -111,8 +154,7 @@ impl<'l, 'a, F: Fn(&str) -> Option<&'a str>> Expander<'l, 'a, F> {
         let bytes = input.as_bytes();
         let mut i = 0;
         let mut chunk = 0;
-        while i < bytes.len() {
-            let c = bytes[i];
+        while let Some(&c) = bytes.get(i) {
             if c == b'"' || c == b'\'' {
                 i = skip_quoted(bytes, i);
                 continue;
@@ -135,11 +177,8 @@ impl<'l, 'a, F: Fn(&str) -> Option<&'a str>> Expander<'l, 'a, F> {
                 i += 1;
                 continue;
             }
-            self.push_str(
-                out,
-                input.get(chunk..i).ok_or(VarError::Malformed)?,
-                budgeted,
-            )?;
+            let prefix = input.get(chunk..i).ok_or(VarError::Malformed)?;
+            self.push_str(out, prefix, budgeted)?;
             let close = find_close(bytes, i + 4).ok_or(VarError::Malformed)?;
             let inner = input.get(i + 4..close).ok_or(VarError::Malformed)?;
             if is_env {
@@ -150,11 +189,8 @@ impl<'l, 'a, F: Fn(&str) -> Option<&'a str>> Expander<'l, 'a, F> {
             i = close + 1;
             chunk = i;
         }
-        self.push_str(
-            out,
-            input.get(chunk..).ok_or(VarError::Malformed)?,
-            budgeted,
-        )
+        let tail = input.get(chunk..).ok_or(VarError::Malformed)?;
+        self.push_str(out, tail, budgeted)
     }
 
     fn resolve_var(&mut self, inner: &str, out: &mut String) -> Result<(), VarError> {
@@ -188,6 +224,9 @@ impl<'l, 'a, F: Fn(&str) -> Option<&'a str>> Expander<'l, 'a, F> {
                 None => Ok(()),
             };
         };
+        if !contains_var_call(value) {
+            return self.push_str(out, value, true);
+        }
         let position = self.stack.len();
         self.stack.push(name.to_owned());
         let start = out.len();
@@ -242,8 +281,11 @@ fn is_func_at(bytes: &[u8], i: usize, name: &[u8]) -> bool {
 
 #[rustfmt::skip]
 fn env_value(name: &str) -> Option<&'static str> {
-    let lower = name.to_ascii_lowercase();
-    matches!(lower.as_str(), "safe-area-inset-top" | "safe-area-inset-right" | "safe-area-inset-bottom" | "safe-area-inset-left").then_some("0px")
+    const NAMES: [&str; 4] = [
+        "safe-area-inset-top", "safe-area-inset-right",
+        "safe-area-inset-bottom", "safe-area-inset-left",
+    ];
+    NAMES.iter().any(|n| name.eq_ignore_ascii_case(n)).then_some("0px")
 }
 
 #[rustfmt::skip]
@@ -256,8 +298,7 @@ fn split_args(inner: &str) -> Result<(&str, Option<&str>), VarError> {
     let bytes = inner.as_bytes();
     let mut depth = 0i32;
     let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i];
+    while let Some(&c) = bytes.get(i) {
         if c == b'"' || c == b'\'' {
             i = skip_quoted(bytes, i);
             continue;
@@ -273,13 +314,13 @@ fn split_args(inner: &str) -> Result<(&str, Option<&str>), VarError> {
             depth -= 1;
         }
         if c == b',' && depth == 0 {
-            let name = inner.get(..i).ok_or(VarError::Malformed)?.trim();
-            let fallback = inner.get(i + 1..).ok_or(VarError::Malformed)?.trim();
+            let name = inner.get(..i).ok_or(VarError::Malformed)?.trim_ascii();
+            let fallback = inner.get(i + 1..).ok_or(VarError::Malformed)?.trim_ascii();
             return Ok((name, Some(fallback)));
         }
         i += 1;
     }
-    Ok((inner.trim(), None))
+    Ok((inner.trim_ascii(), None))
 }
 
 fn split_var_args(inner: &str) -> Result<(&str, Option<&str>), VarError> {
@@ -303,8 +344,7 @@ fn validate_name(name: &str) -> Result<(), VarError> {
 fn find_close(bytes: &[u8], start: usize) -> Option<usize> {
     let mut depth = 1u32;
     let mut i = start;
-    while i < bytes.len() {
-        let c = bytes[i];
+    while let Some(&c) = bytes.get(i) {
         if c == b'"' || c == b'\'' {
             i = skip_quoted(bytes, i);
             continue;
@@ -328,14 +368,16 @@ fn find_close(bytes: &[u8], start: usize) -> Option<usize> {
 }
 
 fn skip_quoted(bytes: &[u8], start: usize) -> usize {
-    let quote = bytes[start];
+    let Some(&quote) = bytes.get(start) else {
+        return bytes.len();
+    };
     let mut i = start + 1;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
+    while let Some(&c) = bytes.get(i) {
+        if c == b'\\' {
             i += 2;
             continue;
         }
-        if bytes[i] == quote {
+        if c == quote {
             return i + 1;
         }
         i += 1;
@@ -345,8 +387,8 @@ fn skip_quoted(bytes: &[u8], start: usize) -> usize {
 
 fn skip_comment(bytes: &[u8], start: usize) -> usize {
     let mut i = start + 2;
-    while i + 1 < bytes.len() {
-        if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+    while let Some(&c) = bytes.get(i) {
+        if c == b'*' && bytes.get(i + 1) == Some(&b'/') {
             return i + 2;
         }
         i += 1;
@@ -452,7 +494,23 @@ mod tests {
         assert!(borrowed.is_some_and(|value| std::ptr::eq(value, expected)));
         assert_eq!(try_borrow_simple_var("  VAR( --x ) ", lookup), Some("10px"));
         assert_eq!(try_borrow_simple_var("var(--missing)", lookup), None);
-        assert_eq!(try_borrow_simple_var("var(--x, red)", lookup), None);
+        assert_eq!(try_borrow_simple_var("var(--x, red)", lookup), Some("10px"));
+        assert_eq!(
+            try_borrow_simple_var("var(--missing, 2px)", lookup),
+            Some("2px")
+        );
+        assert_eq!(
+            try_borrow_simple_var("var(--missing, rgb(1 2 3))", lookup),
+            Some("rgb(1 2 3)")
+        );
+        assert_eq!(
+            try_borrow_simple_var("var(--missing, var(--x))", lookup),
+            None
+        );
+        assert_eq!(
+            try_borrow_simple_var("var(--missing, env(a))", lookup),
+            None
+        );
         assert_eq!(try_borrow_simple_var("var(--nested)", lookup), None);
         assert_eq!(try_borrow_simple_var("var(--env)", lookup), None);
         assert_eq!(try_borrow_simple_var("var()", lookup), None);

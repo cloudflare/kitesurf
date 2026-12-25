@@ -5,6 +5,7 @@
 //! CSS length units, length/percentage parsing, and calc()/min()/max()/clamp().
 
 use crate::limits::StyleLimits;
+use smallvec::SmallVec;
 use LengthUnit::*;
 
 pub(crate) fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
@@ -157,7 +158,7 @@ fn eval_quantity(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option
         .min(limits.max_calc_nodes)
         .min(128);
     let mut parser = Parser {
-        toks: &toks,
+        toks: toks.as_slice(),
         pos: 0,
         nodes: 0,
         max_nodes: limits.max_calc_nodes,
@@ -326,9 +327,9 @@ fn split_number_unit(s: &str) -> Option<(f64, &str)> {
 }
 
 #[rustfmt::skip]
-fn lex(input: &str, limits: &StyleLimits) -> Option<Vec<Tok>> {
+fn lex(input: &str, limits: &StyleLimits) -> Option<SmallVec<[Tok; 8]>> {
     let bytes = input.as_bytes();
-    let mut toks = Vec::new();
+    let mut toks: SmallVec<[Tok; 8]> = SmallVec::new();
     let mut i = 0;
     while i < bytes.len() {
         let c = bytes[i];
@@ -677,8 +678,8 @@ impl Parser<'_> {
         }
     }
 
-    fn parse_args(&mut self, depth: usize) -> Option<Vec<Quantity>> {
-        let mut args = Vec::new();
+    fn parse_args(&mut self, depth: usize) -> Option<SmallVec<[Quantity; 4]>> {
+        let mut args: SmallVec<[Quantity; 4]> = SmallVec::new();
         loop {
             args.push(self.parse_bp(0, depth + 1)?);
             if matches!(self.peek(), Some(Tok::Sym(b','))) {
