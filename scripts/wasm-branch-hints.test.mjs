@@ -303,8 +303,8 @@ test("non-cold dispatch calls are not deferred", () => {
 const STRICT_CALLEES = [
   ["loopRun", "wind[deadbeef]::vm::loop_ops::run"],
   ["execExt", "wind[deadbeef]::vm::cold_ops::helpers::exec_ext"],
-  ["stepArrayIter", "wind[deadbeef]::vm::iter::builtin::step_array_iter"],
-  ["stepObjectIter", "wind[deadbeef]::vm::iter::resume::step_object_iter"],
+  ["stepArrayIter", "wind[deadbeef]::vm::iter::builtin::fast::step_array_iter"],
+  ["stepObjectIter", "wind[deadbeef]::vm::iter::resume::object::step_object_iter"],
   ["getElemByName", "wind[deadbeef]::vm::ic_cold::elements::get_elem_by_name"],
   ["setElemByName", "wind[deadbeef]::vm::ic_cold::elements::set_elem_by_name"],
   ["getElemSlow", "wind[deadbeef]::vm::packed::get_elem_slow"],
