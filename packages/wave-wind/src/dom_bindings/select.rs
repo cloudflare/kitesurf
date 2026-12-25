@@ -43,13 +43,18 @@ pub(super) fn select_selected_index_for(vm: &mut Vm, select: NodeId, options: &[
         }
     }
     let state_index = with_state(|s| match s.page.doc.form_control_state(select) {
-        Some(FormControlState::Select { selected_index, .. }) => *selected_index,
+        Some(FormControlState::Select { selected_index, .. }) => Some(*selected_index),
         _ => None,
     });
-    if let Some(idx) = state_index
-        && idx < options.len()
-    {
-        return idx as i32;
+    if let Some(selected_index) = state_index {
+        if selected_index.is_none() {
+            return -1;
+        }
+        if let Some(idx) = selected_index
+            && idx < options.len()
+        {
+            return idx as i32;
+        }
     }
     let multiple = attr_exists(vm, select, "multiple");
     if !multiple && !options.is_empty() {
@@ -85,24 +90,16 @@ pub(super) fn select_apply_selected_index(
             }
         });
     }
-    let updated = with_state_mut(|s| {
+    with_state_mut(|s| {
         if let Some(FormControlState::Select {
             selected_index,
             label: live_label,
-        }) = s.page.doc.form_control_state_mut(select)
+        }) = s.page.doc.ensure_form_control_state(select)
         {
             *selected_index = target;
-            *live_label = label.clone();
-            true
-        } else {
-            false
+            *live_label = label;
         }
     });
-    if !updated {
-        with_state_mut(|s| {
-            s.page.doc.set_select_label(select, Some(&label));
-        });
-    }
 }
 
 pub(super) fn select_value_get(

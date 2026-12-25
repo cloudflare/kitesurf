@@ -676,6 +676,7 @@ fn cdp_drain_host_events(engine: &mut crate::WaveWindEngine, _params: &Json) -> 
     let traversals = std::mem::take(&mut s.pending_history_traversals);
     let errors = std::mem::take(&mut s.errors);
     let worker_events = std::mem::take(&mut s.worker_events);
+    let document_reopened = std::mem::take(&mut s.document_reopened);
     let current_url = s.url.to_string();
     let mut pending_json = Vec::new();
     for pending in &mut s.pending_fetches {
@@ -767,6 +768,7 @@ fn cdp_drain_host_events(engine: &mut crate::WaveWindEngine, _params: &Json) -> 
         ("sameDocumentNavigations", Json::Array(nav_json)),
         ("historyTraversals", Json::Array(traversal_json)),
         ("exceptions", Json::Array(exception_json)),
+        ("documentReopened", Json::Bool(document_reopened)),
     ]))
 }
 

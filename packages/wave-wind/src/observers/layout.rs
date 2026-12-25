@@ -4,6 +4,7 @@
 
 //! ResizeObserver, IntersectionObserver, no-op observer methods, geometry and layout flushing.
 
+use markup5ever::LocalName;
 use wave_dom::NodeId;
 use wave_layout::geometry::PhysicalRect;
 use wind::error::JsError;
@@ -17,7 +18,7 @@ use crate::state::{
     with_state_mut,
 };
 use crate::strings::intern_js_str;
-use crate::traits::{WaveGeometry, WavePage};
+use crate::traits::{WaveElement, WaveGeometry, WaveNode, WavePage};
 
 // ---------------------------------------------------------------------------
 // ResizeObserver methods
@@ -337,6 +338,133 @@ fn zero_rect() -> PhysicalRect {
     }
 }
 
+fn node_local_name(page: &WavePage, node: NodeId) -> String {
+    page.local_name(node)
+        .map(|name| {
+            let text: &str = name.as_ref();
+            text.to_owned()
+        })
+        .unwrap_or_default()
+}
+
+fn attr_f64(page: &WavePage, node: NodeId, name: &str) -> Option<f64> {
+    page.get_attribute(node, &LocalName::from(name))
+        .and_then(|(_, value)| value.trim().parse::<f64>().ok())
+}
+
+fn svg_root_ancestor(page: &WavePage, node: NodeId) -> Option<NodeId> {
+    let mut current = Some(node);
+    while let Some(candidate) = current {
+        let is_svg_root = page.node_type(candidate) == 1
+            && page.namespace(candidate).is_some_and(|ns| ns.is_svg())
+            && node_local_name(page, candidate) == "svg";
+        if is_svg_root {
+            return Some(candidate);
+        }
+        current = page.parent_node(candidate);
+    }
+    None
+}
+
+fn svg_view_box(page: &WavePage, svg: NodeId) -> Option<(f64, f64, f64, f64)> {
+    let raw = page
+        .get_attribute(svg, &LocalName::from("viewBox"))
+        .map(|(_, value)| value.to_owned())?;
+    let nums: Vec<f64> = raw
+        .split(|ch: char| ch == ',' || ch.is_whitespace())
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| part.parse::<f64>().ok())
+        .collect();
+    if nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0 {
+        Some((nums[0], nums[1], nums[2], nums[3]))
+    } else {
+        None
+    }
+}
+
+fn svg_shape_rect(page: &WavePage, node: NodeId) -> Option<PhysicalRect> {
+    let tag = node_local_name(page, node);
+    let num = |name: &str| attr_f64(page, node, name).unwrap_or(0.0);
+    let rect = match tag.as_str() {
+        "rect" | "image" | "use" => PhysicalRect {
+            x: num("x") as f32,
+            y: num("y") as f32,
+            width: num("width") as f32,
+            height: num("height") as f32,
+        },
+        "circle" => {
+            let r = num("r");
+            PhysicalRect {
+                x: (num("cx") - r) as f32,
+                y: (num("cy") - r) as f32,
+                width: (r * 2.0) as f32,
+                height: (r * 2.0) as f32,
+            }
+        }
+        "ellipse" => {
+            let rx = num("rx");
+            let ry = num("ry");
+            PhysicalRect {
+                x: (num("cx") - rx) as f32,
+                y: (num("cy") - ry) as f32,
+                width: (rx * 2.0) as f32,
+                height: (ry * 2.0) as f32,
+            }
+        }
+        "line" => {
+            let (x1, y1) = (num("x1"), num("y1"));
+            let (x2, y2) = (num("x2"), num("y2"));
+            PhysicalRect {
+                x: x1.min(x2) as f32,
+                y: y1.min(y2) as f32,
+                width: (x1 - x2).abs() as f32,
+                height: (y1 - y2).abs() as f32,
+            }
+        }
+        _ => return None,
+    };
+    (rect.width > 0.0 || rect.height > 0.0).then_some(rect)
+}
+
+fn svg_child_rect(page: &mut WavePage, node: NodeId) -> Option<PhysicalRect> {
+    let svg = svg_root_ancestor(page, node)?;
+    if svg == node {
+        return None;
+    }
+    let root = page.bounding_client_rect(svg);
+    if root.width <= 0.0 && root.height <= 0.0 {
+        return None;
+    }
+    let Some(local) = svg_shape_rect(page, node) else {
+        return Some(root);
+    };
+    let (vx, vy, vw, vh) = svg_view_box(page, svg).unwrap_or((
+        0.0,
+        0.0,
+        f64::from(root.width).max(1.0),
+        f64::from(root.height).max(1.0),
+    ));
+    let sx = f64::from(root.width) / vw;
+    let sy = f64::from(root.height) / vh;
+    Some(PhysicalRect {
+        x: root.x + ((f64::from(local.x) - vx) * sx) as f32,
+        y: root.y + ((f64::from(local.y) - vy) * sy) as f32,
+        width: (f64::from(local.width) * sx) as f32,
+        height: (f64::from(local.height) * sy) as f32,
+    })
+}
+
+fn node_client_rect(page: &mut WavePage, node: NodeId) -> Option<PhysicalRect> {
+    page.ensure_layout();
+    let rect = page.layout.bounding_client_rect(node);
+    if let Some(rect) = rect
+        && (rect.width > 0.0 || rect.height > 0.0)
+    {
+        return Some(rect);
+    }
+    svg_child_rect(page, node).or(rect)
+}
+
 fn compute_root_bounds(
     page: &mut WavePage,
     root: Option<NodeId>,
@@ -347,7 +475,7 @@ fn compute_root_bounds(
         (viewport.width, viewport.height)
     };
     let root_rect = match root {
-        Some(root_node) => page.bounding_client_rect(root_node),
+        Some(root_node) => node_client_rect(page, root_node).unwrap_or_else(zero_rect),
         None => PhysicalRect {
             x: 0.0,
             y: 0.0,
@@ -370,8 +498,7 @@ fn intersection_geometry_from_bounds(
     node: NodeId,
     root_bounds: PhysicalRect,
 ) -> (PhysicalRect, PhysicalRect, bool, f64) {
-    page.ensure_layout();
-    let Some(target_rect) = page.layout.bounding_client_rect(node) else {
+    let Some(target_rect) = node_client_rect(page, node) else {
         return (zero_rect(), zero_rect(), false, 0.0);
     };
     let Some(intersection) = intersect_rects(target_rect, root_bounds) else {
@@ -467,7 +594,7 @@ fn flush_resize_observers(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
             }
             let mut changed = Vec::new();
             for (node, last) in entry.targets.iter_mut() {
-                let rect = page.bounding_client_rect(*node);
+                let rect = node_client_rect(&mut *page, *node).unwrap_or_else(zero_rect);
                 if last.0 != rect.width || last.1 != rect.height {
                     *last = (rect.width, rect.height);
                     changed.push((*node, rect));

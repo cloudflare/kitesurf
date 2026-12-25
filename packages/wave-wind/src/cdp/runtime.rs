@@ -6,11 +6,12 @@
 
 use std::rc::Rc;
 
-use wind::heap::{ObjHeader, ObjectKind, PromiseState, SlabClass};
-use wind::value::Value;
+use wind::heap::{FLAG_ERROR, ObjHeader, ObjectKind, PromiseState, SlabClass};
+use wind::host::HostHooks;
+use wind::value::{ObjectId, Value};
 use wind::vm::{
-    Vm, delete_property, get_own_property_desc, get_property, is_callable, own_enumerable_keys,
-    own_property_keys, set_property,
+    Vm, delete_property, get_element, get_own_property_desc, get_property, is_callable,
+    own_enumerable_keys, own_property_keys, set_property,
 };
 use wind::{ErrorKind, JsError, PropDesc};
 
@@ -19,7 +20,7 @@ use crate::strings::{intern_js_str, with_js_str};
 use crate::traits::{WaveElement, WaveNode};
 
 use super::dispatch::{opt_bool, opt_str, require_str};
-use super::json::{CdpError, CdpResult, Json, json_obj, parse_json};
+use super::json::{CdpError, CdpResult, Json, json_obj};
 
 const STORE_GLOBAL: &str = "__ks_cdp_objs";
 const STORE_NEXT: &str = "__next";
@@ -310,88 +311,210 @@ fn object_remote(vm: &mut Vm, host: &mut WaveWindHost, val: Value, return_by_val
         if callable {
             return json_obj(fields);
         }
-        match json_stringify(vm, host, val) {
-            Ok(Some(text)) => match parse_json(&text) {
-                Ok(parsed) => {
-                    fields.push(("value", parsed));
-                    return json_obj(fields);
-                }
-                Err(_) => return json_obj(fields),
-            },
-            Ok(None) => return json_obj(vec![("type", Json::String("undefined".to_owned()))]),
-            Err(_) => return json_obj(fields),
+        let mut seen = Vec::new();
+        if let Ok(parsed) = serialize_json_value(vm, &mut *host, val, &mut seen, 0) {
+            fields.push(("value", parsed));
         }
+        return json_obj(fields);
     }
     let object_id = store_remote_object(vm, &mut *host, val);
     fields.push(("objectId", Json::String(object_id)));
     json_obj(fields)
 }
 
-const SAFE_REPLACER_FACTORY: &str = r#"(function () {
-  return function () {
-    var seen = new WeakSet();
-    return function (_key, val) {
-      if (typeof val === "bigint") return { __bigint: val.toString() };
-      if (typeof val === "function") return { __fn: val.name || "anonymous" };
-      if (typeof val === "symbol") {
-        return { __sym: val.description === undefined ? "" : val.description };
-      }
-      if (val instanceof Error) {
-        return { __err: { name: val.name, message: val.message, stack: val.stack } };
-      }
-      if (val !== null && typeof val === "object") {
-        if (seen.has(val)) return { __circular: true };
-        seen.add(val);
-      }
-      return val;
-    };
-  };
-})()"#;
+const MAX_SERIALIZE_DEPTH: usize = 512;
 
-fn safe_replacer_factory(vm: &mut Vm, host: &mut WaveWindHost) -> Result<Value, String> {
-    let store = ensure_store(vm);
-    vm.root_temp(store);
-    let atom = vm.intern("__ks_safe_replacer");
-    if let Ok(existing) = get_property(vm, &mut *host, store, atom)
-        && is_callable(&*vm, existing)
-    {
-        return Ok(existing);
-    }
-    let factory = vm
-        .eval_source(SAFE_REPLACER_FACTORY, &mut *host)
-        .map_err(|err| format!("{err}"))?;
-    vm.root_temp(factory);
-    let _ = set_property(vm, &mut *host, store, atom, factory, false);
-    Ok(factory)
-}
-
-fn json_stringify(
+fn serialize_json_value(
     vm: &mut Vm,
     host: &mut WaveWindHost,
     val: Value,
-) -> Result<Option<String>, String> {
-    let json = global_value(vm, "JSON");
-    if !json.is_object() {
-        return Err("JSON is unavailable".to_owned());
+    seen: &mut Vec<ObjectId>,
+    depth: usize,
+) -> Result<Json, ()> {
+    if depth > MAX_SERIALIZE_DEPTH {
+        return Err(());
     }
-    let atom = vm.intern("stringify");
-    let stringify = get_property(vm, &mut *host, json, atom).map_err(|err| format!("{err}"))?;
-    if !is_callable(&*vm, stringify) {
-        return Err("JSON.stringify is unavailable".to_owned());
+    if val.is_undefined() || val.is_null() {
+        return Ok(Json::Null);
     }
-    let factory = safe_replacer_factory(vm, &mut *host)?;
-    vm.root_temp(factory);
-    let replacer = vm
-        .call_value(factory, Value::UNDEFINED, &[], &mut *host)
-        .map_err(|err| format!("{err}"))?;
-    vm.root_temp(replacer);
-    let result = vm
-        .call_value(stringify, json, &[val, replacer], &mut *host)
-        .map_err(|err| format!("{err}"))?;
-    if result.is_string() {
-        return Ok(Some(with_js_str(vm, result, |text| text.to_owned())));
+    if let Some(value) = val.as_bool() {
+        return Ok(Json::Bool(value));
     }
-    Ok(None)
+    if let Some(value) = val.as_f64() {
+        return Ok(if value.is_finite() {
+            Json::Number(value)
+        } else {
+            Json::Null
+        });
+    }
+    if val.is_string() {
+        return Ok(Json::String(with_js_str(vm, val, |text| text.to_owned())));
+    }
+    if val.is_bigint() {
+        let text = js_to_string(vm, host, val);
+        return Ok(json_obj(vec![("__bigint", Json::String(text))]));
+    }
+    if val.is_symbol() {
+        let text = symbol_description(vm, val);
+        return Ok(json_obj(vec![("__sym", Json::String(text))]));
+    }
+    if is_callable(&*vm, val) {
+        let name = function_name(vm, host, val);
+        return Ok(json_obj(vec![("__fn", Json::String(name))]));
+    }
+    let Some(id) = val.as_object() else {
+        return Ok(Json::Null);
+    };
+    if seen.contains(&id) {
+        return Ok(json_obj(vec![("__circular", Json::Bool(true))]));
+    }
+    seen.push(id);
+    let result = serialize_object(vm, host, val, id, seen, depth);
+    seen.pop();
+    result
+}
+
+fn serialize_object(
+    vm: &mut Vm,
+    host: &mut WaveWindHost,
+    val: Value,
+    id: ObjectId,
+    seen: &mut Vec<ObjectId>,
+    depth: usize,
+) -> Result<Json, ()> {
+    if is_error_value(vm, id) {
+        return Ok(error_marker(vm, host, val));
+    }
+    if vm.heap.kind_of(id) == ObjectKind::Array {
+        return serialize_array(vm, host, val, seen, depth);
+    }
+    if let Some(converted) = call_to_json(vm, host, val) {
+        vm.root_temp(converted);
+        return serialize_json_value(vm, host, converted, seen, depth + 1);
+    }
+    let keys = own_enumerable_keys(vm, host, val).map_err(|_| ())?;
+    let names: Vec<String> = keys
+        .iter()
+        .filter(|key| key.is_string())
+        .map(|&key| with_js_str(vm, key, |text| text.to_owned()))
+        .collect();
+    let mut entries = Vec::with_capacity(names.len());
+    for name in names {
+        let atom = vm.intern(&name);
+        let Ok(item) = get_property(vm, host, val, atom) else {
+            continue;
+        };
+        if item.is_undefined() {
+            continue;
+        }
+        vm.root_temp(item);
+        let json = serialize_json_value(vm, host, item, seen, depth + 1)?;
+        entries.push((name, json));
+    }
+    Ok(Json::Object(entries))
+}
+
+fn serialize_array(
+    vm: &mut Vm,
+    host: &mut WaveWindHost,
+    val: Value,
+    seen: &mut Vec<ObjectId>,
+    depth: usize,
+) -> Result<Json, ()> {
+    let len = get_property(vm, host, val, wind::Atom::LENGTH)
+        .ok()
+        .and_then(|value| value.as_f64())
+        .map(|value| value.trunc() as i64)
+        .unwrap_or(0)
+        .clamp(0, 1_000_000) as usize;
+    let mut items = Vec::with_capacity(len.min(1024));
+    for index in 0..len {
+        let item =
+            get_element(vm, host, val, Value::from_i32(index as i32)).unwrap_or(Value::UNDEFINED);
+        vm.root_temp(item);
+        items.push(serialize_json_value(vm, host, item, seen, depth + 1)?);
+    }
+    Ok(Json::Array(items))
+}
+
+fn call_to_json(vm: &mut Vm, host: &mut WaveWindHost, val: Value) -> Option<Value> {
+    let atom = vm.intern("toJSON");
+    let func = get_property(vm, host, val, atom).ok()?;
+    if !is_callable(&*vm, func) {
+        return None;
+    }
+    vm.root_temp(func);
+    vm.call_value(func, val, &[], host).ok()
+}
+
+fn function_name(vm: &mut Vm, host: &mut WaveWindHost, val: Value) -> String {
+    let atom = vm.intern("name");
+    let Ok(name) = get_property(vm, host, val, atom) else {
+        return "anonymous".to_owned();
+    };
+    if !name.is_string() {
+        return "anonymous".to_owned();
+    }
+    vm.root_temp(name);
+    let text = with_js_str(vm, name, |value| value.to_owned());
+    if text.is_empty() {
+        "anonymous".to_owned()
+    } else {
+        text
+    }
+}
+
+fn symbol_description(vm: &Vm, val: Value) -> String {
+    let Some(id) = val.as_symbol() else {
+        return String::new();
+    };
+    vm.heap
+        .symbol(id)
+        .and_then(|data| data.description)
+        .map(|id| vm.heap.strings.to_rust_string_lossy(id))
+        .unwrap_or_default()
+}
+
+fn is_error_value(vm: &Vm, id: ObjectId) -> bool {
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Ordinary {
+        return false;
+    }
+    if header.flags & FLAG_ERROR != 0 {
+        return true;
+    }
+    let Some(target) = vm.intrinsics.error_proto else {
+        return false;
+    };
+    let mut cursor = header.proto;
+    while let Some(current) = cursor {
+        if current == target {
+            return true;
+        }
+        let header = vm.heap.header(current);
+        if header.kind == ObjectKind::Proxy {
+            break;
+        }
+        cursor = header.proto;
+    }
+    false
+}
+
+fn error_marker(vm: &mut Vm, host: &mut WaveWindHost, val: Value) -> Json {
+    let mut entries = Vec::new();
+    for name in ["name", "message", "stack"] {
+        let atom = vm.intern(name);
+        let Ok(prop) = get_property(vm, host, val, atom) else {
+            continue;
+        };
+        if prop.is_undefined() {
+            continue;
+        }
+        vm.root_temp(prop);
+        let text = js_to_string(vm, host, prop);
+        entries.push((name.to_owned(), Json::String(text)));
+    }
+    json_obj(vec![("__err", Json::Object(entries))])
 }
 
 fn js_to_string(vm: &mut Vm, host: &mut WaveWindHost, val: Value) -> String {
@@ -662,6 +785,25 @@ fn unserializable_value(
     Ok(value)
 }
 
+const SAVED_GLOBALS: [&str; 7] = [
+    "Document",
+    "Node",
+    "MutationObserver",
+    "IntersectionObserver",
+    "ResizeObserver",
+    "PerformanceObserver",
+    "ReportingObserver",
+];
+
+fn window_ctor(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Err(JsError::new(ErrorKind::TypeError, "Illegal constructor"))
+}
+
 fn ensure_node_global(vm: &mut Vm, host: &mut WaveWindHost) {
     vm.with_rooted(std::iter::empty::<Value>(), |vm| {
         ensure_node_global_rooted(vm, host)
@@ -672,31 +814,71 @@ fn ensure_node_global_rooted(vm: &mut Vm, host: &mut WaveWindHost) {
     let Some(global) = vm.global_object else {
         return;
     };
-    let node_atom = vm.intern("Node");
-    let current = get_property(vm, &mut *host, Value::from_object(global), node_atom)
-        .unwrap_or(Value::UNDEFINED);
-    vm.root_temp(current);
     let store = ensure_store(vm);
     vm.root_temp(store);
-    let saved_atom = vm.intern("__ks_node_ctor");
-    let saved = get_property(vm, &mut *host, store, saved_atom).unwrap_or(Value::UNDEFINED);
+    ensure_window_global(vm, host, global, store);
+    for name in SAVED_GLOBALS {
+        ensure_saved_global(vm, host, global, store, name);
+    }
+}
+
+fn ensure_window_global(vm: &mut Vm, host: &mut WaveWindHost, global: ObjectId, store: Value) {
+    let atom = vm.intern("Window");
+    let global_val = Value::from_object(global);
+    let current = get_property(vm, host, global_val, atom).unwrap_or(Value::UNDEFINED);
+    vm.root_temp(current);
+    let saved_atom = vm.intern("__ks_saved_Window");
+    let saved = get_property(vm, host, store, saved_atom).unwrap_or(Value::UNDEFINED);
     vm.root_temp(saved);
     if current.is_undefined() && saved.is_undefined() {
+        let ctor = install_window_ctor(vm, host, global);
+        vm.root_temp(ctor);
+        let _ = set_property(vm, host, store, saved_atom, ctor, false);
         return;
     }
     if current.is_undefined() {
-        let _ = set_property(
-            vm,
-            &mut *host,
-            Value::from_object(global),
-            node_atom,
-            saved,
-            false,
-        );
+        let _ = set_property(vm, host, global_val, atom, saved, false);
         return;
     }
     if saved.is_undefined() {
-        let _ = set_property(vm, &mut *host, store, saved_atom, current, false);
+        let _ = set_property(vm, host, store, saved_atom, current, false);
+    }
+}
+
+fn install_window_ctor(vm: &mut Vm, host: &mut WaveWindHost, global: ObjectId) -> Value {
+    let parent = vm.heap.header(global).proto;
+    let mut header = ObjHeader::new(ObjectKind::Ordinary);
+    header.proto = parent.or(vm.intrinsics.object_proto);
+    let proto_id = vm.heap.alloc_object(SlabClass::Class0, header);
+    vm.root_temp(Value::from_object(proto_id));
+    let ctor_id = crate::state::install_ctor(vm, host, "Window", proto_id, window_ctor);
+    let mut global_header = vm.heap.header(global);
+    global_header.proto = Some(proto_id);
+    vm.heap.set_header(global, &global_header);
+    vm.heap.shapes.bump_proto_for_object(global);
+    Value::from_object(ctor_id)
+}
+
+fn ensure_saved_global(
+    vm: &mut Vm,
+    host: &mut WaveWindHost,
+    global: ObjectId,
+    store: Value,
+    name: &str,
+) {
+    let atom = vm.intern(name);
+    let global_val = Value::from_object(global);
+    let current = get_property(vm, host, global_val, atom).unwrap_or(Value::UNDEFINED);
+    vm.root_temp(current);
+    let saved_atom = vm.intern(&format!("__ks_saved_{name}"));
+    let saved = get_property(vm, host, store, saved_atom).unwrap_or(Value::UNDEFINED);
+    vm.root_temp(saved);
+    if current.is_undefined() && !saved.is_undefined() {
+        let _ = set_property(vm, host, global_val, atom, saved, false);
+        return;
+    }
+    if !current.is_undefined() && saved.is_undefined() {
+        let _ = set_property(vm, host, store, saved_atom, current, false);
     }
 }
 

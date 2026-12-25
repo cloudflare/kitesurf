@@ -449,6 +449,7 @@ pub(super) fn doc_open(
         s.page.paint = wave_paint::DisplayListBuilder::new();
         s.ready_state = "loading";
         s.pending_scripts.clear();
+        s.document_reopened = true;
     });
     bump_dom_epoch();
     let doc_val = current_doc_value(vm);
@@ -646,7 +647,10 @@ pub(super) fn doc_close(
     }
     sync_named_properties(vm, host);
     execute_inline_scripts(vm, host);
-    with_state_mut(|s| s.ready_state = "complete");
+    with_state_mut(|s| {
+        s.ready_state = "complete";
+        s.document_reopened = true;
+    });
     Ok(Value::UNDEFINED)
 }
 pub(super) fn doc_create_range(

@@ -837,6 +837,8 @@ pub struct WaveWindState {
     pub pending_scripts: Vec<NodeId>,
     /// `<link rel="stylesheet">` elements dynamically inserted that need a `load` event.
     pub pending_links: Vec<NodeId>,
+    /// Set when `document.open`/`document.close` replaces the document, so the host replays load.
+    pub document_reopened: bool,
 }
 
 impl WaveWindState {
@@ -896,6 +898,7 @@ impl WaveWindState {
             selection_obj: None,
             pending_scripts: Vec::new(),
             pending_links: Vec::new(),
+            document_reopened: false,
         }
     }
 

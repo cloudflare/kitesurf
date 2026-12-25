@@ -6,7 +6,7 @@
 
 use wind::error::{ErrorKind, JsError};
 use wind::host::HostHooks;
-use wind::value::Value;
+use wind::value::{ObjectId, Value};
 use wind::vm::{Vm, get_element, get_property, set_element, set_property};
 
 use crate::state::{
@@ -16,10 +16,10 @@ use crate::state::{
 use crate::strings::with_js_str;
 
 use super::helpers::{
-    arg, arg_string, array_len, define_hidden, define_prop, define_str_prop, get_hidden,
-    get_prop_named, get_prop_str, global_object_id, illegal_constructor, json_stringify,
-    new_object_with_proto, opt_string, promise_resolve, set_hidden, str_value, this_obj, to_bool,
-    value_to_number, value_to_string,
+    arg, arg_string, array_len, define_hidden, define_prop, get_hidden, get_prop_named,
+    get_prop_str, global_object_id, illegal_constructor, json_stringify, new_object_with_proto,
+    opt_string, promise_resolve, set_hidden, str_value, this_obj, to_bool, value_to_number,
+    value_to_string,
 };
 
 // ---------------------------------------------------------------------------
@@ -51,6 +51,16 @@ pub(super) fn perf_entries_array(
     Ok(array)
 }
 
+fn define_visible(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: ObjectId,
+    name: &str,
+    value: Value,
+) {
+    install_data(vm, host, target, name, value, true, true, true);
+}
+
 pub(super) fn make_perf_entry(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -60,10 +70,12 @@ pub(super) fn make_perf_entry(
     duration: f64,
 ) -> Value {
     let obj = new_object_with_proto(vm, None);
-    define_str_prop(vm, host, obj, "name", name);
-    define_str_prop(vm, host, obj, "entryType", entry_type);
-    define_prop(vm, host, obj, "startTime", Value::from_number(start_time));
-    define_prop(vm, host, obj, "duration", Value::from_number(duration));
+    let name_val = str_value(vm, name);
+    let type_val = str_value(vm, entry_type);
+    define_visible(vm, host, obj, "name", name_val);
+    define_visible(vm, host, obj, "entryType", type_val);
+    define_visible(vm, host, obj, "startTime", Value::from_number(start_time));
+    define_visible(vm, host, obj, "duration", Value::from_number(duration));
     Value::from_object(obj)
 }
 
@@ -246,13 +258,55 @@ pub(super) fn performance_noop(
     Ok(Value::UNDEFINED)
 }
 
+const PERFORMANCE_TIMING_FIELDS: [&str; 21] = [
+    "navigationStart",
+    "unloadEventStart",
+    "unloadEventEnd",
+    "redirectStart",
+    "redirectEnd",
+    "fetchStart",
+    "domainLookupStart",
+    "domainLookupEnd",
+    "connectStart",
+    "connectEnd",
+    "secureConnectionStart",
+    "requestStart",
+    "responseStart",
+    "responseEnd",
+    "domLoading",
+    "domInteractive",
+    "domContentLoadedEventStart",
+    "domContentLoadedEventEnd",
+    "domComplete",
+    "loadEventStart",
+    "loadEventEnd",
+];
+
+fn make_timing_json(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Value {
+    let timing = new_object_with_proto(vm, None);
+    for name in PERFORMANCE_TIMING_FIELDS {
+        define_visible(vm, host, timing, name, Value::from_i32(0));
+    }
+    Value::from_object(timing)
+}
+
 pub(super) fn performance_to_json(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    perf_entries_array(vm, host, this)
+    let obj = this_obj(this)?;
+    let time_origin = get_prop_named(vm, host, Value::from_object(obj), "timeOrigin")?;
+    let navigation = new_object_with_proto(vm, None);
+    define_visible(vm, host, navigation, "type", Value::from_i32(0));
+    define_visible(vm, host, navigation, "redirectCount", Value::from_i32(0));
+    let timing = make_timing_json(vm, host);
+    let out = new_object_with_proto(vm, None);
+    define_visible(vm, host, out, "timeOrigin", time_origin);
+    define_visible(vm, host, out, "timing", timing);
+    define_visible(vm, host, out, "navigation", Value::from_object(navigation));
+    Ok(Value::from_object(out))
 }
 
 pub(super) fn install_performance(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
@@ -292,28 +346,7 @@ pub(super) fn install_performance(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let entries = make_js_array(vm, host, &[], None);
     define_hidden(vm, host, perf, "__ks_entries", entries);
     let timing = new_object_with_proto(vm, None);
-    for name in [
-        "navigationStart",
-        "unloadEventStart",
-        "unloadEventEnd",
-        "redirectStart",
-        "redirectEnd",
-        "fetchStart",
-        "domainLookupStart",
-        "domainLookupEnd",
-        "connectStart",
-        "connectEnd",
-        "requestStart",
-        "responseStart",
-        "responseEnd",
-        "domLoading",
-        "domInteractive",
-        "domContentLoadedEventStart",
-        "domContentLoadedEventEnd",
-        "domComplete",
-        "loadEventStart",
-        "loadEventEnd",
-    ] {
+    for name in PERFORMANCE_TIMING_FIELDS {
         define_prop(vm, host, timing, name, Value::from_i32(0));
     }
     define_prop(vm, host, perf, "timing", Value::from_object(timing));

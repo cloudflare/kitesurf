@@ -10,6 +10,9 @@ import wasmModule from "./wave_wind.wasm";
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 const RELOAD_HOOK_BINDING = "__kitesurf_internal_reload__";
+const CONTEXT_DESTROYED_MESSAGE = "Execution context was destroyed.";
+const NAVIGATION_DESTROYED_MESSAGE =
+  "Execution context was destroyed, most likely because of a navigation.";
 
 function dupStub(raw) {
   return raw && typeof raw.dup === "function" ? raw.dup() : raw;
@@ -30,6 +33,30 @@ function emptyKeyReply() {
 
 function errorMessage(err) {
   return err instanceof Error ? err.message : String(err);
+}
+
+function parseWaveWindException(raw) {
+  const text = String(raw ?? "");
+  let message = text;
+  const messageMatch = /(?:^|[{\s,])message:\s*("(?:[^"\\]|\\.)*")/.exec(text);
+  if (messageMatch) {
+    try {
+      message = JSON.parse(messageMatch[1]);
+    } catch {
+      message = messageMatch[1].slice(1, -1);
+    }
+  }
+  let stack = "";
+  const stackMatch = /stack:\s*Some\(("(?:[^"\\]|\\.)*")\)/.exec(text);
+  if (stackMatch) {
+    try {
+      stack = JSON.parse(stackMatch[1]);
+    } catch {
+      stack = stackMatch[1].slice(1, -1);
+    }
+  }
+  const kindMatch = /kind:\s*([A-Za-z]+)/.exec(text);
+  return { message, stack, className: kindMatch ? kindMatch[1] : "" };
 }
 
 function bytesToBase64(u8) {
@@ -246,6 +273,10 @@ class RetainedPageScriptSession extends RpcTarget {
     this.pendingExceptions = [];
     this.pendingMutations = [];
     this.pendingUpstream = [];
+    this.pendingDocumentReopened = false;
+    this.awaitSeq = 0;
+    this.settleWaiters = 0;
+    this.timerClockAt = Date.now();
     this.cdpDomActive = false;
     this.bufferedSameDocNavs = [];
     this.bufferingNavs = false;
@@ -396,11 +427,13 @@ class RetainedPageScriptSession extends RpcTarget {
   }
 
   drainReply() {
+    const documentReopened = this.pendingDocumentReopened;
+    this.pendingDocumentReopened = false;
     return {
       console: this.pendingConsole.splice(0),
       cookieWrites: this.pendingCookieWrites.splice(0),
       cdpMutations: this.pendingMutations.splice(0),
-      documentReopened: false,
+      documentReopened,
     };
   }
 
@@ -416,7 +449,31 @@ class RetainedPageScriptSession extends RpcTarget {
     this.inited = true;
     this.ksCall("__ks.enableAsyncFetch", { enabled: true });
     this.installReloadHook();
+    this.installDateClock();
     this.installPerformanceClock();
+  }
+
+  installDateClock() {
+    const base = Math.floor(Date.now());
+    const expression =
+      `(function(){var perf=globalThis.performance;` +
+      `var nativeNow=perf&&typeof perf.now==="function"?perf.now.bind(perf):` +
+      `function(){return 0;};` +
+      `globalThis.__ksDateBase=${base};` +
+      `var now=function(){return Math.floor((globalThis.__ksDateBase||0)+nativeNow());};` +
+      `var DateCtor=globalThis.Date;` +
+      `try{Object.defineProperty(DateCtor,"now",{value:now,writable:true,configurable:true});}` +
+      `catch(e){try{DateCtor.now=now;}catch(e2){}}` +
+      `})()`;
+    this.wasm.cdp("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: false });
+  }
+
+  resetDateClock() {
+    this.wasm.cdp("Runtime.evaluate", {
+      expression: `globalThis.__ksDateBase=${Math.floor(Date.now())};`,
+      returnByValue: true,
+      awaitPromise: false,
+    });
   }
 
   installReloadHook() {
@@ -505,6 +562,10 @@ class RetainedPageScriptSession extends RpcTarget {
 
   absorbHostEvents(events) {
     let count = 0;
+    if (events.documentReopened === true) {
+      this.pendingDocumentReopened = true;
+      count += 1;
+    }
     const consoleList = Array.isArray(events.console) ? events.console : [];
     for (const entry of consoleList) {
       const text = String(entry?.text ?? "");
@@ -563,14 +624,18 @@ class RetainedPageScriptSession extends RpcTarget {
     }
     const exceptions = Array.isArray(events.exceptions) ? events.exceptions : [];
     for (const ex of exceptions) {
+      const rawMessage = String(ex?.message ?? "Uncaught");
+      const parsed = parseWaveWindException(rawMessage);
+      const explicitStack = typeof ex?.stack === "string" ? ex.stack : "";
+      const explicitClass = typeof ex?.className === "string" ? ex.className : "";
       const entry = {
         timestamp: Date.now(),
         text: "Uncaught",
         scriptId: "",
         url: typeof ex?.url === "string" && ex.url ? ex.url : this.url,
-        className: typeof ex?.className === "string" ? ex.className : "Error",
-        message: String(ex?.message ?? "Uncaught"),
-        stack: typeof ex?.stack === "string" ? ex.stack : "",
+        className: parsed.className || explicitClass || "Error",
+        message: parsed.message || rawMessage || "Uncaught",
+        stack: explicitStack || parsed.stack || "",
       };
       this.pendingExceptions.push(entry);
       count += 1;
@@ -755,6 +820,7 @@ class RetainedPageScriptSession extends RpcTarget {
     let busy = false;
     let firedTotal = 0;
     let remainingMs = maxTimerWaitMs;
+    let nextTimerMs = null;
     for (let round = 0; round < 32; round++) {
       const events = this.ksCall("__ks.drainHostEvents", {});
       if (!events || typeof events !== "object") break;
@@ -813,7 +879,7 @@ class RetainedPageScriptSession extends RpcTarget {
           continue;
         }
       }
-      const nextTimerMs = typeof events.nextTimerMs === "number" ? events.nextTimerMs : null;
+      nextTimerMs = typeof events.nextTimerMs === "number" ? events.nextTimerMs : null;
       if (!pumpAsync || nextTimerMs === null || nextTimerMs > maxTimerWaitMs) break;
       const waitMs = Math.max(nextTimerMs, 0);
       if (waitMs > remainingMs) break;
@@ -826,7 +892,7 @@ class RetainedPageScriptSession extends RpcTarget {
       firedTotal += fired;
       busy = true;
     }
-    return { busy, fired: firedTotal };
+    return { busy, fired: firedTotal, nextTimerMs };
   }
 
   adaptEval(response) {
@@ -974,8 +1040,10 @@ class RetainedPageScriptSession extends RpcTarget {
     await Promise.all(subs.map((sub) => this.preloadSubresource(sub)));
     this.bufferingNavs = true;
     this.bufferedSameDocNavs = [];
+    this.pendingDocumentReopened = false;
     const metrics = this.wasm.loadPage(docUrl, htmlText, !this.scriptExecutionDisabled, true);
     await this.flushHostEvents({ pumpAsync: false });
+    this.resetDateClock();
     this.resetPerformanceClock();
     this.bufferingNavs = false;
     const sameDocumentNavigations = this.bufferedSameDocNavs.splice(0);
@@ -1048,8 +1116,25 @@ class RetainedPageScriptSession extends RpcTarget {
     return { ok: true };
   }
 
+  dispatchLoadEventForNode(nodeId) {
+    if (typeof nodeId !== "number" || nodeId <= 0) return;
+    try {
+      const resolved = this.wasm.cdp("DOM.resolveNode", { nodeId });
+      const objectId = resolved?.result?.object?.objectId;
+      if (typeof objectId !== "string" || !objectId) return;
+      this.wasm.cdp("Runtime.callFunctionOn", {
+        functionDeclaration: "function () { this.dispatchEvent(new Event('load')); }",
+        objectId,
+        returnByValue: true,
+        awaitPromise: false,
+      });
+    } catch {}
+  }
+
   async installIframeContent(params) {
-    const out = this.ksCall("__ks.installIframeContent", params || {});
+    const p = params || {};
+    const out = this.ksCall("__ks.installIframeContent", p);
+    if (out && out.ok !== false) this.dispatchLoadEventForNode(p.ownerBackendNodeId);
     await this.flushHostEvents({ pumpAsync: false });
     return { ok: Boolean(out && out.ok !== false) };
   }
@@ -1094,29 +1179,9 @@ class RetainedPageScriptSession extends RpcTarget {
 
   async evaluate(expression, opts) {
     const o = opts || {};
-    if (typeof o.frameId === "string" && o.frameId) {
-      const payload = this.ksCall("__ks.evaluateInFrame", {
-        frameId: o.frameId,
-        expression: String(expression ?? ""),
-        returnByValue: o.returnByValue === true,
-        awaitPromise: o.awaitPromise === true,
-      });
-      await this.flushHostEvents({ pumpAsync: false });
-      if (!payload || typeof payload !== "object") {
-        return {
-          ...this.drainReply(),
-          ok: false,
-          exception: {
-            text: "Uncaught",
-            message: "drop-v8: evaluateInFrame failed",
-            stack: null,
-            className: "Error",
-          },
-        };
-      }
-      return this.adaptEval({ result: payload });
-    }
-    return this.runRuntimeCall("Runtime.evaluate", { expression: String(expression ?? "") }, opts);
+    const params = { expression: String(expression ?? "") };
+    if (typeof o.frameId === "string" && o.frameId) params.frameId = o.frameId;
+    return this.runRuntimeCall("Runtime.evaluate", params, opts);
   }
 
   async callFunctionOn(functionDeclaration, argSpecs, opts) {
@@ -1140,6 +1205,7 @@ class RetainedPageScriptSession extends RpcTarget {
       arguments: args,
     };
     if (o.thisObjectId) params.objectId = this.fromWireObjectId(o.thisObjectId);
+    if (typeof o.frameId === "string" && o.frameId) params.frameId = o.frameId;
     return this.runRuntimeCall("Runtime.callFunctionOn", params, o);
   }
 
@@ -1147,6 +1213,7 @@ class RetainedPageScriptSession extends RpcTarget {
     const o = opts || {};
     const wantValue = o.returnByValue === true;
     const reloadMark = this.reloadSerial;
+    const frameId = typeof o.frameId === "string" && o.frameId ? o.frameId : "";
     if (o.awaitPromise !== true) {
       const response = this.wasm.cdp(method, {
         ...baseParams,
@@ -1168,7 +1235,9 @@ class RetainedPageScriptSession extends RpcTarget {
     const remote = response.result?.result || {};
     if (remote.subtype === "promise" && typeof remote.objectId === "string") {
       const objectId = remote.objectId;
-      return { __ksDeferred: () => this.settlePromise(objectId, wantValue, reloadMark) };
+      return {
+        __ksDeferred: () => this.settlePromise(objectId, wantValue, reloadMark, frameId),
+      };
     }
     if (!wantValue || !remote.objectId) return this.adaptEval(response);
     const converted = this.wasm.cdp("Runtime.callFunctionOn", {
@@ -1181,108 +1250,164 @@ class RetainedPageScriptSession extends RpcTarget {
     return this.adaptEval(converted);
   }
 
-  async settlePromise(rawObjectId, wantValue, reloadMark) {
-    const attach = `function () {
-      var state = { state: "pending" };
-      globalThis.__ksAwaitSettled = state;
-      this.then(
-        function (value) { state.state = "fulfilled"; state.value = value; },
-        function (reason) { state.state = "rejected"; state.reason = reason; }
-      );
-    }`;
-    const reloaded = () => {
-      if (this.reloadSerial === reloadMark) return null;
-      return {
-        ...this.drainReply(),
-        ok: false,
-        exception: {
-          text: "Uncaught",
-          message: "Execution context was destroyed.",
-          stack: null,
-          className: "Error",
-        },
-      };
-    };
-    if (this.reloadSerial !== reloadMark) return reloaded();
-    await this.withLock(() => {
-      this.wasm.cdp("Runtime.callFunctionOn", {
-        functionDeclaration: attach,
-        objectId: rawObjectId,
-        returnByValue: true,
-        awaitPromise: false,
-      });
-    });
-    const readState =
-      "(function () { var s = globalThis.__ksAwaitSettled; return s ? s.state : 'pending'; })()";
-    const deadline = Date.now() + 2000;
-    let state = "pending";
-    while (true) {
-      if (this.reloadSerial !== reloadMark) return reloaded();
-      const resp = await this.withLock(() =>
-        this.wasm.cdp("Runtime.evaluate", {
-          expression: readState,
-          returnByValue: true,
-          awaitPromise: false,
-        }),
-      );
-      state = resp?.result?.result?.value;
-      if (state === "fulfilled" || state === "rejected") break;
-      const now = Date.now();
-      if (now >= deadline) break;
-      const flushed = await this.withLock(() =>
-        this.flushHostEvents({
-          pumpAsync: true,
-          maxTimerWaitMs: Math.max(0, deadline - now),
-        }),
-      );
-      if (this.reloadSerial !== reloadMark) return reloaded();
-      if (flushed.busy) continue;
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) break;
-      await new Promise((resolve) => setTimeout(resolve, Math.min(10, remaining)));
-    }
-    if (state === "fulfilled") {
-      const response = await this.withLock(() =>
-        this.wasm.cdp("Runtime.evaluate", {
-          expression:
-            "(function () { var s = globalThis.__ksAwaitSettled; globalThis.__ksAwaitSettled = null; return s ? s.value : undefined; })()",
-          returnByValue: wantValue,
-          awaitPromise: false,
-        }),
-      );
-      await this.withLock(() => this.flushHostEvents({ pumpAsync: false }));
-      return this.adaptEval(response);
-    }
-    if (state === "rejected") {
-      const response = await this.withLock(() =>
-        this.wasm.cdp("Runtime.evaluate", {
-          expression:
-            "(function () { var s = globalThis.__ksAwaitSettled; globalThis.__ksAwaitSettled = null; throw s ? s.reason : new Error('rejected'); })()",
-          returnByValue: false,
-          awaitPromise: false,
-        }),
-      );
-      await this.withLock(() => this.flushHostEvents({ pumpAsync: false }));
-      return this.adaptEval(response);
-    }
-    await this.withLock(() => {
-      this.wasm.cdp("Runtime.evaluate", {
-        expression: "globalThis.__ksAwaitSettled = null;",
-        returnByValue: true,
-        awaitPromise: false,
-      });
-    });
-    await this.withLock(() => this.flushHostEvents({ pumpAsync: false }));
+  beginSettleWait() {
+    if (this.settleWaiters === 0) this.timerClockAt = Date.now();
+    this.settleWaiters += 1;
+  }
+
+  endSettleWait() {
+    this.settleWaiters = Math.max(0, this.settleWaiters - 1);
+  }
+
+  frameAlive(frameId) {
+    if (!frameId) return true;
+    const tree = this.wasm.cdp("Page.getFrameTree", {});
+    const children = tree?.result?.frameTree?.childFrames;
+    if (!Array.isArray(children)) return false;
+    return children.some((entry) => entry?.frame?.id === frameId);
+  }
+
+  destroyedReply(message) {
     return {
       ...this.drainReply(),
       ok: false,
       exception: {
         text: "Uncaught",
-        message: "drop-v8: awaitPromise did not settle",
+        message,
         stack: null,
         className: "Error",
       },
     };
+  }
+
+  async settlePromise(rawObjectId, wantValue, reloadMark, frameId) {
+    const token = "__ksAwaitSettled_" + (this.awaitSeq += 1);
+    const tokenJson = JSON.stringify(token);
+    const attach = `function () {
+      var state = { state: "pending" };
+      globalThis[${tokenJson}] = state;
+      this.then(
+        function (value) { state.state = "fulfilled"; state.value = value; },
+        function (reason) { state.state = "rejected"; state.reason = reason; }
+      );
+    }`;
+    const readState =
+      `(function () { var s = globalThis[${tokenJson}]; return s ? s.state : 'pending'; })()`;
+    const cleanup = `delete globalThis[${tokenJson}];`;
+    const destroyed = (message) => this.destroyedReply(message);
+    const checkGone = () => {
+      if (this.closed) return destroyed(CONTEXT_DESTROYED_MESSAGE);
+      if (this.reloadSerial !== reloadMark) return destroyed(NAVIGATION_DESTROYED_MESSAGE);
+      return null;
+    };
+    const initial = checkGone();
+    if (initial) return initial;
+    this.beginSettleWait();
+    try {
+      const attached = await this.withLock(() => {
+        const gone = checkGone();
+        if (gone) return { gone };
+        if (!this.frameAlive(frameId)) {
+          return { gone: destroyed(CONTEXT_DESTROYED_MESSAGE) };
+        }
+        const resp = this.wasm.cdp("Runtime.callFunctionOn", {
+          functionDeclaration: attach,
+          objectId: rawObjectId,
+          returnByValue: true,
+          awaitPromise: false,
+        });
+        return { resp };
+      });
+      if (attached.gone) return attached.gone;
+      if (attached.resp?.error) {
+        return destroyed(attached.resp.error.message || CONTEXT_DESTROYED_MESSAGE);
+      }
+      const deadline = Date.now() + 15_000;
+      let state = "pending";
+      while (true) {
+        const tick = await this.withLock(() => {
+          const gone = checkGone();
+          if (gone) return { gone };
+          if (!this.frameAlive(frameId)) {
+            return { gone: destroyed(CONTEXT_DESTROYED_MESSAGE) };
+          }
+          const resp = this.wasm.cdp("Runtime.evaluate", {
+            expression: readState,
+            returnByValue: true,
+            awaitPromise: false,
+          });
+          if (resp?.error) {
+            return { gone: destroyed(resp.error.message || CONTEXT_DESTROYED_MESSAGE) };
+          }
+          return { state: resp?.result?.result?.value };
+        });
+        if (tick.gone) return tick.gone;
+        state = tick.state;
+        if (state === "fulfilled" || state === "rejected") break;
+        if (Date.now() >= deadline) break;
+        const drained = await this.withLock(() => {
+          const gone = checkGone();
+          if (gone) return { gone };
+          return this.flushHostEvents({ pumpAsync: false });
+        });
+        if (drained.gone) return drained.gone;
+        const nextTimerMs =
+          typeof drained.nextTimerMs === "number" ? drained.nextTimerMs : null;
+        const sleepMs = nextTimerMs === null ? 16 : Math.min(Math.max(nextTimerMs, 4), 50);
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        await new Promise((resolve) => setTimeout(resolve, Math.min(sleepMs, remaining)));
+        const tickNow = Date.now();
+        const elapsed = tickNow - this.timerClockAt;
+        if (elapsed > 0) {
+          this.timerClockAt = tickNow;
+          const pumped = await this.withLock(() => {
+            const gone = checkGone();
+            if (gone) return { gone };
+            this.ksCall("__ks.pumpTimers", { advanceMs: elapsed });
+            return {};
+          });
+          if (pumped.gone) return pumped.gone;
+        }
+      }
+      if (state === "fulfilled") {
+        const response = await this.withLock(() =>
+          this.wasm.cdp("Runtime.evaluate", {
+            expression:
+              `(function () { var s = globalThis[${tokenJson}]; ${cleanup} ` +
+              `return s ? s.value : undefined; })()`,
+            returnByValue: wantValue,
+            awaitPromise: false,
+          }),
+        );
+        await this.withLock(() => this.flushHostEvents({ pumpAsync: false }));
+        return this.adaptEval(response);
+      }
+      if (state === "rejected") {
+        const response = await this.withLock(() =>
+          this.wasm.cdp("Runtime.evaluate", {
+            expression:
+              `(function () { var s = globalThis[${tokenJson}]; ${cleanup} ` +
+              `throw s ? s.reason : new Error('rejected'); })()`,
+            returnByValue: false,
+            awaitPromise: false,
+          }),
+        );
+        await this.withLock(() => this.flushHostEvents({ pumpAsync: false }));
+        return this.adaptEval(response);
+      }
+      await this.withLock(() => {
+        this.wasm.cdp("Runtime.evaluate", {
+          expression: cleanup,
+          returnByValue: true,
+          awaitPromise: false,
+        });
+      });
+      await this.withLock(() => this.flushHostEvents({ pumpAsync: false }));
+      return destroyed("drop-v8: awaitPromise did not settle");
+    } finally {
+      this.endSettleWait();
+    }
   }
 
   getProperties(objectId, opts) {
