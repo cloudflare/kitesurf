@@ -26,6 +26,7 @@ mod pattern;
 mod private_names;
 mod retarget;
 pub(crate) mod scope;
+#[cfg(test)]
 mod segment;
 pub(crate) mod spill;
 mod stmt;

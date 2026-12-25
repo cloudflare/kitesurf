@@ -106,7 +106,7 @@ fn unrun_functions_stay_cold_and_all_entry_paths_warm_ics() {
         .and_then(|chunk| chunk.as_resident())
         .expect("cold_never_run");
     assert!(body.ics.is_empty());
-    assert_eq!(body.ic_atoms.len(), 8);
+    assert_eq!(body.ic_atoms.len(), 2);
     assert!(body.cold.is_none());
     for name in [
         "cold_plain_fn",
@@ -171,7 +171,7 @@ fn lazy_compiled_and_swapped_chunks_warm_ics_on_entry() {
             .get(id)
             .and_then(|chunk| chunk.as_resident())
             .expect("cold target");
-        assert!(body.ics.is_empty() && body.ic_atoms.len() == 8);
+        assert!(body.ics.is_empty() && body.ic_atoms.len() == 2);
         let store = MemStore::default();
         assert!(evict_chunk(&mut vm.chunks, &[], id, &store).expect("evict"));
         restore_chunk(&mut vm.chunks, id, &store).expect("restore");
@@ -180,7 +180,7 @@ fn lazy_compiled_and_swapped_chunks_warm_ics_on_entry() {
             .get(id)
             .and_then(|chunk| chunk.as_resident())
             .expect("restored target");
-        assert!(body.ics.is_empty() && body.ic_atoms.len() == 8);
+        assert!(body.ics.is_empty() && body.ic_atoms.len() == 2);
     }
     assert_eq!(
         engine
@@ -206,6 +206,39 @@ fn lazy_compiled_and_swapped_chunks_warm_ics_on_entry() {
             .expect("second run"),
         "42"
     );
+}
+
+#[test]
+fn no_props_function_allocates_zero_ic_atoms_and_for_of_survives_many_props() {
+    let mut engine = Engine::new().expect("engine");
+    engine.realm_mut().vm.lazy_enabled = false;
+    let first = engine.realm().vm.chunks.len();
+    engine
+        .eval_script("function cold_no_props(a, b) { return a + b; }")
+        .expect("define");
+    let id = chunk_named(&engine, first, "cold_no_props");
+    let body = engine
+        .realm()
+        .vm
+        .chunks
+        .get(id)
+        .and_then(|chunk| chunk.as_resident())
+        .expect("cold_no_props");
+    assert!(body.ics.is_empty() && body.ic_atoms.is_empty());
+
+    let mut engine = Engine::new().expect("engine");
+    engine.realm_mut().vm.lazy_enabled = false;
+    let props: String = (0..200).map(|index| format!("s += o.p{index};")).collect();
+    let object: String = (0..200)
+        .map(|index| format!("p{index}: 1"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let source = format!(
+        "function cold_many_props(o) {{ let s = 0; {props} \
+         for (const v of [1, 2, 3]) s += v; return s; }} \
+         cold_many_props({{{object}}})"
+    );
+    assert_eq!(engine.eval_script(&source).expect("many props"), "206");
 }
 
 #[test]

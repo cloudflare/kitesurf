@@ -6,6 +6,10 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
+
+use smallvec::SmallVec;
+
 use crate::atom::Atom;
 use crate::compiler::emit::{Compiler, FuncCtx};
 use crate::compiler::lazy::{LazyCompilerSnapshot, LazyParentSnapshot};
@@ -28,7 +32,7 @@ impl<'a> Compiler<'a> {
         parent: usize,
         refs: &[Atom],
     ) -> LazyCompilerSnapshot {
-        let mut indices: Vec<usize> = Vec::new();
+        let mut indices: SmallVec<[usize; 8]> = SmallVec::new();
         let mut cursor = Some(parent);
         while let Some(index) = cursor {
             indices.push(index);
@@ -37,28 +41,28 @@ impl<'a> Compiler<'a> {
         for &index in &indices {
             self.scan_owner_consts(index);
         }
-        let mut chain: Vec<&FuncCtx> = Vec::new();
-        for &index in &indices {
-            if let Some(ctx) = self.funcs.get(index) {
-                chain.push(ctx);
-            }
-        }
-        let mut parents = Vec::with_capacity(chain.len());
-        for (new_index, ctx) in chain.iter().rev().enumerate() {
+        let mut parents = Vec::with_capacity(indices.len());
+        for (new_index, &index) in indices.iter().rev().enumerate() {
+            let Some(ctx) = self.funcs.get(index) else {
+                continue;
+            };
             let mut scopes = Vec::with_capacity(ctx.scopes.len());
             for frame in &ctx.scopes {
-                let mut snapshot = frame.snapshot(refs);
-                snapshot.bindings.retain(retains_binding);
-                snapshot.bindings.shrink_to_fit();
+                let mut snapshot = frame.snapshot_retained(refs, retains_binding);
                 for binding in &mut snapshot.bindings {
                     binding.owner = new_index;
                 }
                 scopes.push(snapshot);
             }
-            let regs = scopes.iter().flat_map(|scope| &scope.bindings);
-            let const_regs = regs
-                .filter_map(|binding| Some((binding.reg, *ctx.const_regs.get(&binding.reg)?)))
-                .collect();
+            let const_regs = if ctx.const_regs.is_empty() {
+                Default::default()
+            } else {
+                scopes
+                    .iter()
+                    .flat_map(|scope| &scope.bindings)
+                    .filter_map(|binding| Some((binding.reg, *ctx.const_regs.get(&binding.reg)?)))
+                    .collect()
+            };
             parents.push(LazyParentSnapshot {
                 strict: ctx.strict,
                 class_init: ctx.class_init,
@@ -74,14 +78,18 @@ impl<'a> Compiler<'a> {
                 prove_this_initialized: ctx.prove_this_initialized,
             });
         }
+        let const_atoms = if self.const_atoms.is_empty() {
+            Default::default()
+        } else {
+            refs.iter()
+                .copied()
+                .filter(|atom| self.const_atoms.contains(atom))
+                .collect()
+        };
         LazyCompilerSnapshot {
             parents,
             private_scopes: self.private_scopes.clone(),
-            const_atoms: refs
-                .iter()
-                .copied()
-                .filter(|atom| self.const_atoms.contains(atom))
-                .collect(),
+            const_atoms,
             next_binding_id: self.next_binding_id,
         }
     }
@@ -92,9 +100,9 @@ impl<'a> Compiler<'a> {
         parent: usize,
         is_arrow: bool,
         no_refs: bool,
-    ) -> Vec<Atom> {
+    ) -> Cow<'a, [Atom]> {
         if !no_refs {
-            return self.arena.names(free_refs).to_vec();
+            return Cow::Borrowed(self.arena.names(free_refs));
         }
         let mut out = Vec::new();
         let mut cursor = Some(parent);
@@ -111,7 +119,7 @@ impl<'a> Compiler<'a> {
             }
             cursor = ctx.parent;
         }
-        out
+        Cow::Owned(out)
     }
 
     fn can_omit_snapshot(&self, parent: usize, refs: &[Atom], is_arrow: bool) -> bool {

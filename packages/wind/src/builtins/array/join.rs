@@ -214,9 +214,7 @@ pub(super) fn push_dense_run(
             push_values_run(&heap.strings, items, start, end, sep, out)
         }
         ElementsKind::PackedI32(items) => push_i32_run(items, start, end, sep, out),
-        ElementsKind::PackedF64(items) => {
-            push_f64_run(&heap.strings, items, start, end, sep, out)
-        }
+        ElementsKind::PackedF64(items) => push_f64_run(&heap.strings, items, start, end, sep, out),
         ElementsKind::InlineI32 { len: count, data } => {
             let items = ElementsKind::inline_i32_slice(*count, data);
             push_i32_run(items, start, end, sep, out)
