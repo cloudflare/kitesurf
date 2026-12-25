@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Lu=C3=ADs=20Duarte?= <lduarte@cloudflare.com>
+Date: Tue, 22 Dec 2026 15:32:12 +0000
+Subject: [PATCH] match ASCII text as bytes
+
+Add a budgeted search for text that is known to be ASCII. The UTF-8 search checks every byte for a
+multibyte sequence and turns it into a char, also when the caller already knows that there are none.
+---
+ src/api.rs | 18 +++++++++++++++++-
+ 1 file changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/src/api.rs b/src/api.rs
+index 804c335..4a8bbff 100644
+--- a/src/api.rs
++++ b/src/api.rs
+@@ -1,7 +1,7 @@
+ use crate::classicalbacktrack::{self, BacktrackExecutor, MatchAttempter};
+ use crate::emit;
+ use crate::exec::{self, MatchProducer};
+-use crate::indexing::{self, InputIndexer, Utf8Input};
++use crate::indexing::{self, AsciiInput, InputIndexer, Utf8Input};
+ use crate::insn::{CompiledRegex, Insn};
+ use crate::ir;
+ use crate::optimizer;
+@@ -553,6 +553,22 @@ impl Regex {
+         )
+     }
+ 
++    /// Searches ASCII `text` from `start` within `budget` backtracking steps. A byte is a
++    /// character there, so nothing has to be decoded. The caller must know that it is ASCII.
++    pub fn find_from_ascii_with_budget(
++        &self,
++        text: &str,
++        start: usize,
++        budget: u64,
++    ) -> BudgetedMatch {
++        budgeted_match(
++            &self.cr,
++            AsciiInput::new(text, self.cr.flags.unicode),
++            start,
++            budget,
++        )
++    }
++
+     /// Searches `text` to find the first match.
+     /// The input text is expected to be ascii-only: only ASCII case-folding is
+     /// supported.
