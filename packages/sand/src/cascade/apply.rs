@@ -4,7 +4,7 @@
 
 //! Non-generic cascade declaration application and value resolution.
 
-mod parse;
+pub(crate) mod parse;
 
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -27,13 +27,28 @@ use crate::computed::{
     FLAG_WEBKIT_BOX, FLAG_WS_COLLAPSE_MASK, FLAG_WS_COLLAPSE_SHIFT, FLAG_WS_NOWRAP,
 };
 use crate::cssom::{PropertyRegistration, PropertyRegistry};
-use crate::limits::StyleLimits;
+use crate::limits::{StyleLimits, MAX_CUSTOM_PROP_ELEMENT_VAR_BYTES};
 use crate::properties::{
     expand_shorthand, parse_css_wide, property_meta, resolve_logical_property, CssWideKeyword,
     ExpandedDecl, PropertyId, ShorthandId,
 };
-use crate::values::var::{substitute_vars_into, try_borrow_simple_var};
+use crate::values::var::{
+    collect_var_references, substitute_vars_into_with_budget, substitute_vars_with_limit,
+    try_borrow_simple_var,
+};
 use crate::values::{parse_length_or_pct, EvalContext, ResolvedLengthPct};
+
+macro_rules! assign_some {
+    ($slot:expr, $value:expr) => {
+        match $value {
+            Some(value) => {
+                $slot = value;
+                true
+            }
+            None => false,
+        }
+    };
+}
 
 /// Concrete media and font metrics extracted once per cascade pass.
 #[derive(Clone, Copy, Debug)]
@@ -141,6 +156,8 @@ pub(crate) struct ColdApplyState {
     touched: bool,
     var_buf: String,
     font_families: FxHashMap<String, (FontFamilyId, GenericFamily)>,
+    custom_seen_epochs: Vec<u32>,
+    custom_seen_epoch: u32,
 }
 
 impl ColdApplyState {
@@ -159,6 +176,29 @@ impl ColdApplyState {
     pub(crate) fn is_touched(&self) -> bool {
         self.touched
     }
+
+    fn begin_custom_seen(&mut self) -> u32 {
+        self.custom_seen_epoch = self.custom_seen_epoch.wrapping_add(1);
+        if self.custom_seen_epoch == 0 {
+            self.custom_seen_epochs.clear();
+            self.custom_seen_epoch = 1;
+        }
+        self.custom_seen_epoch
+    }
+
+    fn custom_seen(&self, atom: AtomId, epoch: u32) -> bool {
+        self.custom_seen_epochs.get(atom.as_u32() as usize) == Some(&epoch)
+    }
+
+    fn mark_custom_seen(&mut self, atom: AtomId, epoch: u32) {
+        let index = atom.as_u32() as usize;
+        if self.custom_seen_epochs.len() <= index {
+            self.custom_seen_epochs.resize(index + 1, 0);
+        }
+        if let Some(slot) = self.custom_seen_epochs.get_mut(index) {
+            *slot = epoch;
+        }
+    }
 }
 
 struct ApplyState<'s> {
@@ -169,6 +209,7 @@ struct ApplyState<'s> {
     specified_border_w: [f32; 4],
     specified_outline_w: f32,
     bg_is_current: bool,
+    root_line_height: f32,
 }
 
 impl<'s> ApplyState<'s> {
@@ -179,6 +220,7 @@ impl<'s> ApplyState<'s> {
         cold: &'s mut ColdApplyState,
     ) -> Self {
         let box_style = pool.inherit_from(parent);
+        let root_line_height = pool.root_line_height;
         let parent_paint = pool.paint(pool.get(parent).paint);
         cold.clear();
         if parent_paint.effects.0 != 0 {
@@ -199,6 +241,7 @@ impl<'s> ApplyState<'s> {
             specified_border_w: [3.0; 4],
             specified_outline_w: 3.0,
             bg_is_current: false,
+            root_line_height,
         }
     }
 
@@ -325,51 +368,11 @@ impl<'s> ApplyState<'s> {
         env
     }
 
-    #[cold]
-    #[inline(never)]
-    fn rollback_target<'a>(
-        &self,
-        entry: &WinnerEntry,
-        earlier: WinnerSet<'_, 'a>,
-        wide: CssWideKeyword,
-        limits: &StyleLimits,
-        pool: &StylePool,
-        scratch: &mut ApplyScratch<'a>,
-    ) -> Option<usize> {
-        let physical = resolve_logical_property(
-            entry.property,
-            self.box_style.writing_mode,
-            self.box_style.direction,
-        );
-        let ceiling = rollback_ceiling(entry.key, wide);
-        for (candidate_idx, candidate) in earlier.entries.iter().enumerate().rev() {
-            let below = (candidate.key.origin_band(), candidate.key.layer_key()) < ceiling;
-            if !below {
-                continue;
-            }
-            let target = resolve_logical_property(
-                candidate.property,
-                self.box_style.writing_mode,
-                self.box_style.direction,
-            );
-            if target != physical {
-                continue;
-            }
-            let Some(decl) = earlier.sources.decl(*candidate) else {
-                continue;
-            };
-            if resolve_winner_value(&decl, self, limits, pool, scratch).is_none() {
-                continue;
-            }
-            return Some(candidate_idx);
-        }
-        None
-    }
-
     fn eval_ctx(&self, font_size: f32, env: ResolveEnv) -> EvalContext {
         EvalContext {
             font_size,
             root_font_size: env.root_font_size,
+            root_line_height: self.root_line_height,
             viewport_width: env.viewport_width,
             viewport_height: env.viewport_height,
             line_height: self.box_style.line_height_px().unwrap_or(font_size * 1.2),
@@ -380,21 +383,29 @@ impl<'s> ApplyState<'s> {
         }
     }
 
+    fn eval_ctx_parent_line(
+        &self,
+        font_size: f32,
+        env: ResolveEnv,
+        pool: &StylePool,
+    ) -> EvalContext {
+        let parent = self.parent_box(pool);
+        let line_height = parent.line_height_px().unwrap_or(parent.font_size * 1.2);
+        let mut ctx = self.eval_ctx(font_size, env);
+        ctx.line_height = line_height;
+        ctx
+    }
+
+    /// `visible` becomes `auto` beside a scrolling axis, while `clip` stays `clip`.
     fn pair_overflow_axes(&mut self) {
-        let (ox, oy) = (self.box_style.overflow_x, self.box_style.overflow_y);
-        let pairs = |m: OverflowMode| {
-            matches!(
-                m,
-                OverflowMode::Hidden | OverflowMode::Scroll | OverflowMode::Auto
-            )
-        };
-        let ox_pairs = pairs(ox);
-        let oy_pairs = pairs(oy);
-        if ox == OverflowMode::Visible && oy_pairs {
-            self.box_style.overflow_x = OverflowMode::Auto;
+        use OverflowMode::*;
+        let (x, y) = (self.box_style.overflow_x, self.box_style.overflow_y);
+        let scrolls = |mode: OverflowMode| matches!(mode, Hidden | Scroll | Auto);
+        if x == Visible && scrolls(y) {
+            self.box_style.overflow_x = Auto;
         }
-        if oy == OverflowMode::Visible && ox_pairs {
-            self.box_style.overflow_y = OverflowMode::Auto;
+        if y == Visible && scrolls(x) {
+            self.box_style.overflow_y = Auto;
         }
     }
 
@@ -514,6 +525,12 @@ impl<'s> ApplyState<'s> {
         if self.cold.is_touched() {
             self.intern_cold_tail(pool);
         }
+        if self.parent == StyleId::INITIAL {
+            pool.root_line_height = self
+                .box_style
+                .line_height_px()
+                .unwrap_or(self.box_style.font_size * 1.2);
+        }
         pool.intern_box_ref(&self.box_style)
     }
 }
@@ -607,12 +624,41 @@ fn apply_with_state<'a>(
         apply_early_pass(state, set, &early_indices, env, limits, pool, scratch);
     }
     let env = state.effective_env(env);
-    for (idx, entry) in set.entries.iter().enumerate() {
+    let mut seen = [0u64; 4];
+    let mut ceilings: CeilingTable<PropertyId> = CeilingTable::new();
+    for idx in (0..set.entries.len()).rev() {
+        let entry = &set.entries[idx];
         if entry.property == PropertyId::Custom || is_early_prop(entry.property) {
             continue;
         }
-        let cursor = WinnerCursor { set, idx };
-        apply_winner(state, entry, cursor, env, limits, pool, scratch);
+        let physical = resolve_logical_property(
+            entry.property,
+            state.box_style.writing_mode,
+            state.box_style.direction,
+        );
+        let slot = (physical as usize) >> 6;
+        let bit = 1u64 << ((physical as usize) & 63);
+        if seen.get(slot).is_some_and(|mask| mask & bit != 0) {
+            continue;
+        }
+        if !ceilings.allows(physical, entry.key.origin_band(), entry.key.layer_key()) {
+            continue;
+        }
+        if decide_main_entry(
+            state,
+            entry,
+            physical,
+            env,
+            limits,
+            pool,
+            scratch,
+            &mut ceilings,
+            set,
+        ) {
+            if let Some(mask) = seen.get_mut(slot) {
+                *mask |= bit;
+            }
+        }
     }
     state.finish(pool)
 }
@@ -646,25 +692,12 @@ fn scan_winners(winners: &[WinnerEntry]) -> (bool, bool, bool) {
     (has_custom, has_early, sorted)
 }
 
-#[inline(never)]
-fn apply_resolved(
-    state: &mut ApplyState,
-    physical: PropertyId,
-    resolved: &str,
-    ctx: &EvalContext,
-    env: ResolveEnv,
-    limits: &StyleLimits,
-    pool: &mut StylePool,
-) {
-    apply_one(state, physical, resolved, ctx, env, limits, pool);
-}
-
 fn expand_pending(
     raw: &str,
     shorthand: ShorthandId,
     custom_id: CustomPropsId,
     limits: &StyleLimits,
-    pool: &StylePool,
+    pool: &mut StylePool,
     scratch: &mut String,
 ) -> Option<Vec<ExpandedDecl>> {
     let substituted = resolve_var_or_unset(raw, custom_id, limits, pool, scratch)?;
@@ -675,7 +708,7 @@ fn pending_expansion<'a, 'c>(
     decl: &WinnerDecl<'a>,
     custom_id: CustomPropsId,
     limits: &StyleLimits,
-    pool: &StylePool,
+    pool: &mut StylePool,
     cache: &'c mut Option<ShorthandCache<'a>>,
     scratch: &mut String,
 ) -> Option<&'c ExpandedDecl> {
@@ -742,7 +775,7 @@ fn resolve_winner_value<'v, 'a: 'v>(
     decl: &WinnerDecl<'a>,
     state: &ApplyState,
     limits: &StyleLimits,
-    pool: &StylePool,
+    pool: &mut StylePool,
     scratch: &'v mut ApplyScratch<'a>,
 ) -> Option<ResolvedValue<'v>> {
     if decl.pending_shorthand.is_none() && matches!(decl.compiled, CompiledValue::RawNoVar) {
@@ -759,7 +792,12 @@ fn resolve_winner_value<'v, 'a: 'v>(
             if borrowed.trim_ascii().is_empty() {
                 return None;
             }
-            return Some(copy_or_scratch(borrowed, buf));
+            let resolved = copy_or_scratch(borrowed, buf);
+            let len = resolved.len();
+            if !pool.charge_var_produced(len) {
+                return None;
+            }
+            return Some(resolved);
         }
     }
     if decl.pending_shorthand.is_some() {
@@ -775,90 +813,116 @@ fn rollback_ceiling(key: CascadeKey, wide: CssWideKeyword) -> (u8, u16) {
     if wide == CssWideKeyword::RevertLayer {
         return (key.origin_band(), key.layer_key());
     }
-    let band = match key.origin_band() {
-        3 => 2,
-        5 => 4,
-        other => other,
-    };
-    (band, 0)
+    match key.origin_band() {
+        2..=5 => (1, 0),
+        0 | 7 => (0, 0),
+        band => (band, 0),
+    }
 }
 
-#[derive(Clone, Copy)]
-struct WinnerCursor<'w, 'a> {
-    set: WinnerSet<'w, 'a>,
-    idx: usize,
+const CEILING_MAP_MIN: usize = 16;
+
+struct CeilingTable<K: Copy + Eq + std::hash::Hash> {
+    small: SmallVec<[(K, u8, u16); 4]>,
+    map: Option<FxHashMap<K, (u8, u16)>>,
 }
 
-fn apply_winner<'a>(
-    state: &mut ApplyState,
-    entry: &WinnerEntry,
-    cursor: WinnerCursor<'_, 'a>,
-    env: ResolveEnv,
-    limits: &StyleLimits,
-    pool: &mut StylePool,
-    scratch: &mut ApplyScratch<'a>,
-) {
-    let compiled = entry.compiled;
-    // A pending shorthand always compiles to Raw, so it never takes this path.
-    let skip_fast = matches!(compiled, CompiledValue::Raw | CompiledValue::RawNoVar);
-    if !skip_fast {
-        if let CompiledValue::Wide(wide) = compiled {
-            if let Some(target) =
-                apply_wide_or_rollback(state, entry, cursor, wide, limits, pool, scratch)
-            {
-                apply_winner_indexed(state, cursor, target, env, limits, pool, scratch);
+impl<K: Copy + Eq + std::hash::Hash> CeilingTable<K> {
+    fn new() -> Self {
+        Self {
+            small: SmallVec::new(),
+            map: None,
+        }
+    }
+
+    fn allows(&self, id: K, band: u8, layer: u16) -> bool {
+        let ceiling = match &self.map {
+            Some(map) => map.get(&id).copied(),
+            None => self
+                .small
+                .iter()
+                .find(|entry| entry.0 == id)
+                .map(|&(_, b, l)| (b, l)),
+        };
+        match ceiling {
+            Some((ceil_band, ceil_layer)) => (band, layer) < (ceil_band, ceil_layer),
+            None => true,
+        }
+    }
+
+    fn set(&mut self, id: K, band: u8, layer: u16) {
+        if let Some(map) = &mut self.map {
+            map.insert(id, (band, layer));
+            return;
+        }
+        if let Some(slot) = self.small.iter_mut().find(|entry| entry.0 == id) {
+            slot.1 = band;
+            slot.2 = layer;
+            return;
+        }
+        if self.small.len() >= CEILING_MAP_MIN {
+            let mut map = FxHashMap::default();
+            map.reserve(self.small.len() + 1);
+            for &(key, b, l) in &self.small {
+                map.insert(key, (b, l));
             }
-            return;
-        }
-        let physical = resolve_logical_property(
-            entry.property,
-            state.box_style.writing_mode,
-            state.box_style.direction,
-        );
-        if apply_compiled(state, physical, compiled, env, pool) {
-            return;
+            map.insert(id, (band, layer));
+            self.small.clear();
+            self.map = Some(map);
+        } else {
+            self.small.push((id, band, layer));
         }
     }
-    apply_winner_slow(state, entry, cursor, env, limits, pool, scratch);
 }
 
-fn apply_winner_indexed<'a>(
+fn note_wide(
     state: &mut ApplyState,
-    cursor: WinnerCursor<'_, 'a>,
-    idx: usize,
-    env: ResolveEnv,
-    limits: &StyleLimits,
-    pool: &mut StylePool,
-    scratch: &mut ApplyScratch<'a>,
-) {
-    if let Some(entry) = cursor.set.entries.get(idx) {
-        let next = WinnerCursor { idx, ..cursor };
-        apply_winner(state, entry, next, env, limits, pool, scratch);
+    physical: PropertyId,
+    key: CascadeKey,
+    wide: CssWideKeyword,
+    ceilings: &mut CeilingTable<PropertyId>,
+    pool: &StylePool,
+) -> bool {
+    match wide {
+        CssWideKeyword::RevertRule => false,
+        CssWideKeyword::Revert | CssWideKeyword::RevertLayer => {
+            let (band, layer) = rollback_ceiling(key, wide);
+            ceilings.set(physical, band, layer);
+            false
+        }
+        other => {
+            apply_wide(state, physical, other, pool);
+            true
+        }
     }
 }
 
-#[cold]
-#[inline(never)]
-fn apply_winner_slow<'a>(
+#[allow(clippy::too_many_arguments)]
+fn decide_main_entry<'a>(
     state: &mut ApplyState,
     entry: &WinnerEntry,
-    cursor: WinnerCursor<'_, 'a>,
+    physical: PropertyId,
     env: ResolveEnv,
     limits: &StyleLimits,
     pool: &mut StylePool,
     scratch: &mut ApplyScratch<'a>,
-) {
-    let Some(decl) = cursor.set.sources.decl(*entry) else {
-        return;
+    ceilings: &mut CeilingTable<PropertyId>,
+    set: WinnerSet<'_, 'a>,
+) -> bool {
+    if let CompiledValue::Wide(wide) = entry.compiled {
+        return note_wide(state, physical, entry.key, wide, ceilings, pool);
+    }
+    let skip_fast = matches!(entry.compiled, CompiledValue::Raw | CompiledValue::RawNoVar);
+    if !skip_fast && apply_compiled(state, physical, entry.compiled, env, pool) {
+        return true;
+    }
+    let Some(decl) = set.sources.decl(*entry) else {
+        return false;
     };
-    let physical = resolve_logical_property(
-        decl.property,
-        state.box_style.writing_mode,
-        state.box_style.direction,
-    );
+    let substituted = contains_substitution(decl.value) || decl.pending_shorthand.is_some();
     let Some(resolved) = resolve_winner_value(&decl, state, limits, pool, scratch) else {
         apply_wide(state, physical, CssWideKeyword::Unset, pool);
-        return;
+        return true;
     };
     let trimmed = resolved.trim_ascii();
     let wide = if css_wide_candidate(trimmed) {
@@ -868,57 +932,69 @@ fn apply_winner_slow<'a>(
     };
     if let Some(wide) = wide {
         drop(resolved);
-        if let Some(target) =
-            apply_wide_or_rollback(state, entry, cursor, wide, limits, pool, scratch)
-        {
-            apply_winner_indexed(state, cursor, target, env, limits, pool, scratch);
-        }
-        return;
-    }
-    if is_early_prop(decl.property) {
-        let ctx = state.eval_ctx(state.parent_font_size(pool), env);
-        apply_early_resolved(state, decl.property, &resolved, &ctx, limits, pool);
-        return;
+        return note_wide(state, physical, entry.key, wide, ceilings, pool);
     }
     let ctx = state.eval_ctx(state.box_style.font_size, env);
-    apply_resolved(state, physical, &resolved, &ctx, env, limits, pool);
+    if apply_one(state, physical, trimmed, &ctx, env, limits, pool) {
+        return true;
+    }
+    if substituted {
+        apply_wide(state, physical, CssWideKeyword::Unset, pool);
+        return true;
+    }
+    false
 }
 
-#[cold]
-#[inline(never)]
-fn apply_wide_or_rollback<'a>(
+#[allow(clippy::too_many_arguments)]
+fn decide_early_entry<'a>(
     state: &mut ApplyState,
     entry: &WinnerEntry,
-    cursor: WinnerCursor<'_, 'a>,
-    wide: CssWideKeyword,
+    physical: PropertyId,
+    env: ResolveEnv,
     limits: &StyleLimits,
     pool: &mut StylePool,
     scratch: &mut ApplyScratch<'a>,
-) -> Option<usize> {
-    let physical = resolve_logical_property(
-        entry.property,
-        state.box_style.writing_mode,
-        state.box_style.direction,
-    );
-    match wide {
-        CssWideKeyword::Revert | CssWideKeyword::RevertLayer => {
-            let earlier = WinnerSet {
-                entries: cursor.set.entries.get(..cursor.idx).unwrap_or_default(),
-                sources: cursor.set.sources,
-            };
-            match state.rollback_target(entry, earlier, wide, limits, pool, scratch) {
-                Some(target) => Some(target),
-                None => {
-                    apply_wide(state, physical, CssWideKeyword::Unset, pool);
-                    None
-                }
-            }
-        }
-        other => {
-            apply_wide(state, physical, other, pool);
-            None
-        }
+    ceilings: &mut CeilingTable<PropertyId>,
+    set: WinnerSet<'_, 'a>,
+) -> bool {
+    if let CompiledValue::Wide(wide) = entry.compiled {
+        return note_wide(state, physical, entry.key, wide, ceilings, pool);
     }
+    let skip_fast = matches!(entry.compiled, CompiledValue::Raw | CompiledValue::RawNoVar);
+    if !skip_fast && apply_early_compiled(state, entry, env, pool) {
+        return true;
+    }
+    let Some(decl) = set.sources.decl(*entry) else {
+        return false;
+    };
+    let substituted = contains_substitution(decl.value) || decl.pending_shorthand.is_some();
+    let Some(resolved) = resolve_winner_value(&decl, state, limits, pool, scratch) else {
+        apply_wide(state, physical, CssWideKeyword::Unset, pool);
+        return true;
+    };
+    let trimmed = resolved.trim_ascii();
+    let wide = if css_wide_candidate(trimmed) {
+        parse_css_wide(trimmed)
+    } else {
+        None
+    };
+    if let Some(wide) = wide {
+        drop(resolved);
+        return note_wide(state, physical, entry.key, wide, ceilings, pool);
+    }
+    let ctx = if physical == PropertyId::LineHeight {
+        state.eval_ctx_parent_line(state.box_style.font_size, env, pool)
+    } else {
+        state.eval_ctx(state.parent_font_size(pool), env)
+    };
+    if apply_early_resolved(state, physical, trimmed, &ctx, limits, pool) {
+        return true;
+    }
+    if substituted {
+        apply_wide(state, physical, CssWideKeyword::Unset, pool);
+        return true;
+    }
+    false
 }
 
 fn is_early_prop(prop: PropertyId) -> bool {
@@ -929,6 +1005,7 @@ fn is_early_prop(prop: PropertyId) -> bool {
             | PropertyId::FontSize
             | PropertyId::FontFamily
             | PropertyId::ColorScheme
+            | PropertyId::LineHeight
     )
 }
 
@@ -936,21 +1013,30 @@ fn resolve_var_or_unset<'v>(
     raw: &'v str,
     custom_id: CustomPropsId,
     limits: &StyleLimits,
-    pool: &StylePool,
+    pool: &mut StylePool,
     scratch: &'v mut String,
 ) -> Option<&'v str> {
     if !contains_substitution(raw) {
         return Some(raw);
     }
-    let lookup = |name: &str| {
-        let atom = pool.lookup_atom(name)?;
-        pool.get_custom_prop(custom_id, atom)
+    let (produced_len, ok) = {
+        let lookup = |name: &str| {
+            let atom = pool.lookup_atom(name)?;
+            pool.get_custom_prop(custom_id, atom)
+        };
+        let mut produced = 0usize;
+        match substitute_vars_into_with_budget(raw, &lookup, limits, scratch, &mut produced) {
+            Ok(_) => (produced, true),
+            Err(_) => (produced, false),
+        }
     };
-    let resolved = substitute_vars_into(raw, &lookup, limits, scratch).ok()?;
-    if resolved.trim_ascii().is_empty() {
+    if !pool.charge_var_produced(produced_len) || !ok {
         return None;
     }
-    Some(resolved)
+    if scratch.trim_ascii().is_empty() {
+        return None;
+    }
+    Some(scratch.as_str())
 }
 
 pub(crate) fn is_flex_grid(display: DisplayMode) -> bool {
@@ -1073,6 +1159,248 @@ impl CustomAtoms {
     }
 }
 
+#[derive(Clone, Copy)]
+enum CustomChoice<'a, 'r> {
+    Value {
+        atom: AtomId,
+        name: &'a str,
+        raw: &'a str,
+        memo: Option<u32>,
+        reg: Option<&'r PropertyRegistration>,
+    },
+    Wide {
+        atom: AtomId,
+        wide: CssWideKeyword,
+        reg: Option<&'r PropertyRegistration>,
+    },
+}
+
+impl CustomChoice<'_, '_> {
+    fn atom(&self) -> AtomId {
+        match self {
+            Self::Value { atom, .. } | Self::Wide { atom, .. } => *atom,
+        }
+    }
+}
+
+enum CustomValue<'a> {
+    Borrowed(&'a str),
+    Owned(String),
+}
+
+impl CustomValue<'_> {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Borrowed(text) => text,
+            Self::Owned(text) => text.as_str(),
+        }
+    }
+}
+
+enum ResolvedCustom<'a> {
+    Value(CustomValue<'a>),
+    Unset,
+    RestoreRegistered,
+}
+
+fn registered_effective(reg: &PropertyRegistration) -> Option<&str> {
+    reg.initial_value.as_deref()
+}
+
+fn invalid_custom<'a>(reg: Option<&PropertyRegistration>) -> ResolvedCustom<'a> {
+    if reg.is_some() {
+        ResolvedCustom::RestoreRegistered
+    } else {
+        ResolvedCustom::Unset
+    }
+}
+
+fn resolve_custom_value<'a, 'b, F>(
+    raw: &'a str,
+    reg: Option<&PropertyRegistration>,
+    lookup: &F,
+    limits: &StyleLimits,
+    produced: &mut usize,
+) -> (ResolvedCustom<'a>, usize)
+where
+    F: Fn(&str) -> Option<&'b str>,
+{
+    if !contains_substitution(raw) {
+        let valid = reg.is_none_or(|reg| PropertyRegistry::validate_value(reg.syntax, raw, limits));
+        let outcome = if valid {
+            ResolvedCustom::Value(CustomValue::Borrowed(raw))
+        } else {
+            ResolvedCustom::RestoreRegistered
+        };
+        return (outcome, 0);
+    }
+    let before = *produced;
+    let result = substitute_vars_with_limit(
+        raw,
+        lookup,
+        limits,
+        MAX_CUSTOM_PROP_ELEMENT_VAR_BYTES,
+        produced,
+    );
+    match result {
+        Ok(value) => {
+            let outcome = match reg {
+                Some(reg) if !PropertyRegistry::validate_value(reg.syntax, &value, limits) => {
+                    ResolvedCustom::RestoreRegistered
+                }
+                _ => ResolvedCustom::Value(CustomValue::Owned(value)),
+            };
+            (outcome, produced.saturating_sub(before))
+        }
+        Err(_) => (invalid_custom(reg), produced.saturating_sub(before)),
+    }
+}
+
+fn build_custom_graph<'a>(
+    chosen: &[CustomChoice<'a, '_>],
+    refs: &mut Vec<&'a str>,
+) -> (FxHashMap<&'a str, usize>, Vec<SmallVec<[usize; 2]>>) {
+    let n = chosen.len();
+    let mut name_to_node: FxHashMap<&'a str, usize> = FxHashMap::default();
+    for (index, choice) in chosen.iter().enumerate() {
+        if let CustomChoice::Value { name, .. } = *choice {
+            name_to_node.insert(name, index);
+        }
+    }
+    let mut edges: Vec<SmallVec<[usize; 2]>> = vec![SmallVec::new(); n];
+    let mut last_seen = vec![0usize; n];
+    for (index, choice) in chosen.iter().enumerate() {
+        let CustomChoice::Value { raw, .. } = *choice else {
+            continue;
+        };
+        refs.clear();
+        collect_var_references(raw, refs);
+        let stamp = index + 1;
+        for reference in refs.iter().copied() {
+            let Some(&dep) = name_to_node.get(reference) else {
+                continue;
+            };
+            if last_seen[dep] != stamp {
+                last_seen[dep] = stamp;
+                edges[index].push(dep);
+            }
+        }
+    }
+    (name_to_node, edges)
+}
+
+fn mark_component(
+    v: usize,
+    stack: &mut Vec<usize>,
+    on_stack: &mut [bool],
+    cyclic: &mut [bool],
+    edges: &[SmallVec<[usize; 2]>],
+) {
+    let mut members: SmallVec<[usize; 4]> = SmallVec::new();
+    while let Some(w) = stack.pop() {
+        on_stack[w] = false;
+        members.push(w);
+        if w == v {
+            break;
+        }
+    }
+    if members.len() > 1 {
+        for node in members {
+            cyclic[node] = true;
+        }
+    } else if members.first() == Some(&v) && edges[v].contains(&v) {
+        cyclic[v] = true;
+    }
+}
+
+fn find_cyclic_components(edges: &[SmallVec<[usize; 2]>]) -> Vec<bool> {
+    let n = edges.len();
+    let mut index = vec![usize::MAX; n];
+    let mut low = vec![0usize; n];
+    let mut on_stack = vec![false; n];
+    let mut stack = Vec::new();
+    let mut call = Vec::new();
+    let mut cyclic = vec![false; n];
+    let mut next = 0usize;
+    for start in 0..n {
+        if index[start] != usize::MAX {
+            continue;
+        }
+        index[start] = next;
+        low[start] = next;
+        next += 1;
+        stack.push(start);
+        on_stack[start] = true;
+        call.push((start, 0usize));
+        while let Some(&(v, pos)) = call.last() {
+            if pos < edges[v].len() {
+                if let Some(top) = call.last_mut() {
+                    top.1 = pos + 1;
+                }
+                let w = edges[v][pos];
+                if index[w] == usize::MAX {
+                    index[w] = next;
+                    low[w] = next;
+                    next += 1;
+                    stack.push(w);
+                    on_stack[w] = true;
+                    call.push((w, 0));
+                } else if on_stack[w] {
+                    low[v] = low[v].min(index[w]);
+                }
+                continue;
+            }
+            call.pop();
+            if low[v] == index[v] {
+                mark_component(v, &mut stack, &mut on_stack, &mut cyclic, edges);
+            }
+            if let Some(&(parent, _)) = call.last() {
+                low[parent] = low[parent].min(low[v]);
+            }
+        }
+    }
+    cyclic
+}
+
+fn registered_initial(
+    reg: Option<&PropertyRegistration>,
+    current: CustomPropsId,
+    atom: AtomId,
+    pool: &mut StylePool,
+) -> CustomPropsId {
+    match reg.and_then(|reg| reg.initial_value.as_deref()) {
+        Some(init) => pool.set_custom_prop(current, atom, init),
+        None => pool.unset_custom_prop(current, atom),
+    }
+}
+
+fn apply_custom_wide(
+    wide: CssWideKeyword,
+    atom: AtomId,
+    reg: Option<&PropertyRegistration>,
+    current: CustomPropsId,
+    parent_custom: CustomPropsId,
+    pool: &mut StylePool,
+) -> CustomPropsId {
+    match wide {
+        CssWideKeyword::Inherit => inherit_custom_prop(pool, current, parent_custom, atom),
+        CssWideKeyword::Initial => registered_initial(reg, current, atom, pool),
+        _ => match reg {
+            Some(reg) if !reg.inherits => registered_initial(Some(reg), current, atom, pool),
+            _ => inherit_custom_prop(pool, current, parent_custom, atom),
+        },
+    }
+}
+
+fn restore_registered(
+    reg: &PropertyRegistration,
+    pool: &mut StylePool,
+    current: CustomPropsId,
+    atom: AtomId,
+) -> CustomPropsId {
+    registered_initial(Some(reg), current, atom, pool)
+}
+
 #[cold]
 #[inline(never)]
 fn apply_custom_pass<'a>(
@@ -1085,33 +1413,53 @@ fn apply_custom_pass<'a>(
     atoms: &mut CustomAtoms,
 ) {
     let is_root = state.parent == StyleId::INITIAL;
-    let parent_custom = state.box_style.custom_props;
+    let inherited_custom = state.box_style.custom_props;
+    let parent_custom = state.parent_box(pool).custom_props;
     if !registry.is_empty() {
         let cached = if is_root {
             None
         } else {
-            pool.cached_inherited_custom_props(parent_custom)
+            pool.cached_inherited_custom_props(inherited_custom)
         };
         if let Some(cached) = cached {
             state.box_style.custom_props = cached;
         } else {
             apply_registered_props(state, registry, is_root, pool);
             if !is_root {
-                pool.cache_inherited_custom_props(parent_custom, state.box_style.custom_props);
+                pool.cache_inherited_custom_props(inherited_custom, state.box_style.custom_props);
             }
         }
     }
     let is_custom = |entry: &&WinnerEntry| entry.property == PropertyId::Custom;
-    if set
+    let many_custom = set
         .entries
         .iter()
         .filter(is_custom)
         .nth(CUSTOM_VIEW_MIN)
-        .is_some()
-    {
+        .is_some();
+    if many_custom {
         pool.open_custom_prop_view(state.box_style.custom_props);
     }
-    for entry in set.entries.iter().filter(is_custom) {
+    let reg_map = if many_custom && registry.iter().len() > CEILING_MAP_MIN {
+        let mut map = FxHashMap::default();
+        for reg in registry.iter() {
+            map.insert(reg.name.as_str(), reg);
+        }
+        Some(map)
+    } else {
+        None
+    };
+    let seen_epoch = if many_custom {
+        state.cold.begin_custom_seen()
+    } else {
+        0
+    };
+    let mut chosen: SmallVec<[CustomChoice<'a, '_>; 8]> = SmallVec::new();
+    let mut ceilings: CeilingTable<AtomId> = CeilingTable::new();
+    for entry in set.entries.iter().rev() {
+        if entry.property != PropertyId::Custom {
+            continue;
+        }
         let Some(decl) = set.sources.decl(*entry) else {
             continue;
         };
@@ -1123,24 +1471,222 @@ fn apply_custom_pass<'a>(
             Some(_) => pool.intern_atom(name),
             None => atoms.get(decl.custom_id, name, pool),
         };
-        let current = state.box_style.custom_props;
-        let next = match parse_css_wide(decl.value) {
-            Some(CssWideKeyword::Initial) => pool.unset_custom_prop(current, atom),
-            Some(_) => {
-                let parent_custom = state.parent_box(pool).custom_props;
-                inherit_custom_prop(pool, current, parent_custom, atom)
-            }
-            None => match registry.get(name) {
-                Some(reg) => apply_typed_custom(decl.value, reg, current, atom, limits, pool),
-                None => {
-                    let kind = entry.src & !SRC_INDEX_MASK;
-                    let memo = matches!(kind, SRC_EAGER | SRC_LAZY).then_some(decl.custom_id);
-                    atoms.apply_value(memo, decl.value, current, atom, pool)
-                }
-            },
+        let already = if many_custom {
+            state.cold.custom_seen(atom, seen_epoch)
+        } else {
+            chosen.iter().any(|choice| choice.atom() == atom)
         };
-        state.box_style.custom_props = next;
+        if already {
+            continue;
+        }
+        if !ceilings.allows(atom, entry.key.origin_band(), entry.key.layer_key()) {
+            continue;
+        }
+        let wide = match parse_css_wide(decl.value) {
+            Some(CssWideKeyword::RevertRule) => continue,
+            Some(wide @ (CssWideKeyword::Revert | CssWideKeyword::RevertLayer)) => {
+                let (band, layer) = rollback_ceiling(entry.key, wide);
+                ceilings.set(atom, band, layer);
+                continue;
+            }
+            other => other,
+        };
+        let reg = match &reg_map {
+            Some(map) => map.get(name).copied(),
+            None => registry.get(name),
+        };
+        let choice = match wide {
+            Some(wide) => CustomChoice::Wide { atom, wide, reg },
+            None => {
+                let kind = entry.src & !SRC_INDEX_MASK;
+                let memo = matches!(kind, SRC_EAGER | SRC_LAZY).then_some(decl.custom_id);
+                CustomChoice::Value {
+                    atom,
+                    name,
+                    raw: decl.value,
+                    memo,
+                    reg,
+                }
+            }
+        };
+        if many_custom {
+            state.cold.mark_custom_seen(atom, seen_epoch);
+        }
+        chosen.push(choice);
     }
+    let mut current = state.box_style.custom_props;
+    for choice in chosen.iter().rev() {
+        if let CustomChoice::Wide { atom, wide, reg } = *choice {
+            current = apply_custom_wide(wide, atom, reg, current, parent_custom, pool);
+        }
+    }
+    state.box_style.custom_props = current;
+    let base_custom = current;
+    let has_substitution = chosen.iter().any(
+        |choice| matches!(*choice, CustomChoice::Value { raw, .. } if contains_substitution(raw)),
+    );
+    let current = if has_substitution {
+        apply_custom_graph(&chosen, base_custom, limits, pool, atoms)
+    } else {
+        apply_custom_literals(&chosen, base_custom, limits, pool, atoms)
+    };
+    state.box_style.custom_props = current;
+}
+
+fn apply_custom_literals<'a>(
+    chosen: &[CustomChoice<'a, '_>],
+    mut current: CustomPropsId,
+    limits: &StyleLimits,
+    pool: &mut StylePool,
+    atoms: &mut CustomAtoms,
+) -> CustomPropsId {
+    for choice in chosen.iter().rev() {
+        let CustomChoice::Value {
+            atom,
+            raw,
+            memo,
+            reg,
+            ..
+        } = *choice
+        else {
+            continue;
+        };
+        current = match reg {
+            Some(reg) if !PropertyRegistry::validate_value(reg.syntax, raw, limits) => {
+                restore_registered(reg, pool, current, atom)
+            }
+            Some(_) => pool.set_custom_prop(current, atom, raw),
+            None => atoms.apply_value(memo, raw, current, atom, pool),
+        };
+    }
+    current
+}
+
+fn apply_custom_graph<'a>(
+    chosen: &[CustomChoice<'a, '_>],
+    base_custom: CustomPropsId,
+    limits: &StyleLimits,
+    pool: &mut StylePool,
+    atoms: &mut CustomAtoms,
+) -> CustomPropsId {
+    let mut refs: Vec<&'a str> = Vec::new();
+    let (name_to_node, edges) = build_custom_graph(chosen, &mut refs);
+    let cyclic = find_cyclic_components(&edges);
+    let n = chosen.len();
+    let mut resolved: Vec<Option<ResolvedCustom<'a>>> = (0..n).map(|_| None).collect();
+    for index in 0..n {
+        if !cyclic[index] {
+            continue;
+        }
+        let CustomChoice::Value { reg, .. } = chosen[index] else {
+            continue;
+        };
+        resolved[index] = Some(invalid_custom(reg));
+    }
+    let mut remaining = vec![0usize; n];
+    let mut dependents: Vec<SmallVec<[usize; 2]>> = vec![SmallVec::new(); n];
+    for index in 0..n {
+        if cyclic[index] || !matches!(chosen[index], CustomChoice::Value { .. }) {
+            continue;
+        }
+        for &dep in edges[index].iter() {
+            if !cyclic[dep] && matches!(chosen[dep], CustomChoice::Value { .. }) {
+                remaining[index] += 1;
+                dependents[dep].push(index);
+            }
+        }
+    }
+    let mut queue: Vec<usize> = Vec::new();
+    for index in 0..n {
+        if !cyclic[index]
+            && matches!(chosen[index], CustomChoice::Value { .. })
+            && remaining[index] == 0
+        {
+            queue.push(index);
+        }
+    }
+    let mut element_produced = 0usize;
+    let mut head = 0usize;
+    while let Some(&index) = queue.get(head) {
+        head += 1;
+        let CustomChoice::Value { raw, reg, .. } = chosen[index] else {
+            continue;
+        };
+        let (outcome, produced_text) = {
+            let lookup = |lookup_name: &str| -> Option<&str> {
+                if let Some(&dep) = name_to_node.get(lookup_name) {
+                    return match resolved[dep].as_ref()? {
+                        ResolvedCustom::Value(value) => Some(value.as_str()),
+                        ResolvedCustom::Unset => None,
+                        ResolvedCustom::RestoreRegistered => {
+                            let CustomChoice::Value { reg: Some(reg), .. } = chosen[dep] else {
+                                return None;
+                            };
+                            registered_effective(reg)
+                        }
+                    };
+                }
+                let lookup_atom = pool.lookup_atom(lookup_name)?;
+                pool.get_custom_prop(base_custom, lookup_atom)
+            };
+            resolve_custom_value(raw, reg, &lookup, limits, &mut element_produced)
+        };
+        let outcome = if contains_substitution(raw) && !pool.charge_var_produced(produced_text) {
+            invalid_custom(reg)
+        } else {
+            outcome
+        };
+        resolved[index] = Some(outcome);
+        for &dependent in dependents[index].iter() {
+            remaining[dependent] = remaining[dependent].saturating_sub(1);
+            if remaining[dependent] == 0 {
+                queue.push(dependent);
+            }
+        }
+    }
+    let mut current = base_custom;
+    for index in (0..n).rev() {
+        let CustomChoice::Value {
+            atom,
+            raw,
+            memo,
+            reg,
+            ..
+        } = chosen[index]
+        else {
+            continue;
+        };
+        let outcome = resolved[index]
+            .take()
+            .unwrap_or_else(|| invalid_custom(reg));
+        current = match outcome {
+            ResolvedCustom::Unset => pool.unset_custom_prop(current, atom),
+            ResolvedCustom::RestoreRegistered => match reg {
+                Some(reg) => restore_registered(reg, pool, current, atom),
+                None => pool.unset_custom_prop(current, atom),
+            },
+            ResolvedCustom::Value(value) => {
+                let expanded = contains_substitution(raw);
+                match (reg, expanded) {
+                    (Some(reg), true) => {
+                        match pool.try_set_expanded_custom_prop(current, atom, value.as_str()) {
+                            Some(next) => next,
+                            None => restore_registered(reg, pool, current, atom),
+                        }
+                    }
+                    (Some(_), false) => pool.set_custom_prop(current, atom, value.as_str()),
+                    (None, true) => {
+                        match pool.try_set_expanded_custom_prop(current, atom, value.as_str()) {
+                            Some(next) => next,
+                            None => pool.unset_custom_prop(current, atom),
+                        }
+                    }
+                    (None, false) => atoms.apply_value(memo, value.as_str(), current, atom, pool),
+                }
+            }
+        };
+    }
+    current
 }
 
 fn inherit_custom_prop(
@@ -1186,20 +1732,52 @@ fn apply_registered_props(
     }
 }
 
-fn apply_typed_custom(
-    raw: &str,
-    reg: &PropertyRegistration,
-    current: CustomPropsId,
-    atom: AtomId,
+fn early_mask(prop: PropertyId) -> u8 {
+    match prop {
+        PropertyId::WritingMode => 1,
+        PropertyId::Direction => 2,
+        PropertyId::FontSize => 4,
+        PropertyId::FontFamily => 8,
+        PropertyId::ColorScheme => 16,
+        PropertyId::LineHeight => 32,
+        _ => 0,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_early_property<'a>(
+    state: &mut ApplyState,
+    set: WinnerSet<'_, 'a>,
+    early_indices: &[u32],
+    prop: PropertyId,
+    env: ResolveEnv,
     limits: &StyleLimits,
     pool: &mut StylePool,
-) -> CustomPropsId {
-    let mut scratch = String::new();
-    match resolve_var_or_unset(raw, current, limits, pool, &mut scratch) {
-        Some(value) if PropertyRegistry::validate_value(reg.syntax, value, limits) => {
-            pool.set_custom_prop(current, atom, value)
+    scratch: &mut ApplyScratch<'a>,
+) {
+    let mut ceilings: CeilingTable<PropertyId> = CeilingTable::new();
+    for &raw_idx in early_indices.iter().rev() {
+        let Some(entry) = set.entries.get(raw_idx as usize) else {
+            continue;
+        };
+        if entry.property != prop
+            || !ceilings.allows(prop, entry.key.origin_band(), entry.key.layer_key())
+        {
+            continue;
         }
-        _ => current,
+        if decide_early_entry(
+            state,
+            entry,
+            prop,
+            env,
+            limits,
+            pool,
+            scratch,
+            &mut ceilings,
+            set,
+        ) {
+            break;
+        }
     }
 }
 
@@ -1213,16 +1791,23 @@ fn apply_early_pass<'a>(
     pool: &mut StylePool,
     scratch: &mut ApplyScratch<'a>,
 ) {
+    let mut mask = 0u8;
     for &raw_idx in early_indices {
-        let idx = raw_idx as usize;
-        let Some(entry) = set.entries.get(idx) else {
-            continue;
-        };
-        if apply_early_compiled(state, entry, env, pool) {
-            continue;
+        if let Some(entry) = set.entries.get(raw_idx as usize) {
+            mask |= early_mask(entry.property);
         }
-        let cursor = WinnerCursor { set, idx };
-        apply_winner(state, entry, cursor, env, limits, pool, scratch);
+    }
+    let stage = [
+        PropertyId::WritingMode,
+        PropertyId::Direction,
+        PropertyId::FontSize,
+        PropertyId::FontFamily,
+        PropertyId::ColorScheme,
+    ];
+    for prop in stage {
+        if mask & early_mask(prop) != 0 {
+            apply_early_property(state, set, early_indices, prop, env, limits, pool, scratch);
+        }
     }
     if state.box_style.flags & FLAG_FONT_SIZE_DEFAULT != 0 {
         let pure_monospace = state.box_style.generic_family == GenericFamily::Monospace
@@ -1232,6 +1817,18 @@ fn apply_early_pass<'a>(
         } else if state.box_style.font_size == 13.0 {
             state.box_style.font_size = 16.0;
         }
+    }
+    if mask & early_mask(PropertyId::LineHeight) != 0 {
+        apply_early_property(
+            state,
+            set,
+            early_indices,
+            PropertyId::LineHeight,
+            env,
+            limits,
+            pool,
+            scratch,
+        );
     }
 }
 
@@ -1256,6 +1853,9 @@ fn apply_early_compiled(
             state.box_style.generic_family = generic;
             true
         }
+        (PropertyId::LineHeight, compiled) => {
+            apply_compiled(state, PropertyId::LineHeight, compiled, env, pool)
+        }
         _ => false,
     }
 }
@@ -1275,6 +1875,12 @@ fn apply_early_font_size(
         }
         CompiledValue::Rem(v) if v >= 0.0 && v.is_finite() => {
             ((f64::from(v) * f64::from(env.root_font_size)) as f32).max(0.0)
+        }
+        CompiledValue::Vw(v) if v >= 0.0 && v.is_finite() => {
+            ((f64::from(v) * f64::from(env.viewport_width) / 100.0) as f32).max(0.0)
+        }
+        CompiledValue::Vh(v) if v >= 0.0 && v.is_finite() => {
+            ((f64::from(v) * f64::from(env.viewport_height) / 100.0) as f32).max(0.0)
         }
         _ => return false,
     };
@@ -1314,40 +1920,60 @@ fn apply_early_resolved(
     ctx: &EvalContext,
     limits: &StyleLimits,
     pool: &mut StylePool,
-) {
+) -> bool {
     match prop {
-        PropertyId::WritingMode => {
-            if let Some(wm) = parse::parse_writing_mode(resolved) {
+        PropertyId::WritingMode => match parse::parse_writing_mode(resolved) {
+            Some(wm) => {
                 state.box_style.writing_mode = wm;
+                true
             }
-        }
-        PropertyId::Direction => {
-            if let Some(dir) = parse::parse_direction(resolved) {
+            None => false,
+        },
+        PropertyId::Direction => match parse::parse_direction(resolved) {
+            Some(dir) => {
                 state.box_style.direction = dir;
+                true
             }
-        }
+            None => false,
+        },
         PropertyId::FontSize => {
-            if let Some(px) =
-                parse::parse_font_size(resolved, state.parent_font_size(pool), ctx, limits)
-            {
-                state.box_style.font_size = px;
-                let default = resolved.trim_ascii().eq_ignore_ascii_case("medium");
-                state.box_style.flags = if default {
-                    state.box_style.flags | FLAG_FONT_SIZE_DEFAULT
-                } else {
-                    state.box_style.flags & !FLAG_FONT_SIZE_DEFAULT
-                };
+            match parse::parse_font_size(resolved, state.parent_font_size(pool), ctx, limits) {
+                Some(px) => {
+                    state.box_style.font_size = px;
+                    let default = resolved.trim_ascii().eq_ignore_ascii_case("medium");
+                    state.box_style.flags = if default {
+                        state.box_style.flags | FLAG_FONT_SIZE_DEFAULT
+                    } else {
+                        state.box_style.flags & !FLAG_FONT_SIZE_DEFAULT
+                    };
+                    true
+                }
+                None => false,
             }
         }
-        PropertyId::FontFamily => apply_font_family(state, resolved, pool),
-        PropertyId::ColorScheme => {
-            if let Some(bits) = parse::parse_color_scheme(resolved) {
+        PropertyId::FontFamily => {
+            apply_font_family(state, resolved, pool);
+            true
+        }
+        PropertyId::ColorScheme => match parse::parse_color_scheme(resolved) {
+            Some(bits) => {
                 let mask = FLAG_COLOR_SCHEME_MASK;
                 state.box_style.flags =
                     (state.box_style.flags & !mask) | (u32::from(bits) << FLAG_COLOR_SCHEME_SHIFT);
+                true
+            }
+            None => false,
+        },
+        PropertyId::LineHeight => {
+            match parse::parse_line_height(resolved, state.box_style.font_size, ctx, limits) {
+                Some(value) => {
+                    state.box_style.line_height = value;
+                    true
+                }
+                None => false,
             }
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -1366,7 +1992,7 @@ fn compiled_ctx(
     env: ResolveEnv,
     pool: &StylePool,
 ) -> EvalContext {
-    let font_size = if is_early_prop(prop) {
+    let font_size = if prop == PropertyId::FontSize {
         s.parent_font_size(pool)
     } else {
         s.box_style.font_size
@@ -1575,7 +2201,11 @@ fn apply_compiled_border_style(
         BorderBottomStyle => set(&mut s.paint_mut(pool).border_style[2], style),
         BorderLeftStyle => set(&mut s.paint_mut(pool).border_style[3], style),
         OutlineStyle => {
-            style == BorderStyle::Hidden || set(&mut s.paint_mut(pool).outline_style, style)
+            if style == BorderStyle::Hidden {
+                false
+            } else {
+                set(&mut s.paint_mut(pool).outline_style, style)
+            }
         }
         _ => false,
     }
@@ -1687,11 +2317,14 @@ fn apply_compiled_length(
     match prop {
         FontSize => {
             let size = match length {
-                LengthPct::Px(px) => px.max(0.0),
-                LengthPct::Pct(pct) => ctx.font_size * (pct / 100.0),
+                LengthPct::Px(px) if px >= 0.0 => px,
+                LengthPct::Pct(pct) if pct >= 0.0 => ctx.font_size * (pct / 100.0),
                 LengthPct::Calc { px, pct } => (px + ctx.font_size * pct / 100.0).max(0.0),
-                LengthPct::Expr(_) => return false,
+                _ => return false,
             };
+            if !size.is_finite() {
+                return false;
+            }
             s.box_style.font_size = size;
             s.box_style.flags &= !FLAG_FONT_SIZE_DEFAULT;
             return true;
@@ -1788,7 +2421,7 @@ fn set_length_pct(
             _ => false,
         },
         OutlineOffset => match length {
-            LengthPct::Px(px) if px >= 0.0 => set(&mut s.paint_mut(pool).outline_offset, px),
+            LengthPct::Px(px) if px.is_finite() => set(&mut s.paint_mut(pool).outline_offset, px),
             _ => false,
         },
         LetterSpacing => match length {
@@ -1832,7 +2465,7 @@ fn css_wide_candidate(trimmed: &str) -> bool {
     };
     matches!(
         (first | 0x20, trimmed.len()),
-        (b'i', 7) | (b'u', 5) | (b'r', 6) | (b'r', 12)
+        (b'i', 7) | (b'u', 5) | (b'r', 6) | (b'r', 12) | (b'r', 11)
     )
 }
 
@@ -1840,9 +2473,10 @@ fn apply_wide(state: &mut ApplyState, prop: PropertyId, wide: CssWideKeyword, po
     let use_parent = match wide {
         CssWideKeyword::Initial => false,
         CssWideKeyword::Inherit => true,
-        CssWideKeyword::Unset | CssWideKeyword::Revert | CssWideKeyword::RevertLayer => {
-            property_meta(prop).inherited
-        }
+        CssWideKeyword::Unset
+        | CssWideKeyword::Revert
+        | CssWideKeyword::RevertLayer
+        | CssWideKeyword::RevertRule => property_meta(prop).inherited,
     };
     let source = if use_parent {
         state.parent
@@ -1852,7 +2486,7 @@ fn apply_wide(state: &mut ApplyState, prop: PropertyId, wide: CssWideKeyword, po
     let b = pool.get(source);
     let r = pool.rare_layout(b.rare_layout);
     let p = pool.paint(b.paint);
-    copy_property(state, prop, b, r, p, pool);
+    copy_property(state, prop, b, r, p, pool, use_parent);
 }
 
 fn copy_property(
@@ -1862,6 +2496,7 @@ fn copy_property(
     r: &RareLayout,
     p: &PaintStyle,
     pool: &StylePool,
+    use_parent: bool,
 ) {
     use PropertyId::*;
     match prop {
@@ -1884,32 +2519,16 @@ fn copy_property(
         MarginBottom => s.box_style.margin[2] = b.margin[2],
         MarginLeft => s.box_style.margin[3] = b.margin[3],
         BorderTopWidth => {
-            s.specified_border_w[0] = if b.border_width[0] > 0.0 {
-                b.border_width[0]
-            } else {
-                3.0
-            }
+            s.specified_border_w[0] = if use_parent { b.border_width[0] } else { 3.0 };
         }
         BorderRightWidth => {
-            s.specified_border_w[1] = if b.border_width[1] > 0.0 {
-                b.border_width[1]
-            } else {
-                3.0
-            }
+            s.specified_border_w[1] = if use_parent { b.border_width[1] } else { 3.0 };
         }
         BorderBottomWidth => {
-            s.specified_border_w[2] = if b.border_width[2] > 0.0 {
-                b.border_width[2]
-            } else {
-                3.0
-            }
+            s.specified_border_w[2] = if use_parent { b.border_width[2] } else { 3.0 };
         }
         BorderLeftWidth => {
-            s.specified_border_w[3] = if b.border_width[3] > 0.0 {
-                b.border_width[3]
-            } else {
-                3.0
-            }
+            s.specified_border_w[3] = if use_parent { b.border_width[3] } else { 3.0 };
         }
         OverflowX => s.box_style.overflow_x = b.overflow_x,
         OverflowY => s.box_style.overflow_y = b.overflow_y,
@@ -1942,7 +2561,7 @@ fn copy_property(
         WordBreak => s.box_style.word_break = b.word_break,
         OverflowWrap => s.box_style.overflow_wrap = b.overflow_wrap,
         LineBreak => s.box_style.line_break = b.line_break,
-        _ => copy_rare_or_paint(s, prop, b, r, p, pool),
+        _ => copy_rare_or_paint(s, prop, b, r, p, pool, use_parent),
     }
 }
 
@@ -1953,6 +2572,7 @@ fn copy_rare_or_paint(
     r: &RareLayout,
     p: &PaintStyle,
     pool: &StylePool,
+    use_parent: bool,
 ) {
     use PropertyId::*;
     match prop {
@@ -2144,11 +2764,7 @@ fn copy_rare_or_paint(
             s.paint_mut(pool).border_radius[3] = p.border_radius[3];
         }
         OutlineWidth => {
-            s.specified_outline_w = if p.outline_width > 0.0 {
-                p.outline_width
-            } else {
-                3.0
-            };
+            s.specified_outline_w = if use_parent { p.outline_width } else { 3.0 };
         }
         OutlineStyle => {
             s.paint_mut(pool).outline_style = p.outline_style;
@@ -2211,120 +2827,90 @@ fn apply_one(
     env: ResolveEnv,
     limits: &StyleLimits,
     pool: &mut StylePool,
-) {
+) -> bool {
     use PropertyId::*;
     match prop {
-        Display => {
-            if let Some((x, webkit_box)) = parse::parse_display(v) {
+        Display => match parse::parse_display(v) {
+            Some((x, webkit_box)) => {
                 s.box_style.display = x;
                 if webkit_box {
                     s.box_style.flags |= FLAG_WEBKIT_BOX;
                 } else {
                     s.box_style.flags &= !FLAG_WEBKIT_BOX;
                 }
+                true
             }
+            None => false,
+        },
+        Position => assign_some!(s.box_style.position, parse::parse_position(v)),
+        Float => assign_some!(
+            s.box_style.float,
+            parse::parse_float(v, s.box_style.direction)
+        ),
+        Clear => assign_some!(
+            s.box_style.clear,
+            parse::parse_clear(v, s.box_style.direction)
+        ),
+        BoxSizing => assign_some!(s.box_style.box_sizing, parse::parse_box_sizing(v)),
+        TextOrientation => assign_some!(
+            s.box_style.text_orientation,
+            parse::parse_text_orientation(v)
+        ),
+        Width => assign_some!(
+            s.box_style.width,
+            parse::parse_length_pct_auto(v, ctx, limits, pool, prop)
+        ),
+        Height => assign_some!(
+            s.box_style.height,
+            parse::parse_length_pct_auto(v, ctx, limits, pool, prop)
+        ),
+        MarginTop => assign_some!(
+            s.box_style.margin[0],
+            parse::parse_length_pct_auto(v, ctx, limits, pool, prop)
+        ),
+        MarginRight => assign_some!(
+            s.box_style.margin[1],
+            parse::parse_length_pct_auto(v, ctx, limits, pool, prop)
+        ),
+        MarginBottom => assign_some!(
+            s.box_style.margin[2],
+            parse::parse_length_pct_auto(v, ctx, limits, pool, prop)
+        ),
+        MarginLeft => assign_some!(
+            s.box_style.margin[3],
+            parse::parse_length_pct_auto(v, ctx, limits, pool, prop)
+        ),
+        BorderTopWidth => assign_some!(
+            s.specified_border_w[0],
+            parse::parse_border_width(v, ctx, limits)
+        ),
+        BorderRightWidth => assign_some!(
+            s.specified_border_w[1],
+            parse::parse_border_width(v, ctx, limits)
+        ),
+        BorderBottomWidth => assign_some!(
+            s.specified_border_w[2],
+            parse::parse_border_width(v, ctx, limits)
+        ),
+        BorderLeftWidth => assign_some!(
+            s.specified_border_w[3],
+            parse::parse_border_width(v, ctx, limits)
+        ),
+        OverflowX => assign_some!(s.box_style.overflow_x, parse::parse_overflow(v)),
+        OverflowY => assign_some!(s.box_style.overflow_y, parse::parse_overflow(v)),
+        LineHeight => assign_some!(
+            s.box_style.line_height,
+            parse::parse_line_height(v, s.box_style.font_size, ctx, limits)
+        ),
+        FontFamily => {
+            apply_font_family(s, v, pool);
+            true
         }
-        Position => {
-            if let Some(x) = parse::parse_position(v) {
-                s.box_style.position = x;
-            }
-        }
-        Float => {
-            if let Some(x) = parse::parse_float(v, s.box_style.direction) {
-                s.box_style.float = x;
-            }
-        }
-        Clear => {
-            if let Some(x) = parse::parse_clear(v, s.box_style.direction) {
-                s.box_style.clear = x;
-            }
-        }
-        BoxSizing => {
-            if let Some(x) = parse::parse_box_sizing(v) {
-                s.box_style.box_sizing = x;
-            }
-        }
-        TextOrientation => {
-            if let Some(x) = parse::parse_text_orientation(v) {
-                s.box_style.text_orientation = x;
-            }
-        }
-        Width => {
-            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits, pool, prop) {
-                s.box_style.width = x;
-            }
-        }
-        Height => {
-            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits, pool, prop) {
-                s.box_style.height = x;
-            }
-        }
-        MarginTop => {
-            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits, pool, prop) {
-                s.box_style.margin[0] = x;
-            }
-        }
-        MarginRight => {
-            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits, pool, prop) {
-                s.box_style.margin[1] = x;
-            }
-        }
-        MarginBottom => {
-            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits, pool, prop) {
-                s.box_style.margin[2] = x;
-            }
-        }
-        MarginLeft => {
-            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits, pool, prop) {
-                s.box_style.margin[3] = x;
-            }
-        }
-        BorderTopWidth => {
-            if let Some(x) = parse::parse_border_width(v, ctx, limits) {
-                s.specified_border_w[0] = x;
-            }
-        }
-        BorderRightWidth => {
-            if let Some(x) = parse::parse_border_width(v, ctx, limits) {
-                s.specified_border_w[1] = x;
-            }
-        }
-        BorderBottomWidth => {
-            if let Some(x) = parse::parse_border_width(v, ctx, limits) {
-                s.specified_border_w[2] = x;
-            }
-        }
-        BorderLeftWidth => {
-            if let Some(x) = parse::parse_border_width(v, ctx, limits) {
-                s.specified_border_w[3] = x;
-            }
-        }
-        OverflowX => {
-            if let Some(x) = parse::parse_overflow(v) {
-                s.box_style.overflow_x = x;
-            }
-        }
-        OverflowY => {
-            if let Some(x) = parse::parse_overflow(v) {
-                s.box_style.overflow_y = x;
-            }
-        }
-        LineHeight => {
-            if let Some(x) = parse::parse_line_height(v, s.box_style.font_size, ctx, limits) {
-                s.box_style.line_height = x;
-            }
-        }
-        FontFamily => apply_font_family(s, v, pool),
-        FontWeight => {
-            if let Some(x) = parse::parse_font_weight(v, s.parent_box(pool).font_weight) {
-                s.box_style.font_weight = x;
-            }
-        }
-        FontStyle => {
-            if let Some(x) = parse::parse_font_style(v) {
-                s.box_style.font_style = x;
-            }
-        }
+        FontWeight => assign_some!(
+            s.box_style.font_weight,
+            parse::parse_font_weight(v, s.parent_box(pool).font_weight)
+        ),
+        FontStyle => assign_some!(s.box_style.font_style, parse::parse_font_style(v)),
         TextAlign => {
             if parse::is_internal_center(v) {
                 let parent = s.parent_box(pool).text_align;
@@ -2333,51 +2919,41 @@ fn apply_one(
                 } else {
                     parent
                 };
-            } else if let Some(x) = parse::parse_text_align(v) {
-                s.box_style.text_align = x;
+                true
+            } else {
+                assign_some!(s.box_style.text_align, parse::parse_text_align(v))
             }
         }
-        WhiteSpaceCollapse => {
-            if let Some(x) = parse::parse_white_space_collapse(v) {
+        WhiteSpaceCollapse => match parse::parse_white_space_collapse(v) {
+            Some(x) => {
                 set_ws_collapse(&mut s.box_style.flags, x);
+                true
             }
-        }
-        TextWrapMode => {
-            if let Some(x) = parse::parse_text_wrap_mode(v) {
+            None => false,
+        },
+        TextWrapMode => match parse::parse_text_wrap_mode(v) {
+            Some(x) => {
                 set_ws_mode(&mut s.box_style.flags, x);
+                true
             }
-        }
-        TextWrapStyle => {
-            if let Some(x) = parse::parse_text_wrap(v) {
-                s.box_style.text_wrap = x;
-            }
-        }
-        WordBreak => {
-            if let Some(x) = parse::parse_word_break(v) {
-                s.box_style.word_break = x;
-            }
-        }
-        OverflowWrap => {
-            if let Some(x) = parse::parse_overflow_wrap(v) {
-                s.box_style.overflow_wrap = x;
-            }
-        }
-        LineBreak => {
-            if let Some(x) = parse::parse_line_break(v) {
-                s.box_style.line_break = x;
-            }
-        }
-        ContainerType => {
-            if let Some(x) = parse::parse_container_type(v) {
-                s.rare_mut(pool).container_type = x;
-            }
-        }
-        ContainerName => {
-            if let Some(names) = parse::parse_container_name(v) {
+            None => false,
+        },
+        TextWrapStyle => assign_some!(s.box_style.text_wrap, parse::parse_text_wrap(v)),
+        WordBreak => assign_some!(s.box_style.word_break, parse::parse_word_break(v)),
+        OverflowWrap => assign_some!(s.box_style.overflow_wrap, parse::parse_overflow_wrap(v)),
+        LineBreak => assign_some!(s.box_style.line_break, parse::parse_line_break(v)),
+        ContainerType => assign_some!(
+            s.rare_mut(pool).container_type,
+            parse::parse_container_type(v)
+        ),
+        ContainerName => match parse::parse_container_name(v) {
+            Some(names) => {
                 let id = pool.intern_font_families(names);
                 s.rare_mut(pool).container_name = id;
+                true
             }
-        }
+            None => false,
+        },
         _ => apply_rare_or_paint(s, prop, v, ctx, env, limits, pool),
     }
 }
@@ -2392,165 +2968,115 @@ fn apply_rare_or_paint(
     env: ResolveEnv,
     limits: &StyleLimits,
     pool: &mut StylePool,
-) {
+) -> bool {
     use PropertyId::*;
     match prop {
-        PaddingTop => {
-            if let Some(x) = parse::parse_length_pct(v, ctx, limits, pool, prop) {
-                s.rare_mut(pool).padding[0] = x;
-            }
-        }
-        PaddingRight => {
-            if let Some(x) = parse::parse_length_pct(v, ctx, limits, pool, prop) {
-                s.rare_mut(pool).padding[1] = x;
-            }
-        }
-        PaddingBottom => {
-            if let Some(x) = parse::parse_length_pct(v, ctx, limits, pool, prop) {
-                s.rare_mut(pool).padding[2] = x;
-            }
-        }
-        PaddingLeft => {
-            if let Some(x) = parse::parse_length_pct(v, ctx, limits, pool, prop) {
-                s.rare_mut(pool).padding[3] = x;
-            }
-        }
-        Top => {
-            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits, pool, prop) {
-                s.rare_mut(pool).inset[0] = x;
-            }
-        }
-        Right => {
-            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits, pool, prop) {
-                s.rare_mut(pool).inset[1] = x;
-            }
-        }
-        Bottom => {
-            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits, pool, prop) {
-                s.rare_mut(pool).inset[2] = x;
-            }
-        }
-        Left => {
-            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits, pool, prop) {
-                s.rare_mut(pool).inset[3] = x;
-            }
-        }
-        MinWidth => {
-            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits, pool, prop) {
-                s.rare_mut(pool).min_width = x;
-            }
-        }
-        MinHeight => {
-            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits, pool, prop) {
-                s.rare_mut(pool).min_height = x;
-            }
-        }
-        MaxWidth => {
-            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits, pool, prop) {
-                s.rare_mut(pool).max_width = x;
-            }
-        }
-        MaxHeight => {
-            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits, pool, prop) {
-                s.rare_mut(pool).max_height = x;
-            }
-        }
-        AspectRatio => {
-            if let Some(x) = parse::parse_aspect_ratio(v) {
-                s.rare_mut(pool).aspect_ratio = x;
-            }
-        }
+        PaddingTop => assign_some!(
+            s.rare_mut(pool).padding[0],
+            parse::parse_length_pct(v, ctx, limits, pool, prop)
+        ),
+        PaddingRight => assign_some!(
+            s.rare_mut(pool).padding[1],
+            parse::parse_length_pct(v, ctx, limits, pool, prop)
+        ),
+        PaddingBottom => assign_some!(
+            s.rare_mut(pool).padding[2],
+            parse::parse_length_pct(v, ctx, limits, pool, prop)
+        ),
+        PaddingLeft => assign_some!(
+            s.rare_mut(pool).padding[3],
+            parse::parse_length_pct(v, ctx, limits, pool, prop)
+        ),
+        Top => assign_some!(
+            s.rare_mut(pool).inset[0],
+            parse::parse_length_pct_auto(v, ctx, limits, pool, prop)
+        ),
+        Right => assign_some!(
+            s.rare_mut(pool).inset[1],
+            parse::parse_length_pct_auto(v, ctx, limits, pool, prop)
+        ),
+        Bottom => assign_some!(
+            s.rare_mut(pool).inset[2],
+            parse::parse_length_pct_auto(v, ctx, limits, pool, prop)
+        ),
+        Left => assign_some!(
+            s.rare_mut(pool).inset[3],
+            parse::parse_length_pct_auto(v, ctx, limits, pool, prop)
+        ),
+        MinWidth => assign_some!(
+            s.rare_mut(pool).min_width,
+            parse::parse_length_pct_auto(v, ctx, limits, pool, prop)
+        ),
+        MinHeight => assign_some!(
+            s.rare_mut(pool).min_height,
+            parse::parse_length_pct_auto(v, ctx, limits, pool, prop)
+        ),
+        MaxWidth => assign_some!(
+            s.rare_mut(pool).max_width,
+            parse::parse_length_pct_auto(v, ctx, limits, pool, prop)
+        ),
+        MaxHeight => assign_some!(
+            s.rare_mut(pool).max_height,
+            parse::parse_length_pct_auto(v, ctx, limits, pool, prop)
+        ),
+        AspectRatio => assign_some!(s.rare_mut(pool).aspect_ratio, parse::parse_aspect_ratio(v)),
         ZIndex => {
             if v.trim_ascii().eq_ignore_ascii_case("auto") {
                 s.rare_mut(pool).z_index = None;
-            } else if let Some(x) = parse::parse_integer(v, ctx, limits) {
-                s.rare_mut(pool).z_index = Some(x);
+                true
+            } else {
+                assign_some!(
+                    s.rare_mut(pool).z_index,
+                    parse::parse_integer(v, ctx, limits).map(Some)
+                )
             }
         }
-        Order => {
-            if let Some(x) = parse::parse_integer(v, ctx, limits) {
-                s.rare_mut(pool).order = x;
+        Order => assign_some!(s.rare_mut(pool).order, parse::parse_integer(v, ctx, limits)),
+        FlexDirection => assign_some!(
+            s.rare_mut(pool).flex_direction,
+            parse::parse_flex_direction(v)
+        ),
+        BoxOrient => assign_some!(
+            s.rare_mut(pool).box_orient_vertical,
+            parse::parse_box_orient(v)
+        ),
+        LineClamp => assign_some!(
+            s.rare_mut(pool).line_clamp,
+            parse::parse_line_clamp(v, ctx, limits)
+        ),
+        FlexWrap => assign_some!(s.rare_mut(pool).flex_wrap, parse::parse_flex_wrap(v)),
+        FlexGrow => match parse::parse_number(v, ctx, limits) {
+            Some(x) if x >= 0.0 && x.is_finite() => {
+                s.rare_mut(pool).flex_grow = x;
+                true
             }
-        }
-        FlexDirection => {
-            if let Some(x) = parse::parse_flex_direction(v) {
-                s.rare_mut(pool).flex_direction = x;
+            _ => false,
+        },
+        FlexShrink => match parse::parse_number(v, ctx, limits) {
+            Some(x) if x >= 0.0 && x.is_finite() => {
+                s.rare_mut(pool).flex_shrink = x;
+                true
             }
-        }
-        BoxOrient => {
-            if let Some(x) = parse::parse_box_orient(v) {
-                s.rare_mut(pool).box_orient_vertical = x;
-            }
-        }
-        LineClamp => {
-            if let Some(x) = parse::parse_line_clamp(v, ctx, limits) {
-                s.rare_mut(pool).line_clamp = x;
-            }
-        }
-        FlexWrap => {
-            if let Some(x) = parse::parse_flex_wrap(v) {
-                s.rare_mut(pool).flex_wrap = x;
-            }
-        }
-        FlexGrow => {
-            if let Some(x) = parse::parse_number(v, ctx, limits) {
-                if x >= 0.0 && x.is_finite() {
-                    s.rare_mut(pool).flex_grow = x;
-                }
-            }
-        }
-        FlexShrink => {
-            if let Some(x) = parse::parse_number(v, ctx, limits) {
-                if x >= 0.0 && x.is_finite() {
-                    s.rare_mut(pool).flex_shrink = x;
-                }
-            }
-        }
-        FlexBasis => {
-            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits, pool, prop) {
-                s.rare_mut(pool).flex_basis = x;
-            }
-        }
-        AlignItems => {
-            if let Some(x) = parse::parse_align(v) {
-                s.rare_mut(pool).align_items = x;
-            }
-        }
-        AlignSelf => {
-            if let Some(x) = parse::parse_align(v) {
-                s.rare_mut(pool).align_self = x;
-            }
-        }
-        AlignContent => {
-            if let Some(x) = parse::parse_align(v) {
-                s.rare_mut(pool).align_content = x;
-            }
-        }
-        JustifyContent => {
-            if let Some(x) = parse::parse_align(v) {
-                s.rare_mut(pool).justify_content = x;
-            }
-        }
-        JustifyItems => {
-            if let Some(x) = parse::parse_align(v) {
-                s.rare_mut(pool).justify_items = x;
-            }
-        }
-        JustifySelf => {
-            if let Some(x) = parse::parse_align(v) {
-                s.rare_mut(pool).justify_self = x;
-            }
-        }
-        RowGap => {
-            if let Some(x) = parse::parse_length_pct(v, ctx, limits, pool, prop) {
-                s.rare_mut(pool).row_gap = x;
-            }
-        }
-        ColumnGap => {
-            if let Some(x) = parse::parse_length_pct(v, ctx, limits, pool, prop) {
-                s.rare_mut(pool).column_gap = x;
-            }
-        }
+            _ => false,
+        },
+        FlexBasis => assign_some!(
+            s.rare_mut(pool).flex_basis,
+            parse::parse_length_pct_auto(v, ctx, limits, pool, prop)
+        ),
+        AlignItems => assign_some!(s.rare_mut(pool).align_items, parse::parse_align(v)),
+        AlignSelf => assign_some!(s.rare_mut(pool).align_self, parse::parse_align(v)),
+        AlignContent => assign_some!(s.rare_mut(pool).align_content, parse::parse_align(v)),
+        JustifyContent => assign_some!(s.rare_mut(pool).justify_content, parse::parse_align(v)),
+        JustifyItems => assign_some!(s.rare_mut(pool).justify_items, parse::parse_align(v)),
+        JustifySelf => assign_some!(s.rare_mut(pool).justify_self, parse::parse_align(v)),
+        RowGap => assign_some!(
+            s.rare_mut(pool).row_gap,
+            parse::parse_length_pct(v, ctx, limits, pool, prop)
+        ),
+        ColumnGap => assign_some!(
+            s.rare_mut(pool).column_gap,
+            parse::parse_length_pct(v, ctx, limits, pool, prop)
+        ),
         _ => apply_cold_rare_or_paint(s, prop, v, ctx, env, limits, pool),
     }
 }
@@ -2565,68 +3091,52 @@ fn apply_cold_rare_or_paint(
     env: ResolveEnv,
     limits: &StyleLimits,
     pool: &mut StylePool,
-) {
+) -> bool {
     use PropertyId::*;
     match prop {
-        TableLayout => {
-            if let Some(x) = parse::parse_table_layout(v) {
-                s.rare_mut(pool).table_layout = x;
-            }
-        }
-        BorderCollapse => {
-            if let Some(x) = parse::parse_border_collapse(v) {
-                s.rare_mut(pool).border_collapse = x;
-            }
-        }
+        TableLayout => assign_some!(s.rare_mut(pool).table_layout, parse::parse_table_layout(v)),
+        BorderCollapse => assign_some!(
+            s.rare_mut(pool).border_collapse,
+            parse::parse_border_collapse(v)
+        ),
         BorderSpacing => apply_border_spacing(s, v, ctx, limits, pool),
-        CaptionSide => {
-            if let Some(x) = parse::parse_caption_side(v) {
-                s.rare_mut(pool).caption_side = x;
+        CaptionSide => assign_some!(s.rare_mut(pool).caption_side, parse::parse_caption_side(v)),
+        LetterSpacing => assign_some!(
+            s.rare_mut(pool).letter_spacing,
+            parse_spacing(v, ctx, limits)
+        ),
+        WordSpacing => assign_some!(s.rare_mut(pool).word_spacing, parse_spacing(v, ctx, limits)),
+        TextIndent => assign_some!(
+            s.rare_mut(pool).text_indent,
+            parse::parse_length_pct(v, ctx, limits, pool, prop)
+        ),
+        TabSize => match v.trim_ascii().parse::<f32>() {
+            Ok(x) if x >= 0.0 && x.is_finite() => {
+                s.rare_mut(pool).tab_size = x;
+                true
             }
-        }
-        LetterSpacing => {
-            if let Some(x) = parse_spacing(v, ctx, limits) {
-                s.rare_mut(pool).letter_spacing = x;
-            }
-        }
-        WordSpacing => {
-            if let Some(x) = parse_spacing(v, ctx, limits) {
-                s.rare_mut(pool).word_spacing = x;
-            }
-        }
-        TextIndent => {
-            if let Some(x) = parse::parse_length_pct(v, ctx, limits, pool, prop) {
-                s.rare_mut(pool).text_indent = x;
-            }
-        }
-        TabSize => {
-            if let Ok(x) = v.trim_ascii().parse::<f32>() {
-                if x >= 0.0 && x.is_finite() {
-                    s.rare_mut(pool).tab_size = x;
-                }
-            }
-        }
-        ListStyleType => {
-            if let Some(x) = parse::parse_list_style_type(v) {
-                s.rare_mut(pool).list_style_type = x;
-            }
-        }
+            _ => false,
+        },
+        ListStyleType => assign_some!(
+            s.rare_mut(pool).list_style_type,
+            parse::parse_list_style_type(v)
+        ),
         ColumnCount => apply_column_count(s, v, pool),
         ColumnWidth => apply_column_width(s, v, ctx, limits, pool),
-        Orphans => {
-            if let Ok(x) = v.trim_ascii().parse::<u8>() {
-                if x >= 1 {
-                    s.rare_mut(pool).orphans = x;
-                }
+        Orphans => match v.trim_ascii().parse::<u8>() {
+            Ok(x) if x >= 1 => {
+                s.rare_mut(pool).orphans = x;
+                true
             }
-        }
-        Widows => {
-            if let Ok(x) = v.trim_ascii().parse::<u8>() {
-                if x >= 1 {
-                    s.rare_mut(pool).widows = x;
-                }
+            _ => false,
+        },
+        Widows => match v.trim_ascii().parse::<u8>() {
+            Ok(x) if x >= 1 => {
+                s.rare_mut(pool).widows = x;
+                true
             }
-        }
+            _ => false,
+        },
         _ => apply_paint(s, prop, v, ctx, env, limits, pool),
     }
 }
@@ -2641,43 +3151,35 @@ fn apply_paint(
     env: ResolveEnv,
     limits: &StyleLimits,
     pool: &mut StylePool,
-) {
+) -> bool {
     use PropertyId::*;
     match prop {
         Color => {
             let parent_color = s.parent_paint(pool).color;
-            if let Some(opt) = parse::resolve_color_value(v, env.dark_mode, parent_color) {
-                s.paint_mut(pool).color = opt.unwrap_or(parent_color);
+            match parse::resolve_color_value(v, env.dark_mode, parent_color) {
+                Some(opt) => {
+                    s.paint_mut(pool).color = opt.unwrap_or(parent_color);
+                    true
+                }
+                None => false,
             }
         }
-        BackgroundColor => {
-            if let Some(opt) = parse::resolve_color_value(v, env.dark_mode, Rgba8::TRANSPARENT) {
+        BackgroundColor => match parse::resolve_color_value(v, env.dark_mode, Rgba8::TRANSPARENT) {
+            Some(opt) => {
                 match opt {
                     Some(c) => {
                         s.bg_is_current = false;
                         s.paint_mut(pool).background_color = c;
                     }
-                    None => {
-                        s.bg_is_current = true;
-                    }
+                    None => s.bg_is_current = true,
                 }
+                true
             }
-        }
-        Opacity => {
-            if let Some(x) = parse_opacity(v, ctx, limits) {
-                s.paint_mut(pool).opacity = x;
-            }
-        }
-        Visibility => {
-            if let Some(x) = parse::parse_visibility(v) {
-                s.paint_mut(pool).visibility = x;
-            }
-        }
-        MixBlendMode => {
-            if let Some(x) = parse::parse_blend_mode(v) {
-                s.paint_mut(pool).mix_blend_mode = x;
-            }
-        }
+            None => false,
+        },
+        Opacity => assign_some!(s.paint_mut(pool).opacity, parse_opacity(v, ctx, limits)),
+        Visibility => assign_some!(s.paint_mut(pool).visibility, parse::parse_visibility(v)),
+        MixBlendMode => assign_some!(s.paint_mut(pool).mix_blend_mode, parse::parse_blend_mode(v)),
         BorderTopColor => apply_opt_color(&mut s.paint_mut(pool).border_color[0], v, env.dark_mode),
         BorderRightColor => {
             apply_opt_color(&mut s.paint_mut(pool).border_color[1], v, env.dark_mode)
@@ -2688,67 +3190,58 @@ fn apply_paint(
         BorderLeftColor => {
             apply_opt_color(&mut s.paint_mut(pool).border_color[3], v, env.dark_mode)
         }
-        BorderTopStyle => {
-            if let Some(x) = parse::parse_border_style(v) {
-                s.paint_mut(pool).border_style[0] = x;
-            }
-        }
-        BorderRightStyle => {
-            if let Some(x) = parse::parse_border_style(v) {
-                s.paint_mut(pool).border_style[1] = x;
-            }
-        }
-        BorderBottomStyle => {
-            if let Some(x) = parse::parse_border_style(v) {
-                s.paint_mut(pool).border_style[2] = x;
-            }
-        }
-        BorderLeftStyle => {
-            if let Some(x) = parse::parse_border_style(v) {
-                s.paint_mut(pool).border_style[3] = x;
-            }
-        }
-        BorderTopLeftRadius => {
-            if let Some(x) = parse::parse_length_pct(v, ctx, limits, pool, prop) {
-                s.paint_mut(pool).border_radius[0] = x;
-            }
-        }
-        BorderTopRightRadius => {
-            if let Some(x) = parse::parse_length_pct(v, ctx, limits, pool, prop) {
-                s.paint_mut(pool).border_radius[1] = x;
-            }
-        }
-        BorderBottomRightRadius => {
-            if let Some(x) = parse::parse_length_pct(v, ctx, limits, pool, prop) {
-                s.paint_mut(pool).border_radius[2] = x;
-            }
-        }
-        BorderBottomLeftRadius => {
-            if let Some(x) = parse::parse_length_pct(v, ctx, limits, pool, prop) {
-                s.paint_mut(pool).border_radius[3] = x;
-            }
-        }
-        OutlineWidth => {
-            if let Some(x) = parse::parse_border_width(v, ctx, limits) {
-                s.specified_outline_w = x;
-            }
-        }
-        OutlineStyle => {
-            if let Some(x) = parse::parse_border_style(v).filter(|s| *s != BorderStyle::Hidden) {
+        BorderTopStyle => assign_some!(
+            s.paint_mut(pool).border_style[0],
+            parse::parse_border_style(v)
+        ),
+        BorderRightStyle => assign_some!(
+            s.paint_mut(pool).border_style[1],
+            parse::parse_border_style(v)
+        ),
+        BorderBottomStyle => assign_some!(
+            s.paint_mut(pool).border_style[2],
+            parse::parse_border_style(v)
+        ),
+        BorderLeftStyle => assign_some!(
+            s.paint_mut(pool).border_style[3],
+            parse::parse_border_style(v)
+        ),
+        BorderTopLeftRadius => assign_some!(
+            s.paint_mut(pool).border_radius[0],
+            parse::parse_length_pct(v, ctx, limits, pool, prop)
+        ),
+        BorderTopRightRadius => assign_some!(
+            s.paint_mut(pool).border_radius[1],
+            parse::parse_length_pct(v, ctx, limits, pool, prop)
+        ),
+        BorderBottomRightRadius => assign_some!(
+            s.paint_mut(pool).border_radius[2],
+            parse::parse_length_pct(v, ctx, limits, pool, prop)
+        ),
+        BorderBottomLeftRadius => assign_some!(
+            s.paint_mut(pool).border_radius[3],
+            parse::parse_length_pct(v, ctx, limits, pool, prop)
+        ),
+        OutlineWidth => assign_some!(
+            s.specified_outline_w,
+            parse::parse_border_width(v, ctx, limits)
+        ),
+        OutlineStyle => match parse::parse_border_style(v).filter(|s| *s != BorderStyle::Hidden) {
+            Some(x) => {
                 s.paint_mut(pool).outline_style = x;
+                true
             }
-        }
+            None => false,
+        },
         OutlineColor => apply_opt_color(&mut s.paint_mut(pool).outline_color, v, env.dark_mode),
-        OutlineOffset => {
-            if let Some(x) = parse::parse_px_non_neg(v, ctx, limits) {
-                s.paint_mut(pool).outline_offset = x;
-            }
-        }
-        TextDecorationLine => {
-            if let Some(x) = parse::parse_text_decoration_line(v) {
-                s.paint_mut(pool).text_decoration_line = x;
-            }
-        }
+        OutlineOffset => assign_some!(
+            s.paint_mut(pool).outline_offset,
+            parse::parse_px(v, ctx, limits)
+        ),
+        TextDecorationLine => assign_some!(
+            s.paint_mut(pool).text_decoration_line,
+            parse::parse_text_decoration_line(v)
+        ),
         TextDecorationColor => apply_opt_color(
             &mut s.paint_mut(pool).text_decoration_color,
             v,
@@ -2768,74 +3261,82 @@ fn apply_extras(
     env: ResolveEnv,
     limits: &StyleLimits,
     pool: &mut StylePool,
-) {
+) -> bool {
     use PropertyId::*;
     match prop {
-        Content => s.cssom_extra_mut(pool).content = Some(v.trim_ascii().to_owned()),
-        GridTemplateColumns => {
-            if let Some(x) = grid::parse_track_list(v, ctx, limits) {
-                s.grid_mut(pool).template_columns = x;
-            }
+        Content => {
+            s.cssom_extra_mut(pool).content = Some(v.trim_ascii().to_owned());
+            true
         }
-        GridTemplateRows => {
-            if let Some(x) = grid::parse_track_list(v, ctx, limits) {
-                s.grid_mut(pool).template_rows = x;
-            }
-        }
-        GridAutoColumns => {
-            if let Some(x) = parse_auto_tracks(v, ctx, limits) {
-                s.grid_mut(pool).auto_columns = x;
-            }
-        }
-        GridAutoRows => {
-            if let Some(x) = parse_auto_tracks(v, ctx, limits) {
-                s.grid_mut(pool).auto_rows = x;
-            }
-        }
-        GridAutoFlow => {
-            if let Some(x) = grid::parse_grid_auto_flow(v) {
-                s.grid_mut(pool).auto_flow = x;
-            }
-        }
+        GridTemplateColumns => assign_some!(
+            s.grid_mut(pool).template_columns,
+            grid::parse_track_list(v, ctx, limits)
+        ),
+        GridTemplateRows => assign_some!(
+            s.grid_mut(pool).template_rows,
+            grid::parse_track_list(v, ctx, limits)
+        ),
+        GridAutoColumns => assign_some!(
+            s.grid_mut(pool).auto_columns,
+            parse_auto_tracks(v, ctx, limits)
+        ),
+        GridAutoRows => assign_some!(
+            s.grid_mut(pool).auto_rows,
+            parse_auto_tracks(v, ctx, limits)
+        ),
+        GridAutoFlow => assign_some!(s.grid_mut(pool).auto_flow, grid::parse_grid_auto_flow(v)),
         GridTemplateAreas => {
-            if let Some(x) = grid::parse_grid_template_areas(v) {
-                s.grid_mut(pool).areas = x;
-            }
+            assign_some!(s.grid_mut(pool).areas, grid::parse_grid_template_areas(v))
         }
         GridRowStart => set_grid_line(s, pool, v, |g| &mut g.row_start),
         GridRowEnd => set_grid_line(s, pool, v, |g| &mut g.row_end),
         GridColumnStart => set_grid_line(s, pool, v, |g| &mut g.col_start),
         GridColumnEnd => set_grid_line(s, pool, v, |g| &mut g.col_end),
-        BoxShadow => {
-            if let Some(x) = parse_box_shadows(v, ctx, env.dark_mode, limits) {
-                s.effects_mut(pool).box_shadows = x;
-            }
-        }
-        TextShadow => {
-            if let Some(x) = parse_text_shadows(v, ctx, env.dark_mode, limits) {
-                s.effects_mut(pool).text_shadows = x;
-            }
-        }
-        Transform => {
-            if let Some(x) = parse_transform_list(v, ctx, limits) {
-                s.effects_mut(pool).transforms = x;
-            }
-        }
-        Filter => {
-            if let Some(x) = parse_filter_list(v, ctx, env.dark_mode, limits) {
-                s.effects_mut(pool).filters = x;
-            }
-        }
+        BoxShadow => assign_some!(
+            s.effects_mut(pool).box_shadows,
+            parse_box_shadows(v, ctx, env.dark_mode, limits)
+        ),
+        TextShadow => assign_some!(
+            s.effects_mut(pool).text_shadows,
+            parse_text_shadows(v, ctx, env.dark_mode, limits)
+        ),
+        Transform => assign_some!(
+            s.effects_mut(pool).transforms,
+            parse_transform_list(v, ctx, limits)
+        ),
+        Filter => assign_some!(
+            s.effects_mut(pool).filters,
+            parse_filter_list(v, ctx, env.dark_mode, limits)
+        ),
         BackgroundImage => {
-            if let Some(x) = parse_background_images(v, ctx, env.dark_mode, limits) {
-                s.effects_mut(pool).background_images = x;
+            if v.trim_ascii().eq_ignore_ascii_case("none") {
+                clear_effects(
+                    s,
+                    pool,
+                    |fx| fx.background_images.is_empty(),
+                    |fx| fx.background_images.clear(),
+                )
+            } else {
+                assign_some!(
+                    s.effects_mut(pool).background_images,
+                    parse_background_images(v, ctx, env.dark_mode, limits)
+                )
             }
         }
         ClipPath => match parse_clip_path(v, ctx, limits, pool) {
-            Some(x) if x != ClipPathSpec::None => s.effects_mut(pool).clip_path = Some(x),
-            _ => {}
+            Some(ClipPathSpec::None) => clear_effects(
+                s,
+                pool,
+                |fx| fx.clip_path.is_none(),
+                |fx| fx.clip_path = None,
+            ),
+            Some(x) => {
+                s.effects_mut(pool).clip_path = Some(x);
+                true
+            }
+            None => false,
         },
-        _ => {}
+        _ => false,
     }
 }
 
@@ -2857,15 +3358,23 @@ fn set_grid_line(
     pool: &StylePool,
     v: &str,
     slot: fn(&mut GridStyle) -> &mut GridLine,
-) {
-    if let Some(line) = grid::parse_grid_line(v) {
-        *slot(s.grid_mut(pool)) = line;
+) -> bool {
+    match grid::parse_grid_line(v) {
+        Some(line) => {
+            *slot(s.grid_mut(pool)) = line;
+            true
+        }
+        None => false,
     }
 }
 
-fn apply_opt_color(slot: &mut Option<Rgba8>, v: &str, dark_mode: bool) {
-    if let Some(opt) = parse::resolve_color_value(v, dark_mode, Rgba8::BLACK) {
-        *slot = opt;
+fn apply_opt_color(slot: &mut Option<Rgba8>, v: &str, dark_mode: bool) -> bool {
+    match parse::resolve_color_value(v, dark_mode, Rgba8::BLACK) {
+        Some(opt) => {
+            *slot = opt;
+            true
+        }
+        None => false,
     }
 }
 
@@ -2898,29 +3407,42 @@ fn apply_border_spacing(
     ctx: &EvalContext,
     limits: &StyleLimits,
     pool: &StylePool,
-) {
+) -> bool {
     let mut parts = v.split_ascii_whitespace();
     let Some(first) = parts
         .next()
         .and_then(|t| parse::parse_px_non_neg(t, ctx, limits))
     else {
-        return;
+        return false;
     };
-    let second = parts
-        .next()
-        .and_then(|t| parse::parse_px_non_neg(t, ctx, limits))
-        .unwrap_or(first);
+    let second = match parts.next() {
+        Some(token) => match parse::parse_px_non_neg(token, ctx, limits) {
+            Some(value) => value,
+            None => return false,
+        },
+        None => first,
+    };
+    if parts.next().is_some() {
+        return false;
+    }
     s.rare_mut(pool).border_spacing = (first, second);
+    true
 }
 
-fn apply_column_count(s: &mut ApplyState, v: &str, pool: &StylePool) {
+fn apply_column_count(s: &mut ApplyState, v: &str, pool: &StylePool) -> bool {
     let t = v.trim_ascii();
     if t.eq_ignore_ascii_case("auto") {
         s.rare_mut(pool).column_count = 0;
+        true
     } else if let Ok(n) = t.parse::<u16>() {
         if n >= 1 {
             s.rare_mut(pool).column_count = n;
+            true
+        } else {
+            false
         }
+    } else {
+        false
     }
 }
 
@@ -2930,11 +3452,15 @@ fn apply_column_width(
     ctx: &EvalContext,
     limits: &StyleLimits,
     pool: &StylePool,
-) {
+) -> bool {
     if v.trim_ascii().eq_ignore_ascii_case("auto") {
         s.rare_mut(pool).column_width = None;
+        true
     } else if let Some(px) = parse::parse_px_non_neg(v, ctx, limits) {
         s.rare_mut(pool).column_width = Some(px);
+        true
+    } else {
+        false
     }
 }
 
@@ -2958,6 +3484,12 @@ mod tests {
         let id = styles.style_for(node.as_usize());
         let boxed = *styles.pool.get(id);
         (styles, id, boxed)
+    }
+
+    fn custom_prop<'a>(styles: &'a DocumentStyles, id: StyleId, name: &str) -> Option<&'a str> {
+        let atom = styles.pool.lookup_atom(name)?;
+        let custom = styles.pool.get(id).custom_props;
+        styles.pool.get_custom_prop(custom, atom)
     }
 
     #[test]
@@ -3387,9 +3919,375 @@ mod tests {
             let reference = styles.pool.get_custom_prop(boxed.custom_props, ref_atom);
             let tone_value = styles.pool.get_custom_prop(boxed.custom_props, tone);
             let got = (atom == shared, value, reference);
-            assert_eq!(got, (!inline, Some(text), Some("var(--accent)")));
+            assert_eq!(got, (!inline, Some(text), Some(text)));
             let expected_tone = if index % 2 == 0 { "#ff0000" } else { "#0000ff" };
             assert_eq!(tone_value, Some(expected_tone));
         }
+    }
+
+    #[test]
+    fn var_missing_iacvt_and_custom_inheritance() {
+        let (_, _, b) = style("div { width: 10px; width: 10px var(--missing) }");
+        assert_eq!(b.width, LengthPctAuto::Auto);
+        let (_, _, b) = style("div { width: 10px; width: var(--missing, 20px) }");
+        assert_eq!(b.width, LengthPctAuto::Px(20.0));
+        let (styles, _, b) = style("div { color: red; --x: 123px; color: var(--x) }");
+        assert_eq!(styles.pool.paint(b.paint).color, Rgba8::BLACK);
+        let (_, _, b) = style("div { --a: var(--missing); width: var(--a, 20px) }");
+        assert_eq!(b.width, LengthPctAuto::Px(20.0));
+        let (_, _, b) = style("div { --x: 30px; width: var(--x, 20px) }");
+        assert_eq!(b.width, LengthPctAuto::Px(30.0));
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let parent = dom.create_element("div");
+        dom.set_attr(parent, "class", "p");
+        dom.append_child(root, parent);
+        let child = dom.create_element("div");
+        dom.set_attr(child, "class", "c");
+        dom.append_child(parent, child);
+        let css = ".p { --a: 10px; --b: var(--a) } .c { --a: 20px; width: var(--b) }";
+        let styles = resolve_document(
+            &dom,
+            &DefaultMediaEnv::default(),
+            &DefaultFontMetrics,
+            &crate::limits::SandConfig::default(),
+            &[css],
+        );
+        let b = *styles.pool.get(styles.style_for(child.as_usize()));
+        assert_eq!(b.width, LengthPctAuto::Px(10.0));
+    }
+
+    #[test]
+    fn revert_important_and_layer_rollbacks_are_iterative() {
+        let (styles, _, b) = style("div { color: red; color: revert !important }");
+        assert_eq!(styles.pool.paint(b.paint).color, Rgba8::BLACK);
+        let red = Rgba8::rgba(255, 0, 0, 255);
+        let css = "@layer a { div { color: red } } @layer b { div { color: revert-layer } }";
+        let (styles, _, b) = style(css);
+        assert_eq!(styles.pool.paint(b.paint).color, red);
+        let css = "@layer a { div { color: red } } @layer b { div { color: blue } }";
+        let (styles, _, b) = style(css);
+        assert_eq!(
+            styles.pool.paint(b.paint).color,
+            Rgba8::rgba(0, 0, 255, 255)
+        );
+        let css = "@layer a { div { color: red } } @layer b { div { color: 123bad } } \
+                   @layer c { div { color: blue; color: revert-layer } }";
+        let (styles, _, b) = style(css);
+        assert_eq!(styles.pool.paint(b.paint).color, red);
+        let css = "@layer a { div { --x: red } } @layer b { div { --x: revert-layer } } \
+                   div { color: var(--x) }";
+        let (styles, _, b) = style(css);
+        assert_eq!(styles.pool.paint(b.paint).color, red);
+        let mut deep = String::from("@layer l0 { div { color: red } }");
+        for i in 1..300 {
+            deep.push_str(&format!("@layer l{i} {{ div {{ color: revert-layer }} }}"));
+        }
+        let (styles, _, b) = style(&deep);
+        assert_eq!(styles.pool.paint(b.paint).color, red);
+    }
+
+    #[test]
+    fn invalid_literals_are_rejected_and_calc_clamps() {
+        let (_, _, b) = style("div { font-size: 20px; font-size: -50% }");
+        assert_eq!(b.font_size, 20.0);
+        let (_, _, b) = style("div { width: 10px; width: none }");
+        assert_eq!(b.width, LengthPctAuto::Px(10.0));
+        let (_, _, b) = style("div { width: 10px; width: max-content }");
+        assert_eq!(b.width, LengthPctAuto::MaxContent);
+        let (styles, _, b) = style("div { padding-top: 7px; padding-top: -5px }");
+        assert_eq!(
+            styles.pool.rare_layout(b.rare_layout).padding[0],
+            LengthPct::Px(7.0)
+        );
+        let (styles, _, b) = style("div { padding-top: calc(4px - 10px) }");
+        assert_eq!(
+            styles.pool.rare_layout(b.rare_layout).padding[0],
+            LengthPct::Px(0.0)
+        );
+        let (styles, _, b) = style("div { outline-offset: -2px }");
+        assert_eq!(styles.pool.paint(b.paint).outline_offset, -2.0);
+        let (_, _, b) = style("div { margin-left: calc(0 - 10px) }");
+        assert_eq!(b.margin[3], LengthPctAuto::Px(0.0));
+        let (_, _, b) = style("div { margin-left: calc(0px - 10px) }");
+        assert_eq!(b.margin[3], LengthPctAuto::Px(-10.0));
+        let (styles, _, b) = style("div { column-width: 100px; column-width: none }");
+        assert_eq!(
+            styles.pool.rare_layout(b.rare_layout).column_width,
+            Some(100.0)
+        );
+    }
+
+    #[test]
+    fn border_inherit_line_height_and_overflow_clip() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let parent = dom.create_element("div");
+        dom.set_attr(parent, "style", "border-top: 0px solid black");
+        dom.append_child(root, parent);
+        let child = dom.create_element("p");
+        dom.set_attr(
+            child,
+            "style",
+            "border-top-style: solid; border-top-width: inherit",
+        );
+        dom.append_child(parent, child);
+        let styles = resolve_document(
+            &dom,
+            &DefaultMediaEnv::default(),
+            &DefaultFontMetrics,
+            &crate::limits::SandConfig::default(),
+            &[],
+        );
+        let b = *styles.pool.get(styles.style_for(child.as_usize()));
+        assert_eq!(b.border_width[0], 0.0);
+        let (styles, id, b) = style("div { width: 2lh; line-height: 40px }");
+        assert_eq!(b.width, LengthPctAuto::Px(80.0));
+        assert_eq!(b.line_height, LineHeightValue::Px(40.0));
+        assert_eq!(
+            styles.pool.inherit_from(id).line_height,
+            LineHeightValue::Px(40.0)
+        );
+        let (styles, id, b) = style("div { line-height: 40px; width: 2lh }");
+        assert_eq!(b.width, LengthPctAuto::Px(80.0));
+        assert_eq!(b.line_height, LineHeightValue::Px(40.0));
+        assert_eq!(
+            styles.pool.inherit_from(id).line_height,
+            LineHeightValue::Px(40.0)
+        );
+        let (_, _, b) = style("div { overflow-x: clip; overflow-y: visible }");
+        assert_eq!(
+            (b.overflow_x, b.overflow_y),
+            (OverflowMode::Clip, OverflowMode::Visible)
+        );
+        let (_, _, b) = style("div { overflow-x: clip; overflow-y: auto }");
+        assert_eq!(b.overflow_x, OverflowMode::Clip);
+        let (_, _, b) = style("div { overflow-x: visible; overflow-y: auto }");
+        assert_eq!(b.overflow_x, OverflowMode::Auto);
+    }
+
+    #[test]
+    fn custom_property_aliases_share_one_element_budget() {
+        let base = "x".repeat(1_000);
+        let mut css = format!("div {{ --base: {base};");
+        for index in 0..66 {
+            css.push_str(&format!("--p{index}: var(--base);"));
+        }
+        css.push('}');
+        let (styles, id, _) = style(&css);
+        for index in 0..66 {
+            let name = format!("--p{index}");
+            assert_eq!(
+                custom_prop(&styles, id, &name).map(str::len),
+                Some(1_000),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn literal_custom_properties_are_not_limited_or_counted() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let mut nodes = Vec::new();
+        for index in 0..1_000 {
+            let value = format!("{}{index:04}", "x".repeat(4_996));
+            let node = dom.create_element("div");
+            dom.set_attr(node, "style", &format!("--lit: {value}"));
+            dom.append_child(root, node);
+            nodes.push(node);
+        }
+        let styles = resolve_document(
+            &dom,
+            &DefaultMediaEnv::default(),
+            &DefaultFontMetrics,
+            &crate::limits::SandConfig::default(),
+            &[],
+        );
+        let Some(atom) = styles.pool.lookup_atom("--lit") else {
+            panic!("atom");
+        };
+        for node in nodes {
+            let id = styles.style_for(node.as_usize());
+            let custom = styles.pool.get(id).custom_props;
+            assert_eq!(
+                styles.pool.get_custom_prop(custom, atom).map(str::len),
+                Some(5_000)
+            );
+        }
+    }
+
+    #[test]
+    fn custom_property_doubling_stops_at_element_budget() {
+        let base = "x".repeat(100);
+        let mut css = format!("div {{ --p0: {base};");
+        for index in 1..=16 {
+            css.push_str(&format!(
+                "--p{index}: var(--p{}) var(--p{});",
+                index - 1,
+                index - 1
+            ));
+        }
+        css.push('}');
+        let (styles, id, _) = style(&css);
+        assert_eq!(
+            custom_prop(&styles, id, "--p12").map(str::len),
+            Some(413_695)
+        );
+        assert!(custom_prop(&styles, id, "--p13").is_none());
+        assert!(custom_prop(&styles, id, "--p16").is_none());
+    }
+
+    #[test]
+    fn three_member_cycle_marks_late_member_and_self_reference() {
+        let css = "div { --a: var(--b) var(--c); --b: var(--a); --c: var(--b); \
+                   width: var(--a, 11px); height: var(--b, 22px); \
+                   margin-left: var(--c, 33px) }";
+        let (styles, id, boxed) = style(css);
+        assert_eq!(boxed.width, LengthPctAuto::Px(11.0));
+        assert_eq!(boxed.height, LengthPctAuto::Px(22.0));
+        assert_eq!(boxed.margin[3], LengthPctAuto::Px(33.0));
+        for name in ["--a", "--b", "--c"] {
+            assert!(custom_prop(&styles, id, name).is_none(), "{name}");
+        }
+        let (styles, id, boxed) =
+            style("div { --self: var(--self, 10px); width: var(--self, 20px) }");
+        assert_eq!(boxed.width, LengthPctAuto::Px(20.0));
+        assert!(custom_prop(&styles, id, "--self").is_none());
+    }
+
+    #[test]
+    fn one_value_with_many_var_references_resolves() {
+        let mut css = String::from("div {");
+        for index in 0..10_000 {
+            css.push_str(&format!("--p{index}: x;"));
+        }
+        css.push_str("--all:");
+        for index in 0..10_000 {
+            if index > 0 {
+                css.push(' ');
+            }
+            css.push_str(&format!("var(--p{index})"));
+        }
+        css.push_str(";}");
+        let (styles, id, _) = style(&css);
+        assert_eq!(
+            custom_prop(&styles, id, "--all").map(str::len),
+            Some(19_999)
+        );
+    }
+
+    #[test]
+    fn many_custom_names_resolve_without_quadratic_scan() {
+        let mut css = String::from("div { --p0: 7px; ");
+        for i in 1..20 {
+            css.push_str(&format!("--p{i}: var(--p{}); ", i - 1));
+        }
+        css.push_str("--p0: 9px; width: var(--p19); }");
+        let (_, _, b) = style(&css);
+        assert_eq!(b.width, LengthPctAuto::Px(9.0));
+        let (_, _, b) = style("div { --p0: 7px; width: var(--p0) }");
+        assert_eq!(b.width, LengthPctAuto::Px(7.0));
+    }
+
+    #[test]
+    fn many_revert_ceilings_use_map_without_quadratic_scan() {
+        let props = [
+            ("color", "red"),
+            ("width", "10px"),
+            ("height", "20px"),
+            ("padding-top", "1px"),
+            ("padding-right", "2px"),
+            ("padding-bottom", "3px"),
+            ("padding-left", "4px"),
+            ("margin-top", "5px"),
+            ("margin-right", "6px"),
+            ("margin-bottom", "7px"),
+            ("margin-left", "8px"),
+            ("min-width", "9px"),
+            ("min-height", "10px"),
+            ("max-width", "11px"),
+            ("max-height", "12px"),
+            ("z-index", "13"),
+            ("order", "14"),
+            ("opacity", "0.5"),
+            ("column-width", "15px"),
+            ("flex-grow", "2"),
+        ];
+        let mut a = String::from("@layer a { div { ");
+        let mut b = String::from("@layer b { div { ");
+        for (prop, value) in props {
+            a.push_str(&format!("{prop}: {value}; "));
+            b.push_str(&format!("{prop}: revert-layer; "));
+        }
+        a.push_str("} }");
+        b.push_str("} }");
+        let (styles, _, boxed) = style(&format!("{a} {b}"));
+        assert_eq!(
+            styles.pool.paint(boxed.paint).color,
+            Rgba8::rgba(255, 0, 0, 255)
+        );
+        assert_eq!(boxed.width, LengthPctAuto::Px(10.0));
+        assert_eq!(boxed.height, LengthPctAuto::Px(20.0));
+        let rare = styles.pool.rare_layout(boxed.rare_layout);
+        assert_eq!(
+            rare.padding,
+            [
+                LengthPct::Px(1.0),
+                LengthPct::Px(2.0),
+                LengthPct::Px(3.0),
+                LengthPct::Px(4.0),
+            ]
+        );
+        assert_eq!((rare.z_index, rare.order), (Some(13), 14));
+        let mut a = String::from("@layer a { div { ");
+        let mut b = String::from("@layer b { div { ");
+        for i in 0..20 {
+            a.push_str(&format!("--q{i}: 1px; "));
+            b.push_str(&format!("--q{i}: revert-layer; "));
+        }
+        a.push_str("} }");
+        b.push_str("} }");
+        let css = format!("{a} {b} div {{ width: var(--q19) }}");
+        let (_, _, boxed) = style(&css);
+        assert_eq!(boxed.width, LengthPctAuto::Px(1.0));
+    }
+
+    #[test]
+    fn compiled_and_raw_none_values_match() {
+        let css = "div { --c: none; clip-path: circle(50%); clip-path: var(--c) }";
+        let (styles, _, b) = style(css);
+        let paint = styles.pool.paint(b.paint);
+        assert!(styles.pool.effects(paint.effects).clip_path.is_none());
+        let css = "div { --b: none; background-image: linear-gradient(red, blue); \
+                   background-image: var(--b) }";
+        let (styles, _, b) = style(css);
+        let paint = styles.pool.paint(b.paint);
+        assert!(styles
+            .pool
+            .effects(paint.effects)
+            .background_images
+            .is_empty());
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let node = dom.create_element("div");
+        dom.set_attr(
+            node,
+            "style",
+            "color-scheme: dark; color: color-mix(in srgb, light-dark(white, black) 50%, red)",
+        );
+        dom.append_child(root, node);
+        let styles = resolve_document(
+            &dom,
+            &DefaultMediaEnv::default(),
+            &DefaultFontMetrics,
+            &crate::limits::SandConfig::default(),
+            &[],
+        );
+        let b = *styles.pool.get(styles.style_for(node.as_usize()));
+        assert_eq!(
+            styles.pool.paint(b.paint).color,
+            Rgba8::rgba(128, 0, 0, 255)
+        );
     }
 }

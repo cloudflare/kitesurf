@@ -5,20 +5,7 @@
 //! Small pages that each check one CSS rule against Stylo.
 
 /// Cases where Sand still differs from Stylo. Remove a name when its bug is fixed.
-const KNOWN_WRONG: &[&str] = &[
-    "border-inherit",
-    "calc-neg",
-    "font-size-neg",
-    "lh-order",
-    "ns-default-class",
-    "padding-neg",
-    "revert-important",
-    "var-chain-fallback",
-    "var-iacvt",
-    "var-inherit-resolved",
-    "var-missing",
-    "width-none",
-];
+const KNOWN_WRONG: &[&str] = &["ns-default-class"];
 
 /// Name, style sheet and body of each case.
 const CASES: &[(&str, &str, &str)] = &[
@@ -231,6 +218,41 @@ const CASES: &[(&str, &str, &str)] = &[
         "width-none",
         r##"div { width: 10px; width: none }"##,
         r##"<div>x</div>"##,
+    ),
+    (
+        "calc-pct-stays-calc",
+        r##"div { width: calc(100% - 32px); max-width: calc(100% - 32px); height: calc(100% - 8px); min-height: calc(100% - 8px); flex-basis: calc(100% - 32px); padding-left: calc(100% - 32px) }"##,
+        r##"<div>x</div>"##,
+    ),
+    (
+        "overflow-axis-pairing",
+        r##".c{overflow:auto clip}.d{overflow:clip scroll}.g{overflow:hidden clip}.h{overflow:clip hidden}.a{overflow-x:clip;overflow-y:visible}.b{overflow-x:visible;overflow-y:clip}.e{overflow-x:visible;overflow-y:scroll}.f{overflow-x:hidden;overflow-y:visible}.i{overflow-x:visible;overflow-y:auto}.j{overflow-x:auto;overflow-y:visible}"##,
+        r##"<div class=a>a</div><div class=b>b</div><div class=c>c</div><div class=d>d</div><div class=g>g</div><div class=h>h</div><div class=e>e</div><div class=f>f</div><div class=i>i</div><div class=j>j</div>"##,
+    ),
+    (
+        "header-var-chain",
+        r##":root{--base-size-8:.5rem;--base-size-12:.75rem;--base-size-16:1rem;--base-size-24:1.5rem;--brand-borderWidth-thin:max(1px,.0625rem);--brand-control-small-paddingInline-normal:var(--base-size-12);--brand-control-medium-gap:var(--base-size-12);--brand-text-size-100:.875rem;--brand-text-lineHeight-100:1.5;--brand-text-letterSpacing-100:.21px;--brand-text-weight-100:var(--base-text-weight-normal);--base-text-weight-normal:400}@property --tw-border-style{syntax:"*";inherits:false;initial-value:solid}.btn{border:solid var(--brand-borderWidth-thin) transparent;gap:var(--brand-control-medium-gap);padding-inline:var(--brand-control-small-paddingInline-normal);font-size:var(--brand-text-size-100);line-height:var(--brand-text-lineHeight-100);letter-spacing:var(--brand-text-letterSpacing-100);font-weight:var(--brand-text-weight-100);margin-left:var(--base-size-8)}"##,
+        r##"<a class=btn>x</a>"##,
+    ),
+    (
+        "values-regressions",
+        r##":root{font-size:12px;line-height:20px}.lh{font-size:1lh}.vh{font-size:40vh}#imp{color:green;--a:red;color:var(--a) !important !important}#p{color:red;--a:var(--a,red);color:var(--a,green)}#rv{margin:1px;padding-left:1px}#rv{margin:var(--unknown,revert-rule);padding-left:var(--unknown,revert-rule)}.gap{display:flex;gap:calc(10% - 1rem / 2)}#reg{--registered-1-a:var(--registered-1-b,10px);--registered-1-b:var(--registered-1-a,20px);left:var(--registered-1-a,50px);top:var(--registered-1-b,60px)}"##,
+        r##"<div class=lh>x</div><div class=vh>y</div><p id=imp>i</p><p id=p>z</p><div id=rv>r</div><div class=gap><div>a</div><div>b</div></div><div id=reg>g</div>"##,
+    ),
+    (
+        "registered-var-dependency",
+        r##"@property --t{syntax:"<length>";inherits:false;initial-value:5px}@property --u{syntax:"<length>";inherits:false;initial-value:9px}div{--t:var(--missing);--u:var(--t);width:var(--u)}"##,
+        r##"<div>x</div>"##,
+    ),
+    (
+        "monospace-line-height-em",
+        r##"div{font-family:monospace;line-height:1em}"##,
+        r##"<div>x</div>"##,
+    ),
+    (
+        "var-cycle-late-member",
+        r##".c { --a: var(--b) var(--c); --b: var(--a); --c: var(--b); width: var(--a, 11px); height: var(--b, 22px); margin-left: var(--c, 33px); }"##,
+        r##"<div class=c>x</div>"##,
     ),
 ];
 

@@ -743,7 +743,7 @@ const DECL_FALLBACK_BYTES: [u8; 256] = {
     table[b'{' as usize] = 1; table[b'}' as usize] = 1;
     table[b'\\' as usize] = 1; table[b'/' as usize] = 1;
     table[b'(' as usize] = 1; table[b'[' as usize] = 1;
-    table[b']' as usize] = 1; table[b';' as usize] = 2;
+    table[b']' as usize] = 1; table[b'!' as usize] = 1; table[b';' as usize] = 2;
     table[b':' as usize] = 3;
     table
 };

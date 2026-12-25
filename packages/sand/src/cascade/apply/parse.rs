@@ -473,12 +473,16 @@ pub(super) fn parse_font_size(
         font_size: parent_px,
         ..*ctx
     };
-    let resolved = parse_length_or_pct(trimmed, &local, limits)?;
-    Some(match resolved {
-        ResolvedLengthPct::Px(px) => px.max(0.0),
+    let is_math = trimmed.contains('(');
+    let value = match parse_length_or_pct(trimmed, &local, limits)? {
+        ResolvedLengthPct::Px(px) => px,
         ResolvedLengthPct::Pct(pct) => parent_px * (pct / 100.0),
-        ResolvedLengthPct::Calc { px, pct } => (px + parent_px * pct / 100.0).max(0.0),
-    })
+        ResolvedLengthPct::Calc { px, pct } => px + parent_px * pct / 100.0,
+    };
+    if !value.is_finite() || (value < 0.0 && !is_math) {
+        return None;
+    }
+    Some(value.max(0.0))
 }
 
 fn parse_plain_number(text: &str) -> Option<f32> {
@@ -625,7 +629,7 @@ fn math_number(v: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<f32> 
     (num.is_finite() && num >= 0.0).then_some(num)
 }
 
-fn allows_negative(prop: PropertyId) -> bool {
+pub(crate) fn allows_negative_length(prop: PropertyId) -> bool {
     matches!(
         prop,
         PropertyId::MarginTop
@@ -637,6 +641,20 @@ fn allows_negative(prop: PropertyId) -> bool {
             | PropertyId::Bottom
             | PropertyId::Left
             | PropertyId::TextIndent
+            | PropertyId::LetterSpacing
+            | PropertyId::WordSpacing
+            | PropertyId::OutlineOffset
+            | PropertyId::VerticalAlign
+    )
+}
+
+pub(crate) fn allows_none_length_auto(prop: PropertyId) -> bool {
+    matches!(
+        prop,
+        PropertyId::MaxWidth
+            | PropertyId::MaxHeight
+            | PropertyId::MaxInlineSize
+            | PropertyId::MaxBlockSize
     )
 }
 
@@ -647,13 +665,39 @@ pub(super) fn parse_length_pct(
     pool: &mut StylePool,
     prop: PropertyId,
 ) -> Option<LengthPct> {
-    Some(match parse_length_or_pct_tree(v, ctx, limits)? {
-        CalcLength::Px(px) => LengthPct::Px(px),
-        CalcLength::Pct(pct) => LengthPct::Pct(pct),
-        CalcLength::Calc { px, pct } => LengthPct::Calc { px, pct },
-        CalcLength::Expr(node) if allows_negative(prop) => {
-            LengthPct::Expr(pool.intern_calc_expr(node))
+    let trimmed = v.trim_ascii();
+    let is_math = trimmed.contains('(');
+    let negative_ok = allows_negative_length(prop);
+    Some(match parse_length_or_pct_tree(trimmed, ctx, limits)? {
+        CalcLength::Px(px) => {
+            if !px.is_finite() {
+                return None;
+            }
+            if px < 0.0 && !negative_ok {
+                if !is_math {
+                    return None;
+                }
+                LengthPct::Px(0.0)
+            } else {
+                LengthPct::Px(px)
+            }
         }
+        CalcLength::Pct(pct) => {
+            if !pct.is_finite() {
+                return None;
+            }
+            if pct < 0.0 && !negative_ok && !is_math {
+                return None;
+            }
+            LengthPct::Pct(pct)
+        }
+        CalcLength::Calc { px, pct } => {
+            if !px.is_finite() || !pct.is_finite() {
+                return None;
+            }
+            LengthPct::Calc { px, pct }
+        }
+        CalcLength::Expr(node) if negative_ok => LengthPct::Expr(pool.intern_calc_expr(node)),
         CalcLength::Expr(node) => LengthPct::Expr(pool.intern_calc_expr(node.non_negative())),
     })
 }
@@ -666,17 +710,19 @@ pub(super) fn parse_length_pct_auto(
     prop: PropertyId,
 ) -> Option<LengthPctAuto> {
     let trimmed = v.trim_ascii();
-    let keyword = if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("none") {
-        Some(LengthPctAuto::Auto)
-    } else if trimmed.eq_ignore_ascii_case("min-content") {
-        Some(LengthPctAuto::MinContent)
-    } else if trimmed.eq_ignore_ascii_case("max-content") {
-        Some(LengthPctAuto::MaxContent)
-    } else if trimmed.eq_ignore_ascii_case("fit-content") {
-        Some(LengthPctAuto::FitContent)
-    } else {
-        None
-    };
+    let is_none = trimmed.eq_ignore_ascii_case("none");
+    let keyword =
+        if trimmed.eq_ignore_ascii_case("auto") || (is_none && allows_none_length_auto(prop)) {
+            Some(LengthPctAuto::Auto)
+        } else if trimmed.eq_ignore_ascii_case("min-content") {
+            Some(LengthPctAuto::MinContent)
+        } else if trimmed.eq_ignore_ascii_case("max-content") {
+            Some(LengthPctAuto::MaxContent)
+        } else if trimmed.eq_ignore_ascii_case("fit-content") {
+            Some(LengthPctAuto::FitContent)
+        } else {
+            None
+        };
     if let Some(value) = keyword {
         return Some(value);
     }
@@ -689,10 +735,21 @@ pub(super) fn parse_length_pct_auto(
     })
 }
 
-pub(super) fn parse_px_non_neg(v: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<f32> {
+pub(super) fn parse_px(v: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<f32> {
     match parse_length_or_pct(v, ctx, limits)? {
-        ResolvedLengthPct::Px(px) if px >= 0.0 => Some(px),
+        ResolvedLengthPct::Px(px) if px.is_finite() => Some(px),
         _ => None,
+    }
+}
+
+pub(super) fn parse_px_non_neg(v: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<f32> {
+    let px = parse_px(v, ctx, limits)?;
+    if px >= 0.0 {
+        Some(px)
+    } else if v.trim_ascii().contains('(') {
+        Some(0.0)
+    } else {
+        None
     }
 }
 

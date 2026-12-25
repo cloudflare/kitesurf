@@ -37,6 +37,13 @@ impl Default for StyleLimits {
     }
 }
 
+/// Maximum bytes produced by var() across all custom properties of one element.
+pub(crate) const MAX_CUSTOM_PROP_ELEMENT_VAR_BYTES: usize = 1024 * 1024;
+/// Maximum new expanded text kept in the pool during one style pass.
+pub(crate) const MAX_EXPANDED_TEXT_PER_PASS: usize = 16 * 1024 * 1024;
+/// Maximum text produced by var() during one style pass.
+pub(crate) const MAX_VAR_PRODUCED_PER_PASS: usize = 256 * 1024 * 1024;
+
 /// Host-injected configuration for a Sand style engine instance.
 #[derive(Clone, Debug, Default)]
 pub struct SandConfig {

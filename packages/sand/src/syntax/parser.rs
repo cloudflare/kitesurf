@@ -461,6 +461,9 @@ impl<'a> Parser<'a> {
             return None;
         }
         let (value_end, important) = self.strip_important(colon + 1, end);
+        if self.has_top_level_bang(colon + 1, value_end) {
+            return None;
+        }
         let value_span = self.trimmed_span(colon + 1, value_end);
         Some(RawDecl {
             name_span,
@@ -483,6 +486,18 @@ impl<'a> Parser<'a> {
             return Span::new(pos, pos);
         }
         Span::new(self.span_at(start).start, self.span_at(end - 1).end)
+    }
+
+    fn has_top_level_bang(&self, lo: usize, hi: usize) -> bool {
+        let (mut paren, mut bracket, mut brace) = (0u32, 0u32, 0u32);
+        for index in lo..hi {
+            let kind = self.kind_at(index);
+            if paren == 0 && bracket == 0 && brace == 0 && kind == TokenKind::Delim('!') {
+                return true;
+            }
+            update_delims(kind, &mut paren, &mut bracket, &mut brace);
+        }
+        false
     }
 
     fn strip_important(&self, lo: usize, hi: usize) -> (usize, bool) {

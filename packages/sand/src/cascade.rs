@@ -112,6 +112,7 @@ impl DocumentStyles {
         limits: &StyleLimits,
         scope: InvalidationScope,
     ) -> usize {
+        self.pool.reset_pass_counters();
         let no_match = !scope.self_dirty && !scope.descendants && !scope.siblings;
         let has_has = index.feature_set().has_has;
         if no_match && !has_has {
@@ -163,6 +164,7 @@ pub fn resolve_document<D: DomView, M: MediaEnv, F: FontMetrics>(
         node_styles: vec![StyleId::INITIAL; dom.node_count()],
         ..DocumentStyles::default()
     };
+    styles.pool.reset_pass_counters();
     let start = Frame::new(
         StyleId::INITIAL,
         1,
@@ -196,6 +198,7 @@ pub fn resolve_document_with_index<D: DomView, M: MediaEnv, F: FontMetrics>(
         node_styles: vec![StyleId::INITIAL; dom.node_count()],
         ..DocumentStyles::default()
     };
+    styles.pool.reset_pass_counters();
     let start = Frame::new(
         StyleId::INITIAL,
         1,
@@ -219,6 +222,7 @@ pub fn restyle_subtree<D: DomView, M: MediaEnv, F: FontMetrics>(
     config: &SandConfig,
     author_sheets: &[&str],
 ) {
+    styles.pool.reset_pass_counters();
     let index = build_rule_index(&config.ua_stylesheet, author_sheets, media, &config.limits);
     let mut resolver = Resolver::new(
         dom,
@@ -3500,6 +3504,32 @@ mod tests {
         assert_eq!(count, 2);
         assert_eq!(computed(&styles, panel).display, DisplayMode::Block);
         assert_eq!(styles.style_for(leaf.as_usize()), leaf_style);
+    }
+
+    #[test]
+    fn pass_counters_reset_between_restyles() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let node = element(&mut dom, root, "div", &[]);
+        let media = DefaultMediaEnv::default();
+        let fonts = DefaultFontMetrics;
+        let config = SandConfig::default();
+        let mut styles = resolve_document(&dom, &media, &fonts, &config, &[]);
+        styles.pool.set_pass_limits(9, 10);
+        let css1 = "div { --base: 1234; --x: var(--base) var(--base) }";
+        restyle_subtree(&dom, root, &mut styles, &media, &fonts, &config, &[css1]);
+        let Some(atom) = styles.pool.lookup_atom("--x") else {
+            panic!("atom");
+        };
+        let value = |styles: &DocumentStyles| {
+            let id = styles.style_for(node.as_usize());
+            let custom = styles.pool.get(id).custom_props;
+            styles.pool.get_custom_prop(custom, atom).map(str::to_owned)
+        };
+        assert_eq!(value(&styles).as_deref(), Some("1234 1234"));
+        let css2 = "div { --base: 5678; --x: var(--base) var(--base) }";
+        restyle_subtree(&dom, root, &mut styles, &media, &fonts, &config, &[css2]);
+        assert_eq!(value(&styles).as_deref(), Some("5678 5678"));
     }
 
     #[test]

@@ -13,6 +13,7 @@ use crate::computed::{
     ListStyleType, LineBreakMode, OverflowMode, OverflowWrap, PositionKind, Rgba8, TableLayoutMode,
     TextAlign, TextOrientation, TextWrapStyle, Visibility, WhiteSpaceMode, WordBreak, WritingMode,
 };
+use crate::cascade::apply::parse::{allows_negative_length, allows_none_length_auto};
 use crate::properties::{parse_css_wide, property_meta, CssWideKeyword, PropertyId, ValueGrammar};
 use crate::values::{parse_color, ColorValue};
 
@@ -147,7 +148,7 @@ fn has_ascii_upper(bytes: &[u8]) -> bool {
 fn css_wide_candidate(first: u8, len: usize) -> bool {
     matches!(
         (first | 0x20, len),
-        (b'i', 7) | (b'u', 5) | (b'r', 6) | (b'r', 12)
+        (b'i', 7) | (b'u', 5) | (b'r', 6) | (b'r', 12) | (b'r', 11)
     )
 }
 
@@ -361,7 +362,8 @@ fn compile_length(prop: PropertyId, lower: &str, grammar: ValueGrammar) -> Compi
     let auto_keyword = grammar == ValueGrammar::LengthPctAuto || prop == PropertyId::ColumnWidth;
     if auto_keyword {
         match lower {
-            "auto" | "none" => return CompiledValue::Auto,
+            "auto" => return CompiledValue::Auto,
+            "none" if allows_none_length_auto(prop) => return CompiledValue::Auto,
             "min-content" => return CompiledValue::MinContent,
             "max-content" => return CompiledValue::MaxContent,
             "fit-content" => return CompiledValue::FitContent,
@@ -383,7 +385,7 @@ fn compile_length(prop: PropertyId, lower: &str, grammar: ValueGrammar) -> Compi
         if let Some(num) = parse_finite_f32(lower).filter(|value| *value >= 0.0) {
             return CompiledValue::Num(num);
         }
-        return parse_simple_length(lower).unwrap_or(CompiledValue::Raw);
+        return checked_length(prop, lower).unwrap_or(CompiledValue::Raw);
     }
     let spacing = matches!(prop, PropertyId::LetterSpacing | PropertyId::WordSpacing);
     if spacing && lower == "normal" {
@@ -397,7 +399,24 @@ fn compile_length(prop: PropertyId, lower: &str, grammar: ValueGrammar) -> Compi
     {
         return CompiledValue::Auto;
     }
-    parse_simple_length(lower).unwrap_or(CompiledValue::Raw)
+    checked_length(prop, lower).unwrap_or(CompiledValue::Raw)
+}
+
+fn checked_length(prop: PropertyId, text: &str) -> Option<CompiledValue> {
+    let value = parse_simple_length(text)?;
+    let negative = match value {
+        CompiledValue::Px(n)
+        | CompiledValue::Pct(n)
+        | CompiledValue::Em(n)
+        | CompiledValue::Rem(n)
+        | CompiledValue::Vw(n)
+        | CompiledValue::Vh(n) => n < 0.0,
+        _ => false,
+    };
+    if negative && !allows_negative_length(prop) {
+        return None;
+    }
+    Some(value)
 }
 
 fn parse_simple_length(text: &str) -> Option<CompiledValue> {
@@ -543,6 +562,21 @@ mod tests {
         assert_eq!(
             compile_value(P::VerticalAlign, "middle"),
             CompiledValue::Auto
+        );
+        assert_eq!(compile_value(P::Width, "none"), CompiledValue::RawNoVar);
+        assert_eq!(compile_value(P::MaxWidth, "none"), CompiledValue::Auto);
+        assert_eq!(
+            compile_value(P::ColumnWidth, "none"),
+            CompiledValue::RawNoVar
+        );
+        assert_eq!(
+            compile_value(P::PaddingTop, "-5px"),
+            CompiledValue::RawNoVar
+        );
+        assert_eq!(compile_value(P::FontSize, "-50%"), CompiledValue::RawNoVar);
+        assert_eq!(
+            compile_value(P::OutlineOffset, "-2px"),
+            CompiledValue::Px(-2.0)
         );
     }
 }

@@ -72,7 +72,7 @@ fn parse_color_depth(input: &str, dark_mode: bool, depth: u8) -> Option<ColorVal
         return parse_color_function(args);
     }
     if name.eq_ignore_ascii_case("color-mix") {
-        return parse_color_mix(args, depth);
+        return parse_color_mix(args, dark_mode, depth);
     }
     if name.eq_ignore_ascii_case("light-dark") {
         return parse_light_dark(args, dark_mode, depth);
@@ -368,7 +368,7 @@ fn parse_mix_space(part: &str) -> Option<(&'static str, &'static str)> {
 
 #[cold]
 #[inline(never)]
-fn parse_color_mix(inner: &str, depth: u8) -> Option<ColorValue> {
+fn parse_color_mix(inner: &str, dark_mode: bool, depth: u8) -> Option<ColorValue> {
     let parts = split_top_level(inner, b',');
     if parts.len() != 3 {
         return None;
@@ -376,8 +376,8 @@ fn parse_color_mix(inner: &str, depth: u8) -> Option<ColorValue> {
     let (space, method) = parse_mix_space(parts.first()?.trim_ascii())?;
     let (color_a, pct_a) = split_color_pct(parts.get(1)?)?;
     let (color_b, pct_b) = split_color_pct(parts.get(2)?)?;
-    let a = resolve_rgba(color_a, depth + 1)?;
-    let b = resolve_rgba(color_b, depth + 1)?;
+    let a = resolve_rgba(color_a, dark_mode, depth + 1)?;
+    let b = resolve_rgba(color_b, dark_mode, depth + 1)?;
     mix_colors(space, method, a, pct_a, b, pct_b)
 }
 
@@ -396,8 +396,8 @@ fn split_color_pct(part: &str) -> Option<(&str, Option<f64>)> {
     Some((head.trim_ascii(), Some(pct)))
 }
 
-fn resolve_rgba(input: &str, depth: u8) -> Option<[u8; 4]> {
-    match parse_color_depth(input, false, depth)? {
+fn resolve_rgba(input: &str, dark_mode: bool, depth: u8) -> Option<[u8; 4]> {
+    match parse_color_depth(input, dark_mode, depth)? {
         ColorValue::Rgba(rgba) => Some(rgba),
         _ => None,
     }
@@ -730,6 +730,16 @@ mod tests {
         assert_eq!(light, Some(ColorValue::Rgba([255, 255, 255, 255])));
         let dark = parse_color("light-dark(white, black)", true);
         assert_eq!(dark, Some(ColorValue::Rgba([0, 0, 0, 255])));
+        let mixed_dark = parse_color(
+            "color-mix(in srgb, light-dark(white, black) 50%, red)",
+            true,
+        );
+        assert_eq!(mixed_dark, Some(ColorValue::Rgba([128, 0, 0, 255])));
+        let mixed_light = parse_color(
+            "color-mix(in srgb, light-dark(white, black) 50%, red)",
+            false,
+        );
+        assert_eq!(mixed_light, Some(ColorValue::Rgba([255, 128, 128, 255])));
     }
 
     #[test]

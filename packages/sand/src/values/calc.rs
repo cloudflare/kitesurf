@@ -62,6 +62,7 @@ pub enum LengthUnit {
 pub struct EvalContext {
     pub font_size: f32,
     pub root_font_size: f32,
+    pub root_line_height: f32,
     pub viewport_width: f32,
     pub viewport_height: f32,
     pub line_height: f32,
@@ -76,6 +77,7 @@ impl Default for EvalContext {
         Self {
             font_size: 16.0,
             root_font_size: 16.0,
+            root_line_height: 19.2,
             viewport_width: 1280.0,
             viewport_height: 720.0,
             line_height: 19.2,
@@ -144,6 +146,16 @@ impl CalcNode {
     pub(crate) fn non_negative(self) -> Self {
         let zero = Self::Linear { px: 0.0, pct: 0.0 };
         Self::Max(vec![zero, self])
+    }
+
+    fn node_count(&self) -> usize {
+        match self {
+            Self::Linear { .. } => 1,
+            Self::Min(items) | Self::Max(items) | Self::Sum(items) => {
+                1 + items.iter().map(Self::node_count).sum::<usize>()
+            }
+            Self::Scale { child, .. } => 1 + child.node_count(),
+        }
     }
 
     fn fits(&self, max_nodes: usize, max_depth: usize) -> bool {
@@ -347,7 +359,7 @@ fn unit_px(unit: LengthUnit, ctx: &EvalContext) -> f64 {
         Ic => font * f64::from(ctx.ic_ratio),
         Cap => font * f64::from(ctx.cap_ratio),
         Lh => f64::from(ctx.line_height),
-        Rlh => f64::from(ctx.root_font_size) * 1.2,
+        Rlh => f64::from(ctx.root_line_height),
     }
 }
 
@@ -514,6 +526,15 @@ enum Quantity {
     Expr(Box<CalcNode>),
 }
 
+impl Quantity {
+    fn calc_node_count(&self) -> usize {
+        match self {
+            Self::Expr(node) => node.node_count(),
+            Self::Num(_) | Self::Len { .. } => 0,
+        }
+    }
+}
+
 fn finite_num(v: f64) -> Option<Quantity> {
     v.is_finite().then_some(Quantity::Num(v))
 }
@@ -670,21 +691,9 @@ fn apply(op: u8, a: Quantity, b: Quantity) -> Option<Quantity> {
         (b'+', Quantity::Len { px: p1, pct: q1 }, Quantity::Len { px: p2, pct: q2 }) => {
             finite_len(p1 + p2, q1 + q2)
         }
-        (b'+', Quantity::Len { px, pct }, Quantity::Num(n))
-        | (b'+', Quantity::Num(n), Quantity::Len { px, pct })
-            if n == 0.0 =>
-        {
-            finite_len(px, pct)
-        }
         (b'-', Quantity::Num(x), Quantity::Num(y)) => finite_num(x - y),
         (b'-', Quantity::Len { px: p1, pct: q1 }, Quantity::Len { px: p2, pct: q2 }) => {
             finite_len(p1 - p2, q1 - q2)
-        }
-        (b'-', Quantity::Len { px, pct }, Quantity::Num(n))
-        | (b'-', Quantity::Num(n), Quantity::Len { px, pct })
-            if n == 0.0 =>
-        {
-            finite_len(px, pct)
         }
         (b'*', Quantity::Num(x), Quantity::Num(y)) => finite_num(x * y),
         (b'*', Quantity::Len { px, pct }, Quantity::Num(n))
@@ -735,20 +744,43 @@ fn compare_pick(a: Quantity, b: Quantity, want_min: bool) -> Option<Quantity> {
     }
 }
 
-fn minmax(args: &[Quantity], want_min: bool) -> Option<Quantity> {
-    let mut best = args.first()?.clone();
+fn charge_nodes(nodes: &mut usize, max_nodes: usize, extra: usize) -> Option<()> {
+    *nodes = nodes.saturating_add(extra);
+    (*nodes <= max_nodes).then_some(())
+}
+
+fn clone_quantity(q: &Quantity, nodes: &mut usize, max_nodes: usize) -> Option<Quantity> {
+    charge_nodes(nodes, max_nodes, q.calc_node_count())?;
+    Some(q.clone())
+}
+
+fn minmax(
+    args: &[Quantity],
+    want_min: bool,
+    nodes: &mut usize,
+    max_nodes: usize,
+) -> Option<Quantity> {
+    let mut best = clone_quantity(args.first()?, nodes, max_nodes)?;
     for arg in args.get(1..)? {
-        best = compare_pick(best, arg.clone(), want_min)?;
+        best = compare_pick(best, clone_quantity(arg, nodes, max_nodes)?, want_min)?;
     }
     Some(best)
 }
 
-fn clamp_args(args: &[Quantity]) -> Option<Quantity> {
+fn clamp_args(args: &[Quantity], nodes: &mut usize, max_nodes: usize) -> Option<Quantity> {
     if args.len() != 3 {
         return None;
     }
-    let upper = compare_pick(args.get(1)?.clone(), args.get(2)?.clone(), true)?;
-    compare_pick(args.first()?.clone(), upper, false)
+    let upper = compare_pick(
+        clone_quantity(args.get(1)?, nodes, max_nodes)?,
+        clone_quantity(args.get(2)?, nodes, max_nodes)?,
+        true,
+    )?;
+    compare_pick(
+        clone_quantity(args.first()?, nodes, max_nodes)?,
+        upper,
+        false,
+    )
 }
 
 fn num_arg(q: &Quantity) -> Option<f64> {
@@ -780,16 +812,38 @@ fn binary_quantity(args: &[Quantity], f: impl Fn(f64, f64) -> Option<f64>) -> Op
 }
 
 #[rustfmt::skip]
-fn eval_call(kind: FuncKind, args: &[Quantity]) -> Option<Quantity> {
+fn eval_call(
+    kind: FuncKind,
+    args: &[Quantity],
+    nodes: &mut usize,
+    max_nodes: usize,
+) -> Option<Quantity> {
     match kind {
-        FuncKind::Calc => match args { [q] => Some(q.clone()), _ => None },
-        FuncKind::Min => minmax(args, true),
-        FuncKind::Max => minmax(args, false),
-        FuncKind::Clamp => clamp_args(args),
+        FuncKind::Calc => match args {
+            [q] => clone_quantity(q, nodes, max_nodes),
+            _ => None,
+        },
+        FuncKind::Min => minmax(args, true, nodes, max_nodes),
+        FuncKind::Max => minmax(args, false, nodes, max_nodes),
+        FuncKind::Clamp => clamp_args(args, nodes, max_nodes),
         FuncKind::Round | FuncKind::CalcSize => None,
         FuncKind::Abs => match args {
             [Quantity::Num(v)] => finite_num(v.abs()),
-            [Quantity::Len { px, pct }] => finite_len(px.abs(), pct.abs()),
+            [Quantity::Len { px, pct }] if *pct == 0.0 => finite_len(px.abs(), 0.0),
+            [Quantity::Len { px, pct }] if *px == 0.0 => finite_len(0.0, pct.abs()),
+            [Quantity::Len { px, pct }] => {
+                let node = linear_node(*px, *pct)?;
+                charge_nodes(nodes, max_nodes, 1)?;
+                let negated = neg_node(node.clone())?;
+                Some(Quantity::Expr(Box::new(CalcNode::Max(vec![node, negated]))))
+            }
+            [Quantity::Expr(node)] => {
+                let count = node.node_count();
+                charge_nodes(nodes, max_nodes, count.saturating_mul(2))?;
+                let value = node.as_ref().clone();
+                let negated = neg_node(value.clone())?;
+                Some(Quantity::Expr(Box::new(CalcNode::Max(vec![value, negated]))))
+            }
             _ => None,
         },
         FuncKind::Sign => {
@@ -841,15 +895,19 @@ fn into_calc_length(value: Quantity) -> Option<CalcLength> {
             if !px.is_finite() || !pct.is_finite() {
                 return None;
             }
+            let (px, pct) = (px as f32, pct as f32);
+            if !px.is_finite() || !pct.is_finite() {
+                return None;
+            }
             if pct == 0.0 {
-                return Some(CalcLength::Px(px as f32));
+                return Some(CalcLength::Px(canon(px)));
             }
             if px == 0.0 {
-                return Some(CalcLength::Pct(pct as f32));
+                return Some(CalcLength::Pct(canon(pct)));
             }
             Some(CalcLength::Calc {
-                px: px as f32,
-                pct: pct as f32,
+                px: canon(px),
+                pct: canon(pct),
             })
         }
         Quantity::Expr(node) => Some(CalcLength::Expr(*node)),
@@ -946,6 +1004,11 @@ impl Parser<'_> {
             Tok::Kw("size") => {
                 self.pos += 1;
                 self.count()?;
+                let extra = self.size_basis.as_ref()?.calc_node_count();
+                self.nodes = self.nodes.saturating_add(extra);
+                if self.nodes > self.max_nodes {
+                    return None;
+                }
                 self.size_basis.clone()
             }
             _ => None,
@@ -972,8 +1035,11 @@ impl Parser<'_> {
         if kind == FuncKind::Round {
             return self.call_round(depth);
         }
-        let args = self.parse_args(depth)?;
-        eval_call(kind, &args)
+        let mut args = self.parse_args(depth)?;
+        if kind == FuncKind::Calc {
+            return if args.len() == 1 { args.pop() } else { None };
+        }
+        eval_call(kind, &args, &mut self.nodes, self.max_nodes)
     }
 
     #[cold]
@@ -1004,9 +1070,11 @@ impl Parser<'_> {
         let previous = self.size_basis.replace(basis);
         let args = self.parse_args(depth);
         self.size_basis = previous;
-        let args = args?;
-        let [value] = args.as_slice() else { return None; };
-        Some(value.clone())
+        let mut args = args?;
+        if args.len() != 1 {
+            return None;
+        }
+        args.pop()
     }
 }
 
@@ -1105,6 +1173,50 @@ mod tests {
         assert_eq!(eval_calc("calc((((((((((1px))))))))))", &c, &small), None);
         let deep = format!("calc({}1px{})", "(".repeat(500), ")".repeat(501));
         assert_eq!(eval_calc(&deep, &c, &l), None);
+    }
+
+    #[test]
+    fn negatives_abs_and_overflow_are_checked() {
+        let (c, l) = (EvalContext::default(), StyleLimits::default());
+        assert_eq!(eval_calc("calc(0 - 10px)", &c, &l), None);
+        assert_eq!(eval_calc("calc(0px - 10px)", &c, &l), px(-10.0));
+        assert_eq!(eval_calc("abs(100% - 20px)", &c, &l), None);
+        assert_eq!(sample("abs(100% - 20px)", 100.0), 80.0);
+        assert_eq!(sample("abs(20px - 100%)", 100.0), 80.0);
+        assert_eq!(eval_calc("abs(-10px)", &c, &l), px(10.0));
+        assert_eq!(eval_calc("1e40px", &c, &l), None);
+        assert_eq!(eval_calc("1e40%", &c, &l), None);
+        assert_eq!(eval_calc("calc(10px + 5px)", &c, &l), px(15.0));
+    }
+
+    #[test]
+    fn nested_abs_charges_cloned_nodes_before_copying() {
+        let (c, l) = (EvalContext::default(), StyleLimits::default());
+        let mut expr = String::from("10% - 5px");
+        for _ in 0..20 {
+            expr = format!("abs({expr})");
+        }
+        assert_eq!(eval_calc_tree(&expr, &c, &l), None);
+        let small = StyleLimits {
+            max_calc_nodes: 8,
+            ..StyleLimits::default()
+        };
+        assert!(matches!(
+            eval_calc_tree("abs(10% - 5px)", &c, &small),
+            Some(CalcLength::Expr(_))
+        ));
+        assert_eq!(eval_calc_tree("abs(abs(10% - 5px))", &c, &small), None);
+    }
+
+    #[test]
+    fn calc_size_cloning_respects_the_node_budget() {
+        let (c, l) = (EvalContext::default(), StyleLimits::default());
+        let mut expr = String::from("min(10px, 50%)");
+        for _ in 0..12 {
+            expr = format!("calc-size({expr}, size + size + size + size)");
+        }
+        assert_eq!(eval_calc(&expr, &c, &l), None);
+        assert_eq!(eval_calc("calc-size(10px, size + size)", &c, &l), px(20.0));
     }
 
     #[test]

@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 use rustc_hash::{FxHashMap, FxHasher};
 
 use crate::atom::{AtomId, AtomTable};
+use crate::limits::{MAX_EXPANDED_TEXT_PER_PASS, MAX_VAR_PRODUCED_PER_PASS};
 use crate::values::calc::CalcNode;
 
 pub mod bg_filters;
@@ -407,6 +408,11 @@ pub struct StylePool {
     custom_prop_cache: FxHashMap<(CustomPropsId, u64), CustomPropsId>,
     custom_prop_index: RefCell<CustomPropIndex>,
     custom_prop_view: CustomPropView,
+    expanded_kept_bytes: usize,
+    var_produced_bytes: usize,
+    expanded_kept_limit: usize,
+    var_produced_limit: usize,
+    pub(crate) root_line_height: f32,
     inherited_custom_cache: FxHashMap<CustomPropsId, CustomPropsId>,
     cold: Option<Box<ColdPools>>,
     atoms: AtomTable,
@@ -433,6 +439,11 @@ impl StylePool {
             custom_prop_cache: FxHashMap::default(),
             custom_prop_index: RefCell::new(CustomPropIndex::default()),
             custom_prop_view: CustomPropView::default(),
+            expanded_kept_bytes: 0,
+            var_produced_bytes: 0,
+            expanded_kept_limit: MAX_EXPANDED_TEXT_PER_PASS,
+            var_produced_limit: MAX_VAR_PRODUCED_PER_PASS,
+            root_line_height: 19.2,
             inherited_custom_cache: FxHashMap::default(),
             cold: None,
             atoms: AtomTable::new(),
@@ -611,6 +622,58 @@ impl StylePool {
         }
         let value_id = self.custom_prop_values.intern(value);
         self.set_custom_prop_id(parent, name, value_id)
+    }
+
+    /// Total UTF-8 bytes of distinct custom property values interned for the document.
+    pub fn custom_prop_text_bytes(&self) -> usize {
+        self.custom_prop_values.byte_len()
+    }
+
+    /// Reset the per-style-pass expansion counters.
+    pub(crate) fn reset_pass_counters(&mut self) {
+        self.expanded_kept_bytes = 0;
+        self.var_produced_bytes = 0;
+    }
+
+    /// Set small per-pass limits for tests.
+    #[cfg(test)]
+    pub(crate) fn set_pass_limits(&mut self, kept: usize, produced: usize) {
+        self.expanded_kept_limit = kept;
+        self.var_produced_limit = produced;
+    }
+
+    /// Charge text produced by var() to the style pass; false when over its limit.
+    pub(crate) fn charge_var_produced(&mut self, bytes: usize) -> bool {
+        let next = self.var_produced_bytes.saturating_add(bytes);
+        if next > self.var_produced_limit {
+            self.var_produced_bytes = self.var_produced_limit.saturating_add(1);
+            return false;
+        }
+        self.var_produced_bytes = next;
+        true
+    }
+
+    /// Set a substituted custom property value within the per-pass kept-text limit.
+    pub(crate) fn try_set_expanded_custom_prop(
+        &mut self,
+        parent: CustomPropsId,
+        name: AtomId,
+        value: impl AsRef<str>,
+    ) -> Option<CustomPropsId> {
+        let value = value.as_ref();
+        let viewed = self.custom_prop_view.get(parent, name);
+        if viewed.is_some_and(|current| self.custom_prop_value(current) == Some(value)) {
+            return Some(parent);
+        }
+        if self.custom_prop_values.get(value).is_none() {
+            let next = self.expanded_kept_bytes.saturating_add(value.len());
+            if next > self.expanded_kept_limit {
+                self.expanded_kept_bytes = self.expanded_kept_limit.saturating_add(1);
+                return None;
+            }
+            self.expanded_kept_bytes = next;
+        }
+        Some(self.set_custom_prop(parent, name, value))
     }
 
     /// Set a custom property whose value text is already interned as `value_id`.

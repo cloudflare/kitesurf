@@ -14,6 +14,37 @@ pub enum VarError {
     Cycle,
     BudgetExceeded,
     Malformed,
+    Missing,
+}
+
+fn var_reference_at<'a>(input: &'a str, bytes: &[u8], i: usize) -> Option<&'a str> {
+    let close = find_close(bytes, i + 4)?;
+    let inner = input.get(i + 4..close)?;
+    let (name, _) = split_args(inner).ok()?;
+    validate_name(name).is_ok().then_some(name)
+}
+
+/// Collect the custom property names referenced by var() calls, including
+/// calls nested inside fallbacks.
+pub fn collect_var_references<'a>(input: &'a str, out: &mut Vec<&'a str>) {
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while let Some(&c) = bytes.get(i) {
+        if c == b'"' || c == b'\'' {
+            i = skip_quoted(bytes, i);
+            continue;
+        }
+        if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i = skip_comment(bytes, i);
+            continue;
+        }
+        if is_func_at(bytes, i, b"var(") {
+            if let Some(name) = var_reference_at(input, bytes, i) {
+                out.push(name);
+            }
+        }
+        i += 1;
+    }
 }
 
 /// Zero-alloc ASCII byte scan for a `var(` or `env(` call window. Inputs without one
@@ -108,8 +139,22 @@ pub fn substitute_vars<'a, F>(
 where
     F: Fn(&str) -> Option<&'a str>,
 {
+    let mut produced = 0;
+    substitute_vars_with_budget(input, lookup, limits, &mut produced)
+}
+
+/// Substitute every var() call, charging expansion against a shared budget.
+pub fn substitute_vars_with_budget<'a, F>(
+    input: &str,
+    lookup: &F,
+    limits: &StyleLimits,
+    produced: &mut usize,
+) -> Result<String, VarError>
+where
+    F: Fn(&str) -> Option<&'a str>,
+{
     let mut out = String::new();
-    substitute_vars_into(input, lookup, limits, &mut out)?;
+    substitute_vars_into_with_budget(input, lookup, limits, &mut out, produced)?;
     Ok(out)
 }
 
@@ -123,6 +168,52 @@ pub fn substitute_vars_into<'a, 'o, F>(
 where
     F: Fn(&str) -> Option<&'a str>,
 {
+    let mut produced = 0;
+    substitute_vars_into_with_budget(input, lookup, limits, out, &mut produced)
+}
+
+/// Substitute every var() call with an explicit expansion budget limit.
+pub fn substitute_vars_with_limit<'a, F>(
+    input: &str,
+    lookup: &F,
+    limits: &StyleLimits,
+    max_produced: usize,
+    produced: &mut usize,
+) -> Result<String, VarError>
+where
+    F: Fn(&str) -> Option<&'a str>,
+{
+    let mut out = String::new();
+    substitute_vars_into_with_limit(input, lookup, limits, &mut out, max_produced, produced)?;
+    Ok(out)
+}
+
+/// Substitute var() calls into a buffer, charging a shared expansion budget.
+pub fn substitute_vars_into_with_budget<'a, 'o, F>(
+    input: &'o str,
+    lookup: &F,
+    limits: &StyleLimits,
+    out: &'o mut String,
+    produced: &mut usize,
+) -> Result<&'o str, VarError>
+where
+    F: Fn(&str) -> Option<&'a str>,
+{
+    substitute_vars_into_with_limit(input, lookup, limits, out, limits.max_var_tokens, produced)
+}
+
+/// Substitute var() calls into a buffer with an explicit expansion budget limit.
+pub fn substitute_vars_into_with_limit<'a, 'o, F>(
+    input: &'o str,
+    lookup: &F,
+    limits: &StyleLimits,
+    out: &'o mut String,
+    max_produced: usize,
+    produced: &mut usize,
+) -> Result<&'o str, VarError>
+where
+    F: Fn(&str) -> Option<&'a str>,
+{
     out.clear();
     if !contains_var_call(input) {
         out.push_str(input);
@@ -131,19 +222,23 @@ where
     let mut expander = Expander {
         lookup,
         limits,
+        max_produced,
         stack: SmallVec::new(),
         cycle_entry: None,
         depth: 0,
-        produced: 0,
+        produced: *produced,
         _marker: PhantomData,
     };
-    expander.expand(input, out, false)?;
+    let result = expander.expand(input, out, false);
+    *produced = expander.produced;
+    result?;
     Ok(out.as_str())
 }
 
 struct Expander<'l, 'a, 's, F> {
     lookup: &'l F,
     limits: &'l StyleLimits,
+    max_produced: usize,
     stack: SmallVec<[&'s str; 4]>,
     cycle_entry: Option<usize>,
     depth: usize,
@@ -159,7 +254,7 @@ where
     fn push_str(&mut self, out: &mut String, s: &str, budgeted: bool) -> Result<(), VarError> {
         if budgeted {
             let next = self.produced.saturating_add(s.len());
-            if next > self.limits.max_var_tokens {
+            if next > self.max_produced {
                 return Err(VarError::BudgetExceeded);
             }
             self.produced = next;
@@ -223,7 +318,7 @@ where
             return Err(VarError::BudgetExceeded);
         }
         self.produced = self.produced.saturating_add(1);
-        if self.produced > self.limits.max_var_tokens {
+        if self.produced > self.max_produced {
             return Err(VarError::BudgetExceeded);
         }
         self.depth += 1;
@@ -241,7 +336,7 @@ where
         let Some(value) = (self.lookup)(name) else {
             return match fallback {
                 Some(text) => self.expand(text, out, true),
-                None => Ok(()),
+                None => Err(VarError::Missing),
             };
         };
         if !contains_var_call(value) {
@@ -264,6 +359,13 @@ where
                     _ => Err(VarError::Cycle),
                 }
             }
+            Err(VarError::Missing) => match fallback {
+                Some(text) => {
+                    out.truncate(start);
+                    self.expand(text, out, true)
+                }
+                None => Err(VarError::Missing),
+            },
             other => other,
         }
     }
@@ -274,8 +376,7 @@ where
         let (name, fallback) = split_args(inner)?;
         validate_env_name(name)?;
         let next = self.produced.saturating_add(1);
-        if self.depth >= usize::from(self.limits.max_var_depth) || next > self.limits.max_var_tokens
-        {
+        if self.depth >= usize::from(self.limits.max_var_depth) || next > self.max_produced {
             return Err(VarError::BudgetExceeded);
         }
         self.produced = next;
@@ -284,7 +385,7 @@ where
             Some(value) => self.push_str(out, value, true),
             None => match fallback {
                 Some(text) => self.expand(text, out, true),
-                None => Ok(()),
+                None => Err(VarError::Missing),
             },
         };
         self.depth -= 1;
@@ -437,7 +538,7 @@ mod tests {
         let nested = substitute_vars("var(--missing, var(--x))", &lookup, &limits);
         assert_eq!(nested, Ok("10px".to_owned()));
         let empty = substitute_vars("var(--missing)", &lookup, &limits);
-        assert_eq!(empty, Ok(String::new()));
+        assert_eq!(empty, Err(VarError::Missing));
         let quoted = substitute_vars("\"var(--x)\"", &lookup, &limits);
         assert_eq!(quoted, Ok("\"var(--x)\"".to_owned()));
     }
@@ -557,6 +658,29 @@ mod tests {
     }
 
     #[test]
+    fn missing_reference_errors_and_outer_fallback_applies() {
+        let map = lookup_of(&[("--a", "var(--missing)"), ("--ok", "red")]);
+        let lookup = |name: &str| map.get(name).copied();
+        let limits = StyleLimits::default();
+        assert_eq!(
+            substitute_vars("var(--a, 2px)", &lookup, &limits),
+            Ok("2px".to_owned())
+        );
+        assert_eq!(
+            substitute_vars("var(--a)", &lookup, &limits),
+            Err(VarError::Missing)
+        );
+        assert_eq!(
+            substitute_vars("var(--ok)", &lookup, &limits),
+            Ok("red".to_owned())
+        );
+        assert_eq!(
+            substitute_vars("env(unknown-env)", &lookup, &limits),
+            Err(VarError::Missing)
+        );
+    }
+
+    #[test]
     fn substitutes_env_with_fallback() {
         let map = lookup_of(&[("--x", "10px")]);
         let lookup = |name: &str| map.get(name).copied();
@@ -570,7 +694,7 @@ mod tests {
         let fb = substitute_vars("env(unknown-env, var(--x))", &lookup, &limits);
         assert_eq!(fb, Ok("10px".to_owned()));
         let missing = substitute_vars("env(unknown-env)", &lookup, &limits);
-        assert_eq!(missing, Ok(String::new()));
+        assert_eq!(missing, Err(VarError::Missing));
         let small = StyleLimits {
             max_var_tokens: 3,
             ..StyleLimits::default()

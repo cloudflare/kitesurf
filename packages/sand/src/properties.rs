@@ -274,6 +274,7 @@ pub enum CssWideKeyword {
     Unset,
     Revert,
     RevertLayer,
+    RevertRule,
 }
 
 /// Values for the u8 stored in RareLayout::container_type.
@@ -548,12 +549,13 @@ pub fn property_meta(id: PropertyId) -> &'static PropertyMeta {
 
 /// Parse a CSS-wide keyword such as initial, inherit, unset, revert, or revert-layer.
 pub fn parse_css_wide(value: &str) -> Option<CssWideKeyword> {
-    const KEYWORDS: [(&str, CssWideKeyword); 5] = [
+    const KEYWORDS: [(&str, CssWideKeyword); 6] = [
         ("initial", CssWideKeyword::Initial),
         ("inherit", CssWideKeyword::Inherit),
         ("unset", CssWideKeyword::Unset),
         ("revert", CssWideKeyword::Revert),
         ("revert-layer", CssWideKeyword::RevertLayer),
+        ("revert-rule", CssWideKeyword::RevertRule),
     ];
     let trimmed = value.trim_ascii();
     KEYWORDS

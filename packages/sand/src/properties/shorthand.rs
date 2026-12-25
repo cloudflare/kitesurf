@@ -90,6 +90,7 @@ fn css_wide_text(keyword: CssWideKeyword) -> &'static str {
         CssWideKeyword::Unset => "unset",
         CssWideKeyword::Revert => "revert",
         CssWideKeyword::RevertLayer => "revert-layer",
+        CssWideKeyword::RevertRule => "revert-rule",
     }
 }
 
@@ -107,7 +108,7 @@ fn css_wide_candidate(trimmed: &str) -> bool {
     };
     matches!(
         (first | 0x20, trimmed.len()),
-        (b'i', 7) | (b'u', 5) | (b'r', 6) | (b'r', 12)
+        (b'i', 7) | (b'u', 5) | (b'r', 6) | (b'r', 12) | (b'r', 11)
     )
 }
 

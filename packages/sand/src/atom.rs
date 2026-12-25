@@ -174,6 +174,12 @@ impl AtomTable {
         self.count()
     }
 
+    /// Total UTF-8 bytes stored in the slab.
+    #[inline]
+    pub fn byte_len(&self) -> usize {
+        self.buf.len()
+    }
+
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.count() <= 1
