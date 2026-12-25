@@ -191,8 +191,9 @@ pub struct LayoutEngine {
     records: Option<Box<sweep::RecordLayout>>,
     /// The fonts of the last layout, for shaping record lines on demand.
     record_fonts: Option<FontRegistry>,
-    /// Whether pages lay out with the old engine only. The sweep is on by default.
-    record_layout_off: bool,
+    /// Whether the sweep lays pages out. Off by default: it keeps no lines that paint and queries
+    /// can read, so a page would show no text.
+    record_layout: bool,
     /// Why the sweep refused the last page, when it did.
     record_fallback: Option<String>,
 }
@@ -1047,7 +1048,7 @@ impl LayoutEngine {
         if !needs_boxes && reuse_allowed {
             needs_boxes = !self.restyle_boxes(doc, &dirty, auto_changed);
         }
-        let use_records = !self.record_layout_off && !auto_in_place;
+        let use_records = self.record_layout && !auto_in_place;
         if needs_boxes && !use_records {
             reuse_allowed = self.rebuild_boxes(
                 doc,

@@ -146,9 +146,9 @@ pub(crate) struct RecordLayout {
 }
 
 impl LayoutEngine {
-    /// Turn the sweep on or off for the pages after this call. It is on by default.
+    /// Turn the sweep on or off for the pages after this call. It is off by default.
     pub fn set_record_layout(&mut self, enabled: bool) {
-        self.record_layout_off = !enabled;
+        self.record_layout = enabled;
         if !enabled {
             self.records = None;
         }
