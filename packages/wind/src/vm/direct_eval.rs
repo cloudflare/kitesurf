@@ -351,7 +351,10 @@ fn trim_json_ws(bytes: &[u8], mut start: usize, mut end: usize) -> (usize, usize
 /// Strips outer JSON whitespace, trailing semicolons, and balanced `(...)` pairs so bare
 /// `{...}` blocks and non-literal scripts bail out in O(1) before invoking `json_codec`.
 fn peel_json_literal(text: &str) -> Option<core::ops::Range<usize>> {
-    let bytes = text.as_bytes();
+    peel_json_literal_bytes(text.as_bytes())
+}
+
+fn peel_json_literal_bytes(bytes: &[u8]) -> Option<core::ops::Range<usize>> {
     let (mut start, mut end) = trim_json_ws(bytes, 0, bytes.len());
     while end > start && bytes[end - 1] == b';' {
         (_, end) = trim_json_ws(bytes, start, end - 1);
@@ -442,13 +445,38 @@ pub(super) fn try_eval_literal_str(vm: &mut Vm, text: &str) -> Option<Result<Val
 
 fn try_eval_short_ascii_rope(vm: &mut Vm, source_id: StringId) -> Option<Result<Value, JsError>> {
     let len = vm.heap.strings.len(source_id) as usize;
-    if len == 0 || len > 512 {
+    if len == 0
+        || len > 512
+        || vm.installing_builtins
+        || vm.frames.len() >= crate::vm::frame::MAX_CALL_DEPTH
+        || vm.native_depth >= MAX_LITERAL_NATIVE_DEPTH
+    {
         return None;
     }
     let mut buf = [0u8; 512];
     vm.heap.strings.copy_ascii(source_id, &mut buf[..len])?;
-    let text = core::str::from_utf8(&buf[..len]).ok()?;
-    is_literal_candidate(text).then(|| try_parse_literal(vm, text, true))?
+    let bytes = &buf[..len];
+    let value = if let Some(range) = peel_json_literal_bytes(bytes) {
+        let inner = core::str::from_utf8(&bytes[range]).ok()?;
+        match crate::builtins::json_codec::json_parse_js_literal(vm, inner) {
+            Ok(value) => Some(value),
+            Err(_) => {
+                vm.clear_pending_thrown();
+                crate::builtins::js_literal::parse_js_literal_bytes(vm, bytes)
+            }
+        }
+    } else if crate::builtins::js_literal::may_be_js_literal_bytes(bytes) {
+        crate::builtins::js_literal::parse_js_literal_bytes(vm, bytes)
+    } else {
+        None
+    }?;
+    vm.clear_pending_thrown();
+    if vm.fuel != u64::MAX
+        && let Err(err) = vm.charge_work(len as u64)
+    {
+        return Some(Err(err));
+    }
+    Some(Ok(value))
 }
 
 /// Evaluates a direct-eval string as a JSON literal without promoting it to a shared source,

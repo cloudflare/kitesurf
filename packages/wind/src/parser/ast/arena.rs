@@ -37,7 +37,7 @@ pub struct StringPool {
 impl StringPool {
     fn new() -> Self {
         Self {
-            strs: vec![StrSpan { start: 0, len: 0 }],
+            strs: Vec::new(),
             utf16: Vec::new(),
         }
     }
@@ -63,6 +63,9 @@ impl StringPool {
         }
         let start = self.utf16.len() as u32;
         self.utf16.extend_from_slice(units);
+        if self.strs.is_empty() {
+            self.strs.push(StrSpan { start: 0, len: 0 });
+        }
         let id = StrId(self.strs.len() as u32);
         self.strs.push(StrSpan {
             start,
@@ -79,6 +82,9 @@ impl StringPool {
         if text.is_ascii() {
             let start = self.utf16.len() as u32;
             self.utf16.extend(text.bytes().map(u16::from));
+            if self.strs.is_empty() {
+                self.strs.push(StrSpan { start: 0, len: 0 });
+            }
             let id = StrId(self.strs.len() as u32);
             self.strs.push(StrSpan {
                 start,
@@ -124,33 +130,7 @@ impl StringPool {
     }
 
     pub(crate) fn clear_for_reuse(&mut self) -> usize {
-        if self
-            .strs
-            .capacity()
-            .saturating_mul(core::mem::size_of::<StrSpan>())
-            > 32 * 1024
-        {
-            self.strs = vec![StrSpan { start: 0, len: 0 }];
-        } else {
-            self.strs.truncate(1);
-            if let Some(first) = self.strs.first_mut() {
-                *first = StrSpan { start: 0, len: 0 };
-            } else {
-                self.strs.push(StrSpan { start: 0, len: 0 });
-            }
-        }
-        if self
-            .utf16
-            .capacity()
-            .saturating_mul(core::mem::size_of::<u16>())
-            > 32 * 1024
-        {
-            self.utf16 = Vec::new();
-        } else {
-            self.utf16.clear();
-        }
-        self.strs.capacity() * core::mem::size_of::<StrSpan>()
-            + self.utf16.capacity() * core::mem::size_of::<u16>()
+        reset_vec(&mut self.strs, 32 * 1024) + reset_vec(&mut self.utf16, 32 * 1024)
     }
 
     /// Compares `id` against an ASCII byte string.

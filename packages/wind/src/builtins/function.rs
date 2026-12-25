@@ -141,12 +141,13 @@ fn build_function_source(
     host: &mut dyn HostHooks<Vm>,
     args: &[Value],
 ) -> R<(String, u32)> {
-    let est: usize = args
+    let sum_lens: usize = args
         .iter()
         .filter_map(|v| v.as_string())
-        .map(|id| vm.heap.strings.len(id) as usize + 1)
+        .map(|id| vm.heap.strings.len(id) as usize)
         .sum();
-    let mut out = String::with_capacity(est.saturating_add(24));
+    let commas = args.len().saturating_sub(2);
+    let mut out = String::with_capacity(sum_lens.saturating_add(commas).saturating_add(19));
     out.push_str("(function (");
     let count = args.len();
     for (index, &value) in args.iter().take(count.saturating_sub(1)).enumerate() {

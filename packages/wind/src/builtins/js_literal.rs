@@ -10,7 +10,7 @@ use crate::builtins::json_codec::shape_cache::{
 };
 use crate::heap::{ElementsKind, Heap, ObjHeader, ObjectKind, SlabClass};
 use crate::shape::{MAX_SHAPE_PROPS, PropertyFlags};
-use crate::value::{ObjectId, ShapeId, Value};
+use crate::value::{ObjectId, ShapeId, StringId, Value};
 use crate::vm::Vm;
 
 const MAX_OUTER_PARENS: usize = 16;
@@ -72,7 +72,10 @@ fn is_ident_cont(b: u8) -> bool {
 }
 
 pub(crate) fn may_be_js_literal(text: &str) -> bool {
-    let bytes = text.as_bytes();
+    may_be_js_literal_bytes(text.as_bytes())
+}
+
+pub(crate) fn may_be_js_literal_bytes(bytes: &[u8]) -> bool {
     let mut pos = match skip_ws_and_comments(bytes, 0) {
         Some(pos) => pos,
         None => return false,
@@ -147,6 +150,10 @@ enum CachedOutcome {
 }
 
 pub(crate) fn parse_js_literal(vm: &mut Vm, text: &str) -> Option<Value> {
+    parse_js_literal_bytes(vm, text.as_bytes())
+}
+
+pub(crate) fn parse_js_literal_bytes(vm: &mut Vm, bytes: &[u8]) -> Option<Value> {
     #[cfg(feature = "gc_zeal")]
     let base = vm.heap.roots.push_frame();
     let proto_obj = vm.intrinsics.object_proto;
@@ -154,7 +161,7 @@ pub(crate) fn parse_js_literal(vm: &mut Vm, text: &str) -> Option<Value> {
     let result = {
         let (heap, atoms, shape_cache) = vm.json_parse_parts();
         let mut parser = JsLitParser {
-            bytes: text.as_bytes(),
+            bytes,
             pos: 0,
             heap,
             atoms,
@@ -254,6 +261,7 @@ impl<'a> JsLitParser<'a> {
         (self.pos == self.bytes.len()).then_some(value)
     }
 
+    #[inline(always)]
     fn parse_value(&mut self, depth: usize) -> Option<Value> {
         match self.peek()? {
             b'{' => self
@@ -300,9 +308,14 @@ impl<'a> JsLitParser<'a> {
         None
     }
 
+    #[inline(always)]
     fn parse_string(&mut self) -> Option<Value> {
         let slice = self.parse_ascii_quoted()?;
-        let id = self.heap.strings.intern_known_ascii(slice);
+        let id = match slice {
+            [] => StringId::EMPTY,
+            &[b] => StringId(u32::from(b) + 1),
+            _ => self.heap.strings.intern_known_ascii(slice),
+        };
         let val = Value::from_string(id);
         self.root_value(val);
         Some(val)
@@ -725,8 +738,29 @@ impl<'a> JsLitParser<'a> {
                 _ => return None,
             }
         }
-        let packed =
-            ElementsKind::pack_json_values(&self.array_values[base..], all_i32, all_number);
+        let values = &self.array_values[base..];
+        let packed = if !cfg!(feature = "gc_zeal") && all_i32 {
+            let count = values.len();
+            if count <= 3 {
+                let mut data = [0; 3];
+                for (slot, value) in data.iter_mut().zip(values) {
+                    *slot = value.as_i32_unchecked();
+                }
+                ElementsKind::InlineI32 {
+                    len: count as u8,
+                    data,
+                }
+            } else {
+                ElementsKind::PackedI32(
+                    values
+                        .iter()
+                        .map(|value| value.as_i32_unchecked())
+                        .collect(),
+                )
+            }
+        } else {
+            ElementsKind::pack_json_values(values, all_i32, all_number)
+        };
         let elements = self.heap.alloc_elements(packed);
         self.array_values.truncate(base);
         if let Some(id) = id {
