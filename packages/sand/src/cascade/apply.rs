@@ -30,7 +30,7 @@ use crate::cssom::{PropertyRegistration, PropertyRegistry};
 use crate::limits::{StyleLimits, MAX_CUSTOM_PROP_ELEMENT_VAR_BYTES};
 use crate::properties::{
     expand_shorthand, parse_css_wide, property_meta, resolve_logical_property, CssWideKeyword,
-    ExpandedDecl, PropertyId, ShorthandId,
+    ExpandedDecl, PropertyId, ShorthandId, PROPERTY_ID_COUNT,
 };
 use crate::values::var::{
     collect_var_references, substitute_vars_into_with_budget, substitute_vars_with_limit,
@@ -624,7 +624,7 @@ fn apply_with_state<'a>(
         apply_early_pass(state, set, &early_indices, env, limits, pool, scratch);
     }
     let env = state.effective_env(env);
-    let mut seen = [0u64; 4];
+    let mut seen = [0u64; PROPERTY_ID_COUNT.div_ceil(64)];
     let mut ceilings: CeilingTable<PropertyId> = CeilingTable::new();
     for idx in (0..set.entries.len()).rev() {
         let entry = &set.entries[idx];

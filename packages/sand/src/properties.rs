@@ -37,13 +37,48 @@ macro_rules! properties {
 properties! {
     BoxOrient "-webkit-box-orient" false Keyword;
     LineClamp "-webkit-line-clamp" false Integer;
+    WebkitTextFillColor "-webkit-text-fill-color" true Pending;
+    WebkitTextSecurity "-webkit-text-security" true Pending;
+    AccentColor "accent-color" true Pending;
     AlignContent "align-content" false Keyword;
     AlignItems "align-items" false Keyword;
     AlignSelf "align-self" false Keyword;
+    AlignmentBaseline "alignment-baseline" false Pending;
+    AnchorName "anchor-name" false Pending;
+    AnchorScope "anchor-scope" false Pending;
+    AnimationComposition "animation-composition" false Pending;
+    AnimationDelay "animation-delay" false Pending;
+    AnimationDirection "animation-direction" false Pending;
+    AnimationDuration "animation-duration" false Pending;
+    AnimationFillMode "animation-fill-mode" false Pending;
+    AnimationIterationCount "animation-iteration-count" false Pending;
+    AnimationName "animation-name" false Pending;
+    AnimationPlayState "animation-play-state" false Pending;
+    AnimationRangeEnd "animation-range-end" false Pending;
+    AnimationRangeStart "animation-range-start" false Pending;
+    AnimationTimeline "animation-timeline" false Pending;
+    AnimationTimingFunction "animation-timing-function" false Pending;
+    Appearance "appearance" false Pending;
     AspectRatio "aspect-ratio" false AspectRatio;
+    BackdropFilter "backdrop-filter" false Pending;
+    BackfaceVisibility "backface-visibility" false Pending;
+    BackgroundAttachment "background-attachment" false Pending;
+    BackgroundBlendMode "background-blend-mode" false Pending;
+    BackgroundClip "background-clip" false Pending;
     BackgroundColor "background-color" false Color;
     BackgroundImage "background-image" false Raw;
+    BackgroundOrigin "background-origin" false Pending;
+    BackgroundPositionX "background-position-x" false Pending;
+    BackgroundPositionY "background-position-y" false Pending;
+    BackgroundRepeat "background-repeat" false Pending;
+    BackgroundSize "background-size" false Pending;
+    BaselineShift "baseline-shift" false Pending;
+    BaselineSource "baseline-source" false Pending;
     BlockSize "block-size" false LengthPctAuto;
+    BlockStepAlign "block-step-align" false Pending;
+    BlockStepInsert "block-step-insert" false Pending;
+    BlockStepRound "block-step-round" false Pending;
+    BlockStepSize "block-step-size" false Pending;
     BorderBlockEndColor "border-block-end-color" false Color;
     BorderBlockEndStyle "border-block-end-style" false Keyword;
     BorderBlockEndWidth "border-block-end-width" false BorderWidth;
@@ -56,6 +91,13 @@ properties! {
     BorderBottomStyle "border-bottom-style" false Keyword;
     BorderBottomWidth "border-bottom-width" false BorderWidth;
     BorderCollapse "border-collapse" true Keyword;
+    BorderEndEndRadius "border-end-end-radius" false Pending;
+    BorderEndStartRadius "border-end-start-radius" false Pending;
+    BorderImageOutset "border-image-outset" false Pending;
+    BorderImageRepeat "border-image-repeat" false Pending;
+    BorderImageSlice "border-image-slice" false Pending;
+    BorderImageSource "border-image-source" false Pending;
+    BorderImageWidth "border-image-width" false Pending;
     BorderInlineEndColor "border-inline-end-color" false Color;
     BorderInlineEndStyle "border-inline-end-style" false Keyword;
     BorderInlineEndWidth "border-inline-end-width" false BorderWidth;
@@ -69,38 +111,109 @@ properties! {
     BorderRightStyle "border-right-style" false Keyword;
     BorderRightWidth "border-right-width" false BorderWidth;
     BorderSpacing "border-spacing" true LengthPct;
+    BorderStartEndRadius "border-start-end-radius" false Pending;
+    BorderStartStartRadius "border-start-start-radius" false Pending;
     BorderTopColor "border-top-color" false Color;
     BorderTopLeftRadius "border-top-left-radius" false LengthPct;
     BorderTopRightRadius "border-top-right-radius" false LengthPct;
     BorderTopStyle "border-top-style" false Keyword;
     BorderTopWidth "border-top-width" false BorderWidth;
     Bottom "bottom" false LengthPctAuto;
+    BoxDecorationBreak "box-decoration-break" false Pending;
     BoxShadow "box-shadow" false Shadow;
+    BoxShadowBlur "box-shadow-blur" false Pending;
+    BoxShadowColor "box-shadow-color" false Pending;
+    BoxShadowOffset "box-shadow-offset" false Pending;
+    BoxShadowPosition "box-shadow-position" false Pending;
+    BoxShadowSpread "box-shadow-spread" false Pending;
     BoxSizing "box-sizing" false Keyword;
+    BreakAfter "break-after" false Pending;
+    BreakBefore "break-before" false Pending;
+    BreakInside "break-inside" false Pending;
     CaptionSide "caption-side" true Keyword;
+    CaretColor "caret-color" true Pending;
     Clear "clear" false Keyword;
+    Clip "clip" false Pending;
     ClipPath "clip-path" false Raw;
+    ClipRule "clip-rule" true Pending;
     Color "color" true Color;
+    ColorInterpolation "color-interpolation" true Pending;
+    ColorInterpolationFilters "color-interpolation-filters" true Pending;
     ColorScheme "color-scheme" true Keyword;
     ColumnCount "column-count" false Integer;
+    ColumnFill "column-fill" false Pending;
     ColumnGap "column-gap" false LengthPct;
+    ColumnRuleColor "column-rule-color" false Pending;
+    ColumnRuleStyle "column-rule-style" false Pending;
+    ColumnRuleWidth "column-rule-width" false Pending;
+    ColumnSpan "column-span" false Pending;
     ColumnWidth "column-width" false LengthPct;
+    Contain "contain" false Pending;
+    ContainIntrinsicBlockSize "contain-intrinsic-block-size" false Pending;
+    ContainIntrinsicHeight "contain-intrinsic-height" false Pending;
+    ContainIntrinsicInlineSize "contain-intrinsic-inline-size" false Pending;
+    ContainIntrinsicWidth "contain-intrinsic-width" false Pending;
     ContainerName "container-name" false Raw;
     ContainerType "container-type" false Raw;
     Content "content" false Raw;
+    CornerBottomLeftShape "corner-bottom-left-shape" false Pending;
+    CornerBottomRightShape "corner-bottom-right-shape" false Pending;
+    CornerEndEndShape "corner-end-end-shape" false Pending;
+    CornerEndStartShape "corner-end-start-shape" false Pending;
+    CornerStartEndShape "corner-start-end-shape" false Pending;
+    CornerStartStartShape "corner-start-start-shape" false Pending;
+    CornerTopLeftShape "corner-top-left-shape" false Pending;
+    CornerTopRightShape "corner-top-right-shape" false Pending;
+    CounterIncrement "counter-increment" false Pending;
+    CounterReset "counter-reset" false Pending;
+    CounterSet "counter-set" false Pending;
+    Cursor "cursor" true Pending;
+    Cx "cx" false Pending;
+    Cy "cy" false Pending;
+    D "d" false Pending;
     Direction "direction" true Keyword;
     Display "display" false Keyword;
+    DominantBaseline "dominant-baseline" true Pending;
+    EmptyCells "empty-cells" true Pending;
+    FieldSizing "field-sizing" false Pending;
+    Fill "fill" true Pending;
+    FillOpacity "fill-opacity" true Pending;
+    FillRule "fill-rule" true Pending;
     Filter "filter" false Raw;
+    FitTolerance "fit-tolerance" false Pending;
     FlexBasis "flex-basis" false LengthPctAuto;
     FlexDirection "flex-direction" false Keyword;
     FlexGrow "flex-grow" false Number;
+    FlexLineCount "flex-line-count" false Pending;
     FlexShrink "flex-shrink" false Number;
     FlexWrap "flex-wrap" false Keyword;
     Float "float" false Keyword;
+    FloodColor "flood-color" false Pending;
+    FloodOpacity "flood-opacity" false Pending;
     FontFamily "font-family" true FontFamily;
+    FontFeatureSettings "font-feature-settings" true Pending;
+    FontKerning "font-kerning" true Pending;
+    FontLanguageOverride "font-language-override" true Pending;
+    FontOpticalSizing "font-optical-sizing" true Pending;
+    FontPalette "font-palette" true Pending;
     FontSize "font-size" true FontSize;
+    FontSizeAdjust "font-size-adjust" true Pending;
     FontStyle "font-style" true Keyword;
+    FontSynthesisPosition "font-synthesis-position" true Pending;
+    FontSynthesisSmallCaps "font-synthesis-small-caps" true Pending;
+    FontSynthesisStyle "font-synthesis-style" true Pending;
+    FontSynthesisWeight "font-synthesis-weight" true Pending;
+    FontVariantAlternates "font-variant-alternates" true Pending;
+    FontVariantCaps "font-variant-caps" true Pending;
+    FontVariantEastAsian "font-variant-east-asian" true Pending;
+    FontVariantEmoji "font-variant-emoji" true Pending;
+    FontVariantLigatures "font-variant-ligatures" true Pending;
+    FontVariantNumeric "font-variant-numeric" true Pending;
+    FontVariantPosition "font-variant-position" true Pending;
+    FontVariationSettings "font-variation-settings" true Pending;
     FontWeight "font-weight" true FontWeight;
+    FontWidth "font-width" true Pending;
+    ForcedColorAdjust "forced-color-adjust" true Pending;
     GridAutoColumns "grid-auto-columns" false Raw;
     GridAutoFlow "grid-auto-flow" false Keyword;
     GridAutoRows "grid-auto-rows" false Raw;
@@ -112,16 +225,25 @@ properties! {
     GridTemplateColumns "grid-template-columns" false Raw;
     GridTemplateRows "grid-template-rows" false Raw;
     Height "height" false LengthPctAuto;
+    HyphenateCharacter "hyphenate-character" true Pending;
+    HyphenateLimitChars "hyphenate-limit-chars" true Pending;
+    Hyphens "hyphens" true Pending;
+    ImageOrientation "image-orientation" true Pending;
+    ImageRendering "image-rendering" true Pending;
+    InitialLetter "initial-letter" false Pending;
     InlineSize "inline-size" false LengthPctAuto;
     InsetBlockEnd "inset-block-end" false LengthPctAuto;
     InsetBlockStart "inset-block-start" false LengthPctAuto;
     InsetInlineEnd "inset-inline-end" false LengthPctAuto;
     InsetInlineStart "inset-inline-start" false LengthPctAuto;
+    Interactivity "interactivity" true Pending;
+    Isolation "isolation" false Pending;
     JustifyContent "justify-content" false Keyword;
     JustifyItems "justify-items" false Keyword;
     JustifySelf "justify-self" false Keyword;
     Left "left" false LengthPctAuto;
     LetterSpacing "letter-spacing" true LengthPct;
+    LightingColor "lighting-color" false Pending;
     LineBreak "line-break" true Keyword;
     LineHeight "line-height" true LineHeight;
     ListStyleImage "list-style-image" true Raw;
@@ -135,6 +257,21 @@ properties! {
     MarginLeft "margin-left" false LengthPctAuto;
     MarginRight "margin-right" false LengthPctAuto;
     MarginTop "margin-top" false LengthPctAuto;
+    MarkerEnd "marker-end" true Pending;
+    MarkerMid "marker-mid" true Pending;
+    MarkerStart "marker-start" true Pending;
+    MaskClip "mask-clip" false Pending;
+    MaskComposite "mask-composite" false Pending;
+    MaskImage "mask-image" false Pending;
+    MaskMode "mask-mode" false Pending;
+    MaskOrigin "mask-origin" false Pending;
+    MaskPositionX "mask-position-x" false Pending;
+    MaskPositionY "mask-position-y" false Pending;
+    MaskRepeat "mask-repeat" false Pending;
+    MaskSize "mask-size" false Pending;
+    MaskType "mask-type" false Pending;
+    MathDepth "math-depth" true Pending;
+    MathStyle "math-style" true Pending;
     MaxBlockSize "max-block-size" false LengthPctAuto;
     MaxHeight "max-height" false LengthPctAuto;
     MaxInlineSize "max-inline-size" false LengthPctAuto;
@@ -144,6 +281,9 @@ properties! {
     MinInlineSize "min-inline-size" false LengthPctAuto;
     MinWidth "min-width" false LengthPctAuto;
     MixBlendMode "mix-blend-mode" false Keyword;
+    ObjectFit "object-fit" false Pending;
+    ObjectPosition "object-position" false Pending;
+    OffsetPath "offset-path" false Pending;
     Opacity "opacity" false Number;
     Order "order" false Integer;
     Orphans "orphans" true Integer;
@@ -151,9 +291,16 @@ properties! {
     OutlineOffset "outline-offset" false LengthPct;
     OutlineStyle "outline-style" false Keyword;
     OutlineWidth "outline-width" false BorderWidth;
+    OverflowBlock "overflow-block" false Pending;
+    OverflowClipMargin "overflow-clip-margin" false Pending;
+    OverflowInline "overflow-inline" false Pending;
     OverflowWrap "overflow-wrap" true Keyword;
     OverflowX "overflow-x" false Keyword;
     OverflowY "overflow-y" false Keyword;
+    OverscrollBehaviorBlock "overscroll-behavior-block" false Pending;
+    OverscrollBehaviorInline "overscroll-behavior-inline" false Pending;
+    OverscrollBehaviorX "overscroll-behavior-x" false Pending;
+    OverscrollBehaviorY "overscroll-behavior-y" false Pending;
     PaddingBlockEnd "padding-block-end" false LengthPct;
     PaddingBlockStart "padding-block-start" false LengthPct;
     PaddingBottom "padding-bottom" false LengthPct;
@@ -162,33 +309,111 @@ properties! {
     PaddingLeft "padding-left" false LengthPct;
     PaddingRight "padding-right" false LengthPct;
     PaddingTop "padding-top" false LengthPct;
+    Page "page" false Pending;
+    PageOrientation "page-orientation" false Pending;
+    PaintOrder "paint-order" true Pending;
+    Perspective "perspective" false Pending;
+    PerspectiveOrigin "perspective-origin" false Pending;
+    PointerEvents "pointer-events" true Pending;
     Position "position" false Keyword;
+    PositionAnchor "position-anchor" false Pending;
+    PositionArea "position-area" false Pending;
+    PositionTryFallbacks "position-try-fallbacks" false Pending;
+    PositionTryOrder "position-try-order" false Pending;
+    PositionVisibility "position-visibility" false Pending;
+    Quotes "quotes" true Pending;
+    R "r" false Pending;
+    ReadingFlow "reading-flow" false Pending;
+    ReadingOrder "reading-order" false Pending;
+    Resize "resize" false Pending;
     Right "right" false LengthPctAuto;
+    Rotate "rotate" false Pending;
     RowGap "row-gap" false LengthPct;
+    RubyAlign "ruby-align" true Pending;
+    RubyPosition "ruby-position" true Pending;
+    Rx "rx" false Pending;
+    Ry "ry" false Pending;
+    Scale "scale" false Pending;
+    ScrollBehavior "scroll-behavior" false Pending;
+    ScrollbarColor "scrollbar-color" true Pending;
+    ScrollbarGutter "scrollbar-gutter" false Pending;
+    ScrollbarWidth "scrollbar-width" false Pending;
+    ShapeImageThreshold "shape-image-threshold" false Pending;
+    ShapeMargin "shape-margin" false Pending;
+    ShapeOutside "shape-outside" false Pending;
+    ShapeRendering "shape-rendering" true Pending;
+    Size "size" false Pending;
+    StopColor "stop-color" false Pending;
+    StopOpacity "stop-opacity" false Pending;
+    Stroke "stroke" true Pending;
+    StrokeDasharray "stroke-dasharray" true Pending;
+    StrokeDashoffset "stroke-dashoffset" true Pending;
+    StrokeLinecap "stroke-linecap" true Pending;
+    StrokeLinejoin "stroke-linejoin" true Pending;
+    StrokeMiterlimit "stroke-miterlimit" true Pending;
+    StrokeOpacity "stroke-opacity" true Pending;
+    StrokeWidth "stroke-width" true Pending;
     TabSize "tab-size" true Number;
     TableLayout "table-layout" false Keyword;
     TextAlign "text-align" true Keyword;
+    TextAlignAll "text-align-all" true Pending;
+    TextAlignLast "text-align-last" true Pending;
+    TextAnchor "text-anchor" true Pending;
+    TextAutospace "text-autospace" true Pending;
+    TextBoxEdge "text-box-edge" true Pending;
+    TextBoxTrim "text-box-trim" false Pending;
+    TextCombineUpright "text-combine-upright" true Pending;
     TextDecorationColor "text-decoration-color" false Color;
+    TextDecorationInset "text-decoration-inset" false Pending;
     TextDecorationLine "text-decoration-line" false Keyword;
+    TextDecorationSkipInk "text-decoration-skip-ink" true Pending;
     TextDecorationStyle "text-decoration-style" false Keyword;
     TextDecorationThickness "text-decoration-thickness" false LengthPctAuto;
+    TextEmphasisColor "text-emphasis-color" true Pending;
+    TextEmphasisPosition "text-emphasis-position" true Pending;
+    TextEmphasisStyle "text-emphasis-style" true Pending;
+    TextGroupAlign "text-group-align" true Pending;
     TextIndent "text-indent" true LengthPct;
+    TextJustify "text-justify" true Pending;
     TextOrientation "text-orientation" true Keyword;
+    TextOverflow "text-overflow" false Pending;
+    TextRendering "text-rendering" true Pending;
     TextShadow "text-shadow" true Shadow;
     TextTransform "text-transform" true Keyword;
+    TextUnderlineOffset "text-underline-offset" true Pending;
+    TextUnderlinePosition "text-underline-position" true Pending;
     TextWrapMode "text-wrap-mode" true Keyword;
     TextWrapStyle "text-wrap-style" true Keyword;
     Top "top" false LengthPctAuto;
+    TouchAction "touch-action" false Pending;
     Transform "transform" false Raw;
+    TransformBox "transform-box" false Pending;
+    TransformOrigin "transform-origin" false Pending;
+    TransformStyle "transform-style" false Pending;
+    TransitionBehavior "transition-behavior" false Pending;
+    TransitionDelay "transition-delay" false Pending;
+    TransitionDuration "transition-duration" false Pending;
+    TransitionProperty "transition-property" false Pending;
+    TransitionTimingFunction "transition-timing-function" false Pending;
+    Translate "translate" false Pending;
+    UnicodeBidi "unicode-bidi" false Pending;
+    UserSelect "user-select" false Pending;
+    VectorEffect "vector-effect" false Pending;
     VerticalAlign "vertical-align" false LengthPctAuto;
+    ViewTransitionClass "view-transition-class" false Pending;
+    ViewTransitionName "view-transition-name" false Pending;
     Visibility "visibility" true Keyword;
     WhiteSpaceCollapse "white-space-collapse" true Keyword;
     Widows "widows" true Integer;
     Width "width" false LengthPctAuto;
+    WillChange "will-change" false Pending;
     WordBreak "word-break" true Keyword;
     WordSpacing "word-spacing" true LengthPct;
     WritingMode "writing-mode" true Keyword;
+    X "x" false Pending;
+    Y "y" false Pending;
     ZIndex "z-index" false ZIndex;
+    Zoom "zoom" false Pending;
 }
 
 use self::PropertyId::*;
@@ -300,7 +525,14 @@ pub enum ValueGrammar {
     BorderWidth,
     Shadow,
     Raw,
+    /// A row of the `ext` value engine.
+    Ext,
+    /// Known to Stylo but not supported yet: acts like an unknown property.
+    Pending,
 }
+
+/// Number of longhand ids, with `Custom` as the last one.
+pub(crate) const PROPERTY_ID_COUNT: usize = PropertyId::Custom as usize + 1;
 
 static CUSTOM_META: PropertyMeta = PropertyMeta {
     id: PropertyId::Custom,
@@ -380,6 +612,7 @@ pub(crate) fn all_reset_props() -> &'static [PropertyId] {
     ALL_RESET_PROPS.get_or_init(|| {
         PROPERTY_TABLE
             .iter()
+            .filter(|meta| meta.grammar != ValueGrammar::Pending)
             .filter(|meta| !is_excluded_from_all(meta.name))
             .map(|meta| meta.id)
             .collect()
@@ -424,6 +657,12 @@ fn property_id_for_lower(lower: &str) -> Option<PropertyId> {
         "grid-row-gap" => return Some(RowGap),
         _ => {}
     }
+    let known = |id: PropertyId| property_meta(id).grammar != ValueGrammar::Pending;
+    match lower {
+        "-webkit-text-fill-color" => return Some(WebkitTextFillColor).filter(|id| known(*id)),
+        "-webkit-text-security" => return Some(WebkitTextSecurity).filter(|id| known(*id)),
+        _ => {}
+    }
     let first = *lower.as_bytes().first()?;
     if !first.is_ascii_lowercase() {
         return None;
@@ -431,7 +670,7 @@ fn property_id_for_lower(lower: &str) -> Option<PropertyId> {
     let (start, end) = property_buckets()[(first - b'a') as usize];
     let bucket = PROPERTY_TABLE.get(start..end)?;
     let idx = bucket.binary_search_by(|m| cmp_name(m.name, lower)).ok()?;
-    bucket.get(idx).map(|m| m.id)
+    bucket.get(idx).map(|m| m.id).filter(|id| known(*id))
 }
 
 // Bytewise name order without a memcmp call: property names are short.
@@ -580,7 +819,8 @@ mod tests {
         assert!(PROPERTY_TABLE.windows(2).all(|w| w[0].name < w[1].name));
         for (i, meta) in PROPERTY_TABLE.iter().enumerate() {
             assert_eq!(meta.id as usize, i);
-            assert_eq!(lookup_property(meta.name), Some(meta.id));
+            let supported = meta.grammar != ValueGrammar::Pending;
+            assert_eq!(lookup_property(meta.name), supported.then_some(meta.id));
             assert_eq!(property_meta(meta.id).name, meta.name);
         }
         assert_eq!(lookup_property("--brand"), Some(Custom));
@@ -632,8 +872,9 @@ mod tests {
     fn case_insensitive_lookup_matches_lowercase() {
         for meta in PROPERTY_TABLE {
             let upper = meta.name.to_ascii_uppercase();
-            assert_eq!(lookup_property(meta.name), Some(meta.id));
-            assert_eq!(lookup_property(&upper), Some(meta.id));
+            let supported = meta.grammar != ValueGrammar::Pending;
+            assert_eq!(lookup_property(meta.name), supported.then_some(meta.id));
+            assert_eq!(lookup_property(&upper), supported.then_some(meta.id));
         }
         for (name, id) in SHORTHANDS {
             let upper = name.to_ascii_uppercase();
