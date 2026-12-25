@@ -10,7 +10,7 @@ use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 use super::Vm;
-mod array_set_length;
+pub(super) mod array_set_length;
 pub(super) mod spread;
 mod store;
 pub(crate) use store::{
