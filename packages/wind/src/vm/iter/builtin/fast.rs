@@ -13,7 +13,12 @@ use crate::heap::data::{GEN_FLAG_INITIAL, GEN_FLAG_YIELDSTAR};
 use crate::value::ElementsId;
 
 #[inline(never)]
-fn open_other_fast(vm: &mut Vm, source: Value, header: ObjHeader) -> Option<(Value, Value)> {
+fn open_other_fast(
+    vm: &mut Vm,
+    id: ObjectId,
+    source: Value,
+    header: ObjHeader,
+) -> Option<(Value, Value)> {
     match header.kind {
         ObjectKind::Generator => Some((source, plain_generator_next_header(vm, header)?)),
         ObjectKind::Map
@@ -30,11 +35,75 @@ fn open_other_fast(vm: &mut Vm, source: Value, header: ObjHeader) -> Option<(Val
         {
             Some((encode_collection_cursor(0), source))
         }
+        ObjectKind::TypedArray => {
+            let plain = header.shape == ShapeId::EMPTY
+                && vm.intrinsics.typed_array_protos.contains(&header.proto)
+                && iteration_flags(vm) & TYPED_ARRAY_INTACT != 0;
+            let fast = (header.payload >> 32) as u32;
+            let readable = plain
+                && fast != 0
+                && (fast & 0xF) as u8 <= crate::realm::TYPED_FLOAT64
+                && vm.heap.array_buffers.bytes_raw(fast >> 4).is_some();
+            readable.then_some((Value::from_i32(0), source))
+        }
+        ObjectKind::Ordinary => open_ordinary_fast(vm, id, source, header),
         _ => None,
     }
 }
 
-/// Opens an untouched array, generator, map, or set cursor without `exec_ext` or `own_entry`.
+#[inline(never)]
+fn open_ordinary_fast(
+    vm: &mut Vm,
+    id: ObjectId,
+    source: Value,
+    header: ObjHeader,
+) -> Option<(Value, Value)> {
+    if Some(header.shape) == vm.intrinsics.array_iterator_shape
+        && header.proto == vm.intrinsics.array_iterator.proto
+        && iteration_flags(vm) & ARRAY_ITER_SELF_INTACT != 0
+    {
+        return Some((
+            source,
+            Value::from_object(vm.intrinsics.array_iterator.next?),
+        ));
+    }
+    if header.shape == ShapeId::DICT
+        && header.proto == vm.intrinsics.map_iterator.proto
+        && (collections::weak::MAP_KEYS..=collections::weak::MAP_ENTRIES).contains(&header.aux_u32)
+        && iteration_flags(vm) & MAP_ITER_SELF_INTACT != 0
+        && vm
+            .heap
+            .dicts
+            .get_raw(header.aux)
+            .is_some_and(|d| d.is_empty())
+    {
+        return Some((source, Value::from_object(vm.intrinsics.map_iterator.next?)));
+    }
+    if header.shape == ShapeId::DICT
+        && header.proto == vm.intrinsics.set_iterator.proto
+        && (collections::weak::SET_VALUES..=collections::weak::SET_ENTRIES)
+            .contains(&header.aux_u32)
+        && iteration_flags(vm) & SET_ITER_SELF_INTACT != 0
+        && vm
+            .heap
+            .dicts
+            .get_raw(header.aux)
+            .is_some_and(|d| d.is_empty())
+    {
+        return Some((source, Value::from_object(vm.intrinsics.set_iterator.next?)));
+    }
+    if header.proto == vm.intrinsics.object_proto
+        && header.inline_cap >= 3
+        && is_sloppy_arguments_shape(vm, header.shape)
+        && vm.heap.inline_value(id, 2).as_object() == vm.intrinsics.array_values
+        && is_intact(vm)
+    {
+        return Some((encode_collection_cursor(0), source));
+    }
+    None
+}
+
+/// Opens an untouched array, string, built-in iterator, typed array, or arguments cursor.
 /// Returns the jump distance past the fallback, or `None` for any other iterable.
 #[inline]
 pub(in crate::vm) fn open_array_fast(
@@ -58,7 +127,7 @@ pub(in crate::vm) fn open_array_fast(
         }
         (Value::from_i32(0), source)
     } else {
-        open_other_fast(vm, source, header)?
+        open_other_fast(vm, id, source, header)?
     };
     let iter_slot = usize::from(arg0 >> 8);
     let step = NonZeroI32::new(2 + crate::vm::sign_extend_24(payload) as i32)?;
@@ -218,6 +287,7 @@ pub(in crate::vm) fn skip_close_array_fast(
         match source.as_object().map(|id| vm.heap.kind_of(id)) {
             Some(ObjectKind::Map) => map_is_intact(vm),
             Some(ObjectKind::Set) => set_is_intact(vm),
+            Some(ObjectKind::Ordinary) => is_intact(vm),
             _ => false,
         }
     } else {
@@ -229,10 +299,10 @@ pub(in crate::vm) fn skip_close_array_fast(
     NonZeroI32::new(2 + crate::vm::sign_extend_24(payload) as i32)
 }
 
-/// Steps a register-backed `Set` cursor from `step_object_iter` without entering `exec_ext`.
-/// Leaves `Map` cursors to `exec_ext` because pair array creation can allocate and trigger GC.
+/// Steps a register-backed `Map`, `Set`, or `arguments` cursor from `step_object_iter`.
+/// Returns `-1` for any other receiver so `exec_ext` handles it.
 #[inline(never)]
-pub(in crate::vm::iter) fn step_set_iter(
+pub(in crate::vm::iter) fn step_cursor_iter(
     vm: &mut Vm,
     base: usize,
     iter: usize,
@@ -244,24 +314,91 @@ pub(in crate::vm::iter) fn step_set_iter(
     let Some(id) = source.as_object() else {
         return -1;
     };
-    let (kind, set_payload) = vm.heap.kind_payload_of(id);
     let val_slot = base + usize::from(arg0 as u8);
-    if kind != ObjectKind::Set || iter + 2 >= vm.regs.len() || val_slot >= vm.regs.len() {
-        return -1;
-    }
-    let item = collections::keyed::next_entry::<Value>(vm, set_payload, &mut cursor);
     let base_delta = 2 + crate::vm::sign_extend_24(payload) as i32;
-    let skip = ((payload >> 24) & 1) as i32 * i32::from(item.is_some());
-    let step = base_delta + skip;
-    if step <= 0 {
+    if base_delta <= 0 || iter + 2 >= vm.regs.len() || val_slot >= vm.regs.len() {
         return -1;
     }
-    vm.regs[iter] = encode_collection_cursor(cursor);
-    vm.regs[val_slot] = item.unwrap_or(Value::UNDEFINED);
-    if item.is_none() {
-        vm.regs[iter + 2] = Value::TRUE;
+    let (kind, obj_payload) = vm.heap.kind_payload_of(id);
+    match kind {
+        ObjectKind::Set => {
+            let item = collections::keyed::next_entry::<Value>(vm, obj_payload, &mut cursor);
+            let skip = ((payload >> 24) & 1) as i32 * i32::from(item.is_some());
+            let step = base_delta + skip;
+            if step <= 0 {
+                return -1;
+            }
+            vm.regs[iter] = encode_collection_cursor(cursor);
+            vm.regs[val_slot] = item.unwrap_or(Value::UNDEFINED);
+            if item.is_none() {
+                vm.regs[iter + 2] = Value::TRUE;
+            }
+            step
+        }
+        ObjectKind::Map => {
+            let entry =
+                collections::keyed::next_entry::<(Value, Value)>(vm, obj_payload, &mut cursor);
+            vm.regs[iter] = encode_collection_cursor(cursor);
+            if let Some((k, v)) = entry {
+                let item = pair_array(vm, k, v);
+                vm.regs[val_slot] = item;
+                base_delta + ((payload >> 24) & 1) as i32
+            } else {
+                vm.regs[val_slot] = Value::UNDEFINED;
+                vm.regs[iter + 2] = Value::TRUE;
+                base_delta
+            }
+        }
+        ObjectKind::Ordinary => {
+            step_arguments_cursor(vm, id, iter, val_slot, base_delta, payload, cursor)
+        }
+        _ => -1,
     }
-    step
+}
+
+#[inline(never)]
+fn step_arguments_cursor(
+    vm: &mut Vm,
+    id: ObjectId,
+    iter: usize,
+    val_slot: usize,
+    base_delta: i32,
+    payload: u32,
+    cursor: u64,
+) -> i32 {
+    let header = vm.heap.header(id);
+    if header.inline_cap < 3 || !is_sloppy_arguments_shape(vm, header.shape) {
+        return -1;
+    }
+    let Some(len) = vm.heap.inline_value(id, 0).as_i32().filter(|&n| n >= 0) else {
+        return -1;
+    };
+    if cursor >= len as u64 {
+        vm.regs[val_slot] = Value::UNDEFINED;
+        vm.regs[iter + 2] = Value::TRUE;
+        return base_delta;
+    }
+    let idx = cursor as usize;
+    let elements = match header.elements {
+        Some(eid) => vm.heap.elements.get(eid),
+        None => None,
+    };
+    let value = match elements {
+        Some(ElementsKind::PackedValues(data)) => data.get(idx).copied().filter(|v| !v.is_empty()),
+        Some(ElementsKind::PackedI32(data)) => data.get(idx).map(|&v| Value::from_i32(v)),
+        Some(ElementsKind::PackedF64(data)) => data.get(idx).map(|&v| Value::from_f64(v)),
+        Some(ElementsKind::InlineI32 { len, data }) => ElementsKind::inline_i32_slice(*len, data)
+            .get(idx)
+            .map(|&v| Value::from_i32(v)),
+        Some(ElementsKind::InlineValue(v)) => (idx == 0).then_some(*v),
+        _ => None,
+    };
+    let Some(value) = value else {
+        return -1;
+    };
+    vm.regs[iter] = encode_collection_cursor(cursor + 1);
+    vm.regs[val_slot] = value;
+    base_delta + ((payload >> 24) & 1) as i32
 }
 
 /// Steps a loop over a string by one character, kept apart from the path of arrays.
@@ -286,6 +423,42 @@ fn step_string_cursor(
     pin.set_reg(iter_reg, Value::from_i32(next as i32));
     pin.set_reg(val_reg, Value::from_string(piece));
     NonZeroI32::new(base_delta + ((payload >> 24) & 1) as i32)
+}
+
+/// Steps a dense local fixed-length `TypedArray` cursor straight from `step_array_iter`.
+/// Returns `None` when the view is detached or not a fast whole-buffer value view.
+#[inline(never)]
+fn step_typed_array_cursor(
+    vm: &mut Vm,
+    pin: Pin,
+    id: ObjectId,
+    arg0: u16,
+    payload: u32,
+    pos: i32,
+) -> Option<NonZeroI32> {
+    let fast = (vm.heap.header(id).payload >> 32) as u32;
+    if fast == 0 {
+        return None;
+    }
+    let kind = (fast & 0xF) as u8;
+    if kind > crate::realm::TYPED_FLOAT64 {
+        return None;
+    }
+    let bytes = vm.heap.array_buffers.bytes_raw(fast >> 4)?;
+    let iter_reg = usize::from(arg0 >> 8);
+    let val_reg = usize::from(arg0 as u8);
+    let base_delta = 2 + crate::vm::sign_extend_24(payload) as i32;
+    if let Some(value) =
+        super::resume::typed_array::read_dense_typed_elem(bytes, kind, pos as usize)
+    {
+        pin.set_reg(iter_reg, Value::from_i32(pos.saturating_add(1)));
+        pin.set_reg(val_reg, value);
+        return NonZeroI32::new(base_delta + ((payload >> 24) & 1) as i32);
+    }
+    pin.set_reg(iter_reg, Value::from_i32(pos.saturating_add(1)));
+    pin.set_reg(val_reg, Value::UNDEFINED);
+    pin.set_reg(iter_reg + 2, Value::TRUE);
+    NonZeroI32::new(base_delta)
 }
 
 /// Steps a packed array cursor straight from dispatch without `exec_ext` or `Result`.
@@ -337,7 +510,11 @@ pub(in crate::vm) fn step_array_iter(
         pin.set_reg(val_reg, value);
         return Some(step);
     }
-    if vm.heap.kind_of(id) != ObjectKind::Array || vm.heap.shape_of(id) == ShapeId::DICT {
+    let kind = vm.heap.kind_of(id);
+    if kind == ObjectKind::TypedArray {
+        return step_typed_array_cursor(vm, pin, id, arg0, payload, pos);
+    }
+    if kind != ObjectKind::Array || vm.heap.shape_of(id) == ShapeId::DICT {
         return None;
     }
     let step = NonZeroI32::new(base_delta)?;
