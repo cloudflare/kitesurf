@@ -250,6 +250,13 @@ pub(crate) fn store_entry(vm: &mut Vm, id: ObjectId, atom: Atom, entry: OwnEntry
     if crate::vm::property::store_in_shape(vm, id, atom, entry.flags, entry.value, entry.setter) {
         return Ok(());
     }
+    if entry.flags.is_accessor()
+        && super::descriptor::store_accessor_in_shape(
+            vm, id, atom, entry.flags, entry.value, entry.setter,
+        )
+    {
+        return Ok(());
+    }
     convert_dict(vm, id)?;
     let is_array = vm.heap.header(id).kind == ObjectKind::Array;
     let len_atom = is_array.then_some(Atom::LENGTH);
@@ -613,13 +620,11 @@ fn create_class_for_props(
 ) -> SlabClass {
     let mut named: u16 = 0;
     for (key, desc) in pending {
-        if desc.accessor() {
-            return SlabClass::Class0;
-        }
         match key {
             KeyKind::Atom(_) => named = named.saturating_add(1),
             KeyKind::Index(_) => {
-                let plain = desc.writable == Some(true)
+                let plain = !desc.accessor()
+                    && desc.writable == Some(true)
                     && desc.enumerable == Some(true)
                     && desc.configurable == Some(true);
                 if !plain {

@@ -284,10 +284,11 @@ fn check_getter_cache_after_gc(own_dict: bool, full: bool) {
             "var state = { stale: 0, cur: null, proto: null, anchor: null, kept: [] };
              function read(o) { return o.a }
              function newGetter() { return 2 }
-             var newDesc = { get: newGetter, configurable: true };
+             var newDesc = { get: newGetter, set(v) {}, configurable: true };
              function makeOld() {
                  return Object.defineProperty({}, 'a', {
                      get() { state.stale++; return 1 },
+                     set(v) {},
                      configurable: true,
                  });
              }
