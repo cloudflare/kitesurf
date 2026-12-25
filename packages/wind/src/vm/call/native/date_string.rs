@@ -476,6 +476,7 @@ fn extra_shortcut(
         Shortcut::NUMBER_TO_STRING => number_to_string(vm, this, first, count),
         Shortcut::STRING_SLICE => string_slice(vm, this, first, second, count),
         Shortcut::NUMBER_CALL => number_call(vm, first, count),
+        Shortcut::BIGINT_CALL => super::shortcut::bigint_call(vm, count, first),
         Shortcut::OBJ_TO_STRING => object_to_string(vm, this),
         _ => Value::EMPTY,
     }
