@@ -2,6 +2,8 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use smallvec::SmallVec;
+
 use super::{parse_selector_list, DocPresence, ElementState};
 use crate::limits::StyleLimits;
 
@@ -61,6 +63,7 @@ pub fn filter_selector_list_text_limits(
     let mut total = 0usize;
     let mut alive = 0usize;
     let mut start = 0usize;
+    let mut unchecked: SmallVec<[&str; 4]> = SmallVec::new();
     loop {
         total += 1;
         if branch_alive {
@@ -71,8 +74,8 @@ pub fn filter_selector_list_text_limits(
             out.push_str(raw.get(start..end).unwrap_or("").trim_ascii());
         } else {
             let branch = raw.get(start..end).unwrap_or("");
-            if !branch_known_valid(branch) && parse_selector_list(branch, limits).is_err() {
-                return FilteredSelector::Dead;
+            if !branch_known_valid(branch) {
+                unchecked.push(branch);
             }
         }
         if end >= bytes.len() {
@@ -88,6 +91,11 @@ pub fn filter_selector_list_text_limits(
         out.clear();
         return FilteredSelector::AllAlive;
     }
+    // One invalid branch drops the whole rule. This only matters when another branch is alive.
+    let invalid = |branch: &&str| parse_selector_list(branch, limits).is_err();
+    if unchecked.iter().any(invalid) {
+        return FilteredSelector::Dead;
+    }
     FilteredSelector::Filtered
 }
 
@@ -95,14 +103,23 @@ pub fn filter_selector_list_text_limits(
 fn branch_known_valid(branch: &str) -> bool {
     let bytes = branch.as_bytes();
     let mut index = 0usize;
+    // False at the start and after a combinator, where a compound has to follow.
+    let mut compound = false;
     while let Some(&byte) = bytes.get(index) {
         if byte.is_ascii_whitespace() {
+            index += 1;
+        } else if matches!(byte, b'>' | b'+' | b'~') {
+            if !compound {
+                return false;
+            }
+            compound = false;
             index += 1;
         } else if byte == b'.' || byte == b'#' {
             let (next, escaped) = scan_ident(bytes, index + 1);
             if escaped || next == index + 1 {
                 return false;
             }
+            compound = true;
             index = next;
         } else if byte == b':' {
             let (next, escaped) = scan_ident(bytes, index + 1);
@@ -116,18 +133,20 @@ fn branch_known_valid(branch: &str) -> bool {
             if !known {
                 return false;
             }
+            compound = true;
             index = next;
         } else if IDENT_BYTE[byte as usize] & 2 != 0 {
             let (next, escaped) = scan_ident(bytes, index);
             if escaped || next == index || bytes.get(next) == Some(&b'|') {
                 return false;
             }
+            compound = true;
             index = next;
         } else {
             return false;
         }
     }
-    true
+    compound
 }
 
 fn skip_quoted(bytes: &[u8], start: usize) -> usize {
@@ -596,6 +615,12 @@ mod tests {
         assert_eq!(status, FilteredSelector::Dead);
         let status = filter_selector_list_text("div, ::nonexistent", &p, &mut out);
         assert_eq!(status, FilteredSelector::Dead);
+        for invalid in ["div, .absent >", "div, > .absent", "div, .absent > > .b"] {
+            let status = filter_selector_list_text(invalid, &p, &mut out);
+            assert_eq!(status, FilteredSelector::Dead, "{invalid}");
+        }
+        let status = filter_selector_list_text("div, .absent > .b + p", &p, &mut out);
+        assert_eq!(status, FilteredSelector::Filtered);
         let status = filter_selector_list_text("div, .absent", &p, &mut out);
         assert_eq!(status, FilteredSelector::Filtered);
         assert_eq!(out, "div");
