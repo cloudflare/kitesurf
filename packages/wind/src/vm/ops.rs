@@ -887,17 +887,26 @@ pub(super) fn has_type(vm: &Vm, value: Value, index: u16) -> bool {
 }
 
 #[inline(always)]
-fn type_of_value(vm: &Vm, value: Value) -> usize {
+pub(super) fn type_of_value(vm: &Vm, value: Value) -> usize {
     let Some(id) = value.as_object().filter(|_| value.is_detectable_object()) else {
         return type_index(value);
     };
     let (kind, _, flags) = vm.heap.callee_words(id);
-    let callable = match kind {
-        ObjectKind::Closure | ObjectKind::NativeFn => true,
-        ObjectKind::Host | ObjectKind::Proxy => flags & FLAG_CALLABLE != 0,
-        _ => false,
-    };
-    if callable { FUNCTION_TYPE } else { OBJECT_TYPE }
+    match kind {
+        ObjectKind::Closure | ObjectKind::NativeFn => FUNCTION_TYPE,
+        ObjectKind::Host | ObjectKind::Proxy => host_type(flags),
+        _ => OBJECT_TYPE,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn host_type(flags: u16) -> usize {
+    if flags & FLAG_CALLABLE != 0 {
+        FUNCTION_TYPE
+    } else {
+        OBJECT_TYPE
+    }
 }
 
 /// Scripts compare the type of a value far more often than they keep it, so every result is

@@ -5,7 +5,7 @@
 //! Constant `switch` cases. One instruction finds the clause of a value in a hash table, because
 //! a chain of tests takes longest for the default and for all the cases near the end.
 
-use crate::compiler::bytecode::{Opcode, encode_abx, encode_sjx};
+use crate::compiler::bytecode::{Opcode, TYPEOF_SWITCH_TABLE, encode_abx, encode_sjx};
 use crate::compiler::emit::{Fixup, FixupKind, FuncCtx};
 use crate::error::{JsError, Span};
 use crate::string::StringArena;
@@ -197,6 +197,21 @@ impl FuncCtx {
         let header = encode_abx(Opcode::Switch, reg, (size - 1) as u16);
         self.code.extend([header, self.consts.len() as u32]);
         self.consts.extend(slots);
+        for label in labels {
+            let pc = self.code.len();
+            let kind = FixupKind::Case;
+            self.fixups.push(Fixup { pc, label, kind });
+            self.code.push(encode_sjx(Opcode::Jmp, 0));
+        }
+        self.spans.resize(self.code.len(), span);
+        self.last_op = None;
+    }
+
+    /// Emits a `Switch` whose eight jumps correspond to `TYPE_NAMES`, skipping both `TypeOf`
+    /// string materialization and a constant-pool hash lookup at runtime.
+    pub(crate) fn emit_typeof_table(&mut self, reg: u8, labels: [usize; 8], span: Span) {
+        let header = encode_abx(Opcode::Switch, reg, 7);
+        self.code.extend([header, TYPEOF_SWITCH_TABLE]);
         for label in labels {
             let pc = self.code.len();
             let kind = FixupKind::Case;

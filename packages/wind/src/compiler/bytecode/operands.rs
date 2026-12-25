@@ -24,6 +24,7 @@ pub enum CompareTest {
     BelowOrEqual = 7,
     Above = 8,
     AboveOrEqual = 9,
+    SameType = 10,
 }
 
 /// Set in the second word of a compare-and-jump instruction that jumps on a true result.
@@ -46,6 +47,7 @@ impl CompareTest {
             7 if tuning::COMPARISONS => Self::BelowOrEqual,
             8 if tuning::COMPARISONS => Self::Above,
             9 if tuning::COMPARISONS => Self::AboveOrEqual,
+            10 if tuning::COMPARISONS => Self::SameType,
             _ => return None,
         })
     }
@@ -320,7 +322,7 @@ mod tests {
 
     #[test]
     fn every_test_survives_its_payload() {
-        let tests = if tuning::COMPARISONS { 10 } else { 6 };
+        let tests = if tuning::COMPARISONS { 11 } else { 6 };
         for raw in 0..tests {
             let test = CompareTest::from_payload(raw << 24).expect("known test");
             assert_eq!(CompareTest::from_payload(test.payload(true)), Some(test));

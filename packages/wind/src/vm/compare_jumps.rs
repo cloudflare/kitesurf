@@ -149,6 +149,7 @@ pub(super) fn compare_values(
         | CompareTest::BelowOrEqual
         | CompareTest::Above
         | CompareTest::AboveOrEqual => compare_unsigned(test, left, right),
+        CompareTest::SameType => Value::both_number(left, right).then_some(true),
     }
 }
 
@@ -326,6 +327,11 @@ pub(super) fn compare_slow(
             let result = unsigned_slow(vm, host, test, [left, right], pc);
             vm.exit_roots(roots);
             result
+        }
+        CompareTest::SameType => {
+            return CompareVerdict::Bool(
+                ops::type_of_value(vm, left) == ops::type_of_value(vm, right),
+            );
         }
     };
     match result {

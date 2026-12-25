@@ -8,7 +8,6 @@ use smallvec::SmallVec;
 
 use super::Ctx;
 use crate::compiler::bytecode::*;
-use crate::compiler::case_table::MIN_TABLE_CASES;
 use crate::compiler::emit::Compiler;
 use crate::compiler::expr::{branches::type_operand, unwrap_paren};
 use crate::compiler::scope::{Resolved, analyze_switch_lexicals, collect_block_lexicals};
@@ -113,22 +112,16 @@ impl Compiler<'_> {
         {
             return Ok(None);
         }
-        let mut type_cases = 0usize;
         for case in self.arena.cases(cases).iter() {
             if case.test.is_none() {
                 continue;
             }
             let test_id = unwrap_paren(self.arena, case.test);
-            if let ExprKind::String(name) = self.arena.expr(test_id).kind {
-                if type_operand(self.strings.units(name)).is_some() {
-                    type_cases += 1;
-                }
-            } else if self.const_expr_value(case.test).is_none() {
+            if !matches!(self.arena.expr(test_id).kind, ExprKind::String(_))
+                && self.const_expr_value(case.test).is_none()
+            {
                 return Ok(None);
             }
-        }
-        if type_cases >= MIN_TABLE_CASES {
-            return Ok(None);
         }
         Ok(Some(arg))
     }
@@ -242,10 +235,17 @@ impl Compiler<'_> {
         let labels: Vec<usize> = case_items.iter().map(|_| self.new_label()).collect();
         let end = self.new_label();
         let mut default_label = None;
-        let mut seen = 0u8;
         for (&(test, _), &label) in case_items.iter().zip(&labels) {
             if test.is_none() {
                 default_label = Some(label);
+            }
+        }
+        let otherwise = default_label.unwrap_or(end);
+        let mut targets = [otherwise; 8];
+        let mut seen = 0u8;
+        let mut single: Option<(u16, usize)> = None;
+        for (&(test, _), &label) in case_items.iter().zip(&labels) {
+            if test.is_none() {
                 continue;
             }
             let test_id = unwrap_paren(self.arena, test);
@@ -255,16 +255,25 @@ impl Compiler<'_> {
             let Some(prim) = type_operand(self.strings.units(name)) else {
                 continue;
             };
-            let bit = 1u8 << (prim - PRIM_TYPE);
+            let index = usize::from(prim - PRIM_TYPE);
+            let bit = 1u8 << index;
             if seen & bit != 0 {
                 continue;
             }
             seen |= bit;
-            let header = encode_abx(Opcode::CmpPrimJmp, disc, prim);
-            self.ctx_mut()
-                .emit_test(header, CompareTest::StrictEq, label, true, span);
+            targets[index] = label;
+            single = Some((prim, label));
         }
-        self.emit_jmp_label(default_label.unwrap_or(end), span);
+        if seen.count_ones() >= 2 {
+            self.ctx_mut().emit_typeof_table(disc, targets, span);
+        } else {
+            if let Some((prim, label)) = single {
+                let header = encode_abx(Opcode::CmpPrimJmp, disc, prim);
+                self.ctx_mut()
+                    .emit_test(header, CompareTest::StrictEq, label, true, span);
+            }
+            self.emit_jmp_label(otherwise, span);
+        }
         self.emit_switch_bodies(case_items, &labels, end, ctx)
     }
 

@@ -550,6 +550,10 @@ pub(crate) const PRIM_STRICT_NULLISH: u16 = 7;
 pub(crate) const PRIM_TYPE: u16 = 8;
 pub(crate) const PRIM_TYPE_LAST: u16 = PRIM_TYPE + 7;
 
+/// Second word of `Opcode::Switch` when its eight jumps are indexed directly by `typeof`.
+/// Constant-table starts are indices into `consts`, so `u32::MAX` never collides with them.
+pub(crate) const TYPEOF_SWITCH_TABLE: u32 = u32::MAX;
+
 /// Immediate operand tags for `Opcode::LoadPrim`.
 #[repr(u16)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
