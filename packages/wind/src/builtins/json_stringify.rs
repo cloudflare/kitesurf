@@ -580,6 +580,33 @@ impl Serializer<'_> {
     }
 }
 
+/// Appends a JSON string literal to `out` for ASCII strings, without a temporary buffer.
+pub(crate) fn push_json_string(out: &mut String, value: Value, heap: &Heap) -> bool {
+    let Some(id) = value.as_string() else {
+        return false;
+    };
+    let Some(Text::Latin1(bytes)) = heap.strings.text(id) else {
+        return false;
+    };
+    if !bytes.is_ascii() {
+        return false;
+    }
+    out.push('"');
+    for &byte in bytes {
+        match byte {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            0..=0x1F => {
+                let (escape, len) = control_escape(byte);
+                out.push_str(core::str::from_utf8(&escape[..len]).unwrap_or(""));
+            }
+            _ => out.push(char::from(byte)),
+        }
+    }
+    out.push('"');
+    true
+}
+
 #[cfg_attr(not(debug_assertions), inline(always))]
 pub(super) fn write_string(out: &mut JsonBuf, id: StringId, heap: &Heap) {
     if !id.is_gc_managed() {

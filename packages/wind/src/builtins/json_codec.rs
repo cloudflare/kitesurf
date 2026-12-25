@@ -27,7 +27,7 @@ use string_cache::StringCacheSlot;
 pub(crate) use shape_cache::ShapeCache as JsonShapeCache;
 pub(crate) use validator::validate_json_primitive;
 pub use stringify::json_stringify_value;
-pub(crate) use stringify::{DirectResult, json_stringify_direct};
+pub(crate) use stringify::{DirectResult, json_stringify_direct, push_json_string};
 
 /// Maximum object/array nesting accepted by [`json_parse_into_heap`].
 pub const MAX_JSON_DEPTH: usize = 512;
@@ -171,6 +171,7 @@ fn simple_escape(byte: u8) -> Option<u16> {
 fn hex_value(byte: u8) -> Option<u16> { char::from(byte).to_digit(16).map(|value| value as u16) }
 enum ParsedStr<'a> {
     Ascii(&'a [u8]),
+    OwnedAscii(Vec<u8>),
     Plain(&'a str),
     Units(Vec<u16>),
 }
@@ -311,6 +312,9 @@ impl<'a, 'b> Parser<'a, 'b> {
             Some(_) => return Err(fault(
                 self.input_str(), "Bad control character in string literal", at)),
         }
+        if let Some(bytes) = self.parse_escaped_ascii(start, at) {
+            return Ok(ParsedStr::OwnedAscii(bytes));
+        }
         let mut units = Vec::new();
         push_utf8_units(&self.input_str()[start..at], &mut units); self.pos = at;
         loop {
@@ -326,6 +330,36 @@ impl<'a, 'b> Parser<'a, 'b> {
                     push_utf8_units(&self.input_str()[self.pos..self.pos + run], &mut units);
                     self.pos += run; }
             }
+        }
+    }
+    #[rustfmt::skip]
+    fn parse_escaped_ascii(&mut self, start: usize, at: usize) -> Option<Vec<u8>> {
+        let prefix = self.bytes.get(start..at)?;
+        if !prefix.is_ascii() { return None; }
+        let mut out = Vec::with_capacity(prefix.len() + 8);
+        out.extend_from_slice(prefix);
+        let mut pos = at;
+        loop {
+            let byte = *self.bytes.get(pos)?;
+            let value = match byte {
+                b'"' => { self.pos = pos + 1; return Some(out); }
+                b'\\' => {
+                    pos += 1;
+                    let escape = *self.bytes.get(pos)?;
+                    if escape == b'u' {
+                        let mut value = 0u16;
+                        for offset in 1..=4 {
+                            value = value * 16
+                                + self.bytes.get(pos + offset).and_then(|&b| hex_value(b))?;
+                        }
+                        pos += 5; value
+                    } else { pos += 2; simple_escape(escape)? }
+                }
+                0..=0x1F | 0x80..=0xFF => return None,
+                _ => { out.push(byte); pos += 1; continue; }
+            };
+            if value >= 0x80 { return None; }
+            out.push(value as u8);
         }
     }
     #[optimize(size)]
@@ -353,6 +387,10 @@ impl<'a, 'b> Parser<'a, 'b> {
                 && (2..=7).contains(&bytes.len()) {
                 self.heap.strings.intern_short_ascii(bytes)
             } else { self.string_cache.intern_ascii(&mut self.heap.strings, bytes) },
+            ParsedStr::OwnedAscii(bytes) => if matches!(self.string_cache, StringCacheSlot::Off)
+                && (2..=7).contains(&bytes.len()) {
+                self.heap.strings.intern_short_ascii(&bytes)
+            } else { self.string_cache.intern_ascii(&mut self.heap.strings, &bytes) },
             ParsedStr::Plain(text) => self.heap.strings.intern_name(text),
             ParsedStr::Units(units) => self.heap.strings.intern_utf16(&units),
         }; Ok(Value::from_string(id))
@@ -360,6 +398,9 @@ impl<'a, 'b> Parser<'a, 'b> {
     fn parse_key_atom(&mut self) -> Result<Atom, JsError> {
         let atom = match self.parse_string_parts()? {
             ParsedStr::Ascii(bytes) => self.atoms.intern(core::str::from_utf8(bytes).unwrap_or("")),
+            ParsedStr::OwnedAscii(bytes) => {
+                self.atoms.intern(core::str::from_utf8(&bytes).unwrap_or(""))
+            }
             ParsedStr::Plain(text) => self.atoms.intern(text),
             ParsedStr::Units(units) => {
                 let text = crate::names::from_units(&units);
