@@ -7,6 +7,8 @@
 #[cfg(test)]
 mod corpus_tests;
 #[cfg(test)]
+mod css_case_tests;
+#[cfg(test)]
 mod style_regression_tests;
 pub mod diff;
 pub mod dom_adapter;
