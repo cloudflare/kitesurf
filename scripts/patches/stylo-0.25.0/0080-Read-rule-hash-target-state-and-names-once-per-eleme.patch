@@ -23,6 +23,12 @@ Add a merged eager-pseudo bucket and bloom filter on the stylist so match_pseudo
 
 Also skip empty rule buckets at get_matching_rules entry, inline the condition check and applicable-declaration construction into the rule loop, and fast-path the common non-pseudo cascade with no visited rules or visited parent while skipping rule-cache insertion for uncacheable conditions.
 
+Also route every erased CSS writer through a shared DynWriter whose write_str
+and write_char stay out of line, so each generated serializer emits one call
+instead of inlining the vtable dispatch and prefix write, and implement ToCss
+and ToTyped for fieldless keyword enums through one shared Debug-name converter
+and TypedValue push helper instead of per-variant generated keyword arms.
+
 Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
 ---
  applicable_declarations.rs                    |   2 +-
@@ -36,6 +42,8 @@ Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
  dom_apis.rs                                   | 129 ++--
  invalidation/element/relative_selector.rs     |  17 +-
  invalidation/viewport_units.rs                |  60 +-
+ logical_geometry.rs                           |   4 +-
+ macros.rs                                     |  43 ++
  matching.rs                                   |  60 +-
  media_queries/media_list.rs                   |  17 +-
  parallel.rs                                   |  66 +-
@@ -43,7 +51,7 @@ Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
  properties/declaration_block.rs               |  14 +-
  properties/helpers.mako.rs                    |   5 +-
  .../helpers/animated_properties.mako.rs       |  15 +-
- properties/mod.rs                             |   4 +-
+ properties/mod.rs                             |   9 +-
  properties/properties.mako.rs                 |  72 ++-
  properties_and_values/value.rs                |  53 +-
  queries/condition.rs                          |   6 +
@@ -63,24 +71,43 @@ Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
  typed_om/mod.rs                               |  22 +
  url/servo.rs                                  |   8 +
  values/computed/basic_shape.rs                |   3 +
+ values/computed/box.rs                        |   4 +-
  values/computed/calc.rs                       |  14 +
  values/computed/color.rs                      |  23 +
+ values/computed/effects.rs                    |   4 +-
  values/computed/image.rs                      |  17 +
  values/computed/length_percentage.rs          |  52 +-
  values/computed/position.rs                   |  10 +
- values/generics/basic_shape.rs                |  40 +-
+ values/generics/basic_shape.rs                |  44 +-
+ values/generics/box.rs                        |  12 +-
  values/generics/calc.rs                       | 138 +++--
  values/generics/color.rs                      |  15 +-
+ values/generics/easing.rs                     |   4 +-
  values/generics/image.rs                      | 146 ++++-
- values/mod.rs                                 |  28 +
+ values/generics/page.rs                       |   4 +-
+ values/generics/transform.rs                  |   3 +-
+ values/mod.rs                                 | 108 ++++
+ values/specified/animation.rs                 |  26 +-
+ values/specified/background.rs                |  16 +-
  values/specified/basic_shape.rs               |   7 +-
- values/specified/box.rs                       |   3 +
+ values/specified/border.rs                    |  12 +-
+ values/specified/box.rs                       | 121 ++--
  values/specified/calc.rs                      |  38 ++
- values/specified/color.rs                     |  10 +
- values/specified/effects.rs                   |  35 +-
- values/specified/image.rs                     |  17 +
- values/specified/position.rs                  |  10 +
- 55 files changed, 2578 insertions(+), 704 deletions(-)
+ values/specified/color.rs                     |  18 +-
+ values/specified/column.rs                    |  12 +-
+ values/specified/effects.rs                   |   9 +-
+ values/specified/font.rs                      |  53 +-
+ values/specified/image.rs                     |  25 +-
+ values/specified/list.rs                      |   4 +-
+ values/specified/motion.rs                    |   6 +-
+ values/specified/position.rs                  |  25 +-
+ values/specified/rhythm.rs                    |  12 +-
+ values/specified/svg.rs                       |  32 +-
+ values/specified/table.rs                     |  16 +-
+ values/specified/text.rs                      |  97 +--
+ values/specified/transform.rs                 |   4 +-
+ values/specified/ui.rs                        |  48 +-
+ 76 files changed, 2940 insertions(+), 970 deletions(-)
 
 diff --git a/applicable_declarations.rs b/applicable_declarations.rs
 index b8de844..399b440 100644
@@ -109,7 +136,7 @@ index 7652a0d..222868f 100644
          self.clear();
 
 diff --git a/color/component.rs b/color/component.rs
-index 1681ed3..05aa568 100644
+index 1681ed3..7492a1c 100644
 --- a/color/component.rs
 +++ b/color/component.rs
 @@ -192,10 +192,23 @@ impl<ValueType: ColorComponentType> ColorComponent<ValueType> {
@@ -121,7 +148,7 @@ index 1681ed3..05aa568 100644
      where
          W: Write,
      {
-+        let mut erased: &mut dyn Write = dest;
++        let mut erased = crate::values::DynWriter::new(dest);
 +        let mut writer = style_traits::CssWriter::new(&mut erased);
 +        self.to_css_dyn(&mut writer)
 +    }
@@ -131,13 +158,13 @@ index 1681ed3..05aa568 100644
 +    #[inline(never)]
 +    fn to_css_dyn(
 +        &self,
-+        dest: &mut style_traits::CssWriter<&mut dyn Write>,
++        dest: &mut style_traits::CssWriter<crate::values::DynWriter<'_>>,
 +    ) -> std::fmt::Result {
          match self {
              ColorComponent::None => dest.write_str("none")?,
              ColorComponent::Value(value) => value.to_css(dest)?,
 diff --git a/color/mix.rs b/color/mix.rs
-index d470cc3..5df73a9 100644
+index d470cc3..d26f4d5 100644
 --- a/color/mix.rs
 +++ b/color/mix.rs
 @@ -131,10 +131,20 @@ impl Parse for ColorInterpolationMethod {
@@ -149,7 +176,7 @@ index d470cc3..5df73a9 100644
      where
          W: Write,
      {
-+        let mut erased: &mut dyn Write = dest;
++        let mut erased = crate::values::DynWriter::new(dest);
 +        let mut writer = CssWriter::new(&mut erased);
 +        self.to_css_dyn(&mut writer)
 +    }
@@ -157,12 +184,12 @@ index d470cc3..5df73a9 100644
 +
 +impl ColorInterpolationMethod {
 +    #[inline(never)]
-+    fn to_css_dyn(&self, dest: &mut CssWriter<&mut dyn Write>) -> fmt::Result {
++    fn to_css_dyn(&self, dest: &mut CssWriter<crate::values::DynWriter<'_>>) -> fmt::Result {
          dest.write_str("in ")?;
          self.space.to_css(dest)?;
          if self.hue != HueInterpolationMethod::Shorter {
 diff --git a/color/to_css.rs b/color/to_css.rs
-index f23341c..a1dee61 100644
+index f23341c..fc36379 100644
 --- a/color/to_css.rs
 +++ b/color/to_css.rs
 @@ -92,10 +92,23 @@ impl ToCss for NumberOrAngleComponent {
@@ -177,7 +204,7 @@ index f23341c..a1dee61 100644
      where
          W: Write,
      {
-+        let mut erased: &mut dyn Write = dest;
++        let mut erased = crate::values::DynWriter::new(dest);
 +        let mut writer = CssWriter::new(&mut erased);
 +        self.to_css_dyn(&mut writer)
 +    }
@@ -185,7 +212,7 @@ index f23341c..a1dee61 100644
 +
 +impl AbsoluteColor {
 +    #[inline(never)]
-+    fn to_css_dyn(&self, dest: &mut CssWriter<&mut dyn Write>) -> fmt::Result {
++    fn to_css_dyn(&self, dest: &mut CssWriter<crate::values::DynWriter<'_>>) -> fmt::Result {
          match self.color_space {
              ColorSpace::Srgb if self.flags.contains(ColorFlags::IS_LEGACY_SRGB) => {
                  if self.has_none_components() {
@@ -803,6 +830,81 @@ index 06faeb1..65dd304 100644
 +        has_viewport_units,
 +    )
  }
+diff --git a/logical_geometry.rs b/logical_geometry.rs
+index 5958b89..84a6e64 100644
+--- a/logical_geometry.rs
++++ b/logical_geometry.rs
+@@ -42,10 +42,8 @@ fn sideways_enabled(_: &crate::parser::ParserContext) -> bool {
+     PartialEq,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum WritingModeProperty {
+@@ -60,6 +58,8 @@ pub enum WritingModeProperty {
+     SidewaysLr,
+ }
+
++keyword_enum!(WritingModeProperty);
++
+ // TODO: improve the readability of the WritingMode serialization, refer to the Debug:fmt()
+ #[derive(Clone, Copy, Debug, Eq, MallocSizeOf, PartialEq, Serialize)]
+ #[repr(C)]
+diff --git a/macros.rs b/macros.rs
+index e4846f5..bc9faec 100644
+--- a/macros.rs
++++ b/macros.rs
+@@ -67,3 +67,46 @@ macro_rules! local_name {
+ macro_rules! size_of_test {
+     ($t: ty, $expected_size: expr) => {};
+ }
++
++/// Implements `ToTyped` for a keyword enum through its erased `ToCss` copy, so
++/// the keyword table is not duplicated into a String-writer monomorph.
++macro_rules! impl_to_typed_keyword {
++    ($name:ty) => {
++        impl $crate::typed_om::ToTyped for $name {
++            fn to_typed(
++                &self,
++                dest: &mut thin_vec::ThinVec<$crate::typed_om::TypedValue>,
++            ) -> Result<(), ()> {
++                let s: style_traits::CssString = $crate::values::to_css_string(self);
++                dest.push($crate::typed_om::TypedValue::Keyword(
++                    $crate::typed_om::KeywordValue(s),
++                ));
++                Ok(())
++            }
++        }
++    };
++}
++
++/// Implements `ToCss` and `ToTyped` for a fieldless keyword enum.
++macro_rules! keyword_enum {
++    ($name:ty $(, [$($skip:ident),+ $(,)?])?) => {
++        impl style_traits::ToCss for $name {
++            fn to_css<W>(&self, dest: &mut style_traits::CssWriter<W>) -> std::fmt::Result
++            where
++                W: std::fmt::Write,
++            {
++                $(if matches!(self, $(Self::$skip)|+) { return Ok(()); })?
++                $crate::values::write_debug_keyword(self, dest)
++            }
++        }
++        impl $crate::typed_om::ToTyped for $name {
++            fn to_typed(
++                &self,
++                dest: &mut thin_vec::ThinVec<$crate::typed_om::TypedValue>,
++            ) -> Result<(), ()> {
++                $(if matches!(self, $(Self::$skip)|+) { return Err(()); })?
++                $crate::values::push_debug_keyword_typed(self, dest)
++            }
++        }
++    };
++}
 diff --git a/matching.rs b/matching.rs
 index f9870c3..e0a6034 100644
 --- a/matching.rs
@@ -907,7 +1009,7 @@ index f9870c3..e0a6034 100644
      #[cold]
      #[inline(never)]
 diff --git a/media_queries/media_list.rs b/media_queries/media_list.rs
-index 03dba14..2b210dd 100644
+index 03dba14..3564cfe 100644
 --- a/media_queries/media_list.rs
 +++ b/media_queries/media_list.rs
 @@ -18,18 +18,31 @@ use crate::values::computed;
@@ -930,7 +1032,7 @@ index 03dba14..2b210dd 100644
 
 +impl fmt::Debug for MediaList {
 +    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-+        f.write_str(&self.to_css_string())
++        f.write_str(&crate::values::to_css_string(self))
 +    }
 +}
 +
@@ -1246,7 +1348,7 @@ index 76e0d99..d0e1e71 100644
      unsafe fn do_apply_declaration(
          &self,
 diff --git a/properties/declaration_block.rs b/properties/declaration_block.rs
-index 3cac105..cd49fc2 100644
+index 3cac105..e5b511f 100644
 --- a/properties/declaration_block.rs
 +++ b/properties/declaration_block.rs
 @@ -117,12 +117,21 @@ impl Importance {
@@ -1277,13 +1379,13 @@ index 3cac105..cd49fc2 100644
      handle_first_serialization(dest, is_first_serialization)?;
 
 -    property_name.to_css(&mut CssWriter::new(dest))?;
-+    let mut erased: &mut dyn Write = dest;
++    let mut erased = crate::values::DynWriter::new(dest);
 +    property_name.to_css(&mut CssWriter::new(&mut erased))?;
      dest.write_str(": ")?;
 
      append_declaration_value(dest, appendable_value)?;
 diff --git a/properties/helpers.mako.rs b/properties/helpers.mako.rs
-index ef821c4..118e7b7 100644
+index ef821c4..04cf3d2 100644
 --- a/properties/helpers.mako.rs
 +++ b/properties/helpers.mako.rs
 @@ -631,7 +631,10 @@ pub mod ${property.ident} {
@@ -1292,7 +1394,7 @@ index ef821c4..118e7b7 100644
              match LonghandsToSerialize::from_iter(declarations.iter().cloned()) {
 -                Ok(longhands) => longhands.to_css(&mut CssWriter::new(dest)),
 +                Ok(longhands) => {
-+                    let mut erased: &mut dyn std::fmt::Write = dest;
++                    let mut erased = crate::values::DynWriter::new(dest);
 +                    longhands.to_css(&mut CssWriter::new(&mut erased))
 +                },
                  Err(_) => Ok(())
@@ -1335,10 +1437,29 @@ index 1f9c974..92e237f 100644
              % else:
              AnimationValue::${prop.camel_case}(..) => unreachable!(),
 diff --git a/properties/mod.rs b/properties/mod.rs
-index c21bd1d..93224b8 100644
+index c21bd1d..ddd80b8 100644
 --- a/properties/mod.rs
 +++ b/properties/mod.rs
-@@ -209,7 +209,7 @@ pub struct CustomDeclaration {
+@@ -92,8 +92,7 @@ bitflags! {
+
+ /// An enum to represent a CSS Wide keyword.
+ #[derive(
+-    Clone, Copy, Debug, Eq, MallocSizeOf, PartialEq, SpecifiedValueInfo, ToCss, ToShmem, ToTyped,
+-)]
++    Clone, Copy, Debug, Eq, MallocSizeOf, PartialEq, SpecifiedValueInfo, ToShmem)]
+ pub enum CSSWideKeyword {
+     /// The `initial` keyword.
+     Initial,
+@@ -109,6 +108,8 @@ pub enum CSSWideKeyword {
+     RevertRule,
+ }
+
++keyword_enum!(CSSWideKeyword);
++
+ impl CSSWideKeyword {
+     /// Returns the string representation of the keyword.
+     pub fn to_str(&self) -> &'static str {
+@@ -209,7 +210,7 @@ pub struct CustomDeclaration {
 
  impl fmt::Debug for PropertyDeclaration {
      fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -1347,7 +1468,7 @@ index c21bd1d..93224b8 100644
          f.write_str(": ")?;
 
          // Because PropertyDeclaration::to_css requires CssStringWriter, we can't write
-@@ -217,7 +217,7 @@ impl fmt::Debug for PropertyDeclaration {
+@@ -217,7 +218,7 @@ impl fmt::Debug for PropertyDeclaration {
          // fine for debug-only code.
          let mut s = CssString::new();
          self.to_css(&mut s)?;
@@ -1357,7 +1478,7 @@ index c21bd1d..93224b8 100644
  }
 
 diff --git a/properties/properties.mako.rs b/properties/properties.mako.rs
-index 710bcf6..d8be705 100644
+index 710bcf6..553735a 100644
 --- a/properties/properties.mako.rs
 +++ b/properties/properties.mako.rs
 @@ -58,6 +58,27 @@ impl<T> MaybeBoxed<Box<T>> for T {
@@ -1371,7 +1492,7 @@ index 710bcf6..d8be705 100644
 +    value: &T,
 +    property_id: LonghandId,
 +    context: Option<&mut resolved::Context>,
-+    dest: &mut CssWriter<&mut dyn fmt::Write>,
++    dest: &mut CssWriter<crate::values::DynWriter<'_>>,
 +) -> fmt::Result
 +where
 +    T: Clone + ToCss + ToResolvedValue,
@@ -1393,7 +1514,7 @@ index 710bcf6..d8be705 100644
          use self::PropertyDeclaration::*;
 
 -        let mut dest = CssWriter::new(dest);
-+        let mut erased: &mut dyn fmt::Write = dest;
++        let mut erased = crate::values::DynWriter::new(dest);
 +        let mut dest = CssWriter::new(&mut erased);
          match *self {
              % for ty, vs in groupby(data.declaration_variants, key=lambda x: x["type"]):
@@ -1430,7 +1551,7 @@ index 710bcf6..d8be705 100644
          dest: &mut CssStringWriter,
      ) -> fmt::Result {
 -        let mut dest = CssWriter::new(dest);
-+        let mut erased: &mut dyn fmt::Write = dest;
++        let mut erased = crate::values::DynWriter::new(dest);
 +        let mut dest = CssWriter::new(&mut erased);
          let property_id = property_id.to_physical(self.writing_mode);
          match property_id {
@@ -1491,7 +1612,7 @@ index 710bcf6..d8be705 100644
      /// Gets a descriptor in CSS syntax.
      pub fn get(&self, id: DescriptorId, dest: &mut CssStringWriter) -> fmt::Result {
 -        let mut dest = CssWriter::new(dest);
-+        let mut erased: &mut dyn fmt::Write = dest;
++        let mut erased = crate::values::DynWriter::new(dest);
 +        let mut dest = CssWriter::new(&mut erased);
          match id {
          % for descriptor in descriptors:
@@ -1500,7 +1621,7 @@ index 710bcf6..d8be705 100644
          W: fmt::Write,
      {
          use std::fmt::Write;
-+        let mut erased: &mut dyn fmt::Write = dest;
++        let mut erased = crate::values::DynWriter::new(dest);
 +        let mut writer = CssWriter::new(&mut erased);
 +        let dest = &mut writer;
          % for descriptor in descriptors:
@@ -1606,14 +1727,14 @@ index f9a3a94..1dbfcf6 100644
      fn animate(&self, other: &Self, procedure: Procedure) -> Result<Self, ()> {
          if self.name != other.name {
 diff --git a/queries/condition.rs b/queries/condition.rs
-index 35fb902..2242f2d 100644
+index 35fb902..7abc04b 100644
 --- a/queries/condition.rs
 +++ b/queries/condition.rs
 @@ -166,6 +166,9 @@ impl ToCss for StyleQuery {
      where
          W: fmt::Write,
      {
-+        let mut erased: &mut dyn Write = dest;
++        let mut erased = crate::values::DynWriter::new(dest);
 +        let mut writer = CssWriter::new(&mut erased);
 +        let dest = &mut writer;
          match *self {
@@ -1623,7 +1744,7 @@ index 35fb902..2242f2d 100644
      where
          W: fmt::Write,
      {
-+        let mut erased: &mut dyn Write = dest;
++        let mut erased = crate::values::DynWriter::new(dest);
 +        let mut writer = CssWriter::new(&mut erased);
 +        let dest = &mut writer;
          match *self {
@@ -4765,6 +4886,29 @@ index 51cb5a2..ee3da90 100644
  /// The computed value of `inset()`.
  pub type InsetRect = generic::GenericInsetRect<LengthPercentage>;
 
+diff --git a/values/computed/box.rs b/values/computed/box.rs
+index 1e04d4e..59d0a25 100644
+--- a/values/computed/box.rs
++++ b/values/computed/box.rs
+@@ -69,9 +69,7 @@ pub type Perspective = GenericPerspective<NonNegativeLength>;
+     Parse,
+     PartialEq,
+     Serialize,
+-    ToCss,
+     ToResolvedValue,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum Resize {
+@@ -81,6 +79,8 @@ pub enum Resize {
+     Vertical,
+ }
+
++keyword_enum!(Resize);
++
+ impl ToComputedValue for specified::Resize {
+     type ComputedValue = Resize;
+
 diff --git a/values/computed/calc.rs b/values/computed/calc.rs
 index 4149b18..b16f2e1 100644
 --- a/values/computed/calc.rs
@@ -4791,7 +4935,7 @@ index 4149b18..b16f2e1 100644
          match self {
              Self::Length(_) => NumericType::length(),
 diff --git a/values/computed/color.rs b/values/computed/color.rs
-index eede2da..955b035 100644
+index eede2da..a86fc03 100644
 --- a/values/computed/color.rs
 +++ b/values/computed/color.rs
 @@ -27,10 +27,20 @@ pub type Color = GenericColor<Percentage>;
@@ -4803,7 +4947,7 @@ index eede2da..955b035 100644
      where
          W: fmt::Write,
      {
-+        let mut erased: &mut dyn Write = dest;
++        let mut erased = crate::values::DynWriter::new(dest);
 +        let mut writer = CssWriter::new(&mut erased);
 +        self.to_css_dyn(&mut writer)
 +    }
@@ -4811,7 +4955,7 @@ index eede2da..955b035 100644
 +
 +impl Color {
 +    #[inline(never)]
-+    fn to_css_dyn(&self, dest: &mut CssWriter<&mut dyn Write>) -> fmt::Result {
++    fn to_css_dyn(&self, dest: &mut CssWriter<crate::values::DynWriter<'_>>) -> fmt::Result {
          match *self {
              Self::Absolute(ref c) => c.to_css(dest),
              Self::ColorFunction(ref color_function) => color_function.to_css(dest),
@@ -4835,8 +4979,30 @@ index eede2da..955b035 100644
  impl ToTyped for Color {
      fn to_typed(&self, dest: &mut ThinVec<TypedValue>) -> Result<(), ()> {
          match *self {
+diff --git a/values/computed/effects.rs b/values/computed/effects.rs
+index 85757b4..dca3b53 100644
+--- a/values/computed/effects.rs
++++ b/values/computed/effects.rs
+@@ -51,7 +51,7 @@ impl ToResolvedValue for BoxShadowOffset {
+ /// A computed value for `box-shadow-position`.
+ ///
+ /// <https://drafts.csswg.org/css-borders-4/#propdef-box-shadow-position>
+-#[derive(Clone, Copy, Debug, MallocSizeOf, PartialEq, ToCss, ToShmem, ToTyped)]
++#[derive(Clone, Copy, Debug, MallocSizeOf, PartialEq, ToShmem)]
+ pub enum BoxShadowPosition {
+     /// The shadow is drawn outside the border box.
+     Outset,
+@@ -59,6 +59,8 @@ pub enum BoxShadowPosition {
+     Inset,
+ }
+
++keyword_enum!(BoxShadowPosition);
++
+ impl ToResolvedValue for BoxShadowPosition {
+     type ResolvedValue = Self;
+
 diff --git a/values/computed/image.rs b/values/computed/image.rs
-index c06b6db..3873119 100644
+index c06b6db..26c86a7 100644
 --- a/values/computed/image.rs
 +++ b/values/computed/image.rs
 @@ -31,6 +31,23 @@ pub use specified::{ImageDecoding, ImageRendering};
@@ -4855,7 +5021,7 @@ index c06b6db..3873119 100644
 +
 +impl generic::ImageToCssDyn for Image {
 +    #[inline(never)]
-+    fn image_to_css_dyn(&self, dest: &mut CssWriter<&mut dyn Write>) -> fmt::Result {
++    fn image_to_css_dyn(&self, dest: &mut CssWriter<crate::values::DynWriter<'_>>) -> fmt::Result {
 +        generic::image_to_css_dyn(self, dest)
 +    }
 +}
@@ -4864,7 +5030,7 @@ index c06b6db..3873119 100644
      fn to_typed(&self, dest: &mut ThinVec<TypedValue>) -> Result<(), ()> {
          match *self {
 diff --git a/values/computed/length_percentage.rs b/values/computed/length_percentage.rs
-index 6d63d98..6c7c424 100644
+index 6d63d98..4ae8770 100644
 --- a/values/computed/length_percentage.rs
 +++ b/values/computed/length_percentage.rs
 @@ -499,10 +499,20 @@ impl ComputeSquaredDistance for LengthPercentage {
@@ -4876,7 +5042,7 @@ index 6d63d98..6c7c424 100644
      where
          W: Write,
      {
-+        let mut erased: &mut dyn Write = dest;
++        let mut erased = crate::values::DynWriter::new(dest);
 +        let mut writer = CssWriter::new(&mut erased);
 +        self.to_css_dyn(&mut writer)
 +    }
@@ -4884,7 +5050,7 @@ index 6d63d98..6c7c424 100644
 +
 +impl LengthPercentage {
 +    #[inline(never)]
-+    fn to_css_dyn(&self, dest: &mut CssWriter<&mut dyn Write>) -> fmt::Result {
++    fn to_css_dyn(&self, dest: &mut CssWriter<crate::values::DynWriter<'_>>) -> fmt::Result {
          self.unpack().to_css(dest)
      }
  }
@@ -4954,7 +5120,7 @@ index 6d63d98..6c7c424 100644
          let resolved = self
              .node
 diff --git a/values/computed/position.rs b/values/computed/position.rs
-index 86970b3..65ffc5d 100644
+index 86970b3..3259fca 100644
 --- a/values/computed/position.rs
 +++ b/values/computed/position.rs
 @@ -182,10 +182,20 @@ impl Position {
@@ -4966,7 +5132,7 @@ index 86970b3..65ffc5d 100644
      where
          W: Write,
      {
-+        let mut erased: &mut dyn Write = dest;
++        let mut erased = crate::values::DynWriter::new(dest);
 +        let mut writer = CssWriter::new(&mut erased);
 +        self.to_css_dyn(&mut writer)
 +    }
@@ -4974,12 +5140,12 @@ index 86970b3..65ffc5d 100644
 +
 +impl Position {
 +    #[inline(never)]
-+    fn to_css_dyn(&self, dest: &mut CssWriter<&mut dyn Write>) -> fmt::Result {
++    fn to_css_dyn(&self, dest: &mut CssWriter<crate::values::DynWriter<'_>>) -> fmt::Result {
          self.horizontal.to_css(dest)?;
          dest.write_char(' ')?;
          self.vertical.to_css(dest)
 diff --git a/values/generics/basic_shape.rs b/values/generics/basic_shape.rs
-index f511e39..5a16701 100644
+index f511e39..08728a3 100644
 --- a/values/generics/basic_shape.rs
 +++ b/values/generics/basic_shape.rs
 @@ -171,12 +171,10 @@ pub use self::GenericShapeOutside as ShapeOutside;
@@ -5040,8 +5206,92 @@ index f511e39..5a16701 100644
  /// <https://drafts.csswg.org/css-shapes/#funcdef-inset>
  #[allow(missing_docs)]
  #[derive(
+@@ -435,10 +471,8 @@ pub enum GenericPathOrShapeFunction<Angle, AxisPosition, Position, LengthPercent
+     SpecifiedValueInfo,
+     ToAnimatedValue,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum FillRule {
+@@ -446,6 +480,8 @@ pub enum FillRule {
+     Evenodd,
+ }
+
++keyword_enum!(FillRule);
++
+ /// The path function.
+ ///
+ /// https://drafts.csswg.org/css-shapes-1/#funcdef-basic-shape-path
+diff --git a/values/generics/box.rs b/values/generics/box.rs
+index 3077770..733b0c7 100644
+--- a/values/generics/box.rs
++++ b/values/generics/box.rs
+@@ -25,10 +25,8 @@ use style_traits::{CssWriter, ToCss};
+     SpecifiedValueInfo,
+     ToAnimatedValue,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ #[allow(missing_docs)]
+@@ -49,6 +47,8 @@ pub enum BaselineShiftKeyword {
+     Bottom,
+ }
+
++keyword_enum!(BaselineShiftKeyword);
++
+ /// A generic value for the `baseline-shift` property.
+ /// https://drafts.csswg.org/css-inline-3/#baseline-shift
+ #[derive(
+@@ -395,10 +395,8 @@ impl<L> Perspective<L> {
+     PartialEq,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ #[allow(missing_docs)]
+@@ -410,6 +408,8 @@ pub enum PositionProperty {
+     Sticky,
+ }
+
++keyword_enum!(PositionProperty);
++
+ impl PositionProperty {
+     /// Is the box absolutely positioned?
+     pub fn is_absolutely_positioned(self) -> bool {
+@@ -433,10 +433,8 @@ impl PositionProperty {
+     SpecifiedValueInfo,
+     ToAnimatedValue,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum OverflowClipMarginBox {
+@@ -445,6 +443,8 @@ pub enum OverflowClipMarginBox {
+     BorderBox,
+ }
+
++keyword_enum!(OverflowClipMarginBox);
++
+ /// https://drafts.csswg.org/css-overflow-4/#overflow-clip-margin
+ #[derive(
+     Animate,
 diff --git a/values/generics/calc.rs b/values/generics/calc.rs
-index 18e0666..4e52225 100644
+index 18e0666..1a78198 100644
 --- a/values/generics/calc.rs
 +++ b/values/generics/calc.rs
 @@ -238,7 +238,6 @@ pub enum SortKey {
@@ -5071,7 +5321,7 @@ index 18e0666..4e52225 100644
      where
          W: Write,
      {
-+        let mut erased: &mut dyn Write = dest;
++        let mut erased = crate::values::DynWriter::new(dest);
 +        let mut writer = CssWriter::new(&mut erased);
          self.node.to_css_impl(
 -            dest,
@@ -5356,7 +5606,7 @@ index 18e0666..4e52225 100644
 -    {
 +    fn to_css_impl(
 +        &self,
-+        dest: &mut CssWriter<&mut dyn Write>,
++        dest: &mut CssWriter<crate::values::DynWriter<'_>>,
 +        level: ArgumentLevel,
 +    ) -> fmt::Result {
          let write_closing_paren = match self {
@@ -5372,7 +5622,7 @@ index 18e0666..4e52225 100644
          W: Write,
      {
 -        self.to_css_impl(dest, ArgumentLevel::CalculationRoot)
-+        let mut erased: &mut dyn Write = dest;
++        let mut erased = crate::values::DynWriter::new(dest);
 +        let mut writer = CssWriter::new(&mut erased);
 +        self.to_css_impl(&mut writer, ArgumentLevel::CalculationRoot)
      }
@@ -5411,8 +5661,32 @@ index e15a638..7142ecb 100644
  /// Flags used to modify the calculation of a color mix result.
  #[derive(Clone, Copy, Debug, Default, MallocSizeOf, PartialEq, ToShmem)]
  #[repr(C)]
+diff --git a/values/generics/easing.rs b/values/generics/easing.rs
+index ca849dc..5da329d 100644
+--- a/values/generics/easing.rs
++++ b/values/generics/easing.rs
+@@ -60,10 +60,8 @@ pub enum TimingFunction<Integer, Number, LinearStops> {
+     PartialEq,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+     Serialize,
+     Deserialize,
+ )]
+@@ -76,6 +74,8 @@ pub enum TimingKeyword {
+     EaseInOut,
+ }
+
++keyword_enum!(TimingKeyword);
++
+ /// Before flag, defined as per https://drafts.csswg.org/css-easing/#before-flag
+ /// This flag is never user-specified.
+ #[allow(missing_docs)]
 diff --git a/values/generics/image.rs b/values/generics/image.rs
-index b249bc2..443954f 100644
+index b249bc2..ab15ba3 100644
 --- a/values/generics/image.rs
 +++ b/values/generics/image.rs
 @@ -19,7 +19,7 @@ use style_traits::{CssWriter, ToCss};
@@ -5511,12 +5785,12 @@ index b249bc2..443954f 100644
 +/// crates do not instantiate the image serialization body.
 +pub trait ImageToCssDyn {
 +    /// Serializes the image through an erased writer.
-+    fn image_to_css_dyn(&self, dest: &mut CssWriter<&mut dyn Write>) -> fmt::Result;
++    fn image_to_css_dyn(&self, dest: &mut CssWriter<crate::values::DynWriter<'_>>) -> fmt::Result;
 +}
 +
 +pub fn image_to_css_dyn<G, U, C, P, Resolution>(
 +    image: &Image<G, U, C, P, Resolution>,
-+    dest: &mut CssWriter<&mut dyn Write>,
++    dest: &mut CssWriter<crate::values::DynWriter<'_>>,
 +) -> fmt::Result
 +where
 +    G: ToCss,
@@ -5592,17 +5866,59 @@ index b249bc2..443954f 100644
 -            Image::CrossFade(ref cf) => cf.to_css(dest),
 -            Image::LightDark(ref ld) => ld.to_css(dest),
 -        }
-+        let mut erased: &mut dyn Write = dest;
++        let mut erased = crate::values::DynWriter::new(dest);
 +        let mut writer = CssWriter::new(&mut erased);
 +        self.image_to_css_dyn(&mut writer)
      }
  }
 
+diff --git a/values/generics/page.rs b/values/generics/page.rs
+index dfe629f..4e8bac8 100644
+--- a/values/generics/page.rs
++++ b/values/generics/page.rs
+@@ -84,10 +84,8 @@ impl PaperSize {
+     PartialEq,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum PageOrientation {
+@@ -99,6 +97,8 @@ pub enum PageOrientation {
+     RotateRight,
+ }
+
++keyword_enum!(PageOrientation);
++
+ /// Paper orientation
+ ///
+ /// https://drafts.csswg.org/css-page-3/#page-size-prop
+diff --git a/values/generics/transform.rs b/values/generics/transform.rs
+index 7769d30..c780929 100644
+--- a/values/generics/transform.rs
++++ b/values/generics/transform.rs
+@@ -1147,7 +1147,6 @@ pub use self::GenericTranslate as Translate;
+     ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum TransformStyle {
+@@ -1155,3 +1154,5 @@ pub enum TransformStyle {
+     #[css(keyword = "preserve-3d")]
+     Preserve3d,
+ }
++
++impl_to_typed_keyword!(TransformStyle);
 diff --git a/values/mod.rs b/values/mod.rs
-index b8a076f..0f604e0 100644
+index b8a076f..4a133b6 100644
 --- a/values/mod.rs
 +++ b/values/mod.rs
-@@ -37,6 +37,17 @@ pub mod tagged_numeric;
+@@ -37,6 +37,97 @@ pub mod tagged_numeric;
  /// A CSS float value.
  pub type CSSFloat = f32;
 
@@ -5610,17 +5926,97 @@ index b8a076f..0f604e0 100644
 +/// monomorphization, so downstream crates share the single copy.
 +pub(crate) fn to_css_string<T: ToCss + ?Sized>(value: &T) -> String {
 +    let mut s = String::new();
-+    let mut erased: &mut dyn Write = &mut s;
-+    if value.to_css(&mut CssWriter::new(&mut erased)).is_err() {
++    let mut writer = DynWriter::new(&mut s);
++    if value.to_css(&mut CssWriter::new(&mut writer)).is_err() {
 +        unreachable!("writing CSS into a String cannot fail");
 +    }
 +    s
 +}
 +
++/// A `fmt::Write` over an erased writer whose methods stay out of line.
++pub struct DynWriter<'a>(&'a mut dyn fmt::Write);
++
++impl<'a> DynWriter<'a> {
++    /// Wraps an erased writer.
++    #[inline]
++    pub fn new(inner: &'a mut dyn fmt::Write) -> Self {
++        Self(inner)
++    }
++}
++
++impl fmt::Write for DynWriter<'_> {
++    /// Chunks long writes so wasm-opt keeps this shared writer out of line.
++    #[inline(never)]
++    fn write_str(&mut self, s: &str) -> fmt::Result {
++        let mut rest = s;
++        while rest.len() > 64 {
++            let (chunk, tail) = rest.split_at(rest.floor_char_boundary(64));
++            self.0.write_str(chunk)?;
++            rest = tail;
++        }
++        self.0.write_str(rest)
++    }
++
++    #[inline(never)]
++    fn write_char(&mut self, c: char) -> fmt::Result {
++        let mut buf = [0u8; 4];
++        self.write_str(c.encode_utf8(&mut buf))
++    }
++}
++
++/// Writes the kebab-case `Debug` name of a fieldless keyword enum.
++#[inline(never)]
++pub(crate) fn write_debug_keyword<W: Write>(
++    value: &dyn Debug,
++    dest: &mut CssWriter<W>,
++) -> fmt::Result {
++    let mut buf = arrayvec::ArrayString::<128>::new();
++    write!(buf, "{:?}", value)?;
++    let name = buf.trim_end_matches('_');
++    let mut kebab = arrayvec::ArrayString::<128>::new();
++    let mut first = true;
++    let mut start = 0;
++    for (i, c) in name
++        .char_indices()
++        .chain(std::iter::once((name.len(), ' ')))
++    {
++        if i < name.len() && !(i > 0 && c.is_uppercase()) {
++            continue;
++        }
++        let segment = &name[start..i];
++        if first && matches!(segment, "Moz" | "Webkit" | "Servo") {
++            first = false;
++        }
++        if !first {
++            kebab.try_push('-').map_err(|_| fmt::Error)?;
++        }
++        first = false;
++        for lower in segment.chars().flat_map(char::to_lowercase) {
++            kebab.try_push(lower).map_err(|_| fmt::Error)?;
++        }
++        start = i;
++    }
++    CssWriter::new(&mut DynWriter(dest)).write_str(&kebab)
++}
++
++/// Pushes the keyword for `value` as a `TypedValue`.
++#[inline(never)]
++pub(crate) fn push_debug_keyword_typed(
++    value: &dyn Debug,
++    dest: &mut ThinVec<TypedValue>,
++) -> Result<(), ()> {
++    let mut s = CssString::new();
++    if write_debug_keyword(value, &mut CssWriter::new(&mut DynWriter(&mut s))).is_err() {
++        return Err(());
++    }
++    dest.push(TypedValue::Keyword(KeywordValue(s)));
++    Ok(())
++}
++
  /// Normalizes a float value to zero after a set of operations that might turn
  /// it into NaN.
  #[inline]
-@@ -255,6 +266,7 @@ where
+@@ -255,6 +346,7 @@ where
  }
 
  /// Serialize a specified dimension with unit, calc, and NaN/infinity handling (if enabled)
@@ -5628,11 +6024,11 @@ index b8a076f..0f604e0 100644
  pub fn serialize_specified_dimension<W>(
      v: f32,
      unit: &str,
-@@ -264,6 +276,18 @@ pub fn serialize_specified_dimension<W>(
+@@ -264,6 +356,18 @@ pub fn serialize_specified_dimension<W>(
  where
      W: Write,
  {
-+    let mut erased: &mut dyn Write = dest;
++    let mut erased = DynWriter::new(dest);
 +    let mut writer = CssWriter::new(&mut erased);
 +    serialize_specified_dimension_dyn(v, unit, was_calc, &mut writer)
 +}
@@ -5642,12 +6038,12 @@ index b8a076f..0f604e0 100644
 +    v: f32,
 +    unit: &str,
 +    was_calc: bool,
-+    dest: &mut CssWriter<&mut dyn Write>,
++    dest: &mut CssWriter<DynWriter<'_>>,
 +) -> fmt::Result {
      if was_calc {
          dest.write_str("calc(")?;
      }
-@@ -744,6 +768,10 @@ impl CustomIdent {
+@@ -744,6 +848,10 @@ impl CustomIdent {
  }
 
  impl ToCss for CustomIdent {
@@ -5658,6 +6054,219 @@ index b8a076f..0f604e0 100644
      fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
      where
          W: Write,
+diff --git a/values/specified/animation.rs b/values/specified/animation.rs
+index 3547a5d..188c4cb 100644
+--- a/values/specified/animation.rs
++++ b/values/specified/animation.rs
+@@ -124,10 +124,8 @@ impl TransitionProperty {
+     PartialEq,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum TransitionBehavior {
+@@ -137,6 +135,8 @@ pub enum TransitionBehavior {
+     AllowDiscrete,
+ }
+
++keyword_enum!(TransitionBehavior);
++
+ impl TransitionBehavior {
+     /// Return normal, the initial value.
+     #[inline]
+@@ -251,10 +251,8 @@ impl Parse for AnimationName {
+     PartialEq,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ #[allow(missing_docs)]
+@@ -265,6 +263,8 @@ pub enum AnimationDirection {
+     AlternateReverse,
+ }
+
++keyword_enum!(AnimationDirection);
++
+ impl AnimationDirection {
+     /// Returns true if the name matches any animation-direction keyword.
+     #[inline]
+@@ -289,10 +289,8 @@ impl AnimationDirection {
+     PartialEq,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ #[allow(missing_docs)]
+@@ -301,6 +299,8 @@ pub enum AnimationPlayState {
+     Paused,
+ }
+
++keyword_enum!(AnimationPlayState);
++
+ impl AnimationPlayState {
+     /// Returns true if the name matches any animation-play-state keyword.
+     #[inline]
+@@ -325,10 +325,8 @@ impl AnimationPlayState {
+     PartialEq,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ #[allow(missing_docs)]
+@@ -339,6 +337,8 @@ pub enum AnimationFillMode {
+     Both,
+ }
+
++keyword_enum!(AnimationFillMode);
++
+ impl AnimationFillMode {
+     /// Returns true if the name matches any animation-fill-mode keyword.
+     /// Note: animation-name:none is its initial value, so we don't have to match none here.
+@@ -364,10 +364,8 @@ impl AnimationFillMode {
+     PartialEq,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ #[allow(missing_docs)]
+@@ -377,6 +375,8 @@ pub enum AnimationComposition {
+     Accumulate,
+ }
+
++keyword_enum!(AnimationComposition);
++
+ /// A value for the <Scroller> used in scroll().
+ ///
+ /// https://drafts.csswg.org/scroll-animations-1/rewrite#typedef-scroller
+@@ -847,18 +847,14 @@ impl ViewTransitionClass {
+     PartialEq,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum TimelineRangeName {
+     /// The default normal value.
+-    #[css(skip)]
+     Normal,
+     /// No timeline range name specified.
+-    #[css(skip)]
+     None,
+     /// Represents the full range of the view progress timeline
+     Cover,
+@@ -880,6 +876,8 @@ pub enum TimelineRangeName {
+     Scroll,
+ }
+
++keyword_enum!(TimelineRangeName, [Normal, None]);
++
+ impl TimelineRangeName {
+     /// Returns true if it is `normal`.
+     #[inline]
+diff --git a/values/specified/background.rs b/values/specified/background.rs
+index 2346cba..d98e518 100644
+--- a/values/specified/background.rs
++++ b/values/specified/background.rs
+@@ -47,10 +47,8 @@ impl Parse for BackgroundSize {
+     PartialEq,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[allow(missing_docs)]
+ #[value_info(other_values = "repeat-x,repeat-y")]
+@@ -61,6 +59,8 @@ pub enum BackgroundRepeatKeyword {
+     NoRepeat,
+ }
+
++keyword_enum!(BackgroundRepeatKeyword);
++
+ /// The value of the `background-repeat` property, with `repeat-x` / `repeat-y`
+ /// represented as the combination of `no-repeat` and `repeat` in the opposite
+ /// axes.
+@@ -187,10 +187,8 @@ fn background_clip_text_enabled(_: &ParserContext) -> bool {
+     PartialEq,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum BackgroundClip {
+@@ -221,6 +219,8 @@ pub enum BackgroundClip {
+     BorderArea,
+ }
+
++keyword_enum!(BackgroundClip);
++
+ bitflags! {
+     /// Whether a value is valid for background-clip, mask-clip, or both.
+     #[derive(Clone, Copy)]
+@@ -290,10 +290,8 @@ impl BackgroundClip {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum BackgroundOrigin {
+@@ -312,6 +310,8 @@ pub enum BackgroundOrigin {
+     ViewBox,
+ }
+
++keyword_enum!(BackgroundOrigin);
++
+ impl BackgroundOrigin {
+     /// Parse the value of the `background-origin` property, which doesn't
+     /// accept the SVG boxes that `mask-origin` does.
+@@ -360,10 +360,8 @@ impl From<BackgroundOrigin> for BackgroundClip {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum ImageLayerAttachment {
+@@ -371,3 +369,5 @@ pub enum ImageLayerAttachment {
+     Fixed,
+     Local,
+ }
++
++keyword_enum!(ImageLayerAttachment);
 diff --git a/values/specified/basic_shape.rs b/values/specified/basic_shape.rs
 index a31ff4c..742803f 100644
 --- a/values/specified/basic_shape.rs
@@ -5690,20 +6299,670 @@ index a31ff4c..742803f 100644
              return Err(ParseError::unexpected_token());
          }
          Ok(Self::ToPosition(y))
+diff --git a/values/specified/border.rs b/values/specified/border.rs
+index a074024..aa81196 100644
+--- a/values/specified/border.rs
++++ b/values/specified/border.rs
+@@ -45,10 +45,8 @@ use thin_vec::ThinVec;
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum BorderStyle {
+@@ -64,6 +62,8 @@ pub enum BorderStyle {
+     Double,
+ }
+
++keyword_enum!(BorderStyle);
++
+ impl BorderStyle {
+     /// Whether this border style is either none or hidden.
+     #[inline]
+@@ -485,10 +485,8 @@ impl Parse for BorderImageRepeat {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum BoxDecorationBreak {
+@@ -496,6 +494,8 @@ pub enum BoxDecorationBreak {
+     Clone,
+ }
+
++keyword_enum!(BoxDecorationBreak);
++
+ /// Nonstandard (https://developer.mozilla.org/en-US/docs/Web/CSS/-moz-float-edge)
+ #[allow(missing_docs)]
+ #[derive(
+@@ -512,13 +512,13 @@ pub enum BoxDecorationBreak {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum FloatEdge {
+     ContentBox,
+     MarginBox,
+ }
++
++keyword_enum!(FloatEdge);
 diff --git a/values/specified/box.rs b/values/specified/box.rs
-index 22c2801..c2bac06 100644
+index 22c2801..fcdd142 100644
 --- a/values/specified/box.rs
 +++ b/values/specified/box.rs
 @@ -543,6 +543,9 @@ impl ToCss for Display {
      where
          W: fmt::Write,
      {
-+        let mut erased: &mut dyn Write = dest;
++        let mut erased = crate::values::DynWriter::new(dest);
 +        let mut writer = CssWriter::new(&mut erased);
 +        let dest = &mut writer;
          let outside = self.outside();
          let inside = self.inside();
          match *self {
+@@ -732,11 +735,9 @@ fn modern_baseline_metrics_enabled(_: &ParserContext) -> bool {
+     Parse,
+     PartialEq,
+     SpecifiedValueInfo,
+-    ToCss,
+     ToShmem,
+     ToComputedValue,
+     ToResolvedValue,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum DominantBaseline {
+@@ -771,6 +772,8 @@ pub enum DominantBaseline {
+     TextTop,
+ }
+
++keyword_enum!(DominantBaseline);
++
+ /// A specified value for the `alignment-baseline` property.
+ /// https://drafts.csswg.org/css-inline-3/#alignment-baseline
+ #[derive(
+@@ -784,11 +787,9 @@ pub enum DominantBaseline {
+     Parse,
+     PartialEq,
+     SpecifiedValueInfo,
+-    ToCss,
+     ToShmem,
+     ToComputedValue,
+     ToResolvedValue,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum AlignmentBaseline {
+@@ -822,6 +823,8 @@ pub enum AlignmentBaseline {
+     MozMiddleWithBaseline,
+ }
+
++keyword_enum!(AlignmentBaseline);
++
+ /// A specified value for the `baseline-source` property.
+ /// https://drafts.csswg.org/css-inline-3/#baseline-source
+ #[derive(
+@@ -834,11 +837,9 @@ pub enum AlignmentBaseline {
+     Parse,
+     PartialEq,
+     SpecifiedValueInfo,
+-    ToCss,
+     ToShmem,
+     ToComputedValue,
+     ToResolvedValue,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum BaselineSource {
+@@ -850,6 +851,8 @@ pub enum BaselineSource {
+     Last,
+ }
+
++keyword_enum!(BaselineSource);
++
+ impl BaselineSource {
+     /// Parse baseline source, but without the auto keyword, for the shorthand.
+     pub fn parse_non_auto(input: &mut Parser) -> Result<Self, ParseError> {
+@@ -1080,10 +1083,8 @@ impl ToCss for ScrollSnapAlign {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum ScrollSnapStop {
+@@ -1091,6 +1092,8 @@ pub enum ScrollSnapStop {
+     Always,
+ }
+
++keyword_enum!(ScrollSnapStop);
++
+ #[allow(missing_docs)]
+ #[derive(
+     Clone,
+@@ -1104,10 +1107,8 @@ pub enum ScrollSnapStop {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum OverscrollBehavior {
+@@ -1117,6 +1118,8 @@ pub enum OverscrollBehavior {
+     None,
+ }
+
++keyword_enum!(OverscrollBehavior);
++
+ #[allow(missing_docs)]
+ #[derive(
+     Clone,
+@@ -1130,10 +1133,8 @@ pub enum OverscrollBehavior {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum OverflowAnchor {
+@@ -1141,6 +1142,8 @@ pub enum OverflowAnchor {
+     None,
+ }
+
++keyword_enum!(OverflowAnchor);
++
+ /// Specified and computed value of reading-flow.
+ ///
+ /// https://drafts.csswg.org/css-display-4/#reading-flow
+@@ -1159,10 +1162,8 @@ pub enum OverflowAnchor {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum ReadingFlow {
+@@ -1175,6 +1176,8 @@ pub enum ReadingFlow {
+     SourceOrder,
+ }
+
++keyword_enum!(ReadingFlow);
++
+ #[derive(
+     Clone,
+     Debug,
+@@ -1589,10 +1592,8 @@ impl LineClamp {
+     SpecifiedValueInfo,
+     ToAnimatedValue,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum ContentVisibility {
+@@ -1606,6 +1607,8 @@ pub enum ContentVisibility {
+     Visible,
+ }
+
++keyword_enum!(ContentVisibility);
++
+ #[derive(
+     Clone,
+     Copy,
+@@ -1765,10 +1768,8 @@ impl Perspective {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum Float {
+@@ -1780,6 +1781,8 @@ pub enum Float {
+     InlineEnd,
+ }
+
++keyword_enum!(Float);
++
+ impl Float {
+     /// Returns true if `self` is not `None`.
+     pub fn is_floating(self) -> bool {
+@@ -1803,10 +1806,8 @@ impl Float {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum Clear {
+@@ -1819,6 +1820,8 @@ pub enum Clear {
+     InlineEnd,
+ }
+
++keyword_enum!(Clear);
++
+ /// https://drafts.csswg.org/css-ui/#propdef-resize
+ #[allow(missing_docs)]
+ #[derive(
+@@ -1833,9 +1836,7 @@ pub enum Clear {
+     PartialEq,
+     Serialize,
+     SpecifiedValueInfo,
+-    ToCss,
+     ToShmem,
+-    ToTyped,
+ )]
+ pub enum Resize {
+     None,
+@@ -1847,6 +1848,8 @@ pub enum Resize {
+     Block,
+ }
+
++keyword_enum!(Resize);
++
+ /// The value for the `appearance` property.
+ ///
+ /// https://developer.mozilla.org/en-US/docs/Web/CSS/-moz-appearance
+@@ -1861,11 +1864,9 @@ pub enum Resize {
+     Parse,
+     PartialEq,
+     SpecifiedValueInfo,
+-    ToCss,
+     ToComputedValue,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum Appearance {
+@@ -1997,14 +1998,14 @@ pub enum Appearance {
+     /// A themed focus outline (for outline:auto).
+     ///
+     /// This isn't exposed to CSS at all, just here for convenience.
+-    #[css(skip)]
+     FocusOutline,
+
+     /// A dummy variant that should be last to let the GTK widget do hackery.
+-    #[css(skip)]
+     Count,
+ }
+
++keyword_enum!(Appearance, [FocusOutline, Count]);
++
+ impl Appearance {
+     /// Parses a `-moz-appearance` value.
+     #[cfg_attr(feature = "servo", allow(unused))]
+@@ -2031,11 +2032,9 @@ impl Appearance {
+     Parse,
+     PartialEq,
+     SpecifiedValueInfo,
+-    ToCss,
+     ToComputedValue,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum BreakBetween {
+@@ -2054,6 +2053,8 @@ pub enum BreakBetween {
+     Region,
+ }
+
++keyword_enum!(BreakBetween);
++
+ impl BreakBetween {
+     /// Parse a legacy break-between value for `page-break-{before,after}`.
+     ///
+@@ -2125,11 +2126,9 @@ impl BreakBetween {
+     Parse,
+     PartialEq,
+     SpecifiedValueInfo,
+-    ToCss,
+     ToComputedValue,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum BreakWithin {
+@@ -2140,6 +2139,8 @@ pub enum BreakWithin {
+     AvoidRegion,
+ }
+
++keyword_enum!(BreakWithin);
++
+ impl BreakWithin {
+     /// Parse a legacy break-between value for `page-break-inside`.
+     ///
+@@ -2182,11 +2183,9 @@ impl BreakWithin {
+     MallocSizeOf,
+     PartialEq,
+     SpecifiedValueInfo,
+-    ToCss,
+     ToComputedValue,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum Overflow {
+@@ -2197,6 +2196,8 @@ pub enum Overflow {
+     Clip,
+ }
+
++keyword_enum!(Overflow);
++
+ // This can be derived once we remove or keep `-moz-hidden-unscrollable`
+ // indefinitely.
+ impl Parse for Overflow {
+@@ -2315,10 +2316,8 @@ pub use crate::values::generics::box_::PositionProperty;
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum TopLayer {
+@@ -2326,6 +2325,8 @@ pub enum TopLayer {
+     Auto,
+ }
+
++keyword_enum!(TopLayer);
++
+ /// https://drafts.csswg.org/cssom-view/#propdef-scroll-behavior
+ #[allow(missing_docs)]
+ #[derive(
+@@ -2342,10 +2343,8 @@ pub enum TopLayer {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum ScrollBehavior {
+@@ -2353,6 +2352,8 @@ pub enum ScrollBehavior {
+     Smooth,
+ }
+
++keyword_enum!(ScrollBehavior);
++
+ /// https://drafts.fxtf.org/compositing/#isolation
+ #[allow(missing_docs)]
+ #[derive(
+@@ -2369,10 +2370,8 @@ pub enum ScrollBehavior {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum Isolation {
+@@ -2380,6 +2379,8 @@ pub enum Isolation {
+     Isolate,
+ }
+
++keyword_enum!(Isolation);
++
+ /// https://drafts.csswg.org/css-transforms/#backface-visibility-property
+ #[allow(missing_docs)]
+ #[derive(
+@@ -2396,10 +2397,8 @@ pub enum Isolation {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum BackfaceVisibility {
+@@ -2407,6 +2406,8 @@ pub enum BackfaceVisibility {
+     Hidden,
+ }
+
++keyword_enum!(BackfaceVisibility);
++
+ /// Nonstandard (https://developer.mozilla.org/en-US/docs/Web/CSS/-moz-orient)
+ #[allow(missing_docs)]
+ #[derive(
+@@ -2423,10 +2424,8 @@ pub enum BackfaceVisibility {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum Orient {
+@@ -2436,6 +2435,8 @@ pub enum Orient {
+     Vertical,
+ }
+
++keyword_enum!(Orient);
++
+ /// https://drafts.csswg.org/css-box/#propdef-visibility
+ #[allow(missing_docs)]
+ #[derive(
+@@ -2453,10 +2454,8 @@ pub enum Orient {
+     SpecifiedValueInfo,
+     ToAnimatedValue,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum Visibility {
+@@ -2465,6 +2464,8 @@ pub enum Visibility {
+     Collapse,
+ }
+
++keyword_enum!(Visibility);
++
+ /// Whether flexbox visibility: collapse items use legacy -moz-box behavior or not.
+ #[allow(missing_docs)]
+ #[derive(
+@@ -2481,10 +2482,8 @@ pub enum Visibility {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum BoxCollapse {
+@@ -2492,6 +2491,8 @@ pub enum BoxCollapse {
+     Legacy,
+ }
+
++keyword_enum!(BoxCollapse);
++
+ /// https://drafts.csswg.org/css-writing-modes/#propdef-text-orientation
+ #[allow(missing_docs)]
+ #[derive(
+@@ -2508,10 +2509,8 @@ pub enum BoxCollapse {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum TextOrientation {
+@@ -2521,6 +2520,8 @@ pub enum TextOrientation {
+     Sideways,
+ }
+
++keyword_enum!(TextOrientation);
++
+ /// https://drafts.csswg.org/css-images/#propdef-image-orientation
+ #[allow(missing_docs)]
+ #[derive(
+@@ -2537,10 +2538,8 @@ pub enum TextOrientation {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum ImageOrientation {
+@@ -2548,6 +2547,8 @@ pub enum ImageOrientation {
+     None,
+ }
+
++keyword_enum!(ImageOrientation);
++
+ /// Nonstandard (https://developer.mozilla.org/en-US/docs/Web/CSS/box-align)
+ #[allow(missing_docs)]
+ #[derive(
+@@ -2564,10 +2565,8 @@ pub enum ImageOrientation {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum BoxAlign {
+@@ -2578,6 +2577,8 @@ pub enum BoxAlign {
+     End,
+ }
+
++keyword_enum!(BoxAlign);
++
+ /// Nonstandard (https://developer.mozilla.org/en-US/docs/Web/CSS/box-direction)
+ #[allow(missing_docs)]
+ #[derive(
+@@ -2594,10 +2595,8 @@ pub enum BoxAlign {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum BoxDirection {
+@@ -2605,6 +2604,8 @@ pub enum BoxDirection {
+     Reverse,
+ }
+
++keyword_enum!(BoxDirection);
++
+ /// Nonstandard (https://developer.mozilla.org/en-US/docs/Web/CSS/box-orient)
+ #[allow(missing_docs)]
+ #[derive(
+@@ -2621,10 +2622,8 @@ pub enum BoxDirection {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum BoxOrient {
+@@ -2634,6 +2633,8 @@ pub enum BoxOrient {
+     Vertical,
+ }
+
++keyword_enum!(BoxOrient);
++
+ /// Nonstandard (https://developer.mozilla.org/en-US/docs/Web/CSS/box-pack)
+ #[allow(missing_docs)]
+ #[derive(
+@@ -2650,10 +2651,8 @@ pub enum BoxOrient {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum BoxPack {
+@@ -2663,6 +2662,8 @@ pub enum BoxPack {
+     Justify,
+ }
+
++keyword_enum!(BoxPack);
++
+ /// https://drafts.csswg.org/css-writing-modes/#propdef-direction
+ #[allow(missing_docs)]
+ #[derive(
+@@ -2679,13 +2680,13 @@ pub enum BoxPack {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum DirectionProperty {
+     Ltr,
+     Rtl,
+ }
++
++keyword_enum!(DirectionProperty);
 diff --git a/values/specified/calc.rs b/values/specified/calc.rs
 index cf82d55..f7ff581 100644
 --- a/values/specified/calc.rs
@@ -5762,7 +7021,7 @@ index cf82d55..f7ff581 100644
      /// `<length>`, `<angle>`, `<time>`, `<percentage>`, `<resolution>`, etc.
      ///
 diff --git a/values/specified/color.rs b/values/specified/color.rs
-index 484ce4f..7a5d002 100644
+index 484ce4f..4897139 100644
 --- a/values/specified/color.rs
 +++ b/values/specified/color.rs
 @@ -644,10 +644,20 @@ impl Color {
@@ -5774,7 +7033,7 @@ index 484ce4f..7a5d002 100644
      where
          W: Write,
      {
-+        let mut erased: &mut dyn Write = dest;
++        let mut erased = crate::values::DynWriter::new(dest);
 +        let mut writer = CssWriter::new(&mut erased);
 +        self.to_css_dyn(&mut writer)
 +    }
@@ -5782,62 +7041,414 @@ index 484ce4f..7a5d002 100644
 +
 +impl Color {
 +    #[inline(never)]
-+    fn to_css_dyn(&self, dest: &mut CssWriter<&mut dyn Write>) -> fmt::Result {
++    fn to_css_dyn(&self, dest: &mut CssWriter<crate::values::DynWriter<'_>>) -> fmt::Result {
          match *self {
              Color::CurrentColor => dest.write_str("currentcolor"),
              Color::Absolute(ref absolute) => absolute.to_css(dest),
-diff --git a/values/specified/effects.rs b/values/specified/effects.rs
-index 55a79f2..505b0b3 100644
---- a/values/specified/effects.rs
-+++ b/values/specified/effects.rs
-@@ -503,7 +503,6 @@ impl ToComputedValue for SimpleShadow {
+@@ -1159,11 +1169,9 @@ impl ToCss for ColorScheme {
+     Parse,
+     PartialEq,
+     SpecifiedValueInfo,
+-    ToCss,
+     ToComputedValue,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum PrintColorAdjust {
+@@ -1173,6 +1181,8 @@ pub enum PrintColorAdjust {
+     Exact,
+ }
+
++keyword_enum!(PrintColorAdjust);
++
+ /// https://drafts.csswg.org/css-color-adjust-1/#forced-color-adjust-prop
+ #[derive(
+     Clone,
+@@ -1182,11 +1192,9 @@ pub enum PrintColorAdjust {
+     Parse,
+     PartialEq,
+     SpecifiedValueInfo,
+-    ToCss,
+     ToComputedValue,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum ForcedColorAdjust {
+@@ -1196,6 +1204,8 @@ pub enum ForcedColorAdjust {
+     None,
+ }
+
++keyword_enum!(ForcedColorAdjust);
++
+ /// Possible values for the forced-colors media query.
+ /// <https://drafts.csswg.org/mediaqueries-5/#forced-colors>
+ #[derive(Clone, Copy, Debug, FromPrimitive, Parse, PartialEq, ToCss)]
+diff --git a/values/specified/column.rs b/values/specified/column.rs
+index d56de67..ee81376 100644
+--- a/values/specified/column.rs
++++ b/values/specified/column.rs
+@@ -27,10 +27,8 @@ pub type ColumnCount = GenericColumnCount<PositiveInteger>;
      Serialize,
      SpecifiedValueInfo,
      ToComputedValue,
 -    ToCss,
      ToResolvedValue,
      ToShmem,
-     ToTyped,
-@@ -528,3 +527,37 @@ pub enum Blend {
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum ColumnFill {
+@@ -39,6 +37,8 @@ pub enum ColumnFill {
+     BalanceAll,
+ }
+
++keyword_enum!(ColumnFill);
++
+ /// https://drafts.csswg.org/css-multicol/#propdef-column-wrap
+ #[allow(missing_docs)]
+ #[derive(
+@@ -55,10 +55,8 @@ pub enum ColumnFill {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum ColumnWrap {
+@@ -67,6 +65,8 @@ pub enum ColumnWrap {
+     Wrap,
+ }
+
++keyword_enum!(ColumnWrap);
++
+ /// https://drafts.csswg.org/css-multicol/#propdef-column-span
+ #[allow(missing_docs)]
+ #[derive(
+@@ -83,13 +83,13 @@ pub enum ColumnWrap {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum ColumnSpan {
+     None,
+     All,
+ }
++
++keyword_enum!(ColumnSpan);
+diff --git a/values/specified/effects.rs b/values/specified/effects.rs
+index 55a79f2..1093daa 100644
+--- a/values/specified/effects.rs
++++ b/values/specified/effects.rs
+@@ -80,8 +80,7 @@ impl ToComputedValue for BoxShadowOffset {
+ ///
+ /// <https://drafts.csswg.org/css-borders-4/#propdef-box-shadow-position>
+ #[derive(
+-    Clone, Copy, Debug, MallocSizeOf, Parse, PartialEq, SpecifiedValueInfo, ToCss, ToShmem, ToTyped,
+-)]
++    Clone, Copy, Debug, MallocSizeOf, Parse, PartialEq, SpecifiedValueInfo, ToShmem)]
+ pub enum BoxShadowPosition {
+     /// The shadow is drawn outside the border box.
+     Outset,
+@@ -89,6 +88,8 @@ pub enum BoxShadowPosition {
+     Inset,
+ }
+
++keyword_enum!(BoxShadowPosition);
++
+ impl ToComputedValue for BoxShadowPosition {
+     type ComputedValue = crate::values::computed::effects::BoxShadowPosition;
+
+@@ -503,10 +504,8 @@ impl ToComputedValue for SimpleShadow {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum Blend {
+@@ -528,3 +527,5 @@ pub enum Blend {
      Luminosity,
      PlusLighter,
  }
 +
-+impl style_traits::ToCss for Blend {
-+    fn to_css_string(&self) -> String {
-+        crate::values::to_css_string(self)
-+    }
++keyword_enum!(Blend);
+diff --git a/values/specified/font.rs b/values/specified/font.rs
+index e583369..18a1f51 100644
+--- a/values/specified/font.rs
++++ b/values/specified/font.rs
+@@ -471,8 +471,7 @@ pub enum FontWidth {
+
+ /// A keyword value for `font-width`.
+ #[derive(
+-    Clone, Copy, Debug, MallocSizeOf, Parse, PartialEq, SpecifiedValueInfo, ToCss, ToShmem, ToTyped,
+-)]
++    Clone, Copy, Debug, MallocSizeOf, Parse, PartialEq, SpecifiedValueInfo, ToShmem)]
+ #[allow(missing_docs)]
+ pub enum FontWidthKeyword {
+     Normal,
+@@ -486,6 +485,8 @@ pub enum FontWidthKeyword {
+     UltraExpanded,
+ }
+
++keyword_enum!(FontWidthKeyword);
 +
-+    fn to_css<W>(&self, dest: &mut style_traits::CssWriter<W>) -> std::fmt::Result
-+    where
-+        W: std::fmt::Write,
-+    {
-+        const KEYWORDS: [&str; 17] = [
-+            "normal",
-+            "multiply",
-+            "screen",
-+            "overlay",
-+            "darken",
-+            "lighten",
-+            "color-dodge",
-+            "color-burn",
-+            "hard-light",
-+            "soft-light",
-+            "difference",
-+            "exclusion",
-+            "hue",
-+            "saturation",
-+            "color",
-+            "luminosity",
-+            "plus-lighter",
-+        ];
-+        let mut erased: &mut dyn std::fmt::Write = dest;
-+        let mut writer = style_traits::CssWriter::new(&mut erased);
-+        std::fmt::Write::write_str(&mut writer, KEYWORDS[*self as usize])
-+    }
-+}
+ impl FontWidthKeyword {
+     /// Turns the keyword into a computed value.
+     pub fn compute(&self) -> computed::FontWidth {
+@@ -1652,10 +1653,8 @@ impl Parse for FontLanguageOverride {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ pub enum FontSynthesis {
+     /// This attribute may be synthesized if not supported by a face.
+@@ -1664,6 +1663,8 @@ pub enum FontSynthesis {
+     None,
+ }
+
++keyword_enum!(FontSynthesis);
++
+ /// A value for the font-synthesis-style property.
+ #[repr(u8)]
+ #[derive(
+@@ -1679,10 +1680,8 @@ pub enum FontSynthesis {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ pub enum FontSynthesisStyle {
+     /// This attribute may be synthesized if not supported by a face.
+@@ -1693,6 +1692,8 @@ pub enum FontSynthesisStyle {
+     ObliqueOnly,
+ }
+
++keyword_enum!(FontSynthesisStyle);
++
+ #[derive(
+     Clone,
+     Debug,
+@@ -1853,10 +1854,8 @@ impl MetricsOverride {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ /// How to do font-size scaling.
+@@ -1869,6 +1868,8 @@ pub enum XTextScale {
+     None,
+ }
+
++keyword_enum!(XTextScale);
++
+ impl XTextScale {
+     /// Returns whether text zoom is enabled.
+     #[inline]
+@@ -2184,10 +2185,8 @@ bitflags! {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum MathShift {
+@@ -2195,6 +2194,8 @@ pub enum MathShift {
+     Compact,
+ }
+
++keyword_enum!(MathShift);
++
+ /// https://mathml-refresh.github.io/mathml-core/#the-math-style-property
+ #[allow(missing_docs)]
+ #[derive(
+@@ -2211,10 +2212,8 @@ pub enum MathShift {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum MathStyle {
+@@ -2222,6 +2221,8 @@ pub enum MathStyle {
+     Compact,
+ }
+
++keyword_enum!(MathStyle);
++
+ /// Internal (not web-exposed). Presentation attribute for legacy mathml mathvariant.
+ #[allow(missing_docs)]
+ #[derive(
+@@ -2238,10 +2239,8 @@ pub enum MathStyle {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum MathVariant {
+@@ -2266,6 +2265,8 @@ pub enum MathVariant {
+     Stretched,
+ }
+
++keyword_enum!(MathVariant);
++
+ /// https://drafts.csswg.org/css-fonts/#propdef-font-variant-emoji
+ #[allow(missing_docs)]
+ #[derive(
+@@ -2282,10 +2283,8 @@ pub enum MathVariant {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum FontVariantEmoji {
+@@ -2295,6 +2294,8 @@ pub enum FontVariantEmoji {
+     Unicode,
+ }
+
++keyword_enum!(FontVariantEmoji);
++
+ /// https://www.w3.org/TR/css-fonts-4/#font-optical-sizing-def
+ #[allow(missing_docs)]
+ #[derive(
+@@ -2311,10 +2312,8 @@ pub enum FontVariantEmoji {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum FontOpticalSizing {
+@@ -2322,6 +2321,8 @@ pub enum FontOpticalSizing {
+     None,
+ }
+
++keyword_enum!(FontOpticalSizing);
++
+ /// https://drafts.csswg.org/css-fonts/#propdef-font-kerning
+ #[allow(missing_docs)]
+ #[derive(
+@@ -2338,10 +2339,8 @@ pub enum FontOpticalSizing {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum FontKerning {
+@@ -2350,6 +2349,8 @@ pub enum FontKerning {
+     Normal,
+ }
+
++keyword_enum!(FontKerning);
++
+ /// Nonstandard (https://developer.mozilla.org/en-US/docs/Web/CSS/font-smooth)
+ #[allow(missing_docs)]
+ #[derive(
+@@ -2366,10 +2367,8 @@ pub enum FontKerning {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum FontSmoothing {
+@@ -2379,6 +2378,8 @@ pub enum FontSmoothing {
+     SubpixelAntialiased,
+ }
+
++keyword_enum!(FontSmoothing);
++
+ /// https://drafts.csswg.org/css-fonts/#propdef-font-variant-position
+ #[allow(missing_docs)]
+ #[derive(
+@@ -2395,10 +2396,8 @@ pub enum FontSmoothing {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum FontVariantPosition {
+@@ -2407,6 +2406,8 @@ pub enum FontVariantPosition {
+     Super,
+ }
+
++keyword_enum!(FontVariantPosition);
++
+ fn font_variant_caps_all_values_enabled(_: &ParserContext) -> bool {
+     crate::pref!(
+         "layout.css.font-variant-caps.all-values.enabled",
+@@ -2430,10 +2431,8 @@ fn font_variant_caps_all_values_enabled(_: &ParserContext) -> bool {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum FontVariantCaps {
+@@ -2450,3 +2449,5 @@ pub enum FontVariantCaps {
+     #[parse(condition = "font_variant_caps_all_values_enabled")]
+     TitlingCaps,
+ }
++
++keyword_enum!(FontVariantCaps);
 diff --git a/values/specified/image.rs b/values/specified/image.rs
-index c3f6d63..74780e1 100644
+index c3f6d63..0dfd5f8 100644
 --- a/values/specified/image.rs
 +++ b/values/specified/image.rs
 @@ -40,6 +40,23 @@ use thin_vec::ThinVec;
@@ -5856,7 +7467,7 @@ index c3f6d63..74780e1 100644
 +
 +impl generic::ImageToCssDyn for Image {
 +    #[inline(never)]
-+    fn image_to_css_dyn(&self, dest: &mut CssWriter<&mut dyn Write>) -> fmt::Result {
++    fn image_to_css_dyn(&self, dest: &mut CssWriter<crate::values::DynWriter<'_>>) -> fmt::Result {
 +        generic::image_to_css_dyn(self, dest)
 +    }
 +}
@@ -5864,8 +7475,93 @@ index c3f6d63..74780e1 100644
  impl ToTyped for Image {
      fn to_typed(&self, dest: &mut ThinVec<TypedValue>) -> Result<(), ()> {
          match *self {
+@@ -1319,11 +1336,9 @@ impl PaintWorklet {
+     Parse,
+     PartialEq,
+     SpecifiedValueInfo,
+-    ToCss,
+     ToComputedValue,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum ImageRendering {
+@@ -1351,6 +1366,8 @@ pub enum ImageRendering {
+     Optimizequality,
+ }
+
++keyword_enum!(ImageRendering);
++
+ /// Internal -moz-image-decoding property. This allows images to be forcefully sync-decoded.
+ ///
+ /// We use different defaults for sync vs. async decoding, which sometimes cause site issues.
+@@ -1365,10 +1382,8 @@ pub enum ImageRendering {
+     PartialEq,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum ImageDecoding {
+@@ -1377,3 +1392,5 @@ pub enum ImageDecoding {
+     /// Force sync-decoding.
+     Sync,
+ }
++
++keyword_enum!(ImageDecoding);
+diff --git a/values/specified/list.rs b/values/specified/list.rs
+index 50305be..555b283 100644
+--- a/values/specified/list.rs
++++ b/values/specified/list.rs
+@@ -205,13 +205,13 @@ impl Parse for Quotes {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum ListStylePosition {
+     Outside,
+     Inside,
+ }
++
++keyword_enum!(ListStylePosition);
+diff --git a/values/specified/motion.rs b/values/specified/motion.rs
+index db8a19f..e37ad1f 100644
+--- a/values/specified/motion.rs
++++ b/values/specified/motion.rs
+@@ -201,12 +201,10 @@ impl Parse for OffsetPath {
+
+ /// The direction of offset-rotate.
+ #[derive(
+-    Clone, Copy, Debug, MallocSizeOf, Parse, PartialEq, SpecifiedValueInfo, ToCss, ToShmem, ToTyped,
+-)]
++    Clone, Copy, Debug, MallocSizeOf, Parse, PartialEq, SpecifiedValueInfo, ToShmem)]
+ #[repr(u8)]
+ pub enum OffsetRotateDirection {
+     /// Unspecified direction keyword.
+-    #[css(skip)]
+     None,
+     /// 0deg offset (face forward).
+     Auto,
+@@ -214,6 +212,8 @@ pub enum OffsetRotateDirection {
+     Reverse,
+ }
+
++keyword_enum!(OffsetRotateDirection, [None]);
++
+ impl OffsetRotateDirection {
+     /// Returns true if it is none (i.e. the keyword is not specified).
+     #[inline]
 diff --git a/values/specified/position.rs b/values/specified/position.rs
-index ff27adb..fd61c94 100644
+index ff27adb..d04928e 100644
 --- a/values/specified/position.rs
 +++ b/values/specified/position.rs
 @@ -215,10 +215,20 @@ impl Position {
@@ -5877,7 +7573,7 @@ index ff27adb..fd61c94 100644
      where
          W: Write,
      {
-+        let mut erased: &mut dyn Write = dest;
++        let mut erased = crate::values::DynWriter::new(dest);
 +        let mut writer = CssWriter::new(&mut erased);
 +        self.to_css_dyn(&mut writer)
 +    }
@@ -5885,7 +7581,1142 @@ index ff27adb..fd61c94 100644
 +
 +impl Position {
 +    #[inline(never)]
-+    fn to_css_dyn(&self, dest: &mut CssWriter<&mut dyn Write>) -> fmt::Result {
++    fn to_css_dyn(&self, dest: &mut CssWriter<crate::values::DynWriter<'_>>) -> fmt::Result {
          match (&self.horizontal, &self.vertical) {
              (x_pos @ &PositionComponent::Side(_, Some(_)), PositionComponent::Length(y_lp)) => {
                  x_pos.to_css(dest)?;
+@@ -778,10 +788,8 @@ impl PositionTryFallbacks {
+     PartialEq,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum PositionTryOrder {
+@@ -798,6 +806,8 @@ pub enum PositionTryOrder {
+     MostInlineSize,
+ }
+
++keyword_enum!(PositionTryOrder);
++
+ impl PositionTryOrder {
+     #[inline]
+     /// Return the `normal` value.
+@@ -2126,10 +2136,8 @@ impl Parse for AnchorFunction {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum FlexDirection {
+@@ -2139,6 +2147,8 @@ pub enum FlexDirection {
+     ColumnReverse,
+ }
+
++keyword_enum!(FlexDirection);
++
+ /// https://drafts.csswg.org/css-ui/#propdef-box-sizing
+ #[allow(missing_docs)]
+ #[derive(
+@@ -2155,10 +2165,8 @@ pub enum FlexDirection {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum BoxSizing {
+@@ -2166,6 +2174,8 @@ pub enum BoxSizing {
+     BorderBox,
+ }
+
++keyword_enum!(BoxSizing);
++
+ /// https://drafts.csswg.org/css-images/#propdef-object-fit
+ #[allow(missing_docs)]
+ #[derive(
+@@ -2183,7 +2193,6 @@ pub enum BoxSizing {
+     ToComputedValue,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum ObjectFit {
+@@ -2197,6 +2206,8 @@ pub enum ObjectFit {
+     CoverScaleDown,
+ }
+
++impl_to_typed_keyword!(ObjectFit);
++
+ impl Parse for ObjectFit {
+     fn parse(_: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
+         // fill | none | [ contain | cover ] || scale-down
+diff --git a/values/specified/rhythm.rs b/values/specified/rhythm.rs
+index bb25710..cfd0bab 100644
+--- a/values/specified/rhythm.rs
++++ b/values/specified/rhythm.rs
+@@ -71,10 +71,8 @@ impl ToComputedValue for BlockStepSize {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum BlockStepAlign {
+@@ -84,6 +82,8 @@ pub enum BlockStepAlign {
+     End,
+ }
+
++keyword_enum!(BlockStepAlign);
++
+ /// The specified and computed value of `block-step-insert`.
+ ///
+ /// <https://drafts.csswg.org/css-rhythm-1/#block-step-insert>
+@@ -102,10 +102,8 @@ pub enum BlockStepAlign {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum BlockStepInsert {
+@@ -114,6 +112,8 @@ pub enum BlockStepInsert {
+     ContentBox,
+ }
+
++keyword_enum!(BlockStepInsert);
++
+ /// The specified and computed value of `block-step-round`.
+ ///
+ /// <https://drafts.csswg.org/css-rhythm-1/#block-step-round>
+@@ -132,10 +132,8 @@ pub enum BlockStepInsert {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum BlockStepRound {
+@@ -143,3 +141,5 @@ pub enum BlockStepRound {
+     Down,
+     Nearest,
+ }
++
++keyword_enum!(BlockStepRound);
+diff --git a/values/specified/svg.rs b/values/specified/svg.rs
+index 68f595c..e4c3ef2 100644
+--- a/values/specified/svg.rs
++++ b/values/specified/svg.rs
+@@ -442,10 +442,8 @@ impl VectorEffect {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum TextAnchor {
+@@ -454,6 +452,8 @@ pub enum TextAnchor {
+     End,
+ }
+
++keyword_enum!(TextAnchor);
++
+ /// https://svgwg.org/svg2-draft/painting.html#ShapeRenderingProperty
+ #[allow(missing_docs)]
+ #[derive(
+@@ -470,10 +470,8 @@ pub enum TextAnchor {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum ShapeRendering {
+@@ -483,6 +481,8 @@ pub enum ShapeRendering {
+     Geometricprecision,
+ }
+
++keyword_enum!(ShapeRendering);
++
+ /// https://svgwg.org/svg2-draft/painting.html#StrokeLinecapProperty
+ #[allow(missing_docs)]
+ #[derive(
+@@ -499,10 +499,8 @@ pub enum ShapeRendering {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum StrokeLinecap {
+@@ -511,6 +509,8 @@ pub enum StrokeLinecap {
+     Square,
+ }
+
++keyword_enum!(StrokeLinecap);
++
+ /// https://svgwg.org/svg2-draft/painting.html#StrokeLinejoinProperty
+ #[allow(missing_docs)]
+ #[derive(
+@@ -527,10 +527,8 @@ pub enum StrokeLinecap {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum StrokeLinejoin {
+@@ -539,6 +537,8 @@ pub enum StrokeLinejoin {
+     Bevel,
+ }
+
++keyword_enum!(StrokeLinejoin);
++
+ /// https://drafts.fxtf.org/css-masking-1/#propdef-mask-type
+ #[allow(missing_docs)]
+ #[derive(
+@@ -555,10 +555,8 @@ pub enum StrokeLinejoin {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum MaskType {
+@@ -566,6 +564,8 @@ pub enum MaskType {
+     Alpha,
+ }
+
++keyword_enum!(MaskType);
++
+ /// https://drafts.fxtf.org/css-masking-1/#propdef-mask-mode
+ #[allow(missing_docs)]
+ #[derive(
+@@ -582,10 +582,8 @@ pub enum MaskType {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum MaskMode {
+@@ -594,6 +592,8 @@ pub enum MaskMode {
+     Luminance,
+ }
+
++keyword_enum!(MaskMode);
++
+ /// https://drafts.fxtf.org/css-masking-1/#propdef-mask-composite
+ #[allow(missing_docs)]
+ #[derive(
+@@ -610,10 +610,8 @@ pub enum MaskMode {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum MaskComposite {
+@@ -623,6 +621,8 @@ pub enum MaskComposite {
+     Exclude,
+ }
+
++keyword_enum!(MaskComposite);
++
+ /// https://svgwg.org/svg2-draft/painting.html#ColorInterpolationProperty
+ #[allow(missing_docs)]
+ #[derive(
+@@ -639,10 +639,8 @@ pub enum MaskComposite {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum ColorInterpolation {
+@@ -650,3 +648,5 @@ pub enum ColorInterpolation {
+     Srgb,
+     Linearrgb,
+ }
++
++keyword_enum!(ColorInterpolation);
+diff --git a/values/specified/table.rs b/values/specified/table.rs
+index 31d9c7c..0f94a72 100644
+--- a/values/specified/table.rs
++++ b/values/specified/table.rs
+@@ -26,10 +26,8 @@ use crate::derives::*;
+     PartialOrd,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum CaptionSide {
+@@ -37,6 +35,8 @@ pub enum CaptionSide {
+     Bottom,
+ }
+
++keyword_enum!(CaptionSide);
++
+ /// https://drafts.csswg.org/css-tables/#propdef-border-collapse
+ #[allow(missing_docs)]
+ #[derive(
+@@ -53,10 +53,8 @@ pub enum CaptionSide {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum BorderCollapse {
+@@ -64,6 +62,8 @@ pub enum BorderCollapse {
+     Collapse,
+ }
+
++keyword_enum!(BorderCollapse);
++
+ /// https://drafts.csswg.org/css-tables/#propdef-empty-cells
+ #[allow(missing_docs)]
+ #[derive(
+@@ -80,10 +80,8 @@ pub enum BorderCollapse {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum EmptyCells {
+@@ -91,6 +89,8 @@ pub enum EmptyCells {
+     Hide,
+ }
+
++keyword_enum!(EmptyCells);
++
+ /// https://drafts.csswg.org/css-tables/#propdef-table-layout
+ #[allow(missing_docs)]
+ #[derive(
+@@ -107,13 +107,13 @@ pub enum EmptyCells {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum TableLayout {
+     Auto,
+     Fixed,
+ }
++
++keyword_enum!(TableLayout);
+diff --git a/values/specified/text.rs b/values/specified/text.rs
+index ff4ed48..ec149a3 100644
+--- a/values/specified/text.rs
++++ b/values/specified/text.rs
+@@ -456,10 +456,8 @@ impl TextTransform {
+     PartialEq,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[allow(missing_docs)]
+ #[repr(u8)]
+@@ -477,6 +475,8 @@ pub enum TextAlignLast {
+     MatchParent,
+ }
+
++keyword_enum!(TextAlignLast);
++
+ /// Specified and computed value of text-align-all.
+ ///
+ /// https://drafts.csswg.org/css-text-4/#text-align-all-property
+@@ -492,10 +492,8 @@ pub enum TextAlignLast {
+     PartialEq,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[allow(missing_docs)]
+ #[repr(u8)]
+@@ -509,6 +507,8 @@ pub enum TextAlignAll {
+     MatchParent,
+ }
+
++keyword_enum!(TextAlignAll);
++
+ /// Specified and computed value of text-group-align.
+ ///
+ /// https://drafts.csswg.org/css-text-4/#text-group-align-property
+@@ -524,10 +524,8 @@ pub enum TextAlignAll {
+     PartialEq,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[allow(missing_docs)]
+ #[repr(u8)]
+@@ -540,6 +538,8 @@ pub enum TextGroupAlign {
+     Center,
+ }
+
++keyword_enum!(TextGroupAlign);
++
+ /// Specified value of text-align keyword value.
+ #[derive(
+     Clone,
+@@ -556,7 +556,6 @@ pub enum TextGroupAlign {
+     ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[allow(missing_docs)]
+ #[repr(u8)]
+@@ -575,6 +574,8 @@ pub enum TextAlignKeyword {
+     MozRight,
+ }
+
++impl_to_typed_keyword!(TextAlignKeyword);
++
+ /// Specified value of text-align property.
+ #[derive(
+     Clone,
+@@ -915,10 +916,8 @@ fn word_break_break_word_enabled(_: &ParserContext) -> bool {
+     PartialEq,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[allow(missing_docs)]
+ pub enum WordBreak {
+@@ -942,6 +941,8 @@ pub enum WordBreak {
+     Manual,
+ }
+
++keyword_enum!(WordBreak);
++
+ /// Values for the `text-justify` CSS property.
+ #[repr(u8)]
+ #[derive(
+@@ -954,10 +955,8 @@ pub enum WordBreak {
+     PartialEq,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[allow(missing_docs)]
+ pub enum TextJustify {
+@@ -970,6 +969,8 @@ pub enum TextJustify {
+     InterCharacter,
+ }
+
++keyword_enum!(TextJustify);
++
+ /// Values for the `-moz-control-character-visibility` CSS property.
+ #[repr(u8)]
+ #[derive(
+@@ -982,10 +983,8 @@ pub enum TextJustify {
+     PartialEq,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[allow(missing_docs)]
+ pub enum MozControlCharacterVisibility {
+@@ -993,6 +992,8 @@ pub enum MozControlCharacterVisibility {
+     Visible,
+ }
+
++keyword_enum!(MozControlCharacterVisibility);
++
+ #[cfg(feature = "gecko")]
+ impl Default for MozControlCharacterVisibility {
+     fn default() -> Self {
+@@ -1016,10 +1017,8 @@ impl Default for MozControlCharacterVisibility {
+     PartialEq,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[allow(missing_docs)]
+ pub enum LineBreak {
+@@ -1030,6 +1029,8 @@ pub enum LineBreak {
+     Anywhere,
+ }
+
++keyword_enum!(LineBreak);
++
+ /// Values for the `overflow-wrap` property.
+ #[repr(u8)]
+ #[derive(
+@@ -1042,10 +1043,8 @@ pub enum LineBreak {
+     PartialEq,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[allow(missing_docs)]
+ pub enum OverflowWrap {
+@@ -1054,6 +1053,8 @@ pub enum OverflowWrap {
+     Anywhere,
+ }
+
++keyword_enum!(OverflowWrap);
++
+ /// A specified value for the `text-indent` property
+ /// which takes the grammar of [<length-percentage>] && hanging? && each-line?
+ ///
+@@ -1122,10 +1123,8 @@ impl Parse for TextIndent {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[allow(missing_docs)]
+ pub enum TextDecorationSkipInk {
+@@ -1134,6 +1133,8 @@ pub enum TextDecorationSkipInk {
+     All,
+ }
+
++keyword_enum!(TextDecorationSkipInk);
++
+ /// Implements type for `text-decoration-thickness` property
+ pub type TextDecorationLength = GenericTextDecorationLength<LengthPercentage>;
+
+@@ -1291,7 +1292,6 @@ impl ToCss for TextUnderlinePosition {
+     ToComputedValue,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[allow(missing_docs)]
+ pub enum RubyPosition {
+@@ -1301,6 +1301,8 @@ pub enum RubyPosition {
+     Under,
+ }
+
++impl_to_typed_keyword!(RubyPosition);
++
+ impl Parse for RubyPosition {
+     fn parse(_context: &ParserContext, input: &mut Parser) -> Result<RubyPosition, ParseError> {
+         // Parse alternate before
+@@ -1428,10 +1430,8 @@ impl TextAutospace {
+     PartialEq,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ /// Identifies specific font metrics for use in the <text-edge> typedef.
+@@ -1452,6 +1452,8 @@ pub enum TextEdgeKeyword {
+     Alphabetic,
+ }
+
++keyword_enum!(TextEdgeKeyword);
++
+ impl TextEdgeKeyword {
+     fn is_valid_for_over(&self) -> bool {
+         matches!(
+@@ -1621,10 +1623,8 @@ impl TextBoxTrim {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum Hyphens {
+@@ -1633,6 +1633,8 @@ pub enum Hyphens {
+     Auto,
+ }
+
++keyword_enum!(Hyphens);
++
+ /// https://drafts.csswg.org/css-size-adjust/#adjustment-control
+ #[allow(missing_docs)]
+ #[derive(
+@@ -1649,10 +1651,8 @@ pub enum Hyphens {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum TextSizeAdjust {
+@@ -1660,6 +1660,8 @@ pub enum TextSizeAdjust {
+     None,
+ }
+
++keyword_enum!(TextSizeAdjust);
++
+ /// https://drafts.csswg.org/css-ruby/#ruby-align-property
+ #[allow(missing_docs)]
+ #[derive(
+@@ -1676,10 +1678,8 @@ pub enum TextSizeAdjust {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum RubyAlign {
+@@ -1689,6 +1689,8 @@ pub enum RubyAlign {
+     SpaceBetween,
+ }
+
++keyword_enum!(RubyAlign);
++
+ /// https://drafts.csswg.org/css-ruby/#ruby-overhang-property
+ #[allow(missing_docs)]
+ #[derive(
+@@ -1705,10 +1707,8 @@ pub enum RubyAlign {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum RubyOverhang {
+@@ -1717,6 +1717,8 @@ pub enum RubyOverhang {
+     None,
+ }
+
++keyword_enum!(RubyOverhang);
++
+ /// https://drafts.csswg.org/css-writing-modes-3/#text-combine-upright
+ #[allow(missing_docs)]
+ #[derive(
+@@ -1733,10 +1735,8 @@ pub enum RubyOverhang {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum TextCombineUpright {
+@@ -1744,6 +1744,8 @@ pub enum TextCombineUpright {
+     All,
+ }
+
++keyword_enum!(TextCombineUpright);
++
+ /// https://svgwg.org/svg2-draft/painting.html#TextRenderingProperty
+ #[allow(missing_docs)]
+ #[derive(
+@@ -1760,10 +1762,8 @@ pub enum TextCombineUpright {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum TextRendering {
+@@ -1773,6 +1773,8 @@ pub enum TextRendering {
+     Geometricprecision,
+ }
+
++keyword_enum!(TextRendering);
++
+ /// https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/-webkit-text-security
+ #[allow(missing_docs)]
+ #[derive(
+@@ -1789,10 +1791,8 @@ pub enum TextRendering {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum TextSecurity {
+@@ -1802,6 +1802,8 @@ pub enum TextSecurity {
+     Square,
+ }
+
++keyword_enum!(TextSecurity);
++
+ /// https://drafts.csswg.org/css-text-4/#propdef-text-wrap-mode
+ #[allow(missing_docs)]
+ #[derive(
+@@ -1818,10 +1820,8 @@ pub enum TextSecurity {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum TextWrapMode {
+@@ -1829,6 +1829,8 @@ pub enum TextWrapMode {
+     Nowrap,
+ }
+
++keyword_enum!(TextWrapMode);
++
+ fn text_wrap_style_balance_enabled(_: &ParserContext) -> bool {
+     crate::pref!("layout.css.text-wrap-style.balance.enabled", gecko = true)
+ }
+@@ -1856,10 +1858,8 @@ fn text_wrap_style_pretty_enabled(_: &ParserContext) -> bool {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum TextWrapStyle {
+@@ -1871,6 +1871,8 @@ pub enum TextWrapStyle {
+     Pretty,
+ }
+
++keyword_enum!(TextWrapStyle);
++
+ /// https://drafts.csswg.org/css-text-4/#propdef-text-spacing-trim
+ #[allow(missing_docs)]
+ #[derive(
+@@ -1887,10 +1889,8 @@ pub enum TextWrapStyle {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum TextSpacingTrim {
+@@ -1900,6 +1900,8 @@ pub enum TextSpacingTrim {
+     TrimStart,
+ }
+
++keyword_enum!(TextSpacingTrim);
++
+ /// https://drafts.csswg.org/css-writing-modes/#propdef-unicode-bidi
+ #[allow(missing_docs)]
+ #[derive(
+@@ -1916,10 +1918,8 @@ pub enum TextSpacingTrim {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum UnicodeBidi {
+@@ -1931,6 +1931,8 @@ pub enum UnicodeBidi {
+     Plaintext,
+ }
+
++keyword_enum!(UnicodeBidi);
++
+ /// https://drafts.csswg.org/css-text-decor/#propdef-text-decoration-style
+ #[allow(missing_docs)]
+ #[derive(
+@@ -1950,7 +1952,6 @@ pub enum UnicodeBidi {
+     ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum TextDecorationStyle {
+@@ -1965,6 +1966,8 @@ pub enum TextDecorationStyle {
+     Wavy = 5,
+ }
+
++impl_to_typed_keyword!(TextDecorationStyle);
++
+ /// Max valid value for TextDecorationStyle, see above.
+ pub const MAX_LINE_STYLE: i32 = 5;
+
+@@ -1991,10 +1994,8 @@ fn white_space_collapse_preserve_spaces_enabled(_: &ParserContext) -> bool {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum WhiteSpaceCollapse {
+@@ -2007,3 +2008,5 @@ pub enum WhiteSpaceCollapse {
+     #[cfg_attr(feature = "gecko", parse(aliases = "-moz-pre-space"))]
+     PreserveSpaces,
+ }
++
++keyword_enum!(WhiteSpaceCollapse);
+diff --git a/values/specified/transform.rs b/values/specified/transform.rs
+index 8422bc2..dd9c59c 100644
+--- a/values/specified/transform.rs
++++ b/values/specified/transform.rs
+@@ -63,10 +63,8 @@ fn all_transform_boxes_are_enabled(_context: &ParserContext) -> bool {
+     SpecifiedValueInfo,
+     ToAnimatedValue,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum TransformBox {
+@@ -79,6 +77,8 @@ pub enum TransformBox {
+     ViewBox,
+ }
+
++keyword_enum!(TransformBox);
++
+ impl TransformOrigin {
+     /// Returns the initial specified value for `transform-origin`.
+     #[inline]
+diff --git a/values/specified/ui.rs b/values/specified/ui.rs
+index 6c40337..aad4c7b 100644
+--- a/values/specified/ui.rs
++++ b/values/specified/ui.rs
+@@ -145,10 +145,8 @@ impl Parse for ScrollbarColor {
+     PartialEq,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum UserSelect {
+@@ -162,6 +160,8 @@ pub enum UserSelect {
+     All,
+ }
+
++keyword_enum!(UserSelect);
++
+ /// The keywords allowed in the Cursor property.
+ ///
+ /// https://drafts.csswg.org/css-ui-4/#propdef-cursor
+@@ -177,10 +177,8 @@ pub enum UserSelect {
+     PartialEq,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum CursorKind {
+@@ -226,6 +224,8 @@ pub enum CursorKind {
+     Auto,
+ }
+
++keyword_enum!(CursorKind);
++
+ /// The keywords allowed in the -moz-theme property.
+ #[derive(
+     Clone,
+@@ -238,10 +238,8 @@ pub enum CursorKind {
+     PartialEq,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum MozTheme {
+@@ -251,6 +249,8 @@ pub enum MozTheme {
+     NonNative,
+ }
+
++keyword_enum!(MozTheme);
++
+ fn svg_pointer_events_enabled(_: &ParserContext) -> bool {
+     crate::pref!("layout.css.svg-properties.enabled", gecko = true)
+ }
+@@ -269,10 +269,8 @@ fn svg_pointer_events_enabled(_: &ParserContext) -> bool {
+     PartialEq,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum PointerEvents {
+@@ -296,6 +294,8 @@ pub enum PointerEvents {
+     All,
+ }
+
++keyword_enum!(PointerEvents);
++
+ /// Internal property to represent the inert attribute state:
+ /// https://html.spec.whatwg.org/multipage/#inert-subtrees
+ #[allow(missing_docs)]
+@@ -310,10 +310,8 @@ pub enum PointerEvents {
+     PartialEq,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum Inert {
+@@ -321,6 +319,8 @@ pub enum Inert {
+     Inert,
+ }
+
++keyword_enum!(Inert);
++
+ /// The interactivity property
+ /// https://drafts.csswg.org/css-ui-4/#propdef-interactivity
+ #[allow(missing_docs)]
+@@ -335,10 +335,8 @@ pub enum Inert {
+     PartialEq,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum Interactivity {
+@@ -346,6 +344,8 @@ pub enum Interactivity {
+     Inert,
+ }
+
++keyword_enum!(Interactivity);
++
+ /// Internal -moz-user-focus property.
+ /// https://developer.mozilla.org/en-US/docs/Web/CSS/-moz-user-focus
+ #[allow(missing_docs)]
+@@ -360,10 +360,8 @@ pub enum Interactivity {
+     PartialEq,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum UserFocus {
+@@ -372,6 +370,8 @@ pub enum UserFocus {
+     Ignore,
+ }
+
++keyword_enum!(UserFocus);
++
+ /// https://drafts.csswg.org/css-ui/#input-method-editor
+ #[allow(missing_docs)]
+ #[derive(
+@@ -388,10 +388,8 @@ pub enum UserFocus {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum ImeMode {
+@@ -402,6 +400,8 @@ pub enum ImeMode {
+     Inactive,
+ }
+
++keyword_enum!(ImeMode);
++
+ /// https://drafts.csswg.org/css-scrollbars-1/#scrollbar-width
+ #[allow(missing_docs)]
+ #[derive(
+@@ -418,10 +418,8 @@ pub enum ImeMode {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum ScrollbarWidth {
+@@ -430,6 +428,8 @@ pub enum ScrollbarWidth {
+     None,
+ }
+
++keyword_enum!(ScrollbarWidth);
++
+ /// Privileged property to control titlebar dragging area.
+ #[allow(missing_docs)]
+ #[derive(
+@@ -446,10 +446,8 @@ pub enum ScrollbarWidth {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum WindowDragging {
+@@ -458,6 +456,8 @@ pub enum WindowDragging {
+     NoDrag,
+ }
+
++keyword_enum!(WindowDragging);
++
+ /// None (Nonstandard internal property)
+ #[allow(missing_docs)]
+ #[derive(
+@@ -474,10 +474,8 @@ pub enum WindowDragging {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum WindowShadow {
+@@ -485,6 +483,8 @@ pub enum WindowShadow {
+     None,
+ }
+
++keyword_enum!(WindowShadow);
++
+ /// https://drafts.csswg.org/css-ui/#field-sizing
+ #[allow(missing_docs)]
+ #[derive(
+@@ -501,13 +501,13 @@ pub enum WindowShadow {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+-    ToTyped,
+ )]
+ #[repr(u8)]
+ pub enum FieldSizing {
+     Fixed,
+     Content,
+ }
++
++keyword_enum!(FieldSizing);
