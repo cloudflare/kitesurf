@@ -78,7 +78,8 @@ fn make_typed_array_with(
     }
     let outcome = (|| -> R<Value> {
         if let Some(id) = source.as_object() {
-            if vm.heap.kind_of(id) == ObjectKind::ArrayBuffer {
+            let source_kind = vm.heap.kind_of(id);
+            if source_kind == ObjectKind::ArrayBuffer {
                 let proto = proto_source.resolve(vm, host)?;
                 vm.root_temp(Value::from_object(proto));
                 let offset = if arg(args, 1).is_undefined() {
@@ -140,7 +141,7 @@ fn make_typed_array_with(
                     Ok(Value::from_object(view))
                 });
             }
-            if resolve_ta(vm, source).is_ok() {
+            if source_kind == ObjectKind::TypedArray && resolve_ta(vm, source).is_ok() {
                 let proto = proto_source.resolve(vm, host)?;
                 vm.root_temp(Value::from_object(proto));
                 sync_view_buffer(vm, host, id);
@@ -263,5 +264,25 @@ mod tests {
             var list=(function*(){for(let i=1;i<4;i++)yield {valueOf(){return i;}};})(); \
             Reflect.construct(Float32Array,[list],nt).join()";
         assert_eq!(run(source), "1,2,3");
+    }
+
+    #[test]
+    fn typed_array_ctor_distinguishes_typed_array_data_view_and_array_sources() {
+        let rows: &[(&str, &str)] = &[
+            ("new Float32Array([1, 2, 3]).join()", "1,2,3"),
+            ("new Float32Array(new Int16Array([4, -5])).join()", "4,-5"),
+            (
+                "var dv = new DataView(new ArrayBuffer(8)); new Float32Array(dv).length",
+                "0",
+            ),
+            (
+                "var dv = new DataView(new ArrayBuffer(8)); dv.length = 2; dv[0] = 7; dv[1] = 8; \
+                 new Float32Array(dv).join()",
+                "7,8",
+            ),
+        ];
+        for (source, expected) in rows {
+            assert_eq!(run(source), *expected, "{source}");
+        }
     }
 }
