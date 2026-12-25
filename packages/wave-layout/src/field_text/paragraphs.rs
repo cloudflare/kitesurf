@@ -281,6 +281,7 @@ impl Paragraphs {
             top = paragraph.bottom();
             all.push(paragraph);
         }
+        drop(parts);
         Self {
             text: text.into_owned(),
             all,

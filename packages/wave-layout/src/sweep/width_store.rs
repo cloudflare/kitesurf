@@ -193,7 +193,7 @@ impl WidthStore {
         }
         if heads.is_empty() {
             self.clear();
-        } else if kept.saturating_mul(2).saturating_add(32) < self.entries.len() {
+        } else if kept.saturating_mul(2).saturating_add(32) < self.entries.len() as usize {
             self.rewrite(&heads);
         } else {
             self.reindex(&heads, old);

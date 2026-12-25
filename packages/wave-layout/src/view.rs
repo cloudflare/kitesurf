@@ -954,7 +954,7 @@ impl<'a> LayoutView<'a> {
             let start = line.item_start as usize;
             let end = start.saturating_add(line.item_len as usize);
             let items = lines.items.get(start..end).unwrap_or_default();
-            let items = self.view_line_items(lines, index, items);
+            let items = self.view_line_items(&lines, index, items);
             out.lines.push(ViewLine {
                 rect: line.rect,
                 baseline: line.baseline,
