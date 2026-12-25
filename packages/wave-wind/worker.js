@@ -35,6 +35,16 @@ function errorMessage(err) {
   return err instanceof Error ? err.message : String(err);
 }
 
+function isCrossOriginUrl(target, base) {
+  try {
+    const targetUrl = new URL(target, base || undefined);
+    const baseUrl = new URL(base || "about:blank");
+    return targetUrl.origin !== baseUrl.origin;
+  } catch {
+    return false;
+  }
+}
+
 function parseWaveWindException(raw) {
   const text = String(raw ?? "");
   let message = text;
@@ -293,6 +303,7 @@ class RetainedPageScriptSession extends RpcTarget {
     this.scriptExecutionDisabled = false;
     this.layoutMode = "full";
     this.preloaded = new Set();
+    this.detachedFrames = new Set();
     this.scripts = new Map();
     this.scriptSeq = 0;
     this.cookies = "";
@@ -562,8 +573,38 @@ class RetainedPageScriptSession extends RpcTarget {
 
   absorbHostEvents(events) {
     let count = 0;
+    const attachedFrames = [];
     if (events.documentReopened === true) {
       this.pendingDocumentReopened = true;
+      count += 1;
+    }
+    const frameEvents = Array.isArray(events.frameEvents) ? events.frameEvents : [];
+    for (const frameEvent of frameEvents) {
+      if (!frameEvent || typeof frameEvent !== "object") continue;
+      const frameId = typeof frameEvent.frameId === "string" ? frameEvent.frameId : "";
+      if (!frameId) continue;
+      if (frameEvent.kind === "detached") {
+        this.detachedFrames.add(frameId);
+        this.emitUpstream("kitesurf.frameDetached", { frameId });
+        count += 1;
+        continue;
+      }
+      if (frameEvent.kind !== "attached") continue;
+      const url =
+        typeof frameEvent.url === "string" && frameEvent.url ? frameEvent.url : "about:blank";
+      const ownerBackendNodeId =
+        typeof frameEvent.ownerBackendNodeId === "number" ? frameEvent.ownerBackendNodeId : -1;
+      const params = {
+        frameId,
+        ownerBackendNodeId,
+        url,
+        name: typeof frameEvent.name === "string" ? frameEvent.name : "",
+        id: typeof frameEvent.id === "string" ? frameEvent.id : "",
+        sandbox: typeof frameEvent.sandbox === "string" ? frameEvent.sandbox : null,
+      };
+      if (typeof frameEvent.loading === "string") params.loading = frameEvent.loading;
+      this.emitUpstream("kitesurf.frameAttached", params);
+      attachedFrames.push(frameEvent);
       count += 1;
     }
     const consoleList = Array.isArray(events.console) ? events.console : [];
@@ -643,7 +684,7 @@ class RetainedPageScriptSession extends RpcTarget {
     if (exceptions.length > 0 && !this.bufferingNavs) {
       this.emitUpstream("kitesurf.exceptionsPending", {});
     }
-    return { bindings, count, reload };
+    return { bindings, count, reload, attachedFrames };
   }
 
   async deliverPendingFetch(item) {
@@ -849,6 +890,13 @@ class RetainedPageScriptSession extends RpcTarget {
         });
         await this.sendUpstreamQueue();
       }
+      if (absorbed.attachedFrames.length > 0) {
+        busy = true;
+        for (const frame of absorbed.attachedFrames) {
+          await this.installAttachedFrame(frame);
+        }
+        await this.sendUpstreamQueue();
+      }
       const pending = Array.isArray(events.pendingFetches) ? events.pendingFetches : [];
       if (pending.length > 0) {
         busy = true;
@@ -1040,6 +1088,7 @@ class RetainedPageScriptSession extends RpcTarget {
     await Promise.all(subs.map((sub) => this.preloadSubresource(sub)));
     this.bufferingNavs = true;
     this.bufferedSameDocNavs = [];
+    this.detachedFrames.clear();
     this.pendingDocumentReopened = false;
     const metrics = this.wasm.loadPage(docUrl, htmlText, !this.scriptExecutionDisabled, true);
     await this.flushHostEvents({ pumpAsync: false });
@@ -1137,6 +1186,84 @@ class RetainedPageScriptSession extends RpcTarget {
     if (out && out.ok !== false) this.dispatchLoadEventForNode(p.ownerBackendNodeId);
     await this.flushHostEvents({ pumpAsync: false });
     return { ok: Boolean(out && out.ok !== false) };
+  }
+
+  async fetchFrameDocument(url) {
+    try {
+      const headers = [
+        ["x-kitesurf-resource-type", "Document"],
+        ["x-kitesurf-initiator", "parser"],
+        ["x-kitesurf-allow-cross-origin", "1"],
+        ["sec-fetch-dest", "iframe"],
+        ["sec-fetch-mode", "navigate"],
+        ["sec-fetch-site", "same-origin"],
+      ];
+      const response = this.outbound
+        ? await this.outbound({ url, method: "GET", headers, body: null })
+        : await fetch(url, { headers });
+      if (!response || response.ok === false) {
+        try {
+          await response?.body?.cancel?.();
+        } catch {}
+        return { url, html: "" };
+      }
+      const finalUrl = typeof response.url === "string" && response.url ? response.url : url;
+      const html = await response.text();
+      return { url: finalUrl, html: typeof html === "string" ? html : "" };
+    } catch {
+      return { url, html: "" };
+    }
+  }
+
+  async installAttachedFrame(frame) {
+    const frameId = typeof frame.frameId === "string" ? frame.frameId : "";
+    const ownerBackendNodeId =
+      typeof frame.ownerBackendNodeId === "number" ? frame.ownerBackendNodeId : -1;
+    if (!frameId || ownerBackendNodeId <= 0) return;
+    if (this.closed || this.detachedFrames.has(frameId)) return;
+    const initialUrl =
+      typeof frame.url === "string" && frame.url ? frame.url : "about:blank";
+    const srcdoc = typeof frame.srcdoc === "string" ? frame.srcdoc : null;
+    const documentUrl =
+      typeof frame.documentUrl === "string" && frame.documentUrl ? frame.documentUrl : this.url;
+    const sandbox = typeof frame.sandbox === "string" ? frame.sandbox : null;
+    let html = "";
+    let finalUrl = initialUrl;
+    let crossOrigin = false;
+    try {
+      if (srcdoc !== null || initialUrl === "about:srcdoc") {
+        html = srcdoc ?? "";
+        finalUrl = "about:srcdoc";
+      } else if (initialUrl && initialUrl !== "about:blank") {
+        crossOrigin = isCrossOriginUrl(initialUrl, documentUrl);
+        if (!crossOrigin) {
+          const fetched = await this.fetchFrameDocument(initialUrl);
+          finalUrl = fetched.url;
+          html = fetched.html;
+        }
+      }
+    } catch {}
+    if (this.closed || this.detachedFrames.has(frameId)) return;
+    const baseUrl = finalUrl === "about:srcdoc" ? documentUrl : finalUrl;
+    const out = this.ksCall("__ks.installIframeContent", {
+      frameId,
+      ownerBackendNodeId,
+      html,
+      url: finalUrl,
+      baseUrl,
+      crossOrigin,
+      failed: false,
+      sandbox,
+    });
+    if (!out || out.ok === false) return;
+    if (this.closed || this.detachedFrames.has(frameId)) return;
+    this.emitUpstream("kitesurf.frameNavigated", { frameId, url: finalUrl, sandbox });
+    this.emitUpstream("kitesurf.frameLifecycle", { frameId, name: "DOMContentLoaded" });
+    this.emitUpstream("kitesurf.frameLifecycle", { frameId, name: "load" });
+    this.emitUpstream("kitesurf.frameStoppedLoading", { frameId });
+    await this.sendUpstreamQueue();
+    if (this.closed || this.detachedFrames.has(frameId)) return;
+    this.dispatchLoadEventForNode(ownerBackendNodeId);
   }
 
   async deliverWorkerEvent(params) {
@@ -1261,6 +1388,7 @@ class RetainedPageScriptSession extends RpcTarget {
 
   frameAlive(frameId) {
     if (!frameId) return true;
+    if (this.detachedFrames.has(frameId)) return false;
     const tree = this.wasm.cdp("Page.getFrameTree", {});
     const children = tree?.result?.frameTree?.childFrames;
     if (!Array.isArray(children)) return false;
@@ -1298,6 +1426,9 @@ class RetainedPageScriptSession extends RpcTarget {
     const checkGone = () => {
       if (this.closed) return destroyed(CONTEXT_DESTROYED_MESSAGE);
       if (this.reloadSerial !== reloadMark) return destroyed(NAVIGATION_DESTROYED_MESSAGE);
+      if (frameId && this.detachedFrames.has(frameId)) {
+        return destroyed(CONTEXT_DESTROYED_MESSAGE);
+      }
       return null;
     };
     const initial = checkGone();
@@ -1351,6 +1482,9 @@ class RetainedPageScriptSession extends RpcTarget {
           return this.flushHostEvents({ pumpAsync: false });
         });
         if (drained.gone) return drained.gone;
+        if (frameId && this.detachedFrames.has(frameId)) {
+          return destroyed(CONTEXT_DESTROYED_MESSAGE);
+        }
         const nextTimerMs =
           typeof drained.nextTimerMs === "number" ? drained.nextTimerMs : null;
         const sleepMs = nextTimerMs === null ? 16 : Math.min(Math.max(nextTimerMs, 4), 50);

@@ -4,8 +4,10 @@
 
 //! Computed style helpers plus window.getComputedStyle and window.CSS bindings.
 
+use markup5ever::LocalName;
 use style::context::QuirksMode;
 use style::properties::{PropertyDeclarationId, PropertyId, parse_style_attribute};
+use style::selector_parser::PseudoElement;
 use style::stylesheets::{CssRuleType, UrlExtraData};
 use url::Url;
 use wave_dom::NodeId;
@@ -16,11 +18,86 @@ use wind::vm::Vm;
 
 use crate::state::{WaveWindState, type_error, with_state};
 use crate::strings::intern_js_str;
-use crate::traits::WavePage;
+use crate::traits::{WaveElement, WaveNode, WavePage};
 
 use super::helpers::{COMPUTED_CORE_PROPS, arg_str};
 use super::host_traps::create_computed_style_decl;
 use super::inline_style::inline_get_value;
+
+const PSEUDO_BEFORE: u8 = 1;
+const PSEUDO_AFTER: u8 = 2;
+const PSEUDO_SHIFT: u32 = 22;
+const PSEUDO_INDEX_MASK: u32 = (1 << PSEUDO_SHIFT) - 1;
+
+fn encode_pseudo_node(node: NodeId, pseudo: u8) -> Option<NodeId> {
+    let index = node.index();
+    if index & !PSEUDO_INDEX_MASK != 0 {
+        return None;
+    }
+    let raw = (u32::from(node.generation()) << 24) | (u32::from(pseudo) << PSEUDO_SHIFT) | index;
+    NodeId::from_raw(raw)
+}
+
+fn decode_pseudo_node(node: NodeId) -> (NodeId, u8) {
+    let index = node.index();
+    let pseudo = ((index >> PSEUDO_SHIFT) & 3) as u8;
+    if pseudo == 0 {
+        return (node, 0);
+    }
+    let real_index = index & PSEUDO_INDEX_MASK;
+    let real = NodeId::from_parts(real_index, node.generation()).unwrap_or(node);
+    (real, pseudo)
+}
+
+fn parse_pseudo(raw: &str) -> Option<u8> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "::before" | ":before" => Some(PSEUDO_BEFORE),
+        "::after" | ":after" => Some(PSEUDO_AFTER),
+        _ => None,
+    }
+}
+
+fn is_closed_details(page: &WavePage, node: NodeId) -> bool {
+    page.local_name(node)
+        .is_some_and(|name| str::eq_ignore_ascii_case(name, "details"))
+        && page.get_attribute(node, &LocalName::from("open")).is_none()
+}
+
+fn first_summary_child(page: &WavePage, details: NodeId) -> Option<NodeId> {
+    page.child_nodes(details).into_iter().find(|&child| {
+        page.node_type(child) == 1
+            && page
+                .local_name(child)
+                .is_some_and(|name| str::eq_ignore_ascii_case(name, "summary"))
+    })
+}
+
+fn hidden_by_closed_details(page: &WavePage, node: NodeId) -> bool {
+    let mut current = node;
+    while let Some(parent) = page.parent_node(current) {
+        if is_closed_details(page, parent) && first_summary_child(page, parent) != Some(current) {
+            return true;
+        }
+        current = parent;
+    }
+    false
+}
+
+fn pseudo_style_value(page: &mut WavePage, node: NodeId, pseudo: u8, prop: &str) -> Option<String> {
+    let pseudo = if pseudo == PSEUDO_BEFORE {
+        PseudoElement::Before
+    } else {
+        PseudoElement::After
+    };
+    if let Some(cv) = page.doc.probe_pseudo_style(node, pseudo) {
+        return Some(computed_value_for_cv(&cv, prop));
+    }
+    match prop {
+        "content" => Some("none".to_owned()),
+        "display" => Some("inline".to_owned()),
+        _ => None,
+    }
+}
 
 fn computed_value_for_cv(cv: &style::properties::ComputedValues, prop: &str) -> String {
     let Ok(id) = PropertyId::parse_enabled_for_all_content(prop) else {
@@ -129,14 +206,25 @@ fn computed_shorthand_value(page: &mut WavePage, node: NodeId, prop: &str) -> Op
     }
 }
 
-pub(super) fn computed_get_value(page: &mut WavePage, node: NodeId, prop: &str) -> String {
+fn computed_value_for_node(page: &mut WavePage, node: NodeId, pseudo: u8, prop: &str) -> String {
     page.doc.resolve_styles();
+    if pseudo != 0
+        && let Some(value) = pseudo_style_value(page, node, pseudo, prop)
+    {
+        return value;
+    }
+    if prop == "display" && hidden_by_closed_details(page, node) {
+        return "none".to_owned();
+    }
     if let Some(value) = page
         .doc
         .with_computed_style(node, |cv| computed_value_for_cv(cv, prop))
         && !value.is_empty()
     {
         return value;
+    }
+    if pseudo != 0 {
+        return String::new();
     }
     if let Some(value) = computed_shorthand_value(page, node, prop)
         && !value.is_empty()
@@ -146,27 +234,28 @@ pub(super) fn computed_get_value(page: &mut WavePage, node: NodeId, prop: &str) 
     inline_get_value(page, node, prop)
 }
 
+pub(super) fn computed_get_value(page: &mut WavePage, node: NodeId, prop: &str) -> String {
+    let (node, pseudo) = decode_pseudo_node(node);
+    computed_value_for_node(page, node, pseudo, prop)
+}
+
 pub(super) fn computed_get_css_text(page: &mut WavePage, node: NodeId) -> String {
-    page.doc.resolve_styles();
-    page.doc
-        .with_computed_style(node, |cv| {
-            let mut out = String::new();
-            for &prop in COMPUTED_CORE_PROPS {
-                let value = computed_value_for_cv(cv, prop);
-                if value.is_empty() {
-                    continue;
-                }
-                if !out.is_empty() {
-                    out.push(' ');
-                }
-                out.push_str(prop);
-                out.push_str(": ");
-                out.push_str(&value);
-                out.push(';');
-            }
-            out
-        })
-        .unwrap_or_default()
+    let (node, pseudo) = decode_pseudo_node(node);
+    let mut out = String::new();
+    for &prop in COMPUTED_CORE_PROPS {
+        let value = computed_value_for_node(page, node, pseudo, prop);
+        if value.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(prop);
+        out.push_str(": ");
+        out.push_str(&value);
+        out.push(';');
+    }
+    out
 }
 pub(super) fn js_get_computed_style(
     vm: &mut Vm,
@@ -182,7 +271,15 @@ pub(super) fn js_get_computed_style(
     if !is_element {
         return Err(type_error("parameter 1 is not of type 'Element'"));
     }
-    Ok(create_computed_style_decl(vm, node))
+    let pseudo = match args.get(1).copied() {
+        Some(value) if !value.is_nullish() => parse_pseudo(&arg_str(vm, args, 1)),
+        _ => None,
+    };
+    let stored = match pseudo {
+        Some(marker) => encode_pseudo_node(node, marker).unwrap_or(node),
+        None => node,
+    };
+    Ok(create_computed_style_decl(vm, stored))
 }
 
 fn css_escape(input: &str) -> String {

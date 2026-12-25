@@ -5,14 +5,14 @@
 //! Event dispatch: capture, at-target and bubble passes plus activation behavior.
 
 use markup5ever::LocalName;
-use wave_dom::NodeId;
+use wave_dom::{Document, NodeId, NodeKind};
 use wind::error::JsError;
 use wind::host::HostHooks;
 use wind::module::runtime::{error_value, take_thrown_value};
 use wind::value::{ObjectId, Value};
 use wind::vm::{Vm, get_own_property_desc, is_callable};
 
-use crate::events::{EventRegistry, TargetKey, event_category_bit, invoke_listener};
+use crate::events::{TargetKey, event_category_bit, invoke_listener};
 use crate::state::{WaveWindState, make_js_array, type_error, with_state, with_state_mut};
 use crate::strings::with_js_str;
 use crate::traits::{WaveElement, WaveNode};
@@ -463,6 +463,77 @@ fn invoke_inline_handler(
     }
 }
 
+fn build_event_path(doc: &Document, target: TargetKey, composed: bool) -> Vec<TargetKey> {
+    let mut path = Vec::with_capacity(16);
+    match target {
+        TargetKey::Window => path.push(TargetKey::Window),
+        TargetKey::Object(id) => path.push(TargetKey::Object(id)),
+        TargetKey::Node(start) => {
+            let mut cur = Some(start);
+            let mut reached_root = false;
+            let doc_root = doc.root();
+            while let Some(node) = cur {
+                if node == doc_root {
+                    reached_root = true;
+                }
+                path.push(TargetKey::Node(node));
+                let links = doc.links(node);
+                let is_shadow = links.is_some_and(|l| l.kind == NodeKind::ShadowRoot);
+                if is_shadow && !composed {
+                    break;
+                }
+                cur = links.and_then(|l| l.parent);
+            }
+            if reached_root {
+                path.push(TargetKey::Window);
+            }
+        }
+    }
+    path
+}
+
+fn retarget_node(doc: &Document, target: NodeId, current: TargetKey) -> NodeId {
+    let mut adjusted = target;
+    while let Some(shadow) = doc.containing_shadow_root_id(adjusted) {
+        let Some(host) = doc.shadow_root_data(shadow).map(|data| data.host) else {
+            break;
+        };
+        let inside = match current {
+            TargetKey::Node(node) => {
+                node == shadow || doc.containing_shadow_root_id(node) == Some(shadow)
+            }
+            _ => false,
+        };
+        if inside {
+            break;
+        }
+        adjusted = host;
+    }
+    adjusted
+}
+
+fn retargeted_target_value(vm: &mut Vm, target_key: TargetKey, current_key: TargetKey) -> Value {
+    match target_key {
+        TargetKey::Node(start) => {
+            let adjusted = with_state(|s| retarget_node(&s.page.doc, start, current_key));
+            target_key_value(vm, TargetKey::Node(adjusted))
+        }
+        other => target_key_value(vm, other),
+    }
+}
+
+fn set_event_target(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    event_val: Value,
+    target_key: TargetKey,
+    current_key: TargetKey,
+) {
+    let target = retargeted_target_value(vm, target_key, current_key);
+    let _ = set_prop_named(vm, host, event_val, "target", target);
+    let _ = set_prop_named(vm, host, event_val, "srcElement", target);
+}
+
 pub(super) fn dispatch_event_core(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -484,8 +555,9 @@ pub(super) fn dispatch_event_core(
     let type_value = get_prop_named(vm, host, event_val, "type")?;
     let event_type = value_to_string(vm, host, type_value)?;
     let bubbles = get_prop_bool(vm, host, event_val, "bubbles");
+    let composed = get_prop_bool(vm, host, event_val, "composed");
     let kind = event_kind_string(vm, host, event_val);
-    let path = with_state(|s| EventRegistry::build_path(&s.page.doc, target_key));
+    let path = with_state(|s| build_event_path(&s.page.doc, target_key, composed));
 
     set_hidden(vm, host, event_obj, "__ks_dispatching", Value::TRUE)?;
     let _ = set_prop_named(vm, host, event_val, "target", target_val);
@@ -551,6 +623,7 @@ pub(super) fn dispatch_event_core(
                 break;
             }
             let current = target_key_value(vm, key);
+            set_event_target(vm, host, event_val, target_key, key);
             let _ = set_prop_named(vm, host, event_val, "currentTarget", current);
             let _ = set_prop_named(vm, host, event_val, "eventPhase", Value::from_i32(1));
             let (stop, _) =
@@ -564,6 +637,8 @@ pub(super) fn dispatch_event_core(
 
     if !stop_immediate && !event_stop_propagation_flag(vm, host, event_val) {
         let current = target_val;
+        let _ = set_prop_named(vm, host, event_val, "target", target_val);
+        let _ = set_prop_named(vm, host, event_val, "srcElement", target_val);
         let _ = set_prop_named(vm, host, event_val, "currentTarget", current);
         let _ = set_prop_named(vm, host, event_val, "eventPhase", Value::from_i32(2));
         let (stop_capture, _) =
@@ -603,6 +678,7 @@ pub(super) fn dispatch_event_core(
                 break;
             }
             let current = target_key_value(vm, key);
+            set_event_target(vm, host, event_val, target_key, key);
             let _ = set_prop_named(vm, host, event_val, "currentTarget", current);
             let _ = set_prop_named(vm, host, event_val, "eventPhase", Value::from_i32(3));
             ensure_inline_handler_from_attr(vm, host, key, &event_type);
@@ -614,6 +690,8 @@ pub(super) fn dispatch_event_core(
         }
     }
 
+    let _ = set_prop_named(vm, host, event_val, "target", target_val);
+    let _ = set_prop_named(vm, host, event_val, "srcElement", target_val);
     let _ = set_prop_named(vm, host, event_val, "currentTarget", Value::NULL);
     let _ = set_prop_named(vm, host, event_val, "eventPhase", Value::from_i32(0));
     let empty_path = make_js_array(vm, host, &[], None);
@@ -642,6 +720,7 @@ pub(super) fn dispatch_event_core(
                 }
             } else if with_state(|s| s.page.is_connected(node)) {
                 let input_event = create_event_obj(vm, host, "InputEvent", "input", true, false);
+                let _ = set_prop_named(vm, host, input_event, "composed", Value::TRUE);
                 let input_target = wrap_node_value(vm, node);
                 let _ =
                     dispatch_event_core(vm, host, TargetKey::Node(node), input_target, input_event);

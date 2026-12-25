@@ -9,6 +9,8 @@ use std::rc::Rc;
 use markup5ever::LocalName;
 use wave_dom::NodeId;
 use wave_dom::element::FormControlState;
+use wind::value::Value;
+use wind::vm::Vm;
 
 use crate::events::TargetKey;
 use crate::state::{StateGuard, WaveWindHost, WaveWindState};
@@ -1101,9 +1103,8 @@ fn apply_entry_value(
         };
     }
     if input_type == "range" {
-        if let Ok(number) = want.trim().parse::<f64>() {
-            page.doc.set_range_input_value(node, number);
-        }
+        let number = sanitize_range_value(page, node, &want);
+        page.doc.set_range_input_value(node, number);
     } else {
         page.set_input_value(node, &want);
     }
@@ -1327,6 +1328,32 @@ fn select_current_index(page: &WavePage, select: NodeId, options: &[NodeId]) -> 
     }
 }
 
+fn sanitize_range_value(page: &WavePage, node: NodeId, raw: &str) -> f64 {
+    let number = |attr: &str, fallback: f64| {
+        attr_string(page, node, attr)
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|n| n.is_finite())
+            .unwrap_or(fallback)
+    };
+    let min = number("min", 0.0);
+    let max = number("max", 100.0).max(min);
+    let mut value = raw
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite())
+        .unwrap_or((min + max) / 2.0)
+        .clamp(min, max);
+    let step_any =
+        attr_string(page, node, "step").is_some_and(|s| s.trim().eq_ignore_ascii_case("any"));
+    if !step_any {
+        let step = number("step", 1.0);
+        let step = if step > 0.0 { step } else { 1.0 };
+        value = (min + ((value - min) / step).round() * step).clamp(min, max);
+    }
+    value
+}
+
 fn input_type_of(page: &WavePage, node: NodeId) -> String {
     let raw = attr_string(page, node, "type").unwrap_or_default();
     let trimmed = raw.trim().to_ascii_lowercase();
@@ -1485,6 +1512,11 @@ fn uncheck_other_radios(page: &mut WavePage, node: NodeId) {
     }
 }
 
+fn mark_event_composed(vm: &mut Vm, host: &mut WaveWindHost, event: Value) {
+    let atom = vm.intern("composed");
+    let _ = wind::vm::set_property(vm, host, event, atom, Value::TRUE, false);
+}
+
 fn dispatch_user_control_events(engine: &mut crate::WaveWindEngine, node: NodeId) {
     let mut host = WaveWindHost::new(Rc::clone(&engine.state));
     let _guard = StateGuard::enter(&engine.state);
@@ -1493,6 +1525,7 @@ fn dispatch_user_control_events(engine: &mut crate::WaveWindEngine, node: NodeId
     let target_val = host.state.borrow_mut().wrap_node(vm, node);
     let input_event =
         crate::web_apis::create_event_obj(vm, &mut host, "InputEvent", "input", true, false);
+    mark_event_composed(vm, &mut host, input_event);
     let _ = crate::dom_bindings::dispatch_event_on(
         vm,
         &mut host,

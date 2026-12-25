@@ -608,6 +608,61 @@ fn sanitize_input_value(ty: &str, raw: &str) -> Option<String> {
     }
 }
 
+const KNOWN_INPUT_TYPES: &[&str] = &[
+    "hidden",
+    "text",
+    "search",
+    "tel",
+    "url",
+    "email",
+    "password",
+    "date",
+    "month",
+    "week",
+    "time",
+    "datetime-local",
+    "number",
+    "range",
+    "color",
+    "checkbox",
+    "radio",
+    "file",
+    "submit",
+    "image",
+    "reset",
+    "button",
+];
+
+fn normalize_input_type(raw: &str) -> &str {
+    if KNOWN_INPUT_TYPES.contains(&raw) {
+        raw
+    } else {
+        "text"
+    }
+}
+
+fn range_number(vm: &Vm, node: NodeId, attr: &str, fallback: f64) -> f64 {
+    attr_string(vm, node, attr)
+        .and_then(|raw| parse_html_float(trim_ascii_ws(&raw)))
+        .unwrap_or(fallback)
+}
+
+fn sanitize_range_number(vm: &Vm, node: NodeId, raw: &str) -> f64 {
+    let min = range_number(vm, node, "min", 0.0);
+    let max = range_number(vm, node, "max", 100.0).max(min);
+    let mut value = parse_html_float(trim_ascii_ws(raw))
+        .unwrap_or((min + max) / 2.0)
+        .clamp(min, max);
+    let step_any = attr_string(vm, node, "step")
+        .is_some_and(|s| trim_ascii_ws(&s).eq_ignore_ascii_case("any"));
+    if !step_any {
+        let step = range_number(vm, node, "step", 1.0);
+        let step = if step > 0.0 { step } else { 1.0 };
+        value = (min + ((value - min) / step).round() * step).clamp(min, max);
+    }
+    value
+}
+
 fn default_step_for_type(ty: &str) -> f64 {
     match ty {
         "time" | "datetime-local" => 60.0,
@@ -1133,11 +1188,10 @@ pub(super) fn input_value_set(
     let value = str_of(vm, host, arg(args, 0));
     let ty = input_type_of(vm, node);
     if ty == "range" {
-        if let Ok(n) = value.trim().parse::<f64>() {
-            with_state_mut(|s| {
-                s.page.doc.set_range_input_value(node, n);
-            });
-        }
+        let n = sanitize_range_number(vm, node, &value);
+        with_state_mut(|s| {
+            s.page.doc.set_range_input_value(node, n);
+        });
     } else {
         let value = sanitize_input_value(&ty, &value).unwrap_or(value);
         with_state_mut(|s| {
@@ -1268,7 +1322,8 @@ pub(super) fn input_type_get(
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
     let ty = input_type_of(vm, node);
-    Ok(str_value(vm, &ty))
+    let ty = normalize_input_type(ty.as_str());
+    Ok(str_value(vm, ty))
 }
 pub(super) fn input_type_set(
     vm: &mut Vm,

@@ -436,6 +436,8 @@ impl WaveNode for WavePage {
                     let prev_raw = prev.map_or(0, |n| n.raw());
                     crate::cdp::mutations::record_child_inserted(parent.raw(), prev_raw, k.raw());
                 }
+                let base = self.doc.base_url().clone();
+                crate::cdp::frames::on_iframe_inserted(self, k, &base);
             }
             return true;
         }
@@ -460,6 +462,8 @@ impl WaveNode for WavePage {
             let prev_raw = prev.map_or(0, |n| n.raw());
             crate::cdp::mutations::record_child_inserted(parent.raw(), prev_raw, child.raw());
         }
+        let base = self.doc.base_url().clone();
+        crate::cdp::frames::on_iframe_inserted(self, child, &base);
         true
     }
 
@@ -473,6 +477,7 @@ impl WaveNode for WavePage {
         if crate::cdp::mutations::is_active() {
             crate::cdp::mutations::record_child_removed(parent.raw(), child.raw());
         }
+        crate::cdp::frames::on_iframe_removed(self, child);
         true
     }
 

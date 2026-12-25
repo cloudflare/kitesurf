@@ -6,6 +6,8 @@
 //! frame-scoped evaluation.
 
 use std::cell::RefCell;
+
+use url::Url;
 use std::rc::Rc;
 
 use markup5ever::LocalName;
@@ -17,7 +19,7 @@ use wind::value::Value;
 use wind::vm::{GlobalBinding, Vm, set_property};
 
 use crate::state::{StateGuard, WaveWindHost};
-use crate::traits::{WaveDocument, WaveElement, WavePage};
+use crate::traits::{WaveDocument, WaveElement, WaveNode, WavePage};
 
 use super::dispatch::{opt_bool, opt_str, require_str};
 use super::json::{CdpError, CdpResult, Json, json_obj, json_quote};
@@ -39,14 +41,74 @@ pub(crate) struct FrameRecord {
     pub(crate) content_doc_root: Option<NodeId>,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct AttachedFrameEvent {
+    pub(crate) frame_id: String,
+    pub(crate) parent_frame_id: String,
+    pub(crate) owner_node_raw: u32,
+    pub(crate) url: String,
+    pub(crate) name: String,
+    pub(crate) id: String,
+    pub(crate) loading: Option<String>,
+    pub(crate) sandbox: Option<String>,
+    pub(crate) srcdoc: Option<String>,
+    pub(crate) document_url: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum FrameLifecycleEvent {
+    Attached(Box<AttachedFrameEvent>),
+    Detached { frame_id: String },
+}
+
+impl FrameLifecycleEvent {
+    pub(super) fn to_json(&self) -> Json {
+        match self {
+            Self::Attached(event) => {
+                let mut fields = vec![
+                    ("kind", Json::String("attached".to_owned())),
+                    ("frameId", Json::String(event.frame_id.clone())),
+                    ("parentFrameId", Json::String(event.parent_frame_id.clone())),
+                    (
+                        "ownerBackendNodeId",
+                        Json::Number(f64::from(event.owner_node_raw)),
+                    ),
+                    ("url", Json::String(event.url.clone())),
+                    ("name", Json::String(event.name.clone())),
+                    ("id", Json::String(event.id.clone())),
+                    ("documentUrl", Json::String(event.document_url.clone())),
+                ];
+                if let Some(loading) = &event.loading {
+                    fields.push(("loading", Json::String(loading.clone())));
+                }
+                let sandbox_json = event
+                    .sandbox
+                    .as_ref()
+                    .map_or(Json::Null, |value| Json::String(value.clone()));
+                fields.push(("sandbox", sandbox_json));
+                if let Some(srcdoc) = &event.srcdoc {
+                    fields.push(("srcdoc", Json::String(srcdoc.clone())));
+                }
+                json_obj(fields)
+            }
+            Self::Detached { frame_id } => json_obj(vec![
+                ("kind", Json::String("detached".to_owned())),
+                ("frameId", Json::String(frame_id.clone())),
+            ]),
+        }
+    }
+}
+
 #[derive(Default)]
 struct FrameRegistry {
     main_url: String,
     frames: Vec<FrameRecord>,
+    next_frame_id: u32,
 }
 
 thread_local! {
     static FRAME_REGISTRY: RefCell<FrameRegistry> = RefCell::new(FrameRegistry::default());
+    static FRAME_EVENTS: RefCell<Vec<FrameLifecycleEvent>> = const { RefCell::new(Vec::new()) };
 }
 
 fn sync_main_url(url: &str) {
@@ -85,6 +147,136 @@ pub(crate) fn register_frame(record: FrameRecord) {
         });
         reg.frames.push(record);
     });
+}
+
+fn is_html_iframe(page: &WavePage, node: NodeId) -> bool {
+    page.local_name(node).map(|name| name.as_ref()) == Some("iframe")
+        && page.namespace(node).is_some_and(|ns| ns.is_html())
+}
+
+fn attr_string(page: &WavePage, node: NodeId, name: &str) -> Option<String> {
+    page.get_attribute(node, &LocalName::from(name))
+        .map(|(_, value)| value.to_owned())
+}
+
+fn iframe_resolved_url(page: &WavePage, base_url: &Url, node: NodeId) -> String {
+    if page.has_attribute(node, &LocalName::from("srcdoc")) {
+        return "about:srcdoc".to_owned();
+    }
+    let Some((_, src)) = page.get_attribute(node, &LocalName::from("src")) else {
+        return "about:blank".to_owned();
+    };
+    if src.is_empty() {
+        return "about:blank".to_owned();
+    }
+    base_url
+        .join(src)
+        .map(|url| url.to_string())
+        .unwrap_or_else(|_| src.to_owned())
+}
+
+fn push_children(page: &WavePage, node: NodeId, stack: &mut Vec<NodeId>) {
+    let mut child = page.first_child(node);
+    while let Some(current) = child {
+        stack.push(current);
+        child = page.next_sibling(current);
+    }
+}
+
+fn register_attached_iframe(page: &WavePage, node: NodeId, base_url: &Url) {
+    let raw = node.raw();
+    let already = FRAME_REGISTRY.with(|cell| {
+        cell.borrow()
+            .frames
+            .iter()
+            .any(|record| record.owner_node_raw == raw)
+    });
+    if already {
+        return;
+    }
+    let frame_id = FRAME_REGISTRY.with(|cell| {
+        let mut reg = cell.borrow_mut();
+        reg.next_frame_id += 1;
+        format!("iframe:{raw}:{}", reg.next_frame_id)
+    });
+    let url = iframe_resolved_url(page, base_url, node);
+    let name = attr_string(page, node, "name").unwrap_or_default();
+    let id = attr_string(page, node, "id").unwrap_or_default();
+    let loading = attr_string(page, node, "loading");
+    let sandbox = attr_string(page, node, "sandbox");
+    let srcdoc = attr_string(page, node, "srcdoc");
+    register_frame(FrameRecord {
+        frame_id: frame_id.clone(),
+        owner_node_raw: raw,
+        url: url.clone(),
+        html: String::new(),
+        cross_origin: false,
+        content_doc_root: None,
+    });
+    let event = FrameLifecycleEvent::Attached(Box::new(AttachedFrameEvent {
+        frame_id,
+        parent_frame_id: "main".to_owned(),
+        owner_node_raw: raw,
+        url,
+        name,
+        id,
+        loading,
+        sandbox,
+        srcdoc,
+        document_url: base_url.to_string(),
+    }));
+    FRAME_EVENTS.with(|cell| cell.borrow_mut().push(event));
+}
+
+fn detach_iframe_record(owner_raw: u32) {
+    let frame_id = FRAME_REGISTRY.with(|cell| {
+        let mut reg = cell.borrow_mut();
+        let frame_id = reg
+            .frames
+            .iter()
+            .find(|record| record.owner_node_raw == owner_raw)
+            .map(|record| record.frame_id.clone());
+        reg.frames
+            .retain(|record| record.owner_node_raw != owner_raw);
+        frame_id
+    });
+    let Some(frame_id) = frame_id else {
+        return;
+    };
+    let event = FrameLifecycleEvent::Detached { frame_id };
+    FRAME_EVENTS.with(|cell| cell.borrow_mut().push(event));
+}
+
+pub(crate) fn on_iframe_inserted(page: &WavePage, node: NodeId, base_url: &Url) {
+    if page.node_type(node) != 1 || !page.doc.is_in_document(node) {
+        return;
+    }
+    let mut stack = vec![node];
+    while let Some(current) = stack.pop() {
+        if is_html_iframe(page, current) {
+            register_attached_iframe(page, current, base_url);
+            continue;
+        }
+        push_children(page, current, &mut stack);
+    }
+}
+
+pub(crate) fn on_iframe_removed(page: &WavePage, node: NodeId) {
+    if page.node_type(node) != 1 {
+        return;
+    }
+    let mut stack = vec![node];
+    while let Some(current) = stack.pop() {
+        if is_html_iframe(page, current) {
+            detach_iframe_record(current.raw());
+            continue;
+        }
+        push_children(page, current, &mut stack);
+    }
+}
+
+pub(crate) fn drain_frame_events() -> Vec<FrameLifecycleEvent> {
+    FRAME_EVENTS.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
 }
 
 fn find_frame(page: &WavePage, predicate: impl Fn(&FrameRecord) -> bool) -> Option<FrameRecord> {

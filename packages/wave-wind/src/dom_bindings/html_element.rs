@@ -4,6 +4,9 @@
 
 //! HTMLElement and SVGElement getters, focus helpers and inline event handlers.
 
+use markup5ever::LocalName;
+use style::values::computed::{ContentVisibility, Display, Visibility, WhiteSpaceCollapse};
+use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use wave_dom::NodeId;
 use wind::error::JsError;
 use wind::host::HostHooks;
@@ -11,7 +14,7 @@ use wind::value::{ObjectId, Value};
 use wind::vm::Vm;
 use crate::events::TargetKey;
 use crate::state::{install_accessor, with_state, with_state_mut};
-use crate::traits::{WaveElement, WaveGeometry, WaveNode};
+use crate::traits::{WaveElement, WaveGeometry, WaveNode, WavePage};
 
 use super::event_target::{dispatch_event_on, dispatch_simple_event, target_key_for};
 use super::helpers::{
@@ -234,6 +237,284 @@ pub(super) fn html_is_content_editable(
     Ok(Value::FALSE)
 }
 
+#[derive(Clone, Copy)]
+struct InnerTextStyle {
+    display: Display,
+    visible: bool,
+    white_space: WhiteSpaceCollapse,
+    content_visibility: ContentVisibility,
+}
+
+struct InnerText {
+    out: String,
+    pending_breaks: usize,
+    pending_space: bool,
+}
+
+impl InnerText {
+    fn new() -> Self {
+        Self {
+            out: String::new(),
+            pending_breaks: 0,
+            pending_space: false,
+        }
+    }
+
+    fn line_break(&mut self, count: usize) {
+        if self.out.is_empty() {
+            return;
+        }
+        self.pending_space = false;
+        self.pending_breaks = self.pending_breaks.max(count);
+    }
+
+    fn hard_break(&mut self) {
+        if self.out.is_empty() {
+            return;
+        }
+        self.pending_space = false;
+        self.pending_breaks += 1;
+    }
+
+    fn space(&mut self) {
+        if self.out.is_empty() || self.pending_breaks > 0 {
+            return;
+        }
+        self.pending_space = true;
+    }
+
+    fn flush_breaks(&mut self) {
+        for _ in 0..self.pending_breaks {
+            self.out.push('\n');
+        }
+        self.pending_breaks = 0;
+    }
+
+    fn push_char(&mut self, ch: char) {
+        self.flush_breaks();
+        if self.pending_space && !self.out.is_empty() && !self.out.ends_with('\n') {
+            self.out.push(' ');
+        }
+        self.pending_space = false;
+        self.out.push(ch);
+    }
+
+    fn push_raw(&mut self, text: &str) {
+        self.flush_breaks();
+        if self.pending_space && !self.out.is_empty() && !text.starts_with('\n') {
+            self.out.push(' ');
+        }
+        self.pending_space = false;
+        self.out.push_str(text);
+    }
+
+    fn cell_separator(&mut self) {
+        self.pending_space = false;
+        self.flush_breaks();
+        if !self.out.is_empty() && !self.out.ends_with('\n') && !self.out.ends_with('\t') {
+            self.out.push('\t');
+        }
+    }
+
+    fn push_text(&mut self, text: &str, white_space: WhiteSpaceCollapse) {
+        match white_space {
+            WhiteSpaceCollapse::Collapse => self.push_collapsed(text),
+            WhiteSpaceCollapse::PreserveBreaks => self.push_pre_line(text),
+            _ => self.push_raw(text),
+        }
+    }
+
+    fn push_collapsed(&mut self, text: &str) {
+        for ch in text.chars() {
+            if is_html_space(ch) {
+                self.space();
+            } else {
+                self.push_char(ch);
+            }
+        }
+    }
+
+    fn push_pre_line(&mut self, text: &str) {
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\r' {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                self.hard_break();
+            } else if ch == '\n' {
+                self.hard_break();
+            } else if ch == ' ' || ch == '\t' || ch == '\x0c' {
+                self.space();
+            } else {
+                self.push_char(ch);
+            }
+        }
+    }
+
+    fn finish(self) -> String {
+        self.out
+    }
+}
+
+fn is_html_space(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0c')
+}
+
+fn inner_text_tag(page: &WavePage, node: NodeId) -> String {
+    page.local_name(node)
+        .map(|name| str::to_ascii_lowercase(name))
+        .unwrap_or_default()
+}
+
+fn inner_text_style(page: &WavePage, node: NodeId) -> Option<InnerTextStyle> {
+    page.doc.with_computed_style(node, |cv| InnerTextStyle {
+        display: *cv.get_box().get_display(),
+        visible: cv.get_inherited_box().visibility == Visibility::Visible,
+        white_space: cv.get_inherited_text().white_space_collapse,
+        content_visibility: *cv.get_box().get_content_visibility(),
+    })
+}
+
+fn inner_text_is_closed_details(page: &WavePage, node: NodeId) -> bool {
+    inner_text_tag(page, node) == "details"
+        && page.get_attribute(node, &LocalName::from("open")).is_none()
+}
+
+fn inner_text_summary_child(page: &WavePage, details: NodeId) -> Option<NodeId> {
+    page.child_nodes(details)
+        .into_iter()
+        .find(|&child| page.node_type(child) == 1 && inner_text_tag(page, child) == "summary")
+}
+
+fn hidden_by_closed_details(page: &WavePage, node: NodeId) -> bool {
+    let mut current = node;
+    while let Some(parent) = page.parent_node(current) {
+        if inner_text_is_closed_details(page, parent)
+            && inner_text_summary_child(page, parent) != Some(current)
+        {
+            return true;
+        }
+        current = parent;
+    }
+    false
+}
+
+fn is_skipped_inner_text_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "script" | "style" | "noscript" | "template" | "head" | "title" | "meta" | "link" | "base"
+    )
+}
+
+fn has_cell_before(page: &WavePage, node: NodeId) -> bool {
+    page.prev_element_sibling(node).is_some_and(|prev| {
+        inner_text_style(page, prev)
+            .is_some_and(|style| style.display.inside() == DisplayInside::TableCell)
+    })
+}
+
+fn visit_inner_text_children(
+    page: &WavePage,
+    node: NodeId,
+    tag: &str,
+    style: InnerTextStyle,
+    out: &mut InnerText,
+) {
+    if tag == "details" && inner_text_is_closed_details(page, node) {
+        if let Some(summary) = inner_text_summary_child(page, node) {
+            collect_inner_text_node(page, summary, style, out);
+        }
+        return;
+    }
+    for child in page.child_nodes(node) {
+        collect_inner_text_node(page, child, style, out);
+    }
+}
+
+fn collect_inner_text_node(
+    page: &WavePage,
+    node: NodeId,
+    parent: InnerTextStyle,
+    out: &mut InnerText,
+) {
+    match page.node_type(node) {
+        3 => {
+            if parent.visible {
+                let text = page.text_content(node);
+                out.push_text(&text, parent.white_space);
+            }
+        }
+        1 => collect_inner_text_element(page, node, out),
+        _ => {}
+    }
+}
+
+fn collect_inner_text_element(page: &WavePage, node: NodeId, out: &mut InnerText) {
+    if hidden_by_closed_details(page, node) {
+        return;
+    }
+    let tag = inner_text_tag(page, node);
+    if is_skipped_inner_text_tag(&tag) {
+        return;
+    }
+    let Some(style) = inner_text_style(page, node) else {
+        return;
+    };
+    if style.display.is_none() || style.content_visibility == ContentVisibility::Hidden {
+        return;
+    }
+    if tag == "br" {
+        out.hard_break();
+        return;
+    }
+    if style.display.is_contents() {
+        visit_inner_text_children(page, node, &tag, style, out);
+        return;
+    }
+    let inside = style.display.inside();
+    if inside == DisplayInside::TableCell {
+        if has_cell_before(page, node) {
+            out.cell_separator();
+        }
+        visit_inner_text_children(page, node, &tag, style, out);
+        return;
+    }
+    if inside == DisplayInside::TableRow {
+        out.line_break(1);
+        visit_inner_text_children(page, node, &tag, style, out);
+        out.line_break(1);
+        return;
+    }
+    if style.display.outside() == DisplayOutside::Block {
+        let count = if matches!(tag.as_str(), "p" | "pre") {
+            2
+        } else {
+            1
+        };
+        out.line_break(count);
+        visit_inner_text_children(page, node, &tag, style, out);
+        out.line_break(count);
+        return;
+    }
+    visit_inner_text_children(page, node, &tag, style, out);
+}
+
+fn inner_text_rendered(page: &WavePage, node: NodeId) -> String {
+    if hidden_by_closed_details(page, node) {
+        return String::new();
+    }
+    let Some(style) = inner_text_style(page, node) else {
+        return page.text_content(node);
+    };
+    if style.display.is_none() {
+        return page.text_content(node);
+    }
+    let mut out = InnerText::new();
+    collect_inner_text_element(page, node, &mut out);
+    out.finish()
+}
+
 pub(super) fn html_inner_text_get(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -241,7 +522,10 @@ pub(super) fn html_inner_text_get(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    let text = with_state(|s| s.page.text_content(node));
+    let text = with_state_mut(|s| {
+        s.page.doc.resolve_styles();
+        inner_text_rendered(&s.page, node)
+    });
     Ok(str_value(vm, &text))
 }
 

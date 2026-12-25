@@ -757,6 +757,10 @@ fn cdp_drain_host_events(engine: &mut crate::WaveWindEngine, _params: &Json) -> 
         .into_iter()
         .map(|message| exception_entry_json(&current_url, message))
         .collect();
+    let frame_json: Vec<Json> = crate::cdp::frames::drain_frame_events()
+        .into_iter()
+        .map(|event| event.to_json())
+        .collect();
     Ok(json_obj(vec![
         ("console", Json::Array(console_json)),
         ("cookieWrites", Json::Array(cookie_json)),
@@ -764,6 +768,7 @@ fn cdp_drain_host_events(engine: &mut crate::WaveWindEngine, _params: &Json) -> 
         ("pendingFetches", Json::Array(pending_json)),
         ("pendingXhrs", Json::Array(xhr_json)),
         ("workerEvents", Json::Array(worker_json)),
+        ("frameEvents", Json::Array(frame_json)),
         ("nextTimerMs", next_timer),
         ("sameDocumentNavigations", Json::Array(nav_json)),
         ("historyTraversals", Json::Array(traversal_json)),

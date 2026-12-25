@@ -231,7 +231,8 @@ impl Builder<'_> {
         if text.is_empty() {
             return None;
         }
-        let hidden = inherited.hidden || inherited.aria_hidden;
+        let closed = hidden_by_closed_details(self.page, node);
+        let hidden = inherited.hidden || inherited.aria_hidden || closed;
         let reason = if hidden {
             Some(if inherited.aria_hidden {
                 "ariaHiddenSubtree"
@@ -389,6 +390,9 @@ impl Builder<'_> {
         if tag == "input" && input_type(self.page, node) == "hidden" {
             return true;
         }
+        if hidden_by_closed_details(self.page, node) {
+            return true;
+        }
         is_display_none(self.doc, node)
     }
 
@@ -402,6 +406,9 @@ impl Builder<'_> {
             }
             match self.page.node_type(id) {
                 3 => {
+                    if hidden_by_closed_details(self.page, id) {
+                        continue;
+                    }
                     let text = self.page.text_content(id);
                     if !text.is_empty() {
                         parts.push(text);
@@ -422,7 +429,10 @@ impl Builder<'_> {
         stack: &mut Vec<NodeId>,
     ) {
         let tag = tag_of(self.page, id);
-        if is_skipped_tag(&tag) || attr(self.page, id, "aria-hidden").as_deref() == Some("true") {
+        if is_skipped_tag(&tag)
+            || attr(self.page, id, "aria-hidden").as_deref() == Some("true")
+            || hidden_by_closed_details(self.page, id)
+        {
             return;
         }
         if let Some(label) = attr(self.page, id, "aria-label")
@@ -1200,6 +1210,23 @@ fn is_skipped_tag(tag: &str) -> bool {
         tag,
         "script" | "style" | "noscript" | "template" | "meta" | "link" | "base" | "head" | "title"
     )
+}
+
+fn hidden_by_closed_details(page: &WavePage, node: NodeId) -> bool {
+    let mut current = node;
+    while let Some(parent) = page.parent_node(current) {
+        if tag_of(page, parent) == "details" && attr(page, parent, "open").is_none() {
+            let summary = page
+                .child_nodes(parent)
+                .into_iter()
+                .find(|&child| page.node_type(child) == 1 && tag_of(page, child) == "summary");
+            if summary != Some(current) {
+                return true;
+            }
+        }
+        current = parent;
+    }
+    false
 }
 
 fn role_attribute(page: &WavePage, node: NodeId) -> String {

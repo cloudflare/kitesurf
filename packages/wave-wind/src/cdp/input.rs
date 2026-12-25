@@ -13,7 +13,7 @@ use wind::value::Value;
 use wind::vm::Vm;
 
 use crate::events::TargetKey;
-use crate::state::{StateGuard, WaveWindHost};
+use crate::state::{StateGuard, WaveWindHost, with_state, with_state_mut};
 use crate::traits::{WaveDocument, WaveElement, WaveGeometry, WaveNode, WavePage};
 
 use super::dispatch::{opt_bool, opt_f64, opt_i64, opt_str, require_str};
@@ -188,6 +188,9 @@ fn dispatch_simple_event(
     let target_val = crate::state::with_state_mut(|state| state.wrap_node(vm, target));
     let event =
         crate::web_apis::create_event_obj(vm, host, "Event", event_type, bubbles, cancelable);
+    if event_type == "input" {
+        set_event_bool(vm, host, event, "composed", true);
+    }
     crate::dom_bindings::dispatch_event_on(vm, host, TargetKey::Node(target), target_val, event)
         .unwrap_or(true)
 }
@@ -285,6 +288,53 @@ fn dispatch_mouse_event_on(
     dispatch_mouse_event_custom(vm, host, target, event_type, data, true, true)
 }
 
+fn pointer_pressure(pointer_type: &str, buttons: i32) -> f64 {
+    if pointer_type == "pointerdown" || buttons != 0 {
+        0.5
+    } else {
+        0.0
+    }
+}
+
+fn dispatch_pointer_event_on(
+    vm: &mut Vm,
+    host: &mut WaveWindHost,
+    target: NodeId,
+    pointer_type: &str,
+    data: &MouseEventData,
+) -> bool {
+    ensure_inline_handlers_for_event(vm, host, target, pointer_type);
+    let target_val = crate::state::with_state_mut(|state| state.wrap_node(vm, target));
+    let event =
+        crate::web_apis::create_event_obj(vm, host, "PointerEvent", pointer_type, true, true);
+    set_event_num(vm, host, event, "clientX", data.x);
+    set_event_num(vm, host, event, "clientY", data.y);
+    set_event_num(vm, host, event, "pageX", data.x);
+    set_event_num(vm, host, event, "pageY", data.y);
+    set_event_num(vm, host, event, "screenX", data.x);
+    set_event_num(vm, host, event, "screenY", data.y);
+    set_event_num(vm, host, event, "offsetX", data.offset_x);
+    set_event_num(vm, host, event, "offsetY", data.offset_y);
+    set_event_num(vm, host, event, "x", data.x);
+    set_event_num(vm, host, event, "y", data.y);
+    let buttons = if pointer_type == "pointerup" {
+        0
+    } else {
+        data.buttons
+    };
+    set_event_int(vm, host, event, "button", data.button);
+    set_event_int(vm, host, event, "buttons", buttons);
+    set_event_int(vm, host, event, "detail", 0);
+    set_modifier_keys(vm, host, event, data.modifiers);
+    set_event_int(vm, host, event, "pointerId", 1);
+    set_event_str(vm, host, event, "pointerType", "mouse");
+    set_event_bool(vm, host, event, "isPrimary", true);
+    let pressure = pointer_pressure(pointer_type, buttons);
+    set_event_num(vm, host, event, "pressure", pressure);
+    crate::dom_bindings::dispatch_event_on(vm, host, TargetKey::Node(target), target_val, event)
+        .unwrap_or(true)
+}
+
 fn dispatch_keyboard_event_on(
     vm: &mut Vm,
     host: &mut WaveWindHost,
@@ -319,6 +369,7 @@ fn dispatch_input_event(
     ensure_inline_handlers_for_event(vm, host, target, "input");
     let target_val = crate::state::with_state_mut(|state| state.wrap_node(vm, target));
     let event = crate::web_apis::create_event_obj(vm, host, "InputEvent", "input", true, false);
+    set_event_bool(vm, host, event, "composed", true);
     set_event_str(vm, host, event, "data", data);
     set_event_str(vm, host, event, "inputType", input_type);
     let _ = crate::dom_bindings::dispatch_event_on(
@@ -343,8 +394,81 @@ fn selection_for_target(page: &WavePage, node: NodeId, len: usize) -> (usize, us
     (start.min(end), start.max(end))
 }
 
+fn js_prop(vm: &mut Vm, host: &mut WaveWindHost, obj: Value, name: &str) -> Option<Value> {
+    let atom = vm.intern(name);
+    wind::vm::get_property(vm, host, obj, atom).ok()
+}
+
+fn call_js_method(
+    vm: &mut Vm,
+    host: &mut WaveWindHost,
+    obj: Value,
+    name: &str,
+    args: &[Value],
+) -> Option<Value> {
+    let func = js_prop(vm, host, obj, name)?;
+    if !wind::vm::is_callable(vm, func) {
+        return None;
+    }
+    vm.call_value(func, obj, args, host).ok()
+}
+
+fn contenteditable_target(host: &WaveWindHost, target: NodeId) -> bool {
+    let state = host.state.borrow();
+    let page = &state.page;
+    let tag = local_name_string(page, target);
+    tag != "input" && tag != "textarea" && is_editable(page, target)
+}
+
+fn append_text_in_target(host: &mut WaveWindHost, target: NodeId, text: &str) -> bool {
+    let mut state = host.state.borrow_mut();
+    let page = &mut state.page;
+    if !is_editable(page, target) {
+        return false;
+    }
+    let current = page.text_content(target);
+    page.set_text_content(target, &format!("{current}{text}"));
+    true
+}
+
+fn insert_text_in_contenteditable(
+    vm: &mut Vm,
+    host: &mut WaveWindHost,
+    target: NodeId,
+    text: &str,
+) -> bool {
+    let selection = crate::web_apis::get_selection(vm, host);
+    let count = js_prop(vm, host, selection, "rangeCount")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    if count <= 0.0 {
+        return append_text_in_target(host, target, text);
+    }
+    let Some(range) = call_js_method(vm, host, selection, "getRangeAt", &[Value::from_i32(0)])
+    else {
+        return append_text_in_target(host, target, text);
+    };
+    let inside = js_prop(vm, host, range, "commonAncestorContainer")
+        .and_then(|v| crate::state::WaveWindState::unwrap_node(vm, v))
+        .is_some_and(|node| with_state(|s| node == target || s.page.contains(target, node)));
+    if !inside {
+        return append_text_in_target(host, target, text);
+    }
+    let _ = call_js_method(vm, host, range, "deleteContents", &[]);
+    let text_node = with_state_mut(|s| s.page.create_text_node(text));
+    let node_val = {
+        let mut state = host.state.borrow_mut();
+        state.wrap_node(vm, text_node)
+    };
+    call_js_method(vm, host, range, "insertNode", &[node_val]).is_some()
+}
+
 fn insert_text_at_target(vm: &mut Vm, host: &mut WaveWindHost, target: NodeId, text: &str) -> bool {
-    let changed = insert_text_in_target(host, target, text);
+    let changed = if contenteditable_target(host, target) {
+        insert_text_in_contenteditable(vm, host, target, text)
+    } else {
+        insert_text_in_target(host, target, text)
+    };
     if changed {
         dispatch_input_event(vm, host, target, text, "insertText");
     }
@@ -1215,15 +1339,18 @@ fn dispatch_mouse_action(
     let mut outcome = NavOutcome::default();
     match event_type {
         "mousePressed" => {
+            let _ = dispatch_pointer_event_on(vm, host, target, "pointerdown", data);
             let _ = dispatch_mouse_event_on(vm, host, target, "mousedown", data);
         }
         "mouseReleased" => {
+            let _ = dispatch_pointer_event_on(vm, host, target, "pointerup", data);
             let _ = dispatch_mouse_event_on(vm, host, target, "mouseup", data);
             if !suppress_click && data.button == 0 {
                 outcome = click_target(vm, host, target, data);
             }
         }
         "mouseMoved" => {
+            let _ = dispatch_pointer_event_on(vm, host, target, "pointermove", data);
             let _ = dispatch_mouse_event_on(vm, host, target, "mousemove", data);
         }
         "click" => {
