@@ -163,7 +163,7 @@ impl Parser<'_> {
         let mut bok = ok;
         if bok {
             if is_arrow && !self.at_punct(Punct::LBrace) {
-                bok = self.pp_assign(pp, save.allow_in)?.is_some();
+                bok = self.pp_assign(pp, save.allow_in).is_some();
             } else if self.eat_punct(Punct::LBrace)? {
                 if let Some(hs) = self.pp_body_stmts(pp, &pnames)? {
                     if hs && !simple {
@@ -236,7 +236,7 @@ impl Parser<'_> {
             pp!(self.pp_pat(pp, names, BindMode::Param));
             if !rest && self.eat_punct(Punct::Assign)? {
                 *simple = false;
-                if self.pp_assign(pp, true)?.is_none() {
+                if self.pp_assign(pp, true).is_none() {
                     return Ok(false);
                 }
             }

@@ -935,3 +935,48 @@ fn prescan_swar_handles_all_offsets_and_prop_iife() {
     let (prog, _) = parse_lazy(&src, 64).expect("prop iife");
     assert!(!prog.arena.functions[0].lazy.has(LazyBits::PREPARSED));
 }
+
+#[test]
+fn preparse_postfix_update_expr_errors_and_arrows() {
+    let exp = "function f(a, b) { return a++ ** b + a-- ** b; } f(2, 3)";
+    let (prog, _) = parse_lazy(exp, 1).expect("postfix exp");
+    assert!(prog.arena.functions[0].lazy.has(LazyBits::PREPARSED));
+    assert_eq!(forced_engine().eval_script(exp).expect("eval"), "35");
+    let pre = "function f(a, b) { return ++a ** b; } f(2, 3)";
+    let (prog, _) = parse_lazy(pre, 1).expect("prefix update exp");
+    assert!(prog.arena.functions[0].lazy.has(LazyBits::PREPARSED));
+    assert_eq!(forced_engine().eval_script(pre).expect("eval pre"), "27");
+    assert!(parse_lazy("function f(a, b) { return -a ** b; }", 1).is_err());
+    for bad in [
+        "function f() { return (1 + ); }",
+        "function f() { return foo(1, 2; }",
+        "function f() { 'use strict'; return 010; }",
+        "function f() { 'use strict'; let x = implements; return x; }",
+        "function f() { return a\n=> 1; }",
+    ] {
+        assert!(parse_lazy(bad, 1).is_err(), "{bad}");
+    }
+    let g = "function g(async) { let a = 1; let b = a == 1 ? (x=>x+1)(a) : 0; let c = (x => x + 2)(b); let d = async + c; let o = { get v() { return d; }, k: 4, m() { return 5; } }; return o.v + o.k + o.m(); } g(10)";
+    let (prep, pa) = parse_lazy(g, 1).expect("prep g");
+    let (full, fa) = parse_lazy(g, 0).expect("full g");
+    assert!(prep.arena.functions[0].lazy.has(LazyBits::PREPARSED));
+    assert_eq!(
+        free_names(&prep, &prep.arena.functions[0], &pa),
+        free_names(&full, &full.arena.functions[0], &fa)
+    );
+    assert_eq!(forced_engine().eval_script(g).expect("eval g"), "23");
+}
+
+#[test]
+fn preparse_deep_nesting_matches_limit() {
+    let deep = format!(
+        "function f() {{ return {}1{}; }}",
+        "(".repeat(8000),
+        ")".repeat(8000)
+    );
+    let err = parse_lazy(&deep, 1).expect_err("deep nesting must fail");
+    assert_eq!(
+        err.message.as_str(),
+        "Maximum parser nesting depth exceeded"
+    );
+}

@@ -6,7 +6,7 @@
 
 use super::Parser;
 use super::lexer::{Kw, Token, TokenKind};
-use super::{PError, kw_name, punct_name};
+use super::{PError, PResult, kw_name, punct_name};
 use crate::atom::{Atom, AtomTable};
 use crate::error::Span;
 
@@ -43,6 +43,45 @@ pub(super) fn undeclared_private(atoms: &AtomTable, name: Atom, span: Span) -> P
 }
 
 impl Parser<'_> {
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn depth_limit_error(&self, span: Span) -> PError {
+        let kind = crate::nesting::limit_error_kind();
+        PError::new(kind, "Maximum parser nesting depth exceeded").with_span(span)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn push_depth_slow(&mut self, next: u32, span: Span) -> PResult<()> {
+        if crate::nesting::check_level_slow(next) {
+            self.safe_depth = crate::nesting::safe_limit();
+            return Ok(());
+        }
+        self.depth -= 1;
+        Err(self.depth_limit_error(span))
+    }
+
+    #[inline]
+    pub(crate) fn try_push_depth(&mut self) -> bool {
+        let next = self.depth + 1;
+        if next <= self.safe_depth {
+            self.depth = next;
+            return true;
+        }
+        self.try_push_depth_slow(next)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn try_push_depth_slow(&mut self, next: u32) -> bool {
+        if crate::nesting::check_level_slow(next) {
+            self.safe_depth = crate::nesting::safe_limit();
+            self.depth = next;
+            return true;
+        }
+        false
+    }
+
     #[cold]
     pub(super) fn redeclared(&self, name: Atom, span: Span) -> PError {
         redeclared(self.atoms, name, span)
