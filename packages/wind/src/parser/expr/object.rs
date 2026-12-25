@@ -62,6 +62,18 @@ pub(crate) fn is_property_key_start(kind: TokenKind, allow_private: bool) -> boo
 }
 
 impl Parser<'_> {
+    fn is_webpack_module_key(&self, key: &PropKey) -> bool {
+        match key {
+            PropKey::Number(_) => true,
+            PropKey::String(id) => {
+                let units = self.arena.strings.units(*id);
+                units.starts_with(&[u16::from(b'.'), u16::from(b'/')])
+                    || units.starts_with(&[u16::from(b'.'), u16::from(b'.'), u16::from(b'/')])
+            }
+            _ => false,
+        }
+    }
+
     /// Parses the `async`, `get`, `set` and `*` modifiers before a method or field key.
     #[optimize(size)]
     pub(crate) fn parse_method_modifiers(
@@ -226,7 +238,8 @@ impl Parser<'_> {
                 allow_super_call: false,
                 strict_override: None,
                 arity: method_arity(kind),
-                lazy_preparse: !matches!(parsed.key, PropKey::Computed(_) | PropKey::Number(_)),
+                lazy_preparse: !matches!(parsed.key, PropKey::Computed(_))
+                    && !self.is_webpack_module_key(&parsed.key),
             })?;
             return Ok(self.arena.push_prop(PropAst::Method {
                 key: parsed.key,
@@ -237,7 +250,7 @@ impl Parser<'_> {
         if self.at_punct(Punct::Colon) {
             self.bump()?;
             let value = self.parse_assignment_expression()?;
-            if matches!(parsed.key, PropKey::Number(_)) {
+            if self.is_webpack_module_key(&parsed.key) {
                 self.mark_immediate_function(value);
             }
             let key = self.normalize_proto_key(parsed.key);
