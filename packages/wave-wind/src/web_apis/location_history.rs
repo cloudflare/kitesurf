@@ -7,18 +7,19 @@
 use url::Url;
 use wind::error::JsError;
 use wind::host::{HostHooks, PropDesc};
-use wind::value::Value;
-use wind::vm::{Vm, define_own_property};
+use wind::value::{ObjectId, Value};
+use wind::vm::{Vm, define_own_property, get_element};
 
 use crate::state::{
-    install_accessor, install_ctor, install_data, install_method, make_js_array, make_proto,
-    type_error, with_state, with_state_mut,
+    SameDocNavRecord, install_accessor, install_ctor, install_data, install_method, make_js_array,
+    make_proto, type_error, with_state, with_state_mut,
 };
 use crate::strings::intern_js_str;
 
 use super::helpers::{
-    arg, arg_string, get_hidden, global_object_id, illegal_constructor, new_object_with_proto,
-    set_hidden, set_prop_named, str_value, this_obj, value_to_number, value_to_string,
+    arg, arg_string, array_len, get_hidden, get_prop_named, global_object_id, illegal_constructor,
+    is_array_value, json_parse, new_object_with_proto, set_hidden, set_prop_named, str_value,
+    this_obj, value_to_number, value_to_string,
 };
 use super::event_init::create_event_obj;
 use super::event_dispatch::dispatch_window_event_value;
@@ -55,6 +56,23 @@ pub(super) fn location_href_getter(
     Ok(str_value(vm, &text))
 }
 
+fn record_hash_navigation(old_url: &str, new_url: &Url) {
+    with_state_mut(|s| {
+        s.url = new_url.clone();
+        s.history_stack.truncate(s.history_index + 1);
+        s.history_stack.push((new_url.to_string(), Value::NULL));
+        s.history_index = s.history_stack.len() - 1;
+        s.same_doc_navigations.push(SameDocNavRecord {
+            url: new_url.to_string(),
+            previous_url: old_url.to_owned(),
+            navigation_type: "fragment",
+            kind: "hash",
+            history_handling: None,
+            history_delta: None,
+        });
+    });
+}
+
 pub(super) fn location_href_setter(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -71,9 +89,23 @@ pub(super) fn location_href_setter(
     old_no_frag.set_fragment(None);
     let mut new_no_frag = new_url.clone();
     new_no_frag.set_fragment(None);
-    with_state_mut(|s| s.url = new_url.clone());
     if old_no_frag == new_no_frag && old_url != new_url {
+        record_hash_navigation(old_url.as_str(), &new_url);
         dispatch_hashchange(vm, host, old_url.as_str(), new_url.as_str())?;
+        return Ok(Value::UNDEFINED);
+    }
+    if old_url != new_url {
+        with_state_mut(|s| {
+            s.url = new_url.clone();
+            s.same_doc_navigations.push(SameDocNavRecord {
+                url: new_url.to_string(),
+                previous_url: old_url.to_string(),
+                navigation_type: "other",
+                kind: "navigate",
+                history_handling: None,
+                history_delta: None,
+            });
+        });
     }
     Ok(Value::UNDEFINED)
 }
@@ -190,8 +222,8 @@ pub(super) fn location_hash_setter(
     } else {
         new_url.set_fragment(Some(fragment));
     }
-    with_state_mut(|s| s.url = new_url.clone());
     if old_url != new_url {
+        record_hash_navigation(old_url.as_str(), &new_url);
         dispatch_hashchange(vm, host, old_url.as_str(), new_url.as_str())?;
     }
     Ok(Value::UNDEFINED)
@@ -387,7 +419,10 @@ pub(super) fn history_length_getter(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     Ok(Value::from_u32(with_state(|s| {
-        s.history_stack.len() as u32
+        let length = s
+            .history_length_override
+            .unwrap_or(s.history_before + s.history_stack.len() + s.history_after);
+        length as u32
     })))
 }
 
@@ -462,6 +497,7 @@ pub(super) fn history_push_state(
     let state_value = arg(args, 0);
     let target = history_target_url(vm, host, args)?;
     with_state_mut(|s| {
+        let previous_url = s.url.to_string();
         s.history_stack.truncate(s.history_index + 1);
         let url_string = match &target {
             Some((text, _)) => text.clone(),
@@ -472,6 +508,17 @@ pub(super) fn history_push_state(
         if let Some((_, url)) = &target {
             s.url = url.clone();
         }
+        if let Some(length) = s.history_length_override {
+            s.history_length_override = Some(length + 1);
+        }
+        s.same_doc_navigations.push(SameDocNavRecord {
+            url: s.url.to_string(),
+            previous_url,
+            navigation_type: "historyApi",
+            kind: "pushState",
+            history_handling: None,
+            history_delta: None,
+        });
     });
     Ok(Value::UNDEFINED)
 }
@@ -485,6 +532,7 @@ pub(super) fn history_replace_state(
     let state_value = arg(args, 0);
     let target = history_target_url(vm, host, args)?;
     with_state_mut(|s| {
+        let previous_url = s.url.to_string();
         let url_string = match &target {
             Some((text, _)) => text.clone(),
             None => s.url.to_string(),
@@ -496,8 +544,34 @@ pub(super) fn history_replace_state(
         if let Some((_, url)) = &target {
             s.url = url.clone();
         }
+        if s.url.to_string() != previous_url {
+            s.same_doc_navigations.push(SameDocNavRecord {
+                url: s.url.to_string(),
+                previous_url,
+                navigation_type: "historyApi",
+                kind: "replaceState",
+                history_handling: None,
+                history_delta: None,
+            });
+        }
     });
     Ok(Value::UNDEFINED)
+}
+
+fn hash_part_differs(old_url: &str, new_url: &str) -> bool {
+    if old_url == new_url {
+        return false;
+    }
+    let old = Url::parse(old_url).ok();
+    let new = Url::parse(new_url).ok();
+    match (old, new) {
+        (Some(mut old), Some(mut new)) => {
+            old.set_fragment(None);
+            new.set_fragment(None);
+            old == new
+        }
+        _ => false,
+    }
 }
 
 pub(super) fn history_go_delta(
@@ -512,8 +586,12 @@ pub(super) fn history_go_delta(
         let len = s.history_stack.len() as i64;
         let target = s.history_index as i64 + delta;
         if target < 0 || target >= len {
+            if let Ok(delta32) = i32::try_from(delta) {
+                s.pending_history_traversals.push(delta32);
+            }
             return None;
         }
+        let previous_url = s.url.to_string();
         s.history_index = target as usize;
         let entry = s.history_stack.get(s.history_index).cloned();
         if let Some((ref url_text, _)) = entry
@@ -521,13 +599,26 @@ pub(super) fn history_go_delta(
         {
             s.url = url;
         }
-        entry
+        let new_url = s.url.to_string();
+        s.same_doc_navigations.push(SameDocNavRecord {
+            url: new_url,
+            previous_url: previous_url.clone(),
+            navigation_type: "fragment",
+            kind: "traverse",
+            history_handling: None,
+            history_delta: i32::try_from(delta).ok(),
+        });
+        Some((entry, previous_url))
     });
-    if let Some((_, state_value)) = moved {
+    if let Some((Some((_, state_value)), previous_url)) = moved {
+        let new_url = with_state(|s| s.url.to_string());
         let event = create_event_obj(vm, host, "PopStateEvent", "popstate", false, false);
         if event.is_object() {
             let _ = set_prop_named(vm, host, event, "state", state_value);
             let _ = dispatch_window_event_value(vm, host, event);
+        }
+        if hash_part_differs(&previous_url, &new_url) {
+            dispatch_hashchange(vm, host, previous_url.as_str(), new_url.as_str())?;
         }
     }
     Ok(Value::UNDEFINED)
@@ -561,6 +652,114 @@ pub(super) fn history_forward(
     history_go_delta(vm, host, 1)
 }
 
+fn ks_seed_history(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let entries = arg(args, 0);
+    let index = value_to_number(vm, host, arg(args, 1))
+        .unwrap_or(0.0)
+        .max(0.0) as usize;
+    let before = value_to_number(vm, host, arg(args, 2))
+        .unwrap_or(0.0)
+        .max(0.0) as usize;
+    let after = value_to_number(vm, host, arg(args, 3))
+        .unwrap_or(0.0)
+        .max(0.0) as usize;
+    let mut stack: Vec<(String, Value)> = Vec::new();
+    if is_array_value(vm, host, entries) {
+        let len = array_len(vm, host, entries);
+        for i in 0..len {
+            let item = get_element(vm, host, entries, Value::from_i32(i as i32))?;
+            let url = get_prop_named(vm, host, item, "url")
+                .ok()
+                .and_then(|v| value_to_string(vm, host, v).ok())
+                .unwrap_or_default();
+            let state_value = get_prop_named(vm, host, item, "state")
+                .ok()
+                .and_then(|v| {
+                    if v.is_string() {
+                        let text = value_to_string(vm, host, v).ok()?;
+                        json_parse(vm, host, &text).ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(Value::NULL);
+            stack.push((url, state_value));
+        }
+    }
+    with_state_mut(|s| {
+        if !stack.is_empty() {
+            let last = stack.len() - 1;
+            s.history_index = index.min(last);
+            s.history_stack = stack;
+            if let Ok(url) = Url::parse(&s.history_stack[s.history_index].0) {
+                s.url = url;
+            }
+        }
+        s.history_before = before;
+        s.history_after = after;
+        s.init_scripts
+            .retain(|script| !script.starts_with("if (typeof __ksSeedHistory ==="));
+    });
+    Ok(Value::UNDEFINED)
+}
+
+fn ks_traverse_history(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let delta = value_to_number(vm, host, arg(args, 0)).unwrap_or(0.0) as i64;
+    let url = arg_string(vm, host, args, 1)?;
+    if delta == 0 {
+        return Ok(Value::FALSE);
+    }
+    let matches = with_state(|s| {
+        let target = s.history_index as i64 + delta;
+        if target < 0 || target >= s.history_stack.len() as i64 {
+            return false;
+        }
+        s.history_stack
+            .get(target as usize)
+            .is_some_and(|(entry_url, _)| entry_url == &url)
+    });
+    if !matches {
+        return Ok(Value::FALSE);
+    }
+    history_go_delta(vm, host, delta)?;
+    Ok(Value::TRUE)
+}
+
+fn ks_set_history_length(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let length = value_to_number(vm, host, arg(args, 0)).unwrap_or(0.0);
+    with_state_mut(|s| {
+        s.history_length_override = Some(length.max(0.0) as usize);
+    });
+    Ok(Value::UNDEFINED)
+}
+
+fn install_history_hook(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    global: ObjectId,
+    name: &str,
+    func: wind::vm::NativeFnPtr,
+) {
+    let atom = vm.intern(name);
+    let value = vm.register_native(atom, func);
+    install_data(vm, host, global, name, value, true, false, true);
+}
+
 pub(super) fn install_history(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let proto = make_proto(vm, None);
     install_ctor(vm, host, "History", proto, illegal_constructor);
@@ -591,5 +790,14 @@ pub(super) fn install_history(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         true,
         true,
         true,
+    );
+    install_history_hook(vm, host, global, "__ksSeedHistory", ks_seed_history);
+    install_history_hook(vm, host, global, "__ksTraverseHistory", ks_traverse_history);
+    install_history_hook(
+        vm,
+        host,
+        global,
+        "__ksSetHistoryLength",
+        ks_set_history_length,
     );
 }

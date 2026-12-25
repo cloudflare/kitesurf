@@ -728,6 +728,17 @@ impl ObserverRegistry {
     }
 }
 
+/// One same-document navigation record awaiting upstream host reporting.
+#[derive(Clone, Debug)]
+pub struct SameDocNavRecord {
+    pub url: String,
+    pub previous_url: String,
+    pub navigation_type: &'static str,
+    pub kind: &'static str,
+    pub history_handling: Option<&'static str>,
+    pub history_delta: Option<i32>,
+}
+
 /// Complete per-page Drop-V8 runtime state.
 pub type FetchHook = Box<dyn FnMut(&str, &str) -> Option<FetchResponse>>;
 
@@ -751,6 +762,13 @@ pub struct WaveWindState {
     pub session_storage: FxHashMap<String, String>,
     pub history_stack: Vec<(String, Value)>,
     pub history_index: usize,
+    pub history_before: usize,
+    pub history_after: usize,
+    pub history_length_override: Option<usize>,
+    /// Same-document navigation records awaiting host event drain.
+    pub same_doc_navigations: Vec<SameDocNavRecord>,
+    /// History traversal deltas that leave the local history stack.
+    pub pending_history_traversals: Vec<i32>,
     pub console_logs: Vec<String>,
     /// Console messages with their level (`log`, `warn`, ...) for host event draining.
     pub console_entries: Vec<(String, String)>,
@@ -814,6 +832,11 @@ impl WaveWindState {
             session_storage: FxHashMap::default(),
             history_stack: vec![("about:blank".to_owned(), Value::NULL)],
             history_index: 0,
+            history_before: 0,
+            history_after: 0,
+            history_length_override: None,
+            same_doc_navigations: Vec::new(),
+            pending_history_traversals: Vec::new(),
             console_logs: Vec::new(),
             console_entries: Vec::new(),
             cookie_writes: Vec::new(),

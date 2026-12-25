@@ -5,6 +5,8 @@
 //! Phase 1 CDP dispatch for the Drop-V8 wave-wind engine.
 //! Uses only public engine/state/trait APIs and a tiny self-contained JSON codec.
 
+mod accessibility;
+mod css_query;
 mod dispatch;
 mod dom;
 mod host_bridge;

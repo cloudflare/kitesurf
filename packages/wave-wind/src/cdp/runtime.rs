@@ -10,8 +10,9 @@ use wind::heap::{ObjHeader, ObjectKind, PromiseState, SlabClass};
 use wind::value::Value;
 use wind::vm::{
     Vm, delete_property, get_own_property_desc, get_property, is_callable, own_enumerable_keys,
-    set_property,
+    own_property_keys, set_property,
 };
+use wind::{ErrorKind, JsError, PropDesc};
 
 use crate::state::{StateGuard, WaveWindHost, WaveWindState, make_js_array};
 use crate::strings::{intern_js_str, with_js_str};
@@ -134,10 +135,7 @@ fn format_remote_object_inner(
         ]);
     }
     if let Some(value) = val.as_bool() {
-        return json_obj(vec![
-            ("type", Json::String("boolean".to_owned())),
-            ("value", Json::Bool(value)),
-        ]);
+        return bool_remote(value);
     }
     if let Some(value) = val.as_f64() {
         return number_remote(value);
@@ -191,6 +189,13 @@ fn unserializable_number(text: &str) -> Json {
         ("type", Json::String("number".to_owned())),
         ("unserializableValue", Json::String(text.to_owned())),
         ("description", Json::String(text.to_owned())),
+    ])
+}
+
+fn bool_remote(value: bool) -> Json {
+    json_obj(vec![
+        ("type", Json::String("boolean".to_owned())),
+        ("value", Json::Bool(value)),
     ])
 }
 
@@ -362,6 +367,16 @@ fn runtime_ok(remote: Json) -> Json {
     json_obj(vec![("result", remote)])
 }
 
+const UNCAUGHT_PREFIX: &str = "uncaught exception: ";
+
+fn exception_response(text: String, remote: Json) -> Json {
+    let details = json_obj(vec![
+        ("text", Json::String(text)),
+        ("exception", remote.clone()),
+    ]);
+    json_obj(vec![("result", remote), ("exceptionDetails", details)])
+}
+
 fn exception_result(text: &str) -> Json {
     let remote = json_obj(vec![
         ("type", Json::String("object".to_owned())),
@@ -369,11 +384,117 @@ fn exception_result(text: &str) -> Json {
         ("className", Json::String("Error".to_owned())),
         ("description", Json::String(text.to_owned())),
     ]);
-    let details = json_obj(vec![
-        ("text", Json::String(text.to_owned())),
-        ("exception", remote.clone()),
+    exception_response(text.to_owned(), remote)
+}
+
+fn exception_from_error(err: &JsError) -> Json {
+    let message = err.message.as_str();
+    if let Some((text, remote)) = primitive_exception(message) {
+        return exception_response(text, remote);
+    }
+    if err.kind == ErrorKind::Error && err.stack.is_none() {
+        let remote = json_obj(vec![
+            ("type", Json::String("string".to_owned())),
+            ("value", Json::String(message.to_owned())),
+        ]);
+        return exception_response(message.to_owned(), remote);
+    }
+    let text = format!("{err}");
+    let remote = json_obj(vec![
+        ("type", Json::String("object".to_owned())),
+        ("subtype", Json::String("error".to_owned())),
+        ("className", Json::String(kind_name(err.kind).to_owned())),
+        ("description", Json::String(text.clone())),
     ]);
-    json_obj(vec![("result", remote), ("exceptionDetails", details)])
+    exception_response(text, remote)
+}
+
+fn primitive_exception(message: &str) -> Option<(String, Json)> {
+    let rest = message.strip_prefix(UNCAUGHT_PREFIX)?;
+    let (text, remote) = match rest {
+        "null" => (
+            "null".to_owned(),
+            json_obj(vec![
+                ("type", Json::String("object".to_owned())),
+                ("subtype", Json::String("null".to_owned())),
+                ("value", Json::Null),
+            ]),
+        ),
+        "undefined" => (
+            "undefined".to_owned(),
+            json_obj(vec![("type", Json::String("undefined".to_owned()))]),
+        ),
+        "bool(true)" => ("true".to_owned(), bool_remote(true)),
+        "bool(false)" => ("false".to_owned(), bool_remote(false)),
+        _ => numeric_primitive(rest).or_else(|| other_primitive(rest))?,
+    };
+    Some((text, remote))
+}
+
+fn numeric_primitive(rest: &str) -> Option<(String, Json)> {
+    if let Some(inner) = rest
+        .strip_prefix("i32(")
+        .and_then(|text| text.strip_suffix(')'))
+    {
+        let value = inner.parse::<i32>().ok()?;
+        return Some((inner.to_owned(), number_remote(f64::from(value))));
+    }
+    let inner = rest
+        .strip_prefix("f64(")
+        .and_then(|text| text.strip_suffix(')'))?;
+    let value = match inner {
+        "NaN" => f64::NAN,
+        "inf" => f64::INFINITY,
+        "-inf" => f64::NEG_INFINITY,
+        "-0" => -0.0,
+        _ => inner.parse::<f64>().ok()?,
+    };
+    let text = match inner {
+        "inf" => "Infinity".to_owned(),
+        "-inf" => "-Infinity".to_owned(),
+        _ => inner.to_owned(),
+    };
+    Some((text, number_remote(value)))
+}
+
+fn other_primitive(rest: &str) -> Option<(String, Json)> {
+    if let Some(inner) = rest
+        .strip_prefix("bigint(")
+        .and_then(|text| text.strip_suffix(')'))
+    {
+        let remote = json_obj(vec![
+            ("type", Json::String("bigint".to_owned())),
+            ("description", Json::String(inner.to_owned())),
+        ]);
+        return Some((inner.to_owned(), remote));
+    }
+    if rest.starts_with("object(") || rest.starts_with("string(") || rest.starts_with("symbol(") {
+        let remote = json_obj(vec![
+            ("type", Json::String("object".to_owned())),
+            ("description", Json::String(rest.to_owned())),
+        ]);
+        return Some((rest.to_owned(), remote));
+    }
+    None
+}
+
+fn kind_name(kind: ErrorKind) -> &'static str {
+    match kind {
+        ErrorKind::Error => "Error",
+        ErrorKind::SyntaxError => "SyntaxError",
+        ErrorKind::TypeError => "TypeError",
+        ErrorKind::ReferenceError => "ReferenceError",
+        ErrorKind::RangeError => "RangeError",
+        ErrorKind::UriError => "URIError",
+        ErrorKind::EvalError => "EvalError",
+        ErrorKind::AggregateError => "AggregateError",
+        ErrorKind::InternalError => "InternalError",
+    }
+}
+
+enum AwaitFailure {
+    Rejected(Value),
+    Text(String),
 }
 
 fn settle_await(
@@ -381,7 +502,7 @@ fn settle_await(
     host: &mut WaveWindHost,
     value: Value,
     await_promise: bool,
-) -> Result<Value, String> {
+) -> Result<Value, AwaitFailure> {
     if !await_promise {
         return Ok(value);
     }
@@ -394,7 +515,7 @@ fn settle_await(
                 return Ok(result);
             }
             Some((PromiseState::Rejected, reason)) => {
-                return Err(js_to_string(vm, host, reason));
+                return Err(AwaitFailure::Rejected(reason));
             }
             Some((PromiseState::Pending, _)) => {
                 let _ = crate::web_apis::drain_timers_and_microtasks(
@@ -404,7 +525,20 @@ fn settle_await(
             None => return Ok(value),
         }
     }
-    Err("awaitPromise did not settle in engine".to_owned())
+    Err(AwaitFailure::Text(
+        "awaitPromise did not settle in engine".to_owned(),
+    ))
+}
+
+fn await_exception(vm: &mut Vm, host: &mut WaveWindHost, failure: AwaitFailure) -> Json {
+    match failure {
+        AwaitFailure::Rejected(reason) => {
+            let remote = format_remote_object(vm, host, reason, false);
+            let text = js_to_string(vm, host, reason);
+            exception_response(text, remote)
+        }
+        AwaitFailure::Text(text) => exception_result(&text),
+    }
 }
 
 fn json_to_value(vm: &mut Vm, host: &mut WaveWindHost, json: &Json) -> Value {
@@ -493,7 +627,7 @@ pub(super) fn cdp_runtime_evaluate(engine: &mut crate::WaveWindEngine, params: &
     let vm = &mut engine.realm.vm;
     let value = match vm.eval_source(expression, &mut host) {
         Ok(value) => value,
-        Err(err) => return Ok(exception_result(&format!("{err}"))),
+        Err(err) => return Ok(exception_from_error(&err)),
     };
     vm.with_rooted([value], |vm| -> CdpResult {
         let _ = crate::web_apis::drain_timers_and_microtasks(vm, &mut host, 2048, true, 1000.0);
@@ -502,7 +636,7 @@ pub(super) fn cdp_runtime_evaluate(engine: &mut crate::WaveWindEngine, params: &
                 let remote = format_remote_object(vm, &mut host, result, return_by_value);
                 Ok(runtime_ok(remote))
             }
-            Err(text) => Ok(exception_result(&text)),
+            Err(failure) => Ok(await_exception(vm, &mut host, failure)),
         }
     })
 }
@@ -525,7 +659,7 @@ pub(super) fn cdp_runtime_call_function_on(
     let wrapped = format!("({function_declaration})");
     let func = match vm.eval_source(&wrapped, &mut host) {
         Ok(value) => value,
-        Err(err) => return Ok(exception_result(&format!("{err}"))),
+        Err(err) => return Ok(exception_from_error(&err)),
     };
     if !is_callable(&*vm, func) {
         return Ok(exception_result(
@@ -557,7 +691,7 @@ pub(super) fn cdp_runtime_call_function_on(
         }
         let result = match vm.call_value(func, this_val, &args, &mut host) {
             Ok(value) => value,
-            Err(err) => return Ok(exception_result(&format!("{err}"))),
+            Err(err) => return Ok(exception_from_error(&err)),
         };
         vm.root_temp(result);
         let _ = crate::web_apis::drain_timers_and_microtasks(vm, &mut host, 2048, true, 1000.0);
@@ -566,7 +700,7 @@ pub(super) fn cdp_runtime_call_function_on(
                 let remote = format_remote_object(vm, &mut host, value, return_by_value);
                 Ok(runtime_ok(remote))
             }
-            Err(text) => Ok(exception_result(&text)),
+            Err(failure) => Ok(await_exception(vm, &mut host, failure)),
         }
     })
 }
@@ -584,12 +718,57 @@ pub(super) fn cdp_runtime_release_object(
     Ok(json_obj(Vec::new()))
 }
 
+fn property_entry(
+    vm: &mut Vm,
+    host: &mut WaveWindHost,
+    name: &str,
+    desc: Option<PropDesc>,
+) -> Json {
+    let (enumerable, configurable) = match desc {
+        Some(desc) => (
+            desc.enumerable.unwrap_or(true),
+            desc.configurable.unwrap_or(true),
+        ),
+        None => (true, true),
+    };
+    let mut fields = vec![("name", Json::String(name.to_owned()))];
+    match desc {
+        Some(desc) if desc.is_accessor() => {
+            let get = desc.get.unwrap_or(Value::UNDEFINED);
+            let set = desc.set.unwrap_or(Value::UNDEFINED);
+            vm.root_temp(get);
+            vm.root_temp(set);
+            let get_remote = format_remote_object(vm, &mut *host, get, false);
+            let set_remote = format_remote_object(vm, &mut *host, set, false);
+            fields.push(("get", get_remote));
+            fields.push(("set", set_remote));
+        }
+        Some(desc) => {
+            let prop_value = desc.value.unwrap_or(Value::UNDEFINED);
+            vm.root_temp(prop_value);
+            let remote = format_remote_object(vm, &mut *host, prop_value, false);
+            fields.push(("value", remote));
+            fields.push(("writable", Json::Bool(desc.writable.unwrap_or(true))));
+        }
+        None => {
+            let remote = format_remote_object(vm, &mut *host, Value::UNDEFINED, false);
+            fields.push(("value", remote));
+            fields.push(("writable", Json::Bool(true)));
+        }
+    }
+    fields.push(("enumerable", Json::Bool(enumerable)));
+    fields.push(("configurable", Json::Bool(configurable)));
+    fields.push(("isOwn", Json::Bool(true)));
+    json_obj(fields)
+}
+
 pub(super) fn cdp_runtime_get_properties(
     engine: &mut crate::WaveWindEngine,
     params: &Json,
 ) -> CdpResult {
     let object_id = require_str(params, "objectId")?;
-    let _own_only = opt_bool(params, "ownProperties").unwrap_or(false);
+    let own_properties = opt_bool(params, "ownProperties").unwrap_or(false);
+    let accessor_only = opt_bool(params, "accessorPropertiesOnly").unwrap_or(false);
     let mut host = WaveWindHost::new(Rc::clone(&engine.state));
     let _guard = StateGuard::enter(&engine.state);
     let vm = &mut engine.realm.vm;
@@ -600,38 +779,28 @@ pub(super) fn cdp_runtime_get_properties(
         ));
     };
     vm.with_rooted([value], |vm| -> CdpResult {
-        let keys = own_enumerable_keys(vm, &mut host, value)
-            .map_err(|err| CdpError::new(-32000, format!("{err}")))?;
+        let keys = if own_properties {
+            own_property_keys(vm, &mut host, value)
+        } else {
+            own_enumerable_keys(vm, &mut host, value)
+        }
+        .map_err(|err| CdpError::new(-32000, format!("{err}")))?;
         let names = keys
             .iter()
+            .filter(|key| key.is_string())
             .map(|&key| with_js_str(vm, key, |text| text.to_owned()))
             .collect::<Vec<_>>();
         let mut properties = Vec::with_capacity(names.len());
         for name in names {
-            let atom = vm.intern(&name);
-            let prop_value = get_property(vm, &mut host, value, atom).unwrap_or(Value::UNDEFINED);
-            let remote = format_remote_object(vm, &mut host, prop_value, false);
             let key_value = intern_js_str(vm, &name);
             vm.root_temp(key_value);
             let desc = get_own_property_desc(vm, &mut host, value, key_value)
                 .ok()
                 .flatten();
-            let (writable, enumerable, configurable) = match desc {
-                Some(desc) => (
-                    desc.writable.unwrap_or(true),
-                    desc.enumerable.unwrap_or(true),
-                    desc.configurable.unwrap_or(true),
-                ),
-                None => (true, true, true),
-            };
-            properties.push(json_obj(vec![
-                ("name", Json::String(name)),
-                ("value", remote),
-                ("writable", Json::Bool(writable)),
-                ("enumerable", Json::Bool(enumerable)),
-                ("configurable", Json::Bool(configurable)),
-                ("isOwn", Json::Bool(true)),
-            ]));
+            if accessor_only && !desc.as_ref().is_some_and(PropDesc::is_accessor) {
+                continue;
+            }
+            properties.push(property_entry(vm, &mut host, &name, desc));
         }
         Ok(json_obj(vec![
             ("result", Json::Array(properties)),

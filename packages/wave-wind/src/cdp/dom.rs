@@ -17,7 +17,8 @@ use crate::state::{StateGuard, WaveWindHost, WaveWindState};
 use crate::traits::{WaveDocument, WaveElement, WaveGeometry, WaveNode, WavePage};
 
 use super::dispatch::{
-    opt_f64, opt_i64, opt_str, optional_scope_node, raw_node_id_param, require_node, require_str,
+    node_id_list, opt_f64, opt_i64, opt_str, optional_scope_node, raw_node_id_param, require_node,
+    require_str,
 };
 use super::json::{CdpError, CdpResult, Json, json_obj};
 use super::runtime::{format_remote_object, lookup_remote_object};
@@ -795,4 +796,56 @@ pub(super) fn cdp_css_get_inline_styles_for_node(
         ("cssProperties", Json::Array(properties)),
     ]);
     Ok(json_obj(vec![("inlineStyle", inline_style)]))
+}
+
+pub(super) fn cdp_node_ancestors(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpResult {
+    let ids = node_id_list(params, "nodeIds");
+    let state = engine.state.borrow();
+    let page = &state.page;
+    let mut seen = rustc_hash::FxHashSet::default();
+    let mut ancestor_ids = Vec::new();
+    for node in ids {
+        let mut chain = Vec::new();
+        let mut current = node;
+        while let Some(parent) = page.parent_node(current) {
+            if !seen.insert(parent) {
+                break;
+            }
+            chain.push(parent);
+            current = parent;
+        }
+        for id in chain.into_iter().rev() {
+            ancestor_ids.push(Json::Number(f64::from(id.raw())));
+        }
+    }
+    Ok(json_obj(vec![("ancestorIds", Json::Array(ancestor_ids))]))
+}
+
+fn child_list_json(page: &WavePage, node: NodeId, depth: i64) -> Option<Json> {
+    page.doc.links(node)?;
+    let nodes = if depth == 0 {
+        Vec::new()
+    } else {
+        let child_depth = if depth < 0 { -1 } else { depth - 1 };
+        page.child_nodes(node)
+            .into_iter()
+            .map(|child| serialize_node(page, child, child_depth, None))
+            .collect()
+    };
+    Some(json_obj(vec![
+        ("parentId", Json::Number(f64::from(node.raw()))),
+        ("nodes", Json::Array(nodes)),
+    ]))
+}
+
+pub(super) fn cdp_child_node_lists(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpResult {
+    let ids = node_id_list(params, "nodeIds");
+    let depth = opt_i64(params, "depth").unwrap_or(-1);
+    let state = engine.state.borrow();
+    let page = &state.page;
+    let lists = ids
+        .into_iter()
+        .filter_map(|node| child_list_json(page, node, depth))
+        .collect();
+    Ok(json_obj(vec![("lists", Json::Array(lists))]))
 }

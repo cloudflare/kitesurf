@@ -957,8 +957,9 @@ export function pageScriptResultToCdp(
     res.type === "bigint" ||
     res.type === "undefined";
   const wantValue = isPrimitiveType || returnByValue;
+  const hasUnserializable = typeof res.unserializableValue === "string";
   // The page realm can replace JSON.stringify, so the reply's value text may not be a string.
-  if (wantValue && typeof res.valueJson === "string") {
+  if (wantValue && !hasUnserializable && typeof res.valueJson === "string") {
     if (!valueJsonWithinLimit(res.valueJson)) {
       const error: Protocol.Runtime.RemoteObject = {
         type: "object",
@@ -982,6 +983,11 @@ export function pageScriptResultToCdp(
     } catch {}
   }
   if (res.subtype === "null") remote.value = null;
+  if (typeof res.unserializableValue === "string") {
+    delete remote.value;
+    remote.unserializableValue = res.unserializableValue;
+    if (!remote.description) remote.description = res.unserializableValue;
+  }
 
   // Chrome sends an object or a function by value as its type and value alone, and never
   // describes undefined or null; a client comparing replies sees any extra field as a difference.
@@ -1037,6 +1043,11 @@ function consoleArgToRemote(arg: PackedResult): Protocol.Runtime.RemoteObject {
     } catch {}
   }
   if (arg.subtype === "null") remote.value = null;
+  if (typeof arg.unserializableValue === "string") {
+    delete remote.value;
+    remote.unserializableValue = arg.unserializableValue;
+    if (!remote.description) remote.description = arg.unserializableValue;
+  }
   return remote;
 }
 

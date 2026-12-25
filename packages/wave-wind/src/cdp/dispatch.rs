@@ -8,15 +8,22 @@ use wave_dom::NodeId;
 
 use crate::traits::{WaveDocument, WavePage};
 
+use super::accessibility::cdp_accessibility_tree;
+use super::css_query::{
+    cdp_enumerate_style_sheets, cdp_form_state_snapshot, cdp_get_ancestor_element_ids,
+    cdp_match_selector_list, cdp_not_rendered_node_ids, cdp_parse_style_sheet,
+    cdp_set_control_value_as_user,
+};
 use super::dom::{
-    cdp_css_get_computed_style_for_node, cdp_css_get_inline_styles_for_node, cdp_dom_describe_node,
-    cdp_dom_focus, cdp_dom_get_attributes, cdp_dom_get_box_model, cdp_dom_get_content_quads,
-    cdp_dom_get_document, cdp_dom_get_node_for_location, cdp_dom_get_outer_html,
-    cdp_dom_query_selector, cdp_dom_query_selector_all, cdp_dom_remove_attribute,
-    cdp_dom_remove_node, cdp_dom_request_node, cdp_dom_resolve_node,
+    cdp_child_node_lists, cdp_css_get_computed_style_for_node, cdp_css_get_inline_styles_for_node,
+    cdp_dom_describe_node, cdp_dom_focus, cdp_dom_get_attributes, cdp_dom_get_box_model,
+    cdp_dom_get_content_quads, cdp_dom_get_document, cdp_dom_get_node_for_location,
+    cdp_dom_get_outer_html, cdp_dom_query_selector, cdp_dom_query_selector_all,
+    cdp_dom_remove_attribute, cdp_dom_remove_node, cdp_dom_request_node, cdp_dom_resolve_node,
     cdp_dom_scroll_into_view_if_needed, cdp_dom_set_attribute_value,
     cdp_emulation_set_device_metrics_override, cdp_emulation_set_emulated_media,
-    cdp_page_get_frame_tree, cdp_page_get_layout_metrics, cdp_page_set_document_content,
+    cdp_node_ancestors, cdp_page_get_frame_tree, cdp_page_get_layout_metrics,
+    cdp_page_set_document_content,
 };
 use super::input::{cdp_input_dispatch_key_event, cdp_input_dispatch_mouse_event, input_insert_text};
 use super::json::{CdpError, Json, error_response, ok_response, parse_json};
@@ -72,6 +79,16 @@ pub fn dispatch_cdp(engine: &mut crate::WaveWindEngine, method: &str, params_jso
         "Input.dispatchMouseEvent" => cdp_input_dispatch_mouse_event(engine, &params),
         "Input.dispatchKeyEvent" => cdp_input_dispatch_key_event(engine, &params),
         "Input.insertText" => input_insert_text(engine, &params),
+        "__ks.nodeAncestors" => cdp_node_ancestors(engine, &params),
+        "__ks.childNodeLists" => cdp_child_node_lists(engine, &params),
+        "__ks.getAncestorElementIds" => cdp_get_ancestor_element_ids(engine, &params),
+        "__ks.matchSelectorList" => cdp_match_selector_list(engine, &params),
+        "__ks.enumerateStyleSheets" => cdp_enumerate_style_sheets(engine, &params),
+        "__ks.parseStyleSheet" => cdp_parse_style_sheet(engine, &params),
+        "__ks.notRenderedNodeIds" => cdp_not_rendered_node_ids(engine, &params),
+        "__ks.formStateSnapshot" => cdp_form_state_snapshot(engine, &params),
+        "__ks.setControlValueAsUser" => cdp_set_control_value_as_user(engine, &params),
+        "__ks.accessibilityTree" => cdp_accessibility_tree(engine, &params),
         "__ks.enableAsyncFetch"
         | "__ks.deliverFetch"
         | "__ks.drainHostEvents"
@@ -111,6 +128,17 @@ pub(super) fn opt_i64(params: &Json, key: &str) -> Option<i64> {
 
 pub(super) fn opt_bool(params: &Json, key: &str) -> Option<bool> {
     params.get(key).and_then(Json::as_bool)
+}
+
+pub(super) fn node_id_list(params: &Json, key: &str) -> Vec<NodeId> {
+    let Some(Json::Array(items)) = params.get(key) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(Json::as_u32)
+        .filter_map(NodeId::from_raw)
+        .collect()
 }
 
 pub(super) fn raw_node_id_param(params: &Json) -> Option<u32> {

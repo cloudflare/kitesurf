@@ -242,6 +242,10 @@ class RetainedPageScriptSession extends RpcTarget {
     this.referrer = typeof b.referrer === "string" ? b.referrer : "";
     this.pendingConsole = [];
     this.pendingCookieWrites = [];
+    this.pendingExceptions = [];
+    this.pendingUpstream = [];
+    this.bufferedSameDocNavs = [];
+    this.bufferingNavs = false;
     this.queue = Promise.resolve();
     this.wasm = createWasm();
     this.inited = false;
@@ -359,12 +363,21 @@ class RetainedPageScriptSession extends RpcTarget {
     this.wasm.init(vw, vh);
     this.inited = true;
     this.ksCall("__ks.enableAsyncFetch", { enabled: true });
-    const hasInit = this.initScripts.length > 0 || this.userAgent !== "" || this.referrer !== "";
-    if (!hasInit) return;
-    const params = { scripts: this.initScripts.slice() };
-    if (this.userAgent) params.userAgent = this.userAgent;
-    if (this.referrer) params.referrer = this.referrer;
-    this.ksCall("__ks.setInitScripts", params);
+  }
+
+  emitUpstream(event, params) {
+    this.pendingUpstream.push({ event, params });
+  }
+
+  async sendUpstreamQueue() {
+    if (this.pendingUpstream.length === 0) return;
+    const items = this.pendingUpstream.splice(0);
+    if (!this.upstream) return;
+    for (const msg of items) {
+      try {
+        await this.upstream(msg);
+      } catch {}
+    }
   }
 
   absorbHostEvents(events) {
@@ -397,6 +410,41 @@ class RetainedPageScriptSession extends RpcTarget {
     }
     const bindings = Array.isArray(events.bindings) ? events.bindings : [];
     count += bindings.length;
+    const navs = Array.isArray(events.sameDocumentNavigations)
+      ? events.sameDocumentNavigations
+      : [];
+    for (const nav of navs) {
+      if (!nav || typeof nav !== "object") continue;
+      if (this.bufferingNavs) {
+        this.bufferedSameDocNavs.push(nav);
+      } else {
+        this.emitUpstream("kitesurf.navigatedWithinDocument", nav);
+      }
+      count += 1;
+    }
+    const traversals = Array.isArray(events.historyTraversals) ? events.historyTraversals : [];
+    for (const delta of traversals) {
+      if (typeof delta !== "number") continue;
+      this.emitUpstream("kitesurf.traverseHistory", { delta });
+      count += 1;
+    }
+    const exceptions = Array.isArray(events.exceptions) ? events.exceptions : [];
+    for (const ex of exceptions) {
+      const entry = {
+        timestamp: Date.now(),
+        text: "Uncaught",
+        scriptId: "",
+        url: typeof ex?.url === "string" && ex.url ? ex.url : this.url,
+        className: typeof ex?.className === "string" ? ex.className : "Error",
+        message: String(ex?.message ?? "Uncaught"),
+        stack: typeof ex?.stack === "string" ? ex.stack : "",
+      };
+      this.pendingExceptions.push(entry);
+      count += 1;
+    }
+    if (exceptions.length > 0 && !this.bufferingNavs) {
+      this.emitUpstream("kitesurf.exceptionsPending", {});
+    }
     return { bindings, count };
   }
 
@@ -458,12 +506,14 @@ class RetainedPageScriptSession extends RpcTarget {
 
   async flushHostEvents({ pumpAsync = false, maxTimerWaitMs = 2000 } = {}) {
     let busy = false;
+    let firedTotal = 0;
     let remainingMs = maxTimerWaitMs;
     for (let round = 0; round < 32; round++) {
       const events = this.ksCall("__ks.drainHostEvents", {});
       if (!events || typeof events !== "object") break;
       const absorbed = this.absorbHostEvents(events);
       if (absorbed.count > 0) busy = true;
+      await this.sendUpstreamQueue();
       for (const item of absorbed.bindings) {
         const name = typeof item?.name === "string" ? item.name : "";
         if (!name) continue;
@@ -489,9 +539,10 @@ class RetainedPageScriptSession extends RpcTarget {
       remainingMs -= waitMs;
       const fired = typeof pumped.fired === "number" ? pumped.fired : 0;
       if (fired <= 0) break;
+      firedTotal += fired;
       busy = true;
     }
-    return { busy };
+    return { busy, fired: firedTotal };
   }
 
   adaptEval(response) {
@@ -537,6 +588,9 @@ class RetainedPageScriptSession extends RpcTarget {
       } catch {}
     }
     if (source.objectId) out.objectId = this.toWireObjectId(source.objectId);
+    if (typeof source.unserializableValue === "string") {
+      out.unserializableValue = source.unserializableValue;
+    }
     if (source.unserializableValue && !out.description) {
       out.description = source.unserializableValue;
     }
@@ -585,6 +639,9 @@ class RetainedPageScriptSession extends RpcTarget {
     const docUrl = typeof url === "string" && url ? url : "about:blank";
     const vw = typeof o.viewportWidth === "number" ? o.viewportWidth : this.viewportWidth;
     const vh = typeof o.viewportHeight === "number" ? o.viewportHeight : this.viewportHeight;
+    if (this.inited) {
+      await this.flushHostEvents({ pumpAsync: false });
+    }
     if (!this.inited) {
       this.initWasm(vw, vh);
     } else if (vw !== this.viewportWidth || vh !== this.viewportHeight) {
@@ -600,6 +657,11 @@ class RetainedPageScriptSession extends RpcTarget {
     this.scriptExecutionDisabled = o.scriptExecutionDisabled === true || this.scriptExecutionDisabled;
     this.cookies = typeof o.cookies === "string" ? o.cookies : this.cookies;
     this.ksCall("__ks.syncCookies", { cookies: this.cookies });
+    const initParams = { scripts: this.initScripts.slice() };
+    if (this.userAgent) initParams.userAgent = this.userAgent;
+    if (this.referrer) initParams.referrer = this.referrer;
+    if (o.history && typeof o.history === "object") initParams.history = o.history;
+    this.ksCall("__ks.setInitScripts", initParams);
     if (Array.isArray(o.localStorage)) {
       this.ksCall("__ks.webStorage", { op: "seed", area: "local", entries: o.localStorage });
     }
@@ -626,8 +688,12 @@ class RetainedPageScriptSession extends RpcTarget {
     }
     const subs = scanSubresources(htmlText, docUrl);
     await Promise.all(subs.map((sub) => this.preloadSubresource(sub)));
+    this.bufferingNavs = true;
+    this.bufferedSameDocNavs = [];
     const metrics = this.wasm.loadPage(docUrl, htmlText, !this.scriptExecutionDisabled, true);
     await this.flushHostEvents({ pumpAsync: false });
+    this.bufferingNavs = false;
+    const sameDocumentNavigations = this.bufferedSameDocNavs.splice(0);
     this.url = docUrl;
     this.title = metrics.title || "";
     this.scrollX = 0;
@@ -636,15 +702,19 @@ class RetainedPageScriptSession extends RpcTarget {
     const doc = this.wasm.cdp("DOM.getDocument", { depth: 0 });
     const documentNodeId = doc?.result?.root?.nodeId ?? 0;
     const errorList = Array.isArray(metrics.errorList) ? metrics.errorList : [];
-    const exceptions = errorList.slice(0, 10).map((msg) => ({
-      timestamp: Date.now(),
-      text: "Uncaught",
-      scriptId: "",
-      url: docUrl,
-      className: "Error",
-      message: String(msg),
-      stack: "",
-    }));
+    const drainedExceptions = this.pendingExceptions.splice(0);
+    const exceptions =
+      drainedExceptions.length > 0
+        ? drainedExceptions
+        : errorList.slice(0, 10).map((msg) => ({
+            timestamp: Date.now(),
+            text: "Uncaught",
+            scriptId: "",
+            url: docUrl,
+            className: "Error",
+            message: String(msg),
+            stack: "",
+          }));
     return {
       ...this.drainReply(),
       readyState: "interactive",
@@ -654,23 +724,29 @@ class RetainedPageScriptSession extends RpcTarget {
       url: docUrl,
       scriptCount: typeof metrics.scripts === "number" ? metrics.scripts : 0,
       exceptions,
+      sameDocumentNavigations,
       phases: {},
     };
   }
 
   async awaitLoad() {
     await this.flushHostEvents({ pumpAsync: false });
-    return { ...this.drainReply(), exceptions: [], phases: {} };
+    return { ...this.drainReply(), exceptions: this.pendingExceptions.splice(0), phases: {} };
   }
 
   async unload() {
     await this.flushHostEvents({ pumpAsync: false });
-    return { ok: true, ...this.drainReply(), history: [] };
+    return {
+      ok: true,
+      ...this.drainReply(),
+      exceptions: this.pendingExceptions.splice(0),
+      history: [],
+    };
   }
 
   async drainConsole() {
     await this.flushHostEvents({ pumpAsync: false });
-    return { ...this.drainReply(), exceptions: [] };
+    return { ...this.drainReply(), exceptions: this.pendingExceptions.splice(0) };
   }
 
   syncCookies(cookies) {
@@ -903,8 +979,19 @@ class RetainedPageScriptSession extends RpcTarget {
 
   async dispatchMouseEvent(type, init) {
     const i = init || {};
-    const map = { mousedown: "mousePressed", mouseup: "mouseReleased", mousemove: "mouseMoved" };
+    const map = {
+      mousedown: "mousePressed",
+      mouseup: "mouseReleased",
+      mousemove: "mouseMoved",
+      click: "click",
+      dblclick: "dblclick",
+      auxclick: "auxclick",
+      contextmenu: "contextmenu",
+      wheel: "mouseWheel",
+      mouseWheel: "mouseWheel",
+    };
     const cdpType = map[type];
+    let nav = {};
     if (cdpType) {
       const params = {
         type: cdpType,
@@ -914,17 +1001,27 @@ class RetainedPageScriptSession extends RpcTarget {
         clickCount: Number(i.detail) || 1,
         modifiers: modifiersFromInit(i),
       };
+      if (cdpType === "mouseReleased") params.suppressClick = true;
       if (typeof i.buttons === "number") params.buttons = i.buttons;
-      this.wasm.cdp("Input.dispatchMouseEvent", params);
+      if (cdpType === "mouseWheel") {
+        params.deltaX = Number(i.deltaX) || 0;
+        params.deltaY = Number(i.deltaY) || 0;
+        params.deltaZ = Number(i.deltaZ) || 0;
+        params.deltaMode = Number(i.deltaMode) || 0;
+      }
+      nav = this.ksCall("Input.dispatchMouseEvent", params) || {};
     }
     await this.flushHostEvents({ pumpAsync: false });
-    return { ...emptyKeyReply(), ...this.drainReply(), hashNavigateTo: null };
+    const reply = { ...emptyKeyReply(), ...this.drainReply(), hashNavigateTo: null };
+    if (nav && typeof nav === "object") Object.assign(reply, nav);
+    return reply;
   }
 
   async dispatchKeyEvent(type, init) {
     const i = init || {};
     const map = { keydown: "keyDown", keyup: "keyUp", keypress: "char" };
     const cdpType = map[type];
+    let nav = {};
     if (cdpType) {
       const params = {
         type: cdpType,
@@ -934,10 +1031,12 @@ class RetainedPageScriptSession extends RpcTarget {
         modifiers: modifiersFromInit(i),
       };
       if (typeof i.keyCode === "number") params.windowsVirtualKeyCode = i.keyCode;
-      this.wasm.cdp("Input.dispatchKeyEvent", params);
+      nav = this.ksCall("Input.dispatchKeyEvent", params) || {};
     }
     await this.flushHostEvents({ pumpAsync: false });
-    return { ...emptyKeyReply(), ...this.drainReply() };
+    const reply = { ...emptyKeyReply(), ...this.drainReply() };
+    if (nav && typeof nav === "object") Object.assign(reply, nav);
+    return reply;
   }
 
   async insertText(text) {
@@ -1088,7 +1187,7 @@ class RetainedPageScriptSession extends RpcTarget {
     return { byteLength: bytes.byteLength, outerHTMLUtf8: stream };
   }
 
-  queryDom(method, args) {
+  async queryDom(method, args) {
     const a = args || {};
     switch (method) {
       case "getDocument": {
@@ -1106,9 +1205,19 @@ class RetainedPageScriptSession extends RpcTarget {
         return { node: result.node ?? null };
       }
       case "nodeAncestors":
-        return { ancestorIds: [] };
+        return this.cdpResult("__ks.nodeAncestors", a);
       case "childNodeLists":
-        return { lists: [] };
+        return this.cdpResult("__ks.childNodeLists", a);
+      case "getAncestorElementIds":
+        return this.cdpResult("__ks.getAncestorElementIds", a);
+      case "notRenderedNodeIds":
+        return this.cdpResult("__ks.notRenderedNodeIds", a);
+      case "formStateSnapshot":
+        return this.cdpResult("__ks.formStateSnapshot", a);
+      case "setControlValueAsUser":
+        return this.cdpResult("__ks.setControlValueAsUser", a);
+      case "accessibilityTree":
+        return this.accessibilityTree(a);
       case "querySelector": {
         try {
           const result = this.cdpResult("DOM.querySelector", { selector: a.selector });
@@ -1228,8 +1337,12 @@ class RetainedPageScriptSession extends RpcTarget {
         return { ok: true, waited: false, timedOut: false };
       case "hasPendingCriticalResources":
         return { pending: false };
-      case "pumpTasks":
-        return { seq: this.seq, animating: false, pumped: -1, idle: true };
+      case "pumpTasks": {
+        const flushed = await this.flushHostEvents({ pumpAsync: true, maxTimerWaitMs: 16 });
+        const fired = typeof flushed.fired === "number" ? flushed.fired : 0;
+        if (fired > 0) this.seq += 1;
+        return { seq: this.seq, animating: fired > 0, pumped: fired, idle: fired === 0 };
+      }
       case "recordScene":
         return this.recordScene(a);
       case "getPaintResources":
@@ -1241,11 +1354,11 @@ class RetainedPageScriptSession extends RpcTarget {
       case "recordPdfScenes":
         return { pageCount: 0, error: "drop-v8: PDF unsupported" };
       case "enumerateStyleSheets":
-        return { sheets: [] };
+        return this.cdpResult("__ks.enumerateStyleSheets", a);
       case "parseStyleSheet":
-        return { sheet: { rules: [] } };
+        return this.cdpResult("__ks.parseStyleSheet", a);
       case "matchSelectorList":
-        return { matches: [] };
+        return this.cdpResult("__ks.matchSelectorList", a);
       case "getPageState":
         return {
           seq: this.seq,
@@ -1269,13 +1382,65 @@ class RetainedPageScriptSession extends RpcTarget {
         return { ids: [] };
       case "pageBoxJson":
         return { ok: false, error: "drop-v8: PDF unsupported" };
-      case "traverseHistory":
-        return { moved: false };
-      case "setHistoryLength":
+      case "traverseHistory": {
+        const delta = Number(a.delta) || 0;
+        const url = typeof a.url === "string" ? a.url : "";
+        const expression =
+          `(function () { return typeof __ksTraverseHistory === "function"` +
+          ` ? __ksTraverseHistory(${delta}, ${JSON.stringify(url)}) === true : false; })()`;
+        const resp = this.wasm.cdp("Runtime.evaluate", {
+          expression,
+          returnByValue: true,
+          awaitPromise: false,
+        });
+        const moved = resp?.result?.result?.value === true;
+        const href = this.readLocationHref();
+        if (href) this.url = href;
+        await this.flushHostEvents({ pumpAsync: false });
+        return { moved };
+      }
+      case "setHistoryLength": {
+        const length = Math.max(0, Number(a.length) || 0);
+        this.wasm.cdp("Runtime.evaluate", {
+          expression:
+            `if (typeof __ksSetHistoryLength === "function") __ksSetHistoryLength(${length});`,
+          returnByValue: true,
+          awaitPromise: false,
+        });
         return { ok: true };
+      }
       default:
         return {};
     }
+  }
+
+  readLocationHref() {
+    const resp = this.wasm.cdp("Runtime.evaluate", {
+      expression: "location.href",
+      returnByValue: true,
+      awaitPromise: false,
+    });
+    const value = resp?.result?.result?.value;
+    return typeof value === "string" && value ? value : null;
+  }
+
+  accessibilityTree(args) {
+    const result = this.cdpResult("__ks.accessibilityTree", args || {}) || {};
+    if (result && typeof result === "object" && "budgetError" in result) return result;
+    let bytes = null;
+    if (typeof result.json === "string") bytes = enc.encode(result.json);
+    else if (typeof result.jsonBase64 === "string") bytes = base64ToBytes(result.jsonBase64);
+    else if (result.json instanceof Uint8Array) bytes = result.json;
+    else bytes = enc.encode(JSON.stringify(result));
+    const stream = new ReadableStream({
+      start(controller) {
+        if (bytes.byteLength > 0) controller.enqueue(bytes);
+        controller.close();
+      },
+    });
+    const out = { byteLength: bytes.byteLength, json: stream };
+    if (result.readStamp) out.readStamp = result.readStamp;
+    return out;
   }
 
   makeRenderPort() {

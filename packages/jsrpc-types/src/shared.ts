@@ -27,6 +27,7 @@ export interface PackedResult {
   className?: string;
   description?: string;
   valueJson?: string;
+  unserializableValue?: string;
   serializationError: string | null;
   objectId?: string;
 }

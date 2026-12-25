@@ -15,8 +15,8 @@ use wind::value::{ObjectId, Value};
 use wind::vm::{Vm, get_property, is_callable};
 
 use crate::state::{
-    StateGuard, TimerEntry, WaveWindHost, WaveWindState, install_data, make_js_array, with_state,
-    with_state_mut,
+    SameDocNavRecord, StateGuard, TimerEntry, WaveWindHost, WaveWindState, install_data,
+    make_js_array, with_state, with_state_mut,
 };
 use crate::strings::{intern_js_str, with_js_str};
 
@@ -532,11 +532,46 @@ fn cdp_deliver_fetch(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpRe
     ok_true()
 }
 
+fn same_doc_nav_json(nav: SameDocNavRecord) -> Json {
+    let mut pairs = vec![
+        ("url", Json::String(nav.url)),
+        (
+            "navigationType",
+            Json::String(nav.navigation_type.to_owned()),
+        ),
+        ("kind", Json::String(nav.kind.to_owned())),
+        ("previousUrl", Json::String(nav.previous_url)),
+    ];
+    if let Some(delta) = nav.history_delta {
+        pairs.push(("historyDelta", Json::Number(f64::from(delta))));
+    }
+    if let Some(handling) = nav.history_handling {
+        pairs.push(("historyHandling", Json::String(handling.to_owned())));
+    }
+    json_obj(pairs)
+}
+
+fn exception_entry_json(url: &str, message: String) -> Json {
+    json_obj(vec![
+        ("timestamp", Json::Number(0.0)),
+        ("text", Json::String("Uncaught".to_owned())),
+        ("scriptId", Json::String(String::new())),
+        ("url", Json::String(url.to_owned())),
+        ("className", Json::String("Error".to_owned())),
+        ("message", Json::String(message)),
+        ("stack", Json::String(String::new())),
+    ])
+}
+
 fn cdp_drain_host_events(engine: &mut crate::WaveWindEngine, _params: &Json) -> CdpResult {
     let mut s = engine.state.borrow_mut();
     let console = std::mem::take(&mut s.console_entries);
     let cookie_writes = std::mem::take(&mut s.cookie_writes);
     let bindings = std::mem::take(&mut s.binding_calls);
+    let navs = std::mem::take(&mut s.same_doc_navigations);
+    let traversals = std::mem::take(&mut s.pending_history_traversals);
+    let errors = std::mem::take(&mut s.errors);
+    let current_url = s.url.to_string();
     let mut pending_json = Vec::new();
     for pending in &mut s.pending_fetches {
         if pending.emitted {
@@ -571,12 +606,24 @@ fn cdp_drain_host_events(engine: &mut crate::WaveWindEngine, _params: &Json) -> 
             ])
         })
         .collect();
+    let nav_json: Vec<Json> = navs.into_iter().map(same_doc_nav_json).collect();
+    let traversal_json: Vec<Json> = traversals
+        .into_iter()
+        .map(|delta| Json::Number(f64::from(delta)))
+        .collect();
+    let exception_json: Vec<Json> = errors
+        .into_iter()
+        .map(|message| exception_entry_json(&current_url, message))
+        .collect();
     Ok(json_obj(vec![
         ("console", Json::Array(console_json)),
         ("cookieWrites", Json::Array(cookie_json)),
         ("bindings", Json::Array(binding_json)),
         ("pendingFetches", Json::Array(pending_json)),
         ("nextTimerMs", next_timer),
+        ("sameDocumentNavigations", Json::Array(nav_json)),
+        ("historyTraversals", Json::Array(traversal_json)),
+        ("exceptions", Json::Array(exception_json)),
     ]))
 }
 
@@ -671,6 +718,23 @@ fn cdp_install_bindings(engine: &mut crate::WaveWindEngine, params: &Json) -> Cd
     ok_true()
 }
 
+fn history_seed_script(history: &Json) -> String {
+    let entries = history
+        .get("entries")
+        .cloned()
+        .unwrap_or(Json::Array(Vec::new()));
+    let index = history.get("index").and_then(Json::as_u32).unwrap_or(0);
+    let before = history.get("before").and_then(Json::as_u32).unwrap_or(0);
+    let after = history.get("after").and_then(Json::as_u32).unwrap_or(0);
+    format!(
+        "if (typeof __ksSeedHistory === 'function') __ksSeedHistory({}, {}, {}, {});",
+        entries.to_json_string(),
+        index,
+        before,
+        after
+    )
+}
+
 fn cdp_set_init_scripts(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpResult {
     let scripts: Vec<String> = match params.get("scripts") {
         Some(Json::Array(items)) => items
@@ -681,8 +745,17 @@ fn cdp_set_init_scripts(engine: &mut crate::WaveWindEngine, params: &Json) -> Cd
     };
     let user_agent = opt_str(params, "userAgent").map(str::to_owned);
     let referrer = opt_str(params, "referrer").map(str::to_owned);
+    let history = params.get("history");
     let mut s = engine.state.borrow_mut();
     s.init_scripts = scripts;
+    s.history_before = 0;
+    s.history_after = 0;
+    s.history_length_override = None;
+    s.same_doc_navigations.clear();
+    s.pending_history_traversals.clear();
+    if let Some(history) = history {
+        s.init_scripts.push(history_seed_script(history));
+    }
     if let Some(ua) = user_agent {
         s.user_agent = ua;
     }

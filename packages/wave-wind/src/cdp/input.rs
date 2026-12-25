@@ -16,7 +16,7 @@ use crate::events::TargetKey;
 use crate::state::{StateGuard, WaveWindHost};
 use crate::traits::{WaveDocument, WaveElement, WaveGeometry, WaveNode, WavePage};
 
-use super::dispatch::{opt_f64, opt_i64, opt_str, require_str};
+use super::dispatch::{opt_bool, opt_f64, opt_i64, opt_str, require_str};
 use super::dom::local_name_string;
 use super::json::{CdpError, CdpResult, Json, json_obj};
 
@@ -30,6 +30,57 @@ struct MouseEventData {
     buttons: i32,
     click_count: i32,
     modifiers: i32,
+}
+
+#[derive(Default)]
+struct NavOutcome {
+    default_prevented: bool,
+    navigate_to: Option<String>,
+    hash_navigate_to: Option<String>,
+    navigate_referrer_policy: Option<String>,
+    navigate_post: Option<PostNav>,
+}
+
+struct PostNav {
+    url: String,
+    post_data: String,
+    post_content_type: String,
+}
+
+fn opt_json_string(value: &Option<String>) -> Json {
+    match value {
+        Some(text) => Json::String(text.clone()),
+        None => Json::Null,
+    }
+}
+
+fn post_nav_json(post: &Option<PostNav>) -> Json {
+    match post {
+        Some(post) => json_obj(vec![
+            ("url", Json::String(post.url.clone())),
+            ("postData", Json::String(post.post_data.clone())),
+            (
+                "postContentType",
+                Json::String(post.post_content_type.clone()),
+            ),
+        ]),
+        None => Json::Null,
+    }
+}
+
+impl NavOutcome {
+    fn to_json(&self) -> Json {
+        let mut pairs = vec![
+            ("defaultPrevented", Json::Bool(self.default_prevented)),
+            ("navigateTo", opt_json_string(&self.navigate_to)),
+            ("hashNavigateTo", opt_json_string(&self.hash_navigate_to)),
+            ("navigatePost", post_nav_json(&self.navigate_post)),
+        ];
+        if let Some(policy) = &self.navigate_referrer_policy {
+            pairs.push(("navigateReferrerPolicy", Json::String(policy.clone())));
+        }
+        json_obj(pairs)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -386,11 +437,14 @@ fn input_type_of(page: &WavePage, target: NodeId) -> String {
         .unwrap_or_else(|| "text".to_owned())
 }
 
-fn activate_click_default(vm: &mut Vm, host: &mut WaveWindHost, target: NodeId) -> bool {
+fn activate_click_default(vm: &mut Vm, host: &mut WaveWindHost, target: NodeId) -> NavOutcome {
     if activate_checkable_click(vm, host, target) {
-        return true;
+        return NavOutcome::default();
     }
-    activate_submit_click(vm, host, target)
+    if let Some(outcome) = activate_submit_click(vm, host, target) {
+        return outcome;
+    }
+    activate_anchor_click(vm, host, target).unwrap_or_default()
 }
 
 fn activate_checkable_click(vm: &mut Vm, host: &mut WaveWindHost, target: NodeId) -> bool {
@@ -482,7 +536,283 @@ fn form_passes_validation(
     }
 }
 
-fn activate_submit_click(vm: &mut Vm, host: &mut WaveWindHost, target: NodeId) -> bool {
+fn attr_text(page: &WavePage, node: NodeId, name: &str) -> Option<String> {
+    page.get_attribute(node, &LocalName::from(name))
+        .map(|(_, value)| value.to_owned())
+}
+
+fn form_attr_text(
+    page: &WavePage,
+    form: NodeId,
+    submitter: Option<NodeId>,
+    submitter_attr: &str,
+    form_attr: &str,
+) -> Option<String> {
+    if let Some(node) = submitter
+        && let Some(value) = attr_text(page, node, submitter_attr)
+        && !value.trim().is_empty()
+    {
+        return Some(value.trim().to_owned());
+    }
+    attr_text(page, form, form_attr).map(|value| value.trim().to_owned())
+}
+
+fn select_field_value(page: &WavePage, node: NodeId) -> Option<String> {
+    let options = page.get_elements_by_tag_name(node, "option");
+    let chosen = options
+        .iter()
+        .find(|&&option| page.has_attribute(option, &LocalName::from("selected")))
+        .copied()
+        .or_else(|| options.first().copied())?;
+    match attr_text(page, chosen, "value") {
+        Some(value) => Some(value),
+        None => Some(page.text_content(chosen)),
+    }
+}
+
+fn input_field_value(page: &WavePage, node: NodeId) -> Option<String> {
+    let ty = attr_text(page, node, "type")
+        .unwrap_or_else(|| "text".to_owned())
+        .to_ascii_lowercase();
+    if matches!(
+        ty.as_str(),
+        "submit" | "button" | "reset" | "image" | "file"
+    ) {
+        return None;
+    }
+    if (ty == "checkbox" || ty == "radio") && !page.input_checked(node) {
+        return None;
+    }
+    Some(page.input_value(node))
+}
+
+fn field_value(page: &WavePage, node: NodeId, tag: &str) -> Option<String> {
+    match tag {
+        "input" => input_field_value(page, node),
+        "textarea" => Some(page.input_value(node)),
+        "select" => select_field_value(page, node),
+        _ => None,
+    }
+}
+
+fn collect_form_entries(page: &WavePage, form: NodeId) -> Vec<(String, String)> {
+    let mut entries = Vec::new();
+    for tag in ["input", "textarea", "select"] {
+        let nodes = page.get_elements_by_tag_name(form, tag);
+        for node in nodes {
+            if page.has_attribute(node, &LocalName::from("disabled")) {
+                continue;
+            }
+            let Some(name) = attr_text(page, node, "name") else {
+                continue;
+            };
+            if name.is_empty() {
+                continue;
+            }
+            if let Some(value) = field_value(page, node, tag) {
+                entries.push((name, value));
+            }
+        }
+    }
+    entries
+}
+
+fn form_urlencode(text: &str) -> String {
+    let mut out = String::new();
+    for &byte in text.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' => {
+                out.push(byte as char);
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+fn encode_urlencoded(entries: &[(String, String)]) -> String {
+    entries
+        .iter()
+        .map(|(key, value)| format!("{}={}", form_urlencode(key), form_urlencode(value)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn encode_form_body(enctype: &str, entries: &[(String, String)]) -> (String, String) {
+    if enctype == "text/plain" {
+        let body: String = entries
+            .iter()
+            .map(|(key, value)| format!("{key}={value}\r\n"))
+            .collect();
+        return (body, "text/plain".to_owned());
+    }
+    if enctype == "multipart/form-data" {
+        let boundary = "----KitesurfFormBoundary";
+        let mut body = String::new();
+        for (key, value) in entries {
+            body.push_str(&format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{key}\"\r\n\r\n{value}\r\n"
+            ));
+        }
+        body.push_str(&format!("--{boundary}--\r\n"));
+        let content_type = format!("multipart/form-data; boundary={boundary}");
+        return (body, content_type);
+    }
+    (
+        encode_urlencoded(entries),
+        "application/x-www-form-urlencoded".to_owned(),
+    )
+}
+
+fn build_form_submission(
+    host: &WaveWindHost,
+    form: NodeId,
+    submitter: Option<NodeId>,
+) -> NavOutcome {
+    let state = host.state.borrow();
+    let page = &state.page;
+    let method = form_attr_text(page, form, submitter, "formmethod", "method")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if method == "dialog" {
+        return NavOutcome::default();
+    }
+    let action = form_attr_text(page, form, submitter, "formaction", "action").unwrap_or_default();
+    let base = if action.is_empty() {
+        state.url.to_string()
+    } else {
+        action
+    };
+    let Some(mut url) = state.resolve_url(&base) else {
+        return NavOutcome::default();
+    };
+    let entries = collect_form_entries(page, form);
+    if method == "post" {
+        let enctype = form_attr_text(page, form, submitter, "formenctype", "enctype")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let (post_data, post_content_type) = encode_form_body(&enctype, &entries);
+        return NavOutcome {
+            navigate_post: Some(PostNav {
+                url: url.to_string(),
+                post_data,
+                post_content_type,
+            }),
+            ..Default::default()
+        };
+    }
+    let query = encode_urlencoded(&entries);
+    if query.is_empty() {
+        url.set_query(None);
+    } else {
+        url.set_query(Some(&query));
+    }
+    NavOutcome {
+        navigate_to: Some(url.to_string()),
+        ..Default::default()
+    }
+}
+
+fn find_anchor(page: &WavePage, target: NodeId) -> Option<NodeId> {
+    let mut current = Some(target);
+    while let Some(node) = current {
+        if page.node_type(node) == 1
+            && local_name_string(page, node) == "a"
+            && page.has_attribute(node, &LocalName::from("href"))
+        {
+            return Some(node);
+        }
+        current = page.parent_node(node);
+    }
+    None
+}
+
+fn link_referrer_policy(page: &WavePage, anchor: NodeId) -> Option<String> {
+    let rel = attr_text(page, anchor, "rel")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if rel
+        .split_ascii_whitespace()
+        .any(|token| token == "noreferrer")
+    {
+        return Some("no-referrer".to_owned());
+    }
+    let policy = attr_text(page, anchor, "referrerpolicy")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if policy.is_empty() {
+        None
+    } else {
+        Some(policy)
+    }
+}
+
+fn set_location_hash(vm: &mut Vm, host: &mut WaveWindHost, hash: &str) {
+    let location = crate::state::with_state(|s| s.location_obj);
+    let Some(obj) = location else {
+        return;
+    };
+    let atom = vm.intern("hash");
+    let value = crate::strings::intern_js_str(vm, hash);
+    let _ = wind::vm::set_property(vm, host, Value::from_object(obj), atom, value, false);
+}
+
+fn activate_anchor_click(
+    vm: &mut Vm,
+    host: &mut WaveWindHost,
+    target: NodeId,
+) -> Option<NavOutcome> {
+    let (anchor, href) = {
+        let state = host.state.borrow();
+        let anchor = find_anchor(&state.page, target)?;
+        let href = attr_text(&state.page, anchor, "href")?;
+        (anchor, href)
+    };
+    let href = href.trim();
+    if href.is_empty() {
+        return None;
+    }
+    let (old_url, resolved) = {
+        let state = host.state.borrow();
+        let resolved = state.resolve_url(href)?;
+        (state.url.clone(), resolved)
+    };
+    if resolved.scheme() == "javascript" {
+        return None;
+    }
+    let mut old_base = old_url.clone();
+    old_base.set_fragment(None);
+    let mut new_base = resolved.clone();
+    new_base.set_fragment(None);
+    if old_base == new_base {
+        let hash = resolved
+            .fragment()
+            .map(|fragment| format!("#{fragment}"))
+            .unwrap_or_default();
+        set_location_hash(vm, host, &hash);
+        return Some(NavOutcome {
+            hash_navigate_to: Some(resolved.to_string()),
+            ..Default::default()
+        });
+    }
+    let policy = {
+        let state = host.state.borrow();
+        link_referrer_policy(&state.page, anchor)
+    };
+    Some(NavOutcome {
+        navigate_to: Some(resolved.to_string()),
+        navigate_referrer_policy: policy,
+        ..Default::default()
+    })
+}
+
+fn activate_submit_click(
+    vm: &mut Vm,
+    host: &mut WaveWindHost,
+    target: NodeId,
+) -> Option<NavOutcome> {
     let found = {
         let state = host.state.borrow();
         let page = &state.page;
@@ -497,14 +827,15 @@ fn activate_submit_click(vm: &mut Vm, host: &mut WaveWindHost, target: NodeId) -
             Some((submitter, form))
         })
     };
-    let Some((submitter, form)) = found else {
-        return false;
-    };
+    let (submitter, form) = found?;
     if !form_passes_validation(vm, host, form, Some(submitter)) {
-        return false;
+        return None;
     }
-    let _ = dispatch_simple_event(vm, host, form, "submit", true, true);
-    true
+    let not_canceled = dispatch_simple_event(vm, host, form, "submit", true, true);
+    if !not_canceled {
+        return Some(NavOutcome::default());
+    }
+    Some(build_form_submission(host, form, Some(submitter)))
 }
 
 fn is_text_input_type(ty: &str) -> bool {
@@ -529,23 +860,26 @@ fn is_text_input_target(host: &WaveWindHost, target: NodeId) -> bool {
     local_name_string(page, target) == "input" && is_text_input_type(&input_type_of(page, target))
 }
 
-fn submit_form_on_enter(vm: &mut Vm, host: &mut WaveWindHost, target: NodeId) -> bool {
+fn submit_form_on_enter(vm: &mut Vm, host: &mut WaveWindHost, target: NodeId) -> NavOutcome {
     let form = {
         let state = host.state.borrow();
         let page = &state.page;
         let Some(form) = find_owning_form(page, target) else {
-            return false;
+            return NavOutcome::default();
         };
         if !page.is_connected(form) {
-            return false;
+            return NavOutcome::default();
         }
         form
     };
     if !form_passes_validation(vm, host, form, None) {
-        return false;
+        return NavOutcome::default();
     }
-    let _ = dispatch_simple_event(vm, host, form, "submit", true, true);
-    true
+    let not_canceled = dispatch_simple_event(vm, host, form, "submit", true, true);
+    if !not_canceled {
+        return NavOutcome::default();
+    }
+    build_form_submission(host, form, None)
 }
 
 fn toggle_click_target(
@@ -643,24 +977,116 @@ fn dispatch_focus_events(vm: &mut Vm, host: &mut WaveWindHost, target: NodeId) {
     let _ = dispatch_simple_event(vm, host, target, "focusin", true, false);
 }
 
-fn dispatch_mouse_released(
+fn click_target(
     vm: &mut Vm,
     host: &mut WaveWindHost,
     target: NodeId,
     data: &MouseEventData,
-) {
-    let _ = dispatch_mouse_event_on(vm, host, target, "mouseup", data);
-    if data.button != 0 {
-        return;
-    }
+) -> NavOutcome {
     let click_data = MouseEventData {
         buttons: 0,
         ..*data
     };
     let not_canceled = dispatch_mouse_event_on(vm, host, target, "click", &click_data);
-    if not_canceled {
-        let _ = activate_click_default(vm, host, target);
+    if !not_canceled {
+        return NavOutcome {
+            default_prevented: true,
+            ..Default::default()
+        };
     }
+    activate_click_default(vm, host, target)
+}
+
+fn dispatch_wheel(
+    vm: &mut Vm,
+    host: &mut WaveWindHost,
+    target: NodeId,
+    data: &MouseEventData,
+    params: &Json,
+) -> NavOutcome {
+    ensure_inline_handlers_for_event(vm, host, target, "wheel");
+    let target_val = crate::state::with_state_mut(|state| state.wrap_node(vm, target));
+    let event = crate::web_apis::create_event_obj(vm, host, "WheelEvent", "wheel", true, true);
+    set_event_num(vm, host, event, "clientX", data.x);
+    set_event_num(vm, host, event, "clientY", data.y);
+    set_event_num(vm, host, event, "pageX", data.x);
+    set_event_num(vm, host, event, "pageY", data.y);
+    set_event_int(vm, host, event, "button", data.button);
+    set_event_int(vm, host, event, "buttons", data.buttons);
+    set_event_int(vm, host, event, "detail", data.click_count);
+    set_modifier_keys(vm, host, event, data.modifiers);
+    let delta_x = opt_f64(params, "deltaX").unwrap_or(0.0);
+    let delta_y = opt_f64(params, "deltaY").unwrap_or(0.0);
+    let delta_z = opt_f64(params, "deltaZ").unwrap_or(0.0);
+    let delta_mode = opt_i64(params, "deltaMode").unwrap_or(0) as i32;
+    set_event_num(vm, host, event, "deltaX", delta_x);
+    set_event_num(vm, host, event, "deltaY", delta_y);
+    set_event_num(vm, host, event, "deltaZ", delta_z);
+    set_event_int(vm, host, event, "deltaMode", delta_mode);
+    let not_canceled = crate::dom_bindings::dispatch_event_on(
+        vm,
+        host,
+        TargetKey::Node(target),
+        target_val,
+        event,
+    )
+    .unwrap_or(true);
+    if !not_canceled {
+        return NavOutcome {
+            default_prevented: true,
+            ..Default::default()
+        };
+    }
+    let scale = if delta_mode == 1 { 16.0 } else { 1.0 };
+    let dx = delta_x * scale;
+    let dy = delta_y * scale;
+    let mut state = host.state.borrow_mut();
+    let x = (state.scroll_x + dx).max(0.0);
+    let y = (state.scroll_y + dy).max(0.0);
+    state.scroll_x = x;
+    state.scroll_y = y;
+    state.page.layout.set_page_scroll(x as f32, y as f32);
+    state.page.mark_mutated();
+    NavOutcome::default()
+}
+
+fn dispatch_mouse_action(
+    vm: &mut Vm,
+    host: &mut WaveWindHost,
+    target: NodeId,
+    data: &MouseEventData,
+    event_type: &str,
+    suppress_click: bool,
+) -> Result<NavOutcome, CdpError> {
+    let mut outcome = NavOutcome::default();
+    match event_type {
+        "mousePressed" => {
+            let _ = dispatch_mouse_event_on(vm, host, target, "mousedown", data);
+        }
+        "mouseReleased" => {
+            let _ = dispatch_mouse_event_on(vm, host, target, "mouseup", data);
+            if !suppress_click && data.button == 0 {
+                outcome = click_target(vm, host, target, data);
+            }
+        }
+        "mouseMoved" => {
+            let _ = dispatch_mouse_event_on(vm, host, target, "mousemove", data);
+        }
+        "click" => {
+            outcome = click_target(vm, host, target, data);
+        }
+        "dblclick" | "auxclick" | "contextmenu" => {
+            let not_canceled = dispatch_mouse_event_on(vm, host, target, event_type, data);
+            outcome.default_prevented = !not_canceled;
+        }
+        other => {
+            return Err(CdpError::new(
+                -32602,
+                format!("Unsupported mouse event type: {other}"),
+            ));
+        }
+    }
+    Ok(outcome)
 }
 
 pub(super) fn cdp_input_dispatch_mouse_event(
@@ -676,6 +1102,7 @@ pub(super) fn cdp_input_dispatch_mouse_event(
     let click_count = opt_i64(params, "clickCount").unwrap_or(1) as i32;
     let modifiers = opt_i64(params, "modifiers").unwrap_or(0) as i32;
     let buttons = resolve_mouse_buttons(event_type, button, params);
+    let suppress_click = opt_bool(params, "suppressClick").unwrap_or(false);
     let (target, offset_x, offset_y, focus_changed) =
         resolve_mouse_target(engine, event_type, x, y);
     let mut host = WaveWindHost::new(Rc::clone(&engine.state));
@@ -694,25 +1121,13 @@ pub(super) fn cdp_input_dispatch_mouse_event(
         click_count,
         modifiers,
     };
-    match event_type {
-        "mousePressed" => {
-            let _ = dispatch_mouse_event_on(vm, &mut host, target, "mousedown", &data);
-        }
-        "mouseReleased" => {
-            dispatch_mouse_released(vm, &mut host, target, &data);
-        }
-        "mouseMoved" => {
-            let _ = dispatch_mouse_event_on(vm, &mut host, target, "mousemove", &data);
-        }
-        other => {
-            return Err(CdpError::new(
-                -32602,
-                format!("Unsupported mouse event type: {other}"),
-            ));
-        }
-    }
+    let outcome = if event_type == "mouseWheel" {
+        dispatch_wheel(vm, &mut host, target, &data, params)
+    } else {
+        dispatch_mouse_action(vm, &mut host, target, &data, event_type, suppress_click)?
+    };
     let _ = crate::web_apis::drain_timers_and_microtasks(vm, &mut host, 256, false, 0.0);
-    Ok(json_obj(Vec::new()))
+    Ok(outcome.to_json())
 }
 
 fn dispatch_key_down_default(
@@ -720,27 +1135,27 @@ fn dispatch_key_down_default(
     host: &mut WaveWindHost,
     target: NodeId,
     data: &KeyboardEventData<'_>,
-) {
+) -> NavOutcome {
     let text = data.text.unwrap_or("");
     if (data.key == "Enter" || data.code == "Enter") && is_text_input_target(host, target) {
-        let _ = submit_form_on_enter(vm, host, target);
-        return;
+        return submit_form_on_enter(vm, host, target);
     }
     if data.key == "Delete" || data.code == "Delete" {
         let _ = delete_text_at_target(vm, host, target, false);
-        return;
+        return NavOutcome::default();
     }
     if data.key == "Backspace" {
         let _ = delete_text_at_target(vm, host, target, true);
-        return;
+        return NavOutcome::default();
     }
     if text.is_empty() {
-        return;
+        return NavOutcome::default();
     }
     let press_ok = dispatch_keyboard_event_on(vm, host, target, "keypress", data);
     if press_ok {
         let _ = insert_text_at_target(vm, host, target, text);
     }
+    NavOutcome::default()
 }
 
 fn dispatch_char_event(
@@ -800,6 +1215,7 @@ pub(super) fn cdp_input_dispatch_key_event(
         char_code,
         modifiers,
     };
+    let mut outcome = NavOutcome::default();
     match event_type {
         "keyDown" | "rawKeyDown" => {
             let down = KeyboardEventData {
@@ -808,7 +1224,9 @@ pub(super) fn cdp_input_dispatch_key_event(
             };
             let not_canceled = dispatch_keyboard_event_on(vm, &mut host, target, "keydown", &down);
             if not_canceled {
-                dispatch_key_down_default(vm, &mut host, target, &data);
+                outcome = dispatch_key_down_default(vm, &mut host, target, &data);
+            } else {
+                outcome.default_prevented = true;
             }
         }
         "char" => dispatch_char_event(vm, &mut host, target, &data),
@@ -828,7 +1246,7 @@ pub(super) fn cdp_input_dispatch_key_event(
         }
     }
     let _ = crate::web_apis::drain_timers_and_microtasks(vm, &mut host, 256, false, 0.0);
-    Ok(json_obj(Vec::new()))
+    Ok(outcome.to_json())
 }
 
 pub(super) fn input_insert_text(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpResult {

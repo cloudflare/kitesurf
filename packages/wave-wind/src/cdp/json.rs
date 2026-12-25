@@ -376,6 +376,7 @@ pub(super) fn parse_json(input: &str) -> Result<Json, String> {
     Ok(value)
 }
 
+#[derive(Debug)]
 pub(super) struct CdpError {
     pub(super) code: i32,
     pub(super) message: String,
