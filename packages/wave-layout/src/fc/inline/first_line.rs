@@ -6,6 +6,7 @@
 //! and resolve that style for the content of the line.
 
 use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 use style::properties::ComputedValues;
 use style::selector_parser::PseudoElement;
 use style::servo_arc::Arc as ServoArc;
@@ -177,7 +178,10 @@ fn box_has_visible_content(doc: &Document, boxes: &BoxTree, id: BoxId) -> bool {
                 .text(id, doc)
                 .or_else(|| boxes.synthetic_text_of(node))
                 .unwrap_or("");
-            text.chars().any(|ch| !ch.is_whitespace())
+            // An ASCII byte that is not whitespace is visible, so most text stops on the first
+            // byte. Only a text of ASCII spaces and non-ASCII characters needs to decode.
+            text.bytes().any(|b| b < 0x80 && !b.is_ascii_whitespace())
+                || text.chars().any(|ch| !ch.is_whitespace())
         }
         BoxKind::Inline => {
             if node.flags & BOX_FLAG_INLINE_CONTENT != 0 || style.has_inline_edges() {
@@ -297,7 +301,7 @@ fn reparented_style(
         }
         cache.get(&node).cloned()
     };
-    let mut pending = Vec::new();
+    let mut pending: SmallVec<[NodeId; 8]> = SmallVec::new();
     let mut current = element;
     let mut style = loop {
         if let Some(style) = known(current, cache) {
@@ -315,6 +319,7 @@ fn reparented_style(
     Some(style)
 }
 
+#[inline]
 pub(super) fn first_line_style_at(
     ctx: &LayoutCtx<'_>,
     s: &mut InlineScratch,
@@ -322,15 +327,31 @@ pub(super) fn first_line_style_at(
     original: StyleId,
     offset: u32,
 ) -> StyleId {
-    let Some(doc) = ctx.doc else {
-        return original;
-    };
     let Some(line) = s.first_line.as_ref() else {
         return original;
     };
     if offset >= line.cutoff.min(line.style_limit) {
         return original;
     }
+    first_line_style_for(ctx, s, node, original)
+}
+
+/// The style of one element on the first formatted line. Outlined: a document without a
+/// `::first-line` rule only runs the two tests above at each node.
+#[cold]
+#[inline(never)]
+fn first_line_style_for(
+    ctx: &LayoutCtx<'_>,
+    s: &mut InlineScratch,
+    node: Option<NodeId>,
+    original: StyleId,
+) -> StyleId {
+    let Some(doc) = ctx.doc else {
+        return original;
+    };
+    let Some(line) = s.first_line.as_ref() else {
+        return original;
+    };
     let Some(node) = node else {
         return original;
     };
@@ -355,10 +376,12 @@ pub(super) fn first_line_style_at(
     id
 }
 
+#[inline]
 pub(super) fn first_line_marker(s: &InlineScratch, offset: u32) -> Option<BoxId> {
     s.first_line.as_ref()?.marker_at(offset)
 }
 
+#[inline]
 pub(super) fn first_line_break_before(s: &mut InlineScratch, offset: u32) {
     let Some(line) = s.first_line.as_ref() else {
         return;
@@ -371,6 +394,7 @@ pub(super) fn first_line_break_before(s: &mut InlineScratch, offset: u32) {
     s.raw.push(Raw::FirstLineBreak(style));
 }
 
+#[inline]
 pub(super) fn first_line_note_break(s: &mut InlineScratch, offset: u32) {
     let Some(line) = s.first_line.as_ref() else {
         return;
@@ -402,6 +426,7 @@ pub(super) fn first_line_cutoff(s: &InlineScratch, start: usize, end: usize) -> 
     end_offset + if ends_at_hyphen { 2 } else { 0 }
 }
 
+#[inline]
 pub(super) fn split_first_line_text(
     s: &mut InlineScratch,
     original_style: StyleId,
@@ -414,6 +439,16 @@ pub(super) fn split_first_line_text(
     if cutoff <= push_start || cutoff >= s.collapsed_buf.len() {
         return;
     }
+    split_first_line_text_at(s, original_style, cutoff);
+}
+
+/// Split the text item the cutoff falls in. Outlined: it runs once per first formatted line.
+#[cold]
+#[inline(never)]
+fn split_first_line_text_at(s: &mut InlineScratch, original_style: StyleId, cutoff: usize) {
+    let Some(line) = s.first_line.as_ref() else {
+        return;
+    };
     let Some(Raw::Text(text)) = s.raw.last().copied() else {
         return;
     };

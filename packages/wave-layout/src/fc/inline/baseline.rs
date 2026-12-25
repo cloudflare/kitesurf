@@ -158,7 +158,8 @@ impl Alignment {
         }
     }
 
-    #[inline(never)]
+    /// A text run or atom in the line itself, the common case, needs no call.
+    #[inline]
     pub fn add(&mut self, base: BaselineShift, over: f32, under: f32) {
         let extents = (over - base.shift, under + base.shift);
         if base.group == 0 {
@@ -192,16 +193,19 @@ impl Alignment {
     pub fn finish_line(&mut self) -> (f32, f32) {
         let mut at_edges = (0.0f32, 0.0f32);
         // A group is opened after the one around it, so its index is higher.
-        for at in 1..self.used.len() {
-            let value = self.used[at];
+        let used = &mut self.used;
+        for at in 1..used.len() {
+            let value = used[at];
             let mut hole = at;
-            while hole > 0 && self.used[hole - 1] > value {
-                self.used[hole] = self.used[hole - 1];
+            while hole > 0 && used[hole - 1] > value {
+                used[hole] = used[hole - 1];
                 hole -= 1;
             }
-            self.used[hole] = value;
+            used[hole] = value;
         }
-        for position in (0..self.used.len()).rev() {
+        // Adding a group below can mark more of them, which this line leaves for the next.
+        let used_len = self.used.len();
+        for position in (0..used_len).rev() {
             let index = self.used[position] as usize;
             let group = self.groups[index];
             let AlignGroup { edge, parent, .. } = group;
