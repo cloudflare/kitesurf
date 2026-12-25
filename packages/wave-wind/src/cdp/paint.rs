@@ -264,13 +264,18 @@ fn encode_paint_resources(
     let count = (images.len() + fonts.len()) as u32;
     out.extend_from_slice(&count.to_le_bytes());
     for asset in images {
+        let format = if asset.engine_ref {
+            crate::resources::IMAGE_FORMAT_ENGINE_REF
+        } else {
+            IMAGE_FORMAT_ENCODED
+        };
         let payload_len = 17 + asset.bytes.len() as u32;
         out.push(BATCH_KIND_IMAGE);
         out.extend_from_slice(&asset.hash.to_le_bytes());
         out.extend_from_slice(&payload_len.to_le_bytes());
         out.extend_from_slice(&asset.width.to_le_bytes());
         out.extend_from_slice(&asset.height.to_le_bytes());
-        out.push(IMAGE_FORMAT_ENCODED);
+        out.push(format);
         out.extend_from_slice(&asset.width.to_le_bytes());
         out.extend_from_slice(&asset.height.to_le_bytes());
         out.extend_from_slice(&asset.bytes);

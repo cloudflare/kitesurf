@@ -21,6 +21,10 @@ use crate::traits::{WaveDocument, WaveElement, WavePage};
 
 const HASH_MASK: u64 = 0x7fff_ffff_ffff_ffff;
 
+pub const UA_FONT_PREFIX: &str = "https://kitesurf-fonts";
+pub const IMAGE_FORMAT_ENGINE_REF: u8 = 3;
+pub const ENGINE_IMAGE_MIME: &str = "application/x-kitesurf-engine-image";
+
 #[derive(Clone, Debug)]
 pub struct ImageAsset {
     pub bytes: Vec<u8>,
@@ -29,6 +33,7 @@ pub struct ImageAsset {
     pub hash: u64,
     pub content_type: String,
     pub pending: bool,
+    pub engine_ref: bool,
 }
 #[derive(Clone, Debug)]
 pub struct FontAsset {
@@ -43,8 +48,6 @@ pub struct FontFaceEntry {
     pub face_index: u32,
     pub sfnt: Vec<u8>,
 }
-pub const UA_FONT_PREFIX: &str = "https://kitesurf-fonts";
-
 #[derive(Default)]
 pub struct ResourceStore {
     pub images: FxHashMap<u64, ImageAsset>,
@@ -156,7 +159,9 @@ pub(crate) fn is_image_resource(url: &str, content_type: &str) -> bool {
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    ct.starts_with("image/") || extension_matches(url, &[".png", ".jpg", ".jpeg", ".gif", ".webp"])
+    ct == ENGINE_IMAGE_MIME
+        || ct.starts_with("image/")
+        || extension_matches(url, &[".png", ".jpg", ".jpeg", ".gif", ".webp"])
 }
 
 pub(crate) fn is_font_resource(url: &str, content_type: &str) -> bool {
@@ -283,6 +288,27 @@ impl ResourceStore {
             return;
         }
         self.image_failed.remove(url);
+        if content_type.eq_ignore_ascii_case(ENGINE_IMAGE_MIME) && bytes.len() == 16 {
+            let key = u64::from_le_bytes(bytes[0..8].try_into().expect("8 bytes"));
+            let width = u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes"));
+            let height = u32::from_le_bytes(bytes[12..16].try_into().expect("4 bytes"));
+            if key != 0 && width > 0 && height > 0 {
+                self.images.insert(
+                    key,
+                    ImageAsset {
+                        bytes: Vec::new(),
+                        width,
+                        height,
+                        hash: key,
+                        content_type: ENGINE_IMAGE_MIME.to_owned(),
+                        pending: true,
+                        engine_ref: true,
+                    },
+                );
+                self.image_by_url.insert(url.to_owned(), key);
+            }
+            return;
+        }
         if let Some(hash) = self.image_by_url.get(url).copied() {
             if let Some(asset) = self.images.get_mut(&hash)
                 && asset.bytes.as_slice() == bytes.as_slice()
@@ -322,6 +348,7 @@ impl ResourceStore {
             hash,
             content_type: content_type.to_owned(),
             pending,
+            engine_ref: false,
         });
         if let Some(asset) = self.images.get_mut(&hash) {
             asset.pending |= pending;
@@ -452,13 +479,12 @@ fn register_used_resources(
     for hash in sink.used_image_hashes() {
         if let Some(asset) = images.get(&hash) {
             let hint = [asset.width.to_le_bytes(), asset.height.to_le_bytes()].concat();
-            sink.register_image_resource(
-                hash,
-                asset.width,
-                asset.height,
-                IMAGE_FORMAT_ENCODED,
-                &hint,
-            );
+            let format = if asset.engine_ref {
+                IMAGE_FORMAT_ENGINE_REF
+            } else {
+                IMAGE_FORMAT_ENCODED
+            };
+            sink.register_image_resource(hash, asset.width, asset.height, format, &hint);
         }
     }
     for font_id in sink.used_font_ids() {

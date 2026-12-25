@@ -472,6 +472,26 @@ function scanCssUrls(css, push) {
   }
 }
 
+function packEngineImageRef(headers) {
+  const keyStr = headers?.get?.("x-kitesurf-resource-key");
+  if (!keyStr) return null;
+  const w = Number(headers.get("x-kitesurf-image-width")) || 0;
+  const h = Number(headers.get("x-kitesurf-image-height")) || 0;
+  if (w <= 0 || h <= 0) return null;
+  try {
+    const key = BigInt(keyStr);
+    if (key === 0n) return null;
+    const buf = new ArrayBuffer(16);
+    const dv = new DataView(buf);
+    dv.setBigUint64(0, key, true);
+    dv.setUint32(8, w >>> 0, true);
+    dv.setUint32(12, h >>> 0, true);
+    return new Uint8Array(buf);
+  } catch {
+    return null;
+  }
+}
+
 function decodeDataUrl(url) {
   if (!/^data:/i.test(url)) return null;
   const comma = url.indexOf(",");
@@ -1590,6 +1610,15 @@ class RetainedPageScriptSession extends RpcTarget {
         Font: "font/woff2",
       };
       const fallbackType = fallbackTypes[sub.kind] || "application/octet-stream";
+      const engineRef = sub.kind === "Image" ? packEngineImageRef(response.headers) : null;
+      if (engineRef) {
+        try {
+          await response.body?.cancel?.();
+        } catch {}
+        this.wasm.preload(sub.url, 200, "application/x-kitesurf-engine-image", engineRef);
+        if (this.pageLoaded) this.markPaintDirty();
+        return;
+      }
       const contentType = response.headers?.get?.("content-type") || fallbackType;
       let body = new Uint8Array(await response.arrayBuffer());
       if (
@@ -1823,9 +1852,17 @@ class RetainedPageScriptSession extends RpcTarget {
           changed = true;
           continue;
         }
-        const contentType = response.headers?.get?.("content-type") || "application/octet-stream";
-        const bytes = new Uint8Array(await response.arrayBuffer());
-        this.wasm.preload(url, response.status || 200, contentType, bytes);
+        const engineRef = packEngineImageRef(response.headers);
+        if (engineRef) {
+          try {
+            await response.body?.cancel?.();
+          } catch {}
+          this.wasm.preload(url, 200, "application/x-kitesurf-engine-image", engineRef);
+        } else {
+          const contentType = response.headers?.get?.("content-type") || "application/octet-stream";
+          const bytes = new Uint8Array(await response.arrayBuffer());
+          this.wasm.preload(url, response.status || 200, contentType, bytes);
+        }
         this.preloaded.add(url);
         loaded.push(nodeId);
         changed = true;
