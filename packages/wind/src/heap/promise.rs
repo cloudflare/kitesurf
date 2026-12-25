@@ -221,7 +221,8 @@ impl ReactionTarget {
         }
     }
 
-    fn visit(self, visit: &mut dyn FnMut(Value)) {
+    #[inline]
+    fn visit(self, visit: &mut (impl FnMut(Value) + ?Sized)) {
         match self {
             Self::Nothing => {}
             Self::Promise(promise) => visit(Value::from_object(promise)),
@@ -246,7 +247,8 @@ impl ReactionTarget {
 }
 
 impl Reaction {
-    pub(crate) fn visit(self, visit: &mut dyn FnMut(Value)) {
+    #[inline]
+    pub(crate) fn visit(self, visit: &mut (impl FnMut(Value) + ?Sized)) {
         match self {
             Self::Handlers {
                 on_fulfilled,
@@ -361,6 +363,13 @@ pub(crate) fn decode_inline_reaction(tag: u32, payload: u64) -> Option<Reaction>
         }),
         _ => None,
     }
+}
+
+/// Reports whether an object header tag represents an inline (non-spilled) promise.
+/// Inline promises are always pending or fulfilled and never carry rejection-tracking state.
+#[inline(always)]
+pub(crate) fn is_inline_tag(tag: u32) -> bool {
+    tag != PROMISE_SPILLED
 }
 
 #[inline]

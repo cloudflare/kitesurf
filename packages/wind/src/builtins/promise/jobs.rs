@@ -65,7 +65,8 @@ impl Job {
         Self(Kind::ReportRejection(promise))
     }
 
-    pub(crate) fn visit(self, visit: &mut dyn FnMut(Value)) {
+    #[inline]
+    pub(crate) fn visit(self, visit: &mut (impl FnMut(Value) + ?Sized)) {
         match self.0 {
             Kind::Callback(callback) => visit(callback),
             Kind::React {

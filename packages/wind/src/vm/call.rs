@@ -142,8 +142,8 @@ pub(crate) use native::{fast_getter_kind, mark_shortcuts, raise_regexp_error, ru
 pub(crate) use rounds::finish_round;
 pub(crate) use spread::push_apply_arguments_fast;
 pub(crate) use start::{
-    Place, Target, closure_payload, push_async_generator, push_frame, push_generator,
-    push_suspended, restart_frame,
+    Place, Target, closure_payload, push_async_generator, push_async_inline, push_frame,
+    push_generator, push_suspended, restart_frame,
 };
 pub(crate) use super_call::{SuperPush, push_class_ext_resume, push_construct_fast, pushes_ext_frame};
 pub(crate) use trap::{

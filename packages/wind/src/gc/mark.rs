@@ -12,7 +12,7 @@ use smallvec::SmallVec;
 
 use crate::heap::{
     Arena, ClosureData, Edges, ElementsKind, FLAG_CLEAN, FLAG_EXOTIC, FLAG_SHARED_ELEMENTS,
-    FLAG_TRACE, Heap, ObjHeader, ObjectKind, PromiseData, Trace, payload_index,
+    FLAG_TRACE, GeneratorData, Heap, ObjHeader, ObjectKind, PromiseData, Trace, payload_index,
 };
 use crate::heap::promise::{
     PROMISE_INLINE_ADOPT, PROMISE_INLINE_FULFILLED, PROMISE_INLINE_THEN_FULFILL, PROMISE_SPILLED,
@@ -35,6 +35,7 @@ const PLAIN_ARRAY_MASK: u64 =
 const PLAIN_ARRAY: u64 = (ObjectKind::Array as u64) << 16;
 const PLAIN_PROMISE: u64 = (ObjectKind::Promise as u64) << 16;
 const PLAIN_CLOSURE: u64 = (ObjectKind::Closure as u64) << 16;
+const PLAIN_GENERATOR: u64 = (ObjectKind::Generator as u64) << 16;
 
 /// What a collection still has to look at, and the weak collections it came across. Those are
 /// dealt with at the end, when it is known what has died.
@@ -320,6 +321,7 @@ fn drain_in(heap: &mut Heap, work: &mut Work) {
                 elements,
                 promises,
                 closures,
+                generators,
                 ..
             } = heap;
             let (str_clean, str_compound) = strings.mark_parts();
@@ -335,6 +337,7 @@ fn drain_in(heap: &mut Heap, work: &mut Work) {
                 elem_slots,
                 promises,
                 closures,
+                generators,
                 work,
             )
         };
@@ -447,7 +450,7 @@ fn pop_value_to_mark(
 }
 
 #[inline(always)]
-fn push_slot_words(
+pub(super) fn push_slot_words(
     marks: &mut [u64],
     str_clean: &mut [u64],
     str_compound: &[u64],
@@ -631,7 +634,7 @@ fn scan_overflow_cold(
 }
 
 #[inline(always)]
-fn push_obj_raw(marks: &mut [u64], gray: &mut Vec<u32>, next: &mut u32, raw: u32) {
+pub(super) fn push_obj_raw(marks: &mut [u64], gray: &mut Vec<u32>, next: &mut u32, raw: u32) {
     if raw == 0 {
         return;
     }
@@ -740,6 +743,7 @@ fn scan_marked_object(
     elem_slots: &[Option<ElementsKind>],
     promises: &mut Arena<PromiseData>,
     closures: &mut Arena<ClosureData>,
+    generators: &mut Arena<GeneratorData>,
     work: &mut Work,
     raw: u32,
     last_proto: &mut u32,
@@ -856,6 +860,20 @@ fn scan_marked_object(
         );
         return None;
     }
+    if word1 == 0 && (word3 & PLAIN_ARRAY_MASK) == PLAIN_GENERATOR {
+        *visited += 1;
+        filtered::scan_generator_fast(
+            marks,
+            str_clean,
+            str_compound,
+            generators,
+            work,
+            next,
+            word0,
+            second[0],
+        );
+        return None;
+    }
     ObjectId::from_raw(raw).map(Pending::Scan)
 }
 
@@ -872,6 +890,7 @@ fn drain_fast(
     elem_slots: &[Option<ElementsKind>],
     promises: &mut Arena<PromiseData>,
     closures: &mut Arena<ClosureData>,
+    generators: &mut Arena<GeneratorData>,
     work: &mut Work,
 ) -> (i64, usize, Option<Pending>) {
     let mut newly_old = 0i64;
@@ -912,6 +931,7 @@ fn drain_fast(
             elem_slots,
             promises,
             closures,
+            generators,
             work,
             raw,
             &mut last_proto,
