@@ -269,6 +269,17 @@ pub(super) fn extended_shortcut(
         }
         return Value::EMPTY.to_bits();
     }
+    if shortcut == Shortcut::OBJECT_DEFINE_PROPERTY {
+        if argc >= 3
+            && let Some(&desc) = vm.regs.get(window + 4)
+        {
+            return crate::builtins::object::descriptor::define_property_shortcut(
+                vm, first, second, desc,
+            )
+            .to_bits();
+        }
+        return Value::EMPTY.to_bits();
+    }
     #[cfg(test)]
     let before = super::footprint(vm);
     let value = extra_shortcut(vm, host, shortcut, this, first, second, usize::from(argc));
