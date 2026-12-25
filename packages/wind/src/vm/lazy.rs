@@ -20,6 +20,11 @@ impl Vm {
 
     /// Enables deferred function compilation for scripts compiled by this VM.
     pub fn enable_lazy_compilation(&mut self, min_bytes: u32) {
+        let min_bytes = if cfg!(feature = "preparse_all") {
+            1
+        } else {
+            min_bytes
+        };
         let policy = LazyPolicy {
             min_bytes,
             force: false,
