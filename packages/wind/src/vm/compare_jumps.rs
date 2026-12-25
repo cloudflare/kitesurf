@@ -13,10 +13,9 @@ use crate::compiler::bytecode::{
     CompareTest, Opcode, PRIM_NULLISH, PRIM_STRICT_NULLISH, PRIM_TYPE, PrimKind, decode_a,
     decode_b, decode_c, number,
 };
-use crate::compiler::case_table::find_case;
-use crate::error::JsError;
+use crate::compiler::case_table::{CaseFuel, find_case};
 use crate::host::HostHooks;
-use crate::value::Value;
+use crate::value::{StringId, Value};
 
 /// Reads the second word of the instruction at `ipc`. Only instructions that have two may ask
 /// for it, as the last instruction of a function has nothing after it.
@@ -92,6 +91,19 @@ pub(super) fn raise_fuel_error(vm: &mut Vm, pc: u32) -> bool {
     )
 }
 
+#[cold]
+#[inline(never)]
+fn compare_long_strings(vm: &mut Vm, left: StringId, right: StringId, min_len: u32) -> PureEq {
+    if vm.fuel != u64::MAX && vm.charge_work(u64::from(min_len)).is_err() {
+        return PureEq::OutOfFuel;
+    }
+    if vm.heap.strings.same_text(left, right) {
+        PureEq::True
+    } else {
+        PureEq::False
+    }
+}
+
 /// Strict equality fallback when `strict_eq_fast` returns `None`. Static strings skip arena
 /// length lookups and unlimited fuel skips work accounting.
 #[inline(never)]
@@ -104,22 +116,10 @@ pub(super) fn strict_eq_slow(vm: &mut Vm, left: Value, right: Value) -> PureEq {
         };
     }
     if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
-        if a == b {
-            return PureEq::True;
-        }
-        if !a.is_gc_managed() && !b.is_gc_managed() {
-            return PureEq::False;
-        }
-        if vm.fuel != u64::MAX && a.is_gc_managed() && b.is_gc_managed() {
-            let work = ops::string_compare_work(vm.heap.strings.len(a), vm.heap.strings.len(b));
-            if work > 0 && vm.charge_work(work).is_err() {
-                return PureEq::OutOfFuel;
-            }
-        }
-        return if vm.heap.strings.same_text(a, b) {
-            PureEq::True
-        } else {
-            PureEq::False
+        return match vm.heap.strings.same_text_with_work(a, b) {
+            (Some(true), _) => PureEq::True,
+            (Some(false), _) => PureEq::False,
+            (None, min_len) => compare_long_strings(vm, a, b, min_len),
         };
     }
     if ops::strict_eq_value(vm, left, right) {
@@ -197,51 +197,16 @@ fn unsigned_slow(
 #[inline(never)]
 pub(super) fn equals_constant(vm: &mut Vm, value: Value, constant: Value) -> PureEq {
     if let (Some(left), Some(right)) = (value.as_string(), constant.as_string()) {
-        if left == right {
-            return PureEq::True;
-        }
-        if !left.is_gc_managed() && !right.is_gc_managed() {
-            return PureEq::False;
-        }
-        if vm.fuel != u64::MAX && left.is_gc_managed() && right.is_gc_managed() {
-            let work =
-                ops::string_compare_work(vm.heap.strings.len(left), vm.heap.strings.len(right));
-            if work > 0 && vm.charge_work(work).is_err() {
-                return PureEq::OutOfFuel;
-            }
-        }
-        return if vm.heap.strings.same_text(left, right) {
-            PureEq::True
-        } else {
-            PureEq::False
+        return match vm.heap.strings.same_text_with_work(left, right) {
+            (Some(true), _) => PureEq::True,
+            (Some(false), _) => PureEq::False,
+            (None, min_len) => compare_long_strings(vm, left, right, min_len),
         };
     }
     if constant.is_number() && value.as_f64() == constant.as_f64() {
         PureEq::True
     } else {
         PureEq::False
-    }
-}
-
-struct FuelCharge {
-    fuel: u64,
-    remainder: u64,
-}
-
-impl FuelCharge {
-    fn charge(&mut self, units: u64) -> Result<(), JsError> {
-        if self.fuel == u64::MAX {
-            return Ok(());
-        }
-        let total = self.remainder.saturating_add(units);
-        self.remainder = total % super::NATIVE_WORK_PER_STEP;
-        self.fuel = self
-            .fuel
-            .saturating_sub(total / super::NATIVE_WORK_PER_STEP);
-        if self.fuel == 0 {
-            return Err(exception::fuel_error());
-        }
-        Ok(())
     }
 }
 
@@ -262,18 +227,16 @@ pub(super) fn find_clause(vm: &mut Vm, first: u32, mask: u32, value: Value) -> u
     let slots = consts
         .get(first as usize..=(first + mask) as usize)
         .unwrap_or(&[]);
-    let mut charge = FuelCharge {
+    let mut charge = CaseFuel {
         fuel: vm.fuel,
         remainder: vm.work_remainder,
     };
-    let outcome = find_case(&mut vm.heap.strings, slots, value, &mut |units: u64| {
-        charge.charge(units)
-    });
+    let outcome = find_case(&mut vm.heap.strings, slots, value, &mut charge);
     vm.fuel = charge.fuel;
     vm.work_remainder = charge.remainder;
     match outcome {
-        Ok(found) => found.map_or(mask + 1, |slot| slot as u32),
-        Err(_) => u32::MAX,
+        Some(found) => found.map_or(mask + 1, |slot| slot as u32),
+        None => u32::MAX,
     }
 }
 

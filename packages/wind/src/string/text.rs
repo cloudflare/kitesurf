@@ -282,7 +282,7 @@ impl StringArena {
     }
 
     #[inline(always)]
-    fn data_text<'a>(&'a self, data: &'a JsStringData) -> Option<Text<'a>> {
+    pub(super) fn data_text<'a>(&'a self, data: &'a JsStringData) -> Option<Text<'a>> {
         match data {
             JsStringData::AsciiShort { hi, bytes, .. } => Some(Text::Latin1(
                 bytes.get(..usize::from(*hi >> 4)).unwrap_or(bytes),
