@@ -27,7 +27,7 @@ mod text;
 mod view;
 mod wide;
 pub(crate) use wide::{WIDE_PARENT, WideSlice};
-pub(crate) use view::TextView;
+pub(crate) use view::{AsciiSlice, TextView};
 
 /// Maximum combined UTF-16 length of one rope allocation.
 pub(crate) const MAX_STRING_UNITS: u32 = 1 << 28;

@@ -156,3 +156,104 @@ fn fuel_exhaustion_mid_match_leaves_pattern_reusable() {
         .expect("fresh");
     assert_eq!(other, "aaad|a|true");
 }
+
+#[test]
+fn plain_template_replace_global_match_and_scratch_reuse() {
+    let source = r#"
+    (() => {
+      const out = [];
+      const rg = /([a-z])(\d+)/g;
+      rg.lastIndex = 5;
+      out.push("gRep:" + "a1 b22 c333".replace(rg, "]") + ":" + rg.lastIndex + ":" +
+        [RegExp.lastMatch, RegExp.$1, RegExp.$2, RegExp.lastParen,
+         RegExp.leftContext, RegExp.rightContext].join(","));
+      const rgMiss = /([a-z])(\d+)/g;
+      rgMiss.lastIndex = 4;
+      out.push("gMiss:" + "123".replace(rgMiss, "]") + ":" + rgMiss.lastIndex + ":" +
+        RegExp.lastMatch);
+      out.push("gDol:" + "a1 b22".replace(/([a-z])(\d+)/g, "$2:$1") + ":" +
+        RegExp.$1 + ":" + RegExp.$2);
+      const r1 = /([a-z])(\d+)/;
+      r1.lastIndex = 4;
+      out.push("nRep:" + "a1 b22".replace(r1, "X") + ":" + r1.lastIndex + ":" +
+        [RegExp.lastMatch, RegExp.$1, RegExp.$2, RegExp.lastParen].join(","));
+      const ry = /([a-z])(\d+)/y;
+      ry.lastIndex = 3;
+      out.push("yHit:" + "a1 b22".replace(ry, "X") + ":" + ry.lastIndex + ":" +
+        [RegExp.lastMatch, RegExp.$1, RegExp.$2].join(","));
+      ry.lastIndex = 1;
+      out.push("yMiss:" + "a1 b22".replace(ry, "X") + ":" + ry.lastIndex + ":" +
+        RegExp.lastMatch);
+      const rm = /([a-z])(\d+)/g;
+      rm.lastIndex = 9;
+      out.push("gMatch:" + "x1 y22".match(rm).join("|") + ":" + rm.lastIndex + ":" +
+        [RegExp.lastMatch, RegExp.$1, RegExp.$2].join(","));
+      const cleaned = "caf\u00e9".replace(/\u00e9/g, "e");
+      out.push("lat:" + cleaned + ":" + /^cafe$/.test(cleaned) + ":" +
+        "caf\u00e9".replace(/\u00e9/, "e"));
+      const longCleaned = ("x".repeat(20) + "\u00e9" + "y".repeat(20)).replace(/\u00e9/g, "Z");
+      out.push("longLat:" + longCleaned.length + ":" + /^x+Zy+$/.test(longCleaned));
+      const wideSame = (re, text) => {
+        re.lastIndex = 0;
+        const ascii = re.exec(text);
+        re.lastIndex = 0;
+        const wide = re.exec('\u20ac' + text);
+        const av = ascii ? ascii[0] : 'null';
+        const wv = wide ? wide[0] : 'null';
+        return av === wv ? av : 'DIFF:' + av + '/' + wv;
+      };
+      const scratchOut = [
+        /(a)(b)/.exec("ab")[2],
+        /^[a-z]+\d$/.test("hello5"),
+        RegExp.$1,
+        /(?<=x)[a-z]+/.exec("xabc")[0],
+        /a{2,3}b/u.exec("aaab").index,
+        /\D*[\W]??/u.exec(">")[0],
+        /TNQP=([^;]*)/ui.exec("xxTNQP=v;yy")[1],
+        wideSame(/xa+?y/u, 'xaaay'),
+        wideSame(/xa{2,3}y/u, 'xaaay'),
+        wideSame(/a+b/u, 'aaab'),
+        wideSame(/(?<=x[a-z]+)y/u, 'xabcy'),
+        /(?:ab){300}/.exec("ab".repeat(300))[0].length,
+      ];
+      out.push("scratch:" + scratchOut.join(","));
+      return out.join(" ; ");
+    })()
+    "#;
+    let expected = concat!(
+        "gRep:] ] ]:0:c333,c,333,333,a1 b22 , ; gMiss:123:0:c333 ; ",
+        "gDol:1:a 22:b:b:22 ; nRep:X b22:4:a1,a,1,1 ; yHit:a1 X:6:b22,b,22 ; ",
+        "yMiss:a1 b22:0:b22 ; gMatch:x1|y22:0:y22,y,22 ; lat:cafe:true:cafe ; ",
+        "longLat:41:true ; scratch:b,true,,abc,0,>,v,xaaay,xaaay,aaab,y,600"
+    );
+    check(source, expected);
+    let mut engine = Engine::new().expect("engine");
+    engine.realm_mut().vm.reset_fuel(1 << 60);
+    let actual = engine.eval_script(source).expect("fueled");
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn plain_template_replace_charges_and_exhausts_fuel() {
+    let mut engine = Engine::new().expect("engine");
+    engine.realm_mut().vm.reset_fuel(50_000);
+    let replaced = engine
+        .eval_script("'a'.repeat(200).replace(/(a)/g, 'x').length")
+        .expect("replace");
+    assert_eq!(replaced, "200");
+    assert!(engine.realm().vm.fuel < 50_000);
+    engine.realm_mut().vm.reset_fuel(u64::MAX);
+    engine
+        .eval_script("var s = 'a'.repeat(80) + '!'; var slow = /(a|a)*$/g; slow.lastIndex = 7;")
+        .expect("setup");
+    engine.realm_mut().vm.reset_fuel(2_000);
+    let error = engine
+        .eval_script("s.replace(slow, 'x')")
+        .expect_err("fuel");
+    assert_eq!(error.message, FUEL_EXHAUSTED_MESSAGE);
+    engine.realm_mut().vm.reset_fuel(u64::MAX);
+    let statics = engine
+        .eval_script("slow.lastIndex + ':' + RegExp.lastMatch + ':' + RegExp.$1")
+        .expect("statics");
+    assert_eq!(statics, "0:a:a");
+}
