@@ -96,7 +96,18 @@ fn skip_opaque(bytes: &[u8], i: usize, hi: usize) -> Option<usize> {
             if c == b {
                 return Some((j + 1).min(hi));
             }
-            j += if c == b'\\' { 2 } else { 1 };
+            if c == b'\\' {
+                let skip = if bytes.get(j + 1) == Some(&b'\r') && bytes.get(j + 2) == Some(&b'\n') {
+                    3
+                } else {
+                    2
+                };
+                j = (j + skip).min(hi);
+            } else if matches!(c, b'\n' | b'\r' | 0x0c) {
+                return Some(j);
+            } else {
+                j += 1;
+            }
         }
         return Some(hi);
     }
@@ -116,7 +127,40 @@ fn skip_opaque(bytes: &[u8], i: usize, hi: usize) -> Option<usize> {
     None
 }
 
+fn unquoted_url_end(bytes: &[u8], open: usize, hi: usize) -> Option<usize> {
+    if open < 3 || !bytes.get(open - 3..open)?.eq_ignore_ascii_case(b"url") {
+        return None;
+    }
+    if open >= 4
+        && bytes
+            .get(open - 4)
+            .is_some_and(|&b| is_ident_byte(b) || b == b'\\')
+    {
+        return None;
+    }
+    let mut j = open + 1;
+    while bytes.get(j).is_some_and(|b| b.is_ascii_whitespace()) {
+        j += 1;
+    }
+    if matches!(bytes.get(j), Some(b'"' | b'\'')) {
+        return None;
+    }
+    while j < hi && bytes.get(j) != Some(&b')') {
+        let escape = bytes.get(j) == Some(&b'\\')
+            && bytes
+                .get(j + 1)
+                .is_some_and(|&b| !matches!(b, b'\n' | b'\r' | 0x0c));
+        j += if escape { 2 } else { 1 };
+    }
+    Some((j + 1).min(hi))
+}
+
 fn skip_balanced(bytes: &[u8], mut i: usize, hi: usize, open: u8) -> usize {
+    if open == b'(' {
+        if let Some(end) = unquoted_url_end(bytes, i, hi) {
+            return end;
+        }
+    }
     let (open_class, close_class) = if open == b'(' { (1u8, 2u8) } else { (3u8, 4u8) };
     let mut depth = 0u32;
     'scan: while i < hi {
@@ -206,7 +250,7 @@ fn skip_trivia(bytes: &[u8], mut i: usize, hi: usize) -> usize {
         };
         if b.is_ascii_whitespace() || b == b';' {
             i += 1;
-        } else if b == b'/' || b == b'"' || b == b'\'' || b == b'\\' {
+        } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
             match skip_opaque(bytes, i, hi) {
                 Some(next) => i = next,
                 None => break,
@@ -465,6 +509,34 @@ mod tests {
         assert_eq!(name.slice(src), "property");
         assert!(nested.is_empty());
         assert_eq!(block.map(|s| s.slice(src)), Some(" syntax: \"<color>\"; "));
+    }
+
+    #[test]
+    fn leading_escapes_strings_and_url_comments_keep_rules() {
+        let escaped = scan("\\64 iv { color: red } .b { width: 1px }");
+        assert_eq!(
+            leaf(&escaped[0])
+                .0
+                .slice("\\64 iv { color: red } .b { width: 1px }"),
+            "\\64 iv"
+        );
+        assert_eq!(
+            leaf(&escaped[1])
+                .0
+                .slice("\\64 iv { color: red } .b { width: 1px }"),
+            ".b"
+        );
+        let quoted = "\"bad\" div { color: red } div { width: 5px }";
+        let rules = scan(quoted);
+        assert_eq!(leaf(&rules[0]).0.slice(quoted), "\"bad\" div");
+        let broken = ".a { content: \"x\n} .b { color: red }";
+        let rules = scan(broken);
+        assert_eq!(rules.len(), 2);
+        assert_eq!(leaf(&rules[1]).0.slice(broken), ".b");
+        let url = ".a { background: url(https://a.com/*b.png); } .b { color: red }";
+        let rules = scan(url);
+        assert_eq!(rules.len(), 2);
+        assert_eq!(leaf(&rules[1]).0.slice(url), ".b");
     }
 
     #[test]

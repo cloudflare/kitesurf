@@ -154,6 +154,7 @@ pub struct SelectorFeatureFlags {
     pub has_attrs: bool,
     pub uses_structural: bool,
     pub uses_has: bool,
+    pub needs_memo: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -406,8 +407,9 @@ impl AnPlusB {
         if self.a == 0 {
             return index == self.b;
         }
-        let diff = index - self.b;
-        diff.checked_rem(self.a) == Some(0) && diff / self.a >= 0
+        let diff = i64::from(index) - i64::from(self.b);
+        let a = i64::from(self.a);
+        diff % a == 0 && diff / a >= 0
     }
 }
 
@@ -922,6 +924,20 @@ mod rightmost_ref_tests {
         assert_ne!(parse_one(".a.b"), parse_one(".b.a"));
         assert_ne!(parse_one("#a"), parse_one(".a"));
         assert_eq!(parse_one("*"), parse_one("*"));
+    }
+}
+
+#[cfg(test)]
+mod anb_tests {
+    use super::*;
+
+    #[test]
+    fn anb_matches_large_negative_b_without_overflow() {
+        let even = AnPlusB { a: 2, b: i32::MIN };
+        assert!(even.matches(2));
+        assert!(!even.matches(1));
+        let three = AnPlusB { a: 0, b: 3 };
+        assert!(three.matches(3) && !three.matches(4));
     }
 }
 

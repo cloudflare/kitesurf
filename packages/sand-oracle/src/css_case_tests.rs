@@ -6,21 +6,13 @@
 
 /// Cases where Sand still differs from Stylo. Remove a name when its bug is fixed.
 const KNOWN_WRONG: &[&str] = &[
-    "attr-escape",
     "border-inherit",
     "calc-neg",
-    "escaped-tag",
     "font-size-neg",
-    "has-sibling-chain",
-    "is-all-invalid",
-    "is-pseudo-element",
     "lh-order",
-    "nested-media",
-    "nested-order",
-    "nth-of-nospace",
+    "ns-default-class",
     "padding-neg",
     "revert-important",
-    "string-selector",
     "var-chain-fallback",
     "var-iacvt",
     "var-inherit-resolved",
@@ -30,6 +22,16 @@ const KNOWN_WRONG: &[&str] = &[
 
 /// Name, style sheet and body of each case.
 const CASES: &[(&str, &str, &str)] = &[
+    (
+        "ns-default-universal",
+        r##"@namespace url(http://www.w3.org/2000/svg); * { color: red }"##,
+        r##"<div>x</div><svg><a>y</a></svg>"##,
+    ),
+    (
+        "ns-default-class",
+        r##"@namespace url(http://www.w3.org/2000/svg); .a { color: red }"##,
+        r##"<div class=a>x</div><svg><a class=a>y</a></svg>"##,
+    ),
     (
         "attr-escape",
         r##"[x="\61 bc"] { color: red }"##,

@@ -12,6 +12,8 @@ type NodeStack = SmallVec<[NodeId; 16]>;
 
 const HAS_CACHE_MAX_ENTRIES: usize = 4096;
 const FACT_SLOTS_LOG2: u32 = 9;
+const ATTEMPT_SLOTS_LOG2: u32 = 12;
+const ATTEMPT_SLOTS: usize = 1 << ATTEMPT_SLOTS_LOG2;
 
 /// Something learned about `node`. `key` is the address of a selector tail or language, where
 /// `value` says if the search from `node` upwards matched, or an `nth_key` with its position.
@@ -22,14 +24,71 @@ struct Fact {
     value: i32,
 }
 
+#[derive(Clone, Copy, Default)]
+struct Attempt {
+    node: u32,
+    key: usize,
+    scope: u32,
+    epoch: u32,
+    matched: bool,
+}
+
 /// Match results that stay valid while neither the document nor the rules change.
 #[derive(Default)]
 pub struct MatchCache {
     has: rustc_hash::FxHashMap<(u32, usize), bool>,
     facts: Vec<Fact>,
+    attempts: Vec<Attempt>,
+    attempt_epoch: u32,
+    memo_enabled: bool,
 }
 
 impl MatchCache {
+    fn begin_match(&mut self, needs_memo: bool) {
+        self.memo_enabled = needs_memo;
+        self.attempt_epoch = self.attempt_epoch.wrapping_add(1);
+        if self.attempt_epoch == 0 {
+            self.attempts.fill(Attempt::default());
+            self.attempt_epoch = 1;
+        }
+    }
+
+    fn attempt_slot(node: NodeId, key: usize, scope: u32) -> usize {
+        let mut mixed =
+            node.0.wrapping_mul(0x9e37_79b1) ^ (key as u32).wrapping_mul(0x85eb_ca6b) ^ scope;
+        mixed ^= mixed >> 16;
+        (mixed.wrapping_mul(0x7feb_352d) >> (32 - ATTEMPT_SLOTS_LOG2)) as usize
+    }
+
+    fn attempt(&self, node: NodeId, key: usize, scope: u32) -> Option<bool> {
+        if !self.memo_enabled {
+            return None;
+        }
+        let slot = self.attempts.get(Self::attempt_slot(node, key, scope))?;
+        let same = slot.epoch == self.attempt_epoch
+            && slot.node == node.0
+            && slot.key == key
+            && slot.scope == scope;
+        same.then_some(slot.matched)
+    }
+
+    fn remember(&mut self, node: NodeId, key: usize, scope: u32, matched: bool) {
+        if !self.memo_enabled {
+            return;
+        }
+        if self.attempts.is_empty() {
+            self.attempts = vec![Attempt::default(); ATTEMPT_SLOTS];
+        }
+        let index = Self::attempt_slot(node, key, scope);
+        self.attempts[index] = Attempt {
+            node: node.0,
+            key,
+            scope,
+            epoch: self.attempt_epoch,
+            matched,
+        };
+    }
+
     fn slot(node: NodeId, key: usize) -> usize {
         let mixed = node.0.wrapping_mul(0x9e37_79b1) ^ ((key >> 3) as u32);
         (mixed.wrapping_mul(0x85eb_ca6b) >> (32 - FACT_SLOTS_LOG2)) as usize
@@ -88,7 +147,9 @@ fn passes_doc_presence(sel: &Sel, ctx: &Ctx) -> bool {
 
 #[inline]
 pub fn matches_selector<D: DomView>(dom: &D, node: NodeId, sel: &Sel, ctx: &Ctx) -> bool {
-    matches_selector_inner(dom, node, sel, ctx, None)
+    let mut cache = MatchCache::default();
+    cache.begin_match(sel.flags.needs_memo);
+    matches_selector_inner(dom, node, sel, ctx, Some(&mut cache))
 }
 
 pub fn matches_selector_with_has_cache<D: DomView>(
@@ -98,6 +159,7 @@ pub fn matches_selector_with_has_cache<D: DomView>(
     ctx: &Ctx,
     cache: &mut MatchCache,
 ) -> bool {
+    cache.begin_match(sel.flags.needs_memo);
     matches_selector_inner(dom, node, sel, ctx, Some(cache))
 }
 
@@ -119,6 +181,7 @@ pub(crate) fn matches_selector_presence_checked<D: DomView>(
     ctx: &Ctx,
     cache: &mut MatchCache,
 ) -> bool {
+    cache.begin_match(sel.flags.needs_memo);
     matches_selector_ready(dom, node, sel, ctx, Some(cache))
 }
 
@@ -263,6 +326,7 @@ fn match_chain<D: DomView>(
     };
     let tail = rest.as_ptr() as usize;
     let remember = ctx.scope_root.is_none();
+    let scope = ctx.scope_root.map_or(u32::MAX, |node| node.0);
     let mut matched = false;
     let mut current = Some(first);
     while let Some(candidate) = current {
@@ -274,7 +338,22 @@ fn match_chain<D: DomView>(
             matched = known;
             break;
         }
-        if match_ops(dom, candidate, rest, ctx, cache.as_deref_mut()) {
+        let known = cache
+            .as_deref()
+            .and_then(|cache| cache.attempt(candidate, tail, scope));
+        if let Some(known) = known {
+            if known {
+                matched = true;
+                break;
+            }
+            current = step(dom, candidate);
+            continue;
+        }
+        let hit = match_ops(dom, candidate, rest, ctx, cache.as_deref_mut());
+        if let Some(cache) = cache.as_deref_mut() {
+            cache.remember(candidate, tail, scope, hit);
+        }
+        if hit {
             matched = true;
             break;
         }
@@ -313,8 +392,12 @@ fn match_op<D: DomView>(
     match op {
         SelectorOp::Universal => true,
         SelectorOp::Tag { name, ns } => match_tag(dom, node, name, *ns),
-        SelectorOp::Id(id) => dom.id_str(node).is_some_and(|actual| str_eq(actual, id)),
-        SelectorOp::Class(class) => dom.has_class(node, class, false),
+        SelectorOp::Id(id) => {
+            let quirks = dom.is_quirks_mode();
+            dom.id_str(node)
+                .is_some_and(|actual| eq(actual, id, quirks))
+        }
+        SelectorOp::Class(class) => dom.has_class(node, class, dom.is_quirks_mode()),
         SelectorOp::Attr(attr) => match_attr(dom, node, attr),
         SelectorOp::Pseudo(PseudoClass::Lang(lang)) => match_lang(dom, node, lang, cache),
         SelectorOp::Pseudo(PseudoClass::Nth {
@@ -322,7 +405,7 @@ fn match_op<D: DomView>(
             anb,
             of: None,
         }) => anb.matches(nth_position(dom, node, *kind, cache)),
-        SelectorOp::Pseudo(pseudo) => match_pseudo(dom, node, pseudo, ctx),
+        SelectorOp::Pseudo(pseudo) => match_pseudo(dom, node, pseudo, ctx, cache),
         SelectorOp::Part(part) => match_part(dom, node, part),
         SelectorOp::Is(list) => match list.as_slice() {
             [one] => match_single_branch(dom, node, one, ctx, cache),
@@ -381,7 +464,7 @@ fn match_tag<D: DomView>(dom: &D, node: NodeId, name: &str, ns: NamespaceMatch) 
     let Some(tag) = dom.tag_name(node) else {
         return false;
     };
-    if dom.is_html_document() {
+    if dom.is_html_document() && dom.namespace(node) == NamespaceId::Html {
         tag.eq_ignore_ascii_case(name)
     } else {
         str_eq(tag, name)
@@ -475,9 +558,16 @@ fn match_relative<D: DomView>(
     sub.ancestor_filter = None;
     let comb = relative_combinator(rel);
     let inner_end = rel.ops.len().saturating_sub(2);
-    let inner = rel.ops[..inner_end]
+    let inner_ops = rel.ops.get(..inner_end).unwrap_or(&[]);
+    let inner = inner_ops
         .iter()
         .any(|op| matches!(op, SelectorOp::Combinator(_)));
+    let sibling_inner = inner_ops.iter().any(|op| {
+        matches!(
+            op,
+            SelectorOp::Combinator(Combinator::NextSibling | Combinator::SubsequentSibling)
+        )
+    });
     if comb == Combinator::Child && !inner {
         let mut child = dom.first_child(anchor);
         while let Some(current) = child {
@@ -504,7 +594,7 @@ fn match_relative<D: DomView>(
             let mut sibling = element_sibling(dom, anchor, true);
             while let Some(current) = sibling {
                 stack.push(current);
-                if comb == Combinator::NextSibling {
+                if comb == Combinator::NextSibling && !sibling_inner {
                     break;
                 }
                 sibling = element_sibling(dom, current, true);
@@ -524,7 +614,13 @@ fn match_relative<D: DomView>(
 }
 
 #[inline(never)]
-fn match_pseudo<D: DomView>(dom: &D, node: NodeId, pseudo: &PseudoClass, ctx: &Ctx) -> bool {
+fn match_pseudo<D: DomView>(
+    dom: &D,
+    node: NodeId,
+    pseudo: &PseudoClass,
+    ctx: &Ctx,
+    mut cache: Option<&mut MatchCache>,
+) -> bool {
     match pseudo {
         PseudoClass::Root => is_root(dom, node),
         PseudoClass::Empty => dom.is_empty_for_pseudo(node),
@@ -542,22 +638,32 @@ fn match_pseudo<D: DomView>(dom: &D, node: NodeId, pseudo: &PseudoClass, ctx: &C
         PseudoClass::Scope => ctx
             .scope_root
             .map_or_else(|| is_root(dom, node), |scope| scope == node),
-        PseudoClass::Host(list) => match_host(dom, node, list.as_deref(), ctx),
+        PseudoClass::Host(list) => {
+            match_host(dom, node, list.as_deref(), ctx, cache.as_deref_mut())
+        }
         PseudoClass::HostContext(list) => host_context_matches(dom, node, list, ctx),
         PseudoClass::State(state) => dom.element_state(node).contains(*state),
         PseudoClass::AnyLink => {
             let mask = ElementState::LINK.0 | ElementState::VISITED.0;
             (dom.element_state(node).0 & mask) != 0
         }
-        PseudoClass::Lang(lang) => match_lang(dom, node, lang, None),
-        PseudoClass::Nth { kind, anb, of } => match_nth(dom, node, *kind, *anb, of.as_deref(), ctx),
+        PseudoClass::Lang(lang) => match_lang(dom, node, lang, cache),
+        PseudoClass::Nth { kind, anb, of } => {
+            match_nth(dom, node, *kind, *anb, of.as_deref(), ctx, cache)
+        }
     }
 }
 
 #[cold]
 #[inline(never)]
-fn match_host<D: DomView>(dom: &D, node: NodeId, list: Option<&[Sel]>, ctx: &Ctx) -> bool {
-    dom.shadow_host(node).is_some() && list.is_none_or(|l| matches_any(dom, node, l, ctx, None))
+fn match_host<D: DomView>(
+    dom: &D,
+    node: NodeId,
+    list: Option<&[Sel]>,
+    ctx: &Ctx,
+    cache: Option<&mut MatchCache>,
+) -> bool {
+    dom.shadow_host(node).is_some() && list.is_none_or(|l| matches_any(dom, node, l, ctx, cache))
 }
 
 fn is_root<D: DomView>(dom: &D, node: NodeId) -> bool {
@@ -584,6 +690,10 @@ fn element_sibling<D: DomView>(dom: &D, node: NodeId, forward: bool) -> Option<N
     None
 }
 
+fn same_type<D: DomView>(dom: &D, sibling: NodeId, node: NodeId, tag: Option<&str>) -> bool {
+    dom.namespace(sibling) == dom.namespace(node) && dom.tag_name(sibling) == tag
+}
+
 #[cold]
 #[inline(never)]
 fn has_sibling_of_type<D: DomView>(dom: &D, node: NodeId, forward: bool) -> bool {
@@ -592,7 +702,7 @@ fn has_sibling_of_type<D: DomView>(dom: &D, node: NodeId, forward: bool) -> bool
     };
     let mut current = element_sibling(dom, node, forward);
     while let Some(sibling) = current {
-        if dom.tag_name(sibling) == Some(tag) {
+        if same_type(dom, sibling, node, Some(tag)) {
             return true;
         }
         current = element_sibling(dom, sibling, forward);
@@ -673,8 +783,9 @@ fn nth_position<D: DomView>(
     let from_start = matches!(kind, NthKind::Child | NthKind::OfType);
     let by_type = matches!(kind, NthKind::OfType | NthKind::LastOfType);
     let tag = dom.tag_name(node);
-    let counts =
-        |sibling: NodeId| dom.is_element(sibling) && (!by_type || dom.tag_name(sibling) == tag);
+    let counts = |sibling: NodeId| {
+        dom.is_element(sibling) && (!by_type || same_type(dom, sibling, node, tag))
+    };
     let known = |sibling: NodeId| cache.as_deref().and_then(|cache| cache.fact(sibling, key));
     if let Some(position) = known(node) {
         return position;
@@ -707,6 +818,31 @@ fn nth_position<D: DomView>(
     position
 }
 
+fn match_of<D: DomView>(
+    dom: &D,
+    node: NodeId,
+    list: &[Sel],
+    ctx: &Ctx,
+    mut cache: Option<&mut MatchCache>,
+) -> bool {
+    if list.is_empty() {
+        return false;
+    }
+    let key = list.as_ptr() as usize;
+    let scope = ctx.scope_root.map_or(u32::MAX, |node| node.0);
+    let known = cache
+        .as_deref()
+        .and_then(|cache| cache.attempt(node, key, scope));
+    if let Some(known) = known {
+        return known;
+    }
+    let matched = matches_any(dom, node, list, ctx, cache.as_deref_mut());
+    if let Some(cache) = cache {
+        cache.remember(node, key, scope, matched);
+    }
+    matched
+}
+
 #[cold]
 #[inline(never)]
 fn match_nth<D: DomView>(
@@ -716,8 +852,10 @@ fn match_nth<D: DomView>(
     anb: AnPlusB,
     of: Option<&[Sel]>,
     ctx: &Ctx,
+    mut cache: Option<&mut MatchCache>,
 ) -> bool {
-    if of.is_some_and(|list| !matches_any(dom, node, list, ctx, None)) {
+    let node_ok = of.is_none_or(|list| match_of(dom, node, list, ctx, cache.as_deref_mut()));
+    if !node_ok {
         return false;
     }
     let forward = matches!(kind, NthKind::Child | NthKind::OfType);
@@ -730,9 +868,11 @@ fn match_nth<D: DomView>(
         dom.next_sibling(node)
     };
     while let Some(sibling) = current {
-        let counts = dom.is_element(sibling)
-            && (!by_type || dom.tag_name(sibling) == tag)
-            && of.is_none_or(|list| matches_any(dom, sibling, list, ctx, None));
+        let mut counts =
+            dom.is_element(sibling) && (!by_type || same_type(dom, sibling, node, tag));
+        if counts {
+            counts = of.is_none_or(|list| match_of(dom, sibling, list, ctx, cache.as_deref_mut()));
+        }
         if counts {
             index += 1;
         }
@@ -864,10 +1004,9 @@ pub(crate) fn eval_attr_matcher(
             .split_ascii_whitespace()
             .any(|part| eq(part, expected, case_insensitive)),
         AttrOp::DashMatch => {
-            !expected.is_empty()
-                && (eq(actual, expected, case_insensitive)
-                    || (attr_starts(actual, expected, case_insensitive)
-                        && actual.as_bytes().get(expected.len()) == Some(&b'-')))
+            eq(actual, expected, case_insensitive)
+                || (attr_starts(actual, expected, case_insensitive)
+                    && actual.as_bytes().get(expected.len()) == Some(&b'-'))
         }
         AttrOp::Prefix => !expected.is_empty() && attr_starts(actual, expected, case_insensitive),
         AttrOp::Suffix => !expected.is_empty() && attr_ends(actual, expected, case_insensitive),
@@ -943,6 +1082,9 @@ mod tests {
             (AttrOp::DashMatch, "en", "en-US", false, true),
             (AttrOp::DashMatch, "EN", "en-US", true, true),
             (AttrOp::DashMatch, "en", "english", false, false),
+            (AttrOp::DashMatch, "", "", false, true),
+            (AttrOp::DashMatch, "", "-x", false, true),
+            (AttrOp::DashMatch, "", "x", false, false),
             (AttrOp::Prefix, "ab", "abc", false, true),
             (AttrOp::Prefix, "AB", "abc", true, true),
             (AttrOp::Suffix, "bc", "abc", false, true),
@@ -994,6 +1136,126 @@ mod tests {
         assert!(str_eq("", "") && str_eq("abc", "abc") && str_eq("é", "é"));
         assert!(!str_eq("", "a") && !str_eq("abc", "abd") && !str_eq("abc", "ab"));
         assert!(!str_eq("é", "è") && !str_eq("e\u{301}", "é"));
+    }
+
+    #[test]
+    fn has_sibling_chain_matches_and_skips_non_adjacent() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let a = dom.create_element("i");
+        dom.set_attr(a, "class", "a");
+        let b = dom.create_element("i");
+        dom.set_attr(b, "class", "b");
+        let c = dom.create_element("i");
+        dom.set_attr(c, "class", "c");
+        dom.append_child(root, a);
+        dom.append_child(root, b);
+        dom.append_child(root, c);
+        let ctx = Ctx::default();
+        assert!(matches_selector(&dom, a, &parse(".a:has(+ .b + .c)"), &ctx));
+        assert!(!matches_selector(
+            &dom,
+            a,
+            &parse(".a:has(+ .b + .x)"),
+            &ctx
+        ));
+        assert!(!matches_selector(
+            &dom,
+            b,
+            &parse(".b:has(+ .b + .c)"),
+            &ctx
+        ));
+    }
+
+    #[test]
+    fn escaped_attr_strings_and_nth_without_space_match() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let p = dom.create_element("p");
+        dom.append_child(root, p);
+        let mut items = Vec::new();
+        for _ in 0..2 {
+            let item = dom.create_element("i");
+            dom.set_attr(item, "class", "x");
+            dom.append_child(p, item);
+            items.push(item);
+        }
+        let node = dom.create_element("div");
+        dom.set_attr(node, "x", "abc");
+        dom.append_child(root, node);
+        let ctx = Ctx::default();
+        assert!(matches_selector(
+            &dom,
+            node,
+            &parse("[x=\"\\61 bc\"]"),
+            &ctx
+        ));
+        assert!(!matches_selector(&dom, node, &parse("[x=\"\\62\"]"), &ctx));
+        assert!(matches_selector(
+            &dom,
+            items[1],
+            &parse(":nth-child(2 of.x)"),
+            &ctx
+        ));
+        assert!(!matches_selector(
+            &dom,
+            items[0],
+            &parse(":nth-child(2 of.x)"),
+            &ctx
+        ));
+    }
+
+    #[test]
+    fn quirks_mode_matches_ids_and_classes_case_insensitively() {
+        let mut dom = TestDom::new();
+        let node = dom.create_element("div");
+        dom.set_attr(node, "id", "Foo");
+        dom.set_attr(node, "class", "Bar");
+        dom.append_child(dom.root(), node);
+        let ctx = Ctx::default();
+        assert!(!matches_selector(&dom, node, &parse("#foo"), &ctx));
+        dom.quirks_mode = true;
+        assert!(matches_selector(&dom, node, &parse("#foo"), &ctx));
+        assert!(matches_selector(&dom, node, &parse(".bar"), &ctx));
+        assert!(!matches_selector(&dom, node, &parse(".baz"), &ctx));
+    }
+
+    #[test]
+    fn nested_has_and_nth_of_memoization_stays_bounded() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let outer = dom.create_element("div");
+        dom.set_attr(outer, "class", "r");
+        dom.append_child(root, outer);
+        let p = dom.create_element("p");
+        dom.append_child(outer, p);
+        let mut cur = outer;
+        for _ in 0..24 {
+            let div = dom.create_element("div");
+            dom.append_child(cur, div);
+            cur = div;
+        }
+        let ctx = Ctx::default();
+        let has = format!(".r:has(p >{})", " div".repeat(16));
+        assert!(!matches_selector(&dom, outer, &parse(&has), &ctx));
+        let ul = dom.create_element("ul");
+        dom.append_child(root, ul);
+        let mut items = Vec::new();
+        for _ in 0..12 {
+            let li = dom.create_element("li");
+            dom.set_attr(li, "class", "x");
+            dom.append_child(ul, li);
+            items.push(li);
+        }
+        let plain = dom.create_element("li");
+        dom.append_child(ul, plain);
+        let mut nested = String::from(".x");
+        for _ in 0..8 {
+            nested = format!(":nth-child(n of {nested})");
+        }
+        let selector = parse(&format!("li{nested}"));
+        assert!(matches_selector(&dom, items[5], &selector, &ctx));
+        assert!(!matches_selector(&dom, plain, &selector, &ctx));
     }
 
     #[test]

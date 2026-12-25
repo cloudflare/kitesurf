@@ -454,9 +454,9 @@ mod tests {
         );
         assert_eq!(
             run(
-                r#"{"file":"s","kind":"invalid-selector","value":".a, :is(:unknown)","body":"<div class=a>x</div>"}"#
+                r#"{"file":"s","kind":"invalid-selector","value":".a, :unknown","body":"<div class=a>x</div>"}"#
             ),
-            Status::Wrong
+            Status::Match
         );
     }
 

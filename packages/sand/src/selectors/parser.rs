@@ -34,6 +34,45 @@ struct Parser<'a> {
     namespaces: &'a NamespaceMap,
     depth: u16,
     ops: usize,
+    in_has: bool,
+    allow_pseudo_element: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ListFlags {
+    forgiving: bool,
+    relative: bool,
+    in_has: bool,
+    allow_pseudo_element: bool,
+}
+
+impl ListFlags {
+    fn top() -> Self {
+        Self {
+            forgiving: false,
+            relative: false,
+            in_has: false,
+            allow_pseudo_element: true,
+        }
+    }
+
+    fn nested(forgiving: bool, in_has: bool) -> Self {
+        Self {
+            forgiving,
+            relative: false,
+            in_has,
+            allow_pseudo_element: false,
+        }
+    }
+
+    fn relative() -> Self {
+        Self {
+            forgiving: false,
+            relative: true,
+            in_has: true,
+            allow_pseudo_element: false,
+        }
+    }
 }
 
 pub fn parse_selector_list(input: &str, limits: &StyleLimits) -> R<SelectorList> {
@@ -51,7 +90,7 @@ pub(crate) fn parse_selector_list_with_namespaces(
         return Ok(list);
     }
     let mut ops = 0;
-    let selectors = parse_list(input, limits, 0, &mut ops, false, false, namespaces)?;
+    let selectors = parse_list(input, limits, 0, &mut ops, ListFlags::top(), namespaces)?;
     Ok(SelectorList { selectors })
 }
 
@@ -213,9 +252,11 @@ fn try_parse_simple_selector(
         return None;
     }
     let mut selectors = Vec::with_capacity(commas + 1);
+    let mut total_ops = 0usize;
     for part in input.split(',') {
         let selector = try_parse_simple_complex(part.trim_ascii(), default_ns)?;
-        if selector.ops.len() > max_ops {
+        total_ops = total_ops.saturating_add(selector.ops.len());
+        if total_ops > max_ops {
             return None;
         }
         selectors.push(selector);
@@ -315,15 +356,18 @@ fn parse_list(
     limits: &StyleLimits,
     depth: u16,
     ops: &mut usize,
-    forgiving: bool,
-    relative: bool,
+    flags: ListFlags,
     namespaces: &NamespaceMap,
 ) -> R<Vec<CompiledSelector>> {
     let commas = src.as_bytes().iter().filter(|byte| **byte == b',').count();
-    let mut out = Vec::with_capacity(commas + 1);
+    let cap = commas
+        .saturating_add(1)
+        .min(limits.max_selector_ops)
+        .min(64);
+    let mut out = Vec::with_capacity(cap);
     for part in CommaSplitter::new(src) {
         let trimmed = part.trim();
-        match (trimmed.is_empty(), forgiving) {
+        match (trimmed.is_empty(), flags.forgiving) {
             (true, true) => continue,
             (true, false) => return Err(Empty),
             _ => {}
@@ -335,18 +379,20 @@ fn parse_list(
             namespaces,
             depth,
             ops: *ops,
+            in_has: flags.in_has,
+            allow_pseudo_element: flags.allow_pseudo_element,
         };
-        match parser.parse_complex(relative) {
+        match parser.parse_complex(flags.relative) {
             Ok(sel) => {
                 *ops = parser.ops;
                 out.push(sel);
             }
             Err(e @ (TooDeep | TooManyOps)) => return Err(e),
-            Err(_) if forgiving => {}
+            Err(_) if flags.forgiving => {}
             Err(e) => return Err(e),
         }
     }
-    if out.is_empty() && !forgiving {
+    if out.is_empty() && !flags.forgiving {
         return Err(Empty);
     }
     Ok(out)
@@ -356,7 +402,8 @@ struct CommaSplitter<'a> {
     src: &'a str,
     start: usize,
     index: usize,
-    depth: i32,
+    paren: usize,
+    bracket: usize,
     quote: Option<u8>,
     done: bool,
 }
@@ -367,7 +414,8 @@ impl<'a> CommaSplitter<'a> {
             src,
             start: 0,
             index: 0,
-            depth: 0,
+            paren: 0,
+            bracket: 0,
             quote: None,
             done: false,
         }
@@ -389,10 +437,13 @@ impl<'a> Iterator for CommaSplitter<'a> {
                 Some(q) if byte == q => self.quote = None,
                 Some(_) => {}
                 None => match byte {
+                    b'\\' => self.index += 1,
                     b'"' | b'\'' => self.quote = Some(byte),
-                    b'(' | b'[' => self.depth += 1,
-                    b')' | b']' => self.depth -= 1,
-                    b',' if self.depth == 0 => {
+                    b'(' => self.paren += 1,
+                    b'[' => self.bracket += 1,
+                    b')' => self.paren = self.paren.saturating_sub(1),
+                    b']' => self.bracket = self.bracket.saturating_sub(1),
+                    b',' if self.paren == 0 && self.bracket == 0 => {
                         let part = src.get(self.start..self.index).unwrap_or("");
                         self.start = self.index + 1;
                         self.index += 1;
@@ -413,12 +464,17 @@ impl<'a> Iterator for CommaSplitter<'a> {
     }
 }
 
-fn push(out: &mut ParsedCompound, op: SelectorOp, spec: Specificity) {
-    out.ops.push(op);
-    out.specificity = out.specificity.add(spec);
-}
-
 impl<'a> Parser<'a> {
+    fn push_op(&mut self, out: &mut ParsedCompound, op: SelectorOp, spec: Specificity) -> R<()> {
+        if self.ops >= self.limits.max_selector_ops {
+            return Err(TooManyOps);
+        }
+        out.ops.push(op);
+        out.specificity = out.specificity.add(spec);
+        self.ops = self.ops.saturating_add(1);
+        Ok(())
+    }
+
     fn peek(&self) -> Option<u8> {
         self.src.as_bytes().get(self.pos).copied()
     }
@@ -457,6 +513,16 @@ impl<'a> Parser<'a> {
         self.pos += rest.find("*/").map_or(rest.len(), |at| at + 2);
     }
 
+    fn skip_escaped_char(&mut self) {
+        let Some(next) = self.peek_char() else {
+            return;
+        };
+        self.pos += next.len_utf8();
+        if next == '\r' && self.peek() == Some(b'\n') {
+            self.pos += 1;
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn take_paren(&mut self) -> R<&'a str> {
@@ -465,21 +531,38 @@ impl<'a> Parser<'a> {
         }
         let (start, mut depth, mut quote) = (self.pos, 1u32, None::<u8>);
         while let Some(byte) = self.peek() {
-            self.pos += 1;
             match quote {
-                Some(_) if byte == b'\\' => self.pos += 1,
-                Some(q) if byte == q => quote = None,
-                Some(_) => {}
+                Some(_) if byte == b'\\' => {
+                    self.pos += 1;
+                    self.skip_escaped_char();
+                }
+                Some(q) if byte == q => {
+                    quote = None;
+                    self.pos += 1;
+                }
+                Some(_) => self.pos += 1,
                 None => match byte {
-                    b'"' | b'\'' => quote = Some(byte),
-                    b'(' => depth += 1,
+                    b'"' | b'\'' => {
+                        quote = Some(byte);
+                        self.pos += 1;
+                    }
+                    b'\\' => {
+                        self.pos += 1;
+                        self.skip_escaped_char();
+                    }
+                    b'/' if self.peek_at(1) == Some(b'*') => self.skip_comment(),
+                    b'(' => {
+                        depth += 1;
+                        self.pos += 1;
+                    }
                     b')' => {
                         depth -= 1;
+                        self.pos += 1;
                         if depth == 0 {
                             return self.src.get(start..self.pos - 1).ok_or(UnexpectedEnd);
                         }
                     }
-                    _ => {}
+                    _ => self.pos += 1,
                 },
             }
         }
@@ -568,20 +651,23 @@ impl<'a> Parser<'a> {
     #[inline(never)]
     fn parse_string(&mut self) -> R<String> {
         let quote = char::from(self.bump().ok_or(UnexpectedEnd)?);
-        let mut out = String::new();
+        let start = self.pos;
         loop {
             let ch = self.peek_char().ok_or(UnexpectedEnd)?;
-            self.pos += ch.len_utf8();
-            match ch {
-                c if c == quote => return Ok(out),
-                '\\' => {
-                    let next = self.peek_char().ok_or(UnexpectedEnd)?;
-                    self.pos += next.len_utf8();
-                    out.push(next);
-                }
-                '\n' => return Err(UnexpectedToken),
-                _ => out.push(ch),
+            if ch == quote {
+                let raw = self.src.get(start..self.pos).ok_or(UnexpectedEnd)?;
+                self.pos += ch.len_utf8();
+                return Ok(crate::syntax::unescape_css(raw).into_owned());
             }
+            if ch == '\\' {
+                self.pos += 1;
+                self.skip_escaped_char();
+                continue;
+            }
+            if matches!(ch, '\n' | '\r' | '\u{c}') {
+                return Err(UnexpectedToken);
+            }
+            self.pos += ch.len_utf8();
         }
     }
 
@@ -644,7 +730,14 @@ impl<'a> Parser<'a> {
             }
             b'*' => {
                 self.pos += 1;
-                push(out, SelectorOp::Universal, Specificity::ZERO);
+                let op = match self.namespaces.default {
+                    Some(ns) => SelectorOp::Tag {
+                        name: String::new(),
+                        ns: NamespaceMatch::Id(ns),
+                    },
+                    None => SelectorOp::Universal,
+                };
+                self.push_op(out, op, Specificity::ZERO)?;
                 return Ok(());
             }
             _ => {
@@ -654,14 +747,14 @@ impl<'a> Parser<'a> {
                         .namespaces
                         .default
                         .map_or(NamespaceMatch::Unprefixed, NamespaceMatch::Id);
-                    push(
+                    self.push_op(
                         out,
                         SelectorOp::Tag {
                             name: prefix.into_owned(),
                             ns,
                         },
                         Specificity::new(0, 0, 1),
-                    );
+                    )?;
                     return Ok(());
                 }
                 self.pos += 1;
@@ -674,26 +767,29 @@ impl<'a> Parser<'a> {
         if self.peek() == Some(b'*') {
             self.pos += 1;
             if ns == NamespaceMatch::Any {
-                push(out, SelectorOp::Universal, Specificity::ZERO);
+                self.push_op(out, SelectorOp::Universal, Specificity::ZERO)?;
             } else {
-                push(
+                self.push_op(
                     out,
                     SelectorOp::Tag {
                         name: String::new(),
                         ns,
                     },
-                    Specificity::new(0, 0, 1),
-                );
+                    Specificity::ZERO,
+                )?;
             }
             return Ok(());
         }
         let name = self.parse_ident()?;
-        push(out, SelectorOp::Tag { name, ns }, Specificity::new(0, 0, 1));
+        self.push_op(out, SelectorOp::Tag { name, ns }, Specificity::new(0, 0, 1))?;
         Ok(())
     }
 
     fn parse_compound(&mut self, out: &mut ParsedCompound) -> R<()> {
         while let Some(byte) = self.peek() {
+            if self.ops >= self.limits.max_selector_ops {
+                return Err(TooManyOps);
+            }
             match byte {
                 b'#' | b'.' => {
                     self.pos += 1;
@@ -702,11 +798,11 @@ impl<'a> Parser<'a> {
                         b'#' => (SelectorOp::Id(name), Specificity::new(1, 0, 0)),
                         _ => (SelectorOp::Class(name), Specificity::new(0, 1, 0)),
                     };
-                    push(out, op, spec);
+                    self.push_op(out, op, spec)?;
                 }
                 b'[' => {
                     let attr = self.parse_attr()?;
-                    push(out, SelectorOp::Attr(attr), Specificity::new(0, 1, 0));
+                    self.push_op(out, SelectorOp::Attr(attr), Specificity::new(0, 1, 0))?;
                 }
                 b':' => self.parse_pseudo(out)?,
                 b'*' | b'|' => self.parse_type(out)?,
@@ -725,10 +821,13 @@ impl<'a> Parser<'a> {
         let mut buffer = [0u8; PSEUDO_NAME_MAX];
         let name = lower_pseudo_name(&ident, &mut buffer);
         if double || matches!(name, "before" | "after" | "first-line" | "first-letter") {
+            if !self.allow_pseudo_element {
+                return Err(UnexpectedToken);
+            }
             return self.parse_pseudo_element(name, out);
         }
         let (op, spec) = self.parse_pseudo_class(name)?;
-        push(out, op, spec);
+        self.push_op(out, op, spec)?;
         Ok(())
     }
 
@@ -740,7 +839,7 @@ impl<'a> Parser<'a> {
             if part.is_empty() {
                 return Err(UnexpectedToken);
             }
-            push(out, SelectorOp::Part(part), Specificity::new(0, 0, 1));
+            self.push_op(out, SelectorOp::Part(part), Specificity::new(0, 0, 1))?;
             out.pseudo_element = Some(PseudoElement::Part);
             return Ok(());
         }
@@ -794,6 +893,9 @@ impl<'a> Parser<'a> {
                 Ok((SelectorOp::Not(list), spec))
             }
             "has" => {
+                if self.in_has {
+                    return Err(UnexpectedToken);
+                }
                 let list = self.parse_relative()?;
                 let spec = max_specificity(&list);
                 Ok((SelectorOp::Has(list), spec))
@@ -835,8 +937,7 @@ impl<'a> Parser<'a> {
     #[inline(never)]
     fn parse_nth(&mut self, kind: NthKind, allow_of: bool) -> R<(SelectorOp, Specificity)> {
         let content = self.take_paren()?;
-        let (anb_part, of_part) = split_nth_of(content);
-        let anb = parse_an_plus_b(anb_part.trim())?;
+        let (anb, of_part) = parse_nth_content(content)?;
         let mut spec = Specificity::new(0, 1, 0);
         let of = match of_part {
             Some(rest) => {
@@ -845,13 +946,13 @@ impl<'a> Parser<'a> {
                 }
                 let limits = self.limits;
                 let depth = self.depth.saturating_add(1);
+                let flags = ListFlags::nested(false, self.in_has);
                 let list = parse_list(
                     rest.trim(),
                     limits,
                     depth,
                     &mut self.ops,
-                    false,
-                    false,
+                    flags,
                     self.namespaces,
                 )?;
                 spec = spec.add(max_specificity(&list));
@@ -868,16 +969,16 @@ impl<'a> Parser<'a> {
         let content = self.take_paren()?;
         let limits = self.limits;
         let depth = self.depth.saturating_add(1);
+        let flags = ListFlags::nested(forgiving, self.in_has);
         let list = parse_list(
             content,
             limits,
             depth,
             &mut self.ops,
-            forgiving,
-            false,
+            flags,
             self.namespaces,
         )?;
-        if list.is_empty() {
+        if list.is_empty() && !forgiving {
             return Err(UnexpectedToken);
         }
         Ok(list)
@@ -894,8 +995,7 @@ impl<'a> Parser<'a> {
             limits,
             depth,
             &mut self.ops,
-            false,
-            true,
+            ListFlags::relative(),
             self.namespaces,
         )
     }
@@ -918,6 +1018,10 @@ impl<'a> Parser<'a> {
         }
         self.skip_ws();
         let leading = if relative {
+            if self.ops.saturating_add(2) > self.limits.max_selector_ops {
+                return Err(TooManyOps);
+            }
+            self.ops = self.ops.saturating_add(2);
             Some(self.relative_comb())
         } else {
             None
@@ -949,6 +1053,10 @@ impl<'a> Parser<'a> {
             if compounds.last().is_some_and(|c| c.pseudo_element.is_some()) {
                 return Err(UnexpectedToken);
             }
+            if self.ops >= self.limits.max_selector_ops {
+                return Err(TooManyOps);
+            }
+            self.ops = self.ops.saturating_add(1);
             self.pos += usize::from(matches!(byte, b'>' | b'+' | b'~'));
             combinators.push(comb);
             self.skip_ws();
@@ -958,10 +1066,6 @@ impl<'a> Parser<'a> {
         }
         let (ops, specificity, pseudo_element) =
             build_ops(&mut compounds, combinators.as_slice(), leading);
-        self.ops = self.ops.saturating_add(ops.len());
-        if self.ops > self.limits.max_selector_ops {
-            return Err(TooManyOps);
-        }
         let mut flags = SelectorFeatureFlags::default();
         collect_feature_flags(&ops, &mut flags);
         let rightmost_op = rightmost_op_index(&ops);
@@ -1057,51 +1161,119 @@ fn max_specificity(list: &[CompiledSelector]) -> Specificity {
         .unwrap_or(Specificity::ZERO)
 }
 
-#[cold]
-#[inline(never)]
-fn split_nth_of(src: &str) -> (&str, Option<&str>) {
-    let Some(index) = src
-        .as_bytes()
-        .windows(4)
-        .position(|window| window.eq_ignore_ascii_case(b" of "))
-    else {
-        return (src, None);
-    };
-    let left = src.get(..index).unwrap_or(src);
-    (left, src.get(index + 4..))
+fn skip_nth_ws(src: &str, mut pos: usize) -> usize {
+    let bytes = src.as_bytes();
+    loop {
+        while bytes
+            .get(pos)
+            .is_some_and(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c))
+        {
+            pos += 1;
+        }
+        if bytes.get(pos) != Some(&b'/') || bytes.get(pos + 1) != Some(&b'*') {
+            return pos;
+        }
+        let rest = src.get(pos + 2..).unwrap_or("");
+        pos += 2 + rest.find("*/").map_or(rest.len(), |at| at + 2);
+    }
+}
+
+fn parse_nth_int(src: &str, start: usize, end: usize, sign: i32) -> R<i32> {
+    let digits = src.get(start..end).ok_or(InvalidNth)?;
+    let value: i64 = digits.parse().map_err(|_| InvalidNth)?;
+    i32::try_from(value * i64::from(sign)).map_err(|_| InvalidNth)
+}
+
+fn nth_ident_boundary(bytes: &[u8], pos: usize) -> bool {
+    !bytes.get(pos).is_some_and(|&b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'\\') || b >= 0x80
+    })
 }
 
 #[cold]
 #[inline(never)]
-fn parse_an_plus_b(input: &str) -> R<AnPlusB> {
-    let compact: String = input
-        .chars()
-        .filter(|c| !c.is_ascii_whitespace())
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    match compact.as_str() {
-        "odd" => Ok(AnPlusB { a: 2, b: 1 }),
-        "even" => Ok(AnPlusB { a: 2, b: 0 }),
-        _ => {
-            let Some((left, right)) = compact.split_once('n') else {
-                return Ok(AnPlusB {
-                    a: 0,
-                    b: compact.parse().map_err(|_| InvalidNth)?,
-                });
-            };
-            let a = match left {
-                "" | "+" => 1,
-                "-" => -1,
-                _ => left.parse().map_err(|_| InvalidNth)?,
-            };
-            let b = if right.is_empty() {
-                0
-            } else {
-                right.parse().map_err(|_| InvalidNth)?
-            };
-            Ok(AnPlusB { a, b })
+fn parse_nth_content(src: &str) -> R<(AnPlusB, Option<&str>)> {
+    let bytes = src.as_bytes();
+    let mut pos = skip_nth_ws(src, 0);
+    let start = pos;
+    let sign = match bytes.get(pos) {
+        Some(b'+') => {
+            pos += 1;
+            1
         }
+        Some(b'-') => {
+            pos += 1;
+            -1
+        }
+        _ => 1,
+    };
+    let odd = pos == start
+        && bytes
+            .get(pos..pos + 3)
+            .is_some_and(|w| w.eq_ignore_ascii_case(b"odd"));
+    let even = pos == start
+        && bytes
+            .get(pos..pos + 4)
+            .is_some_and(|w| w.eq_ignore_ascii_case(b"even"));
+    let (a, b, anb_end) = if odd && nth_ident_boundary(bytes, pos + 3) {
+        (2, 1, pos + 3)
+    } else if even && nth_ident_boundary(bytes, pos + 4) {
+        (2, 0, pos + 4)
+    } else {
+        let digits = pos;
+        while bytes.get(pos).is_some_and(u8::is_ascii_digit) {
+            pos += 1;
+        }
+        let has_digits = pos > digits;
+        let has_n = matches!(bytes.get(pos), Some(b'n' | b'N'));
+        if !has_digits && !has_n {
+            return Err(InvalidNth);
+        }
+        let int_part = if has_digits {
+            parse_nth_int(src, digits, pos, sign)?
+        } else {
+            sign
+        };
+        if !has_n {
+            (0, int_part, pos)
+        } else {
+            let end = pos + 1;
+            let next = skip_nth_ws(src, end);
+            let (b, anb_end) = if matches!(bytes.get(next), Some(b'+' | b'-')) {
+                let b_sign = if bytes.get(next) == Some(&b'-') {
+                    -1
+                } else {
+                    1
+                };
+                let b_start = skip_nth_ws(src, next + 1);
+                let mut b_end = b_start;
+                while bytes.get(b_end).is_some_and(u8::is_ascii_digit) {
+                    b_end += 1;
+                }
+                if b_end == b_start {
+                    return Err(InvalidNth);
+                }
+                (parse_nth_int(src, b_start, b_end, b_sign)?, b_end)
+            } else {
+                (0, end)
+            };
+            (int_part, b, anb_end)
+        }
+    };
+    let after = skip_nth_ws(src, anb_end);
+    if after >= bytes.len() {
+        return Ok((AnPlusB { a, b }, None));
     }
+    let is_of = after > anb_end
+        && bytes
+            .get(after..after + 2)
+            .is_some_and(|w| w.eq_ignore_ascii_case(b"of"))
+        && nth_ident_boundary(bytes, after + 2);
+    if !is_of {
+        return Err(InvalidNth);
+    }
+    let rest = src.get(after + 2..).ok_or(InvalidNth)?;
+    Ok((AnPlusB { a, b }, Some(rest)))
 }
 
 #[derive(Default)]
@@ -1323,8 +1495,16 @@ fn selector_requirements(ops: &[SelectorOp]) -> (ElementState, [u64; 2]) {
 }
 
 fn collect_feature_flags(ops: &[SelectorOp], flags: &mut SelectorFeatureFlags) {
+    collect_feature_flags_in(ops, flags, false);
+}
+
+fn collect_feature_flags_in(ops: &[SelectorOp], flags: &mut SelectorFeatureFlags, in_nth_of: bool) {
+    let mut chains = 0u8;
     for op in ops {
         match op {
+            SelectorOp::Combinator(
+                Combinator::Descendant | Combinator::NextSibling | Combinator::SubsequentSibling,
+            ) => chains = chains.saturating_add(1),
             SelectorOp::Attr(_) => flags.has_attrs = true,
             SelectorOp::Pseudo(PseudoClass::State(state)) => {
                 flags.states = flags.states.union(*state);
@@ -1336,7 +1516,12 @@ fn collect_feature_flags(ops: &[SelectorOp], flags: &mut SelectorFeatureFlags) {
             SelectorOp::Pseudo(PseudoClass::Nth { of, .. }) => {
                 flags.uses_structural = true;
                 if let Some(list) = of {
-                    collect_list_feature_flags(list, flags);
+                    if in_nth_of {
+                        flags.needs_memo = true;
+                    }
+                    for selector in list {
+                        collect_feature_flags_in(&selector.ops, flags, true);
+                    }
                 }
             }
             SelectorOp::Pseudo(pseudo) if is_structural_pseudo(pseudo) => {
@@ -1344,29 +1529,39 @@ fn collect_feature_flags(ops: &[SelectorOp], flags: &mut SelectorFeatureFlags) {
             }
             SelectorOp::Pseudo(PseudoClass::Host(Some(list)))
             | SelectorOp::Pseudo(PseudoClass::HostContext(list)) => {
-                collect_list_feature_flags(list, flags);
+                for selector in list {
+                    collect_feature_flags_in(&selector.ops, flags, in_nth_of);
+                }
             }
             SelectorOp::Is(list) | SelectorOp::Not(list) => {
-                collect_list_feature_flags(list, flags);
+                for selector in list {
+                    collect_feature_flags_in(&selector.ops, flags, in_nth_of);
+                }
             }
             SelectorOp::Has(list) => {
                 flags.uses_has = true;
-                collect_list_feature_flags(list, flags);
+                for selector in list {
+                    collect_feature_flags_in(&selector.ops, flags, in_nth_of);
+                }
             }
             _ => {}
         }
     }
-}
-
-fn collect_list_feature_flags(list: &[CompiledSelector], flags: &mut SelectorFeatureFlags) {
-    for selector in list {
-        collect_feature_flags(&selector.ops, flags);
+    if chains >= 2 {
+        flags.needs_memo = true;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TOP: ListFlags = ListFlags {
+        forgiving: false,
+        relative: false,
+        in_has: false,
+        allow_pseudo_element: true,
+    };
 
     fn fast_selector_list(input: &str) -> Option<SelectorList> {
         try_parse_simple_selector(input, StyleLimits::default().max_selector_ops, None)
@@ -1388,8 +1583,7 @@ mod tests {
                 &StyleLimits::default(),
                 0,
                 &mut ops,
-                false,
-                false,
+                TOP,
                 &NamespaceMap::default(),
             )
             .unwrap()
@@ -1424,8 +1618,7 @@ mod tests {
                 &StyleLimits::default(),
                 0,
                 &mut ops,
-                false,
-                false,
+                TOP,
                 &NamespaceMap::default(),
             )
             .unwrap();
@@ -1442,8 +1635,7 @@ mod tests {
             &StyleLimits::default(),
             0,
             &mut ops,
-            false,
-            false,
+            TOP,
             &NamespaceMap::default(),
         )
         .unwrap()
@@ -1461,8 +1653,7 @@ mod tests {
             &StyleLimits::default(),
             0,
             &mut ops,
-            false,
-            false,
+            TOP,
             &NamespaceMap::default(),
         )
         .unwrap()
@@ -1627,17 +1818,130 @@ mod tests {
         ];
         for (input, expected) in cases {
             let mut ops = 0;
-            let parsed = parse_list(
-                input,
-                &limits,
-                0,
-                &mut ops,
-                false,
-                false,
-                &NamespaceMap::default(),
-            );
+            let parsed = parse_list(input, &limits, 0, &mut ops, TOP, &NamespaceMap::default());
             assert_eq!(parsed.unwrap_err(), expected, "{input}");
         }
+    }
+
+    #[test]
+    fn forgiving_lists_keep_empty_is_and_reject_nested_has() {
+        let list = parse_selector_list(".a, :is(:unknown)", &StyleLimits::default()).unwrap();
+        assert_eq!(list.selectors.len(), 2);
+        let empty = parse_one(":is(:unknown)");
+        let SelectorOp::Is(branches) = &empty.ops[0] else {
+            panic!("expected :is()");
+        };
+        assert!(branches.is_empty());
+        assert_eq!(
+            parse_selector_list(":has(:has(.x))", &StyleLimits::default()).unwrap_err(),
+            UnexpectedToken
+        );
+    }
+
+    #[test]
+    fn pseudo_elements_are_rejected_inside_functional_pseudos() {
+        let inside = parse_one("div:is(::before)");
+        let SelectorOp::Is(branches) = &inside.ops[1] else {
+            panic!("expected :is()");
+        };
+        assert!(branches.is_empty());
+        for bad in [
+            "div:not(::before)",
+            "div:has(::before)",
+            ":nth-child(1 of ::before)",
+        ] {
+            assert!(
+                parse_selector_list(bad, &StyleLimits::default()).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn escapes_in_parens_commas_and_attr_strings_decode() {
+        let paren = parse_one(":is(.a\\(b)");
+        let SelectorOp::Is(list) = &paren.ops[0] else {
+            panic!("expected :is()");
+        };
+        assert_eq!(list[0].ops, vec![SelectorOp::Class("a(b".to_owned())]);
+        let close = parse_one(":is(.a\\)b)");
+        let SelectorOp::Is(list) = &close.ops[0] else {
+            panic!("expected :is()");
+        };
+        assert_eq!(list[0].ops, vec![SelectorOp::Class("a)b".to_owned())]);
+        let stray = parse_one(":is(a], .b)");
+        let SelectorOp::Is(list) = &stray.ops[0] else {
+            panic!("expected :is()");
+        };
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].ops, vec![SelectorOp::Class("b".to_owned())]);
+        let attr = parse_one("[x=\"\\61 bc\"]");
+        let SelectorOp::Attr(attr) = &attr.ops[0] else {
+            panic!("expected attr");
+        };
+        assert_eq!(attr.value, "abc");
+        let other = parse_one("[x=\"\\62\"]");
+        let SelectorOp::Attr(other) = &other.ops[0] else {
+            panic!("expected attr");
+        };
+        assert_ne!(other.value, "abc");
+    }
+
+    #[test]
+    fn nth_of_accepts_compact_and_rejects_bad_spacing() {
+        assert_eq!(
+            parse_one(":nth-child(2 of.x)"),
+            parse_one(":nth-child(2 of .x)")
+        );
+        assert_eq!(
+            parse_one(":nth-child(2 /* of */)"),
+            parse_one(":nth-child(2)")
+        );
+        for bad in [
+            ":nth-child(2 n + 1)",
+            ":nth-child(1 2)",
+            ":nth-child(2n 1)",
+            ":nth-child(o d d)",
+        ] {
+            assert_eq!(
+                parse_selector_list(bad, &StyleLimits::default()).unwrap_err(),
+                InvalidNth,
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn namespace_universal_has_zero_specificity() {
+        let mut namespaces = NamespaceMap::default();
+        namespaces.declare("ns url(http://www.w3.org/2000/svg)");
+        let specificity = |input: &str| {
+            let list =
+                parse_selector_list_with_namespaces(input, &StyleLimits::default(), &namespaces);
+            list.map(|list| list.selectors[0].specificity)
+        };
+        assert_eq!(specificity("ns|*"), Ok(Specificity::ZERO));
+        assert_eq!(specificity("|*"), Ok(Specificity::ZERO));
+        assert_eq!(specificity("ns|div"), Ok(Specificity::new(0, 0, 1)));
+        assert_eq!(specificity("other|div"), Err(UnexpectedToken));
+    }
+
+    #[test]
+    fn selector_op_limit_bounds_lists_and_compounds() {
+        let limits = StyleLimits {
+            max_selector_ops: 3,
+            ..StyleLimits::default()
+        };
+        assert_eq!(
+            parse_selector_list(".a.b.c.d", &limits).unwrap_err(),
+            TooManyOps
+        );
+        assert!(parse_selector_list(".a.b.c", &limits).is_ok());
+        let commas = ",".repeat(1000);
+        assert_eq!(
+            parse_selector_list(&commas, &StyleLimits::default()).unwrap_err(),
+            Empty
+        );
     }
 
     #[test]

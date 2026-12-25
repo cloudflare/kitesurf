@@ -295,7 +295,11 @@ impl<'a> Scanner<'a> {
             return TokenKind::Ident;
         }
         let name = self.src.get(start..self.pos).unwrap_or("");
-        let is_url = name.eq_ignore_ascii_case("url");
+        let is_url = if name.contains('\\') {
+            unescape_css(name).eq_ignore_ascii_case("url")
+        } else {
+            name.eq_ignore_ascii_case("url")
+        };
         self.pos += 1;
         let after_paren = self.pos;
         if is_url {
@@ -319,6 +323,7 @@ impl<'a> Scanner<'a> {
                 .is_some_and(|&b| is_ident_byte(b))
             || self.valid_escape_at(name_start);
         if !named {
+            self.pos += 1;
             return TokenKind::Delim('#');
         }
         self.pos = name_start;
@@ -488,6 +493,8 @@ mod tests {
         let hash = kinds("#id #1");
         assert!(matches!(hash[0], TokenKind::Hash { is_id: true }));
         assert!(matches!(hash[2], TokenKind::Hash { is_id: false }));
+        assert_eq!(kinds("#"), vec![TokenKind::Delim('#'), TokenKind::Eof]);
+        assert_eq!(kinds("# { }").len(), 6);
         let cdo = kinds("<!-- -->");
         assert_eq!(cdo[0], TokenKind::Cdo);
         assert_eq!(cdo[2], TokenKind::Cdc);

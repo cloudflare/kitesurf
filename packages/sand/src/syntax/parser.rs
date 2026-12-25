@@ -22,7 +22,7 @@ fn is_decl_at_rule(name: &str) -> bool {
 
 fn update_delims(kind: TokenKind, paren: &mut u32, bracket: &mut u32, brace: &mut u32) {
     match kind {
-        TokenKind::LParen => *paren = paren.saturating_add(1),
+        TokenKind::LParen | TokenKind::Function => *paren = paren.saturating_add(1),
         TokenKind::RParen => *paren = paren.saturating_sub(1),
         TokenKind::LBracket => *bracket = bracket.saturating_add(1),
         TokenKind::RBracket => *bracket = bracket.saturating_sub(1),
@@ -190,7 +190,7 @@ impl<'a> Parser<'a> {
             match self.kind() {
                 TokenKind::Eof => return,
                 TokenKind::RBrace if in_block => return,
-                TokenKind::AtKeyword => self.parse_at_rule(out, depth),
+                TokenKind::AtKeyword => self.parse_at_rule(out, depth, false),
                 _ if own_decls.is_some() && !self.looks_like_nested_rule() => {
                     if let Some(target) = own_decls.as_deref_mut() {
                         self.parse_decl_item_into(target);
@@ -204,6 +204,58 @@ impl<'a> Parser<'a> {
     fn parse_style_into(&mut self, out: &mut Vec<Rule>, depth: u16, in_block: bool) {
         if let Some(rule) = self.parse_style_rule(depth, in_block) {
             out.push(rule);
+        }
+    }
+
+    fn parse_implicit_style_decl(&mut self, out: &mut Vec<Rule>) {
+        let before = self.pos;
+        let at = self.span_at(self.pos).start;
+        let decl_start = self.decls.len() as u32;
+        if let Some(decl) = self.parse_declaration() {
+            self.decls.push(decl);
+        }
+        let decl_len = (self.decls.len() as u32).saturating_sub(decl_start);
+        if self.kind() == TokenKind::Semicolon || self.pos == before {
+            self.pos += 1;
+        }
+        if decl_len > 0 {
+            out.push(Rule::Style(StyleRule {
+                selector_span: Span::new(at, at),
+                decl_start,
+                decl_len,
+                nested_rules: Vec::new(),
+            }));
+        }
+    }
+
+    fn parse_style_body(
+        &mut self,
+        out: &mut Vec<Rule>,
+        mut own_decls: Option<&mut Vec<RawDecl>>,
+        depth: u16,
+    ) {
+        if depth >= self.limits.max_nesting_depth {
+            self.skip_at_depth_limit(true);
+            return;
+        }
+        let mut before_nested = own_decls.is_some();
+        loop {
+            self.skip_trivia();
+            match self.kind() {
+                TokenKind::Eof | TokenKind::RBrace => return,
+                TokenKind::AtKeyword => {
+                    before_nested = false;
+                    self.parse_at_rule(out, depth, true);
+                }
+                _ if !self.looks_like_nested_rule() => match own_decls.as_deref_mut() {
+                    Some(target) if before_nested => self.parse_decl_item_into(target),
+                    _ => self.parse_implicit_style_decl(out),
+                },
+                _ => {
+                    before_nested = false;
+                    self.parse_style_into(out, depth, true);
+                }
+            }
         }
     }
 
@@ -274,7 +326,7 @@ impl<'a> Parser<'a> {
             let flat = paren == 0 && bracket == 0;
             match kind {
                 TokenKind::Eof => return None,
-                TokenKind::RBrace if in_block => return None,
+                TokenKind::RBrace if in_block && flat => return None,
                 TokenKind::LBrace if flat => break,
                 TokenKind::Semicolon if flat => {
                     self.pos += 1;
@@ -294,12 +346,7 @@ impl<'a> Parser<'a> {
         }
         let mut own_decls = Vec::new();
         let mut nested = Vec::new();
-        self.parse_rule_list(
-            &mut nested,
-            depth.saturating_add(1),
-            Some(&mut own_decls),
-            true,
-        );
+        self.parse_style_body(&mut nested, Some(&mut own_decls), depth.saturating_add(1));
         let _ = self.consume_rbrace();
         let decl_start = self.decls.len() as u32;
         let decl_len = own_decls.len() as u32;
@@ -323,7 +370,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_at_rule(&mut self, out: &mut Vec<Rule>, depth: u16) {
+    fn parse_at_rule(&mut self, out: &mut Vec<Rule>, depth: u16, in_style: bool) {
         let name_span = self.bump().span;
         let prelude_start = self.span_at(self.pos).start;
         let mut prelude_end = prelude_start;
@@ -333,7 +380,8 @@ impl<'a> Parser<'a> {
             let kind = self.kind();
             let flat = paren == 0 && bracket == 0;
             match kind {
-                TokenKind::Eof | TokenKind::RBrace => break,
+                TokenKind::Eof => break,
+                TokenKind::RBrace if flat => break,
                 TokenKind::Semicolon if flat => {
                     self.pos += 1;
                     break;
@@ -362,6 +410,8 @@ impl<'a> Parser<'a> {
             let child_depth = depth.saturating_add(1);
             if is_decl_at_rule(name) {
                 self.parse_at_decl_block(child_depth);
+            } else if in_style {
+                self.parse_style_body(&mut nested, None, child_depth);
             } else {
                 self.parse_rule_list(&mut nested, child_depth, None, true);
             }
@@ -398,7 +448,7 @@ impl<'a> Parser<'a> {
             match kind {
                 TokenKind::Eof => break,
                 TokenKind::Semicolon if flat => break,
-                TokenKind::RBrace if brace == 0 => break,
+                TokenKind::RBrace if flat => break,
                 TokenKind::Colon if flat && colon.is_none() => colon = Some(self.pos),
                 _ => update_delims(kind, &mut paren, &mut bracket, &mut brace),
             }
@@ -508,6 +558,63 @@ mod tests {
         };
         assert_eq!(font_face.name_span.slice(src), "@font-face");
         assert_eq!(font_face.decl_len, 2);
+    }
+
+    #[test]
+    fn nested_at_rule_keeps_bare_declarations() {
+        let src = ".a { @media screen { color: red; } }";
+        let sheet = parse_stylesheet(src, &limits());
+        let Rule::Style(outer) = &sheet.rules[0] else {
+            panic!("expected style rule")
+        };
+        let Rule::At(media) = &outer.nested_rules[0] else {
+            panic!("expected media rule")
+        };
+        let Rule::Style(inner) = &media.nested_rules[0] else {
+            panic!("expected implicit style rule")
+        };
+        assert_eq!(inner.selector_span.slice(src), "");
+        let decl = &sheet.decls[inner.decl_start as usize];
+        assert_eq!(decl.name_span.slice(src), "color");
+        assert_eq!(decl.value_span.slice(src), "red");
+        assert_eq!(inner.decl_len, 1);
+    }
+
+    #[test]
+    fn trailing_declarations_follow_nested_rules() {
+        let src = ".a { & { color: red; } color: blue; }";
+        let sheet = parse_stylesheet(src, &limits());
+        let Rule::Style(outer) = &sheet.rules[0] else {
+            panic!("expected style rule")
+        };
+        assert_eq!(outer.decl_len, 0);
+        assert_eq!(outer.nested_rules.len(), 2);
+        let Rule::Style(first) = &outer.nested_rules[0] else {
+            panic!("expected nested style rule")
+        };
+        assert_eq!(first.selector_span.slice(src), "&");
+        let Rule::Style(last) = &outer.nested_rules[1] else {
+            panic!("expected implicit style rule")
+        };
+        assert_eq!(last.selector_span.slice(src), "");
+        let decl = &sheet.decls[last.decl_start as usize];
+        assert_eq!(decl.value_span.slice(src), "blue");
+        assert_eq!(last.decl_len, 1);
+    }
+
+    #[test]
+    fn function_parens_protect_semicolons() {
+        let src = ".a { --x: fn(;); color: red; }";
+        let sheet = parse_stylesheet(src, &limits());
+        let Rule::Style(rule) = &sheet.rules[0] else {
+            panic!("expected style rule")
+        };
+        assert_eq!(rule.decl_len, 2);
+        assert_eq!(sheet.decls[0].value_span.slice(src), "fn(;)");
+        assert_eq!(sheet.decls[1].name_span.slice(src), "color");
+        let decls = parse_declaration_list("--x: fn(;); color: red", &limits());
+        assert_eq!(decls.len(), 2);
+        assert_eq!(decls[0].value_span.slice("--x: fn(;); color: red"), "fn(;)");
     }
 
     #[test]
