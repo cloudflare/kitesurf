@@ -134,3 +134,16 @@ config_setting(
     flag_values = {":keep_deviations": "true"},
     visibility = ["//visibility:public"],
 )
+
+# Opt-in switch to run Playwright, Puppeteer, and WPT actions with KITESURF_DROP_V8=1.
+bool_flag(
+    name = "drop_v8",
+    build_setting_default = False,
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "drop_v8_on",
+    flag_values = {":drop_v8": "true"},
+    visibility = ["//visibility:public"],
+)

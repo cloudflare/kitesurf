@@ -62,7 +62,15 @@ def wpt_bucket(name, tests, runplan = "runplan", engines = 2, exec_properties = 
             "-j",
             str(engines),
         ],
-        env = {"KITESURF_WPT_RUNTIME": exec_path("//bazel:wpt_runtime")},
+        env = select({
+            "//bazel:drop_v8_on": {
+                "KITESURF_WPT_RUNTIME": exec_path("//bazel:wpt_runtime"),
+                "KITESURF_DROP_V8": "1",
+            },
+            "//conditions:default": {
+                "KITESURF_WPT_RUNTIME": exec_path("//bazel:wpt_runtime"),
+            },
+        }),
         exec_properties = exec_properties,
         mnemonic = "WptBucket",
         progress_message = "WPT bucket %{label}",

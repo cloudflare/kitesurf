@@ -28,10 +28,17 @@ def pw_spec(name, spec, exec_properties = PW, **kwargs):
             "//bazel:keep_deviations_on": ["--keep-deviations"],
             "//conditions:default": [],
         }),
-        env = {
-            "KITESURF_BROWSER_WORKSPACE": exec_path(":workspace"),
-            "KITESURF_ARCHIVE_TAR": exec_path("//bazel:archive_tar"),
-        },
+        env = select({
+            "//bazel:drop_v8_on": {
+                "KITESURF_BROWSER_WORKSPACE": exec_path(":workspace"),
+                "KITESURF_ARCHIVE_TAR": exec_path("//bazel:archive_tar"),
+                "KITESURF_DROP_V8": "1",
+            },
+            "//conditions:default": {
+                "KITESURF_BROWSER_WORKSPACE": exec_path(":workspace"),
+                "KITESURF_ARCHIVE_TAR": exec_path("//bazel:archive_tar"),
+            },
+        }),
         exec_properties = exec_properties,
         # Each spec boots an engine; run locally all at once, they time out and drop connections.
         # The reservation only affects local scheduling and is not part of the action key.
