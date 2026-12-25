@@ -284,11 +284,22 @@ impl DictObject {
         Self::default()
     }
 
-    /// Creates an empty dictionary with room for `count` properties, for an object whose shape
-    /// already tells how many it needs.
+    /// Creates an empty dictionary with room for `count` properties and the matching hash index.
+    /// Inserting up to `count` distinct keys neither reallocates `entries` nor rebuilds `index`.
     pub(crate) fn with_capacity(count: usize) -> Self {
+        let index = if count > DICT_SCAN_MAX {
+            let cap = target_cap(count);
+            if count > COMPACT_POS_MAX {
+                DictIndex::Wide(vec![EMPTY_SLOT; cap].into_boxed_slice())
+            } else {
+                DictIndex::Compact(vec![EMPTY_U32; cap].into_boxed_slice())
+            }
+        } else {
+            DictIndex::Empty
+        };
         Self {
             entries: Vec::with_capacity(count),
+            index,
             ..Self::default()
         }
     }
@@ -621,6 +632,14 @@ mod tests {
         Atom(raw)
     }
 
+    fn index_meta(index: &DictIndex) -> (u8, usize, usize) {
+        match index {
+            DictIndex::Empty => (0, 0, 0),
+            DictIndex::Compact(slots) => (1, slots.len(), slots.as_ptr() as usize),
+            DictIndex::Wide(slots) => (2, slots.len(), slots.as_ptr() as usize),
+        }
+    }
+
     #[test]
     fn dict_object_preserves_insertion_order_and_reindexes_removals() {
         let mut dict = DictObject::new();
@@ -831,5 +850,44 @@ mod tests {
             wide.get(atom(65543)).and_then(|entry| entry.value.as_i32()),
             Some(65543)
         );
+    }
+
+    #[test]
+    fn with_capacity_matches_final_index_without_rebuild() {
+        let flags = PropertyFlags::DEFAULT;
+        for count in [8usize, 9, 12, 13, COMPACT_POS_MAX, COMPACT_POS_MAX + 1] {
+            let mut sized = DictObject::with_capacity(count);
+            let before_entries = sized.entries.as_ptr() as usize;
+            let before_index = index_meta(&sized.index);
+            for index in 0..count {
+                sized.insert(
+                    atom(index as u32),
+                    flags,
+                    Value::from_i32(index as i32),
+                    Value::UNDEFINED,
+                );
+            }
+            assert_eq!(sized.entries.as_ptr() as usize, before_entries);
+            assert_eq!(index_meta(&sized.index), before_index);
+            let mut grown = DictObject::new();
+            for index in 0..count {
+                grown.insert(
+                    atom(index as u32),
+                    flags,
+                    Value::from_i32(index as i32),
+                    Value::UNDEFINED,
+                );
+            }
+            let (sized_kind, sized_len, _) = index_meta(&sized.index);
+            let (grown_kind, grown_len, _) = index_meta(&grown.index);
+            assert_eq!((sized_kind, sized_len), (grown_kind, grown_len));
+            assert_eq!(sized.len(), count);
+            assert_eq!(
+                sized
+                    .get(atom((count - 1) as u32))
+                    .and_then(|entry| entry.value.as_i32()),
+                Some((count - 1) as i32)
+            );
+        }
     }
 }

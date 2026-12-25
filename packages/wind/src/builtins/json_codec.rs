@@ -634,9 +634,9 @@ impl<'a, 'b> Parser<'a, 'b> {
     }
     #[rustfmt::skip]
     fn insert_dict_entries(&mut self, dict_raw: u32, start: usize) {
-        for index in start..self.entries.len() { let (atom, value) = self.entries[index];
-            if let Some(mut dict) = self.heap.dicts.get_raw_mut(dict_raw) {
-                dict.insert(atom, PropertyFlags::DEFAULT, value, Value::UNDEFINED); }
+        let Some(mut dict) = self.heap.dicts.get_raw_mut(dict_raw) else { return; };
+        for &(atom, value) in &self.entries[start..] {
+            dict.insert(atom, PropertyFlags::DEFAULT, value, Value::UNDEFINED);
         }
     }
     #[cold]
@@ -656,7 +656,8 @@ impl<'a, 'b> Parser<'a, 'b> {
     #[rustfmt::skip]
     fn finish_dict_object(&mut self, base: usize, src_base: usize) -> ObjectId {
         let id = self.alloc_object(SlabClass::Class0, false);
-        let dict_raw = self.heap.alloc_dict(DictObject::new()).raw();
+        let capacity = self.entries.len() - base;
+        let dict_raw = self.heap.alloc_dict(DictObject::with_capacity(capacity)).raw();
         let mut header = self.heap.header(id);
         header.shape = ShapeId::DICT; header.aux = dict_raw;
         self.heap.set_header(id, &header);
