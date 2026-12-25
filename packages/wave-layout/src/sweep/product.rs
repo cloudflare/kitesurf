@@ -933,7 +933,7 @@ fn layout_phase<'a>(
 }
 
 /// A style table larger than this costs more live memory than it saves.
-const MAX_CACHED_STYLES: usize = 256;
+const MAX_CACHED_STYLES: usize = 1024;
 
 /// Keep the style table when the pass did not leave stale entries and it fits the budget.
 #[inline(never)]
