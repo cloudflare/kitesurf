@@ -213,13 +213,13 @@ fn store_styles(slot: &mut Option<Box<StylesCache>>, styles: Box<Styles<'_>>, al
 
 /// A fresh style table on the heap, so a sweep's frame holds only its pointer.
 #[inline(never)]
-fn boxed_styles<'a>(doc: &'a Document) -> Box<Styles<'a>> {
+pub(super) fn boxed_styles<'a>(doc: &'a Document) -> Box<Styles<'a>> {
     Box::new(Styles::new(doc))
 }
 
 /// A line finder on the heap, taking the word widths of the last run when the caller has them.
 #[inline(never)]
-fn boxed_finder<'t>(
+pub(super) fn boxed_finder<'t>(
     text: &'t mut TextContext,
     widths: Option<&mut WordWidths>,
 ) -> Box<LineFinder<'t>> {
@@ -229,7 +229,7 @@ fn boxed_finder<'t>(
 
 /// A sweep on the heap, so a step's frame holds only its pointer.
 #[inline(never)]
-fn boxed_sweep<'a, 'r>(
+pub(super) fn boxed_sweep<'a, 'r>(
     doc: &'a Document,
     styles: &'r mut Styles<'a>,
     finder: &'r mut LineFinder<'a>,
