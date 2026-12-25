@@ -490,15 +490,15 @@ impl<'a> Compiler<'a> {
             for (frame_idx, frame) in ctx.scopes.iter().enumerate().rev() {
                 let depth = scope_depth(ctx, frame_idx, base_depth);
                 let own = is_own(fi, frame.own_vars);
-                for binding in &frame.bindings {
+                frame.for_each_binding(|binding| {
                     if binding.global {
-                        continue;
+                        return;
                     }
                     let Some(name) = self.atoms.resolve(binding.atom) else {
-                        continue;
+                        return;
                     };
                     if name.starts_with('\0') || seen.contains(&binding.atom) {
-                        continue;
+                        return;
                     }
                     seen.push(binding.atom);
                     let var_like = matches!(
@@ -513,14 +513,14 @@ impl<'a> Compiler<'a> {
                             .any(|outer| outer.find(binding.atom).is_some());
                     entries.push(Entry {
                         name: name.to_owned(),
-                        binding: *binding,
+                        binding,
                         fi,
                         depth,
                         own,
                         var_like,
                         hides_no_var,
                     });
-                }
+                });
             }
             base_depth += ctx.dynamic_scopes.len();
             func = ctx.parent;

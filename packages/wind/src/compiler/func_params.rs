@@ -11,8 +11,8 @@ use crate::compiler::bytecode::{ExtOp, Opcode, PrimKind, SCOPE_FROM_CLOSURE};
 use crate::compiler::emit::{Compiler, VirtualRest};
 use crate::compiler::function::{ParamKind, ParamPlan};
 use crate::compiler::scope::{
-    Binding, BindingKind, LexDecls, NameList, TRACKED, analyze_params, declare_param_names,
-    early_reads, pattern_names,
+    BindingKind, LexDecls, NameList, TRACKED, analyze_params, declare_param_names, early_reads,
+    pattern_names,
 };
 use crate::error::Span;
 use crate::parser::PError as JsError;
@@ -73,17 +73,13 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         let cur = self.cur;
         let scope_idx = self.funcs[cur].func_scope;
-        let frame = self
+        let updated = self
             .funcs
             .get_mut(cur)
-            .and_then(|ctx| ctx.scopes.get_mut(scope_idx));
-        if let Some(binding) = frame
-            .into_iter()
-            .flat_map(|frame| frame.bindings.iter_mut())
-            .find(|binding| binding.atom == atom)
-        {
-            binding.reg = reg;
-            binding.wide_slot = wide_slot;
+            .and_then(|ctx| ctx.scopes.get_mut(scope_idx))
+            .is_some_and(|frame| frame.update_param_slot(atom, reg, wide_slot));
+        if updated {
+            self.invalidate_snapshot(cur);
             return Ok(());
         }
         self.bind_local_slot(atom, BindingKind::Param, reg, wide_slot, 0, false, false)
@@ -520,7 +516,7 @@ impl<'a> Compiler<'a> {
             .get(ctx.func_scope)
             .map(|frame| {
                 frame
-                    .bindings
+                    .owned_bindings()
                     .iter()
                     .filter(|binding| binding.atom != self.atom_this)
                     .map(|binding| (binding.atom, binding.reg))
@@ -605,7 +601,13 @@ impl<'a> Compiler<'a> {
         );
         let mut moved = SmallVec::new();
         for decl in decls.iter().filter(|decl| decl.needs_tdz) {
-            let Some(current) = self.param_binding_mut(decl.atom).map(|binding| binding.reg) else {
+            let current = self
+                .funcs
+                .get(self.cur)
+                .and_then(|ctx| ctx.scopes.get(ctx.func_scope))
+                .and_then(|frame| frame.find(decl.atom))
+                .map(|binding| binding.reg);
+            let Some(current) = current else {
                 continue;
             };
             let reg = if plans.iter().any(|plan| plan.slot == current) {
@@ -614,20 +616,18 @@ impl<'a> Compiler<'a> {
             } else {
                 current
             };
-            if let Some(binding) = self.param_binding_mut(decl.atom) {
-                binding.reg = reg;
-                binding.init_pos = decl.init_pos;
-                binding.needs_tdz = true;
+            let cur = self.cur;
+            let updated = self
+                .funcs
+                .get_mut(cur)
+                .and_then(|ctx| ctx.scopes.get_mut(ctx.func_scope))
+                .is_some_and(|frame| frame.update_param_tdz(decl.atom, reg, decl.init_pos));
+            if updated {
+                self.invalidate_snapshot(cur);
             }
             self.emit_load_prim(PrimKind::Empty, reg, span);
         }
         Ok(moved)
-    }
-
-    fn param_binding_mut(&mut self, atom: Atom) -> Option<&mut Binding> {
-        let ctx = self.funcs.get_mut(self.cur)?;
-        let frame = ctx.scopes.get_mut(ctx.func_scope)?;
-        frame.bindings.iter_mut().find(|entry| entry.atom == atom)
     }
 
     fn emit_param_default(

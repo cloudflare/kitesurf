@@ -171,6 +171,7 @@ impl<'a> Compiler<'a> {
         let result = self.compile_empty_constructor(parent, derived, fields, span);
         if result.is_err() {
             self.funcs.truncate(parent + 1);
+            self.snapshot_cache.truncate(self.funcs.len());
             self.cur = parent;
         }
         result
