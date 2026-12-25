@@ -65,6 +65,204 @@ impl State {
     }
 }
 
+/// A handle to a space in the leaf space pool of one sweep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LeafSpaceId(u32);
+
+/// A pool index that ends a chain of spaces with the same hash.
+const NO_SPACE: u32 = u32::MAX;
+/// A chain longer than this stops interning, so a space that never compares equal, as with a
+/// NaN in it, cannot make the chain grow with the sweep.
+const MAX_CHAIN: u32 = 8;
+
+/// Every live leaf keeps the space it was laid out with, sorted by record. The spaces themselves
+/// live once in a pool, so a leaf holds only its index and identical spaces are stored once.
+#[derive(Debug, Default)]
+pub(super) struct LeafSpaces {
+    entries: Vec<(u32, crate::BoxId, LeafSpaceId)>,
+    pool: Vec<ConstraintSpace>,
+    /// The pool index that follows each space with the same hash, or `NO_SPACE`.
+    next: Vec<u32>,
+    /// The first pool index of each hash of a space, dropped when the sweep ends.
+    dedup: rustc_hash::FxHashMap<u64, u32>,
+}
+
+impl LeafSpaces {
+    pub(super) fn intern(&mut self, record: u32, id: crate::BoxId, space: &ConstraintSpace) {
+        let handle = self.intern_space(space);
+        self.set(record, id, handle);
+    }
+
+    /// Store a space that this pool already holds, as for a kept leaf that is laid out again.
+    pub(super) fn intern_id(&mut self, record: u32, id: crate::BoxId, handle: LeafSpaceId) {
+        self.set(record, id, handle);
+    }
+
+    fn set(&mut self, record: u32, id: crate::BoxId, handle: LeafSpaceId) {
+        let at = self.entries.partition_point(|(r, _, _)| *r < record);
+        let entry = (record, id, handle);
+        if self.entries.get(at).is_some_and(|(r, _, _)| *r == record) {
+            self.entries[at] = entry;
+        } else {
+            self.entries.insert(at, entry);
+        }
+    }
+
+    /// The box and the space of `record`, looked up as `find_by_key` looks up a record list.
+    pub(super) fn get(&self, record: u32) -> Option<(crate::BoxId, LeafSpaceId)> {
+        let at = self.entries.partition_point(|(id, _, _)| *id < record);
+        let entry = self.entries.get(at)?;
+        (entry.0 == record).then_some((entry.1, entry.2))
+    }
+
+    pub(super) fn space(&self, handle: LeafSpaceId) -> Option<&ConstraintSpace> {
+        self.pool.get(handle.0 as usize)
+    }
+
+    pub(super) fn entries(&self) -> &[(u32, crate::BoxId, LeafSpaceId)] {
+        &self.entries
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.pool.clear();
+        self.next.clear();
+        self.dedup.clear();
+    }
+
+    /// Drop the entries at or after `record`, as for a rollback. The pool keeps its spaces.
+    pub(super) fn truncate_before(&mut self, record: u32) {
+        while self.entries.last().is_some_and(|(id, _, _)| *id >= record) {
+            self.entries.pop();
+        }
+    }
+
+    pub(super) fn shrink(&mut self) {
+        self.entries.shrink_to_fit();
+        self.pool.shrink_to_fit();
+        self.next.shrink_to_fit();
+        // The sweep has ended, so the hash table of the interning is no longer needed.
+        self.dedup = rustc_hash::FxHashMap::default();
+    }
+
+    /// Copy the entries of `s` to `e` into another pool, with `sub` renumbering the records.
+    pub(super) fn copy_range(
+        &self,
+        s: u32,
+        e: u32,
+        out: &mut Self,
+        sub: impl Fn(u32) -> Result<u32, &'static str>,
+    ) -> Result<(), &'static str> {
+        for &(id, box_id, handle) in &self.entries {
+            if id < s || id >= e {
+                continue;
+            }
+            let record = sub(id)?;
+            if let Some(space) = self.space(handle) {
+                out.intern(record, box_id, space);
+            }
+        }
+        Ok(())
+    }
+
+    /// Rebuild the entries around a replaced range, keeping this pool and interning the spaces
+    /// of `new` into it, so a handle kept across the splice stays valid.
+    pub(super) fn splice(
+        &mut self,
+        s: u32,
+        e: u32,
+        new: &Self,
+        shift: impl Fn(u32) -> Result<u32, &'static str>,
+        rebase: impl Fn(u32) -> Result<u32, &'static str>,
+    ) -> Result<(), &'static str> {
+        let mut entries = Vec::with_capacity(self.entries.len() + new.entries.len());
+        for &(id, box_id, handle) in &self.entries {
+            if id < s {
+                entries.push((id, box_id, handle));
+            } else if id >= e {
+                entries.push((shift(id)?, box_id, handle));
+            }
+        }
+        for &(id, box_id, handle) in &new.entries {
+            let record = rebase(id)?;
+            if let Some(space) = new.space(handle) {
+                let handle = self.intern_space(space);
+                entries.push((record, box_id, handle));
+            }
+        }
+        self.entries = entries;
+        Ok(())
+    }
+
+    /// The pool index of `space`, adding it to the pool when the pool does not hold it yet.
+    fn intern_space(&mut self, space: &ConstraintSpace) -> LeafSpaceId {
+        if self.dedup.is_empty() && !self.pool.is_empty() {
+            self.rebuild_dedup();
+        }
+        let hash = space_hash(space);
+        let mut at = self.dedup.get(&hash).copied().unwrap_or(NO_SPACE);
+        let mut steps = 0;
+        while at != NO_SPACE && steps < MAX_CHAIN {
+            if self.pool.get(at as usize) == Some(space) {
+                return LeafSpaceId(at);
+            }
+            at = self.next.get(at as usize).copied().unwrap_or(NO_SPACE);
+            steps += 1;
+        }
+        let index = self.pool.len() as u32;
+        self.pool.push(space.clone());
+        let head = if steps < MAX_CHAIN {
+            self.dedup.insert(hash, index).unwrap_or(NO_SPACE)
+        } else {
+            NO_SPACE
+        };
+        self.next.push(head);
+        LeafSpaceId(index)
+    }
+
+    fn rebuild_dedup(&mut self) {
+        self.dedup.clear();
+        self.next.clear();
+        for (index, space) in self.pool.iter().enumerate() {
+            let hash = space_hash(space);
+            let head = self.dedup.insert(hash, index as u32).unwrap_or(NO_SPACE);
+            self.next.push(head);
+        }
+    }
+}
+
+/// The hash of the fields that tell most spaces apart. Unequal spaces may share a hash, so
+/// interning still compares the whole space before it shares it.
+fn space_hash(space: &ConstraintSpace) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = rustc_hash::FxHasher::default();
+    let words = [
+        space.available.inline.to_bits(),
+        space.available.block.to_bits(),
+        space.pct_inline.unwrap_or(f32::NAN).to_bits(),
+        space.pct_block.unwrap_or(f32::NAN).to_bits(),
+        space.fixed_inline.unwrap_or(f32::NAN).to_bits(),
+        space.fixed_block.unwrap_or(f32::NAN).to_bits(),
+        space.used_inline.unwrap_or(f32::NAN).to_bits(),
+        space.used_block.unwrap_or(f32::NAN).to_bits(),
+        space.fragmentainer_offset.to_bits(),
+        space.bfc_inline_offset.to_bits(),
+        space.bfc_container_inline.to_bits(),
+        space.abs_block_y.to_bits(),
+    ];
+    for word in words {
+        hasher.write_u32(word);
+    }
+    let flags = u8::from(space.quirks_mode)
+        | u8::from(space.is_new_bfc) << 1
+        | u8::from(space.definite_block) << 2
+        | u8::from(space.orthogonal) << 3;
+    hasher.write_u8(flags);
+    space.writing_mode.hash(&mut hasher);
+    space.direction.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// What the sweep found out so far.
 #[derive(Debug, Default)]
 pub(crate) struct Records {
@@ -92,7 +290,7 @@ pub(crate) struct Records {
     pub(super) first_dead: Option<u32>,
     pub(super) live_memo: rustc_hash::FxHashMap<(crate::BoxId, u64), super::island::Island>,
     /// Every live leaf keeps the space it was laid out with, sorted by record.
-    pub(super) leaf_spaces: Vec<(u32, crate::BoxId, ConstraintSpace)>,
+    pub(super) leaf_spaces: LeafSpaces,
 }
 
 impl Records {

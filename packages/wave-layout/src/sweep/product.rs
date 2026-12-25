@@ -617,20 +617,23 @@ fn seed_live_memo(records: &mut Records, kept: &Kept, marks: &Marks, old: OldLay
     if kept.records.live_memo.is_empty() {
         return;
     }
-    for (record, box_id, space) in &kept.records.leaf_spaces {
-        if marks.bytes.get(*record as usize) != Some(&0) {
+    for &(record, box_id, handle) in kept.records.leaf_spaces.entries() {
+        if marks.bytes.get(record as usize) != Some(&0) {
             continue;
         }
-        let Some(block) = kept.records.blocks.get(*record) else {
+        let Some(space) = kept.records.leaf_spaces.space(handle) else {
+            continue;
+        };
+        let Some(block) = kept.records.blocks.get(record) else {
             continue;
         };
         if block.flags & (RECORD_ISLAND | RECORD_ATOMIC | RECORD_POSITIONED) == 0 {
             continue;
         }
-        if old.boxes.get(*box_id).and_then(|node| node.node_id) != Some(block.node) {
+        if old.boxes.get(box_id).and_then(|node| node.node_id) != Some(block.node) {
             continue;
         }
-        let key = live_key(*box_id, space);
+        let key = live_key(box_id, space);
         if let Some(&island) = kept.records.live_memo.get(&key) {
             records.live_memo.insert(key, island);
         }
@@ -1464,8 +1467,11 @@ fn paragraph_space(
 }
 
 fn leaf_space_at(records: &Records, record: u32) -> Option<(BoxId, &ConstraintSpace)> {
-    find_by_key(&records.leaf_spaces, record, |&(id, _, _)| id)
-        .map(|(_, entry)| (entry.1, &entry.2))
+    let (box_id, handle) = records.leaf_spaces.get(record)?;
+    records
+        .leaf_spaces
+        .space(handle)
+        .map(|space| (box_id, space))
 }
 
 fn paragraph_overflow(records: &Records, paragraph: u32) -> Option<&ParagraphOverflow> {

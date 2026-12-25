@@ -162,17 +162,17 @@ impl Records {
         id: BoxId,
         space: &ConstraintSpace,
     ) {
-        let at = self.leaf_spaces.partition_point(|(r, _, _)| *r < record);
-        let entry = (record, id, space.clone());
-        if self
-            .leaf_spaces
-            .get(at)
-            .is_some_and(|(r, _, _)| *r == record)
-        {
-            self.leaf_spaces[at] = entry;
-        } else {
-            self.leaf_spaces.insert(at, entry);
-        }
+        self.leaf_spaces.intern(record, id, space);
+    }
+
+    /// Store a space that the pool already holds, as for a kept leaf that is laid out again.
+    pub(in crate::sweep) fn note_leaf_space_id(
+        &mut self,
+        record: u32,
+        id: BoxId,
+        handle: super::LeafSpaceId,
+    ) {
+        self.leaf_spaces.intern_id(record, id, handle);
     }
 
     pub(in crate::sweep) fn rollback(&mut self, mark: Mark) {
@@ -187,12 +187,7 @@ impl Records {
         {
             return;
         }
-        while let Some(entry) = self.leaf_spaces.last() {
-            if entry.0 < mark.block {
-                break;
-            }
-            self.leaf_spaces.pop();
-        }
+        self.leaf_spaces.truncate_before(mark.block);
         self.discard_ranges(mark.block);
         if self.tally.is_some() {
             self.rollback_tally(mark.block);
@@ -309,15 +304,7 @@ impl Sweep<'_, '_> {
         used.height = (!own.height.is_auto() || stretched)
             .then_some((old.rect.height - used.edges_y).max(0.0));
         let next = self.records.blocks.len();
-        let kept_space = self
-            .records
-            .leaf_spaces
-            .binary_search_by_key(&next, |&(id, _, _)| id)
-            .ok()
-            .map(|at| {
-                let (_, box_id, space) = &self.records.leaf_spaces[at];
-                (*box_id, space.clone())
-            });
+        let kept_space = self.records.leaf_spaces.get(next);
         match self.nested(node, style, parent, used) {
             Ok(record) => {
                 if let Some(root) = self.records.blocks.get_mut(record) {
@@ -329,8 +316,8 @@ impl Sweep<'_, '_> {
             Err(reason) => {
                 *self.records.stats.leaves.entry(reason).or_default() += 1;
                 let record = self.push_island_at(parent, node, old);
-                if let Some((box_id, space)) = kept_space {
-                    self.records.note_leaf_space(record, box_id, &space);
+                if let Some((box_id, handle)) = kept_space {
+                    self.records.note_leaf_space_id(record, box_id, handle);
                 }
             }
         }

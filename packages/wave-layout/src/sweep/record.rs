@@ -534,7 +534,7 @@ impl Records {
         self.borders.shrink();
         self.counter_pieces.shrink();
         self.live_memo.shrink_to_fit();
-        self.leaf_spaces.shrink_to_fit();
+        self.leaf_spaces.shrink();
         // A saved range that holds one block skips too little work to keep.
         self.reuse
             .saved
