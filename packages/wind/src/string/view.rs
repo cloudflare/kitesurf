@@ -9,11 +9,28 @@ use crate::builtins::regexp_cache::{advance_string_index, is_high_surrogate, is_
 use crate::compiler::bytecode::SourceText;
 use crate::value::StringId;
 
+/// Verified ASCII byte slice (`< 0x80`) borrowed from string storage without `unsafe`.
+/// Only constructed inside `string::view` from representations that enforce ASCII.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AsciiSlice<'a>(&'a [u8]);
+
+impl<'a> AsciiSlice<'a> {
+    #[inline(always)]
+    pub(crate) fn as_bytes(self) -> &'a [u8] {
+        self.0
+    }
+
+    #[inline(always)]
+    pub(crate) fn len(self) -> usize {
+        self.0.len()
+    }
+}
+
 /// A string as the regular expression engines read it. Text outside ASCII is always UTF-16, so
 /// that a match offset is a string index and never needs a translation pass.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum TextView<'a> {
-    Ascii(&'a str),
+    Ascii(AsciiSlice<'a>),
     Wide(&'a [u16]),
 }
 
@@ -48,7 +65,7 @@ impl TextView<'_> {
 /// was cut from, so no kind of string is copied or checked for this.
 #[derive(Clone, Copy)]
 enum Stored<'a> {
-    Ascii(&'a str),
+    Ascii(AsciiSlice<'a>),
     Latin1(&'a [u8]),
     Utf16(&'a [u16]),
     Wide(super::WideSlice<'a>),
@@ -283,21 +300,27 @@ impl StringArena {
         let Some(data) = self.get(root) else {
             // The other strings are static. They are empty or one ASCII character, and their id
             // is the character plus one.
-            let end = root.0 as usize;
-            let text = STATIC_TEXT.get(end.saturating_sub(1)..end);
-            return Stored::Ascii(text.unwrap_or(""));
+            let raw = root.0 as usize;
+            let bytes = if raw == 0 {
+                &[][..]
+            } else {
+                &STATIC_LATIN1[raw - 1..raw]
+            };
+            return Stored::Ascii(AsciiSlice(bytes));
         };
         let stored = match &data.kind {
-            StringKind::Ascii(text) => text.get(range).map(Stored::Ascii),
+            StringKind::Ascii(text) => text
+                .as_bytes()
+                .get(range)
+                .map(|b| Stored::Ascii(AsciiSlice(b))),
             StringKind::Slice { parent, start, .. } if *parent == StringId::EMPTY => self
                 .shared_text(*start)
-                .and_then(|text| text.get(range))
-                .map(Stored::Ascii),
+                .and_then(|t| t.as_bytes().get(range))
+                .map(|b| Stored::Ascii(AsciiSlice(b))),
             StringKind::Latin1(bytes) => bytes.get(range).map(|slice| {
-                if data.traits.is_ascii()
-                    && let Ok(text) = core::str::from_utf8(slice)
-                {
-                    Stored::Ascii(text)
+                if data.traits.is_ascii() {
+                    debug_assert!(slice.is_ascii());
+                    Stored::Ascii(AsciiSlice(slice))
                 } else {
                     Stored::Latin1(slice)
                 }
@@ -306,10 +329,9 @@ impl StringArena {
                 .buffer_bytes(*start)
                 .and_then(|bytes| bytes.get(range))
                 .map(|slice| {
-                    if data.traits.is_ascii()
-                        && let Ok(text) = core::str::from_utf8(slice)
-                    {
-                        Stored::Ascii(text)
+                    if data.traits.is_ascii() {
+                        debug_assert!(slice.is_ascii());
+                        Stored::Ascii(AsciiSlice(slice))
                     } else {
                         Stored::Latin1(slice)
                     }
@@ -320,7 +342,7 @@ impl StringArena {
             }
             StringKind::Slice { .. } | StringKind::Rope { .. } => None,
         };
-        stored.unwrap_or(Stored::Ascii(""))
+        stored.unwrap_or(Stored::Ascii(AsciiSlice(&[])))
     }
 
     /// Fast path for slicing a flat string into a slice view or inline short ASCII copy.
@@ -420,6 +442,7 @@ impl StringArena {
 
     /// Returns the ASCII `&str` directly for static and flat ASCII strings without flattening.
     /// Slices of ASCII, shared text and ASCII buffers run out-of-line; others return `None`.
+    #[allow(dead_code)]
     #[inline(always)]
     pub(crate) fn fast_ascii_str(&self, id: StringId) -> Option<&str> {
         if !id.is_gc_managed() {
@@ -436,6 +459,7 @@ impl StringArena {
         }
     }
 
+    #[allow(dead_code)]
     #[inline(never)]
     fn slice_ascii_str(&self, parent: StringId, start: u32, len: u32, ascii: bool) -> Option<&str> {
         if parent == StringId::EMPTY {
@@ -471,6 +495,87 @@ impl StringArena {
         }
     }
 
+    /// Returns verified ASCII bytes directly for static and flat ASCII strings without flattening.
+    /// Slices of ASCII, shared text and ASCII buffers run out-of-line; others return `None`.
+    #[inline(always)]
+    pub(crate) fn fast_ascii_bytes(&self, id: StringId) -> Option<AsciiSlice<'_>> {
+        if !id.is_gc_managed() {
+            let raw = id.0 as usize;
+            let bytes = if raw == 0 {
+                &[][..]
+            } else {
+                &STATIC_LATIN1[raw - 1..raw]
+            };
+            return Some(AsciiSlice(bytes));
+        }
+        let data = self.get(id)?;
+        match &data.kind {
+            StringKind::Ascii(text) => Some(AsciiSlice(text.as_bytes())),
+            StringKind::Latin1(bytes) if data.traits.is_ascii() => {
+                debug_assert!(bytes.is_ascii());
+                Some(AsciiSlice(bytes))
+            }
+            StringKind::Slice { parent, start, len } => {
+                self.slice_ascii_bytes(*parent, *start, *len, data.traits.is_ascii())
+            }
+            _ => None,
+        }
+    }
+
+    #[inline(never)]
+    fn slice_ascii_bytes(
+        &self,
+        parent: StringId,
+        start: u32,
+        len: u32,
+        ascii: bool,
+    ) -> Option<AsciiSlice<'_>> {
+        if parent == StringId::EMPTY {
+            return self
+                .shared_text(start)?
+                .as_bytes()
+                .get(..len as usize)
+                .map(AsciiSlice);
+        }
+        if parent == super::BUFFER_PARENT {
+            if !ascii {
+                return None;
+            }
+            let bytes = self.buffer_bytes(start)?.get(..len as usize)?;
+            debug_assert!(bytes.is_ascii());
+            return Some(AsciiSlice(bytes));
+        }
+        let end = (start as usize).checked_add(len as usize)?;
+        let range = start as usize..end;
+        match &self.get(parent)?.kind {
+            StringKind::Ascii(text) => text.as_bytes().get(range).map(AsciiSlice),
+            StringKind::Slice {
+                parent: root,
+                start: slot,
+                ..
+            } if *root == StringId::EMPTY => self
+                .shared_text(*slot)?
+                .as_bytes()
+                .get(range)
+                .map(AsciiSlice),
+            StringKind::Slice {
+                parent: root,
+                start: slot,
+                ..
+            } if *root == super::BUFFER_PARENT && ascii => {
+                let bytes = self.buffer_bytes(*slot)?.get(range)?;
+                debug_assert!(bytes.is_ascii());
+                Some(AsciiSlice(bytes))
+            }
+            StringKind::Latin1(bytes) if ascii => {
+                let bytes = bytes.get(range)?;
+                debug_assert!(bytes.is_ascii());
+                Some(AsciiSlice(bytes))
+            }
+            _ => None,
+        }
+    }
+
     /// Lends `id` to a matcher, as UTF-16 if `wide` is set. Only Latin-1 text outside ASCII has
     /// to be converted without that, because UTF-8 and UTF-16 both store it differently.
     #[inline(always)]
@@ -481,13 +586,21 @@ impl StringArena {
         read: impl FnOnce(TextView<'_>) -> T,
     ) -> T {
         let fast = if !id.is_gc_managed() && !wide {
-            let end = id.0 as usize;
-            Some(TextView::Ascii(
-                STATIC_TEXT.get(end.saturating_sub(1)..end).unwrap_or(""),
-            ))
+            let raw = id.0 as usize;
+            let bytes = if raw == 0 {
+                &[][..]
+            } else {
+                &STATIC_LATIN1[raw - 1..raw]
+            };
+            Some(TextView::Ascii(AsciiSlice(bytes)))
         } else if let Some(data) = self.get(id) {
             match &data.kind {
-                StringKind::Ascii(text) if !wide => Some(TextView::Ascii(text.as_str())),
+                StringKind::Ascii(text) if !wide => {
+                    Some(TextView::Ascii(AsciiSlice(text.as_bytes())))
+                }
+                StringKind::Latin1(bytes) if !wide && data.traits.is_ascii() => {
+                    Some(TextView::Ascii(AsciiSlice(bytes)))
+                }
                 StringKind::Utf16(units) => Some(TextView::Wide(units)),
                 _ => None,
             }
@@ -562,14 +675,17 @@ mod tests {
 
     fn text(arena: &mut StringArena, id: StringId, wide: bool) -> (bool, Vec<u16>) {
         arena.with_view(id, wide, |view| match view {
-            TextView::Ascii(text) => (true, text.encode_utf16().collect()),
+            TextView::Ascii(ascii) => (
+                true,
+                ascii.as_bytes().iter().map(|&b| u16::from(b)).collect(),
+            ),
             TextView::Wide(units) => (false, units.to_vec()),
         })
     }
 
     fn address(arena: &mut StringArena, id: StringId) -> usize {
         arena.with_view(id, false, |view| match view {
-            TextView::Ascii(text) => text.as_ptr() as usize,
+            TextView::Ascii(ascii) => ascii.as_bytes().as_ptr() as usize,
             TextView::Wide(units) => units.as_ptr() as usize,
         })
     }

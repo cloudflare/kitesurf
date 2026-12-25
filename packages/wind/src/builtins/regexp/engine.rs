@@ -22,7 +22,7 @@ pub(super) use super::super::regexp_cache::read_group_name;
 use super::backtrack::OwnRegex;
 use crate::heap::{CompiledHandle, Heap, RegExpData};
 use crate::parser::RegExpFlags;
-use crate::string::TextView;
+use crate::string::{AsciiSlice, TextView};
 use crate::value::{ObjectId, StringId};
 use crate::vm::Vm;
 
@@ -38,11 +38,10 @@ pub(super) type Matches = SmallVec<[RegExpMatch; 8]>;
 
 /// Result of collecting all global matches: empty, capture-free ranges, or full matches.
 /// Capture-free ranges avoid allocating `RegExpMatch` values for simple patterns.
-#[allow(clippy::large_enum_variant)]
 pub(super) enum GlobalMatches {
     Empty,
     Ranges(Vec<Range<u32>>),
-    Full(Matches),
+    Full(Vec<RegExpMatch>),
 }
 
 static NEXT_STAMP: AtomicU32 = AtomicU32::new(1);
@@ -202,13 +201,21 @@ impl CompiledPattern {
 
     /// Collects every global match from index zero, sharing one view and fuel budget.
     /// Simple capture-free patterns use a tight ASCII loop that returns only ranges.
-    pub(super) fn exec_all_global_fuel(&self, vm: &mut Vm, input: StringId) -> R<GlobalMatches> {
-        if !self.simple {
+    pub(super) fn exec_all_global_fuel(
+        &self,
+        vm: &mut Vm,
+        input: StringId,
+        ranges_only: bool,
+    ) -> R<GlobalMatches> {
+        if self.own.is_some() || (!ranges_only && !self.simple) {
             let found = self.exec_all_fuel(vm, input)?;
+            if let Some(last) = found.last() {
+                super::legacy::record_plain(vm, input, last.range.clone(), &last.captures);
+            }
             return Ok(if found.is_empty() {
                 GlobalMatches::Empty
             } else {
-                GlobalMatches::Full(found)
+                GlobalMatches::Full(found.into_vec())
             });
         }
         const UNICODE: u16 = RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS;
@@ -224,7 +231,7 @@ impl CompiledPattern {
             if first.is_empty() {
                 from = text.after_empty(from, unicode);
             }
-            if scratch.captures().is_empty() {
+            if ranges_only || scratch.captures().is_empty() {
                 let mut ranges = Vec::new();
                 ranges.push(first.start as u32..first.end as u32);
                 collect_ranges(
@@ -239,7 +246,7 @@ impl CompiledPattern {
                 return GlobalMatches::Ranges(ranges);
             }
             let first_match = self.regress.build_from_scratch(first, scratch.captures());
-            let mut found = Matches::new();
+            let mut found = Vec::new();
             found.push(first_match);
             while let Some(matched) = self.exec_view_with_scratch(text, from, &mut steps, scratch) {
                 from = matched.range.end;
@@ -251,6 +258,24 @@ impl CompiledPattern {
             GlobalMatches::Full(found)
         });
         steps.charge(vm)?;
+        match &result {
+            GlobalMatches::Empty => {}
+            GlobalMatches::Ranges(ranges) => {
+                if let Some(last) = ranges.last() {
+                    super::legacy::record_scratch(
+                        vm,
+                        input,
+                        &(last.start as usize..last.end as usize),
+                        scratch.captures(),
+                    );
+                }
+            }
+            GlobalMatches::Full(found) => {
+                if let Some(last) = found.last() {
+                    super::legacy::record_plain(vm, input, last.range.clone(), &last.captures);
+                }
+            }
+        }
         Ok(result)
     }
 }
@@ -264,12 +289,13 @@ fn collect_ranges(
     scratch: &mut regress::MatchScratch,
     ranges: &mut Vec<Range<u32>>,
 ) {
-    if let TextView::Ascii(ascii_text) = text {
+    if let TextView::Ascii(ascii) = text {
         let re = &regress.regex;
-        let len = ascii_text.len();
+        let bytes = ascii.as_bytes();
+        let len = bytes.len();
         while (from as usize) <= len {
             let Some(r) = steps.run(|budget| {
-                re.find_from_ascii_with_scratch(ascii_text, from as usize, budget, scratch)
+                re.find_from_ascii_bytes_with_scratch(bytes, from as usize, budget, scratch)
             }) else {
                 break;
             };
@@ -736,7 +762,12 @@ pub(super) const ASCII_HAS_CAPTURES: u64 = 1u64 << 63;
 /// Runs a cached simple ASCII match within `limit`, storing steps spent in `last_used`.
 /// Fits in five register params and returns a packed range or an `ASCII_*` sentinel.
 #[inline(never)]
-pub(super) fn exec_ascii_cached(handle_u64: u64, text: &str, start: u32, limit: u64) -> u64 {
+pub(super) fn exec_ascii_cached(
+    handle_u64: u64,
+    text: AsciiSlice<'_>,
+    start: u32,
+    limit: u64,
+) -> u64 {
     let slot = handle_u64 as u32 as usize;
     let stamp = (handle_u64 >> 32) as u32;
     PATTERN_CACHE.with(|cell| {
@@ -768,17 +799,18 @@ pub(super) fn exec_ascii_cached(handle_u64: u64, text: &str, start: u32, limit: 
             *last_slot = slot as u32;
             entry.used = *tick;
         }
-        let (found, used, exhausted) = entry.compiled.regress.regex.find_from_ascii_with_scratch(
-            text,
-            start as usize,
-            limit,
-            scratch,
-        );
+        let (found, used, exhausted) = entry
+            .compiled
+            .regress
+            .regex
+            .find_from_ascii_bytes_with_scratch(text.as_bytes(), start as usize, limit, scratch);
         #[cfg(test)]
         crate::builtins::regexp_cache::add_steps_spent(used);
-        *last_used = used;
-        if exhausted && limit != u64::MAX {
-            return ASCII_EXHAUSTED;
+        if limit != u64::MAX {
+            *last_used = used;
+            if exhausted {
+                return ASCII_EXHAUSTED;
+            }
         }
         let Some(range) = found else {
             return ASCII_NO_MATCH;

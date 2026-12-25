@@ -413,52 +413,70 @@ pub(super) fn exec_to_array(vm: &mut Vm, host: H<'_>, rx: V, input: Sid) -> R<V>
     }
 }
 
-/// Runs a global loop. It stores `lastIndex` once, because the loop ends on a failed match that
-/// resets it, and records only the last match for `RegExp.$1` since no script runs in between.
-fn exec_all(vm: &mut Vm, plain: PlainRx, input: Sid) -> R<Matches> {
-    store_last_index_direct(vm, plain.id, plain.place, plain.last_index_raw, 0)?;
-    let found = engine::with_compiled(vm, plain.id, &plain.data, plain.flags, |vm, compiled| {
-        compiled.exec_all_fuel(vm, input)
-    })?;
-    if let Some(last) = found.last() {
-        legacy::record_plain(vm, input, last.range.clone(), &last.captures);
+/// Runs a single plain match without allocating `RegExpMatch`, updating `lastIndex` when
+/// sticky or global and recording legacy statics through `exec_range_fuel`.
+fn exec_range_plain(vm: &mut Vm, plain: PlainRx, input: Sid) -> R<Option<Range<u32>>> {
+    let tracked = plain.flags.0 & (Flags::GLOBAL | Flags::STICKY) != 0;
+    let start = if tracked {
+        length_of(plain.last_index)
+    } else {
+        0
+    };
+    let range = if start > u64::from(vm.heap.strings.len(input)) {
+        None
+    } else {
+        engine::with_compiled(vm, plain.id, &plain.data, plain.flags, |vm, compiled| {
+            compiled.exec_range_fuel(vm, input, start as u32)
+        })?
+    };
+    if tracked {
+        let next = range.as_ref().map_or(0, |r| r.end);
+        store_last_index_direct(vm, plain.id, plain.place, plain.last_index_raw, next)?;
     }
-    Ok(found)
+    Ok(range)
 }
 
-/// Runs a global loop for `replace`, recording legacy statics from the last match.
-/// Capture-free patterns return ranges without building a `RegExpMatch` per match.
-fn exec_all_global(vm: &mut Vm, plain: PlainRx, input: Sid) -> R<engine::GlobalMatches> {
+/// Runs a global loop. It stores `lastIndex` once, because the loop ends on a failed match that
+/// resets it, and records only the last match for `RegExp.$1` since no script runs in between.
+fn exec_all_global(
+    vm: &mut Vm,
+    plain: PlainRx,
+    input: Sid,
+    ranges_only: bool,
+) -> R<engine::GlobalMatches> {
     store_last_index_direct(vm, plain.id, plain.place, plain.last_index_raw, 0)?;
-    let found = engine::with_compiled(vm, plain.id, &plain.data, plain.flags, |vm, compiled| {
-        compiled.exec_all_global_fuel(vm, input)
-    })?;
-    match &found {
-        engine::GlobalMatches::Empty => {}
-        engine::GlobalMatches::Ranges(ranges) => {
-            if let Some(last) = ranges.last() {
-                legacy::record_plain(vm, input, last.clone(), &[]);
-            }
-        }
-        engine::GlobalMatches::Full(found) => {
-            if let Some(last) = found.last() {
-                legacy::record_plain(vm, input, last.range.clone(), &last.captures);
-            }
-        }
+    engine::with_compiled(vm, plain.id, &plain.data, plain.flags, |vm, compiled| {
+        compiled.exec_all_global_fuel(vm, input, ranges_only)
+    })
+}
+
+fn template_is_plain(strings: &mut crate::string::StringArena, template: Sid) -> bool {
+    match strings.read(template) {
+        Text::Latin1(bytes) => !bytes.contains(&b'$'),
+        Text::Utf16(units) => !units.contains(&DOLLAR),
+        Text::Wide(wide) => !wide.iter().any(|unit| unit == DOLLAR),
     }
-    Ok(found)
 }
 
 pub(super) fn match_strings(vm: &mut Vm, plain: PlainRx, input: Sid) -> R<V> {
-    let found = exec_all(vm, plain, input)?;
-    if found.is_empty() {
-        return Ok(V::NULL);
+    let found = exec_all_global(vm, plain, input, true)?;
+    match found {
+        engine::GlobalMatches::Empty => Ok(V::NULL),
+        engine::GlobalMatches::Ranges(ranges) => {
+            let values = ranges
+                .iter()
+                .map(|range| slice_value(vm, input, range))
+                .collect();
+            make_array_owned(vm, values)
+        }
+        engine::GlobalMatches::Full(found) => {
+            let values = found
+                .iter()
+                .map(|matched| slice_value(vm, input, &matched.range))
+                .collect();
+            make_array_owned(vm, values)
+        }
     }
-    let values = found
-        .iter()
-        .map(|matched| slice_value(vm, input, &matched.range))
-        .collect();
-    make_array_owned(vm, values)
 }
 
 /// Runs `input.match(rx)` directly when `rx` is a plain RegExp with the built-in symbol
@@ -768,6 +786,56 @@ fn expand(vm: &mut Vm, input: Sid, template: Sid, found: &[RegExpMatch]) -> R<V>
     out.finish(vm, input)
 }
 
+/// Above this size, fall back to `TextBuilder` so multi-megabyte replacements stay chunked
+/// into 512 KiB ropes instead of one contiguous buffer.
+const PLAIN_REPLACE_FLAT_MAX: usize = 256 * 1024;
+
+/// Expands a `$`-free template across matched ranges in one exact Latin-1 buffer, skipping
+/// `parts_of`, per-match `try_reserve`, and `from_utf8` on ASCII results.
+#[inline(never)]
+fn expand_plain_ranges(vm: &mut Vm, input: Sid, template: Sid, ranges: &[Range<u32>]) -> R<V> {
+    let both_ascii = vm.heap.strings.is_ascii(input) && vm.heap.strings.is_ascii(template);
+    if let (Text::Latin1(in_bytes), Text::Latin1(tpl_bytes)) =
+        vm.heap.strings.read_pair(input, template)
+    {
+        let mut matched_len = 0usize;
+        for range in ranges {
+            matched_len += (range.end - range.start) as usize;
+        }
+        let added = ranges.len().saturating_mul(tpl_bytes.len());
+        let total = in_bytes
+            .len()
+            .saturating_sub(matched_len)
+            .saturating_add(added);
+        if total > MAX_STRING_UNITS as usize {
+            return Err(err(ErrorKind::RangeError, "Invalid string length"));
+        }
+        if total > PLAIN_REPLACE_FLAT_MAX {
+            return expand_ranges(vm, input, template, ranges);
+        }
+        let mut buf = Vec::new();
+        if buf.try_reserve_exact(total).is_err() {
+            return Err(err(ErrorKind::RangeError, "Invalid string length"));
+        }
+        let mut copied = 0usize;
+        for range in ranges {
+            buf.extend_from_slice(&in_bytes[copied..range.start as usize]);
+            if !tpl_bytes.is_empty() {
+                buf.extend_from_slice(tpl_bytes);
+            }
+            copied = range.end as usize;
+        }
+        buf.extend_from_slice(&in_bytes[copied..]);
+        let id = if both_ascii {
+            vm.heap.strings.adopt_latin1_chunk(buf, true)
+        } else {
+            vm.heap.strings.adopt_latin1(buf)
+        };
+        return Ok(sv(id));
+    }
+    expand_ranges(vm, input, template, ranges)
+}
+
 /// Expands a template for capture-free ranges without building `RegExpMatch` values.
 /// Parses template references once and appends each match range in order.
 #[inline(never)]
@@ -821,18 +889,36 @@ fn replace_complex(
 ) -> R<V> {
     let global = plain.flags.0 & Flags::GLOBAL != 0;
     if global {
-        return match exec_all_global(vm, plain, input)? {
+        let ranges_only = matches!(
+            replacement,
+            Replacement::Template(t) if template_is_plain(&mut vm.heap.strings, t)
+        );
+        return match exec_all_global(vm, plain, input, ranges_only)? {
             engine::GlobalMatches::Empty => Ok(sv(input)),
             engine::GlobalMatches::Ranges(mut ranges) => match replacement {
                 Replacement::Function(function) => {
                     call_replacer_ranges(vm, host, function, input, &mut ranges)
                 }
-                Replacement::Template(template) => expand_ranges(vm, input, template, &ranges),
+                Replacement::Template(template) => {
+                    if ranges_only {
+                        expand_plain_ranges(vm, input, template, &ranges)
+                    } else {
+                        expand_ranges(vm, input, template, &ranges)
+                    }
+                }
             },
             engine::GlobalMatches::Full(found) => match replacement {
                 Replacement::Function(function) => call_replacer(vm, host, function, input, &found),
                 Replacement::Template(template) => expand(vm, input, template, &found),
             },
+        };
+    }
+    if let Replacement::Template(template) = replacement
+        && template_is_plain(&mut vm.heap.strings, template)
+    {
+        return match exec_range_plain(vm, plain, input)? {
+            None => Ok(sv(input)),
+            Some(range) => expand_plain_ranges(vm, input, template, &[range]),
         };
     }
     let found: Matches = exec_plain(vm, plain, input)?.into_iter().collect();
