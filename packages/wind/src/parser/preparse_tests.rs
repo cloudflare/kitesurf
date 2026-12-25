@@ -386,14 +386,20 @@ fn named_function_expression_methods_and_block_fns_avoid_spurious_captures() {
                 "{name} should have no ClosureData"
             );
         }
-        let chunk = crate::vm::upvalue::closure_chunk_of_id(vm, method).expect("method chunk");
-        let chunk = vm
-            .chunks
-            .get(chunk)
-            .expect("chunk")
-            .as_resident()
-            .expect("resident");
-        assert!(chunk.upvalues.is_empty(), "method should capture nothing");
+        let chunk_id = crate::vm::upvalue::closure_chunk_of_id(vm, method).expect("method chunk");
+        let chunk = vm.chunks.get(chunk_id).expect("chunk");
+        let empty = match &chunk.storage {
+            crate::compiler::bytecode::ChunkStorage::Resident(body) => body.upvalues.is_empty(),
+            crate::compiler::bytecode::ChunkStorage::Lazy(id) => vm
+                .lazy_store
+                .entry(*id)
+                .expect("lazy")
+                .plan
+                .descs
+                .is_empty(),
+            _ => false,
+        };
+        assert!(empty, "method should capture nothing");
     }
     assert_eq!(
         engine

@@ -81,11 +81,6 @@ pub(crate) fn closure_chunk_of(vm: &Vm, id: ObjectId) -> Option<ChunkId> {
     crate::vm::upvalue::closure_chunk_of_id(vm, id)
 }
 
-fn closure_body(vm: &Vm, value: Value) -> Option<&ChunkBody> {
-    let chunk = closure_chunk_of(vm, value.as_object()?)?;
-    vm.chunks.get(chunk)?.as_resident()
-}
-
 fn bound_target(vm: &Vm, value: Value) -> Option<Value> {
     let id = value.as_object()?;
     let header = vm.heap.header(id);
@@ -219,8 +214,17 @@ fn function_ctor(
         let anonymous = vm.atoms.intern("anonymous");
         if let Some(entry) = vm.chunks.get_mut(chunk) {
             entry.anonymous_source = true;
-            if let Some(body) = entry.as_resident_mut() {
-                body.inferred_name = anonymous;
+            match &mut entry.storage {
+                crate::compiler::bytecode::ChunkStorage::Resident(body) => {
+                    body.inferred_name = anonymous;
+                }
+                crate::compiler::bytecode::ChunkStorage::Lazy(id) => {
+                    if let Some(lazy) = vm.lazy_store.entry_mut(*id) {
+                        lazy.inferred_name = anonymous;
+                    }
+                }
+                crate::compiler::bytecode::ChunkStorage::Swapped(_)
+                | crate::compiler::bytecode::ChunkStorage::Freed(_) => {}
             }
         }
         Ok(alloc_dynamic_closure(vm, chunk))
@@ -237,7 +241,9 @@ fn coerce_this_argument(
         return Ok(this_arg);
     };
     if vm.heap.kind_of(id) != ObjectKind::Closure
-        || closure_body(vm, callee).is_some_and(|body| body.flags.has(ChunkFlags::STRICT))
+        || closure_chunk_of(vm, id)
+            .and_then(|c| vm.chunk_flags(c))
+            .is_some_and(|f| f.has(ChunkFlags::STRICT))
     {
         return Ok(this_arg);
     }
@@ -515,8 +521,7 @@ fn alloc_bound_closure(
             let target_len = target
                 .as_object()
                 .and_then(|id| closure_chunk_of(vm, id))
-                .and_then(|chunk| vm.chunks.get(chunk))
-                .map_or(0, |entry| usize::from(entry.length()));
+                .map_or(0, |chunk| usize::from(vm.chunk_length(chunk)));
             header.aux_u32 = target_len.saturating_sub(args.len()) as u32;
             vm.rooted_alloc_object(SlabClass::Class1, header)
         }
@@ -561,13 +566,13 @@ pub(crate) fn bind_plain_closure(
         return Value::EMPTY;
     }
     let target_chunk = crate::vm::upvalue::closure_chunk(target_header);
-    let Some(target_entry) = target_chunk.and_then(|chunk| vm.chunks.get(chunk)) else {
+    let Some(target_chunk) = target_chunk else {
         return Value::EMPTY;
     };
-    if target_entry.flags().is_none() {
+    if vm.chunk_flags(target_chunk).is_none() {
         return Value::EMPTY;
     }
-    let target_len = usize::from(target_entry.length());
+    let target_len = usize::from(vm.chunk_length(target_chunk));
     let Some((chunk, helper, undef, null)) = bound_template_parts(vm) else {
         return Value::EMPTY;
     };
@@ -650,7 +655,10 @@ fn has_initial_meta(vm: &Vm, target: Value) -> bool {
     let untouched = header.kind == ObjectKind::Closure
         && header.flags & CLOSURE_META_FLAG == 0
         && header.shape == ShapeId::EMPTY;
-    untouched && closure_body(vm, target).is_some_and(|body| body.flags.0 & BOUND_CHUNK_FLAG == 0)
+    untouched
+        && closure_chunk_of(vm, id)
+            .and_then(|c| vm.chunk_flags(c))
+            .is_some_and(|f| f.0 & BOUND_CHUNK_FLAG == 0)
 }
 
 /// Returns `name` with the prefix of bound functions. Both parts are strings that already
@@ -770,8 +778,7 @@ fn function_to_string(
     }
     let name = match header.kind {
         ObjectKind::Closure => crate::vm::upvalue::closure_chunk(header)
-            .and_then(|chunk| vm.chunks.get(chunk))
-            .map(|entry| vm.atoms.resolve(entry.name()).unwrap_or(""))
+            .and_then(|chunk| vm.atoms.resolve(vm.chunk_name(chunk)))
             .unwrap_or(""),
         ObjectKind::NativeFn => vm
             .natives

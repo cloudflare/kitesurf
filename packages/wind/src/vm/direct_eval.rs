@@ -27,7 +27,7 @@ use super::{ExtArgs, Step, put, read_reg, set_dest, unhandled, with_env};
 #[rustfmt::skip]
 #[optimize(size)]
 fn chunk_named(vm: &Vm, chunk: ChunkId, name: &str) -> bool {
-    vm.chunks.get(chunk).is_some_and(|chunk| vm.atoms.resolve(chunk.name()) == Some(name))
+    vm.atoms.resolve(vm.chunk_name(chunk)) == Some(name)
 }
 const LEXICAL_MARKER_BIT: u32 = 0x4000_0000;
 // Small direct-eval bundles run most of their functions immediately, so deferring them
@@ -651,7 +651,7 @@ fn compile_eval_program(
             // A collection would free the entries of stubs that stay behind, and by then their
             // numbers can belong to other functions.
             vm.chunks.truncate(first);
-            store.undo_pending();
+            vm.chunks.body_bytes = vm.chunks.body_bytes.saturating_sub(store.undo_pending());
         }
         store.drop_empty_script(script);
         vm.lazy_store = store;

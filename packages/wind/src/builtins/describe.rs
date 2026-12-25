@@ -231,9 +231,8 @@ pub(crate) fn function_name(vm: &Vm, value: Value) -> Option<String> {
 
 #[optimize(size)]
 fn chunk_name(vm: &Vm, header: ObjHeader) -> Option<String> {
-    let name = crate::vm::upvalue::closure_chunk(header)
-        .and_then(|chunk| vm.chunks.get(chunk))
-        .map(|chunk| chunk.name())?;
+    let chunk = crate::vm::upvalue::closure_chunk(header)?;
+    let name = vm.chunk_name(chunk);
     vm.atoms.resolve(name).map(str::to_owned)
 }
 

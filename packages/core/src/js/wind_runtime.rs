@@ -303,6 +303,7 @@ impl WindRuntime {
                         exchanged += 1;
                         swapped_bytes += u64::from(swapped.byte_len);
                     }
+                    ChunkStorage::Lazy(_) => {}
                     ChunkStorage::Freed(_) => blocks -= 1,
                 }
             }

@@ -31,6 +31,11 @@ impl Vm {
         };
         match &chunk.storage {
             ChunkStorage::Swapped(_) => {}
+            ChunkStorage::Lazy(lazy_id) => {
+                let lazy_id = *lazy_id;
+                crate::compiler::lazy_store::compile_lazy_at(self, lazy_id, id)?;
+                return Ok(true);
+            }
             ChunkStorage::Resident(_) | ChunkStorage::Freed(_) => return Ok(false),
         }
         let Some(store) = self.code_store.clone() else {

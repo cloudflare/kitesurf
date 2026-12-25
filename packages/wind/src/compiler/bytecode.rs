@@ -829,6 +829,7 @@ impl SwappedChunk {
 pub enum ChunkStorage {
     Resident(Box<ChunkBody>),
     Swapped(Box<SwappedChunk>),
+    Lazy(u32),
     /// Nothing could run the code any more. The name stays while a stack trace mentions the
     /// chunk, and without a name the place in the table is free.
     Freed(Atom),
@@ -872,6 +873,9 @@ impl Chunk {
     pub fn resident(body: ChunkBody) -> Self {
         Self::with_storage(ChunkStorage::Resident(Box::new(body)))
     }
+    pub(crate) fn lazy(lazy_id: u32) -> Self {
+        Self::with_storage(ChunkStorage::Lazy(lazy_id))
+    }
 
     fn with_storage(storage: ChunkStorage) -> Self {
         Self {
@@ -891,7 +895,7 @@ impl Chunk {
     pub fn as_resident(&self) -> Option<&ChunkBody> {
         match &self.storage {
             ChunkStorage::Resident(body) => Some(body),
-            ChunkStorage::Swapped(_) | ChunkStorage::Freed(_) => None,
+            ChunkStorage::Lazy(_) | ChunkStorage::Swapped(_) | ChunkStorage::Freed(_) => None,
         }
     }
 
@@ -900,7 +904,7 @@ impl Chunk {
     pub fn as_resident_mut(&mut self) -> Option<&mut ChunkBody> {
         match &mut self.storage {
             ChunkStorage::Resident(body) => Some(body),
-            ChunkStorage::Swapped(_) | ChunkStorage::Freed(_) => None,
+            ChunkStorage::Lazy(_) | ChunkStorage::Swapped(_) | ChunkStorage::Freed(_) => None,
         }
     }
 
@@ -909,6 +913,7 @@ impl Chunk {
         match &self.storage {
             ChunkStorage::Resident(body) => body.name,
             ChunkStorage::Swapped(meta) => meta.name,
+            ChunkStorage::Lazy(_) => Atom::INVALID,
             ChunkStorage::Freed(name) => *name,
         }
     }
@@ -924,6 +929,7 @@ impl Chunk {
                     meta.name
                 }
             }
+            ChunkStorage::Lazy(_) => Atom::INVALID,
             ChunkStorage::Freed(name) => *name,
         }
     }
@@ -933,7 +939,7 @@ impl Chunk {
         match &self.storage {
             ChunkStorage::Resident(body) => body.length,
             ChunkStorage::Swapped(meta) => meta.length,
-            ChunkStorage::Freed(_) => 0,
+            ChunkStorage::Lazy(_) | ChunkStorage::Freed(_) => 0,
         }
     }
 
@@ -942,7 +948,7 @@ impl Chunk {
         match &self.storage {
             ChunkStorage::Resident(body) => Some(body.flags),
             ChunkStorage::Swapped(meta) => Some(ChunkFlags(meta.flags)),
-            ChunkStorage::Freed(_) => None,
+            ChunkStorage::Lazy(_) | ChunkStorage::Freed(_) => None,
         }
     }
 
@@ -952,7 +958,7 @@ impl Chunk {
         match &self.storage {
             ChunkStorage::Resident(body) => &body.consts,
             ChunkStorage::Swapped(meta) => &meta.roots,
-            ChunkStorage::Freed(_) => &[],
+            ChunkStorage::Lazy(_) | ChunkStorage::Freed(_) => &[],
         }
     }
 
@@ -962,7 +968,7 @@ impl Chunk {
         let children: &[ChunkId] = match &self.storage {
             ChunkStorage::Resident(body) => body.child_chunks(),
             ChunkStorage::Swapped(meta) => &meta.children,
-            ChunkStorage::Freed(_) => &[],
+            ChunkStorage::Lazy(_) | ChunkStorage::Freed(_) => &[],
         };
         let prologue = self.prologue.as_deref().and_then(|prologue| prologue.chunk);
         children.iter().copied().chain(prologue)
@@ -979,7 +985,7 @@ impl Chunk {
         match &self.storage {
             ChunkStorage::Resident(body) => body.bytes(),
             ChunkStorage::Swapped(meta) => meta.bytes(),
-            ChunkStorage::Freed(_) => 0,
+            ChunkStorage::Lazy(_) | ChunkStorage::Freed(_) => 0,
         }
     }
 }

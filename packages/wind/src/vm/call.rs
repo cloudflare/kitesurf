@@ -72,7 +72,7 @@ pub(crate) fn fast_prototype(
 }
 pub(super) fn closure_flags(vm: &Vm, header: ObjHeader) -> Option<ChunkFlags> {
     let chunk = crate::vm::upvalue::closure_chunk(header)?;
-    vm.chunks.get(chunk)?.flags()
+    vm.chunk_flags(chunk)
 }
 pub(super) fn chunk_is_derived_ctor(vm: &Vm, chunk: ChunkId) -> bool {
     vm.chunks

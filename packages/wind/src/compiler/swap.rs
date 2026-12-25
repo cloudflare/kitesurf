@@ -585,6 +585,7 @@ pub fn restore_chunk(
     let (key, byte_len, expected_crc, roots) = match &chunk.storage {
         ChunkStorage::Resident(_) => return Ok(()),
         ChunkStorage::Swapped(meta) => (meta.key, meta.byte_len, meta.crc32, meta.roots.to_vec()),
+        ChunkStorage::Lazy(_) => return Err(corrupt("chunk is lazy")),
         ChunkStorage::Freed(_) => return Err(corrupt("the chunk was freed")),
     };
     let key32 = u32::try_from(key).map_err(|_| corrupt("swapped chunk key out of range"))?;

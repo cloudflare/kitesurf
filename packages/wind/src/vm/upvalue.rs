@@ -550,17 +550,14 @@ impl InitialMeta {
                 .closures
                 .get_raw(header.payload as u32)
                 .and_then(|data| data.env);
-            if let Some(entry) = target
-                .and_then(|id| closure_chunk(vm.heap.header(id)))
-                .and_then(|chunk| vm.chunks.get(chunk))
-            {
-                found.name = entry.property_name();
+            if let Some(chunk) = target.and_then(|id| closure_chunk(vm.heap.header(id))) {
+                found.name = vm.chunk_property_name(chunk);
             }
             return found;
         }
-        if let Some(entry) = closure_chunk(header).and_then(|c| vm.chunks.get(c)) {
-            found.length = i32::from(entry.length());
-            found.name = entry.property_name();
+        if let Some(chunk) = closure_chunk(header) {
+            found.length = i32::from(vm.chunk_length(chunk));
+            found.name = vm.chunk_property_name(chunk);
         }
         found
     }
@@ -579,9 +576,7 @@ pub(super) fn unasked_length(vm: &Vm, header: ObjHeader) -> Option<Value> {
     if header.flags & FLAG_BOUND != 0 {
         return Some(Value::from_i32(header.aux_u32 as i32));
     }
-    let length = closure_chunk(header)
-        .and_then(|chunk| vm.chunks.get(chunk))
-        .map_or(0, |entry| i32::from(entry.length()));
+    let length = closure_chunk(header).map_or(0, |chunk| i32::from(vm.chunk_length(chunk)));
     Some(Value::from_i32(length))
 }
 
