@@ -1029,14 +1029,18 @@ impl LayoutEngine {
         }
         let mut added_text = self.added_text();
         let page_scroll = self.capture_scroll_offsets();
-        let mut prev_fragments = Box::<FragmentTree>::default();
-        std::mem::swap(&mut *prev_fragments, &mut self.fragments);
-        self.round_backup.restore(&mut prev_fragments);
-        self.cache.begin_pass();
         let mut reuse_allowed = self.has_laid_out
             && !quirks_changed
             && !style_epoch_changed
             && !font_generation_changed;
+        self.cache.begin_pass();
+        // The in-place `auto` restyle finds its boxes through the old fragment tree.
+        if !needs_boxes && reuse_allowed {
+            needs_boxes = !self.restyle_boxes(doc, &dirty, auto_changed);
+        }
+        let mut prev_fragments = Box::<FragmentTree>::default();
+        std::mem::swap(&mut *prev_fragments, &mut self.fragments);
+        self.round_backup.restore(&mut prev_fragments);
         if style_epoch_changed || font_generation_changed {
             self.cache.clear();
         }
