@@ -235,6 +235,10 @@ impl Sweep<'_, '_> {
         if blocked || self.records.counter_pieces.len() != counters {
             return;
         }
+        // A range of one block skips too little to keep; paragraphs replay from the kept records.
+        if end.block <= inputs.start.block {
+            return;
+        }
         let viewport = (reads != self.state.viewport_reads.get())
             .then(|| self.viewport_width().to_bits())
             .unwrap_or(NO_VIEWPORT);

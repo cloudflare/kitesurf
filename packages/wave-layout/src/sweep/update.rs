@@ -445,28 +445,38 @@ pub(super) fn apply<'a>(
     live: Option<super::probe::OldPage<'_>>,
     layout: Option<super::island::OldLayout<'a>>,
 ) -> Outcome {
-    if marks.roots.is_empty() && !marks.counters {
-        return Outcome::Covered;
-    }
-    if let Some(outcome) = child_edit_outcome(records, doc, styles, finder, marks, layout) {
-        return outcome;
-    }
-    let collected = match collect(records, doc, styles, finder, marks, live) {
-        Ok(collected) => collected,
-        Err(reason) => return Outcome::NotCovered(reason),
-    };
-    let patches = match collected.height {
-        None => None,
-        Some(changed) => {
-            let root = marks.roots[0];
-            match shift::propagate(records, doc, styles, root, changed) {
-                Ok(patches) => Some(patches),
-                Err(reason) => return Outcome::NotCovered(reason),
-            }
+    let outcome = if marks.roots.is_empty() && !marks.counters {
+        Outcome::Covered
+    } else if let Some(outcome) = child_edit_outcome(records, doc, styles, finder, marks, layout) {
+        outcome
+    } else {
+        match collect(records, doc, styles, finder, marks, live) {
+            Err(reason) => Outcome::NotCovered(reason),
+            Ok(collected) => match collected.height {
+                None => {
+                    write(records, collected.changes, collected.atomics, None);
+                    Outcome::Covered
+                }
+                Some(changed) => {
+                    let root = marks.roots[0];
+                    match shift::propagate(records, doc, styles, root, changed) {
+                        Ok(patches) => {
+                            write(records, collected.changes, collected.atomics, Some(patches));
+                            Outcome::Covered
+                        }
+                        Err(reason) => Outcome::NotCovered(reason),
+                    }
+                }
+            },
         }
     };
-    write(records, collected.changes, collected.atomics, patches);
-    Outcome::Covered
+    if outcome == Outcome::Covered {
+        // The patched records describe the new layout, so the old saved ranges no longer match.
+        records.reuse = Default::default();
+        records.live_memo.clear();
+        records.shrink();
+    }
+    outcome
 }
 
 struct Collected {

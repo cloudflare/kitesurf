@@ -517,18 +517,11 @@ impl Records {
         self.counter_pieces.shrink();
         self.live_memo.shrink_to_fit();
         self.leaf_spaces.shrink_to_fit();
-        // A saved range that holds one empty block skips too little work to keep.
-        self.reuse.saved.entries_mut().retain(|(_, saved)| {
-            let (start, end) = (saved.inputs.start, saved.end);
-            end.block > start.block
-                || end.paragraph != start.paragraph
-                || end.paragraph_overflows != start.paragraph_overflows
-                || end.atomics != start.atomics
-                || end.atomic_ranges != start.atomic_ranges
-                || end.exclusions != start.exclusions
-                || end.exclusion_ranges != start.exclusion_ranges
-                || end.positioned != start.positioned
-        });
+        // A saved range that holds one block skips too little work to keep.
+        self.reuse
+            .saved
+            .entries_mut()
+            .retain(|(_, saved)| saved.end.block > saved.inputs.start.block);
         self.reuse.saved.shrink();
         self.reuse.hits.shrink();
     }
