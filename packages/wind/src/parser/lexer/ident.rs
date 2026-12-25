@@ -289,8 +289,6 @@ const KEYWORD_DATA: [(&[u8], Kw); 36] = [
     (b"with", Kw::With),
 ];
 
-static KEYWORDS: [(&[u8], Kw); 36] = KEYWORD_DATA;
-
 const fn keyword_lengths() -> [u16; 256] {
     let mut table = [0u16; 256];
     let mut i = 0usize;
@@ -309,32 +307,174 @@ pub(super) fn maybe_keyword(first: u8, len: usize) -> bool {
     (2..=10).contains(&len) && (KEYWORD_LENGTHS[first as usize] & (1u16 << (len - 2))) != 0
 }
 
-pub(super) fn keyword_or_ident(bytes: &[u8]) -> TokenKind {
-    let ident = TokenKind::Ident { has_escape: false };
-    let Some(&first) = bytes.first() else {
-        return ident;
+const fn w2(s: &[u8; 2]) -> u16 {
+    u16::from_le_bytes(*s)
+}
+
+const fn w4(s: &[u8; 4]) -> u32 {
+    u32::from_le_bytes(*s)
+}
+
+const fn w8(s: &[u8; 8]) -> u64 {
+    u64::from_le_bytes(*s)
+}
+
+#[inline(always)]
+fn kw_len2(bytes: &[u8]) -> Option<Kw> {
+    const DO: u16 = w2(b"do");
+    const IF: u16 = w2(b"if");
+    const IN: u16 = w2(b"in");
+    let Ok(arr) = <[u8; 2]>::try_from(bytes) else {
+        return None;
     };
-    let len = bytes.len();
-    if !(2..=10).contains(&len) || (KEYWORD_LENGTHS[first as usize] & (1u16 << (len - 2))) == 0 {
-        return ident;
+    match u16::from_le_bytes(arr) {
+        DO => Some(Kw::Do),
+        IF => Some(Kw::If),
+        IN => Some(Kw::In),
+        _ => None,
     }
-    let group = match first {
-        b'b' => &KEYWORDS[0..1],
-        b'c' => &KEYWORDS[1..6],
-        b'd' => &KEYWORDS[6..10],
-        b'e' => &KEYWORDS[10..14],
-        b'f' => &KEYWORDS[14..18],
-        b'i' => &KEYWORDS[18..22],
-        b'n' => &KEYWORDS[22..24],
-        b'r' => &KEYWORDS[24..25],
-        b's' => &KEYWORDS[25..27],
-        b't' => &KEYWORDS[27..32],
-        b'v' => &KEYWORDS[32..34],
-        b'w' => &KEYWORDS[34..36],
-        _ => return ident,
+}
+
+#[inline(always)]
+fn kw_len3(bytes: &[u8]) -> Option<Kw> {
+    match bytes {
+        b"for" => Some(Kw::For),
+        b"new" => Some(Kw::New),
+        b"try" => Some(Kw::Try),
+        b"var" => Some(Kw::Var),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn kw_len4(bytes: &[u8]) -> Option<Kw> {
+    const CASE: u32 = w4(b"case");
+    const ELSE: u32 = w4(b"else");
+    const ENUM: u32 = w4(b"enum");
+    const NULL: u32 = w4(b"null");
+    const THIS: u32 = w4(b"this");
+    const TRUE: u32 = w4(b"true");
+    const VOID: u32 = w4(b"void");
+    const WITH: u32 = w4(b"with");
+    let Ok(arr) = <[u8; 4]>::try_from(bytes) else {
+        return None;
     };
-    group
-        .iter()
-        .find_map(|(word, kw)| (*word == bytes).then_some(*kw))
-        .map_or(ident, TokenKind::Keyword)
+    match u32::from_le_bytes(arr) {
+        CASE => Some(Kw::Case),
+        ELSE => Some(Kw::Else),
+        ENUM => Some(Kw::Enum),
+        NULL => Some(Kw::Null),
+        THIS => Some(Kw::This),
+        TRUE => Some(Kw::True),
+        VOID => Some(Kw::Void),
+        WITH => Some(Kw::With),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn kw_len5(bytes: &[u8]) -> Option<Kw> {
+    const BREA: u32 = w4(b"brea");
+    const CATC: u32 = w4(b"catc");
+    const CLAS: u32 = w4(b"clas");
+    const CONS: u32 = w4(b"cons");
+    const FALS: u32 = w4(b"fals");
+    const SUPE: u32 = w4(b"supe");
+    const THRO: u32 = w4(b"thro");
+    const WHIL: u32 = w4(b"whil");
+    let Ok(arr) = <[u8; 5]>::try_from(bytes) else {
+        return None;
+    };
+    let head = u32::from_le_bytes([arr[0], arr[1], arr[2], arr[3]]);
+    match (head, arr[4]) {
+        (BREA, b'k') => Some(Kw::Break),
+        (CATC, b'h') => Some(Kw::Catch),
+        (CLAS, b's') => Some(Kw::Class),
+        (CONS, b't') => Some(Kw::Const),
+        (FALS, b'e') => Some(Kw::False),
+        (SUPE, b'r') => Some(Kw::Super),
+        (THRO, b'w') => Some(Kw::Throw),
+        (WHIL, b'e') => Some(Kw::While),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn kw_len6(bytes: &[u8]) -> Option<Kw> {
+    const DELE: u32 = w4(b"dele");
+    const EXPO: u32 = w4(b"expo");
+    const IMPO: u32 = w4(b"impo");
+    const RETU: u32 = w4(b"retu");
+    const SWIT: u32 = w4(b"swit");
+    const TYPE: u32 = w4(b"type");
+    const TE: u16 = w2(b"te");
+    const RT: u16 = w2(b"rt");
+    const RN: u16 = w2(b"rn");
+    const CH: u16 = w2(b"ch");
+    const OF: u16 = w2(b"of");
+    let Ok(arr) = <[u8; 6]>::try_from(bytes) else {
+        return None;
+    };
+    let head = u32::from_le_bytes([arr[0], arr[1], arr[2], arr[3]]);
+    let tail = u16::from_le_bytes([arr[4], arr[5]]);
+    match (head, tail) {
+        (DELE, TE) => Some(Kw::Delete),
+        (EXPO, RT) => Some(Kw::Export),
+        (IMPO, RT) => Some(Kw::Import),
+        (RETU, RN) => Some(Kw::Return),
+        (SWIT, CH) => Some(Kw::Switch),
+        (TYPE, OF) => Some(Kw::Typeof),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn kw_len7(bytes: &[u8]) -> Option<Kw> {
+    match bytes {
+        b"default" => Some(Kw::Default),
+        b"extends" => Some(Kw::Extends),
+        b"finally" => Some(Kw::Finally),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn kw_len8(bytes: &[u8]) -> Option<Kw> {
+    const CONTINUE: u64 = w8(b"continue");
+    const DEBUGGER: u64 = w8(b"debugger");
+    const FUNCTION: u64 = w8(b"function");
+    let Ok(arr) = <[u8; 8]>::try_from(bytes) else {
+        return None;
+    };
+    match u64::from_le_bytes(arr) {
+        CONTINUE => Some(Kw::Continue),
+        DEBUGGER => Some(Kw::Debugger),
+        FUNCTION => Some(Kw::Function),
+        _ => None,
+    }
+}
+
+pub(super) fn keyword_checked(bytes: &[u8]) -> Option<Kw> {
+    match bytes.len() {
+        2 => kw_len2(bytes),
+        3 => kw_len3(bytes),
+        4 => kw_len4(bytes),
+        5 => kw_len5(bytes),
+        6 => kw_len6(bytes),
+        7 => kw_len7(bytes),
+        8 => kw_len8(bytes),
+        10 if bytes == b"instanceof" => Some(Kw::Instanceof),
+        _ => None,
+    }
+}
+
+pub(super) fn keyword_or_ident(bytes: &[u8]) -> TokenKind {
+    if let Some(&first) = bytes.first()
+        && maybe_keyword(first, bytes.len())
+        && let Some(kw) = keyword_checked(bytes)
+    {
+        TokenKind::Keyword(kw)
+    } else {
+        TokenKind::Ident { has_escape: false }
+    }
 }

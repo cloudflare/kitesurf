@@ -7,9 +7,7 @@
 use smallvec::SmallVec;
 
 use super::super::ast::{ArrayElem, ExprId, ExprKind, TemplatePart, TemplateQuasi};
-use super::super::lexer::{
-    decode_string, decode_template_quasi, Kw, LexerState, Punct, Token, TokenKind,
-};
+use super::super::lexer::{decode_string, decode_template_quasi, Kw, Punct, Token, TokenKind};
 use super::super::stmt::FunctionMode;
 use super::super::{Parser, Range};
 use crate::parser::PError as JsError;
@@ -32,10 +30,8 @@ impl Parser<'_> {
                 self.note_lazy_ref(atom);
                 Ok(self.arena.expr_ident(atom, token.span))
             }
-            TokenKind::Number {
-                value,
-                legacy_octal,
-            } => {
+            TokenKind::Number { legacy_octal } => {
+                let value = self.lexer.number_value;
                 let span = self.bump()?;
                 self.reject_legacy_octal(legacy_octal, span)?;
                 Ok(self.arena.expr_number(value, span))
@@ -233,17 +229,10 @@ impl Parser<'_> {
     #[optimize(size)]
     fn parse_regexp_literal(&mut self) -> Result<ExprId, JsError> {
         let start = self.cur.span.start;
-        self.lexer.restore(LexerState { pos: start });
-        let token = self.lexer.lex_regexp()?;
+        self.lexer.seek(start);
+        let (token, flags, pattern_end) = self.lexer.lex_regexp()?;
         self.cur = token;
-        let consumed = self.cur;
-        self.bump()?;
-        let TokenKind::RegExp { flags, pattern_end } = consumed.kind else {
-            return Err(JsError::syntax(
-                "Invalid regular expression literal",
-                consumed.span,
-            ));
-        };
+        let consumed_span = self.bump()?;
         let pattern_text = self.slice(Span::new(start + 1, pattern_end));
         let pattern = if self.decode_surrogates {
             self.arena
@@ -253,7 +242,7 @@ impl Parser<'_> {
         };
         Ok(self
             .arena
-            .push_expr(ExprKind::RegExp { pattern, flags }, consumed.span))
+            .push_expr(ExprKind::RegExp { pattern, flags }, consumed_span))
     }
 
     #[optimize(size)]

@@ -5,7 +5,7 @@
 //! Expression-side zero-AST preparser for deferred function bodies.
 //! Unsupported expression forms bail out so the caller can fall back to a full parse.
 
-use super::super::lexer::{Kw, LexerState, Punct, TokenKind};
+use super::super::lexer::{Kw, Punct, TokenKind};
 use super::super::{PResult, Parser, ScopeEnter};
 use super::{
     Lhs, PpState, ident_is_arrow, is_assignable_lhs, is_binary_op, is_destruct_elem,
@@ -514,8 +514,8 @@ impl Parser<'_> {
     #[optimize(size)]
     fn pp_regexp(&mut self) -> PResult<Option<Lhs>> {
         let pos = self.cur.span.start;
-        self.lexer.restore(LexerState { pos });
-        self.cur = self.lexer.lex_regexp()?;
+        self.lexer.seek(pos);
+        self.cur = self.lexer.lex_regexp()?.0;
         self.bump()?;
         Ok(Some(Lhs::Other))
     }

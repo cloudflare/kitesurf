@@ -896,3 +896,42 @@ fn top_level_functions_omit_empty_snapshots_and_share_lexical_snapshots() {
     assert!(stats.live_entries >= 50, "entries {}", stats.live_entries);
     assert_eq!(stats.snapshot_count, 1);
 }
+
+#[test]
+fn prescan_swar_handles_all_offsets_and_prop_iife() {
+    for pad in 0..16usize {
+        let body = format!("{{ {} }}", "a".repeat(pad + 70));
+        assert!(!super::prescan_should_preparse(
+            &format!("{body}()"),
+            0,
+            64,
+            true
+        ));
+        assert!(super::prescan_should_preparse(
+            &format!("{body};"),
+            0,
+            64,
+            true
+        ));
+    }
+    let s = "{ let s = '01234567}89'; /* 01234567 * } */ // }\n let t = `01234567${ {a:1} }`; return 1; }";
+    assert!(!super::prescan_should_preparse(
+        &format!("{s}()"),
+        0,
+        64,
+        true
+    ));
+    assert!(super::prescan_should_preparse(
+        &format!("{s};"),
+        0,
+        64,
+        true
+    ));
+    let body = "var local = 1; ".repeat(10);
+    let src = format!(
+        "{}obj.support = function() {{ {body} return 1; }}();",
+        " ".repeat(super::MIN_PREPARSE_SOURCE)
+    );
+    let (prog, _) = parse_lazy(&src, 64).expect("prop iife");
+    assert!(!prog.arena.functions[0].lazy.has(LazyBits::PREPARSED));
+}
