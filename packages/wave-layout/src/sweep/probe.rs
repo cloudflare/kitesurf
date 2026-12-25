@@ -91,7 +91,7 @@ pub struct SweepProbe {
     /// Style and width of the last run, to keep the width store across a width change.
     styles: u64,
     /// The style table of the last run, kept while the document style epoch stays the same.
-    styles_cache: Option<StylesCache>,
+    styles_cache: Option<Box<StylesCache>>,
     width: u32,
     /// Width and first stopping point of a run that finished in one step.
     complete: Option<(u32, f32)>,
@@ -169,12 +169,84 @@ impl<'a> NodeLookup<'a> {
     }
 }
 
+/// What one `run` asks for, after the cheap checks that decide whether it can be skipped.
+struct Plan<'a> {
+    step: f32,
+    stops: u32,
+    root_width: Option<f32>,
+    since: Since<'a>,
+    counted: bool,
+    keep: bool,
+    print: u64,
+    width: u32,
+    generation: u32,
+}
+
 /// Take the cached style table when it still matches the page, or build a fresh one.
-fn styles_for<'a>(cache: Option<StylesCache>, doc: &'a Document) -> Styles<'a> {
-    match cache {
-        Some(cache) if cache.matches(doc) => Styles::with_cache(doc, cache),
-        _ => Styles::new(doc),
+#[inline(never)]
+fn styles_for<'a>(
+    slot: &mut Option<Box<StylesCache>>,
+    reuse: bool,
+    doc: &'a Document,
+) -> Box<Styles<'a>> {
+    let cached = if reuse {
+        slot.take()
+    } else {
+        *slot = None;
+        None
+    };
+    match cached {
+        Some(cache) if cache.matches(doc) => Box::new(Styles::with_cache(doc, *cache)),
+        _ => Box::new(Styles::new(doc)),
     }
+}
+
+/// Keep the style table for the next run unless the pass left stale entries in it.
+#[inline(never)]
+fn store_styles(slot: &mut Option<Box<StylesCache>>, styles: Box<Styles<'_>>, always: bool) {
+    if always || !styles.has_stale() {
+        *slot = Some(Box::new((*styles).into_cache()));
+    } else {
+        *slot = None;
+    }
+}
+
+/// A fresh style table on the heap, so a sweep's frame holds only its pointer.
+#[inline(never)]
+fn boxed_styles<'a>(doc: &'a Document) -> Box<Styles<'a>> {
+    Box::new(Styles::new(doc))
+}
+
+/// A line finder on the heap, taking the word widths of the last run when the caller has them.
+#[inline(never)]
+fn boxed_finder<'t>(
+    text: &'t mut TextContext,
+    widths: Option<&mut WordWidths>,
+) -> Box<LineFinder<'t>> {
+    let widths = widths.map_or_else(WordWidths::default, std::mem::take);
+    Box::new(LineFinder::with_widths(text, widths))
+}
+
+/// A sweep on the heap, so a step's frame holds only its pointer.
+#[inline(never)]
+fn boxed_sweep<'a, 'r>(
+    doc: &'a Document,
+    styles: &'r mut Styles<'a>,
+    finder: &'r mut LineFinder<'a>,
+    islands: &'r mut Islands<'a>,
+    records: &'r mut Records,
+    state: &'r mut State,
+    store: &'r mut WidthStore,
+) -> Box<Sweep<'a, 'r>> {
+    Box::new(Sweep::new(
+        doc, styles, finder, islands, records, state, store,
+    ))
+}
+
+/// Put the word widths of the run back in their slot, so the frame holds no copy of them.
+#[inline(never)]
+fn store_widths(finder: Box<LineFinder<'_>>, slot: &mut WordWidths) {
+    *slot = finder.into_widths();
 }
 
 pub(crate) fn trim_record_widths(layout: Option<&mut super::product::RecordLayout>, limit: usize) {
@@ -194,20 +266,24 @@ impl SweepProbe {
         let mut islands = Islands::new(old);
         let (mut records, mut state) = (Records::default(), State::default());
         let generation = text.fonts.generation();
-        let (mut styles, mut finder) = (Styles::new(doc), LineFinder::new(text));
+        let mut styles = boxed_styles(doc);
+        let mut finder = boxed_finder(text, None);
         let mut width_store = WidthStore::default();
         records.stats.enable();
-        Sweep::new(
-            doc,
-            &mut styles,
-            &mut finder,
-            &mut islands,
-            &mut records,
-            &mut state,
-            &mut width_store,
-        )
-        .run(f32::INFINITY);
-        let styles_cache = (!styles.has_stale()).then(|| styles.into_cache());
+        {
+            let mut sweep = boxed_sweep(
+                doc,
+                &mut *styles,
+                &mut *finder,
+                &mut islands,
+                &mut records,
+                &mut state,
+                &mut width_store,
+            );
+            sweep.run(f32::INFINITY);
+        }
+        let mut styles_cache = None;
+        store_styles(&mut styles_cache, styles, false);
         let mut report = String::with_capacity(4096);
         report.push('{');
         let _ = write!(report, "\"quirks\":{}", doc.is_quirks_mode());
@@ -220,9 +296,11 @@ impl SweepProbe {
         report.push_str(&records.stats.json());
         report.push_str(&finder.stats_json());
         report.push('}');
+        let mut widths = WordWidths::default();
+        store_widths(finder, &mut widths);
         Self {
             records,
-            widths: finder.into_widths(),
+            widths,
             width_store,
             report,
             generation,
@@ -253,20 +331,18 @@ impl SweepProbe {
             boxes: &engine.boxes,
             box_ids: &self.box_ids,
         };
-        let mut styles = styles_for(self.styles_cache.take(), doc);
-        let mut finder = LineFinder::new(text);
+        let mut styles = styles_for(&mut self.styles_cache, true, doc);
+        let mut finder = boxed_finder(text, None);
         let outcome = update::apply(
             &mut self.records,
             doc,
-            &mut styles,
-            &mut finder,
+            &mut *styles,
+            &mut *finder,
             marks,
             live,
             Some(old),
         );
-        if !styles.has_stale() {
-            self.styles_cache = Some(styles.into_cache());
-        }
+        store_styles(&mut self.styles_cache, styles, false);
         outcome
     }
 
@@ -318,11 +394,34 @@ impl SweepProbe {
                 .complete
                 .is_some_and(|(old, limit)| old == width && step >= limit)
         {
-            self.kept.start(Records::default(), self.generation);
+            self.reset_kept();
             self.records.skipped = self.records.blocks.len();
             return;
         }
         self.complete = None;
+        let plan = Plan {
+            step,
+            stops,
+            root_width,
+            since,
+            counted,
+            keep,
+            print,
+            width,
+            generation: font_generation,
+        };
+        self.sweep_steps(engine, doc, text, plan);
+    }
+
+    /// Run the sweep steps, with the large tables on the heap so the frame holds pointers.
+    #[inline(never)]
+    fn sweep_steps(
+        &mut self,
+        engine: &LayoutEngine,
+        doc: &Document,
+        text: &mut TextContext,
+        plan: Plan<'_>,
+    ) {
         let mut width_store = std::mem::take(&mut self.width_store);
         let mut last = std::mem::take(&mut self.records);
         // The kept records only need the blocks, paragraphs and their links, so the buffers
@@ -336,25 +435,27 @@ impl SweepProbe {
         self.records.leaf_spaces.clear();
         self.records.paragraph_overflows.clear();
         self.records.counter_pieces.clear();
-        if !keep {
+        if !plan.keep {
             width_store.clear();
-        } else if let Since::Marked(marks) = since {
+        } else if let Since::Marked(marks) = plan.since {
             if !(marks.roots.is_empty() && !marks.counters) {
                 let lookup = NodeLookup::new(&last);
                 width_store.retain(|node| !marked_below(doc, node, marks, &lookup));
             }
         }
-        width_store.counted = counted;
+        width_store.counted = plan.counted;
         width_store.reset_stats();
-        self.kept.start(
-            if keep { last } else { Records::default() },
-            self.generation,
-        );
+        if plan.keep {
+            self.kept.start(last, self.generation);
+        } else {
+            drop(last);
+            self.reset_kept();
+        }
         (self.stops, self.state_bytes) = (0, 0);
-        let identity = BoxIdentity::of(&engine.boxes, doc, font_generation);
+        let identity = BoxIdentity::of(&engine.boxes, doc, plan.generation);
         // A sweep of the same clean page at another width reads the same box tree.
         let keep_box_ids = self.box_identity == Some(identity)
-            && matches!(since, Since::Unchanged)
+            && matches!(plan.since, Since::Unchanged)
             && doc.replaced_texts().next().is_none()
             && !crate::box_builder::form_control_metadata_changed(
                 &engine.boxes,
@@ -370,61 +471,58 @@ impl SweepProbe {
             box_ids: &self.box_ids,
         };
         let mut islands = Islands::new(old);
-        let cached = if keep && print == self.styles {
-            self.styles_cache.take()
-        } else {
-            self.styles_cache = None;
-            None
-        };
-        let mut styles = styles_for(cached, doc);
+        let reuse = plan.keep && plan.print == self.styles;
+        let mut styles = styles_for(&mut self.styles_cache, reuse, doc);
         let mut state = State::default();
-        let mut finder = LineFinder::with_widths(text, std::mem::take(&mut self.widths));
-        if counted {
+        let mut finder = boxed_finder(text, Some(&mut self.widths));
+        if plan.counted {
             self.records.count_work();
             finder.count_work();
         }
-        let mut bottom = step;
+        let mut bottom = plan.step;
         let mut finished = false;
-        while self.stops < stops {
-            let mut sweep = Sweep::new(
+        while self.stops < plan.stops {
+            let mut sweep = boxed_sweep(
                 doc,
-                &mut styles,
-                &mut finder,
+                &mut *styles,
+                &mut *finder,
                 &mut islands,
                 &mut self.records,
                 &mut state,
                 &mut width_store,
             );
-            sweep.root_width = root_width;
+            sweep.root_width = plan.root_width;
             sweep.kept = Some(&mut self.kept);
-            if let Since::Marked(marks) = since {
+            if let Since::Marked(marks) = plan.since {
                 sweep.marks = Some(marks);
             }
             if sweep.run(bottom) {
                 finished = true;
                 if self.stops == 0 {
-                    self.complete = Some((width, step));
+                    self.complete = Some((plan.width, plan.step));
                 }
                 break;
             }
             self.stops += 1;
             self.state_bytes = self.state_bytes.max(state.bytes());
-            bottom += step;
+            bottom += plan.step;
         }
-        self.styles_cache = if !finished || !styles.has_stale() {
-            Some(styles.into_cache())
-        } else {
-            None
-        };
-        self.work = counted.then(|| {
+        store_styles(&mut self.styles_cache, styles, !finished);
+        self.work = plan.counted.then(|| {
             let own = self.records.tally_json(old);
             format!("{{\"replayed\":{{}}{own}{}}}", finder.stats_json())
         });
-        self.widths = finder.into_widths();
+        store_widths(finder, &mut self.widths);
         self.width_store = width_store;
         self.generation = text.fonts.generation();
-        self.styles = print;
-        self.width = width;
+        self.styles = plan.print;
+        self.width = plan.width;
+    }
+
+    /// Start the kept records empty, dropping the ones of the last run.
+    #[inline(never)]
+    fn reset_kept(&mut self) {
+        self.kept.start(Records::default(), self.generation);
     }
 
     /// Counts and sizes of the last run as JSON, with a hash of all bits that it found.

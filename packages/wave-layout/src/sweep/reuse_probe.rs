@@ -12,14 +12,13 @@ use wave_text::TextContext;
 
 use super::dirty::{self, Marks};
 use super::island::{node_boxes, Islands, OldLayout};
-use super::probe::{NodeLookup, SweepProbe};
+use super::probe::{boxed_finder, boxed_styles, boxed_sweep, NodeLookup, SweepProbe};
 use super::record::{RECORD_DEAD, NO_RECORD};
 use super::styles::Styles;
 use super::product::{escape, push_number};
 use super::update::Outcome;
 use super::verify::{self, Difference};
-use super::walk::{Records, State, Sweep};
-use crate::fc::inline::LineFinder;
+use super::walk::{Records, State};
 use crate::LayoutEngine;
 
 /// The marks of one edit.
@@ -101,6 +100,8 @@ pub fn debug_update(
     ["{\"covered\":", covered, ",\"reason\":\"", reason, "\"}"].concat()
 }
 
+/// Sweep the page fresh. The large tables live on the heap, so the frame holds pointers.
+#[inline(never)]
 fn sweep_records(engine: &LayoutEngine, doc: &Document, text: &mut TextContext) -> Records {
     let box_ids = node_boxes(&engine.boxes);
     let old = OldLayout {
@@ -109,18 +110,21 @@ fn sweep_records(engine: &LayoutEngine, doc: &Document, text: &mut TextContext) 
     };
     let mut islands = Islands::new(old);
     let (mut records, mut state) = (Records::default(), State::default());
-    let (mut styles, mut finder) = (Styles::new(doc), LineFinder::new(text));
+    let mut styles = boxed_styles(doc);
+    let mut finder = boxed_finder(text, None);
     let mut store = super::width_store::WidthStore::default();
-    Sweep::new(
-        doc,
-        &mut styles,
-        &mut finder,
-        &mut islands,
-        &mut records,
-        &mut state,
-        &mut store,
-    )
-    .run(f32::INFINITY);
+    {
+        let mut sweep = boxed_sweep(
+            doc,
+            &mut *styles,
+            &mut *finder,
+            &mut islands,
+            &mut records,
+            &mut state,
+            &mut store,
+        );
+        sweep.run(f32::INFINITY);
+    }
     records
 }
 
