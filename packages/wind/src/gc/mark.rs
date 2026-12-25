@@ -12,10 +12,8 @@ use smallvec::SmallVec;
 
 use crate::heap::{
     Arena, ClosureData, Edges, ElementsKind, FLAG_CLEAN, FLAG_EXOTIC, FLAG_SHARED_ELEMENTS,
-    FLAG_TRACE, GeneratorData, Heap, ObjHeader, ObjectKind, PromiseData, Trace, payload_index,
-};
-use crate::heap::promise::{
-    PROMISE_INLINE_ADOPT, PROMISE_INLINE_FULFILLED, PROMISE_INLINE_THEN_FULFILL, PROMISE_SPILLED,
+    FLAG_TRACE, GeneratorData, Heap, ObjHeader, ObjectKind, PromiseData, Trace, UpvalueCell,
+    payload_index,
 };
 use crate::string::StringArena;
 use crate::value::{ChunkId, ObjectId, ShapeId, StringId, SymbolId, UpvalId, Value};
@@ -216,6 +214,42 @@ impl Work {
     }
 }
 
+#[inline(always)]
+fn mark_root_object(marks: &mut [u64], gray: &mut Vec<u32>, raw: u32) {
+    let Some(word) = marks.get_mut((raw >> 6) as usize) else {
+        return;
+    };
+    let prev = *word;
+    let bit = 1u64 << (raw & 63);
+    if prev & bit != 0 {
+        return;
+    }
+    *word = prev | bit;
+    gray.push(raw);
+}
+
+#[inline(always)]
+fn mark_root_value(
+    marks: &mut [u64],
+    str_clean: &mut [u64],
+    str_compound: &[u64],
+    work: &mut Work,
+    value: Value,
+) {
+    if !value.is_gc_managed() {
+        return;
+    }
+    if let Some(id) = value.as_object() {
+        mark_root_object(marks, &mut work.gray, id.raw());
+    } else if let Some(id) = value.as_string() {
+        if !mark_string_slot(str_clean, str_compound, id) {
+            work.values.push(value);
+        }
+    } else {
+        work.values.push(value);
+    }
+}
+
 #[inline(never)]
 pub(super) fn add_roots(heap: &mut Heap, work: &mut Work, extra_roots: &[Value]) {
     for id in heap.begin_collection(work) {
@@ -226,9 +260,20 @@ pub(super) fn add_roots(heap: &mut Heap, work: &mut Work, extra_roots: &[Value])
             drain(heap, work);
         }
     }
-    for roots in [heap.roots.values(), extra_roots, &heap.keep_during_job] {
-        for &value in roots {
-            work.value(value);
+    {
+        let Heap {
+            marks,
+            strings,
+            roots,
+            keep_during_job,
+            ..
+        } = heap;
+        let (str_clean, str_compound) = strings.mark_parts();
+        let mark_words = marks.words_mut();
+        for slice in [roots.values(), extra_roots, keep_during_job.as_slice()] {
+            for &value in slice {
+                mark_root_value(mark_words, str_clean, str_compound, work, value);
+            }
         }
     }
     hold_open_cells(heap, work);
@@ -322,10 +367,12 @@ fn drain_in(heap: &mut Heap, work: &mut Work) {
                 promises,
                 closures,
                 generators,
+                upvalues,
                 ..
             } = heap;
             let (str_clean, str_compound) = strings.mark_parts();
             let (elem_clean, elem_has_values, elem_slots) = elements.mark_parts();
+            let (upval_clean, upval_slots) = upvalues.mark_parts();
             drain_fast(
                 cells.as_mut_slice(),
                 page_class.as_slice(),
@@ -338,6 +385,8 @@ fn drain_in(heap: &mut Heap, work: &mut Work) {
                 promises,
                 closures,
                 generators,
+                upval_clean,
+                upval_slots,
                 work,
             )
         };
@@ -649,88 +698,6 @@ pub(super) fn push_obj_raw(marks: &mut [u64], gray: &mut Vec<u32>, next: &mut u3
 }
 
 #[allow(clippy::too_many_arguments)]
-#[inline(never)]
-fn scan_promise_fast(
-    marks: &mut [u64],
-    str_clean: &mut [u64],
-    str_compound: &[u64],
-    promises: &mut Arena<PromiseData>,
-    work: &mut Work,
-    next: &mut u32,
-    word0: u64,
-    word3: u64,
-    payload: u64,
-) {
-    mark_proto_words(
-        marks,
-        &mut work.gray,
-        next,
-        &mut work.last[2],
-        (word0 >> 32) as u32,
-    );
-    let tag = (word3 >> 32) as u32;
-    if tag >= PROMISE_INLINE_THEN_FULFILL {
-        push_obj_raw(marks, &mut work.gray, next, payload as u32);
-        push_obj_raw(marks, &mut work.gray, next, (payload >> 32) as u32);
-    } else if tag >= PROMISE_INLINE_ADOPT {
-        push_obj_raw(marks, &mut work.gray, next, payload as u32);
-    } else if tag == PROMISE_INLINE_FULFILLED {
-        push_slot_words(
-            marks,
-            str_clean,
-            str_compound,
-            work,
-            next,
-            Value::from_bits(payload),
-        );
-    } else if tag == PROMISE_SPILLED
-        && let Some(promise) = promises.settle(payload as u32)
-    {
-        promise.trace(work);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline(never)]
-fn scan_closure_fast(
-    cells: &[[u64; 2]],
-    marks: &mut [u64],
-    str_clean: &mut [u64],
-    str_compound: &[u64],
-    closures: &mut Arena<ClosureData>,
-    work: &mut Work,
-    next: &mut u32,
-    index: usize,
-    word0: u64,
-    word3: u64,
-    payload: u64,
-) {
-    let mut cached = work.last[3];
-    scan_plain_fast(
-        cells,
-        marks,
-        str_clean,
-        str_compound,
-        work,
-        next,
-        &mut cached,
-        index,
-        word0,
-        word3,
-    );
-    work.last[3] = cached;
-    if let Some(raw) = core::num::NonZeroU32::new((payload >> 32) as u32) {
-        work.code(ChunkId::new(raw));
-    }
-    let slot = payload as u32;
-    if slot != 0
-        && let Some(closure) = closures.settle(slot)
-    {
-        closure.trace(work);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn scan_marked_object(
     cells: &mut [[u64; 2]],
@@ -744,10 +711,13 @@ fn scan_marked_object(
     promises: &mut Arena<PromiseData>,
     closures: &mut Arena<ClosureData>,
     generators: &mut Arena<GeneratorData>,
+    upval_clean: &mut [u64],
+    upval_slots: &[Option<UpvalueCell>],
     work: &mut Work,
     raw: u32,
     last_proto: &mut u32,
     last_array_proto: &mut u32,
+    last_promise_proto: &mut u32,
     last_shared_owner: &mut u32,
     has_waiting: &mut bool,
     newly_old: &mut i64,
@@ -759,7 +729,12 @@ fn scan_marked_object(
         return None;
     };
     let word3 = second[1];
-    debug_assert_ne!(((word3 >> 16) & 0xFF) as u8, ObjectKind::Free.as_u8());
+    if ((word3 >> 16) & 0xFF) as u8 == ObjectKind::Free.as_u8() {
+        if let Some(word) = marks.get_mut((raw >> 6) as usize) {
+            *word &= !(1u64 << (raw & 63));
+        }
+        return None;
+    }
     if word3 & u64::from(FLAG_CLEAN) == 0 {
         second[1] = word3 | u64::from(FLAG_CLEAN);
         *newly_old += 1;
@@ -829,12 +804,14 @@ fn scan_marked_object(
     if word1 == 0 && (word3 & PLAIN_MASK) == PLAIN_CLOSURE {
         let payload = second[0];
         *visited += 1;
-        scan_closure_fast(
+        mark_full::scan_closure_fast(
             cells,
             marks,
             str_clean,
             str_compound,
             closures,
+            upval_clean,
+            upval_slots,
             work,
             next,
             index,
@@ -847,13 +824,14 @@ fn scan_marked_object(
     if word1 == 0 && (word3 & PLAIN_ARRAY_MASK) == PLAIN_PROMISE {
         let payload = second[0];
         *visited += 1;
-        scan_promise_fast(
+        mark_full::scan_promise_inline(
             marks,
             str_clean,
             str_compound,
             promises,
             work,
             next,
+            last_promise_proto,
             word0,
             word3,
             payload,
@@ -891,12 +869,15 @@ fn drain_fast(
     promises: &mut Arena<PromiseData>,
     closures: &mut Arena<ClosureData>,
     generators: &mut Arena<GeneratorData>,
+    upval_clean: &mut [u64],
+    upval_slots: &[Option<UpvalueCell>],
     work: &mut Work,
 ) -> (i64, usize, Option<Pending>) {
     let mut newly_old = 0i64;
     let mut visited = 0usize;
     let mut last_proto = work.last[0];
     let mut last_array_proto = work.last[1];
+    let mut last_promise_proto = work.last[2];
     let mut last_shared_owner = 0u32;
     let mut has_waiting = work.has_waiting();
     let mut next = 0u32;
@@ -932,10 +913,13 @@ fn drain_fast(
             promises,
             closures,
             generators,
+            upval_clean,
+            upval_slots,
             work,
             raw,
             &mut last_proto,
             &mut last_array_proto,
+            &mut last_promise_proto,
             &mut last_shared_owner,
             &mut has_waiting,
             &mut newly_old,
@@ -949,6 +933,7 @@ fn drain_fast(
     }
     work.last[0] = last_proto;
     work.last[1] = last_array_proto;
+    work.last[2] = last_promise_proto;
     if next != 0 {
         work.gray.push(next);
     }

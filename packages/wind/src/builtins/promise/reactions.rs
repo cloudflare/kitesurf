@@ -7,7 +7,11 @@
 
 use crate::builtins::{Host, R, arg, err, with_roots};
 use crate::error::ErrorKind;
-use crate::heap::{ObjectKind, Reaction, ReactionTarget};
+use crate::heap::promise::{
+    PROMISE_INLINE_FULFILLED, PROMISE_INLINE_PENDING, PROMISE_INLINE_THEN_FULFILL,
+    PROMISE_INLINE_THEN_REJECT,
+};
+use crate::heap::{FLAG_CALLABLE, FLAG_CLEAN, ObjectKind, Reaction, ReactionTarget};
 use crate::value::{ObjectId, Value};
 use crate::vm::{Vm, caught_value, get_property, is_callable, resume_async_fn, resume_async_generator};
 
@@ -21,7 +25,16 @@ fn handler(vm: &Vm, args: &[Value], index: usize) -> Option<ObjectId> {
 
 #[inline(always)]
 fn callable_id(vm: &Vm, value: Value) -> Option<ObjectId> {
-    value.as_object().filter(|_| is_callable(vm, value))
+    let id = value.as_object()?;
+    let word = vm.heap.cells.get(id.raw() as usize + 1)?[1];
+    let kind = ((word >> 16) & 0xFF) as u8;
+    if kind == ObjectKind::Closure.as_u8() || kind == ObjectKind::NativeFn.as_u8() {
+        return Some(id);
+    }
+    if kind == ObjectKind::Proxy.as_u8() {
+        return is_callable(vm, value).then_some(id);
+    }
+    ((word as u16) & FLAG_CALLABLE != 0).then_some(id)
 }
 
 /// `Promise.prototype.then` and `catch` shortcut for a plain promise receiver.
@@ -38,7 +51,17 @@ pub(super) fn then_shortcut(
     let Some(promise) = this.as_object() else {
         return Value::EMPTY;
     };
-    if !protocol::is_plain(vm, promise) {
+    let Some(proto) = vm.intrinsics.promise.proto else {
+        return Value::EMPTY;
+    };
+    let idx = promise.raw() as usize;
+    let Some(&[first_cell, second_cell]) = vm.heap.cells.get(idx..idx + 2) else {
+        return Value::EMPTY;
+    };
+    let is_plain = first_cell[0] == u64::from(proto.raw()) << 32
+        && ((second_cell[1] >> 16) & 0xFF) as u8 == ObjectKind::Promise.as_u8()
+        && protocol::protocol_is_intact(vm);
+    if !is_plain {
         return Value::EMPTY;
     }
     let (on_fulfilled, on_rejected) = if is_catch {
@@ -46,18 +69,46 @@ pub(super) fn then_shortcut(
     } else {
         (callable_id(vm, first), callable_id(vm, second))
     };
-    let derived = state::new_promise(vm);
+    let derived = state::new_promise_inline(vm);
+    let [payload, word] = if cfg!(feature = "gc_zeal") {
+        vm.heap.cells.get(idx + 1).copied().unwrap_or(second_cell)
+    } else {
+        second_cell
+    };
+    let tag = (word >> 32) as u32;
+    if tag == PROMISE_INLINE_PENDING && (on_fulfilled.is_none() || on_rejected.is_none()) {
+        let (new_tag, handler_raw) = match (on_fulfilled, on_rejected) {
+            (None, Some(rej)) => (PROMISE_INLINE_THEN_REJECT, rej.raw()),
+            (ful, None) => (PROMISE_INLINE_THEN_FULFILL, ful.map_or(0, ObjectId::raw)),
+            _ => unreachable!(),
+        };
+        let new_payload = u64::from(handler_raw) | (u64::from(derived.raw()) << 32);
+        if word & u64::from(FLAG_CLEAN) != 0 {
+            vm.heap.record_write(promise);
+        }
+        let new_word = (word & 0xFFFF_FFFF & !u64::from(FLAG_CLEAN)) | (u64::from(new_tag) << 32);
+        if let Some(cell) = vm.heap.cells.get_mut(idx + 1) {
+            *cell = [new_payload, new_word];
+        }
+        return Value::from_object(derived);
+    }
     let reaction = Reaction::Handlers {
         on_fulfilled,
         on_rejected,
         target: ReactionTarget::Promise(derived),
     };
-    if !state::react_to_pending_fast(vm, promise, reaction) {
-        let base = vm.heap.roots.len();
-        vm.root_temp(Value::from_object(derived));
+    let base = vm.heap.roots.len();
+    vm.root_temp(Value::from_object(derived));
+    if tag == PROMISE_INLINE_FULFILLED {
+        enqueue(
+            vm,
+            host,
+            Job::react(reaction, Ok(Value::from_bits(payload))),
+        );
+    } else {
         state::react_to(vm, host, promise, reaction);
-        vm.heap.roots.truncate(base);
     }
+    vm.heap.roots.truncate(base);
     Value::from_object(derived)
 }
 
