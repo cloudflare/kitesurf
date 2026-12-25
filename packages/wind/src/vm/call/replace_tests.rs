@@ -397,3 +397,31 @@ fn in_loop_replace_matches_bound_fuel_budget() {
     }
     assert!(exhausted, "no fuel value exhausted the budget");
 }
+
+#[test]
+fn cached_ascii_replace_short_words_reentrancy_and_large_output() {
+    let source = r#"
+        (() => {
+            const out = [];
+            out.push("aaaa".replace(/a/g, () => "b"));
+            out.push("aaaa".replace(/a/g, () => ""));
+            out.push("the foo bar baz the foo bar".replace(/\b\w+\b/g,
+                w => ({the: "T", foo: "F", bar: "B", baz: "Z"})[w]));
+            out.push("a b c d e".replace(/\w/g,
+                (m, i) => i === 4 ? "\u00e9" : m.toUpperCase()));
+            out.push("a1 b2 c3 d4".replace(/\w+/g,
+                m => m.replace(/\d/g, d => String(Number(d) + 1))));
+            const big = "x ".repeat(10000).replace(/\w+/g,
+                () => "0123456789".repeat(6));
+            out.push([big.length, big.slice(0, 12), big.slice(-12)].join(":"));
+            return out.join("|");
+        })()
+    "#;
+    assert_eq!(
+        eval(source),
+        concat!(
+            "bbbb||T F B Z T F B|A B \u{00e9} D E|a2 b3 c4 d5|",
+            "610000:012345678901:90123456789 "
+        )
+    );
+}

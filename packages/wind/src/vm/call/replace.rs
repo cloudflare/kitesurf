@@ -15,7 +15,8 @@ use crate::vm::{NATIVE_WORK_PER_STEP, RunStep, TIER_UP_BACK_EDGES, Vm, VmRunGuar
 use super::super::start::rewind_known;
 use super::{Direct, LoopGuard, pop_frame_for_unwind};
 
-const REPLACE_STAGE: usize = 512;
+const REPLACE_ASCII_MAX: usize = 512 * 1024;
+const REPLACE_RETAIN_MAX: usize = 64 * 1024;
 
 /// State of an in-loop global replace: remaining ranges, copied prefix, and output builder.
 /// Frames at `frame_depth` with base `reg_base` rewind through `step_replace_fast`.
@@ -24,39 +25,39 @@ pub(crate) struct ActiveReplace {
     pub(super) ranges: Vec<Range<u32>>,
     pub(super) index: usize,
     pub(super) copied: u32,
-    pub(super) stage_len: u16,
-    pub(super) stage_cap: u16,
+    pub(super) in_ascii: Vec<u8>,
+    pub(super) ascii_buf: Vec<u8>,
+    pub(super) ascii_len: usize,
+    pub(super) ascii_limit: usize,
     pub(super) extra_params: u16,
     pub(super) frame_depth: usize,
     pub(super) reg_base: usize,
     pub(super) out: TextBuilder,
-    pub(super) stage: [u8; REPLACE_STAGE],
 }
 
 impl ActiveReplace {
     #[inline(always)]
-    fn refresh_stage_cap(&mut self) {
-        self.stage_cap = (MAX_STRING_UNITS as usize)
+    fn refresh_ascii_limit(&mut self) {
+        self.ascii_limit = (MAX_STRING_UNITS as usize)
             .saturating_sub(self.out.len())
-            .min(REPLACE_STAGE) as u16;
+            .min(self.ascii_buf.len());
     }
 
     /// Flushes staged ASCII bytes into `out`, enforcing the string length limit.
-    /// Keeps `stage` intact and returns `false` if `out` cannot reserve the chunk.
+    /// Keeps `ascii_buf` intact and returns `false` if `out` cannot reserve the chunk.
     #[cold]
     #[inline(never)]
-    fn flush_stage(&mut self) -> bool {
-        let len = usize::from(self.stage_len);
-        if len != 0 {
-            if self.out.len().saturating_add(len) > MAX_STRING_UNITS as usize
-                || !self.out.try_reserve(len)
+    fn flush_ascii(&mut self) -> bool {
+        if self.ascii_len != 0 {
+            if self.out.len().saturating_add(self.ascii_len) > MAX_STRING_UNITS as usize
+                || !self.out.try_reserve(self.ascii_len)
             {
                 return false;
             }
-            self.out.push_ascii(&self.stage[..len]);
-            self.stage_len = 0;
+            self.out.push_ascii(&self.ascii_buf[..self.ascii_len]);
+            self.ascii_len = 0;
         }
-        self.refresh_stage_cap();
+        self.refresh_ascii_limit();
         true
     }
 }
@@ -97,43 +98,97 @@ fn copy_staged_ascii(dst: &mut [u8], src: &[u8]) {
     }
 }
 
+#[inline(always)]
+fn copy_gap_and_val(dst: &mut [u8], pos: usize, gap: &[u8], val: &[u8]) -> usize {
+    let after_gap = pos + gap.len();
+    let end = after_gap + val.len();
+    if gap.len() == 1 {
+        dst[pos] = gap[0];
+    } else if !gap.is_empty() {
+        copy_staged_ascii(&mut dst[pos..after_gap], gap);
+    }
+    if val.len() == 1 {
+        dst[after_gap] = val[0];
+    } else if !val.is_empty() {
+        copy_staged_ascii(&mut dst[after_gap..end], val);
+    }
+    end
+}
+
 #[cold]
 #[inline(never)]
-fn append_ascii_flush(rep: &mut ActiveReplace, gap: &[u8], val_bytes: &[u8]) -> bool {
-    if !rep.flush_stage() {
+fn append_ascii_grow(rep: &mut ActiveReplace, gap: &[u8], val_bytes: &[u8]) -> bool {
+    let more = gap.len().saturating_add(val_bytes.len());
+    let used = rep.out.len().saturating_add(rep.ascii_len);
+    if used.saturating_add(more) > MAX_STRING_UNITS as usize {
         return false;
     }
-    let limit = usize::from(rep.stage_cap).min(REPLACE_STAGE);
-    let gap_len = gap.len();
-    let val_len = val_bytes.len();
-    if gap_len <= limit && val_len <= limit - gap_len {
-        let end = gap_len + val_len;
-        if gap_len == 1 {
-            rep.stage[0] = gap[0];
-        } else if gap_len != 0 {
-            copy_staged_ascii(&mut rep.stage[..gap_len], gap);
+    if rep.out.len() == 0 && rep.ascii_len.saturating_add(more) <= REPLACE_ASCII_MAX {
+        let wanted = rep.ascii_len.saturating_add(more);
+        let new_cap = wanted
+            .max(rep.ascii_buf.len().saturating_mul(2))
+            .clamp(512, REPLACE_ASCII_MAX);
+        let additional = new_cap.saturating_sub(rep.ascii_buf.len());
+        if rep.ascii_buf.try_reserve_exact(additional).is_err() {
+            return false;
         }
-        if val_len == 1 {
-            rep.stage[gap_len] = val_bytes[0];
-        } else if val_len != 0 {
-            copy_staged_ascii(&mut rep.stage[gap_len..end], val_bytes);
-        }
-        rep.stage_len = end as u16;
+        rep.ascii_buf.resize(new_cap, 0);
+        rep.refresh_ascii_limit();
+        let start = rep.ascii_len;
+        rep.ascii_len = copy_gap_and_val(&mut rep.ascii_buf, start, gap, val_bytes);
         return true;
     }
-    let more = gap_len.saturating_add(val_len);
-    if rep.out.len().saturating_add(more) > MAX_STRING_UNITS as usize || !rep.out.try_reserve(more)
-    {
+    if !rep.flush_ascii() {
         return false;
     }
-    if gap_len != 0 {
+    if more <= rep.ascii_limit {
+        rep.ascii_len = copy_gap_and_val(&mut rep.ascii_buf, 0, gap, val_bytes);
+        return true;
+    }
+    if !rep.out.try_reserve(more) {
+        return false;
+    }
+    if !gap.is_empty() {
         rep.out.push_ascii(gap);
     }
-    if val_len != 0 {
+    if !val_bytes.is_empty() {
         rep.out.push_ascii(val_bytes);
     }
-    rep.refresh_stage_cap();
+    rep.refresh_ascii_limit();
     true
+}
+
+#[cold]
+#[inline(never)]
+fn append_ascii_grow_at(rep: &mut ActiveReplace, cur_start: u32, val_bytes: &[u8]) -> bool {
+    let start = rep.copied as usize;
+    let end = cur_start as usize;
+    let in_ascii = core::mem::take(&mut rep.in_ascii);
+    let ok = match in_ascii.get(start..end) {
+        Some(gap) => append_ascii_grow(rep, gap, val_bytes),
+        None => false,
+    };
+    rep.in_ascii = in_ascii;
+    ok
+}
+
+#[cold]
+#[inline(never)]
+fn append_value_to_out(
+    out: &mut TextBuilder,
+    strings: &StringArena,
+    in_text: Text<'_>,
+    copied: u32,
+    cur_start: u32,
+    value: Value,
+) -> bool {
+    if let Some(val_id) = value.as_string() {
+        append_string_slow(out, strings, in_text, copied, cur_start, val_id)
+    } else if value.is_bool() || value.is_undefined() || value.is_null() {
+        append_prim_slow(out, strings, in_text, copied, cur_start, value)
+    } else {
+        false
+    }
 }
 
 #[cold]
@@ -145,26 +200,13 @@ fn append_value_slow(
     cur_start: u32,
     value: Value,
 ) -> bool {
-    if !rep.flush_stage() {
+    if !rep.flush_ascii() {
         return false;
     }
     let in_text = Text::Latin1(in_bytes);
-    let ok = if let Some(val_id) = value.as_string() {
-        append_string_slow(
-            &mut rep.out,
-            strings,
-            in_text,
-            rep.copied,
-            cur_start,
-            val_id,
-        )
-    } else if value.is_bool() || value.is_undefined() || value.is_null() {
-        append_prim_slow(&mut rep.out, strings, in_text, rep.copied, cur_start, value)
-    } else {
-        return false;
-    };
+    let ok = append_value_to_out(&mut rep.out, strings, in_text, rep.copied, cur_start, value);
     if ok {
-        rep.refresh_stage_cap();
+        rep.refresh_ascii_limit();
     }
     ok
 }
@@ -177,28 +219,15 @@ fn append_non_ascii(
     cur_start: u32,
     value: Value,
 ) -> bool {
-    if !rep.flush_stage() {
+    if !rep.flush_ascii() {
         return false;
     }
     let Some(in_text) = strings.text(rep.input) else {
         return false;
     };
-    let ok = if let Some(val_id) = value.as_string() {
-        append_string_slow(
-            &mut rep.out,
-            strings,
-            in_text,
-            rep.copied,
-            cur_start,
-            val_id,
-        )
-    } else if value.is_bool() || value.is_undefined() || value.is_null() {
-        append_prim_slow(&mut rep.out, strings, in_text, rep.copied, cur_start, value)
-    } else {
-        return false;
-    };
+    let ok = append_value_to_out(&mut rep.out, strings, in_text, rep.copied, cur_start, value);
     if ok {
-        rep.refresh_stage_cap();
+        rep.refresh_ascii_limit();
     }
     ok
 }
@@ -245,6 +274,16 @@ fn extract_next_key(in_bytes: &[u8], ns: u32, ne: u32) -> NextSlice {
         let key = 2u64 | (u64::from(b0) << 8) | (u64::from(b1) << 16);
         return NextSlice::Key(key);
     }
+    if (3..=7).contains(&next_len) {
+        let Some(slice) = in_bytes.get(ns as usize..).and_then(|s| s.get(..next_len)) else {
+            return NextSlice::Other;
+        };
+        let mut key = next_len as u64;
+        for (i, &b) in slice.iter().enumerate() {
+            key |= u64::from(b) << ((i + 1) * 8);
+        }
+        return NextSlice::Key(key);
+    }
     NextSlice::Other
 }
 
@@ -274,36 +313,54 @@ fn append_ascii_step(
     cur_start: u32,
     value: Value,
 ) -> bool {
-    let Some(val_id) = value.as_string() else {
-        return append_value_slow(rep, strings, in_bytes, cur_start, value);
-    };
-    let Some(val_bytes) = strings.ascii_bytes(val_id) else {
+    let Some(val_bytes) = value
+        .as_string()
+        .and_then(|val_id| strings.ascii_bytes(val_id))
+    else {
         return append_value_slow(rep, strings, in_bytes, cur_start, value);
     };
     let Some(gap) = in_bytes.get(rep.copied as usize..cur_start as usize) else {
         return false;
     };
-    let pos = usize::from(rep.stage_len);
-    let limit = usize::from(rep.stage_cap).min(REPLACE_STAGE);
-    let room = limit.saturating_sub(pos);
-    let gap_len = gap.len();
-    let val_len = val_bytes.len();
-    if gap_len > room || val_len > room - gap_len {
-        return append_ascii_flush(rep, gap, val_bytes);
+    let pos = rep.ascii_len;
+    let room = rep.ascii_limit.saturating_sub(pos);
+    if gap.len().saturating_add(val_bytes.len()) > room {
+        return append_ascii_grow(rep, gap, val_bytes);
     }
-    let after_gap = pos + gap_len;
-    let end = after_gap + val_len;
-    if gap_len == 1 {
-        rep.stage[pos] = gap[0];
-    } else if gap_len != 0 {
-        copy_staged_ascii(&mut rep.stage[pos..after_gap], gap);
+    rep.ascii_len = copy_gap_and_val(&mut rep.ascii_buf, pos, gap, val_bytes);
+    true
+}
+
+#[inline(always)]
+fn append_ascii_step_cached(
+    rep: &mut ActiveReplace,
+    strings: &StringArena,
+    cur_start: u32,
+    value: Value,
+) -> bool {
+    let Some(val_bytes) = value
+        .as_string()
+        .and_then(|val_id| strings.ascii_bytes(val_id))
+    else {
+        let in_ascii = core::mem::take(&mut rep.in_ascii);
+        let ok = append_value_slow(rep, strings, &in_ascii, cur_start, value);
+        rep.in_ascii = in_ascii;
+        return ok;
+    };
+    let start = rep.copied as usize;
+    let end_in = cur_start as usize;
+    if start > end_in || end_in > rep.in_ascii.len() {
+        return false;
     }
-    if val_len == 1 {
-        rep.stage[after_gap] = val_bytes[0];
-    } else if val_len != 0 {
-        copy_staged_ascii(&mut rep.stage[after_gap..end], val_bytes);
+    let pos = rep.ascii_len;
+    let room = rep.ascii_limit.saturating_sub(pos);
+    if end_in.saturating_sub(start).saturating_add(val_bytes.len()) > room {
+        return append_ascii_grow_at(rep, cur_start, val_bytes);
     }
-    rep.stage_len = end as u16;
+    let in_ascii = &rep.in_ascii;
+    let ascii_buf = &mut rep.ascii_buf;
+    let gap = &in_ascii[start..end_in];
+    rep.ascii_len = copy_gap_and_val(ascii_buf, pos, gap, val_bytes);
     true
 }
 
@@ -362,7 +419,18 @@ fn step_replace_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
     let input = rep.input;
     let next_idx = idx + 1;
     let next_range = rep.ranges.get(next_idx).map(|r| (r.start, r.end));
-    let next_slice = if let Some(in_bytes) = heap.strings.ascii_bytes(input) {
+    let next_slice = if !rep.in_ascii.is_empty() {
+        if !append_ascii_step_cached(rep, &heap.strings, cur_start, value) {
+            return false;
+        }
+        rep.copied = cur_end;
+        rep.index = next_idx;
+        let Some((ns, ne)) = next_range else {
+            return false;
+        };
+        let next = extract_next_key(&rep.in_ascii, ns, ne);
+        next_ascii_slice(&mut heap.strings, input, next, ns, ne)
+    } else if let Some(in_bytes) = heap.strings.ascii_bytes(input) {
         if !append_ascii_step(rep, &heap.strings, in_bytes, cur_start, value) {
             return false;
         }
@@ -479,7 +547,16 @@ impl Drop for ActiveReplaceGuard<'_> {
             slot.input = StringId::EMPTY;
             slot.ranges = Vec::new();
             slot.out = TextBuilder::default();
-            slot.stage_len = 0;
+            slot.in_ascii.clear();
+            if slot.in_ascii.capacity() > REPLACE_RETAIN_MAX {
+                slot.in_ascii = Vec::new();
+            }
+            slot.ascii_buf.clear();
+            if slot.ascii_buf.capacity() > REPLACE_RETAIN_MAX {
+                slot.ascii_buf = Vec::new();
+            }
+            slot.ascii_len = 0;
+            slot.ascii_limit = 0;
         }
     }
 }
@@ -577,7 +654,7 @@ fn append_replace_slow(
     let Some(rep) = active_replace.as_deref_mut() else {
         return Ok(());
     };
-    if !rep.flush_stage() {
+    if !rep.flush_ascii() {
         return Err(JsError::new(ErrorKind::RangeError, "Invalid string length"));
     }
     let cur_start = rep.ranges[rep.index].start;
@@ -603,7 +680,7 @@ fn append_replace_slow(
     }
     rep.copied = cur_end;
     rep.index += 1;
-    rep.refresh_stage_cap();
+    rep.refresh_ascii_limit();
     Ok(())
 }
 
@@ -656,10 +733,6 @@ fn run_replace_driver(
     callers: usize,
 ) -> Result<Value, JsError> {
     let ranges = core::mem::take(ranges);
-    let out = match vm.heap.strings.read(input) {
-        Text::Latin1(bytes) => TextBuilder::with_capacity(bytes.len()),
-        Text::Utf16(_) | Text::Wide(_) => TextBuilder::default(),
-    };
     let active = (
         crate::vm::slot::active_body(),
         crate::vm::slot::active_code(),
@@ -676,30 +749,34 @@ fn run_replace_driver(
         vm.active_replace.take()
     };
     let extra_params = direct.params.saturating_sub(3);
+    let in_len = vm.heap.strings.len(input) as usize;
     if let Some(rep) = vm.active_replace.as_deref_mut() {
         rep.input = input;
         rep.ranges = ranges;
         rep.index = 0;
         rep.copied = 0;
-        rep.stage_len = 0;
-        rep.stage_cap = REPLACE_STAGE as u16;
+        rep.in_ascii.clear();
+        rep.ascii_buf.clear();
+        rep.ascii_len = 0;
+        rep.ascii_limit = 0;
         rep.extra_params = extra_params;
         rep.frame_depth = 0;
         rep.reg_base = 0;
-        rep.out = out;
+        rep.out = TextBuilder::default();
     } else {
         vm.active_replace = Some(Box::new(ActiveReplace {
             input,
             ranges,
             index: 0,
             copied: 0,
-            stage_len: 0,
-            stage_cap: REPLACE_STAGE as u16,
+            in_ascii: Vec::new(),
+            ascii_buf: Vec::new(),
+            ascii_len: 0,
+            ascii_limit: 0,
             extra_params,
             frame_depth: 0,
             reg_base: 0,
-            out,
-            stage: [0u8; REPLACE_STAGE],
+            out: TextBuilder::default(),
         }));
     }
     let guard = ActiveReplaceGuard {
@@ -708,6 +785,43 @@ fn run_replace_driver(
         callers,
         active,
     };
+    {
+        let rep = guard
+            .vm
+            .active_replace
+            .as_deref_mut()
+            .expect("active replace");
+        let strings = &mut guard.vm.heap.strings;
+        if rep.ranges.len() >= 4
+            && let Some(bytes) = strings.fast_ascii_bytes(input)
+            && bytes.len() <= REPLACE_ASCII_MAX
+        {
+            rep.in_ascii.extend_from_slice(bytes.as_bytes());
+        }
+        let is_ascii = !rep.in_ascii.is_empty() || strings.ascii_bytes(input).is_some();
+        if is_ascii {
+            let init_cap = if rep.ranges.len() >= 16 {
+                in_len.saturating_mul(2).clamp(512, 256 * 1024)
+            } else {
+                in_len.clamp(64, 512 * 1024)
+            };
+            let additional = init_cap.saturating_sub(rep.ascii_buf.len());
+            if rep.ascii_buf.try_reserve_exact(additional).is_err() {
+                return Err(JsError::new(ErrorKind::RangeError, "Invalid string length"));
+            }
+            rep.ascii_buf.resize(init_cap, 0u8);
+            rep.out = TextBuilder::default();
+            rep.refresh_ascii_limit();
+        } else {
+            rep.ascii_buf.clear();
+            rep.ascii_len = 0;
+            rep.ascii_limit = 0;
+            rep.out = match strings.read(input) {
+                Text::Latin1(bytes) => TextBuilder::with_capacity(bytes.len()),
+                Text::Utf16(_) | Text::Wide(_) => TextBuilder::default(),
+            };
+        }
+    }
     if guard.vm.fuel != u64::MAX {
         guard.vm.charge_work(NATIVE_WORK_PER_STEP)?;
     }
@@ -775,18 +889,54 @@ fn run_replace_driver(
             push_replace_frame(guard.vm, direct, input, next_start, next_end)?;
         }
     }
-    let (mut out, copied) = {
+    let (mut out, mut ascii_buf, ascii_len, in_ascii, copied) = {
         let rep = guard
             .vm
             .active_replace
             .as_deref_mut()
             .expect("active replace installed");
-        if !rep.flush_stage() {
-            return Err(JsError::new(ErrorKind::RangeError, "Invalid string length"));
-        }
-        (core::mem::take(&mut rep.out), rep.copied)
+        (
+            core::mem::take(&mut rep.out),
+            core::mem::take(&mut rep.ascii_buf),
+            rep.ascii_len,
+            core::mem::take(&mut rep.in_ascii),
+            rep.copied,
+        )
     };
     drop(guard);
+    if out.len() == 0 && !in_ascii.is_empty() {
+        let tail = in_ascii.get(copied as usize..).unwrap_or(&[]);
+        let tail_len = tail.len();
+        let total = ascii_len.saturating_add(tail_len);
+        if total > MAX_STRING_UNITS as usize {
+            return Err(JsError::new(ErrorKind::RangeError, "Invalid string length"));
+        }
+        if total <= crate::string::SHORT_ASCII {
+            let mut bytes = [0u8; crate::string::SHORT_ASCII];
+            bytes[..ascii_len].copy_from_slice(&ascii_buf[..ascii_len]);
+            bytes[ascii_len..total].copy_from_slice(tail);
+            return Ok(Value::from_string(
+                vm.heap.strings.intern_ascii(&bytes[..total]),
+            ));
+        }
+        if ascii_buf.len() < total {
+            if ascii_buf.try_reserve(total - ascii_buf.len()).is_err() {
+                return Err(JsError::new(ErrorKind::RangeError, "Invalid string length"));
+            }
+            ascii_buf.resize(total, 0);
+        }
+        ascii_buf.truncate(total);
+        ascii_buf[ascii_len..total].copy_from_slice(tail);
+        return Ok(Value::from_string(vm.heap.strings.adopt_ascii(ascii_buf)));
+    }
+    if ascii_len != 0 {
+        if out.len().saturating_add(ascii_len) > MAX_STRING_UNITS as usize
+            || !out.try_reserve(ascii_len)
+        {
+            return Err(JsError::new(ErrorKind::RangeError, "Invalid string length"));
+        }
+        out.push_ascii(&ascii_buf[..ascii_len]);
+    }
     let input_len = vm.heap.strings.len(input);
     let tail = vm.heap.strings.read(input).range(&(copied..input_len));
     let tail_len = tail.len();

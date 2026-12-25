@@ -19,6 +19,7 @@ use super::super::regexp_cache::{
     scan_pattern,
 };
 pub(super) use super::super::regexp_cache::read_group_name;
+use super::ascii_scan::FastAsciiClass;
 use super::backtrack::OwnRegex;
 use crate::heap::{CompiledHandle, Heap, RegExpData};
 use crate::parser::RegExpFlags;
@@ -57,6 +58,7 @@ pub struct CompiledPattern {
     own: Option<OwnRegex>,
     has_named_groups: bool,
     simple: bool,
+    fast_ascii: Option<FastAsciiClass>,
 }
 
 pub(super) enum SimpleExec {
@@ -125,6 +127,22 @@ impl CompiledPattern {
         input: StringId,
         start: u32,
     ) -> R<Option<Range<u32>>> {
+        if let Some(fast) = self.fast_ascii
+            && let Some((scanned, range)) = vm.heap.strings.fast_ascii_bytes(input).map(|bytes| {
+                let slice = bytes.as_bytes();
+                let from = start as usize;
+                (
+                    slice.len().saturating_sub(from),
+                    fast.find_first(slice, from),
+                )
+            })
+        {
+            vm.charge_work(scanned.max(1) as u64)?;
+            if let Some(ref r) = range {
+                super::legacy::record_scratch(vm, input, &(r.start as usize..r.end as usize), &[]);
+            }
+            return Ok(range);
+        }
         if self.own.is_some() {
             let matched = self.exec_heap_fuel(vm, input, start)?;
             let Some(matched) = matched else {
@@ -207,6 +225,24 @@ impl CompiledPattern {
         input: StringId,
         ranges_only: bool,
     ) -> R<GlobalMatches> {
+        if let Some(fast) = self.fast_ascii
+            && let Some((len, ranges)) = vm.heap.strings.fast_ascii_bytes(input).map(|bytes| {
+                let slice = bytes.as_bytes();
+                (slice.len(), fast.find_all(slice))
+            })
+        {
+            vm.charge_work(len.max(1) as u64)?;
+            if let Some(last) = ranges.last() {
+                super::legacy::record_scratch(
+                    vm,
+                    input,
+                    &(last.start as usize..last.end as usize),
+                    &[],
+                );
+                return Ok(GlobalMatches::Ranges(ranges));
+            }
+            return Ok(GlobalMatches::Empty);
+        }
         if self.own.is_some() || (!ranges_only && !self.simple) {
             let found = self.exec_all_fuel(vm, input)?;
             if let Some(last) = found.last() {
@@ -877,6 +913,7 @@ fn compile_variants(units: &[u16], flags: RegExpFlags) -> R<CompiledPattern> {
             own: None,
             has_named_groups: false,
             simple,
+            fast_ascii: FastAsciiClass::from_pattern(units, flags),
         });
     }
     let scan = scan_pattern(units, flags.0 & RegExpFlags::UNICODE_SETS != 0);
@@ -896,6 +933,7 @@ fn compile_variants(units: &[u16], flags: RegExpFlags) -> R<CompiledPattern> {
         own,
         has_named_groups,
         simple,
+        fast_ascii: None,
     })
 }
 
