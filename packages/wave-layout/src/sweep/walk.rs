@@ -421,6 +421,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
                 .is_some()
     }
 
+    #[inline]
     pub(super) fn is_bfc(&self, node: NodeId, flags: u8) -> bool {
         if flags & STYLE_BFC != 0 {
             return true;
@@ -441,11 +442,10 @@ impl<'a, 'r> Sweep<'a, 'r> {
 
     fn open(&mut self, node: NodeId, style_id: u32, is_root: bool, split_host: Option<u32>) {
         let entry = self.styles.get(style_id);
-        let viewport = self.doc.viewport();
         let parent = self.state.frames.last();
         let parent_style = parent.map(|parent| parent.style);
         let (basis, height_basis) = parent.map_or_else(
-            || (self.viewport_width(), Some(viewport.height)),
+            || (self.viewport_width(), Some(self.doc.viewport().height)),
             |parent| (parent.used.width, parent.used.pct_height),
         );
         // The containing block decides the inline start edge; the root box is its own container.
@@ -494,8 +494,10 @@ impl<'a, 'r> Sweep<'a, 'r> {
         });
         let index = self.build_frame(node, style_id, used, parent_record, is_bfc);
         let record = self.state.frames[index].record;
-        let len = self.records.blocks.len();
-        self.split_wraps.retain(|&(r, _)| r < len && r != record);
+        if !self.split_wraps.is_empty() {
+            let len = self.records.blocks.len();
+            self.split_wraps.retain(|&(r, _)| r < len && r != record);
+        }
         if let Some(w) = wrap {
             if let Some(root) = self.records.blocks.get_mut(record) {
                 root.parent = w;
@@ -813,7 +815,11 @@ impl<'a, 'r> Sweep<'a, 'r> {
 
     /// Give an open block its place, now that nothing can change its top margin any more. `line`
     /// is the style of the block with the line that closed the top.
+    #[inline]
     pub(super) fn settle(&mut self, index: usize, line: Option<u32>) {
+        if self.state.frames[index].has(FRAME_PLACED) {
+            return;
+        }
         self.settle_with(index, line, None);
     }
 
@@ -1145,8 +1151,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
                 pending.append_start(doc, top.node, top.margin);
                 pending
             };
-            let mut placed = parent.cursor + pending.sum();
-            if parent.has(FRAME_TOP_OPEN) {
+            let placed = if parent.has(FRAME_TOP_OPEN) {
                 let closed = parent.open.with(pending);
                 let shift = closed.sum() - parent.open.sum();
                 parent.collapsed_top = parent.collapsed_top.with(pending);
@@ -1154,8 +1159,10 @@ impl<'a, 'r> Sweep<'a, 'r> {
                 parent.bfc_top += shift;
                 parent.flags &= !FRAME_TOP_OPEN;
                 parent.open = Strut::default();
-                placed = 0.0;
-            }
+                0.0
+            } else {
+                parent.cursor + pending.sum()
+            };
             self.settle(index, top.line);
             if self.state.frames[index].flags & FRAME_MARKER == 0 {
                 return placed;
@@ -1205,11 +1212,10 @@ impl<'a, 'r> Sweep<'a, 'r> {
             && space
                 .as_deref()
                 .is_some_and(|space| space.clears_open_of_before(top.clear, float_limit));
-        let before = parent.cursor + edge.combined.sum();
         let pre = if clears_open {
             parent.open.with(parent.pending).sum() - parent.open.sum()
         } else {
-            before
+            parent.cursor + edge.combined.sum()
         };
         if has_floats && edge.is_open && (top.is_bfc || top.clears) {
             open_moves(parent, &mut space, &top, &edge, clears_open);

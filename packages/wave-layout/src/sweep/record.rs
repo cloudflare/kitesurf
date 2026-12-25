@@ -236,11 +236,15 @@ impl<T> Chunks<T> {
         Self::locate(index as usize).0
     }
 
+    #[cold]
+    #[inline(never)]
     fn push_chunk(&mut self) {
         let capacity = Self::chunk_capacity(self.chunks.len());
         self.chunks.push(Vec::with_capacity(capacity));
     }
 
+    /// Inline so a record is built in the chunk, not in a temporary that is copied over.
+    #[inline]
     pub(super) fn push(&mut self, value: T) -> u32 {
         let index = self.len;
         if index == 0 || (index >= Self::FIRST && (index - Self::FIRST) & Self::MASK == 0) {
@@ -253,11 +257,13 @@ impl<T> Chunks<T> {
         index as u32
     }
 
+    #[inline]
     pub(super) fn get(&self, index: u32) -> Option<&T> {
         let (chunk, offset) = Self::locate(index as usize);
         self.chunks.get(chunk)?.get(offset)
     }
 
+    #[inline]
     pub(super) fn get_mut(&mut self, index: u32) -> Option<&mut T> {
         let (chunk, offset) = Self::locate(index as usize);
         self.chunks.get_mut(chunk)?.get_mut(offset)
@@ -305,6 +311,7 @@ impl<T> Chunks<T> {
         self.len = len;
     }
 
+    #[inline]
     pub(super) fn len(&self) -> u32 {
         self.len as u32
     }
