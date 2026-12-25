@@ -681,9 +681,12 @@ fn visit_plain(vm: &Vm, id: ObjectId, mut visit: impl FnMut(NamedProperty)) -> b
 /// Whether a shape or dictionary holds all names of this object. That includes arrays, except
 /// for their `length`, and says nothing about elements.
 pub(crate) fn stores_names(vm: &Vm, id: ObjectId, header: ObjHeader) -> bool {
-    matches!(header.kind, ObjectKind::Ordinary | ObjectKind::Array)
-        && header.shape != ShapeId::PROXY
-        && vm.global_object != Some(id)
+    let plain_kind = matches!(
+        header.kind,
+        ObjectKind::Ordinary | ObjectKind::Array | ObjectKind::NativeFn
+    ) || (header.kind == ObjectKind::Closure
+        && header.flags & crate::builtins::object::CLOSURE_META_FLAG != 0);
+    plain_kind && header.shape != ShapeId::PROXY && vm.global_object != Some(id)
 }
 
 /// Visits the string names of an object that stores them, from last to first, until `visit`

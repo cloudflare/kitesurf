@@ -389,7 +389,11 @@ pub(crate) fn for_in_start_fast(vm: &mut Vm, pin: Pin, dst: u8, src: u8) -> bool
     let elements = ElementsId::from_raw(word1 as u32);
     let shape = ShapeId(word0 as u32);
     let proto = ObjectId::from_raw((word0 >> 32) as u32);
-    if kind != ObjectKind::Ordinary || elements.is_some() || vm.global_object == Some(id) {
+    let plain_kind = matches!(kind, ObjectKind::Ordinary | ObjectKind::NativeFn)
+        || (kind == ObjectKind::Closure
+            && ((word3 as u16) & crate::builtins::object::CLOSURE_META_FLAG != 0
+                || shape == ShapeId::EMPTY));
+    if !plain_kind || elements.is_some() || vm.global_object == Some(id) {
         return false;
     }
     if shape == ShapeId::EMPTY {
@@ -417,6 +421,12 @@ pub(crate) fn for_in_start_fast(vm: &mut Vm, pin: Pin, dst: u8, src: u8) -> bool
     let Some(elems_id) = vm.heap.elements_of(list) else {
         return false;
     };
+    if vm.heap.elements.len(elems_id) <= FIRST_ITEM {
+        pin.set_reg(d, Value::NULL);
+        pin.set_reg(d + 1, Value::UNDEFINED);
+        pin.set_reg(d + 2, Value::UNDEFINED);
+        return true;
+    }
     pin.set_reg(d, source);
     pin.set_reg(d + 1, Value::from_i32(FIRST_ITEM as i32));
     pin.set_reg(d + 2, Value::from_object(list));

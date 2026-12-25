@@ -430,6 +430,11 @@ pub(super) fn run_shortcut(
             )
             .to_bits();
         }
+        if shortcut == Shortcut::REFLECT_CONSTRUCT {
+            return super::super_call::reflect_construct_packed(
+                vm, window, site_bits, first, second,
+            );
+        }
         return date_string::extended_shortcut(
             vm, host, shortcut, arg_window, argc, this, first, second,
         );

@@ -238,6 +238,7 @@ struct Tables {
     deletes: [DeleteEntry; LISTS],
     plain_desc_proto: Option<(ObjectId, u32)>,
     empty_enum_proto: Option<(ObjectId, u32)>,
+    empty_fn_proto: Option<(ObjectId, u32)>,
     clean_to_string_protos: Option<u32>,
     hint: ForInHint,
 }
@@ -254,6 +255,7 @@ impl Tables {
             deletes: [DeleteEntry::EMPTY; LISTS],
             plain_desc_proto: None,
             empty_enum_proto: None,
+            empty_fn_proto: None,
             clean_to_string_protos: None,
             hint: ForInHint::EMPTY,
         }
@@ -502,10 +504,21 @@ pub(crate) fn json_plain_protos(vm: &mut Vm) -> (bool, bool) {
 }
 
 pub(crate) fn is_known_empty_for_in_proto(vm: &Vm, proto: ObjectId) -> bool {
-    vm.heap.elements_of(proto).is_none()
-        && vm.name_lists.tables().is_some_and(|t| {
-            t.empty_enum_proto == Some((proto, vm.heap.shapes.global_proto_epoch() as u32))
-        })
+    if vm.heap.elements_of(proto).is_some() {
+        return false;
+    }
+    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    let Some(t) = vm.name_lists.tables() else {
+        return false;
+    };
+    if t.empty_enum_proto == Some((proto, epoch)) {
+        return true;
+    }
+    t.empty_fn_proto == Some((proto, epoch))
+        && vm
+            .intrinsics
+            .object_proto
+            .is_none_or(|op| vm.heap.elements_of(op).is_none())
 }
 
 pub(crate) fn proto_is_empty_for_in(vm: &mut Vm, proto: Option<ObjectId>) -> bool {
@@ -515,16 +528,25 @@ pub(crate) fn proto_is_empty_for_in(vm: &mut Vm, proto: Option<ObjectId>) -> boo
     if is_known_empty_for_in_proto(vm, proto_id) {
         return true;
     }
-    if Some(proto_id) != vm.intrinsics.object_proto {
+    let is_obj = Some(proto_id) == vm.intrinsics.object_proto;
+    let is_fn = !is_obj && Some(proto_id) == vm.intrinsics.function_proto;
+    if !is_obj && !is_fn {
         return false;
     }
     let header = vm.heap.header(proto_id);
-    if header.kind != ObjectKind::Ordinary
+    let ok_kind = if is_obj {
+        header.kind == ObjectKind::Ordinary && header.proto.is_none()
+    } else {
+        header.kind == ObjectKind::NativeFn && header.proto == vm.intrinsics.object_proto
+    };
+    if !ok_kind
         || header.shape == ShapeId::PROXY
-        || header.proto.is_some()
         || header.elements.is_some()
         || vm.global_object == Some(proto_id)
     {
+        return false;
+    }
+    if is_fn && !proto_is_empty_for_in(vm, header.proto) {
         return false;
     }
     let clean = crate::vm::plain_object::visit_names(vm, proto_id, |property| {
@@ -535,7 +557,12 @@ pub(crate) fn proto_is_empty_for_in(vm: &mut Vm, proto: Option<ObjectId>) -> boo
     }
     watch(vm, proto_id, None);
     let epoch = vm.heap.shapes.global_proto_epoch() as u32;
-    vm.name_lists.tables_mut().empty_enum_proto = Some((proto_id, epoch));
+    let tables = vm.name_lists.tables_mut();
+    if is_obj {
+        tables.empty_enum_proto = Some((proto_id, epoch));
+    } else {
+        tables.empty_fn_proto = Some((proto_id, epoch));
+    }
     true
 }
 

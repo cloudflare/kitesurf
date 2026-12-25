@@ -592,3 +592,117 @@ fn close_last_open_handles_wide_start_and_preserves_enclosing_wide_captures() {
     assert!(vm.open_upvals.is_empty());
     assert_eq!(vm.open_upvals_top, 0);
 }
+
+#[test]
+fn assign_unmaterialized_prototype_fast_path_and_bailouts() {
+    let source = r#"(() => {
+        function descStr(o, k) {
+            const d = Object.getOwnPropertyDescriptor(o, k);
+            const v = d.value === o
+                ? "self"
+                : typeof d.value === "object" && d.value !== null
+                    ? "obj"
+                    : String(d.value);
+            return [v, d.writable, d.enumerable, d.configurable].join(":");
+        }
+        const custom = { tag: 99 };
+        function D() {}
+        D.prototype = custom;
+        function multiCharName(a, b) {}
+        multiCharName.prototype = custom;
+        const inferred = function (a) {};
+        inferred.prototype = custom;
+        const anon = (0, function () {});
+        anon.prototype = custom;
+        function Prim() {}
+        Prim.prototype = 5;
+        function* Gen(a) {}
+        Gen.prototype = custom;
+        function ReadLenFirst(a, b, c) {}
+        const lenBefore = ReadLenFirst.length;
+        ReadLenFirst.prototype = custom;
+        function PreProp() {}
+        PreProp.x = 1;
+        PreProp.prototype = custom;
+        function Frozen() {}
+        Object.freeze(Frozen);
+        let freezeErr = "none";
+        try {
+            (function () { "use strict"; Frozen.prototype = custom; })();
+        } catch (e) {
+            freezeErr = e.name;
+        }
+        function NonExt() {}
+        Object.preventExtensions(NonExt);
+        NonExt.prototype = custom;
+        class K {}
+        let classErr = "none";
+        try {
+            (function () { "use strict"; K.prototype = custom; })();
+        } catch (e) {
+            classErr = e.name;
+        }
+
+        const setterLog = [];
+        Object.defineProperty(Function.prototype, "prototype", {
+            set(v) { setterLog.push(v); },
+            configurable: true,
+        });
+        let regularSetOk, arrowSetVal;
+        try {
+            function Reg() {}
+            Reg.prototype = custom;
+            regularSetOk = Reg.prototype === custom;
+            const arr = () => {};
+            arr.prototype = 77;
+            arrowSetVal = arr.prototype;
+        } finally {
+            delete Function.prototype.prototype;
+        }
+
+        const protoFn = function () {};
+        const child = Object.create(protoFn);
+        protoFn.prototype = custom;
+
+        return [
+            Object.getOwnPropertyNames(D).join(","),
+            descStr(D, "length"),
+            descStr(D, "name"),
+            descStr(D, "prototype"),
+            D.prototype === custom,
+            new D().tag,
+            multiCharName.length,
+            multiCharName.name,
+            multiCharName.prototype === custom,
+            inferred.length,
+            inferred.name,
+            inferred.prototype === custom,
+            anon.name,
+            anon.prototype === custom,
+            Object.getPrototypeOf(new Prim()) === Object.prototype,
+            Gen.length,
+            Gen.name,
+            Gen.prototype === custom,
+            descStr(Gen, "prototype"),
+            lenBefore,
+            ReadLenFirst.length,
+            ReadLenFirst.prototype === custom,
+            PreProp.x,
+            PreProp.prototype === custom,
+            freezeErr,
+            NonExt.prototype === custom,
+            classErr,
+            regularSetOk,
+            String(arrowSetVal),
+            setterLog.join(","),
+            child.prototype === custom,
+        ].join("|");
+    })()"#;
+    let actual = crate::eval_fresh(source).expect("unmaterialized prototype assign");
+    assert_eq!(
+        actual,
+        "length,name,prototype|0:false:false:true|D:false:false:true|obj:true:false:false|\
+         true|99|2|multiCharName|true|1|inferred|true||true|true|1|Gen|true|\
+         obj:true:false:false|3|3|true|1|true|TypeError|true|TypeError|true|undefined|77|true"
+    );
+}

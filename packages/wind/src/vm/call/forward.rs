@@ -79,6 +79,7 @@ pub(super) fn try_unwrap_shortcut(
     if sc.0 < 2
         || sc == super::native::Shortcut::NEXT
         || sc == super::native::Shortcut::REFLECT_GET
+        || sc == super::native::Shortcut::REFLECT_CONSTRUCT
         || super::rounds::Method::of(sc.0).is_some()
     {
         return None;
