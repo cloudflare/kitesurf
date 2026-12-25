@@ -46,7 +46,7 @@ genrule(
         _BINDGEN + "$(RULEDIR)/pkg",
         _WASM_OPT + " $(RULEDIR)/pkg/wind_bench_bg.wasm -o $(RULEDIR)/pkg/opt.wasm",
         "mv $(RULEDIR)/pkg/opt.wasm $(RULEDIR)/pkg/wind_bench_bg.wasm",
-        "$(execpath //scripts:wasm_branch_hints) --strict $(RULEDIR)/pkg/wind_bench_bg.wasm",
+        "BAZEL_BINDIR=. $(execpath //scripts:wasm_branch_hints) --strict $(RULEDIR)/pkg/wind_bench_bg.wasm",
     ]),
     exec_properties = RUST,
     tags = ["manual"],
@@ -56,6 +56,7 @@ genrule(
         "//bazel:wasm_opt_runtime",
         "//scripts:wasm_branch_hints",
     ],
+    visibility = ["//tests/test262:__pkg__"],
 )
 
 # Reports every allocation to memory.mjs. It is slow, so it never provides timings.

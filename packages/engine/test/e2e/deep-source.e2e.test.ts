@@ -5,132 +5,15 @@
 // Deep source must either compile or throw a SyntaxError/RangeError without killing the page.
 import type { Browser } from "@cloudflare/puppeteer";
 
+import { NESTED_CALLS, SHAPES } from "./deep-source-shapes";
 import { expect, test } from "./harness";
 import { setContent } from "./set-content";
 
 const DEEP_DEPTHS = [5_000, 20_000] as const;
-const NESTED_CALLS = 50;
 const FOR_EACH_RECURSION = 450;
 const DIRECT_EVAL_RECURSION = 250;
 const UNSET = "<unset>";
 const INLINE_ERRORS = [UNSET, "undefined", "SyntaxError", "RangeError"];
-
-interface Shape {
-  name: string;
-  workingDepth: number;
-  expected: string;
-  source: (depth: number) => string;
-  inline: (depth: number) => string;
-}
-
-const SHAPES: Shape[] = [
-  {
-    name: "parens",
-    workingDepth: 509,
-    expected: "1",
-    source: (d) => `${"(".repeat(d)}1${")".repeat(d)}`,
-    inline: (d) => `window.__result = String((${"(".repeat(d)}1${")".repeat(d)}));`,
-  },
-  {
-    name: "arrays",
-    workingDepth: 252,
-    expected: "1",
-    source: (d) => `${"[".repeat(d)}1${"]".repeat(d)}.length`,
-    inline: (d) => `window.__result = String((${"[".repeat(d)}1${"]".repeat(d)}.length));`,
-  },
-  {
-    name: "objects",
-    workingDepth: 251,
-    expected: "true",
-    source: (d) => `${"({a:".repeat(d)}1${"})".repeat(d)}.a.a !== undefined`,
-    inline: (d) =>
-      `window.__result = String((${"({a:".repeat(d)}1${"})".repeat(d)}.a.a !== undefined));`,
-  },
-  {
-    name: "blocks",
-    workingDepth: 659,
-    expected: "1",
-    source: (d) => `${"{".repeat(d)}1${"}".repeat(d)}`,
-    inline: (d) => `${"{".repeat(d)}window.__result = "1";${"}".repeat(d)}`,
-  },
-  {
-    name: "functions",
-    workingDepth: 158,
-    expected: "1",
-    source: (d) => `${"(function(){return ".repeat(d)}1${"})()".repeat(d)}`,
-    inline: (d) =>
-      `window.__result = String((${"(function(){return ".repeat(d)}1${"})()".repeat(d)}));`,
-  },
-  {
-    name: "arrows",
-    workingDepth: 221,
-    expected: "1",
-    source: (d) => `${"(()=>".repeat(d)}1${")()".repeat(d)}`,
-    inline: (d) => `window.__result = String((${"(()=>".repeat(d)}1${")()".repeat(d)}));`,
-  },
-  {
-    name: "classes",
-    workingDepth: 250,
-    expected: "function",
-    source: (d) => `typeof (${"(class extends ".repeat(d)}Object${" {})".repeat(d)})`,
-    inline: (d) =>
-      `window.__result = String((typeof (` +
-      `${"(class extends ".repeat(d)}Object${" {})".repeat(d)})));`,
-  },
-  {
-    name: "unary",
-    workingDepth: 1_024,
-    expected: "true",
-    source: (d) => `${"!".repeat(d)}1`,
-    inline: (d) => `window.__result = String((${"!".repeat(d)}1));`,
-  },
-  {
-    name: "new",
-    workingDepth: 253,
-    expected: "function",
-    source: (d) => `typeof (${"new ".repeat(d)}C())`,
-    inline: (d) => `window.__result = String((typeof (${"new ".repeat(d)}C())));`,
-  },
-  {
-    name: "templates",
-    workingDepth: 107,
-    expected: "1",
-    source: (d) => `${"`${".repeat(d)}1${"}`".repeat(d)}`,
-    inline: (d) => `window.__result = String((${"`${".repeat(d)}1${"}`".repeat(d)}));`,
-  },
-  {
-    name: "ifs",
-    workingDepth: 406,
-    expected: "1",
-    source: (d) => `${"if (1) {".repeat(d)}1;${"}".repeat(d)}`,
-    inline: (d) => `${"if (1) {".repeat(d)}window.__result = "1";${"}".repeat(d)}`,
-  },
-  {
-    name: "loops",
-    workingDepth: 356,
-    expected: "1",
-    source: (d) => `${"for (;;) {".repeat(d)}1;${"break;}".repeat(d)}`,
-    inline: (d) => `${"for (;;) {".repeat(d)}window.__result = "1";${"break;}".repeat(d)}`,
-  },
-  {
-    name: "destr",
-    workingDepth: 9,
-    expected: "7",
-    source: (d) =>
-      `function g(${"[".repeat(d)}x${"]".repeat(d)}) { return x; } ` +
-      `g(${"[".repeat(d)}7${"]".repeat(d)})`,
-    inline: (d) =>
-      `function g(${"[".repeat(d)}x${"]".repeat(d)}) { return x; } ` +
-      `window.__result = String(g(${"[".repeat(d)}7${"]".repeat(d)}));`,
-  },
-  {
-    name: "calls",
-    workingDepth: 126,
-    expected: "1",
-    source: (d) => `${"f(".repeat(d)}1${")".repeat(d)}`,
-    inline: (d) => `window.__result = String((${"f(".repeat(d)}1${")".repeat(d)}));`,
-  },
-];
 
 const SETUP_SCRIPT = `
   function C() { return C; }
