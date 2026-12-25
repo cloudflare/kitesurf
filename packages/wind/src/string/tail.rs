@@ -101,6 +101,108 @@ impl StringArena {
     }
 
     fn append_unique_short(&mut self, left: StringId, right: StringId) -> bool {
+        let Some(right_raw) = Self::raw(right) else {
+            return self.append_unique_short_slow(left, right);
+        };
+        let flat = matches!(
+            self.dynamic.get_raw(right_raw),
+            Some(
+                JsStringData::AsciiShort { .. }
+                    | JsStringData::AsciiLong { .. }
+                    | JsStringData::Latin1 { .. }
+            )
+        );
+        if !flat {
+            return self.append_unique_short_slow(left, right);
+        }
+        let slot = self.tail_unique.1;
+        let (parent, after, before, right_ascii) = {
+            let Self {
+                dynamic, buffers, ..
+            } = self;
+            let Some(right_data) = dynamic.get_raw(right_raw) else {
+                return false;
+            };
+            let right_ascii = right_data.is_ascii();
+            let src = match right_data {
+                JsStringData::AsciiShort { hi, bytes, .. } => {
+                    bytes.get(..usize::from(*hi >> 4)).unwrap_or(bytes)
+                }
+                JsStringData::AsciiLong { text, .. } => text.as_bytes(),
+                JsStringData::Latin1 { bytes, .. } => &**bytes,
+                _ => return false,
+            };
+            let n = src.len();
+            if n == 0 || n > TAIL_APPEND_MAX as usize {
+                return false;
+            }
+            let Some(raw) = Self::raw(left) else {
+                return false;
+            };
+            let Some(buf) = buffers.get_mut(slot as usize).and_then(Option::as_mut) else {
+                return false;
+            };
+            let len = buf.len() as u32;
+            let Some(new_len) = len
+                .checked_add(n as u32)
+                .filter(|&total| total <= super::super::MAX_STRING_UNITS)
+            else {
+                return false;
+            };
+            let before = buf.capacity();
+            if buf.len() + n > before && buf.try_reserve(n).is_err() {
+                return false;
+            }
+            if n == 1 {
+                buf.push(src[0]);
+            } else if n == 2 {
+                buf.push(src[0]);
+                buf.push(src[1]);
+            } else {
+                buf.extend_from_slice(src);
+            }
+            let after = buf.capacity();
+            let Some(mut data) = dynamic.get_raw_mut_storing(raw, Value::UNDEFINED) else {
+                buf.truncate(len as usize);
+                return false;
+            };
+            let JsStringData::Slice {
+                parent,
+                start: 0,
+                len: cur,
+                ..
+            } = &mut *data
+            else {
+                buf.truncate(len as usize);
+                return false;
+            };
+            if *cur != len {
+                buf.truncate(len as usize);
+                return false;
+            }
+            *cur = new_len;
+            let parent = *parent;
+            if !right_ascii {
+                data.set_ascii(false);
+            }
+            drop(data);
+            (parent, after, before, right_ascii)
+        };
+        if after != before {
+            self.update_buffer_cap(parent, slot, after as u32);
+        }
+        if !right_ascii
+            && let Some(praw) = Self::raw(parent)
+            && let Some(mut pdata) = self.dynamic.get_raw_mut_storing(praw, Value::UNDEFINED)
+        {
+            pdata.set_ascii(false);
+        }
+        true
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn append_unique_short_slow(&mut self, left: StringId, right: StringId) -> bool {
         let Some(Text::Latin1(src)) = self.text(right) else {
             return false;
         };

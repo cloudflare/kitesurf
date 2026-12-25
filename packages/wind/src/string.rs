@@ -188,6 +188,31 @@ impl StringArena {
         self.dynamic.get_raw_mut(raw)
     }
 
+    #[inline(always)]
+    fn set_compound_bit(&mut self, raw: u32, has_children: bool) {
+        if let Some(word) = self.compound.word_mut(raw) {
+            let bit = 1u64 << (raw & 63);
+            let prev = *word;
+            let next = if has_children {
+                prev | bit
+            } else {
+                prev & !bit
+            };
+            if next != prev {
+                *word = next;
+            }
+        } else if has_children {
+            self.note_compound(raw, true);
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn intern_pair_bytes(&mut self, b0: u8, b1: u8) -> StringId {
+        let key = 2u64 | (u64::from(b0) << 8) | (u64::from(b1) << 16);
+        self.probe_short_key(key)
+            .unwrap_or_else(|| self.intern_short_key_miss(key))
+    }
+
     pub(super) fn alloc_data(&mut self, data: JsStringData) -> StringId {
         let has_children = data.has_children();
         let bytes = data.payload_bytes();
@@ -200,9 +225,26 @@ impl StringArena {
                     dynamic.make_room(sweep, drop);
                 }
             });
-        if self.compound.contains(raw) != has_children {
-            self.note_compound(raw, has_children);
+        self.set_compound_bit(raw, has_children);
+        if self.dynamic.has_grown() {
+            self.call_limit = 0;
         }
+        Self::id_from_raw(raw)
+    }
+
+    #[inline]
+    pub(crate) fn alloc_short_data(&mut self, bytes: [u8; SHORT_ASCII], len: u8) -> StringId {
+        let data = JsStringData::ascii_short(bytes, len);
+        let has_fallback = self.unswept.is_some();
+        let unswept = &mut self.unswept;
+        let raw =
+            self.dynamic
+                .alloc_with_fallback(data, usize::from(len), has_fallback, |dynamic| {
+                    if let Some(sweep) = unswept.as_deref_mut() {
+                        dynamic.make_room(sweep, drop);
+                    }
+                });
+        self.set_compound_bit(raw, false);
         if self.dynamic.has_grown() {
             self.call_limit = 0;
         }
@@ -750,6 +792,11 @@ impl StringArena {
             }
             _ => None,
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn known_hash_fast(&self, id: StringId) -> u32 {
+        self.get(id).map_or(0, JsStringData::known_hash_raw)
     }
 
     /// Hashing a rope or slice also flattens it, as the equality check that follows a hash match
