@@ -4,12 +4,290 @@
 
 //! Element lists of arrays: the first write to a shared or missing list gives the array its own.
 
+use super::arena::BufferBytes;
 use super::elements::{ElementsArena, ElementsKind};
 use crate::value::{ElementsId, Value};
 #[cfg(not(feature = "gc_zeal"))]
 use super::{FLAG_EXTENSIBLE, ObjectKind, SlabClass};
 #[cfg(not(feature = "gc_zeal"))]
 use crate::value::{ObjectId, ShapeId};
+
+const SPARE_PAIR_CAP: usize = 2;
+const SPARE_QUAD_CAP: usize = 4;
+const SPARE_I32_CAP: usize = 8;
+const MAX_SPARE_PAIRS: usize = 12288;
+const MAX_SPARE_QUADS: usize = 4096;
+const MAX_SPARE_I32S: usize = 16384;
+
+/// Reusable small element buffers left behind by swept arrays, mirroring `SpareLists`.
+/// Avoids allocator churn for `Object.entries` pairs and short `slice`/`concat` arrays.
+#[derive(Debug, Default)]
+pub(super) struct SpareElements {
+    pairs: Vec<Vec<Value>>,
+    quads: Vec<Vec<Value>>,
+    i32s: Vec<Vec<i32>>,
+}
+
+impl Clone for SpareElements {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl SpareElements {
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(always)]
+    pub(super) fn take_pair_with(&mut self, first: Value, second: Value) -> Vec<Value> {
+        if let Some(mut list) = self.pairs.pop() {
+            if let [a, b] = list.as_mut_slice() {
+                *a = first;
+                *b = second;
+                return list;
+            }
+            return Self::refill_pair_cold(list, first, second);
+        }
+        Self::alloc_pair_cold(first, second)
+    }
+
+    #[cfg(not(feature = "gc_zeal"))]
+    #[cold]
+    #[inline(never)]
+    fn refill_pair_cold(mut list: Vec<Value>, first: Value, second: Value) -> Vec<Value> {
+        list.clear();
+        list.push(first);
+        list.push(second);
+        list
+    }
+
+    #[cfg(not(feature = "gc_zeal"))]
+    #[cold]
+    #[inline(never)]
+    fn alloc_pair_cold(first: Value, second: Value) -> Vec<Value> {
+        vec![first, second]
+    }
+
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(always)]
+    pub(super) fn take_values_from(&mut self, src: &[Value]) -> Vec<Value> {
+        if src.len() == SPARE_PAIR_CAP {
+            return self.take_pair_with(src[0], src[1]);
+        }
+        if src.len() <= SPARE_QUAD_CAP {
+            if let Some(mut list) = self.quads.pop() {
+                if let Some(dst) = list.get_mut(..src.len()) {
+                    dst.copy_from_slice(src);
+                    list.truncate(src.len());
+                    return list;
+                }
+                return Self::refill_values_cold(list, src);
+            }
+            return Self::alloc_quad_cold(src);
+        }
+        Self::alloc_values_cold(src)
+    }
+
+    #[cfg(not(feature = "gc_zeal"))]
+    #[cold]
+    #[inline(never)]
+    fn refill_values_cold(mut list: Vec<Value>, src: &[Value]) -> Vec<Value> {
+        list.clear();
+        list.extend_from_slice(src);
+        list
+    }
+
+    #[cfg(not(feature = "gc_zeal"))]
+    #[cold]
+    #[inline(never)]
+    fn alloc_quad_cold(src: &[Value]) -> Vec<Value> {
+        let mut v = Vec::with_capacity(SPARE_QUAD_CAP);
+        v.extend_from_slice(src);
+        v
+    }
+
+    #[cfg(not(feature = "gc_zeal"))]
+    #[cold]
+    #[inline(never)]
+    fn alloc_values_cold(src: &[Value]) -> Vec<Value> {
+        src.to_vec()
+    }
+
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(always)]
+    pub(super) fn take_i32_slice(&mut self, src: &[i32]) -> Vec<i32> {
+        if src.len() <= SPARE_I32_CAP {
+            if let Some(mut list) = self.i32s.pop() {
+                if let Some(dst) = list.get_mut(..src.len()) {
+                    dst.copy_from_slice(src);
+                    list.truncate(src.len());
+                    return list;
+                }
+                return Self::refill_i32_slice_cold(list, src);
+            }
+            return Self::alloc_i32_slice_cold(src);
+        }
+        Self::alloc_i32_large_cold(src)
+    }
+
+    #[cfg(not(feature = "gc_zeal"))]
+    #[cold]
+    #[inline(never)]
+    fn refill_i32_slice_cold(mut list: Vec<i32>, src: &[i32]) -> Vec<i32> {
+        list.clear();
+        list.extend_from_slice(src);
+        list
+    }
+
+    #[cfg(not(feature = "gc_zeal"))]
+    #[cold]
+    #[inline(never)]
+    fn alloc_i32_slice_cold(src: &[i32]) -> Vec<i32> {
+        let mut v = Vec::with_capacity(SPARE_I32_CAP);
+        v.extend_from_slice(src);
+        v
+    }
+
+    #[cfg(not(feature = "gc_zeal"))]
+    #[cold]
+    #[inline(never)]
+    fn alloc_i32_large_cold(src: &[i32]) -> Vec<i32> {
+        src.to_vec()
+    }
+
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(always)]
+    pub(super) fn take_i32_concat(&mut self, left: &[i32], right: &[i32]) -> Vec<i32> {
+        let total = left.len() + right.len();
+        if total <= SPARE_I32_CAP {
+            if let Some(mut list) = self.i32s.pop() {
+                if let Some(dst) = list.get_mut(..total) {
+                    let (a, b) = dst.split_at_mut(left.len());
+                    a.copy_from_slice(left);
+                    b.copy_from_slice(right);
+                    list.truncate(total);
+                    return list;
+                }
+                return Self::refill_i32_concat_cold(list, left, right);
+            }
+            return Self::alloc_i32_concat_cold(left, right, SPARE_I32_CAP);
+        }
+        Self::alloc_i32_concat_cold(left, right, total)
+    }
+
+    #[cfg(not(feature = "gc_zeal"))]
+    #[cold]
+    #[inline(never)]
+    fn refill_i32_concat_cold(mut list: Vec<i32>, left: &[i32], right: &[i32]) -> Vec<i32> {
+        list.clear();
+        list.extend_from_slice(left);
+        list.extend_from_slice(right);
+        list
+    }
+
+    #[cfg(not(feature = "gc_zeal"))]
+    #[cold]
+    #[inline(never)]
+    fn alloc_i32_concat_cold(left: &[i32], right: &[i32], cap: usize) -> Vec<i32> {
+        let mut v = Vec::with_capacity(cap);
+        v.extend_from_slice(left);
+        v.extend_from_slice(right);
+        v
+    }
+
+    #[inline(always)]
+    pub(super) fn keep_pair(&mut self, list: Vec<Value>) {
+        if list.len() == SPARE_PAIR_CAP {
+            if self.pairs.len() < self.pairs.capacity() {
+                self.pairs.push(list);
+                return;
+            }
+            self.keep_pair_grow(list);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn keep_pair_grow(&mut self, list: Vec<Value>) {
+        if self.pairs.len() >= MAX_SPARE_PAIRS {
+            return;
+        }
+        let next = (self.pairs.capacity().max(64) * 2).min(MAX_SPARE_PAIRS);
+        self.pairs.reserve_exact(next - self.pairs.len());
+        self.pairs.push(list);
+    }
+
+    #[inline(always)]
+    pub(super) fn keep_quad(&mut self, list: Vec<Value>) {
+        if list.len() >= 3 {
+            if self.quads.len() < self.quads.capacity() {
+                self.quads.push(list);
+                return;
+            }
+            self.keep_quad_grow(list);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn keep_quad_grow(&mut self, list: Vec<Value>) {
+        if self.quads.len() >= MAX_SPARE_QUADS {
+            return;
+        }
+        let next = (self.quads.capacity().max(64) * 2).min(MAX_SPARE_QUADS);
+        self.quads.reserve_exact(next - self.quads.len());
+        self.quads.push(list);
+    }
+
+    #[inline(always)]
+    pub(super) fn keep_i32(&mut self, list: Vec<i32>) {
+        if list.len() >= 4 {
+            if self.i32s.len() < self.i32s.capacity() {
+                self.i32s.push(list);
+                return;
+            }
+            self.keep_i32_grow(list);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn keep_i32_grow(&mut self, list: Vec<i32>) {
+        if self.i32s.len() >= MAX_SPARE_I32S {
+            return;
+        }
+        let next = (self.i32s.capacity().max(64) * 2).min(MAX_SPARE_I32S);
+        self.i32s.reserve_exact(next - self.i32s.len());
+        self.i32s.push(list);
+    }
+
+    pub(super) fn trim(&mut self) {
+        self.pairs.truncate(1024);
+        self.pairs.shrink_to_fit();
+        self.quads.truncate(512);
+        self.quads.shrink_to_fit();
+        self.i32s.truncate(512);
+        self.i32s.shrink_to_fit();
+    }
+
+    #[cfg(test)]
+    pub(super) fn capacity_bytes(&self) -> usize {
+        self.pairs.capacity() * size_of::<Vec<Value>>()
+            + self.pairs.len() * SPARE_PAIR_CAP * size_of::<Value>()
+            + self.quads.capacity() * size_of::<Vec<Value>>()
+            + self.quads.len() * SPARE_QUAD_CAP * size_of::<Value>()
+            + self.i32s.capacity() * size_of::<Vec<i32>>()
+            + self.i32s.len() * SPARE_I32_CAP * size_of::<i32>()
+    }
+}
+
+#[cfg(not(feature = "gc_zeal"))]
+#[inline(always)]
+fn packed_i32_slice(kind: Option<&ElementsKind>) -> &[i32] {
+    match kind {
+        Some(ElementsKind::PackedI32(data)) => data,
+        Some(ElementsKind::InlineI32 { len, data }) => ElementsKind::inline_i32_slice(*len, data),
+        _ => &[],
+    }
+}
 
 impl ElementsKind {
     #[inline(always)]
@@ -49,6 +327,58 @@ impl ElementsArena {
         if !self.has_values.is_empty() {
             self.has_values.truncate(self.slots.slots_len() as usize);
         }
+    }
+
+    #[inline(always)]
+    pub(super) fn free_owner_inner(&mut self, raw: u32) {
+        let Self { slots, spares, .. } = self;
+        let Some(slot) = slots.slot_option_mut(raw) else {
+            return;
+        };
+        let Some(kind) = slot.as_mut() else {
+            return;
+        };
+        let bytes = match kind {
+            ElementsKind::Empty | ElementsKind::InlineI32 { .. } | ElementsKind::InlineValue(_) => {
+                *slot = None;
+                0
+            }
+            ElementsKind::PackedValues(data) => {
+                let cap = data.capacity();
+                let bytes = cap * size_of::<Value>();
+                if cap == SPARE_PAIR_CAP {
+                    spares.keep_pair(core::mem::take(data));
+                } else if cap == SPARE_QUAD_CAP {
+                    spares.keep_quad(core::mem::take(data));
+                }
+                *slot = None;
+                bytes
+            }
+            ElementsKind::PackedI32(data) => {
+                let cap = data.capacity();
+                let bytes = cap * size_of::<i32>();
+                if cap == SPARE_I32_CAP {
+                    spares.keep_i32(core::mem::take(data));
+                }
+                *slot = None;
+                bytes
+            }
+            other => {
+                let bytes = other.buffer_bytes();
+                *slot = None;
+                bytes
+            }
+        };
+        slots.record_freed_raw(raw, bytes);
+    }
+
+    pub(crate) fn trim_spares(&mut self) {
+        self.spares.trim();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spares_capacity_bytes(&self) -> usize {
+        self.spares.capacity_bytes()
     }
 
     #[inline(always)]
@@ -283,17 +613,10 @@ impl super::Heap {
         raw
     }
 
-    /// Allocates a single-value `InlineValue` array out of line to keep `loop_ops::run` small.
-    /// Caller must ensure `value` is not `Value::EMPTY` (not an array hole).
     #[cfg(not(feature = "gc_zeal"))]
-    #[inline(never)]
-    pub(crate) fn alloc_inline_value_array(
-        &mut self,
-        value: Value,
-        proto: Option<ObjectId>,
-    ) -> Value {
-        debug_assert!(!value.is_empty());
-        let elem_raw = if let Some(raw) = self
+    #[inline(always)]
+    pub(super) fn alloc_inline_value_slot(&mut self, value: Value) -> u32 {
+        if let Some(raw) = self
             .elements
             .slots
             .alloc_free_zero_bytes(|| ElementsKind::InlineValue(value))
@@ -304,7 +627,20 @@ impl super::Heap {
             raw
         } else {
             self.alloc_inline_value_slot_slow(value)
-        };
+        }
+    }
+
+    /// Allocates a single-value `InlineValue` array out of line to keep `loop_ops::run` small.
+    /// Caller must ensure `value` is not `Value::EMPTY` (not an array hole).
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(never)]
+    pub(crate) fn alloc_inline_value_array(
+        &mut self,
+        value: Value,
+        proto: Option<ObjectId>,
+    ) -> Value {
+        debug_assert!(!value.is_empty());
+        let elem_raw = self.alloc_inline_value_slot(value);
         if self.elements.slots.has_grown() {
             self.ask_for_look();
         }
@@ -323,5 +659,167 @@ impl super::Heap {
             self.elements.note_has_values(raw, true);
         }
         raw
+    }
+
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(always)]
+    pub(super) fn alloc_packed_values_slot(&mut self, data: Vec<Value>) -> u32 {
+        let bytes = data.capacity() * size_of::<Value>();
+        let kind = ElementsKind::PackedValues(data);
+        match self.elements.slots.try_alloc_free_with_bytes(kind, bytes) {
+            Ok(raw) => {
+                if !self.elements.has_values.contains(raw) {
+                    self.elements.note_has_values(raw, true);
+                }
+                raw
+            }
+            Err(kind) => self.alloc_packed_values_slot_slow(kind, bytes),
+        }
+    }
+
+    #[cfg(not(feature = "gc_zeal"))]
+    #[cold]
+    #[inline(never)]
+    fn alloc_packed_values_slot_slow(&mut self, kind: ElementsKind, bytes: usize) -> u32 {
+        let raw = self.elements.slots.alloc_raw_with_bytes(kind, bytes);
+        if !self.elements.has_values.contains(raw) {
+            self.elements.note_has_values(raw, true);
+        }
+        raw
+    }
+
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(always)]
+    pub(super) fn alloc_packed_i32_slot(&mut self, data: Vec<i32>) -> u32 {
+        let bytes = data.capacity() * size_of::<i32>();
+        let kind = ElementsKind::PackedI32(data);
+        match self.elements.slots.try_alloc_free_with_bytes(kind, bytes) {
+            Ok(raw) => {
+                if self.elements.has_values.contains(raw) {
+                    self.elements.note_has_values(raw, false);
+                }
+                raw
+            }
+            Err(kind) => self.alloc_packed_i32_slot_slow(kind, bytes),
+        }
+    }
+
+    #[cfg(not(feature = "gc_zeal"))]
+    #[cold]
+    #[inline(never)]
+    fn alloc_packed_i32_slot_slow(&mut self, kind: ElementsKind, bytes: usize) -> u32 {
+        let raw = self.elements.slots.alloc_raw_with_bytes(kind, bytes);
+        if self.elements.has_values.contains(raw) {
+            self.elements.note_has_values(raw, false);
+        }
+        raw
+    }
+
+    #[cfg(not(feature = "gc_zeal"))]
+    pub(crate) fn alloc_sliced_i32_slot(&mut self, id: ElementsId, lo: usize, hi: usize) -> u32 {
+        let out = {
+            let ElementsArena { slots, spares, .. } = &mut self.elements;
+            let slice = packed_i32_slice(slots.get_raw(id.raw()));
+            let Some(sub) = slice.get(lo..hi) else {
+                return 0;
+            };
+            spares.take_i32_slice(sub)
+        };
+        let raw = self.alloc_packed_i32_slot(out);
+        if self.elements.slots.has_grown() {
+            self.ask_for_look();
+        }
+        raw
+    }
+
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(never)]
+    pub(crate) fn concat_i32_arrays(
+        &mut self,
+        left_id: ElementsId,
+        right_id: ElementsId,
+        proto: Option<ObjectId>,
+    ) -> Value {
+        let (total, joined) = {
+            let ElementsArena { slots, spares, .. } = &mut self.elements;
+            let left = packed_i32_slice(slots.get_raw(left_id.raw()));
+            let right = packed_i32_slice(slots.get_raw(right_id.raw()));
+            let total = left.len() + right.len();
+            if total <= 3 {
+                let mut data = [0i32; 3];
+                for (at, &v) in left.iter().chain(right.iter()).enumerate() {
+                    data[at] = v;
+                }
+                (total, Ok(data))
+            } else {
+                (total, Err(spares.take_i32_concat(left, right)))
+            }
+        };
+        let elem_raw = match joined {
+            Ok(data) => self.alloc_inline_i32_slot(total as u8, data[0], data[1], data[2]),
+            Err(out) => {
+                let raw = self.alloc_packed_i32_slot(out);
+                if self.elements.slots.has_grown() {
+                    self.ask_for_look();
+                }
+                raw
+            }
+        };
+        self.alloc_dense_array_cell_raw(elem_raw, proto)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn spare_elements_recycle_trim_clone_and_slice_concat_i32() {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "var l4 = [1, 2, 3, 4];
+                 var l6 = [1, 2, 3, 4, 5, 6];
+                 var l10 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+                 for (var i = 0; i < 32; i++) {
+                     l4.concat(l4);
+                     l6.slice(1, 5);
+                 }",
+            )
+            .expect("burst");
+        engine
+            .realm_mut()
+            .vm
+            .collect_garbage(&mut crate::DefaultHost);
+        let out = engine
+            .eval_script(
+                "[
+                     l4.concat(l4).join(','),
+                     l6.slice(1, 5).join(','),
+                     l4.slice(1).join(','),
+                     l4.slice(1, 3).join(','),
+                     l4.slice(2, 3).join(','),
+                     l4.slice(3, 1).length,
+                     [1, 2].concat([3]).join(','),
+                     [1, 2, 3, 4, 5].concat([6, 7, 8, 9, 10]).join(','),
+                     l10.slice(1, 10).join(','),
+                 ].join('|')",
+            )
+            .expect("slice concat");
+        assert_eq!(
+            out,
+            "1,2,3,4,1,2,3,4|2,3,4,5|2,3,4|2,3|3|0|1,2,3|\
+             1,2,3,4,5,6,7,8,9,10|2,3,4,5,6,7,8,9,10"
+        );
+        assert!(engine.realm().vm.heap.miscounted().is_empty());
+        let cloned = engine.realm().vm.heap.clone();
+        assert_eq!(cloned.elements.spares_capacity_bytes(), 0);
+        engine.realm_mut().vm.heap.trim(true);
+        assert!(engine.realm().vm.heap.miscounted().is_empty());
+        engine
+            .eval_script("var big = []; for (var i = 0; i < 600; i++) big.push(i);")
+            .expect("big setup");
+        engine.realm_mut().vm.reset_fuel(1);
+        let err = engine.eval_script("big.concat(big)").unwrap_err();
+        assert_eq!(err.kind, crate::error::ErrorKind::InternalError);
+        assert_eq!(engine.realm().vm.fuel, 0);
     }
 }
