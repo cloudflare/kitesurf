@@ -648,7 +648,7 @@ pub(super) struct QuickStyle {
     x_height: f32,
     font_size: f32,
     /// Leading-inclusive extents of that font: the strut, and the box of an inline edge.
-    extents: BoxExtents,
+    pub(super) extents: BoxExtents,
     font_weight: f32,
     kerning: bool,
     ligatures: bool,
@@ -732,6 +732,12 @@ impl StyleList {
             chunk.push(style);
             self.len += 1;
         }
+    }
+
+    fn get(&self, index: usize) -> Option<&QuickStyle> {
+        self.chunks
+            .get(index / STYLE_CHUNK)?
+            .get(index % STYLE_CHUNK)
     }
 
     fn get_mut(&mut self, index: usize) -> Option<&mut QuickStyle> {

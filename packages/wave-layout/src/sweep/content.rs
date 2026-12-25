@@ -1620,7 +1620,7 @@ impl Sweep<'_, '_> {
         parent: u32,
         node: NodeId,
         used: &super::flow::Used,
-        reason: Reason,
+        reason: String,
     ) -> Option<(u32, f32, f32)> {
         self.records.stats.leaf(reason);
         let old = match self.live_float(index, node, used, Reason::Float) {
