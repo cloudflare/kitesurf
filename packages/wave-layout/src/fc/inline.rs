@@ -4663,7 +4663,7 @@ fn render_line(
     input: LineRenderInput<'_>,
     scroll: &mut PhysicalSize,
 ) -> Option<LineBox> {
-    let LineRenderInput { plan, style, edges, container, height, quirks, offset } = input;
+    let LineRenderInput { plan, style, edges, container, height, quirks, offset, .. } = input;
     let origin = edges.logical.inline_start + plan.band.0 + plan.indent + align(style, plan) + offset.0;
     let line_direction = if plan.base_rtl { Direction::Rtl } else { Direction::Ltr };
     let block = edges.logical.block_start + plan.block + offset.1;
