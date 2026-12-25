@@ -950,3 +950,17 @@ fn step_lt_jmp_handles_fast_path_overflow_slow_types_and_class_fields() {
         assert_eq!(ops, [Opcode::Add, Opcode::StepLtJmp]);
     }
 }
+
+#[test]
+fn bitand_full_mask_emits_add_wrap() {
+    let source = "function f(a, b) { return ((a + b) & 0xffffffff) + ((a - b) & -1); }";
+    let (chunks, atoms, _) = compile_source(source).expect("compile");
+    let body = body_named(&chunks, &atoms, "f");
+    if ALL_ON {
+        let ops = ops_in(body, 0..body.code.len());
+        let wraps = ops.iter().filter(|&&op| op == Opcode::AddWrap).count();
+        assert_eq!(wraps, 2);
+    }
+    let error = crate::eval_fresh("((x) => (x + 2) & -1n)(1)").unwrap_err();
+    assert_eq!(error.kind, crate::error::ErrorKind::TypeError);
+}

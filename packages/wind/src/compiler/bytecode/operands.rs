@@ -221,12 +221,37 @@ impl WrapOperand {
         ((self.0 << (31 - bit)) as i32) >> 31
     }
 
+    /// Adds or subtracts the operands as wrapping 32-bit integers without applying the mask.
+    /// Shared so `fast_add_wrap` applies `cut` and stores the result in a single epilogue.
     #[inline(always)]
-    pub(crate) const fn sum(self, left: i32, right: i32) -> i32 {
+    pub(crate) const fn raw_sum(self, left: i32, right: i32) -> i32 {
         let sign = self.spread(Self::SUBTRACTS);
         let right = ((right & self.spread(Self::REGISTER)) ^ sign).wrapping_sub(sign);
         let constant = self.0 as u16 as i16 as i32;
-        self.cut(left.wrapping_add(right).wrapping_add(constant))
+        left.wrapping_add(right).wrapping_add(constant)
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) const fn sum(self, left: i32, right: i32) -> i32 {
+        self.cut(self.raw_sum(left, right))
+    }
+
+    /// Returns the signed constant already negated for subtraction, or `None` for a register.
+    /// Adding `f64::from(ready)` handles both `+` and `-` constants without a sign branch.
+    #[inline(always)]
+    pub(crate) const fn ready_constant(self) -> Option<i16> {
+        if self.0 & (1 << Self::REGISTER) != 0 {
+            return None;
+        }
+        Some(self.0 as u16 as i16)
+    }
+
+    /// Returns bit 63 when this instruction subtracts a register operand, or 0 otherwise.
+    /// XORing with an `f64`'s bits negates the right operand without branching or pool loads.
+    #[inline(always)]
+    pub(crate) const fn sign_bit_mask(self) -> u64 {
+        ((self.0 & (1 << Self::SUBTRACTS)) as u64) << (63 - Self::SUBTRACTS)
     }
 
     /// The constant as the source has it, or `None` when the right operand is a register.

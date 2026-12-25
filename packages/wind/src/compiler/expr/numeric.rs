@@ -358,10 +358,21 @@ impl Compiler<'_> {
         if !matches!(op, BinaryOp::BitOr | BinaryOp::BitAnd) {
             return Ok(false);
         }
-        let cleared = match (op, self.const_int(mask)) {
-            (BinaryOp::BitOr, Some(0)) => 0,
-            (BinaryOp::BitAnd, Some(mask @ 1..)) if mask & mask.wrapping_add(1) == 0 => {
-                mask.leading_zeros()
+        let cleared = match (op, self.const_expr_value(mask)) {
+            (BinaryOp::BitOr, Some(value)) if value.as_i32() == Some(0) => 0,
+            (BinaryOp::BitAnd, Some(value))
+                if value
+                    .as_i32()
+                    .is_some_and(|m| m > 0 && m & m.wrapping_add(1) == 0) =>
+            {
+                value.as_i32_unchecked().leading_zeros()
+            }
+            (BinaryOp::BitAnd, Some(value))
+                if value
+                    .as_f64()
+                    .is_some_and(|n| crate::builtins::number_ops::to_int32(n) == -1) =>
+            {
+                0
             }
             _ => return Ok(false),
         };
