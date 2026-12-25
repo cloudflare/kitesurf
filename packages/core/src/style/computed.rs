@@ -15,6 +15,7 @@ use ::style::values::computed::{
 };
 use ::style::values::specified::box_::{Display, DisplayInside, DisplayOutside};
 use serde::Serialize;
+use std::fmt::Write as _;
 use wasm_bindgen::prelude::*;
 use wave_dom::flat_tree;
 use wave_dom::{Document, NodeId};
@@ -593,13 +594,27 @@ fn resolved_transform(transform: &Transform, width: f32, height: f32) -> String 
     let affine = [2, 3, 6, 7, 8, 9, 11, 14].iter().all(|&i| a[i] == 0.0)
         && (a[10] - 1.0).abs() < 1e-12
         && (a[15] - 1.0).abs() < 1e-12;
-    let (name, values) = if affine {
-        ("matrix", vec![a[0], a[1], a[4], a[5], a[12], a[13]])
+    // One buffer for the whole value: no per-number String and no join.
+    let mut out = String::with_capacity(96);
+    if affine {
+        out.push_str("matrix(");
+        for (slot, &index) in [0usize, 1, 4, 5, 12, 13].iter().enumerate() {
+            if slot > 0 {
+                out.push_str(", ");
+            }
+            push_number_g6(&mut out, a[index]);
+        }
     } else {
-        ("matrix3d", a.to_vec())
-    };
-    let values: Vec<String> = values.into_iter().map(css_number_g6).collect();
-    format!("{name}({})", values.join(", "))
+        out.push_str("matrix3d(");
+        for (slot, &value) in a.iter().enumerate() {
+            if slot > 0 {
+                out.push_str(", ");
+            }
+            push_number_g6(&mut out, value);
+        }
+    }
+    out.push(')');
+    out
 }
 
 /// Snap trigonometric residue so quarter-turn rotations match Blink.
@@ -612,27 +627,52 @@ fn snap_near_zero(v: f64) -> f64 {
 }
 
 /// C's `%.6g`, which Blink's resolved-value numbers follow, with near-zero snapped to 0.
-pub(crate) fn css_number_g6(v: f64) -> String {
+/// Writes into `out` so one matrix shares a buffer instead of allocating per number.
+fn push_number_g6(out: &mut String, v: f64) {
     let v = snap_near_zero(v);
     if v == 0.0 {
-        return "0".to_string();
+        out.push('0');
+        return;
     }
-    let trim = |s: String| -> String {
-        if s.contains('.') {
-            s.trim_end_matches('0').trim_end_matches('.').to_string()
+    let start = out.len();
+    let _ = write!(out, "{v:.5e}");
+    let (exponent, mantissa_len) = {
+        let sci = &out[start..];
+        let (mantissa, exponent) = sci.split_once('e').unwrap_or((sci, "0"));
+        let exponent: i32 = exponent.parse().unwrap_or(0);
+        let len = if mantissa.contains('.') {
+            mantissa.trim_end_matches('0').trim_end_matches('.').len()
         } else {
-            s
-        }
+            mantissa.len()
+        };
+        (exponent, len)
     };
-    let sci = format!("{v:.5e}");
-    let (mantissa, exponent) = sci.split_once('e').unwrap_or((&sci, "0"));
-    let exponent: i32 = exponent.parse().unwrap_or(0);
     if !(-4..6).contains(&exponent) {
         let sign = if exponent < 0 { '-' } else { '+' };
-        return format!("{}e{sign}{:02}", trim(mantissa.to_string()), exponent.abs());
+        out.truncate(start + mantissa_len);
+        let _ = write!(out, "e{sign}{:02}", exponent.abs());
+        return;
     }
+    out.truncate(start);
     let decimals = (5 - exponent).max(0) as usize;
-    trim(format!("{v:.decimals$}"))
+    let _ = write!(out, "{v:.decimals$}");
+    let kept = {
+        let digits = &out[start..];
+        if digits.contains('.') {
+            digits.trim_end_matches('0').trim_end_matches('.').len()
+        } else {
+            digits.len()
+        }
+    };
+    out.truncate(start + kept);
+}
+
+/// C's `%.6g` value on its own, as the resolved-transform test pins it.
+#[cfg(test)]
+pub(crate) fn css_number_g6(v: f64) -> String {
+    let mut out = String::new();
+    push_number_g6(&mut out, v);
+    out
 }
 
 fn for_each_longhand(mut visit: impl FnMut(LonghandId)) {

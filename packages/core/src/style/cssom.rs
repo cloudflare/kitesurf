@@ -25,8 +25,8 @@ use style::properties::declaration_block::{
     parse_one_declaration_into, parse_style_attribute, Importance, SourcePropertyDeclarationUpdate,
 };
 use style::properties::{
-    LonghandId, NonCustomPropertyId, PropertyDeclaration, PropertyDeclarationBlock, PropertyId,
-    SourcePropertyDeclaration,
+    LonghandId, NonCustomPropertyId, PropertyDeclaration, PropertyDeclarationBlock,
+    PropertyDeclarationId, PropertyId, SourcePropertyDeclaration,
 };
 use style::shared_lock::SharedRwLock;
 use style::stylesheets::{
@@ -787,7 +787,10 @@ fn block_names(block: &PropertyDeclarationBlock) -> Vec<String> {
     block
         .declarations()
         .iter()
-        .map(|declaration| declaration.id().to_css_string())
+        .map(|declaration| match declaration.id() {
+            PropertyDeclarationId::Longhand(longhand) => longhand.name().to_owned(),
+            custom => custom.to_css_string(),
+        })
         .collect()
 }
 

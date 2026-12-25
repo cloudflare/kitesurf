@@ -66,7 +66,7 @@ fn phase_at(now: f64, start_time: f64, duration: f64) -> Phase {
 #[derive(Clone, Debug)]
 pub(crate) struct TrackedAnimation {
     node_id: u32,
-    name: String,
+    name: Atom,
     position: usize,
     rank: usize,
     start_time: f64,
@@ -112,7 +112,7 @@ fn live_animations(
     mut external_node_id: impl FnMut(usize) -> Option<u32>,
 ) -> (AnimationStates, HashMap<usize, usize>) {
     let sets = doc.animations().sets.read();
-    let mut live = HashMap::new();
+    let mut live = HashMap::with_capacity(prev.len());
     let mut known_ranks: HashMap<usize, usize> = HashMap::new();
     let mut ranks = HashMap::new();
     if need_ranks {
@@ -148,8 +148,14 @@ fn live_animations(
         let Some(external_node_id) = external_node_id(node_id) else {
             continue;
         };
-        let ordinals = occurrence_ordinals(set.animations.iter().map(|a| &a.name));
-        for (position, (animation, occurrence)) in set.animations.iter().zip(ordinals).enumerate() {
+        // One animation has ordinal 0; only repeated names need the occurrence map.
+        let ordinals = if set.animations.len() > 1 {
+            occurrence_ordinals(set.animations.iter().map(|a| &a.name))
+        } else {
+            Vec::new()
+        };
+        for (position, animation) in set.animations.iter().enumerate() {
+            let occurrence = ordinals.get(position).copied().unwrap_or(0);
             if animation.state == AnimationState::Canceled {
                 continue;
             }
@@ -186,7 +192,7 @@ fn live_animations(
                 animation_key,
                 TrackedAnimation {
                     node_id: external_node_id,
-                    name: animation.name.to_string(),
+                    name: animation.name.clone(),
                     position,
                     rank: ranks.get(&node_id).copied().unwrap_or(cached_rank),
                     start_time,
@@ -254,7 +260,7 @@ fn push_animation_event(
         AnimationEvent {
             node_id,
             kind,
-            animation_name: animation.name.clone(),
+            animation_name: animation.name.to_string(),
             elapsed_time,
         },
     ));
@@ -386,11 +392,8 @@ pub(crate) fn collect_animation_events(
     }
 
     *prev = next;
-    let mut order: Vec<usize> = (0..ordered.len()).collect();
-    stable_by(&mut order, &mut |&a, &b| ordered[a].0.cmp(&ordered[b].0));
-    let mut events: Vec<Option<AnimationEvent>> =
-        ordered.into_iter().map(|(_, event)| Some(event)).collect();
-    out.extend(order.into_iter().filter_map(|index| events[index].take()));
+    stable_by(&mut ordered, &mut |a, b| a.0.cmp(&b.0));
+    out.extend(ordered.into_iter().map(|(_, event)| event));
 }
 
 fn push_transition(
