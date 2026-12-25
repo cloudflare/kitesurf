@@ -1001,26 +1001,26 @@ impl Sweep<'_, '_> {
     #[inline(never)]
     fn record_exclusions(&mut self, paragraph: u32, seen: (usize, f32, f32), height: f32) {
         let (context, inline_origin, block_origin) = seen;
-        let Some(floats) = self
-            .state
-            .floats
-            .get(context)
-            .and_then(|floats| floats.as_ref())
-            .filter(|floats| !floats.is_empty())
-        else {
+        let Some(floats) = self.state.floats.get(context).and_then(|f| f.as_ref()) else {
             return;
         };
+        let list = floats.exclusions();
+        if list.is_empty() {
+            return;
+        }
         let block_end = block_origin + height;
-        let start = self.records.exclusions.len() as u32;
+        // The band is one paragraph tall, so most floats of the context miss it.
+        let out = &mut self.records.exclusions;
+        let start = out.len() as u32;
         let mut len = 0u32;
-        for exclusion in floats.exclusions() {
-            let mut moved = *exclusion;
-            if !overlaps_band(&moved, block_origin, block_end) {
+        for exclusion in list {
+            if !overlaps_band(exclusion, block_origin, block_end) {
                 continue;
             }
+            let mut moved = *exclusion;
             moved.rect.origin.inline -= inline_origin;
             moved.rect.origin.block -= block_origin;
-            self.records.exclusions.push(moved);
+            out.push(moved);
             len += 1;
         }
         if len > 0 {
@@ -1535,8 +1535,12 @@ impl Sweep<'_, '_> {
             return;
         }
         let frame = &self.state.frames[index];
-        let (parent, parent_width, parent_height) =
-            (frame.record, frame.used.width, frame.used.height);
+        let (parent, parent_width, parent_height, context) = (
+            frame.record,
+            frame.used.width,
+            frame.used.height,
+            frame.context as usize,
+        );
         let parent_dir = self.styles.get(frame.style).style.direction;
         let (bfc_top, cursor, pending, open, top_open) = (
             frame.bfc_top,
@@ -1557,22 +1561,10 @@ impl Sweep<'_, '_> {
                     root.map_or((used.width + pb_inline, 0.0), |r| (r.width, r.height));
                 (record, width, height)
             }
-            Err(reason) => {
-                self.records.stats.leaf(reason);
-                let old = match self.live_float(index, node, &used, Reason::Float) {
-                    Some(old) => old,
-                    None => {
-                        if self.depth == 0 {
-                            self.refusal = Some(Reason::Float);
-                        } else {
-                            self.cut_float_context(index, Reason::Float);
-                        }
-                        return;
-                    }
-                };
-                let record = self.push_island_at(parent, node, &old);
-                (record, old.rect.width, old.rect.height)
-            }
+            Err(reason) => match self.old_float_box(index, parent, node, &used, reason) {
+                Some(found) => found,
+                None => return,
+            },
         };
         let margin_box = MarginBox {
             inline: border_width + ms + me,
@@ -1586,7 +1578,6 @@ impl Sweep<'_, '_> {
         } else {
             0.0
         };
-        let context = self.state.frames[index].context as usize;
         let style = &self.styles.get(style_id).style;
         let Some(floats) = self.state.floats.get_mut(context).and_then(|f| f.as_mut()) else {
             return;
@@ -1618,6 +1609,33 @@ impl Sweep<'_, '_> {
             root.x = dx + phys + used.shift.0;
             root.y = dy + block_origin + used.shift.1;
         }
+    }
+
+    /// A float the sweep cannot lay out itself, placed from the old engine's box.
+    #[cold]
+    #[inline(never)]
+    fn old_float_box(
+        &mut self,
+        index: usize,
+        parent: u32,
+        node: NodeId,
+        used: &super::flow::Used,
+        reason: Reason,
+    ) -> Option<(u32, f32, f32)> {
+        self.records.stats.leaf(reason);
+        let old = match self.live_float(index, node, used, Reason::Float) {
+            Some(old) => old,
+            None => {
+                if self.depth == 0 {
+                    self.refusal = Some(Reason::Float);
+                } else {
+                    self.cut_float_context(index, Reason::Float);
+                }
+                return None;
+            }
+        };
+        let record = self.push_island_at(parent, node, &old);
+        Some((record, old.rect.width, old.rect.height))
     }
 
     /// The content width of a box that its style sizes at the basis `basis`.
