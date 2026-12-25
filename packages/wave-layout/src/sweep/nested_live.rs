@@ -290,9 +290,12 @@ impl Sweep<'_, '_> {
         let box_id = layout.box_id(node)?;
         let parent = boxes.get(box_id)?.parent?;
         let anon = boxes.get(parent)?;
+        if anon.kind != BoxKind::AnonymousBlock {
+            return None;
+        }
         let frame = &self.state.frames[index];
         let frame_box = layout.box_id(frame.node)?;
-        if anon.kind != BoxKind::AnonymousBlock || anon.parent != Some(frame_box) {
+        if anon.parent != Some(frame_box) {
             return None;
         }
         let (record, x, y, width) = (
@@ -882,9 +885,10 @@ impl Sweep<'_, '_> {
         used: Used,
         space: &ConstraintSpace,
     ) -> Result<u32, String> {
+        let depth = self.work.roots.len();
         self.work.roots.push(space.clone());
         let result = self.nested(node, style, parent, used);
-        self.work.roots.pop();
+        self.work.roots.truncate(depth);
         result
     }
 

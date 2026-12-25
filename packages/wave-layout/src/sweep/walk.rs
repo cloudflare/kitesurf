@@ -301,6 +301,13 @@ impl<'a, 'r> Sweep<'a, 'r> {
             self.lines(top, Some(node), false);
             return;
         }
+        if role == Role::Float {
+            self.open_wrap = None;
+            let container_flat = self.state.frames[top].flags & FRAME_FLAT != 0;
+            self.state.frames[top].next = self.after(container, node, container_flat);
+            self.visit_float(top, node);
+            return;
+        }
         if role != Role::Block {
             self.open_wrap = None;
             self.visit_other(top, container, node, role, style, flat);
@@ -374,7 +381,6 @@ impl<'a, 'r> Sweep<'a, 'r> {
         match (role, style) {
             (Role::Island, Some(style)) => self.visit_island(top, node, style),
             (Role::OutOfFlow, Some(style)) => self.visit_oof(node, style),
-            (Role::Float, _) => self.visit_float(top, node),
             _ => {}
         }
     }
@@ -404,7 +410,6 @@ impl<'a, 'r> Sweep<'a, 'r> {
         self.position_box(node, style, NO_RECORD, None);
     }
 
-    #[cold]
     #[inline(never)]
     fn visit_float(&mut self, top: usize, node: NodeId) {
         self.state.frames[top].flags |= FRAME_HAS_BLOCKS;
@@ -798,16 +803,17 @@ impl<'a, 'r> Sweep<'a, 'r> {
 
     /// Point the context's floats at the content band of the block at `index`.
     pub(super) fn set_band(&mut self, index: usize) {
-        let (context, origin, inline) = {
+        let (context, origin, inline, style) = {
             let frame = &self.state.frames[index];
-            (frame.context as usize, frame.bfc_inline, frame.used.width)
+            (
+                frame.context as usize,
+                frame.bfc_inline,
+                frame.used.width,
+                frame.style,
+            )
         };
-        let direction = self
-            .styles
-            .get(self.state.frames[index].style)
-            .style
-            .direction;
         if let Some(Some(floats)) = self.state.floats.get_mut(context) {
+            let direction = self.styles.get(style).style.direction;
             floats.set_band(Band { origin, inline });
             floats.set_direction(direction);
         }

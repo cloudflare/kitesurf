@@ -148,6 +148,20 @@ impl Floats {
         margins: (f32, f32),
     ) -> (f32, f32, f32) {
         let within = (self.band.origin, self.band.origin + self.band.inline);
+        // An empty space always yields the whole band, clamped as find_band_for_box does.
+        if self.space.is_empty() {
+            let (local_start, local_end) = self.margin_band(within.0, within.1, margins);
+            if inline > within.1.max(within.0) - within.0 {
+                return (start.max(0.0), local_start, local_end);
+            }
+            if local_end - local_start >= inline - FIT_SLACK
+                || inline + margins.0 + margins.1 > self.band.inline
+                || start >= 0.0
+            {
+                return (start, local_start, local_end);
+            }
+            return (0.0, local_start, local_end);
+        }
         let max_end = self.space.max_float_block_end();
         let needed = block.max(1.0);
         let mut at = start;

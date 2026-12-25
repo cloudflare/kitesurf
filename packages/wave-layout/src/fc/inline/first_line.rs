@@ -322,7 +322,10 @@ pub(super) fn first_line_style_at(
     original: StyleId,
     offset: u32,
 ) -> StyleId {
-    let (Some(doc), Some(line)) = (ctx.doc, s.first_line.clone()) else {
+    let Some(doc) = ctx.doc else {
+        return original;
+    };
+    let Some(line) = s.first_line.as_ref() else {
         return original;
     };
     if offset >= line.cutoff.min(line.style_limit) {
@@ -340,7 +343,7 @@ pub(super) fn first_line_style_at(
     let line_style = if element == line.origin || Some(element) == line.target {
         style_by_id(ctx.boxes, &s.dom_styles, line.pseudo_style).clone()
     } else {
-        let Some(cv) = reparented_style(doc, &line, element, &mut s.first_line_computed) else {
+        let Some(cv) = reparented_style(doc, line, element, &mut s.first_line_computed) else {
             return original;
         };
         extract_box_style(&cv)
@@ -404,7 +407,7 @@ pub(super) fn split_first_line_text(
     original_style: StyleId,
     push_start: usize,
 ) {
-    let Some(line) = s.first_line.clone() else {
+    let Some(line) = s.first_line.as_ref() else {
         return;
     };
     let cutoff = line.cutoff as usize;
@@ -419,17 +422,26 @@ pub(super) fn split_first_line_text(
     if !(start < cutoff && cutoff < end) {
         return;
     }
+    let (pseudo_box, break_style) = (line.pseudo_box, line.break_style);
     let mut left = text;
     left.len = u32::try_from(cutoff - start).unwrap_or(u32::MAX);
-    left.first_line = Some(line.pseudo_box);
+    left.first_line = Some(pseudo_box);
     let mut right = text;
     right.start = u32::try_from(cutoff).unwrap_or(u32::MAX);
     right.len = u32::try_from(end - cutoff).unwrap_or(u32::MAX);
     right.style_id = original_style;
     right.first_line = None;
-    if let Some(&(_, box_id)) = s.generated_texts.iter().find(|&&(at, _)| at == text.start) {
-        s.generated_texts.push((right.start, box_id));
-        s.generated_texts.sort_by_key(|&(at, _)| at);
+    let first = s
+        .generated_texts
+        .partition_point(|&(at, _)| at < text.start);
+    let found = s.generated_texts.get(first).copied();
+    if let Some((at, box_id)) = found {
+        if at == text.start {
+            let index = s
+                .generated_texts
+                .partition_point(|&(at, _)| at <= right.start);
+            s.generated_texts.insert(index, (right.start, box_id));
+        }
     }
     s.cut_source_offset(text.start, right.start);
     if let Some(last) = s.raw.last_mut() {
@@ -437,7 +449,7 @@ pub(super) fn split_first_line_text(
     }
     if !s.first_line_break_inserted {
         s.first_line_break_inserted = true;
-        s.raw.push(Raw::FirstLineBreak(line.break_style));
+        s.raw.push(Raw::FirstLineBreak(break_style));
     }
     s.raw.push(Raw::Text(right));
 }
