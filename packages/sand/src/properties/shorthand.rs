@@ -156,6 +156,8 @@ longhands! {
     PlaceSelf "place-self" => [AlignSelf, JustifySelf];
     Outline "outline" => [OutlineWidth, OutlineStyle, OutlineColor];
     TextDecoration "text-decoration" => [TextDecorationLine, TextDecorationStyle, TextDecorationColor, TextDecorationThickness];
+    TextWrap "text-wrap" => [TextWrapMode, TextWrapStyle];
+    WhiteSpace "white-space" => [TextWrapMode, WhiteSpaceCollapse];
     ListStyle "list-style" => [ListStyleType, ListStylePosition, ListStyleImage];
     MarginBlock "margin-block" => [MarginBlockStart, MarginBlockEnd];
     MarginInline "margin-inline" => [MarginInlineStart, MarginInlineEnd];
@@ -305,6 +307,8 @@ fn expand_tokens(
         Gap | GridGap => expand_gap(tokens, out),
         Overflow => expand_overflow(tokens, out),
         TextDecoration => expand_text_decoration(tokens, out),
+        TextWrap => expand_text_wrap(tokens, out),
+        WhiteSpace => expand_white_space(tokens, out),
         ListStyle => expand_list_style(tokens, out),
         GridArea => expand_grid_area(tokens, out),
         Container => expand_container(tokens, out),
@@ -1223,6 +1227,64 @@ fn expand_text_decoration(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Optio
     Some(())
 }
 
+fn expand_text_wrap(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
+    let mut mode = None;
+    let mut style = None;
+    for &tok in tokens {
+        if mode.is_none() && keyword_in(tok, &["wrap", "nowrap"]) {
+            mode = Some(tok);
+        } else if style.is_none() && keyword_in(tok, &["auto", "balance", "pretty"]) {
+            style = Some(tok);
+        } else {
+            return None;
+        }
+    }
+    (mode.is_some() || style.is_some()).then_some(())?;
+    out.push(decl(TextWrapMode, mode.unwrap_or("initial")));
+    out.push(decl(TextWrapStyle, style.unwrap_or("initial")));
+    Some(())
+}
+
+fn is_collapse_keyword(tok: &str) -> bool {
+    keyword_in(
+        tok,
+        &[
+            "collapse",
+            "preserve",
+            "preserve-breaks",
+            "break-spaces",
+            "preserve-spaces",
+        ],
+    )
+}
+
+fn expand_white_space(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
+    let legacy = match tokens {
+        [only] if keyword_in(only, &["normal"]) => Some(("collapse", "wrap")),
+        [only] if keyword_in(only, &["nowrap"]) => Some(("collapse", "nowrap")),
+        [only] if keyword_in(only, &["pre"]) => Some(("preserve", "nowrap")),
+        [only] if keyword_in(only, &["pre-wrap"]) => Some(("preserve", "wrap")),
+        [only] if keyword_in(only, &["pre-line"]) => Some(("preserve-breaks", "wrap")),
+        [only] if keyword_in(only, &["break-spaces"]) => Some(("break-spaces", "wrap")),
+        _ => None,
+    };
+    if let Some((collapse, mode)) = legacy {
+        out.push(decl(TextWrapMode, mode));
+        out.push(decl(WhiteSpaceCollapse, collapse));
+        return Some(());
+    }
+    let (collapse, mode) = match tokens {
+        [only] if is_collapse_keyword(only) => (*only, "wrap"),
+        [only] if keyword_in(only, &["wrap", "nowrap"]) => ("collapse", *only),
+        [a, b] if is_collapse_keyword(a) && keyword_in(b, &["wrap", "nowrap"]) => (*a, *b),
+        [a, b] if keyword_in(a, &["wrap", "nowrap"]) && is_collapse_keyword(b) => (*b, *a),
+        _ => return None,
+    };
+    out.push(decl(TextWrapMode, mode));
+    out.push(decl(WhiteSpaceCollapse, collapse));
+    Some(())
+}
+
 #[cold]
 #[inline(never)]
 fn expand_list_style(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
@@ -1274,6 +1336,22 @@ mod tests {
             .into_iter()
             .map(|(p, _)| p)
             .collect()
+    }
+
+    #[test]
+    fn text_wrap_and_white_space_shorthands() {
+        assert_eq!(
+            props(WhiteSpace, "pre-wrap"),
+            [TextWrapMode, WhiteSpaceCollapse]
+        );
+        assert_eq!(values(WhiteSpace, "pre-wrap"), ["wrap", "preserve"]);
+        assert_eq!(values(WhiteSpace, "nowrap"), ["nowrap", "collapse"]);
+        assert_eq!(values(WhiteSpace, "inherit"), ["inherit", "inherit"]);
+        assert_eq!(props(TextWrap, "nowrap"), [TextWrapMode, TextWrapStyle]);
+        assert_eq!(values(TextWrap, "nowrap"), ["nowrap", "initial"]);
+        assert_eq!(values(TextWrap, "balance"), ["initial", "balance"]);
+        assert!(expanded(WhiteSpace, "pre nowrap").is_empty());
+        assert!(expanded(TextWrap, "nowrap balance extra").is_empty());
     }
 
     #[test]

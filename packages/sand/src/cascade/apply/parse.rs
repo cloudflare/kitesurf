@@ -11,7 +11,8 @@ use crate::computed::{
     Direction, DisplayMode, FlexDirection, FlexWrap, FloatSide, FontStyle, GenericFamily,
     LengthPct, LengthPctAuto, LineBreakMode, LineHeightValue, ListStyleType, OverflowMode,
     OverflowWrap, PositionKind, Rgba8, StylePool, TableLayoutMode, TextAlign, TextOrientation,
-    TextWrapStyle, Visibility, WhiteSpaceMode, WordBreak, WritingMode,
+    TextWrapMode, TextWrapStyle, Visibility, WhiteSpaceCollapse, WordBreak, WritingMode,
+    COLOR_SCHEME_DARK, COLOR_SCHEME_LIGHT,
 };
 use crate::limits::StyleLimits;
 use crate::properties::{
@@ -99,24 +100,24 @@ const DISPLAY_ALIASES: &[(&str, DisplayMode)] = &[
     ("block list-item", DisplayMode::ListItem),
 ];
 
-fn parse_display_single(trimmed: &str) -> Option<DisplayMode> {
+fn parse_display_single(trimmed: &str) -> Option<(DisplayMode, bool)> {
     let alias = if trimmed.eq_ignore_ascii_case("math") {
-        Some(DisplayMode::InlineBlock)
-    } else if trimmed.eq_ignore_ascii_case("-webkit-box")
-        || trimmed.eq_ignore_ascii_case("-webkit-flex")
-    {
-        Some(DisplayMode::Flex)
-    } else if trimmed.eq_ignore_ascii_case("-webkit-inline-box")
-        || trimmed.eq_ignore_ascii_case("-webkit-inline-flex")
-    {
-        Some(DisplayMode::InlineFlex)
+        Some((DisplayMode::InlineBlock, false))
+    } else if trimmed.eq_ignore_ascii_case("-webkit-box") {
+        Some((DisplayMode::Flex, true))
+    } else if trimmed.eq_ignore_ascii_case("-webkit-flex") {
+        Some((DisplayMode::Flex, false))
+    } else if trimmed.eq_ignore_ascii_case("-webkit-inline-box") {
+        Some((DisplayMode::InlineFlex, true))
+    } else if trimmed.eq_ignore_ascii_case("-webkit-inline-flex") {
+        Some((DisplayMode::InlineFlex, false))
     } else {
         None
     };
-    alias.or_else(|| parse_display_keyword(trimmed))
+    alias.or_else(|| parse_display_keyword(trimmed).map(|mode| (mode, false)))
 }
 
-pub(super) fn parse_display(v: &str) -> Option<DisplayMode> {
+pub(super) fn parse_display(v: &str) -> Option<(DisplayMode, bool)> {
     let trimmed = v.trim_ascii();
     if !trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
         return parse_display_single(trimmed);
@@ -124,8 +125,8 @@ pub(super) fn parse_display(v: &str) -> Option<DisplayMode> {
     DISPLAY_ALIASES
         .iter()
         .find(|(name, _)| eq_words_ci(name, trimmed))
-        .map(|(_, mode)| *mode)
-        .or_else(|| parse_display_keyword(trimmed))
+        .map(|(_, mode)| (*mode, false))
+        .or_else(|| parse_display_keyword(trimmed).map(|mode| (mode, false)))
 }
 enum_parser!(
     parse_position,
@@ -231,10 +232,17 @@ pub(super) fn parse_text_align(v: &str) -> Option<TextAlign> {
     find_ci(table, TextAlign::as_str, trimmed)
 }
 enum_parser!(
-    parse_white_space,
-    WhiteSpaceMode,
-    [Normal, Nowrap, Pre, PreWrap, PreLine, BreakSpaces,]
+    parse_white_space_collapse,
+    WhiteSpaceCollapse,
+    [
+        Collapse,
+        Preserve,
+        PreserveBreaks,
+        BreakSpaces,
+        PreserveSpaces,
+    ]
 );
+enum_parser!(parse_text_wrap_mode, TextWrapMode, [Wrap, Nowrap]);
 enum_parser!(parse_text_wrap, TextWrapStyle, [Auto, Balance, Pretty]);
 enum_parser!(
     parse_word_break,
@@ -264,6 +272,58 @@ enum_parser!(
     [Row, RowReverse, Column, ColumnReverse,]
 );
 enum_parser!(parse_flex_wrap, FlexWrap, [NoWrap, Wrap, WrapReverse]);
+
+pub(super) fn parse_box_orient(v: &str) -> Option<bool> {
+    let trimmed = v.trim_ascii();
+    if trimmed.eq_ignore_ascii_case("vertical") || trimmed.eq_ignore_ascii_case("block-axis") {
+        Some(true)
+    } else if trimmed.eq_ignore_ascii_case("horizontal")
+        || trimmed.eq_ignore_ascii_case("inline-axis")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+pub(super) fn parse_line_clamp(v: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<u32> {
+    if v.trim_ascii().eq_ignore_ascii_case("none") {
+        return Some(0);
+    }
+    let n = parse_integer(v, ctx, limits)?;
+    u32::try_from(n).ok().filter(|lines| *lines >= 1)
+}
+
+pub(super) fn parse_color_scheme(v: &str) -> Option<u8> {
+    let trimmed = v.trim_ascii();
+    if trimmed.eq_ignore_ascii_case("normal") {
+        return Some(0);
+    }
+    let mut bits = 0u8;
+    let mut seen_only = false;
+    let mut count = 0usize;
+    for token in trimmed.split_ascii_whitespace() {
+        count += 1;
+        if token.eq_ignore_ascii_case("light") {
+            bits |= COLOR_SCHEME_LIGHT;
+        } else if token.eq_ignore_ascii_case("dark") {
+            bits |= COLOR_SCHEME_DARK;
+        } else if token.eq_ignore_ascii_case("only") {
+            if seen_only {
+                return None;
+            }
+            seen_only = true;
+        } else if token.eq_ignore_ascii_case("normal")
+            || parse_css_wide(token).is_some()
+            || !token
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        {
+            return None;
+        }
+    }
+    (count > 0).then_some(bits)
+}
 
 pub(super) fn parse_container_type(v: &str) -> Option<u8> {
     let trimmed = v.trim_ascii();
@@ -736,20 +796,20 @@ pub(super) fn resolve_color_value(
 }
 
 const SYSTEM_COLORS: &[(&str, [u8; 4], [u8; 4])] = &[
-    ("canvas", [255, 255, 255, 255], [18, 18, 18, 255]),
-    ("canvastext", [0, 0, 0, 255], [255, 255, 255, 255]),
-    ("linktext", [0, 0, 238, 255], [0, 0, 238, 255]),
-    ("visitedtext", [85, 26, 139, 255], [85, 26, 139, 255]),
+    ("canvas", [255, 255, 255, 255], [30, 30, 30, 255]),
+    ("canvastext", [0, 0, 0, 255], [232, 232, 232, 255]),
+    ("linktext", [0, 0, 238, 255], [158, 158, 255, 255]),
+    ("visitedtext", [85, 26, 139, 255], [208, 173, 240, 255]),
     ("activetext", [255, 0, 0, 255], [255, 0, 0, 255]),
-    ("buttonface", [220, 220, 220, 255], [59, 59, 59, 255]),
-    ("buttontext", [0, 0, 0, 255], [255, 255, 255, 255]),
-    ("field", [255, 255, 255, 255], [59, 59, 59, 255]),
-    ("fieldtext", [0, 0, 0, 255], [255, 255, 255, 255]),
-    ("graytext", [109, 109, 109, 255], [160, 160, 160, 255]),
+    ("buttonface", [220, 220, 220, 255], [107, 107, 107, 255]),
+    ("buttontext", [0, 0, 0, 255], [245, 245, 245, 255]),
+    ("field", [255, 255, 255, 255], [45, 45, 45, 255]),
+    ("fieldtext", [0, 0, 0, 255], [240, 240, 240, 255]),
+    ("graytext", [109, 109, 109, 255], [155, 155, 155, 255]),
     ("highlight", [0, 120, 215, 255], [38, 79, 120, 255]),
     ("highlighttext", [255, 255, 255, 255], [255, 255, 255, 255]),
-    ("mark", [255, 255, 0, 255], [255, 255, 0, 255]),
-    ("marktext", [0, 0, 0, 255], [0, 0, 0, 255]),
+    ("mark", [255, 255, 0, 255], [102, 92, 0, 255]),
+    ("marktext", [0, 0, 0, 255], [255, 255, 255, 255]),
 ];
 
 fn system_color(name: &str, dark_mode: bool, fallback: Rgba8) -> Rgba8 {

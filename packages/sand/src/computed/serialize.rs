@@ -70,6 +70,25 @@ impl StylePool {
             "line-height" => fmt_line_height(style.line_height_px()),
             "text-align" => style.text_align.as_str().to_owned(),
             "white-space" => style.white_space.as_str().to_owned(),
+            "white-space-collapse" => WhiteSpaceCollapse::from_flags(style.flags)
+                .as_str()
+                .to_owned(),
+            "text-wrap" => fmt_text_wrap(style),
+            "text-wrap-mode" => TextWrapMode::from_flags(style.flags).as_str().to_owned(),
+            "text-wrap-style" => style.text_wrap.as_str().to_owned(),
+            "-webkit-box-orient" => if rare.box_orient_vertical {
+                "vertical"
+            } else {
+                "horizontal"
+            }
+            .to_owned(),
+            "-webkit-line-clamp" => {
+                if rare.line_clamp == 0 {
+                    "none".to_owned()
+                } else {
+                    rare.line_clamp.to_string()
+                }
+            }
             "z-index" => fmt_z_index(rare.z_index),
             "order" => rare.order.to_string(),
             "flex-direction" => rare.flex_direction.as_str().to_owned(),
@@ -172,6 +191,17 @@ fn fmt_color(color: Rgba8) -> String {
 
 fn fmt_opt_color(color: Option<Rgba8>) -> String {
     color.map_or_else(|| "currentcolor".to_owned(), fmt_color)
+}
+
+fn fmt_text_wrap(style: &ComputedBox) -> String {
+    let mode = TextWrapMode::from_flags(style.flags);
+    let style_word = style.text_wrap.as_str();
+    match (mode, style.text_wrap) {
+        (TextWrapMode::Wrap, TextWrapStyle::Auto) => "wrap".to_owned(),
+        (TextWrapMode::Nowrap, TextWrapStyle::Auto) => "nowrap".to_owned(),
+        (TextWrapMode::Wrap, _) => style_word.to_owned(),
+        (TextWrapMode::Nowrap, _) => format!("nowrap {style_word}"),
+    }
 }
 
 fn fmt_line_height(value: Option<f32>) -> String {

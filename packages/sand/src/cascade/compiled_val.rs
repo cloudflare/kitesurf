@@ -107,8 +107,6 @@ keyword_props! {
     (OverflowX | OverflowY) OverflowMode, Overflow, OVERFLOW_KEYWORDS: Visible Hidden Clip Scroll
         Auto;
     (TextAlign) TextAlign, TextAlign, TEXT_ALIGN_KEYWORDS: Start End Left Right Center Justify;
-    (WhiteSpace) WhiteSpaceMode, WhiteSpace, WHITE_SPACE_KEYWORDS: Normal Nowrap Pre PreWrap
-        PreLine BreakSpaces;
     (TextWrapStyle) TextWrapStyle, TextWrap, TEXT_WRAP_KEYWORDS: Auto Balance Pretty;
     (WordBreak) WordBreak, WordBreak, WORD_BREAK_KEYWORDS: Normal BreakAll KeepAll BreakWord;
     (OverflowWrap) OverflowWrap, OverflowWrap, OVERFLOW_WRAP_KEYWORDS: Normal BreakWord Anywhere;

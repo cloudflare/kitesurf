@@ -445,6 +445,8 @@ css_enums! {
     OverflowMode default Visible { Visible => "visible", Hidden => "hidden", Clip => "clip", Scroll => "scroll", Auto => "auto" };
     TextAlign default Start { Start => "start", End => "end", Left => "left", Right => "right", Center => "center", Justify => "justify" };
     WhiteSpaceMode default Normal { Normal => "normal", Nowrap => "nowrap", Pre => "pre", PreWrap => "pre-wrap", PreLine => "pre-line", BreakSpaces => "break-spaces" };
+    WhiteSpaceCollapse default Collapse { Collapse => "collapse", Preserve => "preserve", PreserveBreaks => "preserve-breaks", BreakSpaces => "break-spaces", PreserveSpaces => "preserve-spaces" };
+    TextWrapMode default Wrap { Wrap => "wrap", Nowrap => "nowrap" };
     TextWrapStyle default Auto { Auto => "auto", Balance => "balance", Pretty => "pretty" };
     WordBreak default Normal { Normal => "normal", BreakAll => "break-all", KeepAll => "keep-all", BreakWord => "break-word" };
     OverflowWrap default Normal { Normal => "normal", BreakWord => "break-word", Anywhere => "anywhere" };
@@ -483,6 +485,8 @@ identity_ops!(
     OverflowMode,
     TextAlign,
     WhiteSpaceMode,
+    WhiteSpaceCollapse,
+    TextWrapMode,
     TextWrapStyle,
     WordBreak,
     OverflowWrap,
@@ -500,6 +504,28 @@ identity_ops!(
     ListStyleType,
     BlendMode
 );
+
+impl WhiteSpaceCollapse {
+    pub fn from_flags(flags: u32) -> Self {
+        match (flags >> FLAG_WS_COLLAPSE_SHIFT) & 0b111 {
+            1 => Self::Preserve,
+            2 => Self::PreserveBreaks,
+            3 => Self::BreakSpaces,
+            4 => Self::PreserveSpaces,
+            _ => Self::Collapse,
+        }
+    }
+}
+
+impl TextWrapMode {
+    pub fn from_flags(flags: u32) -> Self {
+        if flags & FLAG_WS_NOWRAP != 0 {
+            Self::Nowrap
+        } else {
+            Self::Wrap
+        }
+    }
+}
 
 /// One link in a copy-on-write custom property chain.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -564,9 +590,23 @@ impl Hash for EffectsStyle {
 
 /// Marks a font-size that still tracks the default rather than an explicit declaration.
 pub const FLAG_FONT_SIZE_DEFAULT: u32 = 1 << 15;
+/// Bits 0..2 hold white-space-collapse; bit 3 is text-wrap-mode nowrap.
+pub const FLAG_WS_COLLAPSE_SHIFT: u32 = 0;
+pub const FLAG_WS_COLLAPSE_MASK: u32 = 0b111 << FLAG_WS_COLLAPSE_SHIFT;
+pub const FLAG_WS_NOWRAP: u32 = 1 << 3;
+/// Bits 4..5 hold the used color-scheme light/dark flags.
+pub const FLAG_COLOR_SCHEME_SHIFT: u32 = 4;
+pub const FLAG_COLOR_SCHEME_MASK: u32 = 0b11 << FLAG_COLOR_SCHEME_SHIFT;
+pub const COLOR_SCHEME_LIGHT: u8 = 1;
+pub const COLOR_SCHEME_DARK: u8 = 2;
+/// Set while display is an authored -webkit-box or -webkit-inline-box.
+pub const FLAG_WEBKIT_BOX: u32 = 1 << 6;
 
 /// Bits copied from the parent box: the properties they encode inherit.
 pub(crate) const INHERITED_FLAGS: u32 = FLAG_FONT_SIZE_DEFAULT
+    | FLAG_WS_COLLAPSE_MASK
+    | FLAG_WS_NOWRAP
+    | FLAG_COLOR_SCHEME_MASK
     | (1 << 12)
     | (1 << 13)
     | (1 << 17)
@@ -685,6 +725,7 @@ style_struct! {
         column_count: u16 = 0, column_width: Option<f32> = None,
         orphans: u8 = 2, widows: u8 = 2, grid: GridStyleId = GridStyleId(0),
         container_type: u8 = 0, container_name: FontFamilyId = FontFamilyId(0),
+        box_orient_vertical: bool = false, line_clamp: u32 = 0,
     }
 }
 

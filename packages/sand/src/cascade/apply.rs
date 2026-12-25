@@ -20,9 +20,12 @@ use crate::computed::grid::{self, GridLine, GridStyle, GridTrackList, TrackListI
 use crate::computed::shadows_transforms::{parse_box_shadows, parse_text_shadows, parse_transform_list};
 use crate::computed::{
     AlignValue, BorderStyle, ComputedBox, CssomExtra, CustomPropsId, DisplayMode, EffectsStyle,
-    EffectsStyleId, FloatSide, FontFamilyId, GenericFamily, GridStyleId, LengthPct, LengthPctAuto,
-    LineHeightValue, OverflowMode, PaintStyle, PositionKind, RareLayout, Rgba8, StyleId, StylePool,
-    TextAlign as TextAlignValue, FLAG_FONT_SIZE_DEFAULT,
+    EffectsStyleId, FlexDirection, FloatSide, FontFamilyId, GenericFamily, GridStyleId, LengthPct,
+    LengthPctAuto, LineHeightValue, OverflowMode, PaintStyle, PositionKind, RareLayout, Rgba8,
+    StyleId, StylePool, TextAlign as TextAlignValue, TextWrapMode as TextWrapModeValue,
+    WhiteSpaceCollapse as WhiteSpaceCollapseValue, WhiteSpaceMode, COLOR_SCHEME_DARK,
+    COLOR_SCHEME_LIGHT, FLAG_COLOR_SCHEME_MASK, FLAG_COLOR_SCHEME_SHIFT, FLAG_FONT_SIZE_DEFAULT,
+    FLAG_WEBKIT_BOX, FLAG_WS_COLLAPSE_MASK, FLAG_WS_COLLAPSE_SHIFT, FLAG_WS_NOWRAP,
 };
 use crate::cssom::PropertyRegistry;
 use crate::limits::StyleLimits;
@@ -204,6 +207,51 @@ impl<'s> ApplyState<'s> {
             .get_or_insert_with(|| pool.cssom_extra(id).clone())
     }
 
+    fn adjust_webkit_box(&mut self, pool: &StylePool) {
+        if self.box_style.flags & FLAG_WEBKIT_BOX == 0 {
+            return;
+        }
+        let rare = match self.cold.rare.as_ref() {
+            Some(rare) => *rare,
+            None => *pool.rare_layout(self.box_style.rare_layout),
+        };
+        let inline = match self.box_style.display {
+            DisplayMode::Flex => false,
+            DisplayMode::InlineFlex => true,
+            _ => return,
+        };
+        if rare.box_orient_vertical && rare.line_clamp != 0 {
+            self.box_style.display = if inline {
+                DisplayMode::InlineBlock
+            } else {
+                DisplayMode::FlowRoot
+            };
+            self.box_style.flags &= !FLAG_WEBKIT_BOX;
+            return;
+        }
+        let direction = if rare.box_orient_vertical {
+            FlexDirection::Column
+        } else {
+            FlexDirection::Row
+        };
+        if rare.flex_direction != direction {
+            self.rare_mut(pool).flex_direction = direction;
+        }
+    }
+
+    fn effective_env(&self, mut env: ResolveEnv) -> ResolveEnv {
+        let bits = (self.box_style.flags & FLAG_COLOR_SCHEME_MASK) >> FLAG_COLOR_SCHEME_SHIFT;
+        let light = bits & u32::from(COLOR_SCHEME_LIGHT) != 0;
+        let dark = bits & u32::from(COLOR_SCHEME_DARK) != 0;
+        let used_dark = if dark != light {
+            dark
+        } else {
+            dark && env.dark_mode
+        };
+        env.dark_mode = used_dark;
+        env
+    }
+
     #[cold]
     #[inline(never)]
     fn rollback_target<'a>(
@@ -310,6 +358,10 @@ impl<'s> ApplyState<'s> {
     }
 
     fn finish(&mut self, pool: &mut StylePool) -> StyleId {
+        self.box_style.white_space = white_space_mode(
+            WhiteSpaceCollapseValue::from_flags(self.box_style.flags),
+            TextWrapModeValue::from_flags(self.box_style.flags),
+        );
         self.pair_overflow_axes();
         let touched = self.cold.is_touched();
         if touched {
@@ -328,6 +380,7 @@ impl<'s> ApplyState<'s> {
         if blockified != self.box_style.display && (abs_or_float || self.parent_flex_grid) {
             self.box_style.display = blockified;
         }
+        self.adjust_webkit_box(pool);
         if self.box_style.paint.0 != 0 || touched {
             let (border_none, outline_none, outline_width) = {
                 let paint = self.paint_ref(pool);
@@ -488,6 +541,7 @@ pub(crate) fn apply_declarations_with_scratch<'a>(
             &mut cache,
         );
     }
+    let env = state.effective_env(env);
     for (idx, decl) in winners.iter().enumerate() {
         if decl.property == PropertyId::Custom || is_early_prop(decl.property) {
             continue;
@@ -798,6 +852,7 @@ fn is_early_prop(prop: PropertyId) -> bool {
             | PropertyId::Direction
             | PropertyId::FontSize
             | PropertyId::FontFamily
+            | PropertyId::ColorScheme
     )
 }
 
@@ -826,6 +881,37 @@ pub(crate) fn is_flex_grid(display: DisplayMode) -> bool {
         display,
         DisplayMode::Flex | DisplayMode::InlineFlex | DisplayMode::Grid | DisplayMode::InlineGrid
     )
+}
+
+fn white_space_mode(collapse: WhiteSpaceCollapseValue, wrap: TextWrapModeValue) -> WhiteSpaceMode {
+    match (collapse, wrap) {
+        (WhiteSpaceCollapseValue::Collapse, TextWrapModeValue::Wrap) => WhiteSpaceMode::Normal,
+        (WhiteSpaceCollapseValue::Collapse, TextWrapModeValue::Nowrap) => WhiteSpaceMode::Nowrap,
+        (WhiteSpaceCollapseValue::Preserve, TextWrapModeValue::Wrap) => WhiteSpaceMode::PreWrap,
+        (WhiteSpaceCollapseValue::Preserve, TextWrapModeValue::Nowrap) => WhiteSpaceMode::Pre,
+        (WhiteSpaceCollapseValue::PreserveBreaks, TextWrapModeValue::Wrap) => {
+            WhiteSpaceMode::PreLine
+        }
+        (WhiteSpaceCollapseValue::PreserveBreaks, TextWrapModeValue::Nowrap) => WhiteSpaceMode::Pre,
+        (WhiteSpaceCollapseValue::BreakSpaces, _) => WhiteSpaceMode::BreakSpaces,
+        (WhiteSpaceCollapseValue::PreserveSpaces, TextWrapModeValue::Wrap) => {
+            WhiteSpaceMode::PreWrap
+        }
+        (WhiteSpaceCollapseValue::PreserveSpaces, TextWrapModeValue::Nowrap) => WhiteSpaceMode::Pre,
+    }
+}
+
+fn set_ws_collapse(flags: &mut u32, value: WhiteSpaceCollapseValue) {
+    *flags = (*flags & !FLAG_WS_COLLAPSE_MASK) | (u32::from(value as u8) << FLAG_WS_COLLAPSE_SHIFT);
+}
+
+fn set_ws_mode(flags: &mut u32, value: TextWrapModeValue) {
+    let bit = if value == TextWrapModeValue::Nowrap {
+        FLAG_WS_NOWRAP
+    } else {
+        0
+    };
+    *flags = (*flags & !FLAG_WS_NOWRAP) | bit;
 }
 
 fn blockify_display(display: DisplayMode) -> DisplayMode {
@@ -1087,6 +1173,13 @@ fn apply_early_resolved(
             state.box_style.font_family = pool.intern_font_families(names);
             state.box_style.generic_family = generic;
         }
+        PropertyId::ColorScheme => {
+            if let Some(bits) = parse::parse_color_scheme(resolved) {
+                let mask = FLAG_COLOR_SCHEME_MASK;
+                state.box_style.flags =
+                    (state.box_style.flags & !mask) | (u32::from(bits) << FLAG_COLOR_SCHEME_SHIFT);
+            }
+        }
         _ => {}
     }
 }
@@ -1147,7 +1240,11 @@ fn apply_compiled(
         Auto | Normal | MinContent | MaxContent | FitContent => {
             apply_compiled_keyword(s, prop, value, pool)
         }
-        Display(x) => set(&mut s.box_style.display, x),
+        Display(x) => {
+            s.box_style.display = x;
+            s.box_style.flags &= !FLAG_WEBKIT_BOX;
+            true
+        }
         Position(x) => set(&mut s.box_style.position, x),
         Float(x) => set(&mut s.box_style.float, x),
         Clear(x) => set(&mut s.box_style.clear, x),
@@ -1601,7 +1698,11 @@ fn copy_property(
 ) {
     use PropertyId::*;
     match prop {
-        Display => s.box_style.display = b.display,
+        Display => {
+            s.box_style.display = b.display;
+            let mask = FLAG_WEBKIT_BOX;
+            s.box_style.flags = (s.box_style.flags & !mask) | (b.flags & mask);
+        }
         Position => s.box_style.position = b.position,
         Float => s.box_style.float = b.float,
         Clear => s.box_style.clear = b.clear,
@@ -1658,7 +1759,18 @@ fn copy_property(
         FontWeight => s.box_style.font_weight = b.font_weight,
         FontStyle => s.box_style.font_style = b.font_style,
         TextAlign => s.box_style.text_align = b.text_align,
-        WhiteSpace => s.box_style.white_space = b.white_space,
+        WhiteSpaceCollapse => {
+            let mask = FLAG_WS_COLLAPSE_MASK;
+            s.box_style.flags = (s.box_style.flags & !mask) | (b.flags & mask);
+        }
+        TextWrapMode => {
+            let mask = FLAG_WS_NOWRAP;
+            s.box_style.flags = (s.box_style.flags & !mask) | (b.flags & mask);
+        }
+        ColorScheme => {
+            let mask = FLAG_COLOR_SCHEME_MASK;
+            s.box_style.flags = (s.box_style.flags & !mask) | (b.flags & mask);
+        }
         TextWrapStyle => s.box_style.text_wrap = b.text_wrap,
         WordBreak => s.box_style.word_break = b.word_break,
         OverflowWrap => s.box_style.overflow_wrap = b.overflow_wrap,
@@ -1727,6 +1839,12 @@ fn copy_rare_or_paint(
         }
         FlexWrap => {
             s.rare_mut(pool).flex_wrap = r.flex_wrap;
+        }
+        BoxOrient => {
+            s.rare_mut(pool).box_orient_vertical = r.box_orient_vertical;
+        }
+        LineClamp => {
+            s.rare_mut(pool).line_clamp = r.line_clamp;
         }
         FlexGrow => {
             s.rare_mut(pool).flex_grow = r.flex_grow;
@@ -1930,8 +2048,13 @@ fn apply_one(
     use PropertyId::*;
     match prop {
         Display => {
-            if let Some(x) = parse::parse_display(v) {
+            if let Some((x, webkit_box)) = parse::parse_display(v) {
                 s.box_style.display = x;
+                if webkit_box {
+                    s.box_style.flags |= FLAG_WEBKIT_BOX;
+                } else {
+                    s.box_style.flags &= !FLAG_WEBKIT_BOX;
+                }
             }
         }
         Position => {
@@ -2051,9 +2174,14 @@ fn apply_one(
                 s.box_style.text_align = x;
             }
         }
-        WhiteSpace => {
-            if let Some(x) = parse::parse_white_space(v) {
-                s.box_style.white_space = x;
+        WhiteSpaceCollapse => {
+            if let Some(x) = parse::parse_white_space_collapse(v) {
+                set_ws_collapse(&mut s.box_style.flags, x);
+            }
+        }
+        TextWrapMode => {
+            if let Some(x) = parse::parse_text_wrap_mode(v) {
+                set_ws_mode(&mut s.box_style.flags, x);
             }
         }
         TextWrapStyle => {
@@ -2184,6 +2312,16 @@ fn apply_rare_or_paint(
         FlexDirection => {
             if let Some(x) = parse::parse_flex_direction(v) {
                 s.rare_mut(pool).flex_direction = x;
+            }
+        }
+        BoxOrient => {
+            if let Some(x) = parse::parse_box_orient(v) {
+                s.rare_mut(pool).box_orient_vertical = x;
+            }
+        }
+        LineClamp => {
+            if let Some(x) = parse::parse_line_clamp(v, ctx, limits) {
+                s.rare_mut(pool).line_clamp = x;
             }
         }
         FlexWrap => {
@@ -2466,7 +2604,7 @@ fn apply_extras(
     ctx: &EvalContext,
     env: ResolveEnv,
     limits: &StyleLimits,
-    pool: &StylePool,
+    pool: &mut StylePool,
 ) {
     use PropertyId::*;
     match prop {
@@ -2530,7 +2668,7 @@ fn apply_extras(
                 s.effects_mut(pool).background_images = x;
             }
         }
-        ClipPath => match parse_clip_path(v, ctx, limits) {
+        ClipPath => match parse_clip_path(v, ctx, limits, pool) {
             Some(x) if x != ClipPathSpec::None => s.effects_mut(pool).clip_path = Some(x),
             _ => {}
         },
@@ -2641,7 +2779,7 @@ fn apply_column_width(
 mod tests {
     use super::*;
     use crate::cascade::{resolve_document, DocumentStyles};
-    use crate::computed::{ClearSide, Direction};
+    use crate::computed::{ClearSide, Direction, TextWrapStyle};
     use crate::dom::{DefaultFontMetrics, DefaultMediaEnv, DomView, TestDom};
 
     fn style(css: &str) -> (DocumentStyles, StyleId, ComputedBox) {
@@ -2713,6 +2851,189 @@ mod tests {
         assert!(matches!(rare.padding[0], LengthPct::Expr(_)));
         let css = "div { width: 50px; width: min(10px, 5); }";
         assert_eq!(style(css).2.width, LengthPctAuto::Px(50.0));
+    }
+
+    #[test]
+    fn webkit_box_line_clamp_and_orient() {
+        let flow =
+            style("div { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2 }")
+                .2;
+        assert_eq!(flow.display, DisplayMode::FlowRoot);
+        let inline = style(
+            "div { display:-webkit-inline-box; -webkit-box-orient:vertical; -webkit-line-clamp:2 }",
+        )
+        .2;
+        assert_eq!(inline.display, DisplayMode::InlineBlock);
+        for css in [
+            "div { display:-webkit-box; -webkit-box-orient:vertical }",
+            "div { display:-webkit-box; -webkit-line-clamp:2 }",
+            "div { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:none }",
+            "div { display:flex; -webkit-box-orient:vertical; -webkit-line-clamp:2 }",
+        ] {
+            assert_eq!(style(css).2.display, DisplayMode::Flex, "{css}");
+        }
+        let vertical =
+            style("div { display:-webkit-box; -webkit-box-orient:vertical; flex-direction:row }");
+        assert_eq!(
+            vertical
+                .0
+                .pool
+                .rare_layout(vertical.2.rare_layout)
+                .flex_direction,
+            FlexDirection::Column
+        );
+        let horizontal = style("div { display:-webkit-box; flex-direction:column }");
+        assert_eq!(
+            horizontal
+                .0
+                .pool
+                .rare_layout(horizontal.2.rare_layout)
+                .flex_direction,
+            FlexDirection::Row
+        );
+        let clamped = style("div { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; flex-direction:column }");
+        assert_eq!(
+            clamped
+                .0
+                .pool
+                .rare_layout(clamped.2.rare_layout)
+                .flex_direction,
+            FlexDirection::Column
+        );
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let parent = dom.create_element("div");
+        dom.set_attr(parent, "style", "display:flex");
+        dom.append_child(root, parent);
+        let child = dom.create_element("div");
+        dom.set_attr(
+            child,
+            "style",
+            "display:-webkit-inline-box; -webkit-box-orient:vertical; -webkit-line-clamp:2",
+        );
+        dom.append_child(parent, child);
+        let config = crate::limits::SandConfig::default();
+        let styles = resolve_document(
+            &dom,
+            &DefaultMediaEnv::default(),
+            &DefaultFontMetrics,
+            &config,
+            &[],
+        );
+        let b = *styles.pool.get(styles.style_for(child.as_usize()));
+        assert_eq!(b.display, DisplayMode::FlowRoot);
+    }
+
+    #[test]
+    fn white_space_and_text_wrap_longhands() {
+        let cases = [
+            (
+                "div { white-space: pre-wrap; text-wrap: nowrap }",
+                WhiteSpaceMode::Pre,
+            ),
+            (
+                "div { text-wrap: nowrap; white-space: pre-wrap }",
+                WhiteSpaceMode::PreWrap,
+            ),
+            (
+                "div { white-space: pre; text-wrap: balance }",
+                WhiteSpaceMode::PreWrap,
+            ),
+            ("div { text-wrap: nowrap }", WhiteSpaceMode::Nowrap),
+            (
+                "div { --x: pre-wrap; white-space: var(--x); text-wrap: nowrap }",
+                WhiteSpaceMode::Pre,
+            ),
+            (
+                "div { white-space: initial; text-wrap: nowrap }",
+                WhiteSpaceMode::Nowrap,
+            ),
+        ];
+        for (css, expected) in cases {
+            assert_eq!(style(css).2.white_space, expected, "{css}");
+        }
+        let balanced = style("div { white-space: pre; text-wrap: balance }");
+        assert_eq!(balanced.2.text_wrap, TextWrapStyle::Balance);
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let parent = dom.create_element("div");
+        dom.set_attr(parent, "style", "white-space: nowrap");
+        dom.append_child(root, parent);
+        let child = dom.create_element("div");
+        dom.set_attr(child, "style", "text-wrap: wrap");
+        dom.append_child(parent, child);
+        let config = crate::limits::SandConfig::default();
+        let styles = resolve_document(
+            &dom,
+            &DefaultMediaEnv::default(),
+            &DefaultFontMetrics,
+            &config,
+            &[],
+        );
+        let b = *styles.pool.get(styles.style_for(child.as_usize()));
+        assert_eq!(b.white_space, WhiteSpaceMode::Normal);
+        let (styles, id, _) = style("div { white-space: pre-wrap; text-wrap: balance }");
+        assert_eq!(
+            styles.pool.serialize_property(id, "white-space").as_deref(),
+            Some("pre-wrap")
+        );
+        assert_eq!(
+            styles.pool.serialize_property(id, "text-wrap").as_deref(),
+            Some("balance")
+        );
+    }
+
+    #[test]
+    fn color_scheme_drives_system_colors() {
+        let ua = "button { color: ButtonText; background-color: ButtonFace; }";
+        let config = crate::limits::SandConfig {
+            ua_stylesheet: ua.to_owned(),
+            ..Default::default()
+        };
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let dk = dom.create_element("div");
+        dom.set_attr(dk, "id", "dk");
+        dom.append_child(root, dk);
+        let button = dom.create_element("button");
+        dom.append_child(dk, button);
+        let styles = resolve_document(
+            &dom,
+            &DefaultMediaEnv::default(),
+            &DefaultFontMetrics,
+            &config,
+            &["#dk { color-scheme: dark }"],
+        );
+        let b = *styles.pool.get(styles.style_for(button.as_usize()));
+        let paint = styles.pool.paint(b.paint);
+        assert_eq!(paint.color, Rgba8::rgba(245, 245, 245, 255));
+        assert_eq!(paint.background_color, Rgba8::rgba(107, 107, 107, 255));
+        let direct = dom.create_element("button");
+        dom.set_attr(
+            direct,
+            "style",
+            "color: ButtonText; background-color: ButtonFace; color-scheme: dark",
+        );
+        dom.append_child(root, direct);
+        let styles = resolve_document(
+            &dom,
+            &DefaultMediaEnv::default(),
+            &DefaultFontMetrics,
+            &config,
+            &[],
+        );
+        let b = *styles.pool.get(styles.style_for(direct.as_usize()));
+        assert_eq!(
+            styles.pool.paint(b.paint).color,
+            Rgba8::rgba(245, 245, 245, 255)
+        );
+        let media = DefaultMediaEnv {
+            dark: true,
+            ..Default::default()
+        };
+        let styles = resolve_document(&dom, &media, &DefaultFontMetrics, &config, &[]);
+        let b = *styles.pool.get(styles.style_for(button.as_usize()));
+        assert_eq!(styles.pool.paint(b.paint).color, Rgba8::BLACK);
     }
 
     #[test]

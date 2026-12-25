@@ -35,6 +35,8 @@ macro_rules! properties {
 }
 
 properties! {
+    BoxOrient "-webkit-box-orient" false Keyword;
+    LineClamp "-webkit-line-clamp" false Integer;
     AlignContent "align-content" false Keyword;
     AlignItems "align-items" false Keyword;
     AlignSelf "align-self" false Keyword;
@@ -79,6 +81,7 @@ properties! {
     Clear "clear" false Keyword;
     ClipPath "clip-path" false Raw;
     Color "color" true Color;
+    ColorScheme "color-scheme" true Keyword;
     ColumnCount "column-count" false Integer;
     ColumnGap "column-gap" false LengthPct;
     ColumnWidth "column-width" false LengthPct;
@@ -173,12 +176,13 @@ properties! {
     TextOrientation "text-orientation" true Keyword;
     TextShadow "text-shadow" true Shadow;
     TextTransform "text-transform" true Keyword;
+    TextWrapMode "text-wrap-mode" true Keyword;
     TextWrapStyle "text-wrap-style" true Keyword;
     Top "top" false LengthPctAuto;
     Transform "transform" false Raw;
     VerticalAlign "vertical-align" false LengthPctAuto;
     Visibility "visibility" true Keyword;
-    WhiteSpace "white-space" true Keyword;
+    WhiteSpaceCollapse "white-space-collapse" true Keyword;
     Widows "widows" true Integer;
     Width "width" false LengthPctAuto;
     WordBreak "word-break" true Keyword;
@@ -231,6 +235,8 @@ pub enum ShorthandId {
     PlaceSelf,
     Outline,
     TextDecoration,
+    TextWrap,
+    WhiteSpace,
     ListStyle,
     GridGap,
     MarginBlock,
@@ -327,6 +333,8 @@ static SHORTHANDS: &[(&str, ShorthandId)] = &[
     ("place-self", ShorthandId::PlaceSelf),
     ("outline", ShorthandId::Outline),
     ("text-decoration", ShorthandId::TextDecoration),
+    ("text-wrap", ShorthandId::TextWrap),
+    ("white-space", ShorthandId::WhiteSpace),
     ("list-style", ShorthandId::ListStyle),
     ("grid-gap", ShorthandId::GridGap),
     ("margin-block", ShorthandId::MarginBlock),
@@ -409,7 +417,8 @@ fn property_buckets() -> &'static [(usize, usize); 26] {
 fn property_id_for_lower(lower: &str) -> Option<PropertyId> {
     match lower {
         "word-wrap" => return Some(OverflowWrap),
-        "text-wrap" => return Some(TextWrapStyle),
+        "-webkit-box-orient" | "-moz-box-orient" => return Some(BoxOrient),
+        "-webkit-line-clamp" | "line-clamp" => return Some(LineClamp),
         "grid-column-gap" => return Some(ColumnGap),
         "grid-row-gap" => return Some(RowGap),
         _ => {}
@@ -463,6 +472,7 @@ pub fn lookup_shorthand(name: &str) -> Option<ShorthandId> {
         (8, b'o') => &[("overflow", Overflow)],
         (9, b'f') => &[("flex-flow", FlexFlow)],
         (9, b'g') => &[("grid-area", GridArea)],
+        (9, b't') => &[("text-wrap", TextWrap)],
         (10, b'b') => &[("border-top", BorderTop), ("background", Background)],
         (10, b'l') => &[("list-style", ListStyle)],
         (10, b'p') => &[("place-self", PlaceSelf)],
@@ -470,6 +480,7 @@ pub fn lookup_shorthand(name: &str) -> Option<ShorthandId> {
         (11, b'g') => &[("grid-column", GridColumn)],
         (11, b'i') => &[("inset-block", InsetBlock)],
         (11, b'p') => &[("place-items", PlaceItems)],
+        (11, b'w') => &[("white-space", WhiteSpace)],
         (12, b'b') => &[
             ("border-width", BorderWidth),
             ("border-style", BorderStyle),
@@ -616,6 +627,14 @@ mod tests {
         assert_eq!(lookup_property("grid-column-gap"), Some(ColumnGap));
         assert_eq!(lookup_property("grid-row-gap"), Some(RowGap));
         assert_eq!(lookup_shorthand("grid-gap"), Some(ShorthandId::GridGap));
+        assert_eq!(
+            lookup_shorthand("white-space"),
+            Some(ShorthandId::WhiteSpace)
+        );
+        assert_eq!(lookup_shorthand("text-wrap"), Some(ShorthandId::TextWrap));
+        assert_eq!(lookup_property("line-clamp"), Some(LineClamp));
+        assert_eq!(lookup_property("-webkit-line-clamp"), Some(LineClamp));
+        assert_eq!(lookup_property("-moz-box-orient"), Some(BoxOrient));
         let edges = [
             ("border-block-start", ShorthandId::BorderBlockStart),
             ("border-block-end", ShorthandId::BorderBlockEnd),

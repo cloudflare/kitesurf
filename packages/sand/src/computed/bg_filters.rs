@@ -7,9 +7,11 @@
 use smallvec::SmallVec;
 
 use crate::computed::types::{LengthPct, Rgba8};
+use crate::computed::StylePool;
 use crate::limits::StyleLimits;
 use crate::values::calc::{
-    EvalContext, ResolvedLengthPct, parse_length_or_pct, strip_prefix_ci, strip_suffix_ci,
+    CalcLength, EvalContext, ResolvedLengthPct, parse_length_or_pct, parse_length_or_pct_tree,
+    strip_prefix_ci, strip_suffix_ci,
 };
 use crate::values::color::{ColorValue, parse_color};
 
@@ -361,12 +363,33 @@ fn stop(part: &str, env: &Env) -> Option<GradientStop> {
     (parsed.is_some() || position.is_some()).then_some(GradientStop { color, position })
 }
 
+fn clip_radius(token: &str, env: &Env, pool: &mut StylePool) -> Option<LengthPct> {
+    if let Some(CalcLength::Expr(node)) = parse_length_or_pct_tree(token, env.0, env.2) {
+        return Some(LengthPct::Expr(pool.intern_calc_expr(node.non_negative())));
+    }
+    clip_length(token, env, pool)
+}
+
+fn clip_length(token: &str, env: &Env, pool: &mut StylePool) -> Option<LengthPct> {
+    let s = token.trim_ascii();
+    if s == "0" || s == "-0" {
+        return Some(LengthPct::Px(0.0));
+    }
+    Some(match parse_length_or_pct_tree(s, env.0, env.2)? {
+        CalcLength::Px(px) => LengthPct::Px(px),
+        CalcLength::Pct(pct) => LengthPct::Pct(pct),
+        CalcLength::Calc { px, pct } => LengthPct::Calc { px, pct },
+        CalcLength::Expr(node) => LengthPct::Expr(pool.intern_calc_expr(node)),
+    })
+}
+
 #[cold]
 #[inline(never)]
 pub fn parse_clip_path(
     input: &str,
     ctx: &EvalContext,
     limits: &StyleLimits,
+    pool: &mut StylePool,
 ) -> Option<ClipPathSpec> {
     let trimmed = input.trim_ascii();
     if trimmed.eq_ignore_ascii_case("none") {
@@ -375,15 +398,15 @@ pub fn parse_clip_path(
     let (name, args) = function(trimmed)?;
     let env = Env(ctx, false, limits);
     if name.eq_ignore_ascii_case("inset") {
-        inset(args, &env)
+        inset(args, &env, pool)
     } else if name.eq_ignore_ascii_case("rect") {
-        rect(args, &env)
+        rect(args, &env, pool)
     } else if name.eq_ignore_ascii_case("circle") {
-        circle(args, &env)
+        circle(args, &env, pool)
     } else if name.eq_ignore_ascii_case("ellipse") {
-        ellipse(args, &env)
+        ellipse(args, &env, pool)
     } else if name.eq_ignore_ascii_case("polygon") {
-        polygon(args, &env)
+        polygon(args, &env, pool)
     } else {
         None
     }
@@ -391,14 +414,14 @@ pub fn parse_clip_path(
 
 #[cold]
 #[inline(never)]
-fn inset(args: &str, env: &Env) -> Option<ClipPathSpec> {
+fn inset(args: &str, env: &Env, pool: &mut StylePool) -> Option<ClipPathSpec> {
     let tokens = split(args, env, Sep::Whitespace)?;
     let round = tokens
         .iter()
         .position(|token| token.eq_ignore_ascii_case("round"));
     let parsed: Vec<LengthPct> = tokens[..round.unwrap_or(tokens.len())]
         .iter()
-        .map(|token| length(token, env))
+        .map(|token| clip_length(token, env, pool))
         .collect::<Option<_>>()?;
     let edges = match parsed.as_slice() {
         [a] => [*a; 4],
@@ -408,7 +431,7 @@ fn inset(args: &str, env: &Env) -> Option<ClipPathSpec> {
         _ => return None,
     };
     let radius = match round {
-        Some(index) => Some(length(tokens.get(index + 1)?, env)?),
+        Some(index) => Some(clip_radius(tokens.get(index + 1)?, env, pool)?),
         None => None,
     };
     Some(ClipPathSpec::Inset { edges, radius })
@@ -416,7 +439,7 @@ fn inset(args: &str, env: &Env) -> Option<ClipPathSpec> {
 
 #[cold]
 #[inline(never)]
-fn rect(args: &str, env: &Env) -> Option<ClipPathSpec> {
+fn rect(args: &str, env: &Env, pool: &mut StylePool) -> Option<ClipPathSpec> {
     let tokens = split(args, env, Sep::Whitespace)?;
     let normalized: Vec<&str> = tokens
         .iter()
@@ -428,7 +451,7 @@ fn rect(args: &str, env: &Env) -> Option<ClipPathSpec> {
             }
         })
         .collect();
-    let ClipPathSpec::Inset { edges, radius } = inset(&normalized.join(" "), env)? else {
+    let ClipPathSpec::Inset { edges, radius } = inset(&normalized.join(" "), env, pool)? else {
         return None;
     };
     Some(ClipPathSpec::Rect { edges, radius })
@@ -436,8 +459,8 @@ fn rect(args: &str, env: &Env) -> Option<ClipPathSpec> {
 
 #[cold]
 #[inline(never)]
-fn circle(args: &str, env: &Env) -> Option<ClipPathSpec> {
-    let mut radii = shape_radii(args, env)?.into_iter();
+fn circle(args: &str, env: &Env, pool: &mut StylePool) -> Option<ClipPathSpec> {
+    let mut radii = shape_radii(args, env, pool)?.into_iter();
     let radius = radii.next().flatten();
     radii
         .next()
@@ -447,8 +470,8 @@ fn circle(args: &str, env: &Env) -> Option<ClipPathSpec> {
 
 #[cold]
 #[inline(never)]
-fn ellipse(args: &str, env: &Env) -> Option<ClipPathSpec> {
-    let mut radii = shape_radii(args, env)?.into_iter();
+fn ellipse(args: &str, env: &Env, pool: &mut StylePool) -> Option<ClipPathSpec> {
+    let mut radii = shape_radii(args, env, pool)?.into_iter();
     let rx = radii.next().flatten();
     let ry = radii.next().flatten();
     radii
@@ -459,7 +482,7 @@ fn ellipse(args: &str, env: &Env) -> Option<ClipPathSpec> {
 
 #[cold]
 #[inline(never)]
-fn shape_radii(args: &str, env: &Env) -> Option<Vec<Option<LengthPct>>> {
+fn shape_radii(args: &str, env: &Env, pool: &mut StylePool) -> Option<Vec<Option<LengthPct>>> {
     let tokens = split(args, env, Sep::Whitespace)?;
     let mut radii = Vec::new();
     for token in tokens
@@ -471,7 +494,7 @@ fn shape_radii(args: &str, env: &Env) -> Option<Vec<Option<LengthPct>>> {
         radii.push(if extent {
             None
         } else {
-            Some(length(token, env)?)
+            Some(clip_radius(token, env, pool)?)
         });
     }
     Some(radii)
@@ -479,7 +502,7 @@ fn shape_radii(args: &str, env: &Env) -> Option<Vec<Option<LengthPct>>> {
 
 #[cold]
 #[inline(never)]
-fn polygon(args: &str, env: &Env) -> Option<ClipPathSpec> {
+fn polygon(args: &str, env: &Env, pool: &mut StylePool) -> Option<ClipPathSpec> {
     let parts = split(args, env, Sep::Comma)?;
     let first = parts.first()?.trim_ascii();
     let skip =
@@ -488,7 +511,10 @@ fn polygon(args: &str, env: &Env) -> Option<ClipPathSpec> {
     for part in &parts[skip..] {
         let tokens = split(part, env, Sep::Whitespace)?;
         (tokens.len() == 2).then_some(())?;
-        points.push((length(tokens[0], env)?, length(tokens[1], env)?));
+        points.push((
+            clip_length(tokens[0], env, pool)?,
+            clip_length(tokens[1], env, pool)?,
+        ));
     }
     (!points.is_empty()).then_some(ClipPathSpec::Polygon { points })
 }
@@ -565,7 +591,13 @@ mod tests {
     }
 
     fn clip(input: &str) -> Option<ClipPathSpec> {
-        parse_clip_path(input, &EvalContext::default(), &StyleLimits::default())
+        let mut pool = StylePool::new();
+        parse_clip_path(
+            input,
+            &EvalContext::default(),
+            &StyleLimits::default(),
+            &mut pool,
+        )
     }
 
     #[test]
@@ -662,5 +694,66 @@ mod tests {
             Some(ClipPathSpec::Polygon { points }) if points.len() == 3
                 && points[0] == (LengthPct::Pct(50.0), LengthPct::Px(0.0))
         ));
+    }
+
+    #[test]
+    fn parses_clip_path_math_expressions() {
+        let mut pool = StylePool::new();
+        let (ctx, limits) = (EvalContext::default(), StyleLimits::default());
+        let input = "polygon(0 0, 0 100%, 100% 100%, 100% 0, min(100%, 50% + 1em / 2) 0, 50% calc(-1 * .5em), max(0%, 50% - 1em / 2) 0)";
+        let Some(ClipPathSpec::Polygon { points }) =
+            parse_clip_path(input, &ctx, &limits, &mut pool)
+        else {
+            panic!("polygon expression should parse");
+        };
+        assert_eq!(points.len(), 7);
+        let LengthPct::Expr(id) = points[4].0 else {
+            panic!("min should be an expression");
+        };
+        assert!((pool.resolve_calc_expr(id, 100.0) - 58.0).abs() < 1e-3);
+        assert_eq!(points[5].1, LengthPct::Px(-8.0));
+        let LengthPct::Expr(id) = points[6].0 else {
+            panic!("max should be an expression");
+        };
+        assert!((pool.resolve_calc_expr(id, 100.0) - 42.0).abs() < 1e-3);
+        assert!(matches!(
+            parse_clip_path("circle(min(10px, 50%))", &ctx, &limits, &mut pool),
+            Some(ClipPathSpec::Circle {
+                radius: Some(LengthPct::Expr(_))
+            })
+        ));
+        assert!(matches!(
+            parse_clip_path(
+                "ellipse(min(10px, 50%) max(10px, 50%))",
+                &ctx,
+                &limits,
+                &mut pool
+            ),
+            Some(ClipPathSpec::Ellipse {
+                rx: Some(LengthPct::Expr(_)),
+                ry: Some(LengthPct::Expr(_))
+            })
+        ));
+        assert!(matches!(
+            parse_clip_path(
+                "inset(min(10px, 50%) 0 round max(10px, 5%))",
+                &ctx,
+                &limits,
+                &mut pool
+            ),
+            Some(ClipPathSpec::Inset {
+                edges: [LengthPct::Expr(_), LengthPct::Px(0.0), _, _],
+                radius: Some(LengthPct::Expr(_))
+            })
+        ));
+        let negative = "circle(min(10px, 50% - 100px))";
+        let Some(ClipPathSpec::Circle {
+            radius: Some(LengthPct::Expr(id)),
+        }) = parse_clip_path(negative, &ctx, &limits, &mut pool)
+        else {
+            panic!("mixed radius should be an expression");
+        };
+        assert_eq!(pool.resolve_calc_expr(id, 100.0), 0.0);
+        assert!(parse_clip_path("circle(min(10px, 5))", &ctx, &limits, &mut pool).is_none());
     }
 }

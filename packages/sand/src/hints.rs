@@ -500,9 +500,14 @@ fn parse_border_width(raw: &str) -> u32 {
     }
 }
 
+fn push_white_space(out: &mut Hints, collapse: &str, mode: &str) {
+    out.push((WhiteSpaceCollapse, collapse.to_owned()));
+    out.push((TextWrapMode, mode.to_owned()));
+}
+
 fn cell_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
     if dom.has_attr(node, "nowrap") {
-        out.push((WhiteSpace, "nowrap".to_owned()));
+        push_white_space(out, "collapse", "nowrap");
     }
     let Some(padding) = table_cellpadding(dom, node).and_then(validate_dimension) else {
         return;
@@ -630,18 +635,18 @@ fn iframe_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
 }
 
 fn white_space_hints<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
-    let value = match tag {
-        "pre" if dom.has_attr(node, "wrap") => "pre-wrap",
+    let (collapse, mode) = match tag {
+        "pre" if dom.has_attr(node, "wrap") => ("preserve", "wrap"),
         "textarea"
             if dom
                 .attr_value(node, "wrap")
                 .is_some_and(|value| value.eq_ignore_ascii_case("off")) =>
         {
-            "pre"
+            ("preserve", "nowrap")
         }
         _ => return,
     };
-    out.push((WhiteSpace, value.to_owned()));
+    push_white_space(out, collapse, mode);
 }
 
 fn collect_svg_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
@@ -872,7 +877,11 @@ mod tests {
         assert_hint(&dom, table, BorderRightStyle, "hidden");
         assert_hint(&dom, table, BorderTopColor, "red");
         check("table", &[("rules", "rows")], &[(BorderTopStyle, "hidden")]);
-        check("td", &[("nowrap", "")], &[(WhiteSpace, "nowrap")]);
+        check(
+            "td",
+            &[("nowrap", "")],
+            &[(WhiteSpaceCollapse, "collapse"), (TextWrapMode, "nowrap")],
+        );
         check("td", &[("valign", "bottom")], &[(VerticalAlign, "bottom")]);
         check("hr", &[("noshade", "")], &[(BackgroundColor, "gray")]);
         check("hr", &[("align", "left")], &[(MarginLeft, "0")]);
