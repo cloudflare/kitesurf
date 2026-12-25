@@ -404,38 +404,19 @@ fn push_chars(out: &mut Vec<u16>, chars: impl Iterator<Item = char>, limit: usiz
     }
     Ok(())
 }
-/// Whether any character of UTF-16 text changes case. ASCII and Latin-1 decide without the
-/// Unicode tables, so text that is already cased costs one pass and no allocation.
-fn case_changed(units: &[u16], to_upper: bool) -> bool {
-    let mut index = 0usize;
-    while index < units.len() {
-        let unit = units[index];
-        if unit < 0x100 {
-            if latin1_case_hit(unit as u8, to_upper) != Some(false) {
-                return true;
-            }
-            index += 1;
-            continue;
-        }
-        let (scalar, next) = dec(units, index);
-        index = next;
-        let Some(ch) = scalar else { continue };
-        let same = if to_upper {
-            ch.to_uppercase().eq([ch])
-        } else {
-            ch.to_lowercase().eq([ch])
-        };
-        if !same {
-            return true;
-        }
-    }
-    false
-}
 fn unicode_case(units: &[u16], to_upper: bool, limit: usize) -> JsResult<Vec<u16>> {
     let mut out = Vec::new();
     reserve_string_units(&mut out, units.len().min(limit), limit)?;
     let mut index = 0usize;
     while index < units.len() {
+        if let Ok(byte) = u8::try_from(units[index])
+            && let Some(changes) = latin1_case_hit(byte, to_upper)
+        {
+            reserve_string_units(&mut out, 1, limit)?;
+            out.push(units[index] ^ (u16::from(changes) << 5));
+            index += 1;
+            continue;
+        }
         let (scalar, next) = dec(units, index);
         let Some(ch) = scalar else {
             reserve_string_units(&mut out, 1, limit)?;
@@ -621,10 +602,9 @@ fn latin1_case_scan(bytes: &[u8], to_upper: bool) -> Option<bool> {
 fn latin1_case_map(bytes: &[u8], to_upper: bool, limit: usize) -> JsResult<Vec<u8>> {
     let mut out = Vec::new();
     reserve_string_exact(&mut out, bytes.len(), limit)?;
-    let delta = if to_upper { -0x20i16 } else { 0x20i16 };
     for &byte in bytes {
-        let hit = latin1_case_hit(byte, to_upper).unwrap_or(false);
-        out.push(if hit { (i16::from(byte) + delta) as u8 } else { byte });
+        let changes = latin1_case_hit(byte, to_upper).unwrap_or(false);
+        out.push(byte ^ (u8::from(changes) << 5));
     }
     Ok(out)
 }
@@ -660,15 +640,11 @@ fn case_with_limit(
             return Ok(heap.strings.adopt_latin1(mapped));
         }
     }
-    let mapped = {
-        let units = text.units();
-        if case_changed(&units, to_upper) {
-            unicode_case(&units, to_upper, limit)?
-        } else {
-            check_string_limit(units.len(), limit)?;
-            return Ok(id);
-        }
-    };
+    let units = text.units();
+    let mapped = unicode_case(&units, to_upper, limit)?;
+    if mapped == *units {
+        return Ok(id);
+    }
     Ok(heap.strings.intern_utf16(&mapped))
 }
 pub fn to_lower_case(heap: &mut Heap, id: StringId) -> JsResult<StringId> {
