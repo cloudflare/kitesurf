@@ -6,7 +6,9 @@
 
 use crate::computed::types::{LengthPct, Rgba8};
 use crate::limits::StyleLimits;
-use crate::values::calc::{EvalContext, ResolvedLengthPct, parse_length_or_pct};
+use crate::values::calc::{
+    EvalContext, ResolvedLengthPct, parse_length_or_pct, strip_prefix_ci, strip_suffix_ci,
+};
 use crate::values::color::{ColorValue, parse_color};
 
 const MAX_GRADIENT_STOPS: usize = 256;
@@ -102,18 +104,28 @@ pub fn parse_filter_list(
 
 fn filter_token(token: &str, env: &Env) -> Option<FilterOp> {
     let (name, args) = function(token)?;
-    let op = match name.to_ascii_lowercase().as_str() {
-        "blur" => FilterOp::Blur(px(one(args, env)?, env).filter(|v| *v >= 0.0)?),
-        "brightness" => FilterOp::Brightness(amount(args, env)?),
-        "contrast" => FilterOp::Contrast(amount(args, env)?),
-        "saturate" => FilterOp::Saturate(amount(args, env)?),
-        "grayscale" => FilterOp::Grayscale(amount(args, env)?.min(1.0)),
-        "invert" => FilterOp::Invert(amount(args, env)?.min(1.0)),
-        "opacity" => FilterOp::Opacity(amount(args, env)?.min(1.0)),
-        "sepia" => FilterOp::Sepia(amount(args, env)?.min(1.0)),
-        "hue-rotate" => FilterOp::HueRotate(angle(one(args, env)?)?),
-        "drop-shadow" => drop_shadow(args, env)?,
-        _ => return None,
+    let op = if name.eq_ignore_ascii_case("blur") {
+        FilterOp::Blur(px(one(args, env)?, env).filter(|v| *v >= 0.0)?)
+    } else if name.eq_ignore_ascii_case("brightness") {
+        FilterOp::Brightness(amount(args, env)?)
+    } else if name.eq_ignore_ascii_case("contrast") {
+        FilterOp::Contrast(amount(args, env)?)
+    } else if name.eq_ignore_ascii_case("saturate") {
+        FilterOp::Saturate(amount(args, env)?)
+    } else if name.eq_ignore_ascii_case("grayscale") {
+        FilterOp::Grayscale(amount(args, env)?.min(1.0))
+    } else if name.eq_ignore_ascii_case("invert") {
+        FilterOp::Invert(amount(args, env)?.min(1.0))
+    } else if name.eq_ignore_ascii_case("opacity") {
+        FilterOp::Opacity(amount(args, env)?.min(1.0))
+    } else if name.eq_ignore_ascii_case("sepia") {
+        FilterOp::Sepia(amount(args, env)?.min(1.0))
+    } else if name.eq_ignore_ascii_case("hue-rotate") {
+        FilterOp::HueRotate(angle(one(args, env)?)?)
+    } else if name.eq_ignore_ascii_case("drop-shadow") {
+        drop_shadow(args, env)?
+    } else {
+        return None;
     };
     Some(op)
 }
@@ -154,14 +166,13 @@ fn amount(args: &str, env: &Env) -> Option<f32> {
 }
 
 fn angle(token: &str) -> Option<f32> {
-    let s = token.trim().to_ascii_lowercase();
-    let pair = s
-        .strip_suffix("deg")
+    let s = token.trim();
+    let pair = strip_suffix_ci(s, "deg")
         .map(|n| (n, 1.0))
-        .or_else(|| s.strip_suffix("grad").map(|n| (n, 0.9)))
-        .or_else(|| s.strip_suffix("rad").map(|n| (n, 57.295_78)))
-        .or_else(|| s.strip_suffix("turn").map(|n| (n, 360.0)))
-        .or_else(|| (s == "0" || s == "-0").then_some((s.as_str(), 1.0)))?;
+        .or_else(|| strip_suffix_ci(s, "grad").map(|n| (n, 0.9)))
+        .or_else(|| strip_suffix_ci(s, "rad").map(|n| (n, 57.295_78)))
+        .or_else(|| strip_suffix_ci(s, "turn").map(|n| (n, 360.0)))
+        .or_else(|| (s == "0" || s == "-0").then_some((s, 1.0)))?;
     let value = pair.0.trim().parse::<f32>().ok()? * pair.1;
     value.is_finite().then_some(value)
 }
@@ -210,10 +221,9 @@ fn bg_layer(layer: &str, env: &Env) -> Option<BgImage> {
         return Some(BgImage::Url(url));
     }
     let (name, args) = function(s)?;
-    let lower = name.to_ascii_lowercase();
-    let (repeating, base) = match lower.strip_prefix("repeating-") {
+    let (repeating, base) = match strip_prefix_ci(name, "repeating-") {
         Some(rest) => (true, rest),
-        None => (false, lower.as_str()),
+        None => (false, name),
     };
     gradient(base, args, repeating, env)
 }
@@ -228,15 +238,34 @@ fn parse_url(token: &str) -> Option<String> {
     Some(quoted.unwrap_or(inner).to_string())
 }
 
+#[derive(Clone, Copy)]
+enum GradientKind {
+    Linear,
+    Radial,
+    Conic,
+}
+
+fn gradient_kind(kind: &str) -> Option<GradientKind> {
+    if kind.eq_ignore_ascii_case("linear-gradient") {
+        return Some(GradientKind::Linear);
+    }
+    if kind.eq_ignore_ascii_case("radial-gradient") {
+        return Some(GradientKind::Radial);
+    }
+    kind.eq_ignore_ascii_case("conic-gradient")
+        .then_some(GradientKind::Conic)
+}
+
 fn gradient(kind: &str, args: &str, repeating: bool, env: &Env) -> Option<BgImage> {
+    let kind = gradient_kind(kind)?;
     let parts = split(args, env, |ch| ch == ',')?;
     let first = *parts.first()?;
     let (angle_deg, rest) = match kind {
-        "linear-gradient" => match linear_dir(first) {
+        GradientKind::Linear => match linear_dir(first) {
             Some(value) => (value, parts.get(1..)?),
             None => (180.0, &parts[..]),
         },
-        "radial-gradient" => {
+        GradientKind::Radial => {
             let rest = if stop(first, env).is_some() {
                 &parts[..]
             } else {
@@ -244,22 +273,18 @@ fn gradient(kind: &str, args: &str, repeating: bool, env: &Env) -> Option<BgImag
             };
             (0.0, rest)
         }
-        "conic-gradient" => {
+        GradientKind::Conic => {
             let tokens = split(first, env, char::is_whitespace)?;
-            let keyword = tokens.first()?.to_ascii_lowercase();
-            let rest = if keyword == "from" || keyword == "at" {
+            let keyword = *tokens.first()?;
+            let is_from = keyword.eq_ignore_ascii_case("from");
+            let rest = if is_from || keyword.eq_ignore_ascii_case("at") {
                 parts.get(1..)?
             } else {
                 &parts[..]
             };
-            let from = if keyword == "from" {
-                angle(tokens.get(1)?)?
-            } else {
-                0.0
-            };
+            let from = if is_from { angle(tokens.get(1)?)? } else { 0.0 };
             (from, rest)
         }
-        _ => return None,
     };
     (2..=MAX_GRADIENT_STOPS)
         .contains(&rest.len())
@@ -269,13 +294,13 @@ fn gradient(kind: &str, args: &str, repeating: bool, env: &Env) -> Option<BgImag
         .map(|part| stop(part, env))
         .collect::<Option<_>>()?;
     Some(match kind {
-        "linear-gradient" => BgImage::LinearGradient {
+        GradientKind::Linear => BgImage::LinearGradient {
             angle_deg,
             stops,
             repeating,
         },
-        "radial-gradient" => BgImage::RadialGradient { stops, repeating },
-        _ => BgImage::ConicGradient {
+        GradientKind::Radial => BgImage::RadialGradient { stops, repeating },
+        GradientKind::Conic => BgImage::ConicGradient {
             from_deg: angle_deg,
             stops,
             repeating,
@@ -284,19 +309,25 @@ fn gradient(kind: &str, args: &str, repeating: bool, env: &Env) -> Option<BgImag
 }
 
 fn linear_dir(part: &str) -> Option<f32> {
-    let lower = part.trim().to_ascii_lowercase();
-    let fixed = match lower.as_str() {
-        "to top" => 0.0,
-        "to right" => 90.0,
-        "to bottom" => 180.0,
-        "to left" => 270.0,
-        "to top right" | "to right top" => 45.0,
-        "to bottom right" | "to right bottom" => 135.0,
-        "to bottom left" | "to left bottom" => 225.0,
-        "to top left" | "to left top" => 315.0,
-        _ => return angle(&lower),
-    };
-    Some(fixed)
+    let s = part.trim();
+    let fixed = [
+        ("to top", 0.0),
+        ("to right", 90.0),
+        ("to bottom", 180.0),
+        ("to left", 270.0),
+        ("to top right", 45.0),
+        ("to right top", 45.0),
+        ("to bottom right", 135.0),
+        ("to right bottom", 135.0),
+        ("to bottom left", 225.0),
+        ("to left bottom", 225.0),
+        ("to top left", 315.0),
+        ("to left top", 315.0),
+    ];
+    if let Some(&(_, degrees)) = fixed.iter().find(|entry| s.eq_ignore_ascii_case(entry.0)) {
+        return Some(degrees);
+    }
+    angle(s)
 }
 
 fn stop(part: &str, env: &Env) -> Option<GradientStop> {
@@ -323,13 +354,18 @@ pub fn parse_clip_path(
     }
     let (name, args) = function(trimmed)?;
     let env = Env(ctx, false, limits);
-    match name.to_ascii_lowercase().as_str() {
-        "inset" => inset(args, &env),
-        "rect" => rect(args, &env),
-        "circle" => circle(args, &env),
-        "ellipse" => ellipse(args, &env),
-        "polygon" => polygon(args, &env),
-        _ => None,
+    if name.eq_ignore_ascii_case("inset") {
+        inset(args, &env)
+    } else if name.eq_ignore_ascii_case("rect") {
+        rect(args, &env)
+    } else if name.eq_ignore_ascii_case("circle") {
+        circle(args, &env)
+    } else if name.eq_ignore_ascii_case("ellipse") {
+        ellipse(args, &env)
+    } else if name.eq_ignore_ascii_case("polygon") {
+        polygon(args, &env)
+    } else {
+        None
     }
 }
 
@@ -400,8 +436,8 @@ fn shape_radii(args: &str, env: &Env) -> Option<Vec<Option<LengthPct>>> {
         .iter()
         .take_while(|token| !token.eq_ignore_ascii_case("at"))
     {
-        let lower = token.to_ascii_lowercase();
-        let extent = lower.starts_with("closest-") || lower.starts_with("farthest-");
+        let extent = strip_prefix_ci(token, "closest-").is_some()
+            || strip_prefix_ci(token, "farthest-").is_some();
         radii.push(if extent {
             None
         } else {

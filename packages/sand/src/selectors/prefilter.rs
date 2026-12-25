@@ -1,0 +1,331 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+use super::{DocPresence, ElementState};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FilteredSelector {
+    Dead,
+    AllAlive,
+    Filtered,
+}
+
+#[rustfmt::skip]
+const STATE_PSEUDOS: &[(&str, ElementState)] = &[
+    ("hover", ElementState::HOVER), ("active", ElementState::ACTIVE), ("focus", ElementState::FOCUS),
+    ("focus-within", ElementState::FOCUS_WITHIN), ("focus-visible", ElementState::FOCUS_VISIBLE),
+    ("checked", ElementState::CHECKED), ("indeterminate", ElementState::INDETERMINATE),
+    ("disabled", ElementState::DISABLED), ("enabled", ElementState::ENABLED),
+    ("required", ElementState::REQUIRED), ("optional", ElementState::OPTIONAL),
+    ("read-only", ElementState::READ_ONLY), ("read-write", ElementState::READ_WRITE),
+    ("valid", ElementState::VALID), ("invalid", ElementState::INVALID),
+    ("user-valid", ElementState::USER_VALID), ("user-invalid", ElementState::USER_INVALID),
+    ("in-range", ElementState::IN_RANGE), ("out-of-range", ElementState::OUT_OF_RANGE),
+    ("link", ElementState::LINK), ("visited", ElementState::VISITED), ("target", ElementState::TARGET),
+    ("default", ElementState::DEFAULT), ("defined", ElementState::DEFINED),
+    ("fullscreen", ElementState::FULLSCREEN), ("modal", ElementState::MODAL),
+    ("popover-open", ElementState::POPOVER_OPEN), ("open", ElementState::OPEN),
+    ("placeholder-shown", ElementState::PLACEHOLDER_SHOWN), ("autofill", ElementState::AUTOFILL),
+];
+
+pub fn selector_text_may_match(raw: &str, presence: &DocPresence) -> bool {
+    let mut alive = false;
+    for_each_branch(raw, |branch| alive |= branch_may_match(branch, presence));
+    alive
+}
+
+pub fn filter_selector_list_text(
+    raw: &str,
+    presence: &DocPresence,
+    out: &mut String,
+) -> FilteredSelector {
+    out.clear();
+    let mut total = 0usize;
+    let mut alive = 0usize;
+    for_each_branch(raw, |branch| {
+        total += 1;
+        if !branch_may_match(branch, presence) {
+            return;
+        }
+        if alive > 0 {
+            out.push(',');
+        }
+        alive += 1;
+        out.push_str(branch.trim_matches(|ch: char| ch.is_ascii_whitespace()));
+    });
+    if alive == 0 {
+        return FilteredSelector::Dead;
+    }
+    if alive == total {
+        out.clear();
+        return FilteredSelector::AllAlive;
+    }
+    FilteredSelector::Filtered
+}
+
+fn for_each_branch(raw: &str, mut visit: impl FnMut(&str)) {
+    let bytes = raw.as_bytes();
+    let mut start = 0usize;
+    loop {
+        let end = find_branch_end(bytes, start);
+        visit(&raw[start..end]);
+        if end >= bytes.len() {
+            break;
+        }
+        start = end + 1;
+    }
+}
+
+fn find_branch_end(bytes: &[u8], start: usize) -> usize {
+    let mut index = start;
+    let mut depth = 0u32;
+    let mut quote = 0u8;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if quote != 0 {
+            index += 1;
+            if byte == b'\\' {
+                index += 1;
+            } else if byte == quote {
+                quote = 0;
+            }
+            continue;
+        }
+        if byte == b'"' || byte == b'\'' {
+            quote = byte;
+            index += 1;
+        } else if byte == b'\\' {
+            index += 2;
+        } else if byte == b'/' && bytes.get(index + 1) == Some(&b'*') {
+            index = skip_comment(bytes, index);
+        } else if byte == b'(' || byte == b'[' {
+            depth += 1;
+            index += 1;
+        } else if byte == b')' || byte == b']' {
+            depth = depth.saturating_sub(1);
+            index += 1;
+        } else if byte == b',' && depth == 0 {
+            return index;
+        } else {
+            index += 1;
+        }
+    }
+    bytes.len()
+}
+
+fn skip_comment(bytes: &[u8], start: usize) -> usize {
+    let base = (start + 2).min(bytes.len());
+    let rest = &bytes[base..];
+    let at = rest
+        .windows(2)
+        .position(|pair| pair[0] == b'*' && pair[1] == b'/');
+    base + at.map_or(rest.len(), |pos| pos + 2)
+}
+
+fn skip_group(bytes: &[u8], start: usize, open: u8, close: u8) -> usize {
+    let mut depth = 1u32;
+    let mut index = start + 1;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if matches!(byte, b'"' | b'\'' | b'\\')
+            || (byte == b'/' && bytes.get(index + 1) == Some(&b'*'))
+        {
+            return bytes.len();
+        }
+        if byte == open {
+            depth += 1;
+        } else if byte == close {
+            depth -= 1;
+            if depth == 0 {
+                return index + 1;
+            }
+        }
+        index += 1;
+    }
+    bytes.len()
+}
+
+fn scan_ident(bytes: &[u8], start: usize) -> (usize, bool) {
+    let mut end = start;
+    while end < bytes.len() && is_ident_byte(bytes[end]) {
+        end += 1;
+    }
+    (end, bytes.get(end) == Some(&b'\\'))
+}
+
+fn is_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' || byte >= 0x80
+}
+
+fn ident_may_match(raw: &str, range: core::ops::Range<usize>, presence: &DocPresence) -> bool {
+    raw.get(range).is_none_or(|ident| {
+        ident.is_empty()
+            || presence
+                .bloom
+                .as_ref()
+                .is_none_or(|b| b.contains_str(ident))
+    })
+}
+
+fn check_attr(raw: &str, start: usize, presence: &DocPresence) -> (bool, usize) {
+    let bytes = raw.as_bytes();
+    let mut name_start = start + 1;
+    name_start += bytes[name_start..]
+        .iter()
+        .take_while(|b| b.is_ascii_whitespace())
+        .count();
+    let (name_end, escaped) = scan_ident(bytes, name_start);
+    let next = skip_group(bytes, start, b'[', b']');
+    if escaped || bytes.get(name_end) == Some(&b'|') {
+        return (true, next);
+    }
+    let ok = ident_may_match(raw, name_start..name_end, presence);
+    (ok, next)
+}
+
+fn check_pseudo(raw: &str, start: usize, presence: &DocPresence) -> (bool, usize) {
+    let bytes = raw.as_bytes();
+    let double = bytes.get(start + 1) == Some(&b':');
+    let ident_start = start + 1 + usize::from(double);
+    let (ident_end, escaped) = scan_ident(bytes, ident_start);
+    if bytes.get(ident_end) == Some(&b'(') {
+        let next = skip_group(bytes, ident_end, b'(', b')');
+        return (true, next.max(start + 2));
+    }
+    if double || escaped || ident_end == ident_start {
+        return (true, ident_end.max(start + 1));
+    }
+    let name = &raw[start + 1..ident_end];
+    let ok = STATE_PSEUDOS
+        .iter()
+        .find(|(entry, _)| name.eq_ignore_ascii_case(entry))
+        .is_none_or(|(_, state)| (presence.state_mask.0 & state.0) != 0);
+    (ok, ident_end)
+}
+
+fn branch_may_match(raw: &str, presence: &DocPresence) -> bool {
+    let bytes = raw.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte.is_ascii_whitespace() {
+            index += 1;
+        } else if byte == b'/' && bytes.get(index + 1) == Some(&b'*') {
+            index = skip_comment(bytes, index);
+        } else if byte == b'(' {
+            index = skip_group(bytes, index, b'(', b')');
+        } else if byte == b'[' {
+            let (ok, next) = check_attr(raw, index, presence);
+            if !ok {
+                return false;
+            }
+            index = next;
+        } else if byte == b':' {
+            let (ok, next) = check_pseudo(raw, index, presence);
+            if !ok {
+                return false;
+            }
+            index = next;
+        } else if byte == b'.' || byte == b'#' {
+            let (next, escaped) = scan_ident(bytes, index + 1);
+            if escaped || !ident_may_match(raw, index + 1..next, presence) {
+                return escaped;
+            }
+            index = next;
+        } else if (is_ident_byte(byte) && !byte.is_ascii_digit()) || byte == b'\\' {
+            let (next, escaped) = scan_ident(bytes, index);
+            if escaped {
+                return true;
+            }
+            if bytes.get(next) == Some(&b'|') {
+                index = next + 1;
+            } else if ident_may_match(raw, index..next, presence) {
+                index = next;
+            } else {
+                return false;
+            }
+        } else {
+            index += 1;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dom::{DomView, TestDom};
+    use crate::selectors::scan_doc_presence;
+
+    fn presence(state: ElementState) -> DocPresence {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let span = dom.create_element("span");
+        dom.set_attr(span, "id", "main");
+        dom.set_attr(span, "class", "present sm:flex");
+        dom.set_attr(span, "data-role", "hero");
+        dom.set_state(span, state);
+        dom.append_child(root, span);
+        scan_doc_presence(&dom)
+    }
+
+    #[test]
+    fn rejects_missing_tokens() {
+        let p = presence(ElementState::HOVER);
+        assert!(selector_text_may_match(".present", &p));
+        assert!(selector_text_may_match("#main", &p));
+        assert!(selector_text_may_match("span", &p));
+        assert!(selector_text_may_match("[data-role]", &p));
+        assert!(!selector_text_may_match(".missing", &p));
+        assert!(!selector_text_may_match("div", &p));
+    }
+
+    #[test]
+    fn keeps_negated_and_functional_pseudos() {
+        let p = presence(ElementState::HOVER);
+        assert!(selector_text_may_match(":not(.missing)", &p));
+        assert!(selector_text_may_match(":is(.present, .missing)", &p));
+        assert!(selector_text_may_match("/* .missing */ .present", &p));
+    }
+
+    #[test]
+    fn keeps_escaped_idents() {
+        let p = presence(ElementState::HOVER);
+        assert!(selector_text_may_match(".sm\\:flex", &p));
+        assert!(selector_text_may_match(".missing\\:x", &p));
+    }
+
+    #[test]
+    fn rejects_absent_states() {
+        let p = presence(ElementState::HOVER);
+        assert!(selector_text_may_match(".present:hover", &p));
+        assert!(!selector_text_may_match(".present:focus", &p));
+        let plain = presence(ElementState::EMPTY);
+        assert!(!selector_text_may_match(".present:hover", &plain));
+    }
+
+    #[test]
+    fn filters_selector_lists() {
+        let p = presence(ElementState::HOVER);
+        let mut out = String::new();
+        let status = filter_selector_list_text("div.missing, span.present", &p, &mut out);
+        assert_eq!(status, FilteredSelector::Filtered);
+        assert_eq!(out, "span.present");
+        let status = filter_selector_list_text("span.present, .present", &p, &mut out);
+        assert_eq!(status, FilteredSelector::AllAlive);
+        let status = filter_selector_list_text(".missing, #other", &p, &mut out);
+        assert_eq!(status, FilteredSelector::Dead);
+    }
+
+    #[test]
+    fn respects_quotes_and_namespaces() {
+        let p = presence(ElementState::HOVER);
+        let mut out = String::new();
+        let raw = r#"[data-role="a,b"], .missing"#;
+        let status = filter_selector_list_text(raw, &p, &mut out);
+        assert_eq!(status, FilteredSelector::Filtered);
+        assert_eq!(out, r#"[data-role="a,b"]"#);
+        assert!(!selector_text_may_match("svg|missing", &p));
+    }
+}

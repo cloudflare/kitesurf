@@ -5,6 +5,7 @@
 //! Arena-backed computed style pool with structural dedup and copy-on-write chains.
 
 use std::hash::{Hash, Hasher};
+use std::sync::OnceLock;
 
 use rustc_hash::{FxHashMap, FxHasher};
 
@@ -238,6 +239,43 @@ impl<T: Clone + Eq + Hash, Id: PoolIndex> InheritedInterner<T, Id> {
     }
 }
 
+static INITIAL_CSSOM_EXTRA: OnceLock<CssomExtra> = OnceLock::new();
+static INITIAL_GRID: OnceLock<grid::GridStyle> = OnceLock::new();
+static INITIAL_EFFECTS: OnceLock<EffectsStyle> = OnceLock::new();
+const INITIAL_FONT_FAMILY: &[String] = &[];
+
+fn initial_cssom_extra() -> &'static CssomExtra {
+    INITIAL_CSSOM_EXTRA.get_or_init(CssomExtra::default)
+}
+
+fn initial_grid() -> &'static grid::GridStyle {
+    INITIAL_GRID.get_or_init(grid::GridStyle::default)
+}
+
+fn initial_effects() -> &'static EffectsStyle {
+    INITIAL_EFFECTS.get_or_init(EffectsStyle::default)
+}
+
+/// Rarely used interners, allocated on first non-initial value.
+#[derive(Clone, Debug)]
+struct ColdPools {
+    cssom_extras: Interner<CssomExtra, CssomExtraId>,
+    font_families: Interner<Vec<String>, FontFamilyId>,
+    grids: Interner<grid::GridStyle, GridStyleId>,
+    effects: Interner<EffectsStyle, EffectsStyleId>,
+}
+
+impl ColdPools {
+    fn new() -> Self {
+        Self {
+            cssom_extras: Interner::with_initial(initial_cssom_extra().clone()),
+            font_families: Interner::with_initial(Vec::new()),
+            grids: Interner::with_initial(initial_grid().clone()),
+            effects: Interner::with_initial(initial_effects().clone()),
+        }
+    }
+}
+
 /// Per-document style pool; every interned index 0 is the CSS initial value.
 #[derive(Clone, Debug)]
 pub struct StylePool {
@@ -247,10 +285,7 @@ pub struct StylePool {
     custom_props: Interner<CustomPropsEntry, CustomPropsId>,
     prop_depths: Vec<u16>,
     prop_checkpoints: FxHashMap<CustomPropsId, FxHashMap<AtomId, CustomPropsId>>,
-    cssom_extras: Interner<CssomExtra, CssomExtraId>,
-    font_families: Interner<Vec<String>, FontFamilyId>,
-    grids: Interner<grid::GridStyle, GridStyleId>,
-    effects: Interner<EffectsStyle, EffectsStyleId>,
+    cold: Option<Box<ColdPools>>,
     atoms: AtomTable,
 }
 
@@ -273,10 +308,7 @@ impl StylePool {
             }),
             prop_depths: vec![0],
             prop_checkpoints: FxHashMap::default(),
-            cssom_extras: Interner::with_initial(CssomExtra::default()),
-            font_families: Interner::with_initial(Vec::new()),
-            grids: Interner::with_initial(grid::GridStyle::default()),
-            effects: Interner::with_initial(EffectsStyle::default()),
+            cold: None,
             atoms: AtomTable::new(),
         }
     }
@@ -299,19 +331,31 @@ impl StylePool {
     }
 
     pub fn cssom_extra(&self, id: CssomExtraId) -> &CssomExtra {
-        self.cssom_extras.get(id)
+        match &self.cold {
+            Some(cold) => cold.cssom_extras.get(id),
+            None => initial_cssom_extra(),
+        }
     }
 
     pub fn font_families(&self, id: FontFamilyId) -> &[String] {
-        self.font_families.get(id).as_slice()
+        match &self.cold {
+            Some(cold) => cold.font_families.get(id).as_slice(),
+            None => INITIAL_FONT_FAMILY,
+        }
     }
 
     pub fn grid(&self, id: GridStyleId) -> &grid::GridStyle {
-        self.grids.get(id)
+        match &self.cold {
+            Some(cold) => cold.grids.get(id),
+            None => initial_grid(),
+        }
     }
 
     pub fn effects(&self, id: EffectsStyleId) -> &EffectsStyle {
-        self.effects.get(id)
+        match &self.cold {
+            Some(cold) => cold.effects.get(id),
+            None => initial_effects(),
+        }
     }
 
     pub fn intern_box(&mut self, style: ComputedBox) -> StyleId {
@@ -342,19 +386,35 @@ impl StylePool {
     }
 
     pub fn intern_cssom_extra(&mut self, extra: CssomExtra) -> CssomExtraId {
-        self.cssom_extras.intern(extra)
+        if self.cold.is_none() && extra == *initial_cssom_extra() {
+            return CssomExtraId(0);
+        }
+        self.cold_pools().cssom_extras.intern(extra)
     }
 
     pub fn intern_font_families(&mut self, names: Vec<String>) -> FontFamilyId {
-        self.font_families.intern(names)
+        if self.cold.is_none() && names.is_empty() {
+            return FontFamilyId(0);
+        }
+        self.cold_pools().font_families.intern(names)
     }
 
     pub fn intern_grid(&mut self, value: grid::GridStyle) -> GridStyleId {
-        self.grids.intern(value)
+        if self.cold.is_none() && value == *initial_grid() {
+            return GridStyleId(0);
+        }
+        self.cold_pools().grids.intern(value)
     }
 
     pub fn intern_effects(&mut self, value: EffectsStyle) -> EffectsStyleId {
-        self.effects.intern(value)
+        if self.cold.is_none() && value == *initial_effects() {
+            return EffectsStyleId(0);
+        }
+        self.cold_pools().effects.intern(value)
+    }
+
+    fn cold_pools(&mut self) -> &mut ColdPools {
+        self.cold.get_or_insert_with(|| Box::new(ColdPools::new()))
     }
 
     /// Intern a custom property name so serialization can resolve it by string.
@@ -373,10 +433,12 @@ impl StylePool {
         self.paints.release_lookup();
         self.custom_props.release_lookup();
         self.prop_checkpoints.clear();
-        self.cssom_extras.release_lookup();
-        self.font_families.release_lookup();
-        self.grids.release_lookup();
-        self.effects.release_lookup();
+        if let Some(cold) = &mut self.cold {
+            cold.cssom_extras.release_lookup();
+            cold.font_families.release_lookup();
+            cold.grids.release_lookup();
+            cold.effects.release_lookup();
+        }
         self.atoms.release_lookup();
     }
 

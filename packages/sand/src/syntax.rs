@@ -4,9 +4,11 @@
 
 //! CSS Syntax Level 3 flat-arena zero-copy tokenizer and stylesheet parser.
 
+mod fast_scan;
 pub mod parser;
 pub mod tokenizer;
 
+pub use fast_scan::{scan_stylesheet_fast, FastRule};
 pub use parser::{parse_declaration_list, parse_stylesheet, parse_stylesheet_filtered};
 pub use tokenizer::{tokenize, unescape_css};
 

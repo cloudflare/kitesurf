@@ -8,12 +8,14 @@ use smallvec::{smallvec, SmallVec};
 pub mod invalidation;
 mod matcher;
 mod parser;
+mod prefilter;
 #[cfg(test)]
 mod tests;
 
 pub use invalidation::{InvalidationScope, InvalidationSet, RuleFeatureSet};
 pub use matcher::{matches_selector, matches_selector_list};
 pub use parser::parse_selector_list;
+pub use prefilter::{filter_selector_list_text, selector_text_may_match, FilteredSelector};
 
 const SPEC_MASK: u32 = 1023;
 
@@ -131,6 +133,10 @@ impl AncestorFilter {
         set_mask_bit(&mut self.0, hash_str(s));
     }
 
+    pub fn contains_str(&self, s: &str) -> bool {
+        self.may_contain(doc_bloom_hash(s))
+    }
+
     pub fn may_contain(&self, hash: u32) -> bool {
         let word = ((hash >> 6) & 1) as usize;
         (self.0[word] & (1u64 << (hash & 63))) != 0
@@ -157,19 +163,53 @@ pub fn hash_str(s: &str) -> u32 {
 }
 
 pub(crate) fn doc_bloom_hash(s: &str) -> u32 {
-    let mut buf = [0u8; 64];
     let mut hash = FNV_OFFSET_BASIS;
-    for chunk in s.as_bytes().chunks(buf.len()) {
-        for (slot, &byte) in buf.iter_mut().zip(chunk) {
-            *slot = byte.to_ascii_lowercase();
-        }
-        hash = hash_step(hash, &buf[..chunk.len()]);
+    for &byte in s.as_bytes() {
+        hash ^= u32::from(byte.to_ascii_lowercase());
+        hash = hash.wrapping_mul(FNV_PRIME);
     }
     hash
 }
 
 pub fn push_doc_bloom_str(filter: &mut AncestorFilter, s: &str) {
     set_mask_bit(&mut filter.0, doc_bloom_hash(s));
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DocPresence {
+    pub state_mask: ElementState,
+    pub bloom: Option<AncestorFilter>,
+}
+
+pub fn scan_doc_presence<D: crate::dom::DomView>(dom: &D) -> DocPresence {
+    let mut state_mask = ElementState::EMPTY;
+    let mut bloom = AncestorFilter::new();
+    let mut bloom_ok = true;
+    let mut stack = vec![dom.root()];
+    while let Some(node) = stack.pop() {
+        if dom.is_element(node) {
+            state_mask = state_mask.union(dom.element_state(node));
+            if let Some(tag) = dom.tag_name(node) {
+                push_doc_bloom_str(&mut bloom, tag);
+            }
+            if let Some(id) = dom.id_str(node) {
+                push_doc_bloom_str(&mut bloom, id);
+            }
+            dom.for_each_class(node, &mut |class| push_doc_bloom_str(&mut bloom, class));
+            bloom_ok = bloom_ok
+                && dom.for_each_attr_name(node, |attr| push_doc_bloom_str(&mut bloom, attr));
+        }
+        if let Some(child) = dom.first_child(node) {
+            stack.push(child);
+        }
+        if let Some(sibling) = dom.next_sibling(node) {
+            stack.push(sibling);
+        }
+    }
+    DocPresence {
+        state_mask,
+        bloom: bloom_ok.then_some(bloom),
+    }
 }
 
 pub(crate) fn set_mask_bit(mask: &mut [u64; 2], hash: u32) {

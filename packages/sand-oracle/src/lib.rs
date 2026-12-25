@@ -17,9 +17,10 @@ use std::path::Path;
 use std::time::Instant;
 
 use flate2::read::GzDecoder;
-use sand::cascade::{build_rule_index, resolve_document_with_index};
+use sand::cascade::{build_rule_index_with_presence, resolve_document_with_index};
 use sand::dom::FontMetrics;
 use sand::limits::SandConfig;
+use sand::selectors::scan_doc_presence;
 use wave_dom::ua_css::HTML_UA_CSS;
 use wave_dom::Document;
 
@@ -68,7 +69,14 @@ pub fn compare_html_timed(html: &str) -> TimedComparison {
     let sheets = adapter.author_stylesheets();
     let author_refs: Vec<&str> = sheets.iter().map(String::as_str).collect();
     let idx_started = Instant::now();
-    let index = build_rule_index(&config.ua_stylesheet, &author_refs, &media, &config.limits);
+    let presence = scan_doc_presence(&adapter);
+    let index = build_rule_index_with_presence(
+        &config.ua_stylesheet,
+        &author_refs,
+        &media,
+        &config.limits,
+        Some(&presence),
+    );
     let sand_index_us = elapsed_us(idx_started);
     let res_started = Instant::now();
     let styles = resolve_document_with_index(&adapter, &index, &media, &fonts, &config);

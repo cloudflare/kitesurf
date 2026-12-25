@@ -186,6 +186,7 @@ properties! {
 }
 
 use self::PropertyId::*;
+use self::ShorthandId::*;
 
 const fn p(
     id: PropertyId,
@@ -293,6 +294,7 @@ static CUSTOM_META: PropertyMeta = PropertyMeta {
     grammar: ValueGrammar::Raw,
 };
 
+#[cfg(test)]
 static SHORTHANDS: &[(&str, ShorthandId)] = &[
     ("margin", ShorthandId::Margin),
     ("padding", ShorthandId::Padding),
@@ -380,6 +382,21 @@ fn lower_ascii<'a>(input: &str, buf: &'a mut [u8; MAX_STACK_PROPERTY_LEN]) -> Op
     std::str::from_utf8(&buf[..bytes.len()]).ok()
 }
 
+static PROPERTY_BUCKETS: OnceLock<[(usize, usize); 26]> = OnceLock::new();
+
+fn property_buckets() -> &'static [(usize, usize); 26] {
+    PROPERTY_BUCKETS.get_or_init(|| {
+        let mut buckets = [(0usize, 0usize); 26];
+        for (letter, bucket) in buckets.iter_mut().enumerate() {
+            let target = b'a' + letter as u8;
+            let start = PROPERTY_TABLE.partition_point(|m| m.name.as_bytes()[0] < target);
+            let end = PROPERTY_TABLE.partition_point(|m| m.name.as_bytes()[0] <= target);
+            *bucket = (start, end);
+        }
+        buckets
+    })
+}
+
 fn property_id_for_lower(lower: &str) -> Option<PropertyId> {
     match lower {
         "word-wrap" => return Some(OverflowWrap),
@@ -388,36 +405,103 @@ fn property_id_for_lower(lower: &str) -> Option<PropertyId> {
         "grid-row-gap" => return Some(RowGap),
         _ => {}
     }
-    let idx = PROPERTY_TABLE
-        .binary_search_by(|m| m.name.cmp(lower))
-        .ok()?;
-    PROPERTY_TABLE.get(idx).map(|m| m.id)
+    let first = *lower.as_bytes().first()?;
+    if !first.is_ascii_lowercase() {
+        return None;
+    }
+    let (start, end) = property_buckets()[(first - b'a') as usize];
+    let bucket = PROPERTY_TABLE.get(start..end)?;
+    let idx = bucket.binary_search_by(|m| m.name.cmp(lower)).ok()?;
+    bucket.get(idx).map(|m| m.id)
 }
 
 /// Look up a longhand or custom property name.
 pub fn lookup_property(name: &str) -> Option<PropertyId> {
-    let trimmed = name.trim();
-    if trimmed.starts_with("--") {
+    let trimmed = name.trim_ascii();
+    let bytes = trimmed.as_bytes();
+    if bytes.starts_with(b"--") {
         return Some(Custom);
     }
-    let mut buf = [0u8; MAX_STACK_PROPERTY_LEN];
-    match lower_ascii(trimmed, &mut buf) {
-        Some(lower) => property_id_for_lower(lower),
-        None => property_id_for_lower(&trimmed.to_ascii_lowercase()),
+    if !(3..=40).contains(&bytes.len()) {
+        return None;
     }
+    if !bytes.iter().any(|b| b.is_ascii_uppercase()) {
+        return property_id_for_lower(trimmed);
+    }
+    let mut buf = [0u8; MAX_STACK_PROPERTY_LEN];
+    lower_ascii(trimmed, &mut buf).and_then(property_id_for_lower)
 }
 
 /// Look up a shorthand property name.
 pub fn lookup_shorthand(name: &str) -> Option<ShorthandId> {
-    let trimmed = name.trim();
-    let mut buf = [0u8; MAX_STACK_PROPERTY_LEN];
-    let found = match lower_ascii(trimmed, &mut buf) {
-        Some(lower) => SHORTHANDS.iter().find(|(key, _)| *key == lower),
-        None => SHORTHANDS
-            .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(trimmed)),
+    let trimmed = name.trim_ascii();
+    let bytes = trimmed.as_bytes();
+    if !(3..=30).contains(&bytes.len()) {
+        return None;
+    }
+    let candidates: &[(&str, ShorthandId)] = match (bytes.len(), bytes[0].to_ascii_lowercase()) {
+        (3, b'a') => &[("all", All)],
+        (3, b'g') => &[("gap", Gap)],
+        (4, b'f') => &[("font", Font), ("flex", Flex)],
+        (4, b'g') => &[("grid", Grid)],
+        (5, b'i') => &[("inset", Inset)],
+        (6, b'b') => &[("border", Border)],
+        (6, b'm') => &[("margin", Margin)],
+        (7, b'o') => &[("outline", Outline)],
+        (7, b'p') => &[("padding", Padding)],
+        (8, b'g') => &[("grid-gap", GridGap), ("grid-row", GridRow)],
+        (8, b'o') => &[("overflow", Overflow)],
+        (9, b'f') => &[("flex-flow", FlexFlow)],
+        (9, b'g') => &[("grid-area", GridArea)],
+        (10, b'b') => &[("border-top", BorderTop), ("background", Background)],
+        (10, b'l') => &[("list-style", ListStyle)],
+        (10, b'p') => &[("place-self", PlaceSelf)],
+        (11, b'b') => &[("border-left", BorderLeft)],
+        (11, b'g') => &[("grid-column", GridColumn)],
+        (11, b'i') => &[("inset-block", InsetBlock)],
+        (11, b'p') => &[("place-items", PlaceItems)],
+        (12, b'b') => &[
+            ("border-width", BorderWidth),
+            ("border-style", BorderStyle),
+            ("border-color", BorderColor),
+            ("border-right", BorderRight),
+            ("border-block", BorderBlock),
+        ],
+        (12, b'i') => &[("inset-inline", InsetInline)],
+        (12, b'm') => &[("margin-block", MarginBlock)],
+        (13, b'b') => &[
+            ("border-bottom", BorderBottom),
+            ("border-radius", BorderRadius),
+            ("border-inline", BorderInline),
+        ],
+        (13, b'g') => &[("grid-template", GridTemplate)],
+        (13, b'm') => &[("margin-inline", MarginInline)],
+        (13, b'p') => &[
+            ("place-content", PlaceContent),
+            ("padding-block", PaddingBlock),
+        ],
+        (14, b'p') => &[("padding-inline", PaddingInline)],
+        (15, b't') => &[("text-decoration", TextDecoration)],
+        (16, b'b') => &[("border-block-end", BorderBlockEnd)],
+        (17, b'b') => &[("border-inline-end", BorderInlineEnd)],
+        (18, b'b') => &[
+            ("border-block-width", BorderBlockWidth),
+            ("border-block-style", BorderBlockStyle),
+            ("border-block-color", BorderBlockColor),
+            ("border-block-start", BorderBlockStart),
+        ],
+        (19, b'b') => &[
+            ("border-inline-width", BorderInlineWidth),
+            ("border-inline-style", BorderInlineStyle),
+            ("border-inline-color", BorderInlineColor),
+            ("border-inline-start", BorderInlineStart),
+        ],
+        _ => return None,
     };
-    found.map(|(_, id)| *id)
+    candidates
+        .iter()
+        .find(|(key, _)| trimmed.eq_ignore_ascii_case(key))
+        .map(|(_, id)| *id)
 }
 
 /// Metadata for a longhand property id.
@@ -497,6 +581,22 @@ mod tests {
         assert_eq!(lookup_shorthand("grid-column"), column);
         assert_eq!(lookup_shorthand("grid-row"), Some(ShorthandId::GridRow));
         assert_eq!(lookup_shorthand("grid-area"), Some(ShorthandId::GridArea));
+    }
+
+    #[test]
+    fn case_insensitive_lookup_matches_lowercase() {
+        for meta in PROPERTY_TABLE {
+            let upper = meta.name.to_ascii_uppercase();
+            assert_eq!(lookup_property(meta.name), Some(meta.id));
+            assert_eq!(lookup_property(&upper), Some(meta.id));
+        }
+        for (name, id) in SHORTHANDS {
+            let upper = name.to_ascii_uppercase();
+            assert_eq!(lookup_shorthand(name), Some(*id));
+            assert_eq!(lookup_shorthand(&upper), Some(*id));
+        }
+        assert_eq!(lookup_property("--BRAND"), Some(Custom));
+        assert_eq!(lookup_property("--"), Some(Custom));
     }
 
     #[test]

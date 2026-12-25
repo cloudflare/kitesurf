@@ -12,21 +12,22 @@ pub mod rule_index;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
+use crate::atom::AtomTable;
 use crate::cascade::apply::{apply_declarations_with_registry, ResolveEnv, WinnerDecl};
-pub use crate::cascade::rule_index::build_rule_index;
+pub use crate::cascade::rule_index::{build_rule_index, build_rule_index_with_presence};
 use crate::cascade::rule_index::{
     expand_raw_decl, with_ascii_lower, CascadeKey, CompiledValue, IndexedDecl, IndexedRule, Origin,
-    RuleIndex,
+    RuleBuckets, RuleIndex,
 };
 use crate::computed::{DisplayMode, StyleId, StylePool};
 use crate::cssom::container::{eval_compiled_container_query, ContainerMetrics};
 use crate::dom::{DomView, ElementState, FontMetrics, MediaEnv, NodeId};
 use crate::hints::collect_presentational_hints_into;
 use crate::limits::{SandConfig, StyleLimits};
-use crate::properties::PropertyId;
+use crate::properties::{ExpandedDecl, PropertyId};
 use crate::selectors::{
-    matches_selector, matches_selector_list, push_doc_bloom_str, AncestorFilter, InvalidationScope,
-    MatchContext, PseudoElement, SelectorList, Specificity,
+    matches_selector, matches_selector_list, scan_doc_presence, AncestorFilter, DocPresence,
+    InvalidationScope, MatchContext, PseudoElement, SelectorList, Specificity,
 };
 use crate::syntax::parse_declaration_list;
 
@@ -133,13 +134,21 @@ pub fn resolve_document<D: DomView, M: MediaEnv, F: FontMetrics>(
     config: &SandConfig,
     author_sheets: &[&str],
 ) -> DocumentStyles {
-    let index = build_rule_index(&config.ua_stylesheet, author_sheets, media, &config.limits);
-    let mut resolver = Resolver::new(
+    let presence = scan_doc_presence(dom);
+    let index = build_rule_index_with_presence(
+        &config.ua_stylesheet,
+        author_sheets,
+        media,
+        &config.limits,
+        Some(&presence),
+    );
+    let mut resolver = Resolver::new_with_presence(
         dom,
         &index,
         &config.limits,
         resolve_env(media, fonts),
         config.quirks_mode,
+        presence,
     );
     let mut styles = DocumentStyles {
         node_styles: vec![StyleId::INITIAL; dom.node_count()],
@@ -207,31 +216,6 @@ fn resolve_env<M: MediaEnv, F: FontMetrics>(media: &M, fonts: &F) -> ResolveEnv 
     }
 }
 
-fn document_presence<D: DomView>(dom: &D) -> (ElementState, Option<AncestorFilter>) {
-    let mut state_mask = ElementState::EMPTY;
-    let mut bloom = AncestorFilter::new();
-    let mut bloom_ok = true;
-    for index in 0..dom.node_count() {
-        let node = NodeId(index as u32);
-        if !dom.is_element(node) {
-            continue;
-        }
-        state_mask = state_mask.union(dom.element_state(node));
-        if let Some(tag) = dom.tag_name(node) {
-            push_doc_bloom_str(&mut bloom, tag);
-        }
-        if let Some(id) = dom.id_str(node) {
-            push_doc_bloom_str(&mut bloom, id);
-        }
-        dom.for_each_class(node, &mut |class| {
-            push_doc_bloom_str(&mut bloom, class);
-        });
-        bloom_ok =
-            bloom_ok && dom.for_each_attr_name(node, |attr| push_doc_bloom_str(&mut bloom, attr));
-    }
-    (state_mask, bloom_ok.then_some(bloom))
-}
-
 #[derive(Clone, Copy)]
 struct ShareKey {
     parent_equiv: u32,
@@ -293,7 +277,11 @@ struct Resolver<'a, D: DomView> {
     quirks: bool,
     classes: Vec<String>,
     candidates: Candidates,
+    pseudo_candidates: Candidates,
     expanded: Vec<IndexedDecl>,
+    lazy_decls: Vec<IndexedDecl>,
+    lazy_ranges: Vec<(u32, u32)>,
+    scratch_shorthand: Vec<ExpandedDecl>,
     tag_buf: String,
     hints: Vec<(PropertyId, String)>,
     share_cache: Box<[Option<ShareEntry>]>,
@@ -314,7 +302,18 @@ impl<'a, D: DomView> Resolver<'a, D> {
         env: ResolveEnv,
         quirks: bool,
     ) -> Self {
-        let (doc_state_mask, doc_bloom) = document_presence(dom);
+        let presence = scan_doc_presence(dom);
+        Self::new_with_presence(dom, index, limits, env, quirks, presence)
+    }
+
+    fn new_with_presence(
+        dom: &'a D,
+        index: &'a RuleIndex,
+        limits: &'a StyleLimits,
+        env: ResolveEnv,
+        quirks: bool,
+        presence: DocPresence,
+    ) -> Self {
         Self {
             dom,
             index,
@@ -323,17 +322,53 @@ impl<'a, D: DomView> Resolver<'a, D> {
             quirks,
             classes: Vec::new(),
             candidates: Candidates::new(),
+            pseudo_candidates: Candidates::new(),
             expanded: Vec::new(),
+            lazy_decls: Vec::new(),
+            lazy_ranges: Vec::new(),
+            scratch_shorthand: Vec::new(),
             tag_buf: String::new(),
             hints: Vec::new(),
             share_cache: vec![None; 256].into_boxed_slice(),
             next_equiv: 2,
-            doc_state_mask,
-            doc_bloom,
+            doc_state_mask: presence.state_mask,
+            doc_bloom: presence.bloom,
             scope_stacks: vec![SmallVec::new(); index.scopes.len()],
             scope_undo: Vec::new(),
             node_path: Vec::new(),
             current_depth: 0,
+        }
+    }
+
+    fn ensure_rule_decls(&mut self, rule_idx: usize) {
+        let Some(raw) = self
+            .index
+            .rules
+            .get(rule_idx)
+            .and_then(|rule| rule.raw_decl)
+        else {
+            return;
+        };
+        if self.lazy_ranges.is_empty() {
+            let rule_count = self.index.rules.len();
+            self.lazy_ranges.resize(rule_count, (u32::MAX, 0));
+        }
+        let Some(&(start, _)) = self.lazy_ranges.get(rule_idx) else {
+            return;
+        };
+        if start != u32::MAX {
+            return;
+        }
+        let new_start = self.lazy_decls.len() as u32;
+        self.index.compile_lazy_decls(
+            raw,
+            self.limits,
+            &mut self.scratch_shorthand,
+            &mut self.lazy_decls,
+        );
+        let len = (self.lazy_decls.len() as u32).saturating_sub(new_start);
+        if let Some(range) = self.lazy_ranges.get_mut(rule_idx) {
+            *range = (new_start, len);
         }
     }
 
@@ -618,17 +653,24 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let dom = self.dom;
         let mut pushed = false;
         for (sid, scope) in index.scopes.iter().enumerate() {
-            let limited = scope.limit.as_ref().is_some_and(|limit| {
-                let ctx = scope_context(limit, filter);
-                matches_selector_list(dom, node, limit, &ctx).is_some()
-            });
+            let limit_may_match = scope
+                .limit
+                .as_ref()
+                .is_some_and(|_| self.scope_bloom_may_match(scope.limit_bloom_mask));
+            let limited = limit_may_match
+                && scope.limit.as_ref().is_some_and(|limit| {
+                    let ctx = scope_context(limit, filter);
+                    matches_selector_list(dom, node, limit, &ctx).is_some()
+                });
             let entry = if limited {
                 Some(u32::MAX)
-            } else {
+            } else if self.scope_bloom_may_match(scope.root_bloom_mask) {
                 let ctx = scope_context(&scope.root, filter);
                 matches_selector_list(dom, node, &scope.root, &ctx)
                     .is_some()
                     .then_some(depth)
+            } else {
+                None
             };
             if let Some(value) = entry {
                 self.scope_stacks[sid].push(value);
@@ -637,6 +679,10 @@ impl<'a, D: DomView> Resolver<'a, D> {
             }
         }
         pushed
+    }
+
+    fn scope_bloom_may_match(&self, mask: [u64; 2]) -> bool {
+        self.doc_bloom.is_none_or(|bloom| bloom.matches_mask(mask))
     }
 
     fn rule_passes_presence(
@@ -671,11 +717,21 @@ impl<'a, D: DomView> Resolver<'a, D> {
     ) -> StyleId {
         let dom = self.dom;
         let index = self.index;
-        let candidates = &mut self.candidates;
-        candidates.clear();
-        gather_candidates(dom, index, node, candidates, &mut self.tag_buf);
-        let mut winners: Winners<'_> = SmallVec::new();
-        for &idx in &self.candidates {
+        self.candidates.clear();
+        gather_bucket_candidates(
+            dom,
+            &index.atoms,
+            &index.normal,
+            node,
+            &mut self.candidates,
+            &mut self.tag_buf,
+        );
+        let mut matched: SmallVec<[(u32, u16); 16]> = SmallVec::new();
+        let candidate_count = self.candidates.len();
+        let mut pos = 0;
+        while pos < candidate_count {
+            let idx = self.candidates[pos];
+            pos += 1;
             let Some(rule) = index.rules.get(idx as usize) else {
                 continue;
             };
@@ -693,9 +749,17 @@ impl<'a, D: DomView> Resolver<'a, D> {
                     None => continue,
                 }
             };
-            let start = rule.decl_start as usize;
-            let end = start.saturating_add(rule.decl_len as usize);
-            for decl in index.decls.get(start..end).unwrap_or(&[]) {
+            matched.push((idx, hops));
+            self.ensure_rule_decls(idx as usize);
+        }
+        let mut winners: Winners<'_> = SmallVec::new();
+        let lazy_decls: &[IndexedDecl] = &self.lazy_decls;
+        let lazy_ranges: &[(u32, u32)] = &self.lazy_ranges;
+        for &(idx, hops) in &matched {
+            let Some(rule) = index.rules.get(idx as usize) else {
+                continue;
+            };
+            for decl in rule_decl_slice(index, lazy_decls, lazy_ranges, idx as usize) {
                 push_winner(&mut winners, rule_key(rule, decl, hops), decl);
             }
         }
@@ -819,25 +883,15 @@ impl<'a, D: DomView> Resolver<'a, D> {
             return;
         }
         let list_item = styles.pool.get(parent_style).display == DisplayMode::ListItem;
-        let mut present = [false; 3];
-        for (slot, flag) in present.iter_mut().enumerate() {
-            let require_content = slot != 2 || !list_item;
-            *flag = self.index.pseudo_rules[slot].iter().any(|&idx| {
-                self.index.rules.get(idx as usize).is_some_and(|rule| {
-                    self.rule_passes_presence(rule, node_state, require_content)
-                })
-            });
-        }
         let pseudos = [
             PseudoElement::Before,
             PseudoElement::After,
             PseudoElement::Marker,
         ];
-        if !present.iter().any(|&flag| flag) && styles.pseudo_styles.is_empty() {
-            return;
-        }
         for (slot, pseudo) in pseudos.into_iter().enumerate() {
-            if present[slot] {
+            let require_content = slot != 2 || !list_item;
+            let present = self.gather_pseudo_candidates(slot, node, node_state, require_content);
+            if present {
                 self.resolve_pseudo_style(node, pseudo, filter, parent_style, styles, node_state);
             } else {
                 styles
@@ -845,6 +899,36 @@ impl<'a, D: DomView> Resolver<'a, D> {
                     .remove(&(node.as_usize() as u32, pseudo));
             }
         }
+    }
+
+    fn gather_pseudo_candidates(
+        &mut self,
+        slot: usize,
+        node: NodeId,
+        node_state: ElementState,
+        require_content: bool,
+    ) -> bool {
+        let dom = self.dom;
+        let index = self.index;
+        self.pseudo_candidates.clear();
+        let buckets = &index.pseudo_buckets[slot];
+        if buckets.is_empty() {
+            return false;
+        }
+        gather_bucket_candidates(
+            dom,
+            &index.atoms,
+            buckets,
+            node,
+            &mut self.pseudo_candidates,
+            &mut self.tag_buf,
+        );
+        self.pseudo_candidates.iter().any(|&idx| {
+            index.rules.get(idx as usize).is_some_and(|rule| {
+                (!require_content || rule.has_content_decl)
+                    && self.rule_passes_presence(rule, node_state, false)
+            })
+        })
     }
 
     fn resolve_pseudo_style(
@@ -856,14 +940,14 @@ impl<'a, D: DomView> Resolver<'a, D> {
         styles: &mut DocumentStyles,
         node_state: ElementState,
     ) {
-        let mut winners: Winners<'_> = SmallVec::new();
-        let slot = match pseudo {
-            PseudoElement::Before => 0,
-            PseudoElement::After => 1,
-            _ => 2,
-        };
-        for &idx in &self.index.pseudo_rules[slot] {
-            let Some(rule) = self.index.rules.get(idx as usize) else {
+        let mut matched: SmallVec<[(u32, u16); 16]> = SmallVec::new();
+        let index = self.index;
+        let candidate_count = self.pseudo_candidates.len();
+        let mut pos = 0;
+        while pos < candidate_count {
+            let idx = self.pseudo_candidates[pos];
+            pos += 1;
+            let Some(rule) = index.rules.get(idx as usize) else {
                 continue;
             };
             if !self.rule_passes_presence(rule, node_state, false) {
@@ -875,9 +959,17 @@ impl<'a, D: DomView> Resolver<'a, D> {
             let Some(hops) = self.match_rule_selector(node, rule, filter) else {
                 continue;
             };
-            let start = rule.decl_start as usize;
-            let end = start.saturating_add(rule.decl_len as usize);
-            for decl in self.index.decls.get(start..end).unwrap_or(&[]) {
+            matched.push((idx, hops));
+            self.ensure_rule_decls(idx as usize);
+        }
+        let mut winners: Winners<'_> = SmallVec::new();
+        let lazy_decls: &[IndexedDecl] = &self.lazy_decls;
+        let lazy_ranges: &[(u32, u32)] = &self.lazy_ranges;
+        for &(idx, hops) in &matched {
+            let Some(rule) = index.rules.get(idx as usize) else {
+                continue;
+            };
+            for decl in rule_decl_slice(index, lazy_decls, lazy_ranges, idx as usize) {
                 push_winner(&mut winners, rule_key(rule, decl, hops), decl);
             }
         }
@@ -968,9 +1060,31 @@ fn push_winner<'w>(out: &mut Winners<'w>, key: CascadeKey, decl: &'w IndexedDecl
     });
 }
 
-fn gather_candidates<D: DomView>(
+fn rule_decl_slice<'a>(
+    index: &'a RuleIndex,
+    lazy_decls: &'a [IndexedDecl],
+    lazy_ranges: &[(u32, u32)],
+    rule_idx: usize,
+) -> &'a [IndexedDecl] {
+    let Some(rule) = index.rules.get(rule_idx) else {
+        return &[];
+    };
+    let lazy_range = lazy_ranges
+        .get(rule_idx)
+        .filter(|range| range.0 != u32::MAX);
+    if let Some(&(start, len)) = lazy_range {
+        let end = (start as usize).saturating_add(len as usize);
+        return lazy_decls.get(start as usize..end).unwrap_or(&[]);
+    }
+    let start = rule.decl_start as usize;
+    let end = start.saturating_add(rule.decl_len as usize);
+    index.decls.get(start..end).unwrap_or(&[])
+}
+
+fn gather_bucket_candidates<D: DomView>(
     dom: &D,
-    index: &RuleIndex,
+    atoms: &AtomTable,
+    buckets: &RuleBuckets,
     node: NodeId,
     out: &mut Candidates,
     tag_buf: &mut String,
@@ -985,23 +1099,31 @@ fn gather_candidates<D: DomView>(
         } else {
             tag
         };
-        extend_bucket(out, index.rules_for_tag(lower), &mut buckets_added);
+        extend_bucket(out, buckets.rules_for_tag(atoms, lower), &mut buckets_added);
     }
     if let Some(id) = dom.id_str(node) {
-        extend_bucket(out, index.rules_for_id(id), &mut buckets_added);
+        extend_bucket(out, buckets.rules_for_id(atoms, id), &mut buckets_added);
     }
     dom.for_each_class(node, &mut |class| {
-        extend_bucket(out, index.rules_for_class(class), &mut buckets_added);
+        extend_bucket(
+            out,
+            buckets.rules_for_class(atoms, class),
+            &mut buckets_added,
+        );
     });
     let used_attr_buckets = dom.for_each_attr_name(node, |attr| {
         with_ascii_lower(attr, |lower| {
-            extend_bucket(out, index.rules_for_attr(lower), &mut buckets_added);
+            extend_bucket(
+                out,
+                buckets.rules_for_attr(atoms, lower),
+                &mut buckets_added,
+            );
         });
     });
     if !used_attr_buckets {
-        extend_bucket(out, &index.by_attr, &mut buckets_added);
+        extend_bucket(out, &buckets.by_attr, &mut buckets_added);
     }
-    extend_bucket(out, index.universal_rules(), &mut buckets_added);
+    extend_bucket(out, buckets.universal_rules(), &mut buckets_added);
     if buckets_added > 1 && out.len() > 1 {
         out.sort_unstable();
         out.dedup();

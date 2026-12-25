@@ -6,9 +6,11 @@
 
 use std::f32::consts::PI;
 
+use smallvec::SmallVec;
+
 use crate::computed::types::{LengthPct, Rgba8};
 use crate::limits::StyleLimits;
-use crate::values::calc::{parse_length_or_pct, EvalContext, ResolvedLengthPct};
+use crate::values::calc::{parse_length_or_pct, strip_suffix_ci, EvalContext, ResolvedLengthPct};
 use crate::values::color::{parse_color, ColorValue};
 
 /// One parsed box-shadow layer.
@@ -48,8 +50,8 @@ pub enum TransformOp {
     Perspective(f32),
 }
 
-fn split_top_level(input: &str, sep: char) -> Vec<&str> {
-    let mut parts = Vec::new();
+fn split_top_level(input: &str, sep: char) -> SmallVec<[&str; 4]> {
+    let mut parts = SmallVec::new();
     let mut depth = 0usize;
     let mut start = 0usize;
     for (idx, ch) in input.char_indices() {
@@ -67,8 +69,8 @@ fn split_top_level(input: &str, sep: char) -> Vec<&str> {
     parts
 }
 
-fn split_ws_top_level(input: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
+fn split_ws_top_level(input: &str) -> SmallVec<[&str; 8]> {
+    let mut parts = SmallVec::new();
     let mut depth = 0usize;
     let mut start = 0usize;
     for (idx, ch) in input.char_indices() {
@@ -119,7 +121,7 @@ fn parse_scale_factor(input: &str) -> Option<f32> {
 }
 
 fn parse_angle(input: &str) -> Option<f32> {
-    let s = input.trim().to_ascii_lowercase();
+    let s = input.trim();
     let units = [
         ("deg", 1.0),
         ("grad", 0.9),
@@ -127,11 +129,11 @@ fn parse_angle(input: &str) -> Option<f32> {
         ("turn", 360.0),
     ];
     for (unit, factor) in units {
-        if let Some(number) = s.strip_suffix(unit) {
+        if let Some(number) = strip_suffix_ci(s, unit) {
             return parse_finite(number).map(|v| v * factor);
         }
     }
-    parse_finite(s.as_str()).filter(|value| *value == 0.0)
+    parse_finite(s).filter(|value| *value == 0.0)
 }
 
 fn parse_shadow_layers(
@@ -155,7 +157,7 @@ fn parse_shadow_layers(
     }
     let mut out = Vec::with_capacity(parts.len());
     for part in parts {
-        let (mut inset, mut color, mut lengths) = (false, None, Vec::new());
+        let (mut inset, mut color, mut lengths) = (false, None, SmallVec::<[f32; 4]>::new());
         for token in split_ws_top_level(part) {
             if token.eq_ignore_ascii_case("inset") {
                 if !allow_inset {

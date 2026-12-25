@@ -1,0 +1,331 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+#![forbid(unsafe_code)]
+
+//! Single-pass byte-level stylesheet scanner with zero token allocation.
+
+use crate::limits::StyleLimits;
+
+use super::Span;
+
+#[rustfmt::skip]
+#[derive(Clone, Debug)]
+pub enum FastRule {
+    LeafStyle { selector: Span, decls: Span },
+    NestedStyle { rule_span: Span },
+    At { name: Span, prelude: Span, block: Option<Span>, nested: Vec<FastRule> },
+}
+
+#[rustfmt::skip]
+const DECL_AT: [&str; 8] = [
+    "property", "keyframes", "-webkit-keyframes", "font-face",
+    "page", "counter-style", "font-palette-values", "viewport",
+];
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b >= 0x80
+}
+
+fn starts_ident(bytes: &[u8], i: usize, hi: usize) -> bool {
+    i < hi && matches!(bytes[i], b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'-' | b'\\' | 0x80..=0xFF)
+}
+
+fn scan_ident(bytes: &[u8], mut i: usize, hi: usize) -> usize {
+    while i < hi && (is_ident_byte(bytes[i]) || bytes[i] == b'\\') {
+        i = if bytes[i] == b'\\' { i + 2 } else { i + 1 };
+    }
+    i.min(hi)
+}
+
+#[rustfmt::skip]
+fn at_rule(name: Span, prelude: Span, block: Option<Span>, nested: Vec<FastRule>) -> FastRule {
+    FastRule::At { name, prelude, block, nested }
+}
+
+fn skip_opaque(bytes: &[u8], i: usize, hi: usize) -> Option<usize> {
+    let b = bytes[i];
+    if b == b'\\' {
+        return Some((i + 2).min(hi));
+    }
+    let mut j = i + 1;
+    if b == b'"' || b == b'\'' {
+        while j < hi && bytes[j] != b {
+            j += if bytes[j] == b'\\' { 2 } else { 1 };
+        }
+        return Some((j + 1).min(hi));
+    }
+    if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+        let tail = bytes.get(i + 2..hi).unwrap_or(&[]);
+        let end = tail.windows(2).position(|w| w == b"*/");
+        return Some(end.map_or(hi, |p| i + 4 + p));
+    }
+    None
+}
+
+fn skip_balanced(bytes: &[u8], mut i: usize, hi: usize, open: u8, close: u8) -> usize {
+    let mut depth = 0u32;
+    while i < hi {
+        if let Some(next) = skip_opaque(bytes, i, hi) {
+            i = next;
+            continue;
+        }
+        depth += u32::from(bytes[i] == open);
+        depth = depth.saturating_sub(u32::from(bytes[i] == close));
+        if bytes[i] == close && depth == 0 {
+            return i + 1;
+        }
+        i += 1;
+    }
+    hi
+}
+
+fn skip_nested(bytes: &[u8], i: usize, hi: usize) -> Option<usize> {
+    let b = *bytes.get(i)?;
+    if b == b'(' || b == b'[' {
+        let close = if b == b'(' { b')' } else { b']' };
+        return Some(skip_balanced(bytes, i, hi, b, close));
+    }
+    skip_opaque(bytes, i, hi)
+}
+
+fn scan_statement(bytes: &[u8], mut i: usize, hi: usize) -> (usize, u8) {
+    while i < hi {
+        if let Some(next) = skip_nested(bytes, i, hi) {
+            i = next;
+            continue;
+        }
+        let b = bytes[i];
+        if b == b'{' || b == b';' {
+            return (i, b);
+        }
+        i += 1;
+    }
+    (hi, 0)
+}
+
+fn scan_block_has_nested_brace(bytes: &[u8], open: usize, hi: usize) -> (usize, bool) {
+    let mut i = open + 1;
+    let mut depth = 1u32;
+    let mut has_inner = false;
+    while i < hi {
+        if let Some(next) = skip_nested(bytes, i, hi) {
+            i = next;
+            continue;
+        }
+        if bytes[i] == b'{' {
+            depth += 1;
+            has_inner = true;
+        } else if bytes[i] == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                return (i, has_inner);
+            }
+        }
+        i += 1;
+    }
+    (hi, has_inner)
+}
+
+fn find_matching_brace(bytes: &[u8], open: usize, hi: usize) -> usize {
+    scan_block_has_nested_brace(bytes, open, hi).0
+}
+
+fn skip_trivia(bytes: &[u8], mut i: usize, hi: usize) -> usize {
+    while i < hi {
+        if let Some(next) = skip_opaque(bytes, i, hi) {
+            i = next;
+        } else if bytes[i].is_ascii_whitespace() || bytes[i] == b';' {
+            i += 1;
+        } else if i + 4 <= hi && &bytes[i..i + 4] == b"<!--" {
+            i += 4;
+        } else if i + 3 <= hi && &bytes[i..i + 3] == b"-->" {
+            i += 3;
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn trim_span(bytes: &[u8], lo: usize, hi: usize) -> Span {
+    let slice = bytes.get(lo..hi).unwrap_or(&[]);
+    let lead = slice.iter().take_while(|b| b.is_ascii_whitespace()).count();
+    let rev = slice.iter().rev();
+    let trail = rev.take_while(|b| b.is_ascii_whitespace()).count();
+    let end = hi.saturating_sub(trail).max(lo + lead);
+    Span::new((lo + lead) as u32, end as u32)
+}
+
+struct Scanner<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    limits: &'a StyleLimits,
+    keep_at: &'a mut dyn FnMut(&str, &str) -> bool,
+    depth: u16,
+    emitted: usize,
+}
+
+impl Scanner<'_> {
+    fn scan_list(&mut self, lo: usize, hi: usize) -> Vec<FastRule> {
+        let mut out = Vec::new();
+        if self.depth >= self.limits.max_nesting_depth {
+            return out;
+        }
+        self.depth += 1;
+        let mut pos = lo;
+        while pos < hi && self.emitted < self.limits.max_tokens {
+            pos = skip_trivia(self.bytes, pos, hi);
+            if pos >= hi {
+                break;
+            }
+            pos = if self.bytes[pos] == b'@' && starts_ident(self.bytes, pos + 1, hi) {
+                self.scan_at_rule(pos, hi, &mut out)
+            } else {
+                self.scan_style_rule(pos, hi, &mut out)
+            };
+        }
+        self.depth -= 1;
+        out
+    }
+
+    fn scan_style_rule(&mut self, start: usize, hi: usize, out: &mut Vec<FastRule>) -> usize {
+        let (term, kind) = scan_statement(self.bytes, start, hi);
+        if kind != b'{' {
+            return if kind == 0 { hi } else { term + 1 };
+        }
+        let selector = trim_span(self.bytes, start, term);
+        let (close, has_inner) = scan_block_has_nested_brace(self.bytes, term, hi);
+        let next = (close + 1).min(hi);
+        let full = Span::new(start as u32, next as u32);
+        let decls = Span::new((term + 1) as u32, close as u32);
+        let rule = if has_inner {
+            FastRule::NestedStyle { rule_span: full }
+        } else {
+            FastRule::LeafStyle { selector, decls }
+        };
+        if !selector.is_empty() {
+            self.emitted += 1;
+            out.push(rule);
+        }
+        next
+    }
+
+    fn scan_at_rule(&mut self, start: usize, hi: usize, out: &mut Vec<FastRule>) -> usize {
+        let name_end = scan_ident(self.bytes, start + 1, hi);
+        let name = Span::new((start + 1) as u32, name_end as u32);
+        let (term, kind) = scan_statement(self.bytes, name_end, hi);
+        let prelude = trim_span(self.bytes, name_end, term);
+        if kind != b'{' {
+            self.emitted += 1;
+            out.push(at_rule(name, prelude, None, Vec::new()));
+            return if kind == 0 { hi } else { term + 1 };
+        }
+        let close = find_matching_brace(self.bytes, term, hi);
+        let next = (close + 1).min(hi);
+        let name_str = name.slice(self.src);
+        if !(self.keep_at)(name_str, prelude.slice(self.src)) {
+            return next;
+        }
+        let decl_body = DECL_AT.iter().any(|r| name_str.eq_ignore_ascii_case(r));
+        let nested = if decl_body {
+            Vec::new()
+        } else {
+            self.scan_list(term + 1, close)
+        };
+        let block = Some(Span::new((term + 1) as u32, close as u32));
+        self.emitted += 1;
+        out.push(at_rule(name, prelude, block, nested));
+        next
+    }
+}
+
+/// Scans a stylesheet in one pass without tokenizing declaration bodies.
+pub fn scan_stylesheet_fast(
+    src: &str,
+    limits: &StyleLimits,
+    keep_at: &mut dyn FnMut(&str, &str) -> bool,
+) -> Vec<FastRule> {
+    #[rustfmt::skip]
+    let mut scanner = Scanner { src, bytes: src.as_bytes(), limits, keep_at, depth: 0, emitted: 0 };
+    scanner.scan_list(0, src.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scan(src: &str) -> Vec<FastRule> {
+        let mut keep = |_: &str, _: &str| true;
+        scan_stylesheet_fast(src, &StyleLimits::default(), &mut keep)
+    }
+
+    fn leaf(rule: &FastRule) -> (Span, Span) {
+        match *rule {
+            FastRule::LeafStyle { selector, decls } => (selector, decls),
+            _ => panic!("not a leaf"),
+        }
+    }
+
+    #[rustfmt::skip]
+    fn at(rule: &FastRule) -> (Span, Span, Option<Span>, &[FastRule]) {
+        match rule {
+            FastRule::At { name, prelude, block, nested } => (*name, *prelude, *block, nested),
+            _ => panic!("not an at-rule"),
+        }
+    }
+
+    #[test]
+    fn leaf_rules_are_flat() {
+        let src = ".a { color: red; } .b\\{c { margin: 0 }";
+        let rules = scan(src);
+        let (selector, decls) = leaf(&rules[0]);
+        assert_eq!(selector.slice(src), ".a");
+        assert_eq!(decls.slice(src), " color: red; ");
+        assert_eq!(leaf(&rules[1]).0.slice(src), ".b\\{c");
+    }
+
+    #[test]
+    fn false_media_block_is_skipped() {
+        let src = "@media screen { .a { color: red } } .b { color: blue }";
+        let mut keep = |name: &str, prelude: &str| {
+            assert!((name, prelude) == ("media", "screen"));
+            false
+        };
+        let rules = scan_stylesheet_fast(src, &StyleLimits::default(), &mut keep);
+        assert_eq!(leaf(&rules[0]).0.slice(src), ".b");
+    }
+
+    #[test]
+    fn nested_at_rules_recurse_only_rule_lists() {
+        let src = "@import url(x); @layer base { @scope (.x) { .a { color: red } } \
+                   @property --p { syntax: \"<color>\"; } }";
+        let rules = scan(src);
+        let (name, prelude, block, nested) = at(&rules[0]);
+        assert_eq!((name.slice(src), prelude.slice(src)), ("import", "url(x)"));
+        assert!(block.is_none() && nested.is_empty());
+        let (name, _, _, layer) = at(&rules[1]);
+        assert_eq!(name.slice(src), "layer");
+        let (name, _, _, scope) = at(&layer[0]);
+        assert_eq!(name.slice(src), "scope");
+        assert!(matches!(scope[0], FastRule::LeafStyle { .. }));
+        let (name, _, block, nested) = at(&layer[1]);
+        assert_eq!(name.slice(src), "property");
+        assert!(nested.is_empty());
+        assert_eq!(block.map(|s| s.slice(src)), Some(" syntax: \"<color>\"; "));
+    }
+
+    #[test]
+    fn nesting_falls_back_and_strings_comments_are_ignored() {
+        let src = ".a { color: red; & .b { color: blue } } .c { content: \"}\"; \
+                   /* { } */ color: red } .d { @media x { color: red } }";
+        let rules = scan(src);
+        assert!(matches!(&rules[0], FastRule::NestedStyle { rule_span }
+            if rule_span.slice(src).starts_with(".a {") && rule_span.slice(src).ends_with("} }")));
+        let (selector, decls) = leaf(&rules[1]);
+        assert_eq!(selector.slice(src), ".c");
+        assert_eq!(decls.slice(src), " content: \"}\"; /* { } */ color: red ");
+        assert!(matches!(rules[2], FastRule::NestedStyle { .. }));
+    }
+}

@@ -7,6 +7,23 @@
 use crate::limits::StyleLimits;
 use LengthUnit::*;
 
+pub(crate) fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    if !head.eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    s.get(prefix.len()..)
+}
+
+pub(crate) fn strip_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    let start = s.len().checked_sub(suffix.len())?;
+    let tail = s.get(start..)?;
+    if !tail.eq_ignore_ascii_case(suffix) {
+        return None;
+    }
+    s.get(..start)
+}
+
 /// CSS length units supported by the engine.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LengthUnit {
@@ -115,8 +132,32 @@ pub fn eval_number(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> Opti
     }
 }
 
+fn parse_simple_token(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<Quantity> {
+    if limits.max_calc_nodes == 0
+        || input.is_empty()
+        || input
+            .bytes()
+            .any(|b| matches!(b, b'(' | b'+' | b'-' | b'*' | b'/'))
+    {
+        return None;
+    }
+    let (num, after) = split_number_unit(input)?;
+    if after.is_empty() {
+        return finite_num(num);
+    }
+    if after == "%" {
+        return Some(Quantity::Len { px: 0.0, pct: num });
+    }
+    let unit = parse_unit(after)?;
+    finite_len(num * unit_px(unit, ctx), 0.0)
+}
+
 fn eval_quantity(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<Quantity> {
-    let toks = lex(input.trim(), limits)?;
+    let trimmed = input.trim();
+    if let Some(value) = parse_simple_token(trimmed, ctx, limits) {
+        return Some(value);
+    }
+    let toks = lex(trimmed, limits)?;
     let max_depth = (limits.max_nesting_depth as usize)
         .min(limits.max_calc_nodes)
         .min(128);
@@ -134,37 +175,38 @@ fn eval_quantity(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option
     Some(value)
 }
 
+const UNIT_NAMES: [(&str, LengthUnit); 25] = [
+    ("px", Px),
+    ("em", Em),
+    ("rem", Rem),
+    ("vw", Vw),
+    ("vh", Vh),
+    ("vmin", Vmin),
+    ("vmax", Vmax),
+    ("svw", Svw),
+    ("svh", Svh),
+    ("lvw", Lvw),
+    ("lvh", Lvh),
+    ("dvw", Dvw),
+    ("dvh", Dvh),
+    ("cm", Cm),
+    ("mm", Mm),
+    ("q", Q),
+    ("in", In),
+    ("pt", Pt),
+    ("pc", Pc),
+    ("ch", Ch),
+    ("ex", Ex),
+    ("ic", Ic),
+    ("cap", Cap),
+    ("lh", Lh),
+    ("rlh", Rlh),
+];
+
 fn parse_unit(unit: &str) -> Option<LengthUnit> {
-    let lower = unit.to_ascii_lowercase();
-    let parsed = match lower.as_str() {
-        "px" => Px,
-        "em" => Em,
-        "rem" => Rem,
-        "vw" => Vw,
-        "vh" => Vh,
-        "vmin" => Vmin,
-        "vmax" => Vmax,
-        "svw" => Svw,
-        "svh" => Svh,
-        "lvw" => Lvw,
-        "lvh" => Lvh,
-        "dvw" => Dvw,
-        "dvh" => Dvh,
-        "cm" => Cm,
-        "mm" => Mm,
-        "q" => Q,
-        "in" => In,
-        "pt" => Pt,
-        "pc" => Pc,
-        "ch" => Ch,
-        "ex" => Ex,
-        "ic" => Ic,
-        "cap" => Cap,
-        "lh" => Lh,
-        "rlh" => Rlh,
-        _ => return None,
-    };
-    Some(parsed)
+    UNIT_NAMES
+        .iter()
+        .find_map(|&(name, value)| unit.eq_ignore_ascii_case(name).then_some(value))
 }
 
 fn unit_px(unit: LengthUnit, ctx: &EvalContext) -> f64 {
@@ -457,6 +499,30 @@ fn eval_call(kind: FuncKind, args: &[Quantity]) -> Option<Quantity> {
         FuncKind::Max => minmax(args, false),
         FuncKind::Clamp => clamp_args(args),
         FuncKind::Round | FuncKind::CalcSize => None,
+        FuncKind::Abs => match args {
+            [Quantity::Num(v)] => finite_num(v.abs()),
+            [Quantity::Len { px, pct }] => finite_len(px.abs(), pct.abs()),
+            _ => None,
+        },
+        FuncKind::Sign => {
+            let &[q] = args else { return None; };
+            let v = match q {
+                Quantity::Num(v) => v,
+                Quantity::Len { px, pct: 0.0 } => px,
+                Quantity::Len { px: 0.0, pct } => pct,
+                _ => return None,
+            };
+            finite_num((v > 0.0) as u8 as f64 - (v < 0.0) as u8 as f64)
+        }
+        _ => eval_rare_call(kind, args),
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[rustfmt::skip]
+fn eval_rare_call(kind: FuncKind, args: &[Quantity]) -> Option<Quantity> {
+    match kind {
         FuncKind::Mod | FuncKind::Rem => binary_quantity(args, |x, y| {
             if y == 0.0 { return None; }
             let v = if kind == FuncKind::Mod { x - y * (x / y).floor() } else { x % y };
@@ -476,21 +542,7 @@ fn eval_call(kind: FuncKind, args: &[Quantity]) -> Option<Quantity> {
             [Quantity::Num(x), Quantity::Num(b)] if *x > 0.0 && *b > 0.0 && *b != 1.0 => finite_num(x.log(*b)),
             _ => None,
         },
-        FuncKind::Abs => match args {
-            [Quantity::Num(v)] => finite_num(v.abs()),
-            [Quantity::Len { px, pct }] => finite_len(px.abs(), pct.abs()),
-            _ => None,
-        },
-        FuncKind::Sign => {
-            let &[q] = args else { return None; };
-            let v = match q {
-                Quantity::Num(v) => v,
-                Quantity::Len { px, pct: 0.0 } => px,
-                Quantity::Len { px: 0.0, pct } => pct,
-                _ => return None,
-            };
-            finite_num((v > 0.0) as u8 as f64 - (v < 0.0) as u8 as f64)
-        }
+        _ => None,
     }
 }
 
@@ -635,6 +687,8 @@ impl Parser<'_> {
         eval_call(kind, &args)
     }
 
+    #[cold]
+    #[inline(never)]
     #[rustfmt::skip]
     fn call_round(&mut self, depth: usize) -> Option<Quantity> {
         let kw = match self.peek()? {
