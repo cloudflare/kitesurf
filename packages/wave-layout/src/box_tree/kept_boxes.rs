@@ -26,13 +26,13 @@ struct Pair {
 
 impl KeptBoxes {
     pub(crate) fn between(old: &BoxTree, new: &BoxTree) -> Self {
-        let mut kept = Self(vec![None; old.boxes.len()]);
         let Some((old_root, new_root)) = old.root.zip(new.root) else {
-            return kept;
+            return Self(Vec::new());
         };
         if affects_all_layouts(old, new) {
-            return kept;
+            return Self(Vec::new());
         }
+        let mut kept = Self(vec![None; old.boxes.len()]);
         let count = old.boxes.len().min(new.boxes.len());
         let mut pairs = Vec::with_capacity(count);
         pairs.push(Pair::new(old_root, new_root, 0));

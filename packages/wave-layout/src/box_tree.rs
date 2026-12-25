@@ -291,6 +291,11 @@ fn shrink_string(string: &mut String) {
     }
 }
 
+/// Room a fresh arena starts with, and the size below which it doubles. A larger arena adds a
+/// quarter of what it holds instead, so its spare room stays a small share of the page.
+const ARENA_MIN_ROOM: usize = 64;
+const ARENA_DOUBLE_UNDER: usize = 8 * 1024;
+
 /// Boxes in allocation order. Nothing is freed before the tree is rebuilt, so a flat vector
 /// gives one lookup per access and no per-chunk allocation.
 #[derive(Debug, Default)]
@@ -301,8 +306,25 @@ impl BoxArena {
     fn alloc(&mut self, node: BoxNode) -> BoxId {
         let index = u32::try_from(self.0.len()).expect("box arena index space is exhausted");
         let id = BoxId::from_index(index).expect("box arena index must fit in BoxId");
+        if self.0.len() == self.0.capacity() {
+            self.grow();
+        }
         self.0.push(node);
         id
+    }
+
+    /// Double the room while the arena is small, then add a quarter of its capacity. A doubled
+    /// arena holds as much spare room as boxes, and that room stays live through the layout.
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self) {
+        let capacity = self.0.capacity();
+        let room = if capacity < ARENA_DOUBLE_UNDER {
+            capacity.max(ARENA_MIN_ROOM)
+        } else {
+            capacity / 4
+        };
+        self.0.reserve_exact(room);
     }
     #[inline]
     fn get(&self, index: u32) -> Option<&BoxNode> {
@@ -323,9 +345,9 @@ impl BoxArena {
 pub struct BoxTree {
     boxes: BoxArena,
     styles: StyleTable,
-    /// Whether each style slot's display is ruby, by index. A box reads one byte here instead of
-    /// chasing the boxed style entry it shares with many other boxes.
-    style_is_ruby: Vec<u8>,
+    /// Whether each style slot's display is ruby, one bit per slot by index. A box reads one bit
+    /// here instead of chasing the boxed style entry it shares with many other boxes.
+    style_is_ruby: Vec<u64>,
     computed_style_ids: FxHashMap<usize, StyleId>,
     meta_table: ThinVec<BoxMetadata>,
     synthetic_texts: ThinVec<String>,
@@ -368,6 +390,7 @@ impl BoxTree {
     /// Give back spare room that the tree's vectors and maps grew for a larger page.
     pub fn shrink_to_fit(&mut self) {
         self.boxes.0.shrink_to_fit();
+        self.styles.shrink();
         self.style_is_ruby.shrink_to_fit();
         self.computed_style_ids.shrink_to_fit();
         self.meta_table.shrink_to_fit();
@@ -485,13 +508,17 @@ impl BoxTree {
             u8::from(style.display.is_ruby_part() || style.display == DisplayMode::BlockRuby);
         let id = self.styles.push(style, hash);
         let index = id.0 as usize;
-        if index == self.style_is_ruby.len() {
-            self.style_is_ruby.push(ruby);
-        } else if index < self.style_is_ruby.len() {
-            self.style_is_ruby[index] = ruby;
-        } else {
-            self.style_is_ruby.resize(index + 1, 0);
-            self.style_is_ruby[index] = ruby;
+        let word = index >> 6;
+        if word >= self.style_is_ruby.len() {
+            self.style_is_ruby.resize(word + 1, 0);
+        }
+        if let Some(bits) = self.style_is_ruby.get_mut(word) {
+            let bit = 1u64 << (index & 63);
+            if ruby {
+                *bits |= bit;
+            } else {
+                *bits &= !bit;
+            }
         }
         id
     }
@@ -614,10 +641,11 @@ impl BoxTree {
     /// Allocate a detached box and return its id.
     #[inline(always)]
     pub fn alloc_box(&mut self, node: BoxNode) -> BoxId {
+        let style_index = node.style_id.0 as usize;
         let is_ruby = self
             .style_is_ruby
-            .get(node.style_id.0 as usize)
-            .is_some_and(|&ruby| ruby != 0);
+            .get(style_index >> 6)
+            .is_some_and(|bits| bits & (1u64 << (style_index & 63)) != 0);
         self.has_ruby |= is_ruby;
         let is_control = node.kind == BoxKind::Replaced && self.meta_of(&node).is_form_control;
         let id = self.boxes.alloc(node);

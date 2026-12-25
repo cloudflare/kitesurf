@@ -10,16 +10,21 @@ use rustc_hash::FxHashMap;
 use super::StyleId;
 use crate::style_extract::{AnchorRare, BoxStyle, StyleInterner};
 
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(std::mem::size_of::<StyleEntry>() == 168);
+
 fn refers_to_anchor(style: &BoxStyle) -> bool {
     style
         .anchor_rare()
         .is_some_and(AnchorRare::refers_to_anchor)
 }
 
+/// The hash comes first, so the eight bytes it aligns to are not padding: the entry is 168
+/// bytes, where the order before left eight bytes of padding after the style.
 #[derive(Debug)]
 struct StyleEntry {
-    style: BoxStyle,
     hash: u64,
+    style: BoxStyle,
     /// Boxes with this style, plus the style whose inline text override it is. Boxes only count
     /// from the first restyle on, so nothing may be freed before that.
     holders: u32,
@@ -114,6 +119,18 @@ impl StyleTable {
     #[inline]
     pub(super) fn slot_count(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Give back the room the tables grew for a larger page, or for styles that a restyle freed.
+    /// The interner only shares fields between the styles one build pushes, and each style holds
+    /// its own reference, so its map is dead weight once that build is done.
+    pub(super) fn shrink(&mut self) {
+        self.entries.shrink_to_fit();
+        self.vacant.shrink_to_fit();
+        self.unheld.shrink_to_fit();
+        self.by_hash.shrink_to_fit();
+        self.inline_text.shrink_to_fit();
+        self.interner.clear();
     }
 
     #[cfg(test)]

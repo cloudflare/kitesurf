@@ -230,34 +230,42 @@ impl Sweep<'_, '_> {
         is_fixed: bool,
         start: u32,
     ) -> u32 {
-        let mut chain = Vec::new();
-        let mut current = start;
+        let root = self.cb_chain_root(start);
+        let mut ancestor = dom_parent(self.doc, node);
+        while let Some(ancestor_node) = ancestor {
+            if self.cb_establishes(ancestor_node, is_fixed) {
+                return self.cb_chain_record(start, ancestor_node).unwrap_or(root);
+            }
+            ancestor = dom_parent(self.doc, ancestor_node);
+        }
+        root
+    }
+
+    /// The outermost record of the chain that a record belongs to. Walking the chain costs
+    /// nothing to keep, where a list of it would be one allocation per positioned box.
+    fn cb_chain_root(&self, start: u32) -> u32 {
+        let (mut root, mut current) = (start, start);
         while current != NO_RECORD {
-            chain.push(current);
+            root = current;
             let Some(block) = self.records.blocks.get(current) else {
                 break;
             };
             current = block.parent;
         }
-        let root = chain.last().copied().unwrap_or(start);
-        let mut ancestor = dom_parent(self.doc, node);
-        while let Some(ancestor_node) = ancestor {
-            if self.cb_establishes(ancestor_node, is_fixed) {
-                for &record in &chain {
-                    if self
-                        .records
-                        .blocks
-                        .get(record)
-                        .is_some_and(|block| block.node == ancestor_node)
-                    {
-                        return record;
-                    }
-                }
-                return root;
-            }
-            ancestor = dom_parent(self.doc, ancestor_node);
-        }
         root
+    }
+
+    /// The record of a node in the chain that a record belongs to, nearest to it first.
+    fn cb_chain_record(&self, start: u32, node: NodeId) -> Option<u32> {
+        let mut current = start;
+        while current != NO_RECORD {
+            let block = self.records.blocks.get(current)?;
+            if block.node == node {
+                return Some(current);
+            }
+            current = block.parent;
+        }
+        None
     }
 
     /// Record an out-of-flow box that waits for its containing block.
