@@ -11,10 +11,10 @@ pub(super) use super::construct::{make_typed_array, make_typed_array_proto};
 
 use super::bytes::{alloc_ta_from_bytes, copy_view_as, load_element, store_bytes, store_element};
 use super::view::{
-    ResolvedView, TAG_TA, alloc_ta_filled, buffer_is_immutable, buffer_mut, buffer_ref,
-    copy_view_bytes, element_to_value, external_buffer_handle, from_end, invalid_ta_length,
-    norm_rel, re, read_values, reserved_vec, resolve_ta, species_constructor, sync_external_buffer,
-    sync_view_buffer, ta_checked, ta_checked_write, te, to_length, to_trunc,
+    ResolvedView, TAG_TA, alloc_ta_filled, alloc_view_flags, buffer_is_immutable, buffer_meta,
+    buffer_mut, buffer_ref, copy_view_bytes, element_to_value, external_buffer_handle, from_end,
+    invalid_ta_length, norm_rel, re, read_values, reserved_vec, resolve_ta, species_constructor,
+    sync_external_buffer, sync_view_buffer, ta_checked, ta_checked_write, te, to_length, to_trunc,
     typed_array_proto_for_kind, value_to_element,
 };
 use super::callback_this;
@@ -412,8 +412,8 @@ pub(super) fn ta_set(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]
 
 pub(super) fn ta_subarray(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
     let parts = resolve_ta(vm, this)?;
-    let data = buffer_ref(vm, parts.buf)?;
-    let src_len = if data.is_detached() || parts.oob {
+    let detached = buffer_ref(vm, parts.buf)?.is_detached();
+    let src_len = if detached || parts.oob {
         0
     } else {
         parts.view.length
@@ -434,6 +434,24 @@ pub(super) fn ta_subarray(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[V
     let new_length = end - begin;
     let default = default_ta_ctor(vm, parts.kind)?;
     let ctor = species_constructor(vm, host, this, default, value_is_constructor)?;
+    let (resizable, shared, growable, _) = buffer_meta(vm, parts.buf);
+    let plain = ctor.to_bits() == default.to_bits()
+        && !detached
+        && !parts.oob
+        && !tracking
+        && !resizable
+        && !shared
+        && !growable
+        && external_buffer_handle(vm, parts.buf).is_none();
+    if plain && let Some(proto) = vm.intrinsics.typed_array_protos[usize::from(parts.kind.code())] {
+        return with_roots(vm, |vm| {
+            vm.root_temp(this);
+            let code = parts.kind.code();
+            let view =
+                alloc_view_flags(vm, parts.buf, byte_offset, new_length, code, Some(proto), 0);
+            Ok(Value::from_object(view))
+        });
+    }
     let buf_value = Value::from_object(parts.buf);
     let offset_value = Value::from_number(f64::from(byte_offset));
     let length_value = Value::from_number(f64::from(new_length));
