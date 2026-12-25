@@ -11,6 +11,12 @@ setup(`
   const nested = [[1, 2], [3, 4, 5], [], [6]];`);
 
 op("literal", `r = [i, 2, 3, 4];`);
+op("literal of strings", `r = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];`);
+op(
+  "lookup in local list",
+  `r = month(i % 12);`,
+  `function month(n) { const names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]; return names[n]; }`,
+);
 op("index read", `r = nums[i & 31];`);
 op("index write", `nums2[i & 31] = i;`, `const nums2 = nums.slice()`);
 op("for loop sum", `let s = 0; for (let k = 0; k < nums.length; k++) s += nums[k]; r = s;`);
