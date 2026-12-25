@@ -57,10 +57,6 @@ const METHOD: PFlags = PFlags::WRITABLE.union(PFlags::CONFIGURABLE);
 const STRINGS: u8 = 1;
 const UNICODE: u8 = 2;
 const V0: V = V::from_i32(0);
-const V1: V = V::from_i32(1);
-const V2: V = V::from_i32(2);
-const V3: V = V::from_i32(3);
-const V4: V = V::from_i32(4);
 const FLAG_PROPS: [(&str, char); 8] = [
     ("hasIndices", 'd'),
     ("global", 'g'),
@@ -725,27 +721,51 @@ pub fn regexp_match_all(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
     })
 }
 
+/// Reads an element of the private matchAll state array. No script can reach that array, so it
+/// keeps dense elements; anything else goes through the general element lookup.
+#[rustfmt::skip]
+fn state_get(vm: &mut Vm, host: H<'_>, state: V, index: u32) -> R<V> {
+    let found = state.as_object()
+        .and_then(|id| vm.heap.elements_of(id))
+        .and_then(|elements| vm.heap.elements.get_elem(elements, index))
+        .filter(|value| !value.is_empty());
+    match found {
+        Some(value) => Ok(value),
+        None => get_element(vm, host, state, V::from_u32(index)),
+    }
+}
+
+/// Writes an element of the private matchAll state array, as `set_element` would.
+#[rustfmt::skip]
+fn state_set(vm: &mut Vm, host: H<'_>, state: V, index: u32, value: V) -> R<()> {
+    let elements = state.as_object().and_then(|id| vm.heap.elements_of(id));
+    let stored = elements.is_some_and(|elements| vm.heap.elements.set_elem(elements, index, value));
+    if stored { return Ok(()); }
+    set_element(vm, host, state, V::from_u32(index), value, false)?;
+    Ok(())
+}
+
 #[rustfmt::skip]
 fn regexp_match_all_next(vm: &mut Vm, host: H<'_>, this: V, _: &[V]) -> R<V> {
     with_roots(vm, |vm| {
         vm.charge_work(crate::vm::NATIVE_WORK_PER_STEP)?;
         vm.root_temp(this);
         let state = iterator::iterator_state(vm, this)?; vm.root_temp(state);
-        let done = get_element(vm, host, state, V4)?;
+        let done = state_get(vm, host, state, 4)?;
         if to_bool(vm, done) { return make_iter_result(vm, host, V::UNDEFINED, true); }
-        let rx = get_element(vm, host, state, V0)?; vm.root_temp(rx);
-        let input = get_element(vm, host, state, V1)?; vm.root_temp(input);
+        let rx = state_get(vm, host, state, 0)?; vm.root_temp(rx);
+        let input = state_get(vm, host, state, 1)?; vm.root_temp(input);
         let input_id = input.as_string().ok_or_else(|| type_err("invalid matchAll iterator"))?;
         let result = exec_abstract(vm, host, rx, input_id)?; vm.root_temp(result);
         if result.is_nullish() {
-            set_element(vm, host, state, V4, TRUE, false)?;
+            state_set(vm, host, state, 4, TRUE)?;
             return make_iter_result(vm, host, V::UNDEFINED, true);
         }
-        let flag = get_element(vm, host, state, V3)?; let global = to_bool(vm, flag);
-        if !global { set_element(vm, host, state, V4, TRUE, false)?; }
+        let flag = state_get(vm, host, state, 3)?; let global = to_bool(vm, flag);
+        if !global { state_set(vm, host, state, 4, TRUE)?; }
         let match_id = result_zero(vm, host, result)?;
         if global && vm.heap.strings.len(match_id) == 0 {
-            let flag = get_element(vm, host, state, V2)?; let unicode = to_bool(vm, flag);
+            let flag = state_get(vm, host, state, 2)?; let unicode = to_bool(vm, flag);
             let last = get_last_index(vm, host, rx)?;
             let units = vm.heap.strings.code_units(input_id);
             let next = advance_index(&units, to_length(vm, host, last)?, unicode);
@@ -755,15 +775,12 @@ fn regexp_match_all_next(vm: &mut Vm, host: H<'_>, this: V, _: &[V]) -> R<V> {
     })
 }
 
+/// The step result of a matchAll iterator, on the shared `{ value, done }` shape that every
+/// other built-in iterator uses.
 #[rustfmt::skip]
 fn make_iter_result(vm: &mut Vm, host: H<'_>, value: V, done: bool) -> R<V> {
-    with_roots(vm, |vm| {
-        vm.root_temp(value);
-        let proto = vm.intrinsics.object_proto; let result = fresh(vm, proto, SlabClass::Class2); vm.root_temp(result);
-        data_prop(vm, host, result, "value", value)?;
-        data_prop(vm, host, result, "done", bool_value(done))?;
-        Ok(result)
-    })
+    let _ = host;
+    crate::vm::make_iter_result(vm, value, done)
 }
 
 /// Implements `RegExp.prototype[Symbol.search]`.

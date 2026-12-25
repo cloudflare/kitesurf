@@ -8,6 +8,7 @@ use smallvec::SmallVec;
 
 use super::weak::{Host, Sink, SYMBOL_ITERATOR, for_each_iterable, is_callable_value};
 use crate::atom::Atom;
+use crate::builtins::collections_ops::hash_parts;
 use crate::builtins::{R, err, make_array_owned};
 use crate::error::ErrorKind;
 use crate::heap::{ElementsKind, ObjectKind};
@@ -19,62 +20,12 @@ const ARRAY_ITER_GLOBALS: [&str; 3] = [
     "__ks_array_iter_proto",
     "__ks_array_iter_next",
 ];
-const STRING_ITER_GLOBALS: [&str; 3] = [
-    "__ks_string_iter_fn",
-    "__ks_string_iter_proto",
-    "__ks_string_iter_next",
-];
-
-fn hidden_global(vm: &mut Vm, name: &str) -> Option<Value> {
-    let atom = vm.atoms.intern(name);
-    vm.global_binding(atom).map(|binding| binding.value)
-}
-
 fn own_data_value(vm: &Vm, id: ObjectId, atom: Atom) -> Option<Value> {
     let entry = crate::builtins::object::own_entry(vm, id, atom)?;
     if entry.flags.is_accessor() {
         return None;
     }
     Some(entry.value)
-}
-
-fn is_native_named(vm: &Vm, value: Value, name: &str) -> bool {
-    let Some(id) = value.as_object() else {
-        return false;
-    };
-    let header = vm.heap.header(id);
-    if header.kind != ObjectKind::NativeFn {
-        return false;
-    }
-    vm.natives
-        .get(header.aux_u32 as usize)
-        .is_some_and(|native| vm.atoms.resolve(native.name) == Some(name))
-}
-
-/// Checks that the iterator method of `proto` and the `next` of its original iterator are still
-/// the built-ins captured at install time.
-fn iterator_originals_ok(vm: &mut Vm, proto: ObjectId, globals: &[&str; 3], name: &str) -> bool {
-    let (Some(orig_fn), Some(orig_proto), Some(orig_next)) = (
-        hidden_global(vm, globals[0]),
-        hidden_global(vm, globals[1]),
-        hidden_global(vm, globals[2]),
-    ) else {
-        return false;
-    };
-    let iter_atom = Atom::from_symbol(SYMBOL_ITERATOR);
-    let Some(current_fn) = own_data_value(vm, proto, iter_atom) else {
-        return false;
-    };
-    if current_fn.to_bits() != orig_fn.to_bits() || !is_native_named(vm, current_fn, name) {
-        return false;
-    }
-    let Some(proto_id) = orig_proto.as_object() else {
-        return false;
-    };
-    let Some(current_next) = own_data_value(vm, proto_id, Atom::NEXT) else {
-        return false;
-    };
-    current_next.to_bits() == orig_next.to_bits() && is_native_named(vm, current_next, "next")
 }
 
 pub(super) fn capture_array_iterator_originals(vm: &mut Vm, host: Host<'_>) {
@@ -277,6 +228,12 @@ fn insert_dense_array_into_set(vm: &mut Vm, set_id: ObjectId, arr_id: ObjectId) 
     let Some(mut table) = sets.get_raw_mut_removing(payload) else {
         return true;
     };
+    let added = kind.len() as usize;
+    table.reserve(added);
+    // A table scans its entries until it holds this many, so a bulk insert indexes it first.
+    if !table.is_indexed() && table.len() + added > EAGER_INDEX {
+        table.build_index(|stored| hash_parts(stored, strings, bigints));
+    }
     let mut wrote_gc = false;
     let mut store = |value: Value, table: &mut crate::heap::OrderedTable<Value>| {
         let write = super::keyed::store_in_table(
@@ -334,9 +291,88 @@ pub(super) fn fill_map(
     let direct = is_native_fn(vm, adder, native_set)
         .then(|| map.as_object())
         .flatten();
+    if let Some(map_id) = direct
+        && let Some(source) = iterable.as_object()
+        && copy_plain_source_into_map(vm, map_id, source)
+    {
+        return Ok(());
+    }
     for_each_iterable(vm, host, iterable, |vm, host, entry| {
         insert_map_entry(vm, host, map, adder, direct, entry)
     })
+}
+
+/// A table scans its entries until it holds this many, so a bulk insert indexes it first.
+const EAGER_INDEX: usize = 8;
+
+/// Copies a plain `Map`, or a dense array of entry pairs, into an empty `Map` without an
+/// iterator. Returns `false` for anything else, leaving the map as it was.
+fn copy_plain_source_into_map(vm: &mut Vm, map_id: ObjectId, source: ObjectId) -> bool {
+    if crate::vm::is_plain_map(vm, source) {
+        let payload = vm.heap.header(source).payload as u32;
+        let mut pairs: SmallVec<[(Value, Value); 8]> = SmallVec::new();
+        let mut cursor = 0;
+        if let Some(table) = vm.heap.maps.get_raw(payload) {
+            while let Some(pair) = table.next_live(&mut cursor) {
+                pairs.push(pair);
+            }
+        }
+        insert_pairs(vm, map_id, &pairs);
+        return true;
+    }
+    let Some(pairs) = dense_entry_pairs(vm, source) else {
+        return false;
+    };
+    insert_pairs(vm, map_id, &pairs);
+    true
+}
+
+/// The entry pairs of a plain array whose elements are all two-element dense arrays.
+fn dense_entry_pairs(vm: &mut Vm, id: ObjectId) -> Option<SmallVec<[(Value, Value); 8]>> {
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Array
+        || header.shape != ShapeId::DENSE_ARRAY
+        || !array_fast_path_ok(vm, id)
+    {
+        return None;
+    }
+    let elements = header.elements?;
+    let Some(ElementsKind::PackedValues(items)) = vm.heap.elements.get(elements) else {
+        return None;
+    };
+    let mut pairs = SmallVec::with_capacity(items.len());
+    for &item in items {
+        pairs.push(dense_entry_pair(vm, item.as_object()?)?);
+    }
+    Some(pairs)
+}
+
+/// Inserts entry pairs into an empty map table, reserving room once.
+fn insert_pairs(vm: &mut Vm, map_id: ObjectId, pairs: &[(Value, Value)]) {
+    if pairs.is_empty() {
+        return;
+    }
+    let payload = super::keyed::ensure_slot::<(Value, Value)>(vm, map_id);
+    let maps = &mut vm.heap.maps;
+    let strings = &mut vm.heap.strings;
+    let bigints = &vm.heap.bigints;
+    let Some(mut table) = maps.get_raw_mut_removing(payload) else {
+        return;
+    };
+    table.reserve(pairs.len());
+    if !table.is_indexed() && table.len() + pairs.len() > EAGER_INDEX {
+        table.build_index(|stored| hash_parts(stored, strings, bigints));
+    }
+    let mut wrote_gc = false;
+    for &(key, value) in pairs {
+        let entry = (super::keyed::canonical_key(key), value);
+        let write = super::keyed::store_in_table(&mut table, entry, strings, bigints);
+        wrote_gc |= write.is_some();
+    }
+    drop(table);
+    if wrote_gc {
+        maps.note_write(payload);
+    }
 }
 
 fn dense_entry_pair(vm: &Vm, id: ObjectId) -> Option<(Value, Value)> {
@@ -418,11 +454,9 @@ fn insert_map_entry(
     step
 }
 
-pub(super) fn string_fast_path_ok(vm: &mut Vm) -> bool {
-    let Some(string_proto) = vm.intrinsics.string_proto else {
-        return false;
-    };
-    iterator_originals_ok(vm, string_proto, &STRING_ITER_GLOBALS, "[Symbol.iterator]")
+/// Whether strings still iterate the built-in way, from the cached iteration epoch.
+pub(crate) fn string_fast_path_ok(vm: &mut Vm) -> bool {
+    crate::vm::string_is_intact(vm)
 }
 
 fn apply_value(vm: &mut Vm, host: Host<'_>, value: Value, f: &mut Sink<'_, '_>) -> R<()> {

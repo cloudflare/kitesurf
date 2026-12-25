@@ -777,7 +777,10 @@ pub(super) fn array_concat_is_default(vm: &mut Vm) -> bool {
 
 /// Computes the species and concat integrity bits for `vm.array_iteration` on epoch miss.
 /// Returns the intrinsic `Array` constructor when found so the caller keeps it watched.
-pub(crate) fn check_array_protocol_flags(vm: &Vm, array_proto: ObjectId) -> (u8, Option<ObjectId>) {
+pub(crate) fn check_array_protocol_flags(
+    vm: &Vm,
+    array_proto: ObjectId,
+) -> (u16, Option<ObjectId>) {
     let Some(ctor) = own_entry(vm, array_proto, Atom::CONSTRUCTOR) else {
         return (0, None);
     };

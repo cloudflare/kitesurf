@@ -262,6 +262,14 @@ impl<E: Entry> OrderedTable<E> {
         self.entries[at].update(entry);
     }
 
+    /// Reserves room for `extra` more entries, so a bulk insert grows the list once.
+    pub(crate) fn reserve(&mut self, extra: usize) {
+        let len = self.entries.len();
+        if len + extra > self.entries.capacity() {
+            self.entries.reserve(extra);
+        }
+    }
+
     /// The caller has looked the key up, so it knows that it is absent and whether it needed
     /// a hash. An indexed table must always be given one.
     #[inline]

@@ -385,6 +385,15 @@ impl AtomTable {
         table.reserve(extra, table_hasher(&|&id| hash_entry(buf, offsets, id)));
     }
 
+    /// Looks up an already-interned UTF-8 string without inserting it.
+    pub fn lookup(&self, s: &str) -> Option<Atom> {
+        let bytes = s.as_bytes();
+        if let Some(atom) = self.static_atom(bytes) {
+            return Some(atom);
+        }
+        self.find_hashed(hash_bytes(bytes), bytes)
+    }
+
     /// Interns a UTF-8 string and returns its stable `Atom`.
     pub fn intern(&mut self, s: &str) -> Atom {
         #[cfg(test)]
