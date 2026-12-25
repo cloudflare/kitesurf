@@ -3,7 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { test } from "node:test";
 import { PAGES, insertScripts } from "./pages.mjs";
@@ -18,6 +18,12 @@ function names(list) {
 
 test("Bazel has one target for each workload of the pinned JetStream", () => {
   assert.deepEqual(names("WORKLOADS"), [...workloads.keys()].sort());
+});
+
+test("Bazel has one target for each group of small operations", () => {
+  const files = readdirSync(import.meta.dirname + "/micro").filter((file) => file !== "harness.js");
+  const groups = files.map((file) => "micro-" + file.replace(".js", ""));
+  assert.deepEqual(names("MICRO"), groups.sort());
 });
 
 test("the subset only names workloads that exist", () => {

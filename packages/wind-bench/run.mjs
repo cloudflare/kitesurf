@@ -11,10 +11,10 @@ import { pathToFileURL } from "node:url";
 import { setImmediate } from "node:timers/promises";
 import vm from "node:vm";
 import { allocationSampler } from "./memory.mjs";
-import { plan, readResource } from "./plan.mjs";
+import { micro, plan, readResource } from "./plan.mjs";
 
 const [root, name, engine, mode] = process.argv.slice(2);
-const scripts = plan(root).get(name);
+const scripts = name.startsWith("micro-") ? micro(name) : plan(root).get(name);
 if (!scripts) throw new Error("unknown workload: " + name);
 
 let result = {};
@@ -75,5 +75,5 @@ while (result.timers > 0);
 const wallMs = performance.now() - start;
 const { user, system } = process.threadCpuUsage(cpu);
 if (result.error || !result.times) throw new Error(`${name}: ${result.error ?? "no result"}`);
-const { times } = result;
-console.log(JSON.stringify({ times, wallMs, cpuMs: (user + system) / 1000, ...target.finish() }));
+const { times, ops } = result;
+console.log(JSON.stringify({ times, ops, wallMs, cpuMs: (user + system) / 1000, ...target.finish() }));

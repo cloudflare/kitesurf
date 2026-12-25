@@ -71,7 +71,12 @@ function measure() {
     const nanoseconds = (ms) => ({ median: ms * 1e6 });
     const wallNs = nanoseconds(result.wallMs);
     const row = { name: workload, status: "ok", wallNs, cpuNs: nanoseconds(result.cpuMs) };
-    return { environment, groups: [{ cases: [row] }] };
+    // A group of small operations has one time for each, measured inside the script.
+    const operations = Object.entries(result.ops ?? {}).map(([name, median]) => {
+      const time = { median };
+      return { name: `${workload}: ${name}`, status: "ok", wallNs: time, cpuNs: time };
+    });
+    return { environment, groups: [{ cases: operations.length ? operations : [row] }] };
   }, mode === "quick");
   return { ...report, memory, details };
 }

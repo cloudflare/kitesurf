@@ -70,6 +70,21 @@ function runner({ kind, iterations, args, deterministicRandom }) {
   })()${wait && ".catch((error) => __print(JSON.stringify({ error: `${error}\\n${error?.stack}` })))"};`;
 }
 
+/** @param {string} name micro-<group>, a file of the micro folder
+ * @param {string} only one operation of the group, or "" for all of them
+ * @returns {{url: string, source: () => string}[]} */
+export function micro(name, only = "") {
+  const read = (path) => ({
+    url: path,
+    source: () => readFileSync(resolve(import.meta.dirname, path), "utf8"),
+  });
+  const failed = "(error) => __print(JSON.stringify({ error: `${error}\\n${error?.stack}` }))";
+  const start = `__runOps(${JSON.stringify(only)}).catch(${failed});`;
+  const group = name.slice("micro-".length);
+  const files = ["prelude.js", "micro/harness.js", `micro/${group}.js`].map(read);
+  return [...files, { url: "runner.js", source: () => start }];
+}
+
 /** @param {string} root JetStream's directory
  * @param {number} iterations upper bound; every run of a workload does the same work
  * @returns {Map<string, {url: string, source: () => string}[]>} */

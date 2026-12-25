@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// node packages/wind-bench/bench.mjs [name ...] [--pages] [--all] [--quick] [--profile]
+// node packages/wind-bench/bench.mjs [name ...] [--pages] [--micro] [--all] [--quick] [--profile]
 //   [--memory] [--exact-mem] [--local] [--against v8|v8-single-gc|baseline]
 //   [--save-baseline] [--json file] [--analyze] [--bazel flag]. Measures on Bazelflare; --pages
 //   loads real pages, --local runs case.mjs directly. No names: the subset in workloads.bzl.
@@ -22,6 +22,7 @@ const { values, positionals } = parseArgs({
   options: {
     all: { type: "boolean" },
     pages: { type: "boolean" },
+    micro: { type: "boolean" },
     quick: { type: "boolean" },
     profile: { type: "boolean" },
     memory: { type: "boolean" },
@@ -132,9 +133,12 @@ if (values.pages && (values.profile || values.memory)) {
   throw new Error("--profile/--memory do not work with --pages yet");
 }
 if (values.pages && values.local) throw new Error("--local does not work with --pages yet");
-const known = names(values.pages ? "PAGES" : "WORKLOADS");
-const subset = values.pages ? "PAGE_SUBSET" : "SUBSET";
-const selected = positionals.length ? positionals : values.all ? known : names(subset);
+const known = values.pages ? names("PAGES") : [...names("WORKLOADS"), ...names("MICRO")];
+const all = values.pages ? "PAGES" : "WORKLOADS";
+let list = values.pages ? "PAGE_SUBSET" : "SUBSET";
+if (values.all) list = all;
+if (values.micro) list = "MICRO";
+const selected = positionals.length ? positionals : names(list);
 const kind = values.memory ? "mem-" : values.profile ? "profile-" : values.pages ? "page-" : "";
 const target = (name) => kind + name;
 const unknown = selected.filter((name) => !known.includes(name));
