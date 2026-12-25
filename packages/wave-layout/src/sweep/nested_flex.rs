@@ -18,12 +18,12 @@ impl Child<'_> {
     fn info(&self, boxes: &BoxTree) -> ItemInfo {
         let meta = boxes.meta_of(self.node);
         let replaced = self.node.kind == BoxKind::Replaced;
-        ItemInfo {
-            ratio: meta.aspect_ratio,
-            fills_available: replaced && fills_available(self.style, meta),
-            table: is_table(self.node.kind),
+        ItemInfo::new(
+            meta.aspect_ratio,
+            replaced && fills_available(self.style, meta),
+            is_table(self.node.kind),
             replaced,
-        }
+        )
     }
 }
 
@@ -90,7 +90,8 @@ fn write_item_space(
         space.used_block = None;
         return;
     }
-    let pct_table = is_table(kind)
+    let table = is_table(kind);
+    let pct_table = table
         && (matches!(s.width, LengthPctAuto::Percent(_))
             || matches!(s.height, LengthPctAuto::Percent(_))
             || matches!(s.width, LengthPctAuto::Calc { pct, .. } if pct != 0.0)
@@ -100,7 +101,7 @@ fn write_item_space(
     }
     if cfg.is_row {
         if !known
-            && (is_table(kind) || matches!(kind, BoxKind::Grid | BoxKind::Flex))
+            && (table || matches!(kind, BoxKind::Grid | BoxKind::Flex))
             && [s.height, s.min_height(), s.max_height()]
                 .iter()
                 .any(|v| v.has_percentage())
@@ -109,13 +110,14 @@ fn write_item_space(
         }
         space.definite_block = known && s.height.is_auto();
     } else if !known {
-        if !s.height.is_auto() || s.aspect_ratio().is_some() || is_table(kind) {
+        if !s.height.is_auto() || s.aspect_ratio().is_some() || table {
             space.content_sized = Some(child.id);
         }
     } else {
-        let has_basis = s.flex_basis().resolve(cfg.content_block).is_some()
+        let flex_basis = s.flex_basis();
+        let has_basis = flex_basis.resolve(cfg.content_block).is_some()
             || s.height.resolve(cfg.content_block).is_some();
-        let grown = cfg.content_block.is_none() && (!has_basis || s.flex_basis().has_percentage());
+        let grown = cfg.content_block.is_none() && (!has_basis || flex_basis.has_percentage());
         space.grown_box = grown.then_some(child.id);
         space.definite_block = !grown;
     }
@@ -240,8 +242,7 @@ pub(in crate::sweep) fn config<'a>(
 struct Flex<'s, 'i, 'a, 'r, 'c> {
     items: &'s mut Items<'i, 'a, 'r>,
     cfg: &'s Cfg<'c>,
-    spaces: &'s mut Vec<Space>,
-    generation: u32,
+    space: &'s mut Option<Space>,
     measure: Option<ConstraintSpace>,
 }
 
@@ -257,26 +258,31 @@ impl Flex<'_, '_, '_, '_, '_> {
     }
 }
 
-/// The item's space for `(inline, block)`, rewritten in place only when it differs from
-/// the last ask of the same item in this container.
+/// The last item's space, rewritten in place only when the item or its sizes differ.
 fn cached_space<'s>(
-    slot: &'s mut Space,
+    slot: &'s mut Option<Space>,
     children: &[Child<'_>],
     cfg: &Cfg<'_>,
-    generation: u32,
     item: usize,
     inline: f32,
     block: Option<f32>,
 ) -> &'s ConstraintSpace {
-    if slot.generation != generation {
-        slot.space = cfg.space.clone();
-        slot.generation = generation;
-        slot.inline = f32::NAN;
-    }
-    if slot.inline != inline || slot.block != block {
-        if let Some(child) = children.get(item) {
+    let fresh = slot.is_none();
+    let slot = slot.get_or_insert_with(|| Space {
+        item: usize::MAX,
+        inline: f32::NAN,
+        block: None,
+        space: cfg.space.clone(),
+    });
+    if slot.item != item || slot.inline != inline || slot.block != block {
+        let child = children.get(item);
+        if !fresh && (slot.item == usize::MAX || child.is_none()) {
+            slot.space = cfg.space.clone();
+        }
+        if let Some(child) = child {
             write_item_space(&mut slot.space, cfg, child, inline, block);
         }
+        slot.item = item;
         slot.inline = inline;
         slot.block = block;
     }
@@ -286,15 +292,14 @@ fn cached_space<'s>(
 fn place_item(
     items: &mut Items<'_, '_, '_>,
     cfg: &Cfg<'_>,
-    slot: &mut Space,
-    generation: u32,
+    slot: &mut Option<Space>,
     item: usize,
     inline: f32,
     block: Option<f32>,
     rect: PhysicalRect,
     margins: Option<PhysicalEdges>,
 ) -> Option<bool> {
-    let space = cached_space(slot, items.children, cfg, generation, item, inline, block);
+    let space = cached_space(slot, items.children, cfg, item, inline, block);
     items.place(item, inline, block, space, rect, margins)
 }
 
@@ -376,25 +381,10 @@ impl ItemSizes for Flex<'_, '_, '_, '_, '_> {
             return self.ask(|a| a.at(item, inline, block));
         }
         let Self {
-            items,
-            cfg,
-            spaces,
-            generation,
-            ..
+            items, cfg, space, ..
         } = self;
-        let (items, cfg, spaces, generation) = (&mut **items, &**cfg, &mut **spaces, *generation);
-        if spaces.len() <= item {
-            spaces.resize_with(item + 1, || Space {
-                generation,
-                inline: f32::NAN,
-                block: None,
-                space: cfg.space.clone(),
-            });
-        }
-        let Some(slot) = spaces.get_mut(item) else {
-            return ItemSize::default();
-        };
-        let space = cached_space(slot, items.children, cfg, generation, item, inline, block);
+        let (items, cfg, space) = (&mut **items, &**cfg, &mut **space);
+        let space = cached_space(space, items.children, cfg, item, inline, block);
         items.answer(item, inline, block, space, false).size
     }
 }
@@ -406,50 +396,33 @@ impl Scratch {
         items: &mut Items<'_, '_, '_>,
         container: &Container<'_>,
         cfg: &Cfg<'_>,
-        spaces: &mut Vec<Space>,
-        generation: u32,
+        space: &mut Option<Space>,
         count: usize,
     ) -> Option<ItemSize> {
         let mut flex = Flex {
             items,
             cfg,
-            spaces,
-            generation,
+            space,
             measure: None,
         };
         let size = container.layout(count, &mut flex, self).ok()?;
         let rects = &self.rects;
-        if flex.spaces.len() < rects.len() {
-            flex.spaces.resize_with(rects.len(), || Space {
-                generation,
-                inline: f32::NAN,
-                block: None,
-                space: cfg.space.clone(),
-            });
-        }
         let Flex {
-            items,
-            cfg,
-            spaces,
-            generation,
-            ..
+            items, cfg, space, ..
         } = flex;
         let items_of = &self.items;
         let stretches = &self.stretches;
         let measured = &self.measured;
         let placed = rects
             .iter()
-            .zip(spaces.iter_mut())
             .zip(items_of.iter())
             .zip(stretches.iter())
             .zip(measured.iter())
             .enumerate();
-        for (i, ((((&rect, slot), item), &stretches), &measured)) in placed {
+        for (i, (((&rect, item), &stretches), &measured)) in placed {
             let (inline, block) = self.constraint(container, item, stretches, measured);
             let margins = self.margins.get(i).copied();
-            if !place_item(
-                items, cfg, slot, generation, i, inline, block, rect, margins,
-            )? {
+            if !place_item(items, cfg, space, i, inline, block, rect, margins)? {
                 break;
             }
         }
@@ -487,17 +460,12 @@ impl Adapter for Scratch {
         let count = items.children.len();
         let space = items.space;
         let cfg = config(&container, space);
-        let mut spaces = std::mem::take(&mut self.spaces);
-        self.generation = self.generation.wrapping_add(1);
-        if self.generation == 0 {
-            for slot in &mut spaces {
-                slot.generation = 0;
-            }
-            self.generation = 1;
+        let mut slot = self.space.take();
+        if let Some(slot) = slot.as_mut() {
+            slot.item = usize::MAX;
         }
-        let generation = self.generation;
-        let result = self.place_flex(items, &container, &cfg, &mut spaces, generation, count);
-        self.spaces = spaces;
+        let result = self.place_flex(items, &container, &cfg, &mut slot, count);
+        self.space = slot;
         result
     }
 

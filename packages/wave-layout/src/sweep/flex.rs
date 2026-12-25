@@ -26,12 +26,48 @@ pub(super) struct ItemSize {
     pub last: Option<f32>,
 }
 
+const FILLS_AVAILABLE: u8 = 1;
+const TABLE: u8 = 2;
+const REPLACED: u8 = 4;
+
 #[derive(Clone, Copy)]
 pub(super) struct ItemInfo {
-    pub ratio: Option<f32>,
-    pub fills_available: bool,
-    pub table: bool,
-    pub replaced: bool,
+    pub ratio: f32,
+    flags: u8,
+}
+
+impl ItemInfo {
+    pub(super) fn new(
+        ratio: Option<f32>,
+        fills_available: bool,
+        table: bool,
+        replaced: bool,
+    ) -> Self {
+        let ratio = ratio.filter(|r| r.is_finite() && *r > 0.0).unwrap_or(0.0);
+        let mut flags = 0u8;
+        if fills_available {
+            flags |= FILLS_AVAILABLE;
+        }
+        if table {
+            flags |= TABLE;
+        }
+        if replaced {
+            flags |= REPLACED;
+        }
+        Self { ratio, flags }
+    }
+
+    fn fills_available(self) -> bool {
+        self.flags & FILLS_AVAILABLE != 0
+    }
+
+    fn table(self) -> bool {
+        self.flags & TABLE != 0
+    }
+
+    fn replaced(self) -> bool {
+        self.flags & REPLACED != 0
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -74,9 +110,9 @@ pub(super) struct Container<'a> {
     pub cross_reverse: bool,
 }
 
-/// The last space asked for one item of a flex container.
+/// The last space asked in a flex container.
 pub(super) struct Space {
-    pub generation: u32,
+    pub item: usize,
     pub inline: f32,
     pub block: Option<f32>,
     pub space: ConstraintSpace,
@@ -93,8 +129,7 @@ pub(super) struct Scratch {
     pub rects: Vec<PhysicalRect>,
     pub margins: Vec<PhysicalEdges>,
     pub positioned: Vec<OofStaticPosition>,
-    pub spaces: Vec<Space>,
-    pub generation: u32,
+    pub space: Option<Space>,
 }
 
 impl Scratch {
@@ -106,10 +141,11 @@ impl Scratch {
         stretches: bool,
         measured: Option<ItemSize>,
     ) -> (f32, Option<f32>) {
-        let (inline, height) = container.axes(item.target, item.cross);
+        let row = container.row();
+        let (inline, height) = axes_of(row, item.target, item.cross);
         // A non-stretched row item keeps its natural layout. Giving it that same height
         // again would make percentages inside it definite for the first time.
-        if container.row()
+        if row
             && !stretches
             && item.cross_prop.is_none()
             && item.ratio.is_none()
@@ -117,7 +153,7 @@ impl Scratch {
         {
             return (inline, None);
         }
-        (inline, container.given(item).then_some(height))
+        (inline, container.given(row, item).then_some(height))
     }
 }
 
@@ -180,11 +216,8 @@ impl Container<'_> {
     }
 
     /// Whether a size given to the item is definite for its own layout.
-    fn given(&self, item: &Item) -> bool {
-        self.row()
-            || self.block.is_some()
-            || item.main_definite
-            || (item.target - item.base).abs() > EPS
+    fn given(&self, row: bool, item: &Item) -> bool {
+        row || self.block.is_some() || item.main_definite || (item.target - item.base).abs() > EPS
     }
 
     fn axis(
@@ -241,14 +274,16 @@ impl Container<'_> {
         let (main_min, cross_min) = axes_of(row, s.min_width(), s.min_height());
         let (main_max, cross_max) = axes_of(row, s.max_width(), s.max_height());
         let (overflow, _) = axes_of(row, s.overflow_x, s.overflow_y);
-        let main = |v| resolve_box(v, main_basis, main_pb, s.box_sizing);
-        let cross = |v| resolve_box(v, cross_basis, cross_pb, s.box_sizing);
+        let sizing = s.box_sizing;
+        let main = |v| resolve_box(v, main_basis, main_pb, sizing);
+        let cross = |v| resolve_box(v, cross_basis, cross_pb, sizing);
         let preferred = main(main_style);
         let ratio = s
             .aspect_ratio()
-            .or(info.ratio)
+            .or((info.ratio > 0.0).then_some(info.ratio))
             .filter(|r| r.is_finite() && *r > 0.0);
-        let fixed = main(s.flex_basis()).or(preferred);
+        let flex_basis = s.flex_basis();
+        let fixed = main(flex_basis).or(preferred);
         let mut min_main = main(main_min).unwrap_or(0.0);
         let max_main = main(main_max).unwrap_or(f32::INFINITY).max(min_main);
         let mut min_cross = cross(cross_min).unwrap_or(0.0);
@@ -258,8 +293,8 @@ impl Container<'_> {
         } else {
             cross(cross_style)
         };
-        let keyword = if intrinsic_keyword(s.flex_basis()) {
-            s.flex_basis()
+        let keyword = if intrinsic_keyword(flex_basis) {
+            flex_basis
         } else {
             main_style
         };
@@ -275,7 +310,7 @@ impl Container<'_> {
             ratio
                 .zip(cross_prop.or(stretched))
                 .map(|(r, value)| if row { value * r } else { value / r });
-        let fill = row && info.fills_available && main_style.is_auto();
+        let fill = row && info.fills_available() && main_style.is_auto();
         let basis = fixed
             .or(transferred)
             .or_else(|| fill.then(|| (self.inline - main_pb - margin_sum(main_margin)).max(0.0)));
@@ -292,7 +327,7 @@ impl Container<'_> {
                 0.0
             } else {
                 let preferred_sizes = content
-                    .filter(|_| !info.replaced && !info.table && main_style.is_auto())
+                    .filter(|_| !info.replaced() && !info.table() && main_style.is_auto())
                     .unwrap_or_else(|| sizes.intrinsic(i, stretched, Intrinsic::Preferred));
                 if intrinsic_min {
                     min_main = min_main.max(keyword_size(
@@ -313,7 +348,7 @@ impl Container<'_> {
                 && self.style.flex_wrap() == FlexWrap::NoWrap;
             let width = if let Some(width) = cross_prop {
                 width
-            } else if fills || (info.fills_available && cross_style.is_auto()) {
+            } else if fills || (info.fills_available() && cross_style.is_auto()) {
                 (self.inline - cross_pb - margin_sum(cross_margin)).max(0.0)
             } else {
                 let (min, max) = sizes.intrinsic(i, None, Intrinsic::Preferred);
@@ -321,7 +356,7 @@ impl Container<'_> {
                 keyword_size(cross_style, (min, max), self.inline, fit).max(0.0)
             };
             cross_pre = clamp_size(width, min_cross, max_cross);
-            if basis.is_none() || needs_min || intrinsic_min || (info.table && ratio.is_none()) {
+            if basis.is_none() || needs_min || intrinsic_min || (info.table() && ratio.is_none()) {
                 let size = sizes.at(i, cross_pre, None);
                 *measured = Some(size);
                 let content = (size.block - main_pb).max(0.0);
@@ -336,7 +371,7 @@ impl Container<'_> {
         if needs_min {
             min_main = min_main.max(min.min(max_main).min(preferred.unwrap_or(f32::INFINITY)));
         }
-        if info.table {
+        if info.table() {
             let floor = sizes.intrinsic(i, None, Intrinsic::TableFloor).0;
             if row {
                 min_main = min_main.max(floor);
@@ -711,13 +746,20 @@ impl Container<'_> {
         aligns.clear();
         aligns.resize(count, AlignValue::Normal);
         items.clear();
-        for i in 0..count {
+        items.reserve(count);
+        let align_items = self.style.align_items();
+        let slots = measured
+            .iter_mut()
+            .zip(tables.iter_mut())
+            .zip(stretches.iter_mut())
+            .zip(aligns.iter_mut());
+        for (i, (((measured, table), stretch_slot), align_slot)) in (0..count).zip(slots) {
             let info = sizes.info(i);
-            let item = self.item(i, &mut *sizes, info, &mut measured[i])?;
-            let align = effective_align(item.align_self, self.style.align_items());
-            tables[i] = info.table;
-            stretches[i] = stretch(&item, align);
-            aligns[i] = align;
+            let item = self.item(i, &mut *sizes, info, measured)?;
+            let align = effective_align(item.align_self, align_items);
+            *table = info.table();
+            *stretch_slot = stretch(&item, align);
+            *align_slot = align;
             items.push(item);
         }
         Ok(())
@@ -752,16 +794,12 @@ impl Container<'_> {
                 continue;
             };
             let gaps = gap * range.len().saturating_sub(1) as f32;
-            let used_main = line_items
-                .iter()
-                .map(|item| item.border_main + margin_sum(item.main_margin))
-                .sum::<f32>()
-                + gaps;
-            let free_main = line.main_size - used_main;
-            let auto_main: usize = line_items
-                .iter()
-                .map(|item| item.main_margin.iter().filter(|m| m.is_none()).count())
-                .sum();
+            let (mut used_main, mut auto_main) = (0.0f32, 0usize);
+            for item in line_items.iter() {
+                used_main += item.border_main + margin_sum(item.main_margin);
+                auto_main += item.main_margin.iter().filter(|m| m.is_none()).count();
+            }
+            let free_main = line.main_size - (used_main + gaps);
             let share_main = if auto_main > 0 && free_main > 0.0 {
                 free_main / auto_main as f32
             } else {
@@ -841,8 +879,9 @@ impl Container<'_> {
                     && result.first.is_none();
                 if i == 0 || first || i + 1 == count {
                     let (inline, height) = axes_of(row, item.target, item.cross);
-                    let m = (*measured)
-                        .unwrap_or_else(|| sizes.at(i, inline, self.given(item).then_some(height)));
+                    let m = (*measured).unwrap_or_else(|| {
+                        sizes.at(i, inline, self.given(row, item).then_some(height))
+                    });
                     let base = rect.y + m.first.unwrap_or(rect.height);
                     fallback.get_or_insert(base);
                     if first {
@@ -863,6 +902,8 @@ impl Container<'_> {
         measured: &mut [Option<ItemSize>],
         sizes: &mut impl ItemSizes,
     ) {
+        let no_wrap = self.style.flex_wrap() == FlexWrap::NoWrap;
+        let row = self.row();
         let range = line.start..line.end;
         let (Some(items), Some(measured)) = (
             items.get_mut(range.clone()),
@@ -884,17 +925,14 @@ impl Container<'_> {
             let Some(m) = *measured else {
                 continue;
             };
-            let given = self.given(item);
-            if self.style.flex_wrap() == FlexWrap::NoWrap
+            let given = self.given(row, item);
+            if no_wrap
                 && (item.ratio.is_none() || item.cross_prop.is_some())
                 && item.target == (m.block - item.main_pb).max(0.0)
                 && !sizes.notices_height(i, given)
             {
                 item.border_main = m.block;
-            } else if given
-                || self.style.flex_wrap() != FlexWrap::NoWrap
-                || item.cross != item.cross_pre
-            {
+            } else if given || !no_wrap || item.cross != item.cross_pre {
                 *measured = None;
             }
         }
@@ -912,6 +950,7 @@ impl Container<'_> {
         aligns: &[AlignValue],
     ) {
         let mut descent = [f32::NEG_INFINITY; 2];
+        let no_wrap = self.style.flex_wrap() == FlexWrap::NoWrap;
         let range = line.start..line.end;
         let (Some(items), Some(measured), Some(tables), Some(stretches), Some(aligns)) = (
             items.get_mut(range.clone()),
@@ -929,9 +968,11 @@ impl Container<'_> {
             .zip(stretches)
             .zip(aligns);
         for (i, ((((item, measured), &table), &stretches), &align)) in range.zip(zipped) {
-            let known = self
-                .block
-                .filter(|_| stretches && self.style.flex_wrap() == FlexWrap::NoWrap);
+            let known = if stretches && no_wrap {
+                self.block
+            } else {
+                None
+            };
             let floor = table
                 && item.ratio.is_none()
                 && (stretches || {
@@ -1015,6 +1056,7 @@ impl Container<'_> {
         auto: usize,
         start: f32,
     ) -> PhysicalRect {
+        let row = self.row();
         let (line_base, base, has) = match align {
             AlignValue::Baseline => (line.baseline, item.baseline, line.has_baseline),
             AlignValue::LastBaseline => (
@@ -1034,12 +1076,7 @@ impl Container<'_> {
                 start,
                 base,
                 has,
-                self.axis(
-                    !self.row(),
-                    self.cross_reverse,
-                    own.writing_mode,
-                    own.direction,
-                ),
+                self.axis(!row, self.cross_reverse, own.writing_mode, own.direction),
             )
         };
         let cross_coord = line.origin + offset + start;
@@ -1048,7 +1085,7 @@ impl Container<'_> {
         } else {
             cross_coord
         };
-        let (inline_pos, block_pos, inline_size, block_size) = if self.row() {
+        let (inline_pos, block_pos, inline_size, block_size) = if row {
             (
                 item.block_offset,
                 cross_logical,
