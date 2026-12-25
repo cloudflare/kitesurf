@@ -8,7 +8,7 @@
 use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
 use crate::builtins::function::FLAG_BOUND;
 use crate::compiler::bytecode::{Entry, ExtOp};
-use crate::heap::{FLAG_CTOR, FLAG_DYNAMIC_CTOR, ObjectKind};
+use crate::heap::{FLAG_CTOR, FLAG_DYNAMIC_CTOR, ObjectKind, SlabClass};
 use crate::value::{ChunkId, ObjectId, Value};
 
 use super::super::Vm;
@@ -18,8 +18,8 @@ use super::super::frame::{
     MAX_CALL_DEPTH, NO_RESULT,
 };
 use super::super::instance_of::{
-    cache_field_init_target, cached_field_init_target, constructor_prototype,
-    constructor_prototype_with_header,
+    cache_ctor_entry, cache_field_init_target, cached_ctor_entry, cached_field_init_target,
+    constructor_prototype, constructor_prototype_with_header,
 };
 use super::leave::PackedResume;
 use super::start::{Place, Target, closure_parts, find, find_plain, push, target_cached};
@@ -147,6 +147,56 @@ pub(crate) fn push_construct_fast(
 
 #[inline(never)]
 fn push_construct_fast_slot(vm: &mut Vm, callee: ObjectId, site: u64) -> PackedResume {
+    if let Some(cached) = cached_ctor_entry(vm, callee) {
+        let Some(chunk) = core::num::NonZeroU32::new(cached.chunk_raw).map(ChunkId::new) else {
+            return PackedResume::NONE;
+        };
+        let depth = vm.frames.len();
+        let Some(caller) = vm.frames.last() else {
+            return PackedResume::NONE;
+        };
+        if depth >= caller.call_depth(vm.heap.call_limit()) {
+            return PackedResume::NONE;
+        }
+        let a = site as u8;
+        let argc = (site >> 8) as u8;
+        let resume_pc = (site >> 32) as u32;
+        let caller_base = caller.reg_base() as usize;
+        let class = SlabClass::from_u8(((cached.slot_class >> 24) & 0x7F) as u8)
+            .unwrap_or(SlabClass::Class4);
+        let proto = Value(cached.proto_bits).as_object();
+        #[cfg(not(feature = "gc_zeal"))]
+        let inst = vm.heap.alloc_ordinary_empty_fast(class, proto);
+        #[cfg(feature = "gc_zeal")]
+        let inst = vm.alloc_ordinary_empty(class, proto);
+        let base = caller_base + usize::from(a);
+        store_reg(vm, base, Value::from_object(inst));
+        if let Some(caller) = vm.frames.get_mut(depth - 1) {
+            caller.set_pc_with_upvals_len(resume_pc, super::super::slot::active_upvals_len());
+        }
+        let target = Target {
+            chunk,
+            closure: callee,
+            entry: cached.entry,
+            body: cached.body,
+            code: cached.code,
+            upvals: cached.upvals,
+            upvals_len: cached.upvals_len,
+        };
+        let place = Place {
+            ret_dst: u16::from(a),
+            flags: FRAME_IS_CONSTRUCT,
+            ..Place::new(base, usize::from(argc))
+        };
+        let frame = push(vm, &target, place);
+        return PackedResume::some(Resume::at_code(vm, &frame, target.code));
+    }
+    push_construct_miss_slot(vm, callee, site)
+}
+
+#[cold]
+#[inline(never)]
+fn push_construct_miss_slot(vm: &mut Vm, callee: ObjectId, site: u64) -> PackedResume {
     let a = site as u8;
     let argc = (site >> 8) as u8;
     let resume_pc = (site >> 32) as u32;
@@ -195,7 +245,25 @@ fn push_construct_fast_slot(vm: &mut Vm, callee: ObjectId, site: u64) -> PackedR
         let Some(proto) = constructor_prototype_with_header(vm, callee, g0, g1) else {
             return PackedResume::NONE;
         };
-        instance::create_inline(vm, proto.or(vm.intrinsics.object_proto))
+        let (this, sampled, class) =
+            instance::create_inline_with_class(vm, proto.or(vm.intrinsics.object_proto));
+        if sampled == 0
+            && let Some(proto_id) = proto
+        {
+            cache_ctor_entry(
+                vm,
+                callee,
+                proto_id,
+                class,
+                target.chunk,
+                target.entry,
+                target.body,
+                target.code,
+                target.upvals,
+                target.upvals_len,
+            );
+        }
+        (this, sampled)
     };
     let base = caller_base + usize::from(a);
     store_reg(vm, base, this);
@@ -321,7 +389,7 @@ fn push_class_ext_resume_slot(
         return push_super_fast(vm, word, payload, instr_pc + 2);
     }
     if op_byte == ExtOp::InitFields as u8 {
-        return push_field_init_resume(vm, instr_pc).map_or(PackedResume::NONE, PackedResume::some);
+        return push_field_init_resume(vm, instr_pc);
     }
     super::spread::push_spread_resume(
         vm,
@@ -488,23 +556,29 @@ fn derived_sampled_flag(vm: &mut Vm, new_target: Value) -> u16 {
     }
 }
 
-#[inline(never)]
-fn push_field_init_resume(vm: &mut Vm, instr_pc: u32) -> Option<Resume> {
-    if vm.frames.len() >= MAX_CALL_DEPTH {
-        return None;
+#[inline(always)]
+fn push_field_init_resume(vm: &mut Vm, instr_pc: u32) -> PackedResume {
+    let depth = vm.frames.len();
+    if depth >= MAX_CALL_DEPTH {
+        return PackedResume::NONE;
     }
-    let (closure, reg_base, base) = {
-        let frame = vm.frames.last()?;
-        (
-            frame.closure(),
-            frame.reg_base() as usize,
-            frame.reg_end() as usize,
-        )
+    let Some(frame) = vm.frames.last() else {
+        return PackedResume::NONE;
     };
-    let target =
-        cached_field_init_target(vm, closure).or_else(|| resolve_field_init_target(vm, closure))?;
-    let object = *vm.regs.get(reg_base)?;
-    if let Some(caller) = vm.frames.last_mut() {
+    let (closure, reg_base, base) = (
+        frame.closure(),
+        frame.reg_base() as usize,
+        frame.reg_end() as usize,
+    );
+    let Some(target) =
+        cached_field_init_target(vm, closure).or_else(|| resolve_field_init_target(vm, closure))
+    else {
+        return PackedResume::NONE;
+    };
+    let Some(&object) = vm.regs.get(reg_base) else {
+        return PackedResume::NONE;
+    };
+    if let Some(caller) = vm.frames.get_mut(depth - 1) {
         caller.set_pc_with_upvals_len(instr_pc + 2, super::super::slot::active_upvals_len());
     }
     let place = Place {
@@ -513,7 +587,7 @@ fn push_field_init_resume(vm: &mut Vm, instr_pc: u32) -> Option<Resume> {
     };
     let frame = push(vm, &target, place);
     vm.regs[base] = object;
-    Some(Resume::at_code(vm, &frame, target.code))
+    PackedResume::some(Resume::at_code(vm, &frame, target.code))
 }
 
 /// Resolves a class constructor's hidden field initializer and caches its `Target` once the
