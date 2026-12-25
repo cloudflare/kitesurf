@@ -1166,23 +1166,23 @@ impl Vm {
                         pin = self.parked_gen.caller_pin();
                         pc = next_pc.as_ptr().cast_const();
                         continue;
-                    } else if op_byte == ExtOp::IterStep as u8
-                        && pin.reg(usize::from(decode_bx(word) >> 8)).is_object()
-                    {
-                        match super::iter::step_object_iter(self, word, payload, pin.index(ipc)) {
-                            0 => return None,
-                            2 => {
-                                pc = ipc.wrapping_add(2);
+                    } else if op_byte == ExtOp::IterStep as u8 {
+                        let iter_val = pin.reg(usize::from(decode_bx(word) >> 8));
+                        match super::iter::step_iter_fast(
+                            self,
+                            pin,
+                            word,
+                            payload,
+                            pin.index(ipc),
+                            iter_val,
+                        ) {
+                            i32::MIN => return None,
+                            0 => {}
+                            step => {
+                                pc = ipc.wrapping_offset(step as isize);
                                 continue;
                             }
-                            _ => {}
                         }
-                    } else if op_byte == ExtOp::IterStep as u8
-                        && let Some(step) =
-                            super::iter::builtin::step_array_iter(self, word, payload)
-                    {
-                        pc = ipc.wrapping_offset(step.get() as isize);
-                        continue;
                     } else if super::call::pushes_ext_frame(op_byte)
                         && let Some(next) = super::call::push_class_ext_resume(
                             self,

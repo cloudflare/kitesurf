@@ -366,6 +366,7 @@ impl Heap {
 
     /// Reads all four inline slots of a `Class2` cell under one slice check.
     /// Avoids separate bounds checks when stepping `for-in` state objects.
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn inline_values4(&self, id: ObjectId) -> Option<(Value, Value, Value, Value)> {
         let pair = self

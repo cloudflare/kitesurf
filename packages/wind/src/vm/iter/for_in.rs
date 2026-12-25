@@ -11,6 +11,7 @@ use crate::builtins::object::{element_value, own_entry, parse_index_string};
 use crate::shape::PropertyFlags;
 use crate::value::ElementsId;
 use crate::vm::ELEMENT_ACCESS_WORK;
+use crate::vm::dispatch_cold::Pin;
 use crate::vm::ic::watch;
 use crate::vm::plain_object::{self, stores_names, visit_names};
 
@@ -316,18 +317,14 @@ fn with_elements(vm: &mut Vm, elements: ElementsId, names: Value) -> Option<Valu
     Some(new_array(vm, ElementsKind::PackedValues(items)))
 }
 
-/// Stays out of the function that runs most other instructions, among them all loops over
-/// iterators. Those would have to set up the registers of this one, too.
-#[inline(never)]
-pub(super) fn for_in_next(
+fn for_in_next_parts(
     vm: &mut Vm,
     host: Host<'_>,
-    state: ObjectId,
-) -> Result<(Value, bool), JsError> {
-    let read = |slot| vm.heap.inline_value(state, slot);
-    let (target, cursor, list) = (read(TARGET), read(CURSOR), read(LIST));
-    let list = list.as_object().and_then(|list| vm.heap.elements_of(list));
-    let (Some(list), Some(cursor)) = (list, cursor.as_i32()) else {
+    target: Value,
+    cursor: i32,
+    list: Value,
+) -> Result<(Value, bool, i32), JsError> {
+    let Some(list) = list.as_object().and_then(|list| vm.heap.elements_of(list)) else {
         return Err(internal_error("invalid for-in state"));
     };
     let shape = target.as_object().map(|id| vm.heap.shape_of(id).0 as i32);
@@ -344,26 +341,42 @@ pub(super) fn for_in_next(
             key_if_present(vm, host, target, item)?
         };
         if let Some(key) = key {
-            let position = Value::from_i32(cursor as i32);
-            vm.heap.set_inline_primitive(state, CURSOR, position);
-            return Ok((key, false));
+            return Ok((key, false, cursor as i32));
         }
     }
-    Ok((Value::UNDEFINED, true))
+    Ok((Value::UNDEFINED, true, cursor as i32))
+}
+
+/// Stays out of the function that runs most other instructions, among them all loops over
+/// iterators. Those would have to set up the registers of this one, too.
+#[inline(never)]
+pub(super) fn for_in_next(
+    vm: &mut Vm,
+    host: Host<'_>,
+    state: ObjectId,
+) -> Result<(Value, bool), JsError> {
+    let read = |slot| vm.heap.inline_value(state, slot);
+    let (target, cursor, list) = (read(TARGET), read(CURSOR), read(LIST));
+    let Some(cursor) = cursor.as_i32() else {
+        return Err(internal_error("invalid for-in state"));
+    };
+    let (key, done, next) = for_in_next_parts(vm, host, target, cursor, list)?;
+    if !done {
+        vm.heap
+            .set_inline_primitive(state, CURSOR, Value::from_i32(next));
+    }
+    Ok((key, done))
 }
 
 /// Starts a cached plain-object `for-in` loop without `exec_ext`. Returns `false` on a
 /// cache miss, elements, globals, or exotic objects so `for_in_start` takes over.
-pub(crate) fn for_in_start_fast(vm: &mut Vm, base: usize, dst: u8, src: u8) -> bool {
-    let source = vm
-        .regs
-        .get(base + usize::from(src))
-        .copied()
-        .unwrap_or_default();
+pub(crate) fn for_in_start_fast(vm: &mut Vm, pin: Pin, dst: u8, src: u8) -> bool {
+    let source = pin.reg(usize::from(src));
+    let d = usize::from(dst);
     if source.is_nullish() {
-        if let Some(slot) = vm.regs.get_mut(base + usize::from(dst)) {
-            *slot = Value::NULL;
-        }
+        pin.set_reg(d, Value::NULL);
+        pin.set_reg(d + 1, Value::UNDEFINED);
+        pin.set_reg(d + 2, Value::UNDEFINED);
         return true;
     }
     let Some(id) = source.as_object() else {
@@ -381,9 +394,9 @@ pub(crate) fn for_in_start_fast(vm: &mut Vm, base: usize, dst: u8, src: u8) -> b
     }
     if shape == ShapeId::EMPTY {
         if crate::vm::name_lists::proto_is_empty_for_in(vm, proto) {
-            if let Some(slot) = vm.regs.get_mut(base + usize::from(dst)) {
-                *slot = Value::NULL;
-            }
+            pin.set_reg(d, Value::NULL);
+            pin.set_reg(d + 1, Value::UNDEFINED);
+            pin.set_reg(d + 2, Value::UNDEFINED);
             return true;
         }
         return false;
@@ -401,10 +414,13 @@ pub(crate) fn for_in_start_fast(vm: &mut Vm, base: usize, dst: u8, src: u8) -> b
     if !clear {
         return false;
     }
-    let state = new_state(vm, source, Value::from_object(list));
-    if let Some(slot) = vm.regs.get_mut(base + usize::from(dst)) {
-        *slot = state;
-    }
+    let Some(elems_id) = vm.heap.elements_of(list) else {
+        return false;
+    };
+    pin.set_reg(d, source);
+    pin.set_reg(d + 1, Value::from_i32(FIRST_ITEM as i32));
+    pin.set_reg(d + 2, Value::from_object(list));
+    pin.set_reg(d + 3, Value::from_i32(elems_id.raw() as i32));
     true
 }
 
@@ -412,21 +428,20 @@ pub(crate) fn for_in_start_fast(vm: &mut Vm, base: usize, dst: u8, src: u8) -> b
 /// offset from `ipc` (2 to continue, `2 + delta` on exit) or `None` to fall back.
 pub(crate) fn for_in_next_fast(
     vm: &mut Vm,
-    base: usize,
+    pin: Pin,
     val_reg: u8,
     iter_reg: u8,
     payload: u32,
 ) -> Option<core::num::NonZeroI32> {
-    let state_val = *vm.regs.get(base + usize::from(iter_reg))?;
-    if state_val.is_null() {
-        let delta = super::super::sign_extend_24(payload) as i32;
-        return core::num::NonZeroI32::new(2 + delta);
+    let slot = usize::from(iter_reg);
+    let target_val = pin.reg(slot);
+    let done = core::num::NonZeroI32::new(2 + super::super::sign_extend_24(payload) as i32);
+    if target_val.is_null() {
+        return done;
     }
-    let state = state_val.as_object()?;
-    let (target_val, cursor_val, _list_val, elems_val) = vm.heap.inline_values4(state)?;
+    let cursor = usize::try_from(pin.reg(slot + 1).as_i32()?).ok()?;
     let target_id = target_val.as_object()?;
-    let cursor = usize::try_from(cursor_val.as_i32()?).ok()?;
-    let elements_id = ElementsId::from_raw(elems_val.as_i32()? as u32)?;
+    let elements_id = ElementsId::from_raw(pin.reg(slot + 3).as_i32()? as u32)?;
     let ElementsKind::PackedValues(items) = vm.heap.elements.get(elements_id)? else {
         return None;
     };
@@ -437,24 +452,65 @@ pub(crate) fn for_in_next_fast(
     }
     let Some(&[key, offset]) = items.get(cursor..cursor + 2) else {
         if cursor >= items.len() {
-            let delta = super::super::sign_extend_24(payload) as i32;
-            return core::num::NonZeroI32::new(2 + delta);
+            pin.set_reg(slot, Value::NULL);
+            pin.set_reg(slot + 2, Value::UNDEFINED);
+            return done;
         }
         return None;
     };
     let key_id = key.as_string()?;
-    vm.heap
-        .set_inline_primitive(state, CURSOR, Value::from_i32((cursor + 2) as i32));
+    pin.set_reg(slot + 1, Value::from_i32((cursor + 2) as i32));
     if let Some(off) = offset.as_i32()
         && off >= 0
     {
         let gc = vm.heap.gc_count() as u32;
         vm.name_lists.set_hint(shape, key_id, off as u16, gc);
     }
-    if let Some(slot) = vm.regs.get_mut(base + usize::from(val_reg)) {
-        *slot = key;
-    }
+    pin.set_reg(usize::from(val_reg), key);
     core::num::NonZeroI32::new(2)
+}
+
+pub(crate) fn for_in_next_register(
+    vm: &mut Vm,
+    host: Host<'_>,
+    site: IterSite,
+    pc: &mut u32,
+) -> Result<(), JsError> {
+    let slot = site.base + usize::from(site.iter_reg);
+    let cursor = vm.regs.get(slot + 1).copied().unwrap_or(Value::UNDEFINED);
+    let (value, done) = if let Some(pos) = cursor.as_i32() {
+        let target = vm.regs.get(slot).copied().unwrap_or(Value::UNDEFINED);
+        let list = vm.regs.get(slot + 2).copied().unwrap_or(Value::UNDEFINED);
+        let (value, done, next) = for_in_next_parts(vm, host, target, pos, list)?;
+        if done {
+            clear_for_in_regs(vm, slot);
+        } else if let Some(reg) = vm.regs.get_mut(slot + 1) {
+            *reg = Value::from_i32(next);
+        }
+        (value, done)
+    } else {
+        let token = vm.regs.get(slot).copied().unwrap_or(Value::UNDEFINED);
+        let (value, done) = iter_next(vm, host, token)?;
+        if done {
+            clear_for_in_regs(vm, slot);
+        }
+        (value, done)
+    };
+    if done {
+        *pc = (i64::from(site.instr_pc) + 2 + super::super::sign_extend_24(site.payload)) as u32;
+    } else if let Some(reg) = vm.regs.get_mut(site.base + usize::from(site.val_reg)) {
+        *reg = value;
+    }
+    Ok(())
+}
+
+fn clear_for_in_regs(vm: &mut Vm, slot: usize) {
+    if let Some(reg) = vm.regs.get_mut(slot) {
+        *reg = Value::NULL;
+    }
+    if let Some(reg) = vm.regs.get_mut(slot + 2) {
+        *reg = Value::UNDEFINED;
+    }
 }
 
 /// The body may have deleted a key that the loop has not reached yet. The specification says that

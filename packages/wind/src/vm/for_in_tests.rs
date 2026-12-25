@@ -685,3 +685,67 @@ fn for_in_empty_nullish_and_proto_mutations() {
     "#;
     assert_eq!(eval(source), "||||extra||a,extra||a|0|a,0||a");
 }
+
+#[test]
+fn register_backed_for_in_handles_mutation_break_nesting_and_closures() {
+    let source = r#"(() => {
+      const out = [];
+      const o = { a: 1, b: 2, c: 3 };
+      let s = 0;
+      for (let r = 0; r < 3; r++) for (const k in o) s += o[k];
+      out.push(String(s));
+      const brk = [];
+      for (const k in o) { brk.push(k); if (k === "b") break; }
+      out.push(brk.join(","));
+      const mut = { a: 1, b: 2, c: 3 };
+      const seen = [];
+      for (const k in mut) {
+        seen.push(`${k}=${mut[k]}`);
+        if (k === "a") { delete mut.c; mut.d = 4; }
+      }
+      out.push(seen.join(","));
+      const pairs = [];
+      for (const x in o) for (const y in o) pairs.push(x + y);
+      out.push(pairs.join(","));
+      let emptyCount = 0;
+      for (const k in {}) emptyCount++;
+      for (const k in null) emptyCount++;
+      for (const k in undefined) emptyCount++;
+      out.push(String(emptyCount));
+      const fns = [];
+      for (const k in o) fns.push(() => k);
+      out.push(fns.map(f => f()).join(","));
+      return out.join("|");
+    })()"#;
+    assert_eq!(
+        eval(source),
+        "18|a,b|a=1,b=2|aa,ab,ac,ba,bb,bc,ca,cb,cc|0|a,b,c"
+    );
+}
+
+#[test]
+fn register_backed_for_in_survives_gc_and_mid_loop_shape_change() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "var warm = { a: 1, b: 2, c: 3 };
+             for (var wk in warm) {}
+             var o = { a: 1, b: 2, c: 3 };
+             function* g() { for (const k in o) { yield k; yield o[k]; } }
+             var it = g();",
+        )
+        .expect("setup");
+    assert_eq!(engine.eval_script("it.next().value").expect("a"), "a");
+    assert_eq!(engine.eval_script("it.next().value").expect("1"), "1");
+    engine.realm_mut().vm.collect_young(&mut crate::DefaultHost);
+    engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    assert_eq!(
+        engine
+            .eval_script("delete o.c; [it.next().value, it.next().value, it.next().done].join('|')")
+            .expect("after gc"),
+        "b|2|true"
+    );
+}

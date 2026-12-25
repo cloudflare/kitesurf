@@ -8,11 +8,11 @@ use smallvec::SmallVec;
 
 use crate::compiler::bytecode::{
     BINARY_CONST_LEFT, BinaryConstOp, ChunkBody, CompareTest, ExtOp, HAS_THROUGH_CACHE, IcKind,
-    InlineCache, JUMP_WHEN_TRUE, Opcode, PRIM_NULLISH, PRIM_STRICT_NULLISH, PRIM_TYPE,
-    PRIM_TYPE_LAST, PicEntry, PrimKind, REGEXP_REPLACE_LIT, REGEXP_TEST_LIT, RETURN_ITER_RESULT,
-    RETURN_UNDEFINED, SCOPE_FROM_CLOSURE, SPREAD_REST_MODE, SPREAD_TAIL_MODE, TYPEOF_SWITCH_TABLE,
-    WIDE_SLOT_BASE, YIELD_RETURN_PATH, decode_a, decode_b, decode_bx, decode_c, decode_imm8,
-    decode_op, decode_sbx, decode_sjx, entry::ends_safely_code,
+    ITER_STEP_SKIP_DONE, InlineCache, JUMP_WHEN_TRUE, Opcode, PRIM_NULLISH, PRIM_STRICT_NULLISH,
+    PRIM_TYPE, PRIM_TYPE_LAST, PicEntry, PrimKind, REGEXP_REPLACE_LIT, REGEXP_TEST_LIT,
+    RETURN_ITER_RESULT, RETURN_UNDEFINED, SCOPE_FROM_CLOSURE, SPREAD_REST_MODE, SPREAD_TAIL_MODE,
+    TYPEOF_SWITCH_TABLE, WIDE_SLOT_BASE, YIELD_RETURN_PATH, decode_a, decode_b, decode_bx,
+    decode_c, decode_imm8, decode_op, decode_sbx, decode_sjx, entry::ends_safely_code,
 };
 use crate::compiler::case_table::strict_key;
 use crate::error::{ErrorKind, JsError as CoreError, push_u64};
@@ -63,6 +63,7 @@ fn ext_jumps(raw: u8) -> bool {
                 | ExtOp::IterStepPair
                 | ExtOp::AsyncIterOpen
                 | ExtOp::AsyncIterStep
+                | ExtOp::UnpackArray
         )
     )
 }
@@ -269,8 +270,13 @@ fn verify_ext(
         | ExtOp::ToAddPrim
         | ExtOp::SetHomeObject
         | ExtOp::GetIter
-        | ExtOp::ForInStart
         | ExtOp::IterClose => check_reg2(arg0 as u8, b0, max)?,
+        ExtOp::ForInStart => {
+            check_reg(b0, max)?;
+            if u16::from(arg0 as u8) + 3 >= max {
+                return Err(invalid("for-in registers out of range"));
+            }
+        }
         ExtOp::Await => check_reg3(arg0 as u8, b0, b1.saturating_sub(1), max)?,
         ExtOp::Yield | ExtOp::YieldStar => {
             check_reg2(arg0 as u8, b0, max)?;
@@ -350,8 +356,16 @@ fn verify_ext(
                 return Err(invalid("CloseUpvals wide start out of range"));
             }
         }
-        ExtOp::IterNext | ExtOp::ForInNext => {
+        ExtOp::IterNext => {
             check_reg2((arg0 & 0xFF) as u8, (arg0 >> 8) as u8, max)?;
+            let delta = sign_extend_24(payload);
+            jumps.push((pc, (pc as i64) + 2 + delta));
+        }
+        ExtOp::ForInNext => {
+            check_reg(arg0 as u8, max)?;
+            if (arg0 >> 8) + 3 >= max {
+                return Err(invalid("for-in registers out of range"));
+            }
             let delta = sign_extend_24(payload);
             jumps.push((pc, (pc as i64) + 2 + delta));
         }
@@ -364,6 +378,18 @@ fn verify_ext(
             if (arg0 >> 8) + 2 >= max {
                 return Err(invalid("iterator registers out of range"));
             }
+            jumps.push((pc, (pc as i64) + 2 + sign_extend_24(payload)));
+            if op == ExtOp::IterStep && (payload & ITER_STEP_SKIP_DONE) != 0 {
+                jumps.push((pc, (pc as i64) + 2 + sign_extend_24(payload) + 1));
+            }
+        }
+        ExtOp::UnpackArray => {
+            check_reg(arg0 as u8, max)?;
+            let count = (payload >> 24) as u8;
+            if count == 0 {
+                return Err(invalid("empty UnpackArray"));
+            }
+            check_window((arg0 >> 8) as u8, u16::from(count), max)?;
             jumps.push((pc, (pc as i64) + 2 + sign_extend_24(payload)));
         }
         ExtOp::IterStepPair => {

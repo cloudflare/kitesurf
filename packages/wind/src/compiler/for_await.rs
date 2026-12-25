@@ -310,7 +310,7 @@ impl<'a> Compiler<'a> {
 
     /// Returns the register when `left` is `let`/`const x` in a plain local binding.
     /// Anything else (destructuring, wide, global, or dynamic) returns `None`.
-    fn simple_ident_target(&self, left: &ForHead) -> Option<u8> {
+    pub(super) fn simple_ident_target(&self, left: &ForHead) -> Option<u8> {
         let ForHead::Var(VarKind::Let | VarKind::Const, decls) = left else {
             return None;
         };

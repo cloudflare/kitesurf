@@ -206,6 +206,30 @@ impl<'a> Compiler<'a> {
         self.store_in_scope(atom, Some(scope), value_reg, span)
     }
 
+    fn try_unpack_array_target(&mut self, items: &[PatId]) -> Result<Option<(u8, u8)>, JsError> {
+        if items.is_empty() || items.len() > 255 {
+            return Ok(None);
+        }
+        let mut first: Option<u8> = None;
+        for (i, &item) in items.iter().enumerate() {
+            if item.is_none() {
+                return Ok(None);
+            }
+            let PatKind::Ident(atom) = self.arena.pat(item).kind else {
+                return Ok(None);
+            };
+            let Resolved::Local { reg, .. } = self.resolve_name(atom)? else {
+                return Ok(None);
+            };
+            if i == 0 {
+                first = Some(reg);
+            } else if Some(reg) != first.and_then(|r| r.checked_add(i as u8)) {
+                return Ok(None);
+            }
+        }
+        Ok(first.map(|first| (first, items.len() as u8)))
+    }
+
     #[optimize(size)]
     fn bind_array_pattern(
         &mut self,
@@ -215,6 +239,16 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         let arena = self.arena;
         let items = arena.pat_items(elems);
+        let unpack_after = if let Some((first_reg, count)) = self.try_unpack_array_target(items)? {
+            let after = self.new_label();
+            let pc = self.ctx().code.len();
+            let arg0 = u16::from(value_reg) | (u16::from(first_reg) << 8);
+            self.emit_ext(ExtOp::UnpackArray, arg0, u32::from(count) << 24, span);
+            self.add_fixup(pc, after, crate::compiler::emit::FixupKind::ExtRel24);
+            Some(after)
+        } else {
+            None
+        };
         let iter = self.emit_get_iterator(value_reg, span)?;
         let handler = self.emit_iter_open(span)?;
         let saved_locals = self.ctx().locals_next;
@@ -246,7 +280,11 @@ impl<'a> Compiler<'a> {
             self.bind_element(inner, scope, array, span.point())?;
             self.free_temps(mark);
         }
-        self.emit_iter_guard(&iter, handler, span)
+        self.emit_iter_guard(&iter, handler, span)?;
+        if let Some(after) = unpack_after {
+            self.bind_label(after);
+        }
+        Ok(())
     }
 
     fn emit_iter_open(&mut self, span: Span) -> Result<(u8, usize, usize, usize), JsError> {

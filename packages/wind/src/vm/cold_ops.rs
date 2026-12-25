@@ -208,16 +208,6 @@ fn step_ext(
     {
         return ExtOutcome::Caught;
     }
-    if op_byte == ExtOp::IterStepPair as u8 {
-        let regs = iter::BuiltinIter {
-            value: base + usize::from(args.reg0()),
-            iter: base + usize::from(args.arg0 >> 8),
-        };
-        if iter::step_pair(vm, regs) {
-            *pc = (i64::from(instr_pc) + 2 + sign_extend_24(payload)) as u32;
-        }
-        return ExtOutcome::Continue;
-    }
     let Some(op) = decode_extop(op_byte) else {
         return error_outcome(
             vm,
@@ -316,6 +306,7 @@ fn run_ext_step(
         | ExtOp::IterStepPair
         | ExtOp::AsyncIterOpen
         | ExtOp::AsyncIterStep
+        | ExtOp::UnpackArray
         | ExtOp::IterClose
         | ExtOp::Yield
         | ExtOp::YieldStar
@@ -771,7 +762,11 @@ fn run_iter(
             } else {
                 iter::for_in_start(vm, host, source, instr_pc)?
             };
-            Ok(put(vm, base, reg, token))
+            put(vm, base, reg, token);
+            if op == ExtOp::ForInStart {
+                set_dest(vm, base + usize::from(reg) + 1, Value::UNDEFINED);
+            }
+            Ok(ExtOutcome::Continue)
         }
         ExtOp::IterNext | ExtOp::ForInNext => {
             let site = iter::IterSite {
@@ -781,13 +776,19 @@ fn run_iter(
                 payload: args.payload,
                 instr_pc,
             };
-            iter::iter_next_register(vm, host, site, pc)?;
+            if op == ExtOp::ForInNext {
+                iter::for_in_next_register(vm, host, site, pc)?;
+            } else {
+                iter::iter_next_register(vm, host, site, pc)?;
+            }
             Ok(ExtOutcome::Continue)
         }
         ExtOp::IterOpen | ExtOp::IterStep | ExtOp::IterSkipClose | ExtOp::IterStepPair => {
             Ok(iterator_op(vm, host, op, args, instr_pc, pc, base))
         }
-        ExtOp::AsyncIterOpen | ExtOp::AsyncIterStep => Ok(ExtOutcome::Continue),
+        ExtOp::AsyncIterOpen | ExtOp::AsyncIterStep | ExtOp::UnpackArray => {
+            Ok(ExtOutcome::Continue)
+        }
         ExtOp::IterClose => {
             let token = read_reg(vm, base, reg);
             iter::iter_close(vm, token);
