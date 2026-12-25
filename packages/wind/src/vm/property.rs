@@ -882,9 +882,12 @@ pub(crate) fn copy_data_properties(
     let Some(id) = source.as_object() else {
         return Ok(());
     };
-    if excluded.is_none() && spread::copy_plain(vm, dest_id, id)
-        || spread::copy_listed(vm, host, dest_id, id, excluded)?
-    {
+    let copied = if excluded.is_none() {
+        spread::copy_plain(vm, dest_id, id)
+    } else {
+        spread::copy_plain_excluding(vm, dest_id, id, excluded)
+    };
+    if copied || spread::copy_listed(vm, host, dest_id, id, excluded)? {
         return Ok(());
     }
     let exotic = is_proxy(vm, id) || vm.heap.header(id).kind == ObjectKind::Host;

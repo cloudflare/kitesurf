@@ -685,6 +685,9 @@ fn object_from_entries(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]
         let text = crate::builtins::describe::call_site_text(vm, iterable);
         return Err(error_parts(ErrorKind::TypeError, &[text.as_str(), NOT_ITERABLE_SUFFIX]));
     }
+    if let Some(result) = copy::from_entries_fast(vm, host, iterable)? {
+        return Ok(result);
+    }
     with_roots(vm, |vm| {
         vm.root_temp(iterable);
         let id = fresh_object(vm, ObjectKind::Ordinary, SlabClass::Class3, ShapeId::EMPTY, vm.intrinsics.object_proto);
