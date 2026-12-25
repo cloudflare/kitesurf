@@ -236,6 +236,38 @@ pub(super) fn find_plain(vm: &mut Vm, callee: ObjectId) -> Option<Target> {
     find(vm, callee, index, chunk, Entry::CALLS)
 }
 
+/// Pushes an async closure frame on the caller window without a nested run loop.
+/// Clears registers past the passed arguments so the first await saves no stale values.
+pub(crate) fn push_async_inline(
+    vm: &mut Vm,
+    callee: ObjectId,
+    index: u32,
+    chunk: ChunkId,
+    site: super::CallSite,
+    this: Value,
+) -> bool {
+    let Some(target) = find(vm, callee, index, chunk, Entry::RUNS) else {
+        return false;
+    };
+    if let Some(caller) = vm.frames.last_mut() {
+        caller.set_pc(site.resume_pc);
+    }
+    let base = site.window() + 1;
+    let place = Place {
+        ret_dst: u16::from(site.a),
+        flags: crate::vm::frame::FRAME_IS_ASYNC,
+        ..Place::new(base, usize::from(site.argc))
+    };
+    let frame = push(vm, &target, place);
+    vm.regs[base] = this;
+    let first_free = base + 1 + usize::from(site.argc);
+    let reg_end = frame.reg_end() as usize;
+    if first_free < reg_end {
+        clear(vm, first_free, reg_end);
+    }
+    true
+}
+
 /// Pushes the frame of `target`. The arguments may already be in their registers, or follow
 /// before anything can allocate.
 #[inline(always)]

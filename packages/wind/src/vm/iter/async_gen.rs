@@ -244,6 +244,7 @@ fn advance(
 #[inline(never)]
 pub(crate) fn async_iter_step_op(
     vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
     arg0: u16,
     payload: u32,
     instr_pc: u32,
@@ -255,9 +256,7 @@ pub(crate) fn async_iter_step_op(
     if flags & FRAME_HAS_PARKED != 0 {
         return ExtOutcome::Continue;
     }
-    let is_async_fn = flags & (FRAME_IS_ASYNC | FRAME_IS_INVOKE)
-        == (FRAME_IS_ASYNC | FRAME_IS_INVOKE)
-        && flags & FRAME_IS_GENERATOR == 0;
+    let is_async_fn = flags & FRAME_IS_ASYNC != 0 && flags & FRAME_IS_GENERATOR == 0;
     let is_async_gen = flags & (FRAME_IS_INVOKE | FRAME_IS_GENERATOR)
         == (FRAME_IS_INVOKE | FRAME_IS_GENERATOR)
         && !frame.has_cold()
@@ -320,6 +319,17 @@ pub(crate) fn async_iter_step_op(
     }
     if let Some(top) = vm.frames.last_mut() {
         top.set_pc(stepped_pc);
+    }
+    if flags & FRAME_IS_INVOKE == 0 {
+        let mut updated = frame;
+        updated.set_pc(stepped_pc);
+        return super::async_fn::park_for_await_inline(
+            vm,
+            host,
+            updated,
+            usize::from(iter_reg),
+            packed_reg,
+        );
     }
     vm.await_suspend = super::async_fn::FOR_AWAIT_SUSPEND
         | (u32::from(exhausted_reg) << 16)

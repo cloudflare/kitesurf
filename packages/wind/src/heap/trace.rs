@@ -105,6 +105,7 @@ impl Trace for ElementsKind {
 }
 
 impl Trace for Vec<Value> {
+    #[inline]
     fn trace(&self, edges: &mut impl Edges) {
         for &value in self {
             edges.value(value);
@@ -229,6 +230,7 @@ impl Trace for NativeSlots {
 }
 
 impl Trace for GeneratorData {
+    #[inline]
     fn trace(&self, edges: &mut impl Edges) {
         if let Some(closure) = self.closure {
             edges.value(Value::from_object(closure));
@@ -608,6 +610,7 @@ impl Heap {
 
     /// Whether the collection that is running, or else the last one, has reached `value`.
     /// Values that are never freed always count as reached.
+    #[inline]
     pub(crate) fn is_settled(&self, value: Value) -> bool {
         if let Some(id) = value.as_object() {
             return self.marks.contains(id.raw());

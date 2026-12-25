@@ -23,6 +23,22 @@ use crate::vm::{Vm, caught_value, is_callable};
 use super::jobs::{Job, enqueue};
 use super::{functions, protocol};
 
+/// Checks whether `value` is a plain promise with an inline header tag on `promise_proto`.
+/// Callers must verify `protocol::protocol_is_intact` once before scanning a batch.
+#[inline(always)]
+pub(super) fn is_inline_plain_promise(vm: &Vm, value: Value, promise_proto: ObjectId) -> bool {
+    let Some(id) = value.as_object() else {
+        return false;
+    };
+    let index = id.raw() as usize;
+    let Some([first, second]) = vm.heap.cells.get(index..index + 2) else {
+        return false;
+    };
+    first[0] == u64::from(crate::value::ShapeId::EMPTY.0) | (u64::from(promise_proto.raw()) << 32)
+        && ((second[1] >> 16) & 0xFF) as u8 == ObjectKind::Promise.as_u8()
+        && crate::heap::promise::is_inline_tag((second[1] >> 32) as u32)
+}
+
 pub(super) fn promise_id(vm: &Vm, value: Value) -> Option<ObjectId> {
     value
         .as_object()

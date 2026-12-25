@@ -44,6 +44,50 @@ fn push_filtered_value(marks: &[u64], strings: &StringArena, work: &mut Work, va
     work.values.push(value);
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub(super) fn scan_generator_fast(
+    marks: &mut [u64],
+    str_clean: &mut [u64],
+    str_compound: &[u64],
+    generators: &mut crate::heap::Arena<crate::heap::GeneratorData>,
+    work: &mut Work,
+    next: &mut u32,
+    word0: u64,
+    payload: u64,
+) {
+    super::push_obj_raw(marks, &mut work.gray, next, (word0 >> 32) as u32);
+    let Some(generator) = generators.settle(payload as u32) else {
+        return;
+    };
+    if let Some(closure) = generator.closure {
+        super::push_obj_raw(marks, &mut work.gray, next, closure.raw());
+    }
+    if generator.flags & crate::heap::data::GEN_FLAG_INLINE_THIS != 0 {
+        super::push_obj_raw(marks, &mut work.gray, next, generator.pc);
+    }
+    for &value in &generator.saved {
+        super::push_slot_words(marks, str_clean, str_compound, work, next, value);
+    }
+    if let Some(extra) = generator.extra.as_deref() {
+        trace_gen_extra(extra, work);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn trace_gen_extra(extra: &crate::heap::data::GenExtra, work: &mut Work) {
+    work.value(extra.yielded);
+    work.value(extra.delegate);
+    work.value(extra.next);
+    for &(_, upvalue) in &extra.saved_upvalues {
+        work.upvalue(upvalue);
+    }
+    if let Some(queue) = &extra.queue {
+        queue.visit(&mut |value| work.value(value));
+    }
+}
+
 impl Edges for FilteredEdges<'_> {
     #[inline(always)]
     fn value(&mut self, value: Value) {

@@ -87,7 +87,7 @@ pub(crate) use builtin::{
 pub(super) use builtin::{Advanced, BuiltinIter, KnownIteration, run_builtin, step_pair};
 mod create;
 pub(crate) use create::remember_generators;
-pub(crate) use create::try_call_generator;
+pub(crate) use create::try_call_special;
 mod delegate;
 mod for_in;
 pub(crate) use for_in::{for_in_next_fast, for_in_start, for_in_start_fast};

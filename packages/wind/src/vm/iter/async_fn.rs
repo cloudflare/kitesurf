@@ -110,6 +110,25 @@ pub(crate) fn await_in_async_fn(
     }
     if let Some(frame) = vm.frames.last_mut() {
         frame.set_pc(instr_pc + 2);
+        if !frame.has_flag(FRAME_IS_INVOKE) {
+            let frame = *frame;
+            let in_use_count = if in_use != 0 {
+                usize::from(in_use)
+            } else {
+                vm.chunk_body(frame.chunk())
+                    .map_or(0, |body| usize::from(body.max_regs))
+            };
+            return park_inline_async(
+                vm,
+                host,
+                frame,
+                &Waiting {
+                    source: usize::from(source_reg),
+                    dest: dest_reg,
+                    in_use: in_use_count,
+                },
+            );
+        }
     }
     vm.await_suspend =
         (1 << 24) | (u32::from(in_use) << 16) | (u32::from(dest_reg) << 8) | u32::from(source_reg);
@@ -117,17 +136,19 @@ pub(crate) fn await_in_async_fn(
 }
 
 #[inline(always)]
-fn try_handoff_to_await(vm: &mut Vm, ret_dst: u16, value: Value) -> bool {
+fn try_handoff_to_await(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    ret_dst: u16,
+    value: Value,
+) -> Option<crate::vm::ReturnOutcome> {
     if ret_dst == crate::vm::frame::NO_RESULT {
-        return false;
+        return None;
     }
-    let Some(caller) = vm.frames.last().copied() else {
-        return false;
-    };
-    const WANT: u16 = FRAME_IS_ASYNC | FRAME_IS_INVOKE;
-    const MASK: u16 = WANT | FRAME_IS_GENERATOR | crate::vm::frame::FRAME_HAS_PARKED;
-    if caller.flags() & MASK != WANT {
-        return false;
+    let caller = vm.frames.last().copied()?;
+    const MASK: u16 = FRAME_IS_ASYNC | FRAME_IS_GENERATOR | crate::vm::frame::FRAME_HAS_PARKED;
+    if caller.flags() & MASK != FRAME_IS_ASYNC {
+        return None;
     }
     let plain_value = !value.is_object()
         || value.as_object().is_some_and(|id| {
@@ -136,37 +157,52 @@ fn try_handoff_to_await(vm: &mut Vm, ret_dst: u16, value: Value) -> bool {
                     .is_some_and(|then| !then.is_object())
         });
     if !plain_value || !crate::builtins::promise::protocol_is_intact(vm) {
-        return false;
+        return None;
     }
     let pc = caller.pc() as usize;
-    let Some(&[word, payload]) = vm
+    let body = vm
         .chunks
         .get(caller.chunk())
-        .and_then(|chunk| chunk.as_resident())
-        .and_then(|body| body.code.get(pc..pc + 2))
-    else {
-        return false;
+        .and_then(|chunk| chunk.as_resident())?;
+    let max_regs = usize::from(body.max_regs);
+    let Some(&[word, payload]) = body.code.get(pc..pc + 2) else {
+        return None;
     };
     let source_reg = payload as u8;
     if decode_op(word) != Opcode::Ext
         || decode_a(word) != ExtOp::Await as u8
         || u16::from(source_reg) != ret_dst
     {
-        return false;
+        return None;
     }
     let dst = caller.reg_base() as usize + usize::from(ret_dst);
-    let Some(slot) = vm.regs.get_mut(dst) else {
-        return false;
-    };
+    let slot = vm.regs.get_mut(dst)?;
     *slot = value;
     if let Some(top) = vm.frames.last_mut() {
         top.set_pc(pc as u32 + 2);
     }
     let dest_reg = decode_bx(word) as u8;
     let in_use = (payload >> 8) as u8;
-    vm.await_suspend =
-        (1 << 24) | (u32::from(in_use) << 16) | (u32::from(dest_reg) << 8) | u32::from(source_reg);
-    true
+    if caller.has_flag(FRAME_IS_INVOKE) {
+        vm.await_suspend = (1 << 24)
+            | (u32::from(in_use) << 16)
+            | (u32::from(dest_reg) << 8)
+            | u32::from(source_reg);
+        return Some(crate::vm::ReturnOutcome::Invoked(Value::UNDEFINED));
+    }
+    let mut updated = caller;
+    updated.set_pc(pc as u32 + 2);
+    let waiting = Waiting {
+        source: usize::from(source_reg),
+        dest: dest_reg,
+        in_use: if in_use != 0 {
+            usize::from(in_use)
+        } else {
+            max_regs
+        },
+    };
+    park_inline_async(vm, host, updated, &waiting);
+    Some(crate::vm::ReturnOutcome::Resumed)
 }
 
 #[inline(never)]
@@ -190,8 +226,8 @@ pub(crate) fn finish_inline_async(
         crate::vm::upvalue::close_upvalues(vm, frame.reg_base());
     }
     pop_frame_cleanup(vm, frame);
-    if try_handoff_to_await(vm, frame.ret_dst(), value) {
-        return Some(crate::vm::ReturnOutcome::Invoked(Value::UNDEFINED));
+    if let Some(outcome) = try_handoff_to_await(vm, host, frame.ret_dst(), value) {
+        return Some(outcome);
     }
     let promise = new_resolved_promise(vm, host, value);
     if let Some(caller) = vm.frames.last()
@@ -257,8 +293,97 @@ fn run(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, callers: usize, task: Option<T
     }
 }
 
+#[inline(never)]
+fn alloc_task(vm: &mut Vm) -> Task {
+    let promise = new_promise(vm);
+    vm.root_temp(Value::from_object(promise));
+    let index = vm.heap.generators.alloc_raw(GeneratorData::default());
+    let mut header = ObjHeader::new(ObjectKind::Generator);
+    header.payload = u64::from(index);
+    let record = vm.rooted_alloc_object(SlabClass::Class0, header);
+    vm.root_temp(Value::from_object(record));
+    Task { record, promise }
+}
+
+#[inline(never)]
+fn park_inline_async(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    frame: CallFrame,
+    waiting: &Waiting,
+) -> ExtOutcome {
+    let ret_dst = frame.ret_dst();
+    let Ok(promise) = with_roots(vm, |vm| {
+        let Turn::Wait(Task { record, promise }, operand) = park(vm, frame, waiting, None) else {
+            unreachable!();
+        };
+        wait_for(
+            vm,
+            host,
+            operand,
+            Reaction::Await {
+                frame: record,
+                promise,
+            },
+        );
+        Ok(promise)
+    }) else {
+        unreachable!();
+    };
+    if let Some(caller) = vm.frames.last()
+        && ret_dst != crate::vm::frame::NO_RESULT
+    {
+        let dst = caller.reg_base() as usize + usize::from(ret_dst);
+        if let Some(slot) = vm.regs.get_mut(dst) {
+            *slot = Value::from_object(promise);
+        }
+    }
+    ExtOutcome::Caught
+}
+
+#[inline(never)]
+pub(super) fn park_for_await_inline(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    frame: CallFrame,
+    iter_reg: usize,
+    reg: u16,
+) -> ExtOutcome {
+    let ret_dst = frame.ret_dst();
+    let Ok(promise) = with_roots(vm, |vm| {
+        let Turn::ForAwait(Task { record, promise }, inner) =
+            park_for_await(vm, frame, iter_reg, reg, None)
+        else {
+            unreachable!();
+        };
+        super::async_gen::step_for_await(
+            vm,
+            host,
+            inner,
+            Reaction::Await {
+                frame: record,
+                promise,
+            },
+            false,
+        );
+        Ok(promise)
+    }) else {
+        unreachable!();
+    };
+    if let Some(caller) = vm.frames.last()
+        && ret_dst != crate::vm::frame::NO_RESULT
+    {
+        let dst = caller.reg_base() as usize + usize::from(ret_dst);
+        if let Some(slot) = vm.regs.get_mut(dst) {
+            *slot = Value::from_object(promise);
+        }
+    }
+    ExtOutcome::Caught
+}
+
 /// Moves the registers of a waiting function to its record and removes the frame. Registers
 /// that the instruction does not list hold leftovers, which must not stay alive that long.
+#[inline(always)]
 fn park(vm: &mut Vm, frame: CallFrame, waiting: &Waiting, task: Option<Task>) -> Turn {
     let base = frame.reg_base() as usize;
     let source = vm.regs.get_mut(base + waiting.source);
@@ -266,16 +391,7 @@ fn park(vm: &mut Vm, frame: CallFrame, waiting: &Waiting, task: Option<Task>) ->
     vm.root_temp(operand);
     // Creating the record can collect garbage. The frame still has all registers then, and once
     // it is gone nothing here allocates an object.
-    let task = task.unwrap_or_else(|| {
-        let promise = new_promise(vm);
-        vm.root_temp(Value::from_object(promise));
-        let index = vm.heap.generators.alloc_raw(GeneratorData::default());
-        let mut header = ObjHeader::new(ObjectKind::Generator);
-        header.payload = u64::from(index);
-        let record = vm.rooted_alloc_object(SlabClass::Class0, header);
-        vm.root_temp(Value::from_object(record));
-        Task { record, promise }
-    });
+    let task = task.unwrap_or_else(|| alloc_task(vm));
     let index = vm.heap.kind_payload_of(task.record).1;
     let end = (base + waiting.in_use).min(frame.reg_end() as usize);
     let captures = vm.open_upvals_top > frame.reg_base();
@@ -327,16 +443,7 @@ fn park_for_await(
     vm.root_temp(inner);
     // Creating the record can collect garbage. The frame still has all registers then, and once
     // it is gone nothing here allocates an object.
-    let task = task.unwrap_or_else(|| {
-        let promise = new_promise(vm);
-        vm.root_temp(Value::from_object(promise));
-        let index = vm.heap.generators.alloc_raw(GeneratorData::default());
-        let mut header = ObjHeader::new(ObjectKind::Generator);
-        header.payload = u64::from(index);
-        let record = vm.rooted_alloc_object(SlabClass::Class0, header);
-        vm.root_temp(Value::from_object(record));
-        Task { record, promise }
-    });
+    let task = task.unwrap_or_else(|| alloc_task(vm));
     let index = vm.heap.kind_payload_of(task.record).1;
     let end = (frame.reg_end() as usize).min(vm.regs.len());
     let captures = vm.open_upvals_top > frame.reg_base();
@@ -751,5 +858,94 @@ await bad();
         assert_eq!(engine.eval_script("go(23); 0").expect("settle"), "0");
         assert_eq!(engine.eval_script("out").expect("out"), "42");
         assert!(engine.realm().vm.heap.generators.accounting_exact());
+    }
+
+    #[test]
+    fn inline_async_start_and_for_await_match_v8() {
+        let body = r#"
+const out = [];
+const add = s => out.push(s);
+async function syncRet() { return 1; }
+add("sync:" + await syncRet());
+async function syncThrow() { throw "boom"; }
+try { await syncThrow(); } catch (e) { add("caught:" + e + ":" + 2); }
+let x = 10;
+const runs = [];
+for (let i = 0; i < 4; i++) {
+  const base = x;
+  const get = () => x;
+  const value = await (async () => {
+    x++;
+    return i < 2 ? get() : { v: get() };
+  })();
+  runs.push(base + ":" + (typeof value === "object" ? value.v : value));
+}
+add(runs.join(","));
+const fin = [];
+async function* agA() {
+  try { yield "A1"; yield "A2"; } finally { fin.push("fin:A"); }
+}
+async function useA() {
+  const got = [];
+  for await (const v of agA()) got.push(v);
+  return got.join("/");
+}
+add(await useA());
+async function* agB() {
+  try { yield "B1"; yield "B2"; } finally { fin.push("fin:B"); }
+}
+async function useB() {
+  let first;
+  for await (const v of agB()) { first = v; break; }
+  return first;
+}
+add(await useB());
+async function* agC() {
+  try { yield "C1"; throw "ag-err"; } finally { fin.push("fin:C"); }
+}
+async function useC() {
+  let first;
+  try {
+    for await (const v of agC()) first = v;
+  } catch (e) {
+    return first + "/err:" + e;
+  }
+}
+add(await useC());
+add(fin.join(","));
+async function* walk(n) {
+  if (n <= 0) return;
+  yield n;
+  for await (const v of walk(n - 1)) yield v;
+}
+async function sumWalk(n) {
+  let total = 0;
+  for await (const v of walk(n)) total += v;
+  return total;
+}
+add("walk:" + await sumWalk(3));
+async function sloppyThis() {
+  return this === globalThis ? "global" : typeof this + ":" + this;
+}
+add(await sloppyThis());
+add(await sloppyThis.call(7));
+return out.join("|");
+"#;
+        let expected = concat!(
+            "sync:1|caught:boom:2|10:11,11:12,12:13,13:14|A1/A2|B1|",
+            "C1/err:ag-err|fin:A,fin:B,fin:C|walk:6|global|object:7"
+        );
+        assert_eq!(run_async(body), expected);
+        let locals = (0..300)
+            .map(|i| format!("v{i}={i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let wide = format!(
+            "async function wideFn(x) {{ return (await x) + 1; }} \
+             async function wide() {{ let {locals}; \
+             return (await wideFn(v299)) + ':' + v298 + ':' + v299; }} \
+             return await wide();"
+        );
+        assert_eq!(run_async(&wide), "300:298:299");
     }
 }

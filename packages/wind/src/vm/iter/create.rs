@@ -103,26 +103,13 @@ pub(super) fn alloc_start(
 
 /// Creates a plain sync or async generator directly from the caller's register window, skipping
 /// `call_other`, the second `CallCache` miss, `push_js_frame`, and `SmallVec` arg copies.
-#[inline(never)]
-pub(crate) fn try_call_generator(vm: &mut Vm, callee: ObjectId, slot: usize, argc: u8) -> bool {
-    let Some(&[payload, word]) = vm.heap.cells.get(callee.raw() as usize + 1) else {
-        return false;
-    };
-    if (word >> 16) & 0xFF != ObjectKind::Closure as u64
-        || (word as u16) & (FLAG_CTOR | FLAG_BOUND) != 0
-    {
-        return false;
-    }
-    let Some(chunk) = core::num::NonZeroU32::new((payload >> 32) as u32).map(ChunkId::new) else {
-        return false;
-    };
-    let Some(body) = vm.chunks.get(chunk).and_then(|entry| entry.as_resident()) else {
-        return false;
-    };
-    let flags = body.flags;
-    if !flags.has(ChunkFlags::GENERATOR) || body.body_start() != 0 || body.lazy_id().is_some() {
-        return false;
-    }
+fn finish_call_generator(
+    vm: &mut Vm,
+    callee: ObjectId,
+    slot: usize,
+    argc: u8,
+    flags: ChunkFlags,
+) -> bool {
     let is_async = flags.has(ChunkFlags::ASYNC);
     let end = slot + 2 + usize::from(argc);
     if end > vm.regs.len() {
@@ -167,6 +154,58 @@ pub(crate) fn try_call_generator(vm: &mut Vm, callee: ObjectId, slot: usize, arg
     vm.heap.set_payload(id, u64::from(gen_raw));
     vm.regs[slot] = Value::from_object(id);
     true
+}
+
+/// Starts a plain generator or async function directly from the caller's register window.
+/// Everything unusual returns `None` so the general call path handles it unchanged.
+#[inline(never)]
+pub(crate) fn try_call_special(
+    vm: &mut Vm,
+    callee: ObjectId,
+    site: crate::vm::call::CallSite,
+) -> Option<crate::vm::indexed_ops::Ran> {
+    let &[payload, word] = vm.heap.cells.get(callee.raw() as usize + 1)?;
+    if (word >> 16) & 0xFF != ObjectKind::Closure as u64
+        || (word as u16) & (FLAG_CTOR | FLAG_BOUND) != 0
+    {
+        return None;
+    }
+    let chunk = core::num::NonZeroU32::new((payload >> 32) as u32).map(ChunkId::new)?;
+    let body = vm.chunks.get(chunk).and_then(|entry| entry.as_resident())?;
+    let flags = body.flags;
+    if !flags.has(ChunkFlags::GENERATOR | ChunkFlags::ASYNC) {
+        return None;
+    }
+    if body.lazy_id().is_some() {
+        return None;
+    }
+    if flags.has(ChunkFlags::GENERATOR) {
+        if body.body_start() != 0 {
+            return None;
+        }
+        let done = finish_call_generator(vm, callee, site.window(), site.argc, flags);
+        return done.then_some(crate::vm::indexed_ops::Ran::Done);
+    }
+    if !flags.has(ChunkFlags::ASYNC) || flags.has(ChunkFlags::BOUND) || vm.parked_gen.is_some() {
+        return None;
+    }
+    let caller = vm.frames.last().copied()?;
+    if caller.is_wide() || vm.frames.len() >= caller.call_depth(crate::vm::frame::MAX_CALL_DEPTH) {
+        return None;
+    }
+    let base = site.window() + 1;
+    if base + 1 + usize::from(site.argc) > vm.regs.len() {
+        return None;
+    }
+    let mut this = vm.regs[base];
+    if !flags.has(ChunkFlags::STRICT | ChunkFlags::ARROW) && !this.is_object() {
+        if !this.is_nullish() {
+            return None;
+        }
+        this = Value::from_object(vm.global_object?);
+    }
+    let started = crate::vm::call::push_async_inline(vm, callee, payload as u32, chunk, site, this);
+    started.then_some(crate::vm::indexed_ops::Ran::Caught)
 }
 
 /// Copies the registers of a generator to its frame. In a `yield*` it does not touch them, so the

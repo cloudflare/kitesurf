@@ -199,7 +199,7 @@ fn step_ext(
         return iterator_op(vm, host, ExtOp::IterStep, args, instr_pc, pc, base);
     }
     if op_byte == ExtOp::AsyncIterStep as u8 {
-        return iter::async_iter_step_op(vm, args.arg0, payload, instr_pc);
+        return iter::async_iter_step_op(vm, host, args.arg0, payload, instr_pc);
     }
     // With a payload it makes the error itself, and the register only holds what that is about.
     if op_byte == ExtOp::Throw as u8

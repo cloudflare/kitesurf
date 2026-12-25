@@ -831,6 +831,24 @@ impl ElementsArena {
         self.fill_or_append_slow(id, index, value)
     }
 
+    /// Writes into an unfilled `PackedValues` slot without `ArenaMut` or a non-GC barrier.
+    /// Returns `false` if the slot is already filled, out of range, or not `PackedValues`.
+    #[inline(always)]
+    pub(crate) fn set_if_empty(&mut self, id: ElementsId, index: u32, value: Value) -> bool {
+        self.assert_mutable(id);
+        let (raw, pos) = (id.raw(), index as usize);
+        let Some(ElementsKind::PackedValues(data)) = self.slots.slot_mut(raw) else {
+            return false;
+        };
+        let Some(slot) = data.get_mut(pos).filter(|slot| slot.is_empty()) else {
+            return false;
+        };
+        *slot = value;
+        if value.is_gc_managed() {
+            self.slots.note_write_at(raw, pos);
+        }
+        true
+    }
     #[inline(never)]
     fn fill_or_append_slow(&mut self, id: ElementsId, index: u32, value: Value) -> Option<bool> {
         let len = self.len(id);

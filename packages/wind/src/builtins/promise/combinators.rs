@@ -54,6 +54,24 @@ fn new_list(vm: &mut Vm) -> ObjectId {
     id
 }
 
+fn new_list_with_len(vm: &mut Vm, len: usize) -> ObjectId {
+    let id = fresh_object(
+        vm,
+        ObjectKind::Array,
+        SlabClass::Class0,
+        ShapeId::DENSE_ARRAY,
+        vm.intrinsics.array_proto,
+    );
+    let mut vec = Vec::with_capacity(len);
+    vec.resize(len, Value::EMPTY);
+    let elements = ElementsKind::PackedValues(vec);
+    let mut header = vm.heap.header(id);
+    header.elements = Some(vm.heap.alloc_elements(elements));
+    vm.heap.set_header(id, &header);
+    vm.root_temp(Value::from_object(id));
+    id
+}
+
 fn append(vm: &mut Vm, list: ObjectId, value: Value) -> u32 {
     let Some(elements) = vm.heap.elements_of(list) else {
         return 0;
@@ -204,7 +222,6 @@ pub(super) fn settle_element(
 
 /// Does for a promise of the engine what the element functions do for any other. Page code
 /// cannot tell the difference, because it never gets to see the functions.
-#[optimize(size)]
 #[inline(never)]
 pub(super) fn finish_element(
     vm: &mut Vm,
@@ -213,10 +230,58 @@ pub(super) fn finish_element(
     index: u32,
     outcome: Result<Value, Value>,
 ) {
-    let Some(NativeSlots::Combinator { kind, target, .. }) = functions::slots(vm, combinator)
+    let Some(slot_index) = functions::slots_index(vm, combinator) else {
+        return;
+    };
+    let Some(NativeSlots::Combinator {
+        kind,
+        values,
+        keys,
+        remaining,
+        target,
+    }) = vm.heap.native_slots.get_raw(slot_index).copied()
     else {
         return;
     };
+    if kind == CombinatorKind::All
+        && let Ok(value) = outcome
+    {
+        if remaining == 0 {
+            return;
+        }
+        let Some(elements) = vm.heap.elements_of(values) else {
+            return;
+        };
+        if !vm.heap.elements.set_if_empty(elements, index, value) {
+            return;
+        }
+        let next = remaining - 1;
+        if let Some(slots) = vm.heap.native_slots.slot_mut(slot_index)
+            && let NativeSlots::Combinator {
+                remaining: slot, ..
+            } = slots
+        {
+            *slot = next;
+        }
+        if next == 0 {
+            finish_combinator_done(vm, host, kind, values, keys, target);
+        }
+        return;
+    }
+    finish_element_slow(vm, host, combinator, kind, target, index, outcome);
+}
+
+#[cold]
+#[inline(never)]
+fn finish_element_slow(
+    vm: &mut Vm,
+    host: Host<'_>,
+    combinator: ObjectId,
+    kind: CombinatorKind,
+    target: ReactionTarget,
+    index: u32,
+    outcome: Result<Value, Value>,
+) {
     let result = match (kind, outcome) {
         (CombinatorKind::All, Err(r)) => protocol::settle_target(vm, host, target, Err(r)),
         (CombinatorKind::Any, Ok(value)) => protocol::settle_target(vm, host, target, Ok(value)),
@@ -234,6 +299,32 @@ pub(super) fn finish_element(
     };
     // A reaction without a target drops the error of its handler, and so does this one. The
     // value behind the error would otherwise look like that of the next one.
+    if result.is_err() {
+        vm.clear_pending_thrown();
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn finish_combinator_done(
+    vm: &mut Vm,
+    host: Host<'_>,
+    kind: CombinatorKind,
+    values: ObjectId,
+    keys: Option<ObjectId>,
+    target: ReactionTarget,
+) {
+    let list = Value::from_object(values);
+    let result = if kind == CombinatorKind::Any {
+        aggregate_error(vm, list)
+            .and_then(|error| protocol::settle_target(vm, host, target, Err(error)))
+    } else {
+        match keys {
+            Some(keys) => keyed_result(vm, host, keys, values)
+                .and_then(|result| protocol::settle_target(vm, host, target, Ok(result))),
+            None => protocol::settle_target(vm, host, target, Ok(list)),
+        }
+    };
     if result.is_err() {
         vm.clear_pending_thrown();
     }
@@ -392,6 +483,107 @@ fn add_properties(
     Ok(())
 }
 
+#[inline(never)]
+fn try_combine_plain_array(
+    vm: &mut Vm,
+    host: Host<'_>,
+    items: Value,
+    kind: CombinatorKind,
+    result_promise: ObjectId,
+) -> bool {
+    if !crate::vm::arrays_are_intact(vm) || !protocol::protocol_is_intact(vm) {
+        return false;
+    }
+    let Some(items_id) = items.as_object() else {
+        return false;
+    };
+    let header = vm.heap.header(items_id);
+    if header.kind != ObjectKind::Array
+        || header.shape != ShapeId::DENSE_ARRAY
+        || header.proto != vm.intrinsics.array_proto
+    {
+        return false;
+    }
+    let Some(promise_proto) = vm.intrinsics.promise.proto else {
+        return false;
+    };
+    let (elements_id, len) = match header.elements {
+        None => (None, 0usize),
+        Some(id) => match vm.heap.elements.get(id) {
+            Some(ElementsKind::Empty) => (Some(id), 0),
+            Some(ElementsKind::PackedValues(slice)) => (Some(id), slice.len()),
+            _ => return false,
+        },
+    };
+    if len == 0 {
+        if vm.fuel != u64::MAX {
+            if vm.fuel <= NATIVE_WORK_PER_STEP {
+                return false;
+            }
+            let _ = vm.charge_work(NATIVE_WORK_PER_STEP);
+        }
+        let list = new_list_with_len(vm, 0);
+        let _ = protocol::settle_target(
+            vm,
+            host,
+            ReactionTarget::Promise(result_promise),
+            Ok(Value::from_object(list)),
+        );
+        return true;
+    }
+    let Some(elements_id) = elements_id else {
+        return false;
+    };
+    let Ok(len_u32) = u32::try_from(len) else {
+        return false;
+    };
+    let work = NATIVE_WORK_PER_STEP.saturating_mul(len as u64);
+    if vm.fuel != u64::MAX && vm.fuel <= work {
+        return false;
+    }
+    let Some(ElementsKind::PackedValues(slice)) = vm.heap.elements.get(elements_id) else {
+        return false;
+    };
+    for &item in slice {
+        if item.is_empty()
+            || (item.is_object() && !state::is_inline_plain_promise(vm, item, promise_proto))
+        {
+            return false;
+        }
+    }
+    if vm.fuel != u64::MAX {
+        let _ = vm.charge_work(work);
+    }
+    let values = new_list_with_len(vm, len);
+    let record = functions::alloc(
+        vm,
+        NativeSlots::Combinator {
+            kind,
+            values,
+            keys: None,
+            remaining: len_u32,
+            target: ReactionTarget::Promise(result_promise),
+        },
+        0,
+    );
+    vm.root_temp(record);
+    let Some(combinator) = record.as_object() else {
+        return false;
+    };
+    for index in 0..len_u32 {
+        let Some(item) = vm.heap.elements.get_elem(elements_id, index) else {
+            break;
+        };
+        let reaction = Reaction::Element { combinator, index };
+        if let Some(id) = item.as_object() {
+            state::react_to(vm, host, id, reaction);
+        } else {
+            super::jobs::enqueue(vm, host, super::jobs::Job::react(reaction, Ok(item)));
+        }
+    }
+    true
+}
+
 #[optimize(size)]
 fn combine(
     vm: &mut Vm,
@@ -411,8 +603,7 @@ fn combine(
         vm.root_temp(ctor);
         vm.root_temp(items);
         let capability = protocol::new_capability(vm, host, ctor)?;
-        let (resolve, reject) = protocol::capability_functions(vm, &capability);
-        let target = ReactionTarget::functions(resolve, reject);
+        let mut settle_target = capability.target;
         let outcome = (|| -> Result<(), Value> {
             let atom = vm.atoms.intern("resolve");
             let method =
@@ -422,6 +613,17 @@ fn combine(
                 return Err(caught_value(vm, &error));
             }
             vm.root_temp(method);
+            if !keyed
+                && let ReactionTarget::Promise(result_promise) = capability.target
+                && method.as_object() == vm.intrinsics.promise.resolve
+                && let Some(kind @ (CombinatorKind::All | CombinatorKind::AllSettled)) = kind
+                && try_combine_plain_array(vm, host, items, kind, result_promise)
+            {
+                return Ok(());
+            }
+            let (resolve, reject) = protocol::capability_functions(vm, &capability);
+            let target = ReactionTarget::functions(resolve, reject);
+            settle_target = target;
             let record = kind.map(|kind| {
                 let values = new_list(vm);
                 let keys = keyed.then(|| new_list(vm));
@@ -457,7 +659,7 @@ fn combine(
         })();
         if let Err(reason) = outcome {
             vm.root_temp(reason);
-            protocol::settle_target(vm, host, target, Err(reason))?;
+            protocol::settle_target(vm, host, settle_target, Err(reason))?;
         }
         Ok(capability.promise)
     })

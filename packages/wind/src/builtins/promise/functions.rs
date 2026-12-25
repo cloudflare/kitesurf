@@ -38,7 +38,7 @@ pub(super) fn alloc(vm: &mut Vm, slots: NativeSlots, length: i32) -> Value {
     Value::from_object(id)
 }
 
-fn slots_index(vm: &Vm, function: ObjectId) -> Option<u32> {
+pub(super) fn slots_index(vm: &Vm, function: ObjectId) -> Option<u32> {
     let header = vm.heap.header(function);
     let stateful = header.kind == ObjectKind::NativeFn && header.flags & FLAG_EXOTIC != 0;
     stateful.then(|| payload_index(&header))
