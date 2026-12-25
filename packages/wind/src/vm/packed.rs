@@ -91,7 +91,6 @@ packed! {
     neg_slow(value: Value, pc: u32) in ops;
     add_imm_slow(op: Opcode, source: Value, imm: i32, pc: u32) in ops;
     bitwise_slow(op: Opcode, left: Value, right: Value, pc: u32) in ops;
-    binary_const_slow(op: BinaryConstOp, left: Value, right: Value, pc: u32) in dispatch_cold;
     read_prop_ic(word: u32, object: Value, pc: u32) in ic;
     set_prop_ic(word: u32, target: Value, value: Value, pc: u32) in ic;
     get_elem_slow(object: Value, key: Value, key_slot: Option<usize>, pc: u32) in ic;
@@ -99,6 +98,37 @@ packed! {
     read_global(word: u32, pc: u32) in cold_ops;
     write_global(reg: u8, name: u16, pc: u32) in cold_ops;
     keep(kept: u8, pc: u32) in arguments;
+}
+
+#[inline(always)]
+fn prim_to_f64(value: Value) -> Option<f64> {
+    if value.is_i32() {
+        return Some(f64::from(value.as_i32_unchecked()));
+    }
+    if value.is_f64() {
+        return Some(value.as_f64_unchecked());
+    }
+    if value.is_undefined() {
+        return Some(f64::NAN);
+    }
+    if value.is_null() {
+        return Some(0.0);
+    }
+    if value.is_bool() {
+        return Some(if value.to_bits() == Value::TRUE.to_bits() {
+            1.0
+        } else {
+            0.0
+        });
+    }
+    None
+}
+
+#[inline(always)]
+fn add_non_string_prims(left: Value, right: Value) -> Option<Packed> {
+    let a = prim_to_f64(left)?;
+    let b = prim_to_f64(right)?;
+    Some(Packed::from_bits(Value::from_number(a + b).to_bits()))
 }
 
 #[inline(never)]
@@ -115,7 +145,29 @@ pub(super) fn add_slow(
             Err(error) => super::exception::raise_error(vm, pc, error).into(),
         };
     }
+    if let Some(packed) = add_non_string_prims(left, right) {
+        return packed;
+    }
     ops::add_slow(vm, host, left, right, pc).into()
+}
+
+/// Handles non-string primitive `+` with a constant before entering `dispatch_cold`.
+/// Leaves strings, objects, symbols, BigInts, and other ops to `binary_const_slow`.
+#[inline(never)]
+pub(super) fn binary_const_slow(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    op: BinaryConstOp,
+    left: Value,
+    right: Value,
+    pc: u32,
+) -> Packed {
+    if op == BinaryConstOp::Add
+        && let Some(packed) = add_non_string_prims(left, right)
+    {
+        return packed;
+    }
+    dispatch_cold::binary_const_slow(vm, host, op, left, right, pc).into()
 }
 
 #[inline(never)]
@@ -159,4 +211,39 @@ pub(super) fn read_upval_slow(vm: &mut Vm, index: usize, pc: u32) -> Packed {
 #[inline(never)]
 pub(super) fn write_upval_slow(vm: &mut Vm, index: usize, value: Value, pc: u32) -> Packed {
     dispatch_cold::write_upval_slow(vm, index, value, pc).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::eval_fresh;
+
+    #[test]
+    fn non_string_primitive_addition_matches_v8() {
+        let source = r#"
+            function three(a, b, c) { return a + b + c; }
+            function addConst(x) {
+                return [x + undefined, undefined + x, x + null, x + true].join(",");
+            }
+            let bigErr = "", symErr = "", calls = 0;
+            try { 1n + undefined; } catch (e) { bigErr = e.name; }
+            try { Symbol("s") + 1; } catch (e) { symErr = e.name; }
+            const objRes = { valueOf() { calls++; return 7; } } + undefined;
+            const out = [
+                three(10, 2), three(10, 2, 3),
+                undefined + 1, undefined + undefined, undefined + null, undefined + true,
+                5 + null, null + 5, Object.is(-0 + null, 0),
+                5 + true, 5 + false, 2147483647 + true,
+                null + null, true + true, 1.5 + true, 1.5 + null,
+                addConst(4),
+                undefined + "a", null + "a", true + "a",
+                bigErr, symErr, String(objRes) + ":" + calls,
+            ];
+            out.join("|")
+        "#;
+        assert_eq!(
+            eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}")),
+            "NaN|15|NaN|NaN|NaN|NaN|5|5|true|6|5|2147483648|0|2|2.5|1.5|NaN,NaN,4,5|\
+             undefineda|nulla|truea|TypeError|TypeError|NaN:1"
+        );
+    }
 }
