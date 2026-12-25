@@ -3,6 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::*;
+use crate::value::Value;
 use NormalizationForm::{Nfc, Nfd, Nfkc, Nfkd};
 const EMPTY: StringId = StringId::EMPTY;
 fn s(heap: &mut Heap, text: &str) -> StringId {

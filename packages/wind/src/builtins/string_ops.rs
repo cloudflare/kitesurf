@@ -25,7 +25,7 @@ use crate::string::{
     SHORT_ASCII, Text, check_string_limit, invalid_string_length, reserve_string_exact,
     reserve_string_units,
 };
-use crate::value::{StringId, Value};
+use crate::value::StringId;
 
 type JsResult<T> = Result<T, JsError>;
 type Bounds = Option<(u32, u32)>;
