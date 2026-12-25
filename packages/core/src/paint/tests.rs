@@ -52,6 +52,7 @@ mod scene_determinism;
 mod picture_costs;
 mod pixel_snapping;
 mod select_label_paint;
+mod strip_edges_paint;
 mod shared_image_urls;
 mod slotted_text;
 mod svg_geometry_properties;
