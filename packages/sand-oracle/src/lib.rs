@@ -37,12 +37,41 @@ impl FontMetrics for OracleFontMetrics {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MemStats {
+    pub peak_bytes: usize,
+    pub retained_bytes: usize,
+    pub allocs: u64,
+    pub alloc_bytes: u64,
+}
+
+pub trait MemHooks {
+    fn begin(&self) -> (usize, u64, u64);
+    fn end(&self, mark: (usize, u64, u64)) -> MemStats;
+}
+
+struct NoopMemHooks;
+
+impl MemHooks for NoopMemHooks {
+    fn begin(&self) -> (usize, u64, u64) {
+        (0, 0, 0)
+    }
+
+    fn end(&self, _mark: (usize, u64, u64)) -> MemStats {
+        MemStats::default()
+    }
+}
+
 pub struct TimedComparison {
     pub report: OracleReport,
     pub stylo_us: u64,
     pub sand_us: u64,
     pub sand_index_us: u64,
     pub sand_resolve_us: u64,
+    pub stylo_mem: MemStats,
+    pub sand_mem: MemStats,
+    pub sand_index_mem: MemStats,
+    pub sand_resolve_mem: MemStats,
     pub rules: usize,
     pub universal: usize,
     pub by_attr: usize,
@@ -54,10 +83,16 @@ pub fn compare_html(html: &str) -> OracleReport {
 }
 
 pub fn compare_html_timed(html: &str) -> TimedComparison {
+    compare_html_timed_with_mem(html, &NoopMemHooks)
+}
+
+pub fn compare_html_timed_with_mem(html: &str, mem: &dyn MemHooks) -> TimedComparison {
     let mut doc = Document::from_html(html);
+    let stylo_mark = mem.begin();
     let stylo_started = Instant::now();
     doc.resolve_styles();
     let stylo_us = elapsed_us(stylo_started);
+    let stylo_mem = mem.end(stylo_mark);
     let adapter = WaveDomAdapter::new(&doc);
     let media = WaveMediaEnv::from_viewport(doc.viewport());
     let fonts = OracleFontMetrics;
@@ -68,6 +103,7 @@ pub fn compare_html_timed(html: &str) -> TimedComparison {
     };
     let sheets = adapter.author_stylesheets();
     let author_refs: Vec<&str> = sheets.iter().map(String::as_str).collect();
+    let sand_mark = mem.begin();
     let idx_started = Instant::now();
     let presence = scan_doc_presence(&adapter);
     let index = build_rule_index_with_presence(
@@ -78,9 +114,28 @@ pub fn compare_html_timed(html: &str) -> TimedComparison {
         Some(&presence),
     );
     let sand_index_us = elapsed_us(idx_started);
+    let sand_index_mem = mem.end(sand_mark);
+    let res_mark = mem.begin();
     let res_started = Instant::now();
     let styles = resolve_document_with_index(&adapter, &index, &media, &fonts, &config);
     let sand_resolve_us = elapsed_us(res_started);
+    let sand_resolve_mem = mem.end(res_mark);
+    let sand_mem = MemStats {
+        peak_bytes: sand_index_mem.peak_bytes.max(
+            sand_index_mem
+                .retained_bytes
+                .saturating_add(sand_resolve_mem.peak_bytes),
+        ),
+        retained_bytes: sand_index_mem
+            .retained_bytes
+            .saturating_add(sand_resolve_mem.retained_bytes),
+        allocs: sand_index_mem
+            .allocs
+            .saturating_add(sand_resolve_mem.allocs),
+        alloc_bytes: sand_index_mem
+            .alloc_bytes
+            .saturating_add(sand_resolve_mem.alloc_bytes),
+    };
     let sand_us = sand_index_us.saturating_add(sand_resolve_us);
     let flags = format!(
         "{}{}{}{}",
@@ -103,6 +158,10 @@ pub fn compare_html_timed(html: &str) -> TimedComparison {
         sand_us,
         sand_index_us,
         sand_resolve_us,
+        stylo_mem,
+        sand_mem,
+        sand_index_mem,
+        sand_resolve_mem,
         rules,
         universal,
         by_attr,
