@@ -307,3 +307,57 @@ fn walk_function_rejects_preparsed_functions_in_debug_builds() {
         crate::parser::ast::FnId(skipped as u32),
     );
 }
+
+#[cfg(feature = "preparse_all")]
+#[test]
+fn preparse_all_keeps_iifes_eager_and_defers_small_scripts_evals_and_nested() {
+    let mut iife = crate::Engine::new().expect("engine");
+    assert_eq!(
+        iife.eval_script("(function () { return 1; })()")
+            .expect("iife"),
+        "1"
+    );
+    assert_eq!(iife.realm().vm.lazy_run_stats().0, 0);
+
+    let mut script = crate::Engine::new().expect("engine");
+    assert_eq!(
+        script
+            .eval_script("function f() { return 2; } f()")
+            .expect("script"),
+        "2"
+    );
+    assert_eq!(script.realm().vm.lazy_run_stats().0, 1);
+    assert_eq!(script.realm().vm.lazy_run_stats().1, 1);
+
+    let mut indirect = crate::Engine::new().expect("engine");
+    assert_eq!(
+        indirect
+            .eval_script("(0, eval)('function g() { return 3; } g()')")
+            .expect("indirect"),
+        "3"
+    );
+    assert!(indirect.realm().vm.lazy_run_stats().0 >= 1);
+    assert!(indirect.realm().vm.lazy_run_stats().1 >= 1);
+
+    let mut direct = crate::Engine::new().expect("engine");
+    assert_eq!(
+        direct
+            .eval_script("let x = 4; eval('function h() { return x; } h()')")
+            .expect("direct"),
+        "4"
+    );
+    assert!(direct.realm().vm.lazy_run_stats().0 >= 1);
+    assert!(direct.realm().vm.lazy_run_stats().1 >= 1);
+
+    let mut nested = crate::Engine::new().expect("engine");
+    assert_eq!(
+        nested
+            .eval_script(
+                "function outer() { function inner() { return 5; } return inner(); } outer()"
+            )
+            .expect("nested"),
+        "5"
+    );
+    assert_eq!(nested.realm().vm.lazy_run_stats().0, 2);
+    assert_eq!(nested.realm().vm.lazy_run_stats().1, 2);
+}

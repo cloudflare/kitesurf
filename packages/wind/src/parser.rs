@@ -251,6 +251,8 @@ pub(crate) struct Parser<'a> {
     pub(crate) proposals: bool,
     pub(crate) skip_lazy_blocks: bool,
     pub(crate) preparse_min_bytes: u32,
+    #[cfg(feature = "preparse_all")]
+    pub(crate) preparse_nested_only: bool,
     pub(crate) in_direct_eval: bool,
     pub(crate) lazy_refs: Option<Box<LazyRefs>>,
     pub(crate) lazy_depth: u32,
@@ -317,6 +319,8 @@ pub(crate) struct EvalRules {
     pub(crate) proposals: bool,
     pub(crate) skip_lazy_blocks: bool,
     pub(crate) preparse_min_bytes: u32,
+    #[cfg(feature = "preparse_all")]
+    pub(crate) preparse_nested_only: bool,
     pub(crate) in_direct_eval: bool,
     pub(crate) in_indirect_eval: bool,
 }
@@ -347,6 +351,10 @@ fn parse_script_inner(
     parser.ctx.await_reserved |= rules.await_reserved;
     parser.ctx.yield_reserved |= rules.yield_reserved;
     parser.preparse_min_bytes = preparse::rules_min_bytes(&rules, source.len());
+    #[cfg(feature = "preparse_all")]
+    {
+        parser.preparse_nested_only = rules.preparse_nested_only;
+    }
     parser.eval_privates = rules.privates;
     parser.decode_surrogates = rules.decode_surrogates;
     parser.proposals = rules.proposals;
@@ -463,6 +471,8 @@ impl<'a> Parser<'a> {
             proposals: false,
             skip_lazy_blocks: false,
             preparse_min_bytes: 0,
+            #[cfg(feature = "preparse_all")]
+            preparse_nested_only: false,
             in_direct_eval: false,
             lazy_refs: None,
             lazy_depth: 0,

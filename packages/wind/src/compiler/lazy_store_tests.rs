@@ -659,9 +659,8 @@ fn immediate_call_apply_bind_and_sequence_compile_eagerly() {
         let mut lazy = crate::Engine::new().expect("lazy");
         lazy.realm_mut().vm.enable_lazy_compilation(0);
         assert_eq!(lazy.eval_script(source).expect(source), expected);
-        assert_eq!(
-            lazy.realm().vm.lazy_run_stats(),
-            (0, 0, 0),
+        assert!(
+            cfg!(feature = "preparse_all") || lazy.realm().vm.lazy_run_stats() == (0, 0, 0),
             "source {source}"
         );
     }

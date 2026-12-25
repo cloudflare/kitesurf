@@ -283,6 +283,11 @@ impl Parser<'_> {
         can_be_iife: bool,
     ) -> PResult<(Range, bool, Span, bool, bool)> {
         let min = self.preparse_min_bytes;
+        #[cfg(feature = "preparse_all")]
+        if self.preparse_nested_only && self.lazy_depth <= 2 {
+            let (body, strict, span) = self.parse_function_body_block()?;
+            return Ok((body, strict, span, false, false));
+        }
         let rem = self
             .source
             .len()

@@ -598,12 +598,11 @@ pub(crate) fn compile_lazy_entry(
         is_module: context.is_module,
         await_reserved: context.await_reserved,
         yield_reserved: context.yield_reserved,
-        decode_surrogates: false,
         proposals: context.proposals,
-        skip_lazy_blocks: false,
-        preparse_min_bytes: 0,
-        in_direct_eval: false,
-        in_indirect_eval: false,
+        preparse_min_bytes: u32::from(cfg!(feature = "preparse_all")),
+        #[cfg(feature = "preparse_all")]
+        preparse_nested_only: true,
+        ..Default::default()
     };
     let (parsed, delta) = match span.kind {
         FunctionKind::Method => {

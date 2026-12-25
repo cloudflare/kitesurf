@@ -543,7 +543,7 @@ fn immediate_call_arguments_and_single_function_scripts_compile_at_once() {
         "7"
     );
     let (created, compiled, _) = engine.realm().vm.lazy_run_stats();
-    assert_eq!((created, compiled), (0, 0));
+    assert!(cfg!(feature = "preparse_all") || (created, compiled) == (0, 0));
 
     let mut realm = Realm::new().expect("realm");
     realm.vm.enable_lazy_compilation(0);

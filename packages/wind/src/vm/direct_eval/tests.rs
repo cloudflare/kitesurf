@@ -250,7 +250,7 @@ fn large_direct_eval_defers_functions_and_small_stays_eager() {
     let mut engine = lazy_engine();
     assert_eq!(engine.eval_script(small).expect("small direct eval"), "5");
     let (created, _, _) = engine.realm().vm.lazy_run_stats();
-    assert_eq!(created, 0);
+    assert!(cfg!(feature = "preparse_all") || created == 0);
 
     let pad = "/* pad */ ".repeat(600);
     let source = format!(
@@ -271,7 +271,7 @@ fn large_direct_eval_defers_functions_and_small_stays_eager() {
     );
     assert_eq!(engine.eval_script(&source).expect("small eval"), "5");
     let (created, _, _) = engine.realm().vm.lazy_run_stats();
-    assert_eq!(created, 0);
+    assert!(cfg!(feature = "preparse_all") || created == 0);
 
     let mut engine = crate::Engine::new().expect("engine");
     engine.realm_mut().vm.enable_lazy_compilation(256);

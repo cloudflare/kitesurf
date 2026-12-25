@@ -23,6 +23,7 @@ default = [
 annex-b = []
 gc_zeal = []
 lazy_sweep_zeal = []
+preparse_all = []
 intl = ["local-unicode-normalize"]
 local-unicode-normalize = ["dep:icu_normalizer"]
 local-date-parse = []
