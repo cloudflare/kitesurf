@@ -5,7 +5,7 @@
 //! Strings remember the atom they had as a property key. Scripts look up the same few strings
 //! again and again, and finding an atom means reading the whole text twice.
 
-use super::ascii::NO_ATOM;
+use super::ascii::{JsStringData, NO_ATOM};
 use super::StringArena;
 use crate::atom::Atom;
 use crate::value::{StringId, Value};
@@ -18,6 +18,81 @@ impl StringArena {
             None => self.get(id)?.atom(),
             known => known,
         }
+    }
+
+    /// Compares two strings in one arena lookup, returning `(Some(eq), min_len)` when no
+    /// long-string work check is due (`min_len <= 256` or static), or `(None, min_len)`.
+    #[inline(always)]
+    pub(crate) fn same_text_with_work(
+        &self,
+        left: StringId,
+        right: StringId,
+    ) -> (Option<bool>, u32) {
+        if left == right {
+            return (Some(true), 0);
+        }
+        if !left.is_gc_managed() && !right.is_gc_managed() {
+            return (Some(false), 1);
+        }
+        if !left.is_gc_managed() || !right.is_gc_managed() {
+            return (Some(self.same_text(left, right)), 1);
+        }
+        let (Some(a), Some(b)) = (self.get(left), self.get(right)) else {
+            return (
+                Some(self.get(left).is_none() && self.get(right).is_none()),
+                0,
+            );
+        };
+        if let (
+            JsStringData::AsciiShort {
+                hi: ah, bytes: ab, ..
+            },
+            JsStringData::AsciiShort {
+                hi: bh, bytes: bb, ..
+            },
+        ) = (a, b)
+        {
+            let alen = u32::from(ah >> 4);
+            let blen = u32::from(bh >> 4);
+            return (Some(alen == blen && ab == bb), alen.min(blen));
+        }
+        let packed = self.same_text_with_work_other(left, right, a, b);
+        let min_len = (packed >> 2) as u32;
+        match packed & 3 {
+            0 => (Some(false), min_len),
+            1 => (Some(true), min_len),
+            _ => (None, min_len),
+        }
+    }
+
+    /// Out-of-line comparison for non-`AsciiShort` GC strings packed into one `u64` register
+    /// (`(min_len << 2) | tag`: 0 = false, 1 = true, 2 = long) to avoid shadow-stack sret.
+    #[inline(never)]
+    fn same_text_with_work_other(
+        &self,
+        left: StringId,
+        right: StringId,
+        a: &JsStringData,
+        b: &JsStringData,
+    ) -> u64 {
+        let alen = a.len();
+        let blen = b.len();
+        let min_len = alen.min(blen);
+        if min_len > 256 {
+            return (u64::from(min_len) << 2) | 2;
+        }
+        if alen != blen {
+            return u64::from(min_len) << 2;
+        }
+        let (ah, bh) = (a.stored_hash(), b.stored_hash());
+        if ah != 0 && bh != 0 && ah != bh {
+            return u64::from(min_len) << 2;
+        }
+        let eq = match (self.data_text(a), self.data_text(b)) {
+            (Some(a), Some(b)) => a.eq_text(b),
+            _ => self.code_units(left) == self.code_units(right),
+        };
+        (u64::from(min_len) << 2) | u64::from(eq)
     }
 
     /// Notes the atom that the text of `id` has in the table of this VM.

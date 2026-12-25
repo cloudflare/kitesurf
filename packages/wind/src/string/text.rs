@@ -282,7 +282,7 @@ impl StringArena {
     }
 
     #[inline(always)]
-    fn data_text<'a>(&'a self, data: &'a JsStringData) -> Option<Text<'a>> {
+    pub(super) fn data_text<'a>(&'a self, data: &'a JsStringData) -> Option<Text<'a>> {
         if let Some(bytes) = data.ascii_bytes() {
             return Some(Text::Latin1(bytes));
         }

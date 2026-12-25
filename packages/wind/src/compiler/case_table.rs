@@ -7,7 +7,7 @@
 
 use crate::compiler::bytecode::{Opcode, TYPEOF_SWITCH_TABLE, encode_abx, encode_sjx};
 use crate::compiler::emit::{Fixup, FixupKind, FuncCtx};
-use crate::error::{JsError, Span};
+use crate::error::Span;
 use crate::string::StringArena;
 use crate::value::{StringId, Value};
 
@@ -43,30 +43,56 @@ pub(crate) fn case_hash(strings: &StringArena, value: Value) -> u32 {
     }
 }
 
+/// Tracks remaining fuel and remainder while probing a `Switch` table without indirect
+/// closures or `JsError` construction on each case comparison.
+pub(crate) struct CaseFuel {
+    pub(crate) fuel: u64,
+    pub(crate) remainder: u64,
+}
+
+impl CaseFuel {
+    #[inline(always)]
+    fn charge(&mut self, units: u32) -> bool {
+        let fuel = self.fuel;
+        if fuel == u64::MAX {
+            return true;
+        }
+        let total = self.remainder.wrapping_add(u64::from(units));
+        self.remainder = total & (crate::vm::NATIVE_WORK_PER_STEP - 1);
+        let steps = total / crate::vm::NATIVE_WORK_PER_STEP;
+        if fuel <= steps {
+            self.fuel = 0;
+            return false;
+        }
+        self.fuel = fuel - steps;
+        true
+    }
+}
+
 /// Finds the slot of the case that is strictly equal to `value`. It runs no code of the page,
 /// and a text that has no hash yet gets one, so the next search for it is short.
 pub(crate) fn find_case(
     strings: &mut StringArena,
     slots: &[Value],
     value: Value,
-    charge: &mut dyn FnMut(u64) -> Result<(), JsError>,
-) -> Result<Option<usize>, JsError> {
+    charge: &mut CaseFuel,
+) -> Option<Option<usize>> {
     let Some(mut key) = strict_key(value) else {
-        return Ok(None);
+        return Some(None);
     };
     if let Some(id) = value.as_string() {
         if strings.known_hash(id) == 0 && strings.len(id) > LONG_TEXT {
             for (index, &case) in slots.iter().enumerate() {
-                if is_same_charged(strings, case, value, &mut *charge)? {
-                    return Ok(Some(index));
+                if is_same_charged(strings, case, value, charge)? {
+                    return Some(Some(index));
                 }
             }
-            return Ok(None);
+            return Some(None);
         }
         key = Value::from_string(text_key(strings, id));
     }
-    let slot = find_slot_charged(strings, slots, key, &mut *charge)?;
-    Ok(slot.filter(|&slot| !slots[slot].is_empty()))
+    let slot = find_slot_charged(strings, slots, key, charge)?;
+    Some(slot.filter(|&slot| !slots[slot].is_empty()))
 }
 
 /// Returns the slot of `key`, or the free slot where the search for it ends. A damaged table can
@@ -83,17 +109,17 @@ fn find_slot_charged(
     strings: &mut StringArena,
     slots: &[Value],
     key: Value,
-    charge: &mut dyn FnMut(u64) -> Result<(), JsError>,
-) -> Result<Option<usize>, JsError> {
+    charge: &mut CaseFuel,
+) -> Option<Option<usize>> {
     let start = case_hash(strings, key) as usize;
     let mask = slots.len().wrapping_sub(1);
     for step in 0..slots.len() {
         let slot = start.wrapping_add(step) & mask;
-        if slots[slot].is_empty() || is_same_charged(strings, slots[slot], key, &mut *charge)? {
-            return Ok(Some(slot));
+        if slots[slot].is_empty() || is_same_charged(strings, slots[slot], key, charge)? {
+            return Some(Some(slot));
         }
     }
-    Ok(None)
+    Some(None)
 }
 
 fn is_same(strings: &StringArena, case: Value, key: Value) -> bool {
@@ -103,22 +129,24 @@ fn is_same(strings: &StringArena, case: Value, key: Value) -> bool {
     case.to_bits() == key.to_bits()
 }
 
+#[inline(always)]
 fn is_same_charged(
-    strings: &mut StringArena,
+    strings: &StringArena,
     case: Value,
     key: Value,
-    charge: &mut dyn FnMut(u64) -> Result<(), JsError>,
-) -> Result<bool, JsError> {
+    charge: &mut CaseFuel,
+) -> Option<bool> {
     if case.to_bits() == key.to_bits() {
-        return Ok(true);
+        return Some(true);
     }
-    if let (Some(case), Some(key)) = (case.as_string(), key.as_string()) {
-        let len = strings.len(case);
-        let klen = strings.len(key);
-        charge(u64::from(len.min(klen)).max(1))?;
-        return Ok(strings.same_text(case, key));
+    let (Some(case), Some(key)) = (case.as_string(), key.as_string()) else {
+        return Some(false);
+    };
+    let (eq, min_len) = strings.same_text_with_work(case, key);
+    if !charge.charge(min_len.max(1)) {
+        return None;
     }
-    Ok(false)
+    Some(eq.unwrap_or_else(|| strings.same_text(case, key)))
 }
 
 /// Equal texts have to start at the same slot. A single character has a fixed id in place of a
@@ -242,7 +270,11 @@ mod tests {
     }
 
     fn find(strings: &mut StringArena, slots: &[Value], value: Value) -> Option<usize> {
-        find_case(strings, slots, value, &mut |_| Ok::<(), JsError>(())).expect("charge")
+        let mut fuel = CaseFuel {
+            fuel: u64::MAX,
+            remainder: 0,
+        };
+        find_case(strings, slots, value, &mut fuel).expect("charge")
     }
 
     #[test]
@@ -309,5 +341,44 @@ mod tests {
         assert!(strings.text(rope).is_none(), "the rope is still one");
         let other = strings.rope(rope, half);
         assert_eq!(find(&mut strings, &slots, Value::from_string(other)), None);
+    }
+
+    #[test]
+    fn case_fuel_charges_exact_steps_and_exhausts() {
+        let mut strings = StringArena::new();
+        let cases = [
+            text(&mut strings, &"a".repeat(32)),
+            text(&mut strings, &"b".repeat(32)),
+            text(&mut strings, &"c".repeat(32)),
+            text(&mut strings, &"d".repeat(32)),
+        ];
+        let slots = table(&mut strings, &cases);
+        let whole = strings.intern_str(&format!("<{}>", "c".repeat(32)));
+        let probe = Value::from_string(strings.slice_view(whole, 1, 32));
+        let mut fuel = CaseFuel {
+            fuel: 10,
+            remainder: 0,
+        };
+        let found = find_case(&mut strings, &slots, probe, &mut fuel).expect("ok");
+        assert_eq!(found.map(|slot| slots[slot]), Some(cases[2]));
+        let spent = 10 - fuel.fuel;
+        assert!(spent >= 1);
+        let mut tight = CaseFuel {
+            fuel: spent,
+            remainder: 0,
+        };
+        assert_eq!(find_case(&mut strings, &slots, probe, &mut tight), None);
+        assert_eq!(tight.fuel, 0);
+        let mut enough = CaseFuel {
+            fuel: spent + 1,
+            remainder: 0,
+        };
+        assert_eq!(
+            find_case(&mut strings, &slots, probe, &mut enough)
+                .expect("enough")
+                .map(|slot| slots[slot]),
+            Some(cases[2])
+        );
+        assert_eq!(enough.fuel, 1);
     }
 }

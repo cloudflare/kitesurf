@@ -307,17 +307,12 @@ pub(crate) fn string_eq_checked(
     left: StringId,
     right: StringId,
 ) -> Result<bool, JsError> {
-    if left == right {
-        return Ok(true);
+    let (eq, min_len) = vm.heap.strings.same_text_with_work(left, right);
+    if let Some(equal) = eq {
+        return Ok(equal);
     }
-    if !left.is_gc_managed() && !right.is_gc_managed() {
-        return Ok(false);
-    }
-    if vm.fuel != u64::MAX && left.is_gc_managed() && right.is_gc_managed() {
-        let work = string_compare_work(vm.heap.strings.len(left), vm.heap.strings.len(right));
-        if work > 0 {
-            vm.charge_work(work)?;
-        }
+    if vm.fuel != u64::MAX {
+        vm.charge_work(u64::from(min_len))?;
     }
     Ok(vm.heap.strings.same_text(left, right))
 }
