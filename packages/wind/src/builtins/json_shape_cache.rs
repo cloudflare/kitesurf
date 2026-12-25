@@ -39,6 +39,7 @@ pub(super) struct CachedShape {
     pub(super) class: SlabClass,
     pub(super) count: u8,
     pub(super) has_proto: bool,
+    ident_mask: u8,
     pub(super) first_atom: Atom,
     offsets: [(u8, u8); MAX_CACHED_PROPS],
     pub(super) child_hints: [ShapeHint; MAX_CACHED_PROPS],
@@ -135,6 +136,57 @@ impl ShapeCache {
         }
         KeyMatch::Miss
     }
+    #[cold]
+    #[inline(never)]
+    #[rustfmt::skip]
+    pub(super) fn match_js_key_at(
+        &self, slot_idx: u8, expected: ShapeId, index: usize, bytes: &[u8], pos: usize,
+    ) -> KeyMatch {
+        let Some(entry) = self.slots.get(usize::from(slot_idx)).and_then(|s| s.as_ref()) else {
+            return KeyMatch::Miss; };
+        if entry.shape != expected || index >= usize::from(entry.count) { return KeyMatch::Miss; }
+        if bytes.get(pos) == Some(&b'"') {
+            return self.match_key_at(slot_idx, expected, index, bytes, pos);
+        }
+        let key_colon = key_colon(entry, index);
+        let len = key_colon.len();
+        let raw = &key_colon[1..len - 2];
+        if bytes.get(pos) == Some(&b'\'') {
+            let start = pos + 1; let after = start + raw.len() + 1;
+            if bytes.get(start..start + raw.len()) != Some(raw)
+                || bytes.get(after - 1) != Some(&b'\'') { return KeyMatch::Miss; }
+            return if bytes.get(after) == Some(&b':') { KeyMatch::Colon(after + 1) }
+                else { KeyMatch::KeyOnly(after) };
+        }
+        if (entry.ident_mask & (1u8 << index)) == 0 { return KeyMatch::Miss; }
+        let Some(slice) = bytes.get(pos..pos + raw.len()) else { return KeyMatch::Miss; };
+        if !fast_bytes_eq(slice, raw) { return KeyMatch::Miss; }
+        let after = pos + raw.len();
+        match bytes.get(after) {
+            Some(&b':') => KeyMatch::Colon(after + 1),
+            Some(&n) if n < 0x80
+                && !(n.is_ascii_alphanumeric() || n == b'_' || n == b'$' || n == b'\\') =>
+                KeyMatch::KeyOnly(after),
+            _ => KeyMatch::Miss,
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    #[rustfmt::skip]
+    pub(super) fn lookup_js_after_first(
+        &self, first: Atom, bytes: &[u8], pos: usize,
+    ) -> Option<(u8, ShapeId)> {
+        let bucket = ((first.as_u32() as usize) & (BUCKETS - 1)) * 2;
+        for offset in 0..2 {
+            let slot_idx = bucket + offset;
+            let Some(entry) = self.slots[slot_idx].as_ref() else { continue; };
+            if entry.count < 2 || !entry.shape.is_dynamic() || entry.first_atom != first {
+                continue; }
+            if !matches!(self.match_js_key_at(slot_idx as u8, entry.shape, 1, bytes, pos),
+                KeyMatch::Miss) { return Some((slot_idx as u8, entry.shape)); }
+        }
+        None
+    }
 
     pub(super) fn lookup_after_first(
         &self,
@@ -190,6 +242,7 @@ impl ShapeCache {
             class,
             count: count as u8,
             has_proto: false,
+            ident_mask: 0,
             first_atom: first,
             offsets: [(0, 0); MAX_CACHED_PROPS],
             child_hints: [ShapeHint::NONE; MAX_CACHED_PROPS],
@@ -214,6 +267,7 @@ impl ShapeCache {
             cached.key_bytes[text_end + 1] = b':';
             cached.offsets[index] = (used as u8, len as u8);
             cached.has_proto |= text == "__proto__";
+            cached.ident_mask |= (is_ascii_ident(text.as_bytes()) as u8) << index;
             used += len;
         }
         let slot_idx = if self.slots[bucket].is_none() {
@@ -301,4 +355,10 @@ fn fast_bytes_eq(a: &[u8], b: &[u8]) -> bool {
 fn is_plain_ascii_key(text: &str) -> bool {
     text.bytes()
         .all(|byte| (0x20..0x80).contains(&byte) && byte != b'"' && byte != b'\\')
+}
+
+#[rustfmt::skip]
+fn is_ascii_ident(bytes: &[u8]) -> bool {
+    bytes.first().is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_' || *b == b'$')
+        && bytes[1..].iter().all(|&c| c.is_ascii_alphanumeric() || c == b'_' || c == b'$')
 }

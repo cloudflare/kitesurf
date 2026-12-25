@@ -15,6 +15,7 @@ use crate::shape::PropertyFlags;
 use crate::string::EvalSource;
 use crate::value::{ChunkId, StringId, SymbolId, Value};
 
+use crate::builtins::json_codec::{is_ws, skip_ws_and_comments};
 use crate::compiler::lazy_store::{EvalLazy, MIN_LAZY_EVAL_SOURCE};
 use crate::parser::ast::Program;
 use crate::vm::eval_scope::{EvalScope, parse_eval_scope};
@@ -338,86 +339,71 @@ fn declare_eval_functions(
 const MAX_OUTER_PARENS: usize = 8;
 const MAX_LITERAL_NATIVE_DEPTH: u32 = 64;
 
-fn trim_json_ws(bytes: &[u8], mut start: usize, mut end: usize) -> (usize, usize) {
-    while start < end && matches!(bytes[start], b' ' | b'\t' | b'\n' | b'\r') {
-        start += 1;
-    }
-    while end > start && matches!(bytes[end - 1], b' ' | b'\t' | b'\n' | b'\r') {
-        end -= 1;
-    }
-    (start, end)
-}
-
-/// Strips outer JSON whitespace, trailing semicolons, and balanced `(...)` pairs so bare
-/// `{...}` blocks and non-literal scripts bail out in O(1) before invoking `json_codec`.
-fn peel_json_literal(text: &str) -> Option<core::ops::Range<usize>> {
-    let bytes = text.as_bytes();
-    let (mut start, mut end) = trim_json_ws(bytes, 0, bytes.len());
-    while end > start && bytes[end - 1] == b';' {
-        (_, end) = trim_json_ws(bytes, start, end - 1);
-    }
+#[rustfmt::skip]
+fn is_literal_candidate_bytes(bytes: &[u8]) -> bool {
+    let Some(mut pos) = skip_ws_and_comments(bytes, 0) else { return false; };
     let mut parens = 0usize;
-    while parens < MAX_OUTER_PARENS
-        && end - start >= 2
-        && bytes[start] == b'('
-        && bytes[end - 1] == b')'
-    {
+    while parens < MAX_OUTER_PARENS && bytes.get(pos) == Some(&b'(') {
         parens += 1;
-        (start, end) = trim_json_ws(bytes, start + 1, end - 1);
+        pos = match skip_ws_and_comments(bytes, pos + 1) { Some(p) => p, None => return false };
     }
-    if start >= end {
-        return None;
-    }
-    let slice = &bytes[start..end];
-    let first = slice[0];
-    let last = slice[slice.len() - 1];
-    let ok = match first {
-        b'[' => last == b']',
-        b'{' => parens > 0 && last == b'}',
-        b'"' => parens > 0 && last == b'"' && slice.len() >= 2,
-        b't' => parens > 0 && slice == b"true",
-        b'f' => parens > 0 && slice == b"false",
-        b'n' => parens > 0 && slice == b"null",
-        b'-' | b'0'..=b'9' => parens > 0 && last.is_ascii_digit(),
+    match bytes.get(pos) {
+        Some(&b'[') => parens > 0 || bytes.iter().rev().copied().find(|&b| !is_ws(b)) != Some(b')'),
+        Some(&b'{') if parens > 0 => {
+            let Some(mut p) = skip_ws_and_comments(bytes, pos + 1) else { return false; };
+            let Some(&first) = bytes.get(p) else { return false; };
+            if matches!(first, b'}' | b'"' | b'\'') { return true; }
+            if !(first.is_ascii_alphabetic() || first == b'_' || first == b'$') { return false; }
+            p += 1;
+            while bytes.get(p)
+                .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$') { p += 1; }
+            let Some(p) = skip_ws_and_comments(bytes, p) else { return false; };
+            bytes.get(p) == Some(&b':')
+        }
+        Some(&b'f') if parens > 0 => bytes.get(pos..).is_some_and(|r| r.starts_with(b"false")),
+        Some(b'"' | b'\'' | b't' | b'n' | b'-' | b'0'..=b'9') if parens > 0 => true,
         _ => false,
-    };
-    ok.then_some(start..end)
+    }
 }
 
 /// Evaluates a JSON-shaped literal directly into `vm.heap`, returning `None` on any syntax
 /// or limit outside the fast path so the JS parser and compiler run unchanged.
+#[rustfmt::skip]
 fn try_parse_literal(vm: &mut Vm, text: &str, known_ascii: bool) -> Option<Result<Value, JsError>> {
-    if vm.installing_builtins
-        || vm.frames.len() >= crate::vm::frame::MAX_CALL_DEPTH
-        || vm.native_depth >= MAX_LITERAL_NATIVE_DEPTH
-    {
-        return None;
-    }
-    let range = peel_json_literal(text)?;
-    let inner = &text[range];
-    if !known_ascii && crate::names::has_stand_in(inner) {
-        return None;
-    }
-    let value = crate::builtins::json_codec::json_parse_js_literal(vm, inner).ok()?;
+    try_parse_literal_bytes(vm, Some(text), text.as_bytes(), known_ascii)
+}
+#[rustfmt::skip]
+fn try_parse_literal_bytes(vm: &mut Vm, input: Option<&str>, bytes: &[u8], known_ascii: bool)
+    -> Option<Result<Value, JsError>> {
+    if vm.installing_builtins || vm.frames.len() >= crate::vm::frame::MAX_CALL_DEPTH
+        || vm.native_depth >= MAX_LITERAL_NATIVE_DEPTH { return None; }
+    if !is_literal_candidate_bytes(bytes) { return None; }
+    if !known_ascii && crate::names::has_stand_in(input?) { return None; }
+    let value = crate::builtins::json_codec::json_parse_js_literal_bytes(vm, input, bytes).ok()?;
     vm.clear_pending_thrown();
-    if vm.fuel != u64::MAX
-        && let Err(err) = vm.charge_work(inner.len() as u64)
-    {
+    if vm.fuel != u64::MAX && let Err(err) = vm.charge_work(bytes.len() as u64) {
         return Some(Err(err));
     }
     Some(Ok(value))
 }
 
 /// Entry point for top-level scripts and `ks_eval_page` when source is already a `&str`.
-/// Roots VM state under `gc_zeal` when `peel_json_literal` matches and parsing may allocate.
+/// Roots VM state under `gc_zeal` when a literal candidate matches and parsing may allocate.
+#[rustfmt::skip]
 pub(super) fn try_eval_literal_str(vm: &mut Vm, text: &str) -> Option<Result<Value, JsError>> {
-    if cfg!(feature = "gc_zeal") && peel_json_literal(text).is_some() {
-        let base = vm.enter_roots();
-        let result = try_parse_literal(vm, text, false);
-        vm.exit_roots(base);
-        return result;
+    if cfg!(feature = "gc_zeal") && is_literal_candidate_bytes(text.as_bytes()) {
+        let base = vm.enter_roots(); let result = try_parse_literal(vm, text, false);
+        vm.exit_roots(base); return result;
     }
     try_parse_literal(vm, text, false)
+}
+
+#[rustfmt::skip]
+fn try_eval_short_ascii_rope(vm: &mut Vm, source_id: StringId) -> Option<Result<Value, JsError>> {
+    let len = vm.heap.strings.len(source_id) as usize;
+    if len == 0 || len > 512 { return None; }
+    let mut buf = [0u8; 512]; vm.heap.strings.copy_ascii(source_id, &mut buf[..len])?;
+    try_parse_literal_bytes(vm, None, &buf[..len], true)
 }
 
 /// Evaluates a direct-eval string as a JSON literal without promoting it to a shared source,
@@ -428,7 +414,7 @@ fn direct_source(
     source_id: StringId,
 ) -> ControlFlow<Result<Value, JsError>, (EvalSource, bool)> {
     if let Some(text) = vm.heap.strings.ascii_text(source_id) {
-        if peel_json_literal(text).is_some() {
+        if is_literal_candidate_bytes(text.as_bytes()) {
             let taken = vm.heap.strings.take_parse_text(source_id);
             let result = try_parse_literal(vm, taken.as_str(), true);
             vm.heap.strings.restore_parse_text(taken);
@@ -437,6 +423,9 @@ fn direct_source(
             }
         }
         return ControlFlow::Continue(vm.heap.strings.share_eval_source(source_id));
+    }
+    if let Some(result) = try_eval_short_ascii_rope(vm, source_id) {
+        return ControlFlow::Break(result);
     }
     let known_ascii = vm.heap.strings.is_ascii(source_id);
     let (text, decode_surrogates) = crate::parser::string_source(&vm.heap.strings, source_id);
@@ -455,7 +444,7 @@ fn indirect_source(
     source_id: StringId,
 ) -> ControlFlow<Result<Value, JsError>, (EvalSource, bool)> {
     if let Some(text) = vm.heap.strings.ascii_text(source_id) {
-        if peel_json_literal(text).is_some() {
+        if is_literal_candidate_bytes(text.as_bytes()) {
             let taken = vm.heap.strings.take_parse_text(source_id);
             let result = try_parse_literal(vm, taken.as_str(), true);
             vm.heap.strings.restore_parse_text(taken);
@@ -477,6 +466,9 @@ fn indirect_source(
             }
             _ => vm.heap.strings.share_eval_source(source_id),
         });
+    }
+    if let Some(result) = try_eval_short_ascii_rope(vm, source_id) {
+        return ControlFlow::Break(result);
     }
     let known_ascii = vm.heap.strings.is_ascii(source_id);
     let (text, decode_surrogates) = crate::parser::string_source(&vm.heap.strings, source_id);
