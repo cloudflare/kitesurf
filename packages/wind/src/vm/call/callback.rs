@@ -549,15 +549,15 @@ fn step_sort_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
     if (rounds & (TIER_UP_BACK_EDGES - 1)) == 0 || vm.heap.call_limit() == 0 {
         return false;
     }
-    let next_fuel = if vm.fuel == u64::MAX {
-        None
+    let fuel = vm.fuel;
+    let next_rem = if fuel == u64::MAX {
+        0
     } else {
         let total = vm.work_remainder.wrapping_add(ELEMENT_ACCESS_WORK);
-        let steps = total / NATIVE_WORK_PER_STEP;
-        if vm.fuel <= steps {
+        if fuel <= (total / NATIVE_WORK_PER_STEP) {
             return false;
         }
-        Some((vm.fuel - steps, total % NATIVE_WORK_PER_STEP))
+        total
     };
     let base = reg_base as usize;
     let frames_len = vm.frames.len();
@@ -571,17 +571,23 @@ fn step_sort_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
     {
         return false;
     }
-    let Some((left, right)) = sort.machine.step(less) else {
+    let Some(slice) = vm.regs.get_mut(base + 1..base + 3) else {
         return false;
     };
-    vm.tier_up.rounds = rounds;
-    if let Some((fuel, rem)) = next_fuel {
-        vm.fuel = fuel;
-        vm.work_remainder = rem;
+    let Ok(pair) = <&mut [Value; 2]>::try_from(slice) else {
+        return false;
+    };
+    if !sort.machine.step_into(less, pair) {
+        return false;
     }
-    if let Some([a, b]) = vm.regs.get_mut(base + 1..base + 3) {
-        *a = left;
-        *b = right;
+    vm.tier_up.rounds = rounds;
+    if fuel != u64::MAX {
+        if next_rem >= NATIVE_WORK_PER_STEP {
+            vm.fuel = fuel - (next_rem / NATIVE_WORK_PER_STEP);
+            vm.work_remainder = next_rem & (NATIVE_WORK_PER_STEP - 1);
+        } else {
+            vm.work_remainder = next_rem;
+        }
     }
     if extra != 0 {
         clear_sort_extra(vm, base + 3, base + 3 + extra);
@@ -695,14 +701,16 @@ fn run_sort_driver(
         let less = classify_sort_slow(guard.vm, host, value, callers)?;
         guard.vm.safe_point(host);
         guard.vm.tier_up.rounds = guard.vm.tier_up.rounds.wrapping_add(1);
-        let next = guard
+        let mut pair = [Value::UNDEFINED; 2];
+        let has_next = guard
             .vm
             .active_sort
             .as_deref_mut()
-            .and_then(|sort| sort.machine.step(less));
-        let Some((next_left, next_right)) = next else {
+            .is_some_and(|sort| sort.machine.step_into(less, &mut pair));
+        if !has_next {
             break;
-        };
+        }
+        let [next_left, next_right] = pair;
         if guard.vm.fuel != u64::MAX {
             charge_order_work(guard.vm)?;
         }
