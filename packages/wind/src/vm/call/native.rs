@@ -59,6 +59,7 @@ const MARKS: [(Owner, &[(&str, Shortcut)]); 23] = [
             ("String", Shortcut::STRING_CALL),
             ("parseInt", Shortcut::PARSE_INT),
             ("Number", Shortcut::NUMBER_CALL),
+            ("BigInt", Shortcut::BIGINT_CALL),
         ],
     ),
     (
@@ -623,6 +624,9 @@ pub(super) fn run_shortcut(
         }
         if shortcut == Shortcut::PARSE_INT {
             return date_string::parse_int_shortcut(vm, argc, first, second).to_bits();
+        }
+        if shortcut == Shortcut::BIGINT_CALL {
+            return shortcut::bigint_call(vm, argc, first).to_bits();
         }
         if let Some(method) = Method::of(shortcut.0) {
             let a = site_bits as u8;

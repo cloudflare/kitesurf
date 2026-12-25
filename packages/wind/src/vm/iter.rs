@@ -303,7 +303,7 @@ pub(crate) fn step_iter_fast(
     if iter_val.is_object() {
         return match step_object_iter(vm, word, payload, instr_pc) {
             0 => i32::MIN,
-            2 => 2,
+            step if step > 0 => step,
             _ => 0,
         };
     }

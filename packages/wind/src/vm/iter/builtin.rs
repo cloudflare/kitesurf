@@ -888,3 +888,96 @@ pub(in crate::vm) fn unpack_array_fast(
     }
     step
 }
+
+#[inline(always)]
+fn read_dense_typed_elem(bytes: &[u8], kind: u8, index: usize) -> Option<Value> {
+    match kind {
+        crate::realm::TYPED_UINT8 | crate::realm::TYPED_UINT8_CLAMPED => {
+            bytes.get(index).map(|&b| Value::from_i32(i32::from(b)))
+        }
+        crate::realm::TYPED_INT8 => bytes
+            .get(index)
+            .map(|&b| Value::from_i32(i32::from(b as i8))),
+        crate::realm::TYPED_INT16 => {
+            let off = index.checked_mul(2)?;
+            let raw: [u8; 2] = bytes.get(off..off.checked_add(2)?)?.try_into().ok()?;
+            Some(Value::from_i32(i32::from(i16::from_le_bytes(raw))))
+        }
+        crate::realm::TYPED_UINT16 => {
+            let off = index.checked_mul(2)?;
+            let raw: [u8; 2] = bytes.get(off..off.checked_add(2)?)?.try_into().ok()?;
+            Some(Value::from_i32(i32::from(u16::from_le_bytes(raw))))
+        }
+        crate::realm::TYPED_INT32 => {
+            let off = index.checked_mul(4)?;
+            let raw: [u8; 4] = bytes.get(off..off.checked_add(4)?)?.try_into().ok()?;
+            Some(Value::from_i32(i32::from_le_bytes(raw)))
+        }
+        crate::realm::TYPED_UINT32 => {
+            let off = index.checked_mul(4)?;
+            let raw: [u8; 4] = bytes.get(off..off.checked_add(4)?)?.try_into().ok()?;
+            Some(Value::from_u32(u32::from_le_bytes(raw)))
+        }
+        crate::realm::TYPED_FLOAT32 => {
+            let off = index.checked_mul(4)?;
+            let raw: [u8; 4] = bytes.get(off..off.checked_add(4)?)?.try_into().ok()?;
+            Some(Value::from_number(f64::from(f32::from_le_bytes(raw))))
+        }
+        crate::realm::TYPED_FLOAT64 => {
+            let off = index.checked_mul(8)?;
+            let raw: [u8; 8] = bytes.get(off..off.checked_add(8)?)?.try_into().ok()?;
+            Some(Value::from_f64(f64::from_le_bytes(raw)))
+        }
+        _ => None,
+    }
+}
+
+/// Steps an untouched `ArrayIterator` over a dense local fixed-length `TypedArray` in-loop.
+/// Detached, resized, external, BigInt, non-value, or exhausted iterators return `-1`.
+#[inline(never)]
+pub(super) fn step_typed_array_iter(
+    vm: &mut Vm,
+    base: usize,
+    iter_id: ObjectId,
+    val_reg: u8,
+    payload: u32,
+) -> i32 {
+    if Some(vm.heap.header(iter_id).shape) != vm.intrinsics.array_iterator_shape {
+        return -1;
+    }
+    let target = vm.heap.inline_value(iter_id, 0);
+    let Some(index) = vm.heap.inline_value(iter_id, 1).as_i32() else {
+        return -1;
+    };
+    if index < 0 || index == i32::MAX || vm.heap.inline_value(iter_id, 2).as_i32() != Some(1) {
+        return -1;
+    }
+    let Some(source) = target.as_object() else {
+        return -1;
+    };
+    let header = vm.heap.header(source);
+    if header.kind != ObjectKind::TypedArray {
+        return -1;
+    }
+    let fast = (header.payload >> 32) as u32;
+    if fast == 0 {
+        return -1;
+    }
+    let Some(bytes) = vm.heap.array_buffers.bytes_raw(fast >> 4) else {
+        return -1;
+    };
+    let Some(value) = read_dense_typed_elem(bytes, (fast & 0xF) as u8, index as usize) else {
+        return -1;
+    };
+    let step = 2 + super::super::sign_extend_24(payload) as i32 + ((payload >> 24) & 1) as i32;
+    if step <= 0 {
+        return -1;
+    }
+    let Some(slot) = vm.regs.get_mut(base + usize::from(val_reg)) else {
+        return -1;
+    };
+    vm.heap
+        .set_inline_value(iter_id, 1, Value::from_i32(index + 1));
+    *slot = value;
+    step
+}
