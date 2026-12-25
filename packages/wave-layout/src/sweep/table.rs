@@ -13,7 +13,6 @@ use crate::fc::table::{
     distribute_row_extra, edges, effective_table, fixed_cell_target, margin_edges, padding_edges,
     relative_offset_dir, relative_offset_table, resolve_fixed_columns, spanned_size, specified_px,
     table_edges, track_spacing, width_is_definite, Cell, Collapsed, Columns, FixedColumn,
-    Structure,
 };
 use crate::box_tree::{BoxKind, BoxTree};
 use crate::context::ConstraintSpace;
@@ -47,28 +46,85 @@ pub(super) trait ItemSizes {
     }
 }
 
-/// One cell of the grid, with the item that answers for it.
+/// One cell of the grid, with the item that answers for it. The grid bounds the spans by
+/// `MAX_SPAN` and the columns by `MAX_COLUMNS`, so a `u16` holds each of them.
 #[derive(Clone, Copy)]
 pub(super) struct CellPart {
-    pub(super) item: usize,
-    pub(super) row: usize,
-    pub(super) col: usize,
-    pub(super) row_span: usize,
-    pub(super) col_span: usize,
+    pub(super) item: u32,
+    pub(super) row: u32,
+    pub(super) col: u32,
+    pub(super) row_span: u16,
+    pub(super) col_span: u16,
+}
+
+impl CellPart {
+    /// The cell as `fc::table` sees it, for the edges of a collapsed border grid.
+    #[inline]
+    pub(super) fn as_cell(&self, box_id: BoxId) -> Cell {
+        Cell {
+            box_id,
+            row: self.row(),
+            col: self.col(),
+            row_span: self.row_span(),
+            col_span: self.col_span(),
+        }
+    }
+    #[inline]
+    pub(super) fn item(&self) -> usize {
+        self.item as usize
+    }
+    #[inline]
+    pub(super) fn row(&self) -> usize {
+        self.row as usize
+    }
+    #[inline]
+    pub(super) fn col(&self) -> usize {
+        self.col as usize
+    }
+    #[inline]
+    pub(super) fn row_span(&self) -> usize {
+        self.row_span as usize
+    }
+    #[inline]
+    pub(super) fn col_span(&self) -> usize {
+        self.col_span as usize
+    }
 }
 
 /// One row of the grid, with the item that answers for it and the item of its group, if any.
 #[derive(Clone, Copy)]
 pub(super) struct RowPart {
-    pub(super) item: usize,
-    pub(super) group: Option<usize>,
+    pub(super) item: u32,
+    /// The item of the group of the row, or `u32::MAX` when it has none.
+    pub(super) group: u32,
+}
+
+impl RowPart {
+    #[inline]
+    pub(super) fn item(&self) -> usize {
+        self.item as usize
+    }
+    #[inline]
+    pub(super) fn group(&self) -> Option<usize> {
+        if self.group == u32::MAX {
+            return None;
+        }
+        Some(self.group as usize)
+    }
 }
 
 /// One caption, with the item that answers for it and the side it sits on.
 #[derive(Clone, Copy)]
 pub(super) struct CaptionPart {
-    pub(super) item: usize,
+    pub(super) item: u32,
     pub(super) bottom: bool,
+}
+
+impl CaptionPart {
+    #[inline]
+    pub(super) fn item(&self) -> usize {
+        self.item as usize
+    }
 }
 
 /// What the kernel is told about one table besides its items.
@@ -154,7 +210,6 @@ pub(super) struct TableScratch {
     natural: Vec<f32>,
     first: Vec<Option<f32>>,
     cell_width: Vec<f32>,
-    cell_rect: Vec<PhysicalRect>,
     offsets: Vec<(f32, f32)>,
     row_start: Vec<usize>,
     row_order: Vec<usize>,
@@ -180,7 +235,6 @@ impl Default for TableScratch {
             natural: Vec::new(),
             first: Vec::new(),
             cell_width: Vec::new(),
-            cell_rect: Vec::new(),
             offsets: Vec::new(),
             row_start: Vec::new(),
             row_order: Vec::new(),
@@ -231,13 +285,13 @@ pub(super) fn layout(
     let collapsed = input.collapsed;
     let cell_of = |cell: &CellPart| Cell {
         box_id: input.table,
-        row: cell.row,
-        col: cell.col,
-        row_span: cell.row_span,
-        col_span: cell.col_span,
+        row: cell.row(),
+        col: cell.col(),
+        row_span: cell.row_span(),
+        col_span: cell.col_span(),
     };
     for cell in input.cells {
-        let s = sizes.style(cell.item);
+        let s = sizes.style(cell.item());
         if padding_edges(s, 0.0) != padding_edges(s, 100.0) {
             return Err(Refusal::PercentPadding);
         }
@@ -323,7 +377,6 @@ pub(super) fn layout(
         natural,
         first,
         cell_width,
-        cell_rect,
         offsets,
         row_start,
         row_order,
@@ -342,7 +395,7 @@ pub(super) fn layout(
     let mut top_total = 0.0f32;
     let mut bottom_total = 0.0f32;
     for (cap, rect) in input.captions.iter().zip(caption_rects.iter_mut()) {
-        let cs = sizes.style(cap.item);
+        let cs = sizes.style(cap.item());
         let p = padding_edges(cs, border_box_width);
         let b = edges(cs.border);
         let m = margin_edges(cs.margin, border_box_width);
@@ -353,7 +406,7 @@ pub(super) fn layout(
             None => auto_w.max(inset),
         };
         let offset = relative_offset_dir(cs, Some(border_box_width), table_block, style.direction);
-        let size = sizes.at(cap.item, width, None);
+        let size = sizes.at(cap.item(), width, None);
         out.questions[1] += 1;
         let height = size.block;
         let cursor = if cap.bottom {
@@ -397,32 +450,32 @@ pub(super) fn layout(
             };
         }
         for cell in input.cells {
-            if cell.row != 0 {
+            if cell.row() != 0 {
                 continue;
             }
-            let cs = sizes.style(cell.item);
+            let cs = sizes.style(cell.item());
             let p = padding_edges(cs, input.basis);
             let b = cell_border(cs, collapsed, &cell_of(cell));
             let inset = p[1] + p[3] + b[1] + b[3];
-            let end = (cell.col + cell.col_span).min(input.cols);
-            if cell.col >= end {
+            let end = (cell.col() + cell.col_span()).min(input.cols);
+            if cell.col() >= end {
                 continue;
             }
             let Some(target) = fixed_cell_target(cs, content_width, inset) else {
                 continue;
             };
-            if cell.col_span == 1 {
+            if cell.col_span() == 1 {
                 // CSS 2.1 §17.5.2.1: a column element width wins over a first-row cell width.
-                if let Some(slot) = slots.get_mut(cell.col) {
+                if let Some(slot) = slots.get_mut(cell.col()) {
                     if slot.is_none() {
                         apply_fixed_single_cell(cs, slot, target, inset);
                     }
                 }
                 continue;
             }
-            let span = end - cell.col;
+            let span = end - cell.col();
             let available = (target - sx * (span.saturating_sub(1) as f32)).max(0.0);
-            if let Some(span_slots) = slots.get_mut(cell.col..end) {
+            if let Some(span_slots) = slots.get_mut(cell.col()..end) {
                 distribute_fixed_span(span_slots, available, span);
             }
         }
@@ -441,7 +494,7 @@ pub(super) fn layout(
         input
             .cells
             .iter()
-            .map(|cell| spanned_size(widths, &[], cell.col, cell.col_span, sx)),
+            .map(|cell| spanned_size(widths, &[], cell.col(), cell.col_span(), sx)),
     );
 
     // The heights of the rows, in the order of `layout_table`.
@@ -458,7 +511,7 @@ pub(super) fn layout(
         .zip(rows.iter_mut())
         .zip(definite.iter_mut())
     {
-        let height = sizes.style(row.item).height;
+        let height = sizes.style(row.item()).height;
         if let LengthPctAuto::Percent(value) = height {
             *percent = value.max(0.0);
         } else if let Some(h) = height.resolve(block_basis).filter(|v| v.is_finite()) {
@@ -474,8 +527,8 @@ pub(super) fn layout(
     row_start.clear();
     row_start.resize(nrows + 1, 0);
     for cell in input.cells {
-        if cell.row < nrows {
-            if let Some(slot) = row_start.get_mut(cell.row + 1) {
+        if cell.row() < nrows {
+            if let Some(slot) = row_start.get_mut(cell.row() + 1) {
                 *slot += 1;
             }
         }
@@ -491,7 +544,7 @@ pub(super) fn layout(
     row_fill.clear();
     row_fill.extend(row_start.iter().take(nrows).copied());
     for (idx, cell) in input.cells.iter().enumerate() {
-        if let Some(fill) = row_fill.get_mut(cell.row) {
+        if let Some(fill) = row_fill.get_mut(cell.row()) {
             if let Some(order) = row_order.get_mut(*fill) {
                 *order = idx;
                 *fill += 1;
@@ -511,7 +564,7 @@ pub(super) fn layout(
                 continue;
             };
             let width = cell_width.get(idx).copied().unwrap_or(0.0);
-            let size = sizes.at(cell.item, width, None);
+            let size = sizes.at(cell.item(), width, None);
             out.questions[1] += 1;
             let height = size.block.max(0.0);
             if let Some(slot) = natural.get_mut(idx) {
@@ -520,7 +573,7 @@ pub(super) fn layout(
             if let Some(slot) = first.get_mut(idx) {
                 *slot = size.first_baseline;
             }
-            if cell.row_span == 1 {
+            if cell.row_span() == 1 {
                 if let Some(slot) = rows.get_mut(row_idx) {
                     *slot = slot.max(height);
                 }
@@ -528,12 +581,12 @@ pub(super) fn layout(
         }
     }
     for cell in input.cells {
-        if cell.row_span != 1 || cell.row >= nrows {
+        if cell.row_span() != 1 || cell.row() >= nrows {
             continue;
         }
-        let cs = sizes.style(cell.item);
+        let cs = sizes.style(cell.item());
         if let LengthPctAuto::Percent(percent) = cs.height {
-            if let Some(slot) = row_percent.get_mut(cell.row) {
+            if let Some(slot) = row_percent.get_mut(cell.row()) {
                 *slot = slot.max(percent);
             }
             continue;
@@ -550,18 +603,18 @@ pub(super) fn layout(
         } else {
             box_border_size(cs, h.max(0.0), inset)
         };
-        if let Some(slot) = rows.get_mut(cell.row) {
+        if let Some(slot) = rows.get_mut(cell.row()) {
             *slot = slot.max(border_box);
         }
-        if let Some(slot) = definite.get_mut(cell.row) {
+        if let Some(slot) = definite.get_mut(cell.row()) {
             *slot = true;
         }
     }
     for (idx, cell) in input.cells.iter().enumerate() {
-        if cell.row_span <= 1 {
+        if cell.row_span() <= 1 {
             continue;
         }
-        let (row, end) = (cell.row, (cell.row + cell.row_span).min(nrows));
+        let (row, end) = (cell.row(), (cell.row() + cell.row_span()).min(nrows));
         if row >= end {
             continue;
         }
@@ -584,9 +637,9 @@ pub(super) fn layout(
     // A row group with a height of its own shares the extra height out among its rows.
     let mut start = 0;
     while start < nrows {
-        let group = input.rows.get(start).and_then(|row| row.group);
+        let group = input.rows.get(start).and_then(|row| row.group());
         let mut end = start + 1;
-        while end < nrows && input.rows.get(end).and_then(|row| row.group) == group {
+        while end < nrows && input.rows.get(end).and_then(|row| row.group()) == group {
             end += 1;
         }
         if let Some(gid) = group {
@@ -672,13 +725,13 @@ pub(super) fn layout(
     let table_inline = specified_px(style.width);
     offsets.clear();
     offsets.extend(input.rows.iter().map(|row| {
-        let group = row.group.map(|g| sizes.style(g));
+        let group = row.group().map(|g| sizes.style(g));
         let (gx, gy) = group.map_or((0.0, 0.0), |s| {
             relative_offset_dir(s, table_inline, table_block, style.direction)
         });
         let group_block = group.and_then(|s| specified_px(s.height));
         let (rx, ry) = relative_offset_dir(
-            sizes.style(row.item),
+            sizes.style(row.item()),
             table_inline,
             group_block,
             style.direction,
@@ -686,15 +739,16 @@ pub(super) fn layout(
         (gx + rx, gy + ry)
     }));
 
-    cell_rect.clear();
-    cell_rect.extend(input.cells.iter().enumerate().map(|(idx, cell)| {
-        let (ox, oy) = offsets.get(cell.row).copied().unwrap_or((0.0, 0.0));
-        let x = col_x.get(cell.col).copied().unwrap_or(grid_x) + ox;
-        let y = row_y.get(cell.row).copied().unwrap_or(grid_top + sy) + oy;
-        let cs = sizes.style(cell.item);
-        let row_def = definite.get(cell.row).copied().unwrap_or(false);
+    out.rects.clear();
+    out.rects.resize(input.items, PhysicalRect::default());
+    for (idx, cell) in input.cells.iter().enumerate() {
+        let (ox, oy) = offsets.get(cell.row()).copied().unwrap_or((0.0, 0.0));
+        let x = col_x.get(cell.col()).copied().unwrap_or(grid_x) + ox;
+        let y = row_y.get(cell.row()).copied().unwrap_or(grid_top + sy) + oy;
+        let cs = sizes.style(cell.item());
+        let row_def = definite.get(cell.row()).copied().unwrap_or(false);
         let explicit_h = !cs.height.is_auto();
-        let spanned = spanned_size(rows, &[], cell.row, cell.row_span, sy);
+        let spanned = spanned_size(rows, &[], cell.row(), cell.row_span(), sy);
         let natural_at = natural.get(idx).copied().unwrap_or(0.0);
         let h = if row_def || !explicit_h || definite_width {
             spanned.max(natural_at)
@@ -703,8 +757,8 @@ pub(super) fn layout(
         };
         let row_block = input
             .rows
-            .get(cell.row)
-            .and_then(|row| specified_px(sizes.style(row.item).height));
+            .get(cell.row())
+            .and_then(|row| specified_px(sizes.style(row.item()).height));
         let width = cell_width.get(idx).copied().unwrap_or(0.0);
         let (rel_x, rel_y) = relative_offset_table(cs, Some(width), row_block);
         let logical = LogicalRect {
@@ -717,13 +771,8 @@ pub(super) fn layout(
                 block: h,
             },
         };
-        logical.to_physical(phys_table_size, style.writing_mode, style.direction)
-    }));
-
-    out.rects.clear();
-    out.rects.resize(input.items, PhysicalRect::default());
-    for (idx, cell) in input.cells.iter().enumerate() {
-        if let (Some(slot), Some(&rect)) = (out.rects.get_mut(cell.item), cell_rect.get(idx)) {
+        let rect = logical.to_physical(phys_table_size, style.writing_mode, style.direction);
+        if let Some(slot) = out.rects.get_mut(cell.item()) {
             *slot = rect;
         }
     }
@@ -735,9 +784,9 @@ pub(super) fn layout(
     let inline_width = (inline_end - grid_x).max(0.0);
     let mut i = 0;
     while i < nrows {
-        let group = input.rows.get(i).and_then(|row| row.group);
+        let group = input.rows.get(i).and_then(|row| row.group());
         let mut end = i + 1;
-        while end < nrows && input.rows.get(end).and_then(|row| row.group) == group {
+        while end < nrows && input.rows.get(end).and_then(|row| row.group()) == group {
             end += 1;
         }
         let (Some(&top), Some(&last_y), Some(&last_h)) =
@@ -775,7 +824,7 @@ pub(super) fn layout(
             continue;
         };
         for (r, row) in (i..end).zip(range_rows) {
-            let Some(slot) = out.rects.get_mut(row.item) else {
+            let Some(slot) = out.rects.get_mut(row.item()) else {
                 continue;
             };
             let (ox, oy) = offsets.get(r).copied().unwrap_or((0.0, 0.0));
@@ -798,7 +847,7 @@ pub(super) fn layout(
     }
     let grid_border_bottom = grid_border_top + grid_border_h;
     for (cap, rect) in input.captions.iter().zip(caption_rects.iter()) {
-        if let Some(slot) = out.rects.get_mut(cap.item) {
+        if let Some(slot) = out.rects.get_mut(cap.item()) {
             let mut rect = *rect;
             if cap.bottom {
                 rect.y += grid_border_bottom;
@@ -827,13 +876,13 @@ pub(super) fn layout(
                 continue;
             };
             let (Some(rect), Some(&natural_at), Some(&first_at)) =
-                (cell_rect.get(idx), natural.get(idx), first.get(idx))
+                (out.rects.get(idx), natural.get(idx), first.get(idx))
             else {
                 continue;
             };
             let block = rect.y;
             first_block = Some(first_block.map_or(block, |old| old.min(block)));
-            let cs = sizes.style(cell.item);
+            let cs = sizes.style(cell.item());
             let p = padding_edges(cs, content_width);
             let b = cell_border(cs, collapsed, &cell_of(&cell));
             let cell_pb = cell_block_edges(p, b, style.writing_mode, style.direction);
@@ -873,10 +922,10 @@ fn measure_columns(
     let collapsed = input.collapsed;
     let cell_of = |cell: &CellPart| Cell {
         box_id: input.table,
-        row: cell.row,
-        col: cell.col,
-        row_span: cell.row_span,
-        col_span: cell.col_span,
+        row: cell.row(),
+        col: cell.col(),
+        row_span: cell.row_span(),
+        col_span: cell.col_span(),
     };
     let (border, padding, sx, _) = table_edges(style, collapsed, input.basis);
     let bp = border[1] + border[3] + padding[1] + padding[3];
@@ -931,27 +980,27 @@ fn measure_columns(
     singles.clear();
     spanning.clear();
     for (idx, cell) in input.cells.iter().enumerate() {
-        if cell.col_span > 1 {
+        if cell.col_span() > 1 {
             spanning.push(idx);
         } else {
             singles.push(idx);
         }
     }
     stable_by(spanning, &mut |a: &usize, b: &usize| {
-        input.cells[*a].col_span.cmp(&input.cells[*b].col_span)
+        input.cells[*a].col_span().cmp(&input.cells[*b].col_span())
     });
     for &idx in singles.iter().chain(spanning.iter()) {
         let Some(cell) = input.cells.get(idx) else {
             continue;
         };
-        let cs = sizes.style(cell.item);
+        let cs = sizes.style(cell.item());
         let p = padding_edges(cs, 0.0);
         let b = cell_border(cs, collapsed, &cell_of(cell));
         let (min_inline, max_inline, inline_style) = (cs.min_width(), cs.max_width(), cs.width);
         let inset = p[1] + p[3] + b[1] + b[3];
-        let content = sizes.intrinsic(cell.item);
+        let content = sizes.intrinsic(cell.item());
         out.questions[0] += 1;
-        let cs = sizes.style(cell.item);
+        let cs = sizes.style(cell.item());
         let min_bound = min_inline
             .resolve(None)
             .map(|v| box_border_size(cs, v.max(0.0), inset))
@@ -983,33 +1032,34 @@ fn measure_columns(
             max = w;
         }
         max = max.max(min);
-        if cell.col_span == 1 {
-            if cell.col < columns.min.len() {
-                if let (Some(min_slot), Some(max_slot)) =
-                    (columns.min.get_mut(cell.col), columns.max.get_mut(cell.col))
-                {
+        if cell.col_span() == 1 {
+            if cell.col() < columns.min.len() {
+                if let (Some(min_slot), Some(max_slot)) = (
+                    columns.min.get_mut(cell.col()),
+                    columns.max.get_mut(cell.col()),
+                ) {
                     *min_slot = min_slot.max(min);
                     *max_slot = max_slot.max(max);
                 }
                 if width.is_some() {
-                    if let Some(fixed) = columns.fixed.get_mut(cell.col) {
+                    if let Some(fixed) = columns.fixed.get_mut(cell.col()) {
                         *fixed = true;
                     }
                 }
                 if let Some(percent) = percent {
-                    columns.ask_percent(cell.col, percent);
+                    columns.ask_percent(cell.col(), percent);
                 }
             }
             continue;
         }
-        let end = (cell.col + cell.col_span).min(input.cols);
-        let span_gap = sx * end.saturating_sub(cell.col).saturating_sub(1) as f32;
-        if cell.col < end {
+        let end = (cell.col() + cell.col_span()).min(input.cols);
+        let span_gap = sx * end.saturating_sub(cell.col()).saturating_sub(1) as f32;
+        if cell.col() < end {
             if let Some(percent) = percent {
-                columns.ask_percent_across(cell.col..end, percent);
+                columns.ask_percent_across(cell.col()..end, percent);
             }
             columns.ask_across(
-                cell.col..end,
+                cell.col()..end,
                 (min - span_gap).max(0.0),
                 (max - span_gap).max(0.0),
                 width.is_some(),
@@ -1022,9 +1072,9 @@ fn measure_columns(
     let mut caption_min = 0.0f32;
     let mut caption_max = 0.0f32;
     for cap in input.captions {
-        let cs = sizes.style(cap.item);
+        let cs = sizes.style(cap.item());
         let extra = caption_extra(cs, input.basis, false);
-        let m = sizes.intrinsic(cap.item);
+        let m = sizes.intrinsic(cap.item());
         out.questions[0] += 1;
         caption_min = caption_min.max(m.0.max(0.0) + extra);
         caption_max = caption_max.max(m.1.max(0.0) + extra);
@@ -1068,10 +1118,11 @@ pub(in crate::sweep) enum Kind {
     Caption,
 }
 
-/// The grid of one table in the index order of the kernel: cells, rows, groups, captions.
+/// The grid of one table in the index order of the kernel: cells, rows, groups, captions. The
+/// structure that the grid was read from is dropped once the parts hold all that the kernel asks.
 pub(in crate::sweep) struct TableParts {
     pub table: BoxId,
-    pub structure: Structure,
+    pub cols: usize,
     pub collapsed: Option<Collapsed>,
     pub col_auto: Vec<LengthPctAuto>,
     pub col_fixed: Vec<LengthPctAuto>,
@@ -1080,11 +1131,12 @@ pub(in crate::sweep) struct TableParts {
     pub captions: Vec<CaptionPart>,
     pub items: Vec<BoxId>,
     pub kinds: Vec<Kind>,
-    /// The cell index of an item, or `usize::MAX`; the row index of an item, or `usize::MAX`.
-    pub cell_of: Vec<usize>,
-    pub row_of: Vec<usize>,
+    /// The row index of an item, or `u32::MAX`; the cells of a table are its first items.
+    pub row_of: Vec<u32>,
     /// Document order of each item, for the record order of the sweep.
-    pub order: Vec<usize>,
+    pub order: Vec<u32>,
+    pub collapsed_rows: Vec<bool>,
+    pub collapsed_cols: Vec<bool>,
 }
 
 /// What the kernel is asked besides the style of the table.
@@ -1145,10 +1197,11 @@ impl TableParts {
         let structure = collect_structure(boxes, doc, table, false);
         let collapsed = (style.border_collapse() == BorderCollapse::Collapse)
             .then(|| Collapsed::build(boxes, doc, table, &structure));
-        let col_auto: Vec<LengthPctAuto> = (0..structure.cols)
+        let cols = structure.cols;
+        let col_auto: Vec<LengthPctAuto> = (0..cols)
             .map(|i| column_width(boxes, &structure, i, false))
             .collect();
-        let mut col_fixed = vec![LengthPctAuto::Auto; structure.cols];
+        let mut col_fixed = vec![LengthPctAuto::Auto; cols];
         for &(col, id) in &structure.col_specs {
             let Some(slot) = col_fixed.get_mut(col) else {
                 continue;
@@ -1166,23 +1219,17 @@ impl TableParts {
                 }
             }
         }
-        let cells: Vec<CellPart> = structure
-            .cells
-            .iter()
-            .enumerate()
-            .map(|(item, cell)| {
-                boxes.style(cell.box_id)?;
-                Some(CellPart {
-                    item,
-                    row: cell.row,
-                    col: cell.col,
-                    row_span: cell.row_span,
-                    col_span: cell.col_span,
-                })
-            })
-            .collect::<Option<Vec<_>>>()?;
-        let mut items: Vec<BoxId> = structure.cells.iter().map(|cell| cell.box_id).collect();
-        let mut kinds: Vec<Kind> = vec![Kind::Cell; items.len()];
+        let mut cells: Vec<CellPart> = Vec::with_capacity(structure.cells.len());
+        for (item, cell) in structure.cells.iter().enumerate() {
+            boxes.style(cell.box_id)?;
+            cells.push(CellPart {
+                item: item as u32,
+                row: cell.row as u32,
+                col: cell.col as u32,
+                row_span: cell.row_span as u16,
+                col_span: cell.col_span as u16,
+            });
+        }
         if structure
             .rows
             .iter()
@@ -1190,72 +1237,88 @@ impl TableParts {
         {
             return None;
         }
-        let row_ids: Vec<BoxId> = structure.rows.iter().filter_map(|&(rid, _)| rid).collect();
-        let mut last_group: Option<(BoxId, usize)> = None;
-        let mut next = items.len();
-        let row_meta: Vec<(usize, Option<usize>, Option<BoxId>)> = structure
-            .rows
-            .iter()
-            .map(|&(_, gid)| {
-                let row_item = next;
-                next += 1;
-                let fresh = next;
-                let group = gid.filter(|id| boxes.style(*id).is_some()).and_then(|gid| {
-                    if let Some((_, item)) = last_group.filter(|(known, _)| *known == gid) {
-                        return Some((item, None));
-                    }
-                    next += 1;
-                    last_group = Some((gid, fresh));
-                    Some((fresh, Some(gid)))
-                });
-                match group {
-                    Some((item, new)) => (row_item, Some(item), new),
-                    None => (row_item, None, None),
-                }
-            })
-            .collect();
-        items.extend(
-            row_ids
-                .iter()
-                .zip(row_meta.iter())
-                .flat_map(|(&rid, &(_, _, new))| std::iter::once(rid).chain(new)),
-        );
-        kinds.extend(
-            row_meta.iter().flat_map(|&(_, _, new)| {
-                std::iter::once(Kind::Row).chain(new.map(|_| Kind::Group))
-            }),
-        );
-        let rows: Vec<RowPart> = row_meta
-            .iter()
-            .map(|&(item, group, _)| RowPart { item, group })
-            .collect();
-        let sides = structure
+        for &id in structure
             .top_caps
             .iter()
-            .map(|id| (*id, false))
-            .chain(structure.bottom_caps.iter().map(|id| (*id, true)));
-        let caps: Vec<(BoxId, bool)> = sides
-            .map(|(id, bottom)| boxes.style(id).map(|_| (id, bottom)))
-            .collect::<Option<Vec<_>>>()?;
+            .chain(structure.bottom_caps.iter())
+        {
+            boxes.style(id)?;
+        }
+        let cap_count = structure.top_caps.len() + structure.bottom_caps.len();
+        // The number of group items the rows below create, so the item lists allocate once.
+        let mut groups = 0usize;
+        let mut seen: Option<BoxId> = None;
+        for &(_, gid) in &structure.rows {
+            let Some(gid) = gid.filter(|id| boxes.style(*id).is_some()) else {
+                continue;
+            };
+            if seen != Some(gid) {
+                groups += 1;
+                seen = Some(gid);
+            }
+        }
+        let room = structure.cells.len() + structure.rows.len() + groups + cap_count;
+        let mut items: Vec<BoxId> = Vec::with_capacity(room);
+        items.extend(structure.cells.iter().map(|cell| cell.box_id));
+        let mut kinds: Vec<Kind> = Vec::with_capacity(room);
+        kinds.resize(items.len(), Kind::Cell);
+        let mut rows: Vec<RowPart> = Vec::with_capacity(structure.rows.len());
+        let mut row_ids = structure.rows.iter().filter_map(|&(rid, _)| rid);
+        let mut last_group: Option<(BoxId, usize)> = None;
+        let mut next = items.len();
+        for &(_, gid) in &structure.rows {
+            let row_item = next;
+            next += 1;
+            let fresh = next;
+            let group = gid.filter(|id| boxes.style(*id).is_some()).and_then(|gid| {
+                if let Some((_, item)) = last_group.filter(|(known, _)| *known == gid) {
+                    return Some((item, None));
+                }
+                next += 1;
+                last_group = Some((gid, fresh));
+                Some((fresh, Some(gid)))
+            });
+            rows.push(RowPart {
+                item: row_item as u32,
+                group: group.map_or(u32::MAX, |(item, _)| item as u32),
+            });
+            kinds.push(Kind::Row);
+            let new = group.and_then(|(_, new)| new);
+            if new.is_some() {
+                kinds.push(Kind::Group);
+            }
+            if let Some(rid) = row_ids.next() {
+                items.push(rid);
+                if let Some(gid) = new {
+                    items.push(gid);
+                }
+            }
+        }
         let base = items.len();
-        let captions: Vec<CaptionPart> = caps
-            .iter()
-            .enumerate()
-            .map(|(i, &(_, bottom))| CaptionPart {
-                item: base + i,
-                bottom,
-            })
-            .collect();
-        items.extend(caps.iter().map(|&(id, _)| id));
-        kinds.extend(std::iter::repeat(Kind::Caption).take(caps.len()));
-        let mut by_id: Vec<usize> = (0..items.len()).collect();
-        stable_by(&mut by_id, &mut |a: &usize, b: &usize| {
-            copy_at(&items, *a, table).cmp(&copy_at(&items, *b, table))
+        let mut captions: Vec<CaptionPart> = Vec::with_capacity(cap_count);
+        for i in 0..structure.top_caps.len() {
+            captions.push(CaptionPart {
+                item: (base + i) as u32,
+                bottom: false,
+            });
+        }
+        for i in 0..structure.bottom_caps.len() {
+            captions.push(CaptionPart {
+                item: (base + structure.top_caps.len() + i) as u32,
+                bottom: true,
+            });
+        }
+        items.extend(structure.top_caps.iter().copied());
+        items.extend(structure.bottom_caps.iter().copied());
+        kinds.extend(std::iter::repeat(Kind::Caption).take(cap_count));
+        let mut by_id: Vec<u32> = (0..items.len() as u32).collect();
+        stable_by(&mut by_id, &mut |a: &u32, b: &u32| {
+            copy_at(&items, *a as usize, table).cmp(&copy_at(&items, *b as usize, table))
         });
-        let mut order: Vec<usize> = (0..items.len()).collect();
+        let mut order: Vec<u32> = (0..items.len() as u32).collect();
         // Walk only this table's own rows, groups and captions, not nested table subtrees.
         let mut stack = vec![table];
-        let mut counter = 0usize;
+        let mut counter = 0u32;
         while let Some(id) = stack.pop() {
             let Some(node) = boxes.get(id) else {
                 continue;
@@ -1266,9 +1329,10 @@ impl TableParts {
                 }
             }
             let mut descend = true;
-            if let Ok(pos) = by_id.binary_search_by_key(&id, |&index| copy_at(&items, index, table))
+            if let Ok(pos) =
+                by_id.binary_search_by_key(&id, |&index| copy_at(&items, index as usize, table))
             {
-                let index = copy_at(&by_id, pos, usize::MAX);
+                let index = copy_at(&by_id, pos, u32::MAX) as usize;
                 if let Some(slot) = order.get_mut(index) {
                     *slot = counter;
                 }
@@ -1281,21 +1345,17 @@ impl TableParts {
                 }
             }
         }
-        let mut cell_of = vec![usize::MAX; items.len()];
-        let mut row_of = vec![usize::MAX; items.len()];
-        for (index, cell) in cells.iter().enumerate() {
-            if let Some(slot) = cell_of.get_mut(cell.item) {
-                *slot = index;
-            }
-        }
+        let mut row_of: Vec<u32> = vec![u32::MAX; items.len()];
         for (index, row) in rows.iter().enumerate() {
-            if let Some(slot) = row_of.get_mut(row.item) {
-                *slot = index;
+            if let Some(slot) = row_of.get_mut(row.item as usize) {
+                *slot = index as u32;
             }
         }
+        let collapsed_rows = structure.collapsed_rows;
+        let collapsed_cols = structure.collapsed_cols;
         Some(Self {
             table,
-            structure,
+            cols,
             collapsed,
             col_auto,
             col_fixed,
@@ -1304,9 +1364,10 @@ impl TableParts {
             captions,
             items,
             kinds,
-            cell_of,
             row_of,
             order,
+            collapsed_rows,
+            collapsed_cols,
         })
     }
 
@@ -1319,7 +1380,7 @@ impl TableParts {
             basis: ask.basis,
             imposed: ask.imposed,
             quirks: ask.quirks,
-            cols: self.structure.cols,
+            cols: self.cols,
             items: self.items.len(),
             cells: &self.cells,
             rows: &self.rows,
@@ -1328,8 +1389,8 @@ impl TableParts {
             table: self.table,
             col_auto: &self.col_auto,
             col_fixed: &self.col_fixed,
-            collapsed_tracks: self.structure.collapsed_rows.iter().any(|&v| v)
-                || self.structure.collapsed_cols.iter().any(|&v| v),
+            collapsed_tracks: self.collapsed_rows.iter().any(|&v| v)
+                || self.collapsed_cols.iter().any(|&v| v),
         }
     }
 

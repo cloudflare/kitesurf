@@ -10,7 +10,7 @@ use super::{copy_at, set_at, Adapter, Answer, CellLine, Child, Given, ItemSize, 
 use crate::sweep::flow::resolve;
 use crate::box_tree::{BoxKind, BoxTree};
 use crate::context::{ConstraintSpace, ExclusionSpace};
-use crate::fc::table::{cell_border, edges, padding_edges, spanned_size, table_edges, CellPlan, Run};
+use crate::fc::table::{cell_border, edges, padding_edges, table_edges, Run};
 use crate::geometry::{Direction, IntrinsicSizes, PhysicalEdges, PhysicalRect, WritingMode};
 use crate::style_extract::{
     BorderCollapse, BoxSizing, BoxStyle, LengthPctAuto, TableLayoutMode, VerticalAlign,
@@ -247,6 +247,14 @@ pub(in crate::sweep) fn intrinsic_for(
     })
 }
 
+/// What the kernel and the emit pass need of one cell: its box, padding and border.
+#[derive(Clone, Copy)]
+struct LaidCell {
+    id: BoxId,
+    padding: [f32; 4],
+    border: [f32; 4],
+}
+
 #[derive(Default)]
 pub(super) struct Scratch {
     parts: Option<TableParts>,
@@ -256,8 +264,7 @@ pub(super) struct Scratch {
     /// The height of each item from its question without a block size, for vertical-align.
     natural: Vec<f32>,
     emit: Emit,
-    laid: Vec<CellPlan>,
-    zeros: Vec<f32>,
+    laid: Vec<LaidCell>,
     chosen: Option<f32>,
     refused: Option<&'static str>,
 }
@@ -286,7 +293,7 @@ struct Emit {
 struct Questions<'s, 'i, 'a, 'r> {
     items: &'s mut Items<'i, 'a, 'r>,
     parts: &'s TableParts,
-    laid: &'s [CellPlan],
+    laid: &'s [LaidCell],
     last: &'s mut [Option<Question>],
     natural: &'s mut [f32],
     parent: &'s ConstraintSpace,
@@ -295,13 +302,13 @@ struct Questions<'s, 'i, 'a, 'r> {
 
 fn item_edges(
     parts: &TableParts,
-    laid: &[CellPlan],
+    laid: &[LaidCell],
     item: usize,
     style: &BoxStyle,
     caption_basis: f32,
 ) -> (BoxId, [f32; 4], [f32; 4]) {
     if let Some(plan) = laid.get(item) {
-        return (plan.cell.box_id, plan.padding, plan.border);
+        return (plan.id, plan.padding, plan.border);
     }
     let id = copy_at(&parts.items, item, parts.table);
     (id, padding_edges(style, caption_basis), edges(style.border))
@@ -502,37 +509,25 @@ impl ItemSizes for Questions<'_, '_, '_, '_> {
 }
 
 #[inline(never)]
-fn build_laid(
-    boxes: &BoxTree,
-    parts: &TableParts,
-    zeros: &[f32],
-    sx: f32,
-    caption_basis: f32,
-    laid: &mut Vec<CellPlan>,
-) {
+fn build_laid(boxes: &BoxTree, parts: &TableParts, caption_basis: f32, laid: &mut Vec<LaidCell>) {
     laid.clear();
-    for cell in &parts.structure.cells {
-        let Some(cell_style) = boxes.style(cell.box_id) else {
+    for (index, cell) in parts.cells.iter().enumerate() {
+        let Some(&id) = parts.items.get(index) else {
             continue;
         };
-        let width = spanned_size(
-            zeros,
-            &parts.structure.collapsed_cols,
-            cell.col,
-            cell.col_span,
-            sx,
+        let Some(cell_style) = boxes.style(id) else {
+            continue;
+        };
+        let border = cell_border(
+            cell_style,
+            parts.collapsed.as_ref(),
+            &cell.as_cell(parts.table),
         );
-        let border = cell_border(cell_style, parts.collapsed.as_ref(), cell);
         let padding = padding_edges(cell_style, caption_basis);
-        laid.push(CellPlan {
-            cell: *cell,
-            natural: 0.0,
-            content: 0.0,
-            line: None,
+        laid.push(LaidCell {
+            id,
             padding,
             border,
-            width,
-            frag: None,
         });
     }
 }
@@ -541,7 +536,7 @@ fn build_laid(
 fn run_kernel(
     items: &mut Items<'_, '_, '_>,
     parts: &TableParts,
-    laid: &[CellPlan],
+    laid: &[LaidCell],
     last: &mut [Option<Question>],
     natural: &mut [f32],
     parent: &ConstraintSpace,
@@ -568,7 +563,7 @@ fn run_kernel(
 fn place_final(
     items: &mut Items<'_, '_, '_>,
     parts: &TableParts,
-    laid: &[CellPlan],
+    laid: &[LaidCell],
     parent: &ConstraintSpace,
     last: &[Option<Question>],
     caption_basis: f32,
@@ -624,7 +619,7 @@ impl Adapter for Scratch {
                 id: item,
                 node,
                 style: boxes.style_by_id(node.style_id),
-                order,
+                order: order as usize,
             });
         }
         self.parts = Some(parts);
@@ -652,16 +647,17 @@ impl Adapter for Scratch {
             natural,
             emit: emit_scratch,
             laid,
-            zeros,
             chosen,
             refused,
         } = self;
-        let parts = parts.as_ref()?;
-        kernel.cached = items.sweep.work.table_columns.remove(&parts.table);
+        let Some(grid) = parts.as_ref() else {
+            return None;
+        };
+        kernel.cached = items.sweep.work.table_columns.remove(&grid.table);
         let style = items.style;
         let is_item = items.space.used_inline.is_some();
         let ask = ask(items.space, style, is_item);
-        let (border, padding, sx, _) = table_edges(style, parts.collapsed.as_ref(), ask.basis);
+        let (border, padding, _, _) = table_edges(style, grid.collapsed.as_ref(), ask.basis);
         let bp = border[1] + border[3] + padding[1] + padding[3];
         let caption_basis = ask.available + bp;
         let mut parent = ConstraintSpace::for_viewport(
@@ -675,24 +671,15 @@ impl Adapter for Scratch {
         parent.pct_block = ask.pct_block;
         parent.fixed_inline = Some(ask.available);
         parent.available.inline = ask.available;
-        zeros.clear();
-        zeros.resize(parts.structure.cols, 0.0);
-        build_laid(
-            items.sweep.islands.layout.boxes,
-            parts,
-            zeros,
-            sx,
-            caption_basis,
-            laid,
-        );
-        let count = parts.items.len();
+        build_laid(items.sweep.islands.layout.boxes, grid, caption_basis, laid);
+        let count = grid.items.len();
         last.clear();
         last.resize(count, None);
         natural.clear();
         natural.resize(count, 0.0);
         if let Err(reason) = run_kernel(
             items,
-            parts,
+            grid,
             laid,
             last,
             natural,
@@ -704,17 +691,21 @@ impl Adapter for Scratch {
             out,
         ) {
             *refused = Some(refusal_name(reason));
+            *parts = None;
             return None;
         }
         // Final placement of the cells and captions: the same question, now with its records.
-        place_final(items, parts, laid, &parent, last, caption_basis);
-        emit(items, parts, out, laid, natural, emit_scratch);
+        place_final(items, grid, laid, &parent, last, caption_basis);
+        emit(items, grid, out, laid, natural, emit_scratch);
         *chosen = Some(out.inline_size);
-        Some(ItemSize {
+        let size = ItemSize {
             block: out.block_size,
             first: out.first_baseline,
             last: out.last_baseline,
-        })
+        };
+        // The parts answer for this table only, so release them before the next one is built.
+        *parts = None;
+        Some(size)
     }
 }
 
@@ -725,7 +716,7 @@ fn emit(
     items: &mut Items<'_, '_, '_>,
     parts: &TableParts,
     out: &TableOut,
-    laid: &[CellPlan],
+    laid: &[LaidCell],
     natural: &[f32],
     scratch: &mut Emit,
 ) {
@@ -739,7 +730,7 @@ fn emit(
     order.clear();
     order.extend(0..parts.items.len());
     stable_by(order, &mut |a: &usize, b: &usize| {
-        copy_at(&parts.order, *a, usize::MAX).cmp(&copy_at(&parts.order, *b, usize::MAX))
+        copy_at(&parts.order, *a, u32::MAX).cmp(&copy_at(&parts.order, *b, u32::MAX))
     });
     let table_node = sweep.records.blocks.get(table).map(|b| b.node);
     let rects = &out.rects;
@@ -770,8 +761,8 @@ fn emit(
             let (parent, origin) = if kind == Kind::Group {
                 (table, PhysicalRect::default())
             } else {
-                let row = copy_at(&parts.row_of, i, usize::MAX);
-                let group = parts.rows.get(row).and_then(|row| row.group);
+                let row = copy_at(&parts.row_of, i, u32::MAX) as usize;
+                let group = parts.rows.get(row).and_then(|row| row.group());
                 match group.and_then(|g| index.get(g).map(|&at| (g, at))) {
                     Some((g, at)) if at != u32::MAX => {
                         (at, rects.get(g).copied().unwrap_or_default())
@@ -841,12 +832,11 @@ fn emit(
             }
         }
         let (parent, origin) = if kind == Kind::Cell {
-            let cell = copy_at(&parts.cell_of, i, usize::MAX);
             let row_item = parts
                 .cells
-                .get(cell)
-                .and_then(|c| parts.rows.get(c.row))
-                .map_or(usize::MAX, |row| row.item);
+                .get(i)
+                .and_then(|cell| parts.rows.get(cell.row()))
+                .map_or(usize::MAX, |row| row.item());
             set_at(rows_of, i, row_item);
             match index.get(row_item).copied() {
                 Some(parent) if parent != u32::MAX => {
@@ -892,8 +882,8 @@ fn emit(
         }
     }
     for row in &parts.rows {
-        if let Some(group) = row.group {
-            let end = copy_at(ends, row.item, 0).max(copy_at(ends, group, 0));
+        if let Some(group) = row.group() {
+            let end = copy_at(ends, row.item(), 0).max(copy_at(ends, group, 0));
             if end > copy_at(ends, group, 0) {
                 set_at(ends, group, end);
             }
@@ -941,7 +931,7 @@ fn emit(
 fn cell_shifts(
     items: &Items<'_, '_, '_>,
     parts: &TableParts,
-    laid: &[CellPlan],
+    laid: &[LaidCell],
     out: &TableOut,
     natural: &[f32],
     scratch: &mut Emit,
@@ -956,20 +946,20 @@ fn cell_shifts(
     let row_baseline = &mut scratch.row_baseline;
     row_baseline.clear();
     for cell in &parts.cells {
-        let Some(live) = items.live.get(cell.item).and_then(|live| live.as_ref()) else {
+        let Some(live) = items.live.get(cell.item()).and_then(|live| live.as_ref()) else {
             continue;
         };
         let records = &items.sweep.records;
         let Some(root) = records.blocks.get(live.start.block) else {
             continue;
         };
-        let Some(plan) = laid.get(cell.item) else {
+        let Some(plan) = laid.get(cell.item()) else {
             continue;
         };
         let (p, b) = (plan.padding, plan.border);
         let pb = p[0] + p[2] + b[0] + b[2];
         // The height of the cell as it was probed without a block size.
-        let probe = copy_at(natural, cell.item, 0.0);
+        let probe = copy_at(natural, cell.item(), 0.0);
         let probe = if probe > 0.0 { probe } else { root.height };
         // `in_flow_content_height`: the bottom of the last in-flow child or line of the cell.
         let top = b[0] + p[0];
@@ -991,7 +981,7 @@ fn cell_shifts(
         let in_flow = (bottom - top).max(0.0);
         let style = items
             .children
-            .get(cell.item)
+            .get(cell.item())
             .map_or(items.style, |child| child.style);
         let used = if style.height.is_auto() {
             in_flow.max(probe - pb)
@@ -1003,8 +993,8 @@ fn cell_shifts(
         } else {
             root.first_baseline
         };
-        set_at(baseline_of, cell.item, baseline);
-        let h = out.rects.get(cell.item).map_or(0.0, |r| r.height);
+        set_at(baseline_of, cell.item(), baseline);
+        let h = out.rects.get(cell.item()).map_or(0.0, |r| r.height);
         let content_h = (h - pb).max(0.0);
         let shift = match style.vertical_align {
             VerticalAlign::Middle => (content_h - used).max(0.0) / 2.0,
@@ -1012,22 +1002,23 @@ fn cell_shifts(
             VerticalAlign::Top => 0.0,
             _ => f32::NAN,
         };
-        set_at(shifts, cell.item, shift);
+        set_at(shifts, cell.item(), shift);
         if shift.is_nan() {
-            if row_baseline.len() <= cell.row {
-                row_baseline.resize(cell.row + 1, 0.0);
+            if row_baseline.len() <= cell.row() {
+                row_baseline.resize(cell.row() + 1, 0.0);
             }
-            let current = copy_at(row_baseline, cell.row, 0.0);
-            set_at(row_baseline, cell.row, current.max(baseline));
+            let current = copy_at(row_baseline, cell.row(), 0.0);
+            set_at(row_baseline, cell.row(), current.max(baseline));
         }
     }
     for cell in &parts.cells {
-        let Some(&shift) = shifts.get(cell.item) else {
+        let Some(&shift) = shifts.get(cell.item()) else {
             continue;
         };
         if shift.is_nan() {
-            let shift = copy_at(row_baseline, cell.row, 0.0) - copy_at(baseline_of, cell.item, 0.0);
-            set_at(shifts, cell.item, shift);
+            let shift =
+                copy_at(row_baseline, cell.row(), 0.0) - copy_at(baseline_of, cell.item(), 0.0);
+            set_at(shifts, cell.item(), shift);
         }
     }
 }
