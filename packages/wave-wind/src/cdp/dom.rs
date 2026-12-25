@@ -199,14 +199,27 @@ fn svg_child_rect(page: &mut WavePage, node: NodeId) -> Option<PhysicalRect> {
 }
 
 pub(super) fn client_rect_for_node(page: &mut WavePage, node: NodeId) -> PhysicalRect {
+    let svg = svg_child_rect(page, node);
+    if let Some(rect) = svg
+        && rect.width > 0.0
+        && rect.height > 0.0
+    {
+        return rect;
+    }
     let rect = page.bounding_client_rect(node);
     if rect.width > 0.0 || rect.height > 0.0 {
         return rect;
     }
-    svg_child_rect(page, node).unwrap_or(rect)
+    svg.unwrap_or(rect)
 }
 
 fn client_rects_for_node(page: &mut WavePage, node: NodeId) -> Vec<PhysicalRect> {
+    if let Some(rect) = svg_child_rect(page, node)
+        && rect.width > 0.0
+        && rect.height > 0.0
+    {
+        return vec![rect];
+    }
     let rects = page.client_rects(node);
     if !rects.is_empty() {
         return rects;
@@ -840,29 +853,103 @@ fn dispatch_focus_event(
     node: NodeId,
     event_type: &str,
     bubbles: bool,
+    related: Option<NodeId>,
 ) {
+    super::input::ensure_inline_handlers_for_event(vm, host, node, event_type);
     let target_val = host.state.borrow_mut().wrap_node(vm, node);
     let event =
         crate::web_apis::create_event_obj(vm, host, "FocusEvent", event_type, bubbles, false);
+    let related_val = match related {
+        Some(other) => host.state.borrow_mut().wrap_node(vm, other),
+        None => wind::value::Value::NULL,
+    };
+    let atom = vm.intern("relatedTarget");
+    let _ = wind::vm::set_property(vm, host, event, atom, related_val, false);
     let _ =
         crate::dom_bindings::dispatch_event_on(vm, host, TargetKey::Node(node), target_val, event);
+}
+
+fn is_focusable_node(page: &WavePage, node: NodeId) -> bool {
+    if page.node_type(node) != 1 {
+        return false;
+    }
+    let visible = page.doc.with_computed_style(node, |cv| {
+        let display = computed_value_for_cv(cv, "display");
+        if display.trim().eq_ignore_ascii_case("none") {
+            return false;
+        }
+        let visibility = computed_value_for_cv(cv, "visibility");
+        let visibility = visibility.trim();
+        !visibility.eq_ignore_ascii_case("hidden") && !visibility.eq_ignore_ascii_case("collapse")
+    });
+    if !visible.unwrap_or(true) {
+        return false;
+    }
+    let tag = local_name_string(page, node);
+    let disabled = page.has_attribute(node, &LocalName::from("disabled"));
+    let natural = match tag.as_str() {
+        "input" => {
+            let hidden = page
+                .get_attribute(node, &LocalName::from("type"))
+                .is_some_and(|(_, value)| value.trim().eq_ignore_ascii_case("hidden"));
+            !hidden && !disabled
+        }
+        "textarea" | "select" | "button" => !disabled,
+        "a" | "area" => page.has_attribute(node, &LocalName::from("href")),
+        "iframe" => true,
+        _ => false,
+    };
+    if natural {
+        return true;
+    }
+    if let Some((_, value)) = page.get_attribute(node, &LocalName::from("contenteditable"))
+        && !value.eq_ignore_ascii_case("false")
+    {
+        return true;
+    }
+    page.get_attribute(node, &LocalName::from("tabindex"))
+        .and_then(|(_, value)| value.trim().parse::<i32>().ok())
+        .is_some()
 }
 
 pub(super) fn cdp_dom_focus(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpResult {
     let node = resolve_target_node(engine, params)?;
     let mut host = WaveWindHost::new(Rc::clone(&engine.state));
     let _guard = StateGuard::enter(&engine.state);
-    let already = engine.state.borrow().page.doc.get_focussed_node_id() == Some(node);
-    if !already {
-        let changed = engine.state.borrow_mut().page.doc.set_focus_to(node);
-        if changed {
-            let vm = &mut engine.realm.vm;
-            super::input::ensure_inline_handlers_for_event(vm, &mut host, node, "focus");
-            super::input::ensure_inline_handlers_for_event(vm, &mut host, node, "focusin");
-            dispatch_focus_event(vm, &mut host, node, "focus", false);
-            dispatch_focus_event(vm, &mut host, node, "focusin", true);
+    let (prev, focusable) = {
+        let state = engine.state.borrow();
+        let page = &state.page;
+        (
+            page.doc.get_focussed_node_id(),
+            is_focusable_node(page, node),
+        )
+    };
+    if !focusable || prev == Some(node) {
+        return Ok(json_obj(Vec::new()));
+    }
+    let vm = &mut engine.realm.vm;
+    if let Some(old) = prev {
+        engine.state.borrow_mut().page.doc.clear_focus();
+        dispatch_focus_event(vm, &mut host, old, "blur", false, Some(node));
+        dispatch_focus_event(vm, &mut host, old, "focusout", true, Some(node));
+        if engine
+            .state
+            .borrow()
+            .page
+            .doc
+            .get_focussed_node_id()
+            .is_some()
+        {
+            return Ok(json_obj(Vec::new()));
         }
     }
+    let changed = engine.state.borrow_mut().page.doc.set_focus_to(node);
+    if changed {
+        dispatch_focus_event(vm, &mut host, node, "focus", false, prev);
+        dispatch_focus_event(vm, &mut host, node, "focusin", true, prev);
+    }
+    crate::observers::flush_layout_observers(vm, &mut host);
+    let _ = crate::web_apis::drain_timers_and_microtasks(vm, &mut host, 256, false, 0.0);
     Ok(json_obj(Vec::new()))
 }
 

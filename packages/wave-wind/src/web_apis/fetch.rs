@@ -12,10 +12,10 @@ use wind::vm::{Vm, get_element};
 use crate::state::{PendingFetch, install_ctor, install_method, make_proto, with_state, with_state_mut};
 
 use super::helpers::{
-    arg, arg_string, bool_val, define_hidden, define_hidden_str, define_prop, define_str_prop,
-    get_hidden, get_prop_bool, get_prop_named, get_prop_str, global_value, json_parse,
-    json_stringify, new_object_with_proto, promise_reject, promise_resolve, proto_of_global,
-    str_value, this_obj, to_bool, value_to_number, value_to_string,
+    arg, arg_string, array_len, bool_val, define_hidden, define_hidden_str, define_prop,
+    define_str_prop, get_hidden, get_prop_bool, get_prop_named, get_prop_str, global_value,
+    json_parse, json_stringify, new_object_with_proto, promise_reject, promise_resolve,
+    proto_of_global, str_value, this_obj, to_bool, value_to_number, value_to_string,
 };
 use super::encoding::make_uint8_array;
 use super::headers::{
@@ -23,6 +23,159 @@ use super::headers::{
     new_headers_object,
 };
 use super::blob::new_blob_object;
+
+// Body helpers shared with XMLHttpRequest.
+
+const FORM_BOUNDARY: &str = "----kitesurfFormBoundary7MA4YWxkTrZu0gW";
+
+pub(super) fn set_header_if_missing(headers: &mut Vec<(String, String)>, name: &str, value: &str) {
+    let present = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name));
+    if !present {
+        headers.push((name.to_owned(), value.to_owned()));
+    }
+}
+
+fn is_form_data(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> bool {
+    let Some(id) = value.as_object() else {
+        return false;
+    };
+    let Ok(Some(proto)) = proto_of_global(vm, host, "FormData") else {
+        return false;
+    };
+    vm.heap.header(id).proto == Some(proto)
+}
+
+fn form_data_value(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+) -> Result<(Option<String>, String, Vec<u8>), JsError> {
+    if let Some(id) = value.as_object()
+        && let Ok(bytes_val) = get_hidden(vm, host, id, "__ks_blob_bytes")
+        && bytes_val.is_object()
+    {
+        let data = js_array_to_bytes(vm, host, bytes_val)?;
+        let fname = get_prop_str(vm, host, value, "name");
+        let ftype = get_prop_str(vm, host, value, "type");
+        let filename = if fname.is_empty() {
+            "blob".to_owned()
+        } else {
+            fname
+        };
+        let content_type = if ftype.is_empty() {
+            "application/octet-stream".to_owned()
+        } else {
+            ftype
+        };
+        return Ok((Some(filename), content_type, data));
+    }
+    let text = value_to_string(vm, host, value)?;
+    Ok((None, String::new(), text.into_bytes()))
+}
+
+fn serialize_form_data(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: ObjectId,
+) -> Result<Vec<u8>, JsError> {
+    let entries = get_hidden(vm, host, obj, "__ks_entries")?;
+    let len = if entries.is_object() {
+        array_len(vm, host, entries)
+    } else {
+        0
+    };
+    let mut out = Vec::new();
+    for i in 0..len {
+        let pair = get_element(vm, host, entries, Value::from_i32(i as i32))?;
+        let name_val = get_element(vm, host, pair, Value::from_i32(0))?;
+        let value = get_element(vm, host, pair, Value::from_i32(1))?;
+        let name = value_to_string(vm, host, name_val)?;
+        let (filename, content_type, bytes) = form_data_value(vm, host, value)?;
+        out.extend_from_slice(format!("--{FORM_BOUNDARY}\r\n").as_bytes());
+        if let Some(filename) = filename {
+            let line = format!(
+                "Content-Disposition: form-data; name=\"{name}\"; filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n"
+            );
+            out.extend_from_slice(line.as_bytes());
+        } else {
+            let line = format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n");
+            out.extend_from_slice(line.as_bytes());
+        }
+        out.extend_from_slice(&bytes);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(format!("--{FORM_BOUNDARY}--\r\n").as_bytes());
+    Ok(out)
+}
+
+pub(super) fn body_value_parts(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+) -> Result<(Vec<u8>, Option<String>), JsError> {
+    if let Some(id) = value.as_object() {
+        if is_form_data(vm, host, value) {
+            let bytes = serialize_form_data(vm, host, id)?;
+            let ct = format!("multipart/form-data; boundary={FORM_BOUNDARY}");
+            return Ok((bytes, Some(ct)));
+        }
+        if let Ok(bytes_val) = get_hidden(vm, host, id, "__ks_blob_bytes")
+            && bytes_val.is_object()
+        {
+            let bytes = js_array_to_bytes(vm, host, bytes_val)?;
+            let blob_type = get_prop_str(vm, host, value, "type");
+            let content_type = if blob_type.is_empty() {
+                None
+            } else {
+                Some(blob_type)
+            };
+            return Ok((bytes, content_type));
+        }
+        if let Ok(params) = get_hidden(vm, host, id, "__ks_params")
+            && !params.is_undefined()
+            && !params.is_null()
+        {
+            let bytes = body_to_bytes(vm, host, value)?;
+            let ct = "application/x-www-form-urlencoded;charset=UTF-8".to_owned();
+            return Ok((bytes, Some(ct)));
+        }
+    }
+    if value.is_string() {
+        let bytes = body_to_bytes(vm, host, value)?;
+        let ct = "text/plain;charset=UTF-8".to_owned();
+        return Ok((bytes, Some(ct)));
+    }
+    Ok((body_to_bytes(vm, host, value)?, None))
+}
+
+fn add_header_if_missing(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    headers: ObjectId,
+    name: &str,
+    value: &str,
+) -> Result<ObjectId, JsError> {
+    let pairs = headers_entries(vm, host, headers)?;
+    if pairs.iter().any(|(k, _)| k.eq_ignore_ascii_case(name)) {
+        return Ok(headers);
+    }
+    let mut updated = pairs;
+    updated.push((name.to_owned(), value.to_owned()));
+    new_headers_object(vm, host, &updated)
+}
+
+fn body_bytes_with_headers(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+    headers: &mut Vec<(String, String)>,
+) -> Result<Vec<u8>, JsError> {
+    let (bytes, content_type) = body_value_parts(vm, host, value)?;
+    if let Some(ct) = content_type {
+        set_header_if_missing(headers, "content-type", &ct);
+    }
+    Ok(bytes)
+}
 
 // Request
 
@@ -40,6 +193,12 @@ pub(super) fn request_ctor(
     let mut url = String::new();
     let mut headers = new_headers_object(vm, host, &[])?;
     let mut body_bytes: Vec<u8> = Vec::new();
+    let mut credentials = "same-origin".to_owned();
+    let mut mode = "cors".to_owned();
+    let mut redirect = "follow".to_owned();
+    let mut referrer = "about:client".to_owned();
+    let mut referrer_policy = String::new();
+    let mut keepalive = false;
     if let Some(input_id) = input.as_object() {
         let is_req = get_hidden(vm, host, input_id, "__ks_req")
             .map(|v| to_bool(vm, v))
@@ -58,6 +217,27 @@ pub(super) fn request_ctor(
             if let Ok(bytes_val) = get_hidden(vm, host, input_id, "__ks_body_bytes") {
                 body_bytes = js_array_to_bytes(vm, host, bytes_val)?;
             }
+            let c = get_prop_str(vm, host, input, "credentials");
+            if !c.is_empty() {
+                credentials = c.to_lowercase();
+            }
+            let m = get_prop_str(vm, host, input, "mode");
+            if !m.is_empty() {
+                mode = m.to_lowercase();
+            }
+            let r = get_prop_str(vm, host, input, "redirect");
+            if !r.is_empty() {
+                redirect = r.to_lowercase();
+            }
+            let ref_text = get_prop_str(vm, host, input, "referrer");
+            if !ref_text.is_empty() {
+                referrer = ref_text;
+            }
+            let ref_policy = get_prop_str(vm, host, input, "referrerPolicy");
+            if !ref_policy.is_empty() {
+                referrer_policy = ref_policy;
+            }
+            keepalive = get_prop_bool(vm, host, input, "keepalive");
         } else {
             url = value_to_string(vm, host, input)?;
         }
@@ -75,10 +255,44 @@ pub(super) fn request_ctor(
         {
             headers = headers_from_init(vm, host, h)?;
         }
+        if let Ok(v) = get_prop_named(vm, host, init, "credentials")
+            && !v.is_undefined()
+        {
+            credentials = value_to_string(vm, host, v)?.to_lowercase();
+        }
+        if let Ok(v) = get_prop_named(vm, host, init, "mode")
+            && !v.is_undefined()
+        {
+            mode = value_to_string(vm, host, v)?.to_lowercase();
+        }
+        if let Ok(v) = get_prop_named(vm, host, init, "redirect")
+            && !v.is_undefined()
+        {
+            redirect = value_to_string(vm, host, v)?.to_lowercase();
+        }
+        if let Ok(v) = get_prop_named(vm, host, init, "referrer")
+            && !v.is_undefined()
+        {
+            referrer = value_to_string(vm, host, v)?;
+        }
+        if let Ok(v) = get_prop_named(vm, host, init, "referrerPolicy")
+            && !v.is_undefined()
+        {
+            referrer_policy = value_to_string(vm, host, v)?;
+        }
+        if let Ok(v) = get_prop_named(vm, host, init, "keepalive")
+            && !v.is_undefined()
+        {
+            keepalive = to_bool(vm, v);
+        }
         if let Ok(b) = get_prop_named(vm, host, init, "body")
             && !b.is_nullish()
         {
-            body_bytes = body_to_bytes(vm, host, b)?;
+            let (bytes, content_type) = body_value_parts(vm, host, b)?;
+            body_bytes = bytes;
+            if let Some(ct) = content_type {
+                headers = add_header_if_missing(vm, host, headers, "content-type", &ct)?;
+            }
         }
     }
     let resolved = with_state(|s| {
@@ -89,13 +303,14 @@ pub(super) fn request_ctor(
     define_str_prop(vm, host, obj, "method", &method);
     define_str_prop(vm, host, obj, "url", &resolved);
     define_prop(vm, host, obj, "headers", Value::from_object(headers));
-    define_str_prop(vm, host, obj, "mode", "cors");
-    define_str_prop(vm, host, obj, "credentials", "same-origin");
+    define_str_prop(vm, host, obj, "mode", &mode);
+    define_str_prop(vm, host, obj, "credentials", &credentials);
     define_str_prop(vm, host, obj, "cache", "default");
-    define_str_prop(vm, host, obj, "redirect", "follow");
-    define_str_prop(vm, host, obj, "referrer", "about:client");
+    define_str_prop(vm, host, obj, "redirect", &redirect);
+    define_str_prop(vm, host, obj, "referrer", &referrer);
+    define_str_prop(vm, host, obj, "referrerPolicy", &referrer_policy);
     define_str_prop(vm, host, obj, "integrity", "");
-    define_prop(vm, host, obj, "keepalive", Value::FALSE);
+    define_prop(vm, host, obj, "keepalive", bool_val(keepalive));
     define_hidden(vm, host, obj, "__ks_req", Value::TRUE);
     define_hidden_str(vm, host, obj, "__ks_url", &resolved);
     let body_arr = bytes_to_js_array(vm, host, &body_bytes);
@@ -526,6 +741,7 @@ fn fetch_request_body(
     host: &mut dyn HostHooks<Vm>,
     input: Value,
     init: Value,
+    headers: &mut Vec<(String, String)>,
 ) -> Result<Vec<u8>, JsError> {
     let mut body = Vec::new();
     if let Some(input_id) = input.as_object() {
@@ -540,7 +756,7 @@ fn fetch_request_body(
         && let Ok(b) = get_prop_named(vm, host, init, "body")
         && !b.is_nullish()
     {
-        body = body_to_bytes(vm, host, b)?;
+        body = body_bytes_with_headers(vm, host, b, headers)?;
     }
     Ok(body)
 }
@@ -576,6 +792,19 @@ fn start_async_fetch(
     })
 }
 
+fn fetch_init_string(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    init: Value,
+    name: &str,
+) -> Option<String> {
+    let value = get_prop_named(vm, host, init, name).ok()?;
+    if value.is_undefined() || value.is_null() {
+        return None;
+    }
+    value_to_string(vm, host, value).ok()
+}
+
 pub(super) fn fetch_native(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -586,6 +815,10 @@ pub(super) fn fetch_native(
     let init = arg(args, 1);
     let mut method = "GET".to_owned();
     let mut raw_url = String::new();
+    let mut credentials = "same-origin".to_owned();
+    let mut mode = "cors".to_owned();
+    let mut redirect = "follow".to_owned();
+    let mut referrer = String::new();
     if let Some(id) = input.as_object() {
         let is_req = get_hidden(vm, host, id, "__ks_req")
             .map(|v| to_bool(vm, v))
@@ -593,6 +826,19 @@ pub(super) fn fetch_native(
         if is_req {
             method = get_prop_str(vm, host, input, "method");
             raw_url = get_prop_str(vm, host, input, "url");
+            let c = get_prop_str(vm, host, input, "credentials");
+            if !c.is_empty() {
+                credentials = c.to_lowercase();
+            }
+            let m = get_prop_str(vm, host, input, "mode");
+            if !m.is_empty() {
+                mode = m.to_lowercase();
+            }
+            let r = get_prop_str(vm, host, input, "redirect");
+            if !r.is_empty() {
+                redirect = r.to_lowercase();
+            }
+            referrer = get_prop_str(vm, host, input, "referrer");
         } else {
             raw_url = value_to_string(vm, host, input)?;
         }
@@ -604,6 +850,18 @@ pub(super) fn fetch_native(
             && !m.is_undefined()
         {
             method = value_to_string(vm, host, m)?.to_uppercase();
+        }
+        if let Some(v) = fetch_init_string(vm, host, init, "credentials") {
+            credentials = v.to_lowercase();
+        }
+        if let Some(v) = fetch_init_string(vm, host, init, "mode") {
+            mode = v.to_lowercase();
+        }
+        if let Some(v) = fetch_init_string(vm, host, init, "redirect") {
+            redirect = v.to_lowercase();
+        }
+        if let Some(v) = fetch_init_string(vm, host, init, "referrer") {
+            referrer = v;
         }
         if let Ok(signal) = get_prop_named(vm, host, init, "signal")
             && signal.is_object()
@@ -621,10 +879,43 @@ pub(super) fn fetch_native(
             .map(|u| u.to_string())
             .unwrap_or_else(|| raw_url.clone())
     });
-    let response = with_state_mut(|s| s.fetch_resource(&method, &resolved));
+    let mut headers = fetch_request_headers(vm, host, input, init)?;
+    headers.retain(|(k, _)| !k.to_ascii_lowercase().starts_with("x-kitesurf-"));
+    headers.push(("x-kitesurf-resource-type".to_owned(), "Fetch".to_owned()));
+    headers.push(("x-kitesurf-credentials".to_owned(), credentials));
+    let mode_header = if mode == "no-cors" { "no-cors" } else { "cors" };
+    headers.push(("x-kitesurf-mode".to_owned(), mode_header.to_owned()));
+    headers.push(("x-kitesurf-redirect".to_owned(), redirect));
+    if !referrer.is_empty() && referrer != "about:client" {
+        headers.push(("x-kitesurf-referrer".to_owned(), referrer));
+    }
+    let page_origin = with_state(|s| s.url.origin().ascii_serialization());
+    if !page_origin.is_empty() && page_origin != "null" {
+        let cross_origin = with_state(|s| {
+            s.resolve_url(&resolved)
+                .map(|u| u.origin().ascii_serialization() != s.url.origin().ascii_serialization())
+                .unwrap_or(false)
+        });
+        if cross_origin || (method != "GET" && method != "HEAD") {
+            headers.retain(|(k, _)| !k.eq_ignore_ascii_case("origin"));
+            headers.push(("origin".to_owned(), page_origin));
+        }
+    }
+    let body = if method == "GET" || method == "HEAD" {
+        Vec::new()
+    } else {
+        fetch_request_body(vm, host, input, init, &mut headers)?
+    };
+    let use_preloaded = with_state(|s| {
+        !s.async_fetch_enabled
+            || !(resolved.starts_with("http://") || resolved.starts_with("https://"))
+    });
+    let response = if use_preloaded {
+        with_state_mut(|s| s.fetch_resource(&method, &resolved))
+    } else {
+        None
+    };
     if response.is_none() && with_state(|s| s.async_fetch_enabled) {
-        let headers = fetch_request_headers(vm, host, input, init)?;
-        let body = fetch_request_body(vm, host, input, init)?;
         return start_async_fetch(vm, host, &method, &resolved, headers, body);
     }
     let (status, status_text, header_pairs, body) = match response {

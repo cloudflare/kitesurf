@@ -8,7 +8,8 @@ use wind::HostHooks;
 use wind::value::Value;
 use wind::vm::Vm;
 
-use crate::state::{install_data, install_method, with_state_mut};
+use crate::state::{install_data, with_state_mut};
+use crate::wind_interface;
 
 use super::computed::{js_css_escape, js_css_supports, js_get_computed_style};
 use super::extensions::install_cssom_extensions;
@@ -16,6 +17,19 @@ use super::helpers::alloc_ordinary;
 use super::style_decl::install_style_decl_proto;
 use super::style_sheet::install_style_sheet_proto;
 use super::token_list::install_token_list_proto;
+
+wind_interface! {
+    fn install_window_css_methods(vm, host, proto) {
+        method "getComputedStyle" => js_get_computed_style;
+    }
+}
+
+wind_interface! {
+    fn install_css_object_methods(vm, host, proto) {
+        method "escape" => js_css_escape;
+        method "supports" => js_css_supports;
+    }
+}
 
 pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let object_proto = vm.intrinsics.object_proto;
@@ -35,10 +49,9 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
 
     // window.getComputedStyle and window.CSS
     let global = vm.global_object.expect("global object");
-    install_method(vm, host, global, "getComputedStyle", js_get_computed_style);
+    install_window_css_methods(vm, host, global);
     let css_obj = alloc_ordinary(vm, object_proto);
-    install_method(vm, host, css_obj, "escape", js_css_escape);
-    install_method(vm, host, css_obj, "supports", js_css_supports);
+    install_css_object_methods(vm, host, css_obj);
     install_data(
         vm,
         host,

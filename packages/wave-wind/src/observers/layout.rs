@@ -14,8 +14,8 @@ use wind::vm::Vm;
 
 use super::common::{alloc_ordinary, alloc_plain, intersection_id, resize_id};
 use crate::state::{
-    WaveWindState, install_data, make_dom_rect, make_js_array, type_error, with_state,
-    with_state_mut,
+    WaveWindState, WorkerOutboundEvent, install_data, make_dom_rect, make_js_array, type_error,
+    with_state, with_state_mut,
 };
 use crate::strings::intern_js_str;
 use crate::traits::{WaveElement, WaveGeometry, WaveNode, WavePage};
@@ -456,13 +456,19 @@ fn svg_child_rect(page: &mut WavePage, node: NodeId) -> Option<PhysicalRect> {
 
 fn node_client_rect(page: &mut WavePage, node: NodeId) -> Option<PhysicalRect> {
     page.ensure_layout();
+    if let Some(rect) = svg_child_rect(page, node)
+        && rect.width > 0.0
+        && rect.height > 0.0
+    {
+        return Some(rect);
+    }
     let rect = page.layout.bounding_client_rect(node);
     if let Some(rect) = rect
         && (rect.width > 0.0 || rect.height > 0.0)
     {
         return Some(rect);
     }
-    svg_child_rect(page, node).or(rect)
+    rect
 }
 
 fn compute_root_bounds(
@@ -563,7 +569,19 @@ fn make_size_array(
     make_js_array(vm, host, &[Value::from_object(size)], None)
 }
 
+/// Queues a worker no-op so the host awaits one turn before answering a binding call.
+fn yield_for_binding_delivery() {
+    with_state_mut(|s| {
+        if s.binding_calls.is_empty() || !s.worker_events.is_empty() {
+            return;
+        }
+        s.worker_events
+            .push(WorkerOutboundEvent::Terminate { worker_id: 1 });
+    });
+}
+
 pub fn flush_layout_observers(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    yield_for_binding_delivery();
     flush_resize_observers(vm, host);
     flush_intersection_observers(vm, host);
 }

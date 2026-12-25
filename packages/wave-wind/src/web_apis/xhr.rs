@@ -16,17 +16,17 @@ use crate::state::{
 
 use super::helpers::{
     arg, arg_string, bool_val, define_hidden, define_hidden_str, define_prop, define_str_prop,
-    get_hidden, get_hidden_string, get_prop_named, get_prop_str, json_parse, new_object_with_proto,
-    proto_of_global, registry_get, registry_set, set_hidden, set_prop_named, str_value, this_obj,
-    to_bool,
+    get_hidden, get_hidden_string, get_prop_bool, get_prop_named, get_prop_str, json_parse,
+    new_object_with_proto, proto_of_global, registry_get, registry_set, set_hidden, set_prop_named,
+    str_value, this_obj, to_bool,
 };
 use super::event_init::create_event_obj;
 use super::event_dispatch::dispatch_object_event;
 use super::timers::timer_schedule;
 use super::dom_exception::throw_dom_exception;
 use super::encoding::make_uint8_array;
-use super::headers::{body_to_bytes, get_hidden_string_array, set_hidden_string_array};
-use super::fetch::status_text_for;
+use super::headers::{get_hidden_string_array, set_hidden_string_array};
+use super::fetch::{body_value_parts, set_header_if_missing, status_text_for};
 use super::blob::new_blob_object;
 
 // XMLHttpRequest
@@ -87,7 +87,13 @@ fn xhr_apply_fields(
     );
     let status_text_val = str_value(vm, reply.status_text);
     let _ = set_prop_named(vm, host, this, "statusText", status_text_val);
-    let response_url_val = str_value(vm, reply.url);
+    let response_url = reply
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("x-kitesurf-final-url"))
+        .map(|(_, v)| v.as_str())
+        .unwrap_or(reply.url);
+    let response_url_val = str_value(vm, response_url);
     let _ = set_prop_named(vm, host, this, "responseURL", response_url_val);
     if response_type.is_empty() || response_type == "text" {
         let text_val = str_value(vm, &text);
@@ -96,6 +102,9 @@ fn xhr_apply_fields(
     let _ = set_prop_named(vm, host, this, "response", response_value);
     let mut flat = Vec::with_capacity(reply.headers.len() * 2);
     for (k, v) in reply.headers {
+        if k.to_ascii_lowercase().starts_with("x-kitesurf-") {
+            continue;
+        }
         flat.push(k.clone());
         flat.push(v.clone());
     }
@@ -329,13 +338,44 @@ fn xhr_try_queue_async(
         return Ok(false);
     }
     let flat = get_hidden_string_array(vm, host, obj, "__ks_req_headers")?;
-    let mut headers = Vec::with_capacity(flat.len() / 2);
+    let mut headers = Vec::with_capacity(flat.len() / 2 + 4);
     let mut i = 0;
     while i + 1 < flat.len() {
-        headers.push((flat[i].clone(), flat[i + 1].clone()));
+        let name = flat[i].clone();
+        if !name.to_ascii_lowercase().starts_with("x-kitesurf-") {
+            headers.push((name, flat[i + 1].clone()));
+        }
         i += 2;
     }
-    let body = body_to_bytes(vm, host, arg(args, 0))?;
+    headers.push(("x-kitesurf-resource-type".to_owned(), "XHR".to_owned()));
+    let credentials = if get_prop_bool(vm, host, this, "withCredentials") {
+        "include"
+    } else {
+        "same-origin"
+    };
+    headers.push(("x-kitesurf-credentials".to_owned(), credentials.to_owned()));
+    headers.push(("x-kitesurf-mode".to_owned(), "cors".to_owned()));
+    let page_origin = with_state(|s| s.url.origin().ascii_serialization());
+    if !page_origin.is_empty() && page_origin != "null" {
+        let cross_origin = with_state(|s| {
+            s.resolve_url(&resolved)
+                .map(|u| u.origin().ascii_serialization() != s.url.origin().ascii_serialization())
+                .unwrap_or(false)
+        });
+        if cross_origin || (method != "GET" && method != "HEAD") {
+            headers.retain(|(k, _)| !k.eq_ignore_ascii_case("origin"));
+            headers.push(("origin".to_owned(), page_origin));
+        }
+    }
+    let body = if method == "GET" || method == "HEAD" {
+        Vec::new()
+    } else {
+        let (bytes, content_type) = body_value_parts(vm, host, arg(args, 0))?;
+        if let Some(ct) = content_type {
+            set_header_if_missing(&mut headers, "content-type", &ct);
+        }
+        bytes
+    };
     with_state_mut(|s| {
         s.next_xhr_id = s.next_xhr_id.wrapping_add(1).max(1);
         let id = s.next_xhr_id;

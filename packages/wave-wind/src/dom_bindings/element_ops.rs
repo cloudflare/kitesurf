@@ -6,7 +6,7 @@
 
 use markup5ever::LocalName;
 use style::properties::{PropertyDeclarationId, PropertyId};
-use wave_dom::{NodeId, NodeKind};
+use wave_dom::{Damage, ImageResourceState, NodeId, NodeKind, ReplacedData};
 use wave_layout::geometry::PhysicalRect;
 use wind::error::{ErrorKind, JsError};
 use wind::host::HostHooks;
@@ -152,14 +152,27 @@ fn svg_child_rect(page: &mut WavePage, node: NodeId) -> Option<PhysicalRect> {
 }
 
 fn node_client_rect(page: &mut WavePage, node: NodeId) -> PhysicalRect {
+    let svg = svg_child_rect(page, node);
+    if let Some(rect) = svg
+        && rect.width > 0.0
+        && rect.height > 0.0
+    {
+        return rect;
+    }
     let rect = page.bounding_client_rect(node);
     if rect.width > 0.0 || rect.height > 0.0 {
         return rect;
     }
-    svg_child_rect(page, node).unwrap_or(rect)
+    svg.unwrap_or(rect)
 }
 
 fn node_client_rects(page: &mut WavePage, node: NodeId) -> Vec<PhysicalRect> {
+    if let Some(rect) = svg_child_rect(page, node)
+        && rect.width > 0.0
+        && rect.height > 0.0
+    {
+        return vec![rect];
+    }
     let rects = page.client_rects(node);
     if !rects.is_empty() {
         return rects;
@@ -172,7 +185,52 @@ fn node_client_rects(page: &mut WavePage, node: NodeId) -> Vec<PhysicalRect> {
     }
 }
 
+fn zero_unloaded_images(state: &mut WaveWindState) {
+    let root = state.page.document_root();
+    let images = state.page.get_elements_by_tag_name(root, "img");
+    let mut changed = false;
+    for node in images {
+        if state
+            .page
+            .doc
+            .element(node)
+            .and_then(|el| el.replaced())
+            .is_some()
+        {
+            continue;
+        }
+        let src = state
+            .page
+            .get_attribute(node, &LocalName::from("src"))
+            .map(|(_, value)| value.to_owned())
+            .filter(|value| !value.trim().is_empty());
+        let Some(src) = src else { continue };
+        let Some(slot) = state.page.doc.replaced_mut(node) else {
+            continue;
+        };
+        *slot = Some(Box::new(ReplacedData::Image(ImageResourceState {
+            src: std::sync::Arc::from(src.as_str()),
+            natural_width: 0.0,
+            natural_height: 0.0,
+            loaded: false,
+            dims_only: false,
+            request_id: 0,
+            failed: false,
+        })));
+        state.page.doc.mark_node_dirty(node, false, true);
+        state
+            .page
+            .doc
+            .mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+        changed = true;
+    }
+    if changed {
+        state.page.layout_dirty = true;
+    }
+}
+
 fn sync_page_scroll(state: &mut WaveWindState) {
+    zero_unloaded_images(state);
     let x = state.scroll_x as f32;
     let y = state.scroll_y as f32;
     state.page.layout.set_page_scroll(x, y);

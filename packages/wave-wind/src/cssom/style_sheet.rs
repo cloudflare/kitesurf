@@ -10,15 +10,13 @@ use wind::HostHandle;
 use wind::error::JsError;
 use wind::heap::ObjectKind;
 use wind::host::{HostHooks, PropDesc};
-use wind::value::{ObjectId, Value};
+use wind::value::Value;
 use wind::vm::Vm;
 
-use crate::state::{
-    HostObjData, WaveWindState, install_accessor, install_ctor, install_method, type_error,
-    with_state, with_state_mut,
-};
+use crate::state::{HostObjData, WaveWindState, type_error, with_state, with_state_mut};
 use crate::strings::{intern_js_str, with_js_str};
 use crate::traits::{WaveDocument, WaveElement};
+use crate::wind_interface;
 
 use super::helpers::{
     arg_i32, arg_str, get_hidden_value, get_prop_named, global_object_value, is_truthy,
@@ -524,69 +522,18 @@ pub(super) fn js_style_sheet_remove_rule(
     Ok(Value::UNDEFINED)
 }
 
-pub(super) fn install_style_sheet_proto(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    proto: ObjectId,
-) {
-    install_accessor(
-        vm,
-        host,
-        proto,
-        "cssRules",
-        Some(js_style_sheet_rules_get),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        proto,
-        "rules",
-        Some(js_style_sheet_rules_get),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        proto,
-        "disabled",
-        Some(js_style_sheet_disabled_get),
-        Some(js_style_sheet_disabled_set),
-    );
-    install_accessor(vm, host, proto, "href", Some(js_style_sheet_href_get), None);
-    install_accessor(
-        vm,
-        host,
-        proto,
-        "ownerNode",
-        Some(js_style_sheet_owner_node_get),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        proto,
-        "ownerRule",
-        Some(js_style_sheet_owner_rule_get),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        proto,
-        "title",
-        Some(js_style_sheet_title_get),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        proto,
-        "media",
-        Some(js_style_sheet_media_get),
-        None,
-    );
-    install_method(vm, host, proto, "insertRule", js_style_sheet_insert_rule);
-    install_method(vm, host, proto, "deleteRule", js_style_sheet_delete_rule);
-    install_ctor(vm, host, "CSSStyleSheet", proto, js_css_style_sheet_ctor);
+wind_interface! {
+    pub(super) fn install_style_sheet_proto(vm, host, proto) {
+        readonly "cssRules" => js_style_sheet_rules_get;
+        readonly "rules" => js_style_sheet_rules_get;
+        prop "disabled" => (js_style_sheet_disabled_get, js_style_sheet_disabled_set);
+        readonly "href" => js_style_sheet_href_get;
+        readonly "ownerNode" => js_style_sheet_owner_node_get;
+        readonly "ownerRule" => js_style_sheet_owner_rule_get;
+        readonly "title" => js_style_sheet_title_get;
+        readonly "media" => js_style_sheet_media_get;
+        method "insertRule" => js_style_sheet_insert_rule;
+        method "deleteRule" => js_style_sheet_delete_rule;
+        ctor "CSSStyleSheet" => js_css_style_sheet_ctor;
+    }
 }

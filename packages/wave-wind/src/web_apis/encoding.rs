@@ -13,7 +13,8 @@ use wind::vm::{
     Vm, get_element, get_property, is_callable, own_property_keys, set_element, set_property,
 };
 
-use crate::state::{install_ctor, install_method, make_js_array, make_proto, type_error};
+use crate::state::{make_js_array, make_proto, type_error};
+use crate::wind_interface;
 
 use super::helpers::{
     arg, arg_string, array_len, bool_val, define_prop, define_str_prop, get_prop_bool,
@@ -303,20 +304,26 @@ pub(super) fn text_decoder_decode(
     Ok(str_value(vm, &text))
 }
 
+wind_interface! {
+    fn install_text_encoder_proto(vm, host, proto) {
+        ctor "TextEncoder" => text_encoder_ctor;
+        method "encode" => text_encoder_encode;
+        method "encodeInto" => text_encoder_encode_into;
+    }
+}
+
+wind_interface! {
+    fn install_text_decoder_proto(vm, host, proto) {
+        ctor "TextDecoder" => text_decoder_ctor;
+        method "decode" => text_decoder_decode;
+    }
+}
+
 pub(super) fn install_text_codecs(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let encoder_proto = make_proto(vm, None);
-    install_ctor(vm, host, "TextEncoder", encoder_proto, text_encoder_ctor);
-    install_method(vm, host, encoder_proto, "encode", text_encoder_encode);
-    install_method(
-        vm,
-        host,
-        encoder_proto,
-        "encodeInto",
-        text_encoder_encode_into,
-    );
+    install_text_encoder_proto(vm, host, encoder_proto);
     let decoder_proto = make_proto(vm, None);
-    install_ctor(vm, host, "TextDecoder", decoder_proto, text_decoder_ctor);
-    install_method(vm, host, decoder_proto, "decode", text_decoder_decode);
+    install_text_decoder_proto(vm, host, decoder_proto);
 }
 
 pub(super) fn structured_clone_inner(

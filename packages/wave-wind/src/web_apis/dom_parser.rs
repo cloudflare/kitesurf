@@ -13,10 +13,9 @@ use wind::host::HostHooks;
 use wind::value::{ObjectId, Value};
 use wind::vm::Vm;
 
-use crate::state::{
-    WaveWindState, install_ctor, install_method, make_proto, type_error, with_state, with_state_mut,
-};
+use crate::state::{WaveWindState, make_proto, type_error, with_state, with_state_mut};
 use crate::traits::{WaveDocument, WaveElement, WavePage};
+use crate::wind_interface;
 
 use super::helpers::{
     arg, arg_string, define_prop, define_str_prop, get_prop_bool, get_prop_named, new_object_proto,
@@ -194,16 +193,16 @@ pub(super) fn dom_parser_parse_from_string(
     }
 }
 
+wind_interface! {
+    fn install_dom_parser_proto(vm, host, proto) {
+        ctor "DOMParser" => dom_parser_ctor;
+        method "parseFromString" => dom_parser_parse_from_string;
+    }
+}
+
 pub(super) fn install_dom_parser(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let proto = make_proto(vm, None);
-    install_ctor(vm, host, "DOMParser", proto, dom_parser_ctor);
-    install_method(
-        vm,
-        host,
-        proto,
-        "parseFromString",
-        dom_parser_parse_from_string,
-    );
+    install_dom_parser_proto(vm, host, proto);
 }
 
 // ---------------------------------------------------------------------------
@@ -1640,32 +1639,32 @@ pub(super) fn xml_serializer_to_string(
     Ok(str_value(vm, &html))
 }
 
+wind_interface! {
+    fn install_xml_serializer_proto(vm, host, proto) {
+        ctor "XMLSerializer" => xml_serializer_ctor;
+        method "serializeToString" => xml_serializer_to_string;
+    }
+}
+
+wind_interface! {
+    fn install_element_ns_override(vm, host, proto) {
+        method "setAttributeNS" => element_set_attribute_ns_override;
+    }
+}
+
+wind_interface! {
+    fn install_document_ns_override(vm, host, proto) {
+        method "createElementNS" => document_create_element_ns_override;
+    }
+}
+
 pub(super) fn install_xml_serializer(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let proto = make_proto(vm, None);
-    install_ctor(vm, host, "XMLSerializer", proto, xml_serializer_ctor);
-    install_method(
-        vm,
-        host,
-        proto,
-        "serializeToString",
-        xml_serializer_to_string,
-    );
+    install_xml_serializer_proto(vm, host, proto);
     if let Some(element_proto) = proto_of_global(vm, host, "Element").ok().flatten() {
-        install_method(
-            vm,
-            host,
-            element_proto,
-            "setAttributeNS",
-            element_set_attribute_ns_override,
-        );
+        install_element_ns_override(vm, host, element_proto);
     }
     if let Some(doc_proto) = proto_of_global(vm, host, "Document").ok().flatten() {
-        install_method(
-            vm,
-            host,
-            doc_proto,
-            "createElementNS",
-            document_create_element_ns_override,
-        );
+        install_document_ns_override(vm, host, doc_proto);
     }
 }

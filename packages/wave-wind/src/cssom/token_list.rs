@@ -11,15 +11,13 @@ use markup5ever::LocalName;
 use wave_dom::NodeId;
 use wind::error::JsError;
 use wind::host::HostHooks;
-use wind::value::{ObjectId, Value};
+use wind::value::Value;
 use wind::vm::Vm;
 
-use crate::state::{
-    WaveWindState, install_accessor, install_ctor, install_method, type_error, with_state,
-    with_state_mut,
-};
+use crate::state::{WaveWindState, type_error, with_state, with_state_mut};
 use crate::strings::{intern_js_str, with_js_str};
 use crate::traits::WaveElement;
+use crate::wind_interface;
 
 use super::helpers::{REL_TOKENS, arg_i32, arg_str, is_truthy, throw_dom_exception, token_target};
 
@@ -362,31 +360,19 @@ fn js_token_list_to_string(
     js_token_list_value_get(vm, host, this, &[])
 }
 
-pub(super) fn install_token_list_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, proto: ObjectId) {
-    install_accessor(
-        vm,
-        host,
-        proto,
-        "value",
-        Some(js_token_list_value_get),
-        Some(js_token_list_value_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        proto,
-        "length",
-        Some(js_token_list_length_get),
-        None,
-    );
-    install_method(vm, host, proto, "item", js_token_list_item);
-    install_method(vm, host, proto, "contains", js_token_list_contains);
-    install_method(vm, host, proto, "add", js_token_list_add);
-    install_method(vm, host, proto, "remove", js_token_list_remove);
-    install_method(vm, host, proto, "toggle", js_token_list_toggle);
-    install_method(vm, host, proto, "replace", js_token_list_replace);
-    install_method(vm, host, proto, "supports", js_token_list_supports);
-    install_method(vm, host, proto, "forEach", js_token_list_for_each);
-    install_method(vm, host, proto, "toString", js_token_list_to_string);
-    install_ctor(vm, host, "DOMTokenList", proto, js_dom_token_list_ctor);
+wind_interface! {
+    pub(super) fn install_token_list_proto(vm, host, proto) {
+        prop "value" => (js_token_list_value_get, js_token_list_value_set);
+        readonly "length" => js_token_list_length_get;
+        method "item" => js_token_list_item;
+        method "contains" => js_token_list_contains;
+        method "add" => js_token_list_add;
+        method "remove" => js_token_list_remove;
+        method "toggle" => js_token_list_toggle;
+        method "replace" => js_token_list_replace;
+        method "supports" => js_token_list_supports;
+        method "forEach" => js_token_list_for_each;
+        method "toString" => js_token_list_to_string;
+        ctor "DOMTokenList" => js_dom_token_list_ctor;
+    }
 }

@@ -9,10 +9,8 @@ use wind::host::HostHooks;
 use wind::value::{ObjectId, Value};
 use wind::vm::{Vm, get_element, set_element};
 
-use crate::state::{
-    install_ctor, install_data, install_method, make_js_array, make_proto, with_state,
-    with_state_mut,
-};
+use crate::state::{install_data, make_js_array, make_proto, with_state, with_state_mut};
+use crate::wind_interface;
 
 use super::helpers::{
     arg, arg_string, array_len, define_hidden, define_prop, define_str_prop, get_hidden,
@@ -142,29 +140,29 @@ pub(super) fn message_channel_ctor(
     Ok(Value::from_object(obj))
 }
 
+wind_interface! {
+    fn install_message_port_proto(vm, host, proto) {
+        ctor "MessagePort" => illegal_constructor;
+        method "postMessage" => message_port_post_message;
+        method "start" => message_port_start;
+        method "close" => message_port_close;
+    }
+}
+
+wind_interface! {
+    fn install_message_channel_proto(vm, host, proto) {
+        ctor "MessageChannel" => message_channel_ctor;
+    }
+}
+
 pub(super) fn install_message_channel(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let parent = with_state(|s| s.protos.event_target);
     let port_proto = make_proto(vm, parent);
     with_state_mut(|s| s.protos.message_port = Some(port_proto));
-    install_ctor(vm, host, "MessagePort", port_proto, illegal_constructor);
-    install_method(
-        vm,
-        host,
-        port_proto,
-        "postMessage",
-        message_port_post_message,
-    );
-    install_method(vm, host, port_proto, "start", message_port_start);
-    install_method(vm, host, port_proto, "close", message_port_close);
+    install_message_port_proto(vm, host, port_proto);
 
     let channel_proto = make_proto(vm, None);
-    install_ctor(
-        vm,
-        host,
-        "MessageChannel",
-        channel_proto,
-        message_channel_ctor,
-    );
+    install_message_channel_proto(vm, host, channel_proto);
 
     let deliver = {
         let __a = vm.intern("__ks_portDeliver");
@@ -286,16 +284,16 @@ pub(super) fn broadcast_channel_close(
     Ok(Value::UNDEFINED)
 }
 
+wind_interface! {
+    fn install_broadcast_channel_proto(vm, host, proto) {
+        ctor "BroadcastChannel" => broadcast_channel_ctor;
+        method "postMessage" => broadcast_channel_post_message;
+        method "close" => broadcast_channel_close;
+    }
+}
+
 pub(super) fn install_broadcast_channel(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let parent = with_state(|s| s.protos.event_target);
     let proto = make_proto(vm, parent);
-    install_ctor(vm, host, "BroadcastChannel", proto, broadcast_channel_ctor);
-    install_method(
-        vm,
-        host,
-        proto,
-        "postMessage",
-        broadcast_channel_post_message,
-    );
-    install_method(vm, host, proto, "close", broadcast_channel_close);
+    install_broadcast_channel_proto(vm, host, proto);
 }

@@ -504,13 +504,14 @@ fn async_fetch_drains_and_delivers_response() {
         Some(Json::Array(items)) => items.clone(),
         other => panic!("unexpected headers: {other:?}"),
     };
-    assert_eq!(
-        headers,
-        vec![Json::Array(vec![
-            Json::String("x-test".to_owned()),
-            Json::String("1".to_owned()),
-        ])]
-    );
+    assert!(headers.contains(&Json::Array(vec![
+        Json::String("x-test".to_owned()),
+        Json::String("1".to_owned()),
+    ])));
+    assert!(headers.contains(&Json::Array(vec![
+        Json::String("x-kitesurf-resource-type".to_owned()),
+        Json::String("Fetch".to_owned()),
+    ])));
     assert_eq!(result.get("nextTimerMs"), Some(&Json::Null));
 
     let response = call(&mut engine, "__ks.drainHostEvents", "{}");

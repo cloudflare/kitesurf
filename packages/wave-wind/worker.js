@@ -35,6 +35,134 @@ function errorMessage(err) {
   return err instanceof Error ? err.message : String(err);
 }
 
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_REDIRECTS = 20;
+
+function getHeader(headers, name) {
+  const lower = String(name).toLowerCase();
+  for (const pair of headers) {
+    if (String(pair[0]).toLowerCase() === lower) return String(pair[1]);
+  }
+  return null;
+}
+
+function setHeader(headers, name, value) {
+  const lower = String(name).toLowerCase();
+  for (let i = 0; i < headers.length; i++) {
+    if (String(headers[i][0]).toLowerCase() === lower) {
+      if (value === null) {
+        headers.splice(i, 1);
+        i--;
+      } else {
+        headers[i] = [headers[i][0], String(value)];
+      }
+      return;
+    }
+  }
+  if (value !== null) headers.push([name, String(value)]);
+}
+
+function bodyBuffer(bytes) {
+  if (!bytes || bytes.byteLength === 0) return null;
+  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+}
+
+function blockedReason(response) {
+  if (!response || Number(response.status) !== 403) return null;
+  const headers = response.headers;
+  if (!headers || typeof headers.get !== "function") return null;
+  return headers.get("x-kitesurf-blocked");
+}
+
+async function throwIfBlocked(response) {
+  const reason = blockedReason(response);
+  if (!reason) return;
+  if (reason === "cors") {
+    try {
+      await response.body?.cancel?.();
+    } catch {}
+    throw new TypeError("Failed to fetch");
+  }
+  let text = "";
+  try {
+    text = await response.text();
+  } catch {}
+  throw new TypeError(text || "Failed to fetch");
+}
+
+async function sendOutbound(session, url, method, headers, body) {
+  if (session.outbound) return session.outbound({ url, method, headers, body });
+  return fetch(url, { method, headers, body, redirect: "manual" });
+}
+
+async function followRedirects(session, first, url, method, headers, bodyBytes, redirectMode) {
+  let response = first;
+  let currentUrl = url;
+  let currentMethod = method;
+  let currentHeaders = headers.map((pair) => [String(pair[0]), String(pair[1])]);
+  let currentBody = bodyBytes && currentMethod !== "GET" && currentMethod !== "HEAD" ? bodyBytes : null;
+  let hops = 0;
+  for (;;) {
+    await throwIfBlocked(response);
+    const status = Number(response.status) || 0;
+    if (!REDIRECT_STATUSES.has(status)) break;
+    const location = response.headers?.get?.("location");
+    if (location === null || location === undefined) break;
+    if (redirectMode === "error") {
+      try {
+        await response.body?.cancel?.();
+      } catch {}
+      throw new TypeError("Failed to fetch");
+    }
+    if (redirectMode === "manual") break;
+    try {
+      await response.body?.cancel?.();
+    } catch {}
+    if (location === "") throw new TypeError("Failed to fetch");
+    let target;
+    try {
+      target = new URL(location, currentUrl);
+    } catch {
+      throw new TypeError("Failed to fetch");
+    }
+    if (target.protocol !== "http:" && target.protocol !== "https:") {
+      throw new TypeError("Failed to fetch");
+    }
+    if (hops >= MAX_REDIRECTS) throw new TypeError("Failed to fetch");
+    let currentOrigin = "";
+    try {
+      currentOrigin = new URL(currentUrl).origin;
+    } catch {}
+    if (target.origin !== currentOrigin) setHeader(currentHeaders, "authorization", null);
+    const rewriteToGet =
+      status === 303 || ((status === 301 || status === 302) && currentMethod === "POST");
+    if (rewriteToGet) {
+      currentMethod = status === 303 && currentMethod === "HEAD" ? "HEAD" : "GET";
+      currentBody = null;
+      for (const name of [
+        "content-encoding",
+        "content-language",
+        "content-length",
+        "content-location",
+        "content-type",
+      ]) {
+        setHeader(currentHeaders, name, null);
+      }
+    }
+    currentUrl = target.toString();
+    hops += 1;
+    response = await sendOutbound(
+      session,
+      currentUrl,
+      currentMethod,
+      currentHeaders,
+      bodyBuffer(currentBody),
+    );
+    if (!response) throw new TypeError("Failed to fetch");
+  }
+  return { response, url: currentUrl, redirected: hops > 0 };
+}
+
 function isCrossOriginUrl(target, base) {
   try {
     const targetUrl = new URL(target, base || undefined);
@@ -794,24 +922,35 @@ class RetainedPageScriptSession extends RpcTarget {
         reqHeaders.push([String(pair[0]), String(pair[1])]);
       }
     }
+    const redirectMode = (getHeader(reqHeaders, "x-kitesurf-redirect") || "follow").toLowerCase();
+    setHeader(reqHeaders, "x-kitesurf-redirect", null);
     if (!reqHeaders.some(([name]) => name.toLowerCase() === "x-kitesurf-resource-type")) {
       reqHeaders.push(["x-kitesurf-resource-type", "Fetch"]);
     }
-    let body = null;
+    let bodyBytes = null;
     if (item?.bodyBase64 && method !== "GET" && method !== "HEAD") {
-      const bytes = base64ToBytes(String(item.bodyBase64));
-      if (bytes.byteLength > 0) {
-        body = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-      }
+      const decoded = base64ToBytes(String(item.bodyBase64));
+      if (decoded.byteLength > 0) bodyBytes = decoded;
     }
     try {
-      const response = this.outbound
-        ? await this.outbound({ url, method, headers: reqHeaders, body })
-        : await fetch(url, { method, headers: reqHeaders, body });
+      const initial = await sendOutbound(this, url, method, reqHeaders, bodyBuffer(bodyBytes));
+      if (!initial) throw new TypeError("Failed to fetch");
+      const followed = await followRedirects(
+        this,
+        initial,
+        url,
+        method,
+        reqHeaders,
+        bodyBytes,
+        redirectMode,
+      );
+      const response = followed.response;
       const respHeaders = [];
       if (response?.headers && typeof response.headers.forEach === "function") {
         response.headers.forEach((value, key) => {
-          respHeaders.push([String(key), String(value)]);
+          const name = String(key);
+          if (name.toLowerCase().startsWith("x-kitesurf-")) return;
+          respHeaders.push([name, String(value)]);
         });
       }
       const buffer = await response.arrayBuffer();
@@ -820,7 +959,7 @@ class RetainedPageScriptSession extends RpcTarget {
         ok: true,
         status: Number(response.status) || 0,
         statusText: String(response.statusText || ""),
-        url: typeof response.url === "string" && response.url ? response.url : url,
+        url: followed.url,
         headers: respHeaders,
         bodyBase64: bytesToBase64(new Uint8Array(buffer)),
         error: null,
@@ -850,32 +989,44 @@ class RetainedPageScriptSession extends RpcTarget {
         reqHeaders.push([String(pair[0]), String(pair[1])]);
       }
     }
+    setHeader(reqHeaders, "x-kitesurf-redirect", null);
     if (!reqHeaders.some(([name]) => name.toLowerCase() === "x-kitesurf-resource-type")) {
       reqHeaders.push(["x-kitesurf-resource-type", "XHR"]);
     }
-    let body = null;
+    let bodyBytes = null;
     if (item?.bodyBase64 && method !== "GET" && method !== "HEAD") {
-      const bytes = base64ToBytes(String(item.bodyBase64));
-      if (bytes.byteLength > 0) {
-        body = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-      }
+      const decoded = base64ToBytes(String(item.bodyBase64));
+      if (decoded.byteLength > 0) bodyBytes = decoded;
     }
     try {
-      const response = this.outbound
-        ? await this.outbound({ url, method, headers: reqHeaders, body })
-        : await fetch(url, { method, headers: reqHeaders, body });
+      const initial = await sendOutbound(this, url, method, reqHeaders, bodyBuffer(bodyBytes));
+      if (!initial) throw new TypeError("Failed to fetch");
+      const followed = await followRedirects(
+        this,
+        initial,
+        url,
+        method,
+        reqHeaders,
+        bodyBytes,
+        "follow",
+      );
+      const response = followed.response;
       const respHeaders = [];
       if (response?.headers && typeof response.headers.forEach === "function") {
         response.headers.forEach((value, key) => {
-          respHeaders.push([String(key), String(value)]);
+          const name = String(key);
+          if (name.toLowerCase().startsWith("x-kitesurf-")) return;
+          respHeaders.push([name, String(value)]);
         });
       }
       const buffer = await response.arrayBuffer();
+      respHeaders.push(["x-kitesurf-final-url", followed.url]);
       this.ksCall("__ks.deliverXhr", {
         id,
         ok: true,
         status: Number(response.status) || 0,
         statusText: String(response.statusText || ""),
+        url: followed.url,
         headers: respHeaders,
         bodyBase64: bytesToBase64(new Uint8Array(buffer)),
         error: null,
@@ -886,6 +1037,7 @@ class RetainedPageScriptSession extends RpcTarget {
         ok: false,
         status: 0,
         statusText: "",
+        url,
         headers: [],
         bodyBase64: "",
         error: errorMessage(err),

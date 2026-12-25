@@ -9,10 +9,8 @@ use wind::host::HostHooks;
 use wind::value::{ObjectId, Value};
 use wind::vm::{Vm, get_element, set_element};
 
-use crate::state::{
-    install_accessor, install_ctor, install_method, make_js_array, make_proto, type_error,
-    with_state, with_state_mut,
-};
+use crate::state::{make_js_array, make_proto, type_error, with_state, with_state_mut};
+use crate::wind_interface;
 
 use super::helpers::{
     arg, array_len, bool_val, define_hidden, get_hidden, get_hidden_usize, illegal_constructor,
@@ -500,102 +498,42 @@ pub(super) fn selection_modify(
     Ok(Value::UNDEFINED)
 }
 
+wind_interface! {
+    fn install_selection_ctor(vm, host, proto) {
+        ctor "Selection" => illegal_constructor;
+    }
+}
+
+wind_interface! {
+    fn install_selection_proto(vm, host, proto) {
+        readonly "rangeCount" => selection_range_count_getter;
+        method "addRange" => selection_add_range;
+        method "removeAllRanges" => selection_remove_all_ranges;
+        method "getRangeAt" => selection_get_range_at;
+        method "collapse" => selection_collapse;
+        method "collapseToStart" => selection_collapse_to_start;
+        method "collapseToEnd" => selection_collapse_to_end;
+        method "extend" => selection_extend;
+        method "toString" => selection_to_string;
+        method "containsNode" => selection_contains_node;
+        method "selectAllChildren" => selection_select_all_children;
+        method "deleteFromDocument" => selection_delete_from_document;
+        readonly "isCollapsed" => selection_is_collapsed_getter;
+        readonly "type" => selection_type_getter;
+        readonly "anchorNode" => selection_anchor_node_getter;
+        readonly "anchorOffset" => selection_anchor_offset_getter;
+        readonly "focusNode" => selection_focus_node_getter;
+        readonly "focusOffset" => selection_focus_offset_getter;
+        method "setBaseAndExtent" => selection_set_base_and_extent;
+        method "modify" => selection_modify;
+    }
+}
+
 pub(super) fn install_selection(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let proto = make_proto(vm, None);
     with_state_mut(|s| s.protos.selection = Some(proto));
-    install_ctor(vm, host, "Selection", proto, illegal_constructor);
+    install_selection_ctor(vm, host, proto);
     let tag = str_value(vm, "Selection");
     install_symbol_data(vm, host, proto, "toStringTag", tag);
-    install_accessor(
-        vm,
-        host,
-        proto,
-        "rangeCount",
-        Some(selection_range_count_getter),
-        None,
-    );
-    install_method(vm, host, proto, "addRange", selection_add_range);
-    install_method(
-        vm,
-        host,
-        proto,
-        "removeAllRanges",
-        selection_remove_all_ranges,
-    );
-    install_method(vm, host, proto, "getRangeAt", selection_get_range_at);
-    install_method(vm, host, proto, "collapse", selection_collapse);
-    install_method(
-        vm,
-        host,
-        proto,
-        "collapseToStart",
-        selection_collapse_to_start,
-    );
-    install_method(vm, host, proto, "collapseToEnd", selection_collapse_to_end);
-    install_method(vm, host, proto, "extend", selection_extend);
-    install_method(vm, host, proto, "toString", selection_to_string);
-    install_method(vm, host, proto, "containsNode", selection_contains_node);
-    install_method(
-        vm,
-        host,
-        proto,
-        "selectAllChildren",
-        selection_select_all_children,
-    );
-    install_method(
-        vm,
-        host,
-        proto,
-        "deleteFromDocument",
-        selection_delete_from_document,
-    );
-    install_accessor(
-        vm,
-        host,
-        proto,
-        "isCollapsed",
-        Some(selection_is_collapsed_getter),
-        None,
-    );
-    install_accessor(vm, host, proto, "type", Some(selection_type_getter), None);
-    install_accessor(
-        vm,
-        host,
-        proto,
-        "anchorNode",
-        Some(selection_anchor_node_getter),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        proto,
-        "anchorOffset",
-        Some(selection_anchor_offset_getter),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        proto,
-        "focusNode",
-        Some(selection_focus_node_getter),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        proto,
-        "focusOffset",
-        Some(selection_focus_offset_getter),
-        None,
-    );
-    install_method(
-        vm,
-        host,
-        proto,
-        "setBaseAndExtent",
-        selection_set_base_and_extent,
-    );
-    install_method(vm, host, proto, "modify", selection_modify);
+    install_selection_proto(vm, host, proto);
 }
