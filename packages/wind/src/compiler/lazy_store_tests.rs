@@ -760,3 +760,86 @@ fn lazy_stub_captures_local_and_nested_upvalues_without_push_func() {
         Some(16)
     );
 }
+
+#[test]
+fn parse_lazy_entry_rules_preparses_only_nested_functions_above_min_bytes() {
+    let small_body = "x += 1; ".repeat(16);
+    let large_body = "x += 1; ".repeat(80);
+    let filler = "/* ".to_owned() + &"p".repeat(100 * 1024) + " */";
+    let source = format!(
+        "function outer(x) {{ {filler} \
+         function small() {{ {small_body} return x; }} \
+         function big() {{ {large_body} return x; }} \
+         return [small, big]; }}"
+    );
+    let mut atoms = AtomTable::new();
+    let rules = crate::parser::EvalRules {
+        preparse_min_bytes: 512,
+        ..Default::default()
+    };
+    let program =
+        crate::parser::preparse::parse_lazy_entry_rules(&source, &mut atoms, false, rules)
+            .expect("parse lazy entry");
+    let root_id = find_function_id(&program).expect("outer fn");
+    let root = &program.arena.functions[root_id.0 as usize];
+    assert!(!root.lazy.has(LazyBits::PREPARSED));
+    assert!(!root.body.is_empty());
+    let mut saw_small = false;
+    let mut saw_big = false;
+    for (idx, func) in program.arena.functions.iter().enumerate() {
+        if idx == root_id.0 as usize {
+            continue;
+        }
+        let name = func.name.map(|atom| atom_name(&atoms, atom));
+        match name.as_deref() {
+            Some("small") => {
+                saw_small = true;
+                assert!(!func.lazy.has(LazyBits::PREPARSED));
+                assert!(!func.body.is_empty());
+            }
+            Some("big") => {
+                saw_big = true;
+                assert!(func.lazy.has(LazyBits::PREPARSED));
+                assert!(!func.lazy.has(LazyBits::NO_REFS));
+                assert!(func.body.is_empty());
+                let refs = canon_atoms(&atoms, program.arena.names(func.free_refs));
+                assert!(
+                    refs.iter().any(|r| r == "x"),
+                    "expected capture x in {refs:?}"
+                );
+            }
+            other => panic!("unexpected function {other:?}"),
+        }
+    }
+    assert!(saw_small && saw_big);
+}
+
+#[test]
+fn large_deferred_function_preparses_nested_children_and_runs_captures() {
+    let large_body = "total += 1; ".repeat(60);
+    let small_body = "total += 2; ".repeat(10);
+    let filler = "/* ".to_owned() + &"q".repeat(100 * 1024) + " */";
+    let source = format!(
+        "function outer(seed) {{ {filler} let total = seed; \
+         function small() {{ {small_body} return total; }} \
+         function big() {{ {large_body} return total; }} \
+         function unused() {{ {large_body} return total; }} \
+         return small() + '|' + big(); }} \
+         outer(10)"
+    );
+    let mut engine = crate::Engine::new().expect("engine");
+    engine.realm_mut().vm.enable_lazy_compilation(512);
+    // small adds 10 * 2 = 20 (total = 30), then big adds 60 * 1 = 60 (total = 90).
+    // Created: outer, big, unused (3); compiled: outer and big (2); small stays eager.
+    assert_eq!(engine.eval_script(&source).expect("eval"), "30|90");
+    let (created, compiled, _) = engine.realm().vm.lazy_run_stats();
+    assert_eq!((created, compiled), (3, 2));
+
+    let mut forced = crate::Engine::new().expect("forced");
+    forced.realm_mut().vm.enable_lazy_compilation_forced();
+    // Under forced lazy compilation, small is also deferred and compiles on call (4, 3).
+    // Captured lexical `total` still updates identically through the preparsed stubs.
+    assert_eq!(forced.eval_script(&source).expect("eval forced"), "30|90");
+    let (f_created, f_compiled, _) = forced.realm().vm.lazy_run_stats();
+    assert_eq!((f_created, f_compiled), (4, 3));
+}

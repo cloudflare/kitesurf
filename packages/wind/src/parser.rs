@@ -15,7 +15,7 @@ pub(crate) mod skip_scan;
 mod messages;
 mod module;
 mod pattern;
-mod preparse;
+pub(crate) mod preparse;
 mod stmt;
 #[cfg(test)]
 mod tests;
@@ -249,6 +249,7 @@ pub(crate) struct Parser<'a> {
     pub(crate) proposals: bool,
     pub(crate) skip_lazy_blocks: bool,
     pub(crate) preparse_min_bytes: u32,
+    pub(crate) preparse_nested_only: bool,
     pub(crate) in_direct_eval: bool,
     pub(crate) lazy_refs: Option<Box<LazyRefs>>,
     pub(crate) lazy_depth: u32,
@@ -267,7 +268,7 @@ pub(crate) struct Parser<'a> {
 
 /// Parses a script with the given initial strictness.
 pub fn parse_script(source: &str, atoms: &mut AtomTable, strict: bool) -> Result<Program, JsError> {
-    parse_script_inner(source, atoms, strict, EvalRules::default()).map_err(PError::into_inner)
+    parse_script_rules(source, atoms, strict, EvalRules::default())
 }
 
 /// Parses a script, enabling or disabling proposal syntax.
@@ -281,7 +282,7 @@ pub fn parse_script_with_proposals(
         proposals,
         ..EvalRules::default()
     };
-    parse_script_inner(source, atoms, strict, rules).map_err(PError::into_inner)
+    parse_script_rules(source, atoms, strict, rules)
 }
 
 /// Parses a script with proposal syntax and zero-AST preparsing above `preparse_min_bytes`.
@@ -297,7 +298,7 @@ pub fn parse_script_with_lazy(
         preparse_min_bytes,
         ..EvalRules::default()
     };
-    parse_script_inner(source, atoms, strict, rules).map_err(PError::into_inner)
+    parse_script_rules(source, atoms, strict, rules)
 }
 
 /// What direct eval or lazy function source may name, taken from enclosing code.
@@ -325,16 +326,17 @@ pub(crate) fn parse_script_rules(
     strict: bool,
     rules: EvalRules,
 ) -> Result<Program, JsError> {
-    parse_script_inner(source, atoms, strict, rules).map_err(PError::into_inner)
+    parse_script_inner(source, atoms, strict, rules, false).map_err(PError::into_inner)
 }
 
 pub(crate) use self::parse_script_rules as parse_direct_eval;
 
-fn parse_script_inner(
+pub(super) fn parse_script_inner(
     source: &str,
     atoms: &mut AtomTable,
     strict: bool,
     rules: EvalRules,
+    nested: bool,
 ) -> PResult<Program> {
     let _nesting = crate::nesting::start();
     let mut parser = Parser::new(source, atoms, strict, rules.is_module)?;
@@ -344,7 +346,8 @@ fn parse_script_inner(
     parser.ctx.class_init = rules.class_init;
     parser.ctx.await_reserved |= rules.await_reserved;
     parser.ctx.yield_reserved |= rules.yield_reserved;
-    parser.preparse_min_bytes = preparse::rules_min_bytes(&rules, source.len());
+    parser.preparse_min_bytes = preparse::entry_min_bytes(&rules, source.len(), nested);
+    parser.preparse_nested_only = nested;
     parser.eval_privates = rules.privates;
     parser.decode_surrogates = rules.decode_surrogates;
     parser.proposals = rules.proposals;
@@ -457,6 +460,7 @@ impl<'a> Parser<'a> {
             proposals: false,
             skip_lazy_blocks: false,
             preparse_min_bytes: 0,
+            preparse_nested_only: false,
             in_direct_eval: false,
             lazy_refs: None,
             lazy_depth: 0,

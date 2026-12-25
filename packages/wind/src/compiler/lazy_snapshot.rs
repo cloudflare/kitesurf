@@ -23,6 +23,44 @@ fn retains_binding(binding: &crate::compiler::scope::Binding) -> bool {
         )
 }
 
+impl LazyCompilerSnapshot {
+    pub(crate) fn bytes(&self) -> u64 {
+        let mut bytes = std::mem::size_of::<LazyCompilerSnapshot>();
+        for parent in &self.parents {
+            bytes += std::mem::size_of::<crate::compiler::lazy::LazyParentSnapshot>();
+            for frame in &parent.scopes {
+                bytes += std::mem::size_of::<crate::compiler::scope::ScopeSnapshot>()
+                    + frame.bindings.capacity()
+                        * std::mem::size_of::<crate::compiler::scope::Binding>();
+            }
+            bytes += parent.dynamic_scopes.capacity() * 16
+                + parent.eval.eval_vars.capacity() * 4
+                + parent.const_regs.capacity() * 16;
+        }
+        for frame in &self.private_scopes {
+            bytes += frame.capacity() * 8;
+        }
+        bytes += self.private_scopes.capacity() * 24 + self.const_atoms.capacity() * 4;
+        bytes as u64
+    }
+
+    pub(crate) fn shift(&mut self, delta: i64) {
+        if delta == 0 {
+            return;
+        }
+        for parent in &mut self.parents {
+            for binding in parent
+                .scopes
+                .iter_mut()
+                .flat_map(|frame| &mut frame.bindings)
+            {
+                let position = i64::from(binding.init_pos) + delta;
+                binding.init_pos = position.clamp(0, i64::from(u32::MAX)) as u32;
+            }
+        }
+    }
+}
+
 impl<'a> Compiler<'a> {
     /// Saves what a function that mentions only `refs` can see of the functions around it. A copy
     /// of all their names for each function would grow with the square of the script.

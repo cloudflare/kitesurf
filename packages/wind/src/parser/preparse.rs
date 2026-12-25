@@ -14,7 +14,7 @@ use super::lexer::{
 use super::pattern::{BoundName, FormalParams};
 use super::skip_scan::is_immediately_invoked;
 use super::{FuncContext, PError, PResult, Parser};
-use crate::atom::Atom;
+use crate::atom::{Atom, AtomTable};
 use crate::error::Span;
 
 pub(super) const MIN_PREPARSE_SOURCE: usize = 98_304;
@@ -44,6 +44,39 @@ pub(crate) fn rules_min_bytes(rules: &super::EvalRules, source_len: usize) -> u3
     } else {
         effective_min_bytes(rules.preparse_min_bytes, source_len, rules.in_indirect_eval)
     }
+}
+
+/// Preserves `policy.min_bytes` for nested deferred entries instead of clamping to 64 bytes,
+/// so small helpers inside large deferred wrappers do not allocate `LazyCompilerSnapshot`s.
+#[inline]
+pub(crate) fn entry_min_bytes(
+    rules: &super::EvalRules,
+    source_len: usize,
+    nested_only: bool,
+) -> u32 {
+    if !nested_only {
+        return rules_min_bytes(rules, source_len);
+    }
+    if rules.decode_surrogates || rules.preparse_min_bytes == 0 {
+        0
+    } else if rules.preparse_min_bytes == 1 {
+        1
+    } else if source_len < MIN_PREPARSE_SOURCE {
+        0
+    } else {
+        rules.preparse_min_bytes
+    }
+}
+
+/// Parses a deferred function slice while allowing zero-AST preparsing only for nested
+/// child functions (`lazy_depth > 2`), so the deferred root body itself always builds AST.
+pub(crate) fn parse_lazy_entry_rules(
+    source: &str,
+    atoms: &mut AtomTable,
+    strict: bool,
+    rules: super::EvalRules,
+) -> Result<super::ast::Program, crate::error::JsError> {
+    super::parse_script_inner(source, atoms, strict, rules, true).map_err(PError::into_inner)
 }
 
 pub(crate) enum PreparseOutcome {
@@ -836,6 +869,7 @@ impl Parser<'_> {
             .len()
             .saturating_sub(self.cur.span.start as usize);
         if min == 0
+            || (self.preparse_nested_only && self.lazy_depth <= 2)
             || self.decode_surrogates
             || is_async
             || is_generator

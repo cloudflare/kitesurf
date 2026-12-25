@@ -118,7 +118,7 @@ fn make_room_in_cells(
         *last_room_request = (ptr, new_bytes);
         let ord = core::sync::atomic::Ordering::Relaxed;
         CELL_TABLE.store(cells.as_ptr() as usize, ord);
-        ROOM_PTR.store(ptr, ord);
+        ROOM_PTR.store(ptr & !1, ord);
         ROOM_OLD.store(old_bytes, ord);
         ROOM_NEW.store(new_bytes, ord);
         if cap > cells.len() {

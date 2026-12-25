@@ -373,8 +373,8 @@ impl<T: BufferBytes> Arena<T> {
         (self.slots.len() - 1) as u32
     }
 
-    /// Fires when free room drops to at most an eighth of `old_bytes` (capped at 256 KiB),
-    /// so freshly grown arenas do not trigger redundant room requests or stale probes.
+    /// Fires when free room drops to an eighth of `old_bytes` (capped at 256 KiB), and sets bit 0
+    /// of the dedup key in the final quarter so a gap shrunk by other allocations is re-checked.
     #[inline]
     pub(crate) fn imminent_growth(&self) -> Option<(usize, usize, usize)> {
         let cap = self.slots.capacity();
@@ -383,8 +383,9 @@ impl<T: BufferBytes> Arena<T> {
             return None;
         }
         let free_slots = self.meta.unused + (cap - self.slots.len());
+        let free_bytes = free_slots.saturating_mul(Self::SLOT_BYTES);
         let lookahead = (old_bytes / 8).min(ROOM_LOOKAHEAD_BYTES);
-        if free_slots.saturating_mul(Self::SLOT_BYTES) > lookahead {
+        if free_bytes > lookahead {
             return None;
         }
         let add = if old_bytes >= QUARTER_GROW_BYTES {
@@ -393,11 +394,8 @@ impl<T: BufferBytes> Arena<T> {
             cap.max(4)
         };
         let new_bytes = cap.saturating_add(add).saturating_mul(Self::SLOT_BYTES);
-        (new_bytes >= ROOM_MIN_BYTES).then_some((
-            self.slots.as_ptr() as usize,
-            old_bytes,
-            new_bytes,
-        ))
+        let ptr = (self.slots.as_ptr() as usize) | usize::from(free_bytes <= lookahead / 4);
+        (new_bytes >= ROOM_MIN_BYTES).then_some((ptr, old_bytes, new_bytes))
     }
 
     /// Grows `slots` by a quarter once large so multi-megabyte arenas do not double into holes.

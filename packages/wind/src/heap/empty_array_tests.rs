@@ -230,6 +230,36 @@ fn ensure_arena_room_clears_old_bytes_for_multiple_imminent_arenas() {
 
 #[cfg(not(feature = "gc_zeal"))]
 #[test]
+fn ensure_arena_room_rechecks_in_final_quarter_of_lookahead() {
+    let mut heap = Heap::new();
+    while heap.weak_maps.imminent_growth().is_none() {
+        heap.weak_maps.alloc_raw(WeakMapData::default());
+    }
+    let first = heap.weak_maps.imminent_growth().expect("first imminent");
+    assert_eq!(first.0 & 1, 0);
+    room::set_force_move_cells(true);
+    heap.ensure_arena_room();
+    let after_first = heap.cells.as_ptr();
+    // Repeated checks within the first tier deduplicate without moving `cells`.
+    // Reaching the final quarter sets the urgent bit so a shrunk gap is re-checked.
+    heap.ensure_arena_room();
+    assert_eq!(heap.cells.as_ptr(), after_first);
+    while heap
+        .weak_maps
+        .imminent_growth()
+        .is_some_and(|r| r.0 & 1 == 0)
+    {
+        heap.weak_maps.alloc_raw(WeakMapData::default());
+    }
+    let urgent = heap.weak_maps.imminent_growth().expect("urgent imminent");
+    assert_eq!(urgent.0, first.0 | 1);
+    heap.ensure_arena_room();
+    room::set_force_move_cells(false);
+    assert_ne!(heap.cells.as_ptr(), after_first);
+}
+
+#[cfg(not(feature = "gc_zeal"))]
+#[test]
 fn large_view_clears_on_table_growth_and_arena_room_checks() {
     let mut heap = Heap::new();
     let medium_bytes = vec![0xe9; 256 * 1024];
