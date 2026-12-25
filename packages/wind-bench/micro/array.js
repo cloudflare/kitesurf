@@ -46,4 +46,8 @@ op("fill", `r = new Array(16).fill(0);`);
 op("isArray", `r = Array.isArray(i & 1 ? nums : rows[0]);`);
 op("at last", `r = nums.at(-1);`);
 op("unique", `r = [...new Set(nums)];`);
-op("from arguments", `r = take(1, 2, 3);`, `function take() { return Array.prototype.slice.call(arguments, 1); }`);
+op(
+  "from arguments",
+  `r = take(1, 2, 3);`,
+  `function take() { return Array.prototype.slice.call(arguments, 1); }`,
+);

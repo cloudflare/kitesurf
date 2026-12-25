@@ -17,14 +17,22 @@ op("call arrow", `r = add(i, 1);`);
 op("call function", `r = three(i, 1, 2);`);
 op("missing argument", `r = three(i, 1);`);
 op("default argument", `r = f(i);`, `const f = (a, b = 2) => a + b`);
-op("options argument", `r = f({ width: i });`, `const f = ({ width = 1, height = 2 } = {}) => width + height`);
+op(
+  "options argument",
+  `r = f({ width: i });`,
+  `const f = ({ width = 1, height = 2 } = {}) => width + height`,
+);
 op("rest argument", `r = f(1, 2, i);`, `const f = (...all) => all.length`);
 op("spread call", `r = three(...args);`, `const args = [1, 2, 3]`);
 op("apply", `r = three.apply(null, args);`, `const args = [1, 2, 3]`);
 op("call this", `r = Old.prototype.get.call(o);`, `const o = { x: 4 }`);
 op("bind call", `r = f(i);`, `const f = three.bind(null, 1, 2)`);
 op("bind create", `r = three.bind(null, i);`);
-op("arguments", `r = f(1, 2, 3);`, `function f() { let s = 0; for (let k = 0; k < arguments.length; k++) s += arguments[k]; return s; }`);
+op(
+  "arguments",
+  `r = f(1, 2, 3);`,
+  `function f() { let s = 0; for (let k = 0; k < arguments.length; k++) s += arguments[k]; return s; }`,
+);
 op("closure create", `r = () => i;`);
 op("closure counter", `r = next();`, `const next = (() => { let n = 0; return () => ++n; })()`);
 op("iife", `r = (function (x) { return x + 1; })(i);`);
@@ -42,4 +50,8 @@ op("instanceof", `r = b instanceof Shape;`, `const b = new Box(1, 2, 3)`);
 op("class define", `class A { constructor() { this.a = 1; } one() {} two() {} } r = A;`);
 op("try catch no throw", `try { r = add(i, 1); } catch (e) { r = e; }`);
 op("throw catch", `try { throw new Error('bad'); } catch (e) { r = e.message; }`);
-op("switch string", `switch (kinds[i & 3]) { case 'add': r = 1; break; case 'remove': r = 2; break; case 'update': r = 3; break; default: r = 0; }`, `const kinds = ['add', 'remove', 'update', 'other']`);
+op(
+  "switch string",
+  `switch (kinds[i & 3]) { case 'add': r = 1; break; case 'remove': r = 2; break; case 'update': r = 3; break; default: r = 0; }`,
+  `const kinds = ['add', 'remove', 'update', 'other']`,
+);

@@ -18,6 +18,14 @@ op("for of set", `let s = 0; for (const v of set) s += v; r = s;`);
 op("array destructure", `const [a, b] = pairs[i & 3]; r = b;`);
 op("array rest", `const [head, ...tail] = list; r = tail;`);
 op("swap", `[a, b] = [b, a]; r = a;`, `let a = 1, b = 2`);
-op("generator 8", `let s = 0; for (const x of g()) s += x; r = s;`, `function* g() { for (let k = 0; k < 8; k++) yield k; }`);
-op("custom iterator", `r = [...o];`, `const o = { [Symbol.iterator]() { let k = 0; return { next: () => ({ value: k, done: k++ >= 4 }) }; } }`);
+op(
+  "generator 8",
+  `let s = 0; for (const x of g()) s += x; r = s;`,
+  `function* g() { for (let k = 0; k < 8; k++) yield k; }`,
+);
+op(
+  "custom iterator",
+  `r = [...o];`,
+  `const o = { [Symbol.iterator]() { let k = 0; return { next: () => ({ value: k, done: k++ >= 4 }) }; } }`,
+);
 op("break early", `for (const x of list) if (x === 2) { r = x; break; }`);
