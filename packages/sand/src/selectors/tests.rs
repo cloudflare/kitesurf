@@ -550,6 +550,7 @@ fn rule_feature_set_invalidation_scopes() {
         self_dirty,
         descendants,
         siblings,
+        document: false,
     };
     let mut features = RuleFeatureSet::default();
     features.collect_selector(&compile(".self"));

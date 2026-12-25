@@ -23,7 +23,7 @@ use crate::cascade::rule_index::{
     CustomNames, IndexedDecl, IndexedRule, Origin, RuleBuckets, RuleFilter, RuleIndex, ScopeDef,
     TextSpan,
 };
-use crate::computed::{DisplayMode, FontFamilyId, StyleId, StylePool};
+use crate::computed::{ComputedBox, DisplayMode, FontFamilyId, StyleId, StylePool};
 use crate::cssom::container::{
     eval_compiled_container_condition, ContainerMetrics, ContainerRequirement,
 };
@@ -113,15 +113,14 @@ impl DocumentStyles {
         scope: InvalidationScope,
     ) -> usize {
         self.pool.reset_pass_counters();
-        let no_match = !scope.self_dirty && !scope.descendants && !scope.siblings;
-        let has_has = index.feature_set().has_has;
-        if no_match && !has_has {
+        let no_match =
+            !scope.self_dirty && !scope.descendants && !scope.siblings && !scope.document;
+        if no_match {
             return 0;
         }
         let mut resolver = Resolver::new(dom, index, limits, env, dom.is_quirks_mode());
-        if has_has {
-            let root = dom.parent(changed).unwrap_or_else(|| dom.root());
-            return resolver.restyle_from(root, self);
+        if scope.document {
+            return resolver.restyle_from(dom.root(), self);
         }
         let mut count = resolver.restyle_from(changed, self);
         if scope.siblings {
@@ -232,6 +231,10 @@ pub fn restyle_subtree<D: DomView, M: MediaEnv, F: FontMetrics>(
         config.quirks_mode,
     );
     resolver.restyle_from(root, styles);
+}
+
+pub(crate) fn line_height_or_fallback(boxed: &ComputedBox) -> f32 {
+    boxed.line_height_px().unwrap_or(boxed.font_size * 1.2)
 }
 
 fn resolve_env<M: MediaEnv, F: FontMetrics>(media: &M, fonts: &F) -> ResolveEnv {
@@ -717,6 +720,11 @@ impl<'a, D: DomView> Resolver<'a, D> {
         while let Some(node) = current {
             chain.push(node);
             current = dom.parent(node);
+        }
+        if let Some(&node) = chain.iter().rev().find(|&&node| dom.is_element(node)) {
+            let boxed = *styles.pool.get(styles.style_for(node.as_usize()));
+            self.env.root_font_size = boxed.font_size;
+            styles.pool.root_line_height = line_height_or_fallback(&boxed);
         }
         let parent_flex_grid = chain
             .iter()
@@ -2960,6 +2968,9 @@ fn fold_bytes(hash: &mut u64, bytes: &[u8]) {
         *hash = (*hash).wrapping_mul(0x0000_0100_0000_01B3);
     }
 }
+
+#[cfg(test)]
+mod restyle_tests;
 
 #[cfg(test)]
 mod tests {

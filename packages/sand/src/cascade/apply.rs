@@ -526,10 +526,7 @@ impl<'s> ApplyState<'s> {
             self.intern_cold_tail(pool);
         }
         if self.parent == StyleId::INITIAL {
-            pool.root_line_height = self
-                .box_style
-                .line_height_px()
-                .unwrap_or(self.box_style.font_size * 1.2);
+            pool.root_line_height = crate::cascade::line_height_or_fallback(&self.box_style);
         }
         pool.intern_box_ref(&self.box_style)
     }

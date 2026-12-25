@@ -15,6 +15,7 @@ pub struct InvalidationScope {
     pub self_dirty: bool,
     pub descendants: bool,
     pub siblings: bool,
+    pub document: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -206,6 +207,7 @@ fn merge_scope(left: InvalidationScope, right: InvalidationScope) -> Invalidatio
         self_dirty: left.self_dirty || right.self_dirty,
         descendants: left.descendants || right.descendants,
         siblings: left.siblings || right.siblings,
+        document: left.document || right.document,
     }
 }
 

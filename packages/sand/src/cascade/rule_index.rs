@@ -26,8 +26,8 @@ use crate::selectors::{
     for_each_rightmost_key_with_presence, hash_str, matches_selector_list,
     parse_selector_list_with_namespaces, set_mask_bit, AncestorFilter, AttrOp, AttrSelector,
     Combinator, CompiledSelector, DocPresence, FilteredSelector, MatchContext, NamespaceMap,
-    NamespaceMatch, NthKind, PseudoClass, PseudoElement, RightmostKeyRef, RuleFeatureSet,
-    SelectorList, SelectorOp, Specificity,
+    InvalidationScope, InvalidationSet, NamespaceMatch, NthKind, PseudoClass, PseudoElement,
+    RightmostKeyRef, RuleFeatureSet, SelectorList, SelectorOp, Specificity,
 };
 use crate::syntax::{
     parse_stylesheet, scan_leading_namespaces, scan_stylesheet_fast, AtRule, FastRule, RawDecl,
@@ -693,9 +693,26 @@ impl RuleIndex {
 
     fn collect_feature_set(&self) -> RuleFeatureSet {
         let mut set = RuleFeatureSet::default();
-        if self.feature_set_enabled {
-            set.collect_selectors(self.rules.iter().map(|rule| &rule.selector));
+        if !self.feature_set_enabled {
+            return set;
         }
+        set.collect_selectors(self.rules.iter().map(|rule| &rule.selector));
+        for rule in &self.rules {
+            collect_nested_broad_features(&mut set, &rule.selector.ops);
+        }
+        for scope in &self.scopes {
+            collect_broad_list(&mut set, &scope.root);
+            if let Some(limit) = &scope.limit {
+                collect_broad_list(&mut set, limit);
+            }
+        }
+        let lang = InvalidationScope {
+            self_dirty: true,
+            descendants: true,
+            siblings: false,
+            document: false,
+        };
+        add_feature_scope(&mut set.attrs, "lang", lang);
         set
     }
 
@@ -728,6 +745,67 @@ impl RuleIndex {
         tokens.clear();
         if tokens.capacity() > MAX_LAZY_TOKENS {
             tokens.shrink_to(MAX_LAZY_TOKENS);
+        }
+    }
+}
+
+const fn broad_scope() -> InvalidationScope {
+    InvalidationScope {
+        self_dirty: false,
+        descendants: false,
+        siblings: false,
+        document: true,
+    }
+}
+
+fn add_feature_scope(
+    map: &mut FxHashMap<String, InvalidationSet>,
+    name: &str,
+    scope: InvalidationScope,
+) {
+    let set = map.entry(name.to_owned()).or_default();
+    set.scope.self_dirty |= scope.self_dirty;
+    set.scope.descendants |= scope.descendants;
+    set.scope.siblings |= scope.siblings;
+    set.scope.document |= scope.document;
+}
+
+fn collect_broad_selector(set: &mut RuleFeatureSet, selector: &CompiledSelector) {
+    let scope = broad_scope();
+    selector.for_each_class_name(&mut |name| {
+        add_feature_scope(&mut set.classes, name, scope);
+    });
+    selector.for_each_id_name(&mut |name| {
+        add_feature_scope(&mut set.ids, name, scope);
+    });
+    selector.for_each_attr_name(&mut |name| {
+        add_feature_scope(&mut set.attrs, name, scope);
+    });
+}
+
+fn collect_broad_list(set: &mut RuleFeatureSet, list: &SelectorList) {
+    for selector in &list.selectors {
+        collect_broad_selector(set, selector);
+    }
+}
+
+fn collect_nested_broad_features(set: &mut RuleFeatureSet, ops: &[SelectorOp]) {
+    for op in ops {
+        match op {
+            SelectorOp::Has(list)
+            | SelectorOp::Pseudo(PseudoClass::Host(Some(list)))
+            | SelectorOp::Pseudo(PseudoClass::HostContext(list))
+            | SelectorOp::Pseudo(PseudoClass::Nth { of: Some(list), .. }) => {
+                for selector in list {
+                    collect_broad_selector(set, selector);
+                }
+            }
+            SelectorOp::Is(list) | SelectorOp::Not(list) => {
+                for selector in list {
+                    collect_nested_broad_features(set, &selector.ops);
+                }
+            }
+            _ => {}
         }
     }
 }
