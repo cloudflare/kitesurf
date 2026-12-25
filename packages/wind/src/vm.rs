@@ -344,7 +344,7 @@ pub struct Vm {
     pub(crate) pending_thrown_value: Option<Value>,
     pub(crate) pending_thrown_error: Option<JsError>,
     pub fuel: u64,
-    work_remainder: u64,
+    pub(crate) work_remainder: u64,
     regex_work_remainder: u64,
     pub tier_up: TierUpState,
     pub(crate) native_depth: u32,

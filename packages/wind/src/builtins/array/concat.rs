@@ -331,7 +331,31 @@ fn join_two_kinds(lk: &ElementsKind, rk: &ElementsKind, len: usize) -> Option<El
     }
 }
 
+#[cfg(not(feature = "gc_zeal"))]
 #[inline(always)]
+fn charge_work_ok(vm: &mut Vm, units: u64) -> bool {
+    let fuel = vm.fuel;
+    if units == 0 || fuel == u64::MAX {
+        return true;
+    }
+    let total = vm.work_remainder.saturating_add(units);
+    let steps = total / crate::vm::NATIVE_WORK_PER_STEP;
+    if fuel > steps {
+        vm.work_remainder = total % crate::vm::NATIVE_WORK_PER_STEP;
+        vm.fuel = fuel - steps;
+        return true;
+    }
+    charge_work_exhaust(vm, units)
+}
+
+#[cfg(not(feature = "gc_zeal"))]
+#[cold]
+#[inline(never)]
+fn charge_work_exhaust(vm: &mut Vm, units: u64) -> bool {
+    vm.charge_work(units).is_ok()
+}
+
+#[inline(never)]
 fn slice_fast(vm: &mut Vm, this: Value, start_arg: Value, end_arg: Value) -> Value {
     let Some(elements) = plain_array_elements(vm, this) else {
         return Value::EMPTY;
@@ -339,6 +363,23 @@ fn slice_fast(vm: &mut Vm, this: Value, start_arg: Value, end_arg: Value) -> Val
     if !array_species_is_default(vm) {
         return Value::EMPTY;
     }
+    #[cfg(not(feature = "gc_zeal"))]
+    if let Some(id) = elements
+        && let Some(out) = slice_i32_fast(vm, id, start_arg, end_arg)
+    {
+        return out;
+    }
+    slice_fast_other(vm, this, elements, start_arg, end_arg)
+}
+
+#[inline(never)]
+fn slice_fast_other(
+    vm: &mut Vm,
+    this: Value,
+    elements: Option<ElementsId>,
+    start_arg: Value,
+    end_arg: Value,
+) -> Value {
     let kind = match elements {
         Some(id) => match vm.heap.elements.get(id) {
             Some(kind) => kind,
@@ -366,7 +407,59 @@ fn slice_fast(vm: &mut Vm, this: Value, start_arg: Value, end_arg: Value) -> Val
     }
 }
 
-#[inline(always)]
+#[cfg(not(feature = "gc_zeal"))]
+fn slice_i32_fast(vm: &mut Vm, id: ElementsId, start_arg: Value, end_arg: Value) -> Option<Value> {
+    let len = {
+        let kind = vm.heap.elements.get(id)?;
+        match kind {
+            ElementsKind::PackedI32(_) | ElementsKind::InlineI32 { .. } => kind.len(),
+            _ => return None,
+        }
+    };
+    let Some(start) = plain_slice_bound(start_arg, len, 0) else {
+        return Some(Value::EMPTY);
+    };
+    let Some(end) = plain_slice_bound(end_arg, len, len) else {
+        return Some(Value::EMPTY);
+    };
+    let lo = start as usize;
+    let hi = (end as usize).max(lo);
+    let count = hi - lo;
+    if !charge_work_ok(vm, count as u64) {
+        return Some(Value::EMPTY);
+    }
+    let elem_raw = if count == 0 {
+        0
+    } else if count <= 3 {
+        let (d0, d1, d2) = {
+            let Some(kind) = vm.heap.elements.get(id) else {
+                return Some(Value::EMPTY);
+            };
+            let slice = match kind {
+                ElementsKind::PackedI32(data) => data.as_slice(),
+                ElementsKind::InlineI32 { len, data } => ElementsKind::inline_i32_slice(*len, data),
+                _ => return Some(Value::EMPTY),
+            };
+            let Some(sub) = slice.get(lo..hi) else {
+                return Some(Value::EMPTY);
+            };
+            (
+                sub.first().copied().unwrap_or(0),
+                sub.get(1).copied().unwrap_or(0),
+                sub.get(2).copied().unwrap_or(0),
+            )
+        };
+        vm.heap.alloc_inline_i32_slot(count as u8, d0, d1, d2)
+    } else {
+        vm.heap.alloc_sliced_i32_slot(id, lo, hi)
+    };
+    Some(
+        vm.heap
+            .alloc_dense_array_cell_raw(elem_raw, vm.intrinsics.array_proto),
+    )
+}
+
+#[inline(never)]
 fn concat_fast(vm: &mut Vm, this: Value, other: Value, argc: u8) -> Value {
     if argc != 1 || !this.is_object() || !array_concat_is_default(vm) {
         return Value::EMPTY;
@@ -377,6 +470,23 @@ fn concat_fast(vm: &mut Vm, this: Value, other: Value, argc: u8) -> Value {
     ) else {
         return Value::EMPTY;
     };
+    #[cfg(not(feature = "gc_zeal"))]
+    if let (Some(le_id), Some(re_id)) = (le, re)
+        && let Some(out) = concat_i32_fast(vm, le_id, re_id)
+    {
+        return out;
+    }
+    concat_fast_other(vm, this, other, le, re)
+}
+
+#[inline(never)]
+fn concat_fast_other(
+    vm: &mut Vm,
+    this: Value,
+    other: Value,
+    le: Option<ElementsId>,
+    re: Option<ElementsId>,
+) -> Value {
     let lk = match le {
         Some(id) => match vm.heap.elements.get(id) {
             Some(kind) => kind,
@@ -414,6 +524,35 @@ fn concat_fast(vm: &mut Vm, this: Value, other: Value, argc: u8) -> Value {
     } else {
         new_array(vm, kind)
     }
+}
+
+#[cfg(not(feature = "gc_zeal"))]
+fn concat_i32_fast(vm: &mut Vm, left_id: ElementsId, right_id: ElementsId) -> Option<Value> {
+    let total = {
+        let lk = vm.heap.elements.get(left_id)?;
+        let rk = vm.heap.elements.get(right_id)?;
+        let left = match lk {
+            ElementsKind::PackedI32(data) => data.len(),
+            ElementsKind::InlineI32 { len, .. } => usize::from(*len),
+            _ => return None,
+        };
+        let right = match rk {
+            ElementsKind::PackedI32(data) => data.len(),
+            ElementsKind::InlineI32 { len, .. } => usize::from(*len),
+            _ => return None,
+        };
+        left + right
+    };
+    if total == 0 || total > MAX_DENSE_ARRAY_LEN as usize {
+        return None;
+    }
+    if !charge_work_ok(vm, total as u64) {
+        return Some(Value::EMPTY);
+    }
+    Some(
+        vm.heap
+            .concat_i32_arrays(left_id, right_id, vm.intrinsics.array_proto),
+    )
 }
 
 /// Direct shortcut entry for plain `Array.prototype.slice` and single-arg `concat`.

@@ -542,6 +542,7 @@ pub struct ElementsArena {
     #[cfg(any(test, debug_assertions))]
     shared: rustc_hash::FxHashSet<u32>,
     pub(super) has_values: super::bits::BitSet,
+    pub(super) spares: super::own_elements::SpareElements,
 }
 
 impl ElementsArena {
@@ -559,6 +560,7 @@ impl ElementsArena {
             #[cfg(any(test, debug_assertions))]
             shared: rustc_hash::FxHashSet::default(),
             has_values: super::bits::BitSet::default(),
+            spares: super::own_elements::SpareElements::default(),
         }
     }
 
@@ -879,7 +881,7 @@ impl ElementsArena {
     pub fn free_owner(&mut self, id: ElementsId) {
         #[cfg(any(test, debug_assertions))]
         self.shared.remove(&id.raw());
-        self.slots.drop_raw(id.raw());
+        self.free_owner_inner(id.raw());
     }
 
     /// Returns the number of live buffers.

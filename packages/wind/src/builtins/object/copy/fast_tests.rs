@@ -555,3 +555,55 @@ fn object_spread_and_assign_shortcuts_cover_old_gen_primitives_and_fallbacks() {
     assert_eq!(old, "1,3,4|7,3");
     assert!(engine.realm().vm.heap.miscounted().is_empty());
 }
+
+#[test]
+fn entries_recycles_spare_buffers_across_sizes_and_gc() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "var o1 = { a: { tag: 1 } };
+             var o2 = { a: 1, b: { tag: 2 } };
+             var o3 = { a: 1, b: 2, c: { tag: 3 } };
+             var o4 = { a: 1, b: 2, c: 3, d: { tag: 4 } };
+             var o5 = { a: 1, b: 2, c: 3, d: 4, e: 5 };
+             var ov = {};
+             ov.p1 = 1; ov.p2 = 2; ov.p3 = 3; ov.p4 = 4; ov.p5 = 5; ov.p6 = 6; ov.p7 = 7;
+             for (var i = 0; i < 32; i++) {
+                 Object.entries(o3);
+             }
+             var popped = Object.entries(o2);
+             popped[0].pop();
+             popped = null;",
+        )
+        .expect("burst");
+    engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+    engine
+        .eval_script(
+            "var e1 = Object.entries(o1);
+             var e2 = Object.entries(o2);
+             var e3 = Object.entries(o3);
+             var e4 = Object.entries(o4);
+             var e5 = Object.entries(o5);
+             var eov = Object.entries(ov);",
+        )
+        .expect("entries");
+    engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+    let out = engine
+        .eval_script(
+            "[
+                 e1.length + ':' + e1[0][0] + '=' + e1[0][1].tag,
+                 e2.length + ':' + e2[0][1] + ',' + e2[1][1].tag,
+                 e3.length + ':' + e3[0][0] + e3[1][0] + e3[2][0] + '=' + e3[2][1].tag,
+                 e4.length + ':' + e4[3][0] + '=' + e4[3][1].tag,
+                 e5.length + ':' + e5[4][0] + '=' + e5[4][1],
+                 eov.length + ':' + eov[0][1] + ',' + eov[6][1],
+             ].join('|')",
+        )
+        .expect("read");
+    assert_eq!(out, "1:a=1|2:1,2|3:abc=3|4:d=4|5:e=5|7:1,7");
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+    let cloned = engine.realm().vm.heap.clone();
+    assert_eq!(cloned.elements.spares_capacity_bytes(), 0);
+    engine.realm_mut().vm.heap.trim(true);
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+}

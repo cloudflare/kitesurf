@@ -198,6 +198,13 @@ impl ArenaMeta {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn push_free_cold(&mut self, raw: u32) {
+        self.free.push(raw);
+        self.unused = self.free.len();
+    }
+
     #[inline(never)]
     fn prepare_collection(&mut self, slots_len: usize, full: bool) -> Option<Vec<u32>> {
         self.needed = self.needed.max(self.live_len(slots_len));
@@ -449,6 +456,29 @@ impl<T: BufferBytes> Arena<T> {
         Some(raw)
     }
 
+    /// Writes a value with known `bytes` into a `None` free-list slot without `Drop` glue.
+    /// Returns `Err(value)` when the free list is empty so callers route growth to a cold helper.
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(always)]
+    pub(crate) fn try_alloc_free_with_bytes(&mut self, value: T, bytes: usize) -> Result<u32, T> {
+        let Some(last) = self.meta.unused.checked_sub(1) else {
+            return Err(value);
+        };
+        let Some(&raw) = self.meta.free.get(last) else {
+            return Err(value);
+        };
+        let Some(slot) = self.slots.get_mut(raw as usize) else {
+            return Err(value);
+        };
+        if slot.is_some() {
+            return Err(value);
+        }
+        self.meta.unused = last;
+        self.meta.bytes += bytes + Self::SLOT_BYTES;
+        *slot = Some(value);
+        Ok(raw)
+    }
+
     #[inline(always)]
     pub(crate) fn alloc_with_fallback(
         &mut self,
@@ -670,6 +700,30 @@ impl<T: BufferBytes> Arena<T> {
         self.meta.free.truncate(self.meta.unused);
         self.meta.free.push(raw);
         self.meta.unused = self.meta.free.len();
+    }
+
+    /// Borrows the raw `Option<T>` slot at `raw` for specialized in-place drop paths.
+    /// Callers clearing a live slot must follow immediately with `record_freed_raw`.
+    #[inline(always)]
+    pub(crate) fn slot_option_mut(&mut self, raw: u32) -> Option<&mut Option<T>> {
+        self.slots.get_mut(raw as usize)
+    }
+
+    /// Updates arena byte accounting, clean bits, and the free list after clearing slot `raw`.
+    /// Caller must have already set `self.slots[raw]` to `None` and computed its `buffer_bytes`.
+    #[inline(always)]
+    pub(crate) fn record_freed_raw(&mut self, raw: u32, bytes: usize) {
+        self.meta.bytes = self.meta.bytes.saturating_sub(bytes + Self::SLOT_BYTES);
+        self.meta.clean.remove(raw);
+        if self.meta.free.len() > self.meta.unused {
+            self.meta.free.truncate(self.meta.unused);
+        }
+        if self.meta.free.len() < self.meta.free.capacity() {
+            self.meta.free.push(raw);
+            self.meta.unused = self.meta.free.len();
+        } else {
+            self.meta.push_free_cold(raw);
+        }
     }
 
     /// Prepares for a collection and passes on what was written since the last one. A slot can

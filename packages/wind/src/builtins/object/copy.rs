@@ -11,7 +11,7 @@ use crate::builtins::shared::{alloc_shared_array, alloc_shared_owner_empty};
 use crate::builtins::{Host, R, arg, make_array, make_array_owned, with_roots};
 use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, ObjectKind};
 use crate::shape::PropertyFlags;
-use crate::value::{ObjectId, ShapeId, StringId, Value};
+use crate::value::{ElementsId, ObjectId, ShapeId, StringId, Value};
 use crate::vm::name_lists::{find_own_keys, insert_own_keys, own_shape_keys, plain_assign_count};
 use crate::vm::property::read_own_slot;
 use crate::vm::{Vm, array_from_values, atom_key_value, new_array, plain_object};
@@ -96,6 +96,24 @@ pub(crate) fn entries_fast(vm: &mut Vm, id: ObjectId) -> Option<Value> {
         return None;
     }
     let (_, key_elems) = find_own_keys(vm, shape)?;
+    let inline_cap = ((word3 >> 24) & 0xFF) as usize;
+    if len <= inline_cap {
+        return vm
+            .heap
+            .alloc_entry_arrays_inline(id, key_elems, len, vm.intrinsics.array_proto);
+    }
+    entries_fast_overflow(vm, id, key_elems, len)
+}
+
+#[cfg(not(feature = "gc_zeal"))]
+#[cold]
+#[inline(never)]
+fn entries_fast_overflow(
+    vm: &mut Vm,
+    id: ObjectId,
+    key_elems: ElementsId,
+    len: usize,
+) -> Option<Value> {
     let mut keys = [Value::UNDEFINED; 8];
     match vm.heap.elements.get(key_elems) {
         Some(ElementsKind::PackedValues(slice)) if slice.len() == len => {
@@ -106,17 +124,10 @@ pub(crate) fn entries_fast(vm: &mut Vm, id: ObjectId) -> Option<Value> {
         }
         _ => return None,
     }
-    let inline_cap = ((word3 >> 24) & 0xFF) as usize;
+    let header = vm.heap.header(id);
     let mut vals = [Value::UNDEFINED; 8];
-    if len <= inline_cap {
-        for (slot, dst) in vals.iter_mut().take(len).enumerate() {
-            *dst = vm.heap.inline_value(id, slot as u8);
-        }
-    } else {
-        let header = vm.heap.header(id);
-        for (slot, dst) in vals.iter_mut().take(len).enumerate() {
-            *dst = read_own_slot(vm, id, header, slot as u16);
-        }
+    for (slot, dst) in vals.iter_mut().take(len).enumerate() {
+        *dst = read_own_slot(vm, id, header, slot as u16);
     }
     Some(
         vm.heap
