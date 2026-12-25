@@ -421,6 +421,15 @@ pub(super) fn run_shortcut(
                 second,
             );
         }
+        if shortcut == Shortcut::DECODE_URI_COMPONENT || shortcut == Shortcut::DECODE_URI {
+            return crate::builtins::uri::decode_uri_shortcut(
+                vm,
+                argc,
+                first,
+                shortcut == Shortcut::DECODE_URI,
+            )
+            .to_bits();
+        }
         return date_string::extended_shortcut(
             vm, host, shortcut, arg_window, argc, this, first, second,
         );

@@ -113,6 +113,8 @@ impl Shortcut {
     pub(in crate::vm::call) const STRING_ENDS_WITH: Self = Self(100);
     pub(in crate::vm::call) const STRING_LAST_INDEX_OF: Self = Self(101);
     pub(in crate::vm::call) const STRING_TRIM: Self = Self(102);
+    pub(in crate::vm::call) const DECODE_URI_COMPONENT: Self = Self(111);
+    pub(in crate::vm::call) const DECODE_URI: Self = Self(112);
 
     /// Built-ins that call a function for each element. They push frames too, one after another,
     /// and `call::rounds` numbers them after all others.
