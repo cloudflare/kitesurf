@@ -385,6 +385,7 @@ fn take_first<T: Copy>(data: &mut Vec<T>) -> Option<T> {
     }
 }
 
+#[derive(Clone, Copy)]
 enum StrView<'a> {
     Latin1(&'a [u8]),
     Utf16(&'a [u16]),

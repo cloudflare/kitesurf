@@ -420,12 +420,12 @@ fn case_changed(units: &[u16], to_upper: bool) -> bool {
         let (scalar, next) = dec(units, index);
         index = next;
         let Some(ch) = scalar else { continue };
-        let mut mapped = if to_upper {
-            ch.to_uppercase()
+        let same = if to_upper {
+            ch.to_uppercase().eq([ch])
         } else {
-            ch.to_lowercase()
+            ch.to_lowercase().eq([ch])
         };
-        if mapped.next() != Some(ch) || mapped.next().is_some() {
+        if !same {
             return true;
         }
     }
