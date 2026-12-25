@@ -71,8 +71,9 @@ const FILTER_GAUSSIAN_BLUR: u8 = 0x00;
 const FILTER_COLOR_MATRIX: u8 = 0x01;
 const FILTER_DROP_SHADOW: u8 = 0x02;
 
-const RES_KIND_IMAGE: u8 = 0;
-const RES_KIND_FONT_METADATA: u8 = 2;
+pub const RES_KIND_IMAGE: u8 = 0;
+pub const RES_KIND_FONT_METADATA: u8 = 2;
+pub const IMAGE_FORMAT_ENCODED: u8 = 2;
 const FONT_METADATA_BYTES: usize = 20;
 const RESOURCE_ENTRY_RESERVED_BYTES: usize = 2;
 
@@ -111,6 +112,8 @@ pub struct Ksc0Sink {
     resource_offset: u32,
     resources: Vec<ResourceEntry>,
     resources_appended: bool,
+    used_images: rustc_hash::FxHashSet<u64>,
+    used_fonts: rustc_hash::FxHashSet<u32>,
     layer_depth: i32,
     emit_parts: bool,
     transform_stack: Vec<[f64; 6]>,
@@ -141,6 +144,8 @@ impl Ksc0Sink {
             resource_offset: 0,
             resources: Vec::new(),
             resources_appended: false,
+            used_images: rustc_hash::FxHashSet::default(),
+            used_fonts: rustc_hash::FxHashSet::default(),
             layer_depth: 0,
             emit_parts,
             transform_stack: Vec::with_capacity(8),
@@ -203,6 +208,8 @@ impl Ksc0Sink {
         format: u8,
         data: &[u8],
     ) {
+        self.resources
+            .retain(|entry| !(entry.kind == RES_KIND_IMAGE && entry.hash == hash));
         self.resources.push(ResourceEntry {
             hash,
             width,
@@ -222,18 +229,49 @@ impl Ksc0Sink {
         face_index: u32,
         upem: u32,
     ) {
+        let hash = u64::from(font_id);
+        self.resources
+            .retain(|entry| !(entry.kind == RES_KIND_FONT_METADATA && entry.hash == hash));
         let mut payload = [0u8; FONT_METADATA_BYTES];
         payload[0..8].copy_from_slice(&stable_hash.to_le_bytes());
         payload[8..16].copy_from_slice(&blob_hash.to_le_bytes());
         payload[16..20].copy_from_slice(&face_index.to_le_bytes());
         self.resources.push(ResourceEntry {
-            hash: u64::from(font_id),
+            hash,
             width: 0,
             height: upem,
             kind: RES_KIND_FONT_METADATA,
             format: 0,
             data: payload.to_vec(),
         });
+    }
+
+    /// Image hashes referenced by recorded ops, sorted ascending.
+    pub fn used_image_hashes(&self) -> Vec<u64> {
+        let mut hashes: Vec<u64> = self.used_images.iter().copied().collect();
+        hashes.sort_unstable();
+        hashes
+    }
+
+    /// Font ids referenced by recorded glyph runs, sorted ascending.
+    pub fn used_font_ids(&self) -> Vec<u32> {
+        let mut ids: Vec<u32> = self.used_fonts.iter().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Sorted image hashes referenced by recorded ops, clearing the set.
+    pub fn take_used_images(&mut self) -> Vec<u64> {
+        let hashes = self.used_image_hashes();
+        self.used_images.clear();
+        hashes
+    }
+
+    /// Sorted font ids referenced by recorded glyph runs, clearing the set.
+    pub fn take_used_fonts(&mut self) -> Vec<u32> {
+        let ids = self.used_font_ids();
+        self.used_fonts.clear();
+        ids
     }
 
     /// Reset state for a new frame while retaining the underlying buffer capacity.
@@ -250,6 +288,8 @@ impl Ksc0Sink {
         self.resource_offset = 0;
         self.resources.clear();
         self.resources_appended = false;
+        self.used_images.clear();
+        self.used_fonts.clear();
         self.layer_depth = 0;
         self.emit_parts = emit_parts;
         self.transform_stack.clear();
@@ -1245,6 +1285,7 @@ impl PaintSink for Ksc0Sink {
         if run.glyphs.is_empty() {
             return;
         }
+        self.used_fonts.insert(run.font_id);
         let m = self.current_transform();
         let can_compact = run
             .glyphs
@@ -1299,6 +1340,9 @@ impl PaintSink for Ksc0Sink {
         };
         if self.draw_form_control_glyphs(text, x, baseline_y, height, color) {
             return;
+        }
+        if self.form_control_font.is_some() {
+            self.used_fonts.insert(FORM_CONTROL_FONT_ID);
         }
         let m = self.current_transform();
         self.buf.push(TAG_TEXT_RUN);
@@ -1377,6 +1421,7 @@ impl PaintSink for Ksc0Sink {
     }
 
     fn draw_image_ref(&mut self, rect: PhysicalRect, image_hash: u64) {
+        self.used_images.insert(image_hash);
         let m = self.current_transform();
         self.buf.push(TAG_FILL);
         self.buf.push(0);
@@ -1525,7 +1570,8 @@ fn write_path(buf: &mut Vec<u8>, path: &BezPath) {
     buf.push(PATH_END);
 }
 
-fn fx_hash_u64(bytes: &[u8]) -> u64 {
+/// Deterministic FNV-like 64-bit hash shared with the engine font key formulas.
+pub fn fx_hash_u64(bytes: &[u8]) -> u64 {
     const SEED: u64 = 0xcbf29ce484222325;
     const K: u64 = 0x100000001b3;
     let mut h: u64 = SEED;
@@ -1542,6 +1588,26 @@ fn fx_hash_u64(bytes: &[u8]) -> u64 {
         h = (h ^ u64::from(b)).wrapping_mul(K);
     }
     h ^ (bytes.len() as u64)
+}
+
+/// Mix a blob hash and a face index the same way the renderer derives font data keys.
+pub fn mix64(hash: u64, id: u32) -> u64 {
+    let mut h = hash ^ u64::from(id).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 27;
+    h.wrapping_mul(0x94D0_49BB_1331_11EB)
+}
+
+/// Renderer key that resolves a font metadata entry to its data bytes.
+pub fn font_data_key(blob_hash: u64, face_index: u32) -> u64 {
+    mix64(blob_hash, face_index)
+}
+
+/// Stable font hash for empty variation coordinates, matching core's mix_coord_hash.
+pub fn stable_font_hash(blob_hash: u64) -> u64 {
+    let mut h = blob_hash.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 27;
+    h.wrapping_mul(0x94D0_49BB_1331_11EB)
 }
 
 fn multiply_affine(a: [f64; 6], b: [f64; 6]) -> [f64; 6] {
@@ -2267,5 +2333,143 @@ mod tests {
         sink.reset(320, 240, false);
         assert_eq!(sink.buf.capacity(), cap);
         assert_eq!(sink.op_count(), 0);
+    }
+
+    #[test]
+    fn used_ids_record_images_and_glyph_runs_sorted() {
+        let mut sink = Ksc0Sink::new(200, 100, false);
+        sink.draw_image_ref(rect(0.0, 0.0, 10.0, 10.0), 42);
+        sink.draw_image_ref(rect(0.0, 0.0, 10.0, 10.0), 7);
+        let glyphs = [PaintGlyph {
+            glyph_id: 1,
+            x: 0.0,
+            y: 10.0,
+            source_start: 0,
+            source_end: 1,
+        }];
+        for font_id in [3, 1] {
+            sink.draw_glyph_run(PaintGlyphRun {
+                font_id,
+                font_size_px: 16.0,
+                color: Rgba8::BLACK,
+                baseline_y: 10.0,
+                is_vertical: false,
+                glyphs: &glyphs,
+            });
+        }
+        assert_eq!(sink.used_image_hashes(), vec![7, 42]);
+        assert_eq!(sink.used_font_ids(), vec![1, 3]);
+        assert_eq!(sink.take_used_images(), vec![7, 42]);
+        assert!(sink.used_image_hashes().is_empty());
+        assert_eq!(sink.take_used_fonts(), vec![1, 3]);
+        assert!(sink.used_font_ids().is_empty());
+    }
+
+    #[test]
+    fn reset_clears_used_resource_sets() {
+        let mut sink = Ksc0Sink::new(100, 100, false);
+        sink.draw_image_ref(rect(0.0, 0.0, 10.0, 10.0), 9);
+        sink.reset(100, 100, false);
+        assert!(sink.used_image_hashes().is_empty());
+        assert!(sink.used_font_ids().is_empty());
+    }
+
+    #[test]
+    fn form_control_text_tracks_font_only_when_registered() {
+        let mut plain = Ksc0Sink::new(200, 100, false);
+        plain.draw_form_control_text(rect(10.0, 20.0, 100.0, 20.0), "hello", Rgba8::BLACK);
+        assert!(plain.used_font_ids().is_empty());
+
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../engine/public/fonts/Arimo.ttf"
+        );
+        let Ok(bytes) = std::fs::read(path) else {
+            return;
+        };
+        let mut sink = Ksc0Sink::new(200, 100, false);
+        sink.set_form_control_font(3, bytes, 0);
+        sink.draw_form_control_text(rect(10.0, 20.0, 100.0, 20.0), "hello", Rgba8::BLACK);
+        assert_eq!(sink.used_font_ids(), vec![3]);
+    }
+
+    #[test]
+    fn resource_registration_deduplicates_by_kind_and_hash() {
+        let hint = [2u32.to_le_bytes(), 3u32.to_le_bytes()].concat();
+        let mut sink = Ksc0Sink::new(100, 100, false);
+        for _ in 0..2 {
+            sink.register_image_resource(42, 2, 3, IMAGE_FORMAT_ENCODED, &hint);
+            sink.register_font_resource(7, 11, 22, 1, 1000);
+        }
+        let bytes = sink.finish().to_vec();
+        let offset = u32_at(&bytes, 28) as usize;
+        assert_eq!(u32_at(&bytes, offset), 2);
+    }
+
+    #[test]
+    fn format_two_image_resource_writes_hint_payload() {
+        let hint = [2u32.to_le_bytes(), 3u32.to_le_bytes()].concat();
+        let mut sink = Ksc0Sink::new(100, 100, false);
+        sink.register_image_resource(42, 2, 3, IMAGE_FORMAT_ENCODED, &hint);
+        let bytes = sink.finish().to_vec();
+        let offset = u32_at(&bytes, 28) as usize;
+        assert_eq!(u32_at(&bytes, offset), 1);
+        let mut pos = offset + 4;
+        let hash = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
+        pos += 8;
+        let width = u32_at(&bytes, pos);
+        pos += 4;
+        let height = u32_at(&bytes, pos);
+        pos += 4;
+        let kind = bytes[pos];
+        pos += 1;
+        let format = bytes[pos];
+        pos += 1;
+        pos += 2;
+        let len = u32_at(&bytes, pos) as usize;
+        pos += 4;
+        assert_eq!(
+            (hash, width, height, kind, format, len),
+            (42, 2, 3, RES_KIND_IMAGE, IMAGE_FORMAT_ENCODED, 8)
+        );
+        assert_eq!(&bytes[pos..pos + 8], &hint);
+    }
+
+    #[test]
+    fn font_metadata_entry_and_key_formula_match_core() {
+        let blob_hash = fx_hash_u64(b"sfnt");
+        let stable = stable_font_hash(blob_hash);
+        let mut sink = Ksc0Sink::new(100, 100, false);
+        sink.register_font_resource(7, stable, blob_hash, 1, 2048);
+        let bytes = sink.finish().to_vec();
+        let offset = u32_at(&bytes, 28) as usize;
+        assert_eq!(u32_at(&bytes, offset), 1);
+        let mut pos = offset + 4;
+        let hash = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
+        pos += 8;
+        let width = u32_at(&bytes, pos);
+        pos += 4;
+        let height = u32_at(&bytes, pos);
+        pos += 4;
+        let kind = bytes[pos];
+        pos += 1;
+        let format = bytes[pos];
+        pos += 1;
+        pos += 2;
+        let len = u32_at(&bytes, pos) as usize;
+        pos += 4;
+        assert_eq!(
+            (hash, width, height, kind, format, len),
+            (7, 0, 2048, RES_KIND_FONT_METADATA, 0, 20)
+        );
+        let stable_out = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
+        let blob_out = u64::from_le_bytes(bytes[pos + 8..pos + 16].try_into().unwrap());
+        let face = u32_at(&bytes, pos + 16);
+        assert_eq!((stable_out, blob_out, face), (stable, blob_hash, 1));
+        let mut expected_stable = blob_hash.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        expected_stable ^= expected_stable >> 27;
+        let expected_stable = expected_stable.wrapping_mul(0x94D0_49BB_1331_11EB);
+        assert_eq!(stable_font_hash(blob_hash), expected_stable);
+        assert_eq!(font_data_key(blob_hash, 1), mix64(blob_hash, 1));
     }
 }
