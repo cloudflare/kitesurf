@@ -126,6 +126,111 @@ pub(crate) fn replace_first(
     Some((result, work))
 }
 
+/// Replaces every match for flat Latin-1 inputs with no `$` in the replacement.
+/// Short ASCII writes inline; longer outputs reserve once and copy directly.
+pub(crate) fn replace_all_plain(
+    strings: &mut StringArena,
+    [input_id, search, template]: [StringId; 3],
+) -> Option<(StringId, u64)> {
+    let text = |id| match strings.text(id)? {
+        Text::Latin1(bytes) => Some(bytes),
+        Text::Utf16(_) | Text::Wide(_) => None,
+    };
+    let (input, needle, with) = (text(input_id)?, text(search)?, text(template)?);
+    if needle.is_empty() || with.contains(&(DOLLAR as u8)) {
+        return None;
+    }
+    if needle.len() == 1 && with.len() == 1 {
+        let Some(first) = string_ops::find_byte(input, needle[0]) else {
+            return Some((input_id, input.len() as u64));
+        };
+        let target = needle[0];
+        let repl = with[0];
+        let both_ascii = strings.is_ascii(input_id) && repl < 128;
+        let work = (input.len() as u64) * 2;
+        if input.len() <= SHORT_ASCII && both_ascii {
+            let mut buf = [0u8; SHORT_ASCII];
+            buf[..input.len()].copy_from_slice(input);
+            for byte in &mut buf[first..input.len()] {
+                if *byte == target {
+                    *byte = repl;
+                }
+            }
+            return Some((strings.alloc_short_ascii(buf, input.len() as u8), work));
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(input.len()).ok()?;
+        out.extend_from_slice(input);
+        for byte in &mut out[first..] {
+            if *byte == target {
+                *byte = repl;
+            }
+        }
+        return Some((finish_latin1(strings, out, both_ascii), work));
+    }
+    let first = if needle.len() == 1 {
+        string_ops::find_byte(input, needle[0])
+    } else {
+        string_ops::find_bytes(input, needle)
+    };
+    let Some(mut at) = first else {
+        return Some((input_id, input.len() as u64));
+    };
+    let both_ascii = strings.is_ascii(input_id) && strings.is_ascii(template);
+    let mut out = Vec::new();
+    let capacity = if with.len() <= needle.len() {
+        input.len()
+    } else {
+        input.len().saturating_add(with.len() - needle.len())
+    };
+    out.try_reserve(capacity).ok()?;
+    let mut pos = 0usize;
+    loop {
+        let gap = at - pos;
+        if out.len().saturating_add(gap).saturating_add(with.len()) > MAX_STRING_UNITS as usize {
+            return None;
+        }
+        out.try_reserve(gap + with.len()).ok()?;
+        out.extend_from_slice(&input[pos..at]);
+        out.extend_from_slice(with);
+        pos = at + needle.len();
+        let rest = &input[pos..];
+        let found = if needle.len() == 1 {
+            string_ops::find_byte(rest, needle[0])
+        } else {
+            string_ops::find_bytes(rest, needle)
+        };
+        let Some(rel) = found else {
+            break;
+        };
+        at = pos + rel;
+    }
+    let tail = &input[pos..];
+    if out.len().saturating_add(tail.len()) > MAX_STRING_UNITS as usize {
+        return None;
+    }
+    out.try_reserve(tail.len()).ok()?;
+    out.extend_from_slice(tail);
+    let work = (input.len() + out.len()) as u64;
+    if out.is_empty() {
+        return Some((StringId::EMPTY, work));
+    }
+    if out.len() <= SHORT_ASCII && both_ascii {
+        let mut buf = [0u8; SHORT_ASCII];
+        buf[..out.len()].copy_from_slice(&out);
+        return Some((strings.alloc_short_ascii(buf, out.len() as u8), work));
+    }
+    Some((finish_latin1(strings, out, both_ascii), work))
+}
+
+fn finish_latin1(strings: &mut StringArena, out: Vec<u8>, known_ascii: bool) -> StringId {
+    if known_ascii {
+        strings.adopt_latin1_chunk(out, true)
+    } else {
+        strings.adopt_latin1(out)
+    }
+}
+
 struct Job {
     input: StringId,
     input_len: u32,

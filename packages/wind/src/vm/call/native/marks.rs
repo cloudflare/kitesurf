@@ -75,11 +75,21 @@ pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 24] = [
             ("endsWith", Shortcut::STRING_ENDS_WITH),
             ("lastIndexOf", Shortcut::STRING_LAST_INDEX_OF),
             ("trim", Shortcut::STRING_TRIM),
+            ("substring", Shortcut::STRING_SUBSTRING),
+            #[cfg(feature = "annex-b")]
+            ("substr", Shortcut::STRING_SUBSTR),
+            ("repeat", Shortcut::STRING_REPEAT),
+            ("padStart", Shortcut::STRING_PAD_START),
+            ("replaceAll", Shortcut::STRING_REPLACE_ALL),
+            ("concat", Shortcut::STRING_CONCAT),
         ],
     ),
     (
         Owner::Object("String"),
-        &[("fromCharCode", Shortcut::FROM_CHAR_CODE)],
+        &[
+            ("fromCharCode", Shortcut::FROM_CHAR_CODE),
+            ("fromCodePoint", Shortcut::FROM_CODE_POINT),
+        ],
     ),
     (
         Owner::Prototype("Object"),
@@ -123,6 +133,7 @@ pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 24] = [
             ("join", Shortcut::JOIN),
             ("slice", Shortcut::ARRAY_SLICE),
             ("concat", Shortcut::ARRAY_CONCAT),
+            ("at", Shortcut::ARRAY_AT),
             ("forEach", Shortcut::round(Method::FOR_EACH)),
             ("map", Shortcut::round(Method::MAP)),
             ("filter", Shortcut::round(Method::FILTER)),

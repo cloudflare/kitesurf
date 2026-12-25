@@ -20,6 +20,8 @@ use crate::{ElementsKind, Engine, eval_fresh};
 mod parse_call_tests;
 #[path = "search_pred_tests.rs"]
 mod search_pred_tests;
+#[path = "text_methods_tests.rs"]
+mod text_methods_tests;
 
 const COMPARE: &str = r#"
     const bad = [];
@@ -543,7 +545,7 @@ fn shortcuts_still_apply_where_the_registers_end() {
     let before = total(Event::BuiltinCall);
     assert_eq!(run(&mut engine, source), "211000");
     assert!(engine.realm().vm.heap.gc_count() > collections);
-    assert_eq!(total(Event::BuiltinCall) - before, 6);
+    assert_eq!(total(Event::BuiltinCall) - before, 0);
 }
 
 #[test]

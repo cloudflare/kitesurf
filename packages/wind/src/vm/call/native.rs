@@ -430,6 +430,9 @@ pub(super) fn run_shortcut(
             )
             .to_bits();
         }
+        if (Shortcut::STRING_SUBSTRING.0..=Shortcut::ARRAY_AT.0).contains(&shortcut.0) {
+            return text_methods::run(vm, shortcut, argc, this, first, second).to_bits();
+        }
         return date_string::extended_shortcut(
             vm, host, shortcut, arg_window, argc, this, first, second,
         );
@@ -783,6 +786,7 @@ mod data_view;
 mod date_string;
 mod marks;
 mod parse;
+mod text_methods;
 mod to_string;
 pub(crate) use date_string::{fast_getter_kind, raise_regexp_error, run_fast_getter};
 pub(crate) use marks::mark_shortcuts;

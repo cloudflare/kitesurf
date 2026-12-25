@@ -144,7 +144,7 @@ fn s_from_chars(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<
     Ok(Value::from_string(vm.heap.strings.intern_utf16(&units)))
 }
 fn s_from_cp(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
-    let mut units = Vec::with_capacity(args.len());
+    let mut units: SmallVec<[u16; 16]> = SmallVec::with_capacity(args.len());
     for &value in args {
         let number = to_num(vm, host, value)?;
         let valid =
