@@ -74,6 +74,16 @@ impl CompiledPattern {
         self.own.is_some()
     }
 
+    #[inline(always)]
+    pub(super) fn regex(&self) -> &regress::Regex {
+        &self.regress.regex
+    }
+
+    #[inline(always)]
+    pub(super) fn fast_ascii(&self) -> Option<FastAsciiClass> {
+        self.fast_ascii
+    }
+
     fn exec_view_with_scratch(
         &self,
         text: TextView<'_>,
@@ -128,6 +138,7 @@ impl CompiledPattern {
         start: u32,
     ) -> R<Option<Range<u32>>> {
         if let Some(fast) = self.fast_ascii
+            && fast.supports_capture_free()
             && let Some((scanned, range)) = vm.heap.strings.fast_ascii_bytes(input).map(|bytes| {
                 let slice = bytes.as_bytes();
                 let from = start as usize;
@@ -226,6 +237,7 @@ impl CompiledPattern {
         ranges_only: bool,
     ) -> R<GlobalMatches> {
         if let Some(fast) = self.fast_ascii
+            && fast.supports_capture_free()
             && let Some((len, ranges)) = vm.heap.strings.fast_ascii_bytes(input).map(|bytes| {
                 let slice = bytes.as_bytes();
                 (slice.len(), fast.find_all(slice))
@@ -786,6 +798,57 @@ pub(super) fn exec_simple_cached<T>(
         remember_handle(vm, regexp, handle);
     }
     Ok(outcome)
+}
+
+/// Lends a cached simple `CompiledPattern` and `MatchScratch` in one TLS borrow.
+/// Returns `None` when the pattern is uncached, evicted, or uses non-simple features.
+pub(super) fn with_cached_simple<T>(
+    heap: &mut Heap,
+    compiled: CompiledHandle,
+    source: StringId,
+    flags: RegExpFlags,
+    run: impl FnOnce(&Heap, &CompiledPattern, &mut regress::MatchScratch) -> T,
+) -> Option<T> {
+    PATTERN_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let slot = if compiled.stamp != 0
+            && cache
+                .entries
+                .get(compiled.slot as usize)
+                .and_then(Option::as_ref)
+                .is_some_and(|entry| entry.stamp == compiled.stamp)
+        {
+            compiled.slot as usize
+        } else {
+            cache.lookup_uncached(heap, source, flags)?.slot as usize
+        };
+        let entry_count = cache.entries.len();
+        let PatternCache {
+            entries,
+            tick,
+            total_units,
+            last_slot,
+            scratch,
+            ..
+        } = &mut *cache;
+        let entry = entries[slot].as_mut()?;
+        if !entry.compiled.simple {
+            return None;
+        }
+        if (entry_count >= PATTERN_CACHE_CAPACITY / 2
+            || *total_units >= PATTERN_CACHE_MAX_UNITS / 2)
+            && *last_slot != slot as u32
+        {
+            *tick += 1;
+            *last_slot = slot as u32;
+            entry.used = *tick;
+        }
+        let out = run(heap, &entry.compiled, scratch);
+        if scratch.captures().len() > 128 {
+            *scratch = regress::MatchScratch::default();
+        }
+        Some(out)
+    })
 }
 
 pub(super) const ASCII_NO_MATCH: u64 = u64::MAX;

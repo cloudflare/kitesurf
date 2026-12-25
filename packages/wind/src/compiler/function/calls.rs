@@ -663,7 +663,9 @@ impl<'a> Compiler<'a> {
                 };
                 let span = self.arena.expr(step_callee).span;
                 let arg_ids = self.arena.expr_items(step_args);
-                self.emit_method_call_from_receiver(base_reg, atom, arg_ids, span)?;
+                if !self.try_emit_regexp_replace_lit(base_reg, atom, arg_ids, span)? {
+                    self.emit_method_call_from_receiver(base_reg, atom, arg_ids, span)?;
+                }
                 self.free_temps(window_mark);
                 if index + 1 == count {
                     self.emit_mov(dst, base_reg, span);
