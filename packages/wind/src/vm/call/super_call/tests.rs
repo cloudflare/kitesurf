@@ -662,10 +662,29 @@ fn direct_new_array_fast_path_and_fuel() {
     engine.realm_mut().vm.reset_fuel(100);
     assert_eq!(
         engine
-            .eval_script("new Array(3).length")
+            .eval_script(
+                "new Array().length + ':' + new Array(3).length + ':' + new Array(1, 2).length"
+            )
             .expect("finite fuel"),
-        "3"
+        "0:3:2"
     );
+    assert_eq!(engine.realm().vm.fuel, 100);
+    let mut stop_at = |body: &str| {
+        engine.realm_mut().vm.reset_fuel(5);
+        let err = engine
+            .eval_script(&format!("var i = 0; for (; i < 10; i++) {{ {body}; }}"))
+            .expect_err(body);
+        let fuel = engine.realm().vm.fuel;
+        engine.realm_mut().vm.reset_fuel(u64::MAX);
+        let count = engine.eval_script("i").expect("count");
+        (err.kind, err.message.clone(), fuel, count)
+    };
+    let fast = stop_at("new Array(4)");
+    let slow = stop_at("new Array(1, 2)");
+    assert_eq!(fast, slow);
+    assert_eq!(fast.0, crate::error::ErrorKind::InternalError);
+    assert_eq!(fast.1, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+    assert_eq!(fast.2, 0);
 }
 
 #[test]
