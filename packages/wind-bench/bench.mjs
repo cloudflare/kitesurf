@@ -3,9 +3,9 @@
 // https://opensource.org/licenses/Apache-2.0
 
 // node packages/wind-bench/bench.mjs [name ...] [--pages] [--all] [--quick] [--profile]
-//   [--memory] [--exact-mem] [--local] [--against v8|baseline] [--save-baseline]
-//   [--json file] [--analyze] [--bazel flag]. Builds and measures on Bazelflare; --pages loads
-//   real pages, --local runs case.mjs directly. Without names it runs a subset in workloads.bzl.
+//   [--memory] [--exact-mem] [--local] [--against v8|v8-single-gc|baseline]
+//   [--save-baseline] [--json file] [--analyze] [--bazel flag]. Measures on Bazelflare; --pages
+//   loads real pages, --local runs case.mjs directly. No names: the subset in workloads.bzl.
 
 import { execFile, spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -34,6 +34,12 @@ const { values, positionals } = parseArgs({
     bazel: { type: "string", multiple: true, default: [] },
   },
 });
+if (!["v8", "v8-single-gc", "baseline"].includes(values.against)) {
+  throw new Error("--against must be v8, v8-single-gc or baseline, not " + values.against);
+}
+if (values.pages && values.against === "v8-single-gc") {
+  throw new Error("--against v8-single-gc does not support --pages");
+}
 const here = import.meta.dirname;
 const root = resolve(here, "../..");
 const extraFlags = (process.env.WIND_BENCH_FLAGS ?? "").split(" ").filter(Boolean);

@@ -15,13 +15,19 @@ const [driver, candidateWasm, memoryWasm, workload, mode = "quick", against = "v
 const root = dirname(resolve(driver));
 const candidate = candidateWasm === "-" ? null : dirname(resolve(candidateWasm));
 const memoryDirectory = memoryWasm === "-" ? null : dirname(resolve(memoryWasm));
-const baseline = against === "v8" ? "v8" : resolve(import.meta.dirname, "baseline");
+// V8 runs without its JIT, which is how it compares to an interpreter in Wasm. By default it also
+// collects garbage on helper threads, which `cpuMs` does not see. workerd allows it one thread.
+const V8_FLAGS = new Map([
+  ["v8", ["--jitless"]],
+  ["v8-single-gc", ["--jitless", "--single-threaded-gc"]],
+]);
+const baseline = V8_FLAGS.has(against) ? against : resolve(import.meta.dirname, "baseline");
 
 function argsFor(engine, { flags = [], mode = "" } = {}) {
-  // V8 runs without its JIT, which is how it compares to an interpreter in Wasm.
-  const engineFlags = engine === "v8" ? ["--jitless"] : ["--experimental-wasm-exnref"];
+  const v8Flags = V8_FLAGS.get(engine);
+  const engineFlags = v8Flags ?? ["--experimental-wasm-exnref"];
   const script = resolve(import.meta.dirname, "run.mjs");
-  return [...engineFlags, ...flags, script, root, workload, engine, mode];
+  return [...engineFlags, ...flags, script, root, workload, v8Flags ? "v8" : engine, mode];
 }
 
 function run(engine, options = {}) {
