@@ -302,21 +302,14 @@ impl<'a> Styles<'a> {
         };
         let seen = self.cache.seen;
         let entry = self.cache.list.get_mut(id as usize)?;
-        if entry.seen != seen {
-            entry.seen = seen;
-        }
+        entry.seen = seen;
         let role = if entry.can_be_special && is_special(el) {
             Role::Island
         } else {
             entry.base_role
         };
-        if entry.role != role {
-            entry.role = role;
-        }
-        let flat = maybe_flat(el) && flat::needs_flat(el);
-        if entry.flat != flat {
-            entry.flat = flat;
-        }
+        entry.role = role;
+        entry.flat = maybe_flat(el) && flat::needs_flat(el);
         Some(id)
     }
 

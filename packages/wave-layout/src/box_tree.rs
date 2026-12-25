@@ -284,6 +284,13 @@ impl BoxNode {
     }
 }
 
+/// Shrink a string only when the slack pays for the copy; tiny marker strings keep their room.
+fn shrink_string(string: &mut String) {
+    if string.capacity().saturating_sub(string.len()) >= 64 {
+        string.shrink_to_fit();
+    }
+}
+
 /// Boxes in allocation order. Nothing is freed before the tree is rebuilt, so a flat vector
 /// gives one lookup per access and no per-chunk allocation.
 #[derive(Debug, Default)]
@@ -366,13 +373,13 @@ impl BoxTree {
         self.meta_table.shrink_to_fit();
         self.synthetic_texts.shrink_to_fit();
         for text in self.synthetic_texts.as_mut_slice() {
-            text.shrink_to_fit();
+            shrink_string(text);
         }
         self.text_slices.shrink_to_fit();
         self.pseudo_sources.shrink_to_fit();
         self.content_images.shrink_to_fit();
         for url in self.content_images.values_mut() {
-            url.shrink_to_fit();
+            shrink_string(url);
         }
         self.first_line_boxes.shrink_to_fit();
         self.synthetic_non_ascii.shrink_to_fit();
@@ -474,13 +481,18 @@ impl BoxTree {
     /// Append a [`BoxStyle`] with a precomputed layout hash.
     #[inline]
     pub fn push_style_hashed(&mut self, style: BoxStyle, hash: u64) -> StyleId {
-        let ruby = style.display.is_ruby_part() || style.display == DisplayMode::BlockRuby;
+        let ruby =
+            u8::from(style.display.is_ruby_part() || style.display == DisplayMode::BlockRuby);
         let id = self.styles.push(style, hash);
         let index = id.0 as usize;
-        if index >= self.style_is_ruby.len() {
+        if index == self.style_is_ruby.len() {
+            self.style_is_ruby.push(ruby);
+        } else if index < self.style_is_ruby.len() {
+            self.style_is_ruby[index] = ruby;
+        } else {
             self.style_is_ruby.resize(index + 1, 0);
+            self.style_is_ruby[index] = ruby;
         }
-        self.style_is_ruby[index] = u8::from(ruby);
         id
     }
 
