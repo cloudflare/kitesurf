@@ -30,14 +30,7 @@ const STATE_PSEUDOS: &[(&str, ElementState)] = &[
 ];
 
 pub fn selector_text_may_match(raw: &str, presence: &DocPresence) -> bool {
-    if !raw.as_bytes().contains(&b',') {
-        return branch_may_match(raw, presence, 0);
-    }
-    let mut alive = false;
-    for_each_branch(raw, |branch| {
-        alive |= branch_may_match(branch, presence, 0);
-    });
-    alive
+    any_branch_may_match(raw, presence, 0)
 }
 
 pub fn filter_selector_list_text(
@@ -45,8 +38,10 @@ pub fn filter_selector_list_text(
     presence: &DocPresence,
     out: &mut String,
 ) -> FilteredSelector {
-    if !raw.as_bytes().contains(&b',') {
-        return if branch_may_match(raw, presence, 0) {
+    let bytes = raw.as_bytes();
+    let (mut branch_alive, mut end) = branch_may_match_end(raw, 0, presence, 0);
+    if end >= bytes.len() {
+        return if branch_alive {
             FilteredSelector::AllAlive
         } else {
             FilteredSelector::Dead
@@ -55,17 +50,22 @@ pub fn filter_selector_list_text(
     out.clear();
     let mut total = 0usize;
     let mut alive = 0usize;
-    for_each_branch(raw, |branch| {
+    let mut start = 0usize;
+    loop {
         total += 1;
-        if !branch_may_match(branch, presence, 0) {
-            return;
+        if branch_alive {
+            if alive > 0 {
+                out.push(',');
+            }
+            alive += 1;
+            out.push_str(raw.get(start..end).unwrap_or("").trim_ascii());
         }
-        if alive > 0 {
-            out.push(',');
+        if end >= bytes.len() {
+            break;
         }
-        alive += 1;
-        out.push_str(branch.trim_ascii());
-    });
+        start = end + 1;
+        (branch_alive, end) = branch_may_match_end(raw, start, presence, 0);
+    }
     if alive == 0 {
         return FilteredSelector::Dead;
     }
@@ -76,36 +76,27 @@ pub fn filter_selector_list_text(
     FilteredSelector::Filtered
 }
 
-fn for_each_branch(raw: &str, mut visit: impl FnMut(&str)) {
-    let bytes = raw.as_bytes();
-    let mut start = 0usize;
-    loop {
-        let end = find_branch_end(bytes, start);
-        visit(&raw[start..end]);
-        if end >= bytes.len() {
-            break;
+fn skip_quoted(bytes: &[u8], start: usize) -> usize {
+    let quote = bytes.get(start).copied().unwrap_or(0);
+    let mut index = start + 1;
+    while let Some(&byte) = bytes.get(index) {
+        if byte == b'\\' {
+            index += 2;
+        } else if byte == quote {
+            return index + 1;
+        } else {
+            index += 1;
         }
-        start = end + 1;
     }
+    bytes.len()
 }
 
 fn find_branch_end(bytes: &[u8], start: usize) -> usize {
     let mut index = start;
     let mut depth = 0u32;
-    let mut quote = 0u8;
     while let Some(&byte) = bytes.get(index) {
-        if quote != 0 {
-            index += 1;
-            if byte == b'\\' {
-                index += 1;
-            } else if byte == quote {
-                quote = 0;
-            }
-            continue;
-        }
         if byte == b'"' || byte == b'\'' {
-            quote = byte;
-            index += 1;
+            index = skip_quoted(bytes, index);
         } else if byte == b'\\' {
             index += 2;
         } else if byte == b'/' && bytes.get(index + 1) == Some(&b'*') {
@@ -138,20 +129,24 @@ fn group_end(bytes: &[u8], start: usize, open: u8, close: u8) -> Option<usize> {
     let mut depth = 1u32;
     let mut index = start + 1;
     while let Some(&byte) = bytes.get(index) {
-        if matches!(byte, b'"' | b'\'' | b'\\')
-            || (byte == b'/' && bytes.get(index + 1) == Some(&b'*'))
-        {
-            return None;
-        }
-        if byte == open {
+        if byte == b'"' || byte == b'\'' {
+            index = skip_quoted(bytes, index);
+        } else if byte == b'\\' {
+            index += 2;
+        } else if byte == b'/' && bytes.get(index + 1) == Some(&b'*') {
+            index = skip_comment(bytes, index);
+        } else if byte == open {
             depth += 1;
+            index += 1;
         } else if byte == close {
             depth -= 1;
             if depth == 0 {
                 return Some(index + 1);
             }
+            index += 1;
+        } else {
+            index += 1;
         }
-        index += 1;
     }
     None
 }
@@ -217,11 +212,18 @@ fn check_attr(raw: &str, start: usize, presence: &DocPresence) -> (bool, usize) 
 const MAX_FUNC_DEPTH: u8 = 3;
 
 fn any_branch_may_match(raw: &str, presence: &DocPresence, depth: u8) -> bool {
-    let mut alive = false;
-    for_each_branch(raw, |branch| {
-        alive |= branch_may_match(branch, presence, depth);
-    });
-    alive
+    let bytes = raw.as_bytes();
+    let mut start = 0usize;
+    loop {
+        let (alive, end) = branch_may_match_end(raw, start, presence, depth);
+        if alive {
+            return true;
+        }
+        if end >= bytes.len() {
+            return false;
+        }
+        start = end + 1;
+    }
 }
 
 fn is_supported_pseudo_element(name: &str) -> bool {
@@ -272,54 +274,68 @@ fn check_pseudo(raw: &str, start: usize, presence: &DocPresence, depth: u8) -> (
     (ok, ident_end)
 }
 
-fn branch_may_match(raw: &str, presence: &DocPresence, depth: u8) -> bool {
+/// Tests the branch at `start` and returns whether it may match with the index of the
+/// comma that ends it, or the text length.
+fn branch_may_match_end(
+    raw: &str,
+    start: usize,
+    presence: &DocPresence,
+    depth: u8,
+) -> (bool, usize) {
     let bytes = raw.as_bytes();
-    let mut index = 0usize;
+    let mut index = start;
     while let Some(&byte) = bytes.get(index) {
         let flags = IDENT_BYTE[byte as usize];
         if flags & 2 != 0 {
             let (next, escaped) = scan_ident(bytes, index);
             if escaped {
-                return true;
+                return (true, find_branch_end(bytes, next));
             }
             if bytes.get(next) == Some(&b'|') {
                 index = next + 1;
             } else if ident_may_match(raw, index..next, presence) {
                 index = next;
             } else {
-                return false;
+                return (false, find_branch_end(bytes, next));
             }
         } else if flags & 1 != 0 || byte.is_ascii_whitespace() {
             index += 1;
         } else if byte == b'.' || byte == b'#' {
             let (next, escaped) = scan_ident(bytes, index + 1);
-            if escaped || !ident_may_match(raw, index + 1..next, presence) {
-                return escaped;
+            if escaped {
+                return (true, find_branch_end(bytes, next));
+            }
+            if !ident_may_match(raw, index + 1..next, presence) {
+                return (false, find_branch_end(bytes, next));
             }
             index = next;
         } else if byte == b':' {
             let (ok, next) = check_pseudo(raw, index, presence, depth);
             if !ok {
-                return false;
+                return (false, find_branch_end(bytes, next));
             }
             index = next;
         } else if byte == b'[' {
             let (ok, next) = check_attr(raw, index, presence);
             if !ok {
-                return false;
+                return (false, find_branch_end(bytes, next));
             }
             index = next;
         } else if byte == b'(' {
             index = skip_group(bytes, index, b'(', b')');
         } else if byte == b'/' && bytes.get(index + 1) == Some(&b'*') {
             index = skip_comment(bytes, index);
+        } else if byte == b'"' || byte == b'\'' {
+            index = skip_quoted(bytes, index);
         } else if byte == b'\\' {
-            return true;
+            return (true, find_branch_end(bytes, index));
+        } else if byte == b',' {
+            return (true, index);
         } else {
             index += 1;
         }
     }
-    true
+    (true, bytes.len())
 }
 
 #[cfg(test)]
@@ -480,5 +496,62 @@ mod tests {
             .iter()
             .all(|raw| status(raw) == FilteredSelector::AllAlive));
         assert!(selector_text_may_match(":not(::placeholder)", &p));
+    }
+
+    #[test]
+    fn splits_lists_only_at_top_level_commas() {
+        let p = presence(ElementState::HOVER);
+        let mut out = String::new();
+        let status = filter_selector_list_text(".present /* , */, .missing", &p, &mut out);
+        assert_eq!(status, FilteredSelector::Filtered);
+        assert_eq!(out, ".present /* , */");
+        let status = filter_selector_list_text(":is(.present, .missing), .missing", &p, &mut out);
+        assert_eq!(status, FilteredSelector::Filtered);
+        assert_eq!(out, ":is(.present, .missing)");
+        let status = filter_selector_list_text(":not(.missing, .other), .missing", &p, &mut out);
+        assert_eq!(status, FilteredSelector::Filtered);
+        assert_eq!(out, ":not(.missing, .other)");
+        assert!(selector_text_may_match(".present/* .missing */", &p));
+        assert!(selector_text_may_match(
+            r#":is([data-role="a,b"], .missing)"#,
+            &p
+        ));
+        assert!(!selector_text_may_match(
+            r#":is([data-role="a,b"].missing)"#,
+            &p
+        ));
+    }
+
+    #[test]
+    fn unterminated_selectors_stay_alive() {
+        let p = presence(ElementState::HOVER);
+        let mut out = String::new();
+        assert!(selector_text_may_match(".present:is(.missing", &p));
+        assert!(selector_text_may_match("[data-role=\"a,b", &p));
+        assert!(selector_text_may_match(".present /* open", &p));
+        assert!(selector_text_may_match(":not(.present, .missing", &p));
+        let status = filter_selector_list_text(".present, .missing:is(.x", &p, &mut out);
+        assert_eq!(status, FilteredSelector::Filtered);
+        assert_eq!(out, ".present");
+    }
+
+    #[test]
+    fn keeps_escaped_branches_in_lists() {
+        let p = presence(ElementState::HOVER);
+        let mut out = String::new();
+        let status = filter_selector_list_text("", &p, &mut out);
+        assert_eq!(status, FilteredSelector::AllAlive);
+        let status = filter_selector_list_text(",", &p, &mut out);
+        assert_eq!(status, FilteredSelector::AllAlive);
+        let status = filter_selector_list_text(" .present , .present ", &p, &mut out);
+        assert_eq!(status, FilteredSelector::AllAlive);
+        let status = filter_selector_list_text(".missing,.missing", &p, &mut out);
+        assert_eq!(status, FilteredSelector::Dead);
+        let status = filter_selector_list_text(".sm\\:flex, .missing", &p, &mut out);
+        assert_eq!(status, FilteredSelector::Filtered);
+        assert_eq!(out, ".sm\\:flex");
+        let status = filter_selector_list_text(".missing, .sm\\:flex", &p, &mut out);
+        assert_eq!(status, FilteredSelector::Filtered);
+        assert_eq!(out, ".sm\\:flex");
     }
 }

@@ -1145,10 +1145,12 @@ struct Builder<'a, M: MediaEnv> {
 
 #[derive(Default)]
 struct BucketBuilder {
-    ids: FxHashMap<AtomId, Vec<u32>>,
-    classes: FxHashMap<AtomId, Vec<u32>>,
-    tags: FxHashMap<AtomId, Vec<u32>>,
-    attrs: FxHashMap<AtomId, Vec<u32>>,
+    ids: FxHashMap<AtomId, u32>,
+    classes: FxHashMap<AtomId, u32>,
+    tags: FxHashMap<AtomId, u32>,
+    attrs: FxHashMap<AtomId, u32>,
+    /// One list per map key: (rule index, next link), heads stored one-based in the maps.
+    links: Vec<(u32, u32)>,
     universal: Vec<u32>,
     universal_unconditional: Vec<u32>,
     universal_anc: Vec<(u32, [u64; 2])>,
@@ -1177,7 +1179,10 @@ impl BucketBuilder {
                 return;
             }
         };
-        map.entry(atom).or_default().push(idx);
+        let head = map.entry(atom).or_insert(0);
+        let stored = self.links.len() as u32 + 1;
+        self.links.push((idx, *head));
+        *head = stored;
     }
 
     fn push_universal(&mut self, idx: u32, ancestor_mask: [u64; 2]) {
@@ -1189,17 +1194,36 @@ impl BucketBuilder {
     }
 
     fn finish_into(&mut self, atoms: &AtomTable, out: &mut RuleBuckets) {
-        out.id_ranges = pack_buckets(std::mem::take(&mut self.ids), atoms, &mut out.bucket_rules);
+        let mut scratch = Vec::new();
+        // Every link becomes one rule entry, so one reserve covers all four maps.
+        out.bucket_rules.reserve(self.links.len());
+        out.id_ranges = pack_buckets(
+            std::mem::take(&mut self.ids),
+            &self.links,
+            atoms,
+            &mut out.bucket_rules,
+            &mut scratch,
+        );
         out.class_ranges = pack_buckets(
             std::mem::take(&mut self.classes),
+            &self.links,
             atoms,
             &mut out.bucket_rules,
+            &mut scratch,
         );
-        out.tag_ranges = pack_buckets(std::mem::take(&mut self.tags), atoms, &mut out.bucket_rules);
+        out.tag_ranges = pack_buckets(
+            std::mem::take(&mut self.tags),
+            &self.links,
+            atoms,
+            &mut out.bucket_rules,
+            &mut scratch,
+        );
         out.attr_ranges = pack_buckets(
             std::mem::take(&mut self.attrs),
+            &self.links,
             atoms,
             &mut out.bucket_rules,
+            &mut scratch,
         );
         out.universal = std::mem::take(&mut self.universal);
         out.universal_unconditional = std::mem::take(&mut self.universal_unconditional);
@@ -1213,16 +1237,13 @@ fn lower_at_name(raw: &str) -> String {
     trim_css(raw).trim_start_matches('@').to_ascii_lowercase()
 }
 
-fn count_indexed_rules(rules: &[FastRule], src: &str) -> usize {
+/// Style rules the scanner found; a hint for reserving the index vectors.
+fn count_indexed_rules(rules: &[FastRule]) -> usize {
     let mut count = 0;
     for rule in rules {
         match rule {
-            FastRule::LeafStyle { selector, .. } => {
-                let commas = selector.slice(src).bytes().filter(|&b| b == b',').count();
-                count += commas.saturating_add(1);
-            }
-            FastRule::NestedStyle { .. } => count += 1,
-            FastRule::At { nested, .. } => count += count_indexed_rules(nested, src),
+            FastRule::LeafStyle { .. } | FastRule::NestedStyle { .. } => count += 1,
+            FastRule::At { nested, .. } => count += count_indexed_rules(nested),
         }
     }
     count
@@ -1246,11 +1267,11 @@ impl<M: MediaEnv> Builder<'_, M> {
                 .any(|kept| name.eq_ignore_ascii_case(kept))
         };
         let fast_rules = scan_stylesheet_fast(src, limits, &mut keep_at);
-        let leaf_count = count_indexed_rules(&fast_rules, src);
-        self.index.rules.reserve(leaf_count);
-        // Without presence filtering no rule is dropped, so leaf_count bounds the decls.
+        // Presence filtering drops dead branches, so the rule count is the better hint.
+        let rule_count = count_indexed_rules(&fast_rules);
+        self.index.rules.reserve(rule_count);
         if self.presence.is_none() {
-            self.index.decls.reserve(leaf_count);
+            self.index.decls.reserve(rule_count);
         }
         let mut namespaces = NamespaceMap::default();
         for rule in &fast_rules {
@@ -2133,6 +2154,9 @@ impl<M: MediaEnv> Builder<'_, M> {
     }
 
     fn record_attr_predicate(&mut self, atom: AtomId, attr: &AttrSelector) {
+        if self.index.attr_pred_overflow {
+            return;
+        }
         let duplicate = self.index.attr_predicates.iter().any(|pred| {
             (
                 pred.attr,
@@ -2390,16 +2414,25 @@ fn selector_hard_flags(selector: &CompiledSelector) -> (bool, bool) {
 }
 
 fn pack_buckets(
-    pending: FxHashMap<AtomId, Vec<u32>>,
+    pending: FxHashMap<AtomId, u32>,
+    links: &[(u32, u32)],
     atoms: &AtomTable,
     bucket_rules: &mut Vec<u32>,
+    scratch: &mut Vec<u32>,
 ) -> BucketRanges {
-    let total: usize = pending.values().map(Vec::len).sum();
-    bucket_rules.reserve(total);
     let mut entries = Vec::with_capacity(pending.len());
-    for (atom, list) in pending {
+    for (atom, head) in pending {
+        scratch.clear();
+        let mut link = head;
+        while link != 0 {
+            let Some(&(idx, next)) = links.get((link - 1) as usize) else {
+                break;
+            };
+            scratch.push(idx);
+            link = next;
+        }
         let start = bucket_rules.len() as u32;
-        bucket_rules.extend(list);
+        bucket_rules.extend(scratch.iter().rev().copied());
         entries.push(BucketEntry {
             hash: hash_str(atoms.resolve(atom)),
             atom,
@@ -3136,5 +3169,64 @@ mod tests {
         assert!(!index.is_structural_ancestor_class("first"));
         assert!(!index.is_structural_ancestor_class("taut"));
         assert!(index.is_structural_ancestor_class("even"));
+    }
+
+    #[test]
+    fn bucket_ranges_keep_rule_order_and_multi_key_pushes() {
+        let css = ".box{color:red} .box{color:blue} .box .box{color:green} \
+                   .box.box{color:black} .box{color:white} \
+                   :is(.a, .b){width:1px} .b{height:2px}";
+        let index = index_for(css);
+        assert_eq!(index.rules_for_class("box").to_vec(), [0, 1, 2, 3, 4]);
+        assert_eq!(index.rules_for_class("a").to_vec(), [5]);
+        assert_eq!(index.rules_for_class("b").to_vec(), [5, 6]);
+        assert!(index.rules_for_class("missing").is_empty());
+        assert!(index.rules_for_attr("box").is_empty());
+    }
+
+    #[test]
+    fn attr_predicates_stop_at_the_overflow_limit() {
+        let mut css = String::new();
+        for value in 0..70 {
+            css.push_str(&format!("[data-k=\"v{value}\"] {{ color: red }} "));
+        }
+        let index = index_for(&css);
+        assert!(index.attr_pred_overflow);
+        assert_eq!(index.attr_predicates.len(), 64);
+        let count = index
+            .attr_pred_indices_for_name("data-k")
+            .map_or(0, |v| v.len());
+        assert_eq!(count, 64);
+        let index = index_for("[data-k=\"v0\"]{color:red} [data-k=\"v1\"]{color:blue}");
+        assert!(!index.attr_pred_overflow);
+        assert_eq!(index.attr_predicates.len(), 2);
+        assert_eq!(
+            index.attr_pred_indices_for_name("data-k"),
+            Some(&[0u8, 1u8][..])
+        );
+    }
+
+    #[test]
+    fn presence_filtering_keeps_live_list_branches() {
+        use crate::dom::DomView;
+        let mut dom = crate::dom::TestDom::new();
+        let root = dom.root();
+        let element = dom.create_element("div");
+        dom.set_attr(element, "class", "live");
+        dom.append_child(root, element);
+        let presence = crate::selectors::scan_doc_presence(&dom);
+        let css = ".live, .dead { color: red } .dead, .other { color: blue } \
+                   .live { color: green }";
+        let index = build_rule_index_with_presence(
+            "",
+            &[css],
+            &DefaultMediaEnv::default(),
+            &StyleLimits::default(),
+            Some(&presence),
+        );
+        assert_eq!(index.rules.len(), 2);
+        assert!(index.doc_presence_filtered);
+        assert_eq!(index.rules_for_class("live").len(), 2);
+        assert!(index.rules_for_class("dead").is_empty());
     }
 }
