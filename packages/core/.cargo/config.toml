@@ -55,9 +55,10 @@ build-std = ["std", "panic_unwind"]
 #
 # `+multivalue`, `+tail-call`, `+extended-const` and `+reference-types` are
 # wasm proposals workerd's V8 supports: LLVM can return pairs in registers,
-# emit `return_call` for tail recursion and fold const expressions. `+relaxed-simd`
-# is the same V8 baseline. scripts/build-wasm.mjs passes the binaryen
-# `--enable-*` flags for all five.
+# emit `return_call` for tail recursion and fold const expressions.
+# scripts/build-wasm.mjs passes the binaryen `--enable-*` flags for all four.
+# Keep `+relaxed-simd` off: its NaN and rounding results depend on the CPU, and
+# vello's strip coverage needs exact NaN rules on edges that lie on a pixel edge.
 #
 # `-C panic=unwind` here is the SOLE source of the unwind strategy
 # since the profiles moved to the workspace root, whose
@@ -73,7 +74,7 @@ rustflags = [
   "-C",
   "panic=unwind",
   "-C",
-  "target-feature=+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext,+multivalue,+tail-call,+extended-const,+reference-types,+relaxed-simd",
+  "target-feature=+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext,+multivalue,+tail-call,+extended-const,+reference-types",
   '--cfg',
   'getrandom_backend="wasm_js"',
   # Strip file:line:col from panic locations and fold identical panic branches.

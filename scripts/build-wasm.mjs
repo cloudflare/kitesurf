@@ -233,7 +233,6 @@ if (memprof) {
         "--enable-tail-call",
         "--enable-extended-const",
         "--enable-reference-types",
-        "--enable-relaxed-simd",
         "--enable-exception-handling",
         WASM_OUT,
         "-o",
