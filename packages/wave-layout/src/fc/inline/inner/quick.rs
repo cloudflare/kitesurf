@@ -128,7 +128,7 @@ impl RareWidths {
         let mask = self.slots.len().checked_sub(1)?;
         let mut bucket = WordWidths::home(key, mask);
         loop {
-            let slot = self.slots[bucket];
+            let slot = *self.slots.get(bucket)?;
             if slot.key == key {
                 return Some(slot);
             }
@@ -144,41 +144,58 @@ impl RareWidths {
             self.slots = vec![EMPTY_RARE; INITIAL_RARE_SLOTS];
         } else if (self.len + 1) * LOAD_DEN >= self.slots.len() * LOAD_NUM {
             if self.slots.len() >= MAX_RARE_SLOTS {
-                let bucket = WordWidths::home(slot.key, self.slots.len() - 1);
-                self.slots[bucket] = slot;
+                let Some(mask) = self.slots.len().checked_sub(1) else {
+                    return;
+                };
+                let bucket = WordWidths::home(slot.key, mask);
+                if let Some(entry) = self.slots.get_mut(bucket) {
+                    *entry = slot;
+                }
                 return;
             }
             self.grow();
         }
-        let mask = self.slots.len() - 1;
+        let Some(mask) = self.slots.len().checked_sub(1) else {
+            return;
+        };
         let mut bucket = WordWidths::home(slot.key, mask);
         loop {
-            if self.slots[bucket].key == 0 {
-                self.slots[bucket] = slot;
+            let Some(entry) = self.slots.get_mut(bucket) else {
+                return;
+            };
+            if entry.key == 0 {
+                *entry = slot;
                 self.len += 1;
                 return;
             }
-            if self.slots[bucket].key == slot.key {
-                self.slots[bucket] = slot;
+            if entry.key == slot.key {
+                *entry = slot;
                 return;
             }
             bucket = (bucket + 1) & mask;
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn grow(&mut self) {
         let next = (self.slots.len() * 2).clamp(INITIAL_RARE_SLOTS, MAX_RARE_SLOTS);
         let old = std::mem::replace(&mut self.slots, vec![EMPTY_RARE; next]);
         self.len = 0;
-        let mask = self.slots.len() - 1;
+        let Some(mask) = self.slots.len().checked_sub(1) else {
+            return;
+        };
         for slot in old {
             if slot.key == 0 {
                 continue;
             }
             let mut bucket = WordWidths::home(slot.key, mask);
             loop {
-                if self.slots[bucket].key == 0 {
-                    self.slots[bucket] = slot;
+                let Some(entry) = self.slots.get_mut(bucket) else {
+                    break;
+                };
+                if entry.key == 0 {
+                    *entry = slot;
                     break;
                 }
                 bucket = (bucket + 1) & mask;
@@ -287,7 +304,8 @@ impl WordWidths {
         let mask = pairs.len().checked_sub(1)?;
         let mut bucket = Self::home(key, mask);
         loop {
-            let [low, high] = *pairs.get(bucket)?;
+            let pair = pairs.get(bucket)?;
+            let (low, high) = (&pair[0], &pair[1]);
             let low_diff = low.key ^ key;
             let high_diff = high.key ^ key;
             // The minimum diff is zero when either slot matches, so one branch checks both.
@@ -311,65 +329,82 @@ impl WordWidths {
         if (self.len + 1) * LOAD_DEN >= self.slots.len() * LOAD_NUM {
             if self.slots.len() >= MAX_SLOTS {
                 // At the cap a new word takes the older of the two slots of its home bucket.
-                let bucket = Self::home(key, self.slots.len() / 2 - 1);
-                let (low, high) = (bucket * 2, bucket * 2 + 1);
-                if self.slots[low].key == key {
-                    self.slots[low] = slot;
-                } else if self.slots[high].key == key {
-                    self.slots[high] = slot;
+                let pairs = self.slots.as_chunks_mut::<2>().0;
+                let Some(mask) = pairs.len().checked_sub(1) else {
+                    return;
+                };
+                let Some(pair) = pairs.get_mut(Self::home(key, mask)) else {
+                    return;
+                };
+                if pair[0].key == key {
+                    pair[0] = slot;
+                } else if pair[1].key == key {
+                    pair[1] = slot;
                 } else {
                     self.evicted += 1;
-                    self.slots[high] = self.slots[low];
-                    self.slots[low] = slot;
+                    pair[1] = pair[0];
+                    pair[0] = slot;
                 }
                 return;
             }
             self.grow();
         }
-        let mask = self.slots.len() / 2 - 1;
+        let pairs = self.slots.as_chunks_mut::<2>().0;
+        let Some(mask) = pairs.len().checked_sub(1) else {
+            return;
+        };
         let mut bucket = Self::home(key, mask);
         loop {
-            let (low, high) = (bucket * 2, bucket * 2 + 1);
-            if self.slots[low].key == 0 {
-                self.slots[low] = slot;
+            let Some(pair) = pairs.get_mut(bucket) else {
+                return;
+            };
+            if pair[0].key == 0 {
+                pair[0] = slot;
                 self.len += 1;
                 return;
             }
-            if self.slots[low].key == key {
-                self.slots[low] = slot;
+            if pair[0].key == key {
+                pair[0] = slot;
                 return;
             }
-            if self.slots[high].key == 0 {
-                self.slots[high] = slot;
+            if pair[1].key == 0 {
+                pair[1] = slot;
                 self.len += 1;
                 return;
             }
-            if self.slots[high].key == key {
-                self.slots[high] = slot;
+            if pair[1].key == key {
+                pair[1] = slot;
                 return;
             }
             bucket = (bucket + 1) & mask;
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn grow(&mut self) {
         let next = (self.slots.len() * 2).clamp(INITIAL_SLOTS, MAX_SLOTS);
         let old = std::mem::replace(&mut self.slots, vec![EMPTY_SLOT; next]);
         self.len = 0;
-        let mask = self.slots.len() / 2 - 1;
+        let pairs = self.slots.as_chunks_mut::<2>().0;
+        let Some(mask) = pairs.len().checked_sub(1) else {
+            return;
+        };
         for slot in old {
             if slot.key == 0 {
                 continue;
             }
             let mut bucket = Self::home(slot.key, mask);
             loop {
-                let (low, high) = (bucket * 2, bucket * 2 + 1);
-                if self.slots[low].key == 0 {
-                    self.slots[low] = slot;
+                let Some(pair) = pairs.get_mut(bucket) else {
+                    break;
+                };
+                if pair[0].key == 0 {
+                    pair[0] = slot;
                     break;
                 }
-                if self.slots[high].key == 0 {
-                    self.slots[high] = slot;
+                if pair[1].key == 0 {
+                    pair[1] = slot;
                     break;
                 }
                 bucket = (bucket + 1) & mask;
@@ -473,7 +508,8 @@ impl WordWidths {
             }
         }
         let empty = items.is_empty() && groups.is_empty() && rare.is_empty() && atomics.is_empty();
-        if !empty && self.para_bytes() >= MAX_PARA_BYTES {
+        let bytes_before = self.para_bytes();
+        if !empty && bytes_before >= MAX_PARA_BYTES {
             return None;
         }
         let mark = (
@@ -483,25 +519,29 @@ impl WordWidths {
             self.para_rare.len(),
             self.para_atomics.len(),
         );
+        let chunks_before = self.para_items.chunks.len();
+        let needed = (mark.0 + items.len()).div_ceil(PARA_CHUNK);
+        grow_para_chunks(&mut self.para_items, needed);
         let mut written = 0usize;
         let mut last: Option<(ParaVariant, u16)> = None;
         let mut full = false;
         while written < items.len() && !full {
             let index = mark.0 + written;
             let at = index % PARA_CHUNK;
-            if at == 0 {
-                self.para_items
-                    .chunks
-                    .push(Box::new([EMPTY_ITEM; PARA_CHUNK]));
-            }
             let take = (PARA_CHUNK - at).min(items.len() - written);
-            let chunk: &mut [ParaItem; PARA_CHUNK] =
-                &mut self.para_items.chunks[index / PARA_CHUNK];
-            let slots = &mut chunk[at..at + take];
-            let src = &items[written..written + take];
-            let mut pos = 0usize;
-            while pos < take {
-                let wanted = item_variant(&src[pos]);
+            let (Some(chunk), Some(src)) = (
+                self.para_items.chunks.get_mut(index / PARA_CHUNK),
+                items.get(written..written + take),
+            ) else {
+                full = true;
+                break;
+            };
+            let Some(slots) = chunk.get_mut(at..at + take) else {
+                full = true;
+                break;
+            };
+            for (slot, item) in slots.iter_mut().zip(src) {
+                let wanted = item_variant(item);
                 let variant = match last {
                     Some((prev, id)) if prev == wanted => id,
                     _ => match para_variant_id(
@@ -519,17 +559,7 @@ impl WordWidths {
                         }
                     },
                 };
-                let start = pos;
-                pos += 1;
-                for item in &src[start + 1..] {
-                    if item_variant(item) != wanted {
-                        break;
-                    }
-                    pos += 1;
-                }
-                for (slot, item) in slots[start..pos].iter_mut().zip(&src[start..pos]) {
-                    *slot = packed_item(item, variant);
-                }
+                *slot = packed_item(item, variant);
             }
             written += take;
         }
@@ -538,7 +568,11 @@ impl WordWidths {
             return None;
         }
         self.para_items.len = mark.0 + items.len();
-        if self.para_bytes() > MAX_PARA_BYTES {
+        let grew = (self.para_items.chunks.len() - chunks_before)
+            * PARA_CHUNK
+            * std::mem::size_of::<ParaItem>()
+            + (self.para_variants.len - mark.1) * std::mem::size_of::<ParaVariant>();
+        if bytes_before + grew > MAX_PARA_BYTES {
             self.para_rollback(mark.0, mark.1);
             return None;
         }
@@ -648,7 +682,7 @@ impl QuickStyle {
     /// The cached font choice for an ASCII first byte, when it was resolved.
     #[inline]
     fn pick(&self, code: usize) -> Option<FontPick> {
-        let at = self.pick_index[code];
+        let at = *self.pick_index.get(code)?;
         if at == u8::MAX {
             return None;
         }
@@ -657,11 +691,15 @@ impl QuickStyle {
 
     #[inline]
     fn set_pick(&mut self, code: usize, pick: FontPick) {
-        let at = self.pick_index[code];
+        let Some(&at) = self.pick_index.get(code) else {
+            return;
+        };
         if at == u8::MAX {
             let next = self.picks.len();
             if next < 128 {
-                self.pick_index[code] = next as u8;
+                if let Some(slot) = self.pick_index.get_mut(code) {
+                    *slot = next as u8;
+                }
                 self.picks.push(pick);
             }
             return;
@@ -949,15 +987,25 @@ impl ParaItems {
     }
 }
 
+/// Add the item chunks a paragraph store needs before its item loop writes them.
+#[inline(never)]
+fn grow_para_chunks(items: &mut ParaItems, needed: usize) {
+    while items.chunks.len() < needed {
+        items.chunks.push(Box::new([EMPTY_ITEM; PARA_CHUNK]));
+    }
+}
+
 /// Baseline and extents shared by items of one paragraph, stored once.
+/// The two fields the plain breaker reads sit together at the head, so one word load reads both.
+#[repr(C, align(8))]
 #[derive(Clone, Copy, Debug, Hash)]
 struct ParaVariant {
+    trail: u32,
+    line_height: u32,
     shift: u32,
     group: u32,
     over: u32,
     under: u32,
-    line_height: u32,
-    trail: u32,
 }
 
 impl PartialEq for ParaVariant {
@@ -1087,9 +1135,12 @@ impl ParaRange {
             let at = index as u32 * ParaSpan::BITS;
             let word = (at / 32) as usize;
             let shift = at % 32;
-            bits[word] |= value << shift;
+            let slot = bits.get_mut(word)?;
+            *slot |= value << shift;
             if shift + ParaSpan::BITS > 32 {
-                bits[word + 1] |= value >> (32 - shift);
+                if let Some(next) = bits.get_mut(word + 1) {
+                    *next |= value >> (32 - shift);
+                }
             }
         }
         Some(Self { bits })
@@ -1100,9 +1151,9 @@ impl ParaRange {
         let at = index * ParaSpan::BITS;
         let word = (at / 32) as usize;
         let shift = at % 32;
-        let mut value = self.bits[word] >> shift;
+        let mut value = self.bits.get(word).copied().unwrap_or(0) >> shift;
         if shift + ParaSpan::BITS > 32 {
-            value |= self.bits[word + 1] << (32 - shift);
+            value |= self.bits.get(word + 1).copied().unwrap_or(0) << (32 - shift);
         }
         value & ParaSpan::MASK
     }
@@ -2140,9 +2191,13 @@ fn internal_trim(source: &str, glyphs: &[ShapedGlyph], font_size: f32, allowed: 
     for (offset, ch) in source.char_indices() {
         let end = offset + ch.len_utf8();
         let mut advance = 0.0f32;
-        while glyph_index < glyphs.len() && (glyphs[glyph_index].cluster as usize) < end {
-            if (glyphs[glyph_index].cluster as usize) >= offset {
-                advance += glyphs[glyph_index].x_advance;
+        while let Some(glyph) = glyphs.get(glyph_index) {
+            let cluster = glyph.cluster as usize;
+            if cluster >= end {
+                break;
+            }
+            if cluster >= offset {
+                advance += glyph.x_advance;
             }
             glyph_index += 1;
         }
@@ -2484,6 +2539,7 @@ fn rare_hit(
 }
 
 /// A segment width from the table, or from the same shaping call that the full path uses.
+#[inline(always)]
 fn measure_segment(
     quick: &mut Quick,
     text: &mut TextContext,
@@ -2493,6 +2549,23 @@ fn measure_segment(
     trim: usize,
     context: ShapeContext<'_>,
     rare: bool,
+) -> Option<(f32, f32, f32, f32, f32)> {
+    measure_segment_in(
+        quick, text, boxes, style, segment, trim, context, rare, false,
+    )
+}
+
+/// The measure of a segment, with `known_ascii` skipping the ASCII scan of every byte.
+fn measure_segment_in(
+    quick: &mut Quick,
+    text: &mut TextContext,
+    boxes: &BoxTree,
+    style: (StyleId, u32),
+    segment: &str,
+    trim: usize,
+    context: ShapeContext<'_>,
+    rare: bool,
+    known_ascii: bool,
 ) -> Option<(f32, f32, f32, f32, f32)> {
     let (style_id, qs_index) = style;
     let (level, face) = (quick.piece_level, quick.piece_face);
@@ -2509,7 +2582,8 @@ fn measure_segment(
                 Some(pick) if pick.font != -2 => (pick.font, pick.weight),
                 _ => resolve_pick_qs(qs, text, boxes, style_id, first_char),
             };
-            if !segment.is_ascii()
+            if !known_ascii
+                && !segment_is_ascii(segment.as_bytes())
                 && !segment_same_face(qs, text, boxes, style_id, segment, font, weight)
             {
                 return None;
@@ -2517,7 +2591,11 @@ fn measure_segment(
             (font, weight)
         }
     };
-    let (anywhere, spacing_trim) = (qs.anywhere, qs.spacing_trim);
+    let (anywhere, spacing_trim) = if rare {
+        (qs.anywhere, qs.spacing_trim)
+    } else {
+        (false, false)
+    };
     let generation = text.fonts.generation();
     let weight_bits = weight.to_bits();
     let (mut key, over, under, line_height) = if qs.key_cached
@@ -2527,18 +2605,7 @@ fn measure_segment(
     {
         (qs.key_prefix, qs.key_over, qs.key_under, qs.key_line_height)
     } else {
-        let font_key = font_key_of(font);
-        let known = qs.metrics.iter().find(|entry| entry.0 == font_key).copied();
-        let (over, under, line_height) = match known {
-            Some((_, over, under, line_height)) => (over, under, line_height),
-            None => segment_metrics(text, boxes.style_by_id(style_id), &mut qs.metrics, font_key),
-        };
-        qs.key_over = over;
-        qs.key_under = under;
-        qs.key_line_height = line_height;
-        let shape_key = qs.shape_key;
-        let key = key_prefix(qs, generation, shape_key, font, weight_bits);
-        (key, over, under, line_height)
+        cached_segment_key(qs, text, boxes, style_id, generation, font, weight_bits)
     };
     key = fnv_segment(key, segment.as_bytes());
     // The same bytes keep or drop their trailing spaces, depending on the white-space mode.
@@ -2583,8 +2650,49 @@ fn measure_segment(
         rare,
         anywhere,
         spacing_trim,
-    );
+    )?;
     Some((width, trailing, over, under, line_height))
+}
+
+/// Recompute the key prefix and extents of a style whose cached prefix is stale.
+#[cold]
+#[inline(never)]
+fn cached_segment_key(
+    qs: &mut QuickStyle,
+    text: &mut TextContext,
+    boxes: &BoxTree,
+    style_id: StyleId,
+    generation: u32,
+    font: i32,
+    weight_bits: u32,
+) -> (u64, f32, f32, f32) {
+    let font_key = font_key_of(font);
+    let known = qs.metrics.iter().find(|entry| entry.0 == font_key).copied();
+    let (over, under, line_height) = match known {
+        Some((_, over, under, line_height)) => (over, under, line_height),
+        None => segment_metrics(text, boxes.style_by_id(style_id), &mut qs.metrics, font_key),
+    };
+    qs.key_over = over;
+    qs.key_under = under;
+    qs.key_line_height = line_height;
+    let shape_key = qs.shape_key;
+    let key = key_prefix(qs, generation, shape_key, font, weight_bits);
+    (key, over, under, line_height)
+}
+
+/// Whether every byte of a segment is ASCII, eight bytes at a time.
+#[inline(never)]
+fn segment_is_ascii(bytes: &[u8]) -> bool {
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let Ok(word) = <&[u8; 8]>::try_from(chunk) else {
+            return false;
+        };
+        if u64::from_le_bytes(*word) & TRIM_HI != 0 {
+            return false;
+        }
+    }
+    tail_word(chunks.remainder()) & TRIM_HI == 0
 }
 
 /// Whether every character of a non-ASCII segment resolves to the face of its first one.
@@ -2695,7 +2803,7 @@ fn measure_segment_miss(
     rare: bool,
     anywhere: bool,
     spacing_trim: bool,
-) -> (f32, f32) {
+) -> Option<(f32, f32)> {
     let plan = if rare {
         rare_plan(quick, segment, anywhere, spacing_trim)
     } else {
@@ -2718,7 +2826,9 @@ fn measure_segment_miss(
     let font_blob = font_id
         .and_then(|id| text.fonts.font_blob(id))
         .map(|(blob, _)| blob);
-    let qs = &quick.style_list[qs_index as usize];
+    let Some(qs) = quick.style_list.get(qs_index as usize) else {
+        return None;
+    };
     let params = ShapeRunParams {
         font_id: font_id.map_or(0, FontId::index),
         font_generation: generation,
@@ -2750,29 +2860,24 @@ fn measure_segment_miss(
         &mut quick.shaped,
     ) {
         let (width, trailing, first, last, widest) = ascii;
-        quick.table.insert(Slot {
+        let slot = needs_rare.then_some(RareSlot {
+            key,
+            first,
+            last,
+            widest,
+            trimmed: 0.0,
+        });
+        store_measured(
+            quick,
             key,
             width,
             trailing,
-        });
-        if needs_rare {
-            quick.table.rare.insert(RareSlot {
-                key,
-                first,
-                last,
-                widest,
-                trimmed: 0.0,
-            });
-            let facts = &mut quick.rare_facts;
-            facts.cluster_first = first;
-            facts.cluster_last = last;
-            facts.cluster_widest = if clusters_wanted { widest } else { -1.0 };
-            facts.punct_first = 0;
-            facts.punct_last = 0;
-            facts.trim_cap = 0.0;
-            facts.trimmed = 0.0;
-        }
-        return (width, trailing);
+            slot,
+            clusters_wanted,
+            (0, 0),
+            style.font_size,
+        );
+        return Some((width, trailing));
     }
     // The width table keeps this measurement, so leave the word out of the glyph cache.
     // A leading neutral space makes the joined context text hold whitespace, which the
@@ -2788,8 +2893,12 @@ fn measure_segment_miss(
     let run_mark = quick.shaped.runs.len();
     text.shaper
         .shape_run_in_context_with_features(params, context, features, &mut quick.shaped);
-    let runs = &quick.shaped.runs[run_mark..];
-    let glyphs = &quick.shaped.glyphs[glyph_mark..];
+    let Some(runs) = quick.shaped.runs.get(run_mark..) else {
+        return None;
+    };
+    let Some(glyphs) = quick.shaped.glyphs.get(glyph_mark..) else {
+        return None;
+    };
     let width: f32 = runs.iter().map(|run| run.advance).sum();
     let trimmed = if punct_pair {
         internal_trim(segment, glyphs, style.font_size, true)
@@ -2818,33 +2927,59 @@ fn measure_segment_miss(
         };
     quick.shaped.glyphs.truncate(glyph_mark);
     quick.shaped.runs.truncate(run_mark);
+    let slot = needs_rare.then_some(RareSlot {
+        key,
+        first,
+        last,
+        widest,
+        trimmed,
+    });
+    store_measured(
+        quick,
+        key,
+        width,
+        trailing,
+        slot,
+        clusters_wanted,
+        (punct_first, punct_last),
+        style.font_size,
+    );
+    Some((width, trailing))
+}
+
+/// Keep a measured segment in the word and rare tables, with the rare facts it needs.
+#[inline(never)]
+fn store_measured(
+    quick: &mut Quick,
+    key: u64,
+    width: f32,
+    trailing: f32,
+    rare: Option<RareSlot>,
+    clusters_wanted: bool,
+    punct: (u8, u8),
+    font_size: f32,
+) {
     quick.table.insert(Slot {
         key,
         width,
         trailing,
     });
-    if needs_rare {
-        quick.table.rare.insert(RareSlot {
-            key,
-            first,
-            last,
-            widest,
-            trimmed,
-        });
-        let facts = &mut quick.rare_facts;
-        facts.cluster_first = first;
-        facts.cluster_last = last;
-        facts.cluster_widest = if clusters_wanted { widest } else { -1.0 };
-        facts.punct_first = punct_first;
-        facts.punct_last = punct_last;
-        facts.trim_cap = if punct_first != 0 || punct_last != 0 {
-            style.font_size * 0.5
-        } else {
-            0.0
-        };
-        facts.trimmed = trimmed;
-    }
-    (width, trailing)
+    let Some(slot) = rare else {
+        return;
+    };
+    quick.table.rare.insert(slot);
+    let facts = &mut quick.rare_facts;
+    facts.cluster_first = slot.first;
+    facts.cluster_last = slot.last;
+    facts.cluster_widest = if clusters_wanted { slot.widest } else { -1.0 };
+    facts.punct_first = punct.0;
+    facts.punct_last = punct.1;
+    facts.trim_cap = if punct.0 != 0 || punct.1 != 0 {
+        font_size * 0.5
+    } else {
+        0.0
+    };
+    facts.trimmed = slot.trimmed;
 }
 
 /// A single whitespace character that shapes apart from the first character of `text`.
@@ -2860,7 +2995,7 @@ fn neutral_space(
         return None;
     }
     let first_len = text.chars().next()?.len_utf8();
-    let first = &text[..first_len];
+    let first = text.get(..first_len)?;
     const SPACES: [&str; 5] = [" ", "\t", "\u{00A0}", "\u{2003}", "\u{3000}"];
     SPACES
         .into_iter()
@@ -2956,6 +3091,17 @@ fn push_text_item(
     });
 }
 
+/// Push the item of a shaped breaker segment, so its growth path stays out of the loop.
+#[inline(never)]
+fn push_breaker_item(
+    quick: &mut Quick,
+    measured: (f32, f32, f32, f32, f32),
+    item: TextItem,
+    rare: bool,
+) {
+    push_text_item(quick, measured, item, rare);
+}
+
 /// Byte classes of the ASCII word scan: 0 bails, 1 is a word byte, 2 trailing punctuation,
 /// 3 space.
 const WORD_CLASS: [u8; 256] = {
@@ -2972,6 +3118,29 @@ const WORD_CLASS: [u8; 256] = {
         at += 1;
     }
     table
+};
+
+/// Whether the byte is one the word scan keeps inside a word.
+#[inline]
+const fn is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'\'' | b'"')
+}
+
+/// Whether the byte is safe trailing punctuation of a word.
+#[inline]
+const fn is_trail_punct(byte: u8) -> bool {
+    matches!(byte, b'.' | b',' | b';' | b':' | b')' | b']' | b'!' | b'?')
+}
+
+/// The byte predicates and the word class table agree on every byte.
+const _: () = {
+    let mut at = 0usize;
+    while at < 256 {
+        let byte = at as u8;
+        assert!(is_word_byte(byte) == (WORD_CLASS[at] == 1));
+        assert!(is_trail_punct(byte) == (WORD_CLASS[at] == 2));
+        at += 1;
+    }
 };
 
 /// A 16-byte unaligned load; LLVM lowers `u64x2` of two little-endian words to `v128.load`.
@@ -3043,7 +3212,10 @@ fn word_run(bytes: &[u8]) -> usize {
             let low_mask = splat_byte(0x0f);
             let zero = u8x16_splat(0);
             while at + 16 <= bytes.len() {
-                let Ok(chunk) = <&[u8; 16]>::try_from(&bytes[at..at + 16]) else {
+                let Some(slice) = bytes.get(at..at + 16) else {
+                    break;
+                };
+                let Ok(chunk) = <&[u8; 16]>::try_from(slice) else {
                     break;
                 };
                 let value = load_v128(chunk);
@@ -3058,7 +3230,10 @@ fn word_run(bytes: &[u8]) -> usize {
             }
         }
     }
-    while at < bytes.len() && WORD_CLASS[bytes[at] as usize] == 1 {
+    while let Some(&byte) = bytes.get(at) {
+        if !is_word_byte(byte) {
+            break;
+        }
         at += 1;
     }
     at
@@ -3074,7 +3249,10 @@ fn find_byte(bytes: &[u8], needle: u8) -> usize {
             use core::arch::wasm32::{u8x16_bitmask, u8x16_eq};
             let target = splat_byte(needle);
             while at + 16 <= bytes.len() {
-                let Ok(chunk) = <&[u8; 16]>::try_from(&bytes[at..at + 16]) else {
+                let Some(slice) = bytes.get(at..at + 16) else {
+                    break;
+                };
+                let Ok(chunk) = <&[u8; 16]>::try_from(slice) else {
                     break;
                 };
                 let bits = u8x16_bitmask(u8x16_eq(load_v128(chunk), target));
@@ -3085,7 +3263,10 @@ fn find_byte(bytes: &[u8], needle: u8) -> usize {
             }
         }
     }
-    while at < bytes.len() && bytes[at] != needle {
+    while let Some(&byte) = bytes.get(at) {
+        if byte == needle {
+            break;
+        }
         at += 1;
     }
     at
@@ -3099,13 +3280,21 @@ fn word_scan(bytes: &[u8]) -> Option<usize> {
     let Some(&byte) = bytes.get(at) else {
         return Some(at);
     };
-    match WORD_CLASS[byte as usize] {
-        3 => return Some(at),
-        2 if at > 0 && bytes[at - 1].is_ascii_alphanumeric() => {}
-        _ => return None,
+    if byte == b' ' {
+        return Some(at);
+    }
+    let alnum_prev = at > 0
+        && bytes
+            .get(at - 1)
+            .is_some_and(|byte| byte.is_ascii_alphanumeric());
+    if !is_trail_punct(byte) || !alnum_prev {
+        return None;
     }
     let mut end = at + 1;
-    while end < bytes.len() && WORD_CLASS[bytes[end] as usize] == 2 {
+    while let Some(&byte) = bytes.get(end) {
+        if !is_trail_punct(byte) {
+            break;
+        }
         end += 1;
     }
     match bytes.get(end) {
@@ -4172,7 +4361,6 @@ fn shrink_para_id(table: &mut WordWidths) {
 }
 
 /// Keep the segmented items of a paragraph in the table, out of the lookup path.
-#[cold]
 #[inline(never)]
 fn store_para_items(quick: &mut Quick, key: Option<u64>) -> Option<PackedRange> {
     let groups = quick.alignment.groups();
@@ -4241,8 +4429,11 @@ fn trim_run_end(bytes: &[u8], end: usize) -> usize {
         let lf = u8x16_splat(b'\n');
         let cr = u8x16_splat(b'\r');
         let ff = u8x16_splat(0x0c);
-        for chunk in bytes[..at].rchunks_exact(16) {
-            let Ok(chunk) = <&[u8; 16]>::try_from(chunk) else {
+        while at >= 16 {
+            let Some(slice) = bytes.get(at - 16..at) else {
+                break;
+            };
+            let Ok(chunk) = <&[u8; 16]>::try_from(slice) else {
                 break;
             };
             let value = load_v128(chunk);
@@ -4261,8 +4452,11 @@ fn trim_run_end(bytes: &[u8], end: usize) -> usize {
             at -= 16;
         }
     }
-    for chunk in bytes[..at].rchunks_exact(8) {
-        let Ok(chunk) = <&[u8; 8]>::try_from(chunk) else {
+    while at >= 8 {
+        let Some(slice) = bytes.get(at - 8..at) else {
+            break;
+        };
+        let Ok(chunk) = <&[u8; 8]>::try_from(slice) else {
             break;
         };
         let ws = trim_ws_high(u64::from_le_bytes(*chunk));
@@ -4272,7 +4466,10 @@ fn trim_run_end(bytes: &[u8], end: usize) -> usize {
         }
         at -= 8;
     }
-    let ws = trim_ws_high(tail_word(&bytes[..at]));
+    let Some(tail) = bytes.get(..at) else {
+        return 0;
+    };
+    let ws = trim_ws_high(tail_word(tail));
     let nonws = !ws & TRIM_HI & ((1u64 << (at * 8)) - 1);
     if nonws == 0 {
         return 0;
@@ -4288,11 +4485,17 @@ fn trim_segment(segment: &str, keep: bool, wrap: bool, break_spaces: bool) -> us
     }
     let bytes = segment.as_bytes();
     let mut end = bytes.len();
-    if end == 0 || !is_trim_byte(bytes[end - 1]) {
+    let Some(&last) = bytes.last() else {
+        return end;
+    };
+    if !is_trim_byte(last) {
         return end;
     }
     end -= 1;
-    if end == 0 || !is_trim_byte(bytes[end - 1]) {
+    let Some(&prev) = end.checked_sub(1).and_then(|at| bytes.get(at)) else {
+        return end;
+    };
+    if !is_trim_byte(prev) {
         return end;
     }
     trim_run_end(bytes, end - 1)
@@ -4480,6 +4683,9 @@ fn segment_text_breaker(
     scratch: &mut String,
     runs: &[BidiRun],
 ) -> Result<char, u8> {
+    if !runs.is_empty() {
+        return segment_text_breaker_runs(quick, text, boxes, event, breaks, scratch, runs);
+    }
     let source = event.source;
     let source_len = source.len();
     let wrap = event.wrap;
@@ -4494,9 +4700,10 @@ fn segment_text_breaker(
         u32::try_from(source_len).unwrap_or(u32::MAX),
         event.keep && source.ends_with('\n'),
     ));
-    let last_break = breaks.len() - 1;
+    let last_break = breaks.len().saturating_sub(1);
     let source_joins = ends_joins_across(source);
-    let plain_runs = runs.is_empty();
+    let white_space = event.style.white_space;
+    let known_ascii = ascii && !event.transform;
     let mut segment_start = 0usize;
     let mut last_start: Option<usize> = None;
     let mut first_segment = true;
@@ -4535,7 +4742,119 @@ fn segment_text_breaker(
             } else {
                 None
             };
-            if !plain_runs && after.is_some() {
+            let context = ShapeContext {
+                before: if first_segment {
+                    event.before.unwrap_or("")
+                } else {
+                    ""
+                },
+                after: after.unwrap_or(""),
+            };
+            let trim = trim_segment(segment, event.keep, wrap, event.break_spaces);
+            let measured = measure_segment_in(
+                quick,
+                text,
+                boxes,
+                (event.style_id, event.qs),
+                shaped,
+                trim,
+                context,
+                rare,
+                known_ascii,
+            )
+            .ok_or(R_WORD_NONASCII)?;
+            let trailing = measured.1;
+            push_breaker_item(
+                quick,
+                measured,
+                TextItem {
+                    trailing: if br.mandatory { 0.0 } else { trailing },
+                    kept_space: if event.prewrap { trailing } else { 0.0 },
+                    visible: content(segment, white_space),
+                    break_after,
+                    base: event.base,
+                },
+                rare,
+            );
+            last_start = Some(segment_start);
+            first_segment = false;
+        }
+        if br.mandatory {
+            push_break_item(quick);
+            first_segment = false;
+        }
+        segment_start = end;
+    }
+    Ok(segment_first_char(source, last_start))
+}
+
+/// Segment a text event whose bidi runs take the shaped measure path.
+#[cold]
+#[inline(never)]
+fn segment_text_breaker_runs(
+    quick: &mut Quick,
+    text: &mut TextContext,
+    boxes: &BoxTree,
+    event: &TextEvent<'_, '_>,
+    breaks: &mut Vec<BreakOpportunity>,
+    scratch: &mut String,
+    runs: &[BidiRun],
+) -> Result<char, u8> {
+    let source = event.source;
+    let source_len = source.len();
+    let wrap = event.wrap;
+    let rare = event.rare;
+    breaks.clear();
+    let ascii = text_is_ascii(source);
+    if source.chars().nth(1).is_some() {
+        line_break_opportunities_configured(source, ascii, event.cfg, breaks);
+    }
+    breaks.push(BreakOpportunity::new(
+        u32::try_from(source_len).unwrap_or(u32::MAX),
+        event.keep && source.ends_with('\n'),
+    ));
+    let last_break = breaks.len().saturating_sub(1);
+    let source_joins = ends_joins_across(source);
+    let white_space = event.style.white_space;
+    let mut segment_start = 0usize;
+    let mut last_start: Option<usize> = None;
+    let mut first_segment = true;
+    for (br_index, br) in breaks.iter().copied().enumerate() {
+        let end = (br.byte_offset as usize).min(source_len);
+        if end < segment_start {
+            continue;
+        }
+        let visible_end = if br.mandatory {
+            if ascii {
+                end.saturating_sub(1)
+            } else {
+                visible_end_nonascii(source, end)
+            }
+        } else {
+            end
+        };
+        if visible_end > segment_start {
+            let Some(segment) = source.get(segment_start..visible_end) else {
+                continue;
+            };
+            let shaped = if event.transform {
+                segment_transformed(event.style, source, segment_start, segment, scratch)?
+            } else {
+                segment
+            };
+            let break_after = if br.mandatory {
+                false
+            } else if br_index == last_break {
+                event.boundary
+            } else {
+                wrap && !br.soft_hyphen
+            };
+            let after = if visible_end == source_len && source_joins {
+                segment_join_after(quick, text, boxes, event, segment)
+            } else {
+                None
+            };
+            if after.is_some() {
                 return Err(R_WORD_NONASCII);
             }
             let context = ShapeContext {
@@ -4547,39 +4866,26 @@ fn segment_text_breaker(
                 after: after.unwrap_or(""),
             };
             let trim = trim_segment(segment, event.keep, wrap, event.break_spaces);
-            let measured = if plain_runs {
-                measure_segment(
-                    quick,
-                    text,
-                    boxes,
-                    (event.style_id, event.qs),
-                    shaped,
-                    trim,
-                    context,
-                    rare,
-                )
-            } else {
-                measure_bidi_segment(
-                    quick,
-                    text,
-                    boxes,
-                    event,
-                    shaped,
-                    trim,
-                    context,
-                    runs,
-                    segment_start,
-                )
-            }
+            let measured = measure_bidi_segment(
+                quick,
+                text,
+                boxes,
+                event,
+                shaped,
+                trim,
+                context,
+                runs,
+                segment_start,
+            )
             .ok_or(R_WORD_NONASCII)?;
             let trailing = measured.1;
-            push_text_item(
+            push_breaker_item(
                 quick,
                 measured,
                 TextItem {
                     trailing: if br.mandatory { 0.0 } else { trailing },
                     kept_space: if event.prewrap { trailing } else { 0.0 },
-                    visible: content(segment, event.style.white_space),
+                    visible: content(segment, white_space),
                     break_after,
                     base: event.base,
                 },
@@ -4639,7 +4945,7 @@ fn shape_ascii_piece(
         after: after.unwrap_or(""),
     };
     let measured = if runs.is_empty() {
-        measure_segment(
+        measure_segment_in(
             quick,
             text,
             boxes,
@@ -4648,6 +4954,7 @@ fn shape_ascii_piece(
             trim,
             context,
             rare,
+            !event.transform,
         )
     } else {
         quick_rtl::measure(
@@ -4706,7 +5013,17 @@ fn shape_ascii_space(
     };
     let trim = trim_segment(" ", event.keep, event.wrap, event.break_spaces);
     let measured = if runs.is_empty() {
-        measure_segment(quick, text, boxes, (style_id, qs), " ", trim, context, rare)
+        measure_segment_in(
+            quick,
+            text,
+            boxes,
+            (style_id, qs),
+            " ",
+            trim,
+            context,
+            rare,
+            true,
+        )
     } else {
         quick_rtl::measure(
             quick,
@@ -4755,6 +5072,8 @@ fn fast_ascii_words(
 ) -> Result<Option<char>, u8> {
     let source = event.source;
     let keep = event.keep;
+    let keep_trim = (event.keep && !event.wrap) || event.break_spaces;
+    let boundary = event.boundary;
     let items_start = quick.items.len();
     let bytes = source.as_bytes();
     let mut pos = 0usize;
@@ -4764,12 +5083,14 @@ fn fast_ascii_words(
     let mut chunk_ends_word = false;
     let mut first_segment = true;
     while pos < bytes.len() && quick_ok {
-        let rest = &bytes[pos..];
+        let Some(rest) = bytes.get(pos..) else {
+            break;
+        };
         if keep && rest.first() == Some(&b'\n') {
             // A word right before a kept newline is one item with it in the full path.
             if chunk_ends_word {
-                if let Some(item) = last_item {
-                    quick.items[item].break_after = false;
+                if let Some(entry) = last_item.and_then(|item| quick.items.get_mut(item)) {
+                    entry.break_after = false;
                 }
             }
             push_break_item(quick);
@@ -4780,18 +5101,20 @@ fn fast_ascii_words(
             continue;
         }
         let chunk = if keep {
-            &rest[..find_byte(rest, b'\n')]
+            rest.get(..find_byte(rest, b'\n')).unwrap_or(rest)
         } else {
             rest
         };
         let mut at = 0usize;
         while at < chunk.len() {
-            let tail = &chunk[at..];
+            let Some(tail) = chunk.get(at..) else {
+                break;
+            };
             if tail.first() == Some(&b' ') {
                 if !shape_ascii_space(quick, text, boxes, event, runs, pos + at, first_segment) {
                     return Err(R_WORD_NONASCII);
                 }
-                last_item = Some(quick.items.len() - 1);
+                last_item = quick.items.len().checked_sub(1);
                 last_char = ' ';
                 chunk_ends_word = false;
                 first_segment = false;
@@ -4805,12 +5128,11 @@ fn fast_ascii_words(
             };
             let has_space = len < tail.len();
             let segment_end = word_start + len + usize::from(has_space);
-            let segment = &source[word_start..segment_end];
-            let trim = if (event.keep && !event.wrap) || event.break_spaces {
-                segment.len()
-            } else {
-                len
+            let Some(segment) = source.get(word_start..segment_end) else {
+                quick_ok = false;
+                break;
             };
+            let trim = if keep_trim { segment.len() } else { len };
             if !shape_ascii_piece(
                 quick,
                 text,
@@ -4826,7 +5148,7 @@ fn fast_ascii_words(
             ) {
                 return Err(R_WORD_NONASCII);
             }
-            last_item = Some(quick.items.len() - 1);
+            last_item = quick.items.len().checked_sub(1);
             last_char = segment.chars().next().unwrap_or(' ');
             chunk_ends_word = !has_space;
             first_segment = false;
@@ -4838,8 +5160,8 @@ fn fast_ascii_words(
         quick.items.truncate(items_start);
         return Ok(None);
     }
-    if let Some(item) = last_item {
-        quick.items[item].break_after = event.boundary;
+    if let Some(entry) = last_item.and_then(|item| quick.items.get_mut(item)) {
+        entry.break_after = boundary;
     }
     Ok(Some(last_char))
 }
@@ -5955,6 +6277,7 @@ fn break_line_plain_para(
     let mut tail = 0.0f32;
     let mut flags = 0u32;
     let mut plan_height = strut;
+    let variants = items.variants;
     'lines: while index < len {
         let (chunk, _) = items.chunk(index, len - index);
         for item in chunk {
@@ -5962,7 +6285,7 @@ fn break_line_plain_para(
             let meta = item.meta();
             let kind = kind_from_code(meta & 7);
             let width = item.width;
-            let variant = &items.variants[usize::from(item.variant()) & PARA_VARIANT_MASK];
+            let variant = &variants[usize::from(item.variant()) & PARA_VARIANT_MASK];
             let item_trail = f32::from_bits(variant.trail);
             let kept = if meta & 32 != 0 { item_trail } else { 0.0 };
             if kind == Kind::Text {
