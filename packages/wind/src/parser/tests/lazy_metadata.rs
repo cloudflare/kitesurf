@@ -7,6 +7,7 @@
 use super::parse_program;
 use crate::atom::AtomTable;
 use crate::parser::ast::{FunctionAst, LazyBits, Program};
+use crate::parser::parse_script_with_lazy;
 
 fn refs(program: &Program, func: &FunctionAst, atoms: &AtomTable) -> Vec<String> {
     let names = program.arena.names(func.free_refs);
@@ -74,6 +75,62 @@ fn method_arrow_records_super_and_this_and_method_is_allowed() {
         .find(|func| func.kind == crate::parser::ast::FunctionKind::Method)
         .expect("method");
     assert!(method.lazy.has(LazyBits::ALLOWED));
+}
+
+#[test]
+fn skipped_nested_functions_keep_this_arguments_and_rest_refs() {
+    let source = "(function (...v) { function skipped() { return v.length; } \
+        var arrow = () => { return this.x + arguments.length + v.length + typeof new.target; }; \
+        return [skipped, arrow]; })(1, 2);";
+    let (full, full_atoms) = parse_program(source, false).expect("full");
+    let mut atoms = AtomTable::new();
+    let prep = parse_script_with_lazy(source, &mut atoms, false, false, 1).expect("preparse");
+    let skipped_full = by_name(&full, &full_atoms, "skipped");
+    let skipped_prep = by_name(&prep, &atoms, "skipped");
+    assert!(skipped_prep.lazy.has(LazyBits::PREPARSED));
+    assert_eq!(
+        refs(&prep, skipped_prep, &atoms),
+        refs(&full, skipped_full, &full_atoms)
+    );
+    let arrow_full = first_arrow(&full);
+    let arrow_prep = first_arrow(&prep);
+    assert!(arrow_prep.lazy.has(LazyBits::PREPARSED));
+    let mut full_refs = refs(&full, arrow_full, &full_atoms);
+    let mut prep_refs = refs(&prep, arrow_prep, &atoms);
+    full_refs.sort();
+    prep_refs.sort();
+    assert_eq!(prep_refs, full_refs);
+    for name in ["arguments", "new.target", "this", "v"] {
+        assert!(prep_refs.contains(&name.to_owned()), "{name}");
+    }
+}
+
+#[test]
+fn lazy_parse_reserves_a_smaller_arena_than_eager_parse() {
+    let mut source = String::new();
+    for i in 0..3_000 {
+        source.push_str(&format!(
+            "function f{i}(a) {{ var x = a + {i}; return x * 2; }}\n"
+        ));
+    }
+    assert!(source.len() >= 128 * 1024);
+    let (full, _) = parse_program(&source, false).expect("full");
+    let mut atoms = AtomTable::new();
+    let lazy = parse_script_with_lazy(&source, &mut atoms, false, false, 1).expect("lazy");
+    assert!(lazy.arena.functions[0].lazy.has(LazyBits::PREPARSED));
+    assert!(lazy.arena.exprs.capacity() * 2 <= full.arena.exprs.capacity());
+}
+
+#[test]
+fn wide_scopes_bind_declared_names_after_sorting() {
+    let mut source = String::from("function f() { ");
+    for i in 0..24 {
+        source.push_str(&format!("let n{i} = {i}; "));
+    }
+    source.push_str("return n0 + n17 + missing; }");
+    let (program, atoms) = parse_program(&source, false).expect("parse");
+    let func = by_name(&program, &atoms, "f");
+    assert_eq!(refs(&program, func, &atoms), ["missing"]);
 }
 
 #[test]

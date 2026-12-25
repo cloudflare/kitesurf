@@ -247,6 +247,7 @@ const ADAPTIVE_INIT_EXPRS: usize = 32 * 1024;
 const ADAPTIVE_INIT_LISTS: usize = 8 * 1024;
 const ADAPTIVE_INIT_STMTS: usize = 4 * 1024;
 const ADAPTIVE_INIT_STMT_LIST: usize = 4 * 1024;
+const LAZY_INIT_SOURCE: usize = 32 * 1024;
 const MAX_EXPR_HINT: usize = 2 * 1024 * 1024;
 const MAX_LIST_HINT: usize = 512 * 1024;
 const MAX_STMT_HINT: usize = 256 * 1024;
@@ -315,29 +316,40 @@ impl AstArena {
         }
     }
 
+    /// Creates an arena sized from the source text. With `lazy_preparse` the arena starts
+    /// small, because skipped function bodies contribute no tree, but keeps the full hint.
+    pub(crate) fn for_source(source_len: usize, lazy_preparse: bool) -> Self {
+        if lazy_preparse {
+            return Self::with_hint(source_len, source_len.min(LAZY_INIT_SOURCE));
+        }
+        Self::with_hint(source_len, source_len)
+    }
+
     /// Creates an arena that has room for most of the tree of minified code. For other code it
     /// is too large, but memory that nothing writes to costs little until it is freed again.
+    #[cfg(test)]
     pub(crate) fn with_source_hint(source_len: usize) -> Self {
+        Self::with_hint(source_len, source_len)
+    }
+
+    fn with_hint(source_len: usize, init_len: usize) -> Self {
         let mut arena = Self::new();
-        if source_len < 256 {
+        if source_len >= ADAPTIVE_SOURCE_MIN {
+            arena.source_hint = source_len.min(u32::MAX as usize) as u32;
+        }
+        if init_len < 256 {
             return arena;
         }
-        let small = source_len.min(256 * 1024);
-        let (expr_list, stmts, stmt_list, exprs) = if source_len >= ADAPTIVE_SOURCE_MIN {
-            arena.source_hint = source_len.min(u32::MAX as usize) as u32;
+        let small = init_len.min(256 * 1024);
+        let (expr_list, stmts, stmt_list, exprs) = if init_len >= ADAPTIVE_SOURCE_MIN {
             (
-                (source_len / 32).min(ADAPTIVE_INIT_LISTS),
-                (source_len / 32).min(ADAPTIVE_INIT_STMTS),
-                (source_len / 32).min(ADAPTIVE_INIT_STMT_LIST),
-                (source_len / 5).min(ADAPTIVE_INIT_EXPRS),
+                (init_len / 32).min(ADAPTIVE_INIT_LISTS),
+                (init_len / 32).min(ADAPTIVE_INIT_STMTS),
+                (init_len / 32).min(ADAPTIVE_INIT_STMT_LIST),
+                (init_len / 5).min(ADAPTIVE_INIT_EXPRS),
             )
         } else {
-            (
-                source_len / 32,
-                source_len / 32,
-                source_len / 32,
-                source_len / 5,
-            )
+            (init_len / 32, init_len / 32, init_len / 32, init_len / 5)
         };
         arena.expr_list.reserve(expr_list);
         arena.stmts.reserve(stmts);

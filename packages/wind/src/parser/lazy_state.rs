@@ -4,7 +4,6 @@
 
 //! Parser-side lazy metadata: free references and function flags.
 
-use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 
 use crate::atom::{Atom, AtomTable};
@@ -612,19 +611,21 @@ fn pop_lazy_frame_in_place(
         }
         return;
     }
-    let declared = &state.declared_pool[frame.declared_start..];
-    let declared_set: Option<FxHashSet<Atom>> =
-        (declared.len() > 16).then(|| declared.iter().copied().collect());
+    let declared = &mut state.declared_pool[frame.declared_start..];
+    let sorted = declared.len() > 16;
+    if sorted {
+        declared.sort_unstable();
+    }
     let own_names = state.own_names;
     let parent_user = state.scopes.last().map(|scope| scope.user);
     let mut kept = start;
     for i in start..state.refs.len() {
         let (atom, before) = state.refs[i];
-        let bound = !declared.is_empty()
-            && match &declared_set {
-                Some(set) => set.contains(&atom),
-                None => declared.contains(&atom),
-            };
+        let bound = if sorted {
+            declared.binary_search(&atom).is_ok()
+        } else {
+            declared.contains(&atom)
+        };
         if bound {
             atoms.set_last_user(atom, before);
             continue;
