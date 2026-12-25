@@ -87,11 +87,13 @@ impl Vm {
             self.collect_all(host, false);
             self.heap.complete_sweep();
             self.heap.note_pre_compile_collection(live);
+            self.heap.ensure_arena_room();
             return;
         }
         if live >= self.heap.effective_gc_threshold(live) {
             self.collect_due(host);
         }
+        self.heap.ensure_arena_room();
     }
 }
 
