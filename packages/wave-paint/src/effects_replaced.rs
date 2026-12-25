@@ -31,17 +31,17 @@ use wave_layout::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, Physical
 /// Effect and clip state applied around an element's paint operations.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EffectLayerSpec {
-    pub opacity: f32,
-    pub blend_mode: BlendModeKind,
+    pub transform: Option<[f64; 6]>,
+    pub clip_path: Option<ClipShape>,
     pub filters: Vec<FilterOp>,
     pub backdrop_filters: Vec<FilterOp>,
-    pub clip_path: Option<ClipShape>,
-    pub isolation: bool,
-    pub transform: Option<[f64; 6]>,
     pub border_rect: PhysicalRect,
     pub border_radii: [f32; 4],
     /// Visual bounds of the filtered content, or `None` for an unbounded layer.
     pub filter_bounds: Option<PhysicalRect>,
+    pub opacity: f32,
+    pub blend_mode: BlendModeKind,
+    pub isolation: bool,
 }
 
 impl Default for EffectLayerSpec {

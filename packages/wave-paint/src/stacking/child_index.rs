@@ -14,9 +14,9 @@ const INDEX_CHILD_THRESHOLD: usize = 4;
 
 pub(super) struct ParentIndex {
     /// (child, suffix min top, prefix max bottom); unbounded slots carry the running values.
-    spans: Vec<(Piece, f32, f32)>,
+    spans: Box<[(Piece, f32, f32)]>,
     /// Slots whose subtree moves or reaches on its own, visited whatever the band is.
-    unbounded: Vec<u32>,
+    unbounded: Box<[u32]>,
 }
 
 impl ParentIndex {
@@ -38,7 +38,10 @@ impl ParentIndex {
             }
             span.1 = min_top;
         }
-        Self { spans, unbounded }
+        Self {
+            spans: spans.into_boxed_slice(),
+            unbounded: unbounded.into_boxed_slice(),
+        }
     }
 
     /// Visit the children that can cross `[top, bottom]`, in descending slot order, with the
