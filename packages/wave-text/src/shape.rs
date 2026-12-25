@@ -299,7 +299,12 @@ impl WordShapeEntry {
 
     #[inline]
     fn flags(self) -> u8 {
-        (self.packed >> 24) as u8
+        ((self.packed >> 24) & 0x0f) as u8
+    }
+
+    #[inline]
+    fn is_full(self) -> bool {
+        (self.packed >> 24) & u32::from(FLAG_FULL_GLYPHS) != 0
     }
 }
 
@@ -320,12 +325,71 @@ fn word_shape_flags(params: &ShapeRunParams<'_>) -> u8 {
     flags
 }
 
+/// Bit 4 of the entry's flags byte: the glyphs live in the full-size buffer.
+const FLAG_FULL_GLYPHS: u8 = 0x10;
+const COMPACT_STEP: usize = 4096;
+const FULL_STEP: usize = 1024;
+/// Bits of the -0.0 that `build_unit_glyph` gives a glyph with no vertical offset.
+const NEG_ZERO_BITS: u32 = 0x8000_0000;
+
+/// A glyph with no offsets and no vertical advance, in 8 bytes: id, cluster, flags, advance.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+struct CompactGlyph {
+    glyph_id: u16,
+    cluster: u8,
+    flags: u8,
+    advance: f32,
+}
+const _: () = assert!(size_of::<CompactGlyph>() == 8);
+
+impl CompactGlyph {
+    /// Only glyphs whose zero fields hold exactly the zeros `build_unit_glyph` writes fit.
+    #[inline]
+    fn from_glyph(glyph: &ShapedGlyph) -> Option<Self> {
+        let zeros = glyph.y_advance.to_bits() == 0
+            && glyph.x_offset.to_bits() == 0
+            && glyph.y_offset.to_bits() == NEG_ZERO_BITS;
+        if !zeros {
+            return None;
+        }
+        Some(Self {
+            glyph_id: u16::try_from(glyph.glyph_id).ok()?,
+            cluster: u8::try_from(glyph.cluster).ok()?,
+            flags: glyph.flags,
+            advance: glyph.x_advance,
+        })
+    }
+
+    #[inline]
+    fn to_glyph(self) -> ShapedGlyph {
+        ShapedGlyph {
+            glyph_id: u32::from(self.glyph_id),
+            cluster: u32::from(self.cluster),
+            x_advance: self.advance,
+            y_offset: f32::from_bits(NEG_ZERO_BITS),
+            flags: self.flags,
+            ..ShapedGlyph::default()
+        }
+    }
+}
+
+/// Grow `buf` in fixed steps so capacity follows use and never overshoots `cap`.
+fn grow_steps<T>(buf: &mut Vec<T>, extra: usize, step: usize, cap: usize) {
+    let need = buf.len() + extra;
+    if need > buf.capacity() {
+        let target = (buf.capacity() + step).max(need).min(cap.max(need));
+        buf.reserve_exact(target - buf.len());
+    }
+}
+
 #[derive(Debug)]
 struct WordShapeCache {
     entries: FxHashMap<WordShapeKey, WordShapeEntry>,
     order: VecDeque<WordShapeKey>,
     word_buf: String,
-    glyph_buf: Vec<ShapedGlyph>,
+    glyph_buf: Vec<CompactGlyph>,
+    full_glyphs: Vec<ShapedGlyph>,
     max_entries: usize,
     hits: u64,
     misses: u64,
@@ -338,6 +402,7 @@ impl WordShapeCache {
             order: VecDeque::new(),
             word_buf: String::new(),
             glyph_buf: Vec::new(),
+            full_glyphs: Vec::new(),
             max_entries,
             hits: 0,
             misses: 0,
@@ -351,10 +416,73 @@ impl WordShapeCache {
         self.word_buf.as_bytes().get(start..end) == Some(text.as_bytes())
     }
 
-    #[inline]
-    fn glyph_slice(&self, entry: WordShapeEntry) -> &[ShapedGlyph] {
-        let s = entry.glyph_start as usize;
-        &self.glyph_buf[s..s + entry.glyph_len()]
+    /// Append the word's glyphs to `out`, scaled and shifted by the run offset. Cached sizes
+    /// are positive, so a compact glyph's zero fields keep their bits without scaling.
+    fn append_cached(
+        &self,
+        entry: WordShapeEntry,
+        out: &mut ShapedBuffer,
+        params: ShapeRunParams<'_>,
+    ) -> f32 {
+        let start = entry.glyph_start as usize;
+        let end = start.saturating_add(entry.glyph_len());
+        let (scale, offset) = (params.font_size_px, params.source_offset);
+        let mut advance = 0.0;
+        if entry.is_full() {
+            for glyph in self.full_glyphs.get(start..end).unwrap_or(&[]) {
+                let mut copy = *glyph;
+                copy.cluster = copy.cluster.saturating_add(offset);
+                copy.x_advance *= scale;
+                copy.y_advance *= scale;
+                copy.x_offset *= scale;
+                copy.y_offset *= scale;
+                advance += primary_advance(&copy, params.is_vertical);
+                out.glyphs.push(copy);
+            }
+            return advance;
+        }
+        for glyph in self.glyph_buf.get(start..end).unwrap_or(&[]) {
+            let mut copy = glyph.to_glyph();
+            copy.cluster = copy.cluster.saturating_add(offset);
+            copy.x_advance *= scale;
+            advance += primary_advance(&copy, params.is_vertical);
+            out.glyphs.push(copy);
+        }
+        advance
+    }
+
+    /// Sum the unit advance of the entry's glyphs at or after `trim_local`.
+    fn trailing_advance(&self, entry: WordShapeEntry, trim_local: usize, is_vertical: bool) -> f32 {
+        let start = entry.glyph_start as usize;
+        let end = start.saturating_add(entry.glyph_len());
+        let mut total = 0.0;
+        if entry.is_full() {
+            for glyph in self.full_glyphs.get(start..end).unwrap_or(&[]) {
+                if glyph.cluster as usize >= trim_local {
+                    total += primary_advance(glyph, is_vertical);
+                }
+            }
+            return total;
+        }
+        for glyph in self.glyph_buf.get(start..end).unwrap_or(&[]) {
+            if !is_vertical && usize::from(glyph.cluster) >= trim_local {
+                total += glyph.advance;
+            }
+        }
+        total
+    }
+
+    /// Push `glyphs` packed with clusters rebased onto the word; false if one does not fit.
+    fn push_compact(&mut self, glyphs: &[ShapedGlyph], source_offset: u32) -> bool {
+        for glyph in glyphs {
+            let mut local = *glyph;
+            local.cluster = local.cluster.saturating_sub(source_offset);
+            let Some(packed) = CompactGlyph::from_glyph(&local) else {
+                return false;
+            };
+            self.glyph_buf.push(packed);
+        }
+        true
     }
 
     #[inline]
@@ -392,22 +520,32 @@ impl WordShapeCache {
         let word_cap = self.max_entries.saturating_mul(16).max(1024);
         let glyph_cap = self.max_entries.saturating_mul(12).max(1024);
         if self.word_buf.len() + word.len() > word_cap
-            || self.glyph_buf.len() + glyphs.len() > glyph_cap
+            || self.glyph_buf.len() + self.full_glyphs.len() + glyphs.len() > glyph_cap
         {
             self.entries.clear();
             self.order.clear();
             self.word_buf.clear();
             self.glyph_buf.clear();
+            self.full_glyphs.clear();
         }
         let word_start = u32::try_from(self.word_buf.len()).unwrap_or(u32::MAX);
-        let glyph_start = u32::try_from(self.glyph_buf.len()).unwrap_or(u32::MAX);
         self.word_buf.push_str(word);
-        for glyph in glyphs {
-            let mut local = *glyph;
-            local.cluster = local.cluster.saturating_sub(params.source_offset);
-            self.glyph_buf.push(local);
+        let offset = params.source_offset;
+        let mut start = self.glyph_buf.len();
+        grow_steps(&mut self.glyph_buf, glyphs.len(), COMPACT_STEP, glyph_cap);
+        let full = params.font_size_px <= 0.0 || !self.push_compact(glyphs, offset);
+        if full {
+            self.glyph_buf.truncate(start);
+            start = self.full_glyphs.len();
+            grow_steps(&mut self.full_glyphs, glyphs.len(), FULL_STEP, glyph_cap);
+            for glyph in glyphs {
+                let mut local = *glyph;
+                local.cluster = local.cluster.saturating_sub(offset);
+                self.full_glyphs.push(local);
+            }
         }
-        let flags = word_shape_flags(params);
+        let glyph_start = u32::try_from(start).unwrap_or(u32::MAX);
+        let flags = word_shape_flags(params) | (u8::from(full) << 4);
         let packed = u32::from(word_len) | (u32::from(glyph_len) << 8) | (u32::from(flags) << 24);
         let entry = WordShapeEntry {
             variation_key: variation,
@@ -438,6 +576,9 @@ impl WordShapeCache {
         if self.glyph_buf.capacity() > self.glyph_buf.len() * 2 {
             self.glyph_buf.shrink_to_fit();
         }
+        if self.full_glyphs.capacity() > self.full_glyphs.len() * 2 {
+            self.full_glyphs.shrink_to_fit();
+        }
         if self.word_buf.capacity() > self.word_buf.len() * 2 {
             self.word_buf.shrink_to_fit();
         }
@@ -453,6 +594,7 @@ impl WordShapeCache {
         self.order.shrink_to_fit();
         self.word_buf = String::new();
         self.glyph_buf = Vec::new();
+        self.full_glyphs = Vec::new();
     }
 }
 
@@ -702,7 +844,7 @@ impl Shaper {
         let cache_entry = self.cache_entry_params(&params, features, false);
         if let Some((key, variation)) = cache_entry {
             if let Some(entry) = self.cache.lookup(key, &params, variation) {
-                let advance = append_cached_glyphs(out, self.cache.glyph_slice(entry), params);
+                let advance = self.cache.append_cached(entry, out, params);
                 self.cache.hits = self.cache.hits.saturating_add(1);
                 out.runs.push(build_run(params, glyph_start, advance, out));
                 return;
@@ -1024,7 +1166,7 @@ impl Shaper {
             .and_then(|(key, variation)| self.cache.lookup(key, &joined_params, variation));
         let advance = if let Some(entry) = cached {
             self.cache.hits = self.cache.hits.saturating_add(1);
-            append_cached_glyphs(out, self.cache.glyph_slice(entry), params)
+            self.cache.append_cached(entry, out, params)
         } else {
             let unit_advance = self.shape_unit_glyphs_in_context(
                 &joined_params,
@@ -1150,8 +1292,7 @@ impl Shaper {
         let Some((key, variation, entry)) = shaped else {
             return (advance, trailing);
         };
-        let unit_trailing =
-            sum_trailing_advance(self.cache.glyph_slice(entry), trim, params.is_vertical);
+        let unit_trailing = self.cache.trailing_advance(entry, trim, params.is_vertical);
         self.advance_cache.insert(
             key,
             &joined_params,
@@ -1331,11 +1472,8 @@ impl Shaper {
             let unit_trailing = if trim_local_offset >= params.text.len() {
                 0.0
             } else {
-                sum_trailing_advance(
-                    self.cache.glyph_slice(entry),
-                    trim_local_offset,
-                    params.is_vertical,
-                )
+                self.cache
+                    .trailing_advance(entry, trim_local_offset, params.is_vertical)
             };
             self.advance_cache.insert(
                 key,
@@ -1776,7 +1914,9 @@ fn shape_features(params: &ShapeRunParams<'_>, extra: &ShapeFeatures) -> SmallVe
             features.push(Feature::new(PCAP_TAG, 1, ..));
             features.push(Feature::new(C2PC_TAG, 1, ..));
         }
-        CapsMode::Unicase if !extra.unicase_small_caps => features.push(Feature::new(UNIC_TAG, 1, ..)),
+        CapsMode::Unicase if !extra.unicase_small_caps => {
+            features.push(Feature::new(UNIC_TAG, 1, ..))
+        }
         CapsMode::Unicase => {}
         CapsMode::TitlingCaps => features.push(Feature::new(TITL_TAG, 1, ..)),
     }
@@ -2109,25 +2249,6 @@ fn scale_glyphs(glyphs: &mut [ShapedGlyph], params: ShapeRunParams<'_>) -> f32 {
     }
     advance
 }
-fn append_cached_glyphs(
-    out: &mut ShapedBuffer,
-    glyphs: &[ShapedGlyph],
-    params: ShapeRunParams<'_>,
-) -> f32 {
-    let mut advance = 0.0;
-    let scale = params.font_size_px;
-    for glyph in glyphs {
-        let mut copy = *glyph;
-        copy.cluster = copy.cluster.saturating_add(params.source_offset);
-        copy.x_advance *= scale;
-        copy.y_advance *= scale;
-        copy.x_offset *= scale;
-        copy.y_offset *= scale;
-        advance += primary_advance(&copy, params.is_vertical);
-        out.glyphs.push(copy);
-    }
-    advance
-}
 fn primary_advance(glyph: &ShapedGlyph, is_vertical: bool) -> f32 {
     if is_vertical {
         glyph.y_advance
@@ -2155,15 +2276,6 @@ fn build_run(
         is_rtl: params.is_rtl,
         is_vertical: params.is_vertical,
     }
-}
-fn sum_trailing_advance(glyphs: &[ShapedGlyph], trim_local: usize, is_vertical: bool) -> f32 {
-    let mut total = 0.0;
-    for glyph in glyphs {
-        if (glyph.cluster as usize) >= trim_local {
-            total += primary_advance(glyph, is_vertical);
-        }
-    }
-    total
 }
 fn measure_fallback_advance(params: &ShapeRunParams<'_>, trim_local_offset: usize) -> (f32, f32) {
     if params.text.is_ascii() {
@@ -2388,6 +2500,7 @@ mod tests {
     use super::{
         build_unit_glyph, byte_offset_at_x, contains_whitespace, features_key, shape_features,
         ShapedBuffer, ShapedGlyph, ShapeFeatures, ShapeRunOptions, ShapeRunParams, Shaper,
+        WordShapeCache,
     };
     use crate::fonts::{FontFaceDescriptors, FontRegistry, FontStyle, GenericFamily};
     use harfrust::{
@@ -3417,5 +3530,168 @@ mod tests {
         assert_eq!(byte_offset_at_x(&ligature, "fii", 3.0, false), 0);
         assert_eq!(byte_offset_at_x(&[], "abc", 5.0, false), 0);
         assert_eq!(byte_offset_at_x(&[], "abc", 5.0, true), 3);
+    }
+
+    fn compare_shaped(got: &ShapedBuffer, want: &ShapedBuffer) {
+        assert_eq!(got.glyphs.len(), want.glyphs.len());
+        for (got, want) in got.glyphs.iter().zip(&want.glyphs) {
+            assert_eq!(got.glyph_id, want.glyph_id);
+            assert_eq!(got.cluster, want.cluster);
+            assert_eq!(got.flags, want.flags);
+            assert_eq!(got.x_advance.to_bits(), want.x_advance.to_bits());
+            assert_eq!(got.y_advance.to_bits(), want.y_advance.to_bits());
+            assert_eq!(got.x_offset.to_bits(), want.x_offset.to_bits());
+            assert_eq!(got.y_offset.to_bits(), want.y_offset.to_bits());
+        }
+        assert_eq!(got.runs.len(), want.runs.len());
+        for (got, want) in got.runs.iter().zip(&want.runs) {
+            assert_eq!(got.advance.to_bits(), want.advance.to_bits());
+            assert_eq!(got.glyph_len, want.glyph_len);
+            assert_eq!(got.source_start, want.source_start);
+        }
+    }
+
+    #[test]
+    fn cached_glyphs_match_fresh_shaping_bit_for_bit() {
+        let cases = [
+            ("NotoSans.ttf", "AV", false, 0.0, 0u32),
+            ("NotoSans.ttf", "office", false, 0.0, 0),
+            ("NotoSans.ttf", "e\u{0301}", false, 0.0, 0),
+            ("NotoSans.ttf", "n\u{0303}", false, 0.0, 3),
+            ("NotoSansArabic.ttf", "العربية", false, 0.0, 0),
+            (
+                "NotoSansCJKjp-Regular.shaping.otf",
+                "漢字テスト",
+                false,
+                0.0,
+                0,
+            ),
+            ("noto-color-emoji.shaping.otf", "😀", false, 0.0, 0),
+            ("NotoSansCJKjp-Regular.shaping.otf", "漢字", true, 0.0, 0),
+            ("NotoSans.ttf", "abc", false, 1.5, 0),
+        ];
+        for (index, (font, text, is_vertical, letter_spacing, source_offset)) in
+            cases.into_iter().enumerate()
+        {
+            let bytes = real_font_bytes(font);
+            let mut fresh = Shaper::with_cache_cap(0);
+            let mut warm = Shaper::new();
+            let make = |shaper: &mut Shaper| {
+                let mut p = params(text);
+                p.font_id = u32::try_from(index).unwrap_or(0) + 1;
+                p.font_bytes = &bytes;
+                p.font_size_px = 16.0;
+                p.is_vertical = is_vertical;
+                p.letter_spacing = letter_spacing;
+                p.source_offset = source_offset;
+                shape_one(shaper, p)
+            };
+            let want = make(&mut fresh);
+            compare_shaped(&make(&mut warm), &want);
+            compare_shaped(&make(&mut warm), &want);
+            if letter_spacing == 0.0 {
+                assert!(warm.cache_hits() > 0, "{font} {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn latin_words_are_stored_compact_and_vertical_ones_at_full_size() {
+        let latin = real_font_bytes("NotoSans.ttf");
+        let mut shaper = Shaper::new();
+        let mut p = params("AV");
+        p.font_id = 7;
+        p.font_bytes = &latin;
+        p.font_size_px = 16.0;
+        shape_one(&mut shaper, p);
+        assert!(shaper.cache.full_glyphs.is_empty());
+        assert!(!shaper.cache.glyph_buf.is_empty());
+        let cjk = real_font_bytes("NotoSansCJKjp-Regular.shaping.otf");
+        let mut p = params("漢字");
+        p.font_id = 8;
+        p.font_bytes = &cjk;
+        p.font_size_px = 16.0;
+        p.is_vertical = true;
+        shape_one(&mut shaper, p);
+        assert!(!shaper.cache.full_glyphs.is_empty());
+    }
+
+    #[test]
+    fn compact_and_full_size_glyphs_round_trip_bits() {
+        let neg_zero = f32::from_bits(0x8000_0000);
+        let mut cache = WordShapeCache::new(4);
+        let p = params("ab");
+        let compact = [
+            ShapedGlyph {
+                glyph_id: 36,
+                cluster: 0,
+                x_advance: 0.29296875,
+                y_advance: 0.0,
+                x_offset: 0.0,
+                y_offset: neg_zero,
+                flags: 1,
+            },
+            ShapedGlyph {
+                glyph_id: 37,
+                cluster: 1,
+                x_advance: 0.5,
+                y_advance: 0.0,
+                x_offset: 0.0,
+                y_offset: neg_zero,
+                flags: 0,
+            },
+        ];
+        cache.insert(1, &p, &compact, 0.8, 0);
+        let entry = cache.lookup(1, &p, 0).expect("compact entry");
+        assert!(!entry.is_full());
+        let mut out = ShapedBuffer::default();
+        let advance = cache.append_cached(entry, &mut out, p);
+        assert_eq!(out.glyphs.len(), 2);
+        for (got, want) in out.glyphs.iter().zip(&compact) {
+            assert_eq!(got.glyph_id, want.glyph_id);
+            assert_eq!(got.cluster, want.cluster);
+            assert_eq!(got.flags, want.flags);
+            assert_eq!(got.x_advance.to_bits(), (want.x_advance * 10.0).to_bits());
+            assert_eq!(got.y_advance.to_bits(), (want.y_advance * 10.0).to_bits());
+            assert_eq!(got.x_offset.to_bits(), (want.x_offset * 10.0).to_bits());
+            assert_eq!(got.y_offset.to_bits(), (want.y_offset * 10.0).to_bits());
+        }
+        let expected = out.glyphs[0].x_advance + out.glyphs[1].x_advance;
+        assert_eq!(advance.to_bits(), expected.to_bits());
+        let trailing = cache.trailing_advance(entry, 1, false);
+        assert_eq!(trailing.to_bits(), compact[1].x_advance.to_bits());
+
+        let wide = [
+            ShapedGlyph {
+                glyph_id: 70_000,
+                cluster: 0,
+                x_advance: 600.0,
+                y_advance: 0.0,
+                x_offset: 0.0,
+                y_offset: neg_zero,
+                flags: 0,
+            },
+            ShapedGlyph {
+                glyph_id: 5,
+                cluster: 256,
+                x_advance: 300.0,
+                ..ShapedGlyph::default()
+            },
+        ];
+        let p = params("wide");
+        cache.insert(2, &p, &wide, 900.0, 0);
+        let entry = cache.lookup(2, &p, 0).expect("full entry");
+        assert!(entry.is_full());
+        let mut out = ShapedBuffer::default();
+        cache.append_cached(entry, &mut out, p);
+        assert_eq!(out.glyphs.len(), 2);
+        for (got, want) in out.glyphs.iter().zip(&wide) {
+            assert_eq!(got.glyph_id, want.glyph_id);
+            assert_eq!(got.cluster, want.cluster);
+            assert_eq!(got.x_advance.to_bits(), (want.x_advance * 10.0).to_bits());
+            assert_eq!(got.y_advance.to_bits(), (want.y_advance * 10.0).to_bits());
+            assert_eq!(got.x_offset.to_bits(), (want.x_offset * 10.0).to_bits());
+            assert_eq!(got.y_offset.to_bits(), (want.y_offset * 10.0).to_bits());
+        }
     }
 }
