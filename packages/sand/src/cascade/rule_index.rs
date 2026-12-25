@@ -10,16 +10,17 @@ use crate::atom::{AtomId, AtomTable};
 use crate::conditional::{eval_media_query_list, eval_supports_condition};
 use crate::cssom::container::{compile_container_query, CompiledContainerQuery};
 use crate::cssom::PropertyRegistry;
-use crate::dom::{ElementState, MediaEnv};
+use crate::dom::{DomView, ElementState, MediaEnv, NodeId};
 use crate::limits::StyleLimits;
 use crate::properties::{
     expand_shorthand_into, lookup_property, lookup_shorthand, shorthand_longhands, ExpandedDecl,
     PropertyId,
 };
 use crate::selectors::{
-    extract_rightmost_keys, filter_selector_list_text, parse_selector_list, Combinator,
-    CompiledSelector, DocPresence, FilteredSelector, NamespaceMatch, PseudoClass, PseudoElement,
-    RightmostKey, RuleFeatureSet, SelectorList, SelectorOp, Specificity,
+    extract_rightmost_keys, filter_selector_list_text, matches_selector_list, parse_selector_list,
+    AncestorFilter, Combinator, CompiledSelector, DocPresence, FilteredSelector, MatchContext,
+    NamespaceMatch, PseudoClass, PseudoElement, RightmostKey, RuleFeatureSet, SelectorList,
+    SelectorOp, Specificity,
 };
 use crate::syntax::{
     parse_stylesheet, scan_stylesheet_fast, AtRule, FastRule, RawDecl, Rule, Span, StyleRule,
@@ -88,10 +89,21 @@ pub struct IndexedDecl {
     pub compiled: CompiledValue,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct ScopeMatcher {
+    pub simple_classes: FxHashSet<AtomId>,
+    pub simple_tags: FxHashSet<AtomId>,
+    pub simple_ids: FxHashSet<AtomId>,
+    pub complex: SelectorList,
+    pub bloom_mask: [u64; 2],
+}
+
 #[derive(Clone, Debug)]
 pub struct ScopeDef {
     pub root: SelectorList,
     pub limit: Option<SelectorList>,
+    pub root_matcher: ScopeMatcher,
+    pub limit_matcher: Option<ScopeMatcher>,
     pub root_bloom_mask: [u64; 2],
     pub limit_bloom_mask: [u64; 2],
 }
@@ -181,6 +193,7 @@ pub struct RuleIndex {
     pub feature_set: RuleFeatureSet,
     pub properties: PropertyRegistry,
     pub referenced_attrs: FxHashSet<String>,
+    pub referenced_ids: FxHashSet<AtomId>,
     pub structural_tags: FxHashSet<AtomId>,
     pub structural_classes: FxHashSet<AtomId>,
     pub has_unscoped_structural: bool,
@@ -215,6 +228,44 @@ impl RuleIndex {
     /// Whether any indexed selector references the attribute `name`.
     pub fn is_referenced_attr(&self, name: &str) -> bool {
         with_ascii_lower(name, |lower| self.referenced_attrs.contains(lower))
+    }
+
+    /// Whether any indexed selector references the id `id`.
+    pub fn is_referenced_id(&self, id: &str, quirks: bool) -> bool {
+        let contains = |key: &str| {
+            self.atoms
+                .get(key)
+                .is_some_and(|atom| self.referenced_ids.contains(&atom))
+        };
+        if quirks {
+            with_ascii_lower(id, contains)
+        } else {
+            contains(id)
+        }
+    }
+
+    /// Match a scope prelude matcher at `node` without scanning its simple branches.
+    pub fn matches_scope_matcher<D: DomView>(
+        &self,
+        dom: &D,
+        node: NodeId,
+        matcher: &ScopeMatcher,
+        filter: AncestorFilter,
+        quirks: bool,
+    ) -> bool {
+        if !dom.is_element(node) {
+            return false;
+        }
+        if scope_matcher_simple(dom, node, matcher, &self.atoms, quirks) {
+            return true;
+        }
+        let complex = &matcher.complex.selectors;
+        let plain = complex.iter().all(|s| s.features.attrs.is_empty());
+        let ctx = MatchContext {
+            ancestor_filter: plain.then_some(filter),
+            ..MatchContext::default()
+        };
+        matches_selector_list(dom, node, &matcher.complex, &ctx).is_some()
     }
 
     pub fn release_invalidation(&mut self) {
@@ -260,7 +311,7 @@ pub fn build_rule_index_with_presence<M: MediaEnv>(
     limits: &StyleLimits,
     presence: Option<&DocPresence>,
 ) -> RuleIndex {
-    let mut builder = Builder {
+    let mut builder = Box::new(Builder {
         media,
         limits,
         presence,
@@ -273,7 +324,7 @@ pub fn build_rule_index_with_presence<M: MediaEnv>(
         scratch_shorthand: Vec::new(),
         sel_scratch: String::new(),
         sheet_idx: 0,
-    };
+    });
     builder.add_sheet(ua_css, Origin::UserAgent);
     builder.layers.clear();
     for sheet in author_sheets {
@@ -763,7 +814,7 @@ impl<M: MediaEnv> Builder<'_, M> {
             return inherited;
         }
         let (root_text, rest) = take_paren_group(prelude)?;
-        let root = parse_selector_list(root_text, self.limits).ok()?;
+        let root = self.parse_scope_list(root_text)?;
         let rest = rest.trim();
         let mut limit = None;
         if !rest.is_empty() {
@@ -775,20 +826,59 @@ impl<M: MediaEnv> Builder<'_, M> {
             if !trailing.trim().is_empty() {
                 return None;
             }
-            limit = Some(parse_selector_list(limit_text, self.limits).ok()?);
+            limit = Some(self.parse_scope_list(limit_text)?);
         }
-        let root_bloom_mask = bloom_intersection(&root.selectors);
-        let limit_bloom_mask = limit
-            .as_ref()
-            .map_or([0; 2], |list| bloom_intersection(&list.selectors));
+        let root_matcher = self.build_scope_matcher(&root);
+        let limit_matcher = limit.as_ref().map(|list| self.build_scope_matcher(list));
+        let root_bloom_mask = root_matcher.bloom_mask;
+        let limit_bloom_mask = limit_matcher.as_ref().map_or([0; 2], |m| m.bloom_mask);
         let id = self.index.scopes.len() as u32;
         self.index.scopes.push(ScopeDef {
             root,
             limit,
+            root_matcher,
+            limit_matcher,
             root_bloom_mask,
             limit_bloom_mask,
         });
         Some(id)
+    }
+
+    fn parse_scope_list(&mut self, text: &str) -> Option<SelectorList> {
+        let Some(presence) = self.presence else {
+            return parse_selector_list(text, self.limits).ok();
+        };
+        self.sel_scratch.clear();
+        match filter_selector_list_text(text, presence, &mut self.sel_scratch) {
+            FilteredSelector::Dead => None,
+            FilteredSelector::AllAlive => parse_selector_list(text, self.limits).ok(),
+            FilteredSelector::Filtered => parse_selector_list(&self.sel_scratch, self.limits).ok(),
+        }
+    }
+
+    fn build_scope_matcher(&mut self, list: &SelectorList) -> ScopeMatcher {
+        let mut matcher = ScopeMatcher {
+            bloom_mask: bloom_intersection(&list.selectors),
+            ..ScopeMatcher::default()
+        };
+        for selector in &list.selectors {
+            let simple = selector.pseudo_element.is_none();
+            match selector.ops.as_slice() {
+                [SelectorOp::Class(class)] if simple => {
+                    matcher.simple_classes.insert(self.atoms.intern(class));
+                }
+                [SelectorOp::Tag { name, ns }] if simple && *ns == NamespaceMatch::Any => {
+                    matcher
+                        .simple_tags
+                        .insert(self.atoms.intern_ascii_lowercase(name));
+                }
+                [SelectorOp::Id(id)] if simple => {
+                    matcher.simple_ids.insert(self.atoms.intern(id));
+                }
+                _ => matcher.complex.selectors.push(selector.clone()),
+            }
+        }
+        matcher
     }
 
     fn push_rules(
@@ -838,6 +928,13 @@ impl<M: MediaEnv> Builder<'_, M> {
             self.index
                 .referenced_attrs
                 .insert(attr.to_ascii_lowercase());
+        }
+        for id in &features.ids {
+            self.index.referenced_ids.insert(self.atoms.intern(id));
+            if id.bytes().any(|b| b.is_ascii_uppercase()) {
+                let lower = self.atoms.intern_ascii_lowercase(id);
+                self.index.referenced_ids.insert(lower);
+            }
         }
         self.classify_structural(&rule.selector);
         let pseudo_slot = match rule.selector.pseudo_element {
@@ -1024,10 +1121,56 @@ fn bloom_intersection(selectors: &[CompiledSelector]) -> [u64; 2] {
         .unwrap_or([0; 2])
 }
 
+fn is_content_boundary(byte: u8) -> bool {
+    matches!(byte, b';' | b'{' | b'/' | b' ' | b'\t' | b'\n' | b'\r')
+}
+
 fn decl_block_may_have_content(src: &str) -> bool {
-    src.as_bytes()
-        .windows(7)
-        .any(|window| window.eq_ignore_ascii_case(b"content"))
+    let bytes = src.as_bytes();
+    (0..bytes.len().saturating_sub(6)).any(|offset| {
+        let prev_ok = offset == 0 || is_content_boundary(bytes[offset - 1]);
+        if !prev_ok || !bytes[offset..offset + 7].eq_ignore_ascii_case(b"content") {
+            return false;
+        }
+        let mut pos = offset + 7;
+        while bytes.get(pos).is_some_and(|b| b.is_ascii_whitespace()) {
+            pos += 1;
+        }
+        bytes.get(pos) == Some(&b':')
+    })
+}
+
+fn atom_in_set(atoms: &AtomTable, set: &FxHashSet<AtomId>, value: &str, quirks: bool) -> bool {
+    if set.is_empty() {
+        return false;
+    }
+    if !quirks {
+        return atoms.get(value).is_some_and(|atom| set.contains(&atom));
+    }
+    set.iter()
+        .any(|&atom| atoms.resolve(atom).eq_ignore_ascii_case(value))
+}
+
+fn scope_matcher_simple<D: DomView>(
+    dom: &D,
+    node: NodeId,
+    matcher: &ScopeMatcher,
+    atoms: &AtomTable,
+    quirks: bool,
+) -> bool {
+    let tag_hit = dom.tag_name(node).is_some_and(|tag| {
+        with_ascii_lower(tag, |lower| {
+            atom_in_set(atoms, &matcher.simple_tags, lower, false)
+        })
+    });
+    let id_hit = dom
+        .id_str(node)
+        .is_some_and(|id| atom_in_set(atoms, &matcher.simple_ids, id, quirks));
+    let mut class_hit = false;
+    dom.for_each_class(node, &mut |class| {
+        class_hit |= atom_in_set(atoms, &matcher.simple_classes, class, quirks);
+    });
+    tag_hit || id_hit || class_hit
 }
 
 pub(crate) fn with_ascii_lower<R>(text: &str, f: impl FnOnce(&str) -> R) -> R {
@@ -1172,6 +1315,14 @@ mod tests {
         assert_eq!(custom.len(), 1);
         assert_eq!(custom[0].property, PropertyId::Custom);
         assert_eq!(custom[0].pending_shorthand, None);
+    }
+
+    #[test]
+    fn decl_block_content_keyword_detection() {
+        let css = "box-sizing: content-box; align-content: center; width: fit-content;";
+        assert!(!decl_block_may_have_content(css));
+        assert!(decl_block_may_have_content("color: red; content: \"\";"));
+        assert!(decl_block_may_have_content("CONTENT : none"));
     }
 
     #[test]

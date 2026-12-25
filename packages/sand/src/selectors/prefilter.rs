@@ -31,7 +31,9 @@ const STATE_PSEUDOS: &[(&str, ElementState)] = &[
 
 pub fn selector_text_may_match(raw: &str, presence: &DocPresence) -> bool {
     let mut alive = false;
-    for_each_branch(raw, |branch| alive |= branch_may_match(branch, presence));
+    for_each_branch(raw, |branch| {
+        alive |= branch_may_match_at(branch, presence, 0);
+    });
     alive
 }
 
@@ -45,7 +47,7 @@ pub fn filter_selector_list_text(
     let mut alive = 0usize;
     for_each_branch(raw, |branch| {
         total += 1;
-        if !branch_may_match(branch, presence) {
+        if !branch_may_match_at(branch, presence, 0) {
             return;
         }
         if alive > 0 {
@@ -123,7 +125,7 @@ fn skip_comment(bytes: &[u8], start: usize) -> usize {
     base + at.map_or(rest.len(), |pos| pos + 2)
 }
 
-fn skip_group(bytes: &[u8], start: usize, open: u8, close: u8) -> usize {
+fn group_end(bytes: &[u8], start: usize, open: u8, close: u8) -> Option<usize> {
     let mut depth = 1u32;
     let mut index = start + 1;
     while index < bytes.len() {
@@ -131,19 +133,23 @@ fn skip_group(bytes: &[u8], start: usize, open: u8, close: u8) -> usize {
         if matches!(byte, b'"' | b'\'' | b'\\')
             || (byte == b'/' && bytes.get(index + 1) == Some(&b'*'))
         {
-            return bytes.len();
+            return None;
         }
         if byte == open {
             depth += 1;
         } else if byte == close {
             depth -= 1;
             if depth == 0 {
-                return index + 1;
+                return Some(index + 1);
             }
         }
         index += 1;
     }
-    bytes.len()
+    None
+}
+
+fn skip_group(bytes: &[u8], start: usize, open: u8, close: u8) -> usize {
+    group_end(bytes, start, open, close).unwrap_or(bytes.len())
 }
 
 fn scan_ident(bytes: &[u8], start: usize) -> (usize, bool) {
@@ -162,7 +168,7 @@ fn ident_may_match(raw: &str, range: core::ops::Range<usize>, presence: &DocPres
     raw.get(range).is_none_or(|ident| {
         ident.is_empty()
             || presence
-                .bloom
+                .doc_bloom
                 .as_ref()
                 .is_none_or(|b| b.contains_str(ident))
     })
@@ -184,14 +190,34 @@ fn check_attr(raw: &str, start: usize, presence: &DocPresence) -> (bool, usize) 
     (ok, next)
 }
 
-fn check_pseudo(raw: &str, start: usize, presence: &DocPresence) -> (bool, usize) {
+const MAX_FUNC_DEPTH: u8 = 3;
+
+fn any_branch_may_match(raw: &str, presence: &DocPresence, depth: u8) -> bool {
+    let mut alive = false;
+    for_each_branch(raw, |branch| {
+        alive |= branch_may_match_at(branch, presence, depth);
+    });
+    alive
+}
+
+fn check_pseudo(raw: &str, start: usize, presence: &DocPresence, depth: u8) -> (bool, usize) {
     let bytes = raw.as_bytes();
     let double = bytes.get(start + 1) == Some(&b':');
     let ident_start = start + 1 + usize::from(double);
     let (ident_end, escaped) = scan_ident(bytes, ident_start);
     if bytes.get(ident_end) == Some(&b'(') {
-        let next = skip_group(bytes, ident_end, b'(', b')');
-        return (true, next.max(start + 2));
+        let Some(end) = group_end(bytes, ident_end, b'(', b')') else {
+            return (true, bytes.len().max(start + 2));
+        };
+        let name = &raw[ident_start..ident_end];
+        let is_any = name.eq_ignore_ascii_case("is") || name.eq_ignore_ascii_case("where");
+        if !double && depth < MAX_FUNC_DEPTH && is_any {
+            let inner = &raw[ident_end + 1..end - 1];
+            if !any_branch_may_match(inner, presence, depth + 1) {
+                return (false, end.max(start + 2));
+            }
+        }
+        return (true, end.max(start + 2));
     }
     if double || escaped || ident_end == ident_start {
         return (true, ident_end.max(start + 1));
@@ -204,7 +230,7 @@ fn check_pseudo(raw: &str, start: usize, presence: &DocPresence) -> (bool, usize
     (ok, ident_end)
 }
 
-fn branch_may_match(raw: &str, presence: &DocPresence) -> bool {
+fn branch_may_match_at(raw: &str, presence: &DocPresence, depth: u8) -> bool {
     let bytes = raw.as_bytes();
     let mut index = 0usize;
     while index < bytes.len() {
@@ -222,7 +248,7 @@ fn branch_may_match(raw: &str, presence: &DocPresence) -> bool {
             }
             index = next;
         } else if byte == b':' {
-            let (ok, next) = check_pseudo(raw, index, presence);
+            let (ok, next) = check_pseudo(raw, index, presence, depth);
             if !ok {
                 return false;
             }
@@ -287,6 +313,34 @@ mod tests {
         assert!(selector_text_may_match(":not(.missing)", &p));
         assert!(selector_text_may_match(":is(.present, .missing)", &p));
         assert!(selector_text_may_match("/* .missing */ .present", &p));
+        assert!(selector_text_may_match(":has(.missing)", &p));
+        assert!(!selector_text_may_match(":is(.missing, .other)", &p));
+        assert!(!selector_text_may_match(":where(.missing, .other)", &p));
+        assert!(selector_text_may_match(
+            ":is(.present, :where(.missing, .other))",
+            &p
+        ));
+        assert!(!selector_text_may_match(
+            ":is(:where(.missing, .other), .also-missing)",
+            &p
+        ));
+    }
+
+    #[test]
+    fn doc_bloom_rejects_absent_classes() {
+        use crate::selectors::DocBloom;
+
+        let mut bloom = DocBloom::new();
+        for index in 0..1500 {
+            bloom.insert_str(&format!("class-{index}"));
+        }
+        let mut rejected = 0usize;
+        for index in 0..4000 {
+            if !bloom.contains_str(&format!("absent-{index}")) {
+                rejected += 1;
+            }
+        }
+        assert!(rejected * 100 > 4000 * 95, "rejected {rejected}/4000");
     }
 
     #[test]

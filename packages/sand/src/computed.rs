@@ -129,6 +129,8 @@ impl<T: Eq + Hash, Id: PoolIndex> Interner<T, Id> {
         Some(Id::from_index(self.slots[pos].1.saturating_sub(1) as usize))
     }
 
+    #[cold]
+    #[inline(never)]
     fn push_new(&mut self, value: T, hash: u32) -> Id {
         let id = Id::from_index(self.items.len());
         self.items.push(value);
@@ -168,6 +170,8 @@ impl<T: Eq + Hash, Id: PoolIndex> Interner<T, Id> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn fill_slots(&mut self, cap: usize) {
         let mut slots = vec![(0u32, 0u32); cap];
         for (index, item) in self.items.iter().enumerate() {
@@ -210,6 +214,8 @@ impl<T: Clone + Eq + Hash, Id: PoolIndex> InheritedInterner<T, Id> {
         self.intern_new(value.clone(), hash, project)
     }
 
+    #[cold]
+    #[inline(never)]
     fn intern_new<F: Fn(T) -> T>(&mut self, value: T, hash: u32, project: F) -> Id {
         let projection = project(value.clone());
         let inherited = if projection == value {
@@ -413,6 +419,8 @@ impl StylePool {
         self.cold_pools().effects.intern(value)
     }
 
+    #[cold]
+    #[inline(never)]
     fn cold_pools(&mut self) -> &mut ColdPools {
         self.cold.get_or_insert_with(|| Box::new(ColdPools::new()))
     }

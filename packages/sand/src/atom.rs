@@ -66,6 +66,18 @@ impl AtomTable {
         table
     }
 
+    /// Create a table pre-sized for `strings` entries totaling `bytes` UTF-8 bytes.
+    pub fn with_capacity(strings: usize, bytes: usize) -> Self {
+        let mut offsets = Vec::with_capacity(strings.saturating_add(1));
+        offsets.extend_from_slice(&[0, 0]);
+        let count = strings.saturating_add(1);
+        Self {
+            buf: String::with_capacity(bytes),
+            offsets,
+            slots: vec![(0u32, 0u32); table_capacity(count)],
+        }
+    }
+
     /// Intern an exact string, returning its stable AtomId.
     pub fn intern(&mut self, value: &str) -> AtomId {
         if self.slots.is_empty() {
@@ -106,6 +118,12 @@ impl AtomTable {
         let hash = hash_str(value);
         let pos = self.find_slot(hash, value)?;
         Some(AtomId(self.slots[pos].1.saturating_sub(1)))
+    }
+
+    /// Look up an interned string by its UTF-8 bytes without requiring a `str`.
+    #[inline]
+    pub fn get_bytes(&self, value: &[u8]) -> Option<AtomId> {
+        self.get(std::str::from_utf8(value).ok()?)
     }
 
     /// Resolve an AtomId back to its string slice.
@@ -171,6 +189,8 @@ impl AtomTable {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn fill_slots(&mut self, cap: usize) {
         let mut slots = vec![(0u32, 0u32); cap];
         for index in 0..self.count() {

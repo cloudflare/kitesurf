@@ -26,8 +26,8 @@ use crate::hints::collect_presentational_hints_into;
 use crate::limits::{SandConfig, StyleLimits};
 use crate::properties::{ExpandedDecl, PropertyId};
 use crate::selectors::{
-    matches_selector, matches_selector_list, scan_doc_presence, AncestorFilter, DocPresence,
-    InvalidationScope, MatchContext, PseudoElement, SelectorList, Specificity,
+    matches_selector, scan_doc_presence, AncestorFilter, DocPresence, InvalidationScope,
+    MatchContext, PseudoElement, Specificity,
 };
 use crate::syntax::parse_declaration_list;
 
@@ -222,6 +222,7 @@ struct ShareKey {
     parent_style: StyleId,
     state: ElementState,
     fingerprint: u64,
+    inline_hash: u64,
     pos_bits: u8,
 }
 
@@ -231,6 +232,7 @@ struct ShareEntry {
     parent_style: StyleId,
     state: ElementState,
     fingerprint: u64,
+    inline_hash: u64,
     pos_bits: u8,
     node: NodeId,
     style: StyleId,
@@ -285,6 +287,9 @@ struct Resolver<'a, D: DomView> {
     tag_buf: String,
     hints: Vec<(PropertyId, String)>,
     share_cache: Box<[Option<ShareEntry>]>,
+    share_mask: usize,
+    inline_cache: FxHashMap<String, Vec<IndexedDecl>>,
+    is_restyle: bool,
     next_equiv: u32,
     doc_state_mask: ElementState,
     doc_bloom: Option<AncestorFilter>,
@@ -314,6 +319,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         quirks: bool,
         presence: DocPresence,
     ) -> Self {
+        let share_cap = if dom.node_count() < 512 { 64 } else { 256 };
         Self {
             dom,
             index,
@@ -329,7 +335,10 @@ impl<'a, D: DomView> Resolver<'a, D> {
             scratch_shorthand: Vec::new(),
             tag_buf: String::new(),
             hints: Vec::new(),
-            share_cache: vec![None; 256].into_boxed_slice(),
+            share_cache: vec![None; share_cap].into_boxed_slice(),
+            share_mask: share_cap - 1,
+            inline_cache: FxHashMap::default(),
+            is_restyle: false,
             next_equiv: 2,
             doc_state_mask: presence.state_mask,
             doc_bloom: presence.bloom,
@@ -398,6 +407,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
     }
 
     fn restyle_from(&mut self, root: NodeId, styles: &mut DocumentStyles) -> usize {
+        self.is_restyle = true;
         let dom = self.dom;
         styles
             .node_styles
@@ -472,6 +482,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         self.set_path_node(node, depth);
         let node_state = self.dom.element_state(node);
         let fingerprint = self.dom.element_fingerprint(node);
+        let inline_hash = inline_style_hash(self.dom, node);
         self.hints.clear();
         collect_presentational_hints_into(self.dom, node, &mut self.hints);
         let is_document_root = parent_style == StyleId::INITIAL
@@ -486,9 +497,10 @@ impl<'a, D: DomView> Resolver<'a, D> {
             parent_style,
             state: node_state,
             fingerprint,
+            inline_hash,
             pos_bits,
         };
-        let slot = share_slot(key);
+        let slot = share_slot(key) & self.share_mask;
         let hit = if shareable {
             self.lookup_share(slot, key, node)
         } else {
@@ -496,7 +508,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         };
         let (style, child_equiv) = match hit {
             Some(entry) => {
-                apply_shared_pseudos(styles, node, &entry);
+                apply_shared_pseudos(styles, node, &entry, self.is_restyle);
                 (entry.style, entry.equiv_id)
             }
             None => {
@@ -513,6 +525,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                         parent_style,
                         state: node_state,
                         fingerprint,
+                        inline_hash,
                         pos_bits,
                         node,
                         style,
@@ -548,8 +561,10 @@ impl<'a, D: DomView> Resolver<'a, D> {
             || node_pushed_scope
             || !self.hints.is_empty()
             || self.index.has_unscoped_nth_or_sib
-            || self.dom.inline_style(node).is_some()
-            || self.dom.id_str(node).is_some()
+            || self
+                .dom
+                .id_str(node)
+                .is_some_and(|id| self.index.is_referenced_id(id, self.quirks))
         {
             return false;
         }
@@ -604,6 +619,13 @@ impl<'a, D: DomView> Resolver<'a, D> {
 
     fn lookup_share(&mut self, slot: usize, key: ShareKey, node: NodeId) -> Option<ShareEntry> {
         let entry = self.share_cache.get(slot).copied().flatten()?;
+        if entry.inline_hash != key.inline_hash {
+            return None;
+        }
+        if key.inline_hash != 0 && self.dom.inline_style(entry.node) != self.dom.inline_style(node)
+        {
+            return None;
+        }
         let same = entry.parent_equiv == key.parent_equiv
             && entry.parent_style == key.parent_style
             && entry.state == key.state
@@ -658,16 +680,14 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 .as_ref()
                 .is_some_and(|_| self.scope_bloom_may_match(scope.limit_bloom_mask));
             let limited = limit_may_match
-                && scope.limit.as_ref().is_some_and(|limit| {
-                    let ctx = scope_context(limit, filter);
-                    matches_selector_list(dom, node, limit, &ctx).is_some()
+                && scope.limit_matcher.as_ref().is_some_and(|limit| {
+                    index.matches_scope_matcher(dom, node, limit, filter, self.quirks)
                 });
             let entry = if limited {
                 Some(u32::MAX)
             } else if self.scope_bloom_may_match(scope.root_bloom_mask) {
-                let ctx = scope_context(&scope.root, filter);
-                matches_selector_list(dom, node, &scope.root, &ctx)
-                    .is_some()
+                index
+                    .matches_scope_matcher(dom, node, &scope.root_matcher, filter, self.quirks)
                     .then_some(depth)
             } else {
                 None
@@ -752,6 +772,15 @@ impl<'a, D: DomView> Resolver<'a, D> {
             matched.push((idx, hops));
             self.ensure_rule_decls(idx as usize);
         }
+        let (env, limits) = (self.env, self.limits);
+        let inline = dom.inline_style(node).map(|style_text| {
+            inline_decls(
+                style_text,
+                limits,
+                &mut self.inline_cache,
+                &mut self.expanded,
+            )
+        });
         let mut winners: Winners<'_> = SmallVec::new();
         let lazy_decls: &[IndexedDecl] = &self.lazy_decls;
         let lazy_ranges: &[(u32, u32)] = &self.lazy_ranges;
@@ -774,15 +803,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 compiled: CompiledValue::Raw,
             });
         }
-        if let Some(style_text) = dom.inline_style(node) {
-            self.expanded.clear();
-            let raw = parse_declaration_list(style_text, self.limits);
-            for decl in &raw {
-                let name = decl.name_span.slice(style_text);
-                let value = decl.value_span.slice(style_text);
-                expand_raw_decl(name, value, decl.important, self.limits, &mut self.expanded);
-            }
-            for (order, decl) in self.expanded.iter().enumerate() {
+        if let Some(decls) = inline {
+            for (order, decl) in decls.iter().enumerate() {
                 let key = simple_key(Origin::Inline, decl.important, order as u32);
                 push_winner(&mut winners, key, decl);
             }
@@ -790,8 +812,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let resolved = apply_declarations_with_registry(
             parent_style,
             &mut winners,
-            self.env,
-            self.limits,
+            env,
+            limits,
             &index.properties,
             pool,
         );
@@ -892,8 +914,15 @@ impl<'a, D: DomView> Resolver<'a, D> {
             let require_content = slot != 2 || !list_item;
             let present = self.gather_pseudo_candidates(slot, node, node_state, require_content);
             if present {
-                self.resolve_pseudo_style(node, pseudo, filter, parent_style, styles, node_state);
-            } else {
+                self.resolve_pseudo_style(
+                    node,
+                    pseudo,
+                    filter,
+                    parent_style,
+                    styles,
+                    require_content,
+                );
+            } else if self.is_restyle {
                 styles
                     .pseudo_styles
                     .remove(&(node.as_usize() as u32, pseudo));
@@ -938,8 +967,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
         filter: AncestorFilter,
         parent_style: StyleId,
         styles: &mut DocumentStyles,
-        node_state: ElementState,
+        require_content: bool,
     ) {
+        let node_state = self.dom.element_state(node);
         let mut matched: SmallVec<[(u32, u16); 16]> = SmallVec::new();
         let index = self.index;
         let candidate_count = self.pseudo_candidates.len();
@@ -962,6 +992,20 @@ impl<'a, D: DomView> Resolver<'a, D> {
             matched.push((idx, hops));
             self.ensure_rule_decls(idx as usize);
         }
+        let has_content = matched.iter().any(|&(idx, _)| {
+            index
+                .rules
+                .get(idx as usize)
+                .is_some_and(|rule| rule.has_content_decl)
+        });
+        if matched.is_empty() || (require_content && !has_content) {
+            if self.is_restyle {
+                styles
+                    .pseudo_styles
+                    .remove(&(node.as_usize() as u32, pseudo));
+            }
+            return;
+        }
         let mut winners: Winners<'_> = SmallVec::new();
         let lazy_decls: &[IndexedDecl] = &self.lazy_decls;
         let lazy_ranges: &[(u32, u32)] = &self.lazy_ranges;
@@ -974,9 +1018,11 @@ impl<'a, D: DomView> Resolver<'a, D> {
             }
         }
         if winners.is_empty() {
-            styles
-                .pseudo_styles
-                .remove(&(node.as_usize() as u32, pseudo));
+            if self.is_restyle {
+                styles
+                    .pseudo_styles
+                    .remove(&(node.as_usize() as u32, pseudo));
+            }
             return;
         }
         let (env, limits, properties) = (self.env, self.limits, &self.index.properties);
@@ -1002,11 +1048,59 @@ fn share_slot(key: ShareKey) -> usize {
     hash ^= u64::from(key.parent_style.0).rotate_left(32);
     hash = hash.rotate_left(27) ^ u64::from(key.state.0);
     hash = hash.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ key.fingerprint;
+    hash ^= key.inline_hash.rotate_left(17);
+    hash = hash.wrapping_mul(0x94D0_49BB_1331_11EB);
     hash ^= u64::from(key.pos_bits) << 56;
-    ((hash ^ (hash >> 32)) as usize) & 255
+    (hash ^ (hash >> 32)) as usize
 }
 
-fn apply_shared_pseudos(styles: &mut DocumentStyles, node: NodeId, entry: &ShareEntry) {
+fn inline_style_hash<D: DomView>(dom: &D, node: NodeId) -> u64 {
+    let Some(style) = dom.inline_style(node) else {
+        return 0;
+    };
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in style.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    // Keep present-style hashes nonzero so absent styles never collide.
+    hash.max(1)
+}
+
+fn parse_inline_decls(style_text: &str, limits: &StyleLimits) -> Vec<IndexedDecl> {
+    let raw = parse_declaration_list(style_text, limits);
+    let mut decls = Vec::new();
+    for decl in &raw {
+        let name = decl.name_span.slice(style_text);
+        let value = decl.value_span.slice(style_text);
+        expand_raw_decl(name, value, decl.important, limits, &mut decls);
+    }
+    decls
+}
+
+fn inline_decls<'c>(
+    style_text: &str,
+    limits: &StyleLimits,
+    cache: &'c mut FxHashMap<String, Vec<IndexedDecl>>,
+    overflow: &'c mut Vec<IndexedDecl>,
+) -> &'c [IndexedDecl] {
+    if !cache.contains_key(style_text) {
+        let decls = parse_inline_decls(style_text, limits);
+        if cache.len() >= 128 {
+            *overflow = decls;
+            return overflow.as_slice();
+        }
+        cache.insert(style_text.to_owned(), decls);
+    }
+    cache.get(style_text).map_or(&[], Vec::as_slice)
+}
+
+fn apply_shared_pseudos(
+    styles: &mut DocumentStyles,
+    node: NodeId,
+    entry: &ShareEntry,
+    is_restyle: bool,
+) {
     if entry.before.is_none()
         && entry.after.is_none()
         && entry.marker.is_none()
@@ -1026,7 +1120,9 @@ fn apply_shared_pseudos(styles: &mut DocumentStyles, node: NodeId, entry: &Share
                 styles.pseudo_styles.insert(key, id);
             }
             None => {
-                styles.pseudo_styles.remove(&key);
+                if is_restyle {
+                    styles.pseudo_styles.remove(&key);
+                }
             }
         }
     }
@@ -1136,17 +1232,6 @@ fn extend_bucket(out: &mut Candidates, bucket: &[u32], buckets_added: &mut u32) 
     }
     out.extend_from_slice(bucket);
     *buckets_added += 1;
-}
-
-fn scope_context(list: &SelectorList, filter: AncestorFilter) -> MatchContext {
-    let plain = list
-        .selectors
-        .iter()
-        .all(|selector| selector.features.attrs.is_empty());
-    MatchContext {
-        ancestor_filter: plain.then_some(filter),
-        ..MatchContext::default()
-    }
 }
 
 fn has_element_sibling<D: DomView>(dom: &D, node: NodeId, forward: bool) -> bool {

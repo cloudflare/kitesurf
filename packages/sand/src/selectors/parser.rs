@@ -23,11 +23,165 @@ struct Parser<'a> {
 }
 
 pub fn parse_selector_list(input: &str, limits: &StyleLimits) -> R<SelectorList> {
+    if let Some(list) = try_parse_simple_selector(input) {
+        if list
+            .selectors
+            .iter()
+            .all(|s| s.ops.len() <= limits.max_selector_ops)
+        {
+            return Ok(list);
+        }
+    }
     let mut ops = 0;
     let selectors = parse_list(input, limits, 0, &mut ops, false, false)?;
     Ok(SelectorList { selectors })
 }
 
+const SIMPLE_MAX_BYTES: usize = 256;
+const SIMPLE_MAX_COMPOUNDS: usize = 8;
+
+fn is_simple_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(byte, b'-' | b'_' | b'.' | b'#' | b'>')
+        || byte.is_ascii_whitespace()
+}
+
+fn skip_ascii_ws(bytes: &[u8], mut pos: usize) -> usize {
+    while bytes.get(pos).is_some_and(|b| b.is_ascii_whitespace()) {
+        pos += 1;
+    }
+    pos
+}
+
+fn scan_simple_ident<'a>(src: &'a str, pos: &mut usize) -> Option<&'a str> {
+    let bytes = src.as_bytes();
+    let first = *bytes.get(*pos)?;
+    let valid_start = first.is_ascii_alphabetic() || matches!(first, b'_' | b'-');
+    if !valid_start || (first == b'-' && bytes.get(*pos + 1) == Some(&b'-')) {
+        return None;
+    }
+    let start = *pos;
+    while bytes
+        .get(*pos)
+        .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_'))
+    {
+        *pos += 1;
+    }
+    src.get(start..*pos)
+}
+
+fn parse_simple_compound(src: &str, pos: &mut usize) -> Option<(Vec<SelectorOp>, Specificity)> {
+    let bytes = src.as_bytes();
+    let start = *pos;
+    while bytes
+        .get(*pos)
+        .is_some_and(|b| !b.is_ascii_whitespace() && *b != b'>')
+    {
+        *pos += 1;
+    }
+    if *pos == start {
+        return None;
+    }
+    let compound = src.get(start..*pos)?;
+    let mut local = 0usize;
+    let mut ops = Vec::new();
+    let mut specificity = Specificity::ZERO;
+    if !matches!(compound.as_bytes().first().copied(), Some(b'.' | b'#')) {
+        let name = scan_simple_ident(compound, &mut local)?.to_owned();
+        specificity = specificity.add(Specificity::new(0, 0, 1));
+        ops.push(SelectorOp::Tag {
+            name,
+            ns: NamespaceMatch::Any,
+        });
+    }
+    while local < compound.len() {
+        let byte = *compound.as_bytes().get(local)?;
+        if !matches!(byte, b'.' | b'#') {
+            return None;
+        }
+        local += 1;
+        let name = scan_simple_ident(compound, &mut local)?.to_owned();
+        let (op, spec) = if byte == b'#' {
+            (SelectorOp::Id(name), Specificity::new(1, 0, 0))
+        } else {
+            (SelectorOp::Class(name), Specificity::new(0, 1, 0))
+        };
+        specificity = specificity.add(spec);
+        ops.push(op);
+    }
+    Some((ops, specificity))
+}
+
+fn try_parse_simple_selector(input: &str) -> Option<SelectorList> {
+    if input.is_empty() || input.len() > SIMPLE_MAX_BYTES {
+        return None;
+    }
+    let bytes = input.as_bytes();
+    if !bytes.iter().all(|&byte| is_simple_byte(byte)) {
+        return None;
+    }
+    let (mut compounds, mut combs) = (Vec::new(), Vec::new());
+    let mut pos = skip_ascii_ws(bytes, 0);
+    while pos < bytes.len() {
+        if compounds.len() == SIMPLE_MAX_COMPOUNDS {
+            return None;
+        }
+        compounds.push(parse_simple_compound(input, &mut pos)?);
+        let ws_start = pos;
+        pos = skip_ascii_ws(bytes, pos);
+        if pos == bytes.len() {
+            break;
+        }
+        if bytes[pos] == b'>' {
+            combs.push(Combinator::Child);
+            pos = skip_ascii_ws(bytes, pos + 1);
+            if pos == bytes.len() {
+                return None;
+            }
+        } else if pos > ws_start {
+            combs.push(Combinator::Descendant);
+        } else {
+            return None;
+        }
+    }
+    if compounds.is_empty() {
+        return None;
+    }
+    let mut ops = Vec::with_capacity(4);
+    let mut specificity = Specificity::ZERO;
+    for (index, (compound_ops, compound_spec)) in compounds.into_iter().enumerate().rev() {
+        ops.extend(compound_ops);
+        specificity = specificity.add(compound_spec);
+        if index > 0 {
+            ops.push(SelectorOp::Combinator(combs[index - 1]));
+        }
+    }
+    let end = ops
+        .iter()
+        .take_while(|op| !matches!(op, SelectorOp::Combinator(_)))
+        .count();
+    let mut features = InvalidationFeatures::default();
+    collect_features(&ops, &mut features);
+    let (required_states, doc_bloom_mask) = selector_requirements(&ops);
+    let rightmost = rightmost_key(&ops[..end]);
+    let ancestor_hash_mask = ancestor_hash_mask(&ops);
+    let selector = CompiledSelector {
+        ops,
+        specificity,
+        rightmost,
+        pseudo_element: None,
+        ancestor_hash_mask,
+        required_states,
+        doc_bloom_mask,
+        features,
+    };
+    Some(SelectorList {
+        selectors: vec![selector],
+    })
+}
+
+#[cold]
+#[inline(never)]
 fn parse_list(
     src: &str,
     limits: &StyleLimits,
@@ -858,5 +1012,36 @@ fn is_structural(pseudo: &PseudoClass) -> bool {
 fn collect_list_features(list: &[CompiledSelector], features: &mut InvalidationFeatures) {
     for selector in list {
         collect_features(&selector.ops, features);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simple_selector_fast_path_matches_general_parser() {
+        for input in [
+            ".foo",
+            "#bar",
+            "div",
+            "div.a.b",
+            "ul > li.active",
+            "header nav a.link",
+        ] {
+            let mut ops = 0;
+            let general = parse_list(input, &StyleLimits::default(), 0, &mut ops, false, false)
+                .unwrap()
+                .remove(0);
+            let fast = try_parse_simple_selector(input).unwrap().selectors;
+            assert_eq!(fast, vec![general], "{input}");
+        }
+    }
+
+    #[test]
+    fn simple_selector_fast_path_rejects_complex_input() {
+        for input in [":hover", "[attr]", ".a, .b", ".a\\:b", "div + p", "/*c*/.a"] {
+            assert!(try_parse_simple_selector(input).is_none(), "{input}");
+        }
     }
 }

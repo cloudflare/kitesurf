@@ -55,69 +55,56 @@ const ALIGN_TAGS: &[&str] = &[
 /// Whether `name_lower` is an HTML or SVG presentational hint attribute.
 pub fn is_presentational_hint_attr(name_lower: &str) -> bool {
     let bytes = name_lower.as_bytes();
-    if bytes.len() > 32 {
-        return false;
-    }
-    let mut buf = [0u8; 32];
-    for (dst, &src) in buf.iter_mut().zip(bytes) {
-        *dst = src.to_ascii_lowercase();
-    }
-    let Ok(name) = core::str::from_utf8(&buf[..bytes.len()]) else {
+    let Some(&first) = bytes.first() else {
         return false;
     };
-    matches!(
-        name,
-        "width"
-            | "height"
-            | "hspace"
-            | "vspace"
-            | "marginwidth"
-            | "marginheight"
-            | "leftmargin"
-            | "rightmargin"
-            | "topmargin"
-            | "bottommargin"
-            | "cellpadding"
-            | "cellspacing"
-            | "bgcolor"
-            | "text"
-            | "link"
-            | "vlink"
-            | "alink"
-            | "border"
-            | "bordercolor"
-            | "valign"
-            | "align"
-            | "dir"
-            | "nowrap"
-            | "size"
-            | "color"
-            | "face"
-            | "noshade"
-            | "type"
-            | "start"
-            | "clear"
-            | "frameborder"
-            | "frame"
-            | "rules"
-            | "wrap"
-            | "cols"
-            | "rows"
-            | "fill"
-            | "stroke"
-            | "stroke-width"
-            | "opacity"
-            | "fill-opacity"
-            | "stroke-opacity"
-            | "display"
-            | "visibility"
-            | "font-size"
-            | "font-family"
-            | "font-weight"
-            | "font-style"
-            | "text-anchor"
-            | "overflow"
-    )
+    let candidates: &[&str] = match (bytes.len(), first.to_ascii_lowercase()) {
+        (3, b'd') => &["dir"],
+        (4, b'c') => &["cols"],
+        (4, b'f') => &["face", "fill"],
+        (4, b'l') => &["link"],
+        (4, b'r') => &["rows"],
+        (4, b's') => &["size"],
+        (4, b't') => &["text", "type"],
+        (4, b'w') => &["wrap"],
+        (5, b'a') => &["align", "alink"],
+        (5, b'c') => &["clear", "color"],
+        (5, b'f') => &["frame"],
+        (5, b'r') => &["rules"],
+        (5, b's') => &["start"],
+        (5, b'v') => &["vlink"],
+        (5, b'w') => &["width"],
+        (6, b'b') => &["border"],
+        (6, b'h') => &["height", "hspace"],
+        (6, b'n') => &["nowrap"],
+        (6, b's') => &["stroke"],
+        (6, b'v') => &["valign", "vspace"],
+        (7, b'b') => &["bgcolor"],
+        (7, b'd') => &["display"],
+        (7, b'n') => &["noshade"],
+        (7, b'o') => &["opacity"],
+        (8, b'o') => &["overflow"],
+        (9, b'f') => &["font-size"],
+        (9, b't') => &["topmargin"],
+        (10, b'f') => &["font-style"],
+        (10, b'l') => &["leftmargin"],
+        (10, b'v') => &["visibility"],
+        (11, b'b') => &["bordercolor"],
+        (11, b'c') => &["cellpadding", "cellspacing"],
+        (11, b'f') => &["font-family", "font-weight", "frameborder"],
+        (11, b'm') => &["marginwidth"],
+        (11, b'r') => &["rightmargin"],
+        (11, b't') => &["text-anchor"],
+        (12, b'b') => &["bottommargin"],
+        (12, b'f') => &["fill-opacity"],
+        (12, b'm') => &["marginheight"],
+        (12, b's') => &["stroke-width"],
+        (14, b's') => &["stroke-opacity"],
+        _ => return false,
+    };
+    candidates
+        .iter()
+        .any(|&candidate| name_lower.eq_ignore_ascii_case(candidate))
 }
 
 /// Append the presentational hints declared by `node`'s attributes to `out`.
@@ -652,6 +639,88 @@ mod tests {
             dom.set_attr(node, name, value);
         }
         node
+    }
+
+    #[test]
+    fn presentational_hint_attr_names() {
+        let hints = [
+            "width",
+            "height",
+            "hspace",
+            "vspace",
+            "marginwidth",
+            "marginheight",
+            "leftmargin",
+            "rightmargin",
+            "topmargin",
+            "bottommargin",
+            "cellpadding",
+            "cellspacing",
+            "bgcolor",
+            "text",
+            "link",
+            "vlink",
+            "alink",
+            "border",
+            "bordercolor",
+            "valign",
+            "align",
+            "dir",
+            "nowrap",
+            "size",
+            "color",
+            "face",
+            "noshade",
+            "type",
+            "start",
+            "clear",
+            "frameborder",
+            "frame",
+            "rules",
+            "wrap",
+            "cols",
+            "rows",
+            "fill",
+            "stroke",
+            "stroke-width",
+            "opacity",
+            "fill-opacity",
+            "stroke-opacity",
+            "display",
+            "visibility",
+            "font-size",
+            "font-family",
+            "font-weight",
+            "font-style",
+            "text-anchor",
+            "overflow",
+        ];
+        for attr in hints {
+            assert!(is_presentational_hint_attr(attr), "{attr}");
+            let upper = attr.to_ascii_uppercase();
+            assert!(is_presentational_hint_attr(&upper), "{upper}");
+        }
+        let plain = [
+            "",
+            "class",
+            "id",
+            "href",
+            "src",
+            "style",
+            "data-x",
+            "aria-label",
+            "role",
+            "name",
+            "value",
+            "title",
+            "alt",
+            "rel",
+            "target",
+            "tabindex",
+        ];
+        for attr in plain {
+            assert!(!is_presentational_hint_attr(attr), "{attr}");
+        }
     }
 
     #[test]

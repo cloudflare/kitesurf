@@ -175,29 +175,87 @@ pub fn push_doc_bloom_str(filter: &mut AncestorFilter, s: &str) {
     set_mask_bit(&mut filter.0, doc_bloom_hash(s));
 }
 
-#[derive(Clone, Copy, Debug)]
+const DOC_BLOOM_MASK: usize = 16_383;
+const DOC_BLOOM_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const DOC_BLOOM_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+#[derive(Clone, Debug)]
+pub struct DocBloom(Box<[u64; 256]>);
+
+impl Default for DocBloom {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DocBloom {
+    pub fn new() -> Self {
+        Self(Box::new([0u64; 256]))
+    }
+
+    fn bits(hash: u64) -> [usize; 2] {
+        [
+            hash as usize & DOC_BLOOM_MASK,
+            (hash >> 14) as usize & DOC_BLOOM_MASK,
+        ]
+    }
+
+    pub fn insert_str(&mut self, s: &str) {
+        for bit in Self::bits(doc_bloom_hash64(s)) {
+            self.0[bit >> 6] |= 1u64 << (bit & 63);
+        }
+    }
+
+    pub fn contains_str(&self, s: &str) -> bool {
+        Self::bits(doc_bloom_hash64(s))
+            .into_iter()
+            .all(|bit| (self.0[bit >> 6] & (1u64 << (bit & 63))) != 0)
+    }
+}
+
+fn doc_bloom_hash64(s: &str) -> u64 {
+    let mut hash = DOC_BLOOM_OFFSET_BASIS;
+    for &byte in s.as_bytes() {
+        hash ^= u64::from(byte.to_ascii_lowercase());
+        hash = hash.wrapping_mul(DOC_BLOOM_PRIME);
+    }
+    hash
+}
+
+#[derive(Clone, Debug)]
 pub struct DocPresence {
     pub state_mask: ElementState,
     pub bloom: Option<AncestorFilter>,
+    pub doc_bloom: Option<DocBloom>,
+}
+
+fn insert_presence(bloom: &mut AncestorFilter, doc_bloom: &mut DocBloom, s: &str) {
+    push_doc_bloom_str(bloom, s);
+    doc_bloom.insert_str(s);
 }
 
 pub fn scan_doc_presence<D: crate::dom::DomView>(dom: &D) -> DocPresence {
     let mut state_mask = ElementState::EMPTY;
     let mut bloom = AncestorFilter::new();
+    let mut doc_bloom = DocBloom::new();
     let mut bloom_ok = true;
     let mut stack = vec![dom.root()];
     while let Some(node) = stack.pop() {
         if dom.is_element(node) {
             state_mask = state_mask.union(dom.element_state(node));
             if let Some(tag) = dom.tag_name(node) {
-                push_doc_bloom_str(&mut bloom, tag);
+                insert_presence(&mut bloom, &mut doc_bloom, tag);
             }
             if let Some(id) = dom.id_str(node) {
-                push_doc_bloom_str(&mut bloom, id);
+                insert_presence(&mut bloom, &mut doc_bloom, id);
             }
-            dom.for_each_class(node, &mut |class| push_doc_bloom_str(&mut bloom, class));
+            dom.for_each_class(node, &mut |class| {
+                insert_presence(&mut bloom, &mut doc_bloom, class);
+            });
             bloom_ok = bloom_ok
-                && dom.for_each_attr_name(node, |attr| push_doc_bloom_str(&mut bloom, attr));
+                && dom.for_each_attr_name(node, |attr| {
+                    insert_presence(&mut bloom, &mut doc_bloom, attr);
+                });
         }
         if let Some(child) = dom.first_child(node) {
             stack.push(child);
@@ -206,9 +264,15 @@ pub fn scan_doc_presence<D: crate::dom::DomView>(dom: &D) -> DocPresence {
             stack.push(sibling);
         }
     }
+    let (bloom, doc_bloom) = if bloom_ok {
+        (Some(bloom), Some(doc_bloom))
+    } else {
+        (None, None)
+    };
     DocPresence {
         state_mask,
-        bloom: bloom_ok.then_some(bloom),
+        bloom,
+        doc_bloom,
     }
 }
 

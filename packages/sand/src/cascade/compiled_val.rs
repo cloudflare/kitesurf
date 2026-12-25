@@ -32,6 +32,7 @@ pub enum CompiledValue {
     Auto,
     None,
     Normal,
+    EmptyContent,
     MinContent,
     MaxContent,
     FitContent,
@@ -164,6 +165,37 @@ pub fn compile_value(prop: PropertyId, raw: &str) -> CompiledValue {
         | ValueGrammar::FontWeight
         | ValueGrammar::ZIndex => compile_number(prop, &lower),
         ValueGrammar::Keyword => compile_keyword(prop, &lower),
+        ValueGrammar::Shadow => compile_none(&lower),
+        ValueGrammar::Raw => compile_raw(prop, trimmed, &lower),
+        _ => CompiledValue::Raw,
+    }
+}
+
+fn compile_none(lower: &str) -> CompiledValue {
+    if lower == "none" {
+        CompiledValue::None
+    } else {
+        CompiledValue::Raw
+    }
+}
+
+fn compile_raw(prop: PropertyId, trimmed: &str, lower: &str) -> CompiledValue {
+    use PropertyId::*;
+    match prop {
+        Transform | Filter | BackgroundImage | ClipPath => compile_none(lower),
+        Content => compile_content(trimmed, lower),
+        _ => CompiledValue::Raw,
+    }
+}
+
+fn compile_content(trimmed: &str, lower: &str) -> CompiledValue {
+    if trimmed != lower {
+        return CompiledValue::Raw;
+    }
+    match lower {
+        "none" => CompiledValue::None,
+        "normal" => CompiledValue::Normal,
+        "\"\"" => CompiledValue::EmptyContent,
         _ => CompiledValue::Raw,
     }
 }
@@ -202,11 +234,12 @@ fn compile_number(prop: PropertyId, lower: &str) -> CompiledValue {
 
 fn compile_font_weight(lower: &str) -> CompiledValue {
     match lower {
-        "normal" => CompiledValue::Num(400.0),
-        "bold" => CompiledValue::Num(700.0),
+        "normal" => CompiledValue::Int(400),
+        "bold" => CompiledValue::Int(700),
+        "bolder" | "lighter" => CompiledValue::Raw,
         _ => parse_finite_f32(lower)
-            .map(|value| CompiledValue::Num(value.clamp(1.0, 1000.0)))
-            .unwrap_or(CompiledValue::Raw),
+            .filter(|value| (1.0..=1000.0).contains(value))
+            .map_or(CompiledValue::Raw, CompiledValue::Num),
     }
 }
 
@@ -284,6 +317,9 @@ fn compile_keyword(prop: PropertyId, lower: &str) -> CompiledValue {
         return grid::parse_grid_auto_flow(lower)
             .map_or(CompiledValue::Raw, CompiledValue::GridAutoFlow);
     }
+    if prop == PropertyId::TextDecorationLine {
+        return compile_none(lower);
+    }
     compile_keyword_table(prop, lower)
 }
 
@@ -324,7 +360,26 @@ mod tests {
         assert_eq!(compile_value(P::Display, "inherit"), inherit);
         assert_eq!(
             compile_value(P::FontWeight, "bold"),
-            CompiledValue::Num(700.0)
+            CompiledValue::Int(700)
+        );
+        assert_eq!(
+            compile_value(P::FontWeight, "normal"),
+            CompiledValue::Int(400)
+        );
+        assert_eq!(
+            compile_value(P::FontWeight, "550"),
+            CompiledValue::Num(550.0)
+        );
+        assert_eq!(compile_value(P::FontWeight, "bolder"), CompiledValue::Raw);
+        assert_eq!(compile_value(P::BoxShadow, "none"), CompiledValue::None);
+        assert_eq!(
+            compile_value(P::TextDecorationLine, "none"),
+            CompiledValue::None
+        );
+        assert_eq!(compile_value(P::Content, "normal"), CompiledValue::Normal);
+        assert_eq!(
+            compile_value(P::Content, "\"\""),
+            CompiledValue::EmptyContent
         );
         assert_eq!(compile_value(P::ZIndex, "-3"), CompiledValue::Int(-3));
         assert_eq!(

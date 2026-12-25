@@ -18,6 +18,21 @@ pub enum FastRule {
     At { name: Span, prelude: Span, block: Option<Span>, nested: Vec<FastRule> },
 }
 
+// Byte classification: 0 ordinary, 1 {, 2 }, 3 ;, 4 (, 5 [, 6 quote, 7 /, 8 \.
+const SPECIAL: [u8; 256] = {
+    let mut table = [0u8; 256];
+    table[b'{' as usize] = 1;
+    table[b'}' as usize] = 2;
+    table[b';' as usize] = 3;
+    table[b'(' as usize] = 4;
+    table[b'[' as usize] = 5;
+    table[b'"' as usize] = 6;
+    table[b'\'' as usize] = 6;
+    table[b'/' as usize] = 7;
+    table[b'\\' as usize] = 8;
+    table
+};
+
 #[rustfmt::skip]
 const DECL_AT: [&str; 8] = [
     "property", "keyframes", "-webkit-keyframes", "font-face",
@@ -92,15 +107,16 @@ fn skip_nested(bytes: &[u8], i: usize, hi: usize) -> Option<usize> {
 
 fn scan_statement(bytes: &[u8], mut i: usize, hi: usize) -> (usize, u8) {
     while i < hi {
-        if let Some(next) = skip_nested(bytes, i, hi) {
-            i = next;
-            continue;
+        let slice = bytes.get(i..hi).unwrap_or(&[]);
+        let Some(off) = slice.iter().position(|&b| SPECIAL[b as usize] != 0) else {
+            break;
+        };
+        let pos = i + off;
+        let b = slice.get(off).copied().unwrap_or(0);
+        if matches!(SPECIAL[b as usize], 1 | 3) {
+            return (pos, b);
         }
-        let b = bytes[i];
-        if b == b'{' || b == b';' {
-            return (i, b);
-        }
-        i += 1;
+        i = skip_nested(bytes, pos, hi).unwrap_or(pos + 1);
     }
     (hi, 0)
 }
@@ -110,20 +126,27 @@ fn scan_block_has_nested_brace(bytes: &[u8], open: usize, hi: usize) -> (usize, 
     let mut depth = 1u32;
     let mut has_inner = false;
     while i < hi {
-        if let Some(next) = skip_nested(bytes, i, hi) {
-            i = next;
-            continue;
-        }
-        if bytes[i] == b'{' {
-            depth += 1;
-            has_inner = true;
-        } else if bytes[i] == b'}' {
-            depth -= 1;
-            if depth == 0 {
-                return (i, has_inner);
+        let slice = bytes.get(i..hi).unwrap_or(&[]);
+        let Some(off) = slice.iter().position(|&b| SPECIAL[b as usize] != 0) else {
+            break;
+        };
+        let pos = i + off;
+        let b = slice.get(off).copied().unwrap_or(0);
+        match SPECIAL[b as usize] {
+            1 => {
+                depth += 1;
+                has_inner = true;
+                i = pos + 1;
             }
+            2 => {
+                depth -= 1;
+                if depth == 0 {
+                    return (pos, has_inner);
+                }
+                i = pos + 1;
+            }
+            _ => i = skip_nested(bytes, pos, hi).unwrap_or(pos + 1),
         }
-        i += 1;
     }
     (hi, has_inner)
 }

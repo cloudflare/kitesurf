@@ -121,6 +121,13 @@ impl ApplyState {
         }
     }
 
+    fn effects_ref<'a>(&'a self, pool: &'a StylePool) -> &'a EffectsStyle {
+        match &self.effects {
+            Some(effects) => effects,
+            None => pool.effects(self.paint_ref(pool).effects),
+        }
+    }
+
     fn paint_mut(&mut self, pool: &StylePool) -> &mut PaintStyle {
         let id = self.box_style.paint;
         self.paint.get_or_insert_with(|| *pool.paint(id))
@@ -753,7 +760,9 @@ fn apply_compiled(
 ) -> bool {
     use CompiledValue::*;
     match value {
-        Raw | Wide(_) | None => false,
+        Raw | Wide(_) => false,
+        None => apply_compiled_none(s, prop, pool),
+        EmptyContent => prop == PropertyId::Content && apply_compiled_content(s, "\"\"", pool),
         Color(rgba) => apply_compiled_color(s, prop, Some(rgba), pool),
         CurrentColor => apply_compiled_color(s, prop, Option::None, pool),
         Px(v) => apply_compiled_length(s, prop, LengthPct::Px(v), ctx, pool),
@@ -813,6 +822,69 @@ fn apply_compiled(
         FontStyle(x) => set(&mut s.box_style.font_style, x),
         GridAutoFlow(x) => set(&mut s.grid_mut(pool).auto_flow, x),
     }
+}
+
+fn apply_compiled_none(s: &mut ApplyState, prop: PropertyId, pool: &StylePool) -> bool {
+    use PropertyId::*;
+    match prop {
+        Content => apply_compiled_content(s, "none", pool),
+        TextDecorationLine => {
+            if s.paint_ref(pool).text_decoration_line == 0 {
+                return true;
+            }
+            set(&mut s.paint_mut(pool).text_decoration_line, 0)
+        }
+        BoxShadow => clear_effects(
+            s,
+            pool,
+            |fx| fx.box_shadows.is_empty(),
+            |fx| fx.box_shadows.clear(),
+        ),
+        TextShadow => clear_effects(
+            s,
+            pool,
+            |fx| fx.text_shadows.is_empty(),
+            |fx| fx.text_shadows.clear(),
+        ),
+        Transform => clear_effects(
+            s,
+            pool,
+            |fx| fx.transforms.is_empty(),
+            |fx| fx.transforms.clear(),
+        ),
+        Filter => clear_effects(s, pool, |fx| fx.filters.is_empty(), |fx| fx.filters.clear()),
+        BackgroundImage => clear_effects(
+            s,
+            pool,
+            |fx| fx.background_images.is_empty(),
+            |fx| fx.background_images.clear(),
+        ),
+        ClipPath => clear_effects(
+            s,
+            pool,
+            |fx| fx.clip_path.is_none(),
+            |fx| fx.clip_path = None,
+        ),
+        _ => false,
+    }
+}
+
+fn clear_effects(
+    s: &mut ApplyState,
+    pool: &StylePool,
+    is_empty: fn(&EffectsStyle) -> bool,
+    clear: fn(&mut EffectsStyle),
+) -> bool {
+    if is_empty(s.effects_ref(pool)) {
+        return true;
+    }
+    clear(s.effects_mut(pool));
+    true
+}
+
+fn apply_compiled_content(s: &mut ApplyState, text: &str, pool: &StylePool) -> bool {
+    s.cssom_extra_mut(pool).content = Some(text.to_owned());
+    true
 }
 
 fn apply_compiled_color(
@@ -891,7 +963,7 @@ fn apply_compiled_num(s: &mut ApplyState, prop: PropertyId, value: f32, pool: &S
         FlexGrow => set(&mut s.rare_mut(pool).flex_grow, value),
         FlexShrink => set(&mut s.rare_mut(pool).flex_shrink, value),
         TabSize => set(&mut s.rare_mut(pool).tab_size, value),
-        FontWeight => set(&mut s.box_style.font_weight, value),
+        FontWeight => set(&mut s.box_style.font_weight, value.clamp(1.0, 1000.0)),
         LineHeight => set(&mut s.box_style.line_height, LineHeightValue::Number(value)),
         _ => false,
     }
@@ -900,6 +972,10 @@ fn apply_compiled_num(s: &mut ApplyState, prop: PropertyId, value: f32, pool: &S
 fn apply_compiled_int(s: &mut ApplyState, prop: PropertyId, value: i32, pool: &StylePool) -> bool {
     use PropertyId::*;
     match prop {
+        FontWeight => set(
+            &mut s.box_style.font_weight,
+            (value as f32).clamp(1.0, 1000.0),
+        ),
         ZIndex => set(&mut s.rare_mut(pool).z_index, Some(value)),
         Order => set(&mut s.rare_mut(pool).order, value),
         ColumnCount => {
@@ -935,6 +1011,7 @@ fn apply_compiled_keyword(
             LineHeight => set(&mut s.box_style.line_height, LineHeightValue::Normal),
             LetterSpacing => set(&mut s.rare_mut(pool).letter_spacing, 0.0),
             WordSpacing => set(&mut s.rare_mut(pool).word_spacing, 0.0),
+            Content => apply_compiled_content(s, "normal", pool),
             _ => false,
         },
         Auto => match prop {
