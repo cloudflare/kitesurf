@@ -29,7 +29,7 @@ use crate::dom::{DomView, ElementState, FontMetrics, MediaEnv, NodeId};
 use crate::hints::{collect_presentational_hints_into, is_presentational_hint_attr};
 use crate::limits::{SandConfig, StyleLimits};
 use crate::properties::{ExpandedDecl, PropertyId, CONTAINER_TYPE_NORMAL, CONTAINER_TYPE_SIZE};
-use crate::selectors::matches_selector_with_has_cache;
+use crate::selectors::{matches_selector_with_has_cache, MatchCache};
 use crate::selectors::{
     scan_doc_presence, AncestorFilter, CompiledSelector, DocPresence, InvalidationScope,
     MatchContext, PseudoClass, PseudoElement, SelectorOp, Specificity,
@@ -491,7 +491,7 @@ struct Resolver<'a, D: DomView> {
     pseudo_cache: Box<[Option<PseudoMatchEntry>]>,
     pseudo_mask: usize,
     pseudo_arena: Vec<(u32, u16)>,
-    has_cache: FxHashMap<(u32, usize), bool>,
+    match_cache: MatchCache,
     inline_cache: FxHashMap<String, Vec<IndexedDecl>>,
     is_restyle: bool,
     next_equiv: u32,
@@ -557,7 +557,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             pseudo_cache: vec![None; caps.pseudo].into_boxed_slice(),
             pseudo_mask: caps.pseudo.saturating_sub(1),
             pseudo_arena: Vec::new(),
-            has_cache: FxHashMap::default(),
+            match_cache: MatchCache::default(),
             inline_cache: FxHashMap::default(),
             is_restyle: false,
             next_equiv: 2,
@@ -1674,7 +1674,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                     node,
                     &rule.selector,
                     &ctx,
-                    &mut self.has_cache,
+                    &mut self.match_cache,
                 ) {
                     return Some(hops);
                 }
@@ -1688,7 +1688,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             doc_bloom: self.doc_bloom,
             ..MatchContext::default()
         };
-        matches_selector_with_has_cache(self.dom, node, &rule.selector, &ctx, &mut self.has_cache)
+        matches_selector_with_has_cache(self.dom, node, &rule.selector, &ctx, &mut self.match_cache)
             .then_some(0)
     }
 

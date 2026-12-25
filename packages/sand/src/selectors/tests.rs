@@ -495,3 +495,49 @@ fn rule_feature_set_invalidation_scopes() {
     assert!(features.has_structural);
     assert!(features.invalidation_for_class("missing").is_none());
 }
+
+/// Cached matching must give the same answer as a plain search for every element, in any order.
+#[test]
+fn cached_ancestor_search_matches_plain_search() {
+    let mut dom = TestDom::new();
+    let mut nodes = vec![dom.root()];
+    let mut seed = 7u32;
+    for _ in 0..400 {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let back = (seed >> 8) as usize % nodes.len().min(4);
+        let parent = nodes[nodes.len() - 1 - back];
+        let node = dom.create_element("div");
+        let class = ["a", "b", "c", "a b", "d", "", "", ""][(seed >> 20) as usize % 8];
+        dom.set_attr(node, "class", class);
+        dom.append_child(parent, node);
+        nodes.push(node);
+    }
+    let css = ".a *, .a .b, .a .b .c, .a > .b .c, :is(.a .b, .d *) .c, :not(.a *), \
+               .b:not(.a .d *), .a ~ .b *, .d :has(.c) .b, :scope .b, :scope .a .c";
+    let list = parse_selector_list(css, &StyleLimits::default()).expect("selectors");
+    let scopes = [None, Some(nodes[1]), Some(nodes[40]), None];
+    let mut cache = MatchCache::default();
+    let mut hits = 0;
+    for scope_root in scopes {
+        let ctx = MatchContext {
+            scope_root,
+            ..MatchContext::default()
+        };
+        for &node in nodes.iter().chain(nodes.iter().rev()) {
+            for (at, selector) in list.selectors.iter().enumerate() {
+                let plain = matches_selector(&dom, node, selector, &ctx);
+                let cached =
+                    matches_selector_with_has_cache(&dom, node, selector, &ctx, &mut cache);
+                assert_eq!(
+                    plain, cached,
+                    "selector {at} node {node:?} scope {scope_root:?}"
+                );
+                hits += usize::from(plain);
+            }
+        }
+    }
+    assert!(
+        hits > 1000,
+        "the tree should produce many matches, got {hits}"
+    );
+}

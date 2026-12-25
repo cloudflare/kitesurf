@@ -9,9 +9,54 @@ use smallvec::SmallVec;
 type Ctx = MatchContext;
 type Sel = CompiledSelector;
 type NodeStack = SmallVec<[NodeId; 16]>;
-type HasCache = rustc_hash::FxHashMap<(u32, usize), bool>;
 
 const HAS_CACHE_MAX_ENTRIES: usize = 4096;
+const CHAIN_SLOTS_LOG2: u32 = 9;
+
+/// Whether `node` or one of its ancestors matches the selector tail that starts at `tail`.
+#[derive(Clone, Copy)]
+struct ChainEntry {
+    node: u32,
+    tail: usize,
+    matched: bool,
+}
+
+/// Match results that stay valid while neither the document nor the rules change.
+#[derive(Default)]
+pub struct MatchCache {
+    has: rustc_hash::FxHashMap<(u32, usize), bool>,
+    chains: Vec<ChainEntry>,
+}
+
+impl MatchCache {
+    fn chain_slot(node: NodeId, tail: usize) -> usize {
+        let mixed = node.0.wrapping_mul(0x9e37_79b1) ^ ((tail >> 3) as u32);
+        (mixed.wrapping_mul(0x85eb_ca6b) >> (32 - CHAIN_SLOTS_LOG2)) as usize
+    }
+
+    fn chain(&self, node: NodeId, tail: usize) -> Option<bool> {
+        let entry = self.chains.get(Self::chain_slot(node, tail))?;
+        (entry.node == node.0 && entry.tail == tail).then_some(entry.matched)
+    }
+
+    fn store_chain(&mut self, node: NodeId, tail: usize, matched: bool) {
+        if self.chains.is_empty() {
+            let empty = ChainEntry {
+                node: u32::MAX,
+                tail: 0,
+                matched: false,
+            };
+            self.chains = vec![empty; 1 << CHAIN_SLOTS_LOG2];
+        }
+        if let Some(entry) = self.chains.get_mut(Self::chain_slot(node, tail)) {
+            *entry = ChainEntry {
+                node: node.0,
+                tail,
+                matched,
+            };
+        }
+    }
+}
 
 #[inline]
 fn passes_doc_presence(sel: &Sel, ctx: &Ctx) -> bool {
@@ -42,9 +87,9 @@ pub fn matches_selector_with_has_cache<D: DomView>(
     node: NodeId,
     sel: &Sel,
     ctx: &Ctx,
-    has_cache: &mut rustc_hash::FxHashMap<(u32, usize), bool>,
+    cache: &mut MatchCache,
 ) -> bool {
-    matches_selector_inner(dom, node, sel, ctx, Some(has_cache))
+    matches_selector_inner(dom, node, sel, ctx, Some(cache))
 }
 
 fn matches_selector_inner<D: DomView>(
@@ -52,7 +97,7 @@ fn matches_selector_inner<D: DomView>(
     node: NodeId,
     sel: &Sel,
     ctx: &Ctx,
-    cache: Option<&mut HasCache>,
+    cache: Option<&mut MatchCache>,
 ) -> bool {
     if !passes_doc_presence(sel, ctx) || !dom.is_element(node) {
         return false;
@@ -71,7 +116,7 @@ pub fn matches_selector_list<D: DomView>(
     list: &SelectorList,
     ctx: &Ctx,
 ) -> Option<Specificity> {
-    let mut cache = HasCache::default();
+    let mut cache = MatchCache::default();
     list.selectors
         .iter()
         .filter(|sel| matches_selector_with_has_cache(dom, node, sel, ctx, &mut cache))
@@ -92,7 +137,7 @@ fn match_ops<D: DomView>(
     node: NodeId,
     ops: &[SelectorOp],
     ctx: &Ctx,
-    mut cache: Option<&mut HasCache>,
+    mut cache: Option<&mut MatchCache>,
 ) -> bool {
     match ops {
         [op] if !matches!(op, SelectorOp::Combinator(_)) => {
@@ -122,7 +167,7 @@ fn match_ops<D: DomView>(
         {
             return dom.is_element(node)
                 && match_op(dom, node, first, ctx, cache.as_deref_mut())
-                && match_chain(dom, node, &ops[2..], ctx, cache, tree_parent::<D>);
+                && match_ancestors(dom, node, &ops[2..], ctx, cache);
         }
         _ => {}
     }
@@ -144,9 +189,7 @@ fn match_ops<D: DomView>(
     match *comb {
         Combinator::Child => tree_parent(dom, node)
             .is_some_and(|parent| match_ops(dom, parent, rest, ctx, cache.as_deref_mut())),
-        Combinator::Descendant => {
-            match_chain(dom, node, rest, ctx, cache.as_deref_mut(), tree_parent::<D>)
-        }
+        Combinator::Descendant => match_ancestors(dom, node, rest, ctx, cache),
         Combinator::NextSibling => prev_element_sibling(dom, node)
             .is_some_and(|sib| match_ops(dom, sib, rest, ctx, cache.as_deref_mut())),
         Combinator::SubsequentSibling => {
@@ -166,12 +209,49 @@ fn prev_element_sibling<D: DomView>(dom: &D, node: NodeId) -> Option<NodeId> {
     None
 }
 
+/// Looks for an ancestor that matches `rest`, reusing what an earlier element found on the way up.
+/// `:scope` and `:has()` anchors change the answer, so those searches are not remembered.
+fn match_ancestors<D: DomView>(
+    dom: &D,
+    node: NodeId,
+    rest: &[SelectorOp],
+    ctx: &Ctx,
+    cache: Option<&mut MatchCache>,
+) -> bool {
+    let cache = match cache {
+        Some(cache) if ctx.scope_root.is_none() => cache,
+        other => return match_chain(dom, node, rest, ctx, other, tree_parent::<D>),
+    };
+    let Some(parent) = tree_parent(dom, node) else {
+        return false;
+    };
+    let tail = rest.as_ptr() as usize;
+    if let Some(matched) = cache.chain(parent, tail) {
+        return matched;
+    }
+    let mut matched = false;
+    let mut current = Some(parent);
+    while let Some(candidate) = current {
+        if match_ops(dom, candidate, rest, ctx, Some(&mut *cache)) {
+            matched = true;
+            break;
+        }
+        current = tree_parent(dom, candidate);
+        if let Some(known) = current.and_then(|next| cache.chain(next, tail)) {
+            matched = known;
+            break;
+        }
+    }
+    cache.store_chain(parent, tail, matched);
+    matched
+}
+
 fn match_chain<D: DomView>(
     dom: &D,
     node: NodeId,
     rest: &[SelectorOp],
     ctx: &Ctx,
-    mut cache: Option<&mut HasCache>,
+    mut cache: Option<&mut MatchCache>,
     step: fn(&D, NodeId) -> Option<NodeId>,
 ) -> bool {
     let mut current = step(dom, node);
@@ -190,7 +270,7 @@ fn match_compound<D: DomView>(
     node: NodeId,
     ops: &[SelectorOp],
     ctx: &Ctx,
-    mut cache: Option<&mut HasCache>,
+    mut cache: Option<&mut MatchCache>,
 ) -> bool {
     if !dom.is_element(node) {
         return false;
@@ -208,7 +288,7 @@ fn match_op<D: DomView>(
     node: NodeId,
     op: &SelectorOp,
     ctx: &Ctx,
-    mut cache: Option<&mut HasCache>,
+    mut cache: Option<&mut MatchCache>,
 ) -> bool {
     match op {
         SelectorOp::Universal => true,
@@ -232,22 +312,22 @@ fn match_has<D: DomView>(
     node: NodeId,
     list: &[Sel],
     ctx: &Ctx,
-    cache: Option<&mut HasCache>,
+    cache: Option<&mut MatchCache>,
 ) -> bool {
-    let Some(map) = cache else {
+    let Some(cache) = cache else {
         return list
             .iter()
             .any(|rel| match_relative(dom, node, rel, ctx, None));
     };
     let key = (node.as_usize() as u32, list.as_ptr() as usize);
-    if let Some(&hit) = map.get(&key) {
+    if let Some(&hit) = cache.has.get(&key) {
         return hit;
     }
     let result = list
         .iter()
-        .any(|rel| match_relative(dom, node, rel, ctx, Some(&mut *map)));
-    if map.len() < HAS_CACHE_MAX_ENTRIES {
-        map.insert(key, result);
+        .any(|rel| match_relative(dom, node, rel, ctx, Some(&mut *cache)));
+    if cache.has.len() < HAS_CACHE_MAX_ENTRIES {
+        cache.has.insert(key, result);
     }
     result
 }
@@ -279,7 +359,7 @@ fn matches_any<D: DomView>(
     node: NodeId,
     list: &[Sel],
     ctx: &Ctx,
-    mut cache: Option<&mut HasCache>,
+    mut cache: Option<&mut MatchCache>,
 ) -> bool {
     if !dom.is_element(node) {
         return false;
@@ -328,7 +408,7 @@ fn match_relative<D: DomView>(
     anchor: NodeId,
     rel: &Sel,
     ctx: &Ctx,
-    mut cache: Option<&mut HasCache>,
+    mut cache: Option<&mut MatchCache>,
 ) -> bool {
     if !passes_doc_presence(rel, ctx) {
         return false;
