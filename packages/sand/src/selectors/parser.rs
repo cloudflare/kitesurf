@@ -5,11 +5,12 @@
 use super::*;
 use crate::limits::StyleLimits;
 use SelectorParseError::*;
+use smallvec::SmallVec;
 
 type R<T> = Result<T, SelectorParseError>;
 
 struct ParsedCompound {
-    ops: Vec<SelectorOp>,
+    ops: SmallVec<[SelectorOp; 4]>,
     specificity: Specificity,
     pseudo_element: Option<PseudoElement>,
 }
@@ -98,7 +99,7 @@ fn parse_simple_compound(src: &str, pos: &mut usize) -> Option<ParsedCompound> {
     let compound = src.get(start..*pos)?;
     let mut local = 0usize;
     let mut out = ParsedCompound {
-        ops: Vec::new(),
+        ops: SmallVec::new(),
         specificity: Specificity::ZERO,
         pseudo_element: None,
     };
@@ -137,21 +138,26 @@ fn parse_simple_pseudo(compound: &str, local: &mut usize, out: &mut ParsedCompou
     *local += 1;
     let double = bytes.get(*local) == Some(&b':');
     *local += usize::from(double);
-    let name = scan_simple_ident(compound, local)?.to_ascii_lowercase();
-    let element = match name.as_str() {
-        "before" => Some(PseudoElement::Before),
-        "after" => Some(PseudoElement::After),
-        _ => None,
+    let name = scan_simple_ident(compound, local)?;
+    let element = if name.eq_ignore_ascii_case("before") {
+        Some(PseudoElement::Before)
+    } else if name.eq_ignore_ascii_case("after") {
+        Some(PseudoElement::After)
+    } else {
+        None
     };
     if double || element.is_some() {
         out.pseudo_element = Some(element?);
         out.specificity = out.specificity.add(Specificity::new(0, 0, 1));
         return Some(());
     }
-    if !SIMPLE_PSEUDO_CLASSES.contains(&name.as_str()) {
+    if !SIMPLE_PSEUDO_CLASSES
+        .iter()
+        .any(|entry| entry.eq_ignore_ascii_case(name))
+    {
         return None;
     }
-    out.ops.push(simple_pseudo(&name)?);
+    out.ops.push(simple_pseudo(name)?);
     out.specificity = out.specificity.add(Specificity::new(0, 1, 0));
     Some(())
 }
@@ -160,14 +166,18 @@ fn try_parse_simple_selector(input: &str) -> Option<SelectorList> {
     if input.is_empty() || input.len() > SIMPLE_MAX_BYTES {
         return None;
     }
-    if !input.bytes().all(is_simple_byte) {
-        return None;
-    }
-    let mut selectors = Vec::new();
-    for part in input.split(',') {
-        if selectors.len() == SIMPLE_MAX_SELECTORS {
+    let mut commas = 0usize;
+    for byte in input.bytes() {
+        if !is_simple_byte(byte) {
             return None;
         }
+        commas += usize::from(byte == b',');
+    }
+    if commas >= SIMPLE_MAX_SELECTORS {
+        return None;
+    }
+    let mut selectors = Vec::with_capacity(commas + 1);
+    for part in input.split(',') {
         selectors.push(try_parse_simple_complex(part.trim())?);
     }
     Some(SelectorList { selectors })
@@ -178,7 +188,8 @@ fn try_parse_simple_complex(input: &str) -> Option<CompiledSelector> {
         return None;
     }
     let bytes = input.as_bytes();
-    let (mut compounds, mut combs) = (Vec::new(), Vec::new());
+    let mut compounds: SmallVec<[ParsedCompound; 4]> = SmallVec::new();
+    let mut combs: SmallVec<[Combinator; 8]> = SmallVec::new();
     let mut pos = skip_ascii_ws(bytes, 0);
     while pos < bytes.len() {
         if compounds.len() == SIMPLE_MAX_COMPOUNDS {
@@ -205,7 +216,8 @@ fn try_parse_simple_complex(input: &str) -> Option<CompiledSelector> {
     if compounds.is_empty() {
         return None;
     }
-    let mut ops = Vec::with_capacity(4);
+    let total = combs.len() + compounds.iter().map(|c| c.ops.len()).sum::<usize>();
+    let mut ops = Vec::with_capacity(total);
     let mut specificity = Specificity::ZERO;
     let pseudo_element = compounds.last().and_then(|c| c.pseudo_element);
     for (index, compound) in compounds.into_iter().enumerate().rev() {
@@ -247,8 +259,9 @@ fn parse_list(
     forgiving: bool,
     relative: bool,
 ) -> R<Vec<CompiledSelector>> {
-    let mut out = Vec::with_capacity(2);
-    for part in split_commas(src) {
+    let parts = split_commas(src);
+    let mut out = Vec::with_capacity(parts.len());
+    for part in parts {
         let trimmed = part.trim();
         match (trimmed.is_empty(), forgiving) {
             (true, true) => continue,
@@ -278,9 +291,9 @@ fn parse_list(
     Ok(out)
 }
 
-fn split_commas(src: &str) -> Vec<&str> {
+fn split_commas(src: &str) -> SmallVec<[&str; 8]> {
     let bytes = src.as_bytes();
-    let (mut parts, mut start, mut index, mut depth) = (Vec::new(), 0, 0, 0i32);
+    let (mut parts, mut start, mut index, mut depth) = (SmallVec::new(), 0, 0, 0i32);
     let mut quote = None::<u8>;
     while index < bytes.len() {
         let byte = bytes[index];
@@ -381,7 +394,7 @@ impl<'a> Parser<'a> {
         Err(UnexpectedEnd)
     }
 
-    fn parse_ident(&mut self) -> R<String> {
+    fn parse_ident_cow(&mut self) -> R<std::borrow::Cow<'a, str>> {
         let Some(first) = self.peek_char() else {
             return Err(UnexpectedEnd);
         };
@@ -390,8 +403,21 @@ impl<'a> Parser<'a> {
         }
         let start = self.pos;
         self.scan_ident();
-        let raw = self.src.get(start..self.pos).ok_or(UnexpectedEnd)?;
-        Ok(crate::syntax::unescape_css(raw).into_owned())
+        let src: &'a str = self.src;
+        let raw = src.get(start..self.pos).ok_or(UnexpectedEnd)?;
+        Ok(crate::syntax::unescape_css(raw))
+    }
+
+    fn parse_ident(&mut self) -> R<String> {
+        Ok(self.parse_ident_cow()?.into_owned())
+    }
+
+    fn parse_ident_lower(&mut self) -> R<String> {
+        let ident = self.parse_ident_cow()?;
+        if ident.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            return Ok(ident.to_ascii_lowercase());
+        }
+        Ok(ident.into_owned())
     }
 
     fn scan_ident(&mut self) {
@@ -453,7 +479,7 @@ impl<'a> Parser<'a> {
     fn parse_attr(&mut self) -> R<AttrSelector> {
         self.pos += 1;
         self.skip_ws();
-        let name = self.parse_ident()?.to_ascii_lowercase();
+        let name = self.parse_ident_lower()?;
         self.skip_ws();
         let mut attr = AttrSelector {
             name,
@@ -510,12 +536,12 @@ impl<'a> Parser<'a> {
                 return Ok(());
             }
             _ => {
-                let prefix = self.parse_ident()?;
+                let prefix = self.parse_ident_cow()?;
                 if self.peek() != Some(b'|') {
                     push(
                         out,
                         SelectorOp::Tag {
-                            name: prefix,
+                            name: prefix.into_owned(),
                             ns: NamespaceMatch::Any,
                         },
                         Specificity::new(0, 0, 1),
@@ -549,7 +575,7 @@ impl<'a> Parser<'a> {
 
     fn parse_compound(&mut self) -> R<ParsedCompound> {
         let mut out = ParsedCompound {
-            ops: Vec::new(),
+            ops: SmallVec::new(),
             specificity: Specificity::ZERO,
             pseudo_element: None,
         };
@@ -581,7 +607,7 @@ impl<'a> Parser<'a> {
         self.pos += 1;
         let double = self.peek() == Some(b':');
         self.pos += usize::from(double);
-        let name = self.parse_ident()?.to_ascii_lowercase();
+        let name = self.parse_ident_lower()?;
         if double
             || matches!(
                 name.as_str(),
@@ -751,7 +777,8 @@ impl<'a> Parser<'a> {
             None
         };
         self.skip_ws();
-        let (mut compounds, mut combinators) = (Vec::new(), Vec::new());
+        let mut compounds: SmallVec<[ParsedCompound; 4]> = SmallVec::new();
+        let mut combinators: SmallVec<[Combinator; 8]> = SmallVec::new();
         loop {
             let compound = self.parse_compound()?;
             if compound.ops.is_empty() && compound.pseudo_element.is_none() {
@@ -777,10 +804,14 @@ impl<'a> Parser<'a> {
         if self.pos < self.src.len() {
             return Err(UnexpectedToken);
         }
-        let mut ops = Vec::with_capacity(4);
+        let total = combinators.len()
+            + compounds.iter().map(|c| c.ops.len()).sum::<usize>()
+            + usize::from(leading.is_some()) * 2;
+        let mut ops = Vec::with_capacity(total);
         let mut specificity = Specificity::ZERO;
-        for (index, compound) in compounds.iter().enumerate().rev() {
-            ops.extend(compound.ops.iter().cloned());
+        let pseudo_element = compounds.last().and_then(|c| c.pseudo_element);
+        for (index, compound) in compounds.into_iter().enumerate().rev() {
+            ops.extend(compound.ops);
             specificity = specificity.add(compound.specificity);
             if index > 0 {
                 ops.push(SelectorOp::Combinator(combinators[index - 1]));
@@ -794,7 +825,6 @@ impl<'a> Parser<'a> {
         if self.ops > self.limits.max_selector_ops {
             return Err(TooManyOps);
         }
-        let pseudo_element = compounds.last().and_then(|c| c.pseudo_element);
         let end = ops
             .iter()
             .position(|op| matches!(op, SelectorOp::Combinator(_)))
@@ -859,12 +889,17 @@ const STRUCTURAL: &[(&str, PseudoClass)] = &[
 ];
 
 fn simple_pseudo(name: &str) -> Option<SelectorOp> {
-    if let Some(index) = STATE_NAMES.iter().position(|entry| *entry == name) {
+    if let Some(index) = STATE_NAMES
+        .iter()
+        .position(|entry| entry.eq_ignore_ascii_case(name))
+    {
         return Some(SelectorOp::Pseudo(PseudoClass::State(ElementState(
             1 << index,
         ))));
     }
-    let (_, pseudo) = STRUCTURAL.iter().find(|(entry, _)| *entry == name)?;
+    let (_, pseudo) = STRUCTURAL
+        .iter()
+        .find(|(entry, _)| entry.eq_ignore_ascii_case(name))?;
     Some(SelectorOp::Pseudo((*pseudo).clone()))
 }
 
@@ -876,18 +911,22 @@ fn max_specificity(list: &[CompiledSelector]) -> Specificity {
 }
 
 fn split_nth_of(src: &str) -> (&str, Option<&str>) {
-    match src.to_ascii_lowercase().find(" of ") {
-        Some(index) => (&src[..index], Some(&src[index + 4..])),
-        None => (src, None),
-    }
+    let Some(index) = src
+        .as_bytes()
+        .windows(4)
+        .position(|window| window.eq_ignore_ascii_case(b" of "))
+    else {
+        return (src, None);
+    };
+    (&src[..index], Some(&src[index + 4..]))
 }
 
 fn parse_an_plus_b(input: &str) -> R<AnPlusB> {
     let compact: String = input
         .chars()
         .filter(|c| !c.is_ascii_whitespace())
-        .collect::<String>()
-        .to_ascii_lowercase();
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
     match compact.as_str() {
         "odd" => Ok(AnPlusB { a: 2, b: 1 }),
         "even" => Ok(AnPlusB { a: 2, b: 0 }),
@@ -914,11 +953,14 @@ fn parse_an_plus_b(input: &str) -> R<AnPlusB> {
 }
 
 fn namespace_from_prefix(prefix: &str) -> NamespaceMatch {
-    let ns = match prefix.to_ascii_lowercase().as_str() {
-        "html" => NamespaceId::Html,
-        "svg" => NamespaceId::Svg,
-        "mathml" => NamespaceId::MathMl,
-        _ => NamespaceId::Other,
+    let ns = if prefix.eq_ignore_ascii_case("html") {
+        NamespaceId::Html
+    } else if prefix.eq_ignore_ascii_case("svg") {
+        NamespaceId::Svg
+    } else if prefix.eq_ignore_ascii_case("mathml") {
+        NamespaceId::MathMl
+    } else {
+        NamespaceId::Other
     };
     NamespaceMatch::Id(ns)
 }

@@ -13,18 +13,18 @@ const EPS: f32 = 0.001;
 
 /// Evaluate a comma-separated media query list against the media environment.
 pub fn eval_media_query_list<M: MediaEnv>(prelude: &str, media: &M, limits: &StyleLimits) -> bool {
-    let trimmed = prelude.trim();
+    let trimmed = prelude.trim_ascii();
     if trimmed.is_empty() {
         return true;
     }
     split_top_level(trimmed, |_, _, ch| (ch == ',').then_some(1))
         .into_iter()
-        .any(|query| eval_media_query(query.trim(), media, limits))
+        .any(|query| eval_media_query(query.trim_ascii(), media, limits))
 }
 
 /// Evaluate an @supports condition (declarations, selectors, and/or/not).
 pub fn eval_supports_condition(prelude: &str, limits: &StyleLimits) -> bool {
-    eval_supports(prelude.trim(), limits, 0)
+    eval_supports(prelude.trim_ascii(), limits, 0)
 }
 
 fn is_ident_byte(b: u8) -> bool {
@@ -134,7 +134,7 @@ fn eval_combination(s: &str, mut eval: impl FnMut(&str) -> bool) -> Option<bool>
 }
 
 fn eval_media_query<M: MediaEnv>(query: &str, media: &M, limits: &StyleLimits) -> bool {
-    let mut trimmed = query.trim();
+    let mut trimmed = query.trim_ascii();
     if trimmed.is_empty() {
         return false;
     }
@@ -142,7 +142,7 @@ fn eval_media_query<M: MediaEnv>(query: &str, media: &M, limits: &StyleLimits) -
     let only = !negate && take_word(trimmed, "only").is_some();
     if negate || only {
         let word = if negate { "not" } else { "only" };
-        trimmed = trimmed[word.len()..].trim_start();
+        trimmed = trimmed[word.len()..].trim_ascii_start();
     }
     if !trimmed.starts_with('(') {
         return eval_typed_media_query(trimmed, negate, media, limits);
@@ -158,15 +158,18 @@ fn eval_typed_media_query<M: MediaEnv>(
     limits: &StyleLimits,
 ) -> bool {
     let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-    let (word, tail) = (&rest[..end], rest[end..].trim());
-    let type_ok = match word.to_ascii_lowercase().as_str() {
-        "all" => true,
-        "screen" => media.media_type() == MediaType::Screen,
-        "print" => media.media_type() == MediaType::Print,
-        _ => false,
+    let (word, tail) = (&rest[..end], rest[end..].trim_ascii());
+    let type_ok = if word.eq_ignore_ascii_case("all") {
+        true
+    } else if word.eq_ignore_ascii_case("screen") {
+        media.media_type() == MediaType::Screen
+    } else if word.eq_ignore_ascii_case("print") {
+        media.media_type() == MediaType::Print
+    } else {
+        false
     };
     let result = if let Some(after_and) = take_word(tail, "and") {
-        let Some(cond) = eval_media_condition(after_and.trim(), media, limits, 1) else {
+        let Some(cond) = eval_media_condition(after_and.trim_ascii(), media, limits, 1) else {
             return false;
         };
         type_ok && cond
@@ -215,49 +218,63 @@ fn eval_media_condition<M: MediaEnv>(
     limits: &StyleLimits,
     depth: u16,
 ) -> Option<bool> {
-    let trimmed = s.trim();
+    let trimmed = s.trim_ascii();
     if depth >= limits.max_nesting_depth || trimmed.is_empty() {
         return None;
     }
     if let Some(rest) = take_word(trimmed, "not") {
-        return eval_media_condition(rest.trim(), media, limits, depth + 1).map(|v| !v);
+        return eval_media_condition(rest.trim_ascii(), media, limits, depth + 1).map(|v| !v);
     }
     if let Some(combined) = eval_media_comb(trimmed, media, limits, depth) {
         return combined;
     }
     let inner = strip_outer_parens(trimmed, limits.max_nesting_depth)?;
-    let inner = inner.trim();
+    let inner = inner.trim_ascii();
     if inner.starts_with('(') || take_word(inner, "not").is_some() {
         return eval_media_condition(inner, media, limits, depth + 1);
     }
     if let Some(colon) = inner.find(':') {
-        let name = inner[..colon].trim().to_ascii_lowercase();
-        let value = inner[colon + 1..].trim().to_ascii_lowercase();
-        return Some(eval_named_feature(&name, &value, media));
+        let name = inner[..colon].trim_ascii();
+        let value = inner[colon + 1..].trim_ascii();
+        return Some(eval_named_feature(name, value, media));
     }
     Some(eval_range_feature(inner, media))
 }
 
+fn eq_pair(name: &str, value: &str, expected_name: &str, expected_value: &str) -> bool {
+    name.eq_ignore_ascii_case(expected_name) && value.eq_ignore_ascii_case(expected_value)
+}
+
 fn eval_named_feature<M: MediaEnv>(name: &str, value: &str, media: &M) -> bool {
-    match (name, value) {
-        ("orientation", "portrait") => media.viewport_height() >= media.viewport_width(),
-        ("orientation", "landscape") => media.viewport_width() > media.viewport_height(),
-        ("prefers-color-scheme", "dark") => media.prefers_dark_color_scheme(),
-        ("prefers-color-scheme", "light") => !media.prefers_dark_color_scheme(),
-        ("prefers-reduced-motion", "reduce") => media.prefers_reduced_motion(),
-        ("prefers-reduced-motion", "no-preference") => !media.prefers_reduced_motion(),
-        ("hover", "hover") | ("pointer", "fine") => true,
-        _ => {
-            let (base, op) = feature_bound(name);
-            compare_feature(base, op, value, media)
-        }
+    if eq_pair(name, value, "orientation", "portrait") {
+        return media.viewport_height() >= media.viewport_width();
     }
+    if eq_pair(name, value, "orientation", "landscape") {
+        return media.viewport_width() > media.viewport_height();
+    }
+    if eq_pair(name, value, "prefers-color-scheme", "dark") {
+        return media.prefers_dark_color_scheme();
+    }
+    if eq_pair(name, value, "prefers-color-scheme", "light") {
+        return !media.prefers_dark_color_scheme();
+    }
+    if eq_pair(name, value, "prefers-reduced-motion", "reduce") {
+        return media.prefers_reduced_motion();
+    }
+    if eq_pair(name, value, "prefers-reduced-motion", "no-preference") {
+        return !media.prefers_reduced_motion();
+    }
+    if eq_pair(name, value, "hover", "hover") || eq_pair(name, value, "pointer", "fine") {
+        return true;
+    }
+    let (base, op) = feature_bound(name);
+    compare_feature(base, op, value, media)
 }
 
 fn feature_bound(name: &str) -> (&str, &str) {
-    if let Some(base) = name.strip_prefix("min-") {
+    if let Some(base) = crate::values::calc::strip_prefix_ci(name, "min-") {
         (base, ">=")
-    } else if let Some(base) = name.strip_prefix("max-") {
+    } else if let Some(base) = crate::values::calc::strip_prefix_ci(name, "max-") {
         (base, "<=")
     } else {
         (name, "=")
@@ -265,24 +282,34 @@ fn feature_bound(name: &str) -> (&str, &str) {
 }
 
 fn compare_feature<M: MediaEnv>(base: &str, op: &str, raw: &str, media: &M) -> bool {
-    let actual = match base {
-        "width" => media.viewport_width(),
-        "height" => media.viewport_height(),
-        "aspect-ratio" if media.viewport_height() == 0.0 => 0.0,
-        "aspect-ratio" => media.viewport_width() / media.viewport_height(),
-        "resolution" => media.device_pixel_ratio(),
-        _ => return false,
+    let is_ratio = base.eq_ignore_ascii_case("aspect-ratio");
+    let actual = if base.eq_ignore_ascii_case("width") {
+        media.viewport_width()
+    } else if base.eq_ignore_ascii_case("height") {
+        media.viewport_height()
+    } else if is_ratio {
+        if media.viewport_height() == 0.0 {
+            0.0
+        } else {
+            media.viewport_width() / media.viewport_height()
+        }
+    } else if base.eq_ignore_ascii_case("resolution") {
+        media.device_pixel_ratio()
+    } else {
+        return false;
     };
-    let target = match base {
-        "aspect-ratio" => parse_ratio(raw),
-        "resolution" => parse_resolution(raw),
-        _ => parse_length_px(raw),
+    let target = if is_ratio {
+        parse_ratio(raw)
+    } else if base.eq_ignore_ascii_case("resolution") {
+        parse_resolution(raw)
+    } else {
+        parse_length_px(raw)
     };
     target.is_some_and(|target| compare(actual, op, target))
 }
 
 fn split_number_unit(s: &str) -> Option<(f32, &str)> {
-    let s = s.trim();
+    let s = s.trim_ascii();
     let end = s
         .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '+' | '-')))
         .unwrap_or(s.len());
@@ -292,33 +319,41 @@ fn split_number_unit(s: &str) -> Option<(f32, &str)> {
 
 fn parse_length_px(s: &str) -> Option<f32> {
     let (num, unit) = split_number_unit(s)?;
-    let factor = match unit.to_ascii_lowercase().as_str() {
-        "px" => 1.0,
-        "" if num == 0.0 => 1.0,
-        "em" | "rem" => 16.0,
-        "cm" => 96.0 / 2.54,
-        "mm" => 96.0 / 25.4,
-        "in" => 96.0,
-        "pt" => 96.0 / 72.0,
-        "pc" => 16.0,
-        _ => return None,
+    let factor = if unit.eq_ignore_ascii_case("px") || (unit.is_empty() && num == 0.0) {
+        1.0
+    } else if unit.eq_ignore_ascii_case("em") || unit.eq_ignore_ascii_case("rem") {
+        16.0
+    } else if unit.eq_ignore_ascii_case("cm") {
+        96.0 / 2.54
+    } else if unit.eq_ignore_ascii_case("mm") {
+        96.0 / 25.4
+    } else if unit.eq_ignore_ascii_case("in") {
+        96.0
+    } else if unit.eq_ignore_ascii_case("pt") {
+        96.0 / 72.0
+    } else if unit.eq_ignore_ascii_case("pc") {
+        16.0
+    } else {
+        return None;
     };
     Some(num * factor)
 }
 
 fn parse_ratio(s: &str) -> Option<f32> {
     let (a, b) = s.split_once('/').unwrap_or((s, "1"));
-    let left: f32 = a.trim().parse().ok()?;
-    let right: f32 = b.trim().parse().ok()?;
+    let left: f32 = a.trim_ascii().parse().ok()?;
+    let right: f32 = b.trim_ascii().parse().ok()?;
     (right != 0.0).then_some(left / right)
 }
 
 fn parse_resolution(s: &str) -> Option<f32> {
     let (num, unit) = split_number_unit(s)?;
-    match unit.to_ascii_lowercase().as_str() {
-        "dppx" | "x" => Some(num),
-        "dpi" => Some(num / 96.0),
-        _ => None,
+    if unit.eq_ignore_ascii_case("dppx") || unit.eq_ignore_ascii_case("x") {
+        Some(num)
+    } else if unit.eq_ignore_ascii_case("dpi") {
+        Some(num / 96.0)
+    } else {
+        None
     }
 }
 
@@ -351,7 +386,7 @@ fn flip_op(op: &str) -> &str {
 
 fn range_tokens(s: &str) -> Vec<&str> {
     let mut out = Vec::new();
-    let mut rest = s.trim();
+    let mut rest = s.trim_ascii();
     while !rest.is_empty() {
         let op_len = match rest.as_bytes().first() {
             Some(b'<') | Some(b'>') if rest.as_bytes().get(1) == Some(&b'=') => Some(2),
@@ -360,14 +395,14 @@ fn range_tokens(s: &str) -> Vec<&str> {
         };
         if let Some(len) = op_len {
             out.push(&rest[..len]);
-            rest = rest[len..].trim_start();
+            rest = rest[len..].trim_ascii_start();
             continue;
         }
         let end = rest
             .find(|c: char| c.is_ascii_whitespace() || matches!(c, '<' | '>' | '='))
             .unwrap_or(rest.len());
         out.push(&rest[..end]);
-        rest = rest[end..].trim_start();
+        rest = rest[end..].trim_ascii_start();
     }
     out
 }
@@ -410,19 +445,20 @@ fn eval_supports(s: &str, limits: &StyleLimits, depth: u16) -> bool {
         return false;
     }
     if let Some(rest) = take_word(s, "not") {
-        return !eval_supports(rest.trim(), limits, depth + 1);
+        return !eval_supports(rest.trim_ascii(), limits, depth + 1);
     }
     if let Some(result) = eval_selector_fn(s, limits) {
         return result;
     }
-    if let Some(result) = eval_combination(s, |part| eval_supports(part.trim(), limits, depth + 1))
-    {
+    if let Some(result) = eval_combination(s, |part| {
+        eval_supports(part.trim_ascii(), limits, depth + 1)
+    }) {
         return result;
     }
     let Some(inner) = strip_outer_parens(s, limits.max_nesting_depth) else {
         return false;
     };
-    let inner = inner.trim();
+    let inner = inner.trim_ascii();
     if inner.starts_with('(') || take_word(inner, "not").is_some() {
         return eval_supports(inner, limits, depth + 1);
     }
@@ -436,7 +472,7 @@ fn eval_supports_decl(inner: &str) -> bool {
     let Some((name, value)) = inner.split_once(':') else {
         return false;
     };
-    let (name, value) = (name.trim(), value.trim());
+    let (name, value) = (name.trim_ascii(), value.trim_ascii());
     if name.is_empty() || value.is_empty() {
         return false;
     }

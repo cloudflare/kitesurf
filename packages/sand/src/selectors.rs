@@ -3,7 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use crate::dom::{ElementState, NamespaceId, NodeId};
-use smallvec::{smallvec, SmallVec};
+use smallvec::SmallVec;
 
 pub mod invalidation;
 mod matcher;
@@ -90,6 +90,39 @@ pub enum RightmostKey {
     Tag(String),
     Attr(String),
     Universal,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RightmostKeyRef<'a> {
+    Universal,
+    Id(&'a str),
+    Class(&'a str),
+    Tag(&'a str),
+    Attr(&'a str),
+}
+
+impl RightmostKey {
+    fn as_ref_key(&self) -> RightmostKeyRef<'_> {
+        match self {
+            Self::Id(value) => RightmostKeyRef::Id(value),
+            Self::Class(value) => RightmostKeyRef::Class(value),
+            Self::Tag(value) => RightmostKeyRef::Tag(value),
+            Self::Attr(value) => RightmostKeyRef::Attr(value),
+            Self::Universal => RightmostKeyRef::Universal,
+        }
+    }
+}
+
+impl RightmostKeyRef<'_> {
+    fn to_owned_key(self) -> RightmostKey {
+        match self {
+            Self::Id(value) => RightmostKey::Id(value.to_owned()),
+            Self::Class(value) => RightmostKey::Class(value.to_owned()),
+            Self::Tag(value) => RightmostKey::Tag(value.to_owned()),
+            Self::Attr(value) => RightmostKey::Attr(value.to_owned()),
+            Self::Universal => RightmostKey::Universal,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -230,17 +263,16 @@ fn doc_bloom_hash64(s: &str) -> u64 {
     hash
 }
 
-fn doc_bloom_hashes(s: &str) -> (u32, u64) {
+fn insert_presence(bloom: &mut AncestorFilter, doc_bloom: &mut DocBloom, s: &str) {
     let mut hash32 = FNV_OFFSET_BASIS;
     let mut hash64 = DOC_BLOOM_OFFSET_BASIS;
     for &byte in s.as_bytes() {
         let lower = byte.to_ascii_lowercase();
-        hash32 ^= u32::from(lower);
-        hash32 = hash32.wrapping_mul(FNV_PRIME);
-        hash64 ^= u64::from(lower);
-        hash64 = hash64.wrapping_mul(DOC_BLOOM_PRIME);
+        hash32 = (hash32 ^ u32::from(lower)).wrapping_mul(FNV_PRIME);
+        hash64 = (hash64 ^ u64::from(lower)).wrapping_mul(DOC_BLOOM_PRIME);
     }
-    (hash32, hash64)
+    set_mask_bit(&mut bloom.0, hash32);
+    doc_bloom.insert_hash(hash64);
 }
 
 #[derive(Clone, Debug)]
@@ -248,12 +280,6 @@ pub struct DocPresence {
     pub state_mask: ElementState,
     pub bloom: Option<AncestorFilter>,
     pub doc_bloom: Option<DocBloom>,
-}
-
-fn insert_presence(bloom: &mut AncestorFilter, doc_bloom: &mut DocBloom, s: &str) {
-    let (hash32, hash64) = doc_bloom_hashes(s);
-    set_mask_bit(&mut bloom.0, hash32);
-    doc_bloom.insert_hash(hash64);
 }
 
 pub fn scan_doc_presence<D: crate::dom::DomView>(dom: &D) -> DocPresence {
@@ -407,24 +433,35 @@ pub struct MatchContext {
     pub doc_bloom: Option<AncestorFilter>,
 }
 
-fn collect_is_keys(branches: &[CompiledSelector]) -> Option<SmallVec<[RightmostKey; 4]>> {
-    let mut keys = SmallVec::new();
+fn collect_is_keys_ref<'a>(
+    branches: &'a [CompiledSelector],
+    out: &mut [RightmostKeyRef<'a>; 8],
+) -> Option<usize> {
+    let mut len = 0;
     for branch in branches {
-        let branch_keys = extract_rightmost_keys(branch);
-        if branch_keys.contains(&RightmostKey::Universal) {
+        let mut branch_keys = [RightmostKeyRef::Universal; 8];
+        let branch_len = collect_rightmost_refs(branch, &mut branch_keys);
+        if len + branch_len > out.len() {
             return None;
         }
-        if keys.len() + branch_keys.len() > 8 {
-            return None;
+        for &key in &branch_keys[..branch_len] {
+            if key == RightmostKeyRef::Universal {
+                return None;
+            }
+            out[len] = key;
+            len += 1;
         }
-        keys.extend(branch_keys);
     }
-    Some(keys)
+    Some(len)
 }
 
-pub fn extract_rightmost_keys(sel: &CompiledSelector) -> SmallVec<[RightmostKey; 4]> {
+fn collect_rightmost_refs<'a>(
+    sel: &'a CompiledSelector,
+    out: &mut [RightmostKeyRef<'a>; 8],
+) -> usize {
     if sel.rightmost != RightmostKey::Universal {
-        return smallvec![sel.rightmost.clone()];
+        out[0] = sel.rightmost.as_ref_key();
+        return 1;
     }
     for op in &sel.ops {
         if matches!(op, SelectorOp::Combinator(_)) {
@@ -436,11 +473,29 @@ pub fn extract_rightmost_keys(sel: &CompiledSelector) -> SmallVec<[RightmostKey;
         if branches.is_empty() {
             continue;
         }
-        if let Some(keys) = collect_is_keys(branches) {
-            return keys;
+        if let Some(len) = collect_is_keys_ref(branches, out) {
+            return len;
         }
     }
-    smallvec![RightmostKey::Universal]
+    out[0] = RightmostKeyRef::Universal;
+    1
+}
+
+pub fn for_each_rightmost_key<'a>(
+    sel: &'a CompiledSelector,
+    mut visit: impl FnMut(RightmostKeyRef<'a>),
+) {
+    let mut keys = [RightmostKeyRef::Universal; 8];
+    let len = collect_rightmost_refs(sel, &mut keys);
+    for key in &keys[..len] {
+        visit(*key);
+    }
+}
+
+pub fn extract_rightmost_keys(sel: &CompiledSelector) -> SmallVec<[RightmostKey; 4]> {
+    let mut keys = [RightmostKeyRef::Universal; 8];
+    let len = collect_rightmost_refs(sel, &mut keys);
+    keys[..len].iter().map(|key| key.to_owned_key()).collect()
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -453,4 +508,30 @@ pub enum SelectorParseError {
     InvalidNth,
     UnknownPseudoClass,
     UnknownPseudoElement,
+}
+
+#[cfg(test)]
+mod rightmost_ref_tests {
+    use super::*;
+    use crate::limits::StyleLimits;
+
+    fn parse_one(input: &str) -> CompiledSelector {
+        let mut list = parse_selector_list(input, &StyleLimits::default()).expect("parse");
+        assert_eq!(list.selectors.len(), 1);
+        list.selectors.remove(0)
+    }
+
+    #[test]
+    fn borrowed_rightmost_keys_match_owned() {
+        for input in [".a", "#id", "div", "[href]", ":is(.a, .b)", "*"] {
+            let selector = parse_one(input);
+            let mut borrowed = Vec::new();
+            for_each_rightmost_key(&selector, |key| borrowed.push(key.to_owned_key()));
+            assert_eq!(
+                borrowed.as_slice(),
+                extract_rightmost_keys(&selector).as_slice(),
+                "{input}"
+            );
+        }
+    }
 }

@@ -40,7 +40,7 @@ macro_rules! enum_parser {
     ($name:ident, $ty:ty, [$($variant:ident),* $(,)?]) => {
         pub(super) fn $name(v: &str) -> Option<$ty> {
             let table: &[$ty] = &[$(<$ty>::$variant),*];
-            find_ci(table, <$ty>::as_str, v.trim())
+            find_ci(table, <$ty>::as_str, v.trim_ascii())
         }
     };
 }
@@ -113,7 +113,7 @@ fn parse_display_single(trimmed: &str) -> Option<DisplayMode> {
 }
 
 pub(super) fn parse_display(v: &str) -> Option<DisplayMode> {
-    let trimmed = v.trim();
+    let trimmed = v.trim_ascii();
     if !trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
         return parse_display_single(trimmed);
     }
@@ -161,7 +161,7 @@ const TEXT_ALIGN_ALIASES: &[(&str, TextAlign)] = &[
 ];
 
 pub(super) fn parse_text_align(v: &str) -> Option<TextAlign> {
-    let trimmed = v.trim();
+    let trimmed = v.trim_ascii();
     let alias = TEXT_ALIGN_ALIASES
         .iter()
         .find(|(name, _)| trimmed.eq_ignore_ascii_case(name))
@@ -214,7 +214,7 @@ enum_parser!(
 );
 enum_parser!(parse_flex_wrap, FlexWrap, [NoWrap, Wrap, WrapReverse]);
 pub(super) fn parse_align(v: &str) -> Option<AlignValue> {
-    let trimmed = v.trim();
+    let trimmed = v.trim_ascii();
     let table: &[AlignValue] = &[
         AlignValue::Auto,
         AlignValue::Normal,
@@ -315,7 +315,7 @@ pub(super) fn parse_font_size(
     ctx: &EvalContext,
     limits: &StyleLimits,
 ) -> Option<f32> {
-    let trimmed = v.trim();
+    let trimmed = v.trim_ascii();
     let keyword = FONT_SIZE_KEYWORDS
         .iter()
         .find(|(name, _)| trimmed.eq_ignore_ascii_case(name))
@@ -342,7 +342,7 @@ pub(super) fn parse_font_size(
 }
 
 pub(super) fn parse_font_weight(v: &str, parent_weight: f32) -> Option<f32> {
-    let trimmed = v.trim();
+    let trimmed = v.trim_ascii();
     let keyword = if trimmed.eq_ignore_ascii_case("normal") {
         Some(400.0)
     } else if trimmed.eq_ignore_ascii_case("bold") {
@@ -384,10 +384,8 @@ fn lighter_weight(parent: f32) -> f32 {
     }
 }
 
-pub(super) fn parse_font_family(v: &str) -> (Vec<String>, GenericFamily) {
-    let mut families = Vec::new();
-    let mut generic: Option<GenericFamily> = None;
-    let generics = [
+fn generic_family(name: &str) -> Option<GenericFamily> {
+    const GENERICS: [GenericFamily; 6] = [
         GenericFamily::Serif,
         GenericFamily::SansSerif,
         GenericFamily::Monospace,
@@ -395,16 +393,27 @@ pub(super) fn parse_font_family(v: &str) -> (Vec<String>, GenericFamily) {
         GenericFamily::Fantasy,
         GenericFamily::SystemUi,
     ];
-    for part in v.split(',') {
-        let name = part.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+    GENERICS
+        .into_iter()
+        .find(|g| g.as_str().eq_ignore_ascii_case(name))
+}
+
+pub(super) fn parse_font_family(v: &str) -> (Vec<String>, GenericFamily) {
+    let trimmed = v.trim_ascii();
+    if let Some(generic) = generic_family(trimmed) {
+        return (Vec::new(), generic);
+    }
+    let mut families = Vec::new();
+    let mut generic: Option<GenericFamily> = None;
+    for part in trimmed.split(',') {
+        let name = part
+            .trim_ascii()
+            .trim_matches(|c| c == '"' || c == '\'')
+            .trim_ascii();
         if name.is_empty() {
             continue;
         }
-        let found = generics
-            .iter()
-            .copied()
-            .find(|g| g.as_str().eq_ignore_ascii_case(name));
-        if let Some(family) = found {
+        if let Some(family) = generic_family(name) {
             if generic.is_none() {
                 generic = Some(family);
             }
@@ -421,7 +430,7 @@ pub(super) fn parse_line_height(
     ctx: &EvalContext,
     limits: &StyleLimits,
 ) -> Option<LineHeightValue> {
-    let trimmed = v.trim();
+    let trimmed = v.trim_ascii();
     if trimmed.eq_ignore_ascii_case("normal") {
         return Some(LineHeightValue::Normal);
     }
@@ -460,7 +469,7 @@ pub(super) fn parse_length_pct_auto(
     ctx: &EvalContext,
     limits: &StyleLimits,
 ) -> Option<LengthPctAuto> {
-    let trimmed = v.trim();
+    let trimmed = v.trim_ascii();
     let keyword = if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("none") {
         Some(LengthPctAuto::Auto)
     } else if trimmed.eq_ignore_ascii_case("min-content") {
@@ -497,7 +506,7 @@ pub(super) fn parse_number(v: &str, ctx: &EvalContext, limits: &StyleLimits) -> 
 }
 
 pub(super) fn parse_integer(v: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<i32> {
-    let trimmed = v.trim();
+    let trimmed = v.trim_ascii();
     if let Ok(value) = trimmed.parse::<i32>() {
         return Some(value);
     }
@@ -510,7 +519,7 @@ pub(super) fn parse_integer(v: &str, ctx: &EvalContext, limits: &StyleLimits) ->
 }
 
 pub(super) fn parse_border_width(v: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<f32> {
-    let trimmed = v.trim();
+    let trimmed = v.trim_ascii();
     let keyword = if trimmed.eq_ignore_ascii_case("thin") {
         Some(1.0)
     } else if trimmed.eq_ignore_ascii_case("medium") {
@@ -527,12 +536,12 @@ pub(super) fn parse_border_width(v: &str, ctx: &EvalContext, limits: &StyleLimit
 }
 
 pub(super) fn parse_aspect_ratio(v: &str) -> Option<Option<f32>> {
-    let trimmed = v.trim();
+    let trimmed = v.trim_ascii();
     if trimmed.eq_ignore_ascii_case("auto") {
         return Some(None);
     }
     let rest = match strip_prefix_ci(trimmed, "auto") {
-        Some(after) if after.starts_with(char::is_whitespace) => after.trim(),
+        Some(after) if after.starts_with(char::is_whitespace) => after.trim_ascii(),
         Some(_) => return None,
         None => trimmed,
     };
@@ -540,7 +549,7 @@ pub(super) fn parse_aspect_ratio(v: &str) -> Option<Option<f32>> {
         return Some(None);
     }
     let (left_text, right_text) = match rest.split_once('/') {
-        Some((left, right)) => (left.trim(), right.trim()),
+        Some((left, right)) => (left.trim_ascii(), right.trim_ascii()),
         None => (rest, "1"),
     };
     let left: f32 = left_text.parse().ok()?;
@@ -559,7 +568,7 @@ const TEXT_DECORATION_BITS: &[(&str, u8)] = &[
 ];
 
 pub(super) fn parse_text_decoration_line(v: &str) -> Option<u8> {
-    let trimmed = v.trim();
+    let trimmed = v.trim_ascii();
     let mut flags = 0u8;
     let mut any = false;
     for token in trimmed.split_ascii_whitespace() {

@@ -5,6 +5,7 @@
 //! CSS Color 4 parsing: hex, named, system, rgb/hsl/hwb, lab/lch/oklab/oklch,
 //! color-mix() and light-dark().
 
+use super::calc::strip_suffix_ci;
 use super::named_colors::NAMED_COLORS;
 
 const MAX_COLOR_DEPTH: u8 = 32;
@@ -26,7 +27,7 @@ fn parse_color_depth(input: &str, dark_mode: bool, depth: u8) -> Option<ColorVal
     if depth > MAX_COLOR_DEPTH {
         return None;
     }
-    let s = input.trim();
+    let s = input.trim_ascii();
     if s.is_empty() {
         return None;
     }
@@ -43,11 +44,16 @@ fn parse_color_depth(input: &str, dark_mode: bool, depth: u8) -> Option<ColorVal
         return parse_keyword(s);
     };
     let inner = s.strip_suffix(')')?;
-    let name = s.get(..open)?.trim().to_ascii_lowercase();
+    let name = s.get(..open)?.trim_ascii();
     let args = inner.get(open + 1..)?;
+    if name.eq_ignore_ascii_case("rgb") || name.eq_ignore_ascii_case("rgba") {
+        return parse_rgb(args);
+    }
+    if name.eq_ignore_ascii_case("hsl") || name.eq_ignore_ascii_case("hsla") {
+        return parse_hsl(args);
+    }
+    let name = name.to_ascii_lowercase();
     match name.as_str() {
-        "rgb" | "rgba" => parse_rgb(args),
-        "hsl" | "hsla" => parse_hsl(args),
         "hwb" => parse_hwb(args),
         "lab" => parse_lab_family(args, LabSpace::Lab),
         "lch" => parse_lab_family(args, LabSpace::Lch),
@@ -96,9 +102,18 @@ fn parse_hex(hex: &str) -> Option<ColorValue> {
     Some(ColorValue::Rgba(out))
 }
 
+fn lower_ascii<'a>(s: &str, buf: &'a mut [u8; 32]) -> Option<&'a str> {
+    let bytes = s.as_bytes();
+    for (slot, &b) in buf.iter_mut().zip(bytes) {
+        *slot = b.to_ascii_lowercase();
+    }
+    std::str::from_utf8(buf.get(..bytes.len())?).ok()
+}
+
 fn parse_keyword(s: &str) -> Option<ColorValue> {
-    let lower = s.to_ascii_lowercase();
-    let special = match lower.as_str() {
+    let mut buf = [0u8; 32];
+    let lower = lower_ascii(s, &mut buf)?;
+    let special = match lower {
         "transparent" => Some(ColorValue::Rgba([0, 0, 0, 0])),
         "currentcolor" => Some(ColorValue::CurrentColor),
         "canvas" => Some(ColorValue::SystemColor("canvas")),
@@ -121,7 +136,7 @@ fn parse_keyword(s: &str) -> Option<ColorValue> {
         return special;
     }
     let idx = NAMED_COLORS
-        .binary_search_by(|(name, _)| (*name).cmp(lower.as_str()))
+        .binary_search_by(|(name, _)| (*name).cmp(lower))
         .ok()?;
     let hex = NAMED_COLORS.get(idx)?.1;
     Some(ColorValue::Rgba([
@@ -133,7 +148,7 @@ fn parse_keyword(s: &str) -> Option<ColorValue> {
 }
 
 fn num(tok: &str) -> Option<f64> {
-    let t = tok.trim();
+    let t = tok.trim_ascii();
     let v = if t.eq_ignore_ascii_case("none") {
         0.0
     } else {
@@ -143,7 +158,7 @@ fn num(tok: &str) -> Option<f64> {
 }
 
 fn scaled(tok: &str, pct_max: f64) -> Option<f64> {
-    let t = tok.trim();
+    let t = tok.trim_ascii();
     let v = match t.strip_suffix('%') {
         Some(rest) => num(rest)? / 100.0 * pct_max,
         None => num(t)?,
@@ -160,23 +175,22 @@ fn optional_alpha(part: Option<&str>) -> Option<f64> {
 }
 
 fn hue(tok: &str) -> Option<f64> {
-    let t = tok.trim();
+    let t = tok.trim_ascii();
     if t.eq_ignore_ascii_case("none") {
         return Some(0.0);
     }
-    let lower = t.to_ascii_lowercase();
-    let (body, factor) = if let Some(v) = lower.strip_suffix("deg") {
+    let (body, factor) = if let Some(v) = strip_suffix_ci(t, "deg") {
         (v, 1.0)
-    } else if let Some(v) = lower.strip_suffix("grad") {
+    } else if let Some(v) = strip_suffix_ci(t, "grad") {
         (v, 0.9)
-    } else if let Some(v) = lower.strip_suffix("rad") {
+    } else if let Some(v) = strip_suffix_ci(t, "rad") {
         (v, 180.0 / std::f64::consts::PI)
-    } else if let Some(v) = lower.strip_suffix("turn") {
+    } else if let Some(v) = strip_suffix_ci(t, "turn") {
         (v, 360.0)
     } else {
-        (lower.as_str(), 1.0)
+        (t, 1.0)
     };
-    let deg = body.trim().parse::<f64>().ok()? * factor;
+    let deg = body.trim_ascii().parse::<f64>().ok()? * factor;
     deg.is_finite().then_some(deg)
 }
 
@@ -207,26 +221,31 @@ fn split_top_level(s: &str, delim: u8) -> Vec<&str> {
     parts
 }
 
-fn color_args(inner: &str) -> Option<(Vec<&str>, Option<&str>)> {
-    let parts = split_top_level(inner, b'/');
-    let (head, slash) = match parts.as_slice() {
-        [h] => (*h, None),
-        [h, a] => (*h, Some(*a)),
-        _ => return None,
+fn color_args(inner: &str) -> Option<([&str; 3], Option<&str>)> {
+    let (head, slash) = match inner.split_once('/') {
+        Some((h, a)) => (h, Some(a)),
+        None => (inner, None),
     };
-    let mut args: Vec<&str> = if head.contains(',') {
-        split_top_level(head, b',')
-            .into_iter()
-            .map(str::trim)
-            .collect()
+    let mut parts = [""; 4];
+    let mut len = 0;
+    if head.contains(',') {
+        for part in head.split(',') {
+            *parts.get_mut(len)? = part.trim_ascii();
+            len += 1;
+        }
     } else {
-        head.split_ascii_whitespace().collect()
-    };
-    if args.len() == 4 && slash.is_none() {
-        let extra = args.pop()?;
-        return Some((args, Some(extra)));
+        for part in head.split_ascii_whitespace() {
+            *parts.get_mut(len)? = part;
+            len += 1;
+        }
     }
-    (args.len() == 3).then_some((args, slash))
+    let alpha = if slash.is_none() && len == 4 {
+        len = 3;
+        Some(parts[3])
+    } else {
+        slash
+    };
+    (len == 3).then_some(([parts[0], parts[1], parts[2]], alpha))
 }
 
 fn parse_rgb(inner: &str) -> Option<ColorValue> {
@@ -325,7 +344,7 @@ fn parse_color_mix(inner: &str, depth: u8) -> Option<ColorValue> {
     if parts.len() != 3 {
         return None;
     }
-    let (space, method) = parse_mix_space(parts.first()?.trim())?;
+    let (space, method) = parse_mix_space(parts.first()?.trim_ascii())?;
     let (color_a, pct_a) = split_color_pct(parts.get(1)?)?;
     let (color_b, pct_b) = split_color_pct(parts.get(2)?)?;
     let a = resolve_rgba(color_a, depth + 1)?;
@@ -334,18 +353,18 @@ fn parse_color_mix(inner: &str, depth: u8) -> Option<ColorValue> {
 }
 
 fn split_color_pct(part: &str) -> Option<(&str, Option<f64>)> {
-    let text = part.trim();
+    let text = part.trim_ascii();
     let Some((head, tail)) = text.rsplit_once(char::is_whitespace) else {
         return Some((text, None));
     };
-    let Some(body) = tail.trim().strip_suffix('%') else {
+    let Some(body) = tail.trim_ascii().strip_suffix('%') else {
         return Some((text, None));
     };
     let pct = num(body)?;
-    if !(0.0..=100.0).contains(&pct) || head.trim().is_empty() {
+    if !(0.0..=100.0).contains(&pct) || head.trim_ascii().is_empty() {
         return None;
     }
-    Some((head.trim(), Some(pct)))
+    Some((head.trim_ascii(), Some(pct)))
 }
 
 fn resolve_rgba(input: &str, depth: u8) -> Option<[u8; 4]> {
@@ -455,8 +474,8 @@ fn parse_light_dark(inner: &str, dark_mode: bool, depth: u8) -> Option<ColorValu
     if parts.len() != 2 {
         return None;
     }
-    let light = parse_color_depth(parts.first()?.trim(), dark_mode, depth + 1)?;
-    let dark = parse_color_depth(parts.get(1)?.trim(), dark_mode, depth + 1)?;
+    let light = parse_color_depth(parts.first()?.trim_ascii(), dark_mode, depth + 1)?;
+    let dark = parse_color_depth(parts.get(1)?.trim_ascii(), dark_mode, depth + 1)?;
     Some(if dark_mode { dark } else { light })
 }
 

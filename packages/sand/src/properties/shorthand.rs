@@ -49,7 +49,7 @@ pub fn expand_shorthand_into(
         }
         _ => {}
     }
-    let raw = raw_value.trim();
+    let raw = raw_value.trim_ascii();
     if raw.is_empty() {
         return;
     }
@@ -657,7 +657,7 @@ fn expand_grid_template_into(
     limits: &StyleLimits,
     out: &mut Vec<ExpandedDecl>,
 ) -> Option<()> {
-    let raw = raw_value.trim();
+    let raw = raw_value.trim_ascii();
     if raw.is_empty() {
         return None;
     }
@@ -691,7 +691,7 @@ fn contains_auto_flow(tokens: &[&str]) -> bool {
 
 /// Expand `grid` into template and auto-flow declarations.
 fn expand_grid(raw_value: &str, limits: &StyleLimits, out: &mut Vec<ExpandedDecl>) -> Option<()> {
-    let raw = raw_value.trim();
+    let raw = raw_value.trim_ascii();
     if raw.is_empty() {
         return None;
     }

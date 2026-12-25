@@ -19,8 +19,9 @@ use crate::computed::grid::{self, GridLine, GridStyle, GridTrackList, TrackListI
 use crate::computed::shadows_transforms::{parse_box_shadows, parse_text_shadows, parse_transform_list};
 use crate::computed::{
     AlignValue, BorderStyle, ComputedBox, CssomExtra, CustomPropsId, DisplayMode, EffectsStyle,
-    FloatSide, GenericFamily, LengthPct, LengthPctAuto, LineHeightValue, OverflowMode, PaintStyle,
-    PositionKind, RareLayout, Rgba8, StyleId, StylePool, FLAG_FONT_SIZE_DEFAULT,
+    FloatSide, FontFamilyId, GenericFamily, LengthPct, LengthPctAuto, LineHeightValue,
+    OverflowMode, PaintStyle, PositionKind, RareLayout, Rgba8, StyleId, StylePool,
+    FLAG_FONT_SIZE_DEFAULT,
 };
 use crate::cssom::PropertyRegistry;
 use crate::limits::StyleLimits;
@@ -95,14 +96,16 @@ impl<'s> ApplyState<'s> {
     fn new(parent: StyleId, pool: &StylePool, cold: &'s mut ColdApplyState) -> Self {
         let box_style = pool.inherit_from(parent);
         let parent_paint = pool.paint(pool.get(parent).paint);
-        let parent_shadows = &pool.effects(parent_paint.effects).text_shadows;
         cold.clear();
-        if !parent_shadows.is_empty() {
-            cold.effects = Some(EffectsStyle {
-                text_shadows: parent_shadows.clone(),
-                ..EffectsStyle::default()
-            });
-            cold.touched = true;
+        if parent_paint.effects.0 != 0 {
+            let parent_shadows = &pool.effects(parent_paint.effects).text_shadows;
+            if !parent_shadows.is_empty() {
+                cold.effects = Some(EffectsStyle {
+                    text_shadows: parent_shadows.clone(),
+                    ..EffectsStyle::default()
+                });
+                cold.touched = true;
+            }
         }
         Self {
             parent,
@@ -305,50 +308,56 @@ impl<'s> ApplyState<'s> {
         if flex_or_grid_parent || abs_or_float {
             self.box_style.display = blockify_display(self.box_style.display);
         }
-        let (border_none, outline_none, outline_width) = {
-            let paint = self.paint_ref(pool);
-            let border_none = [
-                matches!(
-                    paint.border_style[0],
-                    BorderStyle::None | BorderStyle::Hidden
-                ),
-                matches!(
-                    paint.border_style[1],
-                    BorderStyle::None | BorderStyle::Hidden
-                ),
-                matches!(
-                    paint.border_style[2],
-                    BorderStyle::None | BorderStyle::Hidden
-                ),
-                matches!(
-                    paint.border_style[3],
-                    BorderStyle::None | BorderStyle::Hidden
-                ),
-            ];
-            let outline_none =
-                matches!(paint.outline_style, BorderStyle::None | BorderStyle::Hidden);
-            (border_none, outline_none, paint.outline_width)
-        };
-        for (side, &is_none) in border_none.iter().enumerate() {
-            self.box_style.border_width[side] = if is_none {
-                0.0
-            } else {
-                self.specified_border_w[side]
+        if self.box_style.paint.0 != 0 || self.cold.is_touched() {
+            let (border_none, outline_none, outline_width) = {
+                let paint = self.paint_ref(pool);
+                let border_none = [
+                    matches!(
+                        paint.border_style[0],
+                        BorderStyle::None | BorderStyle::Hidden
+                    ),
+                    matches!(
+                        paint.border_style[1],
+                        BorderStyle::None | BorderStyle::Hidden
+                    ),
+                    matches!(
+                        paint.border_style[2],
+                        BorderStyle::None | BorderStyle::Hidden
+                    ),
+                    matches!(
+                        paint.border_style[3],
+                        BorderStyle::None | BorderStyle::Hidden
+                    ),
+                ];
+                let outline_none =
+                    matches!(paint.outline_style, BorderStyle::None | BorderStyle::Hidden);
+                (border_none, outline_none, paint.outline_width)
             };
-        }
-        // Inherited projections carry outline_width = 0.0, so untouched elements skip
-        // cloning and interning PaintStyle here.
-        let outline_needs_zero =
-            self.cold.paint.is_some() || pool.paint(self.box_style.paint).outline_width != 0.0;
-        if outline_needs_zero {
-            let new_outline = if outline_none {
-                0.0
-            } else {
-                self.specified_outline_w
-            };
-            if (outline_width - new_outline).abs() > f32::EPSILON {
-                self.paint_mut(pool).outline_width = new_outline;
+            for (side, &is_none) in border_none.iter().enumerate() {
+                self.box_style.border_width[side] = if is_none {
+                    0.0
+                } else {
+                    self.specified_border_w[side]
+                };
             }
+            // Inherited projections carry outline_width = 0.0, so untouched elements skip
+            // cloning and interning PaintStyle here.
+            let outline_needs_zero =
+                self.cold.paint.is_some() || pool.paint(self.box_style.paint).outline_width != 0.0;
+            if outline_needs_zero {
+                let new_outline = if outline_none {
+                    0.0
+                } else {
+                    self.specified_outline_w
+                };
+                if (outline_width - new_outline).abs() > f32::EPSILON {
+                    self.paint_mut(pool).outline_width = new_outline;
+                }
+            }
+        } else if pool.paint(self.box_style.paint).outline_width != 0.0 {
+            // Initial paint still carries outline_width = 3.0, so zero it as the
+            // full sync above would; border_width is already [0.0; 4].
+            self.paint_mut(pool).outline_width = 0.0;
         }
         if self.bg_is_current {
             let color = self.paint_ref(pool).color;
@@ -398,6 +407,13 @@ pub(crate) fn apply_declarations_with_scratch<'a>(
     pool: &mut StylePool,
     cold_scratch: &mut ColdApplyState,
 ) -> StyleId {
+    if winners.is_empty()
+        && registry.is_empty()
+        && (pool.get(parent).flags & FLAG_FONT_SIZE_DEFAULT) == 0
+    {
+        let state = ApplyState::new(parent, pool, cold_scratch);
+        return state.finish(pool);
+    }
     let sorted = winners.len() <= 1 || winners.windows(2).all(|w| w[0].key <= w[1].key);
     if !sorted {
         winners.sort_by_key(|w| w.key);
@@ -829,6 +845,11 @@ fn apply_early_compiled(
             true
         }
         (PropertyId::FontSize, compiled) => apply_early_font_size(state, compiled, env, pool),
+        (PropertyId::FontFamily, CompiledValue::FontFamily(generic)) => {
+            state.box_style.font_family = FontFamilyId(0);
+            state.box_style.generic_family = generic;
+            true
+        }
         _ => false,
     }
 }
@@ -983,6 +1004,10 @@ fn apply_compiled(
         CaptionSide(x) => set(&mut s.rare_mut(pool).caption_side, x),
         ListStyle(x) => set(&mut s.rare_mut(pool).list_style_type, x),
         FontStyle(x) => set(&mut s.box_style.font_style, x),
+        FontFamily(x) => {
+            s.box_style.font_family = FontFamilyId(0);
+            set(&mut s.box_style.generic_family, x)
+        }
         GridAutoFlow(x) => set(&mut s.grid_mut(pool).auto_flow, x),
     }
 }
@@ -1180,6 +1205,7 @@ fn apply_compiled_keyword(
         Auto => match prop {
             ZIndex => set(&mut s.rare_mut(pool).z_index, Option::None),
             ColumnCount => set(&mut s.rare_mut(pool).column_count, 0),
+            ColumnWidth => set(&mut s.rare_mut(pool).column_width, Option::None),
             _ => set_length_auto(s, prop, LengthPctAuto::Auto, pool),
         },
         MinContent => set_length_auto(s, prop, LengthPctAuto::MinContent, pool),
@@ -1258,6 +1284,7 @@ fn set_length_auto(
         MaxWidth => set(&mut s.rare_mut(pool).max_width, value),
         MaxHeight => set(&mut s.rare_mut(pool).max_height, value),
         FlexBasis => set(&mut s.rare_mut(pool).flex_basis, value),
+        VerticalAlign | TextDecorationThickness => true,
         _ => false,
     }
 }

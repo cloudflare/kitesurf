@@ -98,7 +98,7 @@ pub fn parse_length_or_pct(
     ctx: &EvalContext,
     limits: &StyleLimits,
 ) -> Option<ResolvedLengthPct> {
-    let trimmed = input.trim();
+    let trimmed = input.trim_ascii();
     if let Some(raw) = trimmed.strip_suffix('%') {
         if let Ok(pct) = raw.parse::<f32>() {
             if pct.is_finite() {
@@ -120,7 +120,7 @@ pub fn eval_calc(
 
 /// Evaluate a math expression to a finite number, accepting plain numeric input.
 pub fn eval_number(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<f64> {
-    let trimmed = input.trim();
+    let trimmed = input.trim_ascii();
     if let Ok(num) = trimmed.parse::<f64>() {
         if num.is_finite() {
             return Some(num);
@@ -133,12 +133,7 @@ pub fn eval_number(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> Opti
 }
 
 fn parse_simple_token(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<Quantity> {
-    if limits.max_calc_nodes == 0
-        || input.is_empty()
-        || input
-            .bytes()
-            .any(|b| matches!(b, b'(' | b'+' | b'-' | b'*' | b'/'))
-    {
+    if limits.max_calc_nodes == 0 || input.is_empty() {
         return None;
     }
     let (num, after) = split_number_unit(input)?;
@@ -153,7 +148,7 @@ fn parse_simple_token(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> O
 }
 
 fn eval_quantity(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<Quantity> {
-    let trimmed = input.trim();
+    let trimmed = input.trim_ascii();
     if let Some(value) = parse_simple_token(trimmed, ctx, limits) {
         return Some(value);
     }
@@ -249,6 +244,48 @@ enum Tok {
     Num(f64, Option<LengthUnit>), Pct(f64), Func(FuncKind), Kw(&'static str), Sym(u8),
 }
 
+#[rustfmt::skip]
+const ANGLE_UNITS: [(&str, f64); 4] = [
+    ("deg", std::f64::consts::PI / 180.0), ("rad", 1.0),
+    ("grad", std::f64::consts::PI / 200.0), ("turn", std::f64::consts::TAU),
+];
+
+fn parse_angle(unit: &str) -> Option<f64> {
+    ANGLE_UNITS
+        .iter()
+        .find_map(|&(name, f)| unit.eq_ignore_ascii_case(name).then_some(f))
+}
+
+#[rustfmt::skip]
+const KEYWORDS: [(&str, Tok); 11] = [
+    ("pi", Tok::Num(std::f64::consts::PI, None)), ("e", Tok::Num(std::f64::consts::E, None)),
+    ("nearest", Tok::Kw("nearest")), ("up", Tok::Kw("up")), ("down", Tok::Kw("down")),
+    ("to-zero", Tok::Kw("to-zero")), ("auto", Tok::Kw("auto")), ("fit-content", Tok::Kw("fit-content")),
+    ("min-content", Tok::Kw("min-content")), ("max-content", Tok::Kw("max-content")), ("size", Tok::Kw("size")),
+];
+
+fn parse_keyword_tok(name: &str) -> Option<Tok> {
+    KEYWORDS
+        .iter()
+        .find_map(|&(word, tok)| name.eq_ignore_ascii_case(word).then_some(tok))
+}
+
+#[rustfmt::skip]
+const FUNC_NAMES: [(&str, FuncKind); 22] = [
+    ("calc", FuncKind::Calc), ("min", FuncKind::Min), ("max", FuncKind::Max), ("clamp", FuncKind::Clamp),
+    ("round", FuncKind::Round), ("mod", FuncKind::Mod), ("rem", FuncKind::Rem), ("sin", FuncKind::Sin),
+    ("cos", FuncKind::Cos), ("tan", FuncKind::Tan), ("asin", FuncKind::Asin), ("acos", FuncKind::Acos),
+    ("atan", FuncKind::Atan), ("atan2", FuncKind::Atan2), ("pow", FuncKind::Pow), ("sqrt", FuncKind::Sqrt),
+    ("hypot", FuncKind::Hypot), ("log", FuncKind::Log), ("exp", FuncKind::Exp), ("abs", FuncKind::Abs),
+    ("sign", FuncKind::Sign), ("calc-size", FuncKind::CalcSize),
+];
+
+fn parse_func_name(name: &str) -> Option<FuncKind> {
+    FUNC_NAMES
+        .iter()
+        .find_map(|&(word, kind)| name.eq_ignore_ascii_case(word).then_some(kind))
+}
+
 fn split_number_unit(s: &str) -> Option<(f64, &str)> {
     let bytes = s.as_bytes();
     let mut i = 0;
@@ -318,12 +355,7 @@ fn lex(input: &str, limits: &StyleLimits) -> Option<Vec<Tok>> {
             }
             let unit_len = after.bytes().take_while(u8::is_ascii_alphabetic).count();
             let unit_text = after.get(..unit_len)?;
-            let angle = match unit_text.to_ascii_lowercase().as_str() {
-                "deg" => Some(std::f64::consts::PI / 180.0), "rad" => Some(1.0),
-                "grad" => Some(std::f64::consts::PI / 200.0), "turn" => Some(std::f64::consts::TAU),
-                _ => None,
-            };
-            if let Some(factor) = angle {
+            if let Some(factor) = parse_angle(unit_text) {
                 toks.push(Tok::Num(num * factor, None));
                 i += unit_len;
                 continue;
@@ -341,31 +373,13 @@ fn lex(input: &str, limits: &StyleLimits) -> Option<Vec<Tok>> {
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
                 i += 1;
             }
-            let name = input.get(start..i)?.to_ascii_lowercase();
+            let name = input.get(start..i)?;
             if bytes.get(i) != Some(&b'(') {
-                let tok = match name.as_str() {
-                    "pi" => Tok::Num(std::f64::consts::PI, None), "e" => Tok::Num(std::f64::consts::E, None),
-                    "nearest" => Tok::Kw("nearest"), "up" => Tok::Kw("up"), "down" => Tok::Kw("down"),
-                    "to-zero" => Tok::Kw("to-zero"), "auto" => Tok::Kw("auto"), "fit-content" => Tok::Kw("fit-content"),
-                    "min-content" => Tok::Kw("min-content"), "max-content" => Tok::Kw("max-content"),
-                    "size" => Tok::Kw("size"),
-                    _ => return None,
-                };
-                toks.push(tok);
+                toks.push(parse_keyword_tok(name)?);
                 continue;
             }
             i += 1;
-            let kind = match name.as_str() {
-                "calc" => FuncKind::Calc, "min" => FuncKind::Min, "max" => FuncKind::Max,
-                "clamp" => FuncKind::Clamp, "round" => FuncKind::Round, "mod" => FuncKind::Mod,
-                "rem" => FuncKind::Rem, "sin" => FuncKind::Sin, "cos" => FuncKind::Cos,
-                "tan" => FuncKind::Tan, "asin" => FuncKind::Asin, "acos" => FuncKind::Acos,
-                "atan" => FuncKind::Atan, "atan2" => FuncKind::Atan2, "pow" => FuncKind::Pow,
-                "sqrt" => FuncKind::Sqrt, "hypot" => FuncKind::Hypot, "log" => FuncKind::Log,
-                "exp" => FuncKind::Exp, "abs" => FuncKind::Abs, "sign" => FuncKind::Sign,
-                "calc-size" => FuncKind::CalcSize, _ => return None,
-            };
-            toks.push(Tok::Func(kind));
+            toks.push(Tok::Func(parse_func_name(name)?));
             continue;
         }
         return None;

@@ -9,9 +9,9 @@
 use crate::computed::grid::{self, GridAutoFlow};
 use crate::computed::{
     AlignValue, BlendMode, BorderCollapse, BorderStyle, BoxSizing, CaptionSide, ClearSide,
-    Direction, DisplayMode, FlexDirection, FlexWrap, FloatSide, FontStyle, ListStyleType,
-    LineBreakMode, OverflowMode, OverflowWrap, PositionKind, Rgba8, TableLayoutMode, TextAlign,
-    TextOrientation, TextWrapStyle, Visibility, WhiteSpaceMode, WordBreak, WritingMode,
+    Direction, DisplayMode, FlexDirection, FlexWrap, FloatSide, FontStyle, GenericFamily,
+    ListStyleType, LineBreakMode, OverflowMode, OverflowWrap, PositionKind, Rgba8, TableLayoutMode,
+    TextAlign, TextOrientation, TextWrapStyle, Visibility, WhiteSpaceMode, WordBreak, WritingMode,
 };
 use crate::properties::{parse_css_wide, property_meta, CssWideKeyword, PropertyId, ValueGrammar};
 use crate::values::{parse_color, ColorValue};
@@ -65,6 +65,7 @@ pub enum CompiledValue {
     CaptionSide(CaptionSide),
     ListStyle(ListStyleType),
     FontStyle(FontStyle),
+    FontFamily(GenericFamily),
     GridAutoFlow(GridAutoFlow),
 }
 
@@ -132,6 +133,8 @@ keyword_props! {
     (ListStyleType) ListStyleType, ListStyle, LIST_STYLE_KEYWORDS: None Disc Circle Square Decimal
         DecimalLeadingZero LowerRoman UpperRoman LowerAlpha UpperAlpha LowerGreek Armenian
         Georgian DisclosureOpen DisclosureClosed Other;
+    (FontFamily) GenericFamily, FontFamily, FONT_FAMILY_KEYWORDS: Serif SansSerif Monospace
+        Cursive Fantasy SystemUi;
 }
 
 type LengthCtor = fn(f32) -> CompiledValue;
@@ -189,7 +192,7 @@ pub fn compile_value(prop: PropertyId, raw: &str) -> CompiledValue {
         | ValueGrammar::Integer
         | ValueGrammar::FontWeight
         | ValueGrammar::ZIndex => compile_number(prop, lower),
-        ValueGrammar::Keyword => compile_keyword(prop, lower),
+        ValueGrammar::Keyword | ValueGrammar::FontFamily => compile_keyword(prop, lower),
         ValueGrammar::Shadow => compile_none(lower),
         ValueGrammar::Raw => compile_raw(prop, trimmed, lower),
         _ => CompiledValue::Raw,
@@ -320,6 +323,14 @@ fn compile_length(prop: PropertyId, lower: &str) -> CompiledValue {
     if spacing && lower == "normal" {
         return CompiledValue::Normal;
     }
+    if prop == PropertyId::VerticalAlign
+        && matches!(
+            lower,
+            "baseline" | "sub" | "super" | "text-top" | "text-bottom" | "middle" | "top" | "bottom"
+        )
+    {
+        return CompiledValue::Auto;
+    }
     parse_simple_length(lower).unwrap_or(CompiledValue::Raw)
 }
 
@@ -417,6 +428,18 @@ mod tests {
         assert_eq!(
             compile_value(P::Transform, "rotate(1deg)"),
             CompiledValue::RawNoVar
+        );
+        assert_eq!(
+            compile_value(P::FontFamily, "sans-serif"),
+            CompiledValue::FontFamily(GenericFamily::SansSerif)
+        );
+        assert_eq!(
+            compile_value(P::FontFamily, "Arial, sans-serif"),
+            CompiledValue::RawNoVar
+        );
+        assert_eq!(
+            compile_value(P::VerticalAlign, "middle"),
+            CompiledValue::Auto
         );
     }
 }
