@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use markup5ever::local_name;
 use rustc_hash::FxHashMap;
 use style::properties::ComputedValues;
 use style::selector_parser::PseudoElement;
@@ -312,7 +313,7 @@ impl<'a> Styles<'a> {
         if entry.role != role {
             entry.role = role;
         }
-        let flat = flat::needs_flat(el);
+        let flat = maybe_flat(el) && flat::needs_flat(el);
         if entry.flat != flat {
             entry.flat = flat;
         }
@@ -398,7 +399,7 @@ impl<'a> Styles<'a> {
             text: None,
             flags,
             pseudos: bits,
-            flat: flat::needs_flat(el),
+            flat: maybe_flat(el) && flat::needs_flat(el),
             keep: computed.clone(),
             seen,
         });
@@ -517,14 +518,19 @@ pub(super) fn pseudo_bits(pseudos: &style::data::EagerPseudoStyles) -> u8 {
     bits
 }
 
-const SPECIAL_NAMES: [&str; 17] = [
-    "audio", "button", "canvas", "embed", "fieldset", "iframe", "img", "input", "object",
-    "optgroup", "option", "rp", "rt", "select", "svg", "textarea", "video",
-];
-
-/// First letters and lengths of `SPECIAL_NAMES`, to reject most names without a search.
+/// First letters and lengths of the special names, to reject most names without a search.
 const SPECIAL_FIRST: u32 = 0x2e41_37;
 const SPECIAL_LENGTHS: u32 = 0x16c;
+
+/// Whether an element could need the flat tree: only `details`, `slot` or a shadow host can.
+/// The atom compare rejects the common elements without reading the name as a string, and
+/// `flat::needs_flat` stays the authority for the few that match.
+#[inline]
+fn maybe_flat(el: &ElementData) -> bool {
+    el.local_name == local_name!("details")
+        || el.local_name == local_name!("slot")
+        || el.shadow_root().is_some()
+}
 
 /// Elements whose boxes do not follow from their style alone.
 #[inline]
@@ -547,10 +553,30 @@ pub(super) fn is_special(el: &ElementData) -> bool {
     is_special_name(name)
 }
 
+/// The HTML names whose boxes do not follow from their style alone.
 #[cold]
 #[inline(never)]
 fn is_special_name(name: &str) -> bool {
-    SPECIAL_NAMES.binary_search(&name).is_ok()
+    matches!(
+        name,
+        "audio"
+            | "button"
+            | "canvas"
+            | "embed"
+            | "fieldset"
+            | "iframe"
+            | "img"
+            | "input"
+            | "object"
+            | "optgroup"
+            | "option"
+            | "rp"
+            | "rt"
+            | "select"
+            | "svg"
+            | "textarea"
+            | "video"
+    )
 }
 
 /// The element kind that made a box an island, as a condition key for the counts.
