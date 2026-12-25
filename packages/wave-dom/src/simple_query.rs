@@ -8,7 +8,7 @@ use style::values::AtomIdent;
 use crate::element::ElementData;
 use crate::flat_tree::skip_light_subtree;
 use crate::stylo_bridge::local_name_matches;
-use crate::{Document, NodeId};
+use crate::{Document, NodeId, NodeKind, TreeLinks, NO_PAYLOAD};
 
 /// Whether a selector may use `ident` without parsing it. Only ASCII identifiers qualify: escapes,
 /// non-ASCII and anything CSS might reject, such as a leading digit or `-`, still meet the parser.
@@ -121,6 +121,15 @@ fn tag_names(doc: &Document, tag: &str) -> (LocalName, LocalName) {
     (html, foreign)
 }
 
+/// The element payload of `links`, whose generation the walk already checked.
+#[inline]
+fn element_of<'a>(doc: &'a Document, links: &TreeLinks) -> Option<&'a ElementData> {
+    if links.kind != NodeKind::Element || links.payload_idx() == NO_PAYLOAD {
+        return None;
+    }
+    doc.elements.get(links.payload_idx())
+}
+
 /// The contents fragment that Stylo's query traversal walks in place of a template's children,
 /// which it does only with scripting on.
 fn queried_template_contents(doc: &Document, el: &ElementData) -> Option<NodeId> {
@@ -156,7 +165,7 @@ fn find_element(
             continue;
         };
         let links = doc.links(id)?;
-        let el = doc.element(id);
+        let el = element_of(doc, links);
         if el.is_some_and(|el| is_match(id, el)) {
             return Some(id);
         }

@@ -52,17 +52,22 @@ impl AttrReferences {
         };
         // An escape, a namespace, a comment or a function such as `var()` follows no plain name.
         let is_plain = rest
-            .chars()
-            .next()
-            .is_none_or(|ch| ch.is_ascii_whitespace() || matches!(ch, ')' | ','));
+            .as_bytes()
+            .first()
+            .copied()
+            .is_none_or(|byte| byte.is_ascii_whitespace() || matches!(byte, b')' | b','));
         if name.is_empty() || !is_plain {
             self.any = true;
             return;
         }
-        let name = name.to_ascii_lowercase().into_boxed_str();
-        if !self.names.contains(&name) {
-            self.names.push(name);
+        if self
+            .names
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(name))
+        {
+            return;
         }
+        self.names.push(name.to_ascii_lowercase().into_boxed_str());
     }
 
     pub(crate) fn extend(&mut self, other: Self) {

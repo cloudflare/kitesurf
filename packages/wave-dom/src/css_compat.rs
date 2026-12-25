@@ -102,11 +102,18 @@ impl SheetScan {
     /// Record the `attr(` at `pos`, the index of its parenthesis.
     #[inline]
     fn paren(&mut self, css: &str, pos: usize) {
-        let bytes = css.as_bytes();
-        let is_attr = pos >= 4 && bytes[pos - 4..pos].eq_ignore_ascii_case(b"attr");
-        if is_attr {
-            self.attr_references.add(&css[pos + 1..]);
+        let Some(start) = pos.checked_sub(4) else {
+            return;
+        };
+        let Some(&[a, t1, t2, r]) = css.as_bytes().get(start..pos) else {
+            return;
+        };
+        // Folding ASCII case with bit 5 matches `attr` exactly for these four letters.
+        let window = u32::from_le_bytes([a, t1, t2, r]) | 0x2020_2020;
+        if window != u32::from_le_bytes(*b"attr") {
+            return;
         }
+        self.attr_references.add(&css[pos + 1..]);
     }
 }
 
@@ -155,31 +162,56 @@ pub(crate) fn rewrite_legacy_widget_pseudo_rules(css: &str, thumb_at: &[usize]) 
     Some(out)
 }
 
+/// A selector with the first thumb pseudo-element removed, trimmed at both ends.
+fn strip_thumb(sel: &str) -> Option<(&str, &str)> {
+    for pseudo in THUMB_PSEUDOS {
+        let Some(pos) = sel.find(pseudo) else {
+            continue;
+        };
+        let left = &sel[..pos];
+        let right = &sel[pos + pseudo.len()..];
+        let (left, right) = trim_joined(left, right);
+        return (!left.is_empty() || !right.is_empty()).then_some((left, right));
+    }
+    None
+}
+
+/// Trim the ends of `left` and `right` as if they were joined into one string.
+fn trim_joined<'a>(left: &'a str, right: &'a str) -> (&'a str, &'a str) {
+    let (left, right) = if left.trim().is_empty() {
+        ("", right.trim_start())
+    } else {
+        (left.trim_start(), right)
+    };
+    if right.trim().is_empty() {
+        (left.trim_end(), "")
+    } else {
+        (left, right.trim_end())
+    }
+}
+
 fn process_rule(selector_list: &str, body: &str, extra: &mut String) {
-    let mut stripped: Vec<String> = Vec::new();
-    for sel in selector_list.split(',') {
-        let sel = sel.trim();
-        for pseudo in THUMB_PSEUDOS {
-            if let Some(pos) = sel.find(pseudo) {
-                let mut s = String::with_capacity(sel.len());
-                s.push_str(&sel[..pos]);
-                s.push_str(&sel[pos + pseudo.len()..]);
-                let s = s.trim();
-                if !s.is_empty() {
-                    stripped.push(s.to_string());
-                }
-                break;
-            }
-        }
-    }
-    if stripped.is_empty() {
-        return;
-    }
     let Some(color) = extract_background_color(body) else {
         return;
     };
+    let start = extra.len();
     extra.push('\n');
-    extra.push_str(&stripped.join(", "));
+    let mut first = true;
+    for sel in selector_list.split(',') {
+        let Some((left, right)) = strip_thumb(sel.trim()) else {
+            continue;
+        };
+        if !first {
+            extra.push_str(", ");
+        }
+        first = false;
+        extra.push_str(left);
+        extra.push_str(right);
+    }
+    if first {
+        extra.truncate(start);
+        return;
+    }
     extra.push_str(" { accent-color: ");
     extra.push_str(color);
     extra.push_str("; }");
