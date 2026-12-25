@@ -310,6 +310,16 @@ impl EvictedInlines {
         self.simple_unsorted = false;
     }
 
+    /// Drop what a walk recorded, keeping the room `simple` and the bitsets grew for.
+    fn reset(&mut self) {
+        self.simple.clear();
+        self.simple_max_height = 0.0;
+        self.simple_unsorted = false;
+        self.simple_queries = 0;
+        self.complex_ids.clear();
+        self.complex_subtrees.clear();
+    }
+
     fn shrink(&mut self) {
         self.simple.shrink_to_fit();
         self.complex_ids.shrink();
@@ -355,6 +365,11 @@ impl FragmentBits {
 
     fn is_empty(&self) -> bool {
         self.words.iter().all(|&word| word == 0)
+    }
+
+    /// Forget every id, keeping the room the words grew for.
+    fn clear(&mut self) {
+        self.words.clear();
     }
 
     fn shrink(&mut self) {
@@ -1702,6 +1717,7 @@ impl LayoutEngine {
             self.evicted_inlines = None;
             None
         };
+        let mut reuse = None;
         if let Some(mut cache) = cached {
             let mut candidates = Vec::new();
             let mut cut_columns = FxHashSet::default();
@@ -1733,10 +1749,11 @@ impl LayoutEngine {
             if reshaped == 0 {
                 return 0;
             }
+            reuse = Some(cache);
         }
         let mut cut_columns = FxHashSet::default();
         let mut candidates = Vec::new();
-        let mut cache = self.collect_tree_evicted(&mut cut_columns, &mut candidates);
+        let mut cache = self.collect_tree_evicted(reuse, &mut cut_columns, &mut candidates);
         let skipped = skip_giant && self.defer_giant_candidates(&mut candidates);
         if candidates.is_empty() {
             self.evicted_inlines = Some(cache);
@@ -2370,10 +2387,12 @@ impl LayoutEngine {
     #[inline(never)]
     fn collect_tree_evicted(
         &self,
+        reuse: Option<EvictedInlines>,
         cut_columns: &mut FxHashSet<FragmentId>,
         candidates: &mut Vec<ReshapeCandidate>,
     ) -> EvictedInlines {
-        let mut cache = EvictedInlines::default();
+        let mut cache = reuse.unwrap_or_default();
+        cache.reset();
         if !self.fragments.has_evicted() {
             return cache;
         }
