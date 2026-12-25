@@ -6,7 +6,7 @@
 
 use crate::box_builder::parse_table_span;
 use crate::box_tree::{BoxKind, BoxNode, BoxTree};
-use crate::context::{ConstraintSpace, ExclusionSpace, OuterHeights};
+use crate::context::{ConstraintSpace, ExclusionSpace, Fnv1a, OuterHeights};
 use crate::fc::block::{cell_block_sizing, ratio_border_box, solve_auto_margins};
 use crate::fc::replaced_oof::{attach_in_tree_order, place_oof_candidates, PlacedOof};
 use crate::fc::LayoutCtx;
@@ -548,7 +548,7 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
     fn basis(&self) -> f32 { self.space.pct_inline.unwrap_or(self.space.available.inline).max(0.0) }
     pub(crate) fn columns(&mut self, st: &Structure, col: Option<&Collapsed>, gap: f32, table_id: BoxId, fixed_layout: bool) -> Columns {
         let heights = if self.ctx.reads_free_height(self.space) { OuterHeights::All } else { OuterHeights::Percentages };
-        let mut hasher = rustc_hash::FxHasher::default();
+        let mut hasher = Fnv1a::new();
         table_id.hash(&mut hasher);
         fixed_layout.hash(&mut hasher);
         col.is_some().hash(&mut hasher);
