@@ -472,8 +472,9 @@ impl Records {
             return Err("chunk hole");
         }
         let old_root = *self.blocks.get(s).ok_or("old root")?;
+        let last_root = *self.blocks.get(e - 1).ok_or("old root")?;
         let new_root = *new.blocks.get(0).ok_or("new root")?;
-        if old_root.end != e || new_root.end != new_len {
+        if old_root.end > e || last_root.end != e || new_root.end != new_len {
             return Err("root");
         }
         let (p_s, p_e) = find_span(
