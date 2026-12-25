@@ -17,7 +17,9 @@ use wave_text::TextContext;
 use super::dirty::{self, Marks};
 use super::flat;
 use super::generated::{HAS_AFTER, HAS_BEFORE};
-use super::island::{preorder, BoxIdentity, Islands, KeepBand, NodeBoxes, OldLayout};
+use super::island::{
+    live_key, preorder, BoxIdentity, ColumnIslands, Islands, KeepBand, NodeBoxes, OldLayout,
+};
 use super::kept::Kept;
 use super::probe::{marked_below, NodeLookup};
 use super::record::{
@@ -125,6 +127,8 @@ pub(crate) struct RecordLayout {
     print_media: bool,
     /// Whether the box tree holds only the leaves that the old engine lays out.
     leaf_boxes: bool,
+    /// Compact fragments of column islands from the last layout.
+    column_islands: ColumnIslands,
     scratch: Box<FragScratch>,
 }
 
@@ -243,13 +247,15 @@ impl LayoutEngine {
             viewport.height,
             self.inline_keep_extent,
         );
+        let scratch = &mut *layout.scratch;
         let root = self.write_fragments(
             doc,
             text,
             &layout.records,
             viewport,
             &layout.box_ids,
-            &mut *layout.scratch,
+            scratch,
+            &mut layout.column_islands,
             missing,
             keep,
         )?;
@@ -309,11 +315,13 @@ impl LayoutEngine {
         viewport: PhysicalSize,
         box_ids: &NodeBoxes,
         scratch: &mut FragScratch,
+        column_islands: &mut ColumnIslands,
         missing: &[Option<Arc<BoxStyle>>],
         keep: KeepBand,
     ) -> Result<FragmentId, String> {
         self.fragments
             .reserve_fragments(records.blocks.len() as usize);
+        column_islands.begin_pass();
         let boxes = &self.boxes;
         let mut skip_until = 0u32;
         let mut root = None;
@@ -346,7 +354,17 @@ impl LayoutEngine {
                 };
                 if block.flags & (RECORD_ISLAND | RECORD_ATOMIC | RECORD_POSITIONED) != 0 {
                     match write_island_fragment(
-                        &mut ctx, boxes, doc, records, scratch, id, block, parent, viewport, keep,
+                        &mut ctx,
+                        boxes,
+                        doc,
+                        records,
+                        scratch,
+                        column_islands,
+                        id,
+                        block,
+                        parent,
+                        viewport,
+                        keep,
                         &mut root,
                     ) {
                         Ok(Some(frag)) => {
@@ -461,6 +479,7 @@ impl LayoutEngine {
                 return Err(refusal("root"));
             };
             order_children(&mut ctx, scratch);
+            column_islands.finish_pass(ctx.fragments);
             return Ok(root);
         }
     }
@@ -483,6 +502,7 @@ fn write_island_fragment(
     doc: &Document,
     records: &Records,
     scratch: &mut FragScratch,
+    column_islands: &mut ColumnIslands,
     id: u32,
     block: &BlockRecord,
     parent: Option<FragmentId>,
@@ -515,8 +535,36 @@ fn write_island_fragment(
     };
     keep.place(&mut space, record_y(records, id));
     let leaf_box = split_leaf_box(boxes, &scratch.splits, leaf_box);
-    let frag = ctx.layout(leaf_box, &space);
-    ctx.oof_candidates.clear();
+    let cached_key = column_island_key(boxes, block, leaf_box);
+    let mut copied = false;
+    let frag = match cached_key.and_then(|(node, box_id)| {
+        column_islands.copy_out(node, box_id, &space, &mut ctx.fragments)
+    }) {
+        Some(frag) => {
+            copied = true;
+            frag
+        }
+        None => {
+            let frag = ctx.layout(leaf_box, &space);
+            ctx.oof_candidates.clear();
+            if let Some((node, box_id)) = cached_key {
+                column_islands.miss();
+                let columns = ctx.fragments.get(frag).is_some_and(|fragment| {
+                    matches!(fragment.payload(), FragmentPayload::Columns(_))
+                });
+                if columns {
+                    column_islands.note(node, box_id, space.clone(), frag);
+                }
+            }
+            frag
+        }
+    };
+    if copied {
+        ctx.oof_candidates.clear();
+        if let Some((node, box_id)) = cached_key {
+            column_islands.note(node, box_id, space, frag);
+        }
+    }
     if block.parent != NO_RECORD {
         if let Some(fragment) = ctx.fragments.get_mut(frag) {
             fragment.border_rect.x = block.x;
@@ -533,6 +581,47 @@ fn write_island_fragment(
         }
     }
     Ok(Some(frag))
+}
+
+/// The key under which a column island's fragment is cached, when its flags allow it.
+fn column_island_key(
+    boxes: &BoxTree,
+    block: &BlockRecord,
+    leaf_box: BoxId,
+) -> Option<(NodeId, BoxId)> {
+    let skipped =
+        RECORD_ATOMIC | RECORD_POSITIONED | RECORD_ANONYMOUS | RECORD_BEFORE | RECORD_AFTER;
+    if block.flags & RECORD_ISLAND == 0 || block.flags & skipped != 0 || block.parent == NO_RECORD {
+        return None;
+    }
+    let node = boxes.get(leaf_box)?.node_id?;
+    (node == block.node).then_some((node, leaf_box))
+}
+
+/// Copy the old island measurements of unmarked leaves into the new records, so the sweep
+/// does not lay them out again.
+fn seed_live_memo(records: &mut Records, kept: &Kept, marks: &Marks, old: OldLayout<'_>) {
+    if kept.records.live_memo.is_empty() {
+        return;
+    }
+    for (record, box_id, space) in &kept.records.leaf_spaces {
+        if marks.bytes.get(*record as usize) != Some(&0) {
+            continue;
+        }
+        let Some(block) = kept.records.blocks.get(*record) else {
+            continue;
+        };
+        if block.flags & (RECORD_ISLAND | RECORD_ATOMIC | RECORD_POSITIONED) == 0 {
+            continue;
+        }
+        if old.boxes.get(*box_id).and_then(|node| node.node_id) != Some(block.node) {
+            continue;
+        }
+        let key = live_key(*box_id, space);
+        if let Some(&island) = kept.records.live_memo.get(&key) {
+            records.live_memo.insert(key, island);
+        }
+    }
 }
 
 /// Build, allocate and style one block fragment.
@@ -709,6 +798,7 @@ fn prepare_layout(
                 styles: None,
                 print_media: doc.is_print_media(),
                 leaf_boxes: layout.leaf_boxes,
+                column_islands: ColumnIslands::default(),
                 scratch,
             })
         }
@@ -724,6 +814,7 @@ fn prepare_layout(
             styles: None,
             print_media: doc.is_print_media(),
             leaf_boxes: false,
+            column_islands: ColumnIslands::default(),
             scratch: Box::default(),
         }),
     }
@@ -762,6 +853,14 @@ fn layout_phase<'a>(
     let mut records = Records::default();
     let mut updated = false;
     let mut since = since;
+    match since {
+        Since::Marked(marked) if marked.counters => layout.column_islands.clear(),
+        Since::Marked(marked) => layout
+            .column_islands
+            .retain_unmarked(&layout.records, marked),
+        Since::Unknown => layout.column_islands.clear(),
+        Since::Unchanged => {}
+    }
     if let Since::Marked(marked) = since {
         if update::apply(
             &mut layout.records,
@@ -1169,6 +1268,9 @@ fn run_sweep<'a>(
     since: Since<'_>,
     width_store: &mut WidthStore,
 ) -> Result<(), String> {
+    if let Since::Marked(marked) = since {
+        seed_live_memo(records, kept, marked, old);
+    }
     let mut islands = Islands::new(old);
     let mut state = State::default();
     let (done, refusal) = {

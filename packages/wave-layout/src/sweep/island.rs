@@ -5,12 +5,16 @@
 //! Sizes and effects of what the sweep does not lay out itself. A live leaf is laid out with its
 //! stored constraint space; the probe's old layout is only compared with, after the sweep.
 
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use wave_dom::{Document, NodeId};
 
+use super::dirty::Marks;
 use super::flow::Strut;
+use super::probe::NodeLookup;
+use super::walk::Records;
 use crate::box_tree::BoxTree;
-use crate::context::ConstraintSpace;
+use crate::context::{ConstraintSpace, OuterHeights};
 use crate::fragment::FragmentTree;
 use crate::geometry::PhysicalRect;
 use crate::BoxId;
@@ -316,5 +320,140 @@ pub(super) struct Islands<'a> {
 impl<'a> Islands<'a> {
     pub(super) fn new(layout: OldLayout<'a>) -> Self {
         Self { layout, used: 0 }
+    }
+}
+
+/// The key of a live island layout: its box and the constraints that its layout reads.
+pub(super) fn live_key(id: BoxId, space: &ConstraintSpace) -> (BoxId, u64) {
+    let heights = if space.quirks_mode || space.writing_mode.is_vertical() {
+        OuterHeights::All
+    } else {
+        OuterHeights::Percentages
+    };
+    (id, space.layout_cache_hash(heights))
+}
+
+/// Column islands split their lines into fresh ranges on every layout. Keep their compact
+/// fragment subtrees so a later layout of an unchanged island copies one instead of laying it
+/// out again.
+#[derive(Debug, Default)]
+pub(super) struct ColumnIslands {
+    tree: FragmentTree,
+    entries: FxHashMap<(NodeId, BoxId), CachedColumns>,
+    seen: Vec<SeenColumns>,
+    rebuild: bool,
+}
+
+#[derive(Debug)]
+struct CachedColumns {
+    root: FragmentId,
+    space: ConstraintSpace,
+}
+
+#[derive(Debug)]
+struct SeenColumns {
+    key: (NodeId, BoxId),
+    root: FragmentId,
+    space: ConstraintSpace,
+}
+
+impl ColumnIslands {
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.tree.clear();
+        self.seen.clear();
+        self.rebuild = false;
+    }
+
+    /// Drop cached islands that the edit marked dirty or that no old record holds any more.
+    pub(super) fn retain_unmarked(&mut self, records: &Records, marks: &Marks) {
+        let lookup = NodeLookup::new(records);
+        let before = self.entries.len();
+        self.entries
+            .retain(|&(node, _), _| lookup.get(node).is_some_and(|index| !marks.marked(index)));
+        if self.entries.len() != before {
+            self.rebuild = true;
+        }
+    }
+
+    pub(super) fn begin_pass(&mut self) {
+        self.seen.clear();
+    }
+
+    /// Copy the cached island into `dest` when it was laid out in the same constraints.
+    pub(super) fn copy_out(
+        &self,
+        node: NodeId,
+        box_id: BoxId,
+        space: &ConstraintSpace,
+        dest: &mut FragmentTree,
+    ) -> Option<FragmentId> {
+        let entry = self.entries.get(&(node, box_id))?;
+        if entry.space != *space {
+            return None;
+        }
+        let (root, mapping) = dest.copy_subtree_from(&self.tree, entry.root)?;
+        dest.keep_copied_layouts(&self.tree, |id| {
+            mapping
+                .iter()
+                .find_map(|&(old, new)| (old == id).then_some(new))
+        });
+        Some(root)
+    }
+
+    /// Remember that an island was laid out again and needs its compact copy stored.
+    pub(super) fn miss(&mut self) {
+        self.rebuild = true;
+    }
+
+    /// Record the new fragment of a column island for this pass.
+    pub(super) fn note(
+        &mut self,
+        node: NodeId,
+        box_id: BoxId,
+        space: ConstraintSpace,
+        root: FragmentId,
+    ) {
+        self.seen.push(SeenColumns {
+            key: (node, box_id),
+            root,
+            space,
+        });
+    }
+
+    /// Rebuild the compact copy from the new tree when an island was laid out or dropped.
+    pub(super) fn finish_pass(&mut self, fragments: &mut FragmentTree) {
+        if !self.rebuild {
+            self.seen.clear();
+            return;
+        }
+        self.tree.clear();
+        self.entries.clear();
+        if !self.seen.is_empty() {
+            fragments.index_for_copies();
+            for seen in self.seen.drain(..) {
+                let Some((root, mapping)) = self.tree.copy_subtree_from(fragments, seen.root)
+                else {
+                    continue;
+                };
+                self.tree.keep_copied_layouts(fragments, |id| {
+                    mapping
+                        .iter()
+                        .find_map(|&(old, new)| (old == id).then_some(new))
+                });
+                self.entries.insert(
+                    seen.key,
+                    CachedColumns {
+                        root,
+                        space: seen.space,
+                    },
+                );
+            }
+            self.tree.index_for_copies();
+            self.tree.drop_undo_log();
+        } else {
+            self.seen.clear();
+        }
+        self.rebuild = false;
     }
 }
