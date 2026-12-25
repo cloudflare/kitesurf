@@ -579,7 +579,7 @@ impl Parser<'_> {
             | TokenKind::String
             | TokenKind::TemplateNoSub
             | TokenKind::TemplateHead
-            | TokenKind::RegExp { .. } => true,
+            | TokenKind::RegExp => true,
             TokenKind::Keyword(k) => matches!(
                 k,
                 Kw::This

@@ -6,7 +6,6 @@
 //! Falls back to the normal parser without mutating state on any mismatch.
 
 use super::super::ast::{ArrayElem, ExprId, ExprKind};
-use super::super::lexer::LexerState;
 use super::super::Parser;
 use crate::compiler::bytecode::{CONST_ARRAY_MIN_LEN, ConstArray};
 use crate::error::Span;
@@ -367,7 +366,7 @@ impl Parser<'_> {
                 .push_const_array(array, Span::new(start, end as u32));
             (expr, end)
         };
-        self.lexer.restore(LexerState { pos: end as u32 });
+        self.lexer.seek(end as u32);
         self.prev_end = end as u32;
         self.lexer.next_token_into(&mut self.cur)?;
         Ok(Some(expr))

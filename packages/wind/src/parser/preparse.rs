@@ -4,11 +4,13 @@
 
 //! Zero-AST preparser for deferred function bodies.
 
-use memchr::memchr;
+use memchr::{memchr, memchr2};
 use smallvec::SmallVec;
 
 use super::ast::Range;
-use super::lexer::{Kw, Punct, TokenKind};
+use super::lexer::{
+    Kw, Punct, TokenKind, find_block_comment_end, swar_prescan_skip, swar_string_stop_len,
+};
 use super::pattern::{BoundName, FormalParams};
 use super::skip_scan::is_immediately_invoked;
 use super::{FuncContext, PError, PResult, Parser};
@@ -251,6 +253,10 @@ fn skip_string_bytes(bytes: &[u8], start: usize) -> usize {
     let quote = bytes[start];
     let mut pos = start + 1;
     while pos < bytes.len() {
+        pos += swar_string_stop_len(&bytes[pos..], quote);
+        if pos >= bytes.len() {
+            break;
+        }
         match bytes[pos] {
             b'\\' => pos = (pos + 2).min(bytes.len()),
             b if b == quote || b == b'\n' || b == b'\r' => return pos + 1,
@@ -331,21 +337,12 @@ fn skip_regex_bytes(bytes: &[u8], pos: usize) -> usize {
 fn skip_slash_bytes(bytes: &[u8], open_brace: usize, pos: usize) -> usize {
     match bytes.get(pos + 1) {
         Some(&b'/') => {
-            let mut i = pos + 2;
-            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
-                i += 1;
-            }
-            i
+            let rest = &bytes[pos + 2..];
+            pos + 2 + memchr2(b'\n', b'\r', rest).unwrap_or(rest.len())
         }
         Some(&b'*') => {
-            let mut i = pos + 2;
-            while i + 1 < bytes.len() {
-                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    return i + 2;
-                }
-                i += 1;
-            }
-            bytes.len()
+            let body = &bytes[pos + 2..];
+            find_block_comment_end(body).map_or(bytes.len(), |rel| pos + 2 + rel + 2)
         }
         _ if slash_starts_regex(bytes, open_brace, pos) => skip_regex_bytes(bytes, pos),
         _ => pos + 1,
@@ -403,6 +400,10 @@ fn prescan_should_preparse(source: &str, open_brace: usize, min: usize, can_be_i
             };
             pos = next;
             continue;
+        }
+        pos = swar_prescan_skip(bytes, pos, limit);
+        if pos >= limit {
+            break;
         }
         match bytes[pos] {
             b'{' => {

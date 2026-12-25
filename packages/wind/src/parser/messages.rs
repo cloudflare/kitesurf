@@ -71,7 +71,7 @@ impl Parser<'_> {
             | TokenKind::TemplateHead
             | TokenKind::TemplateMiddle
             | TokenKind::TemplateTail => "Unexpected template string".to_owned(),
-            TokenKind::RegExp { .. } => "Unexpected regular expression".to_owned(),
+            TokenKind::RegExp => "Unexpected regular expression".to_owned(),
             TokenKind::Punct(sign) => join_parts(&["Unexpected token '", punct_name(sign), "'"]),
         };
         PError::syntax(message, token.span)

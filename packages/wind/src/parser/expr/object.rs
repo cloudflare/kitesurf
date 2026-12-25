@@ -139,10 +139,8 @@ impl Parser<'_> {
                 };
                 PropKey::String(self.arena.intern_str(&name))
             }
-            TokenKind::Number {
-                value,
-                legacy_octal,
-            } => {
+            TokenKind::Number { legacy_octal } => {
+                let value = self.lexer.number_value;
                 self.reject_legacy_octal(legacy_octal, token.span)?;
                 self.bump()?;
                 PropKey::Number(value)
