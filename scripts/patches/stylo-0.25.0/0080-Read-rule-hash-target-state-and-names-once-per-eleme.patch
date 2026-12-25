@@ -29,6 +29,8 @@ instead of inlining the vtable dispatch and prefix write, and implement ToCss
 and ToTyped for fieldless keyword enums through one shared Debug-name converter
 and TypedValue push helper instead of per-variant generated keyword arms.
 
+Keep RelevantAttributes as a ThinVec so cached revalidation slots stay 8 bytes inline.
+
 Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
 ---
  applicable_declarations.rs                    |   2 +-
@@ -59,10 +61,10 @@ Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
  rule_cache.rs                                 |   3 +-
  rule_collector.rs                             |  72 ++-
  rule_tree/mod.rs                              | 203 ++++---
- selector_map.rs                               | 568 +++++++++++++++---
+ selector_map.rs                               | 563 +++++++++++++++---
  servo/selector_parser.rs                      |  21 +-
  sharing/checks.rs                             |   2 +-
- sharing/mod.rs                                | 334 ++++++----
+ sharing/mod.rs                                | 334 +++++++----
  style_resolver.rs                             | 198 ++++--
  stylesheets/container_rule.rs                 |   6 +
  stylesheets/scope_rule.rs                     |  94 ++-
@@ -107,7 +109,7 @@ Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
  values/specified/text.rs                      |  97 +--
  values/specified/transform.rs                 |   4 +-
  values/specified/ui.rs                        |  48 +-
- 76 files changed, 2949 insertions(+), 972 deletions(-)
+ 76 files changed, 2945 insertions(+), 971 deletions(-)
 
 diff --git a/applicable_declarations.rs b/applicable_declarations.rs
 index b8de844..399b440 100644
@@ -2234,7 +2236,7 @@ index c6bd802..8bda15f 100644
 
      /// Insert the given rules, that must be in proper order by specifity, and
 diff --git a/selector_map.rs b/selector_map.rs
-index 3fab5c7..0c8dde2 100644
+index 3fab5c7..a67338e 100644
 --- a/selector_map.rs
 +++ b/selector_map.rs
 @@ -16,6 +16,7 @@ use crate::stylist::{
@@ -2245,19 +2247,7 @@ index 3fab5c7..0c8dde2 100644
  use crate::{Atom, LocalName, Namespace, ShrinkIfNeeded, WeakAtom};
  use dom::ElementState;
  use hashbrown::hash_map;
-@@ -38,7 +39,10 @@ pub struct PrecomputedHasher {
- }
-
- /// A vector of relevant attributes, that can be useful for revalidation.
--pub type RelevantAttributes = thin_vec::ThinVec<LocalName>;
-+///
-+/// Inline storage keeps the common few-attribute case allocation-free; this is
-+/// built for every revalidated element.
-+pub type RelevantAttributes = SmallVec<[LocalName; 4]>;
-
- /// This is a set of pseudo-classes that are both relatively-rare (they don't
- /// affect most elements by default) and likely or known to have global rules
-@@ -268,6 +272,25 @@ impl<T> SelectorMap<T> {
+@@ -268,6 +269,25 @@ impl<T> SelectorMap<T> {
          self.non_empty_mask == 0
      }
 
@@ -2283,7 +2273,7 @@ index 3fab5c7..0c8dde2 100644
      #[inline(always)]
      fn lookup_id_rules<E: TElement>(
          &self,
-@@ -277,10 +300,7 @@ impl<T> SelectorMap<T> {
+@@ -277,10 +297,7 @@ impl<T> SelectorMap<T> {
          #[cfg(feature = "servo")]
          {
              let id = element.id_str()?;
@@ -2295,7 +2285,7 @@ index 3fab5c7..0c8dde2 100644
          }
          #[cfg(feature = "gecko")]
          {
-@@ -288,6 +308,25 @@ impl<T> SelectorMap<T> {
+@@ -288,6 +305,25 @@ impl<T> SelectorMap<T> {
          }
      }
 
@@ -2321,7 +2311,7 @@ index 3fab5c7..0c8dde2 100644
      #[inline(always)]
      fn id_str_may_match(&self, id: &str) -> bool {
          let (len_bit, first_bit) = id_masks(id);
-@@ -321,6 +360,92 @@ impl<T> SelectorMap<T> {
+@@ -321,6 +357,92 @@ impl<T> SelectorMap<T> {
      pub fn len(&self) -> usize {
          self.count
      }
@@ -2414,7 +2404,7 @@ index 3fab5c7..0c8dde2 100644
  }
 
  impl SelectorMap<Rule> {
-@@ -332,6 +457,7 @@ impl SelectorMap<Rule> {
+@@ -332,6 +454,7 @@ impl SelectorMap<Rule> {
          &'a self,
          element: E,
          rule_hash_target: E,
@@ -2422,7 +2412,7 @@ index 3fab5c7..0c8dde2 100644
          matching_rules_list: &mut ApplicableDeclarationList<'a>,
          matching_context: &mut MatchingContext<E::Impl>,
          cascade_level: CascadeLevel,
-@@ -346,50 +472,56 @@ impl SelectorMap<Rule> {
+@@ -346,50 +469,56 @@ impl SelectorMap<Rule> {
          }
 
          let quirks_mode = matching_context.quirks_mode();
@@ -2504,7 +2494,7 @@ index 3fab5c7..0c8dde2 100644
              }
          }
 
-@@ -399,37 +531,128 @@ impl SelectorMap<Rule> {
+@@ -399,37 +528,128 @@ impl SelectorMap<Rule> {
                      return;
                  }
                  if let Some(rules) = self.attribute_hash.get(name) {
@@ -2596,12 +2586,12 @@ index 3fab5c7..0c8dde2 100644
 +            && self.local_name_hash.get(facts.local_name).is_some()
 +        {
 +            return true;
-+        }
+         }
 +        if (mask & BUCKET_RARE_PSEUDO) != 0
 +            && facts.state.intersects(RARE_PSEUDO_CLASS_STATES)
 +        {
 +            return true;
-         }
++        }
 +        if (mask & BUCKET_NAMESPACE) != 0 && self.namespace_hash.get(facts.namespace).is_some() {
 +            return true;
 +        }
@@ -2643,7 +2633,7 @@ index 3fab5c7..0c8dde2 100644
      }
 
      /// Adds rules in `rules` that match `element` to the `matching_rules` list.
-@@ -444,30 +667,35 @@ impl SelectorMap<Rule> {
+@@ -444,30 +664,35 @@ impl SelectorMap<Rule> {
      ) where
          E: TElement,
      {
@@ -2694,7 +2684,7 @@ index 3fab5c7..0c8dde2 100644
                  }
                  matching_rules.push(rule.to_applicable_declaration_block(
                      cascade_level,
-@@ -478,6 +706,56 @@ impl SelectorMap<Rule> {
+@@ -478,6 +703,56 @@ impl SelectorMap<Rule> {
              return;
          }
 
@@ -2751,7 +2741,7 @@ index 3fab5c7..0c8dde2 100644
          for rule in rules {
              if rule.scope_condition_id == ScopeConditionId::none()
                  && rule.container_condition_id == ContainerConditionId::none()
-@@ -921,12 +1199,15 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+@@ -921,12 +1196,15 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
          // The filter is loop-invariant: hoist it so the common path pays no
          // `Option` test per entry.
          let Some(filter) = matching_context.bloom_filter else {
@@ -2771,7 +2761,7 @@ index 3fab5c7..0c8dde2 100644
          for entry in bucket {
              // Only selectors with a pseudo-element part have a non-zero offset,
              // and those cannot be rejected by the ancestor bloom filter here.
-@@ -934,6 +1215,29 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+@@ -934,6 +1212,29 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
                  selectors_matched.push(false);
                  continue;
              }
@@ -2801,7 +2791,7 @@ index 3fab5c7..0c8dde2 100644
              selectors_matched
                  .push(entry.matches_for_revalidation_after_bloom(element, matching_context));
          }
-@@ -944,12 +1248,13 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+@@ -944,12 +1245,13 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
      ///
      /// The per-entry loop lives in `match_revalidation_slice` so this dispatch
      /// stays small and does not get eight loop copies.
@@ -2817,7 +2807,7 @@ index 3fab5c7..0c8dde2 100644
          matching_context: &mut MatchingContext<E::Impl>,
          selectors_matched: &mut SmallBitVec,
      ) {
-@@ -969,55 +1274,39 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+@@ -969,55 +1271,39 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
              };
          }
 
@@ -2891,7 +2881,7 @@ index 3fab5c7..0c8dde2 100644
              if self.local_name_bloom_may_match(local_name)
                  && let Some(v) = self.local_name_hash.get(local_name)
              {
-@@ -1026,13 +1315,13 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+@@ -1026,13 +1312,13 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
          }
 
          if (mask & BUCKET_NAMESPACE) != 0
@@ -2907,7 +2897,7 @@ index 3fab5c7..0c8dde2 100644
          {
              visit!(&self.rare_pseudo_classes);
          }
-@@ -1041,6 +1330,80 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+@@ -1041,6 +1327,80 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
              visit!(&self.other);
          }
      }
@@ -2988,7 +2978,7 @@ index 3fab5c7..0c8dde2 100644
  }
 
  #[derive(PartialEq)]
-@@ -1446,7 +1809,16 @@ impl<V> MaybeCaseInsensitiveHashMap<Atom, V> {
+@@ -1446,7 +1806,16 @@ impl<V> MaybeCaseInsensitiveHashMap<Atom, V> {
          if self.0.is_empty() {
              return None;
          }
