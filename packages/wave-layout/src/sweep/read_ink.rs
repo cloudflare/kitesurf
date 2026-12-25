@@ -4,6 +4,8 @@
 
 //! Ink rectangles read from the sweep's records: a sure bound on what a box paints.
 
+use std::cell::OnceCell;
+
 use wave_dom::{Document, NodeId};
 
 use super::read::{RecordPiece, RecordView};
@@ -192,10 +194,12 @@ fn moved(view: RecordView<'_>, id: u32, child: &BlockRecord, rect: PhysicalRect)
     query::rect(child.x + rect.x, child.y + rect.y, rect.width, rect.height)
 }
 
-/// Ink answers for all records, built once in a backward pass over the record list.
+/// Ink answers for all records, built once lazily in a backward pass over the record list.
 pub(crate) struct InkAnswers<'a> {
+    doc: &'a Document,
     records: &'a Records,
-    rects: Vec<PhysicalRect>,
+    view: RecordView<'a>,
+    rects: OnceCell<Vec<PhysicalRect>>,
 }
 
 struct Build<'a> {
@@ -321,6 +325,16 @@ fn paragraph_ink(
 
 impl<'a> InkAnswers<'a> {
     pub(crate) fn new(doc: &'a Document, records: &'a Records, view: RecordView<'a>) -> Self {
+        Self {
+            doc,
+            records,
+            view,
+            rects: OnceCell::new(),
+        }
+    }
+
+    fn build_rects(&self) -> Vec<PhysicalRect> {
+        let (doc, records, view) = (self.doc, self.records, self.view);
         let build = Build { doc, records, view };
         let style_count = view.style_count();
         let mut style_inks: Vec<Option<StyleInk>> = vec![None; style_count];
@@ -476,7 +490,7 @@ impl<'a> InkAnswers<'a> {
                 }
             }
         }
-        Self { records, rects }
+        rects
     }
 
     pub(crate) fn ink(&self, piece: RecordPiece) -> Option<PhysicalRect> {
@@ -484,7 +498,8 @@ impl<'a> InkAnswers<'a> {
         if block.flags & RECORD_DEAD != 0 {
             return None;
         }
-        self.rects
+        let rects = self.rects.get_or_init(|| self.build_rects());
+        rects
             .get(piece.0 as usize)
             .copied()
             .or_else(|| Some(border_rect(block)))

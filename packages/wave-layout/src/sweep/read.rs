@@ -893,9 +893,8 @@ impl<'a> RecordRead<'a> {
         RecordView::new(self.doc, self.styles, self.records, self.index, None)
     }
 
-    pub(super) fn transform(&self, view: RecordView<'a>) -> &RecordTransform<'a> {
-        self.transform
-            .get_or_init(|| RecordTransform::new(self.doc, view, self.records, self.index))
+    pub(super) fn transform(&self, view: RecordView<'a>) -> RecordTransform<'a> {
+        RecordTransform::new(self.doc, view, self.records, self.index)
     }
 
     /// The box kind of a record piece, from its node, style and children.

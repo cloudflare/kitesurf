@@ -50,7 +50,7 @@ pub(crate) struct ScrollView<'a, 't> {
     view: RecordView<'a>,
     finder: RefCell<Option<LineFinder<'t>>>,
     band: RefCell<Band>,
-    ink: OnceCell<InkAnswers<'a>>,
+    ink: InkAnswers<'a>,
     paragraph_index: OnceCell<Vec<(u32, u32)>>,
     styles: RefCell<Option<Box<StylesCache>>>,
 }
@@ -97,15 +97,14 @@ impl<'a, 't> ScrollView<'a, 't> {
             view,
             finder: RefCell::new(finder),
             band: RefCell::new(Band::default()),
-            ink: OnceCell::new(),
+            ink: InkAnswers::new(doc, records, view),
             paragraph_index: OnceCell::new(),
             styles: RefCell::new(None),
         }
     }
 
     fn ink(&self) -> &InkAnswers<'a> {
-        self.ink
-            .get_or_init(|| InkAnswers::new(self.doc, self.records, self.view))
+        &self.ink
     }
 
     fn paragraph_index(&self) -> &[(u32, u32)] {
