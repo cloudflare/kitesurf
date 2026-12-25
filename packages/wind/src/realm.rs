@@ -92,6 +92,8 @@ pub struct Intrinsics {
     pub array_iterator_shape: Option<crate::value::ShapeId>,
     pub map_proto: Option<ObjectId>,
     pub set_proto: Option<ObjectId>,
+    pub weak_map_proto: Option<ObjectId>,
+    pub weak_set_proto: Option<ObjectId>,
     pub map_entries: Option<ObjectId>,
     pub set_values: Option<ObjectId>,
     pub map_iterator: IteratorIds,
@@ -159,6 +161,24 @@ impl PromiseIntrinsics {
 }
 
 impl Intrinsics {
+    pub(crate) fn is_rooted_proto(&self, id: ObjectId) -> bool {
+        [
+            self.object_proto,
+            self.array_proto,
+            self.map_proto,
+            self.set_proto,
+            self.weak_map_proto,
+            self.weak_set_proto,
+            self.function_proto,
+            self.regexp_proto,
+            self.data_view_proto,
+            self.array_buffer_proto,
+            self.promise.proto,
+            self.generator.proto,
+        ]
+        .contains(&Some(id))
+    }
+
     /// Visits every intrinsic object id so that the collector keeps all of them alive.
     pub fn visit_roots(&self, visit: &mut impl FnMut(ObjectId)) {
         let Intrinsics {
@@ -201,6 +221,8 @@ impl Intrinsics {
             array_iterator_shape: _,
             map_proto,
             set_proto,
+            weak_map_proto,
+            weak_set_proto,
             map_entries,
             set_values,
             map_iterator,
@@ -256,6 +278,8 @@ impl Intrinsics {
             array_values,
             map_proto,
             set_proto,
+            weak_map_proto,
+            weak_set_proto,
             map_entries,
             set_values,
             iterator_self,

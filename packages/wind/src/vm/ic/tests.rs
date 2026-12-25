@@ -169,6 +169,110 @@ fn a_collection_does_not_cost_a_site_its_cache() {
 /// `length` on an ordinary dictionary is an own data property, unlike the ones arrays and
 /// typed arrays take from their elements.
 #[test]
+fn proto_shortcut_and_string_member_direct_calls_and_invalidation() {
+    let mut engine = Engine::new().expect("engine");
+    let source = r#"(function () {
+        var m = new Map(), k = {}, wm = new WeakMap([[k, 7]]);
+        var t = "hello world", arr = [10, 20, 30, 40], o = { a: 1, b: 2 };
+        var acc = 0;
+        for (var i = 0; i < 6; i++) {
+            m.set(i % 3, i);
+            acc += m.get(i % 3);
+            acc += wm.get(k);
+            acc += t.charCodeAt(i % 11);
+            acc += arr.indexOf(30);
+            acc += arr.slice(1).length;
+            acc += o.hasOwnProperty("b") ? 1 : 0;
+            acc += "a,b,c".split(",").length;
+            acc += t.indexOf("lo");
+            acc += Math.clz32(i);
+        }
+        var miss1 = o.hasOwnProperty({ toString() { return "a"; } });
+        var miss2 = arr.slice(0, { valueOf() { return 2; } }).join(",");
+        var o2 = { a: 1, b: 2 };
+        Object.setPrototypeOf(o2, { hasOwnProperty() { return 42; } });
+        function own(x) { return x.hasOwnProperty("a"); }
+        own(o);
+        var same = own(o2);
+        var savedHas = Object.prototype.hasOwnProperty;
+        Object.prototype.hasOwnProperty = () => false;
+        var mutatedHas = o.hasOwnProperty("b");
+        Object.prototype.hasOwnProperty = savedHas;
+        var restoredHas = o.hasOwnProperty("b");
+        var savedIndex = String.prototype.indexOf;
+        String.prototype.indexOf = () => 99;
+        var mutatedIndex = t.indexOf("lo");
+        String.prototype.indexOf = savedIndex;
+        var idx = [
+            "hello world".indexOf("world"),
+            "hello world".indexOf("o", 5),
+            "hello world".indexOf("o", -5),
+            "hello world".indexOf("o", 99),
+            "hello world".indexOf("o", undefined),
+            "hello world".indexOf("o", 4.9),
+            "hello world".indexOf(""),
+            "hello world".indexOf("z"),
+            "undefined".indexOf(),
+        ].join(",");
+        var clz = [
+            Math.clz32(0),
+            Math.clz32(1),
+            Math.clz32(-1),
+            Math.clz32(0x80000000),
+            Math.clz32(NaN),
+            Math.clz32(Infinity),
+            Math.clz32(-0),
+            Math.clz32(4294967296),
+            Math.clz32(),
+            Math.clz32(null),
+            Math.clz32(true),
+            Math.clz32(false),
+            Math.clz32({ valueOf() { return 16; } }),
+        ].join(",");
+        const mut = { m(x) { return x + 10; } };
+        var order = mut.m({ valueOf() { mut.m = () => 99; return 1; } } % 5);
+        return [
+            acc, miss1, miss2, same, mutatedHas, restoredHas,
+            mutatedIndex, idx, clz, order,
+        ].join("|");
+    })()"#;
+    assert_eq!(
+        run(&mut engine, source),
+        "874|true|10,20|42|false|true|99|6,7,4,-1,4,4,0,-1,0|".to_owned()
+            + "32,31,0,0,32,32,32,32,32,32,31,32,27|11"
+    );
+    if !cfg!(feature = "gc_zeal") {
+        let mut engine = Engine::new().expect("engine");
+        run(
+            &mut engine,
+            "var o = { a: 1 }, arr = [1, 2, 3, 4], m = new Map(), k = {}, \
+             wm = new WeakMap([[k, 7]]), t = \"hello world\"; \
+             function spinObj(n) { var s = 0; for (var i = 0; i < n; i++) { \
+                 m.set(i % 3, i); \
+                 s += m.get(i % 3) + wm.get(k) + getBoth(m, k) + getBoth(wm, k) + \
+                     arr.indexOf(2) + (o.hasOwnProperty(\"a\") ? 1 : 0) + Math.clz32(i); \
+             } return s; } \
+             function spinStr(n) { var s = 0; for (var i = 0; i < n; i++) { \
+                 s += t.indexOf(\"lo\"); \
+             } return s; } \
+             function getBoth(c, key) { return c.get(key); } \
+             m.set(k, 5); getBoth(m, k); getBoth(wm, k);",
+        );
+        run(&mut engine, "spinObj(4); spinStr(4)");
+        engine
+            .realm_mut()
+            .vm
+            .collect_garbage(&mut crate::DefaultHost);
+        run(&mut engine, "spinStr(1)");
+        let read_before = total(Event::ReadMiss);
+        let builtin_before = total(Event::BuiltinCall);
+        run(&mut engine, "spinObj(8); spinStr(8)");
+        assert_eq!(total(Event::ReadMiss), read_before);
+        assert_eq!(total(Event::BuiltinCall), builtin_before);
+    }
+}
+
+#[test]
 fn dictionary_length_stays_on_the_fast_path() {
     let cases = [
         (

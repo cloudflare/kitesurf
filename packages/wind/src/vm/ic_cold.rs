@@ -14,7 +14,9 @@ use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 
-use super::ic::{Entered, Found, answered_by_kind, describe, find, may_add, may_have_accessor, watch};
+use super::ic::{
+    Entered, Found, NO_HOLDER, answered_by_kind, describe, find, may_add, may_have_accessor, watch,
+};
 use super::call::{call_getter, enter_get, enter_get_direct, enter_getter, enter_set, enter_setter};
 use super::call_cold::is_private_atom;
 use super::frame::METHOD_GET_DST;
@@ -122,7 +124,11 @@ pub(super) fn add_pic_entry(
     cache: InlineCache,
     entry: PicEntry,
 ) -> InlineCache {
-    let current = make_entry(cache.shape, cache.slot_or_pic(), cache.aux());
+    let current = if cache.kind() == IcKind::ProtoShortcut {
+        make_entry(cache.shape, NO_HOLDER.0, pack_kind(IcKind::ProtoConst))
+    } else {
+        make_entry(cache.shape, cache.slot_or_pic(), cache.aux())
+    };
     let single = match cache.kind() {
         // Starting over with a new table would leak one each time the site filled it again.
         // A full site stays full, and named reads go through the shared lookup instead.
@@ -132,6 +138,7 @@ pub(super) fn add_pic_entry(
         | IcKind::StringLength
         | IcKind::StringMember
         | IcKind::NumberMember => true,
+        IcKind::ProtoShortcut => cache.shape == entry.shape(),
         IcKind::Polymorphic => false,
         _ => same_case(&current, &entry),
     };
@@ -533,7 +540,10 @@ fn fill_primitive_member(
     {
         watch(vm, start, Some(start));
         next.shape = ShapeId(vm.heap.shapes.global_proto_epoch() as u32);
-        next.set_slot_aux(callee.raw(), InlineCache::pack_aux(kind, 1));
+        let sc = super::call::native_shortcut_id(vm, callee);
+        let sc_byte = if (2..=255).contains(&sc) { sc } else { 0 };
+        let aux = pack_kind(kind) | (1 << 8) | (sc_byte << 16);
+        next.set_slot_aux(callee.raw(), aux);
     }
     next
 }
@@ -567,6 +577,7 @@ fn get_prop_ic_with(
         index: ic_index,
         cache,
     };
+    let for_method = dest.is_some_and(|d| d >= METHOD_GET_DST);
     if let Some(id) = obj.as_string()
         && cache.atom == Atom::LENGTH
     {
@@ -611,8 +622,41 @@ fn get_prop_ic_with(
                 let fresh = load_ic(vm, chunk, ic_index).unwrap_or(cache);
                 let header = vm.heap.header(id);
                 if let Some(entry) = describe_get(vm, id, header, fresh.atom) {
-                    let next = add_pic_entry(vm, chunk, fresh, entry);
-                    ic.store(vm, next);
+                    let cached_proto = ((fresh.slot_aux >> 16) & 0xFFFF) as u32;
+                    let can_shortcut = for_method
+                        && entry_kind(&entry) == IcKind::ProtoConst
+                        && header.proto.is_some_and(|p| {
+                            p.raw() <= u16::MAX as u32
+                                && vm.intrinsics.is_rooted_proto(p)
+                                && (fresh.kind() == IcKind::Uninitialized
+                                    || (fresh.kind() == IcKind::ProtoShortcut
+                                        && fresh.shape == header.shape
+                                        && cached_proto == p.raw()))
+                        });
+                    let demote = fresh.kind() == IcKind::ProtoShortcut
+                        && fresh.shape == header.shape
+                        && entry_kind(&entry) == IcKind::ProtoConst;
+                    let fallback = if demote {
+                        make_entry(header.shape, NO_HOLDER.0, pack_kind(IcKind::ProtoConst))
+                    } else {
+                        entry
+                    };
+                    if can_shortcut
+                        && let Some(proto) = header.proto
+                        && let Some(callee_id) = value.as_object()
+                        && let sc = super::call::native_shortcut_id(vm, callee_id)
+                        && (2..=255).contains(&sc)
+                    {
+                        watch(vm, proto, None);
+                        let aux =
+                            pack_kind(IcKind::ProtoShortcut) | (sc << 8) | (proto.raw() << 16);
+                        let epoch = vm.heap.shapes.proto_write_epoch();
+                        let next = InlineCache::with_fields(fresh.atom, header.shape, epoch, aux);
+                        ic.store(vm, next);
+                    } else {
+                        let next = add_pic_entry(vm, chunk, fresh, fallback);
+                        ic.store(vm, next);
+                    }
                 }
             } else if let Some(kind) = primitive_member_kind(vm, obj, cache.atom)
                 && (cache.kind() == IcKind::Uninitialized || cache.kind() == kind)

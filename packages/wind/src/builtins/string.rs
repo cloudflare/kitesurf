@@ -309,7 +309,12 @@ fn string_search(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], magic
         })
     })
 }
-fn search_forward(vm: &mut Vm, id: StringId, search: StringId, start: usize) -> R<Option<usize>> {
+pub(crate) fn search_forward(
+    vm: &mut Vm,
+    id: StringId,
+    search: StringId,
+    start: usize,
+) -> R<Option<usize>> {
     let found = string_ops::index_of(&mut vm.heap, id, search, start as i64);
     let end = found.map_or(vm.heap.strings.len(id) as usize, |index| {
         index + vm.heap.strings.len(search) as usize

@@ -40,6 +40,8 @@ pub enum IcKind {
     /// A property inherited from `Number.prototype`. Every primitive number shares
     /// that prototype, so the lookup needs nothing beyond the name.
     NumberMember = 15,
+    /// A built-in shortcut inherited from an object's prototype, guarded by the global epoch.
+    ProtoShortcut = 16,
 }
 
 impl IcKind {
@@ -63,6 +65,7 @@ impl IcKind {
             13 => Self::TypedLength,
             14 => Self::TransitionOverflow,
             15 => Self::NumberMember,
+            16 => Self::ProtoShortcut,
             _ => Self::Uninitialized,
         }
     }

@@ -24,6 +24,7 @@ mod tests;
 
 pub(crate) use index_cache::{inherits_no_index, inherits_no_index_at, inherits_no_index_push};
 use proto_cache::Accessor;
+pub(super) use proto_cache::NO_HOLDER;
 pub(crate) use proto_cache::{
     Found, GETTER_SLOTS, ProtoCache, accessor as proto_accessor, accessor_target_at,
     accessor_target_ordinary, answered_by_kind, describe, find, inherited, is_absent_in_shape,
@@ -680,37 +681,41 @@ fn view_pic_rest(
     Value::EMPTY
 }
 
-/// Resolves a cached property hit without touching the chunk IC slot.
 #[inline(always)]
-pub(crate) fn fast_get_other(
+fn fast_get_object_rest(
     vm: &mut Vm,
     view: RawView,
     cache: &InlineCache,
     slot_aux: u64,
+    kind: u32,
+    id: ObjectId,
+) -> Value {
+    if is_own(kind) {
+        return view_own_id(vm, view.cells, cache.shape, slot_aux, id);
+    }
+    if kind == IcKind::ArrayLength as u32 {
+        return view_array_length(view.cells, vm, cache, id);
+    }
+    if kind == IcKind::Polymorphic as u32 {
+        return view_pic_get(view, vm, cache, (slot_aux >> 32) as u32, id);
+    }
+    match kind {
+        k if k == IcKind::Dictionary as u32 => view_dictionary(vm, view.cells, cache.atom, id),
+        k if k == IcKind::Megamorphic as u32 || k == IcKind::TypedLength as u32 => {
+            view_elsewhere(vm, view.cells, cache, slot_aux as u32, id)
+        }
+        _ => Value::EMPTY,
+    }
+}
+
+#[inline(always)]
+fn fast_get_primitive_rest(
+    vm: &mut Vm,
+    cache: &InlineCache,
+    slot_aux: u64,
+    kind: u32,
     obj: Value,
 ) -> Value {
-    let kind = (slot_aux as u32) & 0xFF;
-    if let Some(id) = obj.as_object() {
-        if kind == IcKind::ProtoConst as u32 {
-            return view_proto_get(view.cells, vm, cache, slot_aux, id);
-        }
-        if is_own(kind) {
-            return view_own_id(vm, view.cells, cache.shape, slot_aux, id);
-        }
-        if kind == IcKind::ArrayLength as u32 {
-            return view_array_length(view.cells, vm, cache, id);
-        }
-        if kind == IcKind::Polymorphic as u32 {
-            return view_pic_get(view, vm, cache, (slot_aux >> 32) as u32, id);
-        }
-        return match kind {
-            k if k == IcKind::Dictionary as u32 => view_dictionary(vm, view.cells, cache.atom, id),
-            k if k == IcKind::Megamorphic as u32 || k == IcKind::TypedLength as u32 => {
-                view_elsewhere(vm, view.cells, cache, slot_aux as u32, id)
-            }
-            _ => Value::EMPTY,
-        };
-    }
     let member_kind = if let Some(id) = obj.as_string() {
         if cache.atom == Atom::LENGTH && kind != IcKind::Uninitialized as u32 {
             return Value::from_u32(vm.heap.strings.len(id));
@@ -742,6 +747,108 @@ pub(crate) fn fast_get_other(
         proto_cache::inherited(vm, start, cache.atom)
     } else {
         Value::EMPTY
+    }
+}
+
+/// Resolves a cached property hit without touching the chunk IC slot.
+#[inline(always)]
+pub(crate) fn fast_get_other(
+    vm: &mut Vm,
+    view: RawView,
+    cache: &InlineCache,
+    slot_aux: u64,
+    obj: Value,
+) -> Value {
+    let kind = (slot_aux as u32) & 0xFF;
+    if let Some(id) = obj.as_object() {
+        if kind == IcKind::ProtoConst as u32 {
+            return view_proto_get(view.cells, vm, cache, slot_aux, id);
+        }
+        return fast_get_object_rest(vm, view, cache, slot_aux, kind, id);
+    }
+    fast_get_primitive_rest(vm, cache, slot_aux, kind, obj)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum MethodHit {
+    Direct(Value, u32),
+    Callee(Value),
+    Miss,
+}
+
+impl MethodHit {
+    #[inline(always)]
+    fn from_value(value: Value) -> Self {
+        if value.is_empty() {
+            Self::Miss
+        } else {
+            Self::Callee(value)
+        }
+    }
+}
+
+#[inline(always)]
+pub(crate) fn fast_method_get(
+    vm: &mut Vm,
+    view: RawView,
+    cache: &InlineCache,
+    slot_aux: u64,
+    obj: Value,
+) -> MethodHit {
+    let kind = (slot_aux as u32) & 0xFF;
+    if let Some(id) = obj.as_object() {
+        if kind == IcKind::ProtoConst as u32 {
+            return MethodHit::from_value(view_proto_get(view.cells, vm, cache, slot_aux, id));
+        }
+        if kind == IcKind::ProtoShortcut as u32 {
+            let word0 = header_word(view.cells, id, 0);
+            let expected = u64::from(cache.shape.0) | (((slot_aux >> 16) & 0xFFFF) << 32);
+            if word0 == expected && vm.heap.shapes.proto_write_epoch() == (slot_aux >> 32) as u32 {
+                return MethodHit::Direct(Value::EMPTY, ((slot_aux >> 8) & 0xFF) as u32);
+            }
+            return MethodHit::Miss;
+        }
+        return MethodHit::from_value(fast_get_object_rest(vm, view, cache, slot_aux, kind, id));
+    }
+    let member_kind = if let Some(id) = obj.as_string() {
+        if cache.atom == Atom::LENGTH && kind != IcKind::Uninitialized as u32 {
+            return MethodHit::Callee(Value::from_u32(vm.heap.strings.len(id)));
+        }
+        IcKind::StringMember as u32
+    } else if obj.is_number() {
+        IcKind::NumberMember as u32
+    } else {
+        return MethodHit::Miss;
+    };
+    if kind == member_kind && slot_aux as u32 > 0xFF {
+        if vm.heap.shapes.global_proto_epoch() as u32 != cache.shape.0 {
+            return MethodHit::Miss;
+        }
+        let Some(id) = ObjectId::from_raw((slot_aux >> 32) as u32) else {
+            return MethodHit::Miss;
+        };
+        let callee = Value::from_object(id);
+        let sc = ((slot_aux >> 16) & 0xFF) as u32;
+        return if sc >= 2 {
+            MethodHit::Direct(callee, sc)
+        } else {
+            MethodHit::Callee(callee)
+        };
+    }
+    let start = if member_kind == IcKind::StringMember as u32 {
+        vm.intrinsics.string_proto
+    } else {
+        vm.intrinsics.number_proto
+    };
+    let Some(start) = start else {
+        return MethodHit::Miss;
+    };
+    let inherited = kind == member_kind
+        || (kind != IcKind::Uninitialized as u32 && !answered_by_kind(vm, cache.atom));
+    if inherited {
+        MethodHit::from_value(proto_cache::inherited(vm, start, cache.atom))
+    } else {
+        MethodHit::Miss
     }
 }
 

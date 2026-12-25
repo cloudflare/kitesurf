@@ -133,7 +133,7 @@ impl Heap {
             .begin_sweep(MIN_STRING_WORK, |t| external.keep_text(&t));
         // Bump epochs and gc_count before JS runs again or any dead id can be reused.
         // Invalidates own_keys, split_cache, for_in hints, and prototype caches at once.
-        self.shapes.bump_all_proto_epochs();
+        self.shapes.bump_gc_proto_epochs();
         self.gc_count += 1;
         self.allocs_since_gc = [0; SLAB_CLASSES];
         if !pages.iter().any(|p| !p.is_empty()) && self.strings.unswept.is_none() {

@@ -79,6 +79,7 @@ const MARKS: [(Owner, &[(&str, Shortcut)]); 23] = [
             ("max", Shortcut::MAX),
             ("imul", Shortcut::IMUL),
             ("random", Shortcut::RANDOM),
+            ("clz32", Shortcut::CLZ32),
         ],
     ),
     (
@@ -92,6 +93,7 @@ const MARKS: [(Owner, &[(&str, Shortcut)]); 23] = [
             ("codePointAt", Shortcut::CODE_POINT_AT),
             ("slice", Shortcut::STRING_SLICE),
             ("split", Shortcut::STRING_SPLIT),
+            ("indexOf", Shortcut::STRING_INDEX_OF),
         ],
     ),
     (
@@ -318,6 +320,11 @@ impl Native {
     pub(super) fn shortcut_id(self) -> u32 {
         self.shortcut.0
     }
+}
+
+#[inline(always)]
+pub(in crate::vm) fn shortcut_id_of(vm: &Vm, callee: ObjectId) -> u32 {
+    Native::find(vm, callee).map_or(0, Native::shortcut_id)
 }
 
 #[inline(always)]
@@ -615,6 +622,12 @@ pub(super) fn run_shortcut(
         if shortcut == Shortcut::STRING_SPLIT {
             return date_string::split_shortcut(vm, this, first, second).to_bits();
         }
+        if shortcut == Shortcut::STRING_INDEX_OF {
+            return date_string::string_index_of_shortcut(vm, argc, this, first, second).to_bits();
+        }
+        if shortcut == Shortcut::CLZ32 {
+            return clz32_shortcut(first).to_bits();
+        }
         if shortcut == Shortcut::WEAK_SET_HAS {
             return weak::weak_set_shortcut(vm, this, first).to_bits();
         }
@@ -674,6 +687,18 @@ pub(super) fn run_shortcut(
     #[cfg(test)]
     assert_eq!(footprint(vm), before, "{shortcut:?} needs a call");
     value.to_bits()
+}
+
+#[inline(always)]
+fn clz32_shortcut(first: Value) -> Value {
+    match first.as_i32() {
+        Some(int) => Value::from_u32((int as u32).leading_zeros()),
+        None if first.is_f64() => Value::from_u32(
+            crate::builtins::number_ops::to_uint32(first.as_f64_unchecked()).leading_zeros(),
+        ),
+        None if first.is_undefined() || first.is_null() => Value::from_u32(32),
+        None => Value::EMPTY,
+    }
 }
 
 #[inline(never)]

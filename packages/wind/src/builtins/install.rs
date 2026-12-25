@@ -185,6 +185,8 @@ pub fn install_all(
     super::collections::install_collections_builtins(vm);
     intrinsics.map_proto = vm.intrinsics.map_proto;
     intrinsics.set_proto = vm.intrinsics.set_proto;
+    intrinsics.weak_map_proto = vm.intrinsics.weak_map_proto;
+    intrinsics.weak_set_proto = vm.intrinsics.weak_set_proto;
     intrinsics.map_entries = vm.intrinsics.map_entries;
     intrinsics.set_values = vm.intrinsics.set_values;
     intrinsics.map_iterator = vm.intrinsics.map_iterator;
