@@ -11,13 +11,14 @@ use blitz_dom::{NodeData, ns};
 use blitz_html::HtmlDocument;
 use blitz_traits::NodeId;
 use js_sys::Function;
-use wasm_bindgen::JsValue;
+use wasm_bindgen::{JsCast, JsValue};
 use wind::host::HostHandle;
 use wind::value::Value;
 use wind::vm::Vm;
 
 use super::convert::v8_to_wind;
 use super::handles::{SharedRef, VmSwap};
+use crate::js::wind_dom_fastpath::WrappedNode;
 use crate::NodeHandleMap;
 
 thread_local! {
@@ -80,6 +81,10 @@ pub(crate) fn bind(
 
 pub(crate) fn mark_special(node_id: u32) {
     crate::js::wind_dom_fastpath::fastpath_mark_special(node_id);
+}
+
+pub(crate) fn evict_node_verdict(node_id: u32) {
+    crate::js::wind_dom_fastpath::evict_node_verdict(node_id);
 }
 
 pub(crate) fn stats_json() -> String {
@@ -261,6 +266,20 @@ fn sibling_of(doc: &HtmlDocument, nid: NodeId, next: bool) -> Option<Option<Node
     Some(sibling.and_then(|sibling| children.get(sibling)))
 }
 
+fn peek_triple(value: &JsValue, brand: &mut Option<i32>, mask: &mut u32) -> Option<JsValue> {
+    let array: &js_sys::Array = value.unchecked_ref();
+    let wrapper = array.get(0);
+    if !wrapper.is_object() {
+        return None;
+    }
+    let verdict = array.get(1).as_f64().unwrap_or(-1.0) as i32;
+    if verdict >= 0 {
+        *brand = Some(verdict);
+    }
+    *mask = array.get(2).as_f64().map_or(u32::MAX, |value| value as u32);
+    Some(wrapper)
+}
+
 impl crate::js::wind_dom_fastpath::FastPathSource for DomSource {
     fn brand(&mut self, vm: &mut Vm, handle: HostHandle) -> i32 {
         self.brand_handle(vm, handle)
@@ -322,30 +341,44 @@ impl crate::js::wind_dom_fastpath::FastPathSource for DomSource {
         self.sibling_result(node, false)
     }
 
-    fn wrap_node(&mut self, vm: &mut Vm, node: u32) -> Option<Value> {
+    fn wrap_node(&mut self, vm: &mut Vm, node: u32) -> Option<WrappedNode> {
         let shared = current_shared()?;
         let id = JsValue::from_f64(f64::from(node));
-        let minted = match self.peek.as_ref() {
+        let epoch = crate::js::wind_dom_fastpath::fastpath_epoch();
+        let peeked = match self.peek.as_ref() {
             Some(peek) => {
+                crate::js::wind_dom_fastpath::count_peek();
+                let epoch_js = JsValue::from_f64(epoch as f64);
                 let outcome = {
                     let _swap = VmSwap::enter_unchecked(vm, shared.clone());
-                    peek.call1(&JsValue::NULL, &id)
+                    peek.call2(&JsValue::NULL, &id, &epoch_js)
                 };
                 outcome.ok().filter(JsValue::is_object)
             }
             None => None,
         };
-        let v8 = match minted {
-            Some(value) => value,
-            None => {
-                let outcome = {
-                    let _swap = VmSwap::enter_unchecked(vm, shared.clone());
-                    self.wrapper.call1(&JsValue::NULL, &id)
-                };
-                outcome.ok().filter(JsValue::is_object)?
-            }
-        };
-        Some(v8_to_wind(vm, &shared, &v8))
+        let mut brand = None;
+        let mut shadow_mask = 0u32;
+        let mut minted = peeked.and_then(|value| peek_triple(&value, &mut brand, &mut shadow_mask));
+        let mut ran_js = false;
+        if minted.is_none() {
+            crate::js::wind_dom_fastpath::count_wrapper();
+            ran_js = true;
+            let outcome = {
+                let _swap = VmSwap::enter_unchecked(vm, shared.clone());
+                self.wrapper.call1(&JsValue::NULL, &id)
+            };
+            minted = outcome.ok().filter(JsValue::is_object);
+        }
+        let v8 = minted?;
+        crate::js::wind_dom_fastpath::count_v8_to_wind();
+        let value = v8_to_wind(vm, &shared, &v8);
+        Some(WrappedNode {
+            value,
+            ran_js,
+            brand,
+            shadow_mask,
+        })
     }
 }
 
