@@ -285,7 +285,7 @@ impl Program {
                         let idx = c.chunk_atom_idx(atom)?;
                         c.emit_ext(ExtOp::DeclareGlobalVar, 0, u32::from(idx), span);
                     }
-                    if own.is_none() && c.local_binding(atom).is_none() {
+                    if scope.total == 0 && own.is_none() && c.local_binding(atom).is_none() {
                         c.bind_local(atom, kind, 0, 0, false, true)?;
                     }
                 } else {
