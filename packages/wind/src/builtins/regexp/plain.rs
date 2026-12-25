@@ -5,6 +5,7 @@
 use smallvec::SmallVec;
 
 use super::engine::Matches;
+use super::fast_exec::build_simple_match_array;
 use super::literal;
 use super::*;
 use crate::builtins::regexp_cache::regexp_shape;
@@ -479,6 +480,54 @@ pub(super) fn match_strings(vm: &mut Vm, plain: PlainRx, input: Sid) -> R<V> {
     }
 }
 
+/// Runs a non-global plain `match` using the cached scratch buffer without building
+/// `RegExpMatch`, falling back to `exec_plain` for uncompiled or complex patterns.
+#[inline(never)]
+fn exec_plain_to_array(vm: &mut Vm, host: H<'_>, plain: PlainRx, input: Sid) -> R<V> {
+    let tracked = plain.flags.0 & Flags::STICKY != 0;
+    let start = if tracked {
+        length_of(plain.last_index)
+    } else {
+        0
+    };
+    if start > u64::from(vm.heap.strings.len(input)) {
+        if tracked {
+            store_last_index_direct(vm, plain.id, plain.place, plain.last_index_raw, 0)?;
+        }
+        return Ok(V::NULL);
+    }
+    let out = engine::exec_simple_cached(
+        vm,
+        plain.id,
+        &plain.data,
+        plain.flags,
+        input,
+        start as u32,
+        |vm, range, captures| {
+            let Some(range) = range else {
+                if tracked {
+                    store_last_index_direct(vm, plain.id, plain.place, plain.last_index_raw, 0)?;
+                }
+                return Ok(V::NULL);
+            };
+            if tracked {
+                let next = range.end as u32;
+                store_last_index_direct(vm, plain.id, plain.place, plain.last_index_raw, next)?;
+            }
+            legacy::record_scratch(vm, input, &range, captures);
+            let packed = (range.start as u64) | ((range.end as u64) << 32);
+            Ok(build_simple_match_array(vm, input, packed, captures))
+        },
+    )?;
+    if let Some(value) = out {
+        return Ok(value);
+    }
+    match exec_plain(vm, plain, input)? {
+        Some(matched) => build_match_array(vm, host, input, &matched),
+        None => Ok(V::NULL),
+    }
+}
+
 /// Runs `input.match(rx)` directly when `rx` is a plain RegExp with the built-in symbol
 /// method, skipping symbol lookup and JS call dispatch.
 pub(crate) fn match_text(vm: &mut Vm, host: H<'_>, rx: V, input: V) -> Option<R<V>> {
@@ -490,11 +539,7 @@ pub(crate) fn match_text(vm: &mut Vm, host: H<'_>, rx: V, input: V) -> Option<R<
     if plain.flags.0 & Flags::GLOBAL != 0 {
         return Some(match_strings(vm, plain, input));
     }
-    Some(match exec_plain(vm, plain, input) {
-        Ok(Some(matched)) => build_match_array(vm, host, input, &matched),
-        Ok(None) => Ok(V::NULL),
-        Err(error) => Err(error),
-    })
+    Some(exec_plain_to_array(vm, host, plain, input))
 }
 
 /// `Symbol.search` puts `lastIndex` back when it is done. On a plain RegExp nothing can see it

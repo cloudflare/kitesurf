@@ -512,9 +512,45 @@ impl Heap {
         self.stack_trace_objects.get(&id).copied()
     }
 
+    /// Writes any buffered capture-free legacy RegExp match into its realm's state array.
+    /// Must run before GC scanning and before any read or conflicting write of legacy statics.
+    #[inline(always)]
+    pub(crate) fn flush_regexp_legacy(&mut self) {
+        if self.regexp_lookups.legacy_pending.elements.is_some() {
+            self.flush_regexp_legacy_slow();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_regexp_legacy_slow(&mut self) {
+        let Some(elements) = self.regexp_lookups.legacy_pending.elements.take() else {
+            return;
+        };
+        let pending = self.regexp_lookups.legacy_pending;
+        let Some(mut kind) = self.elements.get_mut_same_bytes(elements) else {
+            return;
+        };
+        let ElementsKind::PackedValues(slots) = &mut *kind else {
+            return;
+        };
+        let Some(slots) = slots.get_mut(..7) else {
+            return;
+        };
+        let input = Value::from_string(pending.input);
+        slots[0] = input;
+        slots[1] = input;
+        slots[2] = Value::ZERO;
+        slots[3] = Value::from_i32(pending.start as i32);
+        slots[4] = Value::from_i32(pending.end as i32);
+        slots[5] = Value::ZERO;
+        slots[6] = Value::ZERO;
+    }
+
     /// Passes on what was written since the last collection, and returns the objects among it.
     /// The pattern names every field, so a new arena does not compile until it is added here.
     pub(crate) fn begin_collection(&mut self, work: &mut Work) -> Vec<ObjectId> {
+        self.flush_regexp_legacy();
         let room = self.marks.next_growth(self.cells.len());
         self.make_room_below_table(room);
         let full = work.full;

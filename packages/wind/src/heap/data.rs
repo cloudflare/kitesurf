@@ -378,6 +378,16 @@ impl super::header::ObjHeader {
     }
 }
 
+/// Buffered capture-free legacy RegExp statics, flushed lazily on read, capture-bearing
+/// write, realm switch, or collection so hot matches avoid heap array writes.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RegExpLegacyPending {
+    pub(crate) elements: Option<ElementsId>,
+    pub(crate) input: StringId,
+    pub(crate) start: u32,
+    pub(crate) end: u32,
+}
+
 /// RegExp lookups that every match would otherwise repeat. A host can run several realms on one
 /// heap, so each answer that depends on the realm names the prototype it is for.
 #[derive(Clone, Copy, Debug, Default)]
@@ -387,6 +397,7 @@ pub(crate) struct RegExpLookups {
     pub(crate) match_shape: Option<ShapeId>,
     pub(crate) protocol: Option<(u32, ObjectId, RegExpProtocol)>,
     pub(crate) legacy: Option<(ObjectId, ElementsId)>,
+    pub(crate) legacy_pending: RegExpLegacyPending,
 }
 
 /// Bitmask of built-in RegExp protocol members still intact on `RegExp.prototype`.

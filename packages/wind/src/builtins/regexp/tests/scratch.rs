@@ -2,6 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use crate::DefaultHost;
 use crate::Engine;
 use crate::vm::FUEL_EXHAUSTED_MESSAGE;
 
@@ -256,4 +257,132 @@ fn plain_template_replace_charges_and_exhausts_fuel() {
         .eval_script("slow.lastIndex + ':' + RegExp.lastMatch + ':' + RegExp.$1")
         .expect("statics");
     assert_eq!(statics, "0:a:a");
+}
+
+#[test]
+fn non_ascii_alt_min_len_and_unipoker_patterns() {
+    let source = concat!(
+        r#"
+        (() => {
+          const out = [];
+          const flushRe =
+            /([\u{1f0a1}-\u{1f0ae}]{5})|([\u{1f0b1}-\u{1f0be}]{5})|"#,
+        r#"([\u{1f0c1}-\u{1f0ce}]{5})|([\u{1f0d1}-\u{1f0de}]{5})/u;
+          const straightRe =
+            /([\u{1f0a1}\u{1f0b1}\u{1f0d1}\u{1f0c1}]"#,
+        r#"[\u{1f0ae}\u{1f0be}\u{1f0de}\u{1f0ce}]"#,
+        r#"[\u{1f0ad}\u{1f0bd}\u{1f0dd}\u{1f0cd}]"#,
+        r#"[\u{1f0ab}\u{1f0bb}\u{1f0db}\u{1f0cb}]"#,
+        r#"[\u{1f0aa}\u{1f0ba}\u{1f0da}\u{1f0ca}])|"#,
+        r#"[\u{1f0ae}\u{1f0be}\u{1f0de}\u{1f0ce}]"#,
+        r#"[\u{1f0ad}\u{1f0bd}\u{1f0dd}\u{1f0cd}]"#,
+        r#"[\u{1f0ab}\u{1f0bb}\u{1f0db}\u{1f0cb}]"#,
+        r#"[\u{1f0aa}\u{1f0ba}\u{1f0da}\u{1f0ca}]"#,
+        r#"[\u{1f0a9}\u{1f0b9}\u{1f0d9}\u{1f0c9}]/u;
+          const kindRe =
+            /(?:[\u{1f0a1}\u{1f0b1}\u{1f0d1}\u{1f0c1}]{2,4})|"#,
+        r#"(?:[\u{1f0ae}\u{1f0be}\u{1f0de}\u{1f0ce}]{2,4})|"#,
+        r#"(?:[\u{1f0a2}\u{1f0b2}\u{1f0d2}\u{1f0c2}]{2,4})/u;
+          const royal = "\u{1f0a1}\u{1f0ae}\u{1f0ad}\u{1f0ab}\u{1f0aa}";
+          const pair = "\u{1f0a1}\u{1f0be}\u{1f0ad}\u{1f0a2}\u{1f0c2}";
+          const miss = "\u{1f0a1}\u{1f0be}\u{1f0cd}\u{1f0db}\u{1f0a3}";
+          out.push("rf:" + Boolean(royal.match(flushRe)[1]) + ":" +
+            Boolean(royal.match(straightRe)[1]) + ":" + royal.match(kindRe));
+          out.push("pair:" + pair.match(flushRe) + ":" + pair.match(straightRe) +
+            ":" + pair.match(kindRe)[0].length + ":" + pair.match(kindRe).index);
+          out.push("miss:" + miss.match(flushRe) + ":" + miss.match(straightRe) +
+            ":" + miss.match(kindRe) + ":" + "\u{1f0a1}".match(kindRe));
+          out.push("mod64:" + "\u0140\u0100".match(/[\u0100]|[\u0140]/u).index +
+            ":" + "\u0140\u0100".match(/[\u0100]+/u).index +
+            ":" + "\u0140\u0100".match(/[\u0100]+/u)[0].charCodeAt(0));
+          out.push("inv:" + "\u0100\u0106\u0140\u0101".match(/[^\u0100-\u0105]+/u)[0].length +
+            ":" + "\u0150\u01ff".match(/[\u0100-\u0200]{2}/u)[0].length);
+          const sy = /([a-z])(\d)/y;
+          sy.lastIndex = 2;
+          const sm1 = "xxa5yy".match(sy);
+          const sm2 = "xxa5yy".match(sy);
+          sy.lastIndex = 99;
+          const sm3 = "xxa5yy".match(sy);
+          out.push("sy:" + sm1[0] + "," + sm1[1] + "," + sm1[2] + "," + sm2 +
+            "," + sm3 + "," + sy.lastIndex);
+          const nm = "p9".match(/(?<h>[a-z])(\d)/d);
+          out.push("nm:" + nm.groups.h + "," + nm.indices[1].join("-"));
+          /(a)(b)/.test("xyabz");
+          out.push("cap:" + [RegExp.lastMatch, RegExp.$1, RegExp.$2,
+            RegExp.lastParen].join(","));
+          /z/.test("wzx");
+          out.push("clr:" + [RegExp.lastMatch, RegExp.$1, RegExp.$2,
+            RegExp.lastParen, RegExp.leftContext, RegExp.rightContext,
+            RegExp.input].join(","));
+          RegExp.input = "override";
+          out.push("ovr:" + [RegExp.input, RegExp.lastMatch, RegExp.leftContext,
+            RegExp.rightContext].join(","));
+          /q/.test("pq!");
+          out.push("aft:" + [RegExp.input, RegExp.lastMatch, RegExp.leftContext,
+            RegExp.rightContext].join(","));
+          return out.join(" | ");
+        })()
+        "#
+    );
+    let expected = concat!(
+        "rf:true:true:null | pair:null:null:4:6 | miss:null:null:null:null | ",
+        "mod64:0:1:256 | inv:2:2 | sy:a5,a,5,null,null,0 | nm:p,0-1 | ",
+        "cap:ab,a,b,b | clr:z,,,,w,x,wzx | ovr:override,z,w,x | aft:pq!,q,p,!"
+    );
+    check(source, expected);
+    let mut engine = Engine::new().expect("engine");
+    engine.realm_mut().vm.reset_fuel(1 << 60);
+    let actual = engine.eval_script(source).expect("fueled");
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn buffered_legacy_statics_survive_gc() {
+    let mut engine = Engine::new().expect("engine");
+    engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+    assert_eq!(
+        engine
+            .eval_script("/x/.test('pre_' + String(42) + '_x_post')")
+            .expect("young subject"),
+        "true"
+    );
+    engine.realm_mut().vm.collect_young(&mut DefaultHost);
+    assert_eq!(engine.realm().vm.heap.miscounted(), []);
+    assert_eq!(
+        engine
+            .eval_script(concat!(
+                "(() => { const a = []; for (let i = 0; i < 200; i++) ",
+                "a.push('churn_' + i); return a.length; })()"
+            ))
+            .expect("churn"),
+        "200"
+    );
+    engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+    assert_eq!(engine.realm().vm.heap.miscounted(), []);
+    assert_eq!(
+        engine
+            .eval_script(concat!(
+                "[RegExp.input, RegExp.lastMatch, RegExp.leftContext, ",
+                "RegExp.rightContext, RegExp.$1].join('|')"
+            ))
+            .expect("buffered statics"),
+        "pre_42_x_post|x|pre_42_|_post|"
+    );
+    assert_eq!(
+        engine
+            .eval_script("/y/.test('a' + 'y' + 'b'); RegExp.input = 'custom'; 0")
+            .expect("set input"),
+        "0"
+    );
+    engine.realm_mut().vm.collect_young(&mut DefaultHost);
+    assert_eq!(engine.realm().vm.heap.miscounted(), []);
+    assert_eq!(
+        engine
+            .eval_script(concat!(
+                "[RegExp.input, RegExp.lastMatch, RegExp.leftContext, ",
+                "RegExp.rightContext].join('|')"
+            ))
+            .expect("flushed input"),
+        "custom|y|a|b"
+    );
 }
