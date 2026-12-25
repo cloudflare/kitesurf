@@ -41,6 +41,23 @@ fn decode_ascii_escape(byte: u8) -> Option<u8> {
     }
 }
 
+#[inline(always)]
+fn may_be_ascii_literal(strings: &StringArena, pat_id: Sid) -> bool {
+    if !pat_id.is_gc_managed() {
+        return pat_id != Sid::EMPTY && is_plain_ascii_byte((pat_id.0 - 1) as u8);
+    }
+    match strings.text(pat_id) {
+        Some(Text::Latin1([first, rest @ ..])) => {
+            is_plain_ascii_byte(*first)
+                || (*first == b'\\'
+                    && rest
+                        .first()
+                        .is_some_and(|&b| decode_ascii_escape(b).is_some()))
+        }
+        _ => false,
+    }
+}
+
 fn decode_ascii_literal<'a>(pat: &'a [u8], buf: &'a mut [u8; 32]) -> Option<&'a [u8]> {
     if pat.is_empty() {
         return None;
@@ -322,23 +339,30 @@ pub(crate) fn replace_literal_shortcut(vm: &mut Vm, rx: V, input: Sid, template:
     if !verdict.has(RegExpProtocol::EXEC) || !verdict.has(RegExpProtocol::REPLACE) {
         return V::EMPTY;
     }
-    if head.flags.0 & (Flags::IGNORE_CASE | Flags::STICKY) != 0 {
+    let flags_bits = head.flags.0;
+    if flags_bits & Flags::STICKY != 0 {
         return V::EMPTY;
     }
-    let global = head.flags.0 & Flags::GLOBAL != 0;
-    let Some(Ok(outcome)) = replace_literal_core(vm, head.source, input, template, global) else {
-        return V::EMPTY;
-    };
-    if global {
-        plain::store_inline_li(vm, head.id, head.raw_li, 0);
-    }
-    match outcome {
-        LiteralOutcome::Miss => sv(input),
-        LiteralOutcome::Hit { result, last } => {
-            legacy::record_match_only(vm, input, last.start, last.end);
-            sv(result)
+    let global = flags_bits & Flags::GLOBAL != 0;
+    if flags_bits & Flags::IGNORE_CASE == 0 && may_be_ascii_literal(&vm.heap.strings, head.source) {
+        match replace_literal_core(vm, head.source, input, template, global) {
+            Some(Ok(outcome)) => {
+                if global {
+                    plain::store_inline_li(vm, head.id, head.raw_li, 0);
+                }
+                return match outcome {
+                    LiteralOutcome::Miss => sv(input),
+                    LiteralOutcome::Hit { result, last } => {
+                        legacy::record_match_only(vm, input, last.start, last.end);
+                        sv(result)
+                    }
+                };
+            }
+            Some(Err(_)) => return V::EMPTY,
+            None => {}
         }
     }
+    super::fast_replace::replace_cached_shortcut(vm, &head, input, template)
 }
 
 #[inline(never)]
@@ -353,20 +377,26 @@ pub(crate) fn replace_literal_direct(
     if !verdict.has(RegExpProtocol::EXEC) || !verdict.has(RegExpProtocol::REPLACE) {
         return V::EMPTY;
     }
-    if flags_bits & (Flags::IGNORE_CASE | Flags::STICKY) != 0 {
+    if flags_bits & Flags::STICKY != 0 {
         return V::EMPTY;
     }
     let global = flags_bits & Flags::GLOBAL != 0;
-    let Some(Ok(outcome)) = replace_literal_core(vm, source, input, template, global) else {
-        return V::EMPTY;
-    };
-    match outcome {
-        LiteralOutcome::Miss => sv(input),
-        LiteralOutcome::Hit { result, last } => {
-            legacy::record_match_only(vm, input, last.start, last.end);
-            sv(result)
+    if flags_bits & Flags::IGNORE_CASE == 0 && may_be_ascii_literal(&vm.heap.strings, source) {
+        match replace_literal_core(vm, source, input, template, global) {
+            Some(Ok(outcome)) => {
+                return match outcome {
+                    LiteralOutcome::Miss => sv(input),
+                    LiteralOutcome::Hit { result, last } => {
+                        legacy::record_match_only(vm, input, last.start, last.end);
+                        sv(result)
+                    }
+                };
+            }
+            Some(Err(_)) => return V::EMPTY,
+            None => {}
         }
     }
+    super::fast_replace::replace_cached_direct(vm, source, flags_bits, input, template)
 }
 
 #[cfg(test)]

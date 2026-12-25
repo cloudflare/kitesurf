@@ -325,6 +325,25 @@ pub(super) fn record_scratch(
     });
 }
 
+/// Records legacy statics from pre-copied stack spans after a direct replace loop.
+/// Falls through to `record_match_only` when the pattern has no capture groups.
+pub(super) fn record_direct_captures(
+    vm: &mut Vm,
+    input: Sid,
+    whole: (u32, u32),
+    last_paren: Option<(u32, u32)>,
+    count: usize,
+    caps: &[Option<(u32, u32)>],
+) {
+    if count == 0 {
+        record_match_only(vm, input, whole.0, whole.1);
+        return;
+    }
+    write_slots(vm, input, whole, last_paren, count, |i| {
+        caps.get(i).copied().flatten()
+    });
+}
+
 pub(super) fn record_scratch_id(
     vm: &mut Vm,
     rx_id: Oid,

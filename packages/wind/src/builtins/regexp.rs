@@ -38,6 +38,7 @@ mod ascii_scan;
 mod backtrack;
 mod engine;
 mod fast_exec;
+mod fast_replace;
 mod iterator;
 mod legacy;
 mod literal;

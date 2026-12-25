@@ -22,10 +22,19 @@ pub(super) enum FastAsciiClass {
     LeadingSpace,
     TrailingSpace,
     TrimSpace,
+    LeadingByte(u8),
+    EdgeByte(u8),
+    AsciiClass {
+        mask: [u64; 2],
+        negated: bool,
+        plus: bool,
+    },
+    Thousands,
+    NonAsciiOnly,
 }
 
 #[inline(always)]
-fn is_word(b: u8) -> bool {
+pub(super) fn is_word(b: u8) -> bool {
     (b | 32).wrapping_sub(b'a') < 26 || b.wrapping_sub(b'0') < 10 || b == b'_'
 }
 
@@ -40,8 +49,141 @@ fn is_space(b: u8) -> bool {
 }
 
 #[inline(always)]
-fn is_digit(b: u8) -> bool {
+pub(super) fn is_digit(b: u8) -> bool {
     b.wrapping_sub(b'0') < 10
+}
+
+fn hex_val(u: u16) -> Option<u16> {
+    match u {
+        0x30..=0x39 => Some(u - 0x30),
+        0x41..=0x46 => Some(u - 0x41 + 10),
+        0x61..=0x66 => Some(u - 0x61 + 10),
+        _ => None,
+    }
+}
+
+fn is_non_ascii_single(units: &[u16]) -> bool {
+    let valid = |v: u16| v >= 0x80 && !(0xD800..=0xDFFF).contains(&v);
+    match units {
+        [u] => valid(*u),
+        [slash, kind, a, b, c, d] if *slash == 0x5C && *kind == 0x75 => {
+            let mut value = 0u16;
+            for digit in [*a, *b, *c, *d] {
+                let Some(nibble) = hex_val(digit) else {
+                    return false;
+                };
+                value = (value << 4) | nibble;
+            }
+            valid(value)
+        }
+        [slash, kind, a, b] if *slash == 0x5C && *kind == 0x78 => {
+            let (Some(hi), Some(lo)) = (hex_val(*a), hex_val(*b)) else {
+                return false;
+            };
+            ((hi << 4) | lo) >= 0x80
+        }
+        _ => false,
+    }
+}
+
+fn is_plain_ascii(b: u8) -> bool {
+    b < 0x80 && !b"^$\\.*+?()[]{}|".contains(&b)
+}
+
+fn decode_class_escape(b: u8) -> Option<u8> {
+    match b {
+        b't' => Some(b'\t'),
+        b'n' => Some(b'\n'),
+        b'r' => Some(b'\r'),
+        b'f' => Some(0x0C),
+        b'v' => Some(0x0B),
+        b'^' | b'$' | b'\\' | b'.' | b'*' | b'+' | b'?' | b'(' | b')' | b'[' | b']' | b'{'
+        | b'}' | b'|' | b'/' | b'-' => Some(b),
+        _ => None,
+    }
+}
+
+fn parse_single_ascii_atom(slice: &[u8]) -> Option<u8> {
+    match slice {
+        [b] if is_plain_ascii(*b) => Some(*b),
+        [b'\\', e] => decode_class_escape(*e),
+        _ => None,
+    }
+}
+
+fn parse_edge_or_leading_byte(pat: &[u8]) -> Option<FastAsciiClass> {
+    if pat.first() != Some(&b'^') {
+        return None;
+    }
+    if let Some(c) = parse_single_ascii_atom(&pat[1..]) {
+        return Some(FastAsciiClass::LeadingByte(c));
+    }
+    if pat.last() != Some(&b'$') || pat.len() < 3 {
+        return None;
+    }
+    let mid = &pat[1..pat.len() - 1];
+    let mut sides = mid.split(|&b| b == b'|');
+    let left = parse_single_ascii_atom(sides.next()?)?;
+    let right = parse_single_ascii_atom(sides.next()?)?;
+    (left == right && sides.next().is_none()).then_some(FastAsciiClass::EdgeByte(left))
+}
+
+fn parse_class_item(inner: &[u8], at: usize) -> Option<(u8, usize)> {
+    let b = *inner.get(at)?;
+    if b == b'\\' {
+        let escaped = decode_class_escape(*inner.get(at + 1)?)?;
+        return Some((escaped, at + 2));
+    }
+    (b != b']').then_some((b, at + 1))
+}
+
+fn parse_ascii_class(pat: &[u8]) -> Option<FastAsciiClass> {
+    let (body, plus) = match pat.split_last() {
+        Some((&b'+', head)) if head.first() == Some(&b'[') => (head, true),
+        _ => (pat, false),
+    };
+    let inner = body.strip_prefix(b"[")?.strip_suffix(b"]")?;
+    if inner.is_empty() {
+        return None;
+    }
+    let (negated, inner) = match inner.split_first() {
+        Some((&b'^', rest)) => (true, rest),
+        _ => (false, inner),
+    };
+    if inner.is_empty() {
+        return None;
+    }
+    let mut mask = [0u64; 2];
+    let mut at = 0usize;
+    while at < inner.len() {
+        let (first, next) = parse_class_item(inner, at)?;
+        if inner.get(next) == Some(&b'-') && next + 1 < inner.len() {
+            let (last, after) = parse_class_item(inner, next + 1)?;
+            if first > last {
+                return None;
+            }
+            for c in first..=last {
+                mask[(c >> 6) as usize] |= 1u64 << (c & 63);
+            }
+            at = after;
+        } else {
+            mask[(first >> 6) as usize] |= 1u64 << (first & 63);
+            at = next;
+        }
+    }
+    Some(FastAsciiClass::AsciiClass {
+        mask,
+        negated,
+        plus,
+    })
+}
+
+#[inline(always)]
+fn class_matches(mask: [u64; 2], negated: bool, b: u8) -> bool {
+    if b >= 128 {
+        return negated;
+    }
+    (((mask[(b >> 6) as usize] >> (b & 63)) & 1) != 0) != negated
 }
 
 #[inline(always)]
@@ -131,19 +273,39 @@ fn trailing_space(bytes: &[u8], from: usize) -> Option<Range<u32>> {
 }
 
 impl FastAsciiClass {
+    #[inline(always)]
+    pub(super) fn supports_capture_free(self) -> bool {
+        !matches!(self, Self::Thousands)
+    }
+
+    #[inline(always)]
+    pub(super) fn supports_latin1(self) -> bool {
+        matches!(
+            self,
+            Self::LeadingByte(_) | Self::EdgeByte(_) | Self::AsciiClass { .. }
+        )
+    }
+
     pub(super) fn from_pattern(units: &[u16], flags: RegExpFlags) -> Option<Self> {
-        if flags.0 & (RegExpFlags::STICKY | RegExpFlags::HAS_INDICES) != 0 || units.len() > 10 {
+        if flags.0 & (RegExpFlags::STICKY | RegExpFlags::HAS_INDICES) != 0 {
             return None;
         }
-        let mut buf = [0u8; 10];
+        if flags.0 & RegExpFlags::IGNORE_CASE == 0 && is_non_ascii_single(units) {
+            return Some(Self::NonAsciiOnly);
+        }
+        if units.is_empty() || units.len() > 32 {
+            return None;
+        }
+        let mut buf = [0u8; 32];
         for (dst, &unit) in buf.iter_mut().zip(units) {
             if unit >= 128 {
                 return None;
             }
             *dst = unit as u8;
         }
+        let pat = &buf[..units.len()];
         let multiline = flags.0 & RegExpFlags::MULTILINE != 0;
-        match &buf[..units.len()] {
+        let exact = match pat {
             b"\\w+" => Some(Self::WordRun),
             b"\\b\\w+\\b" => Some(Self::WordRunBounded),
             b"\\s+" => Some(Self::SpaceRun),
@@ -156,8 +318,24 @@ impl FastAsciiClass {
             b"^\\s+" if !multiline => Some(Self::LeadingSpace),
             b"\\s+$" if !multiline => Some(Self::TrailingSpace),
             b"^\\s+|\\s+$" if !multiline => Some(Self::TrimSpace),
+            b"\\B(?=(\\d{3})+(?!\\d))" => Some(Self::Thousands),
             _ => None,
+        };
+        if exact.is_some() {
+            return exact;
         }
+        if flags.0 & RegExpFlags::IGNORE_CASE != 0 {
+            return None;
+        }
+        if !multiline && let Some(edge) = parse_edge_or_leading_byte(pat) {
+            return Some(edge);
+        }
+        if flags.0 & (RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS) == 0
+            && let Some(class) = parse_ascii_class(pat)
+        {
+            return Some(class);
+        }
+        None
     }
 
     pub(super) fn find_all(self, bytes: &[u8]) -> Vec<Range<u32>> {
@@ -187,6 +365,37 @@ impl FastAsciiClass {
                 }
                 ranges
             }
+            Self::LeadingByte(c) => {
+                let mut ranges = Vec::new();
+                if bytes.first() == Some(&c) {
+                    ranges.push(0..1);
+                }
+                ranges
+            }
+            Self::EdgeByte(c) => {
+                let mut ranges = Vec::new();
+                let len = bytes.len();
+                if bytes.first() == Some(&c) {
+                    ranges.push(0..1);
+                }
+                if len > 1 && bytes[len - 1] == c {
+                    ranges.push((len - 1) as u32..len as u32);
+                }
+                ranges
+            }
+            Self::AsciiClass {
+                mask,
+                negated,
+                plus,
+            } => {
+                let pred = |b| class_matches(mask, negated, b);
+                if plus {
+                    find_all_runs(bytes, pred)
+                } else {
+                    find_all_chars(bytes, pred)
+                }
+            }
+            Self::NonAsciiOnly | Self::Thousands => Vec::new(),
         }
     }
 
@@ -218,6 +427,31 @@ impl FastAsciiClass {
                     trailing_space(bytes, from)
                 }
             }
+            Self::LeadingByte(c) => (from == 0 && bytes.first() == Some(&c)).then_some(0..1),
+            Self::EdgeByte(c) => {
+                if from == 0 && bytes.first() == Some(&c) {
+                    return Some(0..1);
+                }
+                let len = bytes.len();
+                if !bytes.is_empty() && from < len && bytes[len - 1] == c {
+                    Some((len - 1) as u32..len as u32)
+                } else {
+                    None
+                }
+            }
+            Self::AsciiClass {
+                mask,
+                negated,
+                plus,
+            } => {
+                let pred = |b| class_matches(mask, negated, b);
+                if plus {
+                    find_first_run(bytes, from, pred)
+                } else {
+                    find_first_char(bytes, from, pred)
+                }
+            }
+            Self::NonAsciiOnly | Self::Thousands => None,
         }
     }
 }
