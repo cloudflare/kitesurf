@@ -425,14 +425,8 @@ fn resolve_node_op(vm: &mut Vm, handle: HostHandle, op: u8) -> Option<u32> {
     Some(nid)
 }
 
-fn string_value(heap: &mut Heap, text: &str) -> Value {
-    let id = if text.is_ascii() {
-        heap.alloc_latin1(text.as_bytes())
-    } else {
-        let units: Vec<u16> = text.encode_utf16().collect();
-        heap.alloc_utf16(&units)
-    };
-    Value::from_string(id)
+fn string_value(heap: &mut Heap, text: String) -> Value {
+    Value::from_string(heap.alloc_string(text))
 }
 
 fn mint_node(vm: &mut Vm, node: u32) -> Option<Value> {
@@ -528,7 +522,7 @@ fn read_property(vm: &mut Vm, nid: u32, op: u8) -> Option<Value> {
     match op {
         OP_TAG_NAME | OP_NODE_NAME => {
             let name = with_source(|source| source.node_name(nid)).flatten()?;
-            Some(string_value(&mut vm.heap, &name))
+            Some(string_value(&mut vm.heap, name))
         }
         OP_NODE_TYPE => {
             let node_type = with_source(|source| source.node_type(nid)).flatten()?;
@@ -537,12 +531,12 @@ fn read_property(vm: &mut Vm, nid: u32, op: u8) -> Option<Value> {
         OP_ID | OP_CLASS_NAME => {
             let attr = if op == OP_ID { "id" } else { "class" };
             let found = with_source(|source| source.attribute(nid, attr)).flatten()?;
-            Some(string_value(&mut vm.heap, &found.unwrap_or_default()))
+            Some(string_value(&mut vm.heap, found.unwrap_or_default()))
         }
         OP_TEXT_CONTENT => {
             let text = with_source(|source| source.text(nid)).flatten()?;
             Some(match text {
-                Some(text) => string_value(&mut vm.heap, &text),
+                Some(text) => string_value(&mut vm.heap, text),
                 None => Value::NULL,
             })
         }
@@ -625,7 +619,7 @@ fn attribute_get_inner(vm: &mut Vm, handle: HostHandle, name: &str) -> Option<Va
     let found = with_source(|source| source.attribute(nid, name)).flatten()?;
     count_hit(OP_GET_ATTRIBUTE);
     Some(match found {
-        Some(value) => string_value(&mut vm.heap, &value),
+        Some(value) => string_value(&mut vm.heap, value),
         None => Value::NULL,
     })
 }

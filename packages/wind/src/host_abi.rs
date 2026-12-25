@@ -45,6 +45,20 @@ impl Heap {
         self.strings.intern_utf16(units)
     }
 
+    /// Interns UTF-8 text into the string arena without widening mostly-Latin-1 input to UTF-16.
+    /// Long non-ASCII strings stream into compact wide blocks via `StringArena::intern_str`.
+    #[inline]
+    pub fn alloc_str(&mut self, text: &str) -> StringId {
+        self.strings.intern_str(text)
+    }
+
+    /// Takes an owned UTF-8 `String` into the string arena without duplicating buffers >= 4 KiB.
+    /// Short texts keep their inline and static paths; long non-ASCII texts stream in place.
+    #[inline]
+    pub fn alloc_string(&mut self, text: String) -> StringId {
+        self.strings.intern_owned_string(text)
+    }
+
     /// Returns the UTF-16 code-unit length of `id`.
     #[inline]
     pub fn string_len(&self, id: StringId) -> u32 {

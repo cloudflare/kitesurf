@@ -182,3 +182,136 @@ fn js_operations_on_wide_blocks_match_flat_utf16() {
         "6098|55357|56832|128512|n|4089|4089|-1|4089|4088|true|true|true|6096|needle|4089|true|4089|true"
     );
 }
+
+#[test]
+fn alloc_string_reuses_buffer_and_matches_alloc_str() {
+    let mut heap = crate::heap::Heap::new();
+    assert_eq!(heap.alloc_string(String::new()), StringId::EMPTY);
+    assert_eq!(
+        heap.alloc_string("a".to_owned()),
+        StringId(u32::from(b'a') + 1)
+    );
+    let latin1 = heap.alloc_string("\u{00E9}".to_owned());
+    assert_eq!(heap.string_code_units(latin1), vec![0x00E9]);
+    let latin1_str = heap.alloc_str("\u{00E9}");
+    assert!(heap.strings.same_text(latin1, latin1_str));
+    let short_wide = heap.alloc_string("\u{20AC}".to_owned() + &"a".repeat(3000));
+    assert!(matches!(
+        heap.strings.get(short_wide).map(|data| &data.kind),
+        Some(StringKind::Utf16(_))
+    ));
+    let short_wide_str = heap.alloc_str(&("\u{20AC}".to_owned() + &"a".repeat(3000)));
+    assert!(heap.strings.same_text(short_wide, short_wide_str));
+    let ascii = "a".repeat(5000);
+    assert_eq!(ascii.len(), ascii.capacity());
+    let orig_ptr = ascii.as_ptr();
+    let ascii_id = heap.alloc_string(ascii);
+    assert!(matches!(
+        heap.strings.get(ascii_id).map(|data| &data.kind),
+        Some(StringKind::Ascii(_))
+    ));
+    assert_eq!(heap.string_len(ascii_id), 5000);
+    assert_eq!(
+        heap.string_latin1_bytes(ascii_id).unwrap().as_ptr(),
+        orig_ptr
+    );
+    let mut slack = String::with_capacity(16384);
+    slack.push_str(&"b".repeat(5000));
+    let slack_id = heap.alloc_string(slack);
+    assert_eq!(heap.string_len(slack_id), 5000);
+    let slack_str = heap.alloc_str(&"b".repeat(5000));
+    assert!(heap.strings.same_text(slack_id, slack_str));
+    let all_latin1 = heap.alloc_string("\u{00E9}".repeat(5000));
+    assert!(matches!(
+        heap.strings.get(all_latin1).map(|data| &data.kind),
+        Some(StringKind::Latin1(_))
+    ));
+    assert_eq!(heap.string_len(all_latin1), 5000);
+    assert_eq!(heap.string_code_units(all_latin1), vec![0x00E9; 5000]);
+    let src = "a".repeat(6000) + "\u{00E9}" + &"b".repeat(4000) + "\u{20AC}" + &"c".repeat(4000);
+    let owned_src = src.clone();
+    assert_eq!(owned_src.len(), owned_src.capacity());
+    let owned = heap.alloc_string(owned_src);
+    let borrowed = heap.alloc_str(&src);
+    assert!(matches!(
+        heap.strings.get(owned).map(|data| &data.kind),
+        Some(StringKind::Slice { parent, .. }) if *parent == WIDE_PARENT
+    ));
+    assert_eq!(heap.string_len(owned), 14002);
+    assert!(heap.strings.same_text(owned, borrowed));
+    assert_eq!(heap.strings.hash_of(owned), heap.strings.hash_of(borrowed));
+    assert_eq!(
+        heap.string_code_units(owned),
+        src.encode_utf16().collect::<Vec<u16>>()
+    );
+    assert_eq!(heap.strings.unit_at(owned, 6000), Some(0x00E9));
+    assert_eq!(heap.strings.unit_at(owned, 10001), Some(0x20AC));
+    let all_wide = heap.alloc_string("\u{3042}".repeat(5000));
+    assert!(matches!(
+        heap.strings.get(all_wide).map(|data| &data.kind),
+        Some(StringKind::Utf16(_))
+    ));
+    assert_eq!(heap.string_len(all_wide), 5000);
+    let all_wide_str = heap.alloc_str(&"\u{3042}".repeat(5000));
+    assert!(heap.strings.same_text(all_wide, all_wide_str));
+    let mixed = "\u{20AC}".to_owned()
+        + &"a".repeat(2047)
+        + "\u{20AC}"
+        + &"a".repeat(2047)
+        + &"b".repeat(2048);
+    let mixed_id = heap.alloc_string(mixed.clone());
+    assert!(matches!(
+        heap.strings.get(mixed_id).map(|data| &data.kind),
+        Some(StringKind::Utf16(_))
+    ));
+    assert_eq!(heap.string_len(mixed_id), 6144);
+    let mixed_str = heap.alloc_str(&mixed);
+    assert!(heap.strings.same_text(mixed_id, mixed_str));
+}
+
+#[test]
+fn from_string_stream_matches_from_str_stream_at_block_boundaries() {
+    let mut arena = StringArena::new();
+    let mut check = |text: String| {
+        let expected: Vec<u16> = text.encode_utf16().collect();
+        let units = expected.len();
+        let wide = text.chars().any(|ch| ch as u32 > 0xFF);
+        let owned = arena.intern_owned_string(text.clone());
+        let borrowed = arena.intern_str(&text);
+        for id in [owned, borrowed] {
+            if wide {
+                assert!(matches!(
+                    arena.get(id).map(|data| &data.kind),
+                    Some(StringKind::Slice { parent, .. }) if *parent == WIDE_PARENT
+                ));
+            } else {
+                assert!(matches!(
+                    arena.get(id).map(|data| &data.kind),
+                    Some(StringKind::Latin1(_))
+                ));
+            }
+            assert_eq!(arena.len(id) as usize, units);
+            assert_eq!(arena.code_units(id), expected);
+        }
+        assert!(arena.same_text(owned, borrowed));
+        assert_eq!(arena.hash_of(owned), arena.hash_of(borrowed));
+    };
+    let make = |offset: usize, ch: char, total: usize| {
+        let units = ch.encode_utf16(&mut [0; 2]).len();
+        let mut text = "a".repeat(offset);
+        text.push(ch);
+        text.push_str(&"a".repeat(total - offset - units));
+        text
+    };
+    for ch in ['\u{00FF}', '\u{20AC}', '\u{1F600}'] {
+        for offset in [2046, 2047, 2048, 4095, 4096] {
+            check(make(offset, ch, 12288));
+        }
+        let units = ch.encode_utf16(&mut [0; 2]).len();
+        check(make(6145 - units, ch, 6145));
+    }
+    let mut over = String::with_capacity(32768);
+    over.push('\u{20AC}');
+    over.push_str(&"a".repeat(12287));
+    check(over);
+}

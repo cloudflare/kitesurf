@@ -67,18 +67,11 @@ fn native_now(_: &mut Vm, _: &mut dyn HostHooks<Vm>, _: Value, _: &[Value]) -> N
 }
 
 fn native_read_text(vm: &mut Vm, _: &mut dyn HostHooks<Vm>, _: Value, args: &[Value]) -> Native {
-    // The host's copy goes before the program continues, as in the product, and grows only once
-    // because a realloc while the program holds its heap adds a second peak.
+    // Hands the owned String to the arena so large ASCII and mostly-ASCII files stay in place.
+    // Shrinking first avoids carrying wasm-bindgen slack into the arena or pinning the heap.
     let mut content = read_text(&text(vm, args.first()));
     content.shrink_to_fit();
-    let id = if content.is_ascii() {
-        vm.heap.alloc_latin1(content.as_bytes())
-    } else {
-        let mut units: Vec<u16> = Vec::with_capacity(content.encode_utf16().count());
-        units.extend(content.encode_utf16());
-        drop(content);
-        vm.heap.alloc_utf16(&units)
-    };
+    let id = vm.heap.alloc_string(content);
     Ok(Value::from_string(id))
 }
 

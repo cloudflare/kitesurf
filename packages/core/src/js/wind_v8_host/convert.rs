@@ -363,7 +363,7 @@ fn v8_string_to_wind(vm: &mut Vm, value: &JsValue) -> Value {
         let units: Vec<u16> = js.iter().collect();
         return Value::from_string(strings::intern_units(vm, &units, &mut Vec::new()));
     }
-    Value::from_string(strings::intern_text(vm, &text))
+    Value::from_string(strings::intern_string(vm, text))
 }
 
 pub(crate) fn v8_to_wind(vm: &mut Vm, shared: &SharedRef, value: &JsValue) -> Value {
