@@ -219,6 +219,97 @@ fn bloom_filter_rejects_missing_ancestor_keys() {
 }
 
 #[test]
+fn is_ancestor_masks_match_like_unfiltered() {
+    let f = fixture();
+    let sources = [
+        ":where(.parent > .first)",
+        ":is(.parent .first, .box .second)",
+        ":is(.parent .first, #missing .first)",
+        ":is(.missing .first, .missing .second)",
+        ":is(:is(.box)) .first",
+        ":is(.parent > .first) + .second",
+        "div:is(.box .first, .box .second)",
+        ":not(:is(.missing .first))",
+        ":has(> .first)",
+        ".box:is(.parent .first, #missing .second)",
+    ];
+    for node in [f.p1, f.p2, f.span, f.div] {
+        let mut filter = AncestorFilter::new();
+        let mut current = f.dom.parent(node);
+        while let Some(ancestor) = current {
+            if let Some(tag) = f.dom.tag_name(ancestor) {
+                filter.push_str(tag);
+            }
+            if let Some(id) = f.dom.id_str(ancestor) {
+                filter.push_str(id);
+            }
+            f.dom
+                .for_each_class(ancestor, &mut |class| filter.push_str(class));
+            current = f.dom.parent(ancestor);
+        }
+        let ctx = MatchContext {
+            ancestor_filter: Some(filter),
+            ..MatchContext::default()
+        };
+        for source in sources {
+            let selector = compile(source);
+            let plain = matches_selector(&f.dom, node, &selector, &MatchContext::default());
+            let got = matches_selector(&f.dom, node, &selector, &ctx);
+            assert_eq!(got, plain, "{source} node {node:?}");
+        }
+    }
+}
+
+#[test]
+fn is_ancestor_masks_keep_styles_on_the_right_elements() {
+    use crate::cascade::resolve_document;
+    use crate::computed::Rgba8;
+    use crate::dom::{DefaultFontMetrics, DefaultMediaEnv};
+    use crate::limits::SandConfig;
+
+    fn add(dom: &mut TestDom, parent: NodeId, tag: &str, class: &str) -> NodeId {
+        let node = dom.create_element(tag);
+        if !class.is_empty() {
+            dom.set_attr(node, "class", class);
+        }
+        dom.append_child(parent, node);
+        node
+    }
+
+    let mut dom = TestDom::new();
+    let html = dom.create_element("html");
+    dom.append_child(dom.root(), html);
+    let body = dom.create_element("body");
+    dom.append_child(html, body);
+    let a = add(&mut dom, body, "div", "a");
+    let child_b = add(&mut dom, a, "span", "b");
+    let child_x = add(&mut dom, a, "div", "x");
+    let plain = add(&mut dom, a, "span", "");
+    let c = add(&mut dom, body, "div", "c");
+    let c_x = add(&mut dom, c, "div", "x");
+    let c_b = add(&mut dom, c, "span", "b");
+    let other = add(&mut dom, body, "div", "other");
+    let other_b = add(&mut dom, other, "span", "b");
+    let css = ":where(.a > .b) { color: rgb(1, 2, 3) } \
+               :is(.a .x, .c .x) { color: rgb(4, 5, 6) }";
+    let config = SandConfig::default();
+    let media = DefaultMediaEnv::default();
+    let styles = resolve_document(&dom, &media, &DefaultFontMetrics, &config, &[css]);
+    let color = |node: NodeId| {
+        let boxed = styles.pool.get(styles.style_for(node.as_usize()));
+        styles.pool.paint(boxed.paint).color
+    };
+    assert_eq!(color(child_b), Rgba8::rgba(1, 2, 3, 255));
+    assert_eq!(color(c_b), Rgba8::BLACK);
+    assert_eq!(color(other_b), Rgba8::BLACK);
+    assert_eq!(color(plain), Rgba8::BLACK);
+    assert_eq!(color(child_x), Rgba8::rgba(4, 5, 6, 255));
+    assert_eq!(color(c_x), Rgba8::rgba(4, 5, 6, 255));
+    assert_eq!(color(a), Rgba8::BLACK);
+    assert_eq!(color(other), Rgba8::BLACK);
+}
+
+#[test]
 fn features_and_limits() {
     let selector = compile("#main.box[data-x] p:hover:first-child");
     let features = selector.extract_features();

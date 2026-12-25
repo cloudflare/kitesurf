@@ -1103,11 +1103,64 @@ fn ancestor_hash_mask(ops: &[SelectorOp]) -> [u64; 2] {
                 in_ancestors = true;
             }
             SelectorOp::Combinator(_) => in_ancestors = false,
+            SelectorOp::Is(list) => {
+                let bits = is_ancestor_bits(list, in_ancestors);
+                mask[0] |= bits[0];
+                mask[1] |= bits[1];
+            }
             _ if !in_ancestors => {}
             SelectorOp::Id(id) => set_mask_bit(&mut mask, hash_str(id)),
             SelectorOp::Class(class) => set_mask_bit(&mut mask, hash_str(class)),
             // Attr is omitted: push_ancestor_keys never inserts attribute names, so
             // hashing them here would make the filter reject valid matches.
+            SelectorOp::Tag { name, .. } if !name.is_empty() => {
+                set_mask_bit(&mut mask, hash_str(name));
+            }
+            _ => {}
+        }
+    }
+    mask
+}
+
+/// Keys every match of an :is() list needs on an ancestor: only bits all branches share.
+fn is_ancestor_bits(list: &[CompiledSelector], in_ancestors: bool) -> [u64; 2] {
+    let Some(first) = list.first() else {
+        return [0; 2];
+    };
+    let mut bits = branch_ancestor_bits(first, in_ancestors);
+    for branch in list.iter().skip(1) {
+        let need = branch_ancestor_bits(branch, in_ancestors);
+        bits[0] &= need[0];
+        bits[1] &= need[1];
+    }
+    bits
+}
+
+/// A branch in the subject or a sibling compound needs its ancestors; in an ancestor
+/// compound its rightmost compound is an ancestor of the subject too.
+fn branch_ancestor_bits(branch: &CompiledSelector, in_ancestors: bool) -> [u64; 2] {
+    let mut bits = branch.ancestor_hash_mask;
+    if in_ancestors {
+        let self_bits = compound_self_mask(&branch.ops);
+        bits[0] |= self_bits[0];
+        bits[1] |= self_bits[1];
+    }
+    bits
+}
+
+/// Keys every element matching this compound carries itself; :not() and :has() add none.
+fn compound_self_mask(ops: &[SelectorOp]) -> [u64; 2] {
+    let mut mask = [0u64; 2];
+    for op in ops {
+        match op {
+            SelectorOp::Combinator(_) => break,
+            SelectorOp::Is(list) => {
+                let bits = is_ancestor_bits(list, true);
+                mask[0] |= bits[0];
+                mask[1] |= bits[1];
+            }
+            SelectorOp::Id(id) => set_mask_bit(&mut mask, hash_str(id)),
+            SelectorOp::Class(class) => set_mask_bit(&mut mask, hash_str(class)),
             SelectorOp::Tag { name, .. } if !name.is_empty() => {
                 set_mask_bit(&mut mask, hash_str(name));
             }
@@ -1310,6 +1363,58 @@ mod tests {
             }
             assert_eq!(parse_one(input).ancestor_hash_mask, expected, "{input}");
         }
+    }
+
+    #[test]
+    fn ancestor_hash_mask_intersects_is_branches() {
+        let cases: &[(&str, &[&str])] = &[
+            (":where(.space-y-4 > :not(:last-child))", &["space-y-4"]),
+            (":where(.a > .b)", &["a"]),
+            (":is(.a .x, .a .y)", &["a"]),
+            (":is(.a .x, .c .x)", &[]),
+            (":is(:is(.a .x), .a .y)", &["a"]),
+            (":is(:is(.a .x), .b .y)", &[]),
+            (".x:not(.a .b)", &[]),
+            (":not(:is(.a .b))", &[]),
+            (":is(.a .x, :not(.a .y))", &[]),
+            (":has(.a .b)", &[]),
+            (".p + :is(.a .b)", &["a"]),
+            (".p ~ :is(.a .b)", &["a"]),
+            (":is(.a .b) + .c", &["a"]),
+            (":is(.p + .q)", &[]),
+            (":is(.a ~ .b) .y", &["b"]),
+            (":is(.a, .b) .y", &[]),
+            (":is(.a, .a.b) .y", &["a"]),
+            (":is(.a .b) .y", &["a", "b"]),
+            (":is(.a + .b) .y", &["b"]),
+            (":is(:is(.a .q), .b .q) .y", &["q"]),
+            (":is(div, div.x) span", &["div"]),
+            (".z :is(.a .b) .y", &["z", "a", "b"]),
+            (":where(.A > .B)", &["a"]),
+            (":where(DIV > .B)", &["div"]),
+        ];
+        for &(input, names) in cases {
+            let mut expected = [0u64; 2];
+            for &name in names {
+                set_mask_bit(&mut expected, hash_str(name));
+            }
+            assert_eq!(parse_one(input).ancestor_hash_mask, expected, "{input}");
+        }
+        assert_eq!(ancestor_hash_mask(&[SelectorOp::Is(Vec::new())]), [0, 0]);
+        let branch = CompiledSelector {
+            ops: vec![
+                SelectorOp::Class("a".to_owned()),
+                SelectorOp::Is(Vec::new()),
+            ],
+            ..parse_one(".a")
+        };
+        let ops = [
+            SelectorOp::Combinator(Combinator::Child),
+            SelectorOp::Is(vec![branch]),
+        ];
+        let mut expected = [0u64; 2];
+        set_mask_bit(&mut expected, hash_str("a"));
+        assert_eq!(ancestor_hash_mask(&ops), expected);
     }
 
     #[test]
