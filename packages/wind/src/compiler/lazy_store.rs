@@ -10,8 +10,7 @@ use rustc_hash::FxHashSet;
 
 use crate::atom::Atom;
 use crate::compiler::bytecode::{
-    ChunkArena, ChunkBody, ChunkFlags, Opcode, SourceText, UpvalueDesc, encode_abx,
-    source_text_from_str, trim_list,
+    ChunkArena, ChunkFlags, SourceText, UpvalueDesc, source_text_from_str, trim_list,
 };
 use crate::compiler::emit::Compiler;
 use crate::compiler::lazy::{
@@ -118,9 +117,33 @@ pub struct LazyEntry {
     pub span: LazyFunctionSpan,
     pub chunk_flags: u16,
     pub name: Atom,
+    pub inferred_name: Atom,
     pub length: u16,
     pub param_count: u16,
     pub plan: LazyPlan,
+}
+
+impl LazyEntry {
+    fn bytes(&self) -> usize {
+        std::mem::size_of::<LazyEntry>()
+            + self.plan.pairs.capacity() * 6
+            + self.plan.descs.capacity() * 4
+            + self.span.context.privates.capacity() * 4
+    }
+    pub(crate) fn property_name(&self) -> Atom {
+        if self.name.is_invalid() {
+            self.inferred_name
+        } else {
+            self.name
+        }
+    }
+    pub(crate) fn infer_name(&mut self, name: Atom) -> bool {
+        let anonymous = self.property_name().is_invalid();
+        if anonymous {
+            self.inferred_name = name;
+        }
+        anonymous
+    }
 }
 
 /// All deferred functions and retained script sources for one VM.
@@ -209,15 +232,20 @@ impl LazyStore {
     }
 
     /// Forgets the entries of a compilation that failed.
-    pub(crate) fn undo_pending(&mut self) {
+    pub(crate) fn undo_pending(&mut self) -> usize {
+        let mut bytes = 0;
         for id in std::mem::take(&mut self.pending) {
             if let Some(entry) = self.take_entry(id) {
+                bytes += entry.bytes();
                 self.entry_free.push(id);
                 self.dec_live(entry.script);
             }
         }
+        bytes
     }
-
+    pub(crate) fn live_bytes(&self) -> usize {
+        self.entries.iter().flatten().map(|e| e.bytes()).sum()
+    }
     fn dec_live(&mut self, script: u32) -> bool {
         let Some(Some(script)) = self.scripts.get_mut(script as usize) else {
             return false;
@@ -225,12 +253,10 @@ impl LazyStore {
         script.live = script.live.saturating_sub(1);
         script.live == 0
     }
-
     /// Starts a new compilation. The entries of the one before stay.
     pub(crate) fn begin(&mut self) {
         self.pending.clear();
     }
-
     pub fn add_entry(&mut self, entry: LazyEntry) -> u32 {
         self.created = self.created.wrapping_add(1);
         if let Some(Some(script)) = self.scripts.get_mut(entry.script as usize) {
@@ -255,6 +281,16 @@ impl LazyStore {
         self.entries
             .get_mut(id as usize)
             .and_then(|slot| slot.take())
+    }
+
+    #[inline]
+    pub(crate) fn entry(&self, id: u32) -> Option<&LazyEntry> {
+        self.entries.get(id as usize)?.as_deref()
+    }
+
+    #[inline]
+    pub(crate) fn entry_mut(&mut self, id: u32) -> Option<&mut LazyEntry> {
+        self.entries.get_mut(id as usize)?.as_deref_mut()
     }
 
     /// Returns `id` to the free list after its stub has been replaced.
@@ -324,11 +360,7 @@ impl LazyStore {
         }
         for entry in self.entries.iter().flatten() {
             stats.live_entries += 1;
-            stats.entry_bytes += (std::mem::size_of::<LazyEntry>()
-                + entry.plan.pairs.capacity() * 6
-                + entry.plan.descs.capacity() * 4
-                + entry.span.context.privates.capacity() * 4)
-                as u64;
+            stats.entry_bytes += entry.bytes() as u64;
             if let Some(snapshot) = &entry.span.context.compiler
                 && seen.insert(Arc::as_ptr(snapshot) as usize)
             {
@@ -341,6 +373,8 @@ impl LazyStore {
 
     pub fn visit_atoms(&self, visit: &mut impl FnMut(Atom)) {
         for entry in self.entries.iter().flatten() {
+            visit(entry.name);
+            visit(entry.inferred_name);
             for &atom in &entry.span.context.privates {
                 visit(atom);
             }
@@ -492,7 +526,7 @@ fn compile_script_with(
             // Stubs that stay behind would later free entries that belong to other functions.
             // Those take over the numbers of the entries that go away here.
             vm.chunks.truncate(first);
-            store.undo_pending();
+            vm.chunks.body_bytes = vm.chunks.body_bytes.saturating_sub(store.undo_pending());
         }
         store.drop_empty_script(script);
         result
@@ -528,7 +562,7 @@ pub(crate) fn compile_function_program(
         // Stubs that stay behind would later free entries that belong to other functions.
         // Those take over the numbers of the entries that go away here.
         vm.chunks.truncate(first);
-        store.undo_pending();
+        vm.chunks.body_bytes = vm.chunks.body_bytes.saturating_sub(store.undo_pending());
     }
     store.drop_empty_script(script);
     vm.lazy_store = store;
@@ -611,7 +645,7 @@ pub(crate) fn compile_lazy_entry(
         atoms,
         chunks,
         |heap, atoms, chunks, spill| {
-            store.undo_pending();
+            chunks.body_bytes = chunks.body_bytes.saturating_sub(store.undo_pending());
             let mut compiler = Compiler::new(
                 &parsed.arena,
                 &parsed.arena.strings,
@@ -648,6 +682,7 @@ pub(crate) fn compile_lazy_entry(
         .and_then(|chunk| chunk.as_resident_mut())
     {
         body.name = entry.name;
+        body.inferred_name = entry.inferred_name;
         body.length = entry.length;
         body.param_count = entry.param_count;
     }
@@ -696,7 +731,7 @@ pub(crate) fn compile_lazy_at(
         });
         if let Err(error) = outcome {
             // A page can call a function that does not compile again and again.
-            store.undo_pending();
+            vm.chunks.body_bytes = vm.chunks.body_bytes.saturating_sub(store.undo_pending());
             vm.chunks.truncate(first_new);
             store.restore_entry(lazy_id, entry);
             return Err(error);
@@ -709,6 +744,7 @@ pub(crate) fn compile_lazy_at(
             vm.chunks.set_source_url(first_new, url);
         }
         vm.chunks.set_source_text(first_new, &source);
+        vm.chunks.body_bytes = vm.chunks.body_bytes.saturating_sub(entry.bytes());
         store.free_entry(lazy_id);
         store.release_script(entry.script);
         Ok(())
@@ -941,35 +977,21 @@ impl<'a> Compiler<'a> {
             context,
             kind: func_kind,
         };
-        let body_upvalues = plan.descs.clone();
         let entry = LazyEntry {
             script: self.lazy_script,
             span: lazy_span,
             chunk_flags,
             name,
+            inferred_name: Atom::INVALID,
             length,
             param_count,
             plan,
         };
+        let bytes = entry.bytes();
         let lazy_id = store.add_entry(entry);
-        let body = ChunkBody {
-            name,
-            flags: ChunkFlags(chunk_flags),
-            param_count,
-            length,
-            max_regs: 2,
-            code: Box::from([
-                encode_abx(Opcode::CompileLazy, 0, 0),
-                lazy_id,
-                encode_abx(Opcode::Return, 0, 0),
-            ]),
-            upvalues: body_upvalues,
-            // `shift_chunk_spans` adds the offset of the outer function to these.
-            source_span: span,
-            ..ChunkBody::default()
-        };
-        debug_assert!(crate::compiler::verify_chunk(&body).is_ok());
-        Ok(self.chunks.push_with_text(body, span))
+        let id = self.chunks.push_lazy_with_text(lazy_id, span);
+        self.chunks.body_bytes += bytes;
+        Ok(id)
     }
 }
 

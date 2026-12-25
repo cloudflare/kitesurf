@@ -79,11 +79,19 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         let child = self.ctx().last_closure(value_reg);
-        if let Some(chunk) = child.and_then(|child| self.chunks.get_mut(child))
-            && let Some(body) = chunk.as_resident_mut()
-            && body.infer_name(name)
-        {
-            return Ok(());
+        if let Some(chunk) = child.and_then(|child| self.chunks.get_mut(child)) {
+            let inferred = match &mut chunk.storage {
+                ChunkStorage::Resident(body) => body.infer_name(name),
+                ChunkStorage::Lazy(id) => self
+                    .lazy_store
+                    .as_mut()
+                    .and_then(|store| store.entry_mut(*id))
+                    .is_some_and(|entry| entry.infer_name(name)),
+                _ => false,
+            };
+            if inferred {
+                return Ok(());
+            }
         }
         let mark = self.temp_mark();
         let text = self.alloc_temp(span)?;

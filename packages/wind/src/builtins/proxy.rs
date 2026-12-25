@@ -58,9 +58,7 @@ pub(crate) fn same_value(vm: &Vm, left: Value, right: Value) -> bool {
 }
 pub(crate) use crate::vm::ops::value_to_atom as key_to_atom;
 fn closure_constructible(vm: &Vm, header: ObjHeader) -> bool {
-    let flags = crate::vm::upvalue::closure_chunk(header)
-        .and_then(|chunk| vm.chunks.get(chunk))
-        .and_then(|entry| entry.flags());
+    let flags = crate::vm::upvalue::closure_chunk(header).and_then(|chunk| vm.chunk_flags(chunk));
     let non_ctor =
         ChunkFlags::ARROW | ChunkFlags::GENERATOR | ChunkFlags::ASYNC | ChunkFlags::METHOD;
     header.flags & FLAG_NON_CONSTRUCTIBLE == 0 && flags.is_some_and(|flags| flags.0 & non_ctor == 0)

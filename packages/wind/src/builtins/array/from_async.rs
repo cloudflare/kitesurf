@@ -156,9 +156,7 @@ fn from_async_is_sloppy(
         let Some(chunk) = crate::vm::upvalue::closure_chunk(header) else {
             return false;
         };
-        vm.chunks
-            .get(chunk)
-            .and_then(|entry| entry.flags())
+        vm.chunk_flags(chunk)
             .is_some_and(|flags| !flags.has(ChunkFlags::STRICT))
     });
     Ok(if sloppy { TRUE } else { FALSE })

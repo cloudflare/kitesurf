@@ -69,6 +69,60 @@ impl Vm {
         self.lazy_store.mem_stats()
     }
 
+    #[inline]
+    pub(crate) fn chunk_name(&self, id: ChunkId) -> crate::atom::Atom {
+        let Some(chunk) = self.chunks.get(id) else {
+            return crate::atom::Atom::INVALID;
+        };
+        match &chunk.storage {
+            crate::compiler::bytecode::ChunkStorage::Lazy(lazy_id) => self
+                .lazy_store
+                .entry(*lazy_id)
+                .map_or(crate::atom::Atom::INVALID, |entry| entry.name),
+            _ => chunk.name(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn chunk_property_name(&self, id: ChunkId) -> crate::atom::Atom {
+        let Some(chunk) = self.chunks.get(id) else {
+            return crate::atom::Atom::INVALID;
+        };
+        match &chunk.storage {
+            crate::compiler::bytecode::ChunkStorage::Lazy(lazy_id) => self
+                .lazy_store
+                .entry(*lazy_id)
+                .map_or(crate::atom::Atom::INVALID, |entry| entry.property_name()),
+            _ => chunk.property_name(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn chunk_length(&self, id: ChunkId) -> u16 {
+        let Some(chunk) = self.chunks.get(id) else {
+            return 0;
+        };
+        match &chunk.storage {
+            crate::compiler::bytecode::ChunkStorage::Lazy(lazy_id) => self
+                .lazy_store
+                .entry(*lazy_id)
+                .map_or(0, |entry| entry.length),
+            _ => chunk.length(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn chunk_flags(&self, id: ChunkId) -> Option<crate::compiler::bytecode::ChunkFlags> {
+        let chunk = self.chunks.get(id)?;
+        match &chunk.storage {
+            crate::compiler::bytecode::ChunkStorage::Lazy(lazy_id) => self
+                .lazy_store
+                .entry(*lazy_id)
+                .map(|entry| crate::compiler::bytecode::ChunkFlags(entry.chunk_flags)),
+            _ => chunk.flags(),
+        }
+    }
+
     /// Records `source` for the code compiled after `mark`.
     pub fn attach_source(&mut self, mark: ChunkMark, source: &str) {
         self.attach_source_shared(mark, &source_text_from_str(source));

@@ -7,7 +7,7 @@
 use std::cell::RefCell;
 
 use super::*;
-use crate::compiler::bytecode::{Entry, Opcode, decode_op};
+use crate::compiler::bytecode::{ChunkFlags, ChunkStorage, Entry};
 use crate::compiler::lazy_store::LazyPlan;
 use crate::compiler::{evict_chunk, restore_chunk};
 use crate::error::ErrorKind;
@@ -75,12 +75,7 @@ fn stub_chunk(vm: &Vm) -> ChunkId {
         if vm
             .chunks
             .get(id)
-            .and_then(|chunk| chunk.as_resident())
-            .is_some_and(|body| {
-                body.code
-                    .first()
-                    .is_some_and(|word| decode_op(*word) == Opcode::CompileLazy)
-            })
+            .is_some_and(|chunk| matches!(chunk.storage, ChunkStorage::Lazy(_)))
         {
             return id;
         }
@@ -767,7 +762,6 @@ fn accessors_and_methods_may_be_new_to_a_filled_cache() {
         ],
     );
 }
-
 #[test]
 fn first_calls_may_recurse_and_throw() {
     check(
@@ -804,7 +798,6 @@ fn first_calls_may_recurse_and_throw() {
         ],
     );
 }
-
 #[test]
 fn closures_made_from_a_stub_run_the_compiled_function() {
     check(
@@ -824,7 +817,6 @@ fn closures_made_from_a_stub_run_the_compiled_function() {
         ],
     );
 }
-
 #[test]
 fn callers_with_many_locals_can_make_the_first_call() {
     let list: Vec<String> = (0..300).map(|n| format!("v{n} = {n}")).collect();
@@ -853,7 +845,6 @@ fn collect(
     }
     Ok(Value::UNDEFINED)
 }
-
 /// The stub has two registers. If the frame still ended there, a collection would free what the
 /// others refer to.
 #[test]
@@ -900,7 +891,6 @@ fn frame_shape(
         .fold(0.0, |all, &part| all * 1024.0 + f64::from(part));
     Ok(Value::from_f64(shape))
 }
-
 #[test]
 fn the_first_call_gets_the_same_frame_as_the_next() {
     check(
@@ -922,20 +912,10 @@ fn the_first_call_gets_the_same_frame_as_the_next() {
         )],
     );
 }
-
 /// A call decides from the stub how to enter the function, so the two must agree on all but
 /// the number of registers.
 #[test]
 fn a_stub_promises_what_the_function_keeps() {
-    const FLAGS: [u64; 7] = [
-        Entry::RUNS,
-        Entry::CALLS,
-        Entry::CONSTRUCTS,
-        Entry::CONSTRUCTS_CLASS,
-        Entry::STRICT,
-        Entry::CONVERTS_THIS,
-        Entry::CAPTURES,
-    ];
     for function in [
         "function () { return 1 }",
         "function (a, b = 1, ...c) { return arguments.length }",
@@ -949,25 +929,39 @@ fn a_stub_promises_what_the_function_keeps() {
         let mut engine = lazy_engine();
         let setup = format!("var with_, f; (() => {{ let outer = 1; f = {function} }})(); 0");
         engine.eval_script(&setup).expect("setup");
-        let known = |engine: &mut Engine| {
-            let vm = &mut engine.realm_mut().vm;
-            let atom = vm.intern("f");
-            let id = vm.global_binding(atom).expect("f").value.as_object();
-            let chunk = crate::vm::upvalue::closure_chunk(vm.heap.header(id.expect("function")))
-                .expect("chunk");
-            let chunk = vm.chunks.get_mut(chunk).expect("chunk");
-            let (entry, body) = chunk.enter(Entry::RUNS).expect("code");
-            let stub = decode_op(body.code[0]) == Opcode::CompileLazy;
-            (stub, FLAGS.map(|flag| entry.has(flag)), entry.parameters())
+        let chunk_id = stub_chunk(&engine.realm().vm);
+        let vm = &mut engine.realm_mut().vm;
+        let chunk = vm.chunks.get_mut(chunk_id).expect("chunk");
+        assert!(matches!(chunk.storage, ChunkStorage::Lazy(_)), "{function}");
+        assert!(chunk.enter(Entry::RUNS).is_none(), "{function}");
+        let ChunkStorage::Lazy(lazy_id) = &chunk.storage else {
+            unreachable!();
         };
-        let before = known(&mut engine);
+        let lazy = vm.lazy_store.entry(*lazy_id).expect("lazy");
+        let before = (
+            vm.chunk_flags(chunk_id),
+            vm.chunk_length(chunk_id),
+            vm.chunk_property_name(chunk_id),
+            lazy.plan.descs.len(),
+        );
         engine.eval_script("f({}, []); 0").expect(function);
-        let after = known(&mut engine);
-        assert_eq!((before.0, after.0), (true, false), "{function}");
-        assert_eq!((before.1, before.2), (after.1, after.2), "{function}");
+        let vm = &mut engine.realm_mut().vm;
+        let chunk = vm.chunks.get_mut(chunk_id).expect("chunk");
+        let (entry, body) = chunk.enter(Entry::RUNS).expect("code");
+        let keeps = entry.has(Entry::RUNS) && entry.has(Entry::CALLS);
+        assert!(keeps, "{function}");
+        assert_eq!(
+            (before.0.expect("flags").0, before.1, before.2, before.3),
+            (
+                body.flags.0 & (ChunkFlags::STRICT | ChunkFlags::ARROW | ChunkFlags::METHOD),
+                body.length,
+                body.property_name(),
+                body.upvalues.len()
+            ),
+            "{function}"
+        );
     }
 }
-
 #[test]
 fn a_failed_first_call_leaves_nothing_behind_and_can_be_repeated() {
     let mut engine = lazy_engine();

@@ -80,12 +80,12 @@ pub(crate) fn create_closure(
         .ok_or_else(|| {
             JsError::new(ErrorKind::InternalError, "closure child index out of range")
         })?;
-    if vm
-        .chunks
-        .get(chunk)
-        .and_then(crate::compiler::bytecode::Chunk::as_resident)
-        .is_none()
-    {
+    if vm.chunks.get(chunk).is_some_and(|c| {
+        matches!(
+            c.storage,
+            crate::compiler::bytecode::ChunkStorage::Swapped(_)
+        )
+    }) {
         vm.ensure_resident(chunk)?;
     }
     create_closure_for(vm, frame.reg_base(), frame.closure(), chunk)
@@ -120,15 +120,15 @@ fn create_closure_for_body(
 ) -> Option<ObjectId> {
     const WITHOUT: u16 = ChunkFlags::ARROW | ChunkFlags::ASYNC | ChunkFlags::METHOD;
     let (flags, plan) = {
-        let body = vm.chunks.get(chunk)?.as_resident()?;
+        let (flags, upvalues) = chunk_closure_meta(&vm.chunks, &vm.lazy_store, chunk)?;
         #[cfg(test)]
         crate::counters::count(crate::counters::Event::Closure);
-        let plan = match body.upvalues.as_slice() {
+        let plan = match upvalues {
             [] => CapturePlan::Empty,
             &[d] if d.is_local => CapturePlan::SingleLocal(d.index),
             _ => CapturePlan::Many,
         };
-        (body.flags, plan)
+        (flags, plan)
     };
     let proto = if (flags.0 & (ChunkFlags::GENERATOR | ChunkFlags::ASYNC)) != 0 {
         special_proto(vm, flags).or(vm.intrinsics.function_proto)
@@ -285,14 +285,14 @@ fn finish_closure_zeal(
             list
         }
         CapturePlan::Many => {
-            let body = vm.chunks.get(chunk)?.as_resident()?;
+            let descriptors = chunk_closure_meta(&vm.chunks, &vm.lazy_store, chunk)?.1;
             resolve_descriptors(
                 &mut vm.heap,
                 &mut vm.open_upvals,
                 &mut vm.open_upvals_top,
                 &mut vm.open_for_slot,
                 (reg_base, parent_closure),
-                body.upvalues.as_slice(),
+                descriptors,
             )?
         }
     };
@@ -345,13 +345,14 @@ fn alloc_closure_data_many_body(
     chunk: ChunkId,
     home: Option<ObjectId>,
 ) -> Option<NonZeroU32> {
+    let descriptors = chunk_closure_meta(&vm.chunks, &vm.lazy_store, chunk)?.1;
     let upvalues = resolve_descriptors(
         &mut vm.heap,
         &mut vm.open_upvals,
         &mut vm.open_upvals_top,
         &mut vm.open_for_slot,
         (reg_base, parent_closure),
-        vm.chunks.get(chunk)?.as_resident()?.upvalues.as_slice(),
+        descriptors,
     )?;
     let raw = vm.heap.closures.alloc_raw(ClosureData {
         env: None,
@@ -424,6 +425,25 @@ fn special_proto(vm: &mut Vm, flags: ChunkFlags) -> Option<ObjectId> {
         (true, true) => vm.atoms.intern("__ks_async_gen_func_proto"),
     };
     vm.global_binding(atom)?.value.as_object()
+}
+
+#[inline]
+fn chunk_closure_meta<'a>(
+    chunks: &'a crate::compiler::bytecode::ChunkArena,
+    lazy: &'a crate::compiler::lazy_store::LazyStore,
+    chunk: ChunkId,
+) -> Option<(ChunkFlags, &'a [crate::compiler::bytecode::UpvalueDesc])> {
+    match &chunks.get(chunk)?.storage {
+        crate::compiler::bytecode::ChunkStorage::Resident(body) => {
+            Some((body.flags, body.upvalues.as_slice()))
+        }
+        crate::compiler::bytecode::ChunkStorage::Lazy(id) => {
+            let entry = lazy.entry(*id)?;
+            Some((ChunkFlags(entry.chunk_flags), entry.plan.descs.as_slice()))
+        }
+        crate::compiler::bytecode::ChunkStorage::Swapped(_)
+        | crate::compiler::bytecode::ChunkStorage::Freed(_) => None,
+    }
 }
 
 fn resident_body(vm: &mut Vm, chunk: ChunkId) -> Result<&ChunkBody, JsError> {

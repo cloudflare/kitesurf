@@ -196,6 +196,20 @@ fn the_store_drops_code_whose_chunk_was_freed() {
 }
 
 #[test]
+fn chunk_arena_grows_by_quarter_above_1024() {
+    let mut arena = super::ChunkArena::new();
+    for i in 0..2_050u32 {
+        arena.push_lazy_with_text(i, crate::error::Span::default());
+    }
+    assert_eq!(arena.len(), 2_050);
+    assert!(
+        arena.chunks.capacity() < 3_000,
+        "{}",
+        arena.chunks.capacity()
+    );
+}
+
+#[test]
 fn all_functions_of_a_script_share_its_url() {
     for lazy in [false, true] {
         let mut engine = crate::Engine::new().expect("engine");

@@ -27,6 +27,14 @@ pub(crate) fn trim_list<T>(list: &mut Vec<T>) {
     }
 }
 
+fn push_chunk_slot(chunks: &mut Vec<Chunk>, chunk: Chunk) {
+    if chunks.len() == chunks.capacity() && chunks.len() >= 1024 {
+        let grow = (chunks.len() >> 2).max(256);
+        chunks.reserve_exact(grow);
+    }
+    chunks.push(chunk);
+}
+
 /// A moment before a compilation, to find the chunks that it added. Their numbers need not
 /// follow each other. It means nothing after a collection, so no script may run in between.
 #[derive(Clone, Copy, Debug)]
@@ -53,7 +61,7 @@ pub struct ChunkArena {
     /// Stored code of chunks that are gone. A collection has no access to the store, so the
     /// next call that has it passes these on.
     unwanted: Vec<(u64, u32)>,
-    body_bytes: usize,
+    pub(crate) body_bytes: usize,
     text_bytes: usize,
     evictions: u32,
     #[cfg(test)]
@@ -75,13 +83,20 @@ impl ChunkArena {
     }
 
     pub(crate) fn push_with_text(&mut self, body: ChunkBody, text_span: Span) -> ChunkId {
-        let chunk = Chunk::resident(body);
+        self.push_chunk(Chunk::resident(body), text_span)
+    }
+
+    pub(crate) fn push_lazy_with_text(&mut self, lazy_id: u32, text_span: Span) -> ChunkId {
+        self.push_chunk(Chunk::lazy(lazy_id), text_span)
+    }
+
+    fn push_chunk(&mut self, chunk: Chunk, text_span: Span) -> ChunkId {
         self.body_bytes += chunk.bytes();
         let id = self.upcoming(0);
         self.free.pop();
         match self.chunks.get_mut(id.index()) {
             Some(place) => *place = chunk,
-            None => self.chunks.push(chunk),
+            None => push_chunk_slot(&mut self.chunks, chunk),
         }
         self.recent.push(id);
         if is_function_text(text_span) {
@@ -222,6 +237,7 @@ impl ChunkArena {
                 self.give_back(id);
             }
         });
+        self.body_bytes += lazy.live_bytes();
         if freed > 0 {
             self.note_eviction();
         }
@@ -266,7 +282,12 @@ impl ChunkArena {
         let Some(chunk) = self.get_mut(id) else {
             return false;
         };
-        let name = chunk.name();
+        let name = match &chunk.storage {
+            ChunkStorage::Lazy(lazy_id) => lazy
+                .entry(*lazy_id)
+                .map_or(Atom::INVALID, |entry| entry.name),
+            _ => chunk.name(),
+        };
         let _text = chunk.text.take_if(|_| !is_named);
         chunk.prologue = None;
         match replace(&mut chunk.storage, ChunkStorage::Freed(name)) {
@@ -279,6 +300,10 @@ impl ChunkArena {
                 if let Some(id) = body.lazy_id() {
                     lazy.forget(id);
                 }
+                true
+            }
+            ChunkStorage::Lazy(lazy_id) => {
+                lazy.forget(lazy_id);
                 true
             }
         }
@@ -435,6 +460,7 @@ impl ChunkArena {
             match &chunk.storage {
                 ChunkStorage::Resident(body) => body.referenced_atoms().for_each(&mut visit),
                 ChunkStorage::Swapped(meta) => meta.atoms.iter().copied().for_each(&mut visit),
+                ChunkStorage::Lazy(_) => {}
                 ChunkStorage::Freed(name) => visit(*name),
             }
         }
@@ -459,6 +485,7 @@ impl ChunkArena {
                         + size_of_val(&*meta.children);
                     continue;
                 }
+                ChunkStorage::Lazy(_) => continue,
                 ChunkStorage::Freed(_) => continue,
             };
             let code_bytes = body.code.len() * size_of::<u32>();

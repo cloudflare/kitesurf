@@ -383,7 +383,7 @@ pub fn compile_script_in_vm(
     let proposals = store.proposals;
     let (arena, strings) = (&program.arena, &program.arena.strings);
     let result = spill::compile_or_spill(heap, atoms, chunks, |heap, atoms, chunks, spill| {
-        store.undo_pending();
+        chunks.body_bytes = chunks.body_bytes.saturating_sub(store.undo_pending());
         let mut compiler = Compiler::new(arena, strings, heap, atoms, chunks, spill);
         compiler.lazy_script = script;
         compiler.lazy_origin = 0;
@@ -433,7 +433,7 @@ pub(crate) fn compile_function_in_vm(
     let proposals = store.proposals;
     let (arena, strings) = (&program.arena, &program.arena.strings);
     let result = spill::compile_or_spill(heap, atoms, chunks, |heap, atoms, chunks, spill| {
-        store.undo_pending();
+        chunks.body_bytes = chunks.body_bytes.saturating_sub(store.undo_pending());
         let mut compiler = Compiler::new(arena, strings, heap, atoms, chunks, spill);
         compiler.lazy_script = script;
         compiler.lazy_origin = 0;

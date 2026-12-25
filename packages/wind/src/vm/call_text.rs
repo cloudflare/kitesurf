@@ -56,9 +56,8 @@ pub(crate) fn not_constructible(vm: &Vm, callee: Value) -> JsError {
 /// The error for calling the class `callee`, whose constructor is `chunk`.
 pub(super) fn class_without_new(vm: &Vm, callee: ObjectId, chunk: ChunkId) -> JsError {
     let written = vm
-        .chunks
-        .get(chunk)
-        .and_then(|chunk| vm.atoms.resolve(chunk.name()))
+        .atoms
+        .resolve(vm.chunk_name(chunk))
         .filter(|name| !name.is_empty())
         .map(str::to_owned);
     let name = written

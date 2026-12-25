@@ -55,7 +55,7 @@ impl ChunkArena {
             return;
         }
         self.update_since(mark, |chunk| {
-            if chunk.as_resident().is_some() {
+            if !matches!(chunk.storage, super::ChunkStorage::Freed(_)) {
                 chunk.text = Some((Arc::clone(source), Span::default()));
             }
         });
