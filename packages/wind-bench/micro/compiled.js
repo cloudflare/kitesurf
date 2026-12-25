@@ -32,7 +32,7 @@ op(
   "r = f(1, i);",
   "function g(a, b) { return a + b; } function f() { return g.apply(this, arguments); }",
 );
-op("comma and short circuit", "var n = i & 3, t; n && (t = 1, t += n), r = !n ? 0 : t;");
+op("comma and short circuit", "var m = i & 3, t; m && (t = 1, t += m), r = !m ? 0 : t;");
 op(
   "indexed for loop",
   "for (var k = 0, l = list.length, s = 0; k < l; k++) { var x = list[k]; s += x; } r = s;",
