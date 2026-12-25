@@ -19,9 +19,8 @@ use crate::cascade::apply::{
 };
 pub use crate::cascade::rule_index::{build_rule_index, build_rule_index_with_presence};
 use crate::cascade::rule_index::{
-    expand_raw_decl, with_ascii_lower, AttrShareKind, CascadeKey, CompiledValue, CustomNameSink,
-    CustomNames, IndexedDecl, IndexedRule, Origin, RuleBuckets, RuleFilter, RuleIndex, ScopeDef,
-    TextSpan,
+    expand_raw_decl, with_ascii_lower, CascadeKey, CompiledValue, CustomNameSink, CustomNames,
+    IndexedDecl, IndexedRule, Origin, RuleBuckets, RuleFilter, RuleIndex, ScopeDef, TextSpan,
 };
 use crate::computed::{DisplayMode, FontFamilyId, StyleId, StylePool};
 use crate::cssom::container::{
@@ -1215,7 +1214,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 && entry.attr_hash == key.attr_hash
                 && (!self.index.has_lang_rules
                     || (entry.lang_hash == key.lang_hash
-                        && self.dom.lang_value(entry.node) == self.dom.lang_value(node)))
+                        && (key.lang_hash == 0
+                            || self.dom.lang_value(entry.node) == self.dom.lang_value(node))))
                 && entry.pos_bits == key.pos_bits
                 && entry.container_chain == key.container_chain
                 && self.dom.tag_name(entry.node) == self.dom.tag_name(node)
@@ -1295,7 +1295,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
                     && entry.attr_hash == attr_hash
                     && (!self.index.has_lang_rules
                         || (entry.lang_hash == lang_hash
-                            && self.dom.lang_value(entry.node) == self.dom.lang_value(node)))
+                            && (lang_hash == 0
+                                || self.dom.lang_value(entry.node)
+                                    == self.dom.lang_value(node))))
                     && entry.pos_bits == pos_bits
                     && entry.container_chain == container_chain
                     && self.same_hashed_attrs(attr_hash, entry.node, node)
@@ -1361,9 +1363,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
         (hash ^ (hash >> 32)) as u32
     }
 
-    /// Past 64 predicates `attr_hash` is a hash, not an exact mask, so compare the attributes.
+    /// Past 64 tests `attr_hash` is a hash, not an exact mask, so compare the attributes.
     fn same_hashed_attrs(&self, attr_hash: u64, a: NodeId, b: NodeId) -> bool {
-        !self.index.attr_pred_overflow
+        !self.index.attr_key_hashed
             || attr_hash == 0
             || same_referenced_attrs(self.dom, self.index, a, b)
     }
@@ -2745,13 +2747,13 @@ fn attrs_match_one_way<D: DomView>(
         if !same {
             return;
         }
-        match index.attr_sharing_kind(name) {
-            AttrShareKind::Ignored => {}
-            AttrShareKind::ExistsOnly => same &= dom.attr_value(other, name).is_some(),
-            AttrShareKind::Value => {
-                same &= dom.attr_value(from, name) == dom.attr_value(other, name);
-            }
-        }
+        let Some(tests) = index.attr_tests_for_name(name) else {
+            return;
+        };
+        let (value, other) = (dom.attr_value(from, name), dom.attr_value(other, name));
+        let passes = |value: Option<&str>, idx| value.is_some_and(|v| index.eval_attr_pred(idx, v));
+        let same_tests = |&idx: &u32| passes(value, idx) == passes(other, idx);
+        same = value == other || (!tests.by_value && tests.preds.iter().all(same_tests));
     });
     same
 }
@@ -2773,9 +2775,7 @@ fn scan_node_attrs<D: DomView>(
     table_has_cellpadding: bool,
     is_table: bool,
 ) -> NodeAttrScan {
-    let fast = index.attr_predicates.is_empty()
-        && !index.attr_pred_overflow
-        && index.structural_attrs.is_empty();
+    let fast = index.attr_predicates.is_empty() && index.structural_attrs.is_empty();
     if fast {
         let cell_hint = table_has_cellpadding
             && dom.tag_name(node).is_some_and(|tag| {
@@ -2812,17 +2812,22 @@ fn scan_node_attrs<D: DomView>(
             rejected = true;
             return;
         }
-        if index.attr_pred_overflow {
-            hash_overflow_attr(dom, index, node, name, &mut hash);
-            return;
-        }
-        let Some(preds) = index.attr_pred_indices_for_name(name) else {
+        let Some(tests) = index.attr_tests_for_name(name) else {
             return;
         };
         let actual = dom.attr_value(node, name).unwrap_or("");
-        for &pi in preds {
-            if index.eval_attr_pred(pi, actual) {
-                mask |= 1u64 << pi;
+        if tests.by_value {
+            mix_attr_hash(&mut hash, fnv_pair(name, actual));
+            return;
+        }
+        for &idx in &tests.preds {
+            if !index.eval_attr_pred(idx, actual) {
+                continue;
+            }
+            if index.attr_key_hashed {
+                mix_attr_hash(&mut hash, attr_test_hash(idx));
+            } else {
+                mask |= 1u64 << idx;
             }
         }
     });
@@ -2845,7 +2850,7 @@ fn scan_node_attrs<D: DomView>(
     };
     let attr_key = if rejected {
         None
-    } else if index.attr_pred_overflow {
+    } else if index.attr_key_hashed {
         Some(hash)
     } else {
         Some(mask)
@@ -2858,29 +2863,15 @@ fn scan_node_attrs<D: DomView>(
     }
 }
 
-fn hash_overflow_attr<D: DomView>(
-    dom: &D,
-    index: &RuleIndex,
-    node: NodeId,
-    name: &str,
-    hash: &mut u64,
-) {
-    match index.attr_sharing_kind(name) {
-        AttrShareKind::Ignored => {}
-        AttrShareKind::ExistsOnly => {
-            mix_attr_hash(hash, fnv_str_lower(name));
-            *hash |= 1;
-        }
-        AttrShareKind::Value => {
-            let value = dom.attr_value(node, name).unwrap_or_default();
-            mix_attr_hash(hash, fnv_pair(name, value));
-            *hash |= 1;
-        }
-    }
+/// Adds one element of a set. The low bit keeps the hash of a set that is not empty nonzero.
+fn mix_attr_hash(acc: &mut u64, elem: u64) {
+    *acc = (*acc ^ elem.rotate_left((elem & 63) as u32)) | 1;
 }
 
-fn mix_attr_hash(acc: &mut u64, elem: u64) {
-    *acc ^= elem.rotate_left((elem & 63) as u32);
+fn attr_test_hash(idx: u32) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    fold_bytes(&mut hash, &idx.to_le_bytes());
+    hash
 }
 
 fn fnv_str_lower(name: &str) -> u64 {
@@ -2942,12 +2933,45 @@ mod tests {
         styles.pool.paint(boxed.paint).color
     }
 
+    #[test]
+    fn attributes_share_by_the_tests_they_pass() {
+        let mut css = String::from("[class^=\"x-\"] b { color: red } ");
+        for i in 0..80 {
+            css.push_str(&format!("[data-k=\"{i}\"] {{ color: red }} "));
+        }
+        let index = index_of(&css);
+        assert!(index.attr_key_hashed);
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let mut key = |attrs: &[(&str, &str)]| {
+            let node = element(&mut dom, root, "p", attrs);
+            let scan = scan_node_attrs(&dom, &index, node, false, false);
+            (node, scan.attr_key.expect("no structural attributes"))
+        };
+        let (plain, plain_key) = key(&[("class", "one")]);
+        let (other, other_key) = key(&[("class", "two"), ("data-k", "none")]);
+        let (icon, icon_key) = key(&[("class", "x-icon")]);
+        let (menu, menu_key) = key(&[("class", "x-menu")]);
+        assert_eq!((plain_key, other_key), (0, 0));
+        assert_eq!(icon_key, menu_key);
+        assert_ne!(icon_key, 0);
+        assert!(same_referenced_attrs(&dom, &index, plain, other));
+        assert!(same_referenced_attrs(&dom, &index, icon, menu));
+        assert!(!same_referenced_attrs(&dom, &index, icon, plain));
+        assert!(!same_referenced_attrs(&dom, &index, plain, icon));
+    }
+
+    fn index_of(css: &str) -> RuleIndex {
+        let media = DefaultMediaEnv::default();
+        build_rule_index("", &[css], &media, &StyleLimits::default())
+    }
+
     /// Attribute indices whose mixed hashes XOR to zero, so any split of them collides.
     fn xor_dependent_attrs(names: &[String]) -> Vec<usize> {
         let mut basis: Vec<(u64, u128)> = Vec::new();
-        for (index, name) in names.iter().enumerate() {
+        for index in 0..names.len() {
             let mut value = 0u64;
-            mix_attr_hash(&mut value, fnv_str_lower(name));
+            mix_attr_hash(&mut value, attr_test_hash(index as u32));
             value &= !1;
             let mut members = 1u128 << index;
             for &(other, other_members) in &basis {

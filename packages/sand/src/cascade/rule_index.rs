@@ -415,11 +415,14 @@ impl RuleBuckets {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AttrShareKind {
-    Ignored,
-    ExistsOnly,
-    Value,
+/// An attribute with more distinct tests than this is shared by its whole value instead.
+const MAX_TESTS_PER_ATTR: usize = 128;
+
+/// Tests that selectors make on one attribute, as indices into `attr_predicates`.
+#[derive(Clone, Debug, Default)]
+pub struct AttrTests {
+    pub preds: SmallVec<[u32; 4]>,
+    pub by_value: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -487,12 +490,11 @@ pub struct RuleIndex {
     decl_tokens: RefCell<Vec<Token>>,
     pub properties: PropertyRegistry,
     pub referenced_attrs: FxHashSet<String>,
-    pub value_referenced_attrs: FxHashSet<AtomId>,
-    pub exists_only_attrs: FxHashSet<AtomId>,
     pub referenced_ids: FxHashSet<AtomId>,
     pub attr_predicates: Vec<AttrPredicate>,
-    pub attr_pred_by_name: FxHashMap<AtomId, SmallVec<[u8; 4]>>,
-    pub attr_pred_overflow: bool,
+    pub attr_tests: FxHashMap<AtomId, AttrTests>,
+    /// Whether sharing keys hash the matching tests because a 64-bit mask cannot hold them.
+    pub attr_key_hashed: bool,
     pub structural_tags: FxHashMap<AtomId, StructuralCond>,
     pub structural_classes: FxHashMap<AtomId, StructuralCond>,
     pub structural_attrs: FxHashSet<AtomId>,
@@ -557,29 +559,14 @@ impl RuleIndex {
         self.is_referenced_attr(name)
     }
 
-    /// Classify how `name` is referenced by indexed selectors for style sharing.
-    pub fn attr_sharing_kind(&self, name: &str) -> AttrShareKind {
-        let Some(atom) = self.atoms.get_ascii_lower(name) else {
-            return AttrShareKind::Ignored;
-        };
-        if self.value_referenced_attrs.contains(&atom) {
-            return AttrShareKind::Value;
-        }
-        if self.exists_only_attrs.contains(&atom) {
-            return AttrShareKind::ExistsOnly;
-        }
-        AttrShareKind::Ignored
-    }
-
-    /// Predicate indices for `name`, or `None` when it has no exact predicates.
-    pub fn attr_pred_indices_for_name(&self, name: &str) -> Option<&[u8]> {
-        let atom = self.atoms.get_ascii_lower(name)?;
-        self.attr_pred_by_name.get(&atom).map(|v| v.as_slice())
+    /// Tests that selectors make on the attribute `name`, if any.
+    pub fn attr_tests_for_name(&self, name: &str) -> Option<&AttrTests> {
+        self.attr_tests.get(&self.atoms.get_ascii_lower(name)?)
     }
 
     /// Evaluate a stored attribute predicate against an actual attribute value.
-    pub fn eval_attr_pred(&self, pred_idx: u8, actual: &str) -> bool {
-        let Some(pred) = self.attr_predicates.get(usize::from(pred_idx)) else {
+    pub fn eval_attr_pred(&self, pred_idx: u32, actual: &str) -> bool {
+        let Some(pred) = self.attr_predicates.get(pred_idx as usize) else {
             return false;
         };
         if pred.op == AttrOp::Exists {
@@ -2210,47 +2197,30 @@ impl<M: MediaEnv> Builder<'_, M> {
 
     fn record_attr_sharing(&mut self, attr: &AttrSelector) {
         let atom = self.atoms.intern_ascii_lowercase(&attr.name);
-        if attr.op != AttrOp::Exists {
-            self.index.value_referenced_attrs.insert(atom);
-            self.index.exists_only_attrs.remove(&atom);
-        } else if !self.index.value_referenced_attrs.contains(&atom) {
-            self.index.exists_only_attrs.insert(atom);
-        }
-        self.record_attr_predicate(atom, attr);
-    }
-
-    fn record_attr_predicate(&mut self, atom: AtomId, attr: &AttrSelector) {
-        if self.index.attr_pred_overflow {
-            return;
-        }
-        let duplicate = self.index.attr_predicates.iter().any(|pred| {
-            (
-                pred.attr,
-                pred.op,
-                pred.case_insensitive,
-                pred.value.as_str(),
-            ) == (atom, attr.op, attr.case_insensitive, attr.value.as_str())
+        let known = &mut self.index.attr_predicates;
+        let tests = self.index.attr_tests.entry(atom).or_default();
+        let duplicate = tests.preds.iter().any(|&idx| {
+            known.get(idx as usize).is_some_and(|pred| {
+                pred.op == attr.op
+                    && pred.case_insensitive == attr.case_insensitive
+                    && pred.value == attr.value
+            })
         });
-        if duplicate {
+        if tests.by_value || duplicate {
             return;
         }
-        let len = self.index.attr_predicates.len();
-        if len >= 64 {
-            self.index.attr_pred_overflow = true;
+        if tests.preds.len() >= MAX_TESTS_PER_ATTR {
+            tests.by_value = true;
             return;
         }
-        let idx = len as u8;
-        self.index.attr_predicates.push(AttrPredicate {
+        tests.preds.push(known.len() as u32);
+        known.push(AttrPredicate {
             attr: atom,
             op: attr.op,
             value: attr.value.clone(),
             case_insensitive: attr.case_insensitive,
         });
-        self.index
-            .attr_pred_by_name
-            .entry(atom)
-            .or_default()
-            .push(idx);
+        self.index.attr_key_hashed = known.len() > 64;
     }
 
     fn record_ancestor_keys(&mut self, ops: &[SelectorOp], nested: bool) {
@@ -3365,25 +3335,22 @@ mod tests {
     }
 
     #[test]
-    fn attr_predicates_stop_at_the_overflow_limit() {
-        let mut css = String::new();
-        for value in 0..70 {
+    fn attributes_with_many_tests_share_by_value() {
+        let mut css = String::from("[data-j]{color:red} ");
+        for value in 0..200 {
             css.push_str(&format!("[data-k=\"v{value}\"] {{ color: red }} "));
         }
         let index = index_for(&css);
-        assert!(index.attr_pred_overflow);
-        assert_eq!(index.attr_predicates.len(), 64);
-        let count = index
-            .attr_pred_indices_for_name("data-k")
-            .map_or(0, |v| v.len());
-        assert_eq!(count, 64);
+        assert!(index.attr_key_hashed);
+        assert_eq!(index.attr_predicates.len(), MAX_TESTS_PER_ATTR + 1);
+        let by_value = |name: &str| index.attr_tests_for_name(name).map(|tests| tests.by_value);
+        assert_eq!(by_value("data-k"), Some(true));
+        assert_eq!(by_value("DATA-J"), Some(false));
+        assert_eq!(by_value("data-x"), None);
         let index = index_for("[data-k=\"v0\"]{color:red} [data-k=\"v1\"]{color:blue}");
-        assert!(!index.attr_pred_overflow);
-        assert_eq!(index.attr_predicates.len(), 2);
-        assert_eq!(
-            index.attr_pred_indices_for_name("data-k"),
-            Some(&[0u8, 1u8][..])
-        );
+        assert!(!index.attr_key_hashed);
+        let tests = index.attr_tests_for_name("data-k").expect("two tests");
+        assert_eq!(tests.preds.as_slice(), [0, 1]);
     }
 
     #[test]
