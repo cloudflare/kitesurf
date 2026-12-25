@@ -52,7 +52,7 @@ enum Owner {
 }
 
 #[rustfmt::skip]
-const MARKS: [(Owner, &[(&str, Shortcut)]); 22] = [
+const MARKS: [(Owner, &[(&str, Shortcut)]); 23] = [
     (
         Owner::Global,
         &[
@@ -110,6 +110,13 @@ const MARKS: [(Owner, &[(&str, Shortcut)]); 22] = [
     ),
     (Owner::Object("Object"), &[("hasOwn", Shortcut::HAS_OWN), ("keys", Shortcut::OBJECT_KEYS), ("entries", Shortcut::OBJECT_ENTRIES), ("assign", Shortcut::OBJECT_ASSIGN)]),
     (Owner::Object("Array"), &[("isArray", Shortcut::IS_ARRAY)]),
+    (
+        Owner::Object("JSON"),
+        &[
+            ("parse", Shortcut::JSON_PARSE),
+            ("stringify", Shortcut::JSON_STRINGIFY),
+        ],
+    ),
     (
         Owner::Prototype("Array"),
         &[

@@ -291,16 +291,15 @@ impl Heap {
     }
 
     #[inline]
-    pub(crate) fn alloc_object_inline(
+    pub(crate) fn alloc_object_inline_array(
         &mut self,
         class: SlabClass,
         mut header: ObjHeader,
-        values: &[Value],
+        vals: &[Value; 8],
     ) -> ObjectId {
         #[cfg(feature = "gc_zeal")]
         crate::gc::collect_before_allocation(self);
         debug_assert_eq!(header.flags & FLAG_CLEAN, 0);
-        debug_assert!(values.len() <= usize::from(class.inline_slots()));
         header.inline_cap = class.inline_slots();
         let granule = self.take_granule(class);
         let proto = header.proto.map_or(0, ObjectId::raw);
@@ -315,20 +314,18 @@ impl Heap {
         let cells = &mut self.cells[start..start + class.granules_per_cell() as usize];
         cells[0] = [word0, word1];
         cells[1] = [header.payload, word3];
-        let undef = Value::UNDEFINED.to_bits();
-        let slot_at = |i: usize| values.get(i).map_or(undef, |v| v.to_bits());
         match class {
             SlabClass::Class0 => {}
-            SlabClass::Class1 => cells[2] = [slot_at(0), slot_at(1)],
+            SlabClass::Class1 => cells[2] = [vals[0].0, vals[1].0],
             SlabClass::Class2 => {
-                cells[2] = [slot_at(0), slot_at(1)];
-                cells[3] = [slot_at(2), slot_at(3)];
+                cells[2] = [vals[0].0, vals[1].0];
+                cells[3] = [vals[2].0, vals[3].0];
             }
             SlabClass::Class3 => {
-                cells[2] = [slot_at(0), slot_at(1)];
-                cells[3] = [slot_at(2), slot_at(3)];
-                cells[4] = [slot_at(4), slot_at(5)];
-                cells[5] = [slot_at(6), slot_at(7)];
+                cells[2] = [vals[0].0, vals[1].0];
+                cells[3] = [vals[2].0, vals[3].0];
+                cells[4] = [vals[4].0, vals[5].0];
+                cells[5] = [vals[6].0, vals[7].0];
             }
         }
         self.live_bytes += class.cell_bytes() as usize;

@@ -673,6 +673,29 @@ fn stringify_native(
     })
 }
 
+/// Fast path for 1-argument `JSON.parse` and `JSON.stringify` native shortcuts.
+/// Returns `Value::EMPTY` on fallback or error so native entrypoints handle coercion and throws.
+#[inline(never)]
+pub(crate) fn json_shortcut(vm: &mut Vm, is_parse: bool, argc: u8, first: Value) -> u64 {
+    if argc != 1 {
+        return Value::EMPTY.to_bits();
+    }
+    if is_parse {
+        let Some(id) = first.as_string() else {
+            return Value::EMPTY.to_bits();
+        };
+        return match super::json_codec::json_parse_string_vm(vm, id) {
+            Ok(value) => value.to_bits(),
+            Err(_) => Value::EMPTY.to_bits(),
+        };
+    }
+    match super::json_codec::json_stringify_direct(vm, first, "") {
+        Ok(super::json_codec::DirectResult::Value(id)) => Value::from_string(id).to_bits(),
+        Ok(super::json_codec::DirectResult::Omitted) => Value::UNDEFINED.to_bits(),
+        Ok(super::json_codec::DirectResult::Fallback) | Err(_) => Value::EMPTY.to_bits(),
+    }
+}
+
 /// Installs the `JSON` namespace and its methods into the realm.
 #[optimize(size)]
 pub fn install_json_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
