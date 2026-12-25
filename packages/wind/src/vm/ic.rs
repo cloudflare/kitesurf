@@ -23,8 +23,10 @@ mod length_tests;
 #[cfg(test)]
 mod tests;
 
+use accessors::{eval_accessor_fast, eval_own_pic, eval_proto_pic};
 pub(crate) use accessors::{
-    Entered, cached_getter, cached_setter, pic_accessor_slot, store_accessor_slot,
+    Entered, PicGetAccessor, cached_getter, cached_setter, pic_accessor_slot, pic_get_accessor,
+    probe_shape_getter, record_shape_getter, store_accessor_slot,
 };
 pub(crate) use index_cache::{inherits_no_index, inherits_no_index_at, inherits_no_index_push};
 pub(super) use proto_cache::NO_HOLDER;
@@ -200,7 +202,7 @@ pub(crate) fn fast_pic_set(
                 }
                 return true;
             }
-            kind if kind == IcKind::Accessor as u32 => {}
+            kind if kind == IcKind::Accessor as u32 || kind == IcKind::OwnAccessor as u32 => {}
             _ => {
                 let outside = InlineCache::with_fields(
                     atom,
@@ -675,6 +677,27 @@ fn view_pic_rest(
                     return value;
                 }
             }
+            kind if kind == IcKind::OwnAccessor as u32 => {
+                return eval_own_pic(
+                    vm,
+                    cells,
+                    shape_word,
+                    word3,
+                    id,
+                    table.slot_or_target[index],
+                );
+            }
+            kind if kind == IcKind::Accessor as u32 && aux > 0xFF => {
+                return eval_proto_pic(
+                    vm,
+                    cells,
+                    shape_word,
+                    word3,
+                    atom,
+                    id,
+                    table.slot_or_target[index],
+                );
+            }
             kind if kind == IcKind::Accessor as u32 && shape != ShapeId::DICT.0 => {
                 return Value::EMPTY;
             }
@@ -704,6 +727,11 @@ fn fast_get_object_rest(
     }
     match kind {
         k if k == IcKind::Dictionary as u32 => view_dictionary(vm, view.cells, cache.atom, id),
+        k if k == IcKind::OwnAccessor as u32
+            || (k == IcKind::Accessor as u32 && (slot_aux as u32) > 0xFF) =>
+        {
+            eval_accessor_fast(vm, view.cells, cache, slot_aux, id)
+        }
         k if k == IcKind::Megamorphic as u32 || k == IcKind::TypedLength as u32 => {
             view_elsewhere(vm, view.cells, cache, slot_aux as u32, id)
         }

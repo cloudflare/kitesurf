@@ -27,7 +27,7 @@ const ROOM: usize = 1024;
 pub(crate) struct Target {
     pub(crate) chunk: ChunkId,
     pub(crate) closure: ObjectId,
-    pub(super) entry: Entry,
+    pub(crate) entry: Entry,
     pub(super) body: usize,
     pub(super) code: usize,
     pub(super) upvals: usize,
@@ -69,7 +69,7 @@ pub(crate) fn closure_payload(index: u32, chunk: Option<ChunkId>) -> u64 {
 /// Returns the index of the data, the code and the header flags of a closure.
 /// Reads the cell pair once and decodes the index, chunk id, and marks.
 #[inline(always)]
-pub(super) fn closure_parts(vm: &Vm, callee: ObjectId) -> Option<(u32, ChunkId, u16)> {
+pub(crate) fn closure_parts(vm: &Vm, callee: ObjectId) -> Option<(u32, ChunkId, u16)> {
     let &[payload, word] = vm.heap.cells.get(callee.raw() as usize + 1)?;
     if (word >> 16) & 0xFF != ObjectKind::Closure as u64 {
         return None;
@@ -228,7 +228,7 @@ pub(super) fn target_cached(
 /// Finds a function whose call needs a frame and nothing else. Classes, generators, async
 /// functions, bound functions and everything that is not a closure do more, or throw.
 #[inline(always)]
-pub(super) fn find_plain(vm: &mut Vm, callee: ObjectId) -> Option<Target> {
+pub(crate) fn find_plain(vm: &mut Vm, callee: ObjectId) -> Option<Target> {
     let (index, chunk, marks) = closure_parts(vm, callee)?;
     if marks & (FLAG_CTOR | FLAG_BOUND) != 0 {
         return None;

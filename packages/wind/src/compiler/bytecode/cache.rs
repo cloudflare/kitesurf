@@ -45,6 +45,9 @@ pub enum IcKind {
     /// A built-in shortcut stored directly on a permanent static built-in object,
     /// guarded by `proto_write_epoch` and the object id.
     OwnShortcut = 17,
+    /// Getter-only own accessor stored directly in an ordinary shape slot.
+    /// `slot_or_pic` holds the slot offset, and `shape_getters` caches the resolved target.
+    OwnAccessor = 18,
 }
 
 impl IcKind {
@@ -70,6 +73,7 @@ impl IcKind {
             15 => Self::NumberMember,
             16 => Self::ProtoShortcut,
             17 => Self::OwnShortcut,
+            18 => Self::OwnAccessor,
             _ => Self::Uninitialized,
         }
     }
