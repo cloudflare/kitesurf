@@ -878,7 +878,7 @@ mod tests {
         });
         page.splice(1..3, new)?;
         let mut fresh = records(&[(NO_RECORD, 6), (0, 4), (1, 4), (2, 4), (0, 5), (0, 6)])?;
-        fresh.paragraphs.push(text(2, 11)?);
+        fresh.paragraphs.push(text(3, 11)?);
         fresh.paragraphs.push(text(4, 7)?);
         fresh.atomics.push(AtomicSpec {
             node: NodeId::from_raw(12).ok_or("node")?,
@@ -895,16 +895,16 @@ mod tests {
             len: 1,
             block_basis: None,
         });
-        fresh.margins.insert(2, PhysicalEdges::default());
+        fresh.margins.insert(3, PhysicalEdges::default());
         fresh.margins.insert(4, PhysicalEdges::default());
         fresh.positioned.push(PositionedRecord {
             node: NodeId::from_raw(13).ok_or("node")?,
-            block: 1,
+            block: 2,
             paragraph: 0,
             line: 0,
             offset: 0.0,
             position: None,
-            origin: 2,
+            origin: 3,
             logical: false,
             done: true,
             next: NO_RECORD,
@@ -939,7 +939,7 @@ mod tests {
         {
             return Err("tables");
         }
-        if page.positioned.first().ok_or("positioned")?.block != 1
+        if page.positioned.first().ok_or("positioned")?.block != 2
             || page.positioned.first().ok_or("positioned")?.paragraph != 0
         {
             return Err("positioned");
