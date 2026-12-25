@@ -1419,6 +1419,20 @@ impl ParaView<'_> {
     }
 }
 
+/// The chunk of paragraph items at `at`, which `fits` says is always there.
+#[cold]
+#[inline(never)]
+fn chunk_missing(at: usize, len: usize) -> ! {
+    panic!("index out of bounds: the len is {len} but the index is {at}");
+}
+
+/// The items of one chunk from `from` to `end`, which `fits` says are always there.
+#[cold]
+#[inline(never)]
+fn chunk_short(end: usize, len: usize) -> ! {
+    panic!("range end index {end} out of range for slice of length {len}");
+}
+
 impl QItemSource for ParaView<'_> {
     type Chunk<'a>
         = &'a [ParaItem]
@@ -1453,10 +1467,15 @@ impl QItemSource for ParaView<'_> {
     #[inline(always)]
     fn chunk(&self, at: usize, len: usize) -> (&[ParaItem], usize) {
         let index = self.start + at;
-        let chunk = &self.items.chunks[index / PARA_CHUNK];
+        let Some(chunk) = self.items.chunks.get(index / PARA_CHUNK) else {
+            chunk_missing(index / PARA_CHUNK, self.items.chunks.len());
+        };
         let from = index % PARA_CHUNK;
         let count = (PARA_CHUNK - from).min(len.min(self.len - at));
-        (&chunk[from..from + count], count)
+        let Some(items) = chunk.get(from..from + count) else {
+            chunk_short(from + count, chunk.len());
+        };
+        (items, count)
     }
 
     #[inline(always)]
@@ -2208,9 +2227,10 @@ fn fnv_segment(mut key: u64, bytes: &[u8]) -> u64 {
     key = (key ^ bytes.len() as u64).wrapping_mul(PRIME);
     let mut chunks = bytes.chunks_exact(8);
     for chunk in &mut chunks {
-        let mut word = [0u8; 8];
-        word.copy_from_slice(chunk);
-        key = (key ^ u64::from_le_bytes(word)).wrapping_mul(PRIME);
+        let Ok(word) = <&[u8; 8]>::try_from(chunk) else {
+            break;
+        };
+        key = (key ^ u64::from_le_bytes(*word)).wrapping_mul(PRIME);
     }
     (key ^ tail_word(chunks.remainder())).wrapping_mul(PRIME)
 }
@@ -2223,14 +2243,12 @@ fn tail_word(tail: &[u8]) -> u64 {
     let len = tail.len();
     let mut word = 0u64;
     let mut at = 0usize;
-    if len >= 4 {
-        if let Ok(head) = <&[u8; 4]>::try_from(&tail[..4]) {
-            word = u64::from(u32::from_le_bytes(*head));
-        }
+    if let Some(head) = tail.first_chunk::<4>() {
+        word = u64::from(u32::from_le_bytes(*head));
         at = 4;
     }
     if len - at >= 2 {
-        if let Ok(pair) = <&[u8; 2]>::try_from(&tail[at..at + 2]) {
+        if let Some(pair) = tail.get(at..).and_then(|rest| rest.first_chunk::<2>()) {
             word |= u64::from(u16::from_le_bytes(*pair)) << (at * 8);
         }
         at += 2;
@@ -2477,8 +2495,7 @@ fn measure_segment(
             (font, weight)
         }
     };
-    let font_key = if font < 0 { 0 } else { font as u32 + 1 };
-    let (anywhere, spacing_trim, shape_key) = (qs.anywhere, qs.spacing_trim, qs.shape_key);
+    let (anywhere, spacing_trim) = (qs.anywhere, qs.spacing_trim);
     let generation = text.fonts.generation();
     let weight_bits = weight.to_bits();
     let (mut key, over, under, line_height) = if qs.key_cached
@@ -2488,6 +2505,7 @@ fn measure_segment(
     {
         (qs.key_prefix, qs.key_over, qs.key_under, qs.key_line_height)
     } else {
+        let font_key = font_key_of(font);
         let known = qs.metrics.iter().find(|entry| entry.0 == font_key).copied();
         let (over, under, line_height) = match known {
             Some((_, over, under, line_height)) => (over, under, line_height),
@@ -2496,6 +2514,7 @@ fn measure_segment(
         qs.key_over = over;
         qs.key_under = under;
         qs.key_line_height = line_height;
+        let shape_key = qs.shape_key;
         let key = key_prefix(qs, generation, shape_key, font, weight_bits);
         (key, over, under, line_height)
     };
@@ -2534,7 +2553,6 @@ fn measure_segment(
         qs_index,
         font,
         weight,
-        font_key,
         segment,
         trim,
         context,
@@ -2626,6 +2644,16 @@ fn segment_metrics(
     (extents.over, extents.under, extents.line_height)
 }
 
+/// The metric-table key of a font id: 0 for no font, index + 1 otherwise.
+#[inline]
+fn font_key_of(font: i32) -> u32 {
+    if font < 0 {
+        0
+    } else {
+        font as u32 + 1
+    }
+}
+
 /// Shape a segment that is not in the word table and keep its width there.
 #[cold]
 #[inline(never)]
@@ -2637,7 +2665,6 @@ fn measure_segment_miss(
     qs_index: u32,
     font: i32,
     weight: f32,
-    font_key: u32,
     segment: &str,
     trim: usize,
     context: ShapeContext<'_>,
@@ -2657,6 +2684,7 @@ fn measure_segment_miss(
     let needs_rare = plan.needs();
     let style = boxes.style_by_id(style_id);
     let generation = text.fonts.generation();
+    let font_key = font_key_of(font);
     let font_id = if font_key == 0 {
         None
     } else {
@@ -2689,7 +2717,7 @@ fn measure_segment_miss(
             ligatures: qs.ligatures,
         },
     };
-    let features = &quick.style_list[qs_index as usize].features;
+    let features = &qs.features;
     if let Some(ascii) = quick.table.ascii.measure(
         &mut text.shaper,
         &params,
@@ -2738,24 +2766,18 @@ fn measure_segment_miss(
     let run_mark = quick.shaped.runs.len();
     text.shaper
         .shape_run_in_context_with_features(params, context, features, &mut quick.shaped);
-    let width: f32 = quick.shaped.runs[run_mark..]
-        .iter()
-        .map(|run| run.advance)
-        .sum();
+    let runs = &quick.shaped.runs[run_mark..];
+    let glyphs = &quick.shaped.glyphs[glyph_mark..];
+    let width: f32 = runs.iter().map(|run| run.advance).sum();
     let trimmed = if punct_pair {
-        internal_trim(
-            segment,
-            &quick.shaped.glyphs[glyph_mark..],
-            style.font_size,
-            true,
-        )
+        internal_trim(segment, glyphs, style.font_size, true)
     } else {
         0.0
     };
     let width = width - trimmed;
     let len = segment.len();
     let trailing = if trim < len {
-        quick.shaped.glyphs[glyph_mark..]
+        glyphs
             .iter()
             .filter(|glyph| {
                 let cluster = glyph.cluster as usize;
@@ -2768,10 +2790,7 @@ fn measure_segment_miss(
     };
     let (first, last, widest) =
         if needs_rare && (clusters_wanted || punct_first != 0 || punct_last != 0) {
-            cluster_extents(
-                &quick.shaped.runs[run_mark..],
-                &quick.shaped.glyphs[glyph_mark..],
-            )
+            cluster_extents(runs, glyphs)
         } else {
             (0.0, 0.0, 0.0)
         };
@@ -5737,11 +5756,31 @@ struct PlainEdges {
     open_height: f32,
 }
 
-/// What an edge item changed in the plain line breaker.
-struct PlainEdgeUpdate {
-    flags: u32,
-    lo: f32,
-    wrapped: bool,
+/// Wrap bit of the flags an edge update carries, free in the line flags (bits 0 to 3).
+const FLAG_WRAP: u32 = 1 << 4;
+
+/// What an edge item changed in the plain line breaker, in one word so the call returns it
+/// directly: the flags with `FLAG_WRAP` in the low half, the new lower bound in the high half.
+#[derive(Clone, Copy)]
+struct PlainEdgeUpdate(u64);
+
+impl PlainEdgeUpdate {
+    fn new(flags: u32, lo: f32, wrapped: bool) -> Self {
+        let flags = flags | u32::from(wrapped) * FLAG_WRAP;
+        PlainEdgeUpdate(u64::from(flags) | (u64::from(lo.to_bits()) << 32))
+    }
+
+    fn flags(self) -> u32 {
+        self.0 as u32
+    }
+
+    fn lo(self) -> f32 {
+        f32::from_bits((self.0 >> 32) as u32)
+    }
+
+    fn wrapped(self) -> bool {
+        self.flags() & FLAG_WRAP != 0
+    }
 }
 
 /// Handle one inline edge item of a plain line, out of the text loop.
@@ -5805,11 +5844,7 @@ fn plain_edge_item(
                 edges.open_height,
                 state,
             ) {
-                return PlainEdgeUpdate {
-                    flags,
-                    lo: out_lo,
-                    wrapped: true,
-                };
+                return PlainEdgeUpdate::new(flags, out_lo, true);
             }
         } else if breaks_at_prev || (previous.index() > start && previous.index() <= index) {
             out_lo = threshold;
@@ -5835,11 +5870,7 @@ fn plain_edge_item(
             }
         }
     }
-    PlainEdgeUpdate {
-        flags: out_flags,
-        lo: out_lo,
-        wrapped: false,
-    }
+    PlainEdgeUpdate::new(out_flags, out_lo, false)
 }
 
 /// The line breaker of a plain paragraph: text and edge items only, read straight from the chunk.
@@ -5957,14 +5988,14 @@ fn break_line_plain_para(
                 &mut edges,
                 state,
             );
-            if update.wrapped {
+            if update.wrapped() {
                 index = state.wrap_index;
                 plan_height = state.wrap_plan;
                 flags = (flags & !FLAG_SHOWN) | if state.wrap_shown { FLAG_SHOWN } else { 0 };
                 break 'lines;
             }
-            flags = update.flags | u32::from(meta & 8 != 0);
-            lo = update.lo;
+            flags = (update.flags() & !FLAG_WRAP) | u32::from(meta & 8 != 0);
+            lo = update.lo();
             used += width;
             index += 1;
         }
