@@ -5,24 +5,26 @@
 //! `all`, `allSettled`, `any`, `race` and the keyed proposals. Page code can call an element
 //! function at any time, even while the items are read, so the shared record is on the heap.
 
+use crate::atom::Atom;
 use crate::builtins::object::{Desc, define_data, define_own, key_kind, property_key_atom};
 use crate::builtins::reflect::{object_get_own_descriptor, object_own_keys};
 use crate::builtins::{Host, R, arg, err, error, fresh_object, sval, with_roots};
 use crate::error::ErrorKind;
 use crate::heap::{
-    CombinatorKind, ElementOutcome, ElementsKind, NativeSlots, ObjectKind, Reaction,
-    ReactionTarget, SlabClass,
+    CombinatorKind, ElementOutcome, ElementsKind, NativeSlots, ObjHeader, ObjectKind, PromiseState,
+    Reaction, ReactionTarget, SlabClass,
 };
 use crate::shape::PropertyFlags;
-use crate::value::{ObjectId, ShapeId, Value};
+use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 use crate::vm::{
     NATIVE_WORK_PER_STEP, Vm, caught_value, get_element, get_iterator, get_property, is_callable,
-    protocol_step,
+    object_with, protocol_step,
 };
 
 use super::{functions, ordinary, protocol, state};
 
 const HIDDEN: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
+const SETTLED_BATCH_INDEX: u32 = u32::MAX;
 
 /// One call of a combinator. `record` is what its element functions share; `race` needs none,
 /// because the first outcome settles the result and nothing has to be counted.
@@ -81,22 +83,27 @@ fn append(vm: &mut Vm, list: ObjectId, value: Value) -> u32 {
     index
 }
 
-#[optimize(size)]
-fn settled_entry(vm: &mut Vm, value: Value, fulfilled: bool) -> R<Value> {
+fn settled_entry(vm: &mut Vm, value: Value, fulfilled: bool) -> Value {
     let (status, key) = if fulfilled {
-        ("fulfilled", "value")
+        ("fulfilled", Atom::VALUE)
     } else {
-        ("rejected", "reason")
+        ("rejected", vm.atoms.intern("reason"))
     };
-    let id = ordinary(vm, SlabClass::Class1, vm.intrinsics.object_proto);
-    let entry = Value::from_object(id);
-    vm.root_temp(entry);
+    let base = vm.heap.roots.len();
     let status = sval(vm, status);
-    for (name, value) in [("status", status), (key, value)] {
-        let atom = vm.atoms.intern(name);
-        define_data(vm, id, atom, value, PropertyFlags::DEFAULT)?;
-    }
-    Ok(entry)
+    vm.root_temp(status);
+    let status_atom = vm.atoms.intern("status");
+    let mut header = ObjHeader::new(ObjectKind::Ordinary);
+    header.proto = vm.intrinsics.object_proto;
+    let id = object_with(
+        vm,
+        SlabClass::Class1,
+        header,
+        PropertyFlags::DEFAULT,
+        [(status_atom, status), (key, value)],
+    );
+    vm.heap.roots.truncate(base);
+    Value::from_object(id)
 }
 
 #[optimize(size)]
@@ -151,24 +158,27 @@ fn keyed_result(vm: &mut Vm, host: Host<'_>, keys: ObjectId, values: ObjectId) -
 /// last one. The caller has opened a root frame that holds `combinator`.
 #[optimize(size)]
 fn count_down(vm: &mut Vm, host: Host<'_>, combinator: ObjectId) -> R<()> {
-    let Some(NativeSlots::Combinator {
+    let Some(mut slots) = functions::slots_mut(vm, combinator) else {
+        return Ok(());
+    };
+    let NativeSlots::Combinator {
         kind,
         values,
         keys,
         remaining,
         target,
-    }) = functions::slots(vm, combinator)
+    } = *slots
     else {
         return Ok(());
     };
     let remaining = remaining.saturating_sub(1);
-    if let Some(mut slots) = functions::slots_mut(vm, combinator)
-        && let NativeSlots::Combinator {
-            remaining: slot, ..
-        } = &mut *slots
+    if let NativeSlots::Combinator {
+        remaining: slot, ..
+    } = &mut *slots
     {
         *slot = remaining;
     }
+    drop(slots);
     if remaining > 0 {
         return Ok(());
     }
@@ -214,7 +224,7 @@ pub(super) fn settle_element(
     }
     let entry = match outcome {
         ElementOutcome::Value => value,
-        _ => settled_entry(vm, value, outcome == ElementOutcome::Fulfilled)?,
+        _ => settled_entry(vm, value, outcome == ElementOutcome::Fulfilled),
     };
     vm.heap.elements.set_elem(elements, index, entry);
     count_down(vm, host, combinator)
@@ -243,6 +253,21 @@ pub(super) fn finish_element(
     else {
         return;
     };
+    if index == SETTLED_BATCH_INDEX {
+        let result = match keys {
+            Some(keys) => keyed_result(vm, host, keys, values),
+            None => Ok(Value::from_object(values)),
+        };
+        let settled = match (result, outcome) {
+            (Ok(list), Ok(_)) => protocol::settle_target(vm, host, target, Ok(list)),
+            (Ok(_), Err(reason)) => protocol::settle_target(vm, host, target, Err(reason)),
+            (Err(error), _) => Err(error),
+        };
+        if settled.is_err() {
+            vm.clear_pending_thrown();
+        }
+        return;
+    }
     if kind == CombinatorKind::All
         && let Ok(value) = outcome
     {
@@ -483,6 +508,90 @@ fn add_properties(
     Ok(())
 }
 
+fn settle_plain_array(
+    vm: &mut Vm,
+    host: Host<'_>,
+    elements_id: ElementsId,
+    len: u32,
+    kind: CombinatorKind,
+    first_rejection: Option<Value>,
+    result_promise: ObjectId,
+) -> bool {
+    let rejected = kind == CombinatorKind::All && first_rejection.is_some();
+    let values = if rejected {
+        new_list(vm)
+    } else {
+        new_list_with_len(vm, len as usize)
+    };
+    if rejected {
+        for index in 0..len {
+            let Some(item) = vm.heap.elements.get_elem(elements_id, index) else {
+                return false;
+            };
+            if let Some(id) = item.as_object()
+                && state::settled_outcome(vm, host, id).is_none()
+            {
+                return false;
+            }
+        }
+    } else {
+        let Some(elements) = vm.heap.elements_of(values) else {
+            return false;
+        };
+        for index in 0..len {
+            let Some(item) = vm.heap.elements.get_elem(elements_id, index) else {
+                return false;
+            };
+            let entry = if let Some(id) = item.as_object() {
+                let Some(outcome) = state::settled_outcome(vm, host, id) else {
+                    return false;
+                };
+                match (kind, outcome) {
+                    (CombinatorKind::All, Ok(value)) => value,
+                    (CombinatorKind::AllSettled, Ok(value)) => settled_entry(vm, value, true),
+                    (CombinatorKind::AllSettled, Err(reason)) => settled_entry(vm, reason, false),
+                    _ => return false,
+                }
+            } else if kind == CombinatorKind::AllSettled {
+                settled_entry(vm, item, true)
+            } else {
+                item
+            };
+            vm.heap.elements.set_elem(elements, index, entry);
+        }
+    }
+    let record = functions::alloc(
+        vm,
+        NativeSlots::Combinator {
+            kind,
+            values,
+            keys: None,
+            remaining: 1,
+            target: ReactionTarget::Promise(result_promise),
+        },
+        0,
+    );
+    vm.root_temp(record);
+    let Some(combinator) = record.as_object() else {
+        return false;
+    };
+    let reaction = Reaction::Element {
+        combinator,
+        index: SETTLED_BATCH_INDEX,
+    };
+    let job = if rejected {
+        let Some(reason) = first_rejection else {
+            return false;
+        };
+        vm.root_temp(reason);
+        super::jobs::Job::react(reaction, Err(reason))
+    } else {
+        super::jobs::Job::react(reaction, Ok(Value::UNDEFINED))
+    };
+    super::jobs::enqueue(vm, host, job);
+    true
+}
+
 /// Runs a combinator over a plain array of plain promises, without the iterator protocol.
 /// `None` is `race`, whose elements only have to settle the result promise.
 #[inline(never)]
@@ -546,21 +655,45 @@ fn try_combine_plain_array(
     if vm.fuel != u64::MAX && vm.fuel <= work {
         return false;
     }
-    let Some(ElementsKind::PackedValues(slice)) = vm.heap.elements.get(elements_id) else {
+    if !matches!(
+        vm.heap.elements.get(elements_id),
+        Some(ElementsKind::PackedValues(_))
+    ) {
         return false;
-    };
-    for &item in slice {
-        if item.is_empty() {
+    }
+    let mut all_settled = true;
+    let mut first_rejection = None;
+    for idx in 0..len_u32 {
+        let Some(item) = vm
+            .heap
+            .elements
+            .get_elem(elements_id, idx)
+            .filter(|v| !v.is_empty())
+        else {
+            return false;
+        };
+        if kind.is_none() {
+            // A race settles its result once, so every item has to settle it at once.
+            if !state::settles_with_primitive(vm, item, promise_proto) {
+                return false;
+            }
+            continue;
+        }
+        let Some(id) = item.as_object() else {
+            continue;
+        };
+        if !state::is_inline_plain_promise(vm, item, promise_proto) && !protocol::is_plain(vm, id) {
             return false;
         }
-        let ok = if kind.is_some() {
-            !item.is_object() || state::is_inline_plain_promise(vm, item, promise_proto)
-        } else {
-            // A race settles its result once, so every item has to settle it at once.
-            state::settles_with_primitive(vm, item, promise_proto)
-        };
-        if !ok {
-            return false;
+        match vm.promise_state(item) {
+            Some((PromiseState::Pending, _)) => all_settled = false,
+            Some((PromiseState::Rejected, reason)) => {
+                if kind == Some(CombinatorKind::All) && first_rejection.is_none() {
+                    first_rejection = Some(reason);
+                }
+            }
+            Some(_) => {}
+            None => return false,
         }
     }
     if vm.fuel != u64::MAX {
@@ -585,6 +718,17 @@ fn try_combine_plain_array(
         }
         return true;
     };
+    if all_settled {
+        return settle_plain_array(
+            vm,
+            host,
+            elements_id,
+            len_u32,
+            kind,
+            first_rejection,
+            result_promise,
+        );
+    }
     let values = new_list_with_len(vm, len);
     let record = functions::alloc(
         vm,

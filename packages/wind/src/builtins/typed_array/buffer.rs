@@ -94,19 +94,33 @@ pub(super) fn dv_buffer(vm: &mut Vm, _: HostRef<'_>, this: Value, _: &[Value]) -
     Ok(Value::from_object(buf))
 }
 
-pub(super) fn dv_byte_length(vm: &mut Vm, host: HostRef<'_>, this: Value, _: &[Value]) -> R<Value> {
-    let (buf, _, _) = super::view::resolve_dv(vm, this)?;
+fn dv_refresh(
+    vm: &mut Vm,
+    host: HostRef<'_>,
+    this: Value,
+    buf: ObjectId,
+    view: crate::heap::TypedArrayData,
+    tracking: bool,
+) -> R<crate::heap::TypedArrayData> {
     sync_external_buffer(vm, host, buf);
-    let (_, view, tracking) = super::view::resolve_dv(vm, this)?;
-    let view = dv_bounds(vm, buf, view, tracking)?;
+    let (view, tracking) = if vm.heap.external.has_host_objects() {
+        let (_, view, tracking) = super::view::resolve_dv(vm, this)?;
+        (view, tracking)
+    } else {
+        (view, tracking)
+    };
+    dv_bounds(vm, buf, view, tracking)
+}
+
+pub(super) fn dv_byte_length(vm: &mut Vm, host: HostRef<'_>, this: Value, _: &[Value]) -> R<Value> {
+    let (buf, view, tracking) = super::view::resolve_dv(vm, this)?;
+    let view = dv_refresh(vm, host, this, buf, view, tracking)?;
     Ok(Value::from_number(f64::from(view.length)))
 }
 
 pub(super) fn dv_byte_offset(vm: &mut Vm, host: HostRef<'_>, this: Value, _: &[Value]) -> R<Value> {
-    let (buf, _, _) = super::view::resolve_dv(vm, this)?;
-    sync_external_buffer(vm, host, buf);
-    let (_, view, tracking) = super::view::resolve_dv(vm, this)?;
-    let view = dv_bounds(vm, buf, view, tracking)?;
+    let (buf, view, tracking) = super::view::resolve_dv(vm, this)?;
+    let view = dv_refresh(vm, host, this, buf, view, tracking)?;
     Ok(Value::from_number(f64::from(view.byte_offset)))
 }
 
@@ -121,11 +135,16 @@ fn dv_access(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value], magic:
         return Err(te("invalid DataView kind"));
     };
     let set = magic & 1 != 0;
-    let (buf, _, _) = super::view::resolve_dv(vm, this)?;
+    let (buf, view, tracking) = super::view::resolve_dv(vm, this)?;
     if set && buffer_is_immutable(vm, buf) {
         return Err(te("immutable ArrayBuffer"));
     }
-    let offset = bounded_trunc(vm, host, arg(args, 0), MAX_INDEX, "invalid integer index")?;
+    let offset_arg = arg(args, 0);
+    let offset = match offset_arg.as_i32() {
+        Some(index) if index >= 0 => f64::from(index),
+        Some(_) => return Err(re("invalid integer index")),
+        None => bounded_trunc(vm, host, offset_arg, MAX_INDEX, "invalid integer index")?,
+    };
     let little_arg = if set { 2 } else { 1 };
     let little = args.len() > little_arg && to_bool(vm, arg(args, little_arg));
     let op = if set {
@@ -134,15 +153,28 @@ fn dv_access(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value], magic:
         DvOp::Get
     };
     sync_external_buffer(vm, host, buf);
-    let (_, view, tracking) = super::view::resolve_dv(vm, this)?;
+    let (view, tracking) = if vm.heap.external.has_host_objects() {
+        let (_, view, tracking) = super::view::resolve_dv(vm, this)?;
+        (view, tracking)
+    } else {
+        (view, tracking)
+    };
     let view = dv_bounds(vm, buf, view, tracking)?;
     if offset > f64::from(u32::MAX) {
         return Err(re(OFFSET_OOB));
     }
     let offset = offset as u32;
+    let size = kind.elem_size() as usize;
+    let offset_end = (offset as usize)
+        .checked_add(size)
+        .ok_or_else(|| re(OFFSET_OOB))?;
+    if offset_end > view.length as usize {
+        return Err(re(OFFSET_OOB));
+    }
+    let start = (view.byte_offset as usize)
+        .checked_add(offset as usize)
+        .ok_or_else(|| re(OFFSET_OOB))?;
     if let Some(handle) = external_buffer_handle(vm, buf) {
-        let size = kind.elem_size() as usize;
-        let start = view.byte_offset as usize + offset as usize;
         if start
             .checked_add(size)
             .is_none_or(|end| end > buffer_byte_len(vm, buf))
@@ -170,12 +202,12 @@ fn dv_access(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value], magic:
     match op {
         DvOp::Get => {
             let data = buffer_ref(vm, buf)?;
-            let element = data_view::get_value(data, &view, offset, kind, little)?;
+            let element = data_view::get_value_at(data, start, size, kind, little)?;
             element_to_value(vm, kind, element)
         }
         DvOp::Set(element) => {
             let mut data = buffer_mut(vm, buf)?;
-            data_view::set_value(&mut data, &view, offset, kind, little, element)?;
+            data_view::set_value_at(&mut data, start, size, kind, little, element)?;
             Ok(Value::UNDEFINED)
         }
     }
