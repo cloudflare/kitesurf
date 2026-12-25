@@ -410,7 +410,6 @@ fn extra_shortcut(
         Shortcut::CODE_POINT_AT => code_point_at(vm, this, first, count),
         Shortcut::RANDOM => math_random(host),
         Shortcut::NUMBER_TO_STRING => number_to_string(vm, this, first, count),
-        Shortcut::PARSE_INT => parse_int(vm, first, second, count),
         Shortcut::STRING_SLICE => string_slice(vm, this, first, second, count),
         Shortcut::NUMBER_CALL => number_call(vm, first, count),
         Shortcut::OBJ_TO_STRING => object_to_string(vm, this),
@@ -715,31 +714,58 @@ fn parse_number_bytes(bytes: &[u8]) -> Option<Value> {
     Some(pack_decimal(acc, negative))
 }
 
-/// Fast path for `parseInt` / `Number.parseInt` on flat Latin-1 decimal strings, safe numbers,
-/// and arbitrary strings with `i32` radices; other cases return `Value::EMPTY`.
-#[inline(never)]
-fn parse_int(vm: &mut Vm, first: Value, second: Value, count: usize) -> Value {
-    let radix = if count < 2 || second.is_undefined() {
-        0
-    } else {
-        let Some(radix) = second.as_i32() else {
-            return Value::EMPTY;
-        };
-        radix
+#[inline(always)]
+fn parse_ascii_digits(bytes: &[u8], radix: i32) -> Value {
+    let Some(&b0) = bytes.first() else {
+        return Value::EMPTY;
     };
-    if let Some(id) = first.as_string() {
-        if (radix == 0 || radix == 10)
-            && let Some(bytes) = flat_latin1(&vm.heap.strings, id)
-            && let Some(value) = parse_int_bytes(bytes, radix)
-        {
-            return value;
-        }
-        let number = vm
-            .heap
-            .strings
-            .with_text(id, |text| number_ops::parse_int(text, radix));
-        return Value::from_number(number);
+    let d0 = b0.wrapping_sub(b'0');
+    if d0 > 9 {
+        return Value::EMPTY;
     }
+    if radix == 0 && d0 == 0 && bytes.get(1).is_some_and(|&b| (b | 0x20) == b'x') {
+        return Value::EMPTY;
+    }
+    let mut acc = u32::from(d0);
+    let mut i = 1usize;
+    while let Some(&b) = bytes.get(i) {
+        let d = b.wrapping_sub(b'0');
+        if d > 9 {
+            return Value::from_i32(acc as i32);
+        }
+        if i == 9 {
+            return Value::EMPTY;
+        }
+        acc = acc * 10 + u32::from(d);
+        i += 1;
+    }
+    Value::from_i32(acc as i32)
+}
+
+#[cold]
+#[inline(never)]
+fn parse_int_text_slow(vm: &mut Vm, id: StringId, radix: i32) -> Value {
+    let number = vm
+        .heap
+        .strings
+        .with_text(id, |text| number_ops::parse_int(text, radix));
+    Value::from_number(number)
+}
+
+#[cold]
+#[inline(never)]
+fn parse_int_bytes_slow(vm: &mut Vm, id: StringId, radix: i32) -> Value {
+    if let Some(bytes) = flat_latin1(&vm.heap.strings, id)
+        && let Some(value) = parse_int_bytes(bytes, radix)
+    {
+        return value;
+    }
+    parse_int_text_slow(vm, id, radix)
+}
+
+#[cold]
+#[inline(never)]
+fn parse_int_non_string(first: Value, radix: i32) -> Value {
     if radix != 0 && radix != 10 {
         return Value::EMPTY;
     }
@@ -756,6 +782,46 @@ fn parse_int(vm: &mut Vm, first: Value, second: Value, count: usize) -> Value {
         }
     }
     Value::EMPTY
+}
+
+/// Fast path for `parseInt` / `Number.parseInt` on decimal ASCII strings without
+/// entering `extended_shortcut` or pulling `with_text` drop glue into the hot frame.
+#[inline(never)]
+pub(super) fn parse_int_shortcut(vm: &mut Vm, argc: u8, first: Value, second: Value) -> Value {
+    let radix = if argc < 2 || second.is_undefined() {
+        0
+    } else {
+        let Some(r) = second.as_i32() else {
+            return Value::EMPTY;
+        };
+        r
+    };
+    let Some(id) = first.as_string() else {
+        return parse_int_non_string(first, radix);
+    };
+    if radix != 0 && radix != 10 {
+        return parse_int_text_slow(vm, id, radix);
+    }
+    if !id.is_gc_managed() {
+        if id.0 == 0 {
+            return Value::from_f64(f64::NAN);
+        }
+        let d = ((id.0 - 1) as u8).wrapping_sub(b'0');
+        return if d <= 9 {
+            Value::from_i32(i32::from(d))
+        } else {
+            Value::from_f64(f64::NAN)
+        };
+    }
+    if let Some(data) = vm.heap.strings.get(id)
+        && let StringKind::Ascii(text) = &data.kind
+    {
+        let value = parse_ascii_digits(text.as_bytes(), radix);
+        if !value.is_empty() {
+            return value;
+        }
+    }
+    parse_int_bytes_slow(vm, id, radix)
 }
 
 /// Fast path for `Number(x)` calls (never `new Number`) on primitives and flat Latin-1
