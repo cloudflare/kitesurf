@@ -30,7 +30,8 @@ use crate::dom::{DomView, ElementState, FontMetrics, MediaEnv, NodeId};
 use crate::hints::{collect_presentational_hints_into, is_presentational_hint_attr};
 use crate::limits::{SandConfig, StyleLimits};
 use crate::properties::{ExpandedDecl, PropertyId, CONTAINER_TYPE_NORMAL, CONTAINER_TYPE_SIZE};
-use crate::selectors::{matches_selector_with_has_cache, MatchCache};
+use crate::selectors::matcher::matches_selector_presence_checked;
+use crate::selectors::MatchCache;
 use crate::selectors::{
     scan_doc_presence, AncestorFilter, CompiledSelector, DocPresence, InvalidationScope,
     MatchContext, PseudoClass, PseudoElement, SelectorOp, Specificity,
@@ -1447,6 +1448,13 @@ impl<'a, D: DomView> Resolver<'a, D> {
             is_root: dom.parent(node).is_none_or(|p| !dom.is_element(p)),
         };
         gather_bucket_candidates(&query, &mut self.candidates, &mut self.tag_buf);
+        let ctx = MatchContext {
+            scope_root: None,
+            ancestor_filter: Some(filter),
+            doc_state_mask: Some(doc_state_mask),
+            doc_bloom,
+            ..MatchContext::default()
+        };
         let mut matched: SmallVec<[(u32, u16); 16]> = SmallVec::new();
         let candidate_count = self.candidates.len();
         let mut pos = 0;
@@ -1467,7 +1475,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             let hops = if rule.is_trivial_single && !quirks {
                 0
             } else {
-                match self.match_rule(node, rule, filter) {
+                match self.match_rule(node, rule, &ctx) {
                     Some(hops) => hops,
                     None => continue,
                 }
@@ -1637,24 +1645,20 @@ impl<'a, D: DomView> Resolver<'a, D> {
         same.then_some(entry.style)
     }
 
-    fn match_rule(
-        &mut self,
-        node: NodeId,
-        rule: &IndexedRule,
-        filter: AncestorFilter,
-    ) -> Option<u16> {
+    fn match_rule(&mut self, node: NodeId, rule: &IndexedRule, ctx: &MatchContext) -> Option<u16> {
         if rule.selector.pseudo_element.is_some() {
             return None;
         }
-        self.match_rule_selector(node, rule, filter)
+        self.match_rule_selector(node, rule, ctx)
     }
 
+    /// `rule_passes_presence` already checked this rule against the same document masks.
     #[inline(never)]
     fn match_rule_selector(
         &mut self,
         node: NodeId,
         rule: &IndexedRule,
-        filter: AncestorFilter,
+        ctx: &MatchContext,
     ) -> Option<u16> {
         if let Some(sid) = rule.scope_id {
             let stack_len = self
@@ -1679,18 +1683,15 @@ impl<'a, D: DomView> Resolver<'a, D> {
                     .current_depth
                     .saturating_sub(root_depth)
                     .min(u32::from(u16::MAX)) as u16;
-                let ctx = MatchContext {
+                let scoped = MatchContext {
                     scope_root: Some(root),
-                    ancestor_filter: Some(filter),
-                    doc_state_mask: Some(self.doc_state_mask),
-                    doc_bloom: self.doc_bloom,
-                    ..MatchContext::default()
+                    ..ctx.clone()
                 };
-                if matches_selector_with_has_cache(
+                if matches_selector_presence_checked(
                     self.dom,
                     node,
                     &rule.selector,
-                    &ctx,
+                    &scoped,
                     &mut self.match_cache,
                 ) {
                     return Some(hops);
@@ -1698,14 +1699,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
             }
             return None;
         }
-        let ctx = MatchContext {
-            scope_root: None,
-            ancestor_filter: Some(filter),
-            doc_state_mask: Some(self.doc_state_mask),
-            doc_bloom: self.doc_bloom,
-            ..MatchContext::default()
-        };
-        matches_selector_with_has_cache(self.dom, node, &rule.selector, &ctx, &mut self.match_cache)
+        let selector = &rule.selector;
+        matches_selector_presence_checked(self.dom, node, selector, ctx, &mut self.match_cache)
             .then_some(0)
     }
 
@@ -1856,6 +1851,13 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let node_state = self.dom.element_state(node);
         let mut matched: SmallVec<[(u32, u16); 16]> = SmallVec::new();
         let index = self.index;
+        let ctx = MatchContext {
+            scope_root: None,
+            ancestor_filter: Some(filter),
+            doc_state_mask: Some(self.doc_state_mask),
+            doc_bloom: self.doc_bloom,
+            ..MatchContext::default()
+        };
         let candidate_count = self.pseudo_candidates.len();
         let mut pos = 0;
         while pos < candidate_count {
@@ -1874,7 +1876,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             {
                 continue;
             }
-            let Some(hops) = self.match_rule_selector(node, rule, filter) else {
+            let Some(hops) = self.match_rule_selector(node, rule, &ctx) else {
                 continue;
             };
             matched.push((idx, hops));
@@ -2374,6 +2376,7 @@ fn gather_bucket_candidates<D: DomView>(
             extend_bucket(out, &buckets.by_attr, &mut buckets_added);
         }
     }
+    let universal_start = out.len();
     extend_bucket(out, buckets.universal_rules(), &mut buckets_added);
     let anc_start = out.len();
     for &(idx, mask) in buckets.universal_anc_rules() {
@@ -2385,9 +2388,60 @@ fn gather_bucket_candidates<D: DomView>(
         buckets_added += 1;
     }
     if buckets_added > 1 && out.len() > 1 {
+        sort_candidates(out, universal_start);
+    }
+}
+
+/// Largest candidate list the merge path handles; longer lists sort outright.
+const CANDIDATE_MERGE_LIMIT: usize = 64;
+
+/// Candidates arrive as ascending runs with the universal and ancestor rules last. Sorting the
+/// head and merging keeps the ascending order the post-match key relies on. Longer lists sort.
+fn sort_candidates(out: &mut Candidates, tail_start: usize) {
+    if out.len() > CANDIDATE_MERGE_LIMIT {
         out.sort_unstable();
         out.dedup();
+        return;
     }
+    let all: &mut [u32] = out;
+    let len = all.len();
+    let (head, tail) = all.split_at_mut(tail_start.min(len));
+    head.sort_unstable();
+    if !tail.windows(2).all(|pair| pair[0] <= pair[1]) {
+        tail.sort_unstable();
+    }
+    let mut merged = [0u32; CANDIDATE_MERGE_LIMIT];
+    let (mut count, mut head_pos, mut tail_pos) = (0usize, 0usize, 0usize);
+    while head_pos < head.len() || tail_pos < tail.len() {
+        let next = match (head.get(head_pos), tail.get(tail_pos)) {
+            (Some(&left), Some(&right)) if left <= right => {
+                head_pos += 1;
+                left
+            }
+            (Some(_), Some(&right)) => {
+                tail_pos += 1;
+                right
+            }
+            (Some(&left), None) => {
+                head_pos += 1;
+                left
+            }
+            (None, Some(&right)) => {
+                tail_pos += 1;
+                right
+            }
+            (None, None) => break,
+        };
+        let duplicate = count.checked_sub(1).and_then(|last| merged.get(last)) == Some(&next);
+        if !duplicate {
+            if let Some(slot) = merged.get_mut(count) {
+                *slot = next;
+                count += 1;
+            }
+        }
+    }
+    out.clear();
+    out.extend_from_slice(merged.get(..count).unwrap_or(&[]));
 }
 
 fn extend_bucket(out: &mut Candidates, bucket: &[u32], buckets_added: &mut u32) {
@@ -3290,5 +3344,43 @@ mod tests {
         assert_eq!(pool.get_custom_prop(pb, bg), Some("red"));
         assert_eq!(pool.get_custom_prop(pb, accent), Some("blue"));
         assert_eq!(pool.get_custom_prop(pb, pad), Some("4px"));
+    }
+
+    #[test]
+    fn single_branch_lists_resolve_like_longer_lists() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let wrap = element(&mut dom, root, "div", &[("class", "wrap")]);
+        let hit = element(&mut dom, wrap, "span", &[("class", "hit")]);
+        let miss = element(&mut dom, wrap, "span", &[("class", "miss")]);
+        let css = ":where(.wrap > .hit) { margin-top: 1px } \
+                   span:is(.hit) { margin-right: 3px } \
+                   span:not(.hit) { margin-bottom: 2px }";
+        let styles = resolve(&dom, "", &[css]);
+        let hit_box = computed(&styles, hit);
+        assert_eq!(hit_box.margin[0], LengthPctAuto::Px(1.0));
+        assert_eq!(hit_box.margin[1], LengthPctAuto::Px(3.0));
+        assert_eq!(hit_box.margin[2], LengthPctAuto::Px(0.0));
+        let miss_box = computed(&styles, miss);
+        assert_eq!(miss_box.margin[0], LengthPctAuto::Px(0.0));
+        assert_eq!(miss_box.margin[1], LengthPctAuto::Px(0.0));
+        assert_eq!(miss_box.margin[2], LengthPctAuto::Px(2.0));
+    }
+
+    #[test]
+    fn sort_candidates_merges_runs_and_sorts_long_lists() {
+        let mut out: Candidates = [9u32, 3, 3, 7, 1, 5, 5, 11].into_iter().collect();
+        sort_candidates(&mut out, 4);
+        assert_eq!(out.as_slice(), &[1u32, 3, 5, 7, 9, 11][..]);
+        let mut short: Candidates = [4u32, 2, 9, 6, 1].into_iter().collect();
+        sort_candidates(&mut short, 2);
+        assert_eq!(short.as_slice(), &[1u32, 2, 4, 6, 9][..]);
+        let limit = CANDIDATE_MERGE_LIMIT as u32;
+        let mut long: Candidates = (0..limit + 2).rev().collect();
+        long.push(0);
+        let tail_start = long.len() - 1;
+        sort_candidates(&mut long, tail_start);
+        let sorted: Vec<u32> = (0..limit + 2).collect();
+        assert_eq!(long.as_slice(), sorted.as_slice());
     }
 }

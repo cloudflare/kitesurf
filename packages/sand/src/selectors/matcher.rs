@@ -108,7 +108,29 @@ fn matches_selector_inner<D: DomView>(
     ctx: &Ctx,
     cache: Option<&mut MatchCache>,
 ) -> bool {
-    if !passes_doc_presence(sel, ctx) || !dom.is_element(node) {
+    passes_doc_presence(sel, ctx) && matches_selector_ready(dom, node, sel, ctx, cache)
+}
+
+/// Matches `sel` for a caller that already rejected it with `passes_doc_presence`.
+pub(crate) fn matches_selector_presence_checked<D: DomView>(
+    dom: &D,
+    node: NodeId,
+    sel: &Sel,
+    ctx: &Ctx,
+    cache: &mut MatchCache,
+) -> bool {
+    matches_selector_ready(dom, node, sel, ctx, Some(cache))
+}
+
+#[inline]
+fn matches_selector_ready<D: DomView>(
+    dom: &D,
+    node: NodeId,
+    sel: &Sel,
+    ctx: &Ctx,
+    cache: Option<&mut MatchCache>,
+) -> bool {
+    if !dom.is_element(node) {
         return false;
     }
     if let Some(filter) = ctx.ancestor_filter.as_ref() {
@@ -116,7 +138,7 @@ fn matches_selector_inner<D: DomView>(
             return false;
         }
     }
-    match_ops(dom, node, &sel.ops, ctx, cache)
+    match_ops_element(dom, node, &sel.ops, ctx, cache)
 }
 
 pub fn matches_selector_list<D: DomView>(
@@ -141,7 +163,19 @@ fn tree_parent<D: DomView>(dom: &D, node: NodeId) -> Option<NodeId> {
     }
 }
 
+#[inline]
 fn match_ops<D: DomView>(
+    dom: &D,
+    node: NodeId,
+    ops: &[SelectorOp],
+    ctx: &Ctx,
+    cache: Option<&mut MatchCache>,
+) -> bool {
+    dom.is_element(node) && match_ops_element(dom, node, ops, ctx, cache)
+}
+
+/// Matching for a node the caller already knows is an element.
+fn match_ops_element<D: DomView>(
     dom: &D,
     node: NodeId,
     ops: &[SelectorOp],
@@ -150,22 +184,20 @@ fn match_ops<D: DomView>(
 ) -> bool {
     match ops {
         [op] if !matches!(op, SelectorOp::Combinator(_)) => {
-            return dom.is_element(node) && match_op(dom, node, op, ctx, cache.as_deref_mut());
+            return match_op(dom, node, op, ctx, cache.as_deref_mut());
         }
         [first, second]
             if !matches!(first, SelectorOp::Combinator(_))
                 && !matches!(second, SelectorOp::Combinator(_)) =>
         {
-            return dom.is_element(node)
-                && match_op(dom, node, first, ctx, cache.as_deref_mut())
+            return match_op(dom, node, first, ctx, cache.as_deref_mut())
                 && match_op(dom, node, second, ctx, cache.as_deref_mut());
         }
         [first, SelectorOp::Combinator(Combinator::Child), last]
             if !matches!(first, SelectorOp::Combinator(_))
                 && !matches!(last, SelectorOp::Combinator(_)) =>
         {
-            return dom.is_element(node)
-                && match_op(dom, node, first, ctx, cache.as_deref_mut())
+            return match_op(dom, node, first, ctx, cache.as_deref_mut())
                 && tree_parent(dom, node).is_some_and(|parent| {
                     dom.is_element(parent) && match_op(dom, parent, last, ctx, cache.as_deref_mut())
                 });
@@ -174,8 +206,7 @@ fn match_ops<D: DomView>(
             if !matches!(first, SelectorOp::Combinator(_))
                 && !matches!(last, SelectorOp::Combinator(_)) =>
         {
-            return dom.is_element(node)
-                && match_op(dom, node, first, ctx, cache.as_deref_mut())
+            return match_op(dom, node, first, ctx, cache.as_deref_mut())
                 && match_chain(dom, node, &ops[2..], ctx, cache, tree_parent::<D>);
         }
         _ => {}
@@ -256,6 +287,7 @@ fn match_chain<D: DomView>(
     matched
 }
 
+/// Compound matching for a node the caller already knows is an element.
 #[inline]
 fn match_compound<D: DomView>(
     dom: &D,
@@ -264,9 +296,6 @@ fn match_compound<D: DomView>(
     ctx: &Ctx,
     mut cache: Option<&mut MatchCache>,
 ) -> bool {
-    if !dom.is_element(node) {
-        return false;
-    }
     for op in ops {
         if !match_op(dom, node, op, ctx, cache.as_deref_mut()) {
             return false;
@@ -296,8 +325,16 @@ fn match_op<D: DomView>(
         }) => anb.matches(nth_position(dom, node, *kind, cache)),
         SelectorOp::Pseudo(pseudo) => match_pseudo(dom, node, pseudo, ctx),
         SelectorOp::Part(part) => dom.has_part(node, part),
-        SelectorOp::Is(list) => matches_any(dom, node, list, ctx, cache.as_deref_mut()),
-        SelectorOp::Not(list) => !matches_any(dom, node, list, ctx, cache.as_deref_mut()),
+        SelectorOp::Is(list) => match list.as_slice() {
+            [one] => match_single_branch(dom, node, one, ctx, cache),
+            _ => matches_any(dom, node, list, ctx, cache.as_deref_mut()),
+        },
+        SelectorOp::Not(list) => match list.as_slice() {
+            [one] => {
+                !(passes_doc_presence(one, ctx) && match_single_branch(dom, node, one, ctx, cache))
+            }
+            _ => !matches_any(dom, node, list, ctx, cache.as_deref_mut()),
+        },
         SelectorOp::Has(list) => match_has(dom, node, list, ctx, cache),
         SelectorOp::Anchor => ctx.scope_root == Some(node),
         SelectorOp::Combinator(_) => false,
@@ -352,6 +389,22 @@ fn match_tag<D: DomView>(dom: &D, node: NodeId, name: &str, ns: NamespaceMatch) 
     }
 }
 
+/// A one-branch `:is()`/`:where()` list; the outer selector already covers its presence.
+#[inline]
+fn match_single_branch<D: DomView>(
+    dom: &D,
+    node: NodeId,
+    sel: &Sel,
+    ctx: &Ctx,
+    cache: Option<&mut MatchCache>,
+) -> bool {
+    let allowed = ctx
+        .ancestor_filter
+        .as_ref()
+        .is_none_or(|filter| filter.matches_mask(sel.ancestor_hash_mask));
+    allowed && match_ops_element(dom, node, &sel.ops, ctx, cache)
+}
+
 fn matches_any<D: DomView>(
     dom: &D,
     node: NodeId,
@@ -370,7 +423,7 @@ fn matches_any<D: DomView>(
             .ancestor_filter
             .as_ref()
             .is_none_or(|filter| filter.matches_mask(sel.ancestor_hash_mask));
-        if allowed && match_ops(dom, node, &sel.ops, ctx, cache.as_deref_mut()) {
+        if allowed && match_ops_element(dom, node, &sel.ops, ctx, cache.as_deref_mut()) {
             return true;
         }
     }
@@ -784,6 +837,49 @@ fn match_attr<D: DomView>(dom: &D, node: NodeId, attr: &AttrSelector) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dom::TestDom;
+    use crate::limits::StyleLimits;
+
+    fn parse(input: &str) -> Sel {
+        let mut list = crate::selectors::parse_selector_list(input, &StyleLimits::default())
+            .expect("selector parses");
+        assert_eq!(list.selectors.len(), 1);
+        list.selectors.remove(0)
+    }
+
+    #[test]
+    fn one_branch_lists_match_like_the_expanded_list() {
+        let mut dom = TestDom::new();
+        let outer = dom.create_element("div");
+        dom.set_attr(outer, "class", "outer");
+        dom.append_child(dom.root(), outer);
+        let node = dom.create_element("span");
+        dom.set_attr(node, "class", "hit");
+        dom.append_child(outer, node);
+        let cases = [
+            (":where(.hit)", ":where(.hit, .miss)", true),
+            (":is(.hit)", ":is(.hit, .miss)", true),
+            ("span:not(.hit)", "span:not(.hit, .miss)", false),
+            (
+                ":where(.outer > .hit)",
+                ":where(.outer > .hit, .miss)",
+                true,
+            ),
+            (":is(.miss)", ":is(.miss, .none)", false),
+        ];
+        let ctx = Ctx::default();
+        let mut cache = MatchCache::default();
+        for (single, multi, want) in cases {
+            let one = parse(single);
+            let many = parse(multi);
+            let plain = matches_selector(&dom, node, &one, &ctx);
+            assert_eq!(plain, want, "{single}");
+            let cached = matches_selector_with_has_cache(&dom, node, &one, &ctx, &mut cache);
+            assert_eq!(cached, want, "{single} with cache");
+            let expanded = matches_selector(&dom, node, &many, &ctx);
+            assert_eq!(expanded, want, "{multi}");
+        }
+    }
 
     #[test]
     fn eval_attr_matcher_covers_every_op_and_case_mode() {
