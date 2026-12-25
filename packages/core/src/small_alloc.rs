@@ -46,51 +46,64 @@ const fn classes() -> [u16; 256] {
 
 const _: () = assert!(CLASSES[CLASS_COUNT - 1] as usize == MAX_SMALL);
 
-/// Class index for a size, by `size.div_ceil(4)`: the smallest class that fits.
-const CLASS_BY_SIZE4: [u8; MAX_SMALL / 4 + 1] = class_table(4);
-/// The same for 8-aligned requests: the smallest class that fits and is a multiple of 8.
-const CLASS_BY_SIZE4_ALIGN8: [u8; MAX_SMALL / 4 + 1] = class_table(8);
+/// `CLASS_LOOKUP` rows: `align <= 4`, `align == 8`, and a wide row that is all zero.
+const ALIGN_BUCKETS: usize = 3;
 
-const fn class_table(align: u16) -> [u8; MAX_SMALL / 4 + 1] {
-    let mut table = [0u8; MAX_SMALL / 4 + 1];
-    let mut size4 = 0;
-    while size4 <= MAX_SMALL / 4 {
-        // A free slot holds a link, which is wider on native test hosts than on wasm32.
-        // Account for it in the tables so allocation and deallocation stay branch-free.
-        let size = (size4 * 4) as u16;
-        let mut class = 0;
-        while CLASSES[class] < size
-            || CLASSES[class] < size_of::<FreeSlot>() as u16
-            || !CLASSES[class].is_multiple_of(align)
-        {
-            class += 1;
+/// Class index plus one for each `(alignment bucket, size)`; zero sends the request to
+/// `System`. The last size column is past `MAX_SMALL` and stays zero, so a clamped size
+/// needs no bounds check.
+const CLASS_LOOKUP: [[u8; MAX_SMALL + 2]; ALIGN_BUCKETS] = class_lookup();
+
+const fn class_lookup() -> [[u8; MAX_SMALL + 2]; ALIGN_BUCKETS] {
+    let mut table = [[0u8; MAX_SMALL + 2]; ALIGN_BUCKETS];
+    // A free slot holds a link, which is wider on native test hosts than on wasm32.
+    // Account for it in the tables so allocation and deallocation stay branch-free.
+    let floor = size_of::<FreeSlot>() as u16;
+    let mut bucket = 0;
+    while bucket < 2 {
+        let align: u16 = if bucket == 0 { 4 } else { 8 };
+        let mut size = 1;
+        while size <= MAX_SMALL {
+            let mut class = 0;
+            while CLASSES[class] < size as u16
+                || CLASSES[class] < floor
+                || !CLASSES[class].is_multiple_of(align)
+            {
+                class += 1;
+            }
+            table[bucket][size] = class as u8 + 1;
+            size += 1;
         }
-        table[size4] = class as u8;
-        size4 += 1;
+        bucket += 1;
     }
     table
 }
 
-/// Whether `layout` is served from size-class pages.
-#[inline]
-pub(crate) fn is_small(layout: Layout) -> bool {
-    let requested = layout.size();
-    requested != 0 && requested <= MAX_SMALL && layout.align() <= MAX_ALIGN
+/// The `CLASS_LOOKUP` row for an alignment: two compares and an add, no branch.
+#[inline(always)]
+fn align_bucket(align: usize) -> usize {
+    (align > 4) as usize + (align > MAX_ALIGN) as usize
 }
 
-/// The class serving `layout`, or `None` when it goes to `System`.
-#[inline]
+/// Whether `layout` is served from size-class pages.
+#[inline(always)]
+pub(crate) fn is_small(layout: Layout) -> bool {
+    // One unsigned compare covers both "nonzero" and "at most MAX_SMALL".
+    layout.size().wrapping_sub(1) < MAX_SMALL && layout.align() <= MAX_ALIGN
+}
+
+/// The class serving `layout`, or `None` when it goes to `System`. Branchless: a clamped
+/// size picks a row entry whose zero marks `System`. Inlined so the caller sees the `u8`
+/// range and drops the `partial` and `CLASSES` bounds checks.
+#[inline(always)]
 pub(crate) fn class_of(layout: Layout) -> Option<usize> {
-    if !is_small(layout) {
-        return None;
-    }
-    let size4 = layout.size().div_ceil(4);
-    let table = if layout.align() > 4 {
-        &CLASS_BY_SIZE4_ALIGN8
+    let size = layout.size().min(MAX_SMALL + 1);
+    let class = CLASS_LOOKUP[align_bucket(layout.align())][size];
+    if class == 0 {
+        None
     } else {
-        &CLASS_BY_SIZE4
-    };
-    Some(table[size4] as usize)
+        Some(class as usize - 1)
+    }
 }
 
 /// A free slot, linked through its first word.
@@ -123,18 +136,24 @@ impl Page {
         bump
     }
 
-    /// Takes a slot from the free list, returning the current bump offset.
-    fn alloc_free(&mut self) -> u32 {
+    /// Whether the last live slot on the page was just released.
+    fn is_empty(&self) -> bool {
+        self.used() == 0
+    }
+
+    /// Takes a slot from the free list; the bump offset does not move.
+    fn alloc_free(&mut self) {
         self.counters += 1u64 << 32;
-        self.counters as u32
     }
 
     fn free_one(&mut self) {
         self.counters -= 1u64 << 32;
     }
 
-    fn is_full(&self, bump: u32) -> bool {
-        bump > self.limit as u32
+    /// Whether the bump pointer has passed the last whole slot on the page. The low 32 bits
+    /// of `counters` are the bump offset, so both callers read it from the header.
+    fn is_full(&self) -> bool {
+        (self.counters as u32) > self.limit as u32
     }
 }
 
@@ -196,8 +215,8 @@ impl Slabs {
             // only, which is a pointer's alignment on wasm32 but not on native test hosts.
             let next = unsafe { entry.read_unaligned().next };
             page.free = next;
-            let bump = page.alloc_free();
-            if next.is_none() && page.is_full(bump) {
+            page.alloc_free();
+            if next.is_none() && page.is_full() {
                 unsafe { self.unlink_full_page(class, page_ptr) };
             }
             return entry.cast::<u8>().as_ptr();
@@ -205,7 +224,7 @@ impl Slabs {
         let size = CLASSES[class] as usize;
         let bump = page.alloc_bump(size as u32);
         let slot = unsafe { page_ptr.cast::<u8>().add(bump as usize).as_ptr() };
-        if page.is_full(bump + size as u32) {
+        if page.is_full() {
             unsafe { self.unlink_full_page(class, page_ptr) };
         }
         slot
@@ -229,7 +248,9 @@ impl Slabs {
 
     /// # Safety
     /// Non-null slots must be live allocations of `class_of(layout)` from these slabs.
-    #[inline]
+    /// Inlined into the out-of-line `GlobalAlloc::dealloc` and `realloc_move`, so the
+    /// fast path is one header store and one branch with no call in its frame.
+    #[inline(always)]
     pub(crate) unsafe fn dealloc(&mut self, slot: *mut u8, layout: Layout) {
         let Some(entry) = NonNull::new(slot.cast::<FreeSlot>()) else {
             return;
@@ -244,7 +265,8 @@ impl Slabs {
         unsafe { entry.write_unaligned(FreeSlot { next: page.free }) };
         page.free = Some(entry);
         page.free_one();
-        if !page.listed || page.used() == 0 {
+        // Bitwise or: one branch, and both halves are a load or a shift on a hot header.
+        if !page.listed | page.is_empty() {
             unsafe { self.dealloc_cold(layout, page_ptr) };
         }
     }
