@@ -95,13 +95,18 @@ MICRO = [
     "micro-array",
     "micro-async",
     "micro-collection",
+    "micro-compiled",
     "micro-function",
     "micro-iterate",
     "micro-json",
+    "micro-more",
     "micro-number",
     "micro-object",
+    "micro-once",
     "micro-page",
+    "micro-prototype",
     "micro-regexp",
+    "micro-shapes",
     "micro-string",
 ]
 
