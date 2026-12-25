@@ -323,7 +323,7 @@ impl AstArena {
         // without being pinned by smaller AST lists allocated alongside it.
         arena
             .exprs
-            .reserve((source_len / 9).clamp(hint / 5, MAX_EXPR_HINT));
+            .reserve((source_len / 7).clamp(hint / 5, MAX_EXPR_HINT));
         arena
     }
 
