@@ -73,6 +73,8 @@ impl<'l, 'a, F: Fn(&str) -> Option<&'a str>> Expander<'l, 'a, F> {
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
     fn expand(&mut self, input: &str, out: &mut String, budgeted: bool) -> Result<(), VarError> {
         let bytes = input.as_bytes();
         let mut i = 0;
@@ -175,6 +177,8 @@ impl<'l, 'a, F: Fn(&str) -> Option<&'a str>> Expander<'l, 'a, F> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn resolve_env(&mut self, inner: &str, out: &mut String) -> Result<(), VarError> {
         let (name, fallback) = split_args(inner)?;
         validate_env_name(name)?;
@@ -199,7 +203,7 @@ impl<'l, 'a, F: Fn(&str) -> Option<&'a str>> Expander<'l, 'a, F> {
 
 #[rustfmt::skip]
 fn is_func_at(bytes: &[u8], i: usize, name: &[u8]) -> bool {
-    let prev = if i == 0 { 0 } else { bytes[i - 1] };
+    let prev = bytes.get(i.wrapping_sub(1)).copied().unwrap_or(0);
     let ident = prev.is_ascii_alphanumeric() || matches!(prev, b'-' | b'_') || prev >= 0x80;
     !ident && bytes.get(i..i + 4).is_some_and(|s| s.eq_ignore_ascii_case(name))
 }

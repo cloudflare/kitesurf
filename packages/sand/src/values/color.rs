@@ -110,6 +110,8 @@ fn lower_ascii<'a>(s: &str, buf: &'a mut [u8; 32]) -> Option<&'a str> {
     std::str::from_utf8(buf.get(..bytes.len())?).ok()
 }
 
+#[cold]
+#[inline(never)]
 fn parse_keyword(s: &str) -> Option<ColorValue> {
     let mut buf = [0u8; 32];
     let lower = lower_ascii(s, &mut buf)?;
@@ -262,6 +264,8 @@ fn parse_rgb(inner: &str) -> Option<ColorValue> {
     ]))
 }
 
+#[cold]
+#[inline(never)]
 fn parse_hsl(inner: &str) -> Option<ColorValue> {
     let (parts, alpha_part) = color_args(inner)?;
     let h = hue(parts.first()?)?;
@@ -271,6 +275,8 @@ fn parse_hsl(inner: &str) -> Option<ColorValue> {
     Some(rgba8(r, g, b, optional_alpha(alpha_part)?))
 }
 
+#[cold]
+#[inline(never)]
 fn parse_hwb(inner: &str) -> Option<ColorValue> {
     let (parts, alpha_part) = color_args(inner)?;
     let h = hue(parts.first()?)?;

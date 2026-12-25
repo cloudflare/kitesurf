@@ -197,6 +197,8 @@ fn parse_shadow_layers(
 }
 
 /// Parse a box-shadow value into its layers. `none` yields an empty list.
+#[cold]
+#[inline(never)]
 pub fn parse_box_shadows(
     input: &str,
     ctx: &EvalContext,
@@ -207,6 +209,8 @@ pub fn parse_box_shadows(
 }
 
 /// Parse a text-shadow value into its layers. `none` yields an empty list.
+#[cold]
+#[inline(never)]
 pub fn parse_text_shadows(
     input: &str,
     ctx: &EvalContext,
@@ -240,6 +244,8 @@ fn pair_args(args: &str) -> Option<(&str, Option<&str>)> {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn parse_transform_op(
     name: &str,
     args: &str,
@@ -303,6 +309,8 @@ fn parse_transform_op(
 }
 
 /// Parse a transform list. `none` yields an empty list.
+#[cold]
+#[inline(never)]
 pub fn parse_transform_list(
     input: &str,
     ctx: &EvalContext,

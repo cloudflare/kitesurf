@@ -285,12 +285,21 @@ pub struct DocPresence {
     pub state_mask: ElementState,
     pub bloom: Option<AncestorFilter>,
     pub doc_bloom: Option<DocBloom>,
+    pub class_freq: Box<[u16; 2048]>,
+}
+
+impl DocPresence {
+    #[inline]
+    pub fn class_frequency(&self, class: &str) -> u16 {
+        self.class_freq[(hash_str(class) as usize) & 2047]
+    }
 }
 
 pub fn scan_doc_presence<D: crate::dom::DomView>(dom: &D) -> DocPresence {
     let mut state_mask = ElementState::EMPTY;
     let mut bloom = AncestorFilter::new();
     let mut doc_bloom = DocBloom::new();
+    let mut class_freq = Box::new([0u16; 2048]);
     let mut bloom_ok = true;
     let mut stack = vec![dom.root()];
     while let Some(node) = stack.pop() {
@@ -304,6 +313,8 @@ pub fn scan_doc_presence<D: crate::dom::DomView>(dom: &D) -> DocPresence {
             }
             dom.for_each_class(node, &mut |class| {
                 insert_presence(&mut bloom, &mut doc_bloom, class);
+                let slot = (hash_str(class) as usize) & 2047;
+                class_freq[slot] = class_freq[slot].saturating_add(1);
             });
             bloom_ok = bloom_ok
                 && dom.for_each_attr_name(node, |attr| {
@@ -326,6 +337,7 @@ pub fn scan_doc_presence<D: crate::dom::DomView>(dom: &D) -> DocPresence {
         state_mask,
         bloom,
         doc_bloom,
+        class_freq,
     }
 }
 
@@ -467,12 +479,13 @@ const MAX_RIGHTMOST_KEYS: usize = 32;
 
 fn collect_is_keys_ref<'a>(
     branches: &'a [CompiledSelector],
+    presence: Option<&DocPresence>,
     out: &mut [RightmostKeyRef<'a>; MAX_RIGHTMOST_KEYS],
 ) -> Option<usize> {
     let mut len = 0;
     for branch in branches {
         let mut branch_keys = [RightmostKeyRef::Universal; MAX_RIGHTMOST_KEYS];
-        let branch_len = collect_rightmost_refs(branch, &mut branch_keys);
+        let branch_len = collect_rightmost_refs(branch, presence, &mut branch_keys);
         len = append_unique_keys(out, len, &branch_keys[..branch_len])?;
     }
     Some(len)
@@ -499,10 +512,43 @@ fn append_unique_keys<'a>(
     Some(len)
 }
 
+fn rarest_rightmost_class<'a>(ops: &'a [SelectorOp], presence: &DocPresence) -> Option<&'a str> {
+    let mut best: Option<(&'a str, u16)> = None;
+    let mut classes = 0u32;
+    for op in ops {
+        match op {
+            SelectorOp::Combinator(_) => break,
+            SelectorOp::Id(_) => return None,
+            SelectorOp::Class(class) => {
+                classes += 1;
+                let freq = presence.class_frequency(class);
+                let better = best.is_none_or(|(current, current_freq)| {
+                    freq < current_freq || (freq == current_freq && class.len() > current.len())
+                });
+                if better {
+                    best = Some((class.as_str(), freq));
+                }
+            }
+            _ => {}
+        }
+    }
+    if classes < 2 {
+        return None;
+    }
+    best.map(|(class, _)| class)
+}
+
 fn collect_rightmost_refs<'a>(
     sel: &'a CompiledSelector,
+    presence: Option<&DocPresence>,
     out: &mut [RightmostKeyRef<'a>; MAX_RIGHTMOST_KEYS],
 ) -> usize {
+    if let Some(presence) = presence {
+        if let Some(class) = rarest_rightmost_class(&sel.ops, presence) {
+            out[0] = RightmostKeyRef::Class(class);
+            return 1;
+        }
+    }
     if sel.rightmost != RightmostKey::Universal {
         out[0] = sel.rightmost.as_ref_key();
         return 1;
@@ -517,7 +563,7 @@ fn collect_rightmost_refs<'a>(
         if branches.is_empty() {
             continue;
         }
-        if let Some(len) = collect_is_keys_ref(branches, out) {
+        if let Some(len) = collect_is_keys_ref(branches, presence, out) {
             return len;
         }
     }
@@ -525,20 +571,28 @@ fn collect_rightmost_refs<'a>(
     1
 }
 
-pub fn for_each_rightmost_key<'a>(
+pub fn for_each_rightmost_key_with_presence<'a>(
     sel: &'a CompiledSelector,
+    presence: Option<&DocPresence>,
     mut visit: impl FnMut(RightmostKeyRef<'a>),
 ) {
     let mut keys = [RightmostKeyRef::Universal; MAX_RIGHTMOST_KEYS];
-    let len = collect_rightmost_refs(sel, &mut keys);
+    let len = collect_rightmost_refs(sel, presence, &mut keys);
     for key in &keys[..len] {
         visit(*key);
     }
 }
 
+pub fn for_each_rightmost_key<'a>(
+    sel: &'a CompiledSelector,
+    visit: impl FnMut(RightmostKeyRef<'a>),
+) {
+    for_each_rightmost_key_with_presence(sel, None, visit);
+}
+
 pub fn extract_rightmost_keys(sel: &CompiledSelector) -> SmallVec<[RightmostKey; 4]> {
     let mut keys = [RightmostKeyRef::Universal; MAX_RIGHTMOST_KEYS];
-    let len = collect_rightmost_refs(sel, &mut keys);
+    let len = collect_rightmost_refs(sel, None, &mut keys);
     keys[..len].iter().map(|key| key.to_owned_key()).collect()
 }
 
@@ -618,6 +672,7 @@ mod presence_tests {
 #[cfg(test)]
 mod rightmost_ref_tests {
     use super::*;
+    use crate::dom::TestDom;
     use crate::limits::StyleLimits;
 
     fn parse_one(input: &str) -> CompiledSelector {
@@ -664,6 +719,27 @@ mod rightmost_ref_tests {
             keys.as_slice(),
             [RightmostKey::Tag("a".to_owned())].as_slice()
         );
+    }
+
+    #[test]
+    fn rarest_rightmost_class_wins_with_presence() {
+        let mut presence = scan_doc_presence(&TestDom::new());
+        presence.class_freq[(hash_str("dir") as usize) & 2047] = 500;
+        presence.class_freq[(hash_str("atm_rare") as usize) & 2047] = 2;
+        let selector = parse_one(".dir.atm_rare");
+        let mut keys = Vec::new();
+        for_each_rightmost_key_with_presence(&selector, Some(&presence), |key| {
+            keys.push(key);
+        });
+        assert_eq!(keys.as_slice(), [RightmostKeyRef::Class("atm_rare")]);
+    }
+
+    #[test]
+    fn first_rightmost_class_kept_without_presence() {
+        let selector = parse_one(".a.b");
+        let mut keys = Vec::new();
+        for_each_rightmost_key(&selector, |key| keys.push(key));
+        assert_eq!(keys.as_slice(), [RightmostKeyRef::Class("a")]);
     }
 }
 

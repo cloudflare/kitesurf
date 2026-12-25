@@ -8,12 +8,19 @@ use sand::dom::{DomView, ElementState, MediaEnv, NamespaceId, NodeId};
 use sand::limits::StyleLimits;
 use stylo_dom::ElementState as StyloState;
 use wave_dom::element::ElementData;
-use wave_dom::{Document, NodeId as WaveNodeId, TreeLinks, Viewport};
+use wave_dom::{Document, NodeId as WaveNodeId, NodeKind, TreeLinks, Viewport};
+
+/// Sand node positions fit in the low 24 bits of a packed wave-to-sand slot.
+const SAND_POSITION_MASK: u32 = 0x00FF_FFFF;
 
 pub struct WaveDomAdapter<'a> {
     doc: &'a Document,
     nodes: Vec<WaveNodeId>,
     wave_to_sand: Vec<u32>,
+    elements: Vec<Option<&'a ElementData>>,
+    tree_links: Vec<Option<&'a TreeLinks>>,
+    states: Vec<ElementState>,
+    inline_styles: Vec<Option<&'a str>>,
     atoms: AtomTable,
     author_sheets: Vec<String>,
 }
@@ -32,11 +39,21 @@ impl<'a> WaveDomAdapter<'a> {
             .map(|n| n.index() as usize)
             .max()
             .map_or(0, |max| max + 1);
-        let mut wave_to_sand = vec![u32::MAX; slots];
+        let mut wave_to_sand = vec![0u32; slots];
+        let mut elements = Vec::with_capacity(nodes.len());
+        let mut tree_links = Vec::with_capacity(nodes.len());
+        let mut states = Vec::with_capacity(nodes.len());
+        let mut inline_styles = Vec::with_capacity(nodes.len());
         let mut atoms = AtomTable::new();
         for (position, &wave_node) in nodes.iter().enumerate() {
-            wave_to_sand[wave_node.index() as usize] = position as u32;
-            let Some(el) = doc.element(wave_node) else {
+            let generation = u32::from(wave_node.generation()) << 24;
+            wave_to_sand[wave_node.index() as usize] = generation | position as u32;
+            let element = doc.element(wave_node);
+            elements.push(element);
+            tree_links.push(doc.links(wave_node));
+            states.push(element.map_or(ElementState::EMPTY, |el| map_state(el.state())));
+            inline_styles.push(element.and_then(|el| element_attr(doc, el, "style")));
+            let Some(el) = element else {
                 continue;
             };
             atoms.intern(&el.local_name);
@@ -49,40 +66,47 @@ impl<'a> WaveDomAdapter<'a> {
             doc,
             nodes,
             wave_to_sand,
+            elements,
+            tree_links,
+            states,
+            inline_styles,
             atoms,
             author_sheets,
         }
     }
 
+    #[inline]
     pub fn nodes(&self) -> &[WaveNodeId] {
         &self.nodes
     }
 
+    #[inline]
     pub fn sand_id(&self, node: WaveNodeId) -> Option<NodeId> {
-        let position = *self.wave_to_sand.get(node.index() as usize)?;
-        if position == u32::MAX {
+        let entry = *self.wave_to_sand.get(node.index() as usize)?;
+        if entry == 0 || (entry >> 24) != u32::from(node.generation()) {
             return None;
         }
-        let id = NodeId(position);
-        (self.wave_id(id) == Some(node)).then_some(id)
+        Some(NodeId(entry & SAND_POSITION_MASK))
     }
 
+    #[inline]
     pub fn author_stylesheets(&self) -> &[String] {
         &self.author_sheets
     }
 
+    #[inline]
     fn wave_id(&self, node: NodeId) -> Option<WaveNodeId> {
         self.nodes.get(node.as_usize()).copied()
     }
 
+    #[inline]
     fn element(&self, node: NodeId) -> Option<&'a ElementData> {
-        let wave = self.wave_id(node)?;
-        self.doc.element(wave)
+        *self.elements.get(node.as_usize())?
     }
 
+    #[inline]
     fn links(&self, node: NodeId) -> Option<&'a TreeLinks> {
-        let wave = self.wave_id(node)?;
-        self.doc.links(wave)
+        *self.tree_links.get(node.as_usize())?
     }
 }
 
@@ -149,6 +173,7 @@ fn style_media_matches(
     }
 }
 
+#[inline]
 fn element_attr<'a>(doc: &'a Document, el: &ElementData, name: &str) -> Option<&'a str> {
     el.attrs(doc.attr_pool()).iter().find_map(|attr| {
         let local: &str = &attr.local;
@@ -210,30 +235,39 @@ fn map_state(state: StyloState) -> ElementState {
 }
 
 impl<'a> DomView for WaveDomAdapter<'a> {
+    #[inline]
     fn node_count(&self) -> usize {
         self.nodes.len()
     }
+    #[inline]
     fn root(&self) -> NodeId {
         NodeId(0)
     }
+    #[inline]
     fn parent(&self, node: NodeId) -> Option<NodeId> {
         self.sand_id(self.links(node)?.parent?)
     }
+    #[inline]
     fn first_child(&self, node: NodeId) -> Option<NodeId> {
         self.sand_id(self.links(node)?.first_child()?)
     }
+    #[inline]
     fn last_child(&self, node: NodeId) -> Option<NodeId> {
         self.sand_id(self.doc.last_child(self.wave_id(node)?)?)
     }
+    #[inline]
     fn prev_sibling(&self, node: NodeId) -> Option<NodeId> {
         self.sand_id(self.doc.prev_sibling(self.wave_id(node)?)?)
     }
+    #[inline]
     fn next_sibling(&self, node: NodeId) -> Option<NodeId> {
         self.sand_id(self.links(node)?.next_sibling?)
     }
+    #[inline]
     fn has_shadow_roots(&self) -> bool {
         self.doc.has_shadow_roots()
     }
+    #[inline]
     fn flat_parent(&self, node: NodeId) -> Option<NodeId> {
         if !self.doc.has_shadow_roots() {
             return self.parent(node);
@@ -241,47 +275,58 @@ impl<'a> DomView for WaveDomAdapter<'a> {
         let wave = self.wave_id(node)?;
         self.sand_id(wave_dom::flat_tree::flat_parent(self.doc, wave)?)
     }
+    #[inline]
     fn is_element(&self, node: NodeId) -> bool {
-        self.wave_id(node).is_some_and(|w| self.doc.is_element(w))
+        self.element(node).is_some()
     }
+    #[inline]
     fn is_text(&self, node: NodeId) -> bool {
-        self.wave_id(node).is_some_and(|w| self.doc.is_text_node(w))
+        self.links(node)
+            .is_some_and(|links| links.kind == NodeKind::Text)
     }
+    #[inline]
     fn is_empty_for_pseudo(&self, node: NodeId) -> bool {
-        let Some(wave) = self.wave_id(node) else {
-            return true;
-        };
-        for child in self.doc.children(wave) {
-            if self.doc.is_element(child) {
-                return false;
-            }
-            if self.doc.is_text_node(child)
-                && self.doc.text(child).is_some_and(|text| !text.is_empty())
+        let mut child = self.links(node).and_then(|links| links.first_child());
+        while let Some(id) = child {
+            let links = self.doc.links(id);
+            if links.is_some_and(|l| l.kind == NodeKind::Element) && self.doc.element(id).is_some()
             {
                 return false;
             }
+            if links.is_some_and(|l| l.kind == NodeKind::Text)
+                && self.doc.text(id).is_some_and(|text| !text.is_empty())
+            {
+                return false;
+            }
+            child = links.and_then(|l| l.next_sibling);
         }
         true
     }
+    #[inline]
     fn tag_name(&self, node: NodeId) -> Option<&str> {
         let el = self.element(node)?;
         let name: &str = &el.local_name;
         Some(name)
     }
+    #[inline]
     fn tag_atom(&self, node: NodeId) -> Option<sand::AtomId> {
         self.atoms.get(self.tag_name(node)?)
     }
+    #[inline]
     fn namespace(&self, node: NodeId) -> NamespaceId {
         self.element(node)
             .map_or(NamespaceId::Html, |el| map_namespace(el.ns))
     }
+    #[inline]
     fn id_str(&self, node: NodeId) -> Option<&str> {
         let el = self.element(node)?;
         el.id_str(self.doc.attr_pool(), self.doc.strings())
     }
+    #[inline]
     fn id_atom(&self, node: NodeId) -> Option<sand::AtomId> {
         self.atoms.get(self.id_str(node)?)
     }
+    #[inline]
     fn has_class(&self, node: NodeId, class_name: &str, ascii_case_insensitive: bool) -> bool {
         let Some(el) = self.element(node) else {
             return false;
@@ -291,6 +336,7 @@ impl<'a> DomView for WaveDomAdapter<'a> {
             name == class_name || (ascii_case_insensitive && name.eq_ignore_ascii_case(class_name))
         })
     }
+    #[inline]
     fn for_each_class(&self, node: NodeId, f: &mut dyn FnMut(&str)) {
         let Some(el) = self.element(node) else {
             return;
@@ -300,6 +346,7 @@ impl<'a> DomView for WaveDomAdapter<'a> {
             f(name);
         }
     }
+    #[inline]
     fn has_any_attr_matching(&self, node: NodeId, mut pred: impl FnMut(&str) -> bool) -> bool {
         let Some(el) = self.element(node) else {
             return false;
@@ -309,6 +356,7 @@ impl<'a> DomView for WaveDomAdapter<'a> {
             pred(local)
         })
     }
+    #[inline]
     fn for_each_attr_name(&self, node: NodeId, mut visit: impl FnMut(&str)) -> bool {
         let Some(el) = self.element(node) else {
             return true;
@@ -319,21 +367,29 @@ impl<'a> DomView for WaveDomAdapter<'a> {
         }
         true
     }
+    #[inline]
     fn attr_value(&self, node: NodeId, name: &str) -> Option<&str> {
+        if name.eq_ignore_ascii_case("style") {
+            return self.inline_style(node);
+        }
         element_attr(self.doc, self.element(node)?, name)
     }
+    #[inline]
     fn element_state(&self, node: NodeId) -> ElementState {
-        let state = self
-            .element(node)
-            .map_or_else(StyloState::empty, |el| el.state());
-        map_state(state)
+        self.states
+            .get(node.as_usize())
+            .copied()
+            .unwrap_or_default()
     }
+    #[inline]
     fn inline_style(&self, node: NodeId) -> Option<&str> {
-        self.attr_value(node, "style")
+        *self.inline_styles.get(node.as_usize())?
     }
+    #[inline]
     fn is_quirks_mode(&self) -> bool {
         self.doc.is_quirks_mode()
     }
+    #[inline]
     fn element_fingerprint(&self, node: NodeId) -> u64 {
         let Some(el) = self.element(node) else {
             return 0;
@@ -346,9 +402,9 @@ impl<'a> DomView for WaveDomAdapter<'a> {
             hash = fnv1a(hash, class_name.as_bytes());
             hash = fnv1a(hash, &[0xff]);
         }
-        let state = map_state(el.state()).0 as u64;
+        let state = self.element_state(node).0 as u64;
         let has_id = u64::from(el.id_str(pool, self.doc.strings()).is_some());
-        let has_inline = u64::from(element_attr(self.doc, el, "style").is_some());
+        let has_inline = u64::from(self.inline_style(node).is_some());
         (hash << 34) | (has_id << 33) | (has_inline << 32) | state
     }
 }

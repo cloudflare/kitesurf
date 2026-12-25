@@ -257,6 +257,7 @@ struct NodeAttrScan {
     inline_hash: u64,
     attr_key: Option<u64>,
     has_hints: bool,
+    has_cellpadding: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -264,6 +265,7 @@ struct NodeClassScan {
     fingerprint: u64,
     structural: bool,
     bloom: AncestorFilter,
+    triggers_anc_structural: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -325,6 +327,7 @@ struct Frame {
     depth: u32,
     scope_undo_len: usize,
     anc_structural: bool,
+    table_has_cellpadding: bool,
 }
 
 impl Frame {
@@ -346,7 +349,13 @@ impl Frame {
             depth,
             scope_undo_len,
             anc_structural,
+            table_has_cellpadding: false,
         }
+    }
+
+    fn with_cellpadding(mut self, table_has_cellpadding: bool) -> Self {
+        self.table_has_cellpadding = table_has_cellpadding;
+        self
     }
 }
 
@@ -356,7 +365,8 @@ struct Resolver<'a, D: DomView> {
     limits: &'a StyleLimits,
     env: ResolveEnv,
     quirks: bool,
-    classes: Vec<String>,
+    class_buf_a: String,
+    class_buf_b: String,
     candidates: Candidates,
     pseudo_candidates: Candidates,
     expanded: Vec<IndexedDecl>,
@@ -415,14 +425,20 @@ impl<'a, D: DomView> Resolver<'a, D> {
             1024
         };
         let equiv_cap = if node_count < 512 { 64 } else { 512 };
-        let post_cap = if dom.node_count() < 512 { 128 } else { 512 };
+        let post_cap = match node_count {
+            0..512 => 128,
+            512..2048 => 512,
+            2048..8192 => 1024,
+            _ => 2048,
+        };
         Self {
             dom,
             index,
             limits,
             env,
             quirks,
-            classes: Vec::new(),
+            class_buf_a: String::new(),
+            class_buf_b: String::new(),
             candidates: Candidates::new(),
             pseudo_candidates: Candidates::new(),
             expanded: Vec::new(),
@@ -534,6 +550,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
         }
         let mut filter = AncestorFilter::new();
         let mut lower = String::new();
+        let mut table_has_cellpadding = false;
+        let mut chain_structural = false;
         for (index, &node) in chain.iter().rev().enumerate() {
             let depth = index as u32 + 1;
             if dom.is_element(node) {
@@ -541,13 +559,19 @@ impl<'a, D: DomView> Resolver<'a, D> {
                     self.set_path_node(node, depth);
                     self.enter_scopes(node, depth, filter);
                 }
+                let scan = self.scan_node_classes(node, filter, AncestorFilter::new(), false);
+                chain_structural |= scan.triggers_anc_structural;
                 push_ancestor_keys(dom, node, &mut filter, &mut lower);
+                if is_table_element(dom, node) {
+                    table_has_cellpadding = dom.attr_value(node, "cellpadding").is_some();
+                }
             }
         }
         let root_depth = chain.len() as u32 + 1;
         let root_pushed = self.enter_scopes(root, root_depth, filter);
-        let anc_structural = !self.index.structural_ancestor_masks.is_empty()
-            && self.ancestor_triggers_structural(filter);
+        let anc_structural = chain_structural
+            || (!self.index.structural_ancestor_masks.is_empty()
+                && self.ancestor_triggers_structural(filter));
         let mut stack = vec![Frame {
             parent_style,
             parent_equiv: 1,
@@ -557,6 +581,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             depth: root_depth,
             scope_undo_len: 0,
             anc_structural,
+            table_has_cellpadding,
         }];
         self.visit_node(root, &mut stack, styles, root_pushed, AncestorFilter::new());
         1 + self.walk_stack(&mut stack, styles)
@@ -573,26 +598,30 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let Some(frame) = stack.last() else {
             return AncestorFilter::new();
         };
-        let (parent_style, parent_equiv, filter, depth, anc_structural) = (
+        let (parent_style, parent_equiv, filter, depth, anc_structural, table_has_cellpadding) = (
             frame.parent_style,
             frame.parent_equiv,
             frame.filter,
             frame.depth,
             frame.anc_structural,
+            frame.table_has_cellpadding,
         );
         if !self.dom.is_element(node) {
             styles.node_styles[node.as_usize()] = StyleId::INITIAL;
             if let Some(child) = self.dom.first_child(node) {
                 let undo_len = self.scope_undo.len();
-                stack.push(Frame::new(
-                    parent_style,
-                    parent_equiv,
-                    filter,
-                    child,
-                    depth + 1,
-                    undo_len,
-                    anc_structural,
-                ));
+                stack.push(
+                    Frame::new(
+                        parent_style,
+                        parent_equiv,
+                        filter,
+                        child,
+                        depth + 1,
+                        undo_len,
+                        anc_structural,
+                    )
+                    .with_cellpadding(table_has_cellpadding),
+                );
             }
             return AncestorFilter::new();
         }
@@ -606,7 +635,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             sib_bloom,
             first_child.is_some() || self.index.has_sibling_cond,
         );
-        let attr_scan = scan_node_attrs(self.dom, self.index, node);
+        let attr_scan = scan_node_attrs(self.dom, self.index, node, table_has_cellpadding);
         let is_document_root = parent_style == StyleId::INITIAL
             && !self
                 .dom
@@ -656,18 +685,27 @@ impl<'a, D: DomView> Resolver<'a, D> {
         if let Some(child) = first_child {
             let child_filter = filter.union(class_scan.bloom);
             let child_anc_structural = anc_structural
+                || class_scan.triggers_anc_structural
                 || (!self.index.structural_ancestor_masks.is_empty()
                     && self.ancestor_triggers_structural(child_filter));
+            let child_table_has_cellpadding = if is_table_element(self.dom, node) {
+                attr_scan.has_cellpadding
+            } else {
+                table_has_cellpadding
+            };
             let undo_len = self.scope_undo.len();
-            stack.push(Frame::new(
-                style,
-                child_equiv,
-                child_filter,
-                child,
-                depth + 1,
-                undo_len,
-                child_anc_structural,
-            ));
+            stack.push(
+                Frame::new(
+                    style,
+                    child_equiv,
+                    child_filter,
+                    child,
+                    depth + 1,
+                    undo_len,
+                    child_anc_structural,
+                )
+                .with_cellpadding(child_table_has_cellpadding),
+            );
         }
         class_scan.bloom
     }
@@ -779,6 +817,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let mut fingerprint = 0u64;
         let mut bloom = AncestorFilter::new();
         let mut structural = false;
+        let mut triggers_anc_structural = false;
+        let exact_anc = index.has_structural_ancestor_exact;
         if let Some(tag) = dom.tag_name(node) {
             with_ascii_lower(tag, |lower| {
                 fingerprint = fnv_str_lower(lower);
@@ -788,10 +828,16 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 if !index.structural_tags.is_empty() {
                     structural = index.is_structural_tag_for(lower, filter, sib_bloom);
                 }
+                if exact_anc {
+                    triggers_anc_structural = index.is_structural_ancestor_tag(lower);
+                }
             });
         }
         let id = dom.id_str(node);
         fingerprint = (fingerprint ^ u64::from(id.is_some())).wrapping_mul(0x0000_0100_0000_01B3);
+        if exact_anc {
+            triggers_anc_structural |= id.is_some_and(|id| index.is_structural_ancestor_id(id));
+        }
         if let Some(id) = id.filter(|_| build_bloom) {
             bloom.push_str(id);
         }
@@ -806,6 +852,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
             if check_classes {
                 structural |= index.is_structural_class_for(class, filter, sib_bloom);
             }
+            if exact_anc {
+                triggers_anc_structural |= index.is_structural_ancestor_class(class);
+            }
             if build_bloom {
                 bloom.push_str(class);
             }
@@ -814,6 +863,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             fingerprint,
             structural,
             bloom,
+            triggers_anc_structural,
         }
     }
 
@@ -847,7 +897,14 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 && entry.attr_hash == key.attr_hash
                 && entry.pos_bits == key.pos_bits
                 && self.dom.tag_name(entry.node) == self.dom.tag_name(node)
-                && same_classes_filtered(self.dom, entry.node, node, &mut self.classes, |_| true)
+                && same_classes_filtered(
+                    self.dom,
+                    entry.node,
+                    node,
+                    &mut self.class_buf_a,
+                    &mut self.class_buf_b,
+                    |_| true,
+                )
                 && (!self.index.attr_pred_overflow
                     || key.attr_hash == 0
                     || same_referenced_attrs(self.dom, self.index, entry.node, node));
@@ -952,7 +1009,15 @@ impl<'a, D: DomView> Resolver<'a, D> {
             self.index.ancestor_tags.is_empty() || self.dom.tag_name(a) == self.dom.tag_name(b);
         let index = self.index;
         let keep = |class: &str| is_ancestor_class(index, class);
-        tag_same && same_classes_filtered(self.dom, a, b, &mut self.classes, keep)
+        tag_same
+            && same_classes_filtered(
+                self.dom,
+                a,
+                b,
+                &mut self.class_buf_a,
+                &mut self.class_buf_b,
+                keep,
+            )
     }
 
     fn set_path_node(&mut self, node: NodeId, depth: u32) {
@@ -1046,15 +1111,15 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let dom = self.dom;
         let index = self.index;
         self.candidates.clear();
-        gather_bucket_candidates(
+        let query = BucketQuery {
             dom,
-            &index.atoms,
-            &index.normal,
+            atoms: &index.atoms,
+            buckets: &index.normal,
             node,
-            &mut self.candidates,
-            &mut self.tag_buf,
             filter,
-        );
+            is_root: dom.parent(node).is_none_or(|p| !dom.is_element(p)),
+        };
+        gather_bucket_candidates(&query, &mut self.candidates, &mut self.tag_buf);
         let mut matched: SmallVec<[(u32, u16); 16]> = SmallVec::new();
         let candidate_count = self.candidates.len();
         let mut pos = 0;
@@ -1080,7 +1145,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             };
             matched.push((idx, hops));
         }
-        let post_cacheable = self.hints.is_empty() && matched.len() <= 16;
+        let post_cacheable = self.hints.is_empty() && matched.len() <= 64;
         let post_hash = post_match_hash(parent_style, inline_hash, &matched) as u32;
         let post_slot = (post_hash as usize) & self.post_mask;
         if post_cacheable {
@@ -1311,15 +1376,15 @@ impl<'a, D: DomView> Resolver<'a, D> {
         if buckets.is_empty() {
             return false;
         }
-        gather_bucket_candidates(
+        let query = BucketQuery {
             dom,
-            &index.atoms,
+            atoms: &index.atoms,
             buckets,
             node,
-            &mut self.pseudo_candidates,
-            &mut self.tag_buf,
             filter,
-        );
+            is_root: dom.parent(node).is_none_or(|p| !dom.is_element(p)),
+        };
+        gather_bucket_candidates(&query, &mut self.pseudo_candidates, &mut self.tag_buf);
         self.pseudo_candidates.iter().any(|&idx| {
             index.rules.get(idx as usize).is_some_and(|rule| {
                 (!require_content || rule.has_content_decl)
@@ -1617,16 +1682,29 @@ fn rule_decl_slice<'a>(
     index.decls.get(start..end).unwrap_or(&[])
 }
 
-fn gather_bucket_candidates<D: DomView>(
-    dom: &D,
-    atoms: &AtomTable,
-    buckets: &RuleBuckets,
+struct BucketQuery<'a, D: DomView> {
+    dom: &'a D,
+    atoms: &'a AtomTable,
+    buckets: &'a RuleBuckets,
     node: NodeId,
+    filter: AncestorFilter,
+    is_root: bool,
+}
+
+fn gather_bucket_candidates<D: DomView>(
+    query: &BucketQuery<'_, D>,
     out: &mut Candidates,
     tag_buf: &mut String,
-    filter: AncestorFilter,
 ) {
+    let dom = query.dom;
+    let atoms = query.atoms;
+    let buckets = query.buckets;
+    let node = query.node;
+    let filter = query.filter;
     let mut buckets_added = 0u32;
+    if query.is_root {
+        extend_bucket(out, &buckets.root_rules, &mut buckets_added);
+    }
     if !buckets.tag_ranges.is_empty() {
         if let Some(tag) = dom.tag_name(node) {
             let lower = if tag.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -1742,44 +1820,30 @@ fn is_ancestor_class(index: &RuleIndex, class: &str) -> bool {
 fn fill_classes_filtered<D: DomView>(
     dom: &D,
     node: NodeId,
-    scratch: &mut Vec<String>,
+    buf: &mut String,
     keep: impl Fn(&str) -> bool,
-) -> usize {
-    let mut count = 0usize;
+) {
+    buf.clear();
     dom.for_each_class(node, &mut |class| {
         if !keep(class) {
             return;
         }
-        match scratch.get_mut(count) {
-            Some(slot) => {
-                slot.clear();
-                slot.push_str(class);
-            }
-            None => scratch.push(class.to_owned()),
-        }
-        count += 1;
+        buf.push_str(class);
+        buf.push('\0');
     });
-    count
 }
 
 fn same_classes_filtered<D: DomView>(
     dom: &D,
     a: NodeId,
     b: NodeId,
-    scratch: &mut Vec<String>,
+    buf_a: &mut String,
+    buf_b: &mut String,
     keep: impl Fn(&str) -> bool,
 ) -> bool {
-    let count = fill_classes_filtered(dom, a, scratch, &keep);
-    let mut pos = 0usize;
-    let mut same = true;
-    dom.for_each_class(b, &mut |class| {
-        if !keep(class) {
-            return;
-        }
-        same &= pos < count && scratch.get(pos).map(String::as_str) == Some(class);
-        pos += 1;
-    });
-    same && pos == count
+    fill_classes_filtered(dom, a, buf_a, &keep);
+    fill_classes_filtered(dom, b, buf_b, keep);
+    buf_a == buf_b
 }
 
 fn attrs_match_one_way<D: DomView>(
@@ -1808,19 +1872,32 @@ fn same_referenced_attrs<D: DomView>(dom: &D, index: &RuleIndex, a: NodeId, b: N
     attrs_match_one_way(dom, index, a, b) && attrs_match_one_way(dom, index, b, a)
 }
 
-fn scan_node_attrs<D: DomView>(dom: &D, index: &RuleIndex, node: NodeId) -> NodeAttrScan {
+fn is_table_element<D: DomView>(dom: &D, node: NodeId) -> bool {
+    dom.tag_name(node)
+        .is_some_and(|tag| tag.eq_ignore_ascii_case("table"))
+}
+
+fn scan_node_attrs<D: DomView>(
+    dom: &D,
+    index: &RuleIndex,
+    node: NodeId,
+    table_has_cellpadding: bool,
+) -> NodeAttrScan {
     let fast = index.attr_predicates.is_empty()
         && !index.attr_pred_overflow
         && index.structural_attrs.is_empty();
-    let mut has_hints = dom
+    let is_cell = dom
         .tag_name(node)
         .is_some_and(|tag| tag.eq_ignore_ascii_case("td") || tag.eq_ignore_ascii_case("th"));
+    let mut has_hints = is_cell && table_has_cellpadding;
+    let mut has_cellpadding = false;
     let mut has_style = false;
     let mut mask = 0u64;
     let mut hash = 0u64;
     let mut rejected = false;
     let supported = dom.for_each_attr_name(node, |name| {
         has_hints |= is_presentational_hint_attr(name);
+        has_cellpadding |= name.eq_ignore_ascii_case("cellpadding");
         if name.eq_ignore_ascii_case("style") {
             has_style = true;
         }
@@ -1858,6 +1935,7 @@ fn scan_node_attrs<D: DomView>(dom: &D, index: &RuleIndex, node: NodeId) -> Node
             inline_hash: inline_style_hash(dom, node),
             attr_key,
             has_hints: true,
+            has_cellpadding: dom.attr_value(node, "cellpadding").is_some(),
         };
     }
     let inline_hash = if has_style {
@@ -1876,6 +1954,7 @@ fn scan_node_attrs<D: DomView>(dom: &D, index: &RuleIndex, node: NodeId) -> Node
         inline_hash,
         attr_key,
         has_hints,
+        has_cellpadding,
     }
 }
 

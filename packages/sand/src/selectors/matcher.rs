@@ -107,6 +107,24 @@ fn match_ops<D: DomView>(
                 && match_op(dom, node, first, ctx, cache.as_deref_mut())
                 && match_op(dom, node, second, ctx, cache.as_deref_mut());
         }
+        [first, SelectorOp::Combinator(Combinator::Child), last]
+            if !matches!(first, SelectorOp::Combinator(_))
+                && !matches!(last, SelectorOp::Combinator(_)) =>
+        {
+            return dom.is_element(node)
+                && match_op(dom, node, first, ctx, cache.as_deref_mut())
+                && tree_parent(dom, node).is_some_and(|parent| {
+                    dom.is_element(parent) && match_op(dom, parent, last, ctx, cache.as_deref_mut())
+                });
+        }
+        [first, SelectorOp::Combinator(Combinator::Descendant), last]
+            if !matches!(first, SelectorOp::Combinator(_))
+                && !matches!(last, SelectorOp::Combinator(_)) =>
+        {
+            return dom.is_element(node)
+                && match_op(dom, node, first, ctx, cache.as_deref_mut())
+                && match_chain(dom, node, &ops[2..], ctx, cache, tree_parent::<D>);
+        }
         _ => {}
     }
     let Some(split) = ops
@@ -242,8 +260,22 @@ fn matches_any<D: DomView>(
     ctx: &Ctx,
     mut cache: Option<&mut HasCache>,
 ) -> bool {
-    list.iter()
-        .any(|sel| matches_selector_inner(dom, node, sel, ctx, cache.as_deref_mut()))
+    if !dom.is_element(node) {
+        return false;
+    }
+    for sel in list {
+        if !passes_doc_presence(sel, ctx) {
+            continue;
+        }
+        let allowed = ctx
+            .ancestor_filter
+            .as_ref()
+            .is_none_or(|filter| filter.matches_mask(sel.ancestor_hash_mask));
+        if allowed && match_ops(dom, node, &sel.ops, ctx, cache.as_deref_mut()) {
+            return true;
+        }
+    }
+    false
 }
 
 fn relative_combinator(rel: &Sel) -> Combinator {

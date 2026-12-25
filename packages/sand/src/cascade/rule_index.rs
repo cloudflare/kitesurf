@@ -24,10 +24,11 @@ use crate::properties::{
 };
 use crate::selectors::matcher::eval_attr_matcher;
 use crate::selectors::{
-    filter_selector_list_text, for_each_rightmost_key, hash_str, matches_selector_list,
-    parse_selector_list, set_mask_bit, AncestorFilter, AttrOp, AttrSelector, Combinator,
-    CompiledSelector, DocPresence, FilteredSelector, MatchContext, NamespaceMatch, PseudoClass,
-    PseudoElement, RightmostKeyRef, RuleFeatureSet, SelectorList, SelectorOp, Specificity,
+    filter_selector_list_text, for_each_rightmost_key_with_presence, hash_str,
+    matches_selector_list, parse_selector_list, set_mask_bit, AncestorFilter, AttrOp, AttrSelector,
+    Combinator, CompiledSelector, DocPresence, FilteredSelector, MatchContext, NamespaceMatch,
+    NthKind, PseudoClass, PseudoElement, RightmostKeyRef, RuleFeatureSet, SelectorList, SelectorOp,
+    Specificity,
 };
 use crate::syntax::{
     parse_stylesheet, scan_stylesheet_fast, AtRule, FastRule, RawDecl, Rule, Span, StyleRule,
@@ -141,6 +142,7 @@ pub struct RuleBuckets {
     pub universal: Vec<u32>,
     pub universal_anc: Vec<(u32, [u64; 2])>,
     pub by_attr: Vec<u32>,
+    pub root_rules: Vec<u32>,
     pub bucket_rules: Vec<u32>,
 }
 
@@ -174,6 +176,7 @@ impl RuleBuckets {
             && self.universal.is_empty()
             && self.universal_anc.is_empty()
             && self.by_attr.is_empty()
+            && self.root_rules.is_empty()
     }
 
     fn rules_for(
@@ -263,6 +266,10 @@ pub struct RuleIndex {
     pub ancestor_classes: FxHashSet<AtomId>,
     pub ancestor_tags: FxHashSet<AtomId>,
     pub has_ancestor_attr_or_state: bool,
+    pub structural_ancestor_classes: FxHashSet<AtomId>,
+    pub structural_ancestor_ids: FxHashSet<AtomId>,
+    pub structural_ancestor_tags: FxHashSet<AtomId>,
+    pub has_structural_ancestor_exact: bool,
     pub structural_ancestor_masks: Vec<[u64; 2]>,
     pub structural_sibling_masks: Vec<[u64; 2]>,
     pub has_sibling_cond: bool,
@@ -374,6 +381,24 @@ impl RuleIndex {
                 .get(lower)
                 .is_some_and(|atom| self.structural_attrs.contains(&atom))
         })
+    }
+
+    pub fn is_structural_ancestor_tag(&self, tag: &str) -> bool {
+        self.atoms
+            .get_ascii_lower(tag)
+            .is_some_and(|atom| self.structural_ancestor_tags.contains(&atom))
+    }
+
+    pub fn is_structural_ancestor_id(&self, id: &str) -> bool {
+        self.atoms
+            .get(id)
+            .is_some_and(|atom| self.structural_ancestor_ids.contains(&atom))
+    }
+
+    pub fn is_structural_ancestor_class(&self, class: &str) -> bool {
+        self.atoms
+            .get(class)
+            .is_some_and(|atom| self.structural_ancestor_classes.contains(&atom))
     }
 
     /// Whether any indexed selector references the id `id`.
@@ -693,6 +718,7 @@ struct BucketBuilder {
     universal: Vec<u32>,
     universal_anc: Vec<(u32, [u64; 2])>,
     by_attr: Vec<u32>,
+    root_rules: Vec<u32>,
 }
 
 impl BucketBuilder {
@@ -736,6 +762,7 @@ impl BucketBuilder {
         buckets.universal = self.universal;
         buckets.universal_anc = self.universal_anc;
         buckets.by_attr = self.by_attr;
+        buckets.root_rules = self.root_rules;
         buckets
     }
 }
@@ -1268,6 +1295,9 @@ impl<M: MediaEnv> Builder<'_, M> {
             _ => None,
         };
         let ancestor_mask = rule.selector.ancestor_hash_mask;
+        let presence = self.presence;
+        let root_only =
+            is_root_only_selector(&rule.selector) || is_host_only_selector(&rule.selector);
         let Self {
             index,
             atoms,
@@ -1279,9 +1309,13 @@ impl<M: MediaEnv> Builder<'_, M> {
             Some(slot) => &mut pseudo_buckets[slot],
             None => normal_buckets,
         };
-        for_each_rightmost_key(&rule.selector, |key| {
-            target.push(atoms, key, idx, ancestor_mask);
-        });
+        if root_only {
+            target.root_rules.push(idx);
+        } else {
+            for_each_rightmost_key_with_presence(&rule.selector, presence, |key| {
+                target.push(atoms, key, idx, ancestor_mask);
+            });
+        }
         index.has_attr_rules |= has_attrs || !target.by_attr.is_empty();
         index.rules.push(rule);
     }
@@ -1311,8 +1345,9 @@ impl<M: MediaEnv> Builder<'_, M> {
             } else {
                 [0, 0]
             };
-            let mask = compound_ancestor_mask(ops.get(index..).unwrap_or(&[]));
-            self.classify_compound(&ops[start..index], next_sib, mask, sibling_mask);
+            let ancestors = ops.get(index..).unwrap_or(&[]);
+            let mask = compound_ancestor_mask(ancestors);
+            self.classify_compound(&ops[start..index], next_sib, mask, sibling_mask, ancestors);
             if index < ops.len() {
                 index += 1;
             }
@@ -1325,6 +1360,7 @@ impl<M: MediaEnv> Builder<'_, M> {
         touches_sib: bool,
         ancestor_hash_mask: [u64; 2],
         sibling_mask: [u64; 2],
+        ancestors: &[SelectorOp],
     ) {
         let mut pos_only = false;
         let mut hard = touches_sib;
@@ -1361,6 +1397,9 @@ impl<M: MediaEnv> Builder<'_, M> {
         }
         if sibling_mask != [0, 0] {
             self.record_sibling_mask(sibling_mask);
+            return;
+        }
+        if self.record_ancestor_key(ancestors) {
             return;
         }
         if ancestor_hash_mask != [0, 0] {
@@ -1450,6 +1489,46 @@ impl<M: MediaEnv> Builder<'_, M> {
             return;
         }
         self.index.has_unscoped_nth_or_sib = true;
+    }
+
+    fn record_ancestor_key(&mut self, ops: &[SelectorOp]) -> bool {
+        let mut in_ancestors = false;
+        let mut id = None;
+        let mut best_class: Option<(&str, u16)> = None;
+        let mut tag = None;
+        for op in ops {
+            match op {
+                SelectorOp::Combinator(Combinator::Child | Combinator::Descendant) => {
+                    in_ancestors = true;
+                }
+                SelectorOp::Combinator(_) => in_ancestors = false,
+                SelectorOp::Id(value) if in_ancestors => id = id.or(Some(value.as_str())),
+                SelectorOp::Class(value) if in_ancestors => {
+                    let freq = self.presence.map_or(0, |p| p.class_frequency(value));
+                    if best_class.is_none_or(|(_, best)| freq < best) {
+                        best_class = Some((value.as_str(), freq));
+                    }
+                }
+                SelectorOp::Tag { name, .. } if in_ancestors && !name.is_empty() => {
+                    tag = tag.or(Some(name.as_str()));
+                }
+                _ => {}
+            }
+        }
+        if let Some(id) = id {
+            let atom = self.atoms.intern(id);
+            self.index.structural_ancestor_ids.insert(atom);
+        } else if let Some((class, _)) = best_class {
+            let atom = self.atoms.intern(class);
+            self.index.structural_ancestor_classes.insert(atom);
+        } else if let Some(tag) = tag {
+            let atom = self.atoms.intern_ascii_lowercase(tag);
+            self.index.structural_ancestor_tags.insert(atom);
+        } else {
+            return false;
+        }
+        self.index.has_structural_ancestor_exact = true;
+        true
     }
 
     fn record_sibling_mask(&mut self, mask: [u64; 2]) {
@@ -1628,29 +1707,70 @@ fn rightmost_compound(ops: &[SelectorOp]) -> &[SelectorOp] {
     ops.get(..end).unwrap_or(&[])
 }
 
+fn is_root_only_selector(sel: &CompiledSelector) -> bool {
+    let has_root = |ops: &[SelectorOp]| {
+        rightmost_compound(ops)
+            .iter()
+            .any(|op| matches!(op, SelectorOp::Pseudo(PseudoClass::Root)))
+    };
+    has_root(&sel.ops)
+        || rightmost_compound(&sel.ops).iter().any(|op| match op {
+            SelectorOp::Is(branches) => {
+                !branches.is_empty() && branches.iter().all(|branch| has_root(&branch.ops))
+            }
+            _ => false,
+        })
+}
+
+fn is_host_only_selector(sel: &CompiledSelector) -> bool {
+    let compound = rightmost_compound(&sel.ops);
+    let host = compound
+        .iter()
+        .any(|op| matches!(op, SelectorOp::Pseudo(PseudoClass::Host(_))));
+    let context = compound
+        .iter()
+        .any(|op| matches!(op, SelectorOp::Pseudo(PseudoClass::HostContext(_))));
+    host && !context
+}
+
 fn no_style_lookup(_: &str) -> Option<&'static str> {
     None
 }
 
+fn is_child_nth(kind: &NthKind) -> bool {
+    matches!(kind, NthKind::Child | NthKind::LastChild)
+}
+
 fn is_pos_only_pseudo(pseudo: &PseudoClass) -> bool {
-    matches!(
-        pseudo,
+    match pseudo {
         PseudoClass::FirstChild
-            | PseudoClass::LastChild
-            | PseudoClass::OnlyChild
-            | PseudoClass::Empty
-            | PseudoClass::Root
-    )
+        | PseudoClass::LastChild
+        | PseudoClass::OnlyChild
+        | PseudoClass::Empty
+        | PseudoClass::Root => true,
+        PseudoClass::Nth {
+            kind,
+            anb,
+            of: None,
+        } => is_child_nth(kind) && anb.a == 0 && anb.b == 1,
+        _ => false,
+    }
 }
 
 fn is_hard_pseudo(pseudo: &PseudoClass) -> bool {
-    matches!(
-        pseudo,
-        PseudoClass::FirstOfType
-            | PseudoClass::LastOfType
-            | PseudoClass::OnlyOfType
-            | PseudoClass::Nth { .. }
-    )
+    match pseudo {
+        PseudoClass::FirstOfType | PseudoClass::LastOfType | PseudoClass::OnlyOfType => true,
+        PseudoClass::Nth {
+            kind,
+            anb,
+            of: None,
+        } => {
+            let trivial = (anb.a == 0 && anb.b == 1) || (anb.a == 1 && anb.b <= 1);
+            !(is_child_nth(kind) && trivial)
+        }
+        PseudoClass::Nth { .. } => true,
+        _ => false,
+    }
 }
 
 fn list_has_hard(list: &[CompiledSelector]) -> (bool, bool) {
@@ -1897,6 +2017,15 @@ mod tests {
         out
     }
 
+    fn index_for(css: &str) -> RuleIndex {
+        build_rule_index(
+            "",
+            &[css],
+            &DefaultMediaEnv::default(),
+            &StyleLimits::default(),
+        )
+    }
+
     #[test]
     fn fast_declarations_match_parser() {
         let src = "color: red !important; margin: 10px 20px; --x: 1; display: flex ! IMPORTANT ;";
@@ -1989,5 +2118,37 @@ mod tests {
         assert!(!index.properties.is_empty());
         index.release_invalidation();
         assert!(!index.feature_set.scope_for_class("open").descendants);
+    }
+
+    #[test]
+    fn root_and_host_selectors_use_root_bucket() {
+        let css = ":root{color:red} :host{color:red} :is(:root,:root){color:red} \
+                   .box{color:red} :root .box{color:red}";
+        let index = index_for(css);
+        assert_eq!(index.normal.root_rules.len(), 3);
+        assert!(index.universal_rules().is_empty());
+        assert_eq!(index.rules_for_class("box").len(), 2);
+    }
+
+    #[test]
+    fn structural_ancestor_keys_are_exact() {
+        let css = ".anc :nth-child(2) { color: red } #wrap :first-of-type { color: blue }";
+        let index = index_for(css);
+        assert!(index.has_structural_ancestor_exact);
+        assert!(index.is_structural_ancestor_class("anc"));
+        assert!(!index.is_structural_ancestor_class("missing"));
+        assert!(index.is_structural_ancestor_id("wrap"));
+        assert!(index.structural_ancestor_masks.is_empty());
+    }
+
+    #[test]
+    fn trivial_nth_child_pseudos_are_not_hard() {
+        let css = ".first :nth-child(1){color:red} .taut :nth-child(n+1){color:red} \
+                   .even :nth-child(2){color:red}";
+        let index = index_for(css);
+        assert!(index.has_universal_pos_pseudo);
+        assert!(!index.is_structural_ancestor_class("first"));
+        assert!(!index.is_structural_ancestor_class("taut"));
+        assert!(index.is_structural_ancestor_class("even"));
     }
 }
