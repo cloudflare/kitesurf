@@ -715,6 +715,18 @@ pub(crate) fn enumerable_properties(vm: &Vm, id: ObjectId) -> Option<Properties>
     plain.then_some(found)
 }
 
+/// The atom and slot offset of every property of a plain dynamic shape, oldest first.
+pub(crate) fn plain_slots(vm: &Vm, shape: ShapeId) -> Option<SmallVec<[(Atom, u16); 8]>> {
+    vm.heap.shapes.plain_spread_count(shape)?;
+    let props = crate::vm::property_cold::shape_props(vm, shape);
+    Some(
+        props
+            .into_iter()
+            .map(|(atom, offset, _)| (atom, offset))
+            .collect(),
+    )
+}
+
 /// Returns all own properties of `id` in the order of its keys, for a copy. Returns `None` when
 /// that order is another one than they were added in, or when the object is not plain.
 pub(crate) fn own_properties(vm: &Vm, id: ObjectId) -> Option<Properties> {
