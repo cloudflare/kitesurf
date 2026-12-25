@@ -242,6 +242,25 @@ struct ShareEntry {
     marker: Option<StyleId>,
 }
 
+#[derive(Clone)]
+struct PostMatchEntry {
+    hash: u64,
+    parent_style: StyleId,
+    inline_hash: u64,
+    node: NodeId,
+    matched: SmallVec<[(u32, u16); 8]>,
+    style: StyleId,
+}
+
+#[derive(Clone)]
+struct PseudoMatchEntry {
+    hash: u64,
+    parent_style: StyleId,
+    pseudo: u8,
+    matched: SmallVec<[(u32, u16); 8]>,
+    style: StyleId,
+}
+
 struct Frame {
     parent_style: StyleId,
     parent_equiv: u32,
@@ -288,6 +307,9 @@ struct Resolver<'a, D: DomView> {
     hints: Vec<(PropertyId, String)>,
     share_cache: Box<[Option<ShareEntry>]>,
     share_mask: usize,
+    post_cache: Box<[Option<PostMatchEntry>]>,
+    post_mask: usize,
+    pseudo_cache: Box<[Option<PseudoMatchEntry>]>,
     inline_cache: FxHashMap<String, Vec<IndexedDecl>>,
     is_restyle: bool,
     next_equiv: u32,
@@ -320,6 +342,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         presence: DocPresence,
     ) -> Self {
         let share_cap = if dom.node_count() < 512 { 64 } else { 256 };
+        let post_cap = if dom.node_count() < 512 { 128 } else { 512 };
         Self {
             dom,
             index,
@@ -337,6 +360,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
             hints: Vec::new(),
             share_cache: vec![None; share_cap].into_boxed_slice(),
             share_mask: share_cap - 1,
+            post_cache: vec![None; post_cap].into_boxed_slice(),
+            post_mask: post_cap - 1,
+            pseudo_cache: vec![None; PSEUDO_CACHE_SLOTS].into_boxed_slice(),
             inline_cache: FxHashMap::default(),
             is_restyle: false,
             next_equiv: 2,
@@ -491,7 +517,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 .parent(node)
                 .is_some_and(|p| self.dom.is_element(p));
         let pos_bits = self.position_bits(node);
-        let shareable = self.is_shareable(node, is_document_root, node_pushed_scope);
+        let shareable = self.is_shareable(node, is_document_root || node_pushed_scope, filter);
         let key = ShareKey {
             parent_equiv,
             parent_style,
@@ -512,10 +538,18 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 (entry.style, entry.equiv_id)
             }
             None => {
-                let style =
-                    self.resolve_uncached(node, parent_style, node_state, filter, &mut styles.pool);
+                let style = self.resolve_uncached(
+                    node,
+                    parent_style,
+                    node_state,
+                    filter,
+                    inline_hash,
+                    &mut styles.pool,
+                );
                 if is_document_root {
                     self.env.root_font_size = styles.pool.get(style).font_size;
+                    self.post_cache.fill(None);
+                    self.pseudo_cache.fill(None);
                 }
                 self.resolve_pseudo_styles(node, filter, style, styles, node_state);
                 let my_equiv = self.alloc_equiv();
@@ -556,11 +590,11 @@ impl<'a, D: DomView> Resolver<'a, D> {
         }
     }
 
-    fn is_shareable(&self, node: NodeId, is_document_root: bool, node_pushed_scope: bool) -> bool {
-        if is_document_root
-            || node_pushed_scope
+    fn is_shareable(&self, node: NodeId, scoped: bool, filter: AncestorFilter) -> bool {
+        if scoped
             || !self.hints.is_empty()
             || self.index.has_unscoped_nth_or_sib
+            || self.ancestor_triggers_structural(filter)
             || self
                 .dom
                 .id_str(node)
@@ -568,13 +602,18 @@ impl<'a, D: DomView> Resolver<'a, D> {
         {
             return false;
         }
-        if self
-            .dom
-            .has_any_attr_matching(node, |a| self.index.is_referenced_attr(a))
-        {
+        let referenced = |a: &str| self.index.is_referenced_attr_for_sharing(a);
+        if self.dom.has_any_attr_matching(node, referenced) {
             return false;
         }
         !self.tag_is_structural(node) && !self.class_is_structural(node)
+    }
+
+    fn ancestor_triggers_structural(&self, filter: AncestorFilter) -> bool {
+        self.index
+            .structural_ancestor_masks
+            .iter()
+            .any(|&mask| filter.matches_mask(mask))
     }
 
     fn class_is_structural(&self, node: NodeId) -> bool {
@@ -733,6 +772,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         parent_style: StyleId,
         node_state: ElementState,
         filter: AncestorFilter,
+        inline_hash: u64,
         pool: &mut StylePool,
     ) -> StyleId {
         let dom = self.dom;
@@ -770,6 +810,17 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 }
             };
             matched.push((idx, hops));
+        }
+        let post_cacheable = self.hints.is_empty() && matched.len() <= 16;
+        let post_hash = post_match_hash(parent_style, inline_hash, &matched);
+        let post_slot = (post_hash as usize) & self.post_mask;
+        if post_cacheable {
+            let hit = self.lookup_post_match(post_hash, parent_style, inline_hash, node, &matched);
+            if let Some(style) = hit {
+                return style;
+            }
+        }
+        for &(idx, _) in &matched {
             self.ensure_rule_decls(idx as usize);
         }
         let (env, limits) = (self.env, self.limits);
@@ -821,7 +872,38 @@ impl<'a, D: DomView> Resolver<'a, D> {
         if self.expanded.capacity() > 256 {
             self.expanded = Vec::new();
         }
+        if post_cacheable {
+            if let Some(slot) = self.post_cache.get_mut(post_slot) {
+                *slot = Some(PostMatchEntry {
+                    hash: post_hash,
+                    parent_style,
+                    inline_hash,
+                    node,
+                    matched: matched.iter().copied().collect(),
+                    style: resolved,
+                });
+            }
+        }
         resolved
+    }
+
+    fn lookup_post_match(
+        &self,
+        hash: u64,
+        parent_style: StyleId,
+        inline_hash: u64,
+        node: NodeId,
+        matched: &[(u32, u16)],
+    ) -> Option<StyleId> {
+        let slot = (hash as usize) & self.post_mask;
+        let entry = self.post_cache.get(slot)?.as_ref()?;
+        let same = entry.hash == hash
+            && entry.parent_style == parent_style
+            && entry.inline_hash == inline_hash
+            && entry.matched.as_slice() == matched
+            && (inline_hash == 0
+                || self.dom.inline_style(entry.node) == self.dom.inline_style(node));
+        same.then_some(entry.style)
     }
 
     fn match_rule(&self, node: NodeId, rule: &IndexedRule, filter: AncestorFilter) -> Option<u16> {
@@ -854,7 +936,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         };
         let ctx = MatchContext {
             scope_root,
-            ancestor_filter: rule.selector.features.attrs.is_empty().then_some(filter),
+            ancestor_filter: Some(filter),
             doc_state_mask: Some(self.doc_state_mask),
             doc_bloom: self.doc_bloom,
             ..MatchContext::default()
@@ -990,7 +1072,6 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 continue;
             };
             matched.push((idx, hops));
-            self.ensure_rule_decls(idx as usize);
         }
         let has_content = matched.iter().any(|&(idx, _)| {
             index
@@ -1005,6 +1086,20 @@ impl<'a, D: DomView> Resolver<'a, D> {
                     .remove(&(node.as_usize() as u32, pseudo));
             }
             return;
+        }
+        let pseudo_slot = pseudo as u8;
+        let seed = u64::from(parent_style.0).rotate_left(32) ^ u64::from(pseudo_slot);
+        let pseudo_hash = matched_hash(seed, &matched);
+        if let Some(style) =
+            self.lookup_pseudo_match(pseudo_hash, parent_style, pseudo_slot, &matched)
+        {
+            styles
+                .pseudo_styles
+                .insert((node.as_usize() as u32, pseudo), style);
+            return;
+        }
+        for &(idx, _) in &matched {
+            self.ensure_rule_decls(idx as usize);
         }
         let mut winners: Winners<'_> = SmallVec::new();
         let lazy_decls: &[IndexedDecl] = &self.lazy_decls;
@@ -1037,11 +1132,53 @@ impl<'a, D: DomView> Resolver<'a, D> {
         styles
             .pseudo_styles
             .insert((node.as_usize() as u32, pseudo), pseudo_id);
+        let cache_slot = (pseudo_hash as usize) & (PSEUDO_CACHE_SLOTS - 1);
+        if let Some(slot) = self.pseudo_cache.get_mut(cache_slot) {
+            *slot = Some(PseudoMatchEntry {
+                hash: pseudo_hash,
+                parent_style,
+                pseudo: pseudo_slot,
+                matched: matched.iter().copied().collect(),
+                style: pseudo_id,
+            });
+        }
+    }
+
+    fn lookup_pseudo_match(
+        &self,
+        hash: u64,
+        parent_style: StyleId,
+        pseudo: u8,
+        matched: &[(u32, u16)],
+    ) -> Option<StyleId> {
+        let slot = (hash as usize) & (PSEUDO_CACHE_SLOTS - 1);
+        let entry = self.pseudo_cache.get(slot)?.as_ref()?;
+        let same = entry.hash == hash
+            && entry.parent_style == parent_style
+            && entry.pseudo == pseudo
+            && entry.matched.as_slice() == matched;
+        same.then_some(entry.style)
     }
 }
 
 type Candidates = SmallVec<[u32; 32]>;
 type Winners<'a> = SmallVec<[WinnerDecl<'a>; 16]>;
+
+const PSEUDO_CACHE_SLOTS: usize = 128;
+
+fn matched_hash(seed: u64, matched: &[(u32, u16)]) -> u64 {
+    let mut hash = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    for &(idx, hops) in matched {
+        hash = (hash ^ u64::from(idx)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        hash = (hash ^ u64::from(hops)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    }
+    hash ^ (hash >> 32)
+}
+
+fn post_match_hash(parent_style: StyleId, inline_hash: u64, matched: &[(u32, u16)]) -> u64 {
+    let seed = u64::from(parent_style.0).rotate_left(32) ^ inline_hash;
+    matched_hash(seed, matched)
+}
 
 fn share_slot(key: ShareKey) -> usize {
     let mut hash = u64::from(key.parent_equiv).wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -1186,38 +1323,46 @@ fn gather_bucket_candidates<D: DomView>(
     tag_buf: &mut String,
 ) {
     let mut buckets_added = 0u32;
-    if let Some(tag) = dom.tag_name(node) {
-        let lower = if tag.bytes().any(|b| b.is_ascii_uppercase()) {
-            tag_buf.clear();
-            tag_buf.push_str(tag);
-            tag_buf.make_ascii_lowercase();
-            tag_buf.as_str()
-        } else {
-            tag
-        };
-        extend_bucket(out, buckets.rules_for_tag(atoms, lower), &mut buckets_added);
+    if !buckets.tag_ranges.is_empty() {
+        if let Some(tag) = dom.tag_name(node) {
+            let lower = if tag.bytes().any(|b| b.is_ascii_uppercase()) {
+                tag_buf.clear();
+                tag_buf.push_str(tag);
+                tag_buf.make_ascii_lowercase();
+                tag_buf.as_str()
+            } else {
+                tag
+            };
+            extend_bucket(out, buckets.rules_for_tag(atoms, lower), &mut buckets_added);
+        }
     }
-    if let Some(id) = dom.id_str(node) {
-        extend_bucket(out, buckets.rules_for_id(atoms, id), &mut buckets_added);
+    if !buckets.id_ranges.is_empty() {
+        if let Some(id) = dom.id_str(node) {
+            extend_bucket(out, buckets.rules_for_id(atoms, id), &mut buckets_added);
+        }
     }
-    dom.for_each_class(node, &mut |class| {
-        extend_bucket(
-            out,
-            buckets.rules_for_class(atoms, class),
-            &mut buckets_added,
-        );
-    });
-    let used_attr_buckets = dom.for_each_attr_name(node, |attr| {
-        with_ascii_lower(attr, |lower| {
+    if !buckets.class_ranges.is_empty() {
+        dom.for_each_class(node, &mut |class| {
             extend_bucket(
                 out,
-                buckets.rules_for_attr(atoms, lower),
+                buckets.rules_for_class(atoms, class),
                 &mut buckets_added,
             );
         });
-    });
-    if !used_attr_buckets {
-        extend_bucket(out, &buckets.by_attr, &mut buckets_added);
+    }
+    if !buckets.attr_ranges.is_empty() || !buckets.by_attr.is_empty() {
+        let used_attr_buckets = dom.for_each_attr_name(node, |attr| {
+            with_ascii_lower(attr, |lower| {
+                extend_bucket(
+                    out,
+                    buckets.rules_for_attr(atoms, lower),
+                    &mut buckets_added,
+                );
+            });
+        });
+        if !used_attr_buckets {
+            extend_bucket(out, &buckets.by_attr, &mut buckets_added);
+        }
     }
     extend_bucket(out, buckets.universal_rules(), &mut buckets_added);
     if buckets_added > 1 && out.len() > 1 {

@@ -200,16 +200,24 @@ impl DocBloom {
         ]
     }
 
-    pub fn insert_str(&mut self, s: &str) {
-        for bit in Self::bits(doc_bloom_hash64(s)) {
-            self.0[bit >> 6] |= 1u64 << (bit & 63);
+    pub fn insert_hash(&mut self, h: u64) {
+        for bit in Self::bits(h) {
+            self.0[(bit >> 6) & 255] |= 1u64 << (bit & 63);
         }
     }
 
-    pub fn contains_str(&self, s: &str) -> bool {
-        Self::bits(doc_bloom_hash64(s))
+    pub fn contains_hash(&self, h: u64) -> bool {
+        Self::bits(h)
             .into_iter()
-            .all(|bit| (self.0[bit >> 6] & (1u64 << (bit & 63))) != 0)
+            .all(|bit| (self.0[(bit >> 6) & 255] & (1u64 << (bit & 63))) != 0)
+    }
+
+    pub fn insert_str(&mut self, s: &str) {
+        self.insert_hash(doc_bloom_hash64(s));
+    }
+
+    pub fn contains_str(&self, s: &str) -> bool {
+        self.contains_hash(doc_bloom_hash64(s))
     }
 }
 
@@ -222,6 +230,19 @@ fn doc_bloom_hash64(s: &str) -> u64 {
     hash
 }
 
+fn doc_bloom_hashes(s: &str) -> (u32, u64) {
+    let mut hash32 = FNV_OFFSET_BASIS;
+    let mut hash64 = DOC_BLOOM_OFFSET_BASIS;
+    for &byte in s.as_bytes() {
+        let lower = byte.to_ascii_lowercase();
+        hash32 ^= u32::from(lower);
+        hash32 = hash32.wrapping_mul(FNV_PRIME);
+        hash64 ^= u64::from(lower);
+        hash64 = hash64.wrapping_mul(DOC_BLOOM_PRIME);
+    }
+    (hash32, hash64)
+}
+
 #[derive(Clone, Debug)]
 pub struct DocPresence {
     pub state_mask: ElementState,
@@ -230,8 +251,9 @@ pub struct DocPresence {
 }
 
 fn insert_presence(bloom: &mut AncestorFilter, doc_bloom: &mut DocBloom, s: &str) {
-    push_doc_bloom_str(bloom, s);
-    doc_bloom.insert_str(s);
+    let (hash32, hash64) = doc_bloom_hashes(s);
+    set_mask_bit(&mut bloom.0, hash32);
+    doc_bloom.insert_hash(hash64);
 }
 
 pub fn scan_doc_presence<D: crate::dom::DomView>(dom: &D) -> DocPresence {

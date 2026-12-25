@@ -529,27 +529,24 @@ impl StylePool {
     }
 
     pub fn inherit_from(&self, parent: StyleId) -> ComputedBox {
-        let parent = self.get(parent);
-        let defaults = ComputedBox::default();
-        ComputedBox {
-            display: defaults.display,
-            position: defaults.position,
-            float: defaults.float,
-            clear: defaults.clear,
-            box_sizing: defaults.box_sizing,
-            width: defaults.width,
-            height: defaults.height,
-            margin: defaults.margin,
-            border_width: defaults.border_width,
-            overflow_x: defaults.overflow_x,
-            overflow_y: defaults.overflow_y,
-            flags: (parent.flags & types::INHERITED_FLAGS)
-                | (defaults.flags & !types::INHERITED_FLAGS),
-            rare_layout: self.rares.inherited_id(parent.rare_layout),
-            paint: self.paints.inherited_id(parent.paint),
-            cssom_extra: defaults.cssom_extra,
-            ..*parent
-        }
+        let mut out = *self.get(parent);
+        out.display = DisplayMode::Inline;
+        out.position = PositionKind::Static;
+        out.float = FloatSide::None;
+        out.clear = ClearSide::None;
+        out.box_sizing = BoxSizing::ContentBox;
+        out.width = LengthPctAuto::Auto;
+        out.height = LengthPctAuto::Auto;
+        out.margin = [LengthPctAuto::Px(0.0); 4];
+        out.border_width = [0.0; 4];
+        out.overflow_x = OverflowMode::Visible;
+        out.overflow_y = OverflowMode::Visible;
+        let kept = out.flags & types::INHERITED_FLAGS;
+        out.flags = kept | (types::INITIAL_FLAGS & !types::INHERITED_FLAGS);
+        out.rare_layout = self.rares.inherited_id(out.rare_layout);
+        out.paint = self.paints.inherited_id(out.paint);
+        out.cssom_extra = CssomExtraId(0);
+        out
     }
 }
 
@@ -583,6 +580,12 @@ mod tests {
         assert_eq!(paint.visibility, Visibility::Visible);
         assert_eq!(pool.cssom_extra(CssomExtraId(0)), &CssomExtra::default());
         assert!(pool.font_families(FontFamilyId(0)).is_empty());
+    }
+
+    #[test]
+    fn inherit_from_initial_matches_default() {
+        let pool = StylePool::new();
+        assert_eq!(pool.inherit_from(StyleId::INITIAL), ComputedBox::default());
     }
 
     #[test]

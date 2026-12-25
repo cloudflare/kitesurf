@@ -39,10 +39,11 @@ pub fn parse_selector_list(input: &str, limits: &StyleLimits) -> R<SelectorList>
 
 const SIMPLE_MAX_BYTES: usize = 256;
 const SIMPLE_MAX_COMPOUNDS: usize = 8;
+const SIMPLE_MAX_SELECTORS: usize = 8;
 
 fn is_simple_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric()
-        || matches!(byte, b'-' | b'_' | b'.' | b'#' | b'>')
+        || matches!(byte, b'-' | b'_' | b'.' | b'#' | b'>' | b',')
         || byte.is_ascii_whitespace()
 }
 
@@ -116,10 +117,24 @@ fn try_parse_simple_selector(input: &str) -> Option<SelectorList> {
     if input.is_empty() || input.len() > SIMPLE_MAX_BYTES {
         return None;
     }
-    let bytes = input.as_bytes();
-    if !bytes.iter().all(|&byte| is_simple_byte(byte)) {
+    if !input.bytes().all(is_simple_byte) {
         return None;
     }
+    let mut selectors = Vec::new();
+    for part in input.split(',') {
+        if selectors.len() == SIMPLE_MAX_SELECTORS {
+            return None;
+        }
+        selectors.push(try_parse_simple_complex(part.trim())?);
+    }
+    Some(SelectorList { selectors })
+}
+
+fn try_parse_simple_complex(input: &str) -> Option<CompiledSelector> {
+    if input.is_empty() {
+        return None;
+    }
+    let bytes = input.as_bytes();
     let (mut compounds, mut combs) = (Vec::new(), Vec::new());
     let mut pos = skip_ascii_ws(bytes, 0);
     while pos < bytes.len() {
@@ -175,9 +190,7 @@ fn try_parse_simple_selector(input: &str) -> Option<SelectorList> {
         doc_bloom_mask,
         features,
     };
-    Some(SelectorList {
-        selectors: vec![selector],
-    })
+    Some(selector)
 }
 
 #[cold]
@@ -909,7 +922,8 @@ fn ancestor_hash_mask(ops: &[SelectorOp]) -> [u64; 2] {
             _ if !in_ancestors => {}
             SelectorOp::Id(id) => set_mask_bit(&mut mask, hash_str(id)),
             SelectorOp::Class(class) => set_mask_bit(&mut mask, hash_str(class)),
-            SelectorOp::Attr(attr) => set_mask_bit(&mut mask, hash_str(attr.name.as_str())),
+            // Attr is omitted: push_ancestor_keys never inserts attribute names, so
+            // hashing them here would make the filter reject valid matches.
             SelectorOp::Tag { name, .. } if !name.is_empty() => {
                 set_mask_bit(&mut mask, hash_str(name));
             }
@@ -1040,8 +1054,47 @@ mod tests {
 
     #[test]
     fn simple_selector_fast_path_rejects_complex_input() {
-        for input in [":hover", "[attr]", ".a, .b", ".a\\:b", "div + p", "/*c*/.a"] {
+        for input in [
+            ":hover",
+            "[attr]",
+            ".a\\:b",
+            "div + p",
+            "/*c*/.a",
+            ".a,",
+            ",.a",
+            "h1,h2,h3,h4,h5,h6,div,span,p",
+        ] {
             assert!(try_parse_simple_selector(input).is_none(), "{input}");
         }
+    }
+
+    #[test]
+    fn simple_selector_fast_path_matches_general_parser_for_lists() {
+        for input in ["h1, h2, h3", ".a > .b, #c .d"] {
+            let mut ops = 0;
+            let general =
+                parse_list(input, &StyleLimits::default(), 0, &mut ops, false, false).unwrap();
+            let fast = try_parse_simple_selector(input).unwrap().selectors;
+            assert_eq!(fast, general, "{input}");
+        }
+    }
+
+    #[test]
+    fn ancestor_hash_mask_ignores_attribute_names() {
+        let mut ops = 0;
+        let selector = parse_list(
+            "html[data-theme=dark] .highlight .p",
+            &StyleLimits::default(),
+            0,
+            &mut ops,
+            false,
+            false,
+        )
+        .unwrap()
+        .remove(0);
+        let mut expected = [0u64; 2];
+        set_mask_bit(&mut expected, hash_str("html"));
+        set_mask_bit(&mut expected, hash_str("highlight"));
+        assert_eq!(selector.ancestor_hash_mask, expected);
     }
 }

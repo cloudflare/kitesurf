@@ -155,21 +155,19 @@ impl ApplyState {
     #[inline(never)]
     fn rollback_target<'a>(
         &self,
-        winners: &[WinnerDecl<'a>],
-        idx: usize,
+        decl: &WinnerDecl<'a>,
+        earlier: &[WinnerDecl<'a>],
         wide: CssWideKeyword,
         limits: &StyleLimits,
         pool: &StylePool,
-        cache: &mut ShorthandCache<'a>,
+        cache: &mut Option<ShorthandCache<'a>>,
     ) -> Option<usize> {
-        let decl = winners.get(idx)?;
         let physical = resolve_logical_property(
             decl.property,
             self.box_style.writing_mode,
             self.box_style.direction,
         );
         let ceiling = rollback_ceiling(decl.key, wide);
-        let earlier = winners.get(..idx)?;
         for (candidate_idx, candidate) in earlier.iter().enumerate().rev() {
             let below = (candidate.key.origin_band, candidate.key.layer_key) < ceiling;
             if !below {
@@ -338,22 +336,25 @@ pub fn apply_declarations_with_registry<'a>(
     }
     let winners: &[WinnerDecl<'a>] = winners;
     let mut state = ApplyState::new(parent, pool);
-    let has_custom =
-        !registry.is_empty() || winners.iter().any(|w| w.property == PropertyId::Custom);
+    let mut has_custom = !registry.is_empty();
+    let mut has_early = false;
+    for decl in winners.iter() {
+        has_custom |= decl.property == PropertyId::Custom;
+        has_early |= is_early_prop(decl.property);
+    }
     if has_custom {
         apply_custom_pass(&mut state, winners, parent, limits, registry, pool);
     }
-    let mut cache: ShorthandCache<'a> = FxHashMap::default();
-    let has_early = winners.iter().any(|w| is_early_prop(w.property));
+    let mut cache: Option<ShorthandCache<'a>> = None;
     if has_early || (state.box_style.flags & FLAG_FONT_SIZE_DEFAULT) != 0 {
         apply_early_pass(&mut state, winners, env, limits, pool, &mut cache);
     }
-    for idx in 0..winners.len() {
-        let prop = winners[idx].property;
-        if prop == PropertyId::Custom || is_early_prop(prop) {
+    for (idx, decl) in winners.iter().enumerate() {
+        if decl.property == PropertyId::Custom || is_early_prop(decl.property) {
             continue;
         }
-        apply_winner(&mut state, winners, idx, env, limits, pool, &mut cache);
+        let earlier = winners.get(..idx).unwrap_or_default();
+        apply_winner(&mut state, decl, earlier, env, limits, pool, &mut cache);
     }
     state.finish(pool)
 }
@@ -391,10 +392,11 @@ fn pending_expansion<'a, 'c>(
     custom_id: CustomPropsId,
     limits: &StyleLimits,
     pool: &StylePool,
-    cache: &'c mut ShorthandCache<'a>,
+    cache: &'c mut Option<ShorthandCache<'a>>,
 ) -> Option<&'c ExpandedDecl> {
     let sh_name = decl.pending_shorthand?;
     let value = decl.value;
+    let cache = cache.get_or_insert_with(FxHashMap::default);
     let expanded: &'c Option<Vec<ExpandedDecl>> = cache
         .entry((sh_name, value))
         .or_insert_with(|| expand_pending(value, sh_name, custom_id, limits, pool));
@@ -409,7 +411,7 @@ fn resolve_winner_value<'a>(
     state: &ApplyState,
     limits: &StyleLimits,
     pool: &StylePool,
-    cache: &mut ShorthandCache<'a>,
+    cache: &mut Option<ShorthandCache<'a>>,
 ) -> Option<Cow<'a, str>> {
     let custom_id = state.box_style.custom_props;
     if decl.pending_shorthand.is_some() {
@@ -435,21 +437,20 @@ fn rollback_ceiling(key: CascadeKey, wide: CssWideKeyword) -> (u8, u16) {
 
 fn apply_winner<'a>(
     state: &mut ApplyState,
-    winners: &[WinnerDecl<'a>],
-    idx: usize,
+    decl: &WinnerDecl<'a>,
+    earlier: &[WinnerDecl<'a>],
     env: ResolveEnv,
     limits: &StyleLimits,
     pool: &mut StylePool,
-    cache: &mut ShorthandCache<'a>,
+    cache: &mut Option<ShorthandCache<'a>>,
 ) {
-    let decl = &winners[idx];
     let compiled = decl.compiled;
     if decl.pending_shorthand.is_none() && compiled != CompiledValue::Raw {
         if let CompiledValue::Wide(wide) = compiled {
-            if let Some(target) =
-                apply_wide_or_rollback(state, winners, idx, wide, limits, pool, cache)
+            if let Some((target, prefix)) =
+                apply_wide_or_rollback(state, decl, earlier, wide, limits, pool, cache)
             {
-                apply_winner(state, winners, target, env, limits, pool, cache);
+                apply_winner(state, target, prefix, env, limits, pool, cache);
             }
             return;
         }
@@ -468,21 +469,20 @@ fn apply_winner<'a>(
             return;
         }
     }
-    apply_winner_slow(state, winners, idx, env, limits, pool, cache);
+    apply_winner_slow(state, decl, earlier, env, limits, pool, cache);
 }
 
 #[cold]
 #[inline(never)]
 fn apply_winner_slow<'a>(
     state: &mut ApplyState,
-    winners: &[WinnerDecl<'a>],
-    idx: usize,
+    decl: &WinnerDecl<'a>,
+    earlier: &[WinnerDecl<'a>],
     env: ResolveEnv,
     limits: &StyleLimits,
     pool: &mut StylePool,
-    cache: &mut ShorthandCache<'a>,
+    cache: &mut Option<ShorthandCache<'a>>,
 ) {
-    let decl = &winners[idx];
     let physical = resolve_logical_property(
         decl.property,
         state.box_style.writing_mode,
@@ -493,9 +493,10 @@ fn apply_winner_slow<'a>(
         return;
     };
     if let Some(wide) = parse_css_wide(&resolved) {
-        if let Some(target) = apply_wide_or_rollback(state, winners, idx, wide, limits, pool, cache)
+        if let Some((target, prefix)) =
+            apply_wide_or_rollback(state, decl, earlier, wide, limits, pool, cache)
         {
-            apply_winner(state, winners, target, env, limits, pool, cache);
+            apply_winner(state, target, prefix, env, limits, pool, cache);
         }
         return;
     }
@@ -510,16 +511,15 @@ fn apply_winner_slow<'a>(
 
 #[cold]
 #[inline(never)]
-fn apply_wide_or_rollback<'a>(
+fn apply_wide_or_rollback<'a, 's>(
     state: &mut ApplyState,
-    winners: &[WinnerDecl<'a>],
-    idx: usize,
+    decl: &WinnerDecl<'a>,
+    earlier: &'s [WinnerDecl<'a>],
     wide: CssWideKeyword,
     limits: &StyleLimits,
     pool: &mut StylePool,
-    cache: &mut ShorthandCache<'a>,
-) -> Option<usize> {
-    let decl = &winners[idx];
+    cache: &mut Option<ShorthandCache<'a>>,
+) -> Option<(&'s WinnerDecl<'a>, &'s [WinnerDecl<'a>])> {
     let physical = resolve_logical_property(
         decl.property,
         state.box_style.writing_mode,
@@ -527,8 +527,12 @@ fn apply_wide_or_rollback<'a>(
     );
     match wide {
         CssWideKeyword::Revert | CssWideKeyword::RevertLayer => {
-            match state.rollback_target(winners, idx, wide, limits, pool, cache) {
-                Some(target) => Some(target),
+            match state.rollback_target(decl, earlier, wide, limits, pool, cache) {
+                Some(target) => {
+                    let target_decl = earlier.get(target)?;
+                    let prefix = earlier.get(..target)?;
+                    Some((target_decl, prefix))
+                }
                 None => {
                     apply_wide(state, physical, CssWideKeyword::Unset, pool);
                     None
@@ -598,6 +602,8 @@ fn blockify_display(display: DisplayMode) -> DisplayMode {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn apply_custom_pass(
     state: &mut ApplyState,
     winners: &[WinnerDecl<'_>],
@@ -677,13 +683,17 @@ fn apply_early_pass<'a>(
     env: ResolveEnv,
     limits: &StyleLimits,
     pool: &mut StylePool,
-    cache: &mut ShorthandCache<'a>,
+    cache: &mut Option<ShorthandCache<'a>>,
 ) {
-    for idx in 0..winners.len() {
-        if !is_early_prop(winners[idx].property) {
+    for (idx, decl) in winners.iter().enumerate() {
+        if !is_early_prop(decl.property) {
             continue;
         }
-        apply_winner(state, winners, idx, env, limits, pool, cache);
+        if apply_early_compiled(state, decl, env, pool) {
+            continue;
+        }
+        let earlier = winners.get(..idx).unwrap_or_default();
+        apply_winner(state, decl, earlier, env, limits, pool, cache);
     }
     if state.box_style.flags & FLAG_FONT_SIZE_DEFAULT != 0 {
         let pure_monospace = state.box_style.generic_family == GenericFamily::Monospace
@@ -694,6 +704,55 @@ fn apply_early_pass<'a>(
             state.box_style.font_size = 16.0;
         }
     }
+}
+
+fn apply_early_compiled(
+    state: &mut ApplyState,
+    decl: &WinnerDecl<'_>,
+    env: ResolveEnv,
+    pool: &StylePool,
+) -> bool {
+    if decl.pending_shorthand.is_some() {
+        return false;
+    }
+    match (decl.property, decl.compiled) {
+        (PropertyId::WritingMode, CompiledValue::WritingMode(wm)) => {
+            state.box_style.writing_mode = wm;
+            true
+        }
+        (PropertyId::Direction, CompiledValue::Direction(dir)) => {
+            state.box_style.direction = dir;
+            true
+        }
+        (PropertyId::FontSize, compiled) => apply_early_font_size(state, compiled, env, pool),
+        _ => false,
+    }
+}
+
+fn apply_early_font_size(
+    state: &mut ApplyState,
+    compiled: CompiledValue,
+    env: ResolveEnv,
+    pool: &StylePool,
+) -> bool {
+    let parent_px = state.parent_font_size(pool);
+    let px = match compiled {
+        CompiledValue::Px(v) if v >= 0.0 && v.is_finite() => v.max(0.0),
+        CompiledValue::Pct(v) if v >= 0.0 && v.is_finite() => parent_px * (v / 100.0),
+        CompiledValue::Em(v) if v >= 0.0 && v.is_finite() => {
+            ((f64::from(v) * f64::from(parent_px)) as f32).max(0.0)
+        }
+        CompiledValue::Rem(v) if v >= 0.0 && v.is_finite() => {
+            ((f64::from(v) * f64::from(env.root_font_size)) as f32).max(0.0)
+        }
+        _ => return false,
+    };
+    if !px.is_finite() {
+        return false;
+    }
+    state.box_style.font_size = px;
+    state.box_style.flags &= !FLAG_FONT_SIZE_DEFAULT;
+    true
 }
 
 fn apply_early_resolved(

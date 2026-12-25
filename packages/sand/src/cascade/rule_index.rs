@@ -4,6 +4,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
+
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::atom::{AtomId, AtomTable};
@@ -196,6 +198,7 @@ pub struct RuleIndex {
     pub referenced_ids: FxHashSet<AtomId>,
     pub structural_tags: FxHashSet<AtomId>,
     pub structural_classes: FxHashSet<AtomId>,
+    pub structural_ancestor_masks: Vec<[u64; 2]>,
     pub has_unscoped_structural: bool,
     pub has_unscoped_nth_or_sib: bool,
     pub has_universal_pos_pseudo: bool,
@@ -228,6 +231,11 @@ impl RuleIndex {
     /// Whether any indexed selector references the attribute `name`.
     pub fn is_referenced_attr(&self, name: &str) -> bool {
         with_ascii_lower(name, |lower| self.referenced_attrs.contains(lower))
+    }
+
+    /// Whether `name` blocks structural sharing; class and style stay shareable.
+    pub fn is_referenced_attr_for_sharing(&self, name: &str) -> bool {
+        !is_class_or_style_attr(name) && self.is_referenced_attr(name)
     }
 
     /// Whether any indexed selector references the id `id`.
@@ -286,13 +294,58 @@ impl RuleIndex {
         let Some(slice) = source.get(start as usize..end as usize) else {
             return;
         };
-        let parsed = crate::syntax::parse_declaration_list(slice, limits);
+        parse_declarations_fast(slice, limits, scratch, out);
+    }
+}
+
+const IMPORTANT: &str = "important";
+const DECL_FALLBACK_BYTES: [u8; 9] = *b"\"'{}\\/([]";
+
+fn parse_declarations_fast(
+    decl_text: &str,
+    limits: &StyleLimits,
+    scratch: &mut Vec<ExpandedDecl>,
+    out: &mut Vec<IndexedDecl>,
+) {
+    let needs_parser = limits.max_tokens < decl_text.len()
+        || decl_text.bytes().any(|b| DECL_FALLBACK_BYTES.contains(&b));
+    if needs_parser {
+        let parsed = crate::syntax::parse_declaration_list(decl_text, limits);
         for decl in &parsed {
-            let name = decl.name_span.slice(slice);
-            let value = decl.value_span.slice(slice);
+            let name = decl.name_span.slice(decl_text);
+            let value = decl.value_span.slice(decl_text);
             expand_raw_decl_into(name, value, decl.important, limits, scratch, out);
         }
+        return;
     }
+    for segment in decl_text.split(';') {
+        let Some((name, raw_value)) = segment.split_once(':') else {
+            continue;
+        };
+        let (value, important) = strip_trailing_important(raw_value);
+        expand_raw_decl_into(name.trim(), value, important, limits, scratch, out);
+    }
+}
+
+fn trim_css_ws(text: &str) -> &str {
+    text.trim_matches(|ch: char| matches!(ch, ' ' | '\t' | '\n' | '\r' | '\u{0c}'))
+}
+
+fn strip_trailing_important(raw: &str) -> (&str, bool) {
+    let trimmed = trim_css_ws(raw);
+    if trimmed.len() <= IMPORTANT.len() {
+        return (trimmed, false);
+    }
+    let tail_start = trimmed.len() - IMPORTANT.len();
+    let tail = trimmed.as_bytes().get(tail_start..).unwrap_or(&[]);
+    if !tail.eq_ignore_ascii_case(IMPORTANT.as_bytes()) {
+        return (trimmed, false);
+    }
+    let head = trimmed.get(..tail_start).unwrap_or("");
+    let Some(value) = trim_css_ws(head).strip_suffix('!') else {
+        return (trimmed, false);
+    };
+    (trim_css_ws(value), true)
 }
 
 pub fn build_rule_index<M: MediaEnv>(
@@ -390,8 +443,8 @@ fn expand_raw_decl_into(
     if name.is_empty() || value.is_empty() {
         return;
     }
-    if let Some((canonical, longhands)) = shorthand_longhands(name) {
-        if contains_substitution(value) {
+    if contains_substitution(value) {
+        if let Some((canonical, longhands)) = shorthand_longhands(name) {
             for &property in longhands {
                 push_decl(
                     out,
@@ -550,6 +603,7 @@ impl<M: MediaEnv> Builder<'_, M> {
             true
         };
         let fast_rules = scan_stylesheet_fast(src, limits, &mut keep_at);
+        self.index.rules.reserve(fast_rules.len());
         self.sheet_idx = u16::try_from(self.index.sheet_sources.len()).unwrap_or(u16::MAX);
         self.index.sheet_sources.push(src.to_owned());
         let ctx = RuleCtx::new(origin, u16::MAX, None, None, None);
@@ -631,21 +685,22 @@ impl<M: MediaEnv> Builder<'_, M> {
 
     fn add_leaf_style(&mut self, selector: Span, decls: Span, src: &str, ctx: &RuleCtx<'_>) {
         let raw_sel = selector.slice(src).trim();
-        let selector_text = if let Some(parent) = ctx.parent {
-            flatten_nested_selector(parent, raw_sel)
+        let selector_text: Cow<'_, str> = if let Some(parent) = ctx.parent {
+            Cow::Owned(flatten_nested_selector(parent, raw_sel))
         } else if let Some(presence) = self.presence {
             self.sel_scratch.clear();
             match filter_selector_list_text(raw_sel, presence, &mut self.sel_scratch) {
                 FilteredSelector::Dead => return,
-                FilteredSelector::AllAlive => raw_sel.to_owned(),
-                FilteredSelector::Filtered => self.sel_scratch.clone(),
+                FilteredSelector::AllAlive => Cow::Borrowed(raw_sel),
+                FilteredSelector::Filtered => Cow::Borrowed(self.sel_scratch.as_str()),
             }
         } else {
-            raw_sel.to_owned()
+            Cow::Borrowed(raw_sel)
         };
         let Ok(list) = parse_selector_list(&selector_text, self.limits) else {
             return;
         };
+        drop(selector_text);
         let mut selectors = list.selectors;
         selectors.retain(keep_supported_pseudo);
         let decl_text = decls.slice(src);
@@ -973,7 +1028,8 @@ impl<M: MediaEnv> Builder<'_, M> {
                     Combinator::NextSibling | Combinator::SubsequentSibling
                 ))
             );
-            self.classify_compound(&ops[start..index], prev_sib || next_sib);
+            let mask = sel.ancestor_hash_mask;
+            self.classify_compound(&ops[start..index], prev_sib || next_sib, mask);
             prev_sib = next_sib;
             if index < ops.len() {
                 index += 1;
@@ -981,7 +1037,12 @@ impl<M: MediaEnv> Builder<'_, M> {
         }
     }
 
-    fn classify_compound(&mut self, compound: &[SelectorOp], touches_sib: bool) {
+    fn classify_compound(
+        &mut self,
+        compound: &[SelectorOp],
+        touches_sib: bool,
+        ancestor_hash_mask: [u64; 2],
+    ) {
         let mut pos_only = false;
         let mut hard = touches_sib;
         let mut scoped = false;
@@ -1007,27 +1068,69 @@ impl<M: MediaEnv> Builder<'_, M> {
             self.record_compound_scope(compound);
             return;
         }
-        if hard {
-            self.index.has_unscoped_nth_or_sib = true;
-        } else {
-            self.index.has_universal_pos_pseudo = true;
+        if self.record_is_scope(compound) {
+            return;
         }
+        if !hard {
+            self.index.has_universal_pos_pseudo = true;
+            return;
+        }
+        if ancestor_hash_mask == [0, 0] {
+            self.index.has_unscoped_nth_or_sib = true;
+            return;
+        }
+        self.record_ancestor_mask(ancestor_hash_mask);
     }
 
     fn record_compound_scope(&mut self, compound: &[SelectorOp]) {
+        let mut class = None;
+        let mut tag = None;
         for op in compound {
             match op {
-                SelectorOp::Class(class) => {
-                    let atom = self.atoms.intern(class);
-                    self.index.structural_classes.insert(atom);
-                }
-                SelectorOp::Tag { name, .. } if !name.is_empty() => {
-                    let atom = self.atoms.intern_ascii_lowercase(name);
-                    self.index.structural_tags.insert(atom);
+                SelectorOp::Id(_) => return,
+                SelectorOp::Attr(attr) if !is_class_or_style_attr(attr.name.as_str()) => return,
+                SelectorOp::Class(name) if class.is_none() => class = Some(name),
+                SelectorOp::Tag { name, .. } if !name.is_empty() && tag.is_none() => {
+                    tag = Some(name)
                 }
                 _ => {}
             }
         }
+        if let Some(name) = class {
+            let atom = self.atoms.intern(name);
+            self.index.structural_classes.insert(atom);
+        } else if let Some(name) = tag {
+            let atom = self.atoms.intern_ascii_lowercase(name);
+            self.index.structural_tags.insert(atom);
+        }
+    }
+
+    fn record_is_scope(&mut self, compound: &[SelectorOp]) -> bool {
+        let mut recorded = false;
+        for op in compound {
+            let SelectorOp::Is(list) = op else {
+                continue;
+            };
+            if list.is_empty() || !list.iter().all(is_branch_scoped) {
+                continue;
+            }
+            for branch in list {
+                self.record_compound_scope(rightmost_compound(&branch.ops));
+            }
+            recorded = true;
+        }
+        recorded
+    }
+
+    fn record_ancestor_mask(&mut self, mask: [u64; 2]) {
+        if self.index.structural_ancestor_masks.contains(&mask) {
+            return;
+        }
+        if self.index.structural_ancestor_masks.len() < MAX_STRUCTURAL_ANCESTOR_MASKS {
+            self.index.structural_ancestor_masks.push(mask);
+            return;
+        }
+        self.index.has_unscoped_nth_or_sib = true;
     }
 
     fn finish(self) -> RuleIndex {
@@ -1040,6 +1143,30 @@ impl<M: MediaEnv> Builder<'_, M> {
         index.has_unscoped_structural = index.has_unscoped_nth_or_sib;
         index
     }
+}
+
+fn is_class_or_style_attr(name: &str) -> bool {
+    name.eq_ignore_ascii_case("class") || name.eq_ignore_ascii_case("style")
+}
+
+fn is_branch_scoped(branch: &CompiledSelector) -> bool {
+    has_scope_key(rightmost_compound(&branch.ops))
+}
+
+fn rightmost_compound(ops: &[SelectorOp]) -> &[SelectorOp] {
+    let end = ops
+        .iter()
+        .position(|op| matches!(op, SelectorOp::Combinator(_)))
+        .unwrap_or(ops.len());
+    ops.get(..end).unwrap_or(&[])
+}
+
+fn has_scope_key(compound: &[SelectorOp]) -> bool {
+    compound.iter().any(|op| match op {
+        SelectorOp::Class(_) | SelectorOp::Id(_) | SelectorOp::Attr(_) => true,
+        SelectorOp::Tag { name, .. } => !name.is_empty(),
+        _ => false,
+    })
 }
 
 fn is_pos_only_pseudo(pseudo: &PseudoClass) -> bool {
@@ -1243,6 +1370,7 @@ pub(crate) fn take_paren_group(s: &str) -> Option<(&str, &str)> {
 }
 
 const MAX_FLATTENED_PARTS: usize = 1024;
+const MAX_STRUCTURAL_ANCESTOR_MASKS: usize = 32;
 
 fn flatten_nested_selector(parent: &str, child: &str) -> String {
     let (parents, children) = (split_commas(parent), split_commas(child));
@@ -1293,6 +1421,20 @@ mod tests {
         let mut out = Vec::new();
         expand_raw_decl(name, value, false, &StyleLimits::default(), &mut out);
         out
+    }
+
+    #[test]
+    fn fast_declarations_match_parser() {
+        let src = "color: red !important; margin: 10px 20px; --x: 1; display: flex ! IMPORTANT ;";
+        let limits = StyleLimits::default();
+        let (mut fast, mut tmp, mut slow) = (Vec::new(), Vec::new(), Vec::new());
+        parse_declarations_fast(src, &limits, &mut tmp, &mut fast);
+        for decl in crate::syntax::parse_declaration_list(src, &limits) {
+            let name = decl.name_span.slice(src);
+            let value = decl.value_span.slice(src);
+            expand_raw_decl_into(name, value, decl.important, &limits, &mut tmp, &mut slow);
+        }
+        assert_eq!(format!("{fast:?}"), format!("{slow:?}"));
     }
 
     #[test]

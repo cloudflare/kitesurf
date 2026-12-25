@@ -57,6 +57,13 @@ pub fn expand_shorthand_into(
         css_wide_decls(shorthand, keyword, out);
         return;
     }
+    let mut simple = [""; 8];
+    if let Some(count) = try_split_simple_ws(raw, &mut simple) {
+        if count <= limits.max_tokens {
+            let _ = expand_tokens(shorthand, &simple[..count], out);
+            return;
+        }
+    }
     let Some(tokens) = split_components(raw, limits) else {
         return;
     };
@@ -330,6 +337,22 @@ const INLINE_BORDER_SIDES: [PropertyId; 6] = [
     BorderInlineEndColor,
 ];
 
+const SIMPLE_WS_EXCLUDED: [u8; 9] = *b"()\"'/\\,[]";
+
+fn try_split_simple_ws<'a>(raw: &'a str, buf: &mut [&'a str; 8]) -> Option<usize> {
+    if raw.bytes().any(|b| SIMPLE_WS_EXCLUDED.contains(&b)) {
+        return None;
+    }
+    let mut count = 0;
+    for part in raw.split_ascii_whitespace() {
+        let slot = buf.get_mut(count)?;
+        *slot = part;
+        count += 1;
+    }
+    (count > 0).then_some(count)
+}
+
+#[cold]
 fn split_components<'a>(input: &'a str, limits: &StyleLimits) -> Option<Vec<&'a str>> {
     let bytes = input.as_bytes();
     let mut out = Vec::new();
@@ -1298,6 +1321,39 @@ mod tests {
         assert!(shorthand_longhands("bogus").is_none());
         let grid_gap = shorthand_longhands("grid-gap");
         assert_eq!(grid_gap, Some(("grid-gap", &[RowGap, ColumnGap][..])));
+    }
+
+    #[test]
+    fn simple_ws_fast_path_matches_split_components() {
+        let limits = StyleLimits::default();
+        let cases = [
+            (Margin, "1px 2px"),
+            (Border, "1px solid #ccc"),
+            (Flex, "1 0 auto"),
+            (Background, "#fff"),
+            (Padding, "0"),
+            (Overflow, "hidden auto"),
+            (Gap, "8px"),
+        ];
+        for (shorthand, raw) in cases {
+            let mut buf = [""; 8];
+            let count = try_split_simple_ws(raw, &mut buf).expect("simple value");
+            let tokens = split_components(raw, &limits).expect("tokens");
+            assert_eq!(&buf[..count], tokens.as_slice(), "{raw}");
+            let mut fast = Vec::new();
+            expand_shorthand_into(shorthand, raw, &limits, &mut fast);
+            let mut slow = Vec::new();
+            expand_tokens(shorthand, &tokens, &mut slow).expect("slow expand");
+            let fast_pairs: Vec<_> = fast
+                .iter()
+                .map(|d| (d.property, d.value.as_str()))
+                .collect();
+            let slow_pairs: Vec<_> = slow
+                .iter()
+                .map(|d| (d.property, d.value.as_str()))
+                .collect();
+            assert_eq!(fast_pairs, slow_pairs, "{raw}");
+        }
     }
 
     #[test]

@@ -65,6 +65,20 @@ fn tree_parent<D: DomView>(dom: &D, node: NodeId) -> Option<NodeId> {
 }
 
 fn match_ops<D: DomView>(dom: &D, node: NodeId, ops: &[SelectorOp], ctx: &Ctx) -> bool {
+    match ops {
+        [op] if !matches!(op, SelectorOp::Combinator(_)) => {
+            return dom.is_element(node) && match_op(dom, node, op, ctx);
+        }
+        [first, second]
+            if !matches!(first, SelectorOp::Combinator(_))
+                && !matches!(second, SelectorOp::Combinator(_)) =>
+        {
+            return dom.is_element(node)
+                && match_op(dom, node, first, ctx)
+                && match_op(dom, node, second, ctx);
+        }
+        _ => {}
+    }
     let Some(split) = ops
         .iter()
         .position(|op| matches!(op, SelectorOp::Combinator(_)))
@@ -401,11 +415,17 @@ fn match_attr<D: DomView>(dom: &D, node: NodeId, attr: &AttrSelector) -> bool {
 #[cold]
 fn match_attr_slow(actual: &str, attr: &AttrSelector) -> bool {
     let ci = attr.case_insensitive;
+    if !ci {
+        return match_attr_value(actual, attr.value.as_str(), attr.op);
+    }
     let actual = fold(actual, ci);
     let expected = fold(attr.value.as_str(), ci);
-    let expected = expected.as_str();
+    match_attr_value(&actual, &expected, attr.op)
+}
+
+fn match_attr_value(actual: &str, expected: &str, op: AttrOp) -> bool {
     let nonempty = !expected.is_empty();
-    match attr.op {
+    match op {
         AttrOp::Exists => true,
         AttrOp::Exact => actual == expected,
         AttrOp::Includes => actual.split_ascii_whitespace().any(|part| part == expected),

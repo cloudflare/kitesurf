@@ -76,20 +76,19 @@ enum KeyKind {
     Attr,
 }
 
-#[derive(Default)]
-struct FeatureNames {
-    classes: Vec<String>,
-    ids: Vec<String>,
+struct FeatureNames<'a> {
+    classes: &'a [String],
+    ids: &'a [String],
     tags: Vec<String>,
-    attrs: Vec<String>,
+    attrs: &'a [String],
 }
 
 impl RuleFeatureSet {
     pub fn collect_selector(&mut self, sel: &CompiledSelector) {
         let mut names = FeatureNames {
-            classes: sel.features.classes.clone(),
-            ids: sel.features.ids.clone(),
-            attrs: sel.features.attrs.clone(),
+            classes: &sel.features.classes,
+            ids: &sel.features.ids,
+            attrs: &sel.features.attrs,
             tags: Vec::new(),
         };
         collect_tag_names(&sel.ops, &mut names.tags);
@@ -131,7 +130,7 @@ impl RuleFeatureSet {
             .map_or_else(InvalidationScope::default, |set| set.scope)
     }
 
-    fn collect_ops(&mut self, ops: &[SelectorOp], outer: Relation, names: &FeatureNames) {
+    fn collect_ops(&mut self, ops: &[SelectorOp], outer: Relation, names: &FeatureNames<'_>) {
         let mut relation = outer;
         for op in ops {
             match op {
@@ -154,23 +153,28 @@ impl RuleFeatureSet {
         }
     }
 
-    fn collect_list(&mut self, list: &[CompiledSelector], outer: Relation, names: &FeatureNames) {
+    fn collect_list(
+        &mut self,
+        list: &[CompiledSelector],
+        outer: Relation,
+        names: &FeatureNames<'_>,
+    ) {
         for selector in list {
             self.collect_ops(&selector.ops, outer, names);
         }
     }
 
-    fn record_class(&mut self, name: &str, relation: Relation, names: &FeatureNames) {
+    fn record_class(&mut self, name: &str, relation: Relation, names: &FeatureNames<'_>) {
         let map = &mut self.classes;
         record_key(map, name, KeyKind::Class, relation.scope(), names);
     }
 
-    fn record_id(&mut self, name: &str, relation: Relation, names: &FeatureNames) {
+    fn record_id(&mut self, name: &str, relation: Relation, names: &FeatureNames<'_>) {
         let map = &mut self.ids;
         record_key(map, name, KeyKind::Id, relation.scope(), names);
     }
 
-    fn record_attr(&mut self, name: &str, relation: Relation, names: &FeatureNames) {
+    fn record_attr(&mut self, name: &str, relation: Relation, names: &FeatureNames<'_>) {
         let map = &mut self.attrs;
         record_key(map, name, KeyKind::Attr, relation.scope(), names);
     }
@@ -189,16 +193,19 @@ fn record_key(
     key: &str,
     kind: KeyKind,
     scope: InvalidationScope,
-    names: &FeatureNames,
+    names: &FeatureNames<'_>,
 ) {
-    let set = map.entry(key.to_owned()).or_default();
+    let set = match map.get_mut(key) {
+        Some(set) => set,
+        None => map.entry(key.to_owned()).or_default(),
+    };
     set.scope = merge_scope(set.scope, scope);
     let skip_class = (kind == KeyKind::Class).then_some(key);
-    extend_unique(&mut set.classes, &names.classes, skip_class);
+    extend_unique(&mut set.classes, names.classes, skip_class);
     let skip_id = (kind == KeyKind::Id).then_some(key);
-    extend_unique(&mut set.ids, &names.ids, skip_id);
+    extend_unique(&mut set.ids, names.ids, skip_id);
     let skip_attr = (kind == KeyKind::Attr).then_some(key);
-    extend_unique(&mut set.attrs, &names.attrs, skip_attr);
+    extend_unique(&mut set.attrs, names.attrs, skip_attr);
     extend_unique(&mut set.tags, &names.tags, None);
 }
 
@@ -211,10 +218,16 @@ fn extend_unique(target: &mut Vec<String>, source: &[String], skip: Option<&str>
     }
 }
 
+fn push_unique(out: &mut Vec<String>, name: &str) {
+    if !out.iter().any(|existing| existing.as_str() == name) {
+        out.push(name.to_owned());
+    }
+}
+
 fn collect_tag_names(ops: &[SelectorOp], out: &mut Vec<String>) {
     for op in ops {
         match op {
-            SelectorOp::Tag { name, .. } if !name.is_empty() => out.push(name.clone()),
+            SelectorOp::Tag { name, .. } if !name.is_empty() => push_unique(out, name),
             SelectorOp::Is(list) | SelectorOp::Not(list) | SelectorOp::Has(list) => {
                 collect_list_tags(list, out);
             }

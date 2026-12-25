@@ -143,6 +143,28 @@ const LENGTH_UNITS: [(&str, LengthCtor); 6] = [
     ("vh", CompiledValue::Vh),
 ];
 
+/// Run `f` with an ASCII-lowercased view, avoiding allocation for common
+/// values: pass `trimmed` directly when already lowercase, otherwise use a
+/// stack buffer up to 64 bytes and only heap-allocate for longer inputs.
+fn with_lower_val<R>(trimmed: &str, f: impl FnOnce(&str) -> R) -> R {
+    if !trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        return f(trimmed);
+    }
+    if trimmed.len() <= 64 {
+        let mut buf = [0u8; 64];
+        let bytes = trimmed.as_bytes();
+        let len = bytes.len();
+        buf[..len].copy_from_slice(bytes);
+        for byte in &mut buf[..len] {
+            *byte = byte.to_ascii_lowercase();
+        }
+        if let Ok(lower) = std::str::from_utf8(&buf[..len]) {
+            return f(lower);
+        }
+    }
+    f(&trimmed.to_ascii_lowercase())
+}
+
 /// Compile one longhand declaration value into a compact pre-parsed form.
 pub fn compile_value(prop: PropertyId, raw: &str) -> CompiledValue {
     let trimmed = raw.trim_matches(|c: char| c.is_ascii_whitespace());
@@ -152,23 +174,22 @@ pub fn compile_value(prop: PropertyId, raw: &str) -> CompiledValue {
     if let Some(wide) = parse_css_wide(trimmed) {
         return CompiledValue::Wide(wide);
     }
-    let lower = trimmed.to_ascii_lowercase();
-    match property_meta(prop).grammar {
-        ValueGrammar::Color => compile_color(&lower),
+    with_lower_val(trimmed, |lower| match property_meta(prop).grammar {
+        ValueGrammar::Color => compile_color(lower),
         ValueGrammar::LengthPct
         | ValueGrammar::LengthPctAuto
         | ValueGrammar::BorderWidth
         | ValueGrammar::FontSize
-        | ValueGrammar::LineHeight => compile_length(prop, &lower),
+        | ValueGrammar::LineHeight => compile_length(prop, lower),
         ValueGrammar::Number
         | ValueGrammar::Integer
         | ValueGrammar::FontWeight
-        | ValueGrammar::ZIndex => compile_number(prop, &lower),
-        ValueGrammar::Keyword => compile_keyword(prop, &lower),
-        ValueGrammar::Shadow => compile_none(&lower),
-        ValueGrammar::Raw => compile_raw(prop, trimmed, &lower),
+        | ValueGrammar::ZIndex => compile_number(prop, lower),
+        ValueGrammar::Keyword => compile_keyword(prop, lower),
+        ValueGrammar::Shadow => compile_none(lower),
+        ValueGrammar::Raw => compile_raw(prop, trimmed, lower),
         _ => CompiledValue::Raw,
-    }
+    })
 }
 
 fn compile_none(lower: &str) -> CompiledValue {
