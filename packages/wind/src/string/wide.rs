@@ -154,6 +154,126 @@ fn from_str_stream(text: &str) -> UnitsBuild {
     }
     finish_stream(state)
 }
+fn decode_utf8_at(bytes: &[u8], pos: usize) -> Option<(char, usize)> {
+    let first = *bytes.get(pos)?;
+    let width = match first {
+        0x00..=0x7F => 1,
+        0xC0..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        _ => 4,
+    };
+    let slice = bytes.get(pos..pos + width)?;
+    let ch = core::str::from_utf8(slice).ok()?.chars().next()?;
+    Some((ch, width))
+}
+struct InPlaceState {
+    blocks: Vec<u32>,
+    buf: Vec<u8>,
+    wide: Vec<u16>,
+    write: usize,
+    start: usize,
+    units: usize,
+    wide_block: bool,
+}
+impl InPlaceState {
+    fn close(&mut self) {
+        let entry = if self.wide_block {
+            WIDE_BIT | self.start as u32
+        } else {
+            self.start as u32
+        };
+        self.blocks.push(entry);
+        self.units = 0;
+        self.wide_block = false;
+        self.start = self.write;
+    }
+    fn advance(&mut self, units: usize) {
+        self.units += units;
+        if self.units == BLOCK_SIZE {
+            self.close();
+        }
+    }
+    fn push_ascii(&mut self, read_pos: usize, run: usize) {
+        if self.wide_block {
+            let src = &self.buf[read_pos..read_pos + run];
+            self.wide.extend(src.iter().map(|&byte| u16::from(byte)));
+        } else {
+            if self.write != read_pos {
+                self.buf.copy_within(read_pos..read_pos + run, self.write);
+            }
+            self.write += run;
+        }
+        self.advance(run);
+    }
+    fn push_unit(&mut self, unit: u16, promote: bool) {
+        if promote && !self.wide_block {
+            let wstart = self.wide.len();
+            let promoted = &self.buf[self.start..self.write];
+            self.wide
+                .extend(promoted.iter().map(|&byte| u16::from(byte)));
+            self.write = self.start;
+            self.start = wstart;
+            self.wide_block = true;
+        }
+        if self.wide_block {
+            self.wide.push(unit);
+        } else {
+            self.buf[self.write] = unit as u8;
+            self.write += 1;
+        }
+        self.advance(1);
+    }
+}
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn from_string_stream(mut text: String) -> UnitsBuild {
+    text.shrink_to_fit();
+    let len = text.len();
+    let mut state = InPlaceState {
+        blocks: Vec::with_capacity(len.div_ceil(BLOCK_SIZE)),
+        buf: text.into_bytes(),
+        wide: Vec::new(),
+        write: 0,
+        start: 0,
+        units: 0,
+        wide_block: false,
+    };
+    let mut read_pos = 0usize;
+    while read_pos < len {
+        let end = (read_pos + BLOCK_SIZE - state.units).min(len);
+        let run = ascii_prefix_len(&state.buf[read_pos..end]);
+        if run > 0 {
+            state.push_ascii(read_pos, run);
+            read_pos += run;
+            continue;
+        }
+        let Some((ch, width)) = decode_utf8_at(&state.buf, read_pos) else {
+            break;
+        };
+        read_pos += width;
+        if ch as u32 <= 0xFF {
+            state.push_unit(ch as u16, false);
+            continue;
+        }
+        let mut pair = [0u16; 2];
+        for unit in ch.encode_utf16(&mut pair).iter().copied() {
+            state.push_unit(unit, true);
+        }
+    }
+    if state.units > 0 {
+        state.close();
+    }
+    state.buf.truncate(state.write);
+    finish_stream(StreamState {
+        blocks: state.blocks,
+        narrow: state.buf,
+        wide: state.wide,
+        start: state.start,
+        units: state.units,
+        wide_block: state.wide_block,
+    })
+}
 #[cold]
 #[inline(never)]
 #[optimize(size)]
@@ -621,6 +741,14 @@ fn latin1_from_str(text: &str) -> Option<Vec<u8>> {
         .map(|ch| u8::try_from(ch as u32).ok())
         .collect()
 }
+// Dense non-Latin-1 text would make every block wide and fall back to UTF-16 anyway.
+// Counting bytes above 0xC3 in the first 4 KiB skips streaming it character by character.
+fn mostly_wide(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let head = &bytes[..bytes.len().min(4096)];
+    let high = head.iter().filter(|&&byte| byte > 0xC3).count();
+    high * 5 >= head.len()
+}
 impl StringArena {
     pub fn intern_utf16(&mut self, units: &[u16]) -> StringId {
         if units.is_empty() {
@@ -667,6 +795,23 @@ impl StringArena {
         }
         let units: Vec<u16> = text.encode_utf16().collect();
         self.alloc(StringKind::Utf16(units.into_boxed_slice()))
+    }
+    /// Takes ownership of `text` so buffers of 4 KiB or more stay in place instead of allocating
+    /// a second multi-MiB buffer that could pin the heap top; shorter inputs use `intern_str`.
+    pub fn intern_owned_string(&mut self, text: String) -> StringId {
+        if text.len() < WIDE_MIN_LEN {
+            return self.intern_str(&text);
+        }
+        if text.is_ascii() {
+            return self.alloc_with_ascii(StringKind::Ascii(AsciiText::from_long_str(text)), true);
+        }
+        if mostly_wide(&text) {
+            let units: Vec<u16> = text.encode_utf16().collect();
+            drop(text);
+            return self.intern_utf16(&units);
+        }
+        let build = from_string_stream(text);
+        self.finish_units(build)
     }
     fn alloc_wide_blocks(&mut self, wb: WideBlocks) -> StringId {
         let len = wb.len;
