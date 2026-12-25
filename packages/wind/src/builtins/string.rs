@@ -517,10 +517,13 @@ fn s_norm(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> 
 fn s_pad(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], at_start: bool) -> R<Value> {
     with_string(vm, host, this, true, |vm, host, id| {
         let target = to_length(vm, host, arg(args, 0))? as i64;
-        let fill = if arg(args, 1).is_undefined() {
+        let value = arg(args, 1);
+        let fill = if value.is_undefined() {
             vm.heap.strings.intern_latin1(b" ")
+        } else if let Some(id) = value.as_string() {
+            id
         } else {
-            to_str(vm, host, arg(args, 1))?
+            to_str(vm, host, value)?
         };
         if target > i64::from(vm.heap.strings.len(id))
             && target <= i64::from(u32::MAX)
@@ -586,6 +589,9 @@ fn string_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Va
         }
         if let Some(symbol) = args[0].as_symbol() {
             return super::symbol::descriptive_string(vm, symbol);
+        }
+        if let Some(id) = vm.heap.strings.primitive_text(args[0]) {
+            return Ok(Value::from_string(id));
         }
         return Ok(Value::from_string(to_str(vm, host, args[0])?));
     }
