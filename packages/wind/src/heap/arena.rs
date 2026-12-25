@@ -432,6 +432,23 @@ impl<T: BufferBytes> Arena<T> {
         Some(raw)
     }
 
+    /// Writes a zero-buffer value into a `None` free-list slot without `buffer_bytes` or `Drop`.
+    /// Returns `None` when the free list is empty so callers route growth to a cold helper.
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(always)]
+    pub(crate) fn alloc_free_zero_bytes(&mut self, build: impl FnOnce() -> T) -> Option<u32> {
+        let last = self.meta.unused.checked_sub(1)?;
+        let raw = *self.meta.free.get(last)?;
+        let slot = self.slots.get_mut(raw as usize)?;
+        if slot.is_some() {
+            return None;
+        }
+        self.meta.unused = last;
+        self.meta.bytes += Self::SLOT_BYTES;
+        *slot = Some(build());
+        Some(raw)
+    }
+
     #[inline(always)]
     pub(crate) fn alloc_with_fallback(
         &mut self,

@@ -196,11 +196,42 @@ impl super::Heap {
         elements: Option<ElementsId>,
         proto: Option<ObjectId>,
     ) -> Value {
-        let granule = self.take_granule(SlabClass::Class0);
+        self.alloc_dense_array_cell_raw(elements.map_or(0, ElementsId::raw), proto)
+    }
+
+    /// Allocates a plain dense `Class0` array cell directly from `free_heads[0]` when available.
+    /// Uses one 2-granule slice lookup for both free-list pop and header writes, avoiding panics.
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(always)]
+    pub(crate) fn alloc_dense_array_cell_raw(
+        &mut self,
+        elem_raw: u32,
+        proto: Option<ObjectId>,
+    ) -> Value {
         let proto_raw = proto.map_or(0, ObjectId::raw);
-        let elem_raw = elements.map_or(0, ElementsId::raw);
         let word0 = u64::from(ShapeId::DENSE_ARRAY.0) | (u64::from(proto_raw) << 32);
         let word3 = u64::from(FLAG_EXTENSIBLE) | (u64::from(ObjectKind::Array.as_u8()) << 16);
+        let head = self.free_heads[0];
+        if let Some(id) = ObjectId::from_raw(head) {
+            let start = head as usize;
+            if let Some([g0, g1]) = self.cells.get_mut(start..start + 2) {
+                self.free_heads[0] = g0[0] as u32;
+                *g0 = [word0, u64::from(elem_raw)];
+                *g1 = [0, word3];
+                self.live_bytes += SlabClass::Class0.cell_bytes() as usize;
+                self.alloc_count += 1;
+                self.allocs_since_gc[0] = self.allocs_since_gc[0].saturating_add(1);
+                return Value::from_object(id);
+            }
+        }
+        self.alloc_dense_array_cell_slow(elem_raw, word0, word3)
+    }
+
+    #[cfg(not(feature = "gc_zeal"))]
+    #[cold]
+    #[inline(never)]
+    fn alloc_dense_array_cell_slow(&mut self, elem_raw: u32, word0: u64, word3: u64) -> Value {
+        let granule = self.take_granule(SlabClass::Class0);
         let start = granule as usize;
         self.cells[start] = [word0, u64::from(elem_raw)];
         self.cells[start + 1] = [0, word3];
@@ -208,5 +239,89 @@ impl super::Heap {
         self.alloc_count += 1;
         self.allocs_since_gc[0] = self.allocs_since_gc[0].saturating_add(1);
         Value::from_object(ObjectId::from_raw(granule).expect("granted slab granule is nonzero"))
+    }
+
+    /// Allocates an `InlineI32` elements slot without `ElementsKind` shadow-stack copies or `Drop`.
+    /// Keeps `has_values` and `has_grown` accounting identical to `Heap::alloc_elements`.
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(always)]
+    pub(crate) fn alloc_inline_i32_slot(&mut self, len: u8, d0: i32, d1: i32, d2: i32) -> u32 {
+        let elem_raw = if let Some(raw) =
+            self.elements
+                .slots
+                .alloc_free_zero_bytes(|| ElementsKind::InlineI32 {
+                    len,
+                    data: [d0, d1, d2],
+                }) {
+            if self.elements.has_values.contains(raw) {
+                self.elements.note_has_values(raw, false);
+            }
+            raw
+        } else {
+            self.alloc_inline_i32_slot_slow(len, d0, d1, d2)
+        };
+        if self.elements.slots.has_grown() {
+            self.ask_for_look();
+        }
+        elem_raw
+    }
+
+    #[cfg(not(feature = "gc_zeal"))]
+    #[cold]
+    #[inline(never)]
+    fn alloc_inline_i32_slot_slow(&mut self, len: u8, d0: i32, d1: i32, d2: i32) -> u32 {
+        let raw = self.elements.slots.alloc_raw_with_bytes(
+            ElementsKind::InlineI32 {
+                len,
+                data: [d0, d1, d2],
+            },
+            0,
+        );
+        if self.elements.has_values.contains(raw) {
+            self.elements.note_has_values(raw, false);
+        }
+        raw
+    }
+
+    /// Allocates a single-value `InlineValue` array out of line to keep `loop_ops::run` small.
+    /// Caller must ensure `value` is not `Value::EMPTY` (not an array hole).
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(never)]
+    pub(crate) fn alloc_inline_value_array(
+        &mut self,
+        value: Value,
+        proto: Option<ObjectId>,
+    ) -> Value {
+        debug_assert!(!value.is_empty());
+        let elem_raw = if let Some(raw) = self
+            .elements
+            .slots
+            .alloc_free_zero_bytes(|| ElementsKind::InlineValue(value))
+        {
+            if !self.elements.has_values.contains(raw) {
+                self.elements.note_has_values(raw, true);
+            }
+            raw
+        } else {
+            self.alloc_inline_value_slot_slow(value)
+        };
+        if self.elements.slots.has_grown() {
+            self.ask_for_look();
+        }
+        self.alloc_dense_array_cell_raw(elem_raw, proto)
+    }
+
+    #[cfg(not(feature = "gc_zeal"))]
+    #[cold]
+    #[inline(never)]
+    fn alloc_inline_value_slot_slow(&mut self, value: Value) -> u32 {
+        let raw = self
+            .elements
+            .slots
+            .alloc_raw_with_bytes(ElementsKind::InlineValue(value), 0);
+        if !self.elements.has_values.contains(raw) {
+            self.elements.note_has_values(raw, true);
+        }
+        raw
     }
 }
