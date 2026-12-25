@@ -4,6 +4,7 @@
 
 //! Turns the DOM lists that a layout pass gets into dirty marks per block record.
 
+use wave_dom::child_changes::ChildPlace;
 use wave_dom::flat_tree::flat_parent;
 use wave_dom::{Damage, Document, NodeId};
 
@@ -180,6 +181,24 @@ fn mark_counters(
     }
 }
 
+/// Whether `node` is inside a subtree that a child edit added, so the edit builds it anew.
+fn under_added(doc: &Document, node: NodeId, added: &[NodeId]) -> bool {
+    if added.is_empty() {
+        return false;
+    }
+    let mut current = Some(node);
+    for _ in 0..4096 {
+        let Some(id) = current else {
+            return false;
+        };
+        if added.contains(&id) {
+            return true;
+        }
+        current = flat_parent(doc, id);
+    }
+    false
+}
+
 /// Build the marks for the changes in `doc`, using the old records through `index_of`.
 pub(super) fn build(
     doc: &Document,
@@ -218,9 +237,19 @@ pub(super) fn build(
     }
     out.bytes.resize(record_count as usize, 0);
     let is_child_edit = changes.is_some() || !emptied.is_empty();
+    let added: Vec<NodeId> = changes
+        .into_iter()
+        .flatten()
+        .filter_map(|change| match change.place {
+            ChildPlace::New(node) => Some(node),
+            _ => None,
+        })
+        .collect();
     for &node in dirty.nodes() {
         if dirty.is_text(node) {
-            out.mark_node(doc, node, TEXT, &index_of);
+            if !under_added(doc, node, &added) {
+                out.mark_node(doc, node, TEXT, &index_of);
+            }
         } else {
             let style = doc.element(node).and_then(|element| styles.of(element));
             let changed = match (index_of(node), style) {

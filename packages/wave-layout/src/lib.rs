@@ -895,10 +895,12 @@ impl LayoutEngine {
                 height: viewport.height,
             };
             let record_inputs = self.inputs(doc, text);
+            // The sweep never reads the old fragments or cache, so free them before the new tree.
+            prev_fragments.clear();
+            self.cache.clear();
+            reuse_allowed = false;
             match self.layout_with_records(doc, text, record_inputs, viewport_size) {
                 Ok(()) => {
-                    drop(prev_fragments);
-                    self.cache.clear();
                     self.fragments.drop_undo_log();
                     self.has_laid_out = true;
                     self.last_viewport = viewport_key;
