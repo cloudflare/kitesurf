@@ -76,6 +76,7 @@ impl super::ShapeTable {
             global_proto_epoch: 0,
             proto_write_epoch: 0,
             own_accessor_epoch: 0,
+            gc_object_epoch: 0,
             shapes_for_deletes: super::MAX_SHAPES_FOR_DELETES,
             extra_bytes: 0,
             plain_array_word0: super::INVALID_PLAIN_ARRAY_WORD0,
