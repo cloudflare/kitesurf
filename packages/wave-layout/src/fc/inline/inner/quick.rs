@@ -248,6 +248,35 @@ fn para_variant_id(
     Some(at as u16)
 }
 
+/// The shared variant of one item: baseline, extents and trailing space.
+#[inline]
+fn item_variant(item: &QItem) -> ParaVariant {
+    let (shift, group) = item.base.bits();
+    ParaVariant {
+        shift,
+        group,
+        over: item.over.to_bits(),
+        under: item.under.to_bits(),
+        line_height: item.line_height.to_bits(),
+        trail: item.trailing.to_bits(),
+    }
+}
+
+/// One packed paragraph item with its shared variant index.
+#[inline]
+fn packed_item(item: &QItem, variant: u16) -> ParaItem {
+    let meta = kind_code(item.kind)
+        | (u8::from(item.visible) << 3)
+        | (u8::from(item.break_after) << 4)
+        | ((item.flags & Q_OPAQUE) << 5)
+        | (u8::from(item.kept_space != 0.0) << 6);
+    ParaItem {
+        width: item.width,
+        variant,
+        meta,
+    }
+}
+
 impl WordWidths {
     #[inline]
     fn home(key: u64, mask: usize) -> usize {
@@ -469,29 +498,21 @@ impl WordWidths {
             let chunk = &mut self.para_items.chunks[index / PARA_CHUNK];
             let base = chunk.len();
             chunk.resize(base + take, EMPTY_ITEM);
-            for (slot, item) in chunk[base..]
-                .iter_mut()
-                .zip(&items[written..written + take])
-            {
-                let (shift, group) = item.base.bits();
-                let wanted = ParaVariant {
-                    shift,
-                    group,
-                    over: item.over.to_bits(),
-                    under: item.under.to_bits(),
-                    line_height: item.line_height.to_bits(),
-                    trail: item.trailing.to_bits(),
-                };
+            let slots = &mut chunk[base..];
+            let src = &items[written..written + take];
+            let mut pos = 0usize;
+            while pos < take {
+                let wanted = item_variant(&src[pos]);
                 let variant = match last {
-                    Some((prev, at)) if prev == wanted => at,
+                    Some((prev, id)) if prev == wanted => id,
                     _ => match para_variant_id(
                         &mut self.para_variants,
                         &mut self.para_variant_map,
                         wanted,
                     ) {
-                        Some(at) => {
-                            last = Some((wanted, at));
-                            at
+                        Some(id) => {
+                            last = Some((wanted, id));
+                            id
                         }
                         None => {
                             full = true;
@@ -499,16 +520,17 @@ impl WordWidths {
                         }
                     },
                 };
-                let meta = kind_code(item.kind)
-                    | (u8::from(item.visible) << 3)
-                    | (u8::from(item.break_after) << 4)
-                    | ((item.flags & Q_OPAQUE) << 5)
-                    | (u8::from(item.kept_space != 0.0) << 6);
-                *slot = ParaItem {
-                    width: item.width,
-                    variant,
-                    meta,
-                };
+                let start = pos;
+                pos += 1;
+                for item in &src[start + 1..] {
+                    if item_variant(item) != wanted {
+                        break;
+                    }
+                    pos += 1;
+                }
+                for (slot, item) in slots[start..pos].iter_mut().zip(&src[start..pos]) {
+                    *slot = packed_item(item, variant);
+                }
             }
             written += take;
         }
@@ -4129,8 +4151,9 @@ fn trim_ws_high(word: u64) -> u64 {
 }
 
 /// The byte length after stripping the trailing whitespace of `bytes[..end]`.
-#[inline]
-fn trim_run_end(bytes: &[u8], mut end: usize) -> usize {
+#[inline(never)]
+fn trim_run_end(bytes: &[u8], end: usize) -> usize {
+    let mut at = end;
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         use core::arch::wasm32::{u8x16_bitmask, u8x16_eq, u8x16_splat, v128_or};
@@ -4139,8 +4162,8 @@ fn trim_run_end(bytes: &[u8], mut end: usize) -> usize {
         let lf = u8x16_splat(b'\n');
         let cr = u8x16_splat(b'\r');
         let ff = u8x16_splat(0x0c);
-        while end >= 16 {
-            let Ok(chunk) = <&[u8; 16]>::try_from(&bytes[end - 16..end]) else {
+        for chunk in bytes[..at].rchunks_exact(16) {
+            let Ok(chunk) = <&[u8; 16]>::try_from(chunk) else {
                 break;
             };
             let value = load_v128(chunk);
@@ -4154,24 +4177,24 @@ fn trim_run_end(bytes: &[u8], mut end: usize) -> usize {
             let bits = u32::from(u8x16_bitmask(ws));
             if bits != 0xffff {
                 let nonws = !bits & 0xffff;
-                return end - 16 + (31 - nonws.leading_zeros()) as usize + 1;
+                return at - 16 + (31 - nonws.leading_zeros()) as usize + 1;
             }
-            end -= 16;
+            at -= 16;
         }
     }
-    while end >= 8 {
-        let Ok(chunk) = <&[u8; 8]>::try_from(&bytes[end - 8..end]) else {
+    for chunk in bytes[..at].rchunks_exact(8) {
+        let Ok(chunk) = <&[u8; 8]>::try_from(chunk) else {
             break;
         };
         let ws = trim_ws_high(u64::from_le_bytes(*chunk));
         if ws != TRIM_HI {
             let nonws = !ws & TRIM_HI;
-            return end - 8 + (63 - nonws.leading_zeros()) as usize / 8 + 1;
+            return at - 8 + (63 - nonws.leading_zeros()) as usize / 8 + 1;
         }
-        end -= 8;
+        at -= 8;
     }
-    let ws = trim_ws_high(tail_word(&bytes[..end]));
-    let nonws = !ws & TRIM_HI & ((1u64 << (end * 8)) - 1);
+    let ws = trim_ws_high(tail_word(&bytes[..at]));
+    let nonws = !ws & TRIM_HI & ((1u64 << (at * 8)) - 1);
     if nonws == 0 {
         return 0;
     }
@@ -5706,11 +5729,123 @@ fn break_line<I: QItemSource + ?Sized>(
     (index, flags & FLAG_SHOWN != 0)
 }
 
+/// Inline edge state of a plain line: only touched at edges and wraps.
+#[derive(Default)]
+struct PlainEdges {
+    gap: (usize, usize),
+    open_at: usize,
+    open_height: f32,
+}
+
+/// What an edge item changed in the plain line breaker.
+struct PlainEdgeUpdate {
+    flags: u32,
+    lo: f32,
+    wrapped: bool,
+}
+
+/// Handle one inline edge item of a plain line, out of the text loop.
+#[cold]
+#[inline(never)]
+fn plain_edge_item(
+    items: &ParaView,
+    index: usize,
+    start: usize,
+    len: usize,
+    band_width: f32,
+    first_indent: f32,
+    tail: f32,
+    width: f32,
+    item_trail: f32,
+    kept: f32,
+    meta: u8,
+    flags: u32,
+    used: f32,
+    plan_height: f32,
+    lo: f32,
+    last_break: BreakPos,
+    content_break: BreakPos,
+    edges: &mut PlainEdges,
+    state: &mut LineState,
+) -> PlainEdgeUpdate {
+    let kind = kind_from_code(meta & 7);
+    let (hangs, eligible) = edge_hangs(items, index, tail, len, true, &mut edges.gap);
+    let trail = item_trail
+        + if width > 0.0 && kept >= width {
+            tail
+        } else {
+            0.0
+        };
+    let threshold =
+        used + width - (if hangs { tail } else { trail }).max(kept) + first_indent - FIT_SLACK;
+    let over = eligible & (threshold > band_width);
+    let closes_content = (kind == Kind::EdgeEnd) & ((flags & FLAG_HAS_OPENED) == 0);
+    let breaks_at_prev = ((flags & FLAG_PREV_BREAK) != 0) & !closes_content;
+    let matters =
+        eligible & ((flags & FLAG_SHOWN) != 0) & (index > start) & (over | (threshold > lo));
+    let mut out_lo = lo;
+    if matters {
+        let previous = if closes_content {
+            content_break
+        } else {
+            last_break
+        };
+        if over {
+            if wrap_here(
+                items,
+                index,
+                start,
+                closes_content,
+                breaks_at_prev,
+                plan_height,
+                (flags & FLAG_SHOWN) != 0,
+                threshold,
+                previous,
+                edges.open_at,
+                edges.open_height,
+                state,
+            ) {
+                return PlainEdgeUpdate {
+                    flags,
+                    lo: out_lo,
+                    wrapped: true,
+                };
+            }
+        } else if breaks_at_prev || (previous.index() > start && previous.index() <= index) {
+            out_lo = threshold;
+        }
+    }
+    let mut out_flags = flags;
+    if kind == Kind::EdgeStart {
+        out_flags |= FLAG_HAS_OPENED;
+    }
+    match kind {
+        Kind::EdgeStart if out_flags & FLAG_PREV_BREAK != 0 => {
+            if out_flags & FLAG_OPEN_EDGE == 0 {
+                edges.open_at = index + 1;
+                edges.open_height = plan_height;
+                out_flags |= FLAG_OPEN_EDGE;
+            }
+        }
+        Kind::EdgeStart | Kind::EdgeEnd => {}
+        _ => {
+            if out_flags & FLAG_OPEN_EDGE != 0 {
+                edges.open_at = 0;
+                out_flags &= !FLAG_OPEN_EDGE;
+            }
+        }
+    }
+    PlainEdgeUpdate {
+        flags: out_flags,
+        lo: out_lo,
+        wrapped: false,
+    }
+}
+
 /// The line breaker of a plain paragraph: text and edge items only, read straight from the chunk.
 #[inline(never)]
 fn break_line_plain_para(
     items: &ParaView,
-    wrap: bool,
     first_indent: f32,
     start: usize,
     len: usize,
@@ -5719,9 +5854,7 @@ fn break_line_plain_para(
     strut: f32,
     state: &mut LineState,
 ) -> (usize, bool) {
-    let mut gap = (0usize, 0usize);
-    let mut open_at = 0usize;
-    let mut open_height = 0.0f32;
+    let mut edges = PlainEdges::default();
     let mut last_break = BreakPos::default();
     let mut content_break = BreakPos::default();
     let mut lo = state.lo;
@@ -5746,43 +5879,41 @@ fn break_line_plain_para(
                     } else {
                         0.0
                     };
-                if wrap {
-                    let threshold = used + width - trail.max(kept) + first_indent - FIT_SLACK;
-                    let over = threshold > band_width;
-                    let matters =
-                        ((flags & FLAG_SHOWN) != 0) & (index > start) & (over | (threshold > lo));
-                    if matters {
-                        let breaks_at_prev = (flags & FLAG_PREV_BREAK) != 0;
-                        if over {
-                            if wrap_here(
-                                items,
-                                index,
-                                start,
-                                false,
-                                breaks_at_prev,
-                                plan_height,
-                                (flags & FLAG_SHOWN) != 0,
-                                threshold,
-                                last_break,
-                                open_at,
-                                open_height,
-                                state,
-                            ) {
-                                index = state.wrap_index;
-                                plan_height = state.wrap_plan;
-                                flags = (flags & !FLAG_SHOWN)
-                                    | if state.wrap_shown { FLAG_SHOWN } else { 0 };
-                                break 'lines;
-                            }
-                        } else if breaks_at_prev
-                            || (last_break.index() > start && last_break.index() <= index)
-                        {
-                            lo = threshold;
+                let threshold = used + width - trail.max(kept) + first_indent - FIT_SLACK;
+                let over = threshold > band_width;
+                let matters =
+                    ((flags & FLAG_SHOWN) != 0) & (index > start) & (over | (threshold > lo));
+                if matters {
+                    let breaks_at_prev = (flags & FLAG_PREV_BREAK) != 0;
+                    if over {
+                        if wrap_here(
+                            items,
+                            index,
+                            start,
+                            false,
+                            breaks_at_prev,
+                            plan_height,
+                            (flags & FLAG_SHOWN) != 0,
+                            threshold,
+                            last_break,
+                            edges.open_at,
+                            edges.open_height,
+                            state,
+                        ) {
+                            index = state.wrap_index;
+                            plan_height = state.wrap_plan;
+                            flags = (flags & !FLAG_SHOWN)
+                                | if state.wrap_shown { FLAG_SHOWN } else { 0 };
+                            break 'lines;
                         }
+                    } else if breaks_at_prev
+                        || (last_break.index() > start && last_break.index() <= index)
+                    {
+                        lo = threshold;
                     }
                 }
                 if flags & FLAG_OPEN_EDGE != 0 {
-                    open_at = 0;
+                    edges.open_at = 0;
                     flags &= !FLAG_OPEN_EDGE;
                 }
                 used += width;
@@ -5793,8 +5924,7 @@ fn break_line_plain_para(
                     flags &= !FLAG_HAS_OPENED;
                 }
                 tail = trail;
-                let break_after = wrap
-                    && (meta & 16 != 0)
+                let break_after = (meta & 16 != 0)
                     && !(tail > 0.0 && index + 1 < len && index + 1 >= closing_start);
                 flags = (flags & !FLAG_PREV_BREAK) | (u32::from(break_after) << 1);
                 if break_after {
@@ -5806,76 +5936,36 @@ fn break_line_plain_para(
                 index += 1;
                 continue;
             }
-            let (hangs, eligible) = edge_hangs(items, index, tail, len, wrap, &mut gap);
-            let trail = item_trail
-                + if width > 0.0 && kept >= width {
-                    tail
-                } else {
-                    0.0
-                };
-            let threshold = used + width - (if hangs { tail } else { trail }).max(kept)
-                + first_indent
-                - FIT_SLACK;
-            let over = eligible & (threshold > band_width);
-            let closes_content = (kind == Kind::EdgeEnd) & ((flags & FLAG_HAS_OPENED) == 0);
-            let breaks_at_prev = ((flags & FLAG_PREV_BREAK) != 0) & !closes_content;
-            let matters = eligible
-                & ((flags & FLAG_SHOWN) != 0)
-                & (index > start)
-                & (over | (threshold > lo));
-            if matters {
-                let previous = if closes_content {
-                    content_break
-                } else {
-                    last_break
-                };
-                if over {
-                    if wrap_here(
-                        items,
-                        index,
-                        start,
-                        closes_content,
-                        breaks_at_prev,
-                        plan_height,
-                        (flags & FLAG_SHOWN) != 0,
-                        threshold,
-                        previous,
-                        open_at,
-                        open_height,
-                        state,
-                    ) {
-                        index = state.wrap_index;
-                        plan_height = state.wrap_plan;
-                        flags =
-                            (flags & !FLAG_SHOWN) | if state.wrap_shown { FLAG_SHOWN } else { 0 };
-                        break 'lines;
-                    }
-                } else if breaks_at_prev || (previous.index() > start && previous.index() <= index)
-                {
-                    lo = threshold;
-                }
+            let update = plain_edge_item(
+                items,
+                index,
+                start,
+                len,
+                band_width,
+                first_indent,
+                tail,
+                width,
+                item_trail,
+                kept,
+                meta,
+                flags,
+                used,
+                plan_height,
+                lo,
+                last_break,
+                content_break,
+                &mut edges,
+                state,
+            );
+            if update.wrapped {
+                index = state.wrap_index;
+                plan_height = state.wrap_plan;
+                flags = (flags & !FLAG_SHOWN) | if state.wrap_shown { FLAG_SHOWN } else { 0 };
+                break 'lines;
             }
-            if kind == Kind::EdgeStart {
-                flags |= FLAG_HAS_OPENED;
-            }
-            match kind {
-                Kind::EdgeStart if flags & FLAG_PREV_BREAK != 0 => {
-                    if flags & FLAG_OPEN_EDGE == 0 {
-                        open_at = index + 1;
-                        open_height = plan_height;
-                        flags |= FLAG_OPEN_EDGE;
-                    }
-                }
-                Kind::EdgeStart | Kind::EdgeEnd => {}
-                _ => {
-                    if flags & FLAG_OPEN_EDGE != 0 {
-                        open_at = 0;
-                        flags &= !FLAG_OPEN_EDGE;
-                    }
-                }
-            }
+            flags = update.flags | u32::from(meta & 8 != 0);
+            lo = update.lo;
             used += width;
-            flags |= u32::from(meta & 8 != 0);
             index += 1;
         }
     }
@@ -5968,7 +6058,6 @@ fn break_lines_para_plain(items: &ParaView, cfg: &LineCfg<'_>, state: &mut LineS
         let first_indent = if state.count == 0 { cfg.indent } else { 0.0 };
         let (next, shown) = break_line_plain_para(
             items,
-            cfg.wrap,
             first_indent,
             start,
             len,
