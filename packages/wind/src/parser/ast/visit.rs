@@ -6,8 +6,8 @@
 
 use super::{
     ArrayElem, AstArena, ClassElementAst, ClassId, ExprId, ExprKind, FnId, ForHead, ForInit,
-    MemberProp, PatId, PatKind, PatProp, PropAst, PropKey, Range, StmtId, StmtKind, TemplatePart,
-    VarDeclarator,
+    LazyBits, MemberProp, PatId, PatKind, PatProp, PropAst, PropKey, Range, StmtId, StmtKind,
+    TemplatePart, VarDeclarator,
 };
 
 /// Read-only visitor over arena-allocated AST nodes. Override only the hooks needed and call the
@@ -359,6 +359,12 @@ pub fn walk_function(v: &mut dyn AstVisitor, arena: &AstArena, id: FnId) {
     let Some(func) = arena.functions.get(id.0 as usize) else {
         return;
     };
+    // A preparsed function has no statement AST; walking it would silently inspect an
+    // empty body instead of reading `FunctionBody::Preparsed`.
+    debug_assert!(
+        !func.lazy.has(LazyBits::PREPARSED),
+        "walk_function called on a preparsed function"
+    );
     for &param in arena.pat_items(func.params) {
         v.visit_pat(arena, param);
     }

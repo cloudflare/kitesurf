@@ -247,3 +247,63 @@ fn early_reads_marks_unwritten_vars_for_no_refs_functions() {
         assert_eq!(mask & 0b11, want);
     }
 }
+
+#[test]
+fn function_body_distinguishes_stmts_expr_and_preparsed() {
+    let pad = " ".repeat(crate::parser::preparse::MIN_PREPARSE_SOURCE);
+    let fill = "x".repeat(80);
+    let src = format!(
+        "{pad}\n\
+         const a = () => 1;\n\
+         function small() {{ return 2; }}\n\
+         function skipped() {{ var p = '{fill}'; return y; }}\n"
+    );
+    let mut atoms = crate::atom::AtomTable::new();
+    let prog =
+        crate::parser::parse_script_with_lazy(&src, &mut atoms, false, false, 256).expect("parse");
+    let mut saw_expr = false;
+    let mut saw_stmts = false;
+    let mut saw_preparsed = false;
+    for func in &prog.arena.functions {
+        match func.body(&prog.arena) {
+            crate::parser::ast::FunctionBody::Expr(_) => saw_expr = true,
+            crate::parser::ast::FunctionBody::Stmts { stmts, .. } if !stmts.is_empty() => {
+                saw_stmts = true;
+            }
+            crate::parser::ast::FunctionBody::Preparsed { no_refs, .. } if no_refs => {
+                saw_preparsed = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_expr && saw_stmts && saw_preparsed);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "walk_function called on a preparsed function")]
+fn walk_function_rejects_preparsed_functions_in_debug_builds() {
+    struct NoopVisitor;
+    impl crate::parser::ast::visit::AstVisitor for NoopVisitor {}
+
+    let src = format!(
+        "{}\nfunction skipped() {{ var p = '{}'; return 1; }}\n",
+        " ".repeat(crate::parser::preparse::MIN_PREPARSE_SOURCE),
+        "x".repeat(80),
+    );
+    let mut atoms = crate::atom::AtomTable::new();
+    let prog =
+        crate::parser::parse_script_with_lazy(&src, &mut atoms, false, false, 256).expect("parse");
+    let skipped = prog
+        .arena
+        .functions
+        .iter()
+        .position(|f| f.lazy.has(crate::parser::ast::LazyBits::PREPARSED))
+        .expect("preparsed function");
+    let mut visitor = NoopVisitor;
+    crate::parser::ast::visit::walk_function(
+        &mut visitor,
+        &prog.arena,
+        crate::parser::ast::FnId(skipped as u32),
+    );
+}

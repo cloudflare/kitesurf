@@ -209,19 +209,25 @@ impl<'a> Compiler<'a> {
     ) -> Result<ChunkId, JsError> {
         let func = &self.arena.functions[fn_id.0 as usize];
         let params_range = func.params;
-        let body_range = func.body;
-        let expr_body = func.expr_body;
+        let body = func.body(self.arena);
         let is_generator = func.is_generator;
         let span = func.span;
         if let Err(err) = self.setup_function_body(fn_id, parent, extra_flags) {
             self.facts.remove(&fn_id);
             return Err(err);
         }
-        let result = if !expr_body.is_none() {
-            self.compile_expr_body(expr_body, params_range, span)
-        } else {
-            let body_stmts = self.arena.stmt_items(body_range);
-            self.compile_block_body(body_stmts, params_range, span, is_generator)
+        let result = match body {
+            FunctionBody::Expr(expr_body) => self.compile_expr_body(expr_body, params_range, span),
+            FunctionBody::Stmts { stmts, .. } => {
+                self.compile_block_body(stmts, params_range, span, is_generator)
+            }
+            FunctionBody::Preparsed { .. } => {
+                debug_assert!(
+                    false,
+                    "compile_function_body called on a preparsed function"
+                );
+                self.compile_block_body(&[], params_range, span, is_generator)
+            }
         };
         self.facts.remove(&fn_id);
         result
@@ -238,8 +244,14 @@ impl<'a> Compiler<'a> {
         let func = &arena.functions[fn_id.0 as usize];
         let name = func.name.unwrap_or(Atom::INVALID);
         let params_range = func.params;
-        let body_range = func.body;
-        let expr_body = func.expr_body;
+        let (body_range, body_stmts, is_expr_body) = match func.body(arena) {
+            FunctionBody::Stmts { range, stmts } => (range, stmts, false),
+            FunctionBody::Expr(_) => (Range::EMPTY, &[][..], true),
+            FunctionBody::Preparsed { .. } => {
+                debug_assert!(false, "setup_function_body called on a preparsed function");
+                (Range::EMPTY, &[][..], false)
+            }
+        };
         let parent_strict = self.funcs[parent].strict;
         let strict = func.strict || parent_strict;
         let is_arrow = func.is_arrow;
@@ -251,7 +263,6 @@ impl<'a> Compiler<'a> {
         let stores_new_target = !is_arrow && (func.mentions_new_target || func_has_direct_eval);
         let func_has_var = func.has_var;
         let param_pats = arena.pat_items(params_range);
-        let body_stmts = arena.stmt_items(body_range);
         self.push_func(Some(parent), strict, is_arrow, name);
         self.ctx_mut().body = body_range;
         self.ctx_mut().source_span = span;
@@ -581,7 +592,7 @@ impl<'a> Compiler<'a> {
         }
         if checks_uninitialized_this
             && flags & ChunkFlags::DERIVED_CTOR != 0
-            && expr_body.is_none()
+            && !is_expr_body
             && body_stmts
                 .first()
                 .is_some_and(|&stmt| Self::stmt_is_direct_super_call(arena, stmt))
