@@ -9,13 +9,14 @@ use wave_dom::NodeId;
 use crate::traits::{WaveDocument, WavePage};
 
 use super::dom::{
-    cdp_css_get_computed_style_for_node, cdp_dom_describe_node, cdp_dom_focus,
-    cdp_dom_get_attributes, cdp_dom_get_box_model, cdp_dom_get_content_quads, cdp_dom_get_document,
-    cdp_dom_get_outer_html, cdp_dom_query_selector, cdp_dom_query_selector_all,
-    cdp_dom_remove_attribute, cdp_dom_remove_node, cdp_dom_resolve_node,
+    cdp_css_get_computed_style_for_node, cdp_css_get_inline_styles_for_node, cdp_dom_describe_node,
+    cdp_dom_focus, cdp_dom_get_attributes, cdp_dom_get_box_model, cdp_dom_get_content_quads,
+    cdp_dom_get_document, cdp_dom_get_node_for_location, cdp_dom_get_outer_html,
+    cdp_dom_query_selector, cdp_dom_query_selector_all, cdp_dom_remove_attribute,
+    cdp_dom_remove_node, cdp_dom_request_node, cdp_dom_resolve_node,
     cdp_dom_scroll_into_view_if_needed, cdp_dom_set_attribute_value,
-    cdp_emulation_set_device_metrics_override, cdp_page_get_frame_tree,
-    cdp_page_set_document_content,
+    cdp_emulation_set_device_metrics_override, cdp_emulation_set_emulated_media,
+    cdp_page_get_frame_tree, cdp_page_get_layout_metrics, cdp_page_set_document_content,
 };
 use super::input::{cdp_input_dispatch_key_event, cdp_input_dispatch_mouse_event, input_insert_text};
 use super::json::{CdpError, Json, error_response, ok_response, parse_json};
@@ -45,12 +46,16 @@ pub fn dispatch_cdp(engine: &mut crate::WaveWindEngine, method: &str, params_jso
         "Runtime.getProperties" => cdp_runtime_get_properties(engine, &params),
         "Page.setDocumentContent" => cdp_page_set_document_content(engine, &params),
         "Page.getFrameTree" => cdp_page_get_frame_tree(engine),
+        "Page.getLayoutMetrics" => cdp_page_get_layout_metrics(engine),
         "Emulation.setDeviceMetricsOverride" => {
             cdp_emulation_set_device_metrics_override(engine, &params)
         }
+        "Emulation.setEmulatedMedia" => cdp_emulation_set_emulated_media(engine, &params),
         "DOM.getDocument" => cdp_dom_get_document(engine, &params),
         "DOM.describeNode" => cdp_dom_describe_node(engine, &params),
         "DOM.resolveNode" => cdp_dom_resolve_node(engine, &params),
+        "DOM.requestNode" => cdp_dom_request_node(engine, &params),
+        "DOM.getNodeForLocation" => cdp_dom_get_node_for_location(engine, &params),
         "DOM.getContentQuads" => cdp_dom_get_content_quads(engine, &params),
         "DOM.focus" => cdp_dom_focus(engine, &params),
         "DOM.scrollIntoViewIfNeeded" => cdp_dom_scroll_into_view_if_needed(engine, &params),
@@ -63,6 +68,7 @@ pub fn dispatch_cdp(engine: &mut crate::WaveWindEngine, method: &str, params_jso
         "DOM.removeNode" => cdp_dom_remove_node(engine, &params),
         "DOM.getBoxModel" => cdp_dom_get_box_model(engine, &params),
         "CSS.getComputedStyleForNode" => cdp_css_get_computed_style_for_node(engine, &params),
+        "CSS.getInlineStylesForNode" => cdp_css_get_inline_styles_for_node(engine, &params),
         "Input.dispatchMouseEvent" => cdp_input_dispatch_mouse_event(engine, &params),
         "Input.dispatchKeyEvent" => cdp_input_dispatch_key_event(engine, &params),
         "Input.insertText" => input_insert_text(engine, &params),

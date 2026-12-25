@@ -207,6 +207,120 @@ pub(super) fn cdp_page_get_frame_tree(engine: &crate::WaveWindEngine) -> CdpResu
     )]))
 }
 
+fn layout_viewport_json(page_x: f64, page_y: f64, width: f64, height: f64) -> Json {
+    json_obj(vec![
+        ("pageX", Json::Number(page_x)),
+        ("pageY", Json::Number(page_y)),
+        ("clientWidth", Json::Number(width)),
+        ("clientHeight", Json::Number(height)),
+    ])
+}
+
+fn visual_viewport_json(scroll_x: f64, scroll_y: f64, width: f64, height: f64) -> Json {
+    json_obj(vec![
+        ("offsetX", Json::Number(0.0)),
+        ("offsetY", Json::Number(0.0)),
+        ("pageX", Json::Number(scroll_x)),
+        ("pageY", Json::Number(scroll_y)),
+        ("clientWidth", Json::Number(width)),
+        ("clientHeight", Json::Number(height)),
+        ("scale", Json::Number(1.0)),
+        ("zoom", Json::Number(1.0)),
+    ])
+}
+
+fn content_size_json(width: f64, height: f64) -> Json {
+    json_obj(vec![
+        ("x", Json::Number(0.0)),
+        ("y", Json::Number(0.0)),
+        ("width", Json::Number(width)),
+        ("height", Json::Number(height)),
+    ])
+}
+
+pub(super) fn cdp_page_get_layout_metrics(engine: &mut crate::WaveWindEngine) -> CdpResult {
+    let mut state = engine.state.borrow_mut();
+    let scroll_x = state.scroll_x;
+    let scroll_y = state.scroll_y;
+    let page = &mut state.page;
+    page.ensure_layout();
+    let viewport = page.doc.viewport();
+    let width = f64::from(viewport.width);
+    let height = f64::from(viewport.height);
+    let doc_el = page.document_element();
+    let metrics = doc_el.and_then(|el| page.scroll_metrics(el));
+    let (content_width, content_height) = match metrics {
+        Some(m) => (
+            f64::from(m.scroll_width.max(viewport.width)),
+            f64::from(m.scroll_height.max(viewport.height)),
+        ),
+        None => (width, height),
+    };
+    let layout_viewport = layout_viewport_json(scroll_x, scroll_y, width, height);
+    let visual_viewport = visual_viewport_json(scroll_x, scroll_y, width, height);
+    let content_size = content_size_json(content_width, content_height);
+    Ok(json_obj(vec![
+        ("layoutViewport", layout_viewport.clone()),
+        ("visualViewport", visual_viewport.clone()),
+        ("contentSize", content_size.clone()),
+        ("cssLayoutViewport", layout_viewport),
+        ("cssVisualViewport", visual_viewport),
+        ("cssContentSize", content_size),
+    ]))
+}
+
+fn emulated_color_scheme(params: &Json) -> Option<bool> {
+    let Some(Json::Array(features)) = params.get("features") else {
+        return None;
+    };
+    for feature in features {
+        let Some(name) = feature.get("name").and_then(Json::as_str) else {
+            continue;
+        };
+        if !name.eq_ignore_ascii_case("prefers-color-scheme") {
+            continue;
+        }
+        let value = feature.get("value").and_then(Json::as_str).unwrap_or("");
+        return match value.to_ascii_lowercase().as_str() {
+            "dark" => Some(true),
+            "light" => Some(false),
+            _ => None,
+        };
+    }
+    None
+}
+
+pub(super) fn cdp_emulation_set_emulated_media(
+    engine: &mut crate::WaveWindEngine,
+    params: &Json,
+) -> CdpResult {
+    let media = opt_str(params, "media").map(str::to_owned);
+    let color_scheme = emulated_color_scheme(params);
+    {
+        let mut state = engine.state.borrow_mut();
+        let page = &mut state.page;
+        if let Some(media) = media {
+            page.doc.set_media_type(media.eq_ignore_ascii_case("print"));
+            page.layout_dirty = true;
+        }
+        if let Some(dark) = color_scheme {
+            page.doc.set_color_scheme(dark);
+            page.layout_dirty = true;
+        }
+    }
+    let mut host = crate::state::WaveWindHost::new(std::rc::Rc::clone(&engine.state));
+    let _guard = crate::state::StateGuard::enter(&engine.state);
+    crate::observers::flush_layout_observers(&mut engine.realm.vm, &mut host);
+    let _ = crate::web_apis::drain_timers_and_microtasks(
+        &mut engine.realm.vm,
+        &mut host,
+        256,
+        false,
+        0.0,
+    );
+    Ok(json_obj(Vec::new()))
+}
+
 pub(super) fn cdp_emulation_set_device_metrics_override(
     engine: &mut crate::WaveWindEngine,
     params: &Json,
@@ -391,6 +505,25 @@ pub(super) fn cdp_dom_get_box_model(
     Ok(json_obj(vec![("model", model)]))
 }
 
+fn node_from_object_id(
+    engine: &mut crate::WaveWindEngine,
+    object_id: &str,
+) -> Result<NodeId, CdpError> {
+    let node = {
+        let mut host = WaveWindHost::new(Rc::clone(&engine.state));
+        let _guard = StateGuard::enter(&engine.state);
+        let vm = &mut engine.realm.vm;
+        let value = lookup_remote_object(vm, &mut host, object_id)
+            .ok_or_else(|| CdpError::new(-32000, format!("No node with objectId {object_id}")))?;
+        WaveWindState::unwrap_node(&*vm, value)
+            .ok_or_else(|| CdpError::new(-32000, "Object is not a DOM node"))?
+    };
+    if engine.state.borrow().page.doc.links(node).is_none() {
+        return Err(CdpError::new(-32000, "No node with given id found"));
+    }
+    Ok(node)
+}
+
 pub(super) fn resolve_target_node(
     engine: &mut crate::WaveWindEngine,
     params: &Json,
@@ -405,19 +538,48 @@ pub(super) fn resolve_target_node(
     }
     let object_id = opt_str(params, "objectId")
         .ok_or_else(|| CdpError::new(-32602, "Missing nodeId, backendNodeId or objectId"))?;
-    let node = {
-        let mut host = WaveWindHost::new(Rc::clone(&engine.state));
-        let _guard = StateGuard::enter(&engine.state);
-        let vm = &mut engine.realm.vm;
-        let value = lookup_remote_object(vm, &mut host, object_id)
-            .ok_or_else(|| CdpError::new(-32000, format!("No node with objectId {object_id}")))?;
-        WaveWindState::unwrap_node(&*vm, value)
-            .ok_or_else(|| CdpError::new(-32000, "Object is not a DOM node"))?
-    };
-    if engine.state.borrow().page.doc.links(node).is_none() {
-        return Err(CdpError::new(-32000, "No node with given id found"));
+    node_from_object_id(engine, object_id)
+}
+
+pub(super) fn cdp_dom_request_node(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpResult {
+    let object_id = require_str(params, "objectId")?;
+    let node = node_from_object_id(engine, object_id)?;
+    Ok(json_obj(vec![(
+        "nodeId",
+        Json::Number(f64::from(node.raw())),
+    )]))
+}
+
+fn element_at_point(page: &mut WavePage, x: f64, y: f64) -> NodeId {
+    let mut current = page.element_from_point(x as f32, y as f32);
+    while let Some(node) = current {
+        if page.node_type(node) == 1 {
+            return node;
+        }
+        current = page.parent_node(node);
     }
-    Ok(node)
+    page.body_element()
+        .or_else(|| page.document_element())
+        .unwrap_or_else(|| page.document_root())
+}
+
+pub(super) fn cdp_dom_get_node_for_location(
+    engine: &mut crate::WaveWindEngine,
+    params: &Json,
+) -> CdpResult {
+    let x = opt_f64(params, "x")
+        .ok_or_else(|| CdpError::new(-32602, "Missing or invalid parameter: x"))?;
+    let y = opt_f64(params, "y")
+        .ok_or_else(|| CdpError::new(-32602, "Missing or invalid parameter: y"))?;
+    let mut state = engine.state.borrow_mut();
+    let page = &mut state.page;
+    let node = element_at_point(page, x, y);
+    let raw = f64::from(node.raw());
+    Ok(json_obj(vec![
+        ("nodeId", Json::Number(raw)),
+        ("backendNodeId", Json::Number(raw)),
+        ("frameId", Json::String("main".to_owned())),
+    ]))
 }
 
 fn add_frame_id(node: Json) -> Json {
@@ -576,4 +738,61 @@ pub(super) fn cdp_css_get_computed_style_for_node(
         })
         .unwrap_or_default();
     Ok(json_obj(vec![("computedStyle", Json::Array(entries))]))
+}
+
+fn split_important(raw: &str) -> (String, bool) {
+    let suffix_len = "!important".len();
+    if raw.len() >= suffix_len
+        && let Some((head, tail)) = raw.split_at_checked(raw.len() - suffix_len)
+        && tail.eq_ignore_ascii_case("!important")
+    {
+        return (head.trim().to_owned(), true);
+    }
+    (raw.to_owned(), false)
+}
+
+fn parse_inline_declarations(css_text: &str) -> Vec<Json> {
+    let mut properties = Vec::new();
+    for decl in css_text.split(';') {
+        let trimmed = decl.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((raw_name, raw_value)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let name = raw_name.trim().to_ascii_lowercase();
+        if name.is_empty() {
+            continue;
+        }
+        let (value, important) = split_important(raw_value.trim());
+        properties.push(json_obj(vec![
+            ("name", Json::String(name)),
+            ("value", Json::String(value)),
+            ("important", Json::Bool(important)),
+            ("text", Json::String(trimmed.to_owned())),
+        ]));
+    }
+    properties
+}
+
+pub(super) fn cdp_css_get_inline_styles_for_node(
+    engine: &mut crate::WaveWindEngine,
+    params: &Json,
+) -> CdpResult {
+    let node = resolve_target_node(engine, params)?;
+    let css_text = {
+        let state = engine.state.borrow();
+        state
+            .page
+            .get_attribute(node, &LocalName::from("style"))
+            .map(|(_, value)| value.to_owned())
+            .unwrap_or_default()
+    };
+    let properties = parse_inline_declarations(&css_text);
+    let inline_style = json_obj(vec![
+        ("cssText", Json::String(css_text)),
+        ("cssProperties", Json::Array(properties)),
+    ]);
+    Ok(json_obj(vec![("inlineStyle", inline_style)]))
 }

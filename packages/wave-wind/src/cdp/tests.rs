@@ -326,3 +326,142 @@ fn runtime_handles_call_function_and_dom_interop() {
         "released handle should fail"
     );
 }
+
+#[test]
+fn page_get_layout_metrics_reports_viewport_and_content() {
+    let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+    let html = "<!doctype html><html><body style=\"margin:0\"><div style=\"height:1200px;width:100px\">tall</div></body></html>";
+    let params = json_obj(vec![("html", Json::String(html.to_owned()))]).to_json_string();
+    let response = call(&mut engine, "Page.setDocumentContent", &params);
+    assert!(response.get("error").is_none(), "setDocumentContent failed");
+
+    let response = call(&mut engine, "Page.getLayoutMetrics", "{}");
+    let result = result_of(&response);
+    let layout = result.get("layoutViewport").expect("layoutViewport");
+    assert_eq!(node_num(layout, "clientWidth"), 800.0);
+    assert_eq!(node_num(layout, "clientHeight"), 600.0);
+    let visual = result.get("visualViewport").expect("visualViewport");
+    assert_eq!(node_num(visual, "scale"), 1.0);
+    assert_eq!(node_num(visual, "zoom"), 1.0);
+    let content = result.get("contentSize").expect("contentSize");
+    assert!(node_num(content, "width") >= 800.0);
+    assert!(node_num(content, "height") >= 600.0);
+    assert!(result.get("cssLayoutViewport").is_some());
+    assert!(result.get("cssVisualViewport").is_some());
+    assert!(result.get("cssContentSize").is_some());
+}
+
+#[test]
+fn dom_get_node_for_location_hit_tests_layout() {
+    let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+    let html = "<!doctype html><html><body style=\"margin:0\"><div id=\"hit\" style=\"position:absolute;left:0;top:0;width:200px;height:200px\">x</div></body></html>";
+    let params = json_obj(vec![("html", Json::String(html.to_owned()))]).to_json_string();
+    let response = call(&mut engine, "Page.setDocumentContent", &params);
+    assert!(response.get("error").is_none(), "setDocumentContent failed");
+
+    let response = call(&mut engine, "DOM.getNodeForLocation", r#"{"x":50,"y":50}"#);
+    let result = result_of(&response);
+    let node_id = node_num(result, "nodeId");
+    assert!(node_id > 0.0);
+    assert_eq!(node_num(result, "backendNodeId"), node_id);
+    assert_eq!(node_str(result, "frameId"), "main");
+
+    let response = call(&mut engine, "DOM.getDocument", r#"{"depth":0}"#);
+    let root = result_of(&response).get("root").expect("root node");
+    let root_id = node_num(root, "nodeId");
+    let query_params = json_obj(vec![
+        ("nodeId", Json::Number(root_id)),
+        ("selector", Json::String("#hit".to_owned())),
+    ])
+    .to_json_string();
+    let response = call(&mut engine, "DOM.querySelector", &query_params);
+    let hit_id = result_of(&response)
+        .get("nodeId")
+        .and_then(Json::as_f64)
+        .expect("hit nodeId");
+    assert_eq!(node_id, hit_id);
+}
+
+#[test]
+fn dom_request_node_and_inline_styles() {
+    let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+    let html = "<!doctype html><html><body><p id=\"p\" style=\"color: red; display: block !important\">hi</p></body></html>";
+    let params = json_obj(vec![("html", Json::String(html.to_owned()))]).to_json_string();
+    let response = call(&mut engine, "Page.setDocumentContent", &params);
+    assert!(response.get("error").is_none(), "setDocumentContent failed");
+
+    let response = call(
+        &mut engine,
+        "Runtime.evaluate",
+        r#"{"expression":"document.getElementById('p')"}"#,
+    );
+    let remote = result_of(&response).get("result").expect("remote object");
+    let object_id = node_str(remote, "objectId").to_owned();
+    let request_params = json_obj(vec![("objectId", Json::String(object_id))]).to_json_string();
+    let response = call(&mut engine, "DOM.requestNode", &request_params);
+    let node_id = result_of(&response)
+        .get("nodeId")
+        .and_then(Json::as_f64)
+        .expect("requestNode nodeId");
+    assert!(node_id > 0.0);
+
+    let style_params = json_obj(vec![("nodeId", Json::Number(node_id))]).to_json_string();
+    let response = call(&mut engine, "CSS.getInlineStylesForNode", &style_params);
+    let inline = result_of(&response)
+        .get("inlineStyle")
+        .expect("inlineStyle");
+    assert_eq!(
+        node_str(inline, "cssText"),
+        "color: red; display: block !important"
+    );
+    let props = match inline.get("cssProperties") {
+        Some(Json::Array(items)) => items.clone(),
+        other => panic!("unexpected cssProperties: {other:?}"),
+    };
+    assert_eq!(props.len(), 2);
+    assert_eq!(node_str(&props[0], "name"), "color");
+    assert_eq!(node_str(&props[0], "value"), "red");
+    assert_eq!(
+        props[0].get("important").and_then(Json::as_bool),
+        Some(false)
+    );
+    assert_eq!(node_str(&props[1], "name"), "display");
+    assert_eq!(node_str(&props[1], "value"), "block");
+    assert_eq!(
+        props[1].get("important").and_then(Json::as_bool),
+        Some(true)
+    );
+}
+
+#[test]
+fn emulation_set_emulated_media_updates_document() {
+    let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+    let html = "<!doctype html><html><body><p id=\"p\" style=\"color: red\">hi</p></body></html>";
+    let params = json_obj(vec![("html", Json::String(html.to_owned()))]).to_json_string();
+    let response = call(&mut engine, "Page.setDocumentContent", &params);
+    assert!(response.get("error").is_none(), "setDocumentContent failed");
+
+    let response = call(
+        &mut engine,
+        "Emulation.setEmulatedMedia",
+        r#"{"media":"print","features":[{"name":"prefers-color-scheme","value":"dark"}]}"#,
+    );
+    assert!(response.get("error").is_none());
+    {
+        let state = engine.state.borrow();
+        assert!(state.page.doc.is_print_media());
+        assert!(state.page.doc.is_dark_color_scheme());
+    }
+
+    let response = call(
+        &mut engine,
+        "Emulation.setEmulatedMedia",
+        r#"{"media":"screen","features":[{"name":"prefers-color-scheme","value":"light"}]}"#,
+    );
+    assert!(response.get("error").is_none());
+    {
+        let state = engine.state.borrow();
+        assert!(!state.page.doc.is_print_media());
+        assert!(!state.page.doc.is_dark_color_scheme());
+    }
+}

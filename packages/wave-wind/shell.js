@@ -1,6 +1,9 @@
-// Thin V8/workerd I/O shell for wave-wind (~100 lines, ~3 KB vs. 1.80 MB dom-shim + page-script + wasm-glue).
-// V8 NEVER executes page JS, NEVER holds DOM wrappers, and NEVER parses dom-shim.
-// It only instantiates `wave_wind.wasm`, bridges network I/O, and forwards the KSC0 frame / metrics.
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+// Thin V8/workerd I/O shell for wave-wind (~3 KB vs. 1.8 MB dom-shim + page-script + wasm-glue).
+// V8 never runs page JS or holds DOM wrappers; it bridges I/O and forwards KSC0 frames.
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
