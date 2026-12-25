@@ -101,8 +101,18 @@ impl Shortcut {
     pub(in crate::vm::call) const JSON_STRINGIFY: Self = Self(88);
     pub(in crate::vm::call) const OBJECT_DEFINE_PROPERTY: Self = Self(89);
     pub(in crate::vm::call) const CLZ32: Self = Self(90);
-    pub(in crate::vm::call) const STRING_INDEX_OF: Self = Self(91);
-    pub(in crate::vm::call) const BIGINT_CALL: Self = Self(92);
+    pub(in crate::vm::call) const BIGINT_CALL: Self = Self(91);
+    pub(in crate::vm::call) const STRING_INDEX_OF: Self = Self(92);
+    pub(in crate::vm::call) const GLOBAL_IS_NAN: Self = Self(93);
+    pub(in crate::vm::call) const GLOBAL_IS_FINITE: Self = Self(94);
+    pub(in crate::vm::call) const NUMBER_IS_INTEGER: Self = Self(95);
+    pub(in crate::vm::call) const NUMBER_IS_FINITE: Self = Self(96);
+    pub(in crate::vm::call) const NUMBER_IS_NAN: Self = Self(97);
+    pub(in crate::vm::call) const STRING_INCLUDES: Self = Self(98);
+    pub(in crate::vm::call) const STRING_STARTS_WITH: Self = Self(99);
+    pub(in crate::vm::call) const STRING_ENDS_WITH: Self = Self(100);
+    pub(in crate::vm::call) const STRING_LAST_INDEX_OF: Self = Self(101);
+    pub(in crate::vm::call) const STRING_TRIM: Self = Self(102);
 
     /// Built-ins that call a function for each element. They push frames too, one after another,
     /// and `call::rounds` numbers them after all others.

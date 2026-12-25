@@ -384,8 +384,12 @@ pub(super) fn run_shortcut(
         if shortcut == Shortcut::STRING_SPLIT {
             return date_string::split_shortcut(vm, this, first, second).to_bits();
         }
-        if shortcut == Shortcut::STRING_INDEX_OF {
-            return date_string::string_index_of_shortcut(vm, argc, this, first, second).to_bits();
+        if shortcut.0 >= Shortcut::STRING_INDEX_OF.0 {
+            if shortcut.0 <= Shortcut::NUMBER_IS_NAN.0 && shortcut != Shortcut::STRING_INDEX_OF {
+                return number_pred_shortcut(shortcut, argc, first).to_bits();
+            }
+            return date_string::string_search_shortcut(vm, shortcut, argc, this, first, second)
+                .to_bits();
         }
         if shortcut == Shortcut::CLZ32 {
             return clz32_shortcut(first).to_bits();
@@ -449,6 +453,65 @@ pub(super) fn run_shortcut(
     #[cfg(test)]
     assert_eq!(footprint(vm), before, "{shortcut:?} needs a call");
     value.to_bits()
+}
+
+#[inline(always)]
+fn number_pred_shortcut(shortcut: Shortcut, argc: u8, first: Value) -> Value {
+    match shortcut {
+        Shortcut::GLOBAL_IS_NAN => {
+            if argc == 0 || first.is_undefined() {
+                return Value::TRUE;
+            }
+            if first.is_i32() || first.is_bool() || first.is_null() {
+                return Value::FALSE;
+            }
+            if first.is_f64() {
+                return bool_value(first.as_f64_unchecked().is_nan());
+            }
+            Value::EMPTY
+        }
+        Shortcut::GLOBAL_IS_FINITE => {
+            if argc == 0 || first.is_undefined() {
+                return Value::FALSE;
+            }
+            if first.is_i32() || first.is_bool() || first.is_null() {
+                return Value::TRUE;
+            }
+            if first.is_f64() {
+                return bool_value(first.as_f64_unchecked().is_finite());
+            }
+            Value::EMPTY
+        }
+        Shortcut::NUMBER_IS_INTEGER => {
+            if argc == 0 {
+                return Value::FALSE;
+            }
+            if first.is_i32() {
+                return Value::TRUE;
+            }
+            if first.is_f64() {
+                let n = first.as_f64_unchecked();
+                return bool_value(n.is_finite() && n.trunc() == n);
+            }
+            Value::FALSE
+        }
+        Shortcut::NUMBER_IS_FINITE => {
+            if argc == 0 {
+                return Value::FALSE;
+            }
+            if first.is_i32() {
+                return Value::TRUE;
+            }
+            if first.is_f64() {
+                return bool_value(first.as_f64_unchecked().is_finite());
+            }
+            Value::FALSE
+        }
+        Shortcut::NUMBER_IS_NAN => {
+            bool_value(argc > 0 && first.is_f64() && first.as_f64_unchecked().is_nan())
+        }
+        _ => Value::EMPTY,
+    }
 }
 
 #[inline(always)]

@@ -18,6 +18,8 @@ use crate::{ElementsKind, Engine, eval_fresh};
 
 #[path = "parse_call_tests.rs"]
 mod parse_call_tests;
+#[path = "search_pred_tests.rs"]
+mod search_pred_tests;
 
 const COMPARE: &str = r#"
     const bad = [];

@@ -4,7 +4,7 @@
 
 use crate::builtins::date::cache as date_cache;
 use crate::builtins::regexp;
-use crate::builtins::{date_math, math_ops, number_ops};
+use crate::builtins::{date_math, math_ops, number_ops, string_ops};
 use crate::heap::ObjectKind;
 use crate::host::HostHooks;
 use crate::string::{BUFFER_PARENT, JsStringData};
@@ -13,6 +13,7 @@ use crate::vm::exception;
 use crate::vm::packed::Packed;
 use crate::vm::Vm;
 
+use super::parse::{flat_latin1, is_latin1_ws};
 use super::{Native, Shortcut, number};
 
 #[inline(always)]
@@ -254,28 +255,223 @@ pub(super) fn split_shortcut(vm: &mut Vm, this: Value, first: Value, second: Val
     crate::builtins::string::extra::split_cached(vm, input, sep, lim)
 }
 
-#[inline(never)]
-pub(super) fn string_index_of_shortcut(
+#[inline(always)]
+fn find_short_bytes(hay: &[u8], pat: &[u8]) -> Option<usize> {
+    let m = pat.len();
+    if m == 0 {
+        return Some(0);
+    }
+    if m > hay.len() {
+        return None;
+    }
+    if m == 1 {
+        return string_ops::find_byte(hay, pat[0]);
+    }
+    if hay.len() > 256 {
+        return string_ops::find_bytes(hay, pat);
+    }
+    let max_start = hay.len() - m;
+    let mut pos = 0usize;
+    let mut checks = 0u8;
+    while pos <= max_start {
+        let rel = string_ops::find_byte(&hay[pos..=max_start], pat[0])?;
+        let start = pos + rel;
+        if hay[start + m - 1] == pat[m - 1] && &hay[start..start + m] == pat {
+            return Some(start);
+        }
+        checks += 1;
+        if checks == 16 {
+            return string_ops::find_bytes(hay, pat);
+        }
+        pos = start + 1;
+    }
+    None
+}
+
+#[inline(always)]
+fn shortcut_position(argc: u8, second: Value, len: usize, default: usize) -> Option<usize> {
+    if argc <= 1 || second.is_undefined() {
+        return Some(default);
+    }
+    let n = second.as_i32()?;
+    Some((n.max(0) as usize).min(len))
+}
+
+fn string_find_shortcut(
+    vm: &mut Vm,
+    includes: bool,
+    argc: u8,
+    this: Value,
+    first: Value,
+    second: Value,
+) -> Value {
+    let (Some(hay_id), Some(pat_id)) = (this.as_string(), first.as_string()) else {
+        return Value::EMPTY;
+    };
+    let (found, start, end) = {
+        let Some(hay) = flat_latin1(&vm.heap.strings, hay_id) else {
+            return Value::EMPTY;
+        };
+        let Some(pat) = flat_latin1(&vm.heap.strings, pat_id) else {
+            return Value::EMPTY;
+        };
+        let Some(start) = shortcut_position(argc, second, hay.len(), 0) else {
+            return Value::EMPTY;
+        };
+        let found = find_short_bytes(&hay[start..], pat).map(|rel| start + rel);
+        let end = found.map_or(hay.len(), |index| index + pat.len());
+        (found, start, end)
+    };
+    if vm.fuel != u64::MAX && vm.charge_work(end.saturating_sub(start) as u64).is_err() {
+        return Value::EMPTY;
+    }
+    if includes {
+        super::bool_value(found.is_some())
+    } else {
+        Value::from_i32(found.map_or(-1, |i| i as i32))
+    }
+}
+
+fn string_starts_with_shortcut(
+    vm: &Vm,
+    argc: u8,
+    this: Value,
+    first: Value,
+    second: Value,
+) -> Value {
+    let (Some(hay_id), Some(pat_id)) = (this.as_string(), first.as_string()) else {
+        return Value::EMPTY;
+    };
+    let Some(hay) = flat_latin1(&vm.heap.strings, hay_id) else {
+        return Value::EMPTY;
+    };
+    let Some(pat) = flat_latin1(&vm.heap.strings, pat_id) else {
+        return Value::EMPTY;
+    };
+    let Some(start) = shortcut_position(argc, second, hay.len(), 0) else {
+        return Value::EMPTY;
+    };
+    if hay[start..].starts_with(pat) {
+        Value::TRUE
+    } else {
+        Value::FALSE
+    }
+}
+
+fn string_ends_with_shortcut(vm: &Vm, argc: u8, this: Value, first: Value, second: Value) -> Value {
+    let (Some(hay_id), Some(pat_id)) = (this.as_string(), first.as_string()) else {
+        return Value::EMPTY;
+    };
+    let Some(hay) = flat_latin1(&vm.heap.strings, hay_id) else {
+        return Value::EMPTY;
+    };
+    let Some(pat) = flat_latin1(&vm.heap.strings, pat_id) else {
+        return Value::EMPTY;
+    };
+    let Some(end) = shortcut_position(argc, second, hay.len(), hay.len()) else {
+        return Value::EMPTY;
+    };
+    if hay[..end].ends_with(pat) {
+        Value::TRUE
+    } else {
+        Value::FALSE
+    }
+}
+
+fn string_last_index_of_shortcut(
     vm: &mut Vm,
     argc: u8,
     this: Value,
     first: Value,
     second: Value,
 ) -> Value {
-    let (Some(id), Some(search)) = (this.as_string(), first.as_string()) else {
+    let (Some(hay_id), Some(pat_id)) = (this.as_string(), first.as_string()) else {
         return Value::EMPTY;
     };
-    let start = if argc <= 1 || second.is_undefined() {
-        0usize
-    } else if let Some(n) = second.as_i32() {
-        let len = vm.heap.strings.len(id) as usize;
-        (n.max(0) as usize).min(len)
-    } else {
+    let (found, prefix) = {
+        let Some(hay) = flat_latin1(&vm.heap.strings, hay_id) else {
+            return Value::EMPTY;
+        };
+        let Some(pat) = flat_latin1(&vm.heap.strings, pat_id) else {
+            return Value::EMPTY;
+        };
+        let Some(limit) = shortcut_position(argc, second, hay.len(), hay.len()) else {
+            return Value::EMPTY;
+        };
+        if pat.is_empty() {
+            return Value::from_i32(limit as i32);
+        }
+        if pat.len() > hay.len() {
+            return Value::from_i32(-1);
+        }
+        let prefix = hay.len().min(limit.saturating_add(pat.len()));
+        let found = if pat.len() == 1 {
+            string_ops::rfind_byte(&hay[..prefix], pat[0])
+        } else {
+            string_ops::rfind_bytes(&hay[..prefix], pat)
+        };
+        (found, prefix)
+    };
+    if vm.fuel != u64::MAX
+        && vm
+            .charge_work(prefix.saturating_sub(found.unwrap_or(0)) as u64)
+            .is_err()
+    {
+        return Value::EMPTY;
+    }
+    Value::from_i32(found.map_or(-1, |i| i as i32))
+}
+
+fn string_trim_shortcut(vm: &mut Vm, this: Value) -> Value {
+    let Some(id) = this.as_string() else {
         return Value::EMPTY;
     };
-    match crate::builtins::string::search_forward(vm, id, search, start) {
-        Ok(found) => Value::from_i32(found.map_or(-1, |index| index as i32)),
-        Err(_) => Value::EMPTY,
+    let (start, end, len) = {
+        let Some(bytes) = flat_latin1(&vm.heap.strings, id) else {
+            return Value::EMPTY;
+        };
+        let mut start = 0usize;
+        while start < bytes.len() && is_latin1_ws(bytes[start]) {
+            start += 1;
+        }
+        let mut end = bytes.len();
+        while end > start && is_latin1_ws(bytes[end - 1]) {
+            end -= 1;
+        }
+        (start, end, bytes.len())
+    };
+    if start == 0 && end == len {
+        return this;
+    }
+    if start == end {
+        return Value::from_string(StringId::EMPTY);
+    }
+    Value::from_string(
+        vm.heap
+            .strings
+            .slice(id, start as u32, (end - start) as u32),
+    )
+}
+
+#[inline(never)]
+pub(super) fn string_search_shortcut(
+    vm: &mut Vm,
+    shortcut: Shortcut,
+    argc: u8,
+    this: Value,
+    first: Value,
+    second: Value,
+) -> Value {
+    match shortcut {
+        Shortcut::STRING_INDEX_OF => string_find_shortcut(vm, false, argc, this, first, second),
+        Shortcut::STRING_INCLUDES => string_find_shortcut(vm, true, argc, this, first, second),
+        Shortcut::STRING_STARTS_WITH => string_starts_with_shortcut(vm, argc, this, first, second),
+        Shortcut::STRING_ENDS_WITH => string_ends_with_shortcut(vm, argc, this, first, second),
+        Shortcut::STRING_LAST_INDEX_OF => {
+            string_last_index_of_shortcut(vm, argc, this, first, second)
+        }
+        Shortcut::STRING_TRIM => string_trim_shortcut(vm, this),
+        _ => Value::EMPTY,
     }
 }
 

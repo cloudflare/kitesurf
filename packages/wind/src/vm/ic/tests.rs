@@ -571,3 +571,113 @@ fn frozen_and_sealed_shaped_prototypes_keep_accessor_pairs() {
     assert!(engine.realm().vm.heap.shape_of(object_proto).is_dynamic());
     assert!(engine.realm().vm.heap.shape_of(function_proto).is_dynamic());
 }
+
+#[test]
+fn own_shortcut_direct_calls_gc_invalidation_and_demotion() {
+    let mut engine = Engine::new().expect("engine");
+    let source = r#"(() => {
+        var o = {}, arr = [1, 2];
+        var acc = 0;
+        for (var i = 0; i < 6; i++) {
+            acc += Date.now() >= 0 ? 1 : 0;
+            acc += Math.floor(i + 0.7);
+            acc += Object.keys(o).length;
+            acc += Number.isInteger(i) ? 1 : 0;
+            acc += Number.isFinite(i) ? 1 : 0;
+            acc += Number.isNaN(i) ? 0 : 1;
+            acc += Array.isArray(arr) ? 1 : 0;
+        }
+        function fl(obj, x) { return obj.floor(x); }
+        var custom = { floor(x) { return x + 100; } };
+        var poly = [];
+        for (var j = 0; j < 8; j++) {
+            poly.push(fl(Math, 2.9));
+            poly.push(fl(custom, 2));
+        }
+        var savedFloor = Math.floor;
+        Math.floor = () => 99;
+        var floorMut = Math.floor(1.9);
+        Math.floor = savedFloor;
+        var floorRestored = Math.floor(2.9);
+        var savedNow = Date.now;
+        Date.now = () => 1234;
+        var nowMut = Date.now();
+        Date.now = savedNow;
+        var nowRestored = Date.now() >= 0;
+        var savedIsInteger = Number.isInteger;
+        Number.isInteger = () => false;
+        var intMut = Number.isInteger(1);
+        Number.isInteger = savedIsInteger;
+        var intRestored = Number.isInteger(1);
+        var savedFiniteDesc = Object.getOwnPropertyDescriptor(Number, "isFinite");
+        Object.defineProperty(Number, "isFinite", {
+            configurable: true,
+            get() { return () => 77; },
+        });
+        var finiteMut = Number.isFinite(1);
+        Object.defineProperty(Number, "isFinite", savedFiniteDesc);
+        var finiteRestored = Number.isFinite(1);
+        return [
+            acc > 0,
+            poly.every((v, i) => v === (i % 2 === 0 ? 2 : 102)),
+            floorMut, floorRestored, nowMut, nowRestored,
+            intMut, intRestored, finiteMut, finiteRestored,
+        ].join("|");
+    })()"#;
+    assert_eq!(
+        run(&mut engine, source),
+        "true|true|99|2|1234|true|false|true|77|true"
+    );
+
+    let mut engine = Engine::new().expect("engine");
+    assert_eq!(
+        run(
+            &mut engine,
+            "var M = Math; delete globalThis.Math; typeof Math"
+        ),
+        "undefined"
+    );
+    engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    assert_eq!(run(&mut engine, "M.floor(3.9)"), "3");
+    assert_eq!(
+        run(&mut engine, "globalThis.Math = M; Math.floor(3.9)"),
+        "3"
+    );
+
+    if !cfg!(feature = "gc_zeal") {
+        let mut engine = Engine::new().expect("engine");
+        run(
+            &mut engine,
+            r#"var o = {}, arr = [1, 2];
+               var custom = { floor(x) { return x + 100; } };
+               function fl(obj, x) { return obj.floor(x); }
+               function spinStatic(n) {
+                   var s = 0;
+                   for (var i = 0; i < n; i++) {
+                       s += Date.now() >= 0 ? 1 : 0;
+                       s += Math.floor(i + 0.7);
+                       s += Object.keys(o).length;
+                       s += Number.isInteger(i) ? 1 : 0;
+                       s += Number.isFinite(i) ? 1 : 0;
+                       s += Number.isNaN(i) ? 0 : 1;
+                       s += Array.isArray(arr) ? 1 : 0;
+                       s += fl(Math, 2.9) + fl(custom, 2);
+                   }
+                   return s;
+               }"#,
+        );
+        run(&mut engine, "spinStatic(4)");
+        engine
+            .realm_mut()
+            .vm
+            .collect_garbage(&mut crate::DefaultHost);
+        let read_before = total(Event::ReadMiss);
+        let builtin_before = total(Event::BuiltinCall);
+        run(&mut engine, "spinStatic(8)");
+        assert_eq!(total(Event::ReadMiss), read_before);
+        assert_eq!(total(Event::BuiltinCall), builtin_before);
+    }
+}

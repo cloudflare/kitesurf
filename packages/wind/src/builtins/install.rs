@@ -206,6 +206,10 @@ pub fn install_all(
     super::generator::capture_iterator_helpers(vm, host).expect("iterator helper intrinsics");
     super::console::install_console_builtins(vm);
     sync_global_object_properties(vm);
+    const STATIC_HOLDERS: [&str; 6] = ["Math", "Date", "Number", "String", "JSON", "Reflect"];
+    for (slot, name) in intrinsics.static_holders.iter_mut().zip(STATIC_HOLDERS) {
+        *slot = super::object::get_global(vm, name).and_then(Value::as_object);
+    }
     intrinsics
 }
 
