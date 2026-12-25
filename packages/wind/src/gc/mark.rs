@@ -25,6 +25,8 @@ use super::code::ReachedCode;
 #[path = "filtered.rs"]
 mod filtered;
 pub(crate) use filtered::FilteredEdges;
+#[path = "mark_full.rs"]
+mod mark_full;
 
 const PLAIN_MASK: u64 = (0xFF << 16) | (FLAG_EXOTIC as u64) | (FLAG_TRACE as u64);
 const PLAIN_ORDINARY: u64 = (ObjectKind::Ordinary as u64) << 16;
@@ -292,7 +294,11 @@ pub(super) fn drain(heap: &mut Heap, work: &mut Work) {
             slot: &mut guard,
             caller: work,
         };
-        drain_in(heap, restore.slot);
+        if restore.slot.full && heap.cells.len() >= mark_full::MIN_PREFETCH_GRANULES {
+            mark_full::drain_full_in(heap, restore.slot);
+        } else {
+            drain_in(heap, restore.slot);
+        }
     });
 }
 
