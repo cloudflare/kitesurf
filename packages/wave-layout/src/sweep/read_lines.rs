@@ -453,6 +453,7 @@ pub struct LineCache<'a> {
     text: RefCell<Option<TextContext>>,
     state: RefCell<CacheState>,
     maps: OnceCell<ParagraphMaps>,
+    transform: OnceCell<RecordTransform<'a>>,
 }
 
 impl<'a> LineCache<'a> {
@@ -473,6 +474,7 @@ impl<'a> LineCache<'a> {
             text: RefCell::new(None),
             state: RefCell::new(CacheState::default()),
             maps: OnceCell::new(),
+            transform: OnceCell::new(),
         }
     }
 
@@ -515,21 +517,23 @@ impl<'a> LineCache<'a> {
         })
     }
 
-    fn block_paragraphs(&self, piece: RecordPiece) -> Option<Vec<u32>> {
+    fn block_paragraphs(&self, piece: RecordPiece) -> Option<&[u32]> {
         let maps = self.paragraph_maps();
         if let Some(list) = maps.paragraphs.get(&piece.0) {
-            return Some(list.clone());
+            return Some(list.as_slice());
         }
         let node = self.view.node(piece)?;
-        Some(maps.by_node.get(&node).cloned().unwrap_or_default())
+        Some(maps.by_node.get(&node).map_or(&[][..], Vec::as_slice))
     }
 
     fn ensure(&self, index: u32) -> Result<(), Refusal> {
         {
             let mut state = self.state.borrow_mut();
             if state.entries.contains_key(&index) {
-                state.order.retain(|&key| key != index);
-                state.order.push(index);
+                if state.order.last() != Some(&index) {
+                    state.order.retain(|&key| key != index);
+                    state.order.push(index);
+                }
                 return Ok(());
             }
         }
@@ -604,12 +608,21 @@ impl<'a> LineCache<'a> {
 
     fn build_lines(&self, piece: RecordPiece, list: &[u32]) -> Option<LinesRef> {
         let state = self.state.borrow();
+        let mut capacity = (0usize, 0usize, 0usize, 0usize, 0usize);
+        for &paragraph in list {
+            let entry = state.entries.get(&paragraph)?;
+            capacity.0 += entry.lines.len();
+            capacity.1 += entry.items.len();
+            capacity.2 += entry.glyphs.len();
+            capacity.3 += entry.atomics.len();
+            capacity.4 += entry.lines.len();
+        }
         let mut out = LinesRef {
-            lines: Vec::new(),
-            items: Vec::new(),
-            glyphs: Vec::new(),
-            atomics: Vec::new(),
-            line_atomics: Vec::new(),
+            lines: Vec::with_capacity(capacity.0),
+            items: Vec::with_capacity(capacity.1),
+            glyphs: Vec::with_capacity(capacity.2),
+            atomics: Vec::with_capacity(capacity.3),
+            line_atomics: Vec::with_capacity(capacity.4),
         };
         for &paragraph in list {
             let entry = state.entries.get(&paragraph)?;
@@ -648,26 +661,16 @@ impl<'a> LineCache<'a> {
         Some(out)
     }
 
-    /// The lines of one block piece, built from the cache, for paint and LayoutView.
-    pub(crate) fn with_lines<R>(
-        &self,
-        piece: RecordPiece,
-        f: impl FnOnce(&LinesRef) -> R,
-    ) -> Option<R> {
-        let lines = self.lines_ref(piece)?;
-        Some(f(&lines))
-    }
-
     /// The lines of one block piece, owned by the caller.
     pub(crate) fn lines_ref(&self, piece: RecordPiece) -> Option<LinesRef> {
         if !usable(&self.view, piece) {
             return None;
         }
         let list = self.block_paragraphs(piece)?;
-        for &paragraph in &list {
+        for &paragraph in list {
             self.ensure(paragraph).ok()?;
         }
-        self.build_lines(piece, &list)
+        self.build_lines(piece, list)
     }
 
     fn block_of(&self, node: NodeId) -> Option<RecordPiece> {
@@ -733,8 +736,10 @@ impl<'a> LineCache<'a> {
         Some(f(shape))
     }
 
-    fn transform(&self) -> RecordTransform<'a> {
-        RecordTransform::new(self.view.doc, self.view, self.view.records, self.view.index)
+    fn transform(&self) -> &RecordTransform<'a> {
+        self.transform.get_or_init(|| {
+            RecordTransform::new(self.view.doc, self.view, self.view.records, self.view.index)
+        })
     }
 
     /// The record piece whose lines hold the node, when its paragraph has lines.
@@ -880,7 +885,7 @@ impl<'a> LineCache<'a> {
         let list = self.block_paragraphs(piece)?;
         let mut text_hit = None;
         let mut box_hit = None;
-        for paragraph in list {
+        for &paragraph in list {
             if self.ensure(paragraph).is_err() {
                 continue;
             }
@@ -945,7 +950,7 @@ impl<'a> LineCache<'a> {
     ) -> Option<(f32, (NodeId, usize))> {
         let list = self.block_paragraphs(piece)?;
         let mut nearest: Option<(f32, (NodeId, usize))> = None;
-        for paragraph in list {
+        for &paragraph in list {
             if self.ensure(paragraph).is_err() {
                 continue;
             }
@@ -1033,7 +1038,7 @@ impl<'a> LineCache<'a> {
             return None;
         }
         let list = self.block_paragraphs(piece)?;
-        for paragraph in list {
+        for &paragraph in list {
             self.ensure(paragraph).ok()?;
             let (ox, dy) = paragraph_shift(&self.view, piece, paragraph)?;
             let state = self.state.borrow();
@@ -1182,18 +1187,24 @@ impl<'a> RecordRead<'a> {
         scroll: &ScrollState,
     ) -> Option<Vec<PhysicalRect>> {
         let view = self.view();
+        let cache = self.record_line_cache();
         let mut rects = Vec::new();
-        if self.doc.element(node).is_some() {
-            if let Some(piece) = view.first_piece(node) {
-                if view.style_node(piece).is_some_and(|id| id == node) {
-                    let transform = RecordTransform::new(self.doc, view, self.records, self.index);
-                    if let Some(rect) = transform.absolute_border_rect(piece, scroll) {
-                        rects.push(rect);
-                    }
-                }
+        let element_piece = self.doc.element(node).and_then(|_| {
+            let piece = view.first_piece(node)?;
+            view.style_node(piece)
+                .is_some_and(|id| id == node)
+                .then_some(piece)
+        });
+        if let Some(piece) = element_piece {
+            let rect = match cache {
+                Some(cache) => cache.transform().absolute_border_rect(piece, scroll),
+                None => self.transform(view).absolute_border_rect(piece, scroll),
+            };
+            if let Some(rect) = rect {
+                rects.push(rect);
             }
         }
-        if let Some(cache) = self.record_line_cache() {
+        if let Some(cache) = cache {
             if let Some(lines) = cache.node_line_rects(node, scroll) {
                 rects.extend(lines);
             }

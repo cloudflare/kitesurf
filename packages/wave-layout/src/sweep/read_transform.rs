@@ -4,6 +4,8 @@
 
 //! Transforms and sticky offsets read from the sweep's records, beside the old answers.
 
+use std::cell::OnceCell;
+
 use smallvec::SmallVec;
 use wave_dom::{Document, NodeId};
 
@@ -66,7 +68,7 @@ pub(crate) struct RecordTransform<'a> {
     view: RecordView<'a>,
     records: &'a Records,
     index: &'a NodeIndex,
-    rare: Vec<Rare>,
+    rare: OnceCell<Vec<Rare>>,
     root: Option<FragmentId>,
 }
 
@@ -80,19 +82,17 @@ impl<'a> RecordTransform<'a> {
         let root = view
             .root()
             .and_then(|piece| FragmentId::from_index(piece.0));
-        let mut out = Self {
+        Self {
             doc,
             view,
             records,
             index,
-            rare: Vec::new(),
+            rare: OnceCell::new(),
             root,
-        };
-        out.build_rare();
-        out
+        }
     }
 
-    fn build_rare(&mut self) {
+    fn build_rare(&self) -> Vec<Rare> {
         let mut rare = Vec::new();
         for (id, block) in self.records.blocks.live() {
             if block.flags & (RECORD_ISLAND | RECORD_ANONYMOUS) != 0 {
@@ -124,7 +124,11 @@ impl<'a> RecordTransform<'a> {
                 sticky: constraint,
             });
         }
-        self.rare = rare;
+        rare
+    }
+
+    fn rare_entries(&self) -> &[Rare] {
+        self.rare.get_or_init(|| self.build_rare())
     }
 
     fn piece(&self, id: FragmentId) -> RecordPiece {
@@ -141,10 +145,11 @@ impl<'a> RecordTransform<'a> {
     }
 
     fn rare(&self, id: FragmentId) -> Option<&Rare> {
-        self.rare
+        let entries = self.rare_entries();
+        entries
             .binary_search_by_key(&id, |entry| entry.id)
             .ok()
-            .map(|index| &self.rare[index])
+            .map(|index| &entries[index])
     }
 
     fn parent(&self, id: FragmentId) -> Option<FragmentId> {
@@ -343,7 +348,16 @@ impl<'a> RecordTransform<'a> {
     }
 
     fn has_perspective(&self) -> bool {
-        self.rare.iter().any(|entry| entry.perspective.is_some())
+        self.rare_entries()
+            .iter()
+            .any(|entry| entry.perspective.is_some())
+    }
+
+    /// Whether any record carries a transform or perspective effect.
+    pub(crate) fn has_any_transform(&self) -> bool {
+        self.rare_entries()
+            .iter()
+            .any(|entry| entry.transform.is_some() || entry.perspective.is_some())
     }
 
     fn client_rect(
@@ -983,7 +997,7 @@ impl<'a> RecordTransform<'a> {
             .and_then(FragmentId::from_index)
             .filter(|&fid| self.is_sticky_id(fid))
             .or_else(|| {
-                self.rare.iter().find_map(|entry| {
+                self.rare_entries().iter().find_map(|entry| {
                     let id = entry.id;
                     (entry.sticky.is_some() && self.node(id) == Some(node)).then_some(id)
                 })
@@ -1127,7 +1141,7 @@ impl<'a> RecordTransform<'a> {
     }
 
     pub(crate) fn sticky_nodes(&self) -> Vec<(RecordPiece, Option<NodeId>)> {
-        self.rare
+        self.rare_entries()
             .iter()
             .filter(|entry| entry.sticky.is_some())
             .map(|entry| (self.piece(entry.id), self.node(entry.id)))

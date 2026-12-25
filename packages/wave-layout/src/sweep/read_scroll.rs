@@ -4,7 +4,7 @@
 
 //! Overflow and scroll answers read from the sweep's records, beside the old FragmentTree answers.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 
 use smallvec::SmallVec;
 use wave_dom::Document;
@@ -17,7 +17,7 @@ use super::record::{
     BlockRecord, ParagraphRecord, NO_RECORD, RECORD_ATOMIC, RECORD_CUT, RECORD_DEAD,
     RECORD_FLOATS_IN, RECORD_ISLAND, RECORD_POSITIONED,
 };
-use super::styles::Styles;
+use super::styles::{Styles, StylesCache};
 use super::walk::Records;
 use crate::box_builder::{is_replaced_tag, shows_alt_text};
 use crate::fc::block::relative_offset;
@@ -28,8 +28,7 @@ use crate::fragment::FragmentTree;
 use crate::geometry::{Direction, PhysicalEdges, PhysicalRect, PhysicalSize, WritingMode};
 use crate::query;
 use crate::style_extract::{
-    BoxStyle, DisplayMode, FlexDirection, FlexWrap, FloatSide, LengthPctAuto, OverflowMode,
-    PositionKind,
+    BoxStyle, DisplayMode, FlexDirection, FlexWrap, LengthPctAuto, OverflowMode, PositionKind,
 };
 use crate::FragmentId;
 use wave_dom::NodeId;
@@ -38,14 +37,7 @@ use wave_dom::NodeId;
 struct Facts {
     border: PhysicalEdges,
     padding: PhysicalEdges,
-    overflow_x: OverflowMode,
-    overflow_y: OverflowMode,
-    clips_paint: bool,
-    contain_cb: bool,
     direction: Direction,
-    position: PositionKind,
-    float: FloatSide,
-    transform: Option<[f32; 6]>,
 }
 
 #[path = "read_scroll_lines.rs"]
@@ -58,7 +50,9 @@ pub(crate) struct ScrollView<'a, 't> {
     view: RecordView<'a>,
     finder: RefCell<Option<LineFinder<'t>>>,
     band: RefCell<Band>,
-    ink: InkAnswers<'a>,
+    ink: OnceCell<InkAnswers<'a>>,
+    paragraph_index: OnceCell<Vec<(u32, u32)>>,
+    styles: RefCell<Option<Box<StylesCache>>>,
 }
 
 fn refused(block: &BlockRecord) -> bool {
@@ -97,15 +91,42 @@ impl<'a, 't> ScrollView<'a, 't> {
         view: RecordView<'a>,
         finder: Option<LineFinder<'t>>,
     ) -> Self {
-        let ink = InkAnswers::new(doc, records, view);
         Self {
             doc,
             records,
             view,
             finder: RefCell::new(finder),
             band: RefCell::new(Band::default()),
-            ink,
+            ink: OnceCell::new(),
+            paragraph_index: OnceCell::new(),
+            styles: RefCell::new(None),
         }
+    }
+
+    fn ink(&self) -> &InkAnswers<'a> {
+        self.ink
+            .get_or_init(|| InkAnswers::new(self.doc, self.records, self.view))
+    }
+
+    fn paragraph_index(&self) -> &[(u32, u32)] {
+        self.paragraph_index.get_or_init(|| {
+            let mut index: Vec<(u32, u32)> = self
+                .records
+                .paragraphs
+                .iter()
+                .enumerate()
+                .map(|(at, paragraph)| (paragraph.block, at as u32))
+                .collect();
+            index.sort_unstable();
+            index
+        })
+    }
+
+    fn has_paragraph(&self, id: u32) -> bool {
+        let index = self.paragraph_index();
+        let start = index.partition_point(|&(block, _)| block < id);
+        let end = index.partition_point(|&(block, _)| block <= id);
+        start != end
     }
 
     pub(crate) fn new(
@@ -132,14 +153,7 @@ impl<'a, 't> ScrollView<'a, 't> {
         Some(Facts {
             border: edges.border,
             padding: edges.padding,
-            overflow_x: style.overflow_x,
-            overflow_y: style.overflow_y,
-            clips_paint: style.clips_paint_contain(),
-            contain_cb: style.has_contain_cb(),
             direction: style.direction,
-            position: style.position,
-            float: style.float,
-            transform: style.transform(),
         })
     }
 
@@ -228,15 +242,17 @@ impl<'a, 't> ScrollView<'a, 't> {
         if self.replaced(piece.0)? {
             return Some(false);
         }
-        let facts = self.facts(piece.0)?;
+        let style = self.view.style(piece.0)?;
         let scrolls =
-            facts.overflow_x != OverflowMode::Visible || facts.overflow_y != OverflowMode::Visible;
+            style.overflow_x != OverflowMode::Visible || style.overflow_y != OverflowMode::Visible;
+        let clips_paint = style.clips_paint_contain();
+        let contain_cb = style.has_contain_cb();
         Some(if self.inline_mode(piece.0)? {
-            scrolls || facts.clips_paint
+            scrolls || clips_paint
         } else if self.body_propagates(piece.0) {
-            facts.clips_paint || facts.contain_cb
+            clips_paint || contain_cb
         } else {
-            scrolls || facts.clips_paint || facts.contain_cb
+            scrolls || clips_paint || contain_cb
         })
     }
 
@@ -251,8 +267,8 @@ impl<'a, 't> ScrollView<'a, 't> {
         if block.flags & RECORD_POSITIONED == 0 {
             return Some(false);
         }
-        let facts = self.facts(piece.0)?;
-        if facts.position != PositionKind::Fixed {
+        let style = self.view.style(piece.0)?;
+        if style.position != PositionKind::Fixed {
             return Some(false);
         }
         let parent = self.records.blocks.get(block.parent)?;
@@ -279,14 +295,15 @@ impl<'a, 't> ScrollView<'a, 't> {
         let is_root = self.records.blocks.get(id)?.parent == NO_RECORD;
         for &child in positioned {
             let block = *self.records.blocks.get(child)?;
-            let facts = self.facts(child)?;
-            if !matches!(facts.position, PositionKind::Absolute | PositionKind::Fixed) {
+            let style = self.view.style(child)?;
+            let position = style.position;
+            if !matches!(position, PositionKind::Absolute | PositionKind::Fixed) {
                 continue;
             }
-            if facts.position == PositionKind::Fixed && is_root {
+            if position == PositionKind::Fixed && is_root {
                 continue;
             }
-            let transformed = facts.transform.is_some()
+            let transformed = style.transform().is_some()
                 || self
                     .live_fragment(RecordPiece(child))
                     .and_then(|(id, tree)| tree.transform(id))
@@ -358,7 +375,7 @@ impl<'a, 't> ScrollView<'a, 't> {
             (margin_x, margin_y),
             shift,
         );
-        let ink = self.ink.ink(RecordPiece(child))?;
+        let ink = self.ink().ink(RecordPiece(child))?;
         let ink_parent = query::rect(
             child_block.x + ink.x,
             child_block.y + ink.y,
@@ -374,8 +391,9 @@ impl<'a, 't> ScrollView<'a, 't> {
         block: &BlockRecord,
         facts: &Facts,
         style: &BoxStyle,
+        flow: &[u32],
+        positioned: &[u32],
     ) -> Option<PhysicalSize> {
-        let (flow, positioned) = self.direct_children(id)?;
         let vertical = style.writing_mode.is_vertical();
         let reverse_x = if vertical {
             matches!(
@@ -405,7 +423,7 @@ impl<'a, 't> ScrollView<'a, 't> {
             (0.0, 0.0)
         };
         let (mut max_x, mut max_y) = (block.width, block.height);
-        for child in flow {
+        for &child in flow {
             let cb = *self.records.blocks.get(child)?;
             let child_style = self.view.style(child)?;
             if child_style.position == PositionKind::Relative && has_percent_inset(child_style) {
@@ -419,7 +437,7 @@ impl<'a, 't> ScrollView<'a, 't> {
             max_y = max_y.max(bottom.max(bottom - rel.1 + margin.bottom + end_y));
         }
         let mut scroll = physical_size(max_x, max_y);
-        self.expand_positioned(id, &mut scroll, &positioned)?;
+        self.expand_positioned(id, &mut scroll, positioned)?;
         Some(scroll)
     }
 
@@ -429,8 +447,9 @@ impl<'a, 't> ScrollView<'a, 't> {
         block: &BlockRecord,
         facts: &Facts,
         style: &BoxStyle,
+        flow: &[u32],
+        positioned: &[u32],
     ) -> Option<PhysicalSize> {
-        let (flow, positioned) = self.direct_children(id)?;
         let content_w = self.content_width(block, facts);
         let is_row = matches!(
             style.flex_direction(),
@@ -440,7 +459,7 @@ impl<'a, 't> ScrollView<'a, 't> {
         let scroll_end = ScrollEnd::new(style, facts.padding.right, facts.padding.bottom);
         let height_basis = self.parent_height_basis(id, facts);
         let (mut max_x, mut max_y, mut min_x, mut min_y) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-        for child in flow {
+        for &child in flow {
             let (size, ink) =
                 self.flow_child_extent(child, scroll_end, false, (content_w, height_basis))?;
             let cb = *self.records.blocks.get(child)?;
@@ -449,7 +468,7 @@ impl<'a, 't> ScrollView<'a, 't> {
             min_x = min_x.min(ink.x).min(cb.x);
             min_y = min_y.min(ink.y).min(cb.y);
         }
-        for child in positioned {
+        for &child in positioned {
             let cb = *self.records.blocks.get(child)?;
             let margin = self.view.margin(RecordPiece(child))?;
             max_x = max_x.max(cb.x + cb.width + margin.right);
@@ -480,10 +499,11 @@ impl<'a, 't> ScrollView<'a, 't> {
         block: &BlockRecord,
         facts: &Facts,
         style: &BoxStyle,
+        flow: &[u32],
+        positioned: &[u32],
     ) -> Option<PhysicalSize> {
-        let inline = self.inline_mode(id)?;
-        let (flow, positioned) = self.direct_children(id)?;
         let paragraphs = self.paragraphs(id);
+        let inline = self.inline_mode_with(flow, !paragraphs.is_empty())?;
         if flow.is_empty() && !positioned.is_empty() {
             return None;
         }
@@ -507,17 +527,17 @@ impl<'a, 't> ScrollView<'a, 't> {
         }
         let mut scroll = physical_size(block.width, block.height);
         if inline {
-            for (index, paragraph) in paragraphs {
+            for &(index, paragraph) in &paragraphs {
                 let (extent, _) = self.paragraph_extent(index, &paragraph, block, facts)?;
                 scroll.width = scroll.width.max(extent.width);
                 scroll.height = scroll.height.max(extent.height);
             }
-            for child in flow {
+            for &child in flow {
                 let child_block = *self.records.blocks.get(child)?;
                 scroll.width = scroll.width.max(child_block.x + child_block.width);
                 scroll.height = scroll.height.max(child_block.y + child_block.height);
             }
-            self.expand_positioned(id, &mut scroll, &positioned)?;
+            self.expand_positioned(id, &mut scroll, positioned)?;
             return Some(scroll);
         }
         let body = self.body_propagates(id);
@@ -534,12 +554,12 @@ impl<'a, 't> ScrollView<'a, 't> {
         };
         let height_basis = self.parent_height_basis(id, facts);
         let (mut max_x, mut max_y, mut min_x) = (0.0f32, 0.0f32, 0.0f32);
-        for (index, paragraph) in paragraphs {
+        for &(index, paragraph) in &paragraphs {
             let (extent, _) = self.paragraph_extent(index, &paragraph, block, facts)?;
             max_x = max_x.max(extent.width);
             max_y = max_y.max(extent.height);
         }
-        for child in flow {
+        for &child in flow {
             let (size, _ink) =
                 self.flow_child_extent(child, scroll_end, reverse_x, (content_w, height_basis))?;
             let cb = *self.records.blocks.get(child)?;
@@ -552,7 +572,7 @@ impl<'a, 't> ScrollView<'a, 't> {
         }
         scroll.width = max_x.max(block.width) - min_x.min(0.0);
         scroll.height = max_y.max(block.height);
-        self.expand_positioned(id, &mut scroll, &positioned)?;
+        self.expand_positioned(id, &mut scroll, positioned)?;
         Some(scroll)
     }
 
@@ -597,7 +617,7 @@ impl<'a, 't> ScrollView<'a, 't> {
             return None;
         }
         let (flow, positioned) = self.direct_children(id)?;
-        let has_paragraph = self.records.paragraphs.iter().any(|p| p.block == id);
+        let has_paragraph = self.has_paragraph(id);
         if flow.is_empty() && positioned.is_empty() && !has_paragraph {
             return None;
         }
@@ -612,12 +632,12 @@ impl<'a, 't> ScrollView<'a, 't> {
         }
         let result = match style.display {
             DisplayMode::Grid | DisplayMode::InlineGrid => {
-                self.scroll_grid(id, &block, &facts, style)
+                self.scroll_grid(id, &block, &facts, style, &flow, &positioned)
             }
             DisplayMode::Flex | DisplayMode::InlineFlex => {
-                self.scroll_flex(id, &block, &facts, style)
+                self.scroll_flex(id, &block, &facts, style, &flow, &positioned)
             }
-            _ => self.scroll_flow(id, &block, &facts, style),
+            _ => self.scroll_flow(id, &block, &facts, style, &flow, &positioned),
         }?;
         if block.flags & crate::sweep::record::RECORD_FLOATS_IN != 0
             && (result.width != block.width || result.height != block.height)
@@ -633,7 +653,7 @@ impl<'a, 't> ScrollView<'a, 't> {
     }
 
     pub(crate) fn ink_overflow(&self, piece: RecordPiece) -> Option<PhysicalRect> {
-        let ink = self.ink.ink(piece)?;
+        let ink = self.ink().ink(piece)?;
         let block = self.records.blocks.get(piece.0)?;
         if ink == border_rect(block) {
             let size = self.rounded_size(piece)?;

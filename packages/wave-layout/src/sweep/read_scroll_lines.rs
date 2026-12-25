@@ -8,31 +8,40 @@ use super::*;
 use crate::query;
 use crate::sweep::read_ink::border_rect;
 use crate::sweep::read_transform::{content_of, physical_size};
+use crate::style_extract::FloatSide;
 
 impl<'a, 't> ScrollView<'a, 't> {
     pub(super) fn paragraphs(&self, id: u32) -> SmallVec<[(u32, ParagraphRecord); 4]> {
-        self.records
-            .paragraphs
-            .iter()
-            .enumerate()
-            .filter(|(_, paragraph)| paragraph.block == id)
-            .map(|(index, paragraph)| (index as u32, *paragraph))
-            .collect()
+        let index = self.paragraph_index();
+        let start = index.partition_point(|&(block, _)| block < id);
+        let end = index.partition_point(|&(block, _)| block <= id);
+        let mut out = SmallVec::new();
+        for &(_, paragraph) in &index[start..end] {
+            if let Some(record) = self.records.paragraphs.get(paragraph) {
+                out.push((paragraph, *record));
+            }
+        }
+        out
     }
 
     /// Whether the old engine lays this block's contents out as lines directly on its box.
     pub(super) fn inline_mode(&self, id: u32) -> Option<bool> {
         let (children, _) = self.direct_children(id)?;
-        let has_paragraph = self.records.paragraphs.iter().any(|p| p.block == id);
+        let has_paragraph = self.has_paragraph(id);
+        self.inline_mode_with(&children, has_paragraph)
+    }
+
+    /// Whether the block is inline-mode, given its flow children and paragraph presence.
+    pub(super) fn inline_mode_with(&self, children: &[u32], has_paragraph: bool) -> Option<bool> {
         let (mut has_block, mut has_atomic, mut has_float) = (false, false, false);
-        for child in children {
+        for &child in children {
             let flags = self.records.blocks.get(child)?.flags;
             if flags & RECORD_ATOMIC != 0 {
                 has_atomic = true;
                 continue;
             }
-            let facts = self.facts(child)?;
-            if facts.float != FloatSide::None {
+            let style = self.view.style(child)?;
+            if style.float != FloatSide::None {
                 has_float = true;
             } else {
                 has_block = true;
@@ -72,7 +81,10 @@ impl<'a, 't> ScrollView<'a, 't> {
         let mut band = self.band.borrow_mut();
         let mut finder = self.finder.borrow_mut();
         let finder = finder.as_mut()?;
-        let mut styles = Styles::new(self.doc);
+        let mut styles = match self.styles.borrow_mut().take() {
+            Some(cache) => Styles::with_cache(self.doc, *cache),
+            None => Styles::new(self.doc),
+        };
         band.shape(
             self.doc,
             &mut styles,
@@ -81,6 +93,7 @@ impl<'a, 't> ScrollView<'a, 't> {
             index,
             index + 1,
         );
+        *self.styles.borrow_mut() = Some(Box::new(styles.into_cache()));
         let (scroll, ink) = band.extent(index)?;
         let delta = paragraph.y - content_y;
         Some((

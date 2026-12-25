@@ -29,7 +29,7 @@ use crate::geometry::{
 };
 use crate::query::{self, ScrollMetrics, ScrollState};
 use crate::style_extract::{
-    extract_box_style, AlignValue, BoxStyle, DisplayMode, FloatSide, PositionKind,
+    extract_box_style, AlignValue, BoxStyle, DisplayMode, FloatSide, LengthPct, PositionKind,
 };
 use crate::view::{Edges, RecordRead, Rounded};
 use crate::FragmentId;
@@ -208,13 +208,34 @@ impl super::RecordLayout {
 #[derive(Debug)]
 pub(crate) struct ReadStyles {
     slots: Vec<OnceCell<Option<Arc<BoxStyle>>>>,
+    paragraph_blocks: OnceCell<Vec<(u32, NodeId)>>,
 }
 
 impl ReadStyles {
     pub(crate) fn new(records: &Records) -> Self {
         let mut slots = Vec::with_capacity(records.blocks.len() as usize);
         slots.resize_with(records.blocks.len() as usize, OnceCell::new);
-        Self { slots }
+        Self {
+            slots,
+            paragraph_blocks: OnceCell::new(),
+        }
+    }
+
+    /// Blocks holding paragraphs with their node, sorted by block id for binary search.
+    fn paragraph_blocks(&self, records: &Records) -> &[(u32, NodeId)] {
+        self.paragraph_blocks.get_or_init(|| {
+            let mut list: Vec<(u32, NodeId)> = records
+                .paragraphs
+                .iter()
+                .filter_map(|paragraph| {
+                    let block = records.blocks.get(paragraph.block)?;
+                    Some((paragraph.block, block.node))
+                })
+                .collect();
+            list.sort_unstable();
+            list.dedup();
+            list
+        })
     }
 
     pub(super) fn style<'s>(
@@ -436,13 +457,30 @@ impl<'a> RecordView<'a> {
     }
 
     fn next_sibling_with(&self, piece: RecordPiece, skip_positioned: bool) -> Option<RecordPiece> {
-        let parent = self.parent(piece)?;
-        let mut after = false;
-        for child in self.children_with(parent, skip_positioned) {
-            if after {
-                return Some(child);
+        let skipped = RECORD_DEAD
+            | if skip_positioned {
+                RECORD_POSITIONED
+            } else {
+                0
+            };
+        let block = self.records.blocks.get(piece.0)?;
+        if block.flags & skipped != 0 {
+            return None;
+        }
+        let parent = block.parent;
+        if parent == NO_RECORD || piece.0 <= parent {
+            return None;
+        }
+        let parent_end = self.records.blocks.get(parent)?.end;
+        let mut next = block.end.max(piece.0.saturating_add(1));
+        while next < parent_end {
+            let sibling = self.records.blocks.get(next)?;
+            let index = next;
+            next = sibling.end.max(next + 1);
+            if sibling.flags & skipped != 0 {
+                continue;
             }
-            after = child.0 == piece.0;
+            return Some(RecordPiece(index));
         }
         None
     }
@@ -533,23 +571,16 @@ impl<'a> RecordView<'a> {
     pub(crate) fn has_lines(&self, piece: RecordPiece) -> Option<bool> {
         let block = self.block(piece)?;
         let end = block.end.max(piece.0 + 1);
-        let paragraphs = &self.records.paragraphs;
-        for index in 0..paragraphs.len() {
-            let Some(paragraph) = paragraphs.get(index) else {
-                continue;
-            };
-            let inside = paragraph.block > piece.0 && paragraph.block < end;
-            let anonymous = inside
-                && self
-                    .records
-                    .blocks
-                    .get(paragraph.block)
-                    .is_some_and(|other| other.node == block.node);
-            if paragraph.block == piece.0 || anonymous {
-                return Some(true);
-            }
+        let list = self.styles.paragraph_blocks(self.records);
+        let after = list.partition_point(|&(id, _)| id <= piece.0);
+        if after > 0 && list[after - 1].0 == piece.0 {
+            return Some(true);
         }
-        Some(false)
+        let stop = list.partition_point(|&(id, _)| id < end);
+        let anonymous = list
+            .get(after..stop)
+            .is_some_and(|entries| entries.iter().any(|&(_, node)| node == block.node));
+        Some(anonymous)
     }
 
     pub(crate) fn is_live(&self, piece: RecordPiece) -> bool {
@@ -574,6 +605,9 @@ impl<'a> RecordView<'a> {
 
     /// Top captions sit above a row, group or cell, which stores its offset from the table top.
     fn caption_offset(&self, child: u32, parent: u32) -> f32 {
+        let Some(offset) = self.records.captions.get(parent).copied() else {
+            return 0.0;
+        };
         let section = self.style(child).is_some_and(|style| {
             matches!(
                 style.display,
@@ -585,7 +619,7 @@ impl<'a> RecordView<'a> {
             )
         });
         if section {
-            self.records.captions.get(parent).copied().unwrap_or(0.0)
+            offset
         } else {
             0.0
         }
@@ -641,7 +675,7 @@ impl<'a> RecordView<'a> {
         let end_limit = first.end.max(start.0 + 1);
         let mut index = start.0;
         let mut origin = parent.into_origin();
-        let mut stack: Vec<(u32, Origin)> = Vec::new();
+        let mut stack: SmallVec<[(u32, Origin); 16]> = SmallVec::new();
         while index < end_limit {
             let Some(block) = self.records.blocks.get(index) else {
                 break;
@@ -700,24 +734,32 @@ impl<'a> RecordView<'a> {
 
     pub(crate) fn edges(&self, piece: RecordPiece) -> Option<Edges> {
         let style = self.style(piece.0)?;
-        let basis = self.containing_width(piece.0);
-        let resolved = resolve_edges(style, basis, WritingMode::HorizontalTb, Direction::Ltr);
         let physical = |edges: [f32; 4]| PhysicalEdges {
             top: edges[0],
             right: edges[1],
             bottom: edges[2],
             left: edges[3],
         };
-        let border = self
-            .records
-            .borders
-            .get(piece.0)
-            .copied()
-            .unwrap_or_else(|| physical(resolved.border));
-        Some(Edges {
-            border,
-            padding: physical(resolved.padding),
-        })
+        let padding = style.padding();
+        let stored = self.records.borders.get(piece.0).copied();
+        let (border, padding) = if padding
+            .iter()
+            .all(|value| matches!(value, LengthPct::Px(_)))
+        {
+            let px = padding.map(|value| match value {
+                LengthPct::Px(px) => px.max(0.0),
+                _ => 0.0,
+            });
+            let border =
+                stored.unwrap_or_else(|| physical(style.border.map(|value| value.max(0.0))));
+            (border, physical(px))
+        } else {
+            let basis = self.containing_width(piece.0);
+            let resolved = resolve_edges(style, basis, WritingMode::HorizontalTb, Direction::Ltr);
+            let border = stored.unwrap_or_else(|| physical(resolved.border));
+            (border, physical(resolved.padding))
+        };
+        Some(Edges { border, padding })
     }
 
     fn specified_margins(&self, style: &BoxStyle, basis: f32) -> PhysicalEdges {
@@ -851,8 +893,9 @@ impl<'a> RecordRead<'a> {
         RecordView::new(self.doc, self.styles, self.records, self.index, None)
     }
 
-    fn transform(&self, view: RecordView<'a>) -> RecordTransform<'a> {
-        RecordTransform::new(self.doc, view, self.records, self.index)
+    pub(super) fn transform(&self, view: RecordView<'a>) -> &RecordTransform<'a> {
+        self.transform
+            .get_or_init(|| RecordTransform::new(self.doc, view, self.records, self.index))
     }
 
     /// The box kind of a record piece, from its node, style and children.
@@ -927,10 +970,8 @@ impl<'a> RecordRead<'a> {
         let view = self.view();
         let transform = self.transform(view);
         let root = RecordPiece(start);
-        let mut stack: Vec<(RecordPiece, [f32; 6])> = view
-            .all_children(root)
-            .map(|child| (child, start_matrix))
-            .collect();
+        let mut stack: SmallVec<[(RecordPiece, [f32; 6]); 16]> = SmallVec::new();
+        stack.extend(view.all_children(root).map(|child| (child, start_matrix)));
         while let Some((piece, outer)) = stack.pop() {
             let Some(Rounded(rect)) = view.border_box(piece) else {
                 continue;
@@ -958,6 +999,9 @@ impl<'a> RecordRead<'a> {
         scroll_view: &ScrollView<'_, '_>,
     ) -> (f32, f32) {
         let transform = self.transform(view);
+        if !transform.has_any_transform() {
+            return (0.0, 0.0);
+        }
         let mut max_x = 0.0f32;
         let mut max_y = 0.0f32;
         let mut has_transform = false;

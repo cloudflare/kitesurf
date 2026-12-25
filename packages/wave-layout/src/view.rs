@@ -21,6 +21,7 @@ use crate::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
 use crate::query::{self, RunText, ScrollState};
 use crate::sweep::read::{NodeIndex, ReadStyles, RecordChildren, RecordPiece, RecordView};
 use crate::sweep::read_lines::LinesRef;
+use crate::sweep::read_transform::RecordTransform;
 use crate::sweep::walk::Records;
 use crate::{BoxId, FragmentId, LayoutEngine};
 pub use crate::sweep::read_lines::LineCache;
@@ -38,6 +39,7 @@ pub struct RecordRead<'a> {
     pub(crate) index: &'a NodeIndex,
     pub(crate) line_cache: Option<LineCache<'a>>,
     pub(crate) borrowed_lines: OnceCell<Vec<OnceCell<Option<LinesRef>>>>,
+    pub(crate) transform: OnceCell<RecordTransform<'a>>,
 }
 
 #[derive(Clone, Copy)]
@@ -110,7 +112,11 @@ macro_rules! record_flag {
 
 /// Lines of a piece from records, fragments, or nothing.
 enum LinesIter<'a> {
-    Records(std::vec::IntoIter<Line<'a>>),
+    Records {
+        view: LayoutView<'a>,
+        lines: LinesRef,
+        index: usize,
+    },
     Fragments {
         tree: &'a FragmentTree,
         lines: &'a [LineBox],
@@ -124,7 +130,22 @@ impl<'a> Iterator for LinesIter<'a> {
 
     fn next(&mut self) -> Option<Line<'a>> {
         match self {
-            Self::Records(inner) => inner.next(),
+            Self::Records { view, lines, index } => {
+                let at = *index;
+                let line = lines.lines.get(at)?;
+                let (rect, baseline) = (line.rect, line.baseline);
+                let start = line.item_start as usize;
+                let end = start.saturating_add(line.item_len as usize);
+                *index += 1;
+                let items = lines.items.get(start..end).unwrap_or_default();
+                let view = *view;
+                let items = view.view_line_items(lines, at, items);
+                Some(Line {
+                    rect,
+                    baseline,
+                    items: LineItems::Owned(items),
+                })
+            }
             Self::Fragments {
                 tree,
                 lines,
@@ -437,6 +458,7 @@ impl LayoutEngine {
             index,
             line_cache,
             borrowed_lines: OnceCell::new(),
+            transform: OnceCell::new(),
         })
     }
 
@@ -922,13 +944,11 @@ impl<'a> LayoutView<'a> {
     /// that has no line cache.
     pub fn record_lines(self, piece: Piece, cache: &LineCache<'_>) -> Option<ViewLines> {
         let id = self.record_piece(piece)?.0;
-        cache.with_lines(RecordPiece(id), |lines| self.view_lines_of(lines))
-    }
-
-    fn view_lines_of(self, lines: &LinesRef) -> ViewLines {
+        let mut lines = cache.lines_ref(RecordPiece(id))?;
+        let glyphs = std::mem::take(&mut lines.glyphs);
         let mut out = ViewLines {
             lines: Vec::with_capacity(lines.lines.len()),
-            glyphs: lines.glyphs.clone(),
+            glyphs,
         };
         for (index, line) in lines.lines.iter().enumerate() {
             let start = line.item_start as usize;
@@ -944,14 +964,16 @@ impl<'a> LayoutView<'a> {
                 items,
             });
         }
-        out
+        Some(out)
     }
 
     fn view_line_items(self, lines: &LinesRef, index: usize, items: &[LineItem]) -> Vec<ViewItem> {
-        let mut out: Vec<ViewItem> = items.iter().map(|item| view_item(item, 0)).collect();
         let (from, len) = lines.line_atomics.get(index).copied().unwrap_or((0, 0));
         let (from, to) = (from as usize, from as usize + len as usize);
-        for atomic in lines.atomics.get(from..to).unwrap_or_default() {
+        let atomics = lines.atomics.get(from..to).unwrap_or_default();
+        let mut out: Vec<ViewItem> = Vec::with_capacity(items.len() + atomics.len());
+        out.extend(items.iter().map(|item| view_item(item, 0)));
+        for atomic in atomics {
             let Some(piece) = atomic.node.and_then(|node| self.first_piece(node)) else {
                 continue;
             };
@@ -962,28 +984,6 @@ impl<'a> LayoutView<'a> {
             });
         }
         out
-    }
-
-    fn record_lines_owned(self, piece: Piece) -> Option<Vec<Line<'a>>> {
-        let id = piece.record()?;
-        let cache = self.read?.record_line_cache()?;
-        cache.with_lines(RecordPiece(id), |lines| {
-            lines
-                .lines
-                .iter()
-                .enumerate()
-                .map(|(index, line)| {
-                    let start = line.item_start as usize;
-                    let end = start.saturating_add(line.item_len as usize);
-                    let items = lines.items.get(start..end).unwrap_or_default();
-                    Line {
-                        rect: line.rect,
-                        baseline: line.baseline,
-                        items: LineItems::Owned(self.view_line_items(lines, index, items)),
-                    }
-                })
-                .collect()
-        })
     }
 
     /// The pseudo-element that generated `piece`'s box or wraps it, from records or boxes.
@@ -1221,8 +1221,18 @@ impl<'a> LayoutView<'a> {
 
     #[inline]
     pub fn lines(self, piece: Piece) -> impl Iterator<Item = Line<'a>> + 'a {
-        if let Some(lines) = self.record_lines_owned(piece) {
-            return LinesIter::Records(lines.into_iter());
+        if let Some(id) = piece.record() {
+            if let Some(lines) = self
+                .read
+                .and_then(|read| read.record_line_cache())
+                .and_then(|cache| cache.lines_ref(RecordPiece(id)))
+            {
+                return LinesIter::Records {
+                    view: self,
+                    lines,
+                    index: 0,
+                };
+            }
         }
         let offset = self.record_offset();
         let lines = match self.fragment(piece) {
@@ -1832,14 +1842,13 @@ struct RecordHitBuckets {
 }
 
 fn record_paint_children(view: LayoutView<'_>, piece: Piece) -> SmallVec<[Piece; 8]> {
-    let all: SmallVec<[Piece; 16]> = view.children(piece).collect();
     let mut out: SmallVec<[Piece; 8]> = SmallVec::new();
-    for &child in &all {
+    for child in view.children(piece) {
         if !view.is_positioned(child) {
             out.push(child);
         }
     }
-    for &child in &all {
+    for child in view.children(piece) {
         if view.is_positioned(child) {
             out.push(child);
         }
