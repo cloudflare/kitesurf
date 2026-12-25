@@ -117,6 +117,7 @@ const SHAPE_ALL_CONFIGURABLE: u8 = 1 << 0;
 const SHAPE_HAS_TO_STRING_TAG: u8 = 1 << 1;
 const SHAPE_HAS_CALLEE: u8 = 1 << 2;
 const SHAPE_ALL_PLAIN_DATA: u8 = 1 << 3;
+const SHAPE_HAS_TO_PRIMITIVE: u8 = 1 << 4;
 
 /// One node of the hidden-class transition tree.
 #[derive(Debug)]
@@ -285,6 +286,16 @@ impl ShapeTable {
         self.shapes
             .get(shape.0 as usize)
             .is_none_or(|s| s.flags & (SHAPE_HAS_TO_STRING_TAG | SHAPE_HAS_CALLEE) != 0)
+    }
+
+    /// Returns `true` when `shape` may override ToPrimitive or `Object.prototype.toString`.
+    /// Missing shapes are treated as dirty so callers take the general lookup path.
+    #[inline(always)]
+    pub(crate) fn has_custom_to_primitive(&self, shape: ShapeId) -> bool {
+        const MASK: u8 = SHAPE_HAS_TO_PRIMITIVE | SHAPE_HAS_TO_STRING_TAG | SHAPE_HAS_CALLEE;
+        self.shapes
+            .get(shape.0 as usize)
+            .is_none_or(|s| s.flags & MASK != 0)
     }
 
     /// Returns the property count when every property of dynamic `shape` has default
@@ -641,6 +652,13 @@ impl ShapeTable {
         }
         if parent_flags & SHAPE_HAS_CALLEE != 0 || atom == Atom::CALLEE {
             flags_byte |= SHAPE_HAS_CALLEE;
+        }
+        if parent_flags & SHAPE_HAS_TO_PRIMITIVE != 0
+            || atom == Atom::VALUE_OF
+            || atom == Atom::TO_STRING
+            || atom == Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_PRIMITIVE)
+        {
+            flags_byte |= SHAPE_HAS_TO_PRIMITIVE;
         }
         if parent_flags & SHAPE_ALL_PLAIN_DATA != 0
             && flags == PropertyFlags::DEFAULT
