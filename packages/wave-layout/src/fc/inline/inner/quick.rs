@@ -5304,22 +5304,6 @@ fn break_line<I: QItemSource + ?Sized>(
     let mut tail = 0.0f32;
     let mut flags = 0u32;
     let mut plan_height = strut;
-    let edge_hangs_fn: fn(&I, usize, f32, usize, bool, &mut (usize, usize)) -> (bool, bool) =
-        edge_hangs::<I>;
-    let wrap_here_fn: fn(
-        &I,
-        usize,
-        usize,
-        bool,
-        bool,
-        f32,
-        bool,
-        f32,
-        BreakPos,
-        usize,
-        f32,
-        &mut LineState,
-    ) -> bool = wrap_here::<I>;
     'lines: while index < len {
         let (chunk, _) = items.chunk(index, len - index);
         for item in items.chunk_iter(&chunk) {
@@ -5343,7 +5327,7 @@ fn break_line<I: QItemSource + ?Sized>(
                     if matters {
                         let breaks_at_prev = (flags & FLAG_PREV_BREAK) != 0;
                         if over {
-                            if std::hint::black_box(wrap_here_fn)(
+                            if wrap_here(
                                 items,
                                 index,
                                 start,
@@ -5396,7 +5380,7 @@ fn break_line<I: QItemSource + ?Sized>(
                 continue;
             }
             let (hangs, eligible) = if matches!(kind, Kind::EdgeStart | Kind::EdgeEnd) {
-                std::hint::black_box(edge_hangs_fn)(items, index, tail, len, wrap, &mut gap)
+                edge_hangs(items, index, tail, len, wrap, &mut gap)
             } else {
                 (false, wrap)
             };
@@ -5429,7 +5413,7 @@ fn break_line<I: QItemSource + ?Sized>(
                     last_break
                 };
                 if over {
-                    if std::hint::black_box(wrap_here_fn)(
+                    if wrap_here(
                         items,
                         index,
                         start,
