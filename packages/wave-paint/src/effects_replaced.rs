@@ -541,8 +541,10 @@ fn paint_mask_layer<S: MaskPaintSink>(sink: &mut S, layer: &MaskLayerSpec, bound
     }
 }
 
-/// Resolve the element's CSS mask into concrete layers for painting.
+/// Resolve the element's CSS mask into concrete layers for painting. The cheap "no mask" check
+/// stays inline so a box without one never marshals the rectangles or the return slot.
 #[allow(clippy::too_many_arguments)]
+#[inline]
 pub fn extract_mask_spec(
     cv: &ComputedValues,
     node: Option<NodeId>,
@@ -557,6 +559,32 @@ pub fn extract_mask_spec(
     if !has_mask_image(cv) {
         return None;
     }
+    extract_mask_layers(
+        cv,
+        node,
+        border_rect,
+        padding_rect,
+        content_rect,
+        radii,
+        border,
+        padding,
+        provider,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn extract_mask_layers(
+    cv: &ComputedValues,
+    node: Option<NodeId>,
+    border_rect: PhysicalRect,
+    padding_rect: PhysicalRect,
+    content_rect: PhysicalRect,
+    radii: [CornerRadius; 4],
+    border: PhysicalEdges,
+    padding: PhysicalEdges,
+    provider: Option<&dyn PaintResourceProvider>,
+) -> Option<MaskSpec> {
     let svg = cv.get_svg();
     let current = cv.get_inherited_text().color;
     let mut layers = Vec::with_capacity(svg.mask_image.0.len());

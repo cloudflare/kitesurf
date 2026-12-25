@@ -79,13 +79,19 @@ pub(crate) fn split_selected<'g>(
     if selected.start >= selected.end {
         return [(glyphs, false), (&[], false), (&[], false)];
     }
-    let is_selected = |glyph: &PaintGlyph| {
+    let mut first = glyphs.len();
+    let mut last = glyphs.len();
+    for (index, glyph) in glyphs.iter().enumerate() {
         let end = glyph.source_end.max(glyph.source_start.saturating_add(1));
-        (glyph.source_start as usize) < selected.end && end as usize > selected.start
-    };
-    let first = glyphs.iter().position(is_selected).unwrap_or(glyphs.len());
-    let last = glyphs.iter().rposition(is_selected);
-    let last = last.map_or(first, |last| last + 1);
+        let hit = (glyph.source_start as usize) < selected.end && end as usize > selected.start;
+        if !hit {
+            continue;
+        }
+        if first == glyphs.len() {
+            first = index;
+        }
+        last = index + 1;
+    }
     [
         (&glyphs[..first], false),
         (&glyphs[first..last], true),

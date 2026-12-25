@@ -116,6 +116,8 @@ impl ChildIndex {
             return index;
         };
         let mut stack = vec![first];
+        // Collected first so the map is built with one exact reservation, not a rehash chain.
+        let mut indexed: Vec<(Piece, ParentIndex)> = Vec::new();
         loop {
             let next = stack.last_mut().and_then(|top| {
                 let child = top.next?;
@@ -138,11 +140,10 @@ impl ChildIndex {
                 parent.bottom = parent.bottom.max(frame.bottom);
             }
             if frame.spans.len() >= INDEX_CHILD_THRESHOLD {
-                index
-                    .parents
-                    .insert(frame.id, ParentIndex::new(frame.spans));
+                indexed.push((frame.id, ParentIndex::new(frame.spans)));
             }
         }
+        index.parents = indexed.into_iter().collect();
         index
     }
 }
