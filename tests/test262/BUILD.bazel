@@ -3,8 +3,27 @@ load(":defs.bzl", "test262_results")
 
 test262_results(
     name = "results",
+    quick_shards = 8,
     revision = "d86b2294eb0a17eaa281ff12c73c473ec864c72f",
     shards = 128,
+    tags = ["manual"],
+)
+
+filegroup(
+    name = "quick_results",
+    srcs = [":results"],
+    output_group = "quick",
+    tags = ["manual"],
+)
+
+# A sample of the suite for checking one change. Run `gate` before a release.
+py_test(
+    name = "quick_gate",
+    size = "small",
+    srcs = ["gate.py"],
+    args = ["--sample", "$(rootpath expectations.txt)", "$(rootpaths :quick_results)"],
+    data = ["expectations.txt", ":quick_results"],
+    main = "gate.py",
     tags = ["manual"],
 )
 

@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 
 
-def check(expectations, *reports):
+def check(expectations, *reports, sample=False):
     cases = {}
     for report in reports:
         shard = json.loads(Path(report).read_text())
@@ -23,6 +23,9 @@ def check(expectations, *reports):
     )
     expected = Path(expectations).read_text().splitlines(keepends=True)
     actual = [f"total {len(cases)}\n"]
+    if sample:
+        expected = [line for line in expected if line.split(maxsplit=1)[1].strip() in cases]
+        actual = []
     actual.extend(f"{status} {name}\n" for name, status in sorted(cases.items()) if status != "O")
     if expected != actual:
         sys.stderr.writelines(difflib.unified_diff(expected, actual, "expected", "observed", n=0))
@@ -33,4 +36,6 @@ def check(expectations, *reports):
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "--sample":
+        sys.exit(check(*sys.argv[2:], sample=True))
     sys.exit(check(*sys.argv[1:]))

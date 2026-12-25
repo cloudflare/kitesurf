@@ -30,12 +30,17 @@ def _impl(ctx):
             toolchain = None,
         )
         reports.append(out)
-    return [DefaultInfo(files = depset(reports))]
+    # Tests are spread over the shards by hash, so the first few are a fair sample of the suite.
+    return [
+        DefaultInfo(files = depset(reports)),
+        OutputGroupInfo(quick = depset(reports[:ctx.attr.quick_shards])),
+    ]
 
 test262_results = rule(
     implementation = _impl,
     attrs = {
         "shards": attr.int(mandatory = True),
+        "quick_shards": attr.int(mandatory = True),
         "revision": attr.string(mandatory = True),
         "_driver": attr.label(default = ":test262.py", allow_single_file = True),
         "_archive": attr.label(default = "@test262//file", allow_single_file = True),
