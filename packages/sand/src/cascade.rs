@@ -1482,6 +1482,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             };
             matched.push((idx, hops));
         }
+        canonical_matched(&mut matched);
         let container_chain = self.container_chain_id;
         let post_cacheable = self.hints.is_empty() && matched.len() <= 64;
         let post_hash = post_match_hash(
@@ -1881,6 +1882,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             };
             matched.push((idx, hops));
         }
+        canonical_matched(&mut matched);
         let has_content = matched.iter().any(|&(idx, _)| {
             index
                 .rules
@@ -2331,9 +2333,9 @@ fn gather_bucket_candidates<D: DomView>(
     let buckets = query.buckets;
     let node = query.node;
     let filter = query.filter;
-    let mut buckets_added = 0u32;
+    let mut seen = SeenBuckets::default();
     if query.is_root {
-        extend_bucket(out, &buckets.root_rules, &mut buckets_added);
+        extend_bucket(out, &buckets.root_rules);
     }
     if !buckets.tag_ranges.is_empty() {
         if let Some(tag) = dom.tag_name(node) {
@@ -2345,111 +2347,88 @@ fn gather_bucket_candidates<D: DomView>(
             } else {
                 tag
             };
-            extend_bucket(out, buckets.rules_for_tag(atoms, lower), &mut buckets_added);
+            extend_bucket(out, buckets.rules_for_tag(atoms, lower));
         }
     }
     if !buckets.id_ranges.is_empty() {
         if let Some(id) = dom.id_str(node) {
-            extend_bucket(out, buckets.rules_for_id(atoms, id), &mut buckets_added);
+            extend_bucket(out, buckets.rules_for_id(atoms, id));
         }
     }
     if !buckets.class_ranges.is_empty() {
         dom.for_each_class(node, &mut |class| {
-            extend_bucket(
-                out,
-                buckets.rules_for_class(atoms, class),
-                &mut buckets_added,
-            );
+            seen.add(out, buckets.rules_for_class(atoms, class));
         });
     }
     if !buckets.attr_ranges.is_empty() || !buckets.by_attr.is_empty() {
         let used_attr_buckets = dom.for_each_attr_name(node, |attr| {
             with_ascii_lower(attr, |lower| {
-                extend_bucket(
-                    out,
-                    buckets.rules_for_attr(atoms, lower),
-                    &mut buckets_added,
-                );
+                seen.add(out, buckets.rules_for_attr(atoms, lower));
             });
         });
         if !used_attr_buckets {
-            extend_bucket(out, &buckets.by_attr, &mut buckets_added);
+            extend_bucket(out, &buckets.by_attr);
         }
     }
-    let universal_start = out.len();
-    extend_bucket(out, buckets.universal_rules(), &mut buckets_added);
-    let anc_start = out.len();
+    extend_bucket(out, buckets.universal_rules());
     for &(idx, mask) in buckets.universal_anc_rules() {
         if filter.matches_mask(mask) {
             out.push(idx);
         }
     }
-    if out.len() > anc_start {
-        buckets_added += 1;
-    }
-    if buckets_added > 1 && out.len() > 1 {
-        sort_candidates(out, universal_start);
-    }
-}
-
-/// Largest candidate list the merge path handles; longer lists sort outright.
-const CANDIDATE_MERGE_LIMIT: usize = 64;
-
-/// Candidates arrive as ascending runs with the universal and ancestor rules last. Sorting the
-/// head and merging keeps the ascending order the post-match key relies on. Longer lists sort.
-fn sort_candidates(out: &mut Candidates, tail_start: usize) {
-    if out.len() > CANDIDATE_MERGE_LIMIT {
+    if seen.overflow {
         out.sort_unstable();
         out.dedup();
-        return;
     }
-    let all: &mut [u32] = out;
-    let len = all.len();
-    let (head, tail) = all.split_at_mut(tail_start.min(len));
-    head.sort_unstable();
-    if !tail.windows(2).all(|pair| pair[0] <= pair[1]) {
-        tail.sort_unstable();
-    }
-    let mut merged = [0u32; CANDIDATE_MERGE_LIMIT];
-    let (mut count, mut head_pos, mut tail_pos) = (0usize, 0usize, 0usize);
-    while head_pos < head.len() || tail_pos < tail.len() {
-        let next = match (head.get(head_pos), tail.get(tail_pos)) {
-            (Some(&left), Some(&right)) if left <= right => {
-                head_pos += 1;
-                left
-            }
-            (Some(_), Some(&right)) => {
-                tail_pos += 1;
-                right
-            }
-            (Some(&left), None) => {
-                head_pos += 1;
-                left
-            }
-            (None, Some(&right)) => {
-                tail_pos += 1;
-                right
-            }
-            (None, None) => break,
-        };
-        let duplicate = count.checked_sub(1).and_then(|last| merged.get(last)) == Some(&next);
-        if !duplicate {
-            if let Some(slot) = merged.get_mut(count) {
-                *slot = next;
-                count += 1;
-            }
-        }
-    }
-    out.clear();
-    out.extend_from_slice(merged.get(..count).unwrap_or(&[]));
 }
 
-fn extend_bucket(out: &mut Candidates, bucket: &[u32], buckets_added: &mut u32) {
+const SEEN_BUCKET_LIMIT: usize = 8;
+
+/// Bucket slices already added for one element, so a repeated class token adds one bucket once.
+#[derive(Default)]
+struct SeenBuckets {
+    ptrs: [usize; SEEN_BUCKET_LIMIT],
+    len: usize,
+    overflow: bool,
+}
+
+impl SeenBuckets {
+    /// Appends a bucket once. When the table overflows the caller sorts and dedups instead.
+    fn add(&mut self, out: &mut Candidates, bucket: &[u32]) {
+        if bucket.is_empty() {
+            return;
+        }
+        let key = bucket.as_ptr() as usize;
+        for &known in self.ptrs.iter().take(self.len) {
+            if known == key {
+                return;
+            }
+        }
+        match self.ptrs.get_mut(self.len) {
+            Some(slot) => {
+                *slot = key;
+                self.len += 1;
+            }
+            None => self.overflow = true,
+        }
+        out.extend_from_slice(bucket);
+    }
+}
+
+/// Canonical matched order: ascending rule index with duplicates removed, so the post-match
+/// cache key and the winner order do not depend on the bucket visit order.
+fn canonical_matched(matched: &mut SmallVec<[(u32, u16); 16]>) {
+    if !matched.is_sorted_by_key(|entry| entry.0) {
+        matched.sort_unstable();
+    }
+    matched.dedup_by_key(|entry| entry.0);
+}
+
+fn extend_bucket(out: &mut Candidates, bucket: &[u32]) {
     if bucket.is_empty() {
         return;
     }
     out.extend_from_slice(bucket);
-    *buckets_added += 1;
 }
 
 fn has_element_sibling<D: DomView>(dom: &D, node: NodeId, forward: bool) -> bool {
@@ -3368,20 +3347,94 @@ mod tests {
     }
 
     #[test]
-    fn sort_candidates_merges_runs_and_sorts_long_lists() {
-        let mut out: Candidates = [9u32, 3, 3, 7, 1, 5, 5, 11].into_iter().collect();
-        sort_candidates(&mut out, 4);
-        assert_eq!(out.as_slice(), &[1u32, 3, 5, 7, 9, 11][..]);
-        let mut short: Candidates = [4u32, 2, 9, 6, 1].into_iter().collect();
-        sort_candidates(&mut short, 2);
-        assert_eq!(short.as_slice(), &[1u32, 2, 4, 6, 9][..]);
-        let limit = CANDIDATE_MERGE_LIMIT as u32;
-        let mut long: Candidates = (0..limit + 2).rev().collect();
-        long.push(0);
-        let tail_start = long.len() - 1;
-        sort_candidates(&mut long, tail_start);
-        let sorted: Vec<u32> = (0..limit + 2).collect();
-        assert_eq!(long.as_slice(), sorted.as_slice());
+    fn canonical_matched_sorts_and_dedups_rule_indexes() {
+        let mixed_items = [(7u32, 0u16), (2, 1), (7, 0), (5, 2)];
+        let mut mixed: SmallVec<[(u32, u16); 16]> = mixed_items.into_iter().collect();
+        canonical_matched(&mut mixed);
+        assert_eq!(mixed.as_slice(), &[(2u32, 1u16), (5, 2), (7, 0)][..]);
+        let ascending_items = [(1u32, 0u16), (1, 0), (3, 2)];
+        let mut ascending: SmallVec<[(u32, u16); 16]> = ascending_items.into_iter().collect();
+        canonical_matched(&mut ascending);
+        assert_eq!(ascending.as_slice(), &[(1u32, 0u16), (3, 2)][..]);
+        let mut empty: SmallVec<[(u32, u16); 16]> = SmallVec::new();
+        canonical_matched(&mut empty);
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn equal_specificity_rules_resolve_to_the_last_rule_across_buckets() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let el = element(&mut dom, root, "div", &[("id", "i"), ("class", "c b a")]);
+        let css = "* { margin-top: 1px; } \
+                   div { margin-top: 2px; } \
+                   .a { margin-top: 3px; } \
+                   #i { margin-top: 4px; } \
+                   .b { margin-top: 5px; } \
+                   .c { margin-top: 6px; } \
+                   * { padding-top: 1px; } \
+                   div { padding-top: 2px; } \
+                   .a { padding-top: 3px; } \
+                   .b { padding-top: 4px; } \
+                   .c { padding-top: 5px; }";
+        let styles = resolve(&dom, "", &[css]);
+        let boxed = computed(&styles, el);
+        assert_eq!(boxed.margin[0], LengthPctAuto::Px(4.0));
+        let padding = styles.pool.rare_layout(boxed.rare_layout).padding;
+        assert_eq!(padding[0], LengthPct::Px(5.0));
+    }
+
+    #[test]
+    fn repeated_class_tokens_match_each_rule_once() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let plain = element(&mut dom, root, "div", &[("class", "a b")]);
+        let repeated = element(&mut dom, root, "div", &[("class", "a b a b a b a b")]);
+        let tokens = format!("a b {}", "a b ".repeat(64));
+        let long = element(&mut dom, root, "div", &[("class", tokens.trim())]);
+        let css = ".a { color: #ff0000; } \
+                   .b { color: #00ff00; } \
+                   :is(.a, .b) { margin-top: 7px; }";
+        let styles = resolve(&dom, "", &[css]);
+        for node in [plain, repeated, long] {
+            assert_eq!(color_of(&styles, node), Rgba8::rgba(0, 255, 0, 255));
+            assert_eq!(computed(&styles, node).margin[0], LengthPctAuto::Px(7.0));
+        }
+    }
+
+    #[test]
+    fn many_distinct_class_buckets_still_dedup_candidates() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let names: Vec<String> = (0..12).map(|i| format!("c{i}")).collect();
+        let tokens = format!("{} c0 c1", names.join(" "));
+        let el = element(&mut dom, root, "div", &[("class", tokens.as_str())]);
+        let css = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| format!(".{name} {{ margin-top: {i}px; }}"))
+            .collect::<Vec<String>>()
+            .join(" ");
+        let styles = resolve(&dom, "", &[css.as_str()]);
+        assert_eq!(computed(&styles, el).margin[0], LengthPctAuto::Px(11.0));
+    }
+
+    #[test]
+    fn pseudo_element_keeps_source_order_with_repeated_class_tokens() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let el = element(&mut dom, root, "div", &[("class", "x btn x btn")]);
+        let css = ".btn::before { content: \"a\"; color: #ff0000; } \
+                   .x::before { content: \"b\"; color: #00ff00; }";
+        let styles = resolve(&dom, "", &[css]);
+        let before = styles
+            .pseudo_style_for(el.as_usize(), PseudoElement::Before)
+            .unwrap();
+        let boxed = *styles.pool.get(before);
+        let color = styles.pool.paint(boxed.paint).color;
+        assert_eq!(color, Rgba8::rgba(0, 255, 0, 255));
+        let extra = styles.pool.cssom_extra(boxed.cssom_extra);
+        assert_eq!(extra.content.as_deref(), Some("\"b\""));
     }
 
     #[test]
