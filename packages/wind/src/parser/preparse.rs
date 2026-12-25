@@ -849,6 +849,24 @@ impl Parser<'_> {
             let (body, strict, span) = self.parse_function_body_block()?;
             return Ok((body, strict, span, false, false));
         }
+        if let Some((had_use_strict, body_span, skip_refs)) =
+            self.try_preparse_body(start, min, params, name, can_be_iife)?
+        {
+            return Ok((Range::EMPTY, had_use_strict, body_span, true, skip_refs));
+        }
+        let (body, strict, span) = self.parse_function_body_block()?;
+        Ok((body, strict, span, false, false))
+    }
+
+    #[inline(never)]
+    fn try_preparse_body(
+        &mut self,
+        start: u32,
+        min: u32,
+        params: &FormalParams,
+        name: Option<(Atom, Span)>,
+        can_be_iife: bool,
+    ) -> PResult<Option<(bool, Span, bool)>> {
         let prev = prev_punct_before_fn(self.source, start);
         if prev == PrevPunct::Immediate
             || (min > 1 && prev == PrevPunct::NumericColon)
@@ -859,8 +877,7 @@ impl Parser<'_> {
                 can_be_iife && prev != PrevPunct::ColonOrComma,
             )
         {
-            let (body, strict, span) = self.parse_function_body_block()?;
-            return Ok((body, strict, span, false, false));
+            return Ok(None);
         }
         let cp = self.checkpoint();
         let skip_refs = !self.is_module
@@ -887,12 +904,11 @@ impl Parser<'_> {
                 && !self.has_direct_eval
                 && !self.has_private =>
             {
-                Ok((Range::EMPTY, had_use_strict, body_span, true, skip_refs))
+                Ok(Some((had_use_strict, body_span, skip_refs)))
             }
             _ => {
                 self.restore_checkpoint(cp);
-                let (body, strict, span) = self.parse_function_body_block()?;
-                Ok((body, strict, span, false, false))
+                Ok(None)
             }
         }
     }

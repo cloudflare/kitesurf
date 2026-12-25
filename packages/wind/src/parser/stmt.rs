@@ -68,7 +68,7 @@ impl Parser<'_> {
     ) -> Result<(SmallVec<[StmtId; 8]>, bool), JsError> {
         let mut stmts: SmallVec<[StmtId; 8]> = SmallVec::new();
         let mut in_prologue = allow_directives;
-        let mut directive_spans: SmallVec<[Span; 4]> = SmallVec::new();
+        let mut directive_spans: Vec<Span> = Vec::new();
         let mut had_use_strict = false;
         loop {
             if self.at_eof() || (stop_at_brace && self.at_punct(Punct::RBrace)) {
@@ -94,6 +94,8 @@ impl Parser<'_> {
     }
 
     /// Turns on strict mode and rejects earlier directives that strict code does not allow.
+    #[cold]
+    #[inline(never)]
     #[optimize(size)]
     fn enter_strict(&mut self, directives: &[Span]) -> Result<(), JsError> {
         if self.strict {
@@ -403,6 +405,7 @@ impl Parser<'_> {
             .push_stmt(StmtKind::While { test, body }, Span::new(start, end)))
     }
 
+    #[inline(never)]
     #[optimize(size)]
     fn parse_do_while_statement(&mut self) -> Result<StmtId, JsError> {
         let start = self.expect_kw(Kw::Do)?.start;
@@ -579,6 +582,7 @@ impl Parser<'_> {
         }))
     }
 
+    #[inline(never)]
     #[optimize(size)]
     fn parse_throw_statement(&mut self) -> Result<StmtId, JsError> {
         let start = self.expect_kw(Kw::Throw)?.start;
@@ -595,6 +599,7 @@ impl Parser<'_> {
             .push_stmt(StmtKind::Throw { arg }, Span::new(start, self.prev_end)))
     }
 
+    #[inline(never)]
     #[optimize(size)]
     fn parse_return_statement(&mut self) -> Result<StmtId, JsError> {
         if !self.ctx.allow_return {
@@ -675,6 +680,7 @@ impl Parser<'_> {
         Ok(())
     }
 
+    #[inline(never)]
     #[optimize(size)]
     fn parse_with_statement(&mut self) -> Result<StmtId, JsError> {
         if self.strict {

@@ -9,8 +9,8 @@ use crate::compiler::bytecode::*;
 use crate::compiler::emit::{Compiler, FixupKind};
 use crate::compiler::expr::unwrap_paren;
 use crate::compiler::scope::{
-    analyze_for_decl_lexicals, analyze_lexicals, collect_block_lexicals, expr_references_any,
-    pattern_names, BindingKind, LexDecl, LexDecls, NameList, Resolved,
+    analyze_for_decl_lexicals, analyze_lexicals, expr_references_any, pattern_names, BindingKind,
+    LexDecl, LexDecls, NameList, Resolved,
 };
 use crate::parser::PError as JsError;
 use crate::error::{ErrorKind, Span};
@@ -255,6 +255,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[inline(never)]
     #[optimize(size)]
     fn enter_lexical_scope(
         &mut self,
@@ -311,6 +312,22 @@ impl<'a> Compiler<'a> {
         self.pop_scope_frame();
     }
 
+    fn block_has_scope_decls(arena: &AstArena, stmts: &[StmtId]) -> bool {
+        stmts.iter().any(|&stmt_id| {
+            if stmt_id.is_none() {
+                return false;
+            }
+            matches!(
+                arena.stmt(stmt_id).kind,
+                StmtKind::ClassDecl { .. } | StmtKind::FunctionDecl { .. }
+            ) || matches!(
+                arena.stmt(stmt_id).kind,
+                StmtKind::VarDecl { kind, .. } if kind != VarKind::Var
+            )
+        })
+    }
+
+    #[inline(never)]
     #[optimize(size)]
     fn compile_block_with(
         &mut self,
@@ -318,33 +335,11 @@ impl<'a> Compiler<'a> {
         span: Span,
         ctx: &mut Ctx,
     ) -> Result<(), JsError> {
-        let arena = self.arena;
-        let stmts = arena.stmt_items(body);
-        let using_entries = collect_using_stmt_entries(arena, stmts);
-        let mut decls = collect_block_lexicals(arena, stmts);
-        if decls.is_empty() && using_entries.is_empty() {
+        let stmts = self.arena.stmt_items(body);
+        if !Self::block_has_scope_decls(self.arena, stmts) {
             return self.compile_statements_with(stmts, ctx);
         }
-        let exit = self.enter_lexical_scope(stmts, &mut decls, span)?;
-        let using_enter = if using_entries.is_empty() {
-            None
-        } else {
-            Some(self.enter_using_scope(ctx, &using_entries, span)?)
-        };
-        let result = self.compile_statements_with(stmts, ctx);
-        let result = match using_enter {
-            Some(using_enter) if result.is_ok() => self.finish_using_scope(ctx, using_enter, span),
-            _ => result,
-        };
-        let terminated = stmts
-            .last()
-            .is_some_and(|&stmt| stmt_terminates(self.arena, stmt));
-        if terminated {
-            self.pop_scope_frame();
-        } else {
-            self.leave_lexical_scope(exit, span);
-        }
-        result
+        self.compile_scoped_block_with(stmts, span, ctx)
     }
 
     fn compile_stmt_with(&mut self, stmt_id: StmtId, ctx: &mut Ctx) -> Result<(), JsError> {
@@ -412,6 +407,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[inline(never)]
     #[optimize(size)]
     fn compile_var_decl(
         &mut self,
@@ -506,6 +502,7 @@ impl<'a> Compiler<'a> {
         result
     }
 
+    #[inline(never)]
     #[optimize(size)]
     fn compile_if(
         &mut self,
@@ -641,6 +638,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
     #[optimize(size)]
     fn compile_for_stmt(
         &mut self,
@@ -809,6 +807,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[inline(never)]
     #[optimize(size)]
     fn compile_for_in(
         &mut self,
@@ -963,6 +962,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[inline(never)]
     #[optimize(size)]
     fn compile_class_decl(&mut self, class: ClassId, span: Span) -> Result<(), JsError> {
         let name = self.arena.classes[class.0 as usize].name;

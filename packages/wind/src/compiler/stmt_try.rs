@@ -11,6 +11,7 @@ use crate::parser::PError as JsError;
 use crate::parser::ast::{CatchClause, PatKind, StmtId};
 
 impl<'a> crate::compiler::emit::Compiler<'a> {
+    #[inline(never)]
     pub(super) fn compile_try(
         &mut self,
         block: StmtId,

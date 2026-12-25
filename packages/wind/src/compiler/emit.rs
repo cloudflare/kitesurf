@@ -308,6 +308,7 @@ pub(crate) struct Compiler<'a> {
     )>,
     /// Facts about each function, computed at most once per source.
     pub(crate) facts: FxHashMap<FnId, Rc<Facts>>,
+    pub(crate) split_prologues: Vec<crate::compiler::segment::FuncBuf>,
 }
 
 impl<'a> Compiler<'a> {
@@ -356,6 +357,7 @@ impl<'a> Compiler<'a> {
             pending_lazy_plan: None,
             top_level_snapshot: None,
             facts: FxHashMap::default(),
+            split_prologues: Vec::new(),
         }
     }
 
