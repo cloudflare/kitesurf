@@ -112,7 +112,7 @@ fn steps_need_neither_a_nested_loop_nor_an_object() {
             "const it = count(n); let s = 0; for (let r; !(r = it.next()).done;) s += r.value; return s",
             [0, 100],
         ),
-        ("return Array.from(count(n)).length", [100, 0]),
+        ("return Array.from(count(n)).length", [0, 0]),
         ("return new Set(count(n)).size", [100, 0]),
         ("for (let i = 0; i < n; i++) count(i); return 0", [0, 100]),
     ] {
@@ -156,7 +156,7 @@ fn most_steps_take_the_short_way() {
             false,
         ),
         ("return [...count(n)].length", true),
-        ("return Array.from(count(n)).length", false),
+        ("return Array.from(count(n)).length", true),
     ] {
         let mut engine = Engine::new().expect("engine");
         let setup = format!("{COUNT} function f(n) {{ {body} }}");

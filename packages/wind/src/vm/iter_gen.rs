@@ -247,16 +247,15 @@ pub(crate) fn is_plain_map(vm: &mut Vm, id: ObjectId) -> bool {
 }
 
 /// The map, entry kind and position of a `Map` iterator that no page has changed.
+#[rustfmt::skip]
 fn plain_map_iterator(vm: &mut Vm, id: ObjectId) -> Option<(ObjectId, u32, u64)> {
     let header = vm.heap.header(id);
     let kind = header.aux_u32;
-    if header.kind != ObjectKind::Ordinary
-        || header.shape != ShapeId::DICT
+    if header.kind != ObjectKind::Ordinary || header.shape != ShapeId::DICT
         || header.proto != vm.intrinsics.map_iterator.proto
         || !(weak::MAP_KEYS..=weak::MAP_ENTRIES).contains(&kind)
-        || !builtin::map_is_intact(vm)
-        || crate::builtins::object::own_entry(vm, id, Atom::NEXT).is_some()
-        || crate::builtins::object::own_entry(vm, id, iterator_atom()).is_some()
+        || !builtin::map_iter_self_intact(vm)
+        || !vm.heap.dicts.get_raw(header.aux).is_some_and(|d| d.is_empty())
     {
         return None;
     }
@@ -267,6 +266,7 @@ fn plain_map_iterator(vm: &mut Vm, id: ObjectId) -> Option<(ObjectId, u32, u64)>
 
 /// Appends what the rest of a plain `Map`, or a plain `Map` iterator, yields. Returns `false`
 /// when `id` is neither, leaving `out` as it was.
+#[rustfmt::skip]
 fn flatten_plain_map(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -283,9 +283,7 @@ fn flatten_plain_map(
     let mut cursor = start;
     let payload = vm.heap.header(target).payload as u32;
     if let Some(table) = vm.heap.maps.get_raw(payload) {
-        while let Some(pair) = table.next_live(&mut cursor) {
-            pairs.push(pair);
-        }
+        pairs.extend(core::iter::from_fn(|| table.next_live(&mut cursor)));
     }
     if pairs.len() >= LARGE_SPREAD_ELEMENTS as usize {
         vm.safe_point(host);
@@ -293,33 +291,68 @@ fn flatten_plain_map(
             Some(id) => plain_map_iterator(vm, id) == Some((target, kind, start)),
             None => is_plain_map(vm, target),
         };
-        if !still_plain {
-            return Ok(false);
-        }
+        if !still_plain { return Ok(false); }
     }
-    if let Some(id) = iterator {
-        vm.heap.set_inline_value(id, 1, Value::UNDEFINED);
-    }
+    if let Some(id) = iterator { vm.heap.set_inline_value(id, 1, Value::UNDEFINED); }
     let added = pairs.len();
-    if added == 0 {
-        return Ok(true);
-    }
+    if added == 0 { return Ok(true); }
     reserve_spread(out, added)?;
     charge_dense_spread(vm, added)?;
     let fresh = kind == weak::MAP_ENTRIES;
     for (key, value) in pairs {
-        let item = if fresh {
-            array_from_values(vm, &[key, value])
-        } else if kind == weak::MAP_KEYS {
-            key
-        } else {
-            value
-        };
-        if fresh || root_items {
-            push_rooted(vm, out, item);
-        } else {
-            out.push(item);
-        }
+        let item = if fresh { builtin::pair_array(vm, key, value) }
+            else if kind == weak::MAP_KEYS { key } else { value };
+        if fresh || root_items { push_rooted(vm, out, item); } else { out.push(item); }
+    }
+    Ok(true)
+}
+
+#[rustfmt::skip]
+fn plain_set_iterator(vm: &mut Vm, id: ObjectId) -> Option<(ObjectId, u32, Option<u64>)> {
+    let header = vm.heap.header(id);
+    let kind = header.aux_u32;
+    if header.kind != ObjectKind::Ordinary || header.shape != ShapeId::DICT
+        || header.proto != vm.intrinsics.set_iterator.proto
+        || !(weak::SET_VALUES..=weak::SET_ENTRIES).contains(&kind)
+        || !builtin::set_iter_self_intact(vm)
+        || !vm.heap.dicts.get_raw(header.aux).is_some_and(|d| d.is_empty())
+    {
+        return None;
+    }
+    let target = vm.heap.inline_value(id, 0).as_object()?;
+    let position = vm.heap.inline_value(id, 1).as_f64().map(|p| p as u64);
+    (vm.heap.kind_of(target) == ObjectKind::Set).then_some((target, kind, position))
+}
+
+#[rustfmt::skip]
+fn flatten_plain_set_iter(
+    vm: &mut Vm,
+    id: ObjectId,
+    root_items: bool,
+    out: &mut Vec<Value>,
+) -> Result<bool, JsError> {
+    let Some((target, kind, position)) = plain_set_iterator(vm, id) else { return Ok(false) };
+    let Some(mut cursor) = position else { return Ok(true) };
+    if kind == weak::SET_VALUES && cursor == 0 {
+        flatten_plain_set(vm, target, root_items, out)?;
+        vm.heap.set_inline_primitive(id, 1, Value::UNDEFINED);
+        return Ok(true);
+    }
+    let mut items: SmallVec<[Value; 8]> = SmallVec::new();
+    let payload = vm.heap.header(target).payload as u32;
+    if let Some(table) = vm.heap.sets.get_raw(payload) {
+        items.extend(core::iter::from_fn(|| table.next_live(&mut cursor)));
+    }
+    let fresh = kind == weak::SET_ENTRIES;
+    if fresh && items.len() >= LARGE_SPREAD_ELEMENTS as usize { return Ok(false); }
+    vm.heap.set_inline_primitive(id, 1, Value::UNDEFINED);
+    let added = items.len();
+    if added == 0 { return Ok(true); }
+    reserve_spread(out, added)?;
+    charge_dense_spread(vm, added)?;
+    for value in items {
+        let item = if fresh { builtin::pair_array(vm, value, value) } else { value };
+        if fresh || root_items { push_rooted(vm, out, item); } else { out.push(item); }
     }
     Ok(true)
 }
@@ -329,7 +362,7 @@ fn plain_array_iterator(vm: &mut Vm, id: ObjectId) -> Option<(ObjectId, i32, i32
     let header = vm.heap.header(id);
     let plain = Some(header.shape) == vm.intrinsics.array_iterator_shape
         && header.proto == vm.intrinsics.array_iterator.proto
-        && builtin::is_intact(vm);
+        && builtin::array_iter_self_intact(vm);
     if !plain {
         return None;
     }
@@ -383,29 +416,33 @@ fn flatten_array_iterator(
     }
     reserve_spread(out, added)?;
     charge_dense_spread(vm, added)?;
-    for i in first..len as usize {
-        let item = if vm.heap.kind_of(target) == ObjectKind::TypedArray {
-            property::typed_array_get(vm, target, i as u32).unwrap_or(Value::UNDEFINED)
-        } else {
-            vm.heap
-                .elements_of(target)
-                .and_then(|e| vm.heap.elements.get_elem(e, i as u32))
-                .unwrap_or(Value::UNDEFINED)
-        };
-        let value = match kind {
-            0 => Value::from_u32(i as u32),
-            1 => item,
-            _ => array_from_values(vm, &[Value::from_u32(i as u32), item]),
-        };
-        if kind == 2 || root_items || value.is_gc_managed() {
-            push_rooted(vm, out, value);
-        } else {
-            out.push(value);
+    if kind == 0 {
+        out.extend((first..len as usize).map(|i| Value::from_u32(i as u32)));
+    } else {
+        for i in first..len as usize {
+            let item = if vm.heap.kind_of(target) == ObjectKind::TypedArray {
+                property::typed_array_get(vm, target, i as u32).unwrap_or(Value::UNDEFINED)
+            } else {
+                vm.heap
+                    .elements_of(target)
+                    .and_then(|e| vm.heap.elements.get_elem(e, i as u32))
+                    .unwrap_or(Value::UNDEFINED)
+            };
+            let value = match kind {
+                1 => item,
+                _ => builtin::pair_array(vm, Value::from_u32(i as u32), item),
+            };
+            if kind == 2 || root_items || value.is_gc_managed() {
+                push_rooted(vm, out, value);
+            } else {
+                out.push(value);
+            }
         }
     }
     // An exhausted array iterator drops its target, so growing the array later cannot resume it.
-    vm.heap.set_inline_value(id, 0, Value::UNDEFINED);
-    vm.heap.set_inline_value(id, 1, Value::from_i32(len as i32));
+    vm.heap.set_inline_primitive(id, 0, Value::UNDEFINED);
+    vm.heap
+        .set_inline_primitive(id, 1, Value::from_i32(len as i32));
     Ok(true)
 }
 
@@ -473,6 +510,9 @@ fn flatten_plain(
             if flatten_plain_map(vm, host, id, root_items, out)? {
                 return Ok(true);
             }
+            if flatten_plain_set_iter(vm, id, root_items, out)? {
+                return Ok(true);
+            }
             let Some(len) = builtin::plain_array_like_len(vm, id) else {
                 return Ok(false);
             };
@@ -523,21 +563,40 @@ fn clone_plain_set_array(vm: &mut Vm, id: ObjectId) -> Result<Option<Value>, JsE
 
 /// Collects what `source` yields as a built-in iterable into a fresh dense array, or `None`
 /// when a page changed how it iterates or `source` is anything else.
+#[rustfmt::skip]
 pub(crate) fn collect_plain(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     source: Value,
 ) -> Result<Option<Value>, JsError> {
-    if let Some(id) = source.as_object()
-        && is_plain_set(vm, id)
-        && let Some(array) = clone_plain_set_array(vm, id)?
-    {
-        return Ok(Some(array));
+    if let Some(id) = source.as_object() {
+        let header = vm.heap.header(id);
+        match header.kind {
+            ObjectKind::Set if is_plain_set(vm, id) => {
+                if let Some(array) = clone_plain_set_array(vm, id)? { return Ok(Some(array)); }
+            }
+            ObjectKind::Ordinary if header.shape == ShapeId::DICT => {
+                if let Some((target, weak::SET_VALUES, Some(0))) = plain_set_iterator(vm, id)
+                    && let Some(array) = clone_plain_set_array(vm, target)? {
+                    vm.heap.set_inline_primitive(id, 1, Value::UNDEFINED);
+                    return Ok(Some(array));
+                }
+            }
+            ObjectKind::Generator => {
+                if let Some(next) = builtin::plain_generator_next(vm, id) {
+                    let root_base = vm.enter_roots();
+                    let mut items = Vec::new();
+                    let outcome = flatten_iterator(vm, host, source, next, &mut items)
+                        .map(|()| new_array(vm, kind_from_values_owned(items)));
+                    vm.exit_roots(root_base);
+                    return outcome.map(Some);
+                }
+            }
+            _ => {}
+        }
     }
     let mut items = Vec::new();
-    if !flatten_plain(vm, host, source, false, &mut items)? {
-        return Ok(None);
-    }
+    if !flatten_plain(vm, host, source, false, &mut items)? { return Ok(None); }
     Ok(Some(new_array(vm, kind_from_values_owned(items))))
 }
 
