@@ -780,11 +780,12 @@ impl<'a> Compiler<'a> {
         let update_start = self.bind_label(update_label);
         let mut update_closed = false;
         if let Some((scope_idx, start_reg)) = per_iteration
-            && self
-                .ctx()
-                .scopes
-                .get(scope_idx)
-                .is_some_and(|frame| frame.bindings.iter().any(|binding| binding.captured))
+            && self.ctx().scopes.get(scope_idx).is_some_and(|frame| {
+                frame
+                    .owned_bindings()
+                    .iter()
+                    .any(|binding| binding.captured)
+            })
         {
             self.emit_scope_close_if_captured(scope_idx, start_reg, span);
             update_closed = true;
@@ -795,7 +796,10 @@ impl<'a> Compiler<'a> {
         if !update_closed
             && let Some((scope_idx, start_reg)) = per_iteration
             && let Some(frame) = self.ctx().scopes.get(scope_idx)
-            && frame.bindings.iter().any(|binding| binding.captured)
+            && frame
+                .owned_bindings()
+                .iter()
+                .any(|binding| binding.captured)
         {
             let wide_start = frame.wide_start;
             self.insert_close_upvals_at(update_start, start_reg, wide_start, span);

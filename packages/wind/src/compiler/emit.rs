@@ -270,6 +270,18 @@ impl FuncCtx {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct FuncSnapshotCache {
+    pub(crate) parent: Option<std::sync::Arc<crate::compiler::lazy::LazyParentSnapshot>>,
+    pub(crate) full: Option<(
+        i64,
+        u32,
+        std::sync::Arc<crate::compiler::lazy::LazyCompilerSnapshot>,
+    )>,
+    #[cfg(test)]
+    pub(crate) restored_origin: Option<i64>,
+}
+
 /// Whole-program compiler state shared across nested function chunks.
 pub(crate) struct Compiler<'a> {
     pub arena: &'a AstArena,
@@ -300,12 +312,8 @@ pub(crate) struct Compiler<'a> {
     pub(crate) proposals: bool,
     pub(crate) lazy_plan: Option<Box<(usize, crate::compiler::lazy_store::LazyPlan)>>,
     pub(crate) pending_lazy_plan: Option<Box<crate::compiler::lazy_store::LazyPlan>>,
-    pub(crate) top_level_snapshot: Option<(
-        usize,
-        usize,
-        usize,
-        std::sync::Arc<crate::compiler::lazy::LazyCompilerSnapshot>,
-    )>,
+    pub(crate) private_epoch: u32,
+    pub(crate) snapshot_cache: Vec<FuncSnapshotCache>,
     /// Facts about each function, computed at most once per source.
     pub(crate) facts: FxHashMap<FnId, Rc<Facts>>,
 }
@@ -354,7 +362,8 @@ impl<'a> Compiler<'a> {
             proposals: false,
             lazy_plan: None,
             pending_lazy_plan: None,
-            top_level_snapshot: None,
+            private_epoch: 0,
+            snapshot_cache: Vec::new(),
             facts: FxHashMap::default(),
         }
     }
@@ -367,6 +376,18 @@ impl<'a> Compiler<'a> {
     #[inline]
     pub(crate) fn ctx_mut(&mut self) -> &mut FuncCtx {
         &mut self.funcs[self.cur]
+    }
+
+    pub(crate) fn invalidate_snapshot(&mut self, index: usize) {
+        if let Some(slot) = self.snapshot_cache.get_mut(index) {
+            #[cfg(test)]
+            assert!(
+                slot.restored_origin.is_none(),
+                "restored ancestor snapshot invalidated"
+            );
+            slot.parent = None;
+            slot.full = None;
+        }
     }
 
     /// Stays out of line, because the new state would take stack in every nested class.
@@ -818,6 +839,7 @@ impl<'a> Compiler<'a> {
 
     /// Adds a scope frame and returns its index.
     pub(crate) fn push_scope_frame(&mut self, start_reg: u8) -> usize {
+        self.invalidate_snapshot(self.cur);
         let f = self.ctx_mut();
         let frame = ScopeFrame::new(start_reg, f.wide_locals_next);
         f.scopes.push(frame);
@@ -825,6 +847,7 @@ impl<'a> Compiler<'a> {
     }
 
     pub(crate) fn pop_scope_frame(&mut self) {
+        self.invalidate_snapshot(self.cur);
         let f = self.ctx_mut();
         f.scopes.pop();
     }
@@ -859,6 +882,7 @@ impl<'a> Compiler<'a> {
         if kind == BindingKind::Const || kind == BindingKind::FunctionName {
             self.const_atoms.insert(atom);
         }
+        self.invalidate_snapshot(self.cur);
         let id = self.alloc_binding_id();
         let owner = self.cur;
         let binding = Binding {
@@ -886,6 +910,7 @@ impl<'a> Compiler<'a> {
         let mut f = self.funcs.pop().ok_or_else(|| {
             JsError::new(ErrorKind::InternalError, "missing active compiler frame")
         })?;
+        self.snapshot_cache.truncate(self.funcs.len());
         crate::compiler::resolve_jumps(&mut f)?;
         let max_regs = f.max_regs.max(1);
         let mut handlers = Vec::with_capacity(f.handlers_pending.len());

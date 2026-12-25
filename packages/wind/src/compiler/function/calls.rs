@@ -315,9 +315,11 @@ impl<'a> Compiler<'a> {
         let payload = payload | (u32::from(new_target) << 24);
         self.emit_ext(ExtOp::SuperConstruct, dest, payload, span);
         if self.ctx().prove_this_initialized {
+            let cur = self.cur;
             let ctx = self.ctx_mut();
             ctx.this_initialized = true;
             ctx.prove_this_initialized = false;
+            self.invalidate_snapshot(cur);
         }
         if self.ctx().flags & ChunkFlags::DERIVED_CTOR != 0
             && !self.pending_instance_fields.is_empty()

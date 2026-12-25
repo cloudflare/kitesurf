@@ -226,7 +226,13 @@ impl<'a> Compiler<'a> {
             &build,
         );
         drop(build);
-        self.private_scopes.pop();
+        if self
+            .private_scopes
+            .pop()
+            .is_some_and(|frame| !frame.is_empty())
+        {
+            self.private_epoch = self.private_epoch.wrapping_add(1);
+        }
         if result.is_ok() && self.ctx().capture_events != capture_base {
             self.close_upvalues_from(saved_locals, saved_wide, span);
         }
@@ -523,6 +529,7 @@ impl<'a> Compiler<'a> {
     fn fail_child<T>(&mut self, parent: usize, result: Result<T, JsError>) -> Result<T, JsError> {
         if result.is_err() {
             self.funcs.truncate(parent + 1);
+            self.snapshot_cache.truncate(self.funcs.len());
             self.cur = parent;
         }
         result

@@ -390,13 +390,9 @@ fn named_function_expression_methods_and_block_fns_avoid_spurious_captures() {
         let chunk = vm.chunks.get(chunk_id).expect("chunk");
         let empty = match &chunk.storage {
             crate::compiler::bytecode::ChunkStorage::Resident(body) => body.upvalues.is_empty(),
-            crate::compiler::bytecode::ChunkStorage::Lazy(id) => vm
-                .lazy_store
-                .entry(*id)
-                .expect("lazy")
-                .plan
-                .descs
-                .is_empty(),
+            crate::compiler::bytecode::ChunkStorage::Lazy(id) => {
+                vm.lazy_store.plan_descs(*id).is_empty()
+            }
             _ => false,
         };
         assert!(empty, "method should capture nothing");
