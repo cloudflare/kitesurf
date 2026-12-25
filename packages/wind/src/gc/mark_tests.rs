@@ -11,6 +11,9 @@ use crate::heap::{
 };
 use crate::host::NoopHostHooks;
 
+#[path = "mark_async_tests.rs"]
+mod async_tests;
+
 #[test]
 fn drain_marks_fast_paths_wakes_lazy_weak_entries_and_restores_static_slot() {
     let mut heap = Heap::new();

@@ -79,8 +79,15 @@ pub(super) fn call_known_fallback(
     {
         return ran_to_packed(vm, slot, Ran::Caught);
     }
-    if iter::try_call_generator(vm, callee_id, slot, argc) {
-        return ran_to_packed(vm, slot, Ran::Done);
+    let site = super::CallSite {
+        caller_base,
+        a,
+        argc,
+        instr_pc,
+        resume_pc,
+    };
+    if let Some(ran) = iter::try_call_special(vm, callee_id, site) {
+        return ran_to_packed(vm, slot, ran);
     }
     let a_argc = u32::from(a) | (u32::from(argc) << 8);
     let r = call_other(

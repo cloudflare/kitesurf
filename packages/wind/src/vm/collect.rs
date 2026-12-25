@@ -17,11 +17,18 @@ use crate::value::Value;
 /// Collects roots for a young collection without checking each value at every call site.
 struct Roots<'a> {
     values: &'a mut Vec<Value>,
+    heap: &'a crate::heap::Heap,
 }
 
 impl Roots<'_> {
+    #[inline(always)]
     fn add(&mut self, value: Value) {
-        self.values.push(value);
+        if !value.is_gc_managed() {
+            return;
+        }
+        if cfg!(test) || !self.heap.is_settled(value) {
+            self.values.push(value);
+        }
     }
 }
 
@@ -77,7 +84,10 @@ impl Vm {
         self.drop_unused_registers();
         self.mark_frames_for_clear();
         let mut roots = Vec::new();
-        let mut sink = Roots { values: &mut roots };
+        let mut sink = Roots {
+            values: &mut roots,
+            heap: &self.heap,
+        };
         self.visit_data_roots(&mut |value| sink.add(value));
         self.chunks
             .visit_new_constants(&mut |value| sink.add(value));
@@ -91,12 +101,6 @@ impl Vm {
             sink.add(value);
         });
         self.chunks.constants_are_marked();
-        // Test builds follow the old roots too, to check that nothing was freed too early.
-        // Otherwise they would only be queued to find out that they are old.
-        if !cfg!(test) {
-            let heap = &self.heap;
-            roots.retain(|value| !heap.is_settled(*value));
-        }
         let stats = crate::gc::collect_young(&mut self.heap, &roots, host);
         self.adopt_texts();
         stats
