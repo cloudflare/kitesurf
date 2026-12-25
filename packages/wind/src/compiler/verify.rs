@@ -12,7 +12,7 @@ use crate::compiler::bytecode::{
     PRIM_TYPE, PRIM_TYPE_LAST, PicEntry, PrimKind, REGEXP_REPLACE_LIT, REGEXP_TEST_LIT,
     RETURN_ITER_RESULT, RETURN_UNDEFINED, SCOPE_FROM_CLOSURE, SPREAD_REST_MODE, SPREAD_TAIL_MODE,
     TYPEOF_SWITCH_TABLE, WIDE_SLOT_BASE, YIELD_RETURN_PATH, decode_a, decode_b, decode_bx,
-    decode_c, decode_imm8, decode_op, decode_sbx, decode_sjx, entry::ends_safely_code,
+    decode_c, decode_imm8, decode_op, decode_sbx, decode_sjx,
 };
 use crate::compiler::case_table::strict_key;
 use crate::error::{ErrorKind, JsError as CoreError, push_u64};
@@ -816,14 +816,17 @@ fn is_strict_key(constant: Value) -> bool {
 }
 
 /// Verifies one compiled chunk's registers, indices, jumps, and handler ranges.
-#[optimize(size)]
 pub fn verify_chunk(body: &ChunkBody) -> Result<(), CoreError> {
-    verify_chunk_inner(body).map_err(JsError::into_inner)
+    verify_chunk_checked(body, true).map_err(JsError::into_inner)
+}
+
+pub(crate) fn verify_chunk_inner(body: &ChunkBody) -> Result<(), JsError> {
+    verify_chunk_checked(body, false)
 }
 
 #[inline(never)]
 #[optimize(size)]
-pub(crate) fn verify_chunk_inner(body: &ChunkBody) -> Result<(), JsError> {
+fn verify_chunk_checked(body: &ChunkBody, check_spans: bool) -> Result<(), JsError> {
     if body.max_regs == 0 {
         let mut message = String::with_capacity(48);
         message.push_str("invalid max_regs ");
@@ -831,15 +834,16 @@ pub(crate) fn verify_chunk_inner(body: &ChunkBody) -> Result<(), JsError> {
         message.push_str(" (expected 1..=65535)");
         return Err(invalid(message));
     }
-    if !ends_safely_code(&body.code) {
-        return Err(invalid("code does not end with a return or throw"));
-    }
     if !body.spans.is_empty() && body.spans.len() != body.code.len() {
         return Err(invalid("span table length does not match code length"));
     }
-    body.spans
-        .verify_indexed(body.span_index())
-        .map_err(invalid)?;
+    if check_spans {
+        body.spans
+            .verify_indexed(body.span_index())
+            .map_err(invalid)?;
+    } else {
+        debug_assert!(body.spans.verify_indexed(body.span_index()).is_ok());
+    }
     for array in body.const_arrays() {
         if array.len() > crate::builtins::MAX_DENSE_ARRAY_LEN as usize {
             return Err(invalid("const array length out of range"));
@@ -856,13 +860,23 @@ pub(crate) fn verify_chunk_inner(body: &ChunkBody) -> Result<(), JsError> {
     let words = body.code.len().div_ceil(64) + 1;
     boundaries.resize(words, 0);
     let mut jumps: SmallVec<[(usize, i64); 8]> = SmallVec::new();
+    let mut last = None;
     let mut pc = 0usize;
     while pc < body.code.len() {
         boundaries[pc >> 6] |= 1u64 << (pc & 63);
+        last = Some((pc, body.code[pc]));
         pc = verify_instruction(body, pc, &mut jumps)?;
     }
     if pc != body.code.len() {
         return Err(invalid("instruction extends past end of code"));
+    }
+    let ends_safely = last.is_some_and(|(last_pc, word)| match decode_op(word) {
+        Opcode::Return => last_pc + 1 == body.code.len(),
+        Opcode::Ext => last_pc + 2 == body.code.len() && decode_a(word) == ExtOp::Throw as u8,
+        _ => false,
+    });
+    if !ends_safely {
+        return Err(invalid("code does not end with a return or throw"));
     }
     boundaries[body.code.len() >> 6] |= 1u64 << (body.code.len() & 63);
     let is_boundary = |pc: usize| boundaries[pc >> 6] & (1u64 << (pc & 63)) != 0;

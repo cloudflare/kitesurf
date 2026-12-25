@@ -252,6 +252,22 @@ impl FuncCtx {
             }
         }
     }
+
+    /// True when the last emitted instruction is `Return` or `Ext(Throw)`, without rescanning the
+    /// code buffer. Falls back to `ends_safely_code` only when `last_op` was cleared.
+    pub(crate) fn ends_safely(&self) -> bool {
+        let Some(pc) = self.last_op else {
+            return crate::compiler::bytecode::entry::ends_safely_code(&self.code);
+        };
+        let Some(&word) = self.code.get(pc) else {
+            return false;
+        };
+        match decode_op(word) {
+            Opcode::Return => pc + 1 == self.code.len(),
+            Opcode::Ext => pc + 2 == self.code.len() && decode_a(word) == ExtOp::Throw as u8,
+            _ => false,
+        }
+    }
 }
 
 /// Whole-program compiler state shared across nested function chunks.

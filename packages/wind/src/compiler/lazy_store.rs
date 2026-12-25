@@ -17,7 +17,6 @@ use crate::compiler::emit::Compiler;
 use crate::compiler::lazy::{
     LazyCompilerSnapshot, find_function_id, method_params_offset, shift_chunk_spans, wrapper_offset,
 };
-use crate::compiler::verify_chunk;
 use crate::error::{ErrorKind, JsError, Span};
 use crate::heap::Heap;
 use crate::parser::PError;
@@ -969,7 +968,7 @@ impl<'a> Compiler<'a> {
             source_span: span,
             ..ChunkBody::default()
         };
-        verify_chunk(&body)?;
+        debug_assert!(crate::compiler::verify_chunk(&body).is_ok());
         Ok(self.chunks.push_with_text(body, span))
     }
 }

@@ -650,3 +650,58 @@ fn tail_append_emits_for_private_string_loops_and_verifies() {
     bad_wide_payload.code[1] = 256;
     assert!(verify_chunk(&bad_wide_payload).is_err());
 }
+
+#[test]
+fn verify_chunk_tail_safety_and_ends_safely_parity() {
+    let ret = ChunkBody {
+        max_regs: 1,
+        code: Box::from([encode_abx(Opcode::Return, 0, 0)]),
+        ..ChunkBody::default()
+    };
+    assert!(verify_chunk(&ret).is_ok());
+    let throw = ChunkBody {
+        max_regs: 1,
+        code: Box::from([encode_abx(Opcode::Ext, ExtOp::Throw as u8, 0), 0]),
+        ..ChunkBody::default()
+    };
+    assert!(verify_chunk(&throw).is_ok());
+    let empty = ChunkBody {
+        max_regs: 1,
+        code: Box::from([]),
+        ..ChunkBody::default()
+    };
+    assert!(verify_chunk(&empty).is_err());
+    let load = ChunkBody {
+        max_regs: 1,
+        code: Box::from([encode_abx(Opcode::LoadSmi, 0, 1)]),
+        ..ChunkBody::default()
+    };
+    assert!(verify_chunk(&load).is_err());
+    let truncated = ChunkBody {
+        max_regs: 1,
+        code: Box::from([encode_abx(Opcode::Ext, ExtOp::Throw as u8, 0)]),
+        ..ChunkBody::default()
+    };
+    assert!(verify_chunk(&truncated).is_err());
+    let seal = ChunkBody {
+        max_regs: 1,
+        code: Box::from([encode_abx(Opcode::Ext, ExtOp::SealTail as u8, 0), 0]),
+        ..ChunkBody::default()
+    };
+    assert!(verify_chunk(&seal).is_err());
+    let out = crate::eval_fresh(
+        "let log = [];
+function f() {
+  using r = { [Symbol.dispose]() { log.push('d'); } };
+  log.push('b');
+  return 7;
+}
+function g() { throw 'boom'; }
+let r = f();
+let err = '';
+try { g(); } catch (e) { err = e; }
+r + ':' + log.join(',') + ':' + err",
+    )
+    .expect("eval");
+    assert_eq!(out, "7:b,d:boom");
+}
