@@ -27,6 +27,7 @@ filegroup(
     srcs = [
         ":bridge-array-lazy",
         ":dedicated-worker",
+        ":deep-source",
         ":eval-microtask-chain-console",
         ":inserted-script",
         ":inserted-script-module",
