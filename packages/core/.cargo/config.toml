@@ -76,4 +76,11 @@ rustflags = [
   "target-feature=+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext,+multivalue,+tail-call,+extended-const,+reference-types,+relaxed-simd",
   '--cfg',
   'getrandom_backend="wasm_js"',
+  # Strip file:line:col from panic locations and fold identical panic branches.
+  # Unwind still works; panic logs lose source locations.
+  "-Z",
+  "location-detail=none",
+  # wasm-ld merges data segments by default; pin it explicitly.
+  "-C",
+  "link-arg=--merge-data-segments",
 ]
