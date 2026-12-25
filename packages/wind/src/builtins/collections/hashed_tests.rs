@@ -718,3 +718,167 @@ fn old_empty_collection_promotes_and_sweeps_cleanly() {
     assert_eq!(vm.heap.sets.live_len(), 0);
     assert!(vm.heap.miscounted().is_empty());
 }
+
+#[test]
+fn shortcuts_for_delete_clear_weakset_add_and_empty_ctors_match_v8() {
+    let source = r#"(() => {
+        const res = [];
+        {
+            const m = new Map();
+            res.push(m.delete('x'), m.clear() === undefined, m.size);
+            for (let i = 0; i < 16; i++) m.set('k' + i, i);
+            res.push(m.size, m.get('k0'), m.get('k4'), m.get('k15'));
+            m.set('k4', 44); m.set(-0, 'z'); m.set(NaN, 'n'); m.set(undefined, 'u');
+            res.push(
+                m.get('k4'), m.delete(0), m.delete(NaN),
+                m.delete(), m.delete('missing'), m.size
+            );
+            const it = m.keys();
+            res.push(it.next().value);
+            m.clear();
+            m.set('after', 1);
+            res.push([...it].join(','), m.size);
+            m.clear(); m.set('a', 1); m.clear(); m.set('b', 2);
+            res.push(m.size, m.get('b'), m.has('a'));
+        }
+        {
+            const s = new Set();
+            res.push(s.delete(1), s.clear() === undefined);
+            for (let i = 0; i < 16; i++) s.add('s' + i);
+            const it = s.values();
+            res.push(it.next().value, s.delete('s1'), s.add('s1') === s, s.delete('s15'));
+            const rest = [...it];
+            res.push(rest.length, rest[0], rest[rest.length - 1]);
+            for (let i = 0; i < 10; i++) { s.add(i); s.clear(); }
+            res.push(s.size);
+        }
+        {
+            const ws = new WeakSet(), o = {}, sym = Symbol('local');
+            res.push(
+                ws.add(o) === ws, ws.add(o) === ws, ws.has(o),
+                ws.add(sym) === ws, ws.has(sym)
+            );
+            let errs = 0;
+            for (const fn of [
+                () => ws.add(1), () => ws.add(), () => ws.add(Symbol.for('reg')),
+                () => WeakSet.prototype.add.call({}, o),
+                () => Map.prototype.delete.call({}, 'a'), () => Map.prototype.clear.call({}),
+                () => Set.prototype.delete.call({}, 'a'), () => Set.prototype.clear.call({}),
+            ]) {
+                try { fn(); } catch (e) { if (e instanceof TypeError) errs++; }
+            }
+            res.push(errs);
+        }
+        {
+            class SubMap extends Map {}
+            class SubSet extends Set {}
+            const m = new Map(), s = new Set();
+            const sm = new SubMap(), ss = new SubSet();
+            const rm = Reflect.construct(Map, [], SubMap);
+            const rs = Reflect.construct(Set, [], SubSet);
+            const pm = new (new Proxy(Map, {}))(), ps = new (new Proxy(Set, {}))();
+            res.push(
+                Object.getPrototypeOf(m) === Map.prototype,
+                Object.getPrototypeOf(s) === Set.prototype,
+                sm instanceof SubMap, ss instanceof SubSet,
+                rm instanceof SubMap, rs instanceof SubSet,
+                pm instanceof Map, ps instanceof Set
+            );
+            let noNew = 0;
+            try { Map(); } catch (e) { if (e instanceof TypeError) noNew++; }
+            try { Set(); } catch (e) { if (e instanceof TypeError) noNew++; }
+            res.push(noNew);
+        }
+        return res.join('|');
+    })()"#;
+    assert_eq!(
+        run(source),
+        "false|true|0|16|0|4|15|44|true|true|true|false|16|k0|after|1|1|2|false|\
+         false|true|s0|true|true|true|14|s2|s1|0|true|true|true|true|true|8|\
+         true|true|true|true|true|true|true|true|2"
+    );
+    let patched = r#"(() => {
+        const origDel = Map.prototype.delete, origClr = Set.prototype.clear;
+        let seen = '';
+        Map.prototype.delete = function(k) {
+            seen += 'd:' + k + ';'; return origDel.call(this, k);
+        };
+        Set.prototype.clear = function() { seen += 'c;'; return origClr.call(this); };
+        const m = new Map([['a', 1]]), s = new Set([1]);
+        const ok = m.delete('a'); s.clear();
+        Map.prototype.delete = origDel; Set.prototype.clear = origClr;
+        return seen + ok + ':' + m.size + ':' + s.size;
+    })()"#;
+    assert_eq!(run(patched), "d:a;c;true:0:0");
+    if !cfg!(feature = "gc_zeal") {
+        let mut engine = Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "var m = new Map(), s = new Set(), ws = new WeakSet(), o = {};
+                 function spin(n) {
+                     let c = 0;
+                     for (let i = 0; i < n; i++) {
+                         const m0 = new Map(), s0 = new Set();
+                         m.set('k', i); if (m.delete('k')) c++;
+                         m.set('a', i); m.clear();
+                         s.add(i); if (s.delete(i)) c++;
+                         s.add(i); s.clear();
+                         ws.add(o); if (ws.has(o)) c++;
+                         c += m0.size + s0.size;
+                     }
+                     return c;
+                 }
+                 spin(2);",
+            )
+            .expect("warm");
+        let before = crate::counters::total(crate::counters::Event::BuiltinCall);
+        assert_eq!(engine.eval_script("spin(16)").expect("spin"), "48");
+        assert_eq!(
+            crate::counters::total(crate::counters::Event::BuiltinCall) - before,
+            0
+        );
+    }
+}
+
+#[test]
+fn shortcuts_keep_exact_accounting_and_young_gc_barriers() {
+    let mut engine = Engine::new().expect("engine");
+    let setup = "var ms = new Map([[1, 1], [2, 2], [3, 3]]);
+        var mi = new Map([[1, 1], [2, 2], [3, 3], [4, 4], [5, 5], [6, 6]]);
+        var ss = new Set([1, 2, 3]);
+        var si = new Set([1, 2, 3, 4, 5, 6]);
+        var ws = new WeakSet(), keep = { tag: 'w' };
+        ws.add(keep); 0";
+    engine.eval_value(setup).expect("setup");
+    let _ = engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+    let mutate = "var y1 = { tag: 'y1' }, y2 = { tag: 'y2' }, y3 = { tag: 'y3' };
+        var y4 = { tag: 'y4' }, y5 = { tag: 'y5' }, y6 = { tag: 'y6' };
+        ms.set(4, y1); ms.set(5, y2);
+        mi.set(7, y3);
+        for (var i = 8; i <= 16; i++) mi.set(i, i === 16 ? y4 : i);
+        ss.add(y5); ss.add(y6);
+        si.add(y5);
+        ws.add(keep); ws.add(y6);
+        y1 = y2 = y3 = y4 = y5 = null; 0";
+    engine.eval_value(mutate).expect("mutate");
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+    let _ = engine.realm_mut().vm.collect_young(&mut crate::DefaultHost);
+    let check = "[ms.get(4).tag, ms.get(5).tag, mi.get(7).tag, mi.get(16).tag,
+        [...ss].filter(x => typeof x === 'object').map(x => x.tag).join(','),
+        [...si].filter(x => typeof x === 'object').map(x => x.tag).join(','),
+        ws.has(keep), ws.has(y6)].join('|')";
+    assert_eq!(
+        engine.eval_script(check).expect("check"),
+        "y1|y2|y3|y4|y5,y6|y5|true|true"
+    );
+    let drain = "for (var j = 1; j <= 16; j++) mi.delete(j);
+        ms.clear(); ms.set('a', 1); ms.clear();
+        ss.clear(); si.clear();
+        [mi.size, ms.size, ss.size, si.size].join('|')";
+    assert_eq!(engine.eval_script(drain).expect("drain"), "0|0|0|0");
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+}

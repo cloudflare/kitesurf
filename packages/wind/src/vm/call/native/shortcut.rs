@@ -113,6 +113,11 @@ impl Shortcut {
     pub(in crate::vm::call) const STRING_ENDS_WITH: Self = Self(100);
     pub(in crate::vm::call) const STRING_LAST_INDEX_OF: Self = Self(101);
     pub(in crate::vm::call) const STRING_TRIM: Self = Self(102);
+    pub(in crate::vm::call) const MAP_DELETE: Self = Self(105);
+    pub(in crate::vm::call) const SET_DELETE: Self = Self(106);
+    pub(in crate::vm::call) const MAP_CLEAR: Self = Self(107);
+    pub(in crate::vm::call) const SET_CLEAR: Self = Self(108);
+    pub(in crate::vm::call) const WEAK_SET_ADD: Self = Self(109);
     pub(in crate::vm::call) const DECODE_URI_COMPONENT: Self = Self(111);
     pub(in crate::vm::call) const DECODE_URI: Self = Self(112);
 
@@ -155,4 +160,51 @@ pub(super) fn bigint_call(vm: &mut Vm, count: usize, first: Value) -> Value {
         );
     }
     Value::EMPTY
+}
+
+/// Handles Map/Set `delete`/`clear` and `WeakSet.prototype.add` out of `answer`.
+/// Returns `Value::EMPTY` on incompatible receivers or non-object `WeakSet` keys.
+#[inline(never)]
+pub(super) fn collection_extra_shortcut(
+    vm: &mut Vm,
+    shortcut: Shortcut,
+    this: Value,
+    first: Value,
+) -> Value {
+    match shortcut {
+        Shortcut::MAP_DELETE => {
+            let Some(map) = super::payload_of(vm, this, ObjectKind::Map) else {
+                return Value::EMPTY;
+            };
+            super::bool_value(crate::builtins::collections::keyed::map_delete(
+                vm, map, first,
+            ))
+        }
+        Shortcut::SET_DELETE => {
+            let Some(set) = super::payload_of(vm, this, ObjectKind::Set) else {
+                return Value::EMPTY;
+            };
+            super::bool_value(crate::builtins::collections::keyed::set_delete(
+                vm, set, first,
+            ))
+        }
+        Shortcut::MAP_CLEAR => {
+            let Some(map) = super::payload_of(vm, this, ObjectKind::Map) else {
+                return Value::EMPTY;
+            };
+            crate::builtins::collections::keyed::map_clear(vm, map);
+            Value::UNDEFINED
+        }
+        Shortcut::SET_CLEAR => {
+            let Some(set) = super::payload_of(vm, this, ObjectKind::Set) else {
+                return Value::EMPTY;
+            };
+            crate::builtins::collections::keyed::set_clear(vm, set);
+            Value::UNDEFINED
+        }
+        Shortcut::WEAK_SET_ADD => {
+            crate::builtins::collections::weak::weak_set_add_shortcut(vm, this, first)
+        }
+        _ => Value::EMPTY,
+    }
 }
