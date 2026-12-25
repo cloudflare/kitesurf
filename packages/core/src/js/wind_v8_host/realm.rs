@@ -23,7 +23,6 @@ use crate::js::wind_bridge::WindBridgeHost;
 use crate::js::wind_wasm_exports::by_value_envelope;
 
 const MICROTASK_STEPS: usize = 4096;
-const LAZY_MIN_BYTES: u32 = 256;
 
 pub(crate) struct V8Realm {
     pub host: WindBridgeHost<V8Host>,
@@ -65,7 +64,7 @@ fn configure_window(vm: &mut Vm) -> Result<(), JsError> {
         wind::vm::delete_property(vm, &mut DefaultHost, global, atom)?;
         vm.remove_binding(atom);
     }
-    vm.enable_lazy_compilation(LAZY_MIN_BYTES);
+    vm.enable_lazy_compilation(Vm::DEFAULT_LAZY_MIN_BYTES);
     Ok(())
 }
 
