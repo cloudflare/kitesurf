@@ -189,6 +189,122 @@ fn inline_fulfilled_promises_keep_young_payloads_alive_without_arena_slots() {
     assert!(engine.realm().vm.heap.miscounted().is_empty());
 }
 
+#[test]
+fn inline_pending_promises_skip_arena_slots_and_survive_gc() {
+    let mut engine = Engine::new().expect("engine");
+    eval(
+        &mut engine,
+        "var go, out = '', finalVal = 0; var gate = new Promise(r => { go = r; }); 0",
+    );
+    let before = engine.realm().vm.heap.promises.live_len();
+    eval(
+        &mut engine,
+        "var p1 = gate.then(v => ({ a: v.x + 1 })); p1.extra = { tag: 'ok' }; \
+         var p2 = p1.then(); Object.freeze(p2); var p3 = p2.catch(e => e); \
+         var p4 = p3.then(v => { out = v.a + ':' + p1.extra.tag; return v.a * 2; }); 0",
+    );
+    assert_eq!(engine.realm().vm.heap.promises.live_len(), before);
+    engine.realm_mut().vm.collect_young(&mut DefaultHost);
+    eval(&mut engine, "p4.then(v => { finalVal = v; }); 0");
+    assert_eq!(engine.realm().vm.heap.promises.live_len(), before);
+    let p1 = {
+        let vm = &mut engine.realm_mut().vm;
+        let atom = vm.intern("p1");
+        vm.global_binding(atom).expect("p1").value
+    };
+    let vm = &engine.realm().vm;
+    assert_eq!(
+        vm.promise_state(p1),
+        Some((PromiseState::Pending, Value::UNDEFINED))
+    );
+    engine.realm_mut().vm.collect_young(&mut DefaultHost);
+    engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+    eval(&mut engine, "go({ x: 41 }); 0");
+    assert_eq!(eval(&mut engine, "out + '|' + finalVal"), "42:ok|84");
+    let vm = &engine.realm().vm;
+    assert!(matches!(
+        vm.promise_state(p1),
+        Some((PromiseState::Fulfilled, _))
+    ));
+    assert_eq!(vm.heap.promises.live_len(), before);
+    assert!(vm.heap.miscounted().is_empty());
+}
+
+#[test]
+fn inline_pending_promises_spill_cleanly_on_fanout_complex_reject_and_thenable() {
+    let mut engine = Engine::new().expect("engine");
+    eval(
+        &mut engine,
+        "var log = [], go1, go2, go3, go4, go5; \
+         var g1 = new Promise(r => { go1 = r; }); \
+         var g2 = new Promise(r => { go2 = r; }); \
+         var g3 = new Promise(r => { go3 = r; }); \
+         var g4 = new Promise(r => { go4 = r; }); \
+         var g5 = new Promise(r => { go5 = r; }); \
+         var fan = g1.then(v => v + 1); \
+         var dual = g2.then(); \
+         var rejChain = g3.then(v => { throw v; }); \
+         var th = g4.then(() => ({ then(resolve) { resolve('t'); } })); \
+         var lateRej = g5.then(v => { throw v; }); 0",
+    );
+    engine.realm_mut().vm.collect_young(&mut DefaultHost);
+    eval(
+        &mut engine,
+        "fan.then(v => log.push('a:' + v)); \
+         rejChain.catch(e => log.push('caught:' + e)); \
+         th.then(v => log.push('thenable:' + v)); \
+         dual.then(v => log.push('ok:' + v), e => log.push('err:' + e)); 0",
+    );
+    engine.realm_mut().vm.collect_young(&mut DefaultHost);
+    eval(&mut engine, "fan.then(v => log.push('b:' + v)); 0");
+    engine.realm_mut().vm.collect_young(&mut DefaultHost);
+    eval(
+        &mut engine,
+        "go1(10); go2(20); go3('boom'); go4(); go5('late'); \
+         var cyc; cyc = Promise.resolve().then(() => cyc); \
+         cyc.catch(e => log.push('cycle:' + e.name)); 0",
+    );
+    eval(&mut engine, "lateRej.catch(e => log.push('late:' + e)); 0");
+    assert_eq!(
+        eval(&mut engine, "log.join('|')"),
+        "a:11|b:11|ok:20|caught:boom|cycle:TypeError|thenable:t|late:late"
+    );
+    engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+}
+
+#[test]
+fn shortcut_then_and_drain_slot_keep_inline_pending_promises_without_arena_slots() {
+    let mut engine = Engine::new().expect("engine");
+    eval(
+        &mut engine,
+        "function attach(p, fn) { return p.then(fn); } \
+         function attachCatch(p, fn) { return p.catch(fn); } \
+         attach(Promise.resolve(0), v => v); \
+         attachCatch(Promise.resolve(0), e => e); \
+         var go, out1 = '', out2 = 0; \
+         var gate = new Promise(r => { go = r; }); 0",
+    );
+    let before = engine.realm().vm.heap.promises.live_len();
+    eval(
+        &mut engine,
+        "var p1 = attach(gate, v => ({ tag: v.k + '!' })); \
+         var p2 = attachCatch(p1, e => e); 0",
+    );
+    engine.realm_mut().vm.collect_young(&mut DefaultHost);
+    eval(
+        &mut engine,
+        "var p3 = attach(p2, v => { out1 = v.tag; return 99; }); \
+         attach(p3, n => { out2 = n; }); 0",
+    );
+    assert_eq!(engine.realm().vm.heap.promises.live_len(), before);
+    engine.realm_mut().vm.collect_young(&mut DefaultHost);
+    eval(&mut engine, "go({ k: 'ok' }); 0");
+    assert_eq!(eval(&mut engine, "out1 + '|' + out2"), "ok!|99");
+    assert_eq!(engine.realm().vm.heap.promises.live_len(), before);
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+}
+
 fn gc_now(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

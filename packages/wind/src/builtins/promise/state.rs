@@ -8,10 +8,13 @@
 use crate::builtins::number::{is_construct_call, new_target_prototype};
 use crate::builtins::{Host, R, arg, err, with_roots};
 use crate::error::ErrorKind;
-use crate::heap::promise::{PROMISE_INLINE_FULFILLED, Reactions};
+use crate::heap::promise::{
+    PROMISE_INLINE_FULFILLED, PROMISE_INLINE_PENDING, PROMISE_SPILLED, Reactions,
+    decode_inline_reaction, encode_inline_reaction,
+};
 use crate::heap::{
-    ArenaMut, NativeSlots, ObjHeader, ObjectKind, Phase, PromiseData, PromiseState, Reaction,
-    SlabClass,
+    ArenaMut, FLAG_CLEAN, NativeSlots, ObjHeader, ObjectKind, Phase, PromiseData, PromiseState,
+    Reaction, SlabClass,
 };
 use crate::host::RejectionOp;
 use crate::value::{ObjectId, Value};
@@ -26,19 +29,13 @@ pub(super) fn promise_id(vm: &Vm, value: Value) -> Option<ObjectId> {
         .filter(|&id| vm.heap.kind_of(id) == ObjectKind::Promise)
 }
 
-fn data(vm: &Vm, promise: ObjectId) -> Option<&PromiseData> {
-    let &[payload, word] = vm.heap.cells.get(promise.raw() as usize + 1)?;
-    if ((word >> 16) & 0xFF) as u8 != ObjectKind::Promise.as_u8() || (word >> 32) as u32 != 0 {
-        return None;
-    }
-    vm.heap.promises.get_raw(payload as u32)
-}
-
 /// Reactions are the only buffer of a promise. Their size is counted when the guard that
 /// this returns is dropped, so no caller may keep it while it queues a job.
 fn data_mut(vm: &mut Vm, promise: ObjectId) -> Option<ArenaMut<'_, PromiseData>> {
     let &[payload, word] = vm.heap.cells.get(promise.raw() as usize + 1)?;
-    if ((word >> 16) & 0xFF) as u8 != ObjectKind::Promise.as_u8() || (word >> 32) as u32 != 0 {
+    if ((word >> 16) & 0xFF) as u8 != ObjectKind::Promise.as_u8()
+        || (word >> 32) as u32 != PROMISE_SPILLED
+    {
         return None;
     }
     vm.heap.promises.get_raw_mut(payload as u32)
@@ -53,13 +50,17 @@ impl Vm {
         if header.kind != ObjectKind::Promise {
             return None;
         }
-        if header.aux_u32 == PROMISE_INLINE_FULFILLED {
-            return Some((PromiseState::Fulfilled, Value::from_bits(header.payload)));
+        match header.aux_u32 {
+            PROMISE_SPILLED => self
+                .heap
+                .promises
+                .get_raw(header.payload as u32)
+                .map(PromiseData::outcome),
+            PROMISE_INLINE_FULFILLED => {
+                Some((PromiseState::Fulfilled, Value::from_bits(header.payload)))
+            }
+            _ => Some((PromiseState::Pending, Value::UNDEFINED)),
         }
-        self.heap
-            .promises
-            .get_raw(header.payload as u32)
-            .map(PromiseData::outcome)
     }
 }
 
@@ -82,7 +83,10 @@ fn alloc_promise(vm: &mut Vm, proto: Option<ObjectId>) -> ObjectId {
 }
 
 pub(crate) fn new_promise(vm: &mut Vm) -> ObjectId {
-    alloc_promise(vm, vm.intrinsics.promise.proto)
+    let mut header = ObjHeader::new(ObjectKind::Promise);
+    header.proto = vm.intrinsics.promise.proto;
+    header.aux_u32 = PROMISE_INLINE_PENDING;
+    vm.rooted_alloc_object(SlabClass::Class0, header)
 }
 
 pub(crate) fn new_fulfilled_promise(vm: &mut Vm, value: Value) -> ObjectId {
@@ -156,11 +160,135 @@ fn reactions_bytes(reactions: &Reactions) -> usize {
     }
 }
 
+// Spilling moves an inline promise into a fresh young arena slot, so a clean old cell
+// must always be dirtied even when the stored value itself is not GC-managed.
+#[cold]
+#[inline(never)]
+fn spill_promise(vm: &mut Vm, promise: ObjectId, word: u64, data: PromiseData) -> u32 {
+    let index = vm.heap.promises.alloc_raw(data);
+    if word & u64::from(FLAG_CLEAN) != 0 {
+        vm.heap.record_write(promise);
+    }
+    let new_word = word & 0xFFFF_FFFF & !u64::from(FLAG_CLEAN);
+    if let Some(cell) = vm.heap.cells.get_mut(promise.raw() as usize + 1) {
+        *cell = [u64::from(index), new_word];
+    }
+    index
+}
+
+#[cold]
+#[inline(never)]
+fn ensure_spilled(vm: &mut Vm, promise: ObjectId) -> Option<u32> {
+    let &[payload, word] = vm.heap.cells.get(promise.raw() as usize + 1)?;
+    if ((word >> 16) & 0xFF) as u8 != ObjectKind::Promise.as_u8() {
+        return None;
+    }
+    let tag = (word >> 32) as u32;
+    if tag == PROMISE_SPILLED {
+        return Some(payload as u32);
+    }
+    let (phase, handled) = match tag {
+        PROMISE_INLINE_FULFILLED => (Phase::Fulfilled(Value::from_bits(payload)), false),
+        PROMISE_INLINE_PENDING => (Phase::Pending(Reactions::None), false),
+        _ => (
+            Phase::Pending(Reactions::One(decode_inline_reaction(tag, payload)?)),
+            true,
+        ),
+    };
+    Some(spill_promise(
+        vm,
+        promise,
+        word,
+        PromiseData {
+            phase,
+            handled,
+            reported: false,
+            uses: 0,
+        },
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn settle_inline_reject(
+    vm: &mut Vm,
+    host: Host<'_>,
+    promise: ObjectId,
+    payload: u64,
+    word: u64,
+    reason: Value,
+) {
+    let tag = (word >> 32) as u32;
+    let reaction = decode_inline_reaction(tag, payload);
+    spill_promise(
+        vm,
+        promise,
+        word,
+        PromiseData {
+            phase: Phase::Rejected(reason),
+            handled: reaction.is_some(),
+            reported: false,
+            uses: 0,
+        },
+    );
+    match reaction {
+        Some(reaction) => enqueue(vm, host, Job::react(reaction, Err(reason))),
+        None => enqueue(vm, host, Job::report_rejection(promise)),
+    }
+}
+
+#[inline(always)]
+fn settle_inline_fulfilled(
+    vm: &mut Vm,
+    host: Host<'_>,
+    promise: ObjectId,
+    payload: u64,
+    word: u64,
+    value: Value,
+) {
+    let tag = (word >> 32) as u32;
+    let reaction = decode_inline_reaction(tag, payload);
+    let mut new_word = (word & 0xFFFF_FFFF) | (u64::from(PROMISE_INLINE_FULFILLED) << 32);
+    if value.is_gc_managed() && word & u64::from(FLAG_CLEAN) != 0 {
+        vm.heap.record_write(promise);
+        new_word &= !u64::from(FLAG_CLEAN);
+    }
+    if let Some(cell) = vm.heap.cells.get_mut(promise.raw() as usize + 1) {
+        *cell = [value.to_bits(), new_word];
+    }
+    if let Some(reaction) = reaction {
+        enqueue(vm, host, Job::react(reaction, Ok(value)));
+    }
+}
+
+#[inline(always)]
+fn settle_inline(
+    vm: &mut Vm,
+    host: Host<'_>,
+    promise: ObjectId,
+    payload: u64,
+    word: u64,
+    outcome: Result<Value, Value>,
+) {
+    match outcome {
+        Ok(value) => settle_inline_fulfilled(vm, host, promise, payload, word, value),
+        Err(reason) => settle_inline_reject(vm, host, promise, payload, word, reason),
+    }
+}
+
 fn settle(vm: &mut Vm, host: Host<'_>, promise: ObjectId, outcome: Result<Value, Value>) {
     let Some(&[payload, word]) = vm.heap.cells.get(promise.raw() as usize + 1) else {
         return;
     };
-    if ((word >> 16) & 0xFF) as u8 != ObjectKind::Promise.as_u8() || (word >> 32) as u32 != 0 {
+    if ((word >> 16) & 0xFF) as u8 != ObjectKind::Promise.as_u8() {
+        return;
+    }
+    let tag = (word >> 32) as u32;
+    if tag == PROMISE_INLINE_FULFILLED {
+        return;
+    }
+    if tag != PROMISE_SPILLED {
+        settle_inline(vm, host, promise, payload, word, outcome);
         return;
     }
     let index = payload as u32;
@@ -242,7 +370,15 @@ fn settle_fulfilled_body(vm: &mut Vm, host: Host<'_>, promise: ObjectId, value: 
     let Some(&[payload, word]) = vm.heap.cells.get(promise.raw() as usize + 1) else {
         return;
     };
-    if ((word >> 16) & 0xFF) as u8 != ObjectKind::Promise.as_u8() || (word >> 32) as u32 != 0 {
+    if ((word >> 16) & 0xFF) as u8 != ObjectKind::Promise.as_u8() {
+        return;
+    }
+    let tag = (word >> 32) as u32;
+    if tag == PROMISE_INLINE_FULFILLED {
+        return;
+    }
+    if tag != PROMISE_SPILLED {
+        settle_inline_fulfilled(vm, host, promise, payload, word, value);
         return;
     }
     let index = payload as u32;
@@ -312,21 +448,60 @@ pub(crate) fn resolve_promise(vm: &mut Vm, host: Host<'_>, promise: ObjectId, re
     enqueue(vm, host, Job::call_then(promise, target, then));
 }
 
+#[cold]
+#[inline(never)]
+fn react_to_spill(vm: &mut Vm, promise: ObjectId, payload: u64, word: u64, reaction: Reaction) {
+    let tag = (word >> 32) as u32;
+    let reactions = match decode_inline_reaction(tag, payload) {
+        Some(first) => Reactions::Many(vec![first, reaction]),
+        None => Reactions::One(reaction),
+    };
+    spill_promise(
+        vm,
+        promise,
+        word,
+        PromiseData {
+            phase: Phase::Pending(reactions),
+            handled: true,
+            reported: false,
+            uses: 0,
+        },
+    );
+}
+
 /// `PerformPromiseThen`. The caller keeps `promise` and what `reaction` refers to alive,
 /// because telling the host about a handler can run host code.
 pub(super) fn react_to(vm: &mut Vm, host: Host<'_>, promise: ObjectId, reaction: Reaction) {
-    let Some(&[payload, word]) = vm.heap.cells.get(promise.raw() as usize + 1) else {
+    let idx = promise.raw() as usize + 1;
+    let Some(&[payload, word]) = vm.heap.cells.get(idx) else {
         return;
     };
     if ((word >> 16) & 0xFF) as u8 != ObjectKind::Promise.as_u8() {
         return;
     }
-    if (word >> 32) as u32 == PROMISE_INLINE_FULFILLED {
+    let tag = (word >> 32) as u32;
+    if tag == PROMISE_INLINE_FULFILLED {
         enqueue(
             vm,
             host,
             Job::react(reaction, Ok(Value::from_bits(payload))),
         );
+        return;
+    }
+    if tag == PROMISE_INLINE_PENDING
+        && let Some((new_tag, new_payload)) = encode_inline_reaction(reaction)
+    {
+        if word & u64::from(FLAG_CLEAN) != 0 {
+            vm.heap.record_write(promise);
+        }
+        let new_word = (word & 0xFFFF_FFFF & !u64::from(FLAG_CLEAN)) | (u64::from(new_tag) << 32);
+        if let Some(cell) = vm.heap.cells.get_mut(idx) {
+            *cell = [new_payload, new_word];
+        }
+        return;
+    }
+    if tag != PROMISE_SPILLED {
+        react_to_spill(vm, promise, payload, word, reaction);
         return;
     }
     let index = payload as u32;
@@ -402,10 +577,28 @@ fn react_to_slow(vm: &mut Vm, host: Host<'_>, promise: ObjectId, index: u32, rea
 /// Returns `false` when the promise is settled or already has reactions.
 #[inline(always)]
 pub(super) fn react_to_pending_fast(vm: &mut Vm, promise: ObjectId, reaction: Reaction) -> bool {
-    let Some(&[payload, word]) = vm.heap.cells.get(promise.raw() as usize + 1) else {
+    let idx = promise.raw() as usize + 1;
+    let Some(&[payload, word]) = vm.heap.cells.get(idx) else {
         return false;
     };
-    if ((word >> 16) & 0xFF) as u8 != ObjectKind::Promise.as_u8() || (word >> 32) as u32 != 0 {
+    if ((word >> 16) & 0xFF) as u8 != ObjectKind::Promise.as_u8() {
+        return false;
+    }
+    let tag = (word >> 32) as u32;
+    if tag == PROMISE_INLINE_PENDING {
+        let Some((new_tag, new_payload)) = encode_inline_reaction(reaction) else {
+            return false;
+        };
+        if word & u64::from(FLAG_CLEAN) != 0 {
+            vm.heap.record_write(promise);
+        }
+        let new_word = (word & 0xFFFF_FFFF & !u64::from(FLAG_CLEAN)) | (u64::from(new_tag) << 32);
+        if let Some(cell) = vm.heap.cells.get_mut(idx) {
+            *cell = [new_payload, new_word];
+        }
+        return true;
+    }
+    if tag != PROMISE_SPILLED {
         return false;
     }
     let index = payload as u32;
@@ -437,7 +630,9 @@ pub(super) fn note_unhandled(vm: &mut Vm, promise: ObjectId) -> bool {
 /// Creates the pair that an executor or a thenable gets, and leaves both rooted.
 /// The caller has opened a root frame that holds `promise`.
 pub(super) fn resolving_functions(vm: &mut Vm, promise: ObjectId) -> (Value, Value) {
-    let uses = data(vm, promise).map_or(0, |data| data.uses);
+    let uses = ensure_spilled(vm, promise)
+        .and_then(|index| vm.heap.promises.get_raw(index))
+        .map_or(0, |data| data.uses);
     let [resolve, reject] = [false, true].map(|rejects| {
         let slots = NativeSlots::Resolving {
             promise,
@@ -472,7 +667,9 @@ pub(super) fn call_with_resolving_functions(
     callee: Value,
     this: Value,
 ) {
-    let uses = data(vm, promise).map_or(0, |data| data.uses);
+    let uses = ensure_spilled(vm, promise)
+        .and_then(|index| vm.heap.promises.get_raw(index))
+        .map_or(0, |data| data.uses);
     let (resolve, reject) = resolving_functions(vm, promise);
     let Err(error) = vm.call_value(callee, this, &[resolve, reject], host) else {
         return;

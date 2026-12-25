@@ -21,6 +21,7 @@ const PLAIN_SWEEP_MASK: u64 = (0xFF << 16) | (FLAG_EXOTIC as u64) | (FLAG_TRACE 
 const PLAIN_ORDINARY: u64 = (ObjectKind::Ordinary as u64) << 16;
 const PLAIN_CLOSURE: u64 = (ObjectKind::Closure as u64) << 16;
 const PLAIN_ARRAY: u64 = (ObjectKind::Array as u64) << 16;
+const PLAIN_PROMISE: u64 = (ObjectKind::Promise as u64) << 16;
 
 /// The granules of a page that a cell starts at, one bit each, for every size class. With these
 /// a sweep finds the cells without a mark and never reads any of the others.
@@ -71,7 +72,7 @@ fn fresh_header_words(class: SlabClass, header: &ObjHeader) -> ([u64; 2], [u64; 
 }
 
 // Checks word 3 before words 0..2 and skips `dispose` for free, plain ordinary, plain
-// closure, and plain array cells whose cleanup needs no complex header decoding.
+// closure, plain inline promise, and plain array cells with no complex cleanup.
 #[inline(always)]
 fn sweep_word_fast(
     cells: &mut [[u64; 2]],
@@ -99,7 +100,9 @@ fn sweep_word_fast(
         let masked = word3 & PLAIN_SWEEP_MASK;
         if !cfg!(feature = "gc_zeal")
             && word1 == 0
-            && (masked == PLAIN_ORDINARY || masked == PLAIN_CLOSURE)
+            && (masked == PLAIN_ORDINARY
+                || masked == PLAIN_CLOSURE
+                || (masked == PLAIN_PROMISE && (word3 >> 32) != 0))
         {
             second[1] = free_word3;
             first[0] = u64::from(*head);
@@ -672,6 +675,63 @@ mod tests {
         let second = crate::gc::collect(&mut heap, &roots, &mut hooks);
         assert_eq!(second.objects_freed, 0);
         assert!(heap.is_live(kept));
+    }
+
+    #[test]
+    fn sweep_page_fast_path_frees_dead_inline_and_spilled_promises() {
+        let mut heap = Heap::new();
+        let mut hooks = crate::host::NoopHostHooks;
+        let (kept, dead_pending, dead_fulfilled, dead_spilled, prom_raw) = {
+            let mut scope = crate::gc::RootScope::new(&mut heap);
+            let kept = scope.heap_mut().alloc_object(
+                SlabClass::Class0,
+                ObjHeader {
+                    aux_u32: super::super::promise::PROMISE_INLINE_FULFILLED,
+                    ..ObjHeader::new(ObjectKind::Promise)
+                },
+            );
+            scope.root_obj(kept);
+            let dead_pending = scope.heap_mut().alloc_object(
+                SlabClass::Class0,
+                ObjHeader {
+                    aux_u32: super::super::promise::PROMISE_INLINE_PENDING,
+                    ..ObjHeader::new(ObjectKind::Promise)
+                },
+            );
+            scope.root_obj(dead_pending);
+            let dead_fulfilled = scope.heap_mut().alloc_object(
+                SlabClass::Class0,
+                ObjHeader {
+                    aux_u32: super::super::promise::PROMISE_INLINE_FULFILLED,
+                    payload: Value::from_i32(7).to_bits(),
+                    ..ObjHeader::new(ObjectKind::Promise)
+                },
+            );
+            scope.root_obj(dead_fulfilled);
+            let prom_raw = scope
+                .heap_mut()
+                .promises
+                .alloc_raw(crate::heap::PromiseData::default());
+            let dead_spilled = scope.heap_mut().alloc_object(
+                SlabClass::Class0,
+                ObjHeader {
+                    payload: u64::from(prom_raw),
+                    ..ObjHeader::new(ObjectKind::Promise)
+                },
+            );
+            scope.root_obj(dead_spilled);
+            (kept, dead_pending, dead_fulfilled, dead_spilled, prom_raw)
+        };
+        let roots = [crate::value::Value::from_object(kept)];
+        let stats = crate::gc::collect(&mut heap, &roots, &mut hooks);
+        assert_eq!(stats.objects_freed, 3);
+        assert!(heap.is_live(kept));
+        for dead in [dead_pending, dead_fulfilled, dead_spilled] {
+            assert!(!heap.is_live(dead));
+            assert_eq!(heap.kind_of(dead), ObjectKind::Free);
+        }
+        assert!(heap.promises.get_raw(prom_raw).is_none());
+        assert!(heap.miscounted().is_empty());
     }
 
     #[test]
