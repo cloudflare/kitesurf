@@ -25,8 +25,7 @@ use super::{
     FRAME_IS_GENERATOR, FRAME_IS_GUARDED, FRAME_IS_INVOKE, OpResult, RunStep, Vm, ops, property,
     property_cold,
 };
-use super::call::Place;
-use super::dispatch_cold::Pin;
+use super::{call::Place, dispatch_cold::Pin};
 
 /// One live iterator record identified by an internal integer token.
 #[derive(Clone)]
@@ -82,8 +81,8 @@ mod async_fn;
 mod async_gen;
 pub(super) mod builtin;
 pub(crate) use builtin::{
-    ARRAY_CONCAT_INTACT, ARRAY_SPECIES_INTACT, advance_builtin, array_concat_intact,
-    array_species_intact, is_intact as arrays_are_intact, iterator_ids,
+    ARRAY_CONCAT_INTACT, ARRAY_SPECIES_INTACT, advance_builtin, array_concat_intact, iterator_ids,
+    array_species_intact, is_intact as arrays_are_intact, set_is_intact as sets_are_intact,
 };
 pub(super) use builtin::{Advanced, BuiltinIter, KnownIteration, run_builtin};
 mod create;
@@ -347,8 +346,9 @@ mod iter_gen;
 pub use iter_gen::plain_array_items;
 pub(crate) use iter_gen::{
     add_join_window, array_from_const, array_from_registers, array_from_spread, array_from_values,
-    array_from_window, charge_dense_spread, collect_window_values, new_array, object_with,
-    short_add_join, short_template, spread_arguments, spread_value, template_concat_window,
+    array_from_window, charge_dense_spread, clone_plain_set_array, collect_window_values,
+    is_plain_set, new_array, object_with, short_add_join, short_template, spread_arguments,
+    spread_value, template_concat_window,
 };
 
 #[rustfmt::skip] mod gen_impl {

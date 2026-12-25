@@ -56,7 +56,8 @@ pub(crate) use iter::{GenOp, advance_builtin, generator_method, iterator_ids};
 pub(crate) use iter::{iter_result_shape, make_iter_result, remember_generators};
 pub(crate) use iter::{
     ARRAY_CONCAT_INTACT, ARRAY_SPECIES_INTACT, array_concat_intact, array_from_values,
-    array_species_intact, arrays_are_intact, new_array, object_with,
+    array_species_intact, arrays_are_intact, clone_plain_set_array, is_plain_set, new_array,
+    object_with, sets_are_intact,
 };
 pub(crate) mod lazy;
 mod loop_ops;

@@ -243,7 +243,7 @@ fn map_is_intact(vm: &mut Vm) -> bool {
 }
 
 #[inline]
-fn set_is_intact(vm: &mut Vm) -> bool {
+pub(crate) fn set_is_intact(vm: &mut Vm) -> bool {
     iteration_flags(vm) & SET_INTACT != 0
 }
 

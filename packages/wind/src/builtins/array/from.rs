@@ -47,6 +47,22 @@ pub(super) fn array_from(
         require_callable(vm, mapfn)?;
     }
     let this_arg = arg(args, 2);
+    if let Some(set_id) = items.as_object()
+        && crate::vm::is_plain_set(vm, set_id)
+        && (this.as_object() == vm.intrinsics.array_ctor || !value_is_constructor(vm, this))
+    {
+        if mapfn.is_undefined() {
+            let cloned = with_roots(vm, |vm| {
+                vm.root_temp(items);
+                crate::vm::clone_plain_set_array(vm, host, set_id)
+            })?;
+            if let Some(array) = cloned {
+                return Ok(array);
+            }
+        } else {
+            return from_plain_set_mapped(vm, host, items, set_id, mapfn, this_arg);
+        }
+    }
     with_roots(vm, |vm| {
         vm.root_temp(items);
         vm.root_temp(mapfn);
@@ -75,6 +91,103 @@ pub(super) fn array_from(
         }
         from_array_like(vm, host, items, mapfn, this_arg, this)
     })
+}
+
+fn from_plain_set_mapped(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    items: Value,
+    set_id: ObjectId,
+    mapfn: Value,
+    this_arg: Value,
+) -> R<Value> {
+    with_roots(vm, |vm| {
+        vm.root_temp(items);
+        vm.root_temp(mapfn);
+        vm.root_temp(this_arg);
+        let init_cap = {
+            let payload = vm.heap.header(set_id).payload as u32;
+            vm.heap.sets.get_raw(payload).map_or(0, |table| table.len())
+        };
+        if init_cap == 0 {
+            return array_with_len(vm, 0);
+        }
+        let target = crate::vm::new_array(
+            vm,
+            ElementsKind::PackedValues(Vec::with_capacity(init_cap.min(1024))),
+        );
+        vm.root_temp(target);
+        let target_id = target.as_object().expect("array");
+        let elements_id = vm.heap.elements_of(target_id).expect("packed elements");
+        with_callback(vm, host, mapfn, this_arg, |vm, host, mapper| {
+            let mut cursor = 0u64;
+            let mut index = 0u64;
+            loop {
+                let roots = vm.heap.roots.len();
+                vm.charge_work(NATIVE_WORK_PER_STEP)?;
+                let payload = vm.heap.header(set_id).payload as u32;
+                let Some(value) = crate::builtins::collections::keyed::next_entry::<Value>(
+                    vm,
+                    payload,
+                    &mut cursor,
+                ) else {
+                    return Ok(target);
+                };
+                let mapped = match mapper.call(vm, host, [value, index_key(index)]) {
+                    Ok(mapped) => mapped,
+                    Err(error) => {
+                        close_plain_set_on_error(vm, host, items, cursor, &error);
+                        return Err(error);
+                    }
+                };
+                let stored = index < u64::from(MAX_DENSE_ARRAY_LEN)
+                    && vm
+                        .heap
+                        .elements
+                        .fill_or_append(elements_id, index as u32, mapped)
+                        == Some(true);
+                if !stored {
+                    vm.root_temp(mapped);
+                    if let Err(error) =
+                        create_data_property_or_throw(vm, host, target, index, mapped)
+                    {
+                        close_plain_set_on_error(vm, host, items, cursor, &error);
+                        return Err(error);
+                    }
+                }
+                vm.heap.roots.truncate(roots);
+                index = index
+                    .checked_add(1)
+                    .ok_or_else(|| err(ErrorKind::RangeError, "Invalid array length"))?;
+            }
+        })
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn close_plain_set_on_error(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    items: Value,
+    cursor: u64,
+    error: &crate::error::JsError,
+) {
+    if crate::vm::sets_are_intact(vm) {
+        return;
+    }
+    let thrown = vm.take_thrown_value(error);
+    vm.root_temp(thrown.unwrap_or(Value::UNDEFINED));
+    let iterator = crate::builtins::collections::keyed::set_iterator_at(vm, items, cursor);
+    vm.root_temp(iterator);
+    if let Ok(method) = get_property(vm, host, iterator, Atom::RETURN)
+        && is_callable(vm, method)
+    {
+        let _ = vm.call_value(method, iterator, &[], host);
+    }
+    if let Some(value) = thrown {
+        vm.record_thrown_value(error.clone(), value);
+    }
 }
 
 #[optimize(size)]
@@ -379,5 +492,122 @@ mod tests {
             .expect_err("infinite iterator");
         assert_eq!(error.kind, ErrorKind::InternalError);
         assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+    }
+
+    #[test]
+    fn plain_set_spread_and_array_from_cover_values_holes_and_mutations() {
+        let source = r##"
+(() => {
+  const out = [];
+  out.push(String([...new Set()].length));
+  out.push([...new Set([1, 2, 3])].join(","));
+  out.push([...new Set(["a", undefined, null, NaN, -0])].map(String).join(","));
+  const holed = new Set([1, 2, 3, 4]);
+  holed.delete(2);
+  out.push([...holed].join(",") + "/" + Array.from(holed).join(","));
+  out.push([0, ...holed, 9].join(",") + "/" + ((...a) => a.join(","))(...holed));
+  const clearedByLater = new Set([{ k: "x" }, { k: "y" }]);
+  const later = {
+    [Symbol.iterator]: function* () {
+      clearedByLater.clear();
+      yield { k: "z" };
+    },
+  };
+  out.push([...clearedByLater, ...later].map((o) => o.k).join(","));
+  out.push(
+    Array.from(new Set()).length + "/" +
+      Array.from(new Set(), () => { throw new Error("no"); }).length
+  );
+  out.push(
+    Array.from(
+      new Set(["a", "b"]),
+      function (v, i) { return this.p + i + ":" + v; },
+      { p: "#" }
+    ).join(",")
+  );
+  const live = new Set([1, 2, 3]);
+  const liveMapped = Array.from(live, (v, i) => {
+    if (v === 1) { live.delete(2); live.add(4); }
+    return i + ":" + v;
+  });
+  const cleared = new Set([1, 2, 3]);
+  const clearedMapped = Array.from(cleared, (v) => {
+    cleared.clear();
+    return v;
+  });
+  out.push(liveMapped.join(",") + "|" + clearedMapped.join(","));
+  const nonCtor = Array.from.call(() => {}, new Set([5, 6]));
+  class Sub extends Array {}
+  const sub = Sub.from(new Set([5, 6]));
+  out.push(
+    [Array.isArray(nonCtor), nonCtor.join(",")].join(":") + "/" +
+      [sub instanceof Sub, sub.join(",")].join(":")
+  );
+  const tagged = new Set([7, 8]);
+  tagged.extra = 1;
+  out.push([...tagged].join(",") + "/" + Array.from(tagged).join(","));
+  return out.join("|");
+})()
+"##;
+        assert_eq!(
+            crate::eval_fresh(source).expect("plain set spread"),
+            concat!(
+                "0|1,2,3|a,undefined,null,NaN,0|1,3,4/1,3,4|0,1,3,4,9/1,3,4|x,y,z|",
+                "0/0|#0:a,#1:b|0:1,1:3,2:4|1|true:5,6/true:5,6|7,8/7,8"
+            )
+        );
+    }
+
+    #[test]
+    fn plain_set_spread_and_array_from_notice_protocol_changes_and_close() {
+        let source = r#"
+(() => {
+  const out = [];
+  const own = new Set([1, 2]);
+  own[Symbol.iterator] = function* () { yield 9; };
+  out.push([...own].join(",") + "/" + Array.from(own).join(",") + "/" +
+    Array.from(own, (x) => x + 1).join(","));
+  class SubSet extends Set { *[Symbol.iterator]() { yield 8; } }
+  const sub = new SubSet([1, 2]);
+  out.push([...sub].join(",") + "/" + Array.from(sub).join(","));
+  const savedSet = Set.prototype[Symbol.iterator];
+  Set.prototype[Symbol.iterator] = function* () { yield 7; };
+  out.push([...new Set([1, 2])].join(",") + "/" + Array.from(new Set([1, 2])).join(","));
+  Set.prototype[Symbol.iterator] = savedSet;
+  const setIter = Object.getPrototypeOf(new Set().values());
+  const savedNext = setIter.next;
+  setIter.next = function () {
+    const r = savedNext.call(this);
+    if (typeof r.value === "number") r.value *= 10;
+    return r;
+  };
+  out.push([...new Set([2, 3])].join(",") + "/" + Array.from(new Set([2, 3])).join(","));
+  setIter.next = savedNext;
+  const s = new Set([10, 20, 30]);
+  const log = [];
+  let err = "";
+  try {
+    Array.from(s, function (v) {
+      log.push("v:" + v);
+      setIter.return = function () {
+        const next = this.next();
+        log.push("ret:" + next.value + ":" + next.done);
+        return {};
+      };
+      throw "boom";
+    });
+  } catch (e) {
+    err = "err:" + e;
+  }
+  delete setIter.return;
+  log.push(err);
+  out.push(log.join(","));
+  return out.join("|");
+})()
+"#;
+        assert_eq!(
+            crate::eval_fresh(source).expect("plain set protocol"),
+            "9/9/10|8/8|7/7|20,30/20,30|v:10,ret:20:false,err:boom"
+        );
     }
 }
