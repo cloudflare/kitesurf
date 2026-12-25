@@ -58,7 +58,7 @@ impl FuncCtx {
         let pc = self.code.len();
         self.last_op = Some(pc);
         self.code.extend([header, test.payload(when)]);
-        self.spans.extend([span; 2]);
+        self.spans.push_n(span, 2);
         let kind = FixupKind::ExtRel24;
         self.fixups.push(Fixup { pc, label, kind });
     }
