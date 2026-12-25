@@ -1539,6 +1539,34 @@ impl BoxStyle {
         self
     }
 
+    /// Drop the rare fields that inline text does not inherit, keeping the inherited ones.
+    pub fn keep_inherited_rare(&mut self) {
+        let Some(rare) = self.rare.as_deref() else { return };
+        let RareBoxStyle {
+            transform: _, transform_origin_pct: _, align_content_unsafe: _, clips_paint_contain: _,
+            aspect_ratio_auto: _, grid: _, column_count: _, column_width: _, column_height: _,
+            block_align: _, anchor: _, cold: _, padding: _, inset: _, min_width: _, min_height: _,
+            max_width: _, max_height: _, aspect_ratio: _, z_index: _, opacity: _, order: _,
+            flex_direction: _, flex_wrap: _, flex_grow: _, flex_shrink: _, flex_basis: _,
+            align_items: _, align_self: _, align_content: _, justify_content: _, justify_items: _,
+            justify_self: _, row_gap: _, column_gap: _, table_layout: _, line_clamp: _,
+            break_before: _, break_after: _, break_inside: _,
+            border_collapse, border_spacing, caption_side, font_stretch, text_align_last,
+            text_indent, indented_lines, orphans, widows, tab_size, letter_spacing,
+            word_spacing, list_style_type, ruby_align, ruby_overhang, text_box,
+        } = rare;
+        let mut kept = RareBoxStyle::default();
+        (kept.border_collapse, kept.border_spacing) = (*border_collapse, *border_spacing);
+        (kept.caption_side, kept.font_stretch) = (*caption_side, *font_stretch);
+        (kept.text_align_last, kept.text_indent) = (*text_align_last, *text_indent);
+        (kept.indented_lines, kept.orphans, kept.widows) = (*indented_lines, *orphans, *widows);
+        (kept.tab_size, kept.letter_spacing, kept.word_spacing) =
+            (*tab_size, *letter_spacing, *word_spacing);
+        (kept.list_style_type, kept.ruby_align, kept.ruby_overhang, kept.text_box) =
+            (*list_style_type, *ruby_align, *ruby_overhang, *text_box);
+        self.rare = kept.into_shared();
+    }
+
     #[inline]
     fn flag(&self, bit: u32) -> bool {
         self.flags & bit != 0

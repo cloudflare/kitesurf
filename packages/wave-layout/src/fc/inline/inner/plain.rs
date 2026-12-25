@@ -262,7 +262,7 @@ impl<'t> LineFinder<'t> {
         style.position = PositionKind::Static;
         style.float = FloatSide::None;
         style.vertical_align = VerticalAlign::Baseline;
-        style.rare = None;
+        style.keep_inherited_rare();
         self.boxes.push_style(style)
     }
 

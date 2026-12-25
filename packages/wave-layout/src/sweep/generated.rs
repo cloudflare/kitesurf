@@ -913,9 +913,7 @@ pub(super) fn inline_text_style(base: &BoxStyle) -> BoxStyle {
     cloned.position = PositionKind::Static;
     cloned.float = FloatSide::None;
     cloned.vertical_align = VerticalAlign::Baseline;
-    let text_box = cloned.text_box();
-    cloned.rare = None;
-    cloned.set_rare(|rare| rare.text_box = text_box);
+    cloned.keep_inherited_rare();
     cloned.margin = [LengthPctAuto::Px(0.0); 4];
     cloned.border = [0.0; 4];
     cloned.width = LengthPctAuto::Auto;

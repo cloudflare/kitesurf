@@ -2899,7 +2899,7 @@ fn inline_content_style_of(base: &BoxStyle) -> BoxStyle {
     cloned.float = FloatSide::None;
     cloned.vertical_align = VerticalAlign::Baseline;
     let text_box = cloned.text_box().without_trim();
-    cloned.rare = None;
+    cloned.keep_inherited_rare();
     cloned.set_text_box(text_box);
     cloned.margin = [LengthPctAuto::Px(0.0); 4];
     cloned.border = [0.0; 4];

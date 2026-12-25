@@ -2381,8 +2381,8 @@ fn dom_inline_text_style(boxes: &BoxTree, s: &mut InlineScratch, base_style: Sty
     cloned.float = FloatSide::None;
     cloned.vertical_align = VerticalAlign::Baseline;
     let text_box = cloned.text_box().without_trim();
-    cloned.rare = None;
-    cloned.set_rare(|rare| rare.text_box = text_box);
+    cloned.keep_inherited_rare();
+    cloned.set_text_box(text_box);
     let id = s.push_dom_style(boxes, cloned);
     s.dom_text_styles.push((base_style, id));
     id

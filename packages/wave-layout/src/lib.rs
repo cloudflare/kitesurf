@@ -2972,6 +2972,25 @@ mod tests {
     }
 
     #[test]
+    fn direct_text_keeps_inherited_rare_style_like_a_span() {
+        let style = "letter-spacing:3px;word-spacing:5px;tab-size:12px;text-indent:7px";
+        let (doc, engine) = layout_html(&format!(
+            "<!doctype html><style>body,p{{margin:0}}</style>\
+             <p id=direct style='{style}'>a b\tc</p>\
+             <p id=wrapped style='{style}'><span>a b\tc</span></p>"
+        ));
+        let text_rects = |id: &str| {
+            let element = node_id(&doc, id);
+            let node = doc.links(element).and_then(|links| links.first_child()).expect("text");
+            query::client_rects(engine.fragments(), node, engine.scroll())
+        };
+        let shape = |rects: Vec<PhysicalRect>| -> Vec<(f32, f32, f32)> {
+            rects.into_iter().map(|r| (r.x, r.width, r.height)).collect()
+        };
+        assert_eq!(shape(text_rects("direct")), shape(text_rects("wrapped")));
+    }
+
+    #[test]
     fn size_budgets_hold() {
         assert_eq!(size_of::<BoxId>(), 4);
         assert_eq!(size_of::<Option<BoxId>>(), 4);
