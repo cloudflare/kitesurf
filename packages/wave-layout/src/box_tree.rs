@@ -514,7 +514,7 @@ impl BoxTree {
         }
         if let Some(bits) = self.style_is_ruby.get_mut(word) {
             let bit = 1u64 << (index & 63);
-            if ruby {
+            if ruby != 0 {
                 *bits |= bit;
             } else {
                 *bits &= !bit;

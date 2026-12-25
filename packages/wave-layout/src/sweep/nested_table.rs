@@ -580,7 +580,7 @@ fn place_final(
             let Some(plan) = laid.get(i) else {
                 continue;
             };
-            (plan.cell.box_id, plan.padding, plan.border)
+            (plan.id, plan.padding, plan.border)
         } else {
             item_edges(parts, laid, i, child.style, caption_basis)
         };

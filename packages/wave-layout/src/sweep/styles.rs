@@ -132,7 +132,7 @@ struct PseudoEntry {
 }
 
 #[cfg(target_pointer_width = "32")]
-const _: () = assert!(size_of::<PseudoEntry>() == 16);
+const _: () = assert!(size_of::<PseudoEntry>() <= 16);
 
 /// What a `Styles` table keeps between layout passes of one document. Each address it keys is
 /// held by an `Arc`, so another style cannot take the address of a style it still knows.

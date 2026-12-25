@@ -258,15 +258,22 @@ impl CounterResolver {
         let outer_end = self
             .counters
             .partition_point(|counter| counter.depth < depth);
-        let (outer, inner) = self.counters.split_at_mut(outer_end);
-        let outer: &[ActiveCounter] = outer;
-        inner.retain_mut(|counter| {
-            if counter.depth > depth || outer.iter().any(|o| o.name == counter.name) {
-                return false;
+        let mut write = outer_end;
+        for read in outer_end..self.counters.len() {
+            let drop_entry = self.counters[read].depth > depth
+                || self.counters[..outer_end]
+                    .iter()
+                    .any(|o| o.name == self.counters[read].name);
+            if drop_entry {
+                continue;
             }
-            counter.is_own = false;
-            true
-        });
+            if write != read {
+                self.counters.swap(write, read);
+            }
+            self.counters[write].is_own = false;
+            write += 1;
+        }
+        self.counters.truncate(write);
     }
 
     /// Return the innermost value of `name`, or zero when no counter is in scope.
