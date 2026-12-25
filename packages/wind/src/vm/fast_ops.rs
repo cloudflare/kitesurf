@@ -339,17 +339,10 @@ pub(super) fn loose_eq_prim(vm: &Vm, left: Value, right: Value) -> Option<bool> 
         return Some(true);
     }
     if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
-        if !a.is_gc_managed() && !b.is_gc_managed() {
-            return Some(false);
+        if let (Some(equal), _) = vm.heap.strings.same_text_with_work(a, b) {
+            return Some(equal);
         }
-        if vm.fuel != u64::MAX
-            && a.is_gc_managed()
-            && b.is_gc_managed()
-            && ops::string_compare_work(vm.heap.strings.len(a), vm.heap.strings.len(b)) > 0
-        {
-            return None;
-        }
-        return Some(vm.heap.strings.same_text(a, b));
+        return (vm.fuel == u64::MAX).then(|| vm.heap.strings.same_text(a, b));
     }
     if left.is_object() || right.is_object() || left.is_bigint() || right.is_bigint() {
         return None;
