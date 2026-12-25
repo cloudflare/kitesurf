@@ -1048,9 +1048,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                     &mut self.class_buf_b,
                     |_| true,
                 )
-                && (!self.index.attr_pred_overflow
-                    || key.attr_hash == 0
-                    || same_referenced_attrs(self.dom, self.index, entry.node, node));
+                && self.same_hashed_attrs(key.attr_hash, entry.node, node);
             if same {
                 let has_pseudos = entry.before.is_some()
                     || entry.after.is_some()
@@ -1102,6 +1100,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                     && entry.state == state
                     && entry.attr_hash == attr_hash
                     && entry.pos_bits == pos_bits
+                    && self.same_hashed_attrs(attr_hash, entry.node, node)
                     && self.same_equiv_features(entry.node, node) =>
             {
                 Some(entry.equiv_id)
@@ -1153,6 +1152,13 @@ impl<'a, D: DomView> Resolver<'a, D> {
             }
         });
         (hash ^ (hash >> 32)) as u32
+    }
+
+    /// Past 64 predicates `attr_hash` is a hash, not an exact mask, so compare the attributes.
+    fn same_hashed_attrs(&self, attr_hash: u64, a: NodeId, b: NodeId) -> bool {
+        !self.index.attr_pred_overflow
+            || attr_hash == 0
+            || same_referenced_attrs(self.dom, self.index, a, b)
     }
 
     fn same_equiv_features(&mut self, a: NodeId, b: NodeId) -> bool {
@@ -2374,6 +2380,55 @@ mod tests {
     fn color_of(styles: &DocumentStyles, node: NodeId) -> Rgba8 {
         let boxed = computed(styles, node);
         styles.pool.paint(boxed.paint).color
+    }
+
+    /// Attribute indices whose mixed hashes XOR to zero, so any split of them collides.
+    fn xor_dependent_attrs(names: &[String]) -> Vec<usize> {
+        let mut basis: Vec<(u64, u128)> = Vec::new();
+        for (index, name) in names.iter().enumerate() {
+            let mut value = 0u64;
+            mix_attr_hash(&mut value, fnv_str_lower(name));
+            value &= !1;
+            let mut members = 1u128 << index;
+            for &(other, other_members) in &basis {
+                if value ^ other < value {
+                    value ^= other;
+                    members ^= other_members;
+                }
+            }
+            if value == 0 {
+                return (0..names.len()).filter(|i| members >> i & 1 == 1).collect();
+            }
+            basis.push((value, members));
+        }
+        Vec::new()
+    }
+
+    #[test]
+    fn colliding_overflow_attrs_do_not_share_descendant_styles() {
+        let names: Vec<String> = (0..80).map(|i| format!("data-a{i}")).collect();
+        let dependent = xor_dependent_attrs(&names);
+        let (&lone, rest) = dependent.split_first().expect("80 values in 63 bits");
+        let mut dom = TestDom::new();
+        let document = dom.root();
+        let root = element(&mut dom, document, "html", &[]);
+        let attrs = |keep: &dyn Fn(usize) -> bool| -> Vec<(&str, &str)> {
+            let kept = names.iter().enumerate().filter(|(i, _)| keep(*i));
+            kept.map(|(_, name)| (name.as_str(), "")).collect()
+        };
+        element(&mut dom, root, "p", &attrs(&|_| true));
+        let first = element(&mut dom, root, "div", &attrs(&|i| i == lone));
+        let first_span = element(&mut dom, first, "span", &[]);
+        let second = element(&mut dom, root, "div", &attrs(&|i| rest.contains(&i)));
+        let second_span = element(&mut dom, second, "span", &[]);
+        let mut css = String::new();
+        for (i, name) in names.iter().enumerate() {
+            let red = if i == lone { 255 } else { 0 };
+            css.push_str(&format!("[{name}] span {{ color: rgb({red}, 0, 0) }} "));
+        }
+        let styles = resolve(&dom, "", &[&css]);
+        assert_eq!(color_of(&styles, first_span), Rgba8([255, 0, 0, 255]));
+        assert_eq!(color_of(&styles, second_span), Rgba8::BLACK);
     }
 
     #[test]
