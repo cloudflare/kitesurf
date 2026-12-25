@@ -7,6 +7,7 @@ use std::process::ExitCode;
 
 use sand_oracle::coverage::{
     baseline_counts, evaluate_guarded, format_show, format_summary, read_cases, summarize,
+    CaseResult, Status,
 };
 use sand_oracle::{compare_baseline, format_baseline, parse_baseline, BaselineCounts};
 
@@ -16,6 +17,7 @@ struct Options {
     baseline: Option<String>,
     write_baseline: Option<String>,
     show: Option<String>,
+    failures: Option<String>,
 }
 
 fn main() -> ExitCode {
@@ -44,6 +46,26 @@ fn main() -> ExitCode {
             if result.case.property.as_deref() == Some(show) {
                 println!("{}", format_show(result));
             }
+        }
+    }
+    if let Some(path) = options.failures.as_deref() {
+        let failed = |result: &&CaseResult| {
+            matches!(
+                result.status,
+                Status::Wrong | Status::Missing | Status::Extra | Status::Crash
+            )
+        };
+        let lines: Vec<String> = results
+            .iter()
+            .filter(failed)
+            .map(|result| {
+                let property = result.case.property.as_deref().unwrap_or("selector");
+                format!("{property}\t{}", format_show(result))
+            })
+            .collect();
+        if let Err(err) = std::fs::write(path, lines.join("\n")) {
+            eprintln!("cannot write failures {path}: {err}");
+            return ExitCode::from(1);
         }
     }
     let baseline = match options.baseline.as_deref().map(read_baseline).transpose() {
@@ -86,7 +108,7 @@ fn read_baseline(path: &str) -> Result<BaselineCounts, String> {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: sand_css_coverage <cases.jsonl> [--baseline <file>] [--write-baseline <file>] [--show <property>]");
+    eprintln!("usage: sand_css_coverage <cases.jsonl> [--baseline <file>] [--write-baseline <file>] [--show <property>] [--failures <file>]");
     ExitCode::from(2)
 }
 
@@ -99,6 +121,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             "--write-baseline" => {
                 options.write_baseline = Some(flag_value(&mut iter, "--write-baseline")?);
             }
+            "--failures" => options.failures = Some(flag_value(&mut iter, "--failures")?),
             "--show" => options.show = Some(flag_value(&mut iter, "--show")?),
             other if other.starts_with("--") => {
                 return Err(format!("error: unknown option {other}"))
