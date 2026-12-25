@@ -1,0 +1,359 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! In-loop built-in subclass construction and lightweight native constructor shims.
+//! These paths avoid building temporary `new_target_context` dictionaries on hot calls.
+
+use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
+use crate::error::JsError;
+use crate::heap::{FLAG_CTOR, FLAG_IS_PROTO, ObjHeader, ObjectKind};
+#[cfg(feature = "gc_zeal")]
+use crate::heap::SlabClass;
+use crate::host::HostHooks;
+use crate::value::{ObjectId, ShapeId, Value};
+use crate::vm::{NATIVE_WORK_PER_STEP, Vm, constructor_prototype};
+
+use super::super::leave::PackedResume;
+use super::super::super::instance_of::{
+    CTOR_KIND_ARRAY, CTOR_KIND_ERROR, CTOR_KIND_MAP, CTOR_KIND_OBJECT, CTOR_KIND_SET,
+    cache_builtin_ctor_entry, constructor_prototype_with_header, native_proto_shape,
+};
+use super::{set_caller_pc, store_reg};
+
+#[inline(always)]
+fn next_hop_fuel(vm: &Vm, hops: u64) -> Option<(u64, u64)> {
+    let fuel = vm.fuel;
+    if hops == 0 || fuel == u64::MAX {
+        return Some((fuel, vm.work_remainder));
+    }
+    if fuel == 0 {
+        return None;
+    }
+    let total = vm.work_remainder.saturating_add(hops);
+    if total < NATIVE_WORK_PER_STEP {
+        return Some((fuel, total));
+    }
+    let steps = total / NATIVE_WORK_PER_STEP;
+    if fuel > steps {
+        Some((fuel - steps, total % NATIVE_WORK_PER_STEP))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(feature = "gc_zeal"))]
+#[inline(always)]
+fn alloc_empty_class0(
+    vm: &mut Vm,
+    kind: ObjectKind,
+    shape: ShapeId,
+    proto: Option<ObjectId>,
+) -> ObjectId {
+    vm.heap.alloc_empty_class0_fast(kind, shape, proto)
+}
+
+#[cfg(feature = "gc_zeal")]
+fn alloc_empty_class0(
+    vm: &mut Vm,
+    kind: ObjectKind,
+    shape: ShapeId,
+    proto: Option<ObjectId>,
+) -> ObjectId {
+    let mut header = ObjHeader::new(kind);
+    header.shape = shape;
+    header.proto = proto;
+    vm.rooted_alloc_object(SlabClass::Class0, header)
+}
+
+/// Maps a cached built-in tag to its intrinsic prototype.
+/// Used when the subclass `prototype` property is not an object.
+pub(super) fn builtin_fallback_proto(vm: &Vm, tag: u8) -> Option<ObjectId> {
+    match tag {
+        CTOR_KIND_ARRAY => vm.intrinsics.array_proto,
+        CTOR_KIND_MAP => vm.intrinsics.map_proto,
+        CTOR_KIND_SET => vm.intrinsics.set_proto,
+        CTOR_KIND_ERROR => vm.intrinsics.error_proto,
+        CTOR_KIND_OBJECT => vm.intrinsics.object_proto,
+        _ => None,
+    }
+}
+
+/// Constructs a built-in subclass instance inside the interpreter loop.
+/// Returns `None` when the call needs the general slow path or host work.
+pub(super) fn construct_builtin_in_loop(
+    vm: &mut Vm,
+    tag: u8,
+    proto: Option<ObjectId>,
+    first: usize,
+    argc: usize,
+    resume_pc: u32,
+) -> Option<Value> {
+    match tag {
+        CTOR_KIND_ARRAY => construct_array(vm, proto, first, argc),
+        CTOR_KIND_MAP | CTOR_KIND_SET => construct_collection(vm, tag, proto, first, argc),
+        CTOR_KIND_ERROR => construct_error(vm, proto, first, argc, resume_pc),
+        CTOR_KIND_OBJECT => Some(super::instance::create_inline(vm, proto).0),
+        _ => None,
+    }
+}
+
+fn construct_array(
+    vm: &mut Vm,
+    proto: Option<ObjectId>,
+    first: usize,
+    argc: usize,
+) -> Option<Value> {
+    if argc == 0 {
+        let id = alloc_empty_class0(vm, ObjectKind::Array, ShapeId::DENSE_ARRAY, proto);
+        return Some(Value::from_object(id));
+    }
+    if argc == 1 {
+        let arg0 = *vm.regs.get(first)?;
+        if let Some(n) = arg0.as_i32() {
+            let len = u32::try_from(n).ok()?;
+            return Some(crate::builtins::array_with_len_proto(vm, len, proto));
+        }
+        if !arg0.is_number() {
+            return crate::builtins::make_array_owned_proto(vm, vec![arg0], proto).ok();
+        }
+        return None;
+    }
+    let slice = vm.regs.get(first..first + argc)?.to_vec();
+    crate::builtins::make_array_owned_proto(vm, slice, proto).ok()
+}
+
+fn construct_collection(
+    vm: &mut Vm,
+    tag: u8,
+    proto: Option<ObjectId>,
+    first: usize,
+    argc: usize,
+) -> Option<Value> {
+    if argc == 0 || vm.regs.get(first).is_some_and(|v| v.is_nullish()) {
+        let kind = if tag == CTOR_KIND_MAP {
+            ObjectKind::Map
+        } else {
+            ObjectKind::Set
+        };
+        let id = alloc_empty_class0(vm, kind, ShapeId::EMPTY, proto);
+        return Some(Value::from_object(id));
+    }
+    None
+}
+
+fn construct_error(
+    vm: &mut Vm,
+    proto: Option<ObjectId>,
+    first: usize,
+    argc: usize,
+    resume_pc: u32,
+) -> Option<Value> {
+    if vm.proposals || argc > 1 {
+        return None;
+    }
+    let proto_id = proto?;
+    let msg = if argc == 0 {
+        None
+    } else {
+        let v = *vm.regs.get(first)?;
+        if v.is_undefined() {
+            None
+        } else {
+            Some(v.as_string()?)
+        }
+    };
+    set_caller_pc(vm, resume_pc);
+    let root_base = vm.enter_roots();
+    vm.root_temp(Value::from_object(proto_id));
+    let id = crate::builtins::error::stack::alloc_error(vm, proto_id, msg);
+    vm.exit_roots(root_base);
+    id.map(Value::from_object)
+}
+
+#[inline(never)]
+pub(super) fn finish_cached_builtin_ctor(
+    vm: &mut Vm,
+    tag: u8,
+    proto_bits: u64,
+    site: u64,
+    hops: u64,
+) -> PackedResume {
+    let Some((next_fuel, next_rem)) = next_hop_fuel(vm, hops) else {
+        return PackedResume::NONE;
+    };
+    let Some(caller) = vm.frames.last() else {
+        return PackedResume::NONE;
+    };
+    let caller_base = caller.reg_base() as usize;
+    let a = site as u8;
+    let argc = usize::from((site >> 8) as u8);
+    let resume_pc = (site >> 32) as u32;
+    let slot = caller_base + usize::from(a);
+    let proto = Value(proto_bits).as_object();
+    let Some(value) = construct_builtin_in_loop(vm, tag, proto, slot + 1, argc, resume_pc) else {
+        return PackedResume::NONE;
+    };
+    vm.fuel = next_fuel;
+    vm.work_remainder = next_rem;
+    store_reg(vm, slot, value);
+    PackedResume::same_frame(vm, caller_base, resume_pc)
+}
+
+fn resolve_builtin_parent(
+    vm: &mut Vm,
+    direct_parent: ObjectId,
+) -> Option<(u8, ObjectId, ObjectId, u32)> {
+    let mut current = direct_parent;
+    let mut hops = 1u32;
+    while let Some((_, chunk, marks)) = super::closure_parts(vm, current) {
+        if marks & FLAG_CTOR == 0 || !super::is_default_derived_ctor(vm, current, chunk) {
+            return None;
+        }
+        hops = hops.checked_add(1)?;
+        current = vm.heap.proto_of(current)?;
+    }
+    let (tag, proto) = [
+        (
+            vm.intrinsics.array_ctor,
+            CTOR_KIND_ARRAY,
+            vm.intrinsics.array_proto,
+        ),
+        (
+            vm.intrinsics.map_ctor,
+            CTOR_KIND_MAP,
+            vm.intrinsics.map_proto,
+        ),
+        (
+            vm.intrinsics.set_ctor,
+            CTOR_KIND_SET,
+            vm.intrinsics.set_proto,
+        ),
+        (
+            vm.intrinsics.error_ctor,
+            CTOR_KIND_ERROR,
+            vm.intrinsics.error_proto,
+        ),
+        (
+            vm.intrinsics.object_ctor,
+            CTOR_KIND_OBJECT,
+            vm.intrinsics.object_proto,
+        ),
+    ]
+    .into_iter()
+    .find_map(|(ctor, tag, proto)| (ctor == Some(current)).then_some((tag, proto)))?;
+    Some((tag, current, proto?, hops))
+}
+
+/// Caches and constructs a default derived subclass of an intrinsic built-in.
+/// Returns `NONE` for non-built-in parents so the ordinary constructor path runs.
+#[cold]
+#[inline(never)]
+pub(super) fn construct_default_derived_fast(
+    vm: &mut Vm,
+    callee: ObjectId,
+    g0: [u64; 2],
+    g1: [u64; 2],
+    site: u64,
+) -> PackedResume {
+    let Some(direct_parent) = ObjectId::from_raw((g0[0] >> 32) as u32) else {
+        return PackedResume::NONE;
+    };
+    let Some((tag, native_ctor, fallback, hops)) = resolve_builtin_parent(vm, direct_parent) else {
+        return PackedResume::NONE;
+    };
+    let Some(resolved) = constructor_prototype_with_header(vm, callee, g0, g1) else {
+        return PackedResume::NONE;
+    };
+    let proto_id = match resolved {
+        Some(proto_id) => {
+            cache_builtin_ctor_entry(vm, callee, direct_parent, native_ctor, proto_id, tag, hops);
+            proto_id
+        }
+        None => fallback,
+    };
+    finish_cached_builtin_ctor(
+        vm,
+        tag,
+        Value::from_object(proto_id).to_bits(),
+        site,
+        u64::from(hops),
+    )
+}
+
+/// Invokes a built-in constructor with a one-slot shaped shim instead of a dictionary context.
+/// The shim is a local value so nested constructor calls stay isolated.
+pub(crate) fn construct_native_with_shim(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    start_parent: ObjectId,
+    args: &[Value],
+    new_target: Value,
+    initial_hops: u64,
+) -> Option<Result<Value, JsError>> {
+    let mut current = start_parent;
+    let mut hops = initial_hops;
+    while let Some((_, chunk, marks)) = super::closure_parts(vm, current) {
+        if marks & FLAG_CTOR == 0 || !super::is_default_derived_ctor(vm, current, chunk) {
+            return None;
+        }
+        hops = hops.saturating_add(1);
+        current = vm.heap.proto_of(current)?;
+    }
+    let (_, fallback) = [
+        (vm.intrinsics.promise.ctor, vm.intrinsics.promise.proto),
+        (vm.intrinsics.map_ctor, vm.intrinsics.map_proto),
+        (vm.intrinsics.set_ctor, vm.intrinsics.set_proto),
+        (vm.intrinsics.error_ctor, vm.intrinsics.error_proto),
+        (vm.intrinsics.array_ctor, vm.intrinsics.array_proto),
+    ]
+    .into_iter()
+    .find(|(ctor, _)| *ctor == Some(current))?;
+    let fallback = fallback?;
+    let (next_fuel, next_rem) = next_hop_fuel(vm, hops)?;
+    let nt_id = new_target.as_object()?;
+    if !matches!(
+        vm.heap.kind_of(nt_id),
+        ObjectKind::Closure | ObjectKind::NativeFn
+    ) {
+        return None;
+    }
+    let resolved = constructor_prototype(vm, nt_id)?;
+    let final_proto = resolved.unwrap_or(fallback);
+    let native_header = vm.heap.header(current);
+    if native_header.kind != ObjectKind::NativeFn
+        || native_header.flags & FLAG_CTOR == 0
+        || native_header.flags & FLAG_NON_CONSTRUCTIBLE != 0
+    {
+        return None;
+    }
+    let native = *vm.natives.get(native_header.aux_u32 as usize)?;
+    let base = vm.enter_roots();
+    vm.root_temp(Value::from_object(current));
+    vm.root_temp(Value::from_object(final_proto));
+    for &arg in args {
+        vm.root_temp(arg);
+    }
+    let shape = native_proto_shape(vm);
+    let mut shim_header = ObjHeader::new(ObjectKind::NativeFn);
+    shim_header.shape = shape;
+    shim_header.proto = native_header.proto;
+    shim_header.payload = native_header.payload;
+    shim_header.flags = native_header.flags & !FLAG_IS_PROTO;
+    shim_header.aux_u32 = native_header.aux_u32;
+    let shim = Value::from_object(vm.heap.alloc_pair_object(
+        shim_header,
+        Value::from_object(final_proto),
+        Value::UNDEFINED,
+    ));
+    vm.root_temp(shim);
+    vm.fuel = next_fuel;
+    vm.work_remainder = next_rem;
+    let result = native.invoke(vm, host, shim, args);
+    vm.exit_roots(base);
+    Some(result)
+}
+
+#[cfg(test)]
+#[path = "builtin_tests.rs"]
+mod tests;

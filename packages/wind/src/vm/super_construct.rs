@@ -105,7 +105,11 @@ pub(crate) fn super_construct(
         &forwarded
     };
     let parent = Value::from_object(parent_id);
-    let value = rooted_construct(vm, host, parent, args, new_target, None)?;
+    let value =
+        match super::call::construct_native_with_shim(vm, host, parent_id, args, new_target, 0) {
+            Some(result) => result?,
+            None => rooted_construct(vm, host, parent, args, new_target, None)?,
+        };
     // The parent has run even when this was the second call, and only then is it an error.
     let this = match (captured, frame) {
         (Some(captured), _) => upvalue::read_upval(vm, running, captured.this),

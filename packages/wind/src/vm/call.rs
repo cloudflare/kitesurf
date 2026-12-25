@@ -146,6 +146,7 @@ pub(crate) use start::{
     push_generator, push_suspended, restart_frame,
 };
 pub(crate) use super_call::{SuperPush, push_class_ext_resume, push_construct_fast, pushes_ext_frame};
+pub(super) use super_call::construct_native_with_shim;
 pub(crate) use trap::{
     drop_note, enter_get, enter_get_direct, enter_get_element, enter_has, enter_set,
     enter_set_element, finish_trap,
@@ -320,6 +321,18 @@ fn push_js_frame(
         }
         let args = read_call_args(vm, caller_base + usize::from(a) + 1, argc);
         let new_target = Value::from_object(callee);
+        if let Some(parent_id) = vm.heap.proto_of(callee)
+            && let Some(outcome) =
+                super_call::construct_native_with_shim(vm, host, parent_id, &args, new_target, 1)
+        {
+            return match outcome {
+                Ok(value) => {
+                    set_reg(vm, caller_base + usize::from(a), value);
+                    CallOutcome::Value(value)
+                }
+                Err(error) => fail_call(vm, instr_pc, error),
+            };
+        }
         match super::call_cold::construct_default_derived(
             vm, host, callee, chunk, &args, new_target,
         ) {
