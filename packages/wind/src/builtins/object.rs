@@ -25,7 +25,7 @@ pub(crate) const CLOSURE_META_FLAG: u16 = 1 << 14;
 mod imp {
 use super::*;
 use crate::builtins::meta::{self, MethodSpec};
-use super::keys::{own_keys, own_keys_into};
+use super::keys::{own_keys, own_keys_into, KeyFilter};
 use super::integrity::{
     object_freeze, object_is_frozen, object_is_sealed, object_prevent_extensions, object_seal,
 };
@@ -221,7 +221,7 @@ pub(crate) fn own_enumerable_keys(vm: &mut Vm, host: Host<'_>, target: Value) ->
     // a shrunken or detached buffer no longer names a property.
     crate::builtins::typed_array::view::sync_view_buffer(vm, host, id);
     let mut out = Vec::new();
-    own_keys_into(vm, id, true, false, &mut out)?;
+    own_keys_into(vm, id, true, false, KeyFilter::StringsOnly, &mut out)?;
     Ok(out)
 }
 fn own_key_entry(vm: &mut Vm, id: ObjectId, key: KeyKind) -> Option<OwnEntry> {
@@ -749,13 +749,7 @@ fn object_get_own_property_descriptors(vm: &mut Vm, host: Host<'_>, _this: Value
 }
 #[optimize(size)]
 fn get_names(vm: &mut Vm, host: Host<'_>, args: &[Value], symbols: bool) -> R<Value> {
-    let target = arg(args, 0);
-    let keys = keys_of(vm, host, target, symbols)?;
-    with_roots(vm, |vm| {
-        let mut values = Vec::with_capacity(keys.len());
-        for key in keys { let value = key_value(vm, key); vm.root_temp(value); values.push(value); }
-        make_array_owned(vm, values)
-    })
+    super::keys::get_names(vm, host, args, symbols)
 }
 fn object_get_own_property_names(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> { get_names(vm, host, args, false) }
 fn object_get_own_property_symbols(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> { get_names(vm, host, args, true) }
@@ -949,15 +943,15 @@ mod keys;
 mod proto;
 use copy::{assign, collect_kinds, keys_fast};
 use descriptor::{define_fast, entry_object, to_desc};
-pub(crate) use keys::{own_keys, own_keys_into};
+pub(crate) use keys::{own_keys, own_keys_into, KeyFilter};
 pub(crate) use proto::{get_proto, set_proto};
 use proto::{object_proto_value, object_set_prototype_of, refused_proto};
 pub use imp::install_object_builtins;
 pub(crate) use imp::{
     element_value, Desc, KeyKind, add_accessor, add_method, b, builtin_tag, define_accessor,
     define_data, define_own, get_global, install_stdlib_tags, is_callable, is_proxy_header,
-    key_atom, key_kind, key_value, own_entry, own_enumerable_keys, parse_index_string,
-    set_function_meta, str_idx,
+    key_kind, key_value, own_entry, own_enumerable_keys, parse_index_string, set_function_meta,
+    str_idx,
 };
 pub use imp::property_key_atom;
 pub(crate) use integrity::typed_array_prevent_extensions_blocked;

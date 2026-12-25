@@ -11,10 +11,10 @@ use crate::host::HostHooks;
 use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, SymbolId, Value};
-use crate::vm::{Vm, get_property, has_property, set_property};
+use crate::vm::Vm;
 
 use super::meta::{MethodImpl, define_method_native};
-use super::object::{add_accessor, add_method, define_data, own_entry, own_keys};
+use super::object::{add_accessor, add_method, define_data, own_entry};
 use super::{R, arg, ctor, err, fresh_object, sval, to_str, with_roots};
 
 /// Well-known `Symbol.iterator` id.
@@ -121,15 +121,42 @@ fn description_value(vm: &mut Vm, id: SymbolId) -> Value {
 #[optimize(size)]
 fn find_registry_key(vm: &mut Vm, symbol: SymbolId) -> Option<Value> {
     let registry = registry_object(vm);
-    for key in own_keys(vm, registry) {
-        let atom = super::object::key_atom(vm, key);
-        if let Some(entry) = own_entry(vm, registry, atom)
-            && entry.value.as_symbol() == Some(symbol)
-        {
-            return Some(super::object::key_value(vm, key));
+    let header = vm.heap.header(registry);
+    let mut found = None;
+    if header.shape == ShapeId::DICT {
+        if let Some(dict) = vm.heap.dicts.get_raw(header.aux) {
+            for entry in dict.iter() {
+                if entry.value.as_symbol() == Some(symbol) {
+                    found = Some(entry.atom);
+                    break;
+                }
+            }
+        }
+    } else {
+        let mut cursor = header.shape;
+        while cursor.is_dynamic() {
+            let Some((atom, slot, parent)) = vm
+                .heap
+                .shapes
+                .shape(cursor)
+                .map(|data| (data.last_atom(), data.last_slot(), data.parent()))
+            else {
+                break;
+            };
+            let raw = crate::vm::property::read_own_slot(vm, registry, header, slot.offset);
+            let value = if slot.flags.is_accessor() {
+                crate::vm::property::read_shaped_accessor(vm, slot.flags, raw).0
+            } else {
+                raw
+            };
+            if value.as_symbol() == Some(symbol) {
+                found = Some(atom);
+                break;
+            }
+            cursor = parent.unwrap_or(ShapeId::EMPTY);
         }
     }
-    None
+    found.map(|atom| crate::vm::atom_key_value(vm, atom))
 }
 
 // Mirrors the boxed-wrapper tag used by `number::make_symbol_wrapper`.
@@ -178,14 +205,12 @@ fn symbol_for(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[V
         vm.root_temp(key_value);
         let atom = crate::vm::ops::string_to_atom(vm, key_id);
         let registry = registry_object(vm);
-        let registry_value = Value::from_object(registry);
-        vm.root_temp(registry_value);
-        if has_property(vm, host, registry_value, atom)? {
-            return get_property(vm, host, registry_value, atom);
+        if let Some(entry) = own_entry(vm, registry, atom) {
+            return Ok(entry.value);
         }
         let symbol = Value::from_symbol(vm.heap.alloc_symbol(Some(key_id), true));
         vm.root_temp(symbol);
-        set_property(vm, host, registry_value, atom, symbol, false)?;
+        crate::vm::property::add_property(vm, registry, atom, PropertyFlags::DEFAULT, symbol)?;
         Ok(symbol)
     })
 }
@@ -216,20 +241,26 @@ fn symbol_key_for(
 pub fn symbol_for_key(vm: &mut Vm, key: &str) -> SymbolId {
     let key_atom = vm.atoms.intern(&crate::names::from_text(key));
     let registry = registry_object(vm);
-    if let Some(entry) = own_entry(vm, registry, key_atom)
+    let existing = own_entry(vm, registry, key_atom);
+    if let Some(entry) = existing
         && let Some(sym) = entry.value.as_symbol()
     {
         return sym;
     }
     let desc = vm.heap.strings.intern_str(key);
     let sym = vm.heap.alloc_symbol(Some(desc), true);
-    let _ = define_data(
-        vm,
-        registry,
-        key_atom,
-        Value::from_symbol(sym),
-        PropertyFlags::DEFAULT,
-    );
+    let value = Value::from_symbol(sym);
+    if existing.is_none() {
+        let _ = crate::vm::property::add_property(
+            vm,
+            registry,
+            key_atom,
+            PropertyFlags::DEFAULT,
+            value,
+        );
+    } else {
+        let _ = define_data(vm, registry, key_atom, value, PropertyFlags::DEFAULT);
+    }
     sym
 }
 

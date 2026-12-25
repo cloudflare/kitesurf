@@ -19,6 +19,7 @@ use super::proxy::{
     is_callable_value, is_constructor_value, to_property_descriptor,
 };
 pub use super::object::property_key_atom as key_to_atom;
+use super::object::{KeyFilter, own_keys_into};
 use super::{FALSE, R, TRUE, arg, fresh_object, make_array_owned, sval, with_roots};
 
 #[path = "reflect_ta.rs"]
@@ -335,7 +336,7 @@ pub(crate) fn object_own_keys(
     }
     crate::builtins::typed_array::view::sync_view_buffer(vm, host, id);
     let mut keys = Vec::new();
-    crate::builtins::object::own_keys_into(vm, id, false, true, &mut keys)?;
+    own_keys_into(vm, id, false, true, KeyFilter::All, &mut keys)?;
     Ok(keys)
 }
 pub fn object_get_proto(
