@@ -165,14 +165,14 @@ impl VarBucket {
 
 /// Stack of open var scopes. Inner scopes merge into their parent as they close.
 pub(crate) struct VarScopeTracker {
-    frames: Vec<VarBucket>,
+    frames: SmallVec<[VarBucket; 4]>,
 }
 
 impl Default for VarScopeTracker {
     fn default() -> Self {
-        Self {
-            frames: vec![VarBucket::Empty],
-        }
+        let mut frames = SmallVec::new();
+        frames.push(VarBucket::Empty);
+        Self { frames }
     }
 }
 

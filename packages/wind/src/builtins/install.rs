@@ -42,8 +42,21 @@ fn evaluate(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: &str, is_late: bo
     let chunk = if lazy {
         crate::compiler::lazy_store::compile_script_source(vm, source)?
     } else {
-        let program =
-            crate::parser::parse_script_with_proposals(source, &mut vm.atoms, false, vm.proposals)?;
+        let (arena, mut lazy_refs) = vm.chunks.take_parser_scratch(source.len());
+        let rules = crate::parser::EvalRules {
+            proposals: vm.proposals,
+            ..Default::default()
+        };
+        let parsed = crate::parser::parse_script_rules_with_scratch(
+            source,
+            &mut vm.atoms,
+            false,
+            rules,
+            arena,
+            &mut lazy_refs,
+        );
+        vm.chunks.return_lazy_refs(lazy_refs);
+        let program = parsed?;
         let chunk = crate::compiler::compile_script(
             &program,
             &mut vm.heap,
@@ -51,7 +64,7 @@ fn evaluate(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: &str, is_late: bo
             &mut vm.chunks,
             false,
         )?;
-        drop(program);
+        vm.chunks.return_ast_arena(program.arena);
         vm.attach_source(first, source);
         chunk
     };
