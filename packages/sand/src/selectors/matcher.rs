@@ -296,6 +296,7 @@ fn match_op<D: DomView>(
         SelectorOp::Id(id) => dom.id_str(node) == Some(id.as_str()),
         SelectorOp::Class(class) => dom.has_class(node, class, false),
         SelectorOp::Attr(attr) => match_attr(dom, node, attr),
+        SelectorOp::Pseudo(PseudoClass::Lang(lang)) => match_lang(dom, node, lang, cache),
         SelectorOp::Pseudo(pseudo) => match_pseudo(dom, node, pseudo, ctx),
         SelectorOp::Part(part) => dom.has_part(node, part),
         SelectorOp::Is(list) => matches_any(dom, node, list, ctx, cache.as_deref_mut()),
@@ -492,7 +493,7 @@ fn match_pseudo<D: DomView>(dom: &D, node: NodeId, pseudo: &PseudoClass, ctx: &C
             let mask = ElementState::LINK.0 | ElementState::VISITED.0;
             (dom.element_state(node).0 & mask) != 0
         }
-        PseudoClass::Lang(lang) => match_lang(dom, node, lang),
+        PseudoClass::Lang(lang) => match_lang(dom, node, lang, None),
         PseudoClass::Nth { kind, anb, of } => match_nth(dom, node, *kind, *anb, of.as_deref(), ctx),
     }
 }
@@ -556,21 +557,46 @@ fn host_context_matches<D: DomView>(dom: &D, node: NodeId, list: &[Sel], ctx: &C
     false
 }
 
-#[cold]
+fn lang_matches(value: &str, lang: &str) -> bool {
+    let hyphen = value.as_bytes().get(lang.len()) == Some(&b'-');
+    let prefix_ok = value
+        .get(..lang.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(lang));
+    value.eq_ignore_ascii_case(lang) || (hyphen && prefix_ok)
+}
+
+/// The nearest `lang` decides, so an element without one reuses the answer of its parent.
 #[inline(never)]
-fn match_lang<D: DomView>(dom: &D, node: NodeId, lang: &str) -> bool {
+fn match_lang<D: DomView>(
+    dom: &D,
+    node: NodeId,
+    lang: &str,
+    cache: Option<&mut MatchCache>,
+) -> bool {
+    let tail = lang.as_ptr() as usize;
+    let mut matched = false;
     let mut current = Some(node);
     while let Some(candidate) = current {
         if let Some(value) = dom.lang_value(candidate) {
-            let hyphen = value.as_bytes().get(lang.len()) == Some(&b'-');
-            let prefix_ok = value
-                .get(..lang.len())
-                .is_some_and(|p| p.eq_ignore_ascii_case(lang));
-            return value.eq_ignore_ascii_case(lang) || (hyphen && prefix_ok);
+            matched = lang_matches(value, lang);
+            break;
         }
         current = tree_parent(dom, candidate);
+        let known = cache
+            .as_deref()
+            .zip(current)
+            .and_then(|(cache, parent)| cache.chain(parent, tail));
+        if let Some(known) = known {
+            matched = known;
+            break;
+        }
     }
-    false
+    if let (Some(cache), Some(parent)) = (cache, tree_parent(dom, node)) {
+        if dom.lang_value(node).is_none() {
+            cache.store_chain(parent, tail, matched);
+        }
+    }
+    matched
 }
 
 #[cold]

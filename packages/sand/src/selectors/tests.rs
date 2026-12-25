@@ -509,11 +509,19 @@ fn cached_ancestor_search_matches_plain_search() {
         let node = dom.create_element("div");
         let class = ["a", "b", "c", "a b", "d", "", "", ""][(seed >> 20) as usize % 8];
         dom.set_attr(node, "class", class);
+        if seed.is_multiple_of(11) {
+            dom.set_attr(
+                node,
+                "lang",
+                ["en", "en-US", "fr", ""][(seed >> 5) as usize % 4],
+            );
+        }
         dom.append_child(parent, node);
         nodes.push(node);
     }
     let css = ".a *, .a .b, .a .b .c, .a > .b .c, :is(.a .b, .d *) .c, :not(.a *), \
-               .b:not(.a .d *), .a ~ .b *, .d :has(.c) .b, :scope .b, :scope .a .c";
+               .b:not(.a .d *), .a ~ .b *, .d :has(.c) .b, :scope .b, :scope .a .c, \
+               :lang(en), :lang(fr), .a:not(:lang(en-US)) .b";
     let list = parse_selector_list(css, &StyleLimits::default()).expect("selectors");
     let scopes = [None, Some(nodes[1]), Some(nodes[40]), None];
     let mut cache = MatchCache::default();
