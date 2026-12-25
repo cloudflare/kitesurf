@@ -120,6 +120,8 @@ impl PageWriter<'_> {
                 cache: Some(&mut self.style_cache),
             },
         );
+        // Drop this page's resource buffers before the next page shapes and the envelope grows.
+        self.scene.reset_page();
         let len = self.page.len();
         self.pages += 1;
         self.max_page = self.max_page.max(len);
@@ -230,8 +232,6 @@ pub(crate) fn record_doc_pdf_page(
     seen_images.extend(scene.image_hashes());
     crate::paint::render::cache_recorded_resources(scene, fonts_ref, images_ref);
     scene.write_framed(out);
-    // Drop this page's resource buffers before the next page shapes and the envelope grows.
-    scene.reset_page();
     doc.layout.set_inline_keep_extent(entry_keep);
     doc.layout.set_page_scroll(entry_scroll.x, entry_scroll.y);
 }

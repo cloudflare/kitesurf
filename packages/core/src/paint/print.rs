@@ -103,7 +103,8 @@ fn record_stream_page(
                 out: &mut out,
                 cache: Some(cache),
             },
-        )
+        );
+        scene.reset_page();
     }));
     drop(images);
     drop(fonts);
