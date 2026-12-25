@@ -692,6 +692,9 @@ impl Sweep<'_, '_> {
             )
         };
         let first_node = run.first.unwrap_or(container);
+        let has_pieces = !run.pieces.is_empty();
+        let has_positioned = !run.positioned.is_empty();
+        let has_run_atomics = !run.atomics.is_empty();
         let (clear_of_floats, floats_end) =
             match self.state.floats.get(context).and_then(|f| f.as_ref()) {
                 None => (true, None),
@@ -702,9 +705,9 @@ impl Sweep<'_, '_> {
                     (end <= provisional, Some(end))
                 }
             };
-        let reason = if !atomics.is_empty() || !run.atomics.is_empty() {
+        let reason = if !atomics.is_empty() || has_run_atomics {
             1
-        } else if !run.positioned.is_empty() {
+        } else if has_positioned {
             2
         } else {
             0
@@ -737,9 +740,8 @@ impl Sweep<'_, '_> {
             edges_x - edge_left
         };
         let box_edges = (inline_start, edge_top, width + edges_x);
-        let placed_early = (run.pieces.is_empty()
-            && floats_end.is_some_and(|end| provisional < end))
-        .then(|| self.place_lines(index));
+        let placed_early = (!has_pieces && floats_end.is_some_and(|end| provisional < end))
+            .then(|| self.place_lines(index));
         let layout_origin = if is_all {
             (edge_left, edge_top + placed_early.unwrap_or(0.0))
         } else {
@@ -747,21 +749,28 @@ impl Sweep<'_, '_> {
         };
         self.nodes.clear();
         let mut next = run.first.or(first);
+        let stop = run.next;
         // A scanned run lists every out-of-flow box it walked, so with none it holds none.
-        if run.from_scan && run.positioned.is_empty() {
-            while let Some(node) = next.filter(|_| next != run.next) {
+        if run.from_scan && !has_positioned {
+            while let Some(node) = next {
+                if stop == Some(node) {
+                    break;
+                }
                 self.nodes.push(node);
                 next = self.after(container, node, flat);
             }
         } else {
-            while let Some(node) = next.filter(|_| next != run.next) {
+            while let Some(node) = next {
+                if stop == Some(node) {
+                    break;
+                }
                 let mut is_oof = false;
                 if let Some(el) = self.doc.element(node) {
                     if let Some(style) = self.styles.of(el) {
                         is_oof = self.styles.get(style).role == Role::OutOfFlow;
                     }
                 }
-                if !is_oof || run.positioned.contains(&node) {
+                if !is_oof || (has_positioned && run.positioned.contains(&node)) {
                     self.nodes.push(node);
                 }
                 next = self.after(container, node, flat);
@@ -776,11 +785,8 @@ impl Sweep<'_, '_> {
         };
         let block_origin = bfc_top + placed_early.unwrap_or(0.0);
         let needs = floats_end.is_some_and(|end| block_origin < end);
-        let complex = !run.pieces.is_empty()
-            || !run.positioned.is_empty()
-            || !run.atomics.is_empty()
-            || !atomics.is_empty()
-            || needs;
+        let complex =
+            has_pieces || has_positioned || has_run_atomics || !atomics.is_empty() || needs;
         let lines = if complex {
             let Some(lines) = self.find_lines_complex(
                 index,
@@ -820,8 +826,7 @@ impl Sweep<'_, '_> {
                 "",
             )
         };
-        let find_pieces =
-            !run.pieces.is_empty() && run.positioned.is_empty() && run.atomics.is_empty();
+        let find_pieces = has_pieces && !has_positioned && !has_run_atomics;
         let seen = (needs && !find_pieces).then(|| (context, bfc_inline, block_origin));
         // A shrink-to-fit float can wrap differently at the reconstructed content width.
         if self.depth != 0 && lines.count > 1 && role == Role::Float {
@@ -873,7 +878,7 @@ impl Sweep<'_, '_> {
         if let Some(seen) = seen {
             self.record_exclusions(paragraph, seen, lines.height);
         }
-        if !run.positioned.is_empty() {
+        if has_positioned {
             self.position_run(run, paragraph, oofs.as_slice());
         }
         true
@@ -1007,16 +1012,17 @@ impl Sweep<'_, '_> {
         };
         let block_end = block_origin + height;
         let start = self.records.exclusions.len() as u32;
+        let mut len = 0u32;
         for exclusion in floats.exclusions() {
-            if !overlaps_band(exclusion, block_origin, block_end) {
+            let mut moved = *exclusion;
+            if !overlaps_band(&moved, block_origin, block_end) {
                 continue;
             }
-            let mut moved = *exclusion;
             moved.rect.origin.inline -= inline_origin;
             moved.rect.origin.block -= block_origin;
             self.records.exclusions.push(moved);
+            len += 1;
         }
-        let len = self.records.exclusions.len() as u32 - start;
         if len > 0 {
             self.records.exclusion_ranges.push(ExclusionRange {
                 paragraph,
@@ -1173,10 +1179,8 @@ impl Sweep<'_, '_> {
             } else if plain_tree {
                 if next_sibling.is_some() {
                     next_sibling
-                } else if parent == Some(container) {
-                    None
                 } else {
-                    self.after(container, node, false)
+                    self.after_plain(container, parent)
                 }
             } else {
                 self.after(container, node, container_flat)
@@ -1196,6 +1200,22 @@ impl Sweep<'_, '_> {
         {
             self.scan_after(index, container, container_style, run);
         }
+    }
+
+    /// Next node behind a subtree of a plain tree, from the parent links of the node.
+    fn after_plain(&self, container: NodeId, parent: Option<NodeId>) -> Option<NodeId> {
+        let mut up = parent;
+        while let Some(node) = up {
+            if node == container {
+                return None;
+            }
+            let links = self.doc.links(node)?;
+            if links.next_sibling.is_some() {
+                return links.next_sibling;
+            }
+            up = links.parent;
+        }
+        None
     }
 
     #[cold]
