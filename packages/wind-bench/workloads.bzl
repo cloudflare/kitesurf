@@ -90,6 +90,21 @@ WORKLOADS = [
     "web-ssr",
 ]
 
+# Groups of small operations that pages use all the time. Each one is a file in the micro folder.
+MICRO = [
+    "micro-array",
+    "micro-async",
+    "micro-collection",
+    "micro-function",
+    "micro-iterate",
+    "micro-json",
+    "micro-number",
+    "micro-object",
+    "micro-page",
+    "micro-regexp",
+    "micro-string",
+]
+
 # Their combined CPU and memory profile is about 90% the same as that of all workloads.
 SUBSET = [
     "Babylon",
