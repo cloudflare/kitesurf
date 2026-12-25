@@ -649,6 +649,15 @@ pub(in crate::sweep) struct Work<'a> {
     sorted: Sorted,
 }
 
+impl Work<'_> {
+    /// Give back the scratch tree that one live island layout grew, once nothing is left in it.
+    pub(in crate::sweep) fn release_scratch(&mut self) {
+        if self.fragments.is_empty() {
+            self.fragments.clear();
+        }
+    }
+}
+
 #[derive(Default)]
 struct Sorted {
     blocks: Vec<BlockRecord>,

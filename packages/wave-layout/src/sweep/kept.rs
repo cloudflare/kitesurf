@@ -199,7 +199,9 @@ impl Kept {
         for chunk in 0..self.records.paragraphs.chunks_len() {
             self.records.paragraphs.free_chunk(chunk);
         }
-        self.index.clear();
+        // The table only serves a miss, and `find` builds it again when it is needed.
+        self.index = Vec::new();
+        self.mask = 0;
     }
 
     fn check(&self, old: &ParagraphRecord, ask: &Ask<'_>) -> u8 {

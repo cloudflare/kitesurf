@@ -184,6 +184,7 @@ impl Sweep<'_, '_> {
             let result = Island::from_fragment(ctx.fragments, fragment);
             ctx.take_back(mark);
             drop(ctx);
+            self.work.release_scratch();
             if let Some(island) = result {
                 self.records.live_memo.insert(key, island);
             }
@@ -637,6 +638,10 @@ impl Sweep<'_, '_> {
             ctx.take_back(mark);
             result
         };
+        if using_scratch {
+            self.work.scratch_boxes = BoxTree::new();
+        }
+        self.work.release_scratch();
         let result = result?;
         let stats = &mut self.records.stats;
         stats.live += 1;
@@ -729,6 +734,7 @@ impl Sweep<'_, '_> {
             ctx.take_back(mark);
             result
         };
+        self.work.release_scratch();
         let Some(old) = old else {
             return false;
         };

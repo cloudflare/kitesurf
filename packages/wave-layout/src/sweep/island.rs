@@ -393,11 +393,8 @@ impl ColumnIslands {
             return None;
         }
         let (root, mapping) = dest.copy_subtree_from(&self.tree, entry.root)?;
-        dest.keep_copied_layouts(&self.tree, |id| {
-            mapping
-                .iter()
-                .find_map(|&(old, new)| (old == id).then_some(new))
-        });
+        let mapping = ordered_mapping(mapping);
+        dest.keep_copied_layouts(&self.tree, |id| copy_of(&mapping, id));
         Some(root)
     }
 
@@ -436,11 +433,9 @@ impl ColumnIslands {
                 else {
                     continue;
                 };
-                self.tree.keep_copied_layouts(fragments, |id| {
-                    mapping
-                        .iter()
-                        .find_map(|&(old, new)| (old == id).then_some(new))
-                });
+                let mapping = ordered_mapping(mapping);
+                self.tree
+                    .keep_copied_layouts(fragments, |id| copy_of(&mapping, id));
                 self.entries.insert(
                     seen.key,
                     CachedColumns {
@@ -451,9 +446,24 @@ impl ColumnIslands {
             }
             self.tree.index_for_copies();
             self.tree.drop_undo_log();
+            // The cached copies grew by doubling, and they outlive the pass.
+            self.tree.shrink_to_fit();
         } else {
             self.seen.clear();
         }
+        self.seen.shrink_to_fit();
         self.rebuild = false;
     }
+}
+
+/// The copies of a subtree in the order of the ids they replace, for a lookup without a scan.
+fn ordered_mapping(mut mapping: Vec<(FragmentId, FragmentId)>) -> Vec<(FragmentId, FragmentId)> {
+    mapping.sort_unstable_by_key(|&(old, _)| old);
+    mapping
+}
+
+/// The fragment that copies `id`, or `None` when the subtree holds no copy of it.
+fn copy_of(mapping: &[(FragmentId, FragmentId)], id: FragmentId) -> Option<FragmentId> {
+    let at = mapping.binary_search_by_key(&id, |&(old, _)| old).ok()?;
+    mapping.get(at).map(|&(_, new)| new)
 }
