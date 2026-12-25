@@ -349,6 +349,37 @@ pub fn scan_stylesheet_fast(
     out
 }
 
+/// Returns the preludes of leading @namespace rules before any other rule.
+pub fn scan_leading_namespaces(src: &str, limits: &StyleLimits) -> Vec<Span> {
+    let bytes = src.as_bytes();
+    let hi = src.len();
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < hi && out.len() < limits.max_tokens {
+        pos = skip_trivia(bytes, pos, hi);
+        if pos >= hi || bytes.get(pos) != Some(&b'@') || !starts_ident(bytes, pos + 1, hi) {
+            break;
+        }
+        let name_end = scan_ident(bytes, pos + 1, hi);
+        let name = Span::new((pos + 1) as u32, name_end as u32).slice(src);
+        let (term, kind) = scan_statement(bytes, name_end, hi, false);
+        if kind == b'{' {
+            break;
+        }
+        let prelude = trim_span(bytes, name_end, term);
+        if name.eq_ignore_ascii_case("namespace") {
+            out.push(prelude);
+        } else if !(name.eq_ignore_ascii_case("charset")
+            || name.eq_ignore_ascii_case("import")
+            || name.eq_ignore_ascii_case("layer"))
+        {
+            break;
+        }
+        pos = if kind == b';' { term + 1 } else { term };
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

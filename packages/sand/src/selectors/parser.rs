@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::limits::StyleLimits;
+use rustc_hash::FxHashMap;
 use SelectorParseError::*;
 use smallvec::SmallVec;
 use std::borrow::Cow;
@@ -30,16 +31,27 @@ struct Parser<'a> {
     src: &'a str,
     pos: usize,
     limits: &'a StyleLimits,
+    namespaces: &'a NamespaceMap,
     depth: u16,
     ops: usize,
 }
 
 pub fn parse_selector_list(input: &str, limits: &StyleLimits) -> R<SelectorList> {
-    if let Some(list) = try_parse_simple_selector(input, limits.max_selector_ops) {
+    parse_selector_list_with_namespaces(input, limits, &NamespaceMap::default())
+}
+
+pub(crate) fn parse_selector_list_with_namespaces(
+    input: &str,
+    limits: &StyleLimits,
+    namespaces: &NamespaceMap,
+) -> R<SelectorList> {
+    if let Some(list) =
+        try_parse_simple_selector(input, limits.max_selector_ops, namespaces.default)
+    {
         return Ok(list);
     }
     let mut ops = 0;
-    let selectors = parse_list(input, limits, 0, &mut ops, false, false)?;
+    let selectors = parse_list(input, limits, 0, &mut ops, false, false, namespaces)?;
     Ok(SelectorList { selectors })
 }
 
@@ -105,7 +117,12 @@ const SIMPLE_PSEUDO_CLASSES: &[&str] = &[
     "focus-visible",
 ];
 
-fn parse_simple_compound(src: &str, pos: &mut usize, out: &mut ParsedCompound) -> Option<()> {
+fn parse_simple_compound(
+    src: &str,
+    pos: &mut usize,
+    out: &mut ParsedCompound,
+    default_ns: Option<NamespaceId>,
+) -> Option<()> {
     let bytes = src.as_bytes();
     let start = *pos;
     while bytes
@@ -122,10 +139,8 @@ fn parse_simple_compound(src: &str, pos: &mut usize, out: &mut ParsedCompound) -
     if !matches!(compound.as_bytes().first().copied(), Some(b'.' | b'#')) {
         let name = scan_simple_ident(compound, &mut local)?.to_owned();
         out.specificity = out.specificity.add(Specificity::new(0, 0, 1));
-        out.ops.push(SelectorOp::Tag {
-            name,
-            ns: NamespaceMatch::Unprefixed,
-        });
+        let ns = default_ns.map_or(NamespaceMatch::Unprefixed, NamespaceMatch::Id);
+        out.ops.push(SelectorOp::Tag { name, ns });
     }
     while local < compound.len() {
         let byte = *compound.as_bytes().get(local)?;
@@ -179,7 +194,11 @@ fn parse_simple_pseudo(compound: &str, local: &mut usize, out: &mut ParsedCompou
 }
 
 #[inline(never)]
-fn try_parse_simple_selector(input: &str, max_ops: usize) -> Option<SelectorList> {
+fn try_parse_simple_selector(
+    input: &str,
+    max_ops: usize,
+    default_ns: Option<NamespaceId>,
+) -> Option<SelectorList> {
     if input.is_empty() || input.len() > SIMPLE_MAX_BYTES {
         return None;
     }
@@ -195,7 +214,7 @@ fn try_parse_simple_selector(input: &str, max_ops: usize) -> Option<SelectorList
     }
     let mut selectors = Vec::with_capacity(commas + 1);
     for part in input.split(',') {
-        let selector = try_parse_simple_complex(part.trim_ascii())?;
+        let selector = try_parse_simple_complex(part.trim_ascii(), default_ns)?;
         if selector.ops.len() > max_ops {
             return None;
         }
@@ -230,7 +249,10 @@ fn build_ops(
 }
 
 #[inline(never)]
-fn try_parse_simple_complex(input: &str) -> Option<CompiledSelector> {
+fn try_parse_simple_complex(
+    input: &str,
+    default_ns: Option<NamespaceId>,
+) -> Option<CompiledSelector> {
     if input.is_empty() {
         return None;
     }
@@ -243,7 +265,7 @@ fn try_parse_simple_complex(input: &str) -> Option<CompiledSelector> {
             return None;
         }
         compounds.push(ParsedCompound::new());
-        parse_simple_compound(input, &mut pos, compounds.last_mut()?)?;
+        parse_simple_compound(input, &mut pos, compounds.last_mut()?, default_ns)?;
         let ws_start = pos;
         pos = skip_ascii_ws(bytes, pos);
         if pos == bytes.len() {
@@ -295,6 +317,7 @@ fn parse_list(
     ops: &mut usize,
     forgiving: bool,
     relative: bool,
+    namespaces: &NamespaceMap,
 ) -> R<Vec<CompiledSelector>> {
     let commas = src.as_bytes().iter().filter(|byte| **byte == b',').count();
     let mut out = Vec::with_capacity(commas + 1);
@@ -309,6 +332,7 @@ fn parse_list(
             src: trimmed,
             pos: 0,
             limits,
+            namespaces,
             depth,
             ops: *ops,
         };
@@ -626,18 +650,25 @@ impl<'a> Parser<'a> {
             _ => {
                 let prefix = self.parse_ident_cow()?;
                 if self.peek() != Some(b'|') {
+                    let ns = self
+                        .namespaces
+                        .default
+                        .map_or(NamespaceMatch::Unprefixed, NamespaceMatch::Id);
                     push(
                         out,
                         SelectorOp::Tag {
                             name: prefix.into_owned(),
-                            ns: NamespaceMatch::Unprefixed,
+                            ns,
                         },
                         Specificity::new(0, 0, 1),
                     );
                     return Ok(());
                 }
                 self.pos += 1;
-                namespace_from_prefix(&prefix)
+                let Some(ns) = self.namespaces.resolve_prefix(&prefix) else {
+                    return Err(UnexpectedToken);
+                };
+                NamespaceMatch::Id(ns)
             }
         };
         if self.peek() == Some(b'*') {
@@ -814,7 +845,15 @@ impl<'a> Parser<'a> {
                 }
                 let limits = self.limits;
                 let depth = self.depth.saturating_add(1);
-                let list = parse_list(rest.trim(), limits, depth, &mut self.ops, false, false)?;
+                let list = parse_list(
+                    rest.trim(),
+                    limits,
+                    depth,
+                    &mut self.ops,
+                    false,
+                    false,
+                    self.namespaces,
+                )?;
                 spec = spec.add(max_specificity(&list));
                 Some(list)
             }
@@ -829,7 +868,15 @@ impl<'a> Parser<'a> {
         let content = self.take_paren()?;
         let limits = self.limits;
         let depth = self.depth.saturating_add(1);
-        let list = parse_list(content, limits, depth, &mut self.ops, forgiving, false)?;
+        let list = parse_list(
+            content,
+            limits,
+            depth,
+            &mut self.ops,
+            forgiving,
+            false,
+            self.namespaces,
+        )?;
         if list.is_empty() {
             return Err(UnexpectedToken);
         }
@@ -842,7 +889,15 @@ impl<'a> Parser<'a> {
         let content = self.take_paren()?;
         let limits = self.limits;
         let depth = self.depth.saturating_add(1);
-        parse_list(content, limits, depth, &mut self.ops, false, true)
+        parse_list(
+            content,
+            limits,
+            depth,
+            &mut self.ops,
+            false,
+            true,
+            self.namespaces,
+        )
     }
 
     fn relative_comb(&mut self) -> Combinator {
@@ -1049,17 +1104,78 @@ fn parse_an_plus_b(input: &str) -> R<AnPlusB> {
     }
 }
 
-fn namespace_from_prefix(prefix: &str) -> NamespaceMatch {
-    let ns = if prefix.eq_ignore_ascii_case("html") {
+#[derive(Default)]
+pub(crate) struct NamespaceMap {
+    default: Option<NamespaceId>,
+    prefixes: FxHashMap<String, NamespaceId>,
+}
+
+impl NamespaceMap {
+    pub(crate) fn declare(&mut self, prelude: &str) {
+        let (prefix, url) = split_namespace_decl(prelude);
+        let ns = namespace_id_for_url(url);
+        match prefix {
+            Some(prefix) => {
+                self.prefixes.insert(prefix.to_owned(), ns);
+            }
+            None => self.default = Some(ns),
+        }
+    }
+
+    fn resolve_prefix(&self, prefix: &str) -> Option<NamespaceId> {
+        self.prefixes.get(prefix).copied()
+    }
+}
+
+fn split_namespace_decl(text: &str) -> (Option<&str>, &str) {
+    let text = text.trim_ascii();
+    let url_form = text
+        .get(..4)
+        .is_some_and(|head| head.eq_ignore_ascii_case("url("));
+    if url_form || text.starts_with('"') || text.starts_with('\'') {
+        return (None, namespace_url(text));
+    }
+    match text.find(|c: char| c.is_ascii_whitespace()) {
+        Some(pos) => (
+            text.get(..pos),
+            namespace_url(text.get(pos..).unwrap_or("").trim_ascii()),
+        ),
+        None => (None, namespace_url(text)),
+    }
+}
+
+fn namespace_url(text: &str) -> &str {
+    let text = text.trim_ascii();
+    let inner = if text
+        .get(..4)
+        .is_some_and(|head| head.eq_ignore_ascii_case("url("))
+    {
+        let rest = text.get(4..).unwrap_or("");
+        rest.strip_suffix(')').unwrap_or(rest).trim_ascii()
+    } else {
+        text
+    };
+    inner
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .or_else(|| {
+            inner
+                .strip_prefix('\'')
+                .and_then(|value| value.strip_suffix('\''))
+        })
+        .unwrap_or(inner)
+}
+
+fn namespace_id_for_url(url: &str) -> NamespaceId {
+    if url.eq_ignore_ascii_case("http://www.w3.org/1999/xhtml") {
         NamespaceId::Html
-    } else if prefix.eq_ignore_ascii_case("svg") {
+    } else if url.eq_ignore_ascii_case("http://www.w3.org/2000/svg") {
         NamespaceId::Svg
-    } else if prefix.eq_ignore_ascii_case("mathml") {
+    } else if url.eq_ignore_ascii_case("http://www.w3.org/1998/Math/MathML") {
         NamespaceId::MathMl
     } else {
         NamespaceId::Other
-    };
-    NamespaceMatch::Id(ns)
+    }
 }
 
 fn is_ident_start(ch: char) -> bool {
@@ -1253,7 +1369,7 @@ mod tests {
     use super::*;
 
     fn fast_selector_list(input: &str) -> Option<SelectorList> {
-        try_parse_simple_selector(input, StyleLimits::default().max_selector_ops)
+        try_parse_simple_selector(input, StyleLimits::default().max_selector_ops, None)
     }
 
     #[test]
@@ -1267,9 +1383,17 @@ mod tests {
             "header nav a.link",
         ] {
             let mut ops = 0;
-            let general = parse_list(input, &StyleLimits::default(), 0, &mut ops, false, false)
-                .unwrap()
-                .remove(0);
+            let general = parse_list(
+                input,
+                &StyleLimits::default(),
+                0,
+                &mut ops,
+                false,
+                false,
+                &NamespaceMap::default(),
+            )
+            .unwrap()
+            .remove(0);
             let fast = fast_selector_list(input).unwrap().selectors;
             assert_eq!(fast, vec![general], "{input}");
         }
@@ -1295,8 +1419,16 @@ mod tests {
     fn simple_selector_fast_path_matches_general_parser_for_lists() {
         for input in ["h1, h2, h3", ".a > .b, #c .d"] {
             let mut ops = 0;
-            let general =
-                parse_list(input, &StyleLimits::default(), 0, &mut ops, false, false).unwrap();
+            let general = parse_list(
+                input,
+                &StyleLimits::default(),
+                0,
+                &mut ops,
+                false,
+                false,
+                &NamespaceMap::default(),
+            )
+            .unwrap();
             let fast = fast_selector_list(input).unwrap().selectors;
             assert_eq!(fast, general, "{input}");
         }
@@ -1312,6 +1444,7 @@ mod tests {
             &mut ops,
             false,
             false,
+            &NamespaceMap::default(),
         )
         .unwrap()
         .remove(0);
@@ -1323,9 +1456,17 @@ mod tests {
 
     fn parse_one(input: &str) -> CompiledSelector {
         let mut ops = 0;
-        parse_list(input, &StyleLimits::default(), 0, &mut ops, false, false)
-            .unwrap()
-            .remove(0)
+        parse_list(
+            input,
+            &StyleLimits::default(),
+            0,
+            &mut ops,
+            false,
+            false,
+            &NamespaceMap::default(),
+        )
+        .unwrap()
+        .remove(0)
     }
 
     #[test]
@@ -1486,7 +1627,15 @@ mod tests {
         ];
         for (input, expected) in cases {
             let mut ops = 0;
-            let parsed = parse_list(input, &limits, 0, &mut ops, false, false);
+            let parsed = parse_list(
+                input,
+                &limits,
+                0,
+                &mut ops,
+                false,
+                false,
+                &NamespaceMap::default(),
+            );
             assert_eq!(parsed.unwrap_err(), expected, "{input}");
         }
     }

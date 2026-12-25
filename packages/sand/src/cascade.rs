@@ -9,7 +9,7 @@
 pub mod apply;
 pub mod rule_index;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::atom::AtomTable;
@@ -20,7 +20,8 @@ use crate::cascade::apply::{
 pub use crate::cascade::rule_index::{build_rule_index, build_rule_index_with_presence};
 use crate::cascade::rule_index::{
     expand_raw_decl, with_ascii_lower, AttrShareKind, CascadeKey, CompiledValue, CustomNameSink,
-    CustomNames, IndexedDecl, IndexedRule, Origin, RuleBuckets, RuleFilter, RuleIndex, TextSpan,
+    CustomNames, IndexedDecl, IndexedRule, Origin, RuleBuckets, RuleFilter, RuleIndex, ScopeDef,
+    TextSpan,
 };
 use crate::computed::{DisplayMode, FontFamilyId, StyleId, StylePool};
 use crate::cssom::container::{
@@ -31,10 +32,10 @@ use crate::hints::{collect_presentational_hints_into, is_presentational_hint_att
 use crate::limits::{SandConfig, StyleLimits};
 use crate::properties::{ExpandedDecl, PropertyId, CONTAINER_TYPE_NORMAL, CONTAINER_TYPE_SIZE};
 use crate::selectors::matcher::matches_selector_presence_checked;
-use crate::selectors::MatchCache;
+use crate::selectors::{matches_selector_list, MatchCache};
 use crate::selectors::{
     scan_doc_presence, AncestorFilter, CompiledSelector, DocPresence, InvalidationScope,
-    MatchContext, PseudoClass, PseudoElement, SelectorOp, Specificity,
+    MatchContext, PseudoClass, PseudoElement, SelectorList, SelectorOp, Specificity,
 };
 use crate::syntax::parse_declaration_list;
 
@@ -257,6 +258,7 @@ struct ShareKey {
     state: ElementState,
     fingerprint: u64,
     inline_hash: u64,
+    lang_hash: u64,
     attr_hash: u64,
     pos_bits: u8,
     container_chain: u64,
@@ -329,6 +331,7 @@ struct ShareEntry {
     state: ElementState,
     fingerprint: u64,
     inline_hash: u64,
+    lang_hash: u64,
     attr_hash: u64,
     pos_bits: u8,
     container_chain: u64,
@@ -372,6 +375,7 @@ struct EquivEntry {
     style: StyleId,
     parent_flex_grid: bool,
     state: ElementState,
+    lang_hash: u64,
     attr_hash: u64,
     pos_bits: u8,
     container_chain: u64,
@@ -477,6 +481,7 @@ struct Resolver<'a, D: DomView> {
     class_buf_b: String,
     candidates: Candidates,
     pseudo_candidates: Candidates,
+    seen_buckets: FxHashSet<usize>,
     expanded: Vec<IndexedDecl>,
     lazy_decls: Vec<IndexedDecl>,
     lazy_ranges: Vec<(u32, u32)>,
@@ -548,6 +553,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             class_buf_b: String::new(),
             candidates: Candidates::new(),
             pseudo_candidates: Candidates::new(),
+            seen_buckets: FxHashSet::default(),
             expanded: Vec::new(),
             lazy_decls: Vec::new(),
             lazy_ranges: Vec::new(),
@@ -835,6 +841,11 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 .parent(node)
                 .is_some_and(|p| self.dom.is_element(p));
         let pos_bits = self.position_bits(node);
+        let lang_hash = if self.index.has_lang_rules {
+            hash_optional_text(self.dom.lang_value(node))
+        } else {
+            0
+        };
         let scoped = is_document_root || node_pushed_scope;
         let has_referenced_id = class_scan.referenced_id;
         let base_shareable = !scoped
@@ -860,6 +871,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             state: node_state,
             fingerprint: class_scan.fingerprint,
             inline_hash: attr_scan.inline_hash,
+            lang_hash,
             attr_hash: attr_scan.attr_key.unwrap_or(0),
             pos_bits,
             container_chain: self.container_chain_id,
@@ -881,6 +893,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                     key.parent_flex_grid,
                     key.state,
                     key.attr_hash,
+                    key.lang_hash,
                     key.pos_bits,
                     key.container_chain,
                 )
@@ -992,6 +1005,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 key.parent_flex_grid,
                 key.state,
                 key.attr_hash,
+                key.lang_hash,
                 key.pos_bits,
                 key.container_chain,
             )
@@ -1047,6 +1061,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             state: key.state,
             fingerprint: key.fingerprint,
             inline_hash: key.inline_hash,
+            lang_hash: key.lang_hash,
             attr_hash: key.attr_hash,
             pos_bits: key.pos_bits,
             container_chain: key.container_chain,
@@ -1159,13 +1174,17 @@ impl<'a, D: DomView> Resolver<'a, D> {
     }
 
     fn position_bits(&self, node: NodeId) -> u8 {
-        if !self.index.has_universal_pos_pseudo {
-            return 0;
+        let mut bits = 0u8;
+        if self.index.has_universal_pos_pseudo {
+            let first = !has_element_sibling(self.dom, node, false);
+            let last = !has_element_sibling(self.dom, node, true);
+            let empty = self.dom.is_empty_for_pseudo(node);
+            bits = u8::from(first) | (u8::from(last) << 1) | (u8::from(empty) << 2);
         }
-        let first = !has_element_sibling(self.dom, node, false);
-        let last = !has_element_sibling(self.dom, node, true);
-        let empty = self.dom.is_empty_for_pseudo(node);
-        u8::from(first) | (u8::from(last) << 1) | (u8::from(empty) << 2)
+        if self.index.has_namespace_rules {
+            bits |= (self.dom.namespace(node) as u8 & 0x3) << 3;
+        }
+        bits
     }
 
     #[inline]
@@ -1194,6 +1213,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 && entry.state == key.state
                 && entry.fingerprint == key.fingerprint
                 && entry.attr_hash == key.attr_hash
+                && (!self.index.has_lang_rules
+                    || (entry.lang_hash == key.lang_hash
+                        && self.dom.lang_value(entry.node) == self.dom.lang_value(node)))
                 && entry.pos_bits == key.pos_bits
                 && entry.container_chain == key.container_chain
                 && self.dom.tag_name(entry.node) == self.dom.tag_name(node)
@@ -1246,6 +1268,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         parent_flex_grid: bool,
         state: ElementState,
         attr_hash: u64,
+        lang_hash: u64,
         pos_bits: u8,
         container_chain: u64,
     ) -> u32 {
@@ -1256,6 +1279,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             parent_flex_grid,
             state,
             attr_hash,
+            lang_hash,
             pos_bits,
             container_chain,
         );
@@ -1269,6 +1293,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
                     && entry.parent_flex_grid == parent_flex_grid
                     && entry.state == state
                     && entry.attr_hash == attr_hash
+                    && (!self.index.has_lang_rules
+                        || (entry.lang_hash == lang_hash
+                            && self.dom.lang_value(entry.node) == self.dom.lang_value(node)))
                     && entry.pos_bits == pos_bits
                     && entry.container_chain == container_chain
                     && self.same_hashed_attrs(attr_hash, entry.node, node)
@@ -1289,6 +1316,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 style,
                 parent_flex_grid,
                 state,
+                lang_hash,
                 attr_hash,
                 pos_bits,
                 container_chain,
@@ -1308,6 +1336,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         parent_flex_grid: bool,
         state: ElementState,
         attr_hash: u64,
+        lang_hash: u64,
         pos_bits: u8,
         container_chain: u64,
     ) -> u32 {
@@ -1315,8 +1344,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
         hash ^= u64::from(style.0).rotate_left(32);
         hash ^= u64::from(parent_flex_grid) << 63;
         hash = (hash ^ u64::from(state.0)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        hash ^= attr_hash.rotate_left(23) ^ container_chain.rotate_left(37);
-        if self.index.has_universal_pos_pseudo {
+        hash ^=
+            attr_hash.rotate_left(23) ^ lang_hash.rotate_left(29) ^ container_chain.rotate_left(37);
+        if self.index.has_universal_pos_pseudo || self.index.has_namespace_rules {
             hash ^= u64::from(pos_bits) << 56;
         }
         if !self.index.ancestor_tags.is_empty() {
@@ -1379,32 +1409,63 @@ impl<'a, D: DomView> Resolver<'a, D> {
         }
         let index = self.index;
         let dom = self.dom;
+        let quirks = self.quirks;
         let mut pushed = false;
         for (sid, scope) in index.scopes.iter().enumerate() {
-            let limit_may_match = scope
-                .limit
-                .as_ref()
-                .is_some_and(|_| self.scope_bloom_may_match(scope.limit_bloom_mask));
-            let limited = limit_may_match
-                && scope.limit_matcher.as_ref().is_some_and(|limit| {
-                    index.matches_scope_matcher(dom, node, limit, filter, self.quirks)
-                });
-            let entry = if limited {
-                Some(u32::MAX)
-            } else if self.scope_bloom_may_match(scope.root_bloom_mask) {
-                index
-                    .matches_scope_matcher(dom, node, &scope.root_matcher, filter, self.quirks)
-                    .then_some(depth)
-            } else {
-                None
-            };
-            if let Some(value) = entry {
-                self.scope_stacks[sid].push(value);
+            let stack = self
+                .scope_stacks
+                .get(sid)
+                .map_or(&[][..], |stack| stack.as_slice());
+            let mut disabled: SmallVec<[u32; 4]> = SmallVec::new();
+            let mut limited_roots: SmallVec<[u32; 4]> = SmallVec::new();
+            for &entry in stack.iter().rev() {
+                if entry & SCOPE_LIMITED != 0 {
+                    disabled.push(entry & !SCOPE_LIMITED);
+                } else if !disabled.contains(&entry)
+                    && self.scope_limit_matches_at(node, scope, filter, entry)
+                {
+                    limited_roots.push(entry);
+                }
+            }
+            let rooted = self.scope_bloom_may_match(scope.root_bloom_mask)
+                && index.matches_scope_matcher(dom, node, &scope.root_matcher, filter, quirks);
+            for root_depth in limited_roots {
+                self.scope_stacks[sid].push(SCOPE_LIMITED | root_depth);
+                self.scope_undo.push(sid);
+                pushed = true;
+            }
+            if rooted {
+                self.scope_stacks[sid].push(depth);
                 self.scope_undo.push(sid);
                 pushed = true;
             }
         }
         pushed
+    }
+
+    fn scope_limit_matches_at(
+        &self,
+        node: NodeId,
+        scope: &ScopeDef,
+        filter: AncestorFilter,
+        root_depth: u32,
+    ) -> bool {
+        let Some(root) = self.node_path.get(root_depth as usize).copied() else {
+            return false;
+        };
+        let Some(limit) = scope.limit.as_ref() else {
+            return false;
+        };
+        if !self.scope_bloom_may_match(scope.limit_bloom_mask) {
+            return false;
+        }
+        if !selector_list_uses_scope(limit) {
+            return scope.limit_matcher.as_ref().is_some_and(|matcher| {
+                self.index
+                    .matches_scope_matcher(self.dom, node, matcher, filter, self.quirks)
+            });
+        }
+        matches_scope_list(self.dom, node, limit, filter, Some(root))
     }
 
     fn scope_bloom_may_match(&self, mask: [u64; 2]) -> bool {
@@ -1455,7 +1516,12 @@ impl<'a, D: DomView> Resolver<'a, D> {
             filter,
             is_root: dom.parent(node).is_none_or(|p| !dom.is_element(p)),
         };
-        gather_bucket_candidates(&query, &mut self.candidates, &mut self.tag_buf);
+        gather_bucket_candidates(
+            &query,
+            &mut self.candidates,
+            &mut self.tag_buf,
+            &mut self.seen_buckets,
+        );
         let ctx = MatchContext {
             scope_root: None,
             ancestor_filter: Some(filter),
@@ -1491,7 +1557,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 }
             }
             if rule_filter.flags & RuleFilter::TRIVIAL != 0 && !quirks {
-                matched.push((idx, 0));
+                matched.push((idx, UNSCOPED_HOPS));
                 continue;
             }
             let Some(rule) = rules.get(idx as usize) else {
@@ -1517,7 +1583,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 ) {
                     continue;
                 }
-                0
+                UNSCOPED_HOPS
             };
             matched.push((idx, hops));
         }
@@ -1717,24 +1783,30 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 .scope_stacks
                 .get(sid as usize)
                 .map_or(0, |stack| stack.len());
+            let mut disabled: SmallVec<[u32; 4]> = SmallVec::new();
             for pos in (0..stack_len).rev() {
-                let Some(&root_depth) = self
+                let Some(&entry) = self
                     .scope_stacks
                     .get(sid as usize)
                     .and_then(|stack| stack.get(pos))
                 else {
                     continue;
                 };
-                if root_depth == u32::MAX {
-                    return None;
+                if entry & SCOPE_LIMITED != 0 {
+                    disabled.push(entry & !SCOPE_LIMITED);
+                    continue;
                 }
+                if disabled.contains(&entry) {
+                    continue;
+                }
+                let root_depth = entry;
                 let Some(root) = self.node_path.get(root_depth as usize).copied() else {
                     continue;
                 };
                 let hops = self
                     .current_depth
                     .saturating_sub(root_depth)
-                    .min(u32::from(u16::MAX)) as u16;
+                    .min(u32::from(u16::MAX - 1)) as u16;
                 let scoped = MatchContext {
                     scope_root: Some(root),
                     ..ctx.clone()
@@ -1753,7 +1825,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         }
         let selector = &rule.selector;
         matches_selector_presence_checked(self.dom, node, selector, ctx, &mut self.match_cache)
-            .then_some(0)
+            .then_some(UNSCOPED_HOPS)
     }
 
     #[cold]
@@ -1879,7 +1951,12 @@ impl<'a, D: DomView> Resolver<'a, D> {
             filter,
             is_root: dom.parent(node).is_none_or(|p| !dom.is_element(p)),
         };
-        gather_bucket_candidates(&query, &mut self.pseudo_candidates, &mut self.tag_buf);
+        gather_bucket_candidates(
+            &query,
+            &mut self.pseudo_candidates,
+            &mut self.tag_buf,
+            &mut self.seen_buckets,
+        );
         self.pseudo_candidates.iter().any(|&idx| {
             index.rules.get(idx as usize).is_some_and(|rule| {
                 (!require_content || rule.has_content_decl)
@@ -2075,6 +2152,12 @@ impl<'a, D: DomView> Resolver<'a, D> {
 
 type Candidates = SmallVec<[u32; 32]>;
 
+/// Scoped rules count hops down from their root; unscoped rules have infinite distance.
+const UNSCOPED_HOPS: u16 = u16::MAX;
+
+/// High bit marks a scope-stack entry that disables the root at the stored depth.
+const SCOPE_LIMITED: u32 = 1 << 31;
+
 /// Winner buffer capacity kept between elements; one huge element frees the rest.
 const WINNERS_CAP: usize = 512;
 
@@ -2214,26 +2297,28 @@ fn share_slot(key: &ShareKey) -> usize {
     hash ^= u64::from(key.parent_flex_grid) << 63;
     hash = hash.rotate_left(27) ^ u64::from(key.state.0);
     hash = hash.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ key.fingerprint;
-    hash ^= key.inline_hash.rotate_left(17) ^ key.attr_hash.rotate_left(41);
+    hash ^= key.inline_hash.rotate_left(17)
+        ^ key.lang_hash.rotate_left(11)
+        ^ key.attr_hash.rotate_left(41);
     hash = hash.wrapping_mul(0x94D0_49BB_1331_11EB);
     hash ^= (u64::from(key.pos_bits) << 56) ^ key.container_chain.rotate_left(13);
     (hash ^ (hash >> 32)) as usize
 }
 
 fn inline_style_hash<D: DomView>(dom: &D, node: NodeId) -> u64 {
-    hash_inline_style(dom.inline_style(node))
+    hash_optional_text(dom.inline_style(node))
 }
 
-fn hash_inline_style(style: Option<&str>) -> u64 {
-    let Some(style) = style else {
+fn hash_optional_text(value: Option<&str>) -> u64 {
+    let Some(value) = value else {
         return 0;
     };
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in style.bytes() {
+    for byte in value.bytes() {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
     }
-    // Keep present-style hashes nonzero so absent styles never collide.
+    // Keep present-value hashes nonzero so absent values never collide.
     hash.max(1)
 }
 
@@ -2404,13 +2489,14 @@ fn gather_bucket_candidates<D: DomView>(
     query: &BucketQuery<'_, D>,
     out: &mut Candidates,
     tag_buf: &mut String,
+    seen_set: &mut FxHashSet<usize>,
 ) {
     let dom = query.dom;
     let atoms = query.atoms;
     let buckets = query.buckets;
     let node = query.node;
     let filter = query.filter;
-    let mut seen = SeenBuckets::default();
+    let mut seen = SeenBuckets::new(seen_set);
     if query.is_root {
         extend_bucket(out, &buckets.root_rules);
     }
@@ -2462,32 +2548,52 @@ fn gather_bucket_candidates<D: DomView>(
 const SEEN_BUCKET_LIMIT: usize = 8;
 
 /// Bucket slices already added for one element, so a repeated class token adds one bucket once.
-#[derive(Default)]
-struct SeenBuckets {
+struct SeenBuckets<'a> {
     ptrs: [usize; SEEN_BUCKET_LIMIT],
     len: usize,
     overflow: bool,
+    set: &'a mut FxHashSet<usize>,
 }
 
-impl SeenBuckets {
-    /// Appends a bucket once. When the table overflows the caller sorts and dedups instead.
+impl<'a> SeenBuckets<'a> {
+    fn new(set: &'a mut FxHashSet<usize>) -> Self {
+        set.clear();
+        Self {
+            ptrs: [0; SEEN_BUCKET_LIMIT],
+            len: 0,
+            overflow: false,
+            set,
+        }
+    }
+
+    /// Appends a bucket once; past the fixed table a reusable set keeps it deduplicated.
     fn add(&mut self, out: &mut Candidates, bucket: &[u32]) {
         if bucket.is_empty() {
             return;
         }
         let key = bucket.as_ptr() as usize;
+        if self.overflow {
+            if self.set.insert(key) {
+                out.extend_from_slice(bucket);
+            }
+            return;
+        }
         for &known in self.ptrs.iter().take(self.len) {
             if known == key {
                 return;
             }
         }
-        match self.ptrs.get_mut(self.len) {
-            Some(slot) => {
-                *slot = key;
-                self.len += 1;
-            }
-            None => self.overflow = true,
+        if let Some(slot) = self.ptrs.get_mut(self.len) {
+            *slot = key;
+            self.len += 1;
+            out.extend_from_slice(bucket);
+            return;
         }
+        self.overflow = true;
+        for &known in self.ptrs.iter() {
+            self.set.insert(known);
+        }
+        self.set.insert(key);
         out.extend_from_slice(bucket);
     }
 }
@@ -2524,6 +2630,50 @@ fn has_element_sibling<D: DomView>(dom: &D, node: NodeId, forward: bool) -> bool
         current = step(sibling);
     }
     false
+}
+
+fn matches_scope_list<D: DomView>(
+    dom: &D,
+    node: NodeId,
+    list: &SelectorList,
+    filter: AncestorFilter,
+    scope_root: Option<NodeId>,
+) -> bool {
+    let plain = list
+        .selectors
+        .iter()
+        .all(|selector| !selector.flags.has_attrs);
+    let ctx = MatchContext {
+        scope_root,
+        ancestor_filter: plain.then_some(filter),
+        ..MatchContext::default()
+    };
+    matches_selector_list(dom, node, list, &ctx).is_some()
+}
+
+fn selector_list_uses_scope(list: &SelectorList) -> bool {
+    selectors_use_scope(&list.selectors)
+}
+
+fn selectors_use_scope(selectors: &[CompiledSelector]) -> bool {
+    selectors
+        .iter()
+        .any(|selector| ops_use_scope(&selector.ops))
+}
+
+fn ops_use_scope(ops: &[SelectorOp]) -> bool {
+    ops.iter().any(|op| match op {
+        SelectorOp::Pseudo(PseudoClass::Scope) | SelectorOp::Anchor => true,
+        SelectorOp::Is(list) | SelectorOp::Not(list) | SelectorOp::Has(list) => {
+            selectors_use_scope(list)
+        }
+        SelectorOp::Pseudo(
+            PseudoClass::Host(Some(list))
+            | PseudoClass::HostContext(list)
+            | PseudoClass::Nth { of: Some(list), .. },
+        ) => selectors_use_scope(list),
+        _ => false,
+    })
 }
 
 fn push_ancestor_keys<D: DomView>(
@@ -2634,7 +2784,7 @@ fn scan_node_attrs<D: DomView>(
         let has_hints = cell_hint || dom.has_any_attr_matching(node, is_presentational_hint_attr);
         let has_cellpadding = is_table && dom.attr_value(node, "cellpadding").is_some();
         return NodeAttrScan {
-            inline_hash: hash_inline_style(dom.inline_style(node)),
+            inline_hash: hash_optional_text(dom.inline_style(node)),
             attr_key: Some(0),
             has_hints,
             has_cellpadding,
@@ -2689,7 +2839,7 @@ fn scan_node_attrs<D: DomView>(
         };
     }
     let inline_hash = if has_style {
-        hash_inline_style(dom.attr_value(node, "style"))
+        hash_optional_text(dom.attr_value(node, "style"))
     } else {
         0
     };
@@ -3067,6 +3217,178 @@ mod tests {
     }
 
     #[test]
+    fn sharing_keys_separate_languages() {
+        let red = Rgba8::rgba(255, 0, 0, 255);
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let container = element(&mut dom, root, "div", &[]);
+        let fr = element(&mut dom, container, "div", &[("lang", "fr")]);
+        let en = element(&mut dom, container, "div", &[("lang", "en")]);
+        let fr_child = element(&mut dom, fr, "p", &[]);
+        let en_child = element(&mut dom, en, "p", &[]);
+        let css = "div:lang(fr), p:lang(fr) { color: rgb(255, 0, 0); }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(color_of(&styles, fr), red);
+        assert_eq!(color_of(&styles, en), Rgba8::BLACK);
+        assert_eq!(color_of(&styles, fr_child), red);
+        assert_eq!(color_of(&styles, en_child), Rgba8::BLACK);
+    }
+
+    #[test]
+    fn sharing_keys_separate_class_and_style_attributes() {
+        let red = Rgba8::rgba(255, 0, 0, 255);
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let container = element(&mut dom, root, "div", &[]);
+        let empty = element(&mut dom, container, "p", &[("class", "")]);
+        let absent = element(&mut dom, container, "p", &[]);
+        let styles = resolve(&dom, "", &["[class] { color: rgb(255, 0, 0); }"]);
+        assert_eq!(color_of(&styles, empty), red);
+        assert_eq!(color_of(&styles, absent), Rgba8::BLACK);
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let container = element(&mut dom, root, "div", &[]);
+        let single = element(&mut dom, container, "p", &[("class", "a b")]);
+        let double = element(&mut dom, container, "p", &[("class", "a  b")]);
+        let styles = resolve(&dom, "", &["[class=\"a b\"] { color: rgb(255, 0, 0); }"]);
+        assert_eq!(color_of(&styles, single), red);
+        assert_eq!(color_of(&styles, double), Rgba8::BLACK);
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let container = element(&mut dom, root, "div", &[]);
+        let styled = element(&mut dom, container, "div", &[("style", "")]);
+        let plain = element(&mut dom, container, "div", &[]);
+        let a = element(&mut dom, styled, "span", &[]);
+        let b = element(&mut dom, plain, "span", &[]);
+        let styles = resolve(&dom, "", &["div[style] span { color: rgb(255, 0, 0); }"]);
+        assert_eq!(color_of(&styles, a), red);
+        assert_eq!(color_of(&styles, b), Rgba8::BLACK);
+    }
+
+    #[test]
+    fn sharing_keys_separate_namespaces() {
+        let red = Rgba8::rgba(255, 0, 0, 255);
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let parent = element(&mut dom, root, "div", &[]);
+        let html = element(&mut dom, parent, "title", &[]);
+        let svg = element(&mut dom, parent, "title", &[]);
+        dom.set_namespace(svg, NamespaceId::Svg);
+        let ua = "@namespace url(http://www.w3.org/1999/xhtml); title { display: none; }";
+        let styles = resolve(&dom, ua, &[]);
+        assert_eq!(computed(&styles, html).display, DisplayMode::None);
+        assert_eq!(computed(&styles, svg).display, DisplayMode::Inline);
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let container = element(&mut dom, root, "div", &[]);
+        let html_wrap = element(&mut dom, container, "div", &[]);
+        let svg_wrap = element(&mut dom, container, "div", &[]);
+        let html_a = element(&mut dom, html_wrap, "a", &[]);
+        let svg_a = element(&mut dom, svg_wrap, "a", &[]);
+        dom.set_namespace(svg_a, NamespaceId::Svg);
+        let html_span = element(&mut dom, html_a, "span", &[]);
+        let svg_span = element(&mut dom, svg_a, "span", &[]);
+        let css =
+            "@namespace s url(http://www.w3.org/2000/svg); s|a span { color: rgb(255, 0, 0); }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(color_of(&styles, html_span), Rgba8::BLACK);
+        assert_eq!(color_of(&styles, svg_span), red);
+    }
+
+    #[test]
+    fn sharing_keys_separate_host_context_ancestors() {
+        let red = Rgba8::rgba(255, 0, 0, 255);
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let container = element(&mut dom, root, "div", &[]);
+        let dark = element(&mut dom, container, "div", &[("class", "dark")]);
+        let light = element(&mut dom, container, "div", &[("class", "light")]);
+        let a = element(&mut dom, dark, "span", &[("class", "b")]);
+        let b = element(&mut dom, light, "span", &[("class", "b")]);
+        let css = ":host-context(.dark).b { color: rgb(255, 0, 0); }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(color_of(&styles, a), red);
+        assert_eq!(color_of(&styles, b), Rgba8::BLACK);
+    }
+
+    #[test]
+    fn scope_specificity_precedes_proximity() {
+        let red = Rgba8::rgba(255, 0, 0, 255);
+        let blue = Rgba8::rgba(0, 0, 255, 255);
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let card = element(&mut dom, root, "div", &[("class", "card")]);
+        let inside = element(&mut dom, card, "span", &[("id", "x")]);
+        let outside = element(&mut dom, root, "span", &[("id", "x")]);
+        let css = "@scope (.card) { #x { color: rgb(255, 0, 0); } } \
+                   span { color: rgb(0, 0, 255); }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(color_of(&styles, inside), red);
+        assert_eq!(color_of(&styles, outside), blue);
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let card = element(&mut dom, root, "div", &[("class", "card")]);
+        let child = element(&mut dom, card, "span", &[]);
+        let css = "@scope (.card) { span { color: rgb(255, 0, 0); } } \
+                   span { color: rgb(0, 0, 255); }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(color_of(&styles, child), red);
+    }
+
+    #[test]
+    fn scope_donut_and_scope_limit_use_active_root() {
+        let red = Rgba8::rgba(255, 0, 0, 255);
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let outer = element(&mut dom, root, "div", &[("class", "card")]);
+        let p_outer = element(&mut dom, outer, "p", &[]);
+        let inner = element(&mut dom, outer, "div", &[("class", "card")]);
+        let p_inner = element(&mut dom, inner, "p", &[]);
+        let outside = element(&mut dom, root, "p", &[]);
+        let css = "@scope (.card) to (.card) { p { color: rgb(255, 0, 0); } }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(color_of(&styles, p_outer), red);
+        assert_eq!(color_of(&styles, p_inner), red);
+        assert_eq!(color_of(&styles, outside), Rgba8::BLACK);
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let card = element(&mut dom, root, "div", &[("class", "card")]);
+        let stop = element(&mut dom, card, "div", &[("class", "stop")]);
+        let stopped_p = element(&mut dom, stop, "p", &[]);
+        let deep = element(&mut dom, card, "div", &[]);
+        let deep_p = element(&mut dom, deep, "p", &[]);
+        let css = "@scope (.card) to (:scope > .stop) { p { color: rgb(255, 0, 0); } }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(color_of(&styles, stopped_p), Rgba8::BLACK);
+        assert_eq!(color_of(&styles, deep_p), red);
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let outer = element(&mut dom, root, "div", &[("class", "card")]);
+        let inner = element(&mut dom, outer, "div", &[("class", "card")]);
+        let stop = element(&mut dom, inner, "div", &[("class", "stop")]);
+        let stopped = element(&mut dom, stop, "p", &[]);
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(color_of(&styles, stopped), red);
+    }
+
+    #[test]
+    fn seen_buckets_dedup_repeated_buckets_past_limit() {
+        let buckets: Vec<Vec<u32>> = (0..10).map(|i| vec![i as u32, 100 + i as u32]).collect();
+        let mut out = Candidates::new();
+        let mut set = FxHashSet::default();
+        let mut seen = SeenBuckets::new(&mut set);
+        for bucket in &buckets[..9] {
+            seen.add(&mut out, bucket);
+        }
+        for _ in 0..1000 {
+            seen.add(&mut out, &buckets[8]);
+        }
+        seen.add(&mut out, &buckets[9]);
+        assert_eq!(out.len(), 20);
+        assert!(seen.overflow);
+    }
+
+    #[test]
     fn targeted_restyle_skips_unused_class_and_unrelated_trees() {
         let mut dom = TestDom::new();
         let root = dom.root();
@@ -3267,6 +3589,7 @@ mod tests {
         dom.set_namespace(math, NamespaceId::MathMl);
         let quoted = element(&mut dom, html, "div", &[("data-x", "*|svg")]);
         let ua = "@namespace url(http://www.w3.org/1999/xhtml); \
+                  @namespace mathml url(http://www.w3.org/1998/Math/MathML); \
                   title { display: none; } *|svg { display: inline-block; } \
                   mathml|math { display: grid; }";
         let styles = resolve(&dom, ua, &[]);

@@ -8,7 +8,7 @@ mod fast_scan;
 pub mod parser;
 pub mod tokenizer;
 
-pub use fast_scan::{scan_stylesheet_fast, FastRule};
+pub use fast_scan::{scan_leading_namespaces, scan_stylesheet_fast, FastRule};
 pub use parser::{parse_declaration_list, parse_stylesheet, parse_stylesheet_filtered};
 pub use tokenizer::{tokenize, unescape_css};
 
