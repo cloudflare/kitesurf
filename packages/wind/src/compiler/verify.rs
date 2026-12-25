@@ -300,7 +300,6 @@ fn verify_ext(
         | ExtOp::SetSuperElem
         | ExtOp::DeleteElem
         | ExtOp::SetProto
-        | ExtOp::CopyDataProps
         | ExtOp::DefineComputedProp => {
             check_reg3(arg0 as u8, b0, b1, max)?;
             if matches!(
@@ -308,6 +307,13 @@ fn verify_ext(
                 ExtOp::GetSuperElem | ExtOp::SetSuperElem | ExtOp::DefineComputedProp
             ) {
                 check_reg(b2, max)?;
+            }
+        }
+        ExtOp::CopyDataProps => {
+            check_reg3(arg0 as u8, b0, b1, max)?;
+            let mode = (arg0 >> 8) as u8;
+            if mode > 5 || (mode != 0 && b1 != 0) {
+                return Err(invalid("invalid CopyDataProps mode"));
             }
         }
         ExtOp::NewClosure => {

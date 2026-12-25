@@ -670,20 +670,25 @@ impl<'a> Compiler<'a> {
             _ => 1,
         };
         let key_count: usize = entries.iter().map(expected).sum();
-        let class = if key_count == 0 {
-            2u16
-        } else if key_count <= 2 {
-            1
-        } else if key_count <= 4 {
-            2
-        } else if key_count <= 6 {
-            3
-        } else {
-            4
+        let class = match key_count {
+            0 | 3..=4 => 2u16,
+            1..=2 => 1,
+            5..=6 => 3,
+            _ => 4,
         };
-        let learn = u16::from(key_count <= 2) * crate::heap::NEW_OBJECT_LEARN;
-        let bx = (class << 13) | learn;
-        self.emit_abx(Opcode::NewObject, dst, bx, span);
+        let entries = if let Some((&first_id, rest)) = entries.split_first()
+            && let PropAst::Spread { arg } = self.arena.props[first_id.0 as usize]
+        {
+            let (src, mark) = self.operand_reg(arg)?;
+            let arg0 = u16::from(dst) | ((class + 1) << 8);
+            self.emit_ext(ExtOp::CopyDataProps, arg0, u32::from(src), span);
+            self.free_temps(mark);
+            rest
+        } else {
+            let learn = u16::from(key_count <= 2) * crate::heap::NEW_OBJECT_LEARN;
+            self.emit_abx(Opcode::NewObject, dst, (class << 13) | learn, span);
+            entries
+        };
         for &prop_id in entries {
             self.emit_object_prop(dst, prop_id, span)?;
         }
@@ -771,9 +776,7 @@ impl<'a> Compiler<'a> {
                 result
             }
             PropAst::Spread { arg } => {
-                let mark = self.temp_mark();
-                let src = self.alloc_temp(span)?;
-                self.compile_expr_to(*arg, src)?;
+                let (src, mark) = self.operand_reg(*arg)?;
                 self.emit_ext(ExtOp::CopyDataProps, obj as u16, src as u32, span);
                 self.free_temps(mark);
                 Ok(())

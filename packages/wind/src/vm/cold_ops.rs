@@ -574,9 +574,24 @@ fn run_property(
             Ok(put_bool(vm, base, reg, result))
         }
         ExtOp::CopyDataProps => {
-            let dest = read_reg(vm, base, reg);
+            let mode = (args.arg0 >> 8) as u8;
             let source = read_reg(vm, base, args.b0());
             let excluded = (args.b1() != 0).then(|| read_reg(vm, base, args.b1()));
+            if mode != 0 {
+                let class = crate::heap::SlabClass::from_u8(mode - 1)
+                    .unwrap_or(crate::heap::SlabClass::Class2);
+                let roots = vm.enter_roots();
+                vm.root_temp(source);
+                let new_obj =
+                    Value::from_object(vm.alloc_ordinary_empty(class, vm.intrinsics.object_proto));
+                vm.root_temp(new_obj);
+                let res = property::copy_data_properties(vm, host, new_obj, source, excluded);
+                vm.exit_roots(roots);
+                res?;
+                write_reg(vm, base, reg, new_obj);
+                return Ok(ExtOutcome::Continue);
+            }
+            let dest = read_reg(vm, base, reg);
             property::copy_data_properties(vm, host, dest, source, excluded)?;
             Ok(ExtOutcome::Continue)
         }

@@ -157,18 +157,150 @@ impl Heap {
         inline: u16,
         shape: ShapeId,
     ) {
-        let granules = usize::from(inline).div_ceil(2);
-        debug_assert!(usize::from(self.inline_cap(dest)) >= granules * 2);
-        debug_assert!(usize::from(self.inline_cap(source)) >= granules * 2);
         self.note_write(dest);
+        let Some(&[dst_w0, _]) = self.cells.get(dest.raw() as usize) else {
+            return;
+        };
+        self.copy_inline_and_shape_admitted(dest, source, dst_w0, inline, shape);
+    }
+
+    /// Copies `inline` inline property slots from `source` to an already write-admitted `dest`.
+    /// Specializes 1- and 2-granule copies with single-slice lookups and pre-fetched `dst_w0`.
+    #[inline(always)]
+    pub(crate) fn copy_inline_and_shape_admitted(
+        &mut self,
+        dest: ObjectId,
+        source: ObjectId,
+        dst_w0: u64,
+        inline: u16,
+        shape: ShapeId,
+    ) {
+        debug_assert_eq!(self.get_word(dest.raw(), 3) & u64::from(FLAG_CLEAN), 0);
+        let granules = usize::from(inline).div_ceil(2);
+        let src = source.raw() as usize;
+        let dst = dest.raw() as usize;
+        let new_w0 = (dst_w0 & 0xFFFF_FFFF_0000_0000) | u64::from(shape.0);
+        match granules {
+            1 => {
+                let Some(&pair0) = self.cells.get(src + 2) else {
+                    return;
+                };
+                let Some(cell) = self.cells.get_mut(dst..dst + 3) else {
+                    return;
+                };
+                cell[0][0] = new_w0;
+                cell[2] = pair0;
+            }
+            2 => {
+                let Some(&[pair0, pair1]) = self
+                    .cells
+                    .get(src + 2..)
+                    .and_then(|slice| slice.first_chunk::<2>())
+                else {
+                    return;
+                };
+                let Some(cell) = self.cells.get_mut(dst..dst + 4) else {
+                    return;
+                };
+                cell[0][0] = new_w0;
+                cell[2] = pair0;
+                cell[3] = pair1;
+            }
+            _ => self.copy_inline_and_shape_many(dest, source, new_w0, granules),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn copy_inline_and_shape_many(
+        &mut self,
+        dest: ObjectId,
+        source: ObjectId,
+        new_w0: u64,
+        granules: usize,
+    ) {
         let src = source.raw() as usize;
         let dst = dest.raw() as usize;
         for index in 0..granules {
             let pair = self.cells[src + 2 + index];
             self.cells[dst + 2 + index] = pair;
         }
-        let word0 = self.cells[dst][0];
-        self.cells[dst][0] = (word0 & 0xFFFF_FFFF_0000_0000) | u64::from(shape.0);
+        self.cells[dst][0] = new_w0;
+    }
+
+    /// Allocates an empty ordinary cell directly from `free_heads[class]` in one slice lookup.
+    /// Avoids duplicate bounds checks, `slice_index_fail`, and `expect_failed` in `vm::new_object`.
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(always)]
+    pub(crate) fn alloc_ordinary_empty_fast(
+        &mut self,
+        class: SlabClass,
+        proto: Option<ObjectId>,
+    ) -> ObjectId {
+        let index = class.index();
+        let head = self.free_heads[index];
+        if let Some(id) = ObjectId::from_raw(head) {
+            let start = head as usize;
+            let granules = class.granules_per_cell() as usize;
+            if let Some(cells) = self.cells.get_mut(start..start + granules) {
+                let proto_raw = proto.map_or(0, ObjectId::raw);
+                let word0 = u64::from(ShapeId::EMPTY.0) | (u64::from(proto_raw) << 32);
+                let word3 = u64::from(FLAG_EXTENSIBLE)
+                    | (u64::from(ObjectKind::Ordinary as u8) << 16)
+                    | (u64::from(class.inline_slots()) << 24);
+                let undef = [Value::UNDEFINED.to_bits(); 2];
+                match cells {
+                    [g0, g1] => {
+                        self.free_heads[index] = g0[0] as u32;
+                        *g0 = [word0, 0];
+                        *g1 = [0, word3];
+                    }
+                    [g0, g1, g2] => {
+                        self.free_heads[index] = g0[0] as u32;
+                        *g0 = [word0, 0];
+                        *g1 = [0, word3];
+                        *g2 = undef;
+                    }
+                    [g0, g1, g2, g3] => {
+                        self.free_heads[index] = g0[0] as u32;
+                        *g0 = [word0, 0];
+                        *g1 = [0, word3];
+                        *g2 = undef;
+                        *g3 = undef;
+                    }
+                    [g0, g1, g2, g3, g4] => {
+                        self.free_heads[index] = g0[0] as u32;
+                        *g0 = [word0, 0];
+                        *g1 = [0, word3];
+                        *g2 = undef;
+                        *g3 = undef;
+                        *g4 = undef;
+                    }
+                    [g0, g1, g2, g3, g4, g5] => {
+                        self.free_heads[index] = g0[0] as u32;
+                        *g0 = [word0, 0];
+                        *g1 = [0, word3];
+                        *g2 = undef;
+                        *g3 = undef;
+                        *g4 = undef;
+                        *g5 = undef;
+                    }
+                    _ => return self.alloc_ordinary_empty_slow(class, proto),
+                }
+                self.live_bytes += class.cell_bytes() as usize;
+                self.alloc_count += 1;
+                self.allocs_since_gc[index] = self.allocs_since_gc[index].saturating_add(1);
+                return id;
+            }
+        }
+        self.alloc_ordinary_empty_slow(class, proto)
+    }
+
+    #[cfg(not(feature = "gc_zeal"))]
+    #[cold]
+    #[inline(never)]
+    fn alloc_ordinary_empty_slow(&mut self, class: SlabClass, proto: Option<ObjectId>) -> ObjectId {
+        self.alloc_ordinary_empty(class, proto)
     }
 
     /// Allocates a `Class0` array sharing `elements` with `owner` without decoding `ObjHeader`.
