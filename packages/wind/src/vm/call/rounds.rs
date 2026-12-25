@@ -110,6 +110,7 @@ const FLAG_ARRAY_FROM: u64 = 1 << 57;
 const FLAG_MAP_ENTRY: u64 = 1 << 58;
 
 const _: () = assert!(crate::builtins::MAX_DENSE_ARRAY_LEN < POS_MASK);
+const _: () = assert!(FLAG_READS_HOLES >> 50 == ELEMENT_ACCESS_WORK);
 #[inline(always)]
 fn pack_state(method: Method, end: u32, write_argc: usize, slow_only: bool) -> Value {
     let idx = method.to_index();
@@ -344,19 +345,20 @@ fn continues_fast_bits(packed: u64, value: Value) -> bool {
     value.to_bits() == want
 }
 #[inline(always)]
-fn next_round_fuel(fuel: u64, rem: u64, packed: u64) -> Option<(u64, u64)> {
-    let work = if packed & FLAG_READS_HOLES != 0 {
-        NATIVE_WORK_PER_STEP + ELEMENT_ACCESS_WORK
-    } else {
-        NATIVE_WORK_PER_STEP + 2 * ELEMENT_ACCESS_WORK
-    };
-    let total = rem.wrapping_add(work);
-    let steps = total / NATIVE_WORK_PER_STEP;
-    if fuel > steps {
-        Some((fuel - steps, total % NATIVE_WORK_PER_STEP))
-    } else {
-        None
+fn charge_round(fuel: &mut u64, remainder: &mut u64, packed: u64) -> bool {
+    if *fuel == u64::MAX {
+        return true;
     }
+    let work =
+        (NATIVE_WORK_PER_STEP + 2 * ELEMENT_ACCESS_WORK) - ((packed >> 50) & ELEMENT_ACCESS_WORK);
+    let total = remainder.wrapping_add(work);
+    let steps = total / NATIVE_WORK_PER_STEP;
+    if *fuel <= steps {
+        return false;
+    }
+    *fuel -= steps;
+    *remainder = total & (NATIVE_WORK_PER_STEP - 1);
+    true
 }
 #[inline(always)]
 fn write_args(args: &mut [Value], write_argc: usize, elem: Value, pos: u32, source: Value) {
@@ -472,14 +474,6 @@ fn step_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
     if (rounds & (TIER_UP_BACK_EDGES - 1)) == 0 || vm.heap.call_limit() == 0 {
         return false;
     }
-    let next_fuel = if vm.fuel == u64::MAX {
-        None
-    } else {
-        let Some(updated) = next_round_fuel(vm.fuel, vm.work_remainder, packed) else {
-            return false;
-        };
-        Some(updated)
-    };
     let source = st[SOURCE];
     let Some(elem) = source
         .as_object()
@@ -487,11 +481,10 @@ fn step_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
     else {
         return false;
     };
-    vm.tier_up.rounds = rounds;
-    if let Some((fuel, rem)) = next_fuel {
-        vm.fuel = fuel;
-        vm.work_remainder = rem;
+    if !charge_round(&mut vm.fuel, &mut vm.work_remainder, packed) {
+        return false;
     }
+    vm.tier_up.rounds = rounds;
     st[METHOD] = Value::from_bits(packed + 1);
     if packed & FLAG_HAS_ACTION == 0 {
         if packed & FLAG_NEEDS_ELEM != 0 {

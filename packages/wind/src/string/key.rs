@@ -54,7 +54,10 @@ impl StringArena {
         {
             let alen = u32::from(ah >> 4);
             let blen = u32::from(bh >> 4);
-            return (Some(super::ascii::short_eq(*ah, ab, *bh, bb)), alen.min(blen));
+            return (
+                Some(super::ascii::short_eq(*ah, ab, *bh, bb)),
+                alen.min(blen),
+            );
         }
         let packed = self.same_text_with_work_other(left, right, a, b);
         let min_len = (packed >> 2) as u32;

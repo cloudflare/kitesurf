@@ -550,15 +550,9 @@ fn step_sort_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
         return false;
     }
     let fuel = vm.fuel;
-    let next_rem = if fuel == u64::MAX {
-        0
-    } else {
-        let total = vm.work_remainder.wrapping_add(ELEMENT_ACCESS_WORK);
-        if fuel <= (total / NATIVE_WORK_PER_STEP) {
-            return false;
-        }
-        total
-    };
+    if fuel <= 1 {
+        return false;
+    }
     let base = reg_base as usize;
     let frames_len = vm.frames.len();
     let regs_len = vm.regs.len();
@@ -582,12 +576,9 @@ fn step_sort_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
     }
     vm.tier_up.rounds = rounds;
     if fuel != u64::MAX {
-        if next_rem >= NATIVE_WORK_PER_STEP {
-            vm.fuel = fuel - (next_rem / NATIVE_WORK_PER_STEP);
-            vm.work_remainder = next_rem & (NATIVE_WORK_PER_STEP - 1);
-        } else {
-            vm.work_remainder = next_rem;
-        }
+        let total = vm.work_remainder.wrapping_add(ELEMENT_ACCESS_WORK);
+        vm.fuel = fuel - (total / NATIVE_WORK_PER_STEP);
+        vm.work_remainder = total & (NATIVE_WORK_PER_STEP - 1);
     }
     if extra != 0 {
         clear_sort_extra(vm, base + 3, base + 3 + extra);

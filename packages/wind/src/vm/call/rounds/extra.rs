@@ -18,8 +18,8 @@ use crate::vm::{CallOutcome, TIER_UP_BACK_EDGES, Vm, plain_object};
 
 use super::super::fail_call;
 use super::{
-    ELEMENT, METHOD, POSITION, RESULT, SOURCE, STATE, Method, complete, finish_step_test, next,
-    next_round_fuel, pack_state, state, write_argc_of, write_args,
+    ELEMENT, METHOD, POSITION, RESULT, SOURCE, STATE, Method, charge_round, complete,
+    finish_step_test, next, pack_state, state, write_argc_of, write_args,
 };
 
 pub(super) enum EntryStart {
@@ -253,14 +253,6 @@ fn step_special_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
     if next_pos >= super::end_of(packed) {
         return false;
     }
-    let next_fuel = if vm.fuel == u64::MAX {
-        None
-    } else {
-        let Some(updated) = next_round_fuel(vm.fuel, vm.work_remainder, packed) else {
-            return false;
-        };
-        Some(updated)
-    };
     let source = st[SOURCE];
     let Some(elem) = array_like_undef(
         &vm.heap,
@@ -271,11 +263,10 @@ fn step_special_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
     ) else {
         return false;
     };
-    vm.tier_up.rounds = rounds;
-    if let Some((fuel, rem)) = next_fuel {
-        vm.fuel = fuel;
-        vm.work_remainder = rem;
+    if !charge_round(&mut vm.fuel, &mut vm.work_remainder, packed) {
+        return false;
     }
+    vm.tier_up.rounds = rounds;
     st[METHOD] = Value::from_bits(packed + 1);
     let result = st[RESULT];
     write_args(args, write_argc, elem, next_pos, source);
