@@ -10,6 +10,9 @@ use crate::FragmentId;
 
 pub(crate) const INDEX_CHILD_THRESHOLD: usize = 4;
 
+/// A frame whose span block was not reserved, because it has too few children to index.
+const NO_BLOCK: u32 = u32::MAX;
+
 /// One child's band inside its parent: (child, suffix min top, prefix max bottom).
 type Span = (FragmentId, f32, f32);
 
@@ -74,7 +77,8 @@ struct Entry {
 #[derive(Default, Debug)]
 pub struct ChildIndex {
     /// Slot per fragment index: 0 when it has no entry, else its entry index plus one.
-    slots: Vec<u32>,
+    /// A tree with more indexed parents than a slot holds falls back to walking every child.
+    slots: Vec<u16>,
     /// Every indexed parent's spans, back to back.
     spans: Vec<Span>,
     /// Slots, relative to their parent's spans, whose subtree always moves.
@@ -84,7 +88,7 @@ pub struct ChildIndex {
 
 impl ChildIndex {
     pub fn get(&self, parent: FragmentId) -> Option<ParentIndex<'_>> {
-        let slot = *self.slots.get(parent.index() as usize)?;
+        let slot = u32::from(*self.slots.get(parent.index() as usize)?);
         if slot == 0 {
             return None;
         }
@@ -109,8 +113,7 @@ impl ChildIndex {
         };
         let has_transforms = tree.has_transforms();
         let node_count = tree.len();
-        let mut slots = vec![0u32; tree.slot_count()];
-        let mut scratch: Vec<Span> = Vec::with_capacity(node_count.min(64));
+        let mut slots = vec![0u16; tree.slot_count()];
         let mut spans: Vec<Span> = Vec::with_capacity(node_count / 4);
         let mut unbounded: Vec<u32> = Vec::new();
         let mut entries: Vec<Entry> = Vec::with_capacity(node_count / 16);
@@ -118,13 +121,16 @@ impl ChildIndex {
         let root_y = root_fragment.border_rect.y;
         let (top, bottom, transformed) =
             band(tree, root, root_fragment, root_y, false, has_transforms);
+        let (block, reserved) = reserve_block(&mut spans, tree, root_fragment.first_child);
         stack.push(Frame {
             id: root,
             next: root_fragment.first_child,
             y: root_y,
             top,
             bottom,
-            spans_start: 0,
+            block,
+            reserved,
+            filled: 0,
             transformed,
         });
         loop {
@@ -148,16 +154,18 @@ impl ChildIndex {
                     has_transforms,
                 );
                 if fragment.first_child.is_none() {
-                    fold_into_parent(&mut stack, &mut scratch, child, top, bottom);
+                    fold_into_parent(&mut stack, &mut spans, child, top, bottom);
                 } else {
-                    let spans_start = scratch.len();
+                    let (block, reserved) = reserve_block(&mut spans, tree, fragment.first_child);
                     stack.push(Frame {
                         id: child,
                         next: fragment.first_child,
                         y,
                         top,
                         bottom,
-                        spans_start,
+                        block,
+                        reserved,
+                        filled: 0,
                         transformed,
                     });
                 }
@@ -166,19 +174,18 @@ impl ChildIndex {
             let Some(frame) = stack.pop() else {
                 break;
             };
-            let start = frame.spans_start;
-            let tail = scratch.get(start..).unwrap_or_default();
-            if tail.len() >= INDEX_CHILD_THRESHOLD {
-                let span_start = spans.len() as u32;
-                spans.extend_from_slice(tail);
-                let span_len = spans.len() as u32 - span_start;
+            let is_complete = frame.block != NO_BLOCK && frame.filled == frame.reserved;
+            if is_complete && entries.len() < usize::from(u16::MAX) {
+                let start = frame.block as usize;
                 let unb_start = unbounded.len() as u32;
-                let region = spans.get_mut(span_start as usize..).unwrap_or_default();
+                let region = spans
+                    .get_mut(start..start + frame.filled as usize)
+                    .unwrap_or_default();
                 let unb_len = normalize(region, &mut unbounded);
-                let slot = entries.len() as u32 + 1;
+                let slot = entries.len() as u16 + 1;
                 entries.push(Entry {
-                    span_start,
-                    span_len,
+                    span_start: frame.block,
+                    span_len: frame.filled,
                     unb_start,
                     unb_len,
                 });
@@ -186,8 +193,7 @@ impl ChildIndex {
                     *entry = slot;
                 }
             }
-            scratch.truncate(start);
-            fold_into_parent(&mut stack, &mut scratch, frame.id, frame.top, frame.bottom);
+            fold_into_parent(&mut stack, &mut spans, frame.id, frame.top, frame.bottom);
         }
         if spans.capacity() > spans.len() * 2 {
             spans.shrink_to_fit();
@@ -228,17 +234,54 @@ fn normalize(spans: &mut [Span], unbounded: &mut Vec<u32>) -> u32 {
     count
 }
 
-/// Record a completed child's band in its parent's span list and widen the parent's band.
+/// Reserve one parent's span block, one slot per child it has. A parent with too few children to
+/// be worth indexing gets `NO_BLOCK` and reserves nothing.
+fn reserve_block(
+    spans: &mut Vec<Span>,
+    tree: &FragmentTree,
+    first_child: Option<FragmentId>,
+) -> (u32, u32) {
+    let mut count = 0u32;
+    let mut next = first_child;
+    while let Some(id) = next {
+        let Some(fragment) = tree.get(id) else {
+            break;
+        };
+        count += 1;
+        next = fragment.next_sibling;
+    }
+    if count < INDEX_CHILD_THRESHOLD as u32 {
+        return (NO_BLOCK, 0);
+    }
+    let Ok(start) = u32::try_from(spans.len()) else {
+        return (NO_BLOCK, 0);
+    };
+    // Every reserved slot is overwritten before the frame is popped; the filler never reaches a
+    // span that an entry names.
+    spans.resize(
+        start as usize + count as usize,
+        (FragmentId::FIRST, f32::NEG_INFINITY, f32::INFINITY),
+    );
+    (start, count)
+}
+
+/// Record a completed child's band in its parent's span block and widen the parent's band.
 #[inline]
 fn fold_into_parent(
     stack: &mut [Frame],
-    scratch: &mut Vec<Span>,
+    spans: &mut [Span],
     id: FragmentId,
     top: f32,
     bottom: f32,
 ) {
     if let Some(parent) = stack.last_mut() {
-        scratch.push((id, top - parent.y, bottom - parent.y));
+        if parent.block != NO_BLOCK {
+            let slot = parent.block as usize + parent.filled as usize;
+            if let Some(span) = spans.get_mut(slot) {
+                *span = (id, top - parent.y, bottom - parent.y);
+                parent.filled += 1;
+            }
+        }
         parent.top = parent.top.min(top);
         parent.bottom = parent.bottom.max(bottom);
     }
@@ -298,6 +341,10 @@ struct Frame {
     y: f32,
     top: f32,
     bottom: f32,
-    spans_start: usize,
+    /// Where this parent's span block starts, or `NO_BLOCK`.
+    block: u32,
+    /// How many slots that block has, and how many of them hold a span so far.
+    reserved: u32,
+    filled: u32,
     transformed: bool,
 }
