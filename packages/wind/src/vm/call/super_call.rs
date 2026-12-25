@@ -207,7 +207,7 @@ fn push_construct_miss_slot(vm: &mut Vm, callee: ObjectId, site: u64) -> PackedR
     };
     let word3 = g1[1];
     if (word3 >> 16) & 0xFF != ObjectKind::Closure as u64 {
-        if Some(callee) == vm.intrinsics.array_ctor && argc <= 1 && vm.fuel == u64::MAX {
+        if Some(callee) == vm.intrinsics.array_ctor && argc <= 1 {
             return construct_array_fast(vm, a, argc, resume_pc);
         }
         return PackedResume::NONE;
@@ -280,6 +280,9 @@ fn push_construct_miss_slot(vm: &mut Vm, callee: ObjectId, site: u64) -> PackedR
 
 #[inline(never)]
 fn construct_array_fast(vm: &mut Vm, a: u8, argc: u8, resume_pc: u32) -> PackedResume {
+    if vm.heap.call_limit() == 0 {
+        return PackedResume::NONE;
+    }
     let Some(caller) = vm.frames.last() else {
         return PackedResume::NONE;
     };
