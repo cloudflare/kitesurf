@@ -63,6 +63,7 @@ use crate::fragment::{
 };
 use crate::geometry::{Direction, PhysicalPoint, PhysicalRect, PhysicalSize, WritingMode};
 use crate::query::{Places, ScrollState};
+use crate::style_extract::FLAG_SKIPS_CONTENTS;
 use crate::sweep::read::{NodeIndex, ReadStyles};
 
 const _: () = assert!(size_of::<BoxId>() == 4);
@@ -965,17 +966,22 @@ impl LayoutEngine {
         let auto_changed = self.auto_pending;
         // A scroll that only flips which `auto` boxes skip their contents needs no new boxes:
         // their styles change in place, and layout reuses every cached subtree around them.
-        let auto_in_place = auto_changed
+        let auto_clean = auto_changed
             && self.has_laid_out
             && !quirks_changed
             && !style_epoch_changed
             && !font_generation_changed
             && !needs_other_boxes
-            && self.boxes.root().is_some()
             && dirty.nodes().is_empty()
             && doc.child_changes().is_none()
             && !doc.damage().contains(Damage::CONSTRUCT_BOX)
             && !doc.damage().contains(Damage::COUNTERS);
+        let auto_in_place = auto_clean && self.boxes.root().is_some();
+        if auto_clean && self.boxes.root().is_none() && self.restyle_auto_islands(doc) {
+            self.last_style_epoch = style_epoch;
+            self.last_font_generation = font_generation;
+            return &self.fragments;
+        }
         let mut needs_boxes = needs_other_boxes
             || quirks_changed
             || !self.has_laid_out
@@ -1359,6 +1365,75 @@ impl LayoutEngine {
                 current = self.boxes.get(ancestor).and_then(|node| node.parent);
             }
         }
+    }
+
+    /// Give the `auto` islands whose visibility flipped their new styles in place when only
+    /// their paint skipping changed. Returns false when any flip moves layout.
+    fn restyle_auto_islands(&mut self, doc: &Document) -> bool {
+        let flipped: Vec<NodeId> = self
+            .auto_skipped
+            .symmetric_difference(&self.auto_skipped_applied)
+            .copied()
+            .collect();
+        let mut updates = Vec::new();
+        for &node in &flipped {
+            let frags: Vec<FragmentId> = self.fragments.fragments_for_node(node).to_vec();
+            let mut seen: Vec<BoxId> = Vec::new();
+            for frag in frags {
+                let Some(box_id) = self.fragments.get(frag).map(|fragment| fragment.box_id) else {
+                    continue;
+                };
+                if seen.contains(&box_id) {
+                    continue;
+                }
+                seen.push(box_id);
+                let Some(old) = self.boxes.style(box_id).cloned() else {
+                    return false;
+                };
+                let Some(el) = doc.element(node) else {
+                    return false;
+                };
+                let Some(new) = doc.with_computed_style(node, |computed| {
+                    let mut style = element_box_style(doc, node, el, computed);
+                    if self.auto_skipped.contains(&node) {
+                        style.skip_auto_contents();
+                        if let Some(size) = self.auto_sizes.get(&node).copied() {
+                            style.apply_remembered_size(size);
+                        }
+                    }
+                    style
+                }) else {
+                    return false;
+                };
+                let mut old_cmp = old.clone();
+                old_cmp.flags &= !FLAG_SKIPS_CONTENTS;
+                let mut new_cmp = new.clone();
+                new_cmp.flags &= !FLAG_SKIPS_CONTENTS;
+                if old_cmp != new_cmp {
+                    return false;
+                }
+                if old != new {
+                    let hash = new.hash64();
+                    let sid = self
+                        .boxes
+                        .find_style_with_hash(&new, hash)
+                        .unwrap_or_else(|| self.boxes.push_style_hashed(new, hash));
+                    updates.push((box_id, sid));
+                }
+            }
+        }
+        self.boxes.set_auto_skipped(self.auto_skipped.clone());
+        self.auto_skipped_applied = self.auto_skipped.clone();
+        self.auto_pending = false;
+        self.boxes.restyle_boxes(updates);
+        for node in flipped {
+            let skip = self.auto_skipped.contains(&node);
+            let frags: Vec<FragmentId> = self.fragments.fragments_for_node(node).to_vec();
+            for frag in frags {
+                self.fragments.set_skips_contents(frag, skip);
+            }
+        }
+        true
     }
 
     /// Carry the cached layouts of unchanged boxes over to their ids in `new_boxes`. A subgrid has
