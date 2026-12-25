@@ -88,6 +88,12 @@ fn to_primitive_impl(
     for atom in order {
         let method = get_property(vm, host, value, atom)?;
         if is_callable(vm, method) {
+            if let Some(id) = value.as_object()
+                && vm.heap.kind_of(id) == ObjectKind::Date
+                && crate::builtins::number::is_construct_call(vm, method, get_time_native)
+            {
+                return Ok(Value::from_number(f64::from_bits(vm.heap.header(id).payload)));
+            }
             let result = vm.call_value(method, value, &[], host)?;
             if !result.is_object() {
                 return Ok(result);
@@ -112,12 +118,21 @@ fn date_to_primitive(
     let Some(hint_id) = arg(args, 0).as_string() else {
         return Err(err(ErrorKind::TypeError, "invalid hint"));
     };
-    let hint = vm.heap.strings.to_rust_string_lossy(hint_id);
-    match hint.as_str() {
-        "number" => to_primitive_impl(vm, host, this, None, false),
-        "string" | "default" => to_primitive_impl(vm, host, this, None, true),
-        _ => Err(err(ErrorKind::TypeError, "invalid hint")),
-    }
+    let fast = vm.heap.strings.as_latin1(hint_id).map(|bytes| {
+        if bytes == b"number" { Some(false) }
+        else if bytes == b"string" || bytes == b"default" { Some(true) }
+        else { None }
+    });
+    let hint_string = match fast {
+        Some(Some(value)) => value,
+        Some(None) => return Err(err(ErrorKind::TypeError, "invalid hint")),
+        None => match vm.heap.strings.name_text(hint_id).as_str() {
+            "number" => false,
+            "string" | "default" => true,
+            _ => return Err(err(ErrorKind::TypeError, "invalid hint")),
+        },
+    };
+    to_primitive_impl(vm, host, this, None, hint_string)
 }
 
 fn base_time(host: &dyn HostHooks<Vm>, t: f64, local: bool) -> f64 {
@@ -564,6 +579,13 @@ fn to_json(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Valu
     }
     let atom = vm.atoms.intern("toISOString");
     let method = get_property(vm, host, this, atom)?;
+    if let Some(id) = this.as_object()
+        && vm.heap.kind_of(id) == ObjectKind::Date
+        && crate::builtins::number::is_construct_call(vm, method, to_iso_string)
+    {
+        let t = get_time_value(vm, this)?;
+        return Ok(sval(vm, &dm::to_iso_string(t)?));
+    }
     vm.call_value(method, this, &[], host)
 }
 
@@ -864,6 +886,11 @@ mod tests {
         }
     }
 
+    #[test]
+    fn date_primitive_fast_paths_keep_patched_methods() {
+        assert_eq!(eval("var d = new Date(1000); [d - new Date(0), JSON.stringify({d: d})].join('|')"), "1000|{\"d\":\"1970-01-01T00:00:01.000Z\"}");
+        assert_eq!(eval("var d = new Date(1000); d.valueOf = function () { return 7; }; d - 0"), "7");
+    }
     /// Only a call without arguments means now.
     #[test]
     fn a_date_from_a_missing_value_is_invalid() {

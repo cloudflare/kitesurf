@@ -7,7 +7,7 @@
 use super::array::is_array_value;
 use super::json_codec::{
     JsonSources, json_parse_string_with_sources, json_stringify_value, member_separator,
-    newline_indent, type_error, validate_json_primitive, write_number_json,
+    newline_indent, push_json_string, type_error, validate_json_primitive, write_number_json,
 };
 use super::object::{define_data, is_callable, is_proxy_header};
 use super::{R, arg, err, fresh_object, method, sval, to_num, to_str, to_text, with_roots};
@@ -110,6 +110,14 @@ fn create_json_property(
     value: Value,
 ) -> R<()> {
     let atom = ops::value_to_atom(vm, host, key)?;
+    if let Some(id) = target.as_object()
+        && crate::builtins::object::own_entry(vm, id, atom).is_some_and(|entry| {
+            entry.flags.contains(PropertyFlags::DEFAULT) && !entry.flags.is_accessor()
+        })
+        && crate::vm::plain_object::assign(vm, id, atom, value)
+    {
+        return Ok(());
+    }
     let prop = PropDesc::data(value, true, true, true);
     let _ = crate::builtins::reflect::object_define_own(vm, host, target, atom, &prop)?;
     Ok(())
@@ -445,7 +453,9 @@ impl StringifyState {
             return Ok(());
         }
         if value.is_string() {
-            if let Some(text) = json_stringify_value(value, &vm.heap, &vm.atoms, None)? {
+            if !push_json_string(&mut self.out, value, &vm.heap)
+                && let Some(text) = json_stringify_value(value, &vm.heap, &vm.atoms, None)?
+            {
                 self.out.push_str(&text);
             }
             return Ok(());
@@ -613,6 +623,9 @@ fn resolve_property(
 #[optimize(size)]
 fn write_key(out: &mut String, vm: &mut Vm, host: &mut dyn HostHooks<Vm>, key: Value) -> R<()> {
     let value = key_string(vm, host, key)?;
+    if push_json_string(out, value, &vm.heap) {
+        return Ok(());
+    }
     let Some(text) = json_stringify_value(value, &vm.heap, &vm.atoms, None)? else {
         return Err(type_error("invalid JSON key"));
     };
@@ -959,6 +972,23 @@ mod tests {
         assert_eq!(eval_err("JSON.rawJSON('[1]')"), ErrorKind::SyntaxError);
         assert_eq!(eval_err("JSON.rawJSON('')"), ErrorKind::SyntaxError);
         assert_eq!(eval_err("JSON.rawJSON(' 1')"), ErrorKind::SyntaxError);
+    }
+    #[test]
+    fn stringify_ascii_string_and_key_fast_paths_keep_escaping() {
+        assert_eq!(eval(r#"JSON.stringify({a: 1, b: "x\"\\\n"}, ["a", "b"])"#), r#"{"a":1,"b":"x\"\\\n"}"#);
+        assert_eq!(eval(r#"JSON.stringify({at: new Date(0)})"#), r#"{"at":"1970-01-01T00:00:00.000Z"}"#);
+        assert_eq!(eval(r#"JSON.stringify({k: "caf\u00e9"})"#), "{\"k\":\"caf\u{e9}\"}");
+    }
+    #[test]
+    fn parse_escaped_ascii_and_unicode_paths() {
+        assert_eq!(eval(r#"JSON.parse('{"a":"x\\\"y\\n\\u0041"}').a"#), "x\"y\nA");
+        assert_eq!(eval(r#"JSON.parse('"\\u00e9\\ud83d\\ude00"')"#), "\u{e9}\u{1f600}");
+        assert_eq!(eval(r#"JSON.parse('"\\ud800"').charCodeAt(0)"#), "55296");
+    }
+    #[test]
+    fn reviver_rewrites_existing_properties_and_keeps_sources() {
+        assert_eq!(eval("JSON.stringify(JSON.parse('{\"a\":1,\"b\":2}', function (k, v) { return typeof v === 'number' ? v * 2 : v; }))"), r#"{"a":2,"b":4}"#);
+        assert_eq!(eval("var s = ''; JSON.parse('{\"a\":1}', function (k, v, c) { if (k === 'a') s = c.source; return v; }); s"), "1");
     }
     #[test]
     #[ignore]
