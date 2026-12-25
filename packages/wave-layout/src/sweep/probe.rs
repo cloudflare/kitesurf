@@ -307,6 +307,7 @@ impl SweepProbe {
         let width = root_width.unwrap_or_else(|| doc.viewport().width).to_bits();
         let print = style_print(&engine.boxes);
         let width_keep = same_fonts && print == self.styles && width != self.width;
+        let keep = can_keep || width_keep;
         // A completed page owns all containing blocks, generated text and live answers.
         // A shorter step can stop inside it. Zero stops explicitly discards the result.
         if can_keep
@@ -335,7 +336,7 @@ impl SweepProbe {
         self.records.leaf_spaces.clear();
         self.records.paragraph_overflows.clear();
         self.records.counter_pieces.clear();
-        if !can_keep && !width_keep {
+        if !keep {
             width_store.clear();
         } else if let Since::Marked(marks) = since {
             if !(marks.roots.is_empty() && !marks.counters) {
@@ -346,7 +347,7 @@ impl SweepProbe {
         width_store.counted = counted;
         width_store.reset_stats();
         self.kept.start(
-            if can_keep { last } else { Records::default() },
+            if keep { last } else { Records::default() },
             self.generation,
         );
         (self.stops, self.state_bytes) = (0, 0);
@@ -369,7 +370,7 @@ impl SweepProbe {
             box_ids: &self.box_ids,
         };
         let mut islands = Islands::new(old);
-        let cached = if can_keep && print == self.styles {
+        let cached = if keep && print == self.styles {
             self.styles_cache.take()
         } else {
             self.styles_cache = None;
