@@ -11,50 +11,59 @@ type Sel = CompiledSelector;
 type NodeStack = SmallVec<[NodeId; 16]>;
 
 const HAS_CACHE_MAX_ENTRIES: usize = 4096;
-const CHAIN_SLOTS_LOG2: u32 = 9;
+const FACT_SLOTS_LOG2: u32 = 9;
 
-/// Whether `node` or one of its ancestors matches the selector tail that starts at `tail`.
+/// Something learned about `node`. `key` is the address of a selector tail or language, where
+/// `value` says if the search from `node` upwards matched, or an `nth_key` with its position.
 #[derive(Clone, Copy)]
-struct ChainEntry {
+struct Fact {
     node: u32,
-    tail: usize,
-    matched: bool,
+    key: usize,
+    value: i32,
 }
 
 /// Match results that stay valid while neither the document nor the rules change.
 #[derive(Default)]
 pub struct MatchCache {
     has: rustc_hash::FxHashMap<(u32, usize), bool>,
-    chains: Vec<ChainEntry>,
+    facts: Vec<Fact>,
 }
 
 impl MatchCache {
-    fn chain_slot(node: NodeId, tail: usize) -> usize {
-        let mixed = node.0.wrapping_mul(0x9e37_79b1) ^ ((tail >> 3) as u32);
-        (mixed.wrapping_mul(0x85eb_ca6b) >> (32 - CHAIN_SLOTS_LOG2)) as usize
+    fn slot(node: NodeId, key: usize) -> usize {
+        let mixed = node.0.wrapping_mul(0x9e37_79b1) ^ ((key >> 3) as u32);
+        (mixed.wrapping_mul(0x85eb_ca6b) >> (32 - FACT_SLOTS_LOG2)) as usize
+    }
+
+    fn fact(&self, node: NodeId, key: usize) -> Option<i32> {
+        let fact = self.facts.get(Self::slot(node, key))?;
+        (fact.node == node.0 && fact.key == key).then_some(fact.value)
+    }
+
+    fn store(&mut self, node: NodeId, key: usize, value: i32) {
+        if self.facts.is_empty() {
+            let empty = Fact {
+                node: u32::MAX,
+                key: 0,
+                value: 0,
+            };
+            self.facts = vec![empty; 1 << FACT_SLOTS_LOG2];
+        }
+        if let Some(fact) = self.facts.get_mut(Self::slot(node, key)) {
+            *fact = Fact {
+                node: node.0,
+                key,
+                value,
+            };
+        }
     }
 
     fn chain(&self, node: NodeId, tail: usize) -> Option<bool> {
-        let entry = self.chains.get(Self::chain_slot(node, tail))?;
-        (entry.node == node.0 && entry.tail == tail).then_some(entry.matched)
+        self.fact(node, tail).map(|value| value != 0)
     }
 
     fn store_chain(&mut self, node: NodeId, tail: usize, matched: bool) {
-        if self.chains.is_empty() {
-            let empty = ChainEntry {
-                node: u32::MAX,
-                tail: 0,
-                matched: false,
-            };
-            self.chains = vec![empty; 1 << CHAIN_SLOTS_LOG2];
-        }
-        if let Some(entry) = self.chains.get_mut(Self::chain_slot(node, tail)) {
-            *entry = ChainEntry {
-                node: node.0,
-                tail,
-                matched,
-            };
-        }
+        self.store(node, tail, i32::from(matched));
     }
 }
 
@@ -167,7 +176,7 @@ fn match_ops<D: DomView>(
         {
             return dom.is_element(node)
                 && match_op(dom, node, first, ctx, cache.as_deref_mut())
-                && match_ancestors(dom, node, &ops[2..], ctx, cache);
+                && match_chain(dom, node, &ops[2..], ctx, cache, tree_parent::<D>);
         }
         _ => {}
     }
@@ -189,7 +198,7 @@ fn match_ops<D: DomView>(
     match *comb {
         Combinator::Child => tree_parent(dom, node)
             .is_some_and(|parent| match_ops(dom, parent, rest, ctx, cache.as_deref_mut())),
-        Combinator::Descendant => match_ancestors(dom, node, rest, ctx, cache),
+        Combinator::Descendant => match_chain(dom, node, rest, ctx, cache, tree_parent::<D>),
         Combinator::NextSibling => prev_element_sibling(dom, node)
             .is_some_and(|sib| match_ops(dom, sib, rest, ctx, cache.as_deref_mut())),
         Combinator::SubsequentSibling => {
@@ -209,43 +218,8 @@ fn prev_element_sibling<D: DomView>(dom: &D, node: NodeId) -> Option<NodeId> {
     None
 }
 
-/// Looks for an ancestor that matches `rest`, reusing what an earlier element found on the way up.
+/// Looks for a match of `rest` along `step`, reusing what an earlier element found from there on.
 /// `:scope` and `:has()` anchors change the answer, so those searches are not remembered.
-fn match_ancestors<D: DomView>(
-    dom: &D,
-    node: NodeId,
-    rest: &[SelectorOp],
-    ctx: &Ctx,
-    cache: Option<&mut MatchCache>,
-) -> bool {
-    let cache = match cache {
-        Some(cache) if ctx.scope_root.is_none() => cache,
-        other => return match_chain(dom, node, rest, ctx, other, tree_parent::<D>),
-    };
-    let Some(parent) = tree_parent(dom, node) else {
-        return false;
-    };
-    let tail = rest.as_ptr() as usize;
-    if let Some(matched) = cache.chain(parent, tail) {
-        return matched;
-    }
-    let mut matched = false;
-    let mut current = Some(parent);
-    while let Some(candidate) = current {
-        if match_ops(dom, candidate, rest, ctx, Some(&mut *cache)) {
-            matched = true;
-            break;
-        }
-        current = tree_parent(dom, candidate);
-        if let Some(known) = current.and_then(|next| cache.chain(next, tail)) {
-            matched = known;
-            break;
-        }
-    }
-    cache.store_chain(parent, tail, matched);
-    matched
-}
-
 fn match_chain<D: DomView>(
     dom: &D,
     node: NodeId,
@@ -254,14 +228,32 @@ fn match_chain<D: DomView>(
     mut cache: Option<&mut MatchCache>,
     step: fn(&D, NodeId) -> Option<NodeId>,
 ) -> bool {
-    let mut current = step(dom, node);
+    let Some(first) = step(dom, node) else {
+        return false;
+    };
+    let tail = rest.as_ptr() as usize;
+    let remember = ctx.scope_root.is_none();
+    let mut matched = false;
+    let mut current = Some(first);
     while let Some(candidate) = current {
+        let known = match cache.as_deref() {
+            Some(cache) if remember => cache.chain(candidate, tail),
+            _ => None,
+        };
+        if let Some(known) = known {
+            matched = known;
+            break;
+        }
         if match_ops(dom, candidate, rest, ctx, cache.as_deref_mut()) {
-            return true;
+            matched = true;
+            break;
         }
         current = step(dom, candidate);
     }
-    false
+    if let Some(cache) = cache.filter(|_| remember) {
+        cache.store_chain(first, tail, matched);
+    }
+    matched
 }
 
 #[inline]
@@ -297,6 +289,11 @@ fn match_op<D: DomView>(
         SelectorOp::Class(class) => dom.has_class(node, class, false),
         SelectorOp::Attr(attr) => match_attr(dom, node, attr),
         SelectorOp::Pseudo(PseudoClass::Lang(lang)) => match_lang(dom, node, lang, cache),
+        SelectorOp::Pseudo(PseudoClass::Nth {
+            kind,
+            anb,
+            of: None,
+        }) => anb.matches(nth_position(dom, node, *kind, cache)),
         SelectorOp::Pseudo(pseudo) => match_pseudo(dom, node, pseudo, ctx),
         SelectorOp::Part(part) => dom.has_part(node, part),
         SelectorOp::Is(list) => matches_any(dom, node, list, ctx, cache.as_deref_mut()),
@@ -597,6 +594,58 @@ fn match_lang<D: DomView>(
         }
     }
     matched
+}
+
+/// Position keys count down from the top, where no selector can be allocated.
+fn nth_key(kind: NthKind) -> usize {
+    usize::MAX - kind as usize
+}
+
+/// 1-based position among the siblings that `kind` counts, from the start or from the end.
+/// Counts back only to the nearest sibling with a known position, so long lists stay linear.
+#[inline(never)]
+fn nth_position<D: DomView>(
+    dom: &D,
+    node: NodeId,
+    kind: NthKind,
+    cache: Option<&mut MatchCache>,
+) -> i32 {
+    let key = nth_key(kind);
+    let from_start = matches!(kind, NthKind::Child | NthKind::OfType);
+    let by_type = matches!(kind, NthKind::OfType | NthKind::LastOfType);
+    let tag = dom.tag_name(node);
+    let counts =
+        |sibling: NodeId| dom.is_element(sibling) && (!by_type || dom.tag_name(sibling) == tag);
+    let known = |sibling: NodeId| cache.as_deref().and_then(|cache| cache.fact(sibling, key));
+    if let Some(position) = known(node) {
+        return position;
+    }
+    let mut before = 0i32;
+    let mut found = None;
+    let mut current = dom.prev_sibling(node);
+    while let Some(sibling) = current {
+        if counts(sibling) {
+            before += 1;
+            found = known(sibling);
+        }
+        if found.is_some() {
+            break;
+        }
+        current = dom.prev_sibling(sibling);
+    }
+    let position = match found {
+        Some(position) if from_start => position + before,
+        Some(position) => position - before,
+        None if from_start => before + 1,
+        None => {
+            let next = std::iter::successors(dom.next_sibling(node), |&n| dom.next_sibling(n));
+            next.filter(|&sibling| counts(sibling)).count() as i32 + 1
+        }
+    };
+    if let Some(cache) = cache {
+        cache.store(node, key, position);
+    }
+    position
 }
 
 #[cold]

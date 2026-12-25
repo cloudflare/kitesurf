@@ -506,7 +506,7 @@ fn cached_ancestor_search_matches_plain_search() {
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         let back = (seed >> 8) as usize % nodes.len().min(4);
         let parent = nodes[nodes.len() - 1 - back];
-        let node = dom.create_element("div");
+        let node = dom.create_element(["div", "p", "div"][(seed >> 12) as usize % 3]);
         let class = ["a", "b", "c", "a b", "d", "", "", ""][(seed >> 20) as usize % 8];
         dom.set_attr(node, "class", class);
         if seed.is_multiple_of(11) {
@@ -521,7 +521,9 @@ fn cached_ancestor_search_matches_plain_search() {
     }
     let css = ".a *, .a .b, .a .b .c, .a > .b .c, :is(.a .b, .d *) .c, :not(.a *), \
                .b:not(.a .d *), .a ~ .b *, .d :has(.c) .b, :scope .b, :scope .a .c, \
-               :lang(en), :lang(fr), .a:not(:lang(en-US)) .b";
+               :lang(en), :lang(fr), .a:not(:lang(en-US)) .b, .a ~ .b, .a ~ .b ~ .c, \
+               :nth-child(2n+1), :nth-last-child(3n), :nth-of-type(2n), :nth-last-of-type(2n+1), \
+               :nth-child(-n+2) .b, :nth-last-child(2) ~ .a, .a:has(:nth-child(2) ~ .b)";
     let list = parse_selector_list(css, &StyleLimits::default()).expect("selectors");
     let scopes = [None, Some(nodes[1]), Some(nodes[40]), None];
     let mut cache = MatchCache::default();
