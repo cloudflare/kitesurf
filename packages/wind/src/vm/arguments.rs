@@ -81,6 +81,11 @@ pub(crate) fn clear_mapping(vm: &mut Vm, id: ObjectId, index: u32) {
     }
 }
 
+/// Whether any element of `id` is mapped to a parameter, so its elements are not its values.
+pub(crate) fn has_mapping(vm: &Vm, id: ObjectId) -> bool {
+    data(vm, id).is_some_and(|data| data.map.iter().any(Option::is_some))
+}
+
 /// All currently mapped indices, ascending.
 pub(crate) fn mapped_indices(vm: &Vm, id: ObjectId) -> Vec<u32> {
     let Some(data) = data(vm, id) else {

@@ -563,6 +563,7 @@ pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     install_methods(vm, &mut host, ta_value, TA_METHODS);
     let values_atom = vm.atoms.intern("values");
     if let Ok(values_fn) = get_property(vm, &mut host, ta_value, values_atom) {
+        intrinsics.typed_array_values = values_fn.as_object();
         let _ = define_data(
             vm,
             ta_proto,

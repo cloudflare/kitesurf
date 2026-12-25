@@ -57,8 +57,8 @@ pub(crate) use iter::{GenOp, advance_builtin, generator_method, iterator_ids};
 pub(crate) use iter::{iter_result_shape, make_iter_result, remember_generators};
 pub(crate) use iter::{
     ARRAY_CONCAT_INTACT, ARRAY_SPECIES_INTACT, array_concat_intact, array_from_values,
-    array_species_intact, arrays_are_intact, clone_plain_set_array, is_plain_set, new_array,
-    object_with, sets_are_intact,
+    array_species_intact, arrays_are_intact, collect_plain, is_plain_map, is_plain_set, new_array,
+    object_with, sets_are_intact, string_is_intact,
 };
 pub(crate) mod lazy;
 mod loop_ops;
@@ -107,7 +107,7 @@ pub use property::{
 pub(crate) use property::{atom_key_value, typed_array_get};
 pub(crate) use iter::{
     async_generator_next, async_generator_return, async_generator_throw, get_iterator,
-    protocol_step, resume_async_fn, resume_async_generator,
+    protocol_step, resume_async_fn, resume_async_generator, step_property,
 };
 pub use reflect_api::{
     define_own_property, delete_element, has_element, is_extensible, own_property_keys,

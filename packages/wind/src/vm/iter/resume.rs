@@ -18,9 +18,11 @@ use crate::vm::{
     CallOutcome, NativeCallGuard, ReturnOutcome, VmRunGuard, exception, ic, sign_extend_24, upvalue,
 };
 
+mod object;
 mod parked;
 mod typed_array;
-use parked::loop_consumer;
+use object::save_values;
+pub(crate) use object::step_object_iter;
 pub(crate) use parked::{
     ParkedSlot, park_first_yield, resume_parked_fast, spill_parked, yield_parked_running,
 };
@@ -211,64 +213,6 @@ fn resume_plain(vm: &mut Vm, generator: ObjectId, sent: Value, consumer: Consume
         vm.regs[base + usize::from(dest)] = sent;
     }
     Some(())
-}
-
-#[inline(never)]
-pub(crate) fn step_object_iter(vm: &mut Vm, word: u32, payload: u32, instr_pc: u32) -> i32 {
-    let arg0 = decode_bx(word);
-    let base = vm.top_reg_base();
-    let iter = base + usize::from(arg0 >> 8);
-    let Some(&[iterator, next]) = vm.regs.get(iter..iter + 2) else {
-        return -1;
-    };
-    let next_id = next.as_object();
-    if let Some(id) = iterator.as_object() {
-        if next_id.is_some() && next_id == vm.intrinsics.generator.next {
-            if parked::resume_parked(vm, id, arg0 as u8, payload, instr_pc) {
-                return 0;
-            }
-            if let Some(caller) = vm.frames.last_mut() {
-                caller.set_pc(instr_pc + 2);
-            }
-            let consumer = loop_consumer(arg0 as u8, payload);
-            if resume_plain(vm, id, Value::UNDEFINED, consumer).is_some() {
-                return 0;
-            }
-            return -1;
-        }
-        if next_id.is_some() && next_id == vm.intrinsics.array_iterator.next {
-            return typed_array::step(vm, base, id, arg0 as u8, payload);
-        }
-        return if !is_builtin_next(vm, next_id) { 2 } else { -1 };
-    }
-    match iterator.as_i32().filter(|&p| p < 0) {
-        Some(pos) => builtin::step_set_iter(vm, base, iter, arg0, payload, next, (!pos) as u64),
-        None => -1,
-    }
-}
-
-#[inline(always)]
-fn is_builtin_next(vm: &Vm, next: Option<ObjectId>) -> bool {
-    let Some(id) = next else {
-        return false;
-    };
-    let intrinsics = &vm.intrinsics;
-    Some(id) == intrinsics.array_iterator.next
-        || Some(id) == intrinsics.map_iterator.next
-        || Some(id) == intrinsics.set_iterator.next
-        || Some(id) == intrinsics.generator.next
-}
-
-/// Copies registers into `saved` while checking for GC-managed tags so LLVM keeps an inline
-/// loop instead of `memory.copy` and numeric yields can skip the write barrier.
-#[inline(always)]
-fn save_values(from: &[Value], to: &mut [Value]) -> bool {
-    let mut gc = false;
-    for (&src, dst) in from.iter().zip(to) {
-        *dst = src;
-        gc |= src.is_gc_managed();
-    }
-    gc
 }
 
 /// Runs the `yield` of most generators: its value goes to a spread, a loop or a call right below,

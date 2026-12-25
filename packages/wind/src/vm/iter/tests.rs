@@ -26,6 +26,21 @@ fn run_settled(setup: &str, expr: &str) -> String {
 
 #[test]
 #[rustfmt::skip]
+fn iterator_steps_read_plain_properties_and_call_getters() {
+    let rows: &[(&str, &str)] = &[
+        ("(() => { const log = []; const it = { [Symbol.iterator]: () => ({ next: () => ({ get value() { log.push('v'); return 1 }, get done() { log.push('d'); return true } }) }) }; const r = [...it]; return r.length + '|' + log.join(',') })()", "0|d"),
+        ("(() => { const step = Object.create({ done: false, value: 5 }); const it = { [Symbol.iterator]: () => { let n = 0; return { next: () => (n++ === 0 ? step : { done: true, value: 0 }) } } }; return [...it].join(',') })()", "5"),
+        ("(() => { const step = new Proxy({ value: 3, done: false }, { get: (t, k) => k === 'done' ? true : t[k] }); const it = { [Symbol.iterator]: () => ({ next: () => step }) }; return [...it].length })()", "0"),
+        ("(() => { const it = { [Symbol.iterator]: () => { let i = 0; return { next: () => ({ value: i, done: i++ >= 3 }) } } }; return [...it].join(',') })()", "0,1,2"),
+    ];
+    for (source, expected) in rows {
+        let actual = crate::eval_fresh(source).unwrap_or_else(|error| error.to_string());
+        assert_eq!(actual, *expected, "{source}");
+    }
+}
+
+#[test]
+#[rustfmt::skip]
 fn spread_and_iterator_protocol_validate_methods_and_results() {
     let rows: &[(&str, &str)] = &[
         ("try{[...{}];'no'}catch(e){e.name}", "TypeError"),

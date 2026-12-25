@@ -80,8 +80,24 @@ pub(crate) fn protocol_step(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, iterator:
     if !step.is_object() { return Err(not_an_object(vm, step, CHECK_STEP_RESULT)); }
     with_roots(vm, |vm| {
         vm.root_temp(step);
-        let done = property::get_property(vm, host, step, Atom::DONE)?;
+        let done = step_property(vm, host, step, Atom::DONE)?;
         if ops::to_boolean(vm, done) { return Ok((Value::UNDEFINED, true)); }
-        Ok((property::get_property(vm, host, step, Atom::VALUE)?, false))
+        Ok((step_property(vm, host, step, Atom::VALUE)?, false))
     })
+}
+
+/// Reads `done` or `value` of a step result. A plain object that holds the name as a data
+/// property answers without the general lookup; getters, proxies and prototypes keep it.
+pub(crate) fn step_property(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    step: Value,
+    atom: Atom,
+) -> Result<Value, JsError> {
+    if let Some(id) = step.as_object()
+        && let Some(value) = crate::vm::plain_object::read_cached(vm, id, atom)
+    {
+        return Ok(value);
+    }
+    property::get_property(vm, host, step, atom)
 }
