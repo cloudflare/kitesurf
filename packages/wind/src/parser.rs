@@ -339,14 +339,15 @@ fn parse_script_inner(
     rules: EvalRules,
 ) -> PResult<Program> {
     let _nesting = crate::nesting::start();
-    let mut parser = Parser::new(source, atoms, strict, rules.is_module)?;
+    let preparse_min_bytes = preparse::rules_min_bytes(&rules, source.len());
+    let mut parser = Parser::new(source, atoms, strict, rules.is_module, preparse_min_bytes)?;
     parser.ctx.allow_super = rules.allow_super;
     parser.ctx.allow_super_call = rules.allow_super_call;
     parser.ctx.in_function = rules.allow_new_target || rules.class_init;
     parser.ctx.class_init = rules.class_init;
     parser.ctx.await_reserved |= rules.await_reserved;
     parser.ctx.yield_reserved |= rules.yield_reserved;
-    parser.preparse_min_bytes = preparse::rules_min_bytes(&rules, source.len());
+    parser.preparse_min_bytes = preparse_min_bytes;
     parser.eval_privates = rules.privates;
     parser.decode_surrogates = rules.decode_surrogates;
     parser.proposals = rules.proposals;
@@ -358,7 +359,7 @@ fn parse_script_inner(
 /// Parses the text of an expression that compiled before, to name it in an error message.
 pub(crate) fn parse_site_text(text: &str, atoms: &mut AtomTable) -> Option<(AstArena, ExprId)> {
     let _nesting = crate::nesting::start();
-    let mut parser = Parser::new(text, atoms, false, false).ok()?;
+    let mut parser = Parser::new(text, atoms, false, false, 0).ok()?;
     parser.ctx.in_function = true;
     parser.ctx.allow_super = true;
     parser.ctx.allow_super_call = true;
@@ -383,7 +384,7 @@ pub fn parse_module_with_proposals(
 
 fn parse_module_inner(source: &str, atoms: &mut AtomTable, proposals: bool) -> PResult<Program> {
     let _nesting = crate::nesting::start();
-    let mut parser = Parser::new(source, atoms, true, true)?;
+    let mut parser = Parser::new(source, atoms, true, true, 0)?;
     parser.proposals = proposals;
     parser.parse_module_program()
 }
@@ -397,7 +398,7 @@ pub(crate) fn parse_dynamic_function(
     expected_body_open: u32,
 ) -> Result<(Program, FnId), JsError> {
     let _nesting = crate::nesting::start();
-    let mut parser = Parser::new(source, atoms, false, false).map_err(PError::into_inner)?;
+    let mut parser = Parser::new(source, atoms, false, false, 0).map_err(PError::into_inner)?;
     parser.proposals = proposals;
     parser
         .parse_dynamic_function_program(expected_body_open)
@@ -410,6 +411,7 @@ impl<'a> Parser<'a> {
         atoms: &'a mut AtomTable,
         strict: bool,
         is_module: bool,
+        preparse_min_bytes: u32,
     ) -> PResult<Self> {
         if source.len() > u32::MAX as usize {
             let span = Span::new(0, 0);
@@ -439,7 +441,7 @@ impl<'a> Parser<'a> {
             lexer,
             cur,
             prev_end: 0,
-            arena: AstArena::with_source_hint(source.len()),
+            arena: AstArena::for_source(source.len(), preparse_min_bytes != 0),
             strict: strict || is_module,
             is_module,
             module_top_level: true,

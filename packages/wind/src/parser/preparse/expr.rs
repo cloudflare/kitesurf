@@ -563,10 +563,7 @@ impl Parser<'_> {
             }
             TokenKind::Keyword(Kw::This) => {
                 pp_guard!(!self.pp_bump(pp), None);
-                if self.lazy_depth != 0 {
-                    let a = self.atoms.intern("this");
-                    self.note_lazy_ref(a);
-                }
+                self.note_lazy_special(0);
                 Some(Lhs::Other)
             }
             TokenKind::Ident { has_escape } => {
@@ -656,13 +653,9 @@ impl Parser<'_> {
         pp_guard!(!self.ctx.allow_super, None);
         pp_guard!(!self.pp_bump(pp), None);
         self.mentions_super = true;
-        if self.lazy_depth != 0 {
-            let a = self.atoms.intern("this");
-            self.note_lazy_ref(a);
-            if self.ctx.allow_super_call {
-                let nt = self.atoms.intern("new.target");
-                self.note_lazy_ref(nt);
-            }
+        self.note_lazy_special(0);
+        if self.ctx.allow_super_call {
+            self.note_lazy_special(2);
         }
         let ok = if self.at_punct(Punct::LParen) {
             self.ctx.allow_super_call
@@ -691,10 +684,7 @@ impl Parser<'_> {
             pp_guard!(!self.ctx.in_function || !self.at_contextual("target"), None);
             pp_guard!(!self.pp_bump(pp), None);
             self.mentions_new_target = true;
-            if self.lazy_depth != 0 {
-                let a = self.atoms.intern("new.target");
-                self.note_lazy_ref(a);
-            }
+            self.note_lazy_special(2);
             return Some(Lhs::Other);
         }
         self.pp_postfix(pp, true).map(|_| Lhs::Other)

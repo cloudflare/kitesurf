@@ -4,7 +4,7 @@
 
 //! Skipped inner functions keep the rest list and the arguments object of the function around them.
 
-const CASES: [(&str, &str); 13] = [
+const CASES: [(&str, &str); 14] = [
     (
         "(function (...v) { function next() { @ return v.length + ':' + v[1]; } show(next()); })(1, 2, 3);",
         "3:2",
@@ -56,6 +56,10 @@ const CASES: [(&str, &str); 13] = [
     (
         "(function (...v) { later = { m() { @ return v.length; } }; })(1, 2, 3); show(later.m());",
         "3",
+    ),
+    (
+        "(function (...v) { var o = { x: 'ok' }; function inner() { @ return this.x + ':' + arguments.length + ':' + v.length; } show(inner.call(o, 1, 2)); })(1, 2, 3);",
+        "ok:2:3",
     ),
 ];
 
