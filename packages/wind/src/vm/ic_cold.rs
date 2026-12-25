@@ -736,6 +736,15 @@ pub(crate) fn set_prop_ic(
         );
     };
     let defines = decode_op(word) == Opcode::DefinePropIc;
+    if !defines
+        && cache.atom == Atom::LENGTH
+        && let Some(id) = target.as_object()
+        && let Some(new_len) = value.as_i32()
+        && new_len >= 0
+        && property::array_set_length::shrink_dense_array_fast(vm, id, new_len as u32)
+    {
+        return OpResult::Value(Value::TRUE);
+    }
     if let Some(site) = PrivateSite::of(cache, chunk, ic_index, instr_pc) {
         return match defines {
             true => private_ops::define(vm, site, target, value),
