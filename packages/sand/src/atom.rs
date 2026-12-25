@@ -4,6 +4,10 @@
 
 //! Compact single-threaded string interner shared across CSS parsing and DOM traits.
 
+use std::hash::{Hash, Hasher};
+
+use rustc_hash::FxHasher;
+
 /// Interned identifier index into an AtomTable. Zero is the empty string.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct AtomId(pub u32);
@@ -22,37 +26,11 @@ impl AtomId {
     }
 }
 
-const HASH_SEED: u64 = 0x517c_c1b7_2722_0a95;
-
-/// Hash UTF-8 bytes in 8/4/2/1-byte chunks so no byte is bounds-checked.
-#[inline]
+/// Finalized hash: a bare multiply-xor lets a page craft strings that all collide.
 fn hash_str(value: &str) -> u32 {
-    let bytes = value.as_bytes();
-    let mut hash = HASH_SEED ^ (bytes.len() as u64);
-    let mut chunks = bytes.chunks_exact(8);
-    for chunk in &mut chunks {
-        if let Ok(word) = <[u8; 8]>::try_from(chunk) {
-            hash = (hash ^ u64::from_le_bytes(word)).wrapping_mul(HASH_SEED);
-        }
-    }
-    let mut tail = chunks.remainder();
-    if let Some((quad, rest)) = tail.split_at_checked(4) {
-        if let Ok(word) = <[u8; 4]>::try_from(quad) {
-            hash = (hash ^ u64::from(u32::from_le_bytes(word))).wrapping_mul(HASH_SEED);
-        }
-        tail = rest;
-    }
-    if let Some((pair, rest)) = tail.split_at_checked(2) {
-        if let Ok(word) = <[u8; 2]>::try_from(pair) {
-            hash = (hash ^ u64::from(u16::from_le_bytes(word))).wrapping_mul(HASH_SEED);
-        }
-        tail = rest;
-    }
-    if let Some(&byte) = tail.first() {
-        hash = (hash ^ u64::from(byte)).wrapping_mul(HASH_SEED);
-    }
-    hash ^= hash >> 29;
-    (hash.wrapping_mul(HASH_SEED) >> 32) as u32
+    let mut hasher = FxHasher::default();
+    value.hash(&mut hasher);
+    hasher.finish() as u32
 }
 
 const STACK_LOWER_LEN: usize = 64;
@@ -297,6 +275,31 @@ impl AtomTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Distinct strings that all collide under an unfinalized multiply-xor word hash.
+    fn multiply_xor_collisions(count: usize) -> Vec<String> {
+        const SEED: u64 = 0x517c_c1b7_2722_0a95;
+        (0u32..)
+            .filter_map(|i| {
+                let head = format!("{:08x}", i.reverse_bits());
+                let word = u64::from_le_bytes(head.as_bytes().try_into().ok()?);
+                let tail = !(SEED ^ 16 ^ word).wrapping_mul(SEED);
+                let tail = tail.to_le_bytes();
+                let tail = std::str::from_utf8(&tail).ok().filter(|t| t.is_ascii())?;
+                Some(head + tail)
+            })
+            .take(count)
+            .collect()
+    }
+
+    #[test]
+    fn crafted_strings_do_not_share_a_probe_chain() {
+        let slots: std::collections::HashSet<u32> = multiply_xor_collisions(512)
+            .iter()
+            .map(|value| hash_str(value) & 1023)
+            .collect();
+        assert!(slots.len() > 256, "only {} distinct slots", slots.len());
+    }
 
     #[test]
     fn intern_dedups_and_lowercases() {
