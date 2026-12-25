@@ -494,8 +494,12 @@ fn contains_ignore_ascii_case(text: &str, needle: &[u8]) -> bool {
 }
 
 fn is_length_like(tok: &str) -> bool {
-    const FUNCTIONS: &[&str] = &["calc(", "min(", "max(", "clamp(", "var("];
-    if keyword_in(tok, FUNCTIONS) || tok == "0" {
+    const FUNCTIONS: &[&[u8]] = &[b"calc(", b"min(", b"max(", b"clamp(", b"var("];
+    if FUNCTIONS
+        .iter()
+        .any(|prefix| starts_with_ignore_ascii_case(tok, prefix))
+        || tok == "0"
+    {
         return true;
     }
     let Some(&first) = tok.as_bytes().first() else {
@@ -508,7 +512,11 @@ fn is_length_like(tok: &str) -> bool {
 }
 
 fn is_color_token(tok: &str) -> bool {
-    parse_color(tok, false).is_some() || keyword_in(tok, &["var(", "light-dark(", "color-mix("])
+    const FUNCTIONS: &[&[u8]] = &[b"var(", b"light-dark(", b"color-mix("];
+    parse_color(tok, false).is_some()
+        || FUNCTIONS
+            .iter()
+            .any(|prefix| starts_with_ignore_ascii_case(tok, prefix))
 }
 
 fn classify_border<'a>(
@@ -865,19 +873,19 @@ fn grid_template_rows(tokens: &[&str]) -> Option<(Option<String>, String)> {
     let (mut areas, mut sizes) = (Vec::new(), Vec::new());
     let mut pending = false;
     for &token in tokens {
-        if token.starts_with('"') || token.starts_with('\'') {
-            sizes.extend(pending.then_some("auto"));
-            let (row, rest) = split_quoted_row(token)?;
-            areas.push(row);
-            pending = rest.is_none();
-            sizes.extend(rest);
-        } else if pending {
-            sizes.push(token);
-            pending = false;
-        } else if areas.is_empty() {
-            sizes.push(token);
-        } else {
-            return None;
+        for piece in split_quoted_pieces(token)? {
+            if piece.starts_with('"') || piece.starts_with('\'') {
+                sizes.extend(pending.then_some("auto"));
+                areas.push(piece);
+                pending = true;
+            } else if pending {
+                sizes.push(piece);
+                pending = false;
+            } else if areas.is_empty() {
+                sizes.push(piece);
+            } else {
+                return None;
+            }
         }
     }
     sizes.extend(pending.then_some("auto"));
@@ -889,15 +897,36 @@ fn grid_template_rows(tokens: &[&str]) -> Option<(Option<String>, String)> {
     Some((area_text, sizes.join(" ")))
 }
 
-fn split_quoted_row(token: &str) -> Option<(&str, Option<&str>)> {
+fn split_quoted_pieces(token: &str) -> Option<Vec<&str>> {
     let bytes = token.as_bytes();
-    let quote = *bytes.first()?;
-    let mut index = 1;
-    while index < bytes.len() && bytes[index] != quote {
-        index += if bytes[index] == b'\\' { 2 } else { 1 };
+    let mut pieces = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c != b'"' && c != b'\'' {
+            i += 1;
+            continue;
+        }
+        if start < i {
+            pieces.push(token.get(start..i)?);
+        }
+        let quote = c;
+        let mut end = i + 1;
+        while end < bytes.len() && bytes[end] != quote {
+            end += if bytes[end] == b'\\' { 2 } else { 1 };
+        }
+        if end >= bytes.len() {
+            return None;
+        }
+        pieces.push(token.get(i..=end)?);
+        i = end + 1;
+        start = i;
     }
-    let row = token.get(..=index)?;
-    Some((row, token.get(index + 1..).filter(|rest| !rest.is_empty())))
+    if start < bytes.len() {
+        pieces.push(token.get(start..)?);
+    }
+    Some(pieces)
 }
 
 fn is_font_style(tok: &str) -> bool {
@@ -1252,6 +1281,28 @@ mod tests {
     }
 
     #[test]
+    fn border_math_width_functions() {
+        assert_eq!(
+            values(BorderTop, "max(1px, .0625rem) solid"),
+            ["max(1px, .0625rem)", "solid", "initial"]
+        );
+        assert_eq!(
+            values(BorderLeft, "calc(8px / 2) dashed red"),
+            ["calc(8px / 2)", "dashed", "red"]
+        );
+        assert_eq!(
+            values(Outline, "calc(8px / 2) solid"),
+            ["calc(8px / 2)", "solid", "initial"]
+        );
+        let border = values(Border, "calc(8px / 2) solid");
+        assert_eq!(border.len(), 12);
+        assert_eq!(border.first().map(String::as_str), Some("calc(8px / 2)"));
+        assert_eq!(border.get(1).map(String::as_str), Some("solid"));
+        assert!(expanded(Border, "bogus(1px) solid").is_empty());
+        assert!(expanded(Outline, "calc(8px / 2) bogus").is_empty());
+    }
+
+    #[test]
     fn flex_font_and_misc() {
         assert_eq!(values(Flex, "none"), ["0", "0", "auto"]);
         assert_eq!(values(Flex, "1"), ["1", "1", "0%"]);
@@ -1315,6 +1366,35 @@ mod tests {
                 (GridTemplateColumns, "1fr 2fr".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn grid_template_adjacent_quoted_rows() {
+        let decls = |raw: &str| {
+            expand_grid_template(raw, &StyleLimits::default())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|d| (d.property, d.value))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            decls("\"a b\"\"c c\"/auto 1fr"),
+            [
+                (GridTemplateAreas, "\"a b\" \"c c\"".to_owned()),
+                (GridTemplateRows, "auto auto".to_owned()),
+                (GridTemplateColumns, "auto 1fr".to_owned()),
+            ]
+        );
+        assert_eq!(
+            decls("\"a\"40px\"b\"auto"),
+            [
+                (GridTemplateAreas, "\"a\" \"b\"".to_owned()),
+                (GridTemplateRows, "40px auto".to_owned()),
+                (GridTemplateColumns, "none".to_owned()),
+            ]
+        );
+        assert!(expand_grid_template("\"a b\"\"c c", &StyleLimits::default()).is_none());
+        assert!(expand_grid_template("\"a\" 40px 20px", &StyleLimits::default()).is_none());
     }
 
     #[test]
