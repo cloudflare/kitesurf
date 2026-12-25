@@ -453,6 +453,35 @@ pub(crate) fn weak_set_shortcut(vm: &Vm, this: Value, key: Value) -> Value {
     bool_value(found)
 }
 
+/// Adds an object key to a `WeakSet` without entering `call_native_slow`.
+/// Non-WeakSet receivers and non-object keys return `Value::EMPTY` for the full built-in.
+#[inline(never)]
+pub(crate) fn weak_set_add_shortcut(vm: &mut Vm, this: Value, key: Value) -> Value {
+    let Some(id) = this.as_object() else {
+        return Value::EMPTY;
+    };
+    let (kind, set) = vm.heap.kind_payload_of(id);
+    if kind != ObjectKind::WeakSet || key.as_object().is_none() {
+        return Value::EMPTY;
+    }
+    let inserted = vm.heap.weak_sets.mutate_bytes(set, |data| {
+        let before_cap = data.entries.capacity();
+        if !data.entries.insert(key) {
+            return (false, None);
+        }
+        let after_cap = data.entries.capacity();
+        let delta = (after_cap != before_cap).then(|| {
+            let stride = core::mem::size_of::<Value>() + 1;
+            (before_cap * stride, after_cap * stride)
+        });
+        (true, delta)
+    });
+    if inserted == Some(true) {
+        vm.heap.weak_sets.note_write(set);
+    }
+    this
+}
+
 /// Allocates a collection object whose state lives in an arena at `raw`.
 pub(super) fn alloc_payload_object(
     vm: &mut Vm,

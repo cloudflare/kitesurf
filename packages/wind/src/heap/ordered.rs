@@ -5,12 +5,13 @@
 //! Insertion-ordered storage of `Map` and `Set`, scanned while small and hashed once it grows.
 //! Iterators hold sequence numbers, so a table can drop holes without knowing its iterators.
 
+use super::arena::BufferBytes;
 use super::{Arena, Heap};
 use crate::value::Value;
 
 /// Hashing a key and probing an index costs more than comparing it with this few others.
 /// Pages create many tiny collections, which should also not pay for an index allocation.
-pub(crate) const SCAN_LIMIT: usize = 8;
+pub(crate) const SCAN_LIMIT: usize = 4;
 
 pub(crate) type MapData = OrderedTable<(Value, Value)>;
 pub(crate) type SetData = OrderedTable<Value>;
@@ -295,7 +296,173 @@ impl<E: Entry> OrderedTable<E> {
         self.live += 1;
     }
 
+    /// Probes an indexed table, returning `Ok(entry_index)` on hit or `Err(empty_bucket)` on miss.
+    /// Callers must only invoke this when `is_indexed()` is true.
+    #[inline(always)]
+    pub(crate) fn probe_or_empty(
+        &self,
+        hash: u32,
+        same: impl Fn(Value) -> bool,
+    ) -> Result<usize, usize> {
+        let mask = self.buckets.len() - 1;
+        let mut idx = (hash as usize) & mask;
+        loop {
+            let slot = self.buckets[idx];
+            if slot.at == EMPTY_SLOT {
+                return Err(idx);
+            }
+            if slot.hash == hash && same(self.entries[slot.at as usize].key()) {
+                return Ok(slot.at as usize);
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    /// Probes an indexed table, returning `(bucket_index, entry_index)` on a match.
+    /// Letting `remove` reuse `bucket_index` avoids a second probe loop on deletion.
+    #[inline(always)]
+    pub(crate) fn probe_bucket(
+        &self,
+        hash: u32,
+        same: impl Fn(Value) -> bool,
+    ) -> Option<(usize, usize)> {
+        let mask = self.buckets.len() - 1;
+        let mut idx = (hash as usize) & mask;
+        loop {
+            let slot = self.buckets[idx];
+            if slot.at == EMPTY_SLOT {
+                return None;
+            }
+            if slot.hash == hash && same(self.entries[slot.at as usize].key()) {
+                return Some((idx, slot.at as usize));
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    /// Appends `entry` into an indexed table at `empty_bucket` when neither buffer grows.
+    /// Returns `None` when `entries` or `buckets` must resize so the caller accounts for bytes.
+    #[inline(always)]
+    pub(crate) fn try_push_indexed_at(
+        &mut self,
+        entry: E,
+        hash: u32,
+        empty_bucket: usize,
+    ) -> Option<usize> {
+        let end = self.entries.len();
+        let next_live = self.live as usize + 1;
+        if end == self.entries.capacity() || next_live * 4 > self.buckets.len() * 3 {
+            return None;
+        }
+        self.buckets[empty_bucket] = Slot {
+            hash,
+            at: end as u32,
+        };
+        self.entries.push(entry);
+        self.live = next_live as u32;
+        Some(end)
+    }
+
+    /// Grows whichever buffer is full and appends `entry` to an indexed table.
+    /// Caller must compute and apply the `buffer_bytes` delta in the owning arena.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn push_indexed_grow(&mut self, entry: E, hash: u32, empty_bucket: usize) -> usize {
+        let end = self.entries.len();
+        let next_live = self.live as usize + 1;
+        if next_live * 4 > self.buckets.len() * 3 {
+            let next = self.buckets.len() * 2;
+            rehash_buckets(&mut self.buckets, next);
+            insert_slot(&mut self.buckets, hash, end);
+        } else {
+            self.buckets[empty_bucket] = Slot {
+                hash,
+                at: end as u32,
+            };
+        }
+        self.entries.push(entry);
+        self.live = next_live as u32;
+        end
+    }
+
+    /// Appends `entry` to an unindexed table when it fits without growing or indexing.
+    /// Returns `None` when `entries` must grow or `SCAN_LIMIT` has been reached.
+    #[inline(always)]
+    pub(crate) fn try_push_small(&mut self, entry: E) -> Option<usize> {
+        let end = self.entries.len();
+        if end == self.entries.capacity() || self.live as usize == SCAN_LIMIT {
+            return None;
+        }
+        self.entries.push(entry);
+        self.live += 1;
+        Some(end)
+    }
+
+    /// Clears a small table whose buffers and iterator state box stay unchanged.
+    /// Returns `false` when buffers must be freed or iterator state allocated.
+    #[inline(always)]
+    pub(crate) fn clear_if_small_unchanged(&mut self) -> bool {
+        if !self.buckets.is_empty() || self.entries.capacity() > 2 * SCAN_LIMIT {
+            return false;
+        }
+        let Some(iter) = self.iter.as_deref_mut() else {
+            return self.entries.is_empty();
+        };
+        iter.base += self.entries.len() as u64;
+        iter.seqs.clear();
+        self.entries.clear();
+        self.live = 0;
+        self.first = 0;
+        true
+    }
+
+    /// Clears an emptied table or compacts a sparse one, returning `(compacted, bytes_delta)`.
+    /// Kept out of line so `keyed::remove` stays small on the common non-compacting path.
+    #[cold]
+    #[inline(never)]
+    fn finish_remove_cold(&mut self, empty: bool) -> (bool, Option<(usize, usize)>) {
+        if empty {
+            if self.clear_if_small_unchanged() {
+                return (false, None);
+            }
+            let before = self.buffer_bytes();
+            self.clear();
+            return (false, Some((before, self.buffer_bytes())));
+        }
+        let before = self.buffer_bytes();
+        self.compact();
+        (true, Some((before, self.buffer_bytes())))
+    }
+
+    /// Removes entry `at` using its known `bucket_idx`, returning `(compacted, bytes_delta)`.
+    /// Skips `buffer_bytes` calculation on the common path where no clear or compaction runs.
+    #[inline]
+    pub(crate) fn remove_at_with_bytes(
+        &mut self,
+        at: usize,
+        bucket_idx: Option<usize>,
+    ) -> (bool, Option<(usize, usize)>) {
+        self.entries[at] = E::HOLE;
+        self.live -= 1;
+        if self.live == 0 {
+            return self.finish_remove_cold(true);
+        }
+        if let Some(hole) = bucket_idx
+            && !self.buckets.is_empty()
+        {
+            remove_slot_at(&mut self.buckets, hole);
+        }
+        while self.entries[self.first as usize].key().is_empty() {
+            self.first += 1;
+        }
+        if self.entries.len() - self.len() <= self.len().max(SCAN_LIMIT) {
+            return (false, None);
+        }
+        self.finish_remove_cold(false)
+    }
+
     /// Returns whether other entries have moved.
+    #[cfg(test)]
     pub(crate) fn remove(&mut self, at: usize, hash: Option<u32>) -> bool {
         self.entries[at] = E::HOLE;
         self.live -= 1;
@@ -484,6 +651,7 @@ fn rehash_buckets(buckets: &mut Box<[Slot]>, new_len: usize) {
     *buckets = next;
 }
 
+#[cfg(test)]
 fn remove_slot(buckets: &mut [Slot], hash: u32, at: u32) {
     let mask = buckets.len() - 1;
     let mut hole = (hash as usize) & mask;
@@ -497,6 +665,11 @@ fn remove_slot(buckets: &mut [Slot], hash: u32, at: u32) {
         }
         hole = (hole + 1) & mask;
     }
+    remove_slot_at(buckets, hole);
+}
+
+fn remove_slot_at(buckets: &mut [Slot], mut hole: usize) {
+    let mask = buckets.len() - 1;
     let mut cur = (hole + 1) & mask;
     loop {
         let next = buckets[cur];
@@ -569,10 +742,11 @@ mod tests {
     #[test]
     fn small_tables_stay_small_through_churn() {
         let mut model = Model::new(low_bits);
+        let limit = SCAN_LIMIT as i32;
         for key in 0..1000 {
             model.add(key);
-            if key >= 8 {
-                model.remove(key - 8);
+            if key >= limit {
+                model.remove(key - limit);
             }
             assert!(model.table.entries.len() <= 2 * SCAN_LIMIT + 1);
         }
@@ -682,12 +856,12 @@ mod tests {
         for key in 0..10_000 {
             model.add(key);
         }
-        for key in 5..10_000 {
+        for key in 3..10_000 {
             model.remove(key);
         }
         assert!(!model.table.is_indexed());
         assert!(model.table.entries.capacity() <= 64);
-        assert_eq!(model.rest(&mut 0), [0, 1, 2, 3, 4]);
+        assert_eq!(model.rest(&mut 0), [0, 1, 2]);
     }
 
     #[test]
