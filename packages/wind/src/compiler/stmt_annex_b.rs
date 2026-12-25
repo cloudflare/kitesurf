@@ -127,6 +127,7 @@ impl Compiler<'_> {
     }
 
     /// Compiles a switch statement with its shared case-clause lexical scope.
+    #[inline(never)]
     #[optimize(size)]
     pub(super) fn compile_switch_scoped(
         &mut self,
