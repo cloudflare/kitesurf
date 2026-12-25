@@ -237,6 +237,220 @@ impl SpanTable {
     }
 }
 
+// Streams run-length-encoded spans during emission instead of buffering one 8-byte Span
+// per bytecode word, avoiding multi-MiB temporary Vec<Span> growth on large functions.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SpanWriter {
+    words: u32,
+    origin: u32,
+    runs: Vec<u8>,
+    index: Vec<Checkpoint>,
+    state: Checkpoint,
+    run_count: usize,
+    cur_span: Span,
+    cur_len: u32,
+}
+
+impl SpanWriter {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn with_capacity(run_bytes: usize) -> Self {
+        Self {
+            runs: Vec::with_capacity(run_bytes),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn try_with_capacity(run_bytes: usize) -> Option<Self> {
+        let mut runs = Vec::new();
+        runs.try_reserve_exact(run_bytes).ok()?;
+        Some(Self {
+            runs,
+            ..Self::default()
+        })
+    }
+
+    #[inline]
+    pub(crate) fn runs_ptr(&self) -> usize {
+        self.runs.as_ptr() as usize
+    }
+
+    #[inline]
+    pub(crate) fn runs_capacity(&self) -> usize {
+        self.runs.capacity()
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        (self.words + self.cur_len) as usize
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.words = 0;
+        self.origin = 0;
+        self.runs.clear();
+        self.index.clear();
+        self.state = Checkpoint::default();
+        self.run_count = 0;
+        self.cur_span = Span::default();
+        self.cur_len = 0;
+    }
+
+    pub(crate) fn release_large(&mut self, max_bytes: usize) {
+        if self.runs.capacity() >= max_bytes {
+            self.runs = Vec::new();
+            self.index = Vec::new();
+        }
+        self.clear();
+    }
+
+    #[inline(always)]
+    pub(crate) fn push(&mut self, span: Span) {
+        if self.cur_len != 0 && self.cur_span == span {
+            self.cur_len += 1;
+            return;
+        }
+        self.push_run(span, 1);
+    }
+
+    #[inline]
+    pub(crate) fn push_n(&mut self, span: Span, count: usize) {
+        let Ok(count) = u32::try_from(count) else {
+            return;
+        };
+        if count == 0 {
+            return;
+        }
+        if self.cur_len != 0
+            && self.cur_span == span
+            && let Some(next) = self.cur_len.checked_add(count)
+        {
+            self.cur_len = next;
+            return;
+        }
+        self.push_run(span, count);
+    }
+
+    #[inline]
+    pub(crate) fn resize(&mut self, new_len: usize, span: Span) {
+        let extra = new_len.saturating_sub(self.len());
+        self.push_n(span, extra);
+    }
+
+    #[inline(never)]
+    fn push_run(&mut self, span: Span, count: u32) {
+        if self.cur_len == 0 && self.words == 0 {
+            self.origin = span.start;
+        } else {
+            self.flush_cur();
+        }
+        self.cur_span = span;
+        self.cur_len = count;
+    }
+
+    #[inline(never)]
+    fn flush_cur(&mut self) {
+        if self.cur_len == 0 {
+            return;
+        }
+        if self.run_count > 0 && self.run_count.is_multiple_of(INDEXED_RUNS) {
+            self.state.byte = self.runs.len() as u32;
+            self.index.push(self.state);
+        }
+        let span = self.cur_span;
+        let count = u64::from(self.cur_len);
+        let start_here = span.start.wrapping_sub(self.origin);
+        let moved = zigzag(start_here.wrapping_sub(self.state.start) as i32);
+        let short_count = (count - 1).min(MANY_WORDS);
+        let head = (u64::from(moved) << 2) | short_count;
+        let span_len = u64::from(span.end.wrapping_sub(span.start));
+        write_varint_vec(&mut self.runs, head);
+        if short_count == MANY_WORDS {
+            write_varint_vec(&mut self.runs, count);
+        }
+        write_varint_vec(&mut self.runs, span_len);
+        self.state.start = start_here;
+        self.state.word += self.cur_len;
+        self.words += self.cur_len;
+        self.run_count += 1;
+        self.cur_len = 0;
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn insert(&mut self, at: usize, span: Span) {
+        self.flush_cur();
+        let table = SpanTable {
+            words: self.words,
+            origin: self.origin,
+            runs: self.runs.as_slice().into(),
+        };
+        let mut spans = table.unpack();
+        let at = at.min(spans.len());
+        spans.insert(at, span);
+        self.clear();
+        for item in spans {
+            self.push(item);
+        }
+    }
+
+    pub(crate) fn finish(&mut self, in_place: bool) -> (SpanTable, Box<[Checkpoint]>) {
+        self.flush_cur();
+        if self.words == 0 {
+            self.clear();
+            return (SpanTable::default(), Box::default());
+        }
+        let words = self.words;
+        let origin = self.origin;
+        let runs = if in_place {
+            core::mem::take(&mut self.runs).into_boxed_slice()
+        } else {
+            self.runs.as_slice().into()
+        };
+        let index = if in_place {
+            core::mem::take(&mut self.index).into_boxed_slice()
+        } else {
+            self.index.as_slice().into()
+        };
+        self.clear();
+        (
+            SpanTable {
+                words,
+                origin,
+                runs,
+            },
+            index,
+        )
+    }
+
+    pub(crate) fn take_table(&mut self) -> SpanTable {
+        self.flush_cur();
+        let table = SpanTable {
+            words: self.words,
+            origin: self.origin,
+            runs: core::mem::take(&mut self.runs).into_boxed_slice(),
+        };
+        self.clear();
+        table
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_slice(spans: &[Span]) -> Self {
+        let mut out = Self::new();
+        for &span in spans {
+            out.push(span);
+        }
+        out
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unpack(&mut self) -> Vec<Span> {
+        self.take_table().unpack()
+    }
+}
+
 /// Decodes one run after the other. A copy can look ahead while the original stays behind.
 /// Bytes that make no sense end the table early.
 #[derive(Clone, Copy, Debug)]
@@ -265,7 +479,7 @@ impl SpanReader<'_> {
         self.span()
     }
 
-    fn span(&self) -> Span {
+    pub(crate) fn span(&self) -> Span {
         let start = self.table.origin.wrapping_add(self.start);
         Span::new(start, start.wrapping_add(self.length))
     }
@@ -285,7 +499,7 @@ impl SpanReader<'_> {
     }
 
     /// Like `step`, but refuses a run that is empty or longer than `max`.
-    fn step_limited(&mut self, max: usize) -> Option<usize> {
+    pub(crate) fn step_limited(&mut self, max: usize) -> Option<usize> {
         let head = self.read_number()?;
         let count = match head & MANY_WORDS {
             MANY_WORDS => self.read_number()?,

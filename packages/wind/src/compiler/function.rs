@@ -7,6 +7,7 @@
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
+use crate::compiler::buffers::PendingChunk;
 use crate::compiler::bytecode::*;
 use crate::compiler::dynamic_scope::DynamicScope;
 use crate::compiler::emit::{Compiler, MAX_FAST_LOCAL};
@@ -604,12 +605,64 @@ impl<'a> Compiler<'a> {
 
     #[inline(never)]
     #[optimize(size)]
+    pub(crate) fn compile_function_chunk_pending(
+        &mut self,
+        fn_id: FnId,
+        parent: usize,
+        extra_flags: u16,
+        pre_ptrs: (usize, usize, usize),
+    ) -> Result<Box<PendingChunk>, JsError> {
+        let _guard = crate::nesting::guard()?;
+        let arena = self.arena;
+        let func = &arena.functions[fn_id.0 as usize];
+        let params_range = func.params;
+        let body = func.body(arena);
+        let is_generator = func.is_generator;
+        let span = func.span;
+        if let Err(err) = self.setup_function_body(fn_id, parent, extra_flags) {
+            self.facts.remove(&fn_id);
+            return Err(err);
+        }
+        let result = match body {
+            FunctionBody::Expr(expr_body) => self.compile_expr_body_raw(expr_body, span),
+            FunctionBody::Stmts { stmts, .. } => {
+                self.compile_block_body_raw(stmts, span, is_generator)
+            }
+            FunctionBody::Preparsed { .. } => Err(JsError::new(
+                ErrorKind::InternalError,
+                "function body was skipped",
+            )),
+        };
+        self.facts.remove(&fn_id);
+        result?;
+        let length = self.function_length(params_range) as u16;
+        let func = self.funcs.pop().ok_or_else(|| {
+            JsError::new(ErrorKind::InternalError, "missing active compiler frame")
+        })?;
+        self.snapshot_cache.truncate(self.funcs.len());
+        self.cur = func.parent.unwrap_or(0);
+        Ok(Box::new(PendingChunk {
+            func,
+            length: Some(length),
+            pre_ptrs,
+        }))
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
     fn compile_expr_body(
         &mut self,
         expr_body: ExprId,
         params_range: Range,
         span: Span,
     ) -> Result<ChunkId, JsError> {
+        self.compile_expr_body_raw(expr_body, span)?;
+        self.finalize_function(params_range)
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn compile_expr_body_raw(&mut self, expr_body: ExprId, span: Span) -> Result<(), JsError> {
         let mark = self.temp_mark();
         if !self.try_compile_return_iter_result(expr_body, span)? {
             if let Some(reg) = self.try_direct_local(expr_body)? {
@@ -621,7 +674,7 @@ impl<'a> Compiler<'a> {
             }
         }
         self.free_temps(mark);
-        self.finalize_function(params_range)
+        Ok(())
     }
 
     #[inline(never)]
@@ -633,6 +686,18 @@ impl<'a> Compiler<'a> {
         span: Span,
         is_generator: bool,
     ) -> Result<ChunkId, JsError> {
+        self.compile_block_body_raw(body_stmts, span, is_generator)?;
+        self.finalize_function(params_range)
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn compile_block_body_raw(
+        &mut self,
+        body_stmts: &[StmtId],
+        span: Span,
+        is_generator: bool,
+    ) -> Result<(), JsError> {
         self.compile_statements(body_stmts)?;
         let needs_return = !body_stmts
             .last()
@@ -641,7 +706,7 @@ impl<'a> Compiler<'a> {
         if needs_return {
             self.emit_implicit_return(is_generator, span)?;
         }
-        self.finalize_function(params_range)
+        Ok(())
     }
 
     fn bind_param_pat(&mut self, pat: PatId, slot: u8, span: Span) -> Result<(), JsError> {
@@ -711,14 +776,12 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    /// Compiles the root script or module chunk.
-    #[inline(always)]
-    pub(crate) fn compile_root(
+    fn compile_root_body(
         &mut self,
         program: &Program,
         module: Option<ModulePart>,
         strict: bool,
-    ) -> Result<ChunkId, JsError> {
+    ) -> Result<(), JsError> {
         let name = self.atoms.intern(match module {
             Some(_) => "module",
             None => "script",
@@ -739,7 +802,40 @@ impl<'a> Compiler<'a> {
         } else {
             self.compile_script_root(program)?;
         }
+        Ok(())
+    }
+
+    /// Compiles the root script or module chunk.
+    #[inline(always)]
+    pub(crate) fn compile_root(
+        &mut self,
+        program: &Program,
+        module: Option<ModulePart>,
+        strict: bool,
+    ) -> Result<ChunkId, JsError> {
+        self.compile_root_body(program, module, strict)?;
         self.finalize_current()
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    pub(crate) fn compile_root_pending(
+        &mut self,
+        program: &Program,
+        module: Option<ModulePart>,
+        strict: bool,
+    ) -> Result<Box<PendingChunk>, JsError> {
+        self.compile_root_body(program, module, strict)?;
+        let func = self.funcs.pop().ok_or_else(|| {
+            JsError::new(ErrorKind::InternalError, "missing active compiler frame")
+        })?;
+        self.snapshot_cache.truncate(self.funcs.len());
+        self.cur = func.parent.unwrap_or(0);
+        Ok(Box::new(PendingChunk {
+            func,
+            length: None,
+            pre_ptrs: (0, 0, 0),
+        }))
     }
 
     #[inline(always)]

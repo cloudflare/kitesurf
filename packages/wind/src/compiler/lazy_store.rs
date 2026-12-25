@@ -104,7 +104,7 @@ fn compile_script_with(
     with_vm_store(vm, |vm, store| {
         store.proposals = vm.proposals;
         let script = store.reserve_script(source.len());
-        let result = crate::compiler::compile_script_in_vm(
+        let pending = crate::compiler::compile_script_in_vm_pending(
             &program,
             &mut vm.heap,
             &mut vm.atoms,
@@ -114,6 +114,10 @@ fn compile_script_with(
             script,
         );
         drop(program);
+        let result = pending.and_then(|pending| {
+            crate::compiler::buffers::finalize_detached(pending, &mut vm.heap, &mut vm.chunks)
+                .map_err(PError::into_inner)
+        });
         if result.is_ok() {
             let text = into_text();
             store.set_script_source(script, Arc::clone(&text));
@@ -202,6 +206,7 @@ pub(crate) fn compile_lazy_entry(
     let source = source_all
         .get(start..end)
         .ok_or_else(|| internal("lazy function span out of bounds"))?;
+    let mut prealloc = crate::compiler::buffers::PreallocBuffers::for_source(source.len());
     let strict = flags & FLAG_STRICT != 0;
     let preparse_min_bytes = if !privates.is_empty() || class_init {
         0
@@ -296,12 +301,23 @@ pub(crate) fn compile_lazy_entry(
             };
             compiler.lazy_store = Some(std::mem::take(store));
             let extra_flags = chunk_flags & ChunkFlags::METHOD;
-            let result = compiler.compile_function_chunk(fn_id, parent, extra_flags);
+            let pre_ptrs = if let Some(pre) = prealloc.take() {
+                let ptrs = pre.ptrs;
+                compiler.buffers.preload_next(pre);
+                ptrs
+            } else {
+                (0, 0, 0)
+            };
+            let result =
+                compiler.compile_function_chunk_pending(fn_id, parent, extra_flags, pre_ptrs);
             *store = compiler.lazy_store.take().unwrap_or_default();
             result
         },
     );
-    let chunk_id = result.map_err(|error| shift_error(error.into_inner(), delta))?;
+    let pending = result.map_err(|error| shift_error(error.into_inner(), delta))?;
+    drop(parsed);
+    let chunk_id = crate::compiler::buffers::finalize_detached(pending, heap, chunks)
+        .map_err(|error| shift_error(error.into_inner(), delta))?;
     if let Some(body) = chunks
         .get_mut(chunk_id)
         .and_then(|chunk| chunk.as_resident_mut())
