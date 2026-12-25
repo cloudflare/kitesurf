@@ -21,7 +21,6 @@ use crate::error::{ErrorKind, JsError, Span};
 use crate::heap::Heap;
 use crate::parser::PError;
 use crate::parser::ast::{FunctionKind, LazyBits};
-use crate::parser::parse_script_rules;
 use crate::value::ChunkId;
 
 fn internal(message: &'static str) -> JsError {
@@ -555,6 +554,13 @@ pub(crate) fn compile_lazy_entry(
         .ok_or_else(|| internal("lazy function span out of bounds"))?;
     let strict = span.flags & FLAG_STRICT != 0;
     let context = &span.context;
+    let preparse_min_bytes = if !context.privates.is_empty() || context.class_init {
+        0
+    } else if store.policy.force {
+        1
+    } else {
+        store.policy.min_bytes
+    };
     let rules = crate::parser::EvalRules {
         allow_super: context.allow_super,
         allow_super_call: context.allow_super_call,
@@ -567,7 +573,7 @@ pub(crate) fn compile_lazy_entry(
         decode_surrogates: false,
         proposals: context.proposals,
         skip_lazy_blocks: false,
-        preparse_min_bytes: 0,
+        preparse_min_bytes,
         in_direct_eval: false,
         in_indirect_eval: false,
     };
@@ -580,8 +586,9 @@ pub(crate) fn compile_lazy_entry(
             let key = "m".repeat(params_off);
             let wrapped = format!("({{{key}{}}})", &source[params_off..]);
             let delta = i64::from(span.source_start) - 2;
-            let parsed = parse_script_rules(&wrapped, atoms, strict, rules)
-                .map_err(|error| shift_error(error, delta))?;
+            let parsed =
+                crate::parser::preparse::parse_lazy_entry_rules(&wrapped, atoms, strict, rules)
+                    .map_err(|error| shift_error(error, delta))?;
             (parsed, delta)
         }
         _ => {
@@ -594,9 +601,14 @@ pub(crate) fn compile_lazy_entry(
             };
             let delta = i64::from(span.source_start) - i64::from(origin_offset);
             let parsed = if origin_offset == 0 {
-                parse_script_rules(source, atoms, strict, rules)
+                crate::parser::preparse::parse_lazy_entry_rules(source, atoms, strict, rules)
             } else {
-                parse_script_rules(&format!("({source})"), atoms, strict, rules)
+                crate::parser::preparse::parse_lazy_entry_rules(
+                    &format!("({source})"),
+                    atoms,
+                    strict,
+                    rules,
+                )
             }
             .map_err(|error| shift_error(error, delta))?;
             (parsed, delta)
