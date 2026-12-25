@@ -128,6 +128,11 @@ pub(crate) fn new_target_prototype(
     this: Value,
     fallback: Option<ObjectId>,
 ) -> R<Option<ObjectId>> {
+    if let Some(id) = this.as_object()
+        && let Some(proto) = crate::vm::constructor_prototype(vm, id)
+    {
+        return Ok(proto.or(fallback));
+    }
     let atom = Atom::PROTOTYPE;
     let value = get_property(vm, host, this, atom)?;
     Ok(value.as_object().or(fallback))

@@ -576,6 +576,7 @@ fn install_all(vm: &mut Vm) {
         let proto_value = Value::from_object(proto);
         if index == 0 {
             vm.intrinsics.map_proto = Some(proto);
+            vm.intrinsics.map_ctor = ctor_value.as_object();
             vm.intrinsics.map_iterator = ids;
             vm.intrinsics.map_entries = crate::builtins::object::own_entry(vm, proto, symbol)
                 .and_then(|entry| entry.value.as_object());
@@ -584,6 +585,7 @@ fn install_all(vm: &mut Vm) {
             method(vm, &mut host, ctor_value, "groupBy", map_group_by);
         } else {
             vm.intrinsics.set_proto = Some(proto);
+            vm.intrinsics.set_ctor = ctor_value.as_object();
             vm.intrinsics.set_iterator = ids;
             vm.intrinsics.set_values = crate::builtins::object::own_entry(vm, proto, symbol)
                 .and_then(|entry| entry.value.as_object());

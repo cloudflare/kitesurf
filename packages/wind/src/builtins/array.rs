@@ -243,9 +243,12 @@ pub(crate) fn array_ctor(
         && crate::builtins::number::is_construct_call(vm, this, array_ctor)
     {
         return with_roots(vm, |vm| {
-            let proto = get_property(vm, host, this, Atom::PROTOTYPE)?
-                .as_object()
-                .or(vm.intrinsics.array_proto);
+            let proto = crate::builtins::number::new_target_prototype(
+                vm,
+                host,
+                this,
+                vm.intrinsics.array_proto,
+            )?;
             if let Some(id) = proto {
                 vm.root_temp(Value::from_object(id));
             }

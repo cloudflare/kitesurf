@@ -101,9 +101,16 @@ fn prototype_of(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Option<ObjectId>
 fn proto_of(vm: &mut Vm, host: Host<'_>, this: Value, label: &str) -> R<ObjectId> {
     if let Some(id) = this.as_object()
         && matches!(vm.heap.kind_of(id), ObjectKind::NativeFn | ObjectKind::Closure)
-        && let Some(proto) = prototype_of(vm, host, this)?
     {
-        return Ok(proto);
+        let fast = crate::vm::constructor_prototype(vm, id);
+        if let Some(Some(proto)) = fast {
+            return Ok(proto);
+        }
+        if fast.is_none()
+            && let Some(proto) = prototype_of(vm, host, this)?
+        {
+            return Ok(proto);
+        }
     }
     let intrinsic = match label {
         "Error" => vm.intrinsics.error_proto,

@@ -18,12 +18,17 @@ use super::super::frame::{
     MAX_CALL_DEPTH, NO_RESULT,
 };
 use super::super::instance_of::{
-    cache_ctor_entry, cache_field_init_target, cached_ctor_slot, cached_field_init_target,
-    constructor_prototype, constructor_prototype_with_header, ctor_cache_target,
+    CTOR_KIND_ARRAY, CTOR_KIND_ERROR, CTOR_KIND_MAP, CTOR_KIND_NATIVE_BASE, CTOR_KIND_OBJECT,
+    CTOR_KIND_SET, CTOR_MULTI_HOP_BIT, cache_ctor_entry, cache_field_init_target, cached_ctor_slot,
+    cached_field_init_target, constructor_prototype, constructor_prototype_with_header,
+    ctor_cache_hops, ctor_cache_target,
 };
 use super::leave::PackedResume;
 use super::start::{Place, Target, closure_parts, find, find_plain, push, target_cached};
 use super::{CallSite, instance, is_default_derived_ctor};
+
+mod builtin;
+pub(crate) use builtin::construct_native_with_shim;
 
 /// What a constructor starts with. Its arguments are still in the registers of the caller.
 struct Start {
@@ -54,8 +59,7 @@ enum PushOutcome {
 
 enum Found {
     Target(Target),
-    ArrayCtor,
-    ObjectCtor,
+    Builtin(u8),
     None,
     OutOfFuel,
 }
@@ -81,6 +85,19 @@ fn callable_header(vm: &Vm, value: Value) -> Option<(ObjectId, [u64; 2], [u64; 2
         return None;
     }
     Some((owner, g0, g1))
+}
+
+#[inline(always)]
+fn parent_may_be_builtin(vm: &Vm, g0: [u64; 2]) -> bool {
+    let Some(parent) = ObjectId::from_raw((g0[0] >> 32) as u32) else {
+        return false;
+    };
+    let Some(&[_, word3]) = vm.heap.cells.get(parent.raw() as usize + 1) else {
+        return false;
+    };
+    let kind = ((word3 >> 16) & 0xFF) as u8;
+    kind == ObjectKind::NativeFn as u8
+        || (kind == ObjectKind::Closure as u8 && (word3 >> 32) as u32 == 1)
 }
 
 #[inline(always)]
@@ -148,6 +165,15 @@ pub(crate) fn push_construct_fast(
 #[inline(never)]
 fn push_construct_fast_slot(vm: &mut Vm, callee: ObjectId, site: u64) -> PackedResume {
     if let Some((cache_slot, proto_bits, slot_class)) = cached_ctor_slot(vm, callee) {
+        let tag = ((slot_class >> 24) & 0x7F) as u8;
+        if tag >= CTOR_KIND_NATIVE_BASE {
+            let hops = if slot_class & CTOR_MULTI_HOP_BIT == 0 {
+                1
+            } else {
+                ctor_cache_hops(vm, cache_slot)
+            };
+            return builtin::finish_cached_builtin_ctor(vm, tag, proto_bits, site, hops);
+        }
         let depth = vm.frames.len();
         let Some(caller) = vm.frames.last() else {
             return PackedResume::NONE;
@@ -159,8 +185,7 @@ fn push_construct_fast_slot(vm: &mut Vm, callee: ObjectId, site: u64) -> PackedR
         let argc = (site >> 8) as u8;
         let resume_pc = (site >> 32) as u32;
         let base = caller.reg_base() as usize + usize::from(a);
-        let class =
-            SlabClass::from_u8(((slot_class >> 24) & 0x7F) as u8).unwrap_or(SlabClass::Class4);
+        let class = SlabClass::from_u8(tag).unwrap_or(SlabClass::Class4);
         let proto = Value(proto_bits).as_object();
         #[cfg(not(feature = "gc_zeal"))]
         let inst = vm.heap.alloc_ordinary_empty_fast(class, proto);
@@ -234,6 +259,13 @@ fn push_construct_miss_slot(vm: &mut Vm, callee: ObjectId, site: u64) -> PackedR
         return PackedResume::NONE;
     };
     if !target.entry.has(ways) {
+        if marks & FLAG_CTOR != 0
+            && (word3 >> 32) as u32 == 1
+            && parent_may_be_builtin(vm, g0)
+            && is_default_derived_ctor(vm, callee, chunk)
+        {
+            return builtin::construct_default_derived_fast(vm, callee, g0, g1, site);
+        }
         return PackedResume::NONE;
     }
     let (this, sampled) = if target.entry.has(Entry::CONSTRUCTS_DERIVED) {
@@ -444,11 +476,8 @@ fn push_super_fast(vm: &mut Vm, word: u32, payload: u32, resume_pc: u32) -> Pack
     let dest = u16::from((word >> 16) as u8);
     let target = match working_constructor(vm, parent) {
         Found::Target(target) => target,
-        Found::ArrayCtor => {
-            return finish_super_native(vm, true, new_target, base, dest, first, argc, resume_pc);
-        }
-        Found::ObjectCtor => {
-            return finish_super_native(vm, false, new_target, base, dest, first, argc, resume_pc);
+        Found::Builtin(tag) => {
+            return finish_super_native(vm, tag, new_target, base, dest, first, argc, resume_pc);
         }
         Found::None | Found::OutOfFuel => return PackedResume::NONE,
     };
@@ -489,13 +518,13 @@ fn push_super_fast(vm: &mut Vm, word: u32, payload: u32, resume_pc: u32) -> Pack
     PackedResume::some(Resume::at_code(vm, &frame, target.code))
 }
 
-/// Completes `super(...)` targeting intrinsic `Array` or `Object` without building a
+/// Completes `super(...)` targeting an intrinsic built-in without building a
 /// temporary `new_target_context` dictionary or leaving `run_u32`.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn finish_super_native(
     vm: &mut Vm,
-    is_array: bool,
+    tag: u8,
     new_target: Value,
     base: usize,
     dest: u16,
@@ -506,32 +535,16 @@ fn finish_super_native(
     let Some((owner, g0, g1)) = callable_header(vm, new_target) else {
         return PackedResume::NONE;
     };
-    let value = if is_array {
-        if argc > 1 {
-            return PackedResume::NONE;
-        }
-        let len = if argc == 0 {
-            0u32
-        } else {
-            let Some(len) = array_len_arg(vm, first) else {
-                return PackedResume::NONE;
-            };
-            len
-        };
-        let Some(resolved) = constructor_prototype_with_header(vm, owner, g0, g1) else {
-            return PackedResume::NONE;
-        };
-        let proto = resolved.or(vm.intrinsics.array_proto);
-        crate::builtins::array_with_len_proto(vm, len, proto)
-    } else {
-        if Some(owner) == vm.intrinsics.object_ctor {
-            return PackedResume::NONE;
-        }
-        let Some(resolved) = constructor_prototype_with_header(vm, owner, g0, g1) else {
-            return PackedResume::NONE;
-        };
-        let proto = resolved.or(vm.intrinsics.object_proto);
-        instance::create_inline(vm, proto).0
+    if tag == CTOR_KIND_OBJECT && Some(owner) == vm.intrinsics.object_ctor {
+        return PackedResume::NONE;
+    }
+    let Some(resolved) = constructor_prototype_with_header(vm, owner, g0, g1) else {
+        return PackedResume::NONE;
+    };
+    let proto = resolved.or_else(|| builtin::builtin_fallback_proto(vm, tag));
+    let Some(value) = builtin::construct_builtin_in_loop(vm, tag, proto, first, argc, resume_pc)
+    else {
+        return PackedResume::NONE;
     };
     store_reg(vm, base, value);
     store_reg(vm, base + usize::from(dest), value);
@@ -638,10 +651,19 @@ fn working_constructor(vm: &mut Vm, mut callee: ObjectId) -> Found {
     loop {
         let Some((index, chunk, marks)) = closure_parts(vm, callee) else {
             if Some(callee) == vm.intrinsics.array_ctor {
-                return Found::ArrayCtor;
+                return Found::Builtin(CTOR_KIND_ARRAY);
+            }
+            if Some(callee) == vm.intrinsics.map_ctor {
+                return Found::Builtin(CTOR_KIND_MAP);
+            }
+            if Some(callee) == vm.intrinsics.set_ctor {
+                return Found::Builtin(CTOR_KIND_SET);
+            }
+            if Some(callee) == vm.intrinsics.error_ctor {
+                return Found::Builtin(CTOR_KIND_ERROR);
             }
             if Some(callee) == vm.intrinsics.object_ctor {
-                return Found::ObjectCtor;
+                return Found::Builtin(CTOR_KIND_OBJECT);
             }
             return Found::None;
         };
@@ -680,7 +702,7 @@ fn charge_ctor_hop(vm: &mut Vm) -> bool {
 fn push_constructor(vm: &mut Vm, start: Start) -> PushOutcome {
     let target = match working_constructor(vm, start.parent) {
         Found::Target(target) => target,
-        Found::None | Found::ArrayCtor | Found::ObjectCtor => return PushOutcome::Fallback,
+        Found::None | Found::Builtin(_) => return PushOutcome::Fallback,
         Found::OutOfFuel => return PushOutcome::OutOfFuel,
     };
     if vm.frames.len() >= MAX_CALL_DEPTH {
