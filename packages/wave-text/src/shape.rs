@@ -732,6 +732,8 @@ pub struct Shaper {
     advance_cache: WordAdvanceCache,
     buffer: Buffer,
     base_font_cache: FxHashMap<(u32, u32, u32), BaseFontEntry>,
+    /// Variation axes of the last base font asked for, with the key they belong to.
+    base_axes: Option<((u32, u32, u32), bool, bool)>,
     font_cache: FxHashMap<(u32, u32, u32, u64), Font>,
     plan_cache: FxHashMap<PlanKey, ShapePlan>,
     pair_cache: FxHashMap<PairKey, bool>,
@@ -768,6 +770,7 @@ impl Shaper {
             advance_cache: WordAdvanceCache::new(),
             buffer: Buffer::new(),
             base_font_cache: FxHashMap::default(),
+            base_axes: None,
             font_cache: FxHashMap::default(),
             plan_cache: FxHashMap::default(),
             pair_cache: FxHashMap::default(),
@@ -1546,6 +1549,7 @@ impl Shaper {
         self.plan_cache.clear();
         self.font_cache.clear();
         self.base_font_cache.clear();
+        self.base_axes = None;
         self.buffer = Buffer::new();
         self.pair_cache = FxHashMap::default();
         self.context_text = String::new();
@@ -1627,6 +1631,7 @@ impl Shaper {
         if !self.base_font_cache.contains_key(&key) {
             if self.base_font_cache.len() >= 16 {
                 self.base_font_cache.clear();
+                self.base_axes = None;
                 self.font_cache.clear();
             }
             let source: harfrust::font::Source = match params.font_blob {
@@ -1664,8 +1669,16 @@ impl Shaper {
         if !has_font_data(params) {
             return 0;
         }
-        let entry = self.base_font_for(params);
-        let (has_wght, has_opsz) = (entry.has_wght, entry.has_opsz);
+        let key = (params.font_id, params.font_generation, params.face_index);
+        let (has_wght, has_opsz) = match self.base_axes {
+            Some((last, has_wght, has_opsz)) if last == key => (has_wght, has_opsz),
+            _ => {
+                let entry = self.base_font_for(params);
+                let axes = (entry.has_wght, entry.has_opsz);
+                self.base_axes = Some((key, axes.0, axes.1));
+                axes
+            }
+        };
         variation_key_for(params, has_wght, has_opsz)
     }
 
