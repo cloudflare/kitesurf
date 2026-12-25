@@ -16,13 +16,16 @@ use crate::atom::Atom;
 use crate::error::Span;
 
 pub(super) const MIN_PREPARSE_SOURCE: usize = 131_072;
+const LARGE_PREPARSE_MIN_BYTES: u32 = 64;
 
 #[inline]
 pub(crate) fn effective_min_bytes(min: u32, source_len: usize) -> u32 {
-    if min > 1 && source_len < MIN_PREPARSE_SOURCE {
+    if min <= 1 {
+        min
+    } else if source_len < MIN_PREPARSE_SOURCE {
         0
     } else {
-        min
+        min.min(LARGE_PREPARSE_MIN_BYTES)
     }
 }
 
@@ -670,7 +673,7 @@ impl Parser<'_> {
         params: &FormalParams,
         name: Option<(Atom, Span)>,
         can_be_iife: bool,
-    ) -> PResult<(Range, bool, Span, bool)> {
+    ) -> PResult<(Range, bool, Span, bool, bool)> {
         let min = self.preparse_min_bytes;
         let rem = self
             .source
@@ -697,10 +700,23 @@ impl Parser<'_> {
             )
         {
             let (body, strict, span) = self.parse_function_body_block()?;
-            return Ok((body, strict, span, false));
+            return Ok((body, strict, span, false, false));
         }
         let cp = self.checkpoint();
-        match self.preparse_function_body(params, name, can_be_iife)? {
+        let skip_refs = !self.is_module
+            && !self.in_direct_eval
+            && !self.ctx.in_arrow
+            && !self.ctx.allow_super
+            && !(can_be_iife && name.is_some())
+            && self.lazy_depth == 2
+            && self.var_scopes.depth() == 2;
+        let saved_lazy_depth = self.lazy_depth;
+        if skip_refs {
+            self.lazy_depth = 0;
+        }
+        let outcome = self.preparse_function_body(params, name, can_be_iife);
+        self.lazy_depth = saved_lazy_depth;
+        match outcome? {
             PreparseOutcome::Skipped {
                 had_use_strict,
                 body_span,
@@ -711,12 +727,12 @@ impl Parser<'_> {
                 && !self.has_direct_eval
                 && !self.has_private =>
             {
-                Ok((Range::EMPTY, had_use_strict, body_span, true))
+                Ok((Range::EMPTY, had_use_strict, body_span, true, skip_refs))
             }
             _ => {
                 self.restore_checkpoint(cp);
                 let (body, strict, span) = self.parse_function_body_block()?;
-                Ok((body, strict, span, false))
+                Ok((body, strict, span, false, false))
             }
         }
     }

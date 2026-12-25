@@ -569,6 +569,7 @@ pub(crate) fn compile_lazy_entry(
         proposals: context.proposals,
         skip_lazy_blocks: false,
         preparse_min_bytes: 0,
+        in_direct_eval: false,
     };
     let (parsed, delta) = match span.kind {
         FunctionKind::Method => {
@@ -630,7 +631,7 @@ pub(crate) fn compile_lazy_entry(
                     compiler.funcs.len().saturating_sub(1)
                 }
                 None => {
-                    compiler.push_func(None, false, false, Atom::INVALID);
+                    compiler.push_func(None, strict, false, Atom::INVALID);
                     0
                 }
             };
@@ -806,7 +807,7 @@ impl<'a> Compiler<'a> {
                 return false;
             }
         }
-        policy.force || full_end - full_start >= policy.min_bytes
+        policy.force || bits.has(LazyBits::PREPARSED) || full_end - full_start >= policy.min_bytes
     }
 
     #[cold]
@@ -866,7 +867,8 @@ impl<'a> Compiler<'a> {
         let strict = func.strict || self.funcs[parent].strict;
         let bits = func.lazy;
         let params = func.params;
-        let refs = self.arena.names(func.free_refs).to_vec();
+        let no_refs = bits.has(LazyBits::NO_REFS);
+        let refs = self.lazy_stub_refs(func.free_refs, parent, is_arrow, no_refs);
         let func_kind = func.kind;
         let parse_flags = lazy_span_flags(func, strict);
         let (full_start, full_end) = shifted_bounds(span, self.lazy_origin)
@@ -907,9 +909,9 @@ impl<'a> Compiler<'a> {
         }
         self.cur = parent;
         result?;
-        let mut snapshot = self.capture_lazy_snapshot(parent, &refs);
+        let compiler_snapshot =
+            self.lazy_stub_snapshot(parent, &refs, is_arrow, no_refs, plan.pairs.is_empty());
         drop(refs);
-        snapshot.shift(self.lazy_origin);
         let Some(store) = self.lazy_store.as_mut() else {
             return Err(internal("missing lazy store").into());
         };
@@ -928,7 +930,7 @@ impl<'a> Compiler<'a> {
             await_reserved: bits.has(LazyBits::AWAIT_RESERVED),
             yield_reserved: bits.has(LazyBits::YIELD_RESERVED),
             privates,
-            compiler: Some(Arc::new(snapshot)),
+            compiler: compiler_snapshot,
             proposals: self.proposals,
         };
         let lazy_span = LazyFunctionSpan {
