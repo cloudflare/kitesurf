@@ -53,15 +53,18 @@ impl Kept {
     pub(super) fn start(&mut self, records: Records, generation: u32) {
         self.consumed.clear();
         if records.paragraphs.chunks_len() > FREE_CHUNKS {
-            self.consumed
-                .resize((records.paragraphs.len() as usize).div_ceil(64), 0);
+            let words = (records.paragraphs.len() as usize).div_ceil(64);
+            self.consumed.reserve_exact(words);
+            self.consumed.resize(words, 0);
         }
         self.taken.clear();
+        self.taken.reserve_exact(records.paragraphs.chunks_len());
         self.taken.resize(records.paragraphs.chunks_len(), 0);
         self.records = records;
         self.generation = generation;
         self.cursor = 0;
-        self.index.clear();
+        // The table describes the old records and is rebuilt on the first miss.
+        self.index = Vec::new();
         self.mask = 0;
         self.taken_total = 0;
         self.done = false;
@@ -290,6 +293,7 @@ impl Kept {
         let slots = (total as usize * 2).next_power_of_two().max(16);
         self.mask = slots - 1;
         self.index.clear();
+        self.index.reserve_exact(slots);
         self.index.resize(slots, 0);
         for at in 0..total {
             let Some(old) = self.records.paragraphs.get(at) else {

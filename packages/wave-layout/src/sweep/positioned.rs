@@ -57,8 +57,10 @@ pub(super) enum Refusal {
 pub(super) struct Output {
     /// The border box relative to the containing block's padding box.
     pub(super) rect: PhysicalRect,
-    /// Top, right, bottom and left used margins.
-    pub(super) margins: [f32; 4],
+    /// The used top margin.
+    pub(super) margin_top: f32,
+    /// The used bottom margin.
+    pub(super) margin_bottom: f32,
     pub(super) inline: f32,
     pub(super) block: Option<f32>,
 }
@@ -524,7 +526,8 @@ pub(super) fn place(input: &Input<'_>, sizes: &mut impl Sizes) -> Result<Output,
             width: content.width,
             height: content.height,
         },
-        margins: [vm_start, hm_end, vm_end, hm_start],
+        margin_top: vm_start,
+        margin_bottom: vm_end,
         inline: content.inline,
         block: content.used_block,
     })

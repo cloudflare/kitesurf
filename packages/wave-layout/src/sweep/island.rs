@@ -166,22 +166,39 @@ pub(super) fn stable_order<T>(
     slice: &[T],
     compare: &mut dyn FnMut(&T, &T) -> std::cmp::Ordering,
 ) -> SmallVec<[usize; 16]> {
-    let mut order: SmallVec<[usize; 16]> = (0..slice.len()).collect();
+    let mut order: SmallVec<[usize; 16]> = SmallVec::with_capacity(slice.len());
+    order.extend(0..slice.len());
     crate::sort::stable_by(&mut order, &mut |&a, &b| compare(&slice[a], &slice[b]));
     order
 }
 
 /// Reorder `slice` so that position `i` holds the element that was at `order[i]`.
-pub(super) fn apply_order<T>(slice: &mut [T], order: SmallVec<[usize; 16]>) {
-    let mut dest: SmallVec<[usize; 16]> = SmallVec::from_elem(0, order.len());
-    for (new_index, &old_index) in order.iter().enumerate() {
-        dest[old_index] = new_index;
+/// `order` is turned into its inverse in place, marked with `!` so no scratch is allocated.
+pub(super) fn apply_order<T>(slice: &mut [T], mut order: SmallVec<[usize; 16]>) {
+    let n = order.len();
+    for i in 0..n {
+        if order[i] >= n {
+            continue;
+        }
+        let (mut at, mut carry) = (i, order[i]);
+        loop {
+            let next = order[carry];
+            order[carry] = !at;
+            at = carry;
+            carry = next;
+            if at == i {
+                break;
+            }
+        }
     }
-    for i in 0..dest.len() {
-        while dest[i] != i {
-            let j = dest[i];
+    for i in 0..n {
+        loop {
+            let j = !order[i];
+            if j == i {
+                break;
+            }
             slice.swap(i, j);
-            dest.swap(i, j);
+            order.swap(i, j);
         }
     }
 }
@@ -218,7 +235,7 @@ impl NodeBoxes {
     /// Keep room for the box slots of a document with `nodes` live nodes.
     pub(super) fn reserve(&mut self, nodes: usize) {
         let room = nodes.saturating_sub(self.slots.len());
-        self.slots.reserve(room);
+        self.slots.reserve_exact(room);
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -242,9 +259,12 @@ impl NodeBoxes {
             }
             return;
         }
-        if slot == self.slots.len() {
+        let len = self.slots.len();
+        if slot == len {
+            self.slots.reserve_exact(1);
             self.slots.push(Some(id));
-        } else if slot > self.slots.len() {
+        } else if slot > len {
+            self.slots.reserve_exact(slot + 1 - len);
             self.slots.resize(slot + 1, None);
             self.slots[slot] = Some(id);
         }
@@ -426,6 +446,7 @@ impl ColumnIslands {
         }
         self.tree.clear();
         self.entries.clear();
+        self.entries.reserve(self.seen.len());
         if !self.seen.is_empty() {
             fragments.index_for_copies();
             for seen in self.seen.drain(..) {

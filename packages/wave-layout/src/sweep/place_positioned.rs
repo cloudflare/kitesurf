@@ -720,8 +720,8 @@ impl Sweep<'_, '_> {
             height,
             first_baseline: first.unwrap_or(NO_BASELINE),
             last_baseline: last.unwrap_or(NO_BASELINE),
-            margin_top: output.margins[0],
-            margin_bottom: output.margins[2],
+            margin_top: output.margin_top,
+            margin_bottom: output.margin_bottom,
             reach_top: 0.0,
             reach_bottom: height,
             key,
@@ -773,8 +773,8 @@ impl Sweep<'_, '_> {
         if let Some(root) = self.records.blocks.get_mut(record) {
             root.x = x;
             root.y = y;
-            root.margin_top = output.margins[0];
-            root.margin_bottom = output.margins[2];
+            root.margin_top = output.margin_top;
+            root.margin_bottom = output.margin_bottom;
             root.flags |= RECORD_POSITIONED;
         }
     }
