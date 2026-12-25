@@ -1,0 +1,363 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Lu=C3=ADs=20Duarte?= <lduarte@cloudflare.com>
+Date: Fri, 25 Dec 2026 14:51:26 +0000
+Subject: [PATCH] filter non-ASCII starts and alternatives and prune by minimum
+ length
+
+---
+ src/hints.rs      | 168 ++++++++++++++++++++++++++++++++++++++++++----
+ src/hints_scan.rs |   4 +-
+ src/indexing.rs   |   4 ++
+ src/scm.rs        |   2 +
+ 4 files changed, 164 insertions(+), 14 deletions(-)
+
+diff --git a/src/hints.rs b/src/hints.rs
+index de7c980..b7fc759 100644
+--- a/src/hints.rs
++++ b/src/hints.rs
+@@ -32,8 +32,8 @@ const MIN_TEXT_FOR_SCANNER: usize = 16;
+ pub struct NextSet {
+     pub(crate) ascii: [u32; 4],
+
+-    /// Whether any character outside ASCII is possible. They are not told apart.
+-    pub(crate) other: bool,
++    /// Low bits of any character outside ASCII that is possible. A superset is fine.
++    pub(crate) other: u64,
+
+     /// Whether the end of the input is possible.
+     pub(crate) end: bool,
+@@ -42,27 +42,27 @@ pub struct NextSet {
+ impl NextSet {
+     pub(crate) const NONE: Self = Self {
+         ascii: [0; 4],
+-        other: false,
++        other: 0,
+         end: false,
+     };
+
+     pub(crate) const ANY: Self = Self {
+         ascii: [u32::MAX; 4],
+-        other: true,
++        other: u64::MAX,
+         end: true,
+     };
+
+     fn add(&mut self, c: u32) {
+         match self.ascii.get_mut((c / 32) as usize) {
+             Some(word) => *word |= 1 << (c % 32),
+-            None => self.other = true,
++            None => self.other |= 1u64 << (c & 63),
+         }
+     }
+
+     pub(crate) fn union(self, rhs: Self) -> Self {
+         Self {
+             ascii: core::array::from_fn(|idx| self.ascii[idx] | rhs.ascii[idx]),
+-            other: self.other || rhs.other,
++            other: self.other | rhs.other,
+             end: self.end || rhs.end,
+         }
+     }
+@@ -70,7 +70,7 @@ impl NextSet {
+     pub(crate) fn intersection(self, rhs: Self) -> Self {
+         Self {
+             ascii: core::array::from_fn(|idx| self.ascii[idx] & rhs.ascii[idx]),
+-            other: self.other && rhs.other,
++            other: self.other & rhs.other,
+             end: self.end && rhs.end,
+         }
+     }
+@@ -80,7 +80,7 @@ impl NextSet {
+     pub fn allows(&self, next: Option<u32>) -> bool {
+         match next {
+             Some(c) if c < 128 => (self.ascii[(c >> 5) as usize & 3] >> (c & 31)) & 1 != 0,
+-            Some(_) => self.other,
++            Some(c) => (self.other >> (c & 63)) & 1 != 0,
+             None => self.end,
+         }
+     }
+@@ -97,7 +97,7 @@ impl NextSet {
+     /// The last one is repeated to fill the array.
+     pub(crate) fn as_bytes<const N: usize>(&self) -> Option<[u8; N]> {
+         let count: u32 = self.ascii.iter().map(|word| word.count_ones()).sum();
+-        if self.other || self.end || count == 0 || count as usize > N {
++        if self.other != 0 || self.end || count == 0 || count as usize > N {
+             return None;
+         }
+         let mut members = (0..128u8).filter(|&c| self.allows(Some(u32::from(c))));
+@@ -117,16 +117,128 @@ fn bracket(bc: &BracketContents) -> NextSet {
+         for c in iv.first..=iv.last.min(127) {
+             set.add(c);
+         }
+-        set.other |= iv.last > 127;
++        if iv.last >= 128 && set.other != u64::MAX {
++            let lo = iv.first.max(128);
++            if iv.last - lo >= 63 {
++                set.other = u64::MAX;
++            } else {
++                for c in lo..=iv.last {
++                    set.other |= 1u64 << (c & 63);
++                }
++            }
++        }
+     }
+     if bc.invert {
+         set.ascii = set.ascii.map(|word| !word);
+-        // Whether anything outside ASCII is left does not have to be exact.
+-        set.other = true;
++        set.other = u64::MAX;
+     }
+     set
+ }
+
++fn char_width(re: &CompiledRegex, insn: &Insn) -> Option<(u16, u16)> {
++    match insn {
++        &Insn::Char(c) => Some((1, if c >= 0x10000 { 2 } else { 1 })),
++        Insn::CharSet(chars) => {
++            let u16_len = if chars.iter().all(|&c| c >= 0x10000) {
++                2
++            } else {
++                1
++            };
++            Some((1, u16_len))
++        }
++        &Insn::Bracket(idx) => {
++            let bc = &re.brackets[idx];
++            let all_astral = !bc.invert
++                && !bc.cps.intervals().is_empty()
++                && bc.cps.intervals().iter().all(|iv| iv.first >= 0x10000);
++            Some((1, if all_astral { 2 } else { 1 }))
++        }
++        Insn::AsciiBracket(_)
++        | Insn::MatchAny
++        | Insn::MatchAnyExceptLineTerminator
++        | Insn::ByteSet2(_)
++        | Insn::ByteSet3(_)
++        | Insn::ByteSet4(_) => Some((1, 1)),
++        _ => None,
++    }
++}
++
++fn min_match_len(re: &CompiledRegex) -> (u16, u16) {
++    const INF: u16 = u16::MAX;
++    let insns = &re.insns;
++    if insns.is_empty() {
++        return (0, 0);
++    }
++    let mut mins: Vec<(u16, u16)> = vec![(INF, INF); insns.len()];
++    let add = |(c, u): (u16, u16), (dc, du): (u16, u16)| {
++        if c == INF {
++            (INF, INF)
++        } else {
++            (
++                c.saturating_add(dc).min(INF - 1),
++                u.saturating_add(du).min(INF - 1),
++            )
++        }
++    };
++    let min_pair =
++        |(c1, u1): (u16, u16), (c2, u2): (u16, u16)| (c1.min(c2), u1.min(u2));
++    for _ in 0..MAX_PASSES {
++        let mut changed = false;
++        for ip in (0..insns.len()).rev() {
++            let at = |target: IP| mins.get(target).copied().unwrap_or((0, 0));
++            let next = match &insns[ip] {
++                Insn::Goal => (0, 0),
++                Insn::JustFail => (INF, INF),
++                Insn::Loop1CharBody { min_iters, .. } => {
++                    let w = insns
++                        .get(ip + 1)
++                        .and_then(|body| char_width(re, body))
++                        .unwrap_or((0, 0));
++                    let reps = (*min_iters).min(usize::from(INF - 1)) as u16;
++                    let step = (
++                        w.0.saturating_mul(reps).min(INF - 1),
++                        w.1.saturating_mul(reps).min(INF - 1),
++                    );
++                    add(at(ip + 2), step)
++                }
++                Insn::StartOfLine { .. }
++                | Insn::EndOfLine { .. }
++                | Insn::WordBoundary { .. }
++                | Insn::WordBoundaryUnicodeICase { .. }
++                | Insn::BeginCaptureGroup(_)
++                | Insn::EndCaptureGroup(_)
++                | Insn::ResetCaptureGroup(_)
++                | Insn::BackRef { .. } => at(ip + 1),
++                &Insn::Jump { target } => at(target as IP),
++                &Insn::Alt { secondary } => min_pair(at(ip + 1), at(secondary as IP)),
++                Insn::EnterLoop(LoopFields {
++                    min_iters: 0, exit, ..
++                }) => min_pair(at(ip + 1), at(*exit as IP)),
++                Insn::EnterLoop(_) => at(ip + 1),
++                &Insn::LoopAgain { begin } => match insns.get(begin as IP) {
++                    Some(Insn::EnterLoop(fields)) => at(fields.exit as IP),
++                    _ => (0, 0),
++                },
++                &Insn::Lookahead { continuation, .. }
++                | &Insn::Lookbehind { continuation, .. } => at(continuation as IP),
++                insn => match char_width(re, insn) {
++                    Some(w) => add(at(ip + 1), w),
++                    None => (0, 0),
++                },
++            };
++            if mins[ip] != next {
++                mins[ip] = next;
++                changed = true;
++            }
++        }
++        if !changed {
++            let (c, u) = mins[0];
++            return if c == INF { (0, 0) } else { (c, u) };
++        }
++    }
++    (0, 0)
++}
++
+ /// \return the characters an instruction consumes, or None if it does not match one character.
+ /// The ASCII part is exact.
+ pub(crate) fn consumed(re: &CompiledRegex, insn: &Insn) -> Option<NextSet> {
+@@ -305,6 +417,12 @@ pub struct Starts {
+
+     /// The multi-position start scanner, built on first forward scan.
+     scanner: LazyScanner,
++
++    /// Minimum number of code points in any match.
++    min_chars: u16,
++
++    /// Minimum number of UTF-16 code units in any match.
++    min_utf16: u16,
+ }
+
+ impl Starts {
+@@ -314,12 +432,24 @@ impl Starts {
+         let needle = needle.or_else(|| later.as_bytes().map(Needle::Two));
+         let needle = needle.or_else(|| later.as_bytes().map(Needle::Three));
+         let prefix = literal_prefix(re);
++        let (min_chars, min_utf16) = min_match_len(re);
+         Self {
+             first: sets[0],
+             later,
+             needle,
+             literal: (prefix.len() > 1).then(|| Box::new(Finder::new(&prefix).into_owned())),
+             scanner: LazyScanner::new(),
++            min_chars,
++            min_utf16,
++        }
++    }
++
++    #[inline(always)]
++    fn min_rem<Input: InputIndexer>(&self) -> usize {
++        if Input::IS_UTF16 {
++            self.min_utf16 as usize
++        } else {
++            self.min_chars as usize
+         }
+     }
+
+@@ -344,6 +474,11 @@ impl Starts {
+         pos: Input::Position,
+         sticky: bool,
+     ) -> Result<Input::Position, Input::Position> {
++        let end = input.right_end();
++        let min_rem = self.min_rem::<Input>();
++        if end - pos < min_rem {
++            return Err(end);
++        }
+         if sticky {
+             return self.allow(input, pos).then_some(pos).ok_or(pos);
+         }
+@@ -370,6 +505,10 @@ impl Starts {
+         mut pos: Input::Position,
+     ) -> Result<Input::Position, Input::Position> {
+         let end = input.right_end();
++        let min_rem = self.min_rem::<Input>();
++        if end - pos < min_rem {
++            return Err(end);
++        }
+         if Input::ONLY_ASCII && self.later.ascii == [0; 4] && !self.later.end {
+             return Err(end);
+         }
+@@ -401,6 +540,9 @@ impl Starts {
+             }
+         }
+         loop {
++            if end - pos < min_rem {
++                return Err(end);
++            }
+             let mut after = pos;
+             let next = input.next_right(&mut after).map(ElementType::as_u32);
+             if self.later.allows(next) {
+@@ -453,6 +595,8 @@ impl Default for Hints {
+                 needle: None,
+                 literal: None,
+                 scanner,
++                min_chars: 0,
++                min_utf16: 0,
+             },
+             brackets: Vec::new(),
+             choice_at: Vec::new(),
+diff --git a/src/hints_scan.rs b/src/hints_scan.rs
+index 993f34a..dca1288 100644
+--- a/src/hints_scan.rs
++++ b/src/hints_scan.rs
+@@ -285,7 +285,7 @@ fn build_anchor(pos_sets: [NextSet; ANCHOR_DEPTH]) -> Option<AnchorScan> {
+     } else {
+         None
+     };
+-    let prefix_ascii_only = (0..min_len).all(|k| !pos_sets[k].other);
++    let prefix_ascii_only = (0..min_len).all(|k| pos_sets[k].other == 0);
+     Some(AnchorScan {
+         offset: offset as u8,
+         kind,
+@@ -379,7 +379,7 @@ fn build_table(re: &CompiledRegex) -> Option<TableScan> {
+                     tables[s][c] |= bit;
+                 }
+             }
+-            if sets[s].other {
++            if sets[s].other != 0 {
+                 for slot in &mut tables[s][128..256] {
+                     *slot |= bit;
+                 }
+diff --git a/src/indexing.rs b/src/indexing.rs
+index 78a5827..a12939f 100644
+--- a/src/indexing.rs
++++ b/src/indexing.rs
+@@ -63,6 +63,9 @@ where
+     /// True when every character is exactly one code unit (`AsciiInput` and `Ucs2Input`).
+     const FIXED_WIDTH: bool = false;
+
++    /// True when characters are stored as UTF-16 code units rather than single code points.
++    const IS_UTF16: bool = false;
++
+     /// Remaining bytes from `pos` to `right_end()`, when `CODE_UNITS_ARE_BYTES` is true.
+     #[inline(always)]
+     fn tail_bytes(&self, _pos: Self::Position) -> Option<&[u8]> {
+@@ -944,6 +947,7 @@ impl<'a> InputIndexer for Utf16Input<'a> {
+     const CODE_UNITS_ARE_BYTES: bool = false;
+     const ONLY_ASCII: bool = false;
+     const FIXED_WIDTH: bool = false;
++    const IS_UTF16: bool = true;
+
+     #[inline(always)]
+     fn unicode(&self) -> bool {
+diff --git a/src/scm.rs b/src/scm.rs
+index c39b147..03f102d 100644
+--- a/src/scm.rs
++++ b/src/scm.rs
+@@ -62,6 +62,7 @@ impl<Input: InputIndexer, Dir: Direction> SingleCharMatcher<Input, Dir> for Brac
+         match cursor::next(input, dir, pos) {
+             Some(c) => match self.ascii {
+                 Some(set) if c.as_u32() < 128 => set.allows(Some(c.as_u32())),
++                Some(set) if !set.allows(Some(c.as_u32())) => false,
+                 _ => Input::CharProps::bracket(self.bc, c),
+             },
+             _ => false,
+@@ -243,6 +244,7 @@ impl<'a> LoopBody<'a> {
+             };
+             let accepted = match self.ascii {
+                 Some(set) if c < 128 => set.allows(Some(c)),
++                Some(set) if !set.allows(Some(c)) => false,
+                 _ => self.accepts_any(c),
+             };
+             if !accepted {
