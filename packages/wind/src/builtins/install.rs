@@ -148,11 +148,28 @@ pub fn install_bootstrap_realm(
     let mut intrinsics = install_all(vm, host, intrinsics);
     crate::vm::install_host_classes(vm, host, &mut intrinsics);
     crate::vm::mark_shortcuts(vm);
+    capture_to_primitive_intrinsics(vm, &mut intrinsics);
     vm.chunks.mark_builtins();
     vm.installing_builtins = false;
     vm.intrinsics = intrinsics;
     let _ = super::array::array_species_is_default(vm);
     Ok(intrinsics)
+}
+
+fn capture_to_primitive_intrinsics(vm: &mut Vm, intrinsics: &mut Intrinsics) {
+    if let Some(obj_proto) = intrinsics.object_proto {
+        intrinsics.object_value_of = super::object::own_entry(vm, obj_proto, Atom::VALUE_OF)
+            .and_then(|entry| entry.value.as_object());
+        intrinsics.object_to_string = super::object::own_entry(vm, obj_proto, Atom::TO_STRING)
+            .and_then(|entry| entry.value.as_object());
+    }
+    if let Some(arr_proto) = intrinsics.array_proto {
+        let join_atom = vm.atoms.intern("join");
+        intrinsics.array_to_string = super::object::own_entry(vm, arr_proto, Atom::TO_STRING)
+            .and_then(|entry| entry.value.as_object());
+        intrinsics.array_join = super::object::own_entry(vm, arr_proto, join_atom)
+            .and_then(|entry| entry.value.as_object());
+    }
 }
 
 /// Installs all extended builtin namespaces on top of the bootstrap realm.
