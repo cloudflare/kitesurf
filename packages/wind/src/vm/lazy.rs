@@ -141,6 +141,7 @@ pub(super) fn lazy_op(vm: &mut Vm, lazy_id: u32, instr_pc: u32) -> bool {
     let Some(chunk) = vm.top_frame().map(|frame| frame.chunk()) else {
         return false;
     };
+    vm.heap.strings.clear_large_view();
     match compile_lazy_at(vm, lazy_id, chunk) {
         Ok(()) => {
             super::call::restart_frame(vm);

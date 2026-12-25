@@ -228,6 +228,42 @@ fn ensure_arena_room_clears_old_bytes_for_multiple_imminent_arenas() {
     assert_ne!(heap.cells.as_ptr(), before);
 }
 
+#[cfg(not(feature = "gc_zeal"))]
+#[test]
+fn large_view_clears_on_table_growth_and_arena_room_checks() {
+    let mut heap = Heap::new();
+    let medium_bytes = vec![0xe9; 256 * 1024];
+    let large_bytes = vec![0xe9; 512 * 1024];
+    let medium = heap.strings.intern_latin1(&medium_bytes);
+    let large = heap.strings.intern_latin1(&large_bytes);
+    let cache = |heap: &mut Heap, id| {
+        heap.strings.with_view(id, false, |view| match view {
+            crate::string::TextView::Wide(units) => units.len(),
+            crate::string::TextView::Ascii(_) => 0,
+        })
+    };
+    // Views below 1 MiB (512K UTF-16 units) stay cached across page opens and table growth.
+    // Otherwise medium regex subjects would re-widen repeatedly in tight loops.
+    assert_eq!(cache(&mut heap, medium), 256 * 1024);
+    heap.ensure_arena_room();
+    assert!(!heap.strings.view_is_empty());
+    let needed = heap.cells.capacity() - heap.cells.len() + 1;
+    heap.reserve_granules(needed);
+    assert!(!heap.strings.view_is_empty());
+
+    // Views of at least 1 MiB clear on both `ensure_arena_room` and `reserve_granules`.
+    // Clearing before arena or table growth keeps multi-MiB caches from pinning `cells`.
+    assert_eq!(cache(&mut heap, large), 512 * 1024);
+    assert!(!heap.strings.view_is_empty());
+    heap.ensure_arena_room();
+    assert!(heap.strings.view_is_empty());
+
+    assert_eq!(cache(&mut heap, large), 512 * 1024);
+    let needed = heap.cells.capacity() - heap.cells.len() + 1;
+    heap.reserve_granules(needed);
+    assert!(heap.strings.view_is_empty());
+}
+
 #[test]
 fn inline_i32_and_inline_value_storage_and_transitions() {
     fn kind_of(engine: &mut Engine, source: &str) -> ElementsKind {

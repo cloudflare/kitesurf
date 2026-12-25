@@ -105,6 +105,10 @@ impl ViewCache {
 /// also stops short tokens from evicting the long subject they were cut from.
 const CACHED_LENGTH: usize = 128;
 
+/// Threshold above which a cached widened regex view is treated as large (1 MiB in UTF-16).
+/// Medium subjects like 512 KiB stylesheets stay cached while multi-MiB views are evicted early.
+const LARGE_VIEW_UNITS: usize = 512 * 1024;
+
 pub(super) fn alloc_shared_slot(shared: &mut Vec<Option<SourceText>>, text: SourceText) -> u32 {
     if let Some(slot) = shared.iter().position(Option::is_none) {
         shared[slot] = Some(text);
@@ -198,8 +202,17 @@ impl StringArena {
     }
 
     #[cfg(test)]
-    pub(super) fn view_is_empty(&self) -> bool {
+    pub(crate) fn view_is_empty(&self) -> bool {
         self.view.units.is_empty()
+    }
+
+    /// Drops a cached widened regex view of at least 1 MiB (512K UTF-16 units) so multi-MiB
+    /// caches neither pin the cell table nor crowd low heap ahead of arena or slab allocations.
+    #[inline]
+    pub(crate) fn clear_large_view(&mut self) {
+        if self.view.units.len() >= LARGE_VIEW_UNITS {
+            self.view = ViewCache::default();
+        }
     }
 
     #[cold]
@@ -762,6 +775,49 @@ mod tests {
         let second = arena.intern_latin1(&[0xe8; CACHED_LENGTH]);
         assert_eq!(first, second);
         assert_eq!(text(&mut arena, second, false).1, [0xe8; CACHED_LENGTH]);
+    }
+
+    #[test]
+    fn clear_large_view_drops_only_views_at_or_above_threshold() {
+        let mut arena = StringArena::new();
+        let medium_bytes = vec![0xe9; LARGE_VIEW_UNITS / 2];
+        let medium = arena.intern_latin1(&medium_bytes);
+        let medium_addr = address(&mut arena, medium);
+        arena.clear_large_view();
+        assert!(!arena.view_is_empty());
+        assert_eq!(address(&mut arena, medium), medium_addr);
+
+        let large_bytes = vec![0xe9; LARGE_VIEW_UNITS];
+        let large_latin1 = arena.intern_latin1(&large_bytes);
+        let len = arena.with_view(large_latin1, false, |view| match view {
+            TextView::Wide(units) => units.len(),
+            TextView::Ascii(_) => 0,
+        });
+        assert_eq!(len, LARGE_VIEW_UNITS);
+        assert!(!arena.view_is_empty());
+        arena.clear_large_view();
+        assert!(arena.view_is_empty());
+        let rebuilt = arena.with_view(large_latin1, false, |view| match view {
+            TextView::Wide(units) => (units.len(), units[0], units[LARGE_VIEW_UNITS - 1]),
+            TextView::Ascii(_) => (0, 0, 0),
+        });
+        assert_eq!(rebuilt, (LARGE_VIEW_UNITS, 0x00e9, 0x00e9));
+
+        let wide_src = "a".repeat(LARGE_VIEW_UNITS - 1) + "\u{20AC}";
+        let large_wide = arena.intern_str(&wide_src);
+        let tail = arena.with_view(large_wide, false, |view| match view {
+            TextView::Wide(units) => (units.len(), units[LARGE_VIEW_UNITS - 1]),
+            TextView::Ascii(_) => (0, 0),
+        });
+        assert_eq!(tail, (LARGE_VIEW_UNITS, 0x20AC));
+        assert!(!arena.view_is_empty());
+        arena.clear_large_view();
+        assert!(arena.view_is_empty());
+        let rebuilt_wide = arena.with_view(large_wide, false, |view| match view {
+            TextView::Wide(units) => (units.len(), units[0], units[LARGE_VIEW_UNITS - 1]),
+            TextView::Ascii(_) => (0, 0, 0),
+        });
+        assert_eq!(rebuilt_wide, (LARGE_VIEW_UNITS, u16::from(b'a'), 0x20AC));
     }
 
     #[test]
