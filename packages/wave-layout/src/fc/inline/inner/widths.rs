@@ -251,6 +251,87 @@ fn intrinsic_widths<const RARE: bool>(
 }
 
 #[inline(never)]
+fn plaintext_root(doc: &Document, nodes: &[NodeId], container: Option<NodeId>) -> bool {
+    let root = nodes
+        .first()
+        .and_then(|&node| doc.links(node))
+        .and_then(|links| links.parent)
+        .or(container);
+    matches!(
+        computed_unicode_bidi(Some(doc), root),
+        UnicodeBidi::Plaintext
+    )
+}
+
+#[inline(never)]
+fn push_node_stack(s: &mut InlineScratch, nodes: &[NodeId], text_style: StyleId) {
+    s.dom_stack.extend(
+        nodes
+            .iter()
+            .rev()
+            .map(|&node| DomVisit::Enter(node, text_style, 0.0, 0.0, BaselineShift::default())),
+    );
+}
+
+#[cold]
+#[inline(never)]
+fn push_piece_stack(
+    ctx: &mut LayoutCtx<'_>,
+    s: &mut InlineScratch,
+    container: Option<NodeId>,
+    pieces: &[Piece],
+    after: bool,
+    reverse: bool,
+) -> Option<()> {
+    let count = pieces.len();
+    for step in 0..count {
+        let index = if reverse { count - 1 - step } else { step };
+        let piece = &pieces[index];
+        if Some(piece.node) == container && piece.after == after {
+            let sid = ctx.boxes.style_id_for_computed(piece.style)?;
+            s.dom_stack.push(DomVisit::Piece(index as u32, sid));
+        }
+    }
+    Some(())
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_pending(
+    items: &mut [Item],
+    doc: &Document,
+    style: &BoxStyle,
+    space: &ConstraintSpace,
+    answer: &mut dyn FnMut(NodeId, &ConstraintSpace) -> Option<(f32, f32)>,
+) -> Option<()> {
+    let atomic_space = ConstraintSpace {
+        pct_inline: None,
+        available: crate::geometry::LogicalSize {
+            inline: f32::INFINITY,
+            ..space.available
+        },
+        ..space.clone()
+    };
+    for item in items.iter_mut() {
+        if let Item::Pending(_, owner, _, _, _) = *item {
+            let node = owner?;
+            let (min, max) = answer(node, &atomic_space)?;
+            let break_after = doc
+                .links(node)
+                .and_then(|links| links.parent)
+                .and_then(|parent| {
+                    doc.with_computed_style(parent, |cv| {
+                        extract_box_style(cv).white_space.allows_wrap()
+                    })
+                })
+                .unwrap_or_else(|| style.white_space.allows_wrap());
+            *item = super::atomic_item(min, max, break_after);
+        }
+    }
+    Some(())
+}
+
+#[inline(never)]
 fn full_widths(
     text: &mut TextContext,
     boxes: &mut BoxTree,
@@ -274,33 +355,14 @@ fn full_widths(
     let mut s = scratch.take().unwrap_or_else(new_inline_scratch);
     s.clear_for_pass();
     s.central_baseline = style.uses_central_baseline();
-    let root = nodes
-        .first()
-        .and_then(|&node| doc.links(node))
-        .and_then(|links| links.parent)
-        .or(container);
-    let plaintext = matches!(
-        computed_unicode_bidi(Some(doc), root),
-        UnicodeBidi::Plaintext
-    );
+    let plaintext = plaintext_root(doc, nodes, container);
     let mut ctx = LayoutCtx::new(Some(doc), boxes, text, fragments, cache);
-    for (index, piece) in pieces.iter().enumerate() {
-        if Some(piece.node) == container && piece.after {
-            let sid = ctx.boxes.style_id_for_computed(piece.style)?;
-            s.dom_stack.push(DomVisit::Piece(index as u32, sid));
-        }
+    if !pieces.is_empty() {
+        push_piece_stack(&mut ctx, &mut s, container, pieces, true, false)?;
     }
-    s.dom_stack.extend(
-        nodes
-            .iter()
-            .rev()
-            .map(|&node| DomVisit::Enter(node, text_style, 0.0, 0.0, BaselineShift::default())),
-    );
-    for (index, piece) in pieces.iter().enumerate().rev() {
-        if Some(piece.node) == container && !piece.after {
-            let sid = ctx.boxes.style_id_for_computed(piece.style)?;
-            s.dom_stack.push(DomVisit::Piece(index as u32, sid));
-        }
+    push_node_stack(&mut s, nodes, text_style);
+    if !pieces.is_empty() {
+        push_piece_stack(&mut ctx, &mut s, container, pieces, false, true)?;
     }
     let mode = WritingMode::HorizontalTb;
     let quirks = doc.quirks_mode() != style::context::QuirksMode::NoQuirks;
@@ -315,34 +377,13 @@ fn full_widths(
         plaintext,
         style.direction == Direction::Rtl,
     );
-    let atomic_space = ConstraintSpace {
-        pct_inline: None,
-        available: crate::geometry::LogicalSize {
-            inline: f32::INFINITY,
-            ..space.available
-        },
-        ..space.clone()
-    };
-    for item in s.items.iter_mut() {
-        if let Item::Pending(_, owner, _, _, _) = *item {
-            let Some(node) = owner else {
-                *scratch = Some(s);
-                return None;
-            };
-            let Some((min, max)) = answer(node, &atomic_space) else {
-                *scratch = Some(s);
-                return None;
-            };
-            let break_after = doc
-                .links(node)
-                .and_then(|links| links.parent)
-                .and_then(|parent| {
-                    doc.with_computed_style(parent, |cv| {
-                        extract_box_style(cv).white_space.allows_wrap()
-                    })
-                })
-                .unwrap_or_else(|| style.white_space.allows_wrap());
-            *item = super::atomic_item(min, max, break_after);
+    if s.items
+        .iter()
+        .any(|item| matches!(item, Item::Pending(_, _, _, _, _)))
+    {
+        if resolve_pending(&mut s.items, doc, style, space, answer).is_none() {
+            *scratch = Some(s);
+            return None;
         }
     }
     if s.items

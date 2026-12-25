@@ -1783,10 +1783,11 @@ fn simple_non_ascii(ch: char) -> bool {
 /// and whether it holds CJK characters. One class pass over non-ASCII text.
 fn simple_text(
     text: &str,
+    ascii: bool,
     prev: Option<Punct>,
     rtl: &mut bool,
 ) -> (bool, bool, Option<Punct>, bool) {
-    if text.is_ascii() {
+    if ascii {
         return (true, false, None, false);
     }
     simple_text_non_ascii(text, prev, rtl)
@@ -3065,8 +3066,9 @@ fn push_text_run(
     base: BaselineShift,
     node: Option<NodeId>,
 ) -> Result<(), u8> {
+    let ascii = raw.is_ascii();
     let (simple, pair, last_punct, cjk) =
-        simple_text(raw, quick.text_prev_punct, &mut quick.text_rtl);
+        simple_text(raw, ascii, quick.text_prev_punct, &mut quick.text_rtl);
     quick.text_prev_punct = last_punct;
     if !simple {
         return Err(R_WORD_NONASCII);
@@ -3079,7 +3081,8 @@ fn push_text_run(
     quick.punct_para |= pair;
     let trims = !quick.text_seen || quick.text_prior_space;
     let start = flow.len();
-    if !white_space.collapses_spaces() && tab_refused(raw) {
+    let tab_refused_fn: fn(&str) -> bool = tab_refused;
+    if !white_space.collapses_spaces() && std::hint::black_box(tab_refused_fn)(raw) {
         return Err(R_TAB);
     }
     collapse_whitespace_into_ascii_flag(raw, white_space, trims, flow);
@@ -3087,10 +3090,10 @@ fn push_text_run(
     if len == 0 {
         return Ok(());
     }
-    quick.text_prior_space = flow[start..].ends_with(' ');
+    quick.text_prior_space = flow.ends_with(' ');
     quick.text_seen = true;
     let lang = match node {
-        Some(node) if cjk || !raw.is_ascii() => text_lang(quick, doc, node, cjk, raw),
+        Some(node) if cjk || !ascii => text_lang(quick, doc, node, cjk, raw),
         _ => 0,
     };
     events.push(Event::Text {
@@ -4877,6 +4880,18 @@ struct LineState {
     wrap_shown: bool,
 }
 
+impl LineState {
+    fn reset(&mut self) {
+        self.first = (f32::NAN, f32::NAN);
+        self.last = (f32::NAN, f32::NAN);
+        self.block = 0.0;
+        self.count = 0;
+        self.atomic_seen = 0;
+        self.lo = 0.0;
+        self.hi = f32::INFINITY;
+    }
+}
+
 /// Add one item that is not plain text to the line's alignment groups.
 #[cold]
 #[inline(never)]
@@ -5072,14 +5087,19 @@ fn finish_lines<I: QItemSource + ?Sized>(
             width_lo = width_lo.max(widest);
         }
     }
+    let (scroll, ink) = if count == 0 {
+        (PhysicalRect::default(), PhysicalRect::default())
+    } else {
+        (state.scroll, state.ink)
+    };
     Lines {
         height,
         count,
         first: state.first,
         last: state.last,
         widths: [width_lo, width_hi],
-        scroll: state.scroll,
-        ink: state.ink,
+        scroll,
+        ink,
     }
 }
 
@@ -5523,10 +5543,7 @@ fn break_lines<I: QItemSource + ?Sized>(
     mut atoms: Option<AtomicOut<'_, '_>>,
     state: &mut LineState,
 ) -> Lines {
-    *state = LineState::default();
-    state.first = (f32::NAN, f32::NAN);
-    state.last = (f32::NAN, f32::NAN);
-    state.hi = f32::INFINITY;
+    state.reset();
     let len = items.item_count();
     let closing_start = closing_start(items);
     let strut = cfg.strut_height.max(0.0);
@@ -5579,10 +5596,7 @@ fn break_lines<I: QItemSource + ?Sized>(
 /// Break and finish a plain paragraph without float bands, alignment groups or atomics.
 #[inline(never)]
 fn break_lines_para_plain(items: &ParaView, cfg: &LineCfg<'_>, state: &mut LineState) -> Lines {
-    *state = LineState::default();
-    state.first = (f32::NAN, f32::NAN);
-    state.last = (f32::NAN, f32::NAN);
-    state.hi = f32::INFINITY;
+    state.reset();
     let len = items.len;
     let closing_start = closing_start(items);
     let strut = cfg.strut_height.max(0.0);
