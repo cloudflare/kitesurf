@@ -540,6 +540,8 @@ fn apply_lazy_options(vm: &mut Vm, lazy: crate::compiler::lazy_store::LazyPolicy
     let force = lazy.force;
     if force {
         vm.enable_lazy_compilation_forced();
+    } else if cfg!(feature = "preparse_all") {
+        vm.enable_lazy_compilation(1);
     } else if lazy.min_bytes > 0 {
         vm.enable_lazy_compilation(lazy.min_bytes);
     }

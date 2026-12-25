@@ -185,7 +185,8 @@ fn large_deferred_function_preparses_nested_children_and_runs_captures() {
     // Created: outer, big, unused (3); compiled: outer and big (2); small stays eager.
     assert_eq!(engine.eval_script(&source).expect("eval"), "30|90");
     let (created, compiled, _) = engine.realm().vm.lazy_run_stats();
-    assert_eq!((created, compiled), (3, 2));
+    let small_too = u64::from(cfg!(feature = "preparse_all"));
+    assert_eq!((created, compiled), (3 + small_too, 2 + small_too));
 
     let mut forced = crate::Engine::new().expect("forced");
     forced.realm_mut().vm.enable_lazy_compilation_forced();

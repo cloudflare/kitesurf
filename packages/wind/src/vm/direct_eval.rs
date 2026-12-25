@@ -511,10 +511,10 @@ pub(crate) fn indirect_eval(
     let lazy = vm.lazy_enabled
         && !vm.installing_builtins
         && !decode_surrogates
-        && source.as_str().len() >= MIN_LAZY_EVAL_SOURCE;
+        && (cfg!(feature = "preparse_all") || source.as_str().len() >= MIN_LAZY_EVAL_SOURCE);
     let preparse_min_bytes = if !lazy {
         0
-    } else if vm.lazy_policy.force {
+    } else if vm.lazy_policy.force || cfg!(feature = "preparse_all") {
         1
     } else {
         vm.lazy_policy.min_bytes
@@ -705,10 +705,10 @@ fn prepare_direct_eval(
     let lazy = vm.lazy_enabled
         && !vm.installing_builtins
         && !decode_surrogates
-        && source.as_str().len() >= min_source;
+        && (cfg!(feature = "preparse_all") || source.as_str().len() >= min_source);
     let preparse_min_bytes = if !lazy {
         0
-    } else if vm.lazy_policy.force {
+    } else if vm.lazy_policy.force || cfg!(feature = "preparse_all") {
         1
     } else {
         vm.lazy_policy.min_bytes
