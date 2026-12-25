@@ -705,7 +705,7 @@ fn swap_roundtrip_determinism_and_crc_corruption() {
     );
     let decoded = deserialize_chunk(&bytes).expect("decode");
     assert_eq!(decoded.name, body.name);
-    assert_eq!(decoded.flags.0, body.flags.0);
+    assert_eq!(decoded.flags.0, body.flags.0 & !ChunkFlags::SCAN_MASK);
     assert_eq!(decoded.param_count, body.param_count);
     assert_eq!(decoded.max_regs, body.max_regs);
     assert_eq!(decoded.code, body.code);

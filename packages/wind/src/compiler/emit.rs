@@ -15,6 +15,7 @@ use smallvec::SmallVec;
 use crate::atom::Atom;
 use crate::compiler::buffers::BufferPool;
 use crate::compiler::bytecode::*;
+use crate::compiler::bytecode::entry;
 use crate::compiler::scope::analysis::Facts;
 use crate::compiler::scope::{Binding, BindingKind, ScopeFrame, UpvalueCache};
 use crate::compiler::verify::verify_chunk_inner;
@@ -125,6 +126,7 @@ pub(crate) struct FuncCtx {
     pub locals: crate::compiler::local_facts::LocalFacts,
     pub name: Atom,
     pub flags: u16,
+    pub scan_bits: u8,
     pub param_count: u16,
     /// How many arguments stay in their registers because no `arguments` object exists before a
     /// call needs it, or 0 when the function starts by making one.
@@ -209,6 +211,7 @@ impl FuncCtx {
             locals: Default::default(),
             name,
             flags: 0,
+            scan_bits: 0,
             param_count: 0,
             kept_arguments: 0,
             arguments_length_reg: None,
@@ -443,11 +446,17 @@ impl<'a> Compiler<'a> {
 
     #[inline]
     pub(crate) fn emit_abc(&mut self, op: Opcode, a: u8, b: u8, c: u8, span: Span) {
+        if matches!(op, Opcode::KeepArguments | Opcode::ApplyArguments) {
+            self.funcs[self.cur].scan_bits |= entry::SCAN_EXTRA_ARGS;
+        }
         self.emit_op(encode_abc(op, a, b, c), span);
     }
 
     #[inline]
     pub(crate) fn emit_abx(&mut self, op: Opcode, a: u8, bx: u16, span: Span) {
+        if matches!(op, Opcode::KeepArguments | Opcode::ApplyArguments) {
+            self.funcs[self.cur].scan_bits |= entry::SCAN_EXTRA_ARGS;
+        }
         self.emit_op(encode_abx(op, a, bx), span);
     }
 
@@ -464,6 +473,21 @@ impl<'a> Compiler<'a> {
     /// Emits a two-word `Ext` instruction: header and payload.
     #[inline]
     pub(crate) fn emit_ext(&mut self, op: ExtOp, arg0: u16, payload: u32, span: Span) {
+        let bits = match op {
+            ExtOp::Await => entry::SCAN_AWAIT,
+            ExtOp::CallDirectEval => entry::SCAN_NEW_TARGET | entry::SCAN_EXTRA_ARGS,
+            ExtOp::GetNewTarget | ExtOp::SuperConstruct => entry::SCAN_NEW_TARGET,
+            ExtOp::CreateArguments
+            | ExtOp::RestParams
+            | ExtOp::GetArgumentsLength
+            | ExtOp::GetArgument
+            | ExtOp::CallSpread
+            | ExtOp::ConstructSpread => entry::SCAN_EXTRA_ARGS,
+            _ => 0,
+        };
+        if bits != 0 {
+            self.funcs[self.cur].scan_bits |= bits;
+        }
         let header = encode_abx(Opcode::Ext, op as u8, arg0);
         self.emit_op(header, span);
         self.emit(payload, span);
@@ -971,6 +995,8 @@ impl<'a> Compiler<'a> {
             crate::compiler::verify::fuse_superinstructions(&mut body, &mut self.scratch_jump);
         }
         verify_chunk_inner(&body)?;
+        debug_assert_eq!(entry::scan_code(&body.code), Some(f.scan_bits));
+        body.flags.0 |= entry::flags_from_scan(f.scan_bits);
         let parent = f.parent;
         let text_span = f.text_span;
         if self.spare_funcs.len() < 2 && f.is_worth_keeping() {

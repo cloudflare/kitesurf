@@ -206,38 +206,45 @@ impl Program {
             c.private_scopes.push(privates);
             c.private_epoch = c.private_epoch.wrapping_add(1);
         }
-        c.push_func(None, false, false, Atom::INVALID);
-        c.ctx_mut().class_init = class_init;
-        c.ctx_mut().super_call = scope.super_call;
         let bindings = &scope.bindings;
-        let mut frame_depths: Vec<u8> = Vec::new();
-        let mut end = bindings.len();
-        while end > 0 {
-            let (depth, own) = (bindings[end - 1].depth, bindings[end - 1].own);
-            let mut start = end - 1;
-            while start > 0 && bindings[start - 1].depth == depth && bindings[start - 1].own == own
-            {
-                start -= 1;
+        let has_outer = !bindings.is_empty() || scope.total > 0 || class_init || scope.super_call;
+        if has_outer {
+            c.push_func(None, false, false, Atom::INVALID);
+            c.ctx_mut().class_init = class_init;
+            c.ctx_mut().super_call = scope.super_call;
+            let mut frame_depths: Vec<u8> = Vec::new();
+            let mut end = bindings.len();
+            while end > 0 {
+                let (depth, own) = (bindings[end - 1].depth, bindings[end - 1].own);
+                let mut start = end - 1;
+                while start > 0
+                    && bindings[start - 1].depth == depth
+                    && bindings[start - 1].own == own
+                {
+                    start -= 1;
+                }
+                c.push_scope_frame(0);
+                let frame_idx = c.funcs[0].scopes.len() - 1;
+                c.funcs[0].scopes[frame_idx].own_vars = own;
+                for binding in &bindings[start..end] {
+                    push_eval_binding(c, binding, binding_kind_from_eval(binding.kind))?;
+                }
+                frame_depths.push(depth);
+                end = start;
             }
-            c.push_scope_frame(0);
-            let frame_idx = c.funcs[0].scopes.len() - 1;
-            c.funcs[0].scopes[frame_idx].own_vars = own;
-            for binding in &bindings[start..end] {
-                push_eval_binding(c, binding, binding_kind_from_eval(binding.kind))?;
+            if !bindings.is_empty() {
+                c.ctx_mut().func_scope = 0;
             }
-            frame_depths.push(depth);
-            end = start;
+            for d in 1..=scope.total {
+                let frame = frame_depths.iter().filter(|&&dep| dep >= d).count();
+                c.funcs[0]
+                    .dynamic_scopes
+                    .push(DynamicScope { reg: 0, frame });
+            }
+            c.push_func(Some(0), strict, true, Atom::INVALID);
+        } else {
+            c.push_func(None, strict, false, Atom::INVALID);
         }
-        if !bindings.is_empty() {
-            c.ctx_mut().func_scope = 0;
-        }
-        for d in 1..=scope.total {
-            let frame = frame_depths.iter().filter(|&&dep| dep >= d).count();
-            c.funcs[0]
-                .dynamic_scopes
-                .push(DynamicScope { reg: 0, frame });
-        }
-        c.push_func(Some(0), strict, true, Atom::INVALID);
         c.ctx_mut().name = c.atom_eval;
         c.ctx_mut().eval.eval_script = Some(scope.script);
         c.ctx_mut().flags = if strict { ChunkFlags::STRICT } else { 0 };

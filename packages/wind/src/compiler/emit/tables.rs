@@ -79,6 +79,7 @@ impl FuncCtx {
             locals,
             name: ctx_name,
             flags,
+            scan_bits,
             param_count,
             kept_arguments,
             arguments_length_reg,
@@ -143,6 +144,7 @@ impl FuncCtx {
         *locals = Default::default();
         *ctx_name = name;
         *flags = 0;
+        *scan_bits = 0;
         *param_count = 0;
         *kept_arguments = 0;
         *arguments_length_reg = None;
