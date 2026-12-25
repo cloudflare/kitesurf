@@ -740,8 +740,13 @@ impl Parser<'_> {
             return Ok((body, strict, span, false, false));
         }
         let cp = self.checkpoint();
-        let skip_refs =
-            !self.is_module && !self.in_direct_eval && !self.ctx.in_arrow && self.lazy_depth == 2;
+        let skip_refs = !self.is_module
+            && !self.in_direct_eval
+            && !self.ctx.in_arrow
+            && !self.ctx.allow_super
+            && !(can_be_iife && name.is_some())
+            && self.lazy_depth == 2
+            && self.var_scopes.depth() == 2;
         let saved_lazy_depth = self.lazy_depth;
         if skip_refs {
             self.lazy_depth = 0;

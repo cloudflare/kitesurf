@@ -325,9 +325,9 @@ fn preparse_skips_class_and_object_methods_and_runs_lazily() {
     for i in [0, 1, 3] {
         let f = &prog.arena.functions[i];
         assert!(f.lazy.has(LazyBits::PREPARSED), "method {i}");
-        assert!(f.lazy.has(LazyBits::NO_REFS), "method {i}");
+        assert!(!f.lazy.has(LazyBits::NO_REFS), "method {i}");
         assert!(f.body.is_empty(), "method {i}");
-        assert!(free_names(&prog, f, &atoms).is_empty(), "method {i}");
+        assert_eq!(free_names(&prog, f, &atoms), ["ext"], "method {i}");
     }
     let ctor = &prog.arena.functions[2];
     assert!(!ctor.lazy.has(LazyBits::PREPARSED));
@@ -340,6 +340,69 @@ fn preparse_skips_class_and_object_methods_and_runs_lazily() {
         )
         .expect("run");
     assert_eq!(out, "12,11,13");
+}
+
+#[test]
+fn named_function_expression_methods_and_block_fns_avoid_spurious_captures() {
+    let src = "var plain = function f(a, b) { return a + b; };\n\
+        var recur = function r(n) { return n <= 1 ? 1 : n * r(n - 1); };\n\
+        class C { m(x) { return x + 1; } selfRef() { return C.name; } }\n\
+        { let unused = 99; var inBlock = function() { return 7; }; }";
+    let (prog, atoms) = parse_lazy(src, 1).expect("parse");
+    assert_eq!(prog.arena.functions.len(), 5);
+    let expected: [(&str, &[&str]); 5] = [
+        ("f", &[]),
+        ("r", &["r"]),
+        ("m", &[]),
+        ("selfRef", &["C"]),
+        ("inBlock", &[]),
+    ];
+    for (i, (name, names)) in expected.into_iter().enumerate() {
+        let f = &prog.arena.functions[i];
+        assert!(f.lazy.has(LazyBits::PREPARSED), "fn {name}");
+        assert!(!f.lazy.has(LazyBits::NO_REFS), "fn {name}");
+        assert_eq!(free_names(&prog, f, &atoms), names, "fn {name}");
+    }
+    let mut engine = forced_engine();
+    engine.eval_script(src).expect("run");
+    let method = engine
+        .eval_value("C.prototype.m")
+        .expect("method")
+        .as_object()
+        .expect("method object");
+    {
+        let vm = &mut engine.realm_mut().vm;
+        for name in ["plain", "inBlock"] {
+            let atom = vm.intern(name);
+            let id = vm
+                .global_binding(atom)
+                .expect(name)
+                .value
+                .as_object()
+                .expect("closure");
+            assert_eq!(
+                vm.heap.header(id).payload as u32,
+                0,
+                "{name} should have no ClosureData"
+            );
+        }
+        let chunk = crate::vm::upvalue::closure_chunk_of_id(vm, method).expect("method chunk");
+        let chunk = vm
+            .chunks
+            .get(chunk)
+            .expect("chunk")
+            .as_resident()
+            .expect("resident");
+        assert!(chunk.upvalues.is_empty(), "method should capture nothing");
+    }
+    assert_eq!(
+        engine
+            .eval_script(
+                "[plain(3, 4), recur(5), new C().m(4), new C().selfRef(), inBlock()].join(',')"
+            )
+            .expect("after"),
+        "7,120,5,C,7"
+    );
 }
 
 #[test]
