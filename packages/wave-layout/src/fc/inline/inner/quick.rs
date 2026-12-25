@@ -542,6 +542,10 @@ pub(super) struct QuickStyle {
     key_font: u32,
     key_weight: u32,
     key_prefix: u64,
+    /// Extents of the font of the cached prefix, so a hot call scans no metrics.
+    key_over: f32,
+    key_under: f32,
+    key_line_height: f32,
 }
 
 impl QuickStyle {
@@ -1514,6 +1518,9 @@ fn build_style(style: &BoxStyle, fonts: &FontRegistry, ok: bool) -> QuickStyle {
             key_font: 0,
             key_weight: 0,
             key_prefix: 0,
+            key_over: 0.0,
+            key_under: 0.0,
+            key_line_height: 0.0,
         };
     }
     let primary = resolve_style_font(fonts, style, None).map(|resolved| resolved.id);
@@ -1595,6 +1602,9 @@ fn build_style(style: &BoxStyle, fonts: &FontRegistry, ok: bool) -> QuickStyle {
         key_font: 0,
         key_weight: 0,
         key_prefix: 0,
+        key_over: 0.0,
+        key_under: 0.0,
+        key_line_height: 0.0,
     }
 }
 
@@ -1977,11 +1987,33 @@ fn fnv_segment(mut key: u64, bytes: &[u8]) -> u64 {
         word.copy_from_slice(chunk);
         key = (key ^ u64::from_le_bytes(word)).wrapping_mul(PRIME);
     }
-    let mut tail = [0u8; 8];
-    for (out, &byte) in tail.iter_mut().zip(chunks.remainder()) {
-        *out = byte;
+    (key ^ tail_word(chunks.remainder())).wrapping_mul(PRIME)
+}
+
+/// The little-endian word of the bytes of `tail`, which holds fewer than eight bytes. Building
+/// it from at most three loads keeps the byte loop out of the inlined hash, where it became a
+/// call to `memory.copy` that spilled every live local on each measured segment.
+#[inline]
+fn tail_word(tail: &[u8]) -> u64 {
+    let len = tail.len();
+    let mut word = 0u64;
+    let mut at = 0usize;
+    if len >= 4 {
+        if let Ok(head) = <&[u8; 4]>::try_from(&tail[..4]) {
+            word = u64::from(u32::from_le_bytes(*head));
+        }
+        at = 4;
     }
-    (key ^ u64::from_le_bytes(tail)).wrapping_mul(PRIME)
+    if len - at >= 2 {
+        if let Ok(pair) = <&[u8; 2]>::try_from(&tail[at..at + 2]) {
+            word |= u64::from(u16::from_le_bytes(*pair)) << (at * 8);
+        }
+        at += 2;
+    }
+    if let Some(&byte) = tail.get(at) {
+        word |= u64::from(byte) << (at * 8);
+    }
+    word
 }
 
 /// The hash of one style that the item cache key of a paragraph holds.
@@ -2221,26 +2253,26 @@ fn measure_segment(
         }
     };
     let font_key = if font < 0 { 0 } else { font as u32 + 1 };
-    let (known, anywhere, spacing_trim, shape_key) = (
-        qs.metrics.iter().find(|entry| entry.0 == font_key).copied(),
-        qs.anywhere,
-        qs.spacing_trim,
-        qs.shape_key,
-    );
+    let (anywhere, spacing_trim, shape_key) = (qs.anywhere, qs.spacing_trim, qs.shape_key);
     let generation = text.fonts.generation();
     let weight_bits = weight.to_bits();
-    let mut key = if qs.key_cached
+    let (mut key, over, under, line_height) = if qs.key_cached
         && qs.key_gen == generation
         && qs.key_font == font as u32
         && qs.key_weight == weight_bits
     {
-        qs.key_prefix
+        (qs.key_prefix, qs.key_over, qs.key_under, qs.key_line_height)
     } else {
-        key_prefix(qs, generation, shape_key, font, weight_bits)
-    };
-    let (over, under, line_height) = match known {
-        Some((_, over, under, line_height)) => (over, under, line_height),
-        None => segment_metrics(quick, text, boxes.style_by_id(style_id), qs_index, font_key),
+        let known = qs.metrics.iter().find(|entry| entry.0 == font_key).copied();
+        let (over, under, line_height) = match known {
+            Some((_, over, under, line_height)) => (over, under, line_height),
+            None => segment_metrics(text, boxes.style_by_id(style_id), &mut qs.metrics, font_key),
+        };
+        qs.key_over = over;
+        qs.key_under = under;
+        qs.key_line_height = line_height;
+        let key = key_prefix(qs, generation, shape_key, font, weight_bits);
+        (key, over, under, line_height)
     };
     key = fnv_segment(key, segment.as_bytes());
     // The same bytes keep or drop their trailing spaces, depending on the white-space mode.
@@ -2353,10 +2385,9 @@ fn key_with_context(mut key: u64, level: u8, context: ShapeContext<'_>) -> u64 {
 #[cold]
 #[inline(never)]
 fn segment_metrics(
-    quick: &mut Quick,
     text: &TextContext,
     style: &BoxStyle,
-    qs_index: u32,
+    metrics: &mut Vec<(u32, f32, f32, f32)>,
     font_key: u32,
 ) -> (f32, f32, f32) {
     let font_id = if font_key == 0 {
@@ -2364,14 +2395,9 @@ fn segment_metrics(
     } else {
         FontId::from_index(font_key - 1)
     };
-    let metrics = rounded_metrics(&text.fonts, font_id, style.font_size);
-    let extents = leading_extents(&metrics, style);
-    quick.style_list[qs_index as usize].metrics.push((
-        font_key,
-        extents.over,
-        extents.under,
-        extents.line_height,
-    ));
+    let rounded = rounded_metrics(&text.fonts, font_id, style.font_size);
+    let extents = leading_extents(&rounded, style);
+    metrics.push((font_key, extents.over, extents.under, extents.line_height));
     (extents.over, extents.under, extents.line_height)
 }
 
