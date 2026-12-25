@@ -193,21 +193,20 @@ fn match_ops_element<D: DomView>(
             return match_op(dom, node, first, ctx, cache.as_deref_mut())
                 && match_op(dom, node, second, ctx, cache.as_deref_mut());
         }
-        [first, SelectorOp::Combinator(Combinator::Child), last]
-            if !matches!(first, SelectorOp::Combinator(_))
+        [first, SelectorOp::Combinator(comb), last]
+            if matches!(comb, Combinator::Child | Combinator::Descendant)
+                && !matches!(first, SelectorOp::Combinator(_))
                 && !matches!(last, SelectorOp::Combinator(_)) =>
         {
-            return match_op(dom, node, first, ctx, cache.as_deref_mut())
-                && tree_parent(dom, node).is_some_and(|parent| {
+            if !match_op(dom, node, first, ctx, cache.as_deref_mut()) {
+                return false;
+            }
+            if matches!(comb, Combinator::Child) {
+                return tree_parent(dom, node).is_some_and(|parent| {
                     dom.is_element(parent) && match_op(dom, parent, last, ctx, cache.as_deref_mut())
                 });
-        }
-        [first, SelectorOp::Combinator(Combinator::Descendant), last]
-            if !matches!(first, SelectorOp::Combinator(_))
-                && !matches!(last, SelectorOp::Combinator(_)) =>
-        {
-            return match_op(dom, node, first, ctx, cache.as_deref_mut())
-                && match_chain(dom, node, &ops[2..], ctx, cache, tree_parent::<D>);
+            }
+            return match_chain(dom, node, &ops[2..], ctx, cache, tree_parent::<D>);
         }
         _ => {}
     }
@@ -314,7 +313,7 @@ fn match_op<D: DomView>(
     match op {
         SelectorOp::Universal => true,
         SelectorOp::Tag { name, ns } => match_tag(dom, node, name, *ns),
-        SelectorOp::Id(id) => dom.id_str(node) == Some(id.as_str()),
+        SelectorOp::Id(id) => dom.id_str(node).is_some_and(|actual| str_eq(actual, id)),
         SelectorOp::Class(class) => dom.has_class(node, class, false),
         SelectorOp::Attr(attr) => match_attr(dom, node, attr),
         SelectorOp::Pseudo(PseudoClass::Lang(lang)) => match_lang(dom, node, lang, cache),
@@ -324,7 +323,7 @@ fn match_op<D: DomView>(
             of: None,
         }) => anb.matches(nth_position(dom, node, *kind, cache)),
         SelectorOp::Pseudo(pseudo) => match_pseudo(dom, node, pseudo, ctx),
-        SelectorOp::Part(part) => dom.has_part(node, part),
+        SelectorOp::Part(part) => match_part(dom, node, part),
         SelectorOp::Is(list) => match list.as_slice() {
             [one] => match_single_branch(dom, node, one, ctx, cache),
             _ => matches_any(dom, node, list, ctx, cache.as_deref_mut()),
@@ -385,8 +384,15 @@ fn match_tag<D: DomView>(dom: &D, node: NodeId, name: &str, ns: NamespaceMatch) 
     if dom.is_html_document() {
         tag.eq_ignore_ascii_case(name)
     } else {
-        tag == name
+        str_eq(tag, name)
     }
+}
+
+/// Cold: `::part()` selectors are rare, so the part scan stays out of `match_op`.
+#[cold]
+#[inline(never)]
+fn match_part<D: DomView>(dom: &D, node: NodeId, part: &str) -> bool {
+    dom.has_part(node, part)
 }
 
 /// A one-branch `:is()`/`:where()` list; the outer selector already covers its presence.
@@ -739,11 +745,18 @@ fn match_nth<D: DomView>(
     anb.matches(index)
 }
 
+/// Compares the leading byte inline so a mismatch does not call `memcmp`.
+#[inline]
+fn str_eq(actual: &str, expected: &str) -> bool {
+    let (actual, expected) = (actual.as_bytes(), expected.as_bytes());
+    actual.len() == expected.len() && actual.first() == expected.first() && actual == expected
+}
+
 fn eq(actual: &str, expected: &str, ci: bool) -> bool {
     if ci {
         actual.eq_ignore_ascii_case(expected)
     } else {
-        actual == expected
+        str_eq(actual, expected)
     }
 }
 
@@ -779,17 +792,54 @@ fn attr_contains(actual: &str, expected: &str, ci: bool) -> bool {
 const SHORT_NEEDLE_MAX: usize = 32;
 
 fn contains_short(actual: &[u8], needle: &[u8]) -> bool {
-    let Some((first, rest)) = needle.split_first() else {
+    let Some((&first, rest)) = needle.split_first() else {
         return true;
     };
     let mut tail = actual;
-    while let Some((byte, after)) = tail.split_first() {
-        if byte == first && after.starts_with(rest) {
+    while let Some(index) = find_byte(tail, first) {
+        let Some((_, after)) = tail.split_at_checked(index) else {
+            return false;
+        };
+        let Some((_, rest_of_tail)) = after.split_first() else {
+            return false;
+        };
+        if starts_with_short(rest_of_tail, rest) {
             return true;
         }
-        tail = after;
+        tail = rest_of_tail;
     }
     false
+}
+
+/// Compares the leading byte inline so a mismatch does not call `memcmp`.
+#[inline]
+fn starts_with_short(actual: &[u8], rest: &[u8]) -> bool {
+    let Some((&first, tail)) = rest.split_first() else {
+        return true;
+    };
+    if actual.first() != Some(&first) {
+        return false;
+    }
+    if tail.is_empty() {
+        return true;
+    }
+    actual.get(1..).is_some_and(|after| after.starts_with(tail))
+}
+
+/// Finds the first `byte` in `haystack`, testing four bytes per step.
+fn find_byte(haystack: &[u8], byte: u8) -> Option<usize> {
+    let (chunks, tail) = haystack.as_chunks::<4>();
+    let repeated = u32::from_le_bytes([byte; 4]);
+    for (index, chunk) in chunks.iter().enumerate() {
+        let bits = u32::from_le_bytes(*chunk) ^ repeated;
+        let zero = bits.wrapping_sub(0x0101_0101) & !bits & 0x8080_8080;
+        if zero != 0 {
+            return Some(index * 4 + zero.trailing_zeros() as usize / 8);
+        }
+    }
+    tail.iter()
+        .position(|&candidate| candidate == byte)
+        .map(|index| chunks.len() * 4 + index)
 }
 
 #[cold]
@@ -900,9 +950,75 @@ mod tests {
             (AttrOp::Substring, "b", "abc", false, true),
             (AttrOp::Substring, "B", "abc", true, true),
             (AttrOp::Substring, "z", "abc", false, false),
+            (AttrOp::Substring, "", "abc", false, false),
+            (AttrOp::Prefix, "", "abc", false, false),
+            (AttrOp::Suffix, "", "abc", false, false),
+            (AttrOp::DashMatch, "", "abc", false, false),
+            (AttrOp::Includes, "", "a b", false, false),
+            (AttrOp::Includes, "b", "a\tb\nc", false, true),
+            (AttrOp::DashMatch, "en", "en-", false, true),
+            (AttrOp::Prefix, "abcdef", "abc", false, false),
+            (AttrOp::Suffix, "abcdef", "abc", false, false),
+            (AttrOp::Exact, "abc", "abd", false, false),
+            (AttrOp::Substring, "language-", "class-abc", false, false),
         ];
         for (op, expected, actual, ci, want) in cases {
             assert_eq!(eval_attr_matcher(op, expected, ci, actual), want);
         }
+    }
+
+    #[test]
+    fn short_needle_search_covers_chunk_edges_and_long_needles() {
+        assert!(contains_short(b"abcdefgh", b"abc") && contains_short(b"abcdefgh", b"h"));
+        assert!(contains_short(b"abcdefgh", b"efgh") && contains_short(b"aaaa", b"aaa"));
+        assert!(contains_short(b"", b"") && contains_short(b"abc", b""));
+        assert!(!contains_short(b"abcdefgh", b"abcdefghi") && !contains_short(b"abc", b"abcd"));
+        assert!(!contains_short(b"abcdefgh", b"bcdz") && !contains_short(b"", b"a"));
+        assert!(!contains_short(b"abcabcabc", b"cabd"));
+        let long = "needle-longer-than-the-short-limit-xyz";
+        let with_long = "a needle-longer-than-the-short-limit-xyz b";
+        assert!(attr_contains(with_long, long, false));
+        assert!(!attr_contains("short", long, false));
+        let haystack = b"abcdefghij";
+        for &byte in haystack {
+            let want = haystack.iter().position(|&b| b == byte);
+            assert_eq!(find_byte(haystack, byte), want);
+        }
+        assert_eq!(find_byte(b"ab\0cd", 0), Some(2));
+        assert_eq!(find_byte(&[0x80, 0x80, 0x01], 0x01), Some(2));
+        assert_eq!(find_byte(b"abc", b'z'), None);
+    }
+
+    #[test]
+    fn str_eq_matches_equality_including_empty_and_non_ascii() {
+        assert!(str_eq("", "") && str_eq("abc", "abc") && str_eq("é", "é"));
+        assert!(!str_eq("", "a") && !str_eq("abc", "abd") && !str_eq("abc", "ab"));
+        assert!(!str_eq("é", "è") && !str_eq("e\u{301}", "é"));
+    }
+
+    #[test]
+    fn combined_combinators_parts_and_ids_still_match() {
+        let mut dom = TestDom::new();
+        let outer = dom.create_element("div");
+        dom.set_attr(outer, "class", "wrap");
+        dom.set_attr(outer, "id", "main");
+        dom.append_child(dom.root(), outer);
+        let note = dom.create_element("p");
+        dom.set_attr(note, "class", "note");
+        dom.set_attr(note, "part", "label value");
+        dom.append_child(outer, note);
+        let inner = dom.create_element("em");
+        dom.append_child(note, inner);
+        let ctx = Ctx::default();
+        let check = |node, input| matches_selector(&dom, node, &parse(input), &ctx);
+        assert!(check(note, ".wrap > .note") && check(note, ".wrap .note"));
+        assert!(check(note, "p.note") && check(note, "#main > .note"));
+        assert!(check(note, "p::part(label)") && check(outer, "div#main"));
+        assert!(check(outer, ".wrap:has(> .note)") && check(note, "p::after"));
+        assert!(check(note, "div > p::after") && !check(inner, "p::after"));
+        assert!(!check(note, ".wrap > .miss") && !check(note, "#mains > .note"));
+        assert!(!check(note, "p::part(miss)") && !check(note, "div::part(label)"));
+        assert!(!check(outer, ".wrap:has(> .miss)") && !check(outer, "div#mains"));
+        assert!(!check(note, "span::after") && !check(note, "p + .note"));
     }
 }
