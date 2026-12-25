@@ -223,7 +223,8 @@ pub fn walk_expr(v: &mut dyn AstVisitor, arena: &AstArena, id: ExprId) {
         | ExprKind::Super
         | ExprKind::Identifier(_)
         | ExprKind::PrivateName(_)
-        | ExprKind::MetaProperty { .. } => {}
+        | ExprKind::MetaProperty { .. }
+        | ExprKind::ConstArray(_) => {}
         ExprKind::Array { elems } => {
             for elem in arena.array_elems(*elems) {
                 if let ArrayElem::Expr(expr) = elem {

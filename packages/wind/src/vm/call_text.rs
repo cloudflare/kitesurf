@@ -7,7 +7,7 @@
 use crate::atom::AtomTable;
 use crate::builtins::describe::{call_site_text, function_name, value_text};
 use crate::builtins::number_ops::number_to_string;
-use crate::compiler::bytecode::SourceText;
+use crate::compiler::bytecode::{ConstArray, SourceText};
 use crate::compiler::expr::unwrap_paren;
 use crate::error::{ErrorKind, JsError, Span, error_parts, error_wrap};
 use crate::parser::ast::{
@@ -216,6 +216,7 @@ impl Printer<'_> {
                 let text = self.text.get(span.start as usize..span.end as usize);
                 self.out.push_str(text.unwrap_or(UNNAMED));
             }
+            ExprKind::ConstArray(index) => self.const_array(index),
             ExprKind::Object { props } => {
                 self.out.push('{');
                 for _ in 0..props.len {
@@ -281,6 +282,30 @@ impl Printer<'_> {
             }
             _ => self.out.push_str(UNNAMED),
         }
+    }
+
+    fn const_array(&mut self, index: u32) {
+        self.out.push('[');
+        match &self.arena.const_arrays[index as usize] {
+            ConstArray::I32(items) => {
+                for (i, &value) in items.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push(',');
+                    }
+                    self.out.push_str(&number_to_string(f64::from(value), 10));
+                }
+            }
+            ConstArray::F64(items) => {
+                for (i, &value) in items.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push(',');
+                    }
+                    self.out.push_str(&number_to_string(value, 10));
+                }
+            }
+            ConstArray::Values(_) => self.out.push_str(UNNAMED),
+        }
+        self.out.push(']');
     }
 
     fn pair(&mut self, left: ExprId, op: &str, right: ExprId) {

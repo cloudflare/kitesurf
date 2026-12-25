@@ -289,6 +289,7 @@ impl<'a> Compiler<'a> {
             ExprKind::This => self.emit_this(dst, span),
             ExprKind::Super => self.emit_this(dst, span),
             ExprKind::Array { elems } => self.emit_array_expr(dst, *elems, span),
+            ExprKind::ConstArray(index) => self.emit_const_array_expr(dst, *index, span),
             ExprKind::Object { props } => self.emit_object_literal(dst, *props, span),
             ExprKind::Template { parts } => self.emit_template_ast(dst, *parts, span),
             ExprKind::TaggedTemplate { tag, parts } => {

@@ -474,7 +474,8 @@ impl RestScan<'_> {
             | ExprKind::This
             | ExprKind::Super
             | ExprKind::MetaProperty { .. }
-            | ExprKind::PrivateName(_) => {}
+            | ExprKind::PrivateName(_)
+            | ExprKind::ConstArray(_) => {}
             ExprKind::Identifier(atom) => {
                 let atom = *atom;
                 if atom != self.rest_atom {

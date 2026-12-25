@@ -6,6 +6,7 @@
 
 mod arrow;
 mod lhs;
+mod number_array;
 mod object;
 mod primary;
 
@@ -126,7 +127,7 @@ impl Parser<'_> {
         if op == AssignOp::Assign {
             if matches!(
                 self.arena.expr(left).kind,
-                ExprKind::Array { .. } | ExprKind::Object { .. }
+                ExprKind::Array { .. } | ExprKind::ConstArray(_) | ExprKind::Object { .. }
             ) {
                 self.check_destructuring_target(left)?;
             } else {
