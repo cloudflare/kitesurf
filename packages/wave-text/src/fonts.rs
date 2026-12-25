@@ -273,6 +273,8 @@ pub struct FontRegistry {
     script_fallbacks: Vec<(String, Vec<String>)>,
     language_fallbacks: Vec<(String, String, Vec<String>)>,
     total_font_bytes: usize,
+    /// Faces with `active` set, kept in step with `fonts`.
+    active_count: usize,
     generation: u32,
     memo: SharedMemo,
 }
@@ -469,6 +471,7 @@ impl FontRegistry {
                 generation,
             });
         }
+        self.active_count += new_fonts.len();
         self.fonts.extend(new_fonts);
         self.total_font_bytes = new_total;
         self.generation = generation;
@@ -631,6 +634,7 @@ impl FontRegistry {
             return false;
         };
         face.active = false;
+        self.active_count = self.active_count.saturating_sub(1);
         face.blob = Blob::from(Vec::new());
         face.generation = generation;
         self.total_font_bytes = self.total_font_bytes.saturating_sub(freed);
@@ -1237,7 +1241,7 @@ impl FontRegistry {
         self.total_font_bytes
     }
     pub fn len(&self) -> usize {
-        self.fonts.iter().filter(|font| font.active).count()
+        self.active_count
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
