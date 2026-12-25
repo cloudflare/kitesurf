@@ -978,7 +978,7 @@ impl std::hash::Hasher for KeyHasher {
 #[cfg(test)]
 mod tests {
     use super::{
-        ConstraintSpace, ExclusionSpace, FloatBandSide, FloatExclusion, MarginStrut,
+        ConstraintSpace, ExclusionSpace, FloatBandSide, FloatExclusion, KeyHasher, MarginStrut,
         OofStaticPosition, OuterHeights, SubgridTracks,
     };
     use crate::geometry::{
@@ -1309,5 +1309,20 @@ mod tests {
         assert_eq!(at(VerticalRl, Ltr), (80.0, 10.0, true, false));
         assert_eq!(at(VerticalLr, Rtl), (20.0, 50.0, false, true));
         assert_eq!(at(SidewaysLr, Ltr), (20.0, 50.0, false, true));
+    }
+
+    #[test]
+    fn key_hasher_spreads_consecutive_u32s_over_all_64_bits() {
+        use std::hash::Hasher;
+        let mut keys = rustc_hash::FxHashSet::default();
+        let mut high_halves = rustc_hash::FxHashSet::default();
+        for value in 0u32..200_000 {
+            let mut hasher = KeyHasher::new();
+            hasher.write_u32(value);
+            let key = hasher.finish();
+            high_halves.insert(key >> 32);
+            assert!(keys.insert(key), "{value}");
+        }
+        assert!(high_halves.len() > 1);
     }
 }

@@ -7172,3 +7172,74 @@ pub(super) fn join_after<'a>(
         .graphemes_interact(params, own, other)
         .then_some(other)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{fnv_segment, nodes_key};
+    use wave_dom::NodeId;
+
+    const INIT: u64 = 0xcbf2_9ce4_8422_2325;
+    const TEXT: &[u8; 16] = b"the quick brown ";
+
+    /// The old eight-byte step on a 16-byte text: a product leaves a top-byte difference in place,
+    /// so the second word can cancel the first.
+    fn old_segment(bytes: &[u8; 16]) -> u64 {
+        const PRIME: u64 = 0x0000_0100_0000_01b3;
+        let mut key = (INIT ^ 16).wrapping_mul(PRIME);
+        for chunk in bytes.chunks_exact(8) {
+            let word: &[u8; 8] = chunk.try_into().expect("eight bytes");
+            key = (key ^ u64::from_le_bytes(*word)).wrapping_mul(PRIME);
+        }
+        key.wrapping_mul(PRIME)
+    }
+
+    fn with_ends(first: u8, last: u8) -> [u8; 16] {
+        let mut text = *TEXT;
+        text[7] = first;
+        text[15] = last;
+        text
+    }
+
+    #[test]
+    fn the_top_byte_of_each_word_keeps_its_own_key() {
+        let mut keys = rustc_hash::FxHashSet::default();
+        for first in 0x20u8..=0x7e {
+            for last in 0x20u8..=0x7e {
+                let text = with_ends(first, last);
+                assert!(keys.insert(fnv_segment(INIT, &text)), "{first} {last}");
+            }
+        }
+        assert_eq!(keys.len(), 95 * 95);
+    }
+
+    #[test]
+    fn the_old_step_shares_a_key_where_the_new_one_does_not() {
+        let (space_hat, quote_space) = (with_ends(b' ', b'^'), with_ends(b'"', b' '));
+        let key = |text: &[u8; 16]| fnv_segment(INIT, text);
+        assert_eq!(old_segment(&space_hat), old_segment(&quote_space));
+        assert_ne!(key(&space_hat), key(&quote_space));
+    }
+
+    #[test]
+    fn trailing_nuls_change_the_key_of_a_segment() {
+        let keys = [
+            fnv_segment(INIT, b"abc"),
+            fnv_segment(INIT, b"abc\0"),
+            fnv_segment(INIT, b"abc\0\0\0\0\0\0\0"),
+            fnv_segment(INIT, b"abcdefgh"),
+            fnv_segment(INIT, b"abcdefgh\0\0\0\0\0\0\0\0"),
+        ];
+        let distinct = keys.iter().collect::<rustc_hash::FxHashSet<_>>();
+        assert_eq!(distinct.len(), keys.len());
+    }
+
+    #[test]
+    fn the_order_of_the_nodes_is_part_of_the_key() {
+        let node = |index| NodeId::from_index(index).expect("node id");
+        let forward = [node(0), node(1), node(2)];
+        let swapped = [forward[0], forward[2], forward[1]];
+        let reversed = [forward[2], forward[1], forward[0]];
+        assert_ne!(nodes_key(&forward), nodes_key(&swapped));
+        assert_ne!(nodes_key(&forward), nodes_key(&reversed));
+    }
+}
