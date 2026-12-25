@@ -2699,23 +2699,15 @@ pub(crate) const fn fx_hash_u64(bytes: &[u8]) -> u64 {
     const SEED: u64 = 0xcbf29ce484222325;
     const K: u64 = 0x100000001b3;
     let mut h: u64 = SEED;
+    let (words, tail) = bytes.as_chunks::<8>();
     let mut i = 0;
-    while i + 8 <= bytes.len() {
-        let w = u64::from_le_bytes([
-            bytes[i],
-            bytes[i + 1],
-            bytes[i + 2],
-            bytes[i + 3],
-            bytes[i + 4],
-            bytes[i + 5],
-            bytes[i + 6],
-            bytes[i + 7],
-        ]);
-        h = (h.rotate_left(5) ^ w).wrapping_mul(K);
-        i += 8;
+    while i < words.len() {
+        h = (h.rotate_left(5) ^ u64::from_le_bytes(words[i])).wrapping_mul(K);
+        i += 1;
     }
-    while i < bytes.len() {
-        h = (h ^ bytes[i] as u64).wrapping_mul(K);
+    let mut i = 0;
+    while i < tail.len() {
+        h = (h ^ tail[i] as u64).wrapping_mul(K);
         i += 1;
     }
     h ^ (bytes.len() as u64)
@@ -2727,18 +2719,17 @@ pub(crate) fn image_hash_u64(bytes: &[u8]) -> u64 {
     const SEED: u64 = 0xcbf29ce484222325;
     const K: u64 = 0x100000001b3;
     let step = |h: u64, w: u64| (h.rotate_left(5) ^ w).wrapping_mul(K);
-    let word = |c: &[u8]| u64::from_le_bytes(std::array::from_fn(|i| c[i]));
     let mut lanes = [SEED, SEED ^ 1, SEED ^ 2, SEED ^ 3];
     let (blocks, tail) = bytes.as_chunks::<32>();
     for block in blocks {
         for (lane, w) in lanes.iter_mut().zip(block.as_chunks::<8>().0) {
-            *lane = step(*lane, word(w));
+            *lane = step(*lane, u64::from_le_bytes(*w));
         }
     }
     let mut h = lanes[1..].iter().fold(lanes[0], |h, &l| step(h, l));
     let (words, tail) = tail.as_chunks::<8>();
     for w in words {
-        h = step(h, word(w));
+        h = step(h, u64::from_le_bytes(*w));
     }
     for &b in tail {
         h = (h ^ b as u64).wrapping_mul(K);

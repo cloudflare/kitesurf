@@ -460,22 +460,21 @@ impl AsciiLuts {
 
 /// Count unchecked adjacent non-space pairs and note a known interacting one.
 fn scan_pairs(face: &FaceEntry, bytes: &[u8]) -> (usize, bool) {
-    let mut unchecked = 0;
+    let mut unchecked = 0usize;
     let mut interacts = false;
-    for window in bytes.windows(2) {
-        let (first, second) = (window[0], window[1]);
-        if first == b' ' || second == b' ' {
-            continue;
-        }
+    let Some((&first_byte, rest)) = bytes.split_first() else {
+        return (unchecked, interacts);
+    };
+    let mut first = first_byte;
+    for &second in rest {
+        let skip = first == b' ' || second == b' ';
         let (word, mask) = pair_bit(first, second);
-        if face.no_interact[word] & mask != 0 {
-            continue;
-        }
-        if face.interacts[word] & mask != 0 {
-            interacts = true;
-        } else {
-            unchecked += 1;
-        }
+        let known = face.no_interact[word] & mask != 0;
+        let hit = face.interacts[word] & mask != 0;
+        let count = !skip && !known && !hit;
+        unchecked += std::hint::select_unpredictable(count, 1usize, 0);
+        interacts |= !skip && hit && !known;
+        first = second;
     }
     (unchecked, interacts)
 }
@@ -627,27 +626,24 @@ fn usable(
 /// Whether every byte is printable ASCII.
 #[inline]
 fn printable_ascii(bytes: &[u8]) -> bool {
-    let mut at = 0usize;
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
+    let tail = {
         use core::arch::wasm32::{u8x16_bitmask, u8x16_ge, u8x16_le, u8x16_splat, v128_and};
         let lo = u8x16_splat(FIRST);
         let hi = u8x16_splat(LAST);
-        while at + 16 <= bytes.len() {
-            let Ok(chunk) = <&[u8; 16]>::try_from(&bytes[at..at + 16]) else {
-                break;
-            };
+        let (chunks, tail) = bytes.as_chunks::<16>();
+        for chunk in chunks {
             let value = load_v128(chunk);
             let ok = v128_and(u8x16_ge(value, lo), u8x16_le(value, hi));
             if u8x16_bitmask(ok) != 0xFFFF {
                 return false;
             }
-            at += 16;
         }
-    }
-    bytes[at..]
-        .iter()
-        .all(|&byte| (FIRST..=LAST).contains(&byte))
+        tail
+    };
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    let tail = bytes;
+    tail.iter().all(|&byte| (FIRST..=LAST).contains(&byte))
 }
 
 /// A 16-byte unaligned load; LLVM lowers `u64x2` of two little-endian words to `v128.load`.
@@ -919,22 +915,6 @@ fn has_pair_interaction(
     false
 }
 
-fn extents(lut: &AsciiAdvanceLut, bytes: &[u8], clusters: bool) -> (f32, f32, f32) {
-    if !clusters {
-        return (0.0, 0.0, 0.0);
-    }
-    let Some((&first_byte, rest)) = bytes.split_first() else {
-        return (0.0, 0.0, 0.0);
-    };
-    let first = advance_at(lut, first_byte);
-    let last = advance_at(lut, rest.last().copied().unwrap_or(first_byte));
-    let mut widest = 0.0f32;
-    for &byte in bytes {
-        widest = widest.max(advance_at(lut, byte));
-    }
-    (first, last, widest)
-}
-
 #[inline]
 fn finish(
     lut: &AsciiAdvanceLut,
@@ -942,9 +922,29 @@ fn finish(
     trim: usize,
     clusters: bool,
 ) -> (f32, f32, f32, f32, f32) {
-    let (width, trailing) = sum_advances(lut, bytes, trim);
-    let (first, last, widest) = extents(lut, bytes, clusters);
-    (width, trailing, first, last, widest)
+    let (head, tail) = bytes.split_at(trim.min(bytes.len()));
+    let (mut total, mut trailing, mut widest) = (0.0f32, 0.0f32, 0.0f32);
+    for &byte in head {
+        let advance = advance_at(lut, byte);
+        total += advance;
+        if clusters {
+            widest = widest.max(advance);
+        }
+    }
+    for &byte in tail {
+        let advance = advance_at(lut, byte);
+        total += advance;
+        trailing += advance;
+        if clusters {
+            widest = widest.max(advance);
+        }
+    }
+    if !clusters || bytes.is_empty() {
+        return (total, trailing, 0.0, 0.0, 0.0);
+    }
+    let first = advance_at(lut, bytes[0]);
+    let last = advance_at(lut, bytes[bytes.len() - 1]);
+    (total, trailing, first, last, widest)
 }
 
 fn sum_advances(lut: &AsciiAdvanceLut, bytes: &[u8], trim: usize) -> (f32, f32) {
