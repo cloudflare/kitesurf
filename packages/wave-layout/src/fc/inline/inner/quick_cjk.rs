@@ -502,7 +502,7 @@ pub(super) fn segment_text(
             first_segment = false;
         }
         if br.mandatory {
-            quick::push_item(quick, quick::newline_item());
+            quick::push_item(quick, quick::newline_item(0.0, 0.0));
             trim_reset(quick);
             first_segment = false;
         }

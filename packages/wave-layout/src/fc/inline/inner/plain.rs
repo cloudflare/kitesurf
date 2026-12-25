@@ -97,8 +97,8 @@ pub(crate) struct LineFinder<'t> {
     /// How often each paragraph was prepared for its lines and for its widths, by its first node.
     /// Only a counted run has them.
     prepared: Option<Box<FxHashMap<NodeId, [u32; 2]>>>,
-    /// Paragraphs that never got to the quick path: with an out-of-flow box, an atomic, or quirks.
-    guards: [u32; 3],
+    /// Paragraphs that never got to the quick path: with an out-of-flow box or an atomic.
+    guards: [u32; 2],
 }
 
 const FOR_LINES: usize = 0;
@@ -122,7 +122,7 @@ impl<'t> LineFinder<'t> {
             shaper_hits: 0,
             shaper_misses: 0,
             prepared: None,
-            guards: [0; 3],
+            guards: [0; 2],
         }
     }
 
@@ -330,12 +330,11 @@ impl<'t> LineFinder<'t> {
             self.text.shaper.cache_misses(),
         );
         self.note_prepared(nodes, container, FOR_LINES);
-        let quirks = doc.quirks_mode() != style::context::QuirksMode::NoQuirks;
-        let guards = [!positioned.is_empty(), atomics.is_some(), quirks];
+        let guards = [!positioned.is_empty(), atomics.is_some()];
         if let Some(guard) = guards.iter().position(|&guard| guard) {
             self.guards[guard] += 1;
         }
-        let quick = if !quirks && positioned.is_empty() {
+        let quick = if positioned.is_empty() {
             let floats = exclusions
                 .as_mut()
                 .map(|(space, origin, block)| quick::FloatBand {
@@ -620,6 +619,7 @@ impl<'t> LineFinder<'t> {
             self.text.shaper.cache_misses(),
         );
         self.note_prepared(nodes, container, FOR_WIDTHS);
+        self.quick.quirks = doc.quirks_mode() != style::context::QuirksMode::NoQuirks;
         let inline = space.pct_inline.unwrap_or(space.available.inline).max(0.0);
         let result = super::widths::widths(
             &mut self.quick,

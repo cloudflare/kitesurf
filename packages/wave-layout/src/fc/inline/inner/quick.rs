@@ -1584,6 +1584,8 @@ pub(super) struct Quick {
     pub(super) cjk: quick_cjk::CjkCache,
     pub(super) lang: Option<&'static str>,
     pub(super) cjk_para: bool,
+    /// Whether the document of the last paragraph laid out is in quirks mode.
+    pub(super) quirks: bool,
     pub(super) flow: String,
     scratch: String,
     pub(super) events: Vec<Event>,
@@ -1640,6 +1642,7 @@ impl Quick {
             cjk: quick_cjk::CjkCache::default(),
             lang: None,
             cjk_para: false,
+            quirks: false,
             flow: String::new(),
             scratch: String::new(),
             events: Vec::new(),
@@ -2060,11 +2063,17 @@ fn simple_non_ascii(ch: char) -> bool {
             | 0x0370..=0x03FF
             | 0x0400..=0x0482
             | 0x048A..=0x04FF
+            | 0x0530..=0x058F
             | 0x0590..=0x05FF
             | 0x0600..=0x06FF
             | 0x0750..=0x077F
             | 0x08A0..=0x08FF
+            | 0x10A0..=0x10FF
             | 0x1100..=0x11FF
+            | 0x13A0..=0x13FF
+            | 0x1680..=0x169F
+            | 0x16A0..=0x16FF
+            | 0x1C90..=0x1CBF
             | 0x1E00..=0x1EFF
             | 0x2000..=0x200A
             | 0x200C..=0x200F
@@ -2080,6 +2089,7 @@ fn simple_non_ascii(ch: char) -> bool {
             | 0x2600..=0x26FF
             | 0x2700..=0x27BF
             | 0x2C60..=0x2C7F
+            | 0x2D00..=0x2D2F
             | 0x2E80..=0x2EFF
             | 0x3000..=0x303F
             | 0x3040..=0x30FF
@@ -2092,6 +2102,7 @@ fn simple_non_ascii(ch: char) -> bool {
             | 0x4E00..=0x9FFF
             | 0xA720..=0xA7FF
             | 0xA960..=0xA97F
+            | 0xAB70..=0xABBF
             | 0xAC00..=0xD7AF
             | 0xD7B0..=0xD7FF
             | 0xF900..=0xFAFF
@@ -3547,9 +3558,10 @@ fn piece_index(pieces: &[Piece], node: NodeId, after: bool) -> Option<u32> {
 }
 
 /// A kept newline: it has no width, ends the line also when wrapping is off, and makes a line
-/// even when that is empty. Like the full path's empty break item, it adds no metrics.
+/// even when that is empty. Like the full path's empty break item it adds no metrics; `over`
+/// and `under` are its break metrics, which a quirks-mode line without visible content uses.
 #[inline]
-pub(super) fn newline_item() -> QItem {
+pub(super) fn newline_item(over: f32, under: f32) -> QItem {
     QItem {
         kind: Kind::Break,
         width: 0.0,
@@ -3559,8 +3571,8 @@ pub(super) fn newline_item() -> QItem {
         break_after: false,
         flags: 0,
         base: BaselineShift::default(),
-        over: 0.0,
-        under: 0.0,
+        over,
+        under,
         line_height: 0.0,
     }
 }
@@ -4241,6 +4253,7 @@ fn cached_lines(
     style: &BoxStyle,
     block_qs: u32,
     inline: f32,
+    quirks: bool,
     floats: &mut Option<FloatBand<'_>>,
 ) -> Option<Lines> {
     let align = range.align();
@@ -4264,12 +4277,13 @@ fn cached_lines(
             cached?.1
         } else {
             let view = ParaView::new(&table.para_items, &table.para_variants, range)?;
-            let cfg = line_cfg(style, &style_list[block_qs as usize], inline);
+            let cfg = line_cfg(style, &style_list[block_qs as usize], inline, quirks);
             let plain = no_floats
                 && range.atomics().len() == 0
                 && groups.is_empty()
                 && cfg.wrap
                 && !cfg.break_word
+                && !cfg.quirks
                 && flags & PARA_PLAIN != 0;
             if plain {
                 break_lines_para_plain(&view, &cfg, line_state)
@@ -4658,8 +4672,8 @@ fn measure_bidi_segment(
 
 /// Push the item of a mandatory break.
 #[inline(never)]
-fn push_break_item(quick: &mut Quick) {
-    quick.items.push(newline_item());
+fn push_break_item(quick: &mut Quick, over: f32, under: f32) {
+    quick.items.push(newline_item(over, under));
 }
 
 /// The first character of the segment at `at`, or of the whole text when it is None.
@@ -4690,6 +4704,8 @@ fn segment_text_breaker(
     let source_len = source.len();
     let wrap = event.wrap;
     let rare = event.rare;
+    let extents = quick.style_list[event.qs as usize].extents;
+    let (break_over, break_under) = (extents.over, extents.under);
     breaks.clear();
     let ascii = text_is_ascii(source);
     // A single character has no internal break opportunity, so the ICU segmenter can skip it.
@@ -4780,7 +4796,7 @@ fn segment_text_breaker(
             first_segment = false;
         }
         if br.mandatory {
-            push_break_item(quick);
+            push_break_item(quick, break_over, break_under);
             first_segment = false;
         }
         segment_start = end;
@@ -4804,6 +4820,8 @@ fn segment_text_breaker_runs(
     let source_len = source.len();
     let wrap = event.wrap;
     let rare = event.rare;
+    let extents = quick.style_list[event.qs as usize].extents;
+    let (break_over, break_under) = (extents.over, extents.under);
     breaks.clear();
     let ascii = text_is_ascii(source);
     if source.chars().nth(1).is_some() {
@@ -4895,7 +4913,7 @@ fn segment_text_breaker_runs(
             first_segment = false;
         }
         if br.mandatory {
-            push_break_item(quick);
+            push_break_item(quick, break_over, break_under);
             first_segment = false;
         }
         segment_start = end;
@@ -5074,6 +5092,8 @@ fn fast_ascii_words(
     let keep = event.keep;
     let keep_trim = (event.keep && !event.wrap) || event.break_spaces;
     let boundary = event.boundary;
+    let extents = quick.style_list[event.qs as usize].extents;
+    let (break_over, break_under) = (extents.over, extents.under);
     let items_start = quick.items.len();
     let bytes = source.as_bytes();
     let mut pos = 0usize;
@@ -5093,7 +5113,7 @@ fn fast_ascii_words(
                     entry.break_after = false;
                 }
             }
-            push_break_item(quick);
+            push_break_item(quick, break_over, break_under);
             last_item = None;
             last_char = '\n';
             first_segment = false;
@@ -5356,7 +5376,7 @@ fn segment_events_inner(
                 );
             }
             Event::Break => {
-                push_item(quick, newline_item());
+                push_item(quick, newline_item(0.0, 0.0));
                 if quick.cjk_para {
                     quick_cjk::trim_reset(quick);
                 }
@@ -5544,6 +5564,8 @@ struct LineCfg<'a> {
     base_descent: f32,
     base_line_height: f32,
     has_line_height: bool,
+    /// Quirks mode without the strut of a list item, as `line_metrics` treats it.
+    quirks: bool,
 }
 
 /// One line's running state when it is finished.
@@ -5577,7 +5599,7 @@ const FLAG_HAS_OPENED: u32 = 1 << 2;
 const FLAG_OPEN_EDGE: u32 = 1 << 3;
 
 #[inline(never)]
-fn line_cfg<'a>(style: &'a BoxStyle, qs: &QuickStyle, inline: f32) -> LineCfg<'a> {
+fn line_cfg<'a>(style: &'a BoxStyle, qs: &QuickStyle, inline: f32, quirks: bool) -> LineCfg<'a> {
     LineCfg {
         style,
         inline,
@@ -5592,13 +5614,15 @@ fn line_cfg<'a>(style: &'a BoxStyle, qs: &QuickStyle, inline: f32) -> LineCfg<'a
         base_descent: qs.extents.under,
         base_line_height: qs.extents.line_height,
         has_line_height: style.line_height.is_some(),
+        // A list item keeps the strut and the extents of its text in quirks mode.
+        quirks: quirks && style.display != DisplayMode::ListItem,
     }
 }
 
 /// Whether every item of the paragraph leaves the line extents at the block base, and none is a
 /// break or atomic item. Such paragraphs take the plain line breaker and finisher.
 fn plain_para(items: &[QItem], style: &BoxStyle, qs: &QuickStyle) -> bool {
-    let cfg = line_cfg(style, qs, 0.0);
+    let cfg = line_cfg(style, qs, 0.0, false);
     items.iter().all(|item| {
         if matches!(item.kind, Kind::Break | Kind::Atomic) {
             return false;
@@ -5741,6 +5765,46 @@ fn place_atomics<I: QItemSource + ?Sized>(
     }
 }
 
+/// Add the extents of a quirks-mode line's items, which has no strut: visible text counts,
+/// invisible text counts only between visible items, and edges are refused. Returns the break
+/// metrics of a line without visible content.
+#[inline(never)]
+fn line_extents_quirks<I: QItemSource + ?Sized>(
+    alignment: &mut Alignment,
+    items: &I,
+    start: usize,
+    end: usize,
+) -> Option<(f32, f32)> {
+    let last_visible = (start..end).rev().find(|&at| {
+        let item = items.item_at(at);
+        item.kind == Kind::Text && item.visible
+    });
+    let (mut break_over, mut break_under) = (0.0f32, 0.0f32);
+    let mut has_visible = false;
+    for at in start..end {
+        let item = items.item_at(at);
+        match item.kind {
+            Kind::Text => {
+                has_visible |= item.visible;
+                let interior = last_visible.is_some_and(|last| at < last) && item.width > 0.0;
+                if !item.visible && !interior {
+                    continue;
+                }
+                alignment.add(item.base, item.over, item.under);
+            }
+            Kind::Break => {
+                break_over = break_over.max(item.over);
+                break_under = break_under.max(item.under);
+            }
+            _ => {}
+        }
+    }
+    if !has_visible && (break_over > 0.0 || break_under > 0.0) {
+        return Some((break_over, break_under));
+    }
+    None
+}
+
 /// Finish one line of the quick breaker: its extents, the first and last line records, and its
 /// overflow, ink and atomic positions. Returns the line height.
 #[inline(never)]
@@ -5755,29 +5819,46 @@ fn finish_line<I: QItemSource + ?Sized>(
     let run = state.run;
     let (start, index, block) = (run.start, run.index, run.block);
     let end = index.min(items.item_count());
-    alignment.start_line(Some((cfg.base_ascent, cfg.base_descent)));
-    let mut at = start;
-    while at < end {
-        let (chunk, count) = items.chunk(at, end - at);
-        for offset in 0..count {
-            let item = items.item_in(&chunk, offset);
-            let kind = item.kind();
-            let (base, over, under) = item.extents();
-            let plain = (kind == Kind::Text)
-                & (base == BaselineShift::default())
-                & (item.line_height() <= cfg.base_line_height + FIT_SLACK)
-                & (cfg.has_line_height
-                    | ((over <= cfg.base_ascent + FIT_SLACK)
-                        & (under <= cfg.base_descent + FIT_SLACK)));
-            if !plain && !matches!(kind, Kind::EdgeEnd | Kind::Break) {
-                add_line_extent(alignment, base, over, under);
+    let quirks = cfg.quirks;
+    if quirks {
+        alignment.start_line(None);
+    } else {
+        alignment.start_line(Some((cfg.base_ascent, cfg.base_descent)));
+    }
+    if !quirks {
+        let mut at = start;
+        while at < end {
+            let (chunk, count) = items.chunk(at, end - at);
+            for offset in 0..count {
+                let item = items.item_in(&chunk, offset);
+                let kind = item.kind();
+                let (base, over, under) = item.extents();
+                let plain = (kind == Kind::Text)
+                    & (base == BaselineShift::default())
+                    & (item.line_height() <= cfg.base_line_height + FIT_SLACK)
+                    & (cfg.has_line_height
+                        | ((over <= cfg.base_ascent + FIT_SLACK)
+                            & (under <= cfg.base_descent + FIT_SLACK)));
+                if !plain && !matches!(kind, Kind::EdgeEnd | Kind::Break) {
+                    add_line_extent(alignment, base, over, under);
+                }
+                at += 1;
             }
-            at += 1;
         }
     }
-    let (ascent, descent) = alignment.finish_line();
-    let extra = (run.plan_height - (ascent + descent)).max(0.0) * 0.5;
-    let (ascent, descent) = (ascent + extra, descent + extra);
+    let break_metrics = if quirks {
+        line_extents_quirks(alignment, items, start, end)
+    } else {
+        None
+    };
+    let (ascent, descent) = match break_metrics {
+        Some(metrics) => metrics,
+        None => {
+            let (ascent, descent) = alignment.finish_line();
+            let extra = (run.plan_height - (ascent + descent)).max(0.0) * 0.5;
+            (ascent + extra, descent + extra)
+        }
+    };
     let height = (ascent + descent).max(run.plan_height);
     if run.count == 0 {
         state.first = (block, ascent);
@@ -5924,6 +6005,7 @@ fn break_line<I: QItemSource + ?Sized>(
     closing_start: usize,
     band_width: f32,
     strut: f32,
+    quirks: bool,
     state: &mut LineState,
 ) -> (usize, bool) {
     let mut gap = (0usize, 0usize);
@@ -5993,7 +6075,10 @@ fn break_line<I: QItemSource + ?Sized>(
                 }
                 used += width;
                 flags |= u32::from(item.visible());
-                plan_height = plan_height.max(item.line_height());
+                // Invisible text adds no height to a quirks-mode line.
+                if !quirks || item.visible() {
+                    plan_height = plan_height.max(item.line_height());
+                }
                 if !(trailing > 0.0 && trailing >= width) {
                     content_break = last_break;
                     flags &= !FLAG_HAS_OPENED;
@@ -6414,7 +6499,12 @@ fn break_lines<I: QItemSource + ?Sized>(
     state.reset();
     let len = items.item_count();
     let closing_start = closing_start(items);
-    let strut = cfg.strut_height.max(0.0);
+    // A quirks-mode line has no strut of its own; its height comes from its visible content.
+    let strut = if cfg.quirks {
+        0.0
+    } else {
+        cfg.strut_height.max(0.0)
+    };
     let mut index = 0usize;
     while index < len {
         let start = index;
@@ -6442,6 +6532,7 @@ fn break_lines<I: QItemSource + ?Sized>(
             closing_start,
             band_width,
             strut,
+            cfg.quirks,
             state,
         );
         index = next;
@@ -6519,8 +6610,14 @@ fn break_para(
     out: Option<Boxes<'_>>,
     plain: bool,
 ) -> Lines {
-    let cfg = line_cfg(style, &quick.style_list[block_qs as usize], inline);
+    let cfg = line_cfg(
+        style,
+        &quick.style_list[block_qs as usize],
+        inline,
+        quick.quirks,
+    );
     if plain
+        && !cfg.quirks
         && floats.is_none()
         && out.is_none()
         && quick.atomics.is_empty()
@@ -6602,6 +6699,7 @@ pub(super) fn saved_lines(
         saved,
         alignment,
         line_state,
+        quirks,
         ..
     } = quick;
     let block_qs = *styles.get(&style_addr)?;
@@ -6609,7 +6707,10 @@ pub(super) fn saved_lines(
         return None;
     }
     let items = saved.get(start as usize..(start + len) as usize)?;
-    let cfg = line_cfg(style, &style_list[block_qs as usize], inline);
+    if *quirks && items_quirks_refused(items) {
+        return None;
+    }
+    let cfg = line_cfg(style, &style_list[block_qs as usize], inline, *quirks);
     Some(break_lines(alignment, items, &cfg, None, None, line_state))
 }
 
@@ -6648,6 +6749,26 @@ fn atomics_bad(doc: &Document, atomics: &[AtomicSpec], mut bad: bool) -> bool {
     bad
 }
 
+/// Whether the events of a paragraph hold a box or a break that quirks mode lays out differently.
+#[inline(never)]
+fn events_quirks_refused(events: &[Event]) -> bool {
+    events.iter().any(|event| match *event {
+        Event::Break | Event::Atomic(_) => true,
+        Event::EdgeStart { width, .. } | Event::EdgeEnd { width, .. } => width != 0.0,
+        Event::Text { .. } => false,
+    })
+}
+
+/// Whether the items of a paragraph hold a box or a break that quirks mode lays out differently.
+#[inline(never)]
+fn items_quirks_refused(items: &[QItem]) -> bool {
+    items.iter().any(|item| match item.kind {
+        Kind::Break | Kind::Atomic => true,
+        Kind::EdgeStart | Kind::EdgeEnd => item.width != 0.0,
+        Kind::Text => false,
+    })
+}
+
 /// Try the quick path. `None` means that the full path must run.
 pub(super) fn find(
     quick: &mut Quick,
@@ -6669,7 +6790,9 @@ pub(super) fn find(
         buffer,
         atomics,
     } = para;
-    if doc.quirks_mode() != style::context::QuirksMode::NoQuirks {
+    let quirks = doc.quirks_mode() != style::context::QuirksMode::NoQuirks;
+    quick.quirks = quirks;
+    if quirks && !atomics.is_empty() {
         quick.fail(doc, nodes, R_QUIRKS);
         return None;
     }
@@ -6714,11 +6837,15 @@ pub(super) fn find(
         .flatten();
     if let Some((start, len)) = saved {
         let items = quick.saved.get(start as usize..(start + len) as usize)?;
+        if quirks && items_quirks_refused(items) {
+            quick.fail(doc, nodes, R_QUIRKS);
+            return None;
+        }
         if items_overflow(items, &[], style, inline) {
             quick.fail(doc, nodes, R_OVERFLOW);
             return None;
         }
-        let cfg = line_cfg(style, &quick.style_list[block_qs as usize], inline);
+        let cfg = line_cfg(style, &quick.style_list[block_qs as usize], inline, quirks);
         quick.quick_paragraphs += 1;
         return Some(break_lines(
             &mut quick.alignment,
@@ -6756,6 +6883,7 @@ pub(super) fn find(
                     style,
                     block_qs,
                     inline,
+                    quirks,
                     &mut floats,
                 ) {
                     set_para_flags(quick, flags);
@@ -6809,7 +6937,12 @@ pub(super) fn find(
         base_rtl: style.direction == Direction::Rtl,
     };
     let collected = collect_events(quick, text, boxes, &walk, &mut flow, &mut events);
-    let bytes = match collected {
+    let checked = match collected {
+        Ok(bytes) if !quirks || !events_quirks_refused(&events) => Ok(bytes),
+        Ok(_) => Err(R_QUIRKS),
+        Err(reason) => Err(reason),
+    };
+    let bytes = match checked {
         Ok(bytes) => bytes,
         Err(reason) => {
             quick.flow = flow;
@@ -6846,6 +6979,11 @@ pub(super) fn find(
     quick.flow = flow;
     quick.events = events;
     quick.breaks = breaks;
+    if quirks && items_quirks_refused(&quick.items) {
+        quick.table.para_id.remove(&ident);
+        quick.fail(doc, nodes, R_QUIRKS);
+        return None;
+    }
     if overflow_refused(quick, style, inline) {
         quick.fail(doc, nodes, R_OVERFLOW);
         return None;
@@ -6856,7 +6994,8 @@ pub(super) fn find(
     if cacheable {
         match quick.last_para {
             Some(range) => {
-                plain = plain_para(&quick.items, style, &quick.style_list[block_qs as usize]);
+                plain = !quirks
+                    && plain_para(&quick.items, style, &quick.style_list[block_qs as usize]);
                 let flags = u8::from(quick.rare_para) * PARA_RARE
                     | u8::from(quick.punct_para) * PARA_PUNCT
                     | u8::from(quick.cjk_para) * PARA_CJK
