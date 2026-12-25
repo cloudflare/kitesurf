@@ -210,7 +210,9 @@ fn check_pseudo(raw: &str, start: usize, presence: &DocPresence, depth: u8) -> (
             return (true, bytes.len().max(start + 2));
         };
         let name = &raw[ident_start..ident_end];
-        let is_any = name.eq_ignore_ascii_case("is") || name.eq_ignore_ascii_case("where");
+        let is_any = name.eq_ignore_ascii_case("is")
+            || name.eq_ignore_ascii_case("where")
+            || name.eq_ignore_ascii_case("has");
         if !double && depth < MAX_FUNC_DEPTH && is_any {
             let inner = &raw[ident_end + 1..end - 1];
             if !any_branch_may_match(inner, presence, depth + 1) {
@@ -313,7 +315,7 @@ mod tests {
         assert!(selector_text_may_match(":not(.missing)", &p));
         assert!(selector_text_may_match(":is(.present, .missing)", &p));
         assert!(selector_text_may_match("/* .missing */ .present", &p));
-        assert!(selector_text_may_match(":has(.missing)", &p));
+        assert!(!selector_text_may_match(":has(.missing)", &p));
         assert!(!selector_text_may_match(":is(.missing, .other)", &p));
         assert!(!selector_text_may_match(":where(.missing, .other)", &p));
         assert!(selector_text_may_match(
@@ -324,6 +326,45 @@ mod tests {
             ":is(:where(.missing, .other), .also-missing)",
             &p
         ));
+    }
+
+    fn presence_with_class(tag: &str, class: &str, state: ElementState) -> DocPresence {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let element = dom.create_element(tag);
+        dom.set_attr(element, "id", "main");
+        dom.set_attr(element, "class", class);
+        dom.set_state(element, state);
+        dom.append_child(root, element);
+        scan_doc_presence(&dom)
+    }
+
+    #[test]
+    fn prefilters_inside_has() {
+        let mut out = String::new();
+        let warning = presence_with_class("body", "doc-floating-warning", ElementState::EMPTY);
+        let plain = presence_with_class("body", "other", ElementState::EMPTY);
+        let sel = "body:has(.doc-floating-warning) [id]";
+        let status = filter_selector_list_text(sel, &warning, &mut out);
+        assert_eq!(status, FilteredSelector::AllAlive);
+        let status = filter_selector_list_text(sel, &plain, &mut out);
+        assert_eq!(status, FilteredSelector::Dead);
+        let btn = presence_with_class("span", "btn", ElementState::HOVER);
+        let status = filter_selector_list_text(".btn:has(:focus-visible)", &btn, &mut out);
+        assert_eq!(status, FilteredSelector::Dead);
+        let focused = presence_with_class("span", "btn", ElementState::FOCUS_VISIBLE);
+        let status = filter_selector_list_text(".btn:has(:focus-visible)", &focused, &mut out);
+        assert_eq!(status, FilteredSelector::AllAlive);
+        let card = presence_with_class("div", "card present", ElementState::EMPTY);
+        let dead = ".card:has(> .missing, + .also-missing)";
+        let status = filter_selector_list_text(dead, &card, &mut out);
+        assert_eq!(status, FilteredSelector::Dead);
+        let mixed = ".card:has(> .missing, > .present)";
+        let status = filter_selector_list_text(mixed, &card, &mut out);
+        assert_eq!(status, FilteredSelector::AllAlive);
+        let negated = ".card:not(:has(> .missing))";
+        let status = filter_selector_list_text(negated, &card, &mut out);
+        assert_eq!(status, FilteredSelector::AllAlive);
     }
 
     #[test]

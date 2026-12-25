@@ -2,7 +2,6 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use rustc_hash::FxHashMap;
 use sand::atom::AtomTable;
 use sand::conditional::eval_media_query_list;
 use sand::dom::{DomView, ElementState, MediaEnv, NamespaceId, NodeId};
@@ -14,7 +13,7 @@ use wave_dom::{Document, NodeId as WaveNodeId, TreeLinks, Viewport};
 pub struct WaveDomAdapter<'a> {
     doc: &'a Document,
     nodes: Vec<WaveNodeId>,
-    index: FxHashMap<WaveNodeId, NodeId>,
+    wave_to_sand: Vec<u32>,
     atoms: AtomTable,
     author_sheets: Vec<String>,
 }
@@ -28,10 +27,15 @@ impl<'a> WaveDomAdapter<'a> {
                 .map(|(node, _)| node)
                 .filter(|n| *n != root),
         );
-        let mut index = FxHashMap::default();
+        let slots = nodes
+            .iter()
+            .map(|n| n.index() as usize)
+            .max()
+            .map_or(0, |max| max + 1);
+        let mut wave_to_sand = vec![u32::MAX; slots];
         let mut atoms = AtomTable::new();
         for (position, &wave_node) in nodes.iter().enumerate() {
-            index.insert(wave_node, NodeId(position as u32));
+            wave_to_sand[wave_node.index() as usize] = position as u32;
             let Some(el) = doc.element(wave_node) else {
                 continue;
             };
@@ -44,7 +48,7 @@ impl<'a> WaveDomAdapter<'a> {
         Self {
             doc,
             nodes,
-            index,
+            wave_to_sand,
             atoms,
             author_sheets,
         }
@@ -55,7 +59,12 @@ impl<'a> WaveDomAdapter<'a> {
     }
 
     pub fn sand_id(&self, node: WaveNodeId) -> Option<NodeId> {
-        self.index.get(&node).copied()
+        let position = *self.wave_to_sand.get(node.index() as usize)?;
+        if position == u32::MAX {
+            return None;
+        }
+        let id = NodeId(position);
+        (self.wave_id(id) == Some(node)).then_some(id)
     }
 
     pub fn author_stylesheets(&self) -> &[String] {
@@ -165,6 +174,17 @@ fn map_namespace(ns: wave_dom::NamespaceId) -> NamespaceId {
         wave_dom::NamespaceId::MathMl => NamespaceId::MathMl,
         _ => NamespaceId::Other,
     }
+}
+
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+fn fnv1a(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
 }
 
 macro_rules! state_map {
@@ -313,5 +333,22 @@ impl<'a> DomView for WaveDomAdapter<'a> {
     }
     fn is_quirks_mode(&self) -> bool {
         self.doc.is_quirks_mode()
+    }
+    fn element_fingerprint(&self, node: NodeId) -> u64 {
+        let Some(el) = self.element(node) else {
+            return 0;
+        };
+        let pool = self.doc.attr_pool();
+        let name: &str = &el.local_name;
+        let mut hash = fnv1a(FNV_OFFSET_BASIS, name.as_bytes());
+        for class in el.classes(pool) {
+            let class_name: &str = &class.0;
+            hash = fnv1a(hash, class_name.as_bytes());
+            hash = fnv1a(hash, &[0xff]);
+        }
+        let state = map_state(el.state()).0 as u64;
+        let has_id = u64::from(el.id_str(pool, self.doc.strings()).is_some());
+        let has_inline = u64::from(element_attr(self.doc, el, "style").is_some());
+        (hash << 34) | (has_id << 33) | (has_inline << 32) | state
     }
 }

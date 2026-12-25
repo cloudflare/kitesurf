@@ -134,6 +134,7 @@ pub struct RuleBuckets {
     pub tag_ranges: FxHashMap<AtomId, (u32, u32)>,
     pub attr_ranges: FxHashMap<AtomId, (u32, u32)>,
     pub universal: Vec<u32>,
+    pub universal_anc: Vec<(u32, [u64; 2])>,
     pub by_attr: Vec<u32>,
     pub bucket_rules: Vec<u32>,
 }
@@ -159,8 +160,15 @@ impl RuleBuckets {
         &self.universal
     }
 
+    pub fn universal_anc_rules(&self) -> &[(u32, [u64; 2])] {
+        &self.universal_anc
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.bucket_rules.is_empty() && self.universal.is_empty() && self.by_attr.is_empty()
+        self.bucket_rules.is_empty()
+            && self.universal.is_empty()
+            && self.universal_anc.is_empty()
+            && self.by_attr.is_empty()
     }
 
     fn rules_for(
@@ -323,7 +331,7 @@ fn parse_declarations_fast(
             continue;
         };
         let (value, important) = strip_trailing_important(raw_value);
-        expand_raw_decl_into(name.trim(), value, important, limits, scratch, out);
+        expand_raw_decl_into(name.trim_ascii(), value, important, limits, scratch, out);
     }
 }
 
@@ -428,7 +436,7 @@ fn expand_raw_decl_into(
     scratch: &mut Vec<ExpandedDecl>,
     out: &mut Vec<IndexedDecl>,
 ) {
-    let (name, value) = (name.trim(), value.trim());
+    let (name, value) = (name.trim_ascii(), value.trim_ascii());
     if name.starts_with("--") {
         push_decl(
             out,
@@ -550,11 +558,18 @@ struct BucketBuilder {
     tags: FxHashMap<AtomId, Vec<u32>>,
     attrs: FxHashMap<AtomId, Vec<u32>>,
     universal: Vec<u32>,
+    universal_anc: Vec<(u32, [u64; 2])>,
     by_attr: Vec<u32>,
 }
 
 impl BucketBuilder {
-    fn push(&mut self, atoms: &mut AtomTable, key: &RightmostKey, idx: u32) {
+    fn push(
+        &mut self,
+        atoms: &mut AtomTable,
+        key: &RightmostKey,
+        idx: u32,
+        ancestor_mask: [u64; 2],
+    ) {
         let (map, atom) = match key {
             RightmostKey::Id(id) => (&mut self.ids, atoms.intern(id)),
             RightmostKey::Class(class) => (&mut self.classes, atoms.intern(class)),
@@ -564,11 +579,19 @@ impl BucketBuilder {
                 (&mut self.attrs, atoms.intern_ascii_lowercase(attr))
             }
             RightmostKey::Universal => {
-                self.universal.push(idx);
+                self.push_universal(idx, ancestor_mask);
                 return;
             }
         };
         map.entry(atom).or_default().push(idx);
+    }
+
+    fn push_universal(&mut self, idx: u32, ancestor_mask: [u64; 2]) {
+        if ancestor_mask == [0, 0] {
+            self.universal.push(idx);
+        } else {
+            self.universal_anc.push((idx, ancestor_mask));
+        }
     }
 
     fn finish(self) -> RuleBuckets {
@@ -578,13 +601,16 @@ impl BucketBuilder {
         buckets.tag_ranges = pack_buckets(self.tags, &mut buckets.bucket_rules);
         buckets.attr_ranges = pack_buckets(self.attrs, &mut buckets.bucket_rules);
         buckets.universal = self.universal;
+        buckets.universal_anc = self.universal_anc;
         buckets.by_attr = self.by_attr;
         buckets
     }
 }
 
 fn lower_at_name(raw: &str) -> String {
-    raw.trim().trim_start_matches('@').to_ascii_lowercase()
+    raw.trim_ascii()
+        .trim_start_matches('@')
+        .to_ascii_lowercase()
 }
 
 impl<M: MediaEnv> Builder<'_, M> {
@@ -592,8 +618,8 @@ impl<M: MediaEnv> Builder<'_, M> {
         let media = self.media;
         let limits = self.limits;
         let mut keep_at = |name: &str, prelude: &str| {
-            let name = name.trim().trim_start_matches('@');
-            let prelude = prelude.trim();
+            let name = name.trim_ascii().trim_start_matches('@');
+            let prelude = prelude.trim_ascii();
             if name.eq_ignore_ascii_case("media") {
                 return eval_media_query_list(prelude, media, limits);
             }
@@ -615,9 +641,9 @@ impl<M: MediaEnv> Builder<'_, M> {
                 ..
             } = rule
             {
-                let at_name = name.slice(src).trim().trim_start_matches('@');
+                let at_name = name.slice(src).trim_ascii().trim_start_matches('@');
                 if at_name.eq_ignore_ascii_case("property") {
-                    let at_prelude = prelude.slice(src).trim();
+                    let at_prelude = prelude.slice(src).trim_ascii();
                     let text = format!("@property {at_prelude} {{{}}}", block.slice(src));
                     let sheet = parse_stylesheet(&text, self.limits);
                     let properties = &mut self.index.properties;
@@ -658,7 +684,7 @@ impl<M: MediaEnv> Builder<'_, M> {
         ctx: &RuleCtx<'_>,
     ) {
         let name = lower_at_name(name.slice(src));
-        let prelude = prelude.slice(src).trim();
+        let prelude = prelude.slice(src).trim_ascii();
         let child = match name.as_str() {
             "media" | "supports" => None,
             "layer" => self.enter_layer(prelude, block.is_some(), ctx),
@@ -684,7 +710,7 @@ impl<M: MediaEnv> Builder<'_, M> {
     }
 
     fn add_leaf_style(&mut self, selector: Span, decls: Span, src: &str, ctx: &RuleCtx<'_>) {
-        let raw_sel = selector.slice(src).trim();
+        let raw_sel = selector.slice(src).trim_ascii();
         let selector_text: Cow<'_, str> = if let Some(parent) = ctx.parent {
             Cow::Owned(flatten_nested_selector(parent, raw_sel))
         } else if let Some(presence) = self.presence {
@@ -704,7 +730,7 @@ impl<M: MediaEnv> Builder<'_, M> {
         let mut selectors = list.selectors;
         selectors.retain(keep_supported_pseudo);
         let decl_text = decls.slice(src);
-        if selectors.is_empty() || decl_text.trim().is_empty() {
+        if selectors.is_empty() || decl_text.trim_ascii().is_empty() {
             return;
         }
         let has_content = decl_block_may_have_content(decl_text);
@@ -722,7 +748,7 @@ impl<M: MediaEnv> Builder<'_, M> {
     }
 
     fn add_style(&mut self, rule: &StyleRule, src: &str, decls: &[RawDecl], ctx: &RuleCtx<'_>) {
-        let raw = rule.selector_span.slice(src).trim();
+        let raw = rule.selector_span.slice(src).trim_ascii();
         let selector_text = ctx.parent.map_or_else(
             || raw.to_owned(),
             |parent| flatten_nested_selector(parent, raw),
@@ -763,7 +789,7 @@ impl<M: MediaEnv> Builder<'_, M> {
 
     fn add_at(&mut self, at: &AtRule, src: &str, decls: &[RawDecl], ctx: &RuleCtx<'_>) {
         let name = lower_at_name(at.name_span.slice(src));
-        let prelude = at.prelude_span.slice(src).trim();
+        let prelude = at.prelude_span.slice(src).trim_ascii();
         match name.as_str() {
             "media" if eval_media_query_list(prelude, self.media, self.limits) => {}
             "supports" if eval_supports_condition(prelude, self.limits) => {}
@@ -814,7 +840,7 @@ impl<M: MediaEnv> Builder<'_, M> {
     }
 
     fn add_container(&mut self, at: &AtRule, src: &str, decls: &[RawDecl], ctx: &RuleCtx<'_>) {
-        let prelude = at.prelude_span.slice(src).trim();
+        let prelude = at.prelude_span.slice(src).trim_ascii();
         let child = self.container_ctx(prelude, ctx);
         self.add_rules(&at.nested_rules, src, decls, &child);
     }
@@ -826,7 +852,7 @@ impl<M: MediaEnv> Builder<'_, M> {
         ctx: &RuleCtx<'a>,
     ) -> Option<RuleCtx<'a>> {
         if !has_block {
-            for name in prelude.split(',').map(str::trim) {
+            for name in prelude.split(',').map(str::trim_ascii) {
                 if name.is_empty() {
                     continue;
                 }
@@ -853,7 +879,7 @@ impl<M: MediaEnv> Builder<'_, M> {
     }
 
     fn add_layer(&mut self, at: &AtRule, src: &str, decls: &[RawDecl], ctx: &RuleCtx<'_>) {
-        let prelude = at.prelude_span.slice(src).trim();
+        let prelude = at.prelude_span.slice(src).trim_ascii();
         let Some(child) = self.enter_layer(prelude, at.block_span.is_some(), ctx) else {
             return;
         };
@@ -870,7 +896,7 @@ impl<M: MediaEnv> Builder<'_, M> {
         }
         let (root_text, rest) = take_paren_group(prelude)?;
         let root = self.parse_scope_list(root_text)?;
-        let rest = rest.trim();
+        let rest = rest.trim_ascii();
         let mut limit = None;
         if !rest.is_empty() {
             let keyword = rest.get(..2)?;
@@ -878,7 +904,7 @@ impl<M: MediaEnv> Builder<'_, M> {
                 return None;
             }
             let (limit_text, trailing) = take_paren_group(rest.get(2..)?.trim_start())?;
-            if !trailing.trim().is_empty() {
+            if !trailing.trim_ascii().is_empty() {
                 return None;
             }
             limit = Some(self.parse_scope_list(limit_text)?);
@@ -1003,11 +1029,12 @@ impl<M: MediaEnv> Builder<'_, M> {
             None => &mut self.normal_buckets,
         };
         let keys = extract_rightmost_keys(&rule.selector);
+        let ancestor_mask = rule.selector.ancestor_hash_mask;
         if keys.is_empty() {
-            target.universal.push(idx);
+            target.push_universal(idx, ancestor_mask);
         }
         for key in &keys {
-            target.push(&mut self.atoms, key, idx);
+            target.push(&mut self.atoms, key, idx, ancestor_mask);
         }
         self.index.has_attr_rules |= !features.attrs.is_empty() || !target.by_attr.is_empty();
         self.index.rules.push(rule);
@@ -1055,9 +1082,14 @@ impl<M: MediaEnv> Builder<'_, M> {
                 SelectorOp::Pseudo(pseudo) => {
                     pos_only |= is_pos_only_pseudo(pseudo);
                     hard |= is_hard_pseudo(pseudo);
+                    scoped |= matches!(pseudo, PseudoClass::Root);
                 }
                 SelectorOp::Has(_) => hard = true,
-                SelectorOp::Is(list) | SelectorOp::Not(list) => hard |= list_has_hard(list),
+                SelectorOp::Is(list) | SelectorOp::Not(list) => {
+                    let (list_pos, list_hard) = list_has_hard(list);
+                    pos_only |= list_pos;
+                    hard |= list_hard;
+                }
                 _ => {}
             }
         }
@@ -1190,30 +1222,39 @@ fn is_hard_pseudo(pseudo: &PseudoClass) -> bool {
     )
 }
 
-fn list_has_hard(list: &[CompiledSelector]) -> bool {
-    list.iter().any(selector_has_hard)
+fn list_has_hard(list: &[CompiledSelector]) -> (bool, bool) {
+    let mut pos_only = false;
+    let mut hard = false;
+    for selector in list {
+        let (sel_pos, sel_hard) = selector_hard_flags(selector);
+        pos_only |= sel_pos;
+        hard |= sel_hard;
+    }
+    (pos_only, hard)
 }
 
-fn selector_has_hard(selector: &CompiledSelector) -> bool {
-    let mut has_sib = false;
+fn selector_hard_flags(selector: &CompiledSelector) -> (bool, bool) {
+    let mut pos_only = false;
+    let mut hard = false;
     for op in &selector.ops {
         match op {
             SelectorOp::Combinator(Combinator::NextSibling | Combinator::SubsequentSibling) => {
-                has_sib = true;
+                hard = true;
             }
             SelectorOp::Pseudo(pseudo) => {
-                if is_pos_only_pseudo(pseudo) || is_hard_pseudo(pseudo) {
-                    return true;
-                }
+                pos_only |= is_pos_only_pseudo(pseudo);
+                hard |= is_hard_pseudo(pseudo);
             }
-            SelectorOp::Has(_) => return true,
-            SelectorOp::Is(list) | SelectorOp::Not(list) if list_has_hard(list) => {
-                return true;
+            SelectorOp::Has(_) => hard = true,
+            SelectorOp::Is(list) | SelectorOp::Not(list) => {
+                let (list_pos, list_hard) = list_has_hard(list);
+                pos_only |= list_pos;
+                hard |= list_hard;
             }
             _ => {}
         }
     }
-    has_sib
+    (pos_only, hard)
 }
 
 fn pack_buckets(
@@ -1370,7 +1411,7 @@ pub(crate) fn take_paren_group(s: &str) -> Option<(&str, &str)> {
 }
 
 const MAX_FLATTENED_PARTS: usize = 1024;
-const MAX_STRUCTURAL_ANCESTOR_MASKS: usize = 32;
+const MAX_STRUCTURAL_ANCESTOR_MASKS: usize = 256;
 
 fn flatten_nested_selector(parent: &str, child: &str) -> String {
     let (parents, children) = (split_commas(parent), split_commas(child));
@@ -1402,13 +1443,13 @@ fn split_commas(s: &str) -> Vec<&str> {
             b'(' | b'[' => depth += 1,
             b')' | b']' => depth -= 1,
             b',' if depth == 0 => {
-                parts.push(s.get(start..index).unwrap_or("").trim());
+                parts.push(s.get(start..index).unwrap_or("").trim_ascii());
                 start = index + 1;
             }
             _ => {}
         }
     }
-    parts.push(s.get(start..).unwrap_or("").trim());
+    parts.push(s.get(start..).unwrap_or("").trim_ascii());
     parts
 }
 

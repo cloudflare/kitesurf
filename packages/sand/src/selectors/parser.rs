@@ -1097,4 +1097,27 @@ mod tests {
         set_mask_bit(&mut expected, hash_str("highlight"));
         assert_eq!(selector.ancestor_hash_mask, expected);
     }
+
+    fn parse_one(input: &str) -> CompiledSelector {
+        let mut ops = 0;
+        parse_list(input, &StyleLimits::default(), 0, &mut ops, false, false)
+            .unwrap()
+            .remove(0)
+    }
+
+    #[test]
+    fn has_propagates_requirements() {
+        let missing = doc_bloom_hash("missing");
+        let word = ((missing >> 6) & 1) as usize;
+        let bit = 1u64 << (missing & 63);
+
+        let has_class = parse_one("body:has(.missing)");
+        assert_ne!(has_class.doc_bloom_mask[word] & bit, 0);
+
+        let has_state = parse_one(".btn:has(:focus-visible)");
+        assert_eq!(has_state.required_states, ElementState::FOCUS_VISIBLE);
+
+        let negated = parse_one(".card:not(:has(.missing))");
+        assert_eq!(negated.doc_bloom_mask[word] & bit, 0);
+    }
 }

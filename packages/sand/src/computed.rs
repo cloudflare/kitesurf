@@ -291,6 +291,7 @@ pub struct StylePool {
     custom_props: Interner<CustomPropsEntry, CustomPropsId>,
     prop_depths: Vec<u16>,
     prop_checkpoints: FxHashMap<CustomPropsId, FxHashMap<AtomId, CustomPropsId>>,
+    inherited_custom_cache: FxHashMap<CustomPropsId, CustomPropsId>,
     cold: Option<Box<ColdPools>>,
     atoms: AtomTable,
 }
@@ -314,6 +315,7 @@ impl StylePool {
             }),
             prop_depths: vec![0],
             prop_checkpoints: FxHashMap::default(),
+            inherited_custom_cache: FxHashMap::default(),
             cold: None,
             atoms: AtomTable::new(),
         }
@@ -441,6 +443,7 @@ impl StylePool {
         self.paints.release_lookup();
         self.custom_props.release_lookup();
         self.prop_checkpoints.clear();
+        self.inherited_custom_cache.clear();
         if let Some(cold) = &mut self.cold {
             cold.cssom_extras.release_lookup();
             cold.font_families.release_lookup();
@@ -480,6 +483,18 @@ impl StylePool {
         });
         self.track_custom_prop(parent, id);
         id
+    }
+
+    pub fn cached_inherited_custom_props(&self, parent: CustomPropsId) -> Option<CustomPropsId> {
+        self.inherited_custom_cache.get(&parent).copied()
+    }
+
+    pub fn cache_inherited_custom_props(
+        &mut self,
+        parent: CustomPropsId,
+        inherited: CustomPropsId,
+    ) {
+        self.inherited_custom_cache.insert(parent, inherited);
     }
 
     pub fn get_custom_prop(&self, id: CustomPropsId, name: AtomId) -> Option<&str> {
@@ -712,6 +727,19 @@ mod tests {
         assert_eq!(pool.get_custom_prop(p2, accent), Some("red"));
         assert_eq!(pool.set_custom_prop(p2, accent, "green".to_owned()), p3);
         assert_eq!(pool.set_custom_prop(p3, accent, "green".to_owned()), p3);
+    }
+
+    #[test]
+    fn inherited_custom_cache_roundtrips_and_clears() {
+        let mut pool = StylePool::new();
+        assert_eq!(pool.cached_inherited_custom_props(CustomPropsId(3)), None);
+        pool.cache_inherited_custom_props(CustomPropsId(3), CustomPropsId(7));
+        assert_eq!(
+            pool.cached_inherited_custom_props(CustomPropsId(3)),
+            Some(CustomPropsId(7))
+        );
+        pool.release_lookup_tables();
+        assert_eq!(pool.cached_inherited_custom_props(CustomPropsId(3)), None);
     }
 
     #[test]

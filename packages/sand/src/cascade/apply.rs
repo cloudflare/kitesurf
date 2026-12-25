@@ -54,17 +54,22 @@ pub struct WinnerDecl<'a> {
     pub compiled: CompiledValue,
 }
 
-struct ApplyState {
-    parent: StyleId,
-    box_style: ComputedBox,
+#[derive(Default)]
+struct ColdApplyState {
     rare: Option<RareLayout>,
     paint: Option<PaintStyle>,
-    specified_border_w: [f32; 4],
-    specified_outline_w: f32,
-    bg_is_current: bool,
     grid: Option<GridStyle>,
     effects: Option<EffectsStyle>,
     cssom_extra: Option<CssomExtra>,
+}
+
+struct ApplyState {
+    parent: StyleId,
+    box_style: ComputedBox,
+    cold: Option<Box<ColdApplyState>>,
+    specified_border_w: [f32; 4],
+    specified_outline_w: f32,
+    bg_is_current: bool,
 }
 
 impl ApplyState {
@@ -72,22 +77,33 @@ impl ApplyState {
         let box_style = pool.inherit_from(parent);
         let parent_paint = pool.paint(pool.get(parent).paint);
         let parent_shadows = &pool.effects(parent_paint.effects).text_shadows;
-        let effects = (!parent_shadows.is_empty()).then(|| EffectsStyle {
-            text_shadows: parent_shadows.clone(),
-            ..EffectsStyle::default()
-        });
+        let cold = if parent_shadows.is_empty() {
+            None
+        } else {
+            Some(Box::new(ColdApplyState {
+                effects: Some(EffectsStyle {
+                    text_shadows: parent_shadows.clone(),
+                    ..EffectsStyle::default()
+                }),
+                ..ColdApplyState::default()
+            }))
+        };
         Self {
             parent,
             box_style,
-            rare: None,
-            paint: None,
-            grid: None,
-            effects,
-            cssom_extra: None,
+            cold,
             specified_border_w: [3.0; 4],
             specified_outline_w: 3.0,
             bg_is_current: false,
         }
+    }
+
+    fn cold_ref(&self) -> Option<&ColdApplyState> {
+        self.cold.as_deref()
+    }
+
+    fn cold_mut(&mut self) -> &mut ColdApplyState {
+        self.cold.get_or_insert_with(Box::default)
     }
 
     fn parent_box<'a>(&self, pool: &'a StylePool) -> &'a ComputedBox {
@@ -103,7 +119,7 @@ impl ApplyState {
     }
 
     fn rare_ref<'a>(&'a self, pool: &'a StylePool) -> &'a RareLayout {
-        match &self.rare {
+        match self.cold_ref().and_then(|cold| cold.rare.as_ref()) {
             Some(rare) => rare,
             None => pool.rare_layout(self.box_style.rare_layout),
         }
@@ -111,18 +127,20 @@ impl ApplyState {
 
     fn rare_mut(&mut self, pool: &StylePool) -> &mut RareLayout {
         let id = self.box_style.rare_layout;
-        self.rare.get_or_insert_with(|| *pool.rare_layout(id))
+        self.cold_mut()
+            .rare
+            .get_or_insert_with(|| *pool.rare_layout(id))
     }
 
     fn paint_ref<'a>(&'a self, pool: &'a StylePool) -> &'a PaintStyle {
-        match &self.paint {
+        match self.cold_ref().and_then(|cold| cold.paint.as_ref()) {
             Some(paint) => paint,
             None => pool.paint(self.box_style.paint),
         }
     }
 
     fn effects_ref<'a>(&'a self, pool: &'a StylePool) -> &'a EffectsStyle {
-        match &self.effects {
+        match self.cold_ref().and_then(|cold| cold.effects.as_ref()) {
             Some(effects) => effects,
             None => pool.effects(self.paint_ref(pool).effects),
         }
@@ -130,24 +148,29 @@ impl ApplyState {
 
     fn paint_mut(&mut self, pool: &StylePool) -> &mut PaintStyle {
         let id = self.box_style.paint;
-        self.paint.get_or_insert_with(|| *pool.paint(id))
+        self.cold_mut().paint.get_or_insert_with(|| *pool.paint(id))
     }
 
     fn grid_mut(&mut self, pool: &StylePool) -> &mut GridStyle {
         let id = self.rare_ref(pool).grid;
         self.rare_mut(pool);
-        self.grid.get_or_insert_with(|| pool.grid(id).clone())
+        self.cold_mut()
+            .grid
+            .get_or_insert_with(|| pool.grid(id).clone())
     }
 
     fn effects_mut(&mut self, pool: &StylePool) -> &mut EffectsStyle {
         let id = self.paint_ref(pool).effects;
         self.paint_mut(pool);
-        self.effects.get_or_insert_with(|| pool.effects(id).clone())
+        self.cold_mut()
+            .effects
+            .get_or_insert_with(|| pool.effects(id).clone())
     }
 
     fn cssom_extra_mut(&mut self, pool: &StylePool) -> &mut CssomExtra {
         let id = self.box_style.cssom_extra;
-        self.cssom_extra
+        self.cold_mut()
+            .cssom_extra
             .get_or_insert_with(|| pool.cssom_extra(id).clone())
     }
 
@@ -223,15 +246,24 @@ impl ApplyState {
 
     fn finish(mut self, pool: &mut StylePool) -> StyleId {
         self.pair_overflow_axes();
-        if let Some(grid) = self.grid.take() {
+        let grid = self.cold.as_deref_mut().and_then(|cold| cold.grid.take());
+        if let Some(grid) = grid {
             let id = pool.intern_grid(grid);
             self.rare_mut(pool).grid = id;
         }
-        if let Some(effects) = self.effects.take() {
+        let effects = self
+            .cold
+            .as_deref_mut()
+            .and_then(|cold| cold.effects.take());
+        if let Some(effects) = effects {
             let id = pool.intern_effects(effects);
             self.paint_mut(pool).effects = id;
         }
-        if let Some(extra) = self.cssom_extra.take() {
+        let extra = self
+            .cold
+            .as_deref_mut()
+            .and_then(|cold| cold.cssom_extra.take());
+        if let Some(extra) = extra {
             self.box_style.cssom_extra = pool.intern_cssom_extra(extra);
         }
         let flex_or_grid_parent = matches!(
@@ -281,8 +313,8 @@ impl ApplyState {
         }
         // Inherited projections carry outline_width = 0.0, so untouched elements skip
         // cloning and interning PaintStyle here.
-        let outline_needs_zero =
-            self.paint.is_some() || pool.paint(self.box_style.paint).outline_width != 0.0;
+        let outline_needs_zero = self.cold_ref().is_some_and(|cold| cold.paint.is_some())
+            || pool.paint(self.box_style.paint).outline_width != 0.0;
         if outline_needs_zero {
             let new_outline = if outline_none {
                 0.0
@@ -297,10 +329,12 @@ impl ApplyState {
             let color = self.paint_ref(pool).color;
             self.paint_mut(pool).background_color = color;
         }
-        if let Some(rare) = self.rare.take() {
+        let rare = self.cold.as_deref_mut().and_then(|cold| cold.rare.take());
+        if let Some(rare) = rare {
             self.box_style.rare_layout = pool.intern_rare_layout(rare);
         }
-        if let Some(paint) = self.paint.take() {
+        let paint = self.cold.as_deref_mut().and_then(|cold| cold.paint.take());
+        if let Some(paint) = paint {
             self.box_style.paint = pool.intern_paint(paint);
         }
         pool.intern_box(self.box_style)
@@ -336,14 +370,24 @@ pub fn apply_declarations_with_registry<'a>(
     }
     let winners: &[WinnerDecl<'a>] = winners;
     let mut state = ApplyState::new(parent, pool);
-    let mut has_custom = !registry.is_empty();
+    let mut has_custom_winner = false;
     let mut has_early = false;
     for decl in winners.iter() {
-        has_custom |= decl.property == PropertyId::Custom;
+        has_custom_winner |= decl.property == PropertyId::Custom;
         has_early |= is_early_prop(decl.property);
     }
-    if has_custom {
-        apply_custom_pass(&mut state, winners, parent, limits, registry, pool);
+    if !registry.is_empty() || has_custom_winner {
+        let reuse = !registry.is_empty() && !has_custom_winner && parent != StyleId::INITIAL;
+        let cached = if reuse {
+            pool.cached_inherited_custom_props(state.box_style.custom_props)
+        } else {
+            None
+        };
+        if let Some(cached) = cached {
+            state.box_style.custom_props = cached;
+        } else {
+            apply_custom_pass(&mut state, winners, parent, limits, registry, pool);
+        }
     }
     let mut cache: Option<ShorthandCache<'a>> = None;
     if has_early || (state.box_style.flags & FLAG_FONT_SIZE_DEFAULT) != 0 {
@@ -413,6 +457,9 @@ fn resolve_winner_value<'a>(
     pool: &StylePool,
     cache: &mut Option<ShorthandCache<'a>>,
 ) -> Option<Cow<'a, str>> {
+    if decl.pending_shorthand.is_none() && matches!(decl.compiled, CompiledValue::RawNoVar) {
+        return Some(Cow::Borrowed(decl.value));
+    }
     let custom_id = state.box_style.custom_props;
     if decl.pending_shorthand.is_some() {
         let entry = pending_expansion(decl, custom_id, limits, pool, cache)?;
@@ -445,7 +492,8 @@ fn apply_winner<'a>(
     cache: &mut Option<ShorthandCache<'a>>,
 ) {
     let compiled = decl.compiled;
-    if decl.pending_shorthand.is_none() && compiled != CompiledValue::Raw {
+    let skip_fast = matches!(compiled, CompiledValue::Raw | CompiledValue::RawNoVar);
+    if decl.pending_shorthand.is_none() && !skip_fast {
         if let CompiledValue::Wide(wide) = compiled {
             if let Some((target, prefix)) =
                 apply_wide_or_rollback(state, decl, earlier, wide, limits, pool, cache)
@@ -613,24 +661,20 @@ fn apply_custom_pass(
     pool: &mut StylePool,
 ) {
     let is_root = parent == StyleId::INITIAL;
+    let parent_custom = state.box_style.custom_props;
     if !registry.is_empty() {
-        for reg in registry.iter() {
-            let atom = pool.intern_atom(&reg.name);
-            let current = state.box_style.custom_props;
-            let next = if !reg.inherits {
-                match reg.initial_value.as_deref() {
-                    Some(init) => pool.set_custom_prop(current, atom, init.to_owned()),
-                    None => pool.unset_custom_prop(current, atom),
-                }
-            } else if is_root && pool.get_custom_prop(current, atom).is_none() {
-                match reg.initial_value.as_deref() {
-                    Some(init) => pool.set_custom_prop(current, atom, init.to_owned()),
-                    None => current,
-                }
-            } else {
-                current
-            };
-            state.box_style.custom_props = next;
+        let cached = if is_root {
+            None
+        } else {
+            pool.cached_inherited_custom_props(parent_custom)
+        };
+        if let Some(cached) = cached {
+            state.box_style.custom_props = cached;
+        } else {
+            apply_registered_props(state, registry, is_root, pool);
+            if !is_root {
+                pool.cache_inherited_custom_props(parent_custom, state.box_style.custom_props);
+            }
         }
     }
     for decl in winners {
@@ -652,6 +696,32 @@ fn apply_custom_pass(
                 }
             }
             None => apply_typed_custom(decl.value, name, current, atom, limits, registry, pool),
+        };
+        state.box_style.custom_props = next;
+    }
+}
+
+fn apply_registered_props(
+    state: &mut ApplyState,
+    registry: &PropertyRegistry,
+    is_root: bool,
+    pool: &mut StylePool,
+) {
+    for reg in registry.iter() {
+        let atom = pool.intern_atom(&reg.name);
+        let current = state.box_style.custom_props;
+        let next = if !reg.inherits {
+            match reg.initial_value.as_deref() {
+                Some(init) => pool.set_custom_prop(current, atom, init.to_owned()),
+                None => pool.unset_custom_prop(current, atom),
+            }
+        } else if is_root && pool.get_custom_prop(current, atom).is_none() {
+            match reg.initial_value.as_deref() {
+                Some(init) => pool.set_custom_prop(current, atom, init.to_owned()),
+                None => current,
+            }
+        } else {
+            current
         };
         state.box_style.custom_props = next;
     }
@@ -783,7 +853,7 @@ fn apply_early_resolved(
                 parse::parse_font_size(resolved, state.parent_font_size(pool), ctx, limits)
             {
                 state.box_style.font_size = px;
-                let default = resolved.trim().eq_ignore_ascii_case("medium");
+                let default = resolved.trim_ascii().eq_ignore_ascii_case("medium");
                 state.box_style.flags = if default {
                     state.box_style.flags | FLAG_FONT_SIZE_DEFAULT
                 } else {
@@ -819,7 +889,7 @@ fn apply_compiled(
 ) -> bool {
     use CompiledValue::*;
     match value {
-        Raw | Wide(_) => false,
+        Raw | RawNoVar | Wide(_) => false,
         None => apply_compiled_none(s, prop, pool),
         EmptyContent => prop == PropertyId::Content && apply_compiled_content(s, "\"\"", pool),
         Color(rgba) => apply_compiled_color(s, prop, Some(rgba), pool),
@@ -1795,7 +1865,7 @@ fn apply_rare_or_paint(
             }
         }
         ZIndex => {
-            if v.trim().eq_ignore_ascii_case("auto") {
+            if v.trim_ascii().eq_ignore_ascii_case("auto") {
                 s.rare_mut(pool).z_index = None;
             } else if let Some(x) = parse::parse_integer(v, ctx, limits) {
                 s.rare_mut(pool).z_index = Some(x);
@@ -1924,7 +1994,7 @@ fn apply_cold_rare_or_paint(
             }
         }
         TabSize => {
-            if let Ok(x) = v.trim().parse::<f32>() {
+            if let Ok(x) = v.trim_ascii().parse::<f32>() {
                 if x >= 0.0 && x.is_finite() {
                     s.rare_mut(pool).tab_size = x;
                 }
@@ -1938,14 +2008,14 @@ fn apply_cold_rare_or_paint(
         ColumnCount => apply_column_count(s, v, pool),
         ColumnWidth => apply_column_width(s, v, ctx, limits, pool),
         Orphans => {
-            if let Ok(x) = v.trim().parse::<u8>() {
+            if let Ok(x) = v.trim_ascii().parse::<u8>() {
                 if x >= 1 {
                     s.rare_mut(pool).orphans = x;
                 }
             }
         }
         Widows => {
-            if let Ok(x) = v.trim().parse::<u8>() {
+            if let Ok(x) = v.trim_ascii().parse::<u8>() {
                 if x >= 1 {
                     s.rare_mut(pool).widows = x;
                 }
@@ -2095,7 +2165,7 @@ fn apply_extras(
 ) {
     use PropertyId::*;
     match prop {
-        Content => s.cssom_extra_mut(pool).content = Some(v.trim().to_owned()),
+        Content => s.cssom_extra_mut(pool).content = Some(v.trim_ascii().to_owned()),
         GridTemplateColumns => {
             if let Some(x) = grid::parse_track_list(v, ctx, limits) {
                 s.grid_mut(pool).template_columns = x;
@@ -2195,9 +2265,9 @@ fn apply_opt_color(slot: &mut Option<Rgba8>, v: &str, dark_mode: bool) {
 }
 
 fn parse_opacity(v: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<f32> {
-    let t = v.trim();
+    let t = v.trim_ascii();
     let (raw, scale) = match t.strip_suffix('%') {
-        Some(pct) => (pct.trim(), 0.01),
+        Some(pct) => (pct.trim_ascii(), 0.01),
         None => (t, 1.0),
     };
     let n = parse::parse_number(raw, ctx, limits)?;
@@ -2208,7 +2278,7 @@ fn parse_opacity(v: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<f32
 }
 
 fn parse_spacing(v: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<f32> {
-    if v.trim().eq_ignore_ascii_case("normal") {
+    if v.trim_ascii().eq_ignore_ascii_case("normal") {
         return Some(0.0);
     }
     match parse::parse_length_pct(v, ctx, limits)? {
@@ -2239,7 +2309,7 @@ fn apply_border_spacing(
 }
 
 fn apply_column_count(s: &mut ApplyState, v: &str, pool: &StylePool) {
-    let t = v.trim();
+    let t = v.trim_ascii();
     if t.eq_ignore_ascii_case("auto") {
         s.rare_mut(pool).column_count = 0;
     } else if let Ok(n) = t.parse::<u16>() {
@@ -2256,7 +2326,7 @@ fn apply_column_width(
     limits: &StyleLimits,
     pool: &StylePool,
 ) {
-    if v.trim().eq_ignore_ascii_case("auto") {
+    if v.trim_ascii().eq_ignore_ascii_case("auto") {
         s.rare_mut(pool).column_width = None;
     } else if let Some(px) = parse::parse_px_non_neg(v, ctx, limits) {
         s.rare_mut(pool).column_width = Some(px);

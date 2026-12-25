@@ -13,7 +13,7 @@ mod prefilter;
 mod tests;
 
 pub use invalidation::{InvalidationScope, InvalidationSet, RuleFeatureSet};
-pub use matcher::{matches_selector, matches_selector_list};
+pub use matcher::{matches_selector, matches_selector_list, matches_selector_with_has_cache};
 pub use parser::parse_selector_list;
 pub use prefilter::{filter_selector_list_text, selector_text_may_match, FilteredSelector};
 

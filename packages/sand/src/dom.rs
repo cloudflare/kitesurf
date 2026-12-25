@@ -244,7 +244,16 @@ pub trait DomView {
         let st = self.element_state(node).0 as u64;
         let has_id = u64::from(self.id_str(node).is_some());
         let has_inline = u64::from(self.inline_style(node).is_some());
-        (tag << 34) | (has_id << 33) | (has_inline << 32) | st
+        let mut h = (tag << 34) | (has_id << 33) | (has_inline << 32) | st;
+        self.for_each_class(node, &mut |class| {
+            for byte in class.bytes() {
+                h ^= u64::from(byte);
+                h = h.wrapping_mul(0x100_0000_01b3);
+            }
+            h ^= 0xff;
+            h = h.wrapping_mul(0x100_0000_01b3);
+        });
+        h
     }
 }
 
@@ -558,5 +567,29 @@ impl DomView for TestDom {
             Some(TestNodeKind::Element { parts, .. }) => parts.iter().any(|p| p == part),
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn element_fingerprint_hashes_classes() {
+        let mut dom = TestDom::new();
+        let a = dom.create_element("span");
+        dom.set_attr(a, "class", "n");
+        let b = dom.create_element("span");
+        dom.set_attr(b, "class", "p");
+        let c = dom.create_element("span");
+        dom.set_attr(c, "class", "n");
+        let d = dom.create_element("span");
+        dom.set_attr(d, "class", "a bc");
+        let e = dom.create_element("span");
+        dom.set_attr(e, "class", "ab c");
+        let fa = dom.element_fingerprint(a);
+        assert_ne!(fa, dom.element_fingerprint(b));
+        assert_eq!(fa, dom.element_fingerprint(c));
+        assert_ne!(dom.element_fingerprint(d), dom.element_fingerprint(e));
     }
 }

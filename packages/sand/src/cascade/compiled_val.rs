@@ -20,6 +20,7 @@ use crate::values::{parse_color, ColorValue};
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CompiledValue {
     Raw,
+    RawNoVar,
     Wide(CssWideKeyword),
     Px(f32),
     Pct(f32),
@@ -167,14 +168,17 @@ fn with_lower_val<R>(trimmed: &str, f: impl FnOnce(&str) -> R) -> R {
 
 /// Compile one longhand declaration value into a compact pre-parsed form.
 pub fn compile_value(prop: PropertyId, raw: &str) -> CompiledValue {
-    let trimmed = raw.trim_matches(|c: char| c.is_ascii_whitespace());
-    if trimmed.is_empty() || crate::cascade::rule_index::contains_substitution(trimmed) {
+    let trimmed = raw.trim_ascii();
+    if crate::cascade::rule_index::contains_substitution(trimmed) {
         return CompiledValue::Raw;
+    }
+    if trimmed.is_empty() {
+        return CompiledValue::RawNoVar;
     }
     if let Some(wide) = parse_css_wide(trimmed) {
         return CompiledValue::Wide(wide);
     }
-    with_lower_val(trimmed, |lower| match property_meta(prop).grammar {
+    let compiled = with_lower_val(trimmed, |lower| match property_meta(prop).grammar {
         ValueGrammar::Color => compile_color(lower),
         ValueGrammar::LengthPct
         | ValueGrammar::LengthPctAuto
@@ -189,7 +193,11 @@ pub fn compile_value(prop: PropertyId, raw: &str) -> CompiledValue {
         ValueGrammar::Shadow => compile_none(lower),
         ValueGrammar::Raw => compile_raw(prop, trimmed, lower),
         _ => CompiledValue::Raw,
-    })
+    });
+    match compiled {
+        CompiledValue::Raw => CompiledValue::RawNoVar,
+        other => other,
+    }
 }
 
 fn compile_none(lower: &str) -> CompiledValue {
@@ -367,7 +375,7 @@ mod tests {
         assert_eq!(compile_value(P::Width, "50%"), CompiledValue::Pct(50.0));
         assert_eq!(
             compile_value(P::Width, "calc(100% - 1px)"),
-            CompiledValue::Raw
+            CompiledValue::RawNoVar
         );
         assert_eq!(
             compile_value(P::BorderTopWidth, "thick"),
@@ -391,7 +399,10 @@ mod tests {
             compile_value(P::FontWeight, "550"),
             CompiledValue::Num(550.0)
         );
-        assert_eq!(compile_value(P::FontWeight, "bolder"), CompiledValue::Raw);
+        assert_eq!(
+            compile_value(P::FontWeight, "bolder"),
+            CompiledValue::RawNoVar
+        );
         assert_eq!(compile_value(P::BoxShadow, "none"), CompiledValue::None);
         assert_eq!(
             compile_value(P::TextDecorationLine, "none"),
@@ -405,7 +416,7 @@ mod tests {
         assert_eq!(compile_value(P::ZIndex, "-3"), CompiledValue::Int(-3));
         assert_eq!(
             compile_value(P::Transform, "rotate(1deg)"),
-            CompiledValue::Raw
+            CompiledValue::RawNoVar
         );
     }
 }
