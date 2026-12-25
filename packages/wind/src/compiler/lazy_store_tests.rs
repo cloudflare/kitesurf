@@ -760,3 +760,240 @@ fn lazy_stub_captures_local_and_nested_upvalues_without_push_func() {
         Some(16)
     );
 }
+
+#[test]
+fn parse_lazy_entry_rules_preparses_only_nested_functions_above_min_bytes() {
+    let small_body = "x += 1; ".repeat(16);
+    let large_body = "x += 1; ".repeat(80);
+    let filler = "/* ".to_owned() + &"p".repeat(100 * 1024) + " */";
+    let source = format!(
+        "function outer(x) {{ {filler} \
+         function small() {{ {small_body} return x; }} \
+         function big() {{ {large_body} return x; }} \
+         return [small, big]; }}"
+    );
+    let mut atoms = AtomTable::new();
+    let rules = crate::parser::EvalRules {
+        preparse_min_bytes: 512,
+        ..Default::default()
+    };
+    let program =
+        crate::parser::preparse::parse_lazy_entry_rules(&source, &mut atoms, false, rules)
+            .expect("parse lazy entry");
+    let root_id = find_function_id(&program).expect("outer fn");
+    let root = &program.arena.functions[root_id.0 as usize];
+    assert!(!root.lazy.has(LazyBits::PREPARSED));
+    assert!(!root.body.is_empty());
+    let mut saw_small = false;
+    let mut saw_big = false;
+    for (idx, func) in program.arena.functions.iter().enumerate() {
+        if idx == root_id.0 as usize {
+            continue;
+        }
+        let name = func.name.map(|atom| atom_name(&atoms, atom));
+        match name.as_deref() {
+            Some("small") => {
+                saw_small = true;
+                assert!(!func.lazy.has(LazyBits::PREPARSED));
+                assert!(!func.body.is_empty());
+            }
+            Some("big") => {
+                saw_big = true;
+                assert!(func.lazy.has(LazyBits::PREPARSED));
+                assert!(!func.lazy.has(LazyBits::NO_REFS));
+                assert!(func.body.is_empty());
+                let refs = canon_atoms(&atoms, program.arena.names(func.free_refs));
+                assert!(
+                    refs.iter().any(|r| r == "x"),
+                    "expected capture x in {refs:?}"
+                );
+            }
+            other => panic!("unexpected function {other:?}"),
+        }
+    }
+    assert!(saw_small && saw_big);
+}
+
+#[test]
+fn large_deferred_function_preparses_nested_children_and_runs_captures() {
+    let large_body = "total += 1; ".repeat(60);
+    let small_body = "total += 2; ".repeat(10);
+    let filler = "/* ".to_owned() + &"q".repeat(100 * 1024) + " */";
+    let source = format!(
+        "function outer(seed) {{ {filler} let total = seed; \
+         function small() {{ {small_body} return total; }} \
+         function big() {{ {large_body} return total; }} \
+         function unused() {{ {large_body} return total; }} \
+         return small() + '|' + big(); }} \
+         outer(10)"
+    );
+    let mut engine = crate::Engine::new().expect("engine");
+    engine.realm_mut().vm.enable_lazy_compilation(512);
+    // small adds 10 * 2 = 20 (total = 30), then big adds 60 * 1 = 60 (total = 90).
+    // Created: outer, big, unused (3); compiled: outer and big (2); small stays eager.
+    assert_eq!(engine.eval_script(&source).expect("eval"), "30|90");
+    let (created, compiled, _) = engine.realm().vm.lazy_run_stats();
+    assert_eq!((created, compiled), (3, 2));
+
+    let mut forced = crate::Engine::new().expect("forced");
+    forced.realm_mut().vm.enable_lazy_compilation_forced();
+    // Under forced lazy compilation, small is also deferred and compiles on call (4, 3).
+    // Captured lexical `total` still updates identically through the preparsed stubs.
+    assert_eq!(forced.eval_script(&source).expect("eval forced"), "30|90");
+    let (f_created, f_compiled, _) = forced.realm().vm.lazy_run_stats();
+    assert_eq!((f_created, f_compiled), (4, 3));
+}
+
+#[test]
+#[rustfmt::skip]
+fn nested_preparse_free_names_and_execution_parity_across_all_kinds() {
+    let cases: &[(&str, &str, &str, Option<&str>, &str)] = &[
+        (
+            "arrow_rest_d2",
+            "((...v) => { const g = () => { return v.length + ':' + v.join(','); }; return g(); })",
+            "const f = (...v) => { const g = () => { return v.length + ':' + v.join(','); }; return g(); }; f(1, 2)",
+            None,
+            "2:1,2",
+        ),
+        (
+            "computed_method_d3",
+            "((...v) => ({ [Symbol.iterator]() { let i = 0; return { next() { return i < v.length ? { value: v[i++], done: false } : { done: true }; } }; } }))",
+            "const f = (...v) => ({ [Symbol.iterator]() { let i = 0; return { next() { return i < v.length ? { value: v[i++], done: false } : { done: true }; } }; } }); [...f(3, 4)].join(',')",
+            None,
+            "3,4",
+        ),
+        (
+            "method_inner_d2",
+            "({ m() { let i = 0; return { next() { return i < v.length ? v[i++] : 0; } }; } })",
+            "const v = [5, 6]; const o = { m() { let i = 0; return { next() { return i < v.length ? v[i++] : 0; } }; } }; const it = o.m(); it.next() + ':' + it.next()",
+            None,
+            "5:6",
+        ),
+        (
+            "arguments_arrow_d3",
+            "function f(a) { const g = () => { const h = () => { return arguments.length + ':' + arguments[0] + ':' + a; }; return h(); }; return g(); }",
+            "function f(a) { const g = () => { const h = () => { return arguments.length + ':' + arguments[0] + ':' + a; }; return h(); }; return g(); } f(7, 8)",
+            None,
+            "2:7:7",
+        ),
+        (
+            "mapped_args_method_d2",
+            "function f(a) { const o = { m() { a = 99; return a; } }; const before = arguments[0]; o.m(); return before + ':' + arguments[0]; }",
+            "function f(a) { const o = { m() { a = 99; return a; } }; const before = arguments[0]; o.m(); return before + ':' + arguments[0]; } f(5)",
+            None,
+            "5:99",
+        ),
+        (
+            "getter_arrow_d3",
+            "function f(...v) { const o = { get val() { const g = () => { return v[0] + v[1]; }; return g(); } }; return o.val; }",
+            "function f(...v) { const o = { get val() { const g = () => { return v[0] + v[1]; }; return g(); } }; return o.val; } f(10, 20)",
+            None,
+            "30",
+        ),
+        (
+            "async_inner_d3",
+            "function f(...v) { async function a() { function inner() { return v[0] + ':' + v.length; } return await inner(); } return a(); }",
+            "let out = ''; function f(...v) { async function a() { function inner() { return v[0] + ':' + v.length; } return await inner(); } a().then(r => { out = r; }); } f(7, 8);",
+            Some("out"),
+            "7:2",
+        ),
+        (
+            "generator_inner_d3",
+            "function f(...v) { function* gen() { function inner() { return v[1]; } yield inner(); yield v.length; } return [...gen()].join(':'); }",
+            "function f(...v) { function* gen() { function inner() { return v[1]; } yield inner(); yield v.length; } return [...gen()].join(':'); } f(4, 9)",
+            None,
+            "9:2",
+        ),
+        (
+            "class_member_d4",
+            "function f(...v) { class C { m() { return { n() { const a = () => { return v.join('-'); }; return a(); } }; } } return new C().m().n(); }",
+            "function f(...v) { class C { m() { return { n() { const a = () => { return v.join('-'); }; return a(); } }; } } return new C().m().n(); } f('a', 'b', 'c')",
+            None,
+            "a-b-c",
+        ),
+        (
+            "default_param_d3",
+            "function f(...v) { function g(x = () => { return v[0] + v.length; }) { return x(); } return g(); }",
+            "function f(...v) { function g(x = () => { return v[0] + v.length; }) { return x(); } return g(); } f(11, 22)",
+            None,
+            "13",
+        ),
+        (
+            "computed_key_d4",
+            "function f(...v) { const k = 'go'; const o = { [k]() { let n = 1; return { run() { const a = () => { return v[n] + n; }; return a(); } }; } }; return o.go().run(); }",
+            "function f(...v) { const k = 'go'; const o = { [k]() { let n = 1; return { run() { const a = () => { return v[n] + n; }; return a(); } }; } }; return o.go().run(); } f(5, 6)",
+            None,
+            "7",
+        ),
+    ];
+    for &(name, fn_src, run_src, read_expr, expected) in cases {
+        let mut p_atoms = AtomTable::new();
+        let mut f_atoms = AtomTable::new();
+        let rules = crate::parser::EvalRules {
+            preparse_min_bytes: 1,
+            ..Default::default()
+        };
+        let prep =
+            crate::parser::preparse::parse_lazy_entry_rules(fn_src, &mut p_atoms, false, rules)
+                .expect(name);
+        let full = crate::parser::parse_script_rules(
+            fn_src,
+            &mut f_atoms,
+            false,
+            crate::parser::EvalRules::default(),
+        )
+        .expect(name);
+        let root_id = find_function_id(&prep).expect(name);
+        assert!(!prep.arena.functions[root_id.0 as usize].lazy.has(LazyBits::PREPARSED), "{name}");
+        let mut preparsed_count = 0usize;
+        for pf in &prep.arena.functions {
+            if !pf.lazy.has(LazyBits::PREPARSED) {
+                continue;
+            }
+            preparsed_count += 1;
+            assert!(!pf.lazy.has(LazyBits::NO_REFS), "{name}");
+            let ff = full
+                .arena
+                .functions
+                .iter()
+                .find(|f| f.span == pf.span)
+                .expect(name);
+            let mut p_refs = canon_atoms(&p_atoms, prep.arena.names(pf.free_refs));
+            let mut f_refs = canon_atoms(&f_atoms, full.arena.names(ff.free_refs));
+            p_refs.sort();
+            f_refs.sort();
+            assert_eq!(p_refs, f_refs, "free_refs mismatch in {name}");
+            assert_eq!(pf.mentions_arguments, ff.mentions_arguments, "args in {name}");
+            assert_eq!(pf.mentions_new_target, ff.mentions_new_target, "new.target in {name}");
+            assert_eq!(pf.mentions_super, ff.mentions_super, "super in {name}");
+        }
+        assert!(preparsed_count >= 1, "expected preparsed nested fn in {name}");
+        let run_once = |forced: bool| -> String {
+            let mut engine = crate::Engine::new().expect(name);
+            if forced {
+                engine.realm_mut().vm.enable_lazy_compilation_forced();
+            } else {
+                engine.realm_mut().vm.lazy_enabled = false;
+            }
+            let out = engine.eval_script(run_src).expect(name);
+            match read_expr {
+                Some(expr) => engine.eval_script(expr).expect(name),
+                None => out,
+            }
+        };
+        assert_eq!(run_once(false), expected, "eager {name}");
+        assert_eq!(run_once(true), expected, "forced lazy {name}");
+    }
+    // Also exercise the shipped 512-byte threshold on a >= 96 KiB outer deferred function
+    // capturing both a rest parameter and `arguments` from a >= 512 B preparsed child.
+    let pad100k = "/* ".to_owned() + &"a".repeat(100 * 1024) + " */";
+    let pad600 = "/* ".to_owned() + &"b".repeat(600) + " */";
+    let real_page = format!(
+        "function f(...v) {{ {pad100k} function g() {{ {pad600} return v.length + ':' + v[1]; }} return g(); }} \
+         function h() {{ {pad100k} const g = () => {{ {pad600} return arguments.length + ':' + arguments[0]; }}; return g(); }} \
+         f(10, 20) + '|' + h(30, 40)"
+    );
+    let mut engine = crate::Engine::new().expect("real_page");
+    engine.realm_mut().vm.enable_lazy_compilation(512);
+    assert_eq!(engine.eval_script(&real_page).expect("real_page"), "2:20|2:30");
+}
