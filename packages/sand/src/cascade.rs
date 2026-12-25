@@ -19,8 +19,9 @@ use crate::cascade::apply::{
 };
 pub use crate::cascade::rule_index::{build_rule_index, build_rule_index_with_presence};
 use crate::cascade::rule_index::{
-    expand_raw_decl, with_ascii_lower, CascadeKey, CompiledValue, CustomNameSink, CustomNames,
-    IndexedDecl, IndexedRule, Origin, RuleBuckets, RuleFilter, RuleIndex, ScopeDef, TextSpan,
+    expand_raw_decl, with_ascii_lower, AttrTests, CascadeKey, CompiledValue, CustomNameSink,
+    CustomNames, IndexedDecl, IndexedRule, Origin, RuleBuckets, RuleFilter, RuleIndex, ScopeDef,
+    TextSpan,
 };
 use crate::computed::{DisplayMode, FontFamilyId, StyleId, StylePool};
 use crate::cssom::container::{
@@ -481,6 +482,7 @@ struct Resolver<'a, D: DomView> {
     candidates: Candidates,
     pseudo_candidates: Candidates,
     seen_buckets: FxHashSet<usize>,
+    attr_memo: AttrMemo<'a>,
     expanded: Vec<IndexedDecl>,
     lazy_decls: Vec<IndexedDecl>,
     lazy_ranges: Vec<(u32, u32)>,
@@ -553,6 +555,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             candidates: Candidates::new(),
             pseudo_candidates: Candidates::new(),
             seen_buckets: FxHashSet::default(),
+            attr_memo: AttrMemo::default(),
             expanded: Vec::new(),
             lazy_decls: Vec::new(),
             lazy_ranges: Vec::new(),
@@ -832,8 +835,14 @@ impl<'a, D: DomView> Resolver<'a, D> {
             (first_child.is_some() && self.track_ancestor_filter) || self.index.has_sibling_cond;
         let class_scan = self.scan_node_classes(node, filter, sib_bloom, build_bloom);
         let is_table = first_child.is_some() && is_table_element(self.dom, node);
-        let attr_scan =
-            scan_node_attrs(self.dom, self.index, node, table_has_cellpadding, is_table);
+        let attr_scan = scan_node_attrs(
+            &mut self.attr_memo,
+            self.dom,
+            self.index,
+            node,
+            table_has_cellpadding,
+            is_table,
+        );
         let is_document_root = parent_style == StyleId::INITIAL
             && !self
                 .dom
@@ -2767,10 +2776,75 @@ fn is_table_element<D: DomView>(dom: &D, node: NodeId) -> bool {
         .is_some_and(|tag| tag.eq_ignore_ascii_case("table"))
 }
 
+const ATTR_MEMO_SLOTS: usize = 256;
+
+/// Attributes with fewer tests are cheaper to test than to look up.
+const ATTR_MEMO_MIN_TESTS: usize = 4;
+
+#[derive(Clone, Copy)]
+struct AttrMemoEntry<'a> {
+    tests: &'a AttrTests,
+    value: &'a str,
+    key: u64,
+}
+
+/// Remembers which tests an attribute value passes, because elements repeat class texts.
+#[derive(Default)]
+struct AttrMemo<'a> {
+    slots: Vec<Option<AttrMemoEntry<'a>>>,
+}
+
+impl<'a> AttrMemo<'a> {
+    fn key_for(&mut self, index: &RuleIndex, tests: &'a AttrTests, value: &'a str) -> u64 {
+        if tests.preds.len() < ATTR_MEMO_MIN_TESTS {
+            return attr_tests_key(index, tests, value);
+        }
+        if self.slots.is_empty() {
+            self.slots.resize(ATTR_MEMO_SLOTS, None);
+        }
+        let mut hash = FNV_START;
+        fold_bytes(&mut hash, value.as_bytes());
+        let slot = (hash ^ (hash >> 32)) as usize % ATTR_MEMO_SLOTS;
+        if let Some(entry) = self.slots[slot] {
+            if std::ptr::eq(entry.tests, tests) && entry.value == value {
+                return entry.key;
+            }
+        }
+        let key = attr_tests_key(index, tests, value);
+        self.slots[slot] = Some(AttrMemoEntry { tests, value, key });
+        key
+    }
+}
+
+/// Key of the tests that `value` passes: a mask, or a set hash if the page has too many.
+fn attr_tests_key(index: &RuleIndex, tests: &AttrTests, value: &str) -> u64 {
+    let mut key = 0u64;
+    for &idx in &tests.preds {
+        if !index.eval_attr_pred(idx, value) {
+            continue;
+        }
+        if index.attr_key_hashed {
+            mix_attr_hash(&mut key, attr_test_hash(idx));
+        } else {
+            key |= 1u64 << idx;
+        }
+    }
+    key
+}
+
+/// Joins the keys of two attributes. A hash of tests must stay nonzero, a mask has no spare bit.
+fn join_attr_keys(index: &RuleIndex, key: u64, other: u64) -> u64 {
+    if index.attr_key_hashed && other != 0 {
+        return (key ^ other) | 1;
+    }
+    key | other
+}
+
 #[inline(never)]
-fn scan_node_attrs<D: DomView>(
-    dom: &D,
-    index: &RuleIndex,
+fn scan_node_attrs<'a, D: DomView>(
+    memo: &mut AttrMemo<'a>,
+    dom: &'a D,
+    index: &'a RuleIndex,
     node: NodeId,
     table_has_cellpadding: bool,
     is_table: bool,
@@ -2796,8 +2870,7 @@ fn scan_node_attrs<D: DomView>(
     let mut has_hints = is_cell && table_has_cellpadding;
     let mut has_cellpadding = false;
     let mut has_style = false;
-    let mut mask = 0u64;
-    let mut hash = 0u64;
+    let mut key = 0u64;
     let mut rejected = false;
     let supported = dom.for_each_attr_name(node, |name| {
         has_hints |= is_presentational_hint_attr(name);
@@ -2817,19 +2890,10 @@ fn scan_node_attrs<D: DomView>(
         };
         let actual = dom.attr_value(node, name).unwrap_or("");
         if tests.by_value {
-            mix_attr_hash(&mut hash, fnv_pair(name, actual));
+            mix_attr_hash(&mut key, fnv_pair(name, actual));
             return;
         }
-        for &idx in &tests.preds {
-            if !index.eval_attr_pred(idx, actual) {
-                continue;
-            }
-            if index.attr_key_hashed {
-                mix_attr_hash(&mut hash, attr_test_hash(idx));
-            } else {
-                mask |= 1u64 << idx;
-            }
-        }
+        key = join_attr_keys(index, key, memo.key_for(index, tests, actual));
     });
     if !supported {
         let referenced = |attr: &str| {
@@ -2848,13 +2912,7 @@ fn scan_node_attrs<D: DomView>(
     } else {
         0
     };
-    let attr_key = if rejected {
-        None
-    } else if index.attr_key_hashed {
-        Some(hash)
-    } else {
-        Some(mask)
-    };
+    let attr_key = (!rejected).then_some(key);
     NodeAttrScan {
         inline_hash,
         attr_key,
@@ -2868,8 +2926,10 @@ fn mix_attr_hash(acc: &mut u64, elem: u64) {
     *acc = (*acc ^ elem.rotate_left((elem & 63) as u32)) | 1;
 }
 
+const FNV_START: u64 = 0xcbf2_9ce4_8422_2325;
+
 fn attr_test_hash(idx: u32) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut hash = FNV_START;
     fold_bytes(&mut hash, &idx.to_le_bytes());
     hash
 }
@@ -2945,8 +3005,12 @@ mod tests {
         let root = dom.root();
         let mut key = |attrs: &[(&str, &str)]| {
             let node = element(&mut dom, root, "p", attrs);
-            let scan = scan_node_attrs(&dom, &index, node, false, false);
-            (node, scan.attr_key.expect("no structural attributes"))
+            let mut memo = AttrMemo::default();
+            let scan = scan_node_attrs(&mut memo, &dom, &index, node, false, false);
+            let first = scan.attr_key.expect("no structural attributes");
+            let again = scan_node_attrs(&mut memo, &dom, &index, node, false, false);
+            assert_eq!(again.attr_key, Some(first));
+            (node, first)
         };
         let (plain, plain_key) = key(&[("class", "one")]);
         let (other, other_key) = key(&[("class", "two"), ("data-k", "none")]);
