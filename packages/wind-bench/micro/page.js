@@ -29,20 +29,64 @@ op("vdom diff", `r = diff(one, two, []);`, `const one = view(1), two = view(2)`)
 op("render html", `r = render(tree);`, `const tree = view(1)`);
 op("escape html", `r = escapeHtml('<a href=\"x\">Tom & Ann</a>');`);
 op("class names", `r = classNames('btn', { active: i & 1, wide: true }, ['a', null]);`);
-op("event emit", `e.emit('change', i);`, `const e = new Emitter(); let seen = 0; for (let k = 0; k < 4; k++) e.on('change', (v) => { seen += v; })`);
+op(
+  "event emit",
+  `e.emit('change', i);`,
+  `const e = new Emitter(); let seen = 0; for (let k = 0; k < 4; k++) e.on('change', (v) => { seen += v; })`,
+);
 op("event on off", `e.on('x', f)();`, `const e = new Emitter(); const f = () => {}`);
 op("parse query", `r = parseQuery('?utm_source=mail&id=42&q=red%20shoes');`);
-op("build query", `r = Object.entries(q).map(([k, v]) => k + '=' + encodeURIComponent(v)).join('&');`, `const q = { a: 1, b: 'x y', c: 'z' }`);
-op("parse cookies", `r = Object.fromEntries('a=1; session=xyz; theme=dark'.split('; ').map((c) => c.split('=')));`);
-op("reducer add remove", `r = reducer(reducer(state, { type: 'add', item: { id: 99 } }), { type: 'remove', id: 3 });`, `const state = { items: products.slice(0, 10), open: false }`);
+op(
+  "build query",
+  `r = Object.entries(q).map(([k, v]) => k + '=' + encodeURIComponent(v)).join('&');`,
+  `const q = { a: 1, b: 'x y', c: 'z' }`,
+);
+op(
+  "parse cookies",
+  `r = Object.fromEntries('a=1; session=xyz; theme=dark'.split('; ').map((c) => c.split('=')));`,
+);
+op(
+  "reducer add remove",
+  `r = reducer(reducer(state, { type: 'add', item: { id: 99 } }), { type: 'remove', id: 3 });`,
+  `const state = { items: products.slice(0, 10), open: false }`,
+);
 op("shallow equal", `r = shallowEqual(products[0], copy);`, `const copy = { ...products[0] }`);
-op("filter sort page", `r = products.filter((p) => p.price > 20).sort((a, b) => a.price - b.price).slice(0, 10);`);
+op(
+  "filter sort page",
+  `r = products.filter((p) => p.price > 20).sort((a, b) => a.price - b.price).slice(0, 10);`,
+);
 op("group by", `r = products.reduce((g, p) => { (g[p.group] ||= []).push(p); return g; }, {});`);
 op("cart total", `r = products.reduce((s, p) => s + p.price * 2, 0).toFixed(2);`);
-op("search list", `const q = 'DUCT 3'.toLowerCase(); r = products.filter((p) => p.name.toLowerCase().includes(q));`);
-op("memoize", `r = m(i & 15);`, `const memo = (f) => { const c = new Map(); return (x) => { const k = JSON.stringify([x]); if (!c.has(k)) c.set(k, f(x)); return c.get(k); }; }; const m = memo((x) => x * 2)`);
-op("translate", `r = 'Hello {name}, you have {n} messages'.replace(/\\{(\\w+)\\}/g, (_, k) => data[k]);`, `const data = { name: 'Ann', n: 3 }`);
-op("deep clone", `r = clone(products[1]);`, `const clone = (o) => o === null || typeof o !== 'object' ? o : Array.isArray(o) ? o.map(clone) : Object.fromEntries(Object.entries(o).map(([k, v]) => [k, clone(v)]))`);
-op("uuid", `r = 'xxxxxxxx-xxxx-4xxx'.replace(/x/g, () => ((Math.random() * 16) | 0).toString(16));`);
-op("proxy state", `state.count = i; r = state.count;`, `const state = new Proxy({ count: 0 }, { get: (t, k, p) => Reflect.get(t, k, p), set: (t, k, v, p) => Reflect.set(t, k, v, p) })`);
-op("module exports", `r = load(i & 1);`, `const mods = [(m, e) => { e.a = 1; }, (m, e) => { Object.defineProperty(e, 'b', { enumerable: true, get: () => 2 }); }]; const load = (id) => { const m = { exports: {} }; mods[id](m, m.exports); return m.exports; }`);
+op(
+  "search list",
+  `const q = 'DUCT 3'.toLowerCase(); r = products.filter((p) => p.name.toLowerCase().includes(q));`,
+);
+op(
+  "memoize",
+  `r = m(i & 15);`,
+  `const memo = (f) => { const c = new Map(); return (x) => { const k = JSON.stringify([x]); if (!c.has(k)) c.set(k, f(x)); return c.get(k); }; }; const m = memo((x) => x * 2)`,
+);
+op(
+  "translate",
+  `r = 'Hello {name}, you have {n} messages'.replace(/\\{(\\w+)\\}/g, (_, k) => data[k]);`,
+  `const data = { name: 'Ann', n: 3 }`,
+);
+op(
+  "deep clone",
+  `r = clone(products[1]);`,
+  `const clone = (o) => o === null || typeof o !== 'object' ? o : Array.isArray(o) ? o.map(clone) : Object.fromEntries(Object.entries(o).map(([k, v]) => [k, clone(v)]))`,
+);
+op(
+  "uuid",
+  `r = 'xxxxxxxx-xxxx-4xxx'.replace(/x/g, () => ((Math.random() * 16) | 0).toString(16));`,
+);
+op(
+  "proxy state",
+  `state.count = i; r = state.count;`,
+  `const state = new Proxy({ count: 0 }, { get: (t, k, p) => Reflect.get(t, k, p), set: (t, k, v, p) => Reflect.set(t, k, v, p) })`,
+);
+op(
+  "module exports",
+  `r = load(i & 1);`,
+  `const mods = [(m, e) => { e.a = 1; }, (m, e) => { Object.defineProperty(e, 'b', { enumerable: true, get: () => 2 }); }]; const load = (id) => { const m = { exports: {} }; mods[id](m, m.exports); return m.exports; }`,
+);

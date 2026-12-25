@@ -17,7 +17,10 @@ op("build 32", `let s = ''; for (let k = 0; k < 32; k++) s += names[k & 7]; r = 
 op("charAt", `r = text.charAt(i & 31);`);
 op("index", `r = text[i & 31];`);
 op("charCodeAt", `r = text.charCodeAt(i & 31);`);
-op("walk chars", `let s = 0; for (let k = 0; k < text.length; k++) s += text.charCodeAt(k); r = s;`);
+op(
+  "walk chars",
+  `let s = 0; for (let k = 0; k < text.length; k++) s += text.charCodeAt(k); r = s;`,
+);
 op("for of chars", `let s = 0; for (const c of text) if (c === 'o') s++; r = s;`);
 op("equal", `r = names[i & 7] === 'gamma';`);
 op("compare", `r = names[i & 7] < names[(i + 1) & 7];`);
@@ -43,4 +46,7 @@ op("fromCharCode", `r = String.fromCharCode(65 + (i & 15));`);
 op("capitalize", `const w = names[i & 7]; r = w.charAt(0).toUpperCase() + w.slice(1);`);
 op("encodeURIComponent", `r = encodeURIComponent(text);`);
 op("decodeURIComponent", `r = decodeURIComponent('a%20b%26c%3Dd');`);
-op("btoa like loop", `let h = 0; for (let k = 0; k < path.length; k++) h = (h * 31 + path.charCodeAt(k)) | 0; r = h;`);
+op(
+  "btoa like loop",
+  `let h = 0; for (let k = 0; k < path.length; k++) h = (h * 31 + path.charCodeAt(k)) | 0; r = h;`,
+);

@@ -76,4 +76,6 @@ const wallMs = performance.now() - start;
 const { user, system } = process.threadCpuUsage(cpu);
 if (result.error || !result.times) throw new Error(`${name}: ${result.error ?? "no result"}`);
 const { times, ops } = result;
-console.log(JSON.stringify({ times, ops, wallMs, cpuMs: (user + system) / 1000, ...target.finish() }));
+console.log(
+  JSON.stringify({ times, ops, wallMs, cpuMs: (user + system) / 1000, ...target.finish() }),
+);

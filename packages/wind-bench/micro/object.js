@@ -33,14 +33,30 @@ op("for in", `let s = 0; for (const k in user) s += k.length; r = s;`);
 op("fromEntries", `r = Object.fromEntries(pairs);`, `const pairs = Object.entries(user)`);
 op("in", `r = 'email' in user;`);
 op("hasOwnProperty", `r = user.hasOwnProperty('email');`);
-op("hasOwn call", `r = has.call(user, keys[i % 5]);`, `const has = Object.prototype.hasOwnProperty`);
+op(
+  "hasOwn call",
+  `r = has.call(user, keys[i % 5]);`,
+  `const has = Object.prototype.hasOwnProperty`,
+);
 op("Object.hasOwn", `r = Object.hasOwn(user, 'missing');`);
 op("delete", `const o = { a: 1, b: 2, c: 3 }; delete o.b; r = o;`);
 op("freeze", `r = Object.freeze({ a: i, b: 2 });`);
 op("defineProperty", `r = Object.defineProperty({}, 'x', { value: i, enumerable: true });`);
-op("define getter", `r = Object.defineProperty({}, 'x', { get: get, enumerable: true });`, `const get = () => 1`);
-op("getter setter", `o.value = i; r = o.value;`, `const o = { n: 0, get value() { return this.n; }, set value(v) { this.n = v; } }`);
+op(
+  "define getter",
+  `r = Object.defineProperty({}, 'x', { get: get, enumerable: true });`,
+  `const get = () => 1`,
+);
+op(
+  "getter setter",
+  `o.value = i; r = o.value;`,
+  `const o = { n: 0, get value() { return this.n; }, set value(v) { this.n = v; } }`,
+);
 op("typeof", `r = typeof keys[i % 5] === 'string' && typeof user === 'object';`);
 op("truthy chain", `r = user && user.tags && user.tags.length > 0;`);
 op("toString tag", `r = Object.prototype.toString.call(user);`);
-op("dictionary count", `const w = keys[i % 5]; counts[w] = (counts[w] || 0) + 1;`, `const counts = {}`);
+op(
+  "dictionary count",
+  `const w = keys[i % 5]; counts[w] = (counts[w] || 0) + 1;`,
+  `const counts = {}`,
+);

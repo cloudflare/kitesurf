@@ -17,7 +17,11 @@ op("map set existing", `map.set(names[i & 63], i);`);
 op("map has missing", `r = map.has('nothing');`);
 op("map build 16", `const m = new Map(); for (let k = 0; k < 16; k++) m.set(names[k], k); r = m;`);
 op("map number keys", `r = m.get(i & 63);`, `const m = new Map(names.map((n, k) => [k, n]))`);
-op("map object keys", `r = m.get(objects[i & 63]);`, `const m = new Map(objects.map((o) => [o, 1]))`);
+op(
+  "map object keys",
+  `r = m.get(objects[i & 63]);`,
+  `const m = new Map(objects.map((o) => [o, 1]))`,
+);
 op("map forEach", `let s = 0; map.forEach((v) => { s += v; }); r = s;`);
 op("map to array", `r = Array.from(map.values());`);
 op("map add delete", `map.set('extra', i); r = map.delete('extra');`);

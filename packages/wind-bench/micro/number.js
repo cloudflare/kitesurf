@@ -37,4 +37,7 @@ op("parse iso date", `r = Date.parse('2024-03-15T13:45:30Z');`);
 op("date fields", `r = when.getFullYear() * 10000 + when.getMonth() * 100 + when.getDate();`);
 op("date to iso", `r = when.toISOString();`);
 op("date compare", `r = when - new Date(0) > 86400000;`);
-op("date format", `r = [when.getDate(), when.getMonth() + 1].map((n) => String(n).padStart(2, '0')).join('/');`);
+op(
+  "date format",
+  `r = [when.getDate(), when.getMonth() + 1].map((n) => String(n).padStart(2, '0')).join('/');`,
+);
