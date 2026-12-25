@@ -99,8 +99,8 @@ use protocol::{iterator_pair, returns_receiver};
 pub(crate) use protocol::protocol_step;
 mod resume;
 pub(crate) use resume::{
-    ParkedSlot, abandon_generator, call_next, finish_generator, resume_parked_fast, spill_parked,
-    step_object_iter, yield_parked_fast, yield_plain,
+    ParkedSlot, abandon_generator, call_next, finish_generator, park_first_yield,
+    resume_parked_fast, spill_parked, step_object_iter, yield_parked_running, yield_plain,
 };
 mod result;
 pub(crate) use result::{iter_result_shape, make_iter_result, make_iter_result_raw};

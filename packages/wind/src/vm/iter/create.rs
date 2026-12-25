@@ -211,6 +211,8 @@ pub(crate) fn remember_generators(
 ) {
     if let Some(proto) = proto.as_object() {
         vm.intrinsics.generator = iterator_ids(vm, proto);
+        vm.intrinsics.generator_return =
+            own_entry(vm, proto, Atom::RETURN).and_then(|entry| entry.value.as_object());
     }
     if let Some(async_proto) = async_proto.as_object() {
         vm.intrinsics.async_generator = iterator_ids(vm, async_proto);

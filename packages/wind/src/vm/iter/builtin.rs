@@ -11,7 +11,8 @@ use super::resume::Step;
 use super::*;
 use crate::builtins::object::own_entry;
 use crate::builtins::{array, collections};
-use crate::compiler::bytecode::{ExtOp, decode_bx};
+use crate::compiler::bytecode::{ExtOp, YIELD_RETURN_PATH, decode_bx};
+use crate::heap::data::{GEN_FLAG_INITIAL, GEN_FLAG_YIELDSTAR};
 use crate::realm::IteratorIds;
 use crate::vm::ic;
 
@@ -126,6 +127,7 @@ pub(crate) const ARRAY_SPECIES_INTACT: u8 = 4;
 pub(crate) const ARRAY_CONCAT_INTACT: u8 = 8;
 pub(super) const GENERATOR_INTACT: u8 = 16;
 pub(super) const ASYNC_GENERATOR_INTACT: u8 = 32;
+pub(super) const GENERATOR_RETURN_INTACT: u8 = 64;
 
 /// Cached epoch and bitmask for unchanged built-in array and map iteration prototypes.
 /// Any write to a watched prototype bumps the epoch and invalidates this entry.
@@ -269,6 +271,9 @@ fn check(vm: &mut Vm) -> u8 {
     if let Some(gen_proto) = vm.intrinsics.generator.proto {
         if generators_intact(vm, gen_proto) {
             flags |= GENERATOR_INTACT;
+            if holds_method(vm, gen_proto, Atom::RETURN, vm.intrinsics.generator_return) {
+                flags |= GENERATOR_RETURN_INTACT;
+            }
         }
         ic::watch(vm, gen_proto, None);
     }
@@ -621,6 +626,59 @@ pub(in crate::vm) fn open_async_iter_fast(
     NonZeroI32::new(2 + super::super::sign_extend_24(payload) as i32).unwrap_or(fallthrough)
 }
 
+#[inline(never)]
+fn close_plain_generator_fast(vm: &mut Vm, id: ObjectId) -> bool {
+    if iteration_flags(vm) & GENERATOR_RETURN_INTACT == 0 {
+        return false;
+    }
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Generator || header.shape != ShapeId::EMPTY {
+        return false;
+    }
+    let Some(gen_proto) = vm.intrinsics.generator.proto else {
+        return false;
+    };
+    let plain = match header.proto {
+        Some(proto) if proto == gen_proto => true,
+        Some(proto) => {
+            let proto_header = vm.heap.header(proto);
+            proto_header.kind == ObjectKind::Ordinary
+                && proto_header.shape == ShapeId::EMPTY
+                && proto_header.proto == Some(gen_proto)
+        }
+        None => false,
+    };
+    if !plain {
+        return false;
+    }
+    let payload = header.payload as u32;
+    match super::resume::try_discard_parked(vm, id) {
+        Some(true) => {
+            super::gen_impl::complete_generator(vm, payload);
+            true
+        }
+        Some(false) => false,
+        None => {
+            let Some(data) = vm.heap.generators.get_raw(payload) else {
+                return false;
+            };
+            let closable = !data.is_async_queue()
+                && match data.state {
+                    GeneratorState::Completed | GeneratorState::SuspendedStart => true,
+                    GeneratorState::SuspendedYield => {
+                        data.flags & (GEN_FLAG_YIELDSTAR | GEN_FLAG_INITIAL) == 0
+                            && data.reg & YIELD_RETURN_PATH == 0
+                    }
+                    GeneratorState::Executing => false,
+                };
+            if closable {
+                super::gen_impl::complete_generator(vm, payload);
+            }
+            closable
+        }
+    }
+}
+
 /// Skips `IteratorClose` for an active array cursor when no `return` method exists.
 /// Falls back to `exec_ext` when prototypes changed or the iterator is not an array.
 #[inline]
@@ -632,6 +690,12 @@ pub(in crate::vm) fn skip_close_array_fast(
 ) -> Option<NonZeroI32> {
     let iter_slot = base + usize::from(decode_bx(word) >> 8);
     let raw = *vm.regs.get(iter_slot)?;
+    if let Some(id) = raw.as_object() {
+        if !close_plain_generator_fast(vm, id) {
+            return None;
+        }
+        return NonZeroI32::new(2 + super::super::sign_extend_24(payload) as i32);
+    }
     let intact = raw
         .as_i32()
         .filter(|&pos| pos >= 0)

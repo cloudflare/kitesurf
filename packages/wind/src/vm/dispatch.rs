@@ -1094,7 +1094,29 @@ impl Vm {
                         pin.set_reg(usize::from(decode_bx(word) as u8), Value::UNDEFINED);
                         pc = ipc.wrapping_add(2 + (payload >> 24) as usize);
                         continue;
-                    } else if super::loop_ops::runs_in_loop(op_byte)
+                    }
+                    if self.parked_gen.is_some() {
+                        if op_byte == ExtOp::Yield as u8
+                            && let Some(next_pc) = super::iter::yield_parked_running(
+                                self,
+                                word,
+                                pin.reg(usize::from(payload as u8)),
+                                ipc,
+                            )
+                        {
+                            pin = self.parked_gen.caller_pin();
+                            pc = next_pc.as_ptr().cast_const();
+                            continue;
+                        }
+                        if op_byte == ExtOp::IterStep as u8
+                            && let Some(next_pc) = super::iter::resume_parked_fast(self, ipc)
+                        {
+                            pin = self.parked_gen.gen_pin();
+                            pc = next_pc.as_ptr().cast_const();
+                            continue;
+                        }
+                    }
+                    if super::loop_ops::runs_in_loop(op_byte)
                         && let Some(step) = super::loop_ops::run(self, pin, word, payload, ipc)
                     {
                         pc = ipc.wrapping_offset(step.get() as isize);
@@ -1133,7 +1155,7 @@ impl Vm {
                         pc = ipc.wrapping_add(2);
                         continue;
                     } else if op_byte == ExtOp::Yield as u8
-                        && let Some(next_pc) = super::iter::yield_parked_fast(
+                        && let Some(next_pc) = super::iter::park_first_yield(
                             self,
                             word,
                             pin.reg(usize::from(payload as u8)),
@@ -1141,13 +1163,6 @@ impl Vm {
                         )
                     {
                         pin = self.parked_gen.caller_pin();
-                        pc = next_pc.as_ptr().cast_const();
-                        continue;
-                    } else if op_byte == ExtOp::IterStep as u8
-                        && self.parked_gen.is_parked()
-                        && let Some(next_pc) = super::iter::resume_parked_fast(self, ipc)
-                    {
-                        pin = self.parked_gen.gen_pin();
                         pc = next_pc.as_ptr().cast_const();
                         continue;
                     } else if op_byte == ExtOp::IterStep as u8

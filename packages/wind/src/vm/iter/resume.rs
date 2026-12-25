@@ -21,7 +21,10 @@ use crate::vm::{
 
 mod parked;
 use parked::loop_consumer;
-pub(crate) use parked::{ParkedSlot, resume_parked_fast, spill_parked, yield_parked_fast};
+pub(crate) use parked::{
+    ParkedSlot, park_first_yield, resume_parked_fast, spill_parked, yield_parked_running,
+};
+pub(super) use parked::try_discard_parked;
 
 /// What became of one step of a generator. `Item` has the value already, and without one the
 /// generator has ended.

@@ -95,6 +95,7 @@ pub struct Intrinsics {
     pub map_iterator: IteratorIds,
     pub set_iterator: IteratorIds,
     pub generator: IteratorIds,
+    pub generator_return: Option<ObjectId>,
     pub async_generator: IteratorIds,
     /// `Iterator.prototype[Symbol.iterator]`, which only returns its receiver. Generators and
     /// all other built-in iterators inherit it.
@@ -201,6 +202,7 @@ impl Intrinsics {
             map_iterator,
             set_iterator,
             generator,
+            generator_return,
             async_generator,
             iterator_self,
             async_iterator_self,
@@ -252,6 +254,7 @@ impl Intrinsics {
             map_entries,
             iterator_self,
             async_iterator_self,
+            generator_return,
             error_ctor,
             error_stack_getter,
             error_stack_setter,

@@ -5,8 +5,8 @@
 //! Loops over arrays remember that nothing has changed how arrays iterate. Whatever a page changes
 //! after that has to take effect in the very next loop.
 
-use super::{ARRAY_INTACT, GENERATOR_INTACT, MAP_INTACT};
-use crate::{Engine, eval_fresh};
+use super::{ARRAY_INTACT, GENERATOR_INTACT, GENERATOR_RETURN_INTACT, MAP_INTACT};
+use crate::{DefaultHost, Engine, eval_fresh};
 
 /// Everything runs often enough to be remembered before the page changes something. `closed`
 /// counts the calls of a `return` method, which no loop over an array has at first.
@@ -744,4 +744,240 @@ fn map_early_exit_calls_return_when_added_mid_loop() {
 })()
 "#;
     assert_eq!(eval_fresh(script).expect("map early exit"), "10,30,1");
+}
+
+#[test]
+fn pure_literal_generator_defaults_skip_prologue_and_match_v8() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "function* range(a, b, step = 1) {\n\
+             for (let i = a; i < b; i += step) yield i;\n\
+             }",
+        )
+        .expect("define range");
+    // The defining script's chunk is dead once it returns; collect first so GC-zeal
+    // variants cannot sweep it during the measured eval.
+    engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+    let chunks_before = engine.realm().vm.chunks.len();
+    assert_eq!(
+        engine
+            .eval_script("let s = 0; for (const v of range(0, 5)) s += v; s")
+            .expect("loop"),
+        "10"
+    );
+    assert_eq!(engine.realm().vm.chunks.len(), chunks_before + 1);
+    let script = r#"
+(() => {
+  function* range(a, b, step = 1) {
+    for (let i = a; i < b; i += step) yield i;
+  }
+  function* down(a, b = 4, step = -1) {
+    for (let i = a; i >= b; i += step) yield i;
+  }
+  function* vals(a = "hi", b = false, c = null, d = 2n) {
+    yield a; yield b; yield c; yield d;
+  }
+  function* shad(a = 1) { var a = a + 10; yield a; }
+  const g1 = range(0, 5);
+  const r1 = g1.return(99);
+  const preReturn = `${r1.value}:${r1.done}:${g1.next().done}`;
+  const g2 = range(0, 5);
+  let thrown = "";
+  try { g2.throw("e1"); } catch (e) { thrown = e; }
+  const log = [];
+  function* side(x = (log.push("def"), 1)) {
+    log.push("body");
+    yield x;
+  }
+  const g3 = side();
+  log.push("after");
+  g3.next();
+  let shadowed;
+  {
+    let undefined = 7;
+    function* sh(a = undefined) { yield a; }
+    const g4 = sh();
+    undefined = 8;
+    shadowed = g4.next().value;
+  }
+  function* refParam(a, b = a + 1) { yield b; }
+  function* destr({ a } = { a: 5 }) { yield a; }
+  return [
+    range.length,
+    [...range(0, 5)].join(),
+    [...range(0, 5, undefined)].join(),
+    [...range(0, 5, 2)].join(),
+    [...range(0, 5, 2, 99)].join(),
+    [...down(5)].join(),
+    [...vals()].map(String).join(":"),
+    [...shad()].join(),
+    preReturn,
+    thrown,
+    log.join(","),
+    shadowed,
+    [...refParam(4)].join(),
+    [...destr()].join(),
+  ].join("|");
+})()
+"#;
+    assert_eq!(
+        eval_fresh(script).expect("pure defaults"),
+        "2|0,1,2,3,4|0,1,2,3,4|0,2,4|0,2,4|5,4|hi:false:null:2|11|99:true:true|e1|def,after,body|7|5|5"
+    );
+}
+
+#[test]
+fn generator_early_exit_fast_close_and_fallbacks() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "function* range(a, b, step = 1) {\n\
+             for (let i = a; i < b; i += step) yield i;\n\
+             }\n\
+             let s = 0;\n\
+             function run() {\n\
+               for (let i = 0; i < 1000; i++) {\n\
+                 for (const v of range(0, 1000)) {\n\
+                   s += v;\n\
+                   if (v === 2) break;\n\
+                 }\n\
+               }\n\
+             }",
+        )
+        .expect("setup");
+    assert_eq!(engine.eval_script("run(); s").expect("first"), "3000");
+    let known = engine.realm().vm.array_iteration;
+    assert_eq!(
+        known.map(|(.., flags)| flags & GENERATOR_RETURN_INTACT != 0),
+        Some(true)
+    );
+    assert_eq!(engine.eval_script("run(); s").expect("second"), "6000");
+    engine.realm_mut().vm.collect_young(&mut DefaultHost);
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+    engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+    engine
+        .eval_script(
+            "Object.getPrototypeOf(range.prototype).return =\n\
+             () => ({ value: 0, done: true })",
+        )
+        .expect("mutate generator return");
+    assert_eq!(
+        engine
+            .eval_script("for (const v of range(0, 5)) { if (v === 1) break; } 0")
+            .expect("mutated close"),
+        "0"
+    );
+    let known = engine.realm().vm.array_iteration;
+    assert_eq!(
+        known.map(|(.., flags)| flags & GENERATOR_RETURN_INTACT != 0),
+        Some(false)
+    );
+    let script = r#"
+(() => {
+  function* range(a, b, step = 1) {
+    for (let i = a; i < b; i += step) yield i;
+  }
+  const res = [];
+  {
+    const g = range(1, 5);
+    const vals = [];
+    for (const v of g) { vals.push(v); if (v === 2) break; }
+    res.push(vals.join(",") + ":" + g.next().done);
+  }
+  {
+    const g = range(0, 5);
+    let x = 0;
+    for (const v of g) {
+      const inner = range(10, 11);
+      x = inner.next().value;
+      break;
+    }
+    res.push(x + ":" + g.next().done);
+  }
+  {
+    const g = range(1, 2);
+    const vals = [];
+    for (const v of g) {
+      vals.push(v);
+      vals.push(g.next().done);
+      break;
+    }
+    res.push(vals.join(",") + ":" + g.next().done);
+  }
+  {
+    let closed = 0;
+    function* fin() { try { yield 1; yield 2; } finally { closed++; } }
+    for (const v of fin()) break;
+    res.push(closed);
+  }
+  {
+    let closed = 0;
+    function* inner() { try { yield 1; yield 2; } finally { closed++; } }
+    function* outer() { yield* inner(); }
+    for (const v of outer()) break;
+    res.push(closed);
+  }
+  {
+    const g = range(0, 5);
+    let caught = "";
+    try { for (const v of g) { if (v === 0) throw "stop"; } } catch (e) { caught = e; }
+    res.push(caught + ":" + g.next().done);
+  }
+  {
+    let closed = 0;
+    const g = range(0, 5);
+    g.return = () => { closed++; return { value: 0, done: true }; };
+    for (const v of g) break;
+    res.push(closed);
+  }
+  {
+    let closed = 0;
+    function* customFn() { yield 1; yield 2; }
+    customFn.prototype.return = () => { closed++; return { value: 0, done: true }; };
+    for (const v of customFn()) break;
+    res.push(closed);
+  }
+  {
+    let closed = 0;
+    const genProto = Object.getPrototypeOf(range.prototype);
+    const originalReturn = genProto.return;
+    genProto.return = function () { closed++; return { value: 0, done: true }; };
+    try {
+      for (const v of range(0, 5)) break;
+    } finally {
+      genProto.return = originalReturn;
+    }
+    res.push(closed);
+  }
+  {
+    const g = range(0, 5);
+    const vals = [];
+    for (const v of g) { vals.push(v); if (v === 1) break; }
+    res.push(vals.join(",") + ":" + [...g].length);
+  }
+  {
+    const order = [];
+    function* genInner() {
+      try { yield 1; yield 2; } finally { order.push("inner"); }
+    }
+    function* genOuter() {
+      try { yield 10; yield 20; } finally { order.push("outer"); }
+    }
+    outerLabel:
+    for (const x of genOuter()) {
+      for (const y of genInner()) {
+        if (y === 1) break outerLabel;
+      }
+    }
+    res.push(order.join(","));
+  }
+  return res.join("|");
+})()
+"#;
+    assert_eq!(
+        eval_fresh(script).expect("early exit fallbacks"),
+        "1,2:true|10:true|1,true:true|1|1|stop:true|1|1|1|0,1:0|inner,outer"
+    );
 }

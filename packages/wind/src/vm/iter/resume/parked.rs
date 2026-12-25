@@ -360,21 +360,21 @@ pub(crate) fn resume_parked_fast(vm: &mut Vm, ipc: *const u32) -> Option<NonNull
     NonNull::new(core::ptr::with_exposed_provenance_mut(vm.parked_gen.gen_pc))
 }
 
-/// Parks a yielding `for-of` generator in `run_u32` and returns the caller's resume, kept inlined
-/// so a step pays no call and folds `parked_gen`/`frames`/`regs` to static addresses.
+/// Parks an already-armed `for-of` generator in `run_u32` without spilling `Ext` state.
+/// Returns `None` if another generator owns the slot so the cold `park_first` path runs.
 #[inline(always)]
-pub(crate) fn yield_parked_fast(
+pub(crate) fn yield_parked_running(
     vm: &mut Vm,
     word: u32,
     value: Value,
     ipc: *const u32,
 ) -> Option<NonNull<u32>> {
     if vm.parked_gen.state_and_reg as u16 != PARKED_RUNNING {
-        return park_first(vm, word, value, ipc);
+        return None;
     }
     let owner_depth = vm.parked_gen.depth_and_epoch as u32 as usize;
     if vm.frames.len() != owner_depth + 1 {
-        return park_first(vm, word, value, ipc);
+        return None;
     }
     let flags = vm.frames[owner_depth].flags();
     let base_and_dest = vm.parked_gen.gen_base_and_dest;
@@ -399,7 +399,12 @@ pub(crate) fn yield_parked_fast(
 /// Cold and out of line because it only runs once per parked generator, not on every step.
 #[cold]
 #[inline(never)]
-fn park_first(vm: &mut Vm, word: u32, value: Value, ipc: *const u32) -> Option<NonNull<u32>> {
+pub(crate) fn park_first_yield(
+    vm: &mut Vm,
+    word: u32,
+    value: Value,
+    ipc: *const u32,
+) -> Option<NonNull<u32>> {
     if vm.parked_gen.is_parked() {
         return None;
     }
@@ -497,6 +502,28 @@ fn park_first(vm: &mut Vm, word: u32, value: Value, ipc: *const u32) -> Option<N
         frame: parked_frame,
     };
     NonNull::new(core::ptr::with_exposed_provenance_mut(caller_pc))
+}
+
+/// Discards a parked generator on early `for-of` exit when its `yield` needs no `finally`
+/// cleanup, skipping the register copy into `GeneratorData::saved`.
+pub(in crate::vm::iter) fn try_discard_parked(vm: &mut Vm, id: ObjectId) -> Option<bool> {
+    let state_and_reg = vm.parked_gen.state_and_reg;
+    let state = state_and_reg as u16;
+    if vm.parked_gen.generator != Some(id) || state == PARKED_EMPTY {
+        return None;
+    }
+    if state != PARKED_READY || ((state_and_reg >> 16) as u16) & YIELD_RETURN_PATH != 0 {
+        return Some(false);
+    }
+    vm.parked_gen.state_and_reg = u32::from(PARKED_EMPTY);
+    for frame in vm.frames.iter_mut().rev() {
+        if frame.flags() & FRAME_HAS_PARKED != 0 {
+            frame.clear_flags(FRAME_HAS_PARKED);
+            break;
+        }
+    }
+    vm.regs_limit = vm.regs.len();
+    Some(true)
 }
 
 /// Copies the parked generator's registers back into `GeneratorData::saved` and lifts the

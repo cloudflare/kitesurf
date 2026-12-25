@@ -10,6 +10,7 @@ use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::dynamic_scope::DynamicScope;
 use crate::compiler::emit::{Compiler, MAX_FAST_LOCAL};
+use crate::compiler::expr::unwrap_paren;
 use crate::compiler::module::ModulePart;
 use crate::compiler::scope::{
     analyze_lexicals, collect_block_lexicals, collect_function_vars, BindingKind,
@@ -95,6 +96,25 @@ fn stmt_terminates(arena: &AstArena, stmt: StmtId) -> bool {
 }
 
 impl<'a> Compiler<'a> {
+    fn is_pure_param_default(&self, expr: ExprId) -> bool {
+        let id = unwrap_paren(self.arena, expr);
+        match &self.arena.expr(id).kind {
+            ExprKind::Number(_)
+            | ExprKind::BigInt(_)
+            | ExprKind::String(_)
+            | ExprKind::Boolean(_)
+            | ExprKind::Null => true,
+            ExprKind::Unary {
+                op: UnaryOp::Plus | UnaryOp::Minus,
+                arg,
+            } => {
+                let inner = unwrap_paren(self.arena, *arg);
+                matches!(self.arena.expr(inner).kind, ExprKind::Number(_))
+            }
+            _ => false,
+        }
+    }
+
     /// Compiles a function expression into `dst` via `NewClosure`.
     #[optimize(size)]
     pub(crate) fn emit_function_expr(
@@ -497,6 +517,21 @@ impl<'a> Compiler<'a> {
             self.push_variable_object_scope(variable_object_reg);
             self.emit_params_prologue(&plans, arguments_reg, span)?;
         }
+        let pure_params = !spill_params
+            && !uses_arguments
+            && !stores_new_target
+            && !func_has_direct_eval
+            && plans.iter().all(|plan| match plan.kind {
+                ParamKind::Simple => true,
+                ParamKind::Default(init) => {
+                    matches!(
+                        self.arena.pat(plan.pat).kind,
+                        PatKind::Default { pat: inner, .. }
+                            if matches!(self.arena.pat(inner).kind, PatKind::Ident(_))
+                    ) && self.is_pure_param_default(init)
+                }
+                _ => false,
+            });
         drop(plans);
         self.emit_undefined_vars(&undefined_vars, func, span)?;
         let mut func_decls: SmallVec<[(Atom, FnId); 4]> = SmallVec::new();
@@ -509,10 +544,10 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
-        for (atom, func_id) in func_decls {
+        for &(atom, func_id) in &func_decls {
             self.emit_hoisted_function(atom, func_id, span)?;
         }
-        if is_generator {
+        if is_generator && (!pure_params || !func_decls.is_empty()) {
             let label = self.new_label();
             self.bind_label(label);
             self.ctx_mut().body_label = Some(label);
