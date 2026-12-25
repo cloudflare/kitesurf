@@ -256,6 +256,31 @@ pub(super) fn split_shortcut(vm: &mut Vm, this: Value, first: Value, second: Val
     crate::builtins::string::extra::split_cached(vm, input, sep, lim)
 }
 
+#[inline(never)]
+pub(super) fn string_index_of_shortcut(
+    vm: &mut Vm,
+    argc: u8,
+    this: Value,
+    first: Value,
+    second: Value,
+) -> Value {
+    let (Some(id), Some(search)) = (this.as_string(), first.as_string()) else {
+        return Value::EMPTY;
+    };
+    let start = if argc <= 1 || second.is_undefined() {
+        0usize
+    } else if let Some(n) = second.as_i32() {
+        let len = vm.heap.strings.len(id) as usize;
+        (n.max(0) as usize).min(len)
+    } else {
+        return Value::EMPTY;
+    };
+    match crate::builtins::string::search_forward(vm, id, search, start) {
+        Ok(found) => Value::from_i32(found.map_or(-1, |index| index as i32)),
+        Err(_) => Value::EMPTY,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 pub(super) fn extended_shortcut(

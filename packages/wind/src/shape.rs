@@ -318,6 +318,7 @@ pub struct ShapeTable {
     symbols: HashSet<SymbolId, FxBuildHasher>,
     proto_epochs: [u32; PROTO_EPOCH_BUCKETS],
     global_proto_epoch: u64,
+    proto_write_epoch: u32,
     plain_array_word0: u64,
     own_accessor_epoch: u32,
     shapes_for_deletes: u16,
@@ -351,6 +352,7 @@ impl ShapeTable {
             symbols: HashSet::default(),
             proto_epochs: [0; PROTO_EPOCH_BUCKETS],
             global_proto_epoch: 0,
+            proto_write_epoch: 0,
             plain_array_word0: INVALID_PLAIN_ARRAY_WORD0,
             own_accessor_epoch: 0,
             shapes_for_deletes: MAX_SHAPES_FOR_DELETES,
@@ -859,6 +861,11 @@ impl ShapeTable {
         self.global_proto_epoch
     }
 
+    #[inline]
+    pub fn proto_write_epoch(&self) -> u32 {
+        self.proto_write_epoch
+    }
+
     #[inline(always)]
     fn plain_array_word0_for(proto: ObjectId) -> u64 {
         (u64::from(proto.raw()) << 32) | u64::from(ShapeId::DENSE_ARRAY.0)
@@ -916,6 +923,7 @@ impl ShapeTable {
         let slot = &mut self.proto_epochs[bucket & (PROTO_EPOCH_BUCKETS - 1)];
         *slot = slot.wrapping_add(1);
         self.global_proto_epoch = self.global_proto_epoch.wrapping_add(1);
+        self.proto_write_epoch = self.proto_write_epoch.wrapping_add(1);
         self.plain_array_word0 = INVALID_PLAIN_ARRAY_WORD0;
         *slot
     }
@@ -927,6 +935,18 @@ impl ShapeTable {
 
     /// Bumps every prototype epoch bucket and the global epoch.
     pub fn bump_all_proto_epochs(&mut self) {
+        for epoch in &mut self.proto_epochs {
+            *epoch = epoch.wrapping_add(1);
+        }
+        self.global_proto_epoch = self.global_proto_epoch.wrapping_add(1);
+        self.proto_write_epoch = self.proto_write_epoch.wrapping_add(1);
+        self.plain_array_word0 = INVALID_PLAIN_ARRAY_WORD0;
+        self.own_accessor_epoch = self.own_accessor_epoch.wrapping_add(1);
+    }
+
+    /// Invalidates object-id prototype caches after GC freed objects without bumping
+    /// `proto_write_epoch`, which guards only permanent realm-rooted prototypes.
+    pub fn bump_gc_proto_epochs(&mut self) {
         for epoch in &mut self.proto_epochs {
             *epoch = epoch.wrapping_add(1);
         }

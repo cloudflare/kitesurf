@@ -705,6 +705,11 @@ pub(super) fn install(vm: &mut Vm, host: Host<'_>) {
     let tag_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
     for (index, &(name, ctor_fn)) in WEAK_CTORS.iter().enumerate() {
         let proto = create_shaped_proto(vm, object_proto);
+        if index == 0 {
+            vm.intrinsics.weak_map_proto = Some(proto);
+        } else if index == 1 {
+            vm.intrinsics.weak_set_proto = Some(proto);
+        }
         vm.root_temp(Value::from_object(proto));
         let ctor_value = ctor(vm, host, name, ctor_fn, Some(proto));
         vm.root_temp(ctor_value);

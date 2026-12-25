@@ -74,6 +74,7 @@ impl super::ShapeTable {
             symbols: hashbrown::HashSet::with_hasher(rustc_hash::FxBuildHasher),
             proto_epochs: [0; super::PROTO_EPOCH_BUCKETS],
             global_proto_epoch: 0,
+            proto_write_epoch: 0,
             own_accessor_epoch: 0,
             shapes_for_deletes: super::MAX_SHAPES_FOR_DELETES,
             extra_bytes: 0,

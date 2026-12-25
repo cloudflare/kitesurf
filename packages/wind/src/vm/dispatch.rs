@@ -26,7 +26,7 @@ use super::compare_jumps::{
     load_prims, raise_fuel_error, second_word, strict_eq_slow, word_after,
 };
 use super::fast_ops::loose_eq_fast;
-use super::ic::{fast_get_other, fast_set_prop, is_own, view_own};
+use super::ic::{MethodHit, fast_get_other, fast_method_get, fast_set_prop, is_own, view_own};
 use super::indexed_ops::{
     Ran, add_wrap_rest, fast_add_wrap, fast_get_at, fast_set_at, get_at_rest, set_at_rest,
 };
@@ -732,46 +732,52 @@ impl Vm {
                     let cache = pin.ic_at(c);
                     let view = pin.raw(self);
                     let next = pin.index(pc);
-                    let callee = fast_get_other(self, view, cache, cache.slot_aux, receiver);
-                    if callee.is_empty() {
-                        if let Some(callee) = super::call::enter_prop_get_fast(
-                            self,
-                            cache,
-                            receiver,
-                            METHOD_GET_DST | u16::from(a),
-                            next,
-                        )
-                        .into_option()
-                        {
-                            pin = callee.pin;
-                            pc = callee.pc;
-                            continue;
-                        }
-                        apply_ran!(
-                            self,
-                            pin,
-                            super::call::call_method_ic(
-                                self,
-                                host,
-                                a,
-                                argc,
-                                usize::from(c),
-                                pin.index(ipc),
-                                next,
-                            )
-                        );
-                        continue;
-                    }
-                    let shortcut = match super::call::push_closure_fast::<true>(
-                        self, callee, receiver, a, argc, next,
-                    ) {
-                        FastCall::Pushed(resume) => {
-                            pin = resume.pin;
-                            pc = resume.pc;
-                            continue;
-                        }
-                        FastCall::Other(shortcut) => shortcut,
-                    };
+                    let (callee, shortcut) =
+                        match fast_method_get(self, view, cache, cache.slot_aux, receiver) {
+                            MethodHit::Direct(callee, shortcut) => (callee, shortcut),
+                            MethodHit::Callee(callee) => {
+                                let shortcut = match super::call::push_closure_fast::<true>(
+                                    self, callee, receiver, a, argc, next,
+                                ) {
+                                    FastCall::Pushed(resume) => {
+                                        pin = resume.pin;
+                                        pc = resume.pc;
+                                        continue;
+                                    }
+                                    FastCall::Other(shortcut) => shortcut,
+                                };
+                                (callee, shortcut)
+                            }
+                            MethodHit::Miss => {
+                                if let Some(callee) = super::call::enter_prop_get_fast(
+                                    self,
+                                    cache,
+                                    receiver,
+                                    METHOD_GET_DST | u16::from(a),
+                                    next,
+                                )
+                                .into_option()
+                                {
+                                    pin = callee.pin;
+                                    pc = callee.pc;
+                                    continue;
+                                }
+                                apply_ran!(
+                                    self,
+                                    pin,
+                                    super::call::call_method_ic(
+                                        self,
+                                        host,
+                                        a,
+                                        argc,
+                                        usize::from(c),
+                                        pin.index(ipc),
+                                        next,
+                                    )
+                                );
+                                continue;
+                            }
+                        };
                     finish_call_hint!(self, host, pin, callee, a, argc, next, shortcut);
                 }
                 number::KeepArguments => {

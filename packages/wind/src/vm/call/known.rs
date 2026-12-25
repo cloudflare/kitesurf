@@ -43,6 +43,28 @@ fn reenter_shortcut(
 
 #[cold]
 #[inline(never)]
+fn resolve_method_callee(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    chunk: crate::value::ChunkId,
+    instr_pc: u32,
+    slot: usize,
+) -> OpResult {
+    let receiver = vm.regs.get(slot + 1).copied().unwrap_or(Value::UNDEFINED);
+    let Some(atom) = vm.chunk_body(chunk).ok().and_then(|body| {
+        let c = crate::compiler::bytecode::decode_c(*body.code.get(instr_pc as usize)?);
+        body.ics.get(usize::from(c)).map(|ic| ic.atom)
+    }) else {
+        return OpResult::Unhandled;
+    };
+    match super::property::get_property(vm, host, receiver, atom) {
+        Ok(value) => OpResult::Value(value),
+        Err(error) => super::exception::raise_error(vm, instr_pc, error),
+    }
+}
+
+#[cold]
+#[inline(never)]
 pub(super) fn call_known_fallback(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -57,7 +79,16 @@ pub(super) fn call_known_fallback(
         return OpResult::Unhandled.into();
     };
     let caller_base = caller.reg_base() as usize;
+    let chunk = caller.chunk();
     let slot = caller_base + usize::from(a);
+    let mut callee = callee;
+    if callee.is_empty() {
+        callee = match resolve_method_callee(vm, host, chunk, instr_pc, slot) {
+            OpResult::Value(value) => value,
+            OpResult::Caught => return OpResult::Caught.into(),
+            OpResult::Unhandled => return OpResult::Unhandled.into(),
+        };
+    }
     set_reg(vm, slot, callee);
     let Some(callee_id) = callee.as_object() else {
         let ran = fail_callee_ran(vm, instr_pc, callee);
@@ -131,10 +162,24 @@ pub(super) fn call_known_hint_slow(
     callee: Value,
     site_bits: u64,
 ) -> Packed {
+    let a = site_bits as u8;
     let Some(caller) = vm.frames.last() else {
         return OpResult::Unhandled.into();
     };
-    let slot = caller.reg_base() as usize + usize::from(site_bits as u8);
+    let slot = caller.reg_base() as usize + usize::from(a);
+    if callee.is_empty() {
+        let argc = (site_bits >> 8) as u8;
+        let resume_pc = (site_bits >> 32) as u32;
+        let instr_pc = resume_pc.wrapping_sub(u32::from((site_bits >> 16) as u8));
+        let chunk = caller.chunk();
+        let c = vm
+            .chunk_body(chunk)
+            .ok()
+            .and_then(|body| body.code.get(instr_pc as usize).copied())
+            .map_or(0, crate::compiler::bytecode::decode_c);
+        let ran = super::call_method_ic(vm, host, a, argc, usize::from(c), instr_pc, resume_pc);
+        return ran_to_packed(vm, slot, ran);
+    }
     set_reg(vm, slot, callee);
     let ran = call_known_slow(vm, host, callee, site_bits);
     ran_to_packed(vm, slot, ran)

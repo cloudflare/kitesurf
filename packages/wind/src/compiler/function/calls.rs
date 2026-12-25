@@ -554,7 +554,7 @@ impl<'a> Compiler<'a> {
             return Ok(None);
         };
         for &arg in args {
-            if !self.is_inert(arg)? {
+            if !self.is_pure(arg)? {
                 self.emit_abc(Opcode::GetPropIc, base, base + 1, slot, span);
                 return Ok(None);
             }

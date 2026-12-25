@@ -36,6 +36,7 @@ use super::packed::Packed;
 use super::{CallOutcome, OpResult, Vm, call_text, exception, ic, known_error, property};
 use native::Native;
 pub(super) use native::is_string_replace;
+pub(super) use native::shortcut_id_of as native_shortcut_id;
 use start::{find, push};
 const ERR_NATIVE_MISSING: &str = "native function is missing";
 pub(crate) const ERR_MAX_STACK: &str = "Maximum call stack size exceeded";
