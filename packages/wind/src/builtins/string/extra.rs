@@ -24,7 +24,7 @@ use crate::string::Text;
 use crate::value::{ShapeId, StringId, SymbolId, Value};
 use crate::vm::{NativeFnPtr, Vm};
 
-use super::replace::{Replacement, replace, replace_first};
+use super::replace::{Replacement, replace, replace_all_plain, replace_first};
 use super::string_ops;
 use super::{SYMBOL_ITERATOR, require_coercible};
 use crate::builtins::shared::{alloc_shared_array, alloc_shared_owner_empty, finish_split_array};
@@ -282,10 +282,12 @@ fn do_replace(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], all: boo
         search.as_string(),
         replace_value.as_string(),
     ) {
-        if !all
-            && let Some((result, work)) =
-                replace_first(&mut vm.heap.strings, [input, pattern, template])
-        {
+        let fast = if all {
+            replace_all_plain(&mut vm.heap.strings, [input, pattern, template])
+        } else {
+            replace_first(&mut vm.heap.strings, [input, pattern, template])
+        };
+        if let Some((result, work)) = fast {
             vm.charge_work(work)?;
             return Ok(sv(result));
         }
