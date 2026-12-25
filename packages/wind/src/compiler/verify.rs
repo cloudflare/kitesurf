@@ -20,8 +20,10 @@ use crate::parser::PError as JsError;
 use crate::tuning;
 use crate::value::Value;
 
+mod const_arrays;
 mod fuse;
 pub(crate) use fuse::fuse_superinstructions;
+use const_arrays::verify_const_arrays;
 
 #[optimize(size)]
 pub(crate) fn instruction_words(word: u32) -> usize {
@@ -73,8 +75,7 @@ fn invalid(message: impl Into<String>) -> JsError {
     JsError::new(ErrorKind::InternalError, message)
 }
 
-#[inline]
-#[optimize(size)]
+#[inline(always)]
 fn check_reg(reg: u8, max_regs: u16) -> Result<(), JsError> {
     if u16::from(reg) < max_regs {
         return Ok(());
@@ -82,19 +83,17 @@ fn check_reg(reg: u8, max_regs: u16) -> Result<(), JsError> {
     Err(reg_oob_error(&[reg], max_regs))
 }
 
-#[inline]
-#[optimize(size)]
+#[inline(always)]
 fn check_reg2(a: u8, b: u8, max_regs: u16) -> Result<(), JsError> {
-    if u16::from(a) < max_regs && u16::from(b) < max_regs {
+    if u16::from(a.max(b)) < max_regs {
         return Ok(());
     }
     Err(reg_oob_error(&[a, b], max_regs))
 }
 
-#[inline]
-#[optimize(size)]
+#[inline(always)]
 fn check_reg3(a: u8, b: u8, c: u8, max_regs: u16) -> Result<(), JsError> {
-    if u16::from(a) < max_regs && u16::from(b) < max_regs && u16::from(c) < max_regs {
+    if u16::from(a.max(b).max(c)) < max_regs {
         return Ok(());
     }
     Err(reg_oob_error(&[a, b, c], max_regs))
@@ -118,8 +117,7 @@ fn reg_oob_error(regs: &[u8], max_regs: u16) -> JsError {
     invalid(message)
 }
 
-#[inline]
-#[optimize(size)]
+#[inline(always)]
 fn check_window(base: u8, count: u16, max_regs: u16) -> Result<(), JsError> {
     let end = usize::from(base) + usize::from(count);
     if end <= usize::from(max_regs) && end <= 256 {
@@ -141,8 +139,7 @@ fn window_oob_error(base: u8, count: u16) -> JsError {
     invalid(message)
 }
 
-#[inline]
-#[optimize(size)]
+#[inline(always)]
 fn check_index(idx: u32, len: usize, what: &str) -> Result<(), JsError> {
     if (idx as usize) < len {
         return Ok(());
@@ -539,74 +536,21 @@ pub(crate) fn jump_target(code: &[u32], pc: usize, word: u32) -> Option<i64> {
     Some(pc as i64 + offset)
 }
 
-#[inline]
+#[cold]
+#[inline(never)]
 #[optimize(size)]
-fn verify_instruction(
+fn verify_instruction_slow(
     body: &ChunkBody,
     pc: usize,
+    word: u32,
     jumps: &mut SmallVec<[(usize, i64); 8]>,
 ) -> Result<usize, JsError> {
-    let word = body.code[pc];
     let op = decode_op(word);
     let max = body.max_regs;
     let a = decode_a(word);
     let b = decode_b(word);
     let c = decode_c(word);
     match op {
-        Opcode::Mov => {
-            // The source may be a slot above the 256 that other operands can name, so all 16 bits
-            // count here.
-            check_reg(a, max)?;
-            if decode_bx(word) >= max {
-                return Err(invalid("copied register out of bounds"));
-            }
-        }
-        Opcode::KeepArguments => check_reg2(a, b, max)?,
-        Opcode::LoadConst => {
-            check_reg(a, max)?;
-            check_index(u32::from(decode_bx(word)), body.consts.len(), "const")?;
-        }
-        Opcode::LoadSmi | Opcode::GetGlobalSlot => check_reg(a, max)?,
-        Opcode::Return => {
-            check_reg(a, max)?;
-            if c == RETURN_ITER_RESULT {
-                check_reg(b, max)?;
-            } else if decode_bx(word) > RETURN_UNDEFINED {
-                return Err(invalid("invalid Return operand"));
-            }
-        }
-        Opcode::LoadPrim => {
-            check_reg(a, max)?;
-            if decode_bx(word) > PrimKind::This as u16 {
-                return Err(invalid("invalid PrimKind immediate"));
-            }
-        }
-        Opcode::Add
-        | Opcode::Sub
-        | Opcode::Mul
-        | Opcode::Div
-        | Opcode::Mod
-        | Opcode::BitAnd
-        | Opcode::BitOr
-        | Opcode::BitXor
-        | Opcode::Shl
-        | Opcode::Shr
-        | Opcode::Ushr
-        | Opcode::StrictEq
-        | Opcode::Lt
-        | Opcode::Le
-        | Opcode::GetElem
-        | Opcode::GetElemRef
-        | Opcode::SetElem => check_reg3(a, b, c, max)?,
-        Opcode::AddIntImm
-        | Opcode::UpdateNumeric
-        | Opcode::BitAndImm
-        | Opcode::BitOrImm
-        | Opcode::BitXorImm
-        | Opcode::ShlImm
-        | Opcode::ShrImm
-        | Opcode::UshrImm
-        | Opcode::MulImm => check_reg2(a, b, max)?,
         Opcode::BinaryConst => {
             let payload = second_word(body, pc, "truncated BinaryConst instruction")?;
             check_reg2(a, b, max)?;
@@ -615,30 +559,6 @@ fn verify_instruction(
             }
             check_index(payload, body.consts.len(), "const")?;
             return Ok(pc + 2);
-        }
-        Opcode::Neg | Opcode::Not => {
-            check_reg(a, max)?;
-            if decode_bx(word) >= max {
-                return Err(invalid("unary operand register out of bounds"));
-            }
-        }
-        Opcode::Jmp => {
-            let target = (pc as i64) + 1 + i64::from(decode_sjx(word));
-            jumps.push((pc, target));
-        }
-        Opcode::JmpIfFalse | Opcode::JmpIfTrue => {
-            check_reg(a, max)?;
-            let target = (pc as i64) + 1 + i64::from(decode_sbx(word));
-            jumps.push((pc, target));
-        }
-        Opcode::LtJmpFalse | Opcode::LeJmpFalse | Opcode::EqJmpFalse => {
-            check_reg2(a, b, max)?;
-            let target = (pc as i64) + 1 + i64::from(decode_imm8(word));
-            jumps.push((pc, target));
-        }
-        Opcode::GetPropIc | Opcode::SetPropIc | Opcode::DefinePropIc => {
-            check_reg2(a, b, max)?;
-            check_index(u32::from(c), body.ic_count(), "ic")?;
         }
         // Stored code can come from a build that has this instruction. The interpreter loop would
         // end there without an error.
@@ -650,27 +570,12 @@ fn verify_instruction(
             check_reg3(a, b, c, max)?;
             return Ok(pc + 2);
         }
-        Opcode::GetGlobalIc => {
-            check_reg(a, max)?;
-            check_index(u32::from(decode_bx(word)), body.atoms().len(), "atom")?;
-        }
         Opcode::SetGlobalSlot => {
             let name = second_word(body, pc, "truncated SetGlobalSlot instruction")?;
             check_reg(a, max)?;
             check_index(name & 0xFFFF, body.atoms().len(), "atom")?;
             return Ok(pc + 2);
         }
-        Opcode::GetUpval | Opcode::SetUpval => {
-            check_reg(a, max)?;
-            check_index(u32::from(decode_bx(word)), body.upvalues.len(), "upvalue")?;
-        }
-        Opcode::Call | Opcode::CallMethodIc => {
-            check_window(a, u16::from(b) + 2, max)?;
-            if op == Opcode::CallMethodIc {
-                check_index(u32::from(c), body.ic_count(), "ic")?;
-            }
-        }
-        Opcode::Construct => check_window(a, u16::from(b) + 1, max)?,
         Opcode::ApplyArguments => {
             check_window(a, 4, max)?;
             check_reg(b, max)?;
@@ -755,6 +660,7 @@ fn verify_instruction(
             verify_ext(body, word, payload, pc, jumps)?;
             return Ok(pc + 2);
         }
+        _ => return Ok(pc + 1),
     }
     Ok(pc + 1)
 }
@@ -830,8 +736,40 @@ pub(crate) fn verify_chunk_inner(body: &ChunkBody) -> Result<(), JsError> {
     verify_chunk_checked(body, false)
 }
 
+#[cold]
 #[inline(never)]
 #[optimize(size)]
+fn jump_error(pc: usize, target: i64, non_boundary: bool) -> JsError {
+    let mut message = String::with_capacity(64);
+    message.push_str("jump at pc ");
+    push_u64(&mut message, pc as u64);
+    message.push_str(if non_boundary {
+        " targets non-instruction boundary "
+    } else {
+        " targets "
+    });
+    if target < 0 {
+        message.push('-');
+    }
+    push_u64(&mut message, target.unsigned_abs());
+    if !non_boundary {
+        message.push_str(" outside code");
+    }
+    invalid(message)
+}
+
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn handler_error(index: usize, suffix: &str) -> JsError {
+    let mut message = String::with_capacity(64);
+    message.push_str("exception handler ");
+    push_u64(&mut message, index as u64);
+    message.push_str(suffix);
+    invalid(message)
+}
+
+#[inline(never)]
 fn verify_chunk_checked(body: &ChunkBody, check_spans: bool) -> Result<(), JsError> {
     if body.max_regs == 0 {
         let mut message = String::with_capacity(48);
@@ -850,126 +788,187 @@ fn verify_chunk_checked(body: &ChunkBody, check_spans: bool) -> Result<(), JsErr
     } else {
         debug_assert!(body.spans.verify_indexed(body.span_index()).is_ok());
     }
-    let mut string_consts: Option<rustc_hash::FxHashSet<u64>> = None;
-    for array in body.const_arrays() {
-        if array.len() > crate::builtins::MAX_DENSE_ARRAY_LEN as usize {
-            return Err(invalid("const array length out of range"));
-        }
-        let crate::compiler::bytecode::ConstArray::Values(values) = array else {
-            continue;
-        };
-        for &value in values.iter() {
-            if !crate::compiler::bytecode::ConstArray::is_primitive_value(value) {
-                return Err(invalid("const array contains non-primitive value"));
-            }
-            if !value.is_string() {
-                continue;
-            }
-            let consts = string_consts.get_or_insert_with(|| {
-                body.consts
-                    .iter()
-                    .copied()
-                    .filter(|entry| entry.is_string())
-                    .map(|entry| entry.to_bits())
-                    .collect()
-            });
-            if !consts.contains(&value.to_bits()) {
-                return Err(invalid("const array string is not a constant"));
-            }
-        }
+    if !body.const_arrays().is_empty() {
+        verify_const_arrays(body)?;
     }
-    let mut boundaries: SmallVec<[u64; 4]> = SmallVec::new();
-    let words = body.code.len().div_ceil(64) + 1;
-    boundaries.resize(words, 0);
+    let code = &*body.code;
+    let code_len = code.len();
+    let max = body.max_regs;
+    let consts_len = body.consts.len();
+    let ic_count = body.ic_count();
+    let upvalues_len = body.upvalues.len();
+    let atoms_len = body.atoms().len();
+    let words = code_len.div_ceil(64) + 1;
+    let mut small_bounds = [0u64; 8];
+    let mut heap_bounds = Vec::new();
+    let boundaries: &mut [u64] = if words <= 8 {
+        &mut small_bounds[..words]
+    } else {
+        heap_bounds.resize(words, 0);
+        &mut heap_bounds
+    };
     let mut jumps: SmallVec<[(usize, i64); 8]> = SmallVec::new();
     let mut last = None;
     let mut pc = 0usize;
-    while pc < body.code.len() {
+    while pc < code_len {
         boundaries[pc >> 6] |= 1u64 << (pc & 63);
-        last = Some((pc, body.code[pc]));
-        pc = verify_instruction(body, pc, &mut jumps)?;
+        let word = code[pc];
+        last = Some((pc, word));
+        let op = decode_op(word);
+        let a = decode_a(word);
+        let b = decode_b(word);
+        let c = decode_c(word);
+        match op {
+            Opcode::Mov | Opcode::Neg | Opcode::Not => {
+                check_reg(a, max)?;
+                if decode_bx(word) >= max {
+                    return Err(invalid(if op == Opcode::Mov {
+                        "copied register out of bounds"
+                    } else {
+                        "unary operand register out of bounds"
+                    }));
+                }
+            }
+            Opcode::KeepArguments => check_reg2(a, b, max)?,
+            Opcode::LoadConst => {
+                check_reg(a, max)?;
+                check_index(u32::from(decode_bx(word)), consts_len, "const")?;
+            }
+            Opcode::LoadSmi | Opcode::GetGlobalSlot => check_reg(a, max)?,
+            Opcode::Return => {
+                check_reg(a, max)?;
+                if c == RETURN_ITER_RESULT {
+                    check_reg(b, max)?;
+                } else if decode_bx(word) > RETURN_UNDEFINED {
+                    return Err(invalid("invalid Return operand"));
+                }
+            }
+            Opcode::LoadPrim => {
+                check_reg(a, max)?;
+                if decode_bx(word) > PrimKind::This as u16 {
+                    return Err(invalid("invalid PrimKind immediate"));
+                }
+            }
+            Opcode::Add
+            | Opcode::Sub
+            | Opcode::Mul
+            | Opcode::Div
+            | Opcode::Mod
+            | Opcode::BitAnd
+            | Opcode::BitOr
+            | Opcode::BitXor
+            | Opcode::Shl
+            | Opcode::Shr
+            | Opcode::Ushr
+            | Opcode::StrictEq
+            | Opcode::Lt
+            | Opcode::Le
+            | Opcode::GetElem
+            | Opcode::GetElemRef
+            | Opcode::SetElem => check_reg3(a, b, c, max)?,
+            Opcode::AddIntImm
+            | Opcode::UpdateNumeric
+            | Opcode::BitAndImm
+            | Opcode::BitOrImm
+            | Opcode::BitXorImm
+            | Opcode::ShlImm
+            | Opcode::ShrImm
+            | Opcode::UshrImm
+            | Opcode::MulImm => check_reg2(a, b, max)?,
+            Opcode::Jmp => {
+                let target = (pc as i64) + 1 + i64::from(decode_sjx(word));
+                jumps.push((pc, target));
+            }
+            Opcode::JmpIfFalse | Opcode::JmpIfTrue => {
+                check_reg(a, max)?;
+                let target = (pc as i64) + 1 + i64::from(decode_sbx(word));
+                jumps.push((pc, target));
+            }
+            Opcode::LtJmpFalse | Opcode::LeJmpFalse | Opcode::EqJmpFalse => {
+                check_reg2(a, b, max)?;
+                let target = (pc as i64) + 1 + i64::from(decode_imm8(word));
+                jumps.push((pc, target));
+            }
+            Opcode::GetPropIc | Opcode::SetPropIc | Opcode::DefinePropIc => {
+                check_reg2(a, b, max)?;
+                check_index(u32::from(c), ic_count, "ic")?;
+            }
+            Opcode::GetGlobalIc => {
+                check_reg(a, max)?;
+                check_index(u32::from(decode_bx(word)), atoms_len, "atom")?;
+            }
+            Opcode::GetUpval | Opcode::SetUpval => {
+                check_reg(a, max)?;
+                check_index(u32::from(decode_bx(word)), upvalues_len, "upvalue")?;
+            }
+            Opcode::Call | Opcode::CallMethodIc => {
+                check_window(a, u16::from(b) + 2, max)?;
+                if op == Opcode::CallMethodIc {
+                    check_index(u32::from(c), ic_count, "ic")?;
+                }
+            }
+            Opcode::Construct => check_window(a, u16::from(b) + 1, max)?,
+            _ => {
+                pc = verify_instruction_slow(body, pc, word, &mut jumps)?;
+                continue;
+            }
+        }
+        pc += 1;
     }
-    if pc != body.code.len() {
+    if pc != code_len {
         return Err(invalid("instruction extends past end of code"));
     }
     let ends_safely = last.is_some_and(|(last_pc, word)| match decode_op(word) {
-        Opcode::Return => last_pc + 1 == body.code.len(),
-        Opcode::Ext => last_pc + 2 == body.code.len() && decode_a(word) == ExtOp::Throw as u8,
+        Opcode::Return => last_pc + 1 == code_len,
+        Opcode::Ext => last_pc + 2 == code_len && decode_a(word) == ExtOp::Throw as u8,
         _ => false,
     });
     if !ends_safely {
         return Err(invalid("code does not end with a return or throw"));
     }
-    boundaries[body.code.len() >> 6] |= 1u64 << (body.code.len() & 63);
+    boundaries[code_len >> 6] |= 1u64 << (code_len & 63);
     let is_boundary = |pc: usize| boundaries[pc >> 6] & (1u64 << (pc & 63)) != 0;
     let body_start = body.body_start() as usize;
-    if body_start >= body.code.len() || !is_boundary(body_start) {
+    if body_start >= code_len || !is_boundary(body_start) {
         let mut message = String::with_capacity(40);
         message.push_str("invalid body start ");
         push_u64(&mut message, body_start as u64);
         return Err(invalid(message));
     }
     for (pc, target) in jumps {
-        if target < 0 || target >= body.code.len() as i64 {
-            let mut message = String::with_capacity(48);
-            message.push_str("jump at pc ");
-            push_u64(&mut message, pc as u64);
-            message.push_str(" targets ");
-            if target < 0 {
-                message.push('-');
-            }
-            push_u64(&mut message, target.unsigned_abs());
-            message.push_str(" outside code");
-            return Err(invalid(message));
+        if target < 0 || target >= code_len as i64 {
+            return Err(jump_error(pc, target, false));
         }
         if !is_boundary(target as usize) {
-            let mut message = String::with_capacity(64);
-            message.push_str("jump at pc ");
-            push_u64(&mut message, pc as u64);
-            message.push_str(" targets non-instruction boundary ");
-            if target < 0 {
-                message.push('-');
-            }
-            push_u64(&mut message, target.unsigned_abs());
-            return Err(invalid(message));
+            return Err(jump_error(pc, target, true));
         }
     }
     for (index, handler) in body.handlers().iter().enumerate() {
         let start = handler.try_start as usize;
         let end = handler.try_end as usize;
         let handler_pc = handler.handler_pc as usize;
-        if start > end || end > body.code.len() {
-            let mut message = String::with_capacity(48);
-            message.push_str("exception handler ");
-            push_u64(&mut message, index as u64);
-            message.push_str(" range out of bounds");
-            return Err(invalid(message));
+        if start > end || end > code_len {
+            return Err(handler_error(index, " range out of bounds"));
         }
         if !is_boundary(start) || !is_boundary(end) {
-            let mut message = String::with_capacity(64);
-            message.push_str("exception handler ");
-            push_u64(&mut message, index as u64);
-            message.push_str(" range not on instruction boundary");
-            return Err(invalid(message));
+            return Err(handler_error(index, " range not on instruction boundary"));
         }
-        if handler_pc >= body.code.len() || !is_boundary(handler_pc) {
-            let mut message = String::with_capacity(48);
-            message.push_str("exception handler ");
-            push_u64(&mut message, index as u64);
-            message.push_str(" handler_pc invalid");
-            return Err(invalid(message));
+        if handler_pc >= code_len || !is_boundary(handler_pc) {
+            return Err(handler_error(index, " handler_pc invalid"));
         }
-        check_reg(handler.catch_reg, body.max_regs)?;
+        check_reg(handler.catch_reg, max)?;
     }
     if !body.ics.is_empty() && !body.ic_atoms.is_empty() {
         return Err(invalid("chunk has both cold and warm inline caches"));
     }
-    if body.ic_count() > 256 {
+    if ic_count > 256 {
         return Err(invalid("inline cache table exceeds 8-bit index limit"));
     }
     for &atom in &body.ic_atoms {
-        if let Some(place) = InlineCache::new(atom).private_place() {
-            check_index(place & 0xFFFF, body.upvalues.len(), "upvalue")?;
+        if atom.is_symbol()
+            && let Some(place) = InlineCache::new(atom).private_place()
+        {
+            check_index(place & 0xFFFF, upvalues_len, "upvalue")?;
         }
     }
     for ic in &body.ics {
@@ -977,7 +976,7 @@ fn verify_chunk_checked(body: &ChunkBody, check_spans: bool) -> Result<(), JsErr
             check_index(ic.slot_or_pic(), body.pics.len(), "pic")?;
         }
         if let Some(place) = ic.private_place() {
-            check_index(place & 0xFFFF, body.upvalues.len(), "upvalue")?;
+            check_index(place & 0xFFFF, upvalues_len, "upvalue")?;
         }
     }
     for pic in &body.pics {
