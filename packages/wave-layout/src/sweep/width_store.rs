@@ -71,6 +71,14 @@ fn home(node: u32, mask: usize) -> usize {
     ((key ^ (key >> 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15) as usize) & mask
 }
 
+/// The index size for `used` heads, at most half full so a lookup probes few slots.
+fn index_slots(used: usize) -> usize {
+    used.saturating_add(1)
+        .saturating_mul(2)
+        .max(64)
+        .next_power_of_two()
+}
+
 fn decode_parts(min: f32, max: f32, plus: u32) -> Result<IntrinsicSizes, Reason> {
     if plus == 0 {
         Ok(IntrinsicSizes {
@@ -160,18 +168,18 @@ impl WidthStore {
         self.index.shrink_to_fit();
     }
 
-    /// Drop the entries whose node keep rejects, and compact the rest.
+    /// Drop the entries whose node keep rejects. Kept entries stay in their chunks and the index
+    /// is rebuilt for them, so a small drop copies nothing; the chunks are rebuilt only when most
+    /// of them would stay wasted.
     pub(super) fn retain(&mut self, keep: impl Fn(NodeId) -> bool) {
-        let old_entries = std::mem::take(&mut self.entries);
-        let old_index = std::mem::take(&mut self.index);
-        let slots = old_index.len().max(64);
-        self.index = vec![0u32; slots];
-        self.used = 0;
-        for &head in &old_index {
+        let old = std::mem::take(&mut self.index);
+        let mut heads: Vec<u32> = Vec::with_capacity(self.used.min(old.len()));
+        let mut kept = 0usize;
+        for &head in &old {
             if head == 0 {
                 continue;
             }
-            let Some(first) = old_entries.get(head - 1) else {
+            let Some(first) = self.entries.get(head - 1) else {
                 continue;
             };
             let Some(node) = NodeId::from_raw(first.node) else {
@@ -180,18 +188,70 @@ impl WidthStore {
             if !keep(node) {
                 continue;
             }
+            heads.push(head);
+            kept += 1 + usize::from(first.link & PREV_MASK != 0);
+        }
+        if heads.is_empty() {
+            self.clear();
+        } else if kept.saturating_mul(2).saturating_add(32) < self.entries.len() {
+            self.rewrite(&heads);
+        } else {
+            self.reindex(&heads, old);
+        }
+    }
+
+    /// Put the kept heads into an index sized for them, leaving the entry chunks in place. The old
+    /// index is reused when it is already the right size, so a small drop allocates nothing.
+    fn reindex(&mut self, heads: &[u32], old: Vec<u32>) {
+        let slots = index_slots(heads.len());
+        let mut index = if old.len() == slots {
+            let mut kept = old;
+            kept.fill(0);
+            kept
+        } else {
+            vec![0u32; slots]
+        };
+        let mask = index.len() - 1;
+        let mut used = 0usize;
+        for &head in heads {
+            let Some(node) = self.entries.get(head - 1).map(|entry| entry.node) else {
+                continue;
+            };
+            let mut slot = home(node, mask);
+            while index[slot] != 0 {
+                slot = (slot + 1) & mask;
+            }
+            index[slot] = head;
+            used += 1;
+        }
+        self.index = index;
+        self.used = used;
+    }
+
+    /// Move the kept chains into fresh chunks, dropping the entries that were not kept.
+    fn rewrite(&mut self, heads: &[u32]) {
+        let old = std::mem::take(&mut self.entries);
+        self.index = Vec::new();
+        self.used = 0;
+        for &head in heads {
             let mut chain = [(0u64, 0.0f32, 0.0f32, 0u32); 2];
             let mut count = 0usize;
             let mut next = head;
             while next != 0 && count < 2 {
                 let index = next - 1;
-                let Some(entry) = old_entries.get(index) else {
+                let Some(entry) = old.get(index) else {
                     break;
                 };
                 chain[count] = (entry.key, entry.min, entry.max, entry.link >> 27);
                 count += 1;
                 next = entry.link & PREV_MASK;
             }
+            let Some(node) = old
+                .get(head - 1)
+                .and_then(|entry| NodeId::from_raw(entry.node))
+            else {
+                continue;
+            };
             for &(key, min, max, plus) in chain[..count].iter().rev() {
                 self.put(node, key, decode_parts(min, max, plus));
             }

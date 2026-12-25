@@ -57,8 +57,6 @@ pub(super) struct LineOut {
     pub(super) width: f32,
     pub(super) height: f32,
     pub(super) baseline: f32,
-    pub(super) ascent: f32,
-    pub(super) descent: f32,
     pub(super) run_start: u32,
     pub(super) run_len: u32,
     pub(super) box_start: u32,
@@ -66,6 +64,8 @@ pub(super) struct LineOut {
     pub(super) atomic_start: u32,
     pub(super) atomic_len: u32,
 }
+
+const _: () = assert!(size_of::<LineOut>() == 44);
 
 /// One text run: a font and size, a node and byte range, and its glyphs.
 #[derive(Clone, Copy, Debug)]
@@ -101,10 +101,9 @@ pub(super) struct BoxOut {
     pub(super) y: f32,
     pub(super) width: f32,
     pub(super) height: f32,
-    pub(super) before: f32,
-    pub(super) cut_start: bool,
-    pub(super) cut_end: bool,
 }
+
+const _: () = assert!(size_of::<BoxOut>() == 20);
 
 /// One atomic inline box on a line, in the border box of the block.
 #[derive(Clone, Copy, Debug)]
@@ -191,13 +190,53 @@ pub(super) fn copy_ranges<R: ParagraphRange, T: Copy>(
     Some(())
 }
 
+/// High 3 bits of `lines`: the refusal. Low 29 bits: where the paragraph's lines start.
+const REFUSAL_SHIFT: u32 = 29;
+const LINE_START_MASK: u32 = (1 << REFUSAL_SHIFT) - 1;
+
 #[derive(Clone, Copy, Debug, Default)]
 struct Entry {
-    line_start: u32,
+    lines: u32,
     line_len: u32,
-    refusal: Refusal,
     scroll: PhysicalSize,
     ink: PhysicalRect,
+}
+
+const _: () = assert!(size_of::<Entry>() == 32);
+
+impl Entry {
+    fn new(line_start: u32, line_len: u32, scroll: PhysicalSize, ink: PhysicalRect) -> Self {
+        Self {
+            lines: line_start & LINE_START_MASK,
+            line_len,
+            scroll,
+            ink,
+        }
+    }
+
+    /// A paragraph that has no lines in this band, and why.
+    fn refused(refusal: Refusal) -> Self {
+        Self {
+            lines: (refusal as u32) << REFUSAL_SHIFT,
+            ..Self::default()
+        }
+    }
+
+    fn refusal(self) -> Refusal {
+        match self.lines >> REFUSAL_SHIFT {
+            0 => Refusal::None,
+            1 => Refusal::Missing,
+            2 => Refusal::Content,
+            3 => Refusal::Shape,
+            4 => Refusal::Effect,
+            5 => Refusal::ListItem,
+            _ => Refusal::TableCaption,
+        }
+    }
+
+    fn line_start(self) -> u32 {
+        self.lines & LINE_START_MASK
+    }
 }
 
 /// The lines of a band of paragraphs, in one buffer. Dropping it drops all of them.
@@ -257,13 +296,15 @@ impl Band {
         self.clear();
         self.first = from;
         let to = to.min(records.paragraphs.len());
+        self.entries.reserve(to.saturating_sub(from) as usize);
         for index in from..to {
             let Some(paragraph) = records.paragraphs.get(index).copied() else {
                 break;
             };
             let entry = self.shape_one(doc, styles, finder, records, index, &paragraph);
-            if entry.refusal != Refusal::None {
-                self.counts[refusal_slot(entry.refusal)] += 1;
+            let refusal = entry.refusal();
+            if refusal != Refusal::None {
+                self.counts[refusal_slot(refusal)] += 1;
             }
             self.entries.push(entry);
         }
@@ -280,12 +321,7 @@ impl Band {
     ) -> Entry {
         let shape = match shape_paragraph(doc, styles, finder, records, index, paragraph) {
             Ok(shape) => shape,
-            Err(refusal) => {
-                return Entry {
-                    refusal,
-                    ..Entry::default()
-                };
-            }
+            Err(refusal) => return Entry::refused(refusal),
         };
         let line_start = self.lines.len() as u32;
         for (line_index, line) in shape.lines.iter().enumerate() {
@@ -322,23 +358,15 @@ impl Band {
                         glyph_len: *glyph_len,
                         is_rtl: *is_rtl,
                     }),
-                    LineItem::InlineBoxDecoration {
-                        node_id,
-                        rect,
-                        before,
-                        cut_start,
-                        cut_end,
-                        ..
-                    } => self.boxes.push(BoxOut {
-                        node: *node_id,
-                        x: rect.x,
-                        y: rect.y,
-                        width: rect.width,
-                        height: rect.height,
-                        before: *before,
-                        cut_start: *cut_start,
-                        cut_end: *cut_end,
-                    }),
+                    LineItem::InlineBoxDecoration { node_id, rect, .. } => {
+                        self.boxes.push(BoxOut {
+                            node: *node_id,
+                            x: rect.x,
+                            y: rect.y,
+                            width: rect.width,
+                            height: rect.height,
+                        });
+                    }
                     LineItem::AtomicBox { .. } => {}
                 }
             }
@@ -386,8 +414,6 @@ impl Band {
                 width: line.rect.width,
                 height: line.rect.height,
                 baseline: line.baseline,
-                ascent: line.ascent,
-                descent: line.descent,
                 run_start,
                 run_len: run_end - run_start,
                 box_start,
@@ -396,13 +422,12 @@ impl Band {
                 atomic_len: atomic_end - atomic_start,
             });
         }
-        Entry {
+        Entry::new(
             line_start,
-            line_len: shape.lines.len() as u32,
-            refusal: Refusal::None,
-            scroll: shape.scroll,
-            ink: shape.ink,
-        }
+            shape.lines.len() as u32,
+            shape.scroll,
+            shape.ink,
+        )
     }
 
     /// Drop every line and keep the memory for the next band.
@@ -424,18 +449,18 @@ impl Band {
 
     /// Why a paragraph has no lines, or `None` when it has them.
     pub(super) fn refusal(&self, paragraph: u32) -> Option<Refusal> {
-        Some(self.entry(paragraph)?.refusal)
+        Some(self.entry(paragraph)?.refusal())
     }
 
     /// Where the lines of one paragraph start in the buffer.
     pub(super) fn first_line(&self, paragraph: u32) -> u32 {
-        self.entry(paragraph).map_or(0, |entry| entry.line_start)
+        self.entry(paragraph).map_or(0, |entry| entry.line_start())
     }
 
     /// What the lines of one paragraph add to its block's scroll and ink overflow.
     pub(super) fn extent(&self, paragraph: u32) -> Option<(PhysicalSize, PhysicalRect)> {
         let entry = self.entry(paragraph)?;
-        (entry.refusal == Refusal::None).then_some((entry.scroll, entry.ink))
+        (entry.refusal() == Refusal::None).then_some((entry.scroll, entry.ink))
     }
 
     /// The lines of one paragraph, empty when it is not in this band or was refused.
@@ -443,7 +468,7 @@ impl Band {
         let Some(entry) = self.entry(paragraph) else {
             return &[];
         };
-        span(&self.lines, entry.line_start, entry.line_len)
+        span(&self.lines, entry.line_start(), entry.line_len)
     }
 
     pub(super) fn run(&self, run: u32) -> Option<&RunOut> {

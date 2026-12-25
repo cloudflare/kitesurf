@@ -4,6 +4,8 @@
 
 //! What the sweep needs to know about an element, looked up once per computed style.
 
+#[cfg(target_pointer_width = "32")]
+use std::mem::size_of;
 use std::sync::Arc;
 
 use markup5ever::local_name;
@@ -66,7 +68,7 @@ pub(super) struct SweepStyle {
     /// Keeps the computed style at `address` alive, so no other style takes its address.
     keep: ServoArc<ComputedValues>,
     /// The pass that last used this entry, to drop what a full pass did not use.
-    seen: u64,
+    seen: u32,
     /// The style of text in the block, once a paragraph asked for it.
     pub(super) text: Option<StyleId>,
     pub(super) role: Role,
@@ -77,6 +79,9 @@ pub(super) struct SweepStyle {
     pub(super) flat: bool,
 }
 
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(size_of::<SweepStyle>() <= 40);
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PseudoInfo {
     pub(super) role: Role,
@@ -85,12 +90,35 @@ pub(super) struct PseudoInfo {
     pub(super) image: bool,
 }
 
+/// High 3 bits of `id_bits`: the pseudo bits. Low 29 bits: the style id.
+const SLOT_BITS_SHIFT: u32 = 29;
+const SLOT_ID_MASK: u32 = (1 << SLOT_BITS_SHIFT) - 1;
+
 /// One remembered lookup, by the address of a computed style and its pseudo bits.
 #[derive(Clone, Copy, Debug, Default)]
 struct Slot {
     address: usize,
-    bits: u8,
-    id: u32,
+    id_bits: u32,
+}
+
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(size_of::<Slot>() == 8);
+
+impl Slot {
+    fn new(address: usize, bits: u8, id: u32) -> Self {
+        Self {
+            address,
+            id_bits: (u32::from(bits) << SLOT_BITS_SHIFT) | (id & SLOT_ID_MASK),
+        }
+    }
+
+    fn bits(self) -> u8 {
+        (self.id_bits >> SLOT_BITS_SHIFT) as u8
+    }
+
+    fn id(self) -> u32 {
+        self.id_bits & SLOT_ID_MASK
+    }
 }
 
 const SLOTS: usize = 64;
@@ -100,8 +128,11 @@ const SLOTS: usize = 64;
 struct PseudoEntry {
     keep: ServoArc<ComputedValues>,
     info: Option<PseudoInfo>,
-    seen: u64,
+    seen: u32,
 }
+
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(size_of::<PseudoEntry>() == 16);
 
 /// What a `Styles` table keeps between layout passes of one document. Each address it keys is
 /// held by an `Arc`, so another style cannot take the address of a style it still knows.
@@ -118,7 +149,7 @@ pub(super) struct StylesCache {
     /// Shares the rare fields and fonts of the styles this table takes in.
     interner: StyleInterner,
     /// Counts the passes that looked entries up, so a full pass can drop the ones it missed.
-    seen: u64,
+    seen: u32,
 }
 
 impl StylesCache {
@@ -167,7 +198,7 @@ impl<'a> Styles<'a> {
 
     /// A table that continues `cache`, with no text style from the pass that built it.
     pub(super) fn with_cache(doc: &'a Document, mut cache: StylesCache) -> Self {
-        cache.seen += 1;
+        cache.seen = cache.seen.wrapping_add(1);
         for entry in &mut cache.list {
             entry.text = None;
         }
@@ -295,8 +326,8 @@ impl<'a> Styles<'a> {
         let slot = (address.wrapping_mul(0x9E37_79B9) >> (usize::BITS - 6)) & (SLOTS - 1);
         let known = *self.cache.slots.get(slot)?;
         let bits = pseudo_bits(&data.styles.pseudos);
-        let id = if known.address == address && known.bits == bits {
-            known.id
+        let id = if known.address == address && known.bits() == bits {
+            known.id()
         } else {
             self.lookup_new(el, computed, address, bits, slot)
         };
@@ -325,7 +356,7 @@ impl<'a> Styles<'a> {
         let next = self.cache.list.len() as u32;
         let id = *self.cache.ids.entry((address, bits)).or_insert(next);
         if let Some(known) = self.cache.slots.get_mut(slot) {
-            *known = Slot { address, bits, id };
+            *known = Slot::new(address, bits, id);
         }
         if id == next {
             self.push_new(el, computed, address, bits);
