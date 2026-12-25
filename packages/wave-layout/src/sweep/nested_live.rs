@@ -580,7 +580,9 @@ impl Sweep<'_, '_> {
         stop: Option<BoxId>,
     ) -> Option<Island> {
         let context = self.state.frames[index].context as usize;
-        let mut exclusions = self.floats_of(index)?.exclusion_space().clone();
+        if self.floats_of(index).is_none() {
+            return None;
+        }
         let parent_index = if all { index.checked_sub(1)? } else { index };
         let main = self.islands.layout.box_id(node);
         let using_scratch = main.is_none();
@@ -611,6 +613,11 @@ impl Sweep<'_, '_> {
         };
         let space = self.flow_space_in(boxes, parent_index, id, None)?;
         self.tally_old("box", id, || why.key());
+        // The layout adds floats to the context, so it takes the space and puts it back.
+        let Some(floats) = self.floats_of_mut(index) else {
+            return None;
+        };
+        let mut exclusions = floats.take_exclusions();
         let result = {
             let Sweep {
                 doc,
@@ -642,13 +649,13 @@ impl Sweep<'_, '_> {
             self.work.scratch_boxes = BoxTree::new();
         }
         self.work.release_scratch();
+        if let Some(floats) = self.state.floats.get_mut(context).and_then(|f| f.as_mut()) {
+            floats.replace_exclusions(exclusions);
+        }
         let result = result?;
         let stats = &mut self.records.stats;
         stats.live += 1;
         *stats.leaves.entry(why.key()).or_default() += 1;
-        if let Some(floats) = self.state.floats.get_mut(context).and_then(|f| f.as_mut()) {
-            floats.replace_exclusions(exclusions);
-        }
         Some(result)
     }
 
@@ -719,8 +726,10 @@ impl Sweep<'_, '_> {
         if !is_bfc {
             if let Some(floats) = self.floats_of(index) {
                 let prefix = float_start.min(floats.len());
-                for exclusion in &floats.exclusions()[..prefix] {
-                    exclusions.add_float(*exclusion);
+                if let Some(kept) = floats.exclusions().get(..prefix) {
+                    for exclusion in kept {
+                        exclusions.add_float(*exclusion);
+                    }
                 }
             }
         }

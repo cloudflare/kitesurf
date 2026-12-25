@@ -118,9 +118,11 @@ fn auto_or_px(value: LengthPctAuto) -> Option<Option<f32>> {
 /// The padding in px, or `None` if any side is not a plain length.
 #[inline]
 fn plain_padding(rare: Option<&RareBoxStyle>) -> Option<[f32; 4]> {
-    let values = rare.map_or([LengthPct::Px(0.0); 4], |rare| rare.padding);
+    let Some(rare) = rare else {
+        return Some([0.0; 4]);
+    };
     let mut out = [0.0f32; 4];
-    for (slot, value) in out.iter_mut().zip(values) {
+    for (slot, value) in out.iter_mut().zip(rare.padding) {
         let LengthPct::Px(px) = value else {
             return None;
         };

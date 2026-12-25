@@ -24,13 +24,17 @@ impl Sweep<'_, '_> {
         node: NodeId,
         style: u32,
     ) -> Result<Vec<NodeId>, ()> {
+        let doc = self.doc;
+        let mut at = doc.links(node).and_then(|links| links.parent);
+        // A block that the container holds directly has no inline element around it.
+        if at == Some(container) {
+            return Ok(Vec::new());
+        }
         let (mode, dir) = {
             let own = &self.styles.get(style).style;
             (own.writing_mode, own.direction)
         };
-        let doc = self.doc;
         let mut chain = Vec::new();
-        let mut at = doc.links(node).and_then(|links| links.parent);
         while let Some(parent) = at {
             if parent == container {
                 break;

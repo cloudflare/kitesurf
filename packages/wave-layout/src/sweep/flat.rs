@@ -17,8 +17,9 @@ use crate::style_extract::DisplayMode;
 /// Whether the children of `el` need the flat tree: a `details`, a slot or a shadow host.
 #[inline]
 pub(super) fn needs_flat(el: &ElementData) -> bool {
-    let name: &str = &el.local_name;
-    (el.ns.is_html() && matches!(name, "details" | "slot")) || el.shadow_root().is_some()
+    el.shadow_root().is_some()
+        || (el.ns.is_html()
+            && (el.local_name == local_name!("details") || el.local_name == local_name!("slot")))
 }
 
 /// The first child of `node` in the flat tree.

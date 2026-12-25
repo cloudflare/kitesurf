@@ -70,9 +70,9 @@ impl Floats {
         self.space.floats_from(0)
     }
 
-    /// The whole exclusion space, for an old layout of one block in this context.
-    pub(super) fn exclusion_space(&self) -> &ExclusionSpace {
-        &self.space
+    /// Take the exclusion space out, leaving an empty one, for a layout that returns it.
+    pub(super) fn take_exclusions(&mut self) -> ExclusionSpace {
+        std::mem::replace(&mut self.space, ExclusionSpace::new())
     }
 
     /// Replace the exclusion space with one the old engine laid the same context out with.
@@ -132,6 +132,10 @@ impl Floats {
 
     /// Whether a box at `y` sees a narrower band at some height than at height one.
     pub fn needs_height(&self, y: f32) -> bool {
+        // Every band at `y` is the whole one when no float reaches down to it.
+        if self.space.ends_above(y) {
+            return false;
+        }
         let within = (self.band.origin, self.band.origin + self.band.inline);
         self.space.available_band(y, 1.0, within)
             != self.space.available_band(y, f32::INFINITY, within)
@@ -164,14 +168,12 @@ impl Floats {
         }
         let max_end = self.space.max_float_block_end();
         let needed = block.max(1.0);
+        let too_wide = inline + margins.0 + margins.1 > self.band.inline;
         let mut at = start;
         loop {
             let (y, gs, ge) = self.space.find_band_for_box(at, inline, needed, within);
             let (local_start, local_end) = self.margin_band(gs, ge, margins);
-            if local_end - local_start >= inline - FIT_SLACK
-                || inline + margins.0 + margins.1 > self.band.inline
-                || y >= max_end
-            {
+            if local_end - local_start >= inline - FIT_SLACK || too_wide || y >= max_end {
                 return (y, local_start, local_end);
             }
             let width = (ge - gs).max(0.0);
@@ -192,8 +194,19 @@ impl Floats {
 
     fn margin_band(&self, start: f32, end: f32, margins: (f32, f32)) -> (f32, f32) {
         let inline = self.band.inline;
-        let start = (start - self.band.origin).clamp(0.0, inline);
+        // The same clamp as `f32::clamp`, without the panic on a band that is not a range.
+        let mut start = start - self.band.origin;
+        if start < 0.0 {
+            start = 0.0;
+        }
+        if start > inline {
+            start = inline;
+        }
         let end = (end - self.band.origin).min(inline);
+        if margins.0 == 0.0 && margins.1 == 0.0 {
+            let start = start.max(0.0);
+            return (start, end.max(start));
+        }
         if start <= 0.0 && end >= inline {
             return (margins.0, (inline - margins.1).max(margins.0));
         }
@@ -301,6 +314,9 @@ impl Floats {
     }
 
     pub fn clears_below_before(&self, clear: ClearSide, y: f32, limit: usize) -> bool {
+        if self.space.is_empty() {
+            return false;
+        }
         self.clearance_of_before(clear, y, limit) > y
     }
 
@@ -314,6 +330,10 @@ impl Floats {
     }
 
     pub fn clears_open_of_before(&self, clear: ClearSide, limit: usize) -> bool {
+        // A settled space has no open float that a margin could still move.
+        if self.space.is_settled() {
+            return false;
+        }
         let (clear_start, clear_end) = clear_flags(clear, self.direction);
         self.space
             .clears_open_float_before(clear_start, clear_end, limit)
