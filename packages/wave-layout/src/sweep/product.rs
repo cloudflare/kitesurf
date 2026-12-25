@@ -932,7 +932,10 @@ fn layout_phase<'a>(
     Ok(())
 }
 
-/// Keep the style table when the pass did not leave stale entries.
+/// A style table larger than this costs more live memory than it saves.
+const MAX_CACHED_STYLES: usize = 256;
+
+/// Keep the style table when the pass did not leave stale entries and it fits the budget.
 #[inline(never)]
 fn store_styles(
     styles_slot: &mut Option<Box<StylesCache>>,
@@ -940,7 +943,7 @@ fn store_styles(
     styles: Box<Styles<'_>>,
     updated: bool,
 ) {
-    if updated || !styles.has_stale() {
+    if (updated || !styles.has_stale()) && styles.len() <= MAX_CACHED_STYLES {
         *styles_slot = Some(Box::new((*styles).into_cache()));
     } else {
         *styles_slot = None;

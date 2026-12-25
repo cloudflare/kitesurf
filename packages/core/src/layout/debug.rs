@@ -139,7 +139,7 @@ fn style_and_mark(
     let doc = &mut *doc;
     let emptied = doc.dom.emptied_lists();
     let raw_damage = doc.dom.raw_damage();
-    doc.resolve_style_only(0.0);
+    doc.resolve_style_only(crate::now_for_animations());
     wave_layout::sweep::reuse_probe::build_marks(
         probe,
         &doc.dom,
@@ -525,7 +525,9 @@ impl DomHandle {
     /// Only the styles. On a page with a size container `flushStyles` lays out too.
     #[wasm_bindgen(js_name = "debugStyle")]
     pub fn debug_style(&self) {
-        self.doc.borrow_mut().resolve_style_only(0.0);
+        self.doc
+            .borrow_mut()
+            .resolve_style_only(crate::now_for_animations());
     }
 
     /// Repeat the sweep, `step` pixels at a time and with at most `stops` stops. A `counted` run
