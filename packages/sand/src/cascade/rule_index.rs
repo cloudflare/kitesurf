@@ -1976,6 +1976,12 @@ impl<M: MediaEnv> Builder<'_, M> {
                 }
                 SelectorOp::Combinator(_) => {}
                 _ if in_ancestors => self.record_ancestor_op(op),
+                // A list on the element itself can still name ancestors: ":where(.a > .b)".
+                SelectorOp::Is(list) | SelectorOp::Not(list) => {
+                    for branch in list {
+                        self.record_ancestor_keys(&branch.ops, false);
+                    }
+                }
                 _ => {}
             }
         }

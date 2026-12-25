@@ -3383,4 +3383,29 @@ mod tests {
         let sorted: Vec<u32> = (0..limit + 2).collect();
         assert_eq!(long.as_slice(), sorted.as_slice());
     }
+
+    #[test]
+    fn ancestors_named_inside_lists_keep_look_alike_elements_apart() {
+        let red = Rgba8::rgba(255, 0, 0, 255);
+        for (selector, in_a, in_c) in [
+            (":where(.a > .b)", true, false),
+            (":is(.a .b)", true, false),
+            (".b:not(.c > .b)", true, false),
+            (":is(:where(.a) > .b)", true, false),
+            (":where(.a, .c) > .b", true, true),
+            (".b:not(.z .b)", true, true),
+        ] {
+            let mut dom = TestDom::new();
+            let root = dom.root();
+            let body = element(&mut dom, root, "body", &[]);
+            let a = element(&mut dom, body, "div", &[("class", "a")]);
+            let c = element(&mut dom, body, "div", &[("class", "c")]);
+            let a_b = element(&mut dom, a, "span", &[("class", "b")]);
+            let c_b = element(&mut dom, c, "span", &[("class", "b")]);
+            let css = format!("{selector} {{ color: #ff0000 }}");
+            let styles = resolve(&dom, "", &[css.as_str()]);
+            assert_eq!(color_of(&styles, a_b) == red, in_a, "{selector} in .a");
+            assert_eq!(color_of(&styles, c_b) == red, in_c, "{selector} in .c");
+        }
+    }
 }
