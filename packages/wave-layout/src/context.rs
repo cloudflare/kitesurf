@@ -830,7 +830,7 @@ fn canonical_f32_bits(value: f32) -> u64 {
     u64::from(value.to_bits())
 }
 
-struct Fnv1a(u64);
+pub(crate) struct Fnv1a(u64);
 
 /// Constraints that are compared with new ones. The cells of a table take turns with some for each
 /// column, so comparing with the last ones alone would share nothing there.
@@ -858,7 +858,7 @@ impl SharedSpaces {
 }
 
 impl Fnv1a {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(0xcbf2_9ce4_8422_2325)
     }
     fn write_byte(&mut self, byte: u8) {
@@ -922,6 +922,17 @@ impl Fnv1a {
     }
     fn finish(self) -> u64 {
         self.0
+    }
+}
+
+impl std::hash::Hasher for Fnv1a {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_byte(byte);
+        }
     }
 }
 
