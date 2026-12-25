@@ -14,12 +14,13 @@ use smallvec::SmallVec;
 
 use crate::atom::AtomTable;
 use crate::cascade::apply::{
-    apply_declarations_with_scratch, is_flex_grid, ColdApplyState, ResolveEnv, WinnerDecl,
+    apply_declarations_with_scratch, is_flex_grid, ColdApplyState, CustomAtoms, ResolveEnv,
+    WinnerDecl,
 };
 pub use crate::cascade::rule_index::{build_rule_index, build_rule_index_with_presence};
 use crate::cascade::rule_index::{
-    expand_raw_decl, with_ascii_lower, AttrShareKind, CascadeKey, CompiledValue, IndexedDecl,
-    IndexedRule, Origin, RuleBuckets, RuleIndex,
+    expand_raw_decl, with_ascii_lower, AttrShareKind, CascadeKey, CompiledValue, CustomNameSink,
+    CustomNames, IndexedDecl, IndexedRule, Origin, RuleBuckets, RuleIndex,
 };
 use crate::computed::{DisplayMode, FontFamilyId, StyleId, StylePool};
 use crate::cssom::container::{
@@ -478,6 +479,8 @@ struct Resolver<'a, D: DomView> {
     expanded: Vec<IndexedDecl>,
     lazy_decls: Vec<IndexedDecl>,
     lazy_ranges: Vec<(u32, u32)>,
+    lazy_custom_names: Vec<String>,
+    custom_atoms: CustomAtoms,
     scratch_shorthand: Vec<ExpandedDecl>,
     tag_buf: String,
     hints: Vec<(PropertyId, String)>,
@@ -544,6 +547,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
             expanded: Vec::new(),
             lazy_decls: Vec::new(),
             lazy_ranges: Vec::new(),
+            lazy_custom_names: Vec::new(),
+            custom_atoms: CustomAtoms::default(),
             scratch_shorthand: Vec::new(),
             tag_buf: String::new(),
             hints: Vec::new(),
@@ -616,11 +621,15 @@ impl<'a, D: DomView> Resolver<'a, D> {
     #[inline(never)]
     fn compile_rule_decls(&mut self, rule_idx: usize, raw: (u16, u32, u32)) {
         let new_start = self.lazy_decls.len() as u32;
-        self.index.compile_lazy_decls(
+        let index = self.index;
+        let base = index.custom_names.len() as u32;
+        let mut custom = CustomNameSink::new(&mut self.lazy_custom_names, base);
+        index.compile_lazy_decls(
             raw,
             self.limits,
             &mut self.scratch_shorthand,
             &mut self.lazy_decls,
+            &mut custom,
         );
         let len = (self.lazy_decls.len() as u32).saturating_sub(new_start);
         if self.lazy_ranges.len() <= rule_idx {
@@ -1533,6 +1542,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 limits,
                 &mut self.inline_cache,
                 &mut self.expanded,
+                &mut self.lazy_custom_names,
+                index.custom_names.len() as u32,
             )
         });
         let mut winners: Winners<'_> = SmallVec::new();
@@ -1565,6 +1576,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 key,
                 property: *property,
                 custom_name: None,
+                custom_id: 0,
                 value: value.as_str(),
                 pending_shorthand: None,
                 compiled: CompiledValue::Raw,
@@ -1585,6 +1597,11 @@ impl<'a, D: DomView> Resolver<'a, D> {
             &index.properties,
             pool,
             &mut self.cold_apply,
+            CustomNames {
+                eager: &index.custom_names,
+                lazy: &self.lazy_custom_names,
+            },
+            &mut self.custom_atoms,
         );
         drop(winners);
         if self.expanded.capacity() > 256 {
@@ -1930,6 +1947,11 @@ impl<'a, D: DomView> Resolver<'a, D> {
             &index.properties,
             &mut styles.pool,
             &mut self.cold_apply,
+            CustomNames {
+                eager: &index.custom_names,
+                lazy: &self.lazy_custom_names,
+            },
+            &mut self.custom_atoms,
         );
         styles
             .pseudo_styles
@@ -2140,13 +2162,17 @@ fn hash_inline_style(style: Option<&str>) -> u64 {
     hash.max(1)
 }
 
-fn parse_inline_decls(style_text: &str, limits: &StyleLimits) -> Vec<IndexedDecl> {
+fn parse_inline_decls(
+    style_text: &str,
+    limits: &StyleLimits,
+    custom: &mut CustomNameSink<'_>,
+) -> Vec<IndexedDecl> {
     let raw = parse_declaration_list(style_text, limits);
     let mut decls = Vec::new();
     for decl in &raw {
         let name = decl.name_span.slice(style_text);
         let value = decl.value_span.slice(style_text);
-        expand_raw_decl(name, value, decl.important, limits, &mut decls);
+        expand_raw_decl(name, value, decl.important, limits, &mut decls, custom);
     }
     decls
 }
@@ -2156,9 +2182,12 @@ fn inline_decls<'c>(
     limits: &StyleLimits,
     cache: &'c mut FxHashMap<String, Vec<IndexedDecl>>,
     overflow: &'c mut Vec<IndexedDecl>,
+    names: &mut Vec<String>,
+    base: u32,
 ) -> &'c [IndexedDecl] {
     if !cache.contains_key(style_text) {
-        let decls = parse_inline_decls(style_text, limits);
+        let mut custom = CustomNameSink::new(names, base);
+        let decls = parse_inline_decls(style_text, limits, &mut custom);
         if cache.len() >= 128 {
             *overflow = decls;
             return overflow.as_slice();
@@ -2218,13 +2247,12 @@ fn simple_key(origin: Origin, important: bool, order: u32) -> CascadeKey {
 }
 
 fn push_winner<'w>(out: &mut Winners<'w>, key: CascadeKey, decl: &'w IndexedDecl) {
-    let custom = decl.custom_name.as_deref();
-    let value = decl.value.as_str();
     out.push(WinnerDecl {
         key,
         property: decl.property,
-        custom_name: custom,
-        value,
+        custom_name: None,
+        custom_id: decl.custom_id,
+        value: decl.value.as_str(),
         pending_shorthand: decl.pending_shorthand,
         compiled: decl.compiled,
     });
@@ -3239,5 +3267,28 @@ mod tests {
             Rgba8::TRANSPARENT
         );
         assert_eq!(color_of(&styles, longer), Rgba8::rgba(1, 2, 3, 255));
+    }
+
+    #[test]
+    fn custom_property_names_resolve_through_decl_ids() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let wrap = element(&mut dom, root, "div", &[]);
+        let styled = element(&mut dom, wrap, "p", &[]);
+        let inline = element(&mut dom, wrap, "p", &[("style", "--bg: red")]);
+        let css = "p { --accent: blue; --bg: green } div { p { --pad: 4px } }";
+        let styles = resolve(&dom, "", &[css]);
+        let pool = &styles.pool;
+        let accent = pool.lookup_atom("--accent").expect("accent atom");
+        let bg = pool.lookup_atom("--bg").expect("bg atom");
+        let pad = pool.lookup_atom("--pad").expect("pad atom");
+        let pa = computed(&styles, styled).custom_props;
+        let pb = computed(&styles, inline).custom_props;
+        assert_eq!(pool.get_custom_prop(pa, accent), Some("blue"));
+        assert_eq!(pool.get_custom_prop(pa, bg), Some("green"));
+        assert_eq!(pool.get_custom_prop(pa, pad), Some("4px"));
+        assert_eq!(pool.get_custom_prop(pb, bg), Some("red"));
+        assert_eq!(pool.get_custom_prop(pb, accent), Some("blue"));
+        assert_eq!(pool.get_custom_prop(pb, pad), Some("4px"));
     }
 }

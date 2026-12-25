@@ -12,7 +12,7 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::atom::AtomId;
-use crate::cascade::rule_index::{contains_substitution, CascadeKey, CompiledValue};
+use crate::cascade::rule_index::{contains_substitution, CascadeKey, CompiledValue, CustomNames};
 use crate::computed::bg_filters::{
     parse_background_images, parse_clip_path, parse_filter_list, ClipPathSpec,
 };
@@ -55,6 +55,8 @@ pub struct WinnerDecl<'a> {
     pub key: CascadeKey,
     pub property: PropertyId,
     pub custom_name: Option<&'a str>,
+    /// Custom property name id, used when `custom_name` is `None`.
+    pub custom_id: u32,
     pub value: &'a str,
     pub pending_shorthand: Option<&'static str>,
     pub compiled: CompiledValue,
@@ -485,6 +487,8 @@ pub fn apply_declarations_with_registry<'a>(
         registry,
         pool,
         &mut cold,
+        CustomNames::default(),
+        &mut CustomAtoms::default(),
     )
 }
 
@@ -499,6 +503,8 @@ pub(crate) fn apply_declarations_with_scratch<'a>(
     registry: &PropertyRegistry,
     pool: &mut StylePool,
     cold_scratch: &mut ColdApplyState,
+    names: CustomNames<'a>,
+    atoms: &mut CustomAtoms,
 ) -> StyleId {
     let mut state = ApplyState::new(parent, parent_flex_grid, pool, cold_scratch);
     if winners.is_empty()
@@ -526,7 +532,7 @@ pub(crate) fn apply_declarations_with_scratch<'a>(
         if let Some(cached) = cached {
             state.box_style.custom_props = cached;
         } else {
-            apply_custom_pass(&mut state, winners, parent, limits, registry, pool);
+            apply_custom_pass(&mut state, winners, limits, registry, pool, names, atoms);
         }
     }
     let mut cache: Option<ShorthandCache<'a>> = None;
@@ -941,17 +947,46 @@ fn blockify_display(display: DisplayMode) -> DisplayMode {
 /// Custom properties an element must set before indexing the inherited ones pays off.
 const CUSTOM_VIEW_MIN: usize = 16;
 
+/// Lazily filled translation from custom declaration ids to pool atoms.
+#[derive(Default)]
+pub(crate) struct CustomAtoms {
+    atoms: Vec<AtomId>,
+}
+
+impl CustomAtoms {
+    /// Pool atom for a custom declaration id, interned from `name` on first use.
+    #[inline]
+    fn get(&mut self, id: u32, name: &str, pool: &mut StylePool) -> AtomId {
+        match self.atoms.get(id as usize) {
+            Some(&atom) if !atom.is_empty() => atom,
+            _ => self.intern_slow(id, name, pool),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn intern_slow(&mut self, id: u32, name: &str, pool: &mut StylePool) -> AtomId {
+        let atom = pool.intern_atom(name);
+        let index = id as usize;
+        self.atoms
+            .resize(self.atoms.len().max(index + 1), AtomId::EMPTY);
+        self.atoms[index] = atom;
+        atom
+    }
+}
+
 #[cold]
 #[inline(never)]
-fn apply_custom_pass(
+fn apply_custom_pass<'a>(
     state: &mut ApplyState,
-    winners: &[WinnerDecl<'_>],
-    parent: StyleId,
+    winners: &[WinnerDecl<'a>],
     limits: &StyleLimits,
     registry: &PropertyRegistry,
     pool: &mut StylePool,
+    names: CustomNames<'a>,
+    atoms: &mut CustomAtoms,
 ) {
-    let is_root = parent == StyleId::INITIAL;
+    let is_root = state.parent == StyleId::INITIAL;
     let parent_custom = state.box_style.custom_props;
     if !registry.is_empty() {
         let cached = if is_root {
@@ -978,10 +1013,14 @@ fn apply_custom_pass(
         pool.open_custom_prop_view(state.box_style.custom_props);
     }
     for decl in winners.iter().filter(is_custom) {
-        let Some(name) = decl.custom_name else {
+        let slow_name = decl.custom_name;
+        let Some(name) = slow_name.or_else(|| names.get(decl.custom_id)) else {
             continue;
         };
-        let atom = pool.intern_atom(name);
+        let atom = match slow_name {
+            Some(_) => pool.intern_atom(name),
+            None => atoms.get(decl.custom_id, name, pool),
+        };
         let current = state.box_style.custom_props;
         let next = match parse_css_wide(decl.value) {
             Some(CssWideKeyword::Initial) => pool.unset_custom_prop(current, atom),

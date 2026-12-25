@@ -110,11 +110,52 @@ impl CascadeKey {
 #[derive(Clone, Debug)]
 pub struct IndexedDecl {
     pub property: PropertyId,
-    pub custom_name: Option<String>,
+    /// Custom property name id; meaningful only for `PropertyId::Custom`.
+    pub custom_id: u32,
     pub value: String,
     pub important: bool,
     pub pending_shorthand: Option<&'static str>,
     pub compiled: CompiledValue,
+}
+
+/// Appends custom property names for expanded declarations and returns their ids.
+pub struct CustomNameSink<'a> {
+    names: &'a mut Vec<String>,
+    base: u32,
+}
+
+impl<'a> CustomNameSink<'a> {
+    pub(crate) fn new(names: &'a mut Vec<String>, base: u32) -> Self {
+        Self { names, base }
+    }
+
+    fn push(&mut self, name: &str) -> u32 {
+        let id = self.base.saturating_add(self.names.len() as u32);
+        self.names.push(name.to_owned());
+        id
+    }
+}
+
+/// Custom property names in declaration-id order: index names, then lazy ones.
+#[derive(Clone, Copy, Default)]
+pub struct CustomNames<'a> {
+    pub eager: &'a [String],
+    pub lazy: &'a [String],
+}
+
+impl<'a> CustomNames<'a> {
+    /// Name for a declaration id, or `None` when the id is out of range.
+    #[inline]
+    pub fn get(&self, id: u32) -> Option<&'a str> {
+        let (eager, lazy) = (self.eager, self.lazy);
+        let index = id as usize;
+        let name = if index < eager.len() {
+            eager.get(index)
+        } else {
+            lazy.get(index - eager.len())
+        };
+        name.map(String::as_str)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -278,6 +319,7 @@ impl StructuralCond {
 pub struct RuleIndex {
     pub rules: Vec<IndexedRule>,
     pub decls: Vec<IndexedDecl>,
+    pub custom_names: Vec<String>,
     pub atoms: AtomTable,
     pub normal: RuleBuckets,
     pub pseudo_buckets: [RuleBuckets; 3],
@@ -530,6 +572,7 @@ impl RuleIndex {
         limits: &StyleLimits,
         scratch: &mut Vec<ExpandedDecl>,
         out: &mut Vec<IndexedDecl>,
+        custom: &mut CustomNameSink<'_>,
     ) {
         let (sheet_idx, start, end) = raw;
         if sheet_idx != 0 {
@@ -538,7 +581,7 @@ impl RuleIndex {
         let Some(slice) = self.lazy_decl_arena.get(start as usize..end as usize) else {
             return;
         };
-        parse_declarations_fast(slice, limits, scratch, out);
+        parse_declarations_fast(slice, limits, scratch, out, custom);
     }
 }
 
@@ -550,6 +593,7 @@ fn parse_declarations_fast(
     limits: &StyleLimits,
     scratch: &mut Vec<ExpandedDecl>,
     out: &mut Vec<IndexedDecl>,
+    custom: &mut CustomNameSink<'_>,
 ) {
     let needs_parser = limits.max_tokens < decl_text.len()
         || decl_text.bytes().any(|b| DECL_FALLBACK_BYTES.contains(&b));
@@ -558,7 +602,7 @@ fn parse_declarations_fast(
         for decl in &parsed {
             let name = decl.name_span.slice(decl_text);
             let value = decl.value_span.slice(decl_text);
-            expand_raw_decl_into(name, value, decl.important, limits, scratch, out);
+            expand_raw_decl_into(name, value, decl.important, limits, scratch, out, custom);
         }
         return;
     }
@@ -567,7 +611,8 @@ fn parse_declarations_fast(
             continue;
         };
         let (value, important) = strip_trailing_important(raw_value);
-        expand_raw_decl_into(trim_css(name), value, important, limits, scratch, out);
+        let name = trim_css(name);
+        expand_raw_decl_into(name, value, important, limits, scratch, out, custom);
     }
 }
 
@@ -658,15 +703,16 @@ pub fn expand_raw_decl(
     important: bool,
     limits: &StyleLimits,
     out: &mut Vec<IndexedDecl>,
+    custom: &mut CustomNameSink<'_>,
 ) {
     let mut scratch = Vec::new();
-    expand_raw_decl_into(name, value, important, limits, &mut scratch, out);
+    expand_raw_decl_into(name, value, important, limits, &mut scratch, out, custom);
 }
 
 fn push_decl(
     out: &mut Vec<IndexedDecl>,
     property: PropertyId,
-    custom_name: Option<String>,
+    custom_id: u32,
     value: &str,
     important: bool,
     pending_shorthand: Option<&'static str>,
@@ -683,7 +729,7 @@ fn push_decl(
     };
     out.push(IndexedDecl {
         property,
-        custom_name,
+        custom_id,
         value,
         important,
         pending_shorthand,
@@ -744,17 +790,12 @@ fn expand_raw_decl_into(
     limits: &StyleLimits,
     scratch: &mut Vec<ExpandedDecl>,
     out: &mut Vec<IndexedDecl>,
+    custom: &mut CustomNameSink<'_>,
 ) {
     let (name, value) = (trim_css(name), trim_css(value));
     if name.starts_with("--") {
-        push_decl(
-            out,
-            PropertyId::Custom,
-            Some(name.to_owned()),
-            value,
-            important,
-            None,
-        );
+        let custom_id = custom.push(name);
+        push_decl(out, PropertyId::Custom, custom_id, value, important, None);
         return;
     }
     if name.is_empty() || value.is_empty() {
@@ -763,7 +804,7 @@ fn expand_raw_decl_into(
     if contains_substitution(value) {
         if let Some((canonical, longhands)) = shorthand_longhands(name) {
             for &property in longhands {
-                push_decl(out, property, None, value, important, Some(canonical));
+                push_decl(out, property, 0, value, important, Some(canonical));
             }
             return;
         }
@@ -780,7 +821,7 @@ fn expand_raw_decl_into(
             };
             out.push(IndexedDecl {
                 property: item.property,
-                custom_name: None,
+                custom_id: 0,
                 value,
                 important,
                 pending_shorthand: None,
@@ -790,7 +831,7 @@ fn expand_raw_decl_into(
         return;
     }
     if let Some(property) = lookup_property(name) {
-        push_decl(out, property, None, value, important, None);
+        push_decl(out, property, 0, value, important, None);
     }
 }
 
@@ -1145,11 +1186,12 @@ impl<M: MediaEnv> Builder<'_, M> {
             let hi = rule.decl_start.saturating_add(rule.decl_len) as usize;
             let limits = self.limits;
             let scratch = &mut self.scratch_shorthand;
+            let mut sink = CustomNameSink::new(&mut self.index.custom_names, 0);
             let out = &mut self.index.decls;
             for raw in decls.get(lo..hi).unwrap_or(&[]) {
                 let name = raw.name_span.slice(src);
                 let value = raw.value_span.slice(src);
-                expand_raw_decl_into(name, value, raw.important, limits, scratch, out);
+                expand_raw_decl_into(name, value, raw.important, limits, scratch, out, &mut sink);
             }
             let len = (self.index.decls.len() as u32).saturating_sub(start);
             if len > 0 {
@@ -1257,8 +1299,9 @@ impl<M: MediaEnv> Builder<'_, M> {
         let start = self.index.decls.len() as u32;
         let limits = self.limits;
         let scratch = &mut self.scratch_shorthand;
+        let mut custom = CustomNameSink::new(&mut self.index.custom_names, 0);
         let out = &mut self.index.decls;
-        parse_declarations_fast(decl_text, limits, scratch, out);
+        parse_declarations_fast(decl_text, limits, scratch, out, &mut custom);
         let len = (self.index.decls.len() as u32).saturating_sub(start);
         if len > 0 {
             self.push_rules(ctx, selectors, (start, len), has_content, None);
@@ -2446,8 +2489,11 @@ mod tests {
     use crate::selectors::RightmostKey;
 
     fn pending(name: &str, value: &str) -> Vec<IndexedDecl> {
+        let limits = StyleLimits::default();
         let mut out = Vec::new();
-        expand_raw_decl(name, value, false, &StyleLimits::default(), &mut out);
+        let mut names = Vec::new();
+        let mut sink = CustomNameSink::new(&mut names, 0);
+        expand_raw_decl(name, value, false, &limits, &mut out, &mut sink);
         out
     }
 
@@ -2464,12 +2510,16 @@ mod tests {
     fn fast_declarations_match_parser() {
         let src = "color: red !important; margin: 10px 20px; --x: 1; display: flex ! IMPORTANT ;";
         let limits = StyleLimits::default();
-        let (mut fast, mut tmp, mut slow) = (Vec::new(), Vec::new(), Vec::new());
-        parse_declarations_fast(src, &limits, &mut tmp, &mut fast);
+        let (mut fast, mut t, mut slow) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut fa, mut fb) = (Vec::new(), Vec::new());
+        let mut a = CustomNameSink::new(&mut fa, 0);
+        let mut b = CustomNameSink::new(&mut fb, 0);
+        parse_declarations_fast(src, &limits, &mut t, &mut fast, &mut a);
         for decl in crate::syntax::parse_declaration_list(src, &limits) {
             let name = decl.name_span.slice(src);
             let value = decl.value_span.slice(src);
-            expand_raw_decl_into(name, value, decl.important, &limits, &mut tmp, &mut slow);
+            let important = decl.important;
+            expand_raw_decl_into(name, value, important, &limits, &mut t, &mut slow, &mut b);
         }
         assert_eq!(format!("{fast:?}"), format!("{slow:?}"));
     }
@@ -2481,7 +2531,7 @@ mod tests {
         for decl in &decls {
             assert_eq!(decl.value, "var(--w) solid var(--c)");
             assert_eq!(decl.pending_shorthand, Some("border"));
-            assert!(decl.custom_name.is_none());
+            assert_eq!(decl.custom_id, 0);
         }
         assert_eq!(decls[0].property, PropertyId::BorderTopWidth);
         let env = pending("margin", "ENV(safe-area-inset-top)");
@@ -2494,6 +2544,26 @@ mod tests {
         assert_eq!(custom.len(), 1);
         assert_eq!(custom[0].property, PropertyId::Custom);
         assert_eq!(custom[0].pending_shorthand, None);
+    }
+
+    #[test]
+    fn custom_decl_ids_index_the_name_table() {
+        let limits = StyleLimits::default();
+        let (mut names, mut decls, mut tmp) = (Vec::new(), Vec::new(), Vec::new());
+        let mut sink = CustomNameSink::new(&mut names, 1);
+        expand_raw_decl_into("--a", "1", false, &limits, &mut tmp, &mut decls, &mut sink);
+        expand_raw_decl_into("--b", "2", false, &limits, &mut tmp, &mut decls, &mut sink);
+        assert_eq!(names, ["--a", "--b"]);
+        assert_eq!((decls[0].custom_id, decls[1].custom_id), (1, 2));
+        let eager = ["--zero".to_owned()];
+        let tables = CustomNames {
+            eager: &eager,
+            lazy: &names,
+        };
+        assert_eq!(tables.get(0), Some("--zero"));
+        assert_eq!(tables.get(1), Some("--a"));
+        assert_eq!(tables.get(2), Some("--b"));
+        assert_eq!(tables.get(3), None);
     }
 
     #[test]
