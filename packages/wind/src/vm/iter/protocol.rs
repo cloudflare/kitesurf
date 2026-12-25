@@ -101,3 +101,73 @@ pub(crate) fn step_property(
     }
     property::get_property(vm, host, step, atom)
 }
+
+/// Closes `iterator` on normal completion when `done` is still `false`.
+/// Mirrors `emit_iterator_return_call`, checking that any return result is an object.
+fn close_iterator(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    iterator: Value,
+) -> Result<(), JsError> {
+    with_roots(vm, |vm| {
+        vm.root_temp(iterator);
+        let method = property::get_property(vm, host, iterator, Atom::RETURN)?;
+        if method.is_nullish() {
+            return Ok(());
+        }
+        if !property::is_callable(vm, method) {
+            return Err(value_not_a_function(vm, method));
+        }
+        let result = vm.call_value(method, iterator, &[], host)?;
+        if !result.is_object() {
+            return Err(not_an_object(vm, result, CHECK_STEP_RESULT));
+        }
+        Ok(())
+    })
+}
+
+/// Slow path for self-contained `ExtOp::UnpackArray` (jump delta 0) on holes,
+/// sparse arrays, custom iterables, primitives, or mutated array prototypes.
+#[inline(never)]
+#[optimize(size)]
+pub(in crate::vm) fn unpack_array_slow(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    base: usize,
+    arg0: u16,
+    payload: u32,
+) -> Result<(), JsError> {
+    if crate::vm::sign_extend_24(payload) != 0 {
+        return Ok(());
+    }
+    let source = vm
+        .regs
+        .get(base + usize::from(arg0 as u8))
+        .copied()
+        .unwrap_or(Value::UNDEFINED);
+    let dst = usize::from(arg0 >> 8);
+    let count = (payload >> 24) as usize;
+    with_roots(vm, |vm| {
+        vm.root_temp(source);
+        let (iterator, next) = get_iterator(vm, host, source)?;
+        vm.root_temp(iterator);
+        vm.root_temp(next);
+        let mut done = false;
+        for i in 0..count {
+            let value = if done {
+                Value::UNDEFINED
+            } else {
+                let (val, is_done) = protocol_step(vm, host, iterator, next)?;
+                done = is_done;
+                val
+            };
+            if let Some(slot) = vm.regs.get_mut(base + dst + i) {
+                *slot = value;
+            }
+        }
+        if !done {
+            close_iterator(vm, host, iterator)?;
+        }
+        Ok(())
+    })
+}

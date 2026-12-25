@@ -353,27 +353,26 @@ pub(in crate::vm) fn unpack_array_fast(
     pin: Pin,
     word: u32,
     payload: u32,
-) -> NonZeroI32 {
-    let fallthrough = NonZeroI32::new(2).unwrap();
+) -> Option<NonZeroI32> {
+    let delta = crate::vm::sign_extend_24(payload) as i32;
+    let miss = (delta != 0).then(|| NonZeroI32::new(2).unwrap());
     let arg0 = decode_bx(word);
     let source = pin.reg(usize::from(arg0 as u8));
     let Some(id) = source.as_object() else {
-        return fallthrough;
+        return miss;
     };
     let Some((word0, word1, word3)) = vm.heap.array_header_words(id) else {
-        return fallthrough;
+        return miss;
     };
     if ((word3 >> 16) & 0xFF) as u8 != ObjectKind::Array as u8
         || ShapeId(word0 as u32) != ShapeId::DENSE_ARRAY
         || ObjectId::from_raw((word0 >> 32) as u32) != vm.intrinsics.array_proto
         || !is_intact(vm)
     {
-        return fallthrough;
+        return miss;
     }
     let count = (payload >> 24) as usize;
     let dst = usize::from(arg0 >> 8);
-    let step =
-        NonZeroI32::new(2 + crate::vm::sign_extend_24(payload) as i32).unwrap_or(fallthrough);
     let elements = ElementsId::from_raw(word1 as u32);
     // For `ShapeId::DENSE_ARRAY`, `None`/`Empty` elements always imply length 0 because
     // `new Array(n)` and `length = n` allocate `PackedValues` or `Sparse` storage.
@@ -390,7 +389,7 @@ pub(in crate::vm) fn unpack_array_fast(
         }
         Some(ElementsKind::InlineValue(value)) => {
             if value.is_empty() {
-                return fallthrough;
+                return miss;
             }
             for i in 0..count {
                 let value = if i == 0 { *value } else { Value::UNDEFINED };
@@ -416,7 +415,7 @@ pub(in crate::vm) fn unpack_array_fast(
         Some(ElementsKind::PackedValues(data)) => {
             let end = count.min(data.len());
             if data[..end].iter().any(|v| v.is_empty()) {
-                return fallthrough;
+                return miss;
             }
             for i in 0..count {
                 let value = data.get(i).copied().unwrap_or(Value::UNDEFINED);
@@ -428,7 +427,7 @@ pub(in crate::vm) fn unpack_array_fast(
                 pin.set_reg(dst + i, Value::UNDEFINED);
             }
         }
-        Some(ElementsKind::Sparse(_)) => return fallthrough,
+        Some(ElementsKind::Sparse(_)) => return miss,
     }
-    step
+    Some(NonZeroI32::new(2 + delta).unwrap_or_else(|| NonZeroI32::new(2).unwrap()))
 }
