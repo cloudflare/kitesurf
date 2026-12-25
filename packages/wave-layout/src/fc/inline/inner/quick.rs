@@ -212,7 +212,9 @@ pub(crate) struct WordWidths {
     para_atomics: Vec<AtomicItem>,
     para_map: FxHashMap<u64, ParaRange>,
     /// Paragraph items by the identity of inputs that do not depend on the width.
-    para_id: FxHashMap<u64, ParaEntry>,
+    para_id: FxHashMap<u64, PackedRange>,
+    /// Full ranges and broken lines for paragraphs that need them.
+    para_extra: Vec<ParaExtra>,
     pub(super) evicted: u32,
 }
 
@@ -355,6 +357,7 @@ impl WordWidths {
             + self.para_align.len() * std::mem::size_of::<AlignGroup>()
             + self.para_rare.len() * std::mem::size_of::<RareItem>()
             + self.para_atomics.len() * std::mem::size_of::<AtomicItem>()
+            + self.para_extra.len() * std::mem::size_of::<ParaExtra>()
             + hash_bytes(&self.para_map)
             + hash_bytes(&self.para_id)
     }
@@ -364,7 +367,52 @@ impl WordWidths {
         self.para_map.get(&key).copied()
     }
 
-    fn para_cut(&mut self, items: usize, variants: usize) {
+    /// The full span range of a packed paragraph entry.
+    fn para_range(&self, packed: PackedRange) -> Option<ParaRange> {
+        match packed.extra() {
+            Some(index) => self
+                .para_extra
+                .get(index)
+                .map(|extra| extra.range.with_flags(packed.flags())),
+            None => Some(ParaRange::plain(packed.items(), packed.flags())),
+        }
+    }
+
+    /// The lines of the last width a packed paragraph entry was broken at.
+    fn para_lines(&self, packed: PackedRange) -> Option<(u32, Lines)> {
+        let index = packed.extra()?;
+        self.para_extra.get(index)?.lines.as_deref().copied()
+    }
+
+    /// Keep the lines of a paragraph, moving a plain entry to the extra table when needed.
+    fn para_set_lines(&mut self, ident: u64, keep: bool, bits: u32, lines: Lines) {
+        let Some(packed) = self.para_id.get(&ident).copied() else {
+            return;
+        };
+        if let Some(index) = packed.extra() {
+            let Some(extra) = self.para_extra.get_mut(index) else {
+                return;
+            };
+            if keep || extra.lines.is_some() {
+                extra.lines = Some(Box::new((bits, lines)));
+            }
+            return;
+        }
+        if !keep {
+            return;
+        }
+        let Some(packed) = packed.with_extra(self.para_extra.len()) else {
+            return;
+        };
+        self.para_extra.push(ParaExtra {
+            range: ParaRange::plain(packed.items(), packed.flags()),
+            lines: Some(Box::new((bits, lines))),
+        });
+        self.para_id.insert(ident, packed);
+    }
+
+    /// Undo a paragraph that was cut off after it started writing items.
+    fn para_rollback(&mut self, items: usize, variants: usize) {
         self.para_items.truncate(items);
         if variants < self.para_variants.len() {
             for variant in self.para_variants.drain(variants..) {
@@ -376,6 +424,12 @@ impl WordWidths {
         self.para_atomics.shrink_to_fit();
     }
 
+    /// Drop all cached paragraphs when they outgrow the limit.
+    fn para_cut(&mut self, items: usize, variants: usize) {
+        self.para_rollback(items, variants);
+        self.para_extra = Vec::new();
+    }
+
     /// Keep the segmented items of a paragraph while the budget holds.
     fn para_put(
         &mut self,
@@ -384,10 +438,10 @@ impl WordWidths {
         rare: &[RareItem],
         atomics: &[AtomicItem],
         groups: &[AlignGroup],
-    ) -> Option<ParaRange> {
+    ) -> Option<PackedRange> {
         if let Some(key) = key {
             if let Some(range) = self.para_map.get(&key) {
-                return Some(*range);
+                return Some(PackedRange::plain(range.items()));
             }
         }
         let empty = items.is_empty() && groups.is_empty() && rare.is_empty() && atomics.is_empty();
@@ -458,12 +512,12 @@ impl WordWidths {
             written += take;
         }
         if full {
-            self.para_cut(mark.0, mark.1);
+            self.para_rollback(mark.0, mark.1);
             return None;
         }
         self.para_items.len = mark.0 + items.len();
         if self.para_bytes() > MAX_PARA_BYTES {
-            self.para_cut(mark.0, mark.1);
+            self.para_rollback(mark.0, mark.1);
             return None;
         }
         let spans = (
@@ -473,20 +527,40 @@ impl WordWidths {
             ParaSpan::new(mark.4, atomics.len()),
         );
         let (Some(items_span), Some(align), Some(rare_span), Some(atomics_span)) = spans else {
-            self.para_cut(mark.0, mark.1);
+            self.para_rollback(mark.0, mark.1);
             return None;
         };
         let Some(range) = ParaRange::pack(items_span, align, rare_span, atomics_span) else {
-            self.para_cut(mark.0, mark.1);
+            self.para_rollback(mark.0, mark.1);
             return None;
+        };
+        let extra_index = match key {
+            None if !groups.is_empty() || !rare.is_empty() || !atomics.is_empty() => {
+                Some(self.para_extra.len())
+            }
+            _ => None,
+        };
+        let packed = match extra_index {
+            Some(index) => match PackedRange::plain(range.items()).with_extra(index) {
+                Some(packed) => packed,
+                None => {
+                    self.para_rollback(mark.0, mark.1);
+                    return None;
+                }
+            },
+            None => PackedRange::plain(range.items()),
         };
         self.para_align.extend_from_slice(groups);
         self.para_rare.extend_from_slice(rare);
         self.para_atomics.extend_from_slice(atomics);
         if let Some(key) = key {
             self.para_map.insert(key, range);
+            return Some(PackedRange::plain(range.items()));
         }
-        Some(range)
+        if extra_index.is_some() {
+            self.para_extra.push(ParaExtra { range, lines: None });
+        }
+        Some(packed)
     }
 }
 
@@ -771,14 +845,26 @@ const MAX_LINE_ENTRIES: usize = 8192;
 const PARA_CHUNK: usize = 1024;
 
 /// One item of a cached paragraph, with its shared variant by index.
-#[derive(Clone, Copy, Debug)]
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
 struct ParaItem {
     width: f32,
     variant: u16,
     meta: u8,
 }
 
-const _: () = assert!(std::mem::size_of::<ParaItem>() == 8);
+const _: () = assert!(std::mem::size_of::<ParaItem>() == 7);
+
+impl std::fmt::Debug for ParaItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (width, variant, meta) = (self.width, self.variant, self.meta);
+        f.debug_struct("ParaItem")
+            .field("width", &width)
+            .field("variant", &variant)
+            .field("meta", &meta)
+            .finish()
+    }
+}
 
 /// Zeroed item that a chunk resize fills before the item loop writes every slot.
 const EMPTY_ITEM: ParaItem = ParaItem {
@@ -895,6 +981,18 @@ impl ParaRange {
     const FLAGS_SHIFT: u32 = 24;
     const FLAGS_MASK: u32 = 0xFF << Self::FLAGS_SHIFT;
 
+    /// A range with only the item span and paragraph flags set.
+    fn plain(items: ParaSpan, flags: u8) -> Self {
+        let bits = [
+            items.start | (items.len << ParaSpan::BITS),
+            items.len >> (32 - ParaSpan::BITS),
+            0,
+            0,
+            0,
+        ];
+        Self { bits }.with_flags(flags)
+    }
+
     fn pack(items: ParaSpan, align: ParaSpan, rare: ParaSpan, atomics: ParaSpan) -> Option<Self> {
         let values = [
             items.start,
@@ -978,16 +1076,66 @@ const PARA_RTL: u8 = 8;
 /// Plain paragraph: no break or atomic item and no item grows the line extents.
 const PARA_PLAIN: u8 = 16;
 
-/// Where a paragraph's cached items sit, with the quick flags of its events in the range.
+/// A compact paragraph range: item span and flags in one word, with an optional extra index.
+#[derive(Clone, Copy, Debug)]
+struct PackedRange(u64);
+
+impl PackedRange {
+    const FLAGS_SHIFT: u32 = ParaSpan::BITS * 2;
+    const FLAGS_MASK: u64 = 0x1F << Self::FLAGS_SHIFT;
+    const EXTRA_BIT: u32 = Self::FLAGS_SHIFT + 5;
+    const EXTRA_SHIFT: u32 = Self::EXTRA_BIT + 1;
+    const EXTRA_BITS: u32 = 20;
+    const MAX_EXTRA: usize = 1 << Self::EXTRA_BITS;
+
+    fn plain(items: ParaSpan) -> Self {
+        Self(u64::from(items.start) | (u64::from(items.len) << ParaSpan::BITS))
+    }
+
+    fn items(self) -> ParaSpan {
+        let mask = u64::from(ParaSpan::MASK);
+        ParaSpan {
+            start: (self.0 & mask) as u32,
+            len: ((self.0 >> ParaSpan::BITS) & mask) as u32,
+        }
+    }
+
+    fn flags(self) -> u8 {
+        ((self.0 >> Self::FLAGS_SHIFT) & 0x1F) as u8
+    }
+
+    fn with_flags(self, flags: u8) -> Self {
+        Self((self.0 & !Self::FLAGS_MASK) | (u64::from(flags & 0x1F) << Self::FLAGS_SHIFT))
+    }
+
+    fn extra(self) -> Option<usize> {
+        if (self.0 >> Self::EXTRA_BIT) & 1 == 0 {
+            return None;
+        }
+        Some((self.0 >> Self::EXTRA_SHIFT) as usize)
+    }
+
+    fn with_extra(self, index: usize) -> Option<Self> {
+        if index >= Self::MAX_EXTRA {
+            return None;
+        }
+        let clear =
+            !((1u64 << Self::EXTRA_BIT) | (((1u64 << Self::EXTRA_BITS) - 1) << Self::EXTRA_SHIFT));
+        Some(Self(
+            (self.0 & clear) | (1u64 << Self::EXTRA_BIT) | ((index as u64) << Self::EXTRA_SHIFT),
+        ))
+    }
+}
+
+/// Full span ranges and broken lines for paragraphs that are not plain.
 #[derive(Debug)]
-struct ParaEntry {
+struct ParaExtra {
     range: ParaRange,
     /// The lines of the last width they were broken at, with that width's bits.
     lines: Option<Box<(u32, Lines)>>,
 }
 
-#[cfg(target_pointer_width = "32")]
-const _: () = assert!(std::mem::size_of::<(u64, ParaEntry)>() == 32);
+const _: () = assert!(std::mem::size_of::<(u64, PackedRange)>() == 16);
 
 fn kind_code(kind: Kind) -> u8 {
     match kind {
@@ -1310,7 +1458,7 @@ pub(super) struct Quick {
     saved: Vec<QItem>,
     saved_map: FxHashMap<(usize, u64), (u32, u32)>,
     /// Where the items of the last segmented paragraph were stored.
-    last_para: Option<ParaRange>,
+    last_para: Option<PackedRange>,
     shaped: ShapedBuffer,
     stack: Vec<Frame>,
     children: Vec<NodeId>,
@@ -3725,11 +3873,7 @@ fn cached_lines(
     };
     if no_floats {
         let keep = quick.table.para_id.len() <= MAX_LINE_ENTRIES;
-        if let Some(entry) = quick.table.para_id.get_mut(&ident) {
-            if keep || entry.lines.is_some() {
-                entry.lines = Some(Box::new((bits, lines)));
-            }
-        }
+        quick.table.para_set_lines(ident, keep, bits, lines);
     }
     Some(lines)
 }
@@ -3770,7 +3914,7 @@ fn segment_events_keyed(
     if let Some(key) = key {
         if let Some(range) = quick.table.para_get(key) {
             if load_para_items(quick, range) {
-                quick.last_para = Some(range);
+                quick.last_para = Some(PackedRange::plain(range.items()));
                 if quick.cjk_para {
                     quick_cjk::trim_reset(quick);
                 }
@@ -3812,7 +3956,7 @@ fn shrink_para_id(table: &mut WordWidths) {
 /// Keep the segmented items of a paragraph in the table, out of the lookup path.
 #[cold]
 #[inline(never)]
-fn store_para_items(quick: &mut Quick, key: Option<u64>) -> Option<ParaRange> {
+fn store_para_items(quick: &mut Quick, key: Option<u64>) -> Option<PackedRange> {
     let groups = quick.alignment.groups();
     let range = quick
         .table
@@ -5883,34 +6027,37 @@ pub(super) fn find(
     );
     if !cacheable || dirty {
         quick.table.para_id.remove(&ident);
-    } else if let Some(entry) = quick.table.para_id.get(&ident) {
-        let range = entry.range;
-        let flags = range.flags();
-        let cached = entry.lines.as_deref().copied();
-        if matches!(style.overflow_wrap, OverflowWrap::Normal) {
-            if let Some(lines) = cached_lines(
-                quick,
-                ident,
-                range,
-                flags,
-                cached,
-                style,
-                block_qs,
-                inline,
-                &mut floats,
-            ) {
-                set_para_flags(quick, flags);
+    } else if let Some(packed) = quick.table.para_id.get(&ident).copied() {
+        let flags = packed.flags();
+        let cached = quick.table.para_lines(packed);
+        if let Some(range) = quick.table.para_range(packed) {
+            if matches!(style.overflow_wrap, OverflowWrap::Normal) {
+                if let Some(lines) = cached_lines(
+                    quick,
+                    ident,
+                    range,
+                    flags,
+                    cached,
+                    style,
+                    block_qs,
+                    inline,
+                    &mut floats,
+                ) {
+                    set_para_flags(quick, flags);
+                    quick.quick_paragraphs += 1;
+                    return Some(lines);
+                }
+                quick.table.para_id.remove(&ident);
+            } else if load_para_entry(quick, range, flags) {
+                if overflow_refused(quick, style, inline) {
+                    quick.fail(doc, nodes, R_OVERFLOW);
+                    return None;
+                }
                 quick.quick_paragraphs += 1;
-                return Some(lines);
+                return Some(break_para(quick, style, block_qs, inline, floats, None));
+            } else {
+                quick.table.para_id.remove(&ident);
             }
-            quick.table.para_id.remove(&ident);
-        } else if load_para_entry(quick, range, flags) {
-            if overflow_refused(quick, style, inline) {
-                quick.fail(doc, nodes, R_OVERFLOW);
-                return None;
-            }
-            quick.quick_paragraphs += 1;
-            return Some(break_para(quick, style, block_qs, inline, floats, None));
         } else {
             quick.table.para_id.remove(&ident);
         }
@@ -5997,13 +6144,7 @@ pub(super) fn find(
                     | u8::from(quick.cjk_para) * PARA_CJK
                     | u8::from(quick.text_rtl) * PARA_RTL
                     | u8::from(plain) * PARA_PLAIN;
-                quick.table.para_id.insert(
-                    ident,
-                    ParaEntry {
-                        range: range.with_flags(flags),
-                        lines: None,
-                    },
-                );
+                quick.table.para_id.insert(ident, range.with_flags(flags));
             }
             None => {
                 quick.table.para_id.remove(&ident);
