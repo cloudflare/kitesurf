@@ -11,7 +11,7 @@ use smallvec::SmallVec;
 use style::selector_parser::PseudoElement;
 use wave_dom::element::ElementData;
 use wave_dom::flat_tree::flat_parent;
-use wave_dom::{Damage, Document, NodeId};
+use wave_dom::{Damage, Document, NodeId, NodeKind};
 use wave_text::TextContext;
 
 use super::dirty::{self, Marks};
@@ -1641,6 +1641,7 @@ fn build_leaf_boxes(
     box_ids: &mut NodeBoxes,
 ) {
     let mut candidates: Vec<(u32, NodeId)> = Vec::with_capacity(doc.node_count() / 16 + 4);
+    let mut inline_memo = vec![0u8; doc.node_count()];
     for (node, _) in doc.iter_nodes() {
         let Some(el) = doc.element(node) else {
             continue;
@@ -1652,7 +1653,7 @@ fn build_leaf_boxes(
             let entry = styles.get(style_id);
             (entry.role, entry.pseudos)
         };
-        let target = if leaf_candidate(doc, styles, el, node) {
+        let target = if leaf_candidate(doc, styles, el, node, &mut inline_memo) {
             node
         } else {
             let pseudo =
@@ -1700,34 +1701,109 @@ fn build_leaf_subtree(
 }
 
 /// Whether the old engine lays out the box of this element as a leaf of the sweep.
-fn leaf_candidate(doc: &Document, styles: &mut Styles<'_>, el: &ElementData, node: NodeId) -> bool {
+fn leaf_candidate(
+    doc: &Document,
+    styles: &mut Styles<'_>,
+    el: &ElementData,
+    node: NodeId,
+    inline_memo: &mut [u8],
+) -> bool {
     let Some(style_id) = styles.of(el) else {
         return false;
     };
-    let (role, flags, display, pseudos) = {
+    let (role, flags, display, pseudos, flat) = {
         let entry = styles.get(style_id);
-        (entry.role, entry.flags, entry.style.display, entry.pseudos)
+        (
+            entry.role,
+            entry.flags,
+            entry.style.display,
+            entry.pseudos,
+            entry.flat,
+        )
     };
     match role {
         Role::Island | Role::OutOfFlow | Role::Float => true,
         Role::Inline => is_special(el) || display != DisplayMode::Inline,
         Role::Block => {
-            flags
-                & (STYLE_PLACES_ITEMS
-                    | STYLE_MARKER
-                    | STYLE_BFC
-                    | STYLE_SCROLLS
-                    | STYLE_FIRST
-                    | STYLE_BIDI)
-                != 0
+            if flags & (STYLE_PLACES_ITEMS | STYLE_MARKER) != 0
                 || (el.ns.is_html()
                     && &*el.local_name == "details"
                     && details_needs_island(doc, node))
                 || (pseudos & (HAS_BEFORE | HAS_AFTER) != 0
                     && pseudo_needs_old(styles, style_id, node))
+            {
+                return true;
+            }
+            flags & (STYLE_BFC | STYLE_SCROLLS | STYLE_FIRST | STYLE_BIDI) != 0
+                && subtree_has_inline_content(doc, styles, node, flat, inline_memo)
         }
         _ => false,
     }
+}
+
+/// Whether a subtree has text or an element that is not a plain block, which alone can make
+/// the old engine lay out one of its blocks.
+fn subtree_has_inline_content(
+    doc: &Document,
+    styles: &mut Styles<'_>,
+    node: NodeId,
+    flat: bool,
+    memo: &mut [u8],
+) -> bool {
+    let at = node.index() as usize;
+    if let Some(&known) = memo.get(at) {
+        if known != 0 {
+            return known == 2;
+        }
+    }
+    let mut found = false;
+    let mut child = flat::first_child(doc, node, flat);
+    while let Some(id) = child {
+        let Some(kind) = doc.links(id).map(|links| links.kind) else {
+            found = true;
+            break;
+        };
+        match kind {
+            NodeKind::Text => {
+                if doc.text(id).is_some_and(|text| !text.is_empty()) {
+                    found = true;
+                    break;
+                }
+            }
+            NodeKind::Element => {
+                let Some(style_id) = doc.element(id).and_then(|el| styles.of(el)) else {
+                    found = true;
+                    break;
+                };
+                let (role, child_flat) = {
+                    let entry = styles.get(style_id);
+                    (entry.role, entry.flat)
+                };
+                match role {
+                    Role::Block => {
+                        if subtree_has_inline_content(doc, styles, id, child_flat, memo) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    Role::None => {}
+                    _ => {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            _ => {
+                found = true;
+                break;
+            }
+        }
+        child = flat::after(doc, node, id, flat);
+    }
+    if let Some(slot) = memo.get_mut(at) {
+        *slot = if found { 2 } else { 1 };
+    }
+    found
 }
 
 #[cold]
