@@ -550,6 +550,10 @@ fn fill_short_i32(items: &[i32], sep: &[u8], bytes: &mut [u8; SHORT]) -> Option<
 /// Results above this length fall back to the general path.
 pub(super) const SHORT_JOIN_MAX: usize = SHORT;
 
+const KEY_NULL: u64 = u64::from_le_bytes([4, b'n', b'u', b'l', b'l', 0, 0, 0]);
+const KEY_TRUE: u64 = u64::from_le_bytes([4, b't', b'r', b'u', b'e', 0, 0, 0]);
+const KEY_FALSE: u64 = u64::from_le_bytes([5, b'f', b'a', b'l', b's', b'e', 0, 0]);
+
 struct StringMeta<'a> {
     len: u32,
     ascii: bool,
@@ -672,6 +676,12 @@ impl StringArena {
             if chunks::push_tiny_i32(&mut buf, &mut len, int) {
                 return Some(self.finish_short_buf(&buf, len));
             }
+        }
+        if let Some(flag) = value.as_bool() {
+            return Some(self.intern_short_key(if flag { KEY_TRUE } else { KEY_FALSE }));
+        }
+        if value.is_null() {
+            return Some(self.intern_short_key(KEY_NULL));
         }
         chunks::with_primitive_text(value, |text| self.intern_known_ascii(text))
     }
