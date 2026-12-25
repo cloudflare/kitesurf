@@ -9,6 +9,31 @@ fn eval_fresh_text(src: &str) -> String {
 }
 
 #[test]
+fn collections_copy_plain_sources_and_keep_protocol_cases() {
+    let cases: &[(&str, &str)] = &[
+        (
+            r#"[new Set([1,2,3]).size, new Set(['a','b','a']).size, new Map([[1,2],[3,4]]).get(3), new Map(new Map([['a',1]])).get('a'), [...new Set([1,2,1])].join(','), [...new Map([[1,2]])].map((p) => p.join(':')).join(',')].join('|')"#,
+            "3|2|4|1|1,2|1:2",
+        ),
+        (
+            r#"(function(){var log=[],o=Map.prototype.set;Map.prototype.set=function(k,v){log.push(k);return o.call(this,k,v)};var m=new Map(new Map([['a',1],['b',2]]));var a=new Map([['c',3]]);Map.prototype.set=o;var threw='';try{new Map([[1]])}catch(e){threw=e.name}return [log.join(','),m.size,a.get('c'),threw].join('|')})()"#,
+            "a,b,a,b,c|2|3|",
+        ),
+        (
+            r#"(function(){var calls=0,o=Array.prototype[Symbol.iterator];Array.prototype[Symbol.iterator]=function(){calls++;return o.call(this)};var s=new Set([1,2]);var m=new Map([[1,2]]);Array.prototype[Symbol.iterator]=o;return [s.size,m.size,calls].join('|')})()"#,
+            "2|1|2",
+        ),
+        (
+            r#"(function(){var o=Map.prototype[Symbol.iterator];Map.prototype[Symbol.iterator]=function(){return [['x',9]][Symbol.iterator]()};var m=new Map(new Map([['a',1]]));var c=new Map(new Map([['a',1]]));Map.prototype[Symbol.iterator]=o;return [m.get('x'),c.get('x')].join('|')})()"#,
+            "9|9",
+        ),
+    ];
+    for (script, expected) in cases {
+        assert_eq!(&eval_fresh_text(script), expected, "{script}");
+    }
+}
+
+#[test]
 fn iterable_protocol_uses_iterator_method_for_collection_consumers() {
     let cases: &[(&str, &str)] = &[
         (

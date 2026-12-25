@@ -62,6 +62,42 @@ pub(super) fn create_iterator(vm: &mut Vm, ctor: Oid, state: V) -> R<V> {
     Ok(V::from_object(id))
 }
 
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn match_all_iterator_steps_share_the_result_shape_and_notice_changes() {
+        let source = r#"
+(() => {
+  const out = [];
+  const text = "a1 bb22 ccc333";
+  const all = [...text.matchAll(/[a-z]+/g)];
+  out.push(all.length + ":" + all.map((m) => m[0]).join(","));
+  out.push(all[0].index + ":" + String(all[0].done) + ":" + all[0].input);
+  const it = text.matchAll(/([0-9]+)/g);
+  const first = it.next();
+  out.push(Object.keys(first).join(",") + ":" + first.done + ":" + first.value[1]);
+  out.push(it.next().value[1] + ":" + it.next().value[1] + ":" + it.next().done);
+  const once = /a/[Symbol.matchAll]("aa");
+  const one = once.next();
+  out.push(one.done + ":" + one.value[0] + ":" + once.next().done);
+  out.push([..."ab".matchAll(/(?:)/g)].map((m) => m.index).join(","));
+  const saved = RegExp.prototype.exec;
+  RegExp.prototype.exec = function (s) { const r = saved.call(this, s); if (r) r[0] = r[0].toUpperCase(); return r };
+  out.push([...text.matchAll(/[a-z]+/g)].map((m) => m[0]).join(","));
+  RegExp.prototype.exec = saved;
+  return out.join("|");
+})()
+"#;
+        assert_eq!(
+            crate::eval_fresh(source).expect("matchAll"),
+            concat!(
+                "3:a,bb,ccc|0:undefined:a1 bb22 ccc333|value,done:false:1|",
+                "22:333:true|false:a:true|0,1,2|A,BB,CCC"
+            )
+        );
+    }
+}
+
 pub(super) fn iterator_state(vm: &mut Vm, this: V) -> R<V> {
     let id = this
         .as_object()

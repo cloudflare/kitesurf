@@ -39,9 +39,9 @@ pub(super) const ACCESSOR_FLAGS: PropertyFlags =
     PropertyFlags::ACCESSOR.union(PropertyFlags::CONFIGURABLE);
 // These mark an object as an iterator whose state no script can reach. The tags of boxed
 // primitives start with the same bytes, and other objects have none.
-pub(super) const MAP_KEYS: u32 = 0x4b53_6301;
-pub(super) const MAP_VALUES: u32 = 0x4b53_6302;
-pub(super) const MAP_ENTRIES: u32 = 0x4b53_6303;
+pub(crate) const MAP_KEYS: u32 = 0x4b53_6301;
+pub(crate) const MAP_VALUES: u32 = 0x4b53_6302;
+pub(crate) const MAP_ENTRIES: u32 = 0x4b53_6303;
 pub(super) const SET_VALUES: u32 = 0x4b53_6304;
 pub(super) const SET_ENTRIES: u32 = 0x4b53_6305;
 
@@ -209,11 +209,16 @@ pub(super) fn iterator_step_value(
     }
     with_roots(vm, |vm| {
         vm.root_temp(result);
-        let done = get_property(vm, host, result, Atom::DONE)?;
+        let done = crate::vm::step_property(vm, host, result, Atom::DONE)?;
         if to_bool(vm, done) {
             return Ok(None);
         }
-        Ok(Some(get_property(vm, host, result, Atom::VALUE)?))
+        Ok(Some(crate::vm::step_property(
+            vm,
+            host,
+            result,
+            Atom::VALUE,
+        )?))
     })
 }
 pub(super) type Sink<'a, 'b> = dyn FnMut(&mut Vm, Host<'_>, Value) -> R<()> + 'a;

@@ -565,6 +565,15 @@ pub(crate) fn kind_from_values(values: &[Value]) -> ElementsKind {
     ElementsKind::PackedValues(copy_values(values))
 }
 
+/// As `kind_from_values`, but a `Vec` that becomes `PackedValues` is kept as it is instead
+/// of being copied again. It is not shrunk, so a collected vector keeps its grown capacity.
+pub(crate) fn kind_from_values_owned(values: Vec<Value>) -> ElementsKind {
+    if values.len() > 3 && !values.iter().all(|value| value.is_number()) {
+        return ElementsKind::PackedValues(values);
+    }
+    kind_from_values(&values)
+}
+
 /// Most literals are short, and a bulk copy in Wasm leaves the compiled code even for a single
 /// value. Appending one after the other stays inside.
 fn copy_values(values: &[Value]) -> Vec<Value> {
