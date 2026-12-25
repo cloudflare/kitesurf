@@ -43,6 +43,12 @@ pub(crate) fn skip_trivia(bytes: &[u8], mut pos: usize) -> usize {
         while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
             pos += 1;
         }
+        let Some(&b) = bytes.get(pos) else {
+            return pos;
+        };
+        if b != b'/' && b != b'<' {
+            return pos;
+        }
         if bytes
             .get(pos..)
             .is_some_and(|rest| rest.starts_with(b"<!--"))
@@ -125,15 +131,20 @@ pub(crate) fn method_params_offset(source: &str) -> Option<usize> {
             b'(' => return Some(pos),
             b'[' => pos = skip_computed_key(bytes, pos)?,
             b'\'' | b'"' | b'`' => pos = skip_quoted(bytes, pos)?,
-            byte if byte.is_ascii_alphanumeric()
-                || matches!(byte, b'_' | b'$' | b'#' | b'.' | b'\\' | b'*')
-                || byte >= 0x80 =>
-            {
+            byte if is_method_name_byte(byte) => {
                 pos += 1;
+                while pos < bytes.len() && is_method_name_byte(bytes[pos]) {
+                    pos += 1;
+                }
             }
             _ => return None,
         }
     }
+}
+
+#[inline]
+fn is_method_name_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'#' | b'.' | b'\\' | b'*') || b >= 0x80
 }
 
 pub(crate) fn wrapper_offset(source: &str, flags: u16) -> u32 {
