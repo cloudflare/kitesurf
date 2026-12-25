@@ -67,6 +67,8 @@ pub(crate) struct Walker<'a> {
     text_style_ids: FxHashMap<(usize, bool), u32>,
     /// The last primary style bits seen by the walker, by computed style address.
     primary_bits: [(usize, u8); 64],
+    /// Counter operations of the element being entered, reused across elements.
+    ops: Vec<CounterOp>,
     reads_counter: bool,
 }
 
@@ -84,6 +86,7 @@ impl<'a> Walker<'a> {
             pseudo_styles: FxHashMap::default(),
             text_style_ids: FxHashMap::default(),
             primary_bits: [(0, 0); 64],
+            ops: Vec::new(),
             reads_counter: false,
         }
     }
@@ -204,7 +207,8 @@ impl<'a> Walker<'a> {
         let is_list_item = bits & 4 != 0;
         let is_contents = bits & 8 != 0;
         let name: &str = &el.local_name;
-        let ops = self.element_ops(node, name, has_ops);
+        let mut ops = std::mem::take(&mut self.ops);
+        Self::element_ops(self.doc, node, name, has_ops, &mut ops);
         let ordinal = if is_list_item {
             let step = list_item_step(&ops);
             let fixed = list_item_fixed(self.doc, node, &ops);
@@ -228,6 +232,7 @@ impl<'a> Walker<'a> {
                 .any(|op| matches!(op, CounterOp::Reset { name, .. } if name == "list-item"));
         self.counters
             .enter_element(node, &ops, increments_list_item, is_contents);
+        self.ops = ops;
         self.current_ordinal = ordinal.unwrap_or(0);
         if is_list_item && bits & MARKER_INSIDE_BIT != 0 {
             flags |= HAS_MARKER_INSIDE;
@@ -236,27 +241,32 @@ impl<'a> Walker<'a> {
     }
 
     #[inline(never)]
-    fn element_ops(&self, node: NodeId, name: &str, has_ops: bool) -> Vec<CounterOp> {
+    fn element_ops(
+        doc: &Document,
+        node: NodeId,
+        name: &str,
+        has_ops: bool,
+        ops: &mut Vec<CounterOp>,
+    ) {
+        ops.clear();
         let implicit_list = is_implicit_list(name);
         if !has_ops {
             if implicit_list {
-                return vec![implicit_list_op(self.doc, node, name)];
+                ops.push(implicit_list_op(doc, node, name));
             }
-            return Vec::new();
+            return;
         }
-        let Some(computed) = self.doc.computed_style(node) else {
-            return Vec::new();
+        let Some(computed) = doc.computed_style(node) else {
+            return;
         };
-        let (mut ops, increments, sets) =
+        let (mut resets, increments, sets) =
             partition_counter_ops(counter_ops_from_computed(&computed));
         let is_list_item_reset =
             |op: &CounterOp| matches!(op, CounterOp::Reset { name, .. } if name == "list-item");
-        let resets_list_item = ops.iter().any(is_list_item_reset);
-        let inline_resets_list_item = resets_list_item
-            && inline_counter_ops(self.doc, node)
-                .iter()
-                .any(is_list_item_reset);
-        let author_list_item_reset = ops.iter().any(|op| {
+        let resets_list_item = resets.iter().any(is_list_item_reset);
+        let inline_resets_list_item =
+            resets_list_item && inline_counter_ops(doc, node).iter().any(is_list_item_reset);
+        let author_list_item_reset = resets.iter().any(|op| {
             matches!(
                 op,
                 CounterOp::Reset {
@@ -266,9 +276,9 @@ impl<'a> Walker<'a> {
                 } if name == "list-item" && (*reversed || *value != 0)
             )
         }) || inline_resets_list_item;
-        let author_replaced = !ops.is_empty() && !resets_list_item;
-        if name == "ol" && self.doc.attr(node, &local_name!("reversed")).is_some() {
-            for op in &mut ops {
+        let author_replaced = !resets.is_empty() && !resets_list_item;
+        if name == "ol" && doc.attr(node, &local_name!("reversed")).is_some() {
+            for op in &mut resets {
                 if let CounterOp::Reset { name, reversed, .. } = op {
                     if name == "list-item" {
                         *reversed = true;
@@ -277,11 +287,11 @@ impl<'a> Walker<'a> {
             }
         }
         if implicit_list && !author_list_item_reset && !author_replaced {
-            ops.push(implicit_list_op(self.doc, node, name));
+            resets.push(implicit_list_op(doc, node, name));
         }
+        ops.extend(resets);
         ops.extend(increments);
         ops.extend(sets);
-        ops
     }
 
     /// Leave an element after all of its children and its `::after`.
@@ -316,7 +326,7 @@ impl<'a> Walker<'a> {
                 .next_item(Some(node), list_item_step(&ops), list_item_set(&ops));
         }
         self.counters.enter_pseudo(&ops);
-        let quotes = computed.get_quotes().clone();
+        let quotes = computed.get_quotes();
         let scope = self.author.scope(node, Some(pseudo), LonghandId::Content);
         if style.content_image() {
             self.counters.exit_pseudo();
@@ -324,7 +334,7 @@ impl<'a> Walker<'a> {
         }
         let start = out.len();
         self.reads_counter = false;
-        let has_content = self.eval_content(&style, &quotes, scope, out);
+        let has_content = self.eval_content(&style, quotes, scope, out);
         let reads_counter = self.reads_counter;
         self.counters.exit_pseudo();
         let text = Text {
@@ -391,20 +401,20 @@ impl<'a> Walker<'a> {
         let inside = style.list_style_inside()
             || (style.is_inline_list_item() && style.display != DisplayMode::InlineBlock);
         let marker_computed = self.doc.probe_pseudo_style(node, PseudoElement::Marker);
-        let marker_pseudo = marker_computed.as_deref().map(extract_box_style);
-        if marker_pseudo.as_ref().is_some_and(BoxStyle::content_none) {
+        let marker_pseudo = marker_computed.as_deref().map(|cv| self.style_of(cv));
+        if marker_pseudo.as_deref().is_some_and(BoxStyle::content_none) {
             return Ok(None);
         }
         let mut content_written = false;
         let content_start = out.len();
-        if let (Some(cv), Some(marker)) = (marker_computed.as_deref(), marker_pseudo.as_ref()) {
+        if let (Some(cv), Some(marker)) = (marker_computed.as_deref(), marker_pseudo.as_deref()) {
             let scope = self
                 .author
                 .scope(node, Some(PseudoElement::Marker), LonghandId::Content);
-            let quotes = cv.get_quotes().clone();
-            content_written = self.eval_content(marker, &quotes, scope, out);
+            let quotes = cv.get_quotes();
+            content_written = self.eval_content(marker, quotes, scope, out);
         }
-        let base = marker_pseudo.as_ref().unwrap_or(&style);
+        let base = marker_pseudo.as_deref().unwrap_or(&style);
         if content_written {
             let text = Text {
                 start: content_start as u32,

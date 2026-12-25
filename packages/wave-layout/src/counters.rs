@@ -124,6 +124,7 @@ pub(crate) fn format_marker(
         MarkerStyle::BuiltIn(CounterStyleKind::Square) => "\u{25AA} ",
         MarkerStyle::BuiltIn(CounterStyleKind::DisclosureOpen) => "\u{25BE} ",
         MarkerStyle::BuiltIn(CounterStyleKind::DisclosureClosed) => "\u{25B8} ",
+        MarkerStyle::BuiltIn(CounterStyleKind::Decimal) => return Some(format!("{ordinal}. ")),
         MarkerStyle::BuiltIn(kind) => {
             let mut out = format_counter_value(ordinal, *kind);
             out.push_str(". ");
@@ -135,9 +136,9 @@ pub(crate) fn format_marker(
 
 #[derive(Clone, Debug)]
 struct ActiveCounter {
-    name: String,
+    name: Box<str>,
     value: i32,
-    depth: usize,
+    depth: u32,
     reversed: bool,
     /// Whether it is the innermost one of that name wherever these elements are on the page. An
     /// element around them can have one that takes its place, or that it goes on from.
@@ -147,8 +148,8 @@ struct ActiveCounter {
 #[derive(Clone, Copy, Debug)]
 struct Frame {
     node: Option<NodeId>,
-    depth: usize,
-    child_depth: usize,
+    depth: u32,
+    child_depth: u32,
 }
 
 /// Single-pass tree-order counter evaluator with nested counter scopes.
@@ -161,7 +162,10 @@ pub struct CounterResolver {
 impl CounterResolver {
     /// Create an empty resolver.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            counters: Vec::new(),
+            frames: Vec::with_capacity(32),
+        }
     }
 
     /// Enter an element and apply its counter operations at its tree depth.
@@ -246,26 +250,23 @@ impl CounterResolver {
     /// Close the scopes of an element or pseudo-element at `depth`. Descendant scopes go, and its
     /// own scope goes when an outer counter of the same name is still in scope, so following
     /// siblings continue that one.
-    fn close_scopes(&mut self, depth: usize) {
+    fn close_scopes(&mut self, depth: u32) {
         if self.counters.is_empty() {
             return;
         }
-        let mut index = 0;
-        while index < self.counters.len() {
-            let counter = &self.counters[index];
-            let has_outer = counter.depth == depth
-                && self
-                    .counters
-                    .iter()
-                    .any(|outer| outer.depth < depth && outer.name == counter.name);
-            if counter.depth > depth || has_outer {
-                self.counters.remove(index);
-            } else {
-                let counter = &mut self.counters[index];
-                counter.is_own &= counter.depth < depth;
-                index += 1;
+        // Counters are pushed in tree order, so the shallower ones are a prefix.
+        let outer_end = self
+            .counters
+            .partition_point(|counter| counter.depth < depth);
+        let (outer, inner) = self.counters.split_at_mut(outer_end);
+        let outer: &[ActiveCounter] = outer;
+        inner.retain_mut(|counter| {
+            if counter.depth > depth || outer.iter().any(|o| o.name == counter.name) {
+                return false;
             }
-        }
+            counter.is_own = false;
+            true
+        });
     }
 
     /// Return the innermost value of `name`, or zero when no counter is in scope.
@@ -289,7 +290,11 @@ impl CounterResolver {
     ) -> String {
         let mut out = String::new();
         let mut seen = false;
-        for counter in self.counters.iter().filter(|counter| counter.name == name) {
+        for counter in self
+            .counters
+            .iter()
+            .filter(|counter| &*counter.name == name)
+        {
             if seen {
                 out.push_str(sep);
             }
@@ -309,7 +314,7 @@ impl CounterResolver {
         self.frames.clear();
     }
 
-    fn apply_op(&mut self, op: &CounterOp, depth: usize) {
+    fn apply_op(&mut self, op: &CounterOp, depth: u32) {
         match op {
             CounterOp::Reset {
                 name,
@@ -325,19 +330,19 @@ impl CounterResolver {
         self.counters
             .iter()
             .rev()
-            .find(|counter| counter.name == name)
+            .find(|counter| &*counter.name == name)
     }
 
-    fn reset_counter(&mut self, name: &str, value: i32, reversed: bool, depth: usize) {
+    fn reset_counter(&mut self, name: &str, value: i32, reversed: bool, depth: u32) {
         let replaced = self
             .counters
             .iter()
-            .rposition(|counter| counter.name == name && counter.depth == depth);
+            .rposition(|counter| &*counter.name == name && counter.depth == depth);
         if let Some(index) = replaced {
             self.counters.remove(index);
         }
         self.counters.push(ActiveCounter {
-            name: name.to_owned(),
+            name: Box::from(name),
             value,
             depth,
             reversed,
@@ -345,7 +350,7 @@ impl CounterResolver {
         });
     }
 
-    fn set_counter(&mut self, name: &str, value: i32, depth: usize) {
+    fn set_counter(&mut self, name: &str, value: i32, depth: u32) {
         if let Some(counter) = self.counter_mut(name) {
             counter.value = value;
             return;
@@ -353,7 +358,7 @@ impl CounterResolver {
         self.push_counter(name, value, depth);
     }
 
-    fn increment_counter(&mut self, name: &str, delta: i32, depth: usize) {
+    fn increment_counter(&mut self, name: &str, delta: i32, depth: u32) {
         if let Some(counter) = self.counter_mut(name) {
             if let Some(value) = counter.value.checked_add(delta) {
                 counter.value = value;
@@ -367,12 +372,12 @@ impl CounterResolver {
         self.counters
             .iter_mut()
             .rev()
-            .find(|counter| counter.name == name)
+            .find(|counter| &*counter.name == name)
     }
 
-    fn push_counter(&mut self, name: &str, value: i32, depth: usize) {
+    fn push_counter(&mut self, name: &str, value: i32, depth: u32) {
         self.counters.push(ActiveCounter {
-            name: name.to_owned(),
+            name: Box::from(name),
             value,
             depth,
             reversed: false,
