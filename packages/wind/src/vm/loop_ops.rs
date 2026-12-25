@@ -100,6 +100,9 @@ pub(super) fn run(
     if op == ExtOp::NewArray as u8 {
         return Some(new_array_in_loop(vm, pin, word, payload));
     }
+    if op == ExtOp::CopyDataProps as u8 {
+        return copy_data_props_in_loop(vm, pin, word, payload).then_some(STEP_TWO);
+    }
     let base = vm.top_reg_base();
     if op == ExtOp::AppendLocal as u8 {
         return append_local_in_loop(vm, base, decode_bx(word) as u8, payload as u8);
@@ -113,9 +116,6 @@ pub(super) fn run(
     }
     if op == ExtOp::AsyncIterOpen as u8 {
         return Some(iter::builtin::open_async_iter_fast(vm, base, word, payload));
-    }
-    if op == ExtOp::CopyDataProps as u8 {
-        return copy_data_props_in_loop(vm, base, word, payload).then_some(STEP_TWO);
     }
     if op == ExtOp::NewClosure as u8 {
         return upvalue::new_closure_in_loop(vm, pin, base, word, payload).then_some(STEP_TWO);
@@ -391,20 +391,35 @@ fn delete_prop_in_loop(vm: &mut Vm, pin: Pin, word: u32, payload: u32) -> Option
     Some(STEP_TWO)
 }
 
-fn copy_data_props_in_loop(vm: &mut Vm, base: usize, word: u32, payload: u32) -> bool {
+#[inline(never)]
+fn copy_data_props_in_loop(vm: &mut Vm, pin: Pin, word: u32, payload: u32) -> bool {
+    let bx = decode_bx(word);
+    let dst_reg = usize::from(bx as u8);
+    let mode = (bx >> 8) as u8;
+    let source = pin.reg(usize::from(payload as u8));
+    if mode != 0 {
+        #[cfg(feature = "gc_zeal")]
+        {
+            let _ = (dst_reg, source);
+            return false;
+        }
+        #[cfg(not(feature = "gc_zeal"))]
+        {
+            let Some(class) = crate::heap::SlabClass::from_u8(mode - 1) else {
+                return false;
+            };
+            let result = super::property::spread::alloc_spread_plain_fast(vm, class, source);
+            if result.is_empty() {
+                return false;
+            }
+            pin.set_reg(dst_reg, result);
+            return true;
+        }
+    }
     if (payload >> 8) as u8 != 0 {
         return false;
     }
-    let dest = vm
-        .regs
-        .get(base + usize::from(decode_bx(word) as u8))
-        .copied()
-        .unwrap_or(Value::UNDEFINED);
-    let source = vm
-        .regs
-        .get(base + usize::from(payload as u8))
-        .copied()
-        .unwrap_or(Value::UNDEFINED);
+    let dest = pin.reg(dst_reg);
     let Some(dest_id) = dest.as_object() else {
         return false;
     };
@@ -414,7 +429,7 @@ fn copy_data_props_in_loop(vm: &mut Vm, base: usize, word: u32, payload: u32) ->
     let Some(src_id) = source.as_object() else {
         return !source.is_string();
     };
-    super::property::spread::copy_plain(vm, dest_id, src_id)
+    super::property::spread::copy_plain_fast(vm, dest_id, src_id)
 }
 
 fn reg_at(vm: &Vm, index: usize) -> Value {

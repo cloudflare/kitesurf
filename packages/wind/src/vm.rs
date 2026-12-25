@@ -180,6 +180,12 @@ pub(crate) fn new_object(vm: &mut Vm, bx: u16) -> Value {
     let class = SlabClass::from_u8((bx >> 13) as u8).unwrap_or(SlabClass::Class0);
     let shape = ShapeId(u32::from(bx & 0x0FFF));
     if shape == ShapeId::EMPTY {
+        #[cfg(not(feature = "gc_zeal"))]
+        return Value::from_object(
+            vm.heap
+                .alloc_ordinary_empty_fast(class, vm.intrinsics.object_proto),
+        );
+        #[cfg(feature = "gc_zeal")]
         return Value::from_object(vm.alloc_ordinary_empty(class, vm.intrinsics.object_proto));
     }
     let mut header = ObjHeader::new(ObjectKind::Ordinary);

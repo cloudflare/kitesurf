@@ -5,7 +5,7 @@
 //! Verifier and swap edge cases that reject malformed chunks without panicking.
 
 use crate::compiler::bytecode::{
-    ChunkBody, Opcode, RETURN_ITER_RESULT, encode_abc, encode_abci, encode_abx,
+    ChunkBody, ExtOp, Opcode, RETURN_ITER_RESULT, encode_abc, encode_abci, encode_abx,
 };
 use crate::compiler::{deserialize_chunk, serialize_chunk, verify_chunk};
 
@@ -249,4 +249,24 @@ fn new_object_verifies_five_slab_classes_and_rejects_higher() {
         };
         assert_eq!(verify_chunk(&chunk).is_ok(), ok, "class {class}");
     }
+}
+
+#[test]
+fn copy_data_props_verifies_fused_modes_and_rejects_invalid() {
+    let make = |mode: u16, excluded: u32| ChunkBody {
+        max_regs: 3,
+        code: Box::from([
+            encode_abx(Opcode::Ext, ExtOp::CopyDataProps as u8, mode << 8),
+            1 | (excluded << 8),
+            encode_abx(Opcode::Return, 0, 0),
+        ]),
+        ..ChunkBody::default()
+    };
+    assert!(verify_chunk(&make(0, 0)).is_ok());
+    assert!(verify_chunk(&make(0, 2)).is_ok());
+    for mode in 1..=5 {
+        assert!(verify_chunk(&make(mode, 0)).is_ok(), "mode {mode}");
+        assert!(verify_chunk(&make(mode, 2)).is_err(), "mode {mode} excl");
+    }
+    assert!(verify_chunk(&make(6, 0)).is_err());
 }

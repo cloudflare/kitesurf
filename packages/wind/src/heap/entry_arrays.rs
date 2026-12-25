@@ -213,6 +213,83 @@ impl Heap {
         id
     }
 
+    /// Allocates a fresh cell of `class` with `shape` and `inline` slots copied from `source`.
+    /// Writes the final header and slots in one lookup, skipping `ShapeId::EMPTY` and `undefined`.
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(always)]
+    pub(crate) fn alloc_cloned_inline_fast(
+        &mut self,
+        class: SlabClass,
+        proto: Option<ObjectId>,
+        source: ObjectId,
+        inline: u16,
+        shape: ShapeId,
+    ) -> Value {
+        let granules = usize::from(inline).div_ceil(2);
+        let src = source.raw() as usize;
+        let index = class.index();
+        let head = self.free_heads[index];
+        let cell_granules = class.granules_per_cell() as usize;
+        if let Some(id) = ObjectId::from_raw(head) {
+            let dst = head as usize;
+            let proto_raw = proto.map_or(0, ObjectId::raw);
+            let word0 = u64::from(shape.0) | (u64::from(proto_raw) << 32);
+            let word3 = u64::from(FLAG_EXTENSIBLE)
+                | (u64::from(ObjectKind::Ordinary as u8) << 16)
+                | (u64::from(class.inline_slots()) << 24);
+            let undef = [Value::UNDEFINED.to_bits(); 2];
+            if granules == 2 && cell_granules == 4 {
+                if let Some(&[p0, p1]) =
+                    self.cells.get(src + 2..).and_then(|s| s.first_chunk::<2>())
+                    && let Some([g0, g1, g2, g3]) = self.cells.get_mut(dst..dst + 4)
+                {
+                    self.free_heads[index] = g0[0] as u32;
+                    *g0 = [word0, 0];
+                    *g1 = [0, word3];
+                    *g2 = p0;
+                    *g3 = p1;
+                    self.live_bytes += SlabClass::Class2.cell_bytes() as usize;
+                    self.alloc_count += 1;
+                    self.allocs_since_gc[index] = self.allocs_since_gc[index].saturating_add(1);
+                    return Value::from_object(id);
+                }
+            } else if granules == 1
+                && cell_granules == 4
+                && let Some(&p0) = self.cells.get(src + 2)
+                && let Some([g0, g1, g2, g3]) = self.cells.get_mut(dst..dst + 4)
+            {
+                self.free_heads[index] = g0[0] as u32;
+                *g0 = [word0, 0];
+                *g1 = [0, word3];
+                *g2 = p0;
+                *g3 = undef;
+                self.live_bytes += SlabClass::Class2.cell_bytes() as usize;
+                self.alloc_count += 1;
+                self.allocs_since_gc[index] = self.allocs_since_gc[index].saturating_add(1);
+                return Value::from_object(id);
+            }
+        }
+        self.alloc_cloned_inline_slow(class, proto, source, inline, shape)
+    }
+
+    #[cfg(not(feature = "gc_zeal"))]
+    #[cold]
+    #[inline(never)]
+    fn alloc_cloned_inline_slow(
+        &mut self,
+        class: SlabClass,
+        proto: Option<ObjectId>,
+        source: ObjectId,
+        inline: u16,
+        shape: ShapeId,
+    ) -> Value {
+        let id = self.alloc_ordinary_empty(class, proto);
+        let proto_raw = proto.map_or(0, ObjectId::raw);
+        let dst_w0 = u64::from(ShapeId::EMPTY.0) | (u64::from(proto_raw) << 32);
+        self.copy_inline_and_shape_admitted(id, source, dst_w0, inline, shape);
+        Value::from_object(id)
+    }
+
     #[cold]
     #[inline(never)]
     fn alloc_entry_cell_slow(&mut self, elem_raw: u32, word0: u64, word3: u64) -> ObjectId {
