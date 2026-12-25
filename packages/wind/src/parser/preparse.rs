@@ -435,3 +435,7 @@ mod depth_tests;
 #[cfg(test)]
 #[path = "preparse/sibling_tests.rs"]
 mod sibling_tests;
+
+#[cfg(test)]
+#[path = "preparse/argument_list_tests.rs"]
+mod argument_list_tests;

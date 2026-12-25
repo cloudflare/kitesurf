@@ -223,6 +223,19 @@ impl Scan<'_, '_> {
         for &pat in arena.pat_items(func.params) {
             self.pattern_defaults(pat, visible)?;
         }
+        if func.lazy.has(LazyBits::PREPARSED) {
+            // A skipped function has no statements to look at, only the names it takes from
+            // outside. It may read `arguments` or write a parameter, so assume the slow form.
+            let refs = arena.names(func.free_refs);
+            let no_refs = func.lazy.has(LazyBits::NO_REFS);
+            if no_refs || refs.iter().any(|&atom| self.is_param(atom)) {
+                self.param_written = true;
+            }
+            if visible && (no_refs || func.mentions_arguments || refs.contains(&self.args_atom)) {
+                self.unsafe_args = true;
+            }
+            return Ok(());
+        }
         if !func.body.is_empty() {
             for &stmt in arena.stmt_items(func.body) {
                 self.stmt(stmt, visible)?;
