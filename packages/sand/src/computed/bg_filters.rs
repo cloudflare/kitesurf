@@ -83,6 +83,8 @@ pub enum ClipPathSpec {
     },
 }
 
+#[cold]
+#[inline(never)]
 pub fn parse_filter_list(
     input: &str,
     ctx: &EvalContext,
@@ -102,6 +104,8 @@ pub fn parse_filter_list(
     Some(ops)
 }
 
+#[cold]
+#[inline(never)]
 fn filter_token(token: &str, env: &Env) -> Option<FilterOp> {
     let (name, args) = function(token)?;
     let op = if name.eq_ignore_ascii_case("blur") {
@@ -130,6 +134,8 @@ fn filter_token(token: &str, env: &Env) -> Option<FilterOp> {
     Some(op)
 }
 
+#[cold]
+#[inline(never)]
 fn drop_shadow(args: &str, env: &Env) -> Option<FilterOp> {
     let mut lengths = Vec::new();
     let mut color = None;
@@ -196,6 +202,8 @@ fn length(token: &str, env: &Env) -> Option<LengthPct> {
     })
 }
 
+#[cold]
+#[inline(never)]
 pub fn parse_background_images(
     input: &str,
     ctx: &EvalContext,
@@ -212,6 +220,8 @@ pub fn parse_background_images(
     Some(images)
 }
 
+#[cold]
+#[inline(never)]
 fn bg_layer(layer: &str, env: &Env) -> Option<BgImage> {
     let s = layer.trim();
     if s.eq_ignore_ascii_case("none") {
@@ -256,6 +266,8 @@ fn gradient_kind(kind: &str) -> Option<GradientKind> {
         .then_some(GradientKind::Conic)
 }
 
+#[cold]
+#[inline(never)]
 fn gradient(kind: &str, args: &str, repeating: bool, env: &Env) -> Option<BgImage> {
     let kind = gradient_kind(kind)?;
     let parts = split(args, env, |ch| ch == ',')?;
@@ -308,6 +320,8 @@ fn gradient(kind: &str, args: &str, repeating: bool, env: &Env) -> Option<BgImag
     })
 }
 
+#[cold]
+#[inline(never)]
 fn linear_dir(part: &str) -> Option<f32> {
     let s = part.trim();
     let fixed = [
@@ -330,6 +344,8 @@ fn linear_dir(part: &str) -> Option<f32> {
     angle(s)
 }
 
+#[cold]
+#[inline(never)]
 fn stop(part: &str, env: &Env) -> Option<GradientStop> {
     let tokens = split(part, env, char::is_whitespace)?;
     (1..=3).contains(&tokens.len()).then_some(())?;
@@ -343,6 +359,8 @@ fn stop(part: &str, env: &Env) -> Option<GradientStop> {
     (parsed.is_some() || position.is_some()).then_some(GradientStop { color, position })
 }
 
+#[cold]
+#[inline(never)]
 pub fn parse_clip_path(
     input: &str,
     ctx: &EvalContext,
@@ -369,6 +387,8 @@ pub fn parse_clip_path(
     }
 }
 
+#[cold]
+#[inline(never)]
 fn inset(args: &str, env: &Env) -> Option<ClipPathSpec> {
     let tokens = split(args, env, char::is_whitespace)?;
     let round = tokens
@@ -392,6 +412,8 @@ fn inset(args: &str, env: &Env) -> Option<ClipPathSpec> {
     Some(ClipPathSpec::Inset { edges, radius })
 }
 
+#[cold]
+#[inline(never)]
 fn rect(args: &str, env: &Env) -> Option<ClipPathSpec> {
     let tokens = split(args, env, char::is_whitespace)?;
     let normalized: Vec<&str> = tokens
@@ -410,6 +432,8 @@ fn rect(args: &str, env: &Env) -> Option<ClipPathSpec> {
     Some(ClipPathSpec::Rect { edges, radius })
 }
 
+#[cold]
+#[inline(never)]
 fn circle(args: &str, env: &Env) -> Option<ClipPathSpec> {
     let mut radii = shape_radii(args, env)?.into_iter();
     let radius = radii.next().flatten();
@@ -419,6 +443,8 @@ fn circle(args: &str, env: &Env) -> Option<ClipPathSpec> {
         .then_some(ClipPathSpec::Circle { radius })
 }
 
+#[cold]
+#[inline(never)]
 fn ellipse(args: &str, env: &Env) -> Option<ClipPathSpec> {
     let mut radii = shape_radii(args, env)?.into_iter();
     let rx = radii.next().flatten();
@@ -429,6 +455,8 @@ fn ellipse(args: &str, env: &Env) -> Option<ClipPathSpec> {
         .then_some(ClipPathSpec::Ellipse { rx, ry })
 }
 
+#[cold]
+#[inline(never)]
 fn shape_radii(args: &str, env: &Env) -> Option<Vec<Option<LengthPct>>> {
     let tokens = split(args, env, char::is_whitespace)?;
     let mut radii = Vec::new();
@@ -447,6 +475,8 @@ fn shape_radii(args: &str, env: &Env) -> Option<Vec<Option<LengthPct>>> {
     Some(radii)
 }
 
+#[cold]
+#[inline(never)]
 fn polygon(args: &str, env: &Env) -> Option<ClipPathSpec> {
     let parts = split(args, env, |ch| ch == ',')?;
     let first = parts.first()?.trim();

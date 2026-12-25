@@ -7,6 +7,7 @@
 use std::borrow::Cow;
 
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 
 use crate::atom::{AtomId, AtomTable};
 use crate::conditional::{eval_media_query_list, eval_supports_condition};
@@ -21,11 +22,12 @@ use crate::properties::{
     expand_shorthand_into, lookup_property, lookup_shorthand, shorthand_longhands, ExpandedDecl,
     PropertyId,
 };
+use crate::selectors::matcher::eval_attr_matcher;
 use crate::selectors::{
-    extract_rightmost_keys, filter_selector_list_text, hash_str, matches_selector_list,
+    filter_selector_list_text, for_each_rightmost_key, hash_str, matches_selector_list,
     parse_selector_list, set_mask_bit, AncestorFilter, AttrOp, AttrSelector, Combinator,
     CompiledSelector, DocPresence, FilteredSelector, MatchContext, NamespaceMatch, PseudoClass,
-    PseudoElement, RightmostKey, RuleFeatureSet, SelectorList, SelectorOp, Specificity,
+    PseudoElement, RightmostKeyRef, RuleFeatureSet, SelectorList, SelectorOp, Specificity,
 };
 use crate::syntax::{
     parse_stylesheet, scan_stylesheet_fast, AtRule, FastRule, RawDecl, Rule, Span, StyleRule,
@@ -199,6 +201,42 @@ pub enum AttrShareKind {
     Value,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AttrPredicate {
+    pub attr: AtomId,
+    pub op: AttrOp,
+    pub value: String,
+    pub case_insensitive: bool,
+}
+
+const MAX_STRUCTURAL_PAIRS: usize = 8;
+
+#[derive(Clone, Debug, Default)]
+pub struct StructuralCond {
+    pub unconditional: bool,
+    pub pairs: SmallVec<[([u64; 2], [u64; 2]); 4]>,
+}
+
+impl StructuralCond {
+    fn record(&mut self, anc: [u64; 2], sib: [u64; 2]) {
+        if self.unconditional || self.pairs.contains(&(anc, sib)) {
+            return;
+        }
+        if self.pairs.len() >= MAX_STRUCTURAL_PAIRS {
+            self.unconditional = true;
+            return;
+        }
+        self.pairs.push((anc, sib));
+    }
+
+    fn matches(&self, anc: AncestorFilter, sib: AncestorFilter) -> bool {
+        self.unconditional
+            || self.pairs.iter().any(|&(a, s)| {
+                (a == [0, 0] || anc.matches_mask(a)) && (s == [0, 0] || sib.matches_mask(s))
+            })
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RuleIndex {
     pub rules: Vec<IndexedRule>,
@@ -216,13 +254,18 @@ pub struct RuleIndex {
     pub value_referenced_attrs: FxHashSet<AtomId>,
     pub exists_only_attrs: FxHashSet<AtomId>,
     pub referenced_ids: FxHashSet<AtomId>,
-    pub structural_tags: FxHashSet<AtomId>,
-    pub structural_classes: FxHashSet<AtomId>,
+    pub attr_predicates: Vec<AttrPredicate>,
+    pub attr_pred_by_name: FxHashMap<AtomId, SmallVec<[u8; 4]>>,
+    pub attr_pred_overflow: bool,
+    pub structural_tags: FxHashMap<AtomId, StructuralCond>,
+    pub structural_classes: FxHashMap<AtomId, StructuralCond>,
+    pub structural_attrs: FxHashSet<AtomId>,
     pub ancestor_classes: FxHashSet<AtomId>,
     pub ancestor_tags: FxHashSet<AtomId>,
     pub has_ancestor_attr_or_state: bool,
     pub structural_ancestor_masks: Vec<[u64; 2]>,
     pub structural_sibling_masks: Vec<[u64; 2]>,
+    pub has_sibling_cond: bool,
     pub has_unscoped_structural: bool,
     pub has_unscoped_nth_or_sib: bool,
     pub has_universal_pos_pseudo: bool,
@@ -277,6 +320,60 @@ impl RuleIndex {
             return AttrShareKind::ExistsOnly;
         }
         AttrShareKind::Ignored
+    }
+
+    /// Predicate indices for `name`, or `None` when it has no exact predicates.
+    pub fn attr_pred_indices_for_name(&self, name: &str) -> Option<&[u8]> {
+        let atom = self.atoms.get_ascii_lower(name)?;
+        self.attr_pred_by_name.get(&atom).map(|v| v.as_slice())
+    }
+
+    /// Evaluate a stored attribute predicate against an actual attribute value.
+    pub fn eval_attr_pred(&self, pred_idx: u8, actual: &str) -> bool {
+        let Some(pred) = self.attr_predicates.get(usize::from(pred_idx)) else {
+            return false;
+        };
+        if pred.op == AttrOp::Exists {
+            return true;
+        }
+        eval_attr_matcher(pred.op, &pred.value, pred.case_insensitive, actual)
+    }
+
+    /// Whether `tag` participates in structural selectors under these filters.
+    pub fn is_structural_tag_for(
+        &self,
+        tag: &str,
+        anc: AncestorFilter,
+        sib: AncestorFilter,
+    ) -> bool {
+        with_ascii_lower(tag, |lower| {
+            self.atoms
+                .get(lower)
+                .and_then(|atom| self.structural_tags.get(&atom))
+                .is_some_and(|cond| cond.matches(anc, sib))
+        })
+    }
+
+    /// Whether `class` participates in structural selectors under these filters.
+    pub fn is_structural_class_for(
+        &self,
+        class: &str,
+        anc: AncestorFilter,
+        sib: AncestorFilter,
+    ) -> bool {
+        self.atoms
+            .get(class)
+            .and_then(|atom| self.structural_classes.get(&atom))
+            .is_some_and(|cond| cond.matches(anc, sib))
+    }
+
+    /// Whether `name` is referenced by a structural selector.
+    pub fn is_structural_attr_for(&self, name: &str) -> bool {
+        with_ascii_lower(name, |lower| {
+            self.atoms
+                .get(lower)
+                .is_some_and(|atom| self.structural_attrs.contains(&atom))
+        })
     }
 
     /// Whether any indexed selector references the id `id`.
@@ -602,19 +699,19 @@ impl BucketBuilder {
     fn push(
         &mut self,
         atoms: &mut AtomTable,
-        key: &RightmostKey,
+        key: RightmostKeyRef<'_>,
         idx: u32,
         ancestor_mask: [u64; 2],
     ) {
         let (map, atom) = match key {
-            RightmostKey::Id(id) => (&mut self.ids, atoms.intern(id)),
-            RightmostKey::Class(class) => (&mut self.classes, atoms.intern(class)),
-            RightmostKey::Tag(tag) => (&mut self.tags, atoms.intern_ascii_lowercase(tag)),
-            RightmostKey::Attr(attr) => {
+            RightmostKeyRef::Id(id) => (&mut self.ids, atoms.intern(id)),
+            RightmostKeyRef::Class(class) => (&mut self.classes, atoms.intern(class)),
+            RightmostKeyRef::Tag(tag) => (&mut self.tags, atoms.intern_ascii_lowercase(tag)),
+            RightmostKeyRef::Attr(attr) => {
                 self.by_attr.push(idx);
                 (&mut self.attrs, atoms.intern_ascii_lowercase(attr))
             }
-            RightmostKey::Universal => {
+            RightmostKeyRef::Universal => {
                 self.push_universal(idx, ancestor_mask);
                 return;
             }
@@ -1080,6 +1177,12 @@ impl<M: MediaEnv> Builder<'_, M> {
         let source_order = self.source_order;
         self.source_order = self.source_order.wrapping_add(1);
         for selector in list {
+            let dead = self.presence.is_some_and(|presence| {
+                !crate::selectors::selector_passes_presence(&selector, presence)
+            });
+            if dead {
+                continue;
+            }
             let bloom_safe = selector.features.attrs.is_empty() && ctx.scope_id.is_none();
             let is_trivial_single = selector_is_trivial_single(&selector, ctx);
             let requires_state = rightmost_compound_state(&selector.ops);
@@ -1109,6 +1212,7 @@ impl<M: MediaEnv> Builder<'_, M> {
         let idx = self.index.rules.len() as u32;
         self.index.feature_set.collect_selector(&rule.selector);
         let features = &rule.selector.features;
+        let has_attrs = !features.attrs.is_empty();
         self.index.has_structural_rules |= features.uses_structural || features.uses_has;
         self.index.has_scope_rules |= rule.scope_id.is_some();
         self.index.has_container_rules |= rule.container_query.is_some();
@@ -1133,26 +1237,28 @@ impl<M: MediaEnv> Builder<'_, M> {
             Some(PseudoElement::Marker) => Some(2),
             _ => None,
         };
-        let target = match pseudo_slot {
-            Some(slot) => &mut self.pseudo_buckets[slot],
-            None => &mut self.normal_buckets,
-        };
-        let keys = extract_rightmost_keys(&rule.selector);
         let ancestor_mask = rule.selector.ancestor_hash_mask;
-        if keys.is_empty() {
-            target.push_universal(idx, ancestor_mask);
-        }
-        for key in &keys {
-            target.push(&mut self.atoms, key, idx, ancestor_mask);
-        }
-        self.index.has_attr_rules |= !features.attrs.is_empty() || !target.by_attr.is_empty();
-        self.index.rules.push(rule);
+        let Self {
+            index,
+            atoms,
+            normal_buckets,
+            pseudo_buckets,
+            ..
+        } = self;
+        let target = match pseudo_slot {
+            Some(slot) => &mut pseudo_buckets[slot],
+            None => normal_buckets,
+        };
+        for_each_rightmost_key(&rule.selector, |key| {
+            target.push(atoms, key, idx, ancestor_mask);
+        });
+        index.has_attr_rules |= has_attrs || !target.by_attr.is_empty();
+        index.rules.push(rule);
     }
 
     fn classify_structural(&mut self, sel: &CompiledSelector) {
         let ops = &sel.ops;
         let mut index = 0;
-        let mut prev_sib = false;
         while index < ops.len() {
             let start = index;
             while index < ops.len() && !matches!(ops[index], SelectorOp::Combinator(_)) {
@@ -1175,10 +1281,8 @@ impl<M: MediaEnv> Builder<'_, M> {
             } else {
                 [0, 0]
             };
-            let mask = sel.ancestor_hash_mask;
-            let touches_sib = prev_sib || next_sib;
-            self.classify_compound(&ops[start..index], touches_sib, mask, sibling_mask);
-            prev_sib = next_sib;
+            let mask = compound_ancestor_mask(ops.get(index..).unwrap_or(&[]));
+            self.classify_compound(&ops[start..index], next_sib, mask, sibling_mask);
             if index < ops.len() {
                 index += 1;
             }
@@ -1219,10 +1323,10 @@ impl<M: MediaEnv> Builder<'_, M> {
             return;
         }
         if scoped {
-            self.record_compound_scope(compound);
+            self.record_compound_scope(compound, ancestor_hash_mask, sibling_mask);
             return;
         }
-        if self.record_scope_keys(compound) {
+        if self.record_scope_keys(compound, ancestor_hash_mask, sibling_mask) {
             return;
         }
         if sibling_mask != [0, 0] {
@@ -1236,56 +1340,74 @@ impl<M: MediaEnv> Builder<'_, M> {
         self.index.has_unscoped_nth_or_sib = true;
     }
 
-    fn record_scope_keys(&mut self, compound: &[SelectorOp]) -> bool {
+    fn record_scope_keys(&mut self, compound: &[SelectorOp], anc: [u64; 2], sib: [u64; 2]) -> bool {
         if compound.iter().any(has_direct_scope) {
-            self.record_compound_scope(compound);
+            self.record_compound_scope(compound, anc, sib);
             return true;
         }
         for op in compound {
             let SelectorOp::Is(list) = op else {
                 continue;
             };
-            if self.record_list_scope_keys(list) {
+            if self.record_list_scope_keys(list, anc, sib) {
                 return true;
             }
         }
         false
     }
 
-    fn record_list_scope_keys(&mut self, list: &[CompiledSelector]) -> bool {
+    fn record_list_scope_keys(
+        &mut self,
+        list: &[CompiledSelector],
+        anc: [u64; 2],
+        sib: [u64; 2],
+    ) -> bool {
         if list.is_empty() {
             return false;
         }
         let mut all = true;
         for branch in list {
             let compound = rightmost_compound(&branch.ops);
-            if !self.record_scope_keys(compound) {
+            if !self.record_scope_keys(compound, anc, sib) {
                 all = false;
             }
         }
         all
     }
 
-    fn record_compound_scope(&mut self, compound: &[SelectorOp]) {
-        let mut class = None;
-        let mut tag = None;
+    fn record_compound_scope(&mut self, compound: &[SelectorOp], anc: [u64; 2], sib: [u64; 2]) {
+        let (mut class, mut tag, mut attr) = (None, None, None);
         for op in compound {
             match op {
                 SelectorOp::Id(_) => return,
-                SelectorOp::Attr(attr) if !is_class_or_style_attr(attr.name.as_str()) => return,
-                SelectorOp::Class(name) if class.is_none() => class = Some(name),
-                SelectorOp::Tag { name, .. } if !name.is_empty() && tag.is_none() => {
-                    tag = Some(name)
+                SelectorOp::Attr(sel) if !is_class_or_style_attr(sel.name.as_str()) => {
+                    attr = attr.or(Some(sel.name.as_str()));
                 }
+                SelectorOp::Class(name) => class = class.or(Some(name)),
+                SelectorOp::Tag { name, .. } if !name.is_empty() => tag = tag.or(Some(name)),
                 _ => {}
             }
         }
+        if sib != [0, 0] {
+            self.index.has_sibling_cond = true;
+        }
         if let Some(name) = class {
             let atom = self.atoms.intern(name);
-            self.index.structural_classes.insert(atom);
+            self.index
+                .structural_classes
+                .entry(atom)
+                .or_default()
+                .record(anc, sib);
         } else if let Some(name) = tag {
             let atom = self.atoms.intern_ascii_lowercase(name);
-            self.index.structural_tags.insert(atom);
+            self.index
+                .structural_tags
+                .entry(atom)
+                .or_default()
+                .record(anc, sib);
+        } else if let Some(name) = attr {
+            let atom = self.atoms.intern_ascii_lowercase(name);
+            self.index.structural_attrs.insert(atom);
         }
     }
 
@@ -1301,6 +1423,7 @@ impl<M: MediaEnv> Builder<'_, M> {
     }
 
     fn record_sibling_mask(&mut self, mask: [u64; 2]) {
+        self.index.has_sibling_cond = true;
         if self.index.structural_sibling_masks.contains(&mask) {
             return;
         }
@@ -1332,11 +1455,41 @@ impl<M: MediaEnv> Builder<'_, M> {
         if attr.op != AttrOp::Exists {
             self.index.value_referenced_attrs.insert(atom);
             self.index.exists_only_attrs.remove(&atom);
-            return;
-        }
-        if !self.index.value_referenced_attrs.contains(&atom) {
+        } else if !self.index.value_referenced_attrs.contains(&atom) {
             self.index.exists_only_attrs.insert(atom);
         }
+        self.record_attr_predicate(atom, attr);
+    }
+
+    fn record_attr_predicate(&mut self, atom: AtomId, attr: &AttrSelector) {
+        let duplicate = self.index.attr_predicates.iter().any(|pred| {
+            (
+                pred.attr,
+                pred.op,
+                pred.case_insensitive,
+                pred.value.as_str(),
+            ) == (atom, attr.op, attr.case_insensitive, attr.value.as_str())
+        });
+        if duplicate {
+            return;
+        }
+        let len = self.index.attr_predicates.len();
+        if len >= 64 {
+            self.index.attr_pred_overflow = true;
+            return;
+        }
+        let idx = len as u8;
+        self.index.attr_predicates.push(AttrPredicate {
+            attr: atom,
+            op: attr.op,
+            value: attr.value.clone(),
+            case_insensitive: attr.case_insensitive,
+        });
+        self.index
+            .attr_pred_by_name
+            .entry(atom)
+            .or_default()
+            .push(idx);
     }
 
     fn record_ancestor_keys(&mut self, ops: &[SelectorOp], nested: bool) {
@@ -1402,15 +1555,35 @@ fn has_direct_scope(op: &SelectorOp) -> bool {
     }
 }
 
+fn hash_scope_op(op: &SelectorOp, mask: &mut [u64; 2]) {
+    match op {
+        SelectorOp::Id(id) => set_mask_bit(mask, hash_str(id)),
+        SelectorOp::Class(class) => set_mask_bit(mask, hash_str(class)),
+        SelectorOp::Tag { name, .. } if !name.is_empty() => {
+            with_ascii_lower(name, |lower| set_mask_bit(mask, hash_str(lower)));
+        }
+        _ => {}
+    }
+}
+
 fn sibling_hash_mask(compound: &[SelectorOp]) -> [u64; 2] {
     let mut mask = [0u64; 2];
     for op in compound {
+        hash_scope_op(op, &mut mask);
+    }
+    mask
+}
+
+fn compound_ancestor_mask(ops: &[SelectorOp]) -> [u64; 2] {
+    let mut mask = [0u64; 2];
+    let mut in_ancestors = false;
+    for op in ops {
         match op {
-            SelectorOp::Id(id) => set_mask_bit(&mut mask, hash_str(id)),
-            SelectorOp::Class(class) => set_mask_bit(&mut mask, hash_str(class)),
-            SelectorOp::Tag { name, .. } if !name.is_empty() => {
-                with_ascii_lower(name, |lower| set_mask_bit(&mut mask, hash_str(lower)));
+            SelectorOp::Combinator(Combinator::Child | Combinator::Descendant) => {
+                in_ancestors = true;
             }
+            SelectorOp::Combinator(_) => in_ancestors = false,
+            _ if in_ancestors => hash_scope_op(op, &mut mask),
             _ => {}
         }
     }
@@ -1686,6 +1859,7 @@ fn split_commas(s: &str) -> Vec<&str> {
 mod tests {
     use super::*;
     use crate::dom::DefaultMediaEnv;
+    use crate::selectors::RightmostKey;
 
     fn pending(name: &str, value: &str) -> Vec<IndexedDecl> {
         let mut out = Vec::new();

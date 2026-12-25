@@ -407,11 +407,11 @@ pub(crate) fn apply_declarations_with_scratch<'a>(
     pool: &mut StylePool,
     cold_scratch: &mut ColdApplyState,
 ) -> StyleId {
+    let mut state = ApplyState::new(parent, pool, cold_scratch);
     if winners.is_empty()
         && registry.is_empty()
-        && (pool.get(parent).flags & FLAG_FONT_SIZE_DEFAULT) == 0
+        && (state.box_style.flags & FLAG_FONT_SIZE_DEFAULT) == 0
     {
-        let state = ApplyState::new(parent, pool, cold_scratch);
         return state.finish(pool);
     }
     let sorted = winners.len() <= 1 || winners.windows(2).all(|w| w[0].key <= w[1].key);
@@ -419,7 +419,6 @@ pub(crate) fn apply_declarations_with_scratch<'a>(
         winners.sort_by_key(|w| w.key);
     }
     let winners: &[WinnerDecl<'a>] = winners;
-    let mut state = ApplyState::new(parent, pool, cold_scratch);
     let mut has_custom_winner = false;
     let mut has_early = false;
     for decl in winners.iter() {
@@ -797,6 +796,7 @@ fn apply_typed_custom(
     }
 }
 
+#[inline(never)]
 fn apply_early_pass<'a>(
     state: &mut ApplyState,
     winners: &[WinnerDecl<'a>],
@@ -1849,6 +1849,8 @@ fn apply_one(
     }
 }
 
+#[cold]
+#[inline(never)]
 fn apply_rare_or_paint(
     s: &mut ApplyState,
     prop: PropertyId,

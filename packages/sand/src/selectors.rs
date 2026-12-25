@@ -6,7 +6,7 @@ use crate::dom::{ElementState, NamespaceId, NodeId};
 use smallvec::SmallVec;
 
 pub mod invalidation;
-mod matcher;
+pub(crate) mod matcher;
 mod parser;
 mod prefilter;
 #[cfg(test)]
@@ -324,6 +324,31 @@ pub fn scan_doc_presence<D: crate::dom::DomView>(dom: &D) -> DocPresence {
     }
 }
 
+pub(crate) fn selector_passes_presence(sel: &CompiledSelector, presence: &DocPresence) -> bool {
+    if !presence.state_mask.contains(sel.required_states) {
+        return false;
+    }
+    if presence
+        .bloom
+        .is_some_and(|bloom| !bloom.matches_mask(sel.doc_bloom_mask))
+    {
+        return false;
+    }
+    let Some(doc_bloom) = &presence.doc_bloom else {
+        return true;
+    };
+    sel.ops.iter().all(|op| op_passes_doc_bloom(op, doc_bloom))
+}
+
+fn op_passes_doc_bloom(op: &SelectorOp, doc_bloom: &DocBloom) -> bool {
+    match op {
+        SelectorOp::Id(id) => doc_bloom.contains_str(id),
+        SelectorOp::Class(class) => doc_bloom.contains_str(class),
+        SelectorOp::Tag { name, .. } if !name.is_empty() => doc_bloom.contains_str(name),
+        _ => true,
+    }
+}
+
 pub(crate) fn set_mask_bit(mask: &mut [u64; 2], hash: u32) {
     let word = ((hash >> 6) & 1) as usize;
     mask[word] |= 1u64 << (hash & 63);
@@ -508,6 +533,67 @@ pub enum SelectorParseError {
     InvalidNth,
     UnknownPseudoClass,
     UnknownPseudoElement,
+}
+
+#[cfg(test)]
+mod presence_tests {
+    use super::*;
+    use crate::dom::{DomView, TestDom};
+    use crate::limits::StyleLimits;
+
+    fn compile(input: &str) -> CompiledSelector {
+        let mut list = parse_selector_list(input, &StyleLimits::default()).expect("parse");
+        assert_eq!(list.selectors.len(), 1);
+        list.selectors.remove(0)
+    }
+
+    fn passes(dom: &TestDom, input: &str) -> bool {
+        let presence = scan_doc_presence(dom);
+        selector_passes_presence(&compile(input), &presence)
+    }
+
+    fn doc() -> TestDom {
+        let mut dom = TestDom::new();
+        let div = dom.create_element("div");
+        dom.set_attr(div, "class", "present");
+        dom.append_child(dom.root(), div);
+        dom
+    }
+
+    #[test]
+    fn absent_states_are_pruned() {
+        let dom = doc();
+        for input in [":hover", ":focus-visible", ":disabled"] {
+            assert!(!passes(&dom, input), "{input}");
+        }
+    }
+
+    #[test]
+    fn present_state_passes() {
+        let mut dom = doc();
+        let div = dom.first_child(dom.root()).expect("div");
+        dom.set_state(div, ElementState::HOVER);
+        assert!(passes(&dom, ":hover"));
+        assert!(!passes(&dom, ":focus-visible"));
+    }
+
+    #[test]
+    fn negated_missing_keeps_rule() {
+        let dom = doc();
+        assert!(passes(&dom, ":not(.missing)"));
+    }
+
+    #[test]
+    fn any_branch_present_keeps_rule() {
+        let dom = doc();
+        assert!(passes(&dom, ":is(.present, .missing)"));
+    }
+
+    #[test]
+    fn missing_ancestor_class_prunes_rule() {
+        let dom = doc();
+        assert!(!passes(&dom, ".missing .present"));
+    }
 }
 
 #[cfg(test)]

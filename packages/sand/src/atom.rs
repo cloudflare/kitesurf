@@ -45,10 +45,13 @@ fn with_ascii_lower<R>(value: &str, visit: impl FnOnce(&str) -> R) -> R {
         return visit(&value.to_ascii_lowercase());
     }
     let mut buffer = [0u8; STACK_LOWER_LEN];
-    for (slot, byte) in buffer[..bytes.len()].iter_mut().zip(bytes) {
+    let Some(buf) = buffer.get_mut(..bytes.len()) else {
+        return visit(value);
+    };
+    for (slot, byte) in buf.iter_mut().zip(bytes) {
         *slot = byte.to_ascii_lowercase();
     }
-    let lower = std::str::from_utf8(&buffer[..bytes.len()]).unwrap_or(value);
+    let lower = std::str::from_utf8(buf).unwrap_or(value);
     visit(lower)
 }
 
@@ -104,8 +107,11 @@ impl AtomTable {
             self.fill_slots(table_capacity(self.count()));
         }
         let hash = hash_str(value);
-        if let Some(pos) = self.find_slot(hash, value) {
-            return AtomId(self.slots[pos].1.saturating_sub(1));
+        let found = self
+            .find_slot(hash, value)
+            .and_then(|pos| self.slots.get(pos));
+        if let Some(&(_, stored)) = found {
+            return AtomId(stored.saturating_sub(1));
         }
         let id = AtomId(self.count() as u32);
         self.buf.push_str(value);
@@ -139,7 +145,8 @@ impl AtomTable {
         }
         let hash = hash_str(value);
         let pos = self.find_slot(hash, value)?;
-        Some(AtomId(self.slots[pos].1.saturating_sub(1)))
+        let (_, stored) = *self.slots.get(pos)?;
+        Some(AtomId(stored.saturating_sub(1)))
     }
 
     /// Look up an interned string by its UTF-8 bytes without requiring a `str`.
@@ -180,21 +187,26 @@ impl AtomTable {
 
     #[inline]
     fn entry(&self, index: usize) -> &str {
-        let start = self.offsets[index] as usize;
-        let end = self.offsets[index + 1] as usize;
-        &self.buf[start..end]
+        let Some(&start) = self.offsets.get(index) else {
+            return "";
+        };
+        let Some(&end) = self.offsets.get(index + 1) else {
+            return "";
+        };
+        self.buf.get(start as usize..end as usize).unwrap_or("")
     }
 
     fn place(slots: &mut [(u32, u32)], hash: u32, stored: u32) {
-        if slots.is_empty() {
+        let Some(mask) = slots.len().checked_sub(1) else {
             return;
-        }
-        let mask = slots.len() - 1;
+        };
         let mut pos = hash as usize & mask;
-        while slots[pos].1 != 0 {
+        while slots.get(pos).is_some_and(|&(_, s)| s != 0) {
             pos = (pos + 1) & mask;
         }
-        slots[pos] = (hash, stored);
+        if let Some(slot) = slots.get_mut(pos) {
+            *slot = (hash, stored);
+        }
     }
 
     #[inline]
@@ -202,7 +214,7 @@ impl AtomTable {
         let mask = self.slots.len().checked_sub(1)?;
         let mut pos = hash as usize & mask;
         loop {
-            let (slot_hash, stored) = self.slots[pos];
+            let (slot_hash, stored) = *self.slots.get(pos)?;
             if stored == 0 {
                 return None;
             }

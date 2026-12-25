@@ -115,14 +115,16 @@ fn match_ops<D: DomView>(
     else {
         return match_compound(dom, node, ops, ctx, cache.as_deref_mut());
     };
-    if !match_compound(dom, node, &ops[..split], ctx, cache.as_deref_mut()) {
-        return false;
-    }
-    let SelectorOp::Combinator(comb) = ops[split] else {
+    let Some((prefix, tail)) = ops.split_at_checked(split) else {
         return false;
     };
-    let rest = &ops[split + 1..];
-    match comb {
+    if !match_compound(dom, node, prefix, ctx, cache.as_deref_mut()) {
+        return false;
+    }
+    let Some((SelectorOp::Combinator(comb), rest)) = tail.split_first() else {
+        return false;
+    };
+    match *comb {
         Combinator::Child => tree_parent(dom, node)
             .is_some_and(|parent| match_ops(dom, parent, rest, ctx, cache.as_deref_mut())),
         Combinator::Descendant => {
@@ -468,11 +470,59 @@ fn match_nth<D: DomView>(
     anb.matches(index)
 }
 
-fn fold(value: &str, case_insensitive: bool) -> String {
-    if case_insensitive {
-        value.to_ascii_lowercase()
+fn eq(actual: &str, expected: &str, ci: bool) -> bool {
+    if ci {
+        actual.eq_ignore_ascii_case(expected)
     } else {
-        value.to_owned()
+        actual == expected
+    }
+}
+
+fn attr_starts(actual: &str, expected: &str, ci: bool) -> bool {
+    actual
+        .get(..expected.len())
+        .is_some_and(|p| eq(p, expected, ci))
+}
+
+fn attr_ends(actual: &str, expected: &str, ci: bool) -> bool {
+    let start = actual.len().saturating_sub(expected.len());
+    actual.get(start..).is_some_and(|p| eq(p, expected, ci))
+}
+
+fn attr_contains(actual: &str, expected: &str, ci: bool) -> bool {
+    if !ci {
+        return actual.contains(expected);
+    }
+    let needle = expected.as_bytes();
+    actual
+        .as_bytes()
+        .windows(needle.len().max(1))
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+#[inline]
+pub(crate) fn eval_attr_matcher(
+    op: AttrOp,
+    expected: &str,
+    case_insensitive: bool,
+    actual: &str,
+) -> bool {
+    let nonempty = !expected.is_empty();
+    match op {
+        AttrOp::Exists => true,
+        AttrOp::Exact => eq(actual, expected, case_insensitive),
+        AttrOp::Includes => actual
+            .split_ascii_whitespace()
+            .any(|part| eq(part, expected, case_insensitive)),
+        AttrOp::DashMatch => {
+            nonempty
+                && (eq(actual, expected, case_insensitive)
+                    || (attr_starts(actual, expected, case_insensitive)
+                        && actual.as_bytes().get(expected.len()) == Some(&b'-')))
+        }
+        AttrOp::Prefix => nonempty && attr_starts(actual, expected, case_insensitive),
+        AttrOp::Suffix => nonempty && attr_ends(actual, expected, case_insensitive),
+        AttrOp::Substring => nonempty && attr_contains(actual, expected, case_insensitive),
     }
 }
 
@@ -480,40 +530,35 @@ fn match_attr<D: DomView>(dom: &D, node: NodeId, attr: &AttrSelector) -> bool {
     let Some(actual) = dom.attr_value(node, attr.name.as_str()) else {
         return false;
     };
-    match attr.op {
-        AttrOp::Exists => true,
-        AttrOp::Exact if !attr.case_insensitive => actual == attr.value.as_str(),
-        AttrOp::Exact => actual.eq_ignore_ascii_case(attr.value.as_str()),
-        _ => match_attr_slow(actual, attr),
-    }
+    eval_attr_matcher(attr.op, attr.value.as_str(), attr.case_insensitive, actual)
 }
 
-#[cold]
-fn match_attr_slow(actual: &str, attr: &AttrSelector) -> bool {
-    let ci = attr.case_insensitive;
-    if !ci {
-        return match_attr_value(actual, attr.value.as_str(), attr.op);
-    }
-    let actual = fold(actual, ci);
-    let expected = fold(attr.value.as_str(), ci);
-    match_attr_value(&actual, &expected, attr.op)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn match_attr_value(actual: &str, expected: &str, op: AttrOp) -> bool {
-    let nonempty = !expected.is_empty();
-    match op {
-        AttrOp::Exists => true,
-        AttrOp::Exact => actual == expected,
-        AttrOp::Includes => actual.split_ascii_whitespace().any(|part| part == expected),
-        AttrOp::DashMatch => {
-            nonempty
-                && (actual == expected
-                    || actual
-                        .strip_prefix(expected)
-                        .is_some_and(|r| r.starts_with('-')))
+    #[test]
+    fn eval_attr_matcher_covers_every_op_and_case_mode() {
+        let cases = [
+            (AttrOp::Exists, "a", "a", false, true),
+            (AttrOp::Exists, "a", "b", true, true),
+            (AttrOp::Exact, "abc", "abc", false, true),
+            (AttrOp::Exact, "abc", "ABC", true, true),
+            (AttrOp::Includes, "b", "a b c", false, true),
+            (AttrOp::Includes, "B", "a b c", true, true),
+            (AttrOp::DashMatch, "en", "en-US", false, true),
+            (AttrOp::DashMatch, "EN", "en-US", true, true),
+            (AttrOp::DashMatch, "en", "english", false, false),
+            (AttrOp::Prefix, "ab", "abc", false, true),
+            (AttrOp::Prefix, "AB", "abc", true, true),
+            (AttrOp::Suffix, "bc", "abc", false, true),
+            (AttrOp::Suffix, "BC", "abc", true, true),
+            (AttrOp::Substring, "b", "abc", false, true),
+            (AttrOp::Substring, "B", "abc", true, true),
+            (AttrOp::Substring, "z", "abc", false, false),
+        ];
+        for (op, expected, actual, ci, want) in cases {
+            assert_eq!(eval_attr_matcher(op, expected, ci, actual), want);
         }
-        AttrOp::Prefix => nonempty && actual.starts_with(expected),
-        AttrOp::Suffix => nonempty && actual.ends_with(expected),
-        AttrOp::Substring => nonempty && actual.contains(expected),
     }
 }

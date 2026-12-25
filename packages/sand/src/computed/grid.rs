@@ -250,6 +250,8 @@ fn parse_length_pct(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> Opt
     }
 }
 
+#[cold]
+#[inline(never)]
 fn parse_minmax(inner: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<TrackSize> {
     let (min_raw, max_raw) = split_pair(inner)?;
     let min = parse_breadth(min_raw, ctx, limits)?;
@@ -257,6 +259,8 @@ fn parse_minmax(inner: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<
     Some(TrackSize::MinMax(min, parse_breadth(max_raw, ctx, limits)?))
 }
 
+#[cold]
+#[inline(never)]
 fn parse_track_size(token: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<TrackSize> {
     match split_function(token) {
         Some((name, inner)) if name.eq_ignore_ascii_case("minmax") => {
@@ -282,6 +286,8 @@ fn parse_repeat_count(input: &str) -> Option<TrackRepeatCount> {
     u16::try_from(count).ok().map(TrackRepeatCount::Count)
 }
 
+#[cold]
+#[inline(never)]
 fn parse_repeat(inner: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<TrackListItem> {
     let (count_raw, tracks_raw) = split_pair(inner)?;
     let count = parse_repeat_count(count_raw)?;
@@ -323,6 +329,8 @@ fn parse_subgrid_line_names(token: &str) -> Option<()> {
         .then_some(())
 }
 
+#[cold]
+#[inline(never)]
 pub fn parse_track_list(
     input: &str,
     ctx: &EvalContext,
@@ -431,6 +439,8 @@ fn parse_multi_grid_line(tokens: &[&str]) -> Option<GridLine> {
     finish_grid_line(span, number, name)
 }
 
+#[cold]
+#[inline(never)]
 pub fn parse_grid_line(input: &str) -> Option<GridLine> {
     let tokens: Vec<&str> = input.split_ascii_whitespace().take(4).collect();
     match tokens.len() {
@@ -440,6 +450,8 @@ pub fn parse_grid_line(input: &str) -> Option<GridLine> {
     }
 }
 
+#[cold]
+#[inline(never)]
 pub fn parse_grid_auto_flow(input: &str) -> Option<GridAutoFlow> {
     let lower = input.to_ascii_lowercase();
     let tokens: Vec<&str> = lower.split_ascii_whitespace().take(3).collect();
@@ -476,6 +488,8 @@ fn parse_area_rows(input: &str) -> Option<Vec<&str>> {
     (!rows.is_empty()).then_some(rows)
 }
 
+#[cold]
+#[inline(never)]
 pub fn parse_grid_template_areas(input: &str) -> Option<Vec<GridTemplateArea>> {
     let trimmed = input.trim();
     if trimmed.eq_ignore_ascii_case("none") {

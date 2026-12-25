@@ -43,13 +43,27 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b >= 0x80
 }
 
+fn special_class(b: u8) -> u8 {
+    SPECIAL.get(b as usize).copied().unwrap_or(0)
+}
+
 fn starts_ident(bytes: &[u8], i: usize, hi: usize) -> bool {
-    i < hi && matches!(bytes[i], b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'-' | b'\\' | 0x80..=0xFF)
+    i < hi
+        && matches!(
+            bytes.get(i).copied(),
+            Some(b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'-' | b'\\' | 0x80..=0xFF)
+        )
 }
 
 fn scan_ident(bytes: &[u8], mut i: usize, hi: usize) -> usize {
-    while i < hi && (is_ident_byte(bytes[i]) || bytes[i] == b'\\') {
-        i = if bytes[i] == b'\\' { i + 2 } else { i + 1 };
+    while i < hi {
+        let Some(&b) = bytes.get(i) else {
+            break;
+        };
+        if !(is_ident_byte(b) || b == b'\\') {
+            break;
+        }
+        i += if b == b'\\' { 2 } else { 1 };
     }
     i.min(hi)
 }
@@ -60,14 +74,20 @@ fn at_rule(name: Span, prelude: Span, block: Option<Span>, nested: Vec<FastRule>
 }
 
 fn skip_opaque(bytes: &[u8], i: usize, hi: usize) -> Option<usize> {
-    let b = bytes[i];
+    let b = *bytes.get(i)?;
     if b == b'\\' {
         return Some((i + 2).min(hi));
     }
     let mut j = i + 1;
     if b == b'"' || b == b'\'' {
-        while j < hi && bytes[j] != b {
-            j += if bytes[j] == b'\\' { 2 } else { 1 };
+        while j < hi {
+            let Some(&c) = bytes.get(j) else {
+                break;
+            };
+            if c == b {
+                break;
+            }
+            j += if c == b'\\' { 2 } else { 1 };
         }
         return Some((j + 1).min(hi));
     }
@@ -86,9 +106,12 @@ fn skip_balanced(bytes: &[u8], mut i: usize, hi: usize, open: u8, close: u8) -> 
             i = next;
             continue;
         }
-        depth += u32::from(bytes[i] == open);
-        depth = depth.saturating_sub(u32::from(bytes[i] == close));
-        if bytes[i] == close && depth == 0 {
+        let Some(&b) = bytes.get(i) else {
+            break;
+        };
+        depth += u32::from(b == open);
+        depth = depth.saturating_sub(u32::from(b == close));
+        if b == close && depth == 0 {
             return i + 1;
         }
         i += 1;
@@ -109,7 +132,7 @@ fn next_special(slice: &[u8]) -> Option<(usize, u8)> {
     slice
         .iter()
         .enumerate()
-        .find_map(|(off, &b)| (SPECIAL[b as usize] != 0).then_some((off, b)))
+        .find_map(|(off, &b)| (special_class(b) != 0).then_some((off, b)))
 }
 
 fn scan_statement(bytes: &[u8], mut i: usize, hi: usize) -> (usize, u8) {
@@ -119,7 +142,7 @@ fn scan_statement(bytes: &[u8], mut i: usize, hi: usize) -> (usize, u8) {
             break;
         };
         let pos = i + off;
-        if matches!(SPECIAL[b as usize], 1 | 3) {
+        if matches!(special_class(b), 1 | 3) {
             return (pos, b);
         }
         i = skip_nested(bytes, pos, hi).unwrap_or(pos + 1);
@@ -137,7 +160,7 @@ fn scan_block_has_nested_brace(bytes: &[u8], open: usize, hi: usize) -> (usize, 
             break;
         };
         let pos = i + off;
-        match SPECIAL[b as usize] {
+        match special_class(b) {
             1 => {
                 depth += 1;
                 has_inner = true;
@@ -168,7 +191,7 @@ fn skip_braced_block(bytes: &[u8], open: usize, hi: usize) -> usize {
             return hi;
         };
         let pos = i + off;
-        match SPECIAL[b as usize] {
+        match special_class(b) {
             1 => {
                 depth += 1;
                 i = pos + 1;
@@ -190,11 +213,15 @@ fn skip_trivia(bytes: &[u8], mut i: usize, hi: usize) -> usize {
     while i < hi {
         if let Some(next) = skip_opaque(bytes, i, hi) {
             i = next;
-        } else if bytes[i].is_ascii_whitespace() || bytes[i] == b';' {
+        } else if bytes
+            .get(i)
+            .copied()
+            .is_some_and(|b| b.is_ascii_whitespace() || b == b';')
+        {
             i += 1;
-        } else if i + 4 <= hi && &bytes[i..i + 4] == b"<!--" {
+        } else if i + 4 <= hi && bytes.get(i..i + 4) == Some(&b"<!--"[..]) {
             i += 4;
-        } else if i + 3 <= hi && &bytes[i..i + 3] == b"-->" {
+        } else if i + 3 <= hi && bytes.get(i..i + 3) == Some(&b"-->"[..]) {
             i += 3;
         } else {
             break;
@@ -239,7 +266,7 @@ impl Scanner<'_> {
             if pos >= hi {
                 break;
             }
-            pos = if self.bytes[pos] == b'@' && starts_ident(self.bytes, pos + 1, hi) {
+            pos = if self.bytes.get(pos) == Some(&b'@') && starts_ident(self.bytes, pos + 1, hi) {
                 self.scan_at_rule(pos, hi, &mut out)
             } else {
                 self.scan_style_rule(pos, hi, &mut out)
