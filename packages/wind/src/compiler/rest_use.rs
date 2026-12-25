@@ -111,6 +111,16 @@ impl RestScan<'_> {
         for &pat in arena.pat_items(func.params) {
             self.pattern_defaults(pat);
         }
+        if func.lazy.has(LazyBits::PREPARSED) {
+            // A preparsed nested body has no AST statements; inspect its free refs so any
+            // closure capturing the rest parameter forces an ordinary Array allocation.
+            if func.lazy.has(LazyBits::NO_REFS)
+                || arena.names(func.free_refs).contains(&self.rest_atom)
+            {
+                self.disqualified = true;
+            }
+            return;
+        }
         if !func.body.is_empty() {
             for &stmt in arena.stmt_items(func.body) {
                 self.stmt(stmt);
