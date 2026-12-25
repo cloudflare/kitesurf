@@ -2049,10 +2049,87 @@ mod tests {
         !text.is_empty() && text.chars().all(super::is_bidi_control)
     }
 
+    /// The browser ASCII break rule as a plain loop over byte pairs, independent of the table,
+    /// SIMD scan and step helpers the engine uses.
     fn scalar_ascii_line_breaks(bytes: &[u8]) -> Vec<BreakOpportunity> {
-        let input = std::str::from_utf8(bytes).expect("ascii probe");
         let mut out = Vec::new();
-        line_break_opportunities_configured(input, false, LineBreakConfig::default(), &mut out);
+        for at in 1..bytes.len() {
+            let prev = bytes[at - 1];
+            let next = bytes[at];
+            let offset = at as u32;
+            if prev == b'\n' || (prev == b'\r' && next != b'\n') {
+                out.push(BreakOpportunity::new(offset, true));
+                continue;
+            }
+            let next_is_space = matches!(next, b' ' | b'\t' | b'\n' | b'\r');
+            if prev == b' ' || prev == b'\t' {
+                if !next_is_space {
+                    out.push(BreakOpportunity::new(offset, false));
+                }
+                continue;
+            }
+            if next_is_space {
+                continue;
+            }
+            if prev == b'-' {
+                let before = if at >= 2 { bytes[at - 2] } else { 0 };
+                let allowed = if next.is_ascii_digit() {
+                    before.is_ascii_alphanumeric()
+                } else {
+                    !matches!(
+                        next,
+                        b'!' | b'$' | b')' | b',' | b'.' | b'/' | b':' | b';' | b'?' | b']' | b'}'
+                    )
+                };
+                if allowed {
+                    out.push(BreakOpportunity::new(offset, false));
+                }
+                continue;
+            }
+            if prev == b'?' {
+                if !matches!(
+                    next,
+                    b'!' | b'"'
+                        | b'\''
+                        | b')'
+                        | b','
+                        | b'.'
+                        | b'/'
+                        | b':'
+                        | b';'
+                        | b'?'
+                        | b']'
+                        | b'}'
+                ) {
+                    out.push(BreakOpportunity::new(offset, false));
+                }
+                continue;
+            }
+            let before_open = matches!(
+                prev,
+                b'!' | b'"'
+                    | b'#'
+                    | b'%'
+                    | b'&'
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b'.'
+                    | b':'
+                    | b';'
+                    | b'='
+                    | b'>'
+                    | b'\\'
+                    | b']'
+                    | b'|'
+                    | b'}'
+                    | b'~'
+            );
+            if before_open && matches!(next, b'(' | b'<' | b'[' | b'{') {
+                out.push(BreakOpportunity::new(offset, false));
+            }
+        }
         out
     }
 
