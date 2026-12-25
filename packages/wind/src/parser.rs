@@ -234,6 +234,8 @@ pub(crate) struct Parser<'a> {
     pub(crate) allow_in: bool,
     pub(crate) depth: u32,
     pub(crate) safe_depth: u32,
+    pub(crate) floor: u32,
+    pub(crate) initial_safe: u32,
     pub(crate) labels: SmallVec<[(Atom, bool); 4]>,
     pub(crate) label_names: FxHashSet<Atom>,
     pub(crate) mentions_arguments: bool,
@@ -429,6 +431,8 @@ impl<'a> Parser<'a> {
             yield_reserved: strict || is_module,
             ..FuncContext::default()
         };
+        let floor = crate::nesting::stage_floor_limit();
+        let initial_safe = crate::nesting::stage_initial_safe();
         Ok(Self {
             source,
             atoms,
@@ -442,7 +446,9 @@ impl<'a> Parser<'a> {
             ctx,
             allow_in: true,
             depth: 0,
-            safe_depth: crate::nesting::safe_limit(),
+            safe_depth: floor,
+            floor,
+            initial_safe,
             labels: SmallVec::new(),
             label_names: FxHashSet::default(),
             mentions_arguments: false,
@@ -734,6 +740,7 @@ impl<'a> Parser<'a> {
             .truncate(cp.pending_obj_errors_len as usize);
         self.var_scopes.truncate(cp.var_scopes_len as usize);
         self.depth = cp.depth;
+        self.clamp_safe_depth();
         let (depth, (refs_len, declared_len, vars_len), flags) = self.restore_common(cp.saved);
         self.restore_lazy_checkpoint(depth, refs_len, declared_len, vars_len);
         self.restore_checkpoint_flags(flags);
@@ -872,19 +879,6 @@ impl<'a> Parser<'a> {
         let property = self.atoms.intern(property);
         self.arena
             .push_expr(ExprKind::MetaProperty { meta, property }, span)
-    }
-    #[inline]
-    pub(crate) fn push_depth(&mut self, span: Span) -> PResult<()> {
-        let next = self.depth + 1;
-        self.depth = next;
-        if next <= self.safe_depth {
-            return Ok(());
-        }
-        self.push_depth_slow(next, span)
-    }
-    #[inline]
-    pub(crate) fn pop_depth(&mut self) {
-        self.depth -= 1;
     }
     pub(crate) fn current_is_string_token(&self) -> bool {
         matches!(self.cur.kind, TokenKind::String)

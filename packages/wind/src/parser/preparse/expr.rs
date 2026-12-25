@@ -9,29 +9,14 @@ use super::super::lexer::{Kw, Punct, TokenKind};
 use super::super::{Parser, ScopeEnter};
 use super::{
     Lhs, PpArrow, PpState, PpUnary, ident_is_arrow, is_assignable_lhs, is_binary_op,
-    is_destruct_elem, paren_is_arrow, valid_escapes,
+    paren_is_arrow, valid_escapes,
 };
 use crate::atom::Atom;
 use crate::error::Span;
 
-fn is_object_stop(k: TokenKind) -> bool {
-    matches!(
-        k,
-        TokenKind::Punct(Punct::Colon | Punct::Comma | Punct::RBrace | Punct::LParen)
-    )
-}
-
-macro_rules! pp_guard {
-    ($cond:expr, $ret:expr) => {
-        if $cond {
-            return $ret;
-        }
-    };
-}
-
 impl Parser<'_> {
     #[inline(always)]
-    fn pp_bump(&mut self, pp: &mut PpState) -> bool {
+    pub(super) fn pp_bump(&mut self, pp: &mut PpState) -> bool {
         self.prev_end = self.cur.span.end;
         match self.lexer.next_token_into(&mut self.cur) {
             Ok(()) => true,
@@ -40,7 +25,7 @@ impl Parser<'_> {
     }
 
     #[inline]
-    fn pp_expect_punct(&mut self, pp: &mut PpState, p: Punct) -> bool {
+    pub(super) fn pp_expect_punct(&mut self, pp: &mut PpState, p: Punct) -> bool {
         if self.at_punct(p) {
             self.pp_bump(pp)
         } else {
@@ -83,11 +68,13 @@ impl Parser<'_> {
         Some(lhs)
     }
 
+    // Each expression level crosses assign, unary, postfix and primary frames before recursing,
+    // so charging two levels keeps V8's native stack below STACK_BUDGET.
     #[inline]
     pub(super) fn pp_assign(&mut self, pp: &mut PpState, allow_in: bool) -> Option<Lhs> {
-        pp_guard!(!self.try_push_depth(), None);
+        pp_guard!(!self.pp_enter(pp, 2), None);
         let res = self.pp_assign_inner(pp, allow_in);
-        self.pop_depth();
+        self.pop_depth_by(2);
         res
     }
 
@@ -277,18 +264,28 @@ impl Parser<'_> {
     #[inline(never)]
     fn pp_binary_rest(&mut self, pp: &mut PpState, allow_in: bool, mut unary: bool) -> Option<Lhs> {
         let (mut nullish, mut logic) = (false, false);
+        let mut exp_links = 0u32;
         loop {
             match self.cur.kind {
-                TokenKind::Punct(Punct::StarStar) if unary => return None,
+                TokenKind::Punct(Punct::StarStar) => {
+                    pp_guard!(unary, None);
+                    exp_links += 1;
+                    if exp_links > super::super::MAX_CHAIN_LENGTH {
+                        pp.depth_exceeded = true;
+                        return None;
+                    }
+                }
                 TokenKind::Punct(Punct::QuestionQuestion) => {
+                    exp_links = 0;
                     pp_guard!(logic, None);
                     nullish = true;
                 }
                 TokenKind::Punct(Punct::AndAnd | Punct::OrOr) => {
+                    exp_links = 0;
                     pp_guard!(nullish, None);
                     logic = true;
                 }
-                _ => {}
+                _ => exp_links = 0,
             }
             pp_guard!(!self.pp_bump(pp), None);
             let (_, u) = self.pp_unary(pp).into_lhs()?;
@@ -326,35 +323,75 @@ impl Parser<'_> {
         PpUnary::from_lhs(lhs)
     }
 
+    // Iterative prefix scanning matches parse_unary_expression_inner so 1,024-deep chains
+    // never grow the Wasm stack and longer chains bail to the full parser.
     #[cold]
     #[inline(never)]
     #[optimize(size)]
     fn pp_unary_prefix_slow(&mut self, pp: &mut PpState) -> PpUnary {
-        match self.cur.kind {
-            TokenKind::Keyword(Kw::Delete) => {
-                pp_guard!(!self.pp_bump(pp), PpUnary::Bail);
-                let Some((i, _)) = self.pp_unary(pp).into_lhs() else {
-                    return PpUnary::Bail;
-                };
-                pp_guard!(
-                    self.strict && matches!(i, Lhs::Ident | Lhs::Eval | Lhs::Arguments),
-                    PpUnary::Bail
-                );
-                PpUnary::Unary
+        let mut count = 0u32;
+        let mut last_kind;
+        let mut first_is_update = false;
+        loop {
+            let kind = self.cur.kind;
+            let is_update = matches!(kind, TokenKind::Punct(Punct::PlusPlus | Punct::MinusMinus));
+            if count == 0 {
+                first_is_update = is_update;
             }
-            TokenKind::Punct(Punct::PlusPlus | Punct::MinusMinus) => {
-                pp_guard!(!self.pp_bump(pp), PpUnary::Bail);
-                let Some((i, _)) = self.pp_unary(pp).into_lhs() else {
-                    return PpUnary::Bail;
-                };
-                pp_guard!(!is_assignable_lhs(i, self.strict), PpUnary::Bail);
-                PpUnary::Other
+            last_kind = kind;
+            count += 1;
+            if count > super::super::MAX_CHAIN_LENGTH {
+                pp.depth_exceeded = true;
+                return PpUnary::Bail;
             }
-            _ => {
-                pp_guard!(!self.pp_bump(pp), PpUnary::Bail);
-                pp_guard!(self.pp_unary(pp) == PpUnary::Bail, PpUnary::Bail);
-                PpUnary::Unary
+            pp_guard!(!self.pp_bump(pp), PpUnary::Bail);
+            let more = matches!(
+                self.cur.kind,
+                TokenKind::Punct(
+                    Punct::Plus
+                        | Punct::Minus
+                        | Punct::Tilde
+                        | Punct::Not
+                        | Punct::PlusPlus
+                        | Punct::MinusMinus
+                ) | TokenKind::Keyword(Kw::Typeof | Kw::Void | Kw::Delete)
+            ) || (self.ctx.allow_await && self.at_contextual("await"));
+            if !more {
+                break;
             }
+            pp_guard!(is_update, PpUnary::Bail);
+        }
+        let Some(lhs) = self.pp_postfix(pp, false) else {
+            return PpUnary::Bail;
+        };
+        let inner = if matches!(
+            self.cur.kind,
+            TokenKind::Punct(Punct::PlusPlus | Punct::MinusMinus)
+        ) && !self.cur.line_terminator_before
+        {
+            pp_guard!(!is_assignable_lhs(lhs, self.strict), PpUnary::Bail);
+            pp_guard!(!self.pp_bump(pp), PpUnary::Bail);
+            Lhs::Other
+        } else {
+            lhs
+        };
+        match last_kind {
+            TokenKind::Keyword(Kw::Delete)
+                if self.strict && matches!(inner, Lhs::Ident | Lhs::Eval | Lhs::Arguments) =>
+            {
+                return PpUnary::Bail;
+            }
+            TokenKind::Punct(Punct::PlusPlus | Punct::MinusMinus)
+                if !is_assignable_lhs(inner, self.strict) =>
+            {
+                return PpUnary::Bail;
+            }
+            _ => {}
+        }
+        if first_is_update {
+            PpUnary::Other
+        } else {
+            PpUnary::Unary
         }
     }
 
@@ -402,6 +439,16 @@ impl Parser<'_> {
     #[inline(never)]
     #[optimize(size)]
     fn pp_optional_chain(&mut self, pp: &mut PpState, in_new: bool) -> bool {
+        if !self.pp_enter(pp, 1) {
+            return false;
+        }
+        let res = self.pp_optional_chain_body(pp, in_new);
+        self.pop_depth();
+        res
+    }
+
+    #[inline(always)]
+    fn pp_optional_chain_body(&mut self, pp: &mut PpState, in_new: bool) -> bool {
         pp_guard!(in_new, false);
         pp_guard!(!self.pp_bump(pp), false);
         if self.at_punct(Punct::LBracket) {
@@ -628,6 +675,16 @@ impl Parser<'_> {
     #[inline(never)]
     #[optimize(size)]
     fn pp_new(&mut self, pp: &mut PpState) -> Option<Lhs> {
+        if !self.pp_enter(pp, 1) {
+            return None;
+        }
+        let res = self.pp_new_body(pp);
+        self.pop_depth();
+        res
+    }
+
+    #[inline(always)]
+    fn pp_new_body(&mut self, pp: &mut PpState) -> Option<Lhs> {
         pp_guard!(!self.pp_bump(pp), None);
         if self.at_punct(Punct::Dot) {
             pp_guard!(!self.pp_bump(pp), None);
@@ -641,309 +698,5 @@ impl Parser<'_> {
             return Some(Lhs::Other);
         }
         self.pp_postfix(pp, true).map(|_| Lhs::Other)
-    }
-
-    #[inline(never)]
-    #[optimize(size)]
-    fn pp_array(&mut self, pp: &mut PpState) -> Option<Lhs> {
-        pp_guard!(!self.pp_bump(pp), None);
-        let (mut assignable, mut had_rest) = (true, false);
-        while !self.at_punct(Punct::RBracket) && !self.at_eof() {
-            if self.at_punct(Punct::Comma) {
-                pp_guard!(!self.pp_bump(pp), None);
-                if had_rest {
-                    assignable = false;
-                }
-                continue;
-            }
-            if had_rest {
-                assignable = false;
-            }
-            let rest = if self.at_punct(Punct::Ellipsis) {
-                pp_guard!(!self.pp_bump(pp), None);
-                true
-            } else {
-                false
-            };
-            let elem = self.pp_assign(pp, true)?;
-            if rest {
-                had_rest = true;
-                if !(is_assignable_lhs(elem, self.strict) || elem == Lhs::Destruct) {
-                    assignable = false;
-                }
-            } else if !is_destruct_elem(elem, self.strict) {
-                assignable = false;
-            }
-            if !self.at_punct(Punct::Comma) {
-                break;
-            }
-            pp_guard!(!self.pp_bump(pp), None);
-            if rest {
-                assignable = false;
-            }
-        }
-        pp_guard!(!self.pp_expect_punct(pp, Punct::RBracket), None);
-        Some(if assignable {
-            Lhs::Destruct
-        } else {
-            Lhs::Other
-        })
-    }
-
-    #[inline(never)]
-    #[optimize(size)]
-    fn pp_object(&mut self, pp: &mut PpState) -> Option<Lhs> {
-        pp_guard!(!self.pp_bump(pp), None);
-        let (mut assignable, mut had_rest, mut saw_proto) = (true, false, false);
-        while !self.at_punct(Punct::RBrace) && !self.at_eof() {
-            let is_rest = if self.at_punct(Punct::Ellipsis) {
-                pp_guard!(!self.pp_bump(pp), None);
-                true
-            } else {
-                false
-            };
-            if is_rest {
-                if had_rest {
-                    assignable = false;
-                }
-                let elem = self.pp_assign(pp, true)?;
-                had_rest = true;
-                if !is_assignable_lhs(elem, self.strict) {
-                    assignable = false;
-                }
-            } else {
-                if had_rest {
-                    assignable = false;
-                }
-                let (is_async, is_gen, acc) = self.pp_object_member_mods(pp)?;
-                let has_mod = is_async || is_gen || acc != 0;
-                self.pp_object_prop(
-                    pp,
-                    has_mod,
-                    (is_async, is_gen, acc),
-                    &mut saw_proto,
-                    &mut assignable,
-                )?;
-            }
-            if !self.at_punct(Punct::Comma) {
-                break;
-            }
-            pp_guard!(!self.pp_bump(pp), None);
-            if is_rest {
-                assignable = false;
-            }
-        }
-        pp_guard!(!self.pp_expect_punct(pp, Punct::RBrace), None);
-        Some(if assignable {
-            Lhs::Destruct
-        } else {
-            Lhs::Other
-        })
-    }
-
-    fn pp_object_member_mods(&mut self, pp: &mut PpState) -> Option<(bool, bool, u8)> {
-        let (mut is_async, mut is_gen) = (false, false);
-        if self.at_async_keyword() {
-            let next = match self.peek() {
-                Ok(next) => next,
-                Err(err) => {
-                    pp.error = Some(err);
-                    return None;
-                }
-            };
-            if !next.line_terminator_before && !is_object_stop(next.kind) {
-                pp_guard!(!self.pp_bump(pp), None);
-                is_async = true;
-                if self.at_punct(Punct::Star) {
-                    pp_guard!(!self.pp_bump(pp), None);
-                    is_gen = true;
-                }
-            }
-        }
-        let acc = if is_async {
-            0
-        } else if self.at_contextual("get") || self.at_contextual("set") {
-            let next = match self.peek() {
-                Ok(next) => next,
-                Err(err) => {
-                    pp.error = Some(err);
-                    return None;
-                }
-            };
-            if is_object_stop(next.kind) {
-                0
-            } else {
-                let kind = if self.at_contextual("get") { 1 } else { 2 };
-                pp_guard!(!self.pp_bump(pp), None);
-                kind
-            }
-        } else {
-            0
-        };
-        if !is_async && acc == 0 && self.at_punct(Punct::Star) {
-            pp_guard!(!self.pp_bump(pp), None);
-            is_gen = true;
-        }
-        Some((is_async, is_gen, acc))
-    }
-
-    fn pp_object_prop(
-        &mut self,
-        pp: &mut PpState,
-        has_mod: bool,
-        (is_async, is_gen, acc): (bool, bool, u8),
-        saw_proto: &mut bool,
-        assignable: &mut bool,
-    ) -> Option<()> {
-        if !has_mod && let TokenKind::Ident { has_escape } = self.cur.kind {
-            let next = match self.peek() {
-                Ok(next) => next,
-                Err(err) => {
-                    pp.error = Some(err);
-                    return None;
-                }
-            };
-            if matches!(next.kind, TokenKind::Punct(Punct::Comma | Punct::RBrace)) {
-                let sp = self.cur.span;
-                pp_guard!(!self.pp_bump(pp), None);
-                let eval_or_args = self.pp_object_eval_or_args(pp, sp, has_escape)?;
-                if self.strict && eval_or_args {
-                    *assignable = false;
-                }
-                return Some(());
-            }
-        }
-        let is_proto = !has_mod
-            && matches!(
-                self.slice(self.cur.span),
-                "__proto__" | "\"__proto__\"" | "'__proto__'"
-            );
-        match self.pp_prop_key(pp) {
-            Ok(true) => {}
-            Ok(false) => return None,
-            Err(err) => {
-                pp.error = Some(err);
-                return None;
-            }
-        }
-        pp_guard!(
-            !self.pp_object_value(pp, is_proto, (is_async, is_gen, acc), saw_proto, assignable),
-            None
-        );
-        Some(())
-    }
-
-    fn pp_object_eval_or_args(
-        &mut self,
-        pp: &mut PpState,
-        sp: Span,
-        has_escape: bool,
-    ) -> Option<bool> {
-        if !has_escape && self.lazy_depth == 0 {
-            if let Err(err) = self.check_identifier_reference(Atom::INVALID, sp, false) {
-                pp.error = Some(err);
-                return None;
-            }
-            return Some(matches!(self.slice(sp), "eval" | "arguments"));
-        }
-        let atom = match self.intern_ident_span(sp, has_escape) {
-            Ok(atom) => atom,
-            Err(err) => {
-                pp.error = Some(err);
-                return None;
-            }
-        };
-        if let Err(err) = self.check_identifier_reference(atom, sp, has_escape) {
-            pp.error = Some(err);
-            return None;
-        }
-        self.note_lazy_ref(atom);
-        Some(matches!(
-            self.token_identifier_text(atom, sp, has_escape),
-            "eval" | "arguments"
-        ))
-    }
-
-    #[inline(always)]
-    fn pp_object_value(
-        &mut self,
-        pp: &mut PpState,
-        is_proto: bool,
-        (is_async, is_gen, acc): (bool, bool, u8),
-        saw_proto: &mut bool,
-        assignable: &mut bool,
-    ) -> bool {
-        let has_mod = is_async || is_gen || acc != 0;
-        if !has_mod && self.at_punct(Punct::Colon) {
-            pp_guard!(!self.pp_bump(pp), false);
-            if is_proto {
-                pp_guard!(*saw_proto, false);
-                *saw_proto = true;
-            }
-            let Some(val) = self.pp_assign(pp, true) else {
-                return false;
-            };
-            if !is_destruct_elem(val, self.strict) {
-                *assignable = false;
-            }
-        } else if self.at_punct(Punct::LParen) {
-            *assignable = false;
-            let enter = ScopeEnter {
-                allow_super: true,
-                ..ScopeEnter::new(self.strict, is_async, is_gen)
-            };
-            match self.pp_nested_fn(pp, enter, None, false, false, acc) {
-                Ok(true) => {}
-                Ok(false) => return false,
-                Err(err) => return pp.fail_false(err),
-            }
-        } else {
-            return false;
-        }
-        true
-    }
-
-    #[cold]
-    #[inline(never)]
-    #[optimize(size)]
-    fn pp_template(&mut self, pp: &mut PpState, tagged: bool) -> bool {
-        let no_sub = matches!(self.cur.kind, TokenKind::TemplateNoSub);
-        let sp = self.cur.span;
-        pp_guard!(!self.pp_bump(pp), false);
-        if !tagged
-            && !valid_escapes(
-                &self.source.as_bytes()[sp.start as usize..sp.end as usize],
-                true,
-            )
-        {
-            return false;
-        }
-        pp_guard!(no_sub, true);
-        loop {
-            pp_guard!(self.pp_expr(pp, true).is_none(), false);
-            pp_guard!(!self.at_punct(Punct::RBrace), false);
-            let end = self.cur.span.end;
-            let cont = match self.lexer.lex_template_continuation(end as usize) {
-                Ok(cont) => cont,
-                Err(err) => return pp.fail_false(err),
-            };
-            self.prev_end = end;
-            self.cur = cont;
-            let tail = match cont.kind {
-                TokenKind::TemplateTail => true,
-                TokenKind::TemplateMiddle => false,
-                _ => return false,
-            };
-            if !tagged
-                && !valid_escapes(
-                    &self.source.as_bytes()[cont.span.start as usize..cont.span.end as usize],
-                    true,
-                )
-            {
-                return false;
-            }
-            pp_guard!(!self.pp_bump(pp), false);
-            pp_guard!(tail, true);
-        }
     }
 }
