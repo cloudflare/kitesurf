@@ -92,7 +92,7 @@ impl Addition {
         epoch: 0,
     };
 }
-const NO_SLOT: u32 = u32::MAX;
+pub(super) const NO_SLOT: u32 = u32::MAX;
 #[inline(always)]
 fn pack_slot(slot: Option<PropSlot>) -> u32 {
     let Some(slot) = slot else { return NO_SLOT };
@@ -143,22 +143,28 @@ impl Entry<Accessor> {
 /// Boxed because embedders move the `Vm` in and out of its owner around host callbacks,
 /// and the table would otherwise be copied each time. Tables are allocated on first insert.
 pub(crate) struct ProtoCache {
-    pub(super) entries: Option<Box<[Entry<Value>]>>,
-    accessors: Option<Box<[Entry<Accessor>]>>,
-    additions: Option<Box<[Addition]>>,
-    pub(super) places: Option<Box<[Place]>>,
+    pub(super) entries: Option<Box<[Entry<Value>; ENTRIES]>>,
+    accessors: Option<Box<[Entry<Accessor>; ACCESSORS]>>,
+    additions: Option<Box<[Addition; ENTRIES]>>,
+    pub(super) places: Option<Box<[Place; ENTRIES]>>,
     pub(super) last_absent: u64,
     pub(super) indices: [Indices; INDEX_CHAINS],
     pub(super) dv_byte_length_epoch: u64,
-    getters: Option<Box<[GetterEntry]>>,
+    getters: Option<Box<[GetterEntry; GETTERS]>>,
     typed_lengths: Option<Box<[u64; TYPED_LENGTHS]>>,
     getter_misses: u64,
 }
-fn table<T: Copy, const N: usize>(slot: &mut Option<Box<[T]>>, empty: T) -> &mut [T] {
-    slot.get_or_insert_with(|| vec![empty; N].into_boxed_slice())
+fn table<T: Copy, const N: usize>(slot: &mut Option<Box<[T; N]>>, empty: T) -> &mut [T; N] {
+    slot.get_or_insert_with(|| {
+        vec![empty; N]
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!())
+    })
 }
 /// Clears a table that was allocated already and leaves a missing one missing.
-fn clear_table<T: Copy>(slot: &mut Option<Box<[T]>>, empty: T) {
+/// Keeps the allocation so later refills do not return to the allocator.
+fn clear_table<T: Copy, const N: usize>(slot: &mut Option<Box<[T; N]>>, empty: T) {
     if let Some(entries) = slot.as_deref_mut() {
         entries.fill(empty);
     }
@@ -239,39 +245,48 @@ pub(super) fn index_of(id: u32, atom: Atom) -> usize {
     (mixed >> (u32::BITS - INDEX_BITS)) as usize
 }
 
-/// Finds a property of a shape. A site that has met more shapes than it can hold asks this
-/// every time, and searching the shape itself takes several times as long.
+/// Looks up a dynamic shape's slot directly in `places`, returning packed `u32` or `NO_SLOT`.
+/// Callers must have verified `shape.is_dynamic()` so no redundant guard runs on the hot path.
 #[inline(always)]
-pub(super) fn place_inline(vm: &mut Vm, shape: ShapeId, atom: Atom) -> Option<PropSlot> {
-    if !shape.is_dynamic() {
-        return None;
-    }
+pub(super) fn place_dynamic_packed(vm: &mut Vm, shape: ShapeId, atom: Atom) -> u32 {
     let subj = subject(shape.0, atom);
     let index = index_of(shape.0, atom) & !1;
     if let Some(places) = vm.proto_cache.places.as_deref() {
         let first = places[index];
         if first.subject == subj {
-            return unpack_slot(first.slot);
+            return first.slot;
         }
-        let second = places[index ^ 1];
+        let second = places[index | 1];
         if second.subject == subj {
-            return unpack_slot(second.slot);
+            return second.slot;
         }
     }
-    unpack_slot(place_miss(vm, shape, atom, subj, index))
+    place_miss(vm, shape, atom, subj, index)
+}
+#[allow(dead_code)]
+#[inline(always)]
+pub(super) fn place_inline(vm: &mut Vm, shape: ShapeId, atom: Atom) -> Option<PropSlot> {
+    if !shape.is_dynamic() {
+        return None;
+    }
+    unpack_slot(place_dynamic_packed(vm, shape, atom))
 }
 #[inline(never)]
 fn place_packed(vm: &mut Vm, shape: ShapeId, atom: Atom) -> u32 {
-    pack_slot(place_inline(vm, shape, atom))
+    if !shape.is_dynamic() {
+        return NO_SLOT;
+    }
+    place_dynamic_packed(vm, shape, atom)
 }
 #[cold]
 #[inline(never)]
 fn place_miss(vm: &mut Vm, shape: ShapeId, atom: Atom, subject: u64, index: usize) -> u32 {
     let slot = pack_slot(vm.heap.shapes.lookup(shape, atom));
     let places = table::<Place, ENTRIES>(&mut vm.proto_cache.places, Place::EMPTY);
+    let index = index & (ENTRIES - 1) & !1;
     let prev = places[index].subject;
     if prev != 0 && prev != subject {
-        places[index ^ 1] = places[index];
+        places[index | 1] = places[index];
     }
     places[index] = Place { subject, slot };
     slot
@@ -318,11 +333,13 @@ pub(crate) fn probe_place(vm: &Vm, shape: ShapeId, atom: Atom) -> Option<Option<
     let places = vm.proto_cache.places.as_deref()?;
     let subject = subject(shape.0, atom);
     let index = index_of(shape.0, atom) & !1;
-    for way in [index, index ^ 1] {
-        let known = places[way];
-        if known.subject == subject {
-            return Some(unpack_slot(known.slot));
-        }
+    let first = places[index];
+    if first.subject == subject {
+        return Some(unpack_slot(first.slot));
+    }
+    let second = places[index | 1];
+    if second.subject == subject {
+        return Some(unpack_slot(second.slot));
     }
     None
 }
@@ -387,28 +404,27 @@ fn epoch(vm: &Vm, start: ObjectId, above: bool) -> u32 {
 #[inline(always)]
 fn probe_entry<T: Copy, const N: usize>(
     vm: &Vm,
-    entries: &Option<Box<[Entry<T>]>>,
+    entries: &Option<Box<[Entry<T>; N]>>,
     start: ObjectId,
     atom: Atom,
 ) -> Option<Entry<T>> {
     let entries = entries.as_deref()?;
     let subject = subject(start.raw(), atom);
     let index = (index_of(start.raw(), atom) & (N - 1)) & !1;
-    for way in [index, index ^ 1] {
-        let Entry { key, value } = &entries[way];
-        if key.subject == subject && key.epoch == epoch(vm, start, key.above) {
-            return Some(Entry {
-                key: *key,
-                value: *value,
-            });
-        }
+    let first = &entries[index];
+    if first.key.subject == subject && first.key.epoch == epoch(vm, start, first.key.above) {
+        return Some(*first);
+    }
+    let second = &entries[index | 1];
+    if second.key.subject == subject && second.key.epoch == epoch(vm, start, second.key.above) {
+        return Some(*second);
     }
     None
 }
 #[inline(always)]
 fn probe<T: Copy, const N: usize>(
     vm: &Vm,
-    entries: &Option<Box<[Entry<T>]>>,
+    entries: &Option<Box<[Entry<T>; N]>>,
     start: ObjectId,
     atom: Atom,
 ) -> Option<T> {
@@ -441,7 +457,7 @@ pub(crate) fn note_getter_miss(vm: &mut Vm) {
 #[inline(always)]
 fn probe_own_accessor(
     vm: &Vm,
-    getters: &[GetterEntry],
+    getters: &[GetterEntry; GETTERS],
     id: ObjectId,
     atom: Atom,
     is_setter: bool,
@@ -505,7 +521,7 @@ fn choose_getter_pair(vm: &Vm, set: usize, subj: u64) -> usize {
 #[inline(always)]
 fn validate_proto_accessor(
     vm: &Vm,
-    getters: &[GetterEntry],
+    getters: &[GetterEntry; GETTERS],
     proto: ObjectId,
     atom: Atom,
     pair_base: u32,
@@ -643,7 +659,7 @@ pub(crate) fn record_accessor(
 }
 
 fn insert<T: Copy, const N: usize>(
-    entries: &mut [Entry<T>],
+    entries: &mut [Entry<T>; N],
     start: ObjectId,
     atom: Atom,
     entry: Entry<T>,
@@ -651,7 +667,7 @@ fn insert<T: Copy, const N: usize>(
     let index = (index_of(start.raw(), atom) & (N - 1)) & !1;
     let prev = entries[index].key.subject;
     if prev != 0 && prev != entry.key.subject {
-        entries[index ^ 1] = entries[index];
+        entries[index | 1] = entries[index];
     }
     entries[index] = entry;
 }

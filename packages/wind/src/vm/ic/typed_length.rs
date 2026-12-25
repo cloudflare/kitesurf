@@ -9,11 +9,12 @@ use crate::atom::Atom;
 use crate::builtins::typed_array::view::{FAST_DATA_VIEW, VIEW_OOB};
 use crate::compiler::bytecode::{IcKind, InlineCache};
 use crate::heap::ObjectKind;
+use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
 
 use super::super::property::typed_view;
 use super::super::Vm;
-use crate::vm::upvalue::creates_on_first_use;
+use crate::vm::upvalue::creates_on_first_use_flags;
 use super::{header_word, proto_cache};
 
 const FAST_NATIVE_GETTER: u32 = 1;
@@ -196,6 +197,12 @@ pub(super) fn view_elsewhere(
     id: ObjectId,
 ) -> Value {
     let kind = aux & 0xFF;
+    if kind == IcKind::Megamorphic as u32 {
+        if aux >> 8 != 0 {
+            return find_by_name_inner(vm, cells, id, cache.atom);
+        }
+        return Value::EMPTY;
+    }
     if kind == IcKind::TypedLength as u32 {
         let word0 = header_word(cells, id, 0);
         if word0 as u32 != cache.shape.0 {
@@ -211,18 +218,11 @@ pub(super) fn view_elsewhere(
         }
         return read_typed_length_slow(vm, aux, cache.atom, id, proto);
     }
-    if kind == IcKind::Megamorphic as u32 && aux >> 8 != 0 {
-        let cells = vm.heap.cells.as_mut_ptr() as *mut u64;
-        find_by_name(vm, cells, id, cache.atom)
-    } else {
-        Value::EMPTY
-    }
+    Value::EMPTY
 }
 
-/// Dictionaries all have the same shape, and a full site has no room for another one. In both
-/// cases the shape decides nothing, so the receiver itself is searched before its prototypes.
-#[inline(never)]
-pub(super) fn find_by_name(vm: &mut Vm, cells: *mut u64, id: ObjectId, atom: Atom) -> Value {
+#[inline(always)]
+fn find_by_name_inner(vm: &mut Vm, cells: *mut u64, id: ObjectId, atom: Atom) -> Value {
     let word0 = super::header_word(cells, id, 0);
     let word3 = super::header_word(cells, id, 3);
     let shape = ShapeId(word0 as u32);
@@ -233,40 +233,43 @@ pub(super) fn find_by_name(vm: &mut Vm, cells: *mut u64, id: ObjectId, atom: Ato
     {
         return Value::EMPTY;
     }
-    if shape.is_dynamic() && atom != vm.atom_prototype {
-        if let Some(slot) = proto_cache::place_inline(vm, shape, atom) {
-            if slot.flags.is_accessor() {
+    let is_dynamic = shape.is_dynamic() && atom != Atom::PROTOTYPE;
+    if is_dynamic {
+        let packed = proto_cache::place_dynamic_packed(vm, shape, atom);
+        if packed != proto_cache::NO_SLOT {
+            if packed & (u32::from(PropertyFlags::ACCESSOR.0) << 16) != 0 {
                 return Value::EMPTY;
             }
-            let cells = vm.heap.cells.as_mut_ptr() as *mut u64;
-            return super::own_value(vm, cells, id, word3, u32::from(slot.offset));
+            return super::own_value(vm, cells, id, word3, packed & 0xFFFF);
         }
-        if kind_raw != ObjectKind::Ordinary as u64
-            && creates_on_first_use(vm, vm.heap.header(id), atom)
-        {
+    } else if shape != ShapeId::EMPTY {
+        return find_by_name_slow(vm, id, atom);
+    }
+    if kind_raw == ObjectKind::Closure as u64 || kind_raw == ObjectKind::BoxedString as u64 {
+        let kind = if kind_raw == ObjectKind::Closure as u64 {
+            ObjectKind::Closure
+        } else {
+            ObjectKind::BoxedString
+        };
+        if creates_on_first_use_flags(vm, kind, word3 as u16, atom) {
             return Value::EMPTY;
         }
-        let found = match ObjectId::from_raw((word0 >> 32) as u32) {
-            Some(start) => proto_cache::probe_or_search(vm, start, atom),
-            None => Value::EMPTY,
-        };
-        if found.is_empty() {
-            vm.proto_cache.last_absent = proto_cache::subject(shape.0, atom);
-        }
-        return found;
     }
-    if shape == ShapeId::EMPTY {
-        if kind_raw != ObjectKind::Ordinary as u64
-            && creates_on_first_use(vm, vm.heap.header(id), atom)
-        {
-            return Value::EMPTY;
-        }
-        return match ObjectId::from_raw((word0 >> 32) as u32) {
-            Some(start) => proto_cache::probe_or_search(vm, start, atom),
-            None => Value::EMPTY,
-        };
+    let found = match ObjectId::from_raw((word0 >> 32) as u32) {
+        Some(start) => proto_cache::probe_or_search(vm, start, atom),
+        None => Value::EMPTY,
+    };
+    if is_dynamic && found.is_empty() {
+        vm.proto_cache.last_absent = proto_cache::subject(shape.0, atom);
     }
-    find_by_name_slow(vm, id, atom)
+    found
+}
+
+/// Dictionaries all have the same shape, and a full site has no room for another one. In both
+/// cases the shape decides nothing, so the receiver itself is searched before its prototypes.
+#[inline(never)]
+pub(super) fn find_by_name(vm: &mut Vm, cells: *mut u64, id: ObjectId, atom: Atom) -> Value {
+    find_by_name_inner(vm, cells, id, atom)
 }
 
 #[cold]
