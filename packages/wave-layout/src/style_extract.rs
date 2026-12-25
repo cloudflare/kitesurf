@@ -5211,7 +5211,7 @@ fn extract_grid_rare(cv: &ComputedValues) -> Option<Box<GridRareStyle>> {
         PositionKind::Absolute | PositionKind::Fixed
     ) && !box_style
         .contain
-        .intersects(Contain::LAYOUT | Contain::PAINT | Contain::STRICT | Contain::CONTENT)
+        .intersects(Contain::LAYOUT | Contain::PAINT)
         && !box_style.get_container_type().is_size_container_type();
     let template_columns = track_list(&pos.grid_template_columns, subgrid_allowed);
     let template_rows = track_list(&pos.grid_template_rows, subgrid_allowed);
