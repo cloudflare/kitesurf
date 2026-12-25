@@ -284,7 +284,7 @@ fn define_plain_new(vm: &mut Vm, id: ObjectId, key: KeyKind, desc: &Desc) -> Opt
 /// Stores a new getter-only accessor in a shape slot. A setter needs dictionary storage,
 /// where writes are cached; everything a shape cannot describe returns false for a dictionary.
 #[optimize(size)]
-pub(super) fn store_accessor_in_shape(
+pub(crate) fn store_accessor_in_shape(
     vm: &mut Vm,
     id: ObjectId,
     atom: Atom,
@@ -293,8 +293,7 @@ pub(super) fn store_accessor_in_shape(
     setter: Value,
 ) -> bool {
     let header = vm.heap.header(id);
-    // Prototypes keep accessors in dictionaries so ProtoCache::getters hits enter_prop_get_fast.
-    let suited = header.kind == ObjectKind::Ordinary && header.flags & FLAG_IS_PROTO == 0;
+    let suited = header.kind == ObjectKind::Ordinary;
     if !suited
         || !setter.is_undefined()
         || matches!(header.shape, ShapeId::DICT | ShapeId::PROXY)

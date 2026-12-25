@@ -220,6 +220,21 @@ fn describe_get(
         let aux = pack_kind(kind) | (u32::from(writable) << 8);
         return Some(make_entry(header.shape, slot, aux));
     }
+    if header.kind == ObjectKind::Ordinary
+        && header.shape.is_dynamic()
+        && vm.global_object != Some(id)
+        && atom != vm.atom_prototype
+        && !is_private_atom(atom)
+        && let Some(slot) = vm.heap.shapes.lookup(header.shape, atom)
+        && slot.flags.is_accessor()
+        && !slot.flags.is_accessor_pair()
+    {
+        return Some(make_entry(
+            header.shape,
+            u32::from(slot.offset),
+            pack_kind(IcKind::OwnAccessor),
+        ));
+    }
     if header.kind == ObjectKind::Array && header.shape != ShapeId::DICT && atom == Atom::LENGTH {
         let aux = pack_kind(IcKind::ArrayLength);
         return Some(make_entry(header.shape, 0, aux));

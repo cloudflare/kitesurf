@@ -6,6 +6,7 @@
 //! `Reflect` the other, because it never consults an inline cache.
 
 use crate::Engine;
+use crate::counters::{Event, total};
 use crate::heap::ElementsKind;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::Vm;
@@ -277,6 +278,16 @@ fn find_in_array(vm: &Vm, array: ObjectId, needle: ObjectId) -> Option<Value> {
     }
 }
 
+fn find_index_in_array(vm: &Vm, array: ObjectId, needle: ObjectId) -> Option<usize> {
+    let elements = vm.heap.elements_of(array)?;
+    match vm.heap.elements.get(elements)? {
+        ElementsKind::PackedValues(data) => data
+            .iter()
+            .position(|value| value.as_object() == Some(needle)),
+        _ => None,
+    }
+}
+
 fn check_getter_cache_after_gc(own_dict: bool, full: bool) {
     let mut engine = Engine::new().expect("engine");
     engine
@@ -406,6 +417,290 @@ fn check_getter_cache_after_gc(own_dict: bool, full: bool) {
     if !cfg!(feature = "gc_zeal") {
         assert!(vm.proto_cache.getter_misses() > misses_before);
     }
+}
+
+#[test]
+fn shape_slot_and_trivial_getters_handle_mutations_tdz_and_special_callables() {
+    let source = r#"(() => {
+        "use strict";
+        const out = [];
+        let v1 = 10, v2 = 20;
+        const ex1 = {};
+        Object.defineProperty(ex1, "val", { enumerable: true, configurable: true, get: () => v1 });
+        ex1.add = function(k) { return this.val + k };
+        const ex2 = {};
+        Object.defineProperty(ex2, "val", { enumerable: true, configurable: true, get: () => v2 });
+        ex2.add = function(k) { return this.val + k };
+        const m1 = { ex: ex1, set(x) { v1 = x } };
+        const m2 = { ex: ex2 };
+        const readModules = () => `${m1.ex.val}:${m1.ex.add(5)},${m2.ex.val}:${m2.ex.add(5)}`;
+        let modules = "";
+        for (let i = 0; i < 4; i++) modules = readModules();
+        out.push(modules);
+        m1.set(100);
+        for (let i = 0; i < 4; i++) modules = readModules();
+        out.push(modules);
+
+        {
+            const tdzObj = {};
+            Object.defineProperty(tdzObj, "x", { configurable: true, get: () => tdz });
+            let err = "";
+            try { tdzObj.x; } catch (e) { err = e.name; }
+            let tdz = 42;
+            out.push(`${err}:${tdzObj.x}:${tdzObj.x}`);
+        }
+
+        class Box { constructor(v) { this._v = v } }
+        Object.defineProperty(Box.prototype, "v", { configurable: true, get() { return this._v } });
+        Object.defineProperty(Box.prototype, "self", { configurable: true, get() { return this } });
+        Object.defineProperty(Box.prototype, "one", { configurable: true, get() { return 1 } });
+        const b1 = new Box(7);
+        const b2 = new Box(9); b2.extra = 1;
+        const b3 = Object.create(Box.prototype);
+        const b4 = new Box(0);
+        Object.defineProperty(b4, "_v", { configurable: true, get() { return 33 } });
+        const b5 = new Box(56);
+        for (let i = 0; i < 20; i++) b5["k" + i] = i;
+        delete b5.k0;
+        const fnRecv = function() {};
+        Object.setPrototypeOf(fnRecv, Box.prototype);
+        const readTrivials = () =>
+            `${b1.v},${b2.v},${b3.v},${b4.v},${b5.v},${fnRecv.one},${fnRecv.self === fnRecv}`;
+        let trivial = "";
+        for (let i = 0; i < 4; i++) trivial = readTrivials();
+        out.push(trivial);
+
+        const inv = {};
+        const setInv = (desc) => Object.defineProperty(inv, "x", desc);
+        const readInv = () => String(inv.x);
+        const invOut = [];
+        setInv({ configurable: true, get() { return 1 } }); invOut.push(readInv());
+        setInv({ configurable: true, get() { return 2 } }); invOut.push(readInv());
+        setInv({ configurable: true, value: 3, writable: true }); invOut.push(readInv());
+        setInv({ configurable: true, get() { return 4 } }); invOut.push(readInv());
+        delete inv.x; invOut.push(readInv());
+        setInv({ configurable: true, get() { return 5 } }); invOut.push(readInv());
+        const frozen = Object.freeze(inv);
+        try { (function() { "use strict"; frozen.x = 6; })(); } catch (e) { invOut.push(e.name); }
+        const undefGetter = Object.defineProperty({}, "x", { configurable: true, get: undefined });
+        invOut.push(String(undefGetter.x));
+        out.push(invOut.join());
+
+        const P1 = { get x() { return 10 } };
+        const po = Object.create(P1);
+        const pOut = [];
+        for (let i = 0; i < 3; i++) po.x;
+        pOut.push(po.x);
+        Object.defineProperty(P1, "x", { configurable: true, get() { return 11 } });
+        pOut.push(po.x);
+        const P2 = { get x() { return 20 } };
+        Object.setPrototypeOf(po, P2);
+        pOut.push(po.x);
+        Object.defineProperty(P2, "x", { configurable: true, value: 21, writable: true });
+        pOut.push(po.x);
+        delete P2.x;
+        pOut.push(String(po.x));
+        const P3 = {};
+        Object.defineProperty(P3, "x", { configurable: true, get() { return 30 } });
+        Object.freeze(P3);
+        Object.setPrototypeOf(po, P3);
+        pOut.push(po.x);
+        out.push(pOut.join());
+
+        const asyncObj = Object.defineProperty({}, "x", { get: async function() { return 1 } });
+        const genObj = Object.defineProperty({}, "x", { get: function*() { yield 2 } });
+        const boundObj = Object.defineProperty({}, "x", {
+            get: function() { return this.v }.bind({ v: 77 }),
+        });
+        const proxyGetter = new Proxy(function() { return 99 }, {
+            apply(t, thisArg, args) { return t.apply(thisArg, args) },
+        });
+        const proxyObj = Object.defineProperty({}, "x", { get: proxyGetter });
+        out.push([
+            typeof asyncObj.x.then,
+            genObj.x.next().value,
+            boundObj.x,
+            proxyObj.x,
+        ].join());
+        return out.join("|");
+    })()"#;
+    assert_eq!(
+        crate::eval_fresh(source).expect("shapes and trivial getters"),
+        "10:15,20:25|100:105,20:25|ReferenceError:42:42|7,9,undefined,33,56,1,true|\
+         1,2,3,4,undefined,5,TypeError,undefined|10,11,20,21,undefined,30|function,2,77,99",
+    );
+
+    let open_source = r#"(() => {
+        "use strict";
+        let open = 1;
+        const o = {};
+        Object.defineProperty(o, "x", {
+            enumerable: true, configurable: true, get: () => open,
+        });
+        const read = (x) => x.x;
+        let first = 0, second = 0;
+        for (let i = 0; i < 3; i++) first = read(o);
+        open = 2;
+        for (let i = 0; i < 3; i++) second = read(o);
+        let sum = 0;
+        function* seq(n) { for (let i = 1; i <= n; i++) yield i; }
+        for (const v of seq(5)) { open += v; sum += read(o); }
+        const strObj = Object.defineProperty({}, "s", {
+            enumerable: true, get: () => "const_getter_text_value",
+        });
+        let text = "";
+        for (let i = 0; i < 3; i++) text = strObj.s;
+        return [first, second, open, sum].join() + "|" + text;
+    })()"#;
+    assert_eq!(
+        crate::eval_fresh(open_source).expect("open upvalues and string getter"),
+        "1,2,17,45|const_getter_text_value",
+    );
+
+    if !cfg!(feature = "gc_zeal") {
+        let mut engine = Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "const { m1, m2, box } = (() => {
+                     let v1 = 10, v2 = 20;
+                     const ex1 = {};
+                     Object.defineProperty(ex1, 'val', {
+                         enumerable: true, configurable: true, get: () => v1 });
+                     ex1.add = function(k) { return this.val + k };
+                     const ex2 = {};
+                     Object.defineProperty(ex2, 'val', {
+                         enumerable: true, configurable: true, get: () => v2 });
+                     ex2.add = function(k) { return this.val + k };
+                     class Box { constructor(v) { this._v = v } }
+                     Object.defineProperty(Box.prototype, 'v', {
+                         configurable: true, get() { return this._v } });
+                     return { m1: { ex: ex1 }, m2: { ex: ex2 }, box: new Box(7) };
+                 })();
+                 function warm() {
+                     let s = 0;
+                     for (let i = 0; i < 20; i++) {
+                         s += m1.ex.val + m1.ex.add(1) + m2.ex.val + m2.ex.add(1) + box.v;
+                     }
+                     return s;
+                 }
+                 warm();",
+            )
+            .expect("setup");
+        let nested_before = total(Event::NestedRun);
+        let misses_before = total(Event::ReadMiss);
+        assert_eq!(engine.eval_script("warm()").expect("warm loop"), "1380");
+        assert_eq!(total(Event::NestedRun) - nested_before, 1);
+        assert_eq!(total(Event::ReadMiss) - misses_before, 0);
+    }
+}
+
+fn check_shape_getter_cache_after_gc(full: bool) {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "var state = { cur: null, curGetter: null, anchor: null, keptObjs: [], keptGetters: [] };
+             function read(o) { return o.a }
+             function makeOld() {
+                 const g = () => 1;
+                 state.curGetter = g;
+                 const o = {};
+                 Object.defineProperty(o, 'a', { get: g, configurable: true });
+                 return o;
+             }
+             function makeNew() {
+                 const g = () => 2;
+                 const o = {};
+                 Object.defineProperty(o, 'a', { get: g, configurable: true });
+                 state.keptGetters.push(g);
+                 state.keptObjs.push(o);
+             }
+             function createOld() { state.cur = makeOld(); state.anchor = null; }
+             function warmRead() {
+                 let sum = 0;
+                 for (let i = 0; i < 4; i++) sum += read(state.cur);
+                 return sum;
+             }
+             function dropOld() { state.cur = null; state.curGetter = null; state.anchor = null; }
+             function allocNew(n) { for (let i = 0; i < n; i++) makeNew(); }
+             function getCur() { return state.cur; }
+             function getCurGetter() { return state.curGetter; }
+             function getKeptGetters() { return state.keptGetters; }
+             function readKept(pos) { return read(state.keptObjs[pos]); }
+             const strGetter = () => 'const_getter_text_value';
+             var strObj = {};
+             Object.defineProperty(strObj, 'a', { get: strGetter, configurable: true });
+             function readStr() { return strObj.a; }
+             function checkStr() { return readStr() === 'const_getter_text_value'; }
+             readStr(); checkStr(); getCur(); getCurGetter(); getKeptGetters();",
+        )
+        .expect("setup");
+
+    let vm = &mut engine.realm_mut().vm;
+    vm.collect_garbage(&mut crate::DefaultHost);
+    call_global(vm, "createOld", &[]);
+    let cur_id = call_global(vm, "getCur", &[])
+        .as_object()
+        .expect("cur object");
+    let old_getter_id = call_global(vm, "getCurGetter", &[])
+        .as_object()
+        .expect("old getter");
+    if full {
+        vm.collect_young(&mut crate::DefaultHost);
+        assert!(vm.heap.is_live(cur_id));
+        assert!(vm.heap.is_live(old_getter_id));
+    }
+    assert_eq!(call_global(vm, "warmRead", &[]), Value::from_i32(4));
+    assert!(vm.heap.shape_of(cur_id).is_dynamic());
+    let old_getter_val = Value::from_object(old_getter_id);
+    if !cfg!(feature = "gc_zeal") {
+        assert!(crate::vm::ic::probe_shape_getter(vm, old_getter_val).is_some());
+    }
+
+    let evictions_before = vm.chunks.evictions();
+    call_global(vm, "dropOld", &[]);
+    let stats = if full {
+        vm.collect_garbage(&mut crate::DefaultHost)
+    } else {
+        vm.collect_young(&mut crate::DefaultHost)
+    };
+    assert_eq!(stats.full, full);
+    assert_eq!(stats.chunks_freed, 0);
+    assert_eq!(vm.chunks.evictions(), evictions_before);
+    assert!(!vm.heap.is_live(old_getter_id));
+
+    let kept_getters_id = call_global(vm, "getKeptGetters", &[])
+        .as_object()
+        .expect("kept getters");
+    let mut pos = None;
+    for _ in 0..256 {
+        call_global(vm, "allocNew", &[Value::from_i32(16)]);
+        pos = find_index_in_array(vm, kept_getters_id, old_getter_id);
+        if pos.is_some() {
+            break;
+        }
+    }
+    let pos = pos.expect("expected getter id reuse");
+    assert_eq!(vm.chunks.evictions(), evictions_before);
+    let pos = Value::from_i32(pos as i32);
+    assert_eq!(call_global(vm, "readKept", &[pos]), Value::from_i32(2));
+    assert_eq!(call_global(vm, "checkStr", &[]), Value::TRUE);
+    let misses_before = vm.proto_cache.getter_misses();
+    vm.chunks.note_eviction();
+    assert_eq!(call_global(vm, "readKept", &[pos]), Value::from_i32(2));
+    assert_eq!(call_global(vm, "checkStr", &[]), Value::TRUE);
+    if !cfg!(feature = "gc_zeal") {
+        assert!(vm.proto_cache.getter_misses() > misses_before);
+    }
+}
+
+#[test]
+fn shape_getter_cache_invalidates_after_young_and_full_gc() {
+    // The stress build collects before every allocation, so the getter is old by then.
+    // A young collection keeps it, and only a full one can free its id.
+    if !cfg!(feature = "gc_zeal") {
+        check_shape_getter_cache_after_gc(false);
+    }
+    check_shape_getter_cache_after_gc(true);
 }
 
 #[test]
