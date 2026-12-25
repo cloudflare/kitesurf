@@ -97,20 +97,15 @@ pub(super) fn run(
     if op == ExtOp::IterSkipClose as u8 {
         return iter::builtin::skip_close_array_fast(vm, pin, word, payload);
     }
+    if op == ExtOp::NewArray as u8 {
+        return Some(new_array_in_loop(vm, pin, word, payload));
+    }
     let base = vm.top_reg_base();
     if op == ExtOp::AppendLocal as u8 {
         return append_local_in_loop(vm, base, decode_bx(word) as u8, payload as u8);
     }
     if op == ExtOp::SealTail as u8 {
         vm.heap.strings.seal_tail();
-        return Some(STEP_TWO);
-    }
-    if op == ExtOp::NewArray as u8 {
-        let (first, count) = (payload as u8, (payload >> 8) as u8);
-        let result = iter::array_from_window(vm, base, first, count);
-        if let Some(slot) = vm.regs.get_mut(base + usize::from(decode_bx(word) as u8)) {
-            *slot = result;
-        }
         return Some(STEP_TWO);
     }
     if op == ExtOp::NewConstArray as u8 {
@@ -184,6 +179,64 @@ pub(super) fn run(
         *slot = result;
     }
     Some(STEP_TWO)
+}
+
+#[inline(never)]
+fn new_array_in_loop(vm: &mut Vm, pin: Pin, word: u32, payload: u32) -> NonZeroI32 {
+    let first = payload as u8;
+    let count = (payload >> 8) as u8;
+    #[cfg(not(feature = "gc_zeal"))]
+    let result = new_array_fast(vm, pin, first, count);
+    #[cfg(feature = "gc_zeal")]
+    let result = new_array_slow(vm, first, count);
+    pin.set_reg(usize::from(decode_bx(word) as u8), result);
+    STEP_TWO
+}
+
+#[cfg(not(feature = "gc_zeal"))]
+#[inline(always)]
+fn new_array_fast(vm: &mut Vm, pin: Pin, first: u8, count: u8) -> Value {
+    let start = usize::from(first);
+    let proto = vm.intrinsics.array_proto;
+    let elem_raw = if count == 0 {
+        0
+    } else if count <= 3 {
+        let v0 = pin.reg(start);
+        let (d0, d1, d2) = match count {
+            1 if v0.is_i32() => (v0.as_i32_unchecked(), 0, 0),
+            1 if !v0.is_empty() => return vm.heap.alloc_inline_value_array(v0, proto),
+            2 => {
+                let v1 = pin.reg(start + 1);
+                if !v0.is_i32() || !v1.is_i32() {
+                    return new_array_slow(vm, first, count);
+                }
+                (v0.as_i32_unchecked(), v1.as_i32_unchecked(), 0)
+            }
+            3 => {
+                let v1 = pin.reg(start + 1);
+                let v2 = pin.reg(start + 2);
+                if !v0.is_i32() || !v1.is_i32() || !v2.is_i32() {
+                    return new_array_slow(vm, first, count);
+                }
+                (
+                    v0.as_i32_unchecked(),
+                    v1.as_i32_unchecked(),
+                    v2.as_i32_unchecked(),
+                )
+            }
+            _ => return new_array_slow(vm, first, count),
+        };
+        vm.heap.alloc_inline_i32_slot(count, d0, d1, d2)
+    } else {
+        return new_array_slow(vm, first, count);
+    };
+    vm.heap.alloc_dense_array_cell_raw(elem_raw, proto)
+}
+
+#[inline(never)]
+fn new_array_slow(vm: &mut Vm, first: u8, count: u8) -> Value {
+    let base = vm.top_reg_base();
+    iter::array_from_window(vm, base, first, count)
 }
 
 #[inline(always)]
@@ -658,5 +711,103 @@ mod tests {
             .eval_script("String(oldObj.b.tag)")
             .expect("after gc");
         assert_eq!(after_gc, "9");
+    }
+
+    #[test]
+    fn new_array_in_loop_fast_and_fallback_paths() {
+        let source = r#"(() => {
+            const x = 7, a = 1, b = 2, c = 3, d = 4;
+            const s = "hi", o = { k: 9 }, u = undefined, nz = -0;
+            const e0 = [];
+            e0.push(5);
+            const i1 = [x];
+            const v1s = [s];
+            const v1o = [o];
+            const v1u = [u];
+            const v1nz = [nz];
+            const h1 = [,];
+            const i2 = [a, b];
+            const m2s = [a, "x"];
+            const m2nz = [a, nz];
+            const m2f = [a, 1.5];
+            const h2 = [, a];
+            const i3 = [a, b, c];
+            i3[1] = 99;
+            i3.push(40);
+            const m3s = [a, b, "z"];
+            const m3nz = [a, nz, c];
+            const h3 = [a, , c];
+            const i4 = [a, b, c, d];
+            const wrap = ((...args) => args.join(","))(x, ...[a, b]);
+            return [
+                Array.isArray(e0) + ":" + e0.join(","),
+                i1.length + ":" + i1[0],
+                v1s[0] + ":" + v1o[0].k + ":" + (v1u[0] === undefined) + ":"
+                + Object.is(v1nz[0], -0),
+                (0 in h1) + ":" + h1.length,
+                i2.join(",") + ":" + m2s.join(",") + ":" + Object.is(m2nz[1], -0) + ":" + m2f[1],
+                (0 in h2) + ":" + h2[1],
+                i3.join(",") + ":" + m3s.join(",") + ":" + Object.is(m3nz[1], -0) + ":" + (1 in h3),
+                i4.join(","),
+                wrap
+            ].join("|");
+        })()"#;
+        assert_eq!(
+            crate::eval_fresh(source).expect("new_array_in_loop"),
+            "true:5|1:7|hi:9:true:true|false:1|1,2:1,x:true:1.5|false:1|1,99,3,40:1,2,z:true:false\
+             |1,2,3,4|7,1,2"
+        );
+    }
+
+    #[test]
+    fn new_array_in_loop_reuses_slots_across_gc_and_has_values() {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "var keepVals = [];
+                 for (var i = 0; i < 64; i++) {
+                     var tmp = [{ v: i }];
+                     if (i === 0) keepVals.push(tmp);
+                 }",
+            )
+            .expect("inline value burst");
+        engine
+            .realm_mut()
+            .vm
+            .collect_garbage(&mut crate::DefaultHost);
+        engine
+            .eval_script(
+                "var keepInts = [];
+                 for (var i = 0; i < 64; i++) {
+                     var arr = [i, i + 1, i + 2];
+                     if (i === 63) keepInts.push(arr);
+                 }",
+            )
+            .expect("inline i32 reuse");
+        engine
+            .realm_mut()
+            .vm
+            .collect_garbage(&mut crate::DefaultHost);
+        engine
+            .eval_script(
+                "var keepReused = [];
+                 for (var i = 0; i < 64; i++) {
+                     var box = { v: i + 100 };
+                     keepReused.push([box]);
+                 }",
+            )
+            .expect("inline value reuse");
+        engine
+            .realm_mut()
+            .vm
+            .collect_garbage(&mut crate::DefaultHost);
+        let result = engine
+            .eval_script(
+                "keepVals[0][0].v + ':' + keepInts[0].join(',') + ':' \
+                 + keepReused[0][0].v + ':' + keepReused[63][0].v",
+            )
+            .expect("after gc");
+        assert_eq!(result, "0:63,64,65:100:163");
+        assert_eq!(engine.realm_mut().vm.heap.miscounted(), []);
     }
 }
