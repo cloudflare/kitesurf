@@ -167,6 +167,7 @@ pub struct AstArenaInner {
     pub import_attr_list: Vec<ImportAttrAst>,
     pub name_list: Vec<Atom>,
     pub strings: StringPool,
+    source_hint: u32,
 }
 
 impl Deref for AstArena {
@@ -238,6 +239,30 @@ fn append_owned<T>(dst: &mut Vec<T>, items: impl IntoIterator<Item = T>) -> Rang
 }
 
 const QUARTER_GROW_AT: usize = 128 * 1024;
+const ADAPTIVE_SOURCE_MIN: usize = 128 * 1024;
+const ADAPTIVE_INIT_EXPRS: usize = 32 * 1024;
+const ADAPTIVE_INIT_LISTS: usize = 8 * 1024;
+const ADAPTIVE_INIT_STMTS: usize = 4 * 1024;
+const ADAPTIVE_INIT_STMT_LIST: usize = 4 * 1024;
+const MAX_EXPR_HINT: usize = 2 * 1024 * 1024;
+const MAX_LIST_HINT: usize = 512 * 1024;
+const MAX_STMT_HINT: usize = 256 * 1024;
+
+fn projected_capacity(count: usize, done: usize, total: usize, max_cap: usize) -> usize {
+    if count == 0 || done == 0 || done >= total {
+        return 0;
+    }
+    let est = ((count as u64).saturating_mul(total as u64) / done as u64) as usize;
+    est.saturating_add((est.saturating_mul(3)) >> 3)
+        .min(max_cap)
+}
+
+fn reserve_if_larger<T>(list: &mut Vec<T>, target: usize) {
+    let cap = list.capacity();
+    if target > cap.saturating_add(cap / 4) {
+        list.reserve_exact(target - list.len());
+    }
+}
 
 /// Grows a large AST list by a quarter instead of doubling so huge scripts do not keep
 /// half a vector unused or copy into a 2x block alongside the old one.
@@ -279,6 +304,7 @@ impl AstArena {
             import_attr_list: Vec::new(),
             name_list: Vec::new(),
             strings: StringPool::new(),
+            source_hint: 0,
         };
         Self {
             inner: ManuallyDrop::new(inner),
@@ -289,41 +315,42 @@ impl AstArena {
     /// is too large, but memory that nothing writes to costs little until it is freed again.
     pub(crate) fn with_source_hint(source_len: usize) -> Self {
         let mut arena = Self::new();
-        let hint = source_len.min(256 * 1024);
-        if hint < 256 {
+        if source_len < 256 {
             return arena;
         }
-        const MAX_EXPR_HINT: usize = 2 * 1024 * 1024;
-        const MAX_LIST_HINT: usize = 512 * 1024;
-        const MAX_STMT_HINT: usize = 256 * 1024;
-        let list_hint = if source_len > 256 * 1024 {
-            (source_len / 18).clamp(hint / 32, MAX_LIST_HINT)
+        let small = source_len.min(256 * 1024);
+        let (expr_list, stmts, stmt_list, exprs) = if source_len >= ADAPTIVE_SOURCE_MIN {
+            arena.source_hint = source_len.min(u32::MAX as usize) as u32;
+            (
+                (source_len / 32).min(ADAPTIVE_INIT_LISTS),
+                (source_len / 32).min(ADAPTIVE_INIT_STMTS),
+                (source_len / 32).min(ADAPTIVE_INIT_STMT_LIST),
+                (source_len / 5).min(ADAPTIVE_INIT_EXPRS),
+            )
         } else {
-            hint / 32
+            (
+                source_len / 32,
+                source_len / 32,
+                source_len / 32,
+                source_len / 5,
+            )
         };
-        let stmt_hint = if source_len > 256 * 1024 {
-            (source_len / 64).clamp(hint / 32, MAX_STMT_HINT)
-        } else {
-            hint / 32
-        };
-        arena.expr_list.reserve(list_hint);
-        arena.stmts.reserve(stmt_hint);
-        arena.stmt_list.reserve(list_hint);
-        arena.pats.reserve(hint / 48);
-        arena.pat_list.reserve(hint / 96);
-        arena.functions.reserve(hint / 192);
-        arena.classes.reserve(hint / 1024);
-        arena.class_elem_list.reserve(hint / 384);
-        arena.props.reserve(hint / 224);
-        arena.prop_list.reserve(hint / 224);
-        arena.declarator_list.reserve(hint / 96);
-        arena.array_elem_list.reserve(hint / 512);
-        arena.strings.reserve(hint / 96, hint / 8);
+        arena.expr_list.reserve(expr_list);
+        arena.stmts.reserve(stmts);
+        arena.stmt_list.reserve(stmt_list);
+        arena.pats.reserve(small / 48);
+        arena.pat_list.reserve(small / 96);
+        arena.functions.reserve(small / 192);
+        arena.classes.reserve(small / 1024);
+        arena.class_elem_list.reserve(small / 384);
+        arena.props.reserve(small / 224);
+        arena.prop_list.reserve(small / 224);
+        arena.declarator_list.reserve(small / 96);
+        arena.array_elem_list.reserve(small / 512);
+        arena.strings.reserve(small / 96, small / 8);
         // Reserve `exprs` last so it sits at the heap tail and can grow in place
         // without being pinned by smaller AST lists allocated alongside it.
-        arena
-            .exprs
-            .reserve((source_len / 9).clamp(hint / 5, MAX_EXPR_HINT));
+        arena.exprs.reserve(exprs);
         arena
     }
 
@@ -386,11 +413,56 @@ impl AstArena {
     #[inline]
     pub(crate) fn push_expr(&mut self, kind: ExprKind, span: Span) -> ExprId {
         if self.exprs.len() == self.exprs.capacity() {
-            grow_arena_list(&mut self.exprs);
+            self.grow_exprs(span.end);
         }
         let id = ExprId(self.exprs.len() as u32);
         self.exprs.push(Expr { kind, span });
         id
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_exprs(&mut self, pos: u32) {
+        let total = self.source_hint as usize;
+        if total == 0 {
+            grow_arena_list(&mut self.exprs);
+            return;
+        }
+        let pos = if pos != 0 {
+            pos as usize
+        } else {
+            self.exprs.last().map_or(0, |expr| expr.span.end as usize)
+        };
+        let done = pos.min(total);
+        if done < total / 16 {
+            grow_arena_list(&mut self.exprs);
+            return;
+        }
+        // Clear `source_hint` so projection runs once and never triggers repeated
+        // secondary-list reallocations in the middle of parsing.
+        self.source_hint = 0;
+        let max_stmts = (total / 64).min(MAX_STMT_HINT);
+        let max_lists = (total / 18).min(MAX_LIST_HINT);
+        let max_exprs = (total / 6).min(MAX_EXPR_HINT);
+        let stmts_want = projected_capacity(self.stmts.len(), done, total, max_stmts);
+        let expr_list_want = projected_capacity(self.expr_list.len(), done, total, max_lists);
+        let stmt_list_want = projected_capacity(self.stmt_list.len(), done, total, max_lists);
+        // Reserve secondary lists before `exprs` so the projected `exprs` block lands
+        // last at the heap tail and can extend in place if a dense tail exceeds it.
+        reserve_if_larger(&mut self.stmts, stmts_want);
+        reserve_if_larger(&mut self.expr_list, expr_list_want);
+        reserve_if_larger(&mut self.stmt_list, stmt_list_want);
+        let len = self.exprs.len();
+        let projected = projected_capacity(len, done, total, max_exprs);
+        let min_step = if len >= QUARTER_GROW_AT {
+            len / 4
+        } else {
+            len.max(1)
+        };
+        let target = projected.max(len.saturating_add(min_step));
+        if target > self.exprs.capacity() {
+            self.exprs.reserve_exact(target - len);
+        }
     }
 
     #[inline]
@@ -712,24 +784,31 @@ mod tests {
 
     #[test]
     fn source_hint_clamps_expr_reserve_for_small_large_and_huge_sources() {
-        assert_eq!(AstArena::with_source_hint(100).exprs.capacity(), 0);
-        assert_eq!(AstArena::with_source_hint(10_000).exprs.capacity(), 2_000);
+        let tiny = AstArena::with_source_hint(100);
+        assert_eq!(tiny.exprs.capacity(), 0);
+        assert_eq!(tiny.source_hint, 0);
+        let small = AstArena::with_source_hint(10_000);
+        assert_eq!(small.exprs.capacity(), 2_000);
+        assert_eq!(small.source_hint, 0);
+        let boundary = AstArena::with_source_hint(128 * 1024);
+        assert_eq!(boundary.exprs.capacity(), (128 * 1024) / 5);
+        assert_eq!(boundary.source_hint, (128 * 1024) as u32);
         assert_eq!(
             AstArena::with_source_hint(350_000).exprs.capacity(),
-            (256 * 1024) / 5
+            32 * 1024
         );
         assert_eq!(
             AstArena::with_source_hint(9_000_000).exprs.capacity(),
-            1_000_000
+            32 * 1024
         );
         assert_eq!(
             AstArena::with_source_hint(100_000_000).exprs.capacity(),
-            2 * 1024 * 1024
+            32 * 1024
         );
     }
 
     #[test]
-    fn source_hint_scales_stmt_and_list_reserves_only_above_256k() {
+    fn source_hint_uses_compact_initial_reserves_above_128k() {
         let tiny = AstArena::with_source_hint(100);
         assert_eq!(
             (
@@ -739,6 +818,15 @@ mod tests {
             ),
             (0, 0, 0)
         );
+        let boundary = AstArena::with_source_hint(128 * 1024);
+        assert_eq!(
+            (
+                boundary.expr_list.capacity(),
+                boundary.stmt_list.capacity(),
+                boundary.stmts.capacity()
+            ),
+            (4_096, 4_096, 4_096)
+        );
         let at_cap = AstArena::with_source_hint(256 * 1024);
         assert_eq!(
             (
@@ -746,26 +834,51 @@ mod tests {
                 at_cap.stmt_list.capacity(),
                 at_cap.stmts.capacity()
             ),
-            (8_192, 8_192, 8_192)
+            (8_192, 4_096, 4_096)
         );
-        let large = AstArena::with_source_hint(5_000_000);
-        assert_eq!(
-            (
-                large.expr_list.capacity(),
-                large.stmt_list.capacity(),
-                large.stmts.capacity()
-            ),
-            (5_000_000 / 18, 5_000_000 / 18, 5_000_000 / 64)
-        );
-        let huge = AstArena::with_source_hint(100_000_000);
-        assert_eq!(
-            (
-                huge.expr_list.capacity(),
-                huge.stmt_list.capacity(),
-                huge.stmts.capacity()
-            ),
-            (512 * 1024, 512 * 1024, 256 * 1024)
-        );
+        for source_len in [5_000_000, 100_000_000] {
+            let large = AstArena::with_source_hint(source_len);
+            assert_eq!(
+                (
+                    large.expr_list.capacity(),
+                    large.stmt_list.capacity(),
+                    large.stmts.capacity()
+                ),
+                (8_192, 4_096, 4_096)
+            );
+        }
+    }
+
+    #[test]
+    fn adaptive_projection_waits_for_one_sixteenth_then_projects_once() {
+        let mut early = AstArena::with_source_hint(8_000_000);
+        for _ in 0..32_768 {
+            early.push_expr(ExprKind::Null, Span::new(0, 100_000));
+        }
+        early.push_expr(ExprKind::Null, Span::new(0, 100_000));
+        assert_eq!(early.source_hint, 8_000_000);
+        assert_eq!(early.stmts.capacity(), 4_096);
+        assert!(early.exprs.capacity() >= 65_536);
+
+        let mut arena = AstArena::with_source_hint(8_000_000);
+        for _ in 0..4_000 {
+            arena.push_stmt(StmtKind::Empty, Span::new(0, 1));
+        }
+        for _ in 0..8_000 {
+            arena.expr_list.push(ExprId(0));
+        }
+        for _ in 0..3_000 {
+            arena.stmt_list.push(StmtId(0));
+        }
+        for _ in 0..32_768 {
+            arena.push_expr(ExprKind::Null, Span::new(0, 800_000));
+        }
+        arena.push_expr(ExprKind::Null, Span::new(0, 0));
+        assert_eq!(arena.source_hint, 0);
+        assert_eq!(arena.stmts.capacity(), 55_000);
+        assert_eq!(arena.expr_list.capacity(), 110_000);
+        assert_eq!(arena.stmt_list.capacity(), 41_250);
+        assert_eq!(arena.exprs.capacity(), 450_560);
     }
 
     #[test]
