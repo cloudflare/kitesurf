@@ -15,17 +15,32 @@ use super::{FuncContext, PError, PResult, Parser};
 use crate::atom::Atom;
 use crate::error::Span;
 
-pub(super) const MIN_PREPARSE_SOURCE: usize = 131_072;
+pub(super) const MIN_PREPARSE_SOURCE: usize = 98_304;
+pub(super) const MIN_PREPARSE_INDIRECT_EVAL_SOURCE: usize = 8_192;
 const LARGE_PREPARSE_MIN_BYTES: u32 = 64;
 
 #[inline]
-pub(crate) fn effective_min_bytes(min: u32, source_len: usize) -> u32 {
+pub(crate) fn effective_min_bytes(min: u32, source_len: usize, in_indirect_eval: bool) -> u32 {
+    let min_source = if in_indirect_eval {
+        MIN_PREPARSE_INDIRECT_EVAL_SOURCE
+    } else {
+        MIN_PREPARSE_SOURCE
+    };
     if min <= 1 {
         min
-    } else if source_len < MIN_PREPARSE_SOURCE {
+    } else if source_len < min_source {
         0
     } else {
         min.min(LARGE_PREPARSE_MIN_BYTES)
+    }
+}
+
+#[inline]
+pub(crate) fn rules_min_bytes(rules: &super::EvalRules, source_len: usize) -> u32 {
+    if rules.decode_surrogates {
+        0
+    } else {
+        effective_min_bytes(rules.preparse_min_bytes, source_len, rules.in_indirect_eval)
     }
 }
 
@@ -95,25 +110,12 @@ fn find_block_comment_start(bytes: &[u8], star_pos: usize) -> Option<usize> {
     None
 }
 
-/// Returns true when the token at `start` is immediately preceded by `(` (skipping whitespace).
-pub(crate) fn preceded_by_lparen(source: &str, start: u32) -> bool {
-    let bytes = source.as_bytes();
-    let mut i = start as usize;
-    while i > 0 {
-        i -= 1;
-        match bytes[i] {
-            b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c => continue,
-            b'/' if i > 0 && bytes[i - 1] == b'*' => {
-                let Some(open) = find_block_comment_start(bytes, i - 1) else {
-                    return false;
-                };
-                i = open;
-            }
-            b'(' | b'!' => return true,
-            _ => return false,
-        }
-    }
-    false
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrevPunct {
+    Immediate,
+    NumericColon,
+    ColonOrComma,
+    Other,
 }
 
 fn skip_trivia_back(bytes: &[u8], mut i: usize) -> usize {
@@ -150,13 +152,8 @@ fn find_webpack_string_open(bytes: &[u8], close: usize, quote: u8) -> Option<usi
 }
 
 #[optimize(size)]
-fn preceded_by_webpack_prop_colon(source: &str, start: u32) -> bool {
-    let bytes = source.as_bytes();
-    let i = skip_trivia_back(bytes, start as usize);
-    if i == 0 || bytes[i - 1] != b':' {
-        return false;
-    }
-    let end = skip_trivia_back(bytes, i - 1);
+fn is_webpack_prop_before_colon(bytes: &[u8], colon: usize) -> bool {
+    let end = skip_trivia_back(bytes, colon);
     if end == 0 {
         return false;
     }
@@ -178,6 +175,50 @@ fn preceded_by_webpack_prop_colon(source: &str, start: u32) -> bool {
     };
     let before = skip_trivia_back(bytes, key_start);
     before > 0 && matches!(bytes[before - 1], b'{' | b',')
+}
+
+#[cfg(test)]
+fn preceded_by_webpack_prop_colon(source: &str, start: u32) -> bool {
+    let bytes = source.as_bytes();
+    let i = skip_trivia_back(bytes, start as usize);
+    if i == 0 || bytes[i - 1] != b':' {
+        return false;
+    }
+    is_webpack_prop_before_colon(bytes, i - 1)
+}
+
+fn prev_punct_before_fn(source: &str, start: u32) -> PrevPunct {
+    let bytes = source.as_bytes();
+    let mut i = start as usize;
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c => continue,
+            b'/' if i > 0 && bytes[i - 1] == b'*' => {
+                let Some(open) = find_block_comment_start(bytes, i - 1) else {
+                    return PrevPunct::Other;
+                };
+                i = open;
+            }
+            b'(' | b'!' => return PrevPunct::Immediate,
+            b',' => return PrevPunct::ColonOrComma,
+            b':' => {
+                return if is_webpack_prop_before_colon(bytes, i) {
+                    PrevPunct::NumericColon
+                } else {
+                    PrevPunct::ColonOrComma
+                };
+            }
+            _ => return PrevPunct::Other,
+        }
+    }
+    PrevPunct::Other
+}
+
+#[cfg(test)]
+/// Returns true when the token at `start` is immediately preceded by `(` (skipping whitespace).
+pub(crate) fn preceded_by_lparen(source: &str, start: u32) -> bool {
+    prev_punct_before_fn(source, start) == PrevPunct::Immediate
 }
 
 #[inline]
@@ -717,23 +758,27 @@ impl Parser<'_> {
             .len()
             .saturating_sub(self.cur.span.start as usize);
         if min == 0
-            || (min > 1 && self.source.len() < MIN_PREPARSE_SOURCE)
             || self.decode_surrogates
             || is_async
             || is_generator
             || rem < min as usize
-            || preceded_by_lparen(self.source, start)
-            || (min > 1 && preceded_by_webpack_prop_colon(self.source, start))
             || !self.at_punct(Punct::LBrace)
             || self.has_dynamic
             || self.has_with
             || self.has_direct_eval
             || self.has_private
+        {
+            let (body, strict, span) = self.parse_function_body_block()?;
+            return Ok((body, strict, span, false, false));
+        }
+        let prev = prev_punct_before_fn(self.source, start);
+        if prev == PrevPunct::Immediate
+            || (min > 1 && prev == PrevPunct::NumericColon)
             || !prescan_should_preparse(
                 self.source,
                 self.cur.span.start as usize,
                 min as usize,
-                can_be_iife,
+                can_be_iife && prev != PrevPunct::ColonOrComma,
             )
         {
             let (body, strict, span) = self.parse_function_body_block()?;

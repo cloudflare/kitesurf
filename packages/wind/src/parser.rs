@@ -315,6 +315,7 @@ pub(crate) struct EvalRules {
     pub(crate) skip_lazy_blocks: bool,
     pub(crate) preparse_min_bytes: u32,
     pub(crate) in_direct_eval: bool,
+    pub(crate) in_indirect_eval: bool,
 }
 
 pub(crate) fn parse_script_rules(
@@ -342,15 +343,11 @@ fn parse_script_inner(
     parser.ctx.class_init = rules.class_init;
     parser.ctx.await_reserved |= rules.await_reserved;
     parser.ctx.yield_reserved |= rules.yield_reserved;
+    parser.preparse_min_bytes = preparse::rules_min_bytes(&rules, source.len());
     parser.eval_privates = rules.privates;
     parser.decode_surrogates = rules.decode_surrogates;
     parser.proposals = rules.proposals;
     parser.skip_lazy_blocks = rules.skip_lazy_blocks;
-    parser.preparse_min_bytes = if rules.decode_surrogates {
-        0
-    } else {
-        preparse::effective_min_bytes(rules.preparse_min_bytes, source.len())
-    };
     parser.in_direct_eval = rules.in_direct_eval;
     parser.parse_script_program()
 }

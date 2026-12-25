@@ -570,6 +570,7 @@ pub(crate) fn compile_lazy_entry(
         skip_lazy_blocks: false,
         preparse_min_bytes: 0,
         in_direct_eval: false,
+        in_indirect_eval: false,
     };
     let (parsed, delta) = match span.kind {
         FunctionKind::Method => {

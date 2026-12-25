@@ -757,13 +757,25 @@ globalThis.__module_result = r + ',' + read();";
 
 #[test]
 fn large_source_64_byte_threshold_preparses_64_to_255_byte_bodies() {
-    assert_eq!(super::effective_min_bytes(256, 1000), 0);
+    assert_eq!(super::effective_min_bytes(256, 1000, false), 0);
+    assert_eq!(super::effective_min_bytes(256, 1000, true), 0);
     assert_eq!(
-        super::effective_min_bytes(256, super::MIN_PREPARSE_SOURCE),
+        super::effective_min_bytes(256, super::MIN_PREPARSE_INDIRECT_EVAL_SOURCE, false),
+        0
+    );
+    assert_eq!(
+        super::effective_min_bytes(256, super::MIN_PREPARSE_INDIRECT_EVAL_SOURCE, true),
         64
     );
-    assert_eq!(super::effective_min_bytes(1, 10), 1);
-    assert_eq!(super::effective_min_bytes(0, super::MIN_PREPARSE_SOURCE), 0);
+    assert_eq!(
+        super::effective_min_bytes(256, super::MIN_PREPARSE_SOURCE, false),
+        64
+    );
+    assert_eq!(super::effective_min_bytes(1, 10, false), 1);
+    assert_eq!(
+        super::effective_min_bytes(0, super::MIN_PREPARSE_SOURCE, false),
+        0
+    );
     let pad = " ".repeat(super::MIN_PREPARSE_SOURCE);
     let src = format!(
         "{pad}function tiny(x) {{ return x + 1; }}
@@ -784,6 +796,53 @@ tiny(9) + mid(10) - 10"
     engine.realm_mut().vm.enable_lazy_compilation(256);
     assert_eq!(engine.eval_script(&src).expect("run"), "30");
     assert!(engine.realm().vm.lazy_run_stats().1 >= 1);
+}
+
+#[test]
+fn indirect_eval_preparses_at_8kib_and_colon_comma_iife_falls_back() {
+    let pad = " ".repeat(super::MIN_PREPARSE_INDIRECT_EVAL_SOURCE);
+    let fill = "/* padding padding padding padding padding padding padding */";
+    let src = format!(
+        "{pad}var obj = {{ unused: function(x) {{ let a = x + 1; {fill} return a + 2; }}, iife: function() {{ let b = 20; {fill} return b + 1; }}() }}; function applySecond(a, f) {{ return f(a); }} var r1 = applySecond(5, function(v) {{ let c = v * 2; {fill} return c + 1; }}); var r2 = (0, function() {{ let d = 7; {fill} return d; }}()); obj.iife + obj.unused(10) + r1 + r2"
+    );
+    let mut atoms = AtomTable::new();
+    let rules = EvalRules {
+        preparse_min_bytes: 256,
+        in_indirect_eval: false,
+        ..Default::default()
+    };
+    let prog = parse_direct_eval(&src, &mut atoms, false, rules).expect("parse eager");
+    assert_eq!(prog.arena.functions.len(), 5);
+    for f in &prog.arena.functions {
+        assert!(!f.lazy.has(LazyBits::PREPARSED));
+    }
+    let mut atoms = AtomTable::new();
+    let rules = EvalRules {
+        preparse_min_bytes: 256,
+        in_indirect_eval: true,
+        ..Default::default()
+    };
+    let prog = parse_direct_eval(&src, &mut atoms, false, rules).expect("parse indirect");
+    assert_eq!(prog.arena.functions.len(), 5);
+    for i in [0, 3] {
+        let f = &prog.arena.functions[i];
+        assert!(f.lazy.has(LazyBits::PREPARSED), "function {i}");
+        assert!(f.body.is_empty(), "function {i}");
+    }
+    for i in [1, 2, 4] {
+        let f = &prog.arena.functions[i];
+        assert!(!f.lazy.has(LazyBits::PREPARSED), "function {i}");
+        assert!(!f.body.is_empty(), "function {i}");
+    }
+    let mut engine = crate::Engine::new().expect("engine");
+    engine.realm_mut().vm.enable_lazy_compilation(256);
+    assert_eq!(
+        engine
+            .eval_script(&format!("(0, eval)({src:?})"))
+            .expect("run"),
+        "52"
+    );
+    assert!(engine.realm().vm.lazy_run_stats().1 >= 2);
 }
 
 #[test]
