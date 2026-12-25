@@ -7,7 +7,7 @@
 use wave_dom::NodeId;
 
 use super::dirty::Marks;
-use super::record::{Chunks, ParagraphRecord, NO_RECORD, RECORD_DEAD};
+use super::record::{Chunks, ParagraphRecord, NO_RECORD, RECORD_ANONYMOUS, RECORD_DEAD};
 use super::walk::Records;
 
 /// Multiplicative hash for the paragraph's first node.
@@ -48,9 +48,25 @@ pub(super) struct Kept {
     pub(super) miss: [u32; 10],
 }
 
+/// A block in a split inline finishes inside `try_range` before `visit` applies its wrapper, so
+/// replaying its range would leave a parent cycle.
+fn drop_split_wrapper_ranges(records: &mut Records) {
+    let blocks = &records.blocks;
+    records.reuse.saved.entries_mut().retain(|&(id, _)| {
+        let Some(block) = blocks.get(id) else {
+            return true;
+        };
+        let Some(parent) = blocks.get(block.parent) else {
+            return true;
+        };
+        parent.flags & RECORD_ANONYMOUS == 0 || parent.node != block.node
+    });
+}
+
 impl Kept {
     /// Keep the original block links and geometry for clean subtree copies.
-    pub(super) fn start(&mut self, records: Records, generation: u32) {
+    pub(super) fn start(&mut self, mut records: Records, generation: u32) {
+        drop_split_wrapper_ranges(&mut records);
         self.consumed.clear();
         if records.paragraphs.chunks_len() > FREE_CHUNKS {
             self.consumed
