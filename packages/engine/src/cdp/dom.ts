@@ -220,7 +220,11 @@ export const domDomain = defineDomain("DOM", {
 
     "DOM.requestNode": async ({ ctx, target, session, ps }, req) => {
       const objectId = req.params!.objectId;
-      const nodeId = objectId.startsWith("node:") ? Number(objectId.slice(5)) || 0 : 0;
+      let nodeId = objectId.startsWith("node:") ? Number(objectId.slice(5)) || 0 : 0;
+      if (ps && nodeId === 0 && objectId) {
+        const reply = await session.call.describeNode({ objectId });
+        nodeId = reply.node?.nodeId ?? 0;
+      }
       if (ps && nodeId > 0) await pushNodePaths(ctx, target, session, req.sessionId, [nodeId]);
       return { nodeId };
     },

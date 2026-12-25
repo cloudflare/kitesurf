@@ -9,6 +9,7 @@ import type { DispatchCtx } from "../src/cdp/dispatch";
 
 const STRING_ENV_KEYS = [
   "KITESURF_NATIVE_EVAL",
+  "KITESURF_DROP_V8",
   "KITESURF_RESOURCE_DRAIN_QUIET_TURNS",
   "KITESURF_PAGE_CPU_MS_CAP",
   "KITESURF_PAGE_WALL_MS_CAP",

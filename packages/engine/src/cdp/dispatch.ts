@@ -73,6 +73,7 @@ export interface DispatchCtx {
     LOADER: WorkerLoader;
     FONT_ASSETS: Fetcher;
     KITESURF_NATIVE_EVAL?: string;
+    KITESURF_DROP_V8?: string;
     KITESURF_RESOURCE_DRAIN_QUIET_TURNS?: string;
     KITESURF_LAG_WATCHDOG?: string;
     // Per-page-isolate deployment budgets: CPU cap on LOADER.load,

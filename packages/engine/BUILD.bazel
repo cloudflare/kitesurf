@@ -179,6 +179,7 @@ js_run_binary(
         ":assets",
         ":srcs",
         "//packages/renderer-core:wasm_pkg",
+        "//packages/wave-wind:dist_files",
     ],
     out_dirs = ["dist"],
     args = ["prepare", "--dist", bin_relative("packages/engine/dist")],
@@ -206,6 +207,7 @@ host_run(
         "//packages/page-renderer:pkg",
         "//packages/page-script:pkg",
         "//packages/renderer-core:wasm_pkg",
+        "//packages/wave-wind:dist_files",
         "//packages/worker-script:pkg",
     ],
     tool = ":dev_build_tool",
@@ -330,6 +332,7 @@ js_test(
         "//packages/core/pkg:pkg",
         "//packages/page-script:srcs",
         "//packages/renderer-core:wasm_pkg",
+        "//packages/wave-wind:dist_files",
         "//packages/worker-script:srcs",
     ] + glob(["test/*.ts"]),
     entry_point = "//scripts:vitest_bazel",
@@ -358,6 +361,7 @@ _TYPES_DATA = [
     "//packages/engine/test/e2e:ts_srcs",
     "//packages/page-script:srcs",
     "//packages/renderer-core:wasm_pkg",
+    "//packages/wave-wind:dist_files",
 ] + glob(["test/**"], exclude = ["**/worker-configuration.d.ts"])
 
 tsc_test(

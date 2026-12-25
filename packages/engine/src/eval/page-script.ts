@@ -8,6 +8,8 @@ import type Protocol from "devtools-protocol";
 import { pageIsolateEntry } from "./page-isolate-entry.ts";
 import wasmGlueSource from "../../../core/pkg/kitesurf_core.glue.js";
 import coreWasmModule from "../../../core/pkg/kitesurf_core_bg.wasm";
+import waveWindWasmModule from "../../../wave-wind/dist/wave_wind.wasm";
+import waveWindWorkerSource from "../../../wave-wind/dist/wave_wind_worker.glue.js";
 import { DOM_SHIM_SOURCE } from "@kitesurf/dom-shim";
 import { INTERNAL_STATE_SOURCE, PAGE_SCRIPT_SOURCE } from "@kitesurf/page-script";
 import { plannedStartupFontPaths } from "@kitesurf/page-script/source-scan";
@@ -351,6 +353,7 @@ interface GetOrCreatePageScriptOptions {
   env: {
     LOADER: WorkerLoader;
     KITESURF_NATIVE_EVAL?: string;
+    KITESURF_DROP_V8?: string;
     KITESURF_RESOURCE_DRAIN_QUIET_TURNS?: string;
     KITESURF_LAG_WATCHDOG?: string;
     KITESURF_PAGE_CPU_MS_CAP?: string;
@@ -403,6 +406,29 @@ export function getOrCreatePageScript({
   const tailToken = crypto.randomUUID();
   // Routes Runtime handles and compiled-script ids back to the isolate that minted them.
   const isolateStamp = crypto.randomUUID();
+
+  if (env.KITESURF_DROP_V8 === "1") {
+    return getOrCreateWaveWindPageScript({
+      env,
+      ctx,
+      key,
+      pageOrigin,
+      cookieSiteOrigin,
+      startupInput,
+      attributionHeaders,
+      mainLoaderId,
+      extraHeaders,
+      initTimings,
+      capOverrides,
+      sandboxOutbound,
+      prefetchedStylesheets,
+      wall,
+      name,
+      caps,
+      tailToken,
+      isolateStamp,
+    });
+  }
 
   // HTML reaches navigate over RPC. Embedding it here retains both the literal
   // and generated module source for the page's lifetime; diagnostics need only metadata.
@@ -680,6 +706,119 @@ export const manifest = ${JSON.stringify(wasmBake ? wasmBake.manifest : {})};
     wrapOpen,
   });
   session.isolateStamp = isolateStamp;
+  return session;
+}
+
+// Loads the opt-in wave-wind page isolate (KITESURF_DROP_V8=1) directly, with only its own two
+// modules so no dom-shim, page-script or core wasm enters the isolate.
+function getOrCreateWaveWindPageScript(args: {
+  env: GetOrCreatePageScriptOptions["env"];
+  ctx: SessionContext;
+  key: PageScriptKey;
+  pageOrigin: string;
+  cookieSiteOrigin?: string;
+  startupInput?: Partial<PageScriptStartupInput>;
+  attributionHeaders: Record<string, string>;
+  mainLoaderId: string;
+  extraHeaders: Record<string, string>;
+  initTimings: PageScriptInitTimings | undefined;
+  capOverrides: PageIsolateCapOverrides | undefined;
+  sandboxOutbound: SandboxOutboundOverride;
+  prefetchedStylesheets?: PrefetchedStylesheets | null;
+  wall: () => number;
+  name: string;
+  caps: PageIsolateCaps;
+  tailToken: string;
+  isolateStamp: string;
+}): PageScriptStub {
+  const cx = args.ctx as CtxWithExports;
+  const startupInput = args.startupInput ?? {};
+  const url = typeof startupInput.url === "string" ? startupInput.url : null;
+  const pixelFree = startupInput.pixelFree === true;
+  const outboundProps = {
+    ...localTraceParentProps(),
+    pageOrigin: args.pageOrigin,
+    ...(args.cookieSiteOrigin !== undefined ? { cookieSiteOrigin: args.cookieSiteOrigin } : {}),
+    pageUrl: url ?? undefined,
+    referrerPolicy:
+      typeof startupInput.referrerPolicy === "string" ? startupInput.referrerPolicy : undefined,
+    mainFrameId: args.key.frameId ?? args.key.targetId,
+    mainLoaderId: args.mainLoaderId,
+    extraHeaders: args.extraHeaders,
+    connectionId: args.key.connectionId,
+    cookieKey: args.key.cookieKey ?? "",
+    pixelFree,
+  };
+  const code: WorkerLoaderWorkerCode = {
+    compatibilityDate: PAGE_SCRIPT_COMPAT_DATE,
+    ...pageScriptCompatOptions(args.env),
+    mainModule: "worker.js",
+    modules: {
+      "worker.js": waveWindWorkerSource,
+      "wave_wind.wasm": { wasm: waveWindWasmModule },
+    },
+    env: { KS_ISOLATE_STAMP: args.isolateStamp },
+    globalOutbound: args.sandboxOutbound.loaded(outboundProps),
+    tails: [
+      cx.exports.PageScriptTail({
+        props: {
+          scriptName: args.name,
+          pageDomain: hostnameOf(url ?? ""),
+          ksErrToken: args.tailToken,
+          sessionId: args.key.connectionId,
+        },
+      }),
+      ...attributionTails(cx.exports, args.attributionHeaders, "kitesurf-page-script"),
+    ],
+    limits: { cpuMs: args.caps.cpuMs, subRequests: PAGE_SCRIPT_SUBREQUEST_CAP },
+  };
+  const props: PageScriptProps = {
+    KS_TAIL_TOKEN: args.tailToken,
+    KS_ISOLATE_STAMP: args.isolateStamp,
+  };
+  const entrypoint = loadPageScriptDirect(args.env.LOADER, code, props);
+  const tracer = args.env.HOST_TRACER;
+  const spanWrap = tracer
+    ? (open: () => Promise<RpcSessionCallable>) =>
+        traceSpan(tracer, "init.ws_upgrade", () => open())
+    : undefined;
+  const wrapOpen = args.initTimings
+    ? async (open: () => Promise<RpcSessionCallable>) => {
+        const t0 = args.wall();
+        try {
+          return await (spanWrap ? spanWrap(open) : open());
+        } finally {
+          args.initTimings!.wsUpgradeMs = args.wall() - t0;
+        }
+      }
+    : spanWrap;
+  const outboundHandle = args.sandboxOutbound.session(outboundProps);
+  const outbound: SessionOutbound = args.prefetchedStylesheets
+    ? async (req) => {
+        const hit = args.prefetchedStylesheets!.take(req);
+        if (hit) {
+          const resp = await hit;
+          if (resp) return resp;
+        }
+        return outboundHandle.outbound(req);
+      }
+    : outboundHandle.outbound;
+  const cancelOutboundBodies = args.prefetchedStylesheets
+    ? (reason?: string) => {
+        args.prefetchedStylesheets!.cancel();
+        outboundHandle.cancelBodies(reason);
+      }
+    : outboundHandle.cancelBodies;
+  const session = openPageScriptRpcSession(entrypoint, {
+    now: makeWallClock(args.env),
+    outbound,
+    cancelOutboundBodies,
+    wallCapMs: args.caps.wallMs > 0 ? args.caps.wallMs : undefined,
+    scriptName: args.name,
+    getTraceParent: tracer ? () => tracer.getSpanContext()?.spanId ?? null : undefined,
+    wrapOpen,
+  });
+  session.isolateStamp = args.isolateStamp;
   return session;
 }
 

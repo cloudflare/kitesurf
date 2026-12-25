@@ -26,6 +26,7 @@ const OUTPUTS = [
   { dir: "packages/page-script/dist" },
   { dir: "packages/page-renderer/dist" },
   { dir: "packages/worker-script/dist" },
+  { dir: "packages/wave-wind/dist" },
 ];
 // Empty unless built with --config=devtools. An empty one deletes the source-tree copy instead of
 // staging nothing into it, so `wrangler dev` does not serve an earlier build's DevTools frontend.

@@ -223,6 +223,13 @@ export function engineE2EConfig(opts: EngineE2EOptions): ReturnType<typeof defin
     [...new Set([...((wo.compatibilityFlags as string[] | undefined) ?? []), "experimental"])],
   );
 
+  // Page isolates loaded from wave-wind instead of page-script (KITESURF_DROP_V8=1).
+  const dropV8EngineWorker = engineWorkerOptions(
+    "kitesurf-engine-drop-v8",
+    "kitesurf-engine-drop-v8",
+    { ...engineBindings, KITESURF_DROP_V8: "1" },
+  );
+
   // The same dist under an embedder's host, whose command extension opens tabs on the asking
   // connection. An action that runs one other file (KS_E2E_FILE) does not boot it.
   const only = process.env.KS_E2E_FILE;
@@ -257,6 +264,7 @@ export function engineE2EConfig(opts: EngineE2EOptions): ReturnType<typeof defin
             ENGINE_NO_INSPECTOR: "kitesurf-engine-no-inspector",
             ENGINE_SAME_ORIGIN_INSPECTOR: "kitesurf-engine-same-origin-inspector",
             ENGINE_NATIVE_EVAL: "kitesurf-engine-native-eval",
+            ENGINE_DROP_V8: "kitesurf-engine-drop-v8",
             ...(commandExtensionEngineWorkers.length > 0
               ? { ENGINE_COMMAND_EXTENSION: "kitesurf-engine-command-extension" }
               : {}),
@@ -270,6 +278,7 @@ export function engineE2EConfig(opts: EngineE2EOptions): ReturnType<typeof defin
             noInspectorEngineWorker as never,
             sameOriginInspectorEngineWorker as never,
             nativeEvalEngineWorker as never,
+            dropV8EngineWorker as never,
             ...(commandExtensionEngineWorkers as never[]),
             ...(extraEngineWorkers as never[]),
             fixturesWorker as never,

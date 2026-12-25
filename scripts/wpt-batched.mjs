@@ -403,6 +403,8 @@ function spawnEngine(set, i, port) {
   // Clear port-scoped state to avoid SQLite contention and stale WAL/cache data.
   rmSync(persistDir, { recursive: true, force: true });
   const inspector = String(INSPECTOR_PORT + set.range + i);
+  const dropV8Args =
+    process.env.KITESURF_DROP_V8 === "1" ? ["--var", "KITESURF_DROP_V8:1"] : [];
   const child =
     opts.engineLauncher === "miniflare"
       ? spawn(
@@ -418,6 +420,7 @@ function spawnEngine(set, i, port) {
             opts.engineDist,
             "--v8-flags",
             opts.v8Flags,
+            ...dropV8Args,
           ],
           { cwd: ROOT, stdio: ["ignore", logFd, logFd], detached: true, env: process.env },
         )
@@ -434,6 +437,7 @@ function spawnEngine(set, i, port) {
             inspector,
             "--persist-to",
             persistDir,
+            ...dropV8Args,
           ],
           { cwd: ENGINE_CWD, stdio: ["ignore", logFd, logFd], detached: true, env: process.env },
         );

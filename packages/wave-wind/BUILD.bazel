@@ -3,7 +3,7 @@ load("//bazel:executors.bzl", "RUST", "RUST_LTO")
 load("//bazel:rust_checks.bzl", "rust_comments_test", "rust_lint_tests", "rust_nesting_test")
 
 exports_files(
-    ["Cargo.toml", "shell.js"],
+    ["Cargo.toml", "shell.js", "worker.js"],
     visibility = ["//:__pkg__"],
 )
 
@@ -141,6 +141,30 @@ PY
         "@python_3_11//:python3",
         "@python_3_11//:files",
     ],
+    visibility = ["//visibility:public"],
+)
+
+# Stages the wasm and the drop-v8 worker source as a text-imported `.glue.js` module for the engine.
+genrule(
+    name = "dist",
+    srcs = [":wave_wind_wasm", "worker.js"],
+    outs = [
+        "dist/wave_wind.wasm",
+        "dist/wave_wind_worker.glue.js",
+        "dist/wave_wind_worker.glue.d.ts",
+    ],
+    cmd = """
+        mkdir -p $(@D)/dist
+        cp $(location :wave_wind_wasm) $(location dist/wave_wind.wasm)
+        cp $(location worker.js) $(location dist/wave_wind_worker.glue.js)
+        printf '%s\\n' 'declare const value: string;' 'export default value;' > $(location dist/wave_wind_worker.glue.d.ts)
+    """,
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "dist_files",
+    srcs = [":dist"],
     visibility = ["//visibility:public"],
 )
 

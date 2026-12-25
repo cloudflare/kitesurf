@@ -41,6 +41,7 @@ packages/dom-shim/src/editing/implementation.js
 # Generated renderer-core wasm and glue, and the scene-host wasm staged into
 # the engine public dir. Both come from the wasm build. Cargo.lock IS committed.
 packages/renderer-core/pkg/
+packages/wave-wind/dist/
 packages/engine/public/rbi/
 # The DevTools frontend that `--config=devtools` stages (packages/engine:bundle_devtools).
 packages/engine/public/inspector/
