@@ -14,8 +14,8 @@ use smallvec::SmallVec;
 
 use crate::atom::AtomTable;
 use crate::cascade::apply::{
-    apply_declarations_with_scratch, is_flex_grid, ColdApplyState, CustomAtoms, ResolveEnv,
-    WinnerDecl,
+    apply_declarations_with_scratch, is_flex_grid, src_handle, ColdApplyState, CustomAtoms,
+    ResolveEnv, WinnerEntry, WinnerSources, SRC_EAGER, SRC_HINT, SRC_INLINE, SRC_LAZY,
 };
 pub use crate::cascade::rule_index::{build_rule_index, build_rule_index_with_presence};
 use crate::cascade::rule_index::{
@@ -481,6 +481,7 @@ struct Resolver<'a, D: DomView> {
     lazy_decls: Vec<IndexedDecl>,
     lazy_ranges: Vec<(u32, u32)>,
     lazy_custom_names: Vec<String>,
+    winners: Vec<WinnerEntry>,
     custom_atoms: CustomAtoms,
     scratch_shorthand: Vec<ExpandedDecl>,
     tag_buf: String,
@@ -549,6 +550,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             lazy_decls: Vec::new(),
             lazy_ranges: Vec::new(),
             lazy_custom_names: Vec::new(),
+            winners: Vec::new(),
             custom_atoms: CustomAtoms::default(),
             scratch_shorthand: Vec::new(),
             tag_buf: String::new(),
@@ -1555,7 +1557,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 index.custom_names.len() as u32,
             )
         });
-        let mut winners: Winners<'_> = SmallVec::new();
+        self.winners.clear();
         let lazy_decls: &[IndexedDecl] = &self.lazy_decls;
         let lazy_ranges: &[(u32, u32)] = &self.lazy_ranges;
         let rules = index.rules.as_slice();
@@ -1567,7 +1569,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
             let layer_rank = rule.layer_rank;
             let specificity = rule.selector.specificity;
             let source_order = rule.source_order;
-            for decl in rule_decl_slice_for(index, rule, lazy_decls, lazy_ranges, idx as usize) {
+            let base = rule_decl_src_base(rule, lazy_ranges, idx as usize);
+            let decls = rule_decl_slice_for(index, rule, lazy_decls, lazy_ranges, idx as usize);
+            for (i, decl) in decls.iter().enumerate() {
                 let key = CascadeKey::new(
                     origin,
                     decl.important,
@@ -1576,31 +1580,36 @@ impl<'a, D: DomView> Resolver<'a, D> {
                     specificity,
                     source_order,
                 );
-                push_winner(&mut winners, key, decl);
+                push_winner(&mut self.winners, key, base.wrapping_add(i as u32), decl);
             }
         }
-        for (order, (property, value)) in self.hints.iter().enumerate() {
+        for (order, (property, _)) in self.hints.iter().enumerate() {
             let key = simple_key(Origin::PresentationalHint, false, order as u32);
-            winners.push(WinnerDecl {
+            self.winners.push(WinnerEntry {
                 key,
-                property: *property,
-                custom_name: None,
-                custom_id: 0,
-                value: value.as_str(),
-                pending_shorthand: None,
                 compiled: CompiledValue::Raw,
+                src: src_handle(SRC_HINT, order as u32),
+                property: *property,
             });
         }
         if let Some(decls) = inline {
             for (order, decl) in decls.iter().enumerate() {
                 let key = simple_key(Origin::Inline, decl.important, order as u32);
-                push_winner(&mut winners, key, decl);
+                let src = src_handle(SRC_INLINE, order as u32);
+                push_winner(&mut self.winners, key, src, decl);
             }
         }
+        let sources = WinnerSources {
+            eager: &index.decls,
+            lazy: lazy_decls,
+            hints: &self.hints,
+            inline: inline.unwrap_or(&[]),
+        };
         let resolved = apply_declarations_with_scratch(
             parent_style,
             parent_flex_grid,
-            &mut winners,
+            &mut self.winners,
+            &sources,
             env,
             limits,
             &index.properties,
@@ -1612,7 +1621,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
             },
             &mut self.custom_atoms,
         );
-        drop(winners);
+        if self.winners.capacity() > WINNERS_CAP {
+            self.winners = Vec::new();
+        }
         if self.expanded.capacity() > 256 {
             self.expanded = Vec::new();
         }
@@ -1922,18 +1933,21 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 self.ensure_rule_decls(idx as usize);
             }
         }
-        let mut winners: Winners<'_> = SmallVec::new();
+        self.winners.clear();
         let lazy_decls: &[IndexedDecl] = &self.lazy_decls;
         let lazy_ranges: &[(u32, u32)] = &self.lazy_ranges;
         for &(idx, hops) in &matched {
             let Some(rule) = index.rules.get(idx as usize) else {
                 continue;
             };
-            for decl in rule_decl_slice(index, lazy_decls, lazy_ranges, idx as usize) {
-                push_winner(&mut winners, rule_key(rule, decl, hops), decl);
+            let base = rule_decl_src_base(rule, lazy_ranges, idx as usize);
+            let decls = rule_decl_slice(index, lazy_decls, lazy_ranges, idx as usize);
+            for (i, decl) in decls.iter().enumerate() {
+                let key = rule_key(rule, decl, hops);
+                push_winner(&mut self.winners, key, base.wrapping_add(i as u32), decl);
             }
         }
-        if winners.is_empty() {
+        if self.winners.is_empty() {
             if self.is_restyle {
                 styles
                     .pseudo_styles
@@ -1942,10 +1956,17 @@ impl<'a, D: DomView> Resolver<'a, D> {
             return;
         }
         let (env, limits) = (self.env, self.limits);
+        let sources = WinnerSources {
+            eager: &index.decls,
+            lazy: lazy_decls,
+            hints: &[],
+            inline: &[],
+        };
         let pseudo_id = apply_declarations_with_scratch(
             parent_style,
             parent_flex_grid,
-            &mut winners,
+            &mut self.winners,
+            &sources,
             env,
             limits,
             &index.properties,
@@ -1957,6 +1978,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
             },
             &mut self.custom_atoms,
         );
+        if self.winners.capacity() > WINNERS_CAP {
+            self.winners = Vec::new();
+        }
         styles
             .pseudo_styles
             .insert((node.as_usize() as u32, pseudo), pseudo_id);
@@ -2005,7 +2029,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
 }
 
 type Candidates = SmallVec<[u32; 32]>;
-type Winners<'a> = SmallVec<[WinnerDecl<'a>; 16]>;
+
+/// Winner buffer capacity kept between elements; one huge element frees the rest.
+const WINNERS_CAP: usize = 512;
 
 const PSEUDO_CACHE_SLOTS: usize = 128;
 const ARENA_CAP: usize = 32_768;
@@ -2250,16 +2276,22 @@ fn simple_key(origin: Origin, important: bool, order: u32) -> CascadeKey {
     CascadeKey::new(origin, important, 0, 0, Specificity::ZERO, order)
 }
 
-fn push_winner<'w>(out: &mut Winners<'w>, key: CascadeKey, decl: &'w IndexedDecl) {
-    out.push(WinnerDecl {
+fn push_winner(out: &mut Vec<WinnerEntry>, key: CascadeKey, src: u32, decl: &IndexedDecl) {
+    out.push(WinnerEntry {
         key,
-        property: decl.property,
-        custom_name: None,
-        custom_id: decl.custom_id,
-        value: decl.value.as_str(),
-        pending_shorthand: decl.pending_shorthand,
         compiled: decl.compiled,
+        src,
+        property: decl.property,
     });
+}
+
+/// Encoded `WinnerEntry::src` base for a rule's declarations; mirrors `rule_decl_slice_for`.
+fn rule_decl_src_base(rule: &IndexedRule, lazy_ranges: &[(u32, u32)], rule_idx: usize) -> u32 {
+    let lazy = lazy_ranges.get(rule_idx).filter(|r| r.0 != u32::MAX);
+    match lazy {
+        Some(&(start, _)) => src_handle(SRC_LAZY, start),
+        None => src_handle(SRC_EAGER, rule.decl_start),
+    }
 }
 
 fn rule_passes_presence_with(
@@ -3460,5 +3492,72 @@ mod tests {
             assert_eq!(color_of(&styles, a_b) == red, in_a, "{selector} in .a");
             assert_eq!(color_of(&styles, c_b) == red, in_c, "{selector} in .c");
         }
+    }
+
+    #[test]
+    fn winner_entries_keep_declaration_and_rollback_order() {
+        assert!(std::mem::size_of::<WinnerEntry>() <= 32);
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let tied = element(&mut dom, root, "p", &[]);
+        let layered = element(&mut dom, root, "p", &[("class", "l")]);
+        let plain = element(&mut dom, root, "p", &[("class", "r")]);
+        let css = "p { color: rgb(1, 2, 3); color: rgb(4, 5, 6); } \
+                   @layer base { .l { color: rgb(7, 8, 9); } } \
+                   .l { color: revert-layer; } .r { color: revert-layer; }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(color_of(&styles, tied), Rgba8::rgba(4, 5, 6, 255));
+        assert_eq!(color_of(&styles, layered), Rgba8::rgba(7, 8, 9, 255));
+        assert_eq!(color_of(&styles, plain), Rgba8::BLACK);
+    }
+
+    #[test]
+    fn long_winner_lists_share_one_buffer_between_elements() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let big = element(&mut dom, root, "div", &[("class", "big")]);
+        let small = element(&mut dom, root, "div", &[("class", "small")]);
+        let mut css = String::from(".big { color: rgb(1, 2, 3);");
+        for i in 0..600 {
+            css.push_str(&format!(" margin-top: {i}px;"));
+        }
+        css.push_str(" } .small { color: rgb(4, 5, 6); margin-top: 7px; }");
+        let styles = resolve(&dom, "", &[css.as_str()]);
+        assert_eq!(color_of(&styles, big), Rgba8::rgba(1, 2, 3, 255));
+        assert_eq!(computed(&styles, big).margin[0], LengthPctAuto::Px(599.0));
+        assert_eq!(color_of(&styles, small), Rgba8::rgba(4, 5, 6, 255));
+        assert_eq!(computed(&styles, small).margin[0], LengthPctAuto::Px(7.0));
+    }
+
+    #[test]
+    fn hint_inline_and_pseudo_winners_resolve_through_sources() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let table = element(&mut dom, root, "table", &[]);
+        let cell = element(
+            &mut dom,
+            table,
+            "td",
+            &[
+                ("width", "50%"),
+                ("style", "--pad: 3px; margin-top: 2px; margin-top: 5px"),
+            ],
+        );
+        let css = "td { width: 80px; color: rgb(9, 8, 7); color: rgb(6, 5, 4); } \
+                   td::before { content: \"a\"; color: rgb(1, 1, 1); color: rgb(2, 2, 2); }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(computed(&styles, cell).width, LengthPctAuto::Px(80.0));
+        assert_eq!(color_of(&styles, cell), Rgba8::rgba(6, 5, 4, 255));
+        assert_eq!(computed(&styles, cell).margin[0], LengthPctAuto::Px(5.0));
+        let pool = &styles.pool;
+        let pad = pool.lookup_atom("--pad").expect("pad atom");
+        let custom = computed(&styles, cell).custom_props;
+        assert_eq!(pool.get_custom_prop(custom, pad), Some("3px"));
+        let before = styles
+            .pseudo_style_for(cell.as_usize(), PseudoElement::Before)
+            .expect("before style");
+        let boxed = *styles.pool.get(before);
+        let before_color = styles.pool.paint(boxed.paint).color;
+        assert_eq!(before_color, Rgba8::rgba(2, 2, 2, 255));
     }
 }

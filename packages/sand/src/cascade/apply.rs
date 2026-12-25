@@ -11,6 +11,7 @@ use smallvec::SmallVec;
 
 use crate::atom::AtomId;
 use crate::cascade::rule_index::{contains_substitution, CascadeKey, CompiledValue, CustomNames};
+use crate::cascade::rule_index::IndexedDecl;
 use crate::computed::bg_filters::{
     parse_background_images, parse_clip_path, parse_filter_list, ClipPathSpec,
 };
@@ -58,6 +59,68 @@ pub struct WinnerDecl<'a> {
     pub value: &'a str,
     pub pending_shorthand: Option<&'static str>,
     pub compiled: CompiledValue,
+}
+
+/// One sort entry: cascade key plus a handle to the declaration behind it.
+#[derive(Clone, Copy)]
+pub struct WinnerEntry {
+    pub key: CascadeKey,
+    pub compiled: CompiledValue,
+    /// Arena tag in the top two bits, index in the rest; see [`src_handle`].
+    pub src: u32,
+    pub property: PropertyId,
+}
+
+/// [`WinnerEntry::src`] arena tags; the low 30 bits hold the declaration index.
+pub const SRC_EAGER: u32 = 0;
+pub const SRC_LAZY: u32 = 1 << 30;
+pub const SRC_HINT: u32 = 2 << 30;
+pub const SRC_INLINE: u32 = 3 << 30;
+const SRC_INDEX_MASK: u32 = (1 << 30) - 1;
+
+pub const fn src_handle(kind: u32, index: u32) -> u32 {
+    kind | (index & SRC_INDEX_MASK)
+}
+
+/// The declaration arenas a [`WinnerEntry::src`] selects from.
+pub struct WinnerSources<'a> {
+    pub eager: &'a [IndexedDecl],
+    pub lazy: &'a [IndexedDecl],
+    pub hints: &'a [(PropertyId, String)],
+    pub inline: &'a [IndexedDecl],
+}
+
+impl<'a> WinnerSources<'a> {
+    /// Rebuild the declaration view behind a winner entry.
+    pub fn decl(&self, entry: WinnerEntry) -> Option<WinnerDecl<'a>> {
+        let index = (entry.src & SRC_INDEX_MASK) as usize;
+        let (custom_id, value, pending_shorthand) = match entry.src & !SRC_INDEX_MASK {
+            SRC_HINT => (0, self.hints.get(index)?.1.as_str(), None),
+            kind => {
+                let decl = match kind {
+                    SRC_LAZY => self.lazy.get(index)?,
+                    SRC_INLINE => self.inline.get(index)?,
+                    _ => self.eager.get(index)?,
+                };
+                (decl.custom_id, decl.value.as_str(), decl.pending_shorthand)
+            }
+        };
+        Some(WinnerDecl {
+            key: entry.key,
+            property: entry.property,
+            custom_name: None,
+            custom_id,
+            value,
+            pending_shorthand,
+            compiled: entry.compiled,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct WinnerSet<'w, 'a> {
+    entries: &'w [WinnerEntry],
+    sources: &'w WinnerSources<'a>,
 }
 
 /// Source-text cache of interned font families for one pass's pool; bounded.
@@ -262,20 +325,20 @@ impl<'s> ApplyState<'s> {
     #[inline(never)]
     fn rollback_target<'a>(
         &self,
-        decl: &WinnerDecl<'a>,
-        earlier: &[WinnerDecl<'a>],
+        entry: &WinnerEntry,
+        earlier: WinnerSet<'_, 'a>,
         wide: CssWideKeyword,
         limits: &StyleLimits,
         pool: &StylePool,
         scratch: &mut ApplyScratch<'a>,
     ) -> Option<usize> {
         let physical = resolve_logical_property(
-            decl.property,
+            entry.property,
             self.box_style.writing_mode,
             self.box_style.direction,
         );
-        let ceiling = rollback_ceiling(decl.key, wide);
-        for (candidate_idx, candidate) in earlier.iter().enumerate().rev() {
+        let ceiling = rollback_ceiling(entry.key, wide);
+        for (candidate_idx, candidate) in earlier.entries.iter().enumerate().rev() {
             let below = (candidate.key.origin_band(), candidate.key.layer_key()) < ceiling;
             if !below {
                 continue;
@@ -288,7 +351,10 @@ impl<'s> ApplyState<'s> {
             if target != physical {
                 continue;
             }
-            if resolve_winner_value(candidate, self, limits, pool, scratch).is_none() {
+            let Some(decl) = earlier.sources.decl(*candidate) else {
+                continue;
+            };
+            if resolve_winner_value(&decl, self, limits, pool, scratch).is_none() {
                 continue;
             }
             return Some(candidate_idx);
@@ -455,58 +521,13 @@ struct ApplyScratch<'a> {
     buf: String,
 }
 
-/// Apply all winning declarations for one element and intern the result.
-pub fn apply_declarations<'a>(
-    parent: StyleId,
-    parent_flex_grid: bool,
-    winners: &mut [WinnerDecl<'a>],
-    env: ResolveEnv,
-    limits: &StyleLimits,
-    pool: &mut StylePool,
-) -> StyleId {
-    let registry = PropertyRegistry::default();
-    apply_declarations_with_registry(
-        parent,
-        parent_flex_grid,
-        winners,
-        env,
-        limits,
-        &registry,
-        pool,
-    )
-}
-
-/// Apply declarations with `@property` registrations enforced for custom properties.
-pub fn apply_declarations_with_registry<'a>(
-    parent: StyleId,
-    parent_flex_grid: bool,
-    winners: &mut [WinnerDecl<'a>],
-    env: ResolveEnv,
-    limits: &StyleLimits,
-    registry: &PropertyRegistry,
-    pool: &mut StylePool,
-) -> StyleId {
-    let mut cold = ColdApplyState::default();
-    apply_declarations_with_scratch(
-        parent,
-        parent_flex_grid,
-        winners,
-        env,
-        limits,
-        registry,
-        pool,
-        &mut cold,
-        CustomNames::default(),
-        &mut CustomAtoms::default(),
-    )
-}
-
 /// Apply declarations reusing one caller-owned cold buffer across elements.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_declarations_with_scratch<'a>(
     parent: StyleId,
     parent_flex_grid: bool,
-    winners: &mut [WinnerDecl<'a>],
+    winners: &mut [WinnerEntry],
+    sources: &WinnerSources<'a>,
     env: ResolveEnv,
     limits: &StyleLimits,
     registry: &PropertyRegistry,
@@ -522,6 +543,7 @@ pub(crate) fn apply_declarations_with_scratch<'a>(
     let style = apply_with_state(
         &mut ApplyState::new(parent, parent_flex_grid, pool, cold_scratch),
         winners,
+        sources,
         env,
         limits,
         registry,
@@ -537,7 +559,8 @@ pub(crate) fn apply_declarations_with_scratch<'a>(
 #[allow(clippy::too_many_arguments)]
 fn apply_with_state<'a>(
     state: &mut ApplyState,
-    winners: &mut [WinnerDecl<'a>],
+    winners: &mut [WinnerEntry],
+    sources: &WinnerSources<'a>,
     env: ResolveEnv,
     limits: &StyleLimits,
     registry: &PropertyRegistry,
@@ -557,10 +580,11 @@ fn apply_with_state<'a>(
     if !sorted {
         winners.sort_by_key(|w| w.key);
     }
-    let winners: &[WinnerDecl<'a>] = winners;
+    let entries: &[WinnerEntry] = winners;
+    let set = WinnerSet { entries, sources };
     let mut early_indices: EarlyIndices = SmallVec::new();
     if has_early {
-        collect_early(winners, &mut early_indices);
+        collect_early(set.entries, &mut early_indices);
     }
     if !registry.is_empty() || has_custom_winner {
         let reuse = !registry.is_empty() && !has_custom_winner && parent != StyleId::INITIAL;
@@ -572,35 +596,35 @@ fn apply_with_state<'a>(
         if let Some(cached) = cached {
             state.box_style.custom_props = cached;
         } else {
-            apply_custom_pass(state, winners, limits, registry, pool, names, atoms);
+            apply_custom_pass(state, set, limits, registry, pool, names, atoms);
         }
     }
     if has_early || (state.box_style.flags & FLAG_FONT_SIZE_DEFAULT) != 0 {
-        apply_early_pass(state, winners, &early_indices, env, limits, pool, scratch);
+        apply_early_pass(state, set, &early_indices, env, limits, pool, scratch);
     }
     let env = state.effective_env(env);
-    for (idx, decl) in winners.iter().enumerate() {
-        if decl.property == PropertyId::Custom || is_early_prop(decl.property) {
+    for (idx, entry) in set.entries.iter().enumerate() {
+        if entry.property == PropertyId::Custom || is_early_prop(entry.property) {
             continue;
         }
-        let cursor = WinnerCursor { winners, idx };
-        apply_winner(state, decl, cursor, env, limits, pool, scratch);
+        let cursor = WinnerCursor { set, idx };
+        apply_winner(state, entry, cursor, env, limits, pool, scratch);
     }
     state.finish(pool)
 }
 
 type EarlyIndices = SmallVec<[u32; 4]>;
 
-fn collect_early(winners: &[WinnerDecl<'_>], early: &mut EarlyIndices) {
+fn collect_early(winners: &[WinnerEntry], early: &mut EarlyIndices) {
     early.clear();
-    for (idx, decl) in winners.iter().enumerate() {
-        if is_early_prop(decl.property) {
+    for (idx, entry) in winners.iter().enumerate() {
+        if is_early_prop(entry.property) {
             early.push(idx as u32);
         }
     }
 }
 
-fn scan_winners(winners: &[WinnerDecl<'_>]) -> (bool, bool, bool) {
+fn scan_winners(winners: &[WinnerEntry]) -> (bool, bool, bool) {
     let mut has_custom = false;
     let mut has_early = false;
     let mut sorted = true;
@@ -608,11 +632,11 @@ fn scan_winners(winners: &[WinnerDecl<'_>]) -> (bool, bool, bool) {
     if let Some(mut prev) = iter.next() {
         has_custom = prev.property == PropertyId::Custom;
         has_early = is_early_prop(prev.property);
-        for decl in iter {
-            has_custom |= decl.property == PropertyId::Custom;
-            has_early |= is_early_prop(decl.property);
-            sorted &= prev.key <= decl.key;
-            prev = decl;
+        for entry in iter {
+            has_custom |= entry.property == PropertyId::Custom;
+            has_early |= is_early_prop(entry.property);
+            sorted &= prev.key <= entry.key;
+            prev = entry;
         }
     }
     (has_custom, has_early, sorted)
@@ -758,36 +782,33 @@ fn rollback_ceiling(key: CascadeKey, wide: CssWideKeyword) -> (u8, u16) {
 
 #[derive(Clone, Copy)]
 struct WinnerCursor<'w, 'a> {
-    winners: &'w [WinnerDecl<'a>],
+    set: WinnerSet<'w, 'a>,
     idx: usize,
 }
 
 fn apply_winner<'a>(
     state: &mut ApplyState,
-    decl: &WinnerDecl<'a>,
+    entry: &WinnerEntry,
     cursor: WinnerCursor<'_, 'a>,
     env: ResolveEnv,
     limits: &StyleLimits,
     pool: &mut StylePool,
     scratch: &mut ApplyScratch<'a>,
 ) {
-    let compiled = decl.compiled;
+    let compiled = entry.compiled;
+    // A pending shorthand always compiles to Raw, so it never takes this path.
     let skip_fast = matches!(compiled, CompiledValue::Raw | CompiledValue::RawNoVar);
-    if decl.pending_shorthand.is_none() && !skip_fast {
+    if !skip_fast {
         if let CompiledValue::Wide(wide) = compiled {
             if let Some(target) =
-                apply_wide_or_rollback(state, decl, cursor, wide, limits, pool, scratch)
+                apply_wide_or_rollback(state, entry, cursor, wide, limits, pool, scratch)
             {
-                let next = WinnerCursor {
-                    winners: cursor.winners,
-                    idx: target,
-                };
-                apply_winner_indexed(state, next, env, limits, pool, scratch);
+                apply_winner_indexed(state, cursor, target, env, limits, pool, scratch);
             }
             return;
         }
         let physical = resolve_logical_property(
-            decl.property,
+            entry.property,
             state.box_style.writing_mode,
             state.box_style.direction,
         );
@@ -795,19 +816,21 @@ fn apply_winner<'a>(
             return;
         }
     }
-    apply_winner_slow(state, decl, cursor, env, limits, pool, scratch);
+    apply_winner_slow(state, entry, cursor, env, limits, pool, scratch);
 }
 
 fn apply_winner_indexed<'a>(
     state: &mut ApplyState,
     cursor: WinnerCursor<'_, 'a>,
+    idx: usize,
     env: ResolveEnv,
     limits: &StyleLimits,
     pool: &mut StylePool,
     scratch: &mut ApplyScratch<'a>,
 ) {
-    if let Some(decl) = cursor.winners.get(cursor.idx) {
-        apply_winner(state, decl, cursor, env, limits, pool, scratch);
+    if let Some(entry) = cursor.set.entries.get(idx) {
+        let next = WinnerCursor { idx, ..cursor };
+        apply_winner(state, entry, next, env, limits, pool, scratch);
     }
 }
 
@@ -815,19 +838,22 @@ fn apply_winner_indexed<'a>(
 #[inline(never)]
 fn apply_winner_slow<'a>(
     state: &mut ApplyState,
-    decl: &WinnerDecl<'a>,
+    entry: &WinnerEntry,
     cursor: WinnerCursor<'_, 'a>,
     env: ResolveEnv,
     limits: &StyleLimits,
     pool: &mut StylePool,
     scratch: &mut ApplyScratch<'a>,
 ) {
+    let Some(decl) = cursor.set.sources.decl(*entry) else {
+        return;
+    };
     let physical = resolve_logical_property(
         decl.property,
         state.box_style.writing_mode,
         state.box_style.direction,
     );
-    let Some(resolved) = resolve_winner_value(decl, state, limits, pool, scratch) else {
+    let Some(resolved) = resolve_winner_value(&decl, state, limits, pool, scratch) else {
         apply_wide(state, physical, CssWideKeyword::Unset, pool);
         return;
     };
@@ -840,13 +866,9 @@ fn apply_winner_slow<'a>(
     if let Some(wide) = wide {
         drop(resolved);
         if let Some(target) =
-            apply_wide_or_rollback(state, decl, cursor, wide, limits, pool, scratch)
+            apply_wide_or_rollback(state, entry, cursor, wide, limits, pool, scratch)
         {
-            let next = WinnerCursor {
-                winners: cursor.winners,
-                idx: target,
-            };
-            apply_winner_indexed(state, next, env, limits, pool, scratch);
+            apply_winner_indexed(state, cursor, target, env, limits, pool, scratch);
         }
         return;
     }
@@ -863,7 +885,7 @@ fn apply_winner_slow<'a>(
 #[inline(never)]
 fn apply_wide_or_rollback<'a>(
     state: &mut ApplyState,
-    decl: &WinnerDecl<'a>,
+    entry: &WinnerEntry,
     cursor: WinnerCursor<'_, 'a>,
     wide: CssWideKeyword,
     limits: &StyleLimits,
@@ -871,14 +893,17 @@ fn apply_wide_or_rollback<'a>(
     scratch: &mut ApplyScratch<'a>,
 ) -> Option<usize> {
     let physical = resolve_logical_property(
-        decl.property,
+        entry.property,
         state.box_style.writing_mode,
         state.box_style.direction,
     );
     match wide {
         CssWideKeyword::Revert | CssWideKeyword::RevertLayer => {
-            let earlier = cursor.winners.get(..cursor.idx).unwrap_or_default();
-            match state.rollback_target(decl, earlier, wide, limits, pool, scratch) {
+            let earlier = WinnerSet {
+                entries: cursor.set.entries.get(..cursor.idx).unwrap_or_default(),
+                sources: cursor.set.sources,
+            };
+            match state.rollback_target(entry, earlier, wide, limits, pool, scratch) {
                 Some(target) => Some(target),
                 None => {
                     apply_wide(state, physical, CssWideKeyword::Unset, pool);
@@ -1022,7 +1047,7 @@ impl CustomAtoms {
 #[inline(never)]
 fn apply_custom_pass<'a>(
     state: &mut ApplyState,
-    winners: &[WinnerDecl<'a>],
+    set: WinnerSet<'_, 'a>,
     limits: &StyleLimits,
     registry: &PropertyRegistry,
     pool: &mut StylePool,
@@ -1046,8 +1071,9 @@ fn apply_custom_pass<'a>(
             }
         }
     }
-    let is_custom = |decl: &&WinnerDecl<'_>| decl.property == PropertyId::Custom;
-    if winners
+    let is_custom = |entry: &&WinnerEntry| entry.property == PropertyId::Custom;
+    if set
+        .entries
         .iter()
         .filter(is_custom)
         .nth(CUSTOM_VIEW_MIN)
@@ -1055,7 +1081,10 @@ fn apply_custom_pass<'a>(
     {
         pool.open_custom_prop_view(state.box_style.custom_props);
     }
-    for decl in winners.iter().filter(is_custom) {
+    for entry in set.entries.iter().filter(is_custom) {
+        let Some(decl) = set.sources.decl(*entry) else {
+            continue;
+        };
         let slow_name = decl.custom_name;
         let Some(name) = slow_name.or_else(|| names.get(decl.custom_id)) else {
             continue;
@@ -1144,7 +1173,7 @@ fn apply_typed_custom(
 #[inline(never)]
 fn apply_early_pass<'a>(
     state: &mut ApplyState,
-    winners: &[WinnerDecl<'a>],
+    set: WinnerSet<'_, 'a>,
     early_indices: &[u32],
     env: ResolveEnv,
     limits: &StyleLimits,
@@ -1153,14 +1182,14 @@ fn apply_early_pass<'a>(
 ) {
     for &raw_idx in early_indices {
         let idx = raw_idx as usize;
-        let Some(decl) = winners.get(idx) else {
+        let Some(entry) = set.entries.get(idx) else {
             continue;
         };
-        if apply_early_compiled(state, decl, env, pool) {
+        if apply_early_compiled(state, entry, env, pool) {
             continue;
         }
-        let cursor = WinnerCursor { winners, idx };
-        apply_winner(state, decl, cursor, env, limits, pool, scratch);
+        let cursor = WinnerCursor { set, idx };
+        apply_winner(state, entry, cursor, env, limits, pool, scratch);
     }
     if state.box_style.flags & FLAG_FONT_SIZE_DEFAULT != 0 {
         let pure_monospace = state.box_style.generic_family == GenericFamily::Monospace
@@ -1175,14 +1204,11 @@ fn apply_early_pass<'a>(
 
 fn apply_early_compiled(
     state: &mut ApplyState,
-    decl: &WinnerDecl<'_>,
+    entry: &WinnerEntry,
     env: ResolveEnv,
     pool: &StylePool,
 ) -> bool {
-    if decl.pending_shorthand.is_some() {
-        return false;
-    }
-    match (decl.property, decl.compiled) {
+    match (entry.property, entry.compiled) {
         (PropertyId::WritingMode, CompiledValue::WritingMode(wm)) => {
             state.box_style.writing_mode = wm;
             true
@@ -2882,9 +2908,11 @@ fn apply_column_width(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cascade::rule_index::Origin;
     use crate::cascade::{resolve_document, DocumentStyles};
     use crate::computed::{ClearSide, Direction, TextWrapStyle};
     use crate::dom::{DefaultFontMetrics, DefaultMediaEnv, DomView, TestDom};
+    use crate::selectors::Specificity;
 
     fn style(css: &str) -> (DocumentStyles, StyleId, ComputedBox) {
         let mut dom = TestDom::new();
@@ -3210,5 +3238,63 @@ mod tests {
         assert_eq!(state.cold.font_families.len(), FONT_FAMILY_CACHE_MAX);
         let last = pool.font_families(state.box_style.font_family);
         assert_eq!(last, ["Font39".to_owned()].as_slice());
+    }
+
+    fn indexed(property: PropertyId, value: &str) -> IndexedDecl {
+        IndexedDecl {
+            property,
+            custom_id: 7,
+            value: value.to_owned(),
+            important: false,
+            pending_shorthand: None,
+            compiled: CompiledValue::Raw,
+        }
+    }
+
+    fn winner(src: u32, property: PropertyId) -> WinnerEntry {
+        WinnerEntry {
+            key: CascadeKey::new(Origin::Author, false, 0, 0, Specificity::ZERO, 0),
+            compiled: CompiledValue::Raw,
+            src,
+            property,
+        }
+    }
+
+    #[test]
+    fn winner_entry_stays_compact_and_resolves_every_arena() {
+        assert!(std::mem::size_of::<WinnerEntry>() <= 32);
+        let eager = [indexed(PropertyId::Color, "red")];
+        let lazy = [indexed(PropertyId::Width, "10px")];
+        let inline = [indexed(PropertyId::MarginTop, "1px")];
+        let hints = [(PropertyId::Width, "50%".to_owned())];
+        let sources = WinnerSources {
+            eager: &eager,
+            lazy: &lazy,
+            hints: &hints,
+            inline: &inline,
+        };
+        let cases = [
+            (src_handle(SRC_EAGER, 0), PropertyId::Color, "red", 7),
+            (src_handle(SRC_LAZY, 0), PropertyId::Width, "10px", 7),
+            (src_handle(SRC_HINT, 0), PropertyId::Width, "50%", 0),
+            (src_handle(SRC_INLINE, 0), PropertyId::MarginTop, "1px", 7),
+        ];
+        for (src, property, value, custom_id) in cases {
+            let decl = sources
+                .decl(winner(src, property))
+                .expect("source resolves");
+            assert_eq!(decl.property, property);
+            assert_eq!(decl.value, value);
+            assert_eq!(decl.custom_id, custom_id);
+        }
+        let out_of_range = [
+            src_handle(SRC_EAGER, 1),
+            src_handle(SRC_LAZY, 1),
+            src_handle(SRC_HINT, 1),
+            src_handle(SRC_INLINE, 1),
+        ];
+        for src in out_of_range {
+            assert!(sources.decl(winner(src, PropertyId::Color)).is_none());
+        }
     }
 }
