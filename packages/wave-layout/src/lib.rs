@@ -626,6 +626,9 @@ thread_local! {
 /// Columns lay their text out as one strip before they cut it, so its place there does not say
 /// whether it ends up near the screen. Laying them out again keeps all of it shaped.
 const ALL_ROWS: (f32, f32) = (f32::NEG_INFINITY, f32::INFINITY);
+/// Viewports of height and lines past which a horizontal inline root is giant.
+const GIANT_MIN_VIEWPORTS: f32 = 4.0;
+const GIANT_MIN_LINES: usize = 256;
 
 /// Dead line bytes that print eviction lets pile up before compacting line storage.
 const PRINT_COMPACT_BYTES: usize = 4 * 1024 * 1024;
@@ -1079,7 +1082,7 @@ impl LayoutEngine {
                     self.last_viewport = viewport_key;
                     self.last_quirks = quirks;
                     self.restore_scroll_offsets(doc, page_scroll);
-                    self.ensure_visible_inline_shaped(doc, text);
+                    self.ensure_visible_inline_shaped_after_layout(doc, text);
                     // The reshape fills the prepared cache with the whole paragraph, and no sweep
                     // pass reads it before the next clear.
                     self.cache.clear();
@@ -1667,6 +1670,24 @@ impl LayoutEngine {
         doc: &Document,
         text: &mut TextContext,
     ) -> usize {
+        self.ensure_visible_inline_shaped_inner(doc, text, false)
+    }
+
+    /// Shape visible text after a layout, deferring a giant paragraph to its first paint or read.
+    fn ensure_visible_inline_shaped_after_layout(
+        &mut self,
+        doc: &Document,
+        text: &mut TextContext,
+    ) -> usize {
+        self.ensure_visible_inline_shaped_inner(doc, text, true)
+    }
+
+    fn ensure_visible_inline_shaped_inner(
+        &mut self,
+        doc: &Document,
+        text: &mut TextContext,
+        skip_giant: bool,
+    ) -> usize {
         let view = TextView {
             scroll: self.scroll.clone(),
             keep_extent: self.inline_keep_extent,
@@ -1685,9 +1706,12 @@ impl LayoutEngine {
             let mut candidates = Vec::new();
             let mut cut_columns = FxHashSet::default();
             self.collect_cached_candidates(&mut cache, &mut cut_columns, &mut candidates);
+            let skipped = skip_giant && self.defer_giant_candidates(&mut candidates);
             if candidates.is_empty() {
                 self.evicted_inlines = Some(cache);
-                self.shaped_view = Some(view);
+                if !skipped {
+                    self.shaped_view = Some(view);
+                }
                 return 0;
             }
             self.shaped_view = None;
@@ -1701,7 +1725,9 @@ impl LayoutEngine {
             if is_valid && !pending {
                 cache.remove_ids(&freed);
                 self.evicted_inlines = Some(cache);
-                self.shaped_view = Some(view);
+                if !skipped {
+                    self.shaped_view = Some(view);
+                }
                 return reshaped;
             }
             if reshaped == 0 {
@@ -1711,9 +1737,12 @@ impl LayoutEngine {
         let mut cut_columns = FxHashSet::default();
         let mut candidates = Vec::new();
         let mut cache = self.collect_tree_evicted(&mut cut_columns, &mut candidates);
+        let skipped = skip_giant && self.defer_giant_candidates(&mut candidates);
         if candidates.is_empty() {
             self.evicted_inlines = Some(cache);
-            self.shaped_view = Some(view);
+            if !skipped {
+                self.shaped_view = Some(view);
+            }
             return 0;
         }
         self.shaped_view = None;
@@ -1727,9 +1756,43 @@ impl LayoutEngine {
         if is_valid && !pending {
             cache.remove_ids(&freed);
             self.evicted_inlines = Some(cache);
-            self.shaped_view = Some(view);
+            if !skipped {
+                self.shaped_view = Some(view);
+            }
         }
         reshaped
+    }
+
+    /// Drop giant reshapes from `candidates`, telling whether one was dropped.
+    fn defer_giant_candidates(&self, candidates: &mut Vec<ReshapeCandidate>) -> bool {
+        let before = candidates.len();
+        candidates.retain(|candidate| !self.is_giant_inline(candidate.id));
+        candidates.len() != before
+    }
+
+    /// Whether `id` is a horizontal inline root tall enough to cost more than its band.
+    fn is_giant_inline(&self, id: FragmentId) -> bool {
+        let Some(fragment) = self.fragments.get(id) else {
+            return false;
+        };
+        let Some(layout) = self.fragments.evicted_layout(id) else {
+            return false;
+        };
+        if layout.space.writing_mode.is_vertical() || self.outermost_columns(id).is_some() {
+            return false;
+        }
+        let height = self.height_with_overflow(fragment);
+        if height <= GIANT_MIN_VIEWPORTS * self.last_viewport.1.max(1.0) {
+            return false;
+        }
+        let lines = match fragment.payload() {
+            FragmentPayload::EvictedInline { line_count } => line_count as usize,
+            FragmentPayload::LineRange { len, .. } => layout
+                .partial
+                .map_or(len as usize, |partial| partial.line_count as usize),
+            _ => return false,
+        };
+        lines > GIANT_MIN_LINES
     }
 
     /// Reshape the candidates of one view, updating `cache` when the reshapes only changed their
@@ -2570,15 +2633,13 @@ impl LayoutEngine {
         height: f32,
         mode: WritingMode,
     ) {
-        const MIN_VIEWPORTS: f32 = 4.0;
-        const MIN_LINES: usize = 256;
         if self.inline_eviction_disabled {
             self.fragments.set_partial_lines(id, None);
             return;
         }
         let vh = self.last_viewport.1.max(1.0);
         let is_giant = !mode.is_vertical()
-            && height > MIN_VIEWPORTS * vh
+            && height > GIANT_MIN_VIEWPORTS * vh
             && self.fragments.evicted_layout(id).is_some()
             && self.outermost_columns(id).is_none();
         let line_count = if is_giant {
@@ -2588,7 +2649,7 @@ impl LayoutEngine {
         } else {
             0
         };
-        if line_count <= MIN_LINES {
+        if line_count <= GIANT_MIN_LINES {
             self.fragments.set_partial_lines(id, None);
             return;
         }
