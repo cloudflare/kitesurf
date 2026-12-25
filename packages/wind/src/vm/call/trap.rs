@@ -9,7 +9,7 @@ use crate::atom::Atom;
 use crate::builtins::proxy::checks;
 use crate::compiler::bytecode::{ElemIndex, ExtOp, Opcode, decode_a, decode_bx, decode_op};
 use crate::error::JsError;
-use crate::heap::{FLAG_FROZEN, FLAG_SEALED, ObjectKind, ProxyData};
+use crate::heap::{FLAG_FROZEN, FLAG_SEALED, ObjHeader, ObjectKind, ProxyData};
 use crate::value::{ObjectId, ShapeId, Value};
 
 use super::super::call_cold::is_private_atom;
@@ -96,8 +96,8 @@ fn trap_of_payload(
     if data.revoked || !answers_itself(vm, data.target) {
         return None;
     }
-    let trap = plain_object::read_cached(vm, data.handler.as_object()?, name)?;
-    Some((data, (!trap.is_nullish()).then_some(trap)))
+    let trap = plain_object::read_trap(vm, payload, data, name)?;
+    Some((data, trap))
 }
 
 /// Whether the own properties of `target` are in the heap. The embedder has those of its objects
@@ -383,6 +383,76 @@ pub(super) fn defines_on(vm: &mut Vm, receiver: Value, target: ObjectId) -> bool
             .is_some_and(Value::is_nullish)
 }
 
+/// Handles `Reflect.set` on an extensible unshared dense array, covering element overwrite,
+/// hole fill or append when prototypes hold no index, and same-or-shorter `length` writes.
+pub(super) fn reflect_set_dense_array(
+    vm: &mut Vm,
+    id: ObjectId,
+    header: ObjHeader,
+    atom: Atom,
+    value: Value,
+    receiver: Value,
+    same_target: bool,
+) -> Option<Value> {
+    let checked = crate::heap::FLAG_EXTENSIBLE
+        | crate::heap::FLAG_IS_PROTO
+        | FLAG_FROZEN
+        | FLAG_SEALED
+        | crate::heap::FLAG_SHARED_ELEMENTS;
+    if header.flags & checked != crate::heap::FLAG_EXTENSIBLE {
+        return None;
+    }
+    if !same_target && !defines_on(vm, receiver, id) {
+        return None;
+    }
+    if atom == Atom::LENGTH {
+        return set_dense_length(vm, header, value);
+    }
+    let index = super::super::property_cold::atom_index(vm, atom)?;
+    let elements = header.elements?;
+    if vm.heap.elements.overwrite(elements, index, value).is_some() {
+        return Some(Value::TRUE);
+    }
+    if index <= vm.heap.elements.len(elements)
+        && index < crate::builtins::MAX_DENSE_ARRAY_LEN
+        && super::super::inherits_no_index(vm, header.proto)
+        && vm.heap.elements.fill_or_append(elements, index, value) == Some(true)
+    {
+        return Some(Value::TRUE);
+    }
+    None
+}
+
+fn set_dense_length(vm: &mut Vm, header: ObjHeader, value: Value) -> Option<Value> {
+    let new_len = value.as_i32().and_then(|n| u32::try_from(n).ok())?;
+    if new_len > crate::builtins::MAX_DENSE_ARRAY_LEN {
+        return None;
+    }
+    let Some(elements) = header.elements else {
+        return (new_len == 0).then_some(Value::TRUE);
+    };
+    let cur_len = vm.heap.elements.len(elements);
+    if new_len == cur_len {
+        return Some(Value::TRUE);
+    }
+    if new_len > cur_len {
+        return None;
+    }
+    let mut kind = vm.heap.elements.get_mut_to_pop(elements)?;
+    match &mut *kind {
+        crate::heap::ElementsKind::PackedI32(data) => data.truncate(new_len as usize),
+        crate::heap::ElementsKind::PackedF64(data) => data.truncate(new_len as usize),
+        crate::heap::ElementsKind::PackedValues(data) => data.truncate(new_len as usize),
+        crate::heap::ElementsKind::InlineI32 { len, .. } => *len = new_len as u8,
+        crate::heap::ElementsKind::InlineValue(_) if new_len == 0 => {
+            *kind = crate::heap::ElementsKind::Empty;
+        }
+        crate::heap::ElementsKind::InlineValue(_) => {}
+        _ => return None,
+    }
+    Some(Value::TRUE)
+}
+
 /// Validates a trap return inside `fast_return` when the target imposes no invariant error.
 /// Returns `Value::EMPTY` without dropping the note so `finish_trap` can run the full checks.
 #[inline(always)]
@@ -425,7 +495,9 @@ fn finish_trap_fast_inner(
             if !fast_ok {
                 let name = *vm.regs.get(base - 2)?;
                 let atom = Atom(name.as_i32().unwrap_or_default() as u32);
-                if !plain_object::allows_any_answer(vm, target, atom) {
+                if !plain_object::allows_any_answer(vm, target, atom)
+                    && !(atom == Atom::LENGTH && plain_object::is_writable_dense_array(vm, target))
+                {
                     return None;
                 }
             }
@@ -449,7 +521,9 @@ fn finish_trap_fast_inner(
             if ops::to_boolean(vm, value) {
                 let name = *vm.regs.get(base - 2)?;
                 let atom = Atom(name.as_i32().unwrap_or_default() as u32);
-                if !plain_object::allows_any_answer(vm, target, atom) {
+                if !plain_object::allows_any_answer(vm, target, atom)
+                    && !(atom == Atom::LENGTH && plain_object::is_writable_dense_array(vm, target))
+                {
                     return None;
                 }
             } else if caller_strict {

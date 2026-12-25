@@ -12,10 +12,7 @@ use crate::builtins::collections::{keyed, weak};
 use crate::builtins::object::{get_global, own_entry};
 use crate::builtins::{date_math, math_ops};
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{
-    FLAG_EXOTIC, FLAG_EXTENSIBLE, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, FLAG_SHARED_ELEMENTS,
-    ObjectKind,
-};
+use crate::heap::{FLAG_EXOTIC, ObjectKind};
 use crate::host::HostHooks;
 use crate::value::{ObjectId, ShapeId, StringId, Value};
 
@@ -1003,17 +1000,15 @@ fn reflect_set(
     let same_target = receiver.as_object() == Some(id);
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Array && header.shape == ShapeId::DENSE_ARRAY {
-        let checked =
-            FLAG_EXTENSIBLE | FLAG_IS_PROTO | FLAG_FROZEN | FLAG_SEALED | FLAG_SHARED_ELEMENTS;
-        if header.flags & checked != FLAG_EXTENSIBLE {
-            return None;
-        }
-        let index = super::super::property_cold::atom_index(vm, atom)?;
-        if !same_target && !super::trap::defines_on(vm, receiver, id) {
-            return None;
-        }
-        vm.heap.elements.overwrite(header.elements?, index, value)?;
-        return Some(Value::TRUE);
+        return super::trap::reflect_set_dense_array(
+            vm,
+            id,
+            header,
+            atom,
+            value,
+            receiver,
+            same_target,
+        );
     }
     let direct = same_target
         || (super::trap::defines_on(vm, receiver, id)
