@@ -279,7 +279,8 @@ fn parse_large_json_shares_repeated_ascii_values_and_preserves_reviver_and_keys(
     let parsed = json_parse_into_heap(&json, &mut heap, &mut atoms, None, None).expect("json");
     let after = heap.strings.iter_dynamic().count();
     assert!(parsed.is_object());
-    assert_eq!(after - before, 82);
+    // One each for `kind`, `url` and the escaped `esc`, and 40 for `uni`, which is not ASCII.
+    assert_eq!(after - before, 43);
     assert!(heap.miscounted().is_empty());
 
     let script = r#"
