@@ -143,7 +143,7 @@ pub struct ObjHeader {
     pub flags: u16,
     /// Kind-specific behavior.
     pub kind: ObjectKind,
-    /// Inline property slot capacity (`0`, `2`, `4`, or `8`).
+    /// Inline property slot capacity (`0`, `2`, `4`, `6`, or `8`).
     pub inline_cap: u8,
     /// Secondary kind-specific field.
     pub aux_u32: u32,

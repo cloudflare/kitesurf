@@ -310,9 +310,9 @@ fn collections_keep_the_buffers_in_use_and_free_the_others() {
         collect(&mut engine);
         assert_eq!(run(&mut engine, "intact(40)"), "true", "{n}");
     }
-    // The last five objects are left. Each has eight of its forty values in the cell, and the
-    // buffer for the others has no room to spare.
-    assert_eq!(collect(&mut engine) - before, 5 * 32 * 8);
+    // The last five objects are left. Each has six of its forty values in the cell, and the
+    // buffer for the others has room for thirty more.
+    assert_eq!(collect(&mut engine) - before, 5 * 64 * 8);
     run(&mut engine, "kept = []; 0");
     assert_eq!(collect(&mut engine), before);
 }

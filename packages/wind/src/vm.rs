@@ -161,7 +161,7 @@ pub fn encode_ext(op: ExtOp, arg0: u16, payload: u32) -> [u32; 2] {
 
 /// Encodes a `NewObject` immediate from a slab class and template shape.
 pub fn encode_new_object(class: SlabClass, shape: ShapeId) -> u16 {
-    ((class as u16) << 14) | (shape.0 as u16 & 0x3FFF)
+    ((class as u16) << 13) | (shape.0 as u16 & 0x0FFF)
 }
 
 /// Decodes the cold sub-opcode byte from an `Opcode::Ext` header.
@@ -175,9 +175,13 @@ pub(crate) fn sign_extend_24(value: u32) -> i64 {
     i64::from((raw << 8) >> 8)
 }
 
+#[inline(never)]
 pub(crate) fn new_object(vm: &mut Vm, bx: u16) -> Value {
-    let class = SlabClass::from_u8((bx >> 14) as u8).unwrap_or(SlabClass::Class0);
-    let shape = ShapeId(u32::from(bx & 0x3FFF));
+    let class = SlabClass::from_u8((bx >> 13) as u8).unwrap_or(SlabClass::Class0);
+    let shape = ShapeId(u32::from(bx & 0x0FFF));
+    if shape == ShapeId::EMPTY {
+        return Value::from_object(vm.alloc_ordinary_empty(class, vm.intrinsics.object_proto));
+    }
     let mut header = ObjHeader::new(ObjectKind::Ordinary);
     header.shape = shape;
     header.proto = vm.intrinsics.object_proto;

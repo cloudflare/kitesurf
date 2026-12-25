@@ -27,7 +27,7 @@ fn run(vm: &mut Vm, source: &str) -> Value {
 }
 
 fn object(heap: &mut Heap) -> ObjectId {
-    heap.alloc_object(SlabClass::Class3, ObjHeader::new(ObjectKind::Ordinary))
+    heap.alloc_object(SlabClass::Class4, ObjHeader::new(ObjectKind::Ordinary))
 }
 
 fn waste(heap: &mut Heap, count: usize) {

@@ -423,7 +423,7 @@ fn allocs_since_gc_resets_after_collection() {
     }
     let mut hooks = NoopHostHooks;
     collect(&mut heap, &[], &mut hooks);
-    assert_eq!(heap.allocs_since_gc(), [0; 4]);
+    assert_eq!(heap.allocs_since_gc(), [0; 5]);
 }
 
 #[cfg(feature = "gc_zeal")]

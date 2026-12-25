@@ -676,11 +676,13 @@ impl<'a> Compiler<'a> {
             1
         } else if key_count <= 4 {
             2
-        } else {
+        } else if key_count <= 6 {
             3
+        } else {
+            4
         };
         let learn = u16::from(key_count <= 2) * crate::heap::NEW_OBJECT_LEARN;
-        let bx = (class << 14) | learn;
+        let bx = (class << 13) | learn;
         self.emit_abx(Opcode::NewObject, dst, bx, span);
         for &prop_id in entries {
             self.emit_object_prop(dst, prop_id, span)?;
