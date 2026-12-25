@@ -2313,6 +2313,12 @@ fn fnv_bytes(mut key: u64, bytes: &[u8]) -> u64 {
     key
 }
 
+/// Fold one integer into a 64-bit FNV key, so the state stays 64 bits wide on wasm32.
+#[inline]
+fn fnv_u64(key: u64, value: u64) -> u64 {
+    (key ^ value).wrapping_mul(0x0000_0100_0000_01b3)
+}
+
 /// FNV-1a over a variable-length slice, eight bytes at a time with a branchless tail, so a short
 /// segment has no per-byte loop branch that mispredicts on its length.
 #[inline]
@@ -2380,15 +2386,14 @@ fn para_key(
     events: &[Event],
     base_rtl: bool,
 ) -> u64 {
-    use std::hash::Hasher;
-    let mut hash = rustc_hash::FxHasher::default();
-    hash.write(flow.as_bytes());
-    hash.write_u8(base_rtl as u8);
-    hash.write_u8(quick.rare_para as u8);
-    hash.write_u8(quick.punct_para as u8);
-    hash.write_u8(quick.cjk_para as u8);
-    hash.write_u8(quick.text_rtl as u8);
-    hash.write_u32(text.fonts.generation());
+    let mut key = 0xcbf2_9ce4_8422_2325;
+    key = fnv_segment(key, flow.as_bytes());
+    key = fnv_u64(key, u64::from(base_rtl));
+    key = fnv_u64(key, u64::from(quick.rare_para));
+    key = fnv_u64(key, u64::from(quick.punct_para));
+    key = fnv_u64(key, u64::from(quick.cjk_para));
+    key = fnv_u64(key, u64::from(quick.text_rtl));
+    key = fnv_u64(key, u64::from(text.fonts.generation()));
     for event in events {
         match *event {
             Event::Text {
@@ -2400,16 +2405,16 @@ fn para_key(
                 lang,
             } => {
                 let (shift, group) = base.bits();
-                hash.write_u8(1);
-                hash.write_u8(lang);
-                hash.write_u32(start);
-                hash.write_u32(len);
-                hash.write_u32(shift);
-                hash.write_u32(group);
-                hash.write_u64(quick.style_list[qs as usize].key);
+                key = fnv_u64(key, 1);
+                key = fnv_u64(key, u64::from(lang));
+                key = fnv_u64(key, u64::from(start));
+                key = fnv_u64(key, u64::from(len));
+                key = fnv_u64(key, u64::from(shift));
+                key = fnv_u64(key, u64::from(group));
+                key = fnv_u64(key, quick.style_list[qs as usize].key);
                 let style = boxes.style_by_id(style_id);
-                hash.write_u8(style.white_space as u8);
-                hash.write_u8(style.overflow_wrap as u8);
+                key = fnv_u64(key, u64::from(style.white_space as u8));
+                key = fnv_u64(key, u64::from(style.overflow_wrap as u8));
             }
             Event::EdgeStart {
                 width,
@@ -2419,64 +2424,53 @@ fn para_key(
                 under,
             } => {
                 let (shift, group) = base.bits();
-                hash.write_u8(2);
-                hash.write_u8(opaque as u8);
-                hash.write_u32(width.to_bits());
-                hash.write_u32(over.to_bits());
-                hash.write_u32(under.to_bits());
-                hash.write_u32(shift);
-                hash.write_u32(group);
+                key = fnv_u64(key, 2);
+                key = fnv_u64(key, u64::from(opaque));
+                key = fnv_u64(key, u64::from(width.to_bits()));
+                key = fnv_u64(key, u64::from(over.to_bits()));
+                key = fnv_u64(key, u64::from(under.to_bits()));
+                key = fnv_u64(key, u64::from(shift));
+                key = fnv_u64(key, u64::from(group));
             }
             Event::EdgeEnd { width, opaque } => {
-                hash.write_u8(3);
-                hash.write_u8(opaque as u8);
-                hash.write_u32(width.to_bits());
+                key = fnv_u64(key, 3);
+                key = fnv_u64(key, u64::from(opaque));
+                key = fnv_u64(key, u64::from(width.to_bits()));
             }
-            Event::Break => hash.write_u8(4),
+            Event::Break => key = fnv_u64(key, 4),
             Event::Atomic(index) => {
-                hash.write_u8(5);
-                hash.write_u32(index);
+                key = fnv_u64(key, 5);
+                key = fnv_u64(key, u64::from(index));
                 if let Some(atom) = quick.atomic_events.get(index as usize) {
                     let (shift, group) = atom.base.bits();
-                    hash.write_u32(atom.width.to_bits());
-                    hash.write_u32(atom.over.to_bits());
-                    hash.write_u32(atom.under.to_bits());
-                    hash.write_u32(atom.line_height.to_bits());
-                    hash.write_u8(atom.break_after as u8);
-                    hash.write_u32(shift);
-                    hash.write_u32(group);
-                    hash.write_u32(atom.node.raw());
-                    hash.write_u32(atom.margin_left.to_bits());
-                    hash.write_u32(atom.baseline.to_bits());
+                    key = fnv_u64(key, u64::from(atom.width.to_bits()));
+                    key = fnv_u64(key, u64::from(atom.over.to_bits()));
+                    key = fnv_u64(key, u64::from(atom.under.to_bits()));
+                    key = fnv_u64(key, u64::from(atom.line_height.to_bits()));
+                    key = fnv_u64(key, u64::from(atom.break_after));
+                    key = fnv_u64(key, u64::from(shift));
+                    key = fnv_u64(key, u64::from(group));
+                    key = fnv_u64(key, u64::from(atom.node.raw()));
+                    key = fnv_u64(key, u64::from(atom.margin_left.to_bits()));
+                    key = fnv_u64(key, u64::from(atom.baseline.to_bits()));
                 }
             }
         }
     }
-    let key = hash.finish();
-    if key == 0 {
-        1
-    } else {
-        key
-    }
+    key | u64::from(key == 0)
 }
 
 /// Identity of a paragraph's inputs that stay the same when only the width changes.
 #[inline(never)]
 fn para_ident(doc: &Document, style_hash: u64, nodes: &[NodeId], fonts: &FontRegistry) -> u64 {
-    use std::hash::Hasher;
-    let mut hash = rustc_hash::FxHasher::default();
-    hash.write_usize(doc as *const Document as usize);
-    hash.write_u32(doc.style_epoch());
-    hash.write_u32(doc.style_text_epoch());
-    hash.write_u32(fonts.generation());
-    hash.write_u64(style_hash);
-    hash.write_u64(nodes_key(nodes));
-    let key = hash.finish();
-    if key == 0 {
-        1
-    } else {
-        key
-    }
+    let mut key = 0xcbf2_9ce4_8422_2325;
+    key = fnv_u64(key, doc as *const Document as usize as u64);
+    key = fnv_u64(key, u64::from(doc.style_epoch()));
+    key = fnv_u64(key, u64::from(doc.style_text_epoch()));
+    key = fnv_u64(key, u64::from(fonts.generation()));
+    key = fnv_u64(key, style_hash);
+    key = fnv_u64(key, nodes_key(nodes));
+    key | u64::from(key == 0)
 }
 
 /// Which rare facts a segment needs, worked out only on the rare path.
@@ -6658,13 +6652,11 @@ fn break_para(
 
 #[inline(never)]
 fn nodes_key(nodes: &[NodeId]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = rustc_hash::FxHasher::default();
-    nodes.len().hash(&mut hasher);
+    let mut key = fnv_u64(0xcbf2_9ce4_8422_2325, nodes.len() as u64);
     for node in nodes {
-        node.raw().hash(&mut hasher);
+        key = fnv_u64(key, u64::from(node.raw()));
     }
-    hasher.finish()
+    key
 }
 
 /// Keep the current items for a later width.
