@@ -156,6 +156,45 @@ pub(crate) const NATIVE_WORK_PER_STEP: u64 = 32;
 pub(crate) const REGEX_WORK_PER_STEP: u64 = 2;
 pub(crate) const ELEMENT_ACCESS_WORK: u64 = 8;
 
+/// Computes the remaining regex work units from preloaded `fuel` and `rem`.
+/// Returns `u64::MAX` when unbounded so hot paths can skip charging altogether.
+#[inline(always)]
+pub(crate) fn regex_budget_of(fuel: u64, rem: u64) -> u64 {
+    if fuel == u64::MAX {
+        u64::MAX
+    } else {
+        fuel.saturating_mul(REGEX_WORK_PER_STEP).saturating_sub(rem)
+    }
+}
+
+/// Charges `units` of regex work using preloaded `(cur_fuel, cur_rem)` without a `JsError`.
+/// Returns `false` on exhaustion while leaving both fields unchanged for fallback or raise.
+#[inline(always)]
+pub(crate) fn apply_regex_fuel(
+    fuel: &mut u64,
+    rem: &mut u64,
+    cur_fuel: u64,
+    cur_rem: u64,
+    units: u64,
+) -> bool {
+    const _: () = assert!(REGEX_WORK_PER_STEP.is_power_of_two());
+    let total = cur_rem.saturating_add(units);
+    let steps = total / REGEX_WORK_PER_STEP;
+    if steps != 0 {
+        if cur_fuel <= steps {
+            return false;
+        }
+        *fuel = cur_fuel - steps;
+    } else if cur_fuel == 0 {
+        return false;
+    }
+    let next_rem = total & (REGEX_WORK_PER_STEP - 1);
+    if next_rem != cur_rem {
+        *rem = next_rem;
+    }
+    true
+}
+
 /// Encodes a two-word `Opcode::Ext` instruction matching the compiler emitter.
 pub fn encode_ext(op: ExtOp, arg0: u16, payload: u32) -> [u32; 2] {
     [encode_abx(Opcode::Ext, op as u8, arg0), payload]
@@ -357,7 +396,7 @@ pub struct Vm {
     pub(crate) pending_thrown_error: Option<JsError>,
     pub fuel: u64,
     pub(crate) work_remainder: u64,
-    regex_work_remainder: u64,
+    pub(crate) regex_work_remainder: u64,
     pub tier_up: TierUpState,
     pub(crate) native_depth: u32,
     pub(crate) stack_base: usize,
@@ -651,14 +690,10 @@ impl Vm {
     }
 
     /// Remaining regex work units under the current fuel, or `u64::MAX` when unbounded.
+    /// Shared with the cached ASCII path so both use one exact unit-to-step conversion.
+    #[inline(always)]
     pub(crate) fn regex_work_budget(&self) -> u64 {
-        if self.fuel == u64::MAX {
-            u64::MAX
-        } else {
-            self.fuel
-                .saturating_mul(REGEX_WORK_PER_STEP)
-                .saturating_sub(self.regex_work_remainder)
-        }
+        regex_budget_of(self.fuel, self.regex_work_remainder)
     }
 
     /// Marks the fuel budget exhausted and returns the loop-limit error.
