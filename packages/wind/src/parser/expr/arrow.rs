@@ -326,7 +326,12 @@ impl Parser<'_> {
         if self.at_punct(Punct::LBrace) {
             let saved_allow_in = self.allow_in;
             self.allow_in = true;
-            let parsed = self.parse_or_preparse_body(start, is_async, false, params, None, true);
+            let parsed = if self.preparse_min_bytes != 0 {
+                self.parse_or_preparse_body(start, is_async, false, params, None, true)
+            } else {
+                self.parse_function_body_block()
+                    .map(|(range, strict, span)| (range, strict, span, false))
+            };
             self.allow_in = saved_allow_in;
             let (range, had_use_strict, span, preparsed) = parsed?;
             return Ok((range, ExprId::NONE, span.end, had_use_strict, preparsed));

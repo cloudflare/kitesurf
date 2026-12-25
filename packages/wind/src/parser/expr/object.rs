@@ -226,6 +226,7 @@ impl Parser<'_> {
                 allow_super_call: false,
                 strict_override: None,
                 arity: method_arity(kind),
+                lazy_preparse: !matches!(parsed.key, PropKey::Computed(_) | PropKey::Number(_)),
             })?;
             return Ok(self.arena.push_prop(PropAst::Method {
                 key: parsed.key,
@@ -236,6 +237,9 @@ impl Parser<'_> {
         if self.at_punct(Punct::Colon) {
             self.bump()?;
             let value = self.parse_assignment_expression()?;
+            if matches!(parsed.key, PropKey::Number(_)) {
+                self.mark_immediate_function(value);
+            }
             let key = self.normalize_proto_key(parsed.key);
             return Ok(self.arena.push_prop(PropAst::Init {
                 key,

@@ -140,6 +140,9 @@ impl Parser<'_> {
         }
         let span = self.bump()?;
         self.note_lazy_special(0);
+        if self.ctx.allow_super_call {
+            self.note_lazy_special(2);
+        }
         self.mentions_super = true;
         Ok(self.arena.push_expr(ExprKind::Super, span))
     }

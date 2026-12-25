@@ -258,3 +258,128 @@ fn non_paren_iife_and_small_functions_stay_eager_in_large_script() {
     assert!(f.body.is_empty());
     assert_eq!(free_names(&prog, f, &atoms), ["ext"]);
 }
+
+#[test]
+fn preparse_skips_parenthesized_slash_template_and_destructuring_assignments() {
+    let src = "function f() { void (this.time = x / 1e3); (a.b = c / (d - 1)); let s = (ok || log(`msg ${x}`)); let u, v; ({ a: u, b: v } = obj); [u, v] = [v, u]; [u = 1, ...rest] = arr; for ([u, v] of pairs) { u; } (u) = 1; (obj.k) = 2; const arrow = (p = /[)]/, q = `${x}`) /* ok */ => p; return arrow(s); }";
+    let (full, fa) = parse_lazy(src, 0).expect("full");
+    let (prep, pa) = parse_lazy(src, 1).expect("preparse");
+    let ff = full.arena.functions.last().expect("full outer");
+    let pf = prep.arena.functions.last().expect("prep outer");
+    assert!(pf.lazy.has(LazyBits::PREPARSED));
+    assert!(pf.body.is_empty());
+    assert_eq!(free_names(&prep, pf, &pa), free_names(&full, ff, &fa));
+}
+
+#[test]
+fn preparse_preserves_v8_early_errors_for_invalid_destructuring_targets() {
+    let invalid = [
+        "function f() { ({a = 1}); }",
+        "function f() { [a + b] = [1]; }",
+        "function f() { [1] = [2]; }",
+        "function f() { ({a: 1} = obj); }",
+        "function f() { 'use strict'; [eval] = [1]; }",
+        "function f() { 'use strict'; ({a: arguments} = obj); }",
+        "function f() { 'use strict'; ({eval} = obj); }",
+        "function f() { [a, ...b, c] = x; }",
+        "function f() { [a, ...b,] = x; }",
+        "function f() { [a, ...b = 1] = x; }",
+        "function f() { ({...a, b} = x); }",
+        "function f() { ({...a,} = x); }",
+        "function f() { ({...a = 1} = x); }",
+        "function f() { [a] += [1]; }",
+        "function f() { ({a} += obj); }",
+        "function f() { ([a]) = [1]; }",
+        "function f() { ({a}) = obj; }",
+        "function f() { ({m() {}} = obj); }",
+        "function f() { ({get x() {}} = obj); }",
+        "function f() { for ([a + b] of xs) {} }",
+    ];
+    for src in invalid {
+        assert!(parse_lazy(src, 0).is_err(), "full should reject: {src}");
+        assert!(parse_lazy(src, 1).is_err(), "preparse should reject: {src}");
+    }
+    let spread = "function f(options) { return { ...options, plugins: [ext] }; }";
+    let (prog, atoms) = parse_lazy(spread, 1).expect("spread");
+    let f = &prog.arena.functions[0];
+    assert!(f.lazy.has(LazyBits::PREPARSED));
+    assert_eq!(free_names(&prog, f, &atoms), ["ext"]);
+}
+
+#[test]
+fn preparse_skips_class_and_object_methods_and_runs_lazily() {
+    let src = "class C { m(x) { return x + ext; } get g() { return ext; } constructor() { this.v = 1; } } const o = { fn(x) { return x + ext; } };";
+    let (prog, atoms) = parse_lazy(src, 1).expect("methods");
+    assert_eq!(prog.arena.functions.len(), 4);
+    for i in [0, 1, 3] {
+        let f = &prog.arena.functions[i];
+        assert!(f.lazy.has(LazyBits::PREPARSED), "method {i}");
+        assert!(f.body.is_empty(), "method {i}");
+        assert_eq!(free_names(&prog, f, &atoms), ["ext"], "method {i}");
+    }
+    let ctor = &prog.arena.functions[2];
+    assert!(!ctor.lazy.has(LazyBits::PREPARSED));
+    assert!(!ctor.body.is_empty());
+    let mut engine = crate::Engine::new().expect("engine");
+    engine.realm_mut().vm.enable_lazy_compilation_forced();
+    let out = engine
+        .eval_script(
+            "let ext = 10; class C { m(x) { return x + ext; } get g() { return ext + 1; } } const o = { fn(x) { return x + ext; } }; [new C().m(2), new C().g, o.fn(3)].join()",
+        )
+        .expect("run");
+    assert_eq!(out, "12,11,13");
+}
+
+#[test]
+fn webpack_numeric_module_wrappers_stay_eager_while_inner_functions_preparse() {
+    let pad = "var local = 1; ".repeat(50);
+    let src = format!(
+        "{}var mods = {{ 573: function(m) {{ function unused(x) {{ {pad} return x + ext; }} return unused; }} }};",
+        " ".repeat(super::MIN_PREPARSE_SOURCE)
+    );
+    let (prog, atoms) = parse_lazy(&src, 512).expect("webpack");
+    assert_eq!(prog.arena.functions.len(), 2);
+    let inner = &prog.arena.functions[0];
+    assert!(inner.lazy.has(LazyBits::PREPARSED));
+    assert!(inner.body.is_empty());
+    assert!(!inner.lazy.has(LazyBits::IMMEDIATE));
+    assert_eq!(free_names(&prog, inner, &atoms), ["ext"]);
+    let outer = &prog.arena.functions[1];
+    assert!(!outer.lazy.has(LazyBits::PREPARSED));
+    assert!(!outer.body.is_empty());
+    assert!(outer.lazy.has(LazyBits::IMMEDIATE));
+}
+
+#[test]
+fn super_call_records_new_target_in_both_full_and_preparsed_arrows() {
+    let src = "class B {} class C extends B { constructor() { const init = () => { super(); return 1; }; init(); } }";
+    let (full, fa) = parse_lazy(src, 0).expect("full");
+    let (prep, pa) = parse_lazy(src, 1).expect("preparse");
+    let ff = full
+        .arena
+        .functions
+        .iter()
+        .find(|f| f.is_arrow)
+        .expect("arrow");
+    let pf = prep
+        .arena
+        .functions
+        .iter()
+        .find(|f| f.is_arrow)
+        .expect("arrow");
+    let full_names = free_names(&full, ff, &fa);
+    assert!(full_names.contains(&"new.target".to_owned()));
+    assert!(full_names.contains(&"this".to_owned()));
+    assert!(pf.lazy.has(LazyBits::PREPARSED));
+    let prep_names = free_names(&prep, pf, &pa);
+    assert!(prep_names.contains(&"new.target".to_owned()));
+    assert!(prep_names.contains(&"this".to_owned()));
+    let mut engine = crate::Engine::new().expect("engine");
+    engine.realm_mut().vm.enable_lazy_compilation_forced();
+    let out = engine
+        .eval_script(
+            "class B { constructor() { this.nt = new.target.name; } } class C extends B { constructor() { const init = () => { super(); }; init(); } } new C().nt",
+        )
+        .expect("super");
+    assert_eq!(out, "C");
+}

@@ -8,7 +8,8 @@
 use super::super::lexer::{Kw, LexerState, Punct, TokenKind};
 use super::super::{PResult, Parser, ScopeEnter};
 use super::{
-    Lhs, PpState, ident_is_arrow, is_assignable_lhs, is_binary_op, paren_is_arrow, valid_escapes,
+    Lhs, PpState, ident_is_arrow, is_assignable_lhs, is_binary_op, is_destruct_elem,
+    paren_is_arrow, valid_escapes,
 };
 
 impl Parser<'_> {
@@ -168,11 +169,23 @@ impl Parser<'_> {
             };
             lhs = next;
         }
+        if self.at_punct(Punct::Assign) {
+            if !(is_assignable_lhs(lhs, self.strict) || lhs == Lhs::Destruct) {
+                return self.pp_expr_bail();
+            }
+            self.bump()?;
+            return Ok(self.pp_assign(pp, allow_in)?.map(|_| {
+                if was_cond {
+                    Lhs::Other
+                } else {
+                    Lhs::DefaultTarget
+                }
+            }));
+        }
         if matches!(
             self.cur.kind,
             TokenKind::Punct(
-                Punct::Assign
-                    | Punct::PlusAssign
+                Punct::PlusAssign
                     | Punct::MinusAssign
                     | Punct::StarAssign
                     | Punct::SlashAssign
@@ -476,10 +489,9 @@ impl Parser<'_> {
                     return self.pp_expr_bail();
                 };
                 self.expect_punct(Punct::RParen)?;
-                Ok(Some(if inner == Lhs::Eval {
-                    Lhs::Eval
-                } else {
-                    Lhs::Other
+                Ok(Some(match inner {
+                    Lhs::Ident | Lhs::Eval | Lhs::Arguments | Lhs::Member => inner,
+                    _ => Lhs::Other,
                 }))
             }
             TokenKind::Punct(Punct::LBracket) => self.pp_array(pp),
@@ -508,6 +520,10 @@ impl Parser<'_> {
         self.mentions_super = true;
         let a = self.atoms.intern("this");
         self.note_lazy_ref(a);
+        if self.ctx.allow_super_call {
+            let nt = self.atoms.intern("new.target");
+            self.note_lazy_ref(nt);
+        }
         let ok = if self.at_punct(Punct::LParen) {
             self.ctx.allow_super_call
         } else {
@@ -537,27 +553,49 @@ impl Parser<'_> {
     #[optimize(size)]
     fn pp_array(&mut self, pp: &mut PpState) -> PResult<Option<Lhs>> {
         self.bump()?;
+        let (mut assignable, mut had_rest) = (true, false);
         while !self.at_punct(Punct::RBracket) && !self.at_eof() {
             if self.eat_punct(Punct::Comma)? {
+                if had_rest {
+                    assignable = false;
+                }
                 continue;
             }
-            let _ = self.eat_punct(Punct::Ellipsis)?;
-            if self.pp_assign(pp, true)?.is_none() {
+            if had_rest {
+                assignable = false;
+            }
+            let rest = self.eat_punct(Punct::Ellipsis)?;
+            let Some(elem) = self.pp_assign(pp, true)? else {
                 return Ok(None);
+            };
+            if rest {
+                had_rest = true;
+                if !(is_assignable_lhs(elem, self.strict) || elem == Lhs::Destruct) {
+                    assignable = false;
+                }
+            } else if !is_destruct_elem(elem, self.strict) {
+                assignable = false;
             }
             if !self.eat_punct(Punct::Comma)? {
                 break;
             }
+            if rest {
+                assignable = false;
+            }
         }
         self.expect_punct(Punct::RBracket)?;
-        Ok(Some(Lhs::Destruct))
+        Ok(Some(if assignable {
+            Lhs::Destruct
+        } else {
+            Lhs::Other
+        }))
     }
 
     #[inline(never)]
     #[optimize(size)]
     fn pp_object(&mut self, pp: &mut PpState) -> PResult<Option<Lhs>> {
         self.bump()?;
-        let mut saw_proto = false;
+        let (mut assignable, mut had_rest, mut saw_proto) = (true, false, false);
         let stop = |k: TokenKind| {
             matches!(
                 k,
@@ -565,11 +603,22 @@ impl Parser<'_> {
             )
         };
         while !self.at_punct(Punct::RBrace) && !self.at_eof() {
-            if self.eat_punct(Punct::Ellipsis)? {
-                if self.pp_assign(pp, true)?.is_none() {
+            let is_rest = self.eat_punct(Punct::Ellipsis)?;
+            if is_rest {
+                if had_rest {
+                    assignable = false;
+                }
+                let Some(elem) = self.pp_assign(pp, true)? else {
                     return Ok(None);
+                };
+                had_rest = true;
+                if !is_assignable_lhs(elem, self.strict) {
+                    assignable = false;
                 }
             } else {
+                if had_rest {
+                    assignable = false;
+                }
                 let (mut is_async, mut is_gen) = (false, false);
                 if self.at_async_keyword()
                     && !self.peek()?.line_terminator_before
@@ -607,6 +656,14 @@ impl Parser<'_> {
                     let atom = self.intern_ident_span(sp, has_escape)?;
                     self.check_identifier_reference(atom, sp, has_escape)?;
                     self.note_lazy_ref(atom);
+                    if self.strict
+                        && matches!(
+                            self.token_identifier_text(atom, sp, has_escape),
+                            "eval" | "arguments"
+                        )
+                    {
+                        assignable = false;
+                    }
                 } else {
                     let is_proto = !has_mod
                         && matches!(
@@ -616,7 +673,13 @@ impl Parser<'_> {
                     if !self.pp_prop_key(pp)? {
                         return Ok(None);
                     }
-                    if !self.pp_object_value(pp, is_proto, is_async, is_gen, acc, &mut saw_proto)? {
+                    if !self.pp_object_value(
+                        pp,
+                        is_proto,
+                        (is_async, is_gen, acc),
+                        &mut saw_proto,
+                        &mut assignable,
+                    )? {
                         return Ok(None);
                     }
                 }
@@ -624,9 +687,16 @@ impl Parser<'_> {
             if !self.eat_punct(Punct::Comma)? {
                 break;
             }
+            if is_rest {
+                assignable = false;
+            }
         }
         self.expect_punct(Punct::RBrace)?;
-        Ok(Some(Lhs::Destruct))
+        Ok(Some(if assignable {
+            Lhs::Destruct
+        } else {
+            Lhs::Other
+        }))
     }
 
     #[inline(always)]
@@ -634,10 +704,9 @@ impl Parser<'_> {
         &mut self,
         pp: &mut PpState,
         is_proto: bool,
-        is_async: bool,
-        is_gen: bool,
-        acc: u8,
+        (is_async, is_gen, acc): (bool, bool, u8),
         saw_proto: &mut bool,
+        assignable: &mut bool,
     ) -> PResult<bool> {
         let has_mod = is_async || is_gen || acc != 0;
         if !has_mod && self.eat_punct(Punct::Colon)? {
@@ -647,10 +716,14 @@ impl Parser<'_> {
                 }
                 *saw_proto = true;
             }
-            if self.pp_assign(pp, true)?.is_none() {
+            let Some(val) = self.pp_assign(pp, true)? else {
                 return Ok(false);
+            };
+            if !is_destruct_elem(val, self.strict) {
+                *assignable = false;
             }
         } else if self.at_punct(Punct::LParen) {
+            *assignable = false;
             let enter = ScopeEnter {
                 allow_super: true,
                 ..ScopeEnter::new(self.strict, is_async, is_gen)

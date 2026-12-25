@@ -15,7 +15,16 @@ use super::{FuncContext, PError, PResult, Parser};
 use crate::atom::Atom;
 use crate::error::Span;
 
-const MIN_PREPARSE_SOURCE: usize = 32_768;
+pub(super) const MIN_PREPARSE_SOURCE: usize = 131_072;
+
+#[inline]
+pub(crate) fn effective_min_bytes(min: u32, source_len: usize) -> u32 {
+    if min > 1 && source_len < MIN_PREPARSE_SOURCE {
+        0
+    } else {
+        min
+    }
+}
 
 pub(crate) enum PreparseOutcome {
     Skipped {
@@ -32,6 +41,7 @@ enum Lhs {
     Arguments,
     Member,
     Destruct,
+    DefaultTarget,
     Other,
 }
 
@@ -96,11 +106,38 @@ pub(crate) fn preceded_by_lparen(source: &str, start: u32) -> bool {
                 };
                 i = open;
             }
-            b'(' => return true,
+            b'(' | b'!' => return true,
             _ => return false,
         }
     }
     false
+}
+
+#[optimize(size)]
+fn preceded_by_numeric_prop_colon(source: &str, start: u32) -> bool {
+    let bytes = source.as_bytes();
+    let mut i = start as usize;
+    while i > 0 && bytes[i - 1].is_ascii_whitespace() {
+        i -= 1;
+    }
+    if i == 0 || bytes[i - 1] != b':' {
+        return false;
+    }
+    i -= 1;
+    while i > 0 && bytes[i - 1].is_ascii_whitespace() {
+        i -= 1;
+    }
+    let digits_end = i;
+    while i > 0 && bytes[i - 1].is_ascii_digit() {
+        i -= 1;
+    }
+    if i == digits_end {
+        return false;
+    }
+    while i > 0 && bytes[i - 1].is_ascii_whitespace() {
+        i -= 1;
+    }
+    i > 0 && matches!(bytes[i - 1], b'{' | b',')
 }
 
 #[inline]
@@ -419,6 +456,63 @@ fn ident_followed_by_colon(bytes: &[u8], mut pos: usize) -> Option<bool> {
     Some(false)
 }
 
+#[optimize(size)]
+#[cold]
+#[inline(never)]
+fn skip_single_line_block_comment(bytes: &[u8], pos: usize) -> Option<usize> {
+    let mut i = pos + 2;
+    while i + 1 < bytes.len() {
+        match bytes[i] {
+            b'\n' | b'\r' | 0x80..=0xFF => return None,
+            b'*' if bytes[i + 1] == b'/' => return Some(i + 2),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+#[optimize(size)]
+#[cold]
+#[inline(never)]
+fn skip_template_bytes(bytes: &[u8], start_tick: usize) -> Option<usize> {
+    let (mut pos, mut depth, mut tpl_mask, mut in_tpl) = (start_tick + 1, 0u32, 0u64, true);
+    while pos < bytes.len() {
+        if in_tpl {
+            let next = prescan_template(bytes, pos, &mut depth, &mut tpl_mask, &mut in_tpl)?;
+            if !in_tpl && depth == 0 {
+                return Some(next);
+            }
+            pos = next;
+            continue;
+        }
+        match bytes[pos] {
+            b'{' => {
+                depth += 1;
+                if depth <= 64 {
+                    tpl_mask &= !(1u64 << (depth - 1));
+                }
+                pos += 1;
+            }
+            b'}' => {
+                depth = depth.checked_sub(1)?;
+                pos += 1;
+                if depth < 64 && (tpl_mask & (1u64 << depth)) != 0 {
+                    tpl_mask &= !(1u64 << depth);
+                    in_tpl = true;
+                }
+            }
+            b'\'' | b'"' => pos = skip_string_bytes(bytes, pos),
+            b'`' => {
+                in_tpl = true;
+                pos += 1;
+            }
+            b'/' => pos = skip_slash_bytes(bytes, start_tick, pos),
+            _ => pos += 1,
+        }
+    }
+    None
+}
+
 #[inline(always)]
 fn arrow_after_close_paren(bytes: &[u8], mut pos: usize) -> Option<bool> {
     while let Some(&w) = bytes.get(pos) {
@@ -426,7 +520,14 @@ fn arrow_after_close_paren(bytes: &[u8], mut pos: usize) -> Option<bool> {
             b' ' | b'\t' | 0x0b | 0x0c => pos += 1,
             b'\n' | b'\r' => return Some(false),
             b'=' => return Some(bytes.get(pos + 1) == Some(&b'>')),
-            b'/' | 0x80..=0xFF => return None,
+            b'/' if bytes.get(pos + 1) == Some(&b'*') => {
+                let Some(end) = skip_single_line_block_comment(bytes, pos) else {
+                    return Some(false);
+                };
+                pos = end;
+            }
+            b'/' => return Some(false),
+            0x80..=0xFF => return None,
             _ => return Some(false),
         }
     }
@@ -435,10 +536,13 @@ fn arrow_after_close_paren(bytes: &[u8], mut pos: usize) -> Option<bool> {
 
 /// Checks if `(` at `open` closes right before `=>` without an intervening line terminator.
 fn paren_is_arrow(bytes: &[u8], open: usize) -> Option<bool> {
-    let (mut pos, mut depth) = (open, 0u32);
+    let (mut pos, mut depth, mut has_expr) = (open, 0u32, false);
     while let Some(&b) = bytes.get(pos) {
         match b {
             b'(' => {
+                if depth > 0 && !has_expr {
+                    return Some(false);
+                }
                 depth += 1;
                 pos += 1;
             }
@@ -449,19 +553,45 @@ fn paren_is_arrow(bytes: &[u8], open: usize) -> Option<bool> {
                     return arrow_after_close_paren(bytes, pos);
                 }
             }
-            b'"' | b'\'' => {
-                pos += 1;
-                while let Some(&c) = bytes.get(pos) {
+            b'"' | b'\'' => pos = skip_string_bytes(bytes, pos),
+            b'.' if !has_expr => {
+                if bytes.get(pos + 1) == Some(&b'.') && bytes.get(pos + 2) == Some(&b'.') {
+                    pos += 3;
+                } else if bytes.get(pos + 1).is_some_and(u8::is_ascii_digit) {
                     pos += 1;
-                    if c == b {
-                        break;
-                    }
-                    if c == b'\\' {
-                        pos += 1;
-                    }
+                } else {
+                    return Some(false);
                 }
             }
-            b'`' | b'/' => return None,
+            b'=' => {
+                if !has_expr && matches!(bytes.get(pos + 1), Some(b'=' | b'>')) {
+                    return Some(false);
+                }
+                has_expr = true;
+                pos += 1;
+            }
+            b'[' => {
+                has_expr = true;
+                pos += 1;
+            }
+            b';' | b'?' | b'!' | b'~' | b'^' | b'&' | b'|' | b'<' | b'>' | b'+' | b'-' | b'*'
+            | b'%'
+                if !has_expr =>
+            {
+                return Some(false);
+            }
+            b'`' => {
+                if !has_expr {
+                    return Some(false);
+                }
+                pos = skip_template_bytes(bytes, pos)?;
+            }
+            b'/' => {
+                if !has_expr && !matches!(bytes.get(pos + 1), Some(b'/' | b'*')) {
+                    return Some(false);
+                }
+                pos = skip_slash_bytes(bytes, open, pos);
+            }
             _ => pos += 1,
         }
     }
@@ -472,6 +602,11 @@ fn paren_is_arrow(bytes: &[u8], open: usize) -> Option<bool> {
 fn is_assignable_lhs(lhs: Lhs, strict: bool) -> bool {
     matches!(lhs, Lhs::Ident | Lhs::Member)
         || (!strict && matches!(lhs, Lhs::Eval | Lhs::Arguments))
+}
+
+#[inline]
+fn is_destruct_elem(lhs: Lhs, strict: bool) -> bool {
+    is_assignable_lhs(lhs, strict) || matches!(lhs, Lhs::Destruct | Lhs::DefaultTarget)
 }
 
 #[inline]
@@ -548,6 +683,7 @@ impl Parser<'_> {
             || is_generator
             || rem < min as usize
             || preceded_by_lparen(self.source, start)
+            || (min > 1 && preceded_by_numeric_prop_colon(self.source, start))
             || !self.at_punct(Punct::LBrace)
             || self.has_dynamic
             || self.has_with
