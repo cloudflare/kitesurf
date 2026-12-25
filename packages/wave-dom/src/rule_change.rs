@@ -6,10 +6,10 @@
 //! a component first appears, and restyling the whole page for each costs a first layout.
 
 use std::borrow::Cow;
-use std::hash::Hasher;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use cssparser::{Delimiter, ParseError, Parser, SourceLocation, Token};
-use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
+use rustc_hash::{FxHashMap, FxHashSet};
 use selectors::parser::Selector;
 use servo_arc::Arc as ServoArc;
 use style::invalidation::stylesheets::RuleChangeKind;
@@ -96,30 +96,19 @@ struct RuleText<'a> {
 }
 
 impl RuleText<'_> {
-    /// `FxHasher` has only 32 bits on wasm, so two seeds are combined there. Two rules of a large
-    /// sheet would share a 32-bit hash often enough for some page to keep the wrong one.
+    /// `FxHasher` has only 32 bits on wasm, and a second seed adds none: texts that collide under
+    /// one seed collide under all. Two rules of a large sheet would share such a hash often enough
+    /// for some page to keep the wrong one.
     fn hash(&self) -> u64 {
-        let bytes = self.css.as_bytes();
-        let mut low = FxHasher::default();
-        low.write(bytes);
-        #[cfg(target_pointer_width = "32")]
-        {
-            let mut high = FxHasher::with_seed(0x9e37_79b9);
-            high.write(bytes);
-            let low = low.finish() as u32 as u64;
-            let high = high.finish() as u32 as u64;
-            (high << 32) | low
-        }
-        #[cfg(not(target_pointer_width = "32"))]
-        {
-            low.finish()
-        }
+        let mut hasher = DefaultHasher::new();
+        self.css.hash(&mut hasher);
+        hasher.finish()
     }
 }
 
 /// Split a sheet where Stylo's parser does, including the rules that Stylo then rejects. The
 /// locations let callers check that both agree.
-fn for_each_rule_text(css: &str, mut f: impl FnMut(&str, SourceLocation)) {
+fn for_each_rule_text<'a>(css: &'a str, mut f: impl FnMut(&'a str, SourceLocation)) {
     #[cfg(test)]
     crate::RULE_SPLITS.set(crate::RULE_SPLITS.get() + 1);
     let mut input = Parser::new(css);
