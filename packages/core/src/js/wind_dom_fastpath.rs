@@ -48,6 +48,18 @@ const OP_COUNT: usize = 27;
 // every node op bails on it.
 const DOCUMENT_NID: u32 = 0;
 
+/// A minted node wrapper with the peek results that came with it.
+pub struct WrappedNode {
+    /// The Wind host object for the node.
+    pub value: Value,
+    /// True when minting called the JS wrapper and may have run page code.
+    pub ran_js: bool,
+    /// Verified main-document element id, when peek proved it purely.
+    pub brand: Option<i32>,
+    /// Bits of node keys shadowed on the wrapper; 0 means none known.
+    pub shadow_mask: u32,
+}
+
 /// Maps a host handle to its node id, or a negative verdict for a non-node.
 /// Reads return `None` when the source cannot answer certainly.
 pub trait FastPathSource {
@@ -76,27 +88,33 @@ pub trait FastPathSource {
     /// Returns the previous sibling id: `Some(None)` for none, `None` when the node is gone.
     fn previous_sibling(&self, node: u32) -> Option<Option<u32>>;
     /// Mints the Wind host object for `node`; override to preserve wrapper identity.
-    fn wrap_node(&mut self, vm: &mut Vm, node: u32) -> Option<Value> {
-        Some(vm.alloc_host_object(HostHandle::new(node), false))
+    fn wrap_node(&mut self, vm: &mut Vm, node: u32) -> Option<WrappedNode> {
+        Some(WrappedNode {
+            value: vm.alloc_host_object(HostHandle::new(node), false),
+            ran_js: false,
+            brand: None,
+            shadow_mask: 0,
+        })
     }
 }
 
 const SHADOW_CACHE_LEN: usize = 64;
+const NODE_KEY_MASK: u32 = ((1 << 21) - 1) | (1 << 26);
 
 // `epoch` 0 marks an empty entry; real epochs start at 1.
 #[derive(Clone, Copy)]
 struct ShadowEntry {
     realm: usize,
     slot: u32,
-    key_id: u32,
     epoch: u64,
+    cleared: u32,
 }
 
 const EMPTY_SHADOW: ShadowEntry = ShadowEntry {
     realm: 0,
     slot: 0,
-    key_id: 0,
     epoch: 0,
+    cleared: 0,
 };
 
 thread_local! {
@@ -116,6 +134,10 @@ thread_local! {
     static STAT_BRANDS: Cell<u64> = const { Cell::new(0) };
     static STAT_REVALIDATIONS: Cell<u64> = const { Cell::new(0) };
     static STAT_FALLBACKS: Cell<u64> = const { Cell::new(0) };
+    static STAT_PEEKS: Cell<u64> = const { Cell::new(0) };
+    static STAT_SHADOWS: Cell<u64> = const { Cell::new(0) };
+    static STAT_WRAPPERS: Cell<u64> = const { Cell::new(0) };
+    static STAT_V8_TO_WIND: Cell<u64> = const { Cell::new(0) };
     static HAS_BRANDS: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -188,6 +210,10 @@ pub fn fastpath_reset_stats() {
     STAT_BRANDS.with(|count| count.set(0));
     STAT_REVALIDATIONS.with(|count| count.set(0));
     STAT_FALLBACKS.with(|count| count.set(0));
+    STAT_PEEKS.with(|count| count.set(0));
+    STAT_SHADOWS.with(|count| count.set(0));
+    STAT_WRAPPERS.with(|count| count.set(0));
+    STAT_V8_TO_WIND.with(|count| count.set(0));
 }
 
 /// Returns the fast-path counters as the JSON object the stats export expects.
@@ -200,14 +226,38 @@ pub fn fastpath_stats() -> String {
             .join(",")
     });
     format!(
-        "{{\"fastHits\":{},\"brandChecks\":{},\"revalidations\":{},\"fallbacks\":{},\"deoptMask\":{},\"hitsByOp\":[{}]}}",
+        "{{\"fastHits\":{},\"brandChecks\":{},\"revalidations\":{},\"fallbacks\":{},\"deoptMask\":{},\"hitsByOp\":[{}],\"peeks\":{},\"shadowChecks\":{},\"wrappers\":{},\"v8ToWind\":{}}}",
         STAT_HITS.with(Cell::get),
         STAT_BRANDS.with(Cell::get),
         STAT_REVALIDATIONS.with(Cell::get),
         STAT_FALLBACKS.with(Cell::get),
         DEOPT_MASK.with(Cell::get),
         by_op,
+        STAT_PEEKS.with(Cell::get),
+        STAT_SHADOWS.with(Cell::get),
+        STAT_WRAPPERS.with(Cell::get),
+        STAT_V8_TO_WIND.with(Cell::get),
     )
+}
+
+/// Counts one JS peek crossing.
+pub(crate) fn count_peek() {
+    STAT_PEEKS.with(|count| count.set(count.get() + 1));
+}
+
+/// Counts one JS shadow check crossing.
+pub(crate) fn count_shadow_check() {
+    STAT_SHADOWS.with(|count| count.set(count.get() + 1));
+}
+
+/// Counts one JS wrapper mint crossing.
+pub(crate) fn count_wrapper() {
+    STAT_WRAPPERS.with(|count| count.set(count.get() + 1));
+}
+
+/// Counts one V8 to Wind value conversion.
+pub(crate) fn count_v8_to_wind() {
+    STAT_V8_TO_WIND.with(|count| count.set(count.get() + 1));
 }
 
 /// Advances the revalidation epoch after host code that may run V8 has run.
@@ -222,31 +272,52 @@ pub(crate) fn fastpath_epoch() -> u64 {
     EPOCH.with(Cell::get)
 }
 
-fn shadow_index(realm: usize, slot: u32, key_id: u32) -> usize {
-    let mixed = (slot as usize).wrapping_mul(0x9e37_79b1)
-        ^ (key_id as usize).wrapping_mul(0x85eb_ca6b)
-        ^ realm.wrapping_mul(0xc2b2_ae35);
+fn shadow_index(realm: usize, slot: u32) -> usize {
+    let mixed = (slot as usize).wrapping_mul(0x9e37_79b1) ^ realm.wrapping_mul(0xc2b2_ae35);
     mixed & (SHADOW_CACHE_LEN - 1)
 }
 
-/// Returns whether `(realm, slot, key_id)` was found not shadowed in the current epoch.
-pub(crate) fn shadow_cleared(realm: usize, slot: u32, key_id: u32) -> bool {
+/// Returns whether `(realm, slot)` was found not shadowed for `bit` in the current epoch.
+pub(crate) fn shadow_cleared(realm: usize, slot: u32, bit: u8) -> bool {
     let epoch = EPOCH.with(Cell::get);
+    let mask = 1u32 << bit;
     SHADOW_CACHE.with(|cache| {
-        let entry = cache.borrow()[shadow_index(realm, slot, key_id)];
-        entry.epoch == epoch && entry.realm == realm && entry.slot == slot && entry.key_id == key_id
+        let entry = cache.borrow()[shadow_index(realm, slot)];
+        let same = entry.epoch == epoch && entry.realm == realm && entry.slot == slot;
+        same && entry.cleared & mask != 0
     })
 }
 
-/// Records that `(realm, slot, key_id)` is not shadowed in the current epoch.
-pub(crate) fn record_shadow_cleared(realm: usize, slot: u32, key_id: u32) {
+/// Records that `(realm, slot)` is not shadowed for `bit` in the current epoch.
+pub(crate) fn record_shadow_cleared(realm: usize, slot: u32, bit: u8) {
     let epoch = EPOCH.with(Cell::get);
+    let mask = 1u32 << bit;
     SHADOW_CACHE.with(|cache| {
-        cache.borrow_mut()[shadow_index(realm, slot, key_id)] = ShadowEntry {
+        let mut cache = cache.borrow_mut();
+        let index = shadow_index(realm, slot);
+        let entry = &mut cache[index];
+        if entry.epoch == epoch && entry.realm == realm && entry.slot == slot {
+            entry.cleared |= mask;
+            return;
+        }
+        *entry = ShadowEntry {
             realm,
             slot,
-            key_id,
             epoch,
+            cleared: mask,
+        };
+    });
+}
+
+/// Records every key bit in `cleared` as unshadowed for `(realm, slot)` this epoch.
+pub(crate) fn seed_shadow_cleared(realm: usize, slot: u32, cleared: u32) {
+    let epoch = EPOCH.with(Cell::get);
+    SHADOW_CACHE.with(|cache| {
+        cache.borrow_mut()[shadow_index(realm, slot)] = ShadowEntry {
+            realm,
+            slot,
+            epoch,
+            cleared,
         };
     });
 }
@@ -283,6 +354,20 @@ pub fn evict_realm(realm_id: usize) {
             }
         }
     });
+}
+
+/// Forgets cached brand verdicts naming `node_id` and the shadow answers beside them.
+pub fn evict_node_verdict(node_id: u32) {
+    let target = node_id as i32;
+    let removed = NID_BY_HANDLE.with(|map| {
+        let mut map = map.borrow_mut();
+        let before = map.len();
+        map.retain(|_, verdict| *verdict != target);
+        before != map.len()
+    });
+    if removed {
+        SHADOW_CACHE.with(|cache| cache.borrow_mut().fill(EMPTY_SHADOW));
+    }
 }
 
 /// Returns whether `key` is one of the whitelisted DOM fast-path keys.
@@ -356,9 +441,7 @@ fn revalidate(vm: &mut Vm, op: u8) -> Option<u32> {
     let mask = {
         let mut guard = BindingGuard::take();
         let source = guard.source.as_mut()?;
-        let mask = source.revalidate(vm, op);
-        arm_v8_ran();
-        mask
+        source.revalidate(vm, op)
     };
     DEOPT_MASK.with(|deopt| deopt.set(deopt.get() | mask));
     Some(mask)
@@ -373,8 +456,9 @@ fn ensure_valid(vm: &mut Vm, op: u8) -> bool {
     if revalidate(vm, op).is_none() {
         return false;
     }
-    let epoch = EPOCH.with(Cell::get);
-    OP_EPOCH.with(|epochs| epochs.borrow_mut()[op as usize] = epoch);
+    if EPOCH.with(Cell::get) == epoch {
+        OP_EPOCH.with(|epochs| epochs.borrow_mut()[op as usize] = epoch);
+    }
     true
 }
 
@@ -430,11 +514,33 @@ fn string_value(heap: &mut Heap, text: String) -> Value {
 }
 
 fn mint_node(vm: &mut Vm, node: u32) -> Option<Value> {
-    let out = with_source(|source| source.wrap_node(vm, node));
-    if out.is_some() {
+    let epoch = EPOCH.with(Cell::get);
+    let wrapped = with_source(|source| source.wrap_node(vm, node)).flatten()?;
+    if wrapped.ran_js {
         arm_v8_ran();
     }
-    out.flatten()
+    if let Some(verdict) = wrapped.brand {
+        record_minted_brand(vm, wrapped.value, verdict, wrapped.shadow_mask, epoch);
+    }
+    Some(wrapped.value)
+}
+
+fn record_minted_brand(vm: &Vm, value: Value, verdict: i32, shadow_mask: u32, epoch: u64) {
+    if verdict < 0 {
+        return;
+    }
+    let Some(handle) = host_handle_of(vm, value) else {
+        return;
+    };
+    let realm = current_realm();
+    let raw = handle.raw();
+    NID_BY_HANDLE.with(|map| {
+        map.borrow_mut().insert((realm, raw), verdict);
+    });
+    if EPOCH.with(Cell::get) == epoch {
+        let cleared = !shadow_mask & NODE_KEY_MASK;
+        seed_shadow_cleared(realm, raw, cleared);
+    }
 }
 
 fn read_parent(vm: &mut Vm, nid: u32, op: u8) -> Option<Value> {
@@ -584,9 +690,9 @@ fn fast_get_op(vm: &mut Vm, handle: HostHandle, key: &str) -> Option<(u32, u8)> 
     Some((nid, op))
 }
 
-/// Runs the brand and op validity checks before the shadow check.
-pub(crate) fn prepare_fast_get(vm: &mut Vm, handle: HostHandle, key: &str) -> bool {
-    fast_get_op(vm, handle, key).is_some()
+/// Runs the brand and op validity checks before the shadow check; returns the op bit.
+pub(crate) fn prepare_fast_get(vm: &mut Vm, handle: HostHandle, key: &str) -> Option<u8> {
+    fast_get_op(vm, handle, key).map(|(_, op)| op)
 }
 
 fn fast_get_inner(vm: &mut Vm, handle: HostHandle, key: &str) -> Option<Value> {
@@ -780,18 +886,23 @@ fn counted(f: impl FnOnce() -> Option<Value>) -> Option<Value> {
 }
 
 /// Runs the brand and op validity checks a fast call needs before the shadow check.
-pub(crate) fn prepare_fast_call(vm: &mut Vm, handle: HostHandle, key: &str) -> bool {
-    match key {
-        "getAttribute" => resolve_node_op(vm, handle, OP_GET_ATTRIBUTE).is_some(),
-        "hasAttribute" => resolve_node_op(vm, handle, OP_HAS_ATTRIBUTE).is_some(),
-        "contains" => resolve_node_op(vm, handle, OP_CONTAINS).is_some(),
+pub(crate) fn prepare_fast_call(vm: &mut Vm, handle: HostHandle, key: &str) -> Option<u8> {
+    let op = match key {
+        "getAttribute" => OP_GET_ATTRIBUTE,
+        "hasAttribute" => OP_HAS_ATTRIBUTE,
+        "contains" => OP_CONTAINS,
         "getElementById" => {
-            node_for(vm, handle) == Some(DOCUMENT_NID)
-                && ensure_valid(vm, OP_DOC_GET_ELEMENT_BY_ID)
-                && !deopted(OP_DOC_GET_ELEMENT_BY_ID)
+            if node_for(vm, handle) != Some(DOCUMENT_NID) {
+                return None;
+            }
+            if !ensure_valid(vm, OP_DOC_GET_ELEMENT_BY_ID) || deopted(OP_DOC_GET_ELEMENT_BY_ID) {
+                return None;
+            }
+            return Some(OP_DOC_GET_ELEMENT_BY_ID);
         }
-        _ => false,
-    }
+        _ => return None,
+    };
+    resolve_node_op(vm, handle, op).map(|_| op)
 }
 
 /// Calls a fast-path DOM method through the bound source.
@@ -827,341 +938,5 @@ pub fn try_fast_call(vm: &mut Vm, handle: HostHandle, key: &str, args: &[Value])
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::rc::Rc;
-
-    #[derive(Default)]
-    struct FakeNode {
-        node_type: u8,
-        name: String,
-        attrs: HashMap<String, String>,
-        text: Option<String>,
-        parent: Option<u32>,
-        children: Vec<u32>,
-        next_sibling: Option<u32>,
-        previous_sibling: Option<u32>,
-    }
-
-    #[derive(Default)]
-    struct FakeDoc {
-        nodes: HashMap<u32, FakeNode>,
-        brands: HashMap<u32, i32>,
-        deopt: u32,
-        revalidations: Vec<u8>,
-        reenter_brand: bool,
-        reenter_revalidate: bool,
-        reenter_wrap: bool,
-        reentered: Rc<Cell<bool>>,
-    }
-
-    impl FastPathSource for FakeDoc {
-        fn brand(&mut self, vm: &mut Vm, handle: HostHandle) -> i32 {
-            if self.reenter_brand {
-                self.reenter_brand = false;
-                self.reentered.set(true);
-                assert!(with_source(|_| ()).is_none());
-                assert_eq!(brand_check(vm, HostHandle::new(77)), -1);
-            }
-            *self.brands.get(&handle.raw()).unwrap_or(&-1)
-        }
-
-        fn revalidate(&mut self, vm: &mut Vm, op: u8) -> u32 {
-            if self.reenter_revalidate {
-                self.reenter_revalidate = false;
-                self.reentered.set(true);
-                assert!(with_source(|_| ()).is_none());
-                assert!(revalidate(vm, OP_TAG_NAME).is_none());
-            }
-            self.revalidations.push(op);
-            self.deopt
-        }
-
-        fn node_type(&self, node: u32) -> Option<u8> {
-            self.nodes.get(&node).map(|node| node.node_type)
-        }
-
-        fn node_name(&self, node: u32) -> Option<String> {
-            self.nodes.get(&node).map(|node| node.name.clone())
-        }
-
-        fn attribute(&self, node: u32, name: &str) -> Option<Option<String>> {
-            let node = self.nodes.get(&node)?;
-            (node.node_type == 1).then(|| node.attrs.get(name).cloned())
-        }
-
-        fn text(&self, node: u32) -> Option<Option<String>> {
-            self.nodes.get(&node).map(|node| node.text.clone())
-        }
-
-        fn parent(&self, node: u32) -> Option<Option<u32>> {
-            Some(self.nodes.get(&node)?.parent)
-        }
-
-        fn first_child(&self, node: u32) -> Option<Option<u32>> {
-            Some(self.nodes.get(&node)?.children.first().copied())
-        }
-
-        fn last_child(&self, node: u32) -> Option<Option<u32>> {
-            Some(self.nodes.get(&node)?.children.last().copied())
-        }
-
-        fn next_sibling(&self, node: u32) -> Option<Option<u32>> {
-            Some(self.nodes.get(&node)?.next_sibling)
-        }
-
-        fn previous_sibling(&self, node: u32) -> Option<Option<u32>> {
-            Some(self.nodes.get(&node)?.previous_sibling)
-        }
-
-        fn wrap_node(&mut self, vm: &mut Vm, node: u32) -> Option<Value> {
-            if self.reenter_wrap {
-                self.reenter_wrap = false;
-                self.reentered.set(true);
-                assert!(with_source(|_| ()).is_none());
-                assert_eq!(try_fast_get(vm, HostHandle::new(1), "tagName"), None);
-            }
-            Some(vm.alloc_host_object(HostHandle::new(node), false))
-        }
-    }
-
-    fn element(name: &str) -> FakeNode {
-        FakeNode {
-            node_type: 1,
-            name: name.to_owned(),
-            ..FakeNode::default()
-        }
-    }
-
-    fn text_node(text: &str) -> FakeNode {
-        FakeNode {
-            node_type: 3,
-            name: "#text".to_owned(),
-            text: Some(text.to_owned()),
-            ..FakeNode::default()
-        }
-    }
-
-    fn string_of(vm: &Vm, value: Value) -> String {
-        let id = value.as_string().expect("expected string value");
-        String::from_utf16(&vm.heap.string_code_units(id)).expect("valid utf16")
-    }
-
-    fn host_node(vm: &Vm, value: Value) -> u32 {
-        let id = value.as_object().expect("expected host object");
-        vm.heap.header(id).host_handle().raw()
-    }
-
-    fn get_str(vm: &mut Vm, handle: HostHandle, key: &str) -> String {
-        let value = try_fast_get(vm, handle, key).unwrap();
-        string_of(vm, value)
-    }
-
-    fn attr_str(vm: &mut Vm, handle: HostHandle, name: &str) -> String {
-        let value = try_fast_get_attribute(vm, handle, name).unwrap();
-        string_of(vm, value)
-    }
-
-    fn get_node(vm: &mut Vm, handle: HostHandle, key: &str) -> u32 {
-        let value = try_fast_get(vm, handle, key).unwrap();
-        host_node(vm, value)
-    }
-
-    fn fixture() -> FakeDoc {
-        let mut div = element("DIV");
-        div.attrs = HashMap::from([
-            ("id".to_owned(), "box".to_owned()),
-            ("class".to_owned(), "a b".to_owned()),
-            ("title".to_owned(), "T".to_owned()),
-            ("data-x".to_owned(), "1".to_owned()),
-        ]);
-        div.text = Some("hi €".to_owned());
-        div.parent = Some(9);
-        div.children = vec![11];
-        div.next_sibling = Some(20);
-        let mut body = element("BODY");
-        body.children = vec![10];
-        let mut small = element("SPAN");
-        small.attrs.insert("id".to_owned(), "s".to_owned());
-        small.parent = Some(9);
-        small.previous_sibling = Some(10);
-        let mut h2 = text_node("hello");
-        h2.parent = Some(10);
-        FakeDoc {
-            nodes: HashMap::from([(10, div), (11, h2), (9, body), (20, small)]),
-            brands: HashMap::from([(1, 10), (2, 11), (3, 20), (4, 9)]),
-            ..FakeDoc::default()
-        }
-    }
-
-    #[test]
-    fn bind_and_direct_property_text_attribute_reads() {
-        fastpath_reset_stats();
-        fastpath_bind(fixture());
-        let mut vm = Vm::new();
-        let h1 = HostHandle::new(1);
-        let h2 = HostHandle::new(2);
-        let h3 = HostHandle::new(3);
-        let h4 = HostHandle::new(4);
-        assert!(has_brands());
-        assert_eq!(get_str(&mut vm, h1, "tagName"), "DIV");
-        assert_eq!(get_str(&mut vm, h1, "nodeName"), "DIV");
-        assert_eq!(
-            try_fast_get(&mut vm, h1, "nodeType").unwrap(),
-            Value::from_i32(1)
-        );
-        assert_eq!(get_str(&mut vm, h1, "id"), "box");
-        assert_eq!(get_str(&mut vm, h1, "className"), "a b");
-        assert_eq!(get_str(&mut vm, h1, "textContent"), "hi €");
-        assert_eq!(get_str(&mut vm, h2, "textContent"), "hello");
-        assert_eq!(attr_str(&mut vm, h1, "data-x"), "1");
-        assert_eq!(
-            try_fast_get_attribute(&mut vm, h1, "missing").unwrap(),
-            Value::NULL
-        );
-        assert_eq!(try_fast_has_attribute(&mut vm, h1, "title"), Some(true));
-        assert_eq!(try_fast_has_attribute(&mut vm, h1, "missing"), Some(false));
-        assert_eq!(get_node(&mut vm, h1, "firstChild"), 11);
-        assert_eq!(get_node(&mut vm, h1, "lastChild"), 11);
-        assert_eq!(get_node(&mut vm, h2, "parentNode"), 10);
-        assert_eq!(get_node(&mut vm, h2, "parentElement"), 10);
-        assert_eq!(get_node(&mut vm, h3, "previousElementSibling"), 10);
-        assert_eq!(get_node(&mut vm, h1, "nextElementSibling"), 20);
-        assert_eq!(
-            try_fast_get(&mut vm, h4, "parentNode").unwrap(),
-            Value::NULL
-        );
-        assert_eq!(
-            try_fast_get(&mut vm, h4, "parentElement").unwrap(),
-            Value::NULL
-        );
-        assert_eq!(
-            try_fast_get(&mut vm, h3, "firstChild").unwrap(),
-            Value::NULL
-        );
-        assert_eq!(try_fast_get_attribute(&mut vm, h2, "id"), None);
-    }
-
-    #[test]
-    fn hit_and_miss_stats_track_brands_revalidations_and_fallbacks() {
-        fastpath_reset_stats();
-        fastpath_bind(fixture());
-        let mut vm = Vm::new();
-        let h1 = HostHandle::new(1);
-        let miss = HostHandle::new(7);
-        assert_eq!(brand_verdict(0, h1), None);
-        assert!(try_fast_get(&mut vm, h1, "tagName").is_some());
-        assert_eq!(brand_verdict(0, h1), Some(10));
-        assert!(try_fast_get(&mut vm, h1, "tagName").is_some());
-        assert_eq!(try_fast_get(&mut vm, h1, "notAKey"), None);
-        assert_eq!(try_fast_get(&mut vm, miss, "tagName"), None);
-        assert_eq!(try_fast_get(&mut vm, miss, "tagName"), None);
-        assert_eq!(brand_verdict(0, miss), Some(-1));
-        let stats = fastpath_stats();
-        assert!(stats.contains("\"fastHits\":2"), "{stats}");
-        assert!(stats.contains("\"brandChecks\":2"), "{stats}");
-        assert!(stats.contains("\"revalidations\":1"), "{stats}");
-        assert!(stats.contains("\"fallbacks\":3"), "{stats}");
-        assert!(stats.contains("\"hitsByOp\":[0,0,2,"), "{stats}");
-        assert!(is_fast_key("textContent"));
-        assert!(!is_fast_key("notAKey"));
-        evict_handle(0, h1.raw());
-        assert_eq!(brand_verdict(0, h1), None);
-        assert!(try_fast_get(&mut vm, h1, "tagName").is_some());
-        let stats = fastpath_stats();
-        assert!(stats.contains("\"fastHits\":3"), "{stats}");
-        assert!(stats.contains("\"brandChecks\":3"), "{stats}");
-        arm_v8_ran();
-        assert!(try_fast_get(&mut vm, h1, "tagName").is_some());
-        let stats = fastpath_stats();
-        assert!(stats.contains("\"revalidations\":3"), "{stats}");
-    }
-
-    #[test]
-    fn special_node_falls_back_while_neighbor_still_hits() {
-        fastpath_reset_stats();
-        fastpath_bind(fixture());
-        let mut vm = Vm::new();
-        let h1 = HostHandle::new(1);
-        let h3 = HostHandle::new(3);
-        assert!(try_fast_get(&mut vm, h1, "tagName").is_some());
-        assert!(try_fast_get(&mut vm, h3, "tagName").is_some());
-        fastpath_mark_special(10);
-        assert_eq!(try_fast_get(&mut vm, h1, "tagName"), None);
-        assert_eq!(try_fast_get_attribute(&mut vm, h1, "id"), None);
-        assert_eq!(get_str(&mut vm, h3, "tagName"), "SPAN");
-        let stats = fastpath_stats();
-        assert!(stats.contains("\"fastHits\":3"), "{stats}");
-        assert!(stats.contains("\"fallbacks\":2"), "{stats}");
-        assert!(stats.contains("\"hitsByOp\":[0,0,3,"), "{stats}");
-    }
-
-    #[test]
-    fn deopt_mask_blocks_only_the_deopted_op() {
-        fastpath_reset_stats();
-        let mut doc = fixture();
-        doc.deopt = 1 << OP_NODE_TYPE;
-        fastpath_bind(doc);
-        let mut vm = Vm::new();
-        let h1 = HostHandle::new(1);
-        assert_eq!(try_fast_get(&mut vm, h1, "nodeType"), None);
-        assert_eq!(get_str(&mut vm, h1, "tagName"), "DIV");
-        let stats = fastpath_stats();
-        assert!(stats.contains("\"fastHits\":1"), "{stats}");
-        assert!(stats.contains("\"fallbacks\":1"), "{stats}");
-        let mask = 1u32 << OP_NODE_TYPE;
-        assert!(stats.contains(&format!("\"deoptMask\":{mask}")), "{stats}");
-    }
-
-    #[test]
-    fn reentrant_source_callbacks_fall_back_without_panicking() {
-        let mut vm = Vm::new();
-        let h1 = HostHandle::new(1);
-
-        let entered = Rc::new(Cell::new(false));
-        let mut doc = fixture();
-        doc.reenter_brand = true;
-        doc.reentered = entered.clone();
-        fastpath_reset_stats();
-        fastpath_bind(doc);
-        assert!(try_fast_get(&mut vm, h1, "tagName").is_some());
-        assert!(entered.get());
-
-        let entered = Rc::new(Cell::new(false));
-        let mut doc = fixture();
-        doc.reenter_revalidate = true;
-        doc.reentered = entered.clone();
-        fastpath_bind(doc);
-        assert_eq!(get_str(&mut vm, h1, "tagName"), "DIV");
-        assert!(entered.get());
-
-        let entered = Rc::new(Cell::new(false));
-        let mut doc = fixture();
-        doc.reenter_wrap = true;
-        doc.reentered = entered.clone();
-        fastpath_bind(doc);
-        assert_eq!(get_node(&mut vm, h1, "firstChild"), 11);
-        assert!(entered.get());
-    }
-
-    #[test]
-    fn handle_verdicts_are_isolated_per_realm() {
-        fastpath_reset_stats();
-        fastpath_bind(fixture());
-        let mut vm = Vm::new();
-        let h1 = HostHandle::new(1);
-        let previous = swap_realm_id(7);
-        assert!(try_fast_get(&mut vm, h1, "tagName").is_some());
-        assert_eq!(brand_verdict(7, h1), Some(10));
-        assert_eq!(brand_verdict(9, h1), None);
-
-        swap_realm_id(9);
-        assert!(try_fast_get(&mut vm, h1, "tagName").is_some());
-        evict_realm(7);
-        assert_eq!(brand_verdict(7, h1), None);
-        assert_eq!(brand_verdict(9, h1), Some(10));
-        evict_handle(9, h1.raw());
-        assert_eq!(brand_verdict(9, h1), None);
-        swap_realm_id(previous);
-    }
-}
+#[path = "wind_dom_fastpath/tests.rs"]
+mod tests;

@@ -8,6 +8,7 @@ use super::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use wind::atom::Atom;
+use wind::value::StringId;
 use wind::vm::set_property;
 
 #[derive(Clone, Default)]

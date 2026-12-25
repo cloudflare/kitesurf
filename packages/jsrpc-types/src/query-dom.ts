@@ -102,6 +102,10 @@ export interface PageScriptGauges {
     fallbacks: number;
     deoptMask: number;
     hitsByOp: number[];
+    peeks: number;
+    shadowChecks: number;
+    wrappers: number;
+    v8ToWind: number;
   } | null;
   domNodes?: number | null;
   wrappers?: Record<string, number> | null;
