@@ -1997,7 +1997,10 @@ impl BoxStyle {
     /// for edges, which no other box looks at, has to follow it.
     pub(crate) fn with_opacity_of(&self, new: &Self) -> Self {
         let mut style = self.clone();
-        style.set_opacity(new.opacity());
+        let opacity = new.opacity();
+        if style.opacity() != opacity {
+            style.set_rare(|rare| rare.opacity = opacity);
+        }
         style.flags = (self.flags & !FLAG_HAS_INLINE_EDGES) | (new.flags & FLAG_HAS_INLINE_EDGES);
         style
     }
