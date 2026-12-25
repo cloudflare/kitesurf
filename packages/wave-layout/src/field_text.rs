@@ -98,11 +98,13 @@ impl<'a> Content<'a> {
 
     fn shown(&self, text: &'a str) -> Cow<'a, str> {
         let readable = self.readable(text);
-        if self.is_password {
-            readable.chars().map(|_| PASSWORD_LETTER).collect()
-        } else {
-            readable
+        if !self.is_password {
+            return readable;
         }
+        let count = readable.chars().count();
+        let mut shown = String::with_capacity(count * PASSWORD_LETTER.len_utf8());
+        shown.extend(std::iter::repeat(PASSWORD_LETTER).take(count));
+        Cow::Owned(shown)
     }
 }
 
@@ -126,12 +128,12 @@ fn read<T>(doc: &Document, node: NodeId, read: impl FnOnce(Content<'_>) -> T) ->
 /// layout start over.
 #[derive(Clone, Debug, PartialEq)]
 struct Look {
-    is_password: bool,
-    is_multiline: bool,
     style: u64,
     width: u32,
     bidi: UnicodeBidi,
-    language: Option<String>,
+    is_password: bool,
+    is_multiline: bool,
+    language: Option<Box<str>>,
 }
 
 /// The styles of the first paragraph and of all others, which are not indented. No white space
@@ -191,24 +193,40 @@ impl<'a> Field<'a> {
         top: f32,
     ) -> Rc<FieldText> {
         let (doc, node) = (Some(self.doc), Some(self.node));
-        let look = Look {
-            is_password: content.is_password,
-            is_multiline: content.is_multiline,
-            style: self.style.hash64(),
-            width: self.width.to_bits(),
-            bidi: computed_unicode_bidi(doc, node),
-            language: node_language(doc, node).map(str::to_owned),
-        };
+        let style = self.style.hash64();
+        let width = self.width.to_bits();
+        let bidi = computed_unicode_bidi(doc, node);
+        let language = node_language(doc, node);
         let value = content.shown(content.value);
-        let placeholder = Some(content.readable(content.placeholder));
-        let placeholder = placeholder.filter(|text| value.is_empty() && !text.is_empty());
-        let last = last.filter(|last| last.look == look);
+        let placeholder = if value.is_empty() {
+            let text = content.readable(content.placeholder);
+            (!text.is_empty()).then_some(text)
+        } else {
+            None
+        };
+        let last = last.filter(|last| {
+            let look = &last.look;
+            look.is_password == content.is_password
+                && look.is_multiline == content.is_multiline
+                && look.style == style
+                && look.width == width
+                && look.bidi == bidi
+                && look.language.as_deref() == language
+        });
         if let Some(last) = last {
             let old = last.placeholder.as_ref().map(Paragraphs::text);
             if last.value.text() == value && old == placeholder.as_deref() {
                 return Rc::clone(last);
             }
         }
+        let look = Look {
+            style,
+            width,
+            bidi,
+            is_password: content.is_password,
+            is_multiline: content.is_multiline,
+            language: language.map(Box::<str>::from),
+        };
         let mut shaper = Shaper::new(self, &look, text);
         let view = top..top + self.height;
         let old = last.map(|last| &last.value);

@@ -180,12 +180,11 @@ impl Sweep<'_, '_> {
             self.finder.text,
         );
         let margins = margins_of(style, inline);
-        let tag = self
+        let is_control = self
             .doc
             .element(node)
-            .map(|el| el.local_name.to_string())
-            .unwrap_or_default();
-        let baseline = if matches!(tag.as_str(), "input" | "select") {
+            .is_some_and(|el| matches!(&*el.local_name, "input" | "select"));
+        let baseline = if is_control {
             first.unwrap_or(size.height + margins.bottom)
         } else {
             size.height + margins.bottom
@@ -229,7 +228,7 @@ impl Sweep<'_, '_> {
         height_basis: Option<f32>,
         line_style: u32,
     ) -> Result<(u32, AtomicSpec), String> {
-        let el = self.doc.element(node).ok_or("missing".to_string())?;
+        let el = self.doc.element(node).ok_or("missing")?;
         let control = el.ns.is_html() && &*el.local_name == "button";
         if is_replaced_tag(el) && !shows_alt_text(self.doc, node, el) {
             return self.replaced_atomic(node, style_id, parent, inline, height_basis);
@@ -299,23 +298,14 @@ impl Sweep<'_, '_> {
         space.annotation_space = 0.0;
         self.work.roots.push(space.clone());
         let laid = if flex {
-            let id = self
-                .islands
-                .layout
-                .box_id(node)
-                .ok_or("missing".to_string())?;
+            let id = self.islands.layout.box_id(node).ok_or("missing")?;
             self.container(id, parent, used, &space)
         } else {
             self.nested(node, style_id, parent, used)
         };
         self.work.roots.pop();
         let record = laid?;
-        let root = self
-            .records
-            .blocks
-            .get(record)
-            .copied()
-            .ok_or("missing".to_string())?;
+        let root = self.records.blocks.get(record).copied().ok_or("missing")?;
         let want_inside = {
             let style = &self.styles.get(style_id).style;
             display == DisplayMode::InlineBlock && !clips(style) && !style.hides_baselines()

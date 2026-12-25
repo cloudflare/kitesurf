@@ -9,6 +9,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::rc::Rc;
 
+use smallvec::SmallVec;
 use wave_dom::{Document, NodeId};
 use wave_text::TextContext;
 
@@ -41,7 +42,8 @@ struct Lines {
 impl Lines {
     fn of(tree: &FragmentTree, root: FragmentId) -> Self {
         let lines = tree.get(root).map_or(&[][..], |root| tree.lines_for(root));
-        let mut items: Vec<LineItem> = Vec::new();
+        let item_count: usize = lines.iter().map(|line| tree.line_items(line).len()).sum();
+        let mut items: Vec<LineItem> = Vec::with_capacity(item_count);
         let mut all = Vec::with_capacity(lines.len());
         for line in lines {
             let start = items.len();
@@ -199,7 +201,10 @@ impl<'a> Shaper<'a> {
         #[cfg(test)]
         SHAPED.set(SHAPED.get() + 1);
         let style = self.styles[usize::from(!is_first)];
-        let text_box = self.boxes.alloc_synthetic_text(format!("{text}\n"), style);
+        let mut source = String::with_capacity(text.len() + 1);
+        source.push_str(text);
+        source.push('\n');
+        let text_box = self.boxes.alloc_synthetic_text(source, style);
         if let Some(text_box) = self.boxes.get_mut(text_box) {
             text_box.node_id = Some(self.node);
         }
@@ -233,7 +238,7 @@ impl Paragraphs {
         shaper: &mut Shaper<'_>,
         view: &Range<f32>,
     ) -> Self {
-        let parts: Vec<&str> = text.split('\n').collect();
+        let parts: SmallVec<[&str; 8]> = text.split('\n').collect();
         let old = last.map_or(&[][..], |last| last.all.as_slice());
         let is_same =
             |from: usize, to: usize| last.map(|last| last.paragraph(from)) == Some(parts[to]);

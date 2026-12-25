@@ -56,14 +56,26 @@ impl LayoutTable {
     /// none. Chunks that lose their last layout give their memory back.
     fn rename_fragments(&mut self, new_id: impl Fn(FragmentId) -> Option<FragmentId>) {
         for chunk in &mut self.chunks {
+            let mut any = false;
             for entry in chunk.iter_mut() {
+                let Some(id) = entry.prev_frag_id else {
+                    continue;
+                };
                 #[cfg(test)]
-                crate::fragment_visits::visit_some(entry.prev_frag_id);
-                entry.prev_frag_id = entry.prev_frag_id.and_then(&new_id);
+                crate::fragment_visits::visit_some(Some(id));
+                let id = new_id(id);
+                entry.prev_frag_id = id;
+                any |= id.is_some();
             }
-            if chunk.iter().all(|entry| entry.prev_frag_id.is_none()) {
+            if !any {
                 *chunk = Vec::new();
             }
+        }
+        while self.chunks.last().is_some_and(|chunk| chunk.is_empty()) {
+            self.chunks.pop();
+        }
+        if self.chunks.is_empty() {
+            self.chunks = Vec::new();
         }
     }
 
@@ -108,10 +120,11 @@ impl LayoutCache {
     /// The layout that the last pass gave to a box for the same constraints. A box that this pass
     /// laid out already has none, because it only comes back after something around it moved.
     pub fn lookup(&self, box_id: BoxId, constraint_hash: u64) -> Option<LayoutCacheEntry> {
+        if self.current.get(box_id).is_some() {
+            return None;
+        }
         let entry = self.last.get(box_id)?;
-        let is_usable =
-            entry.constraint_hash == constraint_hash && self.current.get(box_id).is_none();
-        is_usable.then_some(*entry)
+        (entry.constraint_hash == constraint_hash).then_some(*entry)
     }
 
     /// The fragment that the last pass made of a box, for any constraints. There is at most one,

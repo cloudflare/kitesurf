@@ -5,6 +5,7 @@
 //! What a text looks like to the boxes around it, and how a box gets another text with the same
 //! look. Nothing else of the page changes then.
 
+use smallvec::SmallVec;
 use wave_dom::NodeId;
 
 use super::{FragmentMark, FragmentPayload, FragmentTree, FLAG_CUSTOM_INK, FLAG_CUSTOM_SCROLL};
@@ -168,7 +169,7 @@ impl FragmentTree {
     /// comes up once for each.
     pub(crate) fn boxes_in(&self, id: FragmentId) -> Vec<BoxId> {
         let mut boxes = Vec::new();
-        let mut stack: Vec<FragmentId> = self.children(id).collect();
+        let mut stack: SmallVec<[FragmentId; 8]> = self.children(id).collect();
         while let Some(id) = stack.pop() {
             boxes.extend(self.get(id).map(|fragment| fragment.box_id));
             stack.extend(self.children(id));

@@ -12,8 +12,8 @@ use smallvec::SmallVec;
 use wave_dom::NodeId;
 
 use super::{
-    follow, Fragment, FragmentInit, FragmentPayload, FragmentTree, LineBox, LineItem, PartialLines,
-    NO_RARE,
+    follow, u32_len, Fragment, FragmentInit, FragmentPayload, FragmentTree, LineBox, LineItem,
+    PartialLines, NO_RARE,
 };
 use crate::geometry::PhysicalRect;
 use crate::round_grid::RoundBackup;
@@ -36,17 +36,25 @@ impl FragmentTree {
     /// Whether line storage holds many more lines than fragments still point at. Column splits
     /// copy the rest of a block into a new range and leave the old one behind.
     pub(crate) fn has_dead_lines(&self) -> bool {
-        let live: usize = self
-            .alloc_order
-            .iter()
-            .filter(|id| !self.replaced.contains_key(id))
-            .filter_map(|&id| self.get(id))
-            .filter_map(|fragment| match fragment.payload() {
-                FragmentPayload::LineRange { len, .. } => Some(len as usize),
-                _ => None,
-            })
-            .sum();
-        self.lines.len() > live.saturating_mul(2).saturating_add(1024)
+        let total = self.lines.len();
+        let limit = |live: usize| live.saturating_mul(2).saturating_add(1024);
+        let has_replaced = !self.replaced.is_empty();
+        let mut live = 0usize;
+        for &id in &self.alloc_order {
+            if has_replaced && self.replaced.contains_key(&id) {
+                continue;
+            }
+            let Some(fragment) = self.get(id) else {
+                continue;
+            };
+            if let FragmentPayload::LineRange { len, .. } = fragment.payload() {
+                live += len as usize;
+                if total <= limit(live) {
+                    return false;
+                }
+            }
+        }
+        total > limit(live)
     }
 
     /// The size of all lines, their items and glyphs. Those that no fragment has any more count, as
@@ -76,7 +84,8 @@ impl FragmentTree {
         let ends = lines.iter().map(|line| line.rect.y + line.rect.height);
         let lines_end = ends.fold(0.0, f32::max);
         let items = lines.iter().flat_map(|line| self.line_items(line));
-        let pieces: Vec<_> = items.filter_map(inline_piece).collect();
+        let pieces: SmallVec<[(NodeId, PhysicalRect); 4]> =
+            items.filter_map(inline_piece).collect();
         // A table cell places its content by this when only the rest of its row changes. It asks
         // before it moves the lines.
         if let Some(layout) = self.evicted_layouts.get_mut(&id) {
@@ -137,20 +146,21 @@ impl FragmentTree {
         if kept == lines.len() {
             return None;
         }
-        let mut out_lines: Vec<LineBox> = Vec::with_capacity(kept);
-        for (index, line) in lines.iter().enumerate() {
+        let lines = self.lines.get_mut(range_start..range_end)?;
+        let mut write = 0usize;
+        for read in 0..lines.len() {
+            let line = lines[read];
             let bottom = line.rect.y + line.rect.height;
             let reaches = bottom >= band.0 && line.rect.y <= band.1;
-            if index != 0 && index != max_index && !reaches {
+            if read != 0 && read != max_index && !reaches {
                 continue;
             }
-            out_lines.push(*line);
+            if write != read {
+                lines[write] = line;
+            }
+            write += 1;
         }
-        let kept = out_lines.len();
-        self.lines
-            .get_mut(range_start..range_start + kept)?
-            .copy_from_slice(&out_lines);
-        let new_len = u32::try_from(kept).ok()?;
+        let new_len = u32::try_from(write).ok()?;
         if let Some(fragment) = self.get_mut(id) {
             fragment.set_payload(FragmentPayload::LineRange {
                 start,
@@ -259,7 +269,8 @@ impl FragmentTree {
     fn move_rare_together(&mut self) {
         let ids = self.alloc_order.iter();
         let used = ids.filter_map(|&id| Some((self.get(id)?.rare_idx, id)));
-        let mut used: Vec<_> = used.filter(|&(slot, _)| slot != NO_RARE).collect();
+        let mut used: SmallVec<[(u32, FragmentId); 16]> =
+            used.filter(|&(slot, _)| slot != NO_RARE).collect();
         used.sort_unstable_by_key(|&(slot, _)| slot);
         // Fragments with the same data share a record, and have to share it afterwards too. Whoever
         // owned a recent record can be gone, so new fragments start with records of their own.
@@ -308,22 +319,25 @@ impl FragmentTree {
             return payload;
         };
         let range = start as usize..(start as usize).saturating_add(len as usize);
-        let lines = self.lines.get(range).unwrap_or(&[]).iter();
-        let lines = lines.map(|line| self.copy_items_to(line, to));
-        let lines: SmallVec<[LineBox; 4]> = lines.collect();
-        let (start, len) = to.push_lines(lines);
-        FragmentPayload::LineRange { start, len }
-    }
-
-    fn copy_items_to(&self, line: &LineBox, to: &mut Self) -> LineBox {
-        let items = self.line_items(line).iter();
-        let items = items.map(|item| self.copy_glyphs_to(item, to));
-        let items: SmallVec<[LineItem; 4]> = items.collect();
-        let (item_start, item_len) = to.push_line_items(&items);
-        LineBox {
-            item_start,
-            item_len,
-            ..*line
+        let lines = self.lines.get(range).unwrap_or(&[]);
+        let new_start = to.lines.len();
+        for line in lines {
+            let item_start = to.line_items.len();
+            for item in self.line_items(line) {
+                let copied = self.copy_glyphs_to(item, to);
+                to.line_items.push(copied);
+            }
+            let item_len = to.line_items.len() - item_start;
+            to.lines.push(LineBox {
+                item_start: u32_len(item_start),
+                item_len: u32_len(item_len),
+                ..*line
+            });
+        }
+        let new_len = to.lines.len() - new_start;
+        FragmentPayload::LineRange {
+            start: u32_len(new_start),
+            len: u32_len(new_len),
         }
     }
 

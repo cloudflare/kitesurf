@@ -90,33 +90,33 @@ impl Records {
 
     /// Count the records from `start` on, which the caller is about to drop.
     pub(super) fn tally_drop(&mut self, start: u32) {
+        let Some(tally) = self.tally.as_deref_mut().filter(|_| COUNTED) else {
+            return;
+        };
         for index in start..self.blocks.len() {
-            let block = self.blocks.get(index).map(key);
-            let (Some(tally), Some(block)) = (self.tally(), block) else {
-                return;
-            };
-            *tally.dropped.entry(block).or_default() += 1;
+            if let Some(block) = self.blocks.get(index) {
+                *tally.dropped.entry(key(block)).or_default() += 1;
+            }
         }
     }
 
     /// Count a copy of the records in a range. The originals are dropped later, but not lost.
     pub(super) fn tally_copy(&mut self, start: Mark, end: Mark) {
+        let Some(tally) = self.tally.as_deref_mut().filter(|_| COUNTED) else {
+            return;
+        };
         for index in start.block..end.block {
-            let block = self.blocks.get(index).map(key);
-            let (Some(tally), Some(block)) = (self.tally(), block) else {
-                return;
-            };
-            *tally.dropped.entry(block).or_default() -= 1;
+            if let Some(block) = self.blocks.get(index) {
+                *tally.dropped.entry(key(block)).or_default() -= 1;
+            }
         }
-        if let Some(tally) = self.tally() {
-            let bytes = (end.block - start.block) as usize * size_of::<BlockRecord>()
-                + (end.paragraph - start.paragraph) as usize * size_of::<ParagraphRecord>()
-                + (end.atomics - start.atomics) * size_of::<AtomicSpec>()
-                + (end.exclusions - start.exclusions) * size_of::<FloatExclusion>()
-                + (end.positioned - start.positioned) * size_of::<PositionedRecord>();
-            tally.copied_records += end.block - start.block;
-            tally.copied_bytes += bytes as u32;
-        }
+        let bytes = (end.block - start.block) as usize * size_of::<BlockRecord>()
+            + (end.paragraph - start.paragraph) as usize * size_of::<ParagraphRecord>()
+            + (end.atomics - start.atomics) * size_of::<AtomicSpec>()
+            + (end.exclusions - start.exclusions) * size_of::<FloatExclusion>()
+            + (end.positioned - start.positioned) * size_of::<PositionedRecord>();
+        tally.copied_records += end.block - start.block;
+        tally.copied_bytes += bytes as u32;
     }
 
     /// The counts of a finished sweep as JSON fields, or nothing if it did not count.
@@ -174,9 +174,17 @@ impl Records {
         let mut out = String::new();
         push_field(&mut out, ",\"kept\":", u64::from(kept));
         push_field(&mut out, ",\"again\":", u64::from(again));
-        push_field(&mut out, ",\"written\":", u64::from(kept + again + tally.copied_records));
+        push_field(
+            &mut out,
+            ",\"written\":",
+            u64::from(kept + again + tally.copied_records),
+        );
         push_field(&mut out, ",\"hidden\":", u64::from(hidden));
-        push_field(&mut out, ",\"copiedRecords\":", u64::from(tally.copied_records));
+        push_field(
+            &mut out,
+            ",\"copiedRecords\":",
+            u64::from(tally.copied_records),
+        );
         push_field(&mut out, ",\"copiedBytes\":", u64::from(tally.copied_bytes));
         out.push_str(",\"kinds\":{");
         for (i, (name, values)) in kinds.iter().enumerate() {

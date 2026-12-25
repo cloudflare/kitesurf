@@ -5,6 +5,8 @@
 //! Changing the children of a block that stays where it is, together with what it needs to be laid
 //! out again.
 
+use smallvec::SmallVec;
+
 use super::{FragmentMark, FragmentTree};
 use crate::context::ConstraintSpace;
 use crate::fc::block_flow::{BlockFlow, FlowEnds};
@@ -65,7 +67,9 @@ impl FragmentTree {
     /// Whether there are no more than `limit` fragments in `id`, with its own. This stops at that
     /// number, however many there are.
     pub(crate) fn has_at_most(&self, id: FragmentId, limit: usize) -> bool {
-        let (mut stack, mut count) = (vec![id], 0);
+        let mut stack: SmallVec<[FragmentId; 8]> = SmallVec::new();
+        stack.push(id);
+        let mut count = 0;
         while let Some(id) = stack.pop() {
             count += 1;
             stack.extend(self.children(id).take(limit));
