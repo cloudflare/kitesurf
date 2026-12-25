@@ -5,12 +5,73 @@
 //! Strings remember the atom they had as a property key. Scripts look up the same few strings
 //! again and again, and finding an atom means reading the whole text twice.
 
-use super::ascii::NO_ATOM;
+use super::ascii::{JsStringData, NO_ATOM};
 use super::StringArena;
 use crate::atom::Atom;
 use crate::value::{StringId, Value};
 
 impl StringArena {
+    /// Joins empty or inline `AsciiShort` pairs with `u64` shifts or a fast rope, avoiding `u128`
+    /// shadow-stack spills. Returns `None` for static 1-byte or non-inline inputs.
+    #[inline(always)]
+    pub(crate) fn concat_short_ascii(
+        &mut self,
+        left: StringId,
+        right: StringId,
+    ) -> Option<StringId> {
+        if left == StringId::EMPTY {
+            return Some(right);
+        }
+        if right == StringId::EMPTY {
+            return Some(left);
+        }
+        let (
+            Some(JsStringData::AsciiShort {
+                hi: ah, bytes: ab, ..
+            }),
+            Some(JsStringData::AsciiShort {
+                hi: bh, bytes: bb, ..
+            }),
+        ) = (self.get(left), self.get(right))
+        else {
+            return None;
+        };
+        let la = usize::from(*ah >> 4);
+        let lb = usize::from(*bh >> 4);
+        let total = la + lb;
+        if total > super::ascii::SHORT {
+            return Some(self.alloc_data(JsStringData::rope(
+                left,
+                right,
+                total as u32,
+                true,
+                false,
+            )));
+        }
+        let a0 = u64::from_le_bytes([ab[0], ab[1], ab[2], ab[3], ab[4], ab[5], ab[6], ab[7]]);
+        let a1 = u64::from_le_bytes([ab[8], ab[9], ab[10], ab[11], 0, 0, 0, 0]);
+        let b0 = u64::from_le_bytes([bb[0], bb[1], bb[2], bb[3], bb[4], bb[5], bb[6], bb[7]]);
+        let b1 = u64::from_le_bytes([bb[8], bb[9], bb[10], bb[11], 0, 0, 0, 0]);
+        let (w0, w1) = if la == 0 {
+            (b0, b1)
+        } else if la < 8 {
+            let s = (la * 8) as u32;
+            (a0 | (b0 << s), a1 | (b0 >> (64 - s)) | (b1 << s))
+        } else {
+            (a0, a1 | (b0 << ((la - 8) * 8)))
+        };
+        if (2..=super::short_cache::MAX_LEN).contains(&total) {
+            let key = (w0 << 8) | (total as u64);
+            return Some(self.intern_short_key(key));
+        }
+        let r0 = w0.to_le_bytes();
+        let r1 = w1.to_le_bytes();
+        let out = [
+            r0[0], r0[1], r0[2], r0[3], r0[4], r0[5], r0[6], r0[7], r1[0], r1[1], r1[2], r1[3],
+        ];
+        Some(self.alloc_short_data(out, total as u8))
+    }
+
     /// Returns the atom of a string that has been a key before.
     #[inline(always)]
     pub(crate) fn key_atom(&self, id: StringId) -> Option<Atom> {

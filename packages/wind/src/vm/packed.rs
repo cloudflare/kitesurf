@@ -7,7 +7,7 @@
 
 use crate::compiler::bytecode::{BinaryConstOp, Opcode};
 use crate::host::HostHooks;
-use crate::value::{TAG_SPECIAL, Value};
+use crate::value::{StringId, TAG_SPECIAL, Value};
 
 use super::{CallOutcome, OpResult, Vm, arguments, cold_ops, dispatch_cold, ic, ops};
 
@@ -132,6 +132,17 @@ fn add_non_string_prims(left: Value, right: Value) -> Option<Packed> {
 }
 
 #[inline(never)]
+fn concat_strings_packed(vm: &mut Vm, a: StringId, b: StringId, pc: u32) -> Packed {
+    if let Some(id) = vm.heap.strings.concat_short_ascii(a, b) {
+        return Packed::from_bits(Value::from_string(id).to_bits());
+    }
+    match vm.heap.strings.concat(a, b) {
+        Ok(id) => Packed::from_bits(Value::from_string(id).to_bits()),
+        Err(error) => super::exception::raise_error(vm, pc, error).into(),
+    }
+}
+
+#[inline(never)]
 pub(super) fn add_slow(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -140,10 +151,7 @@ pub(super) fn add_slow(
     pc: u32,
 ) -> Packed {
     if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
-        return match vm.heap.strings.concat(a, b) {
-            Ok(id) => Packed::from_bits(Value::from_string(id).to_bits()),
-            Err(error) => super::exception::raise_error(vm, pc, error).into(),
-        };
+        return concat_strings_packed(vm, a, b, pc);
     }
     if let Some(packed) = add_non_string_prims(left, right) {
         return packed;
@@ -151,8 +159,8 @@ pub(super) fn add_slow(
     ops::add_slow(vm, host, left, right, pc).into()
 }
 
-/// Handles non-string primitive `+` with a constant before entering `dispatch_cold`.
-/// Leaves strings, objects, symbols, BigInts, and other ops to `binary_const_slow`.
+/// Handles constant `+` for strings and non-string primitives before entering `dispatch_cold`.
+/// Leaves mixed operands, objects, symbols, BigInts, and other ops to `binary_const_slow`.
 #[inline(never)]
 pub(super) fn binary_const_slow(
     vm: &mut Vm,
@@ -162,10 +170,13 @@ pub(super) fn binary_const_slow(
     right: Value,
     pc: u32,
 ) -> Packed {
-    if op == BinaryConstOp::Add
-        && let Some(packed) = add_non_string_prims(left, right)
-    {
-        return packed;
+    if op == BinaryConstOp::Add {
+        if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
+            return concat_strings_packed(vm, a, b, pc);
+        }
+        if let Some(packed) = add_non_string_prims(left, right) {
+            return packed;
+        }
     }
     dispatch_cold::binary_const_slow(vm, host, op, left, right, pc).into()
 }
@@ -216,6 +227,8 @@ pub(super) fn write_upval_slow(vm: &mut Vm, index: usize, value: Value, pc: u32)
 #[cfg(test)]
 mod tests {
     use crate::eval_fresh;
+    use crate::string::StringArena;
+    use crate::value::StringId;
 
     #[test]
     fn non_string_primitive_addition_matches_v8() {
@@ -245,5 +258,62 @@ mod tests {
             "NaN|15|NaN|NaN|NaN|NaN|5|5|true|6|5|2147483648|0|2|2.5|1.5|NaN,NaN,4,5|\
              undefineda|nulla|truea|TypeError|TypeError|NaN:1"
         );
+    }
+
+    #[test]
+    fn short_ascii_concat_matches_v8_across_lengths_and_kinds() {
+        let source = r#"
+            function addDyn(a, b) { return a + b; }
+            function addConst(a) { return a + "-suffix"; }
+            const out = [
+                addDyn("", "abc"), addDyn("abc", ""), addDyn("", ""),
+                addDyn("a", "b"), addDyn("a", "bc"), addDyn("ab", "c"),
+                addDyn("ab", "cd"), addDyn("abc", "defg"),
+                addDyn("abcd", "efgh"), addDyn("abcdefgh", "ijkl"),
+                addDyn("abcdefghij", "kl"), addDyn("ab", "0123456789"),
+                addDyn("alpha", "-suffix"), addDyn("epsilon", "-suffix"),
+                addDyn("abcdefghijkl", "mnopqrstuvwx"),
+                addConst("eta"), addConst("alpha"), addConst("epsilon"),
+                addDyn("a\0", "b\0").length, addDyn("a\0", "b\0").charCodeAt(1),
+                addDyn("a\0", "b\0").charCodeAt(2),
+                addDyn("café", "!"), addDyn("αβ", "γδ"), addDyn("😀", "😁"),
+            ];
+            out.join("|")
+        "#;
+        assert_eq!(
+            eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}")),
+            "abc|abc||ab|abc|abc|abcd|abcdefg|abcdefgh|abcdefghijkl|abcdefghijkl|\
+             ab0123456789|alpha-suffix|epsilon-suffix|abcdefghijklmnopqrstuvwx|\
+             eta-suffix|alpha-suffix|epsilon-suffix|4|0|98|café!|αβγδ|😀😁"
+        );
+    }
+
+    #[test]
+    fn concat_short_ascii_direct_boundaries() {
+        let mut arena = StringArena::new();
+        let src_a = "abcdefghijkl";
+        let src_b = "0123456789xy";
+        for la in 2..=12 {
+            let a = arena.intern_latin1(&src_a.as_bytes()[..la]);
+            for lb in 2..=12 {
+                let b = arena.intern_latin1(&src_b.as_bytes()[..lb]);
+                let id = arena.concat_short_ascii(a, b).expect("short concat");
+                let expected = format!("{}{}", &src_a[..la], &src_b[..lb]);
+                assert_eq!(arena.to_rust_string_lossy(id), expected, "{la}+{lb}");
+            }
+        }
+        let ab = arena.intern_latin1(b"ab");
+        assert_eq!(arena.concat_short_ascii(StringId::EMPTY, ab), Some(ab));
+        assert_eq!(arena.concat_short_ascii(ab, StringId::EMPTY), Some(ab));
+        let nul_a = arena.intern_latin1(b"a\0");
+        let nul_b = arena.intern_latin1(b"b\0");
+        let nul_id = arena.concat_short_ascii(nul_a, nul_b).expect("nul concat");
+        assert_eq!(arena.code_units(nul_id), vec![97, 0, 98, 0]);
+        let one = arena.intern_latin1(b"x");
+        let long = arena.intern_latin1(b"0123456789abc");
+        let wide = arena.intern_utf16(&[0x03B1, 0x03B2]);
+        assert_eq!(arena.concat_short_ascii(one, ab), None);
+        assert_eq!(arena.concat_short_ascii(long, ab), None);
+        assert_eq!(arena.concat_short_ascii(wide, ab), None);
     }
 }
