@@ -194,6 +194,42 @@ impl Heap {
         Value::from_object(ObjectId::from_raw(granule).expect("granted slab granule is nonzero"))
     }
 
+    /// Allocates a `Class0` inline promise cell without building an `ObjHeader` on the stack.
+    /// Keeps hot `Promise.resolve` and `Promise.prototype.then` shortcuts off `alloc_object`.
+    #[inline(always)]
+    pub(crate) fn alloc_promise_inline(
+        &mut self,
+        proto: Option<ObjectId>,
+        payload: u64,
+        tag: u32,
+    ) -> ObjectId {
+        #[cfg(feature = "gc_zeal")]
+        {
+            let mut header = ObjHeader::new(ObjectKind::Promise);
+            header.proto = proto;
+            header.payload = payload;
+            header.aux_u32 = tag;
+            self.alloc_object(SlabClass::Class0, header)
+        }
+        #[cfg(not(feature = "gc_zeal"))]
+        {
+            let granule = self.take_granule(SlabClass::Class0);
+            let proto_raw = proto.map_or(0, ObjectId::raw);
+            let word0 = u64::from(proto_raw) << 32;
+            let word3 = u64::from(FLAG_EXTENSIBLE)
+                | (u64::from(ObjectKind::Promise.as_u8()) << 16)
+                | (u64::from(tag) << 32);
+            let start = granule as usize;
+            let cells = &mut self.cells[start..start + 2];
+            cells[0] = [word0, 0];
+            cells[1] = [payload, word3];
+            self.live_bytes += SlabClass::Class0.cell_bytes() as usize;
+            self.alloc_count += 1;
+            self.allocs_since_gc[0] = self.allocs_since_gc[0].saturating_add(1);
+            ObjectId::from_raw(granule).expect("granted slab granule is nonzero")
+        }
+    }
+
     /// Allocates `[key, val]` pair arrays and their outer array directly as `Class0` cells.
     /// Updates heap counters once for the batch and skips per-array `ObjHeader` encoding.
     #[cfg(not(feature = "gc_zeal"))]
