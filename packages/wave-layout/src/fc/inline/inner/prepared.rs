@@ -1125,6 +1125,12 @@ pub(super) fn prepare(
     };
     collect(ctx, root, &space, key.relative_block, s);
     shape_items(ctx, s, false, key.available, key.plaintext, key.base_rtl);
+    // The first line gets its style from sources that every pass collects again.
+    let can_outlive_pass = !ctx.first_line_sources.contains_key(&root);
+    // Only boxes that a flex, grid, table or shrink-to-fit context can ask again keep content.
+    if can_outlive_pass && !may_repeat(ctx, root) {
+        return;
+    }
     // Ruby overhang reads the raw items after a restore; nothing else does.
     let keep_raw = s.raw.iter().any(|raw| matches!(raw, Raw::Ruby(..)));
     let has_data = !s.collapsed_buf.is_empty()
@@ -1202,11 +1208,56 @@ pub(super) fn prepare(
         styles: 0,
         data,
     };
-    // The first line gets its style from sources that every pass collects again.
-    let can_outlive_pass = !ctx.first_line_sources.contains_key(&root);
     ctx.cache
         .prepared
         .insert(root, content, &s.dom_styles, can_outlive_pass);
+}
+
+/// Whether a box can be measured or laid out again in this pass: a flex, grid, table,
+/// shrink-to-fit or multi-column ancestor, or a shrink-to-fit box of its own.
+fn may_repeat(ctx: &LayoutCtx<'_>, root: BoxId) -> bool {
+    let boxes = ctx.boxes;
+    let doc = ctx.doc;
+    let mut current = Some(root);
+    while let Some(id) = current {
+        let Some(node) = boxes.get(id) else {
+            return false;
+        };
+        let style = boxes.style_by_id(node.style_id);
+        let is_button = node
+            .node_id
+            .and_then(|n| doc.and_then(|d| d.element(n)))
+            .is_some_and(|el| el.ns.is_html() && &*el.local_name == "button");
+        if is_button
+            || matches!(
+                node.kind,
+                BoxKind::InlineBlock
+                    | BoxKind::Flex
+                    | BoxKind::Grid
+                    | BoxKind::Table
+                    | BoxKind::AnonymousTableWrapper
+                    | BoxKind::TableRowGroup
+                    | BoxKind::TableHeaderGroup
+                    | BoxKind::TableFooterGroup
+                    | BoxKind::TableRow
+                    | BoxKind::TableCell
+                    | BoxKind::TableCaption
+                    | BoxKind::Ruby
+            )
+            || style.float != FloatSide::None
+            || matches!(style.position, PositionKind::Absolute | PositionKind::Fixed)
+            || style.width.is_intrinsic_size()
+            || style.height.is_intrinsic_size()
+            || style.width.is_auto_basis_calc()
+            || style.height.is_auto_basis_calc()
+            || style.column_count() > 0
+            || style.column_width().is_some()
+        {
+            return true;
+        }
+        current = node.parent;
+    }
+    false
 }
 
 fn restore(content: &Content, styles: &[BoxStyle], s: &mut InlineScratch) {

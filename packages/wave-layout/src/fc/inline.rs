@@ -110,6 +110,9 @@ impl RelativeOwner {
 #[derive(Clone, Copy)]
 struct TextPiece { node: NodeId, start: u32, letter_box: Option<BoxId>, continues_word: bool }
 
+/// Capacity in bytes above which a scratch buffer grown for a large paragraph is released.
+const TRIM_BYTES: usize = 32 << 10;
+
 /// Reusable scratch buffers shared across inline formatting contexts in one layout pass.
 #[derive(Default)]
 pub struct InlineScratch {
@@ -180,6 +183,63 @@ pub struct InlineScratch {
 }
 
 impl InlineScratch {
+    /// Release room that only a very large paragraph needed, so buffers grown for different
+    /// paragraphs do not all stay alive until the pass ends.
+    fn trim_large(&mut self) {
+        fn trim<T>(v: &mut Vec<T>) {
+            if v.capacity() * std::mem::size_of::<T>() > TRIM_BYTES {
+                v.clear();
+                v.shrink_to_fit();
+            }
+        }
+        if self.collapsed_buf.capacity() > TRIM_BYTES {
+            self.collapsed_buf.clear();
+            self.collapsed_buf.shrink_to_fit();
+        }
+        trim(&mut self.text_pieces);
+        trim(&mut self.source_offsets);
+        trim(&mut self.generated_texts);
+        trim(&mut self.raw);
+        trim(&mut self.rubies);
+        trim(&mut self.items);
+        trim(&mut self.floats);
+        trim(&mut self.float_atoms);
+        trim(&mut self.float_sizes);
+        trim(&mut self.parts_pool);
+        trim(&mut self.shaped.glyphs);
+        trim(&mut self.shaped.runs);
+        trim(&mut self.bidi);
+        trim(&mut self.para_bidi);
+        trim(&mut self.bidi_tmp);
+        trim(&mut self.para_base);
+        trim(&mut self.breaks);
+        trim(&mut self.plans);
+        trim(&mut self.lines);
+        trim(&mut self.children);
+        trim(&mut self.oofs);
+        trim(&mut self.dom_oof_nodes);
+        trim(&mut self.oof_levels);
+        trim(&mut self.oof_widths);
+        trim(&mut self.oof_phys);
+        trim(&mut self.oof_before);
+        trim(&mut self.visuals);
+        trim(&mut self.gaps);
+        trim(&mut self.levels);
+        trim(&mut self.order);
+        trim(&mut self.line_items);
+        trim(&mut self.glyph_tmp);
+        trim(&mut self.line_ranges);
+        trim(&mut self.edge_ranges);
+        trim(&mut self.item_extents);
+        trim(&mut self.seen_nodes);
+        trim(&mut self.wide_spans);
+        trim(&mut self.active_spans);
+        trim(&mut self.relative_line_owners);
+        trim(&mut self.dom_styles);
+        trim(&mut self.dom_text_styles);
+        trim(&mut self.breakable);
+    }
+
     fn clear_for_pass(&mut self) {
         self.collapsed_buf.clear();
         self.generated_texts.clear();
@@ -1653,6 +1713,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         let scroll_frag = ctx.scroll_container_fragment(box_id);
         crate::fc::replaced_oof::record_sticky_constraint_in(ctx, fragment, style, cb, cb_frag, scroll_frag);
     }
+    s.trim_large();
     ctx.inline_scratch = Some(s);
     fragment
 }
