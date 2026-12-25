@@ -566,13 +566,46 @@ fn dispatch_wheel(
     let scale = if delta_mode == 1 { 16.0 } else { 1.0 };
     let dx = delta_x * scale;
     let dy = delta_y * scale;
-    let mut state = host.state.borrow_mut();
-    let x = (state.scroll_x + dx).max(0.0);
-    let y = (state.scroll_y + dy).max(0.0);
-    state.scroll_x = x;
-    state.scroll_y = y;
-    state.page.layout.set_page_scroll(x as f32, y as f32);
-    state.page.mark_mutated();
+    let changed = {
+        let mut state = host.state.borrow_mut();
+        state.page.ensure_layout();
+        let vp = state.page.doc.viewport();
+        let vw = f64::from(vp.width);
+        let vh = f64::from(vp.height);
+        let (max_x, max_y) = state
+            .page
+            .document_element()
+            .and_then(|root| state.page.scroll_metrics(root))
+            .map(|m| {
+                (
+                    (f64::from(m.scroll_width) - vw).max(0.0),
+                    (f64::from(m.scroll_height) - vh).max(0.0),
+                )
+            })
+            .unwrap_or((0.0, 0.0));
+        let x = (state.scroll_x + dx).clamp(0.0, max_x);
+        let y = (state.scroll_y + dy).clamp(0.0, max_y);
+        let moved = (x - state.scroll_x).abs() > 0.01 || (y - state.scroll_y).abs() > 0.01;
+        state.scroll_x = x;
+        state.scroll_y = y;
+        state.page.layout.set_page_scroll(x as f32, y as f32);
+        if moved {
+            state.page.mark_mutated();
+        }
+        moved
+    };
+    if changed {
+        let doc_root = host.state.borrow().page.document_root();
+        let doc_target = host.state.borrow_mut().wrap_node(vm, doc_root);
+        let scroll_ev = crate::web_apis::create_event_obj(vm, host, "Event", "scroll", true, false);
+        let _ = crate::dom_bindings::dispatch_event_on(
+            vm,
+            host,
+            TargetKey::Node(doc_root),
+            doc_target,
+            scroll_ev,
+        );
+    }
     NavOutcome::default()
 }
 

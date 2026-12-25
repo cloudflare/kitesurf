@@ -282,6 +282,7 @@ impl ResourceStore {
         if bytes.is_empty() {
             return;
         }
+        self.image_failed.remove(url);
         if let Some(hash) = self.image_by_url.get(url).copied() {
             if let Some(asset) = self.images.get_mut(&hash)
                 && asset.bytes.as_slice() == bytes.as_slice()

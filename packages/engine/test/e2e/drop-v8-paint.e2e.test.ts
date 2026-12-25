@@ -148,3 +148,36 @@ test("KITESURF_DROP_V8 renders visible UA system-font text glyphs into PNG scree
     await page.close();
   }
 }, 120_000);
+
+test("KITESURF_DROP_V8 mouseWheel scrolls viewport and repaints scrolled region", async ({
+  browserFactory,
+}) => {
+  const browser = await browserFactory({ engine: env.ENGINE_DROP_V8 });
+  const page = await browser.newPage();
+  const cdp = await page.createCDPSession();
+  try {
+    await page.setViewport({ width: 120, height: 100 });
+    await setContent(
+      page,
+      `<!doctype html><html><body style="margin:0"><div style="height:120px;background:#c00"></div><div style="height:200px;background:#00c"></div></body></html>`,
+    );
+    const before = await capturePng(cdp);
+    const mid = (50 * before.width + 60) * 4;
+    expect(before.data[mid]).toBeGreaterThan(180);
+    expect(before.data[mid + 2]).toBeLessThan(40);
+
+    await cdp.send("Input.dispatchMouseEvent", {
+      type: "mouseWheel",
+      x: 60,
+      y: 50,
+      deltaX: 0,
+      deltaY: 140,
+    });
+    const after = await capturePng(cdp);
+    expect(after.data[mid]).toBeLessThan(40);
+    expect(after.data[mid + 2]).toBeGreaterThan(180);
+  } finally {
+    await cdp.detach().catch(() => {});
+    await page.close();
+  }
+}, 120_000);

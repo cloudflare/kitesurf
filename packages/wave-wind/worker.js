@@ -956,6 +956,15 @@ class RetainedPageScriptSession extends RpcTarget {
     this.pendingUpstream.push({ event, params });
   }
 
+  markPaintDirty() {
+    this.seq += 1;
+    if (this.upstream) {
+      try {
+        void this.upstream({ event: "kitesurf.paintDirty", params: {} });
+      } catch {}
+    }
+  }
+
   async sendUpstreamQueue() {
     if (this.pendingUpstream.length === 0) return;
     const items = this.pendingUpstream.splice(0);
@@ -1597,6 +1606,9 @@ class RetainedPageScriptSession extends RpcTarget {
         } catch {}
       }
       this.wasm.preload(sub.url, response.status || 200, contentType, body);
+      if (this.pageLoaded && body.byteLength > 0 && sub.kind !== "Stylesheet") {
+        this.markPaintDirty();
+      }
       if (sub.kind === "Stylesheet" && body.byteLength > 0) {
         const cssText = dec.decode(body);
         if (this.pageLoaded) {
@@ -1611,6 +1623,7 @@ class RetainedPageScriptSession extends RpcTarget {
               });
             } catch {}
           }
+          this.markPaintDirty();
         }
         const extra = [];
         const seenExtra = new Set();
@@ -1999,17 +2012,17 @@ class RetainedPageScriptSession extends RpcTarget {
 
   async awaitLoad() {
     const pending = this.pendingPreloads || [];
+    let updated = false;
     if (pending.length > 0) {
       await Promise.race([
         Promise.allSettled(pending),
         new Promise((resolve) => setTimeout(resolve, 10_000)),
       ]);
       this.pendingPreloads = [];
-      try {
-        this.ksCall("__ks.recordScene", {});
-      } catch {}
+      updated = true;
     }
-    await this.loadPendingImages();
+    if (await this.loadPendingImages()) updated = true;
+    if (updated) this.markPaintDirty();
     await this.flushHostEvents({ pumpAsync: false });
     return { ...this.drainReply(), exceptions: this.pendingExceptions.splice(0), phases: {} };
   }
@@ -2520,6 +2533,7 @@ class RetainedPageScriptSession extends RpcTarget {
         params.deltaMode = Number(i.deltaMode) || 0;
       }
       nav = this.ksCall("Input.dispatchMouseEvent", params) || {};
+      this.markPaintDirty();
     }
     await this.flushHostEvents({ pumpAsync: false });
     const reply = { ...emptyKeyReply(), ...this.drainReply(), hashNavigateTo: null };
@@ -2542,6 +2556,7 @@ class RetainedPageScriptSession extends RpcTarget {
       };
       if (typeof i.keyCode === "number") params.windowsVirtualKeyCode = i.keyCode;
       nav = this.ksCall("Input.dispatchKeyEvent", params) || {};
+      this.markPaintDirty();
     }
     await this.flushHostEvents({ pumpAsync: false });
     const reply = { ...emptyKeyReply(), ...this.drainReply() };
@@ -2551,6 +2566,7 @@ class RetainedPageScriptSession extends RpcTarget {
 
   async insertText(text) {
     this.wasm.cdp("Input.insertText", { text: String(text ?? "") });
+    this.markPaintDirty();
     await this.flushHostEvents({ pumpAsync: false });
     return { ...emptyKeyReply(), ...this.drainReply() };
   }
@@ -2608,6 +2624,23 @@ class RetainedPageScriptSession extends RpcTarget {
 
   recordScene(args) {
     const a = args || {};
+    if (
+      typeof a.sinceSeq === "number" &&
+      a.sinceSeq === this.seq &&
+      a.clip === undefined &&
+      !a.omitBackground
+    ) {
+      return {
+        scene: null,
+        seq: this.seq,
+        scrollX: this.scrollX,
+        scrollY: this.scrollY,
+        unchanged: true,
+        idle: this.pendingPreloads.length === 0,
+        clip: null,
+        partial: false,
+      };
+    }
     const params = {};
     if (a.clip !== undefined) params.clip = a.clip;
     if (typeof a.omitBackground === "boolean") params.omitBackground = a.omitBackground;
@@ -2635,14 +2668,13 @@ class RetainedPageScriptSession extends RpcTarget {
     if (!out || typeof out.scrollX !== "number" || typeof out.scrollY !== "number") {
       this.updateScrollFromLayout();
     }
-    this.seq += 1;
     return {
       scene,
       seq: this.seq,
       scrollX: this.scrollX,
       scrollY: this.scrollY,
       unchanged: false,
-      idle: true,
+      idle: this.pendingPreloads.length === 0,
       clip: a.clip ?? null,
       partial: false,
     };
@@ -2670,6 +2702,7 @@ class RetainedPageScriptSession extends RpcTarget {
         error: errorMessage(err),
       };
     }
+    this.markPaintDirty();
     return { ok: true, width, height, scrollX: this.scrollX, scrollY: this.scrollY };
   }
 
