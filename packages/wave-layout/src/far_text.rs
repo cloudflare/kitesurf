@@ -22,13 +22,15 @@ impl LayoutEngine {
         if self.inline_eviction_disabled {
             return;
         }
-        // Text that has to stay can be over the budget alone. The room that the vectors of lines,
-        // items and glyphs grew for is text too: 2 MB of lines can sit in 4 MB of room.
+        // Text that has to stay can be over the budget alone. Waiting until there is twice as much
+        // keeps the walk through the page as rare as it is for other pages.
         let (bytes, room) = self.fragments.text_capacity();
-        let limit = TEXT_BUDGET.max(self.text_left);
-        if room > limit || bytes > limit {
+        let limit = TEXT_BUDGET.max(2 * self.text_left);
+        if bytes > limit || room > limit {
             self.drop_far_lines();
         } else if room > bytes.saturating_mul(2) {
+            // The vectors of lines grew for twice the room their text needs: give it back without
+            // walking the page.
             self.fragments.shrink_text();
         }
     }
