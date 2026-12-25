@@ -408,3 +408,152 @@ fn switch_table_matches_short_and_long_dynamic_strings() {
     "#;
     assert_eq!(crate::eval_fresh(source).unwrap(), "1,2,4,5,12,13,0");
 }
+
+#[test]
+fn short_cmp_and_eq_handle_nuls_prefixes_and_representations() {
+    let mut arena = StringArena::new();
+    let mut ids = Vec::new();
+    for text in [
+        "",
+        "\0",
+        "\0\0",
+        "a",
+        "a\0",
+        "a\0b",
+        "ab",
+        "abcdefgh",
+        "abcdefgh\0",
+        "abcdefgh\0a",
+        "abcdefghijk",
+        "abcdefghijkl",
+        "abcdefghijklm",
+    ] {
+        ids.push(arena.intern_str(text));
+    }
+    ids.push(arena.intern_known_ascii(b"abcdefghijklm"));
+    ids.push(arena.intern_latin1(b"a\xe9"));
+    ids.push(arena.intern_utf16(&[0x61, 0x03b1]));
+    let base = arena.intern_str("xxabcyy");
+    ids.push(arena.slice_view(base, 2, 3));
+    let ab = arena.intern_str("ab");
+    let c = arena.intern_str("c");
+    ids.push(arena.rope(ab, c));
+    let units: Vec<Vec<u16>> = ids.iter().map(|&id| arena.code_units(id)).collect();
+    for (i, &a) in ids.iter().enumerate() {
+        for (j, &b) in ids.iter().enumerate() {
+            let expected = units[i].cmp(&units[j]);
+            assert_eq!(arena.compare(a, b), expected, "{a:?} <=> {b:?}");
+            assert_eq!(
+                arena.same_text(a, b),
+                units[i] == units[j],
+                "{a:?} == {b:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn join_add_fast_and_short_template_cover_copy_boundaries_and_numbers() {
+    use crate::value::Value;
+
+    let mut arena = StringArena::new();
+    let prefix = Value::from_string(arena.intern_str("pre"));
+    let suffix = Value::from_string(arena.intern_str("suf"));
+    for len in [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 12, 13, 15, 16, 17, 32] {
+        let part_text: String = (0..len)
+            .map(|index| char::from(b'a' + (index % 26) as u8))
+            .collect();
+        let part = Value::from_string(arena.intern_str(&part_text));
+        let parts = [prefix, part, suffix];
+        let expected = format!("pre{part_text}suf");
+        let joined = arena.join_add_fast(&parts).expect("join_add_fast");
+        let template = arena.short_template(&parts).expect("short_template");
+        for id in [joined, template] {
+            assert!(arena.is_ascii(id), "len {len}");
+            assert_eq!(
+                arena.ascii_bytes(id),
+                Some(expected.as_bytes()),
+                "len {len}"
+            );
+            assert_eq!(arena.to_rust_string_lossy(id), expected, "len {len}");
+        }
+    }
+    let numbers = [
+        (Value::from_i32(0), "0"),
+        (Value::from_i32(9), "9"),
+        (Value::from_i32(10), "10"),
+        (Value::from_i32(99), "99"),
+        (Value::from_i32(100), "100"),
+        (Value::from_i32(999), "999"),
+        (Value::from_i32(1000), "1000"),
+        (Value::from_i32(9999), "9999"),
+        (Value::from_i32(10000), "10000"),
+        (Value::from_i32(-1), "-1"),
+        (Value::from_i32(-99), "-99"),
+        (Value::from_i32(-10000), "-10000"),
+        (Value::from_i32(i32::MAX), "2147483647"),
+        (Value::from_i32(i32::MIN), "-2147483648"),
+        (Value::from_f64(-0.0), "0"),
+        (Value::from_f64(1.5), "1.5"),
+        (Value::from_f64(f64::NAN), "NaN"),
+        (Value::from_f64(f64::INFINITY), "Infinity"),
+        (Value::TRUE, "true"),
+        (Value::FALSE, "false"),
+        (Value::NULL, "null"),
+        (Value::UNDEFINED, "undefined"),
+    ];
+    for (value, expected) in numbers {
+        let parts = [value];
+        let joined = arena.join_add_fast(&parts).expect("join number");
+        let template = arena.short_template(&parts).expect("template number");
+        for id in [joined, template] {
+            assert_eq!(arena.to_rust_string_lossy(id), expected);
+        }
+    }
+    for number in 0..=105 {
+        let id = arena
+            .primitive_text(Value::from_i32(number))
+            .expect("primitive int");
+        assert_eq!(arena.to_rust_string_lossy(id), number.to_string());
+    }
+    assert_eq!(
+        arena.primitive_text(Value::from_i32(42)),
+        arena.primitive_text(Value::from_i32(42))
+    );
+}
+
+#[test]
+fn string_compare_and_concat_js_semantics_and_fuel() {
+    let script = r#"JSON.stringify([
+      "a" < "a\0",
+      "a\0" < "ab",
+      "\0" > "",
+      "a\0b" > "a",
+      "a\0" == "a",
+      "a\0" === "a\0",
+      ("hello" + " " + "world" + "!") === "hello world!",
+      ("hello" + " " + "world" + "!") < "hello world\"",
+      ("hello" + " " + "world" + "!") > "hello world ",
+      (() => { let r = ""; if ("a" < "a\0") r += "1"; if ("a\0" <= "a\0") r += "2"; if ("ab" > "a\0") r += "3"; if ("a\0" >= "a") r += "4"; if ("a\0" == ("a" + "\0")) r += "5"; return r; })(),
+      (() => { let s = "a"; for (let i = 0; i < 15; i++) s += String.fromCharCode(98 + i); return s; })(),
+      (() => { const m = new Map(); for (let i = 0; i < 20; i++) m.set("k" + i, i); return m.get(("k" + 15).slice(0)) + ":" + m.has("missing") + ":" + m.has(`k${7}`); })(),
+    ])"#;
+    assert_eq!(
+        crate::eval_fresh(script).as_deref(),
+        Ok(concat!(
+            r#"[true,true,true,true,false,true,true,true,true,"12345","#,
+            r#""abcdefghijklmnop","15:false:true"]"#
+        ))
+    );
+    for source in ["if (a < b) 1; else 0", "a < b", "if (a == b) 1; else 0"] {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script("var a = 'x'.repeat(4096), b = 'y'.repeat(4096); 0")
+            .expect("setup");
+        engine.realm_mut().vm.reset_fuel(10);
+        let error = engine.eval_script(source).expect_err("fuel");
+        assert_eq!(error.kind, crate::error::ErrorKind::InternalError);
+        assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+        engine.realm_mut().vm.reset_fuel(u64::MAX);
+    }
+}

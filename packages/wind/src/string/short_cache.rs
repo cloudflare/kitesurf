@@ -182,7 +182,7 @@ impl StringArena {
         key: u64,
         base: usize,
     ) -> StringId {
-        let id = self.intern_latin1(&buf[..len]);
+        let id = self.alloc_short_ascii(*buf, len as u8);
         if self.short_cache.0.is_none() {
             self.short_cache.0 = alloc_table();
         }

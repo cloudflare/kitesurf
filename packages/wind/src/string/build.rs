@@ -555,6 +555,7 @@ struct StringMeta<'a> {
     ascii: bool,
     wide: bool,
     flat_ascii: Option<&'a [u8]>,
+    tail_candidate: bool,
 }
 
 impl StringArena {
@@ -596,8 +597,7 @@ impl StringArena {
         if len == 1 {
             return StringId(u32::from(bytes[0]) + 1);
         }
-        let data = JsStringData::ascii_short(bytes, len);
-        self.alloc_data(data)
+        self.alloc_short_data(bytes, len)
     }
 
     /// Allocates an inline ASCII string from two SWAR `u64` words without a stack buffer copy.
@@ -662,14 +662,15 @@ impl StringArena {
             if (0..=9).contains(&int) {
                 return Some(StringId(u32::from(b'0' + int as u8) + 1));
             }
+            if (10..=99).contains(&int) {
+                let index = int as usize * 2;
+                let (b0, b1) = (chunks::TWO_DIGITS[index], chunks::TWO_DIGITS[index + 1]);
+                return Some(self.intern_pair_bytes(b0, b1));
+            }
             let mut buf = [0u8; SHORT_JOIN_MAX];
             let mut len = 0;
             if chunks::push_tiny_i32(&mut buf, &mut len, int) {
-                if len <= super::short_cache::MAX_LEN {
-                    return Some(self.intern_short_cached(&buf, len));
-                }
-                let data = JsStringData::ascii_short(buf, len as u8);
-                return Some(self.alloc_data(data));
+                return Some(self.finish_short_buf(&buf, len));
             }
         }
         chunks::with_primitive_text(value, |text| self.intern_known_ascii(text))
@@ -683,15 +684,31 @@ impl StringArena {
             return Ok(left);
         }
         if !right.is_gc_managed() {
+            let byte = (right.0 - 1) as u8;
             if !left.is_gc_managed() {
-                let mut buf = [0u8; SHORT_JOIN_MAX];
-                buf[0] = (left.0 - 1) as u8;
-                buf[1] = (right.0 - 1) as u8;
-                return Ok(self.intern_short_cached(&buf, 2));
+                return Ok(self.intern_pair_bytes((left.0 - 1) as u8, byte));
             }
-            let id = self.append_tail_byte(left, (right.0 - 1) as u8);
-            if id != StringId::EMPTY {
-                return Ok(id);
+            let (short, tail) = match self.get(left) {
+                Some(JsStringData::AsciiShort { hi, bytes, .. }) => {
+                    (Some((*hi >> 4, *bytes)), false)
+                }
+                Some(JsStringData::Slice { .. } | JsStringData::Rope { .. }) => (None, true),
+                _ => (None, false),
+            };
+            if let Some((len_hi, mut buf)) = short {
+                let len = usize::from(len_hi);
+                if len < SHORT {
+                    buf[len] = byte;
+                    return Ok(self.finish_short_buf(&buf, len + 1));
+                }
+                let data = JsStringData::rope(left, right, (SHORT + 1) as u32, true, false);
+                return Ok(self.alloc_data(data));
+            }
+            if tail {
+                let id = self.append_tail_byte(left, byte);
+                if id != StringId::EMPTY {
+                    return Ok(id);
+                }
             }
         }
         let a = chunks::string_meta(self, left);
@@ -712,7 +729,7 @@ impl StringArena {
         if total > SHORT_CONCAT {
             let (a_ascii, a_wide, b_ascii, b_wide, b_len) =
                 (a.ascii, a.wide, b.ascii, b.wide, b.len);
-            if !a_wide && !b_wide && b_len <= TAIL_APPEND_MAX {
+            if a.tail_candidate && !a_wide && !b_wide && b_len <= TAIL_APPEND_MAX {
                 let id = self.append_tail_short(left, right, b_ascii);
                 if id != StringId::EMPTY {
                     return Ok(id);
@@ -726,12 +743,17 @@ impl StringArena {
             let mut pos = 0;
             chunks::copy_short(&mut buf, &mut pos, ab);
             chunks::copy_short(&mut buf, &mut pos, bb);
-            if total as usize <= super::short_cache::MAX_LEN {
-                return Ok(self.intern_short_cached(&buf, total as usize));
-            }
-            return Ok(self.alloc_short_ascii(buf, total as u8));
+            return Ok(self.finish_short_buf(&buf, total as usize));
         }
         Ok(chunks::concat_long(self, left, right))
+    }
+
+    #[inline(always)]
+    fn finish_short_buf(&mut self, buf: &[u8; SHORT], total: usize) -> StringId {
+        if total > super::short_cache::MAX_LEN {
+            return self.alloc_short_ascii(*buf, total as u8);
+        }
+        self.intern_short_cached(buf, total)
     }
 
     fn add_ascii_i32(&mut self, left: Value, right: Value) -> Option<StringId> {
@@ -751,7 +773,7 @@ impl StringArena {
         if len <= super::short_cache::MAX_LEN {
             return Some(self.intern_short_cached(&buf, len));
         }
-        Some(self.intern_latin1(&buf[..len]))
+        Some(self.alloc_short_ascii(buf, len as u8))
     }
 
     /// Computes `left + right` when one side is a string and the other one is a primitive that
@@ -816,16 +838,14 @@ impl StringArena {
         }
         if (2..=super::short_cache::MAX_LEN).contains(&len) {
             let mut buf = [0u8; SHORT_JOIN_MAX];
-            chunks::copy_slice_no_bulk(&mut buf[..len], bytes);
+            chunks::copy_up_to_16_raw(&mut buf[..len], bytes);
             return Some(self.intern_short_cached(&buf, len));
         }
         if len <= SHORT {
             return JsStringData::short_ascii(bytes).map(|data| self.alloc_data(data));
         }
-        core::str::from_utf8(bytes).ok().map(|text| {
-            let data = JsStringData::from_ascii(text);
-            self.alloc_data(data)
-        })
+        let data = JsStringData::latin1(bytes.to_vec().into_boxed_slice(), true);
+        Some(self.alloc_data(data))
     }
 
     /// Joins the parts of a template directly in an inline buffer when all parts are short
@@ -845,11 +865,10 @@ impl StringArena {
             return Some(StringId(u32::from(bytes[0]) + 1));
         }
         if len > SHORT {
-            let text = core::str::from_utf8(&bytes[..len]).ok()?;
-            return Some(self.alloc_data(JsStringData::from_ascii(text)));
+            let data = JsStringData::latin1(bytes[..len].to_vec().into_boxed_slice(), true);
+            return Some(self.alloc_data(data));
         }
-        let data = JsStringData::short_ascii(&bytes[..len])?;
-        Some(self.alloc_data(data))
+        JsStringData::short_ascii(&bytes[..len]).map(|data| self.alloc_data(data))
     }
 
     #[optimize(size)]

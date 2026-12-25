@@ -292,6 +292,54 @@ pub(super) fn load_prims(vm: &mut Vm, word: u32) {
     }
 }
 
+fn compare_strings(
+    vm: &mut Vm,
+    test: CompareTest,
+    a: crate::value::StringId,
+    b: crate::value::StringId,
+    pc: u32,
+) -> Option<CompareVerdict> {
+    let equal_only = matches!(test, CompareTest::StrictEq | CompareTest::LooseEq);
+    let ordered = matches!(
+        test,
+        CompareTest::Lt | CompareTest::Le | CompareTest::Gt | CompareTest::Ge
+    );
+    if !equal_only && !ordered {
+        return None;
+    }
+    if a == b {
+        return Some(CompareVerdict::Bool(
+            equal_only || matches!(test, CompareTest::Le | CompareTest::Ge),
+        ));
+    }
+    if equal_only && !a.is_gc_managed() && !b.is_gc_managed() {
+        return Some(CompareVerdict::Bool(false));
+    }
+    if vm.fuel != u64::MAX && a.is_gc_managed() && b.is_gc_managed() {
+        let work = ops::string_compare_work(vm.heap.strings.len(a), vm.heap.strings.len(b));
+        if work > 0
+            && let Err(error) = vm.charge_work(work)
+        {
+            return Some(match exception::raise_error(vm, pc, error) {
+                OpResult::Caught => CompareVerdict::Caught,
+                _ => CompareVerdict::Unhandled,
+            });
+        }
+    }
+    let flag = if equal_only {
+        vm.heap.strings.same_text(a, b)
+    } else {
+        let ord = vm.heap.strings.compare(a, b);
+        match test {
+            CompareTest::Lt => ord.is_lt(),
+            CompareTest::Le => ord.is_le(),
+            CompareTest::Gt => ord.is_gt(),
+            _ => ord.is_ge(),
+        }
+    };
+    Some(CompareVerdict::Bool(flag))
+}
+
 #[cold]
 #[inline(never)]
 pub(super) fn compare_slow(
@@ -302,6 +350,11 @@ pub(super) fn compare_slow(
     right: Value,
     pc: u32,
 ) -> CompareVerdict {
+    if let (Some(a), Some(b)) = (left.as_string(), right.as_string())
+        && let Some(verdict) = compare_strings(vm, test, a, b, pc)
+    {
+        return verdict;
+    }
     if let Some(equal) = super::bigint_fast::compare_jump(&vm.heap, test, left, right) {
         return CompareVerdict::Bool(equal);
     }

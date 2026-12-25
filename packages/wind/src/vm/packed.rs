@@ -84,7 +84,6 @@ macro_rules! packed {
 }
 
 packed! {
-    add_slow(left: Value, right: Value, pc: u32) in ops;
     sub_slow(left: Value, right: Value, pc: u32) in ops;
     mul_slow(left: Value, right: Value, pc: u32) in ops;
     div_slow(left: Value, right: Value, pc: u32) in ops;
@@ -92,7 +91,6 @@ packed! {
     neg_slow(value: Value, pc: u32) in ops;
     add_imm_slow(op: Opcode, source: Value, imm: i32, pc: u32) in ops;
     bitwise_slow(op: Opcode, left: Value, right: Value, pc: u32) in ops;
-    cold_compare(op: Opcode, left: Value, right: Value, pc: u32) in dispatch_cold;
     binary_const_slow(op: BinaryConstOp, left: Value, right: Value, pc: u32) in dispatch_cold;
     read_prop_ic(word: u32, object: Value, pc: u32) in ic;
     set_prop_ic(word: u32, target: Value, value: Value, pc: u32) in ic;
@@ -101,6 +99,56 @@ packed! {
     read_global(word: u32, pc: u32) in cold_ops;
     write_global(reg: u8, name: u16, pc: u32) in cold_ops;
     keep(kept: u8, pc: u32) in arguments;
+}
+
+#[inline(never)]
+pub(super) fn add_slow(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    left: Value,
+    right: Value,
+    pc: u32,
+) -> Packed {
+    if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
+        return match vm.heap.strings.concat(a, b) {
+            Ok(id) => Packed::from_bits(Value::from_string(id).to_bits()),
+            Err(error) => super::exception::raise_error(vm, pc, error).into(),
+        };
+    }
+    ops::add_slow(vm, host, left, right, pc).into()
+}
+
+#[inline(never)]
+pub(super) fn cold_compare(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    op: Opcode,
+    left: Value,
+    right: Value,
+    pc: u32,
+) -> Packed {
+    if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
+        let ord = if a == b {
+            core::cmp::Ordering::Equal
+        } else {
+            if vm.fuel != u64::MAX && a.is_gc_managed() && b.is_gc_managed() {
+                let work = ops::string_compare_work(vm.heap.strings.len(a), vm.heap.strings.len(b));
+                if work > 0
+                    && let Err(error) = vm.charge_work(work)
+                {
+                    return super::exception::raise_error(vm, pc, error).into();
+                }
+            }
+            vm.heap.strings.compare(a, b)
+        };
+        let result = if op == Opcode::Lt {
+            ord.is_lt()
+        } else {
+            ord.is_le()
+        };
+        return Packed::from_bits(super::dispatch::bool_value(result).to_bits());
+    }
+    dispatch_cold::cold_compare(vm, host, op, left, right, pc).into()
 }
 
 #[inline(never)]

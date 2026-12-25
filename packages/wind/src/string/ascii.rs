@@ -274,6 +274,7 @@ impl JsStringData {
                 Some(bytes.get(..usize::from(*hi >> 4)).unwrap_or(bytes))
             }
             Self::AsciiLong { text, .. } => Some(text.as_bytes()),
+            Self::Latin1 { hi, bytes, .. } if *hi & FLAG_ASCII != 0 => Some(bytes),
             _ => None,
         }
     }
@@ -358,26 +359,61 @@ fn short_as_str(bytes: &[u8; SHORT], len: u8) -> &str {
 }
 
 #[inline(always)]
-pub(super) fn hash_short_words(bytes: &[u8; SHORT], len: u32) -> u32 {
-    if len <= 4 {
-        let mut h = super::FNV_OFFSET;
-        let prime2 = super::FNV_PRIME.wrapping_mul(super::FNV_PRIME);
-        for &byte in &bytes[..len as usize] {
-            h = (h ^ u32::from(byte)).wrapping_mul(prime2);
-        }
-        return h.max(1);
+pub(super) fn short_eq(ah: u8, ab: &[u8; SHORT], bh: u8, bb: &[u8; SHORT]) -> bool {
+    let a0 = u64::from_le_bytes([ab[0], ab[1], ab[2], ab[3], ab[4], ab[5], ab[6], ab[7]]);
+    let b0 = u64::from_le_bytes([bb[0], bb[1], bb[2], bb[3], bb[4], bb[5], bb[6], bb[7]]);
+    let a1 = u32::from_le_bytes([ab[8], ab[9], ab[10], ab[11]]);
+    let b1 = u32::from_le_bytes([bb[8], bb[9], bb[10], bb[11]]);
+    (ah >> 4) == (bh >> 4) && a0 == b0 && a1 == b1
+}
+
+#[inline(always)]
+pub(super) fn short_cmp(ah: u8, ab: &[u8; SHORT], bh: u8, bb: &[u8; SHORT]) -> core::cmp::Ordering {
+    let a0 = u64::from_be_bytes([ab[0], ab[1], ab[2], ab[3], ab[4], ab[5], ab[6], ab[7]]);
+    let b0 = u64::from_be_bytes([bb[0], bb[1], bb[2], bb[3], bb[4], bb[5], bb[6], bb[7]]);
+    if a0 != b0 {
+        return a0.cmp(&b0);
     }
-    let w0 = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-    let w1 = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    let w2 = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-    let mut h = w0.wrapping_mul(0x9E37_79B1)
-        ^ w1.wrapping_mul(0x85EB_CA77)
-        ^ w2.wrapping_mul(0xC2B2_AE3D)
-        ^ len.wrapping_mul(0x27D4_EB2F);
-    h ^= h >> 16;
-    h = h.wrapping_mul(0x85EB_CA6B);
-    h ^= h >> 13;
-    h.max(1)
+    let a1 = u32::from_be_bytes([ab[8], ab[9], ab[10], ab[11]]);
+    let b1 = u32::from_be_bytes([bb[8], bb[9], bb[10], bb[11]]);
+    if a1 != b1 {
+        return a1.cmp(&b1);
+    }
+    (ah >> 4).cmp(&(bh >> 4))
+}
+
+#[inline(always)]
+pub(super) fn compare_flat(a: &JsStringData, b: &JsStringData) -> Option<core::cmp::Ordering> {
+    if let (
+        JsStringData::AsciiShort {
+            hi: ah, bytes: ab, ..
+        },
+        JsStringData::AsciiShort {
+            hi: bh, bytes: bb, ..
+        },
+    ) = (a, b)
+    {
+        return Some(short_cmp(*ah, ab, *bh, bb));
+    }
+    let (ab, bb) = (a.ascii_bytes()?, b.ascii_bytes()?);
+    if let (Some(&x), Some(&y)) = (ab.first(), bb.first())
+        && x != y
+    {
+        return Some(x.cmp(&y));
+    }
+    Some(ab.cmp(bb))
+}
+
+#[inline(always)]
+pub(super) fn hash_short_words(bytes: &[u8; SHORT], len: u32) -> u32 {
+    let w0 = u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]);
+    let w1 = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let x = (w0 ^ ((u64::from(w1) << 17).wrapping_add(u64::from(len))))
+        .wrapping_mul(0x9E37_79B1_85EB_CA87);
+    let y = (x ^ (x >> 32)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    ((y >> 32) as u32).max(1)
 }
 
 /// Copies the next `N` bytes if there are that many. A copy of unknown length is a bulk operation

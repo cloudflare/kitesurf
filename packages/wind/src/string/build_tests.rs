@@ -326,10 +326,11 @@ fn tiny_templates_match_general_path_around_short_boundary() {
     let exact_parts = [open, Value::from_i32(1234567890), close];
     let exact = arena.short_template(&exact_parts).expect("exact");
     assert_eq!(arena.len(exact), 14);
-    assert!(matches!(
-        arena.get(exact),
-        Some(JsStringData::AsciiLong { text, .. }) if text.as_bytes() == b"<123456789012>"
-    ));
+    assert!(arena.is_ascii(exact));
+    assert_eq!(
+        arena.get(exact).and_then(JsStringData::ascii_bytes),
+        Some(&b"<123456789012>"[..])
+    );
     let overflow_close = Value::from_string(arena.intern_latin1(b"123>"));
     let overflow_parts = [open, Value::from_i32(1234567890), overflow_close];
     let overflow = arena.short_template(&overflow_parts).expect("overflow");
@@ -339,10 +340,11 @@ fn tiny_templates_match_general_path_around_short_boundary() {
     let min_id = arena
         .short_template(&[open, Value::from_i32(i32::MIN), min_close])
         .expect("i32::MIN tiny");
-    assert!(matches!(
-        arena.get(min_id),
-        Some(JsStringData::AsciiLong { text, .. }) if text.as_bytes() == b"<-2147483648>"
-    ));
+    assert!(arena.is_ascii(min_id));
+    assert_eq!(
+        arena.get(min_id).and_then(JsStringData::ascii_bytes),
+        Some(&b"<-2147483648>"[..])
+    );
     let ascii = arena.intern_latin1(b"slice text");
     let slice = arena.slice(ascii, 0, 5);
     let rope = arena.rope(slice, ascii);
