@@ -9,7 +9,7 @@ use std::cmp::Ordering;
 
 use rustc_hash::FxHashMap;
 use style::properties::ComputedValues;
-use style::values::computed::{LengthOrAuto, Overflow};
+use style::values::computed::{Display, LengthOrAuto, Overflow};
 use style::values::generics::ClipRectOrAuto;
 use wave_dom::{Document, NodeId};
 use wave_layout::fragment::{FragmentTree, LineItem};
@@ -18,8 +18,11 @@ use wave_layout::query::ScrollState;
 use wave_layout::view::{LayoutView, Piece, PieceFacts, Rounded, ViewItem};
 use wave_layout::{BoxId, FragmentId};
 
+use crate::border_image;
 use crate::borders_shadows::CornerRadius;
 use crate::box_styles::BoxStyles;
+use crate::effects_replaced;
+use crate::style_extract;
 
 mod child_index;
 use child_index::ChildIndex;
@@ -1571,6 +1574,7 @@ impl<'a> PlanBuilder<'a> {
         let top =
             self.viewport_clip.y - parent_origin.y + template.parent_scroll.y - CHILD_BAND_SLACK;
         let bottom = top + self.viewport_clip.height + CHILD_BAND_SLACK * 2.0;
+        let empty_box = self.empty_column_box(parent_id, first);
         let index = self.cache.as_mut().and_then(|cache| cache.index.take());
         if let Some(index) = index {
             let visited = if let Some(parent) = index.parents.get(&parent_id) {
@@ -1591,7 +1595,10 @@ impl<'a> PlanBuilder<'a> {
         if let Some(index) = self.view.child_spans(parent_id) {
             let view = self.view;
             index.visit_rev(top, bottom, |id| {
-                self.queue_child(template, view.piece(id), plan, scratch);
+                let piece = view.piece(id);
+                if empty_box.is_none_or(|empty| view.box_id(piece) != Some(empty)) {
+                    self.queue_child(template, piece, plan, scratch);
+                }
             });
             return;
         }
@@ -1599,6 +1606,54 @@ impl<'a> PlanBuilder<'a> {
         item.id = first;
         item.siblings_pushed = false;
         scratch.pending.push(item);
+    }
+
+    /// The box of a column fragment that paints nothing, decided once for the whole box.
+    fn empty_column_box(&self, parent: Piece, first: Piece) -> Option<BoxId> {
+        self.view.column_info(parent)?;
+        let facts = self.view.facts(first)?;
+        if facts.is_stacking_context
+            || facts.is_positioned
+            || facts.is_float
+            || facts.clips_overflow
+            || facts.transform.is_some()
+            || facts.skips_contents
+            || facts.first_child.is_some()
+            || self.view.has_lines(first)
+            || self.view.field_text(first).is_some()
+            || self.view.content_image_url(first).is_some()
+        {
+            return None;
+        }
+        let node = self.view.node(first)?;
+        let styles = self.styles?;
+        let links = styles.doc.links(node);
+        if styles.doc.element(node)?.replaced().is_some()
+            || styles.doc.default_form_control_state(node).is_some()
+            || links.and_then(|l| l.first_child()).is_some()
+        {
+            return None;
+        }
+        let plain = styles.with_style(self.view, first, |cv| {
+            let border = style_extract::computed_border_widths(cv);
+            let spec =
+                style_extract::extract_effect_spec_with_border_rect(cv, styles.doc, facts.border);
+            let bits = compute_style_facts(cv, false, false);
+            let ok = [
+                !style_extract::has_background(cv) && bits & FACT_REACHES_OUT == 0,
+                style_extract::extract_column_rule(cv).is_none(),
+                !border_image::has_border_image_source(cv) && !effects_replaced::has_mask_image(cv),
+                border.top + border.right + border.bottom + border.left <= 0.0,
+                spec.clip_path.is_none() && spec.backdrop_filters.is_empty(),
+                spec.opacity >= 1.0,
+                spec.blend_mode == crate::BlendModeKind::Normal && !spec.isolation,
+                spec.border_radii.iter().all(|r| *r <= 0.0),
+                matches!(*cv.get_box().get_display(), Display::Block),
+            ];
+            ok.iter().all(|v| *v)
+        });
+        let box_id = self.view.box_id(first)?;
+        (plain == Some(true)).then_some(box_id)
     }
 
     fn queue_child(
