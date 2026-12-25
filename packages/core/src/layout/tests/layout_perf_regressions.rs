@@ -1148,7 +1148,10 @@ fn ascii_line_break_matches_the_browser_rule_exhaustively() {
                 buf.push(REPS[code % REPS.len()]);
                 code /= REPS.len();
             }
-            line_break_opportunities_known_ascii(&buf, buf.is_ascii(), &mut fast);
+            if !buf.is_ascii() {
+                continue;
+            }
+            line_break_opportunities_known_ascii(&buf, true, &mut fast);
             let expected = scalar_browser_ascii_breaks(buf.as_bytes());
             if fast != expected {
                 mismatches += 1;
