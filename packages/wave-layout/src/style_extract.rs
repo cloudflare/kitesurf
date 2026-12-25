@@ -64,7 +64,7 @@ use style::values::CustomIdent;
 use style::OwnedSlice;
 use style::values::specified::box_::{DisplayInside, DisplayOutside, WillChangeBits};
 
-use crate::context::Fnv1a;
+use crate::context::KeyHasher;
 use crate::geometry::{Direction, WritingMode};
 
 const MAX_REPEAT_TRACKS: usize = 10_000;
@@ -2165,12 +2165,14 @@ fn hash_f32_bits(value: f32) -> u32 {
 }
 
 struct StyleHasher {
-    h: Fnv1a,
+    h: KeyHasher,
 }
 
 impl StyleHasher {
     fn new() -> Self {
-        Self { h: Fnv1a::new() }
+        Self {
+            h: KeyHasher::new(),
+        }
     }
 
     fn finish(self) -> u64 {

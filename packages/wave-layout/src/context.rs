@@ -830,7 +830,7 @@ fn canonical_f32_bits(value: f32) -> u64 {
     u64::from(value.to_bits())
 }
 
-pub(crate) struct Fnv1a(u64);
+struct Fnv1a(u64);
 
 /// Constraints that are compared with new ones. The cells of a table take turns with some for each
 /// column, so comparing with the last ones alone would share nothing there.
@@ -858,7 +858,7 @@ impl SharedSpaces {
 }
 
 impl Fnv1a {
-    pub(crate) fn new() -> Self {
+    fn new() -> Self {
         Self(0xcbf2_9ce4_8422_2325)
     }
     fn write_byte(&mut self, byte: u8) {
@@ -925,14 +925,53 @@ impl Fnv1a {
     }
 }
 
-impl std::hash::Hasher for Fnv1a {
+/// Fold one word into a 64-bit key. A product never moves a bit down, so without the two shifts a
+/// difference in the top byte of one word stays there and the next word can cancel it.
+#[inline]
+pub(crate) fn mix_key(key: u64, word: u64) -> u64 {
+    let mixed = key ^ word;
+    let mixed = (mixed ^ (mixed >> 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    mixed ^ (mixed >> 29)
+}
+
+/// Hasher for keys that are trusted without a comparison. `FxHasher` keeps a `usize`, which is
+/// only 32 bits on wasm.
+pub(crate) struct KeyHasher(u64);
+
+impl KeyHasher {
+    pub(crate) fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl std::hash::Hasher for KeyHasher {
     fn finish(&self) -> u64 {
         self.0
     }
     fn write(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            self.write_byte(byte);
+        self.write_u64(bytes.len() as u64);
+        for chunk in bytes.chunks(8) {
+            let mut word = [0; 8];
+            for (to, from) in word.iter_mut().zip(chunk) {
+                *to = *from;
+            }
+            self.write_u64(u64::from_le_bytes(word));
         }
+    }
+    fn write_u8(&mut self, value: u8) {
+        self.write_u64(u64::from(value));
+    }
+    fn write_u16(&mut self, value: u16) {
+        self.write_u64(u64::from(value));
+    }
+    fn write_u32(&mut self, value: u32) {
+        self.write_u64(u64::from(value));
+    }
+    fn write_u64(&mut self, value: u64) {
+        self.0 = mix_key(self.0, value);
+    }
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
     }
 }
 

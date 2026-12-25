@@ -18,6 +18,7 @@ use super::quick_boxes::{AtomicEvent, AtomicItem, AtomicOut};
 use super::spacing_trim::{punct_class, trimmed_mark, Punct, Trimmed};
 use super::super::baseline::AlignGroup;
 use super::*;
+use crate::context::mix_key;
 use crate::style_extract::{LineBreakStrictnessMode, WordBreak};
 mod ascii;
 mod quick_rtl;
@@ -2313,26 +2314,19 @@ fn fnv_bytes(mut key: u64, bytes: &[u8]) -> u64 {
     key
 }
 
-/// Fold one integer into a 64-bit FNV key, so the state stays 64 bits wide on wasm32.
-#[inline]
-fn fnv_u64(key: u64, value: u64) -> u64 {
-    (key ^ value).wrapping_mul(0x0000_0100_0000_01b3)
-}
-
-/// FNV-1a over a variable-length slice, eight bytes at a time with a branchless tail, so a short
+/// Key of a variable-length slice, eight bytes at a time with a branchless tail, so a short
 /// segment has no per-byte loop branch that mispredicts on its length.
 #[inline]
 fn fnv_segment(mut key: u64, bytes: &[u8]) -> u64 {
-    const PRIME: u64 = 0x0000_0100_0000_01b3;
-    key = (key ^ bytes.len() as u64).wrapping_mul(PRIME);
+    key = mix_key(key, bytes.len() as u64);
     let mut chunks = bytes.chunks_exact(8);
     for chunk in &mut chunks {
         let Ok(word) = <&[u8; 8]>::try_from(chunk) else {
             break;
         };
-        key = (key ^ u64::from_le_bytes(*word)).wrapping_mul(PRIME);
+        key = mix_key(key, u64::from_le_bytes(*word));
     }
-    (key ^ tail_word(chunks.remainder())).wrapping_mul(PRIME)
+    mix_key(key, tail_word(chunks.remainder()))
 }
 
 /// The little-endian word of the bytes of `tail`, which holds fewer than eight bytes. Building
@@ -2388,12 +2382,12 @@ fn para_key(
 ) -> u64 {
     let mut key = 0xcbf2_9ce4_8422_2325;
     key = fnv_segment(key, flow.as_bytes());
-    key = fnv_u64(key, u64::from(base_rtl));
-    key = fnv_u64(key, u64::from(quick.rare_para));
-    key = fnv_u64(key, u64::from(quick.punct_para));
-    key = fnv_u64(key, u64::from(quick.cjk_para));
-    key = fnv_u64(key, u64::from(quick.text_rtl));
-    key = fnv_u64(key, u64::from(text.fonts.generation()));
+    key = mix_key(key, u64::from(base_rtl));
+    key = mix_key(key, u64::from(quick.rare_para));
+    key = mix_key(key, u64::from(quick.punct_para));
+    key = mix_key(key, u64::from(quick.cjk_para));
+    key = mix_key(key, u64::from(quick.text_rtl));
+    key = mix_key(key, u64::from(text.fonts.generation()));
     for event in events {
         match *event {
             Event::Text {
@@ -2405,16 +2399,16 @@ fn para_key(
                 lang,
             } => {
                 let (shift, group) = base.bits();
-                key = fnv_u64(key, 1);
-                key = fnv_u64(key, u64::from(lang));
-                key = fnv_u64(key, u64::from(start));
-                key = fnv_u64(key, u64::from(len));
-                key = fnv_u64(key, u64::from(shift));
-                key = fnv_u64(key, u64::from(group));
-                key = fnv_u64(key, quick.style_list[qs as usize].key);
+                key = mix_key(key, 1);
+                key = mix_key(key, u64::from(lang));
+                key = mix_key(key, u64::from(start));
+                key = mix_key(key, u64::from(len));
+                key = mix_key(key, u64::from(shift));
+                key = mix_key(key, u64::from(group));
+                key = mix_key(key, quick.style_list[qs as usize].key);
                 let style = boxes.style_by_id(style_id);
-                key = fnv_u64(key, u64::from(style.white_space as u8));
-                key = fnv_u64(key, u64::from(style.overflow_wrap as u8));
+                key = mix_key(key, u64::from(style.white_space as u8));
+                key = mix_key(key, u64::from(style.overflow_wrap as u8));
             }
             Event::EdgeStart {
                 width,
@@ -2424,35 +2418,35 @@ fn para_key(
                 under,
             } => {
                 let (shift, group) = base.bits();
-                key = fnv_u64(key, 2);
-                key = fnv_u64(key, u64::from(opaque));
-                key = fnv_u64(key, u64::from(width.to_bits()));
-                key = fnv_u64(key, u64::from(over.to_bits()));
-                key = fnv_u64(key, u64::from(under.to_bits()));
-                key = fnv_u64(key, u64::from(shift));
-                key = fnv_u64(key, u64::from(group));
+                key = mix_key(key, 2);
+                key = mix_key(key, u64::from(opaque));
+                key = mix_key(key, u64::from(width.to_bits()));
+                key = mix_key(key, u64::from(over.to_bits()));
+                key = mix_key(key, u64::from(under.to_bits()));
+                key = mix_key(key, u64::from(shift));
+                key = mix_key(key, u64::from(group));
             }
             Event::EdgeEnd { width, opaque } => {
-                key = fnv_u64(key, 3);
-                key = fnv_u64(key, u64::from(opaque));
-                key = fnv_u64(key, u64::from(width.to_bits()));
+                key = mix_key(key, 3);
+                key = mix_key(key, u64::from(opaque));
+                key = mix_key(key, u64::from(width.to_bits()));
             }
-            Event::Break => key = fnv_u64(key, 4),
+            Event::Break => key = mix_key(key, 4),
             Event::Atomic(index) => {
-                key = fnv_u64(key, 5);
-                key = fnv_u64(key, u64::from(index));
+                key = mix_key(key, 5);
+                key = mix_key(key, u64::from(index));
                 if let Some(atom) = quick.atomic_events.get(index as usize) {
                     let (shift, group) = atom.base.bits();
-                    key = fnv_u64(key, u64::from(atom.width.to_bits()));
-                    key = fnv_u64(key, u64::from(atom.over.to_bits()));
-                    key = fnv_u64(key, u64::from(atom.under.to_bits()));
-                    key = fnv_u64(key, u64::from(atom.line_height.to_bits()));
-                    key = fnv_u64(key, u64::from(atom.break_after));
-                    key = fnv_u64(key, u64::from(shift));
-                    key = fnv_u64(key, u64::from(group));
-                    key = fnv_u64(key, u64::from(atom.node.raw()));
-                    key = fnv_u64(key, u64::from(atom.margin_left.to_bits()));
-                    key = fnv_u64(key, u64::from(atom.baseline.to_bits()));
+                    key = mix_key(key, u64::from(atom.width.to_bits()));
+                    key = mix_key(key, u64::from(atom.over.to_bits()));
+                    key = mix_key(key, u64::from(atom.under.to_bits()));
+                    key = mix_key(key, u64::from(atom.line_height.to_bits()));
+                    key = mix_key(key, u64::from(atom.break_after));
+                    key = mix_key(key, u64::from(shift));
+                    key = mix_key(key, u64::from(group));
+                    key = mix_key(key, u64::from(atom.node.raw()));
+                    key = mix_key(key, u64::from(atom.margin_left.to_bits()));
+                    key = mix_key(key, u64::from(atom.baseline.to_bits()));
                 }
             }
         }
@@ -2464,12 +2458,12 @@ fn para_key(
 #[inline(never)]
 fn para_ident(doc: &Document, style_hash: u64, nodes: &[NodeId], fonts: &FontRegistry) -> u64 {
     let mut key = 0xcbf2_9ce4_8422_2325;
-    key = fnv_u64(key, doc as *const Document as usize as u64);
-    key = fnv_u64(key, u64::from(doc.style_epoch()));
-    key = fnv_u64(key, u64::from(doc.style_text_epoch()));
-    key = fnv_u64(key, u64::from(fonts.generation()));
-    key = fnv_u64(key, style_hash);
-    key = fnv_u64(key, nodes_key(nodes));
+    key = mix_key(key, doc as *const Document as usize as u64);
+    key = mix_key(key, u64::from(doc.style_epoch()));
+    key = mix_key(key, u64::from(doc.style_text_epoch()));
+    key = mix_key(key, u64::from(fonts.generation()));
+    key = mix_key(key, style_hash);
+    key = mix_key(key, nodes_key(nodes));
     key | u64::from(key == 0)
 }
 
@@ -6652,9 +6646,9 @@ fn break_para(
 
 #[inline(never)]
 fn nodes_key(nodes: &[NodeId]) -> u64 {
-    let mut key = fnv_u64(0xcbf2_9ce4_8422_2325, nodes.len() as u64);
+    let mut key = mix_key(0xcbf2_9ce4_8422_2325, nodes.len() as u64);
     for node in nodes {
-        key = fnv_u64(key, u64::from(node.raw()));
+        key = mix_key(key, u64::from(node.raw()));
     }
     key
 }
