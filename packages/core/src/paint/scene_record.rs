@@ -1555,44 +1555,34 @@ impl RecordingScene {
     }
 
     fn w_text_ranges(&mut self, ranges: &[(u32, u32)]) {
-        self.buf.reserve(ranges.len() * 8);
-        let mut chunk = [0u8; WRITE_CHUNK * 8];
-        for batch in ranges.chunks(WRITE_CHUNK) {
-            let out = &mut chunk[..batch.len() * 8];
-            for (dst, &(start, end)) in out.chunks_exact_mut(8).zip(batch) {
-                dst[..4].copy_from_slice(&start.to_le_bytes());
-                dst[4..].copy_from_slice(&end.to_le_bytes());
-            }
-            self.buf.extend_from_slice(out);
+        let out = push_chunks::<8>(&mut self.buf, ranges.len());
+        for (dst, &(start, end)) in out.iter_mut().zip(ranges) {
+            let (a, b) = (start.to_le_bytes(), end.to_le_bytes());
+            *dst = [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]];
         }
     }
 
     fn w_compact_glyphs<G: GlyphFields>(&mut self, glyphs: &[G]) {
-        self.buf.reserve(glyphs.len() * 6);
-        let mut chunk = [0u8; WRITE_CHUNK * 6];
-        for batch in glyphs.chunks(WRITE_CHUNK) {
-            let out = &mut chunk[..batch.len() * 6];
-            for (dst, g) in out.chunks_exact_mut(6).zip(batch) {
-                dst[..2].copy_from_slice(&(g.id() as u16).to_le_bytes());
-                dst[2..].copy_from_slice(&g.x().to_le_bytes());
-            }
-            self.buf.extend_from_slice(out);
+        let out = push_chunks::<6>(&mut self.buf, glyphs.len());
+        for (dst, g) in out.iter_mut().zip(glyphs) {
+            let (id, x) = ((g.id() as u16).to_le_bytes(), g.x().to_le_bytes());
+            *dst = [id[0], id[1], x[0], x[1], x[2], x[3]];
         }
     }
 
     #[cold]
     #[inline(never)]
     fn w_full_glyphs<G: GlyphFields>(&mut self, glyphs: &[G]) {
-        self.buf.reserve(glyphs.len() * 12);
-        let mut chunk = [0u8; WRITE_CHUNK * 12];
-        for batch in glyphs.chunks(WRITE_CHUNK) {
-            let out = &mut chunk[..batch.len() * 12];
-            for (dst, g) in out.chunks_exact_mut(12).zip(batch) {
-                dst[..4].copy_from_slice(&g.id().to_le_bytes());
-                dst[4..8].copy_from_slice(&g.x().to_le_bytes());
-                dst[8..].copy_from_slice(&g.y().to_le_bytes());
-            }
-            self.buf.extend_from_slice(out);
+        let out = push_chunks::<12>(&mut self.buf, glyphs.len());
+        for (dst, g) in out.iter_mut().zip(glyphs) {
+            let (id, x, y) = (
+                g.id().to_le_bytes(),
+                g.x().to_le_bytes(),
+                g.y().to_le_bytes(),
+            );
+            *dst = [
+                id[0], id[1], id[2], id[3], x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3],
+            ];
         }
     }
 
@@ -1927,8 +1917,12 @@ pub(crate) fn is_pure_skew(t: Affine) -> bool {
         && c[2].abs() > EPS
 }
 
-/// Glyph or range items encoded per stack batch before one buffer append.
-const WRITE_CHUNK: usize = 32;
+/// Reserve room for `count` records of `N` bytes and return them as fixed-size arrays.
+fn push_chunks<const N: usize>(buf: &mut Vec<u8>, count: usize) -> &mut [[u8; N]] {
+    let start = buf.len();
+    buf.resize(start + count * N, 0);
+    buf[start..].as_chunks_mut::<N>().0
+}
 
 /// The position fields of a glyph that a scene glyph run writes.
 trait GlyphFields: Copy {
@@ -2836,6 +2830,54 @@ mod tests {
     use super::*;
     use anyrender::PaintScene as _;
     use kurbo::Rect;
+
+    #[test]
+    fn glyph_and_range_writers_match_a_per_glyph_writer() {
+        let glyphs: Vec<PaintGlyph> = (0..70u32)
+            .map(|i| PaintGlyph {
+                glyph_id: 65_530 + i,
+                x: i as f32 * 1.25 - 3.5,
+                y: -7.5,
+                source_start: i * 2,
+                source_end: i * 2 + 1,
+            })
+            .collect();
+        let ranges: Vec<(u32, u32)> = (0..70u32).map(|i| (i * 3, i * 3 + 2)).collect();
+        let compact: Vec<u8> = glyphs
+            .iter()
+            .flat_map(|g| {
+                let mut out = (g.glyph_id as u16).to_le_bytes().to_vec();
+                out.extend_from_slice(&g.x.to_le_bytes());
+                out
+            })
+            .collect();
+        let full: Vec<u8> = glyphs
+            .iter()
+            .flat_map(|g| {
+                let mut out = g.glyph_id.to_le_bytes().to_vec();
+                out.extend_from_slice(&g.x.to_le_bytes());
+                out.extend_from_slice(&g.y.to_le_bytes());
+                out
+            })
+            .collect();
+        let text: Vec<u8> = ranges
+            .iter()
+            .flat_map(|&(start, end)| {
+                let mut out = start.to_le_bytes().to_vec();
+                out.extend_from_slice(&end.to_le_bytes());
+                out
+            })
+            .collect();
+        let mut scene = RecordingScene::for_replay();
+        scene.w_compact_glyphs(&glyphs);
+        assert_eq!(scene.buf, compact, "compact glyphs");
+        let mut scene = RecordingScene::for_replay();
+        scene.w_full_glyphs(&glyphs);
+        assert_eq!(scene.buf, full, "full glyphs");
+        let mut scene = RecordingScene::for_replay();
+        scene.w_text_ranges(&ranges);
+        assert_eq!(scene.buf, text, "text ranges");
+    }
 
     #[test]
     fn a_named_path_is_copied_as_it_was_written() {
