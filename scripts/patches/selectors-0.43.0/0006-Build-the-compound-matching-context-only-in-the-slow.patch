@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bernardo Pereira <bpereira@cloudflare.com>
+Date: Fri, 25 Dec 2026 05:54:32 +0000
+Subject: [PATCH] Build the compound matching context only in the slow arms
+
+matches_compound_selector is the hottest selectors function (11.8M
+instructions, 1.1% of engine instructions) and its loop only needs the
+class/id/tag/attribute/root arms. Constructing LocalMatchingContext before
+the loop and passing &mut to matches_simple_selector took the address of a
+~40-byte stack struct on every call, even though only the Negation and
+fallback arms read it.
+
+Build the context inside those two arms instead. The quirks iterator is
+still cloned before the loop, so the :hover/:active quirk keeps the same
+remaining-component view, and each arm clones it only when it runs.
+
+Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
+---
+ matching.rs | 26 +++++++++++++++++---------
+ 1 file changed, 17 insertions(+), 9 deletions(-)
+
+diff --git a/matching.rs b/matching.rs
+index 5a1cffe..efe4951 100644
+--- a/matching.rs
++++ b/matching.rs
+@@ -1771,11 +1771,6 @@ where
+         None
+     };
+     let case_sensitivity = context.classes_and_ids_case_sensitivity();
+-    let mut local_context = LocalMatchingContext {
+-        shared: context,
+-        rightmost,
+-        quirks_data,
+-    };
+     let mut any_unknown = false;
+     while let Some(simple) = selector_iter.next() {
+         match *simple {
+@@ -1816,16 +1811,29 @@ where
+                 {
+                     return KleeneValue::False;
+                 }
++                // Built per arm so the class/id/tag loop keeps no address-taken context.
++                let mut local_context = LocalMatchingContext {
++                    shared: &mut *context,
++                    rightmost,
++                    quirks_data: quirks_data.clone(),
++                };
+                 match matches_simple_selector(simple, element, &mut local_context) {
+                     KleeneValue::False => return KleeneValue::False,
+                     KleeneValue::Unknown => any_unknown = true,
+                     KleeneValue::True => {},
+                 }
+             },
+-            _ => match matches_simple_selector(simple, element, &mut local_context) {
+-                KleeneValue::False => return KleeneValue::False,
+-                KleeneValue::Unknown => any_unknown = true,
+-                KleeneValue::True => {},
++            _ => {
++                let mut local_context = LocalMatchingContext {
++                    shared: &mut *context,
++                    rightmost,
++                    quirks_data: quirks_data.clone(),
++                };
++                match matches_simple_selector(simple, element, &mut local_context) {
++                    KleeneValue::False => return KleeneValue::False,
++                    KleeneValue::Unknown => any_unknown = true,
++                    KleeneValue::True => {},
++                }
+             },
+         }
+     }

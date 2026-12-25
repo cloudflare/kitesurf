@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bernardo Pereira <bpereira@cloudflare.com>
+Date: Fri, 25 Dec 2026 05:53:37 +0000
+Subject: [PATCH] Inline the static-atom tag check in Atom::drop
+
+Static and inline atoms free nothing, so the drop glue is a single tag test.
+Mark drop_slow cold and non-inlinable so the dynamic teardown stays out of
+the glue and LLVM can inline the tag test into callers; the profile showed
+drop_glue::<Atom<PrefixStaticSet>> at 77361 calls and 10.4 instructions per
+call. Also mark the tag, dynamic_ptr and static_index helpers inline so the
+already-inlined Deref and get_hash bodies do not call them out of line.
+
+Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
+---
+ src/atom.rs | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/src/atom.rs b/src/atom.rs
+index fcd8640..133bd9b 100644
+--- a/src/atom.rs
++++ b/src/atom.rs
+@@ -151,11 +151,13 @@ impl<Static> Atom<Static> {
+         }
+     }
+
++    #[inline(always)]
+     fn tag(&self) -> u8 {
+         (self.unsafe_data.get() & TAG_MASK) as u8
+     }
+
+     /// Assuming DYNAMIC_TAG, return the pointer to `Entry`
++    #[inline]
+     fn dynamic_ptr(&self) -> *const Entry {
+         std::ptr::with_exposed_provenance(self.unsafe_data.get() as usize)
+     }
+@@ -186,6 +188,7 @@ impl<Static: StaticAtomSet> Atom<Static> {
+         self.tag() == INLINE_TAG
+     }
+
++    #[inline]
+     fn static_index(&self) -> u64 {
+         self.unsafe_data.get() >> STATIC_SHIFT_BITS
+     }
+@@ -329,7 +332,7 @@ impl<Static: StaticAtomSet> Clone for Atom<Static> {
+ }
+
+ impl<Static> Drop for Atom<Static> {
+-    #[inline]
++    #[inline(always)]
+     fn drop(&mut self) {
+         if self.tag() == DYNAMIC_TAG {
+             let entry = self.dynamic_ptr();
+@@ -338,8 +341,9 @@ impl<Static> Drop for Atom<Static> {
+             }
+         }
+
+-        // Out of line to guide inlining.
++        // Out of line to guide inlining: static and inline atoms drop with a tag test only.
+         #[cold]
++        #[inline(never)]
+         fn drop_slow<Static>(this: &mut Atom<Static>) {
+             dynamic_set().remove(this.dynamic_ptr().cast_mut());
+         }
