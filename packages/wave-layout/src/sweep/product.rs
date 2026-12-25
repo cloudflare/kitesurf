@@ -49,6 +49,10 @@ use crate::{BoxId, FragmentId, LayoutEngine};
 /// Whether the sweep skips writing fragments, for readers that answer from the records.
 const SKIP_FRAGMENT_BRIDGE: bool = false;
 
+/// Fragments a pass reserves up front. The rare records are deduped to a handful per pass and
+/// the per-node maps start small, so one slot per block reserved 528 KB that no pass wrote.
+const RESERVE_FRAGMENTS: usize = 256;
+
 /// Largest scratch buffer kept between layouts; larger ones are released after a pass.
 const SCRATCH_KEEP: usize = 4096;
 
@@ -320,7 +324,7 @@ impl LayoutEngine {
         keep: KeepBand,
     ) -> Result<FragmentId, String> {
         self.fragments
-            .reserve_fragments(records.blocks.len() as usize);
+            .reserve_fragments((records.blocks.len() as usize).min(RESERVE_FRAGMENTS));
         column_islands.begin_pass();
         let boxes = &self.boxes;
         let mut skip_until = 0u32;
@@ -820,6 +824,49 @@ fn prepare_layout(
     }
 }
 
+/// A fresh record set, built outside the hot function to keep its body small.
+#[inline(never)]
+fn empty_records() -> Records {
+    Records::default()
+}
+
+/// Install the sweep's records, dropping the previous ones out of the hot function.
+#[inline(never)]
+fn install_records(slot: &mut Records, records: Records) {
+    *slot = records;
+}
+
+/// Clear the kept records of the last pass, dropping them out of the hot function.
+#[inline(never)]
+fn clear_kept(kept: &mut Kept) {
+    *kept = Kept::default();
+}
+
+/// Take the records of a covered update and drop the kept ones it replaced.
+#[cold]
+#[inline(never)]
+fn cover_records(slot: &mut Records, kept: &mut Kept, records: &mut Records) {
+    slot.reuse = Default::default();
+    slot.live_memo.clear();
+    *records = std::mem::take(slot);
+    *kept = Kept::default();
+}
+
+/// Restart the records of a layout whose counters moved.
+#[cold]
+#[inline(never)]
+fn reset_records(slot: &mut Records, kept: &mut Kept) {
+    *slot = Records::default();
+    *kept = Kept::default();
+}
+
+/// Reset the per-block style slots, dropping the old styles out of the hot function.
+#[inline(never)]
+fn reset_missing(missing: &mut Vec<Option<Arc<BoxStyle>>>, len: usize) {
+    missing.clear();
+    missing.resize(len, None);
+}
+
 /// Update the records, sweep, and map the records to boxes and styles for the bridge.
 #[inline(never)]
 fn layout_phase<'a>(
@@ -850,7 +897,7 @@ fn layout_phase<'a>(
     };
     let widths = std::mem::take(&mut *layout.widths);
     let mut finder = LineFinder::with_widths(text, widths);
-    let mut records = Records::default();
+    let mut records = empty_records();
     let mut updated = false;
     let mut since = since;
     match since {
@@ -872,14 +919,10 @@ fn layout_phase<'a>(
             Some(old),
         ) == Outcome::Covered
         {
-            layout.records.reuse = Default::default();
-            layout.records.live_memo.clear();
-            records = std::mem::take(&mut layout.records);
-            *layout.lines = Kept::default();
+            cover_records(&mut layout.records, &mut *layout.lines, &mut records);
             updated = true;
         } else if marked.counters {
-            layout.records = Records::default();
-            *layout.lines = Kept::default();
+            reset_records(&mut layout.records, &mut *layout.lines);
             since = Since::Unknown;
         } else {
             let last = std::mem::take(&mut layout.records);
@@ -904,15 +947,14 @@ fn layout_phase<'a>(
     // Marks and the old records are only read during the sweep; drop them before the
     // fragment bridge so old and new records are not both live at peak.
     drop(marks);
-    *layout.lines = Kept::default();
+    clear_kept(&mut layout.lines);
     *layout.widths = finder.into_widths();
-    layout.records = records;
+    install_records(&mut layout.records, records);
     if SKIP_FRAGMENT_BRIDGE {
         store_styles(&mut layout.styles, &mut layout.widths, styles, updated);
         return Ok(());
     }
-    missing.clear();
-    missing.resize(layout.records.blocks.len() as usize, None);
+    reset_missing(missing, layout.records.blocks.len() as usize);
     map_blocks(
         boxes,
         &layout.records,
