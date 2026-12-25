@@ -8,6 +8,7 @@ use crate::dom::{MediaEnv, MediaType};
 use crate::limits::StyleLimits;
 use crate::properties::{lookup_property, lookup_shorthand};
 use crate::selectors::parse_selector_list;
+use crate::values::calc::{eval_calc, EvalContext, ResolvedLengthPct};
 
 const EPS: f32 = 0.001;
 
@@ -288,16 +289,21 @@ fn eval_media_condition<M: MediaEnv>(
     if let Some(colon) = inner.find(':') {
         let name = inner[..colon].trim_ascii();
         let value = inner[colon + 1..].trim_ascii();
-        return Some(eval_named_feature(name, value, media));
+        return Some(eval_named_feature(name, value, media, limits));
     }
-    Some(eval_range_feature(inner, media))
+    Some(eval_range_feature(inner, media, limits))
 }
 
 fn eq_pair(name: &str, value: &str, expected_name: &str, expected_value: &str) -> bool {
     name.eq_ignore_ascii_case(expected_name) && value.eq_ignore_ascii_case(expected_value)
 }
 
-fn eval_named_feature<M: MediaEnv>(name: &str, value: &str, media: &M) -> bool {
+fn eval_named_feature<M: MediaEnv>(
+    name: &str,
+    value: &str,
+    media: &M,
+    limits: &StyleLimits,
+) -> bool {
     if eq_pair(name, value, "orientation", "portrait") {
         return media.viewport_height() >= media.viewport_width();
     }
@@ -316,11 +322,27 @@ fn eval_named_feature<M: MediaEnv>(name: &str, value: &str, media: &M) -> bool {
     if eq_pair(name, value, "prefers-reduced-motion", "no-preference") {
         return !media.prefers_reduced_motion();
     }
-    if eq_pair(name, value, "hover", "hover") || eq_pair(name, value, "pointer", "fine") {
-        return true;
+    if let Some(matched) = eval_interaction(name, value) {
+        return matched;
     }
     let (base, op) = feature_bound(name);
-    compare_feature(base, op, value, media)
+    compare_feature(base, op, value, media, limits)
+}
+
+// Normalize pointer/hover and their any-* variants to the base feature name.
+fn interaction_base(name: &str) -> Option<&str> {
+    let base = crate::values::calc::strip_prefix_ci(name, "any-").unwrap_or(name);
+    (base.eq_ignore_ascii_case("hover") || base.eq_ignore_ascii_case("pointer")).then_some(base)
+}
+
+fn eval_interaction(name: &str, value: &str) -> Option<bool> {
+    let base = interaction_base(name)?;
+    let expected = if base.eq_ignore_ascii_case("hover") {
+        "hover"
+    } else {
+        "fine"
+    };
+    Some(value.eq_ignore_ascii_case(expected))
 }
 
 fn feature_bound(name: &str) -> (&str, &str) {
@@ -333,7 +355,13 @@ fn feature_bound(name: &str) -> (&str, &str) {
     }
 }
 
-fn compare_feature<M: MediaEnv>(base: &str, op: &str, raw: &str, media: &M) -> bool {
+fn compare_feature<M: MediaEnv>(
+    base: &str,
+    op: &str,
+    raw: &str,
+    media: &M,
+    limits: &StyleLimits,
+) -> bool {
     let is_ratio = base.eq_ignore_ascii_case("aspect-ratio");
     let actual = if base.eq_ignore_ascii_case("width") {
         media.viewport_width()
@@ -355,7 +383,7 @@ fn compare_feature<M: MediaEnv>(base: &str, op: &str, raw: &str, media: &M) -> b
     } else if base.eq_ignore_ascii_case("resolution") {
         parse_resolution(raw)
     } else {
-        parse_length_px(raw)
+        parse_length_px(raw, media, limits)
     };
     target.is_some_and(|target| compare(actual, op, target))
 }
@@ -369,26 +397,16 @@ fn split_number_unit(s: &str) -> Option<(f32, &str)> {
     Some((num, s.get(end..)?))
 }
 
-fn parse_length_px(s: &str) -> Option<f32> {
-    let (num, unit) = split_number_unit(s)?;
-    let factor = if unit.eq_ignore_ascii_case("px") || (unit.is_empty() && num == 0.0) {
-        1.0
-    } else if unit.eq_ignore_ascii_case("em") || unit.eq_ignore_ascii_case("rem") {
-        16.0
-    } else if unit.eq_ignore_ascii_case("cm") {
-        96.0 / 2.54
-    } else if unit.eq_ignore_ascii_case("mm") {
-        96.0 / 25.4
-    } else if unit.eq_ignore_ascii_case("in") {
-        96.0
-    } else if unit.eq_ignore_ascii_case("pt") {
-        96.0 / 72.0
-    } else if unit.eq_ignore_ascii_case("pc") {
-        16.0
-    } else {
-        return None;
+fn parse_length_px<M: MediaEnv>(s: &str, media: &M, limits: &StyleLimits) -> Option<f32> {
+    let ctx = EvalContext {
+        viewport_width: media.viewport_width(),
+        viewport_height: media.viewport_height(),
+        ..EvalContext::default()
     };
-    Some(num * factor)
+    match eval_calc(s, &ctx, limits)? {
+        ResolvedLengthPct::Px(px) => Some(px),
+        _ => None,
+    }
 }
 
 fn parse_ratio(s: &str) -> Option<f32> {
@@ -450,31 +468,41 @@ fn range_tokens(s: &str) -> Vec<&str> {
             rest = rest[len..].trim_ascii_start();
             continue;
         }
-        let end = rest
-            .find(|c: char| c.is_ascii_whitespace() || matches!(c, '<' | '>' | '='))
-            .unwrap_or(rest.len());
+        let mut depth = 0i32;
+        let mut end = rest.len();
+        for (i, ch) in rest.char_indices() {
+            if ch == '(' {
+                depth += 1;
+            } else if ch == ')' {
+                depth -= 1;
+            } else if depth == 0 && (ch.is_ascii_whitespace() || matches!(ch, '<' | '>' | '=')) {
+                end = i;
+                break;
+            }
+        }
         out.push(&rest[..end]);
         rest = rest[end..].trim_ascii_start();
     }
     out
 }
 
-fn eval_range_feature<M: MediaEnv>(inner: &str, media: &M) -> bool {
+fn eval_range_feature<M: MediaEnv>(inner: &str, media: &M, limits: &StyleLimits) -> bool {
     let tokens = range_tokens(inner);
     match tokens.as_slice() {
+        [name] => interaction_base(name).is_some(),
         [lhs, op, rhs] => {
             if let Some(name) = canonical_feature(lhs) {
-                return compare_feature(name, op, rhs, media);
+                return compare_feature(name, op, rhs, media, limits);
             }
             canonical_feature(rhs)
-                .is_some_and(|name| compare_feature(name, flip_op(op), lhs, media))
+                .is_some_and(|name| compare_feature(name, flip_op(op), lhs, media, limits))
         }
         [low, op1, name, op2, high] => {
             let Some(name) = canonical_feature(name) else {
                 return false;
             };
-            compare_feature(name, flip_op(op1), low, media)
-                && compare_feature(name, op2, high, media)
+            compare_feature(name, flip_op(op1), low, media, limits)
+                && compare_feature(name, op2, high, media, limits)
         }
         _ => false,
     }
@@ -530,8 +558,45 @@ fn eval_supports_decl(inner: &str) -> bool {
     }
     match name.strip_prefix("--") {
         Some(rest) => !rest.is_empty(),
-        None => lookup_property(name).is_some() || lookup_shorthand(name).is_some(),
+        None => {
+            lookup_property(name).is_some()
+                || lookup_shorthand(name).is_some()
+                || is_uncomputed_supported_property(name)
+        }
     }
+}
+
+// Properties Stylo supports that Sand accepts in @supports but does not compute.
+const UNCOMPUTED_SUPPORTED_PROPERTIES: [&str; 22] = [
+    "-webkit-mask",
+    "-webkit-mask-clip",
+    "-webkit-mask-composite",
+    "-webkit-mask-image",
+    "-webkit-mask-mode",
+    "-webkit-mask-origin",
+    "-webkit-mask-position",
+    "-webkit-mask-position-x",
+    "-webkit-mask-position-y",
+    "-webkit-mask-repeat",
+    "-webkit-mask-size",
+    "mask",
+    "mask-clip",
+    "mask-composite",
+    "mask-image",
+    "mask-mode",
+    "mask-origin",
+    "mask-position",
+    "mask-position-x",
+    "mask-position-y",
+    "mask-repeat",
+    "mask-size",
+];
+
+fn is_uncomputed_supported_property(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    UNCOMPUTED_SUPPORTED_PROPERTIES
+        .binary_search(&lower.as_str())
+        .is_ok()
 }
 
 #[cfg(test)]
@@ -586,6 +651,18 @@ mod tests {
         assert!(mq("(aspect-ratio: 4/3)"));
         assert!(mq("(hover: hover) and (pointer: fine)"));
         assert!(mq("(min-width: 8in) and (max-width: 100000mm)"));
+        assert!(mq("(max-width: calc(1120px - 1px))"));
+        assert!(mq("(min-width: max(700px, 10px))"));
+        assert!(mq("(width >= clamp(700px, 50vw, 900px))"));
+        assert!(!mq("(max-width: calc(800px - 1px))"));
+        assert!(!mq("(min-width: calc(800px + 1px))"));
+        assert!(!mq("(min-width: 10%)"));
+        assert!(!mq("(max-width: calc(10% + 1px))"));
+        assert!(mq("(any-pointer: fine)") && mq("(any-hover: hover)"));
+        assert!(mq("(pointer)") && mq("(hover)"));
+        assert!(mq("(any-pointer)") && mq("(any-hover)"));
+        assert!(!mq("(pointer: coarse)") && !mq("(any-pointer: coarse)"));
+        assert!(!mq("(hover: none)") && !mq("(any-hover: none)"));
         assert!(mq(
             "(min-width: 600pt) and (min-width: 50pc) and (min-width: 21cm)"
         ));
@@ -611,6 +688,9 @@ mod tests {
         assert!(sup("(margin: 0)"));
         assert!(sup("(--brand: red)"));
         assert!(!sup("(--brand: )"));
+        assert!(sup("((-webkit-mask-image:none) or (mask-image:none))"));
+        assert!(sup("(mask: none)") && sup("(-webkit-mask: none)"));
+        assert!(!sup("(mask-unknown: none)"));
         assert!(!sup("(unknown-prop: 1px)"));
         assert!(sup("not (unknown-prop: 1px)"));
         assert!(sup("(display: grid) and (color: red)"));
