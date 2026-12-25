@@ -276,7 +276,7 @@ impl Document {
         let existing_attrs = self
             .style_snapshots
             .as_ref()
-            .and_then(|map| map.get(&opaque))
+            .and_then(|map| (***map).get(&opaque))
             .map(|snap| snap.attrs.is_some());
         let needs_attrs = changed.is_some() && existing_attrs != Some(true);
         let attrs = needs_attrs.then(|| self.capture_attrs(node));
