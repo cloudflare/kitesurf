@@ -94,10 +94,12 @@ WORKLOADS = [
 MICRO = [
     "micro-array",
     "micro-async",
+    "micro-class",
     "micro-collection",
     "micro-compiled",
     "micro-function",
     "micro-iterate",
+    "micro-iterator",
     "micro-json",
     "micro-more",
     "micro-number",
