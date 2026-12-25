@@ -348,3 +348,122 @@ fn ic_additions_refresh_cells_pointer_when_marking_a_prototype_moves_table() {
         assert_stores_while_table_moves(&mut engine, call, read, expected);
     }
 }
+
+#[test]
+fn object_and_function_prototypes_stay_shaped_and_see_writes() {
+    let mut engine = Engine::new().expect("engine");
+    let object_proto = engine
+        .realm()
+        .vm
+        .intrinsics
+        .object_proto
+        .expect("object proto");
+    let function_proto = engine
+        .realm()
+        .vm
+        .intrinsics
+        .function_proto
+        .expect("function proto");
+    assert!(engine.realm().vm.heap.shape_of(object_proto).is_dynamic());
+    assert!(engine.realm().vm.heap.shape_of(function_proto).is_dynamic());
+    let source = r#"(function () {
+        const o = { a: 1, b: 2 };
+        function h(key) { return this[key]; }
+        function f() { return 11; }
+        function checkHas(x) { return x.hasOwnProperty('b'); }
+        function checkCall(fn) { return fn.call(null); }
+        function checkApply(fn) { return fn.apply(null); }
+        let warm = 0;
+        for (let i = 0; i < 6; i++) {
+            warm += (checkHas(o) ? 1 : 0) + h.call(o, 'b') + checkCall(f) + checkApply(f);
+        }
+        const origHas = Object.prototype.hasOwnProperty;
+        Object.prototype.hasOwnProperty = () => false;
+        const hasAfterWrite = checkHas(o);
+        Object.prototype.hasOwnProperty = origHas;
+        const hasAfterRestore = checkHas(o);
+        const origCall = Function.prototype.call;
+        Function.prototype.call = function () { return 77; };
+        const callAfterWrite = checkCall(f);
+        Function.prototype.call = origCall;
+        const callAfterRestore = checkCall(f);
+        const pd = Object.getOwnPropertyDescriptor(Object.prototype, '__proto__');
+        const cd = Object.getOwnPropertyDescriptor(Function.prototype, 'caller');
+        const ad = Object.getOwnPropertyDescriptor(Function.prototype, 'arguments');
+        const child = {};
+        child.__proto__ = { z: 5 };
+        let protoErr = '';
+        try { Object.prototype.__proto__ = Object.create(null); } catch (e) {
+            protoErr = e.name;
+        }
+        function sloppy() {}
+        function strictFn() { 'use strict'; }
+        const sloppyCaller = sloppy.caller === null;
+        let strictErr = '';
+        try { strictFn.caller; } catch (e) { strictErr = e.name; }
+        const box = { v: 0 };
+        Object.defineProperty(Object.prototype, 'dynAcc', {
+            get() { return 6; },
+            set(v) { box.v = v; },
+            configurable: true,
+        });
+        const dynRead = o.dynAcc;
+        o.dynAcc = 33;
+        delete Object.prototype.dynAcc;
+        const hasAfterDelete = checkHas(o);
+        return [
+            warm, hasAfterWrite, hasAfterRestore, callAfterWrite, callAfterRestore,
+            typeof pd.get, typeof pd.set, pd.enumerable, pd.configurable,
+            typeof cd.get, typeof cd.set,
+            typeof ad.get, typeof ad.set,
+            child.z, protoErr, sloppyCaller, strictErr,
+            dynRead, box.v, hasAfterDelete,
+        ].join('|');
+    })()"#;
+    assert_eq!(
+        run(&mut engine, source),
+        "150|false|true|77|11|function|function|false|true|function|function|function|\
+         function|5|TypeError|true|TypeError|6|33|true"
+    );
+}
+
+#[test]
+fn frozen_and_sealed_shaped_prototypes_keep_accessor_pairs() {
+    let mut engine = Engine::new().expect("engine");
+    let source = r#"(function () {
+        Object.freeze(Object.prototype);
+        Object.seal(Function.prototype);
+        const frozen = Object.isFrozen(Object.prototype);
+        const sealed = Object.isSealed(Function.prototype);
+        const pd = Object.getOwnPropertyDescriptor(Object.prototype, '__proto__');
+        const cd = Object.getOwnPropertyDescriptor(Function.prototype, 'caller');
+        const child = {};
+        child.__proto__ = { k: 4 };
+        let err = '';
+        try { Object.prototype.__proto__ = {}; } catch (e) { err = e.name; }
+        return [
+            frozen, sealed,
+            typeof pd.get, typeof pd.set, pd.enumerable,
+            typeof cd.get, typeof cd.set, cd.enumerable,
+            child.k, err,
+        ].join('|');
+    })()"#;
+    assert_eq!(
+        run(&mut engine, source),
+        "true|true|function|function|false|function|function|false|4|TypeError"
+    );
+    let object_proto = engine
+        .realm()
+        .vm
+        .intrinsics
+        .object_proto
+        .expect("object proto");
+    let function_proto = engine
+        .realm()
+        .vm
+        .intrinsics
+        .function_proto
+        .expect("function proto");
+    assert!(engine.realm().vm.heap.shape_of(object_proto).is_dynamic());
+    assert!(engine.realm().vm.heap.shape_of(function_proto).is_dynamic());
+}

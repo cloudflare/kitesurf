@@ -128,6 +128,17 @@ pub(super) fn set_on_proto(
                 return invoke_proto_setter(vm, host, entry, atom, recv, value, strict);
             }
         } else if let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) {
+            if slot.flags.is_accessor() {
+                let raw = super::property::read_own_slot(vm, proto, header, slot.offset);
+                let (get, set) = super::property::read_shaped_accessor(vm, slot.flags, raw);
+                let entry = DictEntry {
+                    atom,
+                    flags: slot.flags.without_accessor_pair(),
+                    value: get,
+                    setter: set,
+                };
+                return invoke_proto_setter(vm, host, entry, atom, recv, value, strict);
+            }
             return shadow(vm, recv, atom, slot.flags.is_writable(), strict);
         }
         current = header.proto;

@@ -14,7 +14,7 @@ use super::property_errors;
 use super::property::{
     MISSING, array_length, atom_key_value, bump_proto_if_needed, current_array_length,
     canonical_numeric_index, find_hidden, is_callable, is_integer_indexed, own_private,
-    read_own_slot, shape_has_prop, type_error, typed_array_get_with_host,
+    read_own_slot, read_shaped_accessor, shape_has_prop, type_error, typed_array_get_with_host,
     typed_numeric_index_valid, typed_view, write_own_slot,
 };
 pub(crate) fn is_proxy_object(header: ObjHeader) -> bool {
@@ -110,6 +110,16 @@ pub(crate) fn define_hidden_slot(
     atom: Atom,
     value: Value,
 ) -> Result<(), JsError> {
+    if super::property::store_in_shape(
+        vm,
+        id,
+        atom,
+        PropertyFlags::WRITABLE,
+        value,
+        Value::UNDEFINED,
+    ) {
+        return Ok(());
+    }
     private_dict_mut(vm, id)?.insert(atom, PropertyFlags::WRITABLE, value, Value::UNDEFINED);
     bump_proto_if_needed(vm, id);
     Ok(())
@@ -143,8 +153,13 @@ pub(super) fn convert_to_dict(vm: &mut Vm, id: ObjectId) -> Result<(), JsError> 
     // and again for the second.
     let mut dict = DictObject::with_capacity((props.len() + 1).max(4));
     for (atom, offset, flags) in props {
-        let value = read_own_slot(vm, id, header, offset);
-        dict.append(atom, flags, value);
+        let raw = read_own_slot(vm, id, header, offset);
+        if flags.is_accessor() {
+            let (get, set) = read_shaped_accessor(vm, flags, raw);
+            dict.insert(atom, flags.without_accessor_pair(), get, set);
+        } else {
+            dict.append(atom, flags, raw);
+        }
     }
     if let Some(buffer) = vm.heap.overflow_of(&header) {
         vm.heap.free_overflow(buffer);
@@ -282,7 +297,7 @@ fn dict_define(
             .heap
             .shapes
             .lookup(header.shape, atom)
-            .map_or(flags, |slot| slot.flags);
+            .map_or(flags, |slot| slot.flags.without_accessor_pair());
         if !existing_flags.contains(PropertyFlags::CONFIGURABLE) && flags != existing_flags {
             return Ok(false);
         }
@@ -473,8 +488,14 @@ fn get_on_object_with(
     } else if let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) {
         let value = read_own_slot(vm, id, header, slot.offset);
         if slot.flags.is_accessor() {
-            let result = if is_callable(vm, value) {
-                vm.call_value(value, recv, &[], host)?
+            let (getter, setter) = read_shaped_accessor(vm, slot.flags, value);
+            if let Some(res) = crate::builtins::function_legacy::restricted_get(
+                vm, host, recv, atom, getter, setter,
+            )? {
+                return Ok(Some((Some(res), None)));
+            }
+            let result = if is_callable(vm, getter) {
+                vm.call_value_weighted(getter, recv, &[], host, ACCESSOR_STACK_WEIGHT)?
             } else {
                 Value::UNDEFINED
             };
@@ -558,7 +579,14 @@ pub(super) fn try_set_own(
         return Ok(false);
     };
     if slot.flags.is_accessor() {
-        return Ok(false);
+        let raw = read_own_slot(vm, id, header, slot.offset);
+        let (_, setter) = read_shaped_accessor(vm, slot.flags, raw);
+        if is_callable(vm, setter) {
+            vm.call_value_weighted(setter, recv, &[value], host, ACCESSOR_STACK_WEIGHT)?;
+        } else if strict {
+            return Err(property_errors::read_only(vm, recv, atom));
+        }
+        return Ok(true);
     }
     if !slot.flags.is_writable() {
         return if strict {
@@ -941,9 +969,10 @@ pub(crate) fn own_descriptor_atom(
     if let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) {
         let value = read_own_slot(vm, id, header, slot.offset);
         if slot.flags.is_accessor() {
+            let (getter, setter) = read_shaped_accessor(vm, slot.flags, value);
             return Ok(Some(PropDesc::accessor(
-                value,
-                Value::UNDEFINED,
+                getter,
+                setter,
                 slot.flags.contains(PropertyFlags::ENUMERABLE),
                 slot.flags.contains(PropertyFlags::CONFIGURABLE),
             )));

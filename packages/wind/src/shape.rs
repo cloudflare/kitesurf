@@ -102,6 +102,9 @@ impl PropertyFlags {
     pub const CONFIGURABLE: Self = Self(1 << 2);
     /// Accessor property holding getter and setter instead of a value.
     pub const ACCESSOR: Self = Self(1 << 3);
+    /// Shaped accessor slot holds a 2-slot cell (`inline[0] = getter`, `inline[1] = setter`)
+    /// instead of a direct getter; stripped whenever flags leave shape storage.
+    pub const ACCESSOR_PAIR: Self = Self(1 << 4);
     /// Default data-property attributes used by object literals.
     pub const DEFAULT: Self = Self(Self::WRITABLE.0 | Self::ENUMERABLE.0 | Self::CONFIGURABLE.0);
 
@@ -127,6 +130,16 @@ impl PropertyFlags {
     #[inline(always)]
     pub const fn is_accessor(self) -> bool {
         self.contains(Self::ACCESSOR)
+    }
+
+    #[inline(always)]
+    pub const fn is_accessor_pair(self) -> bool {
+        self.contains(Self::ACCESSOR_PAIR)
+    }
+
+    #[inline(always)]
+    pub const fn without_accessor_pair(self) -> Self {
+        Self(self.0 & !Self::ACCESSOR_PAIR.0)
     }
 
     /// Returns `true` when adding this property can change prototype-chain reads.
