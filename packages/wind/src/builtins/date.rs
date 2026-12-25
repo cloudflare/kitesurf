@@ -50,6 +50,14 @@ fn store_time(vm: &mut Vm, id: ObjectId, time: f64) -> Value {
     Value::from_number(clipped)
 }
 
+fn hint_value(vm: &mut Vm, hint: &str) -> Value {
+    if (2..=7).contains(&hint.len()) && hint.is_ascii() {
+        let id = vm.heap.strings.intern_short_ascii(hint.as_bytes());
+        return Value::from_string(id);
+    }
+    sval(vm, hint)
+}
+
 fn to_primitive_impl(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -72,7 +80,7 @@ fn to_primitive_impl(
                     ),
                 ));
             }
-            let hint = sval(vm, hint);
+            let hint = hint_value(vm, hint);
             let result = vm.call_value(exotic, value, &[hint], host)?;
             if result.is_object() {
                 return Err(err(ErrorKind::TypeError, NOT_PRIMITIVE));
@@ -120,18 +128,11 @@ fn date_to_primitive(
     let Some(hint_id) = arg(args, 0).as_string() else {
         return Err(err(ErrorKind::TypeError, "invalid hint"));
     };
-    let fast = vm.heap.strings.as_latin1(hint_id).map(|bytes| {
-        if bytes == b"number" {
-            Some(false)
-        } else if bytes == b"string" || bytes == b"default" {
-            Some(true)
-        } else {
-            None
-        }
-    });
-    let hint_string = match fast {
-        Some(Some(value)) => value,
-        Some(None) => return Err(err(ErrorKind::TypeError, "invalid hint")),
+    let hint_string = match vm.heap.strings.text(hint_id) {
+        Some(text) => match hint_from_text(text) {
+            Some(value) => value,
+            None => return Err(err(ErrorKind::TypeError, "invalid hint")),
+        },
         None => match vm.heap.strings.name_text(hint_id).as_str() {
             "number" => false,
             "string" | "default" => true,
@@ -139,6 +140,17 @@ fn date_to_primitive(
         },
     };
     to_primitive_impl(vm, host, this, None, hint_string)
+}
+
+fn hint_from_text(text: crate::string::Text<'_>) -> Option<bool> {
+    use crate::string::Text;
+    if text.eq_text(Text::Latin1(b"number")) {
+        Some(false)
+    } else if text.eq_text(Text::Latin1(b"string")) || text.eq_text(Text::Latin1(b"default")) {
+        Some(true)
+    } else {
+        None
+    }
 }
 
 fn base_time(host: &dyn HostHooks<Vm>, t: f64, local: bool) -> f64 {
@@ -225,8 +237,15 @@ fn adjust_year(year: f64) -> f64 {
     }
 }
 
+fn number_arg(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<f64> {
+    if let Some(number) = value.as_f64() {
+        return Ok(number);
+    }
+    to_num(vm, host, value)
+}
+
 fn component_time(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, args: &[Value], utc: bool) -> R<f64> {
-    let year = adjust_year(to_num(vm, host, arg(args, 0))?);
+    let year = adjust_year(number_arg(vm, host, arg(args, 0))?);
     let month = optional_num(vm, host, args, 1)?.unwrap_or(0.0);
     let date = optional_num(vm, host, args, 2)?.unwrap_or(1.0);
     let hours = optional_num(vm, host, args, 3)?.unwrap_or(0.0);
@@ -242,15 +261,18 @@ fn single_arg_time(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R
     if let Some(id) = value.as_string() {
         return parse_string_id(vm, host, id);
     }
-    if let Some(id) = value.as_object()
-        && vm.heap.kind_of(id) == ObjectKind::Date
-    {
-        return Ok(f64::from_bits(vm.heap.header(id).payload));
-    }
-    if let Some(time) = crate::vm::host_date_time(vm, host, value) {
-        return Ok(time);
+    if let Some(id) = value.as_object() {
+        if vm.heap.kind_of(id) == ObjectKind::Date {
+            return Ok(f64::from_bits(vm.heap.header(id).payload));
+        }
+        if let Some(time) = crate::vm::host_date_time(vm, host, value) {
+            return Ok(time);
+        }
     }
     let primitive = to_primitive_impl(vm, host, value, Some("default"), false)?;
+    if let Some(number) = primitive.as_f64() {
+        return Ok(number);
+    }
     if let Some(id) = primitive.as_string() {
         return parse_string_id(vm, host, id);
     }
@@ -264,7 +286,10 @@ fn date_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Val
     }
     let time = match args {
         [] => host.now_ms(),
-        [value] => single_arg_time(vm, host, *value)?,
+        [value] => match value.as_f64() {
+            Some(number) => number,
+            None => single_arg_time(vm, host, *value)?,
+        },
         _ => component_time(vm, host, args, false)?,
     };
     let proto = match this
@@ -391,7 +416,7 @@ fn optional_num(
     index: usize,
 ) -> R<Option<f64>> {
     let value = args.get(index).copied();
-    value.map(|value| to_num(vm, host, value)).transpose()
+    value.map(|value| number_arg(vm, host, value)).transpose()
 }
 
 #[derive(Clone, Copy)]
@@ -890,6 +915,16 @@ mod tests {
             let shown = realm.vm.heap.strings.to_rust_string_lossy(shown.as_string().expect("text"));
             assert_eq!(shown, format!("{expected}|Thu, 01 Jan 1970 00:00:00 GMT"), "{offset}");
         }
+    }
+
+    #[test]
+    fn constructor_fast_paths_keep_subclassing_and_hints() {
+        assert_eq!(eval("var d = new Date(1234); [d.getTime(), new Date(d).getTime(), new Date(NaN).getTime()].join('|')"), "1234|1234|NaN");
+        assert_eq!(eval("var log = []; var o = { valueOf: function () { log.push('v'); return 0; }, [Symbol.toPrimitive]: function (h) { log.push(h); return 5; } }; var d = new Date(o); [d.getTime(), log.join(',')].join('|')"), "5|default");
+        assert_eq!(eval("class D extends Date {} var d = new D(7); [d instanceof D, d.getTime(), Object.getPrototypeOf(d) === D.prototype].join('|')"), "true|7|true");
+        assert_eq!(eval("var d = new Date(5); var hint = 'num' + 'ber'; d[Symbol.toPrimitive](hint)"), "5");
+        assert_eq!(eval_err("Date.prototype[Symbol.toPrimitive].call(new Date(0), 'Default')"), ErrorKind::TypeError);
+        assert_eq!(eval("new Date(2020, 0, 1, 2, 3, 4, 5).getTime()"), "1577844184005");
     }
 
     #[test]

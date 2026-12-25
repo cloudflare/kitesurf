@@ -396,13 +396,25 @@ pub(super) fn require_ctor_context(
     Err(te("constructor requires new"))
 }
 
+#[inline]
 pub(super) fn resolve_dv(vm: &Vm, this: Value) -> R<(ObjectId, TypedArrayData, bool)> {
-    let (view, _, flags) = typed_parts(vm, this)?;
+    let bad = || te("DataView method receiver is invalid");
+    let id = this
+        .as_object()
+        .filter(|&id| vm.heap.kind_of(id) == ObjectKind::TypedArray)
+        .ok_or_else(bad)?;
+    let header = vm.heap.header(id);
+    let view = vm
+        .heap
+        .typed_arrays
+        .get_raw(header.payload as u32)
+        .copied()
+        .ok_or_else(bad)?;
     if view.kind != VIEW_KIND {
-        return Err(te("DataView method receiver is invalid"));
+        return Err(bad());
     }
     let buf = view.buffer.ok_or_else(|| te("invalid DataView"))?;
-    Ok((buf, view, flags & VIEW_TRACKING != 0))
+    Ok((buf, view, header.flags & VIEW_TRACKING != 0))
 }
 /// Checks a DataView's backing buffer and returns its current bounds.
 pub(super) fn dv_bounds(
@@ -415,7 +427,11 @@ pub(super) fn dv_bounds(
     if data.is_detached() {
         return Err(te("detached ArrayBuffer"));
     }
-    let total = buffer_byte_len(vm, buf);
+    let total = if vm.heap.external.has_host_objects() {
+        buffer_byte_len(vm, buf)
+    } else {
+        data.len()
+    };
     let offset = view.byte_offset as usize;
     if tracking {
         let Some(remaining) = total.checked_sub(offset) else {
@@ -595,6 +611,9 @@ pub(super) fn value_to_element(
         }
         return Err(te("cannot convert value to BigInt"));
     }
+    if let Some(number) = value.as_f64() {
+        return Ok(TypedElement::Number(number));
+    }
     Ok(TypedElement::Number(to_num(vm, host, value)?))
 }
 
@@ -734,7 +753,16 @@ pub(super) fn ta_checked(vm: &Vm, this: Value) -> R<ResolvedView> {
         return Err(te("TypedArray view is out of bounds"));
     }
     if external_buffer_handle(vm, parts.buf).is_none() {
-        ops::checked_view(data, &parts.view)?;
+        let size = parts.kind.elem_size() as usize;
+        let byte_length = (parts.view.length as usize)
+            .checked_mul(size)
+            .ok_or_else(|| te("TypedArray view is out of bounds"))?;
+        let end = (parts.view.byte_offset as usize)
+            .checked_add(byte_length)
+            .ok_or_else(|| te("TypedArray view is out of bounds"))?;
+        if end > data.len() {
+            return Err(te("TypedArray view is out of bounds"));
+        }
     }
     Ok(parts)
 }
@@ -870,11 +898,20 @@ pub(super) fn ta_slice(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Valu
 pub(super) fn ta_fill(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
     let parts = ta_checked_write(vm, this)?;
     let len = parts.view.length;
-    let element = value_to_element(vm, host, parts.kind, arg(args, 0))?;
-    let start = norm_rel(vm, host, arg(args, 1), len, 0)?;
-    let end = norm_rel(vm, host, arg(args, 2), len, len)?;
-    let current = ta_checked_write(vm, this)?;
-    let end = end.min(current.view.length);
+    let value_arg = arg(args, 0);
+    let start_arg = arg(args, 1);
+    let end_arg = arg(args, 2);
+    let may_run_code = value_arg.is_object() || start_arg.is_object() || end_arg.is_object();
+    let element = value_to_element(vm, host, parts.kind, value_arg)?;
+    let start = norm_rel(vm, host, start_arg, len, 0)?;
+    let end = norm_rel(vm, host, end_arg, len, len)?;
+    let (current, end) = if may_run_code {
+        let current = ta_checked_write(vm, this)?;
+        let end = end.min(current.view.length);
+        (current, end)
+    } else {
+        (parts, end.min(len))
+    };
     if start >= end {
         return Ok(this);
     }

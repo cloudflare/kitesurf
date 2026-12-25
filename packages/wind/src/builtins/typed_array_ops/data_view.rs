@@ -163,6 +163,45 @@ pub(crate) fn set_value_bytes(
     Ok(())
 }
 
+/// Reads a scalar from bytes the caller has already validated.
+pub(crate) fn get_value_at(
+    buffer: &Buf,
+    start: usize,
+    size: usize,
+    kind: TypedArrayKind,
+    little_endian: bool,
+) -> Res<TypedElement> {
+    let owned = buffer.owned().ok_or_else(|| type_error(DATA_VIEW_OOB))?;
+    let end = start
+        .checked_add(size)
+        .ok_or_else(|| type_error(DATA_VIEW_OOB))?;
+    let bytes = owned
+        .get(start..end)
+        .ok_or_else(|| type_error(DATA_VIEW_OOB))?;
+    Ok(get_value_bytes(kind, bytes, little_endian))
+}
+
+/// Writes a scalar into bytes the caller has already validated.
+pub(crate) fn set_value_at(
+    buffer: &mut Buf,
+    start: usize,
+    size: usize,
+    kind: TypedArrayKind,
+    little_endian: bool,
+    value: TypedElement,
+) -> Res<()> {
+    let owned = buffer
+        .owned_mut()
+        .ok_or_else(|| type_error(DATA_VIEW_OOB))?;
+    let end = start
+        .checked_add(size)
+        .ok_or_else(|| type_error(DATA_VIEW_OOB))?;
+    let bytes = owned
+        .get_mut(start..end)
+        .ok_or_else(|| type_error(DATA_VIEW_OOB))?;
+    set_value_bytes(kind, value, bytes, little_endian)
+}
+
 /// Reads a DataView scalar using the requested byte order.
 pub fn get_value(
     buffer: &Buf,

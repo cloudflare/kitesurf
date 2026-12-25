@@ -124,3 +124,45 @@ fn atomics_rejects_out_of_bounds_fixed_views_with_type_error() {
                out.join(',')";
     assert_eq!(eval(src), "TypeError,RangeError");
 }
+#[test]
+fn dataview_access_keeps_bounds_endianness_and_detachment() {
+    let src = "var b = new ArrayBuffer(8); var v = new DataView(b, 2, 4); \
+        v.setUint32(0, 0x01020304, true); v.setUint16(2, 0x0506, false); \
+        var out = [[v.getUint8(0), v.getUint8(1), v.getUint8(2), v.getUint8(3)].join(','), \
+        v.getUint16(0, true), v.getUint16(0, false), v.getUint16(2, false)].join('|'); \
+        var errs = []; \
+        try { v.getUint32(1); errs.push('no'); } catch (e) { errs.push(e.name); } \
+        try { v.setUint8(-1, 1); errs.push('no'); } catch (e) { errs.push(e.name); } \
+        var detached = new ArrayBuffer(4); var dv = new DataView(detached); \
+        detached.transfer(); \
+        try { dv.getUint8(0); errs.push('no'); } catch (e) { errs.push(e.name); } \
+        try { dv.setUint8(0, 1); errs.push('no'); } catch (e) { errs.push(e.name); } \
+        out + '|' + errs.join(',');";
+    assert_eq!(
+        eval(src),
+        "4,3,5,6|772|1027|1286|RangeError,RangeError,TypeError,TypeError"
+    );
+}
+
+#[test]
+fn fill_fast_paths_cover_widths_values_and_detachment() {
+    let src = "var out = []; \
+        var u8 = new Uint8Array(4); u8.fill(258); out.push(u8.join(',')); \
+        var i8 = new Int8Array(3); i8.fill(-1); out.push(i8.join(',')); \
+        var c8 = new Uint8ClampedArray(3); c8.fill(300); out.push(c8.join(',')); \
+        var i32 = new Int32Array(3); i32.fill(-2); out.push(i32.join(',')); \
+        var f32 = new Float32Array(2); f32.fill(0.5); out.push(f32.join(',')); \
+        var f64 = new Float64Array(2); f64.fill(-0); \
+        out.push([Object.is(f64[0], -0), Object.is(f64[1], -0)].join(',')); \
+        var b = new ArrayBuffer(4); var d = new Uint8Array(b); b.transfer(); \
+        try { d.fill(1); out.push('no'); } catch (e) { out.push(e.name); } \
+        var b2 = new ArrayBuffer(8); var t = new Uint8Array(b2); var bad = ''; \
+        try { t.fill({ valueOf: function () { b2.transfer(); return 1; } }); } \
+        catch (e) { bad = e.name; } \
+        out.push(bad); \
+        out.join('|');";
+    assert_eq!(
+        eval(src),
+        "2,2,2,2|-1,-1,-1|255,255,255|-2,-2,-2|0.5,0.5|true,true|TypeError|TypeError"
+    );
+}

@@ -58,6 +58,53 @@ pub(super) fn settles_with_primitive(vm: &Vm, value: Value, promise_proto: Objec
     fulfilled && !Value::from_bits(second[0]).is_object()
 }
 
+/// Reads a settled plain promise's outcome and marks it handled, as subscribing would.
+/// Pending promises and other values answer `None`.
+pub(super) fn settled_outcome(
+    vm: &mut Vm,
+    host: Host<'_>,
+    promise: ObjectId,
+) -> Option<Result<Value, Value>> {
+    let &[payload, word] = vm.heap.cells.get(promise.raw() as usize + 1)?;
+    if ((word >> 16) & 0xFF) as u8 != ObjectKind::Promise.as_u8() {
+        return None;
+    }
+    let tag = (word >> 32) as u32;
+    if tag == PROMISE_INLINE_FULFILLED {
+        return Some(Ok(Value::from_bits(payload)));
+    }
+    if tag != PROMISE_SPILLED {
+        return None;
+    }
+    let index = payload as u32;
+    let (outcome, was_reported) = {
+        let data = vm.heap.promises.slot_mut(index)?;
+        let outcome = match &data.phase {
+            Phase::Fulfilled(value) => Ok(*value),
+            Phase::Rejected(reason) => Err(*reason),
+            Phase::Pending(_) => return None,
+        };
+        data.handled = true;
+        let was_reported = data.reported && matches!(&data.phase, Phase::Rejected(_));
+        if was_reported {
+            data.reported = false;
+        }
+        (outcome, was_reported)
+    };
+    vm.heap.promises.note_write(index);
+    if was_reported {
+        let _ = with_roots(vm, |vm| -> R<()> {
+            vm.root_temp(Value::from_object(promise));
+            if let Err(reason) = outcome {
+                vm.root_temp(reason);
+            }
+            host.on_promise_rejection(vm, promise, RejectionOp::Handle);
+            Ok(())
+        });
+    }
+    Some(outcome)
+}
+
 pub(super) fn promise_id(vm: &Vm, value: Value) -> Option<ObjectId> {
     value
         .as_object()
