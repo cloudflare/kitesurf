@@ -19,6 +19,7 @@ const HANDLER: Atom = Atom::from_symbol(SYMBOL_HAS_INSTANCE);
 const REMEMBERED: usize = 64;
 const FIELD_INIT_TARGETS: usize = 64;
 const INSTANCE_OF_ENTRIES: usize = 32;
+const DICT_PROTO_SLOTS: usize = 32;
 const RESOLVED_SLOW: u32 = 0;
 const RESOLVED_FALSE: u32 = u32::MAX;
 const RESOLVED_MISS: u32 = u32::MAX - 1;
@@ -80,6 +81,7 @@ pub(crate) struct ConstructorShapes {
     field_inits: [Known; REMEMBERED],
     field_init_targets: Option<Box<[FieldInitEntry; FIELD_INIT_TARGETS]>>,
     instance_of: [InstanceOfEntry; INSTANCE_OF_ENTRIES],
+    dict_prototypes: [u16; DICT_PROTO_SLOTS],
 }
 
 impl Clone for ConstructorShapes {
@@ -89,6 +91,7 @@ impl Clone for ConstructorShapes {
             field_inits: self.field_inits,
             field_init_targets: None,
             instance_of: [InstanceOfEntry::EMPTY; INSTANCE_OF_ENTRIES],
+            dict_prototypes: [0; DICT_PROTO_SLOTS],
         }
     }
 }
@@ -104,6 +107,7 @@ impl Default for ConstructorShapes {
             field_inits: empty,
             field_init_targets: None,
             instance_of: [InstanceOfEntry::EMPTY; INSTANCE_OF_ENTRIES],
+            dict_prototypes: [0; DICT_PROTO_SLOTS],
         }
     }
 }
@@ -360,19 +364,52 @@ pub(crate) fn constructor_prototype(vm: &mut Vm, id: ObjectId) -> Option<Option<
     let &[g0, g1] = vm.heap.cells.get(raw..raw + 2)? else {
         return None;
     };
+    constructor_prototype_with_header(vm, id, g0, g1)
+}
+
+/// Reads own `prototype` from a pre-fetched two-granule header, caching dynamic shapes
+/// and verifying dictionary slot indices live by atom and flags without `FLAG_IS_PROTO`.
+#[inline(always)]
+pub(crate) fn constructor_prototype_with_header(
+    vm: &mut Vm,
+    id: ObjectId,
+    g0: [u64; 2],
+    g1: [u64; 2],
+) -> Option<Option<ObjectId>> {
     let shape = ShapeId(g0[0] as u32);
     let known = vm.constructor_shapes.prototypes[shape.0 as usize & (REMEMBERED - 1)];
     if known.shape == shape {
         let inline_cap = ((g1[1] >> 24) & 0xFF) as u16;
-        let value = if known.slot < inline_cap {
-            vm.heap.inline_value(id, known.slot as u8)
-        } else {
-            let index = u32::from(known.slot - inline_cap);
-            vm.heap.outside_value(id, index).unwrap_or(Value::UNDEFINED)
-        };
-        return Some(value.as_object());
+        if known.slot < inline_cap {
+            let cell = vm
+                .heap
+                .cells
+                .get(id.raw() as usize + 2 + ((known.slot >> 1) as usize))?;
+            return Some(Value(cell[(known.slot & 1) as usize]).as_object());
+        }
+        return Some(read_outside_prototype(vm, id, known.slot - inline_cap));
+    }
+    if shape == ShapeId::DICT {
+        let idx = instance_of_slot(u64::from(id.raw()));
+        let pos = usize::from(vm.constructor_shapes.dict_prototypes[idx]);
+        if let Some(dict) = vm.heap.dicts.get_raw((g0[1] >> 32) as u32)
+            && let Some(entry) = dict.slots().get(pos)
+            && entry.atom == Atom::PROTOTYPE
+            && !entry.flags.is_accessor()
+        {
+            return Some(entry.value.as_object());
+        }
     }
     constructor_prototype_slow(vm, id, shape)
+}
+
+#[cold]
+#[inline(never)]
+fn read_outside_prototype(vm: &Vm, id: ObjectId, index: u16) -> Option<ObjectId> {
+    vm.heap
+        .outside_value(id, u32::from(index))
+        .unwrap_or(Value::UNDEFINED)
+        .as_object()
 }
 
 #[cold]
@@ -382,6 +419,19 @@ fn constructor_prototype_slow(
     id: ObjectId,
     shape: ShapeId,
 ) -> Option<Option<ObjectId>> {
+    if shape == ShapeId::DICT {
+        let dict = vm.heap.dicts.get_raw(vm.heap.header(id).aux)?;
+        let pos = dict.position(Atom::PROTOTYPE)?;
+        let entry = dict.slots()[pos];
+        if entry.flags.is_accessor() {
+            return None;
+        }
+        if let Ok(pos16) = u16::try_from(pos) {
+            let slot = instance_of_slot(u64::from(id.raw()));
+            vm.constructor_shapes.dict_prototypes[slot] = pos16;
+        }
+        return Some(entry.value.as_object());
+    }
     let found = fast_prototype(vm, id, Atom::PROTOTYPE)?;
     let _ = remember(vm, shape);
     Some(found)

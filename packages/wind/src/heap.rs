@@ -728,6 +728,56 @@ impl Heap {
         ObjectId::from_raw(granule).expect("granted slab granule is nonzero")
     }
 
+    /// Allocates an empty ordinary instance without passing a 32-byte header on the stack.
+    /// Inlining this into slot-specialized constructors removes VM bounds checks and sret spills.
+    #[inline(always)]
+    pub(crate) fn alloc_ordinary_empty(
+        &mut self,
+        class: SlabClass,
+        proto: Option<ObjectId>,
+    ) -> ObjectId {
+        #[cfg(feature = "gc_zeal")]
+        {
+            let mut header = ObjHeader::new(ObjectKind::Ordinary);
+            header.shape = ShapeId::EMPTY;
+            header.proto = proto;
+            self.alloc_object(class, header)
+        }
+        #[cfg(not(feature = "gc_zeal"))]
+        {
+            let granule = self.take_granule(class);
+            let proto_raw = proto.map_or(0, ObjectId::raw);
+            let word0 = u64::from(ShapeId::EMPTY.0) | (u64::from(proto_raw) << 32);
+            let word3 = u64::from(FLAG_EXTENSIBLE)
+                | (u64::from(ObjectKind::Ordinary as u8) << 16)
+                | (u64::from(class.inline_slots()) << 24);
+            let start = granule as usize;
+            let cells = &mut self.cells[start..start + class.granules_per_cell() as usize];
+            cells[0] = [word0, 0];
+            cells[1] = [0, word3];
+            let undef = [Value::UNDEFINED.to_bits(); 2];
+            match class {
+                SlabClass::Class0 => {}
+                SlabClass::Class1 => cells[2] = undef,
+                SlabClass::Class2 => {
+                    cells[2] = undef;
+                    cells[3] = undef;
+                }
+                SlabClass::Class3 => {
+                    cells[2] = undef;
+                    cells[3] = undef;
+                    cells[4] = undef;
+                    cells[5] = undef;
+                }
+            }
+            self.live_bytes += class.cell_bytes() as usize;
+            self.alloc_count += 1;
+            let index = class.index();
+            self.allocs_since_gc[index] = self.allocs_since_gc[index].saturating_add(1);
+            ObjectId::from_raw(granule).expect("granted slab granule is nonzero")
+        }
+    }
+
     /// Allocates an elements buffer.
     #[inline]
     pub fn alloc_elements(&mut self, kind: ElementsKind) -> ElementsId {

@@ -95,6 +95,21 @@ impl PackedResume {
     }
 }
 
+impl PackedResume {
+    /// Continues in the active frame at `resume_pc` without rewriting active-frame cells.
+    /// Used by in-loop native `Array`/`Object` shortcuts that do not push a JS frame.
+    #[inline(always)]
+    pub(crate) fn same_frame(vm: &mut Vm, caller_base: usize, resume_pc: u32) -> Self {
+        let regs = vm.regs.as_mut_ptr().wrapping_add(caller_base);
+        let code = core::ptr::with_exposed_provenance::<u32>(super::super::slot::active_code());
+        let pc = code.wrapping_add(resume_pc as usize);
+        Self::some(Resume {
+            pin: super::super::dispatch_cold::Pin { regs },
+            pc,
+        })
+    }
+}
+
 /// Returns `value` to a caller in the same loop, and tells the loop where to continue. `Slow`
 /// leaves everything as it was, and `return_value` takes over.
 #[inline(always)]
@@ -241,10 +256,19 @@ pub(crate) fn finish_method_call(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, a: u
     }
 }
 
-/// Finishes traps, constructors, and cold frames in one call.
-/// Returns `Value::EMPTY` when `return_value` must handle errors, yields, or completions.
-#[inline(never)]
+#[inline(always)]
 fn finish_unusual(vm: &mut Vm, value: Value) -> Value {
+    if core::ptr::eq(vm, super::super::slot::addr()) {
+        finish_unusual_slot(vm, value)
+    } else {
+        Value::EMPTY
+    }
+}
+
+/// Finishes settled constructor returns on the active VM slot without cold branches.
+/// Traps, cold frames, sampling, and primitive returns split into `finish_unusual_cold`.
+#[inline(never)]
+fn finish_unusual_slot(vm: &mut Vm, value: Value) -> Value {
     let [.., caller, frame] = vm.frames.as_slice() else {
         return Value::EMPTY;
     };
@@ -261,10 +285,8 @@ fn finish_unusual(vm: &mut Vm, value: Value) -> Value {
             value
         } else if value.is_undefined() && !instance.is_empty() {
             instance
-        } else if chunk_is_derived_ctor(vm, frame.chunk()) {
-            return Value::EMPTY;
         } else {
-            instance
+            return finish_unusual_cold(vm, value);
         };
         if flags & FRAME_IS_SUPER != 0 {
             let caller_base = caller.reg_base();
@@ -274,6 +296,18 @@ fn finish_unusual(vm: &mut Vm, value: Value) -> Value {
         }
         return pop_unusual(vm, reg_base, result);
     }
+    finish_unusual_cold(vm, value)
+}
+
+#[cold]
+#[inline(never)]
+fn finish_unusual_cold(vm: &mut Vm, value: Value) -> Value {
+    let [.., caller, frame] = vm.frames.as_slice() else {
+        return Value::EMPTY;
+    };
+    let packed = frame.base_ret_flags();
+    let reg_base = packed as u32;
+    let flags = (packed >> 48) as u16;
     if flags & FRAME_IS_TRAP != 0 {
         if flags & FRAME_HAS_COLD != 0 {
             return Value::EMPTY;
@@ -472,5 +506,52 @@ mod tests {
             let actual = eval_fresh(source).unwrap_or_else(|error| error.to_string());
             assert_eq!(actual, expected, "{source}");
         }
+    }
+
+    #[test]
+    fn constructor_return_slot_and_cold_paths_match_chrome() {
+        let actual = eval_fresh(
+            "(() => {
+                 const attempt = (f) => { try { f(); return 'ok'; } catch (e) { return e.name; } };
+                 function Base(mode, obj) {
+                     this.x = 1;
+                     if (mode === 1) return obj;
+                     if (mode === 2) return 42;
+                     if (mode === 3) return null;
+                 }
+                 class Parent {
+                     constructor(mode, obj) {
+                         this.p = 1;
+                         this.nt = new.target;
+                         if (mode === 1) return obj;
+                     }
+                 }
+                 class Child extends Parent {
+                     y = 2;
+                     constructor(mode, obj) {
+                         if (mode === 4) return;
+                         super(mode === 5 ? 1 : 0, obj);
+                         if (mode === 2) return 42;
+                         if (mode === 3) return obj;
+                     }
+                 }
+                 let ok = true;
+                 for (let i = 0; i < 12; i++) {
+                     const o = { k: i };
+                     ok = ok && new Base(0).x === 1 && new Base(1, o) === o &&
+                         new Base(2).x === 1 && new Base(3).x === 1;
+                     const c0 = new Child(0);
+                     ok = ok && c0.p === 1 && c0.y === 2 && c0.nt === Child;
+                     const o2 = { m: i };
+                     ok = ok && new Child(3, o2) === o2;
+                     const o3 = { n: i };
+                     const c5 = new Child(5, o3);
+                     ok = ok && c5 === o3 && o3.y === 2;
+                 }
+                 return [ok, attempt(() => new Child(2)), attempt(() => new Child(4))].join('|');
+             })()",
+        )
+        .expect("constructor returns");
+        assert_eq!(actual, "true|TypeError|ReferenceError");
     }
 }

@@ -103,18 +103,20 @@ pub(crate) fn class_for_create(
 /// prototype must be reachable from something else.
 #[inline]
 pub(crate) fn create(vm: &mut Vm, proto: Option<ObjectId>) -> (Value, u16) {
-    create_inline(vm, proto)
-}
-
-/// Always-inlined instance allocation for `push_constructor` so `super()` avoids
-/// an out-of-line call and 32-byte shadow-stack frame without growing cold callers.
-#[inline(always)]
-pub(crate) fn create_inline(vm: &mut Vm, proto: Option<ObjectId>) -> (Value, u16) {
     let (class, sampled) = class_for(vm, proto);
     let mut header = ObjHeader::new(ObjectKind::Ordinary);
     header.shape = ShapeId::EMPTY;
     header.proto = proto;
     let id = vm.rooted_alloc_object(class, header);
+    (Value::from_object(id), sampled)
+}
+
+/// Always-inlined instance allocation for hot constructor paths so `new` and `super()`
+/// avoid an out-of-line `alloc_object` call and 32-byte shadow-stack `ObjHeader` frame.
+#[inline(always)]
+pub(crate) fn create_inline(vm: &mut Vm, proto: Option<ObjectId>) -> (Value, u16) {
+    let (class, sampled) = class_for(vm, proto);
+    let id = vm.alloc_ordinary_empty(class, proto);
     (Value::from_object(id), sampled)
 }
 
