@@ -2555,7 +2555,7 @@ fn split_commas(s: &str) -> Vec<&str> {
 mod tests {
     use super::*;
     use crate::dom::DefaultMediaEnv;
-    use crate::selectors::RightmostKey;
+    use crate::selectors::RightmostKeyRef;
 
     fn pending(name: &str, value: &str) -> Vec<IndexedDecl> {
         let limits = StyleLimits::default();
@@ -2728,8 +2728,8 @@ mod tests {
         let second = index.rules_for_class("box")[1] as usize;
         assert!(first < second);
         assert_eq!(
-            index.rules[first].selector.rightmost,
-            RightmostKey::Class("box".to_owned())
+            index.rules[first].selector.rightmost_key(),
+            RightmostKeyRef::Class("box")
         );
     }
 

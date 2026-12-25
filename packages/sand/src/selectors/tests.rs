@@ -94,19 +94,19 @@ fn combinators_and_specificity() {
         Some(PseudoElement::Before)
     );
     assert_eq!(
-        compile("div").rightmost,
+        compile("div").rightmost_key().to_owned_key(),
         RightmostKey::Tag("div".to_owned())
     );
     assert_eq!(
-        compile("#main").rightmost,
+        compile("#main").rightmost_key().to_owned_key(),
         RightmostKey::Id("main".to_owned())
     );
     assert_eq!(
-        compile(".box").rightmost,
+        compile(".box").rightmost_key().to_owned_key(),
         RightmostKey::Class("box".to_owned())
     );
     assert_eq!(
-        compile("[data-x]").rightmost,
+        compile("[data-x]").rightmost_key().to_owned_key(),
         RightmostKey::Attr("data-x".to_owned())
     );
 }
@@ -511,11 +511,11 @@ fn scoped_has_does_not_walk_unrelated_subtrees() {
 #[test]
 fn hex_escapes_in_identifiers() {
     assert_eq!(
-        compile(".\\31 a").rightmost,
+        compile(".\\31 a").rightmost_key().to_owned_key(),
         RightmostKey::Class("1a".to_owned())
     );
     assert_eq!(
-        compile("#a\\:b").rightmost,
+        compile("#a\\:b").rightmost_key().to_owned_key(),
         RightmostKey::Id("a:b".to_owned())
     );
     assert_eq!(

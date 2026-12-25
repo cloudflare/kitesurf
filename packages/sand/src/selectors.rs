@@ -103,18 +103,6 @@ pub enum RightmostKeyRef<'a> {
     Attr(&'a str),
 }
 
-impl RightmostKey {
-    fn as_ref_key(&self) -> RightmostKeyRef<'_> {
-        match self {
-            Self::Id(value) => RightmostKeyRef::Id(value),
-            Self::Class(value) => RightmostKeyRef::Class(value),
-            Self::Tag(value) => RightmostKeyRef::Tag(value),
-            Self::Attr(value) => RightmostKeyRef::Attr(value),
-            Self::Universal => RightmostKeyRef::Universal,
-        }
-    }
-}
-
 impl RightmostKeyRef<'_> {
     fn to_owned_key(self) -> RightmostKey {
         match self {
@@ -470,7 +458,8 @@ pub enum SelectorOp {
 pub struct CompiledSelector {
     pub ops: Vec<SelectorOp>,
     pub specificity: Specificity,
-    pub rightmost: RightmostKey,
+    // Index into ops of the winning rightmost key, or u32::MAX for universal.
+    rightmost_op: u32,
     pub pseudo_element: Option<PseudoElement>,
     pub ancestor_hash_mask: [u64; 2],
     pub required_states: ElementState,
@@ -479,6 +468,16 @@ pub struct CompiledSelector {
 }
 
 impl CompiledSelector {
+    pub fn rightmost_key(&self) -> RightmostKeyRef<'_> {
+        match self.ops.get(self.rightmost_op as usize) {
+            Some(SelectorOp::Id(id)) => RightmostKeyRef::Id(id),
+            Some(SelectorOp::Class(class)) => RightmostKeyRef::Class(class),
+            Some(SelectorOp::Attr(attr)) => RightmostKeyRef::Attr(&attr.name),
+            Some(SelectorOp::Tag { name, .. }) if !name.is_empty() => RightmostKeyRef::Tag(name),
+            _ => RightmostKeyRef::Universal,
+        }
+    }
+
     pub fn extract_features(&self) -> InvalidationFeatures {
         let mut features = InvalidationFeatures::default();
         walk_nested_ops(&self.ops, &mut |op| match op {
@@ -653,8 +652,9 @@ fn collect_rightmost_refs<'a>(
             return 1;
         }
     }
-    if sel.rightmost != RightmostKey::Universal {
-        out[0] = sel.rightmost.as_ref_key();
+    let key = sel.rightmost_key();
+    if key != RightmostKeyRef::Universal {
+        out[0] = key;
         return 1;
     }
     for op in &sel.ops {
@@ -844,6 +844,80 @@ mod rightmost_ref_tests {
         let mut keys = Vec::new();
         for_each_rightmost_key(&selector, |key| keys.push(key));
         assert_eq!(keys.as_slice(), [RightmostKeyRef::Class("a")]);
+    }
+
+    #[test]
+    fn rightmost_ranking_prefers_id_class_attr_tag() {
+        assert_eq!(
+            parse_one("div.cls[data-x]#id").rightmost_key(),
+            RightmostKeyRef::Id("id")
+        );
+        assert_eq!(
+            parse_one("div[data-x].cls").rightmost_key(),
+            RightmostKeyRef::Class("cls")
+        );
+        assert_eq!(
+            parse_one("div[data-x]").rightmost_key(),
+            RightmostKeyRef::Attr("data-x")
+        );
+        assert_eq!(
+            parse_one("div").rightmost_key(),
+            RightmostKeyRef::Tag("div")
+        );
+    }
+
+    #[test]
+    fn rightmost_first_wins_ties_and_stops_at_combinator() {
+        assert_eq!(
+            parse_one(".a.b").rightmost_key(),
+            RightmostKeyRef::Class("a")
+        );
+        assert_eq!(parse_one("#a#b").rightmost_key(), RightmostKeyRef::Id("a"));
+        assert_eq!(
+            parse_one("div.foo span").rightmost_key(),
+            RightmostKeyRef::Tag("span")
+        );
+        for input in ["*", ".anc *", ":hover", ":is(.a, .b)"] {
+            assert_eq!(
+                parse_one(input).rightmost_key(),
+                RightmostKeyRef::Universal,
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn rightmost_key_borrows_from_ops_without_cloning() {
+        for input in [".a", "#id", "div", "[href]"] {
+            let selector = parse_one(input);
+            let op_str = selector.ops.iter().find_map(|op| match op {
+                SelectorOp::Id(value) => Some(value.as_str()),
+                SelectorOp::Class(value) => Some(value.as_str()),
+                SelectorOp::Attr(attr) => Some(attr.name.as_str()),
+                SelectorOp::Tag { name, .. } => Some(name.as_str()),
+                _ => None,
+            });
+            let Some(op_str) = op_str else {
+                panic!("{input}: expected a keyed op")
+            };
+            let borrowed = match selector.rightmost_key() {
+                RightmostKeyRef::Id(value)
+                | RightmostKeyRef::Class(value)
+                | RightmostKeyRef::Attr(value)
+                | RightmostKeyRef::Tag(value) => value,
+                RightmostKeyRef::Universal => panic!("{input}: unexpected universal key"),
+            };
+            assert_eq!(borrowed, op_str, "{input}");
+            assert!(std::ptr::eq(borrowed.as_ptr(), op_str.as_ptr()), "{input}");
+        }
+    }
+
+    #[test]
+    fn selector_equality_still_tracks_ops() {
+        assert_eq!(parse_one(".a.b"), parse_one(".a.b"));
+        assert_ne!(parse_one(".a.b"), parse_one(".b.a"));
+        assert_ne!(parse_one("#a"), parse_one(".a"));
+        assert_eq!(parse_one("*"), parse_one("*"));
     }
 }
 

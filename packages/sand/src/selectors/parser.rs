@@ -271,12 +271,12 @@ fn try_parse_simple_complex(input: &str) -> Option<CompiledSelector> {
     let mut flags = SelectorFeatureFlags::default();
     collect_feature_flags(&ops, &mut flags);
     let (required_states, doc_bloom_mask) = selector_requirements(&ops);
-    let rightmost = rightmost_key(&ops);
+    let rightmost_op = rightmost_op_index(&ops);
     let ancestor_hash_mask = ancestor_hash_mask(&ops);
     let selector = CompiledSelector {
         ops,
         specificity,
-        rightmost,
+        rightmost_op,
         pseudo_element,
         ancestor_hash_mask,
         required_states,
@@ -909,13 +909,13 @@ impl<'a> Parser<'a> {
         }
         let mut flags = SelectorFeatureFlags::default();
         collect_feature_flags(&ops, &mut flags);
-        let rightmost = rightmost_key(&ops);
+        let rightmost_op = rightmost_op_index(&ops);
         let mask = ancestor_hash_mask(&ops);
         let (required_states, doc_bloom_mask) = selector_requirements(&ops);
         Ok(CompiledSelector {
             ops,
             specificity,
-            rightmost,
+            rightmost_op,
             pseudo_element,
             ancestor_hash_mask: mask,
             required_states,
@@ -1074,21 +1074,19 @@ fn is_ident_start_byte(byte: u8) -> bool {
     is_ident_start(char::from(byte))
 }
 
-fn rightmost_key(ops: &[SelectorOp]) -> RightmostKey {
-    let mut best = (0u8, RightmostKey::Universal);
-    for op in ops {
-        let (rank, key) = match op {
+fn rightmost_op_index(ops: &[SelectorOp]) -> u32 {
+    let mut best = (0u8, u32::MAX);
+    for (index, op) in ops.iter().enumerate() {
+        let rank = match op {
             SelectorOp::Combinator(_) => break,
-            SelectorOp::Id(id) => (4, RightmostKey::Id(id.clone())),
-            SelectorOp::Class(class) => (3, RightmostKey::Class(class.clone())),
-            SelectorOp::Attr(attr) => (2, RightmostKey::Attr(attr.name.clone())),
-            SelectorOp::Tag { name, .. } if !name.is_empty() => {
-                (1, RightmostKey::Tag(name.clone()))
-            }
+            SelectorOp::Id(_) => 4,
+            SelectorOp::Class(_) => 3,
+            SelectorOp::Attr(_) => 2,
+            SelectorOp::Tag { name, .. } if !name.is_empty() => 1,
             _ => continue,
         };
         if rank > best.0 {
-            best = (rank, key);
+            best = (rank, u32::try_from(index).unwrap_or(u32::MAX));
         }
     }
     best.1
