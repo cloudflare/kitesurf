@@ -283,14 +283,15 @@ impl StringArena {
 
     #[inline(always)]
     fn data_text<'a>(&'a self, data: &'a JsStringData) -> Option<Text<'a>> {
-        if let Some(bytes) = data.ascii_bytes() {
-            return Some(Text::Latin1(bytes));
-        }
         match data {
+            JsStringData::AsciiShort { hi, bytes, .. } => Some(Text::Latin1(
+                bytes.get(..usize::from(*hi >> 4)).unwrap_or(bytes),
+            )),
+            JsStringData::AsciiLong { text, .. } => Some(Text::Latin1(text.as_bytes())),
+            JsStringData::Latin1 { bytes, .. } => Some(Text::Latin1(bytes)),
             JsStringData::Slice { parent, start, .. } if *parent == StringId::EMPTY => {
                 Some(Text::Latin1(self.shared_text(*start)?.as_bytes()))
             }
-            JsStringData::Latin1 { bytes, .. } => Some(Text::Latin1(bytes)),
             JsStringData::Slice { parent, start, .. } if *parent == BUFFER_PARENT => {
                 Some(Text::Latin1(self.buffer_bytes(*start)?))
             }
@@ -301,7 +302,7 @@ impl StringArena {
             JsStringData::Slice {
                 parent, start, len, ..
             } => Some(self.text(*parent)?.part(*start, *len)),
-            _ => None,
+            JsStringData::Rope { .. } => None,
         }
     }
 
@@ -748,7 +749,7 @@ impl StringArena {
                     },
                 ) = (a, b)
                 {
-                    return (ah >> 4) == (bh >> 4) && ab == bb;
+                    return super::ascii::short_eq(*ah, ab, *bh, bb);
                 }
                 let (ah, bh) = (a.stored_hash(), b.stored_hash());
                 if ah != 0 && bh != 0 && ah != bh {
@@ -789,6 +790,17 @@ impl StringArena {
 
     /// Orders two strings by UTF-16 code units, as the relational operators do.
     pub(crate) fn compare(&self, left: StringId, right: StringId) -> Ordering {
+        if left == right {
+            return Ordering::Equal;
+        }
+        if !left.is_gc_managed() && !right.is_gc_managed() {
+            return left.0.cmp(&right.0);
+        }
+        if let (Some(a), Some(b)) = (self.get(left), self.get(right))
+            && let Some(ord) = super::ascii::compare_flat(a, b)
+        {
+            return ord;
+        }
         match (self.text(left), self.text(right)) {
             (Some(a), Some(b)) => a.compare(b),
             _ => self.code_units(left).cmp(&self.code_units(right)),
