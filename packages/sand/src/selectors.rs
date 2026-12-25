@@ -388,6 +388,7 @@ pub(crate) fn set_mask_bit(mask: &mut [u64; 2], hash: u32) {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NamespaceMatch {
     Any,
+    Unprefixed,
     None,
     Id(NamespaceId),
 }

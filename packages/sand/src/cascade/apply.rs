@@ -22,7 +22,7 @@ use crate::computed::{
     AlignValue, BorderStyle, ComputedBox, CssomExtra, CustomPropsId, DisplayMode, EffectsStyle,
     EffectsStyleId, FloatSide, FontFamilyId, GenericFamily, GridStyleId, LengthPct, LengthPctAuto,
     LineHeightValue, OverflowMode, PaintStyle, PositionKind, RareLayout, Rgba8, StyleId, StylePool,
-    FLAG_FONT_SIZE_DEFAULT,
+    TextAlign as TextAlignValue, FLAG_FONT_SIZE_DEFAULT,
 };
 use crate::cssom::PropertyRegistry;
 use crate::limits::StyleLimits;
@@ -87,6 +87,7 @@ impl ColdApplyState {
 
 struct ApplyState<'s> {
     parent: StyleId,
+    parent_flex_grid: bool,
     box_style: ComputedBox,
     cold: &'s mut ColdApplyState,
     specified_border_w: [f32; 4],
@@ -95,7 +96,12 @@ struct ApplyState<'s> {
 }
 
 impl<'s> ApplyState<'s> {
-    fn new(parent: StyleId, pool: &StylePool, cold: &'s mut ColdApplyState) -> Self {
+    fn new(
+        parent: StyleId,
+        parent_flex_grid: bool,
+        pool: &StylePool,
+        cold: &'s mut ColdApplyState,
+    ) -> Self {
         let box_style = pool.inherit_from(parent);
         let parent_paint = pool.paint(pool.get(parent).paint);
         cold.clear();
@@ -111,6 +117,7 @@ impl<'s> ApplyState<'s> {
         }
         Self {
             parent,
+            parent_flex_grid,
             box_style,
             cold,
             specified_border_w: [3.0; 4],
@@ -308,21 +315,17 @@ impl<'s> ApplyState<'s> {
         if touched {
             self.intern_cold_prefix(pool);
         }
-        let abs_or_float = matches!(
+        let out_of_flow = matches!(
             self.box_style.position,
             PositionKind::Absolute | PositionKind::Fixed
-        ) || self.box_style.float != FloatSide::None;
+        );
+        // Absolute and fixed boxes ignore float regardless of declaration order.
+        if out_of_flow {
+            self.box_style.float = FloatSide::None;
+        }
+        let abs_or_float = out_of_flow || self.box_style.float != FloatSide::None;
         let blockified = blockify_display(self.box_style.display);
-        if blockified != self.box_style.display
-            && (abs_or_float
-                || matches!(
-                    self.parent_box(pool).display,
-                    DisplayMode::Flex
-                        | DisplayMode::InlineFlex
-                        | DisplayMode::Grid
-                        | DisplayMode::InlineGrid
-                ))
-        {
+        if blockified != self.box_style.display && (abs_or_float || self.parent_flex_grid) {
             self.box_style.display = blockified;
         }
         if self.box_style.paint.0 != 0 || touched {
@@ -354,7 +357,7 @@ impl<'s> ApplyState<'s> {
                 self.box_style.border_width[side] = if is_none {
                     0.0
                 } else {
-                    self.specified_border_w[side]
+                    snap_border_width(self.specified_border_w[side])
                 };
             }
             // Inherited projections carry outline_width = 0.0, so untouched elements skip
@@ -364,7 +367,7 @@ impl<'s> ApplyState<'s> {
                 let new_outline = if outline_none {
                     0.0
                 } else {
-                    self.specified_outline_w
+                    snap_border_width(self.specified_outline_w)
                 };
                 if (outline_width - new_outline).abs() > f32::EPSILON {
                     self.paint_mut(pool).outline_width = new_outline;
@@ -391,18 +394,28 @@ type ShorthandCache<'a> = FxHashMap<(&'static str, &'a str), Option<Vec<Expanded
 /// Apply all winning declarations for one element and intern the result.
 pub fn apply_declarations<'a>(
     parent: StyleId,
+    parent_flex_grid: bool,
     winners: &mut [WinnerDecl<'a>],
     env: ResolveEnv,
     limits: &StyleLimits,
     pool: &mut StylePool,
 ) -> StyleId {
     let registry = PropertyRegistry::default();
-    apply_declarations_with_registry(parent, winners, env, limits, &registry, pool)
+    apply_declarations_with_registry(
+        parent,
+        parent_flex_grid,
+        winners,
+        env,
+        limits,
+        &registry,
+        pool,
+    )
 }
 
 /// Apply declarations with `@property` registrations enforced for custom properties.
 pub fn apply_declarations_with_registry<'a>(
     parent: StyleId,
+    parent_flex_grid: bool,
     winners: &mut [WinnerDecl<'a>],
     env: ResolveEnv,
     limits: &StyleLimits,
@@ -410,12 +423,23 @@ pub fn apply_declarations_with_registry<'a>(
     pool: &mut StylePool,
 ) -> StyleId {
     let mut cold = ColdApplyState::default();
-    apply_declarations_with_scratch(parent, winners, env, limits, registry, pool, &mut cold)
+    apply_declarations_with_scratch(
+        parent,
+        parent_flex_grid,
+        winners,
+        env,
+        limits,
+        registry,
+        pool,
+        &mut cold,
+    )
 }
 
 /// Apply declarations reusing one caller-owned cold buffer across elements.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_declarations_with_scratch<'a>(
     parent: StyleId,
+    parent_flex_grid: bool,
     winners: &mut [WinnerDecl<'a>],
     env: ResolveEnv,
     limits: &StyleLimits,
@@ -423,7 +447,7 @@ pub(crate) fn apply_declarations_with_scratch<'a>(
     pool: &mut StylePool,
     cold_scratch: &mut ColdApplyState,
 ) -> StyleId {
-    let mut state = ApplyState::new(parent, pool, cold_scratch);
+    let mut state = ApplyState::new(parent, parent_flex_grid, pool, cold_scratch);
     if winners.is_empty()
         && registry.is_empty()
         && (state.box_style.flags & FLAG_FONT_SIZE_DEFAULT) == 0
@@ -602,6 +626,9 @@ fn resolve_winner_value<'a>(
             pool.get_custom_prop(custom_id, atom)
         };
         if let Some(borrowed) = try_borrow_simple_var(decl.value, lookup) {
+            if borrowed.trim_ascii().is_empty() {
+                return None;
+            }
             return Some(copy_or_own_str(borrowed));
         }
     }
@@ -787,7 +814,18 @@ fn resolve_var_or_unset<'a>(
         let atom = pool.lookup_atom(name)?;
         pool.get_custom_prop(custom_id, atom)
     };
-    substitute_vars(raw, &lookup, limits).ok().map(Cow::Owned)
+    let resolved = substitute_vars(raw, &lookup, limits).ok()?;
+    if resolved.trim_ascii().is_empty() {
+        return None;
+    }
+    Some(Cow::Owned(resolved))
+}
+
+pub(crate) fn is_flex_grid(display: DisplayMode) -> bool {
+    matches!(
+        display,
+        DisplayMode::Flex | DisplayMode::InlineFlex | DisplayMode::Grid | DisplayMode::InlineGrid
+    )
 }
 
 fn blockify_display(display: DisplayMode) -> DisplayMode {
@@ -1498,6 +1536,18 @@ fn set_length_pct(
     }
 }
 
+/// Snap a border or outline width to a computed value at dpr 1: zero stays
+/// zero, a positive sub-pixel width becomes 1px, larger widths floor.
+fn snap_border_width(px: f32) -> f32 {
+    if !px.is_finite() || px <= 0.0 {
+        return 0.0;
+    }
+    if px < 1.0 {
+        return 1.0;
+    }
+    px.floor()
+}
+
 fn set_border_width(slot: &mut f32, length: LengthPct) -> bool {
     let LengthPct::Px(px) = length else {
         return false;
@@ -1881,12 +1931,12 @@ fn apply_one(
             }
         }
         Float => {
-            if let Some(x) = parse::parse_float(v) {
+            if let Some(x) = parse::parse_float(v, s.box_style.direction) {
                 s.box_style.float = x;
             }
         }
         Clear => {
-            if let Some(x) = parse::parse_clear(v) {
+            if let Some(x) = parse::parse_clear(v, s.box_style.direction) {
                 s.box_style.clear = x;
             }
         }
@@ -1981,7 +2031,14 @@ fn apply_one(
             }
         }
         TextAlign => {
-            if let Some(x) = parse::parse_text_align(v) {
+            if parse::is_internal_center(v) {
+                let parent = s.parent_box(pool).text_align;
+                s.box_style.text_align = if parent == TextAlignValue::Start {
+                    TextAlignValue::Center
+                } else {
+                    parent
+                };
+            } else if let Some(x) = parse::parse_text_align(v) {
                 s.box_style.text_align = x;
             }
         }
@@ -2557,5 +2614,79 @@ fn apply_column_width(
         s.rare_mut(pool).column_width = None;
     } else if let Some(px) = parse::parse_px_non_neg(v, ctx, limits) {
         s.rare_mut(pool).column_width = Some(px);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cascade::{resolve_document, DocumentStyles};
+    use crate::computed::{ClearSide, Direction};
+    use crate::dom::{DefaultFontMetrics, DefaultMediaEnv, DomView, TestDom};
+
+    fn style(css: &str) -> (DocumentStyles, StyleId, ComputedBox) {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let node = dom.create_element("div");
+        dom.append_child(root, node);
+        let config = crate::limits::SandConfig::default();
+        let media = DefaultMediaEnv::default();
+        let styles = resolve_document(&dom, &media, &DefaultFontMetrics, &config, &[css]);
+        let id = styles.style_for(node.as_usize());
+        let boxed = *styles.pool.get(id);
+        (styles, id, boxed)
+    }
+
+    #[test]
+    fn border_widths_snap_to_whole_pixels() {
+        let css = "div { border-style: solid; border-width: 1.6px 0.4px 4px 0px; \
+                   outline-style: solid; outline-width: 1.6px; }";
+        let (styles, _, b) = style(css);
+        assert_eq!(b.border_width, [1.0, 1.0, 4.0, 0.0]);
+        assert_eq!(styles.pool.paint(b.paint).outline_width, 1.0);
+        let css = "div { border-style: solid; border-width: thin thick medium; }";
+        assert_eq!(style(css).2.border_width, [1.0, 5.0, 3.0, 5.0]);
+        let css = "div { font-size: 10px; --w: 2.7px; border-top: var(--w) solid; \
+                   border-left: calc(2.5px) solid; border-right: 0.16em solid; }";
+        let w = style(css).2.border_width;
+        assert_eq!((w[0], w[1], w[3]), (2.0, 1.0, 2.0));
+    }
+
+    #[test]
+    fn line_height_calc_number_inherits_as_number() {
+        let css = "div { font-size: 14px; line-height: calc(1.25/.875); }";
+        let (styles, id, b) = style(css);
+        assert_eq!(b.line_height, LineHeightValue::Number(1.25 / 0.875));
+        assert!((b.line_height_px().unwrap_or_default() - 20.0).abs() < 1e-3);
+        assert_eq!(styles.pool.inherit_from(id).line_height, b.line_height);
+        let css = "div { --lh: calc(1.25/.875); line-height: var(--lh); }";
+        assert_eq!(style(css).2.line_height, b.line_height);
+        let css = "div { font-size: 14px; line-height: calc(10px + 5%); }";
+        let px = LineHeightValue::Px(10.0 + 14.0 * 5.0 / 100.0);
+        assert_eq!(style(css).2.line_height, px);
+    }
+
+    #[test]
+    fn float_computes_to_none_when_out_of_flow() {
+        let css = "div { float: left; position: absolute; }";
+        let b = style(css).2;
+        assert_eq!((b.float, b.display), (FloatSide::None, DisplayMode::Block));
+        let css = "div { position: fixed; float: left; }";
+        assert_eq!(style(css).2.float, FloatSide::None);
+        let css = "div { float: left; position: relative; }";
+        assert_eq!(style(css).2.float, FloatSide::Left);
+    }
+
+    #[test]
+    fn logical_float_and_clear_follow_direction() {
+        let css = "div { float: inline-start; clear: inline-end; }";
+        let b = style(css).2;
+        assert_eq!((b.float, b.clear), (FloatSide::Left, ClearSide::Right));
+        let css = "div { direction: rtl; float: inline-end; clear: inline-start; }";
+        let b = style(css).2;
+        assert_eq!(b.direction, Direction::Rtl);
+        assert_eq!((b.float, b.clear), (FloatSide::Left, ClearSide::Right));
+        let css = "div { direction: rtl; float: left; }";
+        assert_eq!(style(css).2.float, FloatSide::Left);
     }
 }

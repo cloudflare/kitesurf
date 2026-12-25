@@ -123,7 +123,7 @@ fn parse_simple_compound(src: &str, pos: &mut usize, out: &mut ParsedCompound) -
         out.specificity = out.specificity.add(Specificity::new(0, 0, 1));
         out.ops.push(SelectorOp::Tag {
             name,
-            ns: NamespaceMatch::Any,
+            ns: NamespaceMatch::Unprefixed,
         });
     }
     while local < compound.len() {
@@ -247,6 +247,9 @@ fn try_parse_simple_complex(input: &str) -> Option<CompiledSelector> {
         pos = skip_ascii_ws(bytes, pos);
         if pos == bytes.len() {
             break;
+        }
+        if compounds.last().is_some_and(|c| c.pseudo_element.is_some()) {
+            return None;
         }
         if bytes.get(pos) == Some(&b'>') {
             combs.push(Combinator::Child);
@@ -613,7 +616,7 @@ impl<'a> Parser<'a> {
                         out,
                         SelectorOp::Tag {
                             name: prefix.into_owned(),
-                            ns: NamespaceMatch::Any,
+                            ns: NamespaceMatch::Unprefixed,
                         },
                         Specificity::new(0, 0, 1),
                     );
@@ -877,6 +880,9 @@ impl<'a> Parser<'a> {
                 _ if had_ws => Combinator::Descendant,
                 _ => return Err(UnexpectedToken),
             };
+            if compounds.last().is_some_and(|c| c.pseudo_element.is_some()) {
+                return Err(UnexpectedToken);
+            }
             self.pos += usize::from(matches!(byte, b'>' | b'+' | b'~'));
             combinators.push(comb);
             self.skip_ws();
@@ -1307,6 +1313,21 @@ mod tests {
             ".a:disabled:checked",
         ] {
             assert!(fast_selector_list(input).is_none(), "{input}");
+        }
+    }
+
+    #[test]
+    fn simple_selector_fast_path_rejects_pseudo_element_before_combinator() {
+        for input in [
+            ".a::after b",
+            ".a::after > b",
+            ".a::before > b",
+            ".a::after>b",
+        ] {
+            assert!(fast_selector_list(input).is_none(), "{input}");
+        }
+        for input in [".a > .b::after", ".a::after", "div::before"] {
+            assert!(fast_selector_list(input).is_some(), "{input}");
         }
     }
 }

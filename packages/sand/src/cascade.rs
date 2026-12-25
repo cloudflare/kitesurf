@@ -13,7 +13,9 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::atom::AtomTable;
-use crate::cascade::apply::{apply_declarations_with_scratch, ColdApplyState, ResolveEnv, WinnerDecl};
+use crate::cascade::apply::{
+    apply_declarations_with_scratch, is_flex_grid, ColdApplyState, ResolveEnv, WinnerDecl,
+};
 pub use crate::cascade::rule_index::{build_rule_index, build_rule_index_with_presence};
 use crate::cascade::rule_index::{
     expand_raw_decl, with_ascii_lower, AttrShareKind, CascadeKey, CompiledValue, IndexedDecl,
@@ -159,6 +161,7 @@ pub fn resolve_document<D: DomView, M: MediaEnv, F: FontMetrics>(
     let start = Frame::new(
         StyleId::INITIAL,
         1,
+        false,
         AncestorFilter::new(),
         dom.root(),
         1,
@@ -191,6 +194,7 @@ pub fn resolve_document_with_index<D: DomView, M: MediaEnv, F: FontMetrics>(
     let start = Frame::new(
         StyleId::INITIAL,
         1,
+        false,
         AncestorFilter::new(),
         dom.root(),
         1,
@@ -238,6 +242,7 @@ fn resolve_env<M: MediaEnv, F: FontMetrics>(media: &M, fonts: &F) -> ResolveEnv 
 struct ShareKey {
     parent_equiv: u32,
     parent_style: StyleId,
+    parent_flex_grid: bool,
     state: ElementState,
     fingerprint: u64,
     inline_hash: u64,
@@ -308,6 +313,7 @@ struct NodeClassScan {
 struct ShareEntry {
     parent_equiv: u32,
     parent_style: StyleId,
+    parent_flex_grid: bool,
     state: ElementState,
     fingerprint: u64,
     inline_hash: u64,
@@ -325,6 +331,7 @@ struct ShareEntry {
 struct PostMatchEntry {
     hash: u32,
     parent_style: StyleId,
+    parent_flex_grid: bool,
     inline_hash: u64,
     node: NodeId,
     match_start: u32,
@@ -336,6 +343,7 @@ struct PostMatchEntry {
 struct PseudoMatchEntry {
     hash: u64,
     parent_style: StyleId,
+    parent_flex_grid: bool,
     pseudo: u8,
     match_start: u32,
     match_len: u16,
@@ -347,6 +355,7 @@ struct EquivEntry {
     hash: u32,
     parent_equiv: u32,
     style: StyleId,
+    parent_flex_grid: bool,
     state: ElementState,
     attr_hash: u64,
     pos_bits: u8,
@@ -357,6 +366,7 @@ struct EquivEntry {
 struct Frame {
     parent_style: StyleId,
     parent_equiv: u32,
+    parent_flex_grid: bool,
     filter: AncestorFilter,
     sibling_bloom: AncestorFilter,
     next: Option<NodeId>,
@@ -368,9 +378,11 @@ struct Frame {
 }
 
 impl Frame {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         parent_style: StyleId,
         parent_equiv: u32,
+        parent_flex_grid: bool,
         filter: AncestorFilter,
         node: NodeId,
         depth: u32,
@@ -380,6 +392,7 @@ impl Frame {
         Self {
             parent_style,
             parent_equiv,
+            parent_flex_grid,
             filter,
             sibling_bloom: AncestorFilter::new(),
             next: Some(node),
@@ -398,6 +411,7 @@ fn push_frame(
     stack: &mut Vec<Frame>,
     parent_style: StyleId,
     parent_equiv: u32,
+    parent_flex_grid: bool,
     filter: AncestorFilter,
     node: NodeId,
     depth: u32,
@@ -409,6 +423,7 @@ fn push_frame(
     stack.push(Frame {
         parent_style,
         parent_equiv,
+        parent_flex_grid,
         filter,
         sibling_bloom: AncestorFilter::new(),
         next: Some(node),
@@ -606,15 +621,21 @@ impl<'a, D: DomView> Resolver<'a, D> {
         styles
             .node_styles
             .resize(dom.node_count(), StyleId::INITIAL);
-        let parent_style = dom
-            .parent(root)
-            .map_or(StyleId::INITIAL, |p| styles.style_for(p.as_usize()));
+        let parent_node = dom.parent(root);
+        let parent_style = parent_node.map_or(StyleId::INITIAL, |p| styles.style_for(p.as_usize()));
         let mut chain = Vec::new();
-        let mut current = dom.parent(root);
+        let mut current = parent_node;
         while let Some(node) = current {
             chain.push(node);
             current = dom.parent(node);
         }
+        let parent_flex_grid = chain
+            .iter()
+            .find_map(|&node| {
+                let display = styles.pool.get(styles.style_for(node.as_usize())).display;
+                (display != DisplayMode::Contents).then_some(is_flex_grid(display))
+            })
+            .unwrap_or(false);
         let mut filter = AncestorFilter::new();
         let mut lower = String::new();
         let mut table_has_cellpadding = false;
@@ -646,6 +667,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let mut stack = vec![Frame {
             parent_style,
             parent_equiv: 1,
+            parent_flex_grid,
             filter,
             sibling_bloom: AncestorFilter::new(),
             next: None,
@@ -671,9 +693,18 @@ impl<'a, D: DomView> Resolver<'a, D> {
             return AncestorFilter::new();
         };
         let parent_structural = frame.parent_structural;
-        let (parent_style, parent_equiv, filter, depth, anc_structural, table_has_cellpadding) = (
+        let (
+            parent_style,
+            parent_equiv,
+            parent_flex_grid,
+            filter,
+            depth,
+            anc_structural,
+            table_has_cellpadding,
+        ) = (
             frame.parent_style,
             frame.parent_equiv,
+            frame.parent_flex_grid,
             frame.filter,
             frame.depth,
             frame.anc_structural,
@@ -687,6 +718,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                     stack,
                     parent_style,
                     parent_equiv,
+                    parent_flex_grid,
                     filter,
                     child,
                     depth + 1,
@@ -737,6 +769,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let key = ShareKey {
             parent_equiv,
             parent_style,
+            parent_flex_grid,
             state: node_state,
             fingerprint: class_scan.fingerprint,
             inline_hash: attr_scan.inline_hash,
@@ -757,6 +790,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                     node,
                     key.parent_equiv,
                     entry_style,
+                    key.parent_flex_grid,
                     key.state,
                     key.attr_hash,
                     key.pos_bits,
@@ -791,10 +825,17 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 table_has_cellpadding
             };
             let undo_len = self.scope_undo.len();
+            let display = styles.pool.get(style).display;
+            let child_flex_grid = if display == DisplayMode::Contents {
+                parent_flex_grid
+            } else {
+                is_flex_grid(display)
+            };
             push_frame(
                 stack,
                 style,
                 child_equiv,
+                child_flex_grid,
                 child_filter,
                 child,
                 depth + 1,
@@ -826,13 +867,20 @@ impl<'a, D: DomView> Resolver<'a, D> {
             key.state,
             filter,
             key.inline_hash,
+            key.parent_flex_grid,
             &mut styles.pool,
         );
         if flags.has(MissFlags::IS_DOCUMENT_ROOT) {
             self.reset_root_caches(styles, style);
         }
+        let display = styles.pool.get(style).display;
+        let child_flex_grid = if display == DisplayMode::Contents {
+            key.parent_flex_grid
+        } else {
+            is_flex_grid(display)
+        };
         if self.index.has_pseudo_rules {
-            self.resolve_pseudo_styles(node, filter, style, styles, key.state);
+            self.resolve_pseudo_styles(node, filter, style, styles, key.state, child_flex_grid);
         }
         let my_equiv = if !flags.has(MissFlags::HAS_CHILDREN) {
             0
@@ -841,6 +889,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 node,
                 key.parent_equiv,
                 style,
+                key.parent_flex_grid,
                 key.state,
                 key.attr_hash,
                 key.pos_bits,
@@ -890,6 +939,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let entry = ShareEntry {
             parent_equiv: key.parent_equiv,
             parent_style: key.parent_style,
+            parent_flex_grid: key.parent_flex_grid,
             state: key.state,
             fingerprint: key.fingerprint,
             inline_hash: key.inline_hash,
@@ -1035,6 +1085,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             }
             let same = entry.parent_equiv == key.parent_equiv
                 && entry.parent_style == key.parent_style
+                && entry.parent_flex_grid == key.parent_flex_grid
                 && entry.state == key.state
                 && entry.fingerprint == key.fingerprint
                 && entry.attr_hash == key.attr_hash
@@ -1080,16 +1131,26 @@ impl<'a, D: DomView> Resolver<'a, D> {
     }
 
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn equiv_for(
         &mut self,
         node: NodeId,
         parent_equiv: u32,
         style: StyleId,
+        parent_flex_grid: bool,
         state: ElementState,
         attr_hash: u64,
         pos_bits: u8,
     ) -> u32 {
-        let hash = self.equiv_hash(node, parent_equiv, style, state, attr_hash, pos_bits);
+        let hash = self.equiv_hash(
+            node,
+            parent_equiv,
+            style,
+            parent_flex_grid,
+            state,
+            attr_hash,
+            pos_bits,
+        );
         let slot = (hash as usize) & (self.equiv_cache.len() - 1);
         let cached = self.equiv_cache.get(slot).copied().flatten();
         let hit = match cached {
@@ -1097,6 +1158,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 if entry.hash == hash
                     && entry.parent_equiv == parent_equiv
                     && entry.style == style
+                    && entry.parent_flex_grid == parent_flex_grid
                     && entry.state == state
                     && entry.attr_hash == attr_hash
                     && entry.pos_bits == pos_bits
@@ -1116,6 +1178,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 hash,
                 parent_equiv,
                 style,
+                parent_flex_grid,
                 state,
                 attr_hash,
                 pos_bits,
@@ -1126,17 +1189,20 @@ impl<'a, D: DomView> Resolver<'a, D> {
         equiv_id
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn equiv_hash(
         &self,
         node: NodeId,
         parent_equiv: u32,
         style: StyleId,
+        parent_flex_grid: bool,
         state: ElementState,
         attr_hash: u64,
         pos_bits: u8,
     ) -> u32 {
         let mut hash = u64::from(parent_equiv).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         hash ^= u64::from(style.0).rotate_left(32);
+        hash ^= u64::from(parent_flex_grid) << 63;
         hash = (hash ^ u64::from(state.0)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         hash ^= attr_hash.rotate_left(23);
         if self.index.has_universal_pos_pseudo {
@@ -1250,6 +1316,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
     }
 
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn resolve_uncached(
         &mut self,
         node: NodeId,
@@ -1257,6 +1324,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         node_state: ElementState,
         filter: AncestorFilter,
         inline_hash: u64,
+        parent_flex_grid: bool,
         pool: &mut StylePool,
     ) -> StyleId {
         let dom = self.dom;
@@ -1303,15 +1371,23 @@ impl<'a, D: DomView> Resolver<'a, D> {
             matched.push((idx, hops));
         }
         let post_cacheable = self.hints.is_empty() && matched.len() <= 64;
-        let post_hash = post_match_hash(parent_style, inline_hash, &matched) as u32;
+        let post_hash =
+            post_match_hash(parent_style, parent_flex_grid, inline_hash, &matched) as u32;
         let post_slot = (post_hash as usize) & self.post_mask;
         if post_cacheable {
-            let hit = self.lookup_post_match(post_hash, parent_style, inline_hash, node, &matched);
+            let hit = self.lookup_post_match(
+                post_hash,
+                parent_style,
+                parent_flex_grid,
+                inline_hash,
+                node,
+                &matched,
+            );
             if let Some(style) = hit {
                 return style;
             }
         }
-        let resolved = self.resolve_matched(node, parent_style, &matched, pool);
+        let resolved = self.resolve_matched(node, parent_style, parent_flex_grid, &matched, pool);
         if post_cacheable && self.post_arena.len() + matched.len() <= ARENA_CAP {
             let match_start = self.post_arena.len() as u32;
             self.post_arena.extend_from_slice(&matched);
@@ -1319,6 +1395,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 *slot = Some(PostMatchEntry {
                     hash: post_hash,
                     parent_style,
+                    parent_flex_grid,
                     inline_hash,
                     node,
                     match_start,
@@ -1335,6 +1412,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         &mut self,
         node: NodeId,
         parent_style: StyleId,
+        parent_flex_grid: bool,
         matched: &[(u32, u16)],
         pool: &mut StylePool,
     ) -> StyleId {
@@ -1397,6 +1475,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         }
         let resolved = apply_declarations_with_scratch(
             parent_style,
+            parent_flex_grid,
             &mut winners,
             env,
             limits,
@@ -1412,10 +1491,12 @@ impl<'a, D: DomView> Resolver<'a, D> {
     }
 
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn lookup_post_match(
         &self,
         hash: u32,
         parent_style: StyleId,
+        parent_flex_grid: bool,
         inline_hash: u64,
         node: NodeId,
         matched: &[(u32, u16)],
@@ -1426,6 +1507,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let end = start + usize::from(entry.match_len);
         let same = entry.hash == hash
             && entry.parent_style == parent_style
+            && entry.parent_flex_grid == parent_flex_grid
             && entry.inline_hash == inline_hash
             && self.post_arena.get(start..end) == Some(matched)
             && (inline_hash == 0
@@ -1452,30 +1534,57 @@ impl<'a, D: DomView> Resolver<'a, D> {
         rule: &IndexedRule,
         filter: AncestorFilter,
     ) -> Option<u16> {
-        let (hops, scope_root) = match rule.scope_id {
-            Some(sid) => {
-                let root_depth = self.scope_stacks.get(sid as usize)?.last().copied()?;
+        if let Some(sid) = rule.scope_id {
+            let stack_len = self
+                .scope_stacks
+                .get(sid as usize)
+                .map_or(0, |stack| stack.len());
+            for pos in (0..stack_len).rev() {
+                let Some(&root_depth) = self
+                    .scope_stacks
+                    .get(sid as usize)
+                    .and_then(|stack| stack.get(pos))
+                else {
+                    continue;
+                };
                 if root_depth == u32::MAX {
                     return None;
                 }
-                let root = self.node_path.get(root_depth as usize).copied()?;
+                let Some(root) = self.node_path.get(root_depth as usize).copied() else {
+                    continue;
+                };
                 let hops = self
                     .current_depth
                     .saturating_sub(root_depth)
                     .min(u32::from(u16::MAX)) as u16;
-                (hops, Some(root))
+                let ctx = MatchContext {
+                    scope_root: Some(root),
+                    ancestor_filter: Some(filter),
+                    doc_state_mask: Some(self.doc_state_mask),
+                    doc_bloom: self.doc_bloom,
+                    ..MatchContext::default()
+                };
+                if matches_selector_with_has_cache(
+                    self.dom,
+                    node,
+                    &rule.selector,
+                    &ctx,
+                    &mut self.has_cache,
+                ) {
+                    return Some(hops);
+                }
             }
-            None => (0, None),
-        };
+            return None;
+        }
         let ctx = MatchContext {
-            scope_root,
+            scope_root: None,
             ancestor_filter: Some(filter),
             doc_state_mask: Some(self.doc_state_mask),
             doc_bloom: self.doc_bloom,
             ..MatchContext::default()
         };
         matches_selector_with_has_cache(self.dom, node, &rule.selector, &ctx, &mut self.has_cache)
-            .then_some(hops)
+            .then_some(0)
     }
 
     #[cold]
@@ -1519,6 +1628,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         parent_style: StyleId,
         styles: &mut DocumentStyles,
         node_state: ElementState,
+        parent_flex_grid: bool,
     ) {
         if !self.index.has_pseudo_rules {
             return;
@@ -1541,6 +1651,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                     parent_style,
                     styles,
                     require_content,
+                    parent_flex_grid,
                 );
             } else if self.is_restyle {
                 styles
@@ -1584,6 +1695,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
     }
 
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn resolve_pseudo_style(
         &mut self,
         node: NodeId,
@@ -1592,6 +1704,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         parent_style: StyleId,
         styles: &mut DocumentStyles,
         require_content: bool,
+        parent_flex_grid: bool,
     ) {
         let node_state = self.dom.element_state(node);
         let mut matched: SmallVec<[(u32, u16); 16]> = SmallVec::new();
@@ -1634,11 +1747,17 @@ impl<'a, D: DomView> Resolver<'a, D> {
             return;
         }
         let pseudo_slot = pseudo as u8;
-        let seed = u64::from(parent_style.0).rotate_left(32) ^ u64::from(pseudo_slot);
+        let seed = u64::from(parent_style.0).rotate_left(32)
+            ^ u64::from(pseudo_slot)
+            ^ (u64::from(parent_flex_grid) << 40);
         let pseudo_hash = matched_hash(seed, &matched);
-        if let Some(style) =
-            self.lookup_pseudo_match(pseudo_hash, parent_style, pseudo_slot, &matched)
-        {
+        if let Some(style) = self.lookup_pseudo_match(
+            pseudo_hash,
+            parent_style,
+            parent_flex_grid,
+            pseudo_slot,
+            &matched,
+        ) {
             styles
                 .pseudo_styles
                 .insert((node.as_usize() as u32, pseudo), style);
@@ -1671,6 +1790,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let (env, limits) = (self.env, self.limits);
         let pseudo_id = apply_declarations_with_scratch(
             parent_style,
+            parent_flex_grid,
             &mut winners,
             env,
             limits,
@@ -1690,6 +1810,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                     *slot = Some(PseudoMatchEntry {
                         hash: pseudo_hash,
                         parent_style,
+                        parent_flex_grid,
                         pseudo: pseudo_slot,
                         match_start,
                         match_len,
@@ -1704,6 +1825,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         &self,
         hash: u64,
         parent_style: StyleId,
+        parent_flex_grid: bool,
         pseudo: u8,
         matched: &[(u32, u16)],
     ) -> Option<StyleId> {
@@ -1713,6 +1835,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let end = start + usize::from(entry.match_len);
         let same = entry.hash == hash
             && entry.parent_style == parent_style
+            && entry.parent_flex_grid == parent_flex_grid
             && entry.pseudo == pseudo
             && self.pseudo_arena.get(start..end) == Some(matched);
         same.then_some(entry.style)
@@ -1838,14 +1961,22 @@ fn matched_hash(seed: u64, matched: &[(u32, u16)]) -> u64 {
     hash ^ (hash >> 32)
 }
 
-fn post_match_hash(parent_style: StyleId, inline_hash: u64, matched: &[(u32, u16)]) -> u64 {
-    let seed = u64::from(parent_style.0).rotate_left(32) ^ inline_hash;
+fn post_match_hash(
+    parent_style: StyleId,
+    parent_flex_grid: bool,
+    inline_hash: u64,
+    matched: &[(u32, u16)],
+) -> u64 {
+    let seed = u64::from(parent_style.0).rotate_left(32)
+        ^ inline_hash
+        ^ (u64::from(parent_flex_grid) << 40);
     matched_hash(seed, matched)
 }
 
 fn share_slot(key: &ShareKey) -> usize {
     let mut hash = u64::from(key.parent_equiv).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     hash ^= u64::from(key.parent_style.0).rotate_left(32);
+    hash ^= u64::from(key.parent_flex_grid) << 63;
     hash = hash.rotate_left(27) ^ u64::from(key.state.0);
     hash = hash.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ key.fingerprint;
     hash ^= key.inline_hash.rotate_left(17) ^ key.attr_hash.rotate_left(41);
@@ -2352,8 +2483,11 @@ fn fold_bytes(hash: &mut u64, bytes: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::computed::{ComputedBox, Direction, DisplayMode, LengthPct, LengthPctAuto, Rgba8};
-    use crate::dom::{DefaultFontMetrics, DefaultMediaEnv, TestDom};
+    use crate::computed::{
+        ComputedBox, Direction, DisplayMode, GenericFamily, LengthPct, LengthPctAuto, Rgba8,
+        TextAlign,
+    };
+    use crate::dom::{DefaultFontMetrics, DefaultMediaEnv, NamespaceId, TestDom};
 
     fn element(dom: &mut TestDom, parent: NodeId, tag: &str, attrs: &[(&str, &str)]) -> NodeId {
         let node = dom.create_element(tag);
@@ -2749,5 +2883,152 @@ mod tests {
         };
         let styles = resolve_document(&dom, &narrow, &DefaultFontMetrics, &config, &[css]);
         assert_eq!(computed(&styles, card).display, DisplayMode::Inline);
+    }
+
+    #[test]
+    fn contents_child_blockifies_only_under_flex_or_grid() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let flex = element(&mut dom, root, "div", &[("class", "flex")]);
+        let pic1 = element(&mut dom, flex, "picture", &[("class", "c")]);
+        let src1 = element(&mut dom, pic1, "source", &[]);
+        let inherited = element(&mut dom, pic1, "span", &[("class", "inh")]);
+        let block = element(&mut dom, root, "div", &[("class", "block")]);
+        let pic2 = element(&mut dom, block, "picture", &[("class", "c")]);
+        let src2 = element(&mut dom, pic2, "source", &[]);
+        let css = ".flex { display: flex; } .block { display: block; } \
+                   .c { display: contents; } .inh { display: inherit; }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(computed(&styles, pic1).display, DisplayMode::Contents);
+        assert_eq!(computed(&styles, pic2).display, DisplayMode::Contents);
+        assert_eq!(computed(&styles, src1).display, DisplayMode::Block);
+        assert_eq!(computed(&styles, inherited).display, DisplayMode::Contents);
+        assert_eq!(computed(&styles, src2).display, DisplayMode::Inline);
+    }
+
+    #[test]
+    fn ua_namespace_rules_respect_declared_and_default_namespaces() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let html = element(&mut dom, root, "html", &[]);
+        let html_title = element(&mut dom, html, "title", &[]);
+        let svg = element(&mut dom, html, "svg", &[]);
+        dom.set_namespace(svg, NamespaceId::Svg);
+        let svg_title = element(&mut dom, svg, "title", &[]);
+        dom.set_namespace(svg_title, NamespaceId::Svg);
+        let math = element(&mut dom, html, "math", &[]);
+        dom.set_namespace(math, NamespaceId::MathMl);
+        let quoted = element(&mut dom, html, "div", &[("data-x", "*|svg")]);
+        let ua = "@namespace url(http://www.w3.org/1999/xhtml); \
+                  title { display: none; } *|svg { display: inline-block; } \
+                  mathml|math { display: grid; }";
+        let styles = resolve(&dom, ua, &[]);
+        assert_eq!(computed(&styles, html_title).display, DisplayMode::None);
+        assert_eq!(computed(&styles, svg_title).display, DisplayMode::Inline);
+        assert_eq!(computed(&styles, svg).display, DisplayMode::InlineBlock);
+        assert_eq!(computed(&styles, math).display, DisplayMode::Grid);
+        let author = ["title { display: block; } [data-x=\"*|svg\"] { display: grid; }"];
+        let styles = resolve(&dom, ua, &author);
+        assert_eq!(computed(&styles, svg_title).display, DisplayMode::Block);
+        assert_eq!(computed(&styles, quoted).display, DisplayMode::Grid);
+    }
+
+    #[test]
+    fn th_internal_center_inherits_non_initial_parent_text_align() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let table = element(&mut dom, root, "table", &[]);
+        let tr = element(&mut dom, table, "tr", &[("style", "text-align: left")]);
+        let th = element(&mut dom, tr, "th", &[]);
+        let th_var = element(
+            &mut dom,
+            tr,
+            "th",
+            &[("style", "--t: -moz-center-or-inherit; text-align: var(--t)")],
+        );
+        let table2 = element(&mut dom, root, "table", &[]);
+        let tr2 = element(&mut dom, table2, "tr", &[]);
+        let th2 = element(&mut dom, tr2, "th", &[]);
+        let styles = resolve(&dom, crate::ua_defaults::DEFAULT_HTML_UA_CSS, &[]);
+        assert_eq!(computed(&styles, th).text_align, TextAlign::Left);
+        assert_eq!(computed(&styles, th_var).text_align, TextAlign::Left);
+        assert_eq!(computed(&styles, th2).text_align, TextAlign::Center);
+    }
+
+    #[test]
+    fn scope_selectors_are_relative_to_scope_root() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let scope_root = element(&mut dom, root, "div", &[("class", "m")]);
+        let child = element(&mut dom, scope_root, "div", &[]);
+        let outer = element(&mut dom, root, "div", &[("class", "n")]);
+        let inner_root = element(&mut dom, outer, "div", &[("class", "n")]);
+        let inner_child = element(&mut dom, inner_root, "div", &[]);
+        let s_root = element(&mut dom, root, "div", &[("class", "s")]);
+        let a_root = element(&mut dom, root, "div", &[("class", "a")]);
+        let css = "@scope (.m) { div { margin-top: 1px } } \
+                   @scope (.n) { div { margin-top: 2px } } \
+                   @scope (.s) { :scope { margin-top: 3px } } \
+                   @scope (.a) { & { margin-top: 4px } }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(
+            computed(&styles, scope_root).margin[0],
+            LengthPctAuto::Px(0.0)
+        );
+        assert_eq!(computed(&styles, child).margin[0], LengthPctAuto::Px(1.0));
+        assert_eq!(
+            computed(&styles, inner_root).margin[0],
+            LengthPctAuto::Px(2.0)
+        );
+        assert_eq!(
+            computed(&styles, inner_child).margin[0],
+            LengthPctAuto::Px(2.0)
+        );
+        assert_eq!(computed(&styles, s_root).margin[0], LengthPctAuto::Px(3.0));
+        assert_eq!(computed(&styles, a_root).margin[0], LengthPctAuto::Px(4.0));
+    }
+
+    #[test]
+    fn scope_limit_blocks_outer_roots_but_not_new_inner_root() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let m1 = element(&mut dom, root, "div", &[("class", "m")]);
+        let stop1 = element(&mut dom, m1, "div", &[("class", "stop")]);
+        let b1 = element(&mut dom, stop1, "b", &[]);
+        let m2 = element(&mut dom, root, "div", &[("class", "m")]);
+        let stop2 = element(&mut dom, m2, "div", &[("class", "stop")]);
+        let m3 = element(&mut dom, stop2, "div", &[("class", "m")]);
+        let b2 = element(&mut dom, m3, "b", &[]);
+        let css = "@scope (.m) to (.stop) { b { margin-top: 1px } }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(computed(&styles, b1).margin[0], LengthPctAuto::Px(0.0));
+        assert_eq!(computed(&styles, b2).margin[0], LengthPctAuto::Px(1.0));
+    }
+
+    #[test]
+    fn empty_var_substitution_is_unset_but_custom_property_stays_empty() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let parent = element(&mut dom, root, "div", &[("class", "p")]);
+        let button = element(&mut dom, parent, "button", &[]);
+        let custom = element(&mut dom, root, "div", &[("class", "c")]);
+        let longer = element(&mut dom, root, "div", &[("class", "l")]);
+        let ua = "button { font-family: sans-serif; }";
+        let css = ".p { font-family: system-ui; } \
+                   button { --e: ; font-family: var(--e); } \
+                   .c { --e: ; --a: var(--e); background-color: rgb(1, 2, 3); \
+                        background-color: var(--a, rgb(255, 0, 0)); } \
+                   .l { --e: ; color: var(--e) rgb(1, 2, 3); }";
+        let styles = resolve(&dom, ua, &[css]);
+        assert_eq!(
+            computed(&styles, button).generic_family,
+            GenericFamily::SystemUi
+        );
+        let custom_box = computed(&styles, custom);
+        assert_eq!(
+            styles.pool.paint(custom_box.paint).background_color,
+            Rgba8::TRANSPARENT
+        );
+        assert_eq!(color_of(&styles, longer), Rgba8::rgba(1, 2, 3, 255));
     }
 }

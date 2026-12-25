@@ -254,7 +254,7 @@ fn match_has<D: DomView>(
 
 fn match_tag<D: DomView>(dom: &D, node: NodeId, name: &str, ns: NamespaceMatch) -> bool {
     let ns_ok = match ns {
-        NamespaceMatch::Any => true,
+        NamespaceMatch::Any | NamespaceMatch::Unprefixed => true,
         NamespaceMatch::None => dom.namespace(node) == NamespaceId::Other,
         NamespaceMatch::Id(expected) => dom.namespace(node) == expected,
     };

@@ -290,6 +290,37 @@ fn selector_name_walkers_reach_nested_lists() {
 }
 
 #[test]
+fn pseudo_element_must_be_in_last_compound() {
+    for input in [
+        ".a::after *",
+        ".a::before > b",
+        ".a::after + b",
+        ".a::after b",
+        "::after ~ .a",
+    ] {
+        assert!(
+            parse_selector_list(input, &StyleLimits::default()).is_err(),
+            "{input}"
+        );
+    }
+    for input in [
+        ".a > .b::after",
+        ".a::after",
+        "::slotted(x)::before",
+        "::before:hover",
+    ] {
+        assert!(compile(input).pseudo_element.is_some(), "{input}");
+    }
+    let forgiving = parse(":is(.a::after *, .b)");
+    let selector = forgiving.selectors.first().expect("selector");
+    let SelectorOp::Is(list) = selector.ops.first().expect("op") else {
+        panic!("expected :is()");
+    };
+    assert_eq!(list.len(), 1);
+    assert!(parse_selector_list(".a::after *, .b", &StyleLimits::default()).is_err());
+}
+
+#[test]
 fn standard_pseudo_elements() {
     let list = parse("*, ::after, ::before, ::backdrop, ::file-selector-button");
     assert_eq!(list.selectors.len(), 5);

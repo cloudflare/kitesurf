@@ -8,6 +8,8 @@
 
 /// Default HTML user-agent stylesheet applied at the UserAgent origin.
 pub static DEFAULT_HTML_UA_CSS: &str = r#"
+@namespace url(http://www.w3.org/1999/xhtml);
+@namespace mathml url(http://www.w3.org/1998/Math/MathML);
 html, body, div, p, section, article, aside, header, footer, main, nav, figure, figcaption,
 address, blockquote, details, dialog, fieldset, legend, form, hgroup, search,
 h1, h2, h3, h4, h5, h6, ul, ol, dl, dt, dd, pre, hr, center, dir, menu, listing, plaintext, xmp,
@@ -93,7 +95,7 @@ tr { display: table-row; vertical-align: inherit; }
 thead, tbody, tfoot, table > tr { vertical-align: middle; }
 thead, tbody, tfoot, tr { border-color: inherit; }
 td, th { display: table-cell; padding: 1px; vertical-align: inherit; }
-th { font-weight: bold; text-align: center; }
+th { font-weight: bold; text-align: -moz-center-or-inherit; }
 button, input, select, textarea {
   display: inline-block;
   box-sizing: border-box;
@@ -129,13 +131,13 @@ select {
   color: FieldText;
   white-space: pre;
 }
-img, svg, canvas, video, iframe, embed, object { display: inline; }
+img, *|svg, canvas, video, iframe, embed, object { display: inline; }
 iframe { border: 2px inset; }
-svg:not(:root) { overflow: hidden; }
+*|svg:not(:root) { overflow: hidden; }
 rp { display: none; }
 ruby { display: ruby; }
 ruby > rt { display: ruby-text; font-size: 50%; }
-math { display: math; }
+mathml|math { display: math; }
 "#;
 
 #[cfg(test)]

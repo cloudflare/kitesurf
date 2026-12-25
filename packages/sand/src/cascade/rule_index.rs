@@ -17,7 +17,7 @@ use crate::cssom::container::{
     ContainerMetrics,
 };
 use crate::cssom::PropertyRegistry;
-use crate::dom::{DomView, ElementState, MediaEnv, NodeId};
+use crate::dom::{DomView, ElementState, MediaEnv, NamespaceId, NodeId};
 use crate::limits::StyleLimits;
 use crate::properties::{
     expand_shorthand_into, lookup_property, lookup_shorthand, shorthand_longhands, ExpandedDecl,
@@ -644,6 +644,7 @@ pub fn build_rule_index_with_presence<M: MediaEnv>(
         source_order: 0,
         scratch_shorthand: Vec::new(),
         sel_scratch: String::new(),
+        namespaces: NamespaceMap::default(),
     };
     builder.add_sheet(ua_css, Origin::UserAgent);
     builder.layers.clear();
@@ -857,6 +858,7 @@ struct Builder<'a, M: MediaEnv> {
     source_order: u32,
     scratch_shorthand: Vec<ExpandedDecl>,
     sel_scratch: String,
+    namespaces: NamespaceMap,
 }
 
 #[derive(Default)]
@@ -956,6 +958,24 @@ impl<M: MediaEnv> Builder<'_, M> {
         let fast_rules = scan_stylesheet_fast(src, limits, &mut keep_at);
         let leaf_count = count_indexed_rules(&fast_rules, src);
         self.index.rules.reserve(leaf_count);
+        let mut namespaces = NamespaceMap::default();
+        for rule in &fast_rules {
+            if let FastRule::At {
+                name,
+                prelude,
+                block: None,
+                ..
+            } = rule
+            {
+                if trim_css(name.slice(src))
+                    .trim_start_matches('@')
+                    .eq_ignore_ascii_case("namespace")
+                {
+                    namespaces.declare(prelude.slice(src));
+                }
+            }
+        }
+        self.namespaces = namespaces;
         let ctx = RuleCtx::new(origin, u16::MAX, None, None, None);
         for rule in &fast_rules {
             if let FastRule::At {
@@ -1060,10 +1080,16 @@ impl<M: MediaEnv> Builder<'_, M> {
         } else {
             Cow::Borrowed(raw_sel)
         };
-        let Ok(list) = parse_selector_list(&selector_text, self.limits) else {
+        let selector_text = prepare_selector(selector_text, ctx.scope_id.is_some());
+        let Ok(mut list) = parse_selector_list(&selector_text, self.limits) else {
             return;
         };
         drop(selector_text);
+        if self.namespaces.default.is_some() {
+            for selector in &mut list.selectors {
+                map_selector_namespaces(selector, &self.namespaces);
+            }
+        }
         let mut selectors = list.selectors;
         selectors.retain(keep_supported_pseudo);
         self.retain_present(&mut selectors);
@@ -1101,12 +1127,18 @@ impl<M: MediaEnv> Builder<'_, M> {
     fn add_style(&mut self, rule: &StyleRule, src: &str, decls: &[RawDecl], ctx: &RuleCtx<'_>) {
         let raw = trim_css(rule.selector_span.slice(src));
         let selector_text = ctx.parent.map_or_else(
-            || raw.to_owned(),
-            |parent| flatten_nested_selector(parent, raw),
+            || Cow::Borrowed(raw),
+            |parent| Cow::Owned(flatten_nested_selector(parent, raw)),
         );
-        let Ok(list) = parse_selector_list(&selector_text, self.limits) else {
+        let selector_text = prepare_selector(selector_text, ctx.scope_id.is_some());
+        let Ok(mut list) = parse_selector_list(&selector_text, self.limits) else {
             return;
         };
+        if self.namespaces.default.is_some() {
+            for selector in &mut list.selectors {
+                map_selector_namespaces(selector, &self.namespaces);
+            }
+        }
         let mut selectors = list.selectors;
         selectors.retain(keep_supported_pseudo);
         self.retain_present(&mut selectors);
@@ -1132,7 +1164,7 @@ impl<M: MediaEnv> Builder<'_, M> {
         let child = RuleCtx::new(
             ctx.origin,
             ctx.layer_rank,
-            Some(&selector_text),
+            Some(selector_text.as_ref()),
             ctx.scope_id,
             ctx.container_query.clone(),
         );
@@ -1345,15 +1377,26 @@ impl<M: MediaEnv> Builder<'_, M> {
     #[cold]
     #[inline(never)]
     fn parse_scope_list(&mut self, text: &str) -> Option<SelectorList> {
-        let Some(presence) = self.presence else {
-            return parse_selector_list(text, self.limits).ok();
+        let parsed = if let Some(presence) = self.presence {
+            self.sel_scratch.clear();
+            match filter_selector_list_text(text, presence, &mut self.sel_scratch) {
+                FilteredSelector::Dead => None,
+                FilteredSelector::AllAlive => parse_selector_list(text, self.limits).ok(),
+                FilteredSelector::Filtered => {
+                    parse_selector_list(&self.sel_scratch, self.limits).ok()
+                }
+            }
+        } else {
+            parse_selector_list(text, self.limits).ok()
         };
-        self.sel_scratch.clear();
-        match filter_selector_list_text(text, presence, &mut self.sel_scratch) {
-            FilteredSelector::Dead => None,
-            FilteredSelector::AllAlive => parse_selector_list(text, self.limits).ok(),
-            FilteredSelector::Filtered => parse_selector_list(&self.sel_scratch, self.limits).ok(),
-        }
+        parsed.map(|mut list| {
+            if self.namespaces.default.is_some() {
+                for selector in &mut list.selectors {
+                    map_selector_namespaces(selector, &self.namespaces);
+                }
+            }
+            list
+        })
     }
 
     #[cold]
@@ -1369,7 +1412,9 @@ impl<M: MediaEnv> Builder<'_, M> {
                 [SelectorOp::Class(class)] if simple => {
                     matcher.simple_classes.insert(self.atoms.intern(class));
                 }
-                [SelectorOp::Tag { name, ns }] if simple && *ns == NamespaceMatch::Any => {
+                [SelectorOp::Tag { name, ns }]
+                    if simple && matches!(ns, NamespaceMatch::Any | NamespaceMatch::Unprefixed) =>
+                {
                     matcher
                         .simple_tags
                         .insert(self.atoms.intern_ascii_lowercase(name));
@@ -2173,7 +2218,7 @@ fn selector_is_trivial_single(selector: &CompiledSelector, ctx: &RuleCtx<'_>) ->
                 | [SelectorOp::Id(_)]
                 | [SelectorOp::Universal]
                 | [SelectorOp::Tag {
-                    ns: NamespaceMatch::Any,
+                    ns: NamespaceMatch::Any | NamespaceMatch::Unprefixed,
                     ..
                 }]
         )
@@ -2219,8 +2264,170 @@ const MAX_FLATTENED_PARTS: usize = 1024;
 const MAX_STRUCTURAL_ANCESTOR_MASKS: usize = 256;
 const MAX_STRUCTURAL_SIBLING_MASKS: usize = 256;
 
-#[cold]
-#[inline(never)]
+#[derive(Default)]
+struct NamespaceMap {
+    default: Option<NamespaceId>,
+}
+
+impl NamespaceMap {
+    fn declare(&mut self, prelude: &str) {
+        let (prefix, url) = split_namespace_decl(prelude);
+        if prefix.is_none() {
+            self.default = Some(namespace_id_for_url(url));
+        }
+    }
+}
+
+fn split_namespace_decl(text: &str) -> (Option<&str>, &str) {
+    let text = trim_css(text);
+    let url_form = text
+        .get(..4)
+        .is_some_and(|h| h.eq_ignore_ascii_case("url("));
+    if url_form || text.starts_with('"') || text.starts_with('\'') {
+        return (None, namespace_url(text));
+    }
+    match text.find(|c: char| c.is_ascii_whitespace()) {
+        Some(pos) => (
+            text.get(..pos),
+            namespace_url(trim_css(text.get(pos..).unwrap_or(""))),
+        ),
+        None => (None, namespace_url(text)),
+    }
+}
+
+fn namespace_url(text: &str) -> &str {
+    let text = trim_css(text);
+    let inner = if text
+        .get(..4)
+        .is_some_and(|h| h.eq_ignore_ascii_case("url("))
+    {
+        let rest = text.get(4..).unwrap_or("");
+        trim_css(rest.strip_suffix(')').unwrap_or(rest))
+    } else {
+        text
+    };
+    inner
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .or_else(|| inner.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+        .unwrap_or(inner)
+}
+
+fn namespace_id_for_url(url: &str) -> NamespaceId {
+    if url.eq_ignore_ascii_case("http://www.w3.org/1999/xhtml") {
+        NamespaceId::Html
+    } else if url.eq_ignore_ascii_case("http://www.w3.org/2000/svg") {
+        NamespaceId::Svg
+    } else if url.eq_ignore_ascii_case("http://www.w3.org/1998/Math/MathML") {
+        NamespaceId::MathMl
+    } else {
+        NamespaceId::Other
+    }
+}
+
+fn prepare_selector<'t>(text: Cow<'t, str>, scoped: bool) -> Cow<'t, str> {
+    if scoped {
+        Cow::Owned(scope_selector_text(&text))
+    } else {
+        text
+    }
+}
+
+fn map_selector_namespaces(selector: &mut CompiledSelector, ns: &NamespaceMap) {
+    if let Some(default) = ns.default {
+        map_ops_namespace(&mut selector.ops, default);
+    }
+}
+
+fn map_ops_namespace(ops: &mut [SelectorOp], default: NamespaceId) {
+    for op in ops {
+        match op {
+            SelectorOp::Tag { ns, .. } => {
+                if *ns == NamespaceMatch::Unprefixed {
+                    *ns = NamespaceMatch::Id(default);
+                }
+            }
+            SelectorOp::Is(list) | SelectorOp::Not(list) | SelectorOp::Has(list) => {
+                for selector in list {
+                    map_ops_namespace(&mut selector.ops, default);
+                }
+            }
+            SelectorOp::Pseudo(
+                PseudoClass::Nth { of: Some(list), .. }
+                | PseudoClass::Host(Some(list))
+                | PseudoClass::HostContext(list),
+            ) => {
+                for selector in list {
+                    map_ops_namespace(&mut selector.ops, default);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn scope_selector_text(text: &str) -> String {
+    let mut out = String::new();
+    for (index, part) in split_commas(text).into_iter().enumerate() {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        let (rewritten, anchored) = rewrite_nesting(part);
+        if !anchored {
+            out.push_str(":where(:scope) ");
+        }
+        out.push_str(&rewritten);
+    }
+    out
+}
+
+fn rewrite_nesting(part: &str) -> (String, bool) {
+    let bytes = part.as_bytes();
+    let mut out = String::with_capacity(part.len() + 8);
+    let (mut anchored, mut bracket, mut quote) = (false, 0u32, 0u8);
+    let mut i = 0usize;
+    while let Some(&b) = bytes.get(i) {
+        let Some(ch) = part.get(i..).and_then(|s| s.chars().next()) else {
+            break;
+        };
+        if quote != 0 {
+            if b == quote {
+                quote = 0;
+            }
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => {
+                quote = b;
+                out.push(ch);
+            }
+            b'[' => {
+                bracket += 1;
+                out.push('[');
+            }
+            b']' => {
+                bracket = bracket.saturating_sub(1);
+                out.push(']');
+            }
+            b'&' if bracket == 0 => {
+                out.push_str(":scope");
+                anchored = true;
+            }
+            b':' if bracket == 0 => {
+                anchored |= bytes
+                    .get(i..i + 6)
+                    .is_some_and(|w| w.eq_ignore_ascii_case(b":scope"));
+                out.push(':');
+            }
+            _ => out.push(ch),
+        }
+        i += ch.len_utf8();
+    }
+    (out, anchored)
+}
+
 fn flatten_nested_selector(parent: &str, child: &str) -> String {
     let (parents, children) = (split_commas(parent), split_commas(child));
     let mut out = Vec::new();

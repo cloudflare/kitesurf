@@ -128,8 +128,50 @@ enum_parser!(
     PositionKind,
     [Static, Relative, Absolute, Fixed, Sticky,]
 );
-enum_parser!(parse_float, FloatSide, [None, Left, Right]);
-enum_parser!(parse_clear, ClearSide, [None, Left, Right, Both]);
+enum_parser!(parse_float_physical, FloatSide, [None, Left, Right]);
+enum_parser!(parse_clear_physical, ClearSide, [None, Left, Right, Both]);
+
+/// True for `inline-start`, false for `inline-end`, None for other keywords.
+fn inline_side(trimmed: &str) -> Option<bool> {
+    if trimmed.eq_ignore_ascii_case("inline-start") {
+        Some(true)
+    } else if trimmed.eq_ignore_ascii_case("inline-end") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Logical start maps to left in LTR and right in RTL; end is the opposite.
+fn inline_left(start: bool, direction: Direction) -> bool {
+    start != (direction == Direction::Rtl)
+}
+
+pub(super) fn parse_float(v: &str, direction: Direction) -> Option<FloatSide> {
+    let trimmed = v.trim_ascii();
+    if let Some(start) = inline_side(trimmed) {
+        let side = if inline_left(start, direction) {
+            FloatSide::Left
+        } else {
+            FloatSide::Right
+        };
+        return Some(side);
+    }
+    parse_float_physical(trimmed)
+}
+
+pub(super) fn parse_clear(v: &str, direction: Direction) -> Option<ClearSide> {
+    let trimmed = v.trim_ascii();
+    if let Some(start) = inline_side(trimmed) {
+        let side = if inline_left(start, direction) {
+            ClearSide::Left
+        } else {
+            ClearSide::Right
+        };
+        return Some(side);
+    }
+    parse_clear_physical(trimmed)
+}
 enum_parser!(parse_box_sizing, BoxSizing, [ContentBox, BorderBox]);
 enum_parser!(
     parse_writing_mode,
@@ -150,7 +192,6 @@ enum_parser!(
 const TEXT_ALIGN_ALIASES: &[(&str, TextAlign)] = &[
     ("-webkit-center", TextAlign::Center),
     ("-moz-center", TextAlign::Center),
-    ("-moz-center-or-inherit", TextAlign::Center),
     ("-webkit-left", TextAlign::Left),
     ("-moz-left", TextAlign::Left),
     ("-webkit-right", TextAlign::Right),
@@ -159,6 +200,12 @@ const TEXT_ALIGN_ALIASES: &[(&str, TextAlign)] = &[
     ("-webkit-match-parent", TextAlign::Start),
     ("match-parent", TextAlign::Start),
 ];
+
+pub(super) fn is_internal_center(v: &str) -> bool {
+    let trimmed = v.trim_ascii();
+    trimmed.eq_ignore_ascii_case("-moz-center-or-inherit")
+        || trimmed.eq_ignore_ascii_case("-internal-center")
+}
 
 pub(super) fn parse_text_align(v: &str) -> Option<TextAlign> {
     let trimmed = v.trim_ascii();
@@ -460,6 +507,9 @@ pub(super) fn parse_line_height(
             return Some(LineHeightValue::Number(num));
         }
     }
+    if let Some(num) = math_number(trimmed, ctx, limits) {
+        return Some(LineHeightValue::Number(num));
+    }
     let resolved = parse_length_or_pct(trimmed, ctx, limits)?;
     let px = match resolved {
         ResolvedLengthPct::Px(px) => px,
@@ -470,6 +520,16 @@ pub(super) fn parse_line_height(
         return None;
     }
     Some(LineHeightValue::Px(px))
+}
+
+/// Evaluate a math function to a non-negative unitless number, e.g.
+/// `calc(1.25/.875)`. Length-valued math returns None for the length path.
+fn math_number(v: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<f32> {
+    if !v.contains('(') {
+        return None;
+    }
+    let num = eval_number(v, ctx, limits)? as f32;
+    (num.is_finite() && num >= 0.0).then_some(num)
 }
 
 pub(super) fn parse_length_pct(
