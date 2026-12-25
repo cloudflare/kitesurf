@@ -1923,12 +1923,23 @@ impl LayoutEngine {
         self.visit_frames_with_stack(stack, &mut walk);
     }
 
-    /// Drop the lines that a print rebuilt far from the view once the print has finished. Line
-    /// storage is compacted only after enough dead lines have piled up.
-    pub fn release_far_text_for_print(&mut self) {
-        if self.inline_eviction_disabled {
-            return;
+    /// Drop the lines of text far from the kept print rows, keeping lookups that eviction cannot
+    /// change and compacting line storage only after enough dead lines have piled up.
+    pub fn evict_far_text_for_print(&mut self) {
+        let limit = crate::far_text::TEXT_BUDGET.max(2 * self.text_left);
+        if !self.inline_eviction_disabled && self.fragments.text_bytes() > limit {
+            self.drop_far_lines_for_print();
         }
+    }
+
+    /// Drop the lines that a print rebuilt far from the view once the print has finished.
+    pub fn release_far_text_for_print(&mut self) {
+        if !self.inline_eviction_disabled {
+            self.drop_far_lines_for_print();
+        }
+    }
+
+    fn drop_far_lines_for_print(&mut self) {
         self.shaped_view = None;
         let (around_scrolled, band) = (self.around_scrolled(), self.root_frame().band);
         let mut far = Vec::new();
