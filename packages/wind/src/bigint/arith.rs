@@ -309,11 +309,17 @@ pub(super) fn sqr_schoolbook(a: &[u64]) -> Result<Vec<u64>, BigIntOverflow> {
     Ok(out)
 }
 
+#[cold]
+#[inline(never)]
+fn zero_limbs(dst: &mut [u64]) {
+    dst.fill(0);
+}
+
 pub(crate) fn mul_schoolbook_into(outer: &[u64], inner: &[u64], out: &mut [u64]) -> usize {
-    let len = outer.len() + inner.len();
     if outer.is_empty() || inner.is_empty() {
-        return len;
+        return 0;
     }
+    let len = outer.len() + inner.len();
     let x = outer[0];
     if x != 0 {
         let (x_lo, x_hi) = (x & 0xffff_ffff, x >> 32);
@@ -324,12 +330,13 @@ pub(crate) fn mul_schoolbook_into(outer: &[u64], inner: &[u64], out: &mut [u64])
             *slot = res_lo;
             carry = prod_hi + u64::from(c);
         }
-        if let Some(slot) = out.get_mut(inner.len()) {
-            *slot = carry;
-        }
+        out[inner.len()] = carry;
+    } else {
+        zero_limbs(&mut out[..=inner.len()]);
     }
     for (i, &x) in outer.iter().enumerate().skip(1) {
         if x == 0 {
+            out[i + inner.len()] = 0;
             continue;
         }
         let (x_lo, x_hi) = (x & 0xffff_ffff, x >> 32);
@@ -342,9 +349,7 @@ pub(crate) fn mul_schoolbook_into(outer: &[u64], inner: &[u64], out: &mut [u64])
             *slot = s2;
             carry = prod_hi + u64::from(c1) + u64::from(c2);
         }
-        if let Some(slot) = rest.first_mut() {
-            *slot = carry;
-        }
+        rest[0] = carry;
     }
     len
 }
@@ -354,10 +359,33 @@ pub(crate) fn sqr_schoolbook_into(a: &[u64], out: &mut [u64]) -> usize {
     if n == 0 {
         return 0;
     }
+    if n == 1 {
+        let (hi, lo) = mul_wide(a[0], a[0]);
+        out[0] = lo;
+        out[1] = hi;
+        return 2;
+    }
     let out = &mut out[..2 * n];
-    for i in 0..n - 1 {
+    out[0] = 0;
+    out[2 * n - 1] = 0;
+    let x0 = a[0];
+    if x0 != 0 {
+        let (x_lo, x_hi) = (x0 & 0xffff_ffff, x0 >> 32);
+        let mut carry = 0u64;
+        for (slot, &y) in out[1..n].iter_mut().zip(&a[1..]) {
+            let (prod_hi, prod_lo) = mul_wide_split(y, x_lo, x_hi);
+            let (res_lo, c) = prod_lo.overflowing_add(carry);
+            *slot = res_lo;
+            carry = prod_hi + u64::from(c);
+        }
+        out[n] = carry;
+    } else {
+        zero_limbs(&mut out[1..=n]);
+    }
+    for i in 1..n - 1 {
         let x = a[i];
         if x == 0 {
+            out[i + n] = 0;
             continue;
         }
         let (x_lo, x_hi) = (x & 0xffff_ffff, x >> 32);
@@ -370,9 +398,7 @@ pub(crate) fn sqr_schoolbook_into(a: &[u64], out: &mut [u64]) -> usize {
             *slot = s2;
             carry = prod_hi + u64::from(c1) + u64::from(c2);
         }
-        if let Some(slot) = rest.first_mut() {
-            *slot = carry;
-        }
+        rest[0] = carry;
     }
     let mut dbl_carry = 0u64;
     for slot in &mut out[1..] {

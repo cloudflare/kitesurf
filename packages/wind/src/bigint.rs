@@ -12,7 +12,7 @@ use core::ops::{
 };
 mod arith;
 mod radix;
-mod small;
+pub(crate) mod small;
 #[cfg(test)]
 mod small_tests;
 pub(crate) use arith::{mul_schoolbook_into, mul_wide, sqr_schoolbook_into, trim_slice};
