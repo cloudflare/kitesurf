@@ -10,7 +10,7 @@ use std::sync::Arc;
 use crate::atom::Atom;
 use crate::heap::ObjectKind;
 use crate::shape::PropertyFlags;
-use crate::value::{ChunkId, ElementsId, ObjectId, ShapeId, StringId};
+use crate::value::{ChunkId, ElementsId, ObjectId, ShapeId, StringId, Value};
 
 use super::Vm;
 use super::call_cold::private_raw_atom;
@@ -239,6 +239,7 @@ struct Tables {
     plain_desc_proto: Option<(ObjectId, u32)>,
     empty_enum_proto: Option<(ObjectId, u32)>,
     clean_to_string_protos: Option<u32>,
+    clean_to_primitive_protos: Option<u32>,
     hint: ForInHint,
 }
 
@@ -255,6 +256,7 @@ impl Tables {
             plain_desc_proto: None,
             empty_enum_proto: None,
             clean_to_string_protos: None,
+            clean_to_primitive_protos: None,
             hint: ForInHint::EMPTY,
         }
     }
@@ -589,6 +591,74 @@ pub(crate) fn clean_to_string_protos(vm: &mut Vm) -> bool {
     }
     let epoch = vm.heap.shapes.global_proto_epoch() as u32;
     vm.name_lists.tables_mut().clean_to_string_protos = Some(epoch);
+    true
+}
+
+fn has_data_object(vm: &Vm, id: ObjectId, atom: Atom, expected: ObjectId) -> bool {
+    own_private(vm, id, atom)
+        .is_some_and(|(flags, val, _)| !flags.is_accessor() && val == Value::from_object(expected))
+}
+
+/// Reports whether `Object.prototype` and `Array.prototype` keep their default conversion hooks.
+/// Watching both prototypes invalidates the cached epoch on any mutation or prototype change.
+pub(crate) fn clean_to_primitive_protos(vm: &mut Vm) -> bool {
+    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    if vm
+        .name_lists
+        .tables()
+        .is_some_and(|t| t.clean_to_primitive_protos == Some(epoch))
+    {
+        return true;
+    }
+    clean_to_primitive_protos_slow(vm)
+}
+
+#[inline(never)]
+fn clean_to_primitive_protos_slow(vm: &mut Vm) -> bool {
+    let (Some(obj_proto), Some(arr_proto)) =
+        (vm.intrinsics.object_proto, vm.intrinsics.array_proto)
+    else {
+        return false;
+    };
+    let (Some(obj_val_of), Some(obj_to_str), Some(arr_to_str), Some(arr_join)) = (
+        vm.intrinsics.object_value_of,
+        vm.intrinsics.object_to_string,
+        vm.intrinsics.array_to_string,
+        vm.intrinsics.array_join,
+    ) else {
+        return false;
+    };
+    let prim_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_PRIMITIVE);
+    let tag_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
+    let obj_h = vm.heap.header(obj_proto);
+    let clean_obj = obj_h.proto.is_none()
+        && obj_h.kind == ObjectKind::Ordinary
+        && obj_h.shape != ShapeId::PROXY
+        && vm.global_object != Some(obj_proto)
+        && own_private(vm, obj_proto, prim_atom).is_none()
+        && own_private(vm, obj_proto, tag_atom).is_none()
+        && has_data_object(vm, obj_proto, Atom::VALUE_OF, obj_val_of)
+        && has_data_object(vm, obj_proto, Atom::TO_STRING, obj_to_str);
+    if !clean_obj {
+        return false;
+    }
+    let join_atom = vm.atoms.intern("join");
+    let arr_h = vm.heap.header(arr_proto);
+    let clean_arr = arr_h.proto == Some(obj_proto)
+        && !matches!(arr_h.kind, ObjectKind::Host | ObjectKind::Proxy)
+        && arr_h.shape != ShapeId::PROXY
+        && vm.global_object != Some(arr_proto)
+        && own_private(vm, arr_proto, prim_atom).is_none()
+        && own_private(vm, arr_proto, Atom::VALUE_OF).is_none()
+        && has_data_object(vm, arr_proto, Atom::TO_STRING, arr_to_str)
+        && has_data_object(vm, arr_proto, join_atom, arr_join);
+    if !clean_arr {
+        return false;
+    }
+    watch(vm, obj_proto, None);
+    watch(vm, arr_proto, None);
+    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    vm.name_lists.tables_mut().clean_to_primitive_protos = Some(epoch);
     true
 }
 

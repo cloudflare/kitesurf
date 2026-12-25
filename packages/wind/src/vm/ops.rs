@@ -17,6 +17,10 @@ use crate::value::{ObjectId, StringId, Value};
 use super::{OpResult, Vm, exception, property};
 pub(crate) use super::string_key::{find_string_atom, string_to_atom};
 
+#[path = "to_primitive_fast.rs"]
+mod to_primitive_fast;
+pub(crate) use to_primitive_fast::to_primitive_object_fast;
+
 use crate::bigint::BigInt;
 use std::cmp::Ordering;
 
@@ -85,6 +89,9 @@ fn to_primitive(vm: &mut Vm, host: Host<'_>, value: Value, hint: Hint) -> Res<Va
     if !value.is_object() {
         return Ok(value);
     }
+    if let Some(prim) = to_primitive_fast::to_primitive_object_fast(vm, value) {
+        return Ok(prim);
+    }
     let base = vm.enter_roots();
     vm.root_temp(value);
     let result = to_primitive_object(vm, host, value, hint);
@@ -92,6 +99,8 @@ fn to_primitive(vm: &mut Vm, host: Host<'_>, value: Value, hint: Hint) -> Res<Va
     result
 }
 
+#[cold]
+#[inline(never)]
 fn to_primitive_object(vm: &mut Vm, host: Host<'_>, value: Value, hint: Hint) -> Res<Value> {
     let exotic_key = Atom::from_symbol(SYMBOL_TO_PRIMITIVE);
     let exotic = property::get_property(vm, host, value, exotic_key)?;
@@ -539,6 +548,18 @@ fn bigint_mix_error(vm: &mut Vm, pc: u32) -> OpResult {
 pub(crate) fn add_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
     if Value::both_bigint(left, right) {
         return super::bigint_fast::add(vm, left, right, pc);
+    }
+    if left.to_bits() == to_primitive_fast::EMPTY_STRING_BITS
+        || right.to_bits() == to_primitive_fast::EMPTY_STRING_BITS
+    {
+        let other = if left.to_bits() == to_primitive_fast::EMPTY_STRING_BITS {
+            right
+        } else {
+            left
+        };
+        if let Some(value) = to_primitive_fast::add_with_empty(vm, other) {
+            return OpResult::Value(value);
+        }
     }
     if let Some(text) = vm.heap.strings.add_primitives(left, right) {
         return text_result(vm, pc, text);

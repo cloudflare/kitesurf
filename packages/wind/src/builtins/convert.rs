@@ -41,6 +41,9 @@ pub(crate) fn to_primitive(
     if !value.is_object() {
         return Ok(value);
     }
+    if let Some(prim) = ops::to_primitive_object_fast(vm, value) {
+        return Ok(prim);
+    }
     let base = vm.enter_roots();
     vm.root_temp(value);
     let result = to_primitive_object(vm, host, value, hint_string);
@@ -48,6 +51,8 @@ pub(crate) fn to_primitive(
     result
 }
 
+#[cold]
+#[inline(never)]
 fn to_primitive_object(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
