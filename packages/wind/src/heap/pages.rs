@@ -14,7 +14,7 @@ use super::{
 use crate::value::{DEAD_POISON_BITS, ElementsId, ObjectId, ShapeId, Value};
 
 #[cfg(not(feature = "gc_zeal"))]
-use super::{ElementsKind, FLAG_EXTENSIBLE};
+use super::{ElementsKind, FLAG_CALLABLE, FLAG_EXTENSIBLE};
 
 const PAGE_WORDS: usize = PAGE_GRANULES as usize / 64;
 const PLAIN_SWEEP_MASK: u64 = (0xFF << 16) | (FLAG_EXOTIC as u64) | (FLAG_TRACE as u64);
@@ -335,6 +335,61 @@ impl Heap {
         ObjectId::from_raw(granule).expect("granted slab granule is nonzero")
     }
 
+    /// Allocates a `Class1` or `Class2` closure cell with its final `payload` written once.
+    /// Inlining removes the shadow-stack `ObjHeader` copy and dynamic class table lookups.
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(always)]
+    pub(crate) fn alloc_closure_cell(
+        &mut self,
+        is_class1: bool,
+        proto: Option<ObjectId>,
+        payload: u64,
+    ) -> Option<ObjectId> {
+        let (class, index, stride, inline_slots, cell_bytes) = if is_class1 {
+            (SlabClass::Class1, 1usize, 3u32, 2u8, 48usize)
+        } else {
+            (SlabClass::Class2, 2usize, 4u32, 4u8, 64usize)
+        };
+        let head = self.free_heads[index];
+        let granule = if head != 0 {
+            let next = self.cells.get(head as usize)?[0] as u32;
+            self.free_heads[index] = next;
+            head
+        } else {
+            let cur = self.bump_next[index];
+            let next = cur + stride;
+            if next > self.bump_end[index] {
+                self.take_from_next_page(class)
+            } else {
+                self.bump_next[index] = next;
+                cur
+            }
+        };
+        let proto_raw = proto.map_or(0, ObjectId::raw);
+        let word0 = u64::from(ShapeId::EMPTY.0) | (u64::from(proto_raw) << 32);
+        let word3 = u64::from(FLAG_EXTENSIBLE | FLAG_CALLABLE)
+            | (u64::from(ObjectKind::Closure.as_u8()) << 16)
+            | (u64::from(inline_slots) << 24);
+        let start = granule as usize;
+        let undef = [Value::UNDEFINED.to_bits(); 2];
+        if is_class1 {
+            let cells = self.cells.get_mut(start..start + 3)?;
+            cells[0] = [word0, 0];
+            cells[1] = [payload, word3];
+            cells[2] = undef;
+        } else {
+            let cells = self.cells.get_mut(start..start + 4)?;
+            cells[0] = [word0, 0];
+            cells[1] = [payload, word3];
+            cells[2] = undef;
+            cells[3] = undef;
+        }
+        self.live_bytes += cell_bytes;
+        self.alloc_count += 1;
+        self.allocs_since_gc[index] = self.allocs_since_gc[index].saturating_add(1);
+        ObjectId::from_raw(granule)
+    }
+
     /// Allocates a `Class2` cell with all four inline slots populated directly.
     /// Skips write barriers and redundant undefined fills for freshly born cells.
     #[inline]
@@ -404,6 +459,7 @@ impl Heap {
 
     /// Writes `ObjHeader::payload` on a freshly allocated cell without `note_write`.
     /// Callers must guarantee `FLAG_CLEAN` is clear on `id`.
+    #[cfg(any(feature = "gc_zeal", test))]
     #[inline(always)]
     pub(crate) fn set_payload_fresh(&mut self, id: ObjectId, payload: u64) {
         debug_assert_eq!(self.get_word(id.raw(), 3) & u64::from(FLAG_CLEAN), 0);

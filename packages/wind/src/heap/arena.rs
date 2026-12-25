@@ -416,6 +416,22 @@ impl<T: BufferBytes> Arena<T> {
         self.meta.unused = last;
         Some((raw, slot))
     }
+
+    /// Populates a free slot using `build`, returning `None` if the free list is empty.
+    /// Keeps `push_slot_cold` and its by-value `T` argument out of hot callers' frames.
+    #[inline(always)]
+    pub(crate) fn alloc_free_with(&mut self, build: impl FnOnce() -> Option<T>) -> Option<u32> {
+        let last = self.meta.unused.checked_sub(1)?;
+        let raw = *self.meta.free.get(last)?;
+        let slot = self.slots.get_mut(raw as usize)?;
+        let value = build()?;
+        let bytes = value.buffer_bytes();
+        self.meta.unused = last;
+        self.meta.bytes += bytes + Self::SLOT_BYTES;
+        *slot = Some(value);
+        Some(raw)
+    }
+
     #[inline(always)]
     pub(crate) fn alloc_with_fallback(
         &mut self,

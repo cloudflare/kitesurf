@@ -465,3 +465,130 @@ fn close_last_open_and_storing_barrier_survive_young_and_full_gc() {
         "012345|v0-v1-v2-v3-v4-v5|100:111:122:100"
     );
 }
+
+const CLOSURE_ALLOC_RUN_PASS: &str = r#"
+function runPass(seed) {
+    const empty = () => 42;
+    let a = seed + 10;
+    const arrowOne = () => a;
+    let b = seed + 11;
+    const fnOne = function () { return b; };
+    let c = seed + 15, d = seed + 16;
+    const many = () => c + d;
+    const nested = () => {
+        let local = 11;
+        const inner = () => a + local;
+        return inner();
+    };
+    class Base { v() { return 7; } }
+    class Sub extends Base {
+        zeroHome() { const fn = () => super.v(); return fn(); }
+        oneHome() { let k = 5; const fn = () => super.v() + k; return fn(); }
+    }
+    const sub = new Sub();
+    return [
+        empty(), arrowOne(), fnOne(), many(), nested(),
+    ].join(',')
+        + '|' + sub.zeroHome()
+        + '|' + sub.oneHome()
+        + '|' + (Object.getPrototypeOf(async function () {}) !== Function.prototype)
+        + '|' + (Object.getPrototypeOf(function* () {}) !== Function.prototype
+            && (function* () {}).prototype instanceof Object)
+        + '|' + (Object.getPrototypeOf(async function* () {}) !== Function.prototype)
+        + '|' + typeof Object.getPrototypeOf(async function () {})
+        + '|' + typeof (async function () {}).prototype
+        + '|' + typeof Object.getPrototypeOf(async function () {}).prototype
+        + '|' + typeof (async function* () {}).prototype;
+}
+"#;
+
+#[test]
+fn closure_alloc_paths_cover_spare_list_recycling_special_protos_and_gc_accounting() {
+    const EXPECTED_ONE: &str =
+        "42,11,12,33,22|7|12|true|true|true|object|undefined|undefined|object";
+    const EXPECTED_TWO: &str =
+        "42,12,13,35,23|7|12|true|true|true|object|undefined|undefined|object";
+    check(
+        &format!("{CLOSURE_ALLOC_RUN_PASS} runPass(1)"),
+        EXPECTED_ONE,
+    );
+    let mut engine = Engine::new().expect("engine");
+    assert_eq!(
+        engine
+            .eval_script(&format!("{CLOSURE_ALLOC_RUN_PASS} runPass(1)"))
+            .expect("cold pass"),
+        EXPECTED_ONE
+    );
+    {
+        let vm = &mut engine.realm_mut().vm;
+        vm.collect_young(&mut DefaultHost);
+        assert!(vm.heap.miscounted().is_empty());
+        vm.collect_garbage(&mut DefaultHost);
+        assert!(vm.heap.miscounted().is_empty());
+    }
+    assert_eq!(
+        engine.eval_script("runPass(2)").expect("hot pass"),
+        EXPECTED_TWO
+    );
+    {
+        let vm = &mut engine.realm_mut().vm;
+        vm.collect_young(&mut DefaultHost);
+        assert!(vm.heap.miscounted().is_empty());
+        vm.collect_garbage(&mut DefaultHost);
+        assert!(vm.heap.miscounted().is_empty());
+    }
+}
+
+#[test]
+fn close_last_open_handles_wide_start_and_preserves_enclosing_wide_captures() {
+    let mut source = String::from("(() => {\n");
+    for i in 0..262 {
+        source.push_str(&format!("let v{i} = {i};\n"));
+    }
+    source.push_str(
+        r#"
+        let innerFn;
+        const keepWide = () => v260;
+        {
+            let w = 10;
+            innerFn = () => w + v260;
+            w = 30;
+        }
+        v260 = 500;
+        let sum = 0;
+        const fns = [];
+        for (let i = 0; i < 6; i++) {
+            const f = () => i;
+            sum += f();
+            if (i % 2 === 0) fns.push(f);
+        }
+        const inner = (() => {
+"#,
+    );
+    for i in 0..262 {
+        source.push_str(&format!("let u{i} = {i};\n"));
+    }
+    source.push_str(
+        r#"
+            let innerSum = 0;
+            const innerFns = [];
+            for (let j = 0; j < 6; j++) {
+                const g = () => j;
+                innerSum += g();
+                if (j % 2 === 0) innerFns.push(g);
+            }
+            return innerSum + '|' + innerFns.map((f) => f()).join(',');
+        })();
+        return [keepWide(), innerFn(), sum, fns.map((f) => f()).join(','), inner].join('|');
+    })()
+"#,
+    );
+    let mut engine = Engine::new().expect("engine");
+    assert_eq!(
+        engine.eval_script(&source).expect("wide close"),
+        "500|530|15|0,2,4|15|0,2,4"
+    );
+    let vm = &mut engine.realm_mut().vm;
+    assert!(vm.open_upvals.is_empty());
+    assert_eq!(vm.open_upvals_top, 0);
+}
