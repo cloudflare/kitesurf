@@ -43,14 +43,6 @@ impl DenseHit {
     }
 }
 
-/// Keeps `Result<(), JsError>` and its drop glue out of the shortcut stack frame.
-/// Unbounded runs (`fuel == u64::MAX`) skip this call with a single comparison.
-#[cold]
-#[inline(never)]
-fn charge_search_work(vm: &mut Vm, visited: u32) -> bool {
-    vm.charge_work(u64::from(visited)).is_ok()
-}
-
 #[inline(always)]
 fn dense_index_value(index: u32) -> Value {
     debug_assert!(index <= i32::MAX as u32);
@@ -109,7 +101,7 @@ pub(crate) fn search_shortcut_fwd(
         return Value::EMPTY;
     }
     let visited = hit.index().map_or(len, |i| i + 1);
-    if vm.fuel != u64::MAX && !charge_search_work(vm, visited) {
+    if !vm.try_charge_work(visited) {
         return Value::EMPTY;
     }
     match mode {
@@ -159,7 +151,7 @@ pub(crate) fn search_shortcut_rev(vm: &mut Vm, array: Value, wanted: Value) -> V
         return Value::EMPTY;
     }
     let visited = hit.index().map_or(len, |i| len - i);
-    if vm.fuel != u64::MAX && !charge_search_work(vm, visited) {
+    if !vm.try_charge_work(visited) {
         return Value::EMPTY;
     }
     hit.index().map_or(Value::from_i32(-1), dense_index_value)
