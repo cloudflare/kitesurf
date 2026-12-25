@@ -102,6 +102,10 @@ fn literal_eval_fast_path_skips_compilation_for_direct_indirect_and_script() {
              JSON.stringify(runIndirect(c1 + '/*2*/'))",
             "{\"name\":\"app\",\"routes\":[{\"path\":\"/\"},{\"path\":\"/b\",\"ok\":true}],\"n\":1}|{\"name\":\"app\",\"routes\":[{\"path\":\"/\"},{\"path\":\"/b\",\"ok\":true}],\"n\":1}",
         ),
+        (
+            "var s = \"[{ path: '/', view: 'a' }, { path: '/b', view: 'b', exact: true }, { path: '/c' }, { path: '/d', other: 9 }]\"; JSON.stringify(runIndirect(s)) + '|' + JSON.stringify(runIndirect(s))",
+            "[{\"path\":\"/\",\"view\":\"a\"},{\"path\":\"/b\",\"view\":\"b\",\"exact\":true},{\"path\":\"/c\"},{\"path\":\"/d\",\"other\":9}]|[{\"path\":\"/\",\"view\":\"a\"},{\"path\":\"/b\",\"view\":\"b\",\"exact\":true},{\"path\":\"/c\"},{\"path\":\"/d\",\"other\":9}]",
+        ),
     ];
     for (script, expected) in cases {
         let before = engine.realm().vm.chunks.compiled_count();
@@ -239,6 +243,10 @@ fn literal_eval_bailouts_preserve_js_semantics_and_errors() {
         ("var trueValue = 5; runDirect('({ a: trueValue })').a", "5"),
         ("typeof runDirect('({ b: 1n })').b", "bigint"),
         ("runDirect('({ a: 1 })//comment\\u2028; 42')", "42"),
+        (
+            "var o = runDirect('({ path: \"/\", view: \"a\", __proto__: null })'); (Object.getPrototypeOf(o) === null) + '|' + o.path",
+            "true|/",
+        ),
     ];
     for (script, expected) in cases {
         let before = engine.realm().vm.chunks.compiled_count();

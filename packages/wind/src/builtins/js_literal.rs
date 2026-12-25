@@ -139,6 +139,13 @@ struct JsLitParser<'a> {
     array_values: SmallVec<[Value; 16]>,
 }
 
+enum CachedOutcome {
+    Hit(Value, ShapeHint),
+    Closed,
+    Continue,
+    Rewind,
+}
+
 pub(crate) fn parse_js_literal(vm: &mut Vm, text: &str) -> Option<Value> {
     #[cfg(feature = "gc_zeal")]
     let base = vm.heap.roots.push_frame();
@@ -172,6 +179,9 @@ impl<'a> JsLitParser<'a> {
 
     #[inline(always)]
     fn skip(&mut self) -> Option<()> {
+        if self.bytes.get(self.pos) == Some(&b' ') {
+            self.pos += 1;
+        }
         if self
             .bytes
             .get(self.pos)
@@ -307,6 +317,16 @@ impl<'a> JsLitParser<'a> {
     }
 
     fn parse_number(&mut self) -> Option<Value> {
+        if let Some(&digit) = self.bytes.get(self.pos)
+            && digit.is_ascii_digit()
+            && matches!(
+                self.bytes.get(self.pos + 1),
+                Some(b',' | b']' | b'}' | b' ' | b')')
+            )
+        {
+            self.pos += 1;
+            return Some(Value::from_i32(i32::from(digit - b'0')));
+        }
         let start = self.pos;
         let neg = self.peek() == Some(b'-');
         if neg {
@@ -415,32 +435,59 @@ impl<'a> JsLitParser<'a> {
             return None;
         }
         if hint.slot != NO_HINT {
+            let base = self.entries.len();
             match self.try_cached_object(depth, hint.slot, hint.shape) {
-                Ok(Some(hit)) => return Some(hit),
-                Ok(None) => {}
+                Ok(CachedOutcome::Hit(value, hint)) => return Some((value, hint)),
+                Ok(CachedOutcome::Closed) => return self.finish_object(base),
+                Ok(CachedOutcome::Continue) => return self.parse_object_rest(depth, base),
+                Ok(CachedOutcome::Rewind) => {}
                 Err(()) => return None,
             }
         }
         self.parse_object(depth)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn flush_cached_prefix(
+        &mut self,
+        expected: ShapeId,
+        count: usize,
+        end_idx: usize,
+        vals: &[Value; MAX_CACHED_PROPS],
+    ) {
+        let mut atoms = [Atom::INVALID; MAX_CACHED_PROPS];
+        let mut cursor = expected;
+        for atom in atoms[..count].iter_mut().rev() {
+            let Some(data) = self.heap.shapes.shape(cursor) else {
+                break;
+            };
+            *atom = data.last_atom();
+            cursor = data.parent().unwrap_or(ShapeId::EMPTY);
+        }
+        for (atom, value) in atoms.iter().zip(vals).take(end_idx) {
+            self.entries.push((*atom, *value));
+        }
+    }
+
+    #[allow(clippy::needless_range_loop)]
     fn try_cached_object(
         &mut self,
         depth: usize,
         slot_idx: u8,
         expected: ShapeId,
-    ) -> Result<Option<(Value, ShapeHint)>, ()> {
+    ) -> Result<CachedOutcome, ()> {
         let saved_pos = self.pos;
         let Some((count, class, has_proto)) = self.shape_cache.header_meta(slot_idx, expected)
         else {
-            return Ok(None);
+            return Ok(CachedOutcome::Rewind);
         };
         if has_proto || self.peek() != Some(b'{') {
-            return Ok(None);
+            return Ok(CachedOutcome::Rewind);
         }
         self.pos += 1;
         let mut vals = [Value::UNDEFINED; MAX_CACHED_PROPS];
-        for (idx, val_slot) in vals.iter_mut().enumerate().take(count) {
+        for idx in 0..count {
             self.skip().ok_or(())?;
             let matched = self
                 .shape_cache
@@ -451,14 +498,17 @@ impl<'a> JsLitParser<'a> {
                     self.pos = after;
                     self.skip().ok_or(())?;
                     if self.peek() != Some(b':') {
-                        self.pos = saved_pos;
-                        return Ok(None);
+                        return Err(());
                     }
                     self.pos += 1;
                 }
                 KeyMatch::Miss => {
-                    self.pos = saved_pos;
-                    return Ok(None);
+                    if idx == 0 {
+                        self.pos = saved_pos;
+                        return Ok(CachedOutcome::Rewind);
+                    }
+                    self.flush_cached_prefix(expected, count, idx, &vals);
+                    return Ok(CachedOutcome::Continue);
                 }
             }
             self.skip().ok_or(())?;
@@ -470,29 +520,38 @@ impl<'a> JsLitParser<'a> {
                         .set_child_hint(slot_idx, expected, idx, next);
                 }
                 value
+            } else if self.peek() == Some(b'[') {
+                let child = self.shape_cache.child_hint(slot_idx, expected, idx);
+                let (value, next) = self.parse_array_hint(depth + 1, child).ok_or(())?;
+                if next.slot != NO_HINT && (next.slot != child.slot || next.shape != child.shape) {
+                    self.shape_cache
+                        .set_child_hint(slot_idx, expected, idx, next);
+                }
+                value
             } else {
                 self.parse_value(depth).ok_or(())?
             };
             self.root_value(value);
-            *val_slot = value;
+            vals[idx] = value;
             self.skip().ok_or(())?;
             match self.peek().ok_or(())? {
                 b',' => {
                     self.pos += 1;
                     self.skip().ok_or(())?;
                     if idx + 1 == count {
-                        if self.peek() != Some(b'}') {
-                            self.pos = saved_pos;
-                            return Ok(None);
+                        if self.peek() == Some(b'}') {
+                            self.pos += 1;
+                        } else {
+                            self.flush_cached_prefix(expected, count, count, &vals);
+                            return Ok(CachedOutcome::Continue);
                         }
-                        self.pos += 1;
                     }
                 }
                 b'}' => {
                     self.pos += 1;
                     if idx + 1 != count {
-                        self.pos = saved_pos;
-                        return Ok(None);
+                        self.flush_cached_prefix(expected, count, idx + 1, &vals);
+                        return Ok(CachedOutcome::Closed);
                     }
                 }
                 _ => return Err(()),
@@ -503,10 +562,10 @@ impl<'a> JsLitParser<'a> {
         header.proto = self.proto_obj;
         let id = self.heap.alloc_object_inline_array(class, header, &vals);
         self.root_value(Value::from_object(id));
-        Ok(Some((
+        Ok(CachedOutcome::Hit(
             Value::from_object(id),
             ShapeHint::new(expected, slot_idx),
-        )))
+        ))
     }
 
     fn parse_object(&mut self, depth: usize) -> Option<(Value, ShapeHint)> {
@@ -521,6 +580,10 @@ impl<'a> JsLitParser<'a> {
             return Some((Value::from_object(id), ShapeHint::NONE));
         }
         let base = self.entries.len();
+        self.parse_object_rest(depth, base)
+    }
+
+    fn parse_object_rest(&mut self, depth: usize, base: usize) -> Option<(Value, ShapeHint)> {
         loop {
             let key = self.parse_key()?;
             if key == b"__proto__" {
@@ -603,6 +666,15 @@ impl<'a> JsLitParser<'a> {
     }
 
     fn parse_array(&mut self, depth: usize) -> Option<Value> {
+        self.parse_array_hint(depth, ShapeHint::NONE)
+            .map(|(v, _)| v)
+    }
+
+    fn parse_array_hint(
+        &mut self,
+        depth: usize,
+        initial_hint: ShapeHint,
+    ) -> Option<(Value, ShapeHint)> {
         if depth > MAX_DEPTH {
             return None;
         }
@@ -611,16 +683,20 @@ impl<'a> JsLitParser<'a> {
         if self.peek() == Some(b']') {
             self.pos += 1;
             let id = self.alloc_object(SlabClass::Class0, true);
-            return Some(Value::from_object(id));
+            return Some((Value::from_object(id), ShapeHint::NONE));
         }
         let id = cfg!(feature = "gc_zeal").then(|| self.alloc_object(SlabClass::Class0, true));
         let base = self.array_values.len();
         let mut all_i32 = true;
         let mut all_number = true;
-        let mut hint = ShapeHint::NONE;
+        let mut hint = initial_hint;
+        let mut first_hint = ShapeHint::NONE;
         loop {
             let val = if self.peek() == Some(b'{') {
                 let (value, next) = self.parse_object_hint(depth + 1, hint)?;
+                if first_hint.slot == NO_HINT && next.slot != NO_HINT {
+                    first_hint = next;
+                }
                 if next.slot != NO_HINT {
                     hint = next;
                 }
@@ -657,7 +733,7 @@ impl<'a> JsLitParser<'a> {
             let mut header = self.heap.header(id);
             header.elements = Some(elements);
             self.heap.set_header(id, &header);
-            return Some(Value::from_object(id));
+            return Some((Value::from_object(id), first_hint));
         }
         let mut header = ObjHeader::new(ObjectKind::Array);
         header.shape = ShapeId::DENSE_ARRAY;
@@ -665,7 +741,7 @@ impl<'a> JsLitParser<'a> {
         header.elements = Some(elements);
         let id = self.heap.alloc_object(SlabClass::Class0, header);
         self.root_value(Value::from_object(id));
-        Some(Value::from_object(id))
+        Some((Value::from_object(id), first_hint))
     }
 }
 
