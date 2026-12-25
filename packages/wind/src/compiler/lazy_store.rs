@@ -20,7 +20,6 @@ use crate::error::{ErrorKind, JsError, Span};
 use crate::heap::Heap;
 use crate::parser::PError;
 use crate::parser::ast::{FunctionKind, LazyBits};
-use crate::parser::parse_script_rules;
 use crate::value::ChunkId;
 
 fn internal(message: &'static str) -> JsError {
@@ -365,7 +364,7 @@ impl LazyStore {
                 && seen.insert(Arc::as_ptr(snapshot) as usize)
             {
                 stats.snapshot_count += 1;
-                stats.snapshot_bytes += snapshot_bytes(snapshot);
+                stats.snapshot_bytes += snapshot.bytes();
             }
         }
         stats
@@ -407,44 +406,6 @@ fn cut<T>(slots: &mut Vec<Option<T>>, free: &mut Vec<u32>) {
         free.retain(|&id| (id as usize) < len);
         trim_list(slots);
         trim_list(free);
-    }
-}
-
-fn snapshot_bytes(snapshot: &LazyCompilerSnapshot) -> u64 {
-    let mut bytes = std::mem::size_of::<LazyCompilerSnapshot>();
-    for parent in &snapshot.parents {
-        bytes += std::mem::size_of::<crate::compiler::lazy::LazyParentSnapshot>();
-        for frame in &parent.scopes {
-            bytes += std::mem::size_of::<crate::compiler::scope::ScopeSnapshot>()
-                + frame.bindings.capacity()
-                    * std::mem::size_of::<crate::compiler::scope::Binding>();
-        }
-        bytes += parent.dynamic_scopes.capacity() * 16
-            + parent.eval.eval_vars.capacity() * 4
-            + parent.const_regs.capacity() * 16;
-    }
-    for frame in &snapshot.private_scopes {
-        bytes += frame.capacity() * 8;
-    }
-    bytes += snapshot.private_scopes.capacity() * 24 + snapshot.const_atoms.capacity() * 4;
-    bytes as u64
-}
-
-impl LazyCompilerSnapshot {
-    pub(crate) fn shift(&mut self, delta: i64) {
-        if delta == 0 {
-            return;
-        }
-        for parent in &mut self.parents {
-            for binding in parent
-                .scopes
-                .iter_mut()
-                .flat_map(|frame| &mut frame.bindings)
-            {
-                let position = i64::from(binding.init_pos) + delta;
-                binding.init_pos = position.clamp(0, i64::from(u32::MAX)) as u32;
-            }
-        }
     }
 }
 
@@ -589,6 +550,13 @@ pub(crate) fn compile_lazy_entry(
         .ok_or_else(|| internal("lazy function span out of bounds"))?;
     let strict = span.flags & FLAG_STRICT != 0;
     let context = &span.context;
+    let preparse_min_bytes = if !context.privates.is_empty() || context.class_init {
+        0
+    } else if store.policy.force {
+        1
+    } else {
+        store.policy.min_bytes
+    };
     let rules = crate::parser::EvalRules {
         allow_super: context.allow_super,
         allow_super_call: context.allow_super_call,
@@ -601,7 +569,7 @@ pub(crate) fn compile_lazy_entry(
         decode_surrogates: false,
         proposals: context.proposals,
         skip_lazy_blocks: false,
-        preparse_min_bytes: 0,
+        preparse_min_bytes,
         in_direct_eval: false,
         in_indirect_eval: false,
     };
@@ -614,8 +582,9 @@ pub(crate) fn compile_lazy_entry(
             let key = "m".repeat(params_off);
             let wrapped = format!("({{{key}{}}})", &source[params_off..]);
             let delta = i64::from(span.source_start) - 2;
-            let parsed = parse_script_rules(&wrapped, atoms, strict, rules)
-                .map_err(|error| shift_error(error, delta))?;
+            let parsed =
+                crate::parser::preparse::parse_lazy_entry_rules(&wrapped, atoms, strict, rules)
+                    .map_err(|error| shift_error(error, delta))?;
             (parsed, delta)
         }
         _ => {
@@ -628,9 +597,14 @@ pub(crate) fn compile_lazy_entry(
             };
             let delta = i64::from(span.source_start) - i64::from(origin_offset);
             let parsed = if origin_offset == 0 {
-                parse_script_rules(source, atoms, strict, rules)
+                crate::parser::preparse::parse_lazy_entry_rules(source, atoms, strict, rules)
             } else {
-                parse_script_rules(&format!("({source})"), atoms, strict, rules)
+                crate::parser::preparse::parse_lazy_entry_rules(
+                    &format!("({source})"),
+                    atoms,
+                    strict,
+                    rules,
+                )
             }
             .map_err(|error| shift_error(error, delta))?;
             (parsed, delta)
