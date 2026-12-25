@@ -260,12 +260,36 @@ impl Tables {
     }
 }
 
+const METHOD_PLANS_BITS: u32 = 5;
+const METHOD_PLANS: usize = 1 << METHOD_PLANS_BITS;
+
+#[derive(Clone)]
+struct MethodPlanEntry {
+    chunk: u32,
+    payload: u32,
+    code_epoch: u32,
+    plan: Option<Arc<super::upvalue::MethodObjectPlan>>,
+}
+
+impl MethodPlanEntry {
+    const EMPTY: Self = Self {
+        chunk: 0,
+        payload: 0,
+        code_epoch: 0,
+        plan: None,
+    };
+}
+
+#[derive(Clone)]
+struct MethodPlanCache([MethodPlanEntry; METHOD_PLANS]);
+
 /// Caches own-key lists and lazy JSON codec tables without keeping GC cells alive.
 /// Non-JSON realms leave `json` as `None` so bootstrap heap layout stays unchanged.
 #[derive(Clone)]
 pub(crate) struct NameLists {
     tables: Option<Box<Tables>>,
     json: Option<Box<JsonCaches>>,
+    method_plans: Option<Box<MethodPlanCache>>,
 }
 
 impl NameLists {
@@ -273,6 +297,7 @@ impl NameLists {
         Self {
             tables: Some(Box::new(Tables::empty())),
             json: None,
+            method_plans: None,
         }
     }
 
@@ -283,6 +308,7 @@ impl NameLists {
         Self {
             tables: None,
             json: None,
+            method_plans: None,
         }
     }
 
@@ -297,6 +323,61 @@ impl NameLists {
     fn json_mut(&mut self) -> &mut JsonCaches {
         self.json
             .get_or_insert_with(|| Box::new(JsonCaches::empty()))
+    }
+
+    fn method_plan_slot(chunk: u32, payload: u32) -> usize {
+        let mixed = (chunk ^ payload.rotate_left(16)).wrapping_mul(0x9E37_79B1);
+        (mixed >> (u32::BITS - METHOD_PLANS_BITS)) as usize
+    }
+
+    #[inline(always)]
+    pub(in crate::vm) fn find_method_plan(
+        &self,
+        chunk: ChunkId,
+        payload: u32,
+        code_epoch: u32,
+    ) -> Option<&super::upvalue::MethodObjectPlan> {
+        let raw = chunk.0.get();
+        let entry = &self.method_plans.as_deref()?.0[Self::method_plan_slot(raw, payload)];
+        let matched =
+            entry.chunk == raw && entry.payload == payload && entry.code_epoch == code_epoch;
+        if matched { entry.plan.as_deref() } else { None }
+    }
+
+    #[cfg(feature = "gc_zeal")]
+    pub(in crate::vm) fn find_method_plan_arc(
+        &self,
+        chunk: ChunkId,
+        payload: u32,
+        code_epoch: u32,
+    ) -> Option<Arc<super::upvalue::MethodObjectPlan>> {
+        let raw = chunk.0.get();
+        let entry = &self.method_plans.as_deref()?.0[Self::method_plan_slot(raw, payload)];
+        let matched =
+            entry.chunk == raw && entry.payload == payload && entry.code_epoch == code_epoch;
+        if matched { entry.plan.clone() } else { None }
+    }
+
+    pub(in crate::vm) fn insert_method_plan(
+        &mut self,
+        chunk: ChunkId,
+        payload: u32,
+        code_epoch: u32,
+        plan: Arc<super::upvalue::MethodObjectPlan>,
+    ) {
+        let raw = chunk.0.get();
+        let slot = Self::method_plan_slot(raw, payload);
+        let cache = self.method_plans.get_or_insert_with(|| {
+            Box::new(MethodPlanCache(core::array::from_fn(|_| {
+                MethodPlanEntry::EMPTY
+            })))
+        });
+        cache.0[slot] = MethodPlanEntry {
+            chunk: raw,
+            payload,
+            code_epoch,
+            plan: Some(plan),
+        };
     }
 
     fn slot(shape: ShapeId, proto: Option<ObjectId>) -> usize {

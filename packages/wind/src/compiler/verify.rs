@@ -318,6 +318,23 @@ fn verify_ext(
                 check_reg(source, max)?;
             }
         }
+        ExtOp::NewMethodObject => {
+            if arg0 >= 256 {
+                return Err(invalid("method object destination register out of range"));
+            }
+            check_reg(arg0 as u8, max)?;
+            let start = usize::from(payload as u16);
+            let count = usize::from((payload >> 16) as u16);
+            if count < 2 || count > usize::from(crate::shape::MAX_SHAPE_PROPS) {
+                return Err(invalid("method object count out of range"));
+            }
+            if start
+                .checked_add(count)
+                .is_none_or(|end| end > body.child_chunks().len())
+            {
+                return Err(invalid("method object child chunk range out of bounds"));
+            }
+        }
         ExtOp::NewArray | ExtOp::NewArrayWithSpread => {
             check_reg(arg0 as u8, max)?;
             let start = b0;

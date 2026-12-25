@@ -71,7 +71,7 @@ impl OverflowId {
     /// The word index of the first value (`granule * 2`). Because all four low bits now carry
     /// the size class, bit three can be set and must be cleared before scaling.
     #[inline(always)]
-    fn first(self) -> usize {
+    pub(super) fn first(self) -> usize {
         ((self.raw() >> 4) as usize) << 1
     }
 
@@ -239,6 +239,21 @@ impl Heap {
             *word = value.0;
         }
         buffer
+    }
+
+    /// Allocates an exact-sized overflow buffer whose first `count` slots are filled immediately.
+    /// Initializes only trailing slack words above `count` to `undefined`.
+    #[cfg(not(feature = "gc_zeal"))]
+    pub(crate) fn alloc_overflow_exact_tail(&mut self, count: usize) -> Option<OverflowId> {
+        let size = size_exact(count)?;
+        let buffer = self.take_buffer(size);
+        let room = buffer.room();
+        if count < room {
+            let first = buffer.first();
+            self.cells.as_flattened_mut()[first + count..first + room]
+                .fill(Value::UNDEFINED.to_bits());
+        }
+        Some(buffer)
     }
 
     /// Takes back the buffer of an object that is dead or has got another one. The caller makes

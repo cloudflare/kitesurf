@@ -335,6 +335,7 @@ impl ExtOp {
             92 => Self::AsyncIterOpen,
             93 => Self::AsyncIterStep,
             94 => Self::UnpackArray,
+            95 => Self::NewMethodObject,
             _ => return None,
         })
     }
@@ -527,6 +528,7 @@ pub enum ExtOp {
     AsyncIterOpen = 92,
     AsyncIterStep = 93,
     UnpackArray = 94,
+    NewMethodObject = 95,
 }
 
 /// High-byte flag on `ExtOp::IterStep` when `target` is a 1-word `JmpIfTrue` on `exhausted`.

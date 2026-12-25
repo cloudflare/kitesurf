@@ -95,7 +95,7 @@ pub(crate) fn create_closure(
 #[cold]
 #[inline(never)]
 #[optimize(size)]
-fn create_closure_for(
+pub(super) fn create_closure_for(
     vm: &mut Vm,
     reg_base: u32,
     parent_closure: ObjectId,

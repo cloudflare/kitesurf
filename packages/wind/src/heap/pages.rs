@@ -15,6 +15,8 @@ use crate::value::{DEAD_POISON_BITS, ElementsId, ObjectId, ShapeId, Value};
 
 #[cfg(not(feature = "gc_zeal"))]
 use super::{ElementsKind, FLAG_CALLABLE, FLAG_EXTENSIBLE};
+#[cfg(not(feature = "gc_zeal"))]
+use crate::value::{ChunkId, OverflowId};
 
 const PAGE_WORDS: usize = PAGE_GRANULES as usize / 64;
 const PLAIN_SWEEP_MASK: u64 = (0xFF << 16) | (FLAG_EXOTIC as u64) | (FLAG_TRACE as u64);
@@ -394,6 +396,105 @@ impl Heap {
         self.alloc_count += 1;
         self.allocs_since_gc[index] = self.allocs_since_gc[index].saturating_add(1);
         ObjectId::from_raw(granule)
+    }
+
+    /// Allocates an ordinary object with its final shape, exact overflow buffer, and `Class1`
+    /// method closures in one batch, updating heap allocation counters once.
+    #[cfg(not(feature = "gc_zeal"))]
+    pub(crate) fn alloc_method_object(
+        &mut self,
+        shape: ShapeId,
+        obj_class: SlabClass,
+        object_proto: Option<ObjectId>,
+        func_proto: Option<ObjectId>,
+        methods: &[(ChunkId, u16)],
+        group_slots: &[u32],
+    ) -> Option<ObjectId> {
+        let count = methods.len();
+        let inline_cap = usize::from(obj_class.inline_slots());
+        let outside_count = count.saturating_sub(inline_cap);
+        let overflow = if outside_count > 0 {
+            Some(self.alloc_overflow_exact_tail(outside_count)?)
+        } else {
+            None
+        };
+        let obj_granule = self.take_granule(obj_class);
+        let obj_start = obj_granule as usize;
+        let obj_proto_raw = object_proto.map_or(0, ObjectId::raw);
+        let aux = overflow.map_or(0, OverflowId::raw);
+        let obj_word0 = u64::from(shape.0) | (u64::from(obj_proto_raw) << 32);
+        let obj_word1 = u64::from(aux) << 32;
+        let obj_word3 = u64::from(FLAG_EXTENSIBLE)
+            | (u64::from(ObjectKind::Ordinary.as_u8()) << 16)
+            | (u64::from(obj_class.inline_slots()) << 24);
+        let obj_cells = self
+            .cells
+            .get_mut(obj_start..obj_start + obj_class.granules_per_cell() as usize)?;
+        obj_cells[0] = [obj_word0, obj_word1];
+        obj_cells[1] = [0, obj_word3];
+        if count < inline_cap {
+            let undef = Value::UNDEFINED.to_bits();
+            for slot in count..inline_cap {
+                obj_cells[2 + slot / 2][slot & 1] = undef;
+            }
+        }
+        let fn_proto_raw = func_proto.map_or(0, ObjectId::raw);
+        let fn_word0 = u64::from(ShapeId::EMPTY.0) | (u64::from(fn_proto_raw) << 32);
+        let fn_word3 = u64::from(FLAG_EXTENSIBLE | FLAG_CALLABLE)
+            | (u64::from(ObjectKind::Closure.as_u8()) << 16)
+            | (u64::from(2u8) << 24);
+        let undef_pair = [Value::UNDEFINED.to_bits(); 2];
+        let inline_base = obj_start * 2 + 4;
+        let overflow_base = overflow.map_or(0, OverflowId::first);
+        let c1 = SlabClass::Class1.index();
+        let (mut free_head, mut bump_next, mut bump_end) =
+            (self.free_heads[c1], self.bump_next[c1], self.bump_end[c1]);
+        for (i, &(chunk_id, group_plus_one)) in methods.iter().enumerate() {
+            let granule = if free_head != 0 {
+                let g = free_head;
+                free_head = self.cells.get(g as usize)?[0] as u32;
+                g
+            } else if bump_next + 3 <= bump_end {
+                let g = bump_next;
+                bump_next = g + 3;
+                g
+            } else {
+                self.free_heads[c1] = 0;
+                self.bump_next[c1] = bump_next;
+                let g = self.take_from_next_page(SlabClass::Class1);
+                free_head = self.free_heads[c1];
+                bump_next = self.bump_next[c1];
+                bump_end = self.bump_end[c1];
+                g
+            };
+            let data_slot = if group_plus_one == 0 {
+                0
+            } else {
+                *group_slots.get(usize::from(group_plus_one - 1))?
+            };
+            let payload = u64::from(data_slot) | (u64::from(chunk_id.0.get()) << 32);
+            let start = granule as usize;
+            let cells = self.cells.get_mut(start..start + 3)?;
+            cells[0] = [fn_word0, 0];
+            cells[1] = [payload, fn_word3];
+            cells[2] = undef_pair;
+            let val_bits = Value::from_object(ObjectId::from_raw(granule)?).to_bits();
+            let dst_word = if i < inline_cap {
+                inline_base + i
+            } else {
+                overflow_base + (i - inline_cap)
+            };
+            *self.cells.as_flattened_mut().get_mut(dst_word)? = val_bits;
+        }
+        self.free_heads[c1] = free_head;
+        self.bump_next[c1] = bump_next;
+        self.live_bytes +=
+            count * SlabClass::Class1.cell_bytes() as usize + obj_class.cell_bytes() as usize;
+        self.alloc_count += (count + 1) as u64;
+        self.allocs_since_gc[c1] = self.allocs_since_gc[c1].saturating_add(count as u32);
+        let obj_idx = obj_class.index();
+        self.allocs_since_gc[obj_idx] = self.allocs_since_gc[obj_idx].saturating_add(1);
+        ObjectId::from_raw(obj_granule)
     }
 
     /// Allocates a `Class2` cell with all four inline slots populated directly.

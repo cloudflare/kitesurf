@@ -18,8 +18,12 @@ use super::call::closure_payload;
 use super::property_cold::{atom_index, closure_has_prototype};
 
 mod create;
+mod method_object;
 pub(crate) use create::create_closure;
 pub(super) use create::new_closure_in_loop;
+pub(in crate::vm) use method_object::{
+    MethodObjectPlan, create_method_object_cold, new_method_object_in_loop,
+};
 
 #[inline(always)]
 pub(crate) fn closure_chunk(header: ObjHeader) -> Option<ChunkId> {

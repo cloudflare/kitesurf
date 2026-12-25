@@ -663,6 +663,9 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         let entries = self.arena.prop_items(props);
+        if self.try_emit_method_object(dst, entries, span)? {
+            return Ok(());
+        }
         // How many properties a spread adds is unknown. Assuming a few keeps the most common
         // copies in one allocation.
         let expected = |id: &PropId| match self.arena.props[id.0 as usize] {
@@ -702,26 +705,8 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         let parent = self.cur;
         let child = self.compile_child_function(func, parent, extra_flags)?;
-        if let Some(atom) = name
-            && let Some(body) = self
-                .chunks
-                .get_mut(child)
-                .and_then(|entry| entry.as_resident_mut())
-        {
-            body.name = atom;
-            if body
-                .code
-                .first()
-                .is_some_and(|word| decode_op(*word) == Opcode::CompileLazy)
-                && let Some(&lazy_id) = body.code.get(1)
-                && let Some(store) = self.lazy_store.as_mut()
-                && let Some(entry) = store
-                    .entries
-                    .get_mut(lazy_id as usize)
-                    .and_then(|slot| slot.as_mut())
-            {
-                entry.name = atom;
-            }
+        if let Some(atom) = name {
+            self.set_child_chunk_name(child, atom);
         }
         let idx = self.push_child_chunk(child)?;
         let source = self.scope_source().unwrap_or(0);
@@ -982,6 +967,7 @@ pub(crate) fn computed_property_kind(kind: MethodKind) -> u32 {
 }
 
 mod fold;
+mod methods;
 mod templates;
 pub(crate) use fold::Folded;
 use crate::builtins::number_ops::to_int32;

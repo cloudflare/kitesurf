@@ -285,6 +285,7 @@ fn run_ext_step(
         | ExtOp::VariableScope
         | ExtOp::GetImportMeta => run_family(vm, instr_pc, run_scope, host, op, args, pc, base),
         ExtOp::NewClosure
+        | ExtOp::NewMethodObject
         | ExtOp::CloseUpvals
         | ExtOp::CreateClass
         | ExtOp::SetHomeObject
@@ -682,6 +683,10 @@ fn run_class(
             let frame_index = vm.frames.len().saturating_sub(1);
             let object = upvalue::create_closure(vm, frame_index, usize::from(args.atom16()))?;
             with_env::capture_closure_env(vm, base, args.payload, object);
+            Ok(put(vm, base, reg, Value::from_object(object)))
+        }
+        ExtOp::NewMethodObject => {
+            let object = upvalue::create_method_object_cold(vm, args.payload)?;
             Ok(put(vm, base, reg, Value::from_object(object)))
         }
         ExtOp::CloseUpvals => {

@@ -53,7 +53,8 @@ const IN_LOOP_HI: u64 = (1 << (ExtOp::IterOpen as u32 - 64))
     | (1 << (ExtOp::AppendLocal as u32 - 64))
     | (1 << (ExtOp::SealTail as u32 - 64))
     | (1 << (ExtOp::IterStepPair as u32 - 64))
-    | (1 << (ExtOp::UnpackArray as u32 - 64));
+    | (1 << (ExtOp::UnpackArray as u32 - 64))
+    | (1 << (ExtOp::NewMethodObject as u32 - 64));
 
 /// Whether `run` knows this instruction. The loop asks for every one behind `Ext`, and a set
 /// takes the same code there however many it has.
@@ -166,6 +167,9 @@ pub(super) fn run(
             return Some(STEP_TWO);
         }
         return None;
+    }
+    if op == ExtOp::NewMethodObject as u8 {
+        return upvalue::new_method_object_in_loop(vm, base, word, payload).then_some(STEP_TWO);
     }
     let (first, count) = (payload as u8, (payload >> 8) as u8);
     let result = if op == ExtOp::TemplateConcat as u8 {
