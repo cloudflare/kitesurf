@@ -30,6 +30,8 @@ pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 24] = [
             ("BigInt", Shortcut::BIGINT_CALL),
             ("isNaN", Shortcut::GLOBAL_IS_NAN),
             ("isFinite", Shortcut::GLOBAL_IS_FINITE),
+            ("decodeURIComponent", Shortcut::DECODE_URI_COMPONENT),
+            ("decodeURI", Shortcut::DECODE_URI),
         ],
     ),
     (
