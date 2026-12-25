@@ -108,6 +108,19 @@ pub(crate) struct ResourceStore {
 const FONT_BYTES_BUDGET: usize = 48 * 1024 * 1024;
 const IMAGE_BYTES_BUDGET: usize = 48 * 1024 * 1024;
 
+fn magic_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from("[");
+    for (index, byte) in bytes.iter().enumerate() {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{byte:02x}");
+    }
+    out.push(']');
+    out
+}
+
 fn mark_broken(keys: &mut std::collections::HashSet<u64>, key: u64) -> (bool, bool) {
     let mut changed = keys.len() >= MAX_BROKEN_RESOURCE_KEYS;
     if changed {
@@ -320,8 +333,9 @@ impl ResourceStore {
                     if self.mark_broken_image(hash) {
                         let magic: Vec<u8> = body.iter().take(8).copied().collect();
                         crate::console_warn_str(&format!(
-                            "[ks-replay] image decode failed (marked broken): hash={hash} w={w} h={h} format={format} len={} magic={magic:02x?}",
-                            body.len()
+                            "[ks-replay] image decode failed (marked broken): hash={hash} w={w} h={h} format={format} len={} magic={}",
+                            body.len(),
+                            magic_hex(&magic)
                         ));
                     }
                 }
@@ -351,8 +365,9 @@ impl ResourceStore {
                     if self.mark_broken_font(hash) {
                         let magic: Vec<u8> = processed.iter().take(4).copied().collect();
                         crate::console_warn_str(&format!(
-                            "[ks-replay] font blob is not a parseable face (marked broken): hash={hash} len={} magic={magic:02x?}",
-                            processed.len()
+                            "[ks-replay] font blob is not a parseable face (marked broken): hash={hash} len={} magic={}",
+                            processed.len(),
+                            magic_hex(&magic)
                         ));
                     }
                     self.pending_assets.remove(&hash);
@@ -421,8 +436,9 @@ impl ResourceStore {
             }
             let magic: Vec<u8> = processed.iter().take(4).copied().collect();
             crate::console_warn_str(&format!(
-                "[ks-replay] font asset is not a parseable face (marked broken): path={path} len={} magic={magic:02x?}",
-                processed.len()
+                "[ks-replay] font asset is not a parseable face (marked broken): path={path} len={} magic={}",
+                processed.len(),
+                magic_hex(&magic)
             ));
             return 0;
         }
@@ -2651,7 +2667,7 @@ fn render_pdf_impl(
     }
     pdf_doc
         .finish()
-        .map_err(|e| format!("krilla finish: {:?}", e))
+        .map_err(|e| format!("krilla finish: {}", e))
 }
 
 #[cfg(all(
@@ -3750,7 +3766,7 @@ impl SceneRasterizer {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             document
                 .finish()
-                .map_err(|error| format!("krilla finish: {:?}", error))
+                .map_err(|error| format!("krilla finish: {}", error))
         }));
         self.record_result(result, "finishPdf").unwrap_or_default()
     }

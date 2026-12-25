@@ -714,7 +714,7 @@ pub(crate) fn encode_jpeg_rgba(
     encoder.set_restart_interval(width.div_ceil(mcu) as u16);
     encoder
         .encode(buffer, width as u16, height as u16, ColorType::Rgba)
-        .map_err(|e| format!("jpeg encode: {:?}", e))?;
+        .map_err(|e| format!("jpeg encode: {}", e))?;
     Ok(out)
 }
 

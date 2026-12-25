@@ -40,6 +40,17 @@ pub enum DecodeError {
     InvalidGlyphText { offset: usize },
 }
 
+fn write_debug_bytes(f: &mut std::fmt::Formatter<'_>, bytes: &[u8]) -> std::fmt::Result {
+    write!(f, "[")?;
+    for (index, byte) in bytes.iter().enumerate() {
+        if index > 0 {
+            write!(f, ", ")?;
+        }
+        write!(f, "{byte}")?;
+    }
+    write!(f, "]")
+}
+
 impl std::fmt::Display for DecodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -47,10 +58,10 @@ impl std::fmt::Display for DecodeError {
                 write!(f, "scene header short: got {got} bytes, need {HEADER_SIZE}")
             }
             DecodeError::BadMagic { got } => {
-                write!(
-                    f,
-                    "scene header magic mismatch: got {got:?}, want {HEADER_MAGIC:?}"
-                )
+                write!(f, "scene header magic mismatch: got ")?;
+                write_debug_bytes(f, got)?;
+                write!(f, ", want ")?;
+                write_debug_bytes(f, &HEADER_MAGIC)
             }
             DecodeError::UnsupportedVersion { got, want } => {
                 write!(

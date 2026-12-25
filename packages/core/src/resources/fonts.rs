@@ -1608,6 +1608,21 @@ fn wave_face_families(
     out
 }
 
+/// Write an f32 with the same text as `Debug`, without the `{:?}` formatter.
+fn write_debug_f32(out: &mut String, value: f32) {
+    if !value.is_finite() {
+        let _ = write!(out, "{value}");
+    } else if value != 0.0 && (value.abs() < 1e-4 || value.abs() >= 1e16) {
+        let _ = write!(out, "{value:e}");
+    } else {
+        let start = out.len();
+        let _ = write!(out, "{value}");
+        if !out[start..].contains('.') {
+            out.push_str(".0");
+        }
+    }
+}
+
 /// Return each registered family and its face attributes as JSON.
 #[wasm_bindgen]
 pub fn font_families_json() -> String {
@@ -1665,7 +1680,7 @@ pub fn font_families_json() -> String {
                         None => (*weight, summary.has_variable_wght, 0),
                     };
                 out.push_str("{\"weight\":");
-                let _ = write!(&mut out, "{weight:?}");
+                write_debug_f32(&mut out, weight);
                 out.push_str(",\"style\":\"");
                 out.push_str(style);
                 out.push_str("\",\"width\":1.0,\"hasWghtAxis\":");

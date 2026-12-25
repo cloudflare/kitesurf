@@ -5,6 +5,7 @@
 //! Scene rendering, paint damage tracking, ink rects, and the RBI image cache.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::panic;
 use std::rc::Rc;
 
@@ -1176,7 +1177,17 @@ impl DomHandle {
             .collect();
         drop(doc);
         let external: Vec<u32> = kept.iter().map(|&id| self.external_node_id(id)).collect();
-        format!("{{\"ids\":{:?},\"overflow\":{}}}", external, overflow)
+        let mut out = String::from("{\"ids\":[");
+        for (index, id) in external.iter().enumerate() {
+            if index > 0 {
+                out.push_str(", ");
+            }
+            let _ = write!(out, "{id}");
+        }
+        out.push_str("],\"overflow\":");
+        out.push_str(if overflow { "true" } else { "false" });
+        out.push('}');
+        out
     }
 
     /// Document-space ink bounds for the transformed border box and descendants.
