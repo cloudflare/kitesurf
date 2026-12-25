@@ -130,7 +130,7 @@ impl CustomPropView {
     }
 }
 
-fn custom_prop_key(name: AtomId, value: Option<&str>) -> u64 {
+fn custom_prop_key(name: AtomId, value: Option<AtomId>) -> u64 {
     let mut hasher = FxHasher::default();
     name.hash(&mut hasher);
     value.hash(&mut hasher);
@@ -609,16 +609,30 @@ impl StylePool {
         if viewed.is_some_and(|current| self.custom_prop_value(current) == Some(value)) {
             return parent;
         }
-        if let Some(id) = self.cached_custom_prop(parent, name, Some(value)) {
-            let value_id = self.custom_props.get(id).value;
-            self.custom_prop_view.advance(parent, id, name, value_id);
-            return id;
-        }
-        if viewed.is_none() && self.get_custom_prop(parent, name) == Some(value) {
+        let value_id = self.custom_prop_values.intern(value);
+        self.set_custom_prop_id(parent, name, value_id)
+    }
+
+    /// Set a custom property whose value text is already interned as `value_id`.
+    pub(crate) fn set_custom_prop_id(
+        &mut self,
+        parent: CustomPropsId,
+        name: AtomId,
+        value_id: AtomId,
+    ) -> CustomPropsId {
+        let viewed = self.custom_prop_view.get(parent, name);
+        if viewed.is_some_and(|current| current == Some(value_id)) {
             return parent;
         }
-        let key = (parent, custom_prop_key(name, Some(value)));
-        let value_id = self.custom_prop_values.intern(value);
+        if let Some(id) = self.cached_custom_prop(parent, name, Some(value_id)) {
+            self.custom_prop_view
+                .advance(parent, id, name, Some(value_id));
+            return id;
+        }
+        if viewed.is_none() && self.custom_prop_atom(parent, name) == Some(value_id) {
+            return parent;
+        }
+        let key = (parent, custom_prop_key(name, Some(value_id)));
         let id = self.custom_props.intern(CustomPropsEntry {
             parent,
             name,
@@ -636,7 +650,7 @@ impl StylePool {
             self.custom_prop_view.advance(parent, id, name, None);
             return id;
         }
-        if self.get_custom_prop(parent, name).is_none() {
+        if self.custom_prop_atom(parent, name).is_none() {
             return parent;
         }
         let key = (parent, custom_prop_key(name, None));
@@ -672,14 +686,12 @@ impl StylePool {
         &self,
         parent: CustomPropsId,
         name: AtomId,
-        value: Option<&str>,
+        value: Option<AtomId>,
     ) -> Option<CustomPropsId> {
         let key = (parent, custom_prop_key(name, value));
         let id = *self.custom_prop_cache.get(&key)?;
         let entry = self.custom_props.items.get(id.index())?;
-        let matches = entry.parent == parent
-            && entry.name == name
-            && self.custom_prop_value(entry.value) == value;
+        let matches = entry.parent == parent && entry.name == name && entry.value == value;
         matches.then_some(id)
     }
 
@@ -701,11 +713,17 @@ impl StylePool {
     }
 
     pub fn get_custom_prop(&self, id: CustomPropsId, name: AtomId) -> Option<&str> {
+        let atom = self.custom_prop_atom(id, name)?;
+        Some(self.custom_prop_values.resolve(atom))
+    }
+
+    /// Value atom of a custom property at `id`, for callers that compare ids.
+    pub(crate) fn custom_prop_atom(&self, id: CustomPropsId, name: AtomId) -> Option<AtomId> {
         if id.0 == 0 {
             return None;
         }
         if let Some(value) = self.custom_prop_view.get(id, name) {
-            return self.custom_prop_value(value);
+            return value;
         }
         let items = self.custom_props.items.as_slice();
         let mut current = id;
@@ -719,12 +737,12 @@ impl StylePool {
                     if let Some(map) = index.checkpoints.get(&current) {
                         let entry_id = *map.get(&name)?;
                         let entry = items.get(entry_id.index())?;
-                        return self.custom_prop_value(entry.value);
+                        return entry.value;
                     }
                 }
                 let entry = items.get(current.index())?;
                 if entry.name == name {
-                    return self.custom_prop_value(entry.value);
+                    return entry.value;
                 }
                 current = entry.parent;
                 steps += 1;
@@ -736,12 +754,12 @@ impl StylePool {
         }
         if hit_deep && self.note_deep_walk(id) {
             self.build_prop_checkpoint(id);
-            return self.checkpoint_answer(id, name);
+            return self.checkpoint_atom(id, name);
         }
         while current.0 != 0 && steps < MAX_CUSTOM_PROP_WALK {
             let entry = items.get(current.index())?;
             if entry.name == name {
-                return self.custom_prop_value(entry.value);
+                return entry.value;
             }
             current = entry.parent;
             steps += 1;
@@ -760,12 +778,9 @@ impl StylePool {
         }
     }
 
-    fn checkpoint_answer(&self, id: CustomPropsId, name: AtomId) -> Option<&str> {
+    fn checkpoint_atom(&self, id: CustomPropsId, name: AtomId) -> Option<AtomId> {
         match self.lookup_checkpoint(id, name) {
-            CheckpointHit::Found(entry_id) => {
-                let entry = self.custom_props.get(entry_id);
-                self.custom_prop_value(entry.value)
-            }
+            CheckpointHit::Found(entry_id) => self.custom_props.get(entry_id).value,
             CheckpointHit::Absent | CheckpointHit::Miss => None,
         }
     }
@@ -1034,6 +1049,38 @@ mod tests {
         assert_eq!(pool.get_custom_prop(unset, a), None);
         assert_eq!(pool.get_custom_prop(unset, b), Some(""));
         assert_eq!(pool.unset_custom_prop(unset, a), unset);
+    }
+
+    #[test]
+    fn custom_prop_atom_matches_the_text_path() {
+        let mut pool = StylePool::new();
+        let (a, b) = (pool.intern_atom("--a"), pool.intern_atom("--b"));
+        let red = pool.custom_prop_values.intern("red");
+        let blue = pool.custom_prop_values.intern("blue");
+        let base = pool.set_custom_prop_id(CustomPropsId(0), a, red);
+        assert_eq!(pool.custom_prop_atom(base, a), Some(red));
+        assert_eq!(pool.set_custom_prop_id(base, a, red), base);
+        assert_eq!(pool.set_custom_prop_id(CustomPropsId(0), a, red), base);
+        assert_eq!(pool.set_custom_prop(CustomPropsId(0), a, "red"), base);
+        let head = pool.set_custom_prop_id(base, b, red);
+        let shadow = pool.set_custom_prop_id(head, a, blue);
+        let tomb = pool.unset_custom_prop(head, b);
+        let empty = pool.custom_prop_values.intern("");
+        let set = pool.set_custom_prop_id(base, a, empty);
+        assert_eq!(pool.custom_prop_atom(set, a), Some(AtomId::EMPTY));
+        assert_eq!(pool.set_custom_prop(base, a, ""), set);
+        for view in [false, true] {
+            if view {
+                pool.open_custom_prop_view(tomb);
+            }
+            for id in [CustomPropsId(0), head, shadow, tomb] {
+                for name in [a, b] {
+                    let atom = pool.custom_prop_atom(id, name);
+                    let text = atom.map(|value| pool.custom_prop_values.resolve(value));
+                    assert_eq!(pool.get_custom_prop(id, name), text);
+                }
+            }
+        }
     }
 
     #[test]

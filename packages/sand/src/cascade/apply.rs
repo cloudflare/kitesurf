@@ -26,7 +26,7 @@ use crate::computed::{
     COLOR_SCHEME_LIGHT, FLAG_COLOR_SCHEME_MASK, FLAG_COLOR_SCHEME_SHIFT, FLAG_FONT_SIZE_DEFAULT,
     FLAG_WEBKIT_BOX, FLAG_WS_COLLAPSE_MASK, FLAG_WS_COLLAPSE_SHIFT, FLAG_WS_NOWRAP,
 };
-use crate::cssom::PropertyRegistry;
+use crate::cssom::{PropertyRegistration, PropertyRegistry};
 use crate::limits::StyleLimits;
 use crate::properties::{
     expand_shorthand, parse_css_wide, property_meta, resolve_logical_property, CssWideKeyword,
@@ -1022,6 +1022,8 @@ const CUSTOM_VIEW_MIN: usize = 16;
 #[derive(Default)]
 pub(crate) struct CustomAtoms {
     atoms: Vec<AtomId>,
+    /// Value atom plus one per custom declaration id; zero is unknown.
+    values: Vec<u32>,
 }
 
 impl CustomAtoms {
@@ -1043,6 +1045,31 @@ impl CustomAtoms {
             .resize(self.atoms.len().max(index + 1), AtomId::EMPTY);
         self.atoms[index] = atom;
         atom
+    }
+
+    /// Set a plain custom declaration, reusing its value atom after the first use.
+    #[inline]
+    fn apply_value(
+        &mut self,
+        key: Option<u32>,
+        raw: &str,
+        current: CustomPropsId,
+        atom: AtomId,
+        pool: &mut StylePool,
+    ) -> CustomPropsId {
+        let stored = key
+            .and_then(|id| self.values.get(id as usize).copied())
+            .unwrap_or(0);
+        if stored != 0 {
+            return pool.set_custom_prop_id(current, atom, AtomId(stored - 1));
+        }
+        let next = pool.set_custom_prop(current, atom, raw);
+        if let (Some(id), Some(value_id)) = (key, pool.custom_prop_atom(next, atom)) {
+            let index = id as usize;
+            self.values.resize(self.values.len().max(index + 1), 0);
+            self.values[index] = value_id.as_u32().wrapping_add(1);
+        }
+        next
     }
 }
 
@@ -1103,7 +1130,14 @@ fn apply_custom_pass<'a>(
                 let parent_custom = state.parent_box(pool).custom_props;
                 inherit_custom_prop(pool, current, parent_custom, atom)
             }
-            None => apply_typed_custom(decl.value, name, current, atom, limits, registry, pool),
+            None => match registry.get(name) {
+                Some(reg) => apply_typed_custom(decl.value, reg, current, atom, limits, pool),
+                None => {
+                    let kind = entry.src & !SRC_INDEX_MASK;
+                    let memo = matches!(kind, SRC_EAGER | SRC_LAZY).then_some(decl.custom_id);
+                    atoms.apply_value(memo, decl.value, current, atom, pool)
+                }
+            },
         };
         state.box_style.custom_props = next;
     }
@@ -1154,16 +1188,12 @@ fn apply_registered_props(
 
 fn apply_typed_custom(
     raw: &str,
-    name: &str,
+    reg: &PropertyRegistration,
     current: CustomPropsId,
     atom: AtomId,
     limits: &StyleLimits,
-    registry: &PropertyRegistry,
     pool: &mut StylePool,
 ) -> CustomPropsId {
-    let Some(reg) = registry.get(name) else {
-        return pool.set_custom_prop(current, atom, raw);
-    };
     let mut scratch = String::new();
     match resolve_var_or_unset(raw, current, limits, pool, &mut scratch) {
         Some(value) if PropertyRegistry::validate_value(reg.syntax, value, limits) => {
@@ -3317,6 +3347,49 @@ mod tests {
         for kind in [SRC_EAGER, SRC_LAZY, SRC_INLINE] {
             let entry = winner(src_handle(kind, 0), PropertyId::Color);
             assert!(short.decl(entry).is_none());
+        }
+    }
+
+    #[test]
+    fn custom_values_stay_exact_across_elements_and_registries() {
+        let css = "@property --tone { syntax: \"<color>\"; inherits: false; \
+                   initial-value: #000000; } \
+                   div { --accent: rebeccapurple; --ref: var(--accent); } \
+                   .a { --source: #ff0000; --tone: var(--source); } \
+                   .b { --source: #0000ff; --tone: var(--source); }";
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let mut nodes = Vec::new();
+        for index in 0..24 {
+            let node = dom.create_element("div");
+            if index % 3 == 0 {
+                dom.set_attr(node, "style", "--accent: teal");
+            }
+            let class = if index % 2 == 0 { "a" } else { "b" };
+            dom.set_attr(node, "class", class);
+            dom.append_child(root, node);
+            nodes.push(node);
+        }
+        let config = crate::limits::SandConfig::default();
+        let media = DefaultMediaEnv::default();
+        let styles = resolve_document(&dom, &media, &DefaultFontMetrics, &config, &[css]);
+        let accent = styles.pool.lookup_atom("--accent").expect("accent atom");
+        let ref_atom = styles.pool.lookup_atom("--ref").expect("ref atom");
+        let tone = styles.pool.lookup_atom("--tone").expect("tone atom");
+        let plain = *styles.pool.get(styles.style_for(nodes[1].as_usize()));
+        let shared = styles.pool.custom_prop_atom(plain.custom_props, accent);
+        for (index, node) in nodes.iter().enumerate() {
+            let boxed = *styles.pool.get(styles.style_for(node.as_usize()));
+            let inline = index % 3 == 0;
+            let text = if inline { "teal" } else { "rebeccapurple" };
+            let atom = styles.pool.custom_prop_atom(boxed.custom_props, accent);
+            let value = styles.pool.get_custom_prop(boxed.custom_props, accent);
+            let reference = styles.pool.get_custom_prop(boxed.custom_props, ref_atom);
+            let tone_value = styles.pool.get_custom_prop(boxed.custom_props, tone);
+            let got = (atom == shared, value, reference);
+            assert_eq!(got, (!inline, Some(text), Some("var(--accent)")));
+            let expected_tone = if index % 2 == 0 { "#ff0000" } else { "#0000ff" };
+            assert_eq!(tone_value, Some(expected_tone));
         }
     }
 }
