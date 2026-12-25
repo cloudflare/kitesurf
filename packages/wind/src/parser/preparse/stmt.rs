@@ -76,7 +76,7 @@ impl Parser<'_> {
         top: bool,
         single: bool,
     ) -> PResult<bool> {
-        if self.push_depth(self.cur.span).is_err() {
+        if !self.try_push_depth() {
             return self.pp_stmt_bail();
         }
         let res = self.pp_stmt_inner(pp, lex, top, single);
@@ -93,7 +93,7 @@ impl Parser<'_> {
 
     fn pp_paren_expr(&mut self, pp: &mut PpState) -> PResult<bool> {
         self.expect_punct(Punct::LParen)?;
-        let ok = self.pp_expr(pp, true)?.is_some();
+        let ok = self.pp_expr(pp, true).is_some();
         if ok {
             self.expect_punct(Punct::RParen)?;
         }
@@ -149,7 +149,7 @@ impl Parser<'_> {
             ) => self.pp_stmt_bail(),
             TokenKind::Ident { .. } => self.pp_ident_stmt(pp, lex, top, single),
             _ => {
-                if self.pp_expr(pp, true)?.is_none() {
+                if self.pp_expr(pp, true).is_none() {
                     return Ok(false);
                 }
                 self.expect_semicolon()?;
@@ -227,14 +227,14 @@ impl Parser<'_> {
     fn pp_return_throw(&mut self, pp: &mut PpState, is_throw: bool) -> PResult<bool> {
         self.bump()?;
         if is_throw {
-            if self.cur.line_terminator_before || self.pp_expr(pp, true)?.is_none() {
+            if self.cur.line_terminator_before || self.pp_expr(pp, true).is_none() {
                 return Ok(false);
             }
         } else if !matches!(
             self.cur.kind,
             TokenKind::Punct(Punct::Semicolon | Punct::RBrace) | TokenKind::Eof
         ) && !self.cur.line_terminator_before
-            && self.pp_expr(pp, true)?.is_none()
+            && self.pp_expr(pp, true).is_none()
         {
             return Ok(false);
         }
@@ -316,7 +316,7 @@ impl Parser<'_> {
                 return Ok(false);
             }
         }
-        if self.pp_expr(pp, true)?.is_none() {
+        if self.pp_expr(pp, true).is_none() {
             return Ok(false);
         }
         self.expect_semicolon()?;
@@ -421,7 +421,7 @@ impl Parser<'_> {
             count = c;
             init = hi;
         } else if !self.at_punct(Punct::Semicolon) {
-            let Some(l) = self.pp_expr(pp, false)? else {
+            let Some(l) = self.pp_expr(pp, false) else {
                 self.pop_lazy_scope(scope);
                 return Ok(false);
             };
@@ -445,9 +445,9 @@ impl Parser<'_> {
             }
             self.bump()?;
             let ok = if is_of {
-                self.pp_assign(pp, true)?.is_some()
+                self.pp_assign(pp, true).is_some()
             } else {
-                self.pp_expr(pp, true)?.is_some()
+                self.pp_expr(pp, true).is_some()
             };
             if !ok {
                 self.pop_lazy_scope(scope);
@@ -459,12 +459,12 @@ impl Parser<'_> {
                 return Ok(false);
             }
             self.expect_punct(Punct::Semicolon)?;
-            if !self.at_punct(Punct::Semicolon) && self.pp_expr(pp, true)?.is_none() {
+            if !self.at_punct(Punct::Semicolon) && self.pp_expr(pp, true).is_none() {
                 self.pop_lazy_scope(scope);
                 return Ok(false);
             }
             self.expect_punct(Punct::Semicolon)?;
-            if !self.at_punct(Punct::RParen) && self.pp_expr(pp, true)?.is_none() {
+            if !self.at_punct(Punct::RParen) && self.pp_expr(pp, true).is_none() {
                 self.pop_lazy_scope(scope);
                 return Ok(false);
             }
@@ -495,7 +495,7 @@ impl Parser<'_> {
         self.ctx.in_switch += 1;
         while !self.at_eof() && !self.at_punct(Punct::RBrace) {
             if self.eat_kw(Kw::Case)? {
-                if self.pp_expr(pp, true)?.is_none() {
+                if self.pp_expr(pp, true).is_none() {
                     ok = false;
                     break;
                 }
@@ -568,7 +568,7 @@ impl Parser<'_> {
             }
             if self.eat_punct(Punct::Assign)? {
                 init = true;
-                if self.pp_assign(pp, !in_for)?.is_none() {
+                if self.pp_assign(pp, !in_for).is_none() {
                     return Ok((false, count, init));
                 }
             } else if (is_pat || mode == BindMode::Const)
@@ -611,9 +611,7 @@ impl Parser<'_> {
                     }
                     let rest = self.eat_punct(Punct::Ellipsis)?;
                     pp!(self.pp_pat(pp, lex, mode));
-                    if !rest
-                        && self.eat_punct(Punct::Assign)?
-                        && self.pp_assign(pp, true)?.is_none()
+                    if !rest && self.eat_punct(Punct::Assign)? && self.pp_assign(pp, true).is_none()
                     {
                         return Ok(false);
                     }
@@ -640,7 +638,7 @@ impl Parser<'_> {
                         self.expect_punct(Punct::Colon)?;
                         pp!(self.pp_pat(pp, lex, mode));
                     }
-                    if self.eat_punct(Punct::Assign)? && self.pp_assign(pp, true)?.is_none() {
+                    if self.eat_punct(Punct::Assign)? && self.pp_assign(pp, true).is_none() {
                         return Ok(false);
                     }
                     if !self.eat_punct(Punct::Comma)? {
@@ -674,7 +672,7 @@ impl Parser<'_> {
             }
             TokenKind::Punct(Punct::LBracket) => {
                 self.bump()?;
-                if self.pp_assign(pp, true)?.is_none() {
+                if self.pp_assign(pp, true).is_none() {
                     return Ok(false);
                 }
                 self.expect_punct(Punct::RBracket)?;

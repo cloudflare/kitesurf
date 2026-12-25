@@ -133,14 +133,23 @@ pub(crate) fn start() -> StageGuard {
     }
 }
 
+#[inline]
+pub(crate) fn safe_limit() -> u32 {
+    SAFE.get()
+}
+
 /// Checks one parser depth level without changing the module depth counter.
+#[inline]
 pub(crate) fn check_level(level: u32) -> bool {
-    if level == 0 {
+    if level == 0 || level <= SAFE.get() {
         return true;
     }
-    if level <= SAFE.get() {
-        return true;
-    }
+    check_level_slow(level)
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn check_level_slow(level: u32) -> bool {
     let probe = probe_addr();
     let stage = STAGE.get();
     let estimate = stage

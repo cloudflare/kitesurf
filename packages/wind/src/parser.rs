@@ -233,6 +233,7 @@ pub(crate) struct Parser<'a> {
     pub(crate) ctx: FuncContext,
     pub(crate) allow_in: bool,
     pub(crate) depth: u32,
+    pub(crate) safe_depth: u32,
     pub(crate) labels: SmallVec<[(Atom, bool); 4]>,
     pub(crate) label_names: FxHashSet<Atom>,
     pub(crate) mentions_arguments: bool,
@@ -441,6 +442,7 @@ impl<'a> Parser<'a> {
             ctx,
             allow_in: true,
             depth: 0,
+            safe_depth: crate::nesting::safe_limit(),
             labels: SmallVec::new(),
             label_names: FxHashSet::default(),
             mentions_arguments: false,
@@ -873,18 +875,12 @@ impl<'a> Parser<'a> {
     }
     #[inline]
     pub(crate) fn push_depth(&mut self, span: Span) -> PResult<()> {
-        self.depth += 1;
-        if !crate::nesting::check_level(self.depth) {
-            self.depth -= 1;
-            return Err(self.depth_limit_error(span));
+        let next = self.depth + 1;
+        self.depth = next;
+        if next <= self.safe_depth {
+            return Ok(());
         }
-        Ok(())
-    }
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn depth_limit_error(&self, span: Span) -> PError {
-        let kind = crate::nesting::limit_error_kind();
-        PError::new(kind, "Maximum parser nesting depth exceeded").with_span(span)
+        self.push_depth_slow(next, span)
     }
     #[inline]
     pub(crate) fn pop_depth(&mut self) {

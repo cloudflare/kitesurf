@@ -41,7 +41,7 @@ impl Parser<'_> {
             self.declare_lazy_name(a);
         }
         let derived = if self.eat_kw(Kw::Extends)? {
-            if self.pp_postfix(pp, false)?.is_none() {
+            if self.pp_postfix(pp, false).is_none() {
                 self.pop_lazy_scope(scope);
                 self.strict = saved_strict;
                 return Ok(false);
@@ -168,7 +168,7 @@ impl Parser<'_> {
                     self.ctx.yield_reserved = true;
                     let scope = self.push_lazy_scope();
                     self.declare_lazy_specials(false);
-                    let ok = self.pp_assign(pp, true)?.is_some();
+                    let ok = self.pp_assign(pp, true).is_some();
                     self.pop_lazy_scope(scope);
                     self.restore_fn(save, false);
                     if !ok {

@@ -55,6 +55,7 @@ pub(crate) enum PreparseOutcome {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 enum Lhs {
     Ident,
     Eval,
@@ -62,6 +63,58 @@ enum Lhs {
     Member,
     Destruct,
     DefaultTarget,
+    Other,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum PpUnary {
+    Bail,
+    Unary,
+    Ident,
+    Eval,
+    Arguments,
+    Member,
+    Destruct,
+    DefaultTarget,
+    Other,
+}
+
+impl PpUnary {
+    #[inline(always)]
+    fn from_lhs(lhs: Lhs) -> Self {
+        match lhs {
+            Lhs::Ident => Self::Ident,
+            Lhs::Eval => Self::Eval,
+            Lhs::Arguments => Self::Arguments,
+            Lhs::Member => Self::Member,
+            Lhs::Destruct => Self::Destruct,
+            Lhs::DefaultTarget => Self::DefaultTarget,
+            Lhs::Other => Self::Other,
+        }
+    }
+
+    #[inline(always)]
+    fn into_lhs(self) -> Option<(Lhs, bool)> {
+        match self {
+            Self::Bail => None,
+            Self::Unary => Some((Lhs::Other, true)),
+            Self::Ident => Some((Lhs::Ident, false)),
+            Self::Eval => Some((Lhs::Eval, false)),
+            Self::Arguments => Some((Lhs::Arguments, false)),
+            Self::Member => Some((Lhs::Member, false)),
+            Self::Destruct => Some((Lhs::Destruct, false)),
+            Self::DefaultTarget => Some((Lhs::DefaultTarget, false)),
+            Self::Other => Some((Lhs::Other, false)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum PpArrow {
+    NotArrow,
+    Bail,
     Other,
 }
 
@@ -76,6 +129,30 @@ enum BindMode {
 struct PpState {
     vars: SmallVec<[Atom; 16]>,
     labels: SmallVec<[(Atom, bool); 4]>,
+    error: Option<PError>,
+}
+
+impl PpState {
+    #[cold]
+    #[inline(never)]
+    fn fail_none(&mut self, err: PError) -> Option<Lhs> {
+        self.error = Some(err);
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fail_false(&mut self, err: PError) -> bool {
+        self.error = Some(err);
+        false
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fail_arrow(&mut self, err: PError) -> PpArrow {
+        self.error = Some(err);
+        PpArrow::Bail
+    }
 }
 
 struct FnSave {
@@ -834,8 +911,12 @@ impl Parser<'_> {
         let mut pp = PpState {
             vars: SmallVec::new(),
             labels: SmallVec::new(),
+            error: None,
         };
         let Some(had_use_strict) = self.pp_body_stmts(&mut pp, &params.names)? else {
+            if let Some(err) = pp.error {
+                return Err(err);
+            }
             return Ok(PreparseOutcome::Fallback);
         };
         let close = self.expect_punct(Punct::RBrace)?;
