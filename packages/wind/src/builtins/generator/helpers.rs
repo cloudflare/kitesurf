@@ -52,7 +52,7 @@ const HELPER_EXTRAS: [PreludeExtra; 4] = [
 ];
 
 #[rustfmt::skip]
-const HELPERS_OUTPUTS: [PreludeOutput; 10] = [
+const HELPERS_OUTPUTS: [PreludeOutput; 8] = [
     PreludeOutput::Index {
         index: 0,
         name: "__ks_iter_impl_async_from_sync_next",
@@ -69,18 +69,8 @@ const HELPERS_OUTPUTS: [PreludeOutput; 10] = [
         hidden: false,
     },
     PreludeOutput::Index {
-        index: 3,
-        name: "__ks_iter_impl_symbol_iterator",
-        hidden: false,
-    },
-    PreludeOutput::Index {
         index: 4,
         name: "__ks_iter_impl_symbol_dispose",
-        hidden: false,
-    },
-    PreludeOutput::Index {
-        index: 5,
-        name: "__ks_iter_impl_async_iter_iterator",
         hidden: false,
     },
     PreludeOutput::Index {
@@ -437,7 +427,14 @@ impl_wrapper!(from, "__ks_iter_impl_from");
 impl_wrapper!(concat, "__ks_iter_impl_concat");
 impl_wrapper!(zip, "__ks_iter_impl_zip");
 impl_wrapper!(zip_keyed, "__ks_iter_impl_zipKeyed");
-impl_wrapper!(symbol_iterator, "__ks_iter_impl_symbol_iterator");
+fn symbol_iterator(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(this)
+}
 impl_wrapper!(symbol_dispose, "__ks_iter_impl_symbol_dispose");
 impl_wrapper!(gen_next, op GenOp::Next);
 impl_wrapper!(gen_return, op GenOp::Return);
@@ -451,7 +448,14 @@ impl_wrapper!(
     async_from_sync_throw,
     "__ks_iter_impl_async_from_sync_throw"
 );
-impl_wrapper!(async_iter_iterator, "__ks_iter_impl_async_iter_iterator");
+fn async_iter_iterator(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(this)
+}
 impl_wrapper!(async_iter_dispose, "__ks_iter_impl_async_iter_dispose");
 impl_wrapper!(generator_function_ctor, "__ks_generator_function_impl");
 impl_wrapper!(
@@ -612,5 +616,48 @@ mod tests {
             crate::eval_fresh(source).expect("symbol helpers"),
             "true|closed"
         );
+    }
+
+    #[test]
+    fn symbol_iterator_methods_are_native_and_skip_prelude() {
+        let mut engine = crate::Engine::new().expect("engine");
+        let source = r#"
+(() => {
+  const iterProto = Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]()));
+  async function* g() {}
+  const asyncIterProto = Object.getPrototypeOf(Object.getPrototypeOf(g.prototype));
+  const check = (proto, sym) => {
+    const d = Object.getOwnPropertyDescriptor(proto, sym);
+    const f = d.value;
+    const nd = Object.getOwnPropertyDescriptor(f, "name");
+    const ld = Object.getOwnPropertyDescriptor(f, "length");
+    let ctor = "ok";
+    try { new f(); } catch (e) { ctor = e.name; }
+    return [
+      d.writable, d.enumerable, d.configurable, f.name, f.length,
+      nd.configurable, nd.writable, ld.configurable, ld.writable,
+      f.call(42), f.call(null), f.call(undefined), ctor,
+    ].join(",");
+  };
+  return check(iterProto, Symbol.iterator) + "|" +
+    check(asyncIterProto, Symbol.asyncIterator);
+})()
+"#;
+        assert_eq!(
+            engine.eval_script(source).expect("descriptors"),
+            concat!(
+                "true,false,true,[Symbol.iterator],0,true,false,true,false,42,,,TypeError|",
+                "true,false,true,[Symbol.asyncIterator],0,true,false,true,false,42,,,TypeError"
+            )
+        );
+        let source = "Array.from(new Map([['a', 1]]).values()).join(',') + '|' + \
+                      [...new Set([2, 3]).values()].join(',')";
+        assert_eq!(engine.eval_script(source).expect("walk"), "1|2,3");
+        let atom = engine
+            .realm_mut()
+            .vm
+            .atoms
+            .intern("__ks_iter_impl_symbol_dispose");
+        assert!(engine.realm().vm.global_binding(atom).is_none());
     }
 }
