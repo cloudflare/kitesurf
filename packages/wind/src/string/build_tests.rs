@@ -193,7 +193,7 @@ fn templates_past_the_inline_buffer_still_copy_short_text() {
     let id = arena.short_template(&parts).expect("template");
     assert_eq!(
         arena.to_rust_string_lossy(id),
-        "<li class=\"product-1\">7</li>"
+        "<li class=\"product-17\">7</li>"
     );
     assert!(arena.is_ascii(id));
     let fill = arena.intern_latin1(&[b'x'; TEMPLATE_INLINE]);

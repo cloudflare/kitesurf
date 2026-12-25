@@ -192,7 +192,7 @@ fn latin1_case_mapping_matches_unicode_for_every_byte() {
             assert_eq!(t(&heap, out), expected, "byte {byte:#x} upper {to_upper}");
         }
     }
-    let text = s(&mut heap, "Crème brûlée à la carte — déjà vu");
+    let text = s(&mut heap, "crème brûlée à la carte — déjà vu");
     let lower = to_lower_case(&mut heap, text).expect("lower");
     assert_eq!(lower, text, "text already lowercase is unchanged");
     let mixed = s(&mut heap, "Crème déjà");

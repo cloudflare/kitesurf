@@ -343,7 +343,7 @@ fn finally_passes_its_own_outcome_through_and_waits_for_a_thenable() {
     "#;
     assert_eq!(eval_drain(&mut realm, &mut host, setup).expect("setup"), "ok");
     let out = eval_drain(&mut realm, &mut host, "out.sort().join(',')").expect("out");
-    assert_eq!(out, "e r,t6,v5");
+    assert_eq!(out, "er,t6,v5");
 }
 
 #[test]

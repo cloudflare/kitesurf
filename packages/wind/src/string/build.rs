@@ -822,7 +822,10 @@ impl StringArena {
         if len <= SHORT {
             return JsStringData::short_ascii(bytes).map(|data| self.alloc_data(data));
         }
-        Some(self.intern_known_ascii(bytes))
+        core::str::from_utf8(bytes).ok().map(|text| {
+            let data = JsStringData::from_ascii(text);
+            self.alloc_data(data)
+        })
     }
 
     /// Joins the parts of a template directly in an inline buffer when all parts are short
@@ -842,7 +845,8 @@ impl StringArena {
             return Some(StringId(u32::from(bytes[0]) + 1));
         }
         if len > SHORT {
-            return Some(self.intern_known_ascii(&bytes[..len]));
+            let text = core::str::from_utf8(&bytes[..len]).ok()?;
+            return Some(self.alloc_data(JsStringData::from_ascii(text)));
         }
         let data = JsStringData::short_ascii(&bytes[..len])?;
         Some(self.alloc_data(data))

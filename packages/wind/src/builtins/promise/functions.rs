@@ -154,8 +154,9 @@ pub(crate) fn call(vm: &mut Vm, host: Host<'_>, function: ObjectId, args: &[Valu
                 // promise that is fulfilled at once, so subscribing to it is one job and
                 // nothing else has to be allocated.
                 if let Some(handler) = pass_on.as_object()
-                    && protocol::is_intrinsic_ctor(vm, ctor)
                     && !result.is_object()
+                    && protocol::is_intrinsic_ctor(vm, ctor)
+                    && protocol::protocol_is_intact(vm)
                 {
                     let derived = state::new_promise(vm);
                     let derived_value = Value::from_object(derived);

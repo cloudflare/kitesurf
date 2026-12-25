@@ -844,7 +844,7 @@ mod tests {
         assert_i32(&deleted, &[2, 3]);
         assert_i32(&values, &[1, 9, 4]);
         let deleted = splice_dense(&mut values, 0, 0, &i32_values(&[0, 1]), 3).unwrap();
-        assert_i32(&deleted, &[]);
+        assert!(matches!(deleted, ElementsKind::Empty));
         assert_i32(&values, &[0, 1, 1, 9, 4]);
         let deleted = splice_dense(&mut values, 2, 1, &[Value::from_f64(2.5)], 5).unwrap();
         assert_i32(&deleted, &[1]);
@@ -886,29 +886,13 @@ mod tests {
     #[test]
     fn sort_default_lex_orders_short_strings_and_still_charges_long_ones() {
         let mut vm = Vm::new();
-        let input: Vec<Value> = ["b", "a", "ab", "a", "c"]
-            .iter()
-            .map(|text| string(&mut vm.heap, text))
-            .collect();
-        let mut elements = packed(&input);
+        let [a, b, c, ab, aa] = ["a", "b", "c", "ab", "aa"].map(|text| string(&mut vm.heap, text));
+        let mut elements = packed(&[b, a, ab, a, c]);
         assert!(sort_default_lex(&mut elements, &mut vm).unwrap());
-        let expected: Vec<Value> = ["a", "a", "ab", "b", "c"]
-            .iter()
-            .map(|text| string(&mut vm.heap, text))
-            .collect();
-        assert_values(&elements, &expected);
-        let long = "x".repeat(300);
-        let mut elements = packed(&[
-            string(&mut vm.heap, &long),
-            string(&mut vm.heap, "a"),
-            string(&mut vm.heap, "aa"),
-        ]);
+        assert_values(&elements, &[a, a, ab, b, c]);
+        let long = string(&mut vm.heap, &"x".repeat(300));
+        let mut elements = packed(&[long, a, aa]);
         assert!(sort_default_lex(&mut elements, &mut vm).unwrap());
-        let expected = vec![
-            string(&mut vm.heap, "a"),
-            string(&mut vm.heap, "aa"),
-            string(&mut vm.heap, &long),
-        ];
-        assert_values(&elements, &expected);
+        assert_values(&elements, &[a, aa, long]);
     }
 }

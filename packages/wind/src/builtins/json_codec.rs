@@ -353,7 +353,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                                 + self.bytes.get(pos + offset).and_then(|&b| hex_value(b))?;
                         }
                         pos += 5; value
-                    } else { pos += 2; simple_escape(escape)? }
+                    } else { pos += 1; simple_escape(escape)? }
                 }
                 0..=0x1F | 0x80..=0xFF => return None,
                 _ => { out.push(byte); pos += 1; continue; }
