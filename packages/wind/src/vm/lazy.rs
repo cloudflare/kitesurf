@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use crate::compiler::bytecode::{ChunkMark, SourceText, source_text_from_str};
-use crate::compiler::lazy_store::{LazyMemStats, LazyPolicy, compile_lazy_at};
+use crate::compiler::lazy_store::{LazyMemStats, LazyPolicy};
 use crate::error::JsError;
 use crate::value::ChunkId;
 
@@ -191,15 +191,21 @@ fn compile_script_eager(
 /// ends the loop, with the error of a compilation that failed and that nothing catches.
 #[cold]
 #[inline(never)]
-pub(super) fn lazy_op(vm: &mut Vm, lazy_id: u32, instr_pc: u32) -> bool {
+pub(super) fn lazy_op(vm: &mut Vm, _lazy_id: u32, instr_pc: u32) -> bool {
     let Some(chunk) = vm.top_frame().map(|frame| frame.chunk()) else {
         return false;
     };
-    vm.heap.strings.clear_large_view();
-    match compile_lazy_at(vm, lazy_id, chunk) {
-        Ok(()) => {
+    match vm.load_chunk(chunk) {
+        Ok(true) => {
             super::call::restart_frame(vm);
             true
+        }
+        Ok(false) => {
+            let err = crate::error::JsError::new(
+                crate::error::ErrorKind::InternalError,
+                "invalid lazy stub",
+            );
+            matches!(exception::raise_error(vm, instr_pc, err), OpResult::Caught)
         }
         Err(error) => matches!(
             exception::raise_error(vm, instr_pc, error),

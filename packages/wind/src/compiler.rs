@@ -18,6 +18,7 @@ mod function;
 mod ic_slots;
 pub mod lazy;
 pub mod lazy_store;
+pub(crate) mod lazy_table;
 mod lazy_snapshot;
 mod local_facts;
 mod module;

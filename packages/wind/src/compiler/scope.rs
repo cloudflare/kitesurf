@@ -21,6 +21,10 @@ mod early_reads;
 pub(crate) mod analysis;
 mod refscan;
 pub(crate) mod small_collections;
+pub(crate) mod snapshot;
+
+use snapshot::ScopeCache;
+pub(crate) use snapshot::ScopeSnapshot;
 
 pub(crate) use small_collections::UpvalueCache;
 
@@ -92,7 +96,7 @@ pub(crate) struct Binding {
 /// One active lexical scope belonging to a function frame.
 #[derive(Clone, Debug)]
 pub(crate) struct ScopeFrame {
-    pub bindings: SmallVec<[Binding; 8]>,
+    bindings: SmallVec<[Binding; 8]>,
     atoms: SmallVec<[Atom; 8]>,
     index: Option<FxHashMap<Atom, u32>>,
     ids: Option<FxHashMap<u32, u32>>,
@@ -102,41 +106,20 @@ pub(crate) struct ScopeFrame {
     pub simple_catch: bool,
     /// True when the frame belongs to the function whose `var`s an eval extends.
     pub own_vars: bool,
+    cache: Option<Box<ScopeCache>>,
+}
+
+pub(crate) fn retains_binding(binding: &Binding) -> bool {
+    !binding.global
+        || matches!(
+            binding.kind,
+            BindingKind::Let | BindingKind::Const | BindingKind::Class
+        )
 }
 
 const SCOPE_INDEX_THRESHOLD: usize = 12;
 
-/// Copyable snapshot of one scope frame for lazy compilation.
-#[derive(Clone, Debug)]
-pub(crate) struct ScopeSnapshot {
-    pub bindings: Vec<Binding>,
-    pub start_reg: u8,
-    pub wide_start: u16,
-    pub simple_catch: bool,
-    pub own_vars: bool,
-}
-
 impl ScopeFrame {
-    pub(crate) fn snapshot(&self, names: &[Atom]) -> ScopeSnapshot {
-        ScopeSnapshot {
-            bindings: names.iter().filter_map(|&name| self.find(name)).collect(),
-            start_reg: self.start_reg,
-            wide_start: self.wide_start,
-            simple_catch: self.simple_catch,
-            own_vars: self.own_vars,
-        }
-    }
-
-    pub(crate) fn from_snapshot(snapshot: ScopeSnapshot) -> Self {
-        let mut frame = ScopeFrame::new(snapshot.start_reg, snapshot.wide_start);
-        frame.simple_catch = snapshot.simple_catch;
-        frame.own_vars = snapshot.own_vars;
-        for binding in snapshot.bindings {
-            frame.push_binding(binding);
-        }
-        frame
-    }
-
     pub(crate) fn new(start_reg: u8, wide_start: u16) -> Self {
         Self {
             bindings: SmallVec::new(),
@@ -147,11 +130,14 @@ impl ScopeFrame {
             wide_start,
             simple_catch: false,
             own_vars: false,
+            cache: None,
         }
     }
 
     #[inline(always)]
     pub(crate) fn push_binding(&mut self, binding: Binding) {
+        assert!(!self.is_shared(), "cannot mutate shared restored scope");
+        self.cache = None;
         let slot = self.bindings.len() as u32;
         self.atoms.push(binding.atom);
         self.bindings.push(binding);
@@ -180,18 +166,40 @@ impl ScopeFrame {
         self.ids = Some(ids);
     }
 
-    pub(crate) fn mark_captured(&mut self, id: u32) -> bool {
-        let slot = if let Some(ids) = &self.ids {
-            ids.get(&id).copied()
-        } else {
-            self.find_id_slow(id)
-        };
-        let Some(slot) = slot else { return false };
-        let Some(binding) = self.bindings.get_mut(slot as usize) else {
+    pub(crate) fn update_param_slot(
+        &mut self,
+        atom: Atom,
+        reg: u8,
+        wide_slot: Option<u16>,
+    ) -> bool {
+        assert!(!self.is_shared(), "cannot mutate shared restored scope");
+        let Some(binding) = self.bindings.iter_mut().find(|b| b.atom == atom) else {
             return false;
         };
-        binding.captured = true;
+        binding.reg = reg;
+        binding.wide_slot = wide_slot;
+        self.cache = None;
         true
+    }
+
+    pub(crate) fn update_param_tdz(&mut self, atom: Atom, reg: u8, init_pos: u32) -> bool {
+        assert!(!self.is_shared(), "cannot mutate shared restored scope");
+        let Some(binding) = self.bindings.iter_mut().find(|b| b.atom == atom) else {
+            return false;
+        };
+        binding.reg = reg;
+        binding.init_pos = init_pos;
+        binding.needs_tdz = true;
+        self.cache = None;
+        true
+    }
+
+    pub(crate) fn set_owner(&mut self, owner: usize) {
+        assert!(!self.is_shared(), "cannot mutate shared restored scope");
+        for binding in &mut self.bindings {
+            binding.owner = owner;
+        }
+        self.cache = None;
     }
 
     fn find_id_slow(&self, id: u32) -> Option<u32> {
@@ -205,21 +213,6 @@ impl ScopeFrame {
             }
         }
         slot
-    }
-
-    #[inline(always)]
-    pub(crate) fn find(&self, atom: Atom) -> Option<Binding> {
-        if self.atoms.is_empty() {
-            return None;
-        }
-        if let Some(index) = &self.index {
-            return index
-                .get(&atom)
-                .and_then(|&slot| self.bindings.get(slot as usize))
-                .copied();
-        }
-        let pos = self.atoms.iter().position(|&entry| entry == atom)?;
-        self.bindings.get(pos).copied()
     }
 }
 
@@ -811,7 +804,7 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
             return None;
         }
         for (index, frame) in ctx.scopes.iter().enumerate() {
-            for binding in &frame.bindings {
+            for binding in frame.owned_bindings() {
                 if binding.atom != atom || (index == scope_idx && binding.id == candidate.id) {
                     continue;
                 }
@@ -837,7 +830,7 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
             if index == scope_idx {
                 continue;
             }
-            for binding in &frame.bindings {
+            for binding in frame.owned_bindings() {
                 if binding.atom == atom
                     && !(binding.kind == BindingKind::Catch && frame.simple_catch)
                 {

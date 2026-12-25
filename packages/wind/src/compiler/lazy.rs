@@ -18,23 +18,24 @@ pub(crate) struct LazyParentSnapshot {
     pub(crate) strict: bool,
     pub(crate) class_init: bool,
     pub(crate) super_call: bool,
-    pub(crate) scopes: Vec<crate::compiler::scope::ScopeSnapshot>,
+    pub(crate) scopes: Vec<std::sync::Arc<crate::compiler::scope::ScopeSnapshot>>,
     pub(crate) dynamic_scopes: Vec<crate::compiler::dynamic_scope::DynamicScope>,
     pub(crate) eval: crate::compiler::dynamic_scope::EvalState,
     pub(crate) const_regs: rustc_hash::FxHashMap<u8, crate::value::Value>,
+    pub(crate) const_atoms: smallvec::SmallVec<[Atom; 4]>,
     pub(crate) const_scan_done: bool,
     pub(crate) func_scope: usize,
     pub(crate) checks_uninitialized_this: bool,
     pub(crate) this_initialized: bool,
     pub(crate) prove_this_initialized: bool,
+    pub(crate) origin_shift: i64,
 }
 
 /// Compiler context for a deferred function: ancestor scopes, private names, and binding ids.
 #[derive(Clone, Debug)]
 pub struct LazyCompilerSnapshot {
-    pub(crate) parents: Vec<LazyParentSnapshot>,
+    pub(crate) parents: Vec<std::sync::Arc<LazyParentSnapshot>>,
     pub(crate) private_scopes: Vec<Vec<(Atom, Atom)>>,
-    pub(crate) const_atoms: rustc_hash::FxHashSet<Atom>,
     pub(crate) next_binding_id: u32,
 }
 

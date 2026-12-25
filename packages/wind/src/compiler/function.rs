@@ -175,6 +175,7 @@ impl<'a> Compiler<'a> {
         let result = self.compile_empty_constructor(parent, derived, fields, span);
         if result.is_err() {
             self.funcs.truncate(parent + 1);
+            self.snapshot_cache.truncate(self.funcs.len());
             self.cur = parent;
         }
         result
@@ -647,6 +648,12 @@ impl<'a> Compiler<'a> {
         put_buf(self.ctx_mut(), merged);
     }
 
+    #[cold]
+    #[inline(never)]
+    fn drop_split_prologue(&mut self) {
+        self.split_prologues.pop();
+    }
+
     #[inline(never)]
     #[optimize(size)]
     fn compile_block_body(
@@ -663,7 +670,7 @@ impl<'a> Compiler<'a> {
         let base_depth = self.ctx().scopes.len();
         if let Err(err) = self.compile_statements(body_stmts) {
             if split {
-                self.split_prologues.pop();
+                self.drop_split_prologue();
             }
             return Err(err);
         }
@@ -673,7 +680,7 @@ impl<'a> Compiler<'a> {
             || !self.ctx().ends_safely();
         if needs_return && let Err(err) = self.emit_implicit_return(is_generator, span) {
             if split {
-                self.split_prologues.pop();
+                self.drop_split_prologue();
             }
             return Err(err);
         }

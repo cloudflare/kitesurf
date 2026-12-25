@@ -153,10 +153,8 @@ fn compile_lazy_with(source: &str, policy: LazyPolicy, allow_methods: bool) -> C
     }
     let mut heap = Heap::new();
     let mut chunks = ChunkArena::new();
-    let mut store = LazyStore {
-        policy,
-        ..LazyStore::default()
-    };
+    let mut store = LazyStore::default();
+    store.policy = policy;
     let script = store.add_script(source_text_from_str(source));
     crate::compiler::compile_script_in_vm(
         &program,
@@ -176,13 +174,10 @@ fn compile_lazy_with(source: &str, policy: LazyPolicy, allow_methods: bool) -> C
         .iter()
         .enumerate()
         .skip(cursor)
-        .find_map(|(index, slot)| slot.as_ref().map(|_| index as u32))
+        .find_map(|(index, entry)| entry.is_live().then_some(index as u32))
     {
         cursor = id as usize + 1;
-        let entry = store.entries[id as usize]
-            .as_ref()
-            .map(|entry| (**entry).clone())
-            .expect("entry");
+        let entry = store.entries[id as usize].clone();
         let source_all = store.script_source(entry.script).expect("script source");
         let chunk = compile_lazy_entry(
             &mut store,
@@ -193,7 +188,7 @@ fn compile_lazy_with(source: &str, policy: LazyPolicy, allow_methods: bool) -> C
             &mut chunks,
         )
         .unwrap_or_else(|error| panic!("compile lazy entry {id}: {error}"));
-        compiled.insert(id, (entry.span.source_start, entry.span.source_end, chunk));
+        compiled.insert(id, (entry.source_start, entry.source_end, chunk));
     }
     CompiledLazy {
         atoms,
@@ -261,18 +256,18 @@ fn entry_count(source: &str, policy: LazyPolicy) -> usize {
         .store
         .entries
         .iter()
-        .flatten()
+        .filter(|entry| entry.is_live())
         .count()
 }
 
 fn any_plan_descs(source: &str, predicate: impl Fn(u32) -> bool) -> bool {
     let compiled = compile_lazy(source, force());
-    compiled
-        .store
+    let store = &compiled.store;
+    store
         .entries
         .iter()
-        .flatten()
-        .any(|entry| predicate(entry.span.source_start) && !entry.plan.descs.is_empty())
+        .filter(|entry| entry.is_live())
+        .any(|entry| predicate(entry.source_start) && !store.plan_descs_of(entry).is_empty())
 }
 
 #[test]
@@ -437,7 +432,7 @@ fn snapshots_hold_only_the_names_a_function_mentions() {
     };
     let nested = |count: usize| -> u64 {
         let mut compiled = compile_lazy(&siblings(count), force());
-        let entry = compiled.store.entries[0].clone().expect("entry");
+        let entry = compiled.store.entries[0].clone();
         let source = compiled.store.script_source(entry.script).expect("source");
         compile_lazy_entry(
             &mut compiled.store,
@@ -537,13 +532,12 @@ fn lazy_plan_miss_is_reported() {
         .entries
         .iter()
         .enumerate()
-        .find_map(|(index, slot)| {
-            let entry = slot.as_ref()?;
-            (entry.span.source_start == f_start).then_some(index as u32)
+        .find_map(|(index, entry)| {
+            (entry.is_live() && entry.source_start == f_start).then_some(index as u32)
         })
         .expect("entry");
-    let mut entry = (*compiled.store.entries[id as usize].as_ref().expect("entry")).clone();
-    entry.plan = LazyPlan::default();
+    let mut entry = compiled.store.entries[id as usize].clone();
+    entry.plan_len = 0;
     let source_all = compiled.store.script_source(entry.script).expect("source");
     let error = compile_lazy_entry(
         &mut compiled.store,
@@ -571,8 +565,8 @@ fn lazy_plans_skip_shadowed_locals_and_nested_arguments() {
             .store
             .entries
             .iter()
-            .flatten()
-            .all(|entry| entry.plan.pairs.is_empty())
+            .filter(|entry| entry.is_live())
+            .all(|entry| entry.plan_len == 0)
     );
     let source = "function outer(a) { \
                   return () => { return function () { return arguments.length } } }";
@@ -582,8 +576,8 @@ fn lazy_plans_skip_shadowed_locals_and_nested_arguments() {
             .store
             .entries
             .iter()
-            .flatten()
-            .all(|entry| entry.plan.pairs.is_empty())
+            .filter(|entry| entry.is_live())
+            .all(|entry| entry.plan_len == 0)
     );
 }
 
@@ -596,11 +590,11 @@ fn lazy_store_reuses_released_entry_and_script_slots() {
         .entries
         .iter()
         .enumerate()
-        .find_map(|(index, slot)| slot.as_ref().map(|_| index as u32))
+        .find_map(|(index, entry)| entry.is_live().then_some(index as u32))
         .expect("entry");
     let entry = compiled.store.take_entry(entry_id).expect("take");
     compiled.store.free_entry(entry_id);
-    let reused = compiled.store.add_entry(*entry);
+    let reused = compiled.store.add_entry(entry);
     assert_eq!(reused, entry_id);
 }
 
@@ -722,4 +716,66 @@ const dyn = new Function('p', '{pad} return p + 1');
         "5,5,60,7"
     );
     assert!(engine.realm().vm.lazy_run_stats().1 >= 4);
+}
+
+#[test]
+fn lazy_store_trim_compacts_dead_plans_and_reuses_slots() {
+    let mut store = LazyStore::default();
+    let script = store.add_script(source_text_from_str("x"));
+    let mut expected = Vec::new();
+    for i in 0..2_000u32 {
+        let ids = [i, i + 1];
+        let descs = [
+            UpvalueDesc {
+                is_local: true,
+                index: (i % 256) as u16,
+            },
+            UpvalueDesc {
+                is_local: false,
+                index: 1,
+            },
+        ];
+        let (plan_start, plan_len) = store.push_plan(&ids, &descs);
+        let entry = LazyEntry {
+            script,
+            source_start: i,
+            source_end: i + 1,
+            name: Atom::INVALID,
+            inferred_name: Atom::INVALID,
+            compiler: None,
+            plan_start,
+            chunk_flags: 0,
+            ctx_bits: 0,
+            length: 0,
+            param_count: 0,
+            plan_len,
+            priv_idx: 0,
+        };
+        let id = store.add_entry(entry);
+        assert_eq!(id, i);
+        expected.push((ids, descs));
+    }
+    let before = store.live_bytes();
+    for id in 0..1_500 {
+        store.forget(id);
+    }
+    store.trim();
+    assert!(store.live_bytes() < before);
+    for (id, (ids, descs)) in expected.iter().enumerate().skip(1_500) {
+        let entry = store.entry(id as u32).expect("surviving entry");
+        assert_eq!(store.plan_descs_of(entry), &descs[..]);
+        let plan = store.plan_for(entry);
+        let pairs: Vec<(u32, u16)> = ids
+            .iter()
+            .enumerate()
+            .map(|(index, &id)| (id, index as u16))
+            .collect();
+        assert_eq!(plan.pairs, pairs);
+        assert_eq!(plan.descs, descs[..].to_vec());
+    }
+    for id in 1_500..2_000 {
+        store.forget(id);
+    }
+    store.trim();
+    assert_eq!(store.live_bytes(), 0);
 }
