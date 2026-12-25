@@ -1,0 +1,377 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bernardo Pereira <bpereira@cloudflare.com>
+Date: Fri, 25 Dec 2026 05:56:31 +0000
+Subject: [PATCH] Keep up to three relevant attributes inline and share the
+ sibling hash probe
+
+RelevantAttributes allocated a ThinVec for every element with two or more relevant
+attributes (5354 allocs / 214KB churn on wave-rfc9110). Hold up to three names
+inline and spill to a ThinVec only on the fourth.
+
+match_revalidation_slice created its prev_sibling_hash per bucket, so a + combinator
+prefilter re-walked prev_sibling_element once per bucket and per origin. Thread one
+Option<u32> from match_revalidation_selectors through every bucket.
+
+StyleBloom::insert_parents_recovering_slow popped one element per level, each with its
+own slice check and truncate. The popped hashes are the tail of pushed_hashes, so one
+truncate plus one removal loop replaces the pop loop.
+
+Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
+---
+ bloom.rs        |  20 ++++++---
+ selector_map.rs | 106 ++++++++++++++++++++++++++++++++++++++++++------
+ stylist.rs      |  53 ++++++++++++++++--------
+ 3 files changed, 145 insertions(+), 34 deletions(-)
+
+diff --git a/bloom.rs b/bloom.rs
+index 222868f..0226889 100644
+--- a/bloom.rs
++++ b/bloom.rs
+@@ -382,11 +382,21 @@ impl<E: TElement> StyleBloom<E> {
+         // there's one element, it must be the root -> depth zero.
+         let mut current_depth = self.elements.len() - 1;
+
+-        // If the filter represents an element too deep in the dom, we need to
+-        // pop ancestors.
+-        while current_depth > element_depth - 1 {
+-            self.pop().expect("Emilio is bad at math");
+-            current_depth -= 1;
++        // If the filter represents an element too deep in the dom, we need to pop
++        // ancestors. The hashes of every popped element are the tail of
++        // `pushed_hashes`, so one truncate plus one removal loop replaces a `pop()`
++        // per level.
++        if self.elements.len() > element_depth {
++            let kept = element_depth;
++            let popped = self.elements.get(kept..).unwrap_or(&[]);
++            let removed: usize = popped.iter().map(|e| e.num_hashes).sum();
++            let kept_hashes = self.pushed_hashes.len().saturating_sub(removed);
++            for hash in self.pushed_hashes.get(kept_hashes..).unwrap_or(&[]) {
++                self.filter.remove_hash(*hash);
++            }
++            self.pushed_hashes.truncate(kept_hashes);
++            self.elements.truncate(kept);
++            current_depth = kept.saturating_sub(1);
+         }
+
+         // Now let's try to find a common parent in the bloom filter chain,
+diff --git a/selector_map.rs b/selector_map.rs
+index 8b8d9f1..4e58c76 100644
+--- a/selector_map.rs
++++ b/selector_map.rs
+@@ -40,16 +40,23 @@ pub struct PrecomputedHasher {
+
+ /// The attribute names of an element that participated in revalidation.
+ ///
+-/// Most elements have at most one relevant attribute, so keep it inline rather
+-/// than allocating a ThinVec for every revalidation result.
++/// Most elements have at most a few relevant attributes, so keep them inline
++/// rather than allocating a ThinVec for every revalidation result.
+ #[derive(Debug, Default)]
+ pub struct RelevantAttributes(RelevantAttributesInner);
+
++/// Number of attribute names held inline before spilling to a `ThinVec`.
++const RELEVANT_ATTRIBUTES_INLINE: usize = 3;
++
+ #[derive(Debug, Default)]
+ enum RelevantAttributesInner {
+     #[default]
+     Empty,
+     One(LocalName),
++    Few {
++        names: [Option<LocalName>; RELEVANT_ATTRIBUTES_INLINE],
++        len: u8,
++    },
+     Many(thin_vec::ThinVec<LocalName>),
+ }
+
+@@ -65,10 +72,31 @@ impl RelevantAttributes {
+                 if existing == name {
+                     return;
+                 }
+-                let mut many = thin_vec::ThinVec::with_capacity(2);
+-                many.push(existing.clone());
+-                many.push(name.clone());
+-                self.0 = RelevantAttributesInner::Many(many);
++                let first = existing.clone();
++                self.0 = RelevantAttributesInner::Few {
++                    names: [Some(first), Some(name.clone()), None],
++                    len: 2,
++                };
++            },
++            RelevantAttributesInner::Few {
++                ref mut names,
++                ref mut len,
++            } => {
++                let count = (*len as usize).min(RELEVANT_ATTRIBUTES_INLINE);
++                for slot in names.iter().take(count) {
++                    if slot.as_ref() == Some(name) {
++                        return;
++                    }
++                }
++                if count < RELEVANT_ATTRIBUTES_INLINE {
++                    if let Some(slot) = names.get_mut(count) {
++                        *slot = Some(name.clone());
++                        *len = (count + 1) as u8;
++                        return;
++                    }
++                }
++                let spilled = Self::spill_few(names, name);
++                self.0 = RelevantAttributesInner::Many(spilled);
+             },
+             RelevantAttributesInner::Many(ref mut many) => {
+                 if !many.contains(name) {
+@@ -77,6 +105,35 @@ impl RelevantAttributes {
+             },
+         }
+     }
++
++    /// The names held inline by a `Few` variant, in insertion order.
++    #[inline]
++    fn inline_names(&self) -> &[Option<LocalName>] {
++        match self.0 {
++            RelevantAttributesInner::Few { ref names, len } => {
++                let count = (len as usize).min(RELEVANT_ATTRIBUTES_INLINE);
++                names.get(..count).unwrap_or(&[])
++            },
++            _ => &[],
++        }
++    }
++
++    /// Cold path: move the inline names into a `ThinVec` once a fourth arrives.
++    #[cold]
++    #[inline(never)]
++    fn spill_few(
++        names: &[Option<LocalName>; RELEVANT_ATTRIBUTES_INLINE],
++        name: &LocalName,
++    ) -> thin_vec::ThinVec<LocalName> {
++        let mut many = thin_vec::ThinVec::with_capacity(RELEVANT_ATTRIBUTES_INLINE + 1);
++        for slot in names {
++            if let Some(existing) = slot {
++                many.push(existing.clone());
++            }
++        }
++        many.push(name.clone());
++        many
++    }
+ }
+
+ impl PartialEq for RelevantAttributes {
+@@ -84,6 +141,9 @@ impl PartialEq for RelevantAttributes {
+         match (&self.0, &other.0) {
+             (RelevantAttributesInner::Empty, RelevantAttributesInner::Empty) => true,
+             (RelevantAttributesInner::One(a), RelevantAttributesInner::One(b)) => a == b,
++            (RelevantAttributesInner::Few { .. }, RelevantAttributesInner::Few { .. }) => {
++                self.inline_names() == other.inline_names()
++            },
+             (RelevantAttributesInner::Many(a), RelevantAttributesInner::Many(b)) => a == b,
+             _ => false,
+         }
+@@ -1241,6 +1301,7 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+         element: E,
+         matching_context: &mut MatchingContext<E::Impl>,
+         selectors_matched: &mut SmallBitVec,
++        prev_sibling_hash: &mut Option<u32>,
+     ) {
+         // The filter is loop-invariant: hoist it so the common path pays no
+         // `Option` test per entry.
+@@ -1250,10 +1311,10 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+                 element,
+                 matching_context,
+                 selectors_matched,
++                prev_sibling_hash,
+             );
+             return;
+         };
+-        let mut prev_sibling_hash = None;
+         for entry in bucket {
+             // Only selectors with a pseudo-element part have a non-zero offset,
+             // and those cannot be rejected by the ancestor bloom filter here.
+@@ -1261,7 +1322,7 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+                 selectors_matched.push(false);
+                 continue;
+             }
+-            if !entry.sibling_may_match(element, &mut prev_sibling_hash) {
++            if !entry.sibling_may_match(element, prev_sibling_hash) {
+                 selectors_matched.push(false);
+                 continue;
+             }
+@@ -1277,10 +1338,10 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+         element: E,
+         matching_context: &mut MatchingContext<E::Impl>,
+         selectors_matched: &mut SmallBitVec,
++        prev_sibling_hash: &mut Option<u32>,
+     ) {
+-        let mut prev_sibling_hash = None;
+         for entry in bucket {
+-            if !entry.sibling_may_match(element, &mut prev_sibling_hash) {
++            if !entry.sibling_may_match(element, prev_sibling_hash) {
+                 selectors_matched.push(false);
+                 continue;
+             }
+@@ -1303,6 +1364,7 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+         relevant_attributes: &mut RelevantAttributes,
+         matching_context: &mut MatchingContext<E::Impl>,
+         selectors_matched: &mut SmallBitVec,
++        prev_sibling_hash: &mut Option<u32>,
+     ) {
+         let mask = self.non_empty_mask;
+         if mask == 0 {
+@@ -1316,6 +1378,7 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+                     element,
+                     matching_context,
+                     selectors_matched,
++                    prev_sibling_hash,
+                 )
+             };
+         }
+@@ -1338,6 +1401,7 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+                 quirks_mode,
+                 matching_context,
+                 selectors_matched,
++                prev_sibling_hash,
+             );
+         }
+
+@@ -1348,6 +1412,7 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+                 relevant_attributes,
+                 matching_context,
+                 selectors_matched,
++                prev_sibling_hash,
+             );
+         }
+
+@@ -1385,6 +1450,7 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+         quirks_mode: QuirksMode,
+         matching_context: &mut MatchingContext<E::Impl>,
+         selectors_matched: &mut SmallBitVec,
++        prev_sibling_hash: &mut Option<u32>,
+     ) {
+         let check_bloom = quirks_mode != QuirksMode::Quirks;
+         if let Some(classes) = facts.class_slice {
+@@ -1398,6 +1464,7 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+                         element,
+                         matching_context,
+                         selectors_matched,
++                        prev_sibling_hash,
+                     );
+                 }
+             }
+@@ -1408,6 +1475,7 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+                 quirks_mode,
+                 matching_context,
+                 selectors_matched,
++                prev_sibling_hash,
+             );
+         }
+     }
+@@ -1419,6 +1487,7 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+         relevant_attributes: &mut RelevantAttributes,
+         matching_context: &mut MatchingContext<E::Impl>,
+         selectors_matched: &mut SmallBitVec,
++        prev_sibling_hash: &mut Option<u32>,
+     ) {
+         element.each_attr_name(|name| {
+             if !map.attr_bloom_may_match(name) {
+@@ -1426,7 +1495,13 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+             }
+             if let Some(v) = map.attribute_hash.get(name) {
+                 relevant_attributes.push(name);
+-                Self::match_revalidation_slice(v, element, matching_context, selectors_matched);
++                Self::match_revalidation_slice(
++                    v,
++                    element,
++                    matching_context,
++                    selectors_matched,
++                    prev_sibling_hash,
++                );
+             }
+         });
+     }
+@@ -1439,6 +1514,7 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+         quirks_mode: QuirksMode,
+         matching_context: &mut MatchingContext<E::Impl>,
+         selectors_matched: &mut SmallBitVec,
++        prev_sibling_hash: &mut Option<u32>,
+     ) {
+         let check_bloom = quirks_mode != QuirksMode::Quirks;
+         element.each_class(|class| {
+@@ -1446,7 +1522,13 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+                 return;
+             }
+             if let Some(v) = map.class_hash.get(class, quirks_mode) {
+-                Self::match_revalidation_slice(v, element, matching_context, selectors_matched);
++                Self::match_revalidation_slice(
++                    v,
++                    element,
++                    matching_context,
++                    selectors_matched,
++                    prev_sibling_hash,
++                );
+             }
+         });
+     }
+diff --git a/stylist.rs b/stylist.rs
+index 517b92b..4f8919a 100644
+--- a/stylist.rs
++++ b/stylist.rs
+@@ -2062,24 +2062,43 @@ impl Stylist {
+             || (check_ua && ua_data.selectors_for_cache_revalidation.has_id_bucket());
+         let facts = RuleHashTargetFacts::read_for_revalidation(&element, may_match_id);
+
++        // The previous-sibling hash only depends on the element, so every origin and
++        // bucket shares one `prev_sibling_element` walk instead of repeating it.
++        let mut prev_sibling_hash = None;
++
+         // Same order as `iter_origins`: author, user, then user agent.
+-        for (data, check) in [
+-            (author_data, check_author),
+-            (user_data, check_user),
+-            (ua_data, check_ua),
+-        ] {
+-            if !check {
+-                continue;
+-            }
+-            data.selectors_for_cache_revalidation
+-                .match_revalidation_buckets(
+-                    element,
+-                    &facts,
+-                    self.quirks_mode,
+-                    &mut relevant_attributes,
+-                    &mut matching_context,
+-                    &mut *selectors_matched,
+-                );
++        if check_author {
++            author_data.selectors_for_cache_revalidation.match_revalidation_buckets(
++                element,
++                &facts,
++                self.quirks_mode,
++                &mut relevant_attributes,
++                &mut matching_context,
++                &mut *selectors_matched,
++                &mut prev_sibling_hash,
++            );
++        }
++        if check_user {
++            user_data.selectors_for_cache_revalidation.match_revalidation_buckets(
++                element,
++                &facts,
++                self.quirks_mode,
++                &mut relevant_attributes,
++                &mut matching_context,
++                &mut *selectors_matched,
++                &mut prev_sibling_hash,
++            );
++        }
++        if check_ua {
++            ua_data.selectors_for_cache_revalidation.match_revalidation_buckets(
++                element,
++                &facts,
++                self.quirks_mode,
++                &mut relevant_attributes,
++                &mut matching_context,
++                &mut *selectors_matched,
++                &mut prev_sibling_hash,
++            );
+         }
+
+         result
