@@ -35,6 +35,36 @@ pub(crate) fn closure_chunk_of_id(vm: &Vm, id: ObjectId) -> Option<ChunkId> {
     closure_chunk(header)
 }
 
+/// Direct-mapped cache of single-upvalue `ClosureData` slots (`env = None, home = None`).
+/// Stamped with `heap.gc_count()` so freed `UpvalId` or `ClosureData` ids never false-hit.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SingleClosureCache {
+    gc_count: u64,
+    entries: [u64; 8],
+}
+
+impl SingleClosureCache {
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(always)]
+    pub(super) fn get(&mut self, gc_count: u64, upval: UpvalId) -> Option<u32> {
+        if self.gc_count != gc_count {
+            self.gc_count = gc_count;
+            self.entries = [0; 8];
+            return None;
+        }
+        let raw = upval.raw();
+        let packed = self.entries[(raw as usize) & 7];
+        (packed as u32 == raw).then_some((packed >> 32) as u32)
+    }
+
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(always)]
+    pub(super) fn put_same_epoch(&mut self, upval: UpvalId, data_idx: u32) {
+        let raw = upval.raw();
+        self.entries[(raw as usize) & 7] = u64::from(raw) | (u64::from(data_idx) << 32);
+    }
+}
+
 /// One open upvalue cell pointing at a live register slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpenUpvalue {
@@ -199,19 +229,25 @@ pub(crate) fn set_closure_home(vm: &mut Vm, closure: Value, home: Value) {
         return;
     }
     let index = header.payload as u32;
-    if index == 0 {
-        let new_index = vm.heap.alloc_closure(ClosureData {
+    let data = if index == 0 {
+        ClosureData {
             env: None,
             upvalues: Vec::new(),
             home: Some(home),
-        });
-        vm.heap
-            .set_payload(closure, closure_payload(new_index, closure_chunk(header)));
-        return;
-    }
-    if let Some(mut data) = vm.heap.closures.get_raw_mut(index) {
-        data.home = Some(home);
-    }
+        }
+    } else {
+        let Some(existing) = vm.heap.closures.get_raw(index) else {
+            return;
+        };
+        ClosureData {
+            env: existing.env,
+            upvalues: existing.upvalues.clone(),
+            home: Some(home),
+        }
+    };
+    let new_index = vm.heap.alloc_closure(data);
+    vm.heap
+        .set_payload(closure, closure_payload(new_index, closure_chunk(header)));
 }
 
 /// `GetSuperBase` of the running function: undefined without a `[[HomeObject]]`, otherwise

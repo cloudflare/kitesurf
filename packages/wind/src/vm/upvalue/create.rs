@@ -179,7 +179,18 @@ fn finish_closure_fast(
                 &mut vm.open_for_slot,
                 slot,
             )?;
-            alloc_closure_data_one(&mut vm.heap, upval, home)
+            if home.is_none() {
+                let gc_count = vm.heap.gc_count();
+                if let Some(cached) = vm.single_closure_cache.get(gc_count, upval) {
+                    cached
+                } else {
+                    let raw = alloc_closure_data_one(&mut vm.heap, upval, None);
+                    vm.single_closure_cache.put_same_epoch(upval, raw);
+                    raw
+                }
+            } else {
+                alloc_closure_data_one(&mut vm.heap, upval, home)
+            }
         }
         CapturePlan::Empty => match home {
             Some(home) => alloc_empty_home_closure(&mut vm.heap, home),

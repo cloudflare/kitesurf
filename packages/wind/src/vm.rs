@@ -178,14 +178,12 @@ pub(crate) fn sign_extend_24(value: u32) -> i64 {
 #[inline(never)]
 pub(crate) fn new_object(vm: &mut Vm, bx: u16) -> Value {
     let class = SlabClass::from_u8((bx >> 13) as u8).unwrap_or(SlabClass::Class0);
-    let shape = ShapeId(u32::from(bx & 0x0FFF));
-    if shape == ShapeId::EMPTY {
-        return Value::from_object(vm.alloc_ordinary_empty(class, vm.intrinsics.object_proto));
+    let extra = usize::from(bx & 0x0FFF);
+    let id = vm.alloc_ordinary_empty(class, vm.intrinsics.object_proto);
+    if extra > 0 {
+        vm.heap.reserve_outside_exact(id, extra);
     }
-    let mut header = ObjHeader::new(ObjectKind::Ordinary);
-    header.shape = shape;
-    header.proto = vm.intrinsics.object_proto;
-    Value::from_object(vm.rooted_alloc_object(class, header))
+    Value::from_object(id)
 }
 
 /// Result of one `run_u32` invocation.
@@ -329,6 +327,7 @@ pub struct Vm {
     pub open_upvals: Vec<OpenUpvalue>,
     pub open_upvals_top: u32,
     pub open_for_slot: Vec<Option<UpvalId>>,
+    pub(crate) single_closure_cache: upvalue::SingleClosureCache,
     pub natives: Vec<NativeFn>,
     pub native_objects: Vec<Value>,
     pub host_roots: HostRoots,
@@ -419,6 +418,7 @@ impl Vm {
             open_upvals: Vec::new(),
             open_upvals_top: 0,
             open_for_slot: Vec::new(),
+            single_closure_cache: upvalue::SingleClosureCache::default(),
             natives: Vec::new(),
             native_objects: Vec::new(),
             host_roots: HostRoots::default(),

@@ -212,6 +212,7 @@ fn empty_placeholder() -> Vm {
         open_upvals: Vec::new(),
         open_upvals_top: 0,
         open_for_slot: Vec::new(),
+        single_closure_cache: super::upvalue::SingleClosureCache::default(),
         natives: Vec::new(),
         native_objects: Vec::new(),
         host_roots: super::HostRoots::default(),

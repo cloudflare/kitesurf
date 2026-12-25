@@ -368,20 +368,40 @@ fn add_outside(
     value: Value,
     defines: bool,
 ) -> bool {
-    let header = vm.heap.header(id);
-    let checked = FLAG_EXTENSIBLE | FLAG_IS_PROTO;
-    let plain =
-        header.kind == ObjectKind::Ordinary || (header.kind == ObjectKind::Array && !defines);
-    if header.shape != cache.shape || header.flags & checked != FLAG_EXTENSIBLE || !plain {
+    let base = id.raw() as usize;
+    let Some(&[first, second]) = vm.heap.cells.get(base..).and_then(|s| s.first_chunk::<2>())
+    else {
+        return false;
+    };
+    let word0 = first[0];
+    let word3 = second[1];
+    let kind = ((word3 >> 16) & 0xFF) as u8;
+    let checked = u64::from(FLAG_EXTENSIBLE | FLAG_IS_PROTO);
+    let plain = kind == ObjectKind::Ordinary as u8 || (kind == ObjectKind::Array as u8 && !defines);
+    if word0 as u32 != cache.shape.0 || word3 & checked != u64::from(FLAG_EXTENSIBLE) || !plain {
         return false;
     }
-    if !defines && !may_add(vm, header.proto, cache.atom) {
+    if !defines && !may_add(vm, ObjectId::from_raw((word0 >> 32) as u32), cache.atom) {
         return false;
     }
-    if write_own_slot(vm, id, cache.aux_meta() as u16, value).is_err() {
+    let offset = cache.aux_meta() as u16;
+    let inline_cap = ((word3 >> 24) & 0xFF) as u16;
+    let next_shape = ShapeId(cache.slot_or_pic());
+    if word3 & u64::from(FLAG_CLEAN) == 0
+        && let Some(index) = offset.checked_sub(inline_cap)
+        && let Some(buffer) = OverflowId::from_raw((first[1] >> 32) as u32)
+        && usize::from(index) < buffer.room()
+        && vm.heap.set_outside_at(buffer, u32::from(index), value)
+    {
+        if let Some(cell) = vm.heap.cells.get_mut(base) {
+            cell[0] = (word0 & 0xFFFF_FFFF_0000_0000) | u64::from(next_shape.0);
+        }
+        return true;
+    }
+    if write_own_slot(vm, id, offset, value).is_err() {
         return false;
     }
-    vm.heap.set_shape(id, ShapeId(cache.slot_or_pic()));
+    vm.heap.set_shape(id, next_shape);
     true
 }
 

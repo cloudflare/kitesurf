@@ -671,8 +671,18 @@ fn verify_instruction(
         }
         Opcode::NewObject => {
             check_reg(a, max)?;
-            if decode_bx(word) >> 13 > 4 {
+            let bx = decode_bx(word);
+            let class = bx >> 13;
+            if class > 4 {
                 return Err(invalid("invalid NewObject slab class"));
+            }
+            let extra = bx & 0x0FFF;
+            if extra > 0
+                && (class != 4
+                    || bx & crate::heap::NEW_OBJECT_LEARN != 0
+                    || extra > crate::shape::MAX_NAMED_SHAPE_PROPS)
+            {
+                return Err(invalid("invalid NewObject overflow reservation"));
             }
         }
         Opcode::LtJmpFalseImm | Opcode::LeJmpFalseImm | Opcode::EqJmpFalseImm => {

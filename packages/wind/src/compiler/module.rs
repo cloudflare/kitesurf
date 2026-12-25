@@ -670,19 +670,17 @@ impl<'a> Compiler<'a> {
             _ => 1,
         };
         let key_count: usize = entries.iter().map(expected).sum();
-        let class = if key_count == 0 {
-            2u16
-        } else if key_count <= 2 {
-            1
-        } else if key_count <= 4 {
-            2
-        } else if key_count <= 6 {
-            3
-        } else {
-            4
+        let class = match key_count {
+            0 | 3..=4 => 2u16,
+            1..=2 => 1,
+            5..=6 => 3,
+            _ => 4,
         };
+        let extra = key_count
+            .saturating_sub(8)
+            .min(usize::from(crate::shape::MAX_NAMED_SHAPE_PROPS)) as u16;
         let learn = u16::from(key_count <= 2) * crate::heap::NEW_OBJECT_LEARN;
-        let bx = (class << 13) | learn;
+        let bx = (class << 13) | learn | extra;
         self.emit_abx(Opcode::NewObject, dst, bx, span);
         for &prop_id in entries {
             self.emit_object_prop(dst, prop_id, span)?;

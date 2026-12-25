@@ -51,6 +51,7 @@ impl Clone for Vm {
             open_upvals: self.open_upvals.clone(),
             open_upvals_top: self.open_upvals_top,
             open_for_slot: self.open_for_slot.clone(),
+            single_closure_cache: super::upvalue::SingleClosureCache::default(),
             natives: self.natives.clone(),
             native_objects: self.native_objects.clone(),
             host_roots: self.host_roots.clone(),
