@@ -422,6 +422,25 @@ fn dispatch_pointer_event_on(
         .unwrap_or(true)
 }
 
+fn ensure_keyboard_event_location_constants(vm: &mut Vm, host: &mut WaveWindHost) {
+    let Some(global) = vm.global_object else {
+        return;
+    };
+    let global_val = Value::from_object(global);
+    let Some(ctor) = js_prop(vm, host, global_val, "KeyboardEvent") else {
+        return;
+    };
+    let defined = js_prop(vm, host, ctor, "DOM_KEY_LOCATION_STANDARD")
+        .is_some_and(|value| !value.is_undefined());
+    if defined {
+        return;
+    }
+    set_event_int(vm, host, ctor, "DOM_KEY_LOCATION_STANDARD", 0);
+    set_event_int(vm, host, ctor, "DOM_KEY_LOCATION_LEFT", 1);
+    set_event_int(vm, host, ctor, "DOM_KEY_LOCATION_RIGHT", 2);
+    set_event_int(vm, host, ctor, "DOM_KEY_LOCATION_NUMPAD", 3);
+}
+
 fn dispatch_keyboard_event_on(
     vm: &mut Vm,
     host: &mut WaveWindHost,
@@ -430,6 +449,7 @@ fn dispatch_keyboard_event_on(
     data: &KeyboardEventData<'_>,
 ) -> bool {
     ensure_inline_handlers_for_event(vm, host, target, event_type);
+    ensure_keyboard_event_location_constants(vm, host);
     let target_val = crate::state::with_state_mut(|state| state.wrap_node(vm, target));
     let event =
         crate::web_apis::create_event_obj(vm, host, "KeyboardEvent", event_type, true, true);

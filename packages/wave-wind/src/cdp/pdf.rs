@@ -4,7 +4,7 @@
 
 use std::panic::{self, AssertUnwindSafe};
 
-use wave_dom::{Damage, Document, Viewport};
+use wave_dom::{Damage, Document};
 use wave_layout::box_tree::BoxKind;
 use wave_layout::fragment::{Fragment, FragmentTree};
 use wave_layout::geometry::PhysicalRect;
@@ -242,9 +242,11 @@ fn record_pdf_page(page: &mut WavePage, planned: &PlannedPage) -> Vec<u8> {
         .ensure_visible_inline_shaped(&page.doc, &mut page.text);
     let mut sink = Ksc0Sink::new(width, stripe_h, false);
     sink.set_render_region(top_y, stripe_h);
-    let mut clip = PhysicalRect::default();
-    clip.width = width as f32;
-    clip.height = (bottom - top) as f32;
+    let clip = PhysicalRect {
+        width: width as f32,
+        height: (bottom - top) as f32,
+        ..PhysicalRect::default()
+    };
     let fragments = page.layout.fragments();
     let scroll = page.layout.scroll();
     page.paint.set_omit_background(true);

@@ -15,6 +15,7 @@ mod input;
 mod json;
 pub(crate) mod mutations;
 pub(crate) mod paint;
+pub(crate) mod pdf;
 mod runtime;
 #[cfg(test)]
 mod tests;

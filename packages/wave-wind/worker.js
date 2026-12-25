@@ -123,18 +123,95 @@ function tagAttrs(tag) {
   return attrs;
 }
 
+const CSS_URL_RE = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s]+))\s*\)/gi;
+const CSS_IMPORT_RE =
+  /@import\s+(?:url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s]+))\s*\)|"([^"]*)"|'([^']*)')/gi;
+const FONT_EXT_RE = /\.(?:woff2?|ttf|otf|eot)$/i;
+
+function fontFaceRanges(css) {
+  const ranges = [];
+  for (const m of css.matchAll(/@font-face\s*\{/gi)) {
+    const start = m.index ?? 0;
+    const open = css.indexOf("{", start);
+    let depth = 0;
+    let end = css.length;
+    for (let i = open; i < css.length; i++) {
+      const ch = css[i];
+      if (ch === "{") depth++;
+      else if (ch === "}") {
+        depth--;
+        if (depth === 0) {
+          end = i;
+          break;
+        }
+      }
+    }
+    ranges.push([start, end]);
+  }
+  return ranges;
+}
+
+function cssUrlKind(raw, inFontFace) {
+  if (inFontFace) return "Font";
+  if (/^data:font\//i.test(raw)) return "Font";
+  try {
+    if (FONT_EXT_RE.test(new URL(raw, "http://kitesurf.local/").pathname)) return "Font";
+  } catch {}
+  return "Image";
+}
+
+function scanCssUrls(css, push) {
+  const fontRanges = fontFaceRanges(css);
+  const inFontFace = (index) => fontRanges.some(([s, e]) => index >= s && index <= e);
+  const importSpans = [];
+  for (const m of css.matchAll(CSS_IMPORT_RE)) {
+    const index = m.index ?? 0;
+    importSpans.push([index, index + m[0].length]);
+    push(m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[5] ?? "", "Stylesheet", "no-cors");
+  }
+  const inImport = (index) => importSpans.some(([s, e]) => index >= s && index <= e);
+  for (const m of css.matchAll(CSS_URL_RE)) {
+    const index = m.index ?? 0;
+    if (inImport(index)) continue;
+    const raw = m[1] ?? m[2] ?? m[3] ?? "";
+    push(raw, cssUrlKind(raw, inFontFace(index)), "no-cors");
+  }
+}
+
+function decodeDataUrl(url) {
+  if (!/^data:/i.test(url)) return null;
+  const comma = url.indexOf(",");
+  if (comma < 0) return null;
+  const meta = url.slice(5, comma);
+  const data = url.slice(comma + 1);
+  const contentType = meta.split(";")[0].trim() || "application/octet-stream";
+  try {
+    const bytes = /;base64(?:;|$)/i.test(meta)
+      ? base64ToBytes(data)
+      : enc.encode(decodeURIComponent(data));
+    return { contentType, bytes };
+  } catch {
+    return null;
+  }
+}
+
 function scanSubresources(html, baseUrl) {
   const out = [];
   const seen = new Set();
   const push = (raw, kind, cors) => {
-    if (!raw) return;
+    const value = String(raw ?? "").trim();
+    if (!value) return;
     let url;
-    try {
-      url = new URL(raw, baseUrl).href;
-    } catch {
-      return;
+    if (/^data:/i.test(value)) {
+      url = value;
+    } else {
+      try {
+        url = new URL(value, baseUrl).href;
+      } catch {
+        return;
+      }
     }
-    if (!/^https?:/i.test(url)) return;
+    if (!/^https?:/i.test(url) && !/^data:/i.test(url)) return;
     const key = `${kind}:${url}:${cors}`;
     if (seen.has(key)) return;
     seen.add(key);
@@ -148,8 +225,27 @@ function scanSubresources(html, baseUrl) {
   for (const m of html.matchAll(/<link\b[^>]*>/gi)) {
     const attrs = tagAttrs(m[0]);
     const rel = (attrs.get("rel") || "").toLowerCase().split(/\s+/);
-    if (!rel.includes("stylesheet") || !attrs.has("href")) continue;
-    push(attrs.get("href"), "Stylesheet", attrs.has("crossorigin") ? "cors" : "no-cors");
+    if (!attrs.has("href")) continue;
+    if (rel.includes("stylesheet")) {
+      push(attrs.get("href"), "Stylesheet", attrs.has("crossorigin") ? "cors" : "no-cors");
+      continue;
+    }
+    if (!rel.includes("preload")) continue;
+    const as = (attrs.get("as") || "").toLowerCase();
+    const cors = attrs.has("crossorigin") ? "cors" : "no-cors";
+    if (as === "font") push(attrs.get("href"), "Font", cors);
+    else if (as === "image") push(attrs.get("href"), "Image", cors);
+  }
+  for (const m of html.matchAll(/<img\b[^>]*>/gi)) {
+    const attrs = tagAttrs(m[0]);
+    if (!attrs.has("src")) continue;
+    push(attrs.get("src"), "Image", attrs.has("crossorigin") ? "cors" : "no-cors");
+  }
+  for (const m of html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)) {
+    scanCssUrls(m[1] || "", push);
+  }
+  for (const m of html.matchAll(/\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
+    scanCssUrls(m[1] ?? m[2] ?? "", push);
   }
   return out;
 }
@@ -1102,33 +1198,106 @@ class RetainedPageScriptSession extends RpcTarget {
   }
 
   async preloadSubresource(sub) {
+    if (!sub || !sub.url) return;
     if (this.preloaded.has(sub.url)) return;
     this.preloaded.add(sub.url);
+    if (/^data:/i.test(sub.url)) {
+      const decoded = decodeDataUrl(sub.url);
+      if (decoded && decoded.bytes.byteLength > 0) {
+        this.wasm.preload(sub.url, 200, decoded.contentType, decoded.bytes);
+      }
+      return;
+    }
     try {
       const headers = [
         ["x-kitesurf-resource-type", sub.kind],
         ["x-kitesurf-initiator", "parser"],
         ["x-kitesurf-credentials", "same-origin"],
-        [
-          sub.kind === "Stylesheet" ? "x-kitesurf-stylesheet-cors" : "x-kitesurf-script-cors",
-          sub.cors,
-        ],
       ];
+      if (sub.kind === "Stylesheet") {
+        headers.push(["x-kitesurf-stylesheet-cors", sub.cors || "no-cors"]);
+      } else if (sub.kind === "Script") {
+        headers.push(["x-kitesurf-script-cors", sub.cors || "no-cors"]);
+      } else {
+        headers.push(["x-kitesurf-allow-cross-origin", "1"]);
+        headers.push([
+          sub.kind === "Font" ? "x-kitesurf-font-cors" : "x-kitesurf-image-cors",
+          sub.cors || "no-cors",
+        ]);
+      }
       const response = this.outbound
         ? await this.outbound({ url: sub.url, method: "GET", headers, body: null })
         : await fetch(sub.url, { headers });
       if (!response) return;
-      if (!response.ok) {
+      if (response.ok === false) {
         try {
           await response.body?.cancel();
         } catch {}
         return;
       }
-      const fallbackType = sub.kind === "Stylesheet" ? "text/css" : "text/javascript";
+      const fallbackTypes = {
+        Stylesheet: "text/css",
+        Script: "text/javascript",
+        Image: "application/octet-stream",
+        Font: "font/woff2",
+      };
+      const fallbackType = fallbackTypes[sub.kind] || "application/octet-stream";
       const contentType = response.headers?.get?.("content-type") || fallbackType;
       const body = new Uint8Array(await response.arrayBuffer());
       this.wasm.preload(sub.url, response.status || 200, contentType, body);
+      if (sub.kind === "Stylesheet" && body.byteLength > 0) {
+        const extra = [];
+        const seenExtra = new Set();
+        scanCssUrls(dec.decode(body), (raw, kind, cors) => {
+          const value = String(raw ?? "").trim();
+          if (!value) return;
+          let url;
+          if (/^data:/i.test(value)) {
+            url = value;
+          } else {
+            try {
+              url = new URL(value, sub.url).href;
+            } catch {
+              return;
+            }
+          }
+          if (!/^https?:/i.test(url) && !/^data:/i.test(url)) return;
+          const key = `${kind}:${url}:${cors}`;
+          if (seenExtra.has(key)) return;
+          seenExtra.add(key);
+          extra.push({ url, kind, cors });
+        });
+        if (extra.length > 0) {
+          await Promise.all(extra.map((child) => this.preloadSubresource(child)));
+        }
+      }
     } catch {}
+  }
+
+  async fetchFontBytes(url) {
+    try {
+      const headers = [
+        ["x-kitesurf-resource-type", "Font"],
+        ["x-kitesurf-initiator", "parser"],
+        ["x-kitesurf-allow-cross-origin", "1"],
+      ];
+      const response = this.outbound
+        ? await this.outbound({ url, method: "GET", headers, body: null })
+        : await fetch(url, { headers });
+      if (!response || response.ok === false) {
+        try {
+          await response?.body?.cancel?.();
+        } catch {}
+        return null;
+      }
+      const contentType = response.headers?.get?.("content-type") || "font/woff2";
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      if (bytes.byteLength === 0) return null;
+      this.wasm.preload(url, response.status || 200, contentType, bytes);
+      return bytes;
+    } catch {
+      return null;
+    }
   }
 
   async navigate(html, url, opts) {
@@ -2113,19 +2282,83 @@ class RetainedPageScriptSession extends RpcTarget {
           params.fontDataHashes = Array.from(bytes);
           params.fontDataHashesBase64 = bytesToBase64(bytes);
         }
-        const out = this.ksCall("__ks.getPaintResources", params);
-        const batch =
-          out && typeof out.batchBase64 === "string"
-            ? base64ToBytes(out.batchBase64)
-            : new Uint8Array(0);
-        return { batch };
+        try {
+          const out = this.cdpResult("__ks.getPaintResources", params);
+          const batch =
+            out && typeof out.batchBase64 === "string"
+              ? base64ToBytes(out.batchBase64)
+              : new Uint8Array(0);
+          return { batch };
+        } catch (err) {
+          return { batch: new Uint8Array(0), error: errorMessage(err) };
+        }
       }
-      case "getFontUrlData":
-        return { bytes: null };
+      case "getFontUrlData": {
+        const req = {};
+        if (typeof a.url === "string" && a.url) req.url = a.url;
+        if (typeof a.key === "string" && a.key) req.key = a.key;
+        let out = null;
+        try {
+          out = this.cdpResult("__ks.getFontUrlData", req);
+        } catch {}
+        if (out && typeof out.bytesBase64 === "string" && out.bytesBase64) {
+          return { bytes: base64ToBytes(out.bytesBase64) };
+        }
+        if (req.url && /^https?:/i.test(req.url)) {
+          const bytes = await this.fetchFontBytes(req.url);
+          if (bytes) return { bytes };
+        }
+        const error =
+          typeof out?.error === "string" && out.error
+            ? out.error
+            : "drop-v8: font data not found";
+        return { bytes: null, error };
+      }
       case "refetchImage":
         return { key: null };
-      case "recordPdfScenes":
-        return { pageCount: 0, error: "drop-v8: PDF unsupported" };
+      case "recordPdfScenes": {
+        const params = {
+          width: a.width,
+          height: a.height,
+          marginTop: a.marginTop,
+          marginRight: a.marginRight,
+          marginBottom: a.marginBottom,
+          marginLeft: a.marginLeft,
+        };
+        if (Array.isArray(a.laterPages)) params.laterPages = a.laterPages;
+        const out = this.ksCall("__ks.recordPdfScenes", params);
+        if (!out || out.error) {
+          return { pageCount: 0, error: out?.error || "recordPdfScenes failed" };
+        }
+        const pagesBase64 = Array.isArray(out.pagesBase64) ? out.pagesBase64 : [];
+        const pageCount = Number(out.pageCount) || pagesBase64.length;
+        if (!pageCount || pageCount > 200) {
+          return { pageCount: 0, error: "invalid pdf page count" };
+        }
+        const pages = new ReadableStream({
+          start(controller) {
+            for (const b64 of pagesBase64) {
+              let page;
+              try {
+                page = base64ToBytes(b64);
+              } catch (err) {
+                controller.error(err);
+                return;
+              }
+              if (page.byteLength === 0) {
+                controller.error(new Error("empty PDF scene page"));
+                return;
+              }
+              const len = new Uint8Array(4);
+              new DataView(len.buffer).setUint32(0, page.byteLength, true);
+              controller.enqueue(len);
+              controller.enqueue(page);
+            }
+            controller.close();
+          },
+        });
+        return { pages, pageCount };
+      }
       case "enumerateStyleSheets":
         return this.cdpResult("__ks.enumerateStyleSheets", a);
       case "parseStyleSheet":
@@ -2153,8 +2386,17 @@ class RetainedPageScriptSession extends RpcTarget {
         return { ok: true };
       case "paintDamageSince":
         return { ids: [] };
-      case "pageBoxJson":
-        return { ok: false, error: "drop-v8: PDF unsupported" };
+      case "pageBoxJson": {
+        try {
+          const out = this.cdpResult("__ks.pageBoxJson", a || {});
+          if (!out || out.ok === false) {
+            return { ok: false, error: String(out?.error || "pageBoxJson failed") };
+          }
+          return { ok: true, json: typeof out.json === "string" ? out.json : "" };
+        } catch (err) {
+          return { ok: false, error: errorMessage(err) };
+        }
+      }
       case "traverseHistory": {
         const delta = Number(a.delta) || 0;
         const url = typeof a.url === "string" ? a.url : "";

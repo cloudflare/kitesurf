@@ -609,16 +609,59 @@ pub(super) fn html_offset_parent(
     Ok(wrap_opt(vm, parent))
 }
 
+fn is_focusable_node(page: &WavePage, node: NodeId) -> bool {
+    if page.node_type(node) != 1 {
+        return false;
+    }
+    if let Some(style) = inner_text_style(page, node)
+        && (style.display.is_none() || !style.visible)
+    {
+        return false;
+    }
+    let tag = inner_text_tag(page, node);
+    let disabled = page.has_attribute(node, &LocalName::from("disabled"));
+    let natural = match tag.as_str() {
+        "input" => {
+            let ty = page
+                .get_attribute(node, &LocalName::from("type"))
+                .map(|(_, value)| value.trim().to_ascii_lowercase())
+                .unwrap_or_else(|| "text".to_owned());
+            ty != "hidden" && !disabled
+        }
+        "textarea" | "select" | "button" => !disabled,
+        "a" | "area" => page.has_attribute(node, &LocalName::from("href")),
+        "iframe" => true,
+        _ => false,
+    };
+    if natural {
+        return true;
+    }
+    if let Some((_, value)) = page.get_attribute(node, &LocalName::from("contenteditable"))
+        && !value.eq_ignore_ascii_case("false")
+    {
+        return true;
+    }
+    page.get_attribute(node, &LocalName::from("tabindex"))
+        .and_then(|(_, value)| value.trim().parse::<i32>().ok())
+        .is_some()
+}
+
 fn dispatch_focus_event(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     node: NodeId,
     event_type: &str,
     bubbles: bool,
+    related: Option<NodeId>,
 ) {
+    let target_val = wrap_node(vm, node);
     let event =
         crate::web_apis::create_event_obj(vm, host, "FocusEvent", event_type, bubbles, false);
-    let target_val = wrap_node(vm, node);
+    let related_val = match related {
+        Some(other) => wrap_node(vm, other),
+        None => Value::NULL,
+    };
+    let _ = set_prop(vm, host, event, "relatedTarget", related_val);
     let _ = dispatch_event_on(vm, host, TargetKey::Node(node), target_val, event);
 }
 
@@ -629,18 +672,28 @@ pub(super) fn html_focus(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    let prev = with_state(|s| s.page.doc.get_focussed_node_id());
-    if prev == Some(node) {
+    let (prev, focusable) = with_state(|s| {
+        let page = &s.page;
+        (
+            page.doc.get_focussed_node_id(),
+            is_focusable_node(page, node),
+        )
+    });
+    if !focusable || prev == Some(node) {
         return Ok(Value::UNDEFINED);
     }
     if let Some(old) = prev {
-        dispatch_focus_event(vm, host, old, "blur", false);
-        dispatch_focus_event(vm, host, old, "focusout", true);
+        with_state_mut(|s| s.page.doc.clear_focus());
+        dispatch_focus_event(vm, host, old, "blur", false, Some(node));
+        dispatch_focus_event(vm, host, old, "focusout", true, Some(node));
+        if with_state(|s| s.page.doc.get_focussed_node_id()).is_some() {
+            return Ok(Value::UNDEFINED);
+        }
     }
     let changed = with_state_mut(|s| s.page.doc.set_focus_to(node));
     if changed {
-        dispatch_focus_event(vm, host, node, "focus", false);
-        dispatch_focus_event(vm, host, node, "focusin", true);
+        dispatch_focus_event(vm, host, node, "focus", false, prev);
+        dispatch_focus_event(vm, host, node, "focusin", true, prev);
     }
     Ok(Value::UNDEFINED)
 }
@@ -655,8 +708,8 @@ pub(super) fn html_blur(
     let focused = with_state(|s| s.page.doc.get_focussed_node_id());
     if focused == Some(node) {
         with_state_mut(|s| s.page.doc.clear_focus());
-        dispatch_focus_event(vm, host, node, "blur", false);
-        dispatch_focus_event(vm, host, node, "focusout", true);
+        dispatch_focus_event(vm, host, node, "blur", false, None);
+        dispatch_focus_event(vm, host, node, "focusout", true, None);
     }
     Ok(Value::UNDEFINED)
 }

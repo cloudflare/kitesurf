@@ -9,10 +9,8 @@ use wind::host::HostHooks;
 use wind::value::{ObjectId, Value};
 use wind::vm::{Vm, get_element, get_property, is_callable, own_property_keys};
 
-use crate::state::{
-    install_accessor, install_ctor, install_method, make_js_array, make_proto, type_error,
-    with_state_mut,
-};
+use crate::state::{make_js_array, make_proto, type_error, with_state_mut};
+use crate::wind_interface;
 
 use super::helpers::{
     arg, arg_string, array_len, bool_val, define_hidden, define_prop, get_hidden,
@@ -405,32 +403,50 @@ pub(super) fn params_size_getter(
     Ok(Value::from_u32(pairs.len() as u32))
 }
 
+wind_interface! {
+    fn install_url_search_params_proto(vm, host, proto) {
+        ctor "URLSearchParams" => params_ctor;
+        method "get" => params_get;
+        method "getAll" => params_get_all;
+        method "has" => params_has;
+        method "append" => params_append;
+        method "delete" => params_delete;
+        method "set" => params_set;
+        method "sort" => params_sort;
+        method "forEach" => params_for_each;
+        method "keys" => params_keys;
+        method "values" => params_values;
+        method "entries" => params_entries;
+        method "toString" => params_to_string;
+    }
+}
+
+wind_interface! {
+    fn install_params_size(vm, host, proto) {
+        readonly "size" => params_size_getter;
+    }
+}
+
+wind_interface! {
+    fn install_params_iter_proto(vm, host, proto) {
+        method "next" => params_iter_next;
+    }
+}
+
 pub(super) fn install_url_search_params(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let proto = make_proto(vm, None);
     with_state_mut(|s| s.protos.url_search_params = Some(proto));
-    install_ctor(vm, host, "URLSearchParams", proto, params_ctor);
-    install_method(vm, host, proto, "get", params_get);
-    install_method(vm, host, proto, "getAll", params_get_all);
-    install_method(vm, host, proto, "has", params_has);
-    install_method(vm, host, proto, "append", params_append);
-    install_method(vm, host, proto, "delete", params_delete);
-    install_method(vm, host, proto, "set", params_set);
-    install_method(vm, host, proto, "sort", params_sort);
-    install_method(vm, host, proto, "forEach", params_for_each);
-    install_method(vm, host, proto, "keys", params_keys);
-    install_method(vm, host, proto, "values", params_values);
-    install_method(vm, host, proto, "entries", params_entries);
-    install_method(vm, host, proto, "toString", params_to_string);
+    install_url_search_params_proto(vm, host, proto);
     // WebIDL iterable: [Symbol.iterator] is the same function object as entries().
     if let Ok(entries_fn) = get_prop_named(vm, host, Value::from_object(proto), "entries") {
         install_symbol_data(vm, host, proto, "iterator", entries_fn);
     }
     let params_tag = str_value(vm, "URLSearchParams");
     install_symbol_data(vm, host, proto, "toStringTag", params_tag);
-    install_accessor(vm, host, proto, "size", Some(params_size_getter), None);
+    install_params_size(vm, host, proto);
 
     let iter_proto = make_proto(vm, None);
-    install_method(vm, host, iter_proto, "next", params_iter_next);
+    install_params_iter_proto(vm, host, iter_proto);
     install_symbol_method(vm, host, iter_proto, "iterator", iter_self);
     let iter_tag = str_value(vm, "URLSearchParams Iterator");
     install_symbol_data(vm, host, iter_proto, "toStringTag", iter_tag);

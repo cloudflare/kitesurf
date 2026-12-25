@@ -10,10 +10,8 @@ use wind::host::HostHooks;
 use wind::value::{ObjectId, Value};
 use wind::vm::Vm;
 
-use crate::state::{
-    install_accessor, install_ctor, install_method, make_proto, type_error, with_state,
-    with_state_mut,
-};
+use crate::state::{install_ctor, make_proto, type_error, with_state, with_state_mut};
+use crate::wind_interface;
 
 use super::helpers::{
     arg, arg_string, bool_val, define_hidden, get_hidden, get_hidden_string, install_symbol_data,
@@ -357,61 +355,25 @@ pub(super) fn url_to_string(
     url_href_getter(vm, host, this, &[])
 }
 
-pub(super) fn install_url(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
-    let proto = make_proto(vm, None);
-    with_state_mut(|s| s.protos.url = Some(proto));
-    let ctor = install_ctor(vm, host, "URL", proto, url_ctor);
-    install_accessor(
-        vm,
-        host,
-        proto,
-        "href",
-        Some(url_href_getter),
-        Some(url_href_setter),
-    );
-    install_accessor(
-        vm,
-        host,
-        proto,
-        "protocol",
-        Some(url_protocol_getter),
-        Some(|vm, host, this, args| {
+wind_interface! {
+    fn install_url_proto(vm, host, proto) {
+        prop "href" => (url_href_getter, url_href_setter);
+        prop "protocol" => (url_protocol_getter, |vm, host, this, args| {
             url_mutate(vm, host, this, args, |u, s| {
                 let _ = u.set_scheme(s.trim_end_matches(':'));
             })
-        }),
-    );
-    install_accessor(
-        vm,
-        host,
-        proto,
-        "username",
-        Some(url_username_getter),
-        Some(|vm, host, this, args| {
+        });
+        prop "username" => (url_username_getter, |vm, host, this, args| {
             url_mutate(vm, host, this, args, |u, s| {
                 let _ = u.set_username(s);
             })
-        }),
-    );
-    install_accessor(
-        vm,
-        host,
-        proto,
-        "password",
-        Some(url_password_getter),
-        Some(|vm, host, this, args| {
+        });
+        prop "password" => (url_password_getter, |vm, host, this, args| {
             url_mutate(vm, host, this, args, |u, s| {
                 let _ = u.set_password(if s.is_empty() { None } else { Some(s) });
             })
-        }),
-    );
-    install_accessor(
-        vm,
-        host,
-        proto,
-        "host",
-        Some(url_host_getter),
-        Some(|vm, host, this, args| {
+        });
+        prop "host" => (url_host_getter, |vm, host, this, args| {
             url_mutate(vm, host, this, args, |u, s| {
                 if s.is_empty() {
                     let _ = u.set_host(None);
@@ -419,15 +381,8 @@ pub(super) fn install_url(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
                     let _ = u.set_host(Some(s));
                 }
             })
-        }),
-    );
-    install_accessor(
-        vm,
-        host,
-        proto,
-        "hostname",
-        Some(url_hostname_getter),
-        Some(|vm, host, this, args| {
+        });
+        prop "hostname" => (url_hostname_getter, |vm, host, this, args| {
             url_mutate(vm, host, this, args, |u, s| {
                 if s.is_empty() {
                     let _ = u.set_host(None);
@@ -435,15 +390,8 @@ pub(super) fn install_url(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
                     let _ = u.set_host(Some(s));
                 }
             })
-        }),
-    );
-    install_accessor(
-        vm,
-        host,
-        proto,
-        "port",
-        Some(url_port_getter),
-        Some(|vm, host, this, args| {
+        });
+        prop "port" => (url_port_getter, |vm, host, this, args| {
             url_mutate(vm, host, this, args, |u, s| {
                 if s.is_empty() {
                     let _ = u.set_port(None);
@@ -451,23 +399,11 @@ pub(super) fn install_url(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
                     let _ = u.set_port(Some(p));
                 }
             })
-        }),
-    );
-    install_accessor(
-        vm,
-        host,
-        proto,
-        "pathname",
-        Some(url_pathname_getter),
-        Some(|vm, host, this, args| url_mutate(vm, host, this, args, |u, s| u.set_path(s))),
-    );
-    install_accessor(
-        vm,
-        host,
-        proto,
-        "search",
-        Some(url_search_getter),
-        Some(|vm, host, this, args| {
+        });
+        prop "pathname" => (url_pathname_getter, |vm, host, this, args| {
+            url_mutate(vm, host, this, args, |u, s| u.set_path(s))
+        });
+        prop "search" => (url_search_getter, |vm, host, this, args| {
             url_mutate(vm, host, this, args, |u, s| {
                 let q = s.strip_prefix('?').unwrap_or(s);
                 if q.is_empty() {
@@ -476,15 +412,8 @@ pub(super) fn install_url(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
                     u.set_query(Some(q));
                 }
             })
-        }),
-    );
-    install_accessor(
-        vm,
-        host,
-        proto,
-        "hash",
-        Some(url_hash_getter),
-        Some(|vm, host, this, args| {
+        });
+        prop "hash" => (url_hash_getter, |vm, host, this, args| {
             url_mutate(vm, host, this, args, |u, s| {
                 let f = s.strip_prefix('#').unwrap_or(s);
                 if f.is_empty() {
@@ -493,23 +422,29 @@ pub(super) fn install_url(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
                     u.set_fragment(Some(f));
                 }
             })
-        }),
-    );
-    install_accessor(vm, host, proto, "origin", Some(url_origin_getter), None);
-    install_accessor(
-        vm,
-        host,
-        proto,
-        "searchParams",
-        Some(url_search_params_getter),
-        None,
-    );
-    install_method(vm, host, proto, "toString", url_to_string);
-    install_method(vm, host, proto, "toJSON", url_to_string);
+        });
+        readonly "origin" => url_origin_getter;
+        readonly "searchParams" => url_search_params_getter;
+        method "toString" => url_to_string;
+        method "toJSON" => url_to_string;
+    }
+}
+
+wind_interface! {
+    fn install_url_statics(vm, host, ctor) {
+        method "canParse" => url_can_parse;
+        method "parse" => url_parse_static;
+        method "createObjectURL" => url_create_object_url;
+        method "revokeObjectURL" => url_revoke_object_url;
+    }
+}
+
+pub(super) fn install_url(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    let proto = make_proto(vm, None);
+    with_state_mut(|s| s.protos.url = Some(proto));
+    let ctor = install_ctor(vm, host, "URL", proto, url_ctor);
+    install_url_proto(vm, host, proto);
     let url_tag = str_value(vm, "URL");
     install_symbol_data(vm, host, proto, "toStringTag", url_tag);
-    install_method(vm, host, ctor, "canParse", url_can_parse);
-    install_method(vm, host, ctor, "parse", url_parse_static);
-    install_method(vm, host, ctor, "createObjectURL", url_create_object_url);
-    install_method(vm, host, ctor, "revokeObjectURL", url_revoke_object_url);
+    install_url_statics(vm, host, ctor);
 }

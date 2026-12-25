@@ -10,9 +10,8 @@ use wind::host::HostHooks;
 use wind::value::{ObjectId, Value};
 use wind::vm::{Vm, get_element, get_property, is_callable, own_property_keys};
 
-use crate::state::{
-    install_ctor, install_method, make_js_array, make_proto, type_error, with_state_mut,
-};
+use crate::state::{make_js_array, make_proto, type_error, with_state_mut};
+use crate::wind_interface;
 
 use super::helpers::{
     arg, arg_string, array_len, bool_val, get_hidden, get_hidden_string, install_symbol_method,
@@ -412,19 +411,25 @@ pub(super) fn headers_entries_iter(
     headers_iterator(vm, host, this, 2)
 }
 
+wind_interface! {
+    fn install_headers_proto(vm, host, proto) {
+        ctor "Headers" => headers_ctor;
+        method "append" => headers_append;
+        method "delete" => headers_delete;
+        method "get" => headers_get;
+        method "getSetCookie" => headers_get_set_cookie;
+        method "has" => headers_has;
+        method "set" => headers_set;
+        method "forEach" => headers_for_each;
+        method "keys" => headers_keys;
+        method "values" => headers_values;
+        method "entries" => headers_entries_iter;
+    }
+}
+
 pub(super) fn install_headers(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let proto = make_proto(vm, None);
     with_state_mut(|s| s.protos.headers = Some(proto));
-    install_ctor(vm, host, "Headers", proto, headers_ctor);
-    install_method(vm, host, proto, "append", headers_append);
-    install_method(vm, host, proto, "delete", headers_delete);
-    install_method(vm, host, proto, "get", headers_get);
-    install_method(vm, host, proto, "getSetCookie", headers_get_set_cookie);
-    install_method(vm, host, proto, "has", headers_has);
-    install_method(vm, host, proto, "set", headers_set);
-    install_method(vm, host, proto, "forEach", headers_for_each);
-    install_method(vm, host, proto, "keys", headers_keys);
-    install_method(vm, host, proto, "values", headers_values);
-    install_method(vm, host, proto, "entries", headers_entries_iter);
+    install_headers_proto(vm, host, proto);
     install_symbol_method(vm, host, proto, "iterator", headers_entries_iter);
 }

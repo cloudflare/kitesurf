@@ -34,7 +34,7 @@ use super::runtime::{
     cdp_runtime_call_function_on, cdp_runtime_evaluate, cdp_runtime_get_properties,
     cdp_runtime_release_object,
 };
-use super::{mutations, paint};
+use super::{mutations, paint, pdf};
 
 /// Dispatches one CDP method call and returns a JSON envelope (`result` or `error`).
 pub fn dispatch_cdp(engine: &mut crate::WaveWindEngine, method: &str, params_json: &str) -> String {
@@ -97,6 +97,10 @@ pub fn dispatch_cdp(engine: &mut crate::WaveWindEngine, method: &str, params_jso
         "__ks.evaluateInFrame" => cdp_evaluate_in_frame(engine, &params),
         "__ks.recordScene" => paint::cdp_record_scene(engine, &params),
         "__ks.getPaintResources" => paint::cdp_get_paint_resources(engine, &params),
+        "__ks.getFontUrlData" => paint::cdp_get_font_url_data(engine, &params),
+        "__ks.refetchImage" => paint::cdp_refetch_image(engine, &params),
+        "__ks.recordPdfScenes" => pdf::cdp_record_pdf_scenes(engine, &params),
+        "__ks.pageBoxJson" => pdf::cdp_page_box_json(engine, &params),
         "__ks.setSuppressBackgrounds" => paint::cdp_set_suppress_backgrounds(engine, &params),
         "__ks.setCdpDomActive" => mutations::cdp_set_cdp_dom_active(engine, &params),
         "__ks.drainMutations" => mutations::cdp_drain_mutations(engine, &params),

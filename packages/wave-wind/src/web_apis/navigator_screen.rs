@@ -9,10 +9,8 @@ use wind::host::HostHooks;
 use wind::value::Value;
 use wind::vm::Vm;
 
-use crate::state::{
-    install_accessor, install_ctor, install_data, install_method, make_js_array, make_proto,
-    type_error, with_state,
-};
+use crate::state::{install_data, make_js_array, make_proto, type_error, with_state};
+use crate::wind_interface;
 
 use super::helpers::{
     arg_string, bool_val, define_prop, define_str_prop, global_object_id, illegal_constructor,
@@ -150,83 +148,39 @@ pub(super) fn clipboard_read_text(
     promise_resolve(vm, host, empty)
 }
 
+wind_interface! {
+    fn install_navigator_proto(vm, host, proto) {
+        ctor "Navigator" => illegal_constructor;
+        readonly "userAgent" => nav_user_agent_getter;
+        readonly "language" => nav_language_getter;
+        readonly "languages" => nav_languages_getter;
+        readonly "platform" => nav_platform_getter;
+        readonly "vendor" => nav_vendor_getter;
+        readonly "appName" => nav_app_name_getter;
+        readonly "appVersion" => nav_app_version_getter;
+        readonly "onLine" => nav_online_getter;
+        readonly "cookieEnabled" => nav_cookie_enabled_getter;
+        readonly "webdriver" => nav_webdriver_getter;
+        readonly "hardwareConcurrency" => nav_hardware_concurrency_getter;
+        readonly "deviceMemory" => nav_device_memory_getter;
+        readonly "maxTouchPoints" => nav_max_touch_points_getter;
+        method "sendBeacon" => nav_send_beacon;
+    }
+}
+
+wind_interface! {
+    fn install_clipboard_methods(vm, host, target) {
+        method "writeText" => clipboard_write_text;
+        method "readText" => clipboard_read_text;
+    }
+}
+
 pub(super) fn install_navigator(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let proto = make_proto(vm, None);
-    install_ctor(vm, host, "Navigator", proto, illegal_constructor);
-    install_accessor(
-        vm,
-        host,
-        proto,
-        "userAgent",
-        Some(nav_user_agent_getter),
-        None,
-    );
-    install_accessor(vm, host, proto, "language", Some(nav_language_getter), None);
-    install_accessor(
-        vm,
-        host,
-        proto,
-        "languages",
-        Some(nav_languages_getter),
-        None,
-    );
-    install_accessor(vm, host, proto, "platform", Some(nav_platform_getter), None);
-    install_accessor(vm, host, proto, "vendor", Some(nav_vendor_getter), None);
-    install_accessor(vm, host, proto, "appName", Some(nav_app_name_getter), None);
-    install_accessor(
-        vm,
-        host,
-        proto,
-        "appVersion",
-        Some(nav_app_version_getter),
-        None,
-    );
-    install_accessor(vm, host, proto, "onLine", Some(nav_online_getter), None);
-    install_accessor(
-        vm,
-        host,
-        proto,
-        "cookieEnabled",
-        Some(nav_cookie_enabled_getter),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        proto,
-        "webdriver",
-        Some(nav_webdriver_getter),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        proto,
-        "hardwareConcurrency",
-        Some(nav_hardware_concurrency_getter),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        proto,
-        "deviceMemory",
-        Some(nav_device_memory_getter),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        proto,
-        "maxTouchPoints",
-        Some(nav_max_touch_points_getter),
-        None,
-    );
-    install_method(vm, host, proto, "sendBeacon", nav_send_beacon);
+    install_navigator_proto(vm, host, proto);
     let navigator = new_object_with_proto(vm, Some(proto));
     let clipboard = new_object_with_proto(vm, None);
-    install_method(vm, host, clipboard, "writeText", clipboard_write_text);
-    install_method(vm, host, clipboard, "readText", clipboard_read_text);
+    install_clipboard_methods(vm, host, clipboard);
     define_prop(
         vm,
         host,
@@ -285,49 +239,33 @@ pub(super) fn screen_orientation_unlock(
     Ok(Value::UNDEFINED)
 }
 
+wind_interface! {
+    fn install_screen_proto(vm, host, proto) {
+        ctor "Screen" => illegal_constructor;
+        readonly "width" => screen_width_getter;
+        readonly "height" => screen_height_getter;
+        readonly "availWidth" => screen_width_getter;
+        readonly "availHeight" => screen_height_getter;
+        readonly "colorDepth" => const_num_getter_24;
+        readonly "pixelDepth" => const_num_getter_24;
+    }
+}
+
+wind_interface! {
+    fn install_orientation_methods(vm, host, target) {
+        method "lock" => screen_orientation_lock;
+        method "unlock" => screen_orientation_unlock;
+    }
+}
+
 pub(super) fn install_screen(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let proto = make_proto(vm, None);
-    install_ctor(vm, host, "Screen", proto, illegal_constructor);
-    install_accessor(vm, host, proto, "width", Some(screen_width_getter), None);
-    install_accessor(vm, host, proto, "height", Some(screen_height_getter), None);
-    install_accessor(
-        vm,
-        host,
-        proto,
-        "availWidth",
-        Some(screen_width_getter),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        proto,
-        "availHeight",
-        Some(screen_height_getter),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        proto,
-        "colorDepth",
-        Some(const_num_getter_24),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        proto,
-        "pixelDepth",
-        Some(const_num_getter_24),
-        None,
-    );
+    install_screen_proto(vm, host, proto);
     let screen = new_object_with_proto(vm, Some(proto));
     let orientation = new_object_with_proto(vm, None);
     define_prop(vm, host, orientation, "angle", Value::from_i32(0));
     define_str_prop(vm, host, orientation, "type", "landscape-primary");
-    install_method(vm, host, orientation, "lock", screen_orientation_lock);
-    install_method(vm, host, orientation, "unlock", screen_orientation_unlock);
+    install_orientation_methods(vm, host, orientation);
     define_prop(
         vm,
         host,

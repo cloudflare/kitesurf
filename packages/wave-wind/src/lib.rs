@@ -13,6 +13,7 @@ pub mod cssom;
 pub mod dom_bindings;
 pub mod events;
 pub mod observers;
+pub mod resources;
 pub mod state;
 pub mod strings;
 pub mod traits;
@@ -100,11 +101,17 @@ impl WaveWindEngine {
         content_type: impl Into<String>,
         body: Vec<u8>,
     ) {
-        self.state.borrow_mut().preloaded_resources.insert(
-            url.into(),
+        let url = url.into();
+        let content_type = content_type.into();
+        let mut state = self.state.borrow_mut();
+        state
+            .resources
+            .register_preloaded(&url, &content_type, &body);
+        state.preloaded_resources.insert(
+            url,
             FetchResponse {
                 status,
-                content_type: content_type.into(),
+                content_type,
                 body,
             },
         );
@@ -153,6 +160,7 @@ impl WaveWindEngine {
             s.custom_elements.clear();
             s.pending_scripts.clear();
             s.pending_links.clear();
+            s.resources = crate::resources::ResourceStore::default();
             s.errors.clear();
             s.history_stack = vec![(s.url.to_string(), Value::NULL)];
             s.history_index = 0;
@@ -273,8 +281,15 @@ impl WaveWindEngine {
         // Reclaim script/compile garbage and trim Wind arenas before layout and paint.
         let _ = self.realm.vm.collect_garbage(&mut host);
 
-        if paint {
-            let _ksc0 = self.state.borrow_mut().page.render_ksc0();
+        {
+            let mut s = self.state.borrow_mut();
+            crate::resources::load_page_resources(&mut s);
+            if paint {
+                let WaveWindState {
+                    page, resources, ..
+                } = &mut *s;
+                let _ksc0 = crate::resources::render_frame(page, resources);
+            }
         }
 
         self.snapshot_metrics(scripts_executed)
@@ -359,7 +374,7 @@ impl WaveWindEngine {
 
     /// Runs Wave layout + KSC0 display-list paint and returns the raw KSC0 bytes.
     pub fn render_ksc0(&mut self) -> Vec<u8> {
-        self.state.borrow_mut().page.render_ksc0()
+        crate::resources::render_page_ksc0(&mut self.state.borrow_mut())
     }
 
     /// Triggers a Wind GC cycle to verify wrapper preservation & sweeping.
@@ -733,11 +748,6 @@ pub unsafe extern "C" fn ww_preload(
     let url =
         unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(url_ptr, url_len)) };
     let ct = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(ct_ptr, ct_len)) };
-    // wave-text uses fallback font metrics and never reads preloaded font bytes, so skip
-    // storing them to save ~1.46 MB on font-heavy pages.
-    if is_font_resource(url, ct) {
-        return 0;
-    }
     let body = unsafe { std::slice::from_raw_parts(body_ptr, body_len) };
     WASM_ENGINE.with(|cell| {
         if let Some(engine) = cell.borrow_mut().as_mut() {
@@ -752,34 +762,6 @@ pub unsafe extern "C" fn ww_preload(
             -1
         }
     })
-}
-
-/// Returns true when a preloaded resource is a font that `wave-text` never reads.
-fn is_font_resource(url: &str, content_type: &str) -> bool {
-    let ct = content_type.split(';').next().unwrap_or("").trim();
-    if ct.eq_ignore_ascii_case("font/woff2")
-        || ct.eq_ignore_ascii_case("font/woff")
-        || ct.eq_ignore_ascii_case("font/ttf")
-        || ct.eq_ignore_ascii_case("font/otf")
-        || ct.eq_ignore_ascii_case("application/font-woff")
-        || ct.eq_ignore_ascii_case("application/font-woff2")
-        || ct.eq_ignore_ascii_case("application/vnd.ms-fontobject")
-        || ct.eq_ignore_ascii_case("application/x-font-ttf")
-        || ct.eq_ignore_ascii_case("application/x-font-opentype")
-    {
-        return true;
-    }
-    let path = url
-        .split(['?', '#'])
-        .next()
-        .unwrap_or(url)
-        .rsplit('/')
-        .next()
-        .unwrap_or(url)
-        .to_ascii_lowercase();
-    [".woff2", ".woff", ".ttf", ".otf", ".eot"]
-        .iter()
-        .any(|ext| path.ends_with(ext))
 }
 
 fn json_string(s: &str) -> String {

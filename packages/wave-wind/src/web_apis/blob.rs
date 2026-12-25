@@ -10,7 +10,8 @@ use wind::host::HostHooks;
 use wind::value::{ObjectId, Value};
 use wind::vm::{Vm, get_element};
 
-use crate::state::{install_ctor, install_method, make_proto, with_state};
+use crate::state::{make_proto, with_state};
+use crate::wind_interface;
 
 use super::helpers::{
     arg, arg_string, array_len, define_hidden, define_prop, define_str_prop, get_hidden,
@@ -220,15 +221,27 @@ pub(super) fn blob_slice(
     Ok(Value::from_object(blob))
 }
 
+wind_interface! {
+    fn install_blob_proto(vm, host, proto) {
+        ctor "Blob" => blob_ctor;
+        method "text" => blob_text;
+        method "arrayBuffer" => blob_array_buffer;
+        method "bytes" => blob_bytes;
+        method "slice" => blob_slice;
+    }
+}
+
+wind_interface! {
+    fn install_file_proto(vm, host, proto) {
+        ctor "File" => file_ctor;
+    }
+}
+
 pub(super) fn install_blob(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let blob_proto = make_proto(vm, None);
-    install_ctor(vm, host, "Blob", blob_proto, blob_ctor);
-    install_method(vm, host, blob_proto, "text", blob_text);
-    install_method(vm, host, blob_proto, "arrayBuffer", blob_array_buffer);
-    install_method(vm, host, blob_proto, "bytes", blob_bytes);
-    install_method(vm, host, blob_proto, "slice", blob_slice);
+    install_blob_proto(vm, host, blob_proto);
     let file_proto = make_proto(vm, Some(blob_proto));
-    install_ctor(vm, host, "File", file_proto, file_ctor);
+    install_file_proto(vm, host, file_proto);
 }
 
 pub(super) fn filereader_read(
@@ -325,33 +338,21 @@ pub(super) fn filereader_abort(
     Ok(Value::UNDEFINED)
 }
 
+wind_interface! {
+    fn install_file_reader_proto(vm, host, proto) {
+        ctor "FileReader" => file_reader_ctor;
+        method "readAsText" => filereader_read_as_text;
+        method "readAsDataURL" => filereader_read_as_data_url;
+        method "readAsArrayBuffer" => filereader_read_as_array_buffer;
+        method "readAsBinaryString" => filereader_read_as_binary_string;
+        method "abort" => filereader_abort;
+    }
+}
+
 pub(super) fn install_file_reader(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let parent = with_state(|s| s.protos.event_target);
     let proto = make_proto(vm, parent);
-    install_ctor(vm, host, "FileReader", proto, file_reader_ctor);
-    install_method(vm, host, proto, "readAsText", filereader_read_as_text);
-    install_method(
-        vm,
-        host,
-        proto,
-        "readAsDataURL",
-        filereader_read_as_data_url,
-    );
-    install_method(
-        vm,
-        host,
-        proto,
-        "readAsArrayBuffer",
-        filereader_read_as_array_buffer,
-    );
-    install_method(
-        vm,
-        host,
-        proto,
-        "readAsBinaryString",
-        filereader_read_as_binary_string,
-    );
-    install_method(vm, host, proto, "abort", filereader_abort);
+    install_file_reader_proto(vm, host, proto);
 }
 
 pub(super) fn file_reader_ctor(

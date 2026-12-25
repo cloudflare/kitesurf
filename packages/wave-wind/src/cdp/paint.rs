@@ -8,8 +8,10 @@ use std::cell::RefCell;
 
 use wave_layout::geometry::PhysicalRect;
 use wave_paint::PaintSink;
-use wave_paint::ksc0_sink::Ksc0Sink;
+use wave_paint::ksc0_sink::{IMAGE_FORMAT_ENCODED, Ksc0Sink};
 
+use crate::resources::{FontFaceEntry, ImageAsset, ResourceStore, load_page_resources, paint_into_sink};
+use crate::state::{WaveWindState, base64_decode};
 use crate::traits::WavePage;
 
 use super::host_bridge::base64_encode;
@@ -17,6 +19,8 @@ use super::json::{CdpResult, Json, json_obj};
 
 /// Raster coordinates are u16, so no scene clip can exceed this side length.
 const MAX_CLIP_DIM: f64 = 65535.0;
+const BATCH_KIND_IMAGE: u8 = 2;
+const BATCH_KIND_FONT_DATA: u8 = 3;
 
 #[derive(Default)]
 struct PaintConfig {
@@ -130,6 +134,7 @@ fn plan_clip(
 
 fn render_scene_frame(
     page: &mut WavePage,
+    resources: &ResourceStore,
     scroll_x: f64,
     scroll_y: f64,
     clip: Option<SceneClip>,
@@ -159,13 +164,7 @@ fn render_scene_frame(
     }
     page.paint
         .set_omit_background(omit_background || suppress_backgrounds());
-    page.paint.paint_document(
-        &page.doc,
-        page.layout.fragments(),
-        page.layout.scroll(),
-        plan.clip_rect,
-        &mut sink,
-    );
+    paint_into_sink(page, resources, plan.clip_rect, &mut sink);
     page.paint.set_omit_background(false);
     if document_crop {
         page.layout.set_page_scroll(entry_scroll.0, entry_scroll.1);
@@ -194,10 +193,15 @@ pub(super) fn cdp_record_scene(engine: &mut crate::WaveWindEngine, params: &Json
         .unwrap_or(false);
     let (scroll_x, scroll_y, frame) = {
         let mut state = engine.state.borrow_mut();
+        load_page_resources(&mut state);
         let scroll_x = state.scroll_x;
         let scroll_y = state.scroll_y;
+        let WaveWindState {
+            page, resources, ..
+        } = &mut *state;
         let frame = render_scene_frame(
-            &mut state.page,
+            page,
+            resources,
             scroll_x,
             scroll_y,
             clip,
@@ -215,12 +219,139 @@ pub(super) fn cdp_record_scene(engine: &mut crate::WaveWindEngine, params: &Json
     ]))
 }
 
-/// `__ks.getPaintResources`: wave-wind embeds no external image resources yet.
+fn hash_list(params: &Json, base64_key: &str, array_key: &str) -> Vec<u64> {
+    let bytes = if let Some(encoded) = params.get(base64_key).and_then(Json::as_str) {
+        base64_decode(encoded)
+    } else if let Some(Json::Array(items)) = params.get(array_key) {
+        items
+            .iter()
+            .filter_map(Json::as_u32)
+            .map(|value| value as u8)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    bytes
+        .chunks_exact(8)
+        .map(|chunk| u64::from_le_bytes(chunk.try_into().expect("8 byte hash")))
+        .collect()
+}
+
+fn encode_paint_resources(
+    resources: &ResourceStore,
+    image_hashes: &[u64],
+    font_keys: &[u64],
+) -> Vec<u8> {
+    let mut images: Vec<&ImageAsset> = image_hashes
+        .iter()
+        .filter_map(|hash| resources.images.get(hash))
+        .collect();
+    images.sort_unstable_by_key(|asset| asset.hash);
+    images.dedup_by_key(|asset| asset.hash);
+    let mut fonts: Vec<(u64, &FontFaceEntry)> = font_keys
+        .iter()
+        .filter_map(|key| resources.font_faces.get(key).map(|face| (*key, face)))
+        .collect();
+    fonts.sort_unstable_by_key(|(key, _)| *key);
+    fonts.dedup_by_key(|(key, _)| *key);
+    let mut out = Vec::new();
+    let count = (images.len() + fonts.len()) as u32;
+    out.extend_from_slice(&count.to_le_bytes());
+    for asset in images {
+        let payload_len = 17 + asset.bytes.len() as u32;
+        out.push(BATCH_KIND_IMAGE);
+        out.extend_from_slice(&asset.hash.to_le_bytes());
+        out.extend_from_slice(&payload_len.to_le_bytes());
+        out.extend_from_slice(&asset.width.to_le_bytes());
+        out.extend_from_slice(&asset.height.to_le_bytes());
+        out.push(IMAGE_FORMAT_ENCODED);
+        out.extend_from_slice(&asset.width.to_le_bytes());
+        out.extend_from_slice(&asset.height.to_le_bytes());
+        out.extend_from_slice(&asset.bytes);
+    }
+    for (key, face) in fonts {
+        let http = face.url.starts_with("http://") || face.url.starts_with("https://");
+        let is_asset = face.face_index == 0 && http;
+        let body: &[u8] = if is_asset {
+            face.url.as_bytes()
+        } else {
+            &face.sfnt
+        };
+        out.push(BATCH_KIND_FONT_DATA);
+        out.extend_from_slice(&key.to_le_bytes());
+        out.extend_from_slice(&(5 + body.len() as u32).to_le_bytes());
+        out.push(u8::from(is_asset));
+        out.extend_from_slice(&face.face_index.to_le_bytes());
+        out.extend_from_slice(body);
+    }
+    out
+}
+
+fn font_url_bytes(resources: &ResourceStore, url: &str, key: &str) -> Option<Vec<u8>> {
+    if !url.is_empty() {
+        let base = url.split_once('#').map_or(url, |(base, _)| base);
+        let asset = resources
+            .fonts_by_url
+            .get(url)
+            .or_else(|| resources.fonts_by_url.get(base));
+        if let Some(face) = asset
+            .and_then(|asset| asset.keys.first())
+            .and_then(|key| resources.font_faces.get(key))
+        {
+            return Some(face.sfnt.clone());
+        }
+    }
+    if key.is_empty() {
+        return None;
+    }
+    if let Ok(parsed) = key.parse::<u64>()
+        && let Some(face) = resources.font_faces.get(&parsed)
+    {
+        return Some(face.sfnt.clone());
+    }
+    let asset = resources.fonts_by_url.get(key)?;
+    let face = asset
+        .keys
+        .first()
+        .and_then(|key| resources.font_faces.get(key))?;
+    Some(face.sfnt.clone())
+}
+
+/// `__ks.getPaintResources`: encodes the image/font batch for missing KSC0 resource hashes.
 pub(super) fn cdp_get_paint_resources(
-    _engine: &mut crate::WaveWindEngine,
-    _params: &Json,
+    engine: &mut crate::WaveWindEngine,
+    params: &Json,
 ) -> CdpResult {
-    Ok(json_obj(vec![("batchBase64", Json::String(String::new()))]))
+    let image_hashes = hash_list(params, "imageHashesBase64", "imageHashes");
+    let font_keys = hash_list(params, "fontDataHashesBase64", "fontDataHashes");
+    let batch = {
+        let state = engine.state.borrow();
+        encode_paint_resources(&state.resources, &image_hashes, &font_keys)
+    };
+    Ok(json_obj(vec![(
+        "batchBase64",
+        Json::String(base64_encode(&batch)),
+    )]))
+}
+
+/// `__ks.getFontUrlData`: returns preloaded/registered author font bytes as base64.
+pub(super) fn cdp_get_font_url_data(
+    engine: &mut crate::WaveWindEngine,
+    params: &Json,
+) -> CdpResult {
+    let url = params.get("url").and_then(Json::as_str).unwrap_or("");
+    let key = params.get("key").and_then(Json::as_str).unwrap_or("");
+    let bytes = {
+        let state = engine.state.borrow();
+        font_url_bytes(&state.resources, url, key)
+    };
+    let value = bytes.map_or(Json::Null, |bytes| Json::String(base64_encode(&bytes)));
+    Ok(json_obj(vec![("bytesBase64", value)]))
+}
+
+/// `__ks.refetchImage`: drop-v8 emits only encoded image refs, so engine-store keys stay null.
+pub(super) fn cdp_refetch_image(_engine: &mut crate::WaveWindEngine, _params: &Json) -> CdpResult {
+    Ok(json_obj(vec![("key", Json::Null)]))
 }
 
 /// `__ks.setSuppressBackgrounds`: toggles the thread-local background paint switch.
@@ -344,6 +475,58 @@ mod tests {
         let mut engine = load("<!doctype html><html><body></body></html>");
         let params = parse_json("{}").expect("params");
         let result = cdp_get_paint_resources(&mut engine, &params).expect("resources");
-        assert_eq!(result.get("batchBase64").and_then(Json::as_str), Some(""));
+        assert_eq!(
+            result.get("batchBase64").and_then(Json::as_str),
+            Some("AAAAAA==")
+        );
+    }
+
+    // 1x1 green PNG.
+    const GREEN_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8,
+        0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    #[test]
+    fn image_dimensions_parses_png_and_gif_headers() {
+        assert_eq!(crate::resources::image_dimensions(GREEN_PNG), Some((1, 1)));
+        let gif = b"GIF89a\x20\x00\x10\x00\x00";
+        assert_eq!(crate::resources::image_dimensions(gif), Some((32, 16)));
+    }
+
+    #[test]
+    fn get_paint_resources_encodes_encoded_image_entry() {
+        let mut engine = load("<!doctype html><html><body></body></html>");
+        let hash = {
+            let mut state = engine.state.borrow_mut();
+            let (hash, width, height) = state
+                .resources
+                .register_image("data:image/png;base64,x", GREEN_PNG)
+                .expect("image");
+            assert_eq!((width, height), (1, 1));
+            hash
+        };
+        let encoded = base64_encode(&hash.to_le_bytes());
+        let params =
+            parse_json(&format!(r#"{{"imageHashesBase64":"{encoded}"}}"#)).expect("params");
+        let result = cdp_get_paint_resources(&mut engine, &params).expect("resources");
+        let batch = decode_base64(
+            result
+                .get("batchBase64")
+                .and_then(Json::as_str)
+                .expect("batchBase64"),
+        );
+        assert_eq!(u32_at(&batch, 0), 1);
+        assert_eq!(batch[4], 2);
+        assert_eq!(&batch[5..13], hash.to_le_bytes().as_slice());
+        assert_eq!(u32_at(&batch, 13) as usize, 17 + GREEN_PNG.len());
+        assert_eq!(
+            (u32_at(&batch, 17), u32_at(&batch, 21), batch[25]),
+            (1, 1, 2)
+        );
+        assert_eq!(&batch[34..], GREEN_PNG);
     }
 }

@@ -832,6 +832,8 @@ pub struct WaveWindState {
     pub random_seed: u64,
     /// Preloaded offline subresources (`url -> FetchResponse`) for hermetic recordings & tests.
     pub preloaded_resources: FxHashMap<String, FetchResponse>,
+    /// Per-page image and author `@font-face` resource store (cleared on each load).
+    pub resources: crate::resources::ResourceStore,
     /// Optional dynamic fetch callback (e.g. from workerd thin shell).
     pub fetch_hook: Option<FetchHook>,
     /// Window global object id.
@@ -858,6 +860,74 @@ pub struct WaveWindState {
     pub handled_style_nodes: FxHashSet<u32>,
     /// Set when `document.open`/`document.close` replaces the document, so the host replays load.
     pub document_reopened: bool,
+}
+
+/// Resolves `raw` against the document URL, falling back to an absolute parse.
+pub(crate) fn resolve_against(base: &Url, raw: &str) -> String {
+    base.join(raw)
+        .ok()
+        .or_else(|| Url::parse(raw).ok())
+        .map(|url| url.to_string())
+        .unwrap_or_else(|| raw.to_owned())
+}
+
+/// Decodes a base64 payload, ignoring characters outside the alphabet.
+pub(crate) fn base64_decode(input: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let (mut buffer, mut bits) = (0u32, 0u32);
+    for byte in input.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => continue,
+        };
+        buffer = (buffer << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buffer >> bits) & 0xFF) as u8);
+        }
+    }
+    out
+}
+
+/// Decodes a base64 `data:` URL payload.
+pub(crate) fn decode_data_url(url: &str) -> Option<Vec<u8>> {
+    let (meta, payload) = url.strip_prefix("data:")?.split_once(',')?;
+    if !meta.to_ascii_lowercase().ends_with(";base64") {
+        return None;
+    }
+    Some(base64_decode(payload))
+}
+
+/// Fetches one subresource's bytes from a data URL, preloaded responses or the fetch hook.
+pub(crate) fn fetch_bytes(
+    preloaded: &FxHashMap<String, FetchResponse>,
+    fetch_hook: &mut Option<FetchHook>,
+    url: &str,
+) -> Option<Vec<u8>> {
+    if let Some(bytes) = decode_data_url(url) {
+        return Some(bytes);
+    }
+    let base = url.split_once('#').map_or(url, |(base, _)| base);
+    let response = preloaded.get(url).or_else(|| preloaded.get(base));
+    if let Some(response) = response
+        && response.status < 400
+        && !response.body.is_empty()
+    {
+        return Some(response.body.clone());
+    }
+    if let Some(hook) = fetch_hook.as_mut()
+        && let Some(response) = hook("GET", url)
+        && response.status < 400
+        && !response.body.is_empty()
+    {
+        return Some(response.body);
+    }
+    None
 }
 
 impl WaveWindState {
@@ -908,6 +978,7 @@ impl WaveWindState {
             scroll_y: 0.0,
             random_seed: 0x9E37_79B9_7F4A_7C15,
             preloaded_resources: FxHashMap::default(),
+            resources: crate::resources::ResourceStore::default(),
             fetch_hook: None,
             window_obj: None,
             location_obj: None,
