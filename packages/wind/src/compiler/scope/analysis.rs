@@ -193,7 +193,8 @@ impl<V: Visit> AstVisitor for BodyScanner<'_, V> {
                 | ExprKind::This
                 | ExprKind::Super
                 | ExprKind::PrivateName(_)
-                | ExprKind::MetaProperty { .. } => {}
+                | ExprKind::MetaProperty { .. }
+                | ExprKind::ConstArray(_) => {}
                 ExprKind::Identifier(atom) => {
                     self.tracker.identifier(*atom, node.span.start);
                 }

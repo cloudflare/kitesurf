@@ -174,6 +174,21 @@ impl<'a> Compiler<'a> {
         self.emit_ext(ExtOp::NewArray, u16::from(reg), payload, span);
     }
 
+    #[optimize(size)]
+    pub(super) fn emit_const_array_expr(
+        &mut self,
+        dst: u8,
+        ast_idx: u32,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let const_array = self.arena.const_arrays[ast_idx as usize].clone();
+        let index = u32::try_from(self.ctx().const_arrays.len())
+            .map_err(|_| JsError::from(error(ErrorKind::RangeError, "Too many constant arrays")))?;
+        self.ctx_mut().const_arrays.push(const_array);
+        self.emit_ext(ExtOp::NewConstArray, u16::from(dst), index, span);
+        Ok(())
+    }
+
     /// Compiles an array literal, chunking large literals below the register cap.
     #[optimize(size)]
     pub(super) fn emit_array_expr(

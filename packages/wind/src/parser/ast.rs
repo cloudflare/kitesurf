@@ -150,6 +150,7 @@ pub enum ExprKind {
     Array {
         elems: Range,
     },
+    ConstArray(u32),
     Object {
         props: Range,
     },

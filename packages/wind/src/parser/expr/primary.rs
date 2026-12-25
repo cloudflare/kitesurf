@@ -270,7 +270,15 @@ impl Parser<'_> {
     }
 
     fn parse_array_literal(&mut self) -> Result<ExprId, JsError> {
-        let start = self.bump()?.start;
+        let start = self.cur.span.start;
+        if let Some(first) = super::number_array::may_start_const_number_array(
+            self.source.as_bytes(),
+            self.cur.span.end as usize,
+        ) && let Some(expr) = self.try_parse_const_number_array(start, first)?
+        {
+            return Ok(expr);
+        }
+        self.bump()?;
         self.with_in_allowed(|p| p.parse_array_elements(start))
     }
 

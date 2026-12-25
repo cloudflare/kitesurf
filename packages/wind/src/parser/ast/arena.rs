@@ -18,6 +18,7 @@ use super::{
     VarDeclarator,
 };
 use crate::atom::Atom;
+use crate::compiler::bytecode::ConstArray;
 use crate::error::Span;
 
 #[derive(Debug)]
@@ -161,6 +162,7 @@ pub struct AstArenaInner {
     pub case_list: Vec<SwitchCase>,
     pub template_list: Vec<TemplatePart>,
     pub array_elem_list: Vec<ArrayElem>,
+    pub const_arrays: Vec<ConstArray>,
     pub pat_prop_list: Vec<PatProp>,
     pub import_spec_list: Vec<ImportSpecifier>,
     pub export_spec_list: Vec<ExportSpecifier>,
@@ -218,6 +220,7 @@ pub struct ArenaMark {
     case_list: usize,
     template_list: usize,
     array_elem_list: usize,
+    const_arrays: usize,
     pat_prop_list: usize,
     import_spec_list: usize,
     export_spec_list: usize,
@@ -298,6 +301,7 @@ impl AstArena {
             case_list: Vec::new(),
             template_list: Vec::new(),
             array_elem_list: Vec::new(),
+            const_arrays: Vec::new(),
             pat_prop_list: Vec::new(),
             import_spec_list: Vec::new(),
             export_spec_list: Vec::new(),
@@ -374,6 +378,7 @@ impl AstArena {
             case_list: self.case_list.len(),
             template_list: self.template_list.len(),
             array_elem_list: self.array_elem_list.len(),
+            const_arrays: self.const_arrays.len(),
             pat_prop_list: self.pat_prop_list.len(),
             import_spec_list: self.import_spec_list.len(),
             export_spec_list: self.export_spec_list.len(),
@@ -402,12 +407,19 @@ impl AstArena {
         self.case_list.truncate(mark.case_list);
         self.template_list.truncate(mark.template_list);
         self.array_elem_list.truncate(mark.array_elem_list);
+        self.const_arrays.truncate(mark.const_arrays);
         self.pat_prop_list.truncate(mark.pat_prop_list);
         self.import_spec_list.truncate(mark.import_spec_list);
         self.export_spec_list.truncate(mark.export_spec_list);
         self.import_attr_list.truncate(mark.import_attr_list);
         self.name_list.truncate(mark.name_list);
         self.strings.rewind(mark.strings);
+    }
+
+    pub(crate) fn push_const_array(&mut self, array: ConstArray, span: Span) -> ExprId {
+        let index = self.const_arrays.len() as u32;
+        self.const_arrays.push(array);
+        self.push_expr(ExprKind::ConstArray(index), span)
     }
 
     #[inline]

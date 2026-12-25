@@ -39,7 +39,21 @@ impl ConstArray {
 
     pub(crate) fn to_elements_kind(&self) -> ElementsKind {
         match self {
-            Self::I32(items) => ElementsKind::PackedI32(items.to_vec()),
+            Self::I32(items) => match items.as_ref() {
+                [a] => ElementsKind::InlineI32 {
+                    len: 1,
+                    data: [*a, 0, 0],
+                },
+                [a, b] => ElementsKind::InlineI32 {
+                    len: 2,
+                    data: [*a, *b, 0],
+                },
+                [a, b, c] => ElementsKind::InlineI32 {
+                    len: 3,
+                    data: [*a, *b, *c],
+                },
+                _ => ElementsKind::PackedI32(items.to_vec()),
+            },
             Self::F64(items) => ElementsKind::PackedF64(items.to_vec()),
             Self::Values(items) => ElementsKind::PackedValues(items.to_vec()),
         }

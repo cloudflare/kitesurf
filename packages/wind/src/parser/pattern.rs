@@ -573,6 +573,12 @@ impl Parser<'_> {
             if matches!(node.kind, ExprKind::Paren { .. }) {
                 return self.check_simple_assign_target(expr, allow_call);
             }
+            if allow_pattern && matches!(node.kind, ExprKind::ConstArray(_)) {
+                return Err(JsError::syntax(
+                    "Invalid destructuring assignment target",
+                    node.span,
+                ));
+            }
             let (array, object) = match &node.kind {
                 ExprKind::Array { elems } if allow_pattern => (Some(*elems), None),
                 ExprKind::Object { props } if allow_pattern => (None, Some(*props)),
