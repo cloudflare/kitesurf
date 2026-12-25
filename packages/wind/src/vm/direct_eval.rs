@@ -384,6 +384,10 @@ fn peel_json_literal(text: &str) -> Option<core::ops::Range<usize>> {
     ok.then_some(start..end)
 }
 
+fn is_literal_candidate(text: &str) -> bool {
+    peel_json_literal(text).is_some() || crate::builtins::js_literal::may_be_js_literal(text)
+}
+
 /// Evaluates a JSON-shaped literal directly into `vm.heap`, returning `None` on any syntax
 /// or limit outside the fast path so the JS parser and compiler run unchanged.
 fn try_parse_literal(vm: &mut Vm, text: &str, known_ascii: bool) -> Option<Result<Value, JsError>> {
@@ -393,15 +397,31 @@ fn try_parse_literal(vm: &mut Vm, text: &str, known_ascii: bool) -> Option<Resul
     {
         return None;
     }
-    let range = peel_json_literal(text)?;
-    let inner = &text[range];
-    if !known_ascii && crate::names::has_stand_in(inner) {
+    let json_range = peel_json_literal(text);
+    let js_cand = json_range.is_none() && crate::builtins::js_literal::may_be_js_literal(text);
+    if json_range.is_none() && !js_cand {
         return None;
     }
-    let value = crate::builtins::json_codec::json_parse_js_literal(vm, inner).ok()?;
+    let mut work_len = text.len();
+    let value = if let Some(range) = json_range {
+        let inner = &text[range];
+        work_len = inner.len();
+        if !known_ascii && crate::names::has_stand_in(inner) {
+            return None;
+        }
+        match crate::builtins::json_codec::json_parse_js_literal(vm, inner) {
+            Ok(value) => Some(value),
+            Err(_) => {
+                vm.clear_pending_thrown();
+                crate::builtins::js_literal::parse_js_literal(vm, text)
+            }
+        }
+    } else {
+        crate::builtins::js_literal::parse_js_literal(vm, text)
+    }?;
     vm.clear_pending_thrown();
     if vm.fuel != u64::MAX
-        && let Err(err) = vm.charge_work(inner.len() as u64)
+        && let Err(err) = vm.charge_work(work_len as u64)
     {
         return Some(Err(err));
     }
@@ -409,9 +429,9 @@ fn try_parse_literal(vm: &mut Vm, text: &str, known_ascii: bool) -> Option<Resul
 }
 
 /// Entry point for top-level scripts and `ks_eval_page` when source is already a `&str`.
-/// Roots VM state under `gc_zeal` when `peel_json_literal` matches and parsing may allocate.
+/// Roots VM state under `gc_zeal` when a literal candidate matches and parsing may allocate.
 pub(super) fn try_eval_literal_str(vm: &mut Vm, text: &str) -> Option<Result<Value, JsError>> {
-    if cfg!(feature = "gc_zeal") && peel_json_literal(text).is_some() {
+    if cfg!(feature = "gc_zeal") && is_literal_candidate(text) {
         let base = vm.enter_roots();
         let result = try_parse_literal(vm, text, false);
         vm.exit_roots(base);
@@ -428,7 +448,7 @@ fn direct_source(
     source_id: StringId,
 ) -> ControlFlow<Result<Value, JsError>, (EvalSource, bool)> {
     if let Some(text) = vm.heap.strings.ascii_text(source_id) {
-        if peel_json_literal(text).is_some() {
+        if is_literal_candidate(text) {
             let taken = vm.heap.strings.take_parse_text(source_id);
             let result = try_parse_literal(vm, taken.as_str(), true);
             vm.heap.strings.restore_parse_text(taken);
@@ -455,7 +475,7 @@ fn indirect_source(
     source_id: StringId,
 ) -> ControlFlow<Result<Value, JsError>, (EvalSource, bool)> {
     if let Some(text) = vm.heap.strings.ascii_text(source_id) {
-        if peel_json_literal(text).is_some() {
+        if is_literal_candidate(text) {
             let taken = vm.heap.strings.take_parse_text(source_id);
             let result = try_parse_literal(vm, taken.as_str(), true);
             vm.heap.strings.restore_parse_text(taken);

@@ -32,6 +32,7 @@ pub mod intl;
 pub mod json;
 pub mod json_codec;
 mod json_errors;
+pub(crate) mod js_literal;
 pub(crate) mod locale_number;
 pub mod math;
 pub mod math_ops;

@@ -1,0 +1,527 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+use smallvec::SmallVec;
+
+use crate::atom::{Atom, AtomTable};
+use crate::heap::{ElementsKind, Heap, ObjHeader, ObjectKind, SlabClass};
+use crate::shape::{MAX_SHAPE_PROPS, PropertyFlags};
+use crate::value::{ObjectId, ShapeId, Value};
+use crate::vm::Vm;
+
+const MAX_OUTER_PARENS: usize = 16;
+const MAX_DEPTH: usize = 64;
+
+fn is_ascii_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C)
+}
+
+fn skip_block_comment(bytes: &[u8], mut pos: usize) -> Option<usize> {
+    while let Some(&b) = bytes.get(pos) {
+        if b == b'*' && bytes.get(pos + 1) == Some(&b'/') {
+            return Some(pos + 2);
+        }
+        pos += 1;
+    }
+    None
+}
+
+fn skip_line_comment(bytes: &[u8], mut pos: usize) -> Option<usize> {
+    while let Some(&b) = bytes.get(pos) {
+        if b == b'\n' || b == b'\r' {
+            return Some(pos);
+        }
+        if b >= 0x80 {
+            return None;
+        }
+        pos += 1;
+    }
+    Some(pos)
+}
+
+fn skip_ws_and_comments(bytes: &[u8], mut pos: usize) -> Option<usize> {
+    loop {
+        while let Some(&b) = bytes.get(pos) {
+            if !is_ascii_ws(b) {
+                break;
+            }
+            pos += 1;
+        }
+        match bytes.get(pos) {
+            Some(b'/') if bytes.get(pos + 1) == Some(&b'*') => {
+                pos = skip_block_comment(bytes, pos + 2)?;
+            }
+            Some(b'/') if bytes.get(pos + 1) == Some(&b'/') => {
+                pos = skip_line_comment(bytes, pos + 2)?;
+            }
+            _ => return Some(pos),
+        }
+    }
+}
+
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b == b'$'
+}
+
+fn is_ident_cont(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+pub(crate) fn may_be_js_literal(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut pos = match skip_ws_and_comments(bytes, 0) {
+        Some(pos) => pos,
+        None => return false,
+    };
+    let mut parens = 0usize;
+    while parens < MAX_OUTER_PARENS && bytes.get(pos) == Some(&b'(') {
+        parens += 1;
+        pos = match skip_ws_and_comments(bytes, pos + 1) {
+            Some(pos) => pos,
+            None => return false,
+        };
+    }
+    match bytes.get(pos) {
+        Some(&b'[') => {
+            if parens == 0 {
+                let last = bytes.iter().rev().copied().find(|&b| !is_ascii_ws(b));
+                if last == Some(b')') {
+                    return false;
+                }
+            }
+            true
+        }
+        Some(&b'{') if parens > 0 => {
+            let mut p = pos + 1;
+            p = match skip_ws_and_comments(bytes, p) {
+                Some(p) => p,
+                None => return false,
+            };
+            let Some(&first) = bytes.get(p) else {
+                return false;
+            };
+            if matches!(first, b'}' | b'\'' | b'"') {
+                return true;
+            }
+            if !is_ident_start(first) {
+                return false;
+            }
+            p += 1;
+            while let Some(&b) = bytes.get(p) {
+                if !is_ident_cont(b) {
+                    break;
+                }
+                p += 1;
+            }
+            let p = match skip_ws_and_comments(bytes, p) {
+                Some(p) => p,
+                None => return false,
+            };
+            bytes.get(p) == Some(&b':')
+        }
+        _ => false,
+    }
+}
+
+struct JsLitParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    heap: &'a mut Heap,
+    atoms: &'a mut AtomTable,
+    proto_obj: Option<ObjectId>,
+    proto_arr: Option<ObjectId>,
+    entries: SmallVec<[(Atom, Value); 16]>,
+    array_values: SmallVec<[Value; 16]>,
+}
+
+pub(crate) fn parse_js_literal(vm: &mut Vm, text: &str) -> Option<Value> {
+    #[cfg(feature = "gc_zeal")]
+    let base = vm.heap.roots.push_frame();
+    let proto_obj = vm.intrinsics.object_proto;
+    let proto_arr = vm.intrinsics.array_proto;
+    let result = {
+        let mut parser = JsLitParser {
+            bytes: text.as_bytes(),
+            pos: 0,
+            heap: &mut vm.heap,
+            atoms: &mut vm.atoms,
+            proto_obj,
+            proto_arr,
+            entries: SmallVec::new(),
+            array_values: SmallVec::new(),
+        };
+        parser.parse_root()
+    };
+    #[cfg(feature = "gc_zeal")]
+    vm.heap.roots.pop_frame(base);
+    result
+}
+
+impl<'a> JsLitParser<'a> {
+    #[inline]
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    #[inline]
+    fn skip(&mut self) -> Option<()> {
+        self.pos = skip_ws_and_comments(self.bytes, self.pos)?;
+        Some(())
+    }
+
+    #[inline]
+    fn root_value(&mut self, _value: Value) {
+        #[cfg(feature = "gc_zeal")]
+        self.heap.roots.push(_value);
+    }
+
+    fn alloc_object(&mut self, class: SlabClass, compound: bool) -> ObjectId {
+        let (kind, shape, proto) = if compound {
+            (ObjectKind::Array, ShapeId::DENSE_ARRAY, self.proto_arr)
+        } else {
+            (ObjectKind::Ordinary, ShapeId::EMPTY, self.proto_obj)
+        };
+        let mut header = ObjHeader::new(kind);
+        header.shape = shape;
+        header.proto = proto;
+        let id = self.heap.alloc_object(class, header);
+        self.root_value(Value::from_object(id));
+        id
+    }
+
+    fn parse_root(&mut self) -> Option<Value> {
+        self.skip()?;
+        let mut parens = 0usize;
+        while parens < MAX_OUTER_PARENS && self.peek() == Some(b'(') {
+            parens += 1;
+            self.pos += 1;
+            self.skip()?;
+        }
+        let value = match self.peek()? {
+            b'{' if parens > 0 => self.parse_object(1)?,
+            b'[' => self.parse_array(1)?,
+            _ => return None,
+        };
+        self.skip()?;
+        for _ in 0..parens {
+            if self.peek() != Some(b')') {
+                return None;
+            }
+            self.pos += 1;
+            self.skip()?;
+        }
+        while self.peek() == Some(b';') {
+            self.pos += 1;
+            self.skip()?;
+        }
+        (self.pos == self.bytes.len()).then_some(value)
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Option<Value> {
+        match self.peek()? {
+            b'{' => self.parse_object(depth + 1),
+            b'[' => self.parse_array(depth + 1),
+            b'\'' | b'"' => self.parse_string(),
+            b't' => self.parse_kw(b"true", Value::TRUE),
+            b'f' => self.parse_kw(b"false", Value::FALSE),
+            b'n' => self.parse_kw(b"null", Value::NULL),
+            b'-' | b'0'..=b'9' => self.parse_number(),
+            _ => None,
+        }
+    }
+
+    fn parse_kw(&mut self, kw: &[u8], value: Value) -> Option<Value> {
+        let rest = self.bytes.get(self.pos..)?;
+        if !rest.starts_with(kw) {
+            return None;
+        }
+        if let Some(&next) = rest.get(kw.len())
+            && (next >= 0x80 || is_ident_cont(next) || next == b'\\')
+        {
+            return None;
+        }
+        self.pos += kw.len();
+        Some(value)
+    }
+
+    fn parse_ascii_quoted(&mut self) -> Option<&'a [u8]> {
+        let quote = self.peek()?;
+        let start = self.pos + 1;
+        let mut i = start;
+        while let Some(&b) = self.bytes.get(i) {
+            if b == quote {
+                self.pos = i + 1;
+                return Some(&self.bytes[start..i]);
+            }
+            if b == b'\\' || !(0x20..0x80).contains(&b) {
+                return None;
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn parse_string(&mut self) -> Option<Value> {
+        let slice = self.parse_ascii_quoted()?;
+        let id = self.heap.strings.intern_known_ascii(slice);
+        let val = Value::from_string(id);
+        self.root_value(val);
+        Some(val)
+    }
+
+    fn skip_digits(&mut self) -> bool {
+        let start = self.pos;
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.pos += 1;
+        }
+        self.pos > start
+    }
+
+    fn parse_number(&mut self) -> Option<Value> {
+        let start = self.pos;
+        let neg = self.peek() == Some(b'-');
+        if neg {
+            self.pos += 1;
+        }
+        match self.peek()? {
+            b'0' => {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return None;
+                }
+            }
+            b'1'..=b'9' => {
+                self.pos += 1;
+                self.skip_digits();
+            }
+            _ => return None,
+        }
+        let mut is_float = false;
+        if self.peek() == Some(b'.') {
+            is_float = true;
+            self.pos += 1;
+            if !self.skip_digits() {
+                return None;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            is_float = true;
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !self.skip_digits() {
+                return None;
+            }
+        }
+        if let Some(&next) = self.bytes.get(self.pos)
+            && (next >= 0x80 || is_number_cont(next))
+        {
+            return None;
+        }
+        if !is_float && self.pos - start <= 10 {
+            let digits = if neg {
+                &self.bytes[start + 1..self.pos]
+            } else {
+                &self.bytes[start..self.pos]
+            };
+            let mut mag = 0u64;
+            for &digit in digits {
+                mag = mag * 10 + u64::from(digit - b'0');
+            }
+            if neg && mag == 0 {
+                return Some(Value::from_f64(-0.0));
+            }
+            if !neg && mag <= i32::MAX as u64 {
+                return Some(Value::from_i32(mag as i32));
+            }
+            if neg && mag <= (i32::MAX as u64) + 1 {
+                return Some(Value::from_i32(mag.wrapping_neg() as i32));
+            }
+        }
+        let text = core::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
+        text.parse::<f64>()
+            .ok()
+            .filter(|n| !n.is_nan())
+            .map(Value::from_number)
+    }
+
+    fn parse_key(&mut self) -> Option<&'a [u8]> {
+        match self.peek()? {
+            b'\'' | b'"' => self.parse_ascii_quoted(),
+            first if is_ident_start(first) => {
+                let start = self.pos;
+                self.pos += 1;
+                while let Some(&b) = self.bytes.get(self.pos) {
+                    if !is_ident_cont(b) {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                if self.peek().is_some_and(|b| b == b'\\' || b >= 0x80) {
+                    return None;
+                }
+                Some(&self.bytes[start..self.pos])
+            }
+            _ => None,
+        }
+    }
+
+    fn insert_entry(&mut self, base: usize, atom: Atom, value: Value) -> Option<()> {
+        for entry in &mut self.entries[base..] {
+            if entry.0 == atom {
+                entry.1 = value;
+                return Some(());
+            }
+        }
+        if self.entries.len() - base >= usize::from(MAX_SHAPE_PROPS) {
+            return None;
+        }
+        self.entries.push((atom, value));
+        Some(())
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Option<Value> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        self.pos += 1;
+        self.skip()?;
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            let id = self.alloc_object(SlabClass::Class0, false);
+            return Some(Value::from_object(id));
+        }
+        let base = self.entries.len();
+        loop {
+            let key = self.parse_key()?;
+            if key == b"__proto__" {
+                return None;
+            }
+            self.skip()?;
+            if self.peek() != Some(b':') {
+                return None;
+            }
+            self.pos += 1;
+            self.skip()?;
+            let val = self.parse_value(depth)?;
+            self.root_value(val);
+            let atom = self.atoms.enter(key).0;
+            self.insert_entry(base, atom, val)?;
+            self.skip()?;
+            match self.peek()? {
+                b',' => {
+                    self.pos += 1;
+                    self.skip()?;
+                    if self.peek() == Some(b'}') {
+                        self.pos += 1;
+                        break;
+                    }
+                }
+                b'}' => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return None,
+            }
+        }
+        self.finish_object(base)
+    }
+
+    fn finish_object(&mut self, base: usize) -> Option<Value> {
+        let members = self.entries.len() - base;
+        let class = SlabClass::for_prop_count(members as u16);
+        let id = self.alloc_object(class, false);
+        let cap = usize::from(class.inline_slots());
+        let mut shape = ShapeId::EMPTY;
+        let mut outside_reserved = false;
+        for index in base..self.entries.len() {
+            let (atom, value) = self.entries[index];
+            let next = self
+                .heap
+                .shapes
+                .transition_bounded(shape, atom, PropertyFlags::DEFAULT);
+            if next == ShapeId::DICT {
+                return None;
+            }
+            shape = next;
+            let offset = index - base;
+            if offset < cap {
+                self.heap.set_inline_fresh(id, offset as u8, value);
+                continue;
+            }
+            let slot = offset - cap;
+            if !outside_reserved {
+                let count = members.saturating_sub(cap).max(slot + 1);
+                self.heap.reserve_outside_exact(id, count)?;
+                outside_reserved = true;
+            }
+            self.heap.set_outside_admitted(id, slot as u32, value);
+        }
+        self.heap.set_shape_admitted(id, shape);
+        self.entries.truncate(base);
+        Some(Value::from_object(id))
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Option<Value> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        self.pos += 1;
+        self.skip()?;
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            let id = self.alloc_object(SlabClass::Class0, true);
+            return Some(Value::from_object(id));
+        }
+        let id = cfg!(feature = "gc_zeal").then(|| self.alloc_object(SlabClass::Class0, true));
+        let base = self.array_values.len();
+        let mut all_i32 = true;
+        let mut all_number = true;
+        loop {
+            let val = self.parse_value(depth)?;
+            self.root_value(val);
+            all_i32 &= val.is_i32();
+            all_number &= val.is_number();
+            self.array_values.push(val);
+            self.skip()?;
+            match self.peek()? {
+                b',' => {
+                    self.pos += 1;
+                    self.skip()?;
+                    if self.peek() == Some(b']') {
+                        self.pos += 1;
+                        break;
+                    }
+                }
+                b']' => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return None,
+            }
+        }
+        let packed =
+            ElementsKind::pack_json_values(&self.array_values[base..], all_i32, all_number);
+        let elements = self.heap.alloc_elements(packed);
+        self.array_values.truncate(base);
+        if let Some(id) = id {
+            let mut header = self.heap.header(id);
+            header.elements = Some(elements);
+            self.heap.set_header(id, &header);
+            return Some(Value::from_object(id));
+        }
+        let mut header = ObjHeader::new(ObjectKind::Array);
+        header.shape = ShapeId::DENSE_ARRAY;
+        header.proto = self.proto_arr;
+        header.elements = Some(elements);
+        let id = self.heap.alloc_object(SlabClass::Class0, header);
+        self.root_value(Value::from_object(id));
+        Some(Value::from_object(id))
+    }
+}
+
+fn is_number_cont(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'\\' | b'.')
+}

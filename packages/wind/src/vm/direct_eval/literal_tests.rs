@@ -68,6 +68,34 @@ fn literal_eval_fast_path_skips_compilation_for_direct_indirect_and_script() {
             "5|8232|8233",
         ),
         ("runDirect('({\"k\":\"__proto__\"})').k", "__proto__"),
+        (
+            "JSON.stringify(runDirect(\"({'a':'b'})\"))",
+            "{\"a\":\"b\"}",
+        ),
+        (
+            "JSON.stringify(runDirect('({\"a\":[1,2,]})'))",
+            "{\"a\":[1,2]}",
+        ),
+        (
+            "JSON.stringify(runDirect('/*a*/({\"x\":/*b*/1})//c'))",
+            "{\"x\":1}",
+        ),
+        (
+            "JSON.stringify(runIndirect(\"({ name: 'app', ok: true, off: false, empty: null, n: -0, nums: [1, 2, 3,] })/*7*/\"))",
+            "{\"name\":\"app\",\"ok\":true,\"off\":false,\"empty\":null,\"n\":0,\"nums\":[1,2,3]}",
+        ),
+        (
+            "Object.is(runIndirect('({ n: -0 })').n, -0) + '|' + Object.is(runIndirect('({ n: 0 })').n, 0)",
+            "true|true",
+        ),
+        (
+            "var o = runDirect('({ a: 1, b: 2, a: 3, })'); JSON.stringify(o) + '|' + Object.keys(o).join(',')",
+            "{\"a\":3,\"b\":2}|a,b",
+        ),
+        (
+            "JSON.stringify(runIndirect('({ a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, i: 9 })'))",
+            "{\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":5,\"f\":6,\"g\":7,\"h\":8,\"i\":9}",
+        ),
     ];
     for (script, expected) in cases {
         let before = engine.realm().vm.chunks.compiled_count();
@@ -173,18 +201,6 @@ fn literal_eval_bailouts_preserve_js_semantics_and_errors() {
              runDirect('(0x10)'), runDirect('(1_0)')].join('|')",
             "8|1|0.5|16|10",
         ),
-        (
-            "JSON.stringify(runDirect(\"({'a':'b'})\"))",
-            "{\"a\":\"b\"}",
-        ),
-        (
-            "JSON.stringify(runDirect('({\"a\":[1,2,]})'))",
-            "{\"a\":[1,2]}",
-        ),
-        (
-            "JSON.stringify(runDirect('/*a*/({\"x\":/*b*/1})//c'))",
-            "{\"x\":1}",
-        ),
         ("runDirect('(\\u2028[1,2]\\u2029)').join(',')", "1,2"),
         ("JSON.stringify(runDirect('([1]),([2])'))", "[2]"),
         (
@@ -194,6 +210,27 @@ fn literal_eval_bailouts_preserve_js_semantics_and_errors() {
             "55296|1110016",
         ),
         ("runDirect('('.repeat(20) + '[7]' + ')'.repeat(20))[0]", "7"),
+        (
+            "var o = runDirect('({ __proto__: null, a: 1 })'); (Object.getPrototypeOf(o) === null) + '|' + o.a",
+            "true|1",
+        ),
+        (
+            "var o = runDirect(\"({ '__proto__': null, a: 2 })\"); (Object.getPrototypeOf(o) === null) + '|' + o.a",
+            "true|2",
+        ),
+        (
+            "var x = 9; JSON.stringify(runDirect('({ x, y: 1 })'))",
+            "{\"x\":9,\"y\":1}",
+        ),
+        ("runDirect('({ get x() { return 7; } })').x", "7"),
+        ("runDirect('({ m() { return 4; } })').m()", "4"),
+        (
+            "var a = runDirect('[1, , 3]'); (1 in a) + '|' + a.length",
+            "false|3",
+        ),
+        ("var trueValue = 5; runDirect('({ a: trueValue })').a", "5"),
+        ("typeof runDirect('({ b: 1n })').b", "bigint"),
+        ("runDirect('({ a: 1 })//comment\\u2028; 42')", "42"),
     ];
     for (script, expected) in cases {
         let before = engine.realm().vm.chunks.compiled_count();
