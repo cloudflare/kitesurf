@@ -2518,7 +2518,7 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
     choices.sync(fonts);
     let shaper = &mut ctx.text.shaper;
     let lang = markup5ever::LocalName::from("lang");
-    let mut language_cache = None;
+    let mut language_cache = LanguageCache::new();
     let (mut carried, mut next_language) = (None, None);
     let mut open_inset = 0.0f32;
     let mut open_edges: Vec<f32> = Vec::new();
@@ -2650,14 +2650,34 @@ pub(crate) fn node_language(
     doc: Option<&wave_dom::Document>,
     node_id: Option<NodeId>,
 ) -> Option<&str> {
-    find_language(doc, node_id, &markup5ever::LocalName::from("lang"), &mut None)
+    let mut cache = LanguageCache::new();
+    find_language(doc, node_id, &markup5ever::LocalName::from("lang"), &mut cache)
 }
-/// The language of `node_id`. `cache` holds the last element asked about and its answer.
+/// Answers of the `lang` walk, by the element the walk starts from. Four direct-mapped slots
+/// that live only for one call of `shape_items`, so a DOM change cannot make them stale.
+struct LanguageCache<'a> {
+    slots: [Option<(NodeId, Option<&'a str>)>; 4],
+}
+impl<'a> LanguageCache<'a> {
+    fn new() -> Self {
+        Self { slots: [None; 4] }
+    }
+    #[inline]
+    fn get(&self, node: NodeId) -> Option<Option<&'a str>> {
+        let (last, answer) = self.slots[node.index() as usize & 3]?;
+        (last == node).then_some(answer)
+    }
+    #[inline]
+    fn put(&mut self, node: NodeId, answer: Option<&'a str>) {
+        self.slots[node.index() as usize & 3] = Some((node, answer));
+    }
+}
+/// The language of `node_id`. Every element the walk passes through gets the same answer.
 fn find_language<'a>(
     doc: Option<&'a wave_dom::Document>,
     node_id: Option<NodeId>,
     lang: &markup5ever::LocalName,
-    cache: &mut Option<(NodeId, Option<&'a str>)>,
+    cache: &mut LanguageCache<'a>,
 ) -> Option<&'a str> {
     let (Some(doc), Some(node)) = (doc, node_id) else { return None };
     let start = if doc.element(node).is_some() {
@@ -2665,13 +2685,17 @@ fn find_language<'a>(
     } else {
         flat_parent(doc, node)?
     };
-    if let Some((last, answer)) = *cache {
-        if last == start {
-            return answer;
-        }
+    if let Some(answer) = cache.get(start) {
+        return answer;
     }
+    let mut walked = [None; 8];
+    let mut count = 0usize;
     let mut node = start;
     let answer = loop {
+        if let Some(slot) = walked.get_mut(count) {
+            *slot = Some(node);
+            count += 1;
+        }
         if let Some(value) = doc.attr(node, lang) {
             let trimmed = value.trim();
             break (!trimmed.is_empty()).then_some(trimmed);
@@ -2681,7 +2705,9 @@ fn find_language<'a>(
             None => break None,
         }
     };
-    *cache = Some((start, answer));
+    for visited in walked.iter().take(count).flatten() {
+        cache.put(*visited, answer);
+    }
     answer
 }
 fn lang_is_ja_zh_text(language: Option<&str>) -> bool {
