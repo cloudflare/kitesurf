@@ -12,7 +12,7 @@ use style::properties::ComputedValues;
 use style::values::computed::{LengthOrAuto, Overflow};
 use style::values::generics::ClipRectOrAuto;
 use wave_dom::{Document, NodeId};
-use wave_layout::fragment::FragmentTree;
+use wave_layout::fragment::{FragmentTree, LineItem};
 use wave_layout::geometry::{snap_to_pixel, PhysicalPoint, PhysicalRect};
 use wave_layout::query::ScrollState;
 use wave_layout::view::{LayoutView, Piece, PieceFacts, Rounded, ViewItem};
@@ -2102,27 +2102,33 @@ impl<'a> PlanBuilder<'a> {
         origin: PhysicalPoint,
     ) -> Option<PhysicalRect> {
         let ink = self.view.ink_overflow(id)?;
-        let border = facts.border;
-        Some(if ink.width <= 0.0 || ink.height <= 0.0 {
-            PhysicalRect {
-                x: origin.x,
-                y: origin.y,
-                width: border.width,
-                height: border.height,
+        let rect = ink_rect(ink, facts.border, origin);
+        if rects_intersect(rect, self.viewport_clip) || !self.has_lines(id) {
+            return Some(rect);
+        }
+        Some(ink_rect(self.line_ink(id, ink), facts.border, origin))
+    }
+
+    /// The ink of a piece's lines: a long nowrap line paints past the box that holds it.
+    fn line_ink(&self, id: Piece, ink: PhysicalRect) -> PhysicalRect {
+        let mut union = ink;
+        for (line, items) in self.view.lines_with_items(id) {
+            union = union_rect(union, line.rect);
+            for item in items {
+                let LineItem::TextRun {
+                    x,
+                    y,
+                    width,
+                    is_vertical,
+                    ..
+                } = item
+                else {
+                    continue;
+                };
+                union = union_rect(union, run_rect(line.rect, *x, *y, *width, *is_vertical));
             }
-        } else {
-            let (dx, dy) = if ink == border {
-                (0.0, 0.0)
-            } else {
-                (ink.x, ink.y)
-            };
-            PhysicalRect {
-                x: origin.x + dx,
-                y: origin.y + dy,
-                width: ink.width,
-                height: ink.height,
-            }
-        })
+        }
+        union
     }
 
     /// A zero-area box paints nothing unless it reaches out or owns painted content.
@@ -2473,6 +2479,47 @@ fn open_unclipped_axes(mut rect: PhysicalRect, axes: (bool, bool)) -> PhysicalRe
         rect.height += UNCLIPPED_REACH * 2.0;
     }
     rect
+}
+
+/// A text run's rect in the line's fragment, along the axis it advances on.
+fn run_rect(line: PhysicalRect, x: f32, y: f32, width: f32, vertical: bool) -> PhysicalRect {
+    if vertical {
+        PhysicalRect {
+            x: line.x,
+            y,
+            width: line.width,
+            height: width,
+        }
+    } else {
+        PhysicalRect {
+            x,
+            y: line.y,
+            width,
+            height: line.height,
+        }
+    }
+}
+
+fn ink_rect(ink: PhysicalRect, border: PhysicalRect, origin: PhysicalPoint) -> PhysicalRect {
+    if ink.width <= 0.0 || ink.height <= 0.0 {
+        return PhysicalRect {
+            x: origin.x,
+            y: origin.y,
+            width: border.width,
+            height: border.height,
+        };
+    }
+    let (dx, dy) = if ink == border {
+        (0.0, 0.0)
+    } else {
+        (ink.x, ink.y)
+    };
+    PhysicalRect {
+        x: origin.x + dx,
+        y: origin.y + dy,
+        width: ink.width,
+        height: ink.height,
+    }
 }
 
 fn union_rect(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
