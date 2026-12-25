@@ -205,7 +205,7 @@ pub(crate) struct WordWidths {
     ascii: ascii::AsciiLuts,
     /// Segmented items of paragraphs already seen, keyed by everything that shapes them.
     para_items: ParaItems,
-    para_variants: Vec<ParaVariant>,
+    para_variants: ParaVariants,
     para_variant_map: FxHashMap<ParaVariant, u16>,
     para_align: Vec<AlignGroup>,
     para_rare: Vec<RareItem>,
@@ -228,18 +228,22 @@ fn hash_bytes<K, V>(map: &FxHashMap<K, V>) -> usize {
 #[cold]
 #[inline(never)]
 fn para_variant_id(
-    variants: &mut Vec<ParaVariant>,
+    variants: &mut ParaVariants,
     map: &mut FxHashMap<ParaVariant, u16>,
     wanted: ParaVariant,
 ) -> Option<u16> {
     if let Some(&at) = map.get(&wanted) {
         return Some(at);
     }
-    let at = variants.len();
-    if at > usize::from(u16::MAX) {
+    let at = variants.len;
+    if at >= PARA_VARIANT_SLOTS {
         return None;
     }
-    variants.push(wanted);
+    let slots = variants
+        .slots
+        .get_or_insert_with(|| Box::new([EMPTY_VARIANT; PARA_VARIANT_SLOTS]));
+    slots[at] = wanted;
+    variants.len = at + 1;
     map.insert(wanted, at as u16);
     Some(at as u16)
 }
@@ -353,7 +357,7 @@ impl WordWidths {
 
     fn para_bytes(&self) -> usize {
         self.para_items.bytes()
-            + self.para_variants.len() * std::mem::size_of::<ParaVariant>()
+            + self.para_variants.bytes()
             + self.para_align.len() * std::mem::size_of::<AlignGroup>()
             + self.para_rare.len() * std::mem::size_of::<RareItem>()
             + self.para_atomics.len() * std::mem::size_of::<AtomicItem>()
@@ -414,11 +418,8 @@ impl WordWidths {
     /// Undo a paragraph that was cut off after it started writing items.
     fn para_rollback(&mut self, items: usize, variants: usize) {
         self.para_items.truncate(items);
-        if variants < self.para_variants.len() {
-            for variant in self.para_variants.drain(variants..) {
-                self.para_variant_map.remove(&variant);
-            }
-        }
+        self.para_variants
+            .truncate(variants, &mut self.para_variant_map);
         self.para_align.shrink_to_fit();
         self.para_rare.shrink_to_fit();
         self.para_atomics.shrink_to_fit();
@@ -450,7 +451,7 @@ impl WordWidths {
         }
         let mark = (
             self.para_items.len(),
-            self.para_variants.len(),
+            self.para_variants.len,
             self.para_align.len(),
             self.para_rare.len(),
             self.para_atomics.len(),
@@ -943,6 +944,50 @@ impl PartialEq for ParaVariant {
 
 impl Eq for ParaVariant {}
 
+/// Variant slots of the paragraph cache, a power of two so an item index masks to a slot.
+const PARA_VARIANT_SLOTS: usize = 1024;
+const PARA_VARIANT_MASK: usize = PARA_VARIANT_SLOTS - 1;
+const EMPTY_VARIANT: ParaVariant = ParaVariant {
+    shift: 0,
+    group: 0,
+    over: 0,
+    under: 0,
+    line_height: 0,
+    trail: 0,
+};
+
+/// Shared paragraph variants in a fixed table that items index with a mask.
+#[derive(Debug, Default)]
+struct ParaVariants {
+    slots: Option<Box<[ParaVariant; PARA_VARIANT_SLOTS]>>,
+    len: usize,
+}
+
+impl ParaVariants {
+    fn bytes(&self) -> usize {
+        self.len * std::mem::size_of::<ParaVariant>()
+    }
+
+    fn slots(&self) -> Option<&[ParaVariant; PARA_VARIANT_SLOTS]> {
+        self.slots.as_deref()
+    }
+
+    /// The fixed slot table has no spare capacity to release.
+    fn shrink_to_fit(&mut self) {}
+
+    fn truncate(&mut self, len: usize, map: &mut FxHashMap<ParaVariant, u16>) {
+        if len >= self.len {
+            return;
+        }
+        if let Some(slots) = self.slots.as_deref() {
+            for variant in &slots[len..self.len] {
+                map.remove(variant);
+            }
+        }
+        self.len = len;
+    }
+}
+
 /// A start and length in a paragraph table.
 #[derive(Clone, Copy, Debug)]
 struct ParaSpan {
@@ -1299,9 +1344,13 @@ impl QItemSource for [QItem] {
 }
 
 #[inline(always)]
-fn para_item(chunk: &[ParaItem], offset: usize, variants: &[ParaVariant]) -> QItem {
+fn para_item(
+    chunk: &[ParaItem],
+    offset: usize,
+    variants: &[ParaVariant; PARA_VARIANT_SLOTS],
+) -> QItem {
     let item = &chunk[offset];
-    let variant = &variants[item.variant as usize];
+    let variant = &variants[usize::from(item.variant) & PARA_VARIANT_MASK];
     let trail = f32::from_bits(variant.trail);
     QItem {
         kind: kind_from_code(item.meta & 7),
@@ -1322,7 +1371,7 @@ fn para_item(chunk: &[ParaItem], offset: usize, variants: &[ParaVariant]) -> QIt
 #[derive(Clone, Copy)]
 struct ParaView<'a> {
     items: &'a ParaItems,
-    variants: &'a [ParaVariant],
+    variants: &'a [ParaVariant; PARA_VARIANT_SLOTS],
     start: usize,
     len: usize,
 }
@@ -1330,17 +1379,18 @@ struct ParaView<'a> {
 impl ParaView<'_> {
     fn new<'a>(
         items: &'a ParaItems,
-        variants: &'a [ParaVariant],
+        variants: &'a ParaVariants,
         range: ParaRange,
     ) -> Option<ParaView<'a>> {
         let span = range.items();
         let (start, len) = (span.start(), span.len());
-        if !items.fits(start, len) || variants.is_empty() {
+        let slots = variants.slots()?;
+        if !items.fits(start, len) {
             return None;
         }
         Some(ParaView {
             items,
-            variants,
+            variants: slots,
             start,
             len,
         })
@@ -1391,7 +1441,8 @@ impl QItemSource for ParaView<'_> {
     fn item_in<'a>(&'a self, chunk: &&'a [ParaItem], at: usize) -> (&'a ParaItem, &'a ParaVariant) {
         let items = *chunk;
         let item = &items[at];
-        (item, &self.variants[item.variant as usize])
+        let variant = &self.variants[usize::from(item.variant) & PARA_VARIANT_MASK];
+        (item, variant)
     }
 
     type Iter<'a>
@@ -1411,7 +1462,7 @@ impl QItemSource for ParaView<'_> {
 /// The items of one `ParaView` chunk, each paired with its shared variant.
 struct ParaChunkIter<'a> {
     items: std::slice::Iter<'a, ParaItem>,
-    variants: &'a [ParaVariant],
+    variants: &'a [ParaVariant; PARA_VARIANT_SLOTS],
 }
 
 impl<'a> Iterator for ParaChunkIter<'a> {
@@ -1419,7 +1470,8 @@ impl<'a> Iterator for ParaChunkIter<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let item = self.items.next()?;
-        Some((item, &self.variants[item.variant as usize]))
+        let variant = &self.variants[usize::from(item.variant) & PARA_VARIANT_MASK];
+        Some((item, variant))
     }
 }
 
@@ -3743,7 +3795,9 @@ fn load_para_items(quick: &mut Quick, range: ParaRange) -> bool {
     let (items_start, items_len) = (items_span.start(), items_span.len());
     let (rare_start, rare_len) = (rare_span.start(), rare_span.len());
     let (atomics_start, atomics_len) = (atomics_span.start(), atomics_span.len());
-    let kinds = &quick.table.para_variants;
+    let Some(kinds) = quick.table.para_variants.slots() else {
+        return false;
+    };
     let rare = quick.table.para_rare.get(rare_start..rare_start + rare_len);
     let atomics = quick
         .table
@@ -3767,7 +3821,7 @@ fn load_para_items(quick: &mut Quick, range: ParaRange) -> bool {
         for at in from..from + count {
             let item = &chunk[at];
             let meta = item.meta;
-            let variant = &kinds[item.variant as usize];
+            let variant = &kinds[usize::from(item.variant) & PARA_VARIANT_MASK];
             let trailing = f32::from_bits(variant.trail);
             quick.items.push(QItem {
                 kind: kind_from_code(meta & 7),
@@ -3984,17 +4038,99 @@ fn push_rare_item(quick: &mut Quick) {
     });
 }
 
+const TRIM_LO: u64 = 0x0101_0101_0101_0101;
+const TRIM_HI: u64 = 0x8080_8080_8080_8080;
+const TRIM_LOW_BITS: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+
+#[inline]
+fn is_trim_byte(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0c)
+}
+
+/// High bit of each byte lane set when that byte equals `byte`.
+#[inline]
+fn trim_byte_high(word: u64, byte: u8) -> u64 {
+    let diff = word ^ (u64::from(byte) * TRIM_LO);
+    let low = diff & TRIM_LOW_BITS;
+    !((low.wrapping_add(TRIM_LOW_BITS)) | diff) & TRIM_HI
+}
+
+/// High bit of each byte lane set when that byte is collapsible whitespace.
+#[inline]
+fn trim_ws_high(word: u64) -> u64 {
+    trim_byte_high(word, b' ')
+        | trim_byte_high(word, b'\t')
+        | trim_byte_high(word, b'\n')
+        | trim_byte_high(word, b'\r')
+        | trim_byte_high(word, 0x0c)
+}
+
+/// The byte length after stripping the trailing whitespace of `bytes[..end]`.
+#[inline]
+fn trim_run_end(bytes: &[u8], mut end: usize) -> usize {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::{u8x16_bitmask, u8x16_eq, u8x16_splat, v128_or};
+        let space = u8x16_splat(b' ');
+        let tab = u8x16_splat(b'\t');
+        let lf = u8x16_splat(b'\n');
+        let cr = u8x16_splat(b'\r');
+        let ff = u8x16_splat(0x0c);
+        while end >= 16 {
+            let Ok(chunk) = <&[u8; 16]>::try_from(&bytes[end - 16..end]) else {
+                break;
+            };
+            let value = load_v128(chunk);
+            let ws = v128_or(
+                v128_or(u8x16_eq(value, space), u8x16_eq(value, tab)),
+                v128_or(
+                    v128_or(u8x16_eq(value, lf), u8x16_eq(value, cr)),
+                    u8x16_eq(value, ff),
+                ),
+            );
+            let bits = u32::from(u8x16_bitmask(ws));
+            if bits != 0xffff {
+                let nonws = !bits & 0xffff;
+                return end - 16 + (31 - nonws.leading_zeros()) as usize + 1;
+            }
+            end -= 16;
+        }
+    }
+    while end >= 8 {
+        let Ok(chunk) = <&[u8; 8]>::try_from(&bytes[end - 8..end]) else {
+            break;
+        };
+        let ws = trim_ws_high(u64::from_le_bytes(*chunk));
+        if ws != TRIM_HI {
+            let nonws = !ws & TRIM_HI;
+            return end - 8 + (63 - nonws.leading_zeros()) as usize / 8 + 1;
+        }
+        end -= 8;
+    }
+    let ws = trim_ws_high(tail_word(&bytes[..end]));
+    let nonws = !ws & TRIM_HI & ((1u64 << (end * 8)) - 1);
+    if nonws == 0 {
+        return 0;
+    }
+    ((63 - nonws.leading_zeros()) as usize / 8) + 1
+}
+
 /// Byte length of the segment without its trailing collapsible whitespace.
+#[inline]
 fn trim_segment(segment: &str, keep: bool, wrap: bool, break_spaces: bool) -> usize {
     if (keep && !wrap) || break_spaces {
         return segment.len();
     }
     let bytes = segment.as_bytes();
     let mut end = bytes.len();
-    while end > 0 && matches!(bytes[end - 1], b' ' | b'\t' | b'\n' | b'\r' | 0x0c) {
-        end -= 1;
+    if end == 0 || !is_trim_byte(bytes[end - 1]) {
+        return end;
     }
-    end
+    end -= 1;
+    if end == 0 || !is_trim_byte(bytes[end - 1]) {
+        return end;
+    }
+    trim_run_end(bytes, end - 1)
 }
 
 /// Shape a CJK text event and return the font and weight of its last character.
@@ -4304,6 +4440,7 @@ fn shape_ascii_piece(
     scratch: &mut String,
     runs: &[BidiRun],
     segment: &str,
+    trim: usize,
     offset: usize,
     first_segment: bool,
     at_end: bool,
@@ -4333,7 +4470,6 @@ fn shape_ascii_piece(
         },
         after: after.unwrap_or(""),
     };
-    let trim = trim_segment(segment, event.keep, event.wrap, event.break_spaces);
     let measured = if runs.is_empty() {
         measure_segment(
             quick,
@@ -4502,6 +4638,11 @@ fn fast_ascii_words(
             let has_space = len < tail.len();
             let segment_end = word_start + len + usize::from(has_space);
             let segment = &source[word_start..segment_end];
+            let trim = if (event.keep && !event.wrap) || event.break_spaces {
+                segment.len()
+            } else {
+                len
+            };
             if !shape_ascii_piece(
                 quick,
                 text,
@@ -4510,6 +4651,7 @@ fn fast_ascii_words(
                 scratch,
                 runs,
                 segment,
+                trim,
                 word_start,
                 first_segment,
                 segment_end == bytes.len(),
@@ -5528,7 +5670,7 @@ fn break_line_plain_para(
             let meta = item.meta;
             let kind = kind_from_code(meta & 7);
             let width = item.width;
-            let variant = &items.variants[item.variant as usize];
+            let variant = &items.variants[usize::from(item.variant) & PARA_VARIANT_MASK];
             let item_trail = f32::from_bits(variant.trail);
             let kept = if meta & 64 != 0 { item_trail } else { 0.0 };
             if kind == Kind::Text {
