@@ -30,7 +30,8 @@ glue.initSync({ module: readFileSync(resolve(wasmPath)) });
 
 const session = new glue.Session();
 const setupError = session.eval(
-  "var C = function C() { return C; };" +
+  "var window = {};" +
+    "var C = function C() { return C; };" +
     "var f = function f(x) { return x; };" +
     "var ev = eval;" +
     "function deep(n, t) { return n ? deep(n - 1, t) : ev(t); }",
@@ -41,13 +42,27 @@ if (setupError !== undefined) {
   process.exit(1);
 }
 
-function checkCase(shape, calls) {
-  const source = shape.source(shape.workingDepth);
+// Indirect eval enters parser/preparse at MIN_PREPARSE_INDIRECT_EVAL_SOURCE (8 KiB).
+// Wrapping shape.inline in a function declaration puts every shape inside a deferred body.
+const PREPARSE_EVAL_FILLER = " ".repeat(8_192);
+
+function preparseSource(shape) {
+  const body = shape.inline(shape.workingDepth);
+  return (
+    `${PREPARSE_EVAL_FILLER}window.__result = ""; ` +
+    `function __pre() { ${body} } __pre(); window.__result`
+  );
+}
+
+function checkCase(shape, calls, mode) {
+  const isPreparse = mode === "preparse";
+  const source = isPreparse ? preparseSource(shape) : shape.source(shape.workingDepth);
+  const beforeLazy = isPreparse ? session.lazy_compiled() : 0;
   lastOutput = null;
   try {
     const error = session.eval(
       `__print(String(deep(${calls}, ${JSON.stringify(source)})));`,
-      `${shape.name}.js`,
+      `${shape.name}${isPreparse ? "-preparse" : ""}.js`,
     );
     if (error !== undefined) {
       return { ok: false, trapped: false, detail: error.split("\n")[0] };
@@ -59,6 +74,13 @@ function checkCase(shape, calls) {
         detail: `expected ${JSON.stringify(shape.expected)}, got ${JSON.stringify(lastOutput)}`,
       };
     }
+    if (isPreparse && session.lazy_compiled() <= beforeLazy) {
+      return {
+        ok: false,
+        trapped: false,
+        detail: `preparser did not defer function (lazy_compiled=${beforeLazy})`,
+      };
+    }
     return { ok: true, trapped: false, detail: "" };
   } catch (error) {
     return { ok: false, trapped: true, detail: String(error) };
@@ -67,25 +89,30 @@ function checkCase(shape, calls) {
 
 const failedShapes = [];
 const callDepths = [0, NESTED_CALLS];
+const modes = ["eval", "preparse"];
 let trapped = false;
 
-for (const shape of SHAPES) {
-  if (trapped) break;
+function runShape(shape) {
   let shapeFailed = false;
-  for (const calls of callDepths) {
-    const result = checkCase(shape, calls);
-    if (!result.ok) {
-      console.error(
-        `FAIL ${shape.name} (depth=${shape.workingDepth}, calls=${calls}): ${result.detail}`,
-      );
+  for (const mode of modes) {
+    for (const calls of callDepths) {
+      const result = checkCase(shape, calls, mode);
+      if (result.ok) continue;
+      const label = `${shape.name} (${mode}, depth=${shape.workingDepth}, calls=${calls})`;
+      console.error(`FAIL ${label}: ${result.detail}`);
       shapeFailed = true;
       if (result.trapped) {
         trapped = true;
-        break;
+        return true;
       }
     }
   }
-  if (shapeFailed) failedShapes.push(shape.name);
+  return shapeFailed;
+}
+
+for (const shape of SHAPES) {
+  if (trapped) break;
+  if (runShape(shape)) failedShapes.push(shape.name);
 }
 
 if (failedShapes.length > 0) {
@@ -94,5 +121,6 @@ if (failedShapes.length > 0) {
 }
 
 console.log(
-  `PASS: all ${SHAPES.length} nesting shapes succeeded at 0 and ${NESTED_CALLS} nested calls`,
+  `PASS: all ${SHAPES.length} nesting shapes succeeded in eval and preparse modes ` +
+    `at 0 and ${NESTED_CALLS} nested calls`,
 );

@@ -107,6 +107,9 @@ impl Session {
         // Pages run with a finite budget, which adds work to every loop back edge. Without
         // one the benchmark would report a speed that no page gets.
         vm.reset_fuel(1 << 60);
+        // Pages defer functions above the shared threshold and preparse large sources.
+        // Enabling the same threshold keeps benchmarks and nesting checks on that path.
+        vm.enable_lazy_compilation(Vm::DEFAULT_LAZY_MIN_BYTES);
         Self {
             engine: AssertUnwindSafe(engine),
         }
@@ -125,5 +128,9 @@ impl Session {
 
     pub fn collections(&mut self) -> f64 {
         self.engine.realm_mut().vm.heap.gc_count() as f64
+    }
+
+    pub fn lazy_compiled(&mut self) -> f64 {
+        self.engine.realm_mut().vm.lazy_run_stats().1 as f64
     }
 }

@@ -14,6 +14,10 @@ use crate::value::ChunkId;
 use super::{OpResult, Vm, exception};
 
 impl Vm {
+    /// Minimum function byte length deferred by page realms and standalone benchmarks.
+    /// Shared so wind-bench and the nesting test run the same parser path as pages.
+    pub const DEFAULT_LAZY_MIN_BYTES: u32 = 256;
+
     /// Enables deferred function compilation for scripts compiled by this VM.
     pub fn enable_lazy_compilation(&mut self, min_bytes: u32) {
         let policy = LazyPolicy {
