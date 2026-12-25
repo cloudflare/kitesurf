@@ -24,8 +24,8 @@ fn intern_str_and_intern_utf16_pack_mostly_latin1_and_preserve_surrogates() {
     let from_u16 = arena.intern_utf16(&expected);
     for id in [from_str, from_u16] {
         assert!(matches!(
-            arena.get(id).map(|data| &data.kind),
-            Some(StringKind::Slice { parent, .. }) if *parent == WIDE_PARENT
+            arena.get(id),
+            Some(JsStringData::Slice { parent, .. }) if *parent == WIDE_PARENT
         ));
         assert_eq!(arena.len(id), 12288);
         assert!(arena.is_utf16(id));
@@ -47,25 +47,19 @@ fn intern_str_and_intern_utf16_pack_mostly_latin1_and_preserve_surrogates() {
 fn mostly_wide_and_all_latin1_stay_in_canonical_kinds() {
     let mut arena = StringArena::new();
     let wide = arena.intern_str(&"\u{3042}".repeat(5000));
-    assert!(matches!(
-        arena.get(wide).map(|data| &data.kind),
-        Some(StringKind::Utf16(_))
-    ));
+    assert!(matches!(arena.get(wide), Some(JsStringData::Utf16 { .. })));
     let wide_u16 = arena.intern_utf16(&[0x3042; 5000]);
     assert!(matches!(
-        arena.get(wide_u16).map(|data| &data.kind),
-        Some(StringKind::Utf16(_))
+        arena.get(wide_u16),
+        Some(JsStringData::Utf16 { .. })
     ));
     let latin = arena.intern_str(&"\u{00E9}".repeat(5000));
     assert!(matches!(
-        arena.get(latin).map(|data| &data.kind),
-        Some(StringKind::Latin1(_))
+        arena.get(latin),
+        Some(JsStringData::Latin1 { .. })
     ));
     let mixed = arena.intern_str(&("\u{20AC}".to_owned() + &"a".repeat(3000)));
-    assert!(matches!(
-        arena.get(mixed).map(|data| &data.kind),
-        Some(StringKind::Utf16(_))
-    ));
+    assert!(matches!(arena.get(mixed), Some(JsStringData::Utf16 { .. })));
     assert!(arena.wide.is_none());
 }
 
@@ -99,8 +93,8 @@ fn slices_narrow_small_copies_and_share_large_views_without_flattening() {
     assert!(arena.eq_str(small, "hello_token"));
     assert!(arena.is_ascii(small));
     assert!(matches!(
-        arena.get(small).map(|data| &data.kind),
-        Some(StringKind::Ascii(_))
+        arena.get(small),
+        Some(JsStringData::AsciiShort { .. })
     ));
     let single = arena.slice(wide, 4000, 1);
     assert_eq!(single, StringId(u32::from(b'h') + 1));
@@ -114,8 +108,8 @@ fn slices_narrow_small_copies_and_share_large_views_without_flattening() {
     );
     let big = arena.slice(wide, 1000, 5000);
     assert!(matches!(
-        arena.get(big).map(|data| &data.kind),
-        Some(StringKind::Slice { parent, start, len })
+        arena.get(big),
+        Some(JsStringData::Slice { parent, start, len })
             if *parent == wide && *start == 1000 && *len == 5000
     ));
     assert_eq!(arena.unit_at(big, 3000), Some(u16::from(b'h')));

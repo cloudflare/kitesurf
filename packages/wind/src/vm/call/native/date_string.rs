@@ -9,7 +9,7 @@ use crate::builtins::symbol::SYMBOL_TO_STRING_TAG;
 use crate::builtins::{date_math, math_ops, number_ops, string_ops};
 use crate::heap::{FLAG_ERROR, FLAG_TRACE, ObjHeader, ObjectKind};
 use crate::host::HostHooks;
-use crate::string::{BUFFER_PARENT, StringArena, StringKind, Text};
+use crate::string::{BUFFER_PARENT, JsStringData, StringArena, Text};
 use crate::value::{ObjectId, ShapeId, StringId, Value};
 use crate::vm::exception;
 use crate::vm::packed::Packed;
@@ -45,15 +45,16 @@ pub(super) fn unit_at(vm: &mut Vm, id: StringId, index: i32) -> Option<u16> {
     if !id.is_gc_managed() {
         return (index == 0 && id.0 != 0).then(|| (id.0 - 1) as u16);
     }
-    match vm.heap.strings.get(id).map(|data| &data.kind) {
-        Some(StringKind::Ascii(text)) => {
-            text.as_bytes().get(index as usize).copied().map(u16::from)
+    match vm.heap.strings.get(id) {
+        Some(data) if data.ascii_bytes().is_some() => {
+            let bytes = data.ascii_bytes()?;
+            bytes.get(index as usize).copied().map(u16::from)
         }
-        Some(StringKind::Latin1(bytes)) => bytes.get(index as usize).copied().map(u16::from),
-        Some(StringKind::Utf16(units)) => units.get(index as usize).copied(),
-        Some(&StringKind::Slice { parent, start, len }) if parent.is_gc_managed() => {
-            unit_at_slice(vm, id, (parent, start, len), index)
-        }
+        Some(JsStringData::Latin1 { bytes, .. }) => bytes.get(index as usize).map(|&b| b as u16),
+        Some(JsStringData::Utf16 { units, .. }) => units.get(index as usize).copied(),
+        Some(&JsStringData::Slice {
+            parent, start, len, ..
+        }) if parent.is_gc_managed() => unit_at_slice(vm, id, (parent, start, len), index),
         _ => super::unit_at_fallback(vm, id, index),
     }
 }
@@ -69,15 +70,17 @@ pub(super) fn unit_at_slice(
         return None;
     }
     let at = (start + index) as usize;
-    match vm.heap.strings.get(parent).map(|data| &data.kind) {
-        Some(StringKind::Ascii(text)) => text.as_bytes().get(at).copied().map(u16::from),
-        Some(StringKind::Latin1(bytes)) => bytes.get(at).copied().map(u16::from),
-        Some(StringKind::Utf16(units)) => units.get(at).copied(),
-        Some(&StringKind::Slice {
-            parent: tag,
-            start: slot,
+    match vm.heap.strings.get(parent) {
+        Some(data @ (JsStringData::AsciiShort { .. } | JsStringData::AsciiLong { .. })) => {
+            data.ascii_bytes()?.get(at).copied().map(u16::from)
+        }
+        Some(JsStringData::Latin1 { bytes, .. }) => bytes.get(at).copied().map(u16::from),
+        Some(JsStringData::Utf16 { units, .. }) => units.get(at).copied(),
+        Some(&JsStringData::Slice {
+            parent: p,
+            start: s,
             ..
-        }) if tag == BUFFER_PARENT => vm.heap.strings.buffer_byte(slot, at).map(u16::from),
+        }) if p == BUFFER_PARENT => vm.heap.strings.buffer_byte(s, at).map(u16::from),
         _ => super::unit_at_fallback(vm, id, index),
     }
 }
@@ -452,19 +455,17 @@ fn code_point_at(vm: &mut Vm, this: Value, first: Value, count: usize) -> Value 
     }
     let at = index as u32;
     if let Some(data) = vm.heap.strings.get(id) {
-        match &data.kind {
-            StringKind::Ascii(text) => {
-                return text
-                    .as_bytes()
-                    .get(at as usize)
-                    .map_or(Value::UNDEFINED, |&byte| Value::from_i32(i32::from(byte)));
+        match data {
+            data @ (JsStringData::AsciiShort { .. } | JsStringData::AsciiLong { .. }) => {
+                let byte = data.ascii_bytes().and_then(|bytes| bytes.get(at as usize));
+                return byte.map_or(Value::UNDEFINED, |&byte| Value::from_i32(i32::from(byte)));
             }
-            StringKind::Latin1(bytes) => {
+            JsStringData::Latin1 { bytes, .. } => {
                 return bytes
                     .get(at as usize)
                     .map_or(Value::UNDEFINED, |&byte| Value::from_i32(i32::from(byte)));
             }
-            StringKind::Utf16(units) => {
+            JsStringData::Utf16 { units, .. } => {
                 let Some(&unit) = units.get(at as usize) else {
                     return Value::UNDEFINED;
                 };
@@ -577,15 +578,14 @@ fn is_latin1_ws(byte: u8) -> bool {
 #[inline(always)]
 fn flat_latin1(strings: &StringArena, id: StringId) -> Option<&[u8]> {
     if let Some(data) = strings.get(id) {
-        return match &data.kind {
-            StringKind::Ascii(text) => Some(text.as_bytes()),
-            StringKind::Latin1(bytes) => Some(bytes),
-            StringKind::Slice { .. } => match strings.text(id) {
+        return data.ascii_bytes().or_else(|| match data {
+            JsStringData::Latin1 { bytes, .. } => Some(bytes),
+            JsStringData::Slice { .. } => match strings.text(id) {
                 Some(Text::Latin1(bytes)) => Some(bytes),
                 _ => None,
             },
-            StringKind::Utf16(_) | StringKind::Rope { .. } => None,
-        };
+            _ => None,
+        });
     }
     match strings.text(id) {
         Some(Text::Latin1(bytes)) => Some(bytes),

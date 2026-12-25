@@ -13,7 +13,7 @@ use crate::error::ErrorKind;
 use crate::heap::{FLAG_EXTENSIBLE, FLAG_IS_PROTO, ObjHeader, ObjectKind, SlabClass};
 use crate::host::PropDesc;
 use crate::shape::{PropSlot, PropertyFlags};
-use crate::string::StringKind;
+use crate::string::JsStringData;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::name_lists::has_no_desc_fields;
 use crate::vm::ops::string_to_atom;
@@ -264,9 +264,11 @@ fn plain_prop_atom(vm: &mut Vm, prop: Value) -> Option<Atom> {
         }
         return Some(string_to_atom(vm, id));
     }
-    let bytes = match &vm.heap.strings.get(id)?.kind {
-        StringKind::Ascii(text) => text.as_bytes(),
-        StringKind::Latin1(bytes) => bytes,
+    let bytes = match vm.heap.strings.get(id)? {
+        data @ (JsStringData::AsciiShort { .. } | JsStringData::AsciiLong { .. }) => {
+            data.ascii_bytes()?
+        }
+        JsStringData::Latin1 { bytes, .. } => &**bytes,
         _ => return None,
     };
     if bytes.first().is_some_and(u8::is_ascii_digit) {

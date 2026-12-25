@@ -4,7 +4,7 @@
 //! Long mostly-Latin-1 text in fixed narrow and wide blocks, with indexed access and search.
 use std::cmp::Ordering;
 use memchr::{memchr, memrchr};
-use super::{AsciiText, StringArena, StringKind};
+use super::{JsStringData, StringArena};
 use crate::value::StringId;
 pub(crate) const WIDE_PARENT: StringId = StringId(2);
 const BLOCK_SHIFT: u32 = 11;
@@ -265,11 +265,11 @@ impl WideBlocks {
     #[cold]
     #[inline(never)]
     #[optimize(size)]
-    pub(crate) fn slice_kind(&self, start: u32, len: u32) -> StringKind {
+    pub(crate) fn slice_kind(&self, start: u32, len: u32) -> JsStringData {
         let start = start.min(self.len);
         let len = len.min(self.len - start);
         if len == 0 {
-            return StringKind::Ascii(AsciiText::from_ascii(""));
+            return JsStringData::from_ascii("");
         }
         let first_block = start >> BLOCK_SHIFT;
         if first_block == (start + len - 1) >> BLOCK_SHIFT
@@ -286,7 +286,7 @@ impl WideBlocks {
         if units.iter().all(|&unit| unit <= 0xFF) {
             return super::build::latin1_kind(units.iter().map(|&unit| unit as u8).collect());
         }
-        StringKind::Utf16(units.into_boxed_slice())
+        JsStringData::utf16(units.into_boxed_slice())
     }
     #[cold]
     #[inline(never)]
@@ -635,7 +635,7 @@ impl StringArena {
         if units.iter().all(|&unit| unit <= 0xFF) {
             return self.alloc_latin1(units.iter().map(|&unit| unit as u8).collect());
         }
-        self.alloc(StringKind::Utf16(units.to_vec().into_boxed_slice()))
+        self.alloc_data(JsStringData::utf16(units.to_vec().into_boxed_slice()))
     }
     #[cold]
     #[inline(never)]
@@ -648,7 +648,7 @@ impl StringArena {
         match build {
             UnitsBuild::Latin1(bytes) => self.alloc_latin1(bytes),
             UnitsBuild::Wide(wb) => self.alloc_wide_blocks(wb),
-            UnitsBuild::Utf16(units) => self.alloc(StringKind::Utf16(units)),
+            UnitsBuild::Utf16(units) => self.alloc_data(JsStringData::utf16(units)),
         }
     }
     pub fn intern_str(&mut self, text: &str) -> StringId {
@@ -666,34 +666,26 @@ impl StringArena {
             return self.intern_latin1(&bytes);
         }
         let units: Vec<u16> = text.encode_utf16().collect();
-        self.alloc(StringKind::Utf16(units.into_boxed_slice()))
+        self.alloc_data(JsStringData::utf16(units.into_boxed_slice()))
     }
     fn alloc_wide_blocks(&mut self, wb: WideBlocks) -> StringId {
         let len = wb.len;
         let slot = alloc_wide_slot(&mut self.wide, wb);
-        let kind = StringKind::Slice {
-            parent: WIDE_PARENT,
-            start: slot,
-            len,
-        };
-        self.alloc_with_traits(kind, super::key::Traits::new(false).with_wide(true))
+        let data = JsStringData::slice(WIDE_PARENT, slot, len, false, true);
+        self.alloc_data(data)
     }
     #[cold]
     #[inline(never)]
     #[optimize(size)]
-    pub(super) fn flat_wide_or_utf16(&mut self, units: &[u16]) -> StringKind {
+    pub(super) fn flat_wide_or_utf16(&mut self, units: &[u16]) -> JsStringData {
         match classify_units(units) {
             UnitsBuild::Latin1(bytes) => super::build::latin1_kind(bytes),
             UnitsBuild::Wide(wb) => {
                 let len = wb.len;
                 let slot = alloc_wide_slot(&mut self.wide, wb);
-                StringKind::Slice {
-                    parent: WIDE_PARENT,
-                    start: slot,
-                    len,
-                }
+                JsStringData::slice(WIDE_PARENT, slot, len, false, true)
             }
-            UnitsBuild::Utf16(units) => StringKind::Utf16(units),
+            UnitsBuild::Utf16(units) => JsStringData::utf16(units),
         }
     }
     pub(super) fn wide_blocks(&self, slot: u32) -> Option<&WideBlocks> {
@@ -705,7 +697,7 @@ impl StringArena {
     pub(super) fn wide_unit(&self, slot: u32, index: u32) -> Option<u16> {
         self.wide_blocks(slot)?.unit_at(index)
     }
-    pub(super) fn wide_slice(&self, slot: u32, begin: usize, end: usize) -> Option<StringKind> {
+    pub(super) fn wide_slice(&self, slot: u32, begin: usize, end: usize) -> Option<JsStringData> {
         let wb = self.wide_blocks(slot)?;
         let start = u32::try_from(begin).ok()?;
         let len = u32::try_from(end.saturating_sub(begin)).ok()?;

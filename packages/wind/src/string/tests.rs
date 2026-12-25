@@ -66,10 +66,7 @@ fn lone_surrogates_survive_utf16_slicing_and_ropes() {
     assert_eq!(arena.code_units(rope), vec![0xD800, 0xDC00]);
     arena.flatten(rope);
     assert_eq!(arena.code_units(rope), vec![0xD800, 0xDC00]);
-    assert!(matches!(
-        arena.get(rope).map(|data| &data.kind),
-        Some(StringKind::Utf16(_))
-    ));
+    assert!(matches!(arena.get(rope), Some(JsStringData::Utf16 { .. })));
     assert_eq!(arena.to_rust_string_lossy(high), "\u{FFFD}");
     assert_eq!(arena.to_rust_string_lossy(rope), "\u{10000}");
 }
@@ -139,7 +136,10 @@ fn hashes_are_nonzero_cached_and_content_stable() {
     let second = arena.intern_utf16(&[0x0100, 0x0101]);
     let hash = arena.hash_of(first);
     assert_ne!(hash, 0);
-    assert_eq!(arena.get(first).map(|data| data.hash), Some(hash));
+    assert_eq!(
+        arena.get(first).map(|data| data.known_hash_raw()),
+        Some(hash)
+    );
     assert_eq!(arena.hash_of(first), hash);
     let second_hash = arena.hash_of(second);
     assert_ne!(second_hash, 0);
@@ -260,14 +260,11 @@ fn indexing_a_deep_rope_flattens_it_once() {
         text = arena.rope(text, StringId(1 + 97 + index % 26));
     }
     assert_eq!(arena.code_unit_for_index(text, 501), Some(97 + 499 % 26));
-    assert!(matches!(
-        arena.get(text).map(|data| &data.kind),
-        Some(StringKind::Rope { .. })
-    ));
+    assert!(matches!(arena.get(text), Some(JsStringData::Rope { .. })));
     assert_eq!(arena.code_unit_for_index(text, 0), Some(97));
     assert!(matches!(
-        arena.get(text).map(|data| &data.kind),
-        Some(StringKind::Ascii(_))
+        arena.get(text),
+        Some(JsStringData::AsciiLong { .. })
     ));
     assert_eq!(arena.code_unit_for_index(text, 502), None);
 }
@@ -294,8 +291,8 @@ fn shared_eval_source_promotes_once_and_preserves_reads() {
     let body = "function f() { return 1234567890; }";
     let id = arena.intern_str(body);
     assert!(matches!(
-        arena.get(id).map(|data| &data.kind),
-        Some(StringKind::Ascii(_))
+        arena.get(id),
+        Some(JsStringData::AsciiLong { .. })
     ));
     let bytes_before = arena.live_bytes();
     assert_eq!(bytes_before, body.len());
@@ -324,8 +321,8 @@ fn shared_eval_source_promotes_once_and_preserves_reads() {
     assert!(matches!(short, EvalSource::Owned(_)));
     assert_eq!(short.as_str(), "1 + 2");
     assert!(matches!(
-        arena.get(short_id).map(|data| &data.kind),
-        Some(StringKind::Ascii(_))
+        arena.get(short_id),
+        Some(JsStringData::AsciiShort { .. })
     ));
     assert!(!arena.is_shared(short_id));
     let sub = arena.slice_view(id, 0, 20);

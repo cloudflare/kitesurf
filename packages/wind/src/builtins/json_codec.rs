@@ -850,11 +850,10 @@ pub(crate) fn json_parse_string_vm(
             crate::string::Text::Latin1(b) => Some(b), _ => None,
         })
     } else {
-        vm.heap.strings.get(id).and_then(|data| match &data.kind {
-            crate::string::StringKind::Ascii(t) if t.len() <= 128 => Some(t.as_bytes()),
-            crate::string::StringKind::Latin1(b) if data.is_ascii() && b.len() <= 128 =>
-                Some(b.as_ref()),
-            _ => None,
+        vm.heap.strings.get(id).and_then(|data| match data {
+            crate::string::JsStringData::Latin1 { bytes, .. }
+                if data.is_ascii() && bytes.len() <= 128 => Some(bytes.as_ref()),
+            _ => data.ascii_bytes().filter(|bytes| bytes.len() <= 128),
         })
     };
     if let Some(src) = short_bytes {
