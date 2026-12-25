@@ -31,6 +31,19 @@ pub fn clear_cell_table_hint() {
 static ROOM_PTR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static ROOM_OLD: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static ROOM_NEW: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static LOW_GAP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Marks the free gap below `Heap::cells` as low so the next safe point slides the table
+/// before a small allocation crosses `top.base` and pins it below a secondary span.
+pub fn note_low_gap() {
+    LOW_GAP.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Reads and clears the pending low-gap flag set by the Wasm allocator.
+/// Returns `true` when `Heap::ensure_arena_room` should trigger a gap refill slide.
+pub fn take_low_gap() -> bool {
+    LOW_GAP.swap(false, core::sync::atomic::Ordering::Relaxed)
+}
 /// Returns and clears the pending `(ptr, old_bytes, new_bytes)` room request for an upcoming
 /// arena growth so the Wasm allocator can slide the cell table up only when needed.
 pub fn take_room_request() -> Option<(usize, usize, usize)> {
@@ -108,14 +121,17 @@ fn make_room_in_cells(
         let Some((ptr, old_bytes, new_bytes)) = req else {
             return;
         };
-        if *last_room_request == (ptr, new_bytes) {
+        let is_low_gap = ptr == 0 && old_bytes == 0 && new_bytes == 1;
+        if !is_low_gap && *last_room_request == (ptr, new_bytes) {
             return;
         }
         let cap = cells.capacity();
         if cap * GRANULE_BYTES < 256 * 1024 {
             return;
         }
-        *last_room_request = (ptr, new_bytes);
+        if !is_low_gap {
+            *last_room_request = (ptr, new_bytes);
+        }
         let ord = core::sync::atomic::Ordering::Relaxed;
         CELL_TABLE.store(cells.as_ptr() as usize, ord);
         ROOM_PTR.store(ptr, ord);
@@ -203,6 +219,11 @@ impl Heap {
             }
         );
         let _ = max_old;
+        if due.is_none() && take_low_gap() {
+            due = Some((0, 0, 1));
+        } else if due.is_some() {
+            let _ = take_low_gap();
+        }
         self.make_room_below_table(due);
     }
 

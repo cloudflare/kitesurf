@@ -1188,3 +1188,93 @@ fn shrink_top_tail_is_reused_by_hi_span_without_growing_memory() {
     alloc.dealloc(top4_again, four);
     assert_eq!(wind::heap::cell_table_hint(), 0);
 }
+
+#[test]
+fn low_gap_tripwire_signals_and_refills_without_pinning() {
+    let mut alloc = TestAlloc::new(MockPages::new());
+    let one = layout(1024 * 1024, 8);
+    let a = alloc.alloc(one);
+    assert!(!a.is_null());
+    fill(a, one.size(), 251);
+    let anchor_layout = layout(64 * 1024, 8);
+    let anchor = alloc.alloc(anchor_layout);
+    assert!(!anchor.is_null());
+    fill(anchor, anchor_layout.size(), 250);
+    wind::heap::CELL_TABLE.store(a as usize, Relaxed);
+    let two = layout(2 * 1024 * 1024, 8);
+    let a_top = alloc.realloc(a, one, two.size());
+    assert!(!a_top.is_null() && a_top != a);
+    fill(a_top, two.size(), 251);
+    let fill_hole = alloc.alloc(one);
+    assert!(!fill_hole.is_null() && (fill_hole as usize) < (anchor as usize));
+    fill(fill_hole, one.size(), 249);
+    let _ = wind::heap::take_low_gap();
+    let fb0 = memory_stats().3;
+    let mid = layout(160 * 1024, 8);
+    let p = alloc.alloc(mid);
+    assert!(!p.is_null());
+    assert_eq!(memory_stats().3, fb0);
+    assert!((p as usize) + mid.size() <= a_top as usize);
+    assert!(alloc.heap.0.oom_handler.4.at_end);
+    assert!(wind::heap::take_low_gap());
+    fill(p, mid.size(), 252);
+    wind::heap::set_room_request(0, 0, 1);
+    let two_m16 = layout(two.size() - 16, 8);
+    let a1 = alloc.realloc(a_top, two, two_m16.size());
+    assert!(!a1.is_null() && (a1 as usize) > (a_top as usize));
+    assert!(alloc.heap.0.oom_handler.4.at_end);
+    check(a1, two_m16.size(), 251);
+    check(p, mid.size(), 252);
+    check(anchor, anchor_layout.size(), 250);
+    check(fill_hole, one.size(), 249);
+    alloc.dealloc(p, mid);
+    alloc.dealloc(a1, two_m16);
+    alloc.dealloc(fill_hole, one);
+    alloc.dealloc(anchor, anchor_layout);
+    wind::heap::clear_cell_table_hint();
+}
+
+#[test]
+fn low_gap_unpins_small_top_above_small_hi_span() {
+    let mut alloc = TestAlloc::new(MockPages::new());
+    let one = layout(1024 * 1024, 8);
+    let a = alloc.alloc(one);
+    assert!(!a.is_null());
+    fill(a, one.size(), 253);
+    let anchor_layout = layout(64 * 1024, 8);
+    let anchor = alloc.alloc(anchor_layout);
+    assert!(!anchor.is_null());
+    fill(anchor, anchor_layout.size(), 250);
+    wind::heap::CELL_TABLE.store(a as usize, Relaxed);
+    let two = layout(2 * 1024 * 1024, 8);
+    let a_top = alloc.realloc(a, one, two.size());
+    assert!(!a_top.is_null() && a_top != a);
+    fill(a_top, two.size(), 253);
+    let fill_hole = alloc.alloc(one);
+    assert!(!fill_hole.is_null() && (fill_hole as usize) < (anchor as usize));
+    fill(fill_hole, one.size(), 249);
+    let _ = wind::heap::take_low_gap();
+    let pin_layout = layout(512 * 1024, 8);
+    let pin = alloc.alloc(pin_layout);
+    assert!(!pin.is_null());
+    assert!(!alloc.heap.0.oom_handler.4.at_end);
+    assert!(wind::heap::take_low_gap());
+    fill(pin, pin_layout.size(), 254);
+    wind::heap::set_room_request(0, 0, 1);
+    let two_m16 = layout(two.size() - 16, 8);
+    let a1 = alloc.realloc(a_top, two, two_m16.size());
+    assert!(!a1.is_null());
+    assert!((a1 as usize) >= (pin as usize) + pin_layout.size());
+    assert!(alloc.heap.0.oom_handler.4.at_end);
+    let hi_acme = alloc.heap.0.oom_handler.1.get_base_acme().unwrap().1 as usize;
+    assert!((a1 as usize) - hi_acme >= 128 * 1024);
+    check(a1, two_m16.size(), 253);
+    check(pin, pin_layout.size(), 254);
+    check(anchor, anchor_layout.size(), 250);
+    check(fill_hole, one.size(), 249);
+    alloc.dealloc(pin, pin_layout);
+    alloc.dealloc(a1, two_m16);
+    alloc.dealloc(fill_hole, one);
+    alloc.dealloc(anchor, anchor_layout);
+    wind::heap::clear_cell_table_hint();
+}
