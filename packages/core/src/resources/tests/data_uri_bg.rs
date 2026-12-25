@@ -161,7 +161,7 @@ fn data_uri_img_lays_out_after_clean_settle_pass() {
 }
 
 #[test]
-fn discover_pending_images_relayouts_after_sync_data_font_delivery() {
+fn discover_pending_images_settles_sync_data_font_without_relayout() {
     let html = r#"<!DOCTYPE html>
 <html><head><style>
   @font-face { font-family: "SyncFace"; src: url(data:font/woff2;base64,AA==); }
@@ -184,8 +184,8 @@ fn discover_pending_images_relayouts_after_sync_data_font_delivery() {
     assert_eq!(pending, 0);
     assert_eq!(
         dom.resolve_counts()[0],
-        2,
-        "a sync data: font delivery queued before discovery must force relayout"
+        1,
+        "a sync data: font delivery is applied before the first layout, so discovery must not relayout"
     );
 }
 

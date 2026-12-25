@@ -1487,7 +1487,29 @@ impl DomHandle {
                 Flush::Boxes => SvgUpdate::Size,
                 Flush::Style | Flush::All => SvgUpdate::Draw,
             };
-            let style_done = doc.flush_style(now, svg_update);
+            let mut style_done = doc.flush_style(now, svg_update);
+            // Apply data: deliveries queued by style and font demand before layout, so the
+            // first layout sees their bytes and a settle pass does not relayout after paint.
+            for _ in 0..3 {
+                if !self.net_provider.has_pending_sync_image()
+                    && !self.net_provider.has_pending_sync_layout_resource()
+                {
+                    break;
+                }
+                let epoch = doc.dom.style_text_epoch();
+                let font_pending = doc.pending_font_invalidation;
+                let replaced = doc.replaced_layout_dirty;
+                self.drain_document_messages(&mut doc);
+                let _ = self.net_provider.take_sync_image_urls();
+                let _ = self.net_provider.take_sync_layout_resource_delivered();
+                let restyle = doc.dom.style_text_epoch() != epoch
+                    || (!font_pending && doc.pending_font_invalidation)
+                    || (!replaced && doc.replaced_layout_dirty);
+                if !restyle {
+                    break;
+                }
+                style_done = doc.flush_style(now, svg_update);
+            }
             let has_container = doc.dom.has_size_container();
             let laid_out = !style_only || !style_done || has_container;
             if laid_out {
