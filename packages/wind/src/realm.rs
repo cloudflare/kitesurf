@@ -114,6 +114,7 @@ pub struct Intrinsics {
     pub throw_type_error: Option<ObjectId>,
     pub host_classes: HostClassIds,
     pub promise: PromiseIntrinsics,
+    pub static_holders: [Option<ObjectId>; 6],
 }
 
 /// The originals that engine code uses whatever the page does to the globals, and that a
@@ -161,6 +162,13 @@ impl PromiseIntrinsics {
 }
 
 impl Intrinsics {
+    pub(crate) fn is_rooted_static(&self, id: ObjectId) -> bool {
+        self.object_ctor == Some(id)
+            || self.array_ctor == Some(id)
+            || self.promise.ctor == Some(id)
+            || self.static_holders.contains(&Some(id))
+    }
+
     pub(crate) fn is_rooted_proto(&self, id: ObjectId) -> bool {
         [
             self.object_proto,
@@ -240,6 +248,7 @@ impl Intrinsics {
             host_classes,
             promise,
             typed_array_length_getter,
+            static_holders,
         } = *self;
         for id in [
             object_proto,
@@ -311,6 +320,9 @@ impl Intrinsics {
         generator.visit_roots(visit);
         async_generator.visit_roots(visit);
         promise.visit_roots(visit);
+        for id in static_holders.into_iter().flatten() {
+            visit(id);
+        }
     }
 }
 

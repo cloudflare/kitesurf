@@ -10,7 +10,7 @@ use crate::vm::Vm;
 use super::number;
 
 #[inline(always)]
-fn is_latin1_ws(byte: u8) -> bool {
+pub(super) fn is_latin1_ws(byte: u8) -> bool {
     byte == b' ' || byte.wrapping_sub(0x09) <= 4 || byte == 0xA0
 }
 

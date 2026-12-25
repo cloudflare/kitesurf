@@ -42,6 +42,9 @@ pub enum IcKind {
     NumberMember = 15,
     /// A built-in shortcut inherited from an object's prototype, guarded by the global epoch.
     ProtoShortcut = 16,
+    /// A built-in shortcut stored directly on a permanent static built-in object,
+    /// guarded by `proto_write_epoch` and the object id.
+    OwnShortcut = 17,
 }
 
 impl IcKind {
@@ -66,6 +69,7 @@ impl IcKind {
             14 => Self::TransitionOverflow,
             15 => Self::NumberMember,
             16 => Self::ProtoShortcut,
+            17 => Self::OwnShortcut,
             _ => Self::Uninitialized,
         }
     }

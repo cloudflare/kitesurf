@@ -20,13 +20,15 @@ pub(super) enum Owner {
 }
 
 #[rustfmt::skip]
-pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 23] = [
+pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 24] = [
     (
         Owner::Global,
         &[
             ("String", Shortcut::STRING_CALL),
             ("parseInt", Shortcut::PARSE_INT),
             ("Number", Shortcut::NUMBER_CALL),
+            ("isNaN", Shortcut::GLOBAL_IS_NAN),
+            ("isFinite", Shortcut::GLOBAL_IS_FINITE),
         ],
     ),
     (
@@ -65,6 +67,11 @@ pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 23] = [
             ("slice", Shortcut::STRING_SLICE),
             ("split", Shortcut::STRING_SPLIT),
             ("indexOf", Shortcut::STRING_INDEX_OF),
+            ("includes", Shortcut::STRING_INCLUDES),
+            ("startsWith", Shortcut::STRING_STARTS_WITH),
+            ("endsWith", Shortcut::STRING_ENDS_WITH),
+            ("lastIndexOf", Shortcut::STRING_LAST_INDEX_OF),
+            ("trim", Shortcut::STRING_TRIM),
         ],
     ),
     (
@@ -182,6 +189,14 @@ pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 23] = [
         &[
             ("toFixed", Shortcut::TO_FIXED),
             ("toString", Shortcut::NUMBER_TO_STRING),
+        ],
+    ),
+    (
+        Owner::Object("Number"),
+        &[
+            ("isInteger", Shortcut::NUMBER_IS_INTEGER),
+            ("isFinite", Shortcut::NUMBER_IS_FINITE),
+            ("isNaN", Shortcut::NUMBER_IS_NAN),
         ],
     ),
     (

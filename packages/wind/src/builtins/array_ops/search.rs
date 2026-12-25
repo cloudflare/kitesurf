@@ -11,6 +11,8 @@ use crate::vm::Vm;
 
 use super::IndexEqMode;
 
+mod inline;
+
 /// Result of a dense search in one word: `>= 0` found index, `-1` absent, `-2` bail.
 /// Returning a single `i64` avoids shadow-stack sret spills in Wasm on short searches.
 #[repr(transparent)]
@@ -85,7 +87,10 @@ pub(crate) fn search_shortcut_fwd(
             };
         }
         ElementsKind::Sparse(_) => return Value::EMPTY,
-        ElementsKind::InlineI32 { .. } | ElementsKind::InlineValue(_) => return Value::EMPTY,
+        ElementsKind::InlineI32 { len, data } => {
+            (u32::from(*len), inline::i32_fwd(*len, data, wanted, 0))
+        }
+        ElementsKind::InlineValue(v) => (1, inline::fwd(vm, *v, wanted, 0, mode, header.proto)),
         ElementsKind::PackedI32(data) => (data.len() as u32, search_i32_fwd(data, wanted, 0)),
         ElementsKind::PackedF64(data) => (data.len() as u32, search_f64_fwd(data, wanted, 0, mode)),
         ElementsKind::PackedValues(data) => {
@@ -137,7 +142,8 @@ pub(crate) fn search_shortcut_rev(vm: &mut Vm, array: Value, wanted: Value) -> V
     let hit = match kind {
         ElementsKind::Empty => return Value::from_i32(-1),
         ElementsKind::Sparse(_) => return Value::EMPTY,
-        ElementsKind::InlineI32 { .. } | ElementsKind::InlineValue(_) => return Value::EMPTY,
+        ElementsKind::InlineI32 { len: n, data } => inline::i32_rev(*n, data, wanted, len - 1),
+        ElementsKind::InlineValue(v) => inline::rev(vm, *v, wanted, len - 1, header.proto),
         _ if len == 0 => return Value::from_i32(-1),
         ElementsKind::PackedI32(data) => search_i32_rev(data, wanted, len - 1),
         ElementsKind::PackedF64(data) => search_f64_rev(data, wanted, len - 1),
@@ -193,7 +199,8 @@ pub(crate) fn search_dense_fwd(
     match kind {
         ElementsKind::Empty => DenseHit::NOT_FOUND,
         ElementsKind::Sparse(_) => DenseHit::BAIL,
-        ElementsKind::InlineI32 { .. } | ElementsKind::InlineValue(_) => DenseHit::BAIL,
+        ElementsKind::InlineI32 { len: n, data } => inline::i32_fwd(*n, data, search, from),
+        ElementsKind::InlineValue(v) => inline::dense_fwd(vm, *v, search, from, mode, header.proto),
         ElementsKind::PackedI32(data) => search_i32_fwd(data, search, from),
         ElementsKind::PackedF64(data) => search_f64_fwd(data, search, from, mode),
         ElementsKind::PackedValues(_) => {
@@ -244,7 +251,8 @@ pub(crate) fn search_dense_rev(
     match kind {
         ElementsKind::Empty => DenseHit::NOT_FOUND,
         ElementsKind::Sparse(_) => DenseHit::BAIL,
-        ElementsKind::InlineI32 { .. } | ElementsKind::InlineValue(_) => DenseHit::BAIL,
+        ElementsKind::InlineI32 { len: n, data } => inline::i32_rev(*n, data, search, end),
+        ElementsKind::InlineValue(v) => inline::rev(vm, *v, search, end, header.proto),
         ElementsKind::PackedI32(data) => search_i32_rev(data, search, end),
         ElementsKind::PackedF64(data) => search_f64_rev(data, search, end),
         ElementsKind::PackedValues(_) => {

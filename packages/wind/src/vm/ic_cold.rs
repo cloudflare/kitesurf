@@ -137,7 +137,8 @@ pub(super) fn add_pic_entry(
         | IcKind::HostDirect
         | IcKind::StringLength
         | IcKind::StringMember
-        | IcKind::NumberMember => true,
+        | IcKind::NumberMember
+        | IcKind::OwnShortcut => true,
         IcKind::ProtoShortcut => cache.shape == entry.shape(),
         IcKind::Polymorphic => false,
         _ => same_case(&current, &entry),
@@ -558,6 +559,71 @@ fn primitive_member_kind(vm: &Vm, obj: Value, atom: Atom) -> Option<IcKind> {
     obj.is_number().then_some(IcKind::NumberMember)
 }
 
+fn demote_method_entry(fresh: InlineCache, header: ObjHeader, entry: PicEntry) -> PicEntry {
+    let demote = fresh.kind() == IcKind::ProtoShortcut
+        && fresh.shape == header.shape
+        && entry_kind(&entry) == IcKind::ProtoConst;
+    if demote {
+        make_entry(header.shape, NO_HOLDER.0, pack_kind(IcKind::ProtoConst))
+    } else {
+        entry
+    }
+}
+
+fn cache_method_shortcut(
+    vm: &mut Vm,
+    fresh: InlineCache,
+    id: ObjectId,
+    header: ObjHeader,
+    entry: PicEntry,
+    value: Value,
+) -> Option<InlineCache> {
+    let callee_id = value.as_object()?;
+    let sc = super::call::native_shortcut_id(vm, callee_id);
+    if !(2..=255).contains(&sc) {
+        return None;
+    }
+    let kind = entry_kind(&entry);
+    if kind == IcKind::ProtoConst {
+        let proto = header.proto?;
+        let cached_proto = ((fresh.slot_aux >> 16) & 0xFFFF) as u32;
+        let same = fresh.kind() == IcKind::Uninitialized
+            || (fresh.kind() == IcKind::ProtoShortcut
+                && fresh.shape == header.shape
+                && cached_proto == proto.raw());
+        if !same || proto.raw() > u16::MAX as u32 || !vm.intrinsics.is_rooted_proto(proto) {
+            return None;
+        }
+        watch(vm, proto, None);
+        let aux = pack_kind(IcKind::ProtoShortcut) | (sc << 8) | (proto.raw() << 16);
+        let epoch = vm.heap.shapes.proto_write_epoch();
+        return Some(InlineCache::with_fields(
+            fresh.atom,
+            header.shape,
+            epoch,
+            aux,
+        ));
+    }
+    let is_own = matches!(
+        kind,
+        IcKind::OwnInline | IcKind::OwnOverflow | IcKind::Dictionary
+    );
+    let same = fresh.kind() == IcKind::Uninitialized
+        || (fresh.kind() == IcKind::OwnShortcut && fresh.shape.0 == id.raw());
+    if !is_own || !same || !vm.intrinsics.is_rooted_static(id) {
+        return None;
+    }
+    watch(vm, id, None);
+    let aux = pack_kind(IcKind::OwnShortcut) | (sc << 8);
+    let epoch = vm.heap.shapes.proto_write_epoch();
+    Some(InlineCache::with_fields(
+        fresh.atom,
+        ShapeId(id.raw()),
+        epoch,
+        aux,
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn get_prop_ic_with(
     vm: &mut Vm,
@@ -622,36 +688,11 @@ fn get_prop_ic_with(
                 let fresh = load_ic(vm, chunk, ic_index).unwrap_or(cache);
                 let header = vm.heap.header(id);
                 if let Some(entry) = describe_get(vm, id, header, fresh.atom) {
-                    let cached_proto = ((fresh.slot_aux >> 16) & 0xFFFF) as u32;
-                    let can_shortcut = for_method
-                        && entry_kind(&entry) == IcKind::ProtoConst
-                        && header.proto.is_some_and(|p| {
-                            p.raw() <= u16::MAX as u32
-                                && vm.intrinsics.is_rooted_proto(p)
-                                && (fresh.kind() == IcKind::Uninitialized
-                                    || (fresh.kind() == IcKind::ProtoShortcut
-                                        && fresh.shape == header.shape
-                                        && cached_proto == p.raw()))
-                        });
-                    let demote = fresh.kind() == IcKind::ProtoShortcut
-                        && fresh.shape == header.shape
-                        && entry_kind(&entry) == IcKind::ProtoConst;
-                    let fallback = if demote {
-                        make_entry(header.shape, NO_HOLDER.0, pack_kind(IcKind::ProtoConst))
-                    } else {
-                        entry
-                    };
-                    if can_shortcut
-                        && let Some(proto) = header.proto
-                        && let Some(callee_id) = value.as_object()
-                        && let sc = super::call::native_shortcut_id(vm, callee_id)
-                        && (2..=255).contains(&sc)
+                    let fallback = demote_method_entry(fresh, header, entry);
+                    if for_method
+                        && let Some(next) =
+                            cache_method_shortcut(vm, fresh, id, header, entry, value)
                     {
-                        watch(vm, proto, None);
-                        let aux =
-                            pack_kind(IcKind::ProtoShortcut) | (sc << 8) | (proto.raw() << 16);
-                        let epoch = vm.heap.shapes.proto_write_epoch();
-                        let next = InlineCache::with_fields(fresh.atom, header.shape, epoch, aux);
                         ic.store(vm, next);
                     } else {
                         let next = add_pic_entry(vm, chunk, fresh, fallback);

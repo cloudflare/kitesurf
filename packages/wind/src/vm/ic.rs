@@ -811,6 +811,14 @@ pub(crate) fn fast_method_get(
             }
             return MethodHit::Miss;
         }
+        if kind == IcKind::OwnShortcut as u32 {
+            if id.raw() == cache.shape.0
+                && vm.heap.shapes.proto_write_epoch() == (slot_aux >> 32) as u32
+            {
+                return MethodHit::Direct(Value::EMPTY, ((slot_aux >> 8) & 0xFF) as u32);
+            }
+            return MethodHit::Miss;
+        }
         return MethodHit::from_value(fast_get_object_rest(vm, view, cache, slot_aux, kind, id));
     }
     let member_kind = if let Some(id) = obj.as_string() {
