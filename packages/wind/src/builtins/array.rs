@@ -18,6 +18,8 @@ mod sort_host;
 #[cfg(test)]
 mod callback_tests;
 #[cfg(test)]
+mod concat_tests;
+#[cfg(test)]
 mod extra_tests;
 #[cfg(test)]
 mod host_tests;
@@ -338,6 +340,13 @@ pub(super) fn to_length(vm: &mut Vm, host: Host<'_>, value: Value) -> R<u64> {
     Ok(number.floor() as u64)
 }
 pub(super) fn length_of(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value) -> R<u64> {
+    // A dense array's length is its element count, which needs no conversion step.
+    if let Some(id) = target.as_object() {
+        let header = vm.heap.header(id);
+        if header.kind == ObjectKind::Array && header.shape != ShapeId::DICT {
+            return Ok(u64::from(array_len(vm, id)));
+        }
+    }
     let value = length_value(vm, host, target)?;
     to_length(vm, host, value)
 }

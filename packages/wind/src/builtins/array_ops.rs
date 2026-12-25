@@ -6,16 +6,18 @@
 
 use core::cmp::Ordering;
 
-use crate::error::{ErrorKind, JsError};
+use crate::error::JsError;
 use crate::heap::ElementsKind;
 use crate::string::{JsStringData, StringArena};
 use crate::value::{StringId, Value};
 use crate::vm::Vm;
-use crate::vm::ops::string_compare_work;
 
+mod lex_sort;
 mod search;
 #[cfg(test)]
 mod search_tests;
+use lex_sort::{SortKey, lex_key, sort_with_keys};
+pub(crate) use lex_sort::sort_indices_stable;
 pub(crate) use search::{
     DenseHit, search_dense_fwd, search_dense_rev, search_shortcut_fwd, search_shortcut_rev,
 };
@@ -292,10 +294,9 @@ pub fn splice_dense(
             Some(ElementsKind::Empty)
         }
         ElementsKind::PackedI32(data) => {
-            let deleted = ElementsKind::PackedI32(data[begin..end].to_vec());
+            let deleted = deleted_i32_kind(&data[begin..end]);
             if items.iter().all(|value| value.is_i32()) {
-                let mut added = items.iter().map(|value| value.as_i32_unchecked());
-                drop(data.splice(begin..end, &mut added));
+                replace_i32(data, begin, end, items);
             } else if items.iter().all(|value| value.is_number()) {
                 let mut widened = i32_to_f64(data);
                 let added = items.iter().map(|value| number_to_f64(*value));
@@ -321,11 +322,48 @@ pub fn splice_dense(
             Some(deleted)
         }
         ElementsKind::PackedValues(data) => {
-            let deleted = ElementsKind::PackedValues(data[begin..end].to_vec());
-            drop(data.splice(begin..end, items.iter().copied()));
+            let deleted = kind_from_values(&data[begin..end]);
+            if items.len() == end - begin {
+                data[begin..end].copy_from_slice(items);
+            } else {
+                drop(data.splice(begin..end, items.iter().copied()));
+            }
             Some(deleted)
         }
         ElementsKind::InlineI32 { .. } | ElementsKind::InlineValue(_) => unreachable!(),
+    }
+}
+
+/// Deleted integers stay inline when they are few, so removing a few elements does not allocate.
+fn deleted_i32_kind(data: &[i32]) -> ElementsKind {
+    if data.is_empty() {
+        return ElementsKind::Empty;
+    }
+    if data.len() <= 3 {
+        let mut slots = [0; 3];
+        slots[..data.len()].copy_from_slice(data);
+        return ElementsKind::InlineI32 {
+            len: data.len() as u8,
+            data: slots,
+        };
+    }
+    ElementsKind::PackedI32(data.to_vec())
+}
+
+/// Writes `items` over `data[begin..end]`, shifting only when the counts differ.
+fn replace_i32(data: &mut Vec<i32>, begin: usize, end: usize, items: &[Value]) {
+    match items {
+        [] => drop(data.drain(begin..end)),
+        [value] if begin == end => data.insert(begin, value.as_i32_unchecked()),
+        _ if items.len() == end - begin => {
+            for (slot, value) in data[begin..end].iter_mut().zip(items) {
+                *slot = value.as_i32_unchecked();
+            }
+        }
+        _ => {
+            let added = items.iter().map(|value| value.as_i32_unchecked());
+            drop(data.splice(begin..end, added));
+        }
     }
 }
 
@@ -347,175 +385,7 @@ fn take_first<T: Copy>(data: &mut Vec<T>) -> Option<T> {
     }
 }
 
-enum SortKey {
-    Str(StringId),
-    Owned(String),
-    Undefined,
-    Hole,
-}
-
-impl SortKey {
-    fn rank(&self) -> u8 {
-        match self {
-            Self::Str(_) | Self::Owned(_) => 0,
-            Self::Undefined => 1,
-            Self::Hole => 2,
-        }
-    }
-}
-
-/// Returns `0..len` ordered by `cmp`, ties broken by the original index so the unstable
-/// sort matches a stable one.
-#[inline]
-pub(crate) fn sort_indices_stable<F: FnMut(usize, usize) -> Ordering>(
-    len: usize,
-    mut cmp: F,
-) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..len).collect();
-    order.sort_unstable_by(|&left, &right| cmp(left, right).then_with(|| left.cmp(&right)));
-    order
-}
-
-fn sort_with_keys<T: Copy>(values: &mut [T], keys: &[SortKey], vm: &mut Vm) -> Result<(), JsError> {
-    let mut failure = None;
-    let order = sort_indices_stable(keys.len(), |left, right| {
-        match compare_lex_keys(&keys[left], &keys[right], vm) {
-            Ok(ordering) => ordering,
-            Err(error) => {
-                failure.get_or_insert(error);
-                Ordering::Equal
-            }
-        }
-    });
-    if let Some(error) = failure {
-        return Err(error);
-    }
-    let sorted: Vec<T> = order.iter().map(|&index| values[index]).collect();
-    values.copy_from_slice(&sorted);
-    Ok(())
-}
-
-fn view_len(view: StrView<'_>) -> u32 {
-    match view {
-        StrView::Latin1(bytes) => u32::try_from(bytes.len()).unwrap_or(u32::MAX),
-        StrView::Utf16(units) => u32::try_from(units.len()).unwrap_or(u32::MAX),
-    }
-}
-
-fn owned_len(text: &str) -> u32 {
-    u32::try_from(text.len()).unwrap_or(u32::MAX)
-}
-
-fn string_len(strings: &StringArena, id: StringId) -> u32 {
-    string_view(strings, id).map_or_else(|| strings.len(id), view_len)
-}
-
-fn compare_str_owned(strings: &StringArena, id: StringId, owned: &str) -> Ordering {
-    if let Some(view) = string_view(strings, id) {
-        return compare_views(view, StrView::Latin1(owned.as_bytes()));
-    }
-    if owned.is_ascii()
-        && let Some(crate::string::Text::Wide(wide)) = strings.text(id)
-    {
-        return wide.cmp_latin1(owned.as_bytes());
-    }
-    strings
-        .code_units(id)
-        .iter()
-        .copied()
-        .cmp(owned.encode_utf16())
-}
-
-fn compare_lex_keys(left: &SortKey, right: &SortKey, vm: &mut Vm) -> Result<Ordering, JsError> {
-    let left_rank = left.rank();
-    let right_rank = right.rank();
-    if left_rank != right_rank {
-        return Ok(left_rank.cmp(&right_rank));
-    }
-    let work = {
-        let strings = &vm.heap.strings;
-        match (left, right) {
-            (SortKey::Str(a), SortKey::Str(b)) => {
-                if a == b {
-                    return Ok(Ordering::Equal);
-                }
-                string_compare_work(string_len(strings, *a), string_len(strings, *b))
-            }
-            (SortKey::Str(a), SortKey::Owned(b)) => {
-                string_compare_work(string_len(strings, *a), owned_len(b))
-            }
-            (SortKey::Owned(a), SortKey::Str(b)) => {
-                string_compare_work(owned_len(a), string_len(strings, *b))
-            }
-            (SortKey::Owned(a), SortKey::Owned(b)) => {
-                if a == b {
-                    return Ok(Ordering::Equal);
-                }
-                string_compare_work(owned_len(a), owned_len(b))
-            }
-            _ => 0,
-        }
-    };
-    if work > 0 {
-        vm.charge_work(work)?;
-    }
-    let strings = &vm.heap.strings;
-    Ok(match (left, right) {
-        (SortKey::Str(a), SortKey::Str(b)) => str_cmp(strings, *a, *b),
-        (SortKey::Str(a), SortKey::Owned(b)) => compare_str_owned(strings, *a, b),
-        (SortKey::Owned(a), SortKey::Str(b)) => compare_str_owned(strings, *b, a).reverse(),
-        (SortKey::Owned(a), SortKey::Owned(b)) => a.as_bytes().cmp(b.as_bytes()),
-        _ => Ordering::Equal,
-    })
-}
-
-fn lex_key(value: Value, vm: &mut Vm) -> Result<Option<SortKey>, JsError> {
-    if value.is_empty() {
-        return Ok(Some(SortKey::Hole));
-    }
-    if value.is_undefined() {
-        return Ok(Some(SortKey::Undefined));
-    }
-    if let Some(id) = value.as_string() {
-        let pending = vm
-            .heap
-            .strings
-            .get(id)
-            .is_some_and(|data| data.has_children());
-        if pending {
-            let len = vm.heap.strings.len(id);
-            vm.charge_work(u64::from(len).max(1))?;
-        }
-        vm.heap.strings.flatten(id);
-        return Ok(Some(SortKey::Str(id)));
-    }
-    if let Some(integer) = value.as_i32() {
-        return Ok(Some(SortKey::Owned(integer.to_string())));
-    }
-    if value.is_f64() {
-        let mut buffer = ryu_js::Buffer::new();
-        let text = buffer.format(value.as_f64_unchecked()).to_owned();
-        return Ok(Some(SortKey::Owned(text)));
-    }
-    if let Some(flag) = value.as_bool() {
-        let text = if flag { "true" } else { "false" }.to_owned();
-        return Ok(Some(SortKey::Owned(text)));
-    }
-    if value.is_null() {
-        return Ok(Some(SortKey::Owned("null".to_owned())));
-    }
-    if let Some(id) = value.as_bigint() {
-        let Some(big) = vm.heap.bigint(id) else {
-            return Err(JsError::new(
-                ErrorKind::InternalError,
-                "bigint handle is not live",
-            ));
-        };
-        return Ok(Some(SortKey::Owned(big.to_string())));
-    }
-    Ok(None)
-}
-
+#[derive(Clone, Copy)]
 enum StrView<'a> {
     Latin1(&'a [u8]),
     Utf16(&'a [u16]),
@@ -974,7 +844,7 @@ mod tests {
         assert_i32(&deleted, &[2, 3]);
         assert_i32(&values, &[1, 9, 4]);
         let deleted = splice_dense(&mut values, 0, 0, &i32_values(&[0, 1]), 3).unwrap();
-        assert_i32(&deleted, &[]);
+        assert!(matches!(deleted, ElementsKind::Empty));
         assert_i32(&values, &[0, 1, 1, 9, 4]);
         let deleted = splice_dense(&mut values, 2, 1, &[Value::from_f64(2.5)], 5).unwrap();
         assert_i32(&deleted, &[1]);
@@ -993,5 +863,36 @@ mod tests {
         assert!(matches!(deleted, ElementsKind::Empty));
         assert_i32(&empty, &[5]);
         assert!(splice_dense(&mut sparse(), 0, 0, &[], 0).is_none());
+    }
+
+    #[test]
+    fn splice_dense_replaces_in_place_and_keeps_small_deleted_inline() {
+        let mut values = ints(&[1, 2, 3, 4]);
+        let deleted = splice_dense(&mut values, 1, 1, &i32_values(&[9]), 4).unwrap();
+        assert!(matches!(deleted, ElementsKind::InlineI32 { len: 1, .. }));
+        assert_i32(&deleted, &[2]);
+        assert_i32(&values, &[1, 9, 3, 4]);
+        let mut values = packed(&[Value::TRUE, Value::NULL]);
+        let deleted = splice_dense(&mut values, 0, 1, &[Value::FALSE], 2).unwrap();
+        assert_values(&deleted, &[Value::TRUE]);
+        assert_values(&values, &[Value::FALSE, Value::NULL]);
+        let mut values = ints(&[1, 2, 3]);
+        let deleted = splice_dense(&mut values, 0, 2, &i32_values(&[7, 8, 9, 10]), 3).unwrap();
+        assert!(matches!(deleted, ElementsKind::InlineI32 { len: 2, .. }));
+        assert_i32(&deleted, &[1, 2]);
+        assert_i32(&values, &[7, 8, 9, 10, 3]);
+    }
+
+    #[test]
+    fn sort_default_lex_orders_short_strings_and_still_charges_long_ones() {
+        let mut vm = Vm::new();
+        let [a, b, c, ab, aa] = ["a", "b", "c", "ab", "aa"].map(|text| string(&mut vm.heap, text));
+        let mut elements = packed(&[b, a, ab, a, c]);
+        assert!(sort_default_lex(&mut elements, &mut vm).unwrap());
+        assert_values(&elements, &[a, a, ab, b, c]);
+        let long = string(&mut vm.heap, &"x".repeat(300));
+        let mut elements = packed(&[long, a, aa]);
+        assert!(sort_default_lex(&mut elements, &mut vm).unwrap());
+        assert_values(&elements, &[a, aa, long]);
     }
 }
