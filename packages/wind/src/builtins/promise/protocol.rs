@@ -31,8 +31,9 @@ fn holds(vm: &Vm, owner: ObjectId, atom: Atom, expected: Option<ObjectId>) -> bo
         && own_entry(vm, owner, atom).is_some_and(|entry| entry.value.as_object() == expected)
 }
 
-/// Whether `then`, `constructor` and the species getter are the ones the realm installed.
-/// Writes to both owners bump the prototype epoch, so one answer lasts until it changes.
+/// Whether `then`, `constructor`, the species getter and `resolve` are the ones the realm
+/// installed. Writes to both owners bump the prototype epoch, so one answer lasts until it
+/// changes.
 #[inline(always)]
 pub(crate) fn protocol_is_intact(vm: &mut Vm) -> bool {
     let Some(proto) = vm.intrinsics.promise.proto else {
@@ -53,9 +54,11 @@ fn check_protocol_slow(vm: &mut Vm, checked: (u64, ObjectId)) -> bool {
         return false;
     };
     let species = Atom::from_symbol(SYMBOL_SPECIES);
+    let resolve = vm.atoms.intern("resolve");
     let intact = holds(vm, proto, vm.atom_constructor, Some(ctor))
         && holds(vm, proto, vm.atom_then, promise.then)
-        && holds(vm, ctor, species, promise.species);
+        && holds(vm, ctor, species, promise.species)
+        && holds(vm, ctor, resolve, promise.resolve);
     if intact {
         vm.intact_promise_protocol = Some(checked);
     }
@@ -85,6 +88,23 @@ pub(super) fn plain_then(vm: &mut Vm, id: ObjectId) -> Option<Value> {
 
 pub(super) fn is_intrinsic_ctor(vm: &Vm, ctor: Value) -> bool {
     ctor.is_object() && ctor.as_object() == vm.intrinsics.promise.ctor
+}
+
+/// The realm's `Promise.resolve` when `ctor` is the intrinsic constructor and no page code
+/// has replaced it, so reading the property would find exactly this function.
+#[inline(always)]
+pub(super) fn intrinsic_resolve(vm: &mut Vm, ctor: Value) -> Option<Value> {
+    if !is_intrinsic_ctor(vm, ctor) || !protocol_is_intact(vm) {
+        return None;
+    }
+    Some(object_value(vm.intrinsics.promise.resolve))
+}
+
+/// The prototype that `new` on the intrinsic constructor gives. `Promise.prototype` is not
+/// writable and not configurable, so only another new target can ask for a different one.
+#[inline(always)]
+pub(super) fn intrinsic_prototype(vm: &Vm) -> Option<ObjectId> {
+    vm.intrinsics.promise.proto
 }
 
 pub(super) fn species_constructor(vm: &mut Vm, host: Host<'_>, object: Value) -> R<Value> {
