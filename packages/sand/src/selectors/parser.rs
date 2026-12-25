@@ -162,6 +162,7 @@ fn parse_simple_pseudo(compound: &str, local: &mut usize, out: &mut ParsedCompou
     Some(())
 }
 
+#[inline(never)]
 fn try_parse_simple_selector(input: &str) -> Option<SelectorList> {
     if input.is_empty() || input.len() > SIMPLE_MAX_BYTES {
         return None;
@@ -183,6 +184,31 @@ fn try_parse_simple_selector(input: &str) -> Option<SelectorList> {
     Some(SelectorList { selectors })
 }
 
+#[inline(never)]
+fn build_ops(
+    compounds: SmallVec<[ParsedCompound; 4]>,
+    combs: &[Combinator],
+    leading: Option<Combinator>,
+) -> (Vec<SelectorOp>, Specificity, Option<PseudoElement>) {
+    let extra = usize::from(leading.is_some()) * 2;
+    let total = combs.len() + compounds.iter().map(|c| c.ops.len()).sum::<usize>() + extra;
+    let mut ops = Vec::with_capacity(total);
+    let mut specificity = Specificity::ZERO;
+    let pseudo_element = compounds.last().and_then(|c| c.pseudo_element);
+    for (index, compound) in compounds.into_iter().enumerate().rev() {
+        ops.extend(compound.ops);
+        specificity = specificity.add(compound.specificity);
+        if let Some(comb) = index.checked_sub(1).and_then(|at| combs.get(at).copied()) {
+            ops.push(SelectorOp::Combinator(comb));
+        }
+    }
+    if let Some(comb) = leading {
+        ops.push(SelectorOp::Combinator(comb));
+        ops.push(SelectorOp::Anchor);
+    }
+    (ops, specificity, pseudo_element)
+}
+
 fn try_parse_simple_complex(input: &str) -> Option<CompiledSelector> {
     if input.is_empty() {
         return None;
@@ -201,7 +227,7 @@ fn try_parse_simple_complex(input: &str) -> Option<CompiledSelector> {
         if pos == bytes.len() {
             break;
         }
-        if bytes[pos] == b'>' {
+        if bytes.get(pos) == Some(&b'>') {
             combs.push(Combinator::Child);
             pos = skip_ascii_ws(bytes, pos + 1);
             if pos == bytes.len() {
@@ -216,25 +242,11 @@ fn try_parse_simple_complex(input: &str) -> Option<CompiledSelector> {
     if compounds.is_empty() {
         return None;
     }
-    let total = combs.len() + compounds.iter().map(|c| c.ops.len()).sum::<usize>();
-    let mut ops = Vec::with_capacity(total);
-    let mut specificity = Specificity::ZERO;
-    let pseudo_element = compounds.last().and_then(|c| c.pseudo_element);
-    for (index, compound) in compounds.into_iter().enumerate().rev() {
-        ops.extend(compound.ops);
-        specificity = specificity.add(compound.specificity);
-        if index > 0 {
-            ops.push(SelectorOp::Combinator(combs[index - 1]));
-        }
-    }
-    let end = ops
-        .iter()
-        .take_while(|op| !matches!(op, SelectorOp::Combinator(_)))
-        .count();
+    let (ops, specificity, pseudo_element) = build_ops(compounds, combs.as_slice(), None);
     let mut features = InvalidationFeatures::default();
     collect_features(&ops, &mut features);
     let (required_states, doc_bloom_mask) = selector_requirements(&ops);
-    let rightmost = rightmost_key(&ops[..end]);
+    let rightmost = rightmost_key(&ops);
     let ancestor_hash_mask = ancestor_hash_mask(&ops);
     let selector = CompiledSelector {
         ops,
@@ -291,12 +303,13 @@ fn parse_list(
     Ok(out)
 }
 
+#[cold]
+#[inline(never)]
 fn split_commas(src: &str) -> SmallVec<[&str; 8]> {
     let bytes = src.as_bytes();
     let (mut parts, mut start, mut index, mut depth) = (SmallVec::new(), 0, 0, 0i32);
     let mut quote = None::<u8>;
-    while index < bytes.len() {
-        let byte = bytes[index];
+    while let Some(&byte) = bytes.get(index) {
         match quote {
             Some(_) if byte == b'\\' => index += 1,
             Some(q) if byte == q => quote = None,
@@ -306,11 +319,11 @@ fn split_commas(src: &str) -> SmallVec<[&str; 8]> {
                 b'(' | b'[' => depth += 1,
                 b')' | b']' => depth -= 1,
                 b',' if depth == 0 => {
-                    parts.push(&src[start..index]);
+                    parts.push(src.get(start..index).unwrap_or(""));
                     start = index + 1;
                 }
                 b'/' if bytes.get(index + 1) == Some(&b'*') => {
-                    let rest = &src[index + 2..];
+                    let rest = src.get(index + 2..).unwrap_or("");
                     index += 2 + rest.find("*/").map_or(rest.len(), |at| at + 2);
                     continue;
                 }
@@ -319,7 +332,7 @@ fn split_commas(src: &str) -> SmallVec<[&str; 8]> {
         }
         index += 1;
     }
-    parts.push(&src[start..]);
+    parts.push(src.get(start..).unwrap_or(""));
     parts
 }
 
@@ -367,6 +380,8 @@ impl<'a> Parser<'a> {
         self.pos += rest.find("*/").map_or(rest.len(), |at| at + 2);
     }
 
+    #[cold]
+    #[inline(never)]
     fn take_paren(&mut self) -> R<&'a str> {
         if self.bump() != Some(b'(') {
             return Err(UnexpectedToken);
@@ -384,7 +399,7 @@ impl<'a> Parser<'a> {
                     b')' => {
                         depth -= 1;
                         if depth == 0 {
-                            return Ok(&self.src[start..self.pos - 1]);
+                            return self.src.get(start..self.pos - 1).ok_or(UnexpectedEnd);
                         }
                     }
                     _ => {}
@@ -433,6 +448,8 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn scan_escape(&mut self) {
         let Some(next) = self.peek_char() else {
             return;
@@ -457,6 +474,8 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn parse_string(&mut self) -> R<String> {
         let quote = char::from(self.bump().ok_or(UnexpectedEnd)?);
         let mut out = String::new();
@@ -476,6 +495,8 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn parse_attr(&mut self) -> R<AttrSelector> {
         self.pos += 1;
         self.skip_ws();
@@ -519,6 +540,7 @@ impl<'a> Parser<'a> {
         Ok(attr)
     }
 
+    #[inline(never)]
     fn parse_type(&mut self, out: &mut ParsedCompound) -> R<()> {
         let first = self.peek().ok_or(UnexpectedEnd)?;
         let ns = match first {
@@ -621,6 +643,8 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
     fn parse_pseudo_element(&mut self, name: &str, out: &mut ParsedCompound) -> R<()> {
         if name == "part" {
             let part = self.take_paren()?.trim().to_owned();
@@ -658,6 +682,8 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
     fn parse_pseudo_class(&mut self, name: &str) -> R<(SelectorOp, Specificity)> {
         let one = Specificity::new(0, 1, 0);
         if let Some(op) = simple_pseudo(name) {
@@ -716,6 +742,8 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn parse_nth(&mut self, kind: NthKind, allow_of: bool) -> R<(SelectorOp, Specificity)> {
         let content = self.take_paren()?;
         let (anb_part, of_part) = split_nth_of(content);
@@ -737,6 +765,8 @@ impl<'a> Parser<'a> {
         Ok((SelectorOp::Pseudo(PseudoClass::Nth { kind, anb, of }), spec))
     }
 
+    #[cold]
+    #[inline(never)]
     fn parse_nested(&mut self, forgiving: bool) -> R<Vec<CompiledSelector>> {
         let content = self.take_paren()?;
         let limits = self.limits;
@@ -748,6 +778,8 @@ impl<'a> Parser<'a> {
         Ok(list)
     }
 
+    #[cold]
+    #[inline(never)]
     fn parse_relative(&mut self) -> R<Vec<CompiledSelector>> {
         let content = self.take_paren()?;
         let limits = self.limits;
@@ -804,34 +836,15 @@ impl<'a> Parser<'a> {
         if self.pos < self.src.len() {
             return Err(UnexpectedToken);
         }
-        let total = combinators.len()
-            + compounds.iter().map(|c| c.ops.len()).sum::<usize>()
-            + usize::from(leading.is_some()) * 2;
-        let mut ops = Vec::with_capacity(total);
-        let mut specificity = Specificity::ZERO;
-        let pseudo_element = compounds.last().and_then(|c| c.pseudo_element);
-        for (index, compound) in compounds.into_iter().enumerate().rev() {
-            ops.extend(compound.ops);
-            specificity = specificity.add(compound.specificity);
-            if index > 0 {
-                ops.push(SelectorOp::Combinator(combinators[index - 1]));
-            }
-        }
-        if let Some(comb) = leading {
-            ops.push(SelectorOp::Combinator(comb));
-            ops.push(SelectorOp::Anchor);
-        }
+        let (ops, specificity, pseudo_element) =
+            build_ops(compounds, combinators.as_slice(), leading);
         self.ops = self.ops.saturating_add(ops.len());
         if self.ops > self.limits.max_selector_ops {
             return Err(TooManyOps);
         }
-        let end = ops
-            .iter()
-            .position(|op| matches!(op, SelectorOp::Combinator(_)))
-            .unwrap_or(ops.len());
         let mut features = InvalidationFeatures::default();
         collect_features(&ops, &mut features);
-        let rightmost = rightmost_key(&ops[..end]);
+        let rightmost = rightmost_key(&ops);
         let mask = ancestor_hash_mask(&ops);
         let (required_states, doc_bloom_mask) = selector_requirements(&ops);
         Ok(CompiledSelector {
@@ -910,6 +923,8 @@ fn max_specificity(list: &[CompiledSelector]) -> Specificity {
         .unwrap_or(Specificity::ZERO)
 }
 
+#[cold]
+#[inline(never)]
 fn split_nth_of(src: &str) -> (&str, Option<&str>) {
     let Some(index) = src
         .as_bytes()
@@ -918,9 +933,12 @@ fn split_nth_of(src: &str) -> (&str, Option<&str>) {
     else {
         return (src, None);
     };
-    (&src[..index], Some(&src[index + 4..]))
+    let left = src.get(..index).unwrap_or(src);
+    (left, src.get(index + 4..))
 }
 
+#[cold]
+#[inline(never)]
 fn parse_an_plus_b(input: &str) -> R<AnPlusB> {
     let compact: String = input
         .chars()
@@ -981,6 +999,7 @@ fn rightmost_key(ops: &[SelectorOp]) -> RightmostKey {
     let mut best = (0u8, RightmostKey::Universal);
     for op in ops {
         let (rank, key) = match op {
+            SelectorOp::Combinator(_) => break,
             SelectorOp::Id(id) => (4, RightmostKey::Id(id.clone())),
             SelectorOp::Class(class) => (3, RightmostKey::Class(class.clone())),
             SelectorOp::Attr(attr) => (2, RightmostKey::Attr(attr.name.clone())),
@@ -1025,7 +1044,7 @@ fn list_requirements_intersection(list: &[CompiledSelector]) -> (ElementState, [
     };
     let mut states = first.required_states;
     let mut bloom = first.doc_bloom_mask;
-    for selector in &list[1..] {
+    for selector in list.iter().skip(1) {
         states = ElementState(states.0 & selector.required_states.0);
         bloom[0] &= selector.doc_bloom_mask[0];
         bloom[1] &= selector.doc_bloom_mask[1];

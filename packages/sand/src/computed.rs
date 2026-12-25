@@ -62,6 +62,13 @@ fn hash_item<T: Hash>(value: &T) -> u32 {
     hasher.finish() as u32
 }
 
+fn custom_prop_key(name: AtomId, value: Option<&str>) -> u64 {
+    let mut hasher = FxHasher::default();
+    name.hash(&mut hasher);
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
 fn table_capacity(count: usize) -> usize {
     let mut cap = 4usize;
     while cap * 7 < count * 10 {
@@ -73,13 +80,16 @@ fn table_capacity(count: usize) -> usize {
 #[derive(Clone, Debug)]
 struct Interner<T, Id> {
     items: Vec<T>,
+    // Mirror of items[0] so get() never indexes out of bounds.
+    initial: T,
     slots: Vec<(u32, u32)>,
     _id: std::marker::PhantomData<Id>,
 }
 
-impl<T: Eq + Hash, Id: PoolIndex> Interner<T, Id> {
+impl<T: Clone + Eq + Hash, Id: PoolIndex> Interner<T, Id> {
     fn with_initial(initial: T) -> Self {
         let mut interner = Self {
+            initial: initial.clone(),
             items: vec![initial],
             slots: Vec::new(),
             _id: std::marker::PhantomData,
@@ -91,6 +101,7 @@ impl<T: Eq + Hash, Id: PoolIndex> Interner<T, Id> {
     /// Build an interner with an initial item and no hash table until first use.
     fn with_initial_lazy(initial: T) -> Self {
         Self {
+            initial: initial.clone(),
             items: vec![initial],
             slots: Vec::new(),
             _id: std::marker::PhantomData,
@@ -125,7 +136,7 @@ impl<T: Eq + Hash, Id: PoolIndex> Interner<T, Id> {
     }
 
     fn get(&self, id: Id) -> &T {
-        self.items.get(id.index()).unwrap_or(&self.items[0])
+        self.items.get(id.index()).unwrap_or(&self.initial)
     }
 
     fn release_lookup(&mut self) {
@@ -304,6 +315,7 @@ pub struct StylePool {
     rares: InheritedInterner<RareLayout, RareLayoutId>,
     paints: InheritedInterner<PaintStyle, PaintStyleId>,
     custom_props: Interner<CustomPropsEntry, CustomPropsId>,
+    custom_prop_cache: FxHashMap<(CustomPropsId, u64), CustomPropsId>,
     prop_depths: Vec<u16>,
     prop_checkpoints: FxHashMap<CustomPropsId, FxHashMap<AtomId, CustomPropsId>>,
     inherited_custom_cache: FxHashMap<CustomPropsId, CustomPropsId>,
@@ -328,6 +340,7 @@ impl StylePool {
                 name: AtomId::EMPTY,
                 value: None,
             }),
+            custom_prop_cache: FxHashMap::default(),
             prop_depths: vec![0],
             prop_checkpoints: FxHashMap::default(),
             inherited_custom_cache: FxHashMap::default(),
@@ -458,6 +471,8 @@ impl StylePool {
         self.paints.release_lookup();
         self.custom_props.release_lookup();
         self.prop_checkpoints.clear();
+        self.custom_prop_cache.clear();
+        self.custom_prop_cache.shrink_to_fit();
         self.inherited_custom_cache.clear();
         if let Some(cold) = &mut self.cold {
             cold.cssom_extras.release_lookup();
@@ -477,11 +492,16 @@ impl StylePool {
         if self.get_custom_prop(parent, name) == Some(value.as_str()) {
             return parent;
         }
+        if let Some(id) = self.cached_custom_prop(parent, name, Some(value.as_str())) {
+            return id;
+        }
+        let key = (parent, custom_prop_key(name, Some(value.as_str())));
         let id = self.custom_props.intern(CustomPropsEntry {
             parent,
             name,
             value: Some(value),
         });
+        self.custom_prop_cache.insert(key, id);
         self.track_custom_prop(parent, id);
         id
     }
@@ -491,13 +511,32 @@ impl StylePool {
         if self.get_custom_prop(parent, name).is_none() {
             return parent;
         }
+        if let Some(id) = self.cached_custom_prop(parent, name, None) {
+            return id;
+        }
+        let key = (parent, custom_prop_key(name, None));
         let id = self.custom_props.intern(CustomPropsEntry {
             parent,
             name,
             value: None,
         });
+        self.custom_prop_cache.insert(key, id);
         self.track_custom_prop(parent, id);
         id
+    }
+
+    fn cached_custom_prop(
+        &self,
+        parent: CustomPropsId,
+        name: AtomId,
+        value: Option<&str>,
+    ) -> Option<CustomPropsId> {
+        let key = (parent, custom_prop_key(name, value));
+        let id = *self.custom_prop_cache.get(&key)?;
+        let entry = self.custom_props.items.get(id.index())?;
+        let matches =
+            entry.parent == parent && entry.name == name && entry.value.as_deref() == value;
+        matches.then_some(id)
     }
 
     pub fn cached_inherited_custom_props(&self, parent: CustomPropsId) -> Option<CustomPropsId> {
@@ -771,6 +810,45 @@ mod tests {
     }
 
     #[test]
+    fn set_custom_prop_noop_preserves_id_and_table_size() {
+        let mut pool = StylePool::new();
+        let accent = pool.intern_atom("--accent");
+        let base = pool.set_custom_prop(CustomPropsId(0), accent, "red".to_owned());
+        let before = pool.custom_props.items.len();
+        assert_eq!(pool.set_custom_prop(base, accent, "red".to_owned()), base);
+        assert_eq!(pool.custom_props.items.len(), before);
+    }
+
+    #[test]
+    fn custom_prop_cache_shares_sibling_entries() {
+        let mut pool = StylePool::new();
+        let accent = pool.intern_atom("--accent");
+        let base = pool.set_custom_prop(CustomPropsId(0), accent, "red".to_owned());
+        let before = pool.custom_props.items.len();
+        let blue = pool.set_custom_prop(base, accent, "blue".to_owned());
+        assert_eq!(pool.set_custom_prop(base, accent, "blue".to_owned()), blue);
+        assert_eq!(pool.custom_props.items.len(), before + 1);
+        let tomb = pool.unset_custom_prop(base, accent);
+        assert_eq!(pool.unset_custom_prop(base, accent), tomb);
+        assert_eq!(pool.get_custom_prop(tomb, accent), None);
+        assert_eq!(pool.custom_props.items.len(), before + 2);
+    }
+
+    #[test]
+    fn custom_prop_override_then_unset_restores_parent_view() {
+        let mut pool = StylePool::new();
+        let a = pool.intern_atom("--a");
+        let base = pool.set_custom_prop(CustomPropsId(0), a, "red".to_owned());
+        let override_id = pool.set_custom_prop(base, a, "green".to_owned());
+        assert_eq!(pool.get_custom_prop(override_id, a), Some("green"));
+        let unset = pool.unset_custom_prop(override_id, a);
+        assert_eq!(pool.get_custom_prop(unset, a), None);
+        assert_eq!(pool.get_custom_prop(override_id, a), Some("green"));
+        assert_eq!(pool.get_custom_prop(base, a), Some("red"));
+        assert_eq!(pool.unset_custom_prop(unset, a), unset);
+    }
+
+    #[test]
     fn serializes_standard_and_custom_properties() {
         let mut pool = StylePool::new();
         let initial = StyleId::INITIAL;
@@ -925,6 +1003,7 @@ mod tests {
         boxed.cssom_extra = extra_id;
         let box_id = pool.intern_box(boxed);
         pool.release_lookup_tables();
+        assert!(pool.custom_prop_cache.is_empty());
         assert_eq!(pool.get(box_id).display, DisplayMode::Block);
         assert_eq!(pool.rare_layout(rare_id).padding, [LengthPct::Px(3.0); 4]);
         assert_eq!(pool.paint(paint_id).color, Rgba8::rgba(1, 2, 3, 255));

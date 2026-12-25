@@ -73,6 +73,7 @@ fn at_rule(name: Span, prelude: Span, block: Option<Span>, nested: Vec<FastRule>
     FastRule::At { name, prelude, block, nested }
 }
 
+#[inline(never)]
 fn skip_opaque(bytes: &[u8], i: usize, hi: usize) -> Option<usize> {
     let b = *bytes.get(i)?;
     if b == b'\\' {
@@ -128,6 +129,7 @@ fn skip_nested(bytes: &[u8], i: usize, hi: usize) -> Option<usize> {
     skip_opaque(bytes, i, hi)
 }
 
+#[inline(never)]
 fn next_special(slice: &[u8]) -> Option<(usize, u8)> {
     slice
         .iter()
@@ -135,6 +137,7 @@ fn next_special(slice: &[u8]) -> Option<(usize, u8)> {
         .find_map(|(off, &b)| (special_class(b) != 0).then_some((off, b)))
 }
 
+#[inline(never)]
 fn scan_statement(bytes: &[u8], mut i: usize, hi: usize) -> (usize, u8) {
     while i < hi {
         let slice = bytes.get(i..hi).unwrap_or(&[]);
@@ -150,6 +153,7 @@ fn scan_statement(bytes: &[u8], mut i: usize, hi: usize) -> (usize, u8) {
     (hi, 0)
 }
 
+#[inline(never)]
 fn scan_block_has_nested_brace(bytes: &[u8], open: usize, hi: usize) -> (usize, bool) {
     let mut i = open + 1;
     let mut depth = 1u32;
@@ -179,36 +183,7 @@ fn scan_block_has_nested_brace(bytes: &[u8], open: usize, hi: usize) -> (usize, 
     (hi, has_inner)
 }
 
-fn find_matching_brace(bytes: &[u8], open: usize, hi: usize) -> usize {
-    scan_block_has_nested_brace(bytes, open, hi).0
-}
-
-fn skip_braced_block(bytes: &[u8], open: usize, hi: usize) -> usize {
-    let mut depth = 1u32;
-    let mut i = open + 1;
-    while let Some(slice) = bytes.get(i..hi) {
-        let Some((off, b)) = next_special(slice) else {
-            return hi;
-        };
-        let pos = i + off;
-        match special_class(b) {
-            1 => {
-                depth += 1;
-                i = pos + 1;
-            }
-            2 => {
-                depth -= 1;
-                if depth == 0 {
-                    return pos;
-                }
-                i = pos + 1;
-            }
-            _ => i = skip_nested(bytes, pos, hi).unwrap_or(pos + 1),
-        }
-    }
-    hi
-}
-
+#[inline(never)]
 fn skip_trivia(bytes: &[u8], mut i: usize, hi: usize) -> usize {
     while i < hi {
         if let Some(next) = skip_opaque(bytes, i, hi) {
@@ -230,6 +205,7 @@ fn skip_trivia(bytes: &[u8], mut i: usize, hi: usize) -> usize {
     i
 }
 
+#[inline(never)]
 fn trim_span(bytes: &[u8], lo: usize, hi: usize) -> Span {
     let slice = bytes.get(lo..hi).unwrap_or(&[]);
     let lead = slice.iter().take_while(|b| b.is_ascii_whitespace()).count();
@@ -249,16 +225,16 @@ struct Scanner<'a> {
 }
 
 impl Scanner<'_> {
-    fn scan_list(&mut self, lo: usize, hi: usize) -> Vec<FastRule> {
+    fn scan_list(&mut self, lo: usize, hi: usize, out: &mut Vec<FastRule>) {
         if self.depth >= self.limits.max_nesting_depth {
-            return Vec::new();
+            return;
         }
         let capacity = if self.depth == 0 {
             (hi.saturating_sub(lo) / 96).min(4096)
         } else {
             0
         };
-        let mut out = Vec::with_capacity(capacity);
+        out.reserve(capacity);
         self.depth += 1;
         let mut pos = lo;
         while pos < hi && self.emitted < self.limits.max_tokens {
@@ -267,15 +243,15 @@ impl Scanner<'_> {
                 break;
             }
             pos = if self.bytes.get(pos) == Some(&b'@') && starts_ident(self.bytes, pos + 1, hi) {
-                self.scan_at_rule(pos, hi, &mut out)
+                self.scan_at_rule(pos, hi, out)
             } else {
-                self.scan_style_rule(pos, hi, &mut out)
+                self.scan_style_rule(pos, hi, out)
             };
         }
         self.depth -= 1;
-        out
     }
 
+    #[inline(never)]
     fn scan_style_rule(&mut self, start: usize, hi: usize, out: &mut Vec<FastRule>) -> usize {
         let (term, kind) = scan_statement(self.bytes, start, hi);
         if kind != b'{' {
@@ -298,6 +274,7 @@ impl Scanner<'_> {
         next
     }
 
+    #[inline(never)]
     fn scan_at_rule(&mut self, start: usize, hi: usize, out: &mut Vec<FastRule>) -> usize {
         let name_end = scan_ident(self.bytes, start + 1, hi);
         let name = Span::new((start + 1) as u32, name_end as u32);
@@ -310,16 +287,16 @@ impl Scanner<'_> {
         }
         let name_str = name.slice(self.src);
         if !(self.keep_at)(name_str, prelude.slice(self.src)) {
-            return (skip_braced_block(self.bytes, term, hi) + 1).min(hi);
+            let close = scan_block_has_nested_brace(self.bytes, term, hi).0;
+            return (close + 1).min(hi);
         }
-        let close = find_matching_brace(self.bytes, term, hi);
+        let close = scan_block_has_nested_brace(self.bytes, term, hi).0;
         let next = (close + 1).min(hi);
         let decl_body = DECL_AT.iter().any(|r| name_str.eq_ignore_ascii_case(r));
-        let nested = if decl_body {
-            Vec::new()
-        } else {
-            self.scan_list(term + 1, close)
-        };
+        let mut nested = Vec::new();
+        if !decl_body {
+            self.scan_list(term + 1, close, &mut nested);
+        }
         let block = Some(Span::new((term + 1) as u32, close as u32));
         self.emitted += 1;
         out.push(at_rule(name, prelude, block, nested));
@@ -335,7 +312,9 @@ pub fn scan_stylesheet_fast(
 ) -> Vec<FastRule> {
     #[rustfmt::skip]
     let mut scanner = Scanner { src, bytes: src.as_bytes(), limits, keep_at, depth: 0, emitted: 0 };
-    scanner.scan_list(0, src.len())
+    let mut out = Vec::new();
+    scanner.scan_list(0, src.len(), &mut out);
+    out
 }
 
 #[cfg(test)]

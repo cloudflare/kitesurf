@@ -162,6 +162,11 @@ impl AncestorFilter {
         Self([0; 2])
     }
 
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self([self.0[0] | other.0[0], self.0[1] | other.0[1]])
+    }
+
     pub fn push_str(&mut self, s: &str) {
         set_mask_bit(&mut self.0, hash_str(s));
     }
@@ -458,31 +463,45 @@ pub struct MatchContext {
     pub doc_bloom: Option<AncestorFilter>,
 }
 
+const MAX_RIGHTMOST_KEYS: usize = 32;
+
 fn collect_is_keys_ref<'a>(
     branches: &'a [CompiledSelector],
-    out: &mut [RightmostKeyRef<'a>; 8],
+    out: &mut [RightmostKeyRef<'a>; MAX_RIGHTMOST_KEYS],
 ) -> Option<usize> {
     let mut len = 0;
     for branch in branches {
-        let mut branch_keys = [RightmostKeyRef::Universal; 8];
+        let mut branch_keys = [RightmostKeyRef::Universal; MAX_RIGHTMOST_KEYS];
         let branch_len = collect_rightmost_refs(branch, &mut branch_keys);
-        if len + branch_len > out.len() {
+        len = append_unique_keys(out, len, &branch_keys[..branch_len])?;
+    }
+    Some(len)
+}
+
+fn append_unique_keys<'a>(
+    out: &mut [RightmostKeyRef<'a>],
+    mut len: usize,
+    keys: &[RightmostKeyRef<'a>],
+) -> Option<usize> {
+    for &key in keys {
+        if key == RightmostKeyRef::Universal {
             return None;
         }
-        for &key in &branch_keys[..branch_len] {
-            if key == RightmostKeyRef::Universal {
-                return None;
-            }
-            out[len] = key;
-            len += 1;
+        if out[..len].contains(&key) {
+            continue;
         }
+        if len == out.len() {
+            return None;
+        }
+        out[len] = key;
+        len += 1;
     }
     Some(len)
 }
 
 fn collect_rightmost_refs<'a>(
     sel: &'a CompiledSelector,
-    out: &mut [RightmostKeyRef<'a>; 8],
+    out: &mut [RightmostKeyRef<'a>; MAX_RIGHTMOST_KEYS],
 ) -> usize {
     if sel.rightmost != RightmostKey::Universal {
         out[0] = sel.rightmost.as_ref_key();
@@ -510,7 +529,7 @@ pub fn for_each_rightmost_key<'a>(
     sel: &'a CompiledSelector,
     mut visit: impl FnMut(RightmostKeyRef<'a>),
 ) {
-    let mut keys = [RightmostKeyRef::Universal; 8];
+    let mut keys = [RightmostKeyRef::Universal; MAX_RIGHTMOST_KEYS];
     let len = collect_rightmost_refs(sel, &mut keys);
     for key in &keys[..len] {
         visit(*key);
@@ -518,7 +537,7 @@ pub fn for_each_rightmost_key<'a>(
 }
 
 pub fn extract_rightmost_keys(sel: &CompiledSelector) -> SmallVec<[RightmostKey; 4]> {
-    let mut keys = [RightmostKeyRef::Universal; 8];
+    let mut keys = [RightmostKeyRef::Universal; MAX_RIGHTMOST_KEYS];
     let len = collect_rightmost_refs(sel, &mut keys);
     keys[..len].iter().map(|key| key.to_owned_key()).collect()
 }
@@ -619,5 +638,49 @@ mod rightmost_ref_tests {
                 "{input}"
             );
         }
+    }
+
+    #[test]
+    fn wide_where_list_keeps_all_tag_keys() {
+        let selector = parse_one(":where(h1, h2, h3, h4, h5, h6, p, ul, ol, li, pre, code)");
+        let tags: Vec<String> = extract_rightmost_keys(&selector)
+            .into_iter()
+            .map(|key| match key {
+                RightmostKey::Tag(name) => name,
+                other => panic!("expected tag key, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            tags,
+            ["h1", "h2", "h3", "h4", "h5", "h6", "p", "ul", "ol", "li", "pre", "code"]
+        );
+    }
+
+    #[test]
+    fn duplicate_rightmost_keys_deduplicate() {
+        let selector = parse_one(":where(div a, p a, li a)");
+        let keys = extract_rightmost_keys(&selector);
+        assert_eq!(
+            keys.as_slice(),
+            [RightmostKey::Tag("a".to_owned())].as_slice()
+        );
+    }
+}
+
+#[cfg(test)]
+mod ancestor_filter_tests {
+    use super::*;
+
+    #[test]
+    fn union_combines_masks() {
+        let mut left = AncestorFilter::new();
+        let mut right = AncestorFilter::new();
+        let mut both = AncestorFilter::new();
+        left.push_str("alpha");
+        right.push_str("beta");
+        both.push_str("alpha");
+        both.push_str("beta");
+        assert_eq!(left.union(right), both);
+        assert_eq!(left.union(right), right.union(left));
     }
 }

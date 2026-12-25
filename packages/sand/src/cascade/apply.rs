@@ -11,7 +11,7 @@ use std::borrow::Cow;
 use rustc_hash::FxHashMap;
 
 use crate::atom::AtomId;
-use crate::cascade::rule_index::{CascadeKey, CompiledValue};
+use crate::cascade::rule_index::{contains_substitution, CascadeKey, CompiledValue};
 use crate::computed::bg_filters::{
     parse_background_images, parse_clip_path, parse_filter_list, ClipPathSpec,
 };
@@ -134,13 +134,6 @@ impl<'s> ApplyState<'s> {
         pool.paint(self.parent_box(pool).paint)
     }
 
-    fn rare_ref<'a>(&'a self, pool: &'a StylePool) -> &'a RareLayout {
-        match self.cold.rare.as_ref() {
-            Some(rare) => rare,
-            None => pool.rare_layout(self.box_style.rare_layout),
-        }
-    }
-
     fn rare_mut(&mut self, pool: &StylePool) -> &mut RareLayout {
         let id = self.box_style.rare_layout;
         self.cold_mut()
@@ -168,16 +161,14 @@ impl<'s> ApplyState<'s> {
     }
 
     fn grid_mut(&mut self, pool: &StylePool) -> &mut GridStyle {
-        let id = self.rare_ref(pool).grid;
-        self.rare_mut(pool);
+        let id = self.rare_mut(pool).grid;
         self.cold_mut()
             .grid
             .get_or_insert_with(|| pool.grid(id).clone())
     }
 
     fn effects_mut(&mut self, pool: &StylePool) -> &mut EffectsStyle {
-        let id = self.paint_ref(pool).effects;
-        self.paint_mut(pool);
+        let id = self.paint_mut(pool).effects;
         self.cold_mut()
             .effects
             .get_or_insert_with(|| pool.effects(id).clone())
@@ -512,8 +503,7 @@ fn resolve_winner_value<'a>(
     let custom_id = state.box_style.custom_props;
     if decl.pending_shorthand.is_some() {
         let entry = pending_expansion(decl, custom_id, limits, pool, cache)?;
-        let raw = entry.value.clone();
-        let resolved = resolve_var_or_unset(&raw, custom_id, limits, pool)?;
+        let resolved = resolve_var_or_unset(&entry.value, custom_id, limits, pool)?;
         return Some(Cow::Owned(resolved.into_owned()));
     }
     resolve_var_or_unset(decl.value, custom_id, limits, pool)
@@ -651,12 +641,6 @@ fn is_early_prop(prop: PropertyId) -> bool {
             | PropertyId::FontSize
             | PropertyId::FontFamily
     )
-}
-
-fn contains_substitution(raw: &str) -> bool {
-    let bytes = raw.as_bytes();
-    let has = |needle: &[u8; 4]| bytes.windows(4).any(|w| w.eq_ignore_ascii_case(needle));
-    has(b"var(") || has(b"env(")
 }
 
 fn resolve_var_or_unset<'a>(
@@ -2288,11 +2272,10 @@ fn apply_extras(
                 s.effects_mut(pool).background_images = x;
             }
         }
-        ClipPath => {
-            if let Some(x) = parse_clip_path(v, ctx, limits).filter(|x| *x != ClipPathSpec::None) {
-                s.effects_mut(pool).clip_path = Some(x);
-            }
-        }
+        ClipPath => match parse_clip_path(v, ctx, limits) {
+            Some(x) if x != ClipPathSpec::None => s.effects_mut(pool).clip_path = Some(x),
+            _ => {}
+        },
         _ => {}
     }
 }

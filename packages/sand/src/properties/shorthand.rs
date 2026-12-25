@@ -53,7 +53,13 @@ pub fn expand_shorthand_into(
     if raw.is_empty() {
         return;
     }
-    if let Some(keyword) = parse_css_wide(raw) {
+    let first = raw.bytes().next().unwrap_or(b'\0');
+    let wide = if matches!(first, b'i' | b'I' | b'u' | b'U' | b'r' | b'R') {
+        parse_css_wide(raw)
+    } else {
+        None
+    };
+    if let Some(keyword) = wide {
         css_wide_decls(shorthand, keyword, out);
         return;
     }
@@ -340,13 +346,25 @@ const INLINE_BORDER_SIDES: [PropertyId; 6] = [
 const SIMPLE_WS_EXCLUDED: [u8; 9] = *b"()\"'/\\,[]";
 
 fn try_split_simple_ws<'a>(raw: &'a str, buf: &mut [&'a str; 8]) -> Option<usize> {
-    if raw.bytes().any(|b| SIMPLE_WS_EXCLUDED.contains(&b)) {
-        return None;
-    }
     let mut count = 0;
-    for part in raw.split_ascii_whitespace() {
-        let slot = buf.get_mut(count)?;
-        *slot = part;
+    let mut start = None;
+    for (index, &byte) in raw.as_bytes().iter().enumerate() {
+        let whitespace = byte.is_ascii_whitespace();
+        if !whitespace && SIMPLE_WS_EXCLUDED.contains(&byte) {
+            return None;
+        }
+        if !whitespace {
+            start.get_or_insert(index);
+            continue;
+        }
+        let Some(begin) = start.take() else {
+            continue;
+        };
+        *buf.get_mut(count)? = raw.get(begin..index)?;
+        count += 1;
+    }
+    if let Some(begin) = start {
+        *buf.get_mut(count)? = raw.get(begin..)?;
         count += 1;
     }
     (count > 0).then_some(count)
@@ -451,12 +469,19 @@ fn expand_radius(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
         return None;
     }
     let vertical = box4(rest)?;
-    out.extend(
-        CORNERS
-            .into_iter()
-            .zip(horizontal.into_iter().zip(vertical))
-            .map(|(corner, (h, v))| decl(corner, &format!("{h} {v}"))),
-    );
+    for (corner, (h, v)) in CORNERS
+        .into_iter()
+        .zip(horizontal.into_iter().zip(vertical))
+    {
+        let mut value = String::with_capacity(h.len() + v.len() + 1);
+        value.push_str(h);
+        value.push(' ');
+        value.push_str(v);
+        out.push(ExpandedDecl {
+            property: corner,
+            value,
+        });
+    }
     Some(())
 }
 
@@ -464,18 +489,30 @@ fn keyword_in(tok: &str, words: &[&str]) -> bool {
     words.iter().any(|w| tok.eq_ignore_ascii_case(w))
 }
 
+fn starts_with_ignore_ascii_case(text: &str, prefix: &[u8]) -> bool {
+    text.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn contains_ignore_ascii_case(text: &str, needle: &[u8]) -> bool {
+    text.as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
 fn is_length_like(tok: &str) -> bool {
-    let lower = tok.to_ascii_lowercase();
-    if keyword_in(lower.as_str(), &["calc(", "min(", "max(", "clamp(", "var("]) || lower == "0" {
+    const FUNCTIONS: &[&str] = &["calc(", "min(", "max(", "clamp(", "var("];
+    if keyword_in(tok, FUNCTIONS) || tok == "0" {
         return true;
     }
-    let Some(&first) = lower.as_bytes().first() else {
+    let Some(&first) = tok.as_bytes().first() else {
         return false;
     };
     if !first.is_ascii_digit() && !matches!(first, b'.' | b'+' | b'-') {
         return false;
     }
-    lower.bytes().any(|b| b.is_ascii_alphabetic() || b == b'%')
+    tok.bytes().any(|b| b.is_ascii_alphabetic() || b == b'%')
 }
 
 fn is_color_token(tok: &str) -> bool {
@@ -563,8 +600,9 @@ fn expand_border_side(
 }
 
 fn is_image_token(tok: &str) -> bool {
-    let lower = tok.to_ascii_lowercase();
-    lower.starts_with("url(") || lower.starts_with("image") || lower.contains("gradient(")
+    starts_with_ignore_ascii_case(tok, b"url(")
+        || starts_with_ignore_ascii_case(tok, b"image")
+        || contains_ignore_ascii_case(tok, b"gradient(")
 }
 
 fn expand_background(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
@@ -589,14 +627,15 @@ fn split_slash_parts(tokens: &[&str]) -> Option<Vec<String>> {
 }
 
 fn is_custom_ident(tok: &str) -> bool {
-    let lower = tok.to_ascii_lowercase();
-    let reserved = matches!(lower.as_str(), "auto" | "span") || lower.parse::<i32>().is_ok();
-    let mut chars = lower.chars();
+    let reserved = tok.eq_ignore_ascii_case("auto")
+        || tok.eq_ignore_ascii_case("span")
+        || tok.parse::<i32>().is_ok();
+    let mut chars = tok.chars();
     let head = chars
         .next()
         .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '-');
     let rest_ok = chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-    let body = lower.chars().any(|c| c.is_ascii_alphanumeric() || c == '_');
+    let body = tok.chars().any(|c| c.is_ascii_alphanumeric() || c == '_');
     !reserved && head && rest_ok && body
 }
 
@@ -953,15 +992,13 @@ fn expand_flex(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
 }
 
 fn expand_flex_flow(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
+    const DIRECTIONS: &[&str] = &["row", "row-reverse", "column", "column-reverse"];
+    const WRAPS: &[&str] = &["nowrap", "wrap", "wrap-reverse"];
     let mut direction = None;
     let mut wrap = None;
     for &tok in tokens {
-        let lower = tok.to_ascii_lowercase();
-        let is_dir = matches!(
-            lower.as_str(),
-            "row" | "row-reverse" | "column" | "column-reverse"
-        );
-        let is_wrap = matches!(lower.as_str(), "nowrap" | "wrap" | "wrap-reverse");
+        let is_dir = keyword_in(tok, DIRECTIONS);
+        let is_wrap = keyword_in(tok, WRAPS);
         if is_dir && direction.is_none() {
             direction = Some(tok);
         } else if is_wrap && wrap.is_none() {
@@ -1092,7 +1129,7 @@ fn expand_list_style(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()>
     for &tok in tokens {
         if position.is_none() && keyword_in(tok, &["inside", "outside"]) {
             position = Some(tok);
-        } else if image.is_none() && tok.to_ascii_lowercase().starts_with("url(") {
+        } else if image.is_none() && starts_with_ignore_ascii_case(tok, b"url(") {
             image = Some(tok);
         } else if style_type.is_none() {
             style_type = Some(tok);

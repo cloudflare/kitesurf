@@ -746,6 +746,21 @@ fn lower_at_name(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn count_indexed_rules(rules: &[FastRule], src: &str) -> usize {
+    let mut count = 0;
+    for rule in rules {
+        match rule {
+            FastRule::LeafStyle { selector, .. } => {
+                let commas = selector.slice(src).bytes().filter(|&b| b == b',').count();
+                count += commas.saturating_add(1);
+            }
+            FastRule::NestedStyle { .. } => count += 1,
+            FastRule::At { nested, .. } => count += count_indexed_rules(nested, src),
+        }
+    }
+    count
+}
+
 impl<M: MediaEnv> Builder<'_, M> {
     fn add_sheet(&mut self, src: &str, origin: Origin) {
         let media = self.media;
@@ -764,7 +779,8 @@ impl<M: MediaEnv> Builder<'_, M> {
                 .any(|kept| name.eq_ignore_ascii_case(kept))
         };
         let fast_rules = scan_stylesheet_fast(src, limits, &mut keep_at);
-        self.index.rules.reserve(fast_rules.len().saturating_mul(2));
+        let leaf_count = count_indexed_rules(&fast_rules, src);
+        self.index.rules.reserve(leaf_count);
         let ctx = RuleCtx::new(origin, u16::MAX, None, None, None);
         for rule in &fast_rules {
             if let FastRule::At {
@@ -863,11 +879,18 @@ impl<M: MediaEnv> Builder<'_, M> {
         drop(selector_text);
         let mut selectors = list.selectors;
         selectors.retain(keep_supported_pseudo);
+        self.retain_present(&mut selectors);
         let decl_text = decls.slice(src);
         if selectors.is_empty() || decl_text.trim_ascii().is_empty() {
             return;
         }
-        let has_content = decl_block_may_have_content(decl_text);
+        let has_pseudo = selectors.iter().any(|s| {
+            matches!(
+                s.pseudo_element,
+                Some(PseudoElement::Before | PseudoElement::After | PseudoElement::Marker)
+            )
+        });
+        let has_content = has_pseudo && decl_block_may_have_content(decl_text);
         let Some(raw) = self.push_raw_decl(decl_text) else {
             self.add_leaf_eager(ctx, selectors, decl_text, has_content);
             return;
@@ -1166,23 +1189,28 @@ impl<M: MediaEnv> Builder<'_, M> {
         matcher
     }
 
+    fn retain_present(&self, selectors: &mut Vec<CompiledSelector>) {
+        let Some(presence) = self.presence else {
+            return;
+        };
+        selectors.retain(|selector| crate::selectors::selector_passes_presence(selector, presence));
+    }
+
     fn push_rules(
         &mut self,
         ctx: &RuleCtx<'_>,
-        list: Vec<CompiledSelector>,
+        mut list: Vec<CompiledSelector>,
         range: (u32, u32),
         has_content_decl: bool,
         raw_decl: Option<(u16, u32, u32)>,
     ) {
+        self.retain_present(&mut list);
+        if list.is_empty() {
+            return;
+        }
         let source_order = self.source_order;
         self.source_order = self.source_order.wrapping_add(1);
         for selector in list {
-            let dead = self.presence.is_some_and(|presence| {
-                !crate::selectors::selector_passes_presence(&selector, presence)
-            });
-            if dead {
-                continue;
-            }
             let bloom_safe = selector.features.attrs.is_empty() && ctx.scope_id.is_none();
             let is_trivial_single = selector_is_trivial_single(&selector, ctx);
             let requires_state = rightmost_compound_state(&selector.ops);
@@ -1217,9 +1245,11 @@ impl<M: MediaEnv> Builder<'_, M> {
         self.index.has_scope_rules |= rule.scope_id.is_some();
         self.index.has_container_rules |= rule.container_query.is_some();
         for attr in &features.attrs {
-            self.index
-                .referenced_attrs
-                .insert(attr.to_ascii_lowercase());
+            if !self.index.referenced_attrs.contains(attr) {
+                self.index
+                    .referenced_attrs
+                    .insert(attr.to_ascii_lowercase());
+            }
         }
         for id in &features.ids {
             self.index.referenced_ids.insert(self.atoms.intern(id));

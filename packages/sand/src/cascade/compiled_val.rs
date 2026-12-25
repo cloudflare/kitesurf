@@ -147,12 +147,12 @@ const LENGTH_UNITS: [(&str, LengthCtor); 6] = [
     ("vh", CompiledValue::Vh),
 ];
 
-/// Run `f` with an ASCII-lowercased view, avoiding allocation for common
-/// values: pass `trimmed` directly when already lowercase, otherwise use a
-/// stack buffer up to 64 bytes and only heap-allocate for longer inputs.
-fn with_lower_val<R>(trimmed: &str, f: impl FnOnce(&str) -> R) -> R {
+/// Compile with an ASCII-lowercased view: already-lowercase values pass
+/// straight through, otherwise a 64-byte stack buffer avoids allocation and
+/// only longer inputs fall back to a heap string.
+fn with_lower_val(prop: PropertyId, trimmed: &str, grammar: ValueGrammar) -> CompiledValue {
     if !trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
-        return f(trimmed);
+        return compile_grammar(prop, trimmed, trimmed, grammar);
     }
     if trimmed.len() <= 64 {
         let mut buf = [0u8; 64];
@@ -163,10 +163,35 @@ fn with_lower_val<R>(trimmed: &str, f: impl FnOnce(&str) -> R) -> R {
             *byte = byte.to_ascii_lowercase();
         }
         if let Ok(lower) = std::str::from_utf8(&buf[..len]) {
-            return f(lower);
+            return compile_grammar(prop, trimmed, lower, grammar);
         }
     }
-    f(&trimmed.to_ascii_lowercase())
+    let lower = trimmed.to_ascii_lowercase();
+    compile_grammar(prop, trimmed, &lower, grammar)
+}
+
+fn compile_grammar(
+    prop: PropertyId,
+    trimmed: &str,
+    lower: &str,
+    grammar: ValueGrammar,
+) -> CompiledValue {
+    match grammar {
+        ValueGrammar::Color => compile_color(lower),
+        ValueGrammar::LengthPct
+        | ValueGrammar::LengthPctAuto
+        | ValueGrammar::BorderWidth
+        | ValueGrammar::FontSize
+        | ValueGrammar::LineHeight => compile_length(prop, lower, grammar),
+        ValueGrammar::Number
+        | ValueGrammar::Integer
+        | ValueGrammar::FontWeight
+        | ValueGrammar::ZIndex => compile_number(prop, lower),
+        ValueGrammar::Keyword | ValueGrammar::FontFamily => compile_keyword(prop, lower),
+        ValueGrammar::Shadow => compile_none(lower),
+        ValueGrammar::Raw => compile_raw(prop, trimmed, lower),
+        _ => CompiledValue::Raw,
+    }
 }
 
 /// Compile one longhand declaration value into a compact pre-parsed form.
@@ -178,25 +203,36 @@ pub fn compile_value(prop: PropertyId, raw: &str) -> CompiledValue {
     if trimmed.is_empty() {
         return CompiledValue::RawNoVar;
     }
-    if let Some(wide) = parse_css_wide(trimmed) {
+    let first = trimmed.bytes().next().unwrap_or(b'\0');
+    let wide = if matches!(first, b'i' | b'I' | b'u' | b'U' | b'r' | b'R') {
+        parse_css_wide(trimmed)
+    } else {
+        None
+    };
+    if let Some(wide) = wide {
         return CompiledValue::Wide(wide);
     }
-    let compiled = with_lower_val(trimmed, |lower| match property_meta(prop).grammar {
-        ValueGrammar::Color => compile_color(lower),
-        ValueGrammar::LengthPct
-        | ValueGrammar::LengthPctAuto
-        | ValueGrammar::BorderWidth
-        | ValueGrammar::FontSize
-        | ValueGrammar::LineHeight => compile_length(prop, lower),
-        ValueGrammar::Number
-        | ValueGrammar::Integer
-        | ValueGrammar::FontWeight
-        | ValueGrammar::ZIndex => compile_number(prop, lower),
-        ValueGrammar::Keyword | ValueGrammar::FontFamily => compile_keyword(prop, lower),
-        ValueGrammar::Shadow => compile_none(lower),
-        ValueGrammar::Raw => compile_raw(prop, trimmed, lower),
-        _ => CompiledValue::Raw,
-    });
+    let grammar = property_meta(prop).grammar;
+    let numeric_start = matches!(first, b'0'..=b'9' | b'#' | b'-' | b'.' | b'+');
+    let direct = numeric_start
+        && matches!(
+            grammar,
+            ValueGrammar::Color
+                | ValueGrammar::LengthPct
+                | ValueGrammar::LengthPctAuto
+                | ValueGrammar::BorderWidth
+                | ValueGrammar::FontSize
+                | ValueGrammar::LineHeight
+                | ValueGrammar::Number
+                | ValueGrammar::Integer
+                | ValueGrammar::FontWeight
+                | ValueGrammar::ZIndex
+        );
+    let compiled = if direct {
+        compile_grammar(prop, trimmed, trimmed, grammar)
+    } else {
+        with_lower_val(prop, trimmed, grammar)
+    };
     match compiled {
         CompiledValue::Raw => CompiledValue::RawNoVar,
         other => other,
@@ -233,7 +269,7 @@ fn compile_content(trimmed: &str, lower: &str) -> CompiledValue {
 }
 
 fn compile_color(lower: &str) -> CompiledValue {
-    if lower.contains("light-dark(") {
+    if !lower.starts_with('#') && lower.contains("light-dark(") {
         return CompiledValue::Raw;
     }
     match parse_color(lower, false) {
@@ -290,8 +326,7 @@ fn parse_finite_f32(text: &str) -> Option<f32> {
     value.is_finite().then_some(value)
 }
 
-fn compile_length(prop: PropertyId, lower: &str) -> CompiledValue {
-    let grammar = property_meta(prop).grammar;
+fn compile_length(prop: PropertyId, lower: &str, grammar: ValueGrammar) -> CompiledValue {
     let auto_keyword = grammar == ValueGrammar::LengthPctAuto || prop == PropertyId::ColumnWidth;
     if auto_keyword {
         match lower {
@@ -338,9 +373,13 @@ fn parse_simple_length(text: &str) -> Option<CompiledValue> {
     if text == "0" {
         return Some(CompiledValue::Px(0.0));
     }
-    let (suffix, make) = LENGTH_UNITS
-        .iter()
-        .find(|(suffix, _)| text.len() > suffix.len() && text.ends_with(suffix))?;
+    let (suffix, make) = LENGTH_UNITS.iter().find(|(suffix, _)| {
+        text.len() > suffix.len()
+            && text
+                .as_bytes()
+                .get(text.len() - suffix.len()..)
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix.as_bytes()))
+    })?;
     let number = text.get(..text.len() - suffix.len())?.parse::<f32>().ok()?;
     if !number.is_finite() {
         return None;
