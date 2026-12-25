@@ -39,7 +39,7 @@ use crate::context::ConstraintSpace;
 use crate::fc::block::{finished_block_init, resolve_edges, solve_auto_margins, ResolvedEdges};
 use crate::fc::inline::{LineFinder, WordWidths};
 use crate::fc::LayoutCtx;
-use crate::fragment::{Fragment, FragmentPayload, FragmentTree};
+use crate::fragment::{Fragment, FragmentInit, FragmentPayload, FragmentTree};
 use crate::geometry::{Direction, PhysicalEdges, PhysicalRect, PhysicalSize};
 use crate::restyle::LayoutInputs;
 use crate::round_grid::{self, LAYOUT_UNIT};
@@ -143,6 +143,13 @@ pub(crate) struct RecordLayout {
     /// Compact fragments of column islands from the last layout.
     column_islands: ColumnIslands,
     scratch: Box<FragScratch>,
+}
+
+impl RecordLayout {
+    /// Whether the box tree of this layout holds only the leaves the old engine lays out.
+    pub(crate) fn has_leaf_boxes(&self) -> bool {
+        self.leaf_boxes
+    }
 }
 
 impl LayoutEngine {
@@ -455,7 +462,7 @@ impl LayoutEngine {
                 }
                 scratch.parents.push(frag);
                 if style.position == PositionKind::Sticky {
-                    record_sticky_fragment(&mut ctx, box_id, frag, style, block, &edges);
+                    record_sticky_fragment(&mut ctx, box_id, parent, frag, style, block, &edges);
                 }
                 if block.flags & RECORD_ATOMIC != 0 {
                     // Attached to the paragraph fragment once it exists.
@@ -712,9 +719,28 @@ fn write_inline_block_fragment(
         }
     }
     let list = paragraph_slice(&scratch.para_start, &scratch.para_list, id);
+    if let Some(node) = paragraph_node(scratch, block, list, id, false) {
+        ctx.fragments.set_evicted_node(frag, node);
+    }
     let (ink, scroll) = block_overflow(records, list, block, edges, style);
     ctx.fragments.set_ink_overflow(frag, ink);
     ctx.fragments.set_scroll_overflow(frag, scroll);
+}
+
+/// The element whose box lays a paragraph out again: one that is all of its block.
+fn paragraph_node(
+    scratch: &FragScratch,
+    block: &BlockRecord,
+    list: &[u32],
+    id: u32,
+    picked_anon: bool,
+) -> Option<NodeId> {
+    let has_child = scratch.has_child.get(id as usize).copied().unwrap_or(false);
+    let plain = block.flags & (RECORD_ANONYMOUS | RECORD_BEFORE | RECORD_AFTER) == 0;
+    if picked_anon || has_child || list.len() != 1 || !plain {
+        return None;
+    }
+    Some(block.node)
 }
 
 /// Keep a sticky block's scroll constraint on its fragment.
@@ -723,18 +749,97 @@ fn write_inline_block_fragment(
 fn record_sticky_fragment(
     ctx: &mut LayoutCtx<'_>,
     box_id: Option<BoxId>,
+    parent: Option<FragmentId>,
     frag: FragmentId,
     style: &BoxStyle,
     block: &BlockRecord,
     edges: &ResolvedEdges,
 ) {
+    let content = PhysicalSize {
+        width: content_width(edges, block.width),
+        height: block.height,
+    };
     if let Some(id) = box_id {
-        let content = PhysicalSize {
-            width: content_width(edges, block.width),
-            height: block.height,
-        };
         crate::fc::block::record_sticky(ctx, id, frag, style, content);
+        return;
     }
+    // The leaf-only box tree has no box for this block, so the fragments give the constraint:
+    // the parent is the containing block, and the nearest clipping ancestor scrolls.
+    let cb_rect = parent
+        .and_then(|id| ctx.fragments.get(id))
+        .map(|ancestor| {
+            let border = ancestor.border(ctx.fragments);
+            let padding = ancestor.padding_rect(ctx.fragments);
+            PhysicalRect {
+                x: border.left,
+                y: border.top,
+                width: padding.width,
+                height: padding.height,
+            }
+        })
+        .unwrap_or(PhysicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: content.width,
+            height: content.height,
+        });
+    let scroll = scroll_container_above(ctx, frag);
+    let payload = ctx.fragments.get(frag).map(|fragment| fragment.payload());
+    if matches!(
+        payload,
+        Some(FragmentPayload::LineRange { .. } | FragmentPayload::EvictedInline { .. })
+    ) {
+        keep_sticky_text_in_child(ctx, frag);
+    }
+    let constraint =
+        crate::fc::replaced_oof::sticky_constraint(ctx, frag, style, cb_rect, parent, scroll);
+    let index = ctx.fragments.push_sticky(constraint);
+    if let Some(fragment) = ctx.fragments.get_mut(frag) {
+        fragment.set_payload(FragmentPayload::Sticky(index));
+        fragment.set_positioned(true);
+    }
+}
+
+/// The nearest ancestor fragment that clips, or `None` for the viewport.
+#[cold]
+#[inline(never)]
+fn scroll_container_above(ctx: &LayoutCtx<'_>, frag: FragmentId) -> Option<FragmentId> {
+    let mut current = ctx.fragments.get(frag).and_then(|fragment| fragment.parent);
+    while let Some(id) = current {
+        let ancestor = ctx.fragments.get(id)?;
+        if ancestor.clips_overflow() {
+            return Some(id);
+        }
+        current = ancestor.parent;
+    }
+    None
+}
+
+/// Sticky text keeps its lines in a child fragment, as the old engine leaves them.
+#[cold]
+#[inline(never)]
+fn keep_sticky_text_in_child(ctx: &mut LayoutCtx<'_>, frag: FragmentId) {
+    let Some(fragment) = ctx.fragments.get(frag).copied() else {
+        return;
+    };
+    let rect = PhysicalRect {
+        x: 0.0,
+        y: 0.0,
+        width: fragment.border_rect.width,
+        height: fragment.border_rect.height,
+    };
+    let init = FragmentInit::new(fragment.box_id, None, rect).payload(fragment.payload());
+    let text = ctx.fragments.alloc_fragment(init);
+    ctx.fragments
+        .set_padding(text, fragment.padding(ctx.fragments));
+    ctx.fragments
+        .set_border(text, fragment.border(ctx.fragments));
+    ctx.fragments
+        .set_visibility_hidden(text, fragment.visibility_hidden());
+    ctx.fragments
+        .set_pointer_events_none(text, fragment.pointer_events_none());
+    ctx.fragments.set_ink_overflow(text, rect);
+    ctx.fragments.append_child(frag, text);
 }
 
 /// Attach atomic fragments to the paragraph fragment that owns them.
@@ -1233,6 +1338,9 @@ fn emit_paragraph_fragments(
         let space = paragraph_space(doc, style, block, cb_width, edges);
         ctx.fragments
             .keep_evicted_layout(afrag, &space, para.height);
+        if let Some(node) = paragraph_node(scratch, block, list, id, picked_anon) {
+            ctx.fragments.set_evicted_node(afrag, node);
+        }
         let (ink, scroll) = anon_overflow(records, p_index, width, para);
         ctx.fragments.set_ink_overflow(afrag, ink);
         ctx.fragments.set_scroll_overflow(afrag, scroll);
@@ -2150,5 +2258,140 @@ fn apply_block_style_flags(
         fragment.set_offset_root(fixed || is_root_element || is_body);
         fragment.set_is_body(is_body);
         fragment.set_fixed_position(fixed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::fragment::FragmentPayload;
+    use crate::geometry::PhysicalPoint;
+    use crate::LayoutEngine;
+    use wave_dom::{Document, NodeId};
+    use wave_text::TextContext;
+
+    const STYLE: &str = "<style>body,p{margin:0;font:20px/30px monospace}#x{width:400px}\
+        .pin{position:sticky;top:10px}.pin .pin{top:20px}</style>";
+
+    fn page(body: &str, sweep: bool) -> (Document, TextContext, LayoutEngine) {
+        let mut doc = Document::from_html(&format!("<!doctype html>{STYLE}{body}"));
+        doc.resolve_styles();
+        let (mut text, mut engine) = (TextContext::new(), LayoutEngine::new());
+        engine.set_record_layout(sweep);
+        let _ = engine.layout_document_incremental(&mut doc, &mut text);
+        (doc, text, engine)
+    }
+
+    fn node(doc: &Document, selector: &str) -> NodeId {
+        doc.query_selector(doc.root(), selector)
+            .expect("valid selector")
+            .expect("element found")
+    }
+
+    /// The lines or the count of the paragraph fragment that holds the text of `node`.
+    fn payload_of(engine: &LayoutEngine, node: NodeId) -> Option<FragmentPayload> {
+        let tree = engine.fragments();
+        tree.fragments_for_node(node).iter().find_map(|&id| {
+            let payload = tree.get(id)?.payload();
+            let text = matches!(
+                payload,
+                FragmentPayload::LineRange { .. } | FragmentPayload::EvictedInline { .. }
+            );
+            text.then_some(payload)
+        })
+    }
+
+    const TEXT: &str = "<p id=x>hello <b id=b>bold</b> world</p>";
+
+    #[test]
+    fn sweep_text_in_view_gets_the_rects_of_the_old_layout() {
+        let (doc, _, sweep) = page(TEXT, true);
+        let (old_doc, _, old) = page(TEXT, false);
+        let (b, old_b) = (node(&doc, "#b"), node(&old_doc, "#b"));
+        let rects = sweep.client_rects(b);
+        assert!(rects[0].width > 0.0, "the box of <b> has no room");
+        assert_eq!(rects, old.client_rects(old_b));
+        let text = doc.links(node(&doc, "#x")).and_then(|l| l.first_child());
+        let old_text = old_doc
+            .links(node(&old_doc, "#x"))
+            .and_then(|l| l.first_child());
+        assert_eq!(
+            sweep.client_rects(text.expect("text node")),
+            old.client_rects(old_text.expect("text node"))
+        );
+        let point = PhysicalPoint { x: 8.0, y: 2.0 };
+        assert_eq!(
+            sweep.caret_from_point(&doc, point),
+            old.caret_from_point(&old_doc, point)
+        );
+    }
+
+    #[test]
+    fn sweep_text_far_below_the_view_gets_its_lines_when_scrolled_to() {
+        let body = format!("<div style='height:5000px'></div>{TEXT}");
+        let (doc, mut text, mut sweep) = page(&body, true);
+        let x = node(&doc, "#x");
+        let evicted = payload_of(&sweep, x);
+        assert!(
+            matches!(evicted, Some(FragmentPayload::EvictedInline { .. })),
+            "{evicted:?}"
+        );
+        assert!(sweep.set_page_scroll(0.0, 5000.0));
+        assert!(sweep.ensure_visible_inline_shaped(&doc, &mut text) > 0);
+        let shaped = payload_of(&sweep, x);
+        assert!(
+            matches!(shaped, Some(FragmentPayload::LineRange { .. })),
+            "{shaped:?}"
+        );
+        let (old_doc, _, old) = page(&body, false);
+        let (b, old_b) = (node(&doc, "#b"), node(&old_doc, "#b"));
+        assert_eq!(sweep.client_rects(b), old.client_rects(old_b));
+    }
+
+    #[test]
+    fn sweep_sticky_offsets_come_from_the_style_of_the_record() {
+        let body = "<div style='height:400px'></div>\
+            <div id=a class=pin><div id=b class=pin>text</div></div>\
+            <div style='height:800px'></div>";
+        let (doc, _, mut sweep) = page(body, true);
+        let (old_doc, _, mut old) = page(body, false);
+        for engine in [&mut sweep, &mut old] {
+            assert!(engine.set_page_scroll(0.0, 450.0));
+        }
+        let offset = |engine: &LayoutEngine, selector: &str, doc: &Document| {
+            let id = engine.fragments().fragments_for_node(node(doc, selector))[0];
+            crate::query::compute_sticky_offset(engine.fragments(), id, engine.scroll())
+        };
+        let (a, b) = (offset(&sweep, "#a", &doc), offset(&sweep, "#b", &doc));
+        assert_ne!(a, PhysicalPoint::default(), "the sticky box did not stick");
+        assert_eq!(a, offset(&old, "#a", &old_doc));
+        assert_eq!(b, offset(&old, "#b", &old_doc));
+    }
+
+    #[test]
+    fn sweep_a_thousand_paragraphs_build_boxes_only_near_the_view() {
+        let mut body = String::new();
+        for index in 0..1000 {
+            body.push_str(&format!("<p id=p{index}>text of paragraph {index}</p>"));
+        }
+        let (doc, mut text, mut sweep) = page(&body, true);
+        let (_, _, old) = page(&body, false);
+        assert!(old.boxes().len() > 2000, "{} boxes", old.boxes().len());
+        let near = sweep.boxes().len();
+        assert!(near < 400, "{near} boxes for 1000 paragraphs");
+        let middle = node(&doc, "#p500");
+        let evicted = payload_of(&sweep, middle);
+        assert!(
+            matches!(evicted, Some(FragmentPayload::EvictedInline { .. })),
+            "{evicted:?}"
+        );
+        assert!(sweep.set_page_scroll(0.0, 15000.0));
+        assert!(sweep.ensure_visible_inline_shaped(&doc, &mut text) > 0);
+        let shaped = payload_of(&sweep, middle);
+        assert!(
+            matches!(shaped, Some(FragmentPayload::LineRange { .. })),
+            "{shaped:?}"
+        );
+        assert!(sweep.boxes().len() > near, "no box was built on demand");
+        assert!(sweep.boxes().len() < 400, "{} boxes", sweep.boxes().len());
     }
 }

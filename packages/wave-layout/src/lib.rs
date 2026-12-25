@@ -2598,10 +2598,21 @@ impl LayoutEngine {
         let parent_origin = fragment.parent.map_or((0.0, 0.0, 0.0, 0.0), |parent| {
             self.cumulative_origins(parent)
         });
-        let layout = self.fragments.evicted_layout(old_id);
+        // A sticky box keeps its lines in a child, which holds the space they were laid out in.
+        let layout_id = match self.fragments.evicted_layout(old_id) {
+            Some(_) => old_id,
+            None => self.fragments.text_fragment(old_id).unwrap_or(old_id),
+        };
+        let layout = self.fragments.evicted_layout(layout_id);
         let shift = layout.map_or((0.0, 0.0), |layout| layout.shift);
+        let node = fragment
+            .node_id
+            .or_else(|| layout.and_then(|layout| layout.node));
         let space = layout.map(|layout| ConstraintSpace::clone(&layout.space));
         let Some(mut space) = space.or_else(|| self.space_of_cut_text(doc, old_id)) else {
+            return false;
+        };
+        let Some(box_id) = self.evicted_text_box(doc, text, fragment.box_id, node) else {
             return false;
         };
         let writing_mode = space.writing_mode;
@@ -2612,7 +2623,21 @@ impl LayoutEngine {
         space.abs_block_y = abs_y;
         self.forget_places_around(old_id);
         let before = self.fragments.mark();
-        let (new_id, _) = self.lay_out_alone(doc, text, fragment.box_id, &space);
+        let (new_id, _) = self.lay_out_alone(doc, text, box_id, &space);
+        // A box that is not there gives an empty fragment, which must not replace lines.
+        let had_lines = matches!(
+            fragment.payload(),
+            FragmentPayload::EvictedInline { line_count } if line_count > 0
+        );
+        if had_lines && self.is_empty_fragment(new_id) {
+            self.fragments.drop_stand_ins(&before);
+            return false;
+        }
+        if box_id != fragment.box_id {
+            if let Some(slot) = self.fragments.get_mut(old_id) {
+                slot.box_id = box_id;
+            }
+        }
         // Where columns cut their text depends on its lines, and so does their height.
         // Evicted text has the height of its lines already.
         let is_columns = matches!(fragment.payload(), FragmentPayload::Columns(_));
@@ -2640,6 +2665,39 @@ impl LayoutEngine {
         self.release_prepared_inlines();
         text.shaper.release_spare();
         true
+    }
+
+    /// The box to lay evicted text out with. The sweep keeps boxes only for the leaves that the
+    /// old engine lays out, so the box of a paragraph is built on demand here.
+    fn evicted_text_box(
+        &mut self,
+        doc: &Document,
+        text: &mut TextContext,
+        box_id: BoxId,
+        node: Option<NodeId>,
+    ) -> Option<BoxId> {
+        if self.boxes.get(box_id).is_some() {
+            return Some(box_id);
+        }
+        if !self
+            .records
+            .as_deref()
+            .is_some_and(|layout| layout.has_leaf_boxes())
+        {
+            return None;
+        }
+        let node = node?;
+        self.boxes.build_subtree(doc, node, text)
+    }
+
+    /// Whether `id` is the fragment of a box that was not there: no payload, lines or children.
+    fn is_empty_fragment(&self, id: FragmentId) -> bool {
+        let Some(fragment) = self.fragments.get(id) else {
+            return true;
+        };
+        matches!(fragment.payload(), FragmentPayload::None)
+            && fragment.first_child.is_none()
+            && self.fragments.lines_for(fragment).is_empty()
     }
 
     /// Keep only the lines near the screen of a giant inline root whose box starts near it, so a

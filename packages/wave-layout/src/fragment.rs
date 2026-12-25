@@ -849,6 +849,8 @@ pub(crate) struct EvictedLayout {
     pub(crate) lines_end: f32,
     pub(crate) shift: (f32, f32),
     pub(crate) partial: Option<PartialLines>,
+    /// The element whose box lays this text out again, when the fragment has no node of its own.
+    pub(crate) node: Option<NodeId>,
 }
 
 /// A record of cold data that new fragments are compared with. Its owner may still change it, until
@@ -1387,8 +1389,16 @@ impl FragmentTree {
             lines_end,
             shift: (0.0, 0.0),
             partial: None,
+            node: None,
         };
         self.evicted_layouts.insert(id, layout);
+    }
+
+    /// Name the node whose box lays the text of `id` out again, for a leaf-only box tree.
+    pub(crate) fn set_evicted_node(&mut self, id: FragmentId, node: NodeId) {
+        if let Some(layout) = self.evicted_layouts.get_mut(&id) {
+            layout.node = Some(node);
+        }
     }
 
     pub(crate) fn evicted_layout(&self, id: FragmentId) -> Option<&EvictedLayout> {
