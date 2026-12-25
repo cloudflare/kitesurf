@@ -26,6 +26,12 @@ pub(super) struct SpareElements {
     pairs: Vec<Vec<Value>>,
     quads: Vec<Vec<Value>>,
     i32s: Vec<Vec<i32>>,
+    pairs_taken: u32,
+    quads_taken: u32,
+    i32s_taken: u32,
+    pairs_limit: u32,
+    quads_limit: u32,
+    i32s_limit: u32,
 }
 
 impl Clone for SpareElements {
@@ -38,6 +44,7 @@ impl SpareElements {
     #[cfg(not(feature = "gc_zeal"))]
     #[inline(always)]
     pub(super) fn take_pair_with(&mut self, first: Value, second: Value) -> Vec<Value> {
+        self.pairs_taken = self.pairs_taken.saturating_add(1);
         if let Some(mut list) = self.pairs.pop() {
             if let [a, b] = list.as_mut_slice() {
                 *a = first;
@@ -73,6 +80,7 @@ impl SpareElements {
             return self.take_pair_with(src[0], src[1]);
         }
         if src.len() <= SPARE_QUAD_CAP {
+            self.quads_taken = self.quads_taken.saturating_add(1);
             if let Some(mut list) = self.quads.pop() {
                 if let Some(dst) = list.get_mut(..src.len()) {
                     dst.copy_from_slice(src);
@@ -115,6 +123,7 @@ impl SpareElements {
     #[inline(always)]
     pub(super) fn take_i32_slice(&mut self, src: &[i32]) -> Vec<i32> {
         if src.len() <= SPARE_I32_CAP {
+            self.i32s_taken = self.i32s_taken.saturating_add(1);
             if let Some(mut list) = self.i32s.pop() {
                 if let Some(dst) = list.get_mut(..src.len()) {
                     dst.copy_from_slice(src);
@@ -158,6 +167,7 @@ impl SpareElements {
     pub(super) fn take_i32_concat(&mut self, left: &[i32], right: &[i32]) -> Vec<i32> {
         let total = left.len() + right.len();
         if total <= SPARE_I32_CAP {
+            self.i32s_taken = self.i32s_taken.saturating_add(1);
             if let Some(mut list) = self.i32s.pop() {
                 if let Some(dst) = list.get_mut(..total) {
                     let (a, b) = dst.split_at_mut(left.len());
@@ -194,77 +204,132 @@ impl SpareElements {
     }
 
     #[inline(always)]
-    pub(super) fn keep_pair(&mut self, list: Vec<Value>) {
-        if list.len() == SPARE_PAIR_CAP {
-            if self.pairs.len() < self.pairs.capacity() {
-                self.pairs.push(list);
-                return;
+    pub(super) fn wants_pair(&self, len: usize) -> bool {
+        len == SPARE_PAIR_CAP && self.pairs.len() < self.pairs_limit as usize
+    }
+
+    #[inline(always)]
+    pub(super) fn wants_quad(&self, len: usize) -> bool {
+        len >= 3 && self.quads.len() < self.quads_limit as usize
+    }
+
+    #[inline(always)]
+    pub(super) fn wants_i32(&self, len: usize) -> bool {
+        len >= 4 && self.i32s.len() < self.i32s_limit as usize
+    }
+
+    fn update_pool<T>(pool: &mut Vec<Vec<T>>, taken: &mut u32, limit: &mut u32, max: usize) {
+        let want = (*taken as usize).min(max);
+        *taken = 0;
+        *limit = want as u32;
+        if want == 0 {
+            if pool.capacity() > 0 {
+                *pool = Vec::new();
             }
-            self.keep_pair_grow(list);
+            return;
         }
+        if pool.len() > want {
+            pool.truncate(want);
+        }
+        if pool.capacity() > want.saturating_mul(2).max(64) {
+            pool.shrink_to_fit();
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn begin_sweep(&mut self) {
+        Self::update_pool(
+            &mut self.pairs,
+            &mut self.pairs_taken,
+            &mut self.pairs_limit,
+            MAX_SPARE_PAIRS,
+        );
+        Self::update_pool(
+            &mut self.quads,
+            &mut self.quads_taken,
+            &mut self.quads_limit,
+            MAX_SPARE_QUADS,
+        );
+        Self::update_pool(
+            &mut self.i32s,
+            &mut self.i32s_taken,
+            &mut self.i32s_limit,
+            MAX_SPARE_I32S,
+        );
+    }
+
+    #[inline(always)]
+    pub(super) fn keep_pair(&mut self, list: Vec<Value>) {
+        if self.pairs.len() < self.pairs.capacity() {
+            self.pairs.push(list);
+            return;
+        }
+        self.keep_pair_grow(list);
     }
 
     #[cold]
     #[inline(never)]
     fn keep_pair_grow(&mut self, list: Vec<Value>) {
-        if self.pairs.len() >= MAX_SPARE_PAIRS {
+        let limit = self.pairs_limit as usize;
+        if self.pairs.len() >= limit {
             return;
         }
-        let next = (self.pairs.capacity().max(64) * 2).min(MAX_SPARE_PAIRS);
+        let next = (self.pairs.capacity().max(8) * 2).min(limit);
         self.pairs.reserve_exact(next - self.pairs.len());
         self.pairs.push(list);
     }
 
     #[inline(always)]
     pub(super) fn keep_quad(&mut self, list: Vec<Value>) {
-        if list.len() >= 3 {
-            if self.quads.len() < self.quads.capacity() {
-                self.quads.push(list);
-                return;
-            }
-            self.keep_quad_grow(list);
+        if self.quads.len() < self.quads.capacity() {
+            self.quads.push(list);
+            return;
         }
+        self.keep_quad_grow(list);
     }
 
     #[cold]
     #[inline(never)]
     fn keep_quad_grow(&mut self, list: Vec<Value>) {
-        if self.quads.len() >= MAX_SPARE_QUADS {
+        let limit = self.quads_limit as usize;
+        if self.quads.len() >= limit {
             return;
         }
-        let next = (self.quads.capacity().max(64) * 2).min(MAX_SPARE_QUADS);
+        let next = (self.quads.capacity().max(8) * 2).min(limit);
         self.quads.reserve_exact(next - self.quads.len());
         self.quads.push(list);
     }
 
     #[inline(always)]
     pub(super) fn keep_i32(&mut self, list: Vec<i32>) {
-        if list.len() >= 4 {
-            if self.i32s.len() < self.i32s.capacity() {
-                self.i32s.push(list);
-                return;
-            }
-            self.keep_i32_grow(list);
+        if self.i32s.len() < self.i32s.capacity() {
+            self.i32s.push(list);
+            return;
         }
+        self.keep_i32_grow(list);
     }
 
     #[cold]
     #[inline(never)]
     fn keep_i32_grow(&mut self, list: Vec<i32>) {
-        if self.i32s.len() >= MAX_SPARE_I32S {
+        let limit = self.i32s_limit as usize;
+        if self.i32s.len() >= limit {
             return;
         }
-        let next = (self.i32s.capacity().max(64) * 2).min(MAX_SPARE_I32S);
+        let next = (self.i32s.capacity().max(8) * 2).min(limit);
         self.i32s.reserve_exact(next - self.i32s.len());
         self.i32s.push(list);
     }
 
     pub(super) fn trim(&mut self) {
-        self.pairs.truncate(1024);
+        let pair_keep = (self.pairs_limit as usize).min(1024);
+        self.pairs.truncate(pair_keep);
         self.pairs.shrink_to_fit();
-        self.quads.truncate(512);
+        let quad_keep = (self.quads_limit as usize).min(512);
+        self.quads.truncate(quad_keep);
         self.quads.shrink_to_fit();
-        self.i32s.truncate(512);
+        let i32_keep = (self.i32s_limit as usize).min(512);
+        self.i32s.truncate(i32_keep);
         self.i32s.shrink_to_fit();
     }
 
@@ -346,9 +411,9 @@ impl ElementsArena {
             ElementsKind::PackedValues(data) => {
                 let cap = data.capacity();
                 let bytes = cap * size_of::<Value>();
-                if cap == SPARE_PAIR_CAP {
+                if cap == SPARE_PAIR_CAP && spares.wants_pair(data.len()) {
                     spares.keep_pair(core::mem::take(data));
-                } else if cap == SPARE_QUAD_CAP {
+                } else if cap == SPARE_QUAD_CAP && spares.wants_quad(data.len()) {
                     spares.keep_quad(core::mem::take(data));
                 }
                 *slot = None;
@@ -357,7 +422,7 @@ impl ElementsArena {
             ElementsKind::PackedI32(data) => {
                 let cap = data.capacity();
                 let bytes = cap * size_of::<i32>();
-                if cap == SPARE_I32_CAP {
+                if cap == SPARE_I32_CAP && spares.wants_i32(data.len()) {
                     spares.keep_i32(core::mem::take(data));
                 }
                 *slot = None;
@@ -370,6 +435,10 @@ impl ElementsArena {
             }
         };
         slots.record_freed_raw(raw, bytes);
+    }
+
+    pub(crate) fn begin_sweep(&mut self) {
+        self.spares.begin_sweep();
     }
 
     pub(crate) fn trim_spares(&mut self) {

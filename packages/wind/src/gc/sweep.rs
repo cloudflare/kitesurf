@@ -25,6 +25,7 @@ pub(super) fn sweep<V>(heap: &mut Heap, work: &Work, host: &mut dyn HostHooks<V>
         }
         dispose_complex(heap, id, header, host);
     };
+    heap.elements.begin_sweep();
     for page in heap.pages_to_sweep(full).into_iter().rev() {
         let swept = heap.sweep_page(page, &mut dispose);
         stats.cells_swept += swept.cells;

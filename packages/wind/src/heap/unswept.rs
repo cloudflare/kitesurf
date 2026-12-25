@@ -115,6 +115,7 @@ impl Heap {
         }
         let mut pages: [Vec<u32>; SLAB_CLASSES] = Default::default();
         self.reset_active_pages_for_full_sweep();
+        self.elements.begin_sweep();
         for (page, &byte) in self.page_class.iter().enumerate().skip(1) {
             if let Some(class) = SlabClass::from_u8(byte) {
                 pages[class.index()].push(page as u32);
