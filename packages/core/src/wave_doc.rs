@@ -32,7 +32,7 @@ use wave_dom::{Damage, Document, NaturalSize, NodeId, NodeKind, Viewport, BOX_PS
 use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
 use wave_layout::query::ScrollState;
 use wave_layout::restyle::RestyleEffect;
-use wave_layout::style_extract::{BoxStyle, ContentPiece, FontFamilyEntry, MAX_CONTENT_IMAGES};
+use wave_layout::style_extract::{BoxStyle, FontFamilyEntry, MAX_CONTENT_IMAGES};
 use wave_layout::view::Rounded;
 use wave_layout::LayoutEngine;
 use wave_paint::{DisplayListBuilder, Rgba8};
@@ -173,14 +173,6 @@ impl PendingFontFace {
             style: Some(self.style),
             stretch: Some(100.0),
             unicode_ranges,
-        }
-    }
-
-    fn style_name(&self) -> &'static str {
-        match self.style_tag {
-            1 => "italic",
-            2 => "oblique",
-            _ => "normal",
         }
     }
 }
@@ -503,7 +495,6 @@ struct DeliveryHandler {
     provider: Arc<KitesurfNetProvider>,
     pending_redraw: Arc<AtomicBool>,
     kind: &'static str,
-    url: String,
     node_id: Option<NodeId>,
     font_family: Option<String>,
     font_descriptors: Option<FontFaceDescriptors>,
@@ -544,11 +535,6 @@ impl NetHandler for DeliveryHandler {
 }
 
 impl WaveDoc {
-    /// Create an empty document container with the given font registry.
-    pub fn new(fonts: FontRegistry) -> Self {
-        Self::from_document(Document::new(), fonts)
-    }
-
     /// Wrap an existing document and font registry.
     pub fn from_document(mut dom: Document, fonts: FontRegistry) -> Self {
         dom.keep_replaced_styles();
@@ -905,11 +891,6 @@ impl WaveDoc {
                 ))
             }
         }
-    }
-
-    /// Consume the background-attachment changed flag.
-    pub fn take_background_attachment_changed(&mut self) -> bool {
-        std::mem::take(&mut self.background_attachment_changed)
     }
 
     /// Drop stale style snapshots after a cascade panic.
@@ -2877,7 +2858,6 @@ impl WaveDoc {
             provider,
             pending_redraw: self.pending_redraw.clone(),
             kind,
-            url: url.clone(),
             node_id,
             font_family,
             font_descriptors,
@@ -3851,19 +3831,6 @@ fn font_demand(style: &BoxStyle) -> Option<FontDemand> {
     }
     let weight = style.font_weight.round().clamp(1.0, 1000.0) as u16;
     Some((families, style.font_style, weight, has_generic(style)))
-}
-
-fn pseudo_content_text(style: &BoxStyle) -> String {
-    let mut text = String::new();
-    if let Some(value) = style.content_text() {
-        text.push_str(value);
-    }
-    for piece in style.content_pieces() {
-        if let ContentPiece::String(value) = piece {
-            text.push_str(value);
-        }
-    }
-    text
 }
 
 /// Add the characters of a rule for a face that another rule declared. This returns whether the
