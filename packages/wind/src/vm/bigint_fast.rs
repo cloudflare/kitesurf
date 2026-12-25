@@ -198,7 +198,14 @@ pub(super) fn rem(vm: &mut Vm, left: Value, right: Value, pc: u32) -> OpResult {
         if a.is_zero() {
             return OpResult::Value(left);
         }
-        bigint_div::rem_fast(&mut vm.bigint_scratch, a, b)
+        let gc_count = vm.heap.gc_count();
+        bigint_div::rem_fast(
+            &mut vm.bigint_scratch,
+            a,
+            b,
+            right.bigint_raw_unchecked(),
+            gc_count,
+        )
     };
     match res {
         None => OpResult::Value(left),
@@ -218,7 +225,14 @@ pub(super) fn div(vm: &mut Vm, left: Value, right: Value, pc: u32) -> OpResult {
         if a.is_zero() || b.is_one() {
             return OpResult::Value(left);
         }
-        bigint_div::div_fast(&mut vm.bigint_scratch, a, b)
+        let gc_count = vm.heap.gc_count();
+        bigint_div::div_fast(
+            &mut vm.bigint_scratch,
+            a,
+            b,
+            right.bigint_raw_unchecked(),
+            gc_count,
+        )
     };
     OpResult::Value(Value::from_bigint(vm.heap.alloc_bigint(res)))
 }
@@ -243,11 +257,14 @@ pub(super) fn mul_mod(
             if x.is_zero() || y.is_zero() {
                 return OpResult::Value(Value::from_bigint(vm.heap.alloc_bigint(BigInt::ZERO)));
             }
+            let gc_count = vm.heap.gc_count();
             bigint_div::mul_mod_fast(
                 &mut vm.bigint_scratch,
                 x,
                 y,
                 modulus,
+                m.bigint_raw_unchecked(),
+                gc_count,
                 is_pow2 || a.to_bits() == b.to_bits(),
             )
         };
