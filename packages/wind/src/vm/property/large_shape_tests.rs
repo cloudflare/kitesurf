@@ -193,3 +193,39 @@ fn full_shape_table_falls_back_to_dictionaries() {
     );
     assert_eq!(vm.heap.header(attr_id).shape, ShapeId::DICT);
 }
+
+#[test]
+fn repeated_computed_records_stay_shaped_end_to_end() {
+    let mut engine = crate::Engine::new().expect("engine");
+    let script = "
+        const keys = Array.from({ length: 26 }, (_, i) => 'u' + i);
+        function cloneRecord(seed) {
+            const dst = {};
+            for (let i = 0; i < keys.length; i++) dst[keys[i]] = seed + i;
+            dst.extra = seed;
+            return dst;
+        }
+        let last;
+        for (let n = 0; n < 20; n++) last = cloneRecord(n);
+        globalThis.repeated = last;
+        const unique = {};
+        for (let i = 0; i < 26; i++) unique['only_' + i] = i;
+        globalThis.uniqueMap = unique;
+        Object.keys(last).join() === [...keys, 'extra'].join()
+            && last.u0 === 19 && last.u25 === 44 && last.extra === 19
+    ";
+    assert_eq!(engine.eval_script(script).expect("script"), "true");
+    let repeated = engine
+        .eval_value("globalThis.repeated")
+        .expect("repeated")
+        .as_object()
+        .expect("repeated obj");
+    let unique = engine
+        .eval_value("globalThis.uniqueMap")
+        .expect("uniqueMap")
+        .as_object()
+        .expect("unique obj");
+    let heap = &engine.realm().vm.heap;
+    assert!(heap.shape_of(repeated).is_dynamic());
+    assert_eq!(heap.shape_of(unique), crate::value::ShapeId::DICT);
+}

@@ -253,9 +253,9 @@ mod tests {
             function f1() { const o = {}; o.a = 1; return o; }
             function f2() { const o = {}; o.a = 1; o.b = 2; o.c = 3; return o; }
             function f3() { const o = {}; o.a=1; o.b=2; o.c=3; o.d=4; o.e=5; o.f=6; return o; }
-            function f4() {
+            function f4(i) {
                 const o = {};
-                for (let k = 0; k < 20; k++) o['k' + k] = k;
+                for (let k = 0; k < 20; k++) o['k' + i + '_' + k] = k;
                 return o;
             }
             function f5() {
@@ -266,7 +266,7 @@ mod tests {
             }
             for (let i = 0; i < 12; i++) {
                 globalThis.r0 = f0(); globalThis.r1 = f1(); globalThis.r2 = f2();
-                globalThis.r3 = f3(); globalThis.r4 = f4(); globalThis.r5 = f5();
+                globalThis.r3 = f3(); globalThis.r4 = f4(i); globalThis.r5 = f5();
             }
         ";
         engine.eval_script(script).expect("script");
