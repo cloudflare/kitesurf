@@ -29,6 +29,10 @@ use super::{
     push_invoke_frame,
 };
 
+#[path = "replace.rs"]
+mod replace;
+pub(crate) use replace::{ActiveReplace, replace_in_loop};
+
 /// A function together with the receiver of all its calls. Built-ins get one from
 /// `with_callback`, whose guard covers every call that is made with it.
 pub(crate) struct Callback {
@@ -39,12 +43,12 @@ pub(crate) struct Callback {
 
 /// A function whose calls need a frame and nothing else. Generators, async functions, classes,
 /// proxies and native functions do more, and leave each call to `call_value`.
-struct Direct {
+pub(super) struct Direct {
     closure: ObjectId,
     chunk: ChunkId,
-    this: Value,
-    params: u16,
-    bound: SmallVec<[Value; 8]>,
+    pub(super) this: Value,
+    pub(super) params: u16,
+    pub(super) bound: SmallVec<[Value; 8]>,
 }
 
 /// What a function sees as `this`, if that is the same in every call. A sloppy function gets a
@@ -70,7 +74,7 @@ pub(super) fn missing_code(vm: &mut Vm, callee: Value) -> JsError {
 }
 
 impl Direct {
-    fn new(vm: &mut Vm, callee: Value, this: Value) -> Option<Self> {
+    pub(super) fn new(vm: &mut Vm, callee: Value, this: Value) -> Option<Self> {
         let mut closure = callee.as_object()?;
         let mut this = this;
         let mut bound = SmallVec::new();
@@ -92,7 +96,7 @@ impl Direct {
     /// Pushes a frame, and looks the function up again for each. That also finds out about code
     /// that is gone before there is a frame to clean up.
     #[inline(always)]
-    fn push<const N: usize>(
+    pub(super) fn push<const N: usize>(
         &self,
         vm: &mut Vm,
         args: [Value; N],
@@ -254,9 +258,9 @@ fn run(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
 
 /// Protects all calls of a loop the way `call_value` protects a single one: a panic leaves no
 /// frame behind, and the calls count as one more level of native recursion.
-struct LoopGuard<'a> {
-    run: VmRunGuard<'a>,
-    entered: bool,
+pub(super) struct LoopGuard<'a> {
+    pub(super) run: VmRunGuard<'a>,
+    pub(super) entered: bool,
 }
 
 impl Drop for LoopGuard<'_> {
@@ -317,7 +321,8 @@ pub(crate) fn with_microtask_drain<T>(
             run: VmRunGuard::new(vm, callers),
             entered: guarded,
         };
-        let result = body(guard.run.vm, host, guarded);
+        let result =
+            super::super::slot::with_active_frame_guard(|| body(guard.run.vm, host, guarded));
         guard.run.armed = false;
         drop(guard);
         vm.exit_roots(base);
@@ -387,6 +392,64 @@ fn run_reaction_frame(
     }
 }
 
+/// Calls a plain reaction handler while the caller already holds the active frame guard.
+/// Skips the per-handler guard traffic and leaves root truncation to the caller.
+#[inline(always)]
+pub(crate) fn call_reaction_handler_slot(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    handler: ObjectId,
+    arg0: Value,
+) -> Result<Value, Value> {
+    if vm.frames.len() < MAX_CALL_DEPTH
+        && let Some((index, chunk, marks)) = closure_parts(vm, handler)
+        && marks & (FLAG_CTOR | FLAG_BOUND) == 0
+        && let Some(target) = target_cached(vm, handler, index, chunk)
+        && !target.entry.has(Entry::ASYNC_SYNC)
+    {
+        if vm.parked_gen.is_some() {
+            super::super::iter::spill_parked(vm);
+        }
+        let this = if target.entry.has(Entry::CONVERTS_THIS) {
+            vm.global_object
+                .map_or(Value::UNDEFINED, Value::from_object)
+        } else {
+            Value::UNDEFINED
+        };
+        let base = vm.register_top();
+        let place = Place {
+            flags: FRAME_IS_INVOKE | FRAME_IS_GUARDED,
+            ..Place::new(base, 1)
+        };
+        let callers = vm.frames.len();
+        push(vm, &target, place);
+        pass(vm, base, this, [arg0]);
+        return run_reaction_frame_slot(vm, host, callers);
+    }
+    call_reaction_slow(vm, host, handler, arg0)
+}
+
+#[inline(always)]
+fn run_reaction_frame_slot(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    callers: usize,
+) -> Result<Value, Value> {
+    loop {
+        let step = vm.run_bytecode_unguarded(host);
+        let RunStep::Return(value) = step else {
+            continue;
+        };
+        if vm.pending_error.is_some() || vm.pending_throw.is_some() {
+            return Err(take_reaction_error(vm, callers));
+        }
+        if vm.pending_thrown_error.is_some() {
+            vm.clear_pending_thrown();
+        }
+        return Ok(value);
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn take_reaction_error(vm: &mut Vm, callers: usize) -> Value {
@@ -434,7 +497,7 @@ pub(crate) fn finish_invoked(vm: &mut Vm, value: Value) -> InvokeReturn {
     let Some(frame) = vm.frames.last() else {
         return InvokeReturn::Slow;
     };
-    let (flags, reg_base) = (frame.flags, frame.reg_base);
+    let (flags, reg_base) = (frame.flags(), frame.reg_base());
     if flags & (OTHER | FRAME_IS_INVOKE) != FRAME_IS_INVOKE || vm.open_upvals_top > reg_base {
         return InvokeReturn::Slow;
     }
@@ -459,20 +522,28 @@ fn clear_sort_extra(vm: &mut Vm, from: usize, to: usize) {
 
 #[cfg(test)]
 fn rewind_sort_test_tail(vm: &mut Vm, from: usize) {
-    let end = vm.frames.last().map_or(0, |frame| frame.reg_end as usize);
+    let end = vm.frames.last().map_or(0, |frame| frame.reg_end() as usize);
     if let Some(unwritten) = vm.regs.get_mut(from..end) {
         unwritten.fill(Value::from_i32(-559_038_737));
     }
 }
 
-#[inline(never)]
-fn step_sort_fast(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
+crate::vm::slot::slot_dispatch!(
+    fn step_sort_fast -> (step_sort_fast_slot, step_sort_fast_slow, step_sort_fast_body)(
+        vm: &mut Vm,
+        reg_base: u32,
+        value: Value,
+    ) -> bool
+);
+
+#[inline(always)]
+fn step_sort_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
     let less = if let Some(int) = value.as_i32() {
         int < 0
     } else if value.is_f64() {
         value.as_f64_unchecked() < 0.0
     } else {
-        return false;
+        return replace::step_replace_fast(vm, reg_base, value);
     };
     let rounds = vm.tier_up.rounds.wrapping_add(1);
     if (rounds & (TIER_UP_BACK_EDGES - 1)) == 0 || vm.heap.call_limit() == 0 {

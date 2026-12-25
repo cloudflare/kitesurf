@@ -557,7 +557,10 @@ pub(super) fn put_at(
 fn clear_element(kind: &mut ElementsKind, index: u32) {
     if matches!(
         kind,
-        ElementsKind::PackedI32(_) | ElementsKind::PackedF64(_)
+        ElementsKind::PackedI32(_)
+            | ElementsKind::PackedF64(_)
+            | ElementsKind::InlineI32 { .. }
+            | ElementsKind::InlineValue(_)
     ) {
         let _ = kind.promote_to_values();
     }

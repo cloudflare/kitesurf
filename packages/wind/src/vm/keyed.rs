@@ -178,14 +178,19 @@ fn find_own(vm: &mut Vm, id: ObjectId, header: &ObjHeader, name: Name) -> Option
     })
 }
 
-/// Reads a slot inside the object without a call. Most named properties are there, and the call
-/// would make `read` save registers on every path.
 #[inline(always)]
-fn own_value(vm: &Vm, object: ObjectId, header: ObjHeader, offset: u16) -> Value {
-    let value = if offset < u16::from(header.inline_cap) {
-        vm.heap.inline_value(object, offset as u8)
+fn read_slot_fast(vm: &Vm, object: ObjectId, g: usize, inline_cap: u16, offset: u16) -> Value {
+    let value = if offset < inline_cap {
+        let slot = usize::from(offset);
+        vm.heap
+            .cells
+            .get(g + 2 + (slot >> 1))
+            .map_or(Value::EMPTY, |cell| Value::from_bits(cell[slot & 1]))
     } else {
-        read_own_slot(vm, object, header, offset)
+        let index = u32::from(offset) - u32::from(inline_cap);
+        vm.heap
+            .outside_value(object, index)
+            .unwrap_or(Value::UNDEFINED)
     };
     if value.is_empty() {
         Value::EMPTY
@@ -194,38 +199,46 @@ fn own_value(vm: &Vm, object: ObjectId, header: ObjHeader, offset: u16) -> Value
     }
 }
 
-/// Reads `object[key]`, or returns `Value::EMPTY` with nothing changed. Out of line so
-/// `get_elem_by_name` stays small for string indexing while own-slot and dict hits avoid `find`.
-#[inline(never)]
+/// Reads `object[key]`, or returns `Value::EMPTY` with nothing changed. Inlined into
+/// `get_elem_by_name` so keyed string reads pay one call and one header check.
+#[inline(always)]
 pub(super) fn read(vm: &mut Vm, object: ObjectId, key: Value) -> Value {
-    let header = vm.heap.header(object);
-    if header.kind.is_ordinary_like()
-        && header.elements.is_none()
-        && header.shape.is_dynamic()
-        && let Some(text) = key.as_string()
-    {
+    let g = object.raw() as usize;
+    let Some(&[g0, g1]) = vm.heap.cells.get(g..).and_then(|s| s.first_chunk::<2>()) else {
+        return Value::EMPTY;
+    };
+    let shape = ShapeId(g0[0] as u32);
+    let elements = g0[1] as u32;
+    let word3 = g1[1];
+    let kind = ((word3 >> 16) & 0xFF) as u8;
+    if (kind != ObjectKind::Ordinary as u8 && kind != ObjectKind::DomNode as u8) || elements != 0 {
+        return read_slow(vm, object, key);
+    }
+    let Some(text) = key.as_string() else {
+        return read_slow(vm, object, key);
+    };
+    if shape.is_dynamic() {
+        let inline_cap = ((word3 >> 24) & 0xFF) as u16;
         if let Some(offset) = vm
             .name_lists
-            .hint_slot(header.shape, text, vm.heap.gc_count() as u32)
+            .hint_slot(shape, text, vm.heap.gc_count() as u32)
         {
-            return own_value(vm, object, header, offset);
+            return read_slot_fast(vm, object, g, inline_cap, offset);
         }
         if let Some(atom) = vm.heap.strings.key_atom(text)
-            && let Some(slot) = place(vm, header.shape, atom)
+            && let Some(slot) = place(vm, shape, atom)
         {
             if slot.flags.is_accessor() {
                 return Value::EMPTY;
             }
-            return own_value(vm, object, header, slot.offset);
+            return read_slot_fast(vm, object, g, inline_cap, slot.offset);
         }
+        return read_slow(vm, object, key);
     }
-    if header.kind.is_ordinary_like()
-        && header.elements.is_none()
-        && header.shape == ShapeId::DICT
-        && let Some(text) = key.as_string()
+    if shape == ShapeId::DICT
         && let Some(atom) = vm.heap.strings.key_atom(text)
     {
-        return read_dict(vm, object, header.aux, key, atom);
+        return read_dict(vm, object, (g0[1] >> 32) as u32, key, atom);
     }
     read_slow(vm, object, key)
 }

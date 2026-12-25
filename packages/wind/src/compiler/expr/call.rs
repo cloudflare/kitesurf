@@ -147,7 +147,7 @@ impl<'a> Compiler<'a> {
         if let Some(slot) = self.ctx().shared_ic_slot(atom) {
             return Some(slot);
         }
-        if self.ctx().ics.len() >= OWNED_IC_SLOT_LIMIT {
+        if self.ctx().ic_atoms.len() >= OWNED_IC_SLOT_LIMIT {
             return None;
         }
         self.ic_slot(atom)
@@ -193,6 +193,17 @@ impl<'a> Compiler<'a> {
         });
         if has_spread {
             return self.emit_spread_array_chunked(dst, items, span);
+        }
+        if items.len() >= CONST_ARRAY_MIN_LEN
+            && items.len() <= crate::builtins::MAX_DENSE_ARRAY_LEN as usize
+            && let Some(const_array) = pack_const_array(arena, items)
+        {
+            let index = self.ctx().const_arrays.len();
+            if let Ok(index) = u32::try_from(index) {
+                self.ctx_mut().const_arrays.push(const_array);
+                self.emit_ext(ExtOp::NewConstArray, u16::from(dst), index, span);
+                return Ok(());
+            }
         }
         let used = usize::from(self.ctx().locals_next + self.ctx().temp_live);
         if self.window_allowed(items.len())

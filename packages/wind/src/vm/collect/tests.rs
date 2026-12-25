@@ -5,11 +5,14 @@
 //! Programs without a loop have to collect their garbage too. Each one here creates much more than
 //! it may ever have at the same time.
 
+use core::cell::Cell;
+
 use crate::counters::{Event, total};
+use crate::error::JsError;
 use crate::host::HostHooks;
 use crate::realm::Realm;
 use crate::value::Value;
-use crate::vm::Vm;
+use crate::vm::{NativeFnPtr, Vm};
 
 /// The gc_zeal build collects at every allocation, where the large programs would take hours. Small
 /// ones still show that every value survives that is needed later.
@@ -245,4 +248,212 @@ fn a_look_at_the_heap_does_not_change_how_deep_the_stack_gets() {
     let id = result.as_string().expect("both are the same");
     let text = realm.vm.heap.strings.to_rust_string_lossy(id);
     assert!(text.starts_with("RangeError"), "{text}");
+}
+
+thread_local! {
+    static WATCHED_BITS: Cell<u64> = const { Cell::new(0) };
+}
+
+fn register_test_native(realm: &mut Realm, name: &str, func: NativeFnPtr) {
+    let vm = &mut realm.vm;
+    let atom = vm.intern(name);
+    let value = vm.register_native(atom, func);
+    vm.declare_global(atom, value, true);
+}
+
+fn native_gc_young(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _: Value,
+    _: &[Value],
+) -> Result<Value, JsError> {
+    vm.collect_young(host);
+    assert_eq!(vm.heap.miscounted(), []);
+    Ok(Value::UNDEFINED)
+}
+
+fn native_gc_full(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _: Value,
+    _: &[Value],
+) -> Result<Value, JsError> {
+    vm.collect_garbage(host);
+    assert_eq!(vm.heap.miscounted(), []);
+    Ok(Value::UNDEFINED)
+}
+
+fn native_watch(
+    _: &mut Vm,
+    _: &mut dyn HostHooks<Vm>,
+    _: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let value = args.first().copied().unwrap_or(Value::UNDEFINED);
+    assert!(value.is_object(), "watch expects an object value");
+    WATCHED_BITS.with(|slot| slot.set(value.to_bits()));
+    Ok(Value::UNDEFINED)
+}
+
+fn native_in_regs(
+    vm: &mut Vm,
+    _: &mut dyn HostHooks<Vm>,
+    _: Value,
+    _: &[Value],
+) -> Result<Value, JsError> {
+    let target = WATCHED_BITS.with(Cell::get);
+    let found = target != 0 && vm.regs.iter().any(|&v| v.to_bits() == target);
+    Ok(if found { Value::TRUE } else { Value::FALSE })
+}
+
+/// Returning from any JS frame that survived a GC must drop its stale local objects from
+/// `vm.regs` while preserving return values, constructors, method args, and generator loops.
+#[test]
+fn frames_surviving_gc_clear_stale_registers_and_preserve_results() {
+    let mut realm = Realm::new().expect("realm");
+    register_test_native(&mut realm, "gcYoung", native_gc_young);
+    register_test_native(&mut realm, "gcFull", native_gc_full);
+    register_test_native(&mut realm, "watch", native_watch);
+    register_test_native(&mut realm, "inRegs", native_in_regs);
+    let source = r#"
+        function normalCall(gc) {
+          gc();
+          var dead = { k: 1 };
+          watch(dead);
+          var seenInside = inRegs();
+          return seenInside ? 42 : -1;
+        }
+        function C(a, b) {
+          gcYoung();
+          var dead = { k: 2 };
+          watch(dead);
+          this.sum = a + b;
+        }
+        function RetObj() {
+          gcFull();
+          var dead = { k: 3 };
+          watch(dead);
+          return { v: 99 };
+        }
+        class Base {
+          constructor(x) {
+            gcYoung();
+            var dead = { k: 4 };
+            watch(dead);
+            this.x = x;
+          }
+        }
+        class Sub extends Base {
+          constructor(x) {
+            super(x);
+            gcFull();
+            var d2 = { k: 5 };
+            watch(d2);
+            this.y = x * 2;
+          }
+        }
+        var box = {
+          v: 0,
+          set prop(x) {
+            gcYoung();
+            var dead = { k: 6 };
+            watch(dead);
+            this.v = x + 1;
+          }
+        };
+        function setProp(o, v) { o.prop = v; }
+        var mobj = {
+          base: 5,
+          get fn() {
+            gcYoung();
+            var dead = { k: 7 };
+            watch(dead);
+            return function(a, b) { return this.base + a + b; };
+          }
+        };
+        function boom() {
+          gcYoung();
+          var dead = { k: 8 };
+          watch(dead);
+          throw "err";
+        }
+        function* genParam(x = (gcYoung(), 11)) {
+          yield x;
+          yield x + 1;
+        }
+        function* genLoop() {
+          yield 1;
+          gcYoung();
+          yield 2;
+          gcFull();
+          yield 3;
+        }
+        var itObj = {
+          [Symbol.iterator]() {
+            let n = 0;
+            return {
+              next() {
+                gcYoung();
+                var dead = { k: 9 };
+                watch(dead);
+                return n < 3
+                  ? { value: ++n, done: false }
+                  : { value: undefined, done: true };
+              }
+            };
+          }
+        };
+        function runAll() {
+          var r1 = normalCall(gcYoung), z1 = inRegs();
+          var r2 = normalCall(gcFull), z2 = inRegs();
+          var c1 = new C(1, 2), z3 = inRegs();
+          var c2 = new C(...[3, 4]), z4 = inRegs();
+          var c3 = new RetObj(), z5 = inRegs();
+          var c4 = new Sub(5), z6 = inRegs();
+          var keep = 123;
+          setProp({ prop: 0 }, 0);
+          setProp({ a: 0, prop: 0 }, 1);
+          setProp({ b: 0, prop: 0 }, 2);
+          setProp({ c: 0, prop: 0 }, 3);
+          setProp({ d: 0, prop: 0 }, 4);
+          setProp({ e: 0, prop: 0 }, 5);
+          setProp({ f: 0, prop: 0 }, 6);
+          setProp({ g: 0, prop: 0 }, 7);
+          setProp({ h: 0, prop: 0 }, 8);
+          setProp({ i: 0, prop: 0 }, 9);
+          setProp(box, 9);
+          var z7 = inRegs();
+          mobj.fn(1, 2);
+          var mres = mobj.fn(10, 20), z8 = inRegs();
+          var caught = "";
+          try { boom(); } catch (e) { caught = e; }
+          var z9 = inRegs();
+          var gp = genParam();
+          var gpr = gp.next().value + gp.next().value;
+          var acc = 0;
+          for (const v of genLoop()) {
+            let a = v + 1, b = a + 2, c = b + 3, d = c + 4, e = d + 5, f = e + 6;
+            let g = f + 7, h = g + 8, i = h + 9, j = i + 10, k = j + 11, l = k + 12;
+            let m = l - 78;
+            acc += m;
+          }
+          var sum = 0;
+          for (const v of itObj) sum += v;
+          var z10 = inRegs();
+          return [
+            r1, z1, r2, z2, c1.sum, z3, c2.sum, z4, c3.v, z5,
+            c4.x, c4.y, z6, box.v, keep, z7, mres, z8, caught, z9,
+            gpr, acc, sum, z10
+          ].join(",");
+        }
+        runAll();
+    "#;
+    let mut host = Observer::default();
+    let result = realm.vm.eval_source(source, &mut host).expect("runAll");
+    let id = result.as_string().expect("string result");
+    let actual = realm.vm.heap.strings.to_rust_string_lossy(id);
+    assert_eq!(
+        actual,
+        "42,false,42,false,3,false,7,false,99,false,5,10,false,10,123,false,35,false,err,false,23,6,6,false"
+    );
 }

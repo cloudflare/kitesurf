@@ -195,19 +195,26 @@ pub(super) fn alloc_view(
 }
 
 /// Packs the arena slot in the low 32 bits and `(data << 4) | tag` in the high 32 bits for
-/// fixed, mutable, zero-offset views over local buffers so hot accesses skip `typed_arrays`.
+/// fixed, mutable, zero-offset full-buffer local views so hot accesses need one bounds check.
 pub(crate) fn pack_typed_payload(
     vm: &Vm,
     buf: ObjectId,
     raw: u32,
     byte_offset: u32,
+    length: u32,
     kind: u8,
 ) -> u64 {
     let low = u64::from(raw);
-    let tag = if kind <= crate::realm::TYPED_FLOAT64 {
-        u32::from(kind)
+    let (tag, expected_bytes) = if kind <= crate::realm::TYPED_FLOAT64 {
+        let Some(elem_size) = Kind::from_code(kind).map(Kind::elem_size) else {
+            return low;
+        };
+        (
+            u32::from(kind),
+            Some(u64::from(length) * u64::from(elem_size)),
+        )
     } else if kind == VIEW_KIND {
-        FAST_DATA_VIEW
+        (FAST_DATA_VIEW, None)
     } else {
         return low;
     };
@@ -223,11 +230,10 @@ pub(crate) fn pack_typed_payload(
         && data < (1 << 28)
         && buf_header.flags & blocked == 0
         && vm.heap.external.buffer(data).is_none()
-        && vm
-            .heap
-            .array_buffers
-            .get_raw(data)
-            .is_some_and(|buffer| !buffer.is_detached());
+        && vm.heap.array_buffers.get_raw(data).is_some_and(|buffer| {
+            !buffer.is_detached()
+                && expected_bytes.is_none_or(|expected| buffer.len() as u64 == expected)
+        });
     if !plain {
         return low;
     }
@@ -254,7 +260,7 @@ pub(super) fn alloc_view_flags(
     });
     let mut header = ObjHeader::new(ObjectKind::TypedArray);
     header.proto = proto;
-    header.payload = pack_typed_payload(vm, buf, raw, byte_offset, kind);
+    header.payload = pack_typed_payload(vm, buf, raw, byte_offset, length, kind);
     header.aux_u32 = length;
     header.flags |= extra_flags;
     let view = vm.rooted_alloc_object(SlabClass::Class0, header);

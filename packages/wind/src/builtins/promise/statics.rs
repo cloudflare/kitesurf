@@ -25,6 +25,27 @@ fn check_receiver(this: Value, method: &str) -> R<()> {
     ))
 }
 
+/// `Promise.resolve` shortcut for the intrinsic constructor and a plain value.
+/// Returns `Value::EMPTY` whenever the general resolve path is needed.
+#[inline(always)]
+pub(super) fn resolve_shortcut(vm: &mut Vm, this: Value, first: Value) -> Value {
+    if !protocol::is_intrinsic_ctor(vm, this) {
+        return Value::EMPTY;
+    }
+    if !first.is_object() {
+        return Value::from_object(super::state::new_fulfilled_promise_rooted(vm, first));
+    }
+    if let Some(id) = first.as_object() {
+        if protocol::is_plain(vm, id) {
+            return first;
+        }
+        if crate::vm::lookup_data(vm, id, vm.atom_then).is_some_and(|then| !then.is_object()) {
+            return Value::from_object(super::state::new_fulfilled_promise_rooted(vm, first));
+        }
+    }
+    Value::EMPTY
+}
+
 pub(super) fn promise_resolve(
     vm: &mut Vm,
     host: Host<'_>,

@@ -4,7 +4,7 @@
 
 //! ES2025 `Array` constructor and `Array.prototype` builtins.
 
-mod concat;
+pub(crate) mod concat;
 mod extra;
 mod format;
 mod from;
@@ -446,6 +446,12 @@ fn resize_array_kind(kind: &mut ElementsKind, length: u32) -> bool {
         return false;
     }
     let len = length as usize;
+    if matches!(
+        kind,
+        ElementsKind::InlineI32 { .. } | ElementsKind::InlineValue(_)
+    ) {
+        kind.materialize_vec();
+    }
     match kind {
         ElementsKind::PackedI32(data) => {
             if len <= data.len() {
@@ -472,6 +478,7 @@ fn resize_array_kind(kind: &mut ElementsKind, length: u32) -> bool {
             false
         }
         ElementsKind::Empty => length > 0,
+        ElementsKind::InlineI32 { .. } | ElementsKind::InlineValue(_) => unreachable!(),
     }
 }
 
@@ -553,6 +560,7 @@ pub(super) fn root_kind_values(vm: &mut Vm, kind: &ElementsKind) {
                 vm.root_temp(value);
             }
         }
+        ElementsKind::InlineValue(value) => vm.root_temp(*value),
         ElementsKind::Sparse(map) => {
             for &value in map.values() {
                 vm.root_temp(value);
@@ -621,19 +629,20 @@ fn dense_add(vm: &mut Vm, id: ObjectId, args: &[Value], prepend: bool) -> R<Opti
     let Some(elements) = ensure_elements(vm, id) else {
         return Ok(None);
     };
-    let kind = if prepend || count32 != 1 {
-        vm.heap.elements.get_mut(elements)
+    let result = if prepend || count32 != 1 {
+        vm.heap.elements.with_mut(elements, |kind| {
+            if prepend {
+                array_ops::unshift_dense(kind, args)
+            } else {
+                array_ops::push_dense(kind, args)
+            }
+        })
     } else {
-        vm.heap.elements.get_mut_at(elements, len)
+        vm.heap
+            .elements
+            .with_mut_at(elements, len, |kind| array_ops::push_dense(kind, args))
     };
-    let Some(mut kind) = kind else {
-        return Ok(None);
-    };
-    Ok(if prepend {
-        array_ops::unshift_dense(&mut kind, args)
-    } else {
-        array_ops::push_dense(&mut kind, args)
-    })
+    Ok(result.flatten())
 }
 
 fn add_ends(

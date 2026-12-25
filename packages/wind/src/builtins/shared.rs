@@ -61,7 +61,12 @@ pub(crate) fn finish_split_array(
         vm.heap.set_header(holder, &header);
         return (Value::from_object(holder), None);
     }
-    let elements = vm.heap.alloc_elements(ElementsKind::PackedValues(parts));
+    let kind = if len == 1 {
+        ElementsKind::InlineValue(parts[0])
+    } else {
+        ElementsKind::PackedValues(parts)
+    };
+    let elements = vm.heap.alloc_elements(kind);
     header.elements = Some(elements);
     if share && len <= MAX_SHARED_ELEMENTS_LEN {
         vm.heap.set_header(holder, &header);
@@ -564,5 +569,171 @@ mod tests {
                 .expect("ordinary array behavior"),
             "true,true,4,0,true,true"
         );
+    }
+
+    #[test]
+    fn const_array_literals_share_after_first_hit_and_unshare_on_mutation() {
+        let mut engine = Engine::new().expect("engine");
+        engine.realm_mut().vm.reset_fuel(1 << 60);
+        engine
+            .eval_script(
+                "function mkI() { return [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]; }\n\
+                 function mkF() { return [1, 2.5, -0, 4]; }\n\
+                 function mkV() { return [null, true, false, void 0]; }\n\
+                 var i0 = mkI(), i1 = mkI(), i2 = mkI();\n\
+                 var f0 = mkF(), f1 = mkF(), f2 = mkF();\n\
+                 var v0 = mkV(), v1 = mkV(), v2 = mkV();\n\
+                 0",
+            )
+            .expect("setup");
+        let (i0, i1, i2, f0, f1, f2, v0, v1, v2) = {
+            let vm = &mut engine.realm_mut().vm;
+            (
+                global_object(vm, "i0"),
+                global_object(vm, "i1"),
+                global_object(vm, "i2"),
+                global_object(vm, "f0"),
+                global_object(vm, "f1"),
+                global_object(vm, "f2"),
+                global_object(vm, "v0"),
+                global_object(vm, "v1"),
+                global_object(vm, "v2"),
+            )
+        };
+        {
+            let vm = &engine.realm().vm;
+            for id in [i0, f0, v0] {
+                let header = vm.heap.header(id);
+                assert_eq!(header.flags & FLAG_SHARED_ELEMENTS, 0);
+            }
+            if !cfg!(feature = "gc_zeal") {
+                for (left, right) in [(i1, i2), (f1, f2), (v1, v2)] {
+                    assert_ne!(left, right);
+                    let left_header = vm.heap.header(left);
+                    let right_header = vm.heap.header(right);
+                    assert_ne!(left_header.flags & FLAG_SHARED_ELEMENTS, 0);
+                    assert_ne!(right_header.flags & FLAG_SHARED_ELEMENTS, 0);
+                    assert_eq!(left_header.elements, right_header.elements);
+                    assert_eq!(left_header.payload, right_header.payload);
+                    assert_ne!(left_header.payload, 0);
+                }
+            }
+        }
+        let result = engine
+            .eval_script(
+                "var i3 = mkI();\n\
+                 i3.tag = { n: 42 };\n\
+                 i1[0] = 99;\n\
+                 i1.push(10);\n\
+                 f1.reverse();\n\
+                 f1.length = 2;\n\
+                 delete v1[1];\n\
+                 v1.fill(7, 2, 4);\n\
+                 [\n\
+                   i1.join(','), i2.join(','), mkI().join(','),\n\
+                   f1.join(','), f2[0], f2[1], Object.is(f2[2], -0), f2.length,\n\
+                   (1 in v1), v1[2], (1 in v2), v2[1], v2[2], v2[3] === undefined,\n\
+                   i3.tag.n, i3[9]\n\
+                 ].join('|')",
+            )
+            .expect("mutations");
+        assert_eq!(
+            result,
+            "99,1,2,3,4,5,6,7,8,9,10|0,1,2,3,4,5,6,7,8,9|0,1,2,3,4,5,6,7,8,9|\
+             4,0|1|2.5|true|4|false|7|true|true|false|true|42|9"
+        );
+        {
+            let vm = &engine.realm().vm;
+            let i1_header = vm.heap.header(i1);
+            let f1_header = vm.heap.header(f1);
+            let v1_header = vm.heap.header(v1);
+            let i2_elems = vm.heap.header(i2).elements;
+            let f2_elems = vm.heap.header(f2).elements;
+            let v2_elems = vm.heap.header(v2).elements;
+            for (header, other) in [
+                (&i1_header, i2_elems),
+                (&f1_header, f2_elems),
+                (&v1_header, v2_elems),
+            ] {
+                assert_eq!(header.flags & FLAG_SHARED_ELEMENTS, 0);
+                assert_eq!(header.payload, 0);
+                assert_ne!(header.elements, other);
+            }
+        }
+        collect_all_and_check(&mut engine);
+        assert_eq!(
+            engine
+                .eval_script(
+                    "[i2.join(','), f2[1], Object.is(f2[2], -0), v2[1], i3.tag.n, \
+                      i3[9]].join('|')",
+                )
+                .expect("survivors"),
+            "0,1,2,3,4,5,6,7,8,9|2.5|true|true|42|9"
+        );
+        engine
+            .eval_script("var post0 = mkI(), post1 = mkI(), post2 = mkI(); 0")
+            .expect("post gc");
+        let (post0, post1, post2) = {
+            let vm = &mut engine.realm_mut().vm;
+            (
+                global_object(vm, "post0"),
+                global_object(vm, "post1"),
+                global_object(vm, "post2"),
+            )
+        };
+        {
+            let vm = &engine.realm().vm;
+            let post0_header = vm.heap.header(post0);
+            assert_eq!(post0_header.flags & FLAG_SHARED_ELEMENTS, 0);
+            if !cfg!(feature = "gc_zeal") {
+                let post1_header = vm.heap.header(post1);
+                let post2_header = vm.heap.header(post2);
+                assert_ne!(post1_header.flags & FLAG_SHARED_ELEMENTS, 0);
+                assert_ne!(post2_header.flags & FLAG_SHARED_ELEMENTS, 0);
+                assert_eq!(post1_header.elements, post2_header.elements);
+                assert_eq!(post1_header.payload, post2_header.payload);
+                assert_ne!(post1_header.payload, 0);
+            }
+        }
+        engine
+            .eval_script(
+                "i0 = i1 = i2 = i3 = f0 = f1 = f2 = v0 = v1 = v2 = \
+                 post0 = post1 = post2 = null; 0",
+            )
+            .expect("drop");
+        collect_all_and_check(&mut engine);
+    }
+
+    #[test]
+    fn large_const_array_stays_unshared_and_low_fuel_exhausts() {
+        let mut engine = Engine::new().expect("engine");
+        let items = (0..65)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let source = format!(
+            "function mkBig() {{ return [{items}]; }} \
+             var b0 = mkBig(), b1 = mkBig(), b2 = mkBig(); b2[64]"
+        );
+        assert_eq!(engine.eval_script(&source).expect("big literal"), "64");
+        let (b1, b2) = {
+            let vm = &mut engine.realm_mut().vm;
+            (global_object(vm, "b1"), global_object(vm, "b2"))
+        };
+        {
+            let vm = &engine.realm().vm;
+            let b1_header = vm.heap.header(b1);
+            let b2_header = vm.heap.header(b2);
+            assert_eq!(b1_header.flags & FLAG_SHARED_ELEMENTS, 0);
+            assert_eq!(b2_header.flags & FLAG_SHARED_ELEMENTS, 0);
+            assert_ne!(b1_header.elements, b2_header.elements);
+        }
+        engine.realm_mut().vm.reset_fuel(20);
+        let error = engine
+            .eval_script("while (true) { var a = [1, 2, 3, 4]; }")
+            .expect_err("low fuel");
+        assert_eq!(error.kind, crate::error::ErrorKind::InternalError);
+        assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+        assert_eq!(engine.realm().vm.fuel, 0);
     }
 }

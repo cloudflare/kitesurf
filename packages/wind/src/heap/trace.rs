@@ -12,15 +12,16 @@ use crate::bigint::BigInt;
 use super::arena::{Arena, BufferBytes};
 use super::parts::clip;
 use super::{
-    ArgumentsData, ArrayBufferData, ClosureData, ElementsKind, FLAG_EXOTIC, FLAG_SHARED_ELEMENTS,
-    FLAG_TRACE, FinalizationRegistryData, GeneratorData, Heap, MapData, NativeSlots, ObjHeader,
-    ObjectKind, PromiseData, ProxyData, RegExpData, SetData, StackTraceData, SymbolData,
-    TypedArrayData, UpvalueCell, WeakMapData, WeakRefData, WeakSetData, payload_index,
+    ArgumentsData, ClosureData, ElementsKind, FLAG_EXOTIC, FLAG_SHARED_ELEMENTS, FLAG_TRACE,
+    FinalizationRegistryData, GeneratorData, Heap, MapData, NativeSlots, ObjHeader, ObjectKind,
+    PromiseData, ProxyData, SetData, StackTraceData, SymbolData, TypedArrayData, UpvalueCell,
+    WeakMapData, WeakRefData, WeakSetData, payload_index,
 };
 use crate::gc::{FilteredEdges, Work};
+use crate::heap::promise::PROMISE_INLINE_FULFILLED;
 use crate::shape::DictObject;
 use crate::string::JsStringData;
-use crate::value::{ChunkId, ObjectId, UpvalId, Value};
+use crate::value::{ChunkId, ObjectId, StringId, UpvalId, Value};
 
 /// Receives the references of a value one by one.
 /// Values that are not collected, such as numbers, can be among them.
@@ -96,8 +97,9 @@ impl Trace for ElementsKind {
     fn trace(&self, edges: &mut impl Edges) {
         match self {
             Self::PackedValues(values) => values.trace(edges),
+            Self::InlineValue(value) => edges.value(*value),
             Self::Sparse(map) => map.values().for_each(|&value| edges.value(value)),
-            Self::Empty | Self::PackedI32(_) | Self::PackedF64(_) => {}
+            Self::Empty | Self::PackedI32(_) | Self::PackedF64(_) | Self::InlineI32 { .. } => {}
         }
     }
 }
@@ -124,9 +126,6 @@ impl Trace for DictObject {
 
 impl Trace for ClosureData {
     fn trace(&self, edges: &mut impl Edges) {
-        if let Some(chunk) = self.chunk {
-            edges.code(chunk);
-        }
         for object in self.env.into_iter().chain(self.home) {
             edges.value(Value::from_object(object));
         }
@@ -159,10 +158,6 @@ impl Trace for JsStringData {
 }
 
 impl Trace for BigInt {
-    fn trace(&self, _edges: &mut impl Edges) {}
-}
-
-impl Trace for ArrayBufferData {
     fn trace(&self, _edges: &mut impl Edges) {}
 }
 
@@ -218,13 +213,6 @@ impl Trace for ProxyData {
     fn trace(&self, edges: &mut impl Edges) {
         edges.value(self.target);
         edges.value(self.handler);
-    }
-}
-
-impl Trace for RegExpData {
-    fn trace(&self, edges: &mut impl Edges) {
-        edges.value(Value::from_string(self.source));
-        edges.value(Value::from_string(self.flags));
     }
 }
 
@@ -291,8 +279,7 @@ impl Trace for StackTraceData {
 macro_rules! with_payload_arena {
     ([$($borrow:tt)+] $heap:ident, $header:expr, |$arena:ident| $body:expr, else $other:expr) => {
         match $header.kind {
-            ObjectKind::Closure => { let $arena = $($borrow)+ $heap.closures; $body }
-            ObjectKind::ArrayBuffer => { let $arena = $($borrow)+ $heap.array_buffers; $body }
+            ObjectKind::Closure if $header.payload as u32 != 0 => { let $arena = $($borrow)+ $heap.closures; $body }
             ObjectKind::TypedArray => { let $arena = $($borrow)+ $heap.typed_arrays; $body }
             ObjectKind::Map => { let $arena = $($borrow)+ $heap.maps; $body }
             ObjectKind::Set => { let $arena = $($borrow)+ $heap.sets; $body }
@@ -304,8 +291,10 @@ macro_rules! with_payload_arena {
                 $body
             }
             ObjectKind::Proxy => { let $arena = $($borrow)+ $heap.proxies; $body }
-            ObjectKind::RegExp => { let $arena = $($borrow)+ $heap.regexps; $body }
-            ObjectKind::Promise => { let $arena = $($borrow)+ $heap.promises; $body }
+            ObjectKind::Promise if $header.aux_u32 == 0 => {
+                let $arena = $($borrow)+ $heap.promises;
+                $body
+            }
             ObjectKind::NativeFn if $header.flags & FLAG_EXOTIC != 0 => {
                 let $arena = $($borrow)+ $heap.native_slots;
                 $body
@@ -417,12 +406,27 @@ impl Heap {
         {
             edges.value(Value::from_object(owner));
         }
+        if header.kind == ObjectKind::Promise && header.aux_u32 == PROMISE_INLINE_FULFILLED {
+            edges.value(Value::from_bits(header.payload));
+        }
+        if header.kind == ObjectKind::RegExp {
+            edges.value(Value::from_string(StringId(header.payload as u32)));
+        }
+        if header.kind == ObjectKind::Closure
+            && let Some(raw) = core::num::NonZeroU32::new((header.payload >> 32) as u32)
+        {
+            edges.code(ChunkId::new(raw));
+        }
     }
 
     /// True when `header` is an ordinary object with no elements, overflow/dict, or stack trace.
     #[inline(always)]
     pub(crate) fn is_plain_inline(header: &ObjHeader) -> bool {
-        header.kind == ObjectKind::Ordinary
+        let inline_kind = header.kind == ObjectKind::Ordinary
+            || header.kind == ObjectKind::RegExp
+            || (header.kind == ObjectKind::Promise && header.aux_u32 == PROMISE_INLINE_FULFILLED)
+            || (header.kind == ObjectKind::Closure && header.payload as u32 == 0);
+        inline_kind
             && header.elements.is_none()
             && header.aux == 0
             && header.shape != crate::value::ShapeId::DICT
@@ -486,9 +490,19 @@ impl Heap {
             return;
         }
         let payload = payload_index(header);
+        if header.kind == ObjectKind::ArrayBuffer {
+            self.array_buffers.free_raw(payload);
+            return;
+        }
         with_payload_arena!([&mut] self, header, |arena| { arena.free_raw(payload); }, else {});
     }
 
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
+    pub(crate) fn free_slots_lazy(&mut self, id: ObjectId, header: &ObjHeader) {
+        self.free_slots(id, header);
+    }
     fn stack_trace_of(&self, id: ObjectId, header: &ObjHeader) -> Option<u32> {
         if header.flags & FLAG_TRACE == 0 {
             return None;
@@ -523,7 +537,6 @@ impl Heap {
             weak_refs,
             finalization_registries,
             proxies,
-            regexps,
             promises,
             native_slots,
             generators,
@@ -553,6 +566,7 @@ impl Heap {
             id: _,
             gc_threshold: _,
             pace: _,
+            unswept: _,
             last_room_request: _,
         } = self;
         marks.resize(cells.len());
@@ -565,13 +579,12 @@ impl Heap {
             revisit_large(dicts, full, &mut edges);
             revisit(closures, full, &mut edges);
             revisit(upvalues, full, &mut edges);
-            revisit(array_buffers, full, &mut edges);
+            array_buffers.begin_collection();
             revisit(typed_arrays, full, &mut edges);
             revisit_large(maps, full, &mut edges);
             revisit_large(sets, full, &mut edges);
             revisit(finalization_registries, full, &mut edges);
             revisit(proxies, full, &mut edges);
-            revisit(regexps, full, &mut edges);
             revisit(promises, full, &mut edges);
             revisit(native_slots, full, &mut edges);
             revisit(generators, full, &mut edges);
@@ -642,7 +655,6 @@ impl Heap {
         clean_parts(&self.sets, edges);
         clean(&self.finalization_registries, edges);
         clean(&self.proxies, edges);
-        clean(&self.regexps, edges);
         clean(&self.promises, edges);
         clean(&self.native_slots, edges);
         clean(&self.generators, edges);

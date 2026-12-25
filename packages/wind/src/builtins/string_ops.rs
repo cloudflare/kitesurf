@@ -108,7 +108,7 @@ pub fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     match needle {
         [] => Some(0),
         [byte] => find_byte(haystack, *byte),
-        _ => memmem::find(haystack, needle),
+        _ => super::string::search::find_bytes_rare(haystack, needle),
     }
 }
 pub fn rfind_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -293,6 +293,8 @@ fn rfind_units_kmp(hay: &[u16], needle: &[u16], start: usize) -> Option<usize> {
 fn equals_at(heap: &mut Heap, hay: StringId, needle: StringId, start: usize) -> bool {
     match heap.strings.read_pair(hay, needle) {
         (Text::Latin1(hay), Text::Latin1(pat)) => hay[start..start + pat.len()] == *pat,
+        (Text::Wide(wide), Text::Latin1(pat)) => wide.eq_latin1(start, pat),
+        (Text::Wide(wide), Text::Utf16(pat)) => wide.eq_utf16(start, pat),
         (hay, pat) => {
             let (hay, pat) = (hay.units(), pat.units());
             hay[start..start + pat.len()] == pat[..]
@@ -447,6 +449,11 @@ pub fn index_of(heap: &mut Heap, hay: StringId, needle: StringId, pos: i64) -> O
     if needle_len > len - start {
         return None;
     }
+    if let (Text::Wide(wide), Text::Latin1(pat)) = heap.strings.read_pair(hay, needle)
+        && let Some(found) = wide.find_latin1(start, pat)
+    {
+        return found;
+    }
     search_pair(
         heap,
         hay,
@@ -464,6 +471,11 @@ pub fn last_index_of(heap: &mut Heap, hay: StringId, needle: StringId, pos: i64)
         return None;
     }
     let prefix = len.min(limit.saturating_add(needle_len));
+    if let (Text::Wide(wide), Text::Latin1(pat)) = heap.strings.read_pair(hay, needle)
+        && let Some(found) = wide.rfind_latin1(prefix, pat)
+    {
+        return found;
+    }
     search_pair(
         heap,
         hay,
@@ -510,6 +522,7 @@ fn trim_impl(heap: &mut Heap, id: StringId, trim_start: bool, trim_end: bool) ->
     let bounds = match heap.strings.read(id) {
         Text::Latin1(bytes) => trim_bounds(bytes, u16::from, trim_start, trim_end),
         Text::Utf16(units) => trim_bounds(units, |unit| unit, trim_start, trim_end),
+        Text::Wide(wide) => wide.trim_bounds(trim_start, trim_end, is_whitespace),
     };
     match bounds {
         None => id,
@@ -822,20 +835,20 @@ pub(crate) fn match_starts(
     needle: StringId,
     limit: usize,
 ) -> MatchStarts {
-    const PREPARED_SEARCH: u32 = 64;
     let hay_len = heap.strings.len(hay);
-    if heap.strings.len(needle) == 0 {
+    let needle_len = heap.strings.len(needle);
+    if needle_len == 0 {
         return MatchStarts::positions(hay_len, limit);
+    }
+    if needle_len > hay_len {
+        return MatchStarts::none();
     }
     match heap.strings.read_pair(hay, needle) {
         (Text::Latin1(hay), Text::Latin1(pat)) => match pat.len() {
-            // Preparing a search pays off over a long text, and only when it is done once for
-            // all matches.
-            2.. if hay_len >= PREPARED_SEARCH => {
-                let found = memmem::find_iter(hay, pat).take(limit);
-                MatchStarts::from_starts(found.map(|at| at as u32).collect())
-            }
-            _ => MatchStarts::from_starts(scan(hay, pat, limit, find_bytes)),
+            1 => MatchStarts::from_starts(scan(hay, pat, limit, find_bytes)),
+            _ => MatchStarts::from_starts(super::string::search::find_bytes_rare_starts(
+                hay, pat, limit,
+            )),
         },
         (Text::Latin1(_), Text::Utf16(pat)) if pat.iter().any(|&unit| unit > 0xFF) => {
             MatchStarts::none()

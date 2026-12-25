@@ -205,6 +205,7 @@ pub(super) fn settle_element(
 /// Does for a promise of the engine what the element functions do for any other. Page code
 /// cannot tell the difference, because it never gets to see the functions.
 #[optimize(size)]
+#[inline(never)]
 pub(super) fn finish_element(
     vm: &mut Vm,
     host: Host<'_>,

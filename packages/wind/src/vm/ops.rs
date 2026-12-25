@@ -12,7 +12,7 @@ use crate::builtins::{bigint_ops, number_ops};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_CALLABLE, Heap, ObjectKind};
 use crate::host::HostHooks;
-use crate::value::{ChunkId, ObjectId, StringId, Value};
+use crate::value::{ObjectId, StringId, Value};
 
 use super::{OpResult, Vm, exception, property};
 pub(crate) use super::string_key::{find_string_atom, string_to_atom};
@@ -672,11 +672,19 @@ pub(crate) fn mul_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, p
     binary_numeric_slow(vm, host, left, right, pc, NumBinOp::Mul)
 }
 
+#[inline(never)]
 pub(crate) fn div_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
+    if Value::both_bigint(left, right) {
+        return super::bigint_fast::div(vm, left, right, pc);
+    }
     binary_numeric_slow(vm, host, left, right, pc, NumBinOp::Div)
 }
 
+#[inline(never)]
 pub(crate) fn mod_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
+    if Value::both_bigint(left, right) {
+        return super::bigint_fast::rem(vm, left, right, pc);
+    }
     binary_numeric_slow(vm, host, left, right, pc, NumBinOp::Mod)
 }
 
@@ -864,29 +872,6 @@ fn prototype_of(vm: &mut Vm, host: Host<'_>, id: ObjectId) -> Result<Option<Obje
     } else {
         Ok(header.proto)
     }
-}
-
-pub(crate) fn new_regexp_object(
-    vm: &mut Vm,
-    chunk: ChunkId,
-    pattern_index: u16,
-    flags_index: u16,
-) -> Result<crate::value::ObjectId, JsError> {
-    let (pattern, flags) = {
-        let body = vm.chunk_body(chunk)?;
-        let pattern = body
-            .consts
-            .get(usize::from(pattern_index))
-            .copied()
-            .ok_or_else(|| JsError::new(ErrorKind::InternalError, "const index out of range"))?;
-        let flags = body
-            .consts
-            .get(usize::from(flags_index))
-            .copied()
-            .ok_or_else(|| JsError::new(ErrorKind::InternalError, "const index out of range"))?;
-        (pattern, flags)
-    };
-    super::wide_ops::new_regexp_from_values(vm, pattern, flags)
 }
 
 pub(crate) fn typeof_value(vm: &mut Vm, value: Value) -> Value {

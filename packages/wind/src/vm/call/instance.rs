@@ -41,16 +41,41 @@ fn keep_need(vm: &mut Vm, proto: ObjectId, mut header: ObjHeader, count: u32) {
     vm.heap.set_header(proto, &header);
 }
 
+/// Reads the sample record word of an ordinary non-`Object.prototype` prototype from one
+/// granule word instead of copying the full 32-byte header on every construction.
+#[inline(always)]
+fn record_word(vm: &Vm, proto: ObjectId) -> Option<u32> {
+    if Some(proto) == vm.intrinsics.object_proto {
+        return None;
+    }
+    let word3 = vm.heap.cells.get(proto.raw() as usize + 1)?[1];
+    let kind = ((word3 >> 16) & 0xFF) as u8;
+    let word = (word3 >> 32) as u32;
+    let usable = word == 0 || word & (0xFF << 24) == RECORD;
+    (kind == ObjectKind::Ordinary as u8 && usable).then_some(word)
+}
+
 /// The size of a new instance, and the frame flag for a constructor whose instance still counts
 /// as a sample. Prototypes without a record never need any.
+#[inline(always)]
 fn class_for(vm: &Vm, proto: Option<ObjectId>) -> (SlabClass, u16) {
-    match proto.and_then(|proto| record(vm, proto)) {
-        Some((_, word)) if samples(word) >= SAMPLES => {
+    match proto.and_then(|proto| record_word(vm, proto)) {
+        Some(word) if samples(word) >= SAMPLES => {
             let need = (word >> NEED_SHIFT) & 0xFF;
             (SlabClass::for_prop_count(need.max(1) as u16), 0)
         }
         Some(_) => (SlabClass::Class3, FRAME_IS_SAMPLED),
         None => (SlabClass::Class3, 0),
+    }
+}
+
+/// Returns `FRAME_IS_SAMPLED` only while a derived class prototype still needs samples.
+/// Once settled, derived constructors skip `instance::learn` on every return.
+#[inline(always)]
+pub(crate) fn sampled_flag(vm: &Vm, proto: ObjectId) -> u16 {
+    match record_word(vm, proto) {
+        Some(word) if samples(word) < SAMPLES => FRAME_IS_SAMPLED,
+        _ => 0,
     }
 }
 
@@ -127,7 +152,7 @@ pub(crate) fn new_object_learn(vm: &mut Vm, word: u32, ipc: u32) -> Value {
     let Some(frame) = vm.frames.last().copied() else {
         return Value::from_object(alloc_plain_id(vm, init_class));
     };
-    let chunk = frame.chunk;
+    let chunk = frame.chunk();
     let depth = vm.frames.len().min(usize::from(u16::MAX)) as u16;
     let key = (chunk, ipc);
     let outcome = literal_sites::observe_site(&mut vm.heap, &vm.frames, key, init_class, depth);
@@ -140,7 +165,7 @@ pub(crate) fn new_object_learn(vm: &mut Vm, word: u32, ipc: u32) -> Value {
         return Value::from_object(alloc_plain_id(vm, best));
     }
     let id = alloc_plain_id(vm, init_class);
-    literal_sites::record_site_last(&mut vm.heap, key, id, depth, frame.reg_base);
+    literal_sites::record_site_last(&mut vm.heap, key, id, depth, frame.reg_base());
     Value::from_object(id)
 }
 
@@ -604,5 +629,102 @@ mod tests {
         )
         .expect("defineProperties");
         assert_eq!(defined, "60");
+    }
+
+    #[test]
+    fn derived_sampling_settles_and_keeps_learned_room_and_returns() {
+        let mut engine = Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "var A = class { constructor() { this.a = 1; } };
+                 var B = class extends A {
+                     constructor() { super(); this.b = 2; this.c = 3; this.d = 4; }
+                 };
+                 var C = class extends B {
+                     constructor() { super(); this.e = 5; this.f = 6; this.g = 7; this.h = 8; }
+                 };
+                 var bProto = B.prototype, cProto = C.prototype; 0",
+            )
+            .expect("setup");
+        assert_eq!(room(&mut engine, "new B()"), 8);
+        assert_eq!(room(&mut engine, "new C()"), 8);
+        let (b_proto, c_proto) = {
+            let vm = &mut engine.realm_mut().vm;
+            let b = vm.atoms.intern("bProto");
+            let c = vm.atoms.intern("cProto");
+            (
+                vm.global_binding(b)
+                    .expect("bProto")
+                    .value
+                    .as_object()
+                    .expect("bProto obj"),
+                vm.global_binding(c)
+                    .expect("cProto")
+                    .value
+                    .as_object()
+                    .expect("cProto obj"),
+            )
+        };
+        assert_eq!(
+            super::sampled_flag(&engine.realm().vm, b_proto),
+            crate::vm::frame::FRAME_IS_SAMPLED
+        );
+        assert_eq!(
+            super::sampled_flag(&engine.realm().vm, c_proto),
+            crate::vm::frame::FRAME_IS_SAMPLED
+        );
+        engine
+            .eval_script("for (let i = 0; i < 20; i++) { new B(); new C(); } 0")
+            .expect("warm");
+        assert_eq!(room(&mut engine, "new B()"), 4);
+        assert_eq!(room(&mut engine, "new C()"), 8);
+        assert_eq!(super::sampled_flag(&engine.realm().vm, b_proto), 0);
+        assert_eq!(super::sampled_flag(&engine.realm().vm, c_proto), 0);
+
+        let actual = crate::eval_fresh(
+            r#"(() => {
+                 const attempt = (f) => { try { return f(); } catch (e) { return e.name; } };
+                 class Base { constructor(v) { this.a = v; } }
+                 class Ret extends Base {
+                     constructor(mode) {
+                         if (mode === "obj_no_super") return { kind: "early" };
+                         if (mode === "undef_no_super") return undefined;
+                         if (mode === "prim_no_super") return 42;
+                         super(1);
+                         this.b = 2; this.c = 3; this.d = 4;
+                         if (mode === "obj") return { kind: "late" };
+                         if (mode === "prim") return 42;
+                         if (mode === "null") return null;
+                     }
+                 }
+                 class Plain {
+                     constructor(mode) {
+                         this.a = 1;
+                         if (mode === "obj") return { kind: "plain" };
+                         if (mode === "prim") return 42;
+                         if (mode === "null") return null;
+                     }
+                 }
+                 for (let i = 0; i < 16; i++) { new Ret("ok"); new Plain("ok"); }
+                 return [
+                     new Ret("ok").d,
+                     new Ret("obj").kind,
+                     new Ret("obj_no_super").kind,
+                     attempt(() => new Ret("prim")),
+                     attempt(() => new Ret("null")),
+                     attempt(() => new Ret("undef_no_super")),
+                     attempt(() => new Ret("prim_no_super")),
+                     new Plain("ok").a,
+                     new Plain("obj").kind,
+                     new Plain("prim").a,
+                     new Plain("null").a,
+                 ].join("|");
+             })()"#,
+        )
+        .expect("settled returns");
+        assert_eq!(
+            actual,
+            "4|late|early|TypeError|TypeError|ReferenceError|TypeError|1|plain|1|1"
+        );
     }
 }

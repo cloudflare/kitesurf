@@ -121,6 +121,12 @@ pub(super) fn set_array_length(
 fn resize_elements(kind: &mut ElementsKind, length: u32) {
     let len = length as usize;
     if matches!(
+        kind,
+        ElementsKind::InlineI32 { .. } | ElementsKind::InlineValue(_)
+    ) {
+        kind.materialize_vec();
+    }
+    if matches!(
         &*kind,
         ElementsKind::PackedI32(_) | ElementsKind::PackedF64(_)
     ) && len > kind.len() as usize
@@ -145,6 +151,7 @@ fn resize_elements(kind: &mut ElementsKind, length: u32) {
             *kind = ElementsKind::PackedValues(vec![Value::EMPTY; len]);
         }
         ElementsKind::Empty => {}
+        ElementsKind::InlineI32 { .. } | ElementsKind::InlineValue(_) => unreachable!(),
     }
 }
 
@@ -167,6 +174,10 @@ fn array_shrink_stop(vm: &Vm, header: ObjHeader, current: u32, new_len: u32) -> 
                 .iter()
                 .rposition(|value| !value.is_empty())
                 .map(|i| i as u32),
+            ElementsKind::InlineI32 { len, .. } => {
+                usize::from(*len).checked_sub(1).map(|i| i as u32)
+            }
+            ElementsKind::InlineValue(_) => Some(0),
             ElementsKind::Sparse(map) => map
                 .iter()
                 .filter(|entry| !entry.1.is_empty())

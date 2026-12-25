@@ -15,6 +15,7 @@ const INDEXED_RUNS: usize = 256;
 /// Fits in the two low bits of the first number of a run.
 /// The real count follows then.
 const MANY_WORDS: u64 = 3;
+const LARGE_SPAN_RUNS: usize = 256 * 1024;
 
 /// The spans of all code words. Neighbours with the same span are one run, which is stored as
 /// the number of its words, the distance from the start of the run before, and its length.
@@ -25,7 +26,6 @@ pub struct SpanTable {
     /// be moved to their place in the script without decoding them.
     pub(crate) origin: u32,
     pub(crate) runs: Box<[u8]>,
-    pub(crate) index: Box<[Checkpoint]>,
 }
 
 /// The state of a reader that has not decoded the run at `byte` yet.
@@ -38,7 +38,11 @@ pub(crate) struct Checkpoint {
 }
 
 impl SpanTable {
-    pub(crate) fn pack(spans: &[Span]) -> Self {
+    pub(crate) fn pack_indexed(spans: &[Span]) -> (Self, Box<[Checkpoint]>) {
+        Self::pack_indexed_with_hint(spans, crate::heap::cell_table_hint())
+    }
+
+    fn pack_indexed_with_hint(spans: &[Span], hint: usize) -> (Self, Box<[Checkpoint]>) {
         let origin = spans.first().map_or(0, |span| span.start);
         let mut runs: SmallVec<[u8; 256]> = SmallVec::new();
         let mut index = Vec::new();
@@ -61,12 +65,36 @@ impl SpanTable {
             state.start = start_here;
             state.word += count as u32;
         }
-        Self {
-            words: spans.len() as u32,
-            origin,
-            runs: runs.as_slice().into(),
-            index: index.into(),
-        }
+        // Shrink large spilled runs in place once the cell table is promoted, avoiding a copy
+        // above the AST while leaving pre-promotion top-level compiles on their compact path.
+        let runs = if hint != 0 && runs.spilled() && runs.capacity() >= LARGE_SPAN_RUNS {
+            runs.into_vec().into_boxed_slice()
+        } else {
+            runs.as_slice().into()
+        };
+        (
+            Self {
+                words: spans.len() as u32,
+                origin,
+                runs,
+            },
+            index.into(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pack(spans: &[Span]) -> Self {
+        Self::pack_indexed(spans).0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pack_with_hint(spans: &[Span], hint: usize) -> Self {
+        Self::pack_indexed_with_hint(spans, hint).0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn verify(&self) -> Result<(), &'static str> {
+        self.verify_indexed(&[])
     }
 
     /// The list that `pack` was given.
@@ -86,7 +114,7 @@ impl SpanTable {
     }
 
     /// Checks the runs and checkpoints before anything unpacks or searches them.
-    pub(crate) fn verify(&self) -> Result<(), &'static str> {
+    pub(crate) fn verify_indexed(&self, index: &[Checkpoint]) -> Result<(), &'static str> {
         let mut reader = self.reader();
         let mut remaining = self.len();
         while remaining > 0 {
@@ -98,11 +126,11 @@ impl SpanTable {
         if reader.next != self.runs.len() {
             return Err("trailing span run bytes");
         }
-        if self.index.len() > self.len() / INDEXED_RUNS {
+        if index.len() > self.len() / INDEXED_RUNS {
             return Err("too many span checkpoints");
         }
         let (mut word, mut byte) = (0u32, 0u32);
-        for checkpoint in &self.index {
+        for checkpoint in index {
             if checkpoint.word as usize > self.len()
                 || checkpoint.byte as usize >= self.runs.len()
                 || checkpoint.word < word
@@ -127,30 +155,34 @@ impl SpanTable {
 
     /// Returns the memory that the table owns.
     pub fn bytes(&self) -> usize {
-        self.runs.len() + core::mem::size_of_val(&*self.index)
+        self.runs.len()
     }
 
     /// Returns the span of the code word at `word`.
     pub fn get(&self, word: usize) -> Option<Span> {
-        (word < self.len()).then(|| self.reader_near(word).at(word))
+        self.get_indexed(&[], word)
+    }
+
+    pub(crate) fn get_indexed(&self, index: &[Checkpoint], word: usize) -> Option<Span> {
+        (word < self.len()).then(|| self.reader_near(index, word).at(word))
     }
 
     /// For looking up one word after the other.
     /// Unlike `get`, this does not start over each time.
     pub(crate) fn reader(&self) -> SpanReader<'_> {
-        self.reader_from(Checkpoint::default())
+        self.reader_from(&[], Checkpoint::default())
     }
 
-    fn reader_near(&self, word: usize) -> SpanReader<'_> {
-        let index = &self.index;
+    fn reader_near<'a>(&'a self, index: &'a [Checkpoint], word: usize) -> SpanReader<'a> {
         let after = index.partition_point(|checkpoint| checkpoint.word as usize <= word);
         let before = after.checked_sub(1).map(|at| index[at]);
-        self.reader_from(before.unwrap_or_default())
+        self.reader_from(index, before.unwrap_or_default())
     }
 
-    fn reader_from(&self, from: Checkpoint) -> SpanReader<'_> {
+    fn reader_from<'a>(&'a self, index: &'a [Checkpoint], from: Checkpoint) -> SpanReader<'a> {
         SpanReader {
             table: self,
+            index,
             next: from.byte as usize,
             first: from.word as usize,
             end: from.word as usize,
@@ -180,6 +212,7 @@ impl SpanTable {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SpanReader<'a> {
     table: &'a SpanTable,
+    index: &'a [Checkpoint],
     next: usize,
     first: usize,
     end: usize,
@@ -192,7 +225,7 @@ impl SpanReader<'_> {
     /// Going back is possible, but it costs a search.
     pub(crate) fn at(&mut self, word: usize) -> Span {
         if word < self.first {
-            *self = self.table.reader_near(word);
+            *self = self.table.reader_near(self.index, word);
         }
         while word >= self.end {
             if self.step().is_none() {

@@ -6,7 +6,7 @@
 
 use crate::atom::Atom;
 use crate::error::JsError;
-use crate::heap::{ClosureData, FLAG_CALLABLE, ObjHeader, ObjectKind, SlabClass};
+use crate::heap::{FLAG_CALLABLE, ObjHeader, ObjectKind, SlabClass};
 use crate::host::HostHooks;
 use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
@@ -84,18 +84,10 @@ pub(crate) fn alloc_script_closure(vm: &mut Vm, chunk: ChunkId) -> Value {
     let mut header = ObjHeader::new(ObjectKind::Closure);
     header.proto = vm.intrinsics.function_proto;
     header.flags |= FLAG_CALLABLE;
+    header.payload = crate::vm::closure_payload(0, Some(chunk));
     let object = vm.rooted_alloc_object(SlabClass::Class2, header);
     let value = Value::from_object(object);
     vm.root_temp(value);
-    let index = vm.heap.alloc_closure(ClosureData {
-        chunk: Some(chunk),
-        env: None,
-        upvalues: Vec::new(),
-        home: None,
-    });
-    let mut patched = vm.heap.header(object);
-    patched.payload = u64::from(index);
-    vm.heap.set_header(object, &patched);
     value
 }
 
@@ -185,6 +177,7 @@ pub fn install_all(
     super::promise::install_promise_builtins(vm, &mut intrinsics);
     super::generator::install_iterator_builtins(vm);
     intrinsics.generator = vm.intrinsics.generator;
+    intrinsics.async_generator = vm.intrinsics.async_generator;
     intrinsics.iterator_self = vm.intrinsics.iterator_self;
     intrinsics.iter_result_shape = Some(crate::vm::iter_result_shape(vm));
     super::collections::install_collections_builtins(vm);
@@ -384,6 +377,9 @@ mod tests {
                             enqueue(val, &mut seen, &mut queue);
                         }
                     }
+                    ElementsKind::InlineValue(val) => {
+                        enqueue(*val, &mut seen, &mut queue);
+                    }
                     ElementsKind::Sparse(map) => {
                         for &val in map.values() {
                             enqueue(val, &mut seen, &mut queue);
@@ -391,7 +387,8 @@ mod tests {
                     }
                     ElementsKind::Empty
                     | ElementsKind::PackedI32(_)
-                    | ElementsKind::PackedF64(_) => {}
+                    | ElementsKind::PackedF64(_)
+                    | ElementsKind::InlineI32 { .. } => {}
                 }
             }
         }

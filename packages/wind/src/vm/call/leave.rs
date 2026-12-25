@@ -5,21 +5,34 @@
 //! Returns that stay in the interpreter loop. The frame of the caller has everything the loop
 //! needs to go on, so a plain return reads two frames and little else.
 
+use crate::builtins::function::FLAG_BOUND;
+use crate::compiler::bytecode::{
+    CALL_ITER_NEXT, Entry, ExtOp, Opcode, decode_a, decode_b, decode_bx, decode_c, decode_op,
+};
+use crate::heap::FLAG_CTOR;
+use crate::host::HostHooks;
 use crate::value::Value;
 
 use super::super::dispatch_cold::Resume;
 use super::super::frame::{
-    FRAME_HAS_COLD, FRAME_HAS_PARKED, FRAME_IS_ASYNC, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY,
-    FRAME_IS_GENERATOR, FRAME_IS_INVOKE, FRAME_IS_ROUND, FRAME_IS_SAMPLED, FRAME_IS_STRICT,
-    FRAME_IS_SUPER, FRAME_IS_TRAP, NO_RESULT,
+    CLEAR_ON_RETURN, FRAME_HAS_COLD, FRAME_HAS_PARKED, FRAME_IS_ASYNC, FRAME_IS_CONSTRUCT,
+    FRAME_IS_ENTRY, FRAME_IS_GENERATOR, FRAME_IS_INVOKE, FRAME_IS_ROUND, FRAME_IS_SAMPLED,
+    FRAME_IS_STRICT, FRAME_IS_SUPER, FRAME_IS_TRAP, METHOD_GET_DST, NO_RESULT,
 };
+use super::super::indexed_ops::Ran;
 use super::super::{Vm, exception, upvalue};
+use super::start::Place;
 use super::{chunk_is_derived_ctor, instance};
 
 /// Frames that return to Rust, where the loop ends, and those whose value a built-in needs
 /// first. Both can allocate or yield in ways that only the slow path expects.
 const LEAVES_LOOP: u16 =
     FRAME_IS_ENTRY | FRAME_IS_INVOKE | FRAME_IS_GENERATOR | FRAME_IS_ASYNC | FRAME_HAS_PARKED;
+const SPECIAL_FLAGS: u32 =
+    ((LEAVES_LOOP | FRAME_IS_ROUND | FRAME_IS_CONSTRUCT | FRAME_HAS_COLD | FRAME_IS_TRAP) as u32)
+        << 16;
+const SPECIAL_RET_FLAGS: u32 = SPECIAL_FLAGS | (METHOD_GET_DST | CLEAR_ON_RETURN) as u32;
+const SLOW_RETURN_MASK: u32 = ((LEAVES_LOOP as u32) << 16) | CLEAR_ON_RETURN as u32;
 
 /// Outcome of an in-loop return attempt. `Rewound` keeps the current `Pin` and jumps
 /// straight to PC 0 without reading `vm.frames` again.
@@ -29,6 +42,59 @@ pub(crate) enum FastReturn {
     Slow,
 }
 
+pub(crate) enum IterReturn {
+    Resumed(Resume),
+    Object(Value),
+}
+
+/// `Option<Resume>` packed into one `u64` on wasm32 (`0` = `None`) so cold in-loop entry
+/// helpers return in a register instead of spilling through `__stack_pointer`.
+#[cfg(target_pointer_width = "32")]
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub(crate) struct PackedResume(u64);
+
+#[cfg(target_pointer_width = "32")]
+impl PackedResume {
+    pub(crate) const NONE: Self = Self(0);
+
+    #[inline(always)]
+    pub(crate) fn some(resume: Resume) -> Self {
+        let regs = resume.pin.regs.expose_provenance() as u32 as u64;
+        let pc = resume.pc.expose_provenance() as u32 as u64;
+        Self(regs | (pc << 32))
+    }
+
+    #[inline(always)]
+    pub(crate) fn into_option(self) -> Option<Resume> {
+        (self.0 != 0).then(|| Resume {
+            pin: super::super::dispatch_cold::Pin {
+                regs: core::ptr::with_exposed_provenance_mut(self.0 as u32 as usize),
+            },
+            pc: core::ptr::with_exposed_provenance((self.0 >> 32) as u32 as usize),
+        })
+    }
+}
+
+#[cfg(not(target_pointer_width = "32"))]
+#[derive(Clone, Copy)]
+pub(crate) struct PackedResume(Option<Resume>);
+
+#[cfg(not(target_pointer_width = "32"))]
+impl PackedResume {
+    pub(crate) const NONE: Self = Self(None);
+
+    #[inline(always)]
+    pub(crate) const fn some(resume: Resume) -> Self {
+        Self(Some(resume))
+    }
+
+    #[inline(always)]
+    pub(crate) const fn into_option(self) -> Option<Resume> {
+        self.0
+    }
+}
+
 /// Returns `value` to a caller in the same loop, and tells the loop where to continue. `Slow`
 /// leaves everything as it was, and `return_value` takes over.
 #[inline(always)]
@@ -36,12 +102,13 @@ pub(crate) fn fast_return(vm: &mut Vm, value: Value) -> FastReturn {
     let [.., _, frame] = vm.frames.as_slice() else {
         return FastReturn::Slow;
     };
-    let (flags, reg_base) = (frame.flags, frame.reg_base);
-    let (ret_dst, value) = if flags
-        & (LEAVES_LOOP | FRAME_IS_ROUND | FRAME_IS_CONSTRUCT | FRAME_HAS_COLD | FRAME_IS_TRAP)
-        != 0
-    {
-        if flags & LEAVES_LOOP != 0 {
+    let packed = frame.base_ret_flags();
+    let reg_base = packed as u32;
+    let ret_flags = (packed >> 32) as u32;
+    let ret_dst = ret_flags as u16;
+    let flags = (ret_flags >> 16) as u16;
+    let value = if ret_flags & SPECIAL_RET_FLAGS != 0 {
+        if ret_flags & SLOW_RETURN_MASK != 0 {
             return FastReturn::Slow;
         }
         if flags & FRAME_IS_ROUND != 0 {
@@ -51,28 +118,127 @@ pub(crate) fn fast_return(vm: &mut Vm, value: Value) -> FastReturn {
                 FastReturn::Slow
             };
         }
-        let ret_dst = frame.ret_dst;
+        if ret_dst & METHOD_GET_DST != 0 {
+            return match finish_method_get_packed(vm, value, ret_dst as u8).into_option() {
+                Some(res) => FastReturn::Resumed(res),
+                None => FastReturn::Slow,
+            };
+        }
         let value = finish_unusual(vm, value);
         if value.is_empty() {
             return FastReturn::Slow;
         }
-        (ret_dst, value)
+        value
     } else {
-        let ret_dst = frame.ret_dst;
         if vm.open_upvals_top > reg_base {
             upvalue::close_upvalues(vm, reg_base);
         }
         vm.frames.pop();
-        (ret_dst, value)
+        value
     };
-    let Some(caller) = vm.frames.last().copied() else {
+    let regs = vm.regs.as_mut_ptr();
+    let Some(caller) = vm.frames.last() else {
         return FastReturn::Slow;
     };
-    let resume = Resume::at(vm, &caller);
+    let resume = Resume::at_regs(regs, caller);
     if ret_dst != NO_RESULT {
         resume.pin.set_reg(usize::from(ret_dst), value);
     }
     FastReturn::Resumed(resume)
+}
+
+#[inline(never)]
+fn finish_method_get_packed(vm: &mut Vm, value: Value, a: u8) -> PackedResume {
+    let Some(callee_id) = value.as_object() else {
+        return PackedResume::NONE;
+    };
+    let [.., caller, frame] = vm.frames.as_slice() else {
+        return PackedResume::NONE;
+    };
+    let (caller, frame) = (*caller, *frame);
+    let flags = frame.flags();
+    if flags & (FRAME_HAS_COLD | FRAME_IS_CONSTRUCT | FRAME_IS_ROUND | LEAVES_LOOP) != 0 {
+        return PackedResume::NONE;
+    }
+    if vm.frames.len() > caller.call_depth(vm.heap.call_limit()) {
+        return PackedResume::NONE;
+    }
+    let Some(word) = vm
+        .chunks
+        .get(caller.chunk())
+        .and_then(|chunk| chunk.as_resident())
+        .and_then(|body| body.code.get(caller.pc().saturating_sub(1) as usize))
+        .copied()
+    else {
+        return PackedResume::NONE;
+    };
+    let Some((index, chunk, marks)) = super::start::closure_parts(vm, callee_id) else {
+        return PackedResume::NONE;
+    };
+    if marks & (FLAG_CTOR | FLAG_BOUND) != 0 {
+        return PackedResume::NONE;
+    }
+    let Some(target) = super::start::target_cached(vm, callee_id, index, chunk) else {
+        return PackedResume::NONE;
+    };
+    if target.entry.has(Entry::ASYNC_SYNC) {
+        return PackedResume::NONE;
+    }
+    let caller_base = caller.reg_base() as usize;
+    let Some(&this) = vm.regs.get(caller_base + usize::from(a) + 1) else {
+        return PackedResume::NONE;
+    };
+    if target.entry.has(Entry::CONVERTS_THIS) && !this.is_object() {
+        return PackedResume::NONE;
+    }
+    if flags & FRAME_IS_TRAP != 0 {
+        let strict = caller.has_flag(FRAME_IS_STRICT);
+        let answer =
+            super::trap::finish_trap_fast(vm, strict, frame.reg_base(), frame.argc(), value);
+        if answer.is_empty() {
+            return PackedResume::NONE;
+        }
+    }
+    let frame_reg_base = frame.reg_base();
+    if vm.open_upvals_top > frame_reg_base {
+        upvalue::close_upvalues(vm, frame_reg_base);
+    }
+    vm.frames.pop();
+    vm.regs[caller_base + usize::from(a)] = value;
+    let place = Place {
+        ret_dst: u16::from(a),
+        ..Place::new(
+            caller_base + usize::from(a) + 1,
+            usize::from(decode_b(word)),
+        )
+    };
+    let frame = super::start::push(vm, &target, place);
+    PackedResume::some(Resume::at_code(vm, &frame, target.code))
+}
+
+#[inline(never)]
+pub(crate) fn finish_method_call(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, a: u8) -> Ran {
+    let Some(caller) = vm.frames.last().copied() else {
+        return Ran::Unhandled;
+    };
+    let resume_pc = caller.pc();
+    let instr_pc = resume_pc.saturating_sub(1);
+    let Some(word) = vm
+        .chunks
+        .get(caller.chunk())
+        .and_then(|chunk| chunk.as_resident())
+        .and_then(|body| body.code.get(instr_pc as usize))
+        .copied()
+    else {
+        return Ran::Unhandled;
+    };
+    let slot = caller.reg_base() as usize + usize::from(a);
+    let callee = vm.regs.get(slot).copied().unwrap_or(Value::UNDEFINED);
+    let site = super::pack_call_one(a, decode_b(word), resume_pc);
+    match super::call_known(vm, host, callee, site) {
+        Ran::Done | Ran::Caught => Ran::Caught,
+        Ran::Unhandled => Ran::Unhandled,
+    }
 }
 
 /// Finishes traps, constructors, and cold frames in one call.
@@ -82,12 +248,37 @@ fn finish_unusual(vm: &mut Vm, value: Value) -> Value {
     let [.., caller, frame] = vm.frames.as_slice() else {
         return Value::EMPTY;
     };
-    let (flags, reg_base) = (frame.flags, frame.reg_base);
+    let packed = frame.base_ret_flags();
+    let reg_base = packed as u32;
+    let flags = (packed >> 48) as u16;
+    if flags & (FRAME_IS_TRAP | FRAME_HAS_COLD | FRAME_IS_SAMPLED) == 0
+        && flags & FRAME_IS_CONSTRUCT != 0
+    {
+        let Some(&instance) = vm.regs.get(reg_base as usize) else {
+            return Value::EMPTY;
+        };
+        let result = if value.is_object() {
+            value
+        } else if value.is_undefined() && !instance.is_empty() {
+            instance
+        } else if chunk_is_derived_ctor(vm, frame.chunk()) {
+            return Value::EMPTY;
+        } else {
+            instance
+        };
+        if flags & FRAME_IS_SUPER != 0 {
+            let caller_base = caller.reg_base();
+            if let Some(this) = vm.regs.get_mut(caller_base as usize) {
+                *this = result;
+            }
+        }
+        return pop_unusual(vm, reg_base, result);
+    }
     if flags & FRAME_IS_TRAP != 0 {
         if flags & FRAME_HAS_COLD != 0 {
             return Value::EMPTY;
         }
-        let (strict, argc) = (caller.has_flag(FRAME_IS_STRICT), frame.argc);
+        let (strict, argc) = (caller.has_flag(FRAME_IS_STRICT), frame.argc());
         let answer = super::trap::finish_trap_fast(vm, strict, reg_base, argc, value);
         return if answer.is_empty() {
             Value::EMPTY
@@ -95,7 +286,7 @@ fn finish_unusual(vm: &mut Vm, value: Value) -> Value {
             pop_unusual(vm, reg_base, answer)
         };
     }
-    let (cold_idx, chunk, caller_base) = (frame.cold_idx, frame.chunk, caller.reg_base);
+    let (cold_idx, chunk, caller_base) = (frame.cold_idx(), frame.chunk(), caller.reg_base());
     if flags & FRAME_HAS_COLD != 0
         && vm
             .cold_frames
@@ -141,6 +332,104 @@ fn pop_unusual(vm: &mut Vm, reg_base: u32, value: Value) -> Value {
     }
     vm.frames.pop();
     value
+}
+
+fn try_return_to_for_of(vm: &mut Vm, val_reg: u8, done_reg: u8) -> Option<Resume> {
+    let len = vm.frames.len();
+    if len < 2 {
+        return None;
+    }
+    let caller = vm.frames.get(len - 2)?;
+    let frame = vm.frames.get(len - 1)?;
+    if frame.flags()
+        & (LEAVES_LOOP
+            | FRAME_IS_ROUND
+            | FRAME_IS_CONSTRUCT
+            | FRAME_HAS_COLD
+            | FRAME_IS_TRAP
+            | FRAME_IS_SAMPLED)
+        != 0
+        || caller.pc() < 5
+        || caller.body() == 0
+    {
+        return None;
+    }
+    let (caller_chunk, caller_pc, ret_dst, reg_base) = (
+        caller.chunk(),
+        caller.pc() as usize,
+        frame.ret_dst(),
+        frame.reg_base(),
+    );
+    let body = vm.chunks.get(caller_chunk)?.as_resident()?;
+    let call_word = *body.code.get(caller_pc - 1)?;
+    let mov_word = *body.code.get(caller_pc - 2)?;
+    let step_word = *body.code.get(caller_pc - 5)?;
+    let step_payload = *body.code.get(caller_pc - 4)?;
+    if decode_op(call_word) != Opcode::Call
+        || decode_c(call_word) != CALL_ITER_NEXT
+        || u16::from(decode_a(call_word)) != ret_dst
+        || decode_op(mov_word) != Opcode::Mov
+        || decode_op(step_word) != Opcode::Ext
+        || decode_a(step_word) != ExtOp::IterStep as u8
+    {
+        return None;
+    }
+    let value = *vm.regs.get(reg_base as usize + usize::from(val_reg))?;
+    let done_val = *vm.regs.get(reg_base as usize + usize::from(done_reg))?;
+    let is_done = super::super::ops::to_boolean(vm, done_val);
+    let step_bx = decode_bx(step_word);
+    let target_val_reg = usize::from(step_bx as u8);
+    let target_iter_reg = usize::from(step_bx >> 8);
+    let stepped = (caller_pc as i64 - 5) + 2 + super::super::sign_extend_24(step_payload);
+    let stepped_pc = usize::try_from(stepped).ok()?;
+    if stepped_pc >= body.code.len() {
+        return None;
+    }
+    let resume_pc = if is_done {
+        stepped_pc as u32
+    } else {
+        let skip = stepped_pc + 1 < body.code.len()
+            && body.code.get(stepped_pc).is_some_and(|&word| {
+                decode_op(word) == Opcode::JmpIfTrue
+                    && usize::from(decode_a(word)) == target_iter_reg + 2
+            });
+        (stepped_pc + usize::from(skip)) as u32
+    };
+    if vm.open_upvals_top > reg_base {
+        upvalue::close_upvalues(vm, reg_base);
+    }
+    vm.frames.pop();
+    let regs = vm.regs.as_mut_ptr();
+    let caller = vm.frames.last_mut()?;
+    caller.set_pc(resume_pc);
+    let resume = Resume::at_regs(regs, caller);
+    if is_done {
+        resume.pin.set_reg(target_iter_reg + 2, Value::TRUE);
+    } else {
+        resume.pin.set_reg(target_val_reg, value);
+    }
+    Some(resume)
+}
+
+/// Returns `{ value, done }` directly into a sync `for-of` loop when the caller matches its
+/// marked `next()` call, and otherwise allocates the result object for the caller.
+#[inline(never)]
+pub(crate) fn return_iter_result(vm: &mut Vm, val_reg: u8, done_reg: u8) -> IterReturn {
+    if let Some(resume) = try_return_to_for_of(vm, val_reg, done_reg) {
+        return IterReturn::Resumed(resume);
+    }
+    let base = vm.top_reg_base();
+    let value = vm
+        .regs
+        .get(base + usize::from(val_reg))
+        .copied()
+        .unwrap_or(Value::UNDEFINED);
+    let done = vm
+        .regs
+        .get(base + usize::from(done_reg))
+        .copied()
+        .unwrap_or(Value::UNDEFINED);
+    IterReturn::Object(super::super::iter::make_iter_result_raw(vm, value, done))
 }
 
 #[cfg(test)]

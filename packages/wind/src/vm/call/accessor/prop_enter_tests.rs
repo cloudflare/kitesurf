@@ -314,3 +314,577 @@ fn poly_and_mega_accessors_stay_in_loop() {
         assert_eq!(total(Event::NestedRun) - nested, 1);
     }
 }
+
+#[test]
+fn proxy_get_direct_entry_and_polymorphic_accessor_site() {
+    let source = r#"(() => {
+        const t = { a: 1, b: 2 };
+        const h = { get(target, key) { return target[key] + 10; } };
+        const p = new Proxy(t, h);
+        const readA = (x) => x.a;
+        let sum = 0;
+        for (let i = 0; i < 6; i++) sum += readA(p);
+        h.get = (target, key) => target[key] + 100;
+        const afterSwap = readA(p);
+        delete h.get;
+        const afterDel = readA(p);
+        const proto = { get k() { return 50; } };
+        const plain = Object.create(proto);
+        const np = new Proxy({ k: 7 }, { get(target, key) { return target[key] * 3; } });
+        np.other = 1;
+        const readK = (x) => x.k;
+        const poly = [readK(plain), readK(plain), readK(np), readK(plain), readK(np)].join(",");
+        const ft = { x: 1 };
+        const fp = new Proxy(ft, { get(target, key) { Object.freeze(target); return 999; } });
+        let freezeErr = "";
+        try { void fp.x; } catch (e) { freezeErr = e.name; }
+        const nct = {};
+        Object.defineProperty(nct, "x", { value: 4, writable: false, configurable: false });
+        const ncp = new Proxy(nct, { get(target, key) { return key === "x" ? 4 : 0; } });
+        const ncOk = ncp.x;
+        const rev = Proxy.revocable({ a: 1 }, { get(target, key) { return target[key]; } });
+        const beforeRev = readA(rev.proxy);
+        rev.revoke();
+        let revErr = "";
+        try { readA(rev.proxy); } catch (e) { revErr = e.name; }
+        const bigT = { p0: 0, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7, p8: 8, p9: 9 };
+        const bigP = new Proxy(bigT, { get(target, key) { return target[key]; } });
+        const bigOut = bigP.p0 + ":" + bigP.p9;
+        return [sum, afterSwap, afterDel, poly, freezeErr, ncOk, beforeRev, revErr, bigOut]
+            .join("|");
+    })()"#;
+    assert_eq!(
+        crate::eval_fresh(source).expect("proxy_get"),
+        "66|101|1|50,50,21,50,21|TypeError|4|1|TypeError|0:9"
+    );
+}
+
+#[test]
+fn multi_instance_own_dict_accessors_avoid_miss_thrashing() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "const make = (init) => {
+                 const o = { v: init };
+                 Object.defineProperty(o, 'x', {
+                     configurable: true,
+                     get() { return this.v * 2; },
+                     set(val) { this.v = val + 1; },
+                 });
+                 return o;
+             };
+             var objs = [make(1), make(2), make(3), make(4), make(5), make(6)];
+             function r(o) { return o.x; }
+             function w(o, val) { o.x = val; }
+             function runDictLoop() {
+                 let sum = 0;
+                 for (let round = 0; round < 10; round++) {
+                     for (let i = 0; i < objs.length; i++) {
+                         w(objs[i], round + i);
+                         sum += r(objs[i]);
+                     }
+                 }
+                 return sum;
+             }
+             runDictLoop(); runDictLoop(); 0",
+        )
+        .expect("setup");
+    let (misses, read_misses, write_misses, nested) = (
+        engine.realm().vm.proto_cache.getter_misses(),
+        total(Event::ReadMiss),
+        total(Event::WriteMiss),
+        total(Event::NestedRun),
+    );
+    assert_eq!(engine.eval_script("runDictLoop()").expect("loop"), "960");
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(engine.realm().vm.proto_cache.getter_misses(), misses);
+        assert_eq!(total(Event::ReadMiss), read_misses);
+        assert_eq!(total(Event::WriteMiss), write_misses);
+        assert_eq!(total(Event::NestedRun) - nested, 1);
+    }
+    let updated = engine
+        .eval_script(
+            "(() => {
+                 Object.defineProperty(objs[2], 'x', {
+                     configurable: true,
+                     get() { return 500; },
+                     set(v) { this.v = v + 100; },
+                 });
+                 Object.defineProperty(objs[3], 'x', {
+                     configurable: true, writable: true, value: 77,
+                 });
+                 delete objs[4].x;
+                 w(objs[2], 7);
+                 return [r(objs[2]), objs[2].v, r(objs[3]), String(r(objs[4]))].join();
+             })()",
+        )
+        .expect("redefine");
+    assert_eq!(updated, "500,107,77,undefined");
+}
+
+#[test]
+fn polymorphic_accessors_with_four_shapes_and_mixed_data_stay_fast() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "class Base { get x() { return this.v + 1; } set x(v) { this.v = v * 2; } }
+             const a0 = new Base(); a0.v = 1;
+             const a1 = new Base(); a1.v = 2; a1.p1 = 1;
+             const a2 = new Base(); a2.v = 3; a2.p1 = 1; a2.p2 = 2;
+             const a3 = new Base(); a3.v = 4; a3.p1 = 1; a3.p2 = 2; a3.p3 = 3;
+             var poly4 = [a0, a1, a2, a3];
+             function run4(list) {
+                 let s = 0;
+                 for (let i = 0; i < list.length; i++) {
+                     list[i].x = i + 5;
+                     s += list[i].x;
+                 }
+                 return s;
+             }
+             run4(poly4); run4(poly4); 0",
+        )
+        .expect("setup");
+    let (misses, read_misses, write_misses, nested) = (
+        engine.realm().vm.proto_cache.getter_misses(),
+        total(Event::ReadMiss),
+        total(Event::WriteMiss),
+        total(Event::NestedRun),
+    );
+    assert_eq!(engine.eval_script("run4(poly4)").expect("run4"), "56");
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(engine.realm().vm.proto_cache.getter_misses(), misses);
+        assert_eq!(total(Event::ReadMiss), read_misses);
+        assert_eq!(total(Event::WriteMiss), write_misses);
+        assert_eq!(total(Event::NestedRun) - nested, 1);
+    }
+    let mixed = r#"(() => {
+        const dAcc = { v: 10 };
+        Object.defineProperty(dAcc, "k", {
+            configurable: true,
+            get() { return this.v; },
+            set(val) { this.v = val + 3; },
+        });
+        const dData = { k: 20, drop: 1 };
+        delete dData.drop;
+        const ownData = { k: 30 };
+        const protoAcc = Object.create({
+            get k() { return this.v + 5; },
+            set k(val) { this.v = val; },
+        });
+        protoAcc.v = 40;
+        const list = [dAcc, dData, ownData, protoAcc];
+        const readMix = (xs) => {
+            let s = 0;
+            for (let i = 0; i < xs.length; i++) s += xs[i].k;
+            return s;
+        };
+        const writeMix = (xs, n) => {
+            for (let i = 0; i < xs.length; i++) xs[i].k = n + i;
+        };
+        for (let r = 0; r < 3; r++) { writeMix(list, r * 10); readMix(list); }
+        writeMix(list, 100);
+        const mixSum = readMix(list);
+        const pData = { m: 10 };
+        const pAcc = { get m() { return 20; } };
+        const e1 = Object.create(pData);
+        const e2 = Object.create(pAcc);
+        const readM = (o) => o.m;
+        let dualSum = 0;
+        for (let i = 0; i < 6; i++) dualSum += readM(e1) + readM(e2);
+        return mixSum + "," + dualSum;
+    })()"#;
+    assert_eq!(crate::eval_fresh(mixed).expect("mixed"), "414,180");
+}
+
+#[test]
+fn getters_table_two_way_coexistence_and_redefinition() {
+    let source = r#"(() => {
+        const protos = [];
+        const kids = [];
+        for (let k = 0; k < 32; k++) {
+            const p = {};
+            Object.defineProperty(p, "x", {
+                configurable: true,
+                get() { return this.id + k; },
+                set(v) { this.id = v * 2; },
+            });
+            protos.push(p);
+            const c = Object.create(p);
+            c.id = k;
+            kids.push(c);
+        }
+        const read = (o) => o.x;
+        const write = (o, v) => { o.x = v; };
+        const sweep = (n) => {
+            let s = 0;
+            for (let i = 0; i < kids.length; i++) {
+                write(kids[i], n + i);
+                s += read(kids[i]);
+            }
+            return s;
+        };
+        sweep(1);
+        sweep(2);
+        const before = sweep(3);
+        Object.defineProperty(protos[5], "x", {
+            configurable: true,
+            get() { return 1000; },
+            set(v) { this.id = v; },
+        });
+        write(kids[5], 9);
+        return before + "|" + [read(kids[5]), kids[5].id, read(kids[6])].join();
+    })()"#;
+    assert_eq!(
+        crate::eval_fresh(source).expect("two-way"),
+        "1680|1000,9,24"
+    );
+}
+
+#[test]
+fn non_ordinary_global_and_dict_inherited_accessor_edge_cases() {
+    let source = r#"(() => {
+        let gBacking = 0;
+        Object.defineProperty(globalThis, "gAcc", {
+            configurable: true,
+            get() { return gBacking + 1; },
+            set(v) { gBacking = v * 3; },
+        });
+        const readG = (o) => o.gAcc;
+        const writeG = (o, v) => { o.gAcc = v; };
+        for (let i = 0; i < 4; i++) { writeG(globalThis, i + 1); readG(globalThis); }
+        writeG(globalThis, 10);
+        const gRes = readG(globalThis);
+        delete globalThis.gAcc;
+        Object.defineProperty(Array.prototype, "arrAcc", {
+            configurable: true,
+            get() { return this.length * 10; },
+            set(v) { this.push(v); },
+        });
+        const ord = Object.create({
+            get arrAcc() { return this.n; },
+            set arrAcc(v) { this.n = v; },
+        });
+        ord.n = 5;
+        const arr = [1, 2];
+        const rArr = (o) => o.arrAcc;
+        const wArr = (o, v) => { o.arrAcc = v; };
+        for (let i = 0; i < 3; i++) {
+            wArr(ord, i); rArr(ord); wArr(arr, i); rArr(arr);
+        }
+        const arrRes = rArr(ord) + "/" + rArr(arr);
+        delete Array.prototype.arrAcc;
+        const inhProto = { get inh() { return this.v + 7; } };
+        const dictInh = Object.create(inhProto);
+        dictInh.v = 5;
+        Object.defineProperty(dictInh, "other", { configurable: true, get() { return 1; } });
+        const rInh = (o) => o.inh;
+        let inhSum = 0;
+        for (let i = 0; i < 5; i++) inhSum += rInh(dictInh);
+        const rProto = (o) => o.__proto__;
+        const protoOk = [rProto(dictInh) === inhProto, rProto(dictInh) === inhProto].join();
+        let setLog = 0;
+        const px = new Proxy({ a: 0 }, {
+            set(t, k, v) { setLog += v; t[k] = v; return true; },
+        });
+        const wPx = (o, v) => { o.a = v; };
+        for (let i = 1; i <= 4; i++) wPx(px, i);
+        return [gRes, arrRes, inhSum, protoOk, setLog].join("|");
+    })()"#;
+    assert_eq!(
+        crate::eval_fresh(source).expect("edge cases"),
+        "31|2/50|60|true,true|10"
+    );
+}
+
+#[test]
+fn call_method_ic_getters_and_proxy_traps_in_loop() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            r#"var proto = {
+                get m() { return function(a, b) { return this.v + a + b } },
+                get nat() { return Math.max },
+                get bnd() { return function(x) { return this.v + x }.bind({ v: 100 }) },
+                get fin() {
+                    try { return 999 } finally {
+                        return function(x) { return this.v * x }
+                    }
+                },
+                get bad() { return 42 },
+                get boom() { throw new RangeError("get-boom") },
+                get rec() {
+                    return function(n) { return n <= 0 ? 0 : n + this.rec(n - 1) }
+                },
+            };
+            var o = Object.create(proto);
+            o.v = 10;
+            var own = { v: 20, get m() { return function(a) { return this.v + a } } };
+            var px = new Proxy({ v: 30 }, { get(t, k) {
+                return k === "m" ? function(a) { return t.v + a } : t[k]
+            } });
+            var badTarget = {};
+            Object.defineProperty(badTarget, "fixed", {
+                value: 1, writable: false, configurable: false,
+            });
+            var badPx = new Proxy(badTarget, { get(t, k) {
+                return k === "fixed" ? 2 : t[k]
+            } });
+            class Priv {
+                #v = 7;
+                get #m() { return (x) => this.#v + x }
+                run(x) { return this.#m(x) }
+            }
+            var priv = new Priv();
+            var wide = eval('(o) => { let ' + Array.from({ length: 270 },
+                (_, i) => 'v' + i + ' = ' + i).join()
+                + '; return o.m(v1, v269) + v268 }');
+            function runLoop(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) s += o.m(1, 2) + own.m(3) + px.m(4);
+                return s;
+            }
+            runLoop(4);"#,
+        )
+        .expect("setup");
+    let nested = total(Event::NestedRun);
+    let result = engine.eval_script("runLoop(10)").expect("loop");
+    assert_eq!(result, "700");
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(total(Event::NestedRun) - nested, 1);
+    }
+    let result = engine
+        .eval_script(
+            r#"(() => {
+                const out = [];
+                out.push(String(o.m(2, 3)));
+                out.push(String(own.m(4)));
+                out.push(String(px.m(5)));
+                out.push(String(o.nat(4, 9)));
+                out.push(String(o.bnd(7)));
+                out.push(String(o.fin(3)));
+                out.push(String(o.rec(3)));
+                out.push(String(priv.run(2)));
+                try { o.bad() } catch (e) { out.push(e.name) }
+                try { o.boom() } catch (e) { out.push(e.name + ":" + e.message) }
+                try { badPx.fixed() } catch (e) { out.push("inv:" + e.name) }
+                out.push(String(wide(o)));
+                {
+                    const o = {};
+                    Object.defineProperty(o, "x", {
+                        configurable: true, get: async function() {},
+                    });
+                    try { o.x() } catch (e) { out.push(String(e)) }
+                }
+                {
+                    const o = {};
+                    Object.defineProperty(o, "x", {
+                        configurable: true, get: function*() {},
+                    });
+                    try { o.x() } catch (e) { out.push(String(e)) }
+                }
+                return out.join("|");
+            })()"#,
+        )
+        .expect("edge cases");
+    assert_eq!(
+        result,
+        "15|24|35|9|107|30|6|9|TypeError|RangeError:get-boom|\
+inv:TypeError|548|TypeError: o.x is not a function|\
+TypeError: o.x is not a function"
+    );
+}
+
+#[test]
+fn reflect_get_getters_in_loop_and_guards() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            r#"const sym = Symbol("s");
+            const proto = {
+                get x() { return this.v + 1 },
+                get [sym]() { return this.v + 2 },
+                get sloppy() {
+                    return typeof this + ":" + (this === globalThis ? "G" : String(this))
+                },
+                get strict() { "use strict"; return typeof this + ":" + String(this) },
+                set onlySet(v) {},
+                get boom() { throw new TypeError("rg-boom") },
+            };
+            const o = Object.create(proto);
+            o.v = 10;
+            const own = { v: 20, get y() { return this.v + 5 } };
+            const recv = { v: 50 };
+            const map = new Map([[1, 2]]);
+            const pTarget = new Proxy({ get x() { return 77 } }, {});
+            const pProto = new Proxy({ get x() { return 88 } }, {});
+            const arr = [11, 22];
+            Object.defineProperty(arr, "g", { get() { return this[0] + this[1] + 69 } });
+            function runReflect(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    s += Reflect.get(o, "x") + Reflect.get(o, sym)
+                        + Reflect.get(own, "y") + Reflect.get(o, "x", recv);
+                }
+                return s;
+            }
+            runReflect(4);"#,
+        )
+        .expect("setup");
+    let nested = total(Event::NestedRun);
+    let result = engine.eval_script("runReflect(10)").expect("loop");
+    assert_eq!(result, "990");
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(total(Event::NestedRun) - nested, 1);
+    }
+    let result = engine
+        .eval_script(
+            r#"(() => {
+                const out = [];
+                out.push(String(Reflect.get(o, "x")));
+                out.push(String(Reflect.get(o, sym)));
+                out.push(String(Reflect.get(own, "y")));
+                out.push(String(Reflect.get(o, "x", recv)));
+                out.push(Reflect.get(o, "sloppy", 42));
+                out.push(Reflect.get(o, "sloppy", null));
+                out.push(Reflect.get(o, "strict", 42));
+                out.push(Reflect.get(o, "strict", null));
+                out.push(String(Reflect.get(o, "onlySet")));
+                out.push(String(Reflect.get(map, "size")));
+                out.push(String(Reflect.get(pTarget, "x")));
+                out.push(String(Reflect.get(Object.create(pProto), "x")));
+                out.push(String(Reflect.get(arr, "0")));
+                out.push(String(Reflect.get(arr, "g")));
+                try { Reflect.get(o, "boom") } catch (e) {
+                    out.push(e.name + ":" + e.message)
+                }
+                try { Reflect.get(map, "size", {}) } catch (e) {
+                    out.push("brand:" + e.name)
+                }
+                Object.defineProperty(proto, "x", { configurable: true, value: 999 });
+                out.push(String(Reflect.get(o, "x")));
+                delete proto.x;
+                out.push(String(Reflect.get(o, "x")));
+                return out.join("|");
+            })()"#,
+        )
+        .expect("guards");
+    assert_eq!(
+        result,
+        "11|12|25|51|object:42|object:G|number:42|object:null|undefined|1|77|88|\
+11|102|TypeError:rg-boom|brand:TypeError|999|undefined"
+    );
+}
+
+#[test]
+fn megamorphic_find_by_name_sentinel_and_invalidation() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            r#"const proto = { get x() { return this.v * 2 } };
+            const objs = Array.from({ length: 12 }, (_, i) => {
+                const o = Object.create(proto);
+                o.v = i + 1;
+                for (let j = 0; j < i; j++) o["k" + j] = j;
+                return o;
+            });
+            function sum(all) {
+                let s = 0;
+                for (let i = 0; i < all.length; i++) s += all[i].x;
+                return s;
+            }
+            sum(objs); sum(objs);"#,
+        )
+        .expect("setup");
+    let nested = total(Event::NestedRun);
+    let result = engine.eval_script("sum(objs)").expect("sum");
+    assert_eq!(result, "156");
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(total(Event::NestedRun) - nested, 1);
+    }
+    let result = engine
+        .eval_script(
+            r#"(() => {
+                const out = [];
+                out.push(String(sum(objs)));
+                objs[3].x = 500;
+                out.push(String(objs[3].x));
+                Object.defineProperty(objs[4], "x", {
+                    value: 600, writable: true, configurable: true,
+                });
+                out.push(String(objs[4].x));
+                Object.defineProperty(proto, "x", {
+                    configurable: true, value: 7, writable: true,
+                });
+                out.push(String(objs[3].x));
+                out.push(String(objs[4].x));
+                Object.defineProperty(proto, "x", {
+                    configurable: true, get() { return this.v + 100 },
+                });
+                out.push(String(objs[0].x));
+                out.push(String(objs[4].x));
+                delete proto.x;
+                out.push(String(objs[3].x));
+                const dict = {};
+                for (let i = 0; i < 40; i++) dict["d" + i] = i;
+                for (let i = 0; i < 40; i++) delete dict["d" + i];
+                dict.x = 33;
+                const nullProto = Object.create(null);
+                nullProto.x = 44;
+                const proxy = new Proxy({ x: 56 }, {});
+                const readX = (o) => o.x;
+                for (let i = 0; i < 12; i++) readX(objs[i]);
+                out.push(String(readX(dict)));
+                out.push(String(readX(nullProto)));
+                out.push(String(readX(proxy)));
+                function namedFn() {}
+                out.push(namedFn.name);
+                out.push(String(new String("hi")[0]));
+                return out.join("|");
+            })()"#,
+        )
+        .expect("invalidation");
+    assert_eq!(
+        result,
+        "156|8|600|7|600|101|600|undefined|33|44|56|namedFn|h"
+    );
+}
+
+#[test]
+fn push_closure_fast_natives_and_function_call_apply() {
+    let source = r#"(() => {
+        const obj = { v: 100, own: 1 };
+        function add(a, b = 0) { return this.v + a + b }
+        function strictThis(x) {
+            "use strict";
+            return typeof this + ":" + String(this) + ":" + x;
+        }
+        function sloppyThis(x) {
+            return typeof this + ":" + (this === globalThis ? "G" : String(this))
+                + ":" + x;
+        }
+        const bound = function(x) { return this.v + x }.bind({ v: 15 });
+        class C { constructor(x) { this.x = x } }
+        const out = [];
+        out.push(String(add.call(obj, 2, 3)));
+        out.push(String(add.call(obj, 2)));
+        out.push(String(add.call(obj)));
+        out.push(String(add.call(obj, 2, 3, 99)));
+        out.push(strictThis.call(42, 1));
+        out.push(strictThis.call(null, 2));
+        out.push(sloppyThis.call(42, 3));
+        out.push(sloppyThis.call(null, 4));
+        out.push(String(Object.prototype.hasOwnProperty.call(obj, "own")));
+        out.push(String(Object.prototype.hasOwnProperty.call(obj, "missing")));
+        out.push(String(add.apply(obj, [4, 5])));
+        out.push(String(bound(7)));
+        out.push(String(Math.max(3, 8)));
+        out.push(String(new C(9).x));
+        try { C(9) } catch (e) { out.push(e.name) }
+        return out.join("|");
+    })()"#;
+    assert_eq!(
+        crate::eval_fresh(source).expect("call fast paths"),
+        "105|102|NaN|105|number:42:1|object:null:2|object:42:3|object:G:4|\
+true|false|109|22|8|9|TypeError"
+    );
+}

@@ -5,7 +5,7 @@
 //! The packed list must answer like the plain one that it was made of, and those who read it must
 //! find the same as before.
 
-use super::{INDEXED_RUNS, SpanTable};
+use super::{INDEXED_RUNS, LARGE_SPAN_RUNS, SpanTable};
 use crate::compiler::bytecode::ChunkId;
 use crate::error::Span;
 use crate::{DefaultHost, Engine};
@@ -67,7 +67,7 @@ fn a_packed_list_answers_like_the_plain_one() {
 fn only_long_lists_have_an_index() {
     let lengths = samples()
         .iter()
-        .map(|spans| SpanTable::pack(spans).index.len())
+        .map(|spans| SpanTable::pack_indexed(spans).1.len())
         .collect::<Vec<_>>();
     assert_eq!(lengths[..6], [0, 0, 0, 0, 0, 1]);
     assert!(lengths[6] >= 3);
@@ -136,7 +136,7 @@ fn a_bundle_needs_less_than_three_bytes_per_word() {
         (first..chunks.len()).filter_map(|at| chunks.get(ChunkId::from_index(at))?.as_resident());
     let (words, bytes) = bodies.fold((0, 0), |(words, bytes), body| {
         assert_eq!(body.spans.len(), body.code.len());
-        (words + body.code.len(), bytes + body.spans.bytes())
+        (words + body.code.len(), bytes + body.span_bytes())
     });
     assert!(
         words > 1000 && bytes < words * 3,
@@ -213,4 +213,17 @@ fn generators_find_the_end_of_their_parameters() {
     );
     let expected = "3|3|1,2,3,made,body";
     assert_eq!(crate::eval_fresh(&source).expect("generators"), expected);
+}
+
+#[test]
+fn large_span_table_roundtrips_with_in_place_runs_shrink() {
+    let spans: Vec<Span> = (0..100_000u32)
+        .map(|i| Span::new(i * 100, i * 100 + 3))
+        .collect();
+    let table = SpanTable::pack_with_hint(&spans, 1);
+    let copied = SpanTable::pack_with_hint(&spans, 0);
+    assert!(table.runs.len() >= LARGE_SPAN_RUNS);
+    assert_eq!(table.verify(), Ok(()));
+    assert_eq!(table, copied);
+    assert_eq!(table.unpack(), spans);
 }

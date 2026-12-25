@@ -52,7 +52,7 @@ pub(super) fn check_script(
         let mut next = pc;
         while let Some((op, function, atom)) = declaration_at(&body.code, next) {
             next += 2;
-            let Some(&atom) = body.atoms.get(usize::from(atom)) else {
+            let Some(&atom) = body.atoms().get(usize::from(atom)) else {
                 continue;
             };
             if op == ExtOp::DeclareGlobalLex {

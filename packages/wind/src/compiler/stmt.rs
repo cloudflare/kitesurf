@@ -479,6 +479,7 @@ impl<'a> Compiler<'a> {
         if let PatKind::Ident(atom) = node.kind {
             let name = self.is_anonymous_function_definition(init).then_some(atom);
             if let Resolved::Local { reg, needs_tdz, .. } = self.resolve_name(atom)? {
+                self.note_local_string_init(reg, init);
                 // Code that runs before the initializer ends can read a `var`, or a `let` that
                 // is named earlier, so those keep their old value until it does.
                 if kind == VarKind::Var || needs_tdz {
@@ -765,11 +766,17 @@ impl<'a> Compiler<'a> {
         if let Some((scope_idx, start_reg)) = per_iteration {
             self.emit_scope_close_if_captured(scope_idx, start_reg, span);
         }
+        let tail_reg = self.find_tail_append_local(test, update, body, ctx.completion.is_some())?;
         let update_label = self.new_label();
         let jumps_anyway = self.steps_and_jumps(update)?;
         let head = self.open_loop(test, jumps_anyway, span)?;
         self.push_loop_targets(labels, head.end, update_label);
+        let saved_tail = self.ctx().tail_append_reg;
+        if tail_reg.is_some() {
+            self.ctx_mut().tail_append_reg = tail_reg;
+        }
         let result = self.compile_stmt_with(body, ctx);
+        self.ctx_mut().tail_append_reg = saved_tail;
         self.pop_loop_targets(labels);
         result?;
         let update_start = self.bind_label(update_label);
@@ -795,7 +802,11 @@ impl<'a> Compiler<'a> {
             let wide_start = frame.wide_start;
             self.insert_close_upvals_at(update_start, start_reg, wide_start, span);
         }
-        self.close_loop(&head, test, span)
+        self.close_loop(&head, test, span)?;
+        if tail_reg.is_some() {
+            self.emit_ext(ExtOp::SealTail, 0, 0, span);
+        }
+        Ok(())
     }
 
     #[optimize(size)]
@@ -936,7 +947,7 @@ impl<'a> Compiler<'a> {
         }
         self.emit_jmp_label(loop_label, span);
         self.bind_label(done);
-        self.emit_ext(ExtOp::IterClose, iter as u16, 0, span);
+        self.emit_load_prim(PrimKind::Null, iter, span);
         self.free_temps(mark);
         Ok(())
     }

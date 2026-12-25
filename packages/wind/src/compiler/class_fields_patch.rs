@@ -10,12 +10,15 @@ use crate::parser::PError as JsError;
 
 #[optimize(size)]
 pub(super) fn prepend_code(body: &mut ChunkBody, prefix: &[u32], span: Span) {
-    body.code.splice(0..0, prefix.iter().copied());
+    let mut code = Vec::with_capacity(prefix.len() + body.code.len());
+    code.extend_from_slice(prefix);
+    code.extend_from_slice(&body.code);
+    body.code = code.into_boxed_slice();
     let mut spans = body.spans.unpack();
     spans.splice(0..0, core::iter::repeat_n(span, prefix.len()));
-    body.spans = SpanTable::pack(&spans);
+    body.set_spans(&spans);
     let shift = prefix.len() as u32;
-    for handler in &mut body.handlers {
+    for handler in body.handlers_mut() {
         handler.try_start += shift;
         handler.try_end += shift;
         handler.handler_pc += shift;
@@ -114,7 +117,7 @@ pub(super) fn insert_fields_after_super(
             }
         }
     }
-    for handler in &mut body.handlers {
+    for handler in body.handlers_mut() {
         for pc in [
             &mut handler.try_start,
             &mut handler.try_end,
@@ -123,7 +126,7 @@ pub(super) fn insert_fields_after_super(
             *pc = map.get(*pc as usize).copied().unwrap_or(*pc);
         }
     }
-    body.code = new_code;
-    body.spans = SpanTable::pack(&new_spans);
+    body.code = new_code.into_boxed_slice();
+    body.set_spans(&new_spans);
     Ok(())
 }

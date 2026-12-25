@@ -14,6 +14,7 @@ use crate::compiler::scope::Resolved;
 use crate::error::{ErrorKind, Span};
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
+use crate::value::Value;
 
 impl<'a> Compiler<'a> {
     /// Ends a function whose last statement does not. `prologue_end_pc` tells the end of a
@@ -226,6 +227,14 @@ impl<'a> Compiler<'a> {
             self.free_temps(mark);
             return Ok(());
         }
+        if !self.is_direct_eval_callee(callee)
+            && let Some((prefix, tail)) = self.trailing_spread(arg_ids)
+        {
+            self.emit_tail_spread_call(base, prefix, tail, false, span)?;
+            self.emit_mov(dst, base, span);
+            self.free_temps(mark);
+            return Ok(());
+        }
         self.emit_call_args(base + 2, arg_ids, true, span)?;
         if self.is_direct_eval_callee(callee) {
             self.emit_direct_eval(base, argc as u8, true, span)?;
@@ -418,10 +427,91 @@ impl<'a> Compiler<'a> {
         let MemberProp::Ident(atom) = property else {
             return Err(JsError::new(ErrorKind::InternalError, "not a method call"));
         };
+        if self.try_emit_regexp_test_lit(base, object, atom, arg_ids, span)? {
+            return Ok(());
+        }
         let receiver = self.alloc_temps(1, span)?;
         debug_assert_eq!(receiver, base + 1);
         self.compile_expr_to(object, base + 1)?;
+        if self.try_emit_regexp_replace_lit(base, atom, arg_ids, span)? {
+            return Ok(());
+        }
         self.emit_method_call_from_receiver(base, atom, arg_ids, span)
+    }
+
+    fn regexp_literal_const(
+        &mut self,
+        object: ExprId,
+    ) -> Result<Option<(u16, RegExpFlags)>, JsError> {
+        let object = crate::compiler::expr::unwrap_paren(self.arena, object);
+        let ExprKind::RegExp { pattern, flags } = self.arena.expr(object).kind else {
+            return Ok(None);
+        };
+        let strings = self.strings;
+        let pattern_id = self.heap.strings.intern_utf16(strings.units(pattern));
+        let pat_idx = self.intern_const(Value::from_string(pattern_id))?;
+        Ok(u16::try_from(pat_idx).ok().map(|pat| (pat, flags)))
+    }
+
+    fn try_emit_regexp_test_lit(
+        &mut self,
+        base: u8,
+        object: ExprId,
+        atom: Atom,
+        arg_ids: &[ExprId],
+        span: Span,
+    ) -> Result<bool, JsError> {
+        if self.atoms.resolve(atom) != Some("test") || arg_ids.len() != 1 {
+            return Ok(false);
+        }
+        let object = crate::compiler::expr::unwrap_paren(self.arena, object);
+        if !matches!(self.arena.expr(object).kind, ExprKind::RegExp { .. }) {
+            return Ok(false);
+        }
+        if !self.is_inert(arg_ids[0])? {
+            return Ok(false);
+        }
+        let Some((pat, flags)) = self.regexp_literal_const(object)? else {
+            return Ok(false);
+        };
+        let rx_reg = self.alloc_temp(span)?;
+        debug_assert_eq!(rx_reg, base + 1);
+        let arg_reg = self.alloc_temp(span)?;
+        debug_assert_eq!(arg_reg, base + 2);
+        self.compile_expr_to(arg_ids[0], arg_reg)?;
+        let arg0 = u16::from(base) | (u16::from(REGEXP_TEST_LIT) << 8);
+        let payload = u32::from(pat) | (u32::from(flags.0) << 16);
+        self.emit_ext(ExtOp::NewRegExp, arg0, payload, span);
+        Ok(true)
+    }
+
+    fn try_emit_regexp_replace_lit(
+        &mut self,
+        base: u8,
+        atom: Atom,
+        arg_ids: &[ExprId],
+        span: Span,
+    ) -> Result<bool, JsError> {
+        if self.atoms.resolve(atom) != Some("replace") || arg_ids.len() != 2 {
+            return Ok(false);
+        }
+        let object = crate::compiler::expr::unwrap_paren(self.arena, arg_ids[0]);
+        if !matches!(self.arena.expr(object).kind, ExprKind::RegExp { .. }) {
+            return Ok(false);
+        }
+        let Some((pat, flags)) = self.regexp_literal_const(object)? else {
+            return Ok(false);
+        };
+        self.emit_atom_get(base, base + 1, atom, true, span)?;
+        let rx_reg = self.alloc_temp(span)?;
+        debug_assert_eq!(rx_reg, base + 2);
+        let repl_reg = self.alloc_temp(span)?;
+        debug_assert_eq!(repl_reg, base + 3);
+        self.compile_expr_to(arg_ids[1], repl_reg)?;
+        let arg0 = u16::from(base) | (u16::from(REGEXP_REPLACE_LIT) << 8);
+        let payload = u32::from(pat) | (u32::from(flags.0) << 16);
+        self.emit_ext(ExtOp::NewRegExp, arg0, payload, span);
+        Ok(true)
     }
 
     /// Calls the method named `atom` whose receiver is already in `base + 1`.
@@ -493,6 +583,9 @@ impl<'a> Compiler<'a> {
         self.emit_atom_get(base, base + 1, atom, true, span)?;
         if let Some((prefix, rest)) = self.trailing_virtual_rest(arg_ids) {
             return self.emit_rest_spread_call(base, prefix, rest, false, span);
+        }
+        if let Some((prefix, tail)) = self.trailing_spread(arg_ids) {
+            return self.emit_tail_spread_call(base, prefix, tail, false, span);
         }
         self.emit_call_args(base + 2, arg_ids, true, span)?;
         let argc = arg_ids.len() as u16;
@@ -624,6 +717,9 @@ impl<'a> Compiler<'a> {
         self.compile_expr_to(callee, base)?;
         if has_spread && let Some((prefix, rest)) = self.trailing_virtual_rest(args) {
             return self.emit_rest_spread_call(base, prefix, rest, true, span);
+        }
+        if has_spread && let Some((prefix, tail)) = self.trailing_spread(args) {
+            return self.emit_tail_spread_call(base, prefix, tail, true, span);
         }
         self.emit_call_args(base + 1, args, has_spread, span)?;
         if has_spread {

@@ -37,6 +37,7 @@ impl Replacement {
         let pieces = match strings.read(id) {
             Text::Latin1(bytes) => template_pieces(bytes),
             Text::Utf16(units) => template_pieces(units),
+            Text::Wide(wide) => template_pieces(&wide.to_vec()),
         };
         Self::Template(id, pieces)
     }
@@ -87,7 +88,7 @@ pub(crate) fn replace_first(
 ) -> Option<(StringId, u64)> {
     let text = |id| match strings.text(id)? {
         Text::Latin1(bytes) => Some(bytes),
-        Text::Utf16(_) => None,
+        Text::Utf16(_) | Text::Wide(_) => None,
     };
     let (input, needle, with) = (text(input_id)?, text(search)?, text(template)?);
     if with.contains(&(DOLLAR as u8)) {

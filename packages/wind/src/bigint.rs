@@ -15,10 +15,11 @@ mod radix;
 mod small;
 #[cfg(test)]
 mod small_tests;
-pub(crate) use arith::mul_wide;
+pub(crate) use arith::{mul_schoolbook_into, mul_wide, sqr_schoolbook_into, trim_slice};
 pub use arith::U32Digits;
 use arith::{
-    add_limbs, any_low_bits, mul_by_u64, mul_limbs, shl_limbs, shr_limbs, sqr_limbs, sub_limbs,
+    add_limbs, any_low_bits, mul_by_u64, mul_limbs, mul_small_heap, shl_limbs, shr_limbs,
+    sqr_limbs, sqr_small_heap, sub_limbs,
 };
 #[cfg(test)]
 use arith::mul_schoolbook;
@@ -110,6 +111,11 @@ impl BigUint {
             }
         }
     }
+    fn from_heap_limbs(limbs: Box<[u64]>) -> BigUint {
+        BigUint {
+            limbs: Limbs::Heap(limbs),
+        }
+    }
     pub(crate) fn from_u64_slice(limbs: &[u64]) -> BigUint {
         match arith::trim_slice(limbs) {
             [] => BigUint::ZERO,
@@ -142,7 +148,7 @@ impl BigUint {
             Limbs::Heap(data) => f(data),
         }
     }
-    fn limb_len(&self) -> usize {
+    pub(super) fn limb_len(&self) -> usize {
         match &self.limbs {
             Limbs::Inline(0, 0) => 0,
             Limbs::Inline(..) => 1,
@@ -209,6 +215,9 @@ impl BigUint {
                 Ok(BigUint::from_u64_pair(lo, hi))
             }
             Limbs::Heap(a) => {
+                if a.len() <= 10 {
+                    return Ok(BigUint::from_heap_limbs(sqr_small_heap(a)));
+                }
                 let fits_by_limbs = (a.len() as u64).saturating_mul(128) <= MAX_BIGINT_BITS;
                 if !fits_by_limbs {
                     check_bits(self.bits().saturating_mul(2).saturating_sub(1))?;
@@ -307,6 +316,9 @@ impl BigUint {
             (Limbs::Heap(a), Limbs::Heap(b)) => {
                 if core::ptr::eq(self, rhs) {
                     return self.checked_sqr();
+                }
+                if a.len() + b.len() <= 20 {
+                    return Ok(BigUint::from_heap_limbs(mul_small_heap(a, b)));
                 }
                 let fits_by_limbs =
                     (a.len() as u64 + b.len() as u64).saturating_mul(64) <= MAX_BIGINT_BITS;
@@ -702,7 +714,13 @@ impl Mul<&BigUint> for &BigUint {
             }
             (Limbs::Heap(a), Limbs::Heap(b)) => {
                 if core::ptr::eq(self, rhs) {
+                    if a.len() <= 10 {
+                        return BigUint::from_heap_limbs(sqr_small_heap(a));
+                    }
                     return BigUint::from_u64_vec(sqr_limbs(a).expect("BigInt overflow"));
+                }
+                if a.len() + b.len() <= 20 {
+                    return BigUint::from_heap_limbs(mul_small_heap(a, b));
                 }
                 BigUint::from_u64_vec(mul_limbs(a, b).expect("BigInt overflow"))
             }

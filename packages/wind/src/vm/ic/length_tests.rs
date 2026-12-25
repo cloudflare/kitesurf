@@ -257,3 +257,44 @@ fn packed_ic_and_pic_swap_and_verify() {
     );
     assert!(verify_chunk(&bad).is_err());
 }
+
+#[test]
+fn string_length_on_own_and_polymorphic_sites() {
+    let source = r#"
+        (() => {
+          function lenOf(x) { return x.length; }
+          const tok = { type: "kw", length: 5 };
+          const big = { a:1,b:2,c:3,d:4,e:5,f:6,g:7,h:8,i:9,length:11 };
+          const out = [];
+          out.push(lenOf(tok), lenOf("hello!"), lenOf(tok), lenOf(""), lenOf({}),
+            lenOf(big), lenOf("abc"));
+          function lenStrFirst(x) { return x.length; }
+          out.push(lenStrFirst("hi"), lenStrFirst(tok), lenStrFirst("world"),
+            lenStrFirst([1, 2, 3]), lenStrFirst({}));
+          let callErr = "";
+          try { "abc".length(); } catch (e) { callErr = e.name; }
+          out.push(lenOf(new String("boxed")), callErr);
+          return out.join(",");
+        })()
+    "#;
+    assert_eq!(eval(source), "5,6,5,0,,11,3,2,5,5,3,,5,TypeError");
+    if !cfg!(feature = "gc_zeal") {
+        let mut engine = Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "function len(x) { return x.length; } const tok = { length: 5 }; \
+                 len(tok); len('ab'); 0",
+            )
+            .expect("warm");
+        let before = crate::counters::total(crate::counters::Event::ReadMiss);
+        let result = engine
+            .eval_script(
+                "let s = 0; for (let i = 0; i < 40; i++) \
+                 s += len(i & 1 ? 'abcd' : tok); s",
+            )
+            .expect("alternate");
+        assert_eq!(result, "180");
+        let misses = crate::counters::total(crate::counters::Event::ReadMiss) - before;
+        assert_eq!(misses, 0);
+    }
+}

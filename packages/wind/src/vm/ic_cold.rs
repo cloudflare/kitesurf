@@ -14,12 +14,10 @@ use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 
-use super::ic::{
-    Entered, Found, answered_by_kind, cached_getter, describe, find, may_add, may_have_accessor,
-    watch,
-};
+use super::ic::{Entered, Found, answered_by_kind, describe, find, may_add, may_have_accessor, watch};
 use super::call::{call_getter, enter_get, enter_get_direct, enter_getter, enter_set, enter_setter};
 use super::call_cold::is_private_atom;
+use super::frame::METHOD_GET_DST;
 use super::private_ops::{self, PrivateSite};
 use super::upvalue::creates_on_first_use;
 use super::{OpResult, Vm};
@@ -93,8 +91,10 @@ fn store_pic(vm: &mut Vm, chunk: ChunkId, index: u32, table: &PicTable) {
 
 fn alloc_pic(vm: &mut Vm, chunk: ChunkId, table: &PicTable) -> Option<u32> {
     let body = vm.chunks.get_mut(chunk)?.as_resident_mut()?;
-    let index = body.pics.len() as u32;
-    body.pics.push(table.clone());
+    let mut pics = core::mem::take(&mut body.pics).into_vec();
+    let index = pics.len() as u32;
+    pics.push(table.clone());
+    body.pics = pics.into_boxed_slice();
     Some(index)
 }
 
@@ -415,18 +415,15 @@ fn prop_ic_common(
     ic_index: usize,
     obj: Value,
     instr_pc: u32,
-    dest: u8,
-    live: bool,
+    dest: u16,
 ) -> OpResult {
     super::call::store_pc(vm, instr_pc + 1);
-    if live {
-        // Getters can read each other without a single call, and setters can assign to each other.
-        vm.safe_point(host);
-    }
+    // Getters can read each other without a single call, and setters can assign to each other.
+    vm.safe_point(host);
     let chunk = match chunk {
         Some(chunk) => chunk,
         None => match vm.top_frame() {
-            Some(frame) => frame.chunk,
+            Some(frame) => frame.chunk(),
             None => return OpResult::Unhandled,
         },
     };
@@ -439,24 +436,20 @@ fn prop_ic_common(
         );
     };
     if let Some(site) = PrivateSite::of(cache, chunk, ic_index, instr_pc) {
-        return private_ops::read(vm, host, site, obj, live.then_some(dest));
+        let private_dest = (dest < METHOD_GET_DST).then_some(dest as u8);
+        return private_ops::read(vm, host, site, obj, private_dest);
     }
-    if live
-        && let Some(id) = obj.as_object()
+    if let Some(id) = obj.as_object()
         && let (ObjectKind::Proxy, payload) = vm.heap.kind_payload_of(id)
         && let Some(result) = enter_get_direct(vm, obj, payload, cache.atom, dest, instr_pc + 1)
     {
         return result;
     }
     let entered = if may_have_accessor(cache.aux()) {
-        if live {
-            match enter_getter(vm, host, cache, obj, dest, instr_pc, chunk, ic_index) {
-                Entered::Entered => return OpResult::Caught,
-                Entered::Done(result) => return result,
-                other => other,
-            }
-        } else {
-            cached_getter(vm, cache, obj).map_or(Entered::Absent, Entered::Failed)
+        match enter_getter(vm, host, cache, obj, dest, instr_pc, chunk, ic_index) {
+            Entered::Entered => return OpResult::Caught,
+            Entered::Done(result) => return result,
+            other => other,
         }
     } else {
         Entered::Absent
@@ -470,7 +463,7 @@ fn prop_ic_common(
         obj,
         instr_pc,
         entered,
-        live.then_some(dest),
+        Some(dest),
     )
 }
 
@@ -491,8 +484,7 @@ pub(crate) fn read_prop_ic(
         usize::from(decode_c(word)),
         obj,
         pc,
-        decode_a(word),
-        true,
+        u16::from(decode_a(word)),
     )
 }
 
@@ -503,8 +495,9 @@ pub(crate) fn get_prop_ic(
     ic_index: usize,
     obj: Value,
     pc: u32,
+    dest: u16,
 ) -> OpResult {
-    prop_ic_common(vm, host, Some(chunk), ic_index, obj, pc, 0, false)
+    prop_ic_common(vm, host, Some(chunk), ic_index, obj, pc, dest)
 }
 
 /// Caches own object methods on String.prototype / Number.prototype directly in the IC slot.
@@ -565,7 +558,7 @@ fn get_prop_ic_with(
     obj: Value,
     instr_pc: u32,
     entered: Entered,
-    dest: Option<u8>,
+    dest: Option<u16>,
 ) -> OpResult {
     #[cfg(test)]
     crate::counters::count(crate::counters::Event::ReadMiss);
@@ -577,9 +570,13 @@ fn get_prop_ic_with(
     if let Some(id) = obj.as_string()
         && cache.atom == Atom::LENGTH
     {
-        // Replacing another entry here would discard it each time a site alternates between
-        // strings and arrays. The array entry already names `length`, so it serves both.
-        ic.once(vm, ShapeId::EMPTY, 0, pack_kind(IcKind::StringLength));
+        if super::ic::is_own(cache.aux()) {
+            let entry = make_entry(ShapeId::EMPTY, 0, pack_kind(IcKind::StringLength));
+            let next = add_pic_entry(vm, chunk, cache, entry);
+            ic.store(vm, next);
+        } else {
+            ic.once(vm, ShapeId::EMPTY, 0, pack_kind(IcKind::StringLength));
+        }
         let length = vm.heap.strings.len(id);
         return OpResult::Value(Value::from_number(f64::from(length)));
     }
@@ -643,7 +640,7 @@ pub(crate) fn set_prop_ic(
     let Some(frame) = vm.top_frame() else {
         return OpResult::Unhandled;
     };
-    let chunk = frame.chunk;
+    let chunk = frame.chunk();
     let ic_index = usize::from(decode_c(word));
     let Some(cache) = load_ic(vm, chunk, ic_index) else {
         return exception::throw(

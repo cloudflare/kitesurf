@@ -5,7 +5,6 @@
 //! ECMA-262 RegExp constructor, prototype accessors, and String match helpers.
 
 use std::ops::Range;
-use std::rc::Rc;
 
 use super::number::{is_construct_call, new_target_prototype};
 use super::reflect::bool_value;
@@ -15,9 +14,8 @@ use super::object::{define_data, set_function_meta};
 use super::proxy::{construct_function, is_callable_value as is_callable, is_constructor_value};
 use super::regexp_cache::{
     RegExpMatch, advance_string_index, alloc_regexp, escape_regexp_pattern, escape_regexp_source,
-    parse_regexp_flags_from_heap, regexp_flags_to_string,
+    parse_regexp_flags_from_heap,
 };
-use engine::CompiledPattern;
 use plain::{Part, Replacement, parts_of};
 use super::{
     FALSE, R, TRUE, alloc_proto, arg, err, fresh_object, make_array, make_array_owned, sval,
@@ -28,7 +26,7 @@ use crate::builtins::symbol::{
     SYMBOL_MATCH, SYMBOL_MATCH_ALL, SYMBOL_REPLACE, SYMBOL_SEARCH, SYMBOL_SPECIES, SYMBOL_SPLIT,
 };
 use crate::error::ErrorKind;
-use crate::heap::{ElementsKind, ObjectKind, RegExpData, SlabClass};
+use crate::heap::{CompiledHandle, ElementsKind, ObjectKind, RegExpData, SlabClass};
 use crate::host::HostHooks;
 use crate::parser::RegExpFlags as Flags;
 use crate::shape::{DictObject, PropertyFlags as PFlags};
@@ -38,14 +36,16 @@ use crate::vm::{NativeFnPtr as NFn, Vm, get_element, get_property, set_element, 
 
 mod backtrack;
 mod engine;
+mod fast_exec;
 mod iterator;
 mod legacy;
 mod literal;
 mod plain;
 mod split;
 
-pub(crate) use literal::replace_literal_shortcut;
-pub(crate) use plain::{exec_or_test_shortcut, match_text, replace_text, search_text};
+pub(crate) use fast_exec::{exec_or_test_shortcut, test_literal_direct};
+pub(crate) use literal::{replace_literal_direct, replace_literal_shortcut};
+pub(crate) use plain::{match_text, replace_text, search_text};
 pub(crate) use split::split_text;
 
 type H<'a> = &'a mut dyn HostHooks<Vm>;
@@ -245,8 +245,8 @@ fn add_getter(vm: &mut Vm, id: Oid, name: &str, func: NFn) {
     dict_put_atom(vm, id, atom, ACCESSOR, native);
 }
 
-fn compiled_for(vm: &mut Vm, source: Sid, flags: Flags) -> R<Rc<CompiledPattern>> {
-    engine::compile(vm, source, flags)
+fn compiled_for(vm: &mut Vm, source: Sid, flags: Flags) -> R<CompiledHandle> {
+    engine::compile_handle(vm, source, flags)
 }
 
 fn regexp_id(vm: &Vm, value: V) -> Option<Oid> {
@@ -257,19 +257,9 @@ fn regexp_id(vm: &Vm, value: V) -> Option<Oid> {
 
 fn regexp_data(vm: &Vm, value: V) -> R<(Oid, RegExpData, Flags)> {
     let id = regexp_id(vm, value).ok_or_else(|| type_err(BAD))?;
-    let raw = vm.heap.header(id).payload as u32;
-    let data = vm
-        .heap
-        .regexps
-        .get_raw(raw)
-        .copied()
-        .ok_or_else(|| type_err("invalid RegExp object"))?;
-    let flags = if data.flags_bits & RegExpData::PARSED != 0 {
-        Flags(data.flags_bits as u16)
-    } else {
-        parse_regexp_flags_from_heap(&vm.heap, data.flags)?
-    };
-    Ok((id, data, flags))
+    let header = vm.heap.header(id);
+    let data = header.regexp_data();
+    Ok((id, data, Flags(data.flags_bits)))
 }
 
 fn parse_flags(vm: &mut Vm, host: H<'_>, value: V) -> R<Flags> {
@@ -307,13 +297,19 @@ fn fresh(vm: &mut Vm, proto: Option<Oid>, class: SlabClass) -> V {
     V::from_object(id)
 }
 
-fn new_regexp(vm: &mut Vm, src: Sid, ftext: Sid, bits: Flags, proto: Option<Oid>) -> R<V> {
+fn new_regexp(
+    vm: &mut Vm,
+    src: Sid,
+    bits: Flags,
+    compiled: CompiledHandle,
+    proto: Option<Oid>,
+) -> R<V> {
     with_roots(vm, |vm| {
         vm.root_temp(sv(src));
-        vm.root_temp(sv(ftext));
-        let data = RegExpData::new(src, ftext, bits.0);
         let proto = proto.or(vm.intrinsics.regexp_proto);
-        Ok(V::from_object(alloc_regexp(vm, data, proto)))
+        Ok(V::from_object(alloc_regexp(
+            vm, src, bits.0, compiled, proto,
+        )))
     })
 }
 
@@ -362,10 +358,8 @@ fn regexp_ctor(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
         };
         vm.root_temp(sv(source));
         if let Some(value) = flags_value { bits = parse_flags(vm, host, value)?; }
-        let _ = compiled_for(vm, source, bits)?;
-        let canonical = regexp_flags_to_string(bits);
-        let canonical_id = vm.heap.strings.intern_latin1(canonical.as_bytes());
-        new_regexp(vm, source, canonical_id, bits, proto)
+        let compiled = compiled_for(vm, source, bits)?;
+        new_regexp(vm, source, bits, compiled, proto)
     })
 }
 
@@ -579,13 +573,21 @@ pub(super) fn build_match_array(vm: &mut Vm, host: H<'_>, input: Sid, matched: &
             Ok((id, groups))
         })?
     };
-    let mut elements = Vec::with_capacity(1 + matched.captures.len());
-    elements.push(slice_value(vm, input, &matched.range));
-    for capture in &matched.captures {
-        let value = capture.as_ref().map_or(V::UNDEFINED, |range| slice_value(vm, input, range));
-        elements.push(value);
-    }
-    let elements_id = vm.heap.alloc_elements(ElementsKind::PackedValues(elements));
+    let first = slice_value(vm, input, &matched.range);
+    let kind = if matched.captures.is_empty() {
+        ElementsKind::InlineValue(first)
+    } else {
+        let mut elements = Vec::with_capacity(1 + matched.captures.len());
+        elements.push(first);
+        for capture in &matched.captures {
+            let value = capture
+                .as_ref()
+                .map_or(V::UNDEFINED, |range| slice_value(vm, input, range));
+            elements.push(value);
+        }
+        ElementsKind::PackedValues(elements)
+    };
+    let elements_id = vm.heap.alloc_elements(kind);
     let mut header = vm.heap.header(id);
     header.elements = Some(elements_id);
     vm.heap.set_header(id, &header);
@@ -854,7 +856,7 @@ fn replacement_this(vm: &Vm, replace_value: V) -> V {
     let Some(id) = replace_value.as_object() else { return V::UNDEFINED; };
     let header = vm.heap.header(id);
     if header.kind != ObjectKind::Closure { return V::UNDEFINED; }
-    let Some(chunk) = vm.heap.closures.get_raw(header.payload as u32).and_then(|d| d.chunk) else { return V::UNDEFINED; };
+    let Some(chunk) = crate::vm::upvalue::closure_chunk(header) else { return V::UNDEFINED; };
     let Some(flags) = vm.chunks.get(chunk).and_then(|c| c.flags()) else { return V::UNDEFINED; };
     if flags.has(crate::compiler::bytecode::ChunkFlags::ARROW) || flags.has(crate::compiler::bytecode::ChunkFlags::STRICT) { return V::UNDEFINED; }
     vm.global_object.map_or(V::UNDEFINED, V::from_object)

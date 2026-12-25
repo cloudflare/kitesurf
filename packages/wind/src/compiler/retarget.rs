@@ -51,7 +51,8 @@ impl FuncCtx {
             let ext = decode_a(word);
             let low = (ExtOp::Pow as u8..=ExtOp::Pos as u8).contains(&ext);
             let high = (ExtOp::Eq as u8..=ExtOp::InstanceOf as u8).contains(&ext);
-            if !(low || high) || decode_bx(word) != u16::from(from) {
+            let mul_mod = ext == ExtOp::MulMod as u8;
+            if !(low || high || mul_mod) || decode_bx(word) != u16::from(from) {
                 return false;
             }
             self.code[pc] = encode_abx(Opcode::Ext, ext, u16::from(to));

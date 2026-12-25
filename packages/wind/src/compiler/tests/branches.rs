@@ -216,7 +216,8 @@ fn conditions_leave_no_value_in_a_register() {
         if let Some(body) = chunks.get(id).and_then(|chunk| chunk.as_resident())
             && atoms.resolve(body.name) == Some("f")
         {
-            words.clone_from(&body.code);
+            words.clear();
+            words.extend_from_slice(&body.code);
         }
     }
     let mut pc = 0;

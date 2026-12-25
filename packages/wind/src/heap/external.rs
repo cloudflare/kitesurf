@@ -4,10 +4,11 @@
 
 //! Buffers and views whose bytes live in the host.
 
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 use rustc_hash::FxHashSet;
 
+use crate::compiler::bytecode::{SourceText, WeakSourceText};
 use crate::host::HostHandle;
 use crate::value::ObjectId;
 use crate::SmallMap;
@@ -44,7 +45,7 @@ pub(crate) struct ExternalBinary {
     code: usize,
     /// Texts in `code` that the table of chunks has not been told of yet.
     /// A collection of the heap alone cannot reach that table.
-    texts: Vec<(Weak<str>, usize)>,
+    texts: Vec<(WeakSourceText, usize)>,
 }
 
 impl ExternalBinary {
@@ -65,6 +66,9 @@ impl ExternalBinary {
         self.wrappers * WRAPPER_BYTES
     }
 
+    pub(crate) fn has_host_objects(&self) -> bool {
+        self.wrappers > 0 || !self.buffers.is_empty() || !self.views.is_empty()
+    }
     pub(crate) fn add_wrapper(&mut self) {
         self.wrappers += 1;
     }
@@ -87,13 +91,13 @@ impl ExternalBinary {
 
     /// Counts the text of a dead string as code, which still refers to it. This comes before the
     /// next collection is planned, or a large text would make one due at once.
-    pub(crate) fn keep_text(&mut self, text: &Arc<str>) {
+    pub(crate) fn keep_text(&mut self, text: &SourceText) {
         self.bytes += text.len();
         self.code += text.len();
         self.texts.push((Arc::downgrade(text), text.len()));
     }
 
-    pub(crate) fn take_texts(&mut self) -> Vec<(Weak<str>, usize)> {
+    pub(crate) fn take_texts(&mut self) -> Vec<(WeakSourceText, usize)> {
         core::mem::take(&mut self.texts)
     }
 

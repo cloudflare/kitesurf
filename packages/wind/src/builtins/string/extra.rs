@@ -361,11 +361,103 @@ fn make_string_array(vm: &mut Vm, id: crate::value::ObjectId, parts: Vec<Value>)
     if parts.is_empty() {
         return Value::from_object(id);
     }
-    let elements = vm.heap.alloc_elements(ElementsKind::PackedValues(parts));
+    let kind = if parts.len() == 1 {
+        ElementsKind::InlineValue(parts[0])
+    } else {
+        ElementsKind::PackedValues(parts)
+    };
+    let elements = vm.heap.alloc_elements(kind);
     let mut header = vm.heap.header(id);
     header.elements = Some(elements);
     vm.heap.set_header(id, &header);
     Value::from_object(id)
+}
+
+#[inline(never)]
+fn finish_single_string_array(vm: &mut Vm, input: StringId, sep: StringId, lim: u32) -> Value {
+    let share = mark_split_seen(vm, input, sep, lim);
+    #[cfg(feature = "gc_zeal")]
+    let root_base = {
+        let base = vm.enter_roots();
+        vm.root_temp(sv(input));
+        vm.root_temp(sv(sep));
+        base
+    };
+    let array = if share {
+        let holder = alloc_shared_owner_empty(vm);
+        let elements = vm.heap.alloc_elements(ElementsKind::InlineValue(sv(input)));
+        let mut header = vm.heap.header(holder);
+        header.elements = Some(elements);
+        vm.heap.set_header(holder, &header);
+        let array = alloc_shared_array(vm, holder, elements);
+        insert_split(vm, input, sep, lim, holder, elements);
+        array
+    } else {
+        let id = fresh_object(
+            vm,
+            ObjectKind::Array,
+            SlabClass::Class0,
+            ShapeId::DENSE_ARRAY,
+            vm.intrinsics.array_proto,
+        );
+        let elements = vm.heap.alloc_elements(ElementsKind::InlineValue(sv(input)));
+        let mut header = vm.heap.header(id);
+        header.elements = Some(elements);
+        vm.heap.set_header(id, &header);
+        Value::from_object(id)
+    };
+    #[cfg(feature = "gc_zeal")]
+    vm.exit_roots(root_base);
+    array
+}
+
+#[inline(never)]
+fn split_multi_byte_latin1(
+    vm: &mut Vm,
+    input: StringId,
+    sep: StringId,
+    lim: u32,
+    input_len: u32,
+    sep_len: u32,
+) -> R<Option<Value>> {
+    let starts = {
+        let (hay, pat) = match vm.heap.strings.read_pair(input, sep) {
+            (Text::Latin1(hay), Text::Latin1(pat)) => (hay, pat),
+            _ => return Ok(None),
+        };
+        super::search::find_bytes_rare_starts(hay, pat, lim as usize)
+    };
+    if starts.is_empty() {
+        vm.charge_work(u64::from(input_len) + 1)?;
+        return Ok(Some(finish_single_string_array(vm, input, sep, lim)));
+    }
+    vm.charge_work(u64::from(input_len) + 1)?;
+    let share = mark_split_seen(vm, input, sep, lim);
+    #[cfg(feature = "gc_zeal")]
+    let root_base = {
+        let base = vm.enter_roots();
+        vm.root_temp(sv(input));
+        vm.root_temp(sv(sep));
+        base
+    };
+    let holder = alloc_shared_owner_empty(vm);
+    let mut parts: Vec<Value> = Vec::with_capacity((lim as usize).min(starts.len() + 1));
+    let mut from = 0u32;
+    for start in starts {
+        parts.push(sv(vm.heap.strings.slice(input, from, start - from)));
+        from = start + sep_len;
+    }
+    if parts.len() < lim as usize {
+        parts.push(sv(vm.heap.strings.slice(input, from, input_len - from)));
+    }
+    vm.charge_work(parts.len() as u64)?;
+    let (array, shared) = finish_split_array(vm, holder, parts, share);
+    if let Some((owner, elements)) = shared {
+        insert_split(vm, input, sep, lim, owner, elements);
+    }
+    #[cfg(feature = "gc_zeal")]
+    vm.exit_roots(root_base);
+    Ok(Some(array))
 }
 
 fn split_strings_fast(vm: &mut Vm, input: StringId, sep: StringId, lim: u32) -> R<Option<Value>> {
@@ -379,8 +471,17 @@ fn split_strings_fast(vm: &mut Vm, input: StringId, sep: StringId, lim: u32) -> 
         );
         return Ok(Some(make_string_array(vm, id, Vec::new())));
     }
-    if let Some(array) = split_cached(vm, input, sep, lim) {
+    let array = split_cached(vm, input, sep, lim);
+    if !array.is_empty() {
         return Ok(Some(array));
+    }
+    let (input_len, sep_len) = (vm.heap.strings.len(input), vm.heap.strings.len(sep));
+    if sep_len > input_len {
+        vm.charge_work(1)?;
+        return Ok(Some(finish_single_string_array(vm, input, sep, lim)));
+    }
+    if sep_len >= 2 {
+        return split_multi_byte_latin1(vm, input, sep, lim, input_len, sep_len);
     }
     let Some((needle, input_len)) = single_byte_sep(&vm.heap.strings, input, sep) else {
         return Ok(None);
@@ -405,12 +506,14 @@ fn split_strings_fast(vm: &mut Vm, input: StringId, sep: StringId, lim: u32) -> 
     Ok(Some(array))
 }
 
-/// Returns a copy-on-write array for a cached string split, or `None` on miss.
-/// Shared by `split_strings_fast` and `call_known` so `wasm-opt` keeps it out of `call_known`.
+/// Shared by `split_strings_fast` and `call_known_slot` so `wasm-opt` keeps it out of line.
+/// Returns `Value::EMPTY` on miss so callers avoid an `sret` shadow-stack frame.
 #[inline(never)]
-pub(crate) fn split_cached(vm: &mut Vm, input: StringId, sep: StringId, lim: u32) -> Option<Value> {
-    let (owner, elements) = find_split(vm, input, sep, lim)?;
-    Some(alloc_shared_array(vm, owner, elements))
+pub(crate) fn split_cached(vm: &mut Vm, input: StringId, sep: StringId, lim: u32) -> Value {
+    let Some((owner, elements)) = find_split(vm, input, sep, lim) else {
+        return Value::EMPTY;
+    };
+    alloc_shared_array(vm, owner, elements)
 }
 
 fn s_split(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
@@ -457,8 +560,11 @@ fn s_split(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value>
             return make_array_owned(vm, vec![input_value]);
         }
         let cacheable = limit.is_undefined() || limit.as_i32().is_some();
-        if cacheable && let Some(array) = split_cached(vm, input, separator_id, lim) {
-            return Ok(array);
+        if cacheable {
+            let array = split_cached(vm, input, separator_id, lim);
+            if !array.is_empty() {
+                return Ok(array);
+            }
         }
         vm.charge_work(u64::from(vm.heap.strings.len(input)))?;
         let share = cacheable && mark_split_seen(vm, input, separator_id, lim);

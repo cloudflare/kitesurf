@@ -11,10 +11,11 @@ use super::bits::BitSet;
 use super::parts::Parts;
 use super::trim::MIN_TRIM_BYTES;
 use crate::value::Value;
-
+mod pieces;
+pub(crate) use pieces::{ArenaSweep, PIECE};
 /// How much the buffers of an arena may gain before anything looks at the size of the heap. It is
 /// a fraction of what a small heap may gain between two collections.
-const UNNOTICED_BYTES: usize = 128 * 1024;
+pub(super) const UNNOTICED_BYTES: usize = 128 * 1024;
 
 /// Backing size at which `Arena::slots` switches from doubling to quarter steps.
 /// Keeps small arenas fast while avoiding huge unused tails and pinning moves in large heaps.
@@ -46,6 +47,18 @@ pub struct ArenaMut<'a, T: BufferBytes> {
     slot: &'a mut T,
     bytes: &'a mut usize,
     before: usize,
+}
+
+impl<'a, T: BufferBytes> ArenaMut<'a, T> {
+    #[inline(always)]
+    pub(super) fn new(slot: &'a mut T, bytes: &'a mut usize) -> Self {
+        let before = slot.buffer_bytes();
+        Self {
+            slot,
+            bytes,
+            before,
+        }
+    }
 }
 
 impl<T: BufferBytes> Deref for ArenaMut<'_, T> {
@@ -83,7 +96,7 @@ pub struct ArenaMutFixed<'a, T: BufferBytes> {
 
 impl<'a, T: BufferBytes> ArenaMutFixed<'a, T> {
     #[inline(always)]
-    fn new(slot: &'a mut T) -> Self {
+    pub(super) fn new(slot: &'a mut T) -> Self {
         Self {
             #[cfg(debug_assertions)]
             before: slot.buffer_bytes(),
@@ -353,8 +366,8 @@ impl<T: BufferBytes> Arena<T> {
         (self.slots.len() - 1) as u32
     }
 
-    /// Fires within 256 KiB of a growth >= 256 KiB for arenas written without `&mut Heap`,
-    /// so safe points and page refills make room before the list grows.
+    /// Fires when free room drops to at most an eighth of `old_bytes` (capped at 256 KiB),
+    /// so freshly grown arenas do not trigger redundant room requests or stale probes.
     #[inline]
     pub(crate) fn imminent_growth(&self) -> Option<(usize, usize, usize)> {
         let cap = self.slots.capacity();
@@ -363,7 +376,8 @@ impl<T: BufferBytes> Arena<T> {
             return None;
         }
         let free_slots = self.meta.unused + (cap - self.slots.len());
-        if free_slots.saturating_mul(Self::SLOT_BYTES) > ROOM_LOOKAHEAD_BYTES {
+        let lookahead = (old_bytes / 8).min(ROOM_LOOKAHEAD_BYTES);
+        if free_slots.saturating_mul(Self::SLOT_BYTES) > lookahead {
             return None;
         }
         let add = if old_bytes >= QUARTER_GROW_BYTES {
@@ -394,6 +408,55 @@ impl<T: BufferBytes> Arena<T> {
         (self.slots.len() - 1) as u32
     }
 
+    #[inline(always)]
+    fn pop_free(&mut self) -> Option<(u32, &mut Option<T>)> {
+        let last = self.meta.unused.checked_sub(1)?;
+        let raw = *self.meta.free.get(last)?;
+        let slot = self.slots.get_mut(raw as usize)?;
+        self.meta.unused = last;
+        Some((raw, slot))
+    }
+    #[inline(always)]
+    pub(crate) fn alloc_with_fallback(
+        &mut self,
+        value: T,
+        bytes: usize,
+        has_fallback: bool,
+        fallback: impl FnOnce(&mut Self),
+    ) -> u32 {
+        self.meta.bytes += bytes + Self::SLOT_BYTES;
+        if let Some((raw, slot)) = self.pop_free() {
+            *slot = Some(value);
+            return raw;
+        }
+        if has_fallback {
+            return self.alloc_fallback_slow(value, fallback);
+        }
+        if self.slots.len() == self.slots.capacity() {
+            return self.push_slot_cold(value);
+        }
+        self.slots.push(Some(value));
+        (self.slots.len() - 1) as u32
+    }
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
+    fn alloc_fallback_slow(&mut self, value: T, fallback: impl FnOnce(&mut Self)) -> u32 {
+        fallback(self);
+        if let Some((raw, slot)) = self.pop_free() {
+            *slot = Some(value);
+            return raw;
+        }
+        if self.slots.len() == self.slots.capacity() {
+            return self.push_slot_cold(value);
+        }
+        self.slots.push(Some(value));
+        (self.slots.len() - 1) as u32
+    }
+    pub(crate) fn buffer_bytes_with_pending(&self, free_pending: usize) -> usize {
+        let live = (self.slots.len() - 1).saturating_sub(self.meta.unused + free_pending);
+        self.meta.bytes.saturating_sub(live * Self::SLOT_BYTES)
+    }
     /// Allocates a slot and returns its nonzero one-based index.
     pub fn alloc_id(&mut self, value: T) -> core::num::NonZeroU32 {
         let raw = self.alloc_raw(value);
@@ -406,10 +469,15 @@ impl<T: BufferBytes> Arena<T> {
         self.slots.get(raw as usize)?.as_ref()
     }
 
+    #[inline(always)]
+    pub(crate) fn slots_slice(&self) -> &[Option<T>] {
+        &self.slots
+    }
+
     /// The caller has to call `note_write` itself when it stores something that the collector
     /// has to know about.
     #[inline(always)]
-    pub(super) fn slot_mut(&mut self, raw: u32) -> Option<&mut T> {
+    pub(crate) fn slot_mut(&mut self, raw: u32) -> Option<&mut T> {
         self.slots.get_mut(raw as usize)?.as_mut()
     }
 
@@ -552,6 +620,25 @@ impl<T: BufferBytes> Arena<T> {
         Some(value)
     }
 
+    /// Drops a slot that an object owns in place without moving `T` out to the caller.
+    /// Avoids unaligned stack copies when sweeping dead 16-byte `ElementsKind` slots.
+    #[inline(always)]
+    pub fn drop_raw(&mut self, raw: u32) {
+        let Some(slot) = self.slots.get_mut(raw as usize) else {
+            return;
+        };
+        let Some(value) = slot.as_ref() else {
+            return;
+        };
+        let bytes = value.buffer_bytes() + Self::SLOT_BYTES;
+        *slot = None;
+        self.meta.bytes = self.meta.bytes.saturating_sub(bytes);
+        self.meta.clean.remove(raw);
+        self.meta.free.truncate(self.meta.unused);
+        self.meta.free.push(raw);
+        self.meta.unused = self.meta.free.len();
+    }
+
     /// Prepares for a collection and passes on what was written since the last one. A slot can
     /// have a new owner by now, but then it only refers to what was alive after that write.
     pub(crate) fn begin_collection(&mut self, full: bool, mut revisit: impl FnMut(u32, &T)) {
@@ -583,6 +670,16 @@ impl<T: BufferBytes> Arena<T> {
     #[inline]
     pub(crate) fn is_clean(&self, raw: u32) -> bool {
         self.meta.clean.contains(raw)
+    }
+
+    #[inline(always)]
+    pub(crate) fn clean_words_mut(&mut self) -> &mut [u64] {
+        self.meta.clean.words_mut()
+    }
+
+    #[inline(always)]
+    pub(crate) fn mark_parts(&mut self) -> (&mut [u64], &[Option<T>]) {
+        (self.meta.clean.words_mut(), self.slots.as_slice())
     }
 
     /// Changes a value for the collector, which does not add references that it has not seen.

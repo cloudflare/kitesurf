@@ -10,7 +10,7 @@ use crate::host::HostHooks;
 use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 use super::fast_ops::{append_array_element, overwrite_array_element, set_lone_element};
 use super::frame::CallFrame;
-use super::{exception, ops, OpResult, Vm};
+use super::{exception, ops, slot, OpResult, Vm};
 type Host<'a> = &'a mut dyn HostHooks<Vm>;
 type Op = OpResult;
 #[inline]
@@ -47,21 +47,23 @@ impl Resume {
     /// inside `vm.frames` do not have to copy the 40-byte `CallFrame` first.
     #[inline(always)]
     pub(super) fn at_regs(regs: *mut Value, frame: &CallFrame) -> Self {
-        super::slot::set_active_frame(frame.body, frame.upvals, frame.upvals_len);
-        let pin = Pin {
-            regs: regs.wrapping_add(frame.reg_base as usize),
-        };
-        let pc = pin.address(frame.pc);
+        let (ptrs, pc_upvals) = (frame.ptrs(), frame.pc_upvals());
+        let regs = regs.wrapping_add(frame.reg_base() as usize);
+        let pin = Pin { regs };
+        slot::set_active_body(ptrs.body());
+        let code = pin.body().code.as_ptr();
+        let (upvals, upvals_len) = (ptrs.upvals(), (pc_upvals >> 32) as u32);
+        slot::set_active_rest(code.expose_provenance(), upvals, upvals_len);
+        let pc = code.wrapping_add(pc_upvals as u32 as usize);
         Self { pin, pc }
     }
     /// Continues in `frame` at a cached code address, skipping the body's code pointer read.
     /// Only for newly pushed frames whose `pc` is zero.
     #[inline(always)]
     pub(super) fn at_code(vm: &mut Vm, frame: &CallFrame, code: usize) -> Self {
-        super::slot::set_active_frame(frame.body, frame.upvals, frame.upvals_len);
-        let pin = Pin {
-            regs: vm.regs.as_mut_ptr().wrapping_add(frame.reg_base as usize),
-        };
+        slot::set_active_frame(frame.body(), code, frame.upvals(), frame.upvals_len());
+        let regs = vm.regs.as_mut_ptr().wrapping_add(frame.reg_base() as usize);
+        let pin = Pin { regs };
         let pc = core::ptr::with_exposed_provenance(code);
         Self { pin, pc }
     }
@@ -70,8 +72,8 @@ impl Resume {
     #[inline(always)]
     pub(super) fn top(vm: &mut Vm) -> Option<Self> {
         let frame = vm.frames.last().copied()?;
-        if frame.body == 0 {
-            super::exception::fetch_error(vm, frame.chunk, frame.pc);
+        if frame.body() == 0 {
+            super::exception::fetch_error(vm, frame.chunk(), frame.pc());
             return None;
         }
         Some(Self::at(vm, &frame))
@@ -90,13 +92,13 @@ impl Pin {
     /// the loop by their addresses, which spares it the start of the code.
     #[inline(always)]
     pub(super) fn address(self, index: u32) -> *const u32 {
-        self.body().code.as_ptr().wrapping_add(index as usize)
+        core::ptr::with_exposed_provenance::<u32>(slot::active_code()).wrapping_add(index as usize)
     }
     /// The number of the instruction at `pc`. Calls keep it in the frame, and helpers that can
     /// throw look for a handler with it.
     #[inline(always)]
     pub(super) fn index(self, pc: *const u32) -> u32 {
-        let start = self.body().code.as_ptr().addr();
+        let start = slot::active_code();
         (pc.addr().wrapping_sub(start) / size_of::<u32>()) as u32
     }
     #[inline(always)]
@@ -112,11 +114,8 @@ impl Pin {
         unsafe { *self.regs.add(index) = value }
     }
     #[inline(always)]
-    fn body<'a>(self) -> &'a ChunkBody {
-        let ptr: *const ChunkBody = core::ptr::with_exposed_provenance(super::slot::active_body());
-        // SAFETY: the address comes from an active frame. evict_chunk spares those, and
-        // lazy_op renews the frame of the stub it replaces, which is the only one of it.
-        unsafe { &*ptr }
+    pub(super) fn body<'a>(self) -> &'a ChunkBody {
+        active_chunk_body()
     }
     #[inline(always)]
     pub(super) fn const_at(self, index: usize) -> Value {
@@ -139,6 +138,12 @@ impl Pin {
         // fixed while resident; verify_chunk bounds every IC index.
         unsafe { &*self.body().ics.as_ptr().add(usize::from(index)) }
     }
+}
+#[inline(always)]
+pub(super) fn active_chunk_body<'a>() -> &'a ChunkBody {
+    // SAFETY: the address comes from an active frame. evict_chunk spares those, and
+    // lazy_op renews the frame of the stub it replaces, which is the only one of it.
+    unsafe { &*core::ptr::with_exposed_provenance(super::slot::active_body()) }
 }
 /// The cells of all objects. The loop does not keep their address: V8 would put it on the stack,
 /// and taking it from there costs as much as reading it from `vm`.
@@ -174,7 +179,7 @@ pub(super) fn fast_get_elem_index(vm: &Vm, obj: Value, index: u32) -> Option<Val
     if kind == ObjectKind::TypedArray as u64 {
         // SAFETY: same object cell as above; payload word lies in the header.
         let payload = unsafe { *cells.add((base + 2) as usize) };
-        return typed_get_fast(vm, payload, (word3 >> 32) as u32, index);
+        return typed_get_fast(vm, payload, index);
     }
     let elements_raw = word1 as u32;
     if elements_raw == 0 || kind == ObjectKind::Host as u64 {
@@ -188,10 +193,8 @@ pub(super) fn fast_get_elem_index(vm: &Vm, obj: Value, index: u32) -> Option<Val
         Value::from_i32(*data.get(index as usize)?)
     } else if let ElementsKind::PackedValues(data) = kind {
         *data.get(index as usize)?
-    } else if let ElementsKind::Sparse(map) = kind {
-        *map.get(&index)?
     } else {
-        return None;
+        return kind.get_unusual(index);
     };
     if value.is_empty() { None } else { Some(value) }
 }
@@ -222,7 +225,7 @@ pub(super) fn fast_set_elem_index(
     if kind == ObjectKind::TypedArray as u64 {
         // SAFETY: same object cell as above; payload word lies in the header.
         let payload = unsafe { *cells.add((base + 2) as usize) };
-        return typed_set_fast(vm, payload, (word3 >> 32) as u32, index, value);
+        return typed_set_fast(vm, payload, index, value);
     }
     let elements_raw = word1 as u32;
     if kind == ObjectKind::Array as u64 {
@@ -270,54 +273,54 @@ fn load_chunk<const N: usize>(bytes: &[u8], index: u32) -> Option<[u8; N]> {
 }
 
 #[inline(always)]
-fn store_chunk<const N: usize>(bytes: &mut [u8], index: u32, element: [u8; N]) -> Option<()> {
-    *bytes.as_chunks_mut::<N>().0.get_mut(index as usize)? = element;
-    Some(())
+fn store_chunk<const N: usize>(bytes: &mut [u8], index: u32, element: [u8; N]) {
+    if let Some(slot) = bytes.as_chunks_mut::<N>().0.get_mut(index as usize) {
+        *slot = element;
+    }
+}
+
+macro_rules! chunk_or_undef {
+    ($bytes:expr, $index:expr) => {
+        match load_chunk($bytes, $index) {
+            Some(raw) => raw,
+            None => return Some(Value::UNDEFINED),
+        }
+    };
 }
 
 #[inline(always)]
-fn typed_get_fast(vm: &Vm, payload_word: u64, length: u32, index: u32) -> Option<Value> {
+fn typed_get_fast(vm: &Vm, payload_word: u64, index: u32) -> Option<Value> {
     let fast = (payload_word >> 32) as u32;
     if fast == 0 {
         let value = typed_get_view(vm, payload_word as u32, index);
         return (!value.is_empty()).then_some(value);
     }
-    if index >= length {
-        return ((fast & 0xF) as u8 <= realm::TYPED_FLOAT64).then_some(Value::UNDEFINED);
-    }
-    let bytes = vm.heap.array_buffers.get_raw(fast >> 4)?.owned()?;
+    let bytes = vm.heap.array_buffers.bytes_raw(fast >> 4)?;
     Some(match (fast & 0xF) as u8 {
         realm::TYPED_INT8 => {
-            Value::from_i32(i32::from(i8::from_le_bytes(load_chunk(bytes, index)?)))
+            Value::from_i32(i32::from(i8::from_le_bytes(chunk_or_undef!(bytes, index))))
         }
         realm::TYPED_UINT8 | realm::TYPED_UINT8_CLAMPED => {
-            Value::from_i32(i32::from(u8::from_le_bytes(load_chunk(bytes, index)?)))
+            Value::from_i32(i32::from(u8::from_le_bytes(chunk_or_undef!(bytes, index))))
         }
         realm::TYPED_INT16 => {
-            Value::from_i32(i32::from(i16::from_le_bytes(load_chunk(bytes, index)?)))
+            Value::from_i32(i32::from(i16::from_le_bytes(chunk_or_undef!(bytes, index))))
         }
         realm::TYPED_UINT16 => {
-            Value::from_i32(i32::from(u16::from_le_bytes(load_chunk(bytes, index)?)))
+            Value::from_i32(i32::from(u16::from_le_bytes(chunk_or_undef!(bytes, index))))
         }
-        realm::TYPED_INT32 => Value::from_i32(i32::from_le_bytes(load_chunk(bytes, index)?)),
-        realm::TYPED_UINT32 => Value::from_u32(u32::from_le_bytes(load_chunk(bytes, index)?)),
+        realm::TYPED_INT32 => Value::from_i32(i32::from_le_bytes(chunk_or_undef!(bytes, index))),
+        realm::TYPED_UINT32 => Value::from_u32(u32::from_le_bytes(chunk_or_undef!(bytes, index))),
         realm::TYPED_FLOAT32 => {
-            let raw = f32::from_le_bytes(load_chunk(bytes, index)?);
-            Value::from_number(f64::from(raw))
+            Value::from_number(f64::from(f32::from_le_bytes(chunk_or_undef!(bytes, index))))
         }
-        realm::TYPED_FLOAT64 => Value::from_f64(f64::from_le_bytes(load_chunk(bytes, index)?)),
+        realm::TYPED_FLOAT64 => Value::from_f64(f64::from_le_bytes(chunk_or_undef!(bytes, index))),
         _ => return None,
     })
 }
 
 #[inline(always)]
-fn typed_set_fast(
-    vm: &mut Vm,
-    payload_word: u64,
-    length: u32,
-    index: u32,
-    value: Value,
-) -> Option<bool> {
+fn typed_set_fast(vm: &mut Vm, payload_word: u64, index: u32, value: Value) -> Option<bool> {
     let fast = (payload_word >> 32) as u32;
     if fast == 0 {
         return match typed_set_view(vm, payload_word as u32, index, value) {
@@ -331,32 +334,31 @@ fn typed_set_fast(
     if !(value.is_i32() || (is_float && value.is_f64())) {
         return None;
     }
-    if index >= length {
-        return (kind <= realm::TYPED_FLOAT64).then_some(true);
-    }
-    let mut data = vm.heap.array_buffers.get_raw_mut_same_bytes(fast >> 4)?;
-    let bytes = data.owned_mut()?.as_mut_slice();
-    let int = value.as_i32().unwrap_or(0);
+    let bytes = vm.heap.array_buffers.bytes_raw_mut(fast >> 4)?;
     match kind {
         realm::TYPED_INT8 | realm::TYPED_UINT8 => {
-            store_chunk(bytes, index, (int as u8).to_le_bytes())?;
+            store_chunk(bytes, index, (value.as_i32_unchecked() as u8).to_le_bytes());
         }
         realm::TYPED_UINT8_CLAMPED => {
-            store_chunk(bytes, index, (int.clamp(0, 255) as u8).to_le_bytes())?;
+            let clamped = value.as_i32_unchecked().clamp(0, 255) as u8;
+            store_chunk(bytes, index, clamped.to_le_bytes());
         }
         realm::TYPED_INT16 | realm::TYPED_UINT16 => {
-            store_chunk(bytes, index, (int as u16).to_le_bytes())?;
+            let raw = (value.as_i32_unchecked() as u16).to_le_bytes();
+            store_chunk(bytes, index, raw);
         }
         realm::TYPED_INT32 | realm::TYPED_UINT32 => {
-            store_chunk(bytes, index, int.to_le_bytes())?;
+            store_chunk(bytes, index, value.as_i32_unchecked().to_le_bytes());
         }
         realm::TYPED_FLOAT32 => {
-            let number = value.as_number_unchecked();
-            store_chunk(bytes, index, (number as f32).to_le_bytes())?;
+            store_chunk(
+                bytes,
+                index,
+                (value.as_number_unchecked() as f32).to_le_bytes(),
+            );
         }
         realm::TYPED_FLOAT64 => {
-            let number = value.as_number_unchecked();
-            store_chunk(bytes, index, number.to_le_bytes())?;
+            store_chunk(bytes, index, value.as_number_unchecked().to_le_bytes());
         }
         _ => return None,
     }
@@ -423,7 +425,7 @@ fn typed_set_view_inner(vm: &mut Vm, payload: u32, index: u32, value: Value) -> 
         return Some(true);
     }
     let mut data = vm.heap.array_buffers.get_raw_mut_same_bytes(view.data)?;
-    let bytes = data.owned_mut()?.as_mut_slice();
+    let bytes = data.owned_mut()?;
     let int = value.as_i32().unwrap_or(0);
     match view.kind {
         realm::TYPED_INT8 | realm::TYPED_UINT8 => {
@@ -718,6 +720,12 @@ pub(super) fn strict_eq_fast(left: Value, right: Value) -> Option<bool> {
     {
         return Some(a == b);
     }
+    // Numbers are already handled; among other tags only TAG_STRING (0xFFFA) and
+    // TAG_BIGINT (0xFFFC) have bit 48 clear, so any other unequal pair is false.
+    const TAG_BIT: u64 = 1 << 48;
+    if ((left.to_bits() ^ right.to_bits()) | (left.to_bits() & TAG_BIT)) >= TAG_BIT {
+        return Some(false);
+    }
     None
 }
 #[inline(always)]
@@ -728,15 +736,8 @@ pub(super) fn ext_ordered_opcode(op_byte: u8) -> Opcode {
     }
 }
 #[inline(always)]
-pub(super) fn ext_strict_not_eq(vm: &Vm, left: Value, right: Value) -> Option<bool> {
-    if left.is_string() && right.is_string() && left.to_bits() != right.to_bits() {
-        return None;
-    }
-    let equal = match strict_eq_fast(left, right) {
-        Some(equal) => equal,
-        None => ops::strict_eq_value(vm, left, right),
-    };
-    Some(!equal)
+pub(super) fn ext_strict_not_eq(left: Value, right: Value) -> Option<bool> {
+    strict_eq_fast(left, right).map(|equal| !equal)
 }
 #[inline(always)]
 pub(super) fn fast_read_upval(_pin: Pin, vm: &Vm, index: usize) -> Option<Value> {
@@ -980,7 +981,7 @@ pub(super) fn backward_slow(
     if (yields || moved)
         && let Some(frame) = vm.frames.last_mut()
     {
-        frame.pc = target;
+        frame.set_pc(target);
     }
     if yields {
         vm.tier_up.lengthen();
@@ -992,7 +993,6 @@ pub(super) fn backward_slow(
     }
     BackwardOutcome::Continue
 }
-
 #[cfg(test)]
 #[path = "float_path_tests.rs"]
 mod float_path_tests;

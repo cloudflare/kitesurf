@@ -14,6 +14,8 @@ use crate::vm::Vm;
 use crate::vm::ops::string_compare_work;
 
 mod search;
+#[cfg(test)]
+mod search_tests;
 pub(crate) use search::{
     DenseHit, search_dense_fwd, search_dense_rev, search_shortcut_fwd, search_shortcut_rev,
 };
@@ -55,6 +57,11 @@ pub fn sort_default_lex(elements: &mut ElementsKind, vm: &mut Vm) -> Result<bool
             sort_with_keys(data, &keys, vm)?;
             Ok(true)
         }
+        ElementsKind::InlineValue(_) => Ok(true),
+        ElementsKind::InlineI32 { .. } => {
+            elements.materialize_vec();
+            sort_default_lex(elements, vm)
+        }
         ElementsKind::Sparse(_) => Ok(false),
     }
 }
@@ -67,6 +74,10 @@ pub fn reverse_dense(elements: &mut ElementsKind) -> bool {
         ElementsKind::PackedI32(data) => reverse_slice(data),
         ElementsKind::PackedF64(data) => reverse_slice(data),
         ElementsKind::PackedValues(data) => reverse_slice(data),
+        ElementsKind::InlineValue(_) => true,
+        ElementsKind::InlineI32 { len, data } => {
+            reverse_slice(&mut data[..usize::from(*len).min(3)])
+        }
     }
 }
 
@@ -79,6 +90,7 @@ pub fn fill_dense(elements: &mut ElementsKind, start: u32, end: u32, value: Valu
     if begin >= finish {
         return !matches!(elements, ElementsKind::Sparse(_));
     }
+    elements.materialize_vec();
     match elements {
         ElementsKind::Empty => true,
         ElementsKind::Sparse(_) => false,
@@ -110,6 +122,7 @@ pub fn fill_dense(elements: &mut ElementsKind, start: u32, end: u32, value: Valu
             data[begin..finish].fill(value);
             true
         }
+        ElementsKind::InlineI32 { .. } | ElementsKind::InlineValue(_) => unreachable!(),
     }
 }
 
@@ -130,6 +143,13 @@ pub fn copy_within_dense(elements: &mut ElementsKind, from: u32, to: u32, count:
         ElementsKind::PackedI32(data) => copy_slice(data, source, target, length),
         ElementsKind::PackedF64(data) => copy_slice(data, source, target, length),
         ElementsKind::PackedValues(data) => copy_slice(data, source, target, length),
+        ElementsKind::InlineI32 { len, data } => copy_slice(
+            &mut data[..usize::from(*len).min(3)],
+            source,
+            target,
+            length,
+        ),
+        ElementsKind::InlineValue(_) => true,
     }
 }
 
@@ -145,6 +165,23 @@ pub fn slice_dense(elements: &ElementsKind, start: u32, end: u32) -> Option<Elem
         ElementsKind::PackedI32(data) => Some(ElementsKind::PackedI32(data[lo..hi].to_vec())),
         ElementsKind::PackedF64(data) => Some(ElementsKind::PackedF64(data[lo..hi].to_vec())),
         ElementsKind::PackedValues(data) => Some(ElementsKind::PackedValues(data[lo..hi].to_vec())),
+        ElementsKind::InlineI32 { len, data } => {
+            let sliced = &ElementsKind::inline_i32_slice(*len, data)[lo..hi];
+            if sliced.is_empty() {
+                return Some(ElementsKind::Empty);
+            }
+            let mut out = [0; 3];
+            out[..sliced.len()].copy_from_slice(sliced);
+            Some(ElementsKind::InlineI32 {
+                len: sliced.len() as u8,
+                data: out,
+            })
+        }
+        ElementsKind::InlineValue(v) => Some(if lo == hi {
+            ElementsKind::Empty
+        } else {
+            ElementsKind::InlineValue(*v)
+        }),
     }
 }
 
@@ -178,6 +215,21 @@ pub fn pop_dense(elements: &mut ElementsKind) -> Option<Value> {
         ElementsKind::PackedI32(data) => data.pop().map(Value::from_i32),
         ElementsKind::PackedF64(data) => data.pop().map(Value::from_f64),
         ElementsKind::PackedValues(data) => data.pop().map(hole_to_undefined),
+        ElementsKind::InlineI32 { len, data } => {
+            let count = usize::from(*len);
+            let value = *data.get(count.checked_sub(1)?)?;
+            if count == 1 {
+                *elements = ElementsKind::Empty;
+            } else {
+                *len = (count - 1) as u8;
+            }
+            Some(Value::from_i32(value))
+        }
+        ElementsKind::InlineValue(v) => {
+            let value = *v;
+            *elements = ElementsKind::Empty;
+            Some(value)
+        }
     }
 }
 
@@ -188,6 +240,22 @@ pub fn shift_dense(elements: &mut ElementsKind) -> Option<Value> {
         ElementsKind::PackedI32(data) => take_first(data).map(Value::from_i32),
         ElementsKind::PackedF64(data) => take_first(data).map(Value::from_f64),
         ElementsKind::PackedValues(data) => take_first(data).map(hole_to_undefined),
+        ElementsKind::InlineI32 { len, data } => {
+            let n = usize::from(*len).min(3);
+            let first = Value::from_i32(*data.first()?);
+            if n <= 1 {
+                *elements = ElementsKind::Empty;
+            } else {
+                data.copy_within(1..n, 0);
+                *len = (n - 1) as u8;
+            }
+            Some(first)
+        }
+        ElementsKind::InlineValue(v) => {
+            let value = *v;
+            *elements = ElementsKind::Empty;
+            Some(value)
+        }
     }
 }
 
@@ -214,6 +282,7 @@ pub fn splice_dense(
     let end = begin.saturating_add(delete_count).min(len);
     let begin = begin as usize;
     let end = end as usize;
+    elements.materialize_vec();
     match elements {
         ElementsKind::Sparse(_) => None,
         ElementsKind::Empty => {
@@ -256,6 +325,7 @@ pub fn splice_dense(
             drop(data.splice(begin..end, items.iter().copied()));
             Some(deleted)
         }
+        ElementsKind::InlineI32 { .. } | ElementsKind::InlineValue(_) => unreachable!(),
     }
 }
 
@@ -336,6 +406,26 @@ fn owned_len(text: &str) -> u32 {
     u32::try_from(text.len()).unwrap_or(u32::MAX)
 }
 
+fn string_len(strings: &StringArena, id: StringId) -> u32 {
+    string_view(strings, id).map_or_else(|| strings.len(id), view_len)
+}
+
+fn compare_str_owned(strings: &StringArena, id: StringId, owned: &str) -> Ordering {
+    if let Some(view) = string_view(strings, id) {
+        return compare_views(view, StrView::Latin1(owned.as_bytes()));
+    }
+    if owned.is_ascii()
+        && let Some(crate::string::Text::Wide(wide)) = strings.text(id)
+    {
+        return wide.cmp_latin1(owned.as_bytes());
+    }
+    strings
+        .code_units(id)
+        .iter()
+        .copied()
+        .cmp(owned.encode_utf16())
+}
+
 fn compare_lex_keys(left: &SortKey, right: &SortKey, vm: &mut Vm) -> Result<Ordering, JsError> {
     let left_rank = left.rank();
     let right_rank = right.rank();
@@ -349,17 +439,13 @@ fn compare_lex_keys(left: &SortKey, right: &SortKey, vm: &mut Vm) -> Result<Orde
                 if a == b {
                     return Ok(Ordering::Equal);
                 }
-                let left_view = string_view(strings, *a);
-                let right_view = string_view(strings, *b);
-                string_compare_work(view_len(left_view), view_len(right_view))
+                string_compare_work(string_len(strings, *a), string_len(strings, *b))
             }
             (SortKey::Str(a), SortKey::Owned(b)) => {
-                let left_view = string_view(strings, *a);
-                string_compare_work(view_len(left_view), owned_len(b))
+                string_compare_work(string_len(strings, *a), owned_len(b))
             }
             (SortKey::Owned(a), SortKey::Str(b)) => {
-                let right_view = string_view(strings, *b);
-                string_compare_work(owned_len(a), view_len(right_view))
+                string_compare_work(owned_len(a), string_len(strings, *b))
             }
             (SortKey::Owned(a), SortKey::Owned(b)) => {
                 if a == b {
@@ -375,15 +461,9 @@ fn compare_lex_keys(left: &SortKey, right: &SortKey, vm: &mut Vm) -> Result<Orde
     }
     let strings = &vm.heap.strings;
     Ok(match (left, right) {
-        (SortKey::Str(a), SortKey::Str(b)) => {
-            compare_views(string_view(strings, *a), string_view(strings, *b))
-        }
-        (SortKey::Str(a), SortKey::Owned(b)) => {
-            compare_views(string_view(strings, *a), StrView::Latin1(b.as_bytes()))
-        }
-        (SortKey::Owned(a), SortKey::Str(b)) => {
-            compare_views(StrView::Latin1(a.as_bytes()), string_view(strings, *b))
-        }
+        (SortKey::Str(a), SortKey::Str(b)) => str_cmp(strings, *a, *b),
+        (SortKey::Str(a), SortKey::Owned(b)) => compare_str_owned(strings, *a, b),
+        (SortKey::Owned(a), SortKey::Str(b)) => compare_str_owned(strings, *b, a).reverse(),
         (SortKey::Owned(a), SortKey::Owned(b)) => a.as_bytes().cmp(b.as_bytes()),
         _ => Ordering::Equal,
     })
@@ -457,22 +537,22 @@ const fn build_static_latin1() -> [u8; 128] {
 
 const STATIC_LATIN1: [u8; 128] = build_static_latin1();
 
-fn string_view(strings: &StringArena, id: StringId) -> StrView<'_> {
+fn string_view(strings: &StringArena, id: StringId) -> Option<StrView<'_>> {
     if !id.is_gc_managed() {
         if id.0 == 0 || id.0 > 128 {
-            return StrView::Latin1(&[]);
+            return Some(StrView::Latin1(&[]));
         }
         let index = (id.0 - 1) as usize;
-        return StrView::Latin1(&STATIC_LATIN1[index..=index]);
+        return Some(StrView::Latin1(&STATIC_LATIN1[index..=index]));
     }
     match strings.get(id).map(|data| &data.kind) {
-        Some(StringKind::Ascii(text)) => StrView::Latin1(text.as_bytes()),
-        Some(StringKind::Slice { parent, start, .. }) if *parent == StringId::EMPTY => {
-            StrView::Latin1(strings.shared_text(*start).map_or(&[], str::as_bytes))
-        }
-        Some(StringKind::Latin1(bytes)) => StrView::Latin1(bytes),
-        Some(StringKind::Utf16(units)) => StrView::Utf16(units),
-        _ => StrView::Latin1(&[]),
+        Some(StringKind::Ascii(text)) => Some(StrView::Latin1(text.as_bytes())),
+        Some(StringKind::Slice { parent, start, .. }) if *parent == StringId::EMPTY => Some(
+            StrView::Latin1(strings.shared_text(*start).map_or(&[], str::as_bytes)),
+        ),
+        Some(StringKind::Latin1(bytes)) => Some(StrView::Latin1(bytes)),
+        Some(StringKind::Utf16(units)) => Some(StrView::Utf16(units)),
+        _ => None,
     }
 }
 
@@ -487,7 +567,10 @@ fn compare_views(left: StrView<'_>, right: StrView<'_>) -> Ordering {
 
 /// Compares flattened string handles by UTF-16 code units, matching JS `<`.
 pub(crate) fn str_cmp(strings: &StringArena, left: StringId, right: StringId) -> Ordering {
-    compare_views(string_view(strings, left), string_view(strings, right))
+    match (string_view(strings, left), string_view(strings, right)) {
+        (Some(left_view), Some(right_view)) => compare_views(left_view, right_view),
+        _ => strings.compare(left, right),
+    }
 }
 
 fn compare_latin1_utf16(latin1: &[u8], utf16: &[u16]) -> Ordering {
@@ -574,6 +657,32 @@ pub(crate) fn kind_from_values(values: &[Value]) -> ElementsKind {
     if values.is_empty() {
         return ElementsKind::Empty;
     }
+    match values {
+        [a] if a.is_i32() => {
+            return ElementsKind::InlineI32 {
+                len: 1,
+                data: [a.as_i32_unchecked(), 0, 0],
+            };
+        }
+        [a] if !a.is_empty() => return ElementsKind::InlineValue(*a),
+        [a, b] if a.is_i32() && b.is_i32() => {
+            return ElementsKind::InlineI32 {
+                len: 2,
+                data: [a.as_i32_unchecked(), b.as_i32_unchecked(), 0],
+            };
+        }
+        [a, b, c] if a.is_i32() && b.is_i32() && c.is_i32() => {
+            return ElementsKind::InlineI32 {
+                len: 3,
+                data: [
+                    a.as_i32_unchecked(),
+                    b.as_i32_unchecked(),
+                    c.as_i32_unchecked(),
+                ],
+            };
+        }
+        _ => {}
+    }
     if values.iter().all(|value| value.is_i32()) {
         let data = values
             .iter()
@@ -645,6 +754,9 @@ mod tests {
     fn assert_i32(elements: &ElementsKind, expected: &[i32]) {
         match elements {
             ElementsKind::PackedI32(data) => assert_eq!(data, expected),
+            ElementsKind::InlineI32 { len, data } => {
+                assert_eq!(ElementsKind::inline_i32_slice(*len, data), expected)
+            }
             other => panic!("expected PackedI32, got {other:?}"),
         }
     }
@@ -659,6 +771,9 @@ mod tests {
     fn assert_values(elements: &ElementsKind, expected: &[Value]) {
         match elements {
             ElementsKind::PackedValues(data) => assert_eq!(data, expected),
+            ElementsKind::InlineValue(value) => {
+                assert_eq!(core::slice::from_ref(value), expected)
+            }
             other => panic!("expected PackedValues, got {other:?}"),
         }
     }

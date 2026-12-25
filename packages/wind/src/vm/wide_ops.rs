@@ -4,12 +4,14 @@
 
 //! 32-bit constant loads and register-sourced regular expressions.
 
+use crate::builtins::regexp_cache::alloc_regexp;
+use crate::compiler::bytecode::{REGEXP_REPLACE_LIT, REGEXP_TEST_LIT};
 use crate::error::{ErrorKind, JsError};
-use crate::builtins::regexp_cache::{alloc_regexp, parse_regexp_flags_from_heap};
-use crate::heap::RegExpData;
-use crate::value::{ObjectId, Value};
+use crate::heap::CompiledHandle;
+use crate::host::HostHooks;
+use crate::value::{ChunkId, Value};
 
-use super::Vm;
+use super::{ExtOutcome, Vm};
 
 fn internal(message: &'static str) -> JsError {
     JsError::new(ErrorKind::InternalError, message)
@@ -33,7 +35,7 @@ pub(super) fn load_const(vm: &mut Vm, base: usize, arg0: u16, payload: u32) -> R
     let chunk = vm
         .frames
         .last()
-        .map(|frame| frame.chunk)
+        .map(|frame| frame.chunk())
         .ok_or_else(|| internal("missing frame"))?;
     let value = {
         let body = vm.chunk_body(chunk)?;
@@ -46,19 +48,6 @@ pub(super) fn load_const(vm: &mut Vm, base: usize, arg0: u16, payload: u32) -> R
     Ok(())
 }
 
-pub(super) fn new_regexp_from_values(
-    vm: &mut Vm,
-    pattern: Value,
-    flags: Value,
-) -> Result<ObjectId, JsError> {
-    let (Some(source), Some(flag_id)) = (pattern.as_string(), flags.as_string()) else {
-        return Err(JsError::new(ErrorKind::TypeError, "invalid RegExp"));
-    };
-    let bits = parse_regexp_flags_from_heap(&vm.heap, flag_id)?;
-    let data = RegExpData::new(source, flag_id, bits.0);
-    Ok(alloc_regexp(vm, data, vm.intrinsics.regexp_proto))
-}
-
 pub(super) fn new_regexp_regs(
     vm: &mut Vm,
     base: usize,
@@ -67,8 +56,69 @@ pub(super) fn new_regexp_regs(
 ) -> Result<(), JsError> {
     let dst = arg0 as u8;
     let pattern = read_reg(vm, base, (arg0 >> 8) as u8);
-    let flags = read_reg(vm, base, payload as u8);
-    let id = new_regexp_from_values(vm, pattern, flags)?;
+    let Some(source) = pattern.as_string() else {
+        return Err(JsError::new(ErrorKind::TypeError, "invalid RegExp"));
+    };
+    let flags_bits = payload as u16;
+    let id = alloc_regexp(
+        vm,
+        source,
+        flags_bits,
+        CompiledHandle::default(),
+        vm.intrinsics.regexp_proto,
+    );
     set_reg(vm, base, dst, Value::from_object(id));
     Ok(())
+}
+
+pub(super) fn new_regexp_cold(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    chunk: ChunkId,
+    base: usize,
+    arg0: u16,
+    payload: u32,
+    instr_pc: u32,
+) -> Result<ExtOutcome, JsError> {
+    let dst = arg0 as u8;
+    let mode = (arg0 >> 8) as u8;
+    let (source, flags_bits) = {
+        let body = vm.chunk_body(chunk)?;
+        let source = body
+            .consts
+            .get((payload & 0xFFFF) as usize)
+            .and_then(|value| value.as_string())
+            .ok_or_else(|| internal("invalid RegExp source"))?;
+        (source, (payload >> 16) as u16)
+    };
+    let id = alloc_regexp(
+        vm,
+        source,
+        flags_bits,
+        CompiledHandle::default(),
+        vm.intrinsics.regexp_proto,
+    );
+    let rx = Value::from_object(id);
+    match mode {
+        0 => {
+            set_reg(vm, base, dst, rx);
+            Ok(ExtOutcome::Continue)
+        }
+        REGEXP_REPLACE_LIT => {
+            set_reg(vm, base, dst + 2, rx);
+            Ok(super::cold_ops::dispatch_window(
+                vm, host, base, dst, 2, false, instr_pc,
+            ))
+        }
+        REGEXP_TEST_LIT => {
+            set_reg(vm, base, dst + 1, rx);
+            let atom = vm.atoms.intern("test");
+            let callee = vm.with_root(rx, |vm| super::get_property(vm, host, rx, atom))?;
+            set_reg(vm, base, dst, callee);
+            Ok(super::cold_ops::dispatch_window(
+                vm, host, base, dst, 1, false, instr_pc,
+            ))
+        }
+        _ => Err(internal("invalid NewRegExp mode")),
+    }
 }

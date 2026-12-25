@@ -169,7 +169,7 @@ fn null_pattern(vm: &mut Vm, instr_pc: u32, value: Value, key: u32) -> JsError {
 
 fn first_key(vm: &mut Vm, key: u32) -> Option<String> {
     let index = key.checked_sub(1)?;
-    let chunk = vm.frames.last()?.chunk;
-    let atom = *vm.chunk_body(chunk).ok()?.atoms.get(index as usize)?;
+    let chunk = vm.frames.last()?.chunk();
+    let atom = *vm.chunk_body(chunk).ok()?.atoms().get(index as usize)?;
     vm.atoms.resolve(atom).map(str::to_owned)
 }

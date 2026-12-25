@@ -3,7 +3,8 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::compare;
-use crate::eval_fresh;
+use crate::counters::{Event, total};
+use crate::{Engine, eval_fresh};
 
 #[test]
 fn parse_int_shortcut_matches_v8_and_builtin() {
@@ -438,4 +439,369 @@ fn call_chain_mutation_and_radix_throw_edge_cases() {
            same(parseInt, undefined, undefined, [42, badRadix]);
            same(parseInt, undefined, undefined, ["", badRadix]);"#,
     );
+}
+
+#[test]
+fn object_to_string_fast_path_and_invalidations() {
+    let script = r#"(() => {
+        const ts = Object.prototype.toString;
+        const err = (f) => { try { return f(); } catch (e) { return e.name; } };
+        const dict = {};
+        for (let i = 0; i < 25; i++) dict["k" + i] = i;
+        const nullProto = Object.create(null);
+        nullProto.a = 1;
+        const sloppyArgs = (function () { return arguments; })(1, 2);
+        const mappedArgs = (function (a) { a = 9; return arguments; })(1);
+        const strictArgs = (function () { "use strict"; return arguments; })(1);
+        const asyncFn = async function () {};
+        const genFn = function* () {};
+        const retaggedAsync = async function () {};
+        Object.setPrototypeOf(retaggedAsync, Function.prototype);
+        const dynTag = { a: 1, [Symbol.toStringTag]: "Dyn" };
+        const dictTag = {};
+        for (let i = 0; i < 20; i++) dictTag["p" + i] = i;
+        dictTag[Symbol.toStringTag] = "DictT";
+        const throwTag = { get [Symbol.toStringTag]() { throw new RangeError("boom"); } };
+        const prox = new Proxy({}, {
+            get(t, k) { return k === Symbol.toStringTag ? "Prox" : t[k]; },
+        });
+        const res = [
+          ts.call(undefined), ts.call(null), ts.call("x"), ts.call(42), ts.call(true),
+          ts.call(Symbol("s")), ts.call(1n), ts.call({}), ts.call({ a: 1, b: 2 }),
+          ts.call(nullProto), ts.call(dict), ts.call(/abc/g), ts.call([1, 2]),
+          ts.call(function () {}), ts.call(parseInt), ts.call((function () {}).bind(null)),
+          ts.call(asyncFn), ts.call(genFn), ts.call(retaggedAsync), ts.call(new Date(0)),
+          ts.call(new Error("e")), ts.call(sloppyArgs), ts.call(mappedArgs), ts.call(strictArgs),
+          ts.call(new Number(1)), ts.call(new String("s")), ts.call(new Boolean(false)),
+          ts.call(dynTag), ts.call(dictTag), err(() => ts.call(throwTag)), ts.call(prox),
+        ];
+        Object.prototype[Symbol.toStringTag] = "AllObj";
+        res.push(ts.call({}), ts.call(/a/), ts.call([1]), ts.call("s"), ts.call(nullProto));
+        delete Object.prototype[Symbol.toStringTag];
+        res.push(ts.call({}), ts.call(/a/), ts.call([1]), ts.call("s"));
+        Array.prototype[Symbol.toStringTag] = "MyArr";
+        res.push(ts.call([1]), ts.call({}));
+        delete Array.prototype[Symbol.toStringTag];
+        res.push(ts.call([1]));
+        return res.join("|");
+    })()"#;
+    assert_eq!(
+        eval_fresh(script).expect("Object.prototype.toString"),
+        "[object Undefined]|[object Null]|[object String]|[object Number]|[object Boolean]|\
+         [object Symbol]|[object BigInt]|[object Object]|[object Object]|[object Object]|\
+         [object Object]|[object RegExp]|[object Array]|[object Function]|[object Function]|\
+         [object Function]|[object AsyncFunction]|[object GeneratorFunction]|[object Function]|\
+         [object Date]|[object Error]|[object Arguments]|[object Arguments]|[object Arguments]|\
+         [object Number]|[object String]|[object Boolean]|[object Dyn]|[object DictT]|RangeError|\
+         [object Prox]|[object AllObj]|[object AllObj]|[object AllObj]|[object AllObj]|\
+         [object Object]|[object Object]|[object RegExp]|[object Array]|[object String]|\
+         [object MyArr]|[object Object]|[object Array]"
+    );
+    let mut engine = crate::Engine::new().expect("engine");
+    let first = engine
+        .eval_script(
+            "Object.prototype.toString.call({}) + \"|\" + Object.prototype.toString.call(/a/)",
+        )
+        .expect("first");
+    assert_eq!(first, "[object Object]|[object RegExp]");
+    engine.realm_mut().vm.collect_young(&mut crate::DefaultHost);
+    engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    let pressure = "var tmp = []; for (var i = 0; i < 200; i++) tmp.push(\"s\" + i); tmp.length";
+    assert_eq!(engine.eval_script(pressure).expect("pressure"), "200");
+    let again = engine
+        .eval_script(
+            "Object.prototype.toString.call({}) + \"|\" + Object.prototype.toString.call(/a/)",
+        )
+        .expect("after gc");
+    assert_eq!(again, "[object Object]|[object RegExp]");
+}
+
+#[test]
+fn multi_arg_function_call_fast_path_and_guards() {
+    let locals: String = (0..300)
+        .map(|n| format!("v{n} = {n}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let script = format!(
+        r#"(() => {{
+            const err = (f) => {{ try {{ return String(f()); }} catch (e) {{ return e.name; }} }};
+            const box = {{ v: 7 }};
+            function sloppy3(a, b, c) {{
+                const self = this === globalThis ? "g" : typeof this;
+                const v = this === globalThis ? "" : ":" + this.v;
+                return self + v + ":" + (a + b + (c || 0)) + ":" + arguments.length;
+            }}
+            function strict3(a, b, c) {{
+                "use strict";
+                return String(this) + ":" + (a + b + (c || 0)) + ":" + arguments.length;
+            }}
+            function sum8(a, b, c, d, e, f, g, h) {{
+                return this.v + a + b + c + d + e + f + g + (h || 0);
+            }}
+            const bound = (function (a, b, c, d) {{
+                return this.tag + ":" + (a + b + c + d) + ":" + arguments.length;
+            }}).bind({{ tag: "B" }}, 6);
+            class C {{}}
+            function* gen(a, b, c) {{ yield this.v + a + b + c; }}
+            function rec(a, b, c, d) {{ return rec.call(null, a, b, c, d); }}
+            function add(a, b, c) {{ return this.v + a + b + c; }}
+            function wide() {{
+                let {locals};
+                let r;
+                for (let i = 0; i < 3; i++) r = add.call(box, 1, 2, v299);
+                return [r, v298, v299].join();
+            }}
+            return [
+                sloppy3.call(box, 1, 2),
+                sloppy3.call(box, 1, 2, 3),
+                sloppy3.call(null, 1, 2, 3),
+                sloppy3.call(undefined, 1, 2, 3),
+                sloppy3.call(5, 1, 2, 3),
+                strict3.call("S", 1, 2, 3),
+                strict3.call(null, 1, 2, 3),
+                strict3.call(undefined, 1, 2, 3),
+                sum8.call(box, 1, 2, 3, 4, 5, 6, 7),
+                sum8.call(box, 1, 2, 3, 4, 5, 6, 7, 8),
+                bound.call("ignored", 2, 3, 4),
+                err(() => C.call(box, 1, 2, 3)),
+                gen.call(box, 1, 2, 3).next().value,
+                err(() => Function.prototype.call.call(42, box, 1, 2, 3)),
+                err(() => rec(1, 1, 2, 3)),
+                wide(),
+            ].join("|");
+        }})()"#
+    );
+    assert_eq!(
+        eval_fresh(&script).expect("multi arg call"),
+        "object:7:3:2|object:7:6:3|g:6:3|g:6:3|object:undefined:6:3|S:6:3|\
+         null:6:3|undefined:6:3|35|43|B:15:4|TypeError|13|TypeError|RangeError|309,298,299"
+    );
+}
+
+#[test]
+fn push_many_shortcut_and_fallbacks() {
+    let script = r#"(() => {
+      const empty = [];
+      const r1 = empty.push(1, 2);
+      const r2 = empty.push(3, 4, 5);
+      const mixed = [1];
+      const r3 = mixed.push("a", { x: 1 }, true, 2.5);
+      const f64 = [1.5];
+      const r4 = f64.push(2.5, 3.5);
+      const r0 = empty.push();
+      const obj = { length: 1, 0: "z" };
+      const ro = Array.prototype.push.call(obj, "a", "b");
+      class Sub extends Array {}
+      const sub = new Sub();
+      const rs = sub.push(7, 8);
+      let frozenErr = "";
+      try { Object.freeze([1]).push(2, 3); } catch (e) { frozenErr = e.name; }
+      const sparse = [];
+      sparse[2000000] = 1;
+      const rsp = sparse.push(9, 10);
+      const log = [];
+      const pa = [10, 20];
+      Object.defineProperty(Array.prototype, 2, {
+        configurable: true,
+        set(v) { log.push("set:" + v); }
+      });
+      let rproto = -1;
+      try {
+        rproto = pa.push(30, 40);
+      } finally {
+        delete Array.prototype[2];
+      }
+      return [
+        r1, r2, empty.join(","),
+        r3, mixed.length, mixed[1], mixed[2].x, mixed[4],
+        r4, f64.join(","),
+        r0,
+        ro, obj[1], obj[2], obj.length,
+        rs, sub.join(","),
+        frozenErr,
+        rsp, sparse[2000001], sparse[2000002],
+        rproto, log.join(","), (2 in pa), pa[3]
+      ].join("|");
+    })()"#;
+    assert_eq!(
+        eval_fresh(script).expect("push many"),
+        "2|5|1,2,3,4,5|5|5|a|1|2.5|3|1.5,2.5,3.5|5|3|a|b|3|2|7,8|\
+         TypeError|2000003|9|10|4|set:30|false|40"
+    );
+    if !cfg!(feature = "gc_zeal") {
+        let mut engine = Engine::new().expect("engine");
+        engine
+            .eval_script("var a = [], b = [1], c = [1.5];")
+            .expect("setup");
+        engine
+            .eval_script("a.push(0); a.pop();")
+            .expect("warm elements");
+        let before = total(Event::BuiltinCall);
+        let result = engine
+            .eval_script(
+                "b[1] = 0; b.pop(); \
+                 for (var i = 0; i < 6; i++) { \
+                 a.push(i, i + 1); b.push('x', i, true); \
+                 c.push(i + 0.5, i + 1.5); } \
+                 a.length + '|' + b.length + '|' + c.length",
+            )
+            .expect("push many");
+        assert_eq!(result, "12|19|13");
+        assert_eq!(total(Event::BuiltinCall), before);
+    }
+}
+
+#[test]
+fn weak_set_has_shortcut_and_fallbacks() {
+    let script = r#"(() => {
+      const ws = new WeakSet();
+      const k1 = {}, k2 = {}, s1 = Symbol("local"), s2 = Symbol.for("reg");
+      ws.add(k1);
+      ws.add(s1);
+      let badRecv = "";
+      try { WeakSet.prototype.has.call({}, k1); } catch (e) { badRecv = e.name; }
+      return [
+        ws.has(k1), ws.has(k2), ws.has(1), ws.has("a"), ws.has(null),
+        ws.has(undefined), ws.has(s1), ws.has(s2), badRecv
+      ].join("|");
+    })()"#;
+    assert_eq!(
+        eval_fresh(script).expect("weak set has"),
+        "true|false|false|false|false|false|true|false|TypeError"
+    );
+    if !cfg!(feature = "gc_zeal") {
+        let mut engine = Engine::new().expect("engine");
+        engine
+            .eval_script("var ws = new WeakSet(), k1 = {}, k2 = {}; ws.add(k1);")
+            .expect("setup");
+        let before = total(Event::BuiltinCall);
+        let result = engine
+            .eval_script(
+                "var hits = 0; for (var i = 0; i < 8; i++) { \
+                 if (ws.has(k1)) hits++; if (ws.has(k2)) hits += 100; } hits",
+            )
+            .expect("weak set has");
+        assert_eq!(result, "8");
+        assert_eq!(total(Event::BuiltinCall), before);
+    }
+}
+
+#[test]
+fn pop_join_and_call_native_slow_paths() {
+    let script = r#"(() => {
+      const a0 = [];
+      const p0 = a0.pop();
+      const a1 = [10];
+      const p1 = a1.pop();
+      const a2 = [1, 2, 3];
+      const p2 = a2.pop();
+      const a3 = [1.5, 2.5];
+      const p3 = a3.pop();
+      const a4 = [{ v: 9 }];
+      const p4 = a4.pop().v;
+      const a5 = ["x", "y"];
+      const p5 = a5.pop();
+      const hole = [1, ,];
+      Object.prototype[1] = 77;
+      let ph;
+      try { ph = hole.pop(); } finally { delete Object.prototype[1]; }
+      let popErr = "";
+      try { Object.freeze([1]).pop(); } catch (e) { popErr = e.name; }
+      const sep = { toString() { return ":"; } };
+      const j1 = [].join(",");
+      const j2 = [1, "a", 2].join(sep);
+      const j3 = Array.from({ length: 70 }, (_, i) => i).join(",").length;
+      const ao0 = Array.of().length;
+      const ao2 = Array.of(4, 5).join(",");
+      const ao4 = Array.of(1, 2, 3, 4).join(",");
+      const ao6 = Array.of(1, 2, 3, 4, 5, 6).join(",");
+      let slowErr = "";
+      try { Object.getOwnPropertyNames(null); } catch (e) { slowErr = e.name; }
+      return [
+        p0, p1, a1.length, p2, a2.length, p3, p4, a4.length, p5, ph,
+        popErr, j1, j2, j3, ao0, ao2, ao4, ao6, slowErr
+      ].join("|");
+    })()"#;
+    assert_eq!(
+        eval_fresh(script).expect("pop join native slow"),
+        "|10|0|3|2|2.5|9|0|y|77|TypeError||1:a:2|199|0|4,5|1,2,3,4|\
+         1,2,3,4,5,6|TypeError"
+    );
+}
+
+#[test]
+fn shortcut_hint_dispatch_and_forward_call_fallbacks() {
+    let script = r#"(() => {
+      const o = { a: 1, b: 2 };
+      const empty = {};
+      const h = Object.prototype.hasOwnProperty;
+      const k = {};
+      const wm = new WeakMap([[k, 42]]);
+      const m = new Map();
+      let sum = 0;
+      for (let i = 0; i < 6; i++) {
+        m.set(i % 3, i);
+        sum += m.get(i % 3);
+        sum += wm.get(k);
+        sum += "hello".charCodeAt(i % 5);
+        sum += "a,b,c".split(",").length;
+        sum += Object.keys(o).length + Object.keys(empty).length;
+        if (h.call(o, "a")) sum += 1;
+        if (o.hasOwnProperty("b")) sum += 1;
+        if (Date.now() >= 0) sum += 1;
+      }
+      const zero = "a,b".split(",", 0).length;
+      const two = "a,b,c".split(",", 2).join("-");
+      const tag = Object.prototype.toString.call();
+      const each = Array.prototype.forEach.call([10, 20], (v) => { sum += v; }) === undefined;
+      let weakErr = "";
+      try { WeakMap.prototype.get.call({}, k); } catch (e) { weakErr = e.name; }
+      let nullErr = "";
+      try { h.call(null, "a"); } catch (e) { nullErr = e.name; }
+      let badErr = "";
+      const bad = { m: 7 };
+      try { bad.m(); } catch (e) { badErr = e.name; }
+      const override = { hasOwnProperty() { return 99; } }.hasOwnProperty("x");
+      const proxy = new Proxy(function (x) { return x + 1; }, {
+        apply(t, th, a) { return t(a[0]) * 2; }
+      });
+      return [sum, zero, two, tag, each, weakErr, nullErr, badErr, override, proxy(5)]
+        .join("|");
+    })()"#;
+    assert_eq!(
+        eval_fresh(script).expect("shortcut hint dispatch"),
+        "981|0|a-b|[object Undefined]|true|TypeError|TypeError|TypeError|99|12"
+    );
+    if !cfg!(feature = "gc_zeal") {
+        let mut engine = Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "var o = { a: 1, b: 2 }, empty = {}, h = Object.prototype.hasOwnProperty,
+                 k = {}, wm = new WeakMap([[k, 42]]), m = new Map(),
+                 t = \"hello\", s = \"a,b,c\";
+                 function spin(n) {
+                   var sum = 0;
+                   for (var i = 0; i < n; i++) {
+                     m.set(i % 3, i);
+                     sum += m.get(i % 3);
+                     sum += wm.get(k);
+                     sum += t.charCodeAt(i % 5);
+                     sum += s.split(\",\").length;
+                     sum += Object.keys(o).length + Object.keys(empty).length;
+                     if (h.call(o, \"a\")) sum += 1;
+                     if (o.hasOwnProperty(\"b\")) sum += 1;
+                     if (Date.now() >= 0) sum += 1;
+                   }
+                   return sum;
+                 }",
+            )
+            .expect("setup");
+        engine.eval_script("spin(4)").expect("warm");
+        let before = total(Event::BuiltinCall);
+        assert_eq!(engine.eval_script("spin(8)").expect("spin"), "1273");
+        assert_eq!(total(Event::BuiltinCall), before);
+    }
 }

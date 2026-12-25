@@ -5,6 +5,7 @@
 //! Cold `Heap` clone used when a realm snapshot is copied.
 
 use super::Heap;
+use super::unswept;
 
 static NEXT_HEAP_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
@@ -42,7 +43,7 @@ impl Heap {
             closures: super::Arena::empty_placeholder(),
             upvalues: super::Arena::empty_placeholder(),
             spare_lists: super::data::SpareLists::default(),
-            array_buffers: super::Arena::empty_placeholder(),
+            array_buffers: super::buffer_arena::BufferArena::empty_placeholder(),
             typed_arrays: super::Arena::empty_placeholder(),
             maps: super::Arena::empty_placeholder(),
             sets: super::Arena::empty_placeholder(),
@@ -51,7 +52,6 @@ impl Heap {
             weak_refs: super::Arena::empty_placeholder(),
             finalization_registries: super::Arena::empty_placeholder(),
             proxies: super::Arena::empty_placeholder(),
-            regexps: super::Arena::empty_placeholder(),
             regexp_lookups: super::RegExpLookups::default(),
             promises: super::Arena::empty_placeholder(),
             native_slots: super::Arena::empty_placeholder(),
@@ -71,6 +71,7 @@ impl Heap {
             gc_threshold: super::MIN_GC_THRESHOLD,
             pace: super::pace::Pace::default(),
             literal_sites: None,
+            unswept: None,
         }
     }
 }
@@ -111,7 +112,6 @@ impl Clone for Heap {
             weak_refs: self.weak_refs.clone(),
             finalization_registries: self.finalization_registries.clone(),
             proxies: self.proxies.clone(),
-            regexps: self.regexps.clone(),
             regexp_lookups: self.regexp_lookups,
             promises: self.promises.clone(),
             native_slots: self.native_slots.clone(),
@@ -131,6 +131,7 @@ impl Clone for Heap {
             gc_threshold: self.gc_threshold,
             pace: self.pace.clone(),
             literal_sites: None,
+            unswept: self.unswept.as_deref().map(unswept::Unswept::clone_box),
         }
     }
 }

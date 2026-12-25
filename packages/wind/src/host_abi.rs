@@ -23,6 +23,9 @@ impl Heap {
     pub fn elements_i32_raw(&self, id: ElementsId) -> Option<(*const i32, usize)> {
         match self.elements.get(id)? {
             ElementsKind::PackedI32(vec) => Some((vec.as_ptr(), vec.len())),
+            ElementsKind::InlineI32 { len, data } => {
+                Some((data.as_ptr(), usize::from(*len).min(3)))
+            }
             _ => None,
         }
     }

@@ -144,29 +144,9 @@ impl Vm {
         true
     }
 
-    #[inline(never)]
+    #[inline(always)]
     fn set_global_property_at(&mut self, slot: u16, value: Value) -> bool {
-        let Some(global) = self.global_object else {
-            return false;
-        };
-        let header = self.heap.header(global);
-        // Objects that inherit from the global object may have cached its properties, and only
-        // the general way tells them about a write.
-        let plain = header.kind == ObjectKind::Ordinary && header.flags & FLAG_IS_PROTO == 0;
-        if !plain || header.shape != ShapeId::DICT {
-            return false;
-        }
-        let Some(binding) = self.globals.get_mut(usize::from(slot)) else {
-            return false;
-        };
-        let place = usize::from(binding.place);
-        let dicts = &mut self.heap.dicts;
-        let dict = dicts.get_raw_mut_storing_at(header.aux, place, value);
-        if !dict.is_some_and(|mut dict| dict.overwrite_at(place, binding.atom, value)) {
-            return false;
-        }
-        binding.value = value;
-        true
+        set_global_property_at_dispatch(self, slot, value)
     }
 
     /// Looks up where writes to the binding in `slot` go, and returns whether that is known.
@@ -214,7 +194,7 @@ impl Vm {
 
     /// Lets the running instruction at `pc` keep `slot` instead of a name.
     pub(super) fn hold_global(&mut self, pc: u32, op: Opcode, reg: u8, slot: u16) {
-        let chunk = self.frames.last().map(|frame| frame.chunk);
+        let chunk = self.frames.last().map(|frame| frame.chunk());
         let body = chunk
             .and_then(|chunk| self.chunks.get_mut(chunk))
             .and_then(|entry| entry.as_resident_mut());
@@ -280,21 +260,59 @@ impl Vm {
     }
 }
 
+crate::vm::slot::slot_dispatch!(
+    fn set_global_property_at_dispatch -> (
+        set_global_property_at_slot,
+        set_global_property_at_slow,
+        set_global_property_at_body
+    )(
+        vm: &mut Vm,
+        slot: u16,
+        value: Value,
+    ) -> bool
+);
+
+#[inline(always)]
+fn set_global_property_at_body(vm: &mut Vm, slot: u16, value: Value) -> bool {
+    let Some(global) = vm.global_object else {
+        return false;
+    };
+    let header = vm.heap.header(global);
+    // Objects that inherit from the global object may have cached its properties, and only
+    // the general way tells them about a write.
+    let plain = header.kind == ObjectKind::Ordinary && header.flags & FLAG_IS_PROTO == 0;
+    if !plain || header.shape != ShapeId::DICT {
+        return false;
+    }
+    let Some(binding) = vm.globals.get_mut(usize::from(slot)) else {
+        return false;
+    };
+    let place = usize::from(binding.place);
+    let dicts = &mut vm.heap.dicts;
+    let dict = dicts.get_raw_mut_storing_at(header.aux, place, value);
+    if !dict.is_some_and(|mut dict| dict.overwrite_at(place, binding.atom, value)) {
+        return false;
+    }
+    binding.value = value;
+    true
+}
+
 pub(super) fn name_globals(body: &mut ChunkBody, globals: &[GlobalBinding]) {
     let mut pc = 0;
-    while let Some(word) = body.code.get_mut(pc) {
-        let (op, reg) = (decode_op(*word), decode_a(*word));
-        pc += instruction_words(*word);
+    while pc < body.code.len() {
+        let word = body.code[pc];
+        let (op, reg) = (decode_op(word), decode_a(word));
         if op == Opcode::SetGlobalSlot {
             // Resolving the name left the second word alone, so that this can be undone and the
             // general way can find the name.
-            *word = encode_abx(Opcode::Ext, ExtOp::SetGlobalIc as u8, u16::from(reg));
+            body.code[pc] = encode_abx(Opcode::Ext, ExtOp::SetGlobalIc as u8, u16::from(reg));
         } else if op == Opcode::GetGlobalSlot {
-            let name = globals.get(usize::from(decode_bx(*word))).map(|b| b.atom);
-            let index = body.atoms.iter().position(|&atom| Some(atom) == name);
+            let name = globals.get(usize::from(decode_bx(word))).map(|b| b.atom);
+            let index = body.atoms().iter().position(|&atom| Some(atom) == name);
             let index = index.and_then(|index| u16::try_from(index).ok());
-            *word = encode_abx(Opcode::GetGlobalIc, reg, index.unwrap_or_default());
+            body.code[pc] = encode_abx(Opcode::GetGlobalIc, reg, index.unwrap_or_default());
         }
+        pc += instruction_words(word);
     }
 }
 

@@ -54,7 +54,15 @@ pub(super) fn yield_op(
     base: usize,
 ) -> ExtOutcome {
     if op == ExtOp::Await && iter::is_async_fn_frame(vm) {
-        return iter::await_in_async_fn(vm, host, base + usize::from(args.b0()), instr_pc);
+        return iter::await_in_async_fn(
+            vm,
+            host,
+            base,
+            args.b0(),
+            args.reg0(),
+            (args.payload >> 8) as u8,
+            instr_pc,
+        );
     }
     let value = read_reg(vm, base, args.b0());
     let dest = base + usize::from(args.reg0());

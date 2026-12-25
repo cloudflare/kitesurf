@@ -4,7 +4,9 @@
 
 //! Deferred script compilation controls and first-call compilation helpers.
 
-use crate::compiler::bytecode::ChunkMark;
+use std::sync::Arc;
+
+use crate::compiler::bytecode::{ChunkMark, SourceText, source_text_from_str};
 use crate::compiler::lazy_store::{LazyMemStats, LazyPolicy, compile_lazy_at};
 use crate::error::JsError;
 use crate::value::ChunkId;
@@ -69,7 +71,13 @@ impl Vm {
 
     /// Records `source` for the code compiled after `mark`.
     pub fn attach_source(&mut self, mark: ChunkMark, source: &str) {
-        self.chunks.add_source(mark, &std::sync::Arc::from(source));
+        self.attach_source_shared(mark, &source_text_from_str(source));
+    }
+
+    /// Records shared `SourceText` for the code compiled after `mark` without copying it.
+    /// Keeps eager and owned script paths on the caller's single source allocation.
+    pub(crate) fn attach_source_shared(&mut self, mark: ChunkMark, source: &SourceText) {
+        self.chunks.add_source(mark, source);
         let bytes = self.chunks.page_bytes();
         self.heap.external.set_code_bytes(bytes);
     }
@@ -80,6 +88,26 @@ pub(crate) fn compile_script_chunk(vm: &mut Vm, source: &str) -> Result<ChunkId,
     if vm.lazy_enabled && !vm.installing_builtins {
         return crate::compiler::lazy_store::compile_script_source(vm, source);
     }
+    compile_script_eager(vm, source, || source_text_from_str(source))
+}
+
+/// Compiles one classic script from shared `SourceText` without copying its bytes.
+/// Both lazy and eager paths attach clones of `source` directly after parsing.
+pub(crate) fn compile_script_chunk_shared(
+    vm: &mut Vm,
+    source: &SourceText,
+) -> Result<ChunkId, JsError> {
+    if vm.lazy_enabled && !vm.installing_builtins {
+        return crate::compiler::lazy_store::compile_script_source_shared(vm, source);
+    }
+    compile_script_eager(vm, source, || Arc::clone(source))
+}
+
+fn compile_script_eager(
+    vm: &mut Vm,
+    source: &str,
+    into_text: impl FnOnce() -> SourceText,
+) -> Result<ChunkId, JsError> {
     let first = vm.chunks.mark();
     let program = crate::parser::parse_script_rules(
         source,
@@ -100,7 +128,7 @@ pub(crate) fn compile_script_chunk(vm: &mut Vm, source: &str) -> Result<ChunkId,
     )?;
     drop(program);
     if !vm.installing_builtins {
-        vm.attach_source(first, source);
+        vm.attach_source_shared(first, &into_text());
     }
     Ok(chunk)
 }
@@ -110,7 +138,7 @@ pub(crate) fn compile_script_chunk(vm: &mut Vm, source: &str) -> Result<ChunkId,
 #[cold]
 #[inline(never)]
 pub(super) fn lazy_op(vm: &mut Vm, lazy_id: u32, instr_pc: u32) -> bool {
-    let Some(chunk) = vm.top_frame().map(|frame| frame.chunk) else {
+    let Some(chunk) = vm.top_frame().map(|frame| frame.chunk()) else {
         return false;
     };
     match compile_lazy_at(vm, lazy_id, chunk) {

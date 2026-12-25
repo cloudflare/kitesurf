@@ -80,8 +80,11 @@ fn protocol_slow(vm: &mut Vm, proto: Oid, epoch: u32) -> RegExpProtocol {
     .all(|(name, func)| {
         let atom = vm.atoms.intern(name);
         let entry = dict_of(vm, proto).and_then(|dict| dict.get(atom));
-        entry.is_some_and(|entry| is_native(vm, entry.value, func))
+        entry.is_some_and(|entry| {
+            (name != "exec" || !entry.flags.is_accessor()) && is_native(vm, entry.value, func)
+        })
     });
+    let test_atom = vm.atoms.intern("test");
     let has_symbol = |proto: Oid, symbol: SymbolId, func: NFn| {
         let atom = Atom::from_symbol(symbol);
         dict_of(vm, proto)
@@ -91,6 +94,12 @@ fn protocol_slow(vm: &mut Vm, proto: Oid, epoch: u32) -> RegExpProtocol {
     let mut bits = 0u8;
     if exec {
         bits |= RegExpProtocol::EXEC;
+    }
+    if dict_of(vm, proto)
+        .and_then(|dict| dict.get(test_atom))
+        .is_some_and(|entry| !entry.flags.is_accessor() && is_native(vm, entry.value, regexp_test))
+    {
+        bits |= RegExpProtocol::TEST;
     }
     let match_sym = has_symbol(proto, SYMBOL_MATCH, regexp_match);
     if match_sym {
@@ -212,12 +221,8 @@ pub(super) fn plain_rx(vm: &mut Vm, rx: V) -> Option<PlainRx> {
     if !verdict.has(RegExpProtocol::EXEC) {
         return None;
     }
-    let data = *vm.heap.regexps.get_raw(header.payload as u32)?;
-    let flags = if data.flags_bits & RegExpData::PARSED != 0 {
-        Flags(data.flags_bits as u16)
-    } else {
-        parse_regexp_flags_from_heap(&vm.heap, data.flags).ok()?
-    };
+    let data = header.regexp_data();
+    let flags = Flags(data.flags_bits);
     Some(PlainRx {
         id,
         data,
@@ -242,115 +247,12 @@ pub(super) fn length_of(number: f64) -> u64 {
     number.min(MAX_LEN as f64) as u64
 }
 
-struct FastRx {
-    id: Oid,
-    input: Sid,
-    data: RegExpData,
-    flags: Flags,
-    raw_li: V,
-    start: u32,
-    tracked: bool,
-    intrinsic_proto: bool,
-}
-
 #[inline(always)]
 pub(super) fn store_inline_li(vm: &mut Vm, id: Oid, current: V, next_index: u32) {
     let next = num(next_index);
     if current.0 != next.0 {
         vm.heap.set_inline_primitive(id, 0, next);
     }
-}
-
-#[inline(always)]
-fn fast_rx(vm: &mut Vm, rx: V, input_val: V, check_protocol: bool) -> Option<FastRx> {
-    let input = input_val.as_string()?;
-    let id = rx.as_object()?;
-    let header = vm.heap.header(id);
-    if header.kind != ObjectKind::RegExp
-        || header.flags & FLAG_IS_PROTO != 0
-        || header.inline_cap == 0
-        || Some(header.shape) != vm.heap.regexp_lookups.object_shape
-    {
-        return None;
-    }
-    let intrinsic_proto =
-        vm.intrinsics.regexp_proto.is_some() && header.proto == vm.intrinsics.regexp_proto;
-    if check_protocol && (!intrinsic_proto || !protocol(vm).has(RegExpProtocol::EXEC)) {
-        return None;
-    }
-    let raw_li = vm.heap.inline_value(id, 0);
-    if !raw_li.is_number() {
-        return None;
-    }
-    let &data = vm.heap.regexps.get_raw(header.payload as u32)?;
-    if data.flags_bits & RegExpData::PARSED == 0 {
-        return None;
-    }
-    let flags = Flags(data.flags_bits as u16);
-    let tracked = flags.0 & (Flags::GLOBAL | Flags::STICKY) != 0;
-    let start = if tracked {
-        if let Some(int) = raw_li.as_i32() {
-            int.max(0) as u32
-        } else {
-            u32::try_from(length_of(raw_li.as_f64()?)).ok()?
-        }
-    } else {
-        0
-    };
-    Some(FastRx {
-        id,
-        input,
-        data,
-        flags,
-        raw_li,
-        start,
-        tracked,
-        intrinsic_proto,
-    })
-}
-
-/// Runs `RegExp.prototype.exec` or `test` directly when the receiver and pattern are plain.
-/// Returns `Value::EMPTY` for complex patterns, non-string inputs, or overridden protocols.
-pub(crate) fn exec_or_test_shortcut(vm: &mut Vm, rx: V, input_val: V, is_test: bool) -> R<V> {
-    let Some(fast) = fast_rx(vm, rx, input_val, is_test) else {
-        return Ok(V::EMPTY);
-    };
-    if fast.start > vm.heap.strings.len(fast.input) {
-        if fast.tracked {
-            store_inline_li(vm, fast.id, fast.raw_li, 0);
-        }
-        return Ok(if is_test { FALSE } else { V::NULL });
-    }
-    let out = engine::exec_simple_cached(
-        vm,
-        fast.id,
-        &fast.data,
-        fast.flags,
-        fast.input,
-        fast.start,
-        |vm, range, captures| match range {
-            None => {
-                if fast.tracked {
-                    store_inline_li(vm, fast.id, fast.raw_li, 0);
-                }
-                Ok(if is_test { FALSE } else { V::NULL })
-            }
-            Some(range) => {
-                if fast.tracked {
-                    store_inline_li(vm, fast.id, fast.raw_li, range.end as u32);
-                }
-                if fast.intrinsic_proto {
-                    legacy::record_scratch(vm, fast.input, &range, captures);
-                }
-                if is_test {
-                    Ok(TRUE)
-                } else {
-                    build_simple_match_array(vm, fast.input, &range, captures)
-                }
-            }
-        },
-    )?;
-    Ok(out.unwrap_or(V::EMPTY))
 }
 
 pub(super) fn test_plain(vm: &mut Vm, plain: PlainRx, input: Sid) -> R<bool> {
@@ -458,42 +360,6 @@ pub(super) fn exec_raw(vm: &mut Vm, host: H<'_>, rx: V, input: Sid) -> R<Option<
     })
 }
 
-#[inline(never)]
-fn build_simple_match_array(
-    vm: &mut Vm,
-    input: Sid,
-    range: &Range<usize>,
-    captures: &[Option<Range<usize>>],
-) -> R<V> {
-    let input_value = sv(input);
-    let shape = match_shape(vm);
-    let proto = vm.intrinsics.array_proto;
-    let id = vm.with_root(input_value, |vm| {
-        fresh_object(vm, ObjectKind::Array, SlabClass::Class2, shape, proto)
-    });
-    let slice = |vm: &mut Vm, range: &Range<usize>| {
-        let start = range.start as u32;
-        let len = range.end.saturating_sub(range.start) as u32;
-        sv(vm.heap.strings.slice(input, start, len))
-    };
-    let mut elements = Vec::with_capacity(1 + captures.len());
-    elements.push(slice(vm, range));
-    for capture in captures {
-        elements.push(
-            capture
-                .as_ref()
-                .map_or(V::UNDEFINED, |range| slice(vm, range)),
-        );
-    }
-    let elements_id = vm.heap.alloc_elements(ElementsKind::PackedValues(elements));
-    let start = id.raw() as usize;
-    if let Some(cell) = vm.heap.cells.get_mut(start..start + 3) {
-        cell[0][1] = u64::from(elements_id.raw());
-        cell[2] = [num(range.start as u32).to_bits(), input_value.to_bits()];
-    }
-    Ok(V::from_object(id))
-}
-
 pub(super) fn exec_to_array(vm: &mut Vm, host: H<'_>, rx: V, input: Sid) -> R<V> {
     let id = regexp_id(vm, rx).ok_or_else(|| type_err(BAD))?;
     let Some((place, raw_li, number)) = last_index(vm, id) else {
@@ -528,7 +394,10 @@ pub(super) fn exec_to_array(vm: &mut Vm, host: H<'_>, rx: V, input: Sid) -> R<V>
             }
             let captures = guard.get_mut().captures();
             legacy::record_scratch_id(vm, id, input, &range, captures);
-            build_simple_match_array(vm, input, &range, captures)
+            let packed = (range.start as u64) | ((range.end as u64) << 32);
+            Ok(super::fast_exec::build_simple_match_array(
+                vm, input, packed, captures,
+            ))
         }
         engine::SimpleExec::Complex(matched) => {
             let next = matched.as_ref().map_or(0, |matched| matched.range.end);
@@ -555,6 +424,29 @@ fn exec_all(vm: &mut Vm, plain: PlainRx, input: Sid) -> R<Matches> {
     })?;
     if let Some(last) = found.last() {
         legacy::record_plain(vm, input, last.range.clone(), &last.captures);
+    }
+    Ok(found)
+}
+
+/// Runs a global loop for `replace`, recording legacy statics from the last match.
+/// Capture-free patterns return ranges without building a `RegExpMatch` per match.
+fn exec_all_global(vm: &mut Vm, plain: PlainRx, input: Sid) -> R<engine::GlobalMatches> {
+    store_last_index_direct(vm, plain.id, plain.place, plain.last_index_raw, 0)?;
+    let found = engine::with_compiled(vm, plain.id, &plain.data, plain.flags, |vm, compiled| {
+        compiled.exec_all_global_fuel(vm, input)
+    })?;
+    match &found {
+        engine::GlobalMatches::Empty => {}
+        engine::GlobalMatches::Ranges(ranges) => {
+            if let Some(last) = ranges.last() {
+                legacy::record_plain(vm, input, last.clone(), &[]);
+            }
+        }
+        engine::GlobalMatches::Full(found) => {
+            if let Some(last) = found.last() {
+                legacy::record_plain(vm, input, last.range.clone(), &last.captures);
+            }
+        }
     }
     Ok(found)
 }
@@ -709,7 +601,7 @@ impl Output {
     fn for_input(input: Text<'_>) -> Self {
         let text = match input {
             Text::Latin1(bytes) => TextBuilder::with_capacity(bytes.len()),
-            Text::Utf16(_) => TextBuilder::default(),
+            Text::Utf16(_) | Text::Wide(_) => TextBuilder::default(),
         };
         Self { text, copied: 0 }
     }
@@ -806,6 +698,58 @@ fn call_replacer(vm: &mut Vm, host: H<'_>, function: V, input: Sid, found: &[Reg
     })
 }
 
+/// Calls the replacer for capture-free ranges, trying the in-loop driver first.
+/// Falls back to the general callback path for bound, native, or exotic functions.
+fn call_replacer_ranges(
+    vm: &mut Vm,
+    host: H<'_>,
+    function: V,
+    input: Sid,
+    ranges: &mut Vec<Range<u32>>,
+) -> R<V> {
+    if let Some(value) = crate::vm::replace_in_loop(vm, host, function, input, ranges)? {
+        return Ok(value);
+    }
+    call_replacer_ranges_fallback(vm, host, function, input, ranges)
+}
+
+/// General callback loop for capture-free ranges when the in-loop driver declines.
+/// Roots each match slice before calling and keeps the output builder alive across calls.
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn call_replacer_ranges_fallback(
+    vm: &mut Vm,
+    host: H<'_>,
+    function: V,
+    input: Sid,
+    ranges: &[Range<u32>],
+) -> R<V> {
+    with_roots(vm, |vm| {
+        vm.root_temp(sv(input));
+        vm.root_temp(function);
+        let mut out = Output::for_input(vm.heap.strings.read(input));
+        with_callback(vm, host, function, V::UNDEFINED, |vm, host, replacer| {
+            for range in ranges {
+                let roots = vm.heap.roots.len();
+                let slice = vm
+                    .heap
+                    .strings
+                    .slice_match_cached(input, range.start, range.end);
+                let slice_val = sv(slice);
+                vm.root_temp(slice_val);
+                let value = replacer.call(vm, host, [slice_val, num(range.start), sv(input)])?;
+                vm.root_temp(value);
+                out.keep(vm.heap.strings.read(input), range)?;
+                out.push_value(vm, host, value)?;
+                vm.heap.roots.truncate(roots);
+            }
+            Ok(())
+        })?;
+        out.finish(vm, input)
+    })
+}
+
 fn expand(vm: &mut Vm, input: Sid, template: Sid, found: &[RegExpMatch]) -> R<V> {
     let first = found.first();
     let groups = first.map_or(0, |first| first.captures.len());
@@ -814,12 +758,39 @@ fn expand(vm: &mut Vm, input: Sid, template: Sid, found: &[RegExpMatch]) -> R<V>
     let parts = match template {
         Text::Latin1(bytes) => parts_of(bytes, groups, named),
         Text::Utf16(units) => parts_of(units, groups, named),
+        Text::Wide(wide) => parts_of(&wide.to_vec(), groups, named),
     };
     let mut out = Output::for_input(text);
     for matched in found {
         out.keep(text, &matched.range)?;
         for part in &parts {
             out.push(part.text(text, template, matched))?;
+        }
+    }
+    out.finish(vm, input)
+}
+
+/// Expands a template for capture-free ranges without building `RegExpMatch` values.
+/// Parses template references once and appends each match range in order.
+#[inline(never)]
+fn expand_ranges(vm: &mut Vm, input: Sid, template: Sid, ranges: &[Range<u32>]) -> R<V> {
+    let (text, template) = vm.heap.strings.read_pair(input, template);
+    let parts = match template {
+        Text::Latin1(bytes) => parts_of(bytes, 0, false),
+        Text::Utf16(units) => parts_of(units, 0, false),
+        Text::Wide(wide) => parts_of(&wide.to_vec(), 0, false),
+    };
+    let mut out = Output::for_input(text);
+    for matched in ranges {
+        out.keep(text, matched)?;
+        for part in &parts {
+            match part {
+                Part::Text(range) => out.push(template.range(range))?,
+                Part::Group(0) => out.push(text.range(matched))?,
+                Part::Before => out.push(text.range(&(0..matched.start)))?,
+                Part::After => out.push(text.range(&(matched.end..text.len() as u32)))?,
+                Part::Group(_) | Part::Named(_) => {}
+            }
         }
     }
     out.finish(vm, input)
@@ -851,11 +822,22 @@ fn replace_complex(
     replacement: Replacement,
 ) -> R<V> {
     let global = plain.flags.0 & Flags::GLOBAL != 0;
-    let found: Matches = if global {
-        exec_all(vm, plain, input)?
-    } else {
-        exec_plain(vm, plain, input)?.into_iter().collect()
-    };
+    if global {
+        return match exec_all_global(vm, plain, input)? {
+            engine::GlobalMatches::Empty => Ok(sv(input)),
+            engine::GlobalMatches::Ranges(mut ranges) => match replacement {
+                Replacement::Function(function) => {
+                    call_replacer_ranges(vm, host, function, input, &mut ranges)
+                }
+                Replacement::Template(template) => expand_ranges(vm, input, template, &ranges),
+            },
+            engine::GlobalMatches::Full(found) => match replacement {
+                Replacement::Function(function) => call_replacer(vm, host, function, input, &found),
+                Replacement::Template(template) => expand(vm, input, template, &found),
+            },
+        };
+    }
+    let found: Matches = exec_plain(vm, plain, input)?.into_iter().collect();
     if found.is_empty() {
         return Ok(sv(input));
     }

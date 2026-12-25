@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use crate::compiler::bytecode::ChunkArena;
+use crate::compiler::bytecode::{ChunkArena, SourceText};
 use crate::value::ChunkId;
 
 /// Byte offset of the instruction before `pc` in `chunk_id`.
@@ -19,7 +19,7 @@ pub(crate) fn source_offset_at(chunks: &ChunkArena, chunk_id: ChunkId, pc: u32) 
     let Some(body) = chunk.as_resident() else {
         return 0;
     };
-    let Some(span) = body.spans.get(pc.saturating_sub(1) as usize) else {
+    let Some(span) = body.span_at(pc.saturating_sub(1) as usize) else {
         return 0;
     };
     let text = chunk.text.as_ref().and_then(|(source, _)| {
@@ -55,7 +55,7 @@ pub(crate) struct SourceTables(Vec<SourceTable>);
 
 #[derive(Clone)]
 pub(super) struct SourceTable {
-    source: Arc<str>,
+    source: SourceText,
     /// The first byte of each line after the first.
     starts: Vec<u32>,
     /// The UTF-16 units before each block of bytes. ASCII has none, as its units are its bytes.
@@ -65,7 +65,7 @@ pub(super) struct SourceTable {
 
 impl SourceTables {
     #[optimize(size)]
-    pub(super) fn of(&mut self, source: &Arc<str>) -> &SourceTable {
+    pub(super) fn of(&mut self, source: &SourceText) -> &SourceTable {
         let known = self
             .0
             .iter()
@@ -89,7 +89,7 @@ impl SourceTables {
 
 impl SourceTable {
     #[optimize(size)]
-    fn new(source: &Arc<str>) -> Self {
+    fn new(source: &SourceText) -> Self {
         let mut units = Vec::new();
         if !source.is_ascii() {
             let mut before = 0;
@@ -169,7 +169,8 @@ fn line_starts(source: &str) -> impl Iterator<Item = u32> + '_ {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arc, BLOCK_BYTES, MAX_TABLES, SourceTables};
+    use super::{BLOCK_BYTES, MAX_TABLES, SourceTables};
+    use crate::compiler::bytecode::{source_text_from_str, source_text_from_string};
 
     fn scanned(source: &str, offset: usize) -> (usize, usize) {
         let before = source[..offset].replace("\r\n", "\n");
@@ -186,7 +187,7 @@ mod tests {
         let mixed = "ab\u{e9}\u{1f600}\n\u{2028}x\u{2029}\r\ny\rz".repeat(150);
         let one_line = "\u{20ac}a\u{1f600}".repeat(BLOCK_BYTES);
         for text in [mixed, one_line, "a;\n".repeat(BLOCK_BYTES), String::new()] {
-            let source: Arc<str> = text.as_str().into();
+            let source = source_text_from_str(&text);
             let mut tables = SourceTables::default();
             for offset in (0..=text.len()).filter(|&at| text.is_char_boundary(at)) {
                 if text.as_bytes().get(offset) == Some(&b'\n') && text[..offset].ends_with('\r') {
@@ -202,9 +203,9 @@ mod tests {
     #[test]
     fn tables_are_bounded_and_let_go_of_dead_sources() {
         let mut tables = SourceTables::default();
-        let kept: Arc<str> = "kept".into();
+        let kept = source_text_from_str("kept");
         for index in 0..MAX_TABLES * 2 {
-            tables.of(&index.to_string().into());
+            tables.of(&source_text_from_string(index.to_string()));
         }
         tables.of(&kept);
         assert_eq!(tables.0.len(), MAX_TABLES);

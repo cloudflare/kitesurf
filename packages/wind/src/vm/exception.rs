@@ -77,7 +77,7 @@ fn make_error_value(vm: &mut Vm, error: &JsError) -> Value {
 
 fn find_handler(body: &ChunkBody, instruction_pc: u32) -> Option<ExceptionHandler> {
     let mut selected: Option<ExceptionHandler> = None;
-    for handler in &body.handlers {
+    for handler in body.handlers() {
         if instruction_pc < handler.try_start || instruction_pc >= handler.try_end {
             continue;
         }
@@ -117,13 +117,13 @@ fn pending_completion(vm: &mut Vm) -> PendingCompletion {
 pub(super) fn ensure_cold_frame(vm: &mut Vm, frame_index: usize) -> u16 {
     let frame = vm.frames[frame_index];
     if frame.has_cold() {
-        return frame.cold_idx;
+        return frame.cold_idx();
     }
     let index = vm.cold_frames.len() as u16;
     vm.cold_frames.push(CallFrameCold::new());
     let frame = &mut vm.frames[frame_index];
-    frame.flags |= FRAME_HAS_COLD;
-    frame.cold_idx = index;
+    frame.add_flags(FRAME_HAS_COLD);
+    frame.set_cold_idx(index);
     index
 }
 
@@ -146,7 +146,7 @@ pub(crate) fn take_pending_completion(
     if !frame.has_cold() {
         return None;
     }
-    let cold_idx = frame.cold_idx as usize;
+    let cold_idx = frame.cold_idx() as usize;
     vm.cold_frames
         .get_mut(cold_idx)
         .and_then(|cold| cold.pending_completion.take())
@@ -161,11 +161,11 @@ pub(crate) fn raise_error(vm: &mut Vm, instruction_pc: u32, mut error: JsError) 
         return propagate(vm, instruction_pc);
     }
     if error.span.is_none() {
-        let chunk = vm.frames.last().map(|frame| frame.chunk);
+        let chunk = vm.frames.last().map(|frame| frame.chunk());
         error.span = chunk.and_then(|chunk| {
             vm.chunk_body(chunk)
                 .ok()
-                .and_then(|body| body.spans.get(instruction_pc as usize))
+                .and_then(|body| body.span_at(instruction_pc as usize))
         });
     }
     super::call::store_pc(vm, instruction_pc + 1);
@@ -218,7 +218,7 @@ pub(crate) fn throw_to_own_catch(vm: &mut Vm, instruction_pc: u32, value: Value)
     let Some(index) = vm.frames.len().checked_sub(1) else {
         return false;
     };
-    let chunk = vm.chunks.get(vm.frames[index].chunk);
+    let chunk = vm.chunks.get(vm.frames[index].chunk());
     let handler = chunk
         .and_then(|chunk| chunk.as_resident())
         .and_then(|body| find_handler(body, instruction_pc))
@@ -228,12 +228,14 @@ pub(crate) fn throw_to_own_catch(vm: &mut Vm, instruction_pc: u32, value: Value)
     };
     vm.clear_pending();
     bind_catch(vm, index, handler.catch_reg, value);
-    vm.frames[index].pc = handler.handler_pc;
+    vm.frames[index].set_pc(handler.handler_pc);
+    vm.heap.strings.seal_tail();
     true
 }
 
 /// Unwinds pending exception state to the nearest handler or invoke boundary.
 pub(crate) fn propagate(vm: &mut Vm, instruction_pc: u32) -> OpResult {
+    vm.heap.strings.seal_tail();
     let mut current_pc = instruction_pc;
     loop {
         let Some(frame_index) = vm.frames.len().checked_sub(1) else {
@@ -242,7 +244,7 @@ pub(crate) fn propagate(vm: &mut Vm, instruction_pc: u32) -> OpResult {
         let frame = vm.frames[frame_index];
         let handler = vm
             .chunks
-            .get(frame.chunk)
+            .get(frame.chunk())
             .and_then(|chunk| chunk.as_resident())
             .and_then(|body| find_handler(body, current_pc));
         if let Some(handler) = handler {
@@ -261,11 +263,11 @@ pub(crate) fn propagate(vm: &mut Vm, instruction_pc: u32) -> OpResult {
                 bind_catch(vm, frame_index, handler.catch_reg, value);
                 vm.clear_pending();
             }
-            vm.frames[frame_index].pc = handler.handler_pc;
+            vm.frames[frame_index].set_pc(handler.handler_pc);
             return OpResult::Caught;
         }
-        if frame.flags & (FRAME_IS_ASYNC | FRAME_IS_INVOKE) == FRAME_IS_ASYNC {
-            return reject_inline_async(vm, frame.ret_dst);
+        if frame.flags() & (FRAME_IS_ASYNC | FRAME_IS_INVOKE) == FRAME_IS_ASYNC {
+            return reject_inline_async(vm, frame.ret_dst());
         }
         if frame.is_invoke() {
             super::call::pop_frame_for_unwind(vm);
@@ -277,7 +279,7 @@ pub(crate) fn propagate(vm: &mut Vm, instruction_pc: u32) -> OpResult {
             return OpResult::Unhandled;
         }
         let caller = vm.frames[vm.frames.len() - 1];
-        current_pc = caller.pc.saturating_sub(1);
+        current_pc = caller.pc().saturating_sub(1);
     }
 }
 
@@ -291,7 +293,7 @@ fn reject_inline_async(vm: &mut Vm, ret_dst: u16) -> OpResult {
     if let Some(caller) = vm.frames.last()
         && ret_dst != NO_RESULT
     {
-        let dst = caller.reg_base as usize + usize::from(ret_dst);
+        let dst = caller.reg_base() as usize + usize::from(ret_dst);
         if dst < vm.regs.len() {
             vm.regs[dst] = Value::from_object(promise);
         }
@@ -302,7 +304,7 @@ fn reject_inline_async(vm: &mut Vm, ret_dst: u16) -> OpResult {
 
 fn bind_catch(vm: &mut Vm, frame_index: usize, catch_reg: u8, value: Value) {
     let frame = vm.frames[frame_index];
-    let index = frame.reg_base as usize + catch_reg as usize;
+    let index = frame.reg_base() as usize + catch_reg as usize;
     if index < vm.regs.len() {
         vm.regs[index] = value;
     }
@@ -770,5 +772,56 @@ mod tests {
             "span {span:?} points into the failing statement"
         );
         assert!(span.end > span.start);
+    }
+
+    #[test]
+    fn eval_source_named_owned_preserves_span_over_64kib_without_functions() {
+        let mut realm = crate::realm::Realm::new().expect("realm");
+        let pad = "// filler line for lone-source threshold\n".repeat(1700);
+        let source = format!("{pad}null.x;");
+        let error = realm
+            .vm
+            .eval_source_named_owned(
+                &mut crate::DefaultHost,
+                source,
+                Some("https://example.test/large.js"),
+            )
+            .expect_err("type error");
+        assert_eq!(error.kind, ErrorKind::TypeError);
+        let span = error.span.expect("span");
+        assert_eq!(span.start, pad.len() as u32);
+        assert!(span.end > span.start);
+    }
+
+    #[test]
+    fn eval_source_named_owned_reuses_exact_string_buffer() {
+        let mut realm = crate::realm::Realm::new().expect("realm");
+        let mut source = String::from("function keep() { return 42; }\nkeep();");
+        source.shrink_to_fit();
+        let input_ptr = source.as_ptr();
+        let before = realm.vm.chunks.len();
+        let val = realm
+            .vm
+            .eval_source_named_owned(
+                &mut crate::DefaultHost,
+                source,
+                Some("https://example.test/reuse.js"),
+            )
+            .expect("eval");
+        assert_eq!(val.as_i32(), Some(42));
+        let mut reused = false;
+        for index in before..realm.vm.chunks.len() {
+            let id =
+                crate::value::ChunkId::new(std::num::NonZeroU32::new((index + 1) as u32).unwrap());
+            if realm.vm.chunks.get(id).is_some_and(|chunk| {
+                chunk
+                    .text
+                    .as_ref()
+                    .is_some_and(|(text, _)| text.as_ptr() == input_ptr)
+            }) {
+                reused = true;
+            }
+        }
+        assert!(reused);
     }
 }

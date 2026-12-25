@@ -15,13 +15,18 @@ use crate::names;
 use crate::value::StringId;
 
 use super::ascii::SHORT;
-use super::view::STATIC_TEXT;
-use super::{BUFFER_PARENT, Pending, Piece, STATIC_LAST_ID, StringArena, StringKind};
+use super::view::{STATIC_TEXT, alloc_shared_slot};
+pub(super) use super::view::{alloc_buffer_slot, free_buffer, free_shared};
+use super::{
+    BUFFER_PARENT, Pending, Piece, STATIC_LAST_ID, SourceText, StringArena, StringKind,
+    WIDE_PARENT, WideSlice,
+};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Text<'a> {
     Latin1(&'a [u8]),
     Utf16(&'a [u16]),
+    Wide(WideSlice<'a>),
 }
 
 impl<'a> Text<'a> {
@@ -31,6 +36,7 @@ impl<'a> Text<'a> {
         match self {
             Self::Latin1(bytes) => bytes.iter().map(|&byte| u16::from(byte)).collect(),
             Self::Utf16(units) => Cow::Borrowed(units),
+            Self::Wide(wide) => Cow::Owned(wide.to_vec()),
         }
     }
 
@@ -38,6 +44,7 @@ impl<'a> Text<'a> {
         match self {
             Self::Latin1(bytes) => bytes.len(),
             Self::Utf16(units) => units.len(),
+            Self::Wide(wide) => wide.len(),
         }
     }
 
@@ -53,6 +60,7 @@ impl<'a> Text<'a> {
         match self {
             Self::Latin1(bytes) => Self::Latin1(&bytes[bounds(bytes.len())]),
             Self::Utf16(units) => Self::Utf16(&units[bounds(units.len())]),
+            Self::Wide(wide) => Self::Wide(wide.part(start, len)),
         }
     }
 
@@ -61,16 +69,39 @@ impl<'a> Text<'a> {
         match (self, other) {
             (Self::Latin1(a), Self::Latin1(b)) => a.cmp(b),
             (Self::Utf16(a), Self::Utf16(b)) => a.cmp(b),
+            (Self::Wide(a), Self::Wide(b)) => a.cmp_wide(b),
             (Self::Latin1(a), Self::Utf16(b)) => wide(a).cmp(b.iter().copied()),
             (Self::Utf16(a), Self::Latin1(b)) => a.iter().copied().cmp(wide(b)),
+            (Self::Latin1(a), Self::Wide(b)) => b.cmp_latin1(a).reverse(),
+            (Self::Wide(a), Self::Latin1(b)) => a.cmp_latin1(b),
+            (Self::Utf16(a), Self::Wide(b)) => b.cmp_utf16(a).reverse(),
+            (Self::Wide(a), Self::Utf16(b)) => a.cmp_utf16(b),
+        }
+    }
+
+    pub(crate) fn eq_text(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Latin1(a), Self::Latin1(b)) => a == b,
+            (Self::Utf16(a), Self::Utf16(b)) => a == b,
+            (Self::Wide(a), Self::Wide(b)) => a.eq_wide(b),
+            (Self::Latin1(a), Self::Utf16(b)) => {
+                a.iter().map(|&c| u16::from(c)).eq(b.iter().copied())
+            }
+            (Self::Utf16(a), Self::Latin1(b)) => {
+                a.iter().copied().eq(b.iter().map(|&c| u16::from(c)))
+            }
+            (Self::Latin1(a), Self::Wide(b)) => a.len() == b.len() && b.eq_latin1(0, a),
+            (Self::Wide(a), Self::Latin1(b)) => a.len() == b.len() && a.eq_latin1(0, b),
+            (Self::Utf16(a), Self::Wide(b)) => a.len() == b.len() && b.eq_utf16(0, a),
+            (Self::Wide(a), Self::Utf16(b)) => a.len() == b.len() && a.eq_utf16(0, b),
         }
     }
 }
 
-/// Source text prepared for `eval`: either an `Arc<str>` shared with a flat long ASCII JS
+/// Source text prepared for `eval`: either a `SourceText` shared with a flat long ASCII JS
 /// string, or an owned copy for ropes, short strings, partial slices, and non-ASCII inputs.
 pub(crate) enum EvalSource {
-    Shared(Arc<str>),
+    Shared(SourceText),
     Owned(String),
 }
 
@@ -99,7 +130,7 @@ pub(crate) enum TakenText {
         end: usize,
     },
     Shared {
-        text: Arc<str>,
+        text: SourceText,
         start: usize,
         end: usize,
     },
@@ -124,71 +155,10 @@ impl TakenText {
     }
 }
 
-fn alloc_shared_slot(shared: &mut Vec<Option<Arc<str>>>, text: Arc<str>) -> u32 {
-    if let Some(slot) = shared.iter().position(Option::is_none) {
-        shared[slot] = Some(text);
-        return slot as u32;
-    }
-    let slot = shared.len() as u32;
-    shared.push(Some(text));
-    slot
-}
-
-pub(super) fn alloc_buffer_slot(
-    buffers: &mut Vec<Option<Vec<u8>>>,
-    free: &mut Vec<u32>,
-    buf: Vec<u8>,
-) -> u32 {
-    if let Some(slot) = free.pop() {
-        buffers[slot as usize] = Some(buf);
-        return slot;
-    }
-    let slot = buffers.len() as u32;
-    buffers.push(Some(buf));
-    slot
-}
-
-/// Releases a promoted shared slot and reports it if compiled code still holds a reference.
-/// Trailing empty slots are popped so `shared.is_empty()` restores the inlined fast sweep.
-#[cold]
-#[inline(never)]
-pub(super) fn free_shared(
-    shared: &mut Vec<Option<Arc<str>>>,
-    slot: u32,
-    outlived: &mut dyn FnMut(Arc<str>),
-) {
-    if let Some(entry) = shared.get_mut(slot as usize)
-        && let Some(text) = entry.take()
-        && Arc::strong_count(&text) > 1
-    {
-        outlived(text);
-    }
-    while shared.last().is_some_and(Option::is_none) {
-        shared.pop();
-    }
-}
-
-/// Releases an owned tail-append buffer slot onto the free list in constant time.
-/// Clearing both lists when no live buffers remain restores the fast sweep path.
-#[cold]
-#[inline(never)]
-pub(super) fn free_buffer(buffers: &mut Vec<Option<Vec<u8>>>, free: &mut Vec<u32>, slot: u32) {
-    if let Some(entry) = buffers.get_mut(slot as usize)
-        && entry.is_some()
-    {
-        *entry = None;
-        free.push(slot);
-        if free.len() == buffers.len() {
-            buffers.clear();
-            free.clear();
-        }
-    }
-}
-
 impl StringArena {
     #[inline]
     pub(crate) fn shared_text(&self, slot: u32) -> Option<&str> {
-        self.shared.get(slot as usize)?.as_deref()
+        self.shared.get(slot as usize)?.as_deref().map(Box::as_ref)
     }
 
     fn shared_unit(&self, slot: u32, index: u32) -> Option<u16> {
@@ -264,6 +234,10 @@ impl StringArena {
             StringKind::Slice { parent, start, .. } if *parent == BUFFER_PARENT => {
                 *self.buffer_bytes(*start)?.get(index)?
             }
+            StringKind::Slice { parent, start, .. } if *parent == WIDE_PARENT => {
+                let unit = self.wide_unit(*start, index as u32)?;
+                (unit < 128).then_some(unit as u8)?
+            }
             _ => return None,
         };
         (byte < 128).then_some(StringId(u32::from(byte) + 1))
@@ -271,12 +245,17 @@ impl StringArena {
 
     #[cold]
     #[inline(never)]
-    pub(super) fn sweep_shared(&mut self, full: bool, outlived: &mut dyn FnMut(Arc<str>)) -> usize {
+    pub(super) fn sweep_shared(
+        &mut self,
+        full: bool,
+        outlived: &mut dyn FnMut(SourceText),
+    ) -> usize {
         let Self {
             dynamic,
             shared,
             buffers,
             buffer_free,
+            wide,
             ..
         } = self;
         dynamic.sweep(full, |data| {
@@ -284,6 +263,7 @@ impl StringArena {
                 match parent {
                     StringId::EMPTY => free_shared(shared, start, outlived),
                     BUFFER_PARENT => free_buffer(buffers, buffer_free, start),
+                    WIDE_PARENT => super::wide::free_wide_blocks(wide, start),
                     _ => {}
                 }
             }
@@ -306,6 +286,9 @@ impl StringArena {
                 Some(Text::Latin1(self.buffer_bytes(*start)?))
             }
             StringKind::Utf16(units) => Some(Text::Utf16(units)),
+            StringKind::Slice { parent, start, len } if *parent == WIDE_PARENT => {
+                Some(Text::Wide(self.wide_slice_view(*start, 0, *len)?))
+            }
             StringKind::Slice { parent, start, len } => {
                 Some(self.text(*parent)?.part(*start, *len))
             }
@@ -339,6 +322,7 @@ impl StringArena {
         match self.text(id) {
             Some(Text::Latin1(bytes)) => bytes.get(index as usize).copied().map(u16::from),
             Some(Text::Utf16(units)) => units.get(index as usize).copied(),
+            Some(Text::Wide(wide)) => wide.unit_at(index),
             None => self.code_unit_for_index(id, index),
         }
     }
@@ -397,6 +381,9 @@ impl StringArena {
                 StringKind::Slice { parent, start, .. } if *parent == BUFFER_PARENT => {
                     return Some(self.buffer_unit(*start, index));
                 }
+                StringKind::Slice { parent, start, .. } if *parent == WIDE_PARENT => {
+                    return Some(self.wide_unit(*start, index));
+                }
                 StringKind::Slice { parent, start, .. } => {
                     index += *start;
                     id = *parent;
@@ -416,7 +403,7 @@ impl StringArena {
     }
 
     pub(crate) fn next_code_point(&mut self, id: StringId, index: u32) -> Option<(StringId, u32)> {
-        let first = self.code_unit_for_index(id, index)?;
+        let first = self.unit_at(id, index)?;
         if (0xD800..=0xDBFF).contains(&first)
             && let Some(second) = self.code_unit_at(id, index + 1)
             && (0xDC00..=0xDFFF).contains(&second)
@@ -438,6 +425,7 @@ impl StringArena {
         let unit = match self.text(id)? {
             Text::Latin1(bytes) => u16::from(*bytes.get(index as usize)?),
             Text::Utf16(units) => *units.get(index as usize)?,
+            Text::Wide(wide) => wide.unit_at(index)?,
         };
         (unit < 128).then_some(StringId(u32::from(unit) + 1))
     }
@@ -651,8 +639,7 @@ impl StringArena {
                 StringKind::Ascii(ascii) => {
                     let owned = ascii.take_long()?;
                     let len = owned.len() as u32;
-                    let arc: Arc<str> = Arc::from(&*owned);
-                    drop(owned);
+                    let arc: SourceText = Arc::new(owned);
                     let slot = alloc_shared_slot(shared, Arc::clone(&arc));
                     data.kind = StringKind::Slice {
                         parent: StringId::EMPTY,
@@ -740,22 +727,15 @@ impl StringArena {
                     Some(Text::Latin1(arena.buffer_bytes(*start)?))
                 }
                 StringKind::Utf16(units) => Some(Text::Utf16(units)),
+                StringKind::Slice { parent, start, len } if *parent == WIDE_PARENT => {
+                    Some(Text::Wide(arena.wide_slice_view(*start, 0, *len)?))
+                }
                 StringKind::Slice { parent, start, len } => {
                     Some(arena.text(*parent)?.part(*start, *len))
                 }
                 StringKind::Rope { .. } => None,
             }
         }
-        let same_flat = |a: Text<'_>, b: Text<'_>| match (a, b) {
-            (Text::Latin1(a), Text::Latin1(b)) => a == b,
-            (Text::Utf16(a), Text::Utf16(b)) => a == b,
-            (Text::Latin1(a), Text::Utf16(b)) => {
-                a.iter().map(|&c| u16::from(c)).eq(b.iter().copied())
-            }
-            (Text::Utf16(a), Text::Latin1(b)) => {
-                a.iter().copied().eq(b.iter().map(|&c| u16::from(c)))
-            }
-        };
         let (a, b) = match (left.is_gc_managed(), right.is_gc_managed()) {
             (true, true) => {
                 let (Some(a), Some(b)) = (self.get(left), self.get(right)) else {
@@ -792,7 +772,7 @@ impl StringArena {
             (false, false) => return false,
         };
         match (a, b) {
-            (Some(a), Some(b)) => same_flat(a, b),
+            (Some(a), Some(b)) => a.eq_text(b),
             _ => self.code_units(left) == self.code_units(right),
         }
     }
@@ -807,15 +787,6 @@ impl StringArena {
 }
 
 impl StringArena {
-    /// The text of a slice or rope as a string of its own. The common case holds one byte for
-    /// each character and is written once, without a detour through UTF-16.
-    pub(super) fn flat_kind(&self, id: StringId) -> StringKind {
-        match self.latin1_bytes(id) {
-            Some(bytes) => super::build::latin1_kind(bytes),
-            None => super::kind_from_units(&self.code_units(id)),
-        }
-    }
-
     /// Code for `eval` is long and nearly all of it is ASCII, which is UTF-8 already.
     /// Returns `None` for text that is stored as UTF-16.
     #[optimize(size)]

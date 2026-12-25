@@ -6,8 +6,8 @@
 
 use super::array::is_array_value;
 use super::json_codec::{
-    JsonSources, json_parse_string, json_parse_string_with_sources, json_stringify_value,
-    member_separator, newline_indent, type_error, validate_json_primitive, write_number_json,
+    JsonSources, json_parse_string_with_sources, json_stringify_value, member_separator,
+    newline_indent, type_error, validate_json_primitive, write_number_json,
 };
 use super::object::{define_data, is_callable, is_proxy_header};
 use super::{R, arg, err, fresh_object, method, sval, to_num, to_str, to_text, with_roots};
@@ -323,6 +323,11 @@ fn parse_native(
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
+    if args.len() <= 1
+        && let Some(text) = arg(args, 0).as_string()
+    {
+        return super::json_codec::json_parse_string_vm(vm, text);
+    }
     let text = to_str(vm, host, arg(args, 0))?;
     let reviver = arg(args, 1);
     with_roots(vm, |vm| {
@@ -331,7 +336,7 @@ fn parse_native(
         let object_proto = vm.intrinsics.object_proto;
         let array_proto = vm.intrinsics.array_proto;
         if !is_callable(vm, reviver) {
-            return json_parse_string(text, &mut vm.heap, &mut vm.atoms, object_proto, array_proto);
+            return super::json_codec::json_parse_string_vm(vm, text);
         }
         let (parsed, mut sources) = json_parse_string_with_sources(
             text,
@@ -843,7 +848,7 @@ mod tests {
         let ints = parse(&mut f, "[1,2,3]"); let floats = parse(&mut f, "[1,2.5,-0]"); let mixed = parse(&mut f, "[1,\"x\",null]"); let empty = parse(&mut f, "[]");
         let elements_of = |v: Value| f.heap.header(v.as_object().expect("array")).elements.expect("elements");
         let (e, e2, e3) = (elements_of(ints), elements_of(floats), elements_of(mixed));
-        assert!(matches!(f.heap.elements.get(e), Some(ElementsKind::PackedI32(_)))); assert!(matches!(f.heap.elements.get(e2), Some(ElementsKind::PackedF64(_))));
+        assert!(matches!(f.heap.elements.get(e), Some(ElementsKind::InlineI32 { len: 3, data: [1, 2, 3] }))); assert!(matches!(f.heap.elements.get(e2), Some(ElementsKind::PackedF64(_))));
         assert!(matches!(f.heap.elements.get(e3), Some(ElementsKind::PackedValues(_))));
         assert_eq!(stringify(&f, ints, None).as_deref(), Some("[1,2,3]")); assert_eq!(stringify(&f, floats, None).as_deref(), Some("[1,2.5,0]"));
         assert_eq!(stringify(&f, mixed, None).as_deref(), Some("[1,\"x\",null]")); assert_eq!(stringify(&f, empty, None).as_deref(), Some("[]"));

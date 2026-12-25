@@ -502,9 +502,9 @@ pub(crate) fn install_iterator_natives(
         }
         let generator_proto =
             install_global_methods(vm, host, "__ksGeneratorProto", &GENERATOR_METHODS)?;
-        crate::vm::remember_generators(vm, generator_proto, proto);
         let async_gen_proto =
             install_global_methods(vm, host, "__ks_async_gen_proto", &ASYNC_GENERATOR_METHODS)?;
+        crate::vm::remember_generators(vm, generator_proto, async_gen_proto, proto);
         install_global_methods(vm, host, "__ks_async_from_sync_proto", &ASYNC_FROM_SYNC_METHODS)?;
         let async_iter_proto = async_gen_proto
             .as_object()

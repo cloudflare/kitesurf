@@ -12,6 +12,8 @@ mod native;
 mod rounds;
 mod start;
 pub(crate) mod instance;
+mod known;
+mod spread;
 mod super_call;
 mod trap;
 pub(crate) use cache::CallCache;
@@ -30,8 +32,10 @@ use super::frame::{
     FRAME_IS_SAMPLED, MAX_CALL_DEPTH,
 };
 use super::indexed_ops::Ran;
+use super::packed::Packed;
 use super::{CallOutcome, OpResult, Vm, call_text, exception, ic, known_error, property};
 use native::Native;
+pub(super) use native::is_string_replace;
 use start::{find, push};
 const ERR_NATIVE_MISSING: &str = "native function is missing";
 pub(crate) const ERR_MAX_STACK: &str = "Maximum call stack size exceeded";
@@ -66,7 +70,7 @@ pub(crate) fn fast_prototype(
     Some(value.as_object())
 }
 pub(super) fn closure_flags(vm: &Vm, header: ObjHeader) -> Option<ChunkFlags> {
-    let chunk = vm.heap.closures.get_raw(header.payload as u32)?.chunk?;
+    let chunk = crate::vm::upvalue::closure_chunk(header)?;
     vm.chunks.get(chunk)?.flags()
 }
 pub(super) fn chunk_is_derived_ctor(vm: &Vm, chunk: ChunkId) -> bool {
@@ -85,19 +89,15 @@ pub(super) fn is_default_derived_ctor(vm: &mut Vm, callee: ObjectId, chunk: Chun
                 && decode_op(body.code[1]) == Opcode::Return
                 && body.param_count == 0
                 && body.consts.is_empty()
-                && body.atoms.is_empty()
-                && body.ics.is_empty()
+                && body.atoms().is_empty()
+                && body.ic_count() == 0
                 && body.upvalues.is_empty()
-                && body.handlers.is_empty()
-                && body.child_chunks.is_empty()
+                && body.handlers().is_empty()
+                && body.child_chunks().is_empty()
         })
 }
 fn closure_chunk(vm: &Vm, closure: ObjectId) -> Option<ChunkId> {
-    let header = vm.heap.header(closure);
-    vm.heap
-        .closures
-        .get_raw(header.payload as u32)
-        .and_then(|data| data.chunk)
+    crate::vm::upvalue::closure_chunk(vm.heap.header(closure))
 }
 fn chunk_layout(vm: &mut Vm, chunk: ChunkId) -> Result<(bool, bool, bool, bool, bool), JsError> {
     let body = body_of(vm, chunk)?;
@@ -128,22 +128,24 @@ fn coerce_sloppy_this(
     Ok(if boxed.is_undefined() { this } else { boxed })
 }
 pub(crate) use accessor::{
-    FastAccessor, call_getter, enter_field_init, enter_field_init_resume, enter_getter,
-    enter_private, enter_prop_get_fast, enter_prop_set_fast, enter_setter,
+    FastAccessor, call_getter, enter_field_init, enter_getter, enter_private, enter_prop_get_fast,
+    enter_prop_set_fast, enter_setter,
 };
 pub(crate) use callback::{
-    Callback, InvokeReturn, call_reaction_handler, finish_invoked, sort_in_loop, with_callback,
-    with_microtask_drain,
+    ActiveReplace, Callback, InvokeReturn, call_reaction_handler, call_reaction_handler_slot,
+    finish_invoked, replace_in_loop, sort_in_loop, with_callback, with_microtask_drain,
 };
-pub(crate) use enter::{push_call, push_closure_fast};
+pub(crate) use enter::{FastCall, push_call, push_closure_fast};
 pub(crate) use forward::{apply_arguments, bound_function, is_bound_value, unwind_bound_chain};
-pub(crate) use leave::{FastReturn, fast_return};
+pub(crate) use leave::{FastReturn, IterReturn, fast_return, finish_method_call, return_iter_result};
 pub(crate) use native::{fast_getter_kind, mark_shortcuts, run_fast_getter};
 pub(crate) use rounds::finish_round;
+pub(crate) use spread::push_apply_arguments_fast;
 pub(crate) use start::{
-    Place, Target, closure_payload, push_frame, push_generator, push_suspended, restart_frame,
+    Place, Target, closure_payload, push_async_generator, push_frame, push_generator,
+    push_suspended, restart_frame,
 };
-pub(crate) use super_call::{SuperPush, push_class_ext_resume, push_construct_fast};
+pub(crate) use super_call::{SuperPush, push_class_ext_resume, push_construct_fast, pushes_ext_frame};
 pub(crate) use trap::{
     drop_note, enter_get, enter_get_direct, enter_get_element, enter_has, enter_set,
     enter_set_element, finish_trap,
@@ -156,7 +158,7 @@ pub(crate) fn pop_frame_cleanup(vm: &mut Vm, frame: CallFrame) {
         vm,
         vm.frames.len().saturating_sub(1),
         frame.has_cold(),
-        frame.cold_idx,
+        frame.cold_idx(),
     );
     if frame.has_flag(super::frame::FRAME_HAS_PARKED)
         || vm
@@ -166,6 +168,14 @@ pub(crate) fn pop_frame_cleanup(vm: &mut Vm, frame: CallFrame) {
         super::iter::spill_parked(vm);
     }
     vm.frames.pop();
+    if frame.clears_on_return() {
+        vm.drop_unused_registers();
+        let start = frame.reg_base() as usize;
+        let end = (frame.reg_end() as usize).min(vm.regs.len());
+        if start < end {
+            vm.regs[start..end].fill(Value::UNDEFINED);
+        }
+    }
 }
 /// Pushes a frame for a call from Rust, above all registers that are in use.
 pub(super) fn push_from_rust(
@@ -301,7 +311,7 @@ fn push_js_frame(
     let Some(caller_frame) = vm.frames.last_mut() else {
         return fail_kind(vm, instr_pc, ErrorKind::InternalError, "no caller frame");
     };
-    caller_frame.pc = resume_pc;
+    caller_frame.set_pc(resume_pc);
     if construct && is_default_derived_ctor(vm, callee, chunk) {
         match super_call::push_inherited(vm, callee, site) {
             SuperPush::Pushed => return CallOutcome::Pushed,
@@ -383,9 +393,12 @@ pub(super) fn fail_callee(vm: &mut Vm, instr_pc: u32, callee: Value) -> CallOutc
 #[inline(never)]
 fn iterated_value(vm: &mut Vm, instr_pc: u32) -> Option<Value> {
     let frame = vm.frames.last().copied()?;
-    let word = *body_of(vm, frame.chunk).ok()?.code.get(instr_pc as usize)?;
+    let word = *body_of(vm, frame.chunk())
+        .ok()?
+        .code
+        .get(instr_pc as usize)?;
     let creates = decode_op(word) == Opcode::Call && decode_c(word) == CALL_ITERATOR_METHOD;
-    let receiver = frame.reg_base as usize + usize::from(decode_a(word)) + 1;
+    let receiver = frame.reg_base() as usize + usize::from(decode_a(word)) + 1;
     creates.then(|| vm.regs.get(receiver).copied())?
 }
 fn fail_constructor(vm: &mut Vm, instr_pc: u32, callee: Value) -> CallOutcome {
@@ -395,7 +408,7 @@ fn fail_constructor(vm: &mut Vm, instr_pc: u32, callee: Value) -> CallOutcome {
 /// Stores where the running frame continues, so that a stack trace can find its line.
 pub(super) fn store_pc(vm: &mut Vm, resume_pc: u32) {
     if let Some(frame) = vm.frames.last_mut() {
-        frame.pc = resume_pc;
+        frame.set_pc(resume_pc);
     }
 }
 fn set_reg(vm: &mut Vm, slot: usize, value: Value) {
@@ -412,7 +425,7 @@ fn current_site(
     resume_pc: u32,
 ) -> Option<(CallSite, CallFrame)> {
     let frame = vm.frames.last().copied()?;
-    let caller_base = frame.reg_base as usize;
+    let caller_base = frame.reg_base() as usize;
     Some((
         CallSite {
             caller_base,
@@ -532,53 +545,164 @@ fn fail_callee_ran(vm: &mut Vm, instr_pc: u32, callee: Value) -> Ran {
     }
 }
 
-/// Calls whatever `callee` is, with the arguments in the caller's window. Built-ins come first,
-/// as the loop has already called every function that only needs a frame.
-#[inline(never)]
+/// Packs call register, argument count, instruction delta and resume PC into one register.
+/// Keeps `call_known_slot` at four Wasm parameters so none spill onto the machine stack.
+#[inline(always)]
+pub(crate) const fn pack_call_site(a: u8, argc: u8, instr_pc: u32, resume_pc: u32) -> u64 {
+    let delta = resume_pc.wrapping_sub(instr_pc) & 0xFF;
+    (a as u64) | ((argc as u64) << 8) | ((delta as u64) << 16) | ((resume_pc as u64) << 32)
+}
+
+/// Packs a one-word `Call` or `CallMethodIc` site without recomputing `instr_pc` in `run_u32`.
+/// Both opcodes are one word long, so `instr_pc` is always `resume_pc.wrapping_sub(1)`.
+#[inline(always)]
+pub(crate) const fn pack_call_one(a: u8, argc: u8, resume_pc: u32) -> u64 {
+    (a as u64) | ((argc as u64) << 8) | (1u64 << 16) | ((resume_pc as u64) << 32)
+}
+
+/// Calls whatever `callee` is, with the arguments in the caller's window.
+/// Routes active static-slot VMs through shortcut dispatch and nested VMs to the slow path.
+#[inline(always)]
 pub(crate) fn call_known(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     callee: Value,
-    a: u8,
-    argc: u8,
-    instr_pc: u32,
-    resume_pc: u32,
+    site_bits: u64,
+) -> Ran {
+    if core::ptr::eq(vm, super::slot::addr()) {
+        call_known_via_slot(vm, host, callee, site_bits)
+    } else {
+        call_known_slow(vm, host, callee, site_bits)
+    }
+}
+
+/// Dispatches cold `call_known` callers on the active VM slot through `call_known_slot`.
+/// Ensures IC-miss first calls take shortcuts without giving shortcut helpers a second caller.
+#[cold]
+#[inline(never)]
+fn call_known_via_slot(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    callee: Value,
+    site_bits: u64,
 ) -> Ran {
     let Some(caller) = vm.frames.last() else {
         return Ran::Unhandled;
     };
-    let caller_base = caller.reg_base as usize;
+    let slot = caller.reg_base() as usize + usize::from(site_bits as u8);
+    let sc = callee
+        .as_object()
+        .and_then(|id| Native::find(vm, id))
+        .map_or(0, Native::shortcut_id);
+    let win_sc = u64::from(slot as u32) | (u64::from(sc) << 32);
+    let packed = call_known_slot(vm, host, callee, site_bits, win_sc);
+    if packed.is_value() {
+        set_reg(vm, slot, packed.value());
+        Ran::Done
+    } else if packed.is_caught() {
+        Ran::Caught
+    } else {
+        Ran::Unhandled
+    }
+}
+
+#[inline(always)]
+pub(super) fn call_known_hint(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    callee: Value,
+    site_bits: u64,
+    win_sc: u64,
+) -> Packed {
+    if core::ptr::eq(vm, super::slot::addr()) {
+        call_known_slot(vm, host, callee, site_bits, win_sc)
+    } else {
+        known::call_known_hint_slow(vm, host, callee, site_bits)
+    }
+}
+
+#[inline(never)]
+fn call_known_slot(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    callee: Value,
+    site_bits: u64,
+    win_sc: u64,
+) -> Packed {
+    let window = win_sc as u32 as usize;
+    let mut arg_window = window;
+    let mut shortcut = native::Shortcut((win_sc >> 32) as u32);
+    let mut eff_site = site_bits;
+    if shortcut == native::Shortcut::FORWARD
+        && let Some((target_sc, shifted)) =
+            forward::try_unwrap_shortcut(vm, callee, window, site_bits)
+    {
+        shortcut = target_sc;
+        arg_window = window + 1;
+        eff_site = shifted;
+    }
+    if shortcut.0 >= 2 {
+        let packed = native::run_shortcut(vm, host, shortcut, window, arg_window, eff_site);
+        if packed != Value::EMPTY.to_bits() {
+            return Packed::from_bits(packed);
+        }
+    }
+    known::call_known_fallback(vm, host, callee, site_bits)
+}
+
+/// Cold fallback when a second nested VM runs outside the static slot.
+/// Skips shortcuts so none of the shortcut helpers acquire a second caller.
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn call_known_slow(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    callee: Value,
+    site_bits: u64,
+) -> Ran {
+    let a = site_bits as u8;
+    let argc = (site_bits >> 8) as u8;
+    let resume_pc = (site_bits >> 32) as u32;
+    let instr_pc = resume_pc.wrapping_sub(u32::from((site_bits >> 16) as u8));
+    let Some(caller) = vm.frames.last() else {
+        return Ran::Unhandled;
+    };
+    let caller_base = caller.reg_base() as usize;
     let slot = caller_base + usize::from(a);
     let Some(callee_id) = callee.as_object() else {
         return fail_callee_ran(vm, instr_pc, callee);
     };
     vm.safe_point(host);
-    let (native, argc) = match forward::direct_native(vm, callee_id, slot, argc) {
-        Some(pair) => pair,
-        None => {
-            if super::iter::try_call_generator(vm, callee_id, slot, argc) {
-                return Ran::Done;
-            }
-            let a_argc = u32::from(a) | (u32::from(argc) << 8);
-            let (cid, cb) = (callee_id, caller_base);
-            let r = call_other(vm, host, cid, cb, a_argc, instr_pc, resume_pc);
-            if r <= 2 {
-                return match r {
-                    0 => Ran::Done,
-                    1 => Ran::Caught,
-                    _ => Ran::Unhandled,
-                };
-            }
-            let Some(id) = vm.regs[slot].as_object() else {
-                return Ran::Unhandled;
-            };
-            let Some(native) = Native::find(vm, id) else {
-                return Ran::Unhandled;
-            };
-            (native, (r >> 8) as u8)
-        }
+    if let Some(native) = Native::find(vm, callee_id)
+        && !native.forwards()
+    {
+        return native::call_slow(vm, host, native, a, argc, instr_pc, resume_pc);
+    }
+    let a_argc = u32::from(a) | (u32::from(argc) << 8);
+    let r = call_other(
+        vm,
+        host,
+        callee_id,
+        caller_base,
+        a_argc,
+        instr_pc,
+        resume_pc,
+    );
+    if r <= 2 {
+        return match r {
+            0 => Ran::Done,
+            1 => Ran::Caught,
+            _ => Ran::Unhandled,
+        };
+    }
+    let Some(id) = vm.regs[slot].as_object() else {
+        return Ran::Unhandled;
     };
-    native::call(vm, host, native, caller_base, a, argc, instr_pc, resume_pc)
+    let Some(native) = Native::find(vm, id) else {
+        return Ran::Unhandled;
+    };
+    native::call_slow(vm, host, native, a, (r >> 8) as u8, instr_pc, resume_pc)
 }
 
 /// Executes `Call` against the caller's overlapping window, for callers that have not read the
@@ -593,7 +717,12 @@ pub(crate) fn call_ic(
 ) -> Ran {
     let slot = vm.top_reg_base() + usize::from(a);
     let callee = vm.regs.get(slot).copied().unwrap_or(Value::UNDEFINED);
-    call_known(vm, host, callee, a, argc, instr_pc, resume_pc)
+    call_known(
+        vm,
+        host,
+        callee,
+        pack_call_site(a, argc, instr_pc, resume_pc),
+    )
 }
 /// Executes `Construct` with `[callee, args..]` in the caller's window.
 #[inline(never)]
@@ -737,16 +866,29 @@ pub(crate) fn call_method_ic(
         .get(receiver_slot)
         .copied()
         .unwrap_or(Value::UNDEFINED);
-    if let Some(outcome) = host_method_call(vm, host, frame.chunk, ic_index, site, receiver) {
+    if let Some(outcome) = host_method_call(vm, host, frame.chunk(), ic_index, site, receiver) {
         return settle(vm, slot, outcome);
     }
-    let callee = match ic::get_prop_ic(vm, host, frame.chunk, ic_index, receiver, instr_pc) {
+    let callee = match ic::get_prop_ic(
+        vm,
+        host,
+        frame.chunk(),
+        ic_index,
+        receiver,
+        instr_pc,
+        super::frame::METHOD_GET_DST | u16::from(a),
+    ) {
         OpResult::Value(value) => value,
         OpResult::Caught => return Ran::Caught,
         OpResult::Unhandled => return Ran::Unhandled,
     };
     set_reg(vm, slot, callee);
-    call_known(vm, host, callee, a, argc, instr_pc, resume_pc)
+    call_known(
+        vm,
+        host,
+        callee,
+        pack_call_site(a, argc, instr_pc, resume_pc),
+    )
 }
 /// Pushes a Rust-invoked closure frame with `this` and arguments in registers.
 pub(super) fn push_invoke_frame(
@@ -822,181 +964,4 @@ pub(crate) fn call_value_inner(
     }
 }
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::atom::Atom;
-    use crate::compiler::bytecode::{InlineCache, Opcode, encode_abc, encode_abx};
-    use crate::host::HostHandle;
-    #[derive(Default)]
-    struct MethodHost {
-        disabled: bool,
-        get_value: Value,
-        method_calls: u32,
-        get_calls: u32,
-        call_calls: u32,
-        last: Option<(Atom, HostHandle, Value, Option<i32>)>,
-    }
-    impl HostHooks<Vm> for MethodHost {
-        fn host_call_method(
-            &mut self,
-            _vm: &mut Vm,
-            h: HostHandle,
-            recv: Value,
-            key: Atom,
-            args: &[Value],
-        ) -> Option<Result<MethodCall, JsError>> {
-            self.method_calls += 1;
-            self.last = Some((key, h, recv, args.first().and_then(|value| value.as_i32())));
-            if self.disabled {
-                return None;
-            }
-            let value = args.first().and_then(|value| value.as_i32()).unwrap_or(0);
-            Some(Ok(MethodCall::Returned(Value::from_i32(value + 100))))
-        }
-        fn host_get_prop(
-            &mut self,
-            _vm: &mut Vm,
-            _h: HostHandle,
-            _recv: Value,
-            _key: Atom,
-        ) -> Result<Value, JsError> {
-            self.get_calls += 1;
-            Ok(self.get_value)
-        }
-        fn host_call(
-            &mut self,
-            _vm: &mut Vm,
-            _h: HostHandle,
-            _this: Value,
-            _args: &[Value],
-        ) -> Result<Value, JsError> {
-            self.call_calls += 1;
-            Ok(Value::from_i32(55))
-        }
-    }
-    fn method_chunk(vm: &mut Vm, receiver: Value, atom: Atom, arg: i32) -> ChunkId {
-        let mut chunk = ChunkBody {
-            max_regs: 4,
-            code: vec![
-                encode_abx(Opcode::LoadConst, 1, 0),
-                encode_abx(Opcode::LoadSmi, 2, arg as u16),
-                encode_abc(Opcode::CallMethodIc, 0, 1, 0),
-                encode_abx(Opcode::Return, 0, 0),
-            ],
-            ..ChunkBody::default()
-        };
-        chunk.consts.push(receiver);
-        chunk.ics.push(InlineCache::new(atom));
-        vm.register_chunk(chunk)
-    }
-    #[test]
-    fn call_method_ic_prefers_host_call_method() {
-        let mut vm = Vm::new();
-        let atom = vm.intern("step");
-        let receiver = vm.alloc_host_object(HostHandle::new(5), false);
-        vm.root_temp(receiver);
-        let mut host = MethodHost::default();
-        let chunk = method_chunk(&mut vm, receiver, atom, 7);
-        let result = vm
-            .execute_chunk(chunk, Value::UNDEFINED, &[], &mut host)
-            .expect("host method call");
-        assert_eq!(result, Value::from_i32(107));
-        assert_eq!(
-            (host.method_calls, host.get_calls, host.call_calls),
-            (1, 0, 0)
-        );
-        assert_eq!(
-            host.last,
-            Some((atom, HostHandle::new(5), receiver, Some(7)))
-        );
-    }
-    #[test]
-    fn a_host_property_that_is_no_function_is_named_in_the_error() {
-        struct MissingMethod;
-        impl HostHooks<Vm> for MissingMethod {
-            fn host_call_method(
-                &mut self,
-                _vm: &mut Vm,
-                _h: HostHandle,
-                _recv: Value,
-                _key: Atom,
-                _args: &[Value],
-            ) -> Option<Result<MethodCall, JsError>> {
-                Some(Ok(MethodCall::NotCallable(Value::UNDEFINED)))
-            }
-        }
-        let mut realm = crate::realm::Realm::new().expect("realm");
-        let list = realm.vm.alloc_host_object(HostHandle::new(5), false);
-        realm.vm.root_temp(list);
-        let atom = realm.vm.intern("list");
-        realm.vm.declare_global(atom, list, true);
-        let error = realm
-            .eval_value("list.add(1)", &mut MissingMethod)
-            .expect_err("not a function");
-        assert_eq!(error.message, "list.add is not a function");
-    }
-    #[test]
-    fn call_method_ic_falls_back_when_host_returns_none() {
-        let mut vm = Vm::new();
-        let atom = vm.intern("step");
-        let receiver = vm.alloc_host_object(HostHandle::new(5), false);
-        let callable = vm.alloc_host_object(HostHandle::new(7), true);
-        vm.root_temp(receiver);
-        vm.root_temp(callable);
-        let mut host = MethodHost {
-            disabled: true,
-            get_value: callable,
-            ..MethodHost::default()
-        };
-        let chunk = method_chunk(&mut vm, receiver, atom, 3);
-        let result = vm
-            .execute_chunk(chunk, Value::UNDEFINED, &[], &mut host)
-            .expect("host fallback call");
-        assert_eq!(result, Value::from_i32(55));
-        assert_eq!(
-            (host.method_calls, host.get_calls, host.call_calls),
-            (1, 1, 1)
-        );
-    }
-    #[test]
-    fn async_calls_return_promises() {
-        let mut engine = crate::Engine::new().expect("engine");
-        let setup = r#"
-            var rejected = 0, awaited = 0, flat = 0, err = "", arrowErr = "";
-            (async () => { throw 1; })().catch(e => { rejected = e; });
-            (async () => { awaited = await 41 + 1; })();
-            async function g() { return Promise.resolve(7); }
-            g().then(v => { flat = v; });
-            try { new (async function () {})(); } catch (e) { err = e.name; }
-            try { new (async () => {})(); } catch (e) { arrowErr = e.name; }
-            var isPromise = (async () => 42)() instanceof Promise;
-        "#;
-        engine.eval_script(setup).expect("setup");
-        let mut eval = |src: &str| engine.eval_script(src).expect("eval");
-        let checks = "[isPromise, rejected, awaited, flat, err, arrowErr].join('|')";
-        assert_eq!(eval(checks), "true|1|42|7|TypeError|TypeError");
-        assert_eq!(eval("(function () { return 5; })()"), "5");
-    }
-    #[test]
-    fn sloppy_this_coercion_binds_global_and_boxes_primitives() {
-        let mut engine = crate::Engine::new().expect("engine");
-        let setup = r#"
-            var obj = {};
-            var bare = (function () { return this; })();
-            function setGlobal() { this.p2 = 1; }
-            setGlobal();
-            var boxed = (function () { return this; }).call("s");
-            var nullish = (function () { return this; }).apply(null, []);
-            var nested = (function () { return (function () { return this; })(); })();
-            var arrow = (function () { return () => this; }).call(obj);
-            var strictUndef = (function () { "use strict"; return this; })();
-            var strictPrim = (function () { "use strict"; return this; }).call(1);
-        "#;
-        engine.eval_script(setup).expect("setup");
-        let mut eval = |src: &str| engine.eval_script(src).expect("eval");
-        let checks = "[bare === globalThis, globalThis.p2, typeof boxed, boxed.valueOf(), \
-            nullish === globalThis, nested === globalThis, arrow() === obj, \
-            strictUndef === undefined, strictPrim === 1].join('|')";
-        assert_eq!(eval(checks), "true|1|object|s|true|true|true|true|true");
-    }
-}
+mod tests;

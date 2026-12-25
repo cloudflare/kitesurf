@@ -216,19 +216,15 @@ pub fn detach(buffer: &mut Buf) {
 }
 
 /// Resizes an ArrayBuffer, zero-filling growth and enforcing any maximum.
+/// Rejects non-owned buffers as out-of-bounds and OOM as a JS RangeError.
 pub fn resize(buffer: &mut Buf, new_byte_length: u32, max_byte_length: Option<u32>) -> Res<()> {
     check_buffer(buffer, new_byte_length, max_byte_length)?;
-    let new_len = new_byte_length as usize;
-    let owned = buffer
-        .owned_mut()
-        .ok_or_else(|| type_error(DATA_VIEW_OOB))?;
-    let current = owned.len();
-    if new_len > current {
-        owned
-            .try_reserve_exact(new_len - current)
-            .map_err(|_| range_error(ALLOC_FAILED))?;
+    if buffer.owned().is_none() {
+        return Err(type_error(DATA_VIEW_OOB));
     }
-    owned.resize(new_len, 0);
+    if !buffer.resize_owned(new_byte_length as usize) {
+        return Err(range_error(ALLOC_FAILED));
+    }
     Ok(())
 }
 

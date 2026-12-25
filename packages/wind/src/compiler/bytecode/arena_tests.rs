@@ -24,8 +24,15 @@ fn push(vm: &mut Vm) -> ChunkId {
 
 fn parent_of(vm: &mut Vm, children: &[ChunkId]) -> ChunkId {
     vm.chunks.push(ChunkBody {
-        code: vec![encode_abx(Opcode::Return, 0, 0)],
-        child_chunks: children.to_vec(),
+        code: Box::from([encode_abx(Opcode::Return, 0, 0)]),
+        cold: ChunkBody::pack_cold(
+            Vec::new(),
+            Box::default(),
+            children.to_vec(),
+            Box::default(),
+            Box::default(),
+            0,
+        ),
         ..ChunkBody::default()
     })
 }
@@ -94,20 +101,20 @@ fn a_running_frame_keeps_its_code() {
     let child = push(&mut vm);
     let chunk = parent_of(&mut vm, &[child]);
     let object = vm.alloc_plain_object(SlabClass::Class0, ShapeId::EMPTY);
-    vm.frames.push(CallFrame {
+    vm.frames.push(CallFrame::new(
         chunk,
-        closure: object.as_object().expect("object"),
-        pc: 0,
-        reg_base: 0,
-        ret_dst: 0,
-        argc: 0,
-        flags: 0,
-        cold_idx: u16::MAX,
-        reg_end: 0,
-        upvals_len: 0,
-        upvals: 0,
-        body: 0,
-    });
+        object.as_object().expect("object"),
+        0,
+        0,
+        0,
+        0,
+        0,
+        u16::MAX,
+        0,
+        0,
+        0,
+        0,
+    ));
     assert_eq!(collect(&mut vm), 0);
     vm.frames.pop();
     assert_eq!(collect(&mut vm), 2);

@@ -64,6 +64,9 @@ pub(crate) fn shape_props(vm: &Vm, shape: ShapeId) -> ShapeProps {
     entries.reverse();
     entries
 }
+// Built-in -> property lookup -> accessor -> run_u32 spans ~10 Wasm frames per cycle, so charge
+// three stack-guard units (1.5 KiB), matching proxy traps, to stop before V8's native stack.
+pub(super) const ACCESSOR_STACK_WEIGHT: u32 = 3;
 pub(super) fn get_hidden_private(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -77,7 +80,7 @@ pub(super) fn get_hidden_private(
     };
     let owner = by_recv.or_else(|| {
         let frame = vm.frames.last().copied()?;
-        let proto = super::call::fast_prototype(vm, frame.closure, vm.atom_prototype)??;
+        let proto = super::call::fast_prototype(vm, frame.closure(), vm.atom_prototype)??;
         own_private(vm, proto, atom).map(|_| proto)
     });
     let Some(owner) = owner else {
@@ -85,7 +88,7 @@ pub(super) fn get_hidden_private(
     };
     let (flags, value, _) = own_private(vm, owner, atom).unwrap_or(MISSING);
     if flags.is_accessor() && is_callable(vm, value) {
-        return vm.call_value(value, recv, &[], host);
+        return vm.call_value_weighted(value, recv, &[], host, ACCESSOR_STACK_WEIGHT);
     }
     Ok(value)
 }
@@ -349,7 +352,7 @@ fn get_dict_property(
             return Ok(Some(value));
         }
         if is_callable(vm, getter) {
-            let value = vm.call_value(getter, recv, &[], host)?;
+            let value = vm.call_value_weighted(getter, recv, &[], host, ACCESSOR_STACK_WEIGHT)?;
             return Ok(Some(value));
         }
         return Ok(Some(Value::UNDEFINED));
@@ -526,7 +529,7 @@ pub(super) fn try_set_own(
         if entry.flags.is_accessor() {
             let setter = entry.setter;
             if is_callable(vm, setter) {
-                vm.call_value(setter, recv, &[value], host)?;
+                vm.call_value_weighted(setter, recv, &[value], host, ACCESSOR_STACK_WEIGHT)?;
             } else if strict {
                 return Err(property_errors::read_only(vm, recv, atom));
             }
@@ -815,7 +818,7 @@ pub fn own_enumerable_keys(
 #[rustfmt::skip]
 pub(super) fn closure_has_prototype(vm: &Vm, header: ObjHeader) -> bool {
     if header.flags & crate::builtins::FLAG_NON_CONSTRUCTIBLE != 0 { return false; }
-    let Some(flags) = vm.heap.closures.get_raw(header.payload as u32).and_then(|data| data.chunk).and_then(|chunk| vm.chunks.get(chunk)).and_then(|entry| entry.flags()).map(|flags| flags.0) else { return false; };
+    let Some(flags) = super::upvalue::closure_chunk(header).and_then(|chunk| vm.chunks.get(chunk)).and_then(|entry| entry.flags()).map(|flags| flags.0) else { return false; };
     const BOUND: u16 = 1 << 15; const ARROW: u16 = crate::compiler::bytecode::ChunkFlags::ARROW; const GENERATOR: u16 = crate::compiler::bytecode::ChunkFlags::GENERATOR; const NON_CTOR: u16 = ARROW | crate::compiler::bytecode::ChunkFlags::ASYNC | crate::compiler::bytecode::ChunkFlags::METHOD; const CTORS: u16 = crate::compiler::bytecode::ChunkFlags::CONSTRUCTOR | crate::compiler::bytecode::ChunkFlags::DERIVED_CTOR;
     if flags & BOUND != 0 { return false; }
     if flags & GENERATOR != 0 { return true; }

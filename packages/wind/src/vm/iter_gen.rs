@@ -302,6 +302,33 @@ pub(crate) fn array_from_window(vm: &mut Vm, base: usize, start: u8, count: u8) 
     array_from_registers(vm, start..start + usize::from(count))
 }
 
+/// Builds a dense array by copying one packed primitive literal from `chunk`.
+/// Fuel is charged before cloning so tight loops cannot bypass the work budget.
+pub(crate) fn array_from_const(
+    vm: &mut Vm,
+    chunk: ChunkId,
+    index: usize,
+) -> Result<Value, JsError> {
+    let len = {
+        let body = vm.chunk_body(chunk)?;
+        let Some(entry) = body.const_arrays().get(index) else {
+            return Err(JsError::new(
+                ErrorKind::InternalError,
+                "const array out of range",
+            ));
+        };
+        entry.len()
+    };
+    vm.charge_work(len as u64)?;
+    let kind = vm
+        .chunk_body(chunk)?
+        .const_arrays()
+        .get(index)
+        .ok_or_else(|| JsError::new(ErrorKind::InternalError, "const array out of range"))?
+        .to_elements_kind();
+    Ok(new_array(vm, kind))
+}
+
 pub(crate) fn array_from_registers(vm: &mut Vm, range: Range<usize>) -> Value {
     let kind = kind_from_values(vm.regs.get(range).unwrap_or(&[]));
     new_array(vm, kind)
@@ -310,14 +337,24 @@ pub(crate) fn array_from_registers(vm: &mut Vm, range: Range<usize>) -> Value {
 /// Creates an array of `kind`. Something else must keep the values alive until this returns,
 /// because the array is allocated after its elements.
 pub(crate) fn new_array(vm: &mut Vm, kind: ElementsKind) -> Value {
-    let mut header = ObjHeader::new(ObjectKind::Array);
-    header.shape = ShapeId::DENSE_ARRAY;
-    header.proto = vm.intrinsics.array_proto;
-    if !matches!(kind, ElementsKind::Empty) {
-        header.elements = Some(vm.heap.alloc_elements(kind));
+    let elements = if matches!(kind, ElementsKind::Empty) {
+        None
+    } else {
+        Some(vm.heap.alloc_elements(kind))
+    };
+    #[cfg(not(feature = "gc_zeal"))]
+    {
+        vm.heap
+            .alloc_dense_array_cell(elements, vm.intrinsics.array_proto)
     }
-    let object = vm.rooted_alloc_object(SlabClass::Class0, header);
-    Value::from_object(object)
+    #[cfg(feature = "gc_zeal")]
+    {
+        let mut header = ObjHeader::new(ObjectKind::Array);
+        header.shape = ShapeId::DENSE_ARRAY;
+        header.proto = vm.intrinsics.array_proto;
+        header.elements = elements;
+        Value::from_object(vm.rooted_alloc_object(SlabClass::Class0, header))
+    }
 }
 
 /// Joins the parts of a template that are all text or numbers and short, as most are.
@@ -405,10 +442,10 @@ pub(crate) fn add_join_window(
 pub(super) fn prologue_of(vm: &mut Vm, chunk: ChunkId) -> Option<Prologue> {
     let entry = vm.chunks.get_mut(chunk)?;
     if entry.prologue.is_none() {
-        let end = entry.as_resident()?.body_start;
-        entry.prologue = Some(Prologue { end, chunk: None });
+        let end = entry.as_resident()?.body_start();
+        entry.prologue = Some(Box::new(Prologue { end, chunk: None }));
     }
-    entry.prologue
+    entry.prologue.as_deref().copied()
 }
 
 fn build_prologue_chunk(
@@ -430,6 +467,15 @@ fn build_prologue_chunk(
     let mut spans = body.spans.unpack();
     spans.resize(end, Span::default());
     spans.resize(end + 3, body.source_span);
+    let (spans, span_index) = SpanTable::pack_indexed(&spans);
+    let cold = ChunkBody::pack_cold(
+        body.atoms().to_vec(),
+        body.handlers().into(),
+        body.child_chunks().to_vec(),
+        body.const_arrays().into(),
+        span_index,
+        0,
+    );
     let chunk = ChunkBody {
         name: body.name,
         inferred_name: body.inferred_name,
@@ -437,18 +483,15 @@ fn build_prologue_chunk(
         param_count: body.param_count,
         length: body.length,
         max_regs: body.max_regs,
-        code,
+        code: code.into_boxed_slice(),
         consts: body.consts.clone(),
-        atoms: body.atoms.clone(),
         ics: body.ics.clone(),
+        ic_atoms: body.ic_atoms.clone(),
         pics: body.pics.clone(),
         upvalues: body.upvalues.clone(),
-        handlers: body.handlers.clone(),
-        child_chunks: body.child_chunks.clone(),
-        spans: SpanTable::pack(&spans),
+        spans,
         source_span: body.source_span,
-        text_span: Span::default(),
-        body_start: 0,
+        cold,
         expected_slots: body.expected_slots,
         ctor_samples: body.ctor_samples,
     };
@@ -472,10 +515,10 @@ pub(super) fn prologue_chunk(
     }
     let built = build_prologue_chunk(vm, original, prologue.end as usize)?;
     if let Some(entry) = vm.chunks.get_mut(original) {
-        entry.prologue = Some(Prologue {
+        entry.prologue = Some(Box::new(Prologue {
             chunk: Some(built),
             ..prologue
-        });
+        }));
     }
     Ok(built)
 }
@@ -519,8 +562,8 @@ fn run_prologue_frame_inner(
     cold.dynamic_env = Some(gen_id);
     vm.cold_frames.push(cold);
     if let Some(frame) = vm.frames.last_mut() {
-        frame.flags |= FRAME_HAS_COLD;
-        frame.cold_idx = cold_idx;
+        frame.add_flags(FRAME_HAS_COLD);
+        frame.set_cold_idx(cold_idx);
     }
     while let RunStep::TierUpYield = vm.run_bytecode(host) {}
     let outcome = if let Some(error) = vm.pending_error.take() {

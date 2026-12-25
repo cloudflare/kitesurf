@@ -93,7 +93,7 @@ pub(crate) fn source_text(vm: &Vm, value: Value) -> Option<String> {
     if header.kind != ObjectKind::Closure {
         return None;
     }
-    let chunk = vm.heap.closures.get_raw(header.payload as u32)?.chunk?;
+    let chunk = crate::vm::upvalue::closure_chunk(header)?;
     Some(vm.chunks.get(chunk)?.source_text()?.to_owned())
 }
 
@@ -231,11 +231,7 @@ pub(crate) fn function_name(vm: &Vm, value: Value) -> Option<String> {
 
 #[optimize(size)]
 fn chunk_name(vm: &Vm, header: ObjHeader) -> Option<String> {
-    let name = vm
-        .heap
-        .closures
-        .get_raw(header.payload as u32)
-        .and_then(|data| data.chunk)
+    let name = crate::vm::upvalue::closure_chunk(header)
         .and_then(|chunk| vm.chunks.get(chunk))
         .map(|chunk| chunk.name())?;
     vm.atoms.resolve(name).map(str::to_owned)

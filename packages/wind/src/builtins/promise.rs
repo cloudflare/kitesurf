@@ -15,11 +15,30 @@ mod statics;
 
 pub(crate) use functions::{call as call_stateful_function, module_url_resolver};
 pub use jobs::{Job, MicrotaskQueue, drain_microtasks, run_job};
+pub(crate) use protocol::{is_plain as is_plain_promise, protocol_is_intact};
 pub(crate) use reactions::{await_value, resolve_intrinsic, wait_for};
 pub(crate) use state::{
     new_promise, new_rejected_promise_deferred, new_resolved_promise, reject_promise,
     report_deferred_rejection, resolve_promise,
 };
+
+/// Answers a plain `Promise` shortcut call and returns `Value::EMPTY` to fall back.
+/// Kept out-of-line so `extended_shortcut` adds no stack spills for other built-ins.
+#[inline(never)]
+pub(crate) fn call_shortcut(
+    vm: &mut Vm,
+    host: Host<'_>,
+    kind: u32,
+    this: Value,
+    first: Value,
+    second: Value,
+) -> u64 {
+    match kind {
+        2 => statics::resolve_shortcut(vm, this, first).to_bits(),
+        0 | 1 => reactions::then_shortcut(vm, host, this, first, second, kind == 1).to_bits(),
+        _ => Value::EMPTY.to_bits(),
+    }
+}
 
 use crate::atom::Atom;
 use crate::heap::{FLAG_CTOR, FLAG_IS_PROTO, ObjectKind, SlabClass};

@@ -26,7 +26,7 @@ use super::super::{Vm, arguments, plain_object};
 use super::enter::{push_call, push_known};
 use super::native::Native;
 use super::start::closure_parts;
-use super::{CallSite, call_known, current_site, fail_call, settle};
+use super::{CallSite, call_known, current_site, fail_call, pack_call_site, settle};
 
 pub(crate) type Args = SmallVec<[Value; 8]>;
 
@@ -55,6 +55,36 @@ fn argument(vm: &Vm, site: CallSite, index: u8) -> Value {
     let register = site.window() + 2 + usize::from(index);
     let value = vm.regs.get(register).filter(|_| index < site.argc);
     value.copied().unwrap_or_default()
+}
+
+/// Resolves a direct `nativeFn.call(this, ...args)` shortcut without mutating registers.
+/// Excludes shortcuts that write frame state at `window` so callers pass `window + 1`.
+#[inline(always)]
+pub(super) fn try_unwrap_shortcut(
+    vm: &Vm,
+    callee: Value,
+    window: usize,
+    site_bits: u64,
+) -> Option<(super::native::Shortcut, u64)> {
+    let argc = (site_bits >> 8) as u8;
+    if argc == 0 || argc > 3 || callee.as_object() != vm.intrinsics.function_call {
+        return None;
+    }
+    let target_id = vm.regs.get(window + 1)?.as_object()?;
+    let &[payload, word] = vm.heap.cells.get(target_id.raw() as usize + 1)?;
+    if (word >> 16) & 0xFF != ObjectKind::NativeFn as u64 {
+        return None;
+    }
+    let sc = super::native::Shortcut((payload >> 32) as u32);
+    if sc.0 < 2
+        || sc == super::native::Shortcut::NEXT
+        || sc == super::native::Shortcut::REFLECT_GET
+        || super::rounds::Method::of(sc.0).is_some()
+    {
+        return None;
+    }
+    let shifted = (site_bits & !0xFF00) | (u64::from(argc - 1) << 8);
+    Some((sc, shifted))
 }
 
 /// Returns a direct native target or unwraps `nativeFn.call(this, ...args)` in place.
@@ -199,6 +229,25 @@ fn spread_list(vm: &mut Vm, list: Value, site: CallSite) -> Option<usize> {
             }
             return Some(items.len());
         }
+        ElementsKind::InlineI32 { len, data } => {
+            let items = ElementsKind::inline_i32_slice(*len, data);
+            if items.len() <= room {
+                let slots = vm.regs.get_mut(first..first + items.len())?;
+                for (slot, &item) in slots.iter_mut().zip(items) {
+                    *slot = Value::from_i32(item);
+                }
+                return Some(items.len());
+            }
+            items.len()
+        }
+        ElementsKind::InlineValue(value) => {
+            if room >= 1 {
+                let slots = vm.regs.get_mut(first..first + 1)?;
+                slots[0] = *value;
+                return Some(1);
+            }
+            1
+        }
         ElementsKind::PackedI32(items) => items.len(),
         ElementsKind::PackedValues(items) => items.len(),
         ElementsKind::PackedF64(items) => items.len(),
@@ -255,6 +304,21 @@ fn spread_long(
                 .zip(items)
                 .for_each(|(slot, &item)| *slot = Value::from_f64(item));
             Some(length)
+        }
+        ElementsKind::InlineI32 { len, data } => {
+            let items = ElementsKind::inline_i32_slice(*len, data).get(..length)?;
+            slots
+                .iter_mut()
+                .zip(items)
+                .for_each(|(slot, &item)| *slot = Value::from_i32(item));
+            Some(length)
+        }
+        ElementsKind::InlineValue(value) => {
+            if length != 1 {
+                return None;
+            }
+            *slots.first_mut()? = *value;
+            Some(1)
         }
         ElementsKind::Empty | ElementsKind::Sparse(_) => None,
     }
@@ -376,7 +440,12 @@ pub(crate) fn apply_arguments(
         vm.regs[base + usize::from(a) + 3] = vm.regs[list];
     }
     let callee = vm.regs[base + usize::from(a)];
-    call_known(vm, host, callee, a, argc, instr_pc, resume_pc)
+    call_known(
+        vm,
+        host,
+        callee,
+        pack_call_site(a, argc, instr_pc, resume_pc),
+    )
 }
 
 /// Undoes the `apply` like `forwarded`, but without a list to copy from. `None` leaves the
@@ -393,7 +462,7 @@ fn forwarded_registers(
         return None;
     }
     let target = target_of(vm, vm.regs[window + 1])?;
-    let argc = usize::from(frame.argc);
+    let argc = usize::from(frame.argc());
     if argc > usize::from(site.argc) {
         make_room(vm, site, argc)?;
     }

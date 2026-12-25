@@ -34,13 +34,22 @@ pub(crate) fn trim_map<K: Eq + Hash, V, S: BuildHasher>(map: &mut HashMap<K, V, 
     }
 }
 
+macro_rules! for_other_arenas {
+    ($heap:ident, |$arena:ident| $body:expr) => {
+        for_arenas!(@each $heap, $arena, $body; symbols, bigints, elements.slots,
+            dicts, closures, upvalues, array_buffers, typed_arrays, maps, sets,
+            weak_maps, weak_sets, weak_refs, finalization_registries, proxies, promises,
+            native_slots, generators, arguments, stack_traces)
+    };
+}
+
 /// Runs `$body` for every arena of the heap. One that is missing here would keep the size it had
 /// in the largest burst, and would grow without asking for room below the cell table.
 macro_rules! for_arenas {
     ($heap:ident, |$arena:ident| $body:expr) => {
         for_arenas!(@each $heap, $arena, $body; strings.dynamic, symbols, bigints, elements.slots,
             dicts, closures, upvalues, array_buffers, typed_arrays, maps, sets,
-            weak_maps, weak_sets, weak_refs, finalization_registries, proxies, regexps, promises,
+            weak_maps, weak_sets, weak_refs, finalization_registries, proxies, promises,
             native_slots, generators, arguments, stack_traces)
     };
     (@each $heap:ident, $arena:ident, $body:expr; $($field:ident $(.$inner:ident)?),*) => {
@@ -58,7 +67,10 @@ impl Heap {
     /// that was in use since the last one stays, because growing again leaves holes in the memory.
     #[optimize(size)]
     pub(crate) fn trim(&mut self, at_once: bool) {
-        for_arenas!(self, |arena| arena.trim(at_once));
+        self.strings.dynamic.trim_preserving_young(at_once);
+        for_other_arenas!(self, |arena| arena.trim(at_once));
+        self.strings.trim_compound();
+        self.elements.trim_has_values();
         self.trim_pages(at_once);
         self.spare_lists.trim();
         self.external.trim();

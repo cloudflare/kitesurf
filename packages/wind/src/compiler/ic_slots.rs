@@ -7,7 +7,7 @@
 use crate::atom::Atom;
 use crate::compiler::bytecode::InlineCache;
 use crate::compiler::emit::FuncCtx;
-use crate::value::{ShapeId, SymbolId};
+use crate::value::SymbolId;
 
 /// Leaves slots for destructuring and class emitters, whose IC lookups have no uncached fallback.
 /// Everything else that finds no cache below this limit has another way.
@@ -47,30 +47,33 @@ impl FuncCtx {
     // A literal transition may shadow an inherited setter. Assignment must never
     // borrow that cache, even after the byte-sized slot table fills up.
     pub(crate) fn literal_ic_slot(&mut self, atom: Atom) -> Option<u8> {
-        let slot = u8::try_from(self.ics.len()).ok()?;
-        self.ics
-            .push(InlineCache::with_fields(atom, ShapeId::EMPTY, u32::MAX, 0));
+        let slot = u8::try_from(self.ic_atoms.len()).ok()?;
+        self.ic_atoms.push(atom);
+        self.literal_ics[usize::from(slot >> 6)] |= 1u64 << (slot & 63);
         Some(slot)
     }
 
     /// Returns the cache for a private member, which all equal uses in this function share.
     /// Without one, the instruction takes the key from a register.
     pub(crate) fn private_ic_slot(&mut self, place: u32) -> Option<u8> {
-        let unused = InlineCache::private(place);
-        if let Some(slot) = self.ics.iter().position(|ic| ic.atom == unused.atom) {
+        let atom = InlineCache::private(place).atom;
+        if let Some(slot) = self.ic_atoms.iter().position(|&a| a == atom) {
             return u8::try_from(slot).ok();
         }
-        if self.ics.len() >= OWNED_IC_SLOT_LIMIT {
+        if self.ic_atoms.len() >= OWNED_IC_SLOT_LIMIT {
             return None;
         }
-        self.ics.push(unused);
-        u8::try_from(self.ics.len() - 1).ok()
+        self.ic_atoms.push(atom);
+        u8::try_from(self.ic_atoms.len() - 1).ok()
     }
 
     pub(crate) fn shared_ic_slot(&self, atom: Atom) -> Option<u8> {
-        self.ics
+        self.ic_atoms
             .iter()
-            .position(|ic| ic.atom == atom && ic.slot_or_pic() != u32::MAX)
+            .enumerate()
+            .position(|(idx, &candidate)| {
+                candidate == atom && (self.literal_ics[idx >> 6] & (1u64 << (idx & 63))) == 0
+            })
             .map(|idx| idx as u8)
     }
 }

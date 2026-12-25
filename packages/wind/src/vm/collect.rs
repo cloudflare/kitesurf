@@ -6,7 +6,10 @@
 //! collection, because they rely on dead host objects and weak references to be noticed.
 
 use super::Vm;
-use super::frame::{FRAME_IS_GENERATOR, MAX_CALL_DEPTH, PendingCompletion};
+use super::frame::{
+    CLEAR_ON_RETURN, FRAME_IS_ASYNC, FRAME_IS_ENTRY, FRAME_IS_GENERATOR, FRAME_IS_INVOKE,
+    FRAME_IS_ROUND, MAX_CALL_DEPTH, PendingCompletion,
+};
 use crate::gc::GcStats;
 use crate::host::HostHooks;
 use crate::value::Value;
@@ -26,6 +29,18 @@ impl Roots<'_> {
 mod tests;
 
 impl Vm {
+    /// Marks active JS frames so returning drops stale register roots before reuse.
+    /// Skips frames whose `ret_dst` carries other data or that return via Rust paths.
+    pub(super) fn mark_frames_for_clear(&mut self) {
+        const SKIP: u16 =
+            FRAME_IS_GENERATOR | FRAME_IS_ASYNC | FRAME_IS_ROUND | FRAME_IS_ENTRY | FRAME_IS_INVOKE;
+        for frame in &mut self.frames {
+            if frame.flags() & SKIP == 0 {
+                frame.set_ret_dst(frame.ret_dst() | CLEAR_ON_RETURN);
+            }
+        }
+    }
+
     /// Notices a due collection where a function is called, as recursive code never jumps back.
     /// Like at a jump, everything that is still needed has to be in registers or roots.
     #[inline(always)]
@@ -47,6 +62,10 @@ impl Vm {
 
     /// Makes room for new objects. Usually it is enough to look at the young ones.
     pub(crate) fn collect_due(&mut self, host: &mut dyn HostHooks<Vm>) -> GcStats {
+        if self.heap.unswept.is_some() {
+            self.heap.sweep_step();
+            return GcStats::default();
+        }
         if !self.heap.wants_full_collection() {
             return self.collect_young(host);
         }
@@ -56,6 +75,7 @@ impl Vm {
     pub(crate) fn collect_young(&mut self, host: &mut dyn HostHooks<Vm>) -> GcStats {
         host.before_gc(self);
         self.drop_unused_registers();
+        self.mark_frames_for_clear();
         let mut roots = Vec::new();
         let mut sink = Roots { values: &mut roots };
         self.visit_data_roots(&mut |value| sink.add(value));
@@ -93,20 +113,20 @@ impl Vm {
     pub(super) fn visit_data_roots(&self, visit: &mut impl FnMut(Value)) {
         for frame in &self.frames {
             let gen_slot = usize::from(frame.has_flag(FRAME_IS_GENERATOR));
-            let start = (frame.reg_base as usize).saturating_sub(gen_slot);
-            let end = (frame.reg_end as usize).min(self.regs.len());
+            let start = (frame.reg_base() as usize).saturating_sub(gen_slot);
+            let end = (frame.reg_end() as usize).min(self.regs.len());
             for &value in self.regs.get(start..end).unwrap_or(&[]) {
                 visit(value);
             }
-            visit(Value::from_object(frame.closure));
+            visit(Value::from_object(frame.closure()));
         }
         if let Some(frame) = self.parked_gen.parked_frame() {
-            let start = (frame.reg_base as usize).saturating_sub(1);
-            let end = (frame.reg_end as usize).min(self.regs.len());
+            let start = (frame.reg_base() as usize).saturating_sub(1);
+            let end = (frame.reg_end() as usize).min(self.regs.len());
             for &value in self.regs.get(start..end).unwrap_or(&[]) {
                 visit(value);
             }
-            visit(Value::from_object(frame.closure));
+            visit(Value::from_object(frame.closure()));
         }
         for &value in self.handle_stack.iter().chain(&self.kept_targets) {
             visit(value);
@@ -144,6 +164,7 @@ impl Vm {
             .hidden_globals
             .values()
             .chain(self.type_names.iter().flatten())
+            .chain(self.to_string_tags.iter().flatten())
         {
             visit(value);
         }
@@ -154,6 +175,9 @@ impl Vm {
             visit(value);
         }
         for job in self.microtasks.iter().chain(&self.host_microtasks) {
+            job.visit(visit);
+        }
+        if let Some(job) = self.active_job {
             job.visit(visit);
         }
         for upvalue in &self.open_upvals {

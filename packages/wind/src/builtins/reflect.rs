@@ -225,7 +225,7 @@ fn call_setter(
     if !is_callable_value(vm, setter) {
         return Ok(false);
     }
-    call_function(vm, host, setter, receiver, &[value])?;
+    vm.call_value_weighted(setter, receiver, &[value], host, 3)?;
     Ok(true)
 }
 pub fn object_set(

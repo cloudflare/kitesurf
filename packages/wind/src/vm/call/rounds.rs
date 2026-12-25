@@ -254,7 +254,7 @@ pub(super) fn start(
     };
     vm.claim_registers(window + STATE);
     if let Some(caller) = vm.frames.last_mut() {
-        caller.pc = resume_pc;
+        caller.set_pc(resume_pc);
     }
     *state(vm, window) = [
         packed,
@@ -309,10 +309,10 @@ pub(crate) fn finish_round(
     value: Value,
 ) -> Option<ReturnOutcome> {
     let frame = vm.frames.last()?;
-    if frame.flags & (FRAME_IS_ROUND | FRAME_IS_INVOKE) != FRAME_IS_ROUND {
+    if frame.flags() & (FRAME_IS_ROUND | FRAME_IS_INVOKE) != FRAME_IS_ROUND {
         return None;
     }
-    let (reg_base, has_cold) = (frame.reg_base, frame.has_cold());
+    let (reg_base, has_cold) = (frame.reg_base(), frame.has_cold());
     Some(go_on(vm, host, reg_base, has_cold, value))
 }
 #[inline(always)]
@@ -416,10 +416,18 @@ fn finish_step_test(vm: &mut Vm, window: usize, write_argc: usize) {
     let _ = (vm, window, write_argc);
 }
 
+crate::vm::slot::slot_dispatch!(
+    pub(super) fn step_fast -> (step_fast_slot, step_fast_slow, step_fast_body)(
+        vm: &mut Vm,
+        reg_base: u32,
+        value: Value,
+    ) -> bool
+);
+
 /// Steps a dense-array round without popping or reloading the top frame.
 /// Returns `false` without mutating state for any cold, terminating, or non-dense case.
-#[inline(never)]
-pub(super) fn step_fast(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
+#[inline(always)]
+fn step_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
     let Some(window) = (reg_base as usize).checked_sub(STATE) else {
         return false;
     };
@@ -596,6 +604,10 @@ fn dense_element(heap: &Heap, array: ObjectId, index: u32) -> Option<Value> {
             data.get(index as usize).copied().filter(|v| !v.is_empty())
         }
         ElementsKind::PackedF64(data) => data.get(index as usize).map(|&v| Value::from_f64(v)),
+        ElementsKind::InlineI32 { len, data } => ElementsKind::inline_i32_slice(*len, data)
+            .get(index as usize)
+            .map(|&v| Value::from_i32(v)),
+        ElementsKind::InlineValue(value) => (index == 0).then_some(*value),
         ElementsKind::Sparse(_) | ElementsKind::Empty => None,
     }
 }
@@ -641,7 +653,7 @@ fn go_on_cold(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Return
         return ReturnOutcome::Resumed;
     };
     let value = end_unusual(vm, frame, value);
-    let window = frame.reg_base as usize - STATE;
+    let window = frame.reg_base() as usize - STATE;
     let regs = state(vm, window);
     let packed = regs[METHOD].to_bits();
     let method = method_of(packed);
@@ -945,7 +957,7 @@ fn complete(vm: &mut Vm, window: usize, result: Value) {
 /// Throws an error where the built-in was called. The caller goes on right after its call, so
 /// the word before that belongs to it.
 fn throw(vm: &mut Vm, error: JsError) -> ReturnOutcome {
-    let resume_pc = vm.frames.last().map_or(0, |caller| caller.pc);
+    let resume_pc = vm.frames.last().map_or(0, |caller| caller.pc());
     match exception::raise_error(vm, resume_pc.saturating_sub(1), error) {
         OpResult::Unhandled => ReturnOutcome::Finished(Value::UNDEFINED),
         _ => ReturnOutcome::Resumed,

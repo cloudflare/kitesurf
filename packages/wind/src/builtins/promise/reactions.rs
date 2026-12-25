@@ -19,6 +19,48 @@ fn handler(vm: &Vm, args: &[Value], index: usize) -> Option<ObjectId> {
     value.as_object().filter(|_| is_callable(vm, value))
 }
 
+#[inline(always)]
+fn callable_id(vm: &Vm, value: Value) -> Option<ObjectId> {
+    value.as_object().filter(|_| is_callable(vm, value))
+}
+
+/// `Promise.prototype.then` and `catch` shortcut for a plain promise receiver.
+/// Returns `Value::EMPTY` when the general capability path is needed.
+#[inline(always)]
+pub(super) fn then_shortcut(
+    vm: &mut Vm,
+    host: Host<'_>,
+    this: Value,
+    first: Value,
+    second: Value,
+    is_catch: bool,
+) -> Value {
+    let Some(promise) = this.as_object() else {
+        return Value::EMPTY;
+    };
+    if !protocol::is_plain(vm, promise) {
+        return Value::EMPTY;
+    }
+    let (on_fulfilled, on_rejected) = if is_catch {
+        (None, callable_id(vm, first))
+    } else {
+        (callable_id(vm, first), callable_id(vm, second))
+    };
+    let derived = state::new_promise(vm);
+    let reaction = Reaction::Handlers {
+        on_fulfilled,
+        on_rejected,
+        target: ReactionTarget::Promise(derived),
+    };
+    if !state::react_to_pending_fast(vm, promise, reaction) {
+        let base = vm.heap.roots.len();
+        vm.root_temp(Value::from_object(derived));
+        state::react_to(vm, host, promise, reaction);
+        vm.heap.roots.truncate(base);
+    }
+    Value::from_object(derived)
+}
+
 fn plain_then(
     vm: &mut Vm,
     host: Host<'_>,
@@ -134,6 +176,33 @@ pub(crate) fn resolve_intrinsic(vm: &mut Vm, host: Host<'_>, value: Value) -> R<
 
 /// Runs a reaction whose promise settled with `outcome`. The job that owns the reaction has
 /// opened a root frame that holds everything in it.
+#[cold]
+#[inline(never)]
+fn settle_target_slow(
+    vm: &mut Vm,
+    host: Host<'_>,
+    target: ReactionTarget,
+    outcome: Result<Value, Value>,
+) -> R<()> {
+    match outcome {
+        Ok(value) => {
+            vm.root_temp(value);
+            match protocol::settle_target(vm, host, target, Ok(value)) {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    let reason = caught_value(vm, &error);
+                    vm.root_temp(reason);
+                    protocol::settle_target(vm, host, target, Err(reason))
+                }
+            }
+        }
+        Err(reason) => {
+            vm.root_temp(reason);
+            protocol::settle_target(vm, host, target, Err(reason))
+        }
+    }
+}
+
 pub(super) fn run(
     vm: &mut Vm,
     host: Host<'_>,
@@ -157,18 +226,37 @@ pub(super) fn run(
                 }
                 None => outcome,
             };
-            let reason = match outcome {
-                Ok(value) => {
-                    vm.root_temp(value);
-                    match protocol::settle_target(vm, host, target, Ok(value)) {
-                        Ok(()) => return Ok(()),
-                        Err(error) => caught_value(vm, &error),
+            match (target, outcome) {
+                (ReactionTarget::Nothing, _) => Ok(()),
+                (ReactionTarget::Promise(derived), Ok(value)) => {
+                    if !value.is_object() {
+                        state::settle_fulfilled(vm, host, derived, value);
+                        return Ok(());
                     }
+                    if let Some(id) = value.as_object()
+                        && id != derived
+                        && let Some(then) = protocol::plain_then(vm, id)
+                        && let Some(then_id) = then.as_object()
+                    {
+                        vm.root_temp(value);
+                        enqueue(vm, host, Job::call_then(derived, id, then_id));
+                        return Ok(());
+                    }
+                    vm.root_temp(value);
+                    state::resolve_promise(vm, host, derived, value);
+                    Ok(())
                 }
-                Err(reason) => reason,
-            };
-            vm.root_temp(reason);
-            protocol::settle_target(vm, host, target, Err(reason))
+                (ReactionTarget::Promise(derived), Err(reason)) => {
+                    if reason.is_gc_managed() {
+                        vm.root_temp(reason);
+                    }
+                    state::reject_promise(vm, host, derived, reason);
+                    Ok(())
+                }
+                (ReactionTarget::Functions { .. }, outcome) => {
+                    settle_target_slow(vm, host, target, outcome)
+                }
+            }
         }
         Reaction::Adopt(promise) => {
             match outcome {
@@ -178,11 +266,11 @@ pub(super) fn run(
             Ok(())
         }
         Reaction::Await { frame, promise } => {
-            resume_async_fn(vm, host, frame, promise, outcome);
+            resume_async_fn(vm, host, frame, promise, outcome, guarded);
             Ok(())
         }
         Reaction::AsyncGenerator { generator, stage } => {
-            resume_async_generator(vm, host, generator, stage, outcome);
+            resume_async_generator(vm, host, generator, stage, outcome, guarded);
             Ok(())
         }
         Reaction::Element { combinator, index } => {
@@ -194,6 +282,7 @@ pub(super) fn run(
 
 /// The job behind resolving a promise with a thenable. A plain promise can hand its outcome
 /// over directly, in the same turn in which calling its `then` would have subscribed.
+#[inline(always)]
 pub(super) fn call_then(
     vm: &mut Vm,
     host: Host<'_>,
@@ -201,11 +290,29 @@ pub(super) fn call_then(
     thenable: ObjectId,
     then: ObjectId,
 ) {
-    let [then, receiver] = [then, thenable].map(Value::from_object);
-    if protocol::plain_then(vm, thenable) == Some(then) {
-        return state::react_to(vm, host, thenable, Reaction::Adopt(promise));
+    if protocol::plain_then(vm, thenable) == Some(Value::from_object(then)) {
+        state::react_to(vm, host, thenable, Reaction::Adopt(promise));
+        return;
     }
-    state::call_with_resolving_functions(vm, host, promise, then, receiver);
+    call_then_slow(vm, host, promise, thenable, then);
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn call_then_slow(
+    vm: &mut Vm,
+    host: Host<'_>,
+    promise: ObjectId,
+    thenable: ObjectId,
+    then: ObjectId,
+) {
+    state::call_with_resolving_functions(
+        vm,
+        host,
+        promise,
+        Value::from_object(then),
+        Value::from_object(thenable),
+    );
 }
 
 pub(super) fn promise_catch(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {

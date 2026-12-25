@@ -1,0 +1,118 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Numeric tags identifying built-in functions that take a shortcut in `vm::call::native`.
+//! Stored in the function header payload so replacing a method drops its shortcut automatically.
+
+use crate::heap::ObjectKind;
+use crate::value::Value;
+use crate::vm::Vm;
+use super::super::rounds::Method;
+
+/// Names a built-in that calls treat in a special way. Its function object holds the number, so
+/// a page that replaces the method also gets rid of the shortcut.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(in crate::vm::call) struct Shortcut(pub(in crate::vm::call) u32);
+
+impl Shortcut {
+    pub(in crate::vm::call) const NONE: Self = Self(0);
+    /// `call` and `apply`, which only rearrange the arguments of another call. That call can
+    /// then have a shortcut of its own.
+    pub(in crate::vm::call) const FORWARD: Self = Self(1);
+    pub(in crate::vm::call) const FLOOR: Self = Self(2);
+    pub(in crate::vm::call) const CEIL: Self = Self(3);
+    pub(in crate::vm::call) const TRUNC: Self = Self(4);
+    pub(in crate::vm::call) const ROUND: Self = Self(5);
+    pub(in crate::vm::call) const ABS: Self = Self(6);
+    pub(in crate::vm::call) const SQRT: Self = Self(7);
+    pub(in crate::vm::call) const MIN: Self = Self(8);
+    pub(in crate::vm::call) const MAX: Self = Self(9);
+    pub(in crate::vm::call) const IMUL: Self = Self(10);
+    pub(in crate::vm::call) const CHAR_CODE_AT: Self = Self(11);
+    pub(in crate::vm::call) const CHAR_AT: Self = Self(12);
+    pub(in crate::vm::call) const FROM_CHAR_CODE: Self = Self(13);
+    pub(in crate::vm::call) const HAS_OWN_PROPERTY: Self = Self(14);
+    pub(in crate::vm::call) const HAS_OWN: Self = Self(15);
+    pub(in crate::vm::call) const IS_ARRAY: Self = Self(16);
+    pub(in crate::vm::call) const PUSH: Self = Self(17);
+    pub(in crate::vm::call) const POP: Self = Self(18);
+    pub(in crate::vm::call) const INDEX_OF: Self = Self(19);
+    pub(in crate::vm::call) const INCLUDES: Self = Self(20);
+    pub(in crate::vm::call) const JOIN: Self = Self(21);
+    pub(in crate::vm::call) const MAP_GET: Self = Self(22);
+    pub(in crate::vm::call) const MAP_HAS: Self = Self(23);
+    pub(in crate::vm::call) const MAP_SET: Self = Self(24);
+    pub(in crate::vm::call) const SET_HAS: Self = Self(25);
+    pub(in crate::vm::call) const SET_ADD: Self = Self(26);
+    pub(in crate::vm::call) const WEAK_MAP_GET: Self = Self(27);
+    pub(in crate::vm::call) const WEAK_MAP_HAS: Self = Self(28);
+    pub(in crate::vm::call) const WEAK_MAP_SET: Self = Self(29);
+    pub(in crate::vm::call) const DATE_NOW: Self = Self(30);
+    /// The `next` of generators, which run in the current loop, so it can push a frame. It has no
+    /// name in `MARKS`, because scripts reach it only through a generator.
+    pub(in crate::vm::call) const NEXT: Self = Self(31);
+    pub(in crate::vm::call) const REFLECT_GET: Self = Self(32);
+    pub(in crate::vm::call) const REFLECT_HAS: Self = Self(33);
+    pub(in crate::vm::call) const REFLECT_SET: Self = Self(34);
+    pub(in crate::vm::call) const TO_FIXED: Self = Self(35);
+    pub(in crate::vm::call) const DV_GET_F64: Self = Self(36);
+    pub(in crate::vm::call) const DV_SET_F64: Self = Self(37);
+    pub(in crate::vm::call) const DATE_GET_TIME: Self = Self(38);
+    pub(in crate::vm::call) const DATE_SET_TIME: Self = Self(39);
+    pub(in crate::vm::call) const DATE_GET_FULL_YEAR: Self = Self(40);
+    pub(in crate::vm::call) const DATE_GET_MONTH: Self = Self(41);
+    pub(in crate::vm::call) const DATE_GET_DATE: Self = Self(42);
+    pub(in crate::vm::call) const DATE_GET_DAY: Self = Self(43);
+    pub(in crate::vm::call) const DATE_GET_HOURS: Self = Self(44);
+    pub(in crate::vm::call) const DATE_GET_MINUTES: Self = Self(45);
+    pub(in crate::vm::call) const DATE_GET_SECONDS: Self = Self(46);
+    pub(in crate::vm::call) const DATE_GET_MILLISECONDS: Self = Self(47);
+    pub(in crate::vm::call) const STRING_CALL: Self = Self(48);
+    pub(in crate::vm::call) const TO_LOWER_CASE: Self = Self(49);
+    pub(in crate::vm::call) const TO_UPPER_CASE: Self = Self(50);
+    pub(in crate::vm::call) const REPLACE: Self = Self(51);
+    pub(in crate::vm::call) const LAST_INDEX_OF: Self = Self(52);
+    pub(in crate::vm::call) const BIND: Self = Self(53);
+    pub(in crate::vm::call) const DV_BYTE_LENGTH: Self = Self(54);
+    pub(in crate::vm::call) const AB_BYTE_LENGTH: Self = Self(55);
+    pub(in crate::vm::call) const MAP_SIZE: Self = Self(56);
+    pub(in crate::vm::call) const SET_SIZE: Self = Self(57);
+    pub(in crate::vm::call) const CODE_POINT_AT: Self = Self(58);
+    pub(in crate::vm::call) const RANDOM: Self = Self(59);
+    pub(in crate::vm::call) const NUMBER_TO_STRING: Self = Self(60);
+    pub(in crate::vm::call) const PARSE_INT: Self = Self(61);
+    pub(in crate::vm::call) const STRING_SLICE: Self = Self(62);
+    pub(in crate::vm::call) const NUMBER_CALL: Self = Self(63);
+    pub(in crate::vm::call) const OBJ_TO_STRING: Self = Self(64);
+    pub(in crate::vm::call) const REGEXP_EXEC: Self = Self(65);
+    pub(in crate::vm::call) const REGEXP_TEST: Self = Self(66);
+    pub(in crate::vm::call) const OBJECT_KEYS: Self = Self(77);
+    pub(in crate::vm::call) const STRING_SPLIT: Self = Self(78);
+    pub(in crate::vm::call) const OBJECT_ENTRIES: Self = Self(79);
+    pub(in crate::vm::call) const OBJECT_ASSIGN: Self = Self(80);
+    pub(in crate::vm::call) const ARRAY_SLICE: Self = Self(81);
+    pub(in crate::vm::call) const ARRAY_CONCAT: Self = Self(82);
+    pub(in crate::vm::call) const WEAK_SET_HAS: Self = Self(83);
+    pub(in crate::vm::call) const PROMISE_THEN: Self = Self(84);
+    pub(in crate::vm::call) const PROMISE_CATCH: Self = Self(85);
+    pub(in crate::vm::call) const PROMISE_RESOLVE: Self = Self(86);
+
+    /// Built-ins that call a function for each element. They push frames too, one after another,
+    /// and `call::rounds` numbers them after all others.
+    pub(in crate::vm::call) const fn round(method: Method) -> Self {
+        Self(method.number())
+    }
+}
+
+#[inline(always)]
+pub(crate) fn is_string_replace(vm: &Vm, callee: Value) -> bool {
+    let Some(id) = callee.as_object() else {
+        return false;
+    };
+    let Some(cell) = vm.heap.cells.get(id.raw() as usize + 1) else {
+        return false;
+    };
+    (cell[1] >> 16) & 0xFF == ObjectKind::NativeFn as u64
+        && (cell[0] >> 32) as u32 == Shortcut::REPLACE.0
+}

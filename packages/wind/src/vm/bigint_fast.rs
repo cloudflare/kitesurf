@@ -8,13 +8,14 @@
 use core::cmp::Ordering;
 
 use crate::bigint::BigInt;
-use crate::builtins::bigint_ops;
+use crate::builtins::{bigint_div, bigint_ops};
 use crate::compiler::bytecode::CompareTest;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::Heap;
+use crate::host::HostHooks;
 use crate::value::Value;
 
-use super::{OpResult, Vm, exception};
+use super::{OpResult, Vm, exception, ops};
 
 #[inline]
 fn lookup_pair(heap: &Heap, left: Value, right: Value) -> Option<(&BigInt, &BigInt)> {
@@ -22,6 +23,12 @@ fn lookup_pair(heap: &Heap, left: Value, right: Value) -> Option<(&BigInt, &BigI
         heap.bigints.get_raw(left.bigint_raw_unchecked())?,
         heap.bigints.get_raw(right.bigint_raw_unchecked())?,
     ))
+}
+
+#[inline]
+fn lookup_triple(heap: &Heap, a: Value, b: Value, m: Value) -> Option<(&BigInt, &BigInt, &BigInt)> {
+    let (x, y) = lookup_pair(heap, a, b)?;
+    Some((x, y, heap.bigints.get_raw(m.bigint_raw_unchecked())?))
 }
 
 #[cold]
@@ -34,6 +41,16 @@ fn mix_error(vm: &mut Vm, pc: u32) -> OpResult {
             ErrorKind::TypeError,
             "Cannot mix BigInt and other types, use explicit conversions",
         ),
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn div_zero_error(vm: &mut Vm, pc: u32) -> OpResult {
+    exception::raise_error(
+        vm,
+        pc,
+        JsError::new(ErrorKind::RangeError, "BigInt division by zero"),
     )
 }
 
@@ -167,6 +184,118 @@ pub(super) fn mul(vm: &mut Vm, left: Value, right: Value, pc: u32) -> OpResult {
         Some(big) => OpResult::Value(Value::from_bigint(vm.heap.alloc_bigint(big))),
         None => mul_large(vm, left, right, pc),
     }
+}
+
+#[inline]
+pub(super) fn rem(vm: &mut Vm, left: Value, right: Value, pc: u32) -> OpResult {
+    let res = {
+        let Some((a, b)) = lookup_pair(&vm.heap, left, right) else {
+            return mix_error(vm, pc);
+        };
+        if b.is_zero() {
+            return div_zero_error(vm, pc);
+        }
+        if a.is_zero() {
+            return OpResult::Value(left);
+        }
+        bigint_div::rem_fast(&mut vm.bigint_scratch, a, b)
+    };
+    match res {
+        None => OpResult::Value(left),
+        Some(big) => OpResult::Value(Value::from_bigint(vm.heap.alloc_bigint(big))),
+    }
+}
+
+#[inline]
+pub(super) fn div(vm: &mut Vm, left: Value, right: Value, pc: u32) -> OpResult {
+    let res = {
+        let Some((a, b)) = lookup_pair(&vm.heap, left, right) else {
+            return mix_error(vm, pc);
+        };
+        if b.is_zero() {
+            return div_zero_error(vm, pc);
+        }
+        if a.is_zero() || b.is_one() {
+            return OpResult::Value(left);
+        }
+        bigint_div::div_fast(&mut vm.bigint_scratch, a, b)
+    };
+    OpResult::Value(Value::from_bigint(vm.heap.alloc_bigint(res)))
+}
+
+pub(super) fn mul_mod(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    a: Value,
+    b: Value,
+    m: Value,
+    is_pow2: bool,
+    pc: u32,
+) -> OpResult {
+    if Value::both_bigint(a, b) && m.is_bigint() {
+        let res = {
+            let Some((x, y, modulus)) = lookup_triple(&vm.heap, a, b, m) else {
+                return mix_error(vm, pc);
+            };
+            if modulus.is_zero() {
+                return div_zero_error(vm, pc);
+            }
+            if x.is_zero() || y.is_zero() {
+                return OpResult::Value(Value::from_bigint(vm.heap.alloc_bigint(BigInt::ZERO)));
+            }
+            bigint_div::mul_mod_fast(
+                &mut vm.bigint_scratch,
+                x,
+                y,
+                modulus,
+                is_pow2 || a.to_bits() == b.to_bits(),
+            )
+        };
+        if let Some(big) = res {
+            return OpResult::Value(Value::from_bigint(vm.heap.alloc_bigint(big)));
+        }
+    }
+    mul_mod_slow(vm, host, a, b, m, is_pow2, pc)
+}
+
+#[cold]
+#[inline(never)]
+fn mul_mod_slow(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    a: Value,
+    b: Value,
+    m: Value,
+    is_pow2: bool,
+    pc: u32,
+) -> OpResult {
+    let root_base = vm.enter_roots();
+    vm.root_temp(a);
+    vm.root_temp(b);
+    vm.root_temp(m);
+    let prod = if is_pow2 {
+        let two = Value::from_bigint(vm.heap.alloc_bigint(BigInt::from(2)));
+        vm.root_temp(two);
+        match ops::pow_slow(vm, host, a, two, pc) {
+            OpResult::Value(value) => value,
+            result => {
+                vm.exit_roots(root_base);
+                return result;
+            }
+        }
+    } else {
+        match ops::mul_slow(vm, host, a, b, pc) {
+            OpResult::Value(value) => value,
+            result => {
+                vm.exit_roots(root_base);
+                return result;
+            }
+        }
+    };
+    vm.root_temp(prod);
+    let result = ops::mod_slow(vm, host, prod, m, pc);
+    vm.exit_roots(root_base);
+    result
 }
 
 #[inline]

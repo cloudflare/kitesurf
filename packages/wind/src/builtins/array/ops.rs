@@ -71,6 +71,15 @@ fn join_into(
     {
         return Ok(());
     }
+    // Nested arrays recurse in Rust without re-entering JS, so count each level against the
+    // native stack budget while letting cyclic arrays above short-circuit to empty text.
+    let Some(guard) = crate::vm::NativeCallGuard::enter(vm) else {
+        return Err(err(
+            ErrorKind::RangeError,
+            "Maximum call stack size exceeded",
+        ));
+    };
+    let vm = &mut *guard.vm;
     let len = length_of(vm, host, target)?;
     if let Some(id) = object_id {
         active.push(id);

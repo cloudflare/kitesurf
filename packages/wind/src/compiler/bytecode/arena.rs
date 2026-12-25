@@ -6,14 +6,16 @@
 //! number of a chunk must be known to `gc::code`, or it would run other code later.
 
 use core::mem::{replace, size_of, size_of_val};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 use super::{
-    Chunk, ChunkBody, ChunkFlags, ChunkStorage, Entry, ExceptionHandler, InlineCache, SwappedChunk,
-    UpvalueDesc,
+    Chunk, ChunkBody, ChunkFlags, ChunkStorage, Entry, InlineCache, SourceText, SwappedChunk,
+    UpvalueDesc, WeakSourceText,
 };
+use super::source_text::is_function_text;
 use crate::atom::Atom;
 use crate::compiler::lazy_store::LazyStore;
+use crate::error::Span;
 use crate::gc::ReachedCode;
 use crate::host::CodeStore;
 use crate::value::{ChunkId, Value};
@@ -28,7 +30,7 @@ pub(crate) fn trim_list<T>(list: &mut Vec<T>) {
 /// A moment before a compilation, to find the chunks that it added. Their numbers need not
 /// follow each other. It means nothing after a collection, so no script may run in between.
 #[derive(Clone, Copy, Debug)]
-pub struct ChunkMark(usize);
+pub struct ChunkMark(pub(super) usize, pub(super) usize);
 
 /// Owned arena of compiled chunks indexed by 1-based `ChunkId`.
 #[derive(Clone, Debug, Default)]
@@ -41,6 +43,7 @@ pub struct ChunkArena {
     /// What was compiled since the last collection, in this order.
     /// A `ChunkMark` is a position in it.
     pub(super) recent: Vec<ChunkId>,
+    pub(super) pending_text: Vec<(ChunkId, Span)>,
     /// Older chunks that were given other constants since then.
     /// They can be in the list more than once.
     pub(super) renewed: Vec<ChunkId>,
@@ -57,7 +60,7 @@ pub struct ChunkArena {
     compiled: u64,
     /// Texts counted in `text_bytes`, kept weak so sweep subtracts each once. A living JS string
     /// counts the text it shares itself, so that one gets in here only when code outlives it.
-    counted_texts: Vec<(Weak<str>, usize)>,
+    counted_texts: Vec<(WeakSourceText, usize)>,
 }
 
 impl ChunkArena {
@@ -68,6 +71,10 @@ impl ChunkArena {
 
     /// Inserts a resident `ChunkBody` and returns its `ChunkId`.
     pub fn push(&mut self, body: ChunkBody) -> ChunkId {
+        self.push_with_text(body, Span::default())
+    }
+
+    pub(crate) fn push_with_text(&mut self, body: ChunkBody, text_span: Span) -> ChunkId {
         let chunk = Chunk::resident(body);
         self.body_bytes += chunk.bytes();
         let id = self.upcoming(0);
@@ -77,11 +84,43 @@ impl ChunkArena {
             None => self.chunks.push(chunk),
         }
         self.recent.push(id);
+        if is_function_text(text_span) {
+            self.pending_text.push((id, text_span));
+        }
         #[cfg(test)]
         {
             self.compiled = self.compiled.wrapping_add(1);
         }
         id
+    }
+
+    pub(crate) fn set_text_span(&mut self, id: ChunkId, span: Span) {
+        let found = self
+            .pending_text
+            .iter_mut()
+            .rev()
+            .find(|(pending, _)| *pending == id);
+        if let Some((_, pending)) = found {
+            *pending = span;
+        } else if is_function_text(span) {
+            self.pending_text.push((id, span));
+        }
+    }
+
+    pub(crate) fn shift_text_spans<E>(
+        &mut self,
+        mark: ChunkMark,
+        mut shift: impl FnMut(Span) -> Result<Span, E>,
+    ) -> Result<(), E> {
+        let len = self.pending_text.len();
+        for at in mark.1.min(len)..len {
+            let span = self.pending_text[at].1;
+            if span.start != span.end {
+                let moved = shift(span)?;
+                self.pending_text[at].1 = moved;
+            }
+        }
+        Ok(())
     }
 
     /// The number that a chunk gets when `count` others are added before it. The single-pass
@@ -124,7 +163,7 @@ impl ChunkArena {
     }
 
     pub fn mark(&self) -> ChunkMark {
-        ChunkMark(self.recent.len())
+        ChunkMark(self.recent.len(), self.pending_text.len())
     }
 
     pub(crate) fn since(&self, mark: ChunkMark) -> &[ChunkId] {
@@ -154,6 +193,7 @@ impl ChunkArena {
             self.body_bytes = self.body_bytes.saturating_sub(bytes);
             self.give_back(id);
         }
+        self.pending_text.truncate(mark.1);
     }
 
     fn give_back(&mut self, id: ChunkId) {
@@ -205,6 +245,7 @@ impl ChunkArena {
         trim_list(&mut self.held);
         trim_list(&mut self.unwanted);
         trim_list(&mut self.counted_texts);
+        trim_list(&mut self.pending_text);
     }
 
     /// The memory of the table and its lists, in use or not.
@@ -215,7 +256,8 @@ impl ChunkArena {
         self.chunks.capacity() * size_of::<Chunk>()
             + ids * size_of::<ChunkId>()
             + self.unwanted.capacity() * size_of::<(u64, u32)>()
-            + self.counted_texts.capacity() * size_of::<(Weak<str>, usize)>()
+            + self.counted_texts.capacity() * size_of::<(WeakSourceText, usize)>()
+            + self.pending_text.capacity() * size_of::<(ChunkId, Span)>()
     }
 
     /// Drops everything but what a stack trace needs, and returns whether there was more.
@@ -261,7 +303,7 @@ impl ChunkArena {
 
     /// Records the text of a script that was just compiled. Without functions, nothing asks for
     /// it later, and then it is not kept.
-    pub(crate) fn add_source(&mut self, mark: ChunkMark, source: &Arc<str>) {
+    pub(crate) fn add_source(&mut self, mark: ChunkMark, source: &SourceText) {
         let holders = Arc::strong_count(source);
         self.set_source_text(mark, source);
         if Arc::strong_count(source) > holders {
@@ -273,7 +315,7 @@ impl ChunkArena {
 
     /// Counts texts whose strings are gone while code still refers to them.
     /// `ExternalBinary::keep_text` has found them.
-    pub(crate) fn adopt_texts(&mut self, texts: Vec<(Weak<str>, usize)>) {
+    pub(crate) fn adopt_texts(&mut self, texts: Vec<(WeakSourceText, usize)>) {
         self.text_bytes += texts.iter().map(|(_, len)| len).sum::<usize>();
         self.counted_texts.extend(texts);
     }
@@ -288,6 +330,7 @@ impl ChunkArena {
         self.body_bytes = 0;
         self.text_bytes = 0;
         self.counted_texts.clear();
+        self.pending_text = Vec::new();
     }
 
     /// Marks the chunks added after `mark` as engine code that a page needed only now.
@@ -312,6 +355,9 @@ impl ChunkArena {
             };
             let storage = replace(&mut chunk.storage, ChunkStorage::Freed(Atom::INVALID));
             self.recent.pop();
+            if self.pending_text.last().is_some_and(|&(id, _)| id == root) {
+                self.pending_text.pop();
+            }
             self.give_back(root);
             if let Some(stub) = self.get_mut(target) {
                 let inferred = stub.as_resident().map(|body| body.inferred_name);
@@ -426,13 +472,20 @@ impl ChunkArena {
                 source_bytes +=
                     body.source_span.end.saturating_sub(body.source_span.start) as usize;
             }
-            ic_bytes += body.ics.len() * size_of::<InlineCache>();
-            source_map_bytes += body.spans.bytes();
+            ic_bytes +=
+                body.ics.len() * size_of::<InlineCache>() + body.ic_atoms.len() * size_of::<Atom>();
+            source_map_bytes += body.span_bytes();
             other_bytes += body.consts.len() * size_of::<Value>()
-                + body.atoms.len() * size_of::<Atom>()
+                + size_of_val(body.atoms())
                 + body.upvalues.len() * size_of::<UpvalueDesc>()
-                + body.handlers.len() * size_of::<ExceptionHandler>()
-                + body.child_chunks.len() * size_of::<ChunkId>();
+                + size_of_val(body.handlers())
+                + size_of_val(body.child_chunks())
+                + size_of_val(body.const_arrays())
+                + body
+                    .const_arrays()
+                    .iter()
+                    .map(super::ConstArray::heap_bytes)
+                    .sum::<usize>();
         }
         (
             self.used_len(),

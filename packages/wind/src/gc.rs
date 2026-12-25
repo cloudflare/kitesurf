@@ -23,6 +23,8 @@ mod code;
 mod gray;
 #[cfg(test)]
 mod gray_tests;
+#[cfg(all(test, not(feature = "gc_zeal")))]
+mod lazy_sweep_tests;
 mod mark;
 #[cfg(all(test, not(feature = "gc_zeal")))]
 mod pace_tests;
@@ -290,7 +292,12 @@ pub(crate) fn collect_before_allocation(heap: &mut Heap) {
     let host = &mut crate::host::NoopHostHooks;
     let count = heap.alloc_count();
     if count.is_multiple_of(2) {
-        run::<()>(heap, &[], host, Kind::FullAndTrim, None);
+        let kind = if cfg!(feature = "lazy_sweep_zeal") {
+            Kind::Full
+        } else {
+            Kind::FullAndTrim
+        };
+        run::<()>(heap, &[], host, kind, None);
         return;
     }
     run::<()>(heap, &[], host, Kind::Young, None);
@@ -309,6 +316,9 @@ fn run<V>(
     kind: Kind,
     code: Option<Code<'_>>,
 ) -> GcStats {
+    if heap.unswept.is_some() {
+        heap.complete_sweep();
+    }
     let full = kind != Kind::Young;
     #[cfg(test)]
     if !full {
@@ -329,16 +339,29 @@ fn run<V>(
     };
     weak::forget_dead(heap, &work);
     let young_died = full && heap.enough_young_died();
-    let stats = GcStats {
-        chunks_freed,
-        ..sweep::sweep(heap, &work, host)
-    };
+    let stats =
+        if kind == Kind::Full && heap.try_begin_sweep(bytes_before, buffers_before, young_died) {
+            GcStats {
+                full: true,
+                objects_visited: work.visited,
+                chunks_freed,
+                objects_live: heap.object_count(),
+                live_bytes: heap.live_bytes(),
+                ..GcStats::default()
+            }
+        } else {
+            let stats = GcStats {
+                chunks_freed,
+                ..sweep::sweep(heap, &work, host)
+            };
+            if full {
+                heap.trim(kind == Kind::FullAndTrim);
+            }
+            heap.finish_collection(full, bytes_before, buffers_before, young_died);
+            stats
+        };
     work.cap_retained();
     heap.roots.mark_work = work;
-    if full {
-        heap.trim(kind == Kind::FullAndTrim);
-    }
-    heap.finish_collection(full, bytes_before, buffers_before, young_died);
     stats
 }
 

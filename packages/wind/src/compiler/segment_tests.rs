@@ -344,3 +344,35 @@ fn check_mergeable_rejects_live_temporaries() {
         assert!(check_mergeable(&prologue, &body).is_err());
     });
 }
+
+#[test]
+fn merge_spans_prepends_in_place_for_large_body_and_preserves_order() {
+    let count = LARGE_SPAN_BYTES / size_of::<Span>();
+    let prologue = vec![Span::new(1, 2), Span::new(3, 4), Span::new(5, 6)];
+    let mut body = Vec::with_capacity(count + 16);
+    body.extend((0..count as u32).map(|i| Span::new(10 + i, 11 + i)));
+    let body_ptr = body.as_ptr();
+    let merged = merge_spans(prologue.clone(), body);
+    assert_eq!(merged.as_ptr(), body_ptr);
+    assert_eq!(merged.len(), count + prologue.len());
+    assert_eq!(&merged[..3], &prologue[..]);
+    assert_eq!(merged[3], Span::new(10, 11));
+    assert_eq!(
+        merged[merged.len() - 1],
+        Span::new(9 + count as u32, 10 + count as u32)
+    );
+
+    let mut exact = Vec::with_capacity(count);
+    exact.extend((0..count as u32).map(|i| Span::new(20 + i, 21 + i)));
+    let merged_exact = merge_spans(prologue.clone(), exact);
+    assert_eq!(merged_exact.len(), count + prologue.len());
+    assert_eq!(&merged_exact[..3], &prologue[..]);
+    assert_eq!(merged_exact[3], Span::new(20, 21));
+
+    let mut empty_pro_body = Vec::with_capacity(count + 4);
+    empty_pro_body.extend((0..count as u32).map(|i| Span::new(30 + i, 31 + i)));
+    let empty_ptr = empty_pro_body.as_ptr();
+    let merged_empty = merge_spans(Vec::new(), empty_pro_body);
+    assert_eq!(merged_empty.as_ptr(), empty_ptr);
+    assert_eq!(merged_empty.len(), count);
+}

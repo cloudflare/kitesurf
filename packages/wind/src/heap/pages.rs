@@ -11,7 +11,10 @@ use super::{
     ElementsArena, FLAG_CLEAN, FLAG_EXOTIC, FLAG_SHARED_ELEMENTS, FLAG_TRACE, GRANULE_BYTES, Heap,
     ObjHeader, ObjectKind, PAGE_GRANULES, PAGE_SHIFT, SlabClass,
 };
-use crate::value::{DEAD_POISON_BITS, ElementsId, ObjectId, ShapeId};
+use crate::value::{DEAD_POISON_BITS, ElementsId, ObjectId, ShapeId, Value};
+
+#[cfg(not(feature = "gc_zeal"))]
+use super::{ElementsKind, FLAG_EXTENSIBLE};
 
 const PAGE_WORDS: usize = PAGE_GRANULES as usize / 64;
 const PLAIN_SWEEP_MASK: u64 = (0xFF << 16) | (FLAG_EXOTIC as u64) | (FLAG_TRACE as u64);
@@ -52,6 +55,19 @@ fn decode_header(word0: u64, word1: u64, word2: u64, word3: u64) -> ObjHeader {
         inline_cap: ((word3 >> 24) & 0xFF) as u8,
         aux_u32: (word3 >> 32) as u32,
     }
+}
+
+#[inline(always)]
+fn fresh_header_words(class: SlabClass, header: &ObjHeader) -> ([u64; 2], [u64; 2]) {
+    let proto = header.proto.map_or(0, ObjectId::raw);
+    let elements = header.elements.map_or(0, ElementsId::raw);
+    let word0 = u64::from(header.shape.0) | (u64::from(proto) << 32);
+    let word1 = u64::from(elements) | (u64::from(header.aux) << 32);
+    let word3 = u64::from(header.flags)
+        | (u64::from(header.kind.as_u8()) << 16)
+        | (u64::from(class.inline_slots()) << 24)
+        | (u64::from(header.aux_u32) << 32);
+    ([word0, word1], [header.payload, word3])
 }
 
 // Checks word 3 before words 0..2 and skips `dispose` for free, plain ordinary, plain
@@ -128,6 +144,132 @@ pub(crate) struct Swept {
 }
 
 impl Heap {
+    /// Copies `inline` inline property slots from `source` to `dest` and updates `dest`'s shape
+    /// with a single write-barrier check instead of one barrier per slot.
+    pub(crate) fn copy_inline_and_shape(
+        &mut self,
+        dest: ObjectId,
+        source: ObjectId,
+        inline: u16,
+        shape: ShapeId,
+    ) {
+        let granules = usize::from(inline).div_ceil(2);
+        debug_assert!(usize::from(self.inline_cap(dest)) >= granules * 2);
+        debug_assert!(usize::from(self.inline_cap(source)) >= granules * 2);
+        self.note_write(dest);
+        let src = source.raw() as usize;
+        let dst = dest.raw() as usize;
+        for index in 0..granules {
+            let pair = self.cells[src + 2 + index];
+            self.cells[dst + 2 + index] = pair;
+        }
+        let word0 = self.cells[dst][0];
+        self.cells[dst][0] = (word0 & 0xFFFF_FFFF_0000_0000) | u64::from(shape.0);
+    }
+
+    /// Allocates a `Class0` array sharing `elements` with `owner` without decoding `ObjHeader`.
+    /// Callers must ensure `elements` is already marked shared and `owner` stays live.
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline]
+    pub(crate) fn alloc_shared_class0(
+        &mut self,
+        owner: ObjectId,
+        elements: ElementsId,
+        proto: Option<ObjectId>,
+    ) -> Value {
+        let granule = self.take_granule(SlabClass::Class0);
+        let proto_raw = proto.map_or(0, ObjectId::raw);
+        let word0 = u64::from(ShapeId::DENSE_ARRAY.0) | (u64::from(proto_raw) << 32);
+        let word3 = u64::from(FLAG_EXTENSIBLE | FLAG_SHARED_ELEMENTS)
+            | (u64::from(ObjectKind::Array.as_u8()) << 16);
+        let start = granule as usize;
+        self.cells[start] = [word0, u64::from(elements.raw())];
+        self.cells[start + 1] = [u64::from(owner.raw()), word3];
+        self.live_bytes += SlabClass::Class0.cell_bytes() as usize;
+        self.alloc_count += 1;
+        self.allocs_since_gc[0] = self.allocs_since_gc[0].saturating_add(1);
+        Value::from_object(ObjectId::from_raw(granule).expect("granted slab granule is nonzero"))
+    }
+
+    /// Allocates `[key, val]` pair arrays and their outer array directly as `Class0` cells.
+    /// Updates heap counters once for the batch and skips per-array `ObjHeader` encoding.
+    #[cfg(not(feature = "gc_zeal"))]
+    pub(crate) fn alloc_entry_arrays(
+        &mut self,
+        keys: &[Value],
+        vals: &[Value],
+        proto: Option<ObjectId>,
+    ) -> Value {
+        let proto_raw = proto.map_or(0, ObjectId::raw);
+        let word0 = u64::from(ShapeId::DENSE_ARRAY.0) | (u64::from(proto_raw) << 32);
+        let word3 = u64::from(FLAG_EXTENSIBLE) | (u64::from(ObjectKind::Array.as_u8()) << 16);
+        let outer_elems = if keys.len() == 1 {
+            let pair_elems =
+                self.alloc_elements(ElementsKind::PackedValues(vec![keys[0], vals[0]]));
+            let granule = self.take_granule(SlabClass::Class0);
+            let start = granule as usize;
+            self.cells[start] = [word0, u64::from(pair_elems.raw())];
+            self.cells[start + 1] = [0, word3];
+            let pair = ObjectId::from_raw(granule).expect("granted slab granule is nonzero");
+            self.alloc_elements(ElementsKind::InlineValue(Value::from_object(pair)))
+        } else {
+            let mut outer = Vec::with_capacity(keys.len());
+            for (&key, &val) in keys.iter().zip(vals.iter()) {
+                let pair_elems = self.alloc_elements(ElementsKind::PackedValues(vec![key, val]));
+                let granule = self.take_granule(SlabClass::Class0);
+                let start = granule as usize;
+                self.cells[start] = [word0, u64::from(pair_elems.raw())];
+                self.cells[start + 1] = [0, word3];
+                let pair = ObjectId::from_raw(granule).expect("granted slab granule is nonzero");
+                outer.push(Value::from_object(pair));
+            }
+            self.alloc_elements(ElementsKind::PackedValues(outer))
+        };
+        let granule = self.take_granule(SlabClass::Class0);
+        let start = granule as usize;
+        self.cells[start] = [word0, u64::from(outer_elems.raw())];
+        self.cells[start + 1] = [0, word3];
+        let total = keys.len() + 1;
+        self.live_bytes += total * SlabClass::Class0.cell_bytes() as usize;
+        self.alloc_count += total as u64;
+        self.allocs_since_gc[0] = self.allocs_since_gc[0].saturating_add(total as u32);
+        Value::from_object(ObjectId::from_raw(granule).expect("granted slab granule is nonzero"))
+    }
+
+    /// Allocates a `Class1` object and fills both inline slots without dirtying the fresh cell.
+    /// Skips the default `undefined` fill and `note_write` because new cells are never clean.
+    #[inline]
+    pub(crate) fn alloc_pair_object(
+        &mut self,
+        mut header: ObjHeader,
+        first: Value,
+        second: Value,
+    ) -> ObjectId {
+        #[cfg(feature = "gc_zeal")]
+        crate::gc::collect_before_allocation(self);
+        debug_assert_eq!(header.flags & FLAG_CLEAN, 0);
+        header.inline_cap = SlabClass::Class1.inline_slots();
+        let granule = self.take_granule(SlabClass::Class1);
+        let proto = header.proto.map_or(0, ObjectId::raw);
+        let elements = header.elements.map_or(0, ElementsId::raw);
+        let word0 = u64::from(header.shape.0) | (u64::from(proto) << 32);
+        let word1 = u64::from(elements) | (u64::from(header.aux) << 32);
+        let word3 = u64::from(header.flags)
+            | (u64::from(header.kind.as_u8()) << 16)
+            | (u64::from(header.inline_cap) << 24)
+            | (u64::from(header.aux_u32) << 32);
+        let start = granule as usize;
+        let cells = &mut self.cells[start..start + SlabClass::Class1.granules_per_cell() as usize];
+        cells[0] = [word0, word1];
+        cells[1] = [header.payload, word3];
+        cells[2] = [first.to_bits(), second.to_bits()];
+        self.live_bytes += SlabClass::Class1.cell_bytes() as usize;
+        self.alloc_count += 1;
+        self.allocs_since_gc[SlabClass::Class1.index()] =
+            self.allocs_since_gc[SlabClass::Class1.index()].saturating_add(1);
+        ObjectId::from_raw(granule).expect("granted slab granule is nonzero")
+    }
+
     #[inline]
     pub(super) fn take_granule(&mut self, class: SlabClass) -> u32 {
         let index = class.index();
@@ -145,6 +287,130 @@ impl Heap {
         granule
     }
 
+    #[inline]
+    pub(crate) fn alloc_object_inline(
+        &mut self,
+        class: SlabClass,
+        mut header: ObjHeader,
+        values: &[Value],
+    ) -> ObjectId {
+        #[cfg(feature = "gc_zeal")]
+        crate::gc::collect_before_allocation(self);
+        debug_assert_eq!(header.flags & FLAG_CLEAN, 0);
+        debug_assert!(values.len() <= usize::from(class.inline_slots()));
+        header.inline_cap = class.inline_slots();
+        let granule = self.take_granule(class);
+        let proto = header.proto.map_or(0, ObjectId::raw);
+        let elements = header.elements.map_or(0, ElementsId::raw);
+        let word0 = u64::from(header.shape.0) | (u64::from(proto) << 32);
+        let word1 = u64::from(elements) | (u64::from(header.aux) << 32);
+        let word3 = u64::from(header.flags)
+            | (u64::from(header.kind.as_u8()) << 16)
+            | (u64::from(header.inline_cap) << 24)
+            | (u64::from(header.aux_u32) << 32);
+        let start = granule as usize;
+        let cells = &mut self.cells[start..start + class.granules_per_cell() as usize];
+        cells[0] = [word0, word1];
+        cells[1] = [header.payload, word3];
+        let undef = Value::UNDEFINED.to_bits();
+        let slot_at = |i: usize| values.get(i).map_or(undef, |v| v.to_bits());
+        match class {
+            SlabClass::Class0 => {}
+            SlabClass::Class1 => cells[2] = [slot_at(0), slot_at(1)],
+            SlabClass::Class2 => {
+                cells[2] = [slot_at(0), slot_at(1)];
+                cells[3] = [slot_at(2), slot_at(3)];
+            }
+            SlabClass::Class3 => {
+                cells[2] = [slot_at(0), slot_at(1)];
+                cells[3] = [slot_at(2), slot_at(3)];
+                cells[4] = [slot_at(4), slot_at(5)];
+                cells[5] = [slot_at(6), slot_at(7)];
+            }
+        }
+        self.live_bytes += class.cell_bytes() as usize;
+        self.alloc_count += 1;
+        let index = class.index();
+        self.allocs_since_gc[index] = self.allocs_since_gc[index].saturating_add(1);
+        ObjectId::from_raw(granule).expect("granted slab granule is nonzero")
+    }
+
+    /// Allocates a `Class2` cell with all four inline slots populated directly.
+    /// Skips write barriers and redundant undefined fills for freshly born cells.
+    #[inline]
+    pub(crate) fn alloc_class2_inline4(
+        &mut self,
+        header: ObjHeader,
+        v0: Value,
+        v1: Value,
+        v2: Value,
+        v3: Value,
+    ) -> ObjectId {
+        #[cfg(feature = "gc_zeal")]
+        crate::gc::collect_before_allocation(self);
+        debug_assert_eq!(header.flags & FLAG_CLEAN, 0);
+        let granule = self.take_granule(SlabClass::Class2);
+        let (first, second) = fresh_header_words(SlabClass::Class2, &header);
+        let start = granule as usize;
+        let cells = &mut self.cells[start..start + 4];
+        cells[0] = first;
+        cells[1] = second;
+        cells[2] = [v0.0, v1.0];
+        cells[3] = [v2.0, v3.0];
+        self.live_bytes += SlabClass::Class2.cell_bytes() as usize;
+        self.alloc_count += 1;
+        self.allocs_since_gc[SlabClass::Class2.index()] =
+            self.allocs_since_gc[SlabClass::Class2.index()].saturating_add(1);
+        ObjectId::from_raw(granule).expect("granted slab granule is nonzero")
+    }
+
+    /// Reads all four inline slots of a `Class2` cell under one slice check.
+    /// Avoids separate bounds checks when stepping `for-in` state objects.
+    #[inline(always)]
+    pub(crate) fn inline_values4(&self, id: ObjectId) -> Option<(Value, Value, Value, Value)> {
+        let pair = self
+            .cells
+            .get(id.raw() as usize + 2..)?
+            .first_chunk::<2>()?;
+        Some((
+            Value(pair[0][0]),
+            Value(pair[0][1]),
+            Value(pair[1][0]),
+            Value(pair[1][1]),
+        ))
+    }
+
+    /// Writes inline slot `slot` on a freshly allocated or already-dirty cell.
+    /// Callers must guarantee `FLAG_CLEAN` is clear on `id`.
+    #[inline(always)]
+    pub(crate) fn set_inline_fresh(&mut self, id: ObjectId, slot: u8, value: Value) {
+        debug_assert_eq!(self.get_word(id.raw(), 3) & u64::from(FLAG_CLEAN), 0);
+        let index = id.raw() as usize + 2 + usize::from(slot >> 1);
+        if let Some(cell) = self.cells.get_mut(index) {
+            cell[usize::from(slot & 1)] = value.0;
+        }
+    }
+
+    /// Writes `ObjHeader::shape` on a young or write-admitted cell without `note_write`.
+    /// Callers must guarantee `FLAG_CLEAN` is clear on `id`.
+    #[inline(always)]
+    pub(crate) fn set_shape_admitted(&mut self, id: ObjectId, shape: ShapeId) {
+        debug_assert_eq!(self.get_word(id.raw(), 3) & u64::from(FLAG_CLEAN), 0);
+        if let Some(cell) = self.cells.get_mut(id.raw() as usize) {
+            cell[0] = (cell[0] & 0xFFFF_FFFF_0000_0000) | u64::from(shape.0);
+        }
+    }
+
+    /// Writes `ObjHeader::payload` on a freshly allocated cell without `note_write`.
+    /// Callers must guarantee `FLAG_CLEAN` is clear on `id`.
+    #[inline(always)]
+    pub(crate) fn set_payload_fresh(&mut self, id: ObjectId, payload: u64) {
+        debug_assert_eq!(self.get_word(id.raw(), 3) & u64::from(FLAG_CLEAN), 0);
+        if let Some(cell) = self.cells.get_mut(id.raw() as usize + 1) {
+            cell[0] = payload;
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn take_from_next_page(&mut self, class: SlabClass) -> u32 {
@@ -152,6 +418,14 @@ impl Heap {
         self.ensure_arena_room();
         let index = class.index();
         if let Some(head) = self.pages.free[index].pop() {
+            self.pages.used.push(head >> PAGE_SHIFT);
+            self.free_heads[index] = self.cells[head as usize][0] as u32;
+            return head;
+        }
+        if self.unswept.is_some()
+            && self.sweep_for_page(class)
+            && let Some(head) = self.pages.free[index].pop()
+        {
             self.pages.used.push(head >> PAGE_SHIFT);
             self.free_heads[index] = self.cells[head as usize][0] as u32;
             return head;
@@ -234,7 +508,20 @@ impl Heap {
         self.freed_count += swept.freed as u64;
         swept
     }
-
+    #[cold]
+    #[inline(never)]
+    pub(super) fn reset_active_pages_for_full_sweep(&mut self) {
+        self.free_heads = [0; 4];
+        self.bump_next = [0; 4];
+        self.bump_end = [0; 4];
+        self.pages.used.clear();
+        self.pages.free = Default::default();
+    }
+    #[cold]
+    #[inline(never)]
+    pub(super) fn sweep_lazy_page(&mut self, page: u32) -> Swept {
+        self.sweep_page(page, &mut |h, i, d| h.free_slots_lazy(i, d))
+    }
     /// Drops the pages behind the last live object, which only the marks of a full collection can
     /// tell. The lowest pages are filled first, so a burst of garbage is mostly behind it.
     pub(super) fn trim_pages(&mut self, at_once: bool) {
@@ -243,7 +530,8 @@ impl Heap {
         if bytes < MIN_TRIM_BYTES || (!at_once && needed * 2 > bytes) {
             return;
         }
-        let last = self.marks.last().unwrap_or(0) >> PAGE_SHIFT;
+        let last = (self.marks.last().unwrap_or(0) >> PAGE_SHIFT)
+            .max(self.pages.used.iter().copied().max().unwrap_or(0));
         let len_for = |last: u32| (last as usize + 1) * PAGE_GRANULES as usize;
         if len_for(last) * 2 > self.cells.capacity() {
             return;
@@ -264,6 +552,7 @@ impl Heap {
         }
     }
 
+    #[inline(always)]
     fn clear_swept_cell(&mut self, granule: u32, class: SlabClass, free_word3: u64, head: u32) {
         let start = granule as usize;
         if cfg!(feature = "gc_zeal") {
@@ -383,5 +672,35 @@ mod tests {
         let second = crate::gc::collect(&mut heap, &roots, &mut hooks);
         assert_eq!(second.objects_freed, 0);
         assert!(heap.is_live(kept));
+    }
+
+    #[test]
+    fn fresh_alloc_and_write_helpers_populate_slots_and_leave_clean_clear() {
+        let mut heap = Heap::new();
+        let id = heap.alloc_class2_inline4(
+            ObjHeader::new(ObjectKind::Ordinary),
+            Value::from_i32(10),
+            Value::from_i32(20),
+            Value::from_i32(30),
+            Value::from_i32(40),
+        );
+        assert_eq!(
+            heap.inline_values4(id),
+            Some((
+                Value::from_i32(10),
+                Value::from_i32(20),
+                Value::from_i32(30),
+                Value::from_i32(40)
+            ))
+        );
+        assert_eq!(heap.inline_value(id, 3), Value::from_i32(40));
+        assert_eq!(heap.header(id).inline_cap, 4);
+        assert_eq!(heap.get_word(id.raw(), 3) & u64::from(FLAG_CLEAN), 0);
+        heap.set_inline_fresh(id, 2, Value::from_i32(99));
+        heap.set_shape_admitted(id, ShapeId::DENSE_ARRAY);
+        assert_eq!(heap.inline_value(id, 2), Value::from_i32(99));
+        assert_eq!(heap.shape_of(id), ShapeId::DENSE_ARRAY);
+        heap.set_payload_fresh(id, 0x0003_0000_0000_0007);
+        assert_eq!(heap.header(id).payload, 0x0003_0000_0000_0007);
     }
 }

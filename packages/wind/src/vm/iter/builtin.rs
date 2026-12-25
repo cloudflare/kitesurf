@@ -124,6 +124,7 @@ pub(super) const ARRAY_INTACT: u8 = 1;
 pub(super) const MAP_INTACT: u8 = 2;
 pub(crate) const ARRAY_SPECIES_INTACT: u8 = 4;
 pub(crate) const ARRAY_CONCAT_INTACT: u8 = 8;
+pub(super) const GENERATOR_INTACT: u8 = 16;
 
 /// Cached epoch and bitmask for unchanged built-in array and map iteration prototypes.
 /// Any write to a watched prototype bumps the epoch and invalidates this entry.
@@ -150,6 +151,35 @@ fn decode_map_cursor(value: Value) -> Option<u64> {
     } else {
         None
     }
+}
+
+pub(super) fn plain_generator_next(vm: &mut Vm, id: ObjectId) -> Option<Value> {
+    let header = vm.heap.header(id);
+    plain_generator_next_header(vm, header)
+}
+
+fn plain_generator_next_header(vm: &mut Vm, header: ObjHeader) -> Option<Value> {
+    if header.kind != ObjectKind::Generator
+        || header.shape != ShapeId::EMPTY
+        || iteration_flags(vm) & GENERATOR_INTACT == 0
+    {
+        return None;
+    }
+    let gen_proto = vm.intrinsics.generator.proto?;
+    let plain = match header.proto {
+        Some(proto) if proto == gen_proto => true,
+        Some(proto) => {
+            let proto_header = vm.heap.header(proto);
+            proto_header.kind == ObjectKind::Ordinary
+                && proto_header.shape == ShapeId::EMPTY
+                && proto_header.proto == Some(gen_proto)
+        }
+        None => false,
+    };
+    if !plain {
+        return None;
+    }
+    Some(Value::from_object(vm.intrinsics.generator.next?))
 }
 
 /// Whether nothing has changed how `id` iterates: a page may replace the method that creates
@@ -235,6 +265,12 @@ fn check(vm: &mut Vm) -> u8 {
     if let Some(iter) = map_iter {
         ic::watch(vm, iter, None);
     }
+    if let Some(gen_proto) = vm.intrinsics.generator.proto {
+        if generators_intact(vm, gen_proto) {
+            flags |= GENERATOR_INTACT;
+        }
+        ic::watch(vm, gen_proto, None);
+    }
     let epoch = vm.heap.shapes.global_proto_epoch();
     vm.array_iteration = Some((epoch, arrays, flags));
     flags
@@ -244,6 +280,18 @@ fn holds_method(vm: &Vm, owner: ObjectId, name: Atom, expected: Option<ObjectId>
     own_entry(vm, owner, name).is_some_and(|entry| {
         !entry.flags.is_accessor() && entry.value.is_object() && entry.value.as_object() == expected
     })
+}
+
+fn generators_intact(vm: &Vm, gen_proto: ObjectId) -> bool {
+    let header = vm.heap.header(gen_proto);
+    let Some(iter_proto) = header.proto else {
+        return false;
+    };
+    header.kind == ObjectKind::Ordinary
+        && holds_method(vm, gen_proto, Atom::NEXT, vm.intrinsics.generator.next)
+        && own_entry(vm, gen_proto, iterator_atom()).is_none()
+        && vm.heap.header(iter_proto).kind == ObjectKind::Ordinary
+        && holds_method(vm, iter_proto, iterator_atom(), vm.intrinsics.iterator_self)
 }
 
 fn creates_iterators(vm: &Vm) -> bool {
@@ -445,7 +493,22 @@ pub(crate) fn iterator_ids(vm: &Vm, proto: ObjectId) -> IteratorIds {
     }
 }
 
-/// Opens an untouched dense array cursor without `exec_ext` or `own_entry` lookup.
+#[inline(never)]
+fn open_other_fast(vm: &mut Vm, source: Value, header: ObjHeader) -> Option<(Value, Value)> {
+    match header.kind {
+        ObjectKind::Generator => Some((source, plain_generator_next_header(vm, header)?)),
+        ObjectKind::Map
+            if header.shape == ShapeId::EMPTY
+                && header.proto == vm.intrinsics.map_proto
+                && map_is_intact(vm) =>
+        {
+            Some((encode_map_cursor(0), source))
+        }
+        _ => None,
+    }
+}
+
+/// Opens an untouched array, generator, or map cursor without `exec_ext` or `own_entry`.
 /// Returns the jump distance past the fallback, or `None` for any other iterable.
 #[inline]
 pub(in crate::vm) fn open_array_fast(
@@ -458,20 +521,24 @@ pub(in crate::vm) fn open_array_fast(
     let source = *vm.regs.get(base + usize::from(arg0 as u8))?;
     let id = source.as_object()?;
     let header = vm.heap.header(id);
-    if header.kind != ObjectKind::Array
-        || header.shape != ShapeId::DENSE_ARRAY
-        || header.proto != vm.intrinsics.array_proto
-        || !is_intact(vm)
-    {
-        return None;
-    }
+    let (iter, next) = if header.kind == ObjectKind::Array {
+        if header.shape != ShapeId::DENSE_ARRAY
+            || header.proto != vm.intrinsics.array_proto
+            || !is_intact(vm)
+        {
+            return None;
+        }
+        (Value::from_i32(0), source)
+    } else {
+        open_other_fast(vm, source, header)?
+    };
     let iter_slot = base + usize::from(arg0 >> 8);
     let step = NonZeroI32::new(2 + super::super::sign_extend_24(payload) as i32)?;
     if iter_slot + 1 >= vm.regs.len() {
         return None;
     }
-    vm.regs[iter_slot] = Value::from_i32(0);
-    vm.regs[iter_slot + 1] = source;
+    vm.regs[iter_slot] = iter;
+    vm.regs[iter_slot + 1] = next;
     Some(step)
 }
 
@@ -485,8 +552,13 @@ pub(in crate::vm) fn skip_close_array_fast(
     payload: u32,
 ) -> Option<NonZeroI32> {
     let iter_slot = base + usize::from(decode_bx(word) >> 8);
-    let pos = vm.regs.get(iter_slot)?.as_i32()?;
-    if pos < 0 || !is_intact(vm) {
+    let raw = *vm.regs.get(iter_slot)?;
+    let intact = raw
+        .as_i32()
+        .filter(|&pos| pos >= 0)
+        .is_some_and(|_| is_intact(vm))
+        || (decode_map_cursor(raw).is_some() && map_is_intact(vm));
+    if !intact {
         return None;
     }
     NonZeroI32::new(2 + super::super::sign_extend_24(payload) as i32)
@@ -518,6 +590,10 @@ pub(in crate::vm) fn step_array_iter(vm: &mut Vm, word: u32, payload: u32) -> Op
             Some(_) => return None,
             None => None,
         },
+        Some(ElementsKind::InlineI32 { len, data }) => ElementsKind::inline_i32_slice(*len, data)
+            .get(index)
+            .map(|&v| Value::from_i32(v)),
+        Some(ElementsKind::InlineValue(value)) => (index == 0).then_some(*value),
         Some(ElementsKind::Empty) | None => None,
         Some(ElementsKind::Sparse(_)) => return None,
     };

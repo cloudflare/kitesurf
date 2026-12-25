@@ -8,16 +8,20 @@ use smallvec::SmallVec;
 
 use crate::compiler::bytecode::{
     BINARY_CONST_LEFT, BinaryConstOp, ChunkBody, CompareTest, ExtOp, HAS_THROUGH_CACHE, IcKind,
-    JUMP_WHEN_TRUE, Opcode, PRIM_NULLISH, PRIM_STRICT_NULLISH, PRIM_TYPE, PRIM_TYPE_LAST, PicEntry,
-    PrimKind, SCOPE_FROM_CLOSURE, SPREAD_REST_MODE, WIDE_SLOT_BASE, YIELD_RETURN_PATH, decode_a,
-    decode_b, decode_bx, decode_c, decode_imm8, decode_op, decode_sbx, decode_sjx, encode_abci,
-    entry::ends_safely_code,
+    InlineCache, JUMP_WHEN_TRUE, Opcode, PRIM_NULLISH, PRIM_STRICT_NULLISH, PRIM_TYPE,
+    PRIM_TYPE_LAST, PicEntry, PrimKind, REGEXP_REPLACE_LIT, REGEXP_TEST_LIT, RETURN_ITER_RESULT,
+    RETURN_UNDEFINED, SCOPE_FROM_CLOSURE, SPREAD_REST_MODE, SPREAD_TAIL_MODE, WIDE_SLOT_BASE,
+    YIELD_RETURN_PATH, decode_a, decode_b, decode_bx, decode_c, decode_imm8, decode_op, decode_sbx,
+    decode_sjx, entry::ends_safely_code,
 };
 use crate::compiler::case_table::strict_key;
 use crate::error::{ErrorKind, JsError as CoreError, push_u64};
 use crate::parser::PError as JsError;
 use crate::tuning;
 use crate::value::Value;
+
+mod fuse;
+pub(crate) use fuse::fuse_superinstructions;
 
 #[optimize(size)]
 pub(crate) fn instruction_words(word: u32) -> usize {
@@ -45,16 +49,6 @@ pub(crate) fn instruction_words(word: u32) -> usize {
 }
 
 #[optimize(size)]
-fn fuse_op(word: u32, next: u32) -> Option<Opcode> {
-    let fused = match decode_op(word) {
-        Opcode::AddIntImm => Opcode::AddIntImmJmp,
-        Opcode::UpdateNumeric => Opcode::UpdateNumericJmp,
-        _ => return None,
-    };
-    (decode_op(next) == Opcode::Jmp).then_some(fused)
-}
-
-#[optimize(size)]
 fn ext_jumps(raw: u8) -> bool {
     matches!(
         ExtOp::from_byte(raw),
@@ -69,101 +63,6 @@ fn ext_jumps(raw: u8) -> bool {
                 | ExtOp::IterStepPair
         )
     )
-}
-
-#[optimize(size)]
-fn try_fuse_step_lt(code: &[u32], pc: usize, word: u32, target: usize) -> Option<u32> {
-    if decode_op(word) != Opcode::UpdateNumeric || decode_imm8(word) != 1 {
-        return None;
-    }
-    let a = decode_a(word);
-    if decode_b(word) != a {
-        return None;
-    }
-    let test_word = *code.get(target)?;
-    if decode_op(test_word) != Opcode::LtJmpFalse || decode_a(test_word) != a {
-        return None;
-    }
-    let b = decode_b(test_word);
-    let exit = (target as i64) + 1 + i64::from(decode_imm8(test_word));
-    let delta = (target as i64 + 1) - (pc as i64);
-    if b == a || exit != (pc + 2) as i64 || !(-127..0).contains(&delta) {
-        return None;
-    }
-    Some(encode_abci(Opcode::StepLtJmp, a, b, delta as i8))
-}
-
-#[optimize(size)]
-pub(crate) fn fuse_superinstructions(body: &mut ChunkBody, targets: &mut Vec<bool>) {
-    let len = body.code.len();
-    if len < 2 {
-        return;
-    }
-    let mut scan = 0usize;
-    let mut candidate = false;
-    while scan + 1 < len {
-        let word = body.code[scan];
-        if fuse_op(word, body.code[scan + 1]).is_some() {
-            candidate = true;
-            break;
-        }
-        scan += instruction_words(word);
-    }
-    if !candidate {
-        return;
-    }
-    targets.clear();
-    targets.resize(len + 1, false);
-    let mut pc = 0usize;
-    while pc < len {
-        let word = body.code[pc];
-        let target = jump_target(&body.code, pc, word);
-        if let Some(target) = target
-            && target >= 0
-            && (target as usize) <= len
-        {
-            targets[target as usize] = true;
-        }
-        pc += instruction_words(word);
-    }
-    for handler in &body.handlers {
-        for boundary in [
-            handler.try_start as usize,
-            handler.try_end as usize,
-            handler.handler_pc as usize,
-        ] {
-            if boundary <= len {
-                targets[boundary] = true;
-            }
-        }
-    }
-    // The code before this runs on its own, so an instruction cannot reach across.
-    if (body.body_start as usize) <= len {
-        targets[body.body_start as usize] = true;
-    }
-    let mut pc = 0usize;
-    while pc + 1 < len {
-        let word = body.code[pc];
-        if let Some(fused) = fuse_op(word, body.code[pc + 1])
-            && !targets[pc + 1]
-        {
-            let target = (pc as i64) + 2 + i64::from(decode_sjx(body.code[pc + 1]));
-            if target >= 0
-                && (target as usize) < pc
-                && let Some(fused) = try_fuse_step_lt(&body.code, pc, word, target as usize)
-            {
-                body.code[pc] = fused;
-                body.code[pc + 1] = 0;
-                pc += 2;
-                continue;
-            }
-            body.code[pc] = (word & !0xFF) | fused as u32;
-            body.code[pc + 1] >>= 8;
-            pc += 2;
-            continue;
-        }
-        pc += instruction_words(word);
-    }
 }
 
 #[optimize(size)]
@@ -314,7 +213,7 @@ fn verify_ext(
             if source != SCOPE_FROM_CLOSURE {
                 check_reg(source, max)?;
             }
-            check_index(payload & 0xFFFF, body.atoms.len(), "atom")?;
+            check_index(payload & 0xFFFF, body.atoms().len(), "atom")?;
             let skip = (payload >> 24) as i64;
             if op == ExtOp::FindScope && skip != 0 {
                 jumps.push((pc, (pc as i64) + 2 + skip));
@@ -322,7 +221,7 @@ fn verify_ext(
         }
         ExtOp::ScopeGet | ExtOp::ScopeDelete | ExtOp::ScopeSet => {
             check_reg2(arg0 as u8, (arg0 >> 8) as u8, max)?;
-            check_index(payload & 0xFFFF, body.atoms.len(), "atom")?;
+            check_index(payload & 0xFFFF, body.atoms().len(), "atom")?;
         }
         ExtOp::GlobalDelete
         | ExtOp::TypeOfGlobal
@@ -335,7 +234,7 @@ fn verify_ext(
             ) {
                 check_reg(arg0 as u8, max)?;
             }
-            check_index(payload & 0xFFFF, body.atoms.len(), "atom")?;
+            check_index(payload & 0xFFFF, body.atoms().len(), "atom")?;
         }
         ExtOp::Pow
         | ExtOp::Eq
@@ -345,6 +244,21 @@ fn verify_ext(
         | ExtOp::Ge
         | ExtOp::In
         | ExtOp::InstanceOf => check_reg3(arg0 as u8, b0, b1, max)?,
+        ExtOp::MulMod => {
+            check_reg3(arg0 as u8, b0, b1, max)?;
+            check_reg(b2, max)?;
+            if (payload >> 24) as u8 > 1 {
+                return Err(invalid("MulMod flags out of range"));
+            }
+        }
+        ExtOp::SealTail => {}
+        ExtOp::AppendLocal => {
+            if arg0 >= 256 || payload >= 256 {
+                return Err(invalid("AppendLocal operand out of range"));
+            }
+            check_reg(arg0 as u8, max)?;
+            check_reg(b0, max)?;
+        }
         ExtOp::BitNot
         | ExtOp::Pos
         | ExtOp::TypeOf
@@ -366,11 +280,11 @@ fn verify_ext(
         }
         ExtOp::DeleteProp | ExtOp::GetSuperProp => {
             check_reg2(arg0 as u8, b0, max)?;
-            check_index(atom_idx, body.atoms.len(), "atom")?;
+            check_index(atom_idx, body.atoms().len(), "atom")?;
         }
         ExtOp::HasPrivateKey if (payload >> 24) as u8 == HAS_THROUGH_CACHE => {
             check_reg2(arg0 as u8, b0, max)?;
-            check_index(u32::from(b1), body.ics.len(), "ic")?;
+            check_index(u32::from(b1), body.ic_count(), "ic")?;
         }
         ExtOp::GetPrivateKey | ExtOp::HasPrivateKey => check_reg3(arg0 as u8, b0, b1, max)?,
         ExtOp::SetPrivateKey | ExtOp::DefinePrivateKey => check_reg3(b0, b1, b2, max)?,
@@ -390,7 +304,7 @@ fn verify_ext(
         }
         ExtOp::NewClosure => {
             check_reg(arg0 as u8, max)?;
-            check_index(payload & 0xFFFF, body.child_chunks.len(), "child chunk")?;
+            check_index(payload & 0xFFFF, body.child_chunks().len(), "child chunk")?;
             let source = ((payload >> 16) & 0xFF) as u8;
             if source != 0 && source != SCOPE_FROM_CLOSURE {
                 check_reg(source, max)?;
@@ -405,10 +319,19 @@ fn verify_ext(
             }
             check_window(start, count as u16, max)?;
         }
-        ExtOp::NewRegExp => {
+        ExtOp::NewConstArray => {
             check_reg(arg0 as u8, max)?;
+            check_index(payload, body.const_arrays().len(), "const array")?;
+        }
+        ExtOp::NewRegExp => {
+            let dst = arg0 as u8;
+            match (arg0 >> 8) as u8 {
+                0 => check_reg(dst, max)?,
+                REGEXP_REPLACE_LIT => check_window(dst, 4, max)?,
+                REGEXP_TEST_LIT => check_window(dst, 3, max)?,
+                _ => return Err(invalid("invalid NewRegExp mode")),
+            }
             check_index(payload & 0xFFFF, body.consts.len(), "const")?;
-            check_index(payload >> 16, body.consts.len(), "const")?;
         }
         ExtOp::LoadConstWide => {
             if arg0 >= 256 {
@@ -417,7 +340,7 @@ fn verify_ext(
             check_reg(arg0 as u8, max)?;
             check_index(payload, body.consts.len(), "const")?;
         }
-        ExtOp::NewRegExpRegs => check_reg3(arg0 as u8, (arg0 >> 8) as u8, b0, max)?,
+        ExtOp::NewRegExpRegs => check_reg2(arg0 as u8, (arg0 >> 8) as u8, max)?,
         ExtOp::CloseUpvals => {
             check_reg(arg0 as u8, max)?;
             let wide = u32::from(WIDE_SLOT_BASE)..=u32::from(u16::MAX);
@@ -445,17 +368,19 @@ fn verify_ext(
         }
         ExtOp::DefineDataProp | ExtOp::DefineGetter | ExtOp::DefineSetter => {
             check_reg2(b0, b1, max)?;
-            check_index(payload >> 16, body.atoms.len(), "atom")?;
+            check_index(payload >> 16, body.atoms().len(), "atom")?;
         }
         ExtOp::SuperConstruct
         | ExtOp::DynamicImport
         | ExtOp::CallSpread
         | ExtOp::ConstructSpread => {
             check_reg2(arg0 as u8, (payload >> 24) as u8, max)?;
-            if matches!(op, ExtOp::CallSpread | ExtOp::ConstructSpread) && b2 == SPREAD_REST_MODE {
+            let is_spread = matches!(op, ExtOp::CallSpread | ExtOp::ConstructSpread);
+            if is_spread && b2 == SPREAD_REST_MODE {
                 check_reg((arg0 >> 8) as u8, max)?;
             }
-            check_window(b0, u16::from(b1), max)?;
+            let extra = u16::from(is_spread && b2 == SPREAD_TAIL_MODE);
+            check_window(b0, u16::from(b1) + extra, max)?;
         }
         ExtOp::CallDirectEval => {
             check_reg(arg0 as u8, max)?;
@@ -468,7 +393,7 @@ fn verify_ext(
         }
         ExtOp::CreateClass => {
             check_reg(arg0 as u8, max)?;
-            check_index(payload & 0xFFFF, body.child_chunks.len(), "child chunk")?;
+            check_index(payload & 0xFFFF, body.child_chunks().len(), "child chunk")?;
             let heritage = payload >> 16;
             if heritage != 0xFFFF {
                 check_reg(heritage as u8, max)?;
@@ -603,7 +528,15 @@ fn verify_instruction(
             check_reg(a, max)?;
             check_index(u32::from(decode_bx(word)), body.consts.len(), "const")?;
         }
-        Opcode::LoadSmi | Opcode::GetGlobalSlot | Opcode::Return => check_reg(a, max)?,
+        Opcode::LoadSmi | Opcode::GetGlobalSlot => check_reg(a, max)?,
+        Opcode::Return => {
+            check_reg(a, max)?;
+            if c == RETURN_ITER_RESULT {
+                check_reg(b, max)?;
+            } else if decode_bx(word) > RETURN_UNDEFINED {
+                return Err(invalid("invalid Return operand"));
+            }
+        }
         Opcode::LoadPrim => {
             check_reg(a, max)?;
             if decode_bx(word) > PrimKind::This as u16 {
@@ -667,7 +600,7 @@ fn verify_instruction(
         }
         Opcode::GetPropIc | Opcode::SetPropIc | Opcode::DefinePropIc => {
             check_reg2(a, b, max)?;
-            check_index(u32::from(c), body.ics.len(), "ic")?;
+            check_index(u32::from(c), body.ic_count(), "ic")?;
         }
         // Stored code can come from a build that has this instruction. The interpreter loop would
         // end there without an error.
@@ -681,12 +614,12 @@ fn verify_instruction(
         }
         Opcode::GetGlobalIc => {
             check_reg(a, max)?;
-            check_index(u32::from(decode_bx(word)), body.atoms.len(), "atom")?;
+            check_index(u32::from(decode_bx(word)), body.atoms().len(), "atom")?;
         }
         Opcode::SetGlobalSlot => {
             let name = second_word(body, pc, "truncated SetGlobalSlot instruction")?;
             check_reg(a, max)?;
-            check_index(name & 0xFFFF, body.atoms.len(), "atom")?;
+            check_index(name & 0xFFFF, body.atoms().len(), "atom")?;
             return Ok(pc + 2);
         }
         Opcode::GetUpval | Opcode::SetUpval => {
@@ -696,7 +629,7 @@ fn verify_instruction(
         Opcode::Call | Opcode::CallMethodIc => {
             check_window(a, u16::from(b) + 2, max)?;
             if op == Opcode::CallMethodIc {
-                check_index(u32::from(c), body.ics.len(), "ic")?;
+                check_index(u32::from(c), body.ic_count(), "ic")?;
             }
         }
         Opcode::Construct => check_window(a, u16::from(b) + 1, max)?,
@@ -863,7 +796,21 @@ pub(crate) fn verify_chunk_inner(body: &ChunkBody) -> Result<(), JsError> {
     if !body.spans.is_empty() && body.spans.len() != body.code.len() {
         return Err(invalid("span table length does not match code length"));
     }
-    body.spans.verify().map_err(invalid)?;
+    body.spans
+        .verify_indexed(body.span_index())
+        .map_err(invalid)?;
+    for array in body.const_arrays() {
+        if array.len() > crate::builtins::MAX_DENSE_ARRAY_LEN as usize {
+            return Err(invalid("const array length out of range"));
+        }
+        if let crate::compiler::bytecode::ConstArray::Values(values) = array
+            && values
+                .iter()
+                .any(|&value| !crate::compiler::bytecode::ConstArray::is_primitive_value(value))
+        {
+            return Err(invalid("const array contains non-primitive value"));
+        }
+    }
     let mut boundaries: SmallVec<[u64; 4]> = SmallVec::new();
     let words = body.code.len().div_ceil(64) + 1;
     boundaries.resize(words, 0);
@@ -878,7 +825,7 @@ pub(crate) fn verify_chunk_inner(body: &ChunkBody) -> Result<(), JsError> {
     }
     boundaries[body.code.len() >> 6] |= 1u64 << (body.code.len() & 63);
     let is_boundary = |pc: usize| boundaries[pc >> 6] & (1u64 << (pc & 63)) != 0;
-    let body_start = body.body_start as usize;
+    let body_start = body.body_start() as usize;
     if body_start >= body.code.len() || !is_boundary(body_start) {
         let mut message = String::with_capacity(40);
         message.push_str("invalid body start ");
@@ -910,7 +857,7 @@ pub(crate) fn verify_chunk_inner(body: &ChunkBody) -> Result<(), JsError> {
             return Err(invalid(message));
         }
     }
-    for (index, handler) in body.handlers.iter().enumerate() {
+    for (index, handler) in body.handlers().iter().enumerate() {
         let start = handler.try_start as usize;
         let end = handler.try_end as usize;
         let handler_pc = handler.handler_pc as usize;
@@ -937,15 +884,23 @@ pub(crate) fn verify_chunk_inner(body: &ChunkBody) -> Result<(), JsError> {
         }
         check_reg(handler.catch_reg, body.max_regs)?;
     }
-    for (index, ic) in body.ics.iter().enumerate() {
+    if !body.ics.is_empty() && !body.ic_atoms.is_empty() {
+        return Err(invalid("chunk has both cold and warm inline caches"));
+    }
+    if body.ic_count() > 256 {
+        return Err(invalid("inline cache table exceeds 8-bit index limit"));
+    }
+    for &atom in &body.ic_atoms {
+        if let Some(place) = InlineCache::new(atom).private_place() {
+            check_index(place & 0xFFFF, body.upvalues.len(), "upvalue")?;
+        }
+    }
+    for ic in &body.ics {
         if ic.kind() == IcKind::Polymorphic {
             check_index(ic.slot_or_pic(), body.pics.len(), "pic")?;
         }
         if let Some(place) = ic.private_place() {
             check_index(place & 0xFFFF, body.upvalues.len(), "upvalue")?;
-        }
-        if index >= 256 {
-            return Err(invalid("inline cache table exceeds 8-bit index limit"));
         }
     }
     for pic in &body.pics {

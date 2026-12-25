@@ -10,9 +10,9 @@ mod clone;
 pub(crate) mod call_text;
 mod collect;
 pub(crate) use call::{
-    Callback, bound_function, call_reaction_handler, closure_payload, fast_prototype,
-    is_bound_value, mark_shortcuts, sort_in_loop, unwind_bound_chain, with_callback,
-    with_microtask_drain,
+    Callback, bound_function, call_reaction_handler, call_reaction_handler_slot, closure_payload,
+    fast_prototype, is_bound_value, mark_shortcuts, replace_in_loop, sort_in_loop,
+    unwind_bound_chain, with_callback, with_microtask_drain,
 };
 pub(crate) use call::instance::class_for_create;
 pub(crate) use call_cold::BOUND_CHUNK_FLAG;
@@ -71,13 +71,14 @@ pub(crate) mod property;
 pub(crate) mod property_cold;
 mod reclaim;
 mod reflect_api;
+mod run;
 pub(crate) mod slot;
 mod stack_guard;
 mod string_key;
 mod super_construct;
 pub(crate) use stack_guard::NativeCallGuard;
 mod instance_of;
-mod upvalue;
+pub(crate) mod upvalue;
 mod wide_ops;
 #[cfg(test)]
 mod loop_tests;
@@ -112,6 +113,7 @@ pub use reflect_api::{
     define_own_property, delete_element, has_element, is_extensible, own_property_keys,
     prevent_extensions,
 };
+pub use run::{PreparedScript, VmRunGuard};
 pub use host_class::{HostClassIds, NativeFn, host_class_names};
 pub(crate) use host_class::{host_date_time, install as install_host_classes};
 pub use upvalue::OpenUpvalue;
@@ -134,10 +136,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::atom::{Atom, AtomTable};
 use crate::compiler::bytecode::{ChunkArena, ChunkBody, ExtOp, Opcode, encode_abx};
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{ClosureData, Heap, ObjectKind, ObjHeader, SlabClass};
+use crate::heap::{Heap, ObjectKind, ObjHeader, SlabClass};
 use crate::host::{HostHandle, HostHooks};
 use crate::realm::Intrinsics;
-use crate::value::{ChunkId, ObjectId, ShapeId, Value};
+use crate::value::{ChunkId, ObjectId, ShapeId, UpvalId, Value};
 
 /// Back-edge count before the first tier-up yield.
 pub const TIER_UP_BACK_EDGES: u32 = 4096;
@@ -295,6 +297,7 @@ pub struct Vm {
     // Raw BigInt limbs for long division, not GC roots.
     pub(crate) bigint_scratch: crate::builtins::bigint_div::DivisionScratch,
     pub(crate) active_sort: Option<Box<crate::builtins::sort::machine::ActiveSort>>,
+    pub(crate) active_replace: Option<Box<crate::vm::call::ActiveReplace>>,
     pub intrinsics: Intrinsics,
     pub(crate) atom_prototype: Atom,
     pub(crate) atom_constructor: Atom,
@@ -323,7 +326,7 @@ pub struct Vm {
     global_cache: global_cache::GlobalCache,
     pub open_upvals: Vec<OpenUpvalue>,
     pub open_upvals_top: u32,
-    pub open_by_upval: Vec<u32>,
+    pub open_for_slot: Vec<Option<UpvalId>>,
     pub natives: Vec<NativeFn>,
     pub native_objects: Vec<Value>,
     pub host_roots: HostRoots,
@@ -335,6 +338,8 @@ pub struct Vm {
     pub(crate) microtasks: std::collections::VecDeque<crate::builtins::promise::Job>,
     // Jobs accepted by the embedder's queue; its callback pops them in order.
     pub(crate) host_microtasks: std::collections::VecDeque<crate::builtins::promise::Job>,
+    pub(crate) active_job: Option<crate::builtins::promise::Job>,
+    pub(crate) await_suspend: u32,
     pub pending_error: Option<JsError>,
     pub pending_throw: Option<Value>,
     pub(crate) pending_rejection: Option<ObjectId>,
@@ -353,6 +358,7 @@ pub struct Vm {
     name_lists: name_lists::NameLists,
     constructor_shapes: instance_of::ConstructorShapes,
     pub(crate) type_names: [Option<Value>; ops::TYPE_NAMES.len()],
+    pub(crate) to_string_tags: [Option<Value>; 12],
     pub(crate) private_names: private_ops::PrivateNames,
     /// Whether proposal builtins and syntax are available in this realm.
     pub proposals: bool,
@@ -385,6 +391,7 @@ impl Vm {
             lazy_compiled_bytes: 0,
             bigint_scratch: crate::builtins::bigint_div::DivisionScratch::default(),
             active_sort: None,
+            active_replace: None,
             intrinsics: Intrinsics::default(),
             atom_prototype: Atom::PROTOTYPE,
             atom_constructor: Atom::CONSTRUCTOR,
@@ -409,7 +416,7 @@ impl Vm {
             global_cache: global_cache::GlobalCache::default(),
             open_upvals: Vec::new(),
             open_upvals_top: 0,
-            open_by_upval: Vec::new(),
+            open_for_slot: Vec::new(),
             natives: Vec::new(),
             native_objects: Vec::new(),
             host_roots: HostRoots::default(),
@@ -417,6 +424,8 @@ impl Vm {
             shared_natives: Vec::new(),
             microtasks: std::collections::VecDeque::new(),
             host_microtasks: std::collections::VecDeque::new(),
+            active_job: None,
+            await_suspend: 0,
             pending_error: None,
             pending_throw: None,
             pending_rejection: None,
@@ -435,6 +444,7 @@ impl Vm {
             name_lists: name_lists::NameLists::new(),
             constructor_shapes: instance_of::ConstructorShapes::default(),
             type_names: [None; ops::TYPE_NAMES.len()],
+            to_string_tags: [None; 12],
             private_names: private_ops::PrivateNames::default(),
             proposals: false,
             can_block: true,
@@ -673,6 +683,21 @@ impl Vm {
         Ok(())
     }
 
+    /// Spends one full step of back-edge fuel without touching `work_remainder`.
+    /// Promise jobs always pay `NATIVE_WORK_PER_STEP`, which leaves the remainder invariant.
+    #[inline(always)]
+    pub(crate) fn charge_one_step(&mut self) -> Result<(), JsError> {
+        if self.fuel == u64::MAX {
+            return Ok(());
+        }
+        if self.fuel <= 1 {
+            self.fuel = 0;
+            return Err(exception::fuel_error());
+        }
+        self.fuel -= 1;
+        Ok(())
+    }
+
     /// Spends regex work from the back-edge fuel like native work, with its own unit scale.
     pub(crate) fn charge_regex_work(&mut self, units: u64) -> Result<(), JsError> {
         if self.fuel == u64::MAX {
@@ -733,7 +758,7 @@ impl Vm {
             || self
                 .frames
                 .last()
-                .is_some_and(|frame| self.chunks.is_builtin(frame.chunk))
+                .is_some_and(|frame| self.chunks.is_builtin(frame.chunk()))
     }
 
     pub(crate) fn declare_hidden(&mut self, atom: Atom, value: Value) {
@@ -748,140 +773,6 @@ impl Vm {
         std::mem::replace(&mut self.hidden_globals, hidden)
     }
 
-    /// Parses, compiles, and executes a script source string.
-    pub fn eval_source(
-        &mut self,
-        src: &str,
-        host: &mut dyn HostHooks<Vm>,
-    ) -> Result<Value, JsError> {
-        self.eval_source_named(host, src, None)
-    }
-
-    /// Runs harness setup with hidden engine globals visible, then marks its chunks as engine code.
-    pub fn with_harness_globals<T>(&mut self, f: impl FnOnce(&mut Vm) -> T) -> T {
-        self.installing_builtins = true;
-        let result = f(self);
-        self.chunks.mark_builtins();
-        self.installing_builtins = false;
-        result
-    }
-
-    /// Parses, compiles, and executes a script with an optional source URL.
-    pub fn eval_source_named(
-        &mut self,
-        host: &mut dyn HostHooks<Vm>,
-        source: &str,
-        url: Option<&str>,
-    ) -> Result<Value, JsError> {
-        self.collect_if_due(host, source.len());
-        if let Some(result) = cold_ops::data_script::try_eval_data_script(self, host, source) {
-            return result;
-        }
-        let first = self.chunks.mark();
-        let chunk = crate::vm::lazy::compile_script_chunk(self, source)?;
-        if let Some(url) = url {
-            self.chunks.set_source_url(first, url);
-        }
-        let this = self
-            .global_object
-            .map_or(Value::UNDEFINED, Value::from_object);
-        self.execute_chunk(chunk, this, &[], host)
-    }
-
-    /// Runs an entry chunk with `this` and `args` until it returns.
-    pub fn execute_chunk(
-        &mut self,
-        chunk: ChunkId,
-        this: Value,
-        args: &[Value],
-        host: &mut dyn HostHooks<Vm>,
-    ) -> Result<Value, JsError> {
-        self.clear_pending_thrown();
-        let base = self.enter_roots();
-        self.root_temp(this);
-        for &arg in args {
-            self.root_temp(arg);
-        }
-        let outcome = call::push_entry_frame(self, chunk, this, args);
-        self.exit_roots(base);
-        outcome?;
-        self.run_to_completion(host)
-    }
-
-    /// Calls any callable value from Rust, running JS callees to completion.
-    pub fn call_value(
-        &mut self,
-        callee: Value,
-        this: Value,
-        args: &[Value],
-        host: &mut dyn HostHooks<Vm>,
-    ) -> Result<Value, JsError> {
-        self.call_value_weighted(callee, this, args, host, 1)
-    }
-
-    /// Calls a value from Rust with the stack weight of the entry it crosses.
-    pub(crate) fn call_value_weighted(
-        &mut self,
-        callee: Value,
-        this: Value,
-        args: &[Value],
-        host: &mut dyn HostHooks<Vm>,
-        weight: u32,
-    ) -> Result<Value, JsError> {
-        self.clear_pending_thrown();
-        let base = self.enter_roots();
-        self.root_temp(callee);
-        self.root_temp(this);
-        for &arg in args {
-            self.root_temp(arg);
-        }
-        let outcome = call::call_value_inner(self, host, callee, this, args, weight);
-        self.exit_roots(base);
-        if outcome.is_ok() {
-            self.clear_pending_thrown();
-        }
-        outcome
-    }
-
-    /// Runs the tier-up trampoline until the current entry completes.
-    pub fn run_to_completion(&mut self, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
-        #[cfg(test)]
-        crate::counters::count(crate::counters::Event::NestedRun);
-        self.clear_pending_thrown();
-        let callers = self.frames.len().saturating_sub(1);
-        let mut guard = VmRunGuard::new(self, callers);
-        let result = guard.vm.run_top_frame(host);
-        guard.armed = false;
-        result
-    }
-
-    /// Runs the frame pushed last until it returns or throws. The caller holds the guard that
-    /// cleans up after a panic, because one guard can cover many calls.
-    #[inline]
-    fn run_top_frame(&mut self, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
-        self.safe_point(host);
-        loop {
-            let RunStep::Return(value) = self.run_bytecode(host) else {
-                continue;
-            };
-            if self.pending_error.is_some() || self.pending_throw.is_some() {
-                return Err(self.take_failure(host));
-            }
-            self.clear_pending_thrown();
-            return Ok(value);
-        }
-    }
-
-    #[cold]
-    fn take_failure(&mut self, host: &mut dyn HostHooks<Vm>) -> JsError {
-        let thrown = self.pending_throw.take();
-        if let Some(error) = self.pending_error.take() {
-            self.clear_pending_thrown();
-            return error;
-        }
-        exception::thrown_to_error(self, host, thrown.unwrap_or(Value::UNDEFINED))
-    }
-
     /// Returns the top frame or `None` when no frame is active.
     #[inline]
     pub(crate) fn top_frame(&self) -> Option<&CallFrame> {
@@ -892,14 +783,15 @@ impl Vm {
     pub(crate) fn active_source_url(&self) -> Option<&str> {
         let frame = self.frames.last()?;
         self.chunks
-            .get(frame.chunk)
+            .get(frame.chunk())
             .and_then(|chunk| chunk.source_url.as_deref())
     }
 
     /// Returns the register base of the top frame.
     #[inline]
     pub(crate) fn top_reg_base(&self) -> usize {
-        self.top_frame().map_or(0, |frame| frame.reg_base as usize)
+        self.top_frame()
+            .map_or(0, |frame| frame.reg_base() as usize)
     }
 
     /// Clears pending exception state.
@@ -943,90 +835,12 @@ impl Vm {
     }
 }
 
-/// Unwind-safety guard restoring frame and root state on a Rust panic.
-pub struct VmRunGuard<'a> {
-    vm: &'a mut Vm,
-    frames_len: usize, // without the frames that the guarded code pushes
-    handle_len: usize,
-    root_len: usize,
-    root_frames: usize,
-    armed: bool,
-}
-
-impl<'a> VmRunGuard<'a> {
-    fn new(vm: &'a mut Vm, frames_len: usize) -> Self {
-        let handle_len = vm.handle_stack.len();
-        let root_len = vm.heap.roots.len();
-        let root_frames = vm.heap.roots.frame_len();
-        Self {
-            vm,
-            frames_len,
-            handle_len,
-            root_len,
-            root_frames,
-            armed: true,
-        }
-    }
-
-    /// Runs \`f\` so that a panic in it leaves no frames behind. Embedders keep the VM after a
-    /// panic, and frames that never finish would stop every later microtask checkpoint.
-    pub(crate) fn run<T>(vm: &'a mut Vm, f: impl FnOnce(&mut Vm) -> T) -> T {
-        let frames = vm.frames.len();
-        let mut guard = Self::new(vm, frames);
-        let result = f(guard.vm);
-        guard.armed = false;
-        result
-    }
-}
-
-impl Drop for VmRunGuard<'_> {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        while self.vm.frames.len() > self.frames_len {
-            call::pop_frame_after_panic(self.vm);
-        }
-        // A function further down can own more registers than the one that is on top now, which
-        // got its own in the middle of those.
-        self.vm.drop_unused_registers();
-        self.vm.handle_stack.truncate(self.handle_len);
-        self.vm.heap.roots.restore(self.root_len, self.root_frames);
-        self.vm.clear_pending();
-    }
-}
-
 pub(crate) fn make_closure_value(vm: &mut Vm, chunk: ChunkId) -> ObjectId {
-    let data = ClosureData {
-        chunk: Some(chunk),
-        env: None,
-        upvalues: Vec::new(),
-        home: None,
-    };
     let mut header = ObjHeader::new(ObjectKind::Closure);
     header.proto = vm.intrinsics.function_proto;
     header.flags |= crate::heap::FLAG_CALLABLE;
-    vm.alloc_object_with_closure(&header, data)
-}
-
-impl Vm {
-    /// Allocates a closure object and its arena payload while keeping it rooted.
-    pub(crate) fn alloc_object_with_closure(
-        &mut self,
-        header: &ObjHeader,
-        data: ClosureData,
-    ) -> ObjectId {
-        let base = self.enter_roots();
-        let id = self.heap.alloc_object(SlabClass::Class0, *header);
-        self.heap.roots.push(Value::from_object(id));
-        let chunk = data.chunk;
-        let index = self.heap.alloc_closure(data);
-        let mut patched = self.heap.header(id);
-        patched.payload = call::closure_payload(index, chunk);
-        self.heap.set_header(id, &patched);
-        self.exit_roots(base);
-        id
-    }
+    header.payload = call::closure_payload(0, Some(chunk));
+    vm.rooted_alloc_object(SlabClass::Class0, header)
 }
 
 #[cfg(test)]

@@ -3,7 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::{
-    FLAG_EXTENSIBLE, HostHooks, JsError, ObjectId, PropertyFlags, ShapeId, Vm,
+    FLAG_EXTENSIBLE, HostHooks, JsError, ObjectId, ObjectKind, PropertyFlags, ShapeId, Vm,
     define_data_property, read_own_slot,
 };
 use crate::vm::plain_object::own_properties;
@@ -12,59 +12,76 @@ pub(super) fn excludes(vm: &Vm, set: Option<ObjectId>, atom: crate::atom::Atom) 
     set.is_some_and(|id| crate::builtins::object::own_entry(vm, id, atom).is_some())
 }
 
-pub(super) fn copy_plain(vm: &mut Vm, dest: ObjectId, source: ObjectId) -> bool {
-    let src = vm.heap.header(source);
-    let mut dst = vm.heap.header(dest);
-    if !src.kind.is_ordinary_like()
-        || src.flags != FLAG_EXTENSIBLE
-        || src.elements.is_some()
-        || !src.shape.is_dynamic()
-        || !dst.kind.is_ordinary_like()
-        || dst.flags != FLAG_EXTENSIBLE
-        || dst.elements.is_some()
-        || dst.shape != ShapeId::EMPTY
-        || dst.aux != 0
+pub(crate) fn copy_plain(vm: &mut Vm, dest: ObjectId, source: ObjectId) -> bool {
+    if vm.global_object == Some(dest) || vm.global_object == Some(source) {
+        return false;
+    }
+    let Some((src_w0, src_w1, src_w3)) = vm.heap.array_header_words(source) else {
+        return false;
+    };
+    let Some((dst_w0, dst_w1, dst_w3)) = vm.heap.array_header_words(dest) else {
+        return false;
+    };
+    let plain_kind = |word3: u64| {
+        let kind = (word3 >> 16) & 0xFF;
+        kind == ObjectKind::Ordinary as u64 || kind == ObjectKind::DomNode as u64
+    };
+    let flags_mask = u64::from(!crate::heap::FLAG_CLEAN);
+    if (src_w3 & flags_mask) != u64::from(FLAG_EXTENSIBLE)
+        || !plain_kind(src_w3)
+        || src_w1 as u32 != 0
+        || (dst_w3 & flags_mask) != u64::from(FLAG_EXTENSIBLE)
+        || !plain_kind(dst_w3)
+        || dst_w1 != 0
+        || dst_w0 as u32 != ShapeId::EMPTY.0
     {
         return false;
     }
-
-    // Without getters or attribute changes the copy has exactly the source shape.
-    // Validate the entire chain before committing any writes to the destination.
-    let mut cursor = src.shape;
-    let mut count = 0u16;
-    while cursor != ShapeId::EMPTY {
-        let Some(shape) = vm.heap.shapes.shape(cursor) else {
-            return false;
-        };
-        if shape.last_slot().flags != PropertyFlags::DEFAULT || shape.last_atom().is_symbol() {
-            return false;
-        }
-        let Some(parent) = shape.parent() else {
-            return false;
-        };
-        cursor = parent;
-        count += 1;
+    let src_shape = ShapeId(src_w0 as u32);
+    if src_shape == ShapeId::EMPTY {
+        return true;
     }
+    let Some(count) = vm.heap.shapes.plain_spread_count(src_shape) else {
+        return false;
+    };
+    let dst_cap = ((dst_w3 >> 24) & 0xFF) as u16;
+    let src_cap = ((src_w3 >> 24) & 0xFF) as u16;
+    if count <= dst_cap && count <= src_cap {
+        vm.heap
+            .copy_inline_and_shape(dest, source, count, src_shape);
+        return true;
+    }
+    copy_plain_overflow(vm, dest, source, count, src_shape, dst_cap)
+}
 
-    let inline = count.min(u16::from(dst.inline_cap));
+#[cold]
+#[inline(never)]
+fn copy_plain_overflow(
+    vm: &mut Vm,
+    dest: ObjectId,
+    source: ObjectId,
+    count: u16,
+    src_shape: ShapeId,
+    dst_cap: u16,
+) -> bool {
+    let src = vm.heap.header(source);
+    let inline = count.min(dst_cap);
     for offset in 0..inline {
         let value = read_own_slot(vm, source, src, offset);
         vm.heap.set_inline_value(dest, offset as u8, value);
     }
     if inline < count {
         let outside = usize::from(count - inline);
-        let Some(buffer) = vm.heap.reserve_outside_exact(dest, outside) else {
+        if vm.heap.reserve_outside_exact(dest, outside).is_none() {
             return false;
-        };
-        dst.aux = buffer.raw();
+        }
         for offset in inline..count {
             let value = read_own_slot(vm, source, src, offset);
             let index = u32::from(offset - inline);
             vm.heap.set_outside_value(dest, index, value);
         }
     }
-    dst.shape = src.shape;
-    vm.heap.set_header(dest, &dst);
+    vm.heap.set_shape(dest, src_shape);
     true
 }
 

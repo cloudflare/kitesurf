@@ -92,7 +92,7 @@ fn outer_frame_active(
     }
     frames
         .get(usize::from(site.last_depth - 1))
-        .is_some_and(|frame| frame.chunk == chunk && frame.reg_base == site.last_reg_base)
+        .is_some_and(|frame| frame.chunk() == chunk && frame.reg_base() == site.last_reg_base)
 }
 
 pub(crate) fn observe_site(

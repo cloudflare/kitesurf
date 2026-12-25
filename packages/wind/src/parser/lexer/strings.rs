@@ -4,7 +4,7 @@
 
 //! String and template literal scanning and WTF-16 decoding.
 
-use memchr::{memchr2, memchr3};
+use memchr::{memchr, memchr2, memchr3};
 use smallvec::SmallVec;
 
 use super::ident::{hex_val, parse_unicode_escape_cp};
@@ -104,6 +104,8 @@ enum EscapeMode {
     Template,
 }
 
+#[cold]
+#[inline(never)]
 #[optimize(size)]
 fn hex_escape_error(slash: usize, end: usize) -> JsError {
     syntax_at("Invalid hexadecimal escape sequence", slash, end)
@@ -121,6 +123,12 @@ pub(crate) fn decode_string(
     let end = span.end as usize;
     if end < start + 2 {
         return Err(JsError::syntax("Invalid string literal", span));
+    }
+    let raw = &source[start + 1..end - 1];
+    let bytes = raw.as_bytes();
+    // No escapes: push_str decodes UTF-8; only surrogate placeholders need decode_units.
+    if memchr(b'\\', bytes).is_none() && (!decode_surrogates || bytes.is_ascii()) {
+        return Ok(arena.strings.push_str(raw));
     }
     let units = decode_units::<STRING_UNITS>(
         source.as_bytes(),
@@ -147,6 +155,22 @@ fn push_line_break(out: &mut SmallVec<[u16; 32]>, bytes: &[u8], i: usize, end: u
     }
 }
 
+/// Appends an ASCII byte slice to `out` as UTF-16 code units, 16 bytes at a time.
+fn push_ascii(out: &mut SmallVec<[u16; 32]>, bytes: &[u8]) {
+    let mut chunks = bytes.chunks_exact(16);
+    for chunk in &mut chunks {
+        let mut units = [0u16; 16];
+        for (unit, &byte) in units.iter_mut().zip(chunk) {
+            *unit = u16::from(byte);
+        }
+        out.extend_from_slice(&units);
+    }
+    let tail = chunks.remainder();
+    out.extend(tail.iter().map(|&byte| u16::from(byte)));
+}
+
+#[cold]
+#[inline(never)]
 #[optimize(size)]
 fn push_source_char(
     out: &mut SmallVec<[u16; 32]>,
@@ -159,7 +183,28 @@ fn push_source_char(
     i + ch.len_utf8()
 }
 
+#[cold]
+#[inline(never)]
 #[optimize(size)]
+fn push_mixed_chunk(
+    out: &mut SmallVec<[u16; 32]>,
+    source: &str,
+    bytes: &[u8],
+    mut i: usize,
+    end: usize,
+    decode_surrogates: bool,
+) {
+    while i < end {
+        let b = bytes[i];
+        if b >= 0x80 {
+            i = push_source_char(out, source, i, decode_surrogates);
+        } else {
+            out.push(u16::from(b));
+            i += 1;
+        }
+    }
+}
+
 fn decode_units<const MODE: u8>(
     bytes: &[u8],
     source: &str,
@@ -169,33 +214,42 @@ fn decode_units<const MODE: u8>(
     decode_surrogates: bool,
 ) -> Result<SmallVec<[u16; 32]>, JsError> {
     let mut out: SmallVec<[u16; 32]> = SmallVec::new();
+    out.reserve(end - start);
+    let escape = if MODE == STRING_UNITS {
+        EscapeMode::String { strict }
+    } else {
+        EscapeMode::Template
+    };
     let mut i = start;
     while i < end {
-        let b = bytes[i];
-        if MODE != RAW_UNITS && b == b'\\' {
-            let escape = if MODE == STRING_UNITS {
-                EscapeMode::String { strict }
+        let rest = &bytes[i..end];
+        let stop = match MODE {
+            STRING_UNITS => memchr(b'\\', rest),
+            TEMPLATE_UNITS => memchr2(b'\\', b'\r', rest),
+            _ => memchr(b'\r', rest),
+        }
+        .unwrap_or(rest.len());
+        let chunk = &rest[..stop];
+        if !chunk.is_empty() {
+            if chunk.is_ascii() {
+                push_ascii(&mut out, chunk);
             } else {
-                EscapeMode::Template
-            };
+                push_mixed_chunk(&mut out, source, bytes, i, i + stop, decode_surrogates);
+            }
+        }
+        i += stop;
+        if i >= end {
+            break;
+        }
+        if MODE != RAW_UNITS && bytes[i] == b'\\' {
             i = decode_escape(bytes, source, i, end, escape, decode_surrogates, &mut out)?;
-            continue;
-        }
-        if MODE != STRING_UNITS && b == b'\r' {
+        } else {
             i = push_line_break(&mut out, bytes, i, end);
-            continue;
         }
-        if b >= 0x80 {
-            i = push_source_char(&mut out, source, i, decode_surrogates);
-            continue;
-        }
-        out.push(u16::from(b));
-        i += 1;
     }
     Ok(out)
 }
 
-#[optimize(size)]
 fn decode_escape(
     bytes: &[u8],
     source: &str,
@@ -210,11 +264,7 @@ fn decode_escape(
         .get(i)
         .filter(|_| !matches!(mode, EscapeMode::Template) || i < limit)
     else {
-        let message = match mode {
-            EscapeMode::Template => "Invalid escape sequence in template literal",
-            EscapeMode::String { .. } => "Invalid or unexpected token",
-        };
-        return Err(syntax_at(message, slash, limit));
+        return Err(escape_missing_error(slash, limit, mode));
     };
     if b == b'\r' || b == b'\n' {
         return Ok(if b == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
@@ -224,11 +274,7 @@ fn decode_escape(
         });
     }
     if b >= 0x80 {
-        let ch = char_at(source, i);
-        if !is_line_terminator_char(ch) {
-            push_char(out, ch, decode_surrogates);
-        }
-        return Ok(i + ch.len_utf8());
+        return Ok(decode_wide_escape(source, i, decode_surrogates, out));
     }
     match b {
         b'n' | b'r' | b't' | b'b' | b'f' | b'v' | b'\\' | b'\'' | b'"' | b'`' | b'$' => {
@@ -244,27 +290,8 @@ fn decode_escape(
             Ok(i + 1)
         }
         b'0'..=b'9' => decode_digit_escape(bytes, i, slash, mode, out),
-        b'x' => {
-            let Some(h1) = bytes.get(i + 1).and_then(|b| hex_val(*b)) else {
-                return Err(hex_escape_error(slash, (i + 2).min(bytes.len())));
-            };
-            let Some(h2) = bytes.get(i + 2).and_then(|b| hex_val(*b)) else {
-                return Err(hex_escape_error(slash, (i + 3).min(bytes.len())));
-            };
-            out.push(u16::from((h1 << 4) | h2));
-            Ok(i + 3)
-        }
-        b'u' => {
-            let (cp, next) = parse_unicode_escape_cp(bytes, slash)?;
-            if cp <= 0xFFFF {
-                out.push(cp as u16);
-            } else {
-                let scaled = cp - 0x10000;
-                out.push(0xD800 + ((scaled >> 10) as u16));
-                out.push(0xDC00 + ((scaled & 0x3FF) as u16));
-            }
-            Ok(next)
-        }
+        b'x' => decode_hex_escape(bytes, i, slash, out),
+        b'u' => decode_unicode_escape(bytes, slash, out),
         _ => {
             out.push(u16::from(b));
             Ok(i + 1)
@@ -272,6 +299,73 @@ fn decode_escape(
     }
 }
 
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn escape_missing_error(slash: usize, limit: usize, mode: EscapeMode) -> JsError {
+    let message = match mode {
+        EscapeMode::Template => "Invalid escape sequence in template literal",
+        EscapeMode::String { .. } => "Invalid or unexpected token",
+    };
+    syntax_at(message, slash, limit)
+}
+
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn decode_wide_escape(
+    source: &str,
+    i: usize,
+    decode_surrogates: bool,
+    out: &mut SmallVec<[u16; 32]>,
+) -> usize {
+    let ch = char_at(source, i);
+    if !is_line_terminator_char(ch) {
+        push_char(out, ch, decode_surrogates);
+    }
+    i + ch.len_utf8()
+}
+
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn decode_hex_escape(
+    bytes: &[u8],
+    i: usize,
+    slash: usize,
+    out: &mut SmallVec<[u16; 32]>,
+) -> Result<usize, JsError> {
+    let Some(h1) = bytes.get(i + 1).and_then(|b| hex_val(*b)) else {
+        return Err(hex_escape_error(slash, (i + 2).min(bytes.len())));
+    };
+    let Some(h2) = bytes.get(i + 2).and_then(|b| hex_val(*b)) else {
+        return Err(hex_escape_error(slash, (i + 3).min(bytes.len())));
+    };
+    out.push(u16::from((h1 << 4) | h2));
+    Ok(i + 3)
+}
+
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn decode_unicode_escape(
+    bytes: &[u8],
+    slash: usize,
+    out: &mut SmallVec<[u16; 32]>,
+) -> Result<usize, JsError> {
+    let (cp, next) = parse_unicode_escape_cp(bytes, slash)?;
+    if cp <= 0xFFFF {
+        out.push(cp as u16);
+    } else {
+        let scaled = cp - 0x10000;
+        out.push(0xD800 + ((scaled >> 10) as u16));
+        out.push(0xDC00 + ((scaled & 0x3FF) as u16));
+    }
+    Ok(next)
+}
+
+#[cold]
+#[inline(never)]
 #[optimize(size)]
 fn decode_digit_escape(
     bytes: &[u8],

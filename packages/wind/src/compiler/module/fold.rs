@@ -8,7 +8,7 @@ use smallvec::SmallVec;
 
 use crate::builtins::{math_ops, number_ops::to_int32};
 use crate::compiler::const_fold::const_equals;
-use crate::parser::ast::{BinaryOp, RegExpFlags};
+use crate::parser::ast::BinaryOp;
 use crate::value::Value;
 
 pub(crate) enum Folded {
@@ -89,27 +89,6 @@ pub(super) fn apply_binary_const(op: BinaryOp, left: &Folded, right: &Folded) ->
         Eq | Neq | StrictEq | StrictNeq | In | Instanceof => return None,
     };
     Some(Folded::Number(value))
-}
-
-#[optimize(size)]
-pub(super) fn regexp_flag_units(flags: RegExpFlags) -> SmallVec<[u16; 8]> {
-    let mut out = SmallVec::new();
-    let table = [
-        (RegExpFlags::HAS_INDICES, u16::from(b'd')),
-        (RegExpFlags::GLOBAL, u16::from(b'g')),
-        (RegExpFlags::IGNORE_CASE, u16::from(b'i')),
-        (RegExpFlags::MULTILINE, u16::from(b'm')),
-        (RegExpFlags::DOT_ALL, u16::from(b's')),
-        (RegExpFlags::UNICODE, u16::from(b'u')),
-        (RegExpFlags::UNICODE_SETS, u16::from(b'v')),
-        (RegExpFlags::STICKY, u16::from(b'y')),
-    ];
-    for (bit, ch) in table {
-        if flags.0 & bit != 0 {
-            out.push(ch);
-        }
-    }
-    out
 }
 
 #[cfg(test)]

@@ -890,10 +890,10 @@ fn frame_shape(
 ) -> Result<Value, JsError> {
     let frame = vm.frames.last().expect("caller");
     let parts = [
-        frame.reg_end - frame.reg_base,
-        u32::from(frame.argc),
-        u32::from(frame.flags),
-        frame.upvals_len,
+        frame.reg_end() - frame.reg_base(),
+        u32::from(frame.argc()),
+        u32::from(frame.flags()),
+        frame.upvals_len(),
     ];
     let shape = parts
         .iter()
@@ -953,9 +953,9 @@ fn a_stub_promises_what_the_function_keeps() {
             let vm = &mut engine.realm_mut().vm;
             let atom = vm.intern("f");
             let id = vm.global_binding(atom).expect("f").value.as_object();
-            let index = vm.heap.header(id.expect("function")).payload as u32;
-            let chunk = vm.heap.closures.get_raw(index).expect("data").chunk;
-            let chunk = vm.chunks.get_mut(chunk.expect("chunk")).expect("chunk");
+            let chunk = crate::vm::upvalue::closure_chunk(vm.heap.header(id.expect("function")))
+                .expect("chunk");
+            let chunk = vm.chunks.get_mut(chunk).expect("chunk");
             let (entry, body) = chunk.enter(Entry::RUNS).expect("code");
             let stub = decode_op(body.code[0]) == Opcode::CompileLazy;
             (stub, FLAGS.map(|flag| entry.has(flag)), entry.parameters())

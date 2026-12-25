@@ -8,8 +8,9 @@
 use std::sync::Arc;
 
 use crate::atom::Atom;
+use crate::heap::ObjectKind;
 use crate::shape::PropertyFlags;
-use crate::value::{ElementsId, ObjectId, ShapeId, StringId};
+use crate::value::{ChunkId, ElementsId, ObjectId, ShapeId, StringId};
 
 use super::Vm;
 use super::call_cold::private_raw_atom;
@@ -19,6 +20,8 @@ use super::property_cold::atom_index;
 
 const INDEX_BITS: u32 = 6;
 const LISTS: usize = 1 << INDEX_BITS;
+const FOR_IN_BITS: u32 = 8;
+const FOR_IN_LISTS: usize = 1 << FOR_IN_BITS;
 
 #[derive(Clone, Copy)]
 struct Entry {
@@ -119,6 +122,23 @@ impl SplitEntry {
 }
 
 #[derive(Clone, Copy)]
+struct ConstArrayEntry {
+    chunk: u32,
+    index: u32,
+    gc_count: u64,
+    cached: Option<(ObjectId, ElementsId)>,
+}
+
+impl ConstArrayEntry {
+    const EMPTY: Self = Self {
+        chunk: 0,
+        index: 0,
+        gc_count: u64::MAX,
+        cached: None,
+    };
+}
+
+#[derive(Clone, Copy)]
 struct ForInHint {
     shape: ShapeId,
     key: StringId,
@@ -135,60 +155,159 @@ impl ForInHint {
     };
 }
 
+/// Cached plain-object shape transition for a named `delete o.prop`.
+/// Both shapes and the deleted atom stay pinned in `ShapeTable`, so entries never dangle.
+#[derive(Clone, Copy)]
+pub(crate) struct DeleteEntry {
+    pub(crate) shape: ShapeId,
+    pub(crate) atom: Atom,
+    pub(crate) next: ShapeId,
+    pub(crate) offset: u16,
+    pub(crate) last: u16,
+}
+
+impl DeleteEntry {
+    const EMPTY: Self = Self {
+        shape: ShapeId::EMPTY,
+        atom: Atom::INVALID,
+        next: ShapeId::EMPTY,
+        offset: 0,
+        last: 0,
+    };
+}
+
+pub(crate) const JSON_LAYOUTS: usize = 128;
+
+pub(crate) struct JsonPlainLayout {
+    pub(crate) bytes: Box<[u8]>,
+    pub(crate) entries: Box<[(u32, u32, u16)]>,
+    pub(crate) ascii: bool,
+}
+
+#[derive(Clone)]
+pub(crate) enum JsonShapePlan {
+    Empty,
+    Fallback,
+    Indexed,
+    Plain(Arc<JsonPlainLayout>),
+}
+
+#[derive(Clone)]
+pub(crate) struct JsonLayoutEntry {
+    pub(crate) shape: ShapeId,
+    pub(crate) plan: JsonShapePlan,
+}
+
+impl JsonLayoutEntry {
+    const EMPTY: Self = Self {
+        shape: ShapeId::DICT,
+        plan: JsonShapePlan::Empty,
+    };
+}
+
+// Prototype ids here are live intrinsics and the epoch rejects reuse after a sweep;
+// parse shapes hold only ShapeIds and atoms that the shape table keeps alive.
+#[derive(Clone)]
+struct JsonCaches {
+    layouts: [JsonLayoutEntry; JSON_LAYOUTS],
+    protos: Option<(Option<ObjectId>, Option<ObjectId>, u32)>,
+    buf: Vec<u8>,
+    parse_shapes: Option<Box<crate::builtins::json_codec::JsonShapeCache>>,
+}
+
+impl JsonCaches {
+    fn empty() -> Self {
+        Self {
+            layouts: core::array::from_fn(|_| JsonLayoutEntry::EMPTY),
+            protos: None,
+            buf: Vec::new(),
+            parse_shapes: None,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Tables {
-    for_in: [Entry; LISTS],
+    for_in: [Entry; FOR_IN_LISTS],
     own_keys: [OwnKeyEntry; LISTS],
     shape_keys: [ShapeKeyEntry; LISTS],
     assign_shapes: [AssignEntry; LISTS],
     split_cache: [SplitEntry; LISTS],
+    const_arrays: [ConstArrayEntry; LISTS],
+    deletes: [DeleteEntry; LISTS],
     plain_desc_proto: Option<(ObjectId, u32)>,
+    empty_enum_proto: Option<(ObjectId, u32)>,
+    clean_to_string_protos: Option<u32>,
     hint: ForInHint,
 }
 
 impl Tables {
     fn empty() -> Self {
         Self {
-            for_in: [Entry::EMPTY; LISTS],
+            for_in: [Entry::EMPTY; FOR_IN_LISTS],
             own_keys: [OwnKeyEntry::EMPTY; LISTS],
             shape_keys: core::array::from_fn(|_| ShapeKeyEntry::EMPTY),
             assign_shapes: [AssignEntry::EMPTY; LISTS],
             split_cache: [SplitEntry::EMPTY; LISTS],
+            const_arrays: [ConstArrayEntry::EMPTY; LISTS],
+            deletes: [DeleteEntry::EMPTY; LISTS],
             plain_desc_proto: None,
+            empty_enum_proto: None,
+            clean_to_string_protos: None,
             hint: ForInHint::EMPTY,
         }
     }
 }
 
-/// This does not keep a list alive. A collection that frees one, young or full, also starts a new
-/// prototype epoch. So whatever is found here is still there, with all of its names.
+/// Caches own-key lists and lazy JSON codec tables without keeping GC cells alive.
+/// Non-JSON realms leave `json` as `None` so bootstrap heap layout stays unchanged.
 #[derive(Clone)]
-pub(crate) struct NameLists(Option<Box<Tables>>);
+pub(crate) struct NameLists {
+    tables: Option<Box<Tables>>,
+    json: Option<Box<JsonCaches>>,
+}
 
 impl NameLists {
     pub(crate) fn new() -> Self {
-        Self(Some(Box::new(Tables::empty())))
+        Self {
+            tables: Some(Box::new(Tables::empty())),
+            json: None,
+        }
     }
 
     /// Builds a zero-allocation placeholder name-list cache for the static VM swap slot.
     /// Leaves the table box unallocated until a real VM writes a cached entry.
     #[cold]
     pub(crate) fn empty_placeholder() -> Self {
-        Self(None)
+        Self {
+            tables: None,
+            json: None,
+        }
     }
 
     fn tables(&self) -> Option<&Tables> {
-        self.0.as_deref()
+        self.tables.as_deref()
     }
 
     fn tables_mut(&mut self) -> &mut Tables {
-        self.0.get_or_insert_with(|| Box::new(Tables::empty()))
+        self.tables.get_or_insert_with(|| Box::new(Tables::empty()))
+    }
+
+    fn json_mut(&mut self) -> &mut JsonCaches {
+        self.json
+            .get_or_insert_with(|| Box::new(JsonCaches::empty()))
     }
 
     fn slot(shape: ShapeId, proto: Option<ObjectId>) -> usize {
         let proto = proto.map_or(0, ObjectId::raw);
         let mixed = (shape.0 ^ proto.rotate_left(16)).wrapping_mul(0x9E37_79B1);
         (mixed >> (u32::BITS - INDEX_BITS)) as usize
+    }
+
+    fn for_in_slot(shape: ShapeId, proto: Option<ObjectId>) -> usize {
+        let proto = proto.map_or(0, ObjectId::raw);
+        let mixed = (shape.0 ^ proto.rotate_left(16)).wrapping_mul(0x9E37_79B1);
+        (mixed >> (u32::BITS - FOR_IN_BITS)) as usize
     }
 
     fn shape_slot(shape: ShapeId) -> usize {
@@ -201,15 +320,65 @@ impl NameLists {
         (mixed >> (u32::BITS - INDEX_BITS)) as usize
     }
 
+    fn const_array_slot(chunk: u32, index: u32) -> usize {
+        let mixed = (chunk ^ index.rotate_left(16)).wrapping_mul(0x9E37_79B1);
+        (mixed >> (u32::BITS - INDEX_BITS)) as usize
+    }
+
+    fn delete_slot(shape: ShapeId, atom: Atom) -> usize {
+        let mixed = (shape.0 ^ atom.0.rotate_left(16)).wrapping_mul(0x9E37_79B1);
+        (mixed >> (u32::BITS - INDEX_BITS)) as usize
+    }
+
+    #[inline(always)]
+    pub(crate) fn find_delete(&self, shape: ShapeId, atom: Atom) -> Option<DeleteEntry> {
+        let entry = self.tables()?.deletes[Self::delete_slot(shape, atom)];
+        (entry.shape == shape && entry.atom == atom).then_some(entry)
+    }
+
+    pub(crate) fn insert_delete(
+        &mut self,
+        shape: ShapeId,
+        atom: Atom,
+        next: ShapeId,
+        offset: u16,
+        last: u16,
+    ) {
+        self.tables_mut().deletes[Self::delete_slot(shape, atom)] = DeleteEntry {
+            shape,
+            atom,
+            next,
+            offset,
+            last,
+        };
+    }
+
     pub(crate) fn find(
         &self,
         shape: ShapeId,
         proto: Option<ObjectId>,
         epoch: u32,
     ) -> Option<ObjectId> {
-        let entry = self.tables()?.for_in[Self::slot(shape, proto)];
+        let entry = self.tables()?.for_in[Self::for_in_slot(shape, proto)];
         let same = entry.shape == shape && entry.proto == proto && entry.epoch == epoch;
         entry.list.filter(|_| same)
+    }
+
+    /// Looks up a cached `for-in` list and whether `proto` is known empty in one table read.
+    /// Avoids a second table lookup and an out-of-line `proto_is_empty_for_in` call on hits.
+    #[inline(always)]
+    pub(crate) fn find_for_in(
+        &self,
+        shape: ShapeId,
+        proto: Option<ObjectId>,
+        epoch: u32,
+    ) -> Option<(ObjectId, bool)> {
+        let tables = self.tables()?;
+        let entry = tables.for_in[Self::for_in_slot(shape, proto)];
+        let same = entry.shape == shape && entry.proto == proto && entry.epoch == epoch;
+        let list = entry.list.filter(|_| same)?;
+        let empty_proto = proto.is_none_or(|p| tables.empty_enum_proto == Some((p, epoch)));
+        Some((list, empty_proto))
     }
 
     pub(crate) fn insert(
@@ -219,7 +388,7 @@ impl NameLists {
         epoch: u32,
         list: ObjectId,
     ) {
-        self.tables_mut().for_in[Self::slot(shape, proto)] = Entry {
+        self.tables_mut().for_in[Self::for_in_slot(shape, proto)] = Entry {
             shape,
             proto,
             epoch,
@@ -231,12 +400,14 @@ impl NameLists {
     /// Stamped with `gc_count` so a freed and reused `StringId` can never false-match.
     #[inline(always)]
     pub(crate) fn set_hint(&mut self, shape: ShapeId, key: StringId, offset: u16, gc_count: u32) {
-        self.tables_mut().hint = ForInHint {
-            shape,
-            key,
-            gc_count,
-            offset,
-        };
+        if let Some(tables) = self.tables.as_deref_mut() {
+            tables.hint = ForInHint {
+                shape,
+                key,
+                gc_count,
+                offset,
+            };
+        }
     }
 
     /// Returns the cached slot offset when `shape`, `key`, and `gc_count` all match the last
@@ -247,6 +418,177 @@ impl NameLists {
         let matched = hint.shape == shape && hint.key == key && hint.gc_count == gc_count;
         matched.then_some(hint.offset)
     }
+
+    pub(crate) fn json_layout_slot(shape: ShapeId) -> usize {
+        (shape.0.wrapping_mul(0x9E37_79B1) >> (u32::BITS - 7)) as usize
+    }
+
+    pub(crate) fn json_stringify_parts(
+        &mut self,
+    ) -> (&mut [JsonLayoutEntry; JSON_LAYOUTS], Vec<u8>) {
+        let json = self.json_mut();
+        let buf = core::mem::take(&mut json.buf);
+        (&mut json.layouts, buf)
+    }
+
+    pub(crate) fn return_json_buf(&mut self, buf: Vec<u8>) {
+        if buf.capacity() > 0 && buf.capacity() <= 4096 {
+            self.json_mut().buf = buf;
+        }
+    }
+
+    pub(crate) fn json_parse_shapes_mut(
+        &mut self,
+    ) -> &mut crate::builtins::json_codec::JsonShapeCache {
+        self.json_mut()
+            .parse_shapes
+            .get_or_insert_with(|| Box::new(crate::builtins::json_codec::JsonShapeCache::new()))
+    }
+}
+
+impl Vm {
+    pub(crate) fn json_parse_parts(
+        &mut self,
+    ) -> (
+        &mut crate::heap::Heap,
+        &mut crate::atom::AtomTable,
+        &mut crate::builtins::json_codec::JsonShapeCache,
+    ) {
+        let cache = self.name_lists.json_parse_shapes_mut();
+        (&mut self.heap, &mut self.atoms, cache)
+    }
+
+    pub(crate) fn json_stringify_parts(
+        &mut self,
+    ) -> (
+        &mut crate::heap::Heap,
+        &mut crate::atom::AtomTable,
+        &mut [JsonLayoutEntry; JSON_LAYOUTS],
+        Vec<u8>,
+    ) {
+        let (layouts, buf) = self.name_lists.json_stringify_parts();
+        (&mut self.heap, &mut self.atoms, layouts, buf)
+    }
+
+    pub(crate) fn return_json_buf(&mut self, buf: Vec<u8>) {
+        self.name_lists.return_json_buf(buf);
+    }
+}
+
+pub(crate) fn json_plain_protos(vm: &mut Vm) -> (bool, bool) {
+    let object_proto = vm.intrinsics.object_proto;
+    let array_proto = vm.intrinsics.array_proto;
+    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    let cached = vm.name_lists.json.as_deref().and_then(|j| j.protos);
+    if cached == Some((object_proto, array_proto, epoch)) {
+        return (true, true);
+    }
+    let o_plain =
+        object_proto.is_none_or(|id| super::plain_object::lacks_inherited(vm, id, Atom::TO_JSON));
+    let a_plain =
+        array_proto.is_none_or(|id| super::plain_object::lacks_inherited(vm, id, Atom::TO_JSON));
+    if o_plain && a_plain {
+        if let Some(id) = object_proto {
+            watch(vm, id, None);
+        }
+        if let Some(id) = array_proto {
+            watch(vm, id, None);
+        }
+        let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+        vm.name_lists.json_mut().protos = Some((object_proto, array_proto, epoch));
+    }
+    (o_plain, a_plain)
+}
+
+pub(crate) fn is_known_empty_for_in_proto(vm: &Vm, proto: ObjectId) -> bool {
+    vm.heap.elements_of(proto).is_none()
+        && vm.name_lists.tables().is_some_and(|t| {
+            t.empty_enum_proto == Some((proto, vm.heap.shapes.global_proto_epoch() as u32))
+        })
+}
+
+pub(crate) fn proto_is_empty_for_in(vm: &mut Vm, proto: Option<ObjectId>) -> bool {
+    let Some(proto_id) = proto else {
+        return true;
+    };
+    if is_known_empty_for_in_proto(vm, proto_id) {
+        return true;
+    }
+    if Some(proto_id) != vm.intrinsics.object_proto {
+        return false;
+    }
+    let header = vm.heap.header(proto_id);
+    if !header.kind.is_ordinary_like()
+        || header.shape == ShapeId::PROXY
+        || header.proto.is_some()
+        || header.elements.is_some()
+        || vm.global_object == Some(proto_id)
+    {
+        return false;
+    }
+    let clean = crate::vm::plain_object::visit_names(vm, proto_id, |property| {
+        !property.flags.contains(PropertyFlags::ENUMERABLE)
+    });
+    if !clean {
+        return false;
+    }
+    watch(vm, proto_id, None);
+    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    vm.name_lists.tables_mut().empty_enum_proto = Some((proto_id, epoch));
+    true
+}
+
+pub(crate) fn clean_to_string_protos(vm: &mut Vm) -> bool {
+    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    if vm
+        .name_lists
+        .tables()
+        .is_some_and(|t| t.clean_to_string_protos == Some(epoch))
+    {
+        return true;
+    }
+    let Some(obj_proto) = vm.intrinsics.object_proto else {
+        return false;
+    };
+    let tag_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
+    let header = vm.heap.header(obj_proto);
+    let clean_obj = header.proto.is_none()
+        && header.kind.is_ordinary_like()
+        && header.shape != ShapeId::PROXY
+        && vm.global_object != Some(obj_proto)
+        && own_private(vm, obj_proto, tag_atom).is_none();
+    if !clean_obj {
+        return false;
+    }
+    let protos = [
+        vm.intrinsics.array_proto,
+        vm.intrinsics.regexp_proto,
+        vm.intrinsics.function_proto,
+        vm.intrinsics.string_proto,
+        vm.intrinsics.number_proto,
+        vm.intrinsics.boolean_proto,
+    ];
+    for proto in protos {
+        let Some(p) = proto else {
+            return false;
+        };
+        let header = vm.heap.header(p);
+        let clean = header.proto == Some(obj_proto)
+            && !matches!(header.kind, ObjectKind::Host | ObjectKind::Proxy)
+            && header.shape != ShapeId::PROXY
+            && vm.global_object != Some(p)
+            && own_private(vm, p, tag_atom).is_none();
+        if !clean {
+            return false;
+        }
+    }
+    watch(vm, obj_proto, None);
+    for p in protos.into_iter().flatten() {
+        watch(vm, p, None);
+    }
+    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    vm.name_lists.tables_mut().clean_to_string_protos = Some(epoch);
+    true
 }
 
 #[inline]
@@ -328,6 +670,58 @@ pub(crate) fn insert_split(
         input,
         sep,
         lim,
+        gc_count: vm.heap.gc_count(),
+        cached: Some((owner, elements)),
+    };
+}
+
+/// Returns a cached shared const-array owner when chunk, index, and `gc_count` match.
+/// Every collection bumps `gc_count`, so freed owners and evicted chunks never false-hit.
+#[inline]
+pub(crate) fn find_const_array(
+    vm: &Vm,
+    chunk: ChunkId,
+    index: u32,
+) -> Option<(ObjectId, ElementsId)> {
+    let raw = chunk.0.get();
+    let entry = vm.name_lists.tables()?.const_arrays[NameLists::const_array_slot(raw, index)];
+    let same = entry.chunk == raw && entry.index == index && entry.gc_count == vm.heap.gc_count();
+    entry.cached.filter(|_| same)
+}
+
+/// Records a const-array site on its first miss since the last collection.
+/// Returns `true` on the second miss so one-shot literals never allocate a hidden owner.
+pub(crate) fn mark_const_array_seen(vm: &mut Vm, chunk: ChunkId, index: u32) -> bool {
+    let raw = chunk.0.get();
+    let slot = NameLists::const_array_slot(raw, index);
+    let gc_count = vm.heap.gc_count();
+    let entry = &mut vm.name_lists.tables_mut().const_arrays[slot];
+    if entry.chunk == raw && entry.index == index && entry.gc_count == gc_count {
+        return true;
+    }
+    *entry = ConstArrayEntry {
+        chunk: raw,
+        index,
+        gc_count,
+        cached: None,
+    };
+    false
+}
+
+/// Remembers the hidden owner and shared elements of a const-array literal until next GC.
+/// Stamped with `gc_count` so any collection invalidates the entry before IDs can be reused.
+pub(crate) fn insert_const_array(
+    vm: &mut Vm,
+    chunk: ChunkId,
+    index: u32,
+    owner: ObjectId,
+    elements: ElementsId,
+) {
+    let raw = chunk.0.get();
+    let slot = NameLists::const_array_slot(raw, index);
+    vm.name_lists.tables_mut().const_arrays[slot] = ConstArrayEntry {
+        chunk: raw,
+        index,
         gc_count: vm.heap.gc_count(),
         cached: Some((owner, elements)),
     };

@@ -102,13 +102,15 @@ pub(crate) struct FuncCtx {
     pub atom_map: FxHashMap<Atom, u16>,
     /// Constants with the text of names that found no place in `chunk_atoms`.
     pub name_consts: FxHashMap<Atom, u32>,
-    pub ics: Vec<InlineCache>,
+    pub ic_atoms: Vec<Atom>,
+    pub literal_ics: [u64; 4],
     pub upvalues: Vec<UpvalueDesc>,
     pub upvalue_cache: UpvalueCache,
     pub dynamic_scopes: SmallVec<[crate::compiler::dynamic_scope::DynamicScope; 1]>,
     pub handlers_pending: Vec<PendingHandler>,
     pub(super) yield_cleanups: Vec<super::stmt::YieldCleanup>,
     pub child_chunks: Vec<ChunkId>,
+    pub const_arrays: Vec<ConstArray>,
     pub labels: SmallVec<[Option<usize>; 8]>,
     pub last_op: Option<usize>,
     pub last_label: Option<usize>,
@@ -160,6 +162,8 @@ pub(crate) struct FuncCtx {
     /// Set when a counter is changed right before a jump. Few functions have such a loop, and
     /// the others need no search for instructions to fuse.
     pub steps_before_jump: bool,
+    pub tail_append_reg: Option<u8>,
+    pub string_inited_regs: [u64; 4],
 }
 
 const SMALL_MAP_LIMIT: usize = 8;
@@ -182,13 +186,15 @@ impl FuncCtx {
             chunk_atoms: Vec::new(),
             atom_map: FxHashMap::default(),
             name_consts: FxHashMap::default(),
-            ics: Vec::new(),
+            ic_atoms: Vec::new(),
+            literal_ics: [0; 4],
             upvalues: Vec::new(),
             upvalue_cache: UpvalueCache::default(),
             dynamic_scopes: SmallVec::new(),
             handlers_pending: Vec::new(),
             yield_cleanups: Vec::new(),
             child_chunks: Vec::new(),
+            const_arrays: Vec::new(),
             labels: SmallVec::new(),
             last_op: None,
             last_label: None,
@@ -224,6 +230,8 @@ impl FuncCtx {
             this_initialized: false,
             prove_this_initialized: false,
             steps_before_jump: false,
+            tail_append_reg: None,
+            string_inited_regs: [0; 4],
         }
     }
 
@@ -772,9 +780,9 @@ impl<'a> Compiler<'a> {
     /// Allocates or reuses an inline cache slot for `atom` (u8 index limit).
     pub(crate) fn ic_slot(&mut self, atom: Atom) -> Option<u8> {
         let f = self.ctx_mut();
-        if f.ics.len() < 256 {
-            let idx = f.ics.len() as u8;
-            f.ics.push(InlineCache::new(atom));
+        if f.ic_atoms.len() < 256 {
+            let idx = f.ic_atoms.len() as u8;
+            f.ic_atoms.push(atom);
             return Some(idx);
         }
         f.shared_ic_slot(atom)
@@ -875,6 +883,14 @@ impl<'a> Compiler<'a> {
             None => 0,
         };
         let finished = self.buffers.finish(&mut f);
+        let cold = ChunkBody::pack_cold(
+            f.chunk_atoms,
+            handlers.into_boxed_slice(),
+            f.child_chunks,
+            f.const_arrays.into_boxed_slice(),
+            finished.span_index,
+            body_start,
+        );
         let mut body = ChunkBody {
             name: f.name,
             inferred_name: Atom::INVALID,
@@ -884,16 +900,13 @@ impl<'a> Compiler<'a> {
             max_regs,
             code: finished.code,
             consts: f.consts,
-            atoms: f.chunk_atoms,
-            ics: finished.ics,
-            pics: Vec::new(),
+            ics: Box::default(),
+            ic_atoms: finished.ic_atoms,
+            pics: Box::default(),
             upvalues: f.upvalues,
-            handlers,
-            child_chunks: f.child_chunks,
             spans: finished.spans,
             source_span: f.source_span,
-            text_span: f.text_span,
-            body_start,
+            cold,
             expected_slots: f.expected_slots,
             ctor_samples: f.ctor_samples,
         };
@@ -913,6 +926,6 @@ impl<'a> Compiler<'a> {
             self.spare_tables.push(tables);
         }
         self.cur = f.parent.unwrap_or(0);
-        Ok(self.chunks.push(body))
+        Ok(self.chunks.push_with_text(body, f.text_span))
     }
 }

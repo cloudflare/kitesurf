@@ -21,6 +21,7 @@ use super::{
 };
 
 mod call_spread;
+pub(super) use call_spread::dispatch_window;
 pub(super) mod data_script;
 mod define;
 mod globals;
@@ -114,11 +115,11 @@ fn put_bool(vm: &mut Vm, base: usize, reg: u8, value: bool) -> ExtOutcome {
     put(vm, base, reg, bool_value(value))
 }
 fn top_chunk(vm: &Vm) -> Option<ChunkId> {
-    vm.frames.last().map(|frame| frame.chunk)
+    vm.frames.last().map(|frame| frame.chunk())
 }
 fn chunk_atom(vm: &mut Vm, chunk: ChunkId, index: u16) -> Result<Atom, JsError> {
     let body = vm.chunk_body(chunk)?;
-    body.atoms
+    body.atoms()
         .get(usize::from(index))
         .copied()
         .ok_or_else(|| crate::error::error(ErrorKind::InternalError, "atom index out of range"))
@@ -181,6 +182,18 @@ fn step_ext(
         super::call::store_pc(vm, *pc);
         return yield_op(vm, host, ExtOp::Yield, args, instr_pc, base);
     }
+    if op_byte == ExtOp::Await as u8 && iter::is_async_fn_frame(vm) {
+        super::call::store_pc(vm, *pc);
+        return iter::await_in_async_fn(
+            vm,
+            host,
+            base,
+            args.b0(),
+            args.reg0(),
+            args.b1(),
+            instr_pc,
+        );
+    }
     super::call::store_pc(vm, *pc);
     if op_byte == ExtOp::IterStep as u8 {
         return iterator_op(vm, host, ExtOp::IterStep, args, instr_pc, pc, base);
@@ -231,6 +244,7 @@ fn run_ext_step(
         ExtOp::Nop
         | ExtOp::Debugger
         | ExtOp::Pow
+        | ExtOp::MulMod
         | ExtOp::BitNot
         | ExtOp::Pos
         | ExtOp::TypeOf
@@ -248,7 +262,9 @@ fn run_ext_step(
         | ExtOp::JmpIfNotNullish
         | ExtOp::ToPropertyKey
         | ExtOp::ToAddPrim
-        | ExtOp::ToObject => run_family(vm, instr_pc, run_ops, host, op, args, pc, base),
+        | ExtOp::ToObject
+        | ExtOp::AppendLocal
+        | ExtOp::SealTail => run_family(vm, instr_pc, run_ops, host, op, args, pc, base),
         ExtOp::DeleteProp
         | ExtOp::DeleteElem
         | ExtOp::DefineDataProp
@@ -303,6 +319,7 @@ fn run_ext_step(
         | ExtOp::ConstructSpread
         | ExtOp::NewArray
         | ExtOp::NewArrayWithSpread
+        | ExtOp::NewConstArray
         | ExtOp::NewRegExp
         | ExtOp::LoadConstWide
         | ExtOp::NewRegExpRegs
@@ -358,6 +375,24 @@ fn run_ops(
         ExtOp::Pow => {
             let (left, right) = read_pair(vm, base, args);
             let result = ops::pow_slow(vm, host, left, right, instr_pc);
+            Ok(apply_result(vm, result, base, reg))
+        }
+        ExtOp::MulMod => {
+            let a = read_reg(vm, base, args.b0());
+            let b = read_reg(vm, base, args.b1());
+            let m = read_reg(vm, base, args.b2());
+            let result = super::bigint_fast::mul_mod(vm, host, a, b, m, args.b3() != 0, instr_pc);
+            Ok(apply_result(vm, result, base, reg))
+        }
+        ExtOp::SealTail => {
+            vm.heap.strings.seal_tail();
+            Ok(ExtOutcome::Continue)
+        }
+        ExtOp::AppendLocal => {
+            let left = read_reg(vm, base, reg);
+            let right = read_reg(vm, base, args.b0());
+            vm.heap.strings.seal_tail();
+            let result = ops::add_slow(vm, host, left, right, instr_pc);
             Ok(apply_result(vm, result, base, reg))
         }
         ExtOp::BitNot => {
@@ -657,7 +692,7 @@ fn run_class(
             let Some(frame) = vm.frames.last().copied() else {
                 return unhandled();
             };
-            upvalue::close_scope_upvalues(vm, frame.reg_base, reg, args.payload);
+            upvalue::close_scope_upvalues(vm, frame.reg_base(), reg, args.payload);
             Ok(ExtOutcome::Continue)
         }
         ExtOp::CreateClass => {
@@ -692,7 +727,7 @@ fn run_class(
             let value = super::super_construct::super_construct(
                 vm,
                 host,
-                frame.closure,
+                frame.closure(),
                 &values,
                 captured,
             )?;
@@ -704,7 +739,7 @@ fn run_class(
                 .frames
                 .last()
                 .copied()
-                .map_or(Value::UNDEFINED, |frame| vm.new_target_of(frame));
+                .map_or(Value::UNDEFINED, |frame| vm.new_target_of(&frame));
             Ok(put(vm, base, reg, value))
         }
         _ => unhandled(),
@@ -783,10 +818,22 @@ fn run_args(
             };
             Ok(put(vm, base, reg, value))
         }
+        ExtOp::NewConstArray => {
+            let chunk = chunk_or_unhandled(vm)?;
+            let value = iter::array_from_const(vm, chunk, args.payload as usize)?;
+            Ok(put(vm, base, reg, value))
+        }
         ExtOp::NewRegExp => {
             let chunk = chunk_or_unhandled(vm)?;
-            let id = ops::new_regexp_object(vm, chunk, args.atom16(), args.atom_hi16())?;
-            Ok(put(vm, base, reg, Value::from_object(id)))
+            Ok(super::wide_ops::new_regexp_cold(
+                vm,
+                host,
+                chunk,
+                base,
+                args.arg0,
+                args.payload,
+                instr_pc,
+            )?)
         }
         ExtOp::LoadConstWide | ExtOp::NewRegExpRegs => {
             if op == ExtOp::LoadConstWide {
@@ -829,7 +876,7 @@ fn run_args(
             let Some(frame) = vm.frames.last().copied() else {
                 return unhandled();
             };
-            let argc = usize::from(frame.argc);
+            let argc = usize::from(frame.argc());
             let value = if args.payload & (1 << 31) != 0 {
                 let leading = (args.payload & 0xFF) as usize;
                 let arguments = read_reg(vm, base, (args.payload >> 8) as u8);

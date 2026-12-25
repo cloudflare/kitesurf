@@ -460,6 +460,42 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    pub(crate) fn trailing_spread<'b>(&self, args: &'b [ExprId]) -> Option<(&'b [ExprId], ExprId)> {
+        let (&last, prefix) = args.split_last()?;
+        let ExprKind::Spread { arg: tail } = self.arena.expr(last).kind else {
+            return None;
+        };
+        let has_earlier = prefix
+            .iter()
+            .any(|&id| matches!(self.arena.expr(id).kind, ExprKind::Spread { .. }));
+        (!has_earlier).then_some((prefix, tail))
+    }
+
+    pub(crate) fn emit_tail_spread_call(
+        &mut self,
+        base: u8,
+        prefix: &[ExprId],
+        tail: ExprId,
+        construct: bool,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let first = base + if construct { 1 } else { 2 };
+        for (index, &arg) in prefix.iter().enumerate() {
+            self.compile_expr_to(arg, first + index as u8)?;
+        }
+        self.compile_expr_to(tail, first + prefix.len() as u8)?;
+        let payload = u32::from(first)
+            | (u32::from(prefix.len() as u8) << 8)
+            | (u32::from(crate::compiler::bytecode::SPREAD_TAIL_MODE) << 16);
+        let op = if construct {
+            ExtOp::ConstructSpread
+        } else {
+            ExtOp::CallSpread
+        };
+        self.emit_ext(op, u16::from(base), payload, span);
+        Ok(())
+    }
+
     pub(super) fn bind_pattern_names_param(
         &mut self,
         pat: PatId,

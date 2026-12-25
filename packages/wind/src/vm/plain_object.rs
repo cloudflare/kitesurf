@@ -157,25 +157,28 @@ const GET_OWN_INLINE: u8 = 1;
 #[inline(always)]
 pub(crate) fn read_get_trap(vm: &mut Vm, payload: u32, data: ProxyData) -> Option<Option<Value>> {
     let handler_id = data.handler.as_object()?;
-    let hh = vm.heap.header(handler_id);
+    let g = handler_id.raw() as usize;
     if data.get_kind == GET_OWN_INLINE
-        && hh.shape == data.handler_shape
-        && hh.kind.is_ordinary_like()
+        && let Some(&[hg0, hg1]) = vm.heap.cells.get(g..).and_then(|s| s.first_chunk::<2>())
+        && hg0[0] as u32 == data.handler_shape.0
+        && (((hg1[1] >> 16) & 0xFF) == ObjectKind::Ordinary as u64
+            || ((hg1[1] >> 16) & 0xFF) == ObjectKind::DomNode as u64)
     {
-        let trap = vm.heap.inline_value(handler_id, data.get_slot as u8);
+        let slot = usize::from(data.get_slot);
+        let trap = vm
+            .heap
+            .cells
+            .get(g + 2 + (slot >> 1))
+            .map(|cell| Value::from_bits(cell[slot & 1]))?;
         return Some((!trap.is_nullish()).then_some(trap));
     }
-    read_get_trap_slow(vm, payload, handler_id, hh)
+    read_get_trap_slow(vm, payload, handler_id)
 }
 
 #[cold]
 #[inline(never)]
-fn read_get_trap_slow(
-    vm: &mut Vm,
-    payload: u32,
-    handler_id: ObjectId,
-    hh: ObjHeader,
-) -> Option<Option<Value>> {
+fn read_get_trap_slow(vm: &mut Vm, payload: u32, handler_id: ObjectId) -> Option<Option<Value>> {
+    let hh = vm.heap.header(handler_id);
     if hh.kind.is_ordinary_like()
         && hh.shape.is_dynamic()
         && hh.elements.is_none()
@@ -246,26 +249,149 @@ fn own_flags_cached(vm: &mut Vm, header: ObjHeader, atom: Atom) -> Option<Proper
     place(vm, header.shape, atom).map(|slot| slot.flags)
 }
 
-/// Whether `target` has a property of its own called `key`, or `None` when it is not plain or
+/// Whether `target` has a property of its own called `key`, or `None` when it is exotic or
 /// the key needs a conversion.
 pub(crate) fn has_own(vm: &mut Vm, target: Value, key: Value) -> Option<bool> {
-    let id = target.as_object()?;
+    let Some(id) = target.as_object() else {
+        return has_own_primitive(target, key);
+    };
+    let Some(str_id) = key.as_string() else {
+        return has_own_other(vm, id, key);
+    };
+    let (word0, word1, word3) = vm.heap.array_header_words(id)?;
+    let kind = ((word3 >> 16) & 0xFF) as u8;
+    let is_plain = vm.global_object != Some(id)
+        && (kind == ObjectKind::Ordinary as u8 || kind == ObjectKind::DomNode as u8)
+        && word1 as u32 == 0;
+    if !is_plain {
+        return has_own_other(vm, id, key);
+    }
+    let shape = ShapeId(word0 as u32);
+    if shape == ShapeId::EMPTY {
+        return Some(false);
+    }
+    if shape == ShapeId::PROXY {
+        return None;
+    }
+    let Some(atom) = super::ops::find_string_atom(vm, str_id) else {
+        return Some(false);
+    };
+    if shape == ShapeId::DICT {
+        return Some(
+            vm.heap
+                .dicts
+                .get_raw((word1 >> 32) as u32)?
+                .get(atom)
+                .is_some(),
+        );
+    }
+    if let Some(found) = probe_place(vm, shape, atom) {
+        return Some(found.is_some());
+    }
+    Some(place(vm, shape, atom).is_some())
+}
+
+#[inline(never)]
+fn has_own_primitive(target: Value, key: Value) -> Option<bool> {
+    if target.is_nullish() || target.is_string() || key.is_object() {
+        return None;
+    }
+    Some(false)
+}
+
+#[inline(never)]
+fn has_own_other(vm: &mut Vm, id: ObjectId, key: Value) -> Option<bool> {
     if vm.global_object == Some(id) {
         return None;
     }
     let header = vm.heap.header(id);
-    let atom = if let Some(symbol) = key.as_symbol() {
-        Some(Atom::from_symbol(symbol))
+    if header.shape == ShapeId::PROXY
+        || matches!(
+            header.kind,
+            ObjectKind::Proxy
+                | ObjectKind::Host
+                | ObjectKind::TypedArray
+                | ObjectKind::Arguments
+                | ObjectKind::BoxedString
+        )
+    {
+        return None;
+    }
+    if let Some(int) = key.as_i32() {
+        return has_own_i32(vm, header, int);
+    }
+    let atom = if let Some(str_id) = key.as_string() {
+        super::ops::find_string_atom(vm, str_id)
     } else {
-        super::ops::find_string_atom(vm, key.as_string()?)
+        Some(Atom::from_symbol(key.as_symbol()?))
     };
     let Some(atom) = atom else {
-        // No object has a name that was never stored, but an element has no stored name.
-        // Without elements there is nothing left that could answer.
-        let named_only = header.elements.is_none() && holds_by_name(vm, header, Atom::VALUE);
-        return named_only.then_some(false);
+        return (header.elements.is_none() && header.kind != ObjectKind::RegExp).then_some(false);
     };
-    holds_by_name(vm, header, atom).then(|| own_flags_cached(vm, header, atom).is_some())
+    has_own_atom(vm, header, atom)
+}
+
+fn has_own_i32(vm: &Vm, header: ObjHeader, int: i32) -> Option<bool> {
+    let index = u32::try_from(int).ok()?;
+    if header
+        .elements
+        .and_then(|e| vm.heap.elements.get_elem(e, index))
+        .is_some_and(|v| !v.is_empty())
+    {
+        return Some(true);
+    }
+    let no_index_prop = header.shape == ShapeId::EMPTY
+        || (header.kind == ObjectKind::Array && header.shape == ShapeId::DENSE_ARRAY);
+    no_index_prop.then_some(false)
+}
+
+fn has_own_atom(vm: &mut Vm, header: ObjHeader, atom: Atom) -> Option<bool> {
+    if header.kind == ObjectKind::Array {
+        if atom == Atom::LENGTH {
+            return Some(true);
+        }
+        if let Some(index) = atom_index(vm, atom)
+            && header
+                .elements
+                .and_then(|e| vm.heap.elements.get_elem(e, index))
+                .is_some_and(|v| !v.is_empty())
+        {
+            return Some(true);
+        }
+        if header.shape == ShapeId::DENSE_ARRAY || header.shape == ShapeId::EMPTY {
+            return Some(false);
+        }
+        return Some(own_flags_cached(vm, header, atom).is_some());
+    }
+    if header.kind == ObjectKind::RegExp
+        && !atom.is_symbol()
+        && vm
+            .atoms
+            .resolve(atom)
+            .is_some_and(|text| text == "lastIndex")
+    {
+        return Some(true);
+    }
+    if matches!(
+        header.kind,
+        ObjectKind::Closure | ObjectKind::NativeFn | ObjectKind::BoundFn
+    ) && matches!(atom, Atom::LENGTH | Atom::NAME | Atom::PROTOTYPE)
+    {
+        return None;
+    }
+    if header.elements.is_some()
+        && let Some(index) = atom_index(vm, atom)
+        && header
+            .elements
+            .and_then(|e| vm.heap.elements.get_elem(e, index))
+            .is_some_and(|v| !v.is_empty())
+    {
+        return Some(true);
+    }
+    if header.shape == ShapeId::EMPTY {
+        return Some(false);
+    }
+    Some(own_flags_cached(vm, header, atom).is_some())
 }
 
 /// Whether the own property `atom` of `target` leaves a proxy trap free to answer anything.
@@ -395,6 +521,15 @@ pub(crate) fn delete(vm: &mut Vm, id: ObjectId, atom: Atom, from_source: bool) -
             return Some(false);
         }
         if let Some(next) = vm.heap.shapes.without(header.shape, atom, from_source) {
+            if from_source
+                && header.shape.is_dynamic()
+                && !slot.flags.invalidates_prototype_ic()
+                && let Some(shape_data) = vm.heap.shapes.shape(header.shape)
+            {
+                let last = shape_data.last_slot().offset;
+                vm.name_lists
+                    .insert_delete(header.shape, atom, next, slot.offset, last);
+            }
             close_gap(vm, id, slot.offset, next).ok()?;
             if slot.flags.is_accessor() {
                 vm.heap.shapes.bump_own_accessor_epoch();

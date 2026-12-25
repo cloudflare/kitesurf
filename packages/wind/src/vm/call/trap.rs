@@ -41,7 +41,7 @@ impl Answer {
     /// Reads that from the instruction, so no caller can get it wrong. An instruction that is not
     /// listed or has more to do with the answer gets `None`, and then Rust calls the trap.
     fn of(vm: &mut Vm, instr_pc: u32) -> Option<Self> {
-        let chunk = vm.frames.last()?.chunk;
+        let chunk = vm.frames.last()?.chunk();
         let code = &body_of(vm, chunk).ok()?.code;
         let at = instr_pc as usize;
         let word = *code.get(at)?;
@@ -104,14 +104,22 @@ fn trap_of_payload(
 /// and of some typed arrays, and another proxy has traps of its own.
 #[inline(always)]
 pub(super) fn answers_itself(vm: &Vm, target: Value) -> bool {
-    target.as_object().is_some_and(|id| {
-        let header = vm.heap.header(id);
-        header.shape != ShapeId::PROXY
-            && !matches!(
-                header.kind,
-                ObjectKind::Host | ObjectKind::Proxy | ObjectKind::TypedArray
-            )
-    })
+    let Some(id) = target.as_object() else {
+        return false;
+    };
+    let Some(&[g0, g1]) = vm
+        .heap
+        .cells
+        .get(id.raw() as usize..)
+        .and_then(|s| s.first_chunk::<2>())
+    else {
+        return false;
+    };
+    let kind = ((g1[1] >> 16) & 0xFF) as u8;
+    g0[0] as u32 != ShapeId::PROXY.0
+        && kind != ObjectKind::Host as u8
+        && kind != ObjectKind::Proxy as u8
+        && kind != ObjectKind::TypedArray as u8
 }
 
 /// Pushes the frame of a trap, above the registers of the note. `None` leaves everything as it was,
@@ -139,8 +147,8 @@ fn push<const N: usize>(
     let below = vm.register_top();
     let base = below + NOTE;
     if let Some(caller) = vm.frames.last_mut() {
-        caller.reg_end = base as u32;
-        caller.pc = answer.resume_pc;
+        caller.set_reg_end(base as u32);
+        caller.set_pc(answer.resume_pc);
     }
     let place = Place {
         ret_dst: answer.dest,
@@ -167,7 +175,7 @@ pub(crate) fn enter_get_direct(
     proxy: Value,
     payload: u32,
     atom: Atom,
-    dest: u8,
+    dest: u16,
     resume_pc: u32,
 ) -> Option<OpResult> {
     if is_private_atom(atom) {
@@ -183,10 +191,7 @@ pub(crate) fn enter_get_direct(
         return Some(OpResult::Value(found));
     };
     let key_value = atom_key_value(vm, atom);
-    let answer = Answer {
-        dest: u16::from(dest),
-        resume_pc,
-    };
+    let answer = Answer { dest, resume_pc };
     let args = [data.target, key_value, proxy];
     let note = [data.target, atom_note(atom), Value::UNDEFINED];
     push(vm, data, trap, args, note, answer)
@@ -199,7 +204,7 @@ pub(crate) fn enter_get(
     vm: &mut Vm,
     proxy: Value,
     atom: Atom,
-    dest: Option<u8>,
+    dest: Option<u16>,
     resume_pc: u32,
 ) -> Option<OpResult> {
     let (kind, payload) = vm.heap.kind_payload_of(proxy.as_object()?);
@@ -207,10 +212,7 @@ pub(crate) fn enter_get(
         return None;
     }
     let answer = match dest {
-        Some(dest) => TrapAnswer::Direct(Answer {
-            dest: u16::from(dest),
-            resume_pc,
-        }),
+        Some(dest) => TrapAnswer::Direct(Answer { dest, resume_pc }),
         None => TrapAnswer::None,
     };
     start_get(vm, proxy, payload, atom, None, answer)
@@ -383,7 +385,7 @@ pub(super) fn defines_on(vm: &mut Vm, receiver: Value, target: ObjectId) -> bool
 
 /// Validates a trap return inside `fast_return` when the target imposes no invariant error.
 /// Returns `Value::EMPTY` without dropping the note so `finish_trap` can run the full checks.
-#[inline(never)]
+#[inline(always)]
 pub(super) fn finish_trap_fast(
     vm: &mut Vm,
     caller_strict: bool,
@@ -407,15 +409,20 @@ fn finish_trap_fast_inner(
     let answer = match argc {
         GET_ARGS => {
             let id = target.as_object()?;
-            let header = vm.heap.header(id);
-            let fast_ok = matches!(
-                header.kind,
-                ObjectKind::Ordinary | ObjectKind::DomNode | ObjectKind::Map | ObjectKind::Set
-            ) && header.elements.is_none()
-                && header.flags & (FLAG_FROZEN | FLAG_SEALED) == 0
-                && (header.shape == ShapeId::EMPTY
-                    || (header.shape.is_dynamic()
-                        && vm.heap.shapes.all_configurable(header.shape)));
+            let &[g0, g1] = vm.heap.cells.get(id.raw() as usize..)?.first_chunk::<2>()?;
+            let shape = ShapeId(g0[0] as u32);
+            let elements = g0[1] as u32;
+            let word3 = g1[1];
+            let flags = word3 as u16;
+            let kind = ((word3 >> 16) & 0xFF) as u8;
+            let fast_ok = (kind == ObjectKind::Ordinary as u8
+                || kind == ObjectKind::DomNode as u8
+                || kind == ObjectKind::Map as u8
+                || kind == ObjectKind::Set as u8)
+                && elements == 0
+                && flags & (FLAG_FROZEN | FLAG_SEALED) == 0
+                && (shape == ShapeId::EMPTY
+                    || (shape.is_dynamic() && vm.heap.shapes.all_configurable(shape)));
             if !fast_ok {
                 let name = *vm.regs.get(base - 2)?;
                 let atom = Atom(name.as_i32().unwrap_or_default() as u32);
@@ -453,7 +460,7 @@ fn finish_trap_fast_inner(
         }
     };
     if let [.., caller, _] = vm.frames.as_mut_slice() {
-        caller.reg_end -= NOTE as u32;
+        caller.set_reg_end(caller.reg_end() - NOTE as u32);
     }
     Some(answer)
 }
@@ -463,7 +470,7 @@ fn finish_trap_fast_inner(
 #[inline(never)]
 pub(crate) fn drop_note(vm: &mut Vm) {
     if let [.., caller, _] = vm.frames.as_mut_slice() {
-        caller.reg_end -= NOTE as u32;
+        caller.set_reg_end(caller.reg_end() - NOTE as u32);
     }
 }
 
@@ -471,12 +478,12 @@ pub(crate) fn drop_note(vm: &mut Vm) {
 /// when the target or the assignment rules that out.
 #[inline(never)]
 pub(crate) fn finish_trap(vm: &mut Vm, frame: CallFrame, value: Value) -> Result<Value, JsError> {
-    let base = frame.reg_base as usize;
+    let base = frame.reg_base() as usize;
     let [target, name, assigned] = [3, 2, 1].map(|below| vm.regs[base - below]);
     drop_note(vm);
     let atom = Atom(name.as_i32().unwrap_or_default() as u32);
     let host = &mut crate::DefaultHost;
-    match frame.argc {
+    match frame.argc() {
         HAS_ARGS => {
             let present = ops::to_boolean(vm, value);
             checks::has(vm, host, target, atom, present)?;

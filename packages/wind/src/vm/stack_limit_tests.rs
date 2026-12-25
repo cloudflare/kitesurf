@@ -5,8 +5,11 @@
 //! Stack-limit recursion cases run on a thread with a 2 MiB stack.
 
 use crate::DefaultHost;
+use crate::error::JsError;
+use crate::host::HostHooks;
 use crate::realm::Realm;
-use crate::vm::Vm;
+use crate::value::Value;
+use crate::vm::{NativeFnPtr, Vm};
 
 const CASES: &[(&str, &str)] = &[
     (
@@ -64,6 +67,30 @@ const CASES: &[(&str, &str)] = &[
     (
         "reflect-construct",
         r#"class C { constructor() { d++; Reflect.construct(C, [], C); } } new C();"#,
+    ),
+    (
+        "concat-length-getter",
+        r#"let o = { [Symbol.isConcatSpreadable]: true, get length() { d++; return [].concat(o).length; } }; [].concat(o);"#,
+    ),
+    (
+        "concat-elem-getter",
+        r#"let o = { [Symbol.isConcatSpreadable]: true, length: 1, get 0() { d++; return [].concat(o); } }; [].concat(o);"#,
+    ),
+    (
+        "flat-elem-getter",
+        r#"let o = { length: 1, get 0() { d++; return Array.prototype.flat.call(o, Infinity); } }; Array.prototype.flat.call(o, Infinity);"#,
+    ),
+    (
+        "to-locale-string-elem-getter",
+        r#"function f() { d++; return Array.prototype.toLocaleString.call({ length: 1, get 0() { return f(); } }); } f();"#,
+    ),
+    (
+        "json-stringify-getter",
+        r#"let o = { get x() { d++; return JSON.stringify(o); } }; JSON.stringify(o);"#,
+    ),
+    (
+        "json-stringify-replacer-array-getter",
+        r#"let o = { get x() { d++; return JSON.stringify(o, ["x"]); } }; JSON.stringify(o, ["x"]);"#,
     ),
     (
         "bound-new",
@@ -159,6 +186,17 @@ fn run_cases() {
         }
         run_async_case(&mut realm, &mut host, name, body);
     }
+    let depth = if cfg!(feature = "gc_zeal") { 600 } else { 5000 };
+    for (name, expr) in [
+        ("join-nested", "a.join()"),
+        ("to-string-nested", "a.toString()"),
+        ("string-array-nested", "String(a)"),
+        ("template-array-nested", "`${a}`"),
+        ("plus-array-nested", "\"\" + a"),
+    ] {
+        let body = format!("let a = 1; for (let i = 0; i < {depth}; i++) a = [a]; {expr};");
+        run_case(&mut realm, &mut host, name, &body);
+    }
 }
 
 fn run_async_case(realm: &mut Realm, host: &mut DefaultHost, name: &str, body: &str) {
@@ -179,6 +217,41 @@ fn run_async_case(realm: &mut Realm, host: &mut DefaultHost, name: &str, body: &
     check_state(&realm.vm, before_depth, before_weight, before_frames, name);
     let working = eval_string(realm, host, "[1, 2].map((x) => x * 2).join()");
     assert_eq!(working, "2,4", "{name}: page still works");
+}
+
+#[test]
+fn property_accessors_charge_three_stack_units() {
+    fn probe(
+        vm: &mut Vm,
+        _host: &mut dyn HostHooks<Vm>,
+        _this: Value,
+        _args: &[Value],
+    ) -> Result<Value, JsError> {
+        Ok(Value::from_i32(vm.stack_weight as i32))
+    }
+    let mut realm = Realm::new().expect("realm");
+    let mut host = DefaultHost;
+    let atom = realm.vm.intern("probe");
+    let value = realm.vm.register_native(atom, probe as NativeFnPtr);
+    realm.vm.declare_global(atom, value, true);
+    // Plain `Reflect.get(o, "x")` runs in-loop with zero native stack growth; pass a
+    // primitive receiver so the sloppy getter exercises `get_on_object_with`'s weight.
+    let source = r#"
+        const o = {
+          get x() { return probe(); },
+          set y(v) { globalThis.__w = probe(); },
+        };
+        const p = Object.create(o);
+        const w1 = Reflect.get(o, "x", 1);
+        Object.assign(o, { y: 1 });
+        const w2 = globalThis.__w;
+        Object.assign(p, { y: 1 });
+        const w3 = globalThis.__w;
+        Reflect.set(o, "y", 1);
+        const w4 = globalThis.__w;
+        [w1, w2, w3, w4].join(",")
+    "#;
+    assert_eq!(eval_string(&mut realm, &mut host, source), "3,3,3,3");
 }
 
 #[test]

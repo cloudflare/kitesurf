@@ -135,7 +135,6 @@ fn strings_symbols_bigints_closures_and_upvalues_are_swept_and_marked() {
         open: false,
     });
     let closure_index = heap.closures.alloc_raw(ClosureData {
-        chunk: None,
         env: None,
         upvalues: vec![upvalue],
         home: None,

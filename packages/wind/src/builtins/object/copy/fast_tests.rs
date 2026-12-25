@@ -387,3 +387,171 @@ fn page_host_objects_bypass_plain_fast_paths() {
     assert!(host.has_calls >= 1);
     assert_eq!(host.define_calls, 1);
 }
+
+#[test]
+fn entries_fast_handles_empty_single_inline_overflow_mutations_and_gc() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script("var o1 = { a: 1 }, o3 = { a: 1, b: 2, c: 3 }; 0")
+        .expect("setup");
+    let result = engine
+        .eval_script(
+            r#"(() => {
+                const fmt = (o) => Object.entries(o).map((p) => p[0] + ':' + p[1]).join(',');
+                const o0 = {};
+                const first1 = fmt(o1);
+                const e1 = Object.entries(o1);
+                e1[0][1] = 9;
+                e1[0] = ['mut', 0];
+                e1.push(['extra', 1]);
+                const e1b = fmt(o1);
+                const k1 = Object.keys(o1).join(',');
+                const first3 = fmt(o3);
+                const e3 = Object.entries(o3);
+                e3[0][1] = 7;
+                e3[1][0] = 'x';
+                e3.push(['extra', 1]);
+                const e3b = fmt(o3);
+                const k3 = Object.keys(o3).join(',');
+                const o5 = { a: 1, b: 2, c: 3, d: 4 };
+                o5.e = 5;
+                const o10 = {
+                    a: 1, b: 2, c: 3, d: 4, e: 5,
+                    f: 6, g: 7, h: 8, i: 9, j: 10,
+                };
+                const nonEnum = { a: 2 };
+                Object.defineProperty(nonEnum, 'h', { value: 9, enumerable: false });
+                const withSym = { a: 3, [Symbol('s')]: 4 };
+                const withIdx = { a: 1, 0: 'z' };
+                const deleting = { a: 1, get b() { delete this.c; return 2; }, c: 3 };
+                const d = {};
+                for (let i = 0; i < 80; i++) d['k' + i] = i;
+                return [
+                    fmt(o0), first1, e1b, k1,
+                    first3, e3b, k3,
+                    fmt(o5), Object.entries(o10).length,
+                    fmt(nonEnum), fmt(withSym), fmt(withIdx), fmt(deleting),
+                    Object.entries(d).length,
+                ].join('|');
+            })()"#,
+        )
+        .expect("entries");
+    assert_eq!(
+        result,
+        "|a:1|a:1|a|a:1,b:2,c:3|a:1,b:2,c:3|a,b,c|a:1,b:2,c:3,d:4,e:5|10|a:2|a:3|0:z,a:1|a:1,b:2|80"
+    );
+    engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+    let after = engine
+        .eval_script(
+            "Object.entries(o1).map((p) => p.join(':')).join(',') + '|' \
+             + Object.entries(o1).map((p) => p.join(':')).join(',') + '|' \
+             + Object.entries(o3).map((p) => p.join(':')).join(',') + '|' \
+             + Object.entries(o3).map((p) => p.join(':')).join(',')",
+        )
+        .expect("after gc");
+    assert_eq!(after, "a:1|a:1|a:1,b:2,c:3|a:1,b:2,c:3");
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+}
+
+#[test]
+fn object_spread_and_assign_shortcuts_cover_old_gen_primitives_and_fallbacks() {
+    let mut engine = Engine::new().expect("engine");
+    let spread = engine
+        .eval_script(
+            r#"(() => {
+                const o1 = { a: 1 };
+                const o3 = { a: 1, b: 2, c: 3 };
+                const basic = Object.entries({ ...{}, x: 9 })
+                    .map((p) => p.join(':')).join(',');
+                const one = Object.values({ ...o1, b: 2 }).join(',');
+                const three = Object.values({ ...o3, d: 4 }).join(',');
+                const o6 = { a: 1, b: 2, c: 3, d: 4 };
+                o6.e = 5;
+                o6.f = 6;
+                const overflow = { ...o6, g: 7 };
+                const overflowOut = [overflow.a, overflow.f, overflow.g].join(',');
+                const prim = [null, undefined, 42, true, Symbol('x')];
+                const primOk = prim.every((v) => Object.keys({ ...v }).length === 0);
+                const strSpread = { ...'ab' };
+                const primOut = (primOk ? '' : 'bad')
+                    + Object.keys(strSpread).join(',')
+                    + ':' + Object.values(strSpread).join('');
+                const { b, ...rest } = o3;
+                const restOut = Object.keys(rest).length + ':' + Object.keys(rest).join(',');
+                const sym = Symbol('s');
+                const mixed = { a: 2, [sym]: 3 };
+                Object.defineProperty(mixed, 'h', { value: 8, enumerable: false });
+                const mixedCopy = { ...mixed };
+                const mixedOut = ['h' in mixedCopy, mixedCopy.a, mixedCopy[sym]].join(',');
+                const getterSrc = {
+                    a: 1,
+                    get b() { delete this.c; return 10; },
+                    c: 3,
+                };
+                const getterCopy = { ...getterSrc };
+                const getterOut = [getterCopy.a, getterCopy.b, 'c' in getterCopy].join(',');
+                let setterSeen = 0;
+                Object.defineProperty(Object.prototype, 'protoKey', {
+                    set(v) { setterSeen = v; },
+                    configurable: true,
+                });
+                const protoCopy = { ...{ protoKey: 5 } };
+                delete Object.prototype.protoKey;
+                const protoOut = [setterSeen, protoCopy.protoKey].join(',');
+                return [
+                    basic, one, three, overflowOut, primOut,
+                    restOut, mixedOut, getterOut, protoOut,
+                ].join('|');
+            })()"#,
+        )
+        .expect("spread");
+    assert_eq!(
+        spread,
+        "x:9|1,2|1,2,3,4|1,6,7|0,1:ab|2:a,c|false,2,3|1,10,false|0,5"
+    );
+    let assign = engine
+        .eval_script(
+            r#"(() => {
+                const three = Object.assign({}, { a: 1 }, { b: 2 });
+                const threeOut = Object.values(three).join(',');
+                const nonEmpty = Object.assign({ a: 9 }, { b: 8 });
+                const nonEmptyOut = Object.values(nonEmpty).join(',');
+                let setterSeen = 0;
+                Object.defineProperty(Object.prototype, 'setKey', {
+                    set(v) { setterSeen = v; },
+                    configurable: true,
+                });
+                const setterTarget = Object.assign({}, { setKey: 1 });
+                delete Object.prototype.setKey;
+                const setterOut = [setterSeen, 'setKey' in setterTarget].join(',');
+                let nullErr = '';
+                try {
+                    Object.assign(null, { a: 1 });
+                } catch (e) {
+                    nullErr = e.name;
+                }
+                return [threeOut, nonEmptyOut, setterOut, nullErr].join('|');
+            })()"#,
+        )
+        .expect("assign fallback");
+    assert_eq!(assign, "1,2|9,8|1,false|TypeError");
+    engine
+        .eval_script("var oldSrc = { a: 1, b: 2, c: 3 }; var oldTarget = {}; 0")
+        .expect("old setup");
+    engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+    engine
+        .eval_script(
+            "var spOld = { ...oldSrc, d: 4 }; \
+             Object.assign(oldTarget, { a: { v: 7 }, b: 2, c: 3 }); 0",
+        )
+        .expect("old copy");
+    engine.realm_mut().vm.collect_young(&mut DefaultHost);
+    let old = engine
+        .eval_script(
+            "spOld.a + ',' + spOld.c + ',' + spOld.d + '|' + oldTarget.a.v + ',' + oldTarget.c",
+        )
+        .expect("old read");
+    assert_eq!(old, "1,3,4|7,3");
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+}

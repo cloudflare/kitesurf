@@ -241,7 +241,7 @@ fn method_call_uses_call_method_ic_window() {
             found = true;
             assert_eq!(decode_b(word), 2, "argc");
             let slot = decode_c(word) as usize;
-            let atom = f.ics[slot].atom;
+            let atom = f.ic_atom(slot).expect("ic atom");
             assert_eq!(atoms.resolve(atom), Some("m"));
         }
     }
@@ -589,13 +589,13 @@ fn verifier_rejects_corrupted_register_const_ic_jump_and_handler() {
     assert!(verify_chunk(&bad_jump).is_err());
 
     let mut bad_handler = base.clone();
-    bad_handler.handlers[0].handler_pc = (bad_handler.code.len() + 1) as u32;
+    bad_handler.handlers_mut()[0].handler_pc = (bad_handler.code.len() + 1) as u32;
     assert!(verify_chunk(&bad_handler).is_err());
 
     let mut bad_span = base;
     let mut spans = bad_span.spans.unpack();
     spans.pop();
-    bad_span.spans = SpanTable::pack(&spans);
+    bad_span.set_spans(&spans);
     assert!(verify_chunk(&bad_span).is_err());
 }
 
@@ -709,11 +709,11 @@ fn swap_roundtrip_determinism_and_crc_corruption() {
             .collect::<Vec<_>>(),
         body.consts.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
     );
-    assert_eq!(decoded.atoms, body.atoms);
-    assert_eq!(decoded.ics.len(), body.ics.len());
+    assert_eq!(decoded.atoms(), body.atoms());
+    assert_eq!(decoded.ic_count(), body.ic_count());
     assert_eq!(decoded.upvalues, body.upvalues);
-    assert_eq!(decoded.handlers, body.handlers);
-    assert_eq!(decoded.child_chunks, body.child_chunks);
+    assert_eq!(decoded.handlers(), body.handlers());
+    assert_eq!(decoded.child_chunks(), body.child_chunks());
     assert_eq!(decoded.spans, body.spans);
     verify_chunk(&decoded).expect("decoded verifies");
     assert_eq!(crc32(&bytes), crc32(&bytes));
@@ -738,7 +738,7 @@ fn swap_preserves_heap_constants_across_collection() {
     let text = vm.heap.strings.intern_str("swapped literal");
     let integer = vm.heap.alloc_bigint(123.into());
     let id = vm.register_chunk(ChunkBody {
-        code: vec![encode_abx(Opcode::Return, 0, 0)],
+        code: Box::from([encode_abx(Opcode::Return, 0, 0)]),
         consts: vec![Value::from_string(text), Value::from_bigint(integer)],
         ..ChunkBody::default()
     });
@@ -762,9 +762,16 @@ fn swap_preserves_atom_ids_until_restore() {
     let unused = vm.atoms.intern("unrelated");
     let id = vm.chunks.push(ChunkBody {
         name,
-        code: vec![encode_abx(Opcode::Return, 0, 0)],
-        atoms: vec![binding],
-        ics: vec![InlineCache::new(property)],
+        code: Box::from([encode_abx(Opcode::Return, 0, 0)]),
+        ic_atoms: Box::from([property]),
+        cold: ChunkBody::pack_cold(
+            vec![binding],
+            Box::default(),
+            Vec::new(),
+            Box::default(),
+            Box::default(),
+            0,
+        ),
         ..ChunkBody::default()
     });
     assert!(evict_chunk(&mut vm.chunks, &[], id, &store).expect("evict"));
@@ -781,20 +788,20 @@ fn swap_evict_restore_pin_guard_and_corruption_error() {
     let (mut chunks, _, id) =
         compile_source("function f(a) { let x = a + 1; return x * 2; } f(3);").expect("compile");
     let store = MemStore::new(1);
-    let running = CallFrame {
-        chunk: id,
-        closure: ObjectId::from_raw(1).expect("object"),
-        pc: 0,
-        reg_base: 0,
-        ret_dst: 0,
-        argc: 0,
-        flags: 0,
-        cold_idx: u16::MAX,
-        reg_end: 1,
-        upvals_len: 0,
-        upvals: 0,
-        body: 0,
-    };
+    let running = CallFrame::new(
+        id,
+        ObjectId::from_raw(1).expect("object"),
+        0,
+        0,
+        0,
+        0,
+        0,
+        u16::MAX,
+        1,
+        0,
+        0,
+        0,
+    );
     assert!(!evict_chunk(&mut chunks, &[running], id, &store).expect("pinned evict"));
     assert_eq!(*store.puts.borrow(), 0);
     assert!(evict_chunk(&mut chunks, &[], id, &store).expect("evict"));
@@ -834,9 +841,8 @@ fn code_that_comes_back_can_be_called_again() {
     let vm = &mut engine.realm_mut().vm;
     let atom = vm.intern("f");
     let closure = vm.global_binding(atom).expect("f").value.as_object();
-    let index = vm.heap.header(closure.expect("function")).payload as u32;
-    let chunk = vm.heap.closures.get_raw(index).expect("data").chunk;
-    let id = chunk.expect("chunk");
+    let id = crate::vm::upvalue::closure_chunk(vm.heap.header(closure.expect("function")))
+        .expect("chunk");
     let store = MemStore::new(1);
     assert!(evict_chunk(&mut vm.chunks, &vm.frames, id, &store).expect("evict"));
     let error = engine.eval_script("g()").expect_err("evicted code");
@@ -864,14 +870,7 @@ fn name_and_length_survive_eviction() {
         .expect("function");
     let header = vm.heap.header(target);
     assert_eq!(header.flags & crate::builtins::object::CLOSURE_META_FLAG, 0);
-    let index = header.payload as u32;
-    let chunk = vm
-        .heap
-        .closures
-        .get_raw(index)
-        .expect("data")
-        .chunk
-        .expect("chunk");
+    let chunk = crate::vm::upvalue::closure_chunk(header).expect("chunk");
     let store = MemStore::new(1);
     assert!(evict_chunk(&mut vm.chunks, &vm.frames, chunk, &store).expect("evict"));
     assert_eq!(

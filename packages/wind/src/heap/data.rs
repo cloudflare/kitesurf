@@ -24,8 +24,6 @@ pub struct SymbolData {
 /// Closure data stored in the closure arena.
 #[derive(Clone, Debug, Default)]
 pub struct ClosureData {
-    /// Active bytecode chunk for the closure.
-    pub chunk: Option<ChunkId>,
     /// Captured environment object.
     pub env: Option<ObjectId>,
     /// Captured upvalue cells.
@@ -34,6 +32,9 @@ pub struct ClosureData {
     /// `super` resolves through the nearest non-arrow function.
     pub home: Option<ObjectId>,
 }
+
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(core::mem::size_of::<Option<ClosureData>>() == 20);
 
 /// Room in a list that can be used again. Most closures capture fewer variables, and those
 /// that capture more are created too rarely for the extra memory to pay off.
@@ -110,87 +111,105 @@ impl UpvalueCell {
     }
 }
 
-/// Backing storage of an ArrayBuffer or SharedArrayBuffer.
-#[derive(Clone, Debug)]
-enum BufferStore {
-    Owned(Vec<u8>),
-    Host { len: u32 },
-    Detached,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+enum BufferKind {
+    #[default]
+    Owned = 0,
+    Host = 1,
+    Detached = 2,
 }
 
-impl Default for BufferStore {
-    fn default() -> Self {
-        Self::Owned(Vec::new())
-    }
-}
-
-/// ArrayBuffer backing storage. Bytes are either owned here, kept by the host, or detached.
+/// Backing storage of an ArrayBuffer with a 16-byte stride on wasm32.
+/// Hot TypedArray accesses borrow `bytes` at offset 0 without checking `kind`.
+#[repr(C, align(16))]
 #[derive(Clone, Debug, Default)]
 pub struct ArrayBufferData {
-    store: BufferStore,
+    pub(crate) bytes: Box<[u8]>,
+    host_len: u32,
+    kind: BufferKind,
 }
 
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(core::mem::size_of::<ArrayBufferData>() == 16);
+
 impl ArrayBufferData {
-    /// Creates backing storage that owns `bytes`.
     pub fn new(bytes: Vec<u8>) -> Self {
         Self {
-            store: BufferStore::Owned(bytes),
+            bytes: bytes.into_boxed_slice(),
+            host_len: 0,
+            kind: BufferKind::Owned,
         }
     }
-    /// Creates backing storage whose bytes live on the host with length `len`.
+
     pub fn host(len: u32) -> Self {
         Self {
-            store: BufferStore::Host { len },
+            bytes: Box::default(),
+            host_len: len,
+            kind: BufferKind::Host,
         }
     }
-    /// Returns the live byte length for owned, host and detached storage.
+
     #[inline(always)]
     pub fn len(&self) -> usize {
-        match &self.store {
-            BufferStore::Owned(bytes) => bytes.len(),
-            BufferStore::Host { len } => *len as usize,
-            BufferStore::Detached => 0,
+        match self.kind {
+            BufferKind::Owned => self.bytes.len(),
+            BufferKind::Host => self.host_len as usize,
+            BufferKind::Detached => 0,
         }
     }
-    /// Returns whether the backing storage is empty.
+
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-    /// Returns whether the buffer was detached.
+
     #[inline(always)]
     pub fn is_detached(&self) -> bool {
-        matches!(self.store, BufferStore::Detached)
+        self.kind == BufferKind::Detached
     }
-    /// Returns the owned bytes, or `None` for host-backed and detached buffers.
+
     #[inline(always)]
     pub fn owned(&self) -> Option<&[u8]> {
-        match &self.store {
-            BufferStore::Owned(bytes) => Some(bytes),
-            _ => None,
-        }
+        (self.kind == BufferKind::Owned).then_some(&self.bytes)
     }
-    /// Returns the owned bytes for mutation, or `None` for host-backed and detached buffers.
+
     #[inline(always)]
-    pub fn owned_mut(&mut self) -> Option<&mut Vec<u8>> {
-        match &mut self.store {
-            BufferStore::Owned(bytes) => Some(bytes),
-            _ => None,
-        }
+    pub fn owned_mut(&mut self) -> Option<&mut [u8]> {
+        (self.kind == BufferKind::Owned).then_some(&mut self.bytes)
     }
-    /// Updates the cached host length; returns whether it changed.
+
+    /// Resizes owned storage in place, zero-filling growth and preserving bytes on OOM.
+    /// Only resizable and growable ArrayBuffers reach this cold path.
+    pub fn resize_owned(&mut self, new_len: usize) -> bool {
+        if self.kind != BufferKind::Owned {
+            return false;
+        }
+        let mut vec = core::mem::take(&mut self.bytes).into_vec();
+        let current = vec.len();
+        if new_len > current && vec.try_reserve_exact(new_len - current).is_err() {
+            self.bytes = vec.into_boxed_slice();
+            return false;
+        }
+        vec.resize(new_len, 0);
+        self.bytes = vec.into_boxed_slice();
+        true
+    }
+
     pub fn set_host_len(&mut self, len: u32) -> bool {
-        if let BufferStore::Host { len: current } = &mut self.store {
-            if *current == len {
+        if self.kind == BufferKind::Host {
+            if self.host_len == len {
                 return false;
             }
-            *current = len;
+            self.host_len = len;
             return true;
         }
         false
     }
-    /// Detaches the buffer and releases its bytes.
+
     pub fn detach(&mut self) {
-        self.store = BufferStore::Detached;
+        self.bytes = Box::default();
+        self.host_len = 0;
+        self.kind = BufferKind::Detached;
     }
 }
 
@@ -304,29 +323,37 @@ pub struct CompiledHandle {
     pub stamp: u32,
 }
 
-/// `RegExp` source and flag strings.
+/// `RegExp` source, flags, and compiled handle, read from and written to `ObjHeader`.
+/// Only a view; the fields live inline in the header.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RegExpData {
-    /// Source pattern string.
     pub source: StringId,
-    /// Canonical flag string.
-    pub flags: StringId,
-    /// Parsed flag bits. Without `PARSED` they are unknown, because the bootstrap constructor
-    /// stores its flags unchecked.
-    pub flags_bits: u32,
+    pub flags_bits: u16,
     pub compiled: CompiledHandle,
 }
 
-impl RegExpData {
-    pub const PARSED: u32 = 1 << 16;
-
-    pub fn new(source: StringId, flags: StringId, bits: u16) -> Self {
-        Self {
-            source,
-            flags,
-            flags_bits: u32::from(bits) | Self::PARSED,
-            compiled: CompiledHandle::default(),
+impl super::header::ObjHeader {
+    #[inline(always)]
+    pub(crate) fn regexp_data(&self) -> RegExpData {
+        RegExpData {
+            source: StringId(self.payload as u32),
+            flags_bits: self.aux_u32 as u16,
+            compiled: CompiledHandle {
+                slot: u32::from((self.aux_u32 >> 16) as u16),
+                stamp: (self.payload >> 32) as u32,
+            },
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_regexp(
+        &mut self,
+        source: StringId,
+        flags_bits: u16,
+        compiled: CompiledHandle,
+    ) {
+        self.payload = u64::from(source.0) | (u64::from(compiled.stamp) << 32);
+        self.aux_u32 = u32::from(flags_bits) | (u32::from(compiled.slot as u16) << 16);
     }
 }
 
@@ -352,6 +379,7 @@ impl RegExpProtocol {
     pub(crate) const MATCH: u8 = 1 << 2;
     pub(crate) const SEARCH: u8 = 1 << 3;
     pub(crate) const SPLIT: u8 = 1 << 4;
+    pub(crate) const TEST: u8 = 1 << 5;
 
     pub(crate) const fn from_bits(bits: u8) -> Self {
         Self(bits)
@@ -538,10 +566,7 @@ impl super::arena::BufferBytes for ArrayBufferData {
     const HOLDS_VALUES: bool = false;
 
     fn buffer_bytes(&self) -> usize {
-        match &self.store {
-            BufferStore::Owned(bytes) => bytes.capacity(),
-            BufferStore::Host { .. } | BufferStore::Detached => 0,
-        }
+        self.bytes.len()
     }
 }
 
@@ -583,8 +608,6 @@ impl super::arena::BufferBytes for FinalizationRegistryData {
 }
 
 impl super::arena::BufferBytes for ProxyData {}
-
-impl super::arena::BufferBytes for RegExpData {}
 
 impl super::arena::BufferBytes for GeneratorData {
     fn buffer_bytes(&self) -> usize {

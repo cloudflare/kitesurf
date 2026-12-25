@@ -48,3 +48,6 @@ pub(crate) const CHECK_ASYNC_ITERATOR: u32 = 2;
 /// The third operand of a `Call` that creates an iterator, whose failure has its own message.
 /// It differs from `NO_RECEIVER`, as such a call has a receiver.
 pub(crate) const CALL_ITERATOR_METHOD: u8 = 2;
+/// The third operand of the `next()` call that a sync `for-of` emits, letting a `Return` of
+/// `{ value, done }` deliver the pair directly without allocating a result object.
+pub(crate) const CALL_ITER_NEXT: u8 = 3;

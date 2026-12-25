@@ -7,7 +7,7 @@
 use super::super::call::{call_ic, construct_ic};
 use super::super::{ExtOutcome, iter};
 use super::{ExtArgs, Step, holder_array_values, read_reg, set_dest};
-use crate::compiler::bytecode::SPREAD_REST_MODE;
+use crate::compiler::bytecode::{SPREAD_REST_MODE, SPREAD_TAIL_MODE};
 use crate::heap::{ElementsKind, ObjectKind};
 use crate::host::HostHooks;
 use crate::value::{ElementsId, ShapeId, Value};
@@ -23,6 +23,9 @@ pub(super) fn call_spread(
 ) -> Step {
     if args.b2() == SPREAD_REST_MODE {
         return call_spread_rest(vm, host, base, args, construct, instr_pc);
+    }
+    if args.b2() == SPREAD_TAIL_MODE {
+        return call_spread_tail(vm, host, base, args, construct, instr_pc);
     }
     if args.b2() == 0
         && let Some(outcome) = try_spread_plain(vm, host, base, args, construct, instr_pc)?
@@ -53,6 +56,98 @@ pub(super) fn call_spread(
     Ok(ExtOutcome::Continue)
 }
 
+fn call_spread_tail(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    base: usize,
+    args: ExtArgs,
+    construct: bool,
+    instr_pc: u32,
+) -> Step {
+    let first = usize::from(args.b0());
+    let prefix = usize::from(args.b1());
+    let tail = read_reg(vm, base, (first + prefix) as u8);
+    if iter::arrays_are_intact(vm)
+        && let Some((elements, len)) = plain_dense_array(vm, tail)
+    {
+        let total = prefix + len as usize;
+        if first + total <= usize::from(u8::MAX) {
+            iter::charge_dense_spread(vm, total)?;
+            vm.claim_registers(base + first + total);
+            if len > 0 {
+                copy_elements_to_regs(vm, elements, base + first + prefix, len as usize);
+            }
+            return Ok(dispatch_window(
+                vm,
+                host,
+                base,
+                args.reg0(),
+                total as u8,
+                construct,
+                instr_pc,
+            ));
+        }
+    }
+    call_spread_tail_slow(vm, host, base, args, construct, instr_pc)
+}
+
+fn plain_dense_array(vm: &Vm, value: Value) -> Option<(Option<ElementsId>, u32)> {
+    let id = value.as_object()?;
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Array
+        || header.shape != ShapeId::DENSE_ARRAY
+        || header.proto != vm.intrinsics.array_proto
+    {
+        return None;
+    }
+    let Some(elements) = header.elements else {
+        return Some((None, 0));
+    };
+    let kind = vm.heap.elements.get(elements)?;
+    let dense = match kind {
+        ElementsKind::Sparse(_) => false,
+        ElementsKind::PackedValues(data) => !data.iter().any(|item| item.is_empty()),
+        _ => true,
+    };
+    dense.then_some((Some(elements), kind.len()))
+}
+
+#[inline(never)]
+fn call_spread_tail_slow(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    base: usize,
+    args: ExtArgs,
+    construct: bool,
+    instr_pc: u32,
+) -> Step {
+    let first = usize::from(args.b0());
+    let prefix = usize::from(args.b1());
+    let tail = read_reg(vm, base, (first + prefix) as u8);
+    let spread = iter::spread_value(vm, host, tail)?;
+    let mut flattened = Vec::with_capacity(prefix + spread.len());
+    if let Some(slice) = vm.regs.get(base + first..base + first + prefix) {
+        flattened.extend_from_slice(slice);
+    }
+    flattened.extend_from_slice(&spread);
+    if let Some(outcome) = call_in_window(vm, host, base, args, construct, &flattened, instr_pc) {
+        return Ok(outcome);
+    }
+    let callee = read_reg(vm, base, args.reg0());
+    let receiver = if construct {
+        Value::UNDEFINED
+    } else {
+        read_reg(vm, base, args.reg0().saturating_add(1))
+    };
+    let result = if construct {
+        super::super::call::construct_value(vm, host, callee, &flattened)
+    } else {
+        vm.call_value(callee, receiver, &flattened, host)
+    };
+    set_dest(vm, base + usize::from(args.reg0()), result?);
+    Ok(ExtOutcome::Continue)
+}
+
 fn call_spread_rest(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -67,7 +162,7 @@ fn call_spread_rest(
     let rest_obj = read_reg(vm, base, (args.arg0 >> 8) as u8);
     if rest_obj.is_undefined() && iter::arrays_are_intact(vm) {
         let leading = usize::from(args.b3());
-        let rest_count = usize::from(frame.argc).saturating_sub(leading);
+        let rest_count = usize::from(frame.argc()).saturating_sub(leading);
         let prefix = usize::from(args.b1());
         let first = usize::from(args.b0());
         let total = prefix + rest_count;
@@ -117,7 +212,7 @@ fn call_spread_rest_slow(
     let rest_obj_reg = (args.arg0 >> 8) as u8;
     let mut rest_obj = read_reg(vm, base, rest_obj_reg);
     if rest_obj.is_undefined() {
-        let end = base + 1 + usize::from(frame.argc);
+        let end = base + 1 + usize::from(frame.argc());
         let start = (base + 1 + usize::from(args.b3())).min(end);
         rest_obj = iter::array_from_registers(vm, start..end);
         set_dest(vm, base + usize::from(rest_obj_reg), rest_obj);
@@ -173,7 +268,7 @@ fn call_in_window(
     ))
 }
 
-fn dispatch_window(
+pub(in crate::vm) fn dispatch_window(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     base: usize,
@@ -304,6 +399,19 @@ fn copy_elements_to_regs(vm: &mut Vm, elements: Option<ElementsId>, dst: usize, 
         ElementsKind::PackedValues(items) => {
             for (slot, &item) in slots.iter_mut().zip(items.iter()) {
                 *slot = item;
+            }
+        }
+        ElementsKind::InlineI32 { len, data } => {
+            for (slot, &item) in slots
+                .iter_mut()
+                .zip(ElementsKind::inline_i32_slice(*len, data))
+            {
+                *slot = Value::from_i32(item);
+            }
+        }
+        ElementsKind::InlineValue(item) => {
+            if let Some(slot) = slots.first_mut() {
+                *slot = *item;
             }
         }
         ElementsKind::Empty | ElementsKind::Sparse(_) => {}

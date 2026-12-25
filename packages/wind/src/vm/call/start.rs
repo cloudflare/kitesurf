@@ -7,13 +7,16 @@
 
 use core::num::NonZeroU32;
 
-use crate::builtins::function::FLAG_BOUND;
+use crate::builtins::function::{BOUND_CELLS, FLAG_BOUND};
 use crate::compiler::bytecode::{ChunkBody, ChunkStorage, Entry};
 use crate::heap::{FLAG_CTOR, ObjectKind};
 use crate::value::{ChunkId, ObjectId, Value};
 
 use super::super::Vm;
+use super::super::dispatch_cold::Resume;
 use super::super::frame::{CallFrame, FRAME_IS_CONSTRUCT, FRAME_IS_STRICT};
+use super::enter::resolve_bound_target;
+use super::leave::PackedResume;
 
 /// Registers added at once when the stack of registers is full. All but one of many calls then
 /// have to compare two numbers and nothing else.
@@ -64,6 +67,7 @@ pub(crate) fn closure_payload(index: u32, chunk: Option<ChunkId>) -> u64 {
 }
 
 /// Returns the index of the data, the code and the header flags of a closure.
+/// Reads the cell pair once and decodes the index, chunk id, and marks.
 #[inline(always)]
 pub(super) fn closure_parts(vm: &Vm, callee: ObjectId) -> Option<(u32, ChunkId, u16)> {
     let &[payload, word] = vm.heap.cells.get(callee.raw() as usize + 1)?;
@@ -71,17 +75,80 @@ pub(super) fn closure_parts(vm: &Vm, callee: ObjectId) -> Option<(u32, ChunkId, 
         return None;
     }
     let index = payload as u32;
-    let chunk = match NonZeroU32::new((payload >> 32) as u32) {
-        Some(raw) => ChunkId::new(raw),
-        None => unnamed_chunk(vm, index)?,
-    };
+    let chunk = NonZeroU32::new((payload >> 32) as u32).map(ChunkId::new)?;
     Some((index, chunk, word as u16))
 }
 
-/// Built-ins that create a closure themselves do not all name its code.
-#[cold]
-fn unnamed_chunk(vm: &Vm, index: u32) -> Option<ChunkId> {
-    vm.heap.closures.get_raw(index)?.chunk
+/// Enters a bound plain closure with 1 or 2 bound arguments without leaving `run_u32`.
+/// Writes receiver and shifted arguments after `push` so `regs_limit` is respected.
+#[inline(never)]
+pub(super) fn push_bound_args(
+    vm: &mut Vm,
+    index: u32,
+    caller_base: usize,
+    a: u8,
+    argc: u8,
+    resume_pc: u32,
+    own: usize,
+) -> PackedResume {
+    if own > 2 {
+        return PackedResume::NONE;
+    }
+    let Some(upvalues) = vm.heap.closures.get_raw(index).map(|data| &data.upvalues) else {
+        return PackedResume::NONE;
+    };
+    let Some(b0) = vm
+        .heap
+        .upvalues
+        .get_raw(upvalues[BOUND_CELLS].raw())
+        .map(|upval| upval.value)
+    else {
+        return PackedResume::NONE;
+    };
+    let b1 = if own == 2 {
+        let Some(b1) = vm
+            .heap
+            .upvalues
+            .get_raw(upvalues[BOUND_CELLS + 1].raw())
+            .map(|upval| upval.value)
+        else {
+            return PackedResume::NONE;
+        };
+        b1
+    } else {
+        Value::UNDEFINED
+    };
+    let Some((target, this)) = resolve_bound_target(vm, index) else {
+        return PackedResume::NONE;
+    };
+    let base = caller_base + usize::from(a) + 1;
+    let argc = usize::from(argc);
+    if let Some(caller) = vm.frames.last_mut() {
+        caller.set_pc(resume_pc);
+    }
+    let place = Place {
+        ret_dst: u16::from(a),
+        ..Place::new(base, own + argc)
+    };
+    let frame = push(vm, &target, place);
+    vm.regs[base] = this;
+    let given = base + 1;
+    match argc {
+        0 => {}
+        1 => vm.regs[given + own] = vm.regs[given],
+        2 => {
+            let a0 = vm.regs[given];
+            let a1 = vm.regs[given + 1];
+            vm.regs[given + own] = a0;
+            vm.regs[given + own + 1] = a1;
+        }
+        _ => vm.regs.copy_within(given..given + argc, given + own),
+    }
+    vm.regs[given] = b0;
+    if own == 2 {
+        vm.regs[given + 1] = b1;
+    }
+    PackedResume::some(Resume::at_code(vm, &frame, target.code))
 }
 
 /// Looks up what a frame needs. `flags` are those of `Entry`, one of which the code must have,
@@ -137,7 +204,7 @@ pub(super) fn target_cached(
     index: u32,
     chunk: ChunkId,
 ) -> Option<Target> {
-    let cached = super::cache::lookup(vm, chunk)?;
+    let cached = super::cache::lookup(&mut vm.chunks, &mut vm.call_cache, chunk)?;
     let (mut upvals, mut upvals_len) = (0, 0);
     if cached.entry.has(Entry::CAPTURES) {
         let captured = &vm.heap.closures.get_raw(index)?.upvalues;
@@ -148,8 +215,8 @@ pub(super) fn target_cached(
         chunk,
         closure,
         entry: cached.entry,
-        body: cached.body,
-        code: cached.code,
+        body: cached.body(),
+        code: cached.code(),
         upvals,
         upvals_len,
     })
@@ -197,20 +264,20 @@ fn prepare<const STARTS: bool>(vm: &mut Vm, target: &Target, place: Place) -> Ca
     } else {
         0
     };
-    CallFrame {
-        chunk: target.chunk,
-        closure: target.closure,
-        pc: place.pc,
-        reg_base: place.base as u32,
-        ret_dst: place.ret_dst,
-        argc: place.argc.min(usize::from(u16::MAX)) as u16,
-        flags: place.flags | strict,
-        cold_idx: place.cold_idx,
-        reg_end: end as u32,
-        upvals_len: target.upvals_len,
-        upvals: target.upvals,
-        body: target.body,
-    }
+    CallFrame::new(
+        target.chunk,
+        target.closure,
+        place.pc,
+        place.base as u32,
+        place.ret_dst,
+        place.argc.min(usize::from(u16::MAX)) as u16,
+        place.flags | strict,
+        place.cold_idx,
+        end as u32,
+        target.upvals_len,
+        target.upvals,
+        target.body,
+    )
 }
 
 #[inline(always)]
@@ -259,10 +326,10 @@ pub(super) fn rewind_known(vm: &mut Vm, argc: usize, params: usize) {
     let Some(frame) = vm.frames.last_mut() else {
         return;
     };
-    frame.pc = 0;
-    let base = frame.reg_base as usize;
+    frame.set_pc(0);
+    let base = frame.reg_base() as usize;
     #[cfg(test)]
-    let end = frame.reg_end as usize;
+    let end = frame.reg_end() as usize;
     if argc < params {
         clear(vm, base + 1 + argc, base + 1 + params);
     }
@@ -296,12 +363,12 @@ pub(crate) fn restart_frame(vm: &mut Vm) {
     let Some(stub) = vm.frames.last().copied() else {
         return;
     };
-    let target = find_any(vm, stub.chunk, stub.closure);
+    let target = find_any(vm, stub.chunk(), stub.closure());
     let place = Place {
-        ret_dst: stub.ret_dst,
-        flags: stub.flags,
-        cold_idx: stub.cold_idx,
-        ..Place::new(stub.reg_base as usize, usize::from(stub.argc))
+        ret_dst: stub.ret_dst(),
+        flags: stub.flags(),
+        cold_idx: stub.cold_idx(),
+        ..Place::new(stub.reg_base() as usize, usize::from(stub.argc()))
     };
     let frame = prepare::<true>(vm, &target, place);
     if let Some(running) = vm.frames.last_mut() {
@@ -310,7 +377,7 @@ pub(crate) fn restart_frame(vm: &mut Vm) {
 }
 
 fn find_any(vm: &mut Vm, chunk: ChunkId, closure: ObjectId) -> Target {
-    let index = vm.heap.header(closure).payload as u32;
+    let index = vm.heap.kind_payload_of(closure).1;
     find(vm, closure, index, chunk, Entry::RUNS).unwrap_or(Target {
         chunk,
         closure,
@@ -340,18 +407,35 @@ pub(crate) fn push_generator(vm: &mut Vm, closure: ObjectId, place: Place) -> Op
     Some(frame)
 }
 
+/// Pushes an async generator frame without `CallFrameCold`, using `Entry::RUNS` since
+/// async generators do not set `Entry::RESUMES`.
+#[inline(never)]
+pub(crate) fn push_async_generator(
+    vm: &mut Vm,
+    closure: ObjectId,
+    place: Place,
+) -> Option<CallFrame> {
+    let (index, chunk, _) = closure_parts(vm, closure)?;
+    let target = find(vm, closure, index, chunk, Entry::RUNS)?;
+    let frame = prepare::<false>(vm, &target, place);
+    vm.frames.push(frame);
+    Some(frame)
+}
+
 impl Vm {
     /// The first register above the running function. Whatever is there is left over, and a
     /// call that cannot use the call window of its caller starts there.
     #[inline]
     pub(crate) fn register_top(&self) -> usize {
-        self.frames.last().map_or(0, |frame| frame.reg_end as usize)
+        self.frames
+            .last()
+            .map_or(0, |frame| frame.reg_end() as usize)
     }
 
     /// The registers of all running functions. Functions that have returned leave their values
     /// above them, and those need not be alive any more.
     pub(crate) fn live_registers(&self) -> &[Value] {
-        let ends = self.frames.iter().map(|frame| frame.reg_end as usize);
+        let ends = self.frames.iter().map(|frame| frame.reg_end() as usize);
         let end = ends.max().unwrap_or(0);
         self.regs.get(..end).unwrap_or(&self.regs)
     }
@@ -378,21 +462,21 @@ impl Vm {
     pub(crate) fn claim_registers(&mut self, end: usize) {
         make_room(self, end);
         if let Some(frame) = self.frames.last_mut() {
-            frame.reg_end = frame.reg_end.max(end as u32);
+            frame.set_reg_end(frame.reg_end().max(end as u32));
         }
     }
 
     /// `new.target` in `frame`. It is the function itself unless `super()` or a built-in called
     /// the constructor, and only then is there a record of it.
-    pub(crate) fn new_target_of(&self, frame: CallFrame) -> Value {
+    pub(crate) fn new_target_of(&self, frame: &CallFrame) -> Value {
         if !frame.has_flag(FRAME_IS_CONSTRUCT) {
             return Value::UNDEFINED;
         }
         let recorded = self
             .cold_frames
-            .get(frame.cold_idx as usize)
+            .get(frame.cold_idx() as usize)
             .filter(|cold| frame.has_cold() && !cold.new_target.is_undefined());
-        recorded.map_or(Value::from_object(frame.closure), |cold| cold.new_target)
+        recorded.map_or(Value::from_object(frame.closure()), |cold| cold.new_target)
     }
 }
 

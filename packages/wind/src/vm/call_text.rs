@@ -4,11 +4,10 @@
 
 //! Names a callee or another expression in an error from the source text, as V8 prints it.
 
-use std::sync::Arc;
-
 use crate::atom::AtomTable;
 use crate::builtins::describe::{call_site_text, function_name, value_text};
 use crate::builtins::number_ops::number_to_string;
+use crate::compiler::bytecode::SourceText;
 use crate::compiler::expr::unwrap_paren;
 use crate::error::{ErrorKind, JsError, Span, error_parts, error_wrap};
 use crate::parser::ast::{
@@ -112,9 +111,9 @@ pub(super) fn with_site<T>(
     }))
 }
 
-fn site_source(vm: &mut Vm, instr_pc: u32) -> Option<(Arc<str>, Span)> {
-    let chunk_id = vm.frames.last()?.chunk;
-    let span = vm.chunk_body(chunk_id).ok()?.spans.get(instr_pc as usize)?;
+fn site_source(vm: &mut Vm, instr_pc: u32) -> Option<(SourceText, Span)> {
+    let chunk_id = vm.frames.last()?.chunk();
+    let span = vm.chunk_body(chunk_id).ok()?.span_at(instr_pc as usize)?;
     let chunk = vm.chunks.get(chunk_id)?;
     let (source, _) = chunk.text.clone()?;
     Some((source, span))

@@ -890,3 +890,44 @@ fn bigint_exact_sizing_boundaries() {
     let right_2 = biguint_from_limbs(&[u64::MAX, 2]) >> 1u32;
     assert_eq!(right_2.limb_bytes(), 16);
 }
+
+#[test]
+fn schoolbook_stack_mul_and_sqr_match_reference_up_to_10_limbs() {
+    let mut cases: Vec<Vec<u64>> = Vec::new();
+    for len in 7..=10 {
+        cases.push(vec![u64::MAX; len]);
+        let mut sparse = vec![0u64; len];
+        sparse[0] = 1;
+        sparse[len / 2] = u64::MAX;
+        sparse[len - 1] = 1;
+        cases.push(sparse);
+        let mut high_zero = vec![0x1234_5678_9abc_def0u64; len];
+        high_zero[0] = u64::MAX;
+        high_zero[len - 1] = (1u64 << 31) + 1;
+        cases.push(high_zero);
+    }
+    for a_limbs in &cases {
+        let a = biguint_from_limbs(a_limbs);
+        let expected_sqr = reference_mul(a_limbs, a_limbs);
+        if a_limbs.last().unwrap().leading_zeros() >= 32 {
+            assert_eq!(expected_sqr.len(), 2 * a_limbs.len() - 1);
+        }
+        let sqr = a.checked_sqr().unwrap();
+        let sqr_digits = sqr.to_u64_digits();
+        assert_eq!(sqr_digits, expected_sqr, "checked_sqr {a_limbs:?}");
+        assert_eq!(sqr.limb_bytes(), sqr_digits.len() * 8);
+        let mul_self = &a * &a;
+        assert_eq!(mul_self.to_u64_digits(), expected_sqr);
+        assert_eq!(mul_self.limb_bytes(), expected_sqr.len() * 8);
+        for b_limbs in &cases {
+            let b = biguint_from_limbs(b_limbs);
+            let expected = reference_mul(a_limbs, b_limbs);
+            let checked = a.checked_mul(&b).unwrap();
+            assert_eq!(checked.to_u64_digits(), expected);
+            assert_eq!(checked.limb_bytes(), expected.len() * 8);
+            let product = &a * &b;
+            assert_eq!(product.to_u64_digits(), expected);
+            assert_eq!(product.limb_bytes(), expected.len() * 8);
+        }
+    }
+}

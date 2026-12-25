@@ -21,12 +21,13 @@ const _: () = assert!(core::mem::size_of::<Option<Vm>>() == core::mem::size_of::
 thread_local! {
     static SLOT: RefCell<Option<Vm>> = const { RefCell::new(None) };
     static ACTIVE_BODY: Cell<usize> = const { Cell::new(0) };
+    static ACTIVE_CODE: Cell<usize> = const { Cell::new(0) };
     static ACTIVE_UPVALS: Cell<usize> = const { Cell::new(0) };
     static ACTIVE_UPVALS_LEN: Cell<u32> = const { Cell::new(0) };
 }
 
 struct ActiveFrameGuard {
-    saved: (usize, usize, u32),
+    saved: (usize, usize, usize, u32),
 }
 
 impl ActiveFrameGuard {
@@ -35,6 +36,7 @@ impl ActiveFrameGuard {
         Self {
             saved: (
                 ACTIVE_BODY.with(Cell::get),
+                ACTIVE_CODE.with(Cell::get),
                 ACTIVE_UPVALS.with(Cell::get),
                 ACTIVE_UPVALS_LEN.with(Cell::get),
             ),
@@ -45,17 +47,47 @@ impl ActiveFrameGuard {
 impl Drop for ActiveFrameGuard {
     #[inline(always)]
     fn drop(&mut self) {
-        set_active_frame(self.saved.0, self.saved.1, self.saved.2);
+        set_active_frame(self.saved.0, self.saved.1, self.saved.2, self.saved.3);
     }
 }
 
-/// Records the running frame's chunk and upvalue slice in constant-address cells.
-/// Keeping them out of `Pin` removes three loop phis so TurboFan keeps `pc` in a register.
+/// Saves and restores the active-frame cells once across a batch of nested runs.
+/// Microtask drains have no active caller frame between sibling jobs.
 #[inline(always)]
-pub(super) fn set_active_frame(body: usize, upvals: usize, upvals_len: u32) {
+pub(crate) fn with_active_frame_guard<R>(body: impl FnOnce() -> R) -> R {
+    let _active = ActiveFrameGuard::enter();
+    body()
+}
+
+/// Records the running frame's chunk, code start, and upvalue slice in static cells.
+/// Keeping them out of `Pin` removes loop phis so TurboFan keeps `pc` in a register.
+#[inline(always)]
+pub(super) fn set_active_frame(body: usize, code: usize, upvals: usize, upvals_len: u32) {
     ACTIVE_BODY.with(|cell| cell.set(body));
+    ACTIVE_CODE.with(|cell| cell.set(code));
     ACTIVE_UPVALS.with(|cell| cell.set(upvals));
     ACTIVE_UPVALS_LEN.with(|cell| cell.set(upvals_len));
+}
+
+/// Updates `ACTIVE_BODY` ahead of reading `code.as_ptr()` in `Resume::at_regs`.
+/// Paired with `set_active_rest` so each static cell is written once per return.
+#[inline(always)]
+pub(super) fn set_active_body(body: usize) {
+    ACTIVE_BODY.with(|cell| cell.set(body));
+}
+
+/// Finishes updating the active frame cells after `set_active_body` exposes `code`.
+/// Avoids writing `ACTIVE_CODE` twice during `Resume::at_regs`.
+#[inline(always)]
+pub(super) fn set_active_rest(code: usize, upvals: usize, upvals_len: u32) {
+    ACTIVE_CODE.with(|cell| cell.set(code));
+    ACTIVE_UPVALS.with(|cell| cell.set(upvals));
+    ACTIVE_UPVALS_LEN.with(|cell| cell.set(upvals_len));
+}
+
+#[inline(always)]
+pub(super) fn active_code() -> usize {
+    ACTIVE_CODE.with(Cell::get)
 }
 
 #[inline(always)]
@@ -79,6 +111,39 @@ pub(super) fn active_upvals_len() -> u32 {
 pub(crate) fn addr() -> *mut Vm {
     SLOT.with(|cell| cell.as_ptr().cast::<Vm>())
 }
+
+/// Generates a `ptr::eq` dispatcher to a constant-address `*_slot` copy and a cold `*_slow` copy.
+/// Callers already on `SLOT` fold the check to `true` and omit the `vm` parameter entirely.
+macro_rules! slot_dispatch {
+    (
+        $vis:vis fn $name:ident -> ($slot_fn:ident, $slow_fn:ident, $body_fn:ident)(
+            $vm:ident : &mut $vm_ty:ty $(, $arg:ident : $ty:ty)* $(,)?
+        ) -> $ret:ty
+    ) => {
+        #[inline(always)]
+        $vis fn $name($vm: &mut $vm_ty $(, $arg: $ty)*) -> $ret {
+            if core::ptr::eq($vm, crate::vm::slot::addr()) {
+                $slot_fn($vm $(, $arg)*)
+            } else {
+                $slow_fn($vm $(, $arg)*)
+            }
+        }
+
+        #[inline(never)]
+        fn $slot_fn($vm: &mut $vm_ty $(, $arg: $ty)*) -> $ret {
+            $body_fn($vm $(, $arg)*)
+        }
+
+        #[cold]
+        #[inline(never)]
+        #[optimize(size)]
+        fn $slow_fn($vm: &mut $vm_ty $(, $arg: $ty)*) -> $ret {
+            $body_fn($vm $(, $arg)*)
+        }
+    };
+}
+
+pub(crate) use slot_dispatch;
 
 struct SwapGuard<'a> {
     caller: &'a mut Vm,
@@ -121,6 +186,7 @@ fn empty_placeholder() -> Vm {
         lazy_compiled_bytes: 0,
         bigint_scratch: crate::builtins::bigint_div::DivisionScratch::default(),
         active_sort: None,
+        active_replace: None,
         intrinsics: Intrinsics::default(),
         atom_prototype: Atom::PROTOTYPE,
         atom_constructor: Atom::CONSTRUCTOR,
@@ -145,7 +211,7 @@ fn empty_placeholder() -> Vm {
         global_cache: super::global_cache::GlobalCache::default(),
         open_upvals: Vec::new(),
         open_upvals_top: 0,
-        open_by_upval: Vec::new(),
+        open_for_slot: Vec::new(),
         natives: Vec::new(),
         native_objects: Vec::new(),
         host_roots: super::HostRoots::default(),
@@ -153,6 +219,8 @@ fn empty_placeholder() -> Vm {
         shared_natives: Vec::new(),
         microtasks: std::collections::VecDeque::new(),
         host_microtasks: std::collections::VecDeque::new(),
+        active_job: None,
+        await_suspend: 0,
         pending_error: None,
         pending_throw: None,
         pending_rejection: None,
@@ -171,6 +239,7 @@ fn empty_placeholder() -> Vm {
         name_lists: super::name_lists::NameLists::empty_placeholder(),
         constructor_shapes: super::instance_of::ConstructorShapes::default(),
         type_names: [None; super::ops::TYPE_NAMES.len()],
+        to_string_tags: [None; 12],
         private_names: super::private_ops::PrivateNames::default(),
         proposals: false,
         can_block: true,
@@ -228,11 +297,21 @@ impl Vm {
         }
         run_outer(self, host)
     }
+
+    /// Enters `run_u32` without saving `ACTIVE_*` cells; caller holds `with_active_frame_guard`.
+    /// Keeps the `ptr::eq` guard so `run_u32` only ever receives the constant `SLOT` address.
+    #[inline(always)]
+    pub(crate) fn run_bytecode_unguarded(&mut self, host: &mut dyn HostHooks<Vm>) -> RunStep {
+        if core::ptr::eq(self, addr()) {
+            return self.run_u32(host);
+        }
+        run_outer(self, host)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{SLOT, Vm, active_body, empty_placeholder};
+    use super::{SLOT, Vm, active_body, active_code, empty_placeholder};
     use crate::host::HostHooks;
     use crate::{DefaultHost, Engine, Realm};
 
@@ -312,6 +391,7 @@ mod tests {
         fn random_f64(&mut self) -> f64 {
             self.slot_was_busy = SLOT.with(|cell| cell.try_borrow_mut().is_err());
             let saved_body = active_body();
+            let saved_code = active_code();
             let value = self
                 .other
                 .eval_value(
@@ -320,7 +400,7 @@ mod tests {
                 )
                 .expect("inner");
             self.inner_sum = value.as_i32();
-            self.body_preserved = active_body() == saved_body;
+            self.body_preserved = active_body() == saved_body && active_code() == saved_code;
             0.5
         }
     }
@@ -569,6 +649,92 @@ mod tests {
           })();
         })()"#;
         assert_both_slot_paths(script, "37,40,43:13");
+    }
+
+    #[test]
+    fn step_fast_slot_and_slow_match() {
+        let script = r#"(() => {
+          const xs = [1, 2, 3, 4, 5, 6];
+          let fe = 0;
+          xs.forEach((x, i) => { fe += x * (i + 1); });
+          const mapped = xs.map((x) => x * 2 + 1);
+          const filtered = xs.filter((x) => (x & 1) === 0);
+          const found = xs.find((x) => x > 4);
+          const reduced = xs.reduce((acc, x) => acc + x * x, 0);
+          return [fe, mapped.join('.'), filtered.join('.'), found, reduced].join('|');
+        })()"#;
+        assert_both_slot_paths(script, "91|3.5.7.9.11.13|2.4.6|5|91");
+    }
+
+    #[test]
+    fn step_sort_fast_slot_and_slow_match() {
+        let script = r#"(() => {
+          const a = [9, 2, 7, 1, 8, 3, 6, 4, 5, 0];
+          a.sort((x, y, extra) => (extra === undefined ? x - y : 0));
+          const b = [1.5, -0.5, 2.25, 0.0, -2.5];
+          b.sort((x, y) => y - x);
+          return a.join(',') + '|' + b.join(',');
+        })()"#;
+        assert_both_slot_paths(script, "0,1,2,3,4,5,6,7,8,9|2.25,1.5,0,-0.5,-2.5");
+    }
+
+    #[test]
+    fn set_global_property_at_slot_and_slow_match() {
+        let script = r#"var g = 0;
+        function bump(n) {
+          for (let i = 1; i <= n; i++) g = g + i;
+          return g + ':' + globalThis.g;
+        }
+        bump(20);"#;
+        assert_both_slot_paths(script, "210:210");
+    }
+
+    #[test]
+    fn call_known_slot_and_slow_match() {
+        let script = r#"(() => {
+          const m = new Map([[1, 10]]);
+          m.set(2, 20);
+          const k = {};
+          const wm = new WeakMap([[k, 30]]);
+          const ws = new WeakSet([k]);
+          const arr = [];
+          arr.push(1);
+          arr.push(2, 3);
+          const popped = arr.pop();
+          const joined = arr.join("-");
+          const rope = "abcdef".repeat(4) + "xyz";
+          const cc = rope.charCodeAt(24);
+          const s42 = String(42);
+          function add(a, b, c, d) {
+            return (this ? this.base : 0) + (a || 0) + (b || 0) + (c || 0) + (d || 0);
+          }
+          const box = { base: 100 };
+          const c0 = add.call(box);
+          const c2 = add.call(box, 1, 2);
+          const c4 = add.call(box, 1, 2, 3, 4);
+          const ap = add.apply(box, [5, 6]);
+          const nc = Array.prototype.join.call([7, 8], "/");
+          function* gen() { yield 11; yield 22; }
+          const g = gen();
+          const gn = g.next().value + g.next().value;
+          const ao5 = Array.of(1, 2, 3, 4, 5).length;
+          const ko = Object.keys({ a: 1, b: 2 }).length;
+          const ke = Object.keys({}).length;
+          const sp = "a,b,c".split(",").length;
+          const hc = Object.prototype.hasOwnProperty.call({ a: 1 }, "a");
+          const dn = Date.now() >= 0;
+          let err = "";
+          try { WeakMap.prototype.get.call({}, k); } catch (e) { err = e.name; }
+          return [
+            m.get(1), m.get(2), wm.get(k), wm.has(k), ws.has(k),
+            popped, joined, cc, s42, c0, c2, c4, ap, nc, gn, ao5, err,
+            ko, ke, sp, hc, dn
+          ].join("|");
+        })()"#;
+        assert_both_slot_paths(
+            script,
+            "10|20|30|true|true|3|1-2|120|42|100|103|110|111|7/8|33|5|TypeError|2|0|3|true|true",
+        );
     }
 
     #[test]

@@ -27,7 +27,9 @@ impl Vm {
     pub(super) fn collect_all(&mut self, host: &mut dyn HostHooks<Vm>, asked: bool) -> GcStats {
         host.before_gc(self);
         self.source_tables.drop_unused();
+        crate::builtins::regexp_cache::sweep_parsed_literals();
         self.drop_unused_registers();
+        self.mark_frames_for_clear();
         if self.installing_builtins {
             let mut roots = self.collect_roots();
             host.visit_roots(&*self, &mut |value| roots.push(value));
@@ -85,6 +87,7 @@ impl Vm {
             && live.saturating_add(compile) >= self.heap.full_gc_threshold()
         {
             self.collect_all(host, false);
+            self.heap.complete_sweep();
             self.heap.note_pre_compile_collection(live);
             return;
         }

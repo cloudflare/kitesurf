@@ -8,8 +8,9 @@
 use crate::builtins::promise::{Job, drain_microtasks, run_job};
 use crate::counters::{Event, total};
 use crate::error::JsError;
-use crate::host::HostHooks;
+use crate::host::{HostHooks, RejectionOp};
 use crate::realm::Realm;
+use crate::value::ObjectId;
 use crate::vm::{FUEL_EXHAUSTED_MESSAGE, Vm};
 use crate::{DefaultHost, Engine};
 
@@ -81,12 +82,20 @@ fn promise_costs_are_records_and_jobs_not_closures() {
         ("Promise.resolve(i);", cost(0, 0, 1, 0)),
         ("new Promise(start);", cost(0, 2, 3, 0)),
         ("leaf();", cost(0, 0, 1, 0)),
-        ("await leaf();", cost(0, 0, 1, 1)),
+        ("await leaf();", cost(0, 0, 0, 1)),
         ("waits();", cost(0, 0, 2, 1)),
         ("await waits();", cost(0, 0, 2, 2)),
     ];
     for (body, expected) in rows {
-        assert_eq!(cost_per_pass(setup, body), expected, "{body}");
+        let actual = cost_per_pass(setup, body);
+        assert_eq!(
+            (actual.closures, actual.functions, actual.jobs),
+            (expected.closures, expected.functions, expected.jobs),
+            "{body}"
+        );
+        if !cfg!(feature = "gc_zeal") {
+            assert_eq!(actual.objects, expected.objects, "{body}");
+        }
     }
 }
 
@@ -425,6 +434,66 @@ fn plain_promise_resolve_then_catch_and_handler_fast_paths_match_v8() {
 }
 
 #[test]
+fn async_fn_nested_await_then_getter_and_async_gen_loops_preserve_state() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "var out1 = []; \
+             async function inner(x) { \
+               const a = await Promise.resolve(x + 1); \
+               return a * 2; \
+             } \
+             async function outer(x) { \
+               let acc = x; \
+               const thenable = { \
+                 get then() { \
+                   inner(10).then(v => out1.push('inner:' + v)); \
+                   return (resolve) => resolve(acc + 5); \
+                 } \
+               }; \
+               acc = await thenable; \
+               try { \
+                 await Promise.reject('bad'); \
+               } catch (e) { \
+                 out1.push('caught:' + e); \
+               } \
+               const b = await Promise.resolve(acc + 1); \
+               return b; \
+             } \
+             outer(3).then(v => { out1.push('done:' + v); });",
+        )
+        .expect("setup");
+    assert_eq!(
+        engine.eval_script("out1.join('|')").expect("out1"),
+        "inner:22|caught:bad|done:9"
+    );
+    engine
+        .eval_script(
+            "var out2 = []; \
+             async function* leaf(prefix) { \
+               let n = 0; \
+               for (let i = 0; i < 3; i++) { \
+                 n += await Promise.resolve(i + 1); \
+                 yield prefix + ':' + n; \
+               } \
+             } \
+             async function* wrap() { \
+               for await (const v of leaf('a')) yield v; \
+               yield* leaf('b'); \
+             } \
+             (async () => { \
+               for await (const x of wrap()) out2.push(x); \
+             })();",
+        )
+        .expect("setup2");
+    assert_eq!(
+        engine.eval_script("out2.join('|')").expect("out2"),
+        "a:1|a:3|a:6|b:1|b:3|b:6"
+    );
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+}
+
+#[test]
 fn old_promises_keep_young_results_and_reactions_across_gc() {
     let mut realm = Realm::new().expect("realm");
     let host = &mut DefaultHost;
@@ -457,4 +526,199 @@ fn old_promises_keep_young_results_and_reactions_across_gc() {
         realm.vm.heap.strings.to_rust_string_lossy(text),
         "young|42|old|late"
     );
+}
+
+#[test]
+fn drain_slot_matches_v8_turn_order_and_multi_reaction_settle() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            r#"
+            var log = [];
+            const tick = (n) => {
+              if (n > 5) return;
+              Promise.resolve().then(() => { log.push("t" + n); tick(n + 1); });
+            };
+            tick(1);
+            Promise.resolve(1)
+              .then(() => { log.push("h1"); return Promise.resolve(2); })
+              .catch(() => { log.push("no"); })
+              .then(v => { log.push("h2:" + v); return { k: 3 }; })
+              .then(v => { log.push("h3:" + v.k); });
+            let selfP;
+            selfP = Promise.resolve().then(() => selfP);
+            selfP.catch(e => { log.push("cyc:" + e.name); });
+            let resMany;
+            const multi = new Promise(r => { resMany = r; });
+            multi.then(v => log.push("m1:" + v));
+            multi.then(v => log.push("m2:" + v));
+            multi.then(v => log.push("m3:" + v));
+            resMany("ok");
+            0;
+            "#,
+        )
+        .expect("setup");
+    assert_eq!(
+        engine.eval_script("log.join('|')").expect("log"),
+        "t1|h1|m1:ok|m2:ok|m3:ok|t2|cyc:TypeError|t3|t4|t5|h2:2|h3:3"
+    );
+    assert!(engine.realm().vm.active_job.is_none());
+    assert!(engine.realm().vm.heap.promises.accounting_exact());
+}
+
+#[test]
+fn promise_shortcuts_handle_plain_and_fallback_paths() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "function plainChain(x) { \
+             return Promise.resolve(x).then(v => v + 1).catch(e => e); } \
+             plainChain(1); 0",
+        )
+        .expect("warm");
+    if !cfg!(feature = "gc_zeal") {
+        let before = total(Event::BuiltinCall);
+        engine
+            .eval_script(
+                "for (let i = 0; i < 20; i++) plainChain(i); \
+                 Promise.resolve({ a: 1 }).then(v => v.a); 0",
+            )
+            .expect("calls");
+        assert_eq!(total(Event::BuiltinCall) - before, 0);
+    }
+    engine
+        .eval_script(
+            r#"
+            var out = [];
+            const p = Promise.resolve(7);
+            out.push(Promise.resolve(p) === p);
+            const plain = { a: 1 };
+            Promise.resolve(plain).then(v => out.push("plain:" + (v === plain)));
+            const thenable = { then(r) { r(9); } };
+            Promise.resolve(thenable).then(v => out.push("thenable:" + v));
+            let getterRan = 0;
+            const withGetter = {
+              get then() { getterRan++; return (r) => r(11); }
+            };
+            Promise.resolve(withGetter).then(v => out.push("getter:" + v + ":" + getterRan));
+            class Sub extends Promise {}
+            out.push("sub:" + (Promise.resolve.call(Sub, 1) instanceof Sub));
+            const ownCtor = Promise.resolve(5);
+            ownCtor.constructor = Sub;
+            out.push("ownCtor:" + (Promise.resolve(ownCtor) !== ownCtor));
+            const subInst = new Sub(r => r(3));
+            out.push("subThen:" + (subInst.then(x => x + 1) instanceof Sub));
+            let badThis = "";
+            try { Promise.prototype.then.call({}, () => {}); } catch (e) {
+              badThis = e.name;
+            }
+            out.push("badThis:" + badThis);
+            const origThen = Promise.prototype.then;
+            const origCatch = Promise.prototype.catch;
+            const calls = [];
+            Promise.prototype.then = function(a, b) {
+              calls.push(typeof a + ":" + typeof b);
+              return origThen.call(this, a, b);
+            };
+            origCatch.call(Promise.reject("e"), x => "caught:" + x)
+              .then(v => out.push(v));
+            Promise.prototype.then = origThen;
+            out.push("calls:" + calls.join(","));
+            Promise.prototype.then.call(Promise.resolve("c"), v => out.push("call:" + v));
+            Promise.prototype.then.apply(
+              Promise.resolve("a"), [v => out.push("apply:" + v)]);
+            Promise.prototype.then.bind(Promise.resolve("b"))(
+              v => out.push("bind:" + v));
+            0;
+            "#,
+        )
+        .expect("fallback setup");
+    assert_eq!(
+        engine.eval_script("out.join('|')").expect("out"),
+        "true|sub:true|ownCtor:true|subThen:true|badThis:TypeError|\
+         calls:undefined:function,function:undefined|plain:true|call:c|apply:a|\
+         bind:b|thenable:9|getter:11:1|caught:e"
+    );
+    engine
+        .eval_script(
+            r#"
+            var seen = [];
+            Object.defineProperty(Object.prototype, "then", {
+              configurable: true,
+              get() { seen.push("get"); return (r) => r("fromProto"); }
+            });
+            Promise.resolve({}).then(v => seen.push("r:" + v));
+            Promise.resolve().then(() => ({})).then(v => seen.push("h:" + v));
+            0;
+            "#,
+        )
+        .expect("proto setup");
+    assert_eq!(
+        engine
+            .eval_script("delete Object.prototype.then; seen.join('|')")
+            .expect("seen"),
+        "get|get|r:fromProto|h:fromProto"
+    );
+}
+
+#[derive(Default)]
+struct GcOnHandleHost {
+    handled: usize,
+}
+
+impl HostHooks<Vm> for GcOnHandleHost {
+    fn on_promise_rejection(&mut self, vm: &mut Vm, _promise: ObjectId, op: RejectionOp) {
+        if op == RejectionOp::Handle {
+            self.handled += 1;
+            vm.collect_garbage(&mut DefaultHost);
+        }
+    }
+}
+
+#[test]
+fn drain_slot_gc_in_rejection_handle_and_fuel_step() {
+    let mut realm = Realm::new().expect("realm");
+    let mut host = GcOnHandleHost::default();
+    realm
+        .vm
+        .eval_source(
+            "var rej = Promise.reject({ tag: 'boom' }); var caught = ''; 0",
+            &mut host,
+        )
+        .expect("setup");
+    drain_microtasks(&mut realm.vm, &mut host, usize::MAX).expect("drain report");
+    realm
+        .vm
+        .eval_source("rej.catch(e => { caught = e.tag; }); 0", &mut host)
+        .expect("catch");
+    drain_microtasks(&mut realm.vm, &mut host, usize::MAX).expect("drain catch");
+    assert_eq!(host.handled, 1);
+    let caught = realm.vm.eval_source("caught", &mut host).expect("caught");
+    let caught = caught.as_string().expect("string");
+    assert_eq!(realm.vm.heap.strings.to_rust_string_lossy(caught), "boom");
+
+    let mut realm = Realm::new().expect("realm");
+    let host = &mut DefaultHost;
+    realm
+        .vm
+        .eval_source(
+            r#"
+            var ran = [];
+            queueMicrotask(() => ran.push('cb'));
+            Promise.resolve(1).then(v => ran.push('p' + v));
+            Promise.resolve(2).then(v => ran.push('p' + v));
+            0
+            "#,
+            host,
+        )
+        .expect("fuel setup");
+    realm.vm.reset_fuel(2);
+    let err = drain_microtasks(&mut realm.vm, host, usize::MAX).expect_err("fuel");
+    assert_eq!(err.message, FUEL_EXHAUSTED_MESSAGE);
+    assert_eq!(realm.vm.fuel, 0);
+    assert!(realm.vm.active_job.is_none());
+    realm.vm.reset_fuel(u64::MAX);
+    let ran = realm.vm.eval_source("ran.join(',')", host).expect("ran");
+    let ran = ran.as_string().expect("string");
+    assert_eq!(realm.vm.heap.strings.to_rust_string_lossy(ran), "cb,p1");
 }

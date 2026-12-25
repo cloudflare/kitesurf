@@ -139,11 +139,7 @@ pub(super) fn compare_values(
     right: Value,
 ) -> Option<bool> {
     match test {
-        CompareTest::StrictEq => match strict_eq_fast(left, right) {
-            Some(equal) => Some(equal),
-            None if left.is_string() && right.is_string() => None,
-            None => Some(ops::strict_eq_value(vm, left, right)),
-        },
+        CompareTest::StrictEq => strict_eq_fast(left, right),
         CompareTest::LooseEq => super::fast_ops::loose_eq_fast(vm, left, right),
         CompareTest::Lt => compare_fast(Opcode::Lt, left, right),
         CompareTest::Le => compare_fast(Opcode::Le, left, right),
@@ -254,14 +250,14 @@ impl FuelCharge {
 pub(super) fn find_clause(vm: &mut Vm, first: u32, mask: u32, value: Value) -> u32 {
     // The interpreter keeps the running code resident, so this read does not fail in practice.
     if let Some(frame) = vm.top_frame().copied()
-        && vm.load_chunk(frame.chunk).is_err()
+        && vm.load_chunk(frame.chunk()).is_err()
     {
         return u32::MAX;
     }
     let consts = vm
         .top_frame()
-        .and_then(|frame| vm.chunks.get(frame.chunk)?.as_resident())
-        .map_or(&[] as &[Value], |body| body.consts.as_slice());
+        .and_then(|frame| vm.chunks.get(frame.chunk())?.as_resident())
+        .map_or(&[] as &[Value], |body| &body.consts);
     let slots = consts
         .get(first as usize..=(first + mask) as usize)
         .unwrap_or(&[]);

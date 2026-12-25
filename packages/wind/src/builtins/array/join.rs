@@ -7,7 +7,7 @@
 
 use crate::heap::{Heap, ObjectKind};
 use crate::string::{Text, TextBuilder};
-use crate::value::{ObjectId, ShapeId, StringId, Value};
+use crate::value::{ElementsId, ObjectId, ShapeId, StringId, Value};
 use crate::vm::{ELEMENT_ACCESS_WORK, Vm};
 
 /// Work a dense run does before returning to be charged, so a join overruns its fuel by at
@@ -53,54 +53,70 @@ pub(super) fn push_dense_run(
 const SHORT_ARRAY: u32 = 64;
 
 /// Joins a short array of strings and numbers, which needs no roots because it creates nothing
-/// but the result. `None` has done nothing, and leaves the rest to the complete function.
+/// but the result. `Value::EMPTY` leaves the rest to the complete function.
 #[inline(never)]
-pub(crate) fn join_plain(vm: &mut Vm, array: Value, separator: Value) -> Option<Value> {
-    let id = array.as_object()?;
-    let header = vm.heap.header(id);
-    if header.kind != ObjectKind::Array || header.shape != ShapeId::DENSE_ARRAY {
-        return None;
-    }
-    let Some(elements) = header.elements else {
-        return (separator.is_undefined() || separator.is_string())
-            .then_some(Value::from_string(StringId::EMPTY));
+pub(crate) fn join_plain(vm: &mut Vm, array: Value, separator: Value) -> Value {
+    let Some(id) = array.as_object() else {
+        return Value::EMPTY;
     };
-    let kind = vm.heap.elements.get(elements)?;
+    let Some((word0, word1, word3)) = vm.heap.array_header_words(id) else {
+        return Value::EMPTY;
+    };
+    if ((word3 >> 16) & 0xFF) != ObjectKind::Array as u64 || word0 as u32 != ShapeId::DENSE_ARRAY.0
+    {
+        return Value::EMPTY;
+    }
+    let Some(elements) = ElementsId::from_raw(word1 as u32) else {
+        return if separator.is_undefined() || separator.is_string() {
+            Value::from_string(StringId::EMPTY)
+        } else {
+            Value::EMPTY
+        };
+    };
+    let Some(kind) = vm.heap.elements.get(elements) else {
+        return Value::EMPTY;
+    };
     let len = kind.len();
     if len > SHORT_ARRAY {
-        return None;
+        return Value::EMPTY;
     }
     if let Some((result, written)) = vm.heap.strings.join_short_ascii(kind, separator) {
         if vm.fuel != u64::MAX {
             let work = u64::from(len) * ELEMENT_ACCESS_WORK + written as u64;
-            vm.charge_work(work).ok()?;
+            if vm.charge_work(work).is_err() {
+                return Value::EMPTY;
+            }
         }
-        return Some(Value::from_string(result));
+        return Value::from_string(result);
     }
     join_plain_builder(vm, id, len, separator)
 }
 
 #[inline(never)]
-fn join_plain_builder(vm: &mut Vm, id: ObjectId, len: u32, separator: Value) -> Option<Value> {
+fn join_plain_builder(vm: &mut Vm, id: ObjectId, len: u32, separator: Value) -> Value {
     let separator = if separator.is_undefined() {
         COMMA
     } else {
-        vm.heap.strings.text(separator.as_string()?)?
+        let Some(text) = separator.as_string().and_then(|s| vm.heap.strings.text(s)) else {
+            return Value::EMPTY;
+        };
+        text
     };
     let len = u64::from(len);
     let mut out = TextBuilder::default();
     let (end, work) = push_dense_run(&vm.heap, id, 0, len, separator, &mut out);
     if end != len {
-        return None;
+        return Value::EMPTY;
     }
-    if vm.fuel != u64::MAX {
-        vm.charge_work(work).ok()?;
+    if vm.fuel != u64::MAX && vm.charge_work(work).is_err() {
+        return Value::EMPTY;
     }
-    Some(Value::from_string(out.finish(&mut vm.heap.strings)))
+    Value::from_string(out.finish(&mut vm.heap.strings))
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::counters::{Event, total};
     use crate::{Engine, eval_fresh};
 
     fn eval(source: &str) -> String {
@@ -148,6 +164,22 @@ mod tests {
         let deep = "(function(){var s=''; for(var i=0;i<200;i++) s+='ab'; \
                     return [s,s].join('-')})()";
         assert_eq!(eval(deep), format!("{0}-{0}", "ab".repeat(200)));
+    }
+
+    #[test]
+    fn nested_and_cyclic_arrays_match_v8() {
+        for depth in [50, 200] {
+            let source = format!(
+                "let a = 1; for (let i = 0; i < {depth}; i++) a = [a]; \
+                 [a.join(), a.toString(), String(a), `${{a}}`, '' + a, a + ''].join('|')"
+            );
+            assert_eq!(eval(&source), "1|1|1|1|1|1", "depth {depth}");
+        }
+        let cyclic = "let a = []; a.push(a); \
+                      [a.join(), a.toString(), String(a), `${a}`, '' + a].join('|')";
+        assert_eq!(eval(cyclic), "||||");
+        let mutual = "let a = [1], b = [2, a]; a.push(b); a.join()";
+        assert_eq!(eval(mutual), "1,2,");
     }
 
     #[test]
@@ -301,5 +333,67 @@ mod tests {
         assert_eq!(numbers, ("1339".to_owned(), 10_000 - 116));
         let exhausted = fuel_after(&mut engine, 100, "a.join('ab')");
         assert_eq!(exhausted, ("InternalError".to_owned(), 0));
+    }
+
+    #[test]
+    fn inline_lists_and_byte_sep_join_match_v8() {
+        let source = r#"(function() {
+            const a = [
+                [1, 2, 3].join(),
+                [1, 2, 3].join("-"),
+                [1, 2, 3].join(""),
+                [1, 2, 3].join(", "),
+                [1, 2, 3].join("–"),
+                [1000000, 2000000, 3000000].join(","),
+            ].join("|");
+            let sepErr = "none";
+            try { ["a"].join({ toString() { throw "sep"; } }); } catch (e) { sepErr = e; }
+            const b = [
+                ["x"].join(","),
+                ["long string over 14"].join(","),
+                ["é"].join(","),
+                [""].join(","),
+                [null].join(","),
+                [undefined].join(","),
+                [true].join(","),
+                [false].join(","),
+                [1.5].join(","),
+                [{ toString() { return "o"; } }].join(","),
+                sepErr,
+            ].join("|");
+            Array.prototype[1] = "P";
+            const holeMid = ["a", , "b"].join(",");
+            delete Array.prototype[1];
+            const c = [
+                ["a", "", "b"].join(","),
+                ["", null, undefined, "x"].join(","),
+                ["a", "bc", "def", "g"].join("-"),
+                ["abcd", "efgh", "ijkl", "m"].join(","),
+                holeMid,
+            ].join("|");
+            return a + " || " + b + " || " + c;
+        })()"#;
+        assert_eq!(
+            eval(source),
+            "1,2,3|1-2-3|123|1, 2, 3|1–2–3|1000000,2000000,3000000 || \
+             x|long string over 14|é||||true|false|1.5|o|sep || \
+             a,,b|,,,x|a-bc-def-g|abcd,efgh,ijkl,m|a,P,b"
+        );
+        if !cfg!(feature = "gc_zeal") {
+            let mut engine = Engine::new().expect("engine");
+            engine
+                .eval_script("var s = ['a', 'b', 'c', 'd'], n = [1, 2, 3], u = ['only'];")
+                .expect("setup");
+            let before = total(Event::BuiltinCall);
+            let out = engine
+                .eval_script(
+                    "(function() { let sum = 0; for (let i = 0; i < 10; i++) { \
+                     sum += s.join(',').length + n.join('-').length + u.join(',').length; \
+                     } return sum; })()",
+                )
+                .expect("loop");
+            assert_eq!(out, "160");
+            assert_eq!(total(Event::BuiltinCall) - before, 0);
+        }
     }
 }

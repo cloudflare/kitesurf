@@ -10,22 +10,16 @@ use super::StringArena;
 use crate::value::StringId;
 
 pub(super) const MAX_LEN: usize = 7;
-const CACHE_BITS: u32 = 10;
+const CACHE_BITS: u32 = 12;
 const CACHE_LEN: usize = 1 << CACHE_BITS;
+const ID_WORDS: usize = CACHE_LEN / 2;
+const TABLE_WORDS: usize = CACHE_LEN + ID_WORDS;
 const HASH_MUL: u64 = 0x9E37_79B1_85EB_CA87;
 
-/// Two-way set-associative table of packed `(len, bytes)` keys to live `StringId`s.
-/// Fixed-size heap arrays avoid padding, stack copies, and runtime bounds checks.
-#[derive(Debug)]
-struct ShortCache {
-    keys: Box<[u64; CACHE_LEN]>,
-    ids: Box<[StringId; CACHE_LEN]>,
-}
-
-/// Optional heap slot that resets to empty on clone so snapshots copy zero cache bytes.
-/// Entries are never traced as roots and are cleared whenever a sweep frees strings.
+/// Flat four-way set-associative table: `[0..CACHE_LEN]` keys, `[CACHE_LEN..]` packed id pairs.
+/// One heap block avoids two pointer chases per hit and keeps snapshots empty on clone.
 #[derive(Debug, Default)]
-pub(super) struct ShortCacheSlot(Option<Box<ShortCache>>);
+pub(super) struct ShortCacheSlot(Option<Box<[u64; TABLE_WORDS]>>);
 
 impl Clone for ShortCacheSlot {
     fn clone(&self) -> Self {
@@ -43,26 +37,112 @@ fn pack_key(buf: &[u8; SHORT_JOIN_MAX], len: usize) -> u64 {
 }
 
 #[inline(always)]
-fn slot_index(key: u64) -> usize {
-    (key.wrapping_mul(HASH_MUL) >> (64 - CACHE_BITS)) as usize
+fn set_base(key: u64) -> usize {
+    ((key.wrapping_mul(HASH_MUL) >> (64 - CACHE_BITS)) as usize) & (CACHE_LEN - 4)
 }
 
-fn boxed_array<T: Copy>(value: T) -> Option<Box<[T; CACHE_LEN]>> {
-    vec![value; CACHE_LEN].into_boxed_slice().try_into().ok()
+#[inline(always)]
+fn read_id(table: &[u64; TABLE_WORDS], slot: usize) -> StringId {
+    let word = table[CACHE_LEN + (slot >> 1)];
+    StringId((word >> ((slot & 1) << 5)) as u32)
+}
+
+#[inline(always)]
+fn write_id(table: &mut [u64; TABLE_WORDS], slot: usize, id: StringId) {
+    let word = &mut table[CACHE_LEN + (slot >> 1)];
+    if slot & 1 == 0 {
+        *word = (*word & (u64::from(u32::MAX) << 32)) | u64::from(id.0);
+    } else {
+        *word = (*word & u64::from(u32::MAX)) | (u64::from(id.0) << 32);
+    }
+}
+
+#[inline(always)]
+fn clear_id(table: &mut [u64; TABLE_WORDS], slot: usize) {
+    let word = &mut table[CACHE_LEN + (slot >> 1)];
+    let mask = if slot & 1 == 0 {
+        u64::from(u32::MAX) << 32
+    } else {
+        u64::from(u32::MAX)
+    };
+    *word &= mask;
+}
+
+#[inline(always)]
+fn probe_outer_ways(table: &mut [u64; TABLE_WORDS], base: usize, key: u64) -> Option<StringId> {
+    let base = base & (CACHE_LEN - 4);
+    let hit = if table[base | 2] == key {
+        base | 2
+    } else if table[base | 3] == key {
+        base | 3
+    } else {
+        return None;
+    };
+    let id = read_id(table, hit);
+    let old_id = read_id(table, base);
+    table.swap(base, hit);
+    write_id(table, base, id);
+    write_id(table, hit, old_id);
+    Some(id)
 }
 
 #[cold]
 #[inline(never)]
-fn alloc_cache() -> Option<Box<ShortCache>> {
-    Some(Box::new(ShortCache {
-        keys: boxed_array(0u64)?,
-        ids: boxed_array(StringId::EMPTY)?,
-    }))
+fn alloc_table() -> Option<Box<[u64; TABLE_WORDS]>> {
+    vec![0u64; TABLE_WORDS].into_boxed_slice().try_into().ok()
 }
 
 impl StringArena {
-    /// Returns a cached live string for `buf[..len]` (`2..=7` zero-padded ASCII bytes),
-    /// keeping the cache-hit probe inline while leaving allocation on the cold miss path.
+    #[inline]
+    pub(crate) fn intern_short_ascii(&mut self, bytes: &[u8]) -> StringId {
+        debug_assert!((2..=MAX_LEN).contains(&bytes.len()) && bytes.is_ascii());
+        let mut buf = [0u8; SHORT_JOIN_MAX];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        self.intern_short_cached(&buf, bytes.len())
+    }
+
+    /// Probes ways 0 and 1 by pre-packed key without a stack buffer; misses check ways 2 and 3.
+    /// Keeps hot match-slice lookups free of `memory.copy` and shadow-stack spills.
+    #[inline(always)]
+    pub(crate) fn probe_short_key(&self, key: u64) -> Option<StringId> {
+        let base = set_base(key);
+        let table = self.short_cache.0.as_deref()?;
+        let id_word = if table[base] == key {
+            table[CACHE_LEN + (base >> 1)]
+        } else if table[base | 1] == key {
+            table[CACHE_LEN + (base >> 1)] >> 32
+        } else {
+            return None;
+        };
+        Some(StringId(id_word as u32))
+    }
+
+    /// Checks ways 2 and 3 for `key`, or delegates decoding and insertion to a cold helper.
+    /// Keeping the stack decode buffer out-of-line avoids shadow-stack stores on way-2/3 hits.
+    #[inline(never)]
+    pub(crate) fn intern_short_key_miss(&mut self, key: u64) -> StringId {
+        let base = set_base(key);
+        if let Some(table) = self.short_cache.0.as_deref_mut()
+            && let Some(id) = probe_outer_ways(table, base, key)
+        {
+            return id;
+        }
+        self.intern_short_key_insert(key, base)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn intern_short_key_insert(&mut self, key: u64, base: usize) -> StringId {
+        let raw = key.to_le_bytes();
+        let len = usize::from(raw[0]);
+        debug_assert!((2..=MAX_LEN).contains(&len));
+        let mut buf = [0u8; SHORT_JOIN_MAX];
+        buf[..len].copy_from_slice(&raw[1..1 + len]);
+        self.intern_short_insert(&buf, len, key, base)
+    }
+
+    /// Returns a cached live string for `buf[..len]` (`2..=7` zero-padded ASCII bytes).
+    /// Probes ways 0 and 1 inline while leaving ways 2 and 3 and allocation on the cold path.
     #[inline(always)]
     pub(super) fn intern_short_cached(
         &mut self,
@@ -70,54 +150,87 @@ impl StringArena {
         len: usize,
     ) -> StringId {
         let key = pack_key(buf, len);
-        let idx = slot_index(key);
-        if let Some(cache) = self.short_cache.0.as_deref() {
-            if cache.keys[idx] == key {
-                return cache.ids[idx];
+        let base = set_base(key);
+        if let Some(table) = self.short_cache.0.as_deref() {
+            if table[base] == key {
+                return StringId(table[CACHE_LEN + (base >> 1)] as u32);
             }
-            let alt = idx ^ 1;
-            if cache.keys[alt] == key {
-                return cache.ids[alt];
+            if table[base | 1] == key {
+                return StringId((table[CACHE_LEN + (base >> 1)] >> 32) as u32);
             }
         }
-        self.intern_short_miss(buf, len, key, idx)
+        self.intern_short_miss(buf, len, key)
+    }
+
+    #[inline(never)]
+    fn intern_short_miss(&mut self, buf: &[u8; SHORT_JOIN_MAX], len: usize, key: u64) -> StringId {
+        let base = set_base(key);
+        if let Some(table) = self.short_cache.0.as_deref_mut()
+            && let Some(id) = probe_outer_ways(table, base, key)
+        {
+            return id;
+        }
+        self.intern_short_insert(buf, len, key, base)
     }
 
     #[cold]
     #[inline(never)]
-    fn intern_short_miss(
+    fn intern_short_insert(
         &mut self,
         buf: &[u8; SHORT_JOIN_MAX],
         len: usize,
         key: u64,
-        idx: usize,
+        base: usize,
     ) -> StringId {
         let id = self.intern_latin1(&buf[..len]);
         if self.short_cache.0.is_none() {
-            self.short_cache.0 = alloc_cache();
+            self.short_cache.0 = alloc_table();
         }
-        if let Some(cache) = self.short_cache.0.as_deref_mut() {
-            let alt = idx ^ 1;
-            cache.keys[alt] = cache.keys[idx];
-            cache.ids[alt] = cache.ids[idx];
-            cache.keys[idx] = key;
-            cache.ids[idx] = id;
+        if let Some(table) = self.short_cache.0.as_deref_mut() {
+            let base = base & (CACHE_LEN - 4);
+            table[base | 3] = table[base | 2];
+            table[base | 2] = table[base | 1];
+            table[base | 1] = table[base];
+            table[base] = key;
+            let id_idx = CACHE_LEN + (base >> 1);
+            let pair01 = table[id_idx];
+            let pair23 = table[id_idx + 1];
+            table[id_idx + 1] = (pair01 >> 32) | (pair23 << 32);
+            table[id_idx] = u64::from(id.0) | (pair01 << 32);
         }
         id
+    }
+
+    #[optimize(size)]
+    pub(super) fn prune_dead_short_cache(&mut self) {
+        let Some(table) = self.short_cache.0.as_deref_mut() else {
+            return;
+        };
+        let dynamic = &self.dynamic;
+        for slot in 0..CACHE_LEN {
+            if table[slot] != 0
+                && Self::raw(read_id(table, slot)).is_none_or(|raw| !dynamic.is_clean(raw))
+            {
+                table[slot] = 0;
+                clear_id(table, slot);
+            }
+        }
     }
 
     /// Clears entries whose string was freed during sweep so no stale id can be returned.
     /// Live entries survive across collections and keep their cached property atom.
     #[optimize(size)]
     pub(super) fn prune_short_cache(&mut self) {
-        let Some(cache) = self.short_cache.0.as_deref_mut() else {
+        let Some(table) = self.short_cache.0.as_deref_mut() else {
             return;
         };
         let dynamic = &self.dynamic;
-        for (key, id) in cache.keys.iter_mut().zip(cache.ids.iter_mut()) {
-            if *key != 0 && Self::raw(*id).is_none_or(|raw| dynamic.get_raw(raw).is_none()) {
-                *key = 0;
-                *id = StringId::EMPTY;
+        for slot in 0..CACHE_LEN {
+            if table[slot] != 0
+                && Self::raw(read_id(table, slot)).is_none_or(|raw| dynamic.get_raw(raw).is_none())
+            {
+                table[slot] = 0;
+                clear_id(table, slot);
             }
         }
     }
@@ -227,6 +340,49 @@ mod tests {
     }
 
     #[test]
+    fn slice_match_cached_reuses_atoms_and_respects_ascii_and_gc() {
+        let mut arena = StringArena::new();
+        let ascii = arena.intern_str("ab cd ef");
+        let latin = arena.intern_str("\u{00e9}\u{00ff}ab");
+        let single = arena.slice_match_cached(ascii, 0, 1);
+        assert_eq!(single, StringId(1 + u32::from(b'a')));
+        assert!(!single.is_gc_managed());
+        let latin_single = arena.slice_match_cached(latin, 0, 1);
+        assert!(latin_single.is_gc_managed());
+        assert_eq!(arena.to_rust_string_lossy(latin_single), "\u{00e9}");
+        let first_ab = arena.slice_match_cached(latin, 2, 4);
+        let second_ab = arena.slice_match_cached(latin, 2, 4);
+        assert_eq!(arena.to_rust_string_lossy(first_ab), "ab");
+        assert_ne!(second_ab, first_ab);
+
+        let mut arena = StringArena::new();
+        let ascii = arena.intern_str("ab cd ef");
+        let s1 = arena.slice_match_cached(ascii, 0, 2);
+        arena.remember_key(s1, Atom(701));
+        let s2 = arena.slice_match_cached(ascii, 0, 2);
+        assert_eq!(s2, s1);
+        assert_eq!(arena.key_atom(s2), Some(Atom(701)));
+        arena.dynamic.begin_collection(false, |_, _| {});
+        arena.settle(ascii);
+        assert_eq!(arena.sweep(false, drop), 1);
+        let reused = arena.intern_str("other");
+        assert_eq!(reused, s1);
+        let s3 = arena.slice_match_cached(ascii, 0, 2);
+        assert_ne!(s3, reused);
+        assert_eq!(arena.to_rust_string_lossy(s3), "ab");
+
+        let mut arena = StringArena::new();
+        let ascii = arena.intern_str("xy zz");
+        let dead = arena.slice_match_cached(ascii, 0, 2);
+        arena.dynamic.begin_collection(true, |_, _| {});
+        arena.settle(ascii);
+        arena.prune_dead_short_cache();
+        let fresh = arena.slice_match_cached(ascii, 0, 2);
+        assert_ne!(fresh, dead);
+        assert_eq!(arena.to_rust_string_lossy(fresh), "xy");
+    }
+
+    #[test]
     fn short_cache_prunes_swept_strings_and_resets_on_clone() {
         let mut arena = StringArena::new();
         let k = Value::from_string(arena.intern_str("k"));
@@ -266,6 +422,27 @@ mod tests {
     }
 
     #[test]
+    fn probe_short_key_and_intern_short_key_miss_reuse_live_atoms() {
+        let mut arena = StringArena::new();
+        let key = 2u64 | (u64::from(b'a') << 8) | (u64::from(b'b') << 16);
+        assert_eq!(arena.probe_short_key(key), None);
+        let id = arena.intern_short_key_miss(key);
+        assert_eq!(arena.to_rust_string_lossy(id), "ab");
+        arena.remember_key(id, Atom(712));
+        assert_eq!(arena.probe_short_key(key), Some(id));
+        assert_eq!(arena.key_atom(id), Some(Atom(712)));
+
+        arena.dynamic.begin_collection(false, |_, _| {});
+        assert_eq!(arena.sweep(false, drop), 1);
+        let reused = arena.intern_str("other");
+        assert_eq!(reused, id);
+        assert_eq!(arena.probe_short_key(key), None);
+        let fresh = arena.intern_short_key_miss(key);
+        assert_ne!(fresh, reused);
+        assert_eq!(arena.to_rust_string_lossy(fresh), "ab");
+    }
+
+    #[test]
     fn computed_dictionary_keys_survive_allocation_and_gc() {
         let source = "const o = {};
             for (let i = 0; i < 200; i++) o['k' + i] = i;
@@ -280,5 +457,89 @@ mod tests {
             crate::eval_fresh(source).as_deref(),
             Ok("199000,false,,199,k199")
         );
+    }
+
+    fn find_five_same_set_keys() -> Vec<u64> {
+        let mut keys = Vec::new();
+        let mut target_base = None;
+        'outer: for a in b'a'..=b'z' {
+            for b in b'a'..=b'z' {
+                for c in b'0'..=b'9' {
+                    let key =
+                        3u64 | (u64::from(a) << 8) | (u64::from(b) << 16) | (u64::from(c) << 24);
+                    let base = set_base(key);
+                    if target_base.is_none() {
+                        target_base = Some(base);
+                        keys.push(key);
+                    } else if target_base == Some(base) && keys.len() < 5 {
+                        keys.push(key);
+                    }
+                    if keys.len() == 5 {
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        keys
+    }
+
+    #[test]
+    fn four_way_sets_handle_promotion_eviction_and_packed_gc_pruning() {
+        let mut arena = StringArena::new();
+        let keys = find_five_same_set_keys();
+        assert_eq!(keys.len(), 5);
+
+        let mut ids = [StringId::EMPTY; 4];
+        for i in 0..4 {
+            ids[i] = arena.intern_short_key_miss(keys[i]);
+            arena.remember_key(ids[i], Atom(800 + i as u32));
+        }
+        assert_eq!(arena.probe_short_key(keys[3]), Some(ids[3]));
+        assert_eq!(arena.probe_short_key(keys[2]), Some(ids[2]));
+        assert_eq!(arena.probe_short_key(keys[1]), None);
+        assert_eq!(arena.probe_short_key(keys[0]), None);
+
+        let promoted0 = arena.intern_short_key_miss(keys[0]);
+        assert_eq!(promoted0, ids[0]);
+        assert_eq!(arena.key_atom(promoted0), Some(Atom(800)));
+        assert_eq!(arena.probe_short_key(keys[0]), Some(ids[0]));
+
+        let promoted1 = arena.intern_short_key_miss(keys[1]);
+        assert_eq!(promoted1, ids[1]);
+        assert_eq!(arena.key_atom(promoted1), Some(Atom(801)));
+        assert_eq!(arena.probe_short_key(keys[1]), Some(ids[1]));
+
+        let fifth = arena.intern_short_key_miss(keys[4]);
+        assert_eq!(arena.probe_short_key(keys[4]), Some(fifth));
+
+        arena.dynamic.begin_collection(false, |_, _| {});
+        arena.settle(ids[1]);
+        arena.settle(ids[0]);
+        arena.settle(ids[2]);
+        assert!(arena.sweep(false, drop) >= 1);
+        assert_eq!(arena.probe_short_key(keys[4]), None);
+        assert_eq!(arena.probe_short_key(keys[1]), Some(ids[1]));
+        assert_eq!(arena.key_atom(ids[1]), Some(Atom(801)));
+        assert_eq!(arena.intern_short_key_miss(keys[0]), ids[0]);
+        assert_eq!(arena.intern_short_key_miss(keys[2]), ids[2]);
+    }
+
+    #[test]
+    fn dictionary_two_hundred_keys_reuse_without_ping_pong_evictions() {
+        let mut arena = StringArena::new();
+        let k = Value::from_string(arena.intern_str("k"));
+        let mut ids = Vec::with_capacity(200);
+        for i in 0..200 {
+            let id = join(&mut arena, k, Value::from_i32(i));
+            arena.remember_key(id, Atom(1000 + i as u32));
+            ids.push(id);
+        }
+        let live_after_build = arena.iter_dynamic().count();
+        for (i, &expected) in ids.iter().enumerate() {
+            let again = join(&mut arena, k, Value::from_i32(i as i32));
+            assert_eq!(again, expected);
+            assert_eq!(arena.key_atom(again), Some(Atom(1000 + i as u32)));
+        }
+        assert_eq!(arena.iter_dynamic().count(), live_after_build);
     }
 }

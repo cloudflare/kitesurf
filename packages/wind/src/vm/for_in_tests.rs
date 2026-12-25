@@ -196,11 +196,12 @@ fn loops_over_objects_of_one_shape_share_their_list() {
             "times(50, (i) => { var o = { x: 1 }; o[i] = i; o.y = 2; return o })",
             "49xy",
         ),
-        ("times(50, () => ({}))", ""),
     ] {
         let (result, lists) = lists_needed(setup, script);
         assert_eq!((result.as_str(), lists), (expected, 1), "{script}");
     }
+    let (result, lists) = lists_needed(setup, "times(50, () => ({}))");
+    assert_eq!((result.as_str(), lists), ("", 0));
     let changing = "times(3, (i) => { P.prototype['p' + i] = i; return new P(1) })";
     let (result, lists) = lists_needed(setup, changing);
     assert_eq!((result.as_str(), lists), ("nmp0p1p2", 3));
@@ -596,4 +597,91 @@ fn for_in_hint_is_invalidated_across_gc() {
             .expect("after gc"),
         "11,second,22,true,11,22"
     );
+}
+
+#[test]
+fn for_in_state_survives_young_gc_and_updates_cursor_cleanly() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "var warm = { a: 1, b: 2, c: 3 };
+             for (var k in warm) { }
+             var o1 = { a: 10, b: 20, c: 30 };
+             function* g(o) { for (const k in o) yield k + ':' + o[k]; }
+             var o2 = { a: 1, b: 2 };
+             o2[0] = 99;
+             var it1 = g(o1), it2 = g(o2);",
+        )
+        .expect("setup");
+    assert_eq!(engine.eval_script("it1.next().value").expect("it1"), "a:10");
+    assert_eq!(engine.eval_script("it2.next().value").expect("it2"), "0:99");
+    engine.realm_mut().vm.collect_young(&mut crate::DefaultHost);
+    assert_eq!(engine.eval_script("it1.next().value").expect("it1"), "b:20");
+    assert_eq!(engine.eval_script("it2.next().value").expect("it2"), "a:1");
+    engine.realm_mut().vm.collect_young(&mut crate::DefaultHost);
+    assert_eq!(engine.eval_script("it1.next().value").expect("it1"), "c:30");
+    assert_eq!(engine.eval_script("it1.next().done").expect("it1"), "true");
+    assert_eq!(engine.eval_script("it2.next().value").expect("it2"), "b:2");
+    assert_eq!(engine.eval_script("it2.next().done").expect("it2"), "true");
+}
+
+#[test]
+fn for_in_cached_list_respects_proto_elements_and_releases_state_on_exit() {
+    let source = r#"
+        (() => {
+          const o = { a: 1, b: 2, c: 3 };
+          function run(x) {
+            const r = [];
+            for (const k in x) r.push(k + ":" + x[k]);
+            return r.join(",");
+          }
+          const r1 = run(o);
+          const r2 = run(o);
+          Object.prototype[0] = "z";
+          const r3 = run(o);
+          delete Object.prototype[0];
+          const r4 = run(o);
+          let stopped = "";
+          for (const k in o) { stopped += k; if (k === "b") break; }
+          return [r1, r2, r3, r4, stopped].join("|");
+        })()
+    "#;
+    assert_eq!(
+        eval(source),
+        "a:1,b:2,c:3|a:1,b:2,c:3|a:1,b:2,c:3,0:z|a:1,b:2,c:3|ab"
+    );
+    let mut engine = Engine::new().expect("engine");
+    let setup = "var o = { a: 1, b: 2, c: 3 };
+        function run(n) {
+            var s = 0;
+            for (var i = 0; i < n; i++) {
+                for (var k in o) s += o[k];
+                for (var k in o) { if (k === 'b') break }
+            }
+            return s;
+        }
+        run(20); 0";
+    let before = live_after(&mut engine, setup);
+    let after = live_after(&mut engine, "run(300); 0");
+    assert!(after <= before, "{before} then {after}");
+}
+
+#[test]
+fn for_in_empty_nullish_and_proto_mutations() {
+    let source = r#"
+        (() => {
+          function keys(o) { const r = []; for (var k in o) r.push(k); return r.join(","); }
+          const out = [keys({}), keys(Object.create(null)), keys(null), keys(undefined)];
+          Object.prototype.extra = 1;
+          out.push(keys({}), keys(Object.create(null)), keys({ a: 2 }));
+          delete Object.prototype.extra;
+          out.push(keys({}), keys({ a: 2 }));
+          Object.prototype[0] = "z";
+          out.push(keys({}), keys({ a: 2 }));
+          delete Object.prototype[0];
+          out.push(keys({}), keys({ a: 2 }));
+          return out.join("|");
+        })()
+    "#;
+    assert_eq!(eval(source), "||||extra||a,extra||a|0|a,0||a");
 }

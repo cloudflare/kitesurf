@@ -20,7 +20,9 @@ use super::super::ic::{
     pic_accessor_slot, record_accessor, record_native_getter, record_native_setter, setter_at,
     store_accessor_slot,
 };
-pub(crate) use prop_enter::{FastAccessor, enter_prop_get_fast, enter_prop_set_fast};
+pub(crate) use prop_enter::{
+    FastAccessor, enter_prop_get_fast, enter_prop_set_fast, reflect_get_packed,
+};
 use super::start::{Place, Target, find_plain, push};
 
 struct Call {
@@ -39,7 +41,7 @@ pub(crate) fn enter_getter(
     host: &mut dyn HostHooks<Vm>,
     cache: InlineCache,
     object: Value,
-    dest: u8,
+    dest: u16,
     instr_pc: u32,
     chunk: ChunkId,
     ic_index: usize,
@@ -51,7 +53,7 @@ pub(crate) fn enter_getter(
         function,
         this: object,
         argument: None,
-        dest: u16::from(dest),
+        dest,
         resume_pc: instr_pc + 1,
     };
     if let Some(target) = enter(vm, call) {
@@ -119,7 +121,7 @@ pub(crate) fn enter_setter(
     }
     if cache.aux() == IcKind::Polymorphic as u32
         && let Some(id) = object.as_object()
-        && let Some(slot) = pic_accessor_slot(vm, chunk, cache.slot_or_pic(), vm.heap.shape_of(id))
+        && let Some(slot) = pic_accessor_slot(cache.slot_or_pic(), vm.heap.shape_of(id))
         && let Some(entered) = fast_setter(vm, host, cache, id, value, instr_pc, slot)
     {
         return entered;
@@ -267,7 +269,7 @@ pub(crate) fn enter_field_init_resume(
     }
     let target = find_plain(vm, callee)?;
     if let Some(caller) = vm.frames.last_mut() {
-        caller.pc = instr_pc + 2;
+        caller.set_pc(instr_pc + 2);
     }
     let place = Place {
         ret_dst: NO_RESULT,
@@ -314,7 +316,7 @@ fn enter(vm: &mut Vm, call: Call) -> Option<Target> {
     // any of them can hold a value that is still needed.
     let base = vm.register_top();
     if let Some(caller) = vm.frames.last_mut() {
-        caller.pc = call.resume_pc;
+        caller.set_pc(call.resume_pc);
     }
     let place = Place {
         ret_dst: call.dest,

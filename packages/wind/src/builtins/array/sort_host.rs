@@ -80,6 +80,22 @@ fn collect_dense(vm: &mut Vm, target: Value, len: u64) -> R<Option<(Vec<Value>, 
             values.extend(data.iter().map(|&value| Value::from_f64(value)));
             (values, 0, false)
         }
+        ElementsKind::InlineI32 { len, data } => {
+            let mut values = Vec::with_capacity(usize::from(*len));
+            values.extend(
+                ElementsKind::inline_i32_slice(*len, data)
+                    .iter()
+                    .map(|&value| Value::from_i32(value)),
+            );
+            (values, 0, false)
+        }
+        ElementsKind::InlineValue(value) => {
+            if value.is_undefined() {
+                (Vec::new(), 1, false)
+            } else {
+                (vec![*value], 0, true)
+            }
+        }
         ElementsKind::PackedValues(data) => {
             if data.iter().any(|value| value.is_empty()) {
                 return Ok(None);

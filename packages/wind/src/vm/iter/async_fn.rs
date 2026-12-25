@@ -5,25 +5,22 @@
 //! Async functions. Many never wait, and those run like any other function: only an `await`
 //! makes a record for the registers, and the promise is created when somebody can get it.
 
-use super::resume::{close_captured, move_back, reopen_captured};
+use super::resume::{close_captured, reopen_captured};
 use super::*;
 use crate::builtins::promise::{
-    new_promise, reject_promise, resolve_intrinsic, resolve_promise, wait_for,
+    new_promise, new_resolved_promise, reject_promise, resolve_intrinsic, resolve_promise, wait_for,
 };
 use crate::builtins::with_roots;
 use crate::compiler::bytecode::{ExtOp, Opcode, decode_a, decode_bx, decode_op};
 use crate::heap::Reaction;
 use crate::vm::call::{
-    ERR_MAX_STACK, pop_frame_cleanup, pop_frame_for_unwind, push_invoke_frame, push_suspended,
+    ERR_MAX_STACK, pop_frame_cleanup, pop_frame_for_unwind, push_generator, push_invoke_frame,
+    push_suspended,
 };
 use crate::vm::cold_ops::error_outcome;
 use crate::vm::exception::raise_throw;
-use crate::vm::frame::FRAME_IS_ASYNC;
+use crate::vm::frame::{FRAME_IS_ASYNC, FRAME_IS_INVOKE, PendingCompletion};
 use crate::vm::{NativeCallGuard, VmRunGuard, caught_value};
-
-/// What a record has in front of the registers: the closure, where it continues, and the
-/// number of arguments together with the register that gets the awaited value.
-const POSITION: usize = 3;
 
 /// A function that has waited at least once. The record is a generator object that no page
 /// code ever sees, and the promise is the one that the caller of the function got.
@@ -54,8 +51,8 @@ fn stack_error() -> JsError {
 }
 
 fn waiting_at(vm: &mut Vm, frame: CallFrame) -> Option<Waiting> {
-    let end = frame.pc as usize;
-    let body = vm.chunk_body(frame.chunk).ok()?;
+    let end = frame.pc() as usize;
+    let body = vm.chunk_body(frame.chunk()).ok()?;
     let &[word, payload] = body.code.get(end.checked_sub(2)?..end)? else {
         return None;
     };
@@ -85,13 +82,22 @@ pub(crate) fn is_async_fn_frame(vm: &Vm) -> bool {
 pub(crate) fn await_in_async_fn(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    source: usize,
+    base: usize,
+    source_reg: u8,
+    dest_reg: u8,
+    in_use: u8,
     instr_pc: u32,
 ) -> ExtOutcome {
+    let source = base + usize::from(source_reg);
     let value = vm.regs.get(source).copied().unwrap_or_default();
-    if value.is_object() {
-        vm.root_temp(value);
-        let promise = match resolve_intrinsic(vm, host, value) {
+    let plain = value
+        .as_object()
+        .is_some_and(|id| crate::builtins::promise::is_plain_promise(vm, id));
+    if value.is_object() && !plain {
+        let promise = match with_roots(vm, |vm| {
+            vm.root_temp(value);
+            resolve_intrinsic(vm, host, value)
+        }) {
             Ok(promise) => promise,
             Err(error) => return error_outcome(vm, instr_pc, error),
         };
@@ -100,9 +106,100 @@ pub(crate) fn await_in_async_fn(
         }
     }
     if let Some(frame) = vm.frames.last_mut() {
-        frame.pc = instr_pc + 2;
+        frame.set_pc(instr_pc + 2);
     }
+    vm.await_suspend =
+        (1 << 24) | (u32::from(in_use) << 16) | (u32::from(dest_reg) << 8) | u32::from(source_reg);
     ExtOutcome::Unhandled
+}
+
+#[inline(always)]
+fn try_handoff_to_await(vm: &mut Vm, ret_dst: u16, value: Value) -> bool {
+    if ret_dst == crate::vm::frame::NO_RESULT {
+        return false;
+    }
+    let Some(caller) = vm.frames.last().copied() else {
+        return false;
+    };
+    const WANT: u16 = FRAME_IS_ASYNC | FRAME_IS_INVOKE;
+    const MASK: u16 = WANT | FRAME_IS_GENERATOR | crate::vm::frame::FRAME_HAS_PARKED;
+    if caller.flags() & MASK != WANT {
+        return false;
+    }
+    let plain_value = !value.is_object()
+        || value.as_object().is_some_and(|id| {
+            vm.heap.kind_of(id) != ObjectKind::Promise
+                && crate::vm::lookup_data(vm, id, vm.atom_then)
+                    .is_some_and(|then| !then.is_object())
+        });
+    if !plain_value || !crate::builtins::promise::protocol_is_intact(vm) {
+        return false;
+    }
+    let pc = caller.pc() as usize;
+    let Some(&[word, payload]) = vm
+        .chunks
+        .get(caller.chunk())
+        .and_then(|chunk| chunk.as_resident())
+        .and_then(|body| body.code.get(pc..pc + 2))
+    else {
+        return false;
+    };
+    let source_reg = payload as u8;
+    if decode_op(word) != Opcode::Ext
+        || decode_a(word) != ExtOp::Await as u8
+        || u16::from(source_reg) != ret_dst
+    {
+        return false;
+    }
+    let dst = caller.reg_base() as usize + usize::from(ret_dst);
+    let Some(slot) = vm.regs.get_mut(dst) else {
+        return false;
+    };
+    *slot = value;
+    if let Some(top) = vm.frames.last_mut() {
+        top.set_pc(pc as u32 + 2);
+    }
+    let dest_reg = decode_bx(word) as u8;
+    let in_use = (payload >> 8) as u8;
+    vm.await_suspend =
+        (1 << 24) | (u32::from(in_use) << 16) | (u32::from(dest_reg) << 8) | u32::from(source_reg);
+    true
+}
+
+#[inline(never)]
+pub(crate) fn finish_inline_async(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    mut value: Value,
+) -> Option<crate::vm::ReturnOutcome> {
+    let frame_index = vm.frames.len().checked_sub(1)?;
+    let frame = vm.frames[frame_index];
+    if frame.flags() & (FRAME_IS_ASYNC | FRAME_IS_INVOKE) != FRAME_IS_ASYNC {
+        return None;
+    }
+    if frame.has_cold()
+        && let Some(PendingCompletion::Return(returned)) =
+            crate::vm::exception::take_pending_completion(vm, frame_index)
+    {
+        value = returned;
+    }
+    if vm.open_upvals_top > frame.reg_base() {
+        crate::vm::upvalue::close_upvalues(vm, frame.reg_base());
+    }
+    pop_frame_cleanup(vm, frame);
+    if try_handoff_to_await(vm, frame.ret_dst(), value) {
+        return Some(crate::vm::ReturnOutcome::Invoked(Value::UNDEFINED));
+    }
+    let promise = new_resolved_promise(vm, host, value);
+    if let Some(caller) = vm.frames.last()
+        && frame.ret_dst() != crate::vm::frame::NO_RESULT
+    {
+        let dst = caller.reg_base() as usize + usize::from(frame.ret_dst());
+        if dst < vm.regs.len() {
+            vm.regs[dst] = Value::from_object(promise);
+        }
+    }
+    Some(crate::vm::ReturnOutcome::Resumed)
 }
 
 /// Takes the error that ended the loop. A frame whose code could not be loaded is still
@@ -127,6 +224,7 @@ fn run(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, callers: usize, task: Option<T
             break value;
         }
     };
+    let packed = core::mem::replace(&mut vm.await_suspend, 0);
     if vm.pending_error.is_some() || vm.pending_throw.is_some() {
         return failure(vm, callers);
     }
@@ -136,7 +234,16 @@ fn run(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, callers: usize, task: Option<T
     let Some(frame) = vm.frames.last().copied() else {
         return failure(vm, callers);
     };
-    match waiting_at(vm, frame) {
+    let waiting = if packed != 0 && ((packed >> 16) as u8) != 0 {
+        Some(Waiting {
+            source: usize::from(packed as u8),
+            dest: (packed >> 8) as u8,
+            in_use: usize::from((packed >> 16) as u8),
+        })
+    } else {
+        waiting_at(vm, frame)
+    };
+    match waiting {
         Some(waiting) => park(vm, frame, &waiting, task),
         None => failure(vm, callers),
     }
@@ -145,7 +252,7 @@ fn run(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, callers: usize, task: Option<T
 /// Moves the registers of a waiting function to its record and removes the frame. Registers
 /// that the instruction does not list hold leftovers, which must not stay alive that long.
 fn park(vm: &mut Vm, frame: CallFrame, waiting: &Waiting, task: Option<Task>) -> Turn {
-    let base = frame.reg_base as usize;
+    let base = frame.reg_base() as usize;
     let source = vm.regs.get_mut(base + waiting.source);
     let operand = source.map(core::mem::take).unwrap_or_default();
     vm.root_temp(operand);
@@ -162,31 +269,34 @@ fn park(vm: &mut Vm, frame: CallFrame, waiting: &Waiting, task: Option<Task>) ->
         Task { record, promise }
     });
     let index = vm.heap.kind_payload_of(task.record).1;
-    let end = (base + waiting.in_use).min(frame.reg_end as usize);
-    let captures = vm.open_upvals_top > frame.reg_base;
-    if let Some(mut data) = vm.heap.generators.get_raw_mut(index) {
-        let registers = &mut vm.regs[base..end];
-        // Later waits often need a few registers more than earlier ones.
-        // The spare room saves most of them from moving the list again.
-        let size = (POSITION + registers.len()).next_multiple_of(4);
+    let end = (base + waiting.in_use).min(frame.reg_end() as usize);
+    let captures = vm.open_upvals_top > frame.reg_base();
+    vm.heap.generators.note_write(index);
+    let registers = &mut vm.regs[base..end];
+    // Later waits often need a few registers more than earlier ones.
+    // The spare room saves most of them from moving the list again.
+    let needed = registers.len().next_multiple_of(4);
+    vm.heap.generators.mutate_bytes(index, |data| {
+        let before_cap = data.saved.capacity();
         data.state = GeneratorState::SuspendedYield;
+        data.closure = Some(frame.closure());
+        data.pc = frame.pc();
+        data.argc = frame.argc();
+        data.reg = u16::from(waiting.dest);
         data.saved.clear();
-        data.saved.reserve_exact(size);
-        data.saved.extend([
-            Value::from_object(frame.closure),
-            Value::from_i32(frame.pc as i32),
-            Value::from_i32((i32::from(frame.argc) << 8) | i32::from(waiting.dest)),
-        ]);
-        // Closing captured variables still reads them from the registers. All others are moved,
-        // for the reason that `move_values` gives.
-        if captures {
-            data.saved.extend_from_slice(registers);
-        } else {
-            data.saved.extend(registers.iter_mut().map(core::mem::take));
+        if before_cap < needed {
+            data.saved.reserve_exact(needed);
         }
-    }
+        data.saved.extend_from_slice(registers);
+        let after_cap = data.saved.capacity();
+        let delta = (after_cap != before_cap).then_some((
+            before_cap * size_of::<Value>(),
+            after_cap * size_of::<Value>(),
+        ));
+        ((), delta)
+    });
     if captures {
-        close_captured(vm, index, POSITION, frame.reg_base);
+        close_captured(vm, index, 0, frame.reg_base());
     }
     pop_frame_cleanup(vm, frame);
     Turn::Wait(task, operand)
@@ -194,41 +304,48 @@ fn park(vm: &mut Vm, frame: CallFrame, waiting: &Waiting, task: Option<Task>) ->
 
 /// Makes a waiting function the top frame again and returns the register for the awaited
 /// value. The record keeps its list, since most functions that wait do so more than once.
-fn unpark(vm: &mut Vm, record: ObjectId) -> Result<usize, JsError> {
-    let index = vm.heap.kind_payload_of(record).1;
-    let data = vm.heap.generators.get_raw(index);
-    let position = data.and_then(|data| match *data.saved.as_slice() {
-        [closure, pc, rest, ..] => Some((closure.as_object()?, pc.as_i32()?, rest.as_i32()?)),
-        _ => None,
-    });
-    let Some((closure, pc, rest)) = position else {
-        return Err(internal_error("async function is not waiting"));
-    };
-    let header = vm.heap.header(closure);
-    let chunk = vm
-        .heap
-        .closures
-        .get_raw(header.payload as u32)
-        .and_then(|data| data.chunk);
+#[cold]
+#[inline(never)]
+fn unpark_push_slow(vm: &mut Vm, closure: ObjectId, place: Place) -> Result<CallFrame, JsError> {
+    let chunk = crate::vm::upvalue::closure_chunk_of_id(vm, closure);
     if let Some(chunk) = chunk {
         vm.ensure_resident(chunk)?;
     }
+    push_suspended(vm, closure, place).ok_or_else(|| internal_error("chunk is not resident"))
+}
+
+fn unpark(vm: &mut Vm, record: ObjectId) -> Result<usize, JsError> {
+    if vm.parked_gen.is_some() {
+        crate::vm::iter::spill_parked(vm);
+    }
+    let index = vm.heap.kind_payload_of(record).1;
+    let data = vm.heap.generators.get_raw(index);
+    let position = data
+        .filter(|data| data.state == GeneratorState::SuspendedYield)
+        .and_then(|data| Some((data.closure?, data.pc, data.argc, data.reg)));
+    let Some((closure, pc, argc, dest)) = position else {
+        return Err(internal_error("async function is not waiting"));
+    };
     let base = vm.register_top();
     let place = Place {
-        pc: pc as u32,
+        pc,
         flags: FRAME_IS_INVOKE | FRAME_IS_GUARDED | FRAME_IS_ASYNC,
-        ..Place::new(base, (rest >> 8) as usize)
+        ..Place::new(base, usize::from(argc))
     };
-    let Some(frame) = push_suspended(vm, closure, place) else {
-        return Err(internal_error("chunk is not resident"));
+    let frame = match push_generator(vm, closure, place) {
+        Some(frame) => frame,
+        None => unpark_push_slow(vm, closure, place)?,
     };
     let mut captures = false;
-    if let Some(mut data) = vm.heap.generators.get_raw_mut(index) {
-        let registers = &mut vm.regs[base..frame.reg_end as usize];
-        move_back(
-            data.saved.get_mut(POSITION..).unwrap_or_default(),
-            registers,
-        );
+    if let Some(mut data) = vm
+        .heap
+        .generators
+        .get_raw_mut_storing(index, Value::UNDEFINED)
+    {
+        let registers = &mut vm.regs[base..frame.reg_end() as usize];
+        let count = data.saved.len().min(registers.len());
+        registers[..count].copy_from_slice(&data.saved[..count]);
+        registers[count..].fill(Value::UNDEFINED);
         data.saved.clear();
         data.state = GeneratorState::Executing;
         captures = data.has_upvalues();
@@ -236,7 +353,7 @@ fn unpark(vm: &mut Vm, record: ObjectId) -> Result<usize, JsError> {
     if captures {
         reopen_captured(vm, index, base);
     }
-    Ok(base + usize::from(rest as u8))
+    Ok(base + usize::from(dest))
 }
 
 /// Settles the promise of a function that has ended, or subscribes one that waits. The caller
@@ -278,16 +395,54 @@ fn finish(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, task: Option<Task>, turn: T
     promise
 }
 
+#[inline(always)]
+fn resume_async_fn_turn(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    record: ObjectId,
+    task: Option<Task>,
+    outcome: Result<Value, Value>,
+) -> Turn {
+    let callers = vm.frames.len();
+    let dest = match unpark(vm, record) {
+        Ok(dest) => dest,
+        Err(error) => return Turn::Throw(caught_value(vm, &error)),
+    };
+    match outcome {
+        Ok(value) => vm.regs[dest] = value,
+        Err(reason) => {
+            let after = vm.frames.last().map_or(0, |frame| frame.pc());
+            let thrown = raise_throw(vm, after.saturating_sub(2), reason);
+            if matches!(thrown, OpResult::Unhandled) {
+                return failure(vm, callers);
+            }
+        }
+    }
+    run(vm, host, callers, task)
+}
+
 /// Continues a function whose awaited promise settled. The job that calls this has opened
 /// a root frame that holds everything in its reaction.
+#[inline(never)]
 pub(crate) fn resume_async_fn(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     record: ObjectId,
     promise: ObjectId,
     outcome: Result<Value, Value>,
+    guarded: bool,
 ) {
     let task = Some(Task { record, promise });
+    if guarded {
+        if vm.frames.len() >= crate::vm::frame::MAX_CALL_DEPTH {
+            let reason = caught_value(vm, &stack_error());
+            finish(vm, host, task, Turn::Throw(reason));
+            return;
+        }
+        let turn = resume_async_fn_turn(vm, host, record, task, outcome);
+        finish(vm, host, task, turn);
+        return;
+    }
     let Some(guard) = NativeCallGuard::enter(vm) else {
         let reason = caught_value(vm, &stack_error());
         finish(vm, host, task, Turn::Throw(reason));
@@ -295,22 +450,7 @@ pub(crate) fn resume_async_fn(
     };
     let vm = &mut *guard.vm;
     let turn = VmRunGuard::run(vm, |vm| {
-        let callers = vm.frames.len();
-        let dest = match unpark(vm, record) {
-            Ok(dest) => dest,
-            Err(error) => return Turn::Throw(caught_value(vm, &error)),
-        };
-        match outcome {
-            Ok(value) => vm.regs[dest] = value,
-            Err(reason) => {
-                let after = vm.frames.last().map_or(0, |frame| frame.pc);
-                let thrown = raise_throw(vm, after.saturating_sub(2), reason);
-                if matches!(thrown, OpResult::Unhandled) {
-                    return failure(vm, callers);
-                }
-            }
-        }
-        run(vm, host, callers, task)
+        resume_async_fn_turn(vm, host, record, task, outcome)
     });
     finish(vm, host, task, turn);
 }
@@ -328,8 +468,7 @@ pub(crate) fn call_async_fn(
         return Err(stack_error());
     };
     let vm = &mut *guard.vm;
-    let data = vm.heap.closures.get_raw(vm.heap.kind_payload_of(closure).1);
-    let Some(chunk) = data.and_then(|data| data.chunk) else {
+    let Some(chunk) = crate::vm::upvalue::closure_chunk_of_id(vm, closure) else {
         return Err(internal_error("closure has no chunk"));
     };
     with_roots(vm, |vm| {
@@ -338,10 +477,187 @@ pub(crate) fn call_async_fn(
             push_invoke_frame(vm, closure, chunk, this, args)?;
             vm.clear_leftovers(args.len());
             if let Some(frame) = vm.frames.last_mut() {
-                frame.flags |= FRAME_IS_ASYNC;
+                frame.add_flags(FRAME_IS_ASYNC);
             }
             Ok(run(vm, host, callers, None))
         })?;
         Ok(Value::from_object(finish(vm, host, None, turn)))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{DefaultHost, Engine};
+
+    fn run_async(body: &str) -> String {
+        let mut engine = Engine::new().expect("engine");
+        let script = format!(
+            "var __res = 'pending'; \
+             (async () => {{ {body} }})().then(\
+                v => {{ __res = String(v); }}, \
+                e => {{ __res = 'ERR:' + e; }}\
+              ); 0"
+        );
+        assert_eq!(engine.eval_script(&script).expect("start"), "0", "{body}");
+        engine.eval_script("__res").expect("result")
+    }
+
+    #[test]
+    fn inline_async_handoff_matches_v8_semantics() {
+        let cases = [
+            (
+                r#"
+var log = [];
+async function leaf(x) { return x; }
+async function worker(tag) {
+  for (let i = 0; i < 3; i++) {
+    log.push(tag + i);
+    await leaf(tag + "1");
+    await leaf({ v: tag + "2" });
+  }
+  return tag;
+}
+return Promise.all([worker("A"), worker("B")]).then(() => log.join(","));
+"#,
+                "A0,B0,A1,B1,A2,B2",
+            ),
+            (
+                r#"
+var tlog = [];
+async function thenable() {
+  return { then(resolve) { tlog.push("then"); resolve(42); } };
+}
+async function badThen() { return { get then() { throw new Error("boom"); } }; }
+async function rejected() { return Promise.reject("rej"); }
+async function pending() {
+  return new Promise(r => queueMicrotask(() => r("pend")));
+}
+const nullProtoP = Object.setPrototypeOf(Promise.resolve(99), null);
+async function nullProto() { return nullProtoP; }
+const out = [];
+out.push(await thenable());
+out.push(tlog.join());
+try { await badThen(); } catch (e) { out.push(e.message); }
+try { await rejected(); } catch (e) { out.push(e); }
+out.push(await pending());
+out.push(Object.getPrototypeOf(await nullProto()) === null);
+return out.join("|");
+"#,
+                "42|then|boom|rej|pend|true",
+            ),
+            (
+                r#"
+await 0;
+async function leaf(v) { return v; }
+var ctorGets = 0, thenCalls = 0;
+const desc = Object.getOwnPropertyDescriptor(Promise.prototype, "constructor");
+const origThen = Promise.prototype.then;
+Object.defineProperty(Promise.prototype, "constructor", {
+  get() { ctorGets++; return Promise; },
+  configurable: true
+});
+Promise.prototype.then = function (a, b) {
+  thenCalls++;
+  return origThen.call(this, a, b);
+};
+let v;
+try {
+  v = await leaf(7);
+  if (thenCalls !== 0) throw new Error("then called " + thenCalls);
+} finally {
+  Object.defineProperty(Promise.prototype, "constructor", desc);
+  Promise.prototype.then = origThen;
+}
+return v + "," + ctorGets;
+"#,
+                "7,1",
+            ),
+            (
+                r#"
+var flog = [];
+async function leaf(v) { return v; }
+async function withFinally() {
+  try {
+    flog.push("try");
+    return await leaf("ret");
+  } finally {
+    flog.push("fin:" + await leaf("done"));
+  }
+}
+async function* agen() { yield await leaf(11); yield await leaf(22); }
+const a = await withFinally();
+const p = leaf(5);
+const isPromise = p instanceof Promise;
+const b = await p;
+const ag = [];
+for await (const v of agen()) ag.push(v);
+return [a, flog.join(","), isPromise, b, ag.join(",")].join("|");
+"#,
+                "ret|try,fin:done|true|5|11,22",
+            ),
+            (
+                r#"
+async function leaf(v) { return v; }
+let x = 1;
+const bump = () => ++x;
+const a = await leaf(bump());
+const o = await leaf({ n: bump() });
+const b = await leaf(o.n);
+const c = await leaf(bump());
+return [a, o.n, b, c].join(",");
+"#,
+                "2,3,3,4",
+            ),
+            (
+                r#"
+var flog = [];
+async function leaf(v) { return v; }
+async function bad() { throw "sync-boom"; }
+async function* genFinally() {
+  try {
+    yield "g";
+  } finally {
+    flog.push("fin:" + await leaf("done"));
+  }
+}
+const out = [];
+try { await bad(); } catch (e) { out.push("caught:" + e); }
+for await (const v of genFinally()) {
+  out.push("yield:" + v);
+  break;
+}
+out.push(flog.join(","));
+return out.join("|");
+"#,
+                "caught:sync-boom|yield:g|fin:done",
+            ),
+            (
+                r#"
+async function bad() { throw "sync-boom"; }
+await bad();
+"#,
+                "ERR:sync-boom",
+            ),
+        ];
+        for (body, expected) in cases {
+            assert_eq!(run_async(body), expected, "{body}");
+        }
+    }
+
+    #[test]
+    fn parked_async_fn_survives_young_and_full_gc() {
+        let mut engine = Engine::new().expect("engine");
+        let source = "var go, out = 'waiting'; const gate = new Promise(r => { go = r; }); \
+            async function hold() { const obj = { tag: 17 }; let n = 1; const get = () => n; \
+            n = 2; const v = await gate; return obj.tag + get() + v; } \
+            hold().then(v => { out = String(v); }); 0";
+        assert_eq!(engine.eval_script(source).expect("start"), "0");
+        engine.realm_mut().vm.collect_young(&mut DefaultHost);
+        assert!(engine.realm().vm.heap.miscounted().is_empty());
+        engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+        assert!(engine.realm().vm.heap.miscounted().is_empty());
+        assert_eq!(engine.eval_script("go(23); 0").expect("settle"), "0");
+        assert_eq!(engine.eval_script("out").expect("out"), "42");
+        assert!(engine.realm().vm.heap.generators.accounting_exact());
+    }
 }

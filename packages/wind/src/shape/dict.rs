@@ -35,6 +35,7 @@ pub struct DictObject {
     entries: Vec<DictEntry>,
     index: HashTable<u32>,
     live: usize,
+    layout_epoch: u32,
 }
 
 /// Slot atom marking a removed entry whose order position is no longer used.
@@ -159,6 +160,13 @@ impl DictObject {
         &self.entries
     }
 
+    /// Generation bumped on key add, delete, or redefine, but not on plain value overwrites.
+    /// Lets `instanceof` validate dictionary constructors without marking them `FLAG_IS_PROTO`.
+    #[inline(always)]
+    pub(crate) fn layout_epoch(&self) -> u32 {
+        self.layout_epoch
+    }
+
     /// Writes a value without looking `atom` up, or returns false when `position` does not hold
     /// a plain writable property of that name.
     #[inline(always)]
@@ -204,6 +212,7 @@ impl DictObject {
         value: Value,
         setter: Value,
     ) -> Option<DictEntry> {
+        self.layout_epoch = self.layout_epoch.wrapping_add(1);
         let entry = DictEntry {
             atom,
             flags,
@@ -226,6 +235,7 @@ impl DictObject {
     /// not search again.
     pub(crate) fn append(&mut self, atom: Atom, flags: PropertyFlags, value: Value) {
         debug_assert!(!self.contains_key(atom));
+        self.layout_epoch = self.layout_epoch.wrapping_add(1);
         let end = self.entries.len() as u32;
         let is_indexed = self.is_indexed();
         if is_indexed {
@@ -289,6 +299,7 @@ impl DictObject {
                 return Some(Err(flags));
             }
             self.live -= 1;
+            self.layout_epoch = self.layout_epoch.wrapping_add(1);
             return Some(Ok(self.entries.remove(position)));
         }
         let entries = &mut self.entries;
@@ -303,6 +314,7 @@ impl DictObject {
         slot.remove();
         let removed = core::mem::replace(entry, REMOVED);
         self.live -= 1;
+        self.layout_epoch = self.layout_epoch.wrapping_add(1);
         self.drop_removed();
         Some(Ok(removed))
     }
