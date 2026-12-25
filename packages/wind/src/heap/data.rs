@@ -316,8 +316,7 @@ pub struct ProxyData {
     pub handler: Value,
     /// `true` after revocation.
     pub revoked: bool,
-    pub(crate) get_kind: u8,
-    pub(crate) get_slot: u16,
+    pub(crate) trap_slots: [u8; 3],
     pub(crate) handler_shape: ShapeId,
 }
 
@@ -329,10 +328,19 @@ impl ProxyData {
             target,
             handler,
             revoked: false,
-            get_kind: 0,
-            get_slot: 0,
+            trap_slots: [0xFF; 3],
             handler_shape: ShapeId::EMPTY,
         }
+    }
+
+    pub(crate) const fn trap_slot(&self, idx: usize) -> u8 {
+        (self.trap_slots[idx >> 1] >> ((idx & 1) * 4)) & 0xF
+    }
+
+    pub(crate) fn set_trap_slot(&mut self, idx: usize, slot: u8) {
+        let shift = (idx & 1) * 4;
+        let byte = &mut self.trap_slots[idx >> 1];
+        *byte = (*byte & !(0xF << shift)) | ((slot & 0xF) << shift);
     }
 }
 

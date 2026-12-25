@@ -48,7 +48,9 @@ fn check_fixed(
     value: Value,
     set: bool,
 ) -> R<()> {
-    if allows_any_answer(vm, target, atom) {
+    if allows_any_answer(vm, target, atom)
+        || (atom == Atom::LENGTH && crate::vm::plain_object::is_writable_dense_array(vm, target))
+    {
         return Ok(());
     }
     let Some(desc) = fixed_property(vm, host, target, atom, value)? else {
@@ -130,6 +132,42 @@ pub(crate) fn has(vm: &mut Vm, host: Host<'_>, target: Value, atom: Atom, presen
         "'has' on proxy: trap returned falsish for property {} {reason}",
         key_text(vm, atom)
     )))
+}
+
+/// Checks a truish `deleteProperty` trap result against non-configurable and non-extensible
+/// targets, skipping the descriptor lookup when the target is extensible and configurable.
+pub(crate) fn delete(vm: &mut Vm, host: Host<'_>, target: Value, atom: Atom) -> R<()> {
+    let grows = target
+        .as_object()
+        .is_some_and(|id| vm.heap.header(id).is_extensible());
+    if grows && allows_any_answer(vm, target, atom) {
+        return Ok(());
+    }
+    let Some(target_desc) = object_get_own_descriptor(vm, host, target, atom)? else {
+        return Ok(());
+    };
+    let key_name = key_text(vm, atom);
+    if !target_desc.configurable.unwrap_or(false) {
+        return Err(error_parts(
+            ErrorKind::TypeError,
+            &[
+                "'deleteProperty' on proxy: trap returned truish for property ",
+                key_name.as_str(),
+                " which is non-configurable in the proxy target",
+            ],
+        ));
+    }
+    if !object_is_extensible(vm, host, target)? {
+        return Err(error_parts(
+            ErrorKind::TypeError,
+            &[
+                "'deleteProperty' on proxy: trap returned truish for property ",
+                key_name.as_str(),
+                " but the proxy target is non-extensible",
+            ],
+        ));
+    }
+    Ok(())
 }
 
 fn same_optional(vm: &Vm, incoming: Option<Value>, current: Value) -> bool {

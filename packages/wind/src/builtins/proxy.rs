@@ -197,15 +197,11 @@ fn hop(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId, trap: Atom) -> R
         let data = active_proxy(vm, current)?;
         vm.root_temp(data.target);
         vm.root_temp(data.handler);
-        let trap = if trap == Atom::GET {
-            let payload = vm.heap.header(current).payload as u32;
-            match plain_object::read_get_trap(vm, payload, data) {
-                Some(Some(trap)) if is_callable_value(vm, trap) => Some(trap),
-                Some(None) => None,
-                _ => get_trap(vm, host, data.handler, trap)?,
-            }
-        } else {
-            get_trap(vm, host, data.handler, trap)?
+        let payload = vm.heap.header(current).payload as u32;
+        let trap = match plain_object::read_trap(vm, payload, data, trap) {
+            Some(Some(trap)) if is_callable_value(vm, trap) => Some(trap),
+            Some(None) => None,
+            _ => get_trap(vm, host, data.handler, trap)?,
         };
         if let Some(trap) = trap {
             vm.root_temp(trap);
@@ -223,23 +219,21 @@ fn hop(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId, trap: Atom) -> R
 
 /// Whether a definition on `receiver` goes straight to `target`. It does for a proxy that only
 /// watches reads and assignments, whose `set` trap mostly ends with `Reflect.set`.
-pub(crate) fn defines_on(vm: &Vm, receiver: Value, target: ObjectId) -> bool {
+pub(crate) fn defines_on(vm: &mut Vm, receiver: Value, target: ObjectId) -> bool {
     let proxy = receiver.as_object().map(|id| vm.heap.kind_payload_of(id));
     let Some((ObjectKind::Proxy, raw)) = proxy else {
         return false;
     };
     let data = vm.heap.proxies.get_raw(raw).filter(|data| !data.revoked);
-    let Some((data, handler)) = data.and_then(|data| Some((data, data.handler.as_object()?)))
+    let Some((data, handler)) = data.and_then(|data| Some((*data, data.handler.as_object()?)))
     else {
         return false;
     };
-    let has_no_trap = |atom| {
-        let trap = plain_object::read(vm, handler, atom);
-        trap.is_some_and(|trap| trap.is_none_or(Value::is_nullish))
-    };
     data.target.as_object() == Some(target)
-        && has_no_trap(Atom::GET_OWN_PROPERTY_DESCRIPTOR)
-        && has_no_trap(Atom::DEFINE_PROPERTY)
+        && plain_object::read_cached(vm, handler, Atom::GET_OWN_PROPERTY_DESCRIPTOR)
+            .is_some_and(Value::is_nullish)
+        && plain_object::read_cached(vm, handler, Atom::DEFINE_PROPERTY)
+            .is_some_and(Value::is_nullish)
 }
 fn target_has_call(vm: &Vm, target: Value) -> bool {
     match target.as_object() {
@@ -289,7 +283,8 @@ fn revoke_proxy_native(
     if let Some(mut data) = vm.heap.proxies.get_raw_mut(header.payload as u32) {
         data.revoked = true;
         data.handler = Value::NULL;
-        data.get_kind = 0;
+        data.trap_slots = [0xFF; 3];
+        data.handler_shape = ShapeId::EMPTY;
     }
     Ok(Value::UNDEFINED)
 }
@@ -563,30 +558,7 @@ pub fn proxy_delete_property(
         if !to_bool(vm, result) {
             return Ok(false);
         }
-        let Some(target_desc) = object_get_own_descriptor(vm, host, data.target, atom)? else {
-            return Ok(true);
-        };
-        let key_name = key_text(vm, atom);
-        if !target_desc.configurable.unwrap_or(false) {
-            return Err(error_parts(
-                ErrorKind::TypeError,
-                &[
-                    "'deleteProperty' on proxy: trap returned truish for property ",
-                    key_name.as_str(),
-                    " which is non-configurable in the proxy target",
-                ],
-            ));
-        }
-        if !object_is_extensible(vm, host, data.target)? {
-            return Err(error_parts(
-                ErrorKind::TypeError,
-                &[
-                    "'deleteProperty' on proxy: trap returned truish for property ",
-                    key_name.as_str(),
-                    " but the proxy target is non-extensible",
-                ],
-            ));
-        }
+        checks::delete(vm, host, data.target, atom)?;
         Ok(true)
     })
 }

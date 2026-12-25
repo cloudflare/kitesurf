@@ -350,3 +350,152 @@ fn deep_proxy_handler_chains_throw_range_error() {
     assert_eq!(error.kind, crate::error::ErrorKind::RangeError);
     assert_eq!(error.message, "Maximum call stack size exceeded");
 }
+
+#[test]
+fn cached_proxy_traps_and_dense_array_reflect_set_follow_mutations() {
+    let source = r#"
+(() => {
+  const out = [];
+  {
+    const raw = [10, 20, 30];
+    const p = new Proxy(raw, {
+      get(t, k, r) { return Reflect.get(t, k, r); },
+      set(t, k, v, r) { return Reflect.set(t, k, v, r); },
+      has(t, k) { return Reflect.has(t, k); },
+      deleteProperty(t, k) { return Reflect.deleteProperty(t, k); },
+      ownKeys(t) { return Reflect.ownKeys(t); },
+    });
+    for (let i = 0; i < 4; i++) { p.push(99); p.pop(); }
+    p.push(99);
+    out.push(p.join(",") + ":" + p.length);
+    p.length = 2;
+    out.push(p.join(",") + ":" + p.length);
+    let vo = 0;
+    p.length = { valueOf() { vo++; return 1; } };
+    out.push(p.join(",") + ":" + vo);
+    let range = "";
+    try { p.length = -1; } catch (e) { range = e.name; }
+    out.push(range);
+  }
+  {
+    const target = { a: 1, b: 2 };
+    const h2 = {
+      get(t, k, r) { return Reflect.get(t, k, r); },
+      set(t, k, v, r) { return Reflect.set(t, k, v, r); },
+      has(t, k) { return Reflect.has(t, k); },
+      deleteProperty(t, k) { return Reflect.deleteProperty(t, k); },
+    };
+    const p2 = new Proxy(target, h2);
+    const warmHas = "a" in p2;
+    const warmGet = p2.a;
+    h2.has = () => false;
+    h2.set = (t, k, v) => { t[k] = v * 10; return true; };
+    h2.extra = 1;
+    const afterHas = "a" in p2;
+    p2.a = 3;
+    const afterSet = p2.a;
+    const log = [];
+    Object.defineProperty(h2, "deleteProperty", {
+      get() { log.push("get-del"); return () => false; },
+    });
+    h2.has = null;
+    const fallbackHas = "a" in p2;
+    const del = delete p2.b;
+    h2.set = 42;
+    let err = "";
+    try { p2.a = 5; } catch (e) { err = e.name; }
+    out.push([warmHas, warmGet, afterHas, afterSet, fallbackHas, del, err].join(":"));
+    out.push(log.join(","));
+  }
+  return out.join("|");
+})()
+"#;
+    assert_eq!(
+        eval(source),
+        "10,20,30,99:4|10,20:2|10:2|RangeError|true:1:false:30:true:false:TypeError|get-del"
+    );
+}
+
+#[test]
+fn proxy_dense_array_length_delete_and_reflect_set_preserve_invariants() {
+    let source = r#"
+(() => {
+  const out = [];
+  const attempt = (fn) => { try { fn(); return "ok"; } catch (e) { return e.name; } };
+  out.push(attempt(() => { "length" in new Proxy([1, 2], { has: () => false }); }));
+  out.push(attempt(() => {
+    delete new Proxy([1, 2], { deleteProperty: () => true }).length;
+  }));
+  out.push(attempt(() => new Proxy(Object.freeze([1, 2]), { get: () => 3 }).length));
+  out.push(attempt(() => {
+    new Proxy(Object.freeze([1, 2]), { set: () => true }).length = 1;
+  }));
+  const roLen = [1, 2];
+  Object.defineProperty(roLen, "length", { writable: false });
+  out.push(attempt(() => new Proxy(roLen, { get: () => 3 }).length));
+  out.push(attempt(() => {
+    new Proxy(roLen, { set: () => true }).length = 1;
+  }));
+  const nonExt = Object.preventExtensions({ a: 1 });
+  out.push(attempt(() => {
+    delete new Proxy(nonExt, { deleteProperty: () => true }).a;
+  }));
+  const nonConf = {};
+  Object.defineProperty(nonConf, "a", { value: 1, configurable: false });
+  out.push(attempt(() => {
+    delete new Proxy(nonConf, { deleteProperty: () => true }).a;
+  }));
+  const innerLog = [];
+  const inner = new Proxy({ a: 1 }, {
+    getOwnPropertyDescriptor(t, k) {
+      innerLog.push("gopd:" + k);
+      return Reflect.getOwnPropertyDescriptor(t, k);
+    },
+  });
+  const outer = new Proxy(inner, { deleteProperty: () => true });
+  delete outer.a;
+  out.push(innerLog.join(","));
+  const defLog = [];
+  const pDef = new Proxy([1, 2], {
+    set(t, k, v, r) { defLog.push("set:" + k); return Reflect.set(t, k, v, r); },
+    getOwnPropertyDescriptor(t, k) {
+      defLog.push("gopd:" + k);
+      return Reflect.getOwnPropertyDescriptor(t, k);
+    },
+    defineProperty(t, k, d) {
+      defLog.push("def:" + k);
+      return Reflect.defineProperty(t, k, d);
+    },
+  });
+  pDef.push(3);
+  out.push(defLog.join(","));
+  const protoSet = [];
+  Object.defineProperty(Array.prototype, 2, {
+    set(v) { protoSet.push(v); },
+    configurable: true,
+  });
+  const p2 = new Proxy([1, 2], {
+    set(t, k, v, r) { return Reflect.set(t, k, v, r); },
+  });
+  p2.push(7);
+  out.push(protoSet.join(",") + ":" + p2.length);
+  delete Array.prototype[2];
+  const makeLit = () => [1, 2, 3];
+  const a1 = makeLit(), a2 = makeLit();
+  const pLit = new Proxy(a1, {
+    set(t, k, v, r) { return Reflect.set(t, k, v, r); },
+  });
+  pLit.push(4);
+  out.push(a1.join(",") + "/" + a2.join(","));
+  return out.join("|");
+})()
+"#;
+    assert_eq!(
+        eval(source),
+        concat!(
+            "TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|",
+            "gopd:a|set:2,gopd:2,def:2,set:length,gopd:length,def:length|7:3|",
+            "1,2,3,4/1,2,3"
+        )
+    );
+}
