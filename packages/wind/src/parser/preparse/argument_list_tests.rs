@@ -96,3 +96,154 @@ fn skipped_functions_keep_the_rest_list_and_arguments_when_compiled_late() {
         expected()
     );
 }
+
+fn indirect_eval_tdz_source(large: bool) -> String {
+    let prefix = if large {
+        " ".repeat(crate::parser::preparse::MIN_PREPARSE_INDIRECT_EVAL_SOURCE)
+    } else {
+        String::new()
+    };
+    let fill = if large {
+        format!("var p = '{}'; ", "x".repeat(80))
+    } else {
+        String::new()
+    };
+    format!(
+        "{prefix}\n\
+         const out = [];\n\
+         const run = (fn) => {{ try {{ out.push(String(fn())); }} catch (e) {{ out.push(e.name); }} }};\n\
+         function readLet() {{ {fill}return x; }}\n\
+         function writeLet() {{ {fill}x = 99; return x; }}\n\
+         function readConst() {{ {fill}return c; }}\n\
+         function writeConst() {{ {fill}c = 50; return c; }}\n\
+         function makeClass() {{ {fill}return new C().v; }}\n\
+         function chainA() {{ {fill}return chainB(); }}\n\
+         function chainB() {{ {fill}return x; }}\n\
+         function readFolded() {{ {fill}return K + 1; }}\n\
+         run(readLet);\n\
+         run(writeLet);\n\
+         run(readConst);\n\
+         run(makeClass);\n\
+         run(chainA);\n\
+         run(readFolded);\n\
+         run(readHoisted);\n\
+         let x = 1;\n\
+         const c = 42;\n\
+         class C {{ constructor() {{ this.v = 7; }} }}\n\
+         const K = 10;\n\
+         let h = 5;\n\
+         function readHoisted() {{ {fill}return h; }}\n\
+         run(readLet);\n\
+         run(writeLet);\n\
+         run(readConst);\n\
+         run(writeConst);\n\
+         run(makeClass);\n\
+         run(chainA);\n\
+         run(readFolded);\n\
+         run(readHoisted);\n\
+         let after = 123;\n\
+         function readAfter() {{ {fill}return after; }}\n\
+         run(readAfter);\n\
+         out.join('|')"
+    )
+}
+
+#[test]
+fn indirect_eval_no_refs_functions_preserve_tdz_large_and_small() {
+    let expected = concat!(
+        "ReferenceError|ReferenceError|ReferenceError|ReferenceError|",
+        "ReferenceError|ReferenceError|ReferenceError|",
+        "1|99|42|TypeError|7|99|11|5|123"
+    );
+    let large = indirect_eval_tdz_source(true);
+    let small = indirect_eval_tdz_source(false);
+
+    // Confirm the large indirect eval actually preparses top-level functions with `NO_REFS`,
+    // so this test exercises the exact `BodyScanner::visit_function` path.
+    let mut atoms = crate::atom::AtomTable::new();
+    let rules = crate::parser::EvalRules {
+        preparse_min_bytes: 256,
+        in_indirect_eval: true,
+        ..Default::default()
+    };
+    let parsed = crate::parser::parse_script_rules(&large, &mut atoms, false, rules)
+        .expect("parse large indirect eval");
+    let no_refs_count = parsed
+        .arena
+        .functions
+        .iter()
+        .filter(|f| f.lazy.has(crate::parser::ast::LazyBits::NO_REFS))
+        .count();
+    assert!(
+        no_refs_count >= 8,
+        "expected NO_REFS functions, got {no_refs_count}"
+    );
+
+    for source in [&large, &small] {
+        let wrapped = format!("(0, eval)({source:?})");
+        let mut engine = crate::Engine::new().expect("engine");
+        engine.realm_mut().vm.enable_lazy_compilation(256);
+        assert_eq!(engine.eval_script(&wrapped).expect("lazy 256"), expected);
+        let mut forced = crate::Engine::new().expect("forced");
+        forced.realm_mut().vm.enable_lazy_compilation_forced();
+        assert_eq!(forced.eval_script(&wrapped).expect("forced"), expected);
+    }
+
+    // A lexical declared before any `NO_REFS` function still avoids TDZ checks when only
+    // read after initialization, keeping post-init bindings free of unnecessary checks.
+    let after_only = format!(
+        "{}\nlet before = 123;\nfunction readBefore() {{ var p = '{}'; return before; }}\nreadBefore();",
+        " ".repeat(crate::parser::preparse::MIN_PREPARSE_INDIRECT_EVAL_SOURCE),
+        "x".repeat(80),
+    );
+    let mut atoms2 = crate::atom::AtomTable::new();
+    let eval_atom = atoms2.intern("eval");
+    let before_atom = atoms2.intern("before");
+    let rules2 = crate::parser::EvalRules {
+        preparse_min_bytes: 256,
+        in_indirect_eval: true,
+        ..Default::default()
+    };
+    let prog = crate::parser::parse_script_rules(&after_only, &mut atoms2, false, rules2)
+        .expect("parse after_only");
+    let mut decls = crate::compiler::scope::collect_block_lexicals(&prog.arena, prog.statements());
+    crate::compiler::scope::analyze_lexicals(&prog.arena, prog.statements(), &mut decls, eval_atom);
+    let before_decl = decls
+        .iter()
+        .find(|d| d.atom == before_atom)
+        .expect("before decl");
+    assert!(!before_decl.needs_tdz);
+}
+
+#[test]
+fn early_reads_marks_unwritten_vars_for_no_refs_functions() {
+    let prefix = " ".repeat(crate::parser::preparse::MIN_PREPARSE_SOURCE);
+    let pad = "x".repeat(80);
+    // An unhoisted function expression only reads vars not yet written (`b`, not `a`).
+    // A hoisted declaration may run before `var a = 1`, so both `a` and `b` are marked.
+    for (stmt, want) in [
+        (
+            format!("var f = function() {{ var p = '{pad}'; return b; }};"),
+            0b10,
+        ),
+        (
+            format!("function skip() {{ var p = '{pad}'; return b; }}"),
+            0b11,
+        ),
+    ] {
+        let source = format!("{prefix}\nvar a = 1;\n{stmt}\nvar b = 2;\n");
+        let mut atoms = crate::atom::AtomTable::new();
+        let a = atoms.intern("a");
+        let b = atoms.intern("b");
+        let prog = crate::parser::parse_script_with_lazy(&source, &mut atoms, false, false, 256)
+            .expect("parse");
+        assert!(
+            prog.arena
+                .functions
+                .iter()
+                .any(|f| f.lazy.has(crate::parser::ast::LazyBits::NO_REFS))
+        );
+        let mask = crate::compiler::scope::early_reads(&prog.arena, prog.statements(), &[a, b]);
+        assert_eq!(mask & 0b11, want);
+    }
+}
