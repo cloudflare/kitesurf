@@ -27,11 +27,11 @@ tokenizer attribute scratch buffer on discard, and truncate the formatting
 attribute arena when a lazy entry is popped from its tail.
 ---
  src/tokenizer/interface.rs |   19 +
- src/tokenizer/mod.rs       | 1785 +++++++++++++++++++++++-------------
- src/tree_builder/mod.rs    |  534 ++++++++---
+ src/tokenizer/mod.rs       | 1783 +++++++++++++++++++++++-------------
+ src/tree_builder/mod.rs    |  563 ++++++++----
  src/tree_builder/rules.rs  |  487 +++++-----
  src/tree_builder/types.rs  |   73 +-
- 5 files changed, 1901 insertions(+), 997 deletions(-)
+ 5 files changed, 1916 insertions(+), 1009 deletions(-)
 
 diff --git a/src/tokenizer/interface.rs b/src/tokenizer/interface.rs
 index 7d6bf64..8c329c6 100644
@@ -64,7 +64,7 @@ index 7d6bf64..8c329c6 100644
      let mut a = a.to_vec();
      let mut b = b.to_vec();
 diff --git a/src/tokenizer/mod.rs b/src/tokenizer/mod.rs
-index 236569e..212ab3c 100644
+index 236569e..b47a4f3 100644
 --- a/src/tokenizer/mod.rs
 +++ b/src/tokenizer/mod.rs
 @@ -56,6 +56,20 @@ enum FastTagOutcome {
@@ -882,7 +882,7 @@ index 236569e..212ab3c 100644
                      break;
                  }
                  let rest = &front_buffer.as_bytes()[cursor..];
-@@ -3163,6 +3263,133 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3163,6 +3263,131 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
          }
      }
 
@@ -909,13 +909,13 @@ index 236569e..212ab3c 100644
 +            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 +            {
 +                use core::arch::wasm32::{
-+                    i8x16_bitmask, i8x16_ne, u8x16_ge, u8x16_le, u8x16_splat, v128_and,
++                    i8x16_bitmask, i8x16_ne, u8x16_le, u8x16_splat, u8x16_sub,
 +                };
 +                let zero = u8x16_splat(0);
 +                let stop_lo_v = Self::load16(stop_lo);
 +                let hi_v = Self::load16(&NIBBLE_HI);
 +                let upper_a_v = u8x16_splat(b'A');
-+                let upper_z_v = u8x16_splat(b'Z');
++                let upper_range_v = u8x16_splat(b'Z' - b'A');
 +                let mut i = 0usize;
 +                for chunk in bytes.chunks_exact(16) {
 +                    let Ok(arr) = <&[u8; 16]>::try_from(chunk) else {
@@ -924,10 +924,8 @@ index 236569e..212ab3c 100644
 +                    let v = Self::load16(arr);
 +                    let stop_mask =
 +                        i8x16_bitmask(i8x16_ne(Self::nibble_match(v, stop_lo_v, hi_v), zero));
-+                    let upper_mask = i8x16_bitmask(v128_and(
-+                        u8x16_ge(v, upper_a_v),
-+                        u8x16_le(v, upper_z_v),
-+                    ));
++                    let upper_mask =
++                        i8x16_bitmask(u8x16_le(u8x16_sub(v, upper_a_v), upper_range_v));
 +                    if stop_mask != 0 {
 +                        let pos = stop_mask.trailing_zeros();
 +                        if (upper_mask & ((1u16 << pos) - 1)) != 0 {
@@ -1016,7 +1014,7 @@ index 236569e..212ab3c 100644
      #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
      #[inline(always)]
      fn load16(chunk: &[u8; 16]) -> core::arch::wasm32::v128 {
-@@ -3264,9 +3491,9 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3264,9 +3489,9 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
          (i, n_newlines, simd_ascii && tail_or < 0x80, stop_byte)
      }
 
@@ -1028,7 +1026,7 @@ index 236569e..212ab3c 100644
      fn scan_quoted_slice_len<const TRACK_ASCII: bool>(
          bytes: &[u8],
          quote: u8,
-@@ -3275,15 +3502,15 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3275,15 +3500,15 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
          let (simd_ascii, mut i) = {
              #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
              {
@@ -1048,7 +1046,7 @@ index 236569e..212ab3c 100644
                  for chunk in bytes.chunks_exact(16) {
                      let Ok(arr) = <&[u8; 16]>::try_from(chunk) else {
                          break;
-@@ -3291,26 +3518,40 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3291,26 +3516,40 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
                      let v = Self::load16(arr);
                      let stop = v128_or(
                          v128_or(i8x16_eq(v, q_mask), i8x16_eq(v, amp_mask)),
@@ -1098,7 +1096,7 @@ index 236569e..212ab3c 100644
              }
              #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
              {
-@@ -3342,6 +3583,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3342,6 +3581,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
      /// starting at a decoded first entity `(c1, c2, consumed)` and appending to `out`, then pops
      /// the total consumed prefix from `front_buffer` in a single `pop_front` call. Returns whether
      /// everything appended to `out` is ASCII.
@@ -1106,7 +1104,7 @@ index 236569e..212ab3c 100644
      fn coalesce_data_entities(
          &self,
          front_buffer: &mut StrTendril,
-@@ -3392,18 +3634,12 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3392,18 +3632,12 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
          all_ascii
      }
 
@@ -1126,7 +1124,7 @@ index 236569e..212ab3c 100644
      fn decode_fast_semi_entity(bytes: &[u8]) -> Option<(char, Option<char>, usize)> {
          if bytes.len() < 4 || bytes[0] != b'&' {
              return None;
-@@ -3511,7 +3747,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3511,7 +3745,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
          target_arch = "aarch64",
          all(target_arch = "wasm32", target_feature = "simd128")
      ))]
@@ -1135,7 +1133,7 @@ index 236569e..212ab3c 100644
      fn intern_ascii_lower(
          front_buffer: &str,
          start: usize,
-@@ -3598,6 +3834,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3598,6 +3832,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
                      b"section" => Some(local_name!("section")),
                      b"article" => Some(local_name!("article")),
                      b"colspan" => Some(local_name!("colspan")),
@@ -1143,7 +1141,7 @@ index 236569e..212ab3c 100644
                      _ => None,
                  },
                  _ => None,
-@@ -3627,24 +3864,24 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3627,24 +3862,24 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
      #[cold]
      #[inline(never)]
      fn build_tag_from_spans(
@@ -1173,7 +1171,7 @@ index 236569e..212ab3c 100644
              };
              attrs.push(Attribute {
                  name: QualName::new(None, ns!(), attr_name),
-@@ -3669,7 +3906,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3669,7 +3904,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
      #[cold]
      #[inline(never)]
      fn build_tag_from_interned(
@@ -1182,7 +1180,7 @@ index 236569e..212ab3c 100644
          name: LocalName,
          fast_attrs: &mut [(LocalName, u32, u32)],
          self_closing: bool,
-@@ -3680,7 +3917,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3680,7 +3915,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
              let value = if ve <= vs {
                  StrTendril::new()
              } else {
@@ -1191,7 +1189,7 @@ index 236569e..212ab3c 100644
              };
              attrs.push(Attribute {
                  name: QualName::new(None, ns!(), mem::take(attr_name)),
-@@ -3696,6 +3933,173 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3696,6 +3931,173 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
          }
      }
 
@@ -1365,7 +1363,7 @@ index 236569e..212ab3c 100644
      #[cfg(any(
          target_arch = "x86",
          target_arch = "x86_64",
-@@ -3703,29 +4107,37 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3703,29 +4105,37 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
          all(target_arch = "wasm32", target_feature = "simd128")
      ))]
      #[inline]
@@ -1410,7 +1408,7 @@ index 236569e..212ab3c 100644
          }
          Some(out)
      }
-@@ -3736,107 +4148,365 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3736,107 +4146,365 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
          target_arch = "aarch64",
          all(target_arch = "wasm32", target_feature = "simd128")
      ))]
@@ -1855,7 +1853,7 @@ index 236569e..212ab3c 100644
          if after_name == b'>' || after_name == b'/' {
              let self_closing = after_name == b'/';
              let tag_end = if self_closing {
-@@ -3847,59 +4517,23 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3847,59 +4515,23 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
              } else {
                  name_end + 1
              };
@@ -1925,7 +1923,7 @@ index 236569e..212ab3c 100644
          // untouched and avoids allocating `Vec<Attribute>`.
          // Tuple: `(name_start, name_end, val_start, val_end, name_has_upper, val_has_entity)`.
          let mut attr_spans = self.fast_attr_spans.borrow_mut();
-@@ -3908,13 +4542,11 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3908,13 +4540,11 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
          let mut extra_lines = 0u64;
          let mut any_has_entity = false;
          let mut all_vals_ascii = true;
@@ -1940,7 +1938,7 @@ index 236569e..212ab3c 100644
              while i < bytes.len() {
                  match bytes[i] {
                      b' ' | b'\t' | b'\x0C' => i += 1,
-@@ -3948,17 +4580,9 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3948,17 +4578,9 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
              }
 
              let attr_start = i;
@@ -1961,7 +1959,7 @@ index 236569e..212ab3c 100644
              let attr_end = i;
              if attr_end == attr_start || i >= bytes.len() {
                  return None;
-@@ -4011,8 +4635,12 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -4011,8 +4633,12 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
                      i += 1;
                      let vs = i;
                      loop {
@@ -1976,7 +1974,7 @@ index 236569e..212ab3c 100644
                          i += run;
                          if Sink::TRACK_LINES {
                              extra_lines += n_lines;
-@@ -4020,25 +4648,27 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -4020,25 +4646,27 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
                          if !is_ascii {
                              all_vals_ascii = false;
                          }
@@ -2015,7 +2013,7 @@ index 236569e..212ab3c 100644
                          return None;
                      }
                      (vs, ve)
-@@ -4046,20 +4676,23 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -4046,20 +4674,23 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
                      // Unquoted attribute value (`href=#foo`, `colspan=2`): bail on any HTML5
                      // parse-error char, entity `&`, `\r`, `\0`, or empty value (`>`).
                      let vs = i;
@@ -2050,7 +2048,7 @@ index 236569e..212ab3c 100644
                          return None;
                      }
                      (vs, i)
-@@ -4074,20 +4707,20 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -4074,20 +4705,20 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
 
              // Reject duplicate attributes (fall back to state machine for error/flag parity).
              let new_len = attr_end - attr_start;
@@ -2084,7 +2082,7 @@ index 236569e..212ab3c 100644
              any_has_entity |= val_has_entity;
              attr_spans.push((
                  attr_start as u32,
-@@ -4099,96 +4732,22 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -4099,96 +4730,22 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
              ));
          }
 
@@ -2196,7 +2194,7 @@ index 236569e..212ab3c 100644
 
      #[cfg(any(
 diff --git a/src/tree_builder/mod.rs b/src/tree_builder/mod.rs
-index 46fd3c7..1996610 100644
+index 46fd3c7..436c231 100644
 --- a/src/tree_builder/mod.rs
 +++ b/src/tree_builder/mod.rs
 @@ -196,9 +196,12 @@ pub struct TreeBuilder<Handle, Sink> {
@@ -2252,7 +2250,29 @@ index 46fd3c7..1996610 100644
                      let name = self.sink.elem_name(h);
                      match *name.ns() {
                          ns!(html) => print!(" {}", name.local_name()),
-@@ -702,6 +711,8 @@ where
+@@ -573,8 +582,11 @@ where
+ {
+     type Handle = Handle;
+
++    // Kitesurf's sinks never read line numbers; skip newline tracking in the tokenizer.
++    const TRACK_LINES: bool = false;
++
+     fn process_token(&self, token: tokenizer::Token, line_number: u64) -> TokenSinkResult<Handle> {
+-        if line_number != self.current_line.get() {
++        if Self::TRACK_LINES && line_number != self.current_line.get() {
+             self.current_line.set(line_number);
+             self.sink.set_current_line(line_number);
+         }
+@@ -648,7 +660,7 @@ where
+
+     #[inline]
+     fn process_text_slice(&self, text: &str, line_number: u64, known_ascii: bool) {
+-        if line_number != self.current_line.get() {
++        if Self::TRACK_LINES && line_number != self.current_line.get() {
+             self.current_line.set(line_number);
+             self.sink.set_current_line(line_number);
+         }
+@@ -702,6 +714,8 @@ where
                  | InsertionMode::InCell
                  | InsertionMode::InCaption
                  | InsertionMode::InRow
@@ -2261,7 +2281,7 @@ index 46fd3c7..1996610 100644
          ) {
              return false;
          }
-@@ -710,15 +721,11 @@ where
+@@ -710,33 +724,56 @@ where
              return false;
          };
          let elem_name = self.sink.elem_name(top);
@@ -2273,60 +2293,72 @@ index 46fd3c7..1996610 100644
 +        if *elem_name.ns() != ns!(html) || elem_name.local_name().as_bytes() != name_bytes {
              return false;
          }
-         if mode == InsertionMode::InRow {
+-        if mode == InsertionMode::InRow {
 -            if *local == local_name!("tr") {
-+            if matches!(name_bytes, b"tr") {
++        if mode != InsertionMode::InBody {
++            if mode == InsertionMode::InRow {
++                if matches!(name_bytes, b"tr") {
++                    drop(elem_name);
++                    open.pop();
++                    self.mode.set(InsertionMode::InTableBody);
++                    return true;
++                }
++                return false;
++            }
++            if mode == InsertionMode::InCell && matches!(name_bytes, b"td" | b"th") {
                  drop(elem_name);
                  open.pop();
-                 self.mode.set(InsertionMode::InTableBody);
-@@ -726,9 +733,7 @@ where
+-                self.mode.set(InsertionMode::InTableBody);
++                drop(open);
++                self.clear_active_formatting_to_marker();
++                self.mode.set(InsertionMode::InRow);
+                 return true;
              }
-             return false;
+-            return false;
++            if mode == InsertionMode::InTableBody
++                && matches!(name_bytes, b"tbody" | b"tfoot" | b"thead")
++            {
++                drop(elem_name);
++                open.pop();
++                self.mode.set(InsertionMode::InTable);
++                return true;
++            }
++            if mode == InsertionMode::InTable && matches!(name_bytes, b"table") {
++                drop(elem_name);
++                open.pop();
++                drop(open);
++                let new_mode = self.reset_insertion_mode();
++                self.mode.set(new_mode);
++                return true;
++            }
++            if mode == InsertionMode::InCaption && matches!(name_bytes, b"caption") {
++                drop(elem_name);
++                open.pop();
++                drop(open);
++                self.clear_active_formatting_to_marker();
++                self.mode.set(InsertionMode::InTable);
++                return true;
++            }
++            if matches!(mode, InsertionMode::InTableBody | InsertionMode::InTable) {
++                return false;
++            }
          }
 -        if mode == InsertionMode::InCell
 -            && matches!(*local, local_name!("td") | local_name!("th"))
 -        {
-+        if mode == InsertionMode::InCell && matches!(name_bytes, b"td" | b"th") {
-             drop(elem_name);
-             open.pop();
-             drop(open);
-@@ -736,7 +741,34 @@ where
-             self.mode.set(InsertionMode::InRow);
-             return true;
-         }
+-            drop(elem_name);
+-            open.pop();
+-            drop(open);
+-            self.clear_active_formatting_to_marker();
+-            self.mode.set(InsertionMode::InRow);
+-            return true;
+-        }
 -        let kind = classify_fast_end_tag(local);
-+        if mode == InsertionMode::InTableBody
-+            && matches!(name_bytes, b"tbody" | b"tfoot" | b"thead")
-+        {
-+            drop(elem_name);
-+            open.pop();
-+            self.mode.set(InsertionMode::InTable);
-+            return true;
-+        }
-+        if mode == InsertionMode::InTable && matches!(name_bytes, b"table") {
-+            drop(elem_name);
-+            open.pop();
-+            drop(open);
-+            let new_mode = self.reset_insertion_mode();
-+            self.mode.set(new_mode);
-+            return true;
-+        }
-+        if mode == InsertionMode::InCaption && matches!(name_bytes, b"caption") {
-+            drop(elem_name);
-+            open.pop();
-+            drop(open);
-+            self.clear_active_formatting_to_marker();
-+            self.mode.set(InsertionMode::InTable);
-+            return true;
-+        }
-+        if matches!(mode, InsertionMode::InTableBody | InsertionMode::InTable) {
-+            return false;
-+        }
 +        let kind = classify_fast_end_tag_bytes(name_bytes);
          drop(elem_name);
          match kind {
              Some(FastEndTag::Simple) => {
-@@ -753,11 +785,16 @@ where
+@@ -753,11 +790,16 @@ where
                  let mut af = self.active_formatting.borrow_mut();
                  let fast_ok = matches!(
                      af.last(),
@@ -2346,7 +2378,7 @@ index 46fd3c7..1996610 100644
                      open.pop();
                      true
                  } else {
-@@ -768,7 +805,7 @@ where
+@@ -768,7 +810,7 @@ where
          }
      }
 
@@ -2355,7 +2387,7 @@ index 46fd3c7..1996610 100644
      fn try_process_fast_start_tag(
          &self,
          name: &LocalName,
-@@ -815,6 +852,60 @@ where
+@@ -815,6 +857,60 @@ where
              }
              return false;
          }
@@ -2416,7 +2448,7 @@ index 46fd3c7..1996610 100644
          if !matches!(
              mode,
              InsertionMode::InBody | InsertionMode::InCell | InsertionMode::InCaption
-@@ -841,6 +932,38 @@ where
+@@ -841,6 +937,38 @@ where
              local_name!("param") | local_name!("source") | local_name!("track") => {
                  return self.create_element_slices(name, buf, attrs).is_some();
              },
@@ -2455,7 +2487,7 @@ index 46fd3c7..1996610 100644
              _ => {},
          }
          if self_closing {
-@@ -917,6 +1040,61 @@ where
+@@ -917,6 +1045,61 @@ where
                  self.close_p_element_in_button_scope();
                  self.insert_element_slices(name, buf, attrs).is_some()
              },
@@ -2517,7 +2549,7 @@ index 46fd3c7..1996610 100644
              local_name!("span")
              | local_name!("label")
              | local_name!("cite")
-@@ -950,7 +1128,7 @@ where
+@@ -950,7 +1133,7 @@ where
              | local_name!("tt")
              | local_name!("u") => {
                  self.reconstruct_active_formatting_elements();
@@ -2526,7 +2558,7 @@ index 46fd3c7..1996610 100644
              },
              local_name!("a") => {
                  let no_open_a = {
-@@ -963,7 +1141,10 @@ where
+@@ -963,7 +1146,10 @@ where
                                  ok = false;
                                  break;
                              },
@@ -2538,7 +2570,7 @@ index 46fd3c7..1996610 100644
                                  ok = false;
                                  break;
                              },
-@@ -976,7 +1157,7 @@ where
+@@ -976,7 +1162,7 @@ where
                      return false;
                  }
                  self.reconstruct_active_formatting_elements();
@@ -2547,7 +2579,7 @@ index 46fd3c7..1996610 100644
              },
              ref other if other.as_bytes().contains(&b'-') => {
                  self.reconstruct_active_formatting_elements();
-@@ -1005,7 +1186,7 @@ where
+@@ -1005,7 +1191,7 @@ where
      Handle: Clone,
      Sink: FastTreeSink<Handle = Handle>,
  {
@@ -2556,7 +2588,7 @@ index 46fd3c7..1996610 100644
      fn create_element_slices(
          &self,
          name: &LocalName,
-@@ -1045,15 +1226,16 @@ where
+@@ -1045,15 +1231,16 @@ where
          Some(())
      }
 
@@ -2575,7 +2607,7 @@ index 46fd3c7..1996610 100644
                  let af = self.active_formatting.borrow();
                  let mut found = false;
                  for entry in af.iter().rev() {
-@@ -1063,7 +1245,10 @@ where
+@@ -1063,7 +1250,10 @@ where
                              found = true;
                              break;
                          },
@@ -2587,7 +2619,7 @@ index 46fd3c7..1996610 100644
                              found = true;
                              break;
                          },
-@@ -1085,36 +1270,22 @@ where
+@@ -1085,36 +1275,22 @@ where
                  return true;
              }
          }
@@ -2634,7 +2666,7 @@ index 46fd3c7..1996610 100644
          true
      }
  }
-@@ -1127,80 +1298,66 @@ enum FastEndTag {
+@@ -1127,80 +1303,66 @@ enum FastEndTag {
  }
 
  #[inline]
@@ -2773,7 +2805,7 @@ index 46fd3c7..1996610 100644
      }
  }
 
-@@ -1230,8 +1387,8 @@ impl<'a, Handle> Iterator for ActiveFormattingIter<'a, Handle> {
+@@ -1230,8 +1392,8 @@ impl<'a, Handle> Iterator for ActiveFormattingIter<'a, Handle> {
          match self.iter.next() {
              None | Some((_, &FormatEntry::Marker)) => None,
              Some((i, FormatEntry::Element(h, t))) => Some((i, h, t)),
@@ -2784,7 +2816,7 @@ index 46fd3c7..1996610 100644
              },
          }
      }
-@@ -1296,24 +1453,31 @@ where
+@@ -1296,24 +1458,31 @@ where
      /// Materializes any deferred formatting elements into full `FormatEntry::Element` entries
      /// before slow-path algorithms inspect or clone their `Tag` attributes.
      #[cold]
@@ -2828,7 +2860,7 @@ index 46fd3c7..1996610 100644
          }
          self.deferred_fmt.set(false);
      }
-@@ -1334,7 +1498,8 @@ where
+@@ -1334,7 +1503,8 @@ where
              .position(|n| match n {
                  FormatEntry::Marker => false,
                  FormatEntry::Element(ref handle, _)
@@ -2838,7 +2870,7 @@ index 46fd3c7..1996610 100644
                      self.sink.same_node(handle, element)
                  },
              })
-@@ -1418,9 +1583,13 @@ where
+@@ -1418,9 +1588,13 @@ where
                  (Some(cur), Some(FormatEntry::Element(fmt_h, fmt_tag))) => {
                      fmt_tag.name == subject && self.sink.same_node(fmt_h, cur)
                  },
@@ -2855,7 +2887,7 @@ index 46fd3c7..1996610 100644
                  _ => false,
              };
              if fast_ok {
-@@ -1433,6 +1602,7 @@ where
+@@ -1433,6 +1607,7 @@ where
      }
 
      #[cold]
@@ -2863,7 +2895,7 @@ index 46fd3c7..1996610 100644
      fn adoption_agency_slow(&self, subject: LocalName) {
          self.materialize_active_formatting();
          // 1.
-@@ -1555,8 +1725,8 @@ where
+@@ -1555,8 +1730,8 @@ where
                          assert!(self.sink.same_node(h, &node));
                          t.clone()
                      },
@@ -2874,7 +2906,7 @@ index 46fd3c7..1996610 100644
                      },
                      FormatEntry::Marker => panic!("Found marker during adoption agency"),
                  };
-@@ -1722,7 +1892,9 @@ where
+@@ -1722,7 +1897,9 @@ where
      fn is_marker_or_open(&self, entry: &FormatEntry<Handle>) -> bool {
          match *entry {
              FormatEntry::Marker => true,
@@ -2885,7 +2917,7 @@ index 46fd3c7..1996610 100644
                  .open_elems
                  .borrow()
                  .iter()
-@@ -1754,6 +1926,7 @@ where
+@@ -1754,6 +1931,7 @@ where
      }
 
      #[cold]
@@ -2893,7 +2925,7 @@ index 46fd3c7..1996610 100644
      fn reconstruct_active_formatting_elements_slow(&self) {
          self.materialize_active_formatting();
          // Step 3. Let entry be the last (most recently added) element in the list of active formatting elements.
-@@ -1784,7 +1957,7 @@ where
+@@ -1784,7 +1962,7 @@ where
              // to obtain new element.
              let tag = match self.active_formatting.borrow()[entry_index] {
                  FormatEntry::Element(_, ref t) => t.clone(),
@@ -2902,7 +2934,7 @@ index 46fd3c7..1996610 100644
                      unreachable!("reconstruct_active_formatting_elements_slow materializes entries")
                  },
                  FormatEntry::Marker => {
-@@ -2030,6 +2203,7 @@ where
+@@ -2030,6 +2208,7 @@ where
          res
      }
 
@@ -2910,7 +2942,7 @@ index 46fd3c7..1996610 100644
      fn process_chars_in_table(&self, token: Token) -> ProcessResult<Handle> {
          declare_tag_set!(table_outer = "table" "tbody" "tfoot" "thead" "tr");
          if self.current_node_in(table_outer) {
-@@ -2329,6 +2503,7 @@ where
+@@ -2329,6 +2508,7 @@ where
          let mut matches = 0usize;
          {
              let active_formatting = self.active_formatting.borrow();
@@ -2918,7 +2950,7 @@ index 46fd3c7..1996610 100644
              for (i, entry) in active_formatting.iter().enumerate().rev() {
                  let is_match = match entry {
                      FormatEntry::Marker => break,
-@@ -2341,6 +2516,14 @@ where
+@@ -2341,6 +2521,14 @@ where
                                  &self.sink.clone_element_attrs(handle),
                              )
                      },
@@ -2933,7 +2965,7 @@ index 46fd3c7..1996610 100644
                  };
                  if is_match {
                      first_match = Some(i);
-@@ -2349,13 +2532,69 @@ where
+@@ -2349,13 +2537,69 @@ where
              }
          }
          if matches >= 3 {
@@ -3006,7 +3038,7 @@ index 46fd3c7..1996610 100644
      fn create_formatting_element_for(&self, tag: Tag) -> Handle {
          // FIXME: This really wants unit tests.
          self.noahs_ark_remove(&tag);
-@@ -2377,6 +2616,9 @@ where
+@@ -2377,6 +2621,9 @@ where
          loop {
              match self.active_formatting.borrow_mut().pop() {
                  None | Some(FormatEntry::Marker) => break,
