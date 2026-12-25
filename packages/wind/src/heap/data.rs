@@ -61,7 +61,28 @@ impl SpareLists {
         {
             return list;
         }
+        Self::alloc_many_cold(count)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_many_cold(count: usize) -> Vec<UpvalId> {
         Vec::with_capacity(count.max(LIST_ROOM))
+    }
+
+    /// Pops a spare list only when it already has room for at least one more upvalue.
+    /// Avoids returning `Vec` from cold helpers, which would spill to the Wasm shadow stack.
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(always)]
+    pub(crate) fn pop_with_room(&mut self) -> Option<Vec<UpvalId>> {
+        let has_room = self
+            .0
+            .last()
+            .is_some_and(|list| list.len() < list.capacity());
+        if has_room {
+            return self.0.pop();
+        }
+        None
     }
 
     /// Takes back the list of a closure that was freed. All spare lists have the same room,

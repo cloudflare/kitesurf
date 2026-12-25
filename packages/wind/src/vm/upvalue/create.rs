@@ -1,0 +1,431 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Fast-path and cold-path JS closure allocation and upvalue capture resolution.
+
+#[cfg(not(feature = "gc_zeal"))]
+use core::num::NonZeroU32;
+
+use crate::atom::Atom;
+use crate::compiler::bytecode::{ChunkBody, ChunkFlags, UpvalueDesc, decode_bx};
+use crate::error::{ErrorKind, JsError};
+use crate::heap::ClosureData;
+#[cfg(feature = "gc_zeal")]
+use crate::heap::{ObjectKind, ObjHeader, SlabClass};
+use crate::value::{ChunkId, ObjectId, UpvalId, Value};
+
+use super::{OpenUpvalue, capture_upvalue_in, closure_home};
+use crate::vm::Vm;
+use crate::vm::call::closure_payload;
+use crate::vm::dispatch_cold::Pin;
+
+/// Runs `ExtOp::NewClosure` in the interpreter loop without going through `exec_ext`.
+/// Returns `false` when the closure carries a dynamic scope or its chunk is not resident.
+#[inline(always)]
+pub(in crate::vm) fn new_closure_in_loop(
+    vm: &mut Vm,
+    pin: Pin,
+    reg_base: usize,
+    word: u32,
+    payload: u32,
+) -> bool {
+    let Ok(child_index) = u16::try_from(payload) else {
+        return false;
+    };
+    let Some(&chunk) = pin.body().child_chunks().get(usize::from(child_index)) else {
+        return false;
+    };
+    create_closure_to_reg(vm, reg_base as u32, decode_bx(word) as u8, chunk)
+}
+
+crate::vm::slot::slot_dispatch! {
+    fn create_closure_to_reg -> (
+        create_closure_to_reg_slot,
+        create_closure_to_reg_slow,
+        create_closure_to_reg_body
+    )(vm: &mut Vm, reg_base: u32, reg: u8, chunk: ChunkId) -> bool
+}
+
+#[inline(always)]
+fn create_closure_to_reg_body(vm: &mut Vm, reg_base: u32, reg: u8, chunk: ChunkId) -> bool {
+    let Some(frame) = vm.frames.last() else {
+        return false;
+    };
+    let Some(closure) = create_closure_for_body(vm, reg_base, frame.closure(), chunk) else {
+        return false;
+    };
+    if let Some(slot) = vm.regs.get_mut(reg_base as usize + usize::from(reg)) {
+        *slot = Value::from_object(closure);
+    }
+    true
+}
+
+/// Creates a closure for child chunk `child_index` of the active chunk.
+/// Evicted chunks are materialized before delegating to the shared constructor.
+pub(crate) fn create_closure(
+    vm: &mut Vm,
+    frame_index: usize,
+    child_index: usize,
+) -> Result<ObjectId, JsError> {
+    let frame = vm
+        .frames
+        .get(frame_index)
+        .copied()
+        .ok_or_else(|| JsError::new(ErrorKind::InternalError, "no active frame for closure"))?;
+    let chunk = resident_body(vm, frame.chunk())?
+        .child_chunks()
+        .get(child_index)
+        .copied()
+        .ok_or_else(|| {
+            JsError::new(ErrorKind::InternalError, "closure child index out of range")
+        })?;
+    if vm
+        .chunks
+        .get(chunk)
+        .and_then(crate::compiler::bytecode::Chunk::as_resident)
+        .is_none()
+    {
+        vm.ensure_resident(chunk)?;
+    }
+    create_closure_for(vm, frame.reg_base(), frame.closure(), chunk)
+        .ok_or_else(|| JsError::new(ErrorKind::InternalError, "chunk is not resident"))
+}
+
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn create_closure_for(
+    vm: &mut Vm,
+    reg_base: u32,
+    parent_closure: ObjectId,
+    chunk: ChunkId,
+) -> Option<ObjectId> {
+    create_closure_for_body(vm, reg_base, parent_closure, chunk)
+}
+
+#[derive(Clone, Copy)]
+enum CapturePlan {
+    Empty,
+    SingleLocal(u16),
+    Many,
+}
+
+#[inline(always)]
+fn create_closure_for_body(
+    vm: &mut Vm,
+    reg_base: u32,
+    parent_closure: ObjectId,
+    chunk: ChunkId,
+) -> Option<ObjectId> {
+    const WITHOUT: u16 = ChunkFlags::ARROW | ChunkFlags::ASYNC | ChunkFlags::METHOD;
+    let (flags, plan) = {
+        let body = vm.chunks.get(chunk)?.as_resident()?;
+        #[cfg(test)]
+        crate::counters::count(crate::counters::Event::Closure);
+        let plan = match body.upvalues.as_slice() {
+            [] => CapturePlan::Empty,
+            &[d] if d.is_local => CapturePlan::SingleLocal(d.index),
+            _ => CapturePlan::Many,
+        };
+        (body.flags, plan)
+    };
+    let proto = if (flags.0 & (ChunkFlags::GENERATOR | ChunkFlags::ASYNC)) != 0 {
+        special_proto(vm, flags).or(vm.intrinsics.function_proto)
+    } else {
+        vm.intrinsics.function_proto
+    };
+    let home = if flags.has(ChunkFlags::ARROW) {
+        closure_home(vm, parent_closure)
+    } else {
+        None
+    };
+    let is_class1 = flags.0 & WITHOUT != 0 && !flags.has(ChunkFlags::GENERATOR);
+    #[cfg(not(feature = "gc_zeal"))]
+    {
+        finish_closure_fast(
+            vm,
+            (reg_base, parent_closure, chunk),
+            (proto, home, is_class1),
+            plan,
+        )
+    }
+    #[cfg(feature = "gc_zeal")]
+    {
+        finish_closure_zeal(
+            vm,
+            (reg_base, parent_closure, chunk),
+            (proto, home, is_class1),
+            plan,
+        )
+    }
+}
+
+#[cfg(not(feature = "gc_zeal"))]
+#[inline(always)]
+fn finish_closure_fast(
+    vm: &mut Vm,
+    (reg_base, parent_closure, chunk): (u32, ObjectId, ChunkId),
+    (proto, home, is_class1): (Option<ObjectId>, Option<ObjectId>, bool),
+    plan: CapturePlan,
+) -> Option<ObjectId> {
+    let index = match plan {
+        CapturePlan::SingleLocal(local_idx) => {
+            let slot = reg_base.saturating_add(u32::from(local_idx));
+            let upval = capture_upvalue_in(
+                &mut vm.heap.upvalues,
+                &mut vm.open_upvals,
+                &mut vm.open_upvals_top,
+                &mut vm.open_for_slot,
+                slot,
+            )?;
+            alloc_closure_data_one(&mut vm.heap, upval, home)
+        }
+        CapturePlan::Empty => match home {
+            Some(home) => alloc_empty_home_closure(&mut vm.heap, home),
+            None => 0,
+        },
+        CapturePlan::Many => {
+            alloc_closure_data_many(vm, reg_base, parent_closure, chunk, home)?.get()
+        }
+    };
+    // Outside `gc_zeal`, `alloc_closure_cell` never runs GC or sweeps `heap.closures`,
+    // so the new `ClosureData` slot stays live until `payload` binds it to the cell.
+    vm.heap
+        .alloc_closure_cell(is_class1, proto, closure_payload(index, Some(chunk)))
+}
+
+#[cfg(not(feature = "gc_zeal"))]
+#[inline(always)]
+fn alloc_closure_data_one(
+    heap: &mut crate::heap::Heap,
+    upval: UpvalId,
+    home: Option<ObjectId>,
+) -> u32 {
+    let spare_lists = &mut heap.spare_lists;
+    let allocated = heap
+        .closures
+        .alloc_free_with(|| alloc_closure_data_one_build(spare_lists, upval, home));
+    match allocated {
+        Some(raw) => raw,
+        None => alloc_closure_data_one_cold(heap, upval, home),
+    }
+}
+
+#[cfg(not(feature = "gc_zeal"))]
+#[inline(always)]
+fn alloc_closure_data_one_build(
+    spare_lists: &mut crate::heap::data::SpareLists,
+    upval: UpvalId,
+    home: Option<ObjectId>,
+) -> Option<ClosureData> {
+    let mut upvalues = spare_lists.pop_with_room()?;
+    if upvalues.len() >= upvalues.capacity() {
+        return None;
+    }
+    upvalues.push(upval);
+    Some(ClosureData {
+        env: None,
+        upvalues,
+        home,
+    })
+}
+
+#[cfg(not(feature = "gc_zeal"))]
+#[cold]
+#[inline(never)]
+fn alloc_closure_data_one_cold(
+    heap: &mut crate::heap::Heap,
+    upval: UpvalId,
+    home: Option<ObjectId>,
+) -> u32 {
+    let mut upvalues = heap.spare_lists.take(1);
+    upvalues.push(upval);
+    heap.closures.alloc_raw(ClosureData {
+        env: None,
+        upvalues,
+        home,
+    })
+}
+
+#[cfg(not(feature = "gc_zeal"))]
+#[cold]
+#[inline(never)]
+fn alloc_empty_home_closure(heap: &mut crate::heap::Heap, home: ObjectId) -> u32 {
+    heap.closures.alloc_raw_with_bytes(
+        ClosureData {
+            env: None,
+            upvalues: Vec::new(),
+            home: Some(home),
+        },
+        0,
+    )
+}
+
+#[cfg(feature = "gc_zeal")]
+fn finish_closure_zeal(
+    vm: &mut Vm,
+    (reg_base, parent_closure, chunk): (u32, ObjectId, ChunkId),
+    (proto, home, is_class1): (Option<ObjectId>, Option<ObjectId>, bool),
+    plan: CapturePlan,
+) -> Option<ObjectId> {
+    let upvalues = match plan {
+        CapturePlan::Empty => Vec::new(),
+        CapturePlan::SingleLocal(local_idx) => {
+            let slot = reg_base.saturating_add(u32::from(local_idx));
+            let upval = capture_upvalue_in(
+                &mut vm.heap.upvalues,
+                &mut vm.open_upvals,
+                &mut vm.open_upvals_top,
+                &mut vm.open_for_slot,
+                slot,
+            )?;
+            let mut list = vm.heap.spare_lists.take(1);
+            list.push(upval);
+            list
+        }
+        CapturePlan::Many => {
+            let body = vm.chunks.get(chunk)?.as_resident()?;
+            resolve_descriptors(
+                &mut vm.heap,
+                &mut vm.open_upvals,
+                &mut vm.open_upvals_top,
+                &mut vm.open_for_slot,
+                (reg_base, parent_closure),
+                body.upvalues.as_slice(),
+            )?
+        }
+    };
+    let mut header = ObjHeader::new(ObjectKind::Closure);
+    header.proto = proto;
+    header.flags |= crate::heap::FLAG_CALLABLE;
+    let class = if is_class1 {
+        SlabClass::Class1
+    } else {
+        SlabClass::Class2
+    };
+    if upvalues.is_empty() && home.is_none() {
+        header.payload = closure_payload(0, Some(chunk));
+        return Some(vm.rooted_alloc_object(class, header));
+    }
+    // Under `gc_zeal`, `rooted_alloc_object` runs GC before allocating, so the object
+    // cell must be allocated first and linked to `ClosureData` afterward.
+    let object = vm.rooted_alloc_object(class, header);
+    let index = vm.heap.closures.alloc_raw(ClosureData {
+        env: None,
+        upvalues,
+        home,
+    });
+    vm.heap
+        .set_payload_fresh(object, closure_payload(index, Some(chunk)));
+    Some(object)
+}
+
+#[cfg(not(feature = "gc_zeal"))]
+crate::vm::slot::slot_dispatch! {
+    fn alloc_closure_data_many -> (
+        alloc_closure_data_many_slot,
+        alloc_closure_data_many_slow,
+        alloc_closure_data_many_body
+    )(
+        vm: &mut Vm,
+        reg_base: u32,
+        parent_closure: ObjectId,
+        chunk: ChunkId,
+        home: Option<ObjectId>,
+    ) -> Option<NonZeroU32>
+}
+
+#[cfg(not(feature = "gc_zeal"))]
+#[inline(always)]
+fn alloc_closure_data_many_body(
+    vm: &mut Vm,
+    reg_base: u32,
+    parent_closure: ObjectId,
+    chunk: ChunkId,
+    home: Option<ObjectId>,
+) -> Option<NonZeroU32> {
+    let upvalues = resolve_descriptors(
+        &mut vm.heap,
+        &mut vm.open_upvals,
+        &mut vm.open_upvals_top,
+        &mut vm.open_for_slot,
+        (reg_base, parent_closure),
+        vm.chunks.get(chunk)?.as_resident()?.upvalues.as_slice(),
+    )?;
+    let raw = vm.heap.closures.alloc_raw(ClosureData {
+        env: None,
+        upvalues,
+        home,
+    });
+    NonZeroU32::new(raw)
+}
+
+#[inline(always)]
+fn push_upval(list: &mut Vec<UpvalId>, upval: UpvalId) {
+    if list.len() < list.capacity() {
+        list.push(upval);
+    } else {
+        push_upval_cold(list, upval);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn push_upval_cold(list: &mut Vec<UpvalId>, upval: UpvalId) {
+    list.push(upval);
+}
+
+#[inline(always)]
+fn resolve_descriptors(
+    heap: &mut crate::heap::Heap,
+    open_upvals: &mut Vec<OpenUpvalue>,
+    open_upvals_top: &mut u32,
+    open_for_slot: &mut Vec<Option<UpvalId>>,
+    (reg_base, parent_closure): (u32, ObjectId),
+    descriptors: &[UpvalueDesc],
+) -> Option<Vec<UpvalId>> {
+    let mut list = heap.spare_lists.take(descriptors.len());
+    let mut parent_upvals: Option<Option<&[UpvalId]>> = None;
+    let cells = &heap.cells;
+    let closures = &heap.closures;
+    let upvals = &mut heap.upvalues;
+    for &descriptor in descriptors {
+        if descriptor.is_local {
+            let slot = reg_base.saturating_add(u32::from(descriptor.index));
+            let upval =
+                capture_upvalue_in(upvals, open_upvals, open_upvals_top, open_for_slot, slot)?;
+            push_upval(&mut list, upval);
+        } else {
+            let slice = *parent_upvals.get_or_insert_with(|| {
+                let raw = cells.get(parent_closure.raw() as usize + 1)?[0] as u32;
+                closures.get_raw(raw).map(|data| data.upvalues.as_slice())
+            });
+            if let Some(&upval) = slice.and_then(|s| s.get(usize::from(descriptor.index))) {
+                push_upval(&mut list, upval);
+            }
+        }
+    }
+    Some(list)
+}
+
+/// The prototype of generators and async functions. They do not inherit from
+/// `Function.prototype` directly.
+#[cold]
+#[inline(never)]
+fn special_proto(vm: &mut Vm, flags: ChunkFlags) -> Option<ObjectId> {
+    let atom = match (
+        flags.has(ChunkFlags::GENERATOR),
+        flags.has(ChunkFlags::ASYNC),
+    ) {
+        (false, false) => return None,
+        (false, true) => Atom::ASYNC_FUNCTION_PROTO,
+        (true, false) => vm.atoms.intern("__ks_generator_func_proto"),
+        (true, true) => vm.atoms.intern("__ks_async_gen_func_proto"),
+    };
+    vm.global_binding(atom)?.value.as_object()
+}
+
+fn resident_body(vm: &mut Vm, chunk: ChunkId) -> Result<&ChunkBody, JsError> {
+    vm.chunk_body(chunk)
+}

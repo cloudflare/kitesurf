@@ -116,8 +116,12 @@ pub(super) fn run(
     if op == ExtOp::CopyDataProps as u8 {
         return copy_data_props_in_loop(vm, base, word, payload).then_some(STEP_TWO);
     }
-    if op == ExtOp::NewClosure as u8 || op == ExtOp::CloseUpvals as u8 {
-        return upvalue::run_in_loop(vm, pin, base, word, payload).then_some(STEP_TWO);
+    if op == ExtOp::NewClosure as u8 {
+        return upvalue::new_closure_in_loop(vm, pin, base, word, payload).then_some(STEP_TWO);
+    }
+    if op == ExtOp::CloseUpvals as u8 {
+        upvalue::close_scope_upvalues(vm, base as u32, decode_bx(word) as u8, payload);
+        return Some(STEP_TWO);
     }
     if op == ExtOp::NewRegExp as u8 {
         return new_regexp_in_loop(vm, base, word, payload).then_some(STEP_TWO);
