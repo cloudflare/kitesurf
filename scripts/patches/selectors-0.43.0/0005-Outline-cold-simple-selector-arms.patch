@@ -5,14 +5,14 @@ Subject: [PATCH] Outline cold simple-selector arms
 
 Move the Nth, NthOf, Has, Is, Where, Negation, Host, Part, Slotted and AttributeOther arms into a cold helper so matches_simple_selector no longer reserves their shadow-stack frame on every call. Also move pseudo-element, namespace and attribute parsing arms out of parse_selector's inlined frame, outline the qualified-name slow path, and split the general combinator walk out of matches_complex_selector_after_compound with cold combinator helpers. Inline the hot Class, LocalName, ID and universal compound loop, route NonTSPseudoClass and the remaining cold simple-selector arms through the cold helper, outline sibling combinator steps and failure handling, hoist loop-invariant matching context and debug checks, and fold selectors Debug/ToCss serialization through non-generic DynWriter entry points so downstream crates share one copy per writer.
 
-Also widen the slow combinator prefilter to root/scope components and every non-part combinator, skip the already-checked first simple component of the next compound when matching, and unroll the first three ancestor-hash bloom checks in selector_may_match.
+Also widen the slow combinator prefilter to root/scope components and every non-part combinator, skip the already-checked first simple component of the next compound when matching, unroll the first three ancestor-hash bloom checks in selector_may_match, and force-inline matches_local_name so tag matching stays in the caller frame.
 
 Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
 ---
  builder.rs  |   10 +-
- matching.rs |  806 ++++++++++++++++++++++------------
+ matching.rs |  808 ++++++++++++++++++++++------------
  parser.rs   | 1205 +++++++++++++++++++++++++++++----------------------
- 3 files changed, 1212 insertions(+), 809 deletions(-)
+ 3 files changed, 1213 insertions(+), 810 deletions(-)
 
 diff --git a/builder.rs b/builder.rs
 index bbcd0d2..d29a8e1 100644
@@ -43,7 +43,7 @@ index bbcd0d2..d29a8e1 100644
          // Compute the specificity and flags.
          let sf = specificity_and_flags(
 diff --git a/matching.rs b/matching.rs
-index ae15125..98bfa3d 100644
+index ae15125..490c5f7 100644
 --- a/matching.rs
 +++ b/matching.rs
 @@ -16,7 +16,7 @@ use crate::parser::{
@@ -321,7 +321,12 @@ index ae15125..98bfa3d 100644
 
 -    let remaining = selector_iter.remaining_slice();
 -    let cs = context.classes_and_ids_case_sensitivity();
--
++    let context_visited = context.visited_handling();
++    let context_featureless = context.featureless();
++    let quirks_mode = context.quirks_mode() == QuirksMode::Quirks;
++    let log_debug = log::log_enabled!(log::Level::Debug);
++    let mut track_visited = visited_handling != VisitedHandlingMode::AllLinksUnvisited;
+
 -    // Fast path: leftmost compound is a single Class, LocalName, ID, or
 -    // AttributeInNoNamespaceExists component, or consists solely of Class,
 -    // LocalName, ID, AttributeInNoNamespace*, ExplicitUniversalType, or
@@ -366,12 +371,7 @@ index ae15125..98bfa3d 100644
 -            };
 -        }
 -    }
-+    let context_visited = context.visited_handling();
-+    let context_featureless = context.featureless();
-+    let quirks_mode = context.quirks_mode() == QuirksMode::Quirks;
-+    let log_debug = log::log_enabled!(log::Level::Debug);
-+    let mut track_visited = visited_handling != VisitedHandlingMode::AllLinksUnvisited;
-
+-
 -    // Loop-invariant: the leftmost component that can reject a candidate without recursing.
 -    let prefilter_first = if matches!(combinator, Combinator::Descendant | Combinator::LaterSibling)
 -        && matches!(
@@ -544,7 +544,7 @@ index ae15125..98bfa3d 100644
  /// Visited links and featureless shadow hosts need the context overridden for one candidate:
  /// rare enough to keep the save/restore closures out of the ancestor/sibling loop.
  #[cold]
-@@ -1181,9 +1263,10 @@ fn matches_complex_selector_with_context_override<E>(
+@@ -1181,14 +1263,15 @@ fn matches_complex_selector_with_context_override<E>(
  where
      E: Element,
  {
@@ -556,6 +556,12 @@ index ae15125..98bfa3d 100644
          })
      })
  }
+
+-#[inline]
++#[inline(always)]
+ fn matches_local_name<E>(element: E, local_name: &LocalName<E::Impl>) -> bool
+ where
+     E: Element,
 @@ -1197,6 +1280,8 @@ where
      element.has_local_name(name)
  }
@@ -602,8 +608,7 @@ index ae15125..98bfa3d 100644
 +    element: Option<OpaqueElement>,
 +}
 +
- #[inline]
--fn is_simple_leftmost_compound<Impl: SelectorImpl>(slice: &[Component<Impl>]) -> bool {
++#[inline]
 +fn scope_match<Impl: SelectorImpl>(context: &MatchingContext<Impl>) -> ScopeMatch {
 +    ScopeMatch {
 +        plain: !context.matching_for_revalidation()
@@ -612,7 +617,8 @@ index ae15125..98bfa3d 100644
 +    }
 +}
 +
-+#[inline]
+ #[inline]
+-fn is_simple_leftmost_compound<Impl: SelectorImpl>(slice: &[Component<Impl>]) -> bool {
 +fn is_simple_leftmost_compound<Impl: SelectorImpl>(
 +    slice: &[Component<Impl>],
 +    plain_scope: bool,
