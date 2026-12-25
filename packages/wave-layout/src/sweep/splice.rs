@@ -472,9 +472,16 @@ impl Records {
             return Err("chunk hole");
         }
         let old_root = *self.blocks.get(s).ok_or("old root")?;
-        let last_root = *self.blocks.get(e - 1).ok_or("old root")?;
         let new_root = *new.blocks.get(0).ok_or("new root")?;
-        if old_root.end > e || last_root.end != e || new_root.end != new_len {
+        let mut at = s;
+        while at < e {
+            let end = self.blocks.get(at).ok_or("old root")?.end;
+            if end <= at {
+                return Err("root");
+            }
+            at = end;
+        }
+        if at != e || new_root.end != new_len {
             return Err("root");
         }
         let (p_s, p_e) = find_span(
@@ -784,6 +791,14 @@ mod tests {
             &page,
             &[(NO_RECORD, 6), (0, 3), (1, 3), (0, 6), (3, 5), (3, 6)],
         )
+    }
+
+    #[test]
+    fn a_range_that_cuts_a_sibling_is_refused() -> Result<(), &'static str> {
+        let mut page = records(&[(NO_RECORD, 6), (0, 2), (0, 5), (2, 4), (2, 5), (0, 6)])?;
+        let new = records(&[(NO_RECORD, 1)])?;
+        assert_eq!(page.splice(1..4, new), Err("root"));
+        Ok(())
     }
 
     #[test]
