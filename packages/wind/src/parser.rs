@@ -27,7 +27,9 @@ use crate::atom::{Atom, AtomTable};
 use crate::error::{JsError, Span};
 use crate::string::StringArena;
 use crate::value::StringId;
-use lazy_state::LazyRefs;
+pub(crate) use lazy_state::{
+    LazyRefs, parse_dynamic_function_with_scratch, parse_script_rules_with_scratch,
+};
 use lexer::{Kw, Lexer, LexerState, Punct, Token, TokenKind};
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
@@ -331,6 +333,7 @@ pub(crate) fn parse_script_rules(
     parse_script_inner(source, atoms, strict, rules, false).map_err(PError::into_inner)
 }
 
+#[cfg(test)]
 pub(crate) use self::parse_script_rules as parse_direct_eval;
 
 pub(super) fn parse_script_inner(
@@ -393,6 +396,7 @@ fn parse_module_inner(source: &str, atoms: &mut AtomTable, proposals: bool) -> P
 
 /// Parses `(function (<params>\n) {\n<body>\n})` for `new Function` in one pass.
 /// Checking the body braces rejects parameters or bodies that close the wrapper early.
+#[allow(dead_code)]
 pub(crate) fn parse_dynamic_function(
     source: &str,
     atoms: &mut AtomTable,
@@ -414,70 +418,7 @@ impl<'a> Parser<'a> {
         strict: bool,
         is_module: bool,
     ) -> PResult<Self> {
-        if source.len() > u32::MAX as usize {
-            let span = Span::new(0, 0);
-            return Err(PError::syntax(
-                "Source exceeds maximum parser input size",
-                span,
-            ));
-        }
-        atoms.reserve(source.len() / 256);
-        let mut lexer = if is_module {
-            Lexer::new_module(source)
-        } else {
-            Lexer::new(source)
-        };
-        let cur = lexer.next_token()?;
-        let ctx = FuncContext {
-            allow_await: is_module,
-            await_reserved: is_module,
-            yield_reserved: strict || is_module,
-            ..FuncContext::default()
-        };
-        let floor = crate::nesting::stage_floor_limit();
-        let initial_safe = crate::nesting::stage_initial_safe();
-        Ok(Self {
-            source,
-            atoms,
-            lexer,
-            cur,
-            prev_end: 0,
-            arena: AstArena::with_source_hint(source.len()),
-            strict: strict || is_module,
-            is_module,
-            module_top_level: true,
-            ctx,
-            allow_in: true,
-            depth: 0,
-            safe_depth: floor,
-            floor,
-            initial_safe,
-            labels: SmallVec::new(),
-            label_names: FxHashSet::default(),
-            mentions_arguments: false,
-            mentions_new_target: false,
-            mentions_super: false,
-            has_direct_eval: false,
-            has_var: false,
-            eval_privates: Vec::new(),
-            failed_arrows: FxHashSet::default(),
-            no_arrow_range: (0, 0),
-            decode_surrogates: false,
-            proposals: false,
-            skip_lazy_blocks: false,
-            preparse_min_bytes: 0,
-            preparse_nested_only: false,
-            in_direct_eval: false,
-            lazy_refs: None,
-            lazy_depth: 0,
-            has_dynamic: false,
-            has_with: false,
-            has_private: false,
-            private_uses: Vec::new(),
-            pending_obj_errors: Vec::new(),
-            pending_scope_error: None,
-            var_scopes: decl_scope::VarScopeTracker::default(),
-        })
+        Self::new_with_scratch(source, atoms, strict, is_module, None, None)
     }
 
     fn parse_script_program(&mut self) -> PResult<Program> {
@@ -852,7 +793,7 @@ impl<'a> Parser<'a> {
     #[inline]
     pub(crate) fn intern_ident_span(&mut self, span: Span, has_escape: bool) -> PResult<Atom> {
         if !has_escape {
-            return Ok(self.atoms.intern(self.slice(span)));
+            return Ok(self.atoms.intern_ident(self.slice(span)));
         }
         self.intern_ident_escaped(span)
     }
