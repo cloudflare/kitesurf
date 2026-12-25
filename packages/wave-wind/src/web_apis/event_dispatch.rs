@@ -463,8 +463,9 @@ fn invoke_inline_handler(
     }
 }
 
-fn build_event_path(doc: &Document, target: TargetKey, composed: bool) -> Vec<TargetKey> {
+fn build_event_path(doc: &Document, target: TargetKey, composed: bool) -> (Vec<TargetKey>, bool) {
     let mut path = Vec::with_capacity(16);
+    let mut has_shadow = false;
     match target {
         TargetKey::Window => path.push(TargetKey::Window),
         TargetKey::Object(id) => path.push(TargetKey::Object(id)),
@@ -479,6 +480,7 @@ fn build_event_path(doc: &Document, target: TargetKey, composed: bool) -> Vec<Ta
                 path.push(TargetKey::Node(node));
                 let links = doc.links(node);
                 let is_shadow = links.is_some_and(|l| l.kind == NodeKind::ShadowRoot);
+                has_shadow |= is_shadow;
                 if is_shadow && !composed {
                     break;
                 }
@@ -489,7 +491,7 @@ fn build_event_path(doc: &Document, target: TargetKey, composed: bool) -> Vec<Ta
             }
         }
     }
-    path
+    (path, has_shadow)
 }
 
 fn retarget_node(doc: &Document, target: NodeId, current: TargetKey) -> NodeId {
@@ -557,7 +559,7 @@ pub(super) fn dispatch_event_core(
     let bubbles = get_prop_bool(vm, host, event_val, "bubbles");
     let composed = get_prop_bool(vm, host, event_val, "composed");
     let kind = event_kind_string(vm, host, event_val);
-    let path = with_state(|s| build_event_path(&s.page.doc, target_key, composed));
+    let (path, has_shadow) = with_state(|s| build_event_path(&s.page.doc, target_key, composed));
 
     set_hidden(vm, host, event_obj, "__ks_dispatching", Value::TRUE)?;
     let _ = set_prop_named(vm, host, event_val, "target", target_val);
@@ -623,7 +625,9 @@ pub(super) fn dispatch_event_core(
                 break;
             }
             let current = target_key_value(vm, key);
-            set_event_target(vm, host, event_val, target_key, key);
+            if has_shadow {
+                set_event_target(vm, host, event_val, target_key, key);
+            }
             let _ = set_prop_named(vm, host, event_val, "currentTarget", current);
             let _ = set_prop_named(vm, host, event_val, "eventPhase", Value::from_i32(1));
             let (stop, _) =
@@ -678,7 +682,9 @@ pub(super) fn dispatch_event_core(
                 break;
             }
             let current = target_key_value(vm, key);
-            set_event_target(vm, host, event_val, target_key, key);
+            if has_shadow {
+                set_event_target(vm, host, event_val, target_key, key);
+            }
             let _ = set_prop_named(vm, host, event_val, "currentTarget", current);
             let _ = set_prop_named(vm, host, event_val, "eventPhase", Value::from_i32(3));
             ensure_inline_handler_from_attr(vm, host, key, &event_type);
@@ -690,8 +696,10 @@ pub(super) fn dispatch_event_core(
         }
     }
 
-    let _ = set_prop_named(vm, host, event_val, "target", target_val);
-    let _ = set_prop_named(vm, host, event_val, "srcElement", target_val);
+    if has_shadow {
+        let _ = set_prop_named(vm, host, event_val, "target", target_val);
+        let _ = set_prop_named(vm, host, event_val, "srcElement", target_val);
+    }
     let _ = set_prop_named(vm, host, event_val, "currentTarget", Value::NULL);
     let _ = set_prop_named(vm, host, event_val, "eventPhase", Value::from_i32(0));
     let empty_path = make_js_array(vm, host, &[], None);

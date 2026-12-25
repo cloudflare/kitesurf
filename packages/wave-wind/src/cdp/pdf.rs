@@ -2,8 +2,6 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use std::panic::{self, AssertUnwindSafe};
-
 use wave_dom::{Damage, Document};
 use wave_layout::box_tree::BoxKind;
 use wave_layout::fragment::{Fragment, FragmentTree};
@@ -363,8 +361,8 @@ fn page_box_of(doc: &Document, flags: style::stylesheets::PagePseudoClassFlags) 
         }
     }
     let a4 = (
-        nocalc(&PaperSize::A4.short_edge().0).expect("paper edge is absolute"),
-        nocalc(&PaperSize::A4.long_edge().0).expect("paper edge is absolute"),
+        nocalc(&PaperSize::A4.short_edge().0).unwrap_or(0.0),
+        nocalc(&PaperSize::A4.long_edge().0).unwrap_or(0.0),
     );
     let mut size_pt: Option<(f64, f64)> = None;
     let mut margins = [None; 4];
@@ -423,24 +421,14 @@ fn page_box_of(doc: &Document, flags: style::stylesheets::PagePseudoClassFlags) 
 }
 
 pub(super) fn cdp_page_box_json(engine: &mut crate::WaveWindEngine, _params: &Json) -> CdpResult {
-    let computed = {
+    let json = {
         let mut state = engine.state.borrow_mut();
-        let page = &mut state.page;
-        panic::catch_unwind(AssertUnwindSafe(|| compute_page_box(page)))
+        compute_page_box(&mut state.page)
     };
-    let f = |e: &str| {
-        json_obj(vec![
-            ("ok", Json::Bool(false)),
-            ("error", Json::String(e.into())),
-        ])
-    };
-    match computed {
-        Ok(json) => Ok(json_obj(vec![
-            ("ok", Json::Bool(true)),
-            ("json", Json::String(json)),
-        ])),
-        Err(_) => Ok(f("panic")),
-    }
+    Ok(json_obj(vec![
+        ("ok", Json::Bool(true)),
+        ("json", Json::String(json)),
+    ]))
 }
 
 #[cfg(test)]

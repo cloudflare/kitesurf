@@ -38,10 +38,12 @@ rust_shared_library(
     crate_root = "src/lib.rs",
     edition = "2024",
     exec_properties = RUST_LTO,
-    platform = "//bazel/rust:wasm32_unwind",
+    # Stock prebuilt std is panic=abort: no Wasm EH tags or unwind landing pads.
+    platform = "//bazel/rust:wasm32_scene_host",
     rustc_flags = [
         "-Copt-level=s",
         "-Ctarget-feature=+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext",
+        "-Zlocation-detail=none",
     ],
     tags = ["manual"],
     deps = _DEPS,

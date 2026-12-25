@@ -17,7 +17,7 @@ use crate::strings::with_js_str;
 use crate::traits::{WaveDocument, WaveElement, WaveGeometry, WaveNode};
 
 use super::collections::bump_dom_epoch;
-use super::document::{doc_live_collection, doc_root_for_this};
+use super::document::{doc_live_collection, doc_root_for_this, is_main_doc_this};
 use super::document_impl::set_owner_document_recursive;
 use super::element_ops::selector_error;
 use super::helpers::{
@@ -38,16 +38,21 @@ pub(super) fn doc_create_element(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let raw = arg_str(vm, host, args, 0);
-    let is_xml = get_internal(vm, host, this, "__ks_xml_document").is_some();
-    let detached = get_internal(vm, host, this, "__ks_detached_document").is_some();
+    let main_doc = is_main_doc_this(vm, this);
+    let is_xml = !main_doc && get_internal(vm, host, this, "__ks_xml_document").is_some();
+    let detached = !main_doc && get_internal(vm, host, this, "__ks_detached_document").is_some();
     let node = with_state_mut(|s| {
         if is_xml {
             s.page
                 .doc
                 .create_element(LocalName::from(raw.as_str()), NamespaceId::None, None)
         } else {
-            let tag = raw.to_ascii_lowercase();
-            let local = LocalName::from(tag.as_str());
+            let lower = raw
+                .bytes()
+                .any(|b| b.is_ascii_uppercase())
+                .then(|| raw.to_ascii_lowercase());
+            let tag: &str = lower.as_deref().unwrap_or(raw.as_str());
+            let local = LocalName::from(tag);
             let node = s.page.create_element(local);
             if tag == "template" {
                 let frag = s.page.create_document_fragment();
@@ -75,7 +80,8 @@ pub(super) fn doc_create_element_ns(
 ) -> Result<Value, JsError> {
     let ns_uri = opt_str(vm, host, args, 0);
     let qualified = arg_str(vm, host, args, 1);
-    let detached = get_internal(vm, host, this, "__ks_detached_document").is_some();
+    let detached = !is_main_doc_this(vm, this)
+        && get_internal(vm, host, this, "__ks_detached_document").is_some();
     let custom_ns = match ns_uri.as_deref() {
         Some(uri)
             if !uri.is_empty()
@@ -124,7 +130,8 @@ pub(super) fn doc_create_text_node(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let text = arg_str(vm, host, args, 0);
-    let detached = get_internal(vm, host, this, "__ks_detached_document").is_some();
+    let detached = !is_main_doc_this(vm, this)
+        && get_internal(vm, host, this, "__ks_detached_document").is_some();
     let node = with_state_mut(|s| s.page.create_text_node(&text));
     let val = wrap_node(vm, node);
     if detached {
@@ -139,7 +146,8 @@ pub(super) fn doc_create_comment(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let text = arg_str(vm, host, args, 0);
-    let detached = get_internal(vm, host, this, "__ks_detached_document").is_some();
+    let detached = !is_main_doc_this(vm, this)
+        && get_internal(vm, host, this, "__ks_detached_document").is_some();
     let node = with_state_mut(|s| s.page.create_comment(&text));
     let val = wrap_node(vm, node);
     if detached {

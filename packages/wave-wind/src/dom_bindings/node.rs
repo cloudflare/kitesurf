@@ -30,10 +30,10 @@ pub(super) fn node_type(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    if get_internal(vm, host, this, "__ks_cdata").is_some() {
+    let ty = with_state(|s| s.page.node_type(node));
+    if ty == 3 && get_internal(vm, host, this, "__ks_cdata").is_some() {
         return Ok(Value::from_u32(4));
     }
-    let ty = with_state(|s| s.page.node_type(node));
     Ok(Value::from_u32(u32::from(ty)))
 }
 
@@ -44,10 +44,11 @@ pub(super) fn node_name(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    if get_internal(vm, host, this, "__ks_cdata").is_some() {
+    let kind = node_kind(vm, node);
+    if kind == Some(NodeKind::Text) && get_internal(vm, host, this, "__ks_cdata").is_some() {
         return Ok(str_value(vm, "#cdata-section"));
     }
-    if let Some(kind) = node_kind(vm, node) {
+    if let Some(kind) = kind {
         match kind {
             NodeKind::Element => {
                 let (local, is_html) = with_state(|s| {
@@ -102,6 +103,10 @@ pub(super) fn node_owner_document(
     let kind = node_kind(vm, node);
     if kind == Some(NodeKind::Document) && !is_fragment(vm, node) {
         return Ok(Value::NULL);
+    }
+    let connected_root = with_state(|s| s.page.is_connected(node).then(|| s.page.document_root()));
+    if let Some(root) = connected_root {
+        return Ok(wrap_node(vm, root));
     }
     if let Some(doc) = get_internal(vm, host, this, "__ks_owner_document") {
         return Ok(doc);

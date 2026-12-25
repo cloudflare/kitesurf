@@ -25,6 +25,11 @@ pub(super) fn doc_root_for_this(vm: &Vm, this: Value) -> NodeId {
     WaveWindState::unwrap_node(vm, this).unwrap_or_else(|| with_state(|s| s.page.document_root()))
 }
 
+pub(super) fn is_main_doc_this(vm: &Vm, this: Value) -> bool {
+    WaveWindState::unwrap_node(vm, this)
+        .is_some_and(|node| with_state(|s| node == s.page.document_root()))
+}
+
 pub(super) fn doc_document_element(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -215,7 +220,9 @@ pub(super) fn doc_url_get(
     this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    if get_internal(vm, host, this, "__ks_detached_document").is_some() {
+    if !is_main_doc_this(vm, this)
+        && get_internal(vm, host, this, "__ks_detached_document").is_some()
+    {
         return Ok(str_value(vm, "about:blank"));
     }
     let url = with_state(|s| s.url.to_string());
@@ -227,7 +234,9 @@ pub(super) fn doc_base_uri(
     this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    if get_internal(vm, host, this, "__ks_detached_document").is_some() {
+    if !is_main_doc_this(vm, this)
+        && get_internal(vm, host, this, "__ks_detached_document").is_some()
+    {
         return Ok(str_value(vm, "about:blank"));
     }
     let url = with_state(|s| s.page.doc.base_url().to_string());
@@ -266,7 +275,9 @@ pub(super) fn doc_default_view(
     this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    if get_internal(vm, host, this, "__ks_detached_document").is_some() {
+    if !is_main_doc_this(vm, this)
+        && get_internal(vm, host, this, "__ks_detached_document").is_some()
+    {
         return Ok(Value::NULL);
     }
     Ok(vm.global_object.map_or(Value::NULL, Value::from_object))
@@ -277,7 +288,9 @@ pub(super) fn doc_location(
     this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    if get_internal(vm, host, this, "__ks_detached_document").is_some() {
+    if !is_main_doc_this(vm, this)
+        && get_internal(vm, host, this, "__ks_detached_document").is_some()
+    {
         return Ok(Value::NULL);
     }
     let loc = with_state(|s| s.location_obj);
@@ -450,7 +463,9 @@ pub(super) fn doc_compat_mode(
     this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    if get_internal(vm, host, this, "__ks_detached_document").is_some() {
+    if !is_main_doc_this(vm, this)
+        && get_internal(vm, host, this, "__ks_detached_document").is_some()
+    {
         return Ok(str_value(vm, "CSS1Compat"));
     }
     let quirks = with_state(|s| s.page.doc.is_quirks_mode());

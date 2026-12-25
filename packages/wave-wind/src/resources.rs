@@ -27,11 +27,15 @@ pub struct ImageAsset {
     pub width: u32,
     pub height: u32,
     pub hash: u64,
+    pub content_type: String,
+    pub pending: bool,
 }
 #[derive(Clone, Debug)]
 pub struct FontAsset {
     pub face_ids: Vec<u32>,
     pub keys: Vec<u64>,
+    pub content_type: String,
+    pub pending: bool,
 }
 #[derive(Clone, Debug)]
 pub struct FontFaceEntry {
@@ -45,6 +49,7 @@ pub struct ResourceStore {
     pub image_by_url: FxHashMap<String, u64>,
     pub fonts_by_url: FxHashMap<String, FontAsset>,
     pub font_faces: FxHashMap<u64, FontFaceEntry>,
+    pub font_bytes: FxHashMap<String, Vec<u8>>,
     pub image_failed: FxHashSet<String>,
 }
 
@@ -139,7 +144,7 @@ fn extension_matches(url: &str, extensions: &[&str]) -> bool {
     extensions.iter().any(|ext| file.ends_with(ext))
 }
 
-fn is_image_resource(url: &str, content_type: &str) -> bool {
+pub(crate) fn is_image_resource(url: &str, content_type: &str) -> bool {
     let ct = content_type
         .split(';')
         .next()
@@ -149,7 +154,7 @@ fn is_image_resource(url: &str, content_type: &str) -> bool {
     ct.starts_with("image/") || extension_matches(url, &[".png", ".jpg", ".jpeg", ".gif", ".webp"])
 }
 
-fn is_font_resource(url: &str, content_type: &str) -> bool {
+pub(crate) fn is_font_resource(url: &str, content_type: &str) -> bool {
     let ct = content_type
         .split(';')
         .next()
@@ -169,33 +174,179 @@ impl ResourceStore {
         let asset = self.images.get(&hash)?;
         Some((hash, asset.width, asset.height))
     }
-    pub fn register_image(&mut self, url: &str, bytes: &[u8]) -> Option<(u64, u32, u32)> {
+
+    /// Drops page-loaded assets and retains only resources preloaded since the previous load.
+    pub fn begin_page(&mut self) {
+        let had_assets = !self.images.is_empty()
+            || !self.fonts_by_url.is_empty()
+            || !self.font_faces.is_empty()
+            || !self.font_bytes.is_empty();
+        self.images.retain(|_, asset| asset.pending);
+        self.image_by_url
+            .retain(|_, hash| self.images.contains_key(hash));
+        self.fonts_by_url.retain(|_, asset| asset.pending);
+        self.font_bytes
+            .retain(|url, _| self.fonts_by_url.contains_key(url));
+        self.font_faces.clear();
+        self.image_failed.clear();
+        for asset in self.images.values_mut() {
+            asset.pending = false;
+        }
+        for asset in self.fonts_by_url.values_mut() {
+            asset.face_ids.clear();
+            asset.keys.clear();
+            asset.pending = false;
+        }
+        if had_assets {
+            self.images.shrink_to_fit();
+            self.image_by_url.shrink_to_fit();
+            self.fonts_by_url.shrink_to_fit();
+            self.font_faces.shrink_to_fit();
+            self.font_bytes.shrink_to_fit();
+            self.image_failed.shrink_to_fit();
+        }
+    }
+
+    /// Returns true and marks the asset pending when `body` matches a preloaded image or font.
+    pub fn matches_preloaded(&mut self, url: &str, content_type: &str, body: &[u8]) -> bool {
+        if is_image_resource(url, content_type) {
+            let Some(hash) = self.image_by_url.get(url).copied() else {
+                return false;
+            };
+            let Some(asset) = self.images.get_mut(&hash) else {
+                return false;
+            };
+            if asset.bytes.as_slice() != body {
+                return false;
+            }
+            asset.pending = true;
+            return true;
+        }
+        if is_font_resource(url, content_type) {
+            let Some(asset) = self.fonts_by_url.get_mut(url) else {
+                return false;
+            };
+            let Some(existing) = self.font_bytes.get(url) else {
+                return false;
+            };
+            if existing.as_slice() != body {
+                return false;
+            }
+            asset.pending = true;
+            return true;
+        }
+        false
+    }
+
+    /// Returns preloaded image/font bytes as a temporary response for `fetch()` and XHR.
+    pub fn fetch_preloaded(&self, url: &str) -> Option<FetchResponse> {
+        if let Some(hash) = self.image_by_url.get(url)
+            && let Some(asset) = self.images.get(hash)
+        {
+            return Some(FetchResponse {
+                status: 200,
+                content_type: asset.content_type.clone(),
+                body: asset.bytes.clone(),
+            });
+        }
+        let asset = self.fonts_by_url.get(url)?;
+        if let Some(bytes) = self.font_bytes.get(url) {
+            return Some(FetchResponse {
+                status: 200,
+                content_type: asset.content_type.clone(),
+                body: bytes.clone(),
+            });
+        }
+        let key = *asset.keys.first()?;
+        let face = self.font_faces.get(&key)?;
+        Some(FetchResponse {
+            status: 200,
+            content_type: asset.content_type.clone(),
+            body: face.sfnt.clone(),
+        })
+    }
+
+    pub fn register_image(&mut self, url: &str, bytes: Vec<u8>) -> Option<(u64, u32, u32)> {
         if let Some(existing) = self.image_entry(url) {
             return Some(existing);
         }
-        let (width, height) = image_dimensions(bytes)?;
-        let hash = fx_hash_u64(bytes) & HASH_MASK;
+        self.insert_image(url, "", bytes, false)
+    }
+
+    pub fn register_preloaded_image(&mut self, url: &str, content_type: &str, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        if let Some(hash) = self.image_by_url.get(url).copied() {
+            if let Some(asset) = self.images.get_mut(&hash)
+                && asset.bytes.as_slice() == bytes.as_slice()
+            {
+                asset.pending = true;
+                if !content_type.is_empty() {
+                    asset.content_type = content_type.to_owned();
+                }
+                return;
+            }
+            let shared = self
+                .image_by_url
+                .iter()
+                .any(|(other, &h)| h == hash && other != url);
+            if !shared {
+                self.images.remove(&hash);
+            }
+        }
+        if self.insert_image(url, content_type, bytes, true).is_none() {
+            self.image_by_url.remove(url);
+        }
+    }
+
+    fn insert_image(
+        &mut self,
+        url: &str,
+        content_type: &str,
+        bytes: Vec<u8>,
+        pending: bool,
+    ) -> Option<(u64, u32, u32)> {
+        let (width, height) = image_dimensions(&bytes)?;
+        let hash = fx_hash_u64(&bytes) & HASH_MASK;
         self.images.entry(hash).or_insert_with(|| ImageAsset {
-            bytes: bytes.to_vec(),
+            bytes,
             width,
             height,
             hash,
+            content_type: content_type.to_owned(),
+            pending,
         });
+        if let Some(asset) = self.images.get_mut(&hash) {
+            asset.pending |= pending;
+        }
         self.image_by_url.insert(url.to_owned(), hash);
         Some((hash, width, height))
     }
-    pub fn register_preloaded(&mut self, url: &str, content_type: &str, body: &[u8]) {
+
+    pub fn register_preloaded_font(&mut self, url: &str, content_type: &str, body: Vec<u8>) {
         if body.is_empty() {
             return;
         }
-        if is_image_resource(url, content_type) {
-            let _ = self.register_image(url, body);
-        } else if is_font_resource(url, content_type) {
-            let asset = FontAsset {
+        let unchanged = self
+            .font_bytes
+            .get(url)
+            .is_some_and(|existing| existing.as_slice() == body.as_slice());
+        if !unchanged {
+            self.font_bytes.insert(url.to_owned(), body);
+        }
+        let asset = self
+            .fonts_by_url
+            .entry(url.to_owned())
+            .or_insert_with(|| FontAsset {
                 face_ids: Vec::new(),
                 keys: Vec::new(),
-            };
-            self.fonts_by_url.entry(url.to_owned()).or_insert(asset);
+                content_type: String::new(),
+                pending: false,
+            });
+        asset.pending = true;
+        if !content_type.is_empty() {
+            asset.content_type = content_type.to_owned();
         }
     }
 }
@@ -434,6 +585,11 @@ fn load_fonts(
     }
     for face in pending {
         let resolved = resolve_against(base_url, &face.url);
+        let content_type = resources
+            .fonts_by_url
+            .get(&resolved)
+            .map(|asset| asset.content_type.clone())
+            .unwrap_or_default();
         let registered = resources
             .fonts_by_url
             .get(&resolved)
@@ -441,7 +597,17 @@ fn load_fonts(
         if registered {
             continue;
         }
-        let Some(bytes) = fetch_bytes(preloaded, fetch_hook, &resolved) else {
+        let bytes = resources
+            .font_bytes
+            .remove(&resolved)
+            .or_else(|| {
+                let base = resolved
+                    .split_once('#')
+                    .map_or(resolved.as_str(), |(base, _)| base);
+                resources.font_bytes.remove(base)
+            })
+            .or_else(|| fetch_bytes(preloaded, fetch_hook, &resolved));
+        let Some(bytes) = bytes else {
             continue;
         };
         let desc = FontFaceDescriptors {
@@ -469,9 +635,15 @@ fn load_fonts(
                 resources.font_faces.insert(key, entry);
             }
         }
-        resources
-            .fonts_by_url
-            .insert(resolved, FontAsset { face_ids, keys });
+        resources.fonts_by_url.insert(
+            resolved,
+            FontAsset {
+                face_ids,
+                keys,
+                content_type,
+                pending: false,
+            },
+        );
         page.layout_dirty = true;
         page.doc
             .mark_damage(Damage::STYLE | Damage::LAYOUT | Damage::PAINT);
@@ -509,7 +681,7 @@ fn load_images(
             resources.image_failed.insert(url);
             continue;
         };
-        let Some((_, width, height)) = resources.register_image(&url, &bytes) else {
+        let Some((_, width, height)) = resources.register_image(&url, bytes) else {
             resources.image_failed.insert(url);
             continue;
         };
@@ -530,11 +702,6 @@ pub fn load_page_resources(state: &mut WaveWindState) {
     } = state;
     let base_url: &Url = url;
     let preloaded: &FxHashMap<String, FetchResponse> = preloaded_resources;
-    for (key, response) in preloaded.iter() {
-        if response.status < 400 {
-            resources.register_preloaded(key, &response.content_type, &response.body);
-        }
-    }
     load_fonts(page, base_url, resources, preloaded, fetch_hook);
     if load_images(page, base_url, resources, preloaded, fetch_hook) {
         page.layout_dirty = true;

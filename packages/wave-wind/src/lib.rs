@@ -29,14 +29,16 @@ use wind::realm::Realm;
 use wind::value::Value;
 
 use crate::events::{EventRegistry, TargetKey};
-use crate::state::{FetchResponse, StateGuard, TimerQueue, WaveWindHost, WaveWindState};
+use crate::state::{StateGuard, TimerQueue, WaveWindHost, WaveWindState};
 use crate::traits::{WaveDocument, WaveElement, WaveNode};
 
 /// Scripts at least this large run a full trim collection before and after execution so compile
 /// and runtime garbage does not grow Wasm linear memory.
 const LARGE_SCRIPT_BYTES: usize = 64 * 1024;
 /// `eval_js` runs a trim collection when one expression allocates at least this many objects.
-const GC_EVAL_ALLOCS: u64 = 4096;
+const GC_EVAL_ALLOCS: u64 = 2048;
+/// `load_page` runs a trim collection after paint when scripts allocate more than this.
+const LOAD_PAGE_GC_ALLOCS: u64 = 2048;
 /// Timer steps drained by one `eval_js` call that count as heap churn.
 const GC_EVAL_TIMER_STEPS: usize = 64;
 /// `WASM_LAST_RESULT` buffers above this size are dropped before the next export writes a result.
@@ -101,25 +103,23 @@ impl WaveWindEngine {
         content_type: impl Into<String>,
         body: Vec<u8>,
     ) {
-        let url = url.into();
-        let content_type = content_type.into();
-        let mut state = self.state.borrow_mut();
-        state
-            .resources
-            .register_preloaded(&url, &content_type, &body);
-        state.preloaded_resources.insert(
-            url,
-            FetchResponse {
-                status,
-                content_type,
-                body,
-            },
-        );
+        self.state
+            .borrow_mut()
+            .preload_owned(url.into(), status, content_type.into(), body);
     }
 
     /// Returns true when the exact same response is already stored for `url`.
-    pub fn has_preloaded(&self, url: &str, status: u16, content_type: &str, body: &[u8]) -> bool {
-        let s = self.state.borrow();
+    pub fn has_preloaded(
+        &mut self,
+        url: &str,
+        status: u16,
+        content_type: &str,
+        body: &[u8],
+    ) -> bool {
+        let mut s = self.state.borrow_mut();
+        if s.resources.matches_preloaded(url, content_type, body) {
+            return true;
+        }
         s.preloaded_resources
             .get(url)
             .is_some_and(|r| r.status == status && r.content_type == content_type && r.body == body)
@@ -149,25 +149,36 @@ impl WaveWindEngine {
             s.reflectors.clear();
             s.host_objs.clear_node_caches();
             s.events = EventRegistry::default();
-            s.observers.clear();
             s.timers = TimerQueue::default();
             s.strings.clear_interned_cache();
-            s.console_logs.clear();
-            s.console_entries.clear();
-            s.cookie_writes.clear();
-            s.binding_calls.clear();
-            s.pending_fetches.clear();
-            s.custom_elements.clear();
-            s.pending_scripts.clear();
-            s.pending_links.clear();
-            s.resources = crate::resources::ResourceStore::default();
-            s.errors.clear();
+            s.console_logs = Vec::new();
+            s.console_entries = Vec::new();
+            s.cookie_writes = Vec::new();
+            s.binding_calls = Vec::new();
+            s.pending_fetches = Vec::new();
+            s.custom_elements = Default::default();
+            s.pending_scripts = Vec::new();
+            s.pending_links = Vec::new();
+            s.pending_script_loads = Vec::new();
+            s.pending_style_loads = Vec::new();
+            s.pending_style_hrefs = Vec::new();
+            s.handled_style_nodes = Default::default();
+            s.same_doc_navigations = Vec::new();
+            s.pending_history_traversals = Vec::new();
+            s.pending_xhrs = Vec::new();
+            s.workers = Default::default();
+            s.worker_events = Vec::new();
+            s.document_reopened = false;
+            s.observers = Default::default();
+            s.resources.begin_page();
+            s.errors = Vec::new();
             s.history_stack = vec![(s.url.to_string(), Value::NULL)];
             s.history_index = 0;
         }
         crate::cdp::mutations::clear_mutations();
         // Free the previous page's wrappers and script garbage before parsing the new document.
         let _ = self.realm.vm.collect_garbage(&mut host);
+        let allocs_before = self.realm.vm.heap.alloc_count();
         {
             let mut s = self.state.borrow_mut();
             s.page.load_html(html, url_str);
@@ -291,6 +302,17 @@ impl WaveWindEngine {
                 let _ksc0 = crate::resources::render_frame(page, resources);
             }
         }
+        if run_scripts
+            && self
+                .realm
+                .vm
+                .heap
+                .alloc_count()
+                .saturating_sub(allocs_before)
+                > LOAD_PAGE_GC_ALLOCS
+        {
+            let _ = self.realm.vm.collect_garbage(&mut host);
+        }
 
         self.snapshot_metrics(scripts_executed)
     }
@@ -405,7 +427,7 @@ impl WaveWindEngine {
             wind_alloc_count: self.realm.vm.heap.alloc_count(),
             wind_gc_count: self.realm.vm.heap.gc_count(),
             scripts_executed,
-            console_logs: s.console_logs.len(),
+            console_logs: s.console_entries.len(),
             errors: s.errors.clone(),
         }
     }
@@ -691,7 +713,10 @@ fn drop_large_last_result() {
     });
 }
 
-fn store_last_result(bytes: Vec<u8>) {
+fn store_last_result(mut bytes: Vec<u8>) {
+    if bytes.capacity() > LAST_RESULT_KEEP_BYTES {
+        bytes.shrink_to_fit();
+    }
     WASM_LAST_RESULT.with(|r| {
         let mut slot = r.borrow_mut();
         if slot.capacity() > LAST_RESULT_KEEP_BYTES {
@@ -753,10 +778,10 @@ pub unsafe extern "C" fn ww_preload(
         if let Some(engine) = cell.borrow_mut().as_mut() {
             // Skip the copy when the same URL is preloaded twice (page HTML is often passed both
             // directly and as a recorded resource).
-            if engine.has_preloaded(url, status, ct, body) {
-                return 0;
-            }
-            engine.preload_resource(url.to_owned(), status, ct.to_owned(), body.to_vec());
+            engine
+                .state
+                .borrow_mut()
+                .preload_slice(url, status, ct, body);
             0
         } else {
             -1

@@ -71,19 +71,28 @@ pub(super) fn element_set_attribute(
     let value = arg(args, 0);
     let local = resolve_local_name(vm, node, value);
     let text = str_of(vm, host, arg(args, 1));
-    let attr_name = local.to_string();
-    let old = with_state_mut(|s| {
-        let old = s
-            .page
-            .get_attribute(node, &local)
-            .map(|(_, v)| v.to_owned());
+    let sync_named = {
+        let name: &str = local.as_ref();
+        name.eq_ignore_ascii_case("id") || name.eq_ignore_ascii_case("name")
+    };
+    let changed = with_state_mut(|s| {
+        let existing = s.page.get_attribute(node, &local);
+        if existing.is_some_and(|(_, v)| v == text.as_str())
+            && s.observers.mutation_observers.is_empty()
+        {
+            return None;
+        }
+        let old = existing.map(|(_, v)| v.to_owned());
+        let attr_name = local.to_string();
         s.page.set_attribute(node, local, &text);
-        old
+        Some((old, attr_name))
     });
-    bump_dom_epoch();
-    ext_notify_attribute(node, &attr_name, old);
-    if attr_name.eq_ignore_ascii_case("id") || attr_name.eq_ignore_ascii_case("name") {
-        sync_named_after_attr(vm, host, node);
+    if let Some((old, attr_name)) = changed {
+        bump_dom_epoch();
+        ext_notify_attribute(node, &attr_name, old);
+        if sync_named {
+            sync_named_after_attr(vm, host, node);
+        }
     }
     Ok(Value::UNDEFINED)
 }

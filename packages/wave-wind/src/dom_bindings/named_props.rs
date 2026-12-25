@@ -11,7 +11,7 @@ use wind::value::Value;
 use wind::vm::{MagicNativeFnPtr, Vm};
 use crate::state::with_state;
 use crate::strings::intern_js_str;
-use crate::traits::{WaveDocument, WaveElement};
+use crate::traits::{WaveDocument, WaveElement, WaveNode, WavePage};
 
 use super::collections::{
     bump_dom_epoch, is_in_main_document, named_index_assign, named_index_lookup,
@@ -202,12 +202,20 @@ pub(super) fn named_doc_prop_setter(
     Ok(Value::UNDEFINED)
 }
 
+fn has_named_attr(page: &WavePage, node: NodeId) -> bool {
+    page.has_attribute(node, &markup5ever::local_name!("id"))
+        || page.has_attribute(node, &markup5ever::local_name!("name"))
+}
+
 pub(super) fn register_named_node(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     doc_val: Value,
     node: NodeId,
 ) {
+    if !with_state(|s| has_named_attr(&s.page, node)) {
+        return;
+    }
     let id = attr_string(vm, node, "id").filter(|s| !s.is_empty());
     let name_attr = attr_string(vm, node, "name").filter(|s| !s.is_empty());
     if id.is_none() && name_attr.is_none() {
@@ -236,7 +244,9 @@ pub(super) fn register_named_node(
 }
 
 pub(super) fn register_named_subtree(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, root: NodeId) {
-    if !is_in_main_document(vm, root) {
+    let skip_leaf =
+        with_state(|s| s.page.first_child(root).is_none() && !has_named_attr(&s.page, root));
+    if skip_leaf || !is_in_main_document(vm, root) {
         return;
     }
     let main_root = with_state(|s| s.page.document_root());
@@ -256,15 +266,17 @@ pub(super) fn collect_subtree_names(vm: &Vm, root: NodeId) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
-        if let Some(id) = attr_string(vm, node, "id").filter(|s| !s.is_empty())
-            && !names.contains(&id)
-        {
-            names.push(id);
-        }
-        if let Some(name) = attr_string(vm, node, "name").filter(|s| !s.is_empty())
-            && !names.contains(&name)
-        {
-            names.push(name);
+        if with_state(|s| has_named_attr(&s.page, node)) {
+            if let Some(id) = attr_string(vm, node, "id").filter(|s| !s.is_empty())
+                && !names.contains(&id)
+            {
+                names.push(id);
+            }
+            if let Some(name) = attr_string(vm, node, "name").filter(|s| !s.is_empty())
+                && !names.contains(&name)
+            {
+                names.push(name);
+            }
         }
         let mut child = first_child_of(vm, node);
         while let Some(c) = child {
@@ -276,6 +288,11 @@ pub(super) fn collect_subtree_names(vm: &Vm, root: NodeId) -> Vec<String> {
 }
 
 pub(super) fn unregister_named_subtree(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, root: NodeId) {
+    let skip_leaf =
+        with_state(|s| s.page.first_child(root).is_none() && !has_named_attr(&s.page, root));
+    if skip_leaf {
+        return;
+    }
     let names = collect_subtree_names(vm, root);
     if names.is_empty() {
         return;

@@ -50,75 +50,13 @@ pub fn dispatch_cdp(engine: &mut crate::WaveWindEngine, method: &str, params_jso
     if !matches!(&params, Json::Object(_)) {
         return error_response(-32602, "Invalid params: expected object");
     }
-    let result = match method {
-        "Runtime.evaluate" => dispatch_runtime_evaluate(engine, &params),
-        "Runtime.callFunctionOn" => dispatch_runtime_call_function_on(engine, &params),
-        "Runtime.releaseObject" => cdp_runtime_release_object(engine, &params),
-        "Runtime.getProperties" => cdp_runtime_get_properties(engine, &params),
-        "Page.setDocumentContent" => cdp_page_set_document_content(engine, &params),
-        "Page.getFrameTree" => cdp_page_get_frame_tree(engine, &params),
-        "Page.getLayoutMetrics" => cdp_page_get_layout_metrics(engine),
-        "Emulation.setDeviceMetricsOverride" => {
-            cdp_emulation_set_device_metrics_override(engine, &params)
-        }
-        "Emulation.setEmulatedMedia" => cdp_emulation_set_emulated_media(engine, &params),
-        "DOM.getDocument" => cdp_dom_get_document(engine, &params),
-        "DOM.describeNode" => cdp_dom_describe_node(engine, &params),
-        "DOM.resolveNode" => cdp_dom_resolve_node(engine, &params),
-        "DOM.requestNode" => cdp_dom_request_node(engine, &params),
-        "DOM.getNodeForLocation" => cdp_dom_get_node_for_location(engine, &params),
-        "DOM.getContentQuads" => cdp_dom_get_content_quads(engine, &params),
-        "DOM.focus" => cdp_dom_focus(engine, &params),
-        "DOM.scrollIntoViewIfNeeded" => cdp_dom_scroll_into_view_if_needed(engine, &params),
-        "DOM.querySelector" => cdp_dom_query_selector(engine, &params),
-        "DOM.querySelectorAll" => cdp_dom_query_selector_all(engine, &params),
-        "DOM.getOuterHTML" => cdp_dom_get_outer_html(engine, &params),
-        "DOM.getAttributes" => cdp_dom_get_attributes(engine, &params),
-        "DOM.setAttributeValue" => cdp_dom_set_attribute_value(engine, &params),
-        "DOM.removeAttribute" => cdp_dom_remove_attribute(engine, &params),
-        "DOM.removeNode" => cdp_dom_remove_node(engine, &params),
-        "DOM.getBoxModel" => cdp_dom_get_box_model(engine, &params),
-        "CSS.getComputedStyleForNode" => cdp_css_get_computed_style_for_node(engine, &params),
-        "CSS.getInlineStylesForNode" => cdp_css_get_inline_styles_for_node(engine, &params),
-        "Input.dispatchMouseEvent" => cdp_input_dispatch_mouse_event(engine, &params),
-        "Input.dispatchKeyEvent" => cdp_input_dispatch_key_event(engine, &params),
-        "Input.insertText" => input_insert_text(engine, &params),
-        "__ks.nodeAncestors" => cdp_node_ancestors(engine, &params),
-        "__ks.childNodeLists" => cdp_child_node_lists(engine, &params),
-        "__ks.getAncestorElementIds" => cdp_get_ancestor_element_ids(engine, &params),
-        "__ks.matchSelectorList" => cdp_match_selector_list(engine, &params),
-        "__ks.enumerateStyleSheets" => cdp_enumerate_style_sheets(engine, &params),
-        "__ks.parseStyleSheet" => cdp_parse_style_sheet(engine, &params),
-        "__ks.notRenderedNodeIds" => cdp_not_rendered_node_ids(engine, &params),
-        "__ks.formStateSnapshot" => cdp_form_state_snapshot(engine, &params),
-        "__ks.setControlValueAsUser" => cdp_set_control_value_as_user(engine, &params),
-        "__ks.accessibilityTree" => cdp_accessibility_tree(engine, &params),
-        "__ks.installIframeContent" => cdp_install_iframe_content(engine, &params),
-        "__ks.evaluateInFrame" => cdp_evaluate_in_frame(engine, &params),
-        "__ks.recordScene" => paint::cdp_record_scene(engine, &params),
-        "__ks.getPaintResources" => paint::cdp_get_paint_resources(engine, &params),
-        "__ks.getFontUrlData" => paint::cdp_get_font_url_data(engine, &params),
-        "__ks.refetchImage" => paint::cdp_refetch_image(engine, &params),
-        "__ks.recordPdfScenes" => pdf::cdp_record_pdf_scenes(engine, &params),
-        "__ks.pageBoxJson" => pdf::cdp_page_box_json(engine, &params),
-        "__ks.setSuppressBackgrounds" => paint::cdp_set_suppress_backgrounds(engine, &params),
-        "__ks.setCdpDomActive" => mutations::cdp_set_cdp_dom_active(engine, &params),
-        "__ks.drainMutations" => mutations::cdp_drain_mutations(engine, &params),
-        "__ks.deliverWorkerEvent" => super::host_bridge::cdp_deliver_worker_event(engine, &params),
-        "__ks.deliverXhr" => super::host_bridge::cdp_deliver_xhr(engine, &params),
-        "__ks.deliverScriptLoad" => super::host_bridge::cdp_deliver_script_load(engine, &params),
-        "__ks.deliverStyleLoad" => super::host_bridge::cdp_deliver_style_load(engine, &params),
-        "__ks.enableAsyncFetch"
-        | "__ks.deliverFetch"
-        | "__ks.drainHostEvents"
-        | "__ks.pumpTimers"
-        | "__ks.syncCookies"
-        | "__ks.webStorage"
-        | "__ks.installBindings"
-        | "__ks.setInitScripts" => {
-            super::host_bridge::dispatch_host_bridge(engine, method, &params)
-        }
-        _ => return error_response(-32601, &format!("Method not found: {method}")),
+    let result = dispatch_runtime(engine, method, &params)
+        .or_else(|| dispatch_page_emulation(engine, method, &params))
+        .or_else(|| dispatch_dom(engine, method, &params))
+        .or_else(|| dispatch_input(engine, method, &params))
+        .or_else(|| dispatch_ks_bridge(engine, method, &params));
+    let Some(result) = result else {
+        return error_response(-32601, &format!("Method not found: {method}"));
     };
     match result {
         Ok(value) => ok_response(value),
@@ -126,10 +64,131 @@ pub fn dispatch_cdp(engine: &mut crate::WaveWindEngine, method: &str, params_jso
     }
 }
 
+#[inline(never)]
+fn dispatch_runtime(
+    engine: &mut crate::WaveWindEngine,
+    method: &str,
+    params: &Json,
+) -> Option<Result<Json, CdpError>> {
+    Some(match method {
+        "Runtime.evaluate" => dispatch_runtime_evaluate(engine, params),
+        "Runtime.callFunctionOn" => dispatch_runtime_call_function_on(engine, params),
+        "Runtime.releaseObject" => cdp_runtime_release_object(engine, params),
+        "Runtime.getProperties" => cdp_runtime_get_properties(engine, params),
+        _ => return None,
+    })
+}
+
+#[inline(never)]
+fn dispatch_page_emulation(
+    engine: &mut crate::WaveWindEngine,
+    method: &str,
+    params: &Json,
+) -> Option<Result<Json, CdpError>> {
+    Some(match method {
+        "Page.setDocumentContent" => cdp_page_set_document_content(engine, params),
+        "Page.getFrameTree" => cdp_page_get_frame_tree(engine, params),
+        "Page.getLayoutMetrics" => cdp_page_get_layout_metrics(engine),
+        "Emulation.setDeviceMetricsOverride" => {
+            cdp_emulation_set_device_metrics_override(engine, params)
+        }
+        "Emulation.setEmulatedMedia" => cdp_emulation_set_emulated_media(engine, params),
+        _ => return None,
+    })
+}
+
+#[inline(never)]
+fn dispatch_dom(
+    engine: &mut crate::WaveWindEngine,
+    method: &str,
+    params: &Json,
+) -> Option<Result<Json, CdpError>> {
+    Some(match method {
+        "DOM.getDocument" => cdp_dom_get_document(engine, params),
+        "DOM.describeNode" => cdp_dom_describe_node(engine, params),
+        "DOM.resolveNode" => cdp_dom_resolve_node(engine, params),
+        "DOM.requestNode" => cdp_dom_request_node(engine, params),
+        "DOM.getNodeForLocation" => cdp_dom_get_node_for_location(engine, params),
+        "DOM.getContentQuads" => cdp_dom_get_content_quads(engine, params),
+        "DOM.focus" => cdp_dom_focus(engine, params),
+        "DOM.scrollIntoViewIfNeeded" => cdp_dom_scroll_into_view_if_needed(engine, params),
+        "DOM.querySelector" => cdp_dom_query_selector(engine, params),
+        "DOM.querySelectorAll" => cdp_dom_query_selector_all(engine, params),
+        "DOM.getOuterHTML" => cdp_dom_get_outer_html(engine, params),
+        "DOM.getAttributes" => cdp_dom_get_attributes(engine, params),
+        "DOM.setAttributeValue" => cdp_dom_set_attribute_value(engine, params),
+        "DOM.removeAttribute" => cdp_dom_remove_attribute(engine, params),
+        "DOM.removeNode" => cdp_dom_remove_node(engine, params),
+        "DOM.getBoxModel" => cdp_dom_get_box_model(engine, params),
+        "CSS.getComputedStyleForNode" => cdp_css_get_computed_style_for_node(engine, params),
+        "CSS.getInlineStylesForNode" => cdp_css_get_inline_styles_for_node(engine, params),
+        _ => return None,
+    })
+}
+
+#[inline(never)]
+fn dispatch_input(
+    engine: &mut crate::WaveWindEngine,
+    method: &str,
+    params: &Json,
+) -> Option<Result<Json, CdpError>> {
+    Some(match method {
+        "Input.dispatchMouseEvent" => cdp_input_dispatch_mouse_event(engine, params),
+        "Input.dispatchKeyEvent" => cdp_input_dispatch_key_event(engine, params),
+        "Input.insertText" => input_insert_text(engine, params),
+        _ => return None,
+    })
+}
+
+#[inline(never)]
+fn dispatch_ks_bridge(
+    engine: &mut crate::WaveWindEngine,
+    method: &str,
+    params: &Json,
+) -> Option<Result<Json, CdpError>> {
+    Some(match method {
+        "__ks.nodeAncestors" => cdp_node_ancestors(engine, params),
+        "__ks.childNodeLists" => cdp_child_node_lists(engine, params),
+        "__ks.getAncestorElementIds" => cdp_get_ancestor_element_ids(engine, params),
+        "__ks.matchSelectorList" => cdp_match_selector_list(engine, params),
+        "__ks.enumerateStyleSheets" => cdp_enumerate_style_sheets(engine, params),
+        "__ks.parseStyleSheet" => cdp_parse_style_sheet(engine, params),
+        "__ks.notRenderedNodeIds" => cdp_not_rendered_node_ids(engine, params),
+        "__ks.formStateSnapshot" => cdp_form_state_snapshot(engine, params),
+        "__ks.setControlValueAsUser" => cdp_set_control_value_as_user(engine, params),
+        "__ks.accessibilityTree" => cdp_accessibility_tree(engine, params),
+        "__ks.installIframeContent" => cdp_install_iframe_content(engine, params),
+        "__ks.evaluateInFrame" => cdp_evaluate_in_frame(engine, params),
+        "__ks.recordScene" => paint::cdp_record_scene(engine, params),
+        "__ks.getPaintResources" => paint::cdp_get_paint_resources(engine, params),
+        "__ks.getFontUrlData" => paint::cdp_get_font_url_data(engine, params),
+        "__ks.refetchImage" => paint::cdp_refetch_image(engine, params),
+        "__ks.recordPdfScenes" => pdf::cdp_record_pdf_scenes(engine, params),
+        "__ks.pageBoxJson" => pdf::cdp_page_box_json(engine, params),
+        "__ks.setSuppressBackgrounds" => paint::cdp_set_suppress_backgrounds(engine, params),
+        "__ks.setCdpDomActive" => mutations::cdp_set_cdp_dom_active(engine, params),
+        "__ks.drainMutations" => mutations::cdp_drain_mutations(engine, params),
+        "__ks.deliverWorkerEvent" => super::host_bridge::cdp_deliver_worker_event(engine, params),
+        "__ks.deliverXhr" => super::host_bridge::cdp_deliver_xhr(engine, params),
+        "__ks.deliverScriptLoad" => super::host_bridge::cdp_deliver_script_load(engine, params),
+        "__ks.deliverStyleLoad" => super::host_bridge::cdp_deliver_style_load(engine, params),
+        "__ks.enableAsyncFetch"
+        | "__ks.deliverFetch"
+        | "__ks.drainHostEvents"
+        | "__ks.pumpTimers"
+        | "__ks.syncCookies"
+        | "__ks.webStorage"
+        | "__ks.installBindings"
+        | "__ks.setInitScripts" => super::host_bridge::dispatch_host_bridge(engine, method, params),
+        _ => return None,
+    })
+}
+
 fn frame_id_param(params: &Json) -> Option<&str> {
     opt_str(params, "frameId").filter(|frame_id| !frame_id.is_empty() && *frame_id != "main")
 }
 
+#[inline(never)]
 fn dispatch_runtime_evaluate(
     engine: &mut crate::WaveWindEngine,
     params: &Json,
@@ -140,6 +199,7 @@ fn dispatch_runtime_evaluate(
     cdp_runtime_evaluate(engine, params)
 }
 
+#[inline(never)]
 fn dispatch_runtime_call_function_on(
     engine: &mut crate::WaveWindEngine,
     params: &Json,

@@ -16,9 +16,9 @@ use crate::traits::{WaveDocument, WaveElement, WaveNode};
 
 use super::collections::{bump_dom_epoch, is_in_main_document};
 use super::helpers::{
-    attr_string, ext_notify_child_list, is_connected, is_fragment, is_html_element,
-    local_name_string, next_sibling_of, node_children, node_kind, parent_of, prev_sibling_of,
-    str_of, throw_dom_exception,
+    attr_string, ext_notify_child_list, is_connected, is_fragment, local_name_string,
+    next_sibling_of, node_children, node_kind, parent_of, prev_sibling_of, str_of,
+    throw_dom_exception,
 };
 use super::named_props::{register_named_subtree, unregister_named_subtree};
 
@@ -33,10 +33,81 @@ fn stylesheet_link_href(vm: &mut Vm, node: NodeId) -> Option<String> {
     attr_string(vm, node, "href")
 }
 
+#[derive(Clone, Copy)]
+enum SubtreeHook {
+    Style,
+    Script,
+    Link,
+}
+
+fn special_element_hook(_vm: &Vm, node: NodeId) -> Option<SubtreeHook> {
+    with_state(|s| {
+        if !s.page.namespace(node).is_some_and(|ns| ns.is_html()) {
+            return None;
+        }
+        match s.page.local_name(node).map(|n| n.as_ref()) {
+            Some("style") => Some(SubtreeHook::Style),
+            Some("script") => Some(SubtreeHook::Script),
+            Some("link") => Some(SubtreeHook::Link),
+            _ => None,
+        }
+    })
+}
+
+fn apply_stylesheet_link(_vm: &mut Vm, node: NodeId, href: &str) {
+    let fetched = with_state_mut(|s| s.fetch_resource("GET", href));
+    if let Some(resp) = fetched
+        && resp.status < 400
+        && let Ok(css) = std::str::from_utf8(&resp.body)
+    {
+        with_state_mut(|s| {
+            s.page.doc.add_linked_stylesheet(node, css, None);
+            s.page.mark_mutated();
+            if !s.pending_links.contains(&node) {
+                s.pending_links.push(node);
+            }
+        });
+    }
+}
+
+fn push_children(_vm: &Vm, node: NodeId, stack: &mut Vec<NodeId>) {
+    with_state(|s| {
+        let mut child = s.page.first_child(node);
+        while let Some(c) = child {
+            stack.push(c);
+            child = s.page.next_sibling(c);
+        }
+    });
+}
+
 /// Marks a subtree's newly connected elements: `<style>` gets settled into the cascade,
 /// `<link rel=stylesheet>` fetches its sheet, and `<script>` is queued in `pending_scripts`.
 pub(super) fn on_subtree_connected(vm: &mut Vm, root: NodeId) {
     if !is_connected(vm, root) {
+        return;
+    }
+    if with_state(|s| s.page.first_child(root).is_none()) {
+        match special_element_hook(vm, root) {
+            Some(SubtreeHook::Style) => {
+                with_state_mut(|s| {
+                    s.page.doc.update_style_element(root);
+                    s.page.mark_mutated();
+                });
+            }
+            Some(SubtreeHook::Script) => {
+                with_state_mut(|s| {
+                    if !s.pending_scripts.contains(&root) {
+                        s.pending_scripts.push(root);
+                    }
+                });
+            }
+            Some(SubtreeHook::Link) => {
+                if let Some(href) = stylesheet_link_href(vm, root) {
+                    apply_stylesheet_link(vm, root, &href);
+                }
+            }
+            None => {}
+        }
         return;
     }
     let mut stack = vec![root];
@@ -44,23 +115,17 @@ pub(super) fn on_subtree_connected(vm: &mut Vm, root: NodeId) {
     let mut scripts: Vec<NodeId> = Vec::new();
     let mut links: Vec<(NodeId, String)> = Vec::new();
     while let Some(node) = stack.pop() {
-        if let Some(tag) = local_name_string(vm, node)
-            && is_html_element(vm, node)
-        {
-            match tag.as_str() {
-                "style" => styles.push(node),
-                "script" => scripts.push(node),
-                "link" => {
-                    if let Some(href) = stylesheet_link_href(vm, node) {
-                        links.push((node, href));
-                    }
+        match special_element_hook(vm, node) {
+            Some(SubtreeHook::Style) => styles.push(node),
+            Some(SubtreeHook::Script) => scripts.push(node),
+            Some(SubtreeHook::Link) => {
+                if let Some(href) = stylesheet_link_href(vm, node) {
+                    links.push((node, href));
                 }
-                _ => {}
             }
+            None => {}
         }
-        for child in node_children(vm, node) {
-            stack.push(child);
-        }
+        push_children(vm, node, &mut stack);
     }
     if !styles.is_empty() {
         with_state_mut(|s| {
@@ -70,22 +135,8 @@ pub(super) fn on_subtree_connected(vm: &mut Vm, root: NodeId) {
             s.page.mark_mutated();
         });
     }
-    if !links.is_empty() {
-        for (node, href) in links {
-            let fetched = with_state_mut(|s| s.fetch_resource("GET", &href));
-            if let Some(resp) = fetched
-                && resp.status < 400
-                && let Ok(css) = std::str::from_utf8(&resp.body)
-            {
-                with_state_mut(|s| {
-                    s.page.doc.add_linked_stylesheet(node, css, None);
-                    s.page.mark_mutated();
-                    if !s.pending_links.contains(&node) {
-                        s.pending_links.push(node);
-                    }
-                });
-            }
-        }
+    for (node, href) in links {
+        apply_stylesheet_link(vm, node, &href);
     }
     if !scripts.is_empty() {
         with_state_mut(|s| {
@@ -125,14 +176,14 @@ pub(super) fn remove_all_children(
 }
 
 /// Inserts `child` into `parent` before `reference` (or at the end), handling fragments and
-/// notifying observers. Returns the list of nodes actually inserted.
+/// notifying observers.
 pub(super) fn dom_insert_before(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     parent: NodeId,
     child: NodeId,
     reference: Option<NodeId>,
-) -> Result<Vec<NodeId>, JsError> {
+) -> Result<(), JsError> {
     if !matches!(
         node_kind(vm, parent),
         Some(NodeKind::Element | NodeKind::Document | NodeKind::ShadowRoot)
@@ -145,13 +196,18 @@ pub(super) fn dom_insert_before(
         ));
     }
     if reference == Some(child) {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let child_is_fragment = is_fragment(vm, child);
-    let added: Vec<NodeId> = if child_is_fragment {
+    let fragment_children: Vec<NodeId> = if child_is_fragment {
         node_children(vm, child)
     } else {
-        vec![child]
+        Vec::new()
+    };
+    let added: &[NodeId] = if child_is_fragment {
+        &fragment_children
+    } else {
+        std::slice::from_ref(&child)
     };
     let prev = match reference {
         Some(r) => prev_sibling_of(vm, r),
@@ -172,14 +228,15 @@ pub(super) fn dom_insert_before(
         return Err(JsError::new(ErrorKind::Error, "insertBefore failed"));
     }
     bump_dom_epoch();
-    ext_notify_child_list(parent, &added, &[], prev, next);
-    for &node in &added {
+    ext_notify_child_list(parent, added, &[], prev, next);
+    let in_main = is_in_main_document(vm, parent);
+    for &node in added {
         on_subtree_connected(vm, node);
-        if is_in_main_document(vm, parent) {
+        if in_main {
             register_named_subtree(vm, host, node);
         }
     }
-    Ok(added)
+    Ok(())
 }
 
 pub(super) fn dom_remove_child(

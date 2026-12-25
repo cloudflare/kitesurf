@@ -392,6 +392,9 @@ pub(super) fn set_reflector_proto(vm: &mut Vm, val: Value, proto: Option<ObjectI
 }
 
 pub(super) fn wrap_node(vm: &mut Vm, node: NodeId) -> Value {
+    if let Some(obj) = with_state(|s| s.reflectors.get(node)) {
+        return Value::from_object(obj);
+    }
     let val = with_state_mut(|s| s.wrap_node(vm, node));
     match node_kind(vm, node) {
         Some(NodeKind::ProcessingInstruction) => {
@@ -473,16 +476,19 @@ pub(super) fn attr_reflect_get(vm: &mut Vm, node: NodeId, name: &str) -> Value {
 
 pub(super) fn set_attr_raw(_vm: &mut Vm, node: NodeId, name: &str, value: &str) {
     let local = LocalName::from(name);
-    let old = with_state_mut(|s| {
-        let old = s
-            .page
-            .get_attribute(node, &local)
-            .map(|(_, v)| v.to_owned());
+    let changed = with_state_mut(|s| {
+        let existing = s.page.get_attribute(node, &local);
+        if existing.is_some_and(|(_, v)| v == value) && s.observers.mutation_observers.is_empty() {
+            return None;
+        }
+        let old = existing.map(|(_, v)| v.to_owned());
         s.page.set_attribute(node, local, value);
-        old
+        Some(old)
     });
-    bump_dom_epoch();
-    ext_notify_attribute(node, name, old);
+    if let Some(old) = changed {
+        bump_dom_epoch();
+        ext_notify_attribute(node, name, old);
+    }
 }
 
 pub(super) fn remove_attr_raw(_vm: &mut Vm, node: NodeId, name: &str) {

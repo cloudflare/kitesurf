@@ -504,7 +504,7 @@ mod tests {
             let mut state = engine.state.borrow_mut();
             let (hash, width, height) = state
                 .resources
-                .register_image("data:image/png;base64,x", GREEN_PNG)
+                .register_image("data:image/png;base64,x", GREEN_PNG.to_vec())
                 .expect("image");
             assert_eq!((width, height), (1, 1));
             hash

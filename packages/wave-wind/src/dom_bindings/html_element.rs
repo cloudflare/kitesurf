@@ -621,13 +621,7 @@ fn is_focusable_node(page: &WavePage, node: NodeId) -> bool {
     let tag = inner_text_tag(page, node);
     let disabled = page.has_attribute(node, &LocalName::from("disabled"));
     let natural = match tag.as_str() {
-        "input" => {
-            let ty = page
-                .get_attribute(node, &LocalName::from("type"))
-                .map(|(_, value)| value.trim().to_ascii_lowercase())
-                .unwrap_or_else(|| "text".to_owned());
-            ty != "hidden" && !disabled
-        }
+        "input" => page_input_type_kind(page, node) != "hidden" && !disabled,
         "textarea" | "select" | "button" => !disabled,
         "a" | "area" => page.has_attribute(node, &LocalName::from("href")),
         "iframe" => true,
@@ -714,10 +708,54 @@ pub(super) fn html_blur(
     Ok(Value::UNDEFINED)
 }
 
+const KNOWN_INPUT_TYPES: &[&str] = &[
+    "text",
+    "checkbox",
+    "radio",
+    "number",
+    "range",
+    "color",
+    "date",
+    "month",
+    "week",
+    "time",
+    "datetime-local",
+    "hidden",
+    "submit",
+    "button",
+    "reset",
+    "password",
+    "search",
+    "email",
+    "url",
+    "tel",
+    "file",
+    "image",
+];
+
+fn canonical_input_type(raw: &str) -> &'static str {
+    for &known in KNOWN_INPUT_TYPES {
+        if raw.eq_ignore_ascii_case(known) {
+            return known;
+        }
+    }
+    "text"
+}
+
+fn page_input_type_kind(page: &WavePage, node: NodeId) -> &'static str {
+    let raw = page
+        .get_attribute(node, &markup5ever::local_name!("type"))
+        .map(|(_, value)| value.trim())
+        .unwrap_or("text");
+    canonical_input_type(raw)
+}
+
+pub(super) fn input_type_kind(_vm: &Vm, node: NodeId) -> &'static str {
+    with_state(|s| page_input_type_kind(&s.page, node))
+}
+
 pub(super) fn input_type_of(vm: &Vm, node: NodeId) -> String {
-    attr_string(vm, node, "type")
-        .map(|t| t.trim().to_ascii_lowercase())
-        .unwrap_or_else(|| "text".to_owned())
+    input_type_kind(vm, node).to_owned()
 }
 
 pub(super) fn uncheck_other_radios(vm: &mut Vm, node: NodeId) {
@@ -730,7 +768,7 @@ pub(super) fn uncheck_other_radios(vm: &mut Vm, node: NodeId) {
     let mut others = Vec::new();
     for candidate in candidates {
         if candidate != node
-            && input_type_of(vm, candidate) == "radio"
+            && input_type_kind(vm, candidate) == "radio"
             && attr_string(vm, candidate, "name").as_deref() == Some(name.as_str())
             && with_state(|s| s.page.input_checked(candidate))
         {
@@ -755,9 +793,9 @@ pub(super) fn html_click(
     let node = this_node(vm, this)?;
     let tag = element_tag(vm, node);
     let input_type = if tag == "input" {
-        input_type_of(vm, node)
+        input_type_kind(vm, node)
     } else {
-        String::new()
+        ""
     };
     let is_checkbox = input_type == "checkbox";
     let is_radio = input_type == "radio";

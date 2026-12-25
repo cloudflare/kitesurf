@@ -595,6 +595,9 @@ impl TimerQueue {
 /// Large JS/CSS bodies are released after one script/stylesheet fetch so the allocator can reuse
 /// their pages; smaller entries stay cached for repeat reads.
 const ONE_SHOT_RESOURCE_BYTES: usize = 32 * 1024;
+/// Maximum retained console lines and stylesheet hrefs so a chatty page cannot grow unbounded.
+const MAX_CONSOLE_ENTRIES: usize = 1024;
+const MAX_PENDING_STYLE_HREFS: usize = 512;
 
 /// Returns true when a preloaded resource is a JS or CSS asset that one-shot loaders can release.
 fn is_script_or_style(content_type: &str, url: &str) -> bool {
@@ -1043,6 +1046,14 @@ impl WaveWindState {
             .resolve_url(url)
             .map(|u| u.to_string())
             .unwrap_or_else(|| url.to_owned());
+        if let Some(response) = self.resources.fetch_preloaded(&resolved) {
+            return Some(response);
+        }
+        if let Some((base, _)) = resolved.split_once('#')
+            && let Some(response) = self.resources.fetch_preloaded(base)
+        {
+            return Some(response);
+        }
         if let Some(r) = self.preloaded_resources.get(&resolved) {
             return Some(FetchResponse {
                 status: r.status,
@@ -1067,11 +1078,97 @@ impl WaveWindState {
         }
         if self.async_fetch_enabled
             && method == "GET"
+            && self.pending_style_hrefs.len() < MAX_PENDING_STYLE_HREFS
             && !self.pending_style_hrefs.contains(&resolved)
         {
             self.pending_style_hrefs.push(resolved);
         }
         None
+    }
+
+    /// Preloads a recorded subresource, copying image/font payloads only when they are retained.
+    pub fn preload_slice(&mut self, url: &str, status: u16, content_type: &str, body: &[u8]) {
+        if self.resources.matches_preloaded(url, content_type, body) {
+            return;
+        }
+        if crate::resources::is_font_resource(url, content_type) && !self.async_fetch_enabled {
+            return;
+        }
+        let unchanged = self.preloaded_resources.get(url).is_some_and(|r| {
+            r.status == status && r.content_type == content_type && r.body == body
+        });
+        if unchanged {
+            return;
+        }
+        self.insert_preload(
+            url.to_owned(),
+            status,
+            content_type.to_owned(),
+            body.to_vec(),
+        );
+    }
+
+    /// Stores an owned preloaded response, routing images and fonts to the resource store.
+    pub fn preload_owned(&mut self, url: String, status: u16, content_type: String, body: Vec<u8>) {
+        self.insert_preload(url, status, content_type, body);
+    }
+
+    fn insert_preload(&mut self, url: String, status: u16, content_type: String, body: Vec<u8>) {
+        if crate::resources::is_image_resource(&url, &content_type) {
+            if !body.is_empty() {
+                self.resources
+                    .register_preloaded_image(&url, &content_type, body);
+            }
+            self.preloaded_resources.insert(
+                url,
+                FetchResponse {
+                    status,
+                    content_type,
+                    body: Vec::new(),
+                },
+            );
+            return;
+        }
+        if crate::resources::is_font_resource(&url, &content_type) {
+            if !self.async_fetch_enabled {
+                return;
+            }
+            if !body.is_empty() {
+                self.resources
+                    .register_preloaded_font(&url, &content_type, body);
+            }
+            self.preloaded_resources.insert(
+                url,
+                FetchResponse {
+                    status,
+                    content_type,
+                    body: Vec::new(),
+                },
+            );
+            return;
+        }
+        self.preloaded_resources.insert(
+            url,
+            FetchResponse {
+                status,
+                content_type,
+                body,
+            },
+        );
+    }
+
+    /// Appends a console line to both the host event list and the legacy log buffer, capped.
+    pub fn push_console(&mut self, level: &str, line: String) {
+        self.console_entries.push((level.to_owned(), line.clone()));
+        self.console_logs.push(line);
+        if self.console_entries.len() > MAX_CONSOLE_ENTRIES {
+            let excess = self.console_entries.len() - MAX_CONSOLE_ENTRIES;
+            self.console_entries.drain(0..excess);
+        }
+        if self.console_logs.len() > MAX_CONSOLE_ENTRIES {
+            let excess = self.console_logs.len() - MAX_CONSOLE_ENTRIES;
+            self.console_logs.drain(0..excess);
+        }
     }
 
     /// Fetches a subresource for a one-shot `<script>` or `<link rel="stylesheet">` load.

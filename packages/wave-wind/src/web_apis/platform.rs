@@ -10,8 +10,8 @@ use wind::value::{ObjectId, Value};
 use wind::vm::{Vm, get_element, get_property, set_element, set_property};
 
 use crate::state::{
-    WaveWindState, install_ctor, install_data, install_method, make_js_array, make_proto,
-    type_error, with_state, with_state_mut,
+    install_ctor, install_data, install_method, make_js_array, make_proto, type_error, with_state,
+    with_state_mut,
 };
 use crate::strings::with_js_str;
 
@@ -495,11 +495,6 @@ const CONSOLE_LEVELS: [&str; 11] = [
     "dirxml",
 ];
 
-fn push_console(state: &mut WaveWindState, level: &str, line: String) {
-    state.console_logs.push(line.clone());
-    state.console_entries.push((level.to_owned(), line));
-}
-
 pub(super) fn console_record(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -509,7 +504,7 @@ pub(super) fn console_record(
 ) -> Result<Value, JsError> {
     let level = CONSOLE_LEVELS.get(magic as usize).copied().unwrap_or("log");
     let line = format_console_args(vm, host, args);
-    with_state_mut(|s| push_console(s, level, line));
+    with_state_mut(|s| s.push_console(level, line));
     Ok(Value::UNDEFINED)
 }
 
@@ -537,7 +532,7 @@ pub(super) fn console_assert(
         } else {
             format!("Assertion failed: {detail}")
         };
-        with_state_mut(|s| push_console(s, "assert", line));
+        with_state_mut(|s| s.push_console("assert", line));
     }
     Ok(Value::UNDEFINED)
 }
@@ -571,7 +566,7 @@ pub(super) fn console_count(
         Value::from_i32(next),
         false,
     )?;
-    with_state_mut(|s| push_console(s, "count", format!("{label}: {next}")));
+    with_state_mut(|s| s.push_console("count", format!("{label}: {next}")));
     Ok(Value::UNDEFINED)
 }
 
@@ -622,7 +617,7 @@ pub(super) fn console_time_end(
     };
     let now = with_state(|s| s.timers.now_ms);
     let elapsed = (now - start).max(0.0);
-    with_state_mut(|s| push_console(s, "timeEnd", format!("{label}: {elapsed:.3}ms")));
+    with_state_mut(|s| s.push_console("timeEnd", format!("{label}: {elapsed:.3}ms")));
     Ok(Value::UNDEFINED)
 }
 

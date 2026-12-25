@@ -5,7 +5,7 @@
 //! Shared form-control helpers plus input, textarea, select and option bindings.
 
 use wave_dom::element::FormControlState;
-use wave_dom::{Damage, NodeId};
+use wave_dom::{Damage, Document, NodeId};
 use wind::error::JsError;
 use wind::host::HostHooks;
 use wind::value::Value;
@@ -21,7 +21,7 @@ use super::helpers::{
     resolve_url_attr, set_attr_raw, set_bool_attr, set_internal, str_of, str_value, this_node,
     wrap_node, wrap_opt,
 };
-use super::html_element::{input_type_of, uncheck_other_radios};
+use super::html_element::{input_type_kind, uncheck_other_radios};
 use super::macros::{attr_string_getter, attr_string_setter, bool_attr_getter, bool_attr_setter};
 use super::named_props::sync_named_after_attr;
 
@@ -62,7 +62,11 @@ pub(super) fn labels_for(vm: &mut Vm, node: NodeId) -> Vec<NodeId> {
 }
 
 fn utf16_len(text: &str) -> usize {
-    text.encode_utf16().count()
+    if text.is_ascii() {
+        text.len()
+    } else {
+        text.encode_utf16().count()
+    }
 }
 
 pub(super) fn input_selection(_vm: &Vm, node: NodeId) -> Option<(usize, usize)> {
@@ -134,9 +138,14 @@ pub(super) fn number_to_string_value(n: f64) -> String {
 }
 
 pub(super) fn control_value(_vm: &Vm, node: NodeId) -> String {
-    let is_textarea = element_tag(_vm, node) == "textarea";
+    let is_textarea = with_state(|s| {
+        s.page
+            .local_name(node)
+            .is_some_and(|name| str::eq_ignore_ascii_case(name, "textarea"))
+    });
     with_state(|s| match s.page.doc.form_control_state(node) {
         Some(FormControlState::Range { value, .. }) => number_to_string_value(*value),
+        Some(FormControlState::TextInput { value, .. }) => value.clone(),
         Some(FormControlState::TextArea {
             value, value_dirty, ..
         }) if *value_dirty => value.clone(),
@@ -237,10 +246,7 @@ pub(super) fn control_will_validate(
 ) -> bool {
     let tag = element_tag(vm, node);
     let type_ok = match tag.as_str() {
-        "input" => !matches!(
-            input_type_of(vm, node).as_str(),
-            "hidden" | "button" | "reset"
-        ),
+        "input" => !matches!(input_type_kind(vm, node), "hidden" | "button" | "reset"),
         "button" => {
             let ty = attr_string(vm, node, "type")
                 .map(|t| t.trim().to_ascii_lowercase())
@@ -628,37 +634,29 @@ fn sanitize_input_value(ty: &str, raw: &str) -> Option<String> {
     }
 }
 
-const KNOWN_INPUT_TYPES: &[&str] = &[
-    "hidden",
-    "text",
-    "search",
-    "tel",
-    "url",
-    "email",
-    "password",
-    "date",
-    "month",
-    "week",
-    "time",
-    "datetime-local",
-    "number",
-    "range",
-    "color",
-    "checkbox",
-    "radio",
-    "file",
-    "submit",
-    "image",
-    "reset",
-    "button",
-];
+fn is_plain_text_type(ty: &str) -> bool {
+    matches!(ty, "text" | "search" | "url" | "tel" | "password" | "email")
+}
 
-fn normalize_input_type(raw: &str) -> &str {
-    if KNOWN_INPUT_TYPES.contains(&raw) {
-        raw
-    } else {
-        "text"
+fn apply_color_input_state(doc: &mut Document, node: NodeId, value: &str, len: usize) {
+    if let Some(FormControlState::TextInput {
+        value: live,
+        selection,
+        value_dirty,
+        ..
+    }) = doc.ensure_form_control_state(node)
+    {
+        *live = value.to_owned();
+        *selection = (len, len);
+        *value_dirty = true;
     }
+}
+
+fn sanitize_value_for_type(ty: &str, value: String) -> String {
+    if is_plain_text_type(ty) && !value.contains(['\r', '\n']) {
+        return value;
+    }
+    sanitize_input_value(ty, &value).unwrap_or(value)
 }
 
 fn range_number(vm: &Vm, node: NodeId, attr: &str, fallback: f64) -> f64 {
@@ -849,7 +847,7 @@ fn radio_group_missing(vm: &mut Vm, node: NodeId) -> bool {
     let mut any_required = false;
     let mut any_checked = false;
     for candidate in inputs {
-        if input_type_of(vm, candidate) != "radio" {
+        if input_type_kind(vm, candidate) != "radio" {
             continue;
         }
         if attr_string(vm, candidate, "name").as_deref() != Some(name.as_str()) {
@@ -894,7 +892,7 @@ fn apply_length_validity(vm: &mut Vm, node: NodeId, value: &str, flags: &mut Val
     }
     let min = parse_non_negative_length(attr_string(vm, node, "minlength"));
     let max = parse_non_negative_length(attr_string(vm, node, "maxlength"));
-    let len = value.encode_utf16().count();
+    let len = utf16_len(value);
     if min.is_some_and(|min| len < min) {
         flags.too_short = true;
     }
@@ -908,8 +906,8 @@ fn input_validity_flags(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, node: NodeId)
         custom_error: !control_custom_validity(vm, host, node).is_empty(),
         ..Default::default()
     };
-    let ty = input_type_of(vm, node);
-    match ty.as_str() {
+    let ty = input_type_kind(vm, node);
+    match ty {
         "checkbox" => {
             let required = attr_exists(vm, node, "required");
             flags.value_missing = required && !with_state(|s| s.page.input_checked(node));
@@ -922,9 +920,9 @@ fn input_validity_flags(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, node: NodeId)
         }
         _ => {
             let raw = control_value(vm, node);
-            let parsed = parse_input_value_for_type(&ty, &raw);
+            let parsed = parse_input_value_for_type(ty, &raw);
             let effective_empty = if matches!(
-                ty.as_str(),
+                ty,
                 "number" | "date" | "month" | "week" | "time" | "datetime-local"
             ) {
                 parsed.is_none()
@@ -935,18 +933,15 @@ fn input_validity_flags(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, node: NodeId)
                 && control_mutable(vm, host, node)
                 && effective_empty;
             if !trim_ascii_ws(&raw).is_empty() {
-                match ty.as_str() {
+                match ty {
                     "email" => flags.type_mismatch = email_mismatch(vm, node, &raw),
                     "url" => flags.type_mismatch = url::Url::parse(trim_ascii_ws(&raw)).is_err(),
                     _ => {}
                 }
             }
-            flags.pattern_mismatch = pattern_mismatch(vm, host, node, &ty, &raw);
-            input_range_step_flags(vm, node, &ty, &raw, &mut flags);
-            if matches!(
-                ty.as_str(),
-                "text" | "search" | "url" | "tel" | "email" | "password"
-            ) {
+            flags.pattern_mismatch = pattern_mismatch(vm, host, node, ty, &raw);
+            input_range_step_flags(vm, node, ty, &raw, &mut flags);
+            if matches!(ty, "text" | "search" | "url" | "tel" | "email" | "password") {
                 apply_length_validity(vm, node, &raw, &mut flags);
             }
         }
@@ -1192,9 +1187,9 @@ pub(super) fn input_value_get(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    let ty = input_type_of(vm, node);
+    let ty = input_type_kind(vm, node);
     let value = control_value(vm, node);
-    let value = sanitize_input_value(&ty, &value).unwrap_or(value);
+    let value = sanitize_value_for_type(ty, value);
     Ok(str_value(vm, &value))
 }
 
@@ -1206,41 +1201,40 @@ pub(super) fn input_value_set(
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
     let value = str_of(vm, host, arg(args, 0));
-    let ty = input_type_of(vm, node);
+    let ty = input_type_kind(vm, node);
     if ty == "range" {
         let n = sanitize_range_number(vm, node, &value);
         with_state_mut(|s| {
             s.page.doc.set_range_input_value(node, n);
+            s.page.doc.refresh_form_validity();
         });
-    } else {
-        let value = sanitize_input_value(&ty, &value).unwrap_or(value);
-        with_state_mut(|s| {
-            s.page.set_input_value(node, &value);
-            if ty != "color" {
-                return;
-            }
-            if let Some(FormControlState::TextInput {
-                value: live,
-                selection,
-                value_dirty,
-                ..
-            }) = s.page.doc.ensure_form_control_state(node)
-            {
-                *live = value.clone();
-                let len = utf16_len(live.as_str());
-                *selection = (len, len);
-                *value_dirty = true;
-            }
+        return Ok(Value::UNDEFINED);
+    }
+    let value = sanitize_value_for_type(ty, value);
+    let len = utf16_len(&value);
+    with_state_mut(|s| {
+        s.page.set_input_value(node, &value);
+        if ty == "color" {
+            apply_color_input_state(&mut s.page.doc, node, &value, len);
             s.page.doc.mark_node_dirty(node, true, true);
             s.page.doc.mark_damage(
                 Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT,
             );
             s.page.mark_mutated();
-        });
-        let len = utf16_len(&value) as i32;
-        input_set_selection(vm, node, len, len);
-    }
-    with_state_mut(|s| s.page.doc.refresh_form_validity());
+            s.page.doc.set_text_input_selection(node, len, len);
+            s.page.doc.refresh_form_validity();
+            return;
+        }
+        let max = match s.page.doc.form_control_state(node) {
+            Some(
+                FormControlState::TextInput { value, .. }
+                | FormControlState::TextArea { value, .. },
+            ) => utf16_len(value),
+            _ => 0,
+        };
+        let caret = len.min(max);
+        s.page.doc.set_text_input_selection(node, caret, caret);
+    });
     Ok(Value::UNDEFINED)
 }
 
@@ -1285,10 +1279,9 @@ pub(super) fn input_checked_set(
     let node = this_node(vm, this)?;
     let checked = arg_bool(vm, args, 0);
     with_state_mut(|s| s.page.set_input_checked(node, checked));
-    if checked && input_type_of(vm, node) == "radio" {
+    if checked && input_type_kind(vm, node) == "radio" {
         uncheck_other_radios(vm, node);
     }
-    with_state_mut(|s| s.page.doc.refresh_form_validity());
     Ok(Value::UNDEFINED)
 }
 
@@ -1343,9 +1336,7 @@ pub(super) fn input_type_get(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    let ty = input_type_of(vm, node);
-    let ty = normalize_input_type(ty.as_str());
-    Ok(str_value(vm, ty))
+    Ok(str_value(vm, input_type_kind(vm, node)))
 }
 pub(super) fn input_type_set(
     vm: &mut Vm,
@@ -1354,8 +1345,16 @@ pub(super) fn input_type_set(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    let ty = arg_str(vm, host, args, 0).to_ascii_lowercase();
-    set_attr_raw(vm, node, "type", &ty);
+    let mut ty = arg_str(vm, host, args, 0);
+    ty.make_ascii_lowercase();
+    let unchanged = with_state(|s| {
+        s.page
+            .get_attribute(node, &markup5ever::local_name!("type"))
+            .is_some_and(|(_, value)| value == ty.as_str())
+    });
+    if !unchanged {
+        set_attr_raw(vm, node, "type", &ty);
+    }
     Ok(Value::UNDEFINED)
 }
 
@@ -1511,7 +1510,6 @@ pub(super) fn textarea_value_set(
     with_state_mut(|s| s.page.set_input_value(node, &value));
     let len = utf16_len(&value) as i32;
     input_set_selection(vm, node, len, len);
-    with_state_mut(|s| s.page.doc.refresh_form_validity());
     Ok(Value::UNDEFINED)
 }
 pub(super) fn textarea_default_value_get(
