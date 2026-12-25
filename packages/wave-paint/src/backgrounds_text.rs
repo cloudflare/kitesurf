@@ -2682,6 +2682,14 @@ fn text_clip_background(
     .flatten()
 }
 
+/// Round half away from zero without the libm roundf call; wasm has floor and copysign.
+#[inline]
+fn round_half_away(v: f32) -> f32 {
+    let (abs, whole) = (v.abs(), v.abs().floor());
+    let step = if abs - whole >= 0.5 { 1.0 } else { 0.0 };
+    (whole + step).copysign(v)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_text_run<S: PaintSink>(
     sink: &mut S,
@@ -2738,41 +2746,84 @@ fn paint_text_run<S: PaintSink>(
         .all(|pair| pair[0].cluster <= pair[1].cluster);
     let reverse_source = rtl && ascending && source.len() > 1;
     let selected = text.and_then(|text| text.selected_span(view, item));
+    let count = source.len();
+    // A long horizontal run skips blocks whose box cannot reach the sink's frame; the margin
+    // covers ink past the advance, shadows and blur.
+    let cull = !vert && count > 64 && !sink.omits_lines_outside() && !sink.wants_text_run_hint();
+    let size = positive_or(*font_size_px, 16.0);
+    let (mut rx, mut ry) = (2.0 * size, 2.0 * size);
+    for shadow in &style.shadows {
+        let blur = 1.5 * shadow.blur.max(0.0);
+        rx = rx.max(2.0 * size + shadow.dx.abs() + blur);
+        ry = ry.max(2.0 * size + shadow.dy.abs() + blur);
+    }
     glyph_scratch.clear();
-    glyph_scratch.reserve(source.len());
+    glyph_scratch.reserve(if cull { 64 } else { count });
     let mut pen = 0.0;
     // Glyphs of one cluster all draw the same letters. These end where the next cluster in reading
     // order starts, which is the one before it in a right-to-left run.
     let mut prev: Option<(u32, u32)> = None;
-    let count = source.len();
     // Glyphs sit at quarters of a pixel, so rounding in layout does not change how they look.
-    let snap = |x: f32| (x * 4.0).round() / 4.0;
-    for index in 0..count {
-        let glyph = if reverse_source {
-            &source[count - 1 - index]
-        } else {
-            &source[index]
-        };
-        let cluster = glyph.cluster;
-        let next = if rtl {
-            prev.map(|(start, end)| if start == cluster { end } else { start })
-        } else {
-            let mut clusters = source[index..].iter().map(|g| g.cluster);
-            clusters.find(|&next| next != cluster)
-        };
-        let end = next.filter(|&next| next > cluster).unwrap_or(se);
-        let end = end.max(cluster);
-        // The transform of a vertical run puts its origin on the baseline.
-        let (ox, oy) = if vert { (pen, 0.0) } else { (bx + pen, by) };
-        glyph_scratch.push(PaintGlyph {
-            glyph_id: glyph.glyph_id,
-            x: snap(ox + glyph.x_offset),
-            y: oy + glyph.y_offset,
-            source_start: cluster,
-            source_end: end,
-        });
-        pen += glyph.advance;
-        prev = Some((cluster, end));
+    let snap = |x: f32| round_half_away(x * 4.0) / 4.0;
+    let glyph_at = |i: usize| {
+        let at = if reverse_source { count - 1 - i } else { i };
+        &source[at]
+    };
+    for block_start in (0..count).step_by(64) {
+        let block_end = (block_start + 64).min(count);
+        if cull {
+            let (mut p, mut x0, mut x1) = (pen, f32::INFINITY, f32::NEG_INFINITY);
+            let (mut y0, mut y1, mut finite) = (f32::INFINITY, f32::NEG_INFINITY, true);
+            for i in block_start..block_end {
+                let glyph = glyph_at(i);
+                let (gx, gy) = (bx + p + glyph.x_offset, by + glyph.y_offset);
+                let end_x = gx + glyph.advance;
+                finite = finite && gx.is_finite() && gy.is_finite() && end_x.is_finite();
+                (x0, x1) = (x0.min(gx.min(end_x)), x1.max(gx.max(end_x)));
+                (y0, y1) = (y0.min(gy), y1.max(gy));
+                p += glyph.advance;
+            }
+            let (w, h) = ((x1 - x0) + 2.0 * rx, (y1 - y0) + 2.0 * ry);
+            let bounds = rect(x0 - rx, y0 - ry, w, h);
+            if finite && sink.bounds_outside(bounds) {
+                pen = p;
+                // A skipped block's last cluster ends as a right-to-left run's chain ends it.
+                if rtl {
+                    let cluster = glyph_at(block_end - 1).cluster;
+                    let mut first = block_end - 1;
+                    while first > 0 && glyph_at(first - 1).cluster == cluster {
+                        first -= 1;
+                    }
+                    let before = first.checked_sub(1).map(|i| glyph_at(i).cluster);
+                    let end = before.filter(|&next| next > cluster).unwrap_or(se);
+                    prev = Some((cluster, end.max(cluster)));
+                }
+                continue;
+            }
+        }
+        for i in block_start..block_end {
+            let glyph = glyph_at(i);
+            let cluster = glyph.cluster;
+            let next = if rtl {
+                prev.map(|(start, end)| if start == cluster { end } else { start })
+            } else {
+                let mut clusters = source[i..].iter().map(|g| g.cluster);
+                clusters.find(|&next| next != cluster)
+            };
+            let end = next.filter(|&next| next > cluster).unwrap_or(se);
+            let end = end.max(cluster);
+            // The transform of a vertical run puts its origin on the baseline.
+            let (ox, oy) = if vert { (pen, 0.0) } else { (bx + pen, by) };
+            glyph_scratch.push(PaintGlyph {
+                glyph_id: glyph.glyph_id,
+                x: snap(ox + glyph.x_offset),
+                y: oy + glyph.y_offset,
+                source_start: cluster,
+                source_end: end,
+            });
+            pen += glyph.advance;
+            prev = Some((cluster, end));
+        }
     }
     paint_text_run_selection(
         sink,
@@ -3267,6 +3318,7 @@ mod tests {
         layers: Vec<(BlendModeKind, f32)>,
         events: Vec<&'static str>,
         repeat_images: bool, repeats: Vec<(PhysicalRect, PhysicalRect, u64)>,
+        frame: Option<PhysicalRect>,
     }
 
     impl PaintSink for RecordingSink {
@@ -3279,6 +3331,11 @@ mod tests {
         fn pop_layer(&mut self) { self.events.push("/layer"); }
         fn fill_rect(&mut self, r: PhysicalRect, c: Rgba8) { self.fills.push((r, c)); self.events.push("fill"); }
         fn draw_glyph_run(&mut self, run: PaintGlyphRun<'_>) { self.glyph_runs.push((run.color, run.baseline_y, run.is_vertical, run.glyphs.to_vec())); self.events.push("glyph"); }
+        fn bounds_outside(&self, bounds: PhysicalRect) -> bool {
+            let Some(f) = self.frame else { return false };
+            bounds.x + bounds.width < f.x || bounds.x > f.x + f.width
+                || bounds.y + bounds.height < f.y || bounds.y > f.y + f.height
+        }
         fn draw_image_ref(&mut self, r: PhysicalRect, h: u64) { self.images.push((r, h)); }
         fn fill_image_repeat(&mut self, area: PhysicalRect, tile: PhysicalRect, h: u64) -> bool {
             if self.repeat_images { self.repeats.push((area, tile, h)); }
@@ -3414,6 +3471,74 @@ mod tests {
             let (start, end) = linear_gradient_endpoints(box_rect, angle);
             assert_close(start[0], start_expected[0]); assert_close(start[1], start_expected[1]);
             assert_close(end[0], end_expected[0]); assert_close(end[1], end_expected[1]);
+        }
+    }
+
+    #[test]
+    fn round_half_away_matches_f32_round() {
+        let values = [-0.0f32, -0.5, 0.49999997, 8388609.0, -8388609.0, f32::INFINITY,
+            f32::NEG_INFINITY, f32::NAN, 0.5, -1.5, 2.5, 0.25, -0.25, 1.0e30, -1.0e-30];
+        for v in values {
+            let (got, want) = (super::round_half_away(v), v.round());
+            assert!(
+                got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()),
+                "round_half_away({v}) = {got}, f32::round = {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn culled_long_run_keeps_the_glyphs_of_the_uncut_run() {
+        let shaped: Vec<ShapedGlyph> = (0..5000u32).map(|i| ShapedGlyph {
+            x_advance: 8.0, x_offset: (i % 3) as f32 * 0.5, y_offset: -0.5,
+            ..glyph(1000 + i % 700, i / 2)
+        }).collect();
+        let frame = rect(0.0, 0.0, 300.0, 120.0);
+        let paint_run = |scroll: f32, rtl: bool, frame: Option<PhysicalRect>| -> Vec<PaintGlyph> {
+            let mut tree = FragmentTree::new();
+            let (glyph_start, glyph_len) = tree.push_shaped_glyphs(&shaped, false);
+            let item = LineItem::TextRun { node_id: Some(node(1)), generated_by: None, font_id: 4,
+                font_size_px: 16.0, glyph_start, glyph_len, source_start: 0, source_end: 3000,
+                x: 0.0, y: 0.0, width: 40_000.0, is_rtl: rtl, is_vertical: false };
+            let line_box = line(&mut tree, 12.0, std::slice::from_ref(&item));
+            let (start, len) = tree.push_lines([line_box]);
+            let frag = fragment(&mut tree, FragmentPayload::LineRange { start, len });
+            let view = LayoutView::for_paint(&tree);
+            let ctx = LinePaintContext {
+                doc: None, frag_node: None, abs_origin: PhysicalPoint { x: -scroll, y: 0.0 },
+                text_color: Rgba8::new(0, 0, 0, 255), opacity: 1.0, decoration: None,
+                viewport_clip: frame.unwrap_or(rect(-1.0e7, -1.0e7, 2.0e7, 2.0e7)),
+                provider: None, fragment_hidden: false,
+                inline_piece_totals: InlinePieceTotals::default(), selection: None,
+            };
+            let style = super::ResolvedTextRunStyle {
+                color: Rgba8::new(0, 0, 0, 255), opacity: 1.0, decorations: super::DecorationList::new(),
+                shadows: Vec::new(), glyph_style: crate::GlyphRunStyle::default(), rtl_override: false,
+            };
+            let mut sink = RecordingSink { frame, ..Default::default() };
+            let mut scratch = Vec::new();
+            let decorations: rustc_hash::FxHashMap<NodeId, PhysicalRect> = Default::default();
+            super::paint_text_run(&mut sink, view, frag, None, &decorations, &line_box, &item, &ctx,
+                &style, None, None, &mut scratch);
+            sink.glyph_runs.remove(0).3
+        };
+        let fields = |g: &PaintGlyph| (g.glyph_id, g.x.to_bits(), g.y.to_bits(), g.source_start, g.source_end);
+        for rtl in [false, true] {
+            for scroll in [0.0, 20_000.0, 39_000.0] {
+                let all = paint_run(scroll, rtl, None);
+                assert_eq!(all.len(), 5000);
+                let cut = paint_run(scroll, rtl, Some(frame));
+                assert!(cut.len() < all.len(), "rtl {rtl} scroll {scroll} kept every glyph");
+                let at = all.iter().position(|g| fields(g) == fields(&cut[0]))
+                    .expect("the first kept glyph is in the uncut run");
+                for (i, g) in cut.iter().enumerate() {
+                    assert_eq!(fields(g), fields(&all[at + i]), "rtl {rtl} scroll {scroll} glyph {i}");
+                }
+                for g in all.iter().filter(|g| g.x >= 0.0 && g.x <= 300.0) {
+                    assert!(cut.iter().any(|c| fields(c) == fields(g)),
+                        "rtl {rtl} scroll {scroll} lost the glyph at {}", g.x);
+                }
+            }
         }
     }
 

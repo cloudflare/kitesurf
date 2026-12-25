@@ -26,6 +26,7 @@ mod flush_scans;
 mod first_letter;
 mod font_variant_caps;
 mod glyph_cache_panic;
+mod glyph_cull;
 mod gradient_interpolation;
 mod gradient_stop_window;
 mod ink_rect;
