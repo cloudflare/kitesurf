@@ -149,7 +149,7 @@ impl Pace {
         } else {
             0
         };
-        if prev_full_at > 0 && non_buffer_before < MAX_ADAPTIVE_LIVE {
+        if prev_full_at > 0 && non_buffer_before < MAX_ADAPTIVE_LIVE + MAX_POOR_ROOM {
             self.peak_non_buffer = self.peak_non_buffer.max(non_buffer_before);
         }
         if buffers_before >= self.buffer_at {
@@ -182,8 +182,26 @@ impl Pace {
             room = room.max(owned.min(MAX_POOR_ROOM));
         }
         let mut full_at = (owned + room).max(MIN_GC_THRESHOLD) + code_only;
-        if poor && !new_high {
-            let peak_goal = self.peak_non_buffer / 8 * 7;
+        // An untrimmed non-generational heap above the adaptive limit already holds its prior
+        // peak slab, so staying just under that peak skips extra full marks without growing.
+        if grew_to_limit
+            && self.misses >= 2
+            && !young_died
+            && live < MAX_ADAPTIVE_LIVE
+            && owned > code_only.saturating_mul(4)
+        {
+            let peak_goal = if poor && !new_high {
+                self.peak_non_buffer / 8 * 7
+            } else if self.peak_non_buffer >= MAX_ADAPTIVE_LIVE
+                && live.saturating_mul(2) >= self.peak_non_buffer
+            {
+                let cap = owned
+                    .saturating_add(owned.min(MAX_POOR_ROOM))
+                    .saturating_add(code_only);
+                (self.peak_non_buffer / 16 * 15).min(cap)
+            } else {
+                0
+            };
             if peak_goal > full_at {
                 full_at = peak_goal;
             }
@@ -444,6 +462,55 @@ mod tests {
         assert_eq!(pace.poor_fulls, 1);
         pace.after_young(10 * MB, 7 * MB, 0);
         assert_eq!(pace.poor_fulls, 0);
+    }
+
+    #[test]
+    fn untrimmed_high_peak_retains_fifteen_sixteenths_headroom() {
+        let mut pace = Pace::default();
+        pace.after_full(24 * MB, 24 * MB, 0, 0, 0, false);
+        pace.after_young(25 * MB, 25 * MB, 0);
+        pace.after_young(26 * MB, 26 * MB, 0);
+        assert_eq!(pace.misses, 2);
+        let t1 = pace.full_at;
+        pace.after_full(t1, t1, 0, 0, 0, false);
+        let t2 = pace.full_at;
+        pace.after_full(t2, t2, 0, 0, 0, false);
+        assert_eq!(pace.full_at, t2 + MAX_POOR_ROOM);
+        let peak = pace.full_at;
+        assert!((MAX_ADAPTIVE_LIVE..MAX_ADAPTIVE_LIVE + MAX_POOR_ROOM).contains(&peak));
+        pace.after_full(peak, t2, 0, 0, 0, false);
+        assert_eq!(pace.peak_non_buffer, peak);
+        assert_eq!(pace.full_at, peak / 16 * 15);
+        let next = pace.full_at;
+        pace.after_full(next, t2, 0, 0, 0, false);
+        assert_eq!(pace.full_at, peak / 16 * 15);
+
+        let mut trimmed = pace.clone();
+        trimmed.after_full(next, 30 * MB, 0, 0, 0, false);
+        assert_eq!(trimmed.full_at, 30 * MB + 30 * MB / 7 * 3);
+
+        let mut generational = pace.clone();
+        generational.after_full(next, t2, 0, 0, 0, true);
+        assert_eq!(generational.full_at, t2 + t2 / 7 * 3);
+
+        let mut sub_adaptive = Pace::default();
+        sub_adaptive.after_full(20 * MB, 20 * MB, 0, 0, 0, false);
+        sub_adaptive.after_young(21 * MB, 21 * MB, 0);
+        sub_adaptive.after_young(22 * MB, 22 * MB, 0);
+        let limit = sub_adaptive.full_at;
+        assert!(limit < MAX_ADAPTIVE_LIVE);
+        sub_adaptive.after_full(limit, 18 * MB, 0, 0, 0, false);
+        assert_eq!(sub_adaptive.full_at, 18 * MB + 18 * MB / 7 * 3);
+
+        let mut huge = Pace::default();
+        huge.after_full(70 * MB, 70 * MB, 0, 0, 0, false);
+        huge.after_young(71 * MB, 71 * MB, 0);
+        huge.after_young(72 * MB, 72 * MB, 0);
+        let huge_limit = huge.full_at;
+        assert!(huge_limit >= MAX_ADAPTIVE_LIVE + MAX_POOR_ROOM);
+        huge.after_full(huge_limit, 55 * MB, 0, 0, 0, false);
+        assert_eq!(huge.peak_non_buffer, 0);
+        assert_eq!(huge.full_at, 55 * MB + 55 * MB / 7 * 3);
     }
 
     #[test]
