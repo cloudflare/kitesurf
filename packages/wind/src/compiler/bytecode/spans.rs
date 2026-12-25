@@ -37,34 +37,59 @@ pub(crate) struct Checkpoint {
     pub(crate) start: u32,
 }
 
+/// The destination of packed span runs: either a pooled `Vec` or the small-vector scratch.
+trait RunBytes {
+    fn byte_len(&self) -> usize;
+    fn append(&mut self, bytes: &[u8]);
+}
+
+impl RunBytes for Vec<u8> {
+    fn byte_len(&self) -> usize {
+        self.len()
+    }
+
+    fn append(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+}
+
+impl RunBytes for SmallVec<[u8; 256]> {
+    fn byte_len(&self) -> usize {
+        self.len()
+    }
+
+    fn append(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+}
+
 impl SpanTable {
     pub(crate) fn pack_indexed(spans: &[Span]) -> (Self, Box<[Checkpoint]>) {
         Self::pack_indexed_with_hint(spans, crate::heap::cell_table_hint())
     }
 
+    pub(crate) fn pack_indexed_into(
+        spans: &[Span],
+        runs: &mut Vec<u8>,
+        index: &mut Vec<Checkpoint>,
+    ) -> (Self, Box<[Checkpoint]>) {
+        runs.clear();
+        index.clear();
+        let (words, origin) = pack_runs(spans, runs, index);
+        (
+            Self {
+                words,
+                origin,
+                runs: runs.as_slice().into(),
+            },
+            index.as_slice().into(),
+        )
+    }
+
     fn pack_indexed_with_hint(spans: &[Span], hint: usize) -> (Self, Box<[Checkpoint]>) {
-        let origin = spans.first().map_or(0, |span| span.start);
         let mut runs: SmallVec<[u8; 256]> = SmallVec::new();
         let mut index = Vec::new();
-        let mut state = Checkpoint::default();
-        for (number, run) in spans.chunk_by(|left, right| left == right).enumerate() {
-            if number > 0 && number.is_multiple_of(INDEXED_RUNS) {
-                state.byte = runs.len() as u32;
-                index.push(state);
-            }
-            let Span { start, end } = run[0];
-            let start_here = start.wrapping_sub(origin);
-            let count = run.len() as u64;
-            let moved = zigzag(start_here.wrapping_sub(state.start) as i32);
-            let short_count = (count - 1).min(MANY_WORDS);
-            write_number(&mut runs, u64::from(moved) << 2 | short_count);
-            if short_count == MANY_WORDS {
-                write_number(&mut runs, count);
-            }
-            write_number(&mut runs, u64::from(end.wrapping_sub(start)));
-            state.start = start_here;
-            state.word += count as u32;
-        }
+        let (words, origin) = pack_runs(spans, &mut runs, &mut index);
         // Shrink large spilled runs in place once the cell table is promoted, avoiding a copy
         // above the AST while leaving pre-promotion top-level compiles on their compact path.
         let runs = if hint != 0 && runs.spilled() && runs.capacity() >= LARGE_SPAN_RUNS {
@@ -74,7 +99,7 @@ impl SpanTable {
         };
         (
             Self {
-                words: spans.len() as u32,
+                words,
                 origin,
                 runs,
             },
@@ -286,14 +311,53 @@ impl SpanReader<'_> {
     }
 }
 
+/// Packs the runs into `runs` and the checkpoints into `index`, returning the word count and
+/// origin. Every run encodes into a 24-byte stack buffer before one copy to the destination.
+fn pack_runs<R: RunBytes>(
+    spans: &[Span],
+    runs: &mut R,
+    index: &mut Vec<Checkpoint>,
+) -> (u32, u32) {
+    let origin = spans.first().map_or(0, |span| span.start);
+    let mut state = Checkpoint::default();
+    for (number, run) in spans.chunk_by(|left, right| left == right).enumerate() {
+        if number > 0 && number.is_multiple_of(INDEXED_RUNS) {
+            state.byte = runs.byte_len() as u32;
+            index.push(state);
+        }
+        let Span { start, end } = run[0];
+        let start_here = start.wrapping_sub(origin);
+        let count = run.len() as u64;
+        let moved = zigzag(start_here.wrapping_sub(state.start) as i32);
+        let short_count = (count - 1).min(MANY_WORDS);
+        let mut buf = [0u8; 24];
+        let mut pos = write_number(&mut buf, 0, u64::from(moved) << 2 | short_count);
+        if short_count == MANY_WORDS {
+            pos = write_number(&mut buf, pos, count);
+        }
+        pos = write_number(&mut buf, pos, u64::from(end.wrapping_sub(start)));
+        runs.append(&buf[..pos]);
+        state.start = start_here;
+        state.word += count as u32;
+    }
+    (spans.len() as u32, origin)
+}
+
 /// Seven bits per byte, the lowest first. Nearly all distances and lengths in a function are
 /// small, so a run takes two or three bytes.
-fn write_number(out: &mut SmallVec<[u8; 256]>, mut value: u64) {
+#[inline]
+fn write_number(out: &mut [u8], mut pos: usize, mut value: u64) -> usize {
+    if value < 0x80 {
+        out[pos] = value as u8;
+        return pos + 1;
+    }
     while value >= 0x80 {
-        out.push(value as u8 | 0x80);
+        out[pos] = value as u8 | 0x80;
+        pos += 1;
         value >>= 7;
     }
-    out.push(value as u8);
+    out[pos] = value as u8;
+    pos + 1
 }
 
 /// Small numbers of either sign become small numbers without one. The start of a call comes

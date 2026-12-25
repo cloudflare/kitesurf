@@ -225,6 +225,10 @@ impl Chunk {
             return None;
         }
         let body = self.as_resident_mut()?;
+        if !body.flags.has(ChunkFlags::VERIFIED) {
+            crate::compiler::verify::verify_chunk_inner(body).ok()?;
+            body.flags.0 |= ChunkFlags::VERIFIED;
+        }
         let entry = Entry::of(body)?;
         body.warm_ics();
         body.flags.0 |= ChunkFlags::HAS_RUN;
@@ -284,7 +288,7 @@ mod tests {
         let ext = |op: ExtOp| [encode_abx(Opcode::Ext, op as u8, 0), 0];
         let make = |flags: u16, param_count: u16, code: Vec<u32>| {
             let mut chunk = Chunk::resident(ChunkBody {
-                flags: ChunkFlags(flags),
+                flags: ChunkFlags(flags | ChunkFlags::VERIFIED),
                 max_regs: 300,
                 param_count,
                 code: code.into_boxed_slice(),
@@ -361,7 +365,7 @@ mod tests {
         let ret = encode_abx(Opcode::Return, 0, 0);
         let make = |flags: u16, code: Vec<u32>| {
             let mut chunk = Chunk::resident(ChunkBody {
-                flags: ChunkFlags(flags),
+                flags: ChunkFlags(flags | ChunkFlags::VERIFIED),
                 max_regs: 300,
                 param_count: 7,
                 code: code.into_boxed_slice(),

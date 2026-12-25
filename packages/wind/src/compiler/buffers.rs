@@ -53,7 +53,11 @@ struct Buffers {
 /// Has a set of lists for every level that functions are nested in, less those in use. Most
 /// scripts need no more than two.
 #[derive(Default)]
-pub(crate) struct BufferPool(SmallVec<[Buffers; 2]>);
+pub(crate) struct BufferPool {
+    levels: SmallVec<[Buffers; 2]>,
+    span_runs: Vec<u8>,
+    span_index: Vec<Checkpoint>,
+}
 
 /// What a finished function keeps of its lists.
 /// It never adds anything to them.
@@ -66,7 +70,7 @@ pub(crate) struct Finished {
 
 impl BufferPool {
     pub(crate) fn lend(&mut self, f: &mut FuncCtx) {
-        let buffers = self.0.pop().unwrap_or_else(|| Buffers {
+        let buffers = self.levels.pop().unwrap_or_else(|| Buffers {
             code: Vec::with_capacity(CODE_HINT),
             spans: Vec::with_capacity(CODE_HINT),
             ic_atoms: Vec::new(),
@@ -84,7 +88,10 @@ impl BufferPool {
                 && span_bytes < LARGE_BUF_BYTES
                 && ic_bytes < LARGE_BUF_BYTES)
         {
-            let (spans, span_index) = SpanTable::pack_indexed(&f.spans);
+            let (spans, span_index) =
+                SpanTable::pack_indexed_into(&f.spans, &mut self.span_runs, &mut self.span_index);
+            release_or_clear(&mut self.span_runs);
+            release_or_clear(&mut self.span_index);
             let finished = Finished {
                 code: f.code.as_slice().into(),
                 spans,
@@ -126,7 +133,7 @@ impl BufferPool {
             || buffers.spans.capacity() > 0
             || buffers.ic_atoms.capacity() > 0
         {
-            self.0.push(buffers);
+            self.levels.push(buffers);
         }
     }
 }

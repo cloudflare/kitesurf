@@ -913,7 +913,10 @@ impl<'a> Compiler<'a> {
         if f.steps_before_jump {
             crate::compiler::verify::fuse_superinstructions(&mut body, &mut self.scratch_jump);
         }
-        verify_chunk_inner(&body)?;
+        if f.parent.is_none() {
+            verify_chunk_inner(&body)?;
+            body.flags.0 |= ChunkFlags::VERIFIED;
+        }
         let tables = tables::Tables {
             const_map: f.const_map,
             atom_map: f.atom_map,

@@ -675,6 +675,8 @@ impl ChunkFlags {
     pub const HAS_RUN: u16 = 1 << 8;
     /// Concise method or accessor: non-constructible and no own prototype.
     pub const METHOD: u16 = 1 << 9;
+    /// `verify_chunk_inner` has passed on this body, so `Chunk::first_entry` can skip it.
+    pub const VERIFIED: u16 = 1 << 10;
     /// Made by `bind`, or the parameters of a generator. Neither is code that a call can run.
     /// The two never meet, so they share the bit.
     pub(crate) const BOUND: u16 = 1 << 15;
