@@ -743,3 +743,37 @@ fn json_parse_uses_six_slot_class_for_five_and_six_properties() {
         "500|600|700|70"
     );
 }
+
+#[test]
+fn reviver_sources_and_shared_stringify_stay_correct() {
+    assert_eq!(
+        eval(
+            "var log=[]; JSON.parse('{\"a\":1,\"a\":2}', function(k,v,c){ log.push(k+':'+String(c && c.source)); return v }); log.join(',')"
+        ),
+        "a:2,:undefined"
+    );
+    assert_eq!(
+        eval(
+            "var log=[]; JSON.parse('42', function(k,v,c){ log.push((k||'root')+':'+c.source); return v }); log.join(',')"
+        ),
+        "root:42"
+    );
+    assert_eq!(
+        eval(
+            "var log=[]; JSON.parse('{\"a\":1}', function(k,v,c){ log.push((k||'root')+':'+String(c && c.source)); return v }); log.join(',')"
+        ),
+        "a:1,root:undefined"
+    );
+    assert_eq!(
+        eval(
+            "var shared={x:1}; var a=[]; for(var i=0;i<100;i++) a.push(shared); JSON.stringify(a).length"
+        ),
+        "801"
+    );
+    assert_eq!(
+        crate::eval_fresh("var o={}; o.self=o; JSON.stringify(o)")
+            .expect_err("cycle")
+            .kind,
+        crate::error::ErrorKind::TypeError
+    );
+}

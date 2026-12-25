@@ -1,0 +1,108 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+const SWAR_H: u64 = 0x8080_8080_8080_8080;
+const SWAR_ONES: u64 = 0x0101_0101_0101_0101;
+const SWAR16_H: u64 = 0x8000_8000_8000_8000;
+const SWAR16_ONES: u64 = 0x0001_0001_0001_0001;
+
+#[rustfmt::skip]
+fn load_u64(chunk: &[u8]) -> u64 {
+    let mut buffer = [0u8; 8]; buffer.copy_from_slice(chunk); u64::from_le_bytes(buffer)
+}
+#[inline(always)]
+#[rustfmt::skip]
+fn swar_stop<const HIGH: bool>(word: u64) -> u64 {
+    let q = word ^ (u64::from(b'"') * SWAR_ONES); let b = word ^ (u64::from(b'\\') * SWAR_ONES);
+    let stop = (q.wrapping_sub(SWAR_ONES) & !q) | (b.wrapping_sub(SWAR_ONES) & !b);
+    if HIGH { (stop | word.wrapping_sub(0x2020_2020_2020_2020) | word) & SWAR_H }
+    else { (stop | (word.wrapping_sub(0x2020_2020_2020_2020) & !word)) & SWAR_H }
+}
+#[inline]
+#[rustfmt::skip]
+fn swar16_eq(word: u64, value: u16) -> u64 {
+    let x = word ^ (u64::from(value) * SWAR16_ONES);
+    let nonzero = (x | SWAR16_H).wrapping_sub(SWAR16_ONES) & SWAR16_H;
+    SWAR16_H & !nonzero & !x
+}
+#[inline]
+#[rustfmt::skip]
+fn swar16_lt20(word: u64) -> u64 {
+    let ge = (word | SWAR16_H).wrapping_sub(0x0020_0020_0020_0020) & SWAR16_H;
+    SWAR16_H & !ge & !word
+}
+#[inline]
+#[rustfmt::skip]
+fn swar16_stop(word: u64) -> u64 {
+    let surrogate = swar16_eq(word & 0xF800_F800_F800_F800, 0xD800);
+    swar16_eq(word, 0x22) | swar16_eq(word, 0x5C) | swar16_lt20(word) | surrogate
+}
+#[rustfmt::skip]
+pub(super) fn scan_ascii_stop<const HIGH: bool>(bytes: &[u8]) -> usize {
+    let mut offset = 0;
+    for chunk in bytes.chunks_exact(8) {
+        let stop = swar_stop::<HIGH>(load_u64(chunk));
+        if stop != 0 { return offset + (stop.trailing_zeros() / 8) as usize; }
+        offset += 8;
+    }
+    for &byte in &bytes[offset..] {
+        if byte == b'"' || byte == b'\\' || byte < 0x20 || (HIGH && byte >= 0x80) { break; }
+        offset += 1;
+    }
+    offset
+}
+#[rustfmt::skip]
+pub(crate) fn scan_ascii_stop_ascii(bytes: &[u8]) -> usize {
+    let mut offset = 0;
+    for chunk in bytes.chunks_exact(8) {
+        let word = load_u64(chunk);
+        let q = word ^ (u64::from(b'"') * SWAR_ONES); let b = word ^ (u64::from(b'\\') * SWAR_ONES);
+        let stop = (q.wrapping_sub(SWAR_ONES) & !q) | (b.wrapping_sub(SWAR_ONES) & !b);
+        let stop = (stop | word.wrapping_sub(0x2020_2020_2020_2020)) & SWAR_H;
+        if stop != 0 { return offset + (stop.trailing_zeros() / 8) as usize; }
+        offset += 8;
+    }
+    for &byte in &bytes[offset..] {
+        if byte == b'"' || byte == b'\\' || byte < 0x20 { break; }
+        offset += 1;
+    }
+    offset
+}
+#[optimize(size)]
+#[rustfmt::skip]
+pub(super) fn scan_utf16_stop(units: &[u16]) -> usize {
+    let mut offset = 0;
+    for chunk in units.chunks_exact(4) {
+        let word = u64::from(chunk[0]) | (u64::from(chunk[1]) << 16)
+            | (u64::from(chunk[2]) << 32) | (u64::from(chunk[3]) << 48);
+        let stop = swar16_stop(word);
+        if stop != 0 { return offset + (stop.trailing_zeros() / 16) as usize; }
+        offset += 4;
+    }
+    for &u in &units[offset..] {
+        if u == 0x22 || u == 0x5C || u < 0x20 || (0xD800..=0xDFFF).contains(&u) { break; }
+        offset += 1;
+    }
+    offset
+}
+#[optimize(size)]
+#[rustfmt::skip]
+pub(super) fn push_utf8_units(text: &str, out: &mut Vec<u16>) {
+    for character in text.chars() {
+        if (character as u32) <= 0x7F { out.push(character as u16); }
+        else if let Some(u) = crate::parser::surrogate_placeholder_unit(character) { out.push(u); }
+        else {
+            let mut buffer = [0u16; 2]; out.extend_from_slice(character.encode_utf16(&mut buffer));
+        }
+    }
+}
+#[optimize(size)]
+#[rustfmt::skip]
+pub(super) fn simple_escape(byte: u8) -> Option<u16> {
+    let index = b"\"\\/bfnrt".iter().position(|&b| b == byte)?;
+    Some([0x22, 0x5C, 0x2F, 0x08, 0x0C, 0x0A, 0x0D, 0x09][index])
+}
+#[optimize(size)]
+#[rustfmt::skip]
+pub(super) fn hex_value(byte: u8) -> Option<u16> { char::from(byte).to_digit(16).map(|value| value as u16) }
