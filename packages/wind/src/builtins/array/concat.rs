@@ -17,7 +17,7 @@ use crate::value::{ElementsId, ShapeId, Value};
 use crate::vm::{Vm, new_array, plain_object};
 
 use super::SYMBOL_CONCAT_SPREADABLE;
-use super::generic::{array_concat_is_default, array_species_is_default};
+use super::generic::{array_concat_is_default, array_species_is_default, slice_source_elements};
 
 const SPREADABLE: Atom = Atom::from_symbol(SYMBOL_CONCAT_SPREADABLE);
 
@@ -180,7 +180,7 @@ fn pack_value_slice(slice: &[Value]) -> ElementsKind {
 }
 
 #[inline(always)]
-fn plain_array_elements(vm: &Vm, value: Value) -> Option<Option<ElementsId>> {
+pub(super) fn plain_array_elements(vm: &Vm, value: Value) -> Option<Option<ElementsId>> {
     let id = value.as_object()?;
     let proto = vm.intrinsics.array_proto?;
     let (word0, word1, word3) = vm.heap.array_header_words(id)?;
@@ -357,7 +357,7 @@ fn charge_work_exhaust(vm: &mut Vm, units: u64) -> bool {
 
 #[inline(never)]
 fn slice_fast(vm: &mut Vm, this: Value, start_arg: Value, end_arg: Value) -> Value {
-    let Some(elements) = plain_array_elements(vm, this) else {
+    let Some(elements) = slice_source_elements(vm, this) else {
         return Value::EMPTY;
     };
     if !array_species_is_default(vm) {

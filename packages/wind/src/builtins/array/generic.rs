@@ -20,12 +20,40 @@ use crate::heap::{
 };
 use crate::host::{HostHooks, PropDesc};
 use crate::shape::PropertyFlags;
-use crate::value::{ObjectId, ShapeId, Value};
+use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 use crate::vm::property::bump_proto_if_needed;
 use crate::vm::property_errors;
 use crate::vm::{ELEMENT_ACCESS_WORK, Vm, construct_value_inner, get_property};
 
 use super::index_key;
+
+/// Returns the dense elements of a plain array, or of an unmapped `arguments` object, whose own
+/// data `length` matches the count in that storage. Nothing else can be read element by element
+/// without the property protocol.
+pub(super) fn slice_source_elements(vm: &Vm, value: Value) -> Option<Option<ElementsId>> {
+    if let Some(elements) = super::concat::plain_array_elements(vm, value) {
+        return Some(elements);
+    }
+    let id = value.as_object()?;
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Ordinary
+        || header.shape == ShapeId::DICT
+        || header.shape == ShapeId::PROXY
+    {
+        return None;
+    }
+    let len = header
+        .elements
+        .map_or(0, |elements| vm.heap.elements.len(elements));
+    let entry = own_entry(vm, id, Atom::LENGTH)?;
+    if entry.flags.is_accessor()
+        || len > i32::MAX as u32
+        || entry.value.as_i32() != Some(len as i32)
+    {
+        return None;
+    }
+    Some(header.elements)
+}
 
 /// Returns true when `value` is callable, unwrapping live proxies.
 pub(super) fn is_callable(vm: &Vm, value: Value) -> bool {
@@ -146,12 +174,16 @@ pub(super) fn has_at(
     Ok(false)
 }
 
-/// Reads an own element of an array. Any step of a loop over the array may change it, so this
-/// decides anew each time, but with one lookup where `has_at` and `get_at` need two.
+/// Reads an own element of an array or of an ordinary object such as `arguments`, which keeps
+/// its elements in the same dense storage. Any step of a loop may change it, so this decides anew
+/// each time, but with one lookup where `has_at` and `get_at` need two.
 #[inline]
 fn own_element(vm: &Vm, target: Value, index: u64) -> Option<Value> {
     let id = target.as_object()?;
-    if vm.heap.kind_of(id) != ObjectKind::Array {
+    let header = vm.heap.header(id);
+    if !matches!(header.kind, ObjectKind::Array | ObjectKind::Ordinary)
+        || header.shape == ShapeId::PROXY
+    {
         return None;
     }
     element_value(vm, id, u32::try_from(index).ok()?)
@@ -281,11 +313,15 @@ fn bump_dict_array_length(vm: &mut Vm, id: ObjectId, index: u64) {
     }
 }
 
-/// Returns whether an array's `length` property is currently writable.
+/// Returns whether an array's `length` property is currently writable. A reserved shape keeps
+/// the implicit writable length, so only dictionaries and transitioned shapes can store one.
 pub(super) fn array_length_writable(vm: &mut Vm, id: ObjectId) -> bool {
     let header = vm.heap.header(id);
     if header.flags & FLAG_FROZEN != 0 {
         return false;
+    }
+    if header.shape.is_reserved() && header.shape != ShapeId::DICT {
+        return true;
     }
     own_entry(vm, id, Atom::LENGTH).is_none_or(|entry| entry.flags.is_writable())
 }

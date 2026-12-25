@@ -9,6 +9,27 @@ fn eval(source: &str) -> String {
     eval_fresh(source).unwrap_or_else(|error| panic!("eval failed: {error}"))
 }
 #[test]
+fn flat_and_flat_map_take_dense_arrays_and_leave_exotic_ones_generic() {
+    assert_eq!(eval("[[1,2],[3,4,5],[],[6]].flat().join()"), "1,2,3,4,5,6");
+    assert_eq!(
+        eval("[[1,2],[3,4,5],[],[6]].flatMap(function(x){return x}).join()"),
+        "1,2,3,4,5,6"
+    );
+    assert_eq!(eval("[[[1]],[[2]]].flat(2).join()"), "1,2");
+    assert_eq!(eval("[[1,,3]].flat().join()"), "1,3");
+    assert_eq!(
+        eval(
+            "(function(){var r=[1,,3].flatMap(function(x){return [x]}); return r.length+'|'+r.join()})()"
+        ),
+        "2|1,3"
+    );
+    assert_eq!(
+        eval("(function(){var p=new Proxy([7,8],{}); return [[p],9].flat().join()})()"),
+        "7,8,9"
+    );
+    assert_eq!(eval("[[{length:2,0:'a',1:'b'}]].flat().length"), "1");
+}
+#[test]
 fn dense_kinds_and_mutators_use_fast_paths() {
     assert_eq!(
         eval(
