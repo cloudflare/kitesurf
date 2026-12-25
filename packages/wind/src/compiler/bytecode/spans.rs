@@ -5,8 +5,6 @@
 //! Where the instructions of a function are in the source. Only errors ask for it, but as a plain
 //! list it takes twice as much memory as the code. The compiler packs it when a function is done.
 
-use smallvec::SmallVec;
-
 use crate::error::Span;
 
 /// A search decodes at most this many runs. Most functions have fewer, and need no index.
@@ -43,38 +41,70 @@ impl SpanTable {
     }
 
     fn pack_indexed_with_hint(spans: &[Span], hint: usize) -> (Self, Box<[Checkpoint]>) {
-        let origin = spans.first().map_or(0, |span| span.start);
-        let mut runs: SmallVec<[u8; 256]> = SmallVec::new();
+        let total = spans.len();
+        if total == 0 {
+            return (Self::default(), Box::default());
+        }
+        let origin = spans[0].start;
+        let mut stack = [0u8; 256];
+        let mut stack_len = 0usize;
+        let mut spill: Vec<u8> = Vec::new();
+        let mut spilled = false;
         let mut index = Vec::new();
         let mut state = Checkpoint::default();
-        for (number, run) in spans.chunk_by(|left, right| left == right).enumerate() {
+        let mut i = 0usize;
+        let mut number = 0usize;
+        while i < total {
             if number > 0 && number.is_multiple_of(INDEXED_RUNS) {
-                state.byte = runs.len() as u32;
+                state.byte = if spilled { spill.len() } else { stack_len } as u32;
                 index.push(state);
             }
-            let Span { start, end } = run[0];
-            let start_here = start.wrapping_sub(origin);
-            let count = run.len() as u64;
+            let span = spans[i];
+            let mut j = i + 1;
+            while j < total && spans[j] == span {
+                j += 1;
+            }
+            let count = (j - i) as u64;
+            let start_here = span.start.wrapping_sub(origin);
             let moved = zigzag(start_here.wrapping_sub(state.start) as i32);
             let short_count = (count - 1).min(MANY_WORDS);
-            write_number(&mut runs, u64::from(moved) << 2 | short_count);
-            if short_count == MANY_WORDS {
-                write_number(&mut runs, count);
+            let head = u64::from(moved) << 2 | short_count;
+            let span_len = u64::from(span.end.wrapping_sub(span.start));
+            if !spilled && stack_len + 24 > stack.len() {
+                spill.reserve(512);
+                spill.extend_from_slice(&stack[..stack_len]);
+                spilled = true;
             }
-            write_number(&mut runs, u64::from(end.wrapping_sub(start)));
+            if !spilled {
+                write_varint_buf(&mut stack, &mut stack_len, head);
+                if short_count == MANY_WORDS {
+                    write_varint_buf(&mut stack, &mut stack_len, count);
+                }
+                write_varint_buf(&mut stack, &mut stack_len, span_len);
+            } else {
+                write_varint_vec(&mut spill, head);
+                if short_count == MANY_WORDS {
+                    write_varint_vec(&mut spill, count);
+                }
+                write_varint_vec(&mut spill, span_len);
+            }
             state.start = start_here;
             state.word += count as u32;
+            i = j;
+            number += 1;
         }
         // Shrink large spilled runs in place once the cell table is promoted, avoiding a copy
         // above the AST while leaving pre-promotion top-level compiles on their compact path.
-        let runs = if hint != 0 && runs.spilled() && runs.capacity() >= LARGE_SPAN_RUNS {
-            runs.into_vec().into_boxed_slice()
+        let runs = if !spilled {
+            Box::from(&stack[..stack_len])
+        } else if hint != 0 && spill.capacity() >= LARGE_SPAN_RUNS {
+            spill.into_boxed_slice()
         } else {
-            runs.as_slice().into()
+            spill.as_slice().into()
         };
         (
             Self {
-                words: spans.len() as u32,
+                words: total as u32,
                 origin,
                 runs,
             },
@@ -286,9 +316,28 @@ impl SpanReader<'_> {
     }
 }
 
-/// Seven bits per byte, the lowest first. Nearly all distances and lengths in a function are
-/// small, so a run takes two or three bytes.
-fn write_number(out: &mut SmallVec<[u8; 256]>, mut value: u64) {
+#[inline(always)]
+fn write_varint_buf(buf: &mut [u8; 256], pos: &mut usize, mut value: u64) {
+    if value < 0x80 {
+        buf[*pos] = value as u8;
+        *pos += 1;
+        return;
+    }
+    while value >= 0x80 {
+        buf[*pos] = value as u8 | 0x80;
+        *pos += 1;
+        value >>= 7;
+    }
+    buf[*pos] = value as u8;
+    *pos += 1;
+}
+
+#[inline]
+fn write_varint_vec(out: &mut Vec<u8>, mut value: u64) {
+    if value < 0x80 {
+        out.push(value as u8);
+        return;
+    }
     while value >= 0x80 {
         out.push(value as u8 | 0x80);
         value >>= 7;
