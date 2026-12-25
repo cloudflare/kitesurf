@@ -6,17 +6,20 @@
 
 use crate::atom::Atom;
 use crate::compiler::bytecode::{
-    ChunkBody, ExtOp, Opcode, decode_a, decode_bx, decode_op, encode_abc, encode_abx,
+    ChunkBody, ChunkStorage, ExtOp, Opcode, decode_a, decode_bx, decode_op, encode_abc, encode_abx,
+    source_text_from_str,
 };
-use crate::compiler::{compile_linked_module, instruction_words};
+use crate::compiler::{compile_linked_module, compile_linked_module_in_vm, instruction_words};
 use crate::error::{ErrorKind, JsError, Span};
 use crate::module::graph::{BindingName, ModuleGraph, ModuleId, ModuleStaticInfo, extract_module_info};
 use crate::module::namespace::mangle_atom;
 use crate::parser::ast::{ExportDecl, ImportSpecifier, ModuleItem, Program, StmtKind, VarKind};
-use crate::parser::parse_module_with_proposals;
+use crate::parser::parse_module_with_lazy;
 use crate::value::{ChunkId, Value};
 use crate::vm::{Vm, decode_extop};
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::cell::RefCell;
+use std::sync::Arc;
 
 type Res<T> = Result<T, JsError>;
 
@@ -88,18 +91,99 @@ pub(crate) fn collect_immutable(program: &Program) -> Vec<ImmutableBinding> {
     out
 }
 
+thread_local! {
+    static PARSED: RefCell<FxHashMap<String, Vec<(Program, ModuleStaticInfo)>>> =
+        RefCell::new(FxHashMap::default());
+}
+#[cfg(test)]
+thread_local! {
+    static PARSE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+pub(crate) fn parse_count() -> usize {
+    PARSE_COUNT.with(|count| count.get())
+}
+pub fn clear_parsed_modules() {
+    PARSED.with(|cache| cache.borrow_mut().clear());
+}
+fn parse_module_source(vm: &mut Vm, source: &str) -> Res<Program> {
+    let min = if !vm.lazy_enabled || vm.installing_builtins {
+        0
+    } else if vm.lazy_policy.force {
+        1
+    } else {
+        vm.lazy_policy.min_bytes
+    };
+    let program = parse_module_with_lazy(source, &mut vm.atoms, vm.proposals, min)?;
+    #[cfg(test)]
+    PARSE_COUNT.with(|count| count.set(count.get() + 1));
+    Ok(program)
+}
+pub type ParsedModuleImport = (Vec<(String, Option<String>)>, Program, ModuleStaticInfo);
+
+pub fn parse_module_for_import(vm: &mut Vm, source: &str) -> Result<ParsedModuleImport, JsError> {
+    let program = parse_module_source(vm, source)?;
+    let info = extract_module_info(&program, &mut vm.atoms)?;
+    let requests = info
+        .requests
+        .iter()
+        .map(|request| (request.specifier.clone(), request.mod_type.clone()))
+        .collect();
+    vm.extend_atom_pin();
+    Ok((requests, program, info))
+}
+pub fn cache_parsed_module(source: &str, program: Program, info: ModuleStaticInfo) {
+    PARSED.with(|cache| {
+        cache
+            .borrow_mut()
+            .entry(source.to_owned())
+            .or_default()
+            .push((program, info));
+    });
+}
 pub(crate) fn compile_source(
     vm: &mut Vm,
     source: &str,
 ) -> Res<(ModuleStaticInfo, SourceChunks, Vec<ImmutableBinding>)> {
     let first = vm.chunks.mark();
-    let program = parse_module_with_proposals(source, &mut vm.atoms, vm.proposals)?;
-    let info = extract_module_info(&program, &mut vm.atoms)?;
+    let cached = PARSED.with(|cache| cache.borrow_mut().get_mut(source).and_then(Vec::pop));
+    let (program, info) = match cached {
+        Some(pair) => pair,
+        None => {
+            let program = parse_module_source(vm, source)?;
+            let info = extract_module_info(&program, &mut vm.atoms)?;
+            (program, info)
+        }
+    };
     let immutable = collect_immutable(&program);
-    let (link, body) =
-        compile_linked_module(&program, &mut vm.heap, &mut vm.atoms, &mut vm.chunks)?;
+    let lazy = vm.lazy_enabled && !vm.installing_builtins;
+    let (link, body) = if lazy {
+        let text = source_text_from_str(source);
+        crate::compiler::lazy_store::with_vm_store(vm, |vm, store| {
+            store.proposals = vm.proposals;
+            let script = store.reserve_script(source.len());
+            store.set_script_source(script, Arc::clone(&text));
+            let result = compile_linked_module_in_vm(
+                &program,
+                &mut vm.heap,
+                &mut vm.atoms,
+                &mut vm.chunks,
+                &mut *store,
+                script,
+            );
+            if result.is_ok() {
+                vm.chunks.add_source(first, &text);
+            }
+            store.drop_empty_script(script);
+            result
+        })?
+    } else {
+        compile_linked_module(&program, &mut vm.heap, &mut vm.atoms, &mut vm.chunks)?
+    };
     drop(program);
-    vm.attach_source(first, source);
+    if !lazy {
+        vm.attach_source(first, source);
+    }
     // The graph refers to both for as long as it lives, and modules that are linked later need
     // the names that are in them.
     vm.chunks.hold(link);
@@ -222,17 +306,25 @@ fn rewrite_body(
     Ok(())
 }
 
-pub(crate) fn rewrite_chunks(
-    vm: &mut Vm,
-    source: SourceChunks,
-    rename: &FxHashMap<Atom, Atom>,
-    meta: Atom,
-    immutable: &[ImmutableBinding],
-    throw_helper: Atom,
-) -> Res<()> {
-    let (mut stack, mut seen) = (vec![source.link, source.body], FxHashSet::default());
+#[derive(Clone)]
+pub(crate) struct ModuleRewrite {
+    pub(crate) rename: FxHashMap<Atom, Atom>,
+    pub(crate) meta: Atom,
+    pub(crate) immutable: Vec<ImmutableBinding>,
+    pub(crate) throw_helper: Atom,
+}
+fn rewrite_tree(vm: &mut Vm, roots: &[ChunkId], rewrite: &ModuleRewrite) -> Res<()> {
+    let (mut stack, mut seen) = (roots.to_vec(), FxHashSet::default());
     while let Some(chunk) = stack.pop() {
         if !seen.insert(chunk) {
+            continue;
+        }
+        let lazy = matches!(
+            vm.chunks.get(chunk).map(|entry| &entry.storage),
+            Some(ChunkStorage::Lazy(_))
+        );
+        if lazy {
+            vm.module_rewrites.insert(chunk, rewrite.clone());
             continue;
         }
         vm.load_chunk(chunk)?;
@@ -242,9 +334,37 @@ pub(crate) fn rewrite_chunks(
             .and_then(|entry| entry.as_resident_mut())
             .ok_or_else(|| internal("module chunk not resident"))?;
         stack.extend(body.child_chunks().iter().copied());
-        rewrite_body(body, rename, meta, immutable, throw_helper)?;
+        rewrite_body(
+            body,
+            &rewrite.rename,
+            rewrite.meta,
+            &rewrite.immutable,
+            rewrite.throw_helper,
+        )?;
     }
     Ok(())
+}
+pub(crate) fn rewrite_chunks(
+    vm: &mut Vm,
+    source: SourceChunks,
+    rename: &FxHashMap<Atom, Atom>,
+    meta: Atom,
+    immutable: &[ImmutableBinding],
+    throw_helper: Atom,
+) -> Res<()> {
+    let rewrite = ModuleRewrite {
+        rename: rename.clone(),
+        meta,
+        immutable: immutable.to_vec(),
+        throw_helper,
+    };
+    rewrite_tree(vm, &[source.link, source.body], &rewrite)
+}
+pub(crate) fn rewrite_lazy_module_chunk(vm: &mut Vm, root: ChunkId) -> Res<()> {
+    let Some(rewrite) = vm.module_rewrites.remove(&root) else {
+        return Ok(());
+    };
+    rewrite_tree(vm, &[root], &rewrite)
 }
 
 pub(crate) fn predeclare_source(

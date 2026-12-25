@@ -456,7 +456,8 @@ pub fn compile_module(
     atoms: &mut AtomTable,
     chunks: &mut ChunkArena,
 ) -> Result<ChunkId, JsError> {
-    compile_module_part(program, ModulePart::Whole, heap, atoms, chunks).map_err(PError::into_inner)
+    compile_module_part(program, ModulePart::Whole, heap, atoms, chunks, None)
+        .map_err(PError::into_inner)
 }
 
 /// Compiles a parsed ES module into a link chunk and the body chunk that must run after it.
@@ -466,8 +467,25 @@ pub(crate) fn compile_linked_module(
     atoms: &mut AtomTable,
     chunks: &mut ChunkArena,
 ) -> Result<(ChunkId, ChunkId), JsError> {
-    let mut part =
-        |part| compile_module_part(program, part, heap, atoms, chunks).map_err(PError::into_inner);
+    let mut part = |part| {
+        compile_module_part(program, part, heap, atoms, chunks, None).map_err(PError::into_inner)
+    };
+    Ok((part(ModulePart::Link)?, part(ModulePart::Body)?))
+}
+
+/// Compiles a module's link and body chunks with a lazy store attached.
+pub(crate) fn compile_linked_module_in_vm(
+    program: &Program,
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    chunks: &mut ChunkArena,
+    store: &mut lazy_store::LazyStore,
+    script: u32,
+) -> Result<(ChunkId, ChunkId), JsError> {
+    let mut part = |part| {
+        let lazy = Some((&mut *store, script));
+        compile_module_part(program, part, heap, atoms, chunks, lazy).map_err(PError::into_inner)
+    };
     Ok((part(ModulePart::Link)?, part(ModulePart::Body)?))
 }
 
@@ -477,15 +495,34 @@ fn compile_module_part(
     heap: &mut Heap,
     atoms: &mut AtomTable,
     chunks: &mut ChunkArena,
+    lazy: Option<(&mut lazy_store::LazyStore, u32)>,
 ) -> CResult<ChunkId> {
     let _nesting = crate::nesting::start();
     let (arena, strings) = (&program.arena, &program.arena.strings);
+    let (mut lazy_store, lazy_script) = match lazy {
+        Some((store, script)) => (Some(store), script),
+        None => (None, 0),
+    };
+    if let Some(store) = lazy_store.as_deref_mut() {
+        store.begin();
+    }
     let id = spill::compile_or_spill(heap, atoms, chunks, |heap, atoms, chunks, spill| {
-        Compiler::new(arena, strings, heap, atoms, chunks, spill).compile_root(
-            program,
-            Some(part),
-            true,
-        )
+        if let Some(store) = lazy_store.as_deref_mut() {
+            chunks.body_bytes = chunks.body_bytes.saturating_sub(store.undo_pending());
+        }
+        let mut compiler = Compiler::new(arena, strings, heap, atoms, chunks, spill);
+        if let Some(store) = lazy_store.as_deref_mut() {
+            compiler.lazy_script = lazy_script;
+            compiler.lazy_origin = 0;
+            compiler.lazy_policy = store.policy;
+            compiler.proposals = store.proposals;
+            compiler.lazy_store = Some(std::mem::take(store));
+        }
+        let result = compiler.compile_root(program, Some(part), true);
+        if let Some(store) = lazy_store.as_deref_mut() {
+            *store = compiler.lazy_store.take().unwrap_or_default();
+        }
+        result
     })?;
     if part != ModulePart::Link
         && contains_module_top_level_await(program)?

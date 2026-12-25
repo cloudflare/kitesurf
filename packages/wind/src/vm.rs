@@ -296,6 +296,8 @@ pub struct Vm {
     pub atoms: AtomTable,
     pub(crate) pinned_atoms_end: usize,
     pub(crate) atoms_watermark: usize,
+    pub(crate) atom_pin_depth: u32,
+    pub(crate) atom_pin_end: usize,
     pub chunks: ChunkArena,
     /// The embedder's store for evicted chunks. Without one, swapped code stays unavailable.
     code_store: Option<Arc<SharedCodeStore>>,
@@ -304,6 +306,8 @@ pub struct Vm {
     pub(crate) lazy_enabled: bool,
     pub(crate) lazy_compiled: u64,
     pub(crate) lazy_compiled_bytes: u64,
+    pub(crate) module_rewrites:
+        FxHashMap<crate::value::ChunkId, crate::module::rewrite::ModuleRewrite>,
     // Raw BigInt limbs for long division, not GC roots.
     pub(crate) bigint_scratch: crate::builtins::bigint_div::DivisionScratch,
     pub(crate) active_sort: Option<Box<crate::builtins::sort::machine::ActiveSort>>,
@@ -392,6 +396,8 @@ impl Vm {
             atoms: AtomTable::with_known_names(),
             pinned_atoms_end: 0,
             atoms_watermark: 0,
+            atom_pin_depth: 0,
+            atom_pin_end: 0,
             chunks: ChunkArena::new(),
             code_store: None,
             lazy_store: crate::compiler::lazy_store::LazyStore::default(),
@@ -399,6 +405,7 @@ impl Vm {
             lazy_enabled: false,
             lazy_compiled: 0,
             lazy_compiled_bytes: 0,
+            module_rewrites: FxHashMap::default(),
             bigint_scratch: crate::builtins::bigint_div::DivisionScratch::default(),
             active_sort: None,
             active_replace: None,

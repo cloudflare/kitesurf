@@ -9,14 +9,16 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
+use std::rc::Rc;
 
+use futures_util::stream::FuturesOrdered;
+use futures_util::StreamExt;
 use js_sys::{Array, Function, Object, Promise, Reflect};
 use wasm_bindgen::{JsCast, JsValue};
-use wind::atom::AtomTable;
 use wind::error::{ErrorKind, JsError};
-use wind::module::graph::extract_module_info;
+use wind::module::graph::ModuleStaticInfo;
 use wind::module::runtime::{ImportProgress, ModuleRuntime, ModuleSource, ModuleSourceLoader};
-use wind::parser::parse_module;
+use wind::parser::ast::Program;
 use wind::value::Value;
 use wind::vm::Vm;
 
@@ -313,7 +315,7 @@ async fn fetch_module(
     fetch_via_fetch(url, module_type).await
 }
 
-type PrefetchFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + 'a>>;
+type PrefetchFuture = Pin<Box<dyn Future<Output = Result<(), String>>>>;
 
 type SourceMap = HashMap<ModuleKey, CachedSource>;
 
@@ -428,40 +430,69 @@ async fn load_source_shared(
     await_source_promise(promise).await
 }
 
-fn requests_of(source: &str) -> Result<Vec<(String, Option<String>)>, String> {
-    let mut atoms = AtomTable::new();
-    let program = parse_module(source, &mut atoms).map_err(|error| format!("{error}"))?;
-    let info = extract_module_info(&program, &mut atoms).map_err(|error| format!("{error}"))?;
-    Ok(info
-        .requests
-        .into_iter()
-        .map(|request| (request.specifier, request.mod_type))
-        .collect())
+struct PrefetchState {
+    map: SourceMap,
+    parsed: HashMap<ModuleKey, (Program, ModuleStaticInfo)>,
+    seen: HashSet<ModuleKey>,
 }
-
-fn prefetch<'a>(
+fn prefetch(
     url: String,
     referrer: String,
     module_type: Option<String>,
-    map: &'a mut SourceMap,
-    seen: &'a mut HashSet<ModuleKey>,
+    state: Rc<RefCell<PrefetchState>>,
     depth: u32,
-) -> PrefetchFuture<'a> {
+) -> PrefetchFuture {
     Box::pin(async move {
         let key = (url.clone(), module_type.clone());
-        if !seen.insert(key.clone()) || depth > 64 {
-            return Ok(());
+        {
+            let mut st = state.borrow_mut();
+            if !st.seen.insert(key.clone()) || depth > 64 {
+                return Ok(());
+            }
         }
         let loaded =
             load_source_shared(url.clone(), referrer, module_type.clone(), depth > 0).await?;
-        let requests = match &loaded {
-            CachedSource::Source(source) => requests_of(source)?,
-            _ => Vec::new(),
+        let mut parsed_module = None;
+        let requests = if let CachedSource::Source(source) = &loaded {
+            let parsed = with_page_realm(|vm, _, _| {
+                Ok(wind::module::rewrite::parse_module_for_import(vm, source)
+                    .map_err(|error| format!("{error}")))
+            })
+            .map_err(|error| error.stack)?;
+            let (requests, program, info) = parsed?;
+            parsed_module = Some((program, info));
+            requests
+        } else {
+            Vec::new()
         };
-        map.insert(key, loaded);
+        let mut ordered = FuturesOrdered::new();
         for (specifier, dep_type) in requests {
-            let resolved = resolve_module(&specifier, Some(&url), dep_type.as_deref())?;
-            prefetch(resolved, url.clone(), dep_type, map, seen, depth + 1).await?;
+            let target = match resolve_module(&specifier, Some(&url), dep_type.as_deref()) {
+                Ok(target) => target,
+                Err(message) => {
+                    while let Some(result) = ordered.next().await {
+                        result?;
+                    }
+                    return Err(message);
+                }
+            };
+            ordered.push_back(prefetch(
+                target,
+                url.clone(),
+                dep_type,
+                Rc::clone(&state),
+                depth + 1,
+            ));
+        }
+        {
+            let mut st = state.borrow_mut();
+            st.map.insert(key.clone(), loaded);
+            if let Some(pair) = parsed_module {
+                st.parsed.insert(key, pair);
+            }
+        }
+        while let Some(result) = ordered.next().await {
+            result?;
         }
         Ok(())
     })
@@ -541,21 +572,48 @@ async fn import_entry(
     if let Some(namespace) = try_native_import(&resolved, module_type.as_deref()).await {
         return Ok(namespace);
     }
-    let mut map = SourceMap::new();
-    let mut seen = HashSet::new();
-    prefetch(
+    let shared_state = Rc::new(RefCell::new(PrefetchState {
+        map: SourceMap::new(),
+        parsed: HashMap::new(),
+        seen: HashSet::new(),
+    }));
+    with_page_realm(|vm, _, _| {
+        vm.begin_atom_pin();
+        Ok(())
+    })
+    .map_err(|error| error.stack)?;
+    if let Err(message) = prefetch(
         resolved.clone(),
         referrer_url,
         module_type.clone(),
-        &mut map,
-        &mut seen,
+        Rc::clone(&shared_state),
         0,
     )
-    .await?;
-
+    .await
+    {
+        let _ = with_page_realm(|vm, _, _| {
+            vm.end_atom_pin();
+            Ok(())
+        });
+        return Err(message);
+    }
+    let state = Rc::try_unwrap(shared_state)
+        .map_err(|_| "module prefetch still running".to_owned())?
+        .into_inner();
     let entry_url = resolved.clone();
     let entry_type = module_type.clone();
     let id = with_page_realm(|vm, host, shared| {
+        wind::module::rewrite::clear_parsed_modules();
+        let PrefetchState {
+            map, mut parsed, ..
+        } = state;
+        for (key, source) in &map {
+            if let CachedSource::Source(text) = source {
+                if let Some((program, info)) = parsed.remove(key) {
+                    wind::module::rewrite::cache_parsed_module(text, program, info);
+                }
+            }
+        }
         let mut converted = HashMap::with_capacity(map.len());
         for (key, source) in map {
             converted.insert(key, source.into_module_source(vm, shared));
@@ -575,11 +633,20 @@ async fn import_entry(
                     entry_type.as_deref(),
                 )
                 .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))
-        })
-        .ok_or_else(RuntimeError::busy)?;
-        started
-    })
-    .map_err(|error| error.stack)?;
+        });
+        wind::module::rewrite::clear_parsed_modules();
+        vm.end_atom_pin();
+        match started {
+            Some(Ok(id)) => Ok(Ok(id)),
+            Some(Err(error)) => Ok(Err(error.stack)),
+            None => Err(RuntimeError::busy()),
+        }
+    });
+    let id = match id {
+        Ok(Ok(id)) => id,
+        Ok(Err(message)) => return Err(message),
+        Err(error) => return Err(error.stack),
+    };
 
     loop {
         let step = with_page_realm(|vm, host, shared| {

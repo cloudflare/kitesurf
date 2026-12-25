@@ -3,7 +3,6 @@
 // https://opensource.org/licenses/Apache-2.0
 
 //! Recursive-descent Pratt parser producing the flat arena AST.
-
 pub mod ast;
 mod class;
 pub(crate) mod decl_scope;
@@ -19,10 +18,8 @@ mod preparse;
 mod stmt;
 #[cfg(test)]
 mod tests;
-
 pub use ast::*;
 pub use import_scripts::import_scripts_literals;
-
 use crate::atom::{Atom, AtomTable};
 use crate::error::{JsError, Span};
 use crate::string::StringArena;
@@ -35,7 +32,6 @@ use stmt::FunctionSpec;
 
 /// Base of a private-use range that carries lone surrogates through parser input.
 pub(crate) const SURROGATE_PLACEHOLDER_BASE: u32 = 0x10_F000;
-
 fn has_lone_surrogate(units: &[u16]) -> bool {
     let mut index = 0usize;
     while index < units.len() {
@@ -54,7 +50,6 @@ fn has_lone_surrogate(units: &[u16]) -> bool {
     }
     false
 }
-
 /// Returns the parser input for a string, and whether it has placeholders for lone surrogates.
 /// Going through UTF-16 for all strings would take as long as reading the tokens.
 pub(crate) fn string_source(strings: &StringArena, id: StringId) -> (String, bool) {
@@ -63,7 +58,6 @@ pub(crate) fn string_source(strings: &StringArena, id: StringId) -> (String, boo
         None => parser_source(&strings.code_units(id)),
     }
 }
-
 /// Converts UTF-16 source units into parser input, mapping lone surrogates only when present.
 fn parser_source(units: &[u16]) -> (String, bool) {
     if !has_lone_surrogate(units) {
@@ -369,22 +363,35 @@ pub(crate) fn parse_site_text(text: &str, atoms: &mut AtomTable) -> Option<(AstA
 
 /// Parses an ES module (always strict).
 pub fn parse_module(source: &str, atoms: &mut AtomTable) -> Result<Program, JsError> {
-    parse_module_inner(source, atoms, false).map_err(PError::into_inner)
+    parse_module_inner(source, atoms, false, 0).map_err(PError::into_inner)
 }
-
 /// Parses an ES module, enabling or disabling proposal syntax.
 pub fn parse_module_with_proposals(
     source: &str,
     atoms: &mut AtomTable,
     proposals: bool,
 ) -> Result<Program, JsError> {
-    parse_module_inner(source, atoms, proposals).map_err(PError::into_inner)
+    parse_module_inner(source, atoms, proposals, 0).map_err(PError::into_inner)
 }
-
-fn parse_module_inner(source: &str, atoms: &mut AtomTable, proposals: bool) -> PResult<Program> {
+/// Parses an ES module with zero-AST preparsing above `preparse_min_bytes`.
+pub fn parse_module_with_lazy(
+    source: &str,
+    atoms: &mut AtomTable,
+    proposals: bool,
+    min: u32,
+) -> Result<Program, JsError> {
+    parse_module_inner(source, atoms, proposals, min).map_err(PError::into_inner)
+}
+fn parse_module_inner(
+    source: &str,
+    atoms: &mut AtomTable,
+    proposals: bool,
+    min: u32,
+) -> PResult<Program> {
     let _nesting = crate::nesting::start();
     let mut parser = Parser::new(source, atoms, true, true)?;
     parser.proposals = proposals;
+    parser.preparse_min_bytes = preparse::effective_min_bytes(min, source.len(), false);
     parser.parse_module_program()
 }
 

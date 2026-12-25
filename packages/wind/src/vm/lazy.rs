@@ -45,6 +45,22 @@ impl Vm {
         self.lazy_enabled
     }
 
+    pub fn begin_atom_pin(&mut self) {
+        self.atom_pin_depth += 1;
+        self.extend_atom_pin();
+    }
+    pub fn extend_atom_pin(&mut self) {
+        if self.atom_pin_depth > 0 {
+            self.atom_pin_end = self.atom_pin_end.max(self.atoms.len());
+        }
+    }
+    pub fn end_atom_pin(&mut self) {
+        self.atom_pin_depth = self.atom_pin_depth.saturating_sub(1);
+        if self.atom_pin_depth == 0 {
+            self.atom_pin_end = 0;
+        }
+    }
+
     /// Compiles a classic script without executing it, optionally tagging its URL.
     pub fn compile_script_deferred(
         &mut self,
@@ -191,6 +207,12 @@ fn compile_script_eager(
     Ok(chunk)
 }
 
+/// Compiles a deferred chunk in place and rewrites module binding names in it.
+pub(crate) fn compile_lazy_chunk(vm: &mut Vm, lazy_id: u32, chunk: ChunkId) -> Result<(), JsError> {
+    compile_lazy_at(vm, lazy_id, chunk)?;
+    crate::module::rewrite::rewrite_lazy_module_chunk(vm, chunk)
+}
+
 /// Runs `CompileLazy`: compiles the function in place of its stub and starts it over. `false`
 /// ends the loop, with the error of a compilation that failed and that nothing catches.
 #[cold]
@@ -200,7 +222,7 @@ pub(super) fn lazy_op(vm: &mut Vm, lazy_id: u32, instr_pc: u32) -> bool {
         return false;
     };
     vm.heap.strings.clear_large_view();
-    match compile_lazy_at(vm, lazy_id, chunk) {
+    match compile_lazy_chunk(vm, lazy_id, chunk) {
         Ok(()) => {
             super::call::restart_frame(vm);
             true

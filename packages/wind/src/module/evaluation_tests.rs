@@ -606,3 +606,79 @@ fn modules_that_have_not_run_yet_keep_their_code() {
     assert_eq!(host.output(&mut r), "4,5,4");
     assert_eq!(host.run(&mut r, "churn(); import('./next');"), "4,5,4,2");
 }
+
+#[test]
+fn module_early_errors_live_bindings_and_top_level_await() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    l.source("bad", "import { x } from './dep'; let let = 1;");
+    l.source("dep", "export const x = 1;");
+    let mut host = TestHost::new();
+    let err = run_module(&mut rt, &mut r, &mut l, "bad", None, &mut host).expect_err("syntax");
+    assert_eq!(err.kind, crate::error::ErrorKind::SyntaxError);
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    l.source(
+        "dep",
+        "export let value = 1; export async function later() { await 0; value = 2; }",
+    );
+    l.source(
+        "main",
+        "import { value, later } from './dep'; await later(); export const seen = value;",
+    );
+    let mut host = TestHost::new();
+    let ns = run_module(&mut rt, &mut r, &mut l, "main", None, &mut host).expect("module");
+    let atom = r.vm.atoms.intern("__ns");
+    r.vm.declare_global(atom, ns, true);
+    assert_eq!(eval_text_simple(&mut r, &mut host, "__ns.seen"), "2");
+}
+
+#[test]
+fn module_import_attributes_reach_requests() {
+    let mut vm = Vm::new();
+    let source = "import d from './d' with { type: 'json' }; export * from './e';";
+    let (requests, _, _) = super::rewrite::parse_module_for_import(&mut vm, source).expect("parse");
+    let expected = vec![
+        ("./d".to_owned(), Some("json".to_owned())),
+        ("./e".to_owned(), None),
+    ];
+    assert_eq!(requests, expected);
+}
+
+#[test]
+fn lazy_module_functions_compile_on_call_with_bindings() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    r.vm.enable_lazy_compilation_forced();
+    let src = "let base = 2; export function outer(n) { const inner = (x) => x * base + n; return inner(3); }";
+    l.source("main", src);
+    let mut host = TestHost::new();
+    let ns = run_module(&mut rt, &mut r, &mut l, "main", None, &mut host).expect("module");
+    assert_eq!(r.vm.lazy_run_stats().1, 0);
+    let atom = r.vm.atoms.intern("__ns");
+    r.vm.declare_global(atom, ns, true);
+    assert_eq!(eval_text_simple(&mut r, &mut host, "__ns.outer(4)"), "10");
+    assert!(r.vm.lazy_run_stats().1 > 0);
+}
+
+#[test]
+fn module_graph_parses_each_module_once() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    let sources = [
+        (
+            "main",
+            "import { a } from './a'; import { b } from './b'; export const out = a + b;",
+        ),
+        ("a", "import { c } from './c'; export const a = c + 1;"),
+        ("b", "export const b = 2;"),
+        ("c", "export const c = 3;"),
+    ];
+    for (url, text) in sources {
+        l.source(url, text);
+        let (_, program, info) =
+            super::rewrite::parse_module_for_import(&mut r.vm, text).expect("parse");
+        super::rewrite::cache_parsed_module(text, program, info);
+    }
+    let before = super::rewrite::parse_count();
+    let mut host = TestHost::new();
+    let _ = run_module(&mut rt, &mut r, &mut l, "main", None, &mut host).expect("module");
+    assert_eq!(super::rewrite::parse_count() - before, 0);
+    super::rewrite::clear_parsed_modules();
+}
