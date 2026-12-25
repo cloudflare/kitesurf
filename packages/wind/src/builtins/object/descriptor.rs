@@ -10,12 +10,14 @@ use crate::builtins::describe::value_text;
 use crate::builtins::reflect::{object_get, object_has};
 use crate::builtins::{FALSE, Host, R, TRUE, err, to_bool};
 use crate::error::ErrorKind;
-use crate::heap::{FLAG_EXTENSIBLE, ObjHeader, ObjectKind, SlabClass};
+use crate::heap::{FLAG_EXTENSIBLE, FLAG_IS_PROTO, ObjHeader, ObjectKind, SlabClass};
 use crate::host::PropDesc;
 use crate::shape::{PropSlot, PropertyFlags};
+use crate::string::StringKind;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::name_lists::has_no_desc_fields;
-use crate::vm::property::{add_property, read_own_slot};
+use crate::vm::ops::string_to_atom;
+use crate::vm::property::{add_property, read_own_slot, write_own_slot};
 use crate::vm::{Vm, get_property, has_property, object_with, plain_object};
 
 use crate::builtins::proxy;
@@ -250,6 +252,146 @@ fn define_empty_plain(vm: &mut Vm, id: ObjectId, key: KeyKind, desc: &Desc) -> O
     Some(add_property(vm, id, atom, flags, value).map(|()| true))
 }
 
+#[inline(always)]
+fn plain_prop_atom(vm: &mut Vm, prop: Value) -> Option<Atom> {
+    if let Some(symbol) = prop.as_symbol() {
+        return Some(Atom::from_symbol(symbol));
+    }
+    let id = prop.as_string()?;
+    if !id.is_gc_managed() {
+        if id.0 != 0 && ((id.0 - 1) as u8).is_ascii_digit() {
+            return None;
+        }
+        return Some(string_to_atom(vm, id));
+    }
+    let bytes = match &vm.heap.strings.get(id)?.kind {
+        StringKind::Ascii(text) => text.as_bytes(),
+        StringKind::Latin1(bytes) => bytes,
+        _ => return None,
+    };
+    if bytes.first().is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    Some(string_to_atom(vm, id))
+}
+
+#[inline(always)]
+fn apply_plain_data_field(
+    vm: &Vm,
+    atom: Atom,
+    found: Value,
+    value: &mut Value,
+    flags: &mut PropertyFlags,
+) {
+    match atom {
+        Atom::VALUE => *value = found,
+        Atom::WRITABLE if to_bool(vm, found) => *flags = flags.union(PropertyFlags::WRITABLE),
+        Atom::ENUMERABLE if to_bool(vm, found) => {
+            *flags = flags.union(PropertyFlags::ENUMERABLE);
+        }
+        Atom::CONFIGURABLE if to_bool(vm, found) => {
+            *flags = flags.union(PropertyFlags::CONFIGURABLE);
+        }
+        _ => {}
+    }
+}
+
+#[inline(always)]
+fn read_plain_data_desc(vm: &mut Vm, desc_id: ObjectId) -> Option<(Value, PropertyFlags)> {
+    if vm.global_object == Some(desc_id) {
+        return None;
+    }
+    let desc_hdr = vm.heap.header(desc_id);
+    if desc_hdr.kind != ObjectKind::Ordinary
+        || desc_hdr.elements.is_some()
+        || matches!(desc_hdr.shape, ShapeId::DICT | ShapeId::PROXY)
+        || !has_no_desc_fields(vm, desc_hdr.proto, &FIELDS)
+    {
+        return None;
+    }
+    let mut value = Value::UNDEFINED;
+    let mut flags = PropertyFlags::NONE;
+    let mut cursor = desc_hdr.shape;
+    while cursor.is_dynamic() {
+        let shape = vm.heap.shapes.shape(cursor)?;
+        let atom = shape.last_atom();
+        if matches!(atom, Atom::GET | Atom::SET) {
+            return None;
+        }
+        if matches!(
+            atom,
+            Atom::VALUE | Atom::WRITABLE | Atom::ENUMERABLE | Atom::CONFIGURABLE
+        ) {
+            let slot = shape.last_slot();
+            if slot.flags.is_accessor() {
+                return None;
+            }
+            let found = read_own_slot(vm, desc_id, desc_hdr, slot.offset);
+            if found.is_empty() {
+                return None;
+            }
+            apply_plain_data_field(vm, atom, found, &mut value, &mut flags);
+        }
+        cursor = shape.parent().unwrap_or(ShapeId::EMPTY);
+    }
+    Some((value, flags))
+}
+
+/// Defines a new non-index data property on an extensible ordinary object without full
+/// builtin dispatch; non-plain targets, descriptors, existing keys, or index keys bail out.
+#[inline(never)]
+pub(crate) fn define_property_shortcut(
+    vm: &mut Vm,
+    target: Value,
+    prop: Value,
+    desc_val: Value,
+) -> Value {
+    let (Some(target_id), Some(desc_id)) = (target.as_object(), desc_val.as_object()) else {
+        return Value::EMPTY;
+    };
+    if vm.global_object == Some(target_id) {
+        return Value::EMPTY;
+    }
+    let target_hdr = vm.heap.header(target_id);
+    if target_hdr.kind != ObjectKind::Ordinary
+        || target_hdr.flags & FLAG_EXTENSIBLE == 0
+        || matches!(target_hdr.shape, ShapeId::DICT | ShapeId::PROXY)
+    {
+        return Value::EMPTY;
+    }
+    let Some((value, flags)) = read_plain_data_desc(vm, desc_id) else {
+        return Value::EMPTY;
+    };
+    let Some(atom) = plain_prop_atom(vm, prop) else {
+        return Value::EMPTY;
+    };
+    if target_hdr.shape != ShapeId::EMPTY && vm.heap.shapes.lookup(target_hdr.shape, atom).is_some()
+    {
+        return Value::EMPTY;
+    }
+    let next = vm
+        .heap
+        .shapes
+        .transition_bounded(target_hdr.shape, atom, flags);
+    if next == ShapeId::DICT {
+        return Value::EMPTY;
+    }
+    let Some(offset) = vm.heap.shapes.shape(next).map(|s| s.last_slot().offset) else {
+        return Value::EMPTY;
+    };
+    vm.heap.set_shape(target_id, next);
+    if offset < u16::from(target_hdr.inline_cap) {
+        vm.heap.set_inline_value(target_id, offset as u8, value);
+    } else if write_own_slot(vm, target_id, offset, value).is_err() {
+        vm.heap.set_shape(target_id, target_hdr.shape);
+        return Value::EMPTY;
+    }
+    if target_hdr.flags & FLAG_IS_PROTO != 0 {
+        vm.heap.shapes.bump_proto_for_object(target_id);
+    }
+    target
+}
+
 /// Converts an object to a descriptor, which holds only the fields that the object has or
 /// inherits. The caller has a root frame open, because a later field can run page code.
 pub(super) fn to_desc(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Desc> {
@@ -362,4 +504,184 @@ pub(super) fn entry_object(vm: &mut Vm, entry: OwnEntry) -> Value {
     let id = object_with(vm, SlabClass::Class2, header, flags, properties);
     vm.exit_roots(base);
     Value::from_object(id)
+}
+
+#[cfg(test)]
+mod tests {
+    fn eval(source: &str) -> String {
+        crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
+    }
+
+    #[test]
+    fn define_property_shortcut_handles_plain_data_shapes_and_attributes() {
+        let source = r#"
+            const out = [];
+            const o1 = Object.defineProperty({}, "a", { value: 1 });
+            const d1 = Object.getOwnPropertyDescriptor(o1, "a");
+            out.push([o1.a, d1.writable, d1.enumerable, d1.configurable].join(","));
+
+            const o2 = Object.defineProperty({ a: 1 }, "b", {});
+            const d2 = Object.getOwnPropertyDescriptor(o2, "b");
+            out.push(
+                [o2.a, "b" in o2, d2.value, d2.writable, d2.enumerable, d2.configurable]
+                    .join(","),
+            );
+
+            const o3 = Object.defineProperty(
+                {},
+                "",
+                { writable: 0, enumerable: "", configurable: 1, value: "hi" },
+            );
+            const d3 = Object.getOwnPropertyDescriptor(o3, "");
+            out.push([o3[""], d3.writable, d3.enumerable, d3.configurable].join(","));
+
+            const sym = Symbol("s");
+            const o4 = Object.defineProperty(
+                {},
+                sym,
+                { value: 9, enumerable: true, writable: true, configurable: true },
+                "ignored",
+            );
+            const d4 = Object.getOwnPropertyDescriptor(o4, sym);
+            out.push([o4[sym], d4.writable, d4.enumerable, d4.configurable].join(","));
+
+            const o5 = {};
+            Object.defineProperty.call(null, o5, "c", { value: 4 });
+            out.push(o5.c);
+
+            const self = { value: 7 };
+            Object.defineProperty(self, "k", self);
+            const ds = Object.getOwnPropertyDescriptor(self, "k");
+            out.push(
+                [self.value, self.k, ds.writable, ds.enumerable, ds.configurable].join(","),
+            );
+
+            const dUnrel = { value: 5, get bad() { throw new Error("boom"); } };
+            const o6 = Object.defineProperty({}, "u", dUnrel);
+            out.push(o6.u);
+
+            const nd = Object.create(null);
+            nd.value = 8;
+            nd.enumerable = true;
+            const o7 = Object.defineProperty({}, "n", nd);
+            out.push([o7.n, Object.getOwnPropertyDescriptor(o7, "n").enumerable].join(","));
+
+            const wide = {};
+            let sum = 0;
+            for (let i = 0; i < 10; i++) {
+                Object.defineProperty(wide, "p" + i, { value: i + 1 });
+            }
+            for (let i = 0; i < 10; i++) sum += wide["p" + i];
+            out.push(sum);
+            out.join("|");
+        "#;
+        assert_eq!(
+            eval(source),
+            "1,false,false,false|1,true,,false,false,false|hi,false,false,true|\
+             9,true,true,true|4|7,7,false,false,false|5|8,true|55",
+        );
+        if !cfg!(feature = "gc_zeal") {
+            let mut engine = crate::Engine::new().expect("engine");
+            engine
+                .eval_script("var dpSym = Symbol('s');")
+                .expect("init symbol");
+            let before = crate::counters::total(crate::counters::Event::BuiltinCall);
+            let sum = engine
+                .eval_script(
+                    "(function() { let n = 0; \
+                     for (let i = 0; i < 32; i++) { \
+                       const o = Object.defineProperty({}, 'a', { value: i }); \
+                       Object.defineProperty(o, 'b', { value: 1, writable: true, \
+                         enumerable: true, configurable: true }); \
+                       Object.defineProperty(o, dpSym, { value: 2 }); \
+                       n += o.a + o.b + o[dpSym]; \
+                     } return n; })()",
+                )
+                .expect("shortcut loop");
+            assert_eq!(sum, "592");
+            assert_eq!(
+                crate::counters::total(crate::counters::Event::BuiltinCall) - before,
+                0,
+            );
+        }
+    }
+
+    #[test]
+    fn define_property_shortcut_invalidates_prototype_caches_and_preserves_bailouts() {
+        let source = r#"
+            const out = [];
+            const p = {};
+            const c = Object.create(p);
+            let before;
+            for (let i = 0; i < 4; i++) before = c.x;
+            Object.defineProperty(p, "x", { value: 42 });
+            let after;
+            for (let i = 0; i < 4; i++) after = c.x;
+            out.push(String(before) + "," + String(after));
+
+            Object.defineProperty({}, "warm", { value: 1 });
+            Object.defineProperty(
+                Object.prototype,
+                "enumerable",
+                { value: true, configurable: true },
+            );
+            const ep = Object.defineProperty({}, "y", { value: 2 });
+            out.push(String(Object.getOwnPropertyDescriptor(ep, "y").enumerable));
+            delete Object.prototype.enumerable;
+            const ep2 = Object.defineProperty({}, "z", { value: 3 });
+            out.push(String(Object.getOwnPropertyDescriptor(ep2, "z").enumerable));
+
+            const idxObj = Object.defineProperty({}, "0", { value: 9, enumerable: true });
+            Object.defineProperty(idxObj, "12", { value: 12 });
+            out.push([idxObj[0], idxObj["12"], Object.keys(idxObj).join("")].join(","));
+
+            const redef = { a: 1 };
+            Object.defineProperty(redef, "a", { value: 2, writable: false });
+            out.push([redef.a, Object.getOwnPropertyDescriptor(redef, "a").writable].join(","));
+
+            const errs = [];
+            for (const fn of [
+                () => Object.defineProperty(Object.preventExtensions({}), "a", { value: 1 }),
+                () => Object.defineProperty(Object.freeze({}), "a", { value: 1 }),
+                () => Object.defineProperty({}, "a"),
+                () => Object.defineProperty(1, "a", { value: 1 }),
+                () => Object.defineProperty({}, "a", 1),
+                () => Object.defineProperty({}, "a", { get: undefined, value: 1 }),
+            ]) {
+                try { fn(); errs.push("ok"); } catch (e) { errs.push(e.name); }
+            }
+            out.push(errs.join(","));
+
+            const accObj = Object.defineProperty({}, "g", { get() { return 13; } });
+            out.push(accObj.g);
+
+            const log = [];
+            const gDesc = { get value() { log.push("v"); return 11; } };
+            const gObj = Object.defineProperty(
+                {},
+                { toString() { log.push("k"); return "tk"; } },
+                gDesc,
+            );
+            out.push([gObj.tk, log.join("")].join(","));
+
+            Object.defineProperty(globalThis, "__dp_g", { value: 77, configurable: true });
+            out.push([globalThis.__dp_g, __dp_g].join(","));
+            delete globalThis.__dp_g;
+
+            let trapped = "";
+            const pr = new Proxy(
+                {},
+                { defineProperty(t, k, d) { trapped = k + ":" + d.value; return true; } },
+            );
+            Object.defineProperty(pr, "q", { value: 88 });
+            out.push(trapped);
+
+            out.join("|");
+        "#;
+        assert_eq!(
+            eval(source),
+            "undefined,42|true|false|9,12,0|2,false|\
+             TypeError,TypeError,TypeError,TypeError,TypeError,TypeError|13|11,kv|77,77|q:88",
+        );
+    }
 }

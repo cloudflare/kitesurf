@@ -108,7 +108,16 @@ const MARKS: [(Owner, &[(&str, Shortcut)]); 23] = [
             ("toString", Shortcut::OBJ_TO_STRING),
         ],
     ),
-    (Owner::Object("Object"), &[("hasOwn", Shortcut::HAS_OWN), ("keys", Shortcut::OBJECT_KEYS), ("entries", Shortcut::OBJECT_ENTRIES), ("assign", Shortcut::OBJECT_ASSIGN)]),
+    (
+        Owner::Object("Object"),
+        &[
+            ("hasOwn", Shortcut::HAS_OWN),
+            ("keys", Shortcut::OBJECT_KEYS),
+            ("entries", Shortcut::OBJECT_ENTRIES),
+            ("assign", Shortcut::OBJECT_ASSIGN),
+            ("defineProperty", Shortcut::OBJECT_DEFINE_PROPERTY),
+        ],
+    ),
     (Owner::Object("Array"), &[("isArray", Shortcut::IS_ARRAY)]),
     (
         Owner::Object("JSON"),
