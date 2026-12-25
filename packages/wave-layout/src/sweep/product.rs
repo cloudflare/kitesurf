@@ -322,68 +322,48 @@ impl LayoutEngine {
                 if id < skip_until {
                     continue;
                 }
-                if scratch.skip_duplicate[id as usize] {
+                if scratch
+                    .skip_duplicate
+                    .get(id as usize)
+                    .copied()
+                    .unwrap_or(false)
+                {
                     skip_until = block.end.max(id + 1);
                     continue;
                 }
-                let parent = (block.parent != NO_RECORD)
-                    .then(|| {
-                        scratch
-                            .frag_of
-                            .get(block.parent as usize)
-                            .copied()
-                            .flatten()
-                    })
-                    .flatten();
-                let stored = leaf_space_for(records, boxes, id, block)
-                    .map(|(leaf, space)| (leaf, space.clone()));
-                if stored.is_some() || block.flags & RECORD_ISLAND != 0 {
-                    let (leaf_box, mut space) = match stored {
-                        Some(entry) => entry,
-                        None => {
-                            let box_id =
-                                scratch.box_of[id as usize].ok_or_else(|| "box".to_string())?;
-                            let style = boxes.style_by_id(
-                                boxes.get(box_id).ok_or_else(|| "box".to_string())?.style_id,
-                            );
-                            let parent_width = parent_width(block, &scratch.content_widths)
-                                .unwrap_or(viewport.width);
-                            (
-                                box_id,
-                                island_space(doc, style, block, parent_width, viewport),
-                            )
+                let parent = if block.parent == NO_RECORD {
+                    None
+                } else {
+                    scratch
+                        .frag_of
+                        .get(block.parent as usize)
+                        .copied()
+                        .flatten()
+                };
+                if block.flags & (RECORD_ISLAND | RECORD_ATOMIC | RECORD_POSITIONED) != 0 {
+                    match write_island_fragment(
+                        &mut ctx, boxes, doc, records, scratch, id, block, parent, viewport, keep,
+                        &mut root,
+                    ) {
+                        Ok(Some(frag)) => {
+                            if let Some(slot) = scratch.frag_of.get_mut(id as usize) {
+                                *slot = Some(frag);
+                            }
+                            skip_until = block.end.max(id + 1);
+                            continue;
                         }
-                    };
-                    keep.place(&mut space, record_y(records, id));
-                    let leaf_box = split_leaf_box(boxes, &scratch.splits, leaf_box);
-                    let frag = ctx.layout(leaf_box, &space);
-                    ctx.oof_candidates.clear();
-                    if block.parent != NO_RECORD {
-                        if let Some(fragment) = ctx.fragments.get_mut(frag) {
-                            fragment.border_rect.x = block.x;
-                            fragment.border_rect.y = block.y;
-                        }
-                    } else {
-                        root.get_or_insert(frag);
+                        Ok(None) => {}
+                        Err(reason) => return Err(reason),
                     }
-                    if block.flags & RECORD_ATOMIC == 0 {
-                        if let Some(parent) = parent {
-                            ctx.fragments.append_child(parent, frag);
-                        } else if block.parent != NO_RECORD {
-                            return Err("parent".to_string());
-                        }
-                    }
-                    scratch.frag_of[id as usize] = Some(frag);
-                    skip_until = block.end.max(id + 1);
-                    continue;
                 }
-                let box_id = scratch.box_of[id as usize];
+                let box_id = scratch.box_of.get(id as usize).copied().flatten();
                 let box_node = box_id.and_then(|id| boxes.get(id).map(|node| (id, node)));
                 let style: &BoxStyle = match box_node {
                     Some((_, node)) => boxes.style_by_id(node.style_id),
-                    None => missing[id as usize]
-                        .as_deref()
-                        .ok_or_else(|| "style".to_string())?,
+                    None => match missing.get(id as usize).and_then(|style| style.as_deref()) {
+                        Some(style) => style,
+                        None => return Err(refusal("style")),
+                    },
                 };
                 let node_id = box_node.and_then(|(_, node)| node.node_id).or_else(|| {
                     (block.flags & (RECORD_ANONYMOUS | RECORD_BEFORE | RECORD_AFTER) == 0)
@@ -393,7 +373,9 @@ impl LayoutEngine {
                 let parent_w = parent_width(block, &scratch.content_widths);
                 let cb_width = parent_w.unwrap_or(viewport.width);
                 let edges = resolve_edges(style, cb_width, style.writing_mode, style.direction);
-                scratch.content_widths[id as usize] = content_width(&edges, block.width);
+                if let Some(slot) = scratch.content_widths.get_mut(id as usize) {
+                    *slot = content_width(&edges, block.width);
+                }
                 let margin = record_margin(style, block, cb_width);
                 let mut rect = block.rect();
                 let split_node = box_id.and_then(|id| boxes.split_block_node(id));
@@ -404,7 +386,7 @@ impl LayoutEngine {
                 }
                 let is_inline = match box_node {
                     Some((id, _)) => ctx.has_only_inline_children(id),
-                    None => !scratch.has_child[id as usize],
+                    None => !scratch.has_child.get(id as usize).copied().unwrap_or(false),
                 };
                 let list = paragraph_slice(&scratch.para_start, &scratch.para_list, id);
                 let para = list.first().and_then(|&p| records.paragraphs.get(p));
@@ -418,42 +400,29 @@ impl LayoutEngine {
                     Some((id, _)) => ctx.creates_stacking_context(id),
                     None => style.creates_stacking_context(false),
                 };
-                let init = finished_block_init(
+                let frag = alloc_block_fragment(
+                    &mut ctx,
+                    doc,
+                    box_node.map(|(id, _)| id),
                     frag_box,
                     node_id,
                     rect,
-                    edges.padding,
-                    edges.border,
+                    &edges,
                     margin,
                     style,
                     stacking,
-                    style.overflow_x != OverflowMode::Visible
-                        || style.overflow_y != OverflowMode::Visible
-                        || style.clips_paint_contain(),
-                )
-                .baselines(
-                    baseline(block.first_baseline),
-                    baseline(block.last_baseline),
-                )
-                .payload(payload);
-                let frag = ctx.fragments.alloc_fragment(init);
-                match box_node {
-                    Some((id, _)) => ctx.apply_style_flags(id, frag),
-                    None => apply_block_style_flags(&mut ctx.fragments, doc, style, node_id, frag),
-                }
+                    payload,
+                    block,
+                );
                 if let Some(inline_node) = split_node {
                     ctx.fragments.register_split_block(inline_node, frag);
                 }
-                scratch.frag_of[id as usize] = Some(frag);
+                if let Some(slot) = scratch.frag_of.get_mut(id as usize) {
+                    *slot = Some(frag);
+                }
                 scratch.parents.push(frag);
                 if style.position == PositionKind::Sticky {
-                    if let Some(id) = box_id {
-                        let content = PhysicalSize {
-                            width: content_width(&edges, block.width),
-                            height: block.height,
-                        };
-                        crate::fc::block::record_sticky(&mut ctx, id, frag, style, content);
-                    }
+                    record_sticky_fragment(&mut ctx, box_id, frag, style, block, &edges);
                 }
                 if block.flags & RECORD_ATOMIC != 0 {
                     // Attached to the paragraph fragment once it exists.
@@ -462,61 +431,234 @@ impl LayoutEngine {
                 } else if block.parent == NO_RECORD {
                     root.get_or_insert(frag);
                 } else {
-                    return Err("parent".to_string());
+                    return Err(refusal("parent"));
                 }
                 if is_inline {
                     if let (Some(&p_index), Some(para)) = (list.first(), para) {
-                        let space = paragraph_space(doc, style, block, cb_width, &edges);
-                        ctx.fragments
-                            .keep_evicted_layout(frag, &space, para.y + para.height);
-                        let shift = para.y - (edges.border[0] + edges.padding[0]);
-                        if shift != 0.0 {
-                            ctx.fragments
-                                .shift_lines_and_items(frag, shift, style.writing_mode);
-                        }
-                        if let Some(slot) = atomic_slot(records, p_index) {
-                            scratch.range_frags[slot] = Some(frag);
-                        }
-                        let (ink, scroll) = block_overflow(records, list, block, &edges, style);
-                        ctx.fragments.set_ink_overflow(frag, ink);
-                        ctx.fragments.set_scroll_overflow(frag, scroll);
+                        write_inline_block_fragment(
+                            &mut ctx, doc, records, scratch, id, p_index, frag, style, block,
+                            &edges, cb_width, para,
+                        );
                     }
                     continue;
                 }
                 if list.is_empty() {
                     continue;
                 }
-                emit_paragraph_fragments(
+                if let Err(reason) = emit_paragraph_fragments(
                     &mut ctx, boxes, doc, records, scratch, id, frag_box, style, block, &edges,
                     cb_width, frag,
-                )?;
-            }
-            for (slot, range) in records.atomic_ranges.iter().enumerate() {
-                if slot > 0 && records.atomic_ranges[slot - 1].paragraph == range.paragraph {
-                    continue;
-                }
-                let Some(paragraph_frag) = scratch.range_frags[slot] else {
-                    continue;
-                };
-                let (ox, oy) = scratch.range_origins[slot];
-                let specs = range.start as usize..range.start as usize + range.len as usize;
-                for spec in specs {
-                    let Some(record) = scratch.atomic_records.get(spec).copied() else {
-                        continue;
-                    };
-                    let Some(frag) = scratch.frag_of.get(record as usize).copied().flatten() else {
-                        continue;
-                    };
-                    if let Some(fragment) = ctx.fragments.get_mut(frag) {
-                        fragment.border_rect.x -= ox;
-                        fragment.border_rect.y -= oy;
-                    }
-                    ctx.fragments.append_child(paragraph_frag, frag);
+                ) {
+                    return Err(reason);
                 }
             }
-            let root = root.ok_or_else(|| "root".to_string())?;
+            attach_atomic_ranges(&mut ctx, records, scratch);
+            let Some(root) = root else {
+                return Err(refusal("root"));
+            };
             order_children(&mut ctx, scratch);
             return Ok(root);
+        }
+    }
+}
+
+/// A refused layout with a short reason, kept out of the hot fragment loop.
+#[cold]
+#[inline(never)]
+fn refusal(reason: &'static str) -> String {
+    reason.to_string()
+}
+
+/// Lay out an old-engine island leaf and attach its fragment to the record tree.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn write_island_fragment(
+    ctx: &mut LayoutCtx<'_>,
+    boxes: &BoxTree,
+    doc: &Document,
+    records: &Records,
+    scratch: &mut FragScratch,
+    id: u32,
+    block: &BlockRecord,
+    parent: Option<FragmentId>,
+    viewport: PhysicalSize,
+    keep: KeepBand,
+    root: &mut Option<FragmentId>,
+) -> Result<Option<FragmentId>, String> {
+    let stored =
+        leaf_space_for(records, boxes, id, block).map(|(leaf, space)| (leaf, space.clone()));
+    if stored.is_none() && block.flags & RECORD_ISLAND == 0 {
+        return Ok(None);
+    }
+    let (leaf_box, mut space) = match stored {
+        Some(entry) => entry,
+        None => {
+            let Some(box_id) = scratch.box_of.get(id as usize).copied().flatten() else {
+                return Err(refusal("box"));
+            };
+            let Some(node) = boxes.get(box_id) else {
+                return Err(refusal("box"));
+            };
+            let style = boxes.style_by_id(node.style_id);
+            let parent_width =
+                parent_width(block, &scratch.content_widths).unwrap_or(viewport.width);
+            (
+                box_id,
+                island_space(doc, style, block, parent_width, viewport),
+            )
+        }
+    };
+    keep.place(&mut space, record_y(records, id));
+    let leaf_box = split_leaf_box(boxes, &scratch.splits, leaf_box);
+    let frag = ctx.layout(leaf_box, &space);
+    ctx.oof_candidates.clear();
+    if block.parent != NO_RECORD {
+        if let Some(fragment) = ctx.fragments.get_mut(frag) {
+            fragment.border_rect.x = block.x;
+            fragment.border_rect.y = block.y;
+        }
+    } else {
+        root.get_or_insert(frag);
+    }
+    if block.flags & RECORD_ATOMIC == 0 {
+        if let Some(parent) = parent {
+            ctx.fragments.append_child(parent, frag);
+        } else if block.parent != NO_RECORD {
+            return Err(refusal("parent"));
+        }
+    }
+    Ok(Some(frag))
+}
+
+/// Build, allocate and style one block fragment.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn alloc_block_fragment(
+    ctx: &mut LayoutCtx<'_>,
+    doc: &Document,
+    box_node_id: Option<BoxId>,
+    frag_box: BoxId,
+    node_id: Option<NodeId>,
+    rect: PhysicalRect,
+    edges: &ResolvedEdges,
+    margin: PhysicalEdges,
+    style: &BoxStyle,
+    stacking: bool,
+    payload: FragmentPayload,
+    block: &BlockRecord,
+) -> FragmentId {
+    let init = finished_block_init(
+        frag_box,
+        node_id,
+        rect,
+        edges.padding,
+        edges.border,
+        margin,
+        style,
+        stacking,
+        style.overflow_x != OverflowMode::Visible
+            || style.overflow_y != OverflowMode::Visible
+            || style.clips_paint_contain(),
+    )
+    .baselines(
+        baseline(block.first_baseline),
+        baseline(block.last_baseline),
+    )
+    .payload(payload);
+    let frag = ctx.fragments.alloc_fragment(init);
+    match box_node_id {
+        Some(id) => ctx.apply_style_flags(id, frag),
+        None => apply_block_style_flags(&mut ctx.fragments, doc, style, node_id, frag),
+    }
+    frag
+}
+
+/// Evict the lines of an inline block and keep its overflow.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn write_inline_block_fragment(
+    ctx: &mut LayoutCtx<'_>,
+    doc: &Document,
+    records: &Records,
+    scratch: &mut FragScratch,
+    id: u32,
+    p_index: u32,
+    frag: FragmentId,
+    style: &BoxStyle,
+    block: &BlockRecord,
+    edges: &ResolvedEdges,
+    cb_width: f32,
+    para: &ParagraphRecord,
+) {
+    let space = paragraph_space(doc, style, block, cb_width, edges);
+    ctx.fragments
+        .keep_evicted_layout(frag, &space, para.y + para.height);
+    let shift = para.y - (edges.border[0] + edges.padding[0]);
+    if shift != 0.0 {
+        ctx.fragments
+            .shift_lines_and_items(frag, shift, style.writing_mode);
+    }
+    if let Some(slot) = atomic_slot(records, p_index) {
+        if let Some(entry) = scratch.range_frags.get_mut(slot) {
+            *entry = Some(frag);
+        }
+    }
+    let list = paragraph_slice(&scratch.para_start, &scratch.para_list, id);
+    let (ink, scroll) = block_overflow(records, list, block, edges, style);
+    ctx.fragments.set_ink_overflow(frag, ink);
+    ctx.fragments.set_scroll_overflow(frag, scroll);
+}
+
+/// Keep a sticky block's scroll constraint on its fragment.
+#[cold]
+#[inline(never)]
+fn record_sticky_fragment(
+    ctx: &mut LayoutCtx<'_>,
+    box_id: Option<BoxId>,
+    frag: FragmentId,
+    style: &BoxStyle,
+    block: &BlockRecord,
+    edges: &ResolvedEdges,
+) {
+    if let Some(id) = box_id {
+        let content = PhysicalSize {
+            width: content_width(edges, block.width),
+            height: block.height,
+        };
+        crate::fc::block::record_sticky(ctx, id, frag, style, content);
+    }
+}
+
+/// Attach atomic fragments to the paragraph fragment that owns them.
+#[cold]
+#[inline(never)]
+fn attach_atomic_ranges(ctx: &mut LayoutCtx<'_>, records: &Records, scratch: &mut FragScratch) {
+    for (slot, range) in records.atomic_ranges.iter().enumerate() {
+        if slot > 0 && records.atomic_ranges[slot - 1].paragraph == range.paragraph {
+            continue;
+        }
+        let Some(paragraph_frag) = scratch.range_frags.get(slot).copied().flatten() else {
+            continue;
+        };
+        let (ox, oy) = scratch
+            .range_origins
+            .get(slot)
+            .copied()
+            .unwrap_or((0.0, 0.0));
+        let specs = range.start as usize..range.start as usize + range.len as usize;
+        for spec in specs {
+            let Some(record) = scratch.atomic_records.get(spec).copied() else {
+                continue;
+            };
+            let Some(frag) = scratch.frag_of.get(record as usize).copied().flatten() else {
+                continue;
+            };
+            if let Some(fragment) = ctx.fragments.get_mut(frag) {
+                fragment.border_rect.x -= ox;
+                fragment.border_rect.y -= oy;
+            }
+            ctx.fragments.append_child(paragraph_frag, frag);
         }
     }
 }
@@ -1118,6 +1260,7 @@ fn content_width(edges: &ResolvedEdges, border_width: f32) -> f32 {
         .max(0.0)
 }
 
+#[inline(never)]
 fn record_margin(style: &BoxStyle, block: &BlockRecord, basis: f32) -> PhysicalEdges {
     let mut margin = style.margin.map(|value| value.resolve(Some(basis)));
     if !style.writing_mode.is_vertical() {
