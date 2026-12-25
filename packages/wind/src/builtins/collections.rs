@@ -18,7 +18,6 @@ pub(crate) mod weak;
 mod weak_tests;
 
 pub use finalization::run_finalization_cleanup_jobs;
-#[cfg(feature = "intl")]
 pub(crate) use iterable_fast::array_fast_path_ok;
 pub(crate) use weak::for_each_iterable;
 
