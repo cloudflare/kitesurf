@@ -496,34 +496,6 @@ where
     }
 }
 
-/// Walks the tree for the text far from the kept print rows.
-struct FarTextWalk<'a> {
-    engine: &'a LayoutEngine,
-    around_scrolled: &'a FxHashSet<FragmentId>,
-    far: &'a mut Vec<FragmentId>,
-}
-
-impl FrameWalk for FarTextWalk<'_> {
-    fn visit(&mut self, id: FragmentId, fragment: &Fragment, frame: BandFrame, _: bool) -> bool {
-        if self.engine.print_rows_unknown(id, fragment) {
-            return false;
-        }
-        let has_lines = matches!(fragment.payload(), FragmentPayload::LineRange { .. });
-        if has_lines
-            && !self.engine.is_near(fragment, frame)
-            && self.engine.fragments.evicted_layout(id).is_some()
-            && !self.around_scrolled.contains(&id)
-        {
-            self.far.push(id);
-        }
-        true
-    }
-
-    fn descend(&mut self, _: FragmentId) -> bool {
-        true
-    }
-}
-
 /// Walks the whole tree for a new fragment tree, recording evicted fragments and candidates.
 struct EvictedTreeWalk<'a> {
     engine: &'a LayoutEngine,
@@ -1962,9 +1934,12 @@ impl LayoutEngine {
 
     /// Drop the lines that a print rebuilt far from the view once the print has finished.
     pub fn release_far_text_for_print(&mut self) {
-        if self.inline_eviction_disabled {
-            return;
+        if !self.inline_eviction_disabled {
+            self.drop_far_lines_for_print();
         }
+    }
+
+    fn drop_far_lines_for_print(&mut self) {
         self.shaped_view = None;
         let (around_scrolled, band) = (self.around_scrolled(), self.root_frame().band);
         let mut far = Vec::new();
