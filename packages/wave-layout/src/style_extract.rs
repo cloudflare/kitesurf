@@ -2975,9 +2975,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     let content_visibility_contained =
         skips_contents || content_visibility == ContentVisibility::Auto;
     let container_type = box_style.get_container_type();
-    let clips_paint_contain = contain
-        .intersects(Contain::PAINT | Contain::STRICT | Contain::CONTENT)
-        || content_visibility_contained;
+    let clips_paint_contain = contain.contains(Contain::PAINT) || content_visibility_contained;
     let contain_cb = contain.contains(Contain::LAYOUT)
         || clips_paint_contain
         || box_style
