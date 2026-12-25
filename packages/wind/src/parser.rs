@@ -347,7 +347,7 @@ fn parse_script_inner(
     parser.preparse_min_bytes = if rules.decode_surrogates {
         0
     } else {
-        rules.preparse_min_bytes
+        preparse::effective_min_bytes(rules.preparse_min_bytes, source.len())
     };
     parser.parse_script_program()
 }

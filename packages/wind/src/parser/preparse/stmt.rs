@@ -11,7 +11,9 @@ use super::super::ast::AstArena;
 use super::super::lexer::{Kw, Punct, TokenKind, decode_string};
 use super::super::pattern::BoundName;
 use super::super::{PResult, Parser};
-use super::{BindMode, Lhs, PpState, check_lex, ident_followed_by_colon, valid_escapes};
+use super::{
+    BindMode, Lhs, PpState, check_lex, ident_followed_by_colon, is_assignable_lhs, valid_escapes,
+};
 use crate::error::Span;
 
 impl Parser<'_> {
@@ -435,7 +437,8 @@ impl Parser<'_> {
                 is_of && mode.is_none() && lhs == Lhs::Ident && self.slice(head_start) == "async";
             if bad_async_of
                 || (mode.is_some() && (count != 1 || init))
-                || (mode.is_none() && !matches!(lhs, Lhs::Ident | Lhs::Member))
+                || (mode.is_none()
+                    && !(is_assignable_lhs(lhs, self.strict) || lhs == Lhs::Destruct))
             {
                 self.pop_lazy_scope(scope);
                 return Ok(false);
