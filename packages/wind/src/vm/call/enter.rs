@@ -32,18 +32,23 @@ fn try_forward_method(
     argc: u8,
     resume_pc: u32,
 ) -> Option<Resume> {
-    if Some(callee) == vm.intrinsics.function_call && argc <= 2 {
-        let recv_id = receiver.as_object()?;
-        let &[_, word] = vm.heap.cells.get(recv_id.raw() as usize + 1)?;
-        if (word >> 16) & 0xFF == ObjectKind::Closure as u64 {
-            return push_fn_call_fast(vm, a, argc, resume_pc).into_option();
-        }
+    let is_call = Some(callee) == vm.intrinsics.function_call;
+    if !is_call && Some(callee) != vm.intrinsics.function_apply {
         return None;
     }
-    if Some(callee) == vm.intrinsics.function_apply {
-        return push_apply_fast_packed(vm, a, argc, resume_pc).into_option();
+    let recv_id = receiver.as_object()?;
+    let &[payload, word] = vm.heap.cells.get(recv_id.raw() as usize + 1)?;
+    if (word >> 16) & 0xFF != ObjectKind::Closure as u64
+        || (word as u16) & (FLAG_CTOR | FLAG_BOUND) != 0
+    {
+        return None;
     }
-    None
+    let site = u64::from(a) | (u64::from(argc) << 8) | (u64::from(resume_pc) << 32);
+    if is_call {
+        push_fn_call_fast(vm, recv_id.raw(), payload, site).into_option()
+    } else {
+        push_apply_fast(vm, recv_id.raw(), payload, site).into_option()
+    }
 }
 
 /// Pushes a plain JS closure frame when the callee needs no cold state, and tells the loop where
@@ -92,7 +97,7 @@ pub(crate) fn push_closure_fast<const METHOD: bool>(
     };
     let marks = word as u16;
     if marks & (FLAG_CTOR | FLAG_BOUND) != 0 {
-        if METHOD || marks & FLAG_CTOR != 0 {
+        if marks & FLAG_CTOR != 0 {
             return FastCall::Other(0);
         }
         return match push_bound_fast(vm, index, caller_base, a, argc, resume_pc).into_option() {
@@ -121,11 +126,37 @@ slot_dispatch! {
         push_fn_call_fast_slot,
         push_fn_call_fast_slow,
         push_fn_call_fast_body
-    )(vm: &mut Vm, a: u8, argc: u8, resume_pc: u32) -> PackedResume
+    )(vm: &mut Vm, target_raw: u32, payload: u64, site: u64) -> PackedResume
+}
+
+#[inline(never)]
+fn shift_call_args(vm: &mut Vm, base: usize, argc: u8, this: Value) {
+    let count = usize::from(argc - 1);
+    if count == 2 {
+        vm.regs[base + 1] = vm.regs[base + 2];
+        vm.regs[base + 2] = vm.regs[base + 3];
+    } else if count == 3 {
+        vm.regs[base + 1] = vm.regs[base + 2];
+        vm.regs[base + 2] = vm.regs[base + 3];
+        vm.regs[base + 3] = vm.regs[base + 4];
+    } else {
+        vm.regs
+            .copy_within(base + 2..base + 1 + usize::from(argc), base + 1);
+    }
+    vm.regs[base] = this;
 }
 
 #[inline(always)]
-fn push_fn_call_fast_body(vm: &mut Vm, a: u8, argc: u8, resume_pc: u32) -> PackedResume {
+fn push_fn_call_fast_body(vm: &mut Vm, target_raw: u32, payload: u64, site: u64) -> PackedResume {
+    let a = site as u8;
+    let argc = (site >> 8) as u8;
+    let resume_pc = (site >> 32) as u32;
+    let Some(target_id) = ObjectId::from_raw(target_raw) else {
+        return PackedResume::NONE;
+    };
+    let Some(chunk) = core::num::NonZeroU32::new((payload >> 32) as u32).map(ChunkId::new) else {
+        return PackedResume::NONE;
+    };
     let limit = vm.heap.call_limit();
     let depth = vm.frames.len();
     let Some(caller) = vm.frames.last() else {
@@ -136,45 +167,49 @@ fn push_fn_call_fast_body(vm: &mut Vm, a: u8, argc: u8, resume_pc: u32) -> Packe
     }
     let caller_base = caller.reg_base() as usize;
     let base = caller_base + usize::from(a) + 1;
-    let (target_id, this, arg0) = {
-        let Some(regs) = vm.regs.get(base..base + 1 + usize::from(argc)) else {
-            return PackedResume::NONE;
-        };
-        let Some(target_id) = regs[0].as_object() else {
-            return PackedResume::NONE;
-        };
-        let this = if argc >= 1 { regs[1] } else { Value::UNDEFINED };
-        let arg0 = if argc == 2 { regs[2] } else { Value::UNDEFINED };
-        (target_id, this, arg0)
-    };
-    let Some((index, chunk, marks)) = closure_parts(vm, target_id) else {
-        return PackedResume::NONE;
-    };
-    if marks & (FLAG_CTOR | FLAG_BOUND) != 0 {
-        return PackedResume::NONE;
-    }
-    let Some(target) = target_cached(vm, target_id, index, chunk) else {
-        return PackedResume::NONE;
-    };
-    let this = if target.entry.has(Entry::CONVERTS_THIS) {
-        if this.is_nullish() {
-            let Some(global) = vm.global_object else {
+    let (this, arg0) = match argc {
+        0 => (Value::UNDEFINED, Value::UNDEFINED),
+        1 => {
+            let Some(&this) = vm.regs.get(base + 1) else {
                 return PackedResume::NONE;
             };
-            Value::from_object(global)
-        } else if this.is_object() {
-            this
-        } else {
-            return PackedResume::NONE;
+            (this, Value::UNDEFINED)
         }
-    } else {
-        this
+        2 => {
+            let Some(&[this, arg0]) = vm.regs.get(base + 1..base + 3) else {
+                return PackedResume::NONE;
+            };
+            (this, arg0)
+        }
+        3..=8 => {
+            if base + 1 + usize::from(argc) > vm.regs.len() {
+                return PackedResume::NONE;
+            }
+            (vm.regs[base + 1], Value::UNDEFINED)
+        }
+        _ => return PackedResume::NONE,
     };
-    if argc == 2 {
-        vm.regs[base + 1] = arg0;
+    let Some(target) = target_cached(vm, target_id, payload as u32, chunk) else {
+        return PackedResume::NONE;
+    };
+    let Some(this) = bound_this(vm, target.entry, this) else {
+        return PackedResume::NONE;
+    };
+    match argc {
+        0 | 1 => {
+            if let Some(slot) = vm.regs.get_mut(base) {
+                *slot = this;
+            }
+        }
+        2 => {
+            if let Some(dst) = vm.regs.get_mut(base..base + 2) {
+                dst[0] = this;
+                dst[1] = arg0;
+            }
+        }
+        _ => shift_call_args(vm, base, argc, this),
     }
-    vm.regs[base] = this;
-    if let Some(caller) = vm.frames.last_mut() {
+    if let Some(caller) = vm.frames.get_mut(depth - 1) {
         let len = super::super::slot::active_upvals_len();
         caller.set_pc_with_upvals_len(resume_pc, len);
     }
@@ -344,10 +379,25 @@ pub(super) fn push_call_more(
     true
 }
 
-/// Enters a plain closure through `Function.prototype.apply` without leaving `run_u32`.
-/// Returns the new frame's loop state, or `None` when the call must take the slow path.
-#[inline(never)]
-fn push_apply_fast_packed(vm: &mut Vm, a: u8, argc: u8, resume_pc: u32) -> PackedResume {
+slot_dispatch! {
+    fn push_apply_fast -> (
+        push_apply_fast_slot,
+        push_apply_fast_slow,
+        push_apply_fast_body
+    )(vm: &mut Vm, target_raw: u32, payload: u64, site: u64) -> PackedResume
+}
+
+#[inline(always)]
+fn push_apply_fast_body(vm: &mut Vm, target_raw: u32, payload: u64, site: u64) -> PackedResume {
+    let a = site as u8;
+    let argc = (site >> 8) as u8;
+    let resume_pc = (site >> 32) as u32;
+    let Some(target_id) = ObjectId::from_raw(target_raw) else {
+        return PackedResume::NONE;
+    };
+    let Some(chunk) = core::num::NonZeroU32::new((payload >> 32) as u32).map(ChunkId::new) else {
+        return PackedResume::NONE;
+    };
     let limit = vm.heap.call_limit();
     let depth = vm.frames.len();
     let Some(caller) = vm.frames.last() else {
@@ -357,52 +407,43 @@ fn push_apply_fast_packed(vm: &mut Vm, a: u8, argc: u8, resume_pc: u32) -> Packe
         return PackedResume::NONE;
     }
     let caller_base = caller.reg_base() as usize;
-    let window = caller_base + usize::from(a);
-    let Some(target_id) = vm.regs.get(window + 1).and_then(|v| v.as_object()) else {
-        return PackedResume::NONE;
+    let base = caller_base + usize::from(a) + 1;
+    let (this, list) = match argc {
+        0 => (Value::UNDEFINED, Value::UNDEFINED),
+        1 => {
+            let Some(&this) = vm.regs.get(base + 1) else {
+                return PackedResume::NONE;
+            };
+            (this, Value::UNDEFINED)
+        }
+        _ => {
+            let Some(&[this, list]) = vm.regs.get(base + 1..base + 3) else {
+                return PackedResume::NONE;
+            };
+            (this, list)
+        }
     };
-    let Some((target_index, chunk, marks)) = closure_parts(vm, target_id) else {
-        return PackedResume::NONE;
-    };
-    if marks & (FLAG_CTOR | FLAG_BOUND) != 0 {
-        return PackedResume::NONE;
-    }
-    let Some(target) = target_cached(vm, target_id, target_index, chunk) else {
+    let Some(target) = target_cached(vm, target_id, payload as u32, chunk) else {
         return PackedResume::NONE;
     };
     if target.entry.has(Entry::ASYNC_SYNC) {
         return PackedResume::NONE;
     }
-    let this = if argc == 0 {
-        Value::UNDEFINED
-    } else {
-        let Some(&v) = vm.regs.get(window + 2) else {
-            return PackedResume::NONE;
-        };
-        v
-    };
     let Some(this) = bound_this(vm, target.entry, this) else {
         return PackedResume::NONE;
     };
-    let args = if argc < 2 {
+    let args = if list.is_nullish() {
         ApplyArgs::Zero
     } else {
-        let Some(&list) = vm.regs.get(window + 3) else {
+        let Some(args) = read_apply_args(vm, list) else {
             return PackedResume::NONE;
         };
-        if list.is_nullish() {
-            ApplyArgs::Zero
-        } else {
-            let Some(args) = read_apply_args(vm, list) else {
-                return PackedResume::NONE;
-            };
-            args
-        }
+        args
     };
     let count = args.len();
-    let base = window + 1;
-    if let Some(caller) = vm.frames.last_mut() {
-        caller.set_pc(resume_pc);
+    if let Some(caller) = vm.frames.get_mut(depth - 1) {
+        let len = super::super::slot::active_upvals_len();
+        caller.set_pc_with_upvals_len(resume_pc, len);
     }
     let place = Place {
         ret_dst: u16::from(a),
@@ -417,11 +458,12 @@ fn push_apply_fast_packed(vm: &mut Vm, a: u8, argc: u8, resume_pc: u32) -> Packe
 #[inline(always)]
 fn read_apply_args(vm: &Vm, list: Value) -> Option<ApplyArgs> {
     let id = list.as_object()?;
-    let header = vm.heap.header(id);
-    if header.kind != ObjectKind::Array || header.shape != ShapeId::DENSE_ARRAY {
+    let (word0, word1, word3) = vm.heap.array_header_words(id)?;
+    if ((word3 >> 16) & 0xFF) != ObjectKind::Array as u64 || word0 as u32 != ShapeId::DENSE_ARRAY.0
+    {
         return None;
     }
-    let Some(elements) = header.elements else {
+    let Some(elements) = ElementsId::from_raw(word1 as u32) else {
         return Some(ApplyArgs::Zero);
     };
     match vm.heap.elements.get(elements)? {

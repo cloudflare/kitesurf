@@ -11,8 +11,8 @@ pub(crate) mod call_text;
 mod collect;
 pub(crate) use call::{
     Callback, bound_function, call_reaction_handler, call_reaction_handler_slot, closure_payload,
-    fast_prototype, is_bound_value, mark_shortcuts, replace_in_loop, sort_in_loop,
-    unwind_bound_chain, with_callback, with_microtask_drain,
+    fast_prototype, is_bound_value, mark_shortcuts, raise_regexp_error, replace_in_loop,
+    sort_in_loop, unwind_bound_chain, with_callback, with_microtask_drain,
 };
 pub(crate) use call::instance::class_for_create;
 pub(crate) use call_cold::BOUND_CHUNK_FLAG;

@@ -165,7 +165,6 @@ pub fn install_regexp_builtins_core(vm: &mut Vm) {
 fn install_into_vm(vm: &mut Vm) -> R<()> {
     let proto = match vm.intrinsics.regexp_proto { Some(p) => p, None => { let p = alloc_proto(vm, vm.intrinsics.object_proto); vm.intrinsics.regexp_proto = Some(p); p } };
     vm.root_temp(V::from_object(proto));
-    ensure_dict(vm, proto);
     add_getter(vm, proto, "source", regexp_source_get);
     add_getter(vm, proto, "flags", regexp_flags_get);
     for &(name, func) in FLAG_GETTERS { add_getter(vm, proto, name, func); }
@@ -210,10 +209,17 @@ fn dict_put(vm: &mut Vm, id: Oid, name: &str, flags: PFlags, value: V) {
 
 #[optimize(size)]
 fn dict_put_atom(vm: &mut Vm, id: Oid, atom: Atom, flags: PFlags, value: V) {
-    let raw = vm.heap.header(id).aux;
-    if let Some(mut dict) = vm.heap.dicts.get_raw_mut(raw) {
-        dict.insert(atom, flags, value, V::UNDEFINED);
+    let base = vm.enter_roots();
+    vm.root_temp(V::from_object(id));
+    vm.root_temp(value);
+    if !crate::vm::property::store_in_shape(vm, id, atom, flags, value, V::UNDEFINED) {
+        ensure_dict(vm, id);
+        let raw = vm.heap.header(id).aux;
+        if let Some(mut dict) = vm.heap.dicts.get_raw_mut(raw) {
+            dict.insert(atom, flags, value, V::UNDEFINED);
+        }
     }
+    vm.exit_roots(base);
 }
 
 #[rustfmt::skip]

@@ -294,15 +294,12 @@ fn regexp_packed_inner(
     pcs: u64,
 ) -> u64 {
     let is_test = shortcut != Shortcut::REGEXP_EXEC;
-    match regexp::exec_or_test_shortcut(vm, this, first, is_test) {
-        Ok(value) => value.to_bits(),
-        Err(error) => raise_regexp_error(vm, pcs, error),
-    }
+    regexp::exec_or_test_shortcut(vm, this, first, is_test, pcs)
 }
 
 #[cold]
 #[inline(never)]
-fn raise_regexp_error(vm: &mut Vm, pcs: u64, error: crate::error::JsError) -> u64 {
+pub(crate) fn raise_regexp_error(vm: &mut Vm, pcs: u64, error: crate::error::JsError) -> u64 {
     let instr_pc = pcs as u32;
     let resume_pc = (pcs >> 32) as u32;
     super::super::store_pc(vm, resume_pc);

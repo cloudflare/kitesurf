@@ -28,15 +28,7 @@ enum Span {
 }
 
 fn dict_value(vm: &Vm, id: Oid, atom: Atom) -> Option<V> {
-    let header = vm.heap.header(id);
-    if header.shape != ShapeId::DICT {
-        return None;
-    }
-    vm.heap
-        .dicts
-        .get_raw(header.aux)?
-        .get(atom)
-        .map(|entry| entry.value)
+    crate::builtins::object::own_entry(vm, id, atom).map(|entry| entry.value)
 }
 
 pub(super) fn hidden_get(vm: &mut Vm, id: Oid, key: &str) -> Option<V> {
@@ -276,6 +268,7 @@ fn write_slots(
     }
 }
 
+#[inline(always)]
 pub(super) fn record_match_only(vm: &mut Vm, input: Sid, start: u32, end: u32) {
     let Some(elements) = state_elements(vm) else {
         return;

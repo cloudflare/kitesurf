@@ -79,7 +79,7 @@ fn protocol_slow(vm: &mut Vm, proto: Oid, epoch: u32) -> RegExpProtocol {
     .chain(FLAG_GETTERS.iter().copied())
     .all(|(name, func)| {
         let atom = vm.atoms.intern(name);
-        let entry = dict_of(vm, proto).and_then(|dict| dict.get(atom));
+        let entry = crate::builtins::object::own_entry(vm, proto, atom);
         entry.is_some_and(|entry| {
             (name != "exec" || !entry.flags.is_accessor()) && is_native(vm, entry.value, func)
         })
@@ -87,16 +87,14 @@ fn protocol_slow(vm: &mut Vm, proto: Oid, epoch: u32) -> RegExpProtocol {
     let test_atom = vm.atoms.intern("test");
     let has_symbol = |proto: Oid, symbol: SymbolId, func: NFn| {
         let atom = Atom::from_symbol(symbol);
-        dict_of(vm, proto)
-            .and_then(|dict| dict.get(atom))
+        crate::builtins::object::own_entry(vm, proto, atom)
             .is_some_and(|entry| !entry.flags.is_accessor() && is_native(vm, entry.value, func))
     };
     let mut bits = 0u8;
     if exec {
         bits |= RegExpProtocol::EXEC;
     }
-    if dict_of(vm, proto)
-        .and_then(|dict| dict.get(test_atom))
+    if crate::builtins::object::own_entry(vm, proto, test_atom)
         .is_some_and(|entry| !entry.flags.is_accessor() && is_native(vm, entry.value, regexp_test))
     {
         bits |= RegExpProtocol::TEST;

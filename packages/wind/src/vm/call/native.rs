@@ -906,7 +906,7 @@ fn extreme(first: Value, second: Value, smaller: bool) -> Value {
 
 mod data_view;
 mod date_string;
-pub(crate) use date_string::{fast_getter_kind, run_fast_getter};
+pub(crate) use date_string::{fast_getter_kind, raise_regexp_error, run_fast_getter};
 
 /// A proxy is an array if its target is one, and only the host knows about its own objects.
 /// Both can also throw, which `Value::EMPTY` leaves to the function itself.

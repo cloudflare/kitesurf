@@ -6,7 +6,7 @@
 //! The specification tries a sticky copy of the RegExp at every index. A search finds the same
 //! first index where it matches, so one pass over the matches gives the same pieces.
 
-use super::plain::{PlainRx, dict_of, is_native, plain_rx};
+use super::plain::{PlainRx, is_native, plain_rx};
 use super::*;
 use crate::heap::RegExpProtocol;
 
@@ -75,7 +75,7 @@ fn species_is_builtin(vm: &mut Vm) -> bool {
     let Some(proto) = vm.intrinsics.regexp_proto else {
         return false;
     };
-    let entry = dict_of(vm, proto).and_then(|dict| dict.get(constructor));
+    let entry = crate::builtins::object::own_entry(vm, proto, constructor);
     let Some(ctor) = entry
         .filter(|entry| !entry.flags.is_accessor())
         .map(|entry| entry.value)
@@ -86,7 +86,7 @@ fn species_is_builtin(vm: &mut Vm) -> bool {
     is_native(vm, ctor, regexp_ctor)
         && ctor
             .as_object()
-            .and_then(|id| dict_of(vm, id)?.get(species))
+            .and_then(|id| crate::builtins::object::own_entry(vm, id, species))
             .is_some_and(|entry| is_species_getter(vm, entry.value))
 }
 

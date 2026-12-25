@@ -291,22 +291,75 @@ fn exec_shortcut_slow(
     Ok(out.unwrap_or(V::EMPTY))
 }
 
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn exec_shortcut_slow_packed(
+    vm: &mut Vm,
+    id: Oid,
+    input: Sid,
+    flags: Flags,
+    raw_li: V,
+    start: u32,
+    tracked: bool,
+    is_test: bool,
+    intrinsic_proto: bool,
+    pcs: u64,
+) -> u64 {
+    match exec_shortcut_slow(
+        vm,
+        id,
+        input,
+        flags,
+        raw_li,
+        start,
+        tracked,
+        is_test,
+        intrinsic_proto,
+    ) {
+        Ok(value) => value.to_bits(),
+        Err(error) => crate::vm::raise_regexp_error(vm, pcs, error),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn charge_or_exhaust_regexp(vm: &mut Vm, exhausted: bool, pcs: u64) -> Option<u64> {
+    if exhausted {
+        let error = vm.exhaust_fuel();
+        return Some(crate::vm::raise_regexp_error(vm, pcs, error));
+    }
+    let used = engine::last_ascii_steps();
+    if (used != 0 || vm.fuel == 0)
+        && let Err(error) = vm.charge_regex_work(used)
+    {
+        return Some(crate::vm::raise_regexp_error(vm, pcs, error));
+    }
+    None
+}
+
 /// Fast path for `RegExp.prototype.exec` and `RegExp.prototype.test` from `regexp_packed`.
 /// Reads header and `lastIndex` in one slice and runs cached ASCII matches without closures.
 #[inline(always)]
-pub(crate) fn exec_or_test_shortcut(vm: &mut Vm, rx: V, input_val: V, is_test: bool) -> R<V> {
+pub(crate) fn exec_or_test_shortcut(
+    vm: &mut Vm,
+    rx: V,
+    input_val: V,
+    is_test: bool,
+    pcs: u64,
+) -> u64 {
     let Some(input) = input_val.as_string() else {
-        return Ok(V::EMPTY);
+        return V::EMPTY.to_bits();
     };
     let Some(head) = fast_rx_head(vm, rx) else {
-        return Ok(V::EMPTY);
+        return V::EMPTY.to_bits();
     };
     if is_test && (!head.intrinsic_proto || !plain::protocol(vm).has(RegExpProtocol::EXEC)) {
-        return Ok(V::EMPTY);
+        return V::EMPTY.to_bits();
     }
     let tracked = head.flags.0 & (Flags::GLOBAL | Flags::STICKY) != 0;
     let Some(start) = decode_start(head.raw_li, tracked) else {
-        return Ok(V::EMPTY);
+        return V::EMPTY.to_bits();
     };
     let (id, raw_li, flags, compiled, intrinsic_proto) = (
         head.id,
@@ -316,7 +369,7 @@ pub(crate) fn exec_or_test_shortcut(vm: &mut Vm, rx: V, input_val: V, is_test: b
         head.intrinsic_proto,
     );
     let Some(text) = vm.heap.strings.fast_ascii_str(input) else {
-        return exec_shortcut_slow(
+        return exec_shortcut_slow_packed(
             vm,
             id,
             input,
@@ -326,19 +379,24 @@ pub(crate) fn exec_or_test_shortcut(vm: &mut Vm, rx: V, input_val: V, is_test: b
             tracked,
             is_test,
             intrinsic_proto,
+            pcs,
         );
     };
     if start as usize > text.len() {
         if tracked {
             plain::store_inline_li(vm, id, raw_li, 0);
         }
-        return Ok(if is_test { FALSE } else { V::NULL });
+        return if is_test {
+            FALSE.to_bits()
+        } else {
+            V::NULL.to_bits()
+        };
     }
-    let mut budget = vm.regex_work_budget();
+    let limit = vm.regex_work_budget();
     let mut single_raw = NO_SINGLE;
     let res = if compiled.stamp != 0 {
         let handle = u64::from(compiled.slot) | (u64::from(compiled.stamp) << 32);
-        let res = engine::exec_ascii_cached(handle, text, start, &mut budget);
+        let res = engine::exec_ascii_cached(handle, text, start, limit);
         if !is_test {
             single_raw = single_ascii_match(text, res);
         }
@@ -349,12 +407,12 @@ pub(crate) fn exec_or_test_shortcut(vm: &mut Vm, rx: V, input_val: V, is_test: b
     let res = if res == engine::ASCII_HANDLE_MISS {
         let handle = engine::resolve_handle(vm, id, flags);
         if handle == 0 {
-            return Ok(V::EMPTY);
+            return V::EMPTY.to_bits();
         }
         let Some(text) = vm.heap.strings.fast_ascii_str(input) else {
-            return Ok(V::EMPTY);
+            return V::EMPTY.to_bits();
         };
-        let res = engine::exec_ascii_cached(handle, text, start, &mut budget);
+        let res = engine::exec_ascii_cached(handle, text, start, limit);
         if !is_test {
             single_raw = single_ascii_match(text, res);
         }
@@ -363,19 +421,22 @@ pub(crate) fn exec_or_test_shortcut(vm: &mut Vm, rx: V, input_val: V, is_test: b
         res
     };
     if res == engine::ASCII_FALLBACK {
-        return Ok(V::EMPTY);
+        return V::EMPTY.to_bits();
     }
-    if res == engine::ASCII_EXHAUSTED {
-        return Err(vm.exhaust_fuel());
-    }
-    if vm.fuel != u64::MAX && (budget != 0 || vm.fuel == 0) {
-        vm.charge_regex_work(budget)?;
+    if (res == engine::ASCII_EXHAUSTED || vm.fuel != u64::MAX)
+        && let Some(err_bits) = charge_or_exhaust_regexp(vm, res == engine::ASCII_EXHAUSTED, pcs)
+    {
+        return err_bits;
     }
     if res == engine::ASCII_NO_MATCH {
         if tracked {
             plain::store_inline_li(vm, id, raw_li, 0);
         }
-        return Ok(if is_test { FALSE } else { V::NULL });
+        return if is_test {
+            FALSE.to_bits()
+        } else {
+            V::NULL.to_bits()
+        };
     }
     let packed = res & !engine::ASCII_HAS_CAPTURES;
     let m_end = (packed >> 32) as u32;
@@ -383,21 +444,21 @@ pub(crate) fn exec_or_test_shortcut(vm: &mut Vm, rx: V, input_val: V, is_test: b
         plain::store_inline_li(vm, id, raw_li, m_end);
     }
     if res & engine::ASCII_HAS_CAPTURES != 0 {
-        return Ok(if is_test {
-            finish_test_captures(vm, input, packed)
+        return if is_test {
+            finish_test_captures(vm, input, packed).to_bits()
         } else {
-            finish_exec_captures(vm, input, packed, intrinsic_proto)
-        });
+            finish_exec_captures(vm, input, packed, intrinsic_proto).to_bits()
+        };
     }
     let m_start = packed as u32;
     if is_test {
         legacy::record_match_only(vm, input, m_start, m_end);
-        return Ok(TRUE);
+        return TRUE.to_bits();
     }
     if intrinsic_proto {
         legacy::record_match_only(vm, input, m_start, m_end);
     }
-    Ok(build_match_array_0(vm, input, packed, single_raw))
+    build_match_array_0(vm, input, packed, single_raw).to_bits()
 }
 
 #[inline(never)]
@@ -413,17 +474,19 @@ pub(crate) fn test_literal_direct(vm: &mut Vm, source: Sid, flags_bits: u16, inp
     let Some(text) = vm.heap.strings.fast_ascii_str(input) else {
         return V::EMPTY;
     };
-    let mut budget = vm.regex_work_budget();
-    let res = engine::exec_ascii_cached(handle, text, 0, &mut budget);
+    let limit = vm.regex_work_budget();
+    let res = engine::exec_ascii_cached(handle, text, 0, limit);
     if res == engine::ASCII_FALLBACK
         || res == engine::ASCII_HANDLE_MISS
         || res == engine::ASCII_EXHAUSTED
     {
         return V::EMPTY;
     }
-    if vm.fuel != u64::MAX && (budget != 0 || vm.fuel == 0) && vm.charge_regex_work(budget).is_err()
-    {
-        return V::EMPTY;
+    if vm.fuel != u64::MAX {
+        let used = engine::last_ascii_steps();
+        if (used != 0 || vm.fuel == 0) && vm.charge_regex_work(used).is_err() {
+            return V::EMPTY;
+        }
     }
     if res == engine::ASCII_NO_MATCH {
         return FALSE;
@@ -769,5 +832,55 @@ mod tests {
             assert_eq!(engine.eval_script(r#"spin("hello5")"#).expect("spin"), "10");
             assert_eq!(total(Event::BuiltinCall) - before, 0);
         }
+    }
+
+    #[test]
+    fn regexp_prototype_shaped_and_patches_match_v8() {
+        let mut engine = Engine::new().expect("engine");
+        let regexp_proto = engine
+            .realm()
+            .vm
+            .intrinsics
+            .regexp_proto
+            .expect("regexp proto");
+        assert!(engine.realm().vm.heap.shape_of(regexp_proto).is_dynamic());
+        let source = r#"(() => {
+            const out = [];
+            const r = /hello\d/;
+            let hits = 0;
+            for (let i = 0; i < 5; i++) if (r.test("hello5")) hits++;
+            out.push(hits);
+            out.push(RegExp.lastMatch + ":" + RegExp.input);
+            const rc = /(abc)(\d)/;
+            const m = rc.exec("abc7");
+            out.push(m[0] + ":" + RegExp.$1 + ":" + RegExp.$2);
+            const origExec = RegExp.prototype.exec;
+            RegExp.prototype.exec = function () { return null; };
+            const patchedExec = /hello5/.test("hello5");
+            RegExp.prototype.exec = origExec;
+            const restoredExec = /hello5/.test("hello5");
+            out.push(patchedExec, restoredExec);
+            const origMatch = RegExp.prototype[Symbol.match];
+            RegExp.prototype[Symbol.match] = function () { return "M"; };
+            const patchedMatch = "hello5".match(/hello\d/);
+            RegExp.prototype[Symbol.match] = origMatch;
+            out.push(patchedMatch);
+            const origSplit = RegExp.prototype[Symbol.split];
+            RegExp.prototype[Symbol.split] = function () { return "S"; };
+            const patchedSplit = "a,b".split(/,/);
+            RegExp.prototype[Symbol.split] = origSplit;
+            out.push(patchedSplit);
+            const flagsDesc = Object.getOwnPropertyDescriptor(RegExp.prototype, "flags");
+            Object.defineProperty(RegExp.prototype, "flags", { value: "z", configurable: true });
+            const patchedFlags = /a/.flags;
+            Object.defineProperty(RegExp.prototype, "flags", flagsDesc);
+            const restoredFlags = /a/gi.flags;
+            out.push(patchedFlags, restoredFlags);
+            return out.join("|");
+        })()"#;
+        assert_eq!(
+            engine.eval_script(source).expect("regexp proto patches"),
+            "5|hello5:hello5|abc7:abc:7|false|true|M|S|z|gi"
+        );
     }
 }
