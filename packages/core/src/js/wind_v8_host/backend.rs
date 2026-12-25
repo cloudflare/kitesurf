@@ -31,6 +31,15 @@ pub(super) fn enter_crossing<'a>(
     VmSwap::enter(vm, shared.clone()).ok_or_else(crossing_error)
 }
 
+thread_local! {
+    /// Whether local time is UTC, which holds on Cloudflare. The zone is fixed when the isolate
+    /// starts. A per-page zone override has to be checked before this.
+    static LOCAL_TIME_IS_UTC: bool = {
+        let epoch = js_sys::Date::new(&JsValue::from_f64(0.0));
+        String::from(epoch.to_string()).ends_with("(Coordinated Universal Time)")
+    };
+}
+
 /// Per-realm V8 host implementation over the shared handle table.
 pub(crate) struct V8Host {
     shared: SharedRef,
@@ -996,6 +1005,9 @@ impl V8HostCallbacks for V8Host {
     }
 
     fn local_tz_offset_ms(&self, utc_ms: f64) -> i32 {
+        if LOCAL_TIME_IS_UTC.with(|utc| *utc) {
+            return 0;
+        }
         let date = js_sys::Date::new(&JsValue::from_f64(utc_ms));
         (-date.get_timezone_offset() * 60_000.0) as i32
     }
