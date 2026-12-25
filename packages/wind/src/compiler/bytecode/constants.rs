@@ -8,11 +8,12 @@
 use super::ChunkArena;
 use crate::compiler::expr::unwrap_paren;
 use crate::heap::ElementsKind;
-use crate::parser::ast::{ArrayElem, AstArena, ExprId, ExprKind, UnaryOp};
+use crate::parser::ast::{ArrayElem, AstArena, ExprId, ExprKind, StrId, UnaryOp};
 use crate::value::{ChunkId, Value};
 
 /// Packed primitive array literal stored on a chunk and copied on each evaluation.
-/// Only non-GC primitives appear in `Values`, so the collector never scans this table.
+/// `Values` holds numbers, null, booleans, undefined and strings. Every string is also in the
+/// chunk's constants, so the collector marks it there and swap keeps it as a root.
 #[derive(Clone, Debug)]
 pub enum ConstArray {
     I32(Box<[i32]>),
@@ -65,6 +66,9 @@ impl ConstArray {
             return !value.as_f64_unchecked().is_nan()
                 || value.to_bits() == crate::value::CANON_NAN;
         }
+        if value.is_string() {
+            return value.to_bits() >> 32 == crate::value::TAG_STRING >> 32;
+        }
         value.is_i32() || value.is_null() || value.is_undefined() || value.is_bool()
     }
 
@@ -94,14 +98,18 @@ pub(crate) const CONST_ARRAY_MIN_LEN: usize = 4;
 /// Packs a side-effect-free primitive literal slice into a chunk constant array.
 /// Two passes reject mixed expressions without allocating and size the output once.
 #[optimize(size)]
-pub(crate) fn pack_const_array(arena: &AstArena, items: &[ArrayElem]) -> Option<ConstArray> {
+pub(crate) fn pack_const_array(
+    arena: &AstArena,
+    items: &[ArrayElem],
+    mut string_value: impl FnMut(StrId) -> Value,
+) -> Option<ConstArray> {
     let mut all_i32 = true;
     let mut all_num = true;
     for item in items {
         let ArrayElem::Expr(id) = *item else {
             return None;
         };
-        let value = const_array_value(arena, id)?;
+        let value = const_array_value(arena, id, &mut |_| Value::UNDEFINED)?;
         if !value.is_i32() {
             all_i32 = false;
             if !value.is_f64() {
@@ -115,7 +123,7 @@ pub(crate) fn pack_const_array(arena: &AstArena, items: &[ArrayElem]) -> Option<
             let ArrayElem::Expr(id) = *item else {
                 return None;
             };
-            out.push(const_array_value(arena, id)?.as_i32_unchecked());
+            out.push(const_array_value(arena, id, &mut string_value)?.as_i32_unchecked());
         }
         return Some(ConstArray::I32(out.into_boxed_slice()));
     }
@@ -125,7 +133,7 @@ pub(crate) fn pack_const_array(arena: &AstArena, items: &[ArrayElem]) -> Option<
             let ArrayElem::Expr(id) = *item else {
                 return None;
             };
-            out.push(const_array_value(arena, id)?.as_number_unchecked());
+            out.push(const_array_value(arena, id, &mut string_value)?.as_number_unchecked());
         }
         return Some(ConstArray::F64(out.into_boxed_slice()));
     }
@@ -134,15 +142,20 @@ pub(crate) fn pack_const_array(arena: &AstArena, items: &[ArrayElem]) -> Option<
         let ArrayElem::Expr(id) = *item else {
             return None;
         };
-        out.push(const_array_value(arena, id)?);
+        out.push(const_array_value(arena, id, &mut string_value)?);
     }
     Some(ConstArray::Values(out.into_boxed_slice()))
 }
 
-fn const_array_value(arena: &AstArena, expr: ExprId) -> Option<Value> {
+fn const_array_value(
+    arena: &AstArena,
+    expr: ExprId,
+    string_value: &mut impl FnMut(StrId) -> Value,
+) -> Option<Value> {
     let id = unwrap_paren(arena, expr);
     match arena.expr(id).kind {
         ExprKind::Number(number) => Some(Value::from_number(number)),
+        ExprKind::String(text) => Some(string_value(text)),
         ExprKind::Null => Some(Value::NULL),
         ExprKind::Boolean(value) => Some(if value { Value::TRUE } else { Value::FALSE }),
         ExprKind::Unary { op, arg } => const_array_unary(arena, op, arg),

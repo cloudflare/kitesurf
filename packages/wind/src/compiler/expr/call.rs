@@ -211,13 +211,23 @@ impl<'a> Compiler<'a> {
         }
         if items.len() >= CONST_ARRAY_MIN_LEN
             && items.len() <= crate::builtins::MAX_DENSE_ARRAY_LEN as usize
-            && let Some(const_array) = pack_const_array(arena, items)
         {
-            let index = self.ctx().const_arrays.len();
-            if let Ok(index) = u32::try_from(index) {
-                self.ctx_mut().const_arrays.push(const_array);
-                self.emit_ext(ExtOp::NewConstArray, u16::from(dst), index, span);
-                return Ok(());
+            let strings = self.strings;
+            let packed = pack_const_array(arena, items, &mut |id| {
+                self.string_const_value(strings.units(id))
+            });
+            if let Some(const_array) = packed {
+                if let ConstArray::Values(values) = &const_array {
+                    for &value in values.iter().filter(|value| value.is_string()) {
+                        self.intern_const(value)?;
+                    }
+                }
+                let index = self.ctx().const_arrays.len();
+                if let Ok(index) = u32::try_from(index) {
+                    self.ctx_mut().const_arrays.push(const_array);
+                    self.emit_ext(ExtOp::NewConstArray, u16::from(dst), index, span);
+                    return Ok(());
+                }
             }
         }
         let used = usize::from(self.ctx().locals_next + self.ctx().temp_live);
