@@ -75,7 +75,7 @@ fn decode_start(raw_li: V, tracked: bool) -> Option<u32> {
 }
 
 #[inline(always)]
-fn single_ascii_match(text: &str, res: u64) -> u32 {
+fn single_ascii_match(text: crate::string::AsciiSlice<'_>, res: u64) -> u32 {
     if res & engine::ASCII_HAS_CAPTURES != 0 {
         return NO_SINGLE;
     }
@@ -368,7 +368,7 @@ pub(crate) fn exec_or_test_shortcut(
         head.compiled,
         head.intrinsic_proto,
     );
-    let Some(text) = vm.heap.strings.fast_ascii_str(input) else {
+    let Some(text) = vm.heap.strings.fast_ascii_bytes(input) else {
         return exec_shortcut_slow_packed(
             vm,
             id,
@@ -409,7 +409,7 @@ pub(crate) fn exec_or_test_shortcut(
         if handle == 0 {
             return V::EMPTY.to_bits();
         }
-        let Some(text) = vm.heap.strings.fast_ascii_str(input) else {
+        let Some(text) = vm.heap.strings.fast_ascii_bytes(input) else {
             return V::EMPTY.to_bits();
         };
         let res = engine::exec_ascii_cached(handle, text, start, limit);
@@ -471,7 +471,7 @@ pub(crate) fn test_literal_direct(vm: &mut Vm, source: Sid, flags_bits: u16, inp
     if handle == 0 {
         return V::EMPTY;
     }
-    let Some(text) = vm.heap.strings.fast_ascii_str(input) else {
+    let Some(text) = vm.heap.strings.fast_ascii_bytes(input) else {
         return V::EMPTY;
     };
     let limit = vm.regex_work_budget();

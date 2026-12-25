@@ -251,7 +251,7 @@ impl CompiledRegExp {
             start = text.character_start(start);
         }
         let len = match text {
-            TextView::Ascii(text) => text.len(),
+            TextView::Ascii(ascii) => ascii.len(),
             TextView::Wide(units) => units.len(),
         };
         if start > len {
@@ -259,7 +259,9 @@ impl CompiledRegExp {
         }
         let re = &self.regex;
         steps.run(|budget| match text {
-            TextView::Ascii(text) => re.find_from_ascii_with_scratch(text, start, budget, scratch),
+            TextView::Ascii(ascii) => {
+                re.find_from_ascii_bytes_with_scratch(ascii.as_bytes(), start, budget, scratch)
+            }
             TextView::Wide(units) if self.unicode_input() => {
                 re.find_from_utf16_with_scratch(units, start, budget, scratch)
             }
