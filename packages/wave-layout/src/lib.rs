@@ -1719,6 +1719,7 @@ impl LayoutEngine {
             None
         };
         let mut reuse = None;
+        let mut total_reshaped = 0usize;
         if let Some(mut cache) = cached {
             let mut candidates = Vec::new();
             let mut cut_columns = FxHashSet::default();
@@ -1750,6 +1751,7 @@ impl LayoutEngine {
             if reshaped == 0 {
                 return 0;
             }
+            total_reshaped = reshaped;
             reuse = Some(cache);
         }
         let mut cut_columns = FxHashSet::default();
@@ -1761,7 +1763,7 @@ impl LayoutEngine {
             if !skipped {
                 self.shaped_view = Some(view);
             }
-            return 0;
+            return total_reshaped;
         }
         self.shaped_view = None;
         let (reshaped, is_valid, pending) =
@@ -1778,7 +1780,7 @@ impl LayoutEngine {
                 self.shaped_view = Some(view);
             }
         }
-        reshaped
+        total_reshaped + reshaped
     }
 
     /// Drop giant reshapes from `candidates`, telling whether one was dropped.
@@ -2491,6 +2493,8 @@ impl LayoutEngine {
             let second_row = if row_count > 1 { rows[1] } else { first_row };
             for &(lo, hi) in &ranges[..range_count] {
                 for entry in &cache.simple[lo..hi] {
+                    #[cfg(test)]
+                    crate::lookup_steps::record();
                     let near = intersects_range(entry.y, entry.height, first_row)
                         || intersects_range(entry.y, entry.height, second_row);
                     if !near {
