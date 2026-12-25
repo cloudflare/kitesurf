@@ -99,7 +99,8 @@ fn promise_costs_are_records_and_jobs_not_closures() {
     }
 }
 
-/// Plain `all`/`allSettled` on plain arrays allocate only the combinator record, one function.
+/// Plain `all`/`allSettled` on plain arrays allocate only the combinator record, one function,
+/// and `race` over values that have settled allocates none.
 /// Other combinators or non-plain inputs also create the resolving pair.
 #[test]
 fn combinators_create_no_functions_that_nobody_can_see() {
@@ -110,7 +111,7 @@ fn combinators_create_no_functions_that_nobody_can_see() {
         ("Promise.allSettled([done, i, done]);", 1),
         ("Promise.allSettled([done, no, i]);", 3),
         ("Promise.any([no, done]);", 3),
-        ("Promise.race([done, i]);", 2),
+        ("Promise.race([done, i]);", 0),
         ("Promise.all([own, done]);", 4),
         ("Promise.allSettled([own, done]);", 5),
         ("Promise.any([own, done]);", 4),

@@ -483,12 +483,14 @@ fn add_properties(
     Ok(())
 }
 
+/// Runs a combinator over a plain array of plain promises, without the iterator protocol.
+/// `None` is `race`, whose elements only have to settle the result promise.
 #[inline(never)]
 fn try_combine_plain_array(
     vm: &mut Vm,
     host: Host<'_>,
     items: Value,
-    kind: CombinatorKind,
+    kind: Option<CombinatorKind>,
     result_promise: ObjectId,
 ) -> bool {
     if !crate::vm::arrays_are_intact(vm) || !protocol::protocol_is_intact(vm) {
@@ -522,6 +524,9 @@ fn try_combine_plain_array(
             }
             let _ = vm.charge_work(NATIVE_WORK_PER_STEP);
         }
+        if kind.is_none() {
+            return true;
+        }
         let list = new_list_with_len(vm, 0);
         let _ = protocol::settle_target(
             vm,
@@ -545,15 +550,41 @@ fn try_combine_plain_array(
         return false;
     };
     for &item in slice {
-        if item.is_empty()
-            || (item.is_object() && !state::is_inline_plain_promise(vm, item, promise_proto))
-        {
+        if item.is_empty() {
+            return false;
+        }
+        let ok = if kind.is_some() {
+            !item.is_object() || state::is_inline_plain_promise(vm, item, promise_proto)
+        } else {
+            // A race settles its result once, so every item has to settle it at once.
+            state::settles_with_primitive(vm, item, promise_proto)
+        };
+        if !ok {
             return false;
         }
     }
     if vm.fuel != u64::MAX {
         let _ = vm.charge_work(work);
     }
+    let Some(kind) = kind else {
+        // Race: one reaction per item settles the result, as the resolving functions would.
+        let reaction = Reaction::Handlers {
+            on_fulfilled: None,
+            on_rejected: None,
+            target: ReactionTarget::Promise(result_promise),
+        };
+        for index in 0..len_u32 {
+            let Some(item) = vm.heap.elements.get_elem(elements_id, index) else {
+                break;
+            };
+            if let Some(id) = item.as_object() {
+                state::react_to(vm, host, id, reaction);
+            } else {
+                super::jobs::enqueue(vm, host, super::jobs::Job::react(reaction, Ok(item)));
+            }
+        }
+        return true;
+    };
     let values = new_list_with_len(vm, len);
     let record = functions::alloc(
         vm,
@@ -605,9 +636,13 @@ fn combine(
         let capability = protocol::new_capability(vm, host, ctor)?;
         let mut settle_target = capability.target;
         let outcome = (|| -> Result<(), Value> {
-            let atom = vm.atoms.intern("resolve");
-            let method =
-                get_property(vm, host, ctor, atom).map_err(|error| caught_value(vm, &error))?;
+            let method = match protocol::intrinsic_resolve(vm, ctor) {
+                Some(method) => method,
+                None => {
+                    let atom = vm.atoms.intern("resolve");
+                    get_property(vm, host, ctor, atom).map_err(|error| caught_value(vm, &error))?
+                }
+            };
             if !is_callable(vm, method) {
                 let error = err(ErrorKind::TypeError, "Promise resolve is not callable");
                 return Err(caught_value(vm, &error));
@@ -616,7 +651,10 @@ fn combine(
             if !keyed
                 && let ReactionTarget::Promise(result_promise) = capability.target
                 && method.as_object() == vm.intrinsics.promise.resolve
-                && let Some(kind @ (CombinatorKind::All | CombinatorKind::AllSettled)) = kind
+                && matches!(
+                    kind,
+                    None | Some(CombinatorKind::All | CombinatorKind::AllSettled)
+                )
                 && try_combine_plain_array(vm, host, items, kind, result_promise)
             {
                 return Ok(());

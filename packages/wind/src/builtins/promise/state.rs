@@ -17,7 +17,7 @@ use crate::heap::{
     Reaction, SlabClass,
 };
 use crate::host::RejectionOp;
-use crate::value::{ObjectId, Value};
+use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{Vm, caught_value, is_callable};
 
 use super::jobs::{Job, enqueue};
@@ -37,6 +37,25 @@ pub(super) fn is_inline_plain_promise(vm: &Vm, value: Value, promise_proto: Obje
     first[0] == u64::from(crate::value::ShapeId::EMPTY.0) | (u64::from(promise_proto.raw()) << 32)
         && ((second[1] >> 16) & 0xFF) as u8 == ObjectKind::Promise.as_u8()
         && crate::heap::promise::is_inline_tag((second[1] >> 32) as u32)
+}
+
+/// Whether a reaction on `value` settles its target at once, with a value that is no object.
+/// A thenable outcome would leave the target waiting, and a later item of a race could take
+/// it, which the resolving functions of the general path do not allow.
+#[inline(always)]
+pub(super) fn settles_with_primitive(vm: &Vm, value: Value, promise_proto: ObjectId) -> bool {
+    let Some(id) = value.as_object() else {
+        return true;
+    };
+    let index = id.raw() as usize;
+    let Some([first, second]) = vm.heap.cells.get(index..index + 2) else {
+        return false;
+    };
+    let shape_proto = u64::from(ShapeId::EMPTY.0) | (u64::from(promise_proto.raw()) << 32);
+    let fulfilled = first[0] == shape_proto
+        && ((second[1] >> 16) & 0xFF) as u8 == ObjectKind::Promise.as_u8()
+        && (second[1] >> 32) as u32 == PROMISE_INLINE_FULFILLED;
+    fulfilled && !Value::from_bits(second[0]).is_object()
 }
 
 pub(super) fn promise_id(vm: &Vm, value: Value) -> Option<ObjectId> {
@@ -438,7 +457,8 @@ pub(crate) fn reject_promise(vm: &mut Vm, host: Host<'_>, promise: ObjectId, rea
 /// which can collect.
 pub(crate) fn resolve_promise(vm: &mut Vm, host: Host<'_>, promise: ObjectId, resolution: Value) {
     let Some(target) = resolution.as_object() else {
-        return settle(vm, host, promise, Ok(resolution));
+        // A value that is no object can never be a thenable, so this is a plain fulfillment.
+        return settle_fulfilled(vm, host, promise, resolution);
     };
     let then = if target == promise {
         Err(err(
@@ -643,12 +663,22 @@ pub(super) fn note_unhandled(vm: &mut Vm, promise: ObjectId) -> bool {
     })
 }
 
+/// The `uses` count of a promise that is about to hand out resolving functions.
+pub(super) fn resolving_uses(vm: &mut Vm, promise: ObjectId) -> u32 {
+    ensure_spilled(vm, promise)
+        .and_then(|index| vm.heap.promises.get_raw(index))
+        .map_or(0, |data| data.uses)
+}
+
 /// Creates the pair that an executor or a thenable gets, and leaves both rooted.
 /// The caller has opened a root frame that holds `promise`.
 pub(super) fn resolving_functions(vm: &mut Vm, promise: ObjectId) -> (Value, Value) {
-    let uses = ensure_spilled(vm, promise)
-        .and_then(|index| vm.heap.promises.get_raw(index))
-        .map_or(0, |data| data.uses);
+    let uses = resolving_uses(vm, promise);
+    resolving_functions_at(vm, promise, uses)
+}
+
+/// As `resolving_functions`, for a caller that has read `uses` already.
+pub(super) fn resolving_functions_at(vm: &mut Vm, promise: ObjectId, uses: u32) -> (Value, Value) {
     let [resolve, reject] = [false, true].map(|rejects| {
         let slots = NativeSlots::Resolving {
             promise,
@@ -665,13 +695,24 @@ pub(super) fn resolving_functions(vm: &mut Vm, promise: ObjectId) -> (Value, Val
 /// Uses up the pair that was created at `uses`. False means that one of the two already
 /// ran, so the call that asks has no effect.
 pub(super) fn use_resolving_functions(vm: &mut Vm, promise: ObjectId, uses: u32) -> bool {
-    match data_mut(vm, promise) {
-        Some(mut data) if data.uses == uses => {
-            data.uses = uses.wrapping_add(1);
-            true
-        }
-        _ => false,
+    // Only the counter changes, which the collector does not trace, so the slot is read
+    // directly and no write barrier is owed.
+    let Some(&[payload, word]) = vm.heap.cells.get(promise.raw() as usize + 1) else {
+        return false;
+    };
+    if ((word >> 16) & 0xFF) as u8 != ObjectKind::Promise.as_u8()
+        || (word >> 32) as u32 != PROMISE_SPILLED
+    {
+        return false;
     }
+    let Some(data) = vm.heap.promises.slot_mut(payload as u32) else {
+        return false;
+    };
+    if data.uses != uses {
+        return false;
+    }
+    data.uses = uses.wrapping_add(1);
+    true
 }
 
 /// Calls page code that receives resolving functions. Its error rejects the promise unless
@@ -683,10 +724,8 @@ pub(super) fn call_with_resolving_functions(
     callee: Value,
     this: Value,
 ) {
-    let uses = ensure_spilled(vm, promise)
-        .and_then(|index| vm.heap.promises.get_raw(index))
-        .map_or(0, |data| data.uses);
-    let (resolve, reject) = resolving_functions(vm, promise);
+    let uses = resolving_uses(vm, promise);
+    let (resolve, reject) = resolving_functions_at(vm, promise, uses);
     let Err(error) = vm.call_value(callee, this, &[resolve, reject], host) else {
         return;
     };
@@ -697,7 +736,13 @@ pub(super) fn call_with_resolving_functions(
 }
 
 pub(super) fn promise_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    if !is_construct_call(vm, this, promise_ctor) {
+    // `new Promise` hands the intrinsic constructor to us as the new target, which says
+    // both that this is a construct call and where the prototype comes from.
+    let intrinsic = matches!(
+        (this.as_object(), vm.intrinsics.promise.ctor),
+        (Some(id), Some(ctor)) if id == ctor
+    );
+    if !intrinsic && !is_construct_call(vm, this, promise_ctor) {
         let message = "Promise constructor cannot be invoked without 'new'";
         return Err(err(ErrorKind::TypeError, message));
     }
@@ -714,7 +759,11 @@ pub(super) fn promise_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Val
     with_roots(vm, |vm| {
         vm.root_temp(this);
         vm.root_temp(executor);
-        let proto = new_target_prototype(vm, host, this, vm.intrinsics.promise.proto)?;
+        let proto = if intrinsic {
+            protocol::intrinsic_prototype(vm)
+        } else {
+            new_target_prototype(vm, host, this, vm.intrinsics.promise.proto)?
+        };
         if let Some(proto) = proto {
             vm.root_temp(Value::from_object(proto));
         }
