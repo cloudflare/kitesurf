@@ -11,25 +11,23 @@ sharing key so distinct inline styles miss the cache immediately; equal
 attribute text shares a block in the DOM, so sharing among identical styles
 stays.
 
-Stop cloning the owned rule style key and stop the lookup_by_rules parent scan
-once the rule style cache is full. Cache the candidate rule node address so
-the remaining by-rules probes reject mismatches before borrowing element data.
+Stop cloning the owned rule style key once the rule style cache is full, and
+cache the candidate rule node address so the lookup_by_rules fallback rejects
+mismatches before borrowing element data.
 
 Skip the style struct clone in StyleBuilder::set_* when the computed value
 equals the field it would overwrite, so reset-only declarations like margin: 0
-allocate no struct per element. Reserve the revalidation bit vector once per
-element, and drop the always-true traversal check for children without style
-data.
+allocate no struct per element, and drop the always-true traversal check for
+children without style data.
 
 Signed-off-by: bpereira <bpereira@cloudflare.com>
 ---
  properties/properties.mako.rs | 15 +++++++
  rule_tree/core.rs             |  6 +++
- sharing/mod.rs                | 80 ++++++++++++++++++++++++++++++++---
+ sharing/mod.rs                | 82 ++++++++++++++++++++++++++++++++---
  style_resolver.rs             | 32 +++++++++++---
- stylist.rs                    | 18 ++++++++
  traversal.rs                  |  5 +--
- 6 files changed, 140 insertions(+), 16 deletions(-)
+ 5 files changed, 124 insertions(+), 16 deletions(-)
 
 diff --git a/properties/properties.mako.rs b/properties/properties.mako.rs
 index 0882549..e3c6e35 100644
@@ -75,7 +73,7 @@ index 479dcfe..c8964db 100644
      pub fn parent(&self) -> Option<&StrongRuleNode> {
          self.p.parent.as_ref()
 diff --git a/sharing/mod.rs b/sharing/mod.rs
-index 8636475..9c3dc90 100644
+index 8636475..efec88b 100644
 --- a/sharing/mod.rs
 +++ b/sharing/mod.rs
 @@ -588,6 +588,8 @@ pub struct StyleSharingCandidate<E> {
@@ -148,8 +146,8 @@ index 8636475..9c3dc90 100644
 +    /// it was unshareable, in which case `lookup_by_rules` fallback must still run.
      #[cfg(feature = "servo")]
      rule_style_cache_skipped_any: bool,
-+    /// Set once `rule_style_cache` reached its limit; new keys are not inserted and the
-+    /// slower by-rules fallback is skipped, since it cannot beat the full cache.
++    /// Set once `rule_style_cache` reached its limit; new keys are not inserted but the
++    /// by-rules fallback still runs.
 +    #[cfg(feature = "servo")]
 +    rule_style_cache_full: bool,
      /// Bind this structure to the lifetime of E, since that's what we effectively store.
@@ -225,7 +223,7 @@ index 8636475..9c3dc90 100644
              debug_assert_ne!(candidate.element, target);
              // `lookup_by_parent` already matched `parent_style_identity` against `inherited`.
              debug_assert!(candidate.parent_style_identity().eq(inherited));
-@@ -1906,8 +1958,22 @@ impl<E: TElement> StyleSharingCache<E> {
+@@ -1906,8 +1958,24 @@ impl<E: TElement> StyleSharingCache<E> {
 
      #[cfg(feature = "servo")]
      #[inline]
@@ -243,14 +241,16 @@ index 8636475..9c3dc90 100644
 +    }
 +
 +    /// Whether a missed `lookup_rule_style` can skip the slower `lookup_by_rules` scan.
++    ///
++    /// Only when the cache holds every shareable style and still has room.
 +    #[cfg(feature = "servo")]
 +    #[inline]
 +    pub(crate) fn rule_style_cache_skips_fallback(&self) -> bool {
-+        self.rule_style_cache_full || !self.rule_style_cache_skipped_any
++        !self.rule_style_cache_full && !self.rule_style_cache_skipped_any
      }
 
      #[cfg(feature = "servo")]
-@@ -1935,7 +2001,7 @@ impl<E: TElement> StyleSharingCache<E> {
+@@ -1935,7 +2003,7 @@ impl<E: TElement> StyleSharingCache<E> {
          style: &Arc<ComputedValues>,
      ) {
          if self.rule_style_cache.len() >= RULE_STYLE_CACHE_LIMIT {
@@ -260,7 +260,7 @@ index 8636475..9c3dc90 100644
          }
          let unshareable_flags = ComputedValueFlags::USES_CONTAINER_UNITS
 diff --git a/style_resolver.rs b/style_resolver.rs
-index e1388c5..1786ae8 100644
+index e1388c5..f1ff4cb 100644
 --- a/style_resolver.rs
 +++ b/style_resolver.rs
 @@ -295,7 +295,7 @@ where
@@ -278,7 +278,7 @@ index e1388c5..1786ae8 100644
              }
 -            lookup.map(|k| k.to_owned_key())
 +            // Only clone the owned key when the cache can still take it; a full cache
-+            // skips both the insert and the slower by-rules fallback.
++            // skips the insert but still runs the by-rules fallback.
 +            let checked = lookup.is_some();
 +            let key = if checked
 +                && self
@@ -325,35 +325,6 @@ index e1388c5..1786ae8 100644
          } else {
              None
          };
-diff --git a/stylist.rs b/stylist.rs
-index 4f8919a..bc73b69 100644
---- a/stylist.rs
-+++ b/stylist.rs
-@@ -2054,6 +2054,24 @@ impl Stylist {
-             return result;
-         }
-
-+        // Reserve once for every applicable revalidation selector so per-entry pushes
-+        // never grow the bit vector. The bucket counts are an upper bound, and tiny
-+        // maps still fit the inline capacity without allocating.
-+        let revalidation_selector_count = (if check_author {
-+            author_data.selectors_for_cache_revalidation.count
-+        } else {
-+            0
-+        }) + (if check_user {
-+            user_data.selectors_for_cache_revalidation.count
-+        } else {
-+            0
-+        }) + (if check_ua {
-+            ua_data.selectors_for_cache_revalidation.count
-+        } else {
-+            0
-+        });
-+        result.selectors_matched.reserve(revalidation_selector_count);
-+
-         let mut relevant_attributes = &mut result.relevant_attributes;
-         let selectors_matched = &mut result.selectors_matched;
-         let may_match_id = (check_author
 diff --git a/traversal.rs b/traversal.rs
 index 63d5791..5a1bb5e 100644
 --- a/traversal.rs
