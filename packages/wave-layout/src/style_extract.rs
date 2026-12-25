@@ -10,7 +10,7 @@ use std::num::NonZeroU32;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, OnceLock, RwLock};
 
-use rustc_hash::{FxHashMap, FxHasher};
+use rustc_hash::FxHashMap;
 use thin_vec::ThinVec;
 
 pub use wave_text::bidi_segment::{LineBreakStrictnessMode, OverflowWrap, WordBreak};
@@ -64,6 +64,7 @@ use style::values::CustomIdent;
 use style::OwnedSlice;
 use style::values::specified::box_::{DisplayInside, DisplayOutside, WillChangeBits};
 
+use crate::context::Fnv1a;
 use crate::geometry::{Direction, WritingMode};
 
 const MAX_REPEAT_TRACKS: usize = 10_000;
@@ -2164,14 +2165,12 @@ fn hash_f32_bits(value: f32) -> u32 {
 }
 
 struct StyleHasher {
-    h: FxHasher,
+    h: Fnv1a,
 }
 
 impl StyleHasher {
     fn new() -> Self {
-        Self {
-            h: FxHasher::default(),
-        }
+        Self { h: Fnv1a::new() }
     }
 
     fn finish(self) -> u64 {
@@ -2191,7 +2190,7 @@ impl StyleHasher {
     }
 
     fn i32(&mut self, value: i32) {
-        self.h.write_i32(value);
+        self.h.write_u32(value as u32);
     }
 
     fn u64(&mut self, value: u64) {
