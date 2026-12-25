@@ -395,7 +395,6 @@ struct PatternCache {
     tick: u64,
     total_units: usize,
     last_slot: u32,
-    last_used: u64,
     scratch: regress::MatchScratch,
     id_hits: Option<Box<[IdHit; ID_CACHE_LEN]>>,
 }
@@ -795,14 +794,15 @@ pub(super) const ASCII_HANDLE_MISS: u64 = u64::MAX - 2;
 pub(super) const ASCII_EXHAUSTED: u64 = u64::MAX - 3;
 pub(super) const ASCII_HAS_CAPTURES: u64 = 1u64 << 63;
 
-/// Runs a cached simple ASCII match within `limit`, storing steps spent in `last_used`.
-/// Fits in five register params and returns a packed range or an `ASCII_*` sentinel.
+/// Runs a cached simple ASCII match and charges regex fuel inline when bounded.
+/// Returns a packed range or an `ASCII_*` sentinel, leaving fuel untouched on exhaustion.
 #[inline(never)]
 pub(super) fn exec_ascii_cached(
     handle_u64: u64,
     text: AsciiSlice<'_>,
     start: u32,
-    limit: u64,
+    fuel: &mut u64,
+    rem: &mut u64,
 ) -> u64 {
     let slot = handle_u64 as u32 as usize;
     let stamp = (handle_u64 >> 32) as u32;
@@ -813,7 +813,6 @@ pub(super) fn exec_ascii_cached(
             tick,
             total_units,
             last_slot,
-            last_used,
             scratch,
             ..
         } = &mut *cache;
@@ -835,6 +834,8 @@ pub(super) fn exec_ascii_cached(
             *last_slot = slot as u32;
             entry.used = *tick;
         }
+        let (fuel_val, rem_val) = (*fuel, *rem);
+        let limit = crate::vm::regex_budget_of(fuel_val, rem_val);
         let (found, used, exhausted) = entry
             .compiled
             .regress
@@ -842,11 +843,10 @@ pub(super) fn exec_ascii_cached(
             .find_from_ascii_bytes_with_scratch(text.as_bytes(), start as usize, limit, scratch);
         #[cfg(test)]
         crate::builtins::regexp_cache::add_steps_spent(used);
-        if limit != u64::MAX {
-            *last_used = used;
-            if exhausted {
-                return ASCII_EXHAUSTED;
-            }
+        if fuel_val != u64::MAX
+            && (exhausted || !crate::vm::apply_regex_fuel(fuel, rem, fuel_val, rem_val, used))
+        {
+            return ASCII_EXHAUSTED;
         }
         let Some(range) = found else {
             return ASCII_NO_MATCH;
@@ -858,11 +858,6 @@ pub(super) fn exec_ascii_cached(
             packed | ASCII_HAS_CAPTURES
         }
     })
-}
-
-#[inline(never)]
-pub(super) fn last_ascii_steps() -> u64 {
-    PATTERN_CACHE.with(|cell| cell.borrow().last_used)
 }
 
 /// Resolves an uncached or evicted pattern handle in `PATTERN_CACHE` and remembers it on

@@ -324,18 +324,9 @@ fn exec_shortcut_slow_packed(
 
 #[cold]
 #[inline(never)]
-fn charge_or_exhaust_regexp(vm: &mut Vm, exhausted: bool, pcs: u64) -> Option<u64> {
-    if exhausted {
-        let error = vm.exhaust_fuel();
-        return Some(crate::vm::raise_regexp_error(vm, pcs, error));
-    }
-    let used = engine::last_ascii_steps();
-    if (used != 0 || vm.fuel == 0)
-        && let Err(error) = vm.charge_regex_work(used)
-    {
-        return Some(crate::vm::raise_regexp_error(vm, pcs, error));
-    }
-    None
+fn exhaust_regexp_packed(vm: &mut Vm, pcs: u64) -> u64 {
+    let error = vm.exhaust_fuel();
+    crate::vm::raise_regexp_error(vm, pcs, error)
 }
 
 /// Fast path for `RegExp.prototype.exec` and `RegExp.prototype.test` from `regexp_packed`.
@@ -392,11 +383,16 @@ pub(crate) fn exec_or_test_shortcut(
             V::NULL.to_bits()
         };
     }
-    let limit = vm.regex_work_budget();
     let mut single_raw = NO_SINGLE;
     let res = if compiled.stamp != 0 {
         let handle = u64::from(compiled.slot) | (u64::from(compiled.stamp) << 32);
-        let res = engine::exec_ascii_cached(handle, text, start, limit);
+        let res = engine::exec_ascii_cached(
+            handle,
+            text,
+            start,
+            &mut vm.fuel,
+            &mut vm.regex_work_remainder,
+        );
         if !is_test {
             single_raw = single_ascii_match(text, res);
         }
@@ -412,7 +408,13 @@ pub(crate) fn exec_or_test_shortcut(
         let Some(text) = vm.heap.strings.fast_ascii_bytes(input) else {
             return V::EMPTY.to_bits();
         };
-        let res = engine::exec_ascii_cached(handle, text, start, limit);
+        let res = engine::exec_ascii_cached(
+            handle,
+            text,
+            start,
+            &mut vm.fuel,
+            &mut vm.regex_work_remainder,
+        );
         if !is_test {
             single_raw = single_ascii_match(text, res);
         }
@@ -423,10 +425,8 @@ pub(crate) fn exec_or_test_shortcut(
     if res == engine::ASCII_FALLBACK {
         return V::EMPTY.to_bits();
     }
-    if (res == engine::ASCII_EXHAUSTED || vm.fuel != u64::MAX)
-        && let Some(err_bits) = charge_or_exhaust_regexp(vm, res == engine::ASCII_EXHAUSTED, pcs)
-    {
-        return err_bits;
+    if res == engine::ASCII_EXHAUSTED {
+        return exhaust_regexp_packed(vm, pcs);
     }
     if res == engine::ASCII_NO_MATCH {
         if tracked {
@@ -474,19 +474,13 @@ pub(crate) fn test_literal_direct(vm: &mut Vm, source: Sid, flags_bits: u16, inp
     let Some(text) = vm.heap.strings.fast_ascii_bytes(input) else {
         return V::EMPTY;
     };
-    let limit = vm.regex_work_budget();
-    let res = engine::exec_ascii_cached(handle, text, 0, limit);
+    let res =
+        engine::exec_ascii_cached(handle, text, 0, &mut vm.fuel, &mut vm.regex_work_remainder);
     if res == engine::ASCII_FALLBACK
         || res == engine::ASCII_HANDLE_MISS
         || res == engine::ASCII_EXHAUSTED
     {
         return V::EMPTY;
-    }
-    if vm.fuel != u64::MAX {
-        let used = engine::last_ascii_steps();
-        if (used != 0 || vm.fuel == 0) && vm.charge_regex_work(used).is_err() {
-            return V::EMPTY;
-        }
     }
     if res == engine::ASCII_NO_MATCH {
         return FALSE;
