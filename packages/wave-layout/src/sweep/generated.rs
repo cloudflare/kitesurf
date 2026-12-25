@@ -105,11 +105,6 @@ impl<'a> Walker<'a> {
         }
     }
 
-    /// The style that a generated item returned.
-    pub(crate) fn style(&self, id: u32) -> &BoxStyle {
-        &self.styles[id as usize]
-    }
-
     fn push_style(&mut self, style: BoxStyle) -> u32 {
         let id = self.styles.len() as u32;
         self.styles.push(style);

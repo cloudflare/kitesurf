@@ -39,7 +39,6 @@ pub(super) const R_ATOMIC: u8 = 4;
 pub(super) const R_BREAK: u8 = 5;
 pub(super) const R_OVERFLOW: u8 = 6;
 pub(super) const R_TAB: u8 = 7;
-pub(super) const R_KEPT: u8 = 8;
 pub(super) const R_QUIRKS: u8 = 9;
 pub(super) const REASON_COUNT: usize = 10;
 pub(super) const REASON_NAMES: [&str; REASON_COUNT] = [
@@ -1187,10 +1186,6 @@ impl ParaRange {
 
     fn atomics(self) -> ParaSpan {
         self.span(3)
-    }
-
-    fn flags(self) -> u8 {
-        (self.bits[Self::FLAGS_WORD] >> Self::FLAGS_SHIFT) as u8
     }
 
     fn with_flags(self, flags: u8) -> Self {

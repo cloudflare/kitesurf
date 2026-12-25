@@ -24,7 +24,6 @@ mod table;
 use rustc_hash::FxHashMap;
 use wave_dom::NodeId;
 
-pub(in crate::sweep) use self::flex::{config, Answers};
 use self::live::probe;
 pub(in crate::sweep) use self::live::{children, Child};
 pub(in crate::sweep) use self::stats::Stats;
@@ -45,7 +44,7 @@ use crate::sweep::island::{apply_order, stable_order, Island, Reason};
 use crate::sweep::record::{
     BlockRecord, ParagraphOverflow, ParagraphRecord, RecordList, RECORD_ANONYMOUS, RECORD_DEAD,
 };
-use crate::sweep::styles::{block_key, inline_key, is_special, nested_key, STYLE_CLEARS};
+use crate::sweep::styles::{inline_key, is_special, nested_key, STYLE_CLEARS};
 use crate::BoxId;
 
 /// Read or write at an index without a panic path in hot loops.

@@ -3656,7 +3656,6 @@ fn content_pieces(value: &Content) -> Box<[ContentPiece]> {
             ContentItem::CloseQuote => ContentPiece::CloseQuote,
             ContentItem::NoOpenQuote => ContentPiece::NoOpenQuote,
             ContentItem::NoCloseQuote => ContentPiece::NoCloseQuote,
-            _ => continue,
         };
         pieces.push(piece);
     }

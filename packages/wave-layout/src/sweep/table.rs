@@ -31,7 +31,6 @@ pub(super) struct ItemSize {
     pub(super) block: f32,
     /// Offsets from the border box's block-start edge.
     pub(super) first_baseline: Option<f32>,
-    pub(super) last_baseline: Option<f32>,
 }
 
 /// Answers about the items of one table. An item is a cell, a row, a row group or a caption, by

@@ -93,10 +93,6 @@ impl<'a> RecordSource<'a> {
         self.view.parent(RecordPiece(id)).map(|piece| piece.0)
     }
 
-    pub(crate) fn next_sibling(&self, id: u32) -> Option<u32> {
-        self.view.next_sibling(RecordPiece(id)).map(|piece| piece.0)
-    }
-
     pub(crate) fn children(&self, id: u32) -> RecordChildren<'a> {
         self.view.all_children(RecordPiece(id))
     }

@@ -1652,7 +1652,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         .map_or(ctx.oof_candidates.len(), |trial| trial.first_left);
     // The boxes that the kept trials left to wait are queued again at their items' places. Anchors
     // have to be there before the boxes that refer to them.
-    let mut waiting = ctx.oof_candidates.split_off(first_left);
+    let waiting = ctx.oof_candidates.split_off(first_left);
     let index = ctx.fragments.push_grid_info(DetailedGridInfo {
         col_positions: info_cpos.clone(),
         col_sizes: info_cols.clone(),

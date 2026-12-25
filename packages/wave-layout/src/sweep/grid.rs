@@ -36,7 +36,6 @@ pub(super) enum Refusal {
     ItemSize,
     AspectRatio,
     Replaced,
-    TableItem,
     Baseline,
     Missing,
     Overflow,

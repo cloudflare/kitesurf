@@ -5,9 +5,7 @@
 //! Bit-exact ASCII advances for advance-only measurement, built from the shaper itself.
 
 use rustc_hash::FxHashMap;
-use wave_text::shape::{
-    CapsMode, ShapeContext, ShapeFeatures, ShapeRunParams, ShapedBuffer, ShapedGlyph, Shaper,
-};
+use wave_text::shape::{ShapeContext, ShapeFeatures, ShapeRunParams, ShapedBuffer, ShapedGlyph, Shaper};
 
 const FIRST: u8 = 0x20;
 const LAST: u8 = 0x7E;

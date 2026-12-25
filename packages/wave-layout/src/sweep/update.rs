@@ -767,7 +767,7 @@ fn prepare_block(
     ) {
         return Err("positioned");
     }
-    check_style(doc, styles, node, style)?;
+    check_style(styles, node, style)?;
     if styles.pseudo(node, PseudoElement::Before).is_some()
         || styles.pseudo(node, PseudoElement::After).is_some()
     {
@@ -785,7 +785,6 @@ fn prepare_block(
 }
 
 pub(super) fn check_style(
-    doc: &Document,
     styles: &mut Styles<'_>,
     node: NodeId,
     style: u32,
@@ -829,7 +828,7 @@ pub(super) fn check_ancestors(
                 return Err("flat");
             }
             if let Some(style) = styles.of(el) {
-                check_style(doc, styles, parent, style)?;
+                check_style(styles, parent, style)?;
             }
         }
         current = flat_parent(doc, parent);
@@ -1146,7 +1145,7 @@ fn validate_inline(
     if needs_flat(doc, node, el) {
         return Err("flat");
     }
-    check_style(doc, styles, node, style)?;
+    check_style(styles, node, style)?;
     if styles.pseudo(node, PseudoElement::Before).is_some()
         || styles.pseudo(node, PseudoElement::After).is_some()
     {

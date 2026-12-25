@@ -1045,7 +1045,7 @@ impl LayoutEngine {
             self.forget_layouts_around_sticky_boxes();
         }
         if !needs_boxes && reuse_allowed {
-            needs_boxes = !self.restyle_boxes(doc, &dirty, &text.fonts, auto_changed);
+            needs_boxes = !self.restyle_boxes(doc, &dirty, auto_changed);
         }
         let use_records = !self.record_layout_off && !auto_in_place;
         if needs_boxes && !use_records {
@@ -1301,7 +1301,6 @@ impl LayoutEngine {
         &mut self,
         doc: &Document,
         dirty: &DirtyNodes<'_>,
-        fonts: &FontRegistry,
         auto_changed: bool,
     ) -> bool {
         if auto_changed {
@@ -1313,7 +1312,7 @@ impl LayoutEngine {
             self.boxes.clear_computed_style_cache();
             return true;
         }
-        let Some(restyled) = sync_dirty_styles(&mut self.boxes, doc, Some(fonts)) else {
+        let Some(restyled) = sync_dirty_styles(&mut self.boxes, doc) else {
             return false;
         };
         // The hash of a style leaves some values out, so the key of an old layout can still fit a

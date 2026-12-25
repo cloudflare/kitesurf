@@ -171,16 +171,6 @@ impl LayoutCtx<'_> {
         self.free_since(trial.mark);
     }
 
-    /// The fragment of a trial that is the layout of its box after all. Sticky boxes read the size
-    /// of the boxes around them, which nobody knows during a trial, so one with them has to go.
-    pub(crate) fn settle(&mut self, trial: Trial, can_stay: bool) -> Option<FragmentId> {
-        if self.can_settle(trial, can_stay) {
-            return Some(trial.fragment);
-        }
-        self.give_up(trial);
-        None
-    }
-
     /// Whether a trial can be the layout of its box, without giving it up.
     pub(crate) fn can_settle(&self, trial: Trial, can_stay: bool) -> bool {
         can_stay && !self.has_sticky_since(trial.mark)

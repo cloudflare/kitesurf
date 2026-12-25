@@ -1475,7 +1475,6 @@ impl Sweep<'_, '_> {
     }
 
     pub(super) fn cut_for(&mut self, index: usize, why: Reason) {
-        let node = self.state.frames[index].node;
         let Some(old) = self.live_cut(index, why) else {
             self.refusal = Some(why);
             return;

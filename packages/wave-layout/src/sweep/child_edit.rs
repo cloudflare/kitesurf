@@ -470,7 +470,7 @@ fn attempt<'a>(
         ),
         None => update::content_width(doc, styles, records, root, &block)?.1,
     };
-    update::check_style(doc, styles, block.node, style)?;
+    update::check_style(styles, block.node, style)?;
     update::check_ancestors(doc, styles, block.node)?;
     if parent.is_none() && island_parent(records, doc, styles, block.parent) {
         return Ok(Attempt::Lift);
@@ -841,7 +841,7 @@ fn append_last<'a>(
     if update::needs_flat(doc, node, el) || entry.role != Role::Block || positioned {
         return Err("child");
     }
-    update::check_style(doc, styles, node, child_style)?;
+    update::check_style(styles, node, child_style)?;
     let root_style = styles.get(style);
     let align = root_style.style.rare.as_ref().and_then(|r| r.block_align);
     let child_used = resolve_in(

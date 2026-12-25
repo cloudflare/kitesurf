@@ -229,7 +229,7 @@ fn offer_horizontal(
 }
 #[rustfmt::skip]
 fn offer_vertical(
-    v: &mut [LayoutCandidate], cols: usize, rows: usize, row_start: usize, row_end: usize,
+    v: &mut [LayoutCandidate], cols: usize, row_start: usize, row_end: usize,
     line: usize, elem: u8, side: usize, edge: LayoutEdge, dir: Direction,
 ) {
     let order = vertical_order(dir, side);
@@ -321,8 +321,8 @@ impl Collapsed {
         let tb = box_layout_edges(boxes, doc, table);
         offer_horizontal(&mut h, cols, 0, 0, cols, 0, 0, tb[0]);
         offer_horizontal(&mut h, cols, rows, 0, cols, 0, 2, tb[2]);
-        offer_vertical(&mut v, cols, rows, 0, rows, 0, 0, 3, tb[3], dir);
-        offer_vertical(&mut v, cols, rows, 0, rows, cols, 0, 1, tb[1], dir);
+        offer_vertical(&mut v, cols, 0, rows, 0, 0, 3, tb[3], dir);
+        offer_vertical(&mut v, cols, 0, rows, cols, 0, 1, tb[1], dir);
         let mut prev_group: Option<BoxId> = None;
         for r in 0..orig_rows {
             let rr = row_map[r];
@@ -332,8 +332,8 @@ impl Collapsed {
                 let e = box_layout_edges(boxes, doc, id);
                 offer_horizontal(&mut h, cols, rr, 0, cols, 4, 0, e[0]);
                 offer_horizontal(&mut h, cols, rr + 1, 0, cols, 4, 2, e[2]);
-                offer_vertical(&mut v, cols, rows, rr, rr + 1, 0, 4, 3, e[3], dir);
-                offer_vertical(&mut v, cols, rows, rr, rr + 1, cols, 4, 1, e[1], dir);
+                offer_vertical(&mut v, cols, rr, rr + 1, 0, 4, 3, e[3], dir);
+                offer_vertical(&mut v, cols, rr, rr + 1, cols, 4, 1, e[1], dir);
             }
             if let Some(g) = gid {
                 let e = box_layout_edges(boxes, doc, g);
@@ -344,8 +344,8 @@ impl Collapsed {
                 let group_end = next_group.map_or(true, |next| next != gid);
                 if group_start { offer_horizontal(&mut h, cols, rr, 0, cols, 3, 0, e[0]); }
                 if group_end { offer_horizontal(&mut h, cols, rr + 1, 0, cols, 3, 2, e[2]); }
-                offer_vertical(&mut v, cols, rows, rr, rr + 1, 0, 3, 3, e[3], dir);
-                offer_vertical(&mut v, cols, rows, rr, rr + 1, cols, 3, 1, e[1], dir);
+                offer_vertical(&mut v, cols, rr, rr + 1, 0, 3, 3, e[3], dir);
+                offer_vertical(&mut v, cols, rr, rr + 1, cols, 3, 1, e[1], dir);
             }
             prev_group = gid;
         }
@@ -356,8 +356,8 @@ impl Collapsed {
             let e = box_layout_edges(boxes, doc, id);
             offer_horizontal(&mut h, cols, 0, cc, cc + 1, 2, 0, e[0]);
             offer_horizontal(&mut h, cols, rows, cc, cc + 1, 2, 2, e[2]);
-            offer_vertical(&mut v, cols, rows, 0, rows, cc, 2, 3, e[3], dir);
-            offer_vertical(&mut v, cols, rows, 0, rows, cc + 1, 2, 1, e[1], dir);
+            offer_vertical(&mut v, cols, 0, rows, cc, 2, 3, e[3], dir);
+            offer_vertical(&mut v, cols, 0, rows, cc + 1, 2, 1, e[1], dir);
         }
         for &(start, end, gid) in &st.col_groups {
             let e = box_layout_edges(boxes, doc, gid);
@@ -372,8 +372,8 @@ impl Collapsed {
                 offer_horizontal(&mut h, cols, rows, cc, cc + 1, 1, 2, e[2]);
             }
             if let (Some(first), Some(last)) = (first, last) {
-                offer_vertical(&mut v, cols, rows, 0, rows, first, 1, 3, e[3], dir);
-                offer_vertical(&mut v, cols, rows, 0, rows, last + 1, 1, 1, e[1], dir);
+                offer_vertical(&mut v, cols, 0, rows, first, 1, 3, e[3], dir);
+                offer_vertical(&mut v, cols, 0, rows, last + 1, 1, 1, e[1], dir);
             }
         }
         for cell in &st.cells {
@@ -383,8 +383,8 @@ impl Collapsed {
             let e = box_layout_edges(boxes, doc, cell.box_id);
             offer_horizontal(&mut h, cols, r0, c0, c1, 5, 0, e[0]);
             offer_horizontal(&mut h, cols, r1, c0, c1, 5, 2, e[2]);
-            offer_vertical(&mut v, cols, rows, r0, r1, c0, 5, 3, e[3], dir);
-            offer_vertical(&mut v, cols, rows, r0, r1, c1, 5, 1, e[1], dir);
+            offer_vertical(&mut v, cols, r0, r1, c0, 5, 3, e[3], dir);
+            offer_vertical(&mut v, cols, r0, r1, c1, 5, 1, e[1], dir);
         }
         let widths = |slots: &[LayoutCandidate]| {
             slots.iter().map(|c| if c.edge.hidden { 0.0 } else { c.edge.width }).collect::<Vec<f32>>()
@@ -402,7 +402,7 @@ impl Collapsed {
         if self.rows == 0 || self.cols == 0 { return [0.0; 4]; }
         let Some((r0, r1)) = compact_span(&self.row_map, cell.row, cell.row_span) else { return [0.0; 4]; };
         let Some((c0, c1)) = compact_span(&self.col_map, cell.col, cell.col_span) else { return [0.0; 4]; };
-        let (cols, rows) = (self.cols, self.rows);
+        let cols = self.cols;
         let h = |l: usize| (c0..c1).map(|c| self.h.get(l * cols + c).copied().unwrap_or(0.0)).fold(0.0, f32::max);
         let v = |l: usize| (r0..r1).map(|r| self.v.get(r * (cols + 1) + l).copied().unwrap_or(0.0)).fold(0.0, f32::max);
         [h(r0) * 0.5, v(c1) * 0.5, h(r1) * 0.5, v(c0) * 0.5]

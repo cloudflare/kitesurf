@@ -77,11 +77,6 @@ pub(super) fn size(style: &BoxStyle, meta: &BoxMetadata, space: &ConstraintSpace
     }
 }
 
-/// Whether the box fills its container because nothing but a ratio says how big it is.
-pub(super) fn fills_available(style: &BoxStyle, meta: &BoxMetadata) -> bool {
-    replaced_oof::fills_available(style, meta)
-}
-
 /// The min-content and max-content inline sizes of a replaced box.
 pub(super) fn intrinsic(
     style: &BoxStyle,

@@ -322,7 +322,7 @@ impl<'a> LayoutCtx<'a> {
                 bits = combine_cache_hash(bits, value.to_bits() as u64 ^ i as u64);
             }
         }
-        let mut hash = combine_cache_hash(style_hash, first_line_hash);
+        let hash = combine_cache_hash(style_hash, first_line_hash);
         combine_cache_hash(hash, bits)
     }
 

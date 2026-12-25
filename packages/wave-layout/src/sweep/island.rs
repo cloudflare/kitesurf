@@ -38,8 +38,6 @@ pub(super) enum Reason {
     /// A table, flex box, grid, replaced element and the like.
     Block(&'static str),
     Float,
-    /// The place of a block that clears or avoids a float.
-    BesideFloat,
     /// The marker of a list item may move the first line.
     Marker,
     /// A block left to the old engine, with the caller that cut it.
@@ -63,7 +61,6 @@ impl Reason {
             Reason::Floated => "floated",
             Reason::Block(_) => "blocks",
             Reason::Float => "floats",
-            Reason::BesideFloat => "besideFloat",
             Reason::Marker => "marker",
             Reason::Cut(_) => "cut",
             Reason::BandHeight => "bandHeight",

@@ -569,11 +569,6 @@ impl Fragment {
     }
 
     #[inline]
-    pub(crate) fn has_custom_ink(&self) -> bool {
-        self.flags & FLAG_CUSTOM_INK != 0
-    }
-
-    #[inline]
     pub(crate) fn has_custom_scroll(&self) -> bool {
         self.flags & FLAG_CUSTOM_SCROLL != 0
     }

@@ -9,7 +9,6 @@
 use std::mem::size_of;
 
 use smallvec::SmallVec;
-use thin_vec::ThinVec;
 use wave_dom::{Document, NodeId, NodeKind};
 
 use super::record::{ParagraphRecord, NO_RECORD};
@@ -48,62 +47,6 @@ pub(super) const REFUSAL_NAMES: [(Refusal, &str); 6] = [
     (Refusal::ListItem, "listItem"),
     (Refusal::TableCaption, "tableCaption"),
 ];
-
-/// One line, in the border box of its block.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct LineOut {
-    pub(super) x: f32,
-    pub(super) y: f32,
-    pub(super) width: f32,
-    pub(super) height: f32,
-    pub(super) baseline: f32,
-    pub(super) run_start: u32,
-    pub(super) run_len: u32,
-    pub(super) box_start: u32,
-    pub(super) box_len: u32,
-    pub(super) atomic_start: u32,
-    pub(super) atomic_len: u32,
-}
-
-const _: () = assert!(size_of::<LineOut>() == 44);
-
-/// One text run: a font and size, a node and byte range, and its glyphs.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct RunOut {
-    pub(super) node: Option<NodeId>,
-    pub(super) font_id: u32,
-    pub(super) font_size: f32,
-    pub(super) x: f32,
-    pub(super) y: f32,
-    pub(super) width: f32,
-    pub(super) source_start: u32,
-    pub(super) source_end: u32,
-    pub(super) glyph_start: u32,
-    pub(super) glyph_len: u32,
-    pub(super) is_rtl: bool,
-}
-
-/// One glyph, at its offset from the start of the run that holds it.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct GlyphOut {
-    pub(super) glyph_id: u32,
-    pub(super) cluster: u32,
-    pub(super) advance: f32,
-    pub(super) x_offset: f32,
-    pub(super) y_offset: f32,
-}
-
-/// One piece of an inline element on a line, in the border box of the block.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct BoxOut {
-    pub(super) node: Option<NodeId>,
-    pub(super) x: f32,
-    pub(super) y: f32,
-    pub(super) width: f32,
-    pub(super) height: f32,
-}
-
-const _: () = assert!(size_of::<BoxOut>() == 20);
 
 /// One atomic inline box on a line, in the border box of the block.
 #[derive(Clone, Copy, Debug)]
@@ -190,25 +133,22 @@ pub(super) fn copy_ranges<R: ParagraphRange, T: Copy>(
     Some(())
 }
 
-/// High 3 bits of `lines`: the refusal. Low 29 bits: where the paragraph's lines start.
+/// High 3 bits of `lines`: the refusal.
 const REFUSAL_SHIFT: u32 = 29;
-const LINE_START_MASK: u32 = (1 << REFUSAL_SHIFT) - 1;
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Entry {
     lines: u32,
-    line_len: u32,
     scroll: PhysicalSize,
     ink: PhysicalRect,
 }
 
-const _: () = assert!(size_of::<Entry>() == 32);
+const _: () = assert!(size_of::<Entry>() == 28);
 
 impl Entry {
-    fn new(line_start: u32, line_len: u32, scroll: PhysicalSize, ink: PhysicalRect) -> Self {
+    fn new(scroll: PhysicalSize, ink: PhysicalRect) -> Self {
         Self {
-            lines: line_start & LINE_START_MASK,
-            line_len,
+            lines: 0,
             scroll,
             ink,
         }
@@ -233,20 +173,11 @@ impl Entry {
             _ => Refusal::TableCaption,
         }
     }
-
-    fn line_start(self) -> u32 {
-        self.lines & LINE_START_MASK
-    }
 }
 
-/// The lines of a band of paragraphs, in one buffer. Dropping it drops all of them.
+/// The extents of a band of paragraphs. Dropping it drops all of them.
 #[derive(Debug, Default)]
 pub(crate) struct Band {
-    lines: Vec<LineOut>,
-    runs: Vec<RunOut>,
-    glyphs: Vec<GlyphOut>,
-    boxes: ThinVec<BoxOut>,
-    atomics: ThinVec<AtomicOut>,
     /// One entry per paragraph from `first` on, in paragraph order.
     entries: Vec<Entry>,
     first: u32,
@@ -261,14 +192,6 @@ pub(super) fn refusal_slot(refusal: Refusal) -> usize {
     refusal as usize
 }
 
-/// A slice of `items` from `start` for `len` entries, or empty when it is out of range.
-fn span<T>(items: &[T], start: u32, len: u32) -> &[T] {
-    let start = start as usize;
-    items
-        .get(start..start.saturating_add(len as usize))
-        .unwrap_or_default()
-}
-
 /// The raw shaped lines of one paragraph, before the band compacts them.
 pub(crate) struct ParagraphShape {
     pub(crate) lines: Vec<LineBox>,
@@ -276,7 +199,6 @@ pub(crate) struct ParagraphShape {
     pub(crate) glyphs: Vec<FragmentGlyph>,
     pub(crate) atomics: SmallVec<[AtomicOut; 2]>,
     pub(crate) line_atomics: SmallVec<[(u32, u32); 4]>,
-    pub(crate) height: f32,
     pub(crate) scroll: PhysicalSize,
     pub(crate) ink: PhysicalRect,
 }
@@ -319,124 +241,14 @@ impl Band {
         index: u32,
         paragraph: &ParagraphRecord,
     ) -> Entry {
-        let shape = match shape_paragraph(doc, styles, finder, records, index, paragraph) {
-            Ok(shape) => shape,
-            Err(refusal) => return Entry::refused(refusal),
-        };
-        let line_start = self.lines.len() as u32;
-        for (line_index, line) in shape.lines.iter().enumerate() {
-            let run_start = self.runs.len() as u32;
-            let box_start = self.boxes.len() as u32;
-            let atomic_start = self.atomics.len() as u32;
-            let from = line.item_start as usize;
-            let to = from.saturating_add(line.item_len as usize);
-            for item in shape.items.get(from..to).unwrap_or_default() {
-                match item {
-                    LineItem::TextRun {
-                        node_id,
-                        font_id,
-                        font_size_px,
-                        glyph_start,
-                        glyph_len,
-                        source_start,
-                        source_end,
-                        x,
-                        y,
-                        width,
-                        is_rtl,
-                        ..
-                    } => self.runs.push(RunOut {
-                        node: *node_id,
-                        font_id: *font_id,
-                        font_size: *font_size_px,
-                        x: *x,
-                        y: *y,
-                        width: *width,
-                        source_start: *source_start,
-                        source_end: *source_end,
-                        glyph_start: *glyph_start,
-                        glyph_len: *glyph_len,
-                        is_rtl: *is_rtl,
-                    }),
-                    LineItem::InlineBoxDecoration { node_id, rect, .. } => {
-                        self.boxes.push(BoxOut {
-                            node: *node_id,
-                            x: rect.x,
-                            y: rect.y,
-                            width: rect.width,
-                            height: rect.height,
-                        });
-                    }
-                    LineItem::AtomicBox { .. } => {}
-                }
-            }
-            let run_end = self.runs.len() as u32;
-            for index in run_start..run_end {
-                let (from, len) = match self.runs.get(index as usize) {
-                    Some(run) => (run.glyph_start as usize, run.glyph_len as usize),
-                    None => continue,
-                };
-                let glyphs: &[FragmentGlyph] = shape
-                    .glyphs
-                    .get(from..from.saturating_add(len))
-                    .unwrap_or_default();
-                let start = self.glyphs.len() as u32;
-                self.glyphs.extend(glyphs.iter().map(|glyph| GlyphOut {
-                    glyph_id: glyph.glyph_id,
-                    cluster: glyph.cluster,
-                    advance: glyph.advance,
-                    x_offset: glyph.x_offset,
-                    y_offset: glyph.y_offset,
-                }));
-                // A glyph range is the run's place in the buffer from here on.
-                if let Some(run) = self.runs.get_mut(index as usize) {
-                    run.glyph_start = start;
-                }
-            }
-            let box_end = self.boxes.len() as u32;
-            let (atomic_from, atomic_len) = shape
-                .line_atomics
-                .get(line_index)
-                .copied()
-                .unwrap_or((0, 0));
-            let atomic_to = (atomic_from as usize).saturating_add(atomic_len as usize);
-            for atomic in shape
-                .atomics
-                .get(atomic_from as usize..atomic_to)
-                .unwrap_or_default()
-            {
-                self.atomics.push(*atomic);
-            }
-            let atomic_end = self.atomics.len() as u32;
-            self.lines.push(LineOut {
-                x: line.rect.x,
-                y: line.rect.y,
-                width: line.rect.width,
-                height: line.rect.height,
-                baseline: line.baseline,
-                run_start,
-                run_len: run_end - run_start,
-                box_start,
-                box_len: box_end - box_start,
-                atomic_start,
-                atomic_len: atomic_end - atomic_start,
-            });
+        match shape_paragraph(doc, styles, finder, records, index, paragraph) {
+            Ok(shape) => Entry::new(shape.scroll, shape.ink),
+            Err(refusal) => Entry::refused(refusal),
         }
-        Entry::new(
-            line_start,
-            shape.lines.len() as u32,
-            shape.scroll,
-            shape.ink,
-        )
     }
 
     /// Drop every line and keep the memory for the next band.
     pub(super) fn clear(&mut self) {
-        self.lines.clear();
-        self.runs.clear();
-        self.glyphs.clear();
-        self.boxes.clear();
-        self.atomics.clear();
         self.entries.clear();
         self.first = 0;
         self.counts = [0; REFUSAL_NAMES.len() + 1];
@@ -447,64 +259,10 @@ impl Band {
         self.entries.get(index as usize)
     }
 
-    /// Why a paragraph has no lines, or `None` when it has them.
-    pub(super) fn refusal(&self, paragraph: u32) -> Option<Refusal> {
-        Some(self.entry(paragraph)?.refusal())
-    }
-
-    /// Where the lines of one paragraph start in the buffer.
-    pub(super) fn first_line(&self, paragraph: u32) -> u32 {
-        self.entry(paragraph).map_or(0, |entry| entry.line_start())
-    }
-
     /// What the lines of one paragraph add to its block's scroll and ink overflow.
     pub(super) fn extent(&self, paragraph: u32) -> Option<(PhysicalSize, PhysicalRect)> {
         let entry = self.entry(paragraph)?;
         (entry.refusal() == Refusal::None).then_some((entry.scroll, entry.ink))
-    }
-
-    /// The lines of one paragraph, empty when it is not in this band or was refused.
-    pub(super) fn lines(&self, paragraph: u32) -> &[LineOut] {
-        let Some(entry) = self.entry(paragraph) else {
-            return &[];
-        };
-        span(&self.lines, entry.line_start(), entry.line_len)
-    }
-
-    pub(super) fn run(&self, run: u32) -> Option<&RunOut> {
-        self.runs.get(run as usize)
-    }
-
-    /// The text runs of one line of the buffer.
-    pub(super) fn runs(&self, line: u32) -> &[RunOut] {
-        let Some(line) = self.lines.get(line as usize) else {
-            return &[];
-        };
-        span(&self.runs, line.run_start, line.run_len)
-    }
-
-    /// The inline boxes of one line of the buffer.
-    pub(super) fn boxes(&self, line: u32) -> &[BoxOut] {
-        let Some(line) = self.lines.get(line as usize) else {
-            return &[];
-        };
-        span(&self.boxes, line.box_start, line.box_len)
-    }
-
-    /// The atomic boxes of one line of the buffer.
-    pub(super) fn atomics(&self, line: u32) -> &[AtomicOut] {
-        let Some(line) = self.lines.get(line as usize) else {
-            return &[];
-        };
-        span(&self.atomics, line.atomic_start, line.atomic_len)
-    }
-
-    /// The glyphs of one run of the buffer.
-    pub(super) fn glyphs(&self, run: u32) -> &[GlyphOut] {
-        let Some(run) = self.runs.get(run as usize) else {
-            return &[];
-        };
-        span(&self.glyphs, run.glyph_start, run.glyph_len)
     }
 }
 
@@ -638,7 +396,6 @@ pub(super) fn shape_paragraph(
         glyphs: shaped.glyphs,
         atomics,
         line_atomics,
-        height: shaped.height,
         scroll: shaped.scroll,
         ink: shaped.ink,
     })

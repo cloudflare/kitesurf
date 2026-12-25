@@ -9,9 +9,9 @@ use crate::box_tree::{BoxKind, BoxMetadata};
 use crate::context::OofStaticPosition;
 use crate::fc::block::ratio_border_box;
 use crate::fc::replaced_oof::{
-    effective_ratio, padding_border_extents, ratio_content_h_from_w, ratio_content_w_from_h,
-    replaced_size_in, resolve_length, resolve_size, resolved_border, resolved_padding,
-    room_between, shrink_to_fit, solve_axis, stretch_content, to_border_box, AxisInput,
+    effective_ratio, ratio_content_h_from_w, ratio_content_w_from_h, replaced_size_in,
+    resolve_length, resolve_size, resolved_border, resolved_padding, room_between, shrink_to_fit,
+    solve_axis, stretch_content, to_border_box, AxisInput,
 };
 use crate::geometry::{Direction, PhysicalEdges, PhysicalRect, PhysicalSize, WritingMode};
 use crate::style_extract::{AlignValue, BoxStyle, LengthPctAuto};
@@ -50,7 +50,6 @@ pub(super) enum Refusal {
     Alignment,
     InlineCb,
     Multicol,
-    Missing,
 }
 
 /// The box's place and the sizes that its content is laid out at.

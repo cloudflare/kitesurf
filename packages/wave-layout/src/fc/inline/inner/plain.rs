@@ -499,7 +499,6 @@ impl<'t> LineFinder<'t> {
                 holds_annotations: false,
                 line_ends: &[],
                 trim_start: false,
-                trim_end: false,
             },
             &mut s.alignment,
             &mut s.floats,

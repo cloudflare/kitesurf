@@ -624,7 +624,6 @@ struct PlanInput<'a> {
     /// Items at which the lines have to end, by line, or none to fill each line.
     line_ends: &'a [usize],
     trim_start: bool,
-    trim_end: bool,
 }
 struct LineRenderInput<'a> {
     plan: Plan,
@@ -1134,7 +1133,6 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
                 holds_annotations: false,
                 line_ends: &[],
                 trim_start: false,
-                trim_end: false,
             },
             &mut s.alignment,
             &mut s.floats,
@@ -1353,7 +1351,6 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         holds_annotations: space.fragmentainer_block_size.is_some() || space.span_inline.is_some(),
         line_ends: &[],
         trim_start,
-        trim_end,
     };
     let mut cleared_block = make_plans(
         plan_input,
@@ -4236,7 +4233,7 @@ impl TailSpaces {
 
 #[cfg_attr(hotpath_wasm, hotpath::measure)]
 fn make_plans(input: PlanInput<'_>, alignment: &mut Alignment, floats: &mut [LineFloat], exclusions: &mut ExclusionSpace, plans: &mut Vec<Plan>) -> f32 {
-    let PlanInput { items, parts_pool, fonts, style, inline, block_origin, exclusion_inline_origin, indent, strut_height, first_line_style, wrap, quirks, para_base, annotation_space, track_ruby, holds_annotations, line_ends, trim_start, trim_end: _ } = input;
+    let PlanInput { items, parts_pool, fonts, style, inline, block_origin, exclusion_inline_origin, indent, strut_height, first_line_style, wrap, quirks, para_base, annotation_space, track_ruby, holds_annotations, line_ends, trim_start } = input;
     plans.clear();
     let (clone_start, clone_end) = clone_edge_widths(items);
     // From here on there are only the ends of boxes, floats and chances to break.
@@ -4666,7 +4663,7 @@ fn render_line(
     input: LineRenderInput<'_>,
     scroll: &mut PhysicalSize,
 ) -> Option<LineBox> {
-    let LineRenderInput { plan, style, edges, container, height, quirks, retain_lines, offset } = input;
+    let LineRenderInput { plan, style, edges, container, height, quirks, offset } = input;
     let origin = edges.logical.inline_start + plan.band.0 + plan.indent + align(style, plan) + offset.0;
     let line_direction = if plan.base_rtl { Direction::Rtl } else { Direction::Ltr };
     let block = edges.logical.block_start + plan.block + offset.1;

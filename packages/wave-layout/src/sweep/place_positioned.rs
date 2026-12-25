@@ -52,7 +52,6 @@ fn refusal_key(reason: Refusal) -> &'static str {
         Refusal::Alignment => "alignment",
         Refusal::InlineCb => "inlineCb",
         Refusal::Multicol => "multicol",
-        Refusal::Missing => "missing",
     }
 }
 

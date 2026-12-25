@@ -327,7 +327,7 @@ fn leaf_space(
 ) -> ConstraintSpace {
     let boxes = items.sweep.islands.layout.boxes;
     let mut ctx = items.sweep.context();
-    let mut run = Run {
+    let run = Run {
         ctx: &mut ctx,
         boxes,
         space: parent,
@@ -503,7 +503,6 @@ impl ItemSizes for Questions<'_, '_, '_, '_> {
         KernelSize {
             block: answer.size.block,
             first_baseline: answer.size.first,
-            last_baseline: answer.size.last,
         }
     }
 }

@@ -34,11 +34,11 @@ pub(crate) use inner::style_uses_room;
 
 pub(crate) use inner::{
     align_content_shift, align_inline_margins, beside_floats_of, bound_content, cell_block_sizing,
-    establishes_bfc, explicit_block_size, finalize_intrinsic, fits_content, inline_basis,
-    intrinsic_block_basis, is_oof, logical_block_extent, logical_inline_extent, resolve_edges,
-    IntrinsicAccum, ResolvedEdges, clear_flags, finished_block_init, logical_place,
-    measure_orthogonal_block, ratio_block_from_inline, ratio_border_box, ratio_inline_from_block,
-    record_sticky, relative_offset, reproject_space, root_effective_mode_dir, solve_auto_margins,
+    establishes_bfc, explicit_block_size, finalize_intrinsic, fits_content, intrinsic_block_basis,
+    is_oof, logical_block_extent, logical_inline_extent, resolve_edges, IntrinsicAccum,
+    ResolvedEdges, clear_flags, finished_block_init, logical_place, measure_orthogonal_block,
+    ratio_block_from_inline, ratio_border_box, ratio_inline_from_block, record_sticky,
+    relative_offset, reproject_space, root_effective_mode_dir, solve_auto_margins,
 };
 
 /// How long the lines of a box on the other axis are. `room` is what its container has there.

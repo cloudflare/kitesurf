@@ -505,9 +505,6 @@ fn place_segment_columns(
             }
             let deepest = breaks.overflow.bottom_of(child_id, child_bottom);
             let at_break = forced && continues_after(tree, child_id, child_top, cut, axis);
-            let is_table = boxes
-                .get(child.box_id)
-                .is_some_and(|node| node.kind == BoxKind::Table);
             if (deepest <= cut + EPS && !at_break) || hit_budget {
                 if !hit_budget {
                     end_with_column(boxes, tree, child_id, child_top, column_cut, axis);

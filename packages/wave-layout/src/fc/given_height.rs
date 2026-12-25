@@ -170,12 +170,6 @@ impl LayoutCtx<'_> {
         reads_own || (is_column && basis.has_percentage()) || self.reads_outer_height_impl(id, memo)
     }
 
-    /// Whether the height that percentages in the box count from can change its layout. All boxes
-    /// but blocks and the like hand it on to what is in them.
-    pub(crate) fn reads_outer_height(&self, id: BoxId) -> bool {
-        self.reads_outer_height_impl(id, None)
-    }
-
     /// `reads_outer_height`, kept per box in `memo`.
     pub(crate) fn reads_outer_height_memo(&self, id: BoxId, memo: &mut Vec<u8>) -> bool {
         self.reads_outer_height_impl(id, Some(memo))

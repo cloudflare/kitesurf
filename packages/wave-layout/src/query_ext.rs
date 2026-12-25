@@ -290,9 +290,9 @@ fn collect_hit_participants(
     buckets: &mut HitBuckets,
 ) {
     let tree = walk.tree;
-    let Some(owner) = tree.get(parent).filter(|owner| !owner.skips_contents()) else {
+    if tree.get(parent).is_none_or(|owner| owner.skips_contents()) {
         return;
-    };
+    }
     let children: SmallVec<[FragmentId; 8]> = match parent_offset.scrolled {
         Some((_, oy)) => {
             let local = walk.point.1 - oy;

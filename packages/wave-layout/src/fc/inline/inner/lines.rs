@@ -124,7 +124,6 @@ pub(crate) fn shape(
             holds_annotations: false,
             line_ends: &[],
             trim_start: false,
-            trim_end: false,
         },
         &mut s.alignment,
         &mut s.floats,

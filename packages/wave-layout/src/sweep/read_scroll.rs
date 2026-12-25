@@ -128,15 +128,6 @@ impl<'a, 't> ScrollView<'a, 't> {
         start != end
     }
 
-    pub(crate) fn new(
-        doc: &'a Document,
-        records: &'a Records,
-        view: RecordView<'a>,
-        finder: LineFinder<'t>,
-    ) -> Self {
-        Self::build(doc, records, view, Some(finder))
-    }
-
     /// A view that refuses the paragraphs whose extent needs shaped lines.
     pub(crate) fn without_text(
         doc: &'a Document,

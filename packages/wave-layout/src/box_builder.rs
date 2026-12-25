@@ -1096,7 +1096,6 @@ impl Builder<'_> {
     /// An inline image with text or a size is an inline-block that holds its icon and the text.
     /// Its width and height count only when it keeps its size. The text is never in columns.
     #[inline(never)]
-    #[inline(never)]
     fn alt_text_style(&mut self, base: StyleId, alt: AltBox) -> StyleId {
         if let Some(&cached) = self.alt_text_style_cache.get(&(base, alt)) {
             return cached;
@@ -3444,11 +3443,7 @@ fn is_anonymous_table_box(kind: BoxKind) -> bool {
 /// Give layout-dirty boxes their new styles and return the boxes whose style changed, or `None`
 /// if the change needs other boxes. The styles are unchanged then, and the caller builds a tree.
 #[cfg_attr(hotpath_wasm, hotpath::measure)]
-pub fn sync_dirty_styles(
-    tree: &mut BoxTree,
-    doc: &Document,
-    fonts: Option<&FontRegistry>,
-) -> Option<Vec<BoxId>> {
+pub fn sync_dirty_styles(tree: &mut BoxTree, doc: &Document) -> Option<Vec<BoxId>> {
     tree.clear_computed_style_cache();
     if doc.has_shadow_roots() && shadow_boxes_stale(tree, doc) {
         return None;
@@ -4071,7 +4066,7 @@ mod tests {
         doc.mark_node_dirty(text_node, true, true);
         let before = tree.style_count();
         let refresh = |tree: &mut BoxTree| {
-            if sync_dirty_styles(tree, &doc, None).is_none() {
+            if sync_dirty_styles(tree, &doc).is_none() {
                 *tree = build_box_tree(&doc);
             }
         };

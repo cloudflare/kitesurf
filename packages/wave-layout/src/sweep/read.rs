@@ -5,7 +5,6 @@
 //! Geometry answers read from the sweep's records, beside the old FragmentTree answers.
 
 use std::cell::OnceCell;
-use std::mem::size_of;
 use std::sync::Arc;
 
 use smallvec::SmallVec;
@@ -40,10 +39,9 @@ const EMPTY: u32 = u32::MAX;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct RecordPiece(pub(crate) u32);
 
-/// Exact and rounded absolute origins of a record, carried down a walk.
+/// Rounded absolute origins of a record.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Placement {
-    pub(crate) exact: (f32, f32),
     pub(crate) rounded: (f32, f32),
 }
 
@@ -82,15 +80,7 @@ impl Iterator for RecordChildren<'_> {
 impl Placement {
     fn of(origin: Origin) -> Self {
         Self {
-            exact: origin.exact,
             rounded: origin.rounded,
-        }
-    }
-
-    fn into_origin(self) -> Origin {
-        Origin {
-            exact: self.exact,
-            rounded: self.rounded,
         }
     }
 }
@@ -173,18 +163,6 @@ impl NodeIndex {
             }
             slot = (slot + 1) & mask;
         }
-    }
-
-    pub(crate) fn bytes(&self) -> usize {
-        self.slots.len() * size_of::<u32>()
-    }
-
-    pub(crate) fn slots(&self) -> usize {
-        self.slots.len()
-    }
-
-    pub(crate) fn len(&self) -> u32 {
-        self.len
     }
 }
 
@@ -423,10 +401,6 @@ impl<'a> RecordView<'a> {
         (block.parent != NO_RECORD).then_some(RecordPiece(block.parent))
     }
 
-    pub(crate) fn children(&self, piece: RecordPiece) -> RecordChildren<'a> {
-        self.children_with(piece, true)
-    }
-
     /// The live children of a record in document order, out-of-flow boxes included.
     pub(crate) fn all_children(&self, piece: RecordPiece) -> RecordChildren<'a> {
         self.children_with(piece, false)
@@ -445,10 +419,6 @@ impl<'a> RecordView<'a> {
 
     pub(crate) fn root(&self) -> Option<RecordPiece> {
         self.roots().next()
-    }
-
-    pub(crate) fn next_sibling(&self, piece: RecordPiece) -> Option<RecordPiece> {
-        self.next_sibling_with(piece, true)
     }
 
     /// The next live sibling in document order, out-of-flow boxes included.
@@ -660,48 +630,6 @@ impl<'a> RecordView<'a> {
 
     pub(crate) fn border_box(&self, piece: RecordPiece) -> Option<Rounded> {
         Some(Rounded(self.rounded_with_origin(piece)?.0))
-    }
-
-    /// Visit a piece and its live descendants, carrying the exact absolute position down.
-    pub(crate) fn walk(
-        &self,
-        start: RecordPiece,
-        parent: Placement,
-        mut visit: impl FnMut(RecordPiece, PhysicalRect, Placement) -> bool,
-    ) {
-        let Some(first) = self.records.blocks.get(start.0) else {
-            return;
-        };
-        let end_limit = first.end.max(start.0 + 1);
-        let mut index = start.0;
-        let mut origin = parent.into_origin();
-        let mut stack: SmallVec<[(u32, Origin); 16]> = SmallVec::new();
-        while index < end_limit {
-            let Some(block) = self.records.blocks.get(index) else {
-                break;
-            };
-            if block.flags & RECORD_DEAD != 0 {
-                index = block.end;
-            } else {
-                let (rect, _) = block.rounded(origin);
-                let child_origin = self.moved_origin(*block, index, block.parent, origin);
-                let descend = visit(RecordPiece(index), rect, Placement::of(child_origin));
-                if descend && block.end > index + 1 {
-                    stack.push((block.end, origin));
-                    origin = child_origin;
-                    index += 1;
-                } else {
-                    index = block.end;
-                }
-            }
-            while let Some(&(end, saved)) = stack.last() {
-                if index < end {
-                    break;
-                }
-                stack.pop();
-                origin = saved;
-            }
-        }
     }
 
     fn roots(&self) -> impl Iterator<Item = RecordPiece> + 'a {
