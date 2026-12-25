@@ -412,3 +412,271 @@ fn parse_persistent_shape_cache_child_hints_mismatches_and_proto() {
     );
     assert!(engine.realm().vm.heap.miscounted().is_empty());
 }
+
+#[test]
+fn json_shortcuts_match_native_and_fall_back_on_edge_cases() {
+    let mut engine = crate::Engine::new().expect("engine");
+    engine
+        .eval_script(
+            r#"var t = '{"a":1,"b":[1,2,3],"c":"text"}'; var o = {a:1,b:[1,2,3],c:'text'}; 0"#,
+        )
+        .expect("warm");
+    let loop_script = r#"
+        var a = 0;
+        var b = 0;
+        for (var i = 0; i < 4; i++) {
+            a += JSON.parse(t).a;
+            b += JSON.stringify(o).length;
+        }
+        a + '|' + b
+    "#;
+    if !cfg!(feature = "gc_zeal") {
+        let before = crate::counters::total(crate::counters::Event::BuiltinCall);
+        assert_eq!(engine.eval_script(loop_script).expect("shortcuts"), "4|120");
+        assert_eq!(
+            crate::counters::total(crate::counters::Event::BuiltinCall) - before,
+            0
+        );
+    } else {
+        assert_eq!(engine.eval_script(loop_script).expect("shortcuts"), "4|120");
+    }
+    let fallbacks = r#"
+        var out = [];
+        function capture(fn) {
+            try { return String(fn()); } catch (e) { return e.name; }
+        }
+        out.push(capture(function() { return JSON.parse(); }));
+        out.push(capture(function() { return JSON.parse(123); }));
+        out.push(capture(function() {
+            return JSON.parse({ toString() { return '{"z":7}'; } }).z;
+        }));
+        out.push(capture(function() {
+            return JSON.parse('{"a":1}', function(k, v) {
+                return k === 'a' ? v + 1 : v;
+            }).a;
+        }));
+        out.push(capture(function() { return JSON.parse('{bad'); }));
+        out.push(capture(function() { return JSON.stringify(); }));
+        out.push(capture(function() { return JSON.stringify(undefined); }));
+        out.push(capture(function() { return JSON.stringify(Symbol()); }));
+        out.push(capture(function() { return JSON.stringify(() => {}); }));
+        out.push(capture(function() {
+            return JSON.stringify({ a: 1, b: 2 }, ['b']);
+        }));
+        out.join('|')
+    "#;
+    assert_eq!(
+        eval(fallbacks),
+        concat!(
+            "SyntaxError|123|7|2|SyntaxError|undefined|undefined|",
+            "undefined|undefined|{\"b\":2}"
+        )
+    );
+    assert_eq!(
+        eval(
+            r#"
+            JSON.parse = function() { return 99; };
+            JSON.stringify = function() { return 'custom'; };
+            [JSON.parse('{}'), JSON.stringify({})].join('|')
+            "#
+        ),
+        "99|custom"
+    );
+}
+
+#[test]
+fn stringify_deferred_stack_borrowing_ints_strings_and_cycles() {
+    let ints = r#"
+        JSON.stringify([
+            0,1,9,10,99,100,999,1000,9999,10000,2147483647,
+            -1,-9,-10,-99,-100,-999,-2147483648,-0,1e400,-1e400,NaN
+        ])
+    "#;
+    assert_eq!(
+        eval(ints),
+        concat!(
+            "[0,1,9,10,99,100,999,1000,9999,10000,2147483647,",
+            "-1,-9,-10,-99,-100,-999,-2147483648,0,null,null,null]"
+        )
+    );
+    let objects = r#"
+        JSON.stringify({
+            a:0,b:9,c:10,d:99,e:100,f:999,g:1000,h:-1,
+            i:-2147483648,j:2147483647,k:-0,l:1e400
+        })
+    "#;
+    assert_eq!(
+        eval(objects),
+        concat!(
+            r#"{"a":0,"b":9,"c":10,"d":99,"e":100,"f":999,"g":1000,"h":-1,"#,
+            r#""i":-2147483648,"j":2147483647,"k":0,"l":null}"#
+        )
+    );
+    let strings = r#"
+        JSON.stringify([
+            "", "a", " ", "~", "\"", "\\", "\n", "\r", "\t",
+            "\u0000", "\u001f", "\u007f", "\u0080", "caf\u00e9",
+            "\ud800", "\udfff", "\ud83d\ude00"
+        ])
+    "#;
+    assert_eq!(
+        eval(strings),
+        concat!(
+            "[\"\",\"a\",\" \",\"~\",\"\\\"\",\"\\\\\",\"\\n\",\"\\r\",\"\\t\",",
+            "\"\\u0000\",\"\\u001f\",\"\u{7f}\",\"\u{80}\",\"caf\u{e9}\",",
+            "\"\\ud800\",\"\\udfff\",\"\u{1f600}\"]"
+        )
+    );
+    let round_trip = r#"
+        var lens = [0,1,7,8,9,14,15,16,32,63,64,65,256,257];
+        var ok = true;
+        for (var i = 0; i < lens.length; i++) {
+            var s = 'a'.repeat(lens[i]);
+            if (JSON.parse(JSON.stringify({ k: s })).k !== s) ok = false;
+        }
+        ok
+    "#;
+    assert_eq!(eval(round_trip), "true");
+    let layout = r#"
+        (() => {
+            const shared = { x: 1, y: "ok" };
+            const root = {
+                a: 1, empty: [], nums: [1, 2, 3], mid: shared, b: 42,
+                tail: { n: [7, 8], s: "" }
+            };
+            return JSON.stringify(root);
+        })()
+    "#;
+    assert_eq!(
+        eval(layout),
+        concat!(
+            r#"{"a":1,"empty":[],"nums":[1,2,3],"mid":{"x":1,"y":"ok"},"#,
+            r#""b":42,"tail":{"n":[7,8],"s":""}}"#
+        )
+    );
+    let cycles = r#"
+        var out = [];
+        function capture(fn) {
+            try { fn(); return 'no'; } catch (e) { return e.name; }
+        }
+        var a = { x: 1 }; a.self = a;
+        out.push(capture(() => JSON.stringify(a)));
+        var b = { x: 1 }; b.self = b; b.y = 2;
+        out.push(capture(() => JSON.stringify(b)));
+        var c1 = { x: 1 }; var c2 = { y: 2 }; c1.n = c2; c2.back = c1;
+        out.push(capture(() => JSON.stringify(c1)));
+        var d = { a: [] }; d.a.push(d);
+        out.push(capture(() => JSON.stringify(d)));
+        out.join('|')
+    "#;
+    assert_eq!(eval(cycles), "TypeError|TypeError|TypeError|TypeError");
+    let depth_guard = r#"
+        function wrap(inner, n) {
+            var d = inner;
+            for (var i = 0; i < n; i++) d = { a: d };
+            return d;
+        }
+        var e = JSON.stringify(wrap({ a: [] }, 511));
+        var n = JSON.stringify(wrap({ a: [1, 2, 3] }, 511));
+        var ok1 = e.length === 3074 && e.endsWith('{"a":[]}' + '}'.repeat(511));
+        var ok2 = n.length === 3079 && n.endsWith('{"a":[1,2,3]}' + '}'.repeat(511));
+        function rangeErr(inner) {
+            try { JSON.stringify(wrap(inner, 512)); return 'no'; }
+            catch (err) { return err.name; }
+        }
+        [ok1, ok2, rangeErr({ a: [] }), rangeErr({ a: [1, 2, 3] })].join('|')
+    "#;
+    assert_eq!(eval(depth_guard), "true|true|RangeError|RangeError");
+    assert_eq!(
+        eval("JSON.stringify({ a: 1, b: { toJSON() { return 99; } } })"),
+        r#"{"a":1,"b":99}"#
+    );
+    let replacer = r#"
+        JSON.stringify({ a: 1, b: 2 }, function(k, v) {
+            if (k === 'a') this.b = 20;
+            return v;
+        })
+    "#;
+    assert_eq!(eval(replacer), r#"{"a":1,"b":20}"#);
+    assert_eq!(
+        eval("JSON.stringify({ a: 1, b: [1, 2], c: { d: 3 } }, null, 2)"),
+        "{\n  \"a\": 1,\n  \"b\": [\n    1,\n    2\n  ],\n  \"c\": {\n    \"d\": 3\n  }\n}"
+    );
+}
+
+#[test]
+fn parse_scalar_arrays_key_lengths_duplicates_proto_and_eviction() {
+    let scalar_arrays = r#"
+        var a = JSON.parse(
+            '[[],[1],[1,2],[1,2,3],[1,2,3,4],[1,2,"x"],' +
+            '[1,2,3.5],[1,2,-0],[{"a":1},{"a":2}]]');
+        [JSON.stringify(a), 1 / a[7][2] === -Infinity].join('|')
+    "#;
+    assert_eq!(
+        eval(scalar_arrays),
+        concat!(
+            r#"[[],[1],[1,2],[1,2,3],[1,2,3,4],[1,2,"x"],[1,2,3.5],[1,2,0],"#,
+            r#"[{"a":1},{"a":2}]]|true"#
+        )
+    );
+    let mut engine = crate::Engine::new().expect("engine");
+    let keys = r#"{"a":1,"ab":2,"abcd":3,"abcdef":4,"lineNumber":5,"expressionLocation":6}"#;
+    let source = format!(
+        "var first = JSON.stringify(JSON.parse('{keys}')); \
+         var second = JSON.stringify(JSON.parse('{keys}')); \
+         first + '|' + second"
+    );
+    assert_eq!(
+        engine.eval_script(&source).expect("key lengths"),
+        format!("{keys}|{keys}")
+    );
+    assert_eq!(
+        eval(r#"JSON.stringify(JSON.parse('{"a":1,"a":2,"b":3}'))"#),
+        r#"{"a":2,"b":3}"#
+    );
+    assert_eq!(
+        eval(
+            r#"
+            var o = JSON.parse('{"__proto__":{"x":1},"a":2}');
+            [Object.getPrototypeOf(o) === Object.prototype, o.__proto__.x, o.a,
+             JSON.stringify(o)].join('|')
+            "#
+        ),
+        r#"true|1|2|{"__proto__":{"x":1},"a":2}"#
+    );
+    assert_eq!(
+        eval(
+            r#"
+            var o = JSON.parse('{"b":1,"2":2,"0":3,"10":4,"a":5}');
+            [Object.keys(o).join(','), JSON.stringify(o)].join('|')
+            "#
+        ),
+        r#"0,2,10,b,a|{"0":3,"2":2,"10":4,"b":1,"a":5}"#
+    );
+    let mut engine = crate::Engine::new().expect("engine");
+    assert_eq!(
+        engine
+            .eval_script(
+                r#"
+                var warm = JSON.parse('{"k0":1,"k1":2,"k2":3}');
+                [warm.k0, warm.k1, warm.k2].join('|')
+                "#
+            )
+            .expect("warm"),
+        "1|2|3"
+    );
+    let mut items = Vec::new();
+    for i in 0..80 {
+        items.push(format!("{{\"s{i}\":{i},\"t{i}\":{}}}", i + 1));
+    }
+    let big = format!("{{\"k0\":[{}],\"k1\":99,\"k3\":7}}", items.join(","));
+    let source = format!(
+        "var parsed = JSON.parse('{big}'); \
+         [parsed.k0.length, parsed.k0[79].t79, parsed.k1, parsed.k3, \
+         parsed.k2 === undefined].join('|')"
+    );
+    assert_eq!(
+        engine.eval_script(&source).expect("eviction"),
+        "80|80|99|7|true"
+    );
+}

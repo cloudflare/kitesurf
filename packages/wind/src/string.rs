@@ -152,6 +152,11 @@ pub struct JsStringData {
 }
 
 impl JsStringData {
+    #[inline(always)]
+    pub(crate) fn is_ascii(&self) -> bool {
+        self.traits.is_ascii()
+    }
+
     /// The strings that this one is made of, which have to live as long as it does.
     /// Flattening it lets go of them.
     pub(crate) fn children(&self) -> [Option<StringId>; 2] {
@@ -387,6 +392,23 @@ impl StringArena {
             Ok(text) => self.alloc_with_ascii(StringKind::Ascii(AsciiText::from_ascii(text)), true),
             Err(_) => self.alloc_latin1(bytes.to_vec()),
         }
+    }
+
+    /// Interns bytes already proven ASCII without UTF-8 validation.
+    /// Stores 15+ byte strings as ASCII-tagged `Latin1` so `from_utf8` stays off the hot path.
+    #[inline]
+    pub(crate) fn intern_known_ascii(&mut self, bytes: &[u8]) -> StringId {
+        debug_assert!(bytes.is_ascii());
+        if bytes.is_empty() {
+            return StringId::EMPTY;
+        }
+        if bytes.len() == 1 {
+            return StringId(u32::from(bytes[0]) + 1);
+        }
+        if let Some(text) = AsciiText::short_ascii(bytes) {
+            return self.alloc_with_ascii(StringKind::Ascii(text), true);
+        }
+        self.alloc_with_ascii(StringKind::Latin1(bytes.to_vec().into_boxed_slice()), true)
     }
 
     /// Interns pure ASCII text directly without re-scanning or allocating a temporary Vec.

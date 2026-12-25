@@ -97,6 +97,8 @@ impl Shortcut {
     pub(in crate::vm::call) const PROMISE_THEN: Self = Self(84);
     pub(in crate::vm::call) const PROMISE_CATCH: Self = Self(85);
     pub(in crate::vm::call) const PROMISE_RESOLVE: Self = Self(86);
+    pub(in crate::vm::call) const JSON_PARSE: Self = Self(87);
+    pub(in crate::vm::call) const JSON_STRINGIFY: Self = Self(88);
 
     /// Built-ins that call a function for each element. They push frames too, one after another,
     /// and `call::rounds` numbers them after all others.

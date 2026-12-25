@@ -10,7 +10,7 @@ use std::sync::Arc;
 use smallvec::SmallVec;
 
 use super::stringify::{
-    FastError, Serializer, control_escape, has_own, is_exotic, is_latin1_key, write_json_key,
+    FastError, Mode, Serializer, control_escape, has_own, is_exotic, is_latin1_key, write_json_key,
     write_string, write_utf16_json,
 };
 use super::{Ctx, is_callable};
@@ -19,7 +19,8 @@ use crate::cold_sort::cold_sort_indices;
 use crate::heap::{ElementsKind, Heap, ObjHeader, ObjectKind};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
-use crate::vm::name_lists::{JsonPlainLayout, JsonShapePlan, NameLists};
+use crate::vm::name_lists::{JsonLayoutEntry, JsonPlainLayout, JsonShapePlan};
+use crate::vm::name_lists::{NameLists, JSON_LAYOUTS};
 
 enum ShapeWalk {
     Inline(SmallVec<[(Atom, u16); 16]>),
@@ -33,11 +34,16 @@ impl Serializer<'_> {
         header: &ObjHeader,
         ctx: &Ctx<'_>,
         depth: usize,
+        layouts: Option<&mut [JsonLayoutEntry; JSON_LAYOUTS]>,
     ) -> Result<(), FastError> {
         self.out.push_ascii_byte(b'{');
         let mut first = true;
-        self.write_planned_object(id, header, ctx, depth, &mut first)?;
-        self.finish_object(first, depth);
+        self.write_planned_object(id, header, ctx, depth, &mut first, layouts, false)?;
+        if self.gap.is_empty() {
+            self.out.push_ascii_byte(b'}');
+        } else {
+            self.finish_object(first, depth);
+        }
         Ok(())
     }
 
@@ -47,6 +53,7 @@ impl Serializer<'_> {
         header: &ObjHeader,
         ctx: &Ctx<'_>,
         depth: usize,
+        layouts: Option<&mut [JsonLayoutEntry; JSON_LAYOUTS]>,
     ) -> Result<(), FastError> {
         if header.shape == ShapeId::EMPTY && header.elements.is_none() {
             self.out.push_ascii(b"{}");
@@ -55,14 +62,17 @@ impl Serializer<'_> {
         self.out.push_ascii_byte(b'{');
         let mut first = true;
         if header.elements.is_none() && header.shape != ShapeId::DICT {
-            self.write_planned_object(id, header, ctx, depth, &mut first)?;
+            self.write_planned_object(id, header, ctx, depth, &mut first, layouts, true)?;
         } else {
-            self.write_indexed_object(id, header, ctx, depth, &mut first)?;
+            self.write_indexed_object(id, header, ctx, depth, &mut first, layouts)?;
         }
         self.finish_object(first, depth);
         Ok(())
     }
 
+    // Defers `Arc::clone` and `push_stack` until a non-leaf child object is hit because
+    // primitive properties and inline empty/`i32` arrays cannot recurse or form cycles.
+    #[allow(clippy::too_many_arguments)]
     fn write_planned_object(
         &mut self,
         id: ObjectId,
@@ -70,34 +80,132 @@ impl Serializer<'_> {
         ctx: &Ctx<'_>,
         depth: usize,
         first: &mut bool,
+        mut layouts: Option<&mut [JsonLayoutEntry; JSON_LAYOUTS]>,
+        already_stacked: bool,
     ) -> Result<(), FastError> {
-        let direct = self.mode.is_direct();
-        let plan = self.layouts.as_deref_mut().map(|layouts| {
-            let slot = NameLists::json_layout_slot(header.shape);
-            let entry = &mut layouts[slot];
-            if entry.shape != header.shape {
-                entry.shape = header.shape;
-                entry.plan = build_shape_plan(header.shape, ctx, direct);
+        if layouts.is_none() {
+            if !already_stacked {
+                self.push_stack(id)?;
             }
-            entry.plan.clone()
-        });
-        let Some(plan) = plan else {
-            return match self.walk_shape_direct(header.shape, ctx)? {
-                ShapeWalk::Inline(slots) => {
-                    self.write_inline_slots(id, header, ctx, depth, first, &slots)
+            let result = match self.walk_shape_direct(header.shape, ctx) {
+                Ok(ShapeWalk::Inline(slots)) => {
+                    self.write_inline_slots(id, header, ctx, depth, first, &slots, None)
                 }
-                ShapeWalk::Indexed => self.write_indexed_object(id, header, ctx, depth, first),
+                Ok(ShapeWalk::Indexed) => {
+                    self.write_indexed_object(id, header, ctx, depth, first, None)
+                }
+                Err(err) => Err(err),
             };
-        };
-        match plan {
-            JsonShapePlan::Plain(layout) => {
-                self.write_layout(id, header, ctx, depth, first, &layout)
+            if !already_stacked {
+                self.pop_stack();
             }
-            JsonShapePlan::Fallback => Err(FastError::Fallback),
-            JsonShapePlan::Indexed | JsonShapePlan::Empty => {
-                self.write_indexed_object(id, header, ctx, depth, first)
+            return result;
+        }
+        let direct = self.mode.is_direct();
+        let slot = NameLists::json_layout_slot(header.shape);
+        let mut route = 0u8;
+        {
+            let Some(arr) = layouts.as_deref_mut() else {
+                return Ok(());
+            };
+            if arr[slot].shape != header.shape {
+                arr[slot].shape = header.shape;
+                arr[slot].plan = build_shape_plan(header.shape, ctx, direct);
+            }
+            match &arr[slot].plan {
+                JsonShapePlan::Plain(layout) if layout.ascii && self.gap.is_empty() => {}
+                JsonShapePlan::Plain(_) => route = 1,
+                JsonShapePlan::Fallback => return Err(FastError::Fallback),
+                JsonShapePlan::Indexed | JsonShapePlan::Empty => route = 2,
             }
         }
+        if route != 0 {
+            let owned = if route == 1 {
+                layouts.as_deref().and_then(|arr| match &arr[slot].plan {
+                    JsonShapePlan::Plain(layout) => Some(Arc::clone(layout)),
+                    _ => None,
+                })
+            } else {
+                None
+            };
+            if !already_stacked {
+                self.push_stack(id)?;
+            }
+            let result = if route == 2 {
+                self.write_indexed_object(id, header, ctx, depth, first, layouts)
+            } else if let Some(owned) = owned {
+                if self.gap.is_empty() {
+                    self.write_layout(id, header, ctx, depth, first, &owned, layouts)
+                } else {
+                    self.write_layout_formatted(id, header, ctx, depth, first, &owned, layouts)
+                }
+            } else {
+                Ok(())
+            };
+            if !already_stacked {
+                self.pop_stack();
+            }
+            return result;
+        }
+        let mut start = 0usize;
+        let mut owned: Option<Arc<JsonPlainLayout>> = None;
+        let mut stacked = already_stacked;
+        let mut result = Ok(());
+        loop {
+            let paused = if let Some(layout) = owned.as_deref() {
+                self.write_ascii_entries(id, header, ctx, depth, first, layout, start)
+            } else {
+                let Some(arr) = layouts.as_deref() else {
+                    break;
+                };
+                let JsonShapePlan::Plain(layout) = &arr[slot].plan else {
+                    break;
+                };
+                match self.write_ascii_entries(id, header, ctx, depth, first, layout, start) {
+                    Ok(None) => break,
+                    Ok(Some((idx, obj_id, obj_header))) => {
+                        if idx + 1 < layout.entries.len() {
+                            owned = Some(Arc::clone(layout));
+                        }
+                        Ok(Some((idx, obj_id, obj_header)))
+                    }
+                    Err(err) => Err(err),
+                }
+            };
+            let (idx, obj_id, obj_header) = match paused {
+                Ok(Some(hit)) => hit,
+                Ok(None) => break,
+                Err(err) => {
+                    result = Err(err);
+                    break;
+                }
+            };
+            if !stacked {
+                if let Err(err) = self.push_stack(id) {
+                    result = Err(err);
+                    break;
+                }
+                stacked = true;
+            }
+            if let Err(err) = self.write_object_with_header(
+                obj_id,
+                &obj_header,
+                ctx,
+                depth + 1,
+                layouts.as_deref_mut(),
+            ) {
+                result = Err(err);
+                break;
+            }
+            start = idx + 1;
+            if owned.is_none() {
+                break;
+            }
+        }
+        if stacked && !already_stacked {
+            self.pop_stack();
+        }
+        result
     }
 
     fn finish_object(&mut self, first: bool, depth: usize) {
@@ -119,6 +227,7 @@ impl Serializer<'_> {
         Ok(ShapeWalk::Inline(slots))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_inline_slots(
         &mut self,
         id: ObjectId,
@@ -127,6 +236,7 @@ impl Serializer<'_> {
         depth: usize,
         first: &mut bool,
         slots: &[(Atom, u16)],
+        mut layouts: Option<&mut [JsonLayoutEntry; JSON_LAYOUTS]>,
     ) -> Result<(), FastError> {
         for &(atom, offset) in slots {
             let value = read_plain_property(ctx.heap, id, header, offset);
@@ -140,11 +250,114 @@ impl Serializer<'_> {
             *first = false;
             write_json_key(&mut self.out, key);
             self.write_colon();
-            self.write_value(value, ctx, depth + 1)?;
+            self.write_value(value, ctx, depth + 1, layouts.as_deref_mut())?;
         }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn write_ascii_entries(
+        &mut self,
+        id: ObjectId,
+        header: &ObjHeader,
+        ctx: &Ctx<'_>,
+        depth: usize,
+        first: &mut bool,
+        layout: &JsonPlainLayout,
+        start: usize,
+    ) -> Result<Option<(usize, ObjectId, ObjHeader)>, FastError> {
+        let inline_cells = (usize::from(layout.max_offset) < usize::from(header.inline_cap))
+            .then(|| {
+                let base = id.raw() as usize + 2;
+                let words = (usize::from(header.inline_cap) + 1) >> 1;
+                ctx.heap.cells.get(base..base + words)
+            })
+            .flatten();
+        let (array_proto, array_proto_plain) = match &self.mode {
+            Mode::Direct {
+                array_proto,
+                array_proto_plain,
+                ..
+            } => (*array_proto, *array_proto_plain),
+            Mode::Raw => (None, false),
+        };
+        for (idx, &(entry_start, entry_end, offset)) in layout.entries[start..].iter().enumerate() {
+            let value = match inline_cells {
+                Some(cells) => Value(cells[usize::from(offset >> 1)][usize::from(offset & 1)]),
+                None => read_plain_property_fast(ctx.heap, id, header, offset),
+            };
+            if value.is_undefined() || value.is_symbol() {
+                continue;
+            }
+            if let Some(obj_id) = value.as_object() {
+                let obj_header = ctx.heap.header(obj_id);
+                if is_callable(&obj_header) {
+                    if self.mode.is_direct()
+                        && (is_exotic(&obj_header)
+                            || has_own(ctx.heap, &obj_header, Atom::TO_JSON)
+                            || !self.is_plain_proto(ctx.heap, obj_header.proto))
+                    {
+                        return Err(FastError::Fallback);
+                    }
+                    continue;
+                }
+                let key =
+                    &layout.bytes[entry_start as usize + usize::from(*first)..entry_end as usize];
+                let inline_array = if obj_header.kind == ObjectKind::Array
+                    && obj_header.shape == ShapeId::DENSE_ARRAY
+                    && obj_header.proto == array_proto
+                    && array_proto_plain
+                {
+                    match obj_header.elements.and_then(|id| ctx.heap.elements.get(id)) {
+                        None | Some(ElementsKind::Empty) => Some(None),
+                        Some(ElementsKind::InlineI32 { len, data }) => Some(Some((*len, *data))),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(inline) = inline_array {
+                    crate::builtins::check_json_depth(depth + 1).map_err(FastError::Error)?;
+                    self.out.push_ascii(key);
+                    *first = false;
+                    if let Some((len, data)) = inline {
+                        let items = ElementsKind::inline_i32_slice(len, &data);
+                        self.write_i32_array(items, depth + 1);
+                    } else {
+                        self.out.push_ascii(b"[]");
+                    }
+                    continue;
+                }
+                self.out.push_ascii(key);
+                *first = false;
+                return Ok(Some((start + idx, obj_id, obj_header)));
+            }
+            let key = &layout.bytes[entry_start as usize + usize::from(*first)..entry_end as usize];
+            self.out.push_ascii(key);
+            *first = false;
+            if value.is_i32() {
+                self.push_i32(value.as_i32_unchecked());
+            } else if let Some(text) = value.as_string() {
+                write_string(&mut self.out, text, ctx.heap);
+            } else if value.is_f64() {
+                self.push_f64(value.as_f64_unchecked());
+            } else if let Some(flag) = value.as_bool() {
+                self.out.push_ascii(if flag { b"true" } else { b"false" });
+            } else if value.is_null() {
+                self.out.push_ascii(b"null");
+            } else if value.is_bigint() {
+                self.bigint_error::<()>()?;
+            } else {
+                self.write_value(value, ctx, depth + 1, None)?;
+            }
+        }
+        Ok(None)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn write_layout(
         &mut self,
         id: ObjectId,
@@ -153,9 +366,10 @@ impl Serializer<'_> {
         depth: usize,
         first: &mut bool,
         layout: &JsonPlainLayout,
+        mut layouts: Option<&mut [JsonLayoutEntry; JSON_LAYOUTS]>,
     ) -> Result<(), FastError> {
         if !self.gap.is_empty() {
-            return self.write_layout_formatted(id, header, ctx, depth, first, layout);
+            return self.write_layout_formatted(id, header, ctx, depth, first, layout, layouts);
         }
         for &(start, end, offset) in layout.entries.iter() {
             let value = if offset < u16::from(header.inline_cap) {
@@ -186,7 +400,13 @@ impl Serializer<'_> {
                     self.out.push_latin1(key);
                 }
                 *first = false;
-                self.write_object_with_header(obj_id, &obj_header, ctx, depth + 1)?;
+                self.write_object_with_header(
+                    obj_id,
+                    &obj_header,
+                    ctx,
+                    depth + 1,
+                    layouts.as_deref_mut(),
+                )?;
                 continue;
             }
             let key = &layout.bytes[start as usize + usize::from(*first)..end as usize];
@@ -209,7 +429,7 @@ impl Serializer<'_> {
             } else if value.is_bigint() {
                 self.bigint_error::<()>()?;
             } else {
-                self.write_value(value, ctx, depth + 1)?;
+                self.write_value(value, ctx, depth + 1, None)?;
             }
         }
         Ok(())
@@ -217,6 +437,7 @@ impl Serializer<'_> {
 
     #[cold]
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn write_layout_formatted(
         &mut self,
         id: ObjectId,
@@ -225,6 +446,7 @@ impl Serializer<'_> {
         depth: usize,
         first: &mut bool,
         layout: &JsonPlainLayout,
+        mut layouts: Option<&mut [JsonLayoutEntry; JSON_LAYOUTS]>,
     ) -> Result<(), FastError> {
         for &(start, end, offset) in layout.entries.iter() {
             let value = read_plain_property(ctx.heap, id, header, offset);
@@ -240,7 +462,7 @@ impl Serializer<'_> {
                 self.out.push_latin1(key);
             }
             self.out.push_byte(b' ');
-            self.write_value(value, ctx, depth + 1)?;
+            self.write_value(value, ctx, depth + 1, layouts.as_deref_mut())?;
         }
         Ok(())
     }
@@ -252,6 +474,7 @@ impl Serializer<'_> {
         ctx: &Ctx<'_>,
         depth: usize,
         first: &mut bool,
+        mut layouts: Option<&mut [JsonLayoutEntry; JSON_LAYOUTS]>,
     ) -> Result<(), FastError> {
         if header.kind == ObjectKind::BoxedString {
             self.write_characters(id, ctx, depth, first);
@@ -266,7 +489,7 @@ impl Serializer<'_> {
             *first = false;
             self.push_index_key(index);
             self.write_colon();
-            self.write_value(value, ctx, depth + 1)?;
+            self.write_value(value, ctx, depth + 1, layouts.as_deref_mut())?;
         }
         for (atom, value) in named {
             let Some(key) = ctx.atoms.resolve(atom) else {
@@ -279,7 +502,7 @@ impl Serializer<'_> {
             *first = false;
             write_json_key(&mut self.out, key);
             self.write_colon();
-            self.write_value(value, ctx, depth + 1)?;
+            self.write_value(value, ctx, depth + 1, layouts.as_deref_mut())?;
         }
         Ok(())
     }
@@ -419,10 +642,12 @@ fn build_shape_plan(shape: ShapeId, ctx: &Ctx<'_>, direct: bool) -> JsonShapePla
         let end = bytes.len() as u32;
         entries.push((start, end, offset));
     }
+    let max_offset = entries.iter().map(|entry| entry.2).max().unwrap_or(0);
     JsonShapePlan::Plain(Arc::new(JsonPlainLayout {
         bytes: bytes.into_boxed_slice(),
         entries: entries.into_boxed_slice(),
         ascii,
+        max_offset,
     }))
 }
 
@@ -530,6 +755,15 @@ pub(crate) fn read_plain_property(
     }
     let index = u32::from(offset) - u32::from(header.inline_cap);
     heap.outside_value(id, index).unwrap_or(Value::UNDEFINED)
+}
+
+#[inline]
+fn read_plain_property_fast(heap: &Heap, id: ObjectId, header: &ObjHeader, offset: u16) -> Value {
+    if offset < u16::from(header.inline_cap) {
+        return heap.inline_value(id, offset as u8);
+    }
+    let slot = u32::from(offset) - u32::from(header.inline_cap);
+    heap.outside_value(id, slot).unwrap_or(Value::UNDEFINED)
 }
 
 #[cfg(test)]

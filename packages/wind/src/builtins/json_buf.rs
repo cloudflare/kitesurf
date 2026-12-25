@@ -61,17 +61,34 @@ impl JsonBuf {
         let start = self.pos;
         let end = start.saturating_add(bytes.len());
         if let Some(dst) = self.cur.get_mut(start..end) {
-            if bytes.len() <= INLINE_COPY_MAX {
-                copy_up_to_8(dst, bytes);
-            } else if bytes.len() <= NO_BULK_COPY_MAX {
-                copy_slice_no_bulk(dst, bytes);
-            } else {
-                dst.copy_from_slice(bytes);
-            }
+            copy_ascii_inline(dst, bytes);
             self.pos = end;
             return;
         }
         self.push_bytes_slow(bytes);
+    }
+
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub(super) fn push_quoted_ascii(&mut self, bytes: &[u8]) {
+        debug_assert!(bytes.is_ascii());
+        let start = self.pos;
+        let end = start.saturating_add(bytes.len() + 2);
+        if let Some(dst) = self.cur.get_mut(start..end) {
+            dst[0] = b'"';
+            copy_ascii_inline(&mut dst[1..1 + bytes.len()], bytes);
+            dst[1 + bytes.len()] = b'"';
+            self.pos = end;
+            return;
+        }
+        self.push_quoted_ascii_slow(bytes);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_quoted_ascii_slow(&mut self, bytes: &[u8]) {
+        self.push_byte_slow(b'"');
+        self.push_bytes_slow(bytes);
+        self.push_byte_slow(b'"');
     }
 
     #[cfg_attr(not(debug_assertions), inline(always))]
@@ -240,7 +257,7 @@ impl JsonBuf {
         }
         if self.pos <= 256 {
             let id = if self.ascii {
-                strings.intern_ascii(&self.cur[..self.pos])
+                strings.intern_known_ascii(&self.cur[..self.pos])
             } else {
                 strings.intern_latin1(&self.cur[..self.pos])
             };
@@ -272,6 +289,73 @@ impl JsonBuf {
             .iter()
             .map(|&byte| char::from(byte))
             .collect()
+    }
+}
+
+#[inline(always)]
+fn copy_ascii_up_to_8(mut dst: &mut [u8], mut src: &[u8]) {
+    if let Some((s, _)) = src.split_first_chunk::<8>() {
+        if let Some((d, _)) = dst.split_first_chunk_mut::<8>() {
+            *d = *s;
+        }
+        return;
+    }
+    if let Some((s, st)) = src.split_first_chunk::<4>() {
+        if let Some((d, dt)) = core::mem::take(&mut dst).split_first_chunk_mut::<4>() {
+            *d = *s;
+            dst = dt;
+        }
+        src = st;
+    }
+    if let Some((s, st)) = src.split_first_chunk::<2>() {
+        if let Some((d, dt)) = core::mem::take(&mut dst).split_first_chunk_mut::<2>() {
+            *d = *s;
+            dst = dt;
+        }
+        src = st;
+    }
+    if let (Some(&b), Some(d)) = (src.first(), dst.first_mut()) {
+        *d = b;
+    }
+}
+
+#[inline(never)]
+fn copy_ascii_9_to_64(mut dst: &mut [u8], mut src: &[u8]) {
+    while let Some((s, st)) = src.split_first_chunk::<8>() {
+        let Some((d, dt)) = core::mem::take(&mut dst).split_first_chunk_mut::<8>() else {
+            break;
+        };
+        *d = *s;
+        src = st;
+        dst = dt;
+    }
+    if let Some((s, st)) = src.split_first_chunk::<4>() {
+        if let Some((d, dt)) = core::mem::take(&mut dst).split_first_chunk_mut::<4>() {
+            *d = *s;
+            dst = dt;
+        }
+        src = st;
+    }
+    if let Some((s, st)) = src.split_first_chunk::<2>() {
+        if let Some((d, dt)) = core::mem::take(&mut dst).split_first_chunk_mut::<2>() {
+            *d = *s;
+            dst = dt;
+        }
+        src = st;
+    }
+    if let (Some(&b), Some(d)) = (src.first(), dst.first_mut()) {
+        *d = b;
+    }
+}
+
+#[inline(always)]
+fn copy_ascii_inline(dst: &mut [u8], src: &[u8]) {
+    if src.len() <= INLINE_COPY_MAX {
+        copy_ascii_up_to_8(dst, src);
+    } else if src.len() <= NO_BULK_COPY_MAX {
+        copy_ascii_9_to_64(dst, src);
+    } else {
+        dst.copy_from_slice(src);
     }
 }
 

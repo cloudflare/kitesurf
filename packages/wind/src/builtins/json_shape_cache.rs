@@ -33,13 +33,13 @@ impl ShapeHint {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct CachedShape {
     pub(super) shape: ShapeId,
     pub(super) class: SlabClass,
     pub(super) count: u8,
     pub(super) has_proto: bool,
-    pub(super) atoms: [Atom; MAX_CACHED_PROPS],
+    pub(super) first_atom: Atom,
     offsets: [(u8, u8); MAX_CACHED_PROPS],
     pub(super) child_hints: [ShapeHint; MAX_CACHED_PROPS],
     key_bytes: [u8; MAX_KEY_BYTES],
@@ -54,23 +54,22 @@ pub(crate) struct ShapeCache {
 impl ShapeCache {
     pub(crate) fn new() -> Self {
         Self {
-            slots: [None; SLOTS],
+            slots: core::array::from_fn(|_| None),
             last_root: ShapeHint::NONE,
         }
     }
 
     #[inline]
-    pub(super) fn header_and_atoms(
+    pub(super) fn header_meta(
         &self,
         slot_idx: u8,
         expected: ShapeId,
-    ) -> Option<(usize, SlabClass, bool, [Atom; MAX_CACHED_PROPS])> {
-        let entry = (*self.slots.get(usize::from(slot_idx))?)?;
+    ) -> Option<(usize, SlabClass, bool)> {
+        let entry = self.slots.get(usize::from(slot_idx))?.as_ref()?;
         (entry.shape == expected && entry.shape.is_dynamic()).then_some((
             usize::from(entry.count),
             entry.class,
             entry.has_proto,
-            entry.atoms,
         ))
     }
 
@@ -78,7 +77,7 @@ impl ShapeCache {
     pub(super) fn child_hint(&self, slot_idx: u8, expected: ShapeId, index: usize) -> ShapeHint {
         self.slots
             .get(usize::from(slot_idx))
-            .and_then(|slot| *slot)
+            .and_then(|slot| slot.as_ref())
             .filter(|entry| {
                 entry.shape == expected
                     && entry.shape.is_dynamic()
@@ -119,8 +118,7 @@ impl ShapeCache {
         else {
             return KeyMatch::Miss;
         };
-        if entry.shape != expected || !entry.shape.is_dynamic() || index >= usize::from(entry.count)
-        {
+        if entry.shape != expected || index >= usize::from(entry.count) {
             return KeyMatch::Miss;
         }
         let key_colon = key_colon(entry, index);
@@ -147,13 +145,13 @@ impl ShapeCache {
         let bucket = ((first.as_u32() as usize) & (BUCKETS - 1)) * 2;
         for offset in 0..2 {
             let slot_idx = bucket + offset;
-            let Some(entry) = self.slots[slot_idx] else {
+            let Some(entry) = self.slots[slot_idx].as_ref() else {
                 continue;
             };
-            if entry.count < 2 || !entry.shape.is_dynamic() || entry.atoms[0] != first {
+            if entry.count < 2 || !entry.shape.is_dynamic() || entry.first_atom != first {
                 continue;
             }
-            let key_colon = key_colon(&entry, 1);
+            let key_colon = key_colon(entry, 1);
             let len = key_colon.len();
             let matched = bytes
                 .get(pos..pos + len)
@@ -180,7 +178,10 @@ impl ShapeCache {
         let bucket = ((first.as_u32() as usize) & (BUCKETS - 1)) * 2;
         for offset in 0..2 {
             let slot_idx = bucket + offset;
-            if self.slots[slot_idx].is_some_and(|entry| entry.shape == shape) {
+            if self.slots[slot_idx]
+                .as_ref()
+                .is_some_and(|entry| entry.shape == shape)
+            {
                 return ShapeHint::new(shape, slot_idx as u8);
             }
         }
@@ -189,7 +190,7 @@ impl ShapeCache {
             class,
             count: count as u8,
             has_proto: false,
-            atoms: [Atom::INVALID; MAX_CACHED_PROPS],
+            first_atom: first,
             offsets: [(0, 0); MAX_CACHED_PROPS],
             child_hints: [ShapeHint::NONE; MAX_CACHED_PROPS],
             key_bytes: [0; MAX_KEY_BYTES],
@@ -212,7 +213,6 @@ impl ShapeCache {
             cached.key_bytes[text_end] = b'"';
             cached.key_bytes[text_end + 1] = b':';
             cached.offsets[index] = (used as u8, len as u8);
-            cached.atoms[index] = atom;
             cached.has_proto |= text == "__proto__";
             used += len;
         }
@@ -221,7 +221,7 @@ impl ShapeCache {
         } else if self.slots[bucket + 1].is_none() {
             bucket + 1
         } else {
-            self.slots[bucket + 1] = self.slots[bucket];
+            self.slots.swap(bucket, bucket + 1);
             bucket
         };
         self.slots[slot_idx] = Some(cached);
@@ -281,9 +281,14 @@ fn fast_bytes_eq(a: &[u8], b: &[u8]) -> bool {
     }
     match a.len() {
         0..4 => a.iter().eq(b),
-        4..=8 => {
+        4 => a.first_chunk::<4>() == b.first_chunk::<4>(),
+        5..=8 => {
             a.first_chunk::<4>() == b.first_chunk::<4>()
                 && a.last_chunk::<4>() == b.last_chunk::<4>()
+        }
+        9..=16 => {
+            a.first_chunk::<8>() == b.first_chunk::<8>()
+                && a.last_chunk::<8>() == b.last_chunk::<8>()
         }
         _ => {
             let (aw, _) = a.as_chunks::<8>();

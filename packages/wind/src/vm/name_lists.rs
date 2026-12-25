@@ -182,6 +182,7 @@ pub(crate) struct JsonPlainLayout {
     pub(crate) bytes: Box<[u8]>,
     pub(crate) entries: Box<[(u32, u32, u16)]>,
     pub(crate) ascii: bool,
+    pub(crate) max_offset: u16,
 }
 
 #[derive(Clone)]
