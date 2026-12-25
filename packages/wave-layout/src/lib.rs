@@ -1962,21 +1962,28 @@ impl LayoutEngine {
 
     /// Drop the lines that a print rebuilt far from the view once the print has finished.
     pub fn release_far_text_for_print(&mut self) {
-        if !self.inline_eviction_disabled {
-            self.drop_far_lines_for_print();
+        if self.inline_eviction_disabled {
+            return;
         }
-    }
-
-    fn drop_far_lines_for_print(&mut self) {
         self.shaped_view = None;
-        let around_scrolled = self.around_scrolled();
+        let (around_scrolled, band) = (self.around_scrolled(), self.root_frame().band);
         let mut far = Vec::new();
-        let mut walk = FarTextWalk {
-            engine: self,
-            around_scrolled: &around_scrolled,
-            far: &mut far,
-        };
-        self.visit_frames_where(&mut walk);
+        for id in self.fragments.evicted_layouts.keys().copied() {
+            let Some(f) = self.fragments.get(id) else {
+                continue;
+            };
+            if !matches!(f.payload(), FragmentPayload::LineRange { .. })
+                || self.print_rows_unknown(id, f)
+                || around_scrolled.contains(&id)
+            {
+                continue;
+            }
+            let rect = crate::query::absolute_border_rect(&self.fragments, id, &self.scroll);
+            let height = self.height_with_overflow(f);
+            if rect.is_some_and(|r| !crate::intersects_range(r.y, height, band)) {
+                far.push(id);
+            }
+        }
         let mut freed = 0usize;
         for id in far {
             freed += self.line_storage_bytes(id);

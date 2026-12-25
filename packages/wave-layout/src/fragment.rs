@@ -910,7 +910,7 @@ pub struct FragmentTree {
     alloc_order: Vec<FragmentId>,
     evicted_text: FxHashMap<FragmentId, EvictedText>,
     slices: FxHashMap<FragmentId, SmallVec<[(usize, NodeId); 1]>>, // With the place in the text.
-    evicted_layouts: FxHashMap<FragmentId, EvictedLayout>,
+    pub(crate) evicted_layouts: FxHashMap<FragmentId, EvictedLayout>,
     flows: FxHashMap<FragmentId, BlockFlow>,
     spaces: SharedSpaces,
     /// The out-of-flow boxes that a box left to its ancestors, by the fragment of the box. Their
