@@ -6,16 +6,16 @@
 //! Loading headers in a small burst overlaps misses while keeping DFS subtree locality.
 
 use crate::heap::{
-    Arena, ClosureData, ElementsKind, FLAG_CLEAN, FLAG_SHARED_ELEMENTS, Heap, ObjectKind,
-    PromiseData, Trace,
+    Arena, ClosureData, ElementsKind, FLAG_CLEAN, FLAG_SHARED_ELEMENTS, GeneratorData, Heap,
+    ObjectKind, PromiseData, Trace,
 };
 use crate::value::{ObjectId, ShapeId, Value};
 
 use super::{
-    PLAIN_ARRAY, PLAIN_ARRAY_MASK, PLAIN_CLOSURE, PLAIN_MASK, PLAIN_ORDINARY, PLAIN_PROMISE,
-    Pending, PopOutcome, Work, mark_other, mark_proto_words, mark_shared_owner_slow,
-    mark_string_fast, pop_value_to_mark, push_slot_words, scan, scan_array_fast, scan_closure_fast,
-    scan_overflow_cold, scan_promise_fast,
+    PLAIN_ARRAY, PLAIN_ARRAY_MASK, PLAIN_CLOSURE, PLAIN_GENERATOR, PLAIN_MASK, PLAIN_ORDINARY,
+    PLAIN_PROMISE, Pending, PopOutcome, Work, filtered, mark_other, mark_proto_words,
+    mark_shared_owner_slow, mark_string_fast, pop_value_to_mark, push_slot_words, scan,
+    scan_array_fast, scan_closure_fast, scan_overflow_cold, scan_promise_fast,
 };
 
 const BATCH_LEN: usize = 8;
@@ -54,6 +54,7 @@ fn scan_marked_object_batched(
     elem_slots: &[Option<ElementsKind>],
     promises: &mut Arena<PromiseData>,
     closures: &mut Arena<ClosureData>,
+    generators: &mut Arena<GeneratorData>,
     work: &mut Work,
     raw: u32,
     all_clean: bool,
@@ -175,6 +176,20 @@ fn scan_marked_object_batched(
         );
         return None;
     }
+    if word1 == 0 && (word3 & PLAIN_ARRAY_MASK) == PLAIN_GENERATOR {
+        *visited += 1;
+        filtered::scan_generator_fast(
+            marks,
+            str_clean,
+            str_compound,
+            generators,
+            work,
+            next,
+            word0,
+            second[0],
+        );
+        return None;
+    }
     ObjectId::from_raw(raw).map(Pending::Scan)
 }
 
@@ -191,6 +206,7 @@ fn drain_fast_full(
     elem_slots: &[Option<ElementsKind>],
     promises: &mut Arena<PromiseData>,
     closures: &mut Arena<ClosureData>,
+    generators: &mut Arena<GeneratorData>,
     work: &mut Work,
 ) -> (i64, usize, Option<Pending>) {
     let mut newly_old = 0i64;
@@ -254,6 +270,7 @@ fn drain_fast_full(
                 elem_slots,
                 promises,
                 closures,
+                generators,
                 work,
                 batch[i],
                 all_clean,
@@ -310,6 +327,7 @@ pub(super) fn drain_full_in(heap: &mut Heap, work: &mut Work) {
                 elements,
                 promises,
                 closures,
+                generators,
                 ..
             } = heap;
             let (str_clean, str_compound) = strings.mark_parts();
@@ -325,6 +343,7 @@ pub(super) fn drain_full_in(heap: &mut Heap, work: &mut Work) {
                 elem_slots,
                 promises,
                 closures,
+                generators,
                 work,
             )
         };
