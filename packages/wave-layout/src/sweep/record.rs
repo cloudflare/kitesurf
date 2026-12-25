@@ -183,7 +183,8 @@ const _: () = assert!(size_of::<RecordList<f32>>() <= 4);
 
 const CHUNK_BYTES: usize = 64 * 1024;
 
-/// A list that grows by whole chunks, so that growing copies nothing and leaves no hole behind.
+/// A list that grows by whole chunks, so that a push leaves no hole behind and only the last
+/// chunk ever has spare slots.
 #[derive(Debug)]
 pub(super) struct Chunks<T> {
     chunks: Vec<Vec<T>>,
@@ -206,6 +207,9 @@ impl<T> Chunks<T> {
     const MASK: usize = Self::PER_CHUNK - 1;
     /// The first chunk stays small, so small pages allocate little and no chunk ever grows.
     const FIRST: usize = 32;
+    /// A later chunk starts at this many entries and grows to `PER_CHUNK` as records arrive,
+    /// so the last chunk of a list holds few slots that no record uses.
+    const SEED: usize = 16;
 
     /// The chunk and the offset in it of an index. The first chunk is smaller than the rest.
     fn locate(index: usize) -> (usize, usize) {
@@ -240,7 +244,14 @@ impl<T> Chunks<T> {
     #[inline(never)]
     fn push_chunk(&mut self) {
         let capacity = Self::chunk_capacity(self.chunks.len());
-        self.chunks.push(Vec::with_capacity(capacity));
+        // The first chunk is sized exactly; a later one grows as it fills, so the last chunk
+        // of a list keeps no empty slots.
+        let start = if capacity > Self::FIRST {
+            Self::SEED
+        } else {
+            capacity
+        };
+        self.chunks.push(Vec::with_capacity(start));
     }
 
     /// Inline so a record is built in the chunk, not in a temporary that is copied over.

@@ -109,6 +109,15 @@ fn trim_vec<T>(slots: &mut Vec<T>) {
 /// Clear `slots` and fill it with `len` copies of `value`, keeping its capacity.
 fn reset<T: Clone>(slots: &mut Vec<T>, len: usize, value: T) {
     slots.clear();
+    if slots.capacity() < len {
+        // Exact on the first fill and doubled after, so a pass keeps no spare slots.
+        let want = if slots.capacity() == 0 {
+            len
+        } else {
+            slots.capacity().saturating_mul(2).max(len)
+        };
+        slots.reserve_exact(want);
+    }
     slots.resize(len, value);
 }
 
@@ -863,8 +872,7 @@ fn reset_records(slot: &mut Records, kept: &mut Kept) {
 /// Reset the per-block style slots, dropping the old styles out of the hot function.
 #[inline(never)]
 fn reset_missing(missing: &mut Vec<Option<Arc<BoxStyle>>>, len: usize) {
-    missing.clear();
-    missing.resize(len, None);
+    reset(missing, len, None);
 }
 
 /// Update the records, sweep, and map the records to boxes and styles for the bridge.
@@ -1778,6 +1786,32 @@ fn find_box(
         .find(|&id| free(&id) && boxes.get(id).and_then(|node| node.node_id) == Some(block.node))
 }
 
+/// Two bits per node: zero unknown, one without inline content, two with.
+struct InlineMemo {
+    bits: Vec<u8>,
+}
+
+impl InlineMemo {
+    fn new(nodes: usize) -> Self {
+        Self {
+            bits: vec![0u8; nodes.div_ceil(4)],
+        }
+    }
+
+    fn get(&self, at: usize) -> u8 {
+        self.bits
+            .get(at >> 2)
+            .map_or(0, |byte| (byte >> ((at & 3) * 2)) & 3)
+    }
+
+    fn set(&mut self, at: usize, value: u8) {
+        if let Some(byte) = self.bits.get_mut(at >> 2) {
+            let shift = (at & 3) * 2;
+            *byte = (*byte & !(3 << shift)) | ((value & 3) << shift);
+        }
+    }
+}
+
 /// Build box subtrees only for the nodes that the sweep hands to the old engine.
 #[inline(never)]
 fn build_leaf_boxes(
@@ -1788,7 +1822,7 @@ fn build_leaf_boxes(
     box_ids: &mut NodeBoxes,
 ) {
     let mut candidates: Vec<(u32, NodeId)> = Vec::with_capacity(doc.node_count() / 16 + 4);
-    let mut inline_memo = vec![0u8; doc.node_count()];
+    let mut inline_memo = InlineMemo::new(doc.node_count());
     for (node, _) in doc.iter_nodes() {
         let Some(el) = doc.element(node) else {
             continue;
@@ -1853,7 +1887,7 @@ fn leaf_candidate(
     styles: &mut Styles<'_>,
     el: &ElementData,
     node: NodeId,
-    inline_memo: &mut [u8],
+    inline_memo: &mut InlineMemo,
 ) -> bool {
     let Some(style_id) = styles.of(el) else {
         return false;
@@ -1895,13 +1929,12 @@ fn subtree_has_inline_content(
     styles: &mut Styles<'_>,
     node: NodeId,
     flat: bool,
-    memo: &mut [u8],
+    memo: &mut InlineMemo,
 ) -> bool {
     let at = node.index() as usize;
-    if let Some(&known) = memo.get(at) {
-        if known != 0 {
-            return known == 2;
-        }
+    let known = memo.get(at);
+    if known != 0 {
+        return known == 2;
     }
     let mut found = false;
     let mut child = flat::first_child(doc, node, flat);
@@ -1947,9 +1980,7 @@ fn subtree_has_inline_content(
         }
         child = flat::after(doc, node, id, flat);
     }
-    if let Some(slot) = memo.get_mut(at) {
-        *slot = if found { 2 } else { 1 };
-    }
+    memo.set(at, if found { 2 } else { 1 });
     found
 }
 
