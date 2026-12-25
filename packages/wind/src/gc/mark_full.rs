@@ -18,25 +18,41 @@ use super::{
     scan_overflow_cold, scan_promise_fast,
 };
 
-const BATCH_LEN: usize = 8;
+const BATCH_LEN: usize = 16;
 const MIN_BATCH_LEN: usize = 4;
 // Two MiB of cells overflows per-core L2 cache; smaller heaps stay on the unbatched drain.
 // Keeping small collections off prefetch_batch avoids call and copy overhead on L2 hits.
 pub(super) const MIN_PREFETCH_GRANULES: usize = 2 * 1024 * 1024 / crate::heap::GRANULE_BYTES;
 
-// Tiny out-of-line burst with no register spills or data-dependent branches so all 8 objects'
-// header loads issue concurrently inside the CPU's reorder buffer.
+#[inline(always)]
+fn prefetch_one(cells: &[[u64; 2]], raw: u32, expected: u64, proto_diff: &mut u64, and3: &mut u64) {
+    let index = raw as usize;
+    if let Some([first, second]) = cells.get(index..index + 2) {
+        *proto_diff |= first[0] ^ expected;
+        *and3 &= second[1];
+    }
+}
+
+// Unrolled 8-at-a-time burst so up to 16 objects' header loads overlap inside the ROB/MSHRs
+// without letting wasm-opt roll or inline the prefetch loop into `drain_full_in`.
 #[inline(never)]
 pub(super) fn prefetch_batch(cells: &[[u64; 2]], batch: &[u32], last_proto: u32) -> (u64, u64) {
     let expected = u64::from(last_proto) << 32;
     let mut proto_diff = 0u64;
     let mut and3 = u64::MAX;
-    for &raw in batch {
-        let index = raw as usize;
-        if let Some([first, second]) = cells.get(index..index + 2) {
-            proto_diff |= first[0] ^ expected;
-            and3 &= second[1];
-        }
+    let mut chunks = batch.chunks_exact(8);
+    for chunk in chunks.by_ref() {
+        prefetch_one(cells, chunk[0], expected, &mut proto_diff, &mut and3);
+        prefetch_one(cells, chunk[1], expected, &mut proto_diff, &mut and3);
+        prefetch_one(cells, chunk[2], expected, &mut proto_diff, &mut and3);
+        prefetch_one(cells, chunk[3], expected, &mut proto_diff, &mut and3);
+        prefetch_one(cells, chunk[4], expected, &mut proto_diff, &mut and3);
+        prefetch_one(cells, chunk[5], expected, &mut proto_diff, &mut and3);
+        prefetch_one(cells, chunk[6], expected, &mut proto_diff, &mut and3);
+        prefetch_one(cells, chunk[7], expected, &mut proto_diff, &mut and3);
+    }
+    for &raw in chunks.remainder() {
+        prefetch_one(cells, raw, expected, &mut proto_diff, &mut and3);
     }
     (proto_diff >> 32, and3)
 }
