@@ -1049,9 +1049,6 @@ impl LayoutEngine {
             // copied subtree does not re-stick a box that clips inside of it.
             self.forget_layouts_around_sticky_boxes();
         }
-        if !needs_boxes && reuse_allowed {
-            needs_boxes = !self.restyle_boxes(doc, &dirty, auto_changed);
-        }
         let use_records = self.record_layout && !auto_in_place;
         if needs_boxes && !use_records {
             reuse_allowed = self.rebuild_boxes(
@@ -1957,6 +1954,13 @@ impl LayoutEngine {
     pub fn evict_far_text_for_print(&mut self) {
         let limit = crate::far_text::TEXT_BUDGET.max(2 * self.text_left);
         if !self.inline_eviction_disabled && self.fragments.text_bytes() > limit {
+            self.drop_far_lines_for_print();
+        }
+    }
+
+    /// Drop the lines that a print rebuilt far from the view once the print has finished.
+    pub fn release_far_text_for_print(&mut self) {
+        if !self.inline_eviction_disabled {
             self.drop_far_lines_for_print();
         }
     }

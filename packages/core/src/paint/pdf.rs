@@ -244,7 +244,7 @@ pub(crate) fn evict_recorded_page_layouts(doc: &mut WaveDoc) {
     if doc.layout.inline_keep_extent().is_some() {
         return;
     }
-    doc.layout.evict_far_text_for_print();
+    doc.layout.release_far_text_for_print();
 }
 
 fn walk_fragments(view: LayoutView<'_>, visit: &mut impl FnMut(Piece, PhysicalRect)) {
