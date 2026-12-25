@@ -1016,7 +1016,7 @@ impl<'a> ReplayContext<'a> {
         inline_cache: Option<&mut InlineImageCache>,
     ) -> Self {
         let (inline_images, inline_solid) = decode_inline_images_borrowed(resources, inline_cache);
-        let mut fonts_by_id = HashMap::new();
+        let mut fonts_by_id = HashMap::with_capacity(resources.font_meta.len());
         for (font_id, meta) in &resources.font_meta {
             fonts_by_id.insert(
                 *font_id,
@@ -1109,10 +1109,12 @@ struct ReplayVisitor<'a, 'b, S: PaintScene> {
     rect_clip: bool,
     /// The scene carries a CSS filter; rect clips stay layers so filter outputs stay clipped.
     has_filter: bool,
-    /// CSS filter chain from `on_layer_filter` for the next `on_push_layer`.
-    pending_filter: Option<Vec<scene_decode::DecodedFilterEffect>>,
+    /// CSS filter chain from `on_layer_filter` for the next `on_push_layer`, reused per layer.
+    pending_filter: Vec<scene_decode::DecodedFilterEffect>,
+    pending_filter_set: bool,
     /// CSS backdrop-filter chain from `on_backdrop_filter` for the next `on_push_layer`.
-    pending_backdrop_filter: Option<Vec<scene_decode::DecodedFilterEffect>>,
+    pending_backdrop_filter: Vec<scene_decode::DecodedFilterEffect>,
+    pending_backdrop_filter_set: bool,
     /// Reusable `BezPath` scratch buffer so draw ops avoid per-call `Vec<PathEl>` allocations.
     path_buf: BezPath,
     /// Current `PAINT_PATTERN` sub-scene nesting depth (capped at `MAX_PATTERN_DEPTH`).
@@ -1352,8 +1354,10 @@ impl<'a, 'b, S: PaintScene> ReplayVisitor<'a, 'b, S> {
             aliased: false,
             rect_clip: false,
             has_filter: false,
-            pending_filter: None,
-            pending_backdrop_filter: None,
+            pending_filter: Vec::new(),
+            pending_filter_set: false,
+            pending_backdrop_filter: Vec::new(),
+            pending_backdrop_filter_set: false,
             path_buf: BezPath::new(),
             pattern_depth: self.pattern_depth + 1,
             gradient_cache: None,
@@ -1529,8 +1533,10 @@ impl<'a, 'b, S: PaintScene> ReplayVisitor<'a, 'b, S> {
                         aliased: false,
                         rect_clip: false,
                         has_filter: false,
-                        pending_filter: None,
-                        pending_backdrop_filter: None,
+                        pending_filter: Vec::new(),
+                        pending_filter_set: false,
+                        pending_backdrop_filter: Vec::new(),
+                        pending_backdrop_filter_set: false,
                         path_buf: BezPath::new(),
                         pattern_depth: self.pattern_depth + 1,
                         gradient_cache: None,
@@ -1570,11 +1576,15 @@ impl<'a, 'b, S: PaintScene> ReplayVisitor<'a, 'b, S> {
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
     fn on_layer_filter(&mut self, effects: &[scene_decode::DecodedFilterEffect]) {
-        self.pending_filter = Some(effects.to_vec());
+        self.pending_filter.clear();
+        self.pending_filter.extend_from_slice(effects);
+        self.pending_filter_set = true;
     }
 
     fn on_backdrop_filter(&mut self, effects: &[scene_decode::DecodedFilterEffect]) {
-        self.pending_backdrop_filter = Some(effects.to_vec());
+        self.pending_backdrop_filter.clear();
+        self.pending_backdrop_filter.extend_from_slice(effects);
+        self.pending_backdrop_filter_set = true;
     }
 
     fn on_push_layer(
@@ -1587,19 +1597,23 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
     ) {
         let blend = BlendMode::new(mix_from_u8(blend_mix), compose_from_u8(blend_compose));
         fill_bez_path(&mut self.path_buf, clip_path);
-        // anyrender's filter graph needs the painted content's bounds to size
-        // its filter region; the layer's clip is the content the filter sees.
-        let filter_bounds = self.path_buf.bounding_box();
-        let filter = self
-            .pending_filter
-            .take()
-            .and_then(|effects| scene_decode::build_filter(&effects, filter_bounds))
-            .map(Arc::new);
-        let backdrop_filter = self
-            .pending_backdrop_filter
-            .take()
-            .and_then(|effects| scene_decode::build_filter(&effects, filter_bounds))
-            .map(Arc::new);
+        // anyrender's filter graph needs the painted content's bounds to size its filter
+        // region; only a pending filter reads them, so a plain layer skips the walk.
+        let filter_bounds = if self.pending_filter_set || self.pending_backdrop_filter_set {
+            self.path_buf.bounding_box()
+        } else {
+            kurbo::Rect::ZERO
+        };
+        let filter = if std::mem::take(&mut self.pending_filter_set) {
+            scene_decode::build_filter(&self.pending_filter, filter_bounds).map(Arc::new)
+        } else {
+            None
+        };
+        let backdrop_filter = if std::mem::take(&mut self.pending_backdrop_filter_set) {
+            scene_decode::build_filter(&self.pending_backdrop_filter, filter_bounds).map(Arc::new)
+        } else {
+            None
+        };
         // The wire carries no clip fill rule (see RecordingScene::push_layer).
         self.scene.push_layer(
             Fill::NonZero,
@@ -2113,8 +2127,10 @@ pub(crate) fn replay_into_with_cache<S: PaintScene>(
         aliased: false,
         rect_clip: false,
         has_filter: composition.has_filter,
-        pending_filter: None,
-        pending_backdrop_filter: None,
+        pending_filter: Vec::new(),
+        pending_filter_set: false,
+        pending_backdrop_filter: Vec::new(),
+        pending_backdrop_filter_set: false,
         path_buf: BezPath::with_capacity(64),
         pattern_depth: 0,
         gradient_cache: None,
@@ -2599,6 +2615,8 @@ pub struct StreamingPdf {
     /// Options of the even and of the odd pages after the first one, if they differ.
     later: Option<[PdfRenderOptions; 2]>,
     pages: usize,
+    /// Built Krilla images, reused by every page the session appends.
+    images: crate::paint::pdf_paint::KrillaImageCache,
 }
 
 #[cfg(all(
@@ -2662,8 +2680,9 @@ fn render_pdf_impl(
         return Err("empty pdf scene envelope".to_string());
     }
     let mut pdf_doc = krilla::Document::new();
+    let mut images = crate::paint::pdf_paint::KrillaImageCache::default();
     for scene_bytes in scenes {
-        replay_pdf_page(&mut pdf_doc, store, scene_bytes, options)?;
+        replay_pdf_page(&mut pdf_doc, store, scene_bytes, options, &mut images)?;
     }
     pdf_doc
         .finish()
@@ -2679,6 +2698,7 @@ fn replay_pdf_page(
     store: &ResourceStore,
     scene_bytes: &[u8],
     options: PdfRenderOptions,
+    images: &mut crate::paint::pdf_paint::KrillaImageCache,
 ) -> Result<(), String> {
     use crate::paint::pdf_paint::{
         paint_white_background, push_page_clip, push_px_to_pt_scale, KrillaPaintScene,
@@ -2727,7 +2747,8 @@ fn replay_pdf_page(
     push_page_clip(&mut surface, content_w as f32, stripe_h as f32);
     {
         let stripe = kurbo::Rect::new(0.0, 0.0, content_w.into(), stripe_h.into());
-        let mut kps = KrillaPaintScene::new(&mut surface, Some(stripe));
+        images.sync_generation(store.resource_generation);
+        let mut kps = KrillaPaintScene::new(&mut surface, Some(stripe), images);
         replay_into(scene_bytes, store, &mut kps)?;
     }
     surface.pop();
@@ -3600,11 +3621,13 @@ impl SceneRasterizer {
         dst_x: i32,
         dst_y: i32,
     ) -> Result<(), String> {
+        // The patch reuses the scratch pixels, so a scroll frame allocates no third buffer.
+        let buffer = std::mem::take(&mut *self.scratch.borrow_mut());
         let (patch, pw, ph, stats) = replay_to_rgba_with(
             scene,
             &self.store.borrow(),
             &mut self.renderer.borrow_mut(),
-            Vec::new(),
+            buffer,
         )?;
         *self.last_stats.borrow_mut() = stats;
         blit_rgba(
@@ -3620,6 +3643,7 @@ impl SceneRasterizer {
             dst_y.clamp(0, h) as u32,
             dst_y.saturating_add(ph as i32).clamp(0, h) as u32,
         );
+        *self.scratch.borrow_mut() = patch;
         Ok(())
     }
 
@@ -3726,6 +3750,7 @@ impl SceneRasterizer {
             },
             later: later.map(|boxes| boxes.map(options_of)),
             pages: 0,
+            images: crate::paint::pdf_paint::KrillaImageCache::default(),
         }
     }
 
@@ -3741,9 +3766,11 @@ impl SceneRasterizer {
         };
         let options = pdf.page_options();
         let store = self.store.borrow();
+        let mut images = std::mem::take(&mut pdf.images);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            replay_pdf_page(&mut document, &store, scene, options)
+            replay_pdf_page(&mut document, &store, scene, options, &mut images)
         }));
+        pdf.images = images;
         drop(store);
         let result = result.map(|inner| inner.map(|()| document));
         match self.record_result(result, "appendPdfPage") {

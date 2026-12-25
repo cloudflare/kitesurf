@@ -37,8 +37,62 @@ use skrifa::{FontRef, MetadataProvider};
 const NORMALIZED_COORD_SCALE: f32 = 16_384.0;
 const RGBA_ALPHA_MAX: f32 = 255.0;
 
+/// One stored RGBA blob, named by its address, length and pixel dimensions.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct KrillaImageKey {
+    ptr: usize,
+    len: usize,
+    width: u32,
+    height: u32,
+}
+
+/// Krilla images built from stored RGBA, kept so a repeated brush copies its pixels once.
+#[derive(Default)]
+pub(crate) struct KrillaImageCache {
+    entries: HashMap<KrillaImageKey, KrillaImage>,
+    generation: u64,
+}
+
+/// Krilla keeps every image it is handed for the document's life, so the map is only a
+/// rebuild cache and can stop growing once it covers the common repeated brushes.
+const MAX_CACHED_KRILA_IMAGES: usize = 64;
+
+impl KrillaImageCache {
+    /// Drops the cache when the store changed, since a freed blob's address can be reused.
+    pub(crate) fn sync_generation(&mut self, generation: u64) {
+        if self.generation != generation {
+            self.generation = generation;
+            self.entries.clear();
+        }
+    }
+
+    fn get_or_build(&mut self, brush: &peniko::ImageBrushRef<'_>) -> Option<KrillaImage> {
+        let img = brush.image;
+        if img.format != peniko::ImageFormat::Rgba8 || img.width == 0 || img.height == 0 {
+            return None;
+        }
+        let data = img.data.data();
+        // The store owns the blob for the whole replay, so address and length name the image.
+        let key = KrillaImageKey {
+            ptr: data.as_ptr() as usize,
+            len: data.len(),
+            width: img.width,
+            height: img.height,
+        };
+        if let Some(cached) = self.entries.get(&key) {
+            return Some(cached.clone());
+        }
+        let image = KrillaImage::from_rgba8(data.to_vec(), img.width, img.height);
+        if self.entries.len() < MAX_CACHED_KRILA_IMAGES {
+            self.entries.insert(key, image.clone());
+        }
+        Some(image)
+    }
+}
+
 pub struct KrillaPaintScene<'a, 'b> {
     surface: &'a mut Surface<'b>,
+    images: &'a mut KrillaImageCache,
     font_cache: HashMap<FontKey, CachedFont>,
     layer_pops: Vec<u32>,
     /// One entry per open layer: whether it is a mask layer. PDF cannot mask what is already
@@ -47,20 +101,34 @@ pub struct KrillaPaintScene<'a, 'b> {
     mask_depth: u32,
     pending_text: String,
     pending_text_ranges: Vec<std::ops::Range<usize>>,
+    /// Reused run scratch, so a page of text allocates once per buffer instead of per run.
+    glyph_scratch: Vec<AnyGlyph>,
+    krilla_glyph_scratch: Vec<KrillaGlyph>,
+    gid_scratch: Vec<u32>,
+    text_scratch: String,
     /// The page stripe in scene space, so pattern fallbacks skip tiles the page clips away.
     cull_rect: Option<kurbo::Rect>,
 }
 
 impl<'a, 'b> KrillaPaintScene<'a, 'b> {
-    pub fn new(surface: &'a mut Surface<'b>, cull_rect: Option<kurbo::Rect>) -> Self {
+    pub fn new(
+        surface: &'a mut Surface<'b>,
+        cull_rect: Option<kurbo::Rect>,
+        images: &'a mut KrillaImageCache,
+    ) -> Self {
         Self {
             surface,
+            images,
             font_cache: HashMap::new(),
             layer_pops: Vec::with_capacity(16),
             mask_layers: Vec::with_capacity(16),
             mask_depth: 0,
             pending_text: String::new(),
             pending_text_ranges: Vec::new(),
+            glyph_scratch: Vec::new(),
+            krilla_glyph_scratch: Vec::new(),
+            gid_scratch: Vec::new(),
+            text_scratch: String::new(),
             cull_rect,
         }
     }
@@ -88,12 +156,14 @@ struct CachedFont {
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct FontKey {
     blob_ptr: usize,
-    coord_bytes: Vec<u8>,
+    /// Variation coordinates inline: most runs have none, so the key stays allocation free.
+    coord_bytes: smallvec::SmallVec<[u8; 16]>,
 }
 
 impl FontKey {
     fn new(blob_ptr: usize, coords: &[NormalizedCoord]) -> Self {
-        let coord_bytes: Vec<u8> = coords.iter().flat_map(|c| c.to_le_bytes()).collect();
+        let coord_bytes: smallvec::SmallVec<[u8; 16]> =
+            coords.iter().flat_map(|c| c.to_le_bytes()).collect();
         Self {
             blob_ptr,
             coord_bytes,
@@ -262,7 +332,7 @@ impl anyrender::PaintScene for KrillaPaintScene<'_, '_> {
         let pushed_transform = push_transform_if_needed(self.surface, transform);
 
         if let anyrender::Paint::Image(img_ref) = &paint_ref {
-            if let Some(img) = image_brush_to_krilla(img_ref) {
+            if let Some(img) = self.images.get_or_build(img_ref) {
                 let bounds = shape.bounding_box();
                 let (img_w, img_h) = (bounds.width() as f32, bounds.height() as f32);
                 let (tx, ty) = (bounds.x0 as f32, bounds.y0 as f32);
@@ -346,8 +416,11 @@ impl anyrender::PaintScene for KrillaPaintScene<'_, '_> {
         let mut color = paint_ref_to_solid_color(&paint_ref);
         color.a = ((color.a as f32) * brush_alpha.clamp(0.0, 1.0)).round() as u8;
 
-        let collected: Vec<AnyGlyph> = glyphs.collect();
+        let mut collected = std::mem::take(&mut self.glyph_scratch);
+        collected.clear();
+        collected.extend(glyphs);
         if collected.is_empty() {
+            self.glyph_scratch = collected;
             return;
         }
 
@@ -359,19 +432,27 @@ impl anyrender::PaintScene for KrillaPaintScene<'_, '_> {
 
         let start = KrillaPoint::from_xy(collected[0].x, collected[0].y);
         let n = collected.len();
-        let mut krilla_glyphs: Vec<KrillaGlyph> = Vec::with_capacity(n);
+        let mut krilla_glyphs = std::mem::take(&mut self.krilla_glyph_scratch);
+        krilla_glyphs.clear();
+        krilla_glyphs.reserve(n);
 
         let has_source = source_ranges.len() == n;
         if has_source {
-            let gids: Vec<u32> = collected.iter().map(|g| g.id).collect();
+            let mut gids = std::mem::take(&mut self.gid_scratch);
+            gids.clear();
+            gids.extend(collected.iter().map(|g| g.id));
             map_clusters_to_widest_glyph(&mut source_ranges, &gids, |gids| {
                 glyph_advances(font, normalized_coords, gids)
             });
+            self.gid_scratch = gids;
         }
         let mut text_buf = if has_source {
             source_text
         } else {
-            String::with_capacity(n)
+            self.pending_text = source_text;
+            let mut scratch = std::mem::take(&mut self.text_scratch);
+            scratch.clear();
+            scratch
         };
 
         for i in 0..n {
@@ -413,6 +494,13 @@ impl anyrender::PaintScene for KrillaPaintScene<'_, '_> {
 
         if pushed_transform {
             self.surface.pop();
+        }
+        self.glyph_scratch = collected;
+        self.krilla_glyph_scratch = krilla_glyphs;
+        if has_source {
+            self.pending_text = text_buf;
+        } else {
+            self.text_scratch = text_buf;
         }
     }
 
@@ -671,18 +759,6 @@ fn rect_path(x0: f32, y0: f32, x1: f32, y1: f32) -> Option<KrillaPath> {
     pb.line_to(x0, y1);
     pb.close();
     pb.finish()
-}
-
-fn image_brush_to_krilla(brush: &peniko::ImageBrushRef<'_>) -> Option<KrillaImage> {
-    let img = brush.image;
-    if img.format != peniko::ImageFormat::Rgba8 || img.width == 0 || img.height == 0 {
-        return None;
-    }
-    Some(KrillaImage::from_rgba8(
-        img.data.data().to_vec(),
-        img.width,
-        img.height,
-    ))
 }
 
 fn get_or_register_font<'c>(

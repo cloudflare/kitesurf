@@ -14,14 +14,14 @@ use kurbo::Point;
 use crate::paint::scene_record::{
     fx_hash_u64, FILTER_COLOR_MATRIX, FILTER_DROP_SHADOW, FILTER_GAUSSIAN_BLUR,
     FONT_METADATA_BYTES, FONT_METADATA_HASH_BYTES, GLYPH_TEXT_RANGE_BYTES, HEADER_MAGIC,
-    HEADER_SIZE, MAX_PATTERN_DEPTH, PAINT_GRADIENT, PAINT_IMAGE, PAINT_PATTERN, PAINT_SAME_AS_PREV,
-    PAINT_SOLID, PATH_CLOSE, PATH_CURVE, PATH_END_TAG, PATH_LINE, PATH_MOVE, PATH_PREC_F32,
-    PATH_PREC_Q3, PATH_PREC_RECT_F32, PATH_PREC_RECT_Q3, PATH_QUAD, Q3_PIXELS_PER_UNIT,
-    RES_KIND_FONT_METADATA, RES_KIND_GLYPH_OUTLINE, RES_KIND_IMAGE, SCENE_RESOURCE_COUNT_BYTES,
-    TAG_ALIASED, TAG_BACKDROP_FILTER, TAG_BOX_SHADOW, TAG_FILL, TAG_GLYPH_RUN,
-    TAG_GLYPH_RUN_COMPACT, TAG_GLYPH_TEXT, TAG_LAYER_FILTER, TAG_PART, TAG_POP_LAYER,
-    TAG_PUSH_CLIP_LAYER, TAG_PUSH_LAYER, TAG_PUSH_MASK_LAYER, TAG_RECT_CLIP, TAG_SCENE_META,
-    TAG_STROKE, TAG_TEXT_RUN, TXFORM_FULL, TXFORM_IDENTITY, TXFORM_SAME_AS_PREV,
+    HEADER_SIZE, IMAGE_REF_HINT_BYTES, MAX_PATTERN_DEPTH, PAINT_GRADIENT, PAINT_IMAGE,
+    PAINT_PATTERN, PAINT_SAME_AS_PREV, PAINT_SOLID, PATH_CLOSE, PATH_CURVE, PATH_END_TAG,
+    PATH_LINE, PATH_MOVE, PATH_PREC_F32, PATH_PREC_Q3, PATH_PREC_RECT_F32, PATH_PREC_RECT_Q3,
+    PATH_QUAD, Q3_PIXELS_PER_UNIT, RES_KIND_FONT_METADATA, RES_KIND_GLYPH_OUTLINE, RES_KIND_IMAGE,
+    SCENE_RESOURCE_COUNT_BYTES, TAG_ALIASED, TAG_BACKDROP_FILTER, TAG_BOX_SHADOW, TAG_FILL,
+    TAG_GLYPH_RUN, TAG_GLYPH_RUN_COMPACT, TAG_GLYPH_TEXT, TAG_LAYER_FILTER, TAG_PART,
+    TAG_POP_LAYER, TAG_PUSH_CLIP_LAYER, TAG_PUSH_LAYER, TAG_PUSH_MASK_LAYER, TAG_RECT_CLIP,
+    TAG_SCENE_META, TAG_STROKE, TAG_TEXT_RUN, TXFORM_FULL, TXFORM_IDENTITY, TXFORM_SAME_AS_PREV,
     TXFORM_TRANSLATE_F32, TXFORM_TRANSLATE_Q3, WIRE_VERSION,
 };
 
@@ -774,6 +774,10 @@ pub trait SceneVisitor {
     ) {
     }
 
+    /// Whether the decoder should report each op's byte length through `on_op_bytes`.
+    fn wants_op_bytes(&self) -> bool {
+        false
+    }
     fn on_op_bytes(&mut self, _tag: u8, _bytes: usize) {}
 
     fn on_part_begin(&mut self, _node_id: u64, _part: ScenePart) {}
@@ -894,8 +898,11 @@ fn walk_resource_table<'a>(
             );
             continue;
         }
-        let payload = if include_inline_data || (kind == ResourceKind::Image && format == 2) {
+        // A ref-only parse keeps just the size hint, so the walk copies no image payload.
+        let payload = if include_inline_data {
             data
+        } else if kind == ResourceKind::Image && format == 2 {
+            &data[..data.len().min(IMAGE_REF_HINT_BYTES)]
         } else {
             &[]
         };
@@ -1082,6 +1089,8 @@ fn decode_op_stream(
     let mut text_range_scratch: Vec<core::ops::Range<usize>> = Vec::new();
     let mut filter_scratch: Vec<DecodedFilterEffect> = Vec::new();
     let mut kern_scratch: Vec<(u16, i8)> = Vec::new();
+    // Only a stats visitor reads op byte lengths, so a replay skips the call per op.
+    let track_op_bytes = visitor.wants_op_bytes();
 
     while cur.pos < cur.buf.len() {
         let op_start = cur.pos;
@@ -1292,12 +1301,14 @@ fn decode_op_stream(
                 });
             }
         }
-        let stat_tag = if tag == TAG_GLYPH_RUN_COMPACT {
-            TAG_GLYPH_RUN
-        } else {
-            tag
-        };
-        visitor.on_op_bytes(stat_tag, cur.pos - op_start);
+        if track_op_bytes {
+            let stat_tag = if tag == TAG_GLYPH_RUN_COMPACT {
+                TAG_GLYPH_RUN
+            } else {
+                tag
+            };
+            visitor.on_op_bytes(stat_tag, cur.pos - op_start);
+        }
     }
     Ok(())
 }
@@ -2215,6 +2226,9 @@ impl SceneVisitor for StatsVisitor {
     }
     fn on_box_shadow(&mut self, _t: DecodedTransform, _shadow: &DecodedBoxShadow) {
         self.box_shadow += 1;
+    }
+    fn wants_op_bytes(&self) -> bool {
+        true
     }
     fn on_op_bytes(&mut self, tag: u8, bytes: usize) {
         if tag == TAG_SCENE_META {

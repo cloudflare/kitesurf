@@ -209,12 +209,10 @@ impl RbiImageRecency {
 }
 
 fn unpack_u64_set(bytes: &[u8]) -> std::collections::HashSet<u64> {
-    bytes
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|chunk| u64::from_le_bytes(*chunk))
-        .collect()
+    let chunks = bytes.as_chunks::<8>().0;
+    let mut out = std::collections::HashSet::with_capacity(chunks.len());
+    out.extend(chunks.iter().map(|chunk| u64::from_le_bytes(*chunk)));
+    out
 }
 
 fn ink_rect_for_node(doc: &WaveDoc, node_id: NodeId) -> Option<kurbo::Rect> {
@@ -1176,13 +1174,12 @@ impl DomHandle {
             .filter(|&id| doc.dom.links(id).is_some() && !lineage.contains(&id) && !inside(id))
             .collect();
         drop(doc);
-        let external: Vec<u32> = kept.iter().map(|&id| self.external_node_id(id)).collect();
         let mut out = String::from("{\"ids\":[");
-        for (index, id) in external.iter().enumerate() {
+        for (index, &id) in kept.iter().enumerate() {
             if index > 0 {
                 out.push_str(", ");
             }
-            let _ = write!(out, "{id}");
+            let _ = write!(out, "{}", self.external_node_id(id));
         }
         out.push_str("],\"overflow\":");
         out.push_str(if overflow { "true" } else { "false" });
@@ -1544,6 +1541,8 @@ impl DomHandle {
             }
         }
         enum FontDataRef<'a> {
+            /// A static engine asset name, which needs no copy.
+            StaticAsset(&'static str),
             Asset(String),
             Blob(&'a [u8]),
         }
@@ -1560,7 +1559,7 @@ impl DomHandle {
         for h in &font_datas {
             if let Some(name) = crate::resources::fonts::font_asset_name_for_hash(*h) {
                 let idx = font_bytes.get(h).map(|(_, i)| *i).unwrap_or(0);
-                resolved_font_datas.push((*h, idx, FontDataRef::Asset(name.to_string())));
+                resolved_font_datas.push((*h, idx, FontDataRef::StaticAsset(name)));
             } else if let Some(key) = crate::resources::fonts::font_engine_key_for_hash(*h) {
                 let idx = font_bytes.get(h).map(|(_, i)| *i).unwrap_or(0);
                 resolved_font_datas.push((*h, idx, FontDataRef::Asset(key)));
@@ -1618,6 +1617,7 @@ impl DomHandle {
             + resolved_font_datas
                 .iter()
                 .map(|(_, _, r)| match r {
+                    FontDataRef::StaticAsset(n) => n.len() + 5,
                     FontDataRef::Asset(n) => n.len() + 5,
                     FontDataRef::Blob(b) => b.len() + 5,
                 })
@@ -1665,6 +1665,10 @@ impl DomHandle {
             out.push(crate::paint::scene_record::RBI_RESOURCE_KIND_FONT_DATA);
             out.extend_from_slice(&hash.to_le_bytes());
             let (ref_type, body): (u8, &[u8]) = match r {
+                FontDataRef::StaticAsset(n) => (
+                    crate::paint::scene_record::FONT_DATA_REF_ASSET,
+                    n.as_bytes(),
+                ),
                 FontDataRef::Asset(n) => (
                     crate::paint::scene_record::FONT_DATA_REF_ASSET,
                     n.as_bytes(),
@@ -1690,19 +1694,20 @@ impl DomHandle {
             Ok(h) => h,
             Err(_) => return Vec::new(),
         };
-        let resources = match crate::paint::scene_decode::parse_resources(scene, &header) {
+        // The ref parse borrows every payload, so only the sizes cross the walk.
+        let resources = match crate::paint::scene_decode::parse_resource_refs(scene, &header) {
             Ok(r) => r,
             Err(_) => return Vec::new(),
         };
         let have_img = unpack_u64_set(have_images);
         let have_fnt = unpack_u64_set(have_fonts);
-        let mut image_hashes: Vec<u8> = Vec::new();
+        let mut image_hashes: Vec<u8> = Vec::with_capacity(resources.by_hash.len() * 8);
         for (hash, res) in &resources.by_hash {
             if res.format != 0 && !have_img.contains(hash) {
                 image_hashes.extend_from_slice(&hash.to_le_bytes());
             }
         }
-        let mut font_data_hashes: Vec<u8> = Vec::new();
+        let mut font_data_hashes: Vec<u8> = Vec::with_capacity(resources.font_meta.len() * 8);
         let mut seen = std::collections::HashSet::new();
         for meta in resources.font_meta.values() {
             if meta.blob_hash != 0 {
