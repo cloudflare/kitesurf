@@ -1127,8 +1127,10 @@ pub(super) fn prepare(
     shape_items(ctx, s, false, key.available, key.plaintext, key.base_rtl);
     // The first line gets its style from sources that every pass collects again.
     let can_outlive_pass = !ctx.first_line_sources.contains_key(&root);
-    // Only boxes that a flex, grid, table or shrink-to-fit context can ask again keep content.
-    if can_outlive_pass && !may_repeat(ctx, root) {
+    // Only boxes that a flex, grid, table or shrink-to-fit context can ask again keep content,
+    // unless the page keeps its prepared cache across passes anyway.
+    let kept_across_passes = ctx.boxes.len() <= crate::PREPARED_CACHE_BOXES;
+    if can_outlive_pass && !kept_across_passes && !may_repeat(ctx, root) {
         return;
     }
     // Ruby overhang reads the raw items after a restore; nothing else does.

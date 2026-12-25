@@ -1713,7 +1713,9 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         let scroll_frag = ctx.scroll_container_fragment(box_id);
         crate::fc::replaced_oof::record_sticky_constraint_in(ctx, fragment, style, cb, cb_frag, scroll_frag);
     }
-    s.trim_large();
+    if ctx.boxes.len() > crate::PREPARED_CACHE_BOXES {
+        s.trim_large();
+    }
     ctx.inline_scratch = Some(s);
     fragment
 }
