@@ -6,8 +6,6 @@
 
 mod parse;
 
-use std::borrow::Cow;
-
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
@@ -33,8 +31,8 @@ use crate::properties::{
     expand_shorthand, lookup_shorthand, parse_css_wide, property_meta, resolve_logical_property,
     CssWideKeyword, ExpandedDecl, PropertyId,
 };
-use crate::values::var::try_borrow_simple_var;
-use crate::values::{parse_length_or_pct, substitute_vars, EvalContext, ResolvedLengthPct};
+use crate::values::var::{substitute_vars_into, try_borrow_simple_var};
+use crate::values::{parse_length_or_pct, EvalContext, ResolvedLengthPct};
 
 /// Concrete media and font metrics extracted once per cascade pass.
 #[derive(Clone, Copy, Debug)]
@@ -62,6 +60,10 @@ pub struct WinnerDecl<'a> {
     pub compiled: CompiledValue,
 }
 
+/// Source-text cache of interned font families for one pass's pool; bounded.
+const FONT_FAMILY_CACHE_MAX: usize = 32;
+const FONT_FAMILY_KEY_MAX: usize = 128;
+
 #[derive(Default)]
 pub(crate) struct ColdApplyState {
     rare: Option<RareLayout>,
@@ -70,6 +72,8 @@ pub(crate) struct ColdApplyState {
     effects: Option<EffectsStyle>,
     cssom_extra: Option<CssomExtra>,
     touched: bool,
+    var_buf: String,
+    font_families: FxHashMap<String, (FontFamilyId, GenericFamily)>,
 }
 
 impl ColdApplyState {
@@ -263,7 +267,7 @@ impl<'s> ApplyState<'s> {
         wide: CssWideKeyword,
         limits: &StyleLimits,
         pool: &StylePool,
-        cache: &mut Option<ShorthandCache<'a>>,
+        scratch: &mut ApplyScratch<'a>,
     ) -> Option<usize> {
         let physical = resolve_logical_property(
             decl.property,
@@ -284,7 +288,7 @@ impl<'s> ApplyState<'s> {
             if target != physical {
                 continue;
             }
-            if resolve_winner_value(candidate, self, limits, pool, cache).is_none() {
+            if resolve_winner_value(candidate, self, limits, pool, scratch).is_none() {
                 continue;
             }
             return Some(candidate_idx);
@@ -446,6 +450,11 @@ impl<'s> ApplyState<'s> {
 
 type ShorthandCache<'a> = FxHashMap<(&'static str, &'a str), Option<Vec<ExpandedDecl>>>;
 
+struct ApplyScratch<'a> {
+    cache: Option<ShorthandCache<'a>>,
+    buf: String,
+}
+
 /// Apply all winning declarations for one element and intern the result.
 pub fn apply_declarations<'a>(
     parent: StyleId,
@@ -506,7 +515,38 @@ pub(crate) fn apply_declarations_with_scratch<'a>(
     names: CustomNames<'a>,
     atoms: &mut CustomAtoms,
 ) -> StyleId {
-    let mut state = ApplyState::new(parent, parent_flex_grid, pool, cold_scratch);
+    let mut scratch: ApplyScratch<'a> = ApplyScratch {
+        cache: None,
+        buf: std::mem::take(&mut cold_scratch.var_buf),
+    };
+    let style = apply_with_state(
+        &mut ApplyState::new(parent, parent_flex_grid, pool, cold_scratch),
+        winners,
+        env,
+        limits,
+        registry,
+        pool,
+        &mut scratch,
+        names,
+        atoms,
+    );
+    cold_scratch.var_buf = scratch.buf;
+    style
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_with_state<'a>(
+    state: &mut ApplyState,
+    winners: &mut [WinnerDecl<'a>],
+    env: ResolveEnv,
+    limits: &StyleLimits,
+    registry: &PropertyRegistry,
+    pool: &mut StylePool,
+    scratch: &mut ApplyScratch<'a>,
+    names: CustomNames<'a>,
+    atoms: &mut CustomAtoms,
+) -> StyleId {
+    let parent = state.parent;
     if winners.is_empty()
         && registry.is_empty()
         && (state.box_style.flags & FLAG_FONT_SIZE_DEFAULT) == 0
@@ -532,20 +572,11 @@ pub(crate) fn apply_declarations_with_scratch<'a>(
         if let Some(cached) = cached {
             state.box_style.custom_props = cached;
         } else {
-            apply_custom_pass(&mut state, winners, limits, registry, pool, names, atoms);
+            apply_custom_pass(state, winners, limits, registry, pool, names, atoms);
         }
     }
-    let mut cache: Option<ShorthandCache<'a>> = None;
     if has_early || (state.box_style.flags & FLAG_FONT_SIZE_DEFAULT) != 0 {
-        apply_early_pass(
-            &mut state,
-            winners,
-            &early_indices,
-            env,
-            limits,
-            pool,
-            &mut cache,
-        );
+        apply_early_pass(state, winners, &early_indices, env, limits, pool, scratch);
     }
     let env = state.effective_env(env);
     for (idx, decl) in winners.iter().enumerate() {
@@ -553,7 +584,7 @@ pub(crate) fn apply_declarations_with_scratch<'a>(
             continue;
         }
         let cursor = WinnerCursor { winners, idx };
-        apply_winner(&mut state, decl, cursor, env, limits, pool, &mut cache);
+        apply_winner(state, decl, cursor, env, limits, pool, scratch);
     }
     state.finish(pool)
 }
@@ -606,10 +637,11 @@ fn expand_pending(
     custom_id: CustomPropsId,
     limits: &StyleLimits,
     pool: &StylePool,
+    scratch: &mut String,
 ) -> Option<Vec<ExpandedDecl>> {
-    let substituted = resolve_var_or_unset(raw, custom_id, limits, pool)?;
+    let substituted = resolve_var_or_unset(raw, custom_id, limits, pool, scratch)?;
     let shorthand = lookup_shorthand(sh_name)?;
-    expand_shorthand(shorthand, &substituted, limits)
+    expand_shorthand(shorthand, substituted, limits)
 }
 
 fn pending_expansion<'a, 'c>(
@@ -618,13 +650,14 @@ fn pending_expansion<'a, 'c>(
     limits: &StyleLimits,
     pool: &StylePool,
     cache: &'c mut Option<ShorthandCache<'a>>,
+    scratch: &mut String,
 ) -> Option<&'c ExpandedDecl> {
     let sh_name = decl.pending_shorthand?;
     let value = decl.value;
     let cache = cache.get_or_insert_with(FxHashMap::default);
     let expanded: &'c Option<Vec<ExpandedDecl>> = cache
         .entry((sh_name, value))
-        .or_insert_with(|| expand_pending(value, sh_name, custom_id, limits, pool));
+        .or_insert_with(|| expand_pending(value, sh_name, custom_id, limits, pool, scratch));
     let list = expanded.as_ref()?;
     list.iter()
         .rev()
@@ -669,16 +702,26 @@ fn copy_or_own_str<'a>(value: &str) -> ResolvedValue<'a> {
     ResolvedValue::Owned(value.to_owned())
 }
 
-fn resolve_winner_value<'a>(
+fn copy_or_scratch<'v>(value: &str, scratch: &'v mut String) -> ResolvedValue<'v> {
+    if value.len() <= 64 {
+        return copy_or_own_str(value);
+    }
+    scratch.clear();
+    scratch.push_str(value);
+    ResolvedValue::Borrowed(scratch.as_str())
+}
+
+fn resolve_winner_value<'v, 'a: 'v>(
     decl: &WinnerDecl<'a>,
     state: &ApplyState,
     limits: &StyleLimits,
     pool: &StylePool,
-    cache: &mut Option<ShorthandCache<'a>>,
-) -> Option<ResolvedValue<'a>> {
+    scratch: &'v mut ApplyScratch<'a>,
+) -> Option<ResolvedValue<'v>> {
     if decl.pending_shorthand.is_none() && matches!(decl.compiled, CompiledValue::RawNoVar) {
         return Some(ResolvedValue::Borrowed(decl.value));
     }
+    let ApplyScratch { cache, buf } = scratch;
     let custom_id = state.box_style.custom_props;
     if decl.pending_shorthand.is_none() {
         let lookup = |name: &str| {
@@ -689,19 +732,16 @@ fn resolve_winner_value<'a>(
             if borrowed.trim_ascii().is_empty() {
                 return None;
             }
-            return Some(copy_or_own_str(borrowed));
+            return Some(copy_or_scratch(borrowed, buf));
         }
     }
     if decl.pending_shorthand.is_some() {
-        let entry = pending_expansion(decl, custom_id, limits, pool, cache)?;
-        let resolved = resolve_var_or_unset(&entry.value, custom_id, limits, pool)?;
-        return Some(ResolvedValue::Owned(resolved.into_owned()));
+        let entry = pending_expansion(decl, custom_id, limits, pool, cache, buf)?;
+        let resolved = resolve_var_or_unset(&entry.value, custom_id, limits, pool, buf)?;
+        return Some(ResolvedValue::Borrowed(resolved));
     }
-    let resolved = resolve_var_or_unset(decl.value, custom_id, limits, pool)?;
-    Some(match resolved {
-        Cow::Borrowed(s) => ResolvedValue::Borrowed(s),
-        Cow::Owned(s) => ResolvedValue::Owned(s),
-    })
+    let resolved = resolve_var_or_unset(decl.value, custom_id, limits, pool, buf)?;
+    Some(ResolvedValue::Borrowed(resolved))
 }
 
 fn rollback_ceiling(key: CascadeKey, wide: CssWideKeyword) -> (u8, u16) {
@@ -729,20 +769,20 @@ fn apply_winner<'a>(
     env: ResolveEnv,
     limits: &StyleLimits,
     pool: &mut StylePool,
-    cache: &mut Option<ShorthandCache<'a>>,
+    scratch: &mut ApplyScratch<'a>,
 ) {
     let compiled = decl.compiled;
     let skip_fast = matches!(compiled, CompiledValue::Raw | CompiledValue::RawNoVar);
     if decl.pending_shorthand.is_none() && !skip_fast {
         if let CompiledValue::Wide(wide) = compiled {
             if let Some(target) =
-                apply_wide_or_rollback(state, decl, cursor, wide, limits, pool, cache)
+                apply_wide_or_rollback(state, decl, cursor, wide, limits, pool, scratch)
             {
                 let next = WinnerCursor {
                     winners: cursor.winners,
                     idx: target,
                 };
-                apply_winner_indexed(state, next, env, limits, pool, cache);
+                apply_winner_indexed(state, next, env, limits, pool, scratch);
             }
             return;
         }
@@ -755,7 +795,7 @@ fn apply_winner<'a>(
             return;
         }
     }
-    apply_winner_slow(state, decl, cursor, env, limits, pool, cache);
+    apply_winner_slow(state, decl, cursor, env, limits, pool, scratch);
 }
 
 fn apply_winner_indexed<'a>(
@@ -764,10 +804,10 @@ fn apply_winner_indexed<'a>(
     env: ResolveEnv,
     limits: &StyleLimits,
     pool: &mut StylePool,
-    cache: &mut Option<ShorthandCache<'a>>,
+    scratch: &mut ApplyScratch<'a>,
 ) {
     if let Some(decl) = cursor.winners.get(cursor.idx) {
-        apply_winner(state, decl, cursor, env, limits, pool, cache);
+        apply_winner(state, decl, cursor, env, limits, pool, scratch);
     }
 }
 
@@ -780,14 +820,14 @@ fn apply_winner_slow<'a>(
     env: ResolveEnv,
     limits: &StyleLimits,
     pool: &mut StylePool,
-    cache: &mut Option<ShorthandCache<'a>>,
+    scratch: &mut ApplyScratch<'a>,
 ) {
     let physical = resolve_logical_property(
         decl.property,
         state.box_style.writing_mode,
         state.box_style.direction,
     );
-    let Some(resolved) = resolve_winner_value(decl, state, limits, pool, cache) else {
+    let Some(resolved) = resolve_winner_value(decl, state, limits, pool, scratch) else {
         apply_wide(state, physical, CssWideKeyword::Unset, pool);
         return;
     };
@@ -798,13 +838,15 @@ fn apply_winner_slow<'a>(
         None
     };
     if let Some(wide) = wide {
-        if let Some(target) = apply_wide_or_rollback(state, decl, cursor, wide, limits, pool, cache)
+        drop(resolved);
+        if let Some(target) =
+            apply_wide_or_rollback(state, decl, cursor, wide, limits, pool, scratch)
         {
             let next = WinnerCursor {
                 winners: cursor.winners,
                 idx: target,
             };
-            apply_winner_indexed(state, next, env, limits, pool, cache);
+            apply_winner_indexed(state, next, env, limits, pool, scratch);
         }
         return;
     }
@@ -826,7 +868,7 @@ fn apply_wide_or_rollback<'a>(
     wide: CssWideKeyword,
     limits: &StyleLimits,
     pool: &mut StylePool,
-    cache: &mut Option<ShorthandCache<'a>>,
+    scratch: &mut ApplyScratch<'a>,
 ) -> Option<usize> {
     let physical = resolve_logical_property(
         decl.property,
@@ -836,7 +878,7 @@ fn apply_wide_or_rollback<'a>(
     match wide {
         CssWideKeyword::Revert | CssWideKeyword::RevertLayer => {
             let earlier = cursor.winners.get(..cursor.idx).unwrap_or_default();
-            match state.rollback_target(decl, earlier, wide, limits, pool, cache) {
+            match state.rollback_target(decl, earlier, wide, limits, pool, scratch) {
                 Some(target) => Some(target),
                 None => {
                     apply_wide(state, physical, CssWideKeyword::Unset, pool);
@@ -862,24 +904,25 @@ fn is_early_prop(prop: PropertyId) -> bool {
     )
 }
 
-fn resolve_var_or_unset<'a>(
-    raw: &'a str,
+fn resolve_var_or_unset<'v>(
+    raw: &'v str,
     custom_id: CustomPropsId,
     limits: &StyleLimits,
     pool: &StylePool,
-) -> Option<Cow<'a, str>> {
+    scratch: &'v mut String,
+) -> Option<&'v str> {
     if !contains_substitution(raw) {
-        return Some(Cow::Borrowed(raw));
+        return Some(raw);
     }
     let lookup = |name: &str| {
         let atom = pool.lookup_atom(name)?;
         pool.get_custom_prop(custom_id, atom)
     };
-    let resolved = substitute_vars(raw, &lookup, limits).ok()?;
+    let resolved = substitute_vars_into(raw, &lookup, limits, scratch).ok()?;
     if resolved.trim_ascii().is_empty() {
         return None;
     }
-    Some(Cow::Owned(resolved))
+    Some(resolved)
 }
 
 pub(crate) fn is_flex_grid(display: DisplayMode) -> bool {
@@ -1089,9 +1132,10 @@ fn apply_typed_custom(
     let Some(reg) = registry.get(name) else {
         return pool.set_custom_prop(current, atom, raw);
     };
-    match resolve_var_or_unset(raw, current, limits, pool) {
-        Some(value) if PropertyRegistry::validate_value(reg.syntax, &value, limits) => {
-            pool.set_custom_prop(current, atom, value.as_ref())
+    let mut scratch = String::new();
+    match resolve_var_or_unset(raw, current, limits, pool, &mut scratch) {
+        Some(value) if PropertyRegistry::validate_value(reg.syntax, value, limits) => {
+            pool.set_custom_prop(current, atom, value)
         }
         _ => current,
     }
@@ -1105,7 +1149,7 @@ fn apply_early_pass<'a>(
     env: ResolveEnv,
     limits: &StyleLimits,
     pool: &mut StylePool,
-    cache: &mut Option<ShorthandCache<'a>>,
+    scratch: &mut ApplyScratch<'a>,
 ) {
     for &raw_idx in early_indices {
         let idx = raw_idx as usize;
@@ -1116,7 +1160,7 @@ fn apply_early_pass<'a>(
             continue;
         }
         let cursor = WinnerCursor { winners, idx };
-        apply_winner(state, decl, cursor, env, limits, pool, cache);
+        apply_winner(state, decl, cursor, env, limits, pool, scratch);
     }
     if state.box_style.flags & FLAG_FONT_SIZE_DEFAULT != 0 {
         let pure_monospace = state.box_style.generic_family == GenericFamily::Monospace
@@ -1183,6 +1227,26 @@ fn apply_early_font_size(
     true
 }
 
+/// Intern a font family list once per distinct source text.
+fn apply_font_family(state: &mut ApplyState, value: &str, pool: &mut StylePool) {
+    if let Some(&(id, generic)) = state.cold.font_families.get(value) {
+        state.box_style.font_family = id;
+        state.box_style.generic_family = generic;
+        return;
+    }
+    let (names, generic) = parse::parse_font_family(value);
+    let id = pool.intern_font_families(names);
+    if value.len() <= FONT_FAMILY_KEY_MAX && state.cold.font_families.len() < FONT_FAMILY_CACHE_MAX
+    {
+        state
+            .cold
+            .font_families
+            .insert(value.to_owned(), (id, generic));
+    }
+    state.box_style.font_family = id;
+    state.box_style.generic_family = generic;
+}
+
 #[inline(never)]
 fn apply_early_resolved(
     state: &mut ApplyState,
@@ -1216,11 +1280,7 @@ fn apply_early_resolved(
                 };
             }
         }
-        PropertyId::FontFamily => {
-            let (names, generic) = parse::parse_font_family(resolved);
-            state.box_style.font_family = pool.intern_font_families(names);
-            state.box_style.generic_family = generic;
-        }
+        PropertyId::FontFamily => apply_font_family(state, resolved, pool),
         PropertyId::ColorScheme => {
             if let Some(bits) = parse::parse_color_scheme(resolved) {
                 let mask = FLAG_COLOR_SCHEME_MASK;
@@ -2195,11 +2255,7 @@ fn apply_one(
                 s.box_style.line_height = x;
             }
         }
-        FontFamily => {
-            let (names, generic) = parse::parse_font_family(v);
-            s.box_style.font_family = pool.intern_font_families(names);
-            s.box_style.generic_family = generic;
-        }
+        FontFamily => apply_font_family(s, v, pool),
         FontWeight => {
             if let Some(x) = parse::parse_font_weight(v, s.parent_box(pool).font_weight) {
                 s.box_style.font_weight = x;
@@ -3095,5 +3151,64 @@ mod tests {
         assert_eq!((b.float, b.clear), (FloatSide::Left, ClearSide::Right));
         let css = "div { direction: rtl; float: left; }";
         assert_eq!(style(css).2.float, FloatSide::Left);
+    }
+
+    #[test]
+    fn var_shorthand_resolves_and_font_family_cache_matches() {
+        let css = "div { --pad: 4px 8px; padding: var(--pad); }";
+        let (styles, _, b) = style(css);
+        let rare = styles.pool.rare_layout(b.rare_layout);
+        assert_eq!(
+            rare.padding,
+            [
+                LengthPct::Px(4.0),
+                LengthPct::Px(8.0),
+                LengthPct::Px(4.0),
+                LengthPct::Px(8.0),
+            ]
+        );
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let first = dom.create_element("div");
+        dom.set_attr(first, "style", "font-family: Arial, sans-serif");
+        dom.append_child(root, first);
+        let second = dom.create_element("div");
+        dom.set_attr(second, "style", "font-family: Arial, sans-serif");
+        dom.append_child(root, second);
+        let generic = dom.create_element("div");
+        dom.set_attr(generic, "style", "font-family: monospace");
+        dom.append_child(root, generic);
+        let styles = resolve_document(
+            &dom,
+            &DefaultMediaEnv::default(),
+            &DefaultFontMetrics,
+            &crate::limits::SandConfig::default(),
+            &[],
+        );
+        let a = *styles.pool.get(styles.style_for(first.as_usize()));
+        let b = *styles.pool.get(styles.style_for(second.as_usize()));
+        let g = *styles.pool.get(styles.style_for(generic.as_usize()));
+        assert_eq!(a.font_family, b.font_family);
+        assert_ne!(a.font_family, FontFamilyId(0));
+        assert_eq!(a.generic_family, GenericFamily::SansSerif);
+        assert_eq!(
+            styles.pool.font_families(a.font_family),
+            ["Arial".to_owned()].as_slice()
+        );
+        assert_eq!(g.font_family, FontFamilyId(0));
+        assert_eq!(g.generic_family, GenericFamily::Monospace);
+    }
+
+    #[test]
+    fn font_family_cache_is_bounded() {
+        let mut pool = StylePool::new();
+        let mut cold = ColdApplyState::default();
+        let mut state = ApplyState::new(StyleId::INITIAL, false, &pool, &mut cold);
+        for index in 0..40 {
+            apply_font_family(&mut state, &format!("Font{index}"), &mut pool);
+        }
+        assert_eq!(state.cold.font_families.len(), FONT_FAMILY_CACHE_MAX);
+        let last = pool.font_families(state.box_style.font_family);
+        assert_eq!(last, ["Font39".to_owned()].as_slice());
     }
 }

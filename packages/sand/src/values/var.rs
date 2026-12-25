@@ -108,8 +108,25 @@ pub fn substitute_vars<'a, F>(
 where
     F: Fn(&str) -> Option<&'a str>,
 {
+    let mut out = String::new();
+    substitute_vars_into(input, lookup, limits, &mut out)?;
+    Ok(out)
+}
+
+/// Substitute var() calls into a reused buffer and borrow the result from it.
+pub fn substitute_vars_into<'a, 'o, F>(
+    input: &'o str,
+    lookup: &F,
+    limits: &StyleLimits,
+    out: &'o mut String,
+) -> Result<&'o str, VarError>
+where
+    F: Fn(&str) -> Option<&'a str>,
+{
+    out.clear();
     if !contains_var_call(input) {
-        return Ok(input.to_owned());
+        out.push_str(input);
+        return Ok(out.as_str());
     }
     let mut expander = Expander {
         lookup,
@@ -120,22 +137,25 @@ where
         produced: 0,
         _marker: PhantomData,
     };
-    let mut out = String::new();
-    expander.expand(input, &mut out, false)?;
-    Ok(out)
+    expander.expand(input, out, false)?;
+    Ok(out.as_str())
 }
 
-struct Expander<'l, 'a, F> {
+struct Expander<'l, 'a, 's, F> {
     lookup: &'l F,
     limits: &'l StyleLimits,
-    stack: SmallVec<[String; 4]>,
+    stack: SmallVec<[&'s str; 4]>,
     cycle_entry: Option<usize>,
     depth: usize,
     produced: usize,
     _marker: PhantomData<&'a str>,
 }
 
-impl<'l, 'a, F: Fn(&str) -> Option<&'a str>> Expander<'l, 'a, F> {
+impl<'l, 'a, 's, F> Expander<'l, 'a, 's, F>
+where
+    F: Fn(&str) -> Option<&'a str>,
+    'a: 's,
+{
     fn push_str(&mut self, out: &mut String, s: &str, budgeted: bool) -> Result<(), VarError> {
         if budgeted {
             let next = self.produced.saturating_add(s.len());
@@ -150,7 +170,7 @@ impl<'l, 'a, F: Fn(&str) -> Option<&'a str>> Expander<'l, 'a, F> {
 
     #[cold]
     #[inline(never)]
-    fn expand(&mut self, input: &str, out: &mut String, budgeted: bool) -> Result<(), VarError> {
+    fn expand(&mut self, input: &'s str, out: &mut String, budgeted: bool) -> Result<(), VarError> {
         let bytes = input.as_bytes();
         let mut i = 0;
         let mut chunk = 0;
@@ -193,9 +213,9 @@ impl<'l, 'a, F: Fn(&str) -> Option<&'a str>> Expander<'l, 'a, F> {
         self.push_str(out, tail, budgeted)
     }
 
-    fn resolve_var(&mut self, inner: &str, out: &mut String) -> Result<(), VarError> {
+    fn resolve_var(&mut self, inner: &'s str, out: &mut String) -> Result<(), VarError> {
         let (name, fallback) = split_var_args(inner)?;
-        if let Some(position) = self.stack.iter().position(|entry| entry == name) {
+        if let Some(position) = self.stack.iter().position(|entry| *entry == name) {
             self.cycle_entry = Some(position);
             return Err(VarError::Cycle);
         }
@@ -214,8 +234,8 @@ impl<'l, 'a, F: Fn(&str) -> Option<&'a str>> Expander<'l, 'a, F> {
 
     fn expand_reference(
         &mut self,
-        name: &str,
-        fallback: Option<&str>,
+        name: &'s str,
+        fallback: Option<&'s str>,
         out: &mut String,
     ) -> Result<(), VarError> {
         let Some(value) = (self.lookup)(name) else {
@@ -228,7 +248,7 @@ impl<'l, 'a, F: Fn(&str) -> Option<&'a str>> Expander<'l, 'a, F> {
             return self.push_str(out, value, true);
         }
         let position = self.stack.len();
-        self.stack.push(name.to_owned());
+        self.stack.push(name);
         let start = out.len();
         let expanded = self.expand(value, out, true);
         self.stack.pop();
@@ -250,7 +270,7 @@ impl<'l, 'a, F: Fn(&str) -> Option<&'a str>> Expander<'l, 'a, F> {
 
     #[cold]
     #[inline(never)]
-    fn resolve_env(&mut self, inner: &str, out: &mut String) -> Result<(), VarError> {
+    fn resolve_env(&mut self, inner: &'s str, out: &mut String) -> Result<(), VarError> {
         let (name, fallback) = split_args(inner)?;
         validate_env_name(name)?;
         let next = self.produced.saturating_add(1);
@@ -518,6 +538,22 @@ mod tests {
         assert_eq!(try_borrow_simple_var("var(-- x)", lookup), None);
         assert_eq!(try_borrow_simple_var("var(--x) solid", lookup), None);
         assert_eq!(try_borrow_simple_var("1px", lookup), None);
+    }
+
+    #[test]
+    fn substitutes_into_reused_buffer() {
+        let map = lookup_of(&[("--a", "var(--b)"), ("--b", "12px"), ("--c", "red")]);
+        let lookup = |name: &str| map.get(name).copied();
+        let limits = StyleLimits::default();
+        let mut buf = String::new();
+        assert_eq!(
+            substitute_vars_into("var(--a) solid var(--c)", &lookup, &limits, &mut buf),
+            Ok("12px solid red")
+        );
+        assert_eq!(
+            substitute_vars_into("1px", &lookup, &limits, &mut buf),
+            Ok("1px")
+        );
     }
 
     #[test]
