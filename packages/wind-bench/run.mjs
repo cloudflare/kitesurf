@@ -14,7 +14,7 @@ import { allocationSampler } from "./memory.mjs";
 import { micro, plan, readResource } from "./plan.mjs";
 
 const [root, name, engine, mode] = process.argv.slice(2);
-const scripts = name.startsWith("micro-") ? micro(name) : plan(root).get(name);
+const scripts = name.startsWith("micro-") ? micro(name, process.env.WIND_BENCH_OP) : plan(root).get(name);
 if (!scripts) throw new Error("unknown workload: " + name);
 
 let result = {};

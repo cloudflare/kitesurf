@@ -18,7 +18,8 @@ function op(name, body, before) {
 
 async function __runOps(only) {
   var SAMPLE_MS = 4;
-  var SAMPLES = 5;
+  // One operation alone is run for a profile, which needs more time than a measurement.
+  var SAMPLES = only ? 150 : 5;
   var chosen = __ops.filter(function (entry) {
     return !only || entry.name === only;
   });

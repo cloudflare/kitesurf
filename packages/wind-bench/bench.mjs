@@ -5,7 +5,8 @@
 // node packages/wind-bench/bench.mjs [name ...] [--pages] [--micro] [--all] [--quick] [--profile]
 //   [--memory] [--exact-mem] [--local] [--against v8|v8-single-gc|baseline]
 //   [--save-baseline] [--json file] [--analyze] [--bazel flag]. Measures on Bazelflare; --pages
-//   loads real pages, --local runs case.mjs directly. No names: the subset in workloads.bzl.
+//   loads real pages, --bazel --test_env=WIND_BENCH_OP=<name> runs one --micro operation alone,
+//   --local runs case.mjs directly. No names: the subset in workloads.bzl.
 
 import { execFile, spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
