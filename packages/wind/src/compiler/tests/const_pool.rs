@@ -477,6 +477,88 @@ fn const_array_falls_back_on_holes_identifiers_and_isolates_mutations() {
 }
 
 #[test]
+fn const_array_packs_strings_and_isolates_mutations() {
+    let source = "function days() { return [\"Sun\", \"Mon\", \"Tue\", \"Wed\", \
+                  \"a string longer than the short-string form holds\", \"日本語\"]; } \
+                  function mixed() { return [\"x\", 1, null, \"y\", \"日本語\"]; }";
+    let (chunks, atoms, _) = compile_source(source).expect("compile");
+    let body = named_body(&chunks, &atoms, "days");
+    verify_chunk(body).expect("verify");
+    assert_eq!(body.const_arrays().len(), 1);
+    assert!(matches!(body.const_arrays()[0], ConstArray::Values(ref v) if v.len() == 6));
+    assert!(has_ext_op(body, ExtOp::NewConstArray));
+    let string_consts = body
+        .consts
+        .iter()
+        .copied()
+        .filter(|v| v.is_string())
+        .count();
+    assert_eq!(string_consts, 6);
+    assert_eq!(named_body(&chunks, &atoms, "mixed").const_arrays().len(), 1);
+    let (chunks, atoms, _) =
+        compile_source("function dyn(v) { return [v, \"a\", \"b\", \"c\"]; }").expect("compile");
+    let body = named_body(&chunks, &atoms, "dyn");
+    assert!(body.const_arrays().is_empty());
+    assert!(!has_ext_op(body, ExtOp::NewConstArray));
+
+    let mutations = "function days() { return [\"Sun\", \"Mon\", \"Tue\", \"Wed\"]; } \
+        var a = days(); a[0] = \"X\"; a.push(\"Y\"); a.sort(); a.reverse(); \
+        a.length = 2; a.splice(1, 1, \"Z\"); \
+        [a.length, a.join(\",\"), days().join(\",\")].join(\";\")";
+    assert_eq!(eval(mutations), "2;Y,Z;Sun,Mon,Tue,Wed");
+    let mixed = "function mixed(){ return [\"x\", 1, null, \"y\"]; } \
+        var m = mixed(); m[1] = 9; m.push(\"z\"); \
+        [m.join(\",\"), mixed().join(\",\"), mixed().length].join(\";\")";
+    assert_eq!(eval(mixed), "x,9,,y,z;x,1,,y;4");
+
+    // The elements are shared from the third evaluation on, so write to every one of several.
+    let shared = "function days() { return [\"Sun\", \"Mon\", \"Tue\", \"Wed\"]; } \
+        var bad = 0, kept = []; \
+        for (var i = 0; i < 12; i++) { \
+          var a = days(); \
+          if (a.join() !== \"Sun,Mon,Tue,Wed\") bad++; \
+          if (i % 4 === 0) a[1] = i; else if (i % 4 === 1) a.push(i); \
+          else if (i % 4 === 2) a.reverse(); else a.length = 1; \
+          kept.push(a); \
+        } \
+        [bad, kept[8].join(), kept[9].join(), kept[10].join(), kept[11].join()].join(\";\")";
+    assert_eq!(
+        eval(shared),
+        "0;Sun,8,Tue,Wed;Sun,Mon,Tue,Wed,9;Wed,Tue,Mon,Sun;Sun"
+    );
+}
+
+#[test]
+fn const_array_strings_survive_young_and_full_collections() {
+    let mut engine = Engine::new().expect("engine");
+    let expected = "Sun|Mon|Tue|Wed|a string longer than the short-string form holds|日本語";
+    let source = "function days() { return [\"Sun\", \"Mon\", \"Tue\", \"Wed\", \
+                  \"a string longer than the short-string form holds\", \"日本語\"]; }";
+    engine
+        .eval_script(&format!("{source} var kept = days(); 0"))
+        .expect("setup");
+    for _ in 0..2 {
+        let vm = &mut engine.realm_mut().vm;
+        vm.collect_young(&mut crate::DefaultHost);
+        vm.collect_garbage(&mut crate::DefaultHost);
+    }
+    assert_eq!(
+        engine.eval_script("kept.join(\"|\")").expect("kept"),
+        expected
+    );
+    engine.eval_script("kept = null; 0").expect("drop");
+    for _ in 0..2 {
+        let vm = &mut engine.realm_mut().vm;
+        vm.collect_young(&mut crate::DefaultHost);
+        vm.collect_garbage(&mut crate::DefaultHost);
+    }
+    assert_eq!(
+        engine.eval_script("days().join(\"|\")").expect("fresh"),
+        expected
+    );
+}
+
+#[test]
 fn const_array_swap_roundtrip_and_verifier_rejections() {
     let source = "function f() { return [[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15], \
                   [1,2.5,-0,3,4,5,6,7,8,9,10,11,12,13,14,15], \

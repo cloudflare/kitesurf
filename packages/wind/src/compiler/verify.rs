@@ -850,16 +850,32 @@ fn verify_chunk_checked(body: &ChunkBody, check_spans: bool) -> Result<(), JsErr
     } else {
         debug_assert!(body.spans.verify_indexed(body.span_index()).is_ok());
     }
+    let mut string_consts: Option<rustc_hash::FxHashSet<u64>> = None;
     for array in body.const_arrays() {
         if array.len() > crate::builtins::MAX_DENSE_ARRAY_LEN as usize {
             return Err(invalid("const array length out of range"));
         }
-        if let crate::compiler::bytecode::ConstArray::Values(values) = array
-            && values
-                .iter()
-                .any(|&value| !crate::compiler::bytecode::ConstArray::is_primitive_value(value))
-        {
-            return Err(invalid("const array contains non-primitive value"));
+        let crate::compiler::bytecode::ConstArray::Values(values) = array else {
+            continue;
+        };
+        for &value in values.iter() {
+            if !crate::compiler::bytecode::ConstArray::is_primitive_value(value) {
+                return Err(invalid("const array contains non-primitive value"));
+            }
+            if !value.is_string() {
+                continue;
+            }
+            let consts = string_consts.get_or_insert_with(|| {
+                body.consts
+                    .iter()
+                    .copied()
+                    .filter(|entry| entry.is_string())
+                    .map(|entry| entry.to_bits())
+                    .collect()
+            });
+            if !consts.contains(&value.to_bits()) {
+                return Err(invalid("const array string is not a constant"));
+            }
         }
     }
     let mut boundaries: SmallVec<[u64; 4]> = SmallVec::new();
