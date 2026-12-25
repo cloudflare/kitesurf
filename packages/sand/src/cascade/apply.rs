@@ -938,6 +938,9 @@ fn blockify_display(display: DisplayMode) -> DisplayMode {
     }
 }
 
+/// Custom properties an element must set before indexing the inherited ones pays off.
+const CUSTOM_VIEW_MIN: usize = 16;
+
 #[cold]
 #[inline(never)]
 fn apply_custom_pass(
@@ -965,10 +968,16 @@ fn apply_custom_pass(
             }
         }
     }
-    for decl in winners {
-        if decl.property != PropertyId::Custom {
-            continue;
-        }
+    let is_custom = |decl: &&WinnerDecl<'_>| decl.property == PropertyId::Custom;
+    if winners
+        .iter()
+        .filter(is_custom)
+        .nth(CUSTOM_VIEW_MIN)
+        .is_some()
+    {
+        pool.open_custom_prop_view(state.box_style.custom_props);
+    }
+    for decl in winners.iter().filter(is_custom) {
         let Some(name) = decl.custom_name else {
             continue;
         };

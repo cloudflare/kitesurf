@@ -68,6 +68,68 @@ fn hash_item<T: Hash>(value: &T) -> u32 {
     hasher.finish() as u32
 }
 
+/// Current value of every custom property at one chain head, indexed by name.
+/// Chain links never change, so the view is right whenever the asked id is `head`.
+#[derive(Clone, Debug, Default)]
+struct CustomPropView {
+    head: CustomPropsId,
+    epoch: u32,
+    slots: Vec<(u32, Option<AtomId>)>,
+}
+
+impl CustomPropView {
+    /// `None` when the view is not at `id`; `Some(None)` when the property has no value there.
+    fn get(&self, id: CustomPropsId, name: AtomId) -> Option<Option<AtomId>> {
+        if self.epoch == 0 || self.head != id {
+            return None;
+        }
+        match self.slots.get(name.as_u32() as usize) {
+            Some(&(epoch, value)) if epoch == self.epoch => Some(value),
+            _ => Some(None),
+        }
+    }
+
+    fn restart(&mut self, head: CustomPropsId) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.slots.clear();
+            self.epoch = 1;
+        }
+        self.head = head;
+    }
+
+    fn slot(&mut self, name: AtomId) -> &mut (u32, Option<AtomId>) {
+        let at = name.as_u32() as usize;
+        if self.slots.len() <= at {
+            self.slots.resize(at + 1, (0, None));
+        }
+        &mut self.slots[at]
+    }
+
+    /// Record an inherited link; links nearer the head were recorded first and win.
+    fn fill(&mut self, name: AtomId, value: Option<AtomId>) {
+        let epoch = self.epoch;
+        let slot = self.slot(name);
+        if slot.0 != epoch {
+            *slot = (epoch, value);
+        }
+    }
+
+    fn advance(
+        &mut self,
+        parent: CustomPropsId,
+        id: CustomPropsId,
+        name: AtomId,
+        value: Option<AtomId>,
+    ) {
+        if self.epoch == 0 || self.head != parent {
+            return;
+        }
+        *self.slot(name) = (self.epoch, value);
+        self.head = id;
+    }
+}
+
 fn custom_prop_key(name: AtomId, value: Option<&str>) -> u64 {
     let mut hasher = FxHasher::default();
     name.hash(&mut hasher);
@@ -344,6 +406,7 @@ pub struct StylePool {
     custom_prop_values: AtomTable,
     custom_prop_cache: FxHashMap<(CustomPropsId, u64), CustomPropsId>,
     custom_prop_index: RefCell<CustomPropIndex>,
+    custom_prop_view: CustomPropView,
     inherited_custom_cache: FxHashMap<CustomPropsId, CustomPropsId>,
     cold: Option<Box<ColdPools>>,
     atoms: AtomTable,
@@ -369,6 +432,7 @@ impl StylePool {
             custom_prop_values: AtomTable::new(),
             custom_prop_cache: FxHashMap::default(),
             custom_prop_index: RefCell::new(CustomPropIndex::default()),
+            custom_prop_view: CustomPropView::default(),
             inherited_custom_cache: FxHashMap::default(),
             cold: None,
             atoms: AtomTable::new(),
@@ -519,6 +583,7 @@ impl StylePool {
         index.checkpoints.clear();
         index.checkpoints.shrink_to_fit();
         index.deep_walks.clear();
+        self.custom_prop_view = CustomPropView::default();
         self.custom_prop_cache.clear();
         self.custom_prop_cache.shrink_to_fit();
         self.inherited_custom_cache.clear();
@@ -540,10 +605,16 @@ impl StylePool {
         value: impl AsRef<str>,
     ) -> CustomPropsId {
         let value = value.as_ref();
+        let viewed = self.custom_prop_view.get(parent, name);
+        if viewed.is_some_and(|current| self.custom_prop_value(current) == Some(value)) {
+            return parent;
+        }
         if let Some(id) = self.cached_custom_prop(parent, name, Some(value)) {
+            let value_id = self.custom_props.get(id).value;
+            self.custom_prop_view.advance(parent, id, name, value_id);
             return id;
         }
-        if self.get_custom_prop(parent, name) == Some(value) {
+        if viewed.is_none() && self.get_custom_prop(parent, name) == Some(value) {
             return parent;
         }
         let key = (parent, custom_prop_key(name, Some(value)));
@@ -554,12 +625,15 @@ impl StylePool {
             value: Some(value_id),
         });
         self.custom_prop_cache.insert(key, id);
+        self.custom_prop_view
+            .advance(parent, id, name, Some(value_id));
         id
     }
 
     /// Shadow an inherited custom property with a tombstone that stops the walk.
     pub fn unset_custom_prop(&mut self, parent: CustomPropsId, name: AtomId) -> CustomPropsId {
         if let Some(id) = self.cached_custom_prop(parent, name, None) {
+            self.custom_prop_view.advance(parent, id, name, None);
             return id;
         }
         if self.get_custom_prop(parent, name).is_none() {
@@ -572,7 +646,26 @@ impl StylePool {
             value: None,
         });
         self.custom_prop_cache.insert(key, id);
+        self.custom_prop_view.advance(parent, id, name, None);
         id
+    }
+
+    /// Prepare for setting many properties on `id`, so that each one does not walk the chain.
+    pub(crate) fn open_custom_prop_view(&mut self, id: CustomPropsId) {
+        let view = &mut self.custom_prop_view;
+        if view.epoch != 0 && view.head == id {
+            return;
+        }
+        view.restart(id);
+        let mut current = id;
+        for _ in 0..MAX_CUSTOM_PROP_WALK {
+            if current.0 == 0 {
+                break;
+            }
+            let entry = self.custom_props.get(current);
+            view.fill(entry.name, entry.value);
+            current = entry.parent;
+        }
     }
 
     fn cached_custom_prop(
@@ -610,6 +703,9 @@ impl StylePool {
     pub fn get_custom_prop(&self, id: CustomPropsId, name: AtomId) -> Option<&str> {
         if id.0 == 0 {
             return None;
+        }
+        if let Some(value) = self.custom_prop_view.get(id, name) {
+            return self.custom_prop_value(value);
         }
         let items = self.custom_props.items.as_slice();
         let mut current = id;
@@ -963,6 +1059,56 @@ mod tests {
         assert_eq!(pool.unset_custom_prop(base, accent), tomb);
         assert_eq!(pool.get_custom_prop(tomb, accent), None);
         assert_eq!(pool.custom_props.items.len(), before + 2);
+    }
+
+    #[test]
+    fn open_custom_prop_view_gives_the_same_ids_and_values() {
+        let (mut plain, mut viewed) = (StylePool::new(), StylePool::new());
+        let names: Vec<AtomId> = (0..60)
+            .map(|i| {
+                let name = format!("--p{i}");
+                assert_eq!(plain.intern_atom(&name), viewed.intern_atom(&name));
+                viewed.intern_atom(&name)
+            })
+            .collect();
+        let mut heads = vec![CustomPropsId(0)];
+        let mut seed = 3u32;
+        for step in 0..3000 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let pick = (seed >> 8) as usize;
+            let mut head = *heads.last().expect("head");
+            if step % 100 == 0 {
+                head = heads[pick % heads.len()];
+                viewed.open_custom_prop_view(head);
+            }
+            let name = names[pick % names.len()];
+            let value = ["red", "blue", "", "4px", "unset"][(seed >> 24) as usize % 5];
+            let next = if value == "unset" {
+                assert_eq!(
+                    plain.unset_custom_prop(head, name),
+                    viewed.unset_custom_prop(head, name)
+                );
+                plain.unset_custom_prop(head, name)
+            } else {
+                assert_eq!(
+                    plain.set_custom_prop(head, name, value),
+                    viewed.set_custom_prop(head, name, value)
+                );
+                plain.set_custom_prop(head, name, value)
+            };
+            heads.push(next);
+            let old = heads[pick % heads.len()];
+            for id in [next, head, old] {
+                assert_eq!(
+                    plain.get_custom_prop(id, name),
+                    viewed.get_custom_prop(id, name)
+                );
+            }
+        }
+        assert_eq!(
+            plain.custom_props.items.len(),
+            viewed.custom_props.items.len()
+        );
     }
 
     #[test]
