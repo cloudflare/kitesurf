@@ -22,7 +22,7 @@ pub use split::{split_flat_byte, split_str};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::Heap;
 use crate::string::{
-    SHORT_ASCII, Text, check_string_limit, invalid_string_length, reserve_string_exact,
+    SHORT_ASCII, Text, WideSlice, check_string_limit, invalid_string_length, reserve_string_exact,
     reserve_string_units,
 };
 use crate::value::StringId;
@@ -310,11 +310,16 @@ fn search_pair(
     hay: StringId,
     needle: StringId,
     on_bytes: impl FnOnce(&[u8], &[u8]) -> Option<usize>,
+    on_wide: impl FnOnce(WideSlice<'_>, &[u8]) -> Option<Option<usize>>,
     on_units: impl FnOnce(&[u16], &[u16]) -> Option<usize>,
 ) -> Option<usize> {
     match heap.strings.read_pair(hay, needle) {
         (Text::Latin1(a), Text::Latin1(b)) => on_bytes(a, b),
         (Text::Latin1(_), Text::Utf16(b)) if b.iter().any(|&unit| unit > 0xFF) => None,
+        (Text::Wide(wide), Text::Latin1(pat)) => match on_wide(wide, pat) {
+            Some(found) => found,
+            None => on_units(&Text::Wide(wide).units(), &Text::Latin1(pat).units()),
+        },
         (a, b) => on_units(&a.units(), &b.units()),
     }
 }
@@ -466,16 +471,12 @@ pub fn index_of(heap: &mut Heap, hay: StringId, needle: StringId, pos: i64) -> O
     if needle_len > len - start {
         return None;
     }
-    if let (Text::Wide(wide), Text::Latin1(pat)) = heap.strings.read_pair(hay, needle)
-        && let Some(found) = wide.find_latin1(start, pat)
-    {
-        return found;
-    }
     search_pair(
         heap,
         hay,
         needle,
         |hay, pat| find_bytes(&hay[start..], pat).map(|rel| start + rel),
+        |wide, pat| wide.find_latin1(start, pat),
         |hay, pat| find_units(&hay[start..], pat).map(|rel| start + rel),
     )
 }
@@ -488,16 +489,12 @@ pub fn last_index_of(heap: &mut Heap, hay: StringId, needle: StringId, pos: i64)
         return None;
     }
     let prefix = len.min(limit.saturating_add(needle_len));
-    if let (Text::Wide(wide), Text::Latin1(pat)) = heap.strings.read_pair(hay, needle)
-        && let Some(found) = wide.rfind_latin1(prefix, pat)
-    {
-        return found;
-    }
     search_pair(
         heap,
         hay,
         needle,
         |hay, pat| rfind_bytes(&hay[..prefix], pat),
+        |wide, pat| wide.rfind_latin1(prefix, pat),
         |hay, pat| rfind_units(&hay[..prefix], pat),
     )
 }

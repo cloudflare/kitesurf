@@ -122,6 +122,14 @@ impl Shortcut {
     pub(in crate::vm::call) const WEAK_SET_ADD: Self = Self(109);
     pub(in crate::vm::call) const DECODE_URI_COMPONENT: Self = Self(111);
     pub(in crate::vm::call) const DECODE_URI: Self = Self(112);
+    pub(in crate::vm::call) const STRING_SUBSTRING: Self = Self(113);
+    pub(in crate::vm::call) const STRING_SUBSTR: Self = Self(114);
+    pub(in crate::vm::call) const STRING_REPEAT: Self = Self(115);
+    pub(in crate::vm::call) const STRING_PAD_START: Self = Self(116);
+    pub(in crate::vm::call) const STRING_REPLACE_ALL: Self = Self(117);
+    pub(in crate::vm::call) const STRING_CONCAT: Self = Self(118);
+    pub(in crate::vm::call) const FROM_CODE_POINT: Self = Self(119);
+    pub(in crate::vm::call) const ARRAY_AT: Self = Self(120);
 
     /// Built-ins that call a function for each element. They push frames too, one after another,
     /// and `call::rounds` numbers them after all others.
