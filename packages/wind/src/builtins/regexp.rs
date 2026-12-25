@@ -34,6 +34,7 @@ use crate::string::push_units;
 use crate::value::{ObjectId as Oid, ShapeId, StringId as Sid, SymbolId, Value as V};
 use crate::vm::{NativeFnPtr as NFn, Vm, get_element, get_property, set_element, set_property};
 
+mod ascii_scan;
 mod backtrack;
 mod engine;
 mod fast_exec;
