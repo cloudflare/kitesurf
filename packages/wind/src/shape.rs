@@ -604,6 +604,12 @@ impl ShapeTable {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn computed_branches_in_use(&self) -> usize {
+        let used = |shape: &Shape| usize::from(shape.computed_branches);
+        self.shapes.iter().map(used).sum()
+    }
+
     /// Whether an object with `shape` that gets the computed key `atom` should keep a shape. It
     /// does when it is small, and when another object took the same way before.
     pub(crate) fn expects_computed(&self, shape: ShapeId, atom: Atom) -> bool {

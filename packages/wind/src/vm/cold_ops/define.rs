@@ -119,11 +119,10 @@ fn define_literal_data(
     {
         return property::define_data_property(vm, host, id, atom, value, flags);
     }
-    let mut next = vm.heap.shapes.transition_bounded(header.shape, atom, flags);
-    if next == ShapeId::DICT {
-        vm.heap.shapes.prepare_with(header.shape, atom, flags);
-        next = vm.heap.shapes.transition_bounded(header.shape, atom, flags);
-    }
+    // Names in the source do not count against the limit for computed names of this shape. Without
+    // this order, classes used it up and later objects of the same shape became dictionaries.
+    vm.heap.shapes.prepare_with(header.shape, atom, flags);
+    let next = vm.heap.shapes.transition_bounded(header.shape, atom, flags);
     if next == ShapeId::DICT {
         return property::define_data_property(vm, host, id, atom, value, flags);
     }
@@ -252,6 +251,18 @@ mod tests {
             "C|1|false/false/false|0/false/false/true|one/false/false/true|length,name|length,name,prototype|x|y|x",
         );
     }
+    #[test]
+    fn class_members_do_not_use_up_the_limit_for_computed_names() {
+        let mut engine = crate::Engine::new().expect("engine");
+        let before = engine.realm().vm.heap.shapes.computed_branches_in_use();
+        let classes: String = (0..140)
+            .map(|i| format!("class C{i} {{ m{i}() {{}} static s{i}() {{}} }}\n"))
+            .collect();
+        engine.eval_script(&classes).expect("classes");
+        let after = engine.realm().vm.heap.shapes.computed_branches_in_use();
+        assert_eq!(after, before);
+    }
+
     #[test]
     fn class_member_definitions_update_duplicates_and_keep_order() {
         check(
