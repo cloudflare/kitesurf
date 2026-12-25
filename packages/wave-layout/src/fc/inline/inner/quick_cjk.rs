@@ -404,6 +404,7 @@ pub(super) fn segment_text(
         keep && source.ends_with('\n'),
     ));
     let last_break = breaks.len() - 1;
+    let extents = quick.style_list[qs as usize].extents;
     let (mut segment_start, mut first_segment) = (0usize, true);
     let mut last_char = source.chars().next().unwrap_or(' ');
     for (br_index, br) in breaks.iter().copied().enumerate() {
@@ -502,7 +503,7 @@ pub(super) fn segment_text(
             first_segment = false;
         }
         if br.mandatory {
-            quick::push_item(quick, quick::newline_item(0.0, 0.0));
+            quick::push_item(quick, quick::newline_item(extents.over, extents.under));
             trim_reset(quick);
             first_segment = false;
         }

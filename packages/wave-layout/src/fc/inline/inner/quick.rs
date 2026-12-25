@@ -6707,7 +6707,7 @@ pub(super) fn saved_lines(
         return None;
     }
     let items = saved.get(start as usize..(start + len) as usize)?;
-    if *quirks && items_quirks_refused(items) {
+    if *quirks && saved_quirks_refused(items) {
         return None;
     }
     let cfg = line_cfg(style, &style_list[block_qs as usize], inline, *quirks);
@@ -6749,7 +6749,9 @@ fn atomics_bad(doc: &Document, atomics: &[AtomicSpec], mut bad: bool) -> bool {
     bad
 }
 
-/// Whether the events of a paragraph hold a box or a break that quirks mode lays out differently.
+/// Whether the events of a paragraph hold a box that quirks mode lays out differently. `Break`
+/// is a `<br>` or a placeholder line, whose break metrics the events do not carry; a newline in
+/// the text keeps the event style's extents on its item.
 #[inline(never)]
 fn events_quirks_refused(events: &[Event]) -> bool {
     events.iter().any(|event| match *event {
@@ -6759,9 +6761,10 @@ fn events_quirks_refused(events: &[Event]) -> bool {
     })
 }
 
-/// Whether the items of a paragraph hold a box or a break that quirks mode lays out differently.
+/// Whether saved items hold a box or a break that quirks mode lays out differently. They do not
+/// record whether a break came from a `<br>`, so every break item is refused.
 #[inline(never)]
-fn items_quirks_refused(items: &[QItem]) -> bool {
+fn saved_quirks_refused(items: &[QItem]) -> bool {
     items.iter().any(|item| match item.kind {
         Kind::Break | Kind::Atomic => true,
         Kind::EdgeStart | Kind::EdgeEnd => item.width != 0.0,
@@ -6837,7 +6840,7 @@ pub(super) fn find(
         .flatten();
     if let Some((start, len)) = saved {
         let items = quick.saved.get(start as usize..(start + len) as usize)?;
-        if quirks && items_quirks_refused(items) {
+        if quirks && saved_quirks_refused(items) {
             quick.fail(doc, nodes, R_QUIRKS);
             return None;
         }
@@ -6979,11 +6982,6 @@ pub(super) fn find(
     quick.flow = flow;
     quick.events = events;
     quick.breaks = breaks;
-    if quirks && items_quirks_refused(&quick.items) {
-        quick.table.para_id.remove(&ident);
-        quick.fail(doc, nodes, R_QUIRKS);
-        return None;
-    }
     if overflow_refused(quick, style, inline) {
         quick.fail(doc, nodes, R_OVERFLOW);
         return None;
