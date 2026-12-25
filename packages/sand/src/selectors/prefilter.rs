@@ -64,7 +64,7 @@ pub fn filter_selector_list_text(
             out.push(',');
         }
         alive += 1;
-        out.push_str(branch.trim_matches(|ch: char| ch.is_ascii_whitespace()));
+        out.push_str(branch.trim_ascii());
     });
     if alive == 0 {
         return FilteredSelector::Dead;
@@ -160,19 +160,30 @@ fn skip_group(bytes: &[u8], start: usize, open: u8, close: u8) -> usize {
     group_end(bytes, start, open, close).unwrap_or(bytes.len())
 }
 
+// Bit 0: CSS ident byte (ASCII alphanumeric, '-', '_', non-ASCII). Bit 1: ident
+// start byte (an ident byte that is not an ASCII digit).
+const IDENT_BYTE: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut byte = 0usize;
+    while byte < 256 {
+        let b = byte as u8;
+        if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b >= 0x80 {
+            table[byte] = if b.is_ascii_digit() { 1 } else { 3 };
+        }
+        byte += 1;
+    }
+    table
+};
+
 fn scan_ident(bytes: &[u8], start: usize) -> (usize, bool) {
     let mut end = start;
     while let Some(&byte) = bytes.get(end) {
-        if !is_ident_byte(byte) {
+        if IDENT_BYTE[byte as usize] & 1 == 0 {
             break;
         }
         end += 1;
     }
     (end, bytes.get(end) == Some(&b'\\'))
-}
-
-fn is_ident_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' || byte >= 0x80
 }
 
 fn ident_may_match(raw: &str, range: core::ops::Range<usize>, presence: &DocPresence) -> bool {
@@ -265,31 +276,8 @@ fn branch_may_match(raw: &str, presence: &DocPresence, depth: u8) -> bool {
     let bytes = raw.as_bytes();
     let mut index = 0usize;
     while let Some(&byte) = bytes.get(index) {
-        if byte.is_ascii_whitespace() {
-            index += 1;
-        } else if byte == b'/' && bytes.get(index + 1) == Some(&b'*') {
-            index = skip_comment(bytes, index);
-        } else if byte == b'(' {
-            index = skip_group(bytes, index, b'(', b')');
-        } else if byte == b'[' {
-            let (ok, next) = check_attr(raw, index, presence);
-            if !ok {
-                return false;
-            }
-            index = next;
-        } else if byte == b':' {
-            let (ok, next) = check_pseudo(raw, index, presence, depth);
-            if !ok {
-                return false;
-            }
-            index = next;
-        } else if byte == b'.' || byte == b'#' {
-            let (next, escaped) = scan_ident(bytes, index + 1);
-            if escaped || !ident_may_match(raw, index + 1..next, presence) {
-                return escaped;
-            }
-            index = next;
-        } else if (is_ident_byte(byte) && !byte.is_ascii_digit()) || byte == b'\\' {
+        let flags = IDENT_BYTE[byte as usize];
+        if flags & 2 != 0 {
             let (next, escaped) = scan_ident(bytes, index);
             if escaped {
                 return true;
@@ -301,6 +289,32 @@ fn branch_may_match(raw: &str, presence: &DocPresence, depth: u8) -> bool {
             } else {
                 return false;
             }
+        } else if flags & 1 != 0 || byte.is_ascii_whitespace() {
+            index += 1;
+        } else if byte == b'.' || byte == b'#' {
+            let (next, escaped) = scan_ident(bytes, index + 1);
+            if escaped || !ident_may_match(raw, index + 1..next, presence) {
+                return escaped;
+            }
+            index = next;
+        } else if byte == b':' {
+            let (ok, next) = check_pseudo(raw, index, presence, depth);
+            if !ok {
+                return false;
+            }
+            index = next;
+        } else if byte == b'[' {
+            let (ok, next) = check_attr(raw, index, presence);
+            if !ok {
+                return false;
+            }
+            index = next;
+        } else if byte == b'(' {
+            index = skip_group(bytes, index, b'(', b')');
+        } else if byte == b'/' && bytes.get(index + 1) == Some(&b'*') {
+            index = skip_comment(bytes, index);
+        } else if byte == b'\\' {
+            return true;
         } else {
             index += 1;
         }

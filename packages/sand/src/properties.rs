@@ -429,8 +429,21 @@ fn property_id_for_lower(lower: &str) -> Option<PropertyId> {
     }
     let (start, end) = property_buckets()[(first - b'a') as usize];
     let bucket = PROPERTY_TABLE.get(start..end)?;
-    let idx = bucket.binary_search_by(|m| m.name.cmp(lower)).ok()?;
+    let idx = bucket.binary_search_by(|m| cmp_name(m.name, lower)).ok()?;
     bucket.get(idx).map(|m| m.id)
+}
+
+// Bytewise name order without a memcmp call: property names are short.
+fn cmp_name(left: &str, right: &str) -> std::cmp::Ordering {
+    let (left, right) = (left.as_bytes(), right.as_bytes());
+    let mut index = 0usize;
+    while let (Some(&a), Some(&b)) = (left.get(index), right.get(index)) {
+        if a != b {
+            return a.cmp(&b);
+        }
+        index += 1;
+    }
+    left.len().cmp(&right.len())
 }
 
 /// Look up a longhand or custom property name.
@@ -579,6 +592,15 @@ mod tests {
         assert_eq!(parse_css_wide("10px"), None);
         assert_eq!(lookup_shorthand("GRID-GAP"), Some(ShorthandId::GridGap));
         assert_eq!(lookup_shorthand("margin-top"), None);
+    }
+
+    #[test]
+    fn lookup_orders_prefix_and_long_names() {
+        assert_eq!(lookup_property("color-scheme"), Some(ColorScheme));
+        assert_eq!(lookup_property("colour"), None);
+        assert_eq!(lookup_property("background-colour"), None);
+        assert_eq!(lookup_property("border-top-widths"), None);
+        assert_eq!(lookup_property("word-wrap"), Some(OverflowWrap));
     }
 
     #[test]

@@ -33,6 +33,18 @@ const SPECIAL: [u8; 256] = {
     table
 };
 
+// Balanced-group byte classes: 0 ordinary, 1 '(', 2 ')', 3 '[', 4 ']', 5 quote,
+// comment or escape byte (scanned by skip_opaque).
+#[rustfmt::skip]
+const BALANCED: [u8; 256] = {
+    let mut table = [0u8; 256];
+    table[b'(' as usize] = 1; table[b')' as usize] = 2;
+    table[b'[' as usize] = 3; table[b']' as usize] = 4;
+    table[b'"' as usize] = 5; table[b'\'' as usize] = 5;
+    table[b'/' as usize] = 5; table[b'\\' as usize] = 5;
+    table
+};
+
 #[rustfmt::skip]
 const DECL_AT: [&str; 8] = [
     "property", "keyframes", "-webkit-keyframes", "font-face",
@@ -104,40 +116,39 @@ fn skip_opaque(bytes: &[u8], i: usize, hi: usize) -> Option<usize> {
     None
 }
 
-fn skip_balanced(bytes: &[u8], mut i: usize, hi: usize, open: u8, close: u8) -> usize {
+fn skip_balanced(bytes: &[u8], mut i: usize, hi: usize, open: u8) -> usize {
+    let (open_class, close_class) = if open == b'(' { (1u8, 2u8) } else { (3u8, 4u8) };
     let mut depth = 0u32;
-    while i < hi {
-        let Some(&b) = bytes.get(i) else {
-            break;
-        };
-        if matches!(SPECIAL[b as usize], 6..=8) {
-            i = skip_opaque(bytes, i, hi).unwrap_or(i + 1);
-            continue;
+    'scan: while i < hi {
+        for (off, &byte) in bytes.get(i..hi).unwrap_or(&[]).iter().enumerate() {
+            let class = BALANCED[byte as usize];
+            if class == 0 {
+                continue;
+            }
+            if class == open_class {
+                depth += 1;
+            } else if class == close_class {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return i + off + 1;
+                }
+            } else if class == 5 {
+                i = skip_opaque(bytes, i + off, hi).unwrap_or(i + off + 1);
+                continue 'scan;
+            }
         }
-        depth += u32::from(b == open);
-        depth = depth.saturating_sub(u32::from(b == close));
-        if b == close && depth == 0 {
-            return i + 1;
-        }
-        i += 1;
+        return hi;
     }
     hi
 }
 
-fn skip_nested(bytes: &[u8], i: usize, hi: usize) -> Option<usize> {
-    let b = *bytes.get(i)?;
-    if b == b'(' || b == b'[' {
-        let close = if b == b'(' { b')' } else { b']' };
-        return Some(skip_balanced(bytes, i, hi, b, close));
-    }
-    skip_opaque(bytes, i, hi)
-}
-
+// Finds the next byte in a SPECIAL class at or after i, below hi.
 #[inline]
-fn next_special(slice: &[u8]) -> Option<(usize, u8)> {
-    for (off, &b) in slice.iter().enumerate() {
-        if SPECIAL[b as usize] != 0 {
-            return Some((off, b));
+fn next_special(bytes: &[u8], i: usize, hi: usize) -> Option<(usize, u8)> {
+    let slice = bytes.get(i..hi).unwrap_or(&[]);
+    for (off, &byte) in slice.iter().enumerate() {
+        if SPECIAL[byte as usize] != 0 {
+            return Some((i + off, byte));
         }
     }
     None
@@ -146,16 +157,16 @@ fn next_special(slice: &[u8]) -> Option<(usize, u8)> {
 /// Finds the `{` or `;` that ends a prelude. `in_block` also stops at the `}` of the parent block.
 #[inline(never)]
 fn scan_statement(bytes: &[u8], mut i: usize, hi: usize, in_block: bool) -> (usize, u8) {
-    while i < hi {
-        let slice = bytes.get(i..hi).unwrap_or(&[]);
-        let Some((off, b)) = next_special(slice) else {
-            break;
-        };
-        let pos = i + off;
-        if matches!(SPECIAL[b as usize], 1 | 3) || (in_block && b == b'}') {
-            return (pos, b);
+    while let Some((pos, byte)) = next_special(bytes, i, hi) {
+        let class = SPECIAL[byte as usize];
+        if matches!(class, 1 | 3) || (in_block && class == 2) {
+            return (pos, byte);
         }
-        i = skip_nested(bytes, pos, hi).unwrap_or(pos + 1);
+        i = match class {
+            4 => skip_balanced(bytes, pos, hi, b'('),
+            5 => skip_balanced(bytes, pos, hi, b'['),
+            _ => skip_opaque(bytes, pos, hi).unwrap_or(pos + 1),
+        };
     }
     (hi, 0)
 }
@@ -164,27 +175,25 @@ fn scan_statement(bytes: &[u8], mut i: usize, hi: usize, in_block: bool) -> (usi
 fn scan_block_has_nested_brace(bytes: &[u8], mut i: usize, hi: usize) -> (usize, bool) {
     let mut depth = 1u32;
     let mut has_inner = false;
-    while i < hi {
-        let slice = bytes.get(i..hi).unwrap_or(&[]);
-        let Some((off, b)) = next_special(slice) else {
-            break;
-        };
-        let pos = i + off;
-        match SPECIAL[b as usize] {
+    while let Some((pos, byte)) = next_special(bytes, i, hi) {
+        i = match SPECIAL[byte as usize] {
             1 => {
                 depth += 1;
                 has_inner = true;
-                i = pos + 1;
+                pos + 1
             }
             2 => {
                 depth -= 1;
                 if depth == 0 {
                     return (pos, has_inner);
                 }
-                i = pos + 1;
+                pos + 1
             }
-            _ => i = skip_nested(bytes, pos, hi).unwrap_or(pos + 1),
-        }
+            3 => pos + 1,
+            4 => skip_balanced(bytes, pos, hi, b'('),
+            5 => skip_balanced(bytes, pos, hi, b'['),
+            _ => skip_opaque(bytes, pos, hi).unwrap_or(pos + 1),
+        };
     }
     (hi, has_inner)
 }
@@ -372,6 +381,29 @@ mod tests {
         assert_eq!(selector.slice(src), ".a");
         assert_eq!(decls.slice(src), " color: red; ");
         assert_eq!(leaf(&rules[1]).0.slice(src), ".b\\{c");
+    }
+
+    #[test]
+    fn semicolons_inside_strings_and_groups_stay_in_decls() {
+        let src = ".a { color: red; content: \"};\"; grid: [a] 1fr; } .b { x: (;) }";
+        let rules = scan(src);
+        let (selector, decls) = leaf(&rules[0]);
+        assert_eq!(selector.slice(src), ".a");
+        assert_eq!(
+            decls.slice(src),
+            " color: red; content: \"};\"; grid: [a] 1fr; "
+        );
+        assert_eq!(leaf(&rules[1]).1.slice(src), " x: (;) ");
+    }
+
+    #[test]
+    fn unterminated_quote_swallows_the_rest_of_the_sheet() {
+        let src = ".c { content: \"open } .d { color: red }";
+        let rules = scan(src);
+        assert_eq!(rules.len(), 1);
+        let (selector, decls) = leaf(&rules[0]);
+        assert_eq!(selector.slice(src), ".c");
+        assert_eq!(decls.slice(src), " content: \"open } .d { color: red }");
     }
 
     #[test]

@@ -586,7 +586,18 @@ impl RuleIndex {
 }
 
 const IMPORTANT: &str = "important";
-const DECL_FALLBACK_BYTES: [u8; 9] = *b"\"'{}\\/([]";
+// Declaration byte classes: 0 ordinary, 1 slow-parser fallback, 2 ';', 3 ':'.
+#[rustfmt::skip]
+const DECL_FALLBACK_BYTES: [u8; 256] = {
+    let mut table = [0u8; 256];
+    table[b'"' as usize] = 1; table[b'\'' as usize] = 1;
+    table[b'{' as usize] = 1; table[b'}' as usize] = 1;
+    table[b'\\' as usize] = 1; table[b'/' as usize] = 1;
+    table[b'(' as usize] = 1; table[b'[' as usize] = 1;
+    table[b']' as usize] = 1; table[b';' as usize] = 2;
+    table[b':' as usize] = 3;
+    table
+};
 
 fn parse_declarations_fast(
     decl_text: &str,
@@ -595,25 +606,76 @@ fn parse_declarations_fast(
     out: &mut Vec<IndexedDecl>,
     custom: &mut CustomNameSink<'_>,
 ) {
-    let needs_parser = limits.max_tokens < decl_text.len()
-        || decl_text.bytes().any(|b| DECL_FALLBACK_BYTES.contains(&b));
-    if needs_parser {
-        let parsed = crate::syntax::parse_declaration_list(decl_text, limits);
-        for decl in &parsed {
-            let name = decl.name_span.slice(decl_text);
-            let value = decl.value_span.slice(decl_text);
-            expand_raw_decl_into(name, value, decl.important, limits, scratch, out, custom);
-        }
+    let simple = !decl_text
+        .bytes()
+        .any(|b| DECL_FALLBACK_BYTES[b as usize] == 1);
+    if simple && limits.max_tokens >= decl_text.len() {
+        scan_declarations_fast(decl_text, limits, scratch, out, custom);
         return;
     }
-    for segment in decl_text.split(';') {
-        let Some((name, raw_value)) = segment.split_once(':') else {
-            continue;
-        };
-        let (value, important) = strip_trailing_important(raw_value);
-        let name = trim_css(name);
-        expand_raw_decl_into(name, value, important, limits, scratch, out, custom);
+    let parsed = crate::syntax::parse_declaration_list(decl_text, limits);
+    for decl in &parsed {
+        let name = decl.name_span.slice(decl_text);
+        let value = decl.value_span.slice(decl_text);
+        expand_raw_decl_into(name, value, decl.important, limits, scratch, out, custom);
     }
+}
+
+// Splits a block that has no fallback bytes into declarations in one byte pass.
+#[inline(never)]
+fn scan_declarations_fast(
+    decl_text: &str,
+    limits: &StyleLimits,
+    scratch: &mut Vec<ExpandedDecl>,
+    out: &mut Vec<IndexedDecl>,
+    custom: &mut CustomNameSink<'_>,
+) {
+    let bytes = decl_text.as_bytes();
+    let mut name_start = 0usize;
+    let mut colon = usize::MAX;
+    for (index, &byte) in bytes.iter().enumerate() {
+        let class = DECL_FALLBACK_BYTES[byte as usize];
+        if class == 0 {
+            continue;
+        }
+        if class == 2 {
+            if colon != usize::MAX {
+                let name = decl_text.get(name_start..colon).unwrap_or("");
+                let raw = decl_text.get(colon + 1..index).unwrap_or("");
+                emit_fast_decl(name, raw, limits, scratch, out, custom);
+            }
+            name_start = index + 1;
+            colon = usize::MAX;
+        } else if colon == usize::MAX {
+            colon = index;
+        }
+    }
+    if colon != usize::MAX {
+        let name = decl_text.get(name_start..colon).unwrap_or("");
+        let raw = decl_text.get(colon + 1..).unwrap_or("");
+        emit_fast_decl(name, raw, limits, scratch, out, custom);
+    }
+}
+
+#[inline]
+fn emit_fast_decl(
+    name: &str,
+    raw_value: &str,
+    limits: &StyleLimits,
+    scratch: &mut Vec<ExpandedDecl>,
+    out: &mut Vec<IndexedDecl>,
+    custom: &mut CustomNameSink<'_>,
+) {
+    let (value, important) = strip_trailing_important(raw_value);
+    expand_raw_decl_into(
+        trim_css(name),
+        value,
+        important,
+        limits,
+        scratch,
+        out,
+        custom,
+    );
 }
 
 /// CSS whitespace trim: ASCII fast path for slices that need no trimming.
@@ -647,7 +709,8 @@ fn strip_trailing_important(raw: &str) -> (&str, bool) {
     }
     let tail_start = trimmed.len() - IMPORTANT.len();
     let tail = trimmed.as_bytes().get(tail_start..).unwrap_or(&[]);
-    if !tail.eq_ignore_ascii_case(IMPORTANT.as_bytes()) {
+    let ends_t = tail.last().is_some_and(|&b| b == b't' || b == b'T');
+    if !ends_t || !tail.eq_ignore_ascii_case(IMPORTANT.as_bytes()) {
         return (trimmed, false);
     }
     let head = trimmed.get(..tail_start).unwrap_or("");
@@ -2522,6 +2585,69 @@ mod tests {
             expand_raw_decl_into(name, value, important, &limits, &mut t, &mut slow, &mut b);
         }
         assert_eq!(format!("{fast:?}"), format!("{slow:?}"));
+    }
+
+    fn declarations_fast(src: &str) -> Vec<IndexedDecl> {
+        let limits = StyleLimits::default();
+        let mut tmp = Vec::new();
+        let mut out = Vec::new();
+        let mut names = Vec::new();
+        let mut sink = CustomNameSink::new(&mut names, 0);
+        parse_declarations_fast(src, &limits, &mut tmp, &mut out, &mut sink);
+        out
+    }
+
+    #[test]
+    fn full_parser_fallback_keeps_each_custom_name_once() {
+        let limits = StyleLimits::default();
+        let (mut tmp, mut out, mut names) = (Vec::new(), Vec::new(), Vec::new());
+        let mut sink = CustomNameSink::new(&mut names, 0);
+        let src = "--a: 1; --b: 2; width: calc(1px + 2px)";
+        parse_declarations_fast(src, &limits, &mut tmp, &mut out, &mut sink);
+        let ids: Vec<u32> = out.iter().take(2).map(|decl| decl.custom_id).collect();
+        assert_eq!(ids, [0, 1]);
+        assert_eq!(names, ["--a", "--b"]);
+    }
+
+    #[test]
+    fn fast_declarations_roll_back_on_late_fallback_byte() {
+        let src = "color: red; filter: blur(2px); display: flex";
+        let decls = declarations_fast(src);
+        let properties: Vec<PropertyId> = decls.iter().map(|decl| decl.property).collect();
+        assert_eq!(properties[0], PropertyId::Color);
+        assert_eq!(properties[1], PropertyId::Filter);
+        assert_eq!(properties[2], PropertyId::Display);
+        assert_eq!(decls[0].value, "");
+        assert_eq!(decls[1].value, "blur(2px)");
+        assert_eq!(decls[2].value, "");
+    }
+
+    #[test]
+    fn fast_declarations_match_parser_on_damaged_blocks() {
+        let limits = StyleLimits::default();
+        for src in [
+            ";;color:red;;",
+            "color red; display: flex",
+            "a:b:c; x:;",
+            "margin: 1px; ; padding: 2px",
+            "color: red !important; display: flex",
+            "color: red ! important; --a: 1 !  IMPORTANT ; --b:2",
+        ] {
+            let fast = declarations_fast(src);
+            let mut tmp = Vec::new();
+            let mut slow = Vec::new();
+            let mut names = Vec::new();
+            let mut sink = CustomNameSink::new(&mut names, 0);
+            for decl in crate::syntax::parse_declaration_list(src, &limits) {
+                let name = decl.name_span.slice(src);
+                let value = decl.value_span.slice(src);
+                let important = decl.important;
+                expand_raw_decl_into(
+                    name, value, important, &limits, &mut tmp, &mut slow, &mut sink,
+                );
+            }
+            assert_eq!(format!("{fast:?}"), format!("{slow:?}"), "source: {src:?}");
+        }
     }
 
     #[test]
