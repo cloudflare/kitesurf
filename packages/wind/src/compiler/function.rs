@@ -269,6 +269,7 @@ impl<'a> Compiler<'a> {
         self.ctx_mut().checks_uninitialized_this = checks_uninitialized_this;
         self.ctx_mut().super_call |= flags & ChunkFlags::DERIVED_CTOR != 0;
         self.ctx_mut().this_initialized = inherited_initialized;
+        self.bump_snapshot_epoch();
         let scope_idx = self.push_scope_frame(0);
         self.ctx_mut().func_scope = scope_idx;
         if !is_arrow {
@@ -586,6 +587,7 @@ impl<'a> Compiler<'a> {
                 .is_some_and(|&stmt| Self::stmt_is_direct_super_call(arena, stmt))
         {
             self.ctx_mut().prove_this_initialized = true;
+            self.bump_snapshot_epoch();
         }
         Ok(())
     }
@@ -646,6 +648,7 @@ impl<'a> Compiler<'a> {
         self.funcs[cur]
             .dynamic_scopes
             .push(DynamicScope { reg, frame: 0 });
+        self.bump_snapshot_epoch();
     }
 
     /// Builds a minimal constructor chunk for classes without an explicit ctor.

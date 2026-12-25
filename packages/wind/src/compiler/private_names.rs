@@ -70,6 +70,7 @@ impl<'a> Compiler<'a> {
             frame.push((raw, hidden));
         }
         self.private_scopes.push(frame);
+        self.bump_snapshot_epoch();
         Ok(())
     }
 

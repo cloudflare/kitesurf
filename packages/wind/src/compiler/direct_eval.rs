@@ -204,6 +204,7 @@ impl Program {
         }
         if !privates.is_empty() {
             c.private_scopes.push(privates);
+            c.bump_snapshot_epoch();
         }
         c.push_func(None, false, false, Atom::INVALID);
         c.ctx_mut().class_init = class_init;

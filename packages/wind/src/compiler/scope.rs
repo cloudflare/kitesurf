@@ -94,6 +94,7 @@ pub(crate) struct Binding {
 pub(crate) struct ScopeFrame {
     pub bindings: SmallVec<[Binding; 8]>,
     atoms: SmallVec<[Atom; 8]>,
+    atom_mask: u64,
     index: Option<FxHashMap<Atom, u32>>,
     ids: Option<FxHashMap<u32, u32>>,
     pub start_reg: u8,
@@ -124,10 +125,10 @@ impl ScopeFrame {
     ) -> ScopeSnapshot {
         let mut bindings = Vec::new();
         for &name in names {
-            if let Some(binding) = self.find(name)
-                && keep(&binding)
+            if let Some(binding) = self.find_ref(name)
+                && keep(binding)
             {
-                bindings.push(binding);
+                bindings.push(*binding);
             }
         }
         ScopeSnapshot {
@@ -153,6 +154,7 @@ impl ScopeFrame {
         Self {
             bindings: SmallVec::new(),
             atoms: SmallVec::new(),
+            atom_mask: 0,
             index: None,
             ids: None,
             start_reg,
@@ -165,6 +167,7 @@ impl ScopeFrame {
     #[inline(always)]
     pub(crate) fn push_binding(&mut self, binding: Binding) {
         let slot = self.bindings.len() as u32;
+        self.atom_mask |= 1u64 << (binding.atom.0 & 63);
         self.atoms.push(binding.atom);
         self.bindings.push(binding);
         if let Some(index) = &mut self.index {
@@ -220,18 +223,22 @@ impl ScopeFrame {
     }
 
     #[inline(always)]
-    pub(crate) fn find(&self, atom: Atom) -> Option<Binding> {
-        if self.atoms.is_empty() {
+    pub(crate) fn find_ref(&self, atom: Atom) -> Option<&Binding> {
+        if self.atom_mask & (1u64 << (atom.0 & 63)) == 0 {
             return None;
         }
         if let Some(index) = &self.index {
             return index
                 .get(&atom)
-                .and_then(|&slot| self.bindings.get(slot as usize))
-                .copied();
+                .and_then(|&slot| self.bindings.get(slot as usize));
         }
         let pos = self.atoms.iter().position(|&entry| entry == atom)?;
-        self.bindings.get(pos).copied()
+        self.bindings.get(pos)
+    }
+
+    #[inline(always)]
+    pub(crate) fn find(&self, atom: Atom) -> Option<Binding> {
+        self.find_ref(atom).copied()
     }
 }
 
@@ -638,9 +645,19 @@ pub(crate) fn collect_function_vars(
 
 /// Finds `atom` in the innermost scope frame of `ctx`.
 #[inline]
-fn find_in_scopes(ctx: &FuncCtx, atom: Atom) -> Option<(Binding, usize)> {
+fn find_in_scopes_ref(ctx: &FuncCtx, atom: Atom) -> Option<&Binding> {
+    for frame in ctx.scopes.iter().rev() {
+        if let Some(binding) = frame.find_ref(atom) {
+            return Some(binding);
+        }
+    }
+    None
+}
+
+#[inline]
+fn find_in_scopes(ctx: &FuncCtx, atom: Atom) -> Option<(&Binding, usize)> {
     for (frame_idx, frame) in ctx.scopes.iter().enumerate().rev() {
-        if let Some(binding) = frame.find(atom) {
+        if let Some(binding) = frame.find_ref(atom) {
             return Some((binding, frame_idx));
         }
     }
@@ -649,14 +666,46 @@ fn find_in_scopes(ctx: &FuncCtx, atom: Atom) -> Option<(Binding, usize)> {
 
 impl<'a> crate::compiler::emit::Compiler<'a> {
     #[inline]
-    pub(crate) fn lookup_binding(&self, func_idx: usize, atom: Atom) -> Option<(Binding, usize)> {
+    pub(crate) fn lookup_binding(&self, func_idx: usize, atom: Atom) -> Option<(&Binding, usize)> {
         find_in_scopes(self.funcs.get(func_idx)?, atom)
     }
 
     #[inline(always)]
     pub(crate) fn find_in_func_scopes(&self, func_idx: usize, atom: Atom) -> Option<Binding> {
-        self.lookup_binding(func_idx, atom)
-            .map(|(binding, _)| binding)
+        find_in_scopes_ref(self.funcs.get(func_idx)?, atom).copied()
+    }
+
+    #[inline]
+    pub(crate) fn resolve_direct_local(
+        &self,
+        atom: Atom,
+        check_dynamic: bool,
+    ) -> Result<Option<(u8, BindingKind, u32, bool)>, JsError> {
+        let ctx = &self.funcs[self.cur];
+        let Some((binding, frame_idx)) = find_in_scopes(ctx, atom) else {
+            return Ok(None);
+        };
+        if binding.global || binding.wide_slot.is_some() {
+            return Ok(None);
+        }
+        if binding.owner != self.cur {
+            return Err(internal_error("local binding from foreign frame"));
+        }
+        if check_dynamic
+            && !ctx.dynamic_scopes.is_empty()
+            && ctx
+                .dynamic_scopes
+                .iter()
+                .any(|scope| scope.frame > frame_idx)
+        {
+            return Ok(None);
+        }
+        Ok(Some((
+            binding.reg,
+            binding.kind,
+            binding.init_pos,
+            binding.needs_tdz,
+        )))
     }
 
     pub(crate) fn mark_captured(&mut self, owner: usize, id: u32) {
@@ -753,7 +802,7 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
                 break;
             };
             owner = ctx.parent;
-            let Some((binding, _)) = find_in_scopes(ctx, atom) else {
+            let Some(binding) = find_in_scopes_ref(ctx, atom) else {
                 continue;
             };
             if binding.global {
@@ -778,13 +827,18 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
                     },
                 });
             }
+            let owner_binding = binding.owner;
+            let id = binding.id;
             let slot = binding.wide_slot.unwrap_or(u16::from(binding.reg));
-            let index = self.ensure_upvalue(cur, binding.owner, binding.id, slot)?;
+            let kind = binding.kind;
+            let init_pos = binding.init_pos;
+            let needs_tdz = binding.needs_tdz;
+            let index = self.ensure_upvalue(cur, owner_binding, id, slot)?;
             return Ok(Resolved::Upval {
                 index,
-                kind: binding.kind,
-                init_pos: binding.init_pos,
-                needs_tdz: binding.needs_tdz,
+                kind,
+                init_pos,
+                needs_tdz,
             });
         }
         Ok(Resolved::Global)

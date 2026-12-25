@@ -647,25 +647,13 @@ impl<'a> Compiler<'a> {
                 if self.ctx().virtual_rest.is_some_and(|r| r.atom == atom) {
                     return Ok(None);
                 }
-                match self.resolve_name(atom)? {
-                    Resolved::Local {
-                        reg,
-                        kind,
-                        init_pos,
-                        needs_tdz,
-                    } => {
-                        self.maybe_check_tdz(
-                            kind,
-                            init_pos,
-                            needs_tdz,
-                            node.span.start,
-                            reg,
-                            node.span,
-                        );
-                        Ok(Some(reg))
-                    }
-                    _ => Ok(None),
-                }
+                let Some((reg, kind, init_pos, needs_tdz)) =
+                    self.resolve_direct_local(atom, true)?
+                else {
+                    return Ok(None);
+                };
+                self.maybe_check_tdz(kind, init_pos, needs_tdz, node.span.start, reg, node.span);
+                Ok(Some(reg))
             }
             ExprKind::Member { .. } if self.is_arguments_length(id) => {
                 Ok(self.ctx().arguments_length_reg)
@@ -679,10 +667,13 @@ impl<'a> Compiler<'a> {
                 if self.ctx().checks_uninitialized_this && !self.ctx().this_initialized {
                     return Ok(None);
                 }
-                match self.resolve_name(self.atom_this)? {
-                    Resolved::Local { reg, .. } => Ok(Some(reg)),
-                    _ => Ok(None),
-                }
+                let Some((reg, kind, init_pos, needs_tdz)) =
+                    self.resolve_direct_local(self.atom_this, false)?
+                else {
+                    return Ok(None);
+                };
+                self.maybe_check_tdz(kind, init_pos, needs_tdz, node.span.start, reg, node.span);
+                Ok(Some(reg))
             }
             // The value of these is what the local holds afterwards.
             ExprKind::Update {

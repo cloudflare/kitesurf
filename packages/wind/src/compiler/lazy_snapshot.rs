@@ -13,7 +13,9 @@ use smallvec::SmallVec;
 use crate::atom::Atom;
 use crate::compiler::emit::{Compiler, FuncCtx};
 use crate::compiler::lazy::{LazyCompilerSnapshot, LazyParentSnapshot};
-use crate::compiler::scope::{BindingKind, ScopeFrame};
+use crate::compiler::scope::{BindingKind, ScopeFrame, ScopeSnapshot};
+
+const MAX_SHARED_SNAPSHOT_BINDINGS: usize = 128;
 
 fn retains_binding(binding: &crate::compiler::scope::Binding) -> bool {
     !binding.global
@@ -94,6 +96,74 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    fn capture_lazy_snapshot_all(&mut self, parent: usize) -> LazyCompilerSnapshot {
+        let mut indices: SmallVec<[usize; 8]> = SmallVec::new();
+        let mut cursor = Some(parent);
+        while let Some(index) = cursor {
+            indices.push(index);
+            cursor = self.funcs.get(index).and_then(|ctx| ctx.parent);
+        }
+        for &index in &indices {
+            self.scan_owner_consts(index);
+        }
+        let mut parents = Vec::with_capacity(indices.len());
+        for (new_index, &index) in indices.iter().rev().enumerate() {
+            let Some(ctx) = self.funcs.get(index) else {
+                continue;
+            };
+            let mut scopes = Vec::with_capacity(ctx.scopes.len());
+            for frame in &ctx.scopes {
+                let mut snapshot = ScopeSnapshot {
+                    bindings: frame
+                        .bindings
+                        .iter()
+                        .copied()
+                        .filter(retains_binding)
+                        .collect(),
+                    start_reg: frame.start_reg,
+                    wide_start: frame.wide_start,
+                    simple_catch: frame.simple_catch,
+                    own_vars: frame.own_vars,
+                };
+                for binding in &mut snapshot.bindings {
+                    binding.owner = new_index;
+                }
+                scopes.push(snapshot);
+            }
+            let const_regs = if ctx.const_regs.is_empty() {
+                Default::default()
+            } else {
+                scopes
+                    .iter()
+                    .flat_map(|scope| &scope.bindings)
+                    .filter_map(|binding| Some((binding.reg, *ctx.const_regs.get(&binding.reg)?)))
+                    .collect()
+            };
+            parents.push(LazyParentSnapshot {
+                strict: ctx.strict,
+                class_init: ctx.class_init,
+                super_call: ctx.super_call,
+                scopes,
+                dynamic_scopes: ctx.dynamic_scopes.to_vec(),
+                eval: ctx.eval.clone(),
+                const_regs,
+                const_scan_done: ctx.const_scan_done,
+                func_scope: ctx.func_scope,
+                checks_uninitialized_this: ctx.checks_uninitialized_this,
+                this_initialized: ctx.this_initialized,
+                prove_this_initialized: ctx.prove_this_initialized,
+            });
+        }
+        let mut snapshot = LazyCompilerSnapshot {
+            parents,
+            private_scopes: self.private_scopes.clone(),
+            const_atoms: self.const_atoms.clone(),
+            next_binding_id: self.next_binding_id,
+        };
+        snapshot.shift(self.lazy_origin);
+        snapshot
+    }
+
     pub(crate) fn lazy_stub_refs(
         &self,
         free_refs: crate::parser::ast::Range,
@@ -165,6 +235,38 @@ impl<'a> Compiler<'a> {
         if no_captures && self.can_omit_snapshot(parent, refs, is_arrow) {
             return None;
         }
+        if let Some((p, epoch, origin, cached)) = &self.sibling_snapshot
+            && (*p, *epoch, *origin) == (parent, self.snapshot_epoch, self.lazy_origin)
+        {
+            return Some(std::sync::Arc::clone(cached));
+        }
+        let mut total_retained = 0usize;
+        let mut cursor = Some(parent);
+        while let Some(index) = cursor {
+            let Some(ctx) = self.funcs.get(index) else {
+                break;
+            };
+            for frame in &ctx.scopes {
+                total_retained += frame
+                    .bindings
+                    .iter()
+                    .filter(|&binding| retains_binding(binding))
+                    .count();
+            }
+            cursor = ctx.parent;
+        }
+        if total_retained <= MAX_SHARED_SNAPSHOT_BINDINGS
+            && self.const_atoms.len() <= MAX_SHARED_SNAPSHOT_BINDINGS
+        {
+            let snapshot = std::sync::Arc::new(self.capture_lazy_snapshot_all(parent));
+            self.sibling_snapshot = Some((
+                parent,
+                self.snapshot_epoch,
+                self.lazy_origin,
+                std::sync::Arc::clone(&snapshot),
+            ));
+            return Some(snapshot);
+        }
         let shareable = no_refs
             && no_captures
             && self.lazy_origin == 0
@@ -227,8 +329,14 @@ impl<'a> Compiler<'a> {
             ctx.const_regs = parent.const_regs.clone();
             ctx.const_scan_done = parent.const_scan_done;
             ctx.func_scope = parent.func_scope;
+            if index > 0 {
+                let prev = &self.funcs[index - 1];
+                ctx.ancestor_has_dynamic =
+                    prev.ancestor_has_dynamic || !prev.dynamic_scopes.is_empty();
+            }
             self.funcs.push(ctx);
         }
         self.cur = self.funcs.len().saturating_sub(1);
+        self.bump_snapshot_epoch();
     }
 }

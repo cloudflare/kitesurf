@@ -186,6 +186,7 @@ impl<'a> Compiler<'a> {
                     && binding.wide_slot.is_none()
                 {
                     self.funcs[owner].const_regs.insert(binding.reg, value);
+                    self.bump_snapshot_epoch();
                 }
             }
             if !pure {

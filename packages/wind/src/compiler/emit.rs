@@ -107,6 +107,7 @@ pub(crate) struct FuncCtx {
     pub upvalues: Vec<UpvalueDesc>,
     pub upvalue_cache: UpvalueCache,
     pub dynamic_scopes: SmallVec<[crate::compiler::dynamic_scope::DynamicScope; 1]>,
+    pub ancestor_has_dynamic: bool,
     pub handlers_pending: Vec<PendingHandler>,
     pub(super) yield_cleanups: Vec<super::stmt::YieldCleanup>,
     pub child_chunks: Vec<ChunkId>,
@@ -191,6 +192,7 @@ impl FuncCtx {
             upvalues: Vec::new(),
             upvalue_cache: UpvalueCache::default(),
             dynamic_scopes: SmallVec::new(),
+            ancestor_has_dynamic: false,
             handlers_pending: Vec::new(),
             yield_cleanups: Vec::new(),
             child_chunks: Vec::new(),
@@ -306,6 +308,13 @@ pub(crate) struct Compiler<'a> {
         usize,
         std::sync::Arc<crate::compiler::lazy::LazyCompilerSnapshot>,
     )>,
+    pub(crate) snapshot_epoch: u32,
+    pub(crate) sibling_snapshot: Option<(
+        usize,
+        u32,
+        i64,
+        std::sync::Arc<crate::compiler::lazy::LazyCompilerSnapshot>,
+    )>,
     /// Facts about each function, computed at most once per source.
     pub(crate) facts: FxHashMap<FnId, Rc<Facts>>,
 }
@@ -355,8 +364,15 @@ impl<'a> Compiler<'a> {
             lazy_plan: None,
             pending_lazy_plan: None,
             top_level_snapshot: None,
+            snapshot_epoch: 0,
+            sibling_snapshot: None,
             facts: FxHashMap::default(),
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn bump_snapshot_epoch(&mut self) {
+        self.snapshot_epoch = self.snapshot_epoch.wrapping_add(1);
     }
 
     #[inline]
@@ -389,8 +405,12 @@ impl<'a> Compiler<'a> {
             ctx.class_init = outer.class_init;
             ctx.super_call = outer.super_call;
         }
+        ctx.ancestor_has_dynamic = parent.is_some_and(|p| {
+            self.funcs[p].ancestor_has_dynamic || !self.funcs[p].dynamic_scopes.is_empty()
+        });
         self.funcs.push(ctx);
         self.cur = index;
+        self.bump_snapshot_epoch();
     }
 
     pub(crate) fn alloc_binding_id(&mut self) -> u32 {
@@ -818,6 +838,7 @@ impl<'a> Compiler<'a> {
 
     /// Adds a scope frame and returns its index.
     pub(crate) fn push_scope_frame(&mut self, start_reg: u8) -> usize {
+        self.bump_snapshot_epoch();
         let f = self.ctx_mut();
         let frame = ScopeFrame::new(start_reg, f.wide_locals_next);
         f.scopes.push(frame);
@@ -825,6 +846,7 @@ impl<'a> Compiler<'a> {
     }
 
     pub(crate) fn pop_scope_frame(&mut self) {
+        self.bump_snapshot_epoch();
         let f = self.ctx_mut();
         f.scopes.pop();
     }
@@ -856,8 +878,10 @@ impl<'a> Compiler<'a> {
         needs_tdz: bool,
         global: bool,
     ) -> Result<(), JsError> {
+        self.bump_snapshot_epoch();
         if kind == BindingKind::Const || kind == BindingKind::FunctionName {
             self.const_atoms.insert(atom);
+            self.bump_snapshot_epoch();
         }
         let id = self.alloc_binding_id();
         let owner = self.cur;
@@ -883,6 +907,7 @@ impl<'a> Compiler<'a> {
     /// Compiles a script body starting from a global/root chunk.
     #[optimize(size)]
     pub(crate) fn finalize_current(&mut self) -> Result<ChunkId, JsError> {
+        self.bump_snapshot_epoch();
         let mut f = self.funcs.pop().ok_or_else(|| {
             JsError::new(ErrorKind::InternalError, "missing active compiler frame")
         })?;

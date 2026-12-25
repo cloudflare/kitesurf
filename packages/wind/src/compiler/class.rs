@@ -227,6 +227,7 @@ impl<'a> Compiler<'a> {
         );
         drop(build);
         self.private_scopes.pop();
+        self.bump_snapshot_epoch();
         if result.is_ok() && self.ctx().capture_events != capture_base {
             self.close_upvalues_from(saved_locals, saved_wide, span);
         }

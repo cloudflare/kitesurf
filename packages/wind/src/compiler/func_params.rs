@@ -536,8 +536,10 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         self.ctx_mut().eval.in_params = true;
+        self.bump_snapshot_epoch();
         let result = self.emit_params_prologue_inner(plans, arguments_reg, span);
         self.ctx_mut().eval.in_params = false;
+        self.bump_snapshot_epoch();
         result
     }
 

@@ -318,6 +318,7 @@ impl<'a> Compiler<'a> {
             let ctx = self.ctx_mut();
             ctx.this_initialized = true;
             ctx.prove_this_initialized = false;
+            self.bump_snapshot_epoch();
         }
         if self.ctx().flags & ChunkFlags::DERIVED_CTOR != 0
             && !self.pending_instance_fields.is_empty()
