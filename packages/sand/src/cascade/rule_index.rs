@@ -22,11 +22,11 @@ use crate::properties::{
 };
 use crate::selectors::matcher::eval_attr_matcher;
 use crate::selectors::{
-    filter_selector_list_text, for_each_rightmost_key_with_presence, hash_str,
-    matches_selector_list, parse_selector_list, set_mask_bit, AncestorFilter, AttrOp, AttrSelector,
-    Combinator, CompiledSelector, DocPresence, FilteredSelector, MatchContext, NamespaceMatch,
-    NthKind, PseudoClass, PseudoElement, RightmostKeyRef, RuleFeatureSet, SelectorList, SelectorOp,
-    Specificity,
+    filter_selector_list_text, filter_selector_list_text_limits,
+    for_each_rightmost_key_with_presence, hash_str, matches_selector_list, parse_selector_list,
+    set_mask_bit, AncestorFilter, AttrOp, AttrSelector, Combinator, CompiledSelector, DocPresence,
+    FilteredSelector, MatchContext, NamespaceMatch, NthKind, PseudoClass, PseudoElement,
+    RightmostKeyRef, RuleFeatureSet, SelectorList, SelectorOp, Specificity,
 };
 use crate::syntax::{
     parse_stylesheet, scan_stylesheet_fast, AtRule, FastRule, RawDecl, Rule, Span, StyleRule, Token,
@@ -908,13 +908,14 @@ pub fn build_rule_index_with_presence<M: MediaEnv>(
         normal_buckets: BucketBuilder::default(),
         pseudo_buckets: std::array::from_fn(|_| BucketBuilder::default()),
         layers: Vec::new(),
+        layer_index: FxHashMap::default(),
+        layer_roots: Vec::new(),
         source_order: 0,
         scratch_shorthand: Vec::new(),
         sel_scratch: String::new(),
         namespaces: NamespaceMap::default(),
     };
     builder.add_sheet(ua_css, Origin::UserAgent);
-    builder.layers.clear();
     for sheet in author_sheets {
         builder.add_sheet(sheet, Origin::Author);
     }
@@ -1087,13 +1088,19 @@ pub(crate) fn contains_substitution(value: &str) -> bool {
     })
 }
 
-fn layer_rank(layers: &mut Vec<String>, name: &str) -> u16 {
-    if let Some(rank) = layers.iter().position(|existing| existing.as_str() == name) {
-        return rank as u16;
-    }
-    let rank = layers.len() as u16;
-    layers.push(name.to_owned());
-    rank
+const NO_LAYER: u16 = u16::MAX;
+const MAX_LAYER_NODES: usize = NO_LAYER as usize - 1;
+
+struct LayerNode {
+    atom: AtomId,
+    children: Vec<u32>,
+    rank: u16,
+}
+
+enum ParsedScopeList {
+    Parsed(SelectorList),
+    Absent,
+    Invalid,
 }
 
 #[derive(Clone)]
@@ -1136,7 +1143,9 @@ struct Builder<'a, M: MediaEnv> {
     atoms: AtomTable,
     normal_buckets: BucketBuilder,
     pseudo_buckets: [BucketBuilder; 3],
-    layers: Vec<String>,
+    layers: Vec<LayerNode>,
+    layer_index: FxHashMap<AtomId, u32>,
+    layer_roots: Vec<u32>,
     source_order: u32,
     scratch_shorthand: Vec<ExpandedDecl>,
     sel_scratch: String,
@@ -1384,7 +1393,10 @@ impl<M: MediaEnv> Builder<'_, M> {
     fn add_leaf_style(&mut self, selector: Span, decls: Span, src: &str, ctx: &RuleCtx<'_>) {
         let raw_sel = trim_css(selector.slice(src));
         let selector_text: Cow<'_, str> = if let Some(parent) = ctx.parent {
-            Cow::Owned(flatten_nested_selector(parent, raw_sel))
+            let Some(flattened) = flatten_nested_selector(parent, raw_sel) else {
+                return;
+            };
+            Cow::Owned(flattened)
         } else if let Some(presence) = self.presence {
             self.sel_scratch.clear();
             match filter_selector_list_text(raw_sel, presence, &mut self.sel_scratch) {
@@ -1441,10 +1453,14 @@ impl<M: MediaEnv> Builder<'_, M> {
     #[inline(never)]
     fn add_style(&mut self, rule: &StyleRule, src: &str, decls: &[RawDecl], ctx: &RuleCtx<'_>) {
         let raw = trim_css(rule.selector_span.slice(src));
-        let selector_text = ctx.parent.map_or_else(
-            || Cow::Borrowed(raw),
-            |parent| Cow::Owned(flatten_nested_selector(parent, raw)),
-        );
+        let selector_text = if let Some(parent) = ctx.parent {
+            let Some(flattened) = flatten_nested_selector(parent, raw) else {
+                return;
+            };
+            Cow::Owned(flattened)
+        } else {
+            Cow::Borrowed(raw)
+        };
         let selector_text = prepare_selector(selector_text, ctx.scope_id.is_some());
         let Ok(mut list) = parse_selector_list(&selector_text, self.limits) else {
             return;
@@ -1588,6 +1604,43 @@ impl<M: MediaEnv> Builder<'_, M> {
         }
     }
 
+    fn ensure_layer(&mut self, parent: Option<u16>, name: Option<&str>, origin: Origin) -> u16 {
+        let next = self.layers.len();
+        if name.is_none() && next >= MAX_LAYER_NODES {
+            return (next - 1) as u16;
+        }
+        let segment = name.map_or_else(|| format!("#{next}"), str::to_owned);
+        let path = match parent.and_then(|index| self.layers.get(index as usize)) {
+            Some(node) => format!("{}.{segment}", self.atoms.resolve(node.atom)),
+            None => format!("{}.{segment}", origin as u8),
+        };
+        let atom = self.atoms.intern(&path);
+        if let Some(&index) = self.layer_index.get(&atom) {
+            return index as u16;
+        }
+        let index = self.push_layer_node(atom, parent);
+        self.layer_index.insert(atom, u32::from(index));
+        index
+    }
+
+    fn push_layer_node(&mut self, atom: AtomId, parent: Option<u16>) -> u16 {
+        let next = self.layers.len();
+        if next >= MAX_LAYER_NODES {
+            return (next - 1) as u16;
+        }
+        let index = next as u32;
+        self.layers.push(LayerNode {
+            atom,
+            children: Vec::new(),
+            rank: 0,
+        });
+        match parent.and_then(|node| self.layers.get_mut(node as usize)) {
+            Some(parent_node) => parent_node.children.push(index),
+            None => self.layer_roots.push(index),
+        }
+        index as u16
+    }
+
     #[inline(never)]
     fn enter_layer<'a>(
         &mut self,
@@ -1595,27 +1648,23 @@ impl<M: MediaEnv> Builder<'_, M> {
         has_block: bool,
         ctx: &RuleCtx<'a>,
     ) -> Option<RuleCtx<'a>> {
+        let parent = (ctx.layer_rank != NO_LAYER).then_some(ctx.layer_rank);
         if !has_block {
             for name in prelude.split(',').map(trim_css) {
-                if name.is_empty() {
-                    continue;
+                if !name.is_empty() {
+                    self.ensure_layer(parent, Some(name), ctx.origin);
                 }
-                let full = qualify_layer(self.layer_prefix(ctx.layer_rank), name);
-                layer_rank(&mut self.layers, &full);
             }
             return None;
         }
-        let rank = if prelude.is_empty() {
-            let rank = self.layers.len() as u16;
-            self.layers.push(format!("#{rank}"));
-            rank
+        let layer = if prelude.is_empty() {
+            self.ensure_layer(parent, None, ctx.origin)
         } else {
-            let full = qualify_layer(self.layer_prefix(ctx.layer_rank), prelude);
-            layer_rank(&mut self.layers, &full)
+            self.ensure_layer(parent, Some(prelude), ctx.origin)
         };
         Some(RuleCtx::new(
             ctx.origin,
-            rank,
+            layer,
             ctx.parent,
             ctx.scope_id,
             ctx.container_query.clone(),
@@ -1631,10 +1680,6 @@ impl<M: MediaEnv> Builder<'_, M> {
         self.add_rules(&at.nested_rules, src, decls, &child);
     }
 
-    fn layer_prefix(&self, rank: u16) -> &str {
-        self.layers.get(rank as usize).map_or("", String::as_str)
-    }
-
     #[cold]
     #[inline(never)]
     fn resolve_scope(&mut self, prelude: &str, inherited: Option<u32>) -> Option<u32> {
@@ -1642,7 +1687,10 @@ impl<M: MediaEnv> Builder<'_, M> {
             return inherited;
         }
         let (root_text, rest) = take_paren_group(prelude)?;
-        let root = self.parse_scope_list(root_text)?;
+        let root = match self.parse_scope_list(root_text) {
+            ParsedScopeList::Parsed(list) => list,
+            _ => return None,
+        };
         let rest = trim_css(rest);
         let mut limit = None;
         if !rest.is_empty() {
@@ -1654,7 +1702,11 @@ impl<M: MediaEnv> Builder<'_, M> {
             if !trim_css(trailing).is_empty() {
                 return None;
             }
-            limit = Some(self.parse_scope_list(limit_text)?);
+            limit = match self.parse_scope_list(limit_text) {
+                ParsedScopeList::Parsed(list) => Some(list),
+                ParsedScopeList::Absent => None,
+                ParsedScopeList::Invalid => return None,
+            };
         }
         let root_matcher = self.build_scope_matcher(&root);
         let limit_matcher = limit.as_ref().map(|list| self.build_scope_matcher(list));
@@ -1674,11 +1726,22 @@ impl<M: MediaEnv> Builder<'_, M> {
 
     #[cold]
     #[inline(never)]
-    fn parse_scope_list(&mut self, text: &str) -> Option<SelectorList> {
+    fn parse_scope_list(&mut self, text: &str) -> ParsedScopeList {
         let parsed = if let Some(presence) = self.presence {
             self.sel_scratch.clear();
-            match filter_selector_list_text(text, presence, &mut self.sel_scratch) {
-                FilteredSelector::Dead => None,
+            match filter_selector_list_text_limits(
+                text,
+                presence,
+                self.limits,
+                &mut self.sel_scratch,
+            ) {
+                FilteredSelector::Dead => {
+                    return if parse_selector_list(text, self.limits).is_ok() {
+                        ParsedScopeList::Absent
+                    } else {
+                        ParsedScopeList::Invalid
+                    };
+                }
                 FilteredSelector::AllAlive => parse_selector_list(text, self.limits).ok(),
                 FilteredSelector::Filtered => {
                     parse_selector_list(&self.sel_scratch, self.limits).ok()
@@ -1687,14 +1750,15 @@ impl<M: MediaEnv> Builder<'_, M> {
         } else {
             parse_selector_list(text, self.limits).ok()
         };
-        parsed.map(|mut list| {
-            if self.namespaces.default.is_some() {
-                for selector in &mut list.selectors {
-                    map_selector_namespaces(selector, &self.namespaces);
-                }
+        let Some(mut list) = parsed else {
+            return ParsedScopeList::Invalid;
+        };
+        if self.namespaces.default.is_some() {
+            for selector in &mut list.selectors {
+                map_selector_namespaces(selector, &self.namespaces);
             }
-            list
-        })
+        }
+        ParsedScopeList::Parsed(list)
     }
 
     #[cold]
@@ -2237,9 +2301,19 @@ impl<M: MediaEnv> Builder<'_, M> {
             mut normal_buckets,
             mut pseudo_buckets,
             presence,
+            mut layers,
+            layer_roots,
             ..
         } = self;
         index.atoms = atoms;
+        assign_layer_ranks(&mut layers, &layer_roots);
+        for rule in &mut index.rules {
+            if rule.layer_rank != NO_LAYER {
+                rule.layer_rank = layers
+                    .get(rule.layer_rank as usize)
+                    .map_or(NO_LAYER, |node| node.rank);
+            }
+        }
         {
             let atoms = &index.atoms;
             normal_buckets.finish_into(atoms, &mut index.normal);
@@ -2257,6 +2331,28 @@ impl<M: MediaEnv> Builder<'_, M> {
         index.doc_presence_filtered = presence.is_some();
         index.feature_set_enabled = presence.is_none();
     }
+}
+
+fn assign_layer_ranks(layers: &mut [LayerNode], roots: &[u32]) {
+    let mut next_rank = 0u16;
+    for &root in roots {
+        next_rank = rank_layer_subtree(layers, root, next_rank);
+    }
+}
+
+fn rank_layer_subtree(layers: &mut [LayerNode], node: u32, mut next: u16) -> u16 {
+    let children = layers
+        .get_mut(node as usize)
+        .map(|entry| std::mem::take(&mut entry.children))
+        .unwrap_or_default();
+    for child in children {
+        next = rank_layer_subtree(layers, child, next);
+    }
+    if let Some(entry) = layers.get_mut(node as usize) {
+        entry.rank = next;
+        next = next.saturating_add(1);
+    }
+    next
 }
 
 fn is_class_or_style_attr(name: &str) -> bool {
@@ -2458,12 +2554,15 @@ fn bloom_intersection(selectors: &[CompiledSelector]) -> [u64; 2] {
 }
 
 fn is_content_boundary(byte: u8) -> bool {
-    matches!(byte, b';' | b'{' | b'/' | b' ' | b'\t' | b'\n' | b'\r')
+    matches!(byte, b';' | b'{' | b'/') || byte.is_ascii_whitespace()
 }
 
 #[cold]
 #[inline(never)]
 fn decl_block_may_have_content(src: &str) -> bool {
+    if src.contains("/*") || src.contains('\\') {
+        return true;
+    }
     let bytes = src.as_bytes();
     (0..bytes.len().saturating_sub(6)).any(|offset| {
         let prev_ok = offset == 0 || is_content_boundary(bytes[offset - 1]);
@@ -2555,13 +2654,6 @@ fn rightmost_compound_state(ops: &[SelectorOp]) -> ElementState {
         .fold(ElementState::EMPTY, ElementState::union)
 }
 
-fn qualify_layer(prefix: &str, name: &str) -> String {
-    if prefix.is_empty() {
-        return name.to_owned();
-    }
-    format!("{prefix}.{name}")
-}
-
 pub(crate) fn take_paren_group(s: &str) -> Option<(&str, &str)> {
     s.strip_prefix('(')?;
     let (mut depth, mut quote) = (1u32, 0u8);
@@ -2582,6 +2674,7 @@ pub(crate) fn take_paren_group(s: &str) -> Option<(&str, &str)> {
 }
 
 const MAX_FLATTENED_PARTS: usize = 1024;
+const MAX_FLATTENED_SELECTOR_BYTES: usize = 1 << 20;
 const MAX_STRUCTURAL_ANCESTOR_MASKS: usize = 256;
 const MAX_STRUCTURAL_SIBLING_MASKS: usize = 256;
 
@@ -2749,22 +2842,114 @@ fn rewrite_nesting(part: &str) -> (String, bool) {
     (out, anchored)
 }
 
-fn flatten_nested_selector(parent: &str, child: &str) -> String {
+fn flatten_nested_selector(parent: &str, child: &str) -> Option<String> {
     let (parents, children) = (split_commas(parent), split_commas(child));
-    let mut out = Vec::new();
+    let mut total = 0usize;
+    let mut parts = 0usize;
     for p in &parents {
         for c in &children {
-            if out.len() >= MAX_FLATTENED_PARTS {
+            if parts >= MAX_FLATTENED_PARTS {
                 break;
             }
-            out.push(if c.contains('&') {
-                c.replace('&', p)
+            if parts > 0 {
+                total += 2;
+            }
+            let (replaced, has_amp) = scan_flattened_child(p, c, |_| {});
+            total += if has_amp {
+                replaced
             } else {
-                format!("{p} {c}")
-            });
+                p.len() + 1 + c.len()
+            };
+            if total > MAX_FLATTENED_SELECTOR_BYTES {
+                return None;
+            }
+            parts += 1;
         }
     }
-    out.join(", ")
+    let mut out = String::with_capacity(total);
+    let mut parts = 0usize;
+    for p in &parents {
+        for c in &children {
+            if parts >= MAX_FLATTENED_PARTS {
+                break;
+            }
+            if parts > 0 {
+                out.push_str(", ");
+            }
+            let (_, has_amp) = scan_flattened_child(p, c, |_| {});
+            if has_amp {
+                scan_flattened_child(p, c, |segment| out.push_str(segment));
+            } else {
+                out.push_str(p);
+                out.push(' ');
+                out.push_str(c);
+            }
+            parts += 1;
+        }
+    }
+    Some(out)
+}
+
+// Copies strings, escapes and comments verbatim and replaces bare `&` with `parent`.
+fn scan_flattened_child(parent: &str, child: &str, mut emit: impl FnMut(&str)) -> (usize, bool) {
+    let bytes = child.as_bytes();
+    let mut len = 0usize;
+    let mut has_amp = false;
+    let mut segment = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if byte == b'\\' {
+            i = next_char_index(child, i + 1);
+        } else if byte == b'"' || byte == b'\'' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = next_char_index(child, i + 1);
+                } else if bytes[i] == byte {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+        } else if byte == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i < bytes.len() {
+                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+        } else if byte == b'&' {
+            if segment < i {
+                let text = child.get(segment..i).unwrap_or("");
+                emit(text);
+                len += text.len();
+            }
+            emit(parent);
+            len += parent.len();
+            has_amp = true;
+            i += 1;
+            segment = i;
+        } else {
+            i += 1;
+        }
+    }
+    if segment < bytes.len() {
+        let text = child.get(segment..).unwrap_or("");
+        emit(text);
+        len += text.len();
+    }
+    (len, has_amp)
+}
+
+fn next_char_index(text: &str, index: usize) -> usize {
+    match text.get(index..).and_then(|rest| rest.chars().next()) {
+        Some(ch) => index + ch.len_utf8(),
+        None => text.len(),
+    }
 }
 
 fn split_commas(s: &str) -> Vec<&str> {
@@ -2847,6 +3032,29 @@ mod tests {
             .map(|span| span.get(&arena).unwrap_or(""))
             .collect();
         format!("{:?} / {names:?}", decl_views(&out, &arena))
+    }
+
+    #[test]
+    fn flatten_nested_selector_limits_size_and_preserves_strings() {
+        let long = format!(".{}", "a".repeat(1000));
+        let child = "& ".repeat(2000);
+        assert!(flatten_nested_selector(&long, &child).is_none());
+        assert_eq!(
+            flatten_nested_selector(".card", r#"[href*="a&b"]"#).as_deref(),
+            Some(r#".card [href*="a&b"]"#)
+        );
+        assert_eq!(
+            flatten_nested_selector(".card", r#"& [href*="a&b"]"#).as_deref(),
+            Some(r#".card [href*="a&b"]"#)
+        );
+        assert_eq!(
+            flatten_nested_selector(".card", r#".a\&b"#).as_deref(),
+            Some(r#".card .a\&b"#)
+        );
+        assert_eq!(
+            flatten_nested_selector(".card", "&:hover").as_deref(),
+            Some(".card:hover")
+        );
     }
 
     #[test]
@@ -3037,6 +3245,54 @@ mod tests {
         assert!(!decl_block_may_have_content(css));
         assert!(decl_block_may_have_content("color: red; content: \"\";"));
         assert!(decl_block_may_have_content("CONTENT : none"));
+        assert!(decl_block_may_have_content("content/*c*/: \"hi\""));
+        assert!(decl_block_may_have_content("c\\6f ntent: \"hi\""));
+        assert!(decl_block_may_have_content("\x0ccontent: \"hi\""));
+    }
+
+    #[test]
+    fn scope_missing_limit_still_applies_without_limit() {
+        use crate::dom::{DomView, TestDom};
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let card = dom.create_element("div");
+        dom.set_attr(card, "class", "card");
+        dom.append_child(root, card);
+        let presence = crate::selectors::scan_doc_presence(&dom);
+        let css = "@scope (.card) to (.stop) { p { color: red } }";
+        let index = build_rule_index_with_presence(
+            "",
+            &[css],
+            &DefaultMediaEnv::default(),
+            &StyleLimits::default(),
+            Some(&presence),
+        );
+        assert_eq!(index.scopes.len(), 1);
+        assert!(index.scopes[0].limit.is_none());
+        let invalid = "@scope (.card) to (p >) { p { color: red } }";
+        let index = build_rule_index_with_presence(
+            "",
+            &[invalid],
+            &DefaultMediaEnv::default(),
+            &StyleLimits::default(),
+            Some(&presence),
+        );
+        assert!(index.scopes.is_empty());
+    }
+
+    #[test]
+    fn nested_layers_rank_before_parent_and_later_siblings() {
+        let css = "@layer a, b; @layer a { @layer s { div { color: red } } } \
+                   @layer b { div { color: blue } }";
+        let index = index_for(css);
+        assert_eq!(index.rules.len(), 2);
+        assert!(index.rules[0].layer_rank < index.rules[1].layer_rank);
+        let nested = index_for("@layer a { @layer s { div { color: red } } div { color: blue } }");
+        assert_eq!(nested.rules.len(), 2);
+        assert!(nested.rules[0].layer_rank < nested.rules[1].layer_rank);
+        let sibling = index_for("@layer a { div { color: blue } } @layer b { div { color: red } }");
+        assert_eq!(sibling.rules.len(), 2);
+        assert!(sibling.rules[0].layer_rank < sibling.rules[1].layer_rank);
     }
 
     #[test]

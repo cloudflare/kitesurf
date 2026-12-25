@@ -17,7 +17,10 @@ pub use matcher::{
     matches_selector, matches_selector_list, matches_selector_with_has_cache, MatchCache,
 };
 pub use parser::parse_selector_list;
-pub use prefilter::{filter_selector_list_text, selector_text_may_match, FilteredSelector};
+pub use prefilter::{
+    filter_selector_list_text, filter_selector_list_text_limits, selector_text_may_match,
+    FilteredSelector,
+};
 
 const SPEC_MASK: u32 = 1023;
 

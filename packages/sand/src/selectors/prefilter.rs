@@ -2,7 +2,8 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use super::{DocPresence, ElementState};
+use super::{parse_selector_list, DocPresence, ElementState};
+use crate::limits::StyleLimits;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FilteredSelector {
@@ -38,6 +39,15 @@ pub fn filter_selector_list_text(
     presence: &DocPresence,
     out: &mut String,
 ) -> FilteredSelector {
+    filter_selector_list_text_limits(raw, presence, &StyleLimits::default(), out)
+}
+
+pub fn filter_selector_list_text_limits(
+    raw: &str,
+    presence: &DocPresence,
+    limits: &StyleLimits,
+    out: &mut String,
+) -> FilteredSelector {
     let bytes = raw.as_bytes();
     let (mut branch_alive, mut end) = branch_may_match_end(raw, 0, presence, 0);
     if end >= bytes.len() {
@@ -59,6 +69,11 @@ pub fn filter_selector_list_text(
             }
             alive += 1;
             out.push_str(raw.get(start..end).unwrap_or("").trim_ascii());
+        } else {
+            let branch = raw.get(start..end).unwrap_or("");
+            if !branch_known_valid(branch) && parse_selector_list(branch, limits).is_err() {
+                return FilteredSelector::Dead;
+            }
         }
         if end >= bytes.len() {
             break;
@@ -74,6 +89,45 @@ pub fn filter_selector_list_text(
         return FilteredSelector::AllAlive;
     }
     FilteredSelector::Filtered
+}
+
+// True when a dropped branch is only a sequence of known-valid simple tokens.
+fn branch_known_valid(branch: &str) -> bool {
+    let bytes = branch.as_bytes();
+    let mut index = 0usize;
+    while let Some(&byte) = bytes.get(index) {
+        if byte.is_ascii_whitespace() {
+            index += 1;
+        } else if byte == b'.' || byte == b'#' {
+            let (next, escaped) = scan_ident(bytes, index + 1);
+            if escaped || next == index + 1 {
+                return false;
+            }
+            index = next;
+        } else if byte == b':' {
+            let (next, escaped) = scan_ident(bytes, index + 1);
+            if escaped || next == index + 1 || bytes.get(next) == Some(&b'(') {
+                return false;
+            }
+            let name = branch.get(index + 1..next).unwrap_or("");
+            let known = STATE_PSEUDOS
+                .iter()
+                .any(|(entry, _)| name.eq_ignore_ascii_case(entry));
+            if !known {
+                return false;
+            }
+            index = next;
+        } else if IDENT_BYTE[byte as usize] & 2 != 0 {
+            let (next, escaped) = scan_ident(bytes, index);
+            if escaped || next == index || bytes.get(next) == Some(&b'|') {
+                return false;
+            }
+            index = next;
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
 fn skip_quoted(bytes: &[u8], start: usize) -> usize {
@@ -531,8 +585,20 @@ mod tests {
         assert!(selector_text_may_match(".present /* open", &p));
         assert!(selector_text_may_match(":not(.present, .missing", &p));
         let status = filter_selector_list_text(".present, .missing:is(.x", &p, &mut out);
+        assert_eq!(status, FilteredSelector::Dead);
+    }
+
+    #[test]
+    fn dropped_branches_must_be_valid() {
+        let p = presence_with_class("div", "present", ElementState::EMPTY);
+        let mut out = String::new();
+        let status = filter_selector_list_text("div, .absent:unknown", &p, &mut out);
+        assert_eq!(status, FilteredSelector::Dead);
+        let status = filter_selector_list_text("div, ::nonexistent", &p, &mut out);
+        assert_eq!(status, FilteredSelector::Dead);
+        let status = filter_selector_list_text("div, .absent", &p, &mut out);
         assert_eq!(status, FilteredSelector::Filtered);
-        assert_eq!(out, ".present");
+        assert_eq!(out, "div");
     }
 
     #[test]

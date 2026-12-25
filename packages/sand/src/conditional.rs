@@ -4,6 +4,8 @@
 
 //! Media query and @supports condition evaluation with depth bounds.
 
+use std::borrow::Cow;
+
 use crate::dom::{MediaEnv, MediaType};
 use crate::limits::StyleLimits;
 use crate::properties::{lookup_property, lookup_shorthand};
@@ -12,8 +14,50 @@ use crate::values::calc::{eval_calc, EvalContext, ResolvedLengthPct};
 
 const EPS: f32 = 0.001;
 
+// Remove CSS comments outside strings, leaving a space between tokens.
+fn strip_comments(input: &str) -> Cow<'_, str> {
+    if !input.contains("/*") {
+        return Cow::Borrowed(input);
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let (mut last, mut i, mut quote) = (0usize, 0usize, 0u8);
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if quote != 0 {
+            if byte == b'\\' {
+                i = (i + 2).min(bytes.len());
+            } else {
+                quote = if byte == quote { 0 } else { quote };
+                i += 1;
+            }
+        } else if byte == b'"' || byte == b'\'' {
+            quote = byte;
+            i += 1;
+        } else if byte == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            out.push_str(input.get(last..i).unwrap_or(""));
+            out.push(' ');
+            let base = i + 2;
+            let end = bytes
+                .get(base..)
+                .and_then(|rest| rest.windows(2).position(|pair| pair == b"*/"))
+                .map_or(bytes.len(), |pos| base + pos + 2);
+            i = end;
+            last = i;
+        } else {
+            i += 1;
+        }
+    }
+    if last == 0 {
+        return Cow::Borrowed(input);
+    }
+    out.push_str(input.get(last..).unwrap_or(""));
+    Cow::Owned(out)
+}
+
 /// Evaluate a comma-separated media query list against the media environment.
 pub fn eval_media_query_list<M: MediaEnv>(prelude: &str, media: &M, limits: &StyleLimits) -> bool {
+    let prelude = strip_comments(prelude);
     let trimmed = prelude.trim_ascii();
     if trimmed.is_empty() {
         return true;
@@ -35,6 +79,7 @@ pub fn eval_media_query_list<M: MediaEnv>(prelude: &str, media: &M, limits: &Sty
 
 /// Evaluate an @supports condition (declarations, selectors, and/or/not).
 pub fn eval_supports_condition(prelude: &str, limits: &StyleLimits) -> bool {
+    let prelude = strip_comments(prelude);
     eval_supports(prelude.trim_ascii(), limits, 0)
 }
 
@@ -289,9 +334,9 @@ fn eval_media_condition<M: MediaEnv>(
     if let Some(colon) = inner.find(':') {
         let name = inner[..colon].trim_ascii();
         let value = inner[colon + 1..].trim_ascii();
-        return Some(eval_named_feature(name, value, media, limits));
+        return eval_named_feature(name, value, media, limits);
     }
-    Some(eval_range_feature(inner, media, limits))
+    eval_range_feature(inner, media, limits)
 }
 
 fn eq_pair(name: &str, value: &str, expected_name: &str, expected_value: &str) -> bool {
@@ -303,27 +348,27 @@ fn eval_named_feature<M: MediaEnv>(
     value: &str,
     media: &M,
     limits: &StyleLimits,
-) -> bool {
+) -> Option<bool> {
     if eq_pair(name, value, "orientation", "portrait") {
-        return media.viewport_height() >= media.viewport_width();
+        return Some(media.viewport_height() >= media.viewport_width());
     }
     if eq_pair(name, value, "orientation", "landscape") {
-        return media.viewport_width() > media.viewport_height();
+        return Some(media.viewport_width() > media.viewport_height());
     }
     if eq_pair(name, value, "prefers-color-scheme", "dark") {
-        return media.prefers_dark_color_scheme();
+        return Some(media.prefers_dark_color_scheme());
     }
     if eq_pair(name, value, "prefers-color-scheme", "light") {
-        return !media.prefers_dark_color_scheme();
+        return Some(!media.prefers_dark_color_scheme());
     }
     if eq_pair(name, value, "prefers-reduced-motion", "reduce") {
-        return media.prefers_reduced_motion();
+        return Some(media.prefers_reduced_motion());
     }
     if eq_pair(name, value, "prefers-reduced-motion", "no-preference") {
-        return !media.prefers_reduced_motion();
+        return Some(!media.prefers_reduced_motion());
     }
     if let Some(matched) = eval_interaction(name, value) {
-        return matched;
+        return Some(matched);
     }
     let (base, op) = feature_bound(name);
     compare_feature(base, op, value, media, limits)
@@ -337,12 +382,12 @@ fn interaction_base(name: &str) -> Option<&str> {
 
 fn eval_interaction(name: &str, value: &str) -> Option<bool> {
     let base = interaction_base(name)?;
-    let expected = if base.eq_ignore_ascii_case("hover") {
-        "hover"
-    } else {
-        "fine"
-    };
-    Some(value.eq_ignore_ascii_case(expected))
+    let hover = base.eq_ignore_ascii_case("hover");
+    let expected = if hover { "hover" } else { "fine" };
+    let valid = value.eq_ignore_ascii_case("none")
+        || value.eq_ignore_ascii_case(expected)
+        || (!hover && value.eq_ignore_ascii_case("coarse"));
+    valid.then(|| value.eq_ignore_ascii_case(expected))
 }
 
 fn feature_bound(name: &str) -> (&str, &str) {
@@ -355,37 +400,40 @@ fn feature_bound(name: &str) -> (&str, &str) {
     }
 }
 
+fn feature_actual<M: MediaEnv>(base: &str, media: &M) -> Option<f32> {
+    if base.eq_ignore_ascii_case("width") {
+        Some(media.viewport_width())
+    } else if base.eq_ignore_ascii_case("height") {
+        Some(media.viewport_height())
+    } else if base.eq_ignore_ascii_case("aspect-ratio") {
+        if media.viewport_height() == 0.0 {
+            Some(0.0)
+        } else {
+            Some(media.viewport_width() / media.viewport_height())
+        }
+    } else if base.eq_ignore_ascii_case("resolution") {
+        Some(media.device_pixel_ratio())
+    } else {
+        None
+    }
+}
+
 fn compare_feature<M: MediaEnv>(
     base: &str,
     op: &str,
     raw: &str,
     media: &M,
     limits: &StyleLimits,
-) -> bool {
-    let is_ratio = base.eq_ignore_ascii_case("aspect-ratio");
-    let actual = if base.eq_ignore_ascii_case("width") {
-        media.viewport_width()
-    } else if base.eq_ignore_ascii_case("height") {
-        media.viewport_height()
-    } else if is_ratio {
-        if media.viewport_height() == 0.0 {
-            0.0
-        } else {
-            media.viewport_width() / media.viewport_height()
-        }
+) -> Option<bool> {
+    let actual = feature_actual(base, media)?;
+    let target = if base.eq_ignore_ascii_case("aspect-ratio") {
+        parse_ratio(raw)?
     } else if base.eq_ignore_ascii_case("resolution") {
-        media.device_pixel_ratio()
+        parse_resolution(raw)?
     } else {
-        return false;
+        parse_length_px(raw, media, limits)?
     };
-    let target = if is_ratio {
-        parse_ratio(raw)
-    } else if base.eq_ignore_ascii_case("resolution") {
-        parse_resolution(raw)
-    } else {
-        parse_length_px(raw, media, limits)
-    };
-    target.is_some_and(|target| compare(actual, op, target))
+    Some(compare(actual, op, target))
 }
 
 fn split_number_unit(s: &str) -> Option<(f32, &str)> {
@@ -455,56 +503,77 @@ fn flip_op(op: &str) -> &str {
 }
 
 fn range_tokens(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
     let mut out = Vec::new();
-    let mut rest = s.trim_ascii();
-    while !rest.is_empty() {
-        let op_len = match rest.as_bytes().first() {
-            Some(b'<') | Some(b'>') if rest.as_bytes().get(1) == Some(&b'=') => Some(2),
-            Some(b'<') | Some(b'>') | Some(b'=') => Some(1),
-            _ => None,
-        };
-        if let Some(len) = op_len {
-            out.push(&rest[..len]);
-            rest = rest[len..].trim_ascii_start();
+    let (mut start, mut i, mut depth) = (0usize, 0usize, 0i32);
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if byte == b'(' {
+            depth += 1;
+        } else if byte == b')' {
+            depth -= 1;
+        } else if depth == 0 && matches!(byte, b'<' | b'>' | b'=') {
+            let part = s.get(start..i).unwrap_or("").trim_ascii();
+            if !part.is_empty() {
+                out.push(part);
+            }
+            let op_start = i;
+            i += 1;
+            if matches!(byte, b'<' | b'>') && bytes.get(i) == Some(&b'=') {
+                i += 1;
+            }
+            out.push(s.get(op_start..i).unwrap_or(""));
+            start = i;
             continue;
         }
-        let mut depth = 0i32;
-        let mut end = rest.len();
-        for (i, ch) in rest.char_indices() {
-            if ch == '(' {
-                depth += 1;
-            } else if ch == ')' {
-                depth -= 1;
-            } else if depth == 0 && (ch.is_ascii_whitespace() || matches!(ch, '<' | '>' | '=')) {
-                end = i;
-                break;
-            }
-        }
-        out.push(&rest[..end]);
-        rest = rest[end..].trim_ascii_start();
+        i += 1;
+    }
+    let tail = s.get(start..).unwrap_or("").trim_ascii();
+    if !tail.is_empty() {
+        out.push(tail);
     }
     out
 }
 
-fn eval_range_feature<M: MediaEnv>(inner: &str, media: &M, limits: &StyleLimits) -> bool {
+fn valid_op(op: &str) -> bool {
+    matches!(op, "<" | ">" | "<=" | ">=" | "=")
+}
+
+fn eval_range_feature<M: MediaEnv>(inner: &str, media: &M, limits: &StyleLimits) -> Option<bool> {
     let tokens = range_tokens(inner);
     match tokens.as_slice() {
-        [name] => interaction_base(name).is_some(),
+        [name] => {
+            if interaction_base(name).is_some() {
+                Some(true)
+            } else {
+                let base = canonical_feature(name)?;
+                Some(feature_actual(base, media)? > 0.0)
+            }
+        }
         [lhs, op, rhs] => {
+            if !valid_op(op) {
+                return None;
+            }
             if let Some(name) = canonical_feature(lhs) {
                 return compare_feature(name, op, rhs, media, limits);
             }
-            canonical_feature(rhs)
-                .is_some_and(|name| compare_feature(name, flip_op(op), lhs, media, limits))
+            let name = canonical_feature(rhs)?;
+            compare_feature(name, flip_op(op), lhs, media, limits)
         }
         [low, op1, name, op2, high] => {
-            let Some(name) = canonical_feature(name) else {
-                return false;
-            };
-            compare_feature(name, flip_op(op1), low, media, limits)
-                && compare_feature(name, op2, high, media, limits)
+            let name = canonical_feature(name)?;
+            if !valid_op(op1) || !valid_op(op2) {
+                return None;
+            }
+            let first = compare_feature(name, flip_op(op1), low, media, limits);
+            let second = compare_feature(name, op2, high, media, limits);
+            match (first, second) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            }
         }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -518,6 +587,22 @@ fn eval_selector_fn(s: &str, limits: &StyleLimits) -> Option<bool> {
     }
     let close = find_matching_paren(s, open, limits.max_nesting_depth)?;
     (close == s.len() - 1).then(|| parse_selector_list(&s[open + 1..close], limits).is_ok())
+}
+
+fn has_top_level_colon(s: &str) -> bool {
+    let (mut depth, mut quote) = (0i32, None);
+    for ch in s.chars() {
+        if quote_skip(&mut quote, ch) {
+            continue;
+        }
+        match ch {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            ':' if depth == 0 => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn eval_supports(s: &str, limits: &StyleLimits, depth: u16) -> bool {
@@ -544,6 +629,13 @@ fn eval_supports(s: &str, limits: &StyleLimits, depth: u16) -> bool {
     }
     if let Some(result) = eval_selector_fn(inner, limits) {
         return result;
+    }
+    if !has_top_level_colon(inner) {
+        if let Some(result) = eval_combination(inner, |part| {
+            eval_supports(part.trim_ascii(), limits, depth + 1)
+        }) {
+            return result;
+        }
     }
     eval_supports_decl(inner)
 }
@@ -680,6 +772,31 @@ mod tests {
         assert!(!eval_media_query_list(&deep, &media, &limits));
         let nested = format!("{}width: 1px{}", "not (".repeat(64), ")".repeat(64));
         assert!(!eval_media_query_list(&nested, &media, &limits));
+    }
+
+    #[test]
+    fn media_unknown_comments_and_ratio_ranges() {
+        assert!(!mq("not (foo: bar)"));
+        assert!(!mq("not (color)"));
+        assert!(!mq("(foo: bar)"));
+        assert!(mq("(foo: bar) or (width >= 800px)"));
+        assert!(!mq("(foo: bar) and (width >= 800px)"));
+        assert!(!mq("(aspect-ratio >= 2 / 1)"));
+        assert!(mq("not (aspect-ratio >= 2 / 1)"));
+        assert!(mq("/*c*/ screen"));
+        assert!(!mq("/*c*/ print"));
+        assert!(mq("screen /*c*/ and (min-width: 100px)"));
+        assert!(mq("(aspect-ratio >= 1 / 9)"));
+        assert!(mq("(aspect-ratio >= 4 / 3)"));
+    }
+
+    #[test]
+    fn supports_nested_conditions_and_comments() {
+        assert!(sup("(selector(div) and (display: grid))"));
+        assert!(sup("selector(div) and (display: grid)"));
+        assert!(sup("/*c*/ (display: grid)"));
+        assert!(!sup("(selector(div) and (unknown-prop: x))"));
+        assert!(!sup("/*c*/ (unknown-prop: x)"));
     }
 
     #[test]
