@@ -10,9 +10,10 @@ use core::mem::size_of;
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
-use crate::compiler::bytecode::{Checkpoint, SpanTable};
+use crate::compiler::bytecode::{Checkpoint, SpanTable, UpvalueDesc};
 use crate::compiler::emit::FuncCtx;
 use crate::error::Span;
+use crate::value::{ChunkId, Value};
 
 const CODE_HINT: usize = 24;
 
@@ -28,16 +29,30 @@ fn take_in_place_with_hint<T>(list: &mut Vec<T>, hint: usize) -> Option<Box<[T]>
     Some(core::mem::take(list).into_boxed_slice())
 }
 
+fn large<T>(list: &Vec<T>) -> bool {
+    list.capacity().saturating_mul(size_of::<T>()) >= LARGE_BUF_BYTES
+}
+
 fn finish_boxed<T: Clone>(list: &mut Vec<T>) -> Box<[T]> {
     let owned = list.as_slice().into();
-    if list.capacity().saturating_mul(size_of::<T>()) >= LARGE_BUF_BYTES {
+    if large(list) {
         *list = Vec::new();
     }
     owned
 }
 
+fn finish_list<T: Clone>(list: &mut Vec<T>, hint: usize) -> Vec<T> {
+    if list.is_empty() {
+        return Vec::new();
+    }
+    if let Some(owned) = take_in_place_with_hint(list, hint) {
+        return owned.into_vec();
+    }
+    list.as_slice().to_vec()
+}
+
 fn release_or_clear<T>(list: &mut Vec<T>) {
-    if list.capacity().saturating_mul(size_of::<T>()) >= LARGE_BUF_BYTES {
+    if large(list) {
         *list = Vec::new();
     } else {
         list.clear();
@@ -48,6 +63,10 @@ struct Buffers {
     code: Vec<u32>,
     spans: Vec<Span>,
     ic_atoms: Vec<Atom>,
+    consts: Vec<Value>,
+    upvalues: Vec<UpvalueDesc>,
+    chunk_atoms: Vec<Atom>,
+    child_chunks: Vec<ChunkId>,
 }
 
 /// Has a set of lists for every level that functions are nested in, less those in use. Most
@@ -66,6 +85,10 @@ pub(crate) struct Finished {
     pub(crate) spans: SpanTable,
     pub(crate) span_index: Box<[Checkpoint]>,
     pub(crate) ic_atoms: Box<[Atom]>,
+    pub(crate) consts: Vec<Value>,
+    pub(crate) upvalues: Vec<UpvalueDesc>,
+    pub(crate) chunk_atoms: Vec<Atom>,
+    pub(crate) child_chunks: Vec<ChunkId>,
 }
 
 impl BufferPool {
@@ -74,20 +97,27 @@ impl BufferPool {
             code: Vec::with_capacity(CODE_HINT),
             spans: Vec::with_capacity(CODE_HINT),
             ic_atoms: Vec::new(),
+            consts: Vec::new(),
+            upvalues: Vec::new(),
+            chunk_atoms: Vec::new(),
+            child_chunks: Vec::new(),
         });
         (f.code, f.spans, f.ic_atoms) = (buffers.code, buffers.spans, buffers.ic_atoms);
+        (f.consts, f.upvalues) = (buffers.consts, buffers.upvalues);
+        (f.chunk_atoms, f.child_chunks) = (buffers.chunk_atoms, buffers.child_chunks);
     }
 
     pub(crate) fn finish(&mut self, f: &mut FuncCtx) -> Finished {
         let hint = crate::heap::cell_table_hint();
-        let code_bytes = f.code.capacity().saturating_mul(size_of::<u32>());
         let span_bytes = f.spans.capacity().saturating_mul(size_of::<Span>());
-        let ic_bytes = f.ic_atoms.capacity().saturating_mul(size_of::<Atom>());
-        if hint == 0
-            || (code_bytes < LARGE_BUF_BYTES
-                && span_bytes < LARGE_BUF_BYTES
-                && ic_bytes < LARGE_BUF_BYTES)
-        {
+        let any_large = large(&f.code)
+            || large(&f.spans)
+            || large(&f.ic_atoms)
+            || large(&f.consts)
+            || large(&f.upvalues)
+            || large(&f.chunk_atoms)
+            || large(&f.child_chunks);
+        if hint == 0 || !any_large {
             let (spans, span_index) =
                 SpanTable::pack_indexed_into(&f.spans, &mut self.span_runs, &mut self.span_index);
             release_or_clear(&mut self.span_runs);
@@ -97,6 +127,10 @@ impl BufferPool {
                 spans,
                 span_index,
                 ic_atoms: f.ic_atoms.as_slice().into(),
+                consts: finish_list(&mut f.consts, hint),
+                upvalues: finish_list(&mut f.upvalues, hint),
+                chunk_atoms: finish_list(&mut f.chunk_atoms, hint),
+                child_chunks: finish_list(&mut f.child_chunks, hint),
             };
             self.take_back(f);
             return finished;
@@ -111,12 +145,20 @@ impl BufferPool {
         let code = code_in_place.unwrap_or_else(|| finish_boxed(&mut f.code));
         let ic_atoms = take_in_place_with_hint(&mut f.ic_atoms, hint)
             .unwrap_or_else(|| finish_boxed(&mut f.ic_atoms));
+        let consts = finish_list(&mut f.consts, hint);
+        let upvalues = finish_list(&mut f.upvalues, hint);
+        let chunk_atoms = finish_list(&mut f.chunk_atoms, hint);
+        let child_chunks = finish_list(&mut f.child_chunks, hint);
         self.take_back(f);
         Finished {
             code,
             spans,
             span_index,
             ic_atoms,
+            consts,
+            upvalues,
+            chunk_atoms,
+            child_chunks,
         }
     }
 
@@ -125,13 +167,25 @@ impl BufferPool {
             code: core::mem::take(&mut f.code),
             spans: core::mem::take(&mut f.spans),
             ic_atoms: core::mem::take(&mut f.ic_atoms),
+            consts: core::mem::take(&mut f.consts),
+            upvalues: core::mem::take(&mut f.upvalues),
+            chunk_atoms: core::mem::take(&mut f.chunk_atoms),
+            child_chunks: core::mem::take(&mut f.child_chunks),
         };
         release_or_clear(&mut buffers.code);
         release_or_clear(&mut buffers.spans);
         release_or_clear(&mut buffers.ic_atoms);
+        release_or_clear(&mut buffers.consts);
+        release_or_clear(&mut buffers.upvalues);
+        release_or_clear(&mut buffers.chunk_atoms);
+        release_or_clear(&mut buffers.child_chunks);
         if buffers.code.capacity() > 0
             || buffers.spans.capacity() > 0
             || buffers.ic_atoms.capacity() > 0
+            || buffers.consts.capacity() > 0
+            || buffers.upvalues.capacity() > 0
+            || buffers.chunk_atoms.capacity() > 0
+            || buffers.child_chunks.capacity() > 0
         {
             self.levels.push(buffers);
         }
