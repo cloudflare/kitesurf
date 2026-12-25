@@ -308,11 +308,17 @@ impl StringArena {
     /// The characters of any string. Only a rope has to be put together for that, so a slice
     /// that is searched or converted does not turn into a copy of its text.
     pub(crate) fn read(&mut self, id: StringId) -> Text<'_> {
+        if let Some(text) = self.text(id) {
+            return text;
+        }
         self.join_rope(id);
         self.text(id).unwrap_or(Text::EMPTY)
     }
 
     pub(crate) fn read_pair(&mut self, left: StringId, right: StringId) -> (Text<'_>, Text<'_>) {
+        if let (Some(a), Some(b)) = (self.text(left), self.text(right)) {
+            return (a, b);
+        }
         self.join_rope(left);
         self.join_rope(right);
         let text = |id| self.text(id).unwrap_or(Text::EMPTY);
@@ -969,6 +975,22 @@ mod tests {
         let deep = rope_of_pieces(&mut arena, 3);
         assert_eq!(arena.unit_at(deep, 0), Some(u16::from(b'a')));
         assert!(!matches!(arena.pending_of(deep), Pending::Rope(..)));
+    }
+
+    #[test]
+    fn read_pair_returns_flat_text_and_flattens_ropes() {
+        let mut arena = StringArena::new();
+        let ab = arena.intern_latin1(b"ab");
+        let cd = arena.intern_latin1(b"cd");
+        let rope = arena.rope(ab, cd);
+        assert_eq!(arena.read(ab).len(), 2);
+        let (left, right) = arena.read_pair(ab, cd);
+        assert_eq!((left.len(), right.len()), (2, 2));
+        let (left, right) = arena.read_pair(rope, cd);
+        assert_eq!((left.len(), right.len()), (4, 2));
+        assert!(matches!(arena.pending_of(rope), Pending::None));
+        let (left, _) = arena.read_pair(rope, StringId::EMPTY);
+        assert_eq!(left.len(), 4);
     }
 
     #[test]

@@ -394,10 +394,42 @@ fn push_chars(out: &mut Vec<u16>, chars: impl Iterator<Item = char>, limit: usiz
     for ch in chars {
         let mut buf = [0u16; 2];
         let encoded = ch.encode_utf16(&mut buf);
-        reserve_string_units(out, encoded.len(), limit)?;
+        let end = out.len() + encoded.len();
+        if end > out.capacity() {
+            reserve_string_units(out, encoded.len(), limit)?;
+        } else {
+            check_string_limit(end, limit)?;
+        }
         out.extend_from_slice(encoded);
     }
     Ok(())
+}
+/// Whether any character of UTF-16 text changes case. ASCII and Latin-1 decide without the
+/// Unicode tables, so text that is already cased costs one pass and no allocation.
+fn case_changed(units: &[u16], to_upper: bool) -> bool {
+    let mut index = 0usize;
+    while index < units.len() {
+        let unit = units[index];
+        if unit < 0x100 {
+            if latin1_case_hit(unit as u8, to_upper) != Some(false) {
+                return true;
+            }
+            index += 1;
+            continue;
+        }
+        let (scalar, next) = dec(units, index);
+        index = next;
+        let Some(ch) = scalar else { continue };
+        let mut mapped = if to_upper {
+            ch.to_uppercase()
+        } else {
+            ch.to_lowercase()
+        };
+        if mapped.next() != Some(ch) || mapped.next().is_some() {
+            return true;
+        }
+    }
+    false
 }
 fn unicode_case(units: &[u16], to_upper: bool, limit: usize) -> JsResult<Vec<u16>> {
     let mut out = Vec::new();
@@ -562,6 +594,41 @@ pub(crate) fn case_ascii_short(
     Some(changed.then_some((out, bytes.len() as u8)))
 }
 
+/// Whether one Latin-1 byte changes case, or `None` when its mapping leaves Latin-1.
+#[inline]
+fn latin1_case_hit(byte: u8, to_upper: bool) -> Option<bool> {
+    if !to_upper {
+        let hit = (0x41..=0x5A).contains(&byte) || ((0xC0..=0xDE).contains(&byte) && byte != 0xD7);
+        return Some(hit);
+    }
+    if matches!(byte, 0xB5 | 0xDF | 0xFF) {
+        return None;
+    }
+    let hit = (0x61..=0x7A).contains(&byte) || ((0xE0..=0xFE).contains(&byte) && byte != 0xF7);
+    Some(hit)
+}
+
+/// Whether any byte of Latin-1 text changes case, or `None` for the Unicode tables.
+fn latin1_case_scan(bytes: &[u8], to_upper: bool) -> Option<bool> {
+    let mut changed = false;
+    for &byte in bytes {
+        changed |= latin1_case_hit(byte, to_upper)?;
+    }
+    Some(changed)
+}
+
+/// Maps Latin-1 text whose case mapping stays inside Latin-1, without widening it.
+fn latin1_case_map(bytes: &[u8], to_upper: bool, limit: usize) -> JsResult<Vec<u8>> {
+    let mut out = Vec::new();
+    reserve_string_exact(&mut out, bytes.len(), limit)?;
+    let delta = if to_upper { -0x20i16 } else { 0x20i16 };
+    for &byte in bytes {
+        let hit = latin1_case_hit(byte, to_upper).unwrap_or(false);
+        out.push(if hit { (i16::from(byte) + delta) as u8 } else { byte });
+    }
+    Ok(out)
+}
+
 fn case_with_limit(
     heap: &mut Heap,
     id: StringId,
@@ -584,8 +651,24 @@ fn case_with_limit(
             let mapped = ascii_case_map(bytes, to_upper, limit)?;
             return Ok(heap.strings.adopt_ascii(mapped));
         }
+        if let Some(changed) = latin1_case_scan(bytes, to_upper) {
+            if !changed {
+                check_string_limit(bytes.len(), limit)?;
+                return Ok(id);
+            }
+            let mapped = latin1_case_map(bytes, to_upper, limit)?;
+            return Ok(heap.strings.adopt_latin1(mapped));
+        }
     }
-    let mapped = unicode_case(&text.units(), to_upper, limit)?;
+    let mapped = {
+        let units = text.units();
+        if case_changed(&units, to_upper) {
+            unicode_case(&units, to_upper, limit)?
+        } else {
+            check_string_limit(units.len(), limit)?;
+            return Ok(id);
+        }
+    };
     Ok(heap.strings.intern_utf16(&mapped))
 }
 pub fn to_lower_case(heap: &mut Heap, id: StringId) -> JsResult<StringId> {
@@ -724,6 +807,22 @@ fn extend_pattern<T: Copy>(out: &mut Vec<T>, pattern: &[T], total: usize) {
         filled += take;
     }
 }
+/// Writes `text` and repeats of `fill` into `buf`, which is `text.len() + need` bytes long.
+fn place_padded_bytes(buf: &mut [u8], text: &[u8], fill: &[u8], at_start: bool) {
+    let need = buf.len().saturating_sub(text.len());
+    let (fill_at, text_at) = if at_start {
+        (0, need)
+    } else {
+        (text.len(), 0)
+    };
+    for (slot, &byte) in buf.iter_mut().skip(text_at).zip(text) {
+        *slot = byte;
+    }
+    let fill_slots = buf.iter_mut().skip(fill_at).take(need);
+    for (slot, &byte) in fill_slots.zip(fill.iter().cycle()) {
+        *slot = byte;
+    }
+}
 fn place_padded<T: Copy>(out: &mut Vec<T>, text: &[T], fill: &[T], need: usize, at_start: bool) {
     if !at_start {
         out.extend_from_slice(text);
@@ -754,6 +853,11 @@ fn pad_impl(
     let need = target - len;
     let (text, fill) = heap.strings.read_pair(id, pad);
     if let (Text::Latin1(text), Text::Latin1(fill)) = (text, fill) {
+        if target <= SHORT_ASCII {
+            let mut buf = [0u8; SHORT_ASCII];
+            place_padded_bytes(&mut buf[..target], text, fill, at_start);
+            return Ok(heap.strings.intern_latin1(&buf[..target]));
+        }
         let mut out = Vec::new();
         if out.try_reserve_exact(target).is_err() {
             return invalid_length();

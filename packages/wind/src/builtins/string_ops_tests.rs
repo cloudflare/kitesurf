@@ -173,6 +173,58 @@ fn case_mapping_uses_swar_and_special_casing() {
     assert!(lat(&mut heap, cafe_upper) && !lat(&mut heap, micro_upper));
 }
 #[test]
+fn latin1_case_mapping_matches_unicode_for_every_byte() {
+    let mut heap = Heap::new();
+    for to_upper in [false, true] {
+        for byte in 0..=255u8 {
+            let id = heap.strings.intern_latin1(&[byte]);
+            let out = if to_upper {
+                to_upper_case(&mut heap, id).expect("upper")
+            } else {
+                to_lower_case(&mut heap, id).expect("lower")
+            };
+            let ch = char::from(byte);
+            let expected: String = if to_upper {
+                ch.to_uppercase().collect()
+            } else {
+                ch.to_lowercase().collect()
+            };
+            assert_eq!(t(&heap, out), expected, "byte {byte:#x} upper {to_upper}");
+        }
+    }
+    let text = s(&mut heap, "Crème brûlée à la carte — déjà vu");
+    let lower = to_lower_case(&mut heap, text).expect("lower");
+    assert_eq!(lower, text, "text already lowercase is unchanged");
+    let mixed = s(&mut heap, "Crème déjà");
+    let lowered = to_lower_case(&mut heap, mixed).expect("lower");
+    assert_eq!(t(&heap, lowered), "crème déjà");
+    assert!(lat(&mut heap, lowered));
+    let accents = s(&mut heap, "café ÿ");
+    assert!(lat(&mut heap, accents));
+    let upper = to_upper_case(&mut heap, accents).expect("upper");
+    assert_eq!(t(&heap, upper), "CAFÉ Ÿ");
+    assert!(!lat(&mut heap, upper));
+}
+#[test]
+fn short_pad_builds_inline_text_and_long_pad_stays_flat() {
+    let mut heap = Heap::new();
+    let digit = s(&mut heap, "7");
+    let zero = s(&mut heap, "0");
+    let padded = pad_start(&mut heap, digit, 4, zero).expect("pad");
+    assert_eq!(t(&heap, padded), "0007");
+    assert!(lat(&mut heap, padded));
+    let end = pad_end(&mut heap, digit, 4, zero).expect("end");
+    assert_eq!(t(&heap, end), "7000");
+    let long = pad_start(&mut heap, digit, 20, zero).expect("long pad");
+    assert_eq!(t(&heap, long), format!("{}7", "0".repeat(19)));
+    let accent = heap.strings.intern_latin1(&[0xE9]);
+    let latin = pad_start(&mut heap, digit, 4, accent).expect("latin");
+    assert_eq!(t(&heap, latin), "ééé7");
+    let wide_fill = s(&mut heap, "α");
+    let wide = pad_start(&mut heap, digit, 4, wide_fill).expect("wide");
+    assert_eq!(t(&heap, wide), "ααα7");
+}
+#[test]
 fn normalization_handles_latin1_astral_and_lone_surrogates() {
     let mut heap = Heap::new();
     let ascii = s(&mut heap, "plain ASCII 123");

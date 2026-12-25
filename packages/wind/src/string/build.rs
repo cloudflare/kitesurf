@@ -24,6 +24,9 @@ const SHORT_TEMPLATE: usize = 256;
 /// Up to here, one byte after the other is faster than a bulk copy.
 const FEW: usize = 8;
 
+/// Longest template that is joined in one stack buffer before its single allocation.
+const TEMPLATE_INLINE: usize = 64;
+
 const _: () = assert!(super::STATIC_LAST_ID as usize == super::STATIC_LATIN1.len());
 const _: () = assert!(super::STATIC_STRING_COUNT == super::STATIC_LAST_ID + 1);
 const _: () = assert!(super::STATIC_LAST_ID <= u8::MAX as u32);
@@ -669,7 +672,7 @@ impl StringArena {
                 return Some(self.alloc_data(data));
             }
         }
-        chunks::with_primitive_text(value, |text| self.intern_latin1(text))
+        chunks::with_primitive_text(value, |text| self.intern_known_ascii(text))
     }
 
     pub(crate) fn concat(&mut self, left: StringId, right: StringId) -> Result<StringId, JsError> {
@@ -819,16 +822,13 @@ impl StringArena {
         if len <= SHORT {
             return JsStringData::short_ascii(bytes).map(|data| self.alloc_data(data));
         }
-        core::str::from_utf8(bytes).ok().map(|text| {
-            let data = JsStringData::from_ascii(text);
-            self.alloc_data(data)
-        })
+        Some(self.intern_known_ascii(bytes))
     }
 
-    /// Joins the parts of a template directly in an inline 12-byte buffer when all
-    /// parts are short ASCII or integers, falling back to `TextBuilder` otherwise.
+    /// Joins the parts of a template directly in an inline buffer when all parts are short
+    /// ASCII or integers, falling back to `TextBuilder` otherwise.
     pub(crate) fn short_template(&mut self, parts: &[Value]) -> Option<StringId> {
-        let mut bytes = [0u8; SHORT];
+        let mut bytes = [0u8; TEMPLATE_INLINE];
         let mut len = 0usize;
         for &part in parts {
             if !chunks::push_tiny_part(self, &mut bytes, &mut len, part) {
@@ -841,7 +841,10 @@ impl StringArena {
         if len == 1 {
             return Some(StringId(u32::from(bytes[0]) + 1));
         }
-        let data = JsStringData::ascii_short(bytes, len as u8);
+        if len > SHORT {
+            return Some(self.intern_known_ascii(&bytes[..len]));
+        }
+        let data = JsStringData::short_ascii(&bytes[..len])?;
         Some(self.alloc_data(data))
     }
 
