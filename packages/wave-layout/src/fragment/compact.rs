@@ -12,8 +12,8 @@ use smallvec::SmallVec;
 use wave_dom::NodeId;
 
 use super::{
-    follow, Fragment, FragmentGlyph, FragmentInit, FragmentPayload, FragmentTree, LineBox,
-    LineItem, PartialLines, NO_RARE,
+    follow, Fragment, FragmentInit, FragmentPayload, FragmentTree, LineBox, LineItem, PartialLines,
+    NO_RARE,
 };
 use crate::geometry::PhysicalRect;
 use crate::round_grid::RoundBackup;
@@ -115,7 +115,7 @@ impl FragmentTree {
         };
         let range_start = start as usize;
         let range_end = range_start.checked_add(len as usize)?;
-        let lines = self.lines.get(range_start..range_end)?.to_vec();
+        let lines = self.lines.get(range_start..range_end)?;
         if lines.is_empty() {
             return None;
         }
@@ -137,52 +137,23 @@ impl FragmentTree {
         if kept == lines.len() {
             return None;
         }
-        let base_item = u32::try_from(self.line_items.len()).ok()?;
-        let base_glyph = u32::try_from(self.shaped_glyphs.len()).ok()?;
         let mut out_lines: Vec<LineBox> = Vec::with_capacity(kept);
-        let mut out_items: Vec<LineItem> = Vec::new();
-        let mut out_glyphs: Vec<FragmentGlyph> = Vec::new();
         for (index, line) in lines.iter().enumerate() {
             let bottom = line.rect.y + line.rect.height;
             let reaches = bottom >= band.0 && line.rect.y <= band.1;
             if index != 0 && index != max_index && !reaches {
                 continue;
             }
-            let before_items = out_items.len();
-            let item_start = base_item.checked_add(u32::try_from(before_items).ok()?)?;
-            for item in self.line_items(line) {
-                let mut item = item.clone();
-                if let LineItem::TextRun {
-                    glyph_start,
-                    glyph_len,
-                    ..
-                } = &mut item
-                {
-                    let glyphs_start = *glyph_start as usize;
-                    let glyphs_end = glyphs_start.saturating_add(*glyph_len as usize);
-                    let glyphs = self
-                        .shaped_glyphs
-                        .get(glyphs_start..glyphs_end)
-                        .unwrap_or(&[]);
-                    *glyph_start = base_glyph.checked_add(u32::try_from(out_glyphs.len()).ok()?)?;
-                    *glyph_len = u32::try_from(glyphs.len()).ok()?;
-                    out_glyphs.extend_from_slice(glyphs);
-                }
-                out_items.push(item);
-            }
-            let mut copied = *line;
-            copied.item_start = item_start;
-            copied.item_len = u32::try_from(out_items.len().checked_sub(before_items)?).ok()?;
-            out_lines.push(copied);
+            out_lines.push(*line);
         }
-        let new_start = u32::try_from(self.lines.len()).ok()?;
-        let new_len = u32::try_from(out_lines.len()).ok()?;
-        self.lines.extend_from_slice(&out_lines);
-        self.line_items.extend_from_slice(&out_items);
-        self.shaped_glyphs.extend_from_slice(&out_glyphs);
+        let kept = out_lines.len();
+        self.lines
+            .get_mut(range_start..range_start + kept)?
+            .copy_from_slice(&out_lines);
+        let new_len = u32::try_from(kept).ok()?;
         if let Some(fragment) = self.get_mut(id) {
             fragment.set_payload(FragmentPayload::LineRange {
-                start: new_start,
+                start,
                 len: new_len,
             });
         }

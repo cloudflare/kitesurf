@@ -1448,11 +1448,13 @@ impl LayoutEngine {
             self.shaped_view = None;
             let (reshaped, is_valid, pending) =
                 self.reshape_candidates(doc, text, candidates, &mut cache);
+            let freed = if self.fragments.has_dead_lines() {
+                self.compact_line_storage()
+            } else {
+                FxHashSet::default()
+            };
             if is_valid && !pending {
-                if self.fragments.has_dead_lines() {
-                    let freed = self.compact_line_storage();
-                    cache.remove_ids(&freed);
-                }
+                cache.remove_ids(&freed);
                 self.evicted_inlines = Some(cache);
                 self.shaped_view = Some(view);
                 return reshaped;
@@ -1472,11 +1474,13 @@ impl LayoutEngine {
         self.shaped_view = None;
         let (reshaped, is_valid, pending) =
             self.reshape_candidates(doc, text, candidates, &mut cache);
+        let freed = if self.fragments.has_dead_lines() {
+            self.compact_line_storage()
+        } else {
+            FxHashSet::default()
+        };
         if is_valid && !pending {
-            if self.fragments.has_dead_lines() {
-                let freed = self.compact_line_storage();
-                cache.remove_ids(&freed);
-            }
+            cache.remove_ids(&freed);
             self.evicted_inlines = Some(cache);
             self.shaped_view = Some(view);
         }
@@ -2042,11 +2046,12 @@ impl LayoutEngine {
 
     /// Whether a partial text needs its lines laid out again for the current view.
     fn partial_needs_reshape(&self, partial: PartialLines, frame: BandFrame) -> bool {
-        if self.inline_eviction_disabled || self.inline_keep_extent.is_some() {
+        if self.inline_eviction_disabled {
             return true;
         }
         let abs_y = frame.y - frame.scroll;
-        let needed = (frame.band.0 - abs_y, frame.band.1 - abs_y);
+        let band = self.reshape_band(frame);
+        let needed = (band.0 - abs_y, band.1 - abs_y);
         needed.0 < partial.keep_top || needed.1 > partial.keep_bottom
     }
 
@@ -2382,7 +2387,7 @@ impl LayoutEngine {
     ) {
         const MIN_VIEWPORTS: f32 = 4.0;
         const MIN_LINES: usize = 256;
-        if self.inline_eviction_disabled || self.inline_keep_extent.is_some() {
+        if self.inline_eviction_disabled {
             self.fragments.set_partial_lines(id, None);
             return;
         }
