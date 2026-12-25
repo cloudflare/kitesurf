@@ -33,7 +33,7 @@ fn wheels(dy: f64, count: usize) -> Vec<Step> {
 /// Rows of a fixed height, so that the row in view at a given scroll is known.
 fn rows(count: usize, style: &str) -> String {
     let row = |i: usize| {
-        let dir = if i % 3 == 0 { " dir=rtl" } else { "" };
+        let dir = if i.is_multiple_of(3) { " dir=rtl" } else { "" };
         format!("<p id=r{i}{dir} style='height:30px;margin:0;{style}'>row {i} text</p>")
     };
     (0..count).map(row).collect()
@@ -114,7 +114,7 @@ fn edit(dom: &DomHandle, step: &Step) -> bool {
     match *step {
         Step::Text(s, text) => dom.set_node_text(query_selector_id(dom, s), text),
         Step::Class(s, class) => dom.set_attribute(query_selector_id(dom, s), "class", class),
-        _ => return false,
+        _ => false,
     }
 }
 
