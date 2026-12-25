@@ -117,6 +117,14 @@ impl StringArena {
         Some(StringId(id_word as u32))
     }
 
+    /// Returns a cached live string for pre-packed ASCII `key`, inserting on miss.
+    /// Keeps hot primitive-to-string conversions allocation-free after the first hit.
+    #[inline(always)]
+    pub(crate) fn intern_short_key(&mut self, key: u64) -> StringId {
+        self.probe_short_key(key)
+            .unwrap_or_else(|| self.intern_short_key_miss(key))
+    }
+
     /// Checks ways 2 and 3 for `key`, or delegates decoding and insertion to a cold helper.
     /// Keeping the stack decode buffer out-of-line avoids shadow-stack stores on way-2/3 hits.
     #[inline(never)]
