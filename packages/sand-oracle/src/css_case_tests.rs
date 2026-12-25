@@ -23,6 +23,11 @@ const KNOWN_WRONG: &[&str] = &[
 /// Name, style sheet and body of each case.
 const CASES: &[(&str, &str, &str)] = &[
     (
+        "svg-tag-case",
+        r##"FoReIgNobject span { color: red }"##,
+        r##"<svg><foreignObject><span>x</span></foreignObject></svg>"##,
+    ),
+    (
         "ns-default-universal",
         r##"@namespace url(http://www.w3.org/2000/svg); * { color: red }"##,
         r##"<div>x</div><svg><a>y</a></svg>"##,

@@ -267,6 +267,16 @@ fn selector_status(case: &Case) -> Status {
     }
 }
 
+fn property_status(mismatch: bool, stylo_changed: bool, sand_changed: bool) -> Status {
+    match (mismatch, stylo_changed, sand_changed) {
+        (true, _, _) => Status::Wrong,
+        (false, true, true) => Status::Match,
+        (false, true, false) => Status::Missing,
+        (false, false, true) => Status::Extra,
+        (false, false, false) => Status::NoEffect,
+    }
+}
+
 fn make_result(case: &Case, status: Status) -> CaseResult {
     CaseResult {
         case: case.clone(),
@@ -295,13 +305,7 @@ pub fn evaluate_case(case: &Case) -> CaseResult {
     let stylo_changed = bl != cl || (custom && bv != cv);
     let sand_changed = bs != cs || (custom && bsv != csv);
     let mismatch = has_new_mismatch(&br, &cr);
-    let status = match (mismatch, stylo_changed, sand_changed) {
-        (true, _, _) => Status::Wrong,
-        (false, true, true) => Status::Match,
-        (false, true, false) => Status::Missing,
-        (false, false, true) => Status::Extra,
-        (false, false, false) => Status::NoEffect,
-    };
+    let status = property_status(mismatch, stylo_changed, sand_changed);
     CaseResult {
         case: case.clone(),
         status,
@@ -413,13 +417,14 @@ mod tests {
     }
 
     #[test]
+    fn a_mismatch_is_wrong_whatever_changed() {
+        for (stylo, sand) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert_eq!(property_status(true, stylo, sand), Status::Wrong);
+        }
+    }
+
+    #[test]
     fn classifies_each_property_status() {
-        assert_eq!(
-            run(
-                r#"{"file":"a","kind":"valid","property":"padding-top","value":"-5px","body":"<div>x</div>"}"#
-            ),
-            Status::Wrong
-        );
         assert_eq!(
             run(
                 r#"{"file":"a","kind":"valid","property":"caret-color","value":"red","body":"<div>x</div>"}"#

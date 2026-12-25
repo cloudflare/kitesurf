@@ -464,7 +464,8 @@ fn match_tag<D: DomView>(dom: &D, node: NodeId, name: &str, ns: NamespaceMatch) 
     let Some(tag) = dom.tag_name(node) else {
         return false;
     };
-    if dom.is_html_document() && dom.namespace(node) == NamespaceId::Html {
+    // Like Chrome and Stylo: SVG names such as foreignObject also ignore case in HTML documents.
+    if dom.is_html_document() {
         tag.eq_ignore_ascii_case(name)
     } else {
         str_eq(tag, name)
