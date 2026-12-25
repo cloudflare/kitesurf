@@ -559,6 +559,15 @@ fn verify_restored_constants(body: &ChunkBody, roots: &[Value]) -> Result<(), Js
             return Err(corrupt("swapped chunk has an invalid constant"));
         }
     }
+    for array in body.const_arrays() {
+        if let ConstArray::Values(values) = array {
+            for &value in values.iter() {
+                if value.is_gc_managed() && allowed.binary_search(&value.to_bits()).is_err() {
+                    return Err(corrupt("swapped const array value is not a root"));
+                }
+            }
+        }
+    }
     Ok(())
 }
 
