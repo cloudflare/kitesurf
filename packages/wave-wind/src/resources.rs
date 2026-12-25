@@ -587,6 +587,9 @@ pub fn paint_into_sink(
     sink: &mut Ksc0Sink,
 ) {
     page.ensure_layout();
+    for asset in resources.images.values() {
+        sink.set_image_dimensions(asset.hash, asset.width, asset.height);
+    }
     let mut builder = std::mem::take(&mut page.paint);
     {
         let WavePage {

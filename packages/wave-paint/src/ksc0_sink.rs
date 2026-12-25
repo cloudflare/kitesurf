@@ -113,6 +113,7 @@ pub struct Ksc0Sink {
     resources: Vec<ResourceEntry>,
     resources_appended: bool,
     used_images: rustc_hash::FxHashSet<u64>,
+    image_dims: rustc_hash::FxHashMap<u64, (u32, u32)>,
     used_fonts: rustc_hash::FxHashSet<u32>,
     layer_depth: i32,
     emit_parts: bool,
@@ -145,6 +146,7 @@ impl Ksc0Sink {
             resources: Vec::new(),
             resources_appended: false,
             used_images: rustc_hash::FxHashSet::default(),
+            image_dims: rustc_hash::FxHashMap::default(),
             used_fonts: rustc_hash::FxHashSet::default(),
             layer_depth: 0,
             emit_parts,
@@ -260,6 +262,13 @@ impl Ksc0Sink {
         ids
     }
 
+    /// Record intrinsic pixel dimensions so `draw_image_ref` maps rect -> image space.
+    pub fn set_image_dimensions(&mut self, image_hash: u64, width: u32, height: u32) {
+        if width > 0 && height > 0 {
+            self.image_dims.insert(image_hash, (width, height));
+        }
+    }
+
     /// Sorted image hashes referenced by recorded ops, clearing the set.
     pub fn take_used_images(&mut self) -> Vec<u64> {
         let hashes = self.used_image_hashes();
@@ -289,6 +298,7 @@ impl Ksc0Sink {
         self.resources.clear();
         self.resources_appended = false;
         self.used_images.clear();
+        self.image_dims.clear();
         self.used_fonts.clear();
         self.layer_depth = 0;
         self.emit_parts = emit_parts;
@@ -1421,8 +1431,26 @@ impl PaintSink for Ksc0Sink {
     }
 
     fn draw_image_ref(&mut self, rect: PhysicalRect, image_hash: u64) {
+        if !(rect.width > 0.0 && rect.height > 0.0) {
+            return;
+        }
         self.used_images.insert(image_hash);
-        let m = self.current_transform();
+        let (img_w, img_h) = self
+            .image_dims
+            .get(&image_hash)
+            .copied()
+            .filter(|&(w, h)| w > 0 && h > 0)
+            .map(|(w, h)| (f64::from(w), f64::from(h)))
+            .unwrap_or((f64::from(rect.width), f64::from(rect.height)));
+        let local = [
+            f64::from(rect.width) / img_w,
+            0.0,
+            0.0,
+            f64::from(rect.height) / img_h,
+            f64::from(rect.x),
+            f64::from(rect.y),
+        ];
+        let m = multiply_affine(self.current_transform(), local);
         self.buf.push(TAG_FILL);
         self.buf.push(0);
         self.write_transform(m);
@@ -1430,8 +1458,67 @@ impl PaintSink for Ksc0Sink {
         self.buf.push(PAINT_IMAGE);
         self.push_u64(image_hash);
         self.last_solid_paint = None;
-        self.write_rect(rect);
+        self.write_rect(PhysicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: img_w as f32,
+            height: img_h as f32,
+        });
         self.op_count = self.op_count.saturating_add(1);
+    }
+
+    fn fill_image_repeat(
+        &mut self,
+        area: PhysicalRect,
+        tile: PhysicalRect,
+        image_hash: u64,
+    ) -> bool {
+        if !(area.width > 0.0 && area.height > 0.0 && tile.width > 0.0 && tile.height > 0.0) {
+            return true;
+        }
+        let Some((w, h)) = self
+            .image_dims
+            .get(&image_hash)
+            .copied()
+            .filter(|&(w, h)| w > 0 && h > 0)
+        else {
+            return false;
+        };
+        let (img_w, img_h) = (f64::from(w), f64::from(h));
+        let (sx, sy) = (w as f32 / tile.width, h as f32 / tile.height);
+        let mapped = PhysicalRect {
+            x: (area.x - tile.x) * sx,
+            y: (area.y - tile.y) * sy,
+            width: area.width * sx,
+            height: area.height * sy,
+        };
+        if !mapped.x.is_finite()
+            || !mapped.y.is_finite()
+            || !mapped.width.is_finite()
+            || !mapped.height.is_finite()
+        {
+            return true;
+        }
+        self.used_images.insert(image_hash);
+        let local = [
+            f64::from(tile.width) / img_w,
+            0.0,
+            0.0,
+            f64::from(tile.height) / img_h,
+            f64::from(tile.x),
+            f64::from(tile.y),
+        ];
+        let m = multiply_affine(self.current_transform(), local);
+        self.buf.push(TAG_FILL);
+        self.buf.push(0);
+        self.write_transform(m);
+        self.buf.push(0);
+        self.buf.push(PAINT_IMAGE);
+        self.push_u64(image_hash);
+        self.last_solid_paint = None;
+        self.write_rect(mapped);
+        self.op_count = self.op_count.saturating_add(1);
+        true
     }
 
     fn begin_part(&mut self, node: NodeId, part: PaintPartKind) {
