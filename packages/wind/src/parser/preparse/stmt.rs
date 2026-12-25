@@ -54,7 +54,9 @@ impl Parser<'_> {
         Ok(Some(had_use_strict))
     }
 
-    #[inline(always)]
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
     fn apply_use_strict(&mut self, dirs: &[Span]) -> PResult<()> {
         if !self.strict {
             for &d in dirs {
@@ -76,7 +78,7 @@ impl Parser<'_> {
         top: bool,
         single: bool,
     ) -> PResult<bool> {
-        if !self.try_push_depth() {
+        if !self.pp_enter(pp, 1) {
             return self.pp_stmt_bail();
         }
         let res = self.pp_stmt_inner(pp, lex, top, single);
@@ -252,7 +254,10 @@ impl Parser<'_> {
             self.bump()?;
             let atom = self.intern_ident_span(token.span, has_escape)?;
             self.check_identifier_reference(atom, token.span, has_escape)?;
-            let found = pp.labels.iter().rev().find(|&&(a, _)| a == atom);
+            let found = pp.labels[pp.label_base..]
+                .iter()
+                .rev()
+                .find(|&&(a, _)| a == atom);
             let Some(&(_, is_iteration)) = found else {
                 return Err(super::PError::syntax("Undefined label", self.cur.span));
             };
@@ -337,7 +342,7 @@ impl Parser<'_> {
             self.bump()?;
             let atom = self.intern_ident_span(token.span, has_escape)?;
             self.check_identifier_reference(atom, token.span, has_escape)?;
-            if pp.labels.iter().any(|&(a, _)| a == atom) {
+            if pp.labels[pp.label_base..].iter().any(|&(a, _)| a == atom) {
                 pp.labels.truncate(label_base);
                 let name = self.atom_text(atom);
                 return Err(super::PError::syntax(
@@ -585,6 +590,21 @@ impl Parser<'_> {
 
     #[optimize(size)]
     pub(super) fn pp_pat(
+        &mut self,
+        pp: &mut PpState,
+        lex: &mut SmallVec<[BoundName; 8]>,
+        mode: BindMode,
+    ) -> PResult<bool> {
+        if !self.pp_enter(pp, 1) {
+            return Ok(false);
+        }
+        let res = self.pp_pat_body(pp, lex, mode);
+        self.pop_depth();
+        res
+    }
+
+    #[inline(always)]
+    fn pp_pat_body(
         &mut self,
         pp: &mut PpState,
         lex: &mut SmallVec<[BoundName; 8]>,

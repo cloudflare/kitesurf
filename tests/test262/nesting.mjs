@@ -115,6 +115,195 @@ for (const shape of SHAPES) {
   if (runShape(shape)) failedShapes.push(shape.name);
 }
 
+const PREPARSE_CRASH_DEPTHS = [1_024, 2_048, 5_000, 20_000];
+const PREPARSE_EVAL_PAD = `/* ${"x".repeat(8_200)} */\n`;
+
+function checkPreparseCrashCase(shape, depth, calls) {
+  const source = `${PREPARSE_EVAL_PAD}function __pp() { ${shape.source(depth)}; } __pp();`;
+  try {
+    const error = session.eval(
+      `deep(${calls}, ${JSON.stringify(source)});`,
+      `${shape.name}-preparse-${depth}.js`,
+    );
+    if (error !== undefined && !/^(?:SyntaxError|RangeError):/.test(error)) {
+      return { ok: false, trapped: false, detail: error.split("\n")[0] };
+    }
+    return { ok: true, trapped: false, detail: "" };
+  } catch (error) {
+    return { ok: false, trapped: true, detail: String(error) };
+  }
+}
+
+// Checks every deep shape wrapped in a preparsed function at 0 and 50 calls so
+// neither preparsing nor first-call lazy compilation can trap Wasm.
+function runPreparseCrashRound() {
+  for (const shape of SHAPES) {
+    if (trapped) break;
+    let shapeFailed = false;
+    for (const depth of PREPARSE_CRASH_DEPTHS) {
+      for (const calls of callDepths) {
+        const result = checkPreparseCrashCase(shape, depth, calls);
+        if (result.ok) continue;
+        console.error(
+          `FAIL preparse ${shape.name} (depth=${depth}, calls=${calls}): ${result.detail}`,
+        );
+        shapeFailed = true;
+        if (result.trapped) {
+          trapped = true;
+          break;
+        }
+      }
+      if (trapped) break;
+    }
+    if (shapeFailed) failedShapes.push(`preparse:${shape.name}`);
+  }
+}
+
+runPreparseCrashRound();
+
+function siblingParens(depth) {
+  return `${"(".repeat(depth)}1${")".repeat(depth)}`;
+}
+
+function siblingArrows(depth) {
+  return `${"(()=>".repeat(depth)}1${")()".repeat(depth)}`;
+}
+
+function siblingFunctions(depth) {
+  return `${"(function(){return ".repeat(depth)}1${"})()".repeat(depth)}`;
+}
+
+function siblingBlocks(depth) {
+  return `${"{".repeat(depth)}1;${"}".repeat(depth)}`;
+}
+
+function parseSiblingHeavyForms() {
+  const depth = 8_000;
+  const arrows = siblingArrows(depth);
+  const functions = siblingFunctions(depth);
+  const blocks = siblingBlocks(depth);
+  return [
+    ["arrows", arrows, `${arrows};`],
+    ["functions", functions, `${functions};`],
+    ["blocks", `function() { ${blocks} }`, blocks],
+  ];
+}
+
+function compileSiblingHeavyForms() {
+  const forms = [];
+  for (const depth of [300, 8_000]) {
+    const arrows = siblingArrows(depth);
+    forms.push([`arrows-${depth}`, arrows, `${arrows};`]);
+    const functions = siblingFunctions(depth);
+    forms.push([`functions-${depth}`, functions, `${functions};`]);
+  }
+  for (const depth of [1_200, 8_000]) {
+    const blocks = siblingBlocks(depth);
+    forms.push([`blocks-${depth}`, `(function() { ${blocks} })()`, blocks]);
+  }
+  return forms;
+}
+
+function parseBareContainers(light, heavyExpr, heavyStmt) {
+  return [
+    ["array", `[${light}, ${heavyExpr}];`],
+    ["call", `f(${light}, ${heavyExpr});`],
+    ["fn-stmts", `function __pp() { ${light}; ${heavyStmt} } __pp();`],
+    ["iife", `(function() { function a() { return ${light}; } function b() { ${heavyStmt} } })();`],
+  ];
+}
+
+function parsePreparsedContainers(light, heavyExpr, heavyStmt) {
+  return [
+    ["array", `function __pp() { return [${light}, ${heavyExpr}]; } __pp();`],
+    ["call", `function __pp() { return f(${light}, ${heavyExpr}); } __pp();`],
+    ["fn-stmts", `function __pp() { ${light}; ${heavyStmt} } __pp();`],
+    ["iife", `(function() { function a() { return ${light}; } function b() { ${heavyStmt} } })();`],
+  ];
+}
+
+function compileSiblingContainers(light, heavyExpr, heavyStmt) {
+  return [
+    ["array", `[${light}, ${heavyExpr}];`],
+    ["call", `f(${light}, ${heavyExpr});`],
+    ["wrap", `function __pp() { ${light}; ${heavyStmt} } __pp();`],
+    [
+      "iife-calls",
+      `(function() { (function a() { return ${light}; })(); ` +
+        `(function b() { ${heavyStmt} })(); })();`,
+    ],
+    [
+      "iife-decls",
+      `(function() { function a() { return ${light}; } ` +
+        `function b() { ${heavyStmt} } return [a(), b()]; })();`,
+    ],
+  ];
+}
+
+function checkSiblingCase(source, calls, label) {
+  try {
+    const error = session.eval(`deep(${calls}, ${JSON.stringify(source)});`, `${label}.js`);
+    if (error !== undefined && !/^(?:SyntaxError|RangeError):/.test(error)) {
+      return { ok: false, trapped: false, detail: error.split("\n")[0] };
+    }
+    return { ok: true, trapped: false, detail: "" };
+  } catch (error) {
+    return { ok: false, trapped: true, detail: String(error) };
+  }
+}
+
+function runSiblingGroup(cases) {
+  let failed = false;
+  for (const [label, source, padded] of cases) {
+    for (const calls of callDepths) {
+      const text = padded ? `${PREPARSE_EVAL_PAD}${source}` : source;
+      const result = checkSiblingCase(text, calls, `sibling-${label}-${calls}`);
+      if (result.ok) continue;
+      console.error(`FAIL sibling ${label} (calls=${calls}): ${result.detail}`);
+      failed = true;
+      if (result.trapped) {
+        trapped = true;
+        failedShapes.push(`sibling:${label}`);
+        return true;
+      }
+    }
+  }
+  if (failed) failedShapes.push(`sibling:${cases[0][0].split("/")[0]}`);
+  return false;
+}
+
+// Checks light-then-heavy sibling pairs inside one parse or compile stage so stale
+// cached depth cannot skip probes for the heavy sibling.
+function runSiblingCrashRound() {
+  const parseLightBare = siblingParens(500);
+  const parseLightPreparsed = siblingParens(1_000);
+  for (const [heavyName, heavyExpr, heavyStmt] of parseSiblingHeavyForms()) {
+    const bare = parseBareContainers(parseLightBare, heavyExpr, heavyStmt);
+    const prep = parsePreparsedContainers(parseLightPreparsed, heavyExpr, heavyStmt);
+    const cases = [
+      ...bare.map(([label, source]) => [`parse-bare/${heavyName}/${label}`, source, false]),
+      ...prep.map(([label, source]) => [`parse-prep/${heavyName}/${label}`, source, true]),
+    ];
+    if (runSiblingGroup(cases)) return;
+  }
+  const compileLights = [
+    ["unary", `${"!".repeat(1_024)}1`],
+    ["arrays", `${"[".repeat(250)}1${"]".repeat(250)}`],
+  ];
+  for (const [lightName, light] of compileLights) {
+    for (const [heavyName, heavyExpr, heavyStmt] of compileSiblingHeavyForms()) {
+      const sources = compileSiblingContainers(light, heavyExpr, heavyStmt);
+      const cases = sources.flatMap(([label, source]) => [
+        [`compile-bare/${lightName}/${heavyName}/${label}`, source, false],
+        [`compile-prep/${lightName}/${heavyName}/${label}`, source, true],
+      ]);
+      if (runSiblingGroup(cases)) return;
+    }
+  }
+}
+
+runSiblingCrashRound();
+
 if (failedShapes.length > 0) {
   console.error(`Failed shapes (${failedShapes.length}): ${failedShapes.join(", ")}`);
   process.exit(1);

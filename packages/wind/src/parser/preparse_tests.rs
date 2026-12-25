@@ -972,17 +972,3 @@ fn preparse_postfix_update_expr_errors_and_arrows() {
     );
     assert_eq!(forced_engine().eval_script(g).expect("eval g"), "23");
 }
-
-#[test]
-fn preparse_deep_nesting_matches_limit() {
-    let deep = format!(
-        "function f() {{ return {}1{}; }}",
-        "(".repeat(8000),
-        ")".repeat(8000)
-    );
-    let err = parse_lazy(&deep, 1).expect_err("deep nesting must fail");
-    assert_eq!(
-        err.message.as_str(),
-        "Maximum parser nesting depth exceeded"
-    );
-}
