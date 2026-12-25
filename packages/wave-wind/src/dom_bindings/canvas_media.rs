@@ -4,18 +4,21 @@
 
 //! Canvas, media, dialog and details element bindings.
 
+#[path = "canvas2d.rs"]
+pub(crate) mod canvas2d;
+
 use wind::error::JsError;
 use wind::host::HostHooks;
-use wind::value::Value;
+use wind::value::{ObjectId, Value};
 use wind::vm::Vm;
-use crate::state::{WaveWindState, install_method, make_js_array};
+use crate::state::WaveWindState;
 use crate::wind_interface;
 
 use super::event_target::dispatch_simple_event;
 use super::helpers::{
     arg_bool, arg_f64, arg_str, arg_u32, attr_bool, attr_string, bool_of, ctor_illegal, f64_of,
-    get_internal, make_plain_object, noop_method, remove_attr_raw, resolve_url_attr,
-    resolved_promise, set_attr_raw, set_bool_attr, set_internal, str_value, this_node,
+    get_internal, remove_attr_raw, resolve_url_attr, resolved_promise, set_attr_raw, set_bool_attr,
+    set_internal, str_value, this_node,
 };
 use super::html_elements::audio_ctor;
 use super::macros::{bool_attr_getter, bool_attr_setter};
@@ -41,6 +44,13 @@ pub(super) fn canvas_width_set(
     let node = this_node(vm, this)?;
     let n = arg_u32(vm, host, args, 0);
     set_attr_raw(vm, node, "width", &n.to_string());
+    let width = attr_string(vm, node, "width")
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(300);
+    let height = attr_string(vm, node, "height")
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(150);
+    canvas2d::reset_canvas_size(node, width, height);
     Ok(Value::UNDEFINED)
 }
 pub(super) fn canvas_height_get(
@@ -64,73 +74,14 @@ pub(super) fn canvas_height_set(
     let node = this_node(vm, this)?;
     let n = arg_u32(vm, host, args, 0);
     set_attr_raw(vm, node, "height", &n.to_string());
+    let width = attr_string(vm, node, "width")
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(300);
+    let height = attr_string(vm, node, "height")
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(150);
+    canvas2d::reset_canvas_size(node, width, height);
     Ok(Value::UNDEFINED)
-}
-
-pub(super) fn context_measure_text(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    args: &[Value],
-) -> Result<Value, JsError> {
-    let text = arg_str(vm, host, args, 0);
-    let width = text.chars().count() as f64 * 6.0;
-    Ok(make_plain_object(
-        vm,
-        host,
-        &[("width", Value::from_number(width))],
-    ))
-}
-
-pub(super) fn context_get_image_data(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    args: &[Value],
-) -> Result<Value, JsError> {
-    let w = arg_u32(vm, host, args, 2);
-    let h = arg_u32(vm, host, args, 3);
-    let data = make_js_array(vm, host, &[], None);
-    Ok(make_plain_object(
-        vm,
-        host,
-        &[
-            ("width", Value::from_u32(w)),
-            ("height", Value::from_u32(h)),
-            ("data", data),
-        ],
-    ))
-}
-
-pub(super) fn context_gradient_add_stop(
-    _vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    _args: &[Value],
-) -> Result<Value, JsError> {
-    Ok(Value::UNDEFINED)
-}
-
-pub(super) fn context_gradient_ctor(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    _args: &[Value],
-) -> Result<Value, JsError> {
-    let obj = make_plain_object(vm, host, &[]);
-    if let Some(id) = obj.as_object() {
-        install_method(vm, host, id, "addColorStop", context_gradient_add_stop);
-    }
-    Ok(obj)
-}
-
-pub(super) fn context_return_self(
-    _vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _args: &[Value],
-) -> Result<Value, JsError> {
-    Ok(this)
 }
 
 pub(super) fn canvas_get_context(
@@ -148,74 +99,8 @@ pub(super) fn canvas_get_context(
     {
         return Ok(cached);
     }
-    let fill_style = str_value(vm, "#000000");
-    let stroke_style = str_value(vm, "#000000");
-    let font = str_value(vm, "10px sans-serif");
-    let gco = str_value(vm, "source-over");
-    let text_align = str_value(vm, "start");
-    let text_baseline = str_value(vm, "alphabetic");
-    let line_cap = str_value(vm, "butt");
-    let line_join = str_value(vm, "miter");
-    let shadow_color = str_value(vm, "rgba(0, 0, 0, 0)");
-    let ctx = make_plain_object(
-        vm,
-        host,
-        &[
-            ("canvas", this),
-            ("fillStyle", fill_style),
-            ("strokeStyle", stroke_style),
-            ("lineWidth", Value::from_number(1.0)),
-            ("font", font),
-            ("globalAlpha", Value::from_number(1.0)),
-            ("globalCompositeOperation", gco),
-            ("textAlign", text_align),
-            ("textBaseline", text_baseline),
-            ("lineCap", line_cap),
-            ("lineJoin", line_join),
-            ("shadowBlur", Value::from_number(0.0)),
-            ("shadowColor", shadow_color),
-        ],
-    );
-    if let Some(id) = ctx.as_object() {
-        for method in [
-            "save",
-            "restore",
-            "scale",
-            "rotate",
-            "translate",
-            "transform",
-            "setTransform",
-            "resetTransform",
-            "clearRect",
-            "fillRect",
-            "strokeRect",
-            "beginPath",
-            "closePath",
-            "moveTo",
-            "lineTo",
-            "bezierCurveTo",
-            "quadraticCurveTo",
-            "arc",
-            "arcTo",
-            "rect",
-            "fill",
-            "stroke",
-            "clip",
-            "fillText",
-            "strokeText",
-            "drawImage",
-            "setLineDash",
-        ] {
-            install_method(vm, host, id, method, noop_method);
-        }
-        install_method(vm, host, id, "measureText", context_measure_text);
-        install_method(vm, host, id, "getImageData", context_get_image_data);
-        install_method(vm, host, id, "createImageData", context_get_image_data);
-        install_method(vm, host, id, "createLinearGradient", context_gradient_ctor);
-        install_method(vm, host, id, "createRadialGradient", context_gradient_ctor);
-        install_method(vm, host, id, "createPattern", context_gradient_ctor);
-        install_method(vm, host, id, "getLineDash", context_return_self);
-    }
+    let node = this_node(vm, this)?;
+    let ctx = canvas2d::canvas_context_new(vm, host, this, node);
     set_internal(vm, host, this, "__ks_ctx_2d", ctx);
     Ok(ctx)
 }
@@ -408,12 +293,17 @@ bool_attr_getter!(details_open_get, "open");
 bool_attr_setter!(details_open_set, "open");
 
 wind_interface! {
-    pub(super) fn install_canvas_proto(vm, host, proto) {
+    fn install_canvas_proto_entries(vm, host, proto) {
         ctor "HTMLCanvasElement" => ctor_illegal;
         prop "width" => (canvas_width_get, canvas_width_set);
         prop "height" => (canvas_height_get, canvas_height_set);
         method "getContext" => canvas_get_context;
     }
+}
+
+pub(super) fn install_canvas_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, proto: ObjectId) {
+    install_canvas_proto_entries(vm, host, proto);
+    canvas2d::install_canvas_media(vm, host);
 }
 
 wind_interface! {

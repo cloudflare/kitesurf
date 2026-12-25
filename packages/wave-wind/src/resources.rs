@@ -438,6 +438,11 @@ pub struct WaveWindResourceProvider<'a> {
 
 impl PaintResourceProvider for WaveWindResourceProvider<'_> {
     fn replaced(&self, node: NodeId) -> Option<ReplacedResource> {
+        if crate::dom_bindings::canvas2d::has_canvas_ops(node.raw()) {
+            return Some(ReplacedResource::Canvas(wave_paint::CanvasResource {
+                image_hash: 0,
+            }));
+        }
         let ReplacedData::Image(state) = self.doc.element(node)?.replaced()? else {
             return None;
         };
@@ -579,6 +584,18 @@ fn configure_ua_font_fallbacks(reg: &mut wave_text::fonts::FontRegistry, familie
     reg.set_fallback_families(&refs);
 }
 
+fn draw_canvas_node_callback(
+    node: NodeId,
+    rect: PhysicalRect,
+    sink: &mut dyn wave_paint::PaintSink,
+) -> bool {
+    if !crate::dom_bindings::canvas2d::has_canvas_ops(node.raw()) {
+        return false;
+    }
+    crate::dom_bindings::canvas2d::replay_canvas(node.raw(), rect, sink);
+    true
+}
+
 /// Paints `page` into `sink` with image/font resources and registers KSC0 resource entries.
 pub fn paint_into_sink(
     page: &mut WavePage,
@@ -590,6 +607,7 @@ pub fn paint_into_sink(
     for asset in resources.images.values() {
         sink.set_image_dimensions(asset.hash, asset.width, asset.height);
     }
+    sink.set_canvas_drawer(draw_canvas_node_callback);
     let mut builder = std::mem::take(&mut page.paint);
     {
         let WavePage {

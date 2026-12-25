@@ -11,6 +11,7 @@ mod anchor_url;
 mod animations;
 mod aria;
 mod canvas_media;
+pub(crate) use canvas_media::canvas2d;
 mod character_data;
 mod collections;
 pub(crate) use collections::bump_dom_epoch;

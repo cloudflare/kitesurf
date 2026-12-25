@@ -4,6 +4,7 @@
 
 //! Shared form-control helpers plus input, textarea, select and option bindings.
 
+use markup5ever::LocalName;
 use wave_dom::element::FormControlState;
 use wave_dom::{Damage, Document, NodeId};
 use wind::error::JsError;
@@ -11,7 +12,7 @@ use wind::host::HostHooks;
 use wind::value::Value;
 use wind::vm::Vm;
 use crate::state::{make_js_array, with_state, with_state_mut};
-use crate::traits::{WaveDocument, WaveElement, WaveNode};
+use crate::traits::{WaveDocument, WaveElement, WaveNode, WavePage};
 
 use super::event_target::dispatch_simple_event;
 use super::helpers::{
@@ -45,20 +46,73 @@ pub(super) fn nearest_form(vm: &mut Vm, node: NodeId) -> Option<NodeId> {
     None
 }
 
-pub(super) fn labels_for(vm: &mut Vm, node: NodeId) -> Vec<NodeId> {
-    let id = attr_string(vm, node, "id").unwrap_or_default();
-    let root = with_state(|s| s.page.document_root());
-    let labels = with_state(|s| s.page.get_elements_by_tag_name(root, "label"));
-    let mut out = Vec::new();
-    for label in labels {
-        let is_for =
-            !id.is_empty() && attr_string(vm, label, "for").as_deref() == Some(id.as_str());
-        let contains = with_state(|s| s.page.contains(label, node));
-        if is_for || contains {
-            out.push(label);
+fn labelable_control(page: &WavePage, node: NodeId) -> bool {
+    if page.node_type(node) != 1 {
+        return false;
+    }
+    let tag = page
+        .local_name(node)
+        .map(|name| {
+            let s: &str = name.as_ref();
+            s.to_ascii_lowercase()
+        })
+        .unwrap_or_default();
+    match tag.as_str() {
+        "input" => !page
+            .get_attribute(node, &LocalName::from("type"))
+            .is_some_and(|(_, value)| value.trim().eq_ignore_ascii_case("hidden")),
+        "button" | "select" | "textarea" | "meter" | "output" | "progress" => true,
+        _ => false,
+    }
+}
+
+fn first_labelable_descendant(page: &WavePage, parent: NodeId) -> Option<NodeId> {
+    let mut stack: Vec<NodeId> = page.child_nodes(parent);
+    stack.reverse();
+    while let Some(node) = stack.pop() {
+        if labelable_control(page, node) {
+            return Some(node);
+        }
+        let children = page.child_nodes(node);
+        for child in children.into_iter().rev() {
+            stack.push(child);
         }
     }
-    out
+    None
+}
+
+fn label_control_for(page: &WavePage, label: NodeId) -> Option<NodeId> {
+    if let Some((_, raw_for)) = page.get_attribute(label, &LocalName::from("for")) {
+        let id = raw_for.trim();
+        if id.is_empty() {
+            return None;
+        }
+        let root = page.get_root_node(label);
+        return page
+            .get_elements_by_tag_name(root, "*")
+            .into_iter()
+            .find(|&node| label_matches(page, node, label, id));
+    }
+    first_labelable_descendant(page, label)
+}
+
+fn label_matches(page: &WavePage, node: NodeId, label: NodeId, id: &str) -> bool {
+    node != label
+        && page
+            .get_attribute(node, &LocalName::from("id"))
+            .is_some_and(|(_, value)| value == id)
+        && labelable_control(page, node)
+}
+
+pub(super) fn labels_for(_vm: &mut Vm, node: NodeId) -> Vec<NodeId> {
+    with_state(|s| {
+        let page = &s.page;
+        let root = page.get_root_node(node);
+        page.get_elements_by_tag_name(root, "label")
+            .into_iter()
+            .filter(|&label| label_control_for(page, label) == Some(node))
+            .collect()
+    })
 }
 
 fn utf16_len(text: &str) -> usize {
@@ -86,7 +140,46 @@ pub(super) fn input_selection(_vm: &Vm, node: NodeId) -> Option<(usize, usize)> 
     })
 }
 
-pub(super) fn input_set_selection(_vm: &mut Vm, node: NodeId, start: i32, end: i32) {
+fn call_method(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: Value,
+    name: &str,
+    args: &[Value],
+) -> Option<Value> {
+    let atom = vm.intern(name);
+    let func = wind::vm::get_property(vm, host, obj, atom).ok()?;
+    if !wind::vm::is_callable(vm, func) {
+        return None;
+    }
+    vm.call_value(func, obj, args, host).ok()
+}
+
+fn sync_document_selection(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, node: NodeId) {
+    let value = control_value(vm, node);
+    let (a, b) = input_selection(vm, node).unwrap_or((0, 0));
+    let units: Vec<u16> = value.encode_utf16().collect();
+    let end = a.max(b).min(units.len());
+    let start = a.min(b).min(end);
+    let text = String::from_utf16_lossy(&units[start..end]);
+    let text_node = with_state_mut(|s| s.page.create_text_node(&text));
+    let node_val = with_state_mut(|s| s.wrap_node(vm, text_node));
+    let len = text.encode_utf16().count() as i32;
+    let range = crate::web_apis::create_range(vm, host);
+    let _ = call_method(vm, host, range, "setStart", &[node_val, Value::from_i32(0)]);
+    let _ = call_method(vm, host, range, "setEnd", &[node_val, Value::from_i32(len)]);
+    let selection = crate::web_apis::get_selection(vm, host);
+    let _ = call_method(vm, host, selection, "removeAllRanges", &[]);
+    let _ = call_method(vm, host, selection, "addRange", &[range]);
+}
+
+pub(super) fn input_set_selection(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    node: NodeId,
+    start: i32,
+    end: i32,
+) {
     let start = start.max(0) as usize;
     let end = end.max(0) as usize;
     with_state_mut(|s| {
@@ -101,6 +194,7 @@ pub(super) fn input_set_selection(_vm: &mut Vm, node: NodeId, start: i32, end: i
             .doc
             .set_text_input_selection(node, start.min(len), end.min(len));
     });
+    sync_document_selection(vm, host, node);
 }
 
 pub(super) fn control_custom_validity(
@@ -1474,7 +1568,7 @@ pub(super) fn selection_start_set(
     let end = input_selection(vm, node)
         .map(|(_, b)| b as i32)
         .unwrap_or(start);
-    input_set_selection(vm, node, start, end);
+    input_set_selection(vm, host, node, start, end);
     Ok(Value::UNDEFINED)
 }
 pub(super) fn selection_end_set(
@@ -1488,7 +1582,7 @@ pub(super) fn selection_end_set(
     let start = input_selection(vm, node)
         .map(|(a, _)| a as i32)
         .unwrap_or(0);
-    input_set_selection(vm, node, start, end);
+    input_set_selection(vm, host, node, start, end);
     Ok(Value::UNDEFINED)
 }
 
@@ -1527,19 +1621,19 @@ pub(super) fn input_set_selection_range(
     } else {
         start
     };
-    input_set_selection(vm, node, start, end);
+    input_set_selection(vm, host, node, start, end);
     Ok(Value::UNDEFINED)
 }
 
 pub(super) fn input_select(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
     let len = utf16_len(&control_value(vm, node)) as i32;
-    input_set_selection(vm, node, 0, len);
+    input_set_selection(vm, host, node, 0, len);
     Ok(Value::UNDEFINED)
 }
 
@@ -1590,7 +1684,7 @@ pub(super) fn textarea_value_set(
     let value = str_of(vm, host, arg(args, 0));
     with_state_mut(|s| s.page.set_input_value(node, &value));
     let len = utf16_len(&value) as i32;
-    input_set_selection(vm, node, len, len);
+    input_set_selection(vm, host, node, len, len);
     Ok(Value::UNDEFINED)
 }
 pub(super) fn textarea_default_value_get(

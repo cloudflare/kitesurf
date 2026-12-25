@@ -4,18 +4,20 @@
 
 //! `Blob`, `File` and `FileReader` bindings.
 
+use std::sync::Mutex;
+
 use wind::error::JsError;
 use wind::heap::ObjectKind;
 use wind::host::HostHooks;
 use wind::value::{ObjectId, Value};
 use wind::vm::{Vm, get_element};
 
-use crate::state::{make_proto, with_state};
+use crate::state::{install_method, make_proto, type_error, with_state, with_state_mut};
 use crate::wind_interface;
 
 use super::helpers::{
     arg, arg_string, array_len, define_hidden, define_prop, define_str_prop, get_hidden,
-    get_prop_named, get_prop_str, is_array_value, new_object_with_proto, opt_string,
+    get_prop_named, get_prop_str, global_value, is_array_value, new_object_with_proto, opt_string,
     promise_resolve, proto_of_global, set_prop_named, str_value, this_obj, value_to_number,
     value_to_string,
 };
@@ -25,6 +27,85 @@ use super::headers::{body_to_bytes, bytes_to_js_array, js_array_to_bytes};
 use super::xhr::xhr_dispatch;
 
 // Blob, File, FileReader
+
+struct BlobUrlEntry {
+    url: String,
+    content_type: String,
+    bytes: Vec<u8>,
+}
+
+static BLOB_URLS: Mutex<Vec<BlobUrlEntry>> = Mutex::new(Vec::new());
+
+fn blob_url_store() -> std::sync::MutexGuard<'static, Vec<BlobUrlEntry>> {
+    BLOB_URLS.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+fn sanitize_blob_type(content_type: &str) -> String {
+    let trimmed = content_type.trim_matches(['\t', '\n', '\x0C', '\r', ' ']);
+    if trimmed.is_empty() || !trimmed.chars().all(|c| (' '..='~').contains(&c)) {
+        return String::new();
+    }
+    let essence = trimmed.split(';').next().unwrap_or("").trim();
+    let valid = essence
+        .split_once('/')
+        .is_some_and(|(kind, subtype)| !kind.is_empty() && !subtype.is_empty());
+    if !valid {
+        return String::new();
+    }
+    trimmed.to_ascii_lowercase()
+}
+
+pub(super) fn blob_url_lookup(url: &str) -> Option<(String, Vec<u8>)> {
+    let key = url.split('#').next().unwrap_or(url);
+    let guard = blob_url_store();
+    guard
+        .iter()
+        .find(|entry| entry.url == key)
+        .map(|entry| (entry.content_type.clone(), entry.bytes.clone()))
+}
+
+fn blob_create_object_url(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let blob = arg(args, 0);
+    let Some(id) = blob.as_object() else {
+        return Err(type_error(
+            "Failed to execute 'createObjectURL': argument is not a Blob",
+        ));
+    };
+    let bytes_val = get_hidden(vm, host, id, "__ks_blob_bytes")?;
+    if !bytes_val.is_object() {
+        return Err(type_error(
+            "Failed to execute 'createObjectURL': argument is not a Blob",
+        ));
+    }
+    let bytes = js_array_to_bytes(vm, host, bytes_val)?;
+    let content_type = get_prop_str(vm, host, blob, "type");
+    let random = with_state_mut(|s| s.next_random_u64());
+    let url = format!("blob:https://kitesurf.invalid/{random:016x}");
+    let mut store = blob_url_store();
+    store.push(BlobUrlEntry {
+        url: url.clone(),
+        content_type,
+        bytes,
+    });
+    Ok(str_value(vm, &url))
+}
+
+fn blob_revoke_object_url(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let url = arg_string(vm, host, args, 0)?;
+    let mut store = blob_url_store();
+    store.retain(|entry| entry.url != url);
+    Ok(Value::UNDEFINED)
+}
 
 pub(super) fn collect_blob_parts(
     vm: &mut Vm,
@@ -84,7 +165,7 @@ pub(super) fn new_blob_object(
 ) -> Result<ObjectId, JsError> {
     let proto = proto_of_global(vm, host, "Blob")?;
     let obj = new_object_with_proto(vm, proto);
-    let type_text = content_type.to_ascii_lowercase();
+    let type_text = sanitize_blob_type(content_type);
     define_str_prop(vm, host, obj, "type", &type_text);
     define_prop(vm, host, obj, "size", Value::from_u32(bytes.len() as u32));
     let data = bytes_to_js_array(vm, host, bytes);
@@ -122,7 +203,7 @@ pub(super) fn file_ctor(
     let last_modified = init_number(vm, host, options, "lastModified", 0.0)?;
     let proto = proto_of_global(vm, host, "File")?;
     let obj = new_object_with_proto(vm, proto);
-    let type_text = content_type_text.to_ascii_lowercase();
+    let type_text = sanitize_blob_type(&content_type_text);
     define_str_prop(vm, host, obj, "name", &name);
     define_prop(
         vm,
@@ -155,7 +236,12 @@ pub(super) fn blob_text(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let bytes = blob_bytes_of(vm, host, this)?;
-    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let body: &[u8] = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        &bytes[3..]
+    } else {
+        &bytes
+    };
+    let text = String::from_utf8_lossy(body).into_owned();
     let value = str_value(vm, &text);
     promise_resolve(vm, host, value)
 }
@@ -242,6 +328,22 @@ pub(super) fn install_blob(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_blob_proto(vm, host, blob_proto);
     let file_proto = make_proto(vm, Some(blob_proto));
     install_file_proto(vm, host, file_proto);
+    if let Some(url_ctor) = global_value(vm, "URL").as_object() {
+        install_method(
+            vm,
+            host,
+            url_ctor,
+            "createObjectURL",
+            blob_create_object_url,
+        );
+        install_method(
+            vm,
+            host,
+            url_ctor,
+            "revokeObjectURL",
+            blob_revoke_object_url,
+        );
+    }
 }
 
 pub(super) fn filereader_read(

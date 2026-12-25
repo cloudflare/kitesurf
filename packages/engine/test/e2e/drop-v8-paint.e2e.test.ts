@@ -181,3 +181,38 @@ test("KITESURF_DROP_V8 mouseWheel scrolls viewport and repaints scrolled region"
     await page.close();
   }
 }, 120_000);
+
+test("KITESURF_DROP_V8 paints real Canvas 2D vector shapes into PNG screenshots", async ({
+  browserFactory,
+}) => {
+  const browser = await browserFactory({ engine: env.ENGINE_DROP_V8 });
+  const page = await browser.newPage();
+  const cdp = await page.createCDPSession();
+  try {
+    await page.setViewport({ width: 160, height: 120 });
+    await setContent(
+      page,
+      `<!doctype html><html><body style="margin:0;background:#fff"><canvas id="c" width="160" height="120"></canvas><script>
+        var ctx = document.getElementById('c').getContext('2d');
+        ctx.fillStyle = '#00aa00';
+        ctx.fillRect(10, 10, 60, 60);
+        ctx.fillStyle = '#0000cc';
+        ctx.beginPath();
+        ctx.arc(115, 50, 25, 0, Math.PI * 2);
+        ctx.fill();
+      </script></body></html>`,
+    );
+    const png = await capturePng(cdp);
+    const green = (40 * png.width + 40) * 4;
+    expect(png.data[green]).toBeLessThan(40);
+    expect(png.data[green + 1]).toBeGreaterThan(140);
+    expect(png.data[green + 2]).toBeLessThan(40);
+    const blue = (50 * png.width + 115) * 4;
+    expect(png.data[blue]).toBeLessThan(40);
+    expect(png.data[blue + 1]).toBeLessThan(40);
+    expect(png.data[blue + 2]).toBeGreaterThan(160);
+  } finally {
+    await cdp.detach().catch(() => {});
+    await page.close();
+  }
+}, 120_000);

@@ -4,28 +4,30 @@
 
 //! `XMLHttpRequest` implementation and prototype installer.
 
-use wind::error::{ErrorKind, JsError};
+use wind::error::JsError;
 use wind::host::HostHooks;
 use wind::value::{ObjectId, Value};
 use wind::vm::Vm;
 
 use crate::state::{
-    PendingXhr, install_ctor, install_data, install_method, make_js_array, make_proto, with_state,
-    with_state_mut,
+    PendingXhr, install_accessor, install_ctor, install_data, install_method, make_js_array,
+    make_proto, with_state, with_state_mut,
 };
 
 use super::helpers::{
     arg, arg_string, bool_val, define_hidden, define_hidden_str, define_prop, define_str_prop,
-    get_hidden, get_hidden_string, get_prop_bool, get_prop_named, get_prop_str, json_parse,
+    get_hidden, get_hidden_string, get_prop_bool, get_prop_named, global_value, json_parse,
     new_object_with_proto, proto_of_global, registry_get, registry_set, set_hidden, set_prop_named,
-    str_value, this_obj, to_bool,
+    str_value, this_obj, to_bool, value_to_string,
 };
 use super::event_init::create_event_obj;
 use super::event_dispatch::dispatch_object_event;
 use super::timers::timer_schedule;
 use super::dom_exception::throw_dom_exception;
 use super::encoding::make_uint8_array;
-use super::headers::{get_hidden_string_array, set_hidden_string_array};
+use super::headers::{
+    bytes_to_js_array, get_hidden_string_array, js_array_to_bytes, set_hidden_string_array,
+};
 use super::fetch::{body_value_parts, set_header_if_missing, status_text_for};
 use super::blob::new_blob_object;
 
@@ -51,33 +53,267 @@ pub(crate) struct XhrReply<'a> {
     pub url: &'a str,
 }
 
+const XML_PARSERERROR_NS: &str = "http://www.mozilla.org/newlayout/xml/parsererror.xml";
+
+fn xhr_ready_state(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value) -> i32 {
+    get_prop_named(vm, host, this, "readyState")
+        .ok()
+        .and_then(|value| value.as_i32())
+        .unwrap_or(0)
+}
+
+fn xhr_response_type(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, obj: ObjectId) -> String {
+    get_hidden_string(vm, host, obj, "__ks_response_type")
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+fn xhr_mime_essence(content_type: &str) -> String {
+    content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn is_xml_mime(essence: &str) -> bool {
+    matches!(essence, "text/xml" | "application/xml") || essence.ends_with("+xml")
+}
+
+fn charset_from_content_type(content_type: &str) -> Option<String> {
+    for part in content_type.split(';').skip(1) {
+        let Some((name, value)) = part.split_once('=') else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case("charset") {
+            let label = value
+                .trim()
+                .trim_matches(|c| c == '"' || c == '\'')
+                .to_ascii_lowercase();
+            if !label.is_empty() {
+                return Some(label);
+            }
+        }
+    }
+    None
+}
+
+fn ascii_prefix(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .take(1024)
+        .map(|&b| if b < 0x80 { b as char } else { ' ' })
+        .collect()
+}
+
+fn sniff_xml_encoding(bytes: &[u8]) -> Option<String> {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return Some("utf-8".to_owned());
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        return Some("utf-16le".to_owned());
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        return Some("utf-16be".to_owned());
+    }
+    let head = ascii_prefix(bytes);
+    let lower = head.to_ascii_lowercase();
+    let pos = lower.find("encoding")?;
+    let rest = head[pos + "encoding".len()..].trim_start();
+    let rest = rest.strip_prefix('=')?.trim_start();
+    let quote = rest.chars().next()?;
+    if !matches!(quote, '"' | '\'') {
+        return None;
+    }
+    let end = rest[1..].find(quote)?;
+    Some(rest[1..1 + end].to_ascii_lowercase())
+}
+
+fn sniff_html_encoding(bytes: &[u8]) -> Option<String> {
+    let head = ascii_prefix(bytes);
+    let lower = head.to_ascii_lowercase();
+    let pos = lower.find("charset")?;
+    let rest = head[pos + "charset".len()..].trim_start();
+    let rest = rest.strip_prefix('=')?.trim_start();
+    let rest = rest.trim_start_matches(['"', '\'']);
+    let end = rest
+        .find(|c: char| matches!(c, '"' | '\'' | '>' | ';') || c.is_whitespace())
+        .unwrap_or(rest.len());
+    if end == 0 {
+        return None;
+    }
+    Some(rest[..end].to_ascii_lowercase())
+}
+
+fn decode_text(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    bytes: &[u8],
+    label: Option<&str>,
+) -> String {
+    let label = label.unwrap_or("utf-8");
+    if label.eq_ignore_ascii_case("utf-8") || label.eq_ignore_ascii_case("utf8") {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let ctor = global_value(vm, "TextDecoder");
+    if ctor.is_object() {
+        let label_val = str_value(vm, label);
+        if let Ok(decoder) = vm.construct_value_with_target(host, ctor, &[label_val], ctor)
+            && let Ok(decode) = get_prop_named(vm, host, decoder, "decode")
+            && let Ok(view) = make_uint8_array(vm, host, bytes)
+            && let Ok(result) = vm.call_value(decode, decoder, &[view], host)
+            && let Ok(text) = value_to_string(vm, host, result)
+        {
+            return text;
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn decode_document_text(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    bytes: &[u8],
+    content_type: &str,
+    is_html: bool,
+) -> String {
+    let label = charset_from_content_type(content_type).or_else(|| {
+        if is_html {
+            sniff_html_encoding(bytes)
+        } else {
+            sniff_xml_encoding(bytes)
+        }
+    });
+    decode_text(vm, host, bytes, label.as_deref())
+}
+
+fn reset_xml_cache(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, obj: ObjectId) {
+    let _ = set_hidden(vm, host, obj, "__ks_xml_ready", Value::FALSE);
+    let _ = set_hidden(vm, host, obj, "__ks_xml_doc", Value::NULL);
+}
+
+fn parse_response_document(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    text: &str,
+    mime: &str,
+) -> Result<Value, JsError> {
+    let ctor = global_value(vm, "DOMParser");
+    if !ctor.is_object() {
+        return Ok(Value::NULL);
+    }
+    let parser = vm.construct_value_with_target(host, ctor, &[], ctor)?;
+    let parse_fn = get_prop_named(vm, host, parser, "parseFromString")?;
+    let text_val = str_value(vm, text);
+    let mime_val = str_value(vm, mime);
+    let doc = vm.call_value(parse_fn, parser, &[text_val, mime_val], host)?;
+    let root = get_prop_named(vm, host, doc, "rootElement")?;
+    if root.is_object() {
+        let local = get_prop_named(vm, host, root, "localName")?;
+        let ns = get_prop_named(vm, host, root, "namespaceURI")?;
+        let local_text = value_to_string(vm, host, local).unwrap_or_default();
+        let ns_text = value_to_string(vm, host, ns).unwrap_or_default();
+        if local_text == "parsererror" && ns_text == XML_PARSERERROR_NS {
+            return Ok(Value::NULL);
+        }
+    }
+    Ok(doc)
+}
+
+fn xhr_compute_response_xml(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: ObjectId,
+) -> Result<Value, JsError> {
+    let ready = get_hidden(vm, host, obj, "__ks_xml_ready")?;
+    if to_bool(vm, ready) {
+        return get_hidden(vm, host, obj, "__ks_xml_doc");
+    }
+    let response_type = xhr_response_type(vm, host, obj);
+    let ready_state = xhr_ready_state(vm, host, Value::from_object(obj));
+    if ready_state != 4 {
+        return Ok(Value::NULL);
+    }
+    let content_type = get_hidden_string(vm, host, obj, "__ks_content_type")?.unwrap_or_default();
+    let essence = xhr_mime_essence(&content_type);
+    let is_html = essence == "text/html";
+    let allowed = if response_type == "document" {
+        is_html || is_xml_mime(&essence)
+    } else {
+        is_xml_mime(&essence)
+    };
+    let doc = if !allowed {
+        Value::NULL
+    } else {
+        let body = get_hidden(vm, host, obj, "__ks_body_bytes")?;
+        let bytes = js_array_to_bytes(vm, host, body)?;
+        let text = decode_document_text(vm, host, &bytes, &content_type, is_html);
+        let mime = if is_html {
+            "text/html"
+        } else {
+            "application/xml"
+        };
+        parse_response_document(vm, host, &text, mime).unwrap_or(Value::NULL)
+    };
+    set_hidden(vm, host, obj, "__ks_xml_doc", doc)?;
+    set_hidden(vm, host, obj, "__ks_xml_ready", Value::TRUE)?;
+    Ok(doc)
+}
+
 fn xhr_apply_fields(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     obj: ObjectId,
     reply: &XhrReply<'_>,
 ) -> Result<(), JsError> {
-    let text = String::from_utf8_lossy(reply.body).into_owned();
-    let response_type = get_prop_str(vm, host, Value::from_object(obj), "responseType");
-    let response_value = match response_type.as_str() {
-        "json" => json_parse(vm, host, &text).unwrap_or(Value::NULL),
+    let this = Value::from_object(obj);
+    let override_mime = get_hidden_string(vm, host, obj, "__ks_mime")?.unwrap_or_default();
+    let header_type = reply
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default();
+    let content_type = if override_mime.trim().is_empty() {
+        header_type
+    } else {
+        override_mime
+    };
+    let content_type_val = str_value(vm, &content_type);
+    set_hidden(vm, host, obj, "__ks_content_type", content_type_val)?;
+    let body_bytes = bytes_to_js_array(vm, host, reply.body);
+    set_hidden(vm, host, obj, "__ks_body_bytes", body_bytes)?;
+    reset_xml_cache(vm, host, obj);
+    let response_type = xhr_response_type(vm, host, obj);
+    let label = charset_from_content_type(&content_type);
+    let text = match response_type.as_str() {
+        "" | "text" | "json" => decode_text(vm, host, reply.body, label.as_deref()),
+        _ => String::new(),
+    };
+    match response_type.as_str() {
+        "json" => {
+            let parsed = json_parse(vm, host, &text).unwrap_or(Value::NULL);
+            set_hidden(vm, host, obj, "__ks_response", parsed)?;
+        }
         "arraybuffer" => {
             let view = make_uint8_array(vm, host, reply.body)?;
-            get_prop_named(vm, host, view, "buffer").unwrap_or(Value::NULL)
+            let buffer = get_prop_named(vm, host, view, "buffer").unwrap_or(Value::NULL);
+            set_hidden(vm, host, obj, "__ks_response", buffer)?;
         }
         "blob" => {
-            let content_type = reply
-                .headers
-                .iter()
-                .find(|(k, _)| k == "content-type")
-                .map(|(_, v)| v.clone())
-                .unwrap_or_default();
             let blob = new_blob_object(vm, host, reply.body, &content_type)?;
-            Value::from_object(blob)
+            set_hidden(vm, host, obj, "__ks_response", Value::from_object(blob))?;
         }
-        _ => str_value(vm, &text),
-    };
-    let this = Value::from_object(obj);
+        "document" => {
+            set_hidden(vm, host, obj, "__ks_response", Value::NULL)?;
+        }
+        _ => {
+            let text_val = str_value(vm, &text);
+            set_hidden(vm, host, obj, "__ks_response_text", text_val)?;
+        }
+    }
     let _ = set_prop_named(
         vm,
         host,
@@ -95,11 +331,6 @@ fn xhr_apply_fields(
         .unwrap_or(reply.url);
     let response_url_val = str_value(vm, response_url);
     let _ = set_prop_named(vm, host, this, "responseURL", response_url_val);
-    if response_type.is_empty() || response_type == "text" {
-        let text_val = str_value(vm, &text);
-        let _ = set_prop_named(vm, host, this, "responseText", text_val);
-    }
-    let _ = set_prop_named(vm, host, this, "response", response_value);
     let mut flat = Vec::with_capacity(reply.headers.len() * 2);
     for (k, v) in reply.headers {
         if k.to_ascii_lowercase().starts_with("x-kitesurf-") {
@@ -167,8 +398,13 @@ pub(crate) fn xhr_deliver_async(
         let _ = set_prop_named(vm, host, this, "status", Value::from_u32(0));
         let empty = str_value(vm, "");
         let _ = set_prop_named(vm, host, this, "statusText", empty);
-        let _ = set_prop_named(vm, host, this, "responseText", empty);
-        let _ = set_prop_named(vm, host, this, "response", empty);
+        let _ = set_prop_named(vm, host, this, "responseURL", empty);
+        set_hidden(vm, host, obj, "__ks_response_text", empty)?;
+        set_hidden(vm, host, obj, "__ks_response", Value::NULL)?;
+        set_hidden(vm, host, obj, "__ks_content_type", empty)?;
+        let empty_bytes = make_js_array(vm, host, &[], None);
+        set_hidden(vm, host, obj, "__ks_body_bytes", empty_bytes)?;
+        reset_xml_cache(vm, host, obj);
         let _ = set_prop_named(vm, host, this, "readyState", Value::from_i32(4));
         xhr_dispatch(vm, host, obj, "readystatechange");
         xhr_dispatch(vm, host, obj, "error");
@@ -225,10 +461,17 @@ pub(super) fn xhr_ctor(
     define_prop(vm, host, obj, "readyState", Value::from_i32(0));
     define_prop(vm, host, obj, "status", Value::from_i32(0));
     define_str_prop(vm, host, obj, "statusText", "");
-    define_str_prop(vm, host, obj, "responseText", "");
-    define_str_prop(vm, host, obj, "response", "");
     define_str_prop(vm, host, obj, "responseURL", "");
-    define_str_prop(vm, host, obj, "responseType", "");
+    define_hidden_str(vm, host, obj, "__ks_response_type", "");
+    define_hidden_str(vm, host, obj, "__ks_response_text", "");
+    define_hidden_str(vm, host, obj, "__ks_content_type", "");
+    define_hidden_str(vm, host, obj, "__ks_mime", "");
+    define_hidden(vm, host, obj, "__ks_response", Value::NULL);
+    define_hidden(vm, host, obj, "__ks_xml_ready", Value::FALSE);
+    define_hidden(vm, host, obj, "__ks_xml_doc", Value::NULL);
+    define_hidden(vm, host, obj, "__ks_sent", Value::FALSE);
+    let empty_body = make_js_array(vm, host, &[], None);
+    define_hidden(vm, host, obj, "__ks_body_bytes", empty_body);
     define_prop(vm, host, obj, "timeout", Value::from_i32(0));
     define_prop(vm, host, obj, "withCredentials", Value::FALSE);
     for name in [
@@ -261,7 +504,15 @@ pub(super) fn xhr_open(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
-    let method = arg_string(vm, host, args, 0)?.to_uppercase();
+    let method = arg_string(vm, host, args, 0)?.trim().to_ascii_uppercase();
+    if matches!(method.as_str(), "CONNECT" | "TRACE" | "TRACK") {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "SecurityError",
+            "Forbidden method",
+        ));
+    }
     let url = arg_string(vm, host, args, 1)?;
     if with_state(|s| s.resolve_url(&url)).is_none() {
         return Err(throw_dom_exception(vm, host, "SyntaxError", "Invalid URL"));
@@ -277,14 +528,22 @@ pub(super) fn xhr_open(
     set_hidden(vm, host, obj, "__ks_url", url_val)?;
     set_hidden(vm, host, obj, "__ks_async", bool_val(is_async))?;
     set_hidden(vm, host, obj, "__ks_aborted", Value::FALSE)?;
+    set_hidden(vm, host, obj, "__ks_sent", Value::FALSE)?;
+    let empty_headers = make_js_array(vm, host, &[], None);
+    set_hidden(vm, host, obj, "__ks_req_headers", empty_headers)?;
+    let empty_resp_headers = make_js_array(vm, host, &[], None);
+    set_hidden(vm, host, obj, "__ks_resp_headers", empty_resp_headers)?;
+    let empty = str_value(vm, "");
+    set_hidden(vm, host, obj, "__ks_response_text", empty)?;
+    set_hidden(vm, host, obj, "__ks_response", Value::NULL)?;
+    set_hidden(vm, host, obj, "__ks_content_type", empty)?;
+    let empty_body = make_js_array(vm, host, &[], None);
+    set_hidden(vm, host, obj, "__ks_body_bytes", empty_body)?;
+    reset_xml_cache(vm, host, obj);
     let _ = set_prop_named(vm, host, this, "readyState", Value::from_i32(1));
     let _ = set_prop_named(vm, host, this, "status", Value::from_i32(0));
-    let __empty = str_value(vm, "");
-    let _ = set_prop_named(vm, host, this, "statusText", __empty);
-    let __empty2 = str_value(vm, "");
-    let _ = set_prop_named(vm, host, this, "responseText", __empty2);
-    let __empty3 = str_value(vm, "");
-    let _ = set_prop_named(vm, host, this, "response", __empty3);
+    let _ = set_prop_named(vm, host, this, "statusText", empty);
+    let _ = set_prop_named(vm, host, this, "responseURL", empty);
     xhr_dispatch(vm, host, obj, "readystatechange");
     Ok(Value::UNDEFINED)
 }
@@ -403,8 +662,14 @@ pub(super) fn xhr_send(
         .as_i32()
         .unwrap_or(0);
     if ready != 1 {
-        return Err(JsError::new(ErrorKind::Error, "InvalidStateError"));
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InvalidStateError",
+            "Invalid state",
+        ));
     }
+    set_hidden(vm, host, obj, "__ks_sent", Value::TRUE)?;
     let is_async = {
         let __v = get_hidden(vm, host, obj, "__ks_async")?;
         to_bool(vm, __v)
@@ -428,10 +693,23 @@ pub(super) fn xhr_abort(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
+    let ready = xhr_ready_state(vm, host, this);
+    let sent = get_hidden(vm, host, obj, "__ks_sent")
+        .map(|value| to_bool(vm, value))
+        .unwrap_or(false);
     set_hidden(vm, host, obj, "__ks_aborted", Value::TRUE)?;
+    if ready == 0 || (ready == 1 && !sent) {
+        let _ = set_prop_named(vm, host, this, "readyState", Value::from_i32(0));
+        return Ok(Value::UNDEFINED);
+    }
+    set_hidden(vm, host, obj, "__ks_sent", Value::FALSE)?;
+    if ready == 1 || ready == 2 || ready == 3 {
+        let _ = set_prop_named(vm, host, this, "readyState", Value::from_i32(4));
+        xhr_dispatch(vm, host, obj, "readystatechange");
+        xhr_dispatch(vm, host, obj, "abort");
+        xhr_dispatch(vm, host, obj, "loadend");
+    }
     let _ = set_prop_named(vm, host, this, "readyState", Value::from_i32(0));
-    xhr_dispatch(vm, host, obj, "abort");
-    xhr_dispatch(vm, host, obj, "loadend");
     Ok(Value::UNDEFINED)
 }
 
@@ -482,10 +760,118 @@ pub(super) fn xhr_override_mime_type(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
+    let ready = xhr_ready_state(vm, host, this);
+    if ready == 3 || ready == 4 {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InvalidStateError",
+            "Invalid state",
+        ));
+    }
     let mime = arg_string(vm, host, args, 0)?;
     let value = str_value(vm, &mime);
     set_hidden(vm, host, obj, "__ks_mime", value)?;
+    reset_xml_cache(vm, host, obj);
     Ok(Value::UNDEFINED)
+}
+
+pub(super) fn xhr_response_type_getter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this_obj(this)?;
+    let value = xhr_response_type(vm, host, obj);
+    Ok(str_value(vm, &value))
+}
+
+pub(super) fn xhr_response_type_setter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this_obj(this)?;
+    let ready = xhr_ready_state(vm, host, this);
+    if ready == 3 || ready == 4 {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InvalidStateError",
+            "Invalid state",
+        ));
+    }
+    let value = arg_string(vm, host, args, 0)?;
+    if !matches!(
+        value.as_str(),
+        "" | "arraybuffer" | "blob" | "document" | "json" | "text"
+    ) {
+        return Ok(Value::UNDEFINED);
+    }
+    let text = str_value(vm, &value);
+    set_hidden(vm, host, obj, "__ks_response_type", text)?;
+    reset_xml_cache(vm, host, obj);
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn xhr_response_text_getter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this_obj(this)?;
+    let response_type = xhr_response_type(vm, host, obj);
+    if !response_type.is_empty() && response_type != "text" {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InvalidStateError",
+            "responseText is not available for this responseType",
+        ));
+    }
+    let ready = xhr_ready_state(vm, host, this);
+    if ready != 3 && ready != 4 {
+        return Ok(str_value(vm, ""));
+    }
+    let text = get_hidden_string(vm, host, obj, "__ks_response_text")?.unwrap_or_default();
+    Ok(str_value(vm, &text))
+}
+
+pub(super) fn xhr_response_getter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this_obj(this)?;
+    let response_type = xhr_response_type(vm, host, obj);
+    match response_type.as_str() {
+        "" | "text" => xhr_response_text_getter(vm, host, this, &[]),
+        "document" => xhr_compute_response_xml(vm, host, obj),
+        _ => get_hidden(vm, host, obj, "__ks_response"),
+    }
+}
+
+pub(super) fn xhr_response_xml_getter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this_obj(this)?;
+    let response_type = xhr_response_type(vm, host, obj);
+    if !response_type.is_empty() && response_type != "document" {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InvalidStateError",
+            "responseXML is not available for this responseType",
+        ));
+    }
+    xhr_compute_response_xml(vm, host, obj)
 }
 
 pub(super) fn install_xhr(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
@@ -512,6 +898,31 @@ pub(super) fn install_xhr(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         xhr_get_all_response_headers,
     );
     install_method(vm, host, proto, "overrideMimeType", xhr_override_mime_type);
+    install_accessor(
+        vm,
+        host,
+        proto,
+        "responseType",
+        Some(xhr_response_type_getter),
+        Some(xhr_response_type_setter),
+    );
+    install_accessor(vm, host, proto, "response", Some(xhr_response_getter), None);
+    install_accessor(
+        vm,
+        host,
+        proto,
+        "responseText",
+        Some(xhr_response_text_getter),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        proto,
+        "responseXML",
+        Some(xhr_response_xml_getter),
+        None,
+    );
     for (name, value) in [
         ("UNSENT", 0),
         ("OPENED", 1),

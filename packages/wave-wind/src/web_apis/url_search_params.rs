@@ -7,16 +7,16 @@
 use wind::error::JsError;
 use wind::host::HostHooks;
 use wind::value::{ObjectId, Value};
-use wind::vm::{Vm, get_element, get_property, is_callable, own_property_keys};
+use wind::vm::{Vm, get_element, is_callable, own_enumerable_keys};
 
 use crate::state::{make_js_array, make_proto, type_error, with_state_mut};
 use crate::wind_interface;
 
 use super::helpers::{
     arg, arg_string, array_len, bool_val, define_hidden, define_prop, get_hidden,
-    get_hidden_string, get_prop_named, install_symbol_data, install_symbol_method, is_array_value,
-    iter_self, new_object_with_proto, opt_string, proto_of_global, registry_get, registry_set,
-    set_hidden, str_value, this_obj, value_to_string,
+    get_hidden_string, get_prop_named, global_value, install_symbol_data, install_symbol_method,
+    is_array_value, iter_self, new_object_with_proto, proto_of_global, registry_get, registry_set,
+    set_hidden, str_value, this_obj, to_bool, value_to_string,
 };
 use super::url::url_from_obj;
 
@@ -82,6 +82,48 @@ pub(super) fn params_store(
     sync_owner_url(vm, host, obj, &encoded)
 }
 
+fn sequence_values(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+) -> Result<Option<Vec<Value>>, JsError> {
+    if is_array_value(vm, host, value) {
+        let len = array_len(vm, host, value);
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len {
+            out.push(get_element(vm, host, value, Value::from_i32(i as i32))?);
+        }
+        return Ok(Some(out));
+    }
+    let Some(obj_id) = value.as_object() else {
+        return Ok(None);
+    };
+    let symbol = global_value(vm, "Symbol");
+    if !symbol.is_object() {
+        return Ok(None);
+    }
+    let iterator_key = get_prop_named(vm, host, symbol, "iterator")?;
+    let iter_fn = get_element(vm, host, Value::from_object(obj_id), iterator_key)?;
+    if iter_fn.is_undefined() || iter_fn.is_null() {
+        return Ok(None);
+    }
+    if !is_callable(vm, iter_fn) {
+        return Err(type_error("Symbol.iterator is not callable"));
+    }
+    let iterator = vm.call_value(iter_fn, Value::from_object(obj_id), &[], host)?;
+    let next_fn = get_prop_named(vm, host, iterator, "next")?;
+    let mut out = Vec::new();
+    loop {
+        let step = vm.call_value(next_fn, iterator, &[], host)?;
+        let done = get_prop_named(vm, host, step, "done")?;
+        if to_bool(vm, done) {
+            break;
+        }
+        out.push(get_prop_named(vm, host, step, "value")?);
+    }
+    Ok(Some(out))
+}
+
 pub(super) fn params_ctor(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -93,31 +135,31 @@ pub(super) fn params_ctor(
     let init = arg(args, 0);
     let mut pairs: Vec<(String, String)> = Vec::new();
     if init.is_object() {
-        if let Some(init_id) = init.as_object()
-            && let Some(text) = get_hidden_string(vm, host, init_id, "__ks_params")?
-        {
-            pairs = params_decode(&text);
-        } else if is_array_value(vm, host, init) {
-            let len = array_len(vm, host, init);
-            for i in 0..len {
-                let pair = get_element(vm, host, init, Value::from_i32(i as i32))?;
-                let key_val = get_element(vm, host, pair, Value::from_i32(0))?;
-                let value_val = get_element(vm, host, pair, Value::from_i32(1))?;
-                let key = value_to_string(vm, host, key_val)?;
-                let value = value_to_string(vm, host, value_val)?;
+        if let Some(items) = sequence_values(vm, host, init)? {
+            for item in items {
+                let vals = sequence_values(vm, host, item)?
+                    .ok_or_else(|| type_error("URLSearchParams pair is not iterable"))?;
+                if vals.len() != 2 {
+                    return Err(type_error("URLSearchParams pair must have length 2"));
+                }
+                let key = value_to_string(vm, host, vals[0])?;
+                let value = value_to_string(vm, host, vals[1])?;
                 pairs.push((key, value));
             }
-        } else {
-            let keys = own_property_keys(vm, host, init)?;
-            for key in keys {
-                let Some(sid) = key.as_string() else {
-                    continue;
-                };
-                let key_text = vm.heap.strings.to_rust_string_lossy(sid);
-                let atom = vm.intern(&key_text);
-                let value = get_property(vm, host, init, atom)?;
+        } else if let Some(init_id) = init.as_object() {
+            if proto_of_global(vm, host, "DOMException")? == Some(init_id) {
+                return Err(type_error("Illegal invocation"));
+            }
+            let keys = own_enumerable_keys(vm, host, init)?;
+            for key_val in keys {
+                let value = get_element(vm, host, init, key_val)?;
+                let key = value_to_string(vm, host, key_val)?;
                 let value_text = value_to_string(vm, host, value)?;
-                pairs.push((key_text, value_text));
+                if let Some(existing) = pairs.iter_mut().find(|(k, _)| *k == key) {
+                    existing.1 = value_text;
+                } else {
+                    pairs.push((key, value_text));
+                }
             }
         }
     } else if !init.is_undefined() && !init.is_null() {
@@ -165,6 +207,18 @@ pub(super) fn params_get_all(
     Ok(make_js_array(vm, host, &items, None))
 }
 
+fn optional_value_filter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    args: &[Value],
+) -> Result<Option<String>, JsError> {
+    let value = arg(args, 1);
+    if value.is_undefined() {
+        return Ok(None);
+    }
+    Ok(Some(value_to_string(vm, host, value)?))
+}
+
 pub(super) fn params_has(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -173,7 +227,7 @@ pub(super) fn params_has(
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
     let name = arg_string(vm, host, args, 0)?;
-    let value_filter = opt_string(vm, host, args, 1)?;
+    let value_filter = optional_value_filter(vm, host, args)?;
     let pairs = params_from_obj(vm, host, obj)?;
     let found = pairs
         .iter()
@@ -204,7 +258,7 @@ pub(super) fn params_delete(
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
     let name = arg_string(vm, host, args, 0)?;
-    let value_filter = opt_string(vm, host, args, 1)?;
+    let value_filter = optional_value_filter(vm, host, args)?;
     let mut pairs = params_from_obj(vm, host, obj)?;
     pairs.retain(|(k, v)| !(*k == name && value_filter.as_ref().is_none_or(|want| v == want)));
     params_store(vm, host, obj, &pairs)?;
@@ -248,7 +302,7 @@ pub(super) fn params_sort(
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
     let mut pairs = params_from_obj(vm, host, obj)?;
-    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    pairs.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
     params_store(vm, host, obj, &pairs)?;
     Ok(Value::UNDEFINED)
 }

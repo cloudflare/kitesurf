@@ -7,21 +7,23 @@
 use markup5ever::{LocalName, Namespace, Prefix};
 use wave_dom::element::NamespaceId;
 use wave_dom::{NodeId, NodeKind};
-use wind::error::{ErrorKind, JsError};
+use wind::error::JsError;
 use wind::host::{HostHooks, PropDesc};
 use wind::value::Value;
 use wind::vm::Vm;
-use crate::state::{WaveWindState, type_error, with_state, with_state_mut};
+use crate::state::{
+    WaveWindState, install_accessor, install_data, type_error, with_state, with_state_mut,
+};
 use crate::traits::{WaveCharacterData, WaveDocument, WaveElement, WaveNode};
 
 use super::character_data::{is_char_data_node, pi_data_value, value_to_utf16, write_char_data_units};
 use super::collections::{bump_dom_epoch, node_child_nodes_live};
 use super::document_nodes::stamp_cdata;
 use super::helpers::{
-    arg, arg_bool, ext_notify_character_data, ext_notify_child_list, first_child_of, get_internal,
-    get_prop, is_connected, is_fragment, local_name_string, next_sibling_of, node_children,
-    node_kind, parent_of, prev_sibling_of, set_internal, set_reflector_proto, str_of, str_value,
-    this_node, wrap_node, wrap_opt,
+    arg, arg_bool, arg_str, ext_notify_character_data, ext_notify_child_list, first_child_of,
+    get_internal, get_prop, is_connected, is_fragment, local_name_string, next_sibling_of,
+    node_children, node_kind, parent_of, prev_sibling_of, set_internal, set_reflector_proto,
+    str_of, str_value, this_node, throw_dom_exception, wrap_node, wrap_opt,
 };
 use super::mutation::{dom_insert_before, dom_remove_child, on_subtree_connected};
 
@@ -53,24 +55,15 @@ pub(super) fn node_name(
     if let Some(kind) = kind {
         match kind {
             NodeKind::Element => {
-                let (local, is_html) = with_state(|s| {
-                    let local = s
-                        .page
-                        .local_name(node)
-                        .cloned()
-                        .unwrap_or_else(|| LocalName::from(""));
-                    let is_html = s.page.namespace(node).is_some_and(|n| n.is_html());
-                    (local, is_html)
-                });
-                let value = with_state_mut(|s| {
-                    let id = s.strings.intern_local_name(vm, local);
-                    if is_html {
-                        s.strings.upper_js(id)
-                    } else {
-                        s.strings.lower_js(id)
-                    }
-                });
-                return Ok(value);
+                let qualified = element_qualified_name(node);
+                let is_html_ns =
+                    with_state(|s| s.page.namespace(node).is_some_and(|n| n.is_html()));
+                let value = if is_html_ns && node_in_html_document(vm, host, this, node) {
+                    qualified.to_ascii_uppercase()
+                } else {
+                    qualified
+                };
+                return Ok(str_value(vm, &value));
             }
             NodeKind::Text => return Ok(with_state(|s| s.strings.text_node_name)),
             NodeKind::Comment => return Ok(with_state(|s| s.strings.comment_node_name)),
@@ -254,25 +247,41 @@ pub(super) fn node_text_content_set(
         str_of(vm, host, value)
     };
     let old_children = node_children(vm, node);
-    let old_text = with_state(|s| s.page.data(node).map(str::to_owned));
-    let was_char_data = old_text.is_some();
+    let old_child_text =
+        if old_children.len() == 1 && node_kind(vm, old_children[0]) == Some(NodeKind::Text) {
+            with_state(|s| s.page.data(old_children[0]).map(str::to_owned))
+        } else {
+            None
+        };
     with_state_mut(|s| {
         s.page.set_text_content(node, &text);
     });
     bump_dom_epoch();
-    if let Some(old) = old_text {
-        ext_notify_character_data(node, Some(old));
-    } else {
-        ext_notify_child_list(node, &[], &old_children, None, None);
-    }
     let new_children = node_children(vm, node);
-    if !was_char_data {
-        ext_notify_child_list(node, &new_children, &[], None, None);
-        for child in new_children {
-            on_subtree_connected(vm, child);
-        }
-    } else if let Some(child) = new_children.first() {
-        on_subtree_connected(vm, *child);
+    if old_children.len() == 1
+        && new_children.len() == 1
+        && old_children[0] == new_children[0]
+        && old_child_text.is_some()
+    {
+        ext_notify_character_data(old_children[0], old_child_text);
+        on_subtree_connected(vm, new_children[0]);
+        return Ok(Value::UNDEFINED);
+    }
+    let added: Vec<NodeId> = new_children
+        .iter()
+        .copied()
+        .filter(|child| !old_children.contains(child))
+        .collect();
+    let removed: Vec<NodeId> = old_children
+        .iter()
+        .copied()
+        .filter(|child| !new_children.contains(child))
+        .collect();
+    if !added.is_empty() || !removed.is_empty() {
+        ext_notify_child_list(node, &added, &removed, None, None);
+    }
+    for child in new_children {
+        on_subtree_connected(vm, child);
     }
     Ok(Value::UNDEFINED)
 }
@@ -325,6 +334,200 @@ pub(super) fn node_node_value_set(
     Ok(Value::UNDEFINED)
 }
 
+fn hierarchy_error(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, message: &str) -> JsError {
+    throw_dom_exception(vm, host, "HierarchyRequestError", message)
+}
+
+fn document_has_child_kind(vm: &Vm, parent: NodeId, kind: NodeKind) -> bool {
+    node_children(vm, parent)
+        .into_iter()
+        .any(|child| node_kind(vm, child) == Some(kind))
+}
+
+fn document_has_doctype_after(vm: &Vm, parent: NodeId, reference: NodeId) -> bool {
+    let children = node_children(vm, parent);
+    let Some(pos) = children.iter().position(|&child| child == reference) else {
+        return false;
+    };
+    children[pos + 1..]
+        .iter()
+        .any(|&child| node_kind(vm, child) == Some(NodeKind::DocumentType))
+}
+
+fn document_has_element_before(vm: &Vm, parent: NodeId, reference: NodeId) -> bool {
+    let children = node_children(vm, parent);
+    let Some(pos) = children.iter().position(|&child| child == reference) else {
+        return false;
+    };
+    children[..pos]
+        .iter()
+        .any(|&child| node_kind(vm, child) == Some(NodeKind::Element))
+}
+
+fn document_cannot_take_element(vm: &Vm, parent: NodeId, reference: Option<NodeId>) -> bool {
+    if document_has_child_kind(vm, parent, NodeKind::Element) {
+        return true;
+    }
+    let Some(reference) = reference else {
+        return false;
+    };
+    if node_kind(vm, reference) == Some(NodeKind::DocumentType) {
+        return true;
+    }
+    document_has_doctype_after(vm, parent, reference)
+}
+
+fn fragment_child_counts(vm: &Vm, node: NodeId) -> (usize, bool) {
+    let mut elements = 0usize;
+    let mut has_text = false;
+    for child in node_children(vm, node) {
+        match node_kind(vm, child) {
+            Some(NodeKind::Element) => elements += 1,
+            Some(NodeKind::Text) => has_text = true,
+            _ => {}
+        }
+    }
+    (elements, has_text)
+}
+
+fn validate_document_child(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    parent: NodeId,
+    node: NodeId,
+    reference: Option<NodeId>,
+    is_fragment_node: bool,
+) -> Result<(), JsError> {
+    if is_fragment_node {
+        let (elements, has_text) = fragment_child_counts(vm, node);
+        if elements > 1 || has_text {
+            return Err(hierarchy_error(
+                vm,
+                host,
+                "A DocumentFragment with text or multiple elements cannot be inserted into a document.",
+            ));
+        }
+        if elements == 1 && document_cannot_take_element(vm, parent, reference) {
+            return Err(hierarchy_error(
+                vm,
+                host,
+                "The document already has a root element or a conflicting child.",
+            ));
+        }
+        return Ok(());
+    }
+    match node_kind(vm, node) {
+        Some(NodeKind::Element) => {
+            if document_cannot_take_element(vm, parent, reference) {
+                return Err(hierarchy_error(
+                    vm,
+                    host,
+                    "The document already has a root element or a conflicting child.",
+                ));
+            }
+        }
+        Some(NodeKind::DocumentType) => {
+            if document_has_child_kind(vm, parent, NodeKind::DocumentType) {
+                return Err(hierarchy_error(
+                    vm,
+                    host,
+                    "The document already has a doctype.",
+                ));
+            }
+            let conflict = match reference {
+                Some(reference) => document_has_element_before(vm, parent, reference),
+                None => document_has_child_kind(vm, parent, NodeKind::Element),
+            };
+            if conflict {
+                return Err(hierarchy_error(
+                    vm,
+                    host,
+                    "A doctype cannot be inserted after the document element.",
+                ));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub(super) fn pre_insert_validity(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    parent: NodeId,
+    node: NodeId,
+    reference: Option<NodeId>,
+) -> Result<(), JsError> {
+    if !matches!(
+        node_kind(vm, parent),
+        Some(NodeKind::Element | NodeKind::Document | NodeKind::ShadowRoot)
+    ) {
+        return Err(hierarchy_error(
+            vm,
+            host,
+            "Node can only have children if it is a Document, DocumentFragment, or Element.",
+        ));
+    }
+    if with_state(|s| s.page.contains(node, parent)) {
+        return Err(hierarchy_error(
+            vm,
+            host,
+            "The new child is an ancestor of the parent node.",
+        ));
+    }
+    if let Some(reference) = reference
+        && parent_of(vm, reference) != Some(parent)
+    {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "NotFoundError",
+            "The reference child is not a child of this node.",
+        ));
+    }
+    let kind = node_kind(vm, node);
+    let is_fragment_node = kind == Some(NodeKind::ShadowRoot)
+        || (kind == Some(NodeKind::Document) && is_fragment(vm, node));
+    let allowed = is_fragment_node
+        || matches!(
+            kind,
+            Some(
+                NodeKind::Element
+                    | NodeKind::Text
+                    | NodeKind::Comment
+                    | NodeKind::ProcessingInstruction
+                    | NodeKind::DocumentType
+            )
+        );
+    if !allowed {
+        return Err(hierarchy_error(
+            vm,
+            host,
+            "The node cannot be inserted in this parent node.",
+        ));
+    }
+    let parent_is_doc =
+        node_kind(vm, parent) == Some(NodeKind::Document) && !is_fragment(vm, parent);
+    if kind == Some(NodeKind::Text) && parent_is_doc {
+        return Err(hierarchy_error(
+            vm,
+            host,
+            "A Text node cannot be inserted into a document.",
+        ));
+    }
+    if kind == Some(NodeKind::DocumentType) && !parent_is_doc {
+        return Err(hierarchy_error(
+            vm,
+            host,
+            "A doctype can only be inserted into a document.",
+        ));
+    }
+    if parent_is_doc {
+        return validate_document_child(vm, host, parent, node, reference, is_fragment_node);
+    }
+    Ok(())
+}
+
 pub(super) fn node_append_child(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -338,6 +541,7 @@ pub(super) fn node_append_child(
             "Failed to execute 'appendChild': parameter 1 is not of type 'Node'.",
         ));
     };
+    pre_insert_validity(vm, host, parent, child, None)?;
     dom_insert_before(vm, host, parent, child, None)?;
     Ok(child_val)
 }
@@ -355,6 +559,11 @@ pub(super) fn node_insert_before(
             "Failed to execute 'insertBefore': parameter 1 is not of type 'Node'.",
         ));
     };
+    if args.len() < 2 {
+        return Err(type_error(
+            "Failed to execute 'insertBefore': 2 arguments required.",
+        ));
+    }
     let ref_val = arg(args, 1);
     let reference = if ref_val.is_nullish() {
         None
@@ -364,6 +573,7 @@ pub(super) fn node_insert_before(
             None => return Err(type_error("insertBefore reference is not a Node")),
         }
     };
+    pre_insert_validity(vm, host, parent, child, reference)?;
     dom_insert_before(vm, host, parent, child, reference)?;
     Ok(child_val)
 }
@@ -400,12 +610,10 @@ pub(super) fn node_replace_child(
     let Some(old_child) = WaveWindState::unwrap_node(vm, old_val) else {
         return Err(type_error("replaceChild: old child is not a Node"));
     };
-    if parent_of(vm, old_child) != Some(parent) {
-        return Err(JsError::new(
-            ErrorKind::Error,
-            "The node to be replaced is not a child of this node.",
-        ));
+    if new_child == old_child {
+        return Ok(old_val);
     }
+    pre_insert_validity(vm, host, parent, new_child, Some(old_child))?;
     dom_insert_before(vm, host, parent, new_child, Some(old_child))?;
     dom_remove_child(vm, host, parent, old_child)?;
     Ok(old_val)
@@ -859,4 +1067,152 @@ pub(super) fn node_clone_node(
         stamp_cdata(vm, host, val);
     }
     Ok(val)
+}
+
+fn element_qualified_name(node: NodeId) -> String {
+    with_state(|s| {
+        let local = s
+            .page
+            .local_name(node)
+            .map(|name| name.to_string())
+            .unwrap_or_default();
+        let prefix = s
+            .page
+            .doc
+            .element(node)
+            .and_then(|el| el.prefix())
+            .map(|prefix| prefix.to_string())
+            .filter(|prefix| !prefix.is_empty());
+        match prefix {
+            Some(prefix) => format!("{prefix}:{local}"),
+            None => local,
+        }
+    })
+}
+
+fn node_in_html_document(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    node: NodeId,
+) -> bool {
+    let (root, main_root, main_xml, root_is_doc, root_is_fragment) = with_state(|s| {
+        let root = s.page.get_root_node(node);
+        let main_root = s.page.document_root();
+        let root_is_doc = s.page.node_type(root) == 9;
+        let root_is_fragment = s.page.is_fragment(root);
+        (
+            root,
+            main_root,
+            s.page.doc.is_xml(),
+            root_is_doc,
+            root_is_fragment,
+        )
+    });
+    if root == main_root {
+        return !main_xml;
+    }
+    if root_is_doc && !root_is_fragment {
+        let doc_val = with_state_mut(|s| s.wrap_node(vm, root));
+        return get_internal(vm, host, doc_val, "__ks_xml_document").is_none();
+    }
+    if let Some(doc) = get_internal(vm, host, this, "__ks_owner_document") {
+        return get_internal(vm, host, doc, "__ks_xml_document").is_none();
+    }
+    !main_xml
+}
+
+fn element_tag_name_override(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let qualified = element_qualified_name(node);
+    let is_html_ns = with_state(|s| s.page.namespace(node).is_some_and(|n| n.is_html()));
+    let value = if is_html_ns && node_in_html_document(vm, host, this, node) {
+        qualified.to_ascii_uppercase()
+    } else {
+        qualified
+    };
+    Ok(str_value(vm, &value))
+}
+
+fn node_base_uri(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    if this.as_object().is_none() {
+        return Err(type_error("Illegal invocation"));
+    }
+    if WaveWindState::unwrap_node(vm, this).is_none() {
+        let node_type = get_prop(vm, host, this, "nodeType")?;
+        let is_attr = node_type.as_i32() == Some(2) || node_type.as_f64() == Some(2.0);
+        if !is_attr {
+            return Err(type_error("Illegal invocation"));
+        }
+    }
+    let url = with_state(|s| s.url.to_string());
+    Ok(str_value(vm, &url))
+}
+
+fn element_class_list_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let value = arg_str(vm, host, args, 0);
+    let old = with_state(|s| {
+        s.page
+            .get_attribute(node, &LocalName::from("class"))
+            .map(|(_, value)| value.to_owned())
+    });
+    with_state_mut(|s| {
+        let _ = s.page.set_attribute(node, LocalName::from("class"), &value);
+    });
+    crate::observers::notify_attribute(node, "class", old);
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn install_post_install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    if let Some(element_proto) = with_state(|s| s.protos.element) {
+        install_accessor(
+            vm,
+            host,
+            element_proto,
+            "classList",
+            Some(super::element::element_class_list),
+            Some(element_class_list_set),
+        );
+        install_accessor(
+            vm,
+            host,
+            element_proto,
+            "tagName",
+            Some(element_tag_name_override),
+            None,
+        );
+    }
+    if let Some(node_proto) = with_state(|s| s.protos.node) {
+        install_accessor(vm, host, node_proto, "baseURI", Some(node_base_uri), None);
+        if let Ok(func) = get_prop(vm, host, Value::from_object(node_proto), "insertBefore")
+            && let Some(func_id) = func.as_object()
+        {
+            install_data(
+                vm,
+                host,
+                func_id,
+                "length",
+                Value::from_i32(2),
+                false,
+                false,
+                true,
+            );
+        }
+    }
 }

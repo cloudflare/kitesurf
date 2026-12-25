@@ -17,7 +17,9 @@ use style::invalidation::element::restyle_hints::RestyleHint;
 use style::parser::{Parse, ParserContext};
 use style::properties::declaration_block::{Importance, parse_one_declaration_into};
 use style::properties::longhands::animation_direction::computed_value::single_value::T as AnimationDirection;
-use style::properties::{PropertyDeclarationBlock, PropertyId, SourcePropertyDeclaration};
+use style::properties::{
+    PropertyDeclarationBlock, PropertyDeclarationId, PropertyId, SourcePropertyDeclaration,
+};
 use style::servo_arc::Arc;
 use style::stylesheets::keyframes_rule::{
     Keyframe, KeyframePercentage, KeyframeSelectors, KeyframesAnimation,
@@ -155,6 +157,14 @@ struct CssAnimData {
     play_state: &'static str,
 }
 
+struct TransitionAnimData {
+    node_raw: i32,
+    pseudo: i32,
+    name: String,
+    end_time: f64,
+    play_state: &'static str,
+}
+
 struct WaapiAnimData {
     id: i32,
     node_raw: i32,
@@ -237,20 +247,33 @@ fn animations_array(
     host: &mut dyn HostHooks<Vm>,
     root: Option<(NodeId, bool)>,
 ) -> Result<Value, JsError> {
-    let (css, waapi) = with_state_mut(|s| {
+    let (css, transitions, waapi) = with_state_mut(|s| {
         let now_ms = s.timers.now_ms;
         prune_stale_effects(&s.page.doc);
         let _ = sync_css(&mut s.page.doc, now_ms);
         (
             collect_css_animations(&s.page.doc, root),
+            collect_transition_animations(&s.page.doc, root),
             collect_waapi_animations(&s.page.doc, root),
         )
     });
     ensure_anim_timer(vm, host);
-    let mut items = Vec::with_capacity(css.len() + waapi.len());
+    let mut items = Vec::with_capacity(css.len() + transitions.len() + waapi.len());
     for data in css {
         let spec = AnimSpec {
             kind: 0,
+            node_raw: data.node_raw,
+            pseudo: data.pseudo,
+            name: &data.name,
+            id: 0,
+            end_time: data.end_time,
+            play_state: data.play_state,
+        };
+        items.push(make_animation_object(vm, host, &spec)?);
+    }
+    for data in transitions {
+        let spec = AnimSpec {
+            kind: 2,
             node_raw: data.node_raw,
             pseudo: data.pseudo,
             name: &data.name,
@@ -400,6 +423,15 @@ fn anim_cancel(
     } else if kind == 1 {
         let id = anim_internal_i32(vm, host, this, "__ks_anim_id").unwrap_or(0);
         let _ = waapi_apply_action(id, WaapiAction::Cancel, now);
+    } else if kind == 2 {
+        let node = anim_internal_i32(vm, host, this, "__ks_anim_node").unwrap_or(0);
+        let pseudo = anim_internal_i32(vm, host, this, "__ks_anim_pseudo").unwrap_or(-1);
+        let name = anim_internal_name(vm, host, this);
+        with_state_mut(|s| {
+            if transition_cancel(&mut s.page.doc, node, pseudo, &name) {
+                s.page.layout_dirty = true;
+            }
+        });
     }
     let state_val = str_value(vm, "idle");
     let _ = set_prop(vm, host, this, "playState", state_val);
@@ -479,10 +511,133 @@ fn anim_finish(
     } else if kind == 1 {
         let id = anim_internal_i32(vm, host, this, "__ks_anim_id").unwrap_or(0);
         let _ = waapi_apply_action(id, WaapiAction::Finish, now);
+    } else if kind == 2 {
+        finish_transition(vm, host, this, now);
     }
     let state_val = str_value(vm, "finished");
     let _ = set_prop(vm, host, this, "playState", state_val);
     Ok(Value::UNDEFINED)
+}
+
+fn finish_transition(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _now: f64) {
+    let node_raw = anim_internal_i32(vm, host, this, "__ks_anim_node").unwrap_or(0);
+    let pseudo = anim_internal_i32(vm, host, this, "__ks_anim_pseudo").unwrap_or(-1);
+    let name = anim_internal_name(vm, host, this);
+    let elapsed = with_state_mut(|s| {
+        let result = transition_finish(&mut s.page.doc, node_raw, pseudo, &name);
+        if result.is_some() {
+            s.page.layout_dirty = true;
+        }
+        result
+    });
+    let Some(seconds) = elapsed else {
+        return;
+    };
+    let Some(node) = u32::try_from(node_raw).ok().and_then(NodeId::from_raw) else {
+        return;
+    };
+    dispatch_transition_event(vm, host, node, &name, seconds);
+}
+
+fn dispatch_transition_event(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    node: NodeId,
+    property_name: &str,
+    elapsed_time: f64,
+) {
+    let target = with_state_mut(|s| s.wrap_node(vm, node));
+    let event = crate::web_apis::create_event_obj(
+        vm,
+        host,
+        "TransitionEvent",
+        "transitionend",
+        true,
+        false,
+    );
+    let name_atom = vm.intern("propertyName");
+    let name_value = str_value(vm, property_name);
+    let _ = wind::vm::set_property(vm, host, event, name_atom, name_value, false);
+    let time_atom = vm.intern("elapsedTime");
+    let time_value = Value::from_number(elapsed_time);
+    let _ = wind::vm::set_property(vm, host, event, time_atom, time_value, false);
+    let _ = crate::dom_bindings::dispatch_event_on(
+        vm,
+        host,
+        crate::events::TargetKey::Node(node),
+        target,
+        event,
+    );
+}
+
+fn transition_property_name(transition: &style::animation::Transition) -> String {
+    match transition.property_animation.property_id() {
+        PropertyDeclarationId::Longhand(id) => id.name().to_owned(),
+        PropertyDeclarationId::Custom(name) => format!("--{name}"),
+    }
+}
+
+fn find_transition_mut<'a>(
+    set: &'a mut ElementAnimationSet,
+    name: &str,
+) -> Option<&'a mut style::animation::Transition> {
+    set.transitions
+        .iter_mut()
+        .find(|transition| transition_property_name(transition) == name)
+}
+
+fn transition_cancel(doc: &mut Document, node_raw: i32, pseudo: i32, name: &str) -> bool {
+    let Some(node) = u32::try_from(node_raw).ok().and_then(NodeId::from_raw) else {
+        return false;
+    };
+    let sets = doc.animations().sets.clone();
+    let changed = {
+        let mut sets = sets.write();
+        let found = sets
+            .iter_mut()
+            .find(|(key, _)| key.node.id() == node.raw() as usize && pseudo_index(key) == pseudo);
+        let Some((_, set)) = found else {
+            return false;
+        };
+        let Some(transition) = find_transition_mut(set, name) else {
+            return false;
+        };
+        transition.state = AnimationState::Canceled;
+        true
+    };
+    if changed {
+        if let Some(el) = doc.element_mut(node) {
+            el.set_may_have_animations();
+        }
+        doc.set_restyle_hint(node, RestyleHint::RESTYLE_SELF);
+    }
+    changed
+}
+
+fn transition_finish(doc: &mut Document, node_raw: i32, pseudo: i32, name: &str) -> Option<f64> {
+    let node = u32::try_from(node_raw).ok().and_then(NodeId::from_raw)?;
+    let sets = doc.animations().sets.clone();
+    let elapsed = {
+        let mut sets = sets.write();
+        let found = sets
+            .iter_mut()
+            .find(|(key, _)| key.node.id() == node.raw() as usize && pseudo_index(key) == pseudo)?;
+        let (_, set) = found;
+        let transition = find_transition_mut(set, name)?;
+        if matches!(
+            transition.state,
+            AnimationState::Finished | AnimationState::Canceled
+        ) {
+            return None;
+        }
+        transition.state = AnimationState::Finished;
+        Some(transition.property_animation.duration)
+    };
+    if let Some(el) = doc.element_mut(node) {
+        el.set_may_have_animations();
+    }
+    doc.set_restyle_hint(node, RestyleHint::RESTYLE_SELF);
+    elapsed
 }
 
 fn waapi_apply_action(id: i32, action: WaapiAction, now_ms: f64) -> bool {
@@ -954,6 +1109,53 @@ fn collect_css_animations(doc: &Document, root: Option<(NodeId, bool)>) -> Vec<C
                 node_raw,
                 pseudo,
                 name,
+                end_time,
+                play_state,
+            });
+        }
+    }
+    out
+}
+
+fn collect_transition_animations(
+    doc: &Document,
+    root: Option<(NodeId, bool)>,
+) -> Vec<TransitionAnimData> {
+    let sets = doc.animations().sets.read();
+    let mut out = Vec::new();
+    for (key, set) in sets.iter() {
+        let Some(node) = key_node(key) else {
+            continue;
+        };
+        if !doc.is_in_document(node) {
+            continue;
+        }
+        if let Some((root_node, subtree)) = root {
+            let included =
+                node == root_node || (subtree && doc.is_descendant_of(node, root_node, false));
+            if !included {
+                continue;
+            }
+        }
+        let pseudo = pseudo_index(key);
+        for transition in &set.transitions {
+            if matches!(
+                transition.state,
+                AnimationState::Canceled | AnimationState::Finished
+            ) {
+                continue;
+            }
+            let play_state = match &transition.state {
+                AnimationState::Paused(_) => "paused",
+                AnimationState::Pending | AnimationState::Running => "running",
+                _ => "idle",
+            };
+            let end_time =
+                (transition.delay + transition.property_animation.duration).max(0.0) * 1000.0;
+            out.push(TransitionAnimData {
+                node_raw: node.raw() as i32,
+                pseudo,
+                name: transition_property_name(transition),
                 end_time,
                 play_state,
             });

@@ -22,6 +22,183 @@ use super::helpers::{
 // URL and URLSearchParams
 // ---------------------------------------------------------------------------
 
+fn strip_tabs_newlines(text: &str) -> String {
+    text.chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect()
+}
+
+fn normalize_url_input(text: &str) -> String {
+    let trimmed = text.trim_matches(|c: char| c <= ' ');
+    strip_tabs_newlines(trimmed)
+}
+
+fn scheme_is_special(scheme: &str) -> bool {
+    matches!(scheme, "http" | "https" | "ws" | "wss" | "ftp" | "file")
+}
+
+fn host_value_prefix(text: &str, special: bool) -> &str {
+    match text.find(|c| c == '/' || c == '?' || c == '#' || (special && c == '\\')) {
+        Some(index) => &text[..index],
+        None => text,
+    }
+}
+
+fn split_host_port(text: &str) -> (&str, Option<&str>) {
+    let mut in_brackets = false;
+    for (index, c) in text.char_indices() {
+        match c {
+            '[' => in_brackets = true,
+            ']' => in_brackets = false,
+            ':' if !in_brackets => return (&text[..index], Some(&text[index + 1..])),
+            _ => {}
+        }
+    }
+    (text, None)
+}
+
+fn apply_protocol(url: &mut Url, raw: &str) {
+    let stripped = strip_tabs_newlines(raw);
+    let scheme = stripped.split(':').next().unwrap_or("");
+    let _ = url.set_scheme(scheme);
+}
+
+fn apply_host(url: &mut Url, raw: &str, with_port: bool) {
+    let input = strip_tabs_newlines(raw);
+    let scheme = url.scheme().to_owned();
+    let special = scheme_is_special(&scheme);
+    let file = scheme == "file";
+    let value = host_value_prefix(&input, special);
+    let (host_part, port_part) = split_host_port(value);
+    if host_part.is_empty() && port_part.is_some() {
+        return;
+    }
+    if !with_port && port_part.is_some() {
+        return;
+    }
+    if file && port_part.is_some() {
+        return;
+    }
+    if host_part.is_empty() {
+        if special && !file {
+            return;
+        }
+        if special {
+            let _ = url.set_host(None);
+            return;
+        }
+        let has_credentials =
+            !url.username().is_empty() || !url.password().unwrap_or("").is_empty();
+        if has_credentials || url.port().is_some() {
+            return;
+        }
+        if url.has_host() {
+            let _ = url.set_host(Some(""));
+        } else {
+            let scheme = url.scheme().to_owned();
+            let path = url.path().to_owned();
+            let query = url.query().map(|q| format!("?{q}")).unwrap_or_default();
+            let fragment = url.fragment().map(|f| format!("#{f}")).unwrap_or_default();
+            if let Ok(parsed) = Url::parse(&format!("{scheme}://{path}{query}{fragment}")) {
+                *url = parsed;
+            }
+        }
+        return;
+    }
+    let mut candidate = url.clone();
+    if candidate.set_host(Some(host_part)).is_err() {
+        return;
+    }
+    if with_port && let Some(port_text) = port_part {
+        let digits: String = port_text
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if let Ok(port) = digits.parse::<u16>() {
+            let _ = candidate.set_port(Some(port));
+        }
+    }
+    *url = candidate;
+}
+
+fn apply_port(url: &mut Url, raw: &str) {
+    if raw.is_empty() {
+        let _ = url.set_port(None);
+        return;
+    }
+    let stripped = strip_tabs_newlines(raw);
+    if stripped.is_empty() {
+        return;
+    }
+    let digits: String = stripped
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if let Ok(port) = digits.parse::<u16>() {
+        let _ = url.set_port(Some(port));
+    }
+}
+
+fn apply_pathname(url: &mut Url, raw: &str) {
+    if url.cannot_be_a_base() {
+        return;
+    }
+    let stripped = strip_tabs_newlines(raw);
+    let special = scheme_is_special(url.scheme());
+    if stripped.is_empty() {
+        if !special && !url.has_host() {
+            url.set_path("/");
+        } else {
+            url.set_path("");
+        }
+        return;
+    }
+    let mut input = stripped.replace('^', "%5E");
+    if !special {
+        input = input.replace('?', "%3F").replace('#', "%23");
+    }
+    url.set_path(&input);
+    if !special && !url.has_host() && url.path().starts_with("//") {
+        let scheme = url.scheme().to_owned();
+        let rest = url.as_str()[scheme.len() + 1..].to_owned();
+        if let Ok(fixed) = Url::parse(&format!("{scheme}:/.{rest}")) {
+            *url = fixed;
+        }
+    }
+}
+
+fn apply_search(url: &mut Url, raw: &str) {
+    if raw.is_empty() {
+        url.set_query(None);
+        return;
+    }
+    let query = raw.strip_prefix('?').unwrap_or(raw);
+    url.set_query(Some(query));
+}
+
+fn apply_hash(url: &mut Url, raw: &str) {
+    if raw.is_empty() {
+        url.set_fragment(None);
+        return;
+    }
+    let fragment = raw.strip_prefix('#').unwrap_or(raw);
+    url.set_fragment(Some(fragment));
+}
+
+fn normalize_opaque_path(url: &mut Url) {
+    if !url.cannot_be_a_base() {
+        return;
+    }
+    let path = url.path();
+    if !path.ends_with(' ') {
+        return;
+    }
+    let mut normalized = path.to_owned();
+    normalized.pop();
+    normalized.push_str("%20");
+    url.set_path(&normalized);
+}
+
 pub(super) fn url_proto(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -49,16 +226,24 @@ pub(super) fn url_parse_with_base(
     host: &mut dyn HostHooks<Vm>,
     args: &[Value],
 ) -> Result<Option<Url>, JsError> {
-    let input = value_to_string(vm, host, arg(args, 0))?;
+    let input = normalize_url_input(&value_to_string(vm, host, arg(args, 0))?);
     let base_arg = arg(args, 1);
     if !base_arg.is_undefined() {
         let base_text = value_to_string(vm, host, base_arg)?;
         let Ok(base) = Url::parse(&base_text) else {
             return Ok(None);
         };
-        return Ok(base.join(&input).ok());
+        let mut url = base.join(&input).ok();
+        if let Some(url) = url.as_mut() {
+            normalize_opaque_path(url);
+        }
+        return Ok(url);
     }
-    Ok(Url::parse(&input).ok())
+    let mut url = Url::parse(&input).ok();
+    if let Some(url) = url.as_mut() {
+        normalize_opaque_path(url);
+    }
+    Ok(url)
 }
 
 pub(super) fn store_url(
@@ -187,8 +372,9 @@ pub(super) fn url_href_setter(
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
     let _ = url_from_obj(vm, host, obj)?;
-    let input = arg_string(vm, host, args, 0)?;
-    let parsed = Url::parse(&input).map_err(|_| type_error("Invalid URL"))?;
+    let input = normalize_url_input(&arg_string(vm, host, args, 0)?);
+    let mut parsed = Url::parse(&input).map_err(|_| type_error("Invalid URL"))?;
+    normalize_opaque_path(&mut parsed);
     store_url(vm, host, obj, &parsed)?;
     Ok(Value::UNDEFINED)
 }
@@ -204,6 +390,7 @@ pub(super) fn url_mutate(
     let input = arg_string(vm, host, args, 0)?;
     let mut url = url_from_obj(vm, host, obj)?;
     f(&mut url, &input);
+    normalize_opaque_path(&mut url);
     store_url(vm, host, obj, &url)?;
     Ok(Value::UNDEFINED)
 }
@@ -301,7 +488,10 @@ pub(super) fn url_search_getter(
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
     let url = url_from_obj(vm, host, obj)?;
-    let text = url.query().map(|q| format!("?{q}")).unwrap_or_default();
+    let text = match url.query() {
+        Some(q) if !q.is_empty() => format!("?{q}"),
+        _ => String::new(),
+    };
     Ok(str_value(vm, &text))
 }
 
@@ -313,7 +503,10 @@ pub(super) fn url_hash_getter(
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
     let url = url_from_obj(vm, host, obj)?;
-    let text = url.fragment().map(|f| format!("#{f}")).unwrap_or_default();
+    let text = match url.fragment() {
+        Some(f) if !f.is_empty() => format!("#{f}"),
+        _ => String::new(),
+    };
     Ok(str_value(vm, &text))
 }
 
@@ -325,7 +518,17 @@ pub(super) fn url_origin_getter(
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
     let url = url_from_obj(vm, host, obj)?;
-    Ok(str_value(vm, &url.origin().ascii_serialization()))
+    let origin = if url.scheme() == "blob" {
+        match Url::parse(url.path()) {
+            Ok(inner) if matches!(inner.scheme(), "http" | "https" | "file") => {
+                inner.origin().ascii_serialization()
+            }
+            _ => "null".to_owned(),
+        }
+    } else {
+        url.origin().ascii_serialization()
+    };
+    Ok(str_value(vm, &origin))
 }
 
 pub(super) fn url_search_params_getter(
@@ -359,9 +562,7 @@ wind_interface! {
     fn install_url_proto(vm, host, proto) {
         prop "href" => (url_href_getter, url_href_setter);
         prop "protocol" => (url_protocol_getter, |vm, host, this, args| {
-            url_mutate(vm, host, this, args, |u, s| {
-                let _ = u.set_scheme(s.trim_end_matches(':'));
-            })
+            url_mutate(vm, host, this, args, apply_protocol)
         });
         prop "username" => (url_username_getter, |vm, host, this, args| {
             url_mutate(vm, host, this, args, |u, s| {
@@ -374,54 +575,22 @@ wind_interface! {
             })
         });
         prop "host" => (url_host_getter, |vm, host, this, args| {
-            url_mutate(vm, host, this, args, |u, s| {
-                if s.is_empty() {
-                    let _ = u.set_host(None);
-                } else {
-                    let _ = u.set_host(Some(s));
-                }
-            })
+            url_mutate(vm, host, this, args, |u, s| apply_host(u, s, true))
         });
         prop "hostname" => (url_hostname_getter, |vm, host, this, args| {
-            url_mutate(vm, host, this, args, |u, s| {
-                if s.is_empty() {
-                    let _ = u.set_host(None);
-                } else {
-                    let _ = u.set_host(Some(s));
-                }
-            })
+            url_mutate(vm, host, this, args, |u, s| apply_host(u, s, false))
         });
         prop "port" => (url_port_getter, |vm, host, this, args| {
-            url_mutate(vm, host, this, args, |u, s| {
-                if s.is_empty() {
-                    let _ = u.set_port(None);
-                } else if let Ok(p) = s.parse::<u16>() {
-                    let _ = u.set_port(Some(p));
-                }
-            })
+            url_mutate(vm, host, this, args, apply_port)
         });
         prop "pathname" => (url_pathname_getter, |vm, host, this, args| {
-            url_mutate(vm, host, this, args, |u, s| u.set_path(s))
+            url_mutate(vm, host, this, args, apply_pathname)
         });
         prop "search" => (url_search_getter, |vm, host, this, args| {
-            url_mutate(vm, host, this, args, |u, s| {
-                let q = s.strip_prefix('?').unwrap_or(s);
-                if q.is_empty() {
-                    u.set_query(None);
-                } else {
-                    u.set_query(Some(q));
-                }
-            })
+            url_mutate(vm, host, this, args, apply_search)
         });
         prop "hash" => (url_hash_getter, |vm, host, this, args| {
-            url_mutate(vm, host, this, args, |u, s| {
-                let f = s.strip_prefix('#').unwrap_or(s);
-                if f.is_empty() {
-                    u.set_fragment(None);
-                } else {
-                    u.set_fragment(Some(f));
-                }
-            })
+            url_mutate(vm, host, this, args, apply_hash)
         });
         readonly "origin" => url_origin_getter;
         readonly "searchParams" => url_search_params_getter;

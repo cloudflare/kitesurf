@@ -4,25 +4,273 @@
 
 //! `Request`, `Response` and `fetch` bindings.
 
+use url::Url;
 use wind::error::JsError;
+use wind::heap::ObjectKind;
 use wind::host::HostHooks;
 use wind::value::{ObjectId, Value};
-use wind::vm::{Vm, get_element};
+use wind::vm::{Vm, get_element, is_callable};
 
-use crate::state::{PendingFetch, install_ctor, install_method, make_proto, with_state, with_state_mut};
+use crate::state::{
+    PendingFetch, install_accessor, install_ctor, install_method, make_proto, type_error,
+    with_state, with_state_mut,
+};
 
 use super::helpers::{
     arg, arg_string, array_len, bool_val, define_hidden, define_hidden_str, define_prop,
-    define_str_prop, get_hidden, get_prop_bool, get_prop_named, get_prop_str, global_value,
-    json_parse, json_stringify, new_object_with_proto, promise_reject, promise_resolve,
-    proto_of_global, str_value, this_obj, to_bool, value_to_number, value_to_string,
+    define_str_prop, get_hidden, get_prop_bool, get_prop_named, get_prop_str, global_object_id,
+    global_value, json_parse, json_stringify, new_object_with_proto, promise_reject,
+    promise_resolve, proto_of_global, str_value, this_obj, to_bool, value_to_number,
+    value_to_string,
 };
 use super::encoding::make_uint8_array;
 use super::headers::{
     body_to_bytes, bytes_to_js_array, headers_entries, headers_from_init, js_array_to_bytes,
     new_headers_object,
 };
-use super::blob::new_blob_object;
+use super::blob::{blob_url_lookup, new_blob_object};
+
+struct ResponseMeta<'a> {
+    url: &'a str,
+    status: u16,
+    status_text: &'a str,
+    response_type: &'a str,
+    null_body: bool,
+}
+
+fn is_null_body_status(status: u16) -> bool {
+    matches!(status, 101 | 204 | 205 | 304)
+}
+
+fn type_error_value(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    message: &str,
+) -> Result<Value, JsError> {
+    let ctor = global_value(vm, "TypeError");
+    let msg = str_value(vm, message);
+    if ctor.is_object() {
+        return vm.construct_value_with_target(host, ctor, &[msg], ctor);
+    }
+    Ok(msg)
+}
+
+fn decode_utf8_text(bytes: &[u8]) -> String {
+    let body = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        &bytes[3..]
+    } else {
+        bytes
+    };
+    String::from_utf8_lossy(body).into_owned()
+}
+
+fn clean_url(url: &str) -> &str {
+    url.split('#').next().unwrap_or(url)
+}
+
+fn is_forbidden_request_header(name: &str, value: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let forbidden = matches!(
+        lower.as_str(),
+        "accept-charset"
+            | "accept-encoding"
+            | "access-control-request-headers"
+            | "access-control-request-method"
+            | "connection"
+            | "content-length"
+            | "cookie"
+            | "cookie2"
+            | "date"
+            | "dnt"
+            | "expect"
+            | "host"
+            | "keep-alive"
+            | "origin"
+            | "referer"
+            | "set-cookie"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+            | "via"
+    ) || lower.starts_with("proxy-")
+        || lower.starts_with("sec-");
+    if forbidden {
+        return true;
+    }
+    if !matches!(
+        lower.as_str(),
+        "x-http-method-override" | "x-http-method" | "x-method-override"
+    ) {
+        return false;
+    }
+    value.split(',').any(|token| {
+        matches!(
+            token.trim().to_ascii_uppercase().as_str(),
+            "TRACE" | "TRACK" | "CONNECT"
+        )
+    })
+}
+
+fn filter_request_headers(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    headers: ObjectId,
+) -> Result<ObjectId, JsError> {
+    let pairs = headers_entries(vm, host, headers)?;
+    let filtered: Vec<(String, String)> = pairs
+        .into_iter()
+        .filter(|(name, value)| !is_forbidden_request_header(name, value))
+        .collect();
+    new_headers_object(vm, host, &filtered)
+}
+
+fn buffer_view_bytes(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+) -> Result<Option<Vec<u8>>, JsError> {
+    let Some(id) = value.as_object() else {
+        return Ok(None);
+    };
+    let kind = vm.heap.kind_of(id);
+    if !matches!(kind, ObjectKind::ArrayBuffer | ObjectKind::TypedArray) {
+        return Ok(None);
+    }
+    let len_val = get_prop_named(vm, host, value, "byteLength")?;
+    let byte_len = value_to_number(vm, host, len_val).unwrap_or(0.0).max(0.0) as usize;
+    let ctor = global_value(vm, "Uint8Array");
+    if !ctor.is_object() {
+        return Ok(None);
+    }
+    let args: Vec<Value> = if kind == ObjectKind::ArrayBuffer {
+        vec![value]
+    } else {
+        let buffer = get_prop_named(vm, host, value, "buffer")?;
+        let offset = get_prop_named(vm, host, value, "byteOffset")
+            .ok()
+            .and_then(|v| value_to_number(vm, host, v).ok())
+            .unwrap_or(0.0)
+            .max(0.0);
+        vec![
+            buffer,
+            Value::from_number(offset),
+            Value::from_u32(byte_len as u32),
+        ]
+    };
+    let Ok(view) = vm.construct_value_with_target(host, ctor, &args, ctor) else {
+        return Ok(None);
+    };
+    let mut out = Vec::with_capacity(byte_len);
+    for i in 0..byte_len {
+        let item = get_element(vm, host, view, Value::from_i32(i as i32))?;
+        let n = value_to_number(vm, host, item).unwrap_or(0.0) as i32;
+        out.push(n as u8);
+    }
+    Ok(Some(out))
+}
+
+fn cross_origin_url(resolved: &str, page_origin: &str) -> bool {
+    if page_origin.is_empty() || page_origin == "null" {
+        return false;
+    }
+    if resolved.starts_with("data:") || resolved.starts_with("blob:") {
+        return false;
+    }
+    let Ok(url) = Url::parse(resolved) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    url.origin().ascii_serialization() != page_origin
+}
+
+fn response_type_for(resolved: &str, page_origin: &str, mode: &str) -> &'static str {
+    if !cross_origin_url(resolved, page_origin) {
+        return "basic";
+    }
+    if mode == "no-cors" { "opaque" } else { "cors" }
+}
+
+fn headers_content_type(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+) -> Result<String, JsError> {
+    let headers = get_prop_named(vm, host, this, "headers")?;
+    let Some(id) = headers.as_object() else {
+        return Ok(String::new());
+    };
+    let pairs = headers_entries(vm, host, id)?;
+    Ok(pairs
+        .into_iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v)
+        .unwrap_or_default())
+}
+
+fn hidden_bool(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: ObjectId,
+    key: &str,
+    default: bool,
+) -> Result<bool, JsError> {
+    let value = get_hidden(vm, host, obj, key)?;
+    if value.is_undefined() {
+        return Ok(default);
+    }
+    Ok(to_bool(vm, value))
+}
+
+fn is_cors_safelisted_response_header(name: &str) -> bool {
+    matches!(
+        name,
+        "cache-control"
+            | "content-language"
+            | "content-length"
+            | "content-type"
+            | "expires"
+            | "last-modified"
+            | "pragma"
+    )
+}
+
+fn cors_header_allowed(name: &str, tokens: &[String], expose_all: bool) -> bool {
+    if name == "set-cookie" || name == "set-cookie2" {
+        return false;
+    }
+    if expose_all || is_cors_safelisted_response_header(name) {
+        return true;
+    }
+    tokens.iter().any(|token| token == name)
+}
+
+fn filter_cors_pairs(
+    pairs: Vec<(String, String)>,
+    credentials_include: bool,
+) -> Vec<(String, String)> {
+    let expose = pairs
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("access-control-expose-headers"))
+        .map(|(_, v)| v.clone())
+        .collect::<Vec<_>>()
+        .join(",");
+    let tokens: Vec<String> = expose
+        .split(',')
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let expose_all = !credentials_include && tokens.iter().any(|t| t == "*");
+    pairs
+        .into_iter()
+        .filter(|(name, _)| {
+            let lower = name.to_ascii_lowercase();
+            cors_header_allowed(&lower, &tokens, expose_all)
+        })
+        .collect()
+}
 
 // Body helpers shared with XMLHttpRequest.
 
@@ -114,6 +362,9 @@ pub(super) fn body_value_parts(
     value: Value,
 ) -> Result<(Vec<u8>, Option<String>), JsError> {
     if let Some(id) = value.as_object() {
+        if get_prop_bool(vm, host, value, "__ks_readable_stream") {
+            return Err(type_error("ReadableStream request body is not supported"));
+        }
         if is_form_data(vm, host, value) {
             let bytes = serialize_form_data(vm, host, id)?;
             let ct = format!("multipart/form-data; boundary={FORM_BOUNDARY}");
@@ -138,6 +389,9 @@ pub(super) fn body_value_parts(
             let bytes = body_to_bytes(vm, host, value)?;
             let ct = "application/x-www-form-urlencoded;charset=UTF-8".to_owned();
             return Ok((bytes, Some(ct)));
+        }
+        if let Some(bytes) = buffer_view_bytes(vm, host, value)? {
+            return Ok((bytes, None));
         }
     }
     if value.is_string() {
@@ -193,6 +447,7 @@ pub(super) fn request_ctor(
     let mut url = String::new();
     let mut headers = new_headers_object(vm, host, &[])?;
     let mut body_bytes: Vec<u8> = Vec::new();
+    let mut body_supplied = false;
     let mut credentials = "same-origin".to_owned();
     let mut mode = "cors".to_owned();
     let mut redirect = "follow".to_owned();
@@ -217,6 +472,7 @@ pub(super) fn request_ctor(
             if let Ok(bytes_val) = get_hidden(vm, host, input_id, "__ks_body_bytes") {
                 body_bytes = js_array_to_bytes(vm, host, bytes_val)?;
             }
+            body_supplied = !hidden_bool(vm, host, input_id, "__ks_body_null", true)?;
             let c = get_prop_str(vm, host, input, "credentials");
             if !c.is_empty() {
                 credentials = c.to_lowercase();
@@ -290,11 +546,16 @@ pub(super) fn request_ctor(
         {
             let (bytes, content_type) = body_value_parts(vm, host, b)?;
             body_bytes = bytes;
+            body_supplied = true;
             if let Some(ct) = content_type {
                 headers = add_header_if_missing(vm, host, headers, "content-type", &ct)?;
             }
         }
     }
+    if (method == "GET" || method == "HEAD") && body_supplied {
+        return Err(type_error("Request with GET/HEAD method cannot have body"));
+    }
+    let headers = filter_request_headers(vm, host, headers)?;
     let resolved = with_state(|s| {
         s.resolve_url(&url)
             .map(|u| u.to_string())
@@ -315,6 +576,8 @@ pub(super) fn request_ctor(
     define_hidden_str(vm, host, obj, "__ks_url", &resolved);
     let body_arr = bytes_to_js_array(vm, host, &body_bytes);
     define_hidden(vm, host, obj, "__ks_body_bytes", body_arr);
+    define_hidden(vm, host, obj, "__ks_body_null", bool_val(!body_supplied));
+    define_hidden(vm, host, obj, "__ks_body_used", Value::FALSE);
     Ok(Value::from_object(obj))
 }
 
@@ -328,14 +591,36 @@ pub(super) fn request_body_bytes(
     js_array_to_bytes(vm, host, value)
 }
 
+fn request_used_error(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+) -> Result<Option<Value>, JsError> {
+    let obj = this_obj(this)?;
+    if hidden_bool(vm, host, obj, "__ks_body_used", false)? {
+        return Ok(Some(type_error_value(
+            vm,
+            host,
+            "Body has already been consumed",
+        )?));
+    }
+    if !hidden_bool(vm, host, obj, "__ks_body_null", true)? {
+        define_hidden(vm, host, obj, "__ks_body_used", Value::TRUE);
+    }
+    Ok(None)
+}
+
 pub(super) fn request_text(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
+    if let Some(reason) = request_used_error(vm, host, this)? {
+        return promise_reject(vm, host, reason);
+    }
     let bytes = request_body_bytes(vm, host, this)?;
-    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let text = decode_utf8_text(&bytes);
     let value = str_value(vm, &text);
     promise_resolve(vm, host, value)
 }
@@ -346,8 +631,11 @@ pub(super) fn request_json(
     this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
+    if let Some(reason) = request_used_error(vm, host, this)? {
+        return promise_reject(vm, host, reason);
+    }
     let bytes = request_body_bytes(vm, host, this)?;
-    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let text = decode_utf8_text(&bytes);
     match json_parse(vm, host, &text) {
         Ok(value) => promise_resolve(vm, host, value),
         Err(_) => {
@@ -363,10 +651,27 @@ pub(super) fn request_array_buffer(
     this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
+    if let Some(reason) = request_used_error(vm, host, this)? {
+        return promise_reject(vm, host, reason);
+    }
     let bytes = request_body_bytes(vm, host, this)?;
     let view = make_uint8_array(vm, host, &bytes)?;
     let buffer = get_prop_named(vm, host, view, "buffer")?;
     promise_resolve(vm, host, buffer)
+}
+
+pub(super) fn request_bytes(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    if let Some(reason) = request_used_error(vm, host, this)? {
+        return promise_reject(vm, host, reason);
+    }
+    let bytes = request_body_bytes(vm, host, this)?;
+    let view = make_uint8_array(vm, host, &bytes)?;
+    promise_resolve(vm, host, view)
 }
 
 pub(super) fn request_blob(
@@ -375,9 +680,51 @@ pub(super) fn request_blob(
     this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
+    if let Some(reason) = request_used_error(vm, host, this)? {
+        return promise_reject(vm, host, reason);
+    }
     let bytes = request_body_bytes(vm, host, this)?;
-    let blob = new_blob_object(vm, host, &bytes, "")?;
+    let content_type = headers_content_type(vm, host, this)?;
+    let blob = new_blob_object(vm, host, &bytes, &content_type)?;
     promise_resolve(vm, host, Value::from_object(blob))
+}
+
+pub(super) fn request_formdata(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    if let Some(reason) = request_used_error(vm, host, this)? {
+        return promise_reject(vm, host, reason);
+    }
+    let bytes = request_body_bytes(vm, host, this)?;
+    let content_type = headers_content_type(vm, host, this)?;
+    formdata_promise(vm, host, &bytes, &content_type)
+}
+
+pub(super) fn request_body_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this_obj(this)?;
+    if hidden_bool(vm, host, obj, "__ks_body_null", true)? {
+        return Ok(Value::NULL);
+    }
+    body_stream_value(vm, host, obj)
+}
+
+pub(super) fn request_body_used_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this_obj(this)?;
+    let used = hidden_bool(vm, host, obj, "__ks_body_used", false)?;
+    Ok(bool_val(used))
 }
 
 pub(super) fn request_clone(
@@ -398,7 +745,18 @@ pub(super) fn install_request(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_method(vm, host, proto, "json", request_json);
     install_method(vm, host, proto, "arrayBuffer", request_array_buffer);
     install_method(vm, host, proto, "blob", request_blob);
+    install_method(vm, host, proto, "bytes", request_bytes);
+    install_method(vm, host, proto, "formData", request_formdata);
     install_method(vm, host, proto, "clone", request_clone);
+    install_accessor(vm, host, proto, "body", Some(request_body_get), None);
+    install_accessor(
+        vm,
+        host,
+        proto,
+        "bodyUsed",
+        Some(request_body_used_get),
+        None,
+    );
 }
 
 // Response
@@ -434,29 +792,60 @@ pub(super) fn status_text_for(status: u16) -> &'static str {
     }
 }
 
-pub(crate) fn new_response_object(
+fn new_response_object(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    url: &str,
-    status: u16,
-    status_text: &str,
+    meta: &ResponseMeta,
     header_pairs: &[(String, String)],
     body: &[u8],
 ) -> Result<ObjectId, JsError> {
     let proto = proto_of_global(vm, host, "Response")?;
     let obj = new_object_with_proto(vm, proto);
     let headers = new_headers_object(vm, host, header_pairs)?;
-    define_prop(vm, host, obj, "status", Value::from_u32(u32::from(status)));
-    define_str_prop(vm, host, obj, "statusText", status_text);
-    define_prop(vm, host, obj, "ok", bool_val((200..300).contains(&status)));
-    define_str_prop(vm, host, obj, "url", url);
+    define_prop(
+        vm,
+        host,
+        obj,
+        "status",
+        Value::from_u32(u32::from(meta.status)),
+    );
+    define_str_prop(vm, host, obj, "statusText", meta.status_text);
+    define_prop(
+        vm,
+        host,
+        obj,
+        "ok",
+        bool_val((200..300).contains(&meta.status)),
+    );
+    define_str_prop(vm, host, obj, "url", meta.url);
     define_prop(vm, host, obj, "headers", Value::from_object(headers));
     define_prop(vm, host, obj, "redirected", Value::FALSE);
-    define_str_prop(vm, host, obj, "type", "default");
+    define_str_prop(vm, host, obj, "type", meta.response_type);
     define_prop(vm, host, obj, "bodyUsed", Value::FALSE);
     let body_arr = bytes_to_js_array(vm, host, body);
     define_hidden(vm, host, obj, "__ks_body_bytes", body_arr);
+    let null_body = meta.null_body
+        || is_null_body_status(meta.status)
+        || meta.status == 0
+        || meta.response_type == "opaque";
+    define_hidden(vm, host, obj, "__ks_body_null", bool_val(null_body));
     Ok(obj)
+}
+
+pub(super) fn drain_stream_body(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+) -> Result<Option<Vec<u8>>, JsError> {
+    if !value.is_object() || !get_prop_bool(vm, host, value, "__ks_readable_stream") {
+        return Ok(None);
+    }
+    let drain = get_prop_named(vm, host, value, "__ks_drainBytes")?;
+    if !is_callable(vm, drain) {
+        return Err(type_error("ReadableStream body is not supported"));
+    }
+    let bytes = vm.call_value(drain, value, &[], host)?;
+    Ok(Some(js_array_to_bytes(vm, host, bytes)?))
 }
 
 pub(super) fn response_ctor(
@@ -480,19 +869,41 @@ pub(super) fn response_ctor(
     } else {
         String::new()
     };
-    let header_pairs = if init.is_object() {
+    let mut headers = if init.is_object() {
         match get_prop_named(vm, host, init, "headers") {
-            Ok(h) if !h.is_undefined() => {
-                let headers_obj = headers_from_init(vm, host, h)?;
-                headers_entries(vm, host, headers_obj)?
-            }
-            _ => Vec::new(),
+            Ok(h) if !h.is_undefined() => headers_from_init(vm, host, h)?,
+            _ => new_headers_object(vm, host, &[])?,
         }
     } else {
-        Vec::new()
+        new_headers_object(vm, host, &[])?
     };
-    let bytes = body_to_bytes(vm, host, body)?;
-    let obj = new_response_object(vm, host, "", status, &status_text, &header_pairs, &bytes)?;
+    let null_status = is_null_body_status(status);
+    if null_status && !body.is_nullish() {
+        return Err(type_error(
+            "Response with null body status cannot have body",
+        ));
+    }
+    let mut bytes = Vec::new();
+    if !body.is_nullish() {
+        if let Some(stream_bytes) = drain_stream_body(vm, host, body)? {
+            bytes = stream_bytes;
+        } else {
+            let (parsed, content_type) = body_value_parts(vm, host, body)?;
+            bytes = parsed;
+            if let Some(ct) = content_type {
+                headers = add_header_if_missing(vm, host, headers, "content-type", &ct)?;
+            }
+        }
+    }
+    let header_pairs = headers_entries(vm, host, headers)?;
+    let meta = ResponseMeta {
+        url: "",
+        status,
+        status_text: &status_text,
+        response_type: "default",
+        null_body: body.is_nullish() || null_status,
+    };
+    let obj = new_response_object(vm, host, &meta, &header_pairs, &bytes)?;
     Ok(Value::from_object(obj))
 }
 
@@ -506,6 +917,54 @@ pub(super) fn response_body_bytes(
     js_array_to_bytes(vm, host, value)
 }
 
+fn body_stream_value(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: ObjectId,
+) -> Result<Value, JsError> {
+    let existing = get_hidden(vm, host, obj, "__ks_body_stream")?;
+    if existing.is_object() {
+        return Ok(existing);
+    }
+    let mut bytes = get_hidden(vm, host, obj, "__ks_body_bytes")?;
+    if !bytes.is_object() {
+        bytes = bytes_to_js_array(vm, host, &[]);
+    }
+    let maker = global_value(vm, "__ks_makeByteStream");
+    if !is_callable(vm, maker) {
+        return Ok(Value::NULL);
+    }
+    let stream = vm.call_value(maker, Value::UNDEFINED, &[bytes], host)?;
+    if !stream.is_object() {
+        return Ok(Value::NULL);
+    }
+    define_hidden(vm, host, obj, "__ks_body_stream", stream);
+    Ok(stream)
+}
+
+pub(super) fn response_body_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this_obj(this)?;
+    let hidden = get_hidden(vm, host, obj, "__ks_body_null")?;
+    let is_null = if hidden.is_undefined() {
+        let status = get_prop_named(vm, host, this, "status")
+            .ok()
+            .and_then(|v| value_to_number(vm, host, v).ok())
+            .unwrap_or(0.0) as u16;
+        is_null_body_status(status) || status == 0
+    } else {
+        to_bool(vm, hidden)
+    };
+    if is_null {
+        return Ok(Value::NULL);
+    }
+    body_stream_value(vm, host, obj)
+}
+
 pub(super) fn response_text(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -513,7 +972,7 @@ pub(super) fn response_text(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let bytes = response_body_bytes(vm, host, this)?;
-    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let text = decode_utf8_text(&bytes);
     let value = str_value(vm, &text);
     promise_resolve(vm, host, value)
 }
@@ -525,7 +984,7 @@ pub(super) fn response_json(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let bytes = response_body_bytes(vm, host, this)?;
-    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let text = decode_utf8_text(&bytes);
     match json_parse(vm, host, &text) {
         Ok(value) => promise_resolve(vm, host, value),
         Err(_) => {
@@ -554,20 +1013,7 @@ pub(super) fn response_blob(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let bytes = response_body_bytes(vm, host, this)?;
-    let content_type = {
-        let headers = get_prop_named(vm, host, this, "headers")?;
-        let headers_obj = headers.as_object();
-        if let Some(hid) = headers_obj {
-            let pairs = headers_entries(vm, host, hid)?;
-            pairs
-                .into_iter()
-                .find(|(k, _)| k == "content-type")
-                .map(|(_, v)| v)
-                .unwrap_or_default()
-        } else {
-            String::new()
-        }
-    };
+    let content_type = headers_content_type(vm, host, this)?;
     let blob = new_blob_object(vm, host, &bytes, &content_type)?;
     promise_resolve(vm, host, Value::from_object(blob))
 }
@@ -587,12 +1033,20 @@ pub(super) fn response_clone(
     }
     .unwrap_or(200.0) as u16;
     let status_text = get_prop_str(vm, host, this, "statusText");
+    let response_type = get_prop_str(vm, host, this, "type");
     let header_pairs = match get_prop_named(vm, host, this, "headers") {
         Ok(h) if h.is_object() => headers_entries(vm, host, h.as_object().unwrap())?,
         _ => Vec::new(),
     };
-    let _ = obj;
-    let clone = new_response_object(vm, host, &url, status, &status_text, &header_pairs, &bytes)?;
+    let null_body = hidden_bool(vm, host, obj, "__ks_body_null", is_null_body_status(status))?;
+    let meta = ResponseMeta {
+        url: &url,
+        status,
+        status_text: &status_text,
+        response_type: &response_type,
+        null_body,
+    };
+    let clone = new_response_object(vm, host, &meta, &header_pairs, &bytes)?;
     Ok(Value::from_object(clone))
 }
 
@@ -644,15 +1098,14 @@ pub(super) fn response_static_json(
     } else {
         String::new()
     };
-    let obj = new_response_object(
-        vm,
-        host,
-        "",
+    let meta = ResponseMeta {
+        url: "",
         status,
-        &status_text,
-        &headers,
-        text.as_bytes(),
-    )?;
+        status_text: &status_text,
+        response_type: "default",
+        null_body: false,
+    };
+    let obj = new_response_object(vm, host, &meta, &headers, text.as_bytes())?;
     Ok(Value::from_object(obj))
 }
 
@@ -662,7 +1115,14 @@ pub(super) fn response_static_error(
     _this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    let obj = new_response_object(vm, host, "", 0, "", &[], &[])?;
+    let meta = ResponseMeta {
+        url: "",
+        status: 0,
+        status_text: "",
+        response_type: "error",
+        null_body: true,
+    };
+    let obj = new_response_object(vm, host, &meta, &[], &[])?;
     Ok(Value::from_object(obj))
 }
 
@@ -679,15 +1139,14 @@ pub(super) fn response_static_redirect(
         value_to_number(vm, host, arg(args, 1)).unwrap_or(302.0) as u16
     };
     let headers = vec![("location".to_owned(), url.clone())];
-    let obj = new_response_object(
-        vm,
-        host,
-        &url,
+    let meta = ResponseMeta {
+        url: &url,
         status,
-        status_text_for(status),
-        &headers,
-        &[],
-    )?;
+        status_text: status_text_for(status),
+        response_type: "default",
+        null_body: true,
+    };
+    let obj = new_response_object(vm, host, &meta, &headers, &[])?;
     Ok(Value::from_object(obj))
 }
 
@@ -891,23 +1350,12 @@ fn multipart_entries(
     Ok(entries)
 }
 
-pub(super) fn response_formdata(
+fn formdata_promise(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _args: &[Value],
+    bytes: &[u8],
+    content_type: &str,
 ) -> Result<Value, JsError> {
-    let bytes = response_body_bytes(vm, host, this)?;
-    let headers_val = get_prop_named(vm, host, this, "headers")?;
-    let pairs = match headers_val.as_object() {
-        Some(id) => headers_entries(vm, host, id)?,
-        None => Vec::new(),
-    };
-    let content_type = pairs
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-        .map(|(_, v)| v.as_str())
-        .unwrap_or("");
     let essence = content_type
         .split(';')
         .next()
@@ -916,17 +1364,157 @@ pub(super) fn response_formdata(
         .to_ascii_lowercase();
     let entries = if essence == "multipart/form-data" {
         let boundary = content_type_param(content_type, "boundary").unwrap_or_default();
-        multipart_entries(vm, host, &bytes, &boundary)?
+        multipart_entries(vm, host, bytes, &boundary)?
     } else if essence == "application/x-www-form-urlencoded" {
-        urlencoded_entries(vm, &bytes)
+        urlencoded_entries(vm, bytes)
     } else {
-        let reason = str_value(vm, "TypeError: Unsupported content type for formData()");
+        let reason = type_error_value(vm, host, "Unsupported content type for formData()")?;
         return promise_reject(vm, host, reason);
     };
     let proto = proto_of_global(vm, host, "FormData")?;
     let form = new_object_with_proto(vm, proto);
     super::form_data::form_store(vm, host, form, &entries)?;
     promise_resolve(vm, host, Value::from_object(form))
+}
+
+pub(super) fn response_formdata(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let bytes = response_body_bytes(vm, host, this)?;
+    let content_type = headers_content_type(vm, host, this)?;
+    formdata_promise(vm, host, &bytes, &content_type)
+}
+
+const FETCH_HELPERS_JS: &str = r#"(function(g){
+function ReadableStream(source){
+if(!(this instanceof ReadableStream)){throw new TypeError("Failed to construct 'ReadableStream'");}
+var src=source||{};var queue=[];var closed=false;var errored=false;var errorValue;
+var locked=false;var self=this;
+Object.defineProperty(self,"__ks_readable_stream",{value:true});
+var controller={enqueue:function(c){if(!closed&&!errored){queue.push(c);}},
+close:function(){closed=true;},error:function(e){errored=true;errorValue=e;},desiredSize:1};
+try{if(typeof src.start==="function"){src.start(controller);}}catch(e){errored=true;errorValue=e;}
+function readOnce(){return new Promise(function(resolve,reject){
+if(errored){reject(errorValue);return;}
+if(queue.length>0){resolve({value:queue.shift(),done:false});return;}
+if(!closed&&typeof src.pull==="function"){
+try{src.pull(controller);}catch(e){errored=true;errorValue=e;}
+if(errored){reject(errorValue);return;}
+if(queue.length>0){resolve({value:queue.shift(),done:false});return;}}
+resolve({value:undefined,done:true});});}
+self.getReader=function(){if(locked){throw new TypeError("ReadableStream is locked");}
+locked=true;return{read:function(){return readOnce();},
+releaseLock:function(){locked=false;},cancel:function(reason){locked=false;return self.cancel(reason);}};};
+self.cancel=function(reason){if(locked){return Promise.reject(new TypeError("ReadableStream is locked"));}
+closed=true;queue.length=0;
+if(typeof src.cancel==="function"){try{return Promise.resolve(src.cancel(reason));}catch(e){return Promise.reject(e);}}
+return Promise.resolve();};
+function appendChunk(out,chunk){
+if(chunk&&typeof chunk.byteLength==="number"&&chunk.buffer){
+var v=new Uint8Array(chunk.buffer,chunk.byteOffset||0,chunk.byteLength);
+for(var i=0;i<v.length;i++){out.push(v[i]);}
+return;}
+if(chunk instanceof ArrayBuffer){var a=new Uint8Array(chunk);
+for(var j=0;j<a.length;j++){out.push(a[j]);}return;}
+throw new TypeError("Chunk is not a Uint8Array");}
+Object.defineProperty(self,"__ks_drainBytes",{value:function(){
+if(locked){throw new TypeError("ReadableStream is locked");}
+locked=true;var out=[];var guard=0;
+try{
+while(!closed&&!errored&&guard<65536){
+if(queue.length>0){appendChunk(out,queue.shift());continue;}
+if(typeof src.pull!=="function"){break;}
+try{src.pull(controller);}catch(e){errored=true;errorValue=e;break;}
+guard+=1;
+if(queue.length===0&&!closed&&!errored){break;}}
+if(errored){throw errorValue;}
+while(queue.length>0){appendChunk(out,queue.shift());}
+}finally{locked=false;}
+return out;}});
+Object.defineProperty(self,"locked",{get:function(){return locked;}});
+}
+g.ReadableStream=ReadableStream;
+g.__ks_makeByteStream=function(bytes){
+var data=new Uint8Array(bytes);
+return new ReadableStream({start:function(c){
+if(data.length===0){c.close();return;}
+var size=data.length>1?Math.ceil(data.length/2):data.length;
+for(var i=0;i<data.length;i+=size){c.enqueue(data.slice(i,i+size));}
+c.close();}});};
+g.__ks_fetch_then=function(finish,promise,type,url,credentials,method){
+return promise.then(function(response){return finish(response,type,url,credentials,method);});};
+})(globalThis);"#;
+
+fn finalize_opaque_response(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: ObjectId,
+) -> Result<Value, JsError> {
+    define_prop(vm, host, obj, "status", Value::from_u32(0));
+    define_str_prop(vm, host, obj, "statusText", "");
+    define_prop(vm, host, obj, "ok", Value::FALSE);
+    let headers = new_headers_object(vm, host, &[])?;
+    define_prop(vm, host, obj, "headers", Value::from_object(headers));
+    define_prop(vm, host, obj, "redirected", Value::FALSE);
+    let empty = bytes_to_js_array(vm, host, &[]);
+    define_hidden(vm, host, obj, "__ks_body_bytes", empty);
+    define_hidden(vm, host, obj, "__ks_body_null", Value::TRUE);
+    Ok(Value::from_object(obj))
+}
+
+fn filter_response_cors_headers(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: ObjectId,
+    credentials_include: bool,
+) -> Result<(), JsError> {
+    let headers_val = get_prop_named(vm, host, Value::from_object(obj), "headers")?;
+    let Some(headers_id) = headers_val.as_object() else {
+        return Ok(());
+    };
+    let pairs = headers_entries(vm, host, headers_id)?;
+    let filtered = filter_cors_pairs(pairs, credentials_include);
+    let new_headers = new_headers_object(vm, host, &filtered)?;
+    define_prop(vm, host, obj, "headers", Value::from_object(new_headers));
+    Ok(())
+}
+
+fn fetch_finalize_response(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let response = arg(args, 0);
+    let Some(obj) = response.as_object() else {
+        return Ok(response);
+    };
+    let response_type = arg_string(vm, host, args, 1)?;
+    let url = arg_string(vm, host, args, 2)?;
+    let credentials_include = to_bool(vm, arg(args, 3));
+    let method = arg_string(vm, host, args, 4)?;
+    define_str_prop(vm, host, obj, "url", &url);
+    define_str_prop(vm, host, obj, "type", &response_type);
+    if response_type == "opaque" {
+        return finalize_opaque_response(vm, host, obj);
+    }
+    if response_type == "cors" {
+        filter_response_cors_headers(vm, host, obj, credentials_include)?;
+    }
+    let status = get_prop_named(vm, host, response, "status")
+        .ok()
+        .and_then(|v| value_to_number(vm, host, v).ok())
+        .unwrap_or(0.0) as u16;
+    let null_body = method == "HEAD" || is_null_body_status(status);
+    define_hidden(vm, host, obj, "__ks_body_null", bool_val(null_body));
+    if null_body {
+        let empty = bytes_to_js_array(vm, host, &[]);
+        define_hidden(vm, host, obj, "__ks_body_bytes", empty);
+    }
+    Ok(response)
 }
 
 pub(super) fn install_response(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
@@ -943,6 +1531,16 @@ pub(super) fn install_response(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_method(vm, host, ctor, "json", response_static_json);
     install_method(vm, host, ctor, "error", response_static_error);
     install_method(vm, host, ctor, "redirect", response_static_redirect);
+    install_accessor(vm, host, proto, "body", Some(response_body_get), None);
+    let global = global_object_id(vm);
+    install_method(
+        vm,
+        host,
+        global,
+        "__ks_fetch_finalize",
+        fetch_finalize_response,
+    );
+    let _ = vm.eval_source(FETCH_HELPERS_JS, host);
 }
 
 const PENDING_PROMISE_JS: &str = "(function(){var resolve, reject; var promise = new Promise(function(res, rej){ resolve = res; reject = rej; }); return [promise, resolve, reject];})()";
@@ -972,6 +1570,7 @@ fn fetch_request_headers(
         let headers_obj = headers_from_init(vm, host, h)?;
         headers = headers_entries(vm, host, headers_obj)?;
     }
+    headers.retain(|(name, value)| !is_forbidden_request_header(name, value));
     Ok(headers)
 }
 
@@ -1044,6 +1643,61 @@ fn fetch_init_string(
     value_to_string(vm, host, value).ok()
 }
 
+fn fetch_blob_url(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    method: &str,
+    resolved: &str,
+) -> Result<Value, JsError> {
+    if method != "GET" {
+        let reason = type_error_value(vm, host, "Blob URL fetch requires GET")?;
+        return promise_reject(vm, host, reason);
+    }
+    let Some((content_type, bytes)) = blob_url_lookup(resolved) else {
+        let reason = type_error_value(vm, host, "Failed to fetch blob URL")?;
+        return promise_reject(vm, host, reason);
+    };
+    let headers = vec![
+        ("content-type".to_owned(), content_type),
+        ("content-length".to_owned(), bytes.len().to_string()),
+    ];
+    let url = clean_url(resolved);
+    let meta = ResponseMeta {
+        url,
+        status: 200,
+        status_text: "OK",
+        response_type: "basic",
+        null_body: false,
+    };
+    let obj = new_response_object(vm, host, &meta, &headers, &bytes)?;
+    promise_resolve(vm, host, Value::from_object(obj))
+}
+
+fn wrap_async_fetch_promise(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    promise: Value,
+    response_type: &str,
+    url: &str,
+    credentials_include: bool,
+    method: &str,
+) -> Result<Value, JsError> {
+    let helper = global_value(vm, "__ks_fetch_then");
+    let finalize = global_value(vm, "__ks_fetch_finalize");
+    if !is_callable(vm, helper) || !is_callable(vm, finalize) {
+        return Ok(promise);
+    }
+    let args = [
+        finalize,
+        promise,
+        str_value(vm, response_type),
+        str_value(vm, url),
+        bool_val(credentials_include),
+        str_value(vm, method),
+    ];
+    vm.call_value(helper, Value::UNDEFINED, &args, host)
+}
+
 pub(super) fn fetch_native(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -1058,6 +1712,7 @@ pub(super) fn fetch_native(
     let mut mode = "cors".to_owned();
     let mut redirect = "follow".to_owned();
     let mut referrer = String::new();
+    let mut input_has_body = false;
     if let Some(id) = input.as_object() {
         let is_req = get_hidden(vm, host, id, "__ks_req")
             .map(|v| to_bool(vm, v))
@@ -1065,6 +1720,10 @@ pub(super) fn fetch_native(
         if is_req {
             method = get_prop_str(vm, host, input, "method");
             raw_url = get_prop_str(vm, host, input, "url");
+            input_has_body = !hidden_bool(vm, host, id, "__ks_body_null", true)?;
+            if input_has_body {
+                define_hidden(vm, host, id, "__ks_body_used", Value::TRUE);
+            }
             let c = get_prop_str(vm, host, input, "credentials");
             if !c.is_empty() {
                 credentials = c.to_lowercase();
@@ -1118,10 +1777,18 @@ pub(super) fn fetch_native(
             .map(|u| u.to_string())
             .unwrap_or_else(|| raw_url.clone())
     });
+    let init_body_present = init.is_object()
+        && get_prop_named(vm, host, init, "body")
+            .map(|b| !b.is_nullish())
+            .unwrap_or(false);
+    if (method == "GET" || method == "HEAD") && (input_has_body || init_body_present) {
+        let reason = type_error_value(vm, host, "Request with GET/HEAD method cannot have body")?;
+        return promise_reject(vm, host, reason);
+    }
     let mut headers = fetch_request_headers(vm, host, input, init)?;
     headers.retain(|(k, _)| !k.to_ascii_lowercase().starts_with("x-kitesurf-"));
     headers.push(("x-kitesurf-resource-type".to_owned(), "Fetch".to_owned()));
-    headers.push(("x-kitesurf-credentials".to_owned(), credentials));
+    headers.push(("x-kitesurf-credentials".to_owned(), credentials.clone()));
     let mode_header = if mode == "no-cors" { "no-cors" } else { "cors" };
     headers.push(("x-kitesurf-mode".to_owned(), mode_header.to_owned()));
     headers.push(("x-kitesurf-redirect".to_owned(), redirect));
@@ -1129,22 +1796,28 @@ pub(super) fn fetch_native(
         headers.push(("x-kitesurf-referrer".to_owned(), referrer));
     }
     let page_origin = with_state(|s| s.url.origin().ascii_serialization());
-    if !page_origin.is_empty() && page_origin != "null" {
-        let cross_origin = with_state(|s| {
-            s.resolve_url(&resolved)
-                .map(|u| u.origin().ascii_serialization() != s.url.origin().ascii_serialization())
-                .unwrap_or(false)
-        });
-        if cross_origin || (method != "GET" && method != "HEAD") {
-            headers.retain(|(k, _)| !k.eq_ignore_ascii_case("origin"));
-            headers.push(("origin".to_owned(), page_origin));
-        }
+    let cross_origin = cross_origin_url(&resolved, &page_origin);
+    if !page_origin.is_empty()
+        && page_origin != "null"
+        && (cross_origin || (method != "GET" && method != "HEAD"))
+    {
+        headers.retain(|(k, _)| !k.eq_ignore_ascii_case("origin"));
+        headers.push(("origin".to_owned(), page_origin.clone()));
     }
     let body = if method == "GET" || method == "HEAD" {
         Vec::new()
     } else {
-        fetch_request_body(vm, host, input, init, &mut headers)?
+        match fetch_request_body(vm, host, input, init, &mut headers) {
+            Ok(body) => body,
+            Err(_) => {
+                let reason = type_error_value(vm, host, "Request body could not be read")?;
+                return promise_reject(vm, host, reason);
+            }
+        }
     };
+    if resolved.starts_with("blob:") {
+        return fetch_blob_url(vm, host, &method, &resolved);
+    }
     let use_preloaded = with_state(|s| {
         !s.async_fetch_enabled
             || !(resolved.starts_with("http://") || resolved.starts_with("https://"))
@@ -1154,32 +1827,56 @@ pub(super) fn fetch_native(
     } else {
         None
     };
+    let response_type = response_type_for(&resolved, &page_origin, &mode);
     if response.is_none() && with_state(|s| s.async_fetch_enabled) {
-        return start_async_fetch(vm, host, &method, &resolved, headers, body);
+        let promise = start_async_fetch(vm, host, &method, &resolved, headers, body)?;
+        return wrap_async_fetch_promise(
+            vm,
+            host,
+            promise,
+            response_type,
+            clean_url(&resolved),
+            credentials == "include",
+            &method,
+        );
     }
-    let (status, status_text, header_pairs, body) = match response {
+    let (mut status, mut status_text, mut header_pairs, mut body) = match response {
         Some(resp) => {
-            let mut headers = Vec::new();
+            let mut response_headers = Vec::new();
             if !resp.content_type.is_empty() {
-                headers.push(("content-type".to_owned(), resp.content_type));
+                response_headers.push(("content-type".to_owned(), resp.content_type));
             }
             (
                 resp.status,
                 status_text_for(resp.status).to_owned(),
-                headers,
+                response_headers,
                 resp.body,
             )
         }
         None => (404u16, "Not Found".to_owned(), Vec::new(), Vec::new()),
     };
-    let obj = new_response_object(
-        vm,
-        host,
-        &resolved,
+    let null_body =
+        method == "HEAD" || is_null_body_status(status) || response_type == "opaque" || status == 0;
+    if response_type == "opaque" {
+        status = 0;
+        status_text = String::new();
+        header_pairs.clear();
+        body.clear();
+    }
+    if response_type == "cors" {
+        header_pairs = filter_cors_pairs(header_pairs, credentials == "include");
+    }
+    if null_body {
+        body.clear();
+    }
+    let response_url = clean_url(&resolved).to_owned();
+    let meta = ResponseMeta {
+        url: &response_url,
         status,
-        &status_text,
-        &header_pairs,
-        &body,
-    )?;
+        status_text: &status_text,
+        response_type,
+        null_body,
+    };
+    let obj = new_response_object(vm, host, &meta, &header_pairs, &body)?;
     promise_resolve(vm, host, Value::from_object(obj))
 }

@@ -126,6 +126,7 @@ pub struct Ksc0Sink {
     shaper: wave_text::shape::Shaper,
     shaped: wave_text::shape::ShapedBuffer,
     form_glyphs: Vec<PaintGlyph>,
+    canvas_drawer: Option<fn(NodeId, PhysicalRect, &mut dyn PaintSink) -> bool>,
 }
 
 impl Ksc0Sink {
@@ -159,6 +160,7 @@ impl Ksc0Sink {
             shaper: wave_text::shape::Shaper::new(),
             shaped: wave_text::shape::ShapedBuffer::default(),
             form_glyphs: Vec::new(),
+            canvas_drawer: None,
         };
         sink.init_buffer();
         sink
@@ -269,6 +271,14 @@ impl Ksc0Sink {
         }
     }
 
+    /// Install a callback that replays vector Canvas 2D ops for `<canvas>` elements.
+    pub fn set_canvas_drawer(
+        &mut self,
+        drawer: fn(NodeId, PhysicalRect, &mut dyn PaintSink) -> bool,
+    ) {
+        self.canvas_drawer = Some(drawer);
+    }
+
     /// Sorted image hashes referenced by recorded ops, clearing the set.
     pub fn take_used_images(&mut self) -> Vec<u64> {
         let hashes = self.used_image_hashes();
@@ -310,6 +320,7 @@ impl Ksc0Sink {
         self.form_control_font = None;
         self.shaped.clear();
         self.form_glyphs.clear();
+        self.canvas_drawer = None;
         self.init_buffer();
     }
 
@@ -1519,6 +1530,13 @@ impl PaintSink for Ksc0Sink {
         self.write_rect(mapped);
         self.op_count = self.op_count.saturating_add(1);
         true
+    }
+
+    fn draw_canvas_node(&mut self, node: NodeId, rect: PhysicalRect) -> bool {
+        if let Some(drawer) = self.canvas_drawer {
+            return drawer(node, rect, self);
+        }
+        false
     }
 
     fn begin_part(&mut self, node: NodeId, part: PaintPartKind) {

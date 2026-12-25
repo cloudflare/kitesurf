@@ -1,0 +1,6483 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Canvas 2D vector surface: state stack, paths, gradients, replay and bindings.
+
+use std::cell::{Cell, RefCell};
+use std::f64::consts::{PI, TAU};
+use std::rc::Rc;
+
+use markup5ever::LocalName;
+use rustc_hash::FxHashMap;
+use wave_dom::element::ReplacedData;
+use wave_dom::{Damage, NodeId};
+use wave_layout::geometry::PhysicalRect;
+use wave_paint::{ClipShape, GradientStop, PaintSink, Rgba8};
+use wind::error::JsError;
+use wind::host::HostHooks;
+use wind::value::Value;
+use wind::vm::{NativeFnPtr, Vm, get_element, set_element};
+
+use crate::dom_bindings::helpers::{
+    arg, arg_f64, arg_str, ctor_illegal, declare_hidden_proto, element_tag, f64_of, get_internal,
+    get_prop, global_value, hidden_proto, install_to_string_tag, make_plain_object,
+    make_plain_object_with_proto, set_internal, str_of, str_value, throw_dom_exception,
+};
+use crate::state::{
+    WaveWindState, install_accessor, install_ctor, install_method, make_js_array, make_proto,
+    type_error, with_state, with_state_mut,
+};
+use crate::traits::WaveElement;
+use crate::wind_interface;
+
+const IDENTITY: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+const DEFAULT_WIDTH: u32 = 300;
+const DEFAULT_HEIGHT: u32 = 150;
+const MAX_CANVAS_DIM: u32 = 4096;
+const MAX_SUBPIXEL_STEPS: usize = 64;
+const KAPPA: f64 = 0.552_284_749_830_793_4;
+
+thread_local! {
+    static CANVAS_STORE: RefCell<FxHashMap<u32, CanvasSurface>> = RefCell::new(FxHashMap::default());
+    static PATH2D_STORE: RefCell<FxHashMap<u32, CanvasPath>> = RefCell::new(FxHashMap::default());
+    static GRADIENT_STORE: RefCell<FxHashMap<u32, GradientData>> = RefCell::new(FxHashMap::default());
+    static GRADIENT_OBJECTS: RefCell<FxHashMap<u32, Value>> = RefCell::new(FxHashMap::default());
+    static PATTERN_STORE: RefCell<FxHashMap<u32, PatternData>> = RefCell::new(FxHashMap::default());
+    static PATTERN_OBJECTS: RefCell<FxHashMap<u32, Value>> = RefCell::new(FxHashMap::default());
+    static NEXT_ID: Cell<u32> = const { Cell::new(1) };
+}
+
+fn alloc_id() -> u32 {
+    NEXT_ID.with(|cell| {
+        let id = cell.get();
+        cell.set(id.wrapping_add(1).max(1));
+        id
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Public surface API used by canvas media and paint integration
+// ---------------------------------------------------------------------------
+
+/// Drops all per-canvas surfaces (called when a page is replaced).
+pub(crate) fn clear_all_canvases() {
+    CANVAS_STORE.with(|cell| cell.borrow_mut().clear());
+    PATH2D_STORE.with(|cell| cell.borrow_mut().clear());
+    GRADIENT_STORE.with(|cell| cell.borrow_mut().clear());
+    GRADIENT_OBJECTS.with(|cell| cell.borrow_mut().clear());
+    PATTERN_STORE.with(|cell| cell.borrow_mut().clear());
+    PATTERN_OBJECTS.with(|cell| cell.borrow_mut().clear());
+}
+
+/// True when a canvas has recorded vector operations.
+pub(crate) fn has_canvas_ops(node_raw: u32) -> bool {
+    CANVAS_STORE.with(|cell| {
+        cell.borrow()
+            .get(&node_raw)
+            .is_some_and(|surface| !surface.ops.is_empty())
+    })
+}
+
+/// Backing-store dimensions of a canvas, defaulting to the HTML defaults.
+pub(crate) fn canvas_dimensions(node_raw: u32) -> (u32, u32) {
+    CANVAS_STORE.with(|cell| {
+        cell.borrow()
+            .get(&node_raw)
+            .map_or((DEFAULT_WIDTH, DEFAULT_HEIGHT), |surface| {
+                (surface.width, surface.height)
+            })
+    })
+}
+
+fn ensure_surface(raw: u32, width: u32, height: u32) {
+    CANVAS_STORE.with(|cell| {
+        cell.borrow_mut()
+            .entry(raw)
+            .or_insert_with(|| CanvasSurface::new(width, height));
+    });
+}
+
+fn attr_dimension(node: NodeId, name: &str, default: u32) -> u32 {
+    attr_string_ro(node, name)
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .unwrap_or(default)
+}
+
+fn attr_string_ro(node: NodeId, name: &str) -> Option<String> {
+    let local = LocalName::from(name);
+    with_state(|state| {
+        state
+            .page
+            .get_attribute(node, &local)
+            .map(|(_, value)| value.to_owned())
+    })
+}
+
+/// Resets a canvas to a new backing-store size and default context state.
+pub(crate) fn reset_canvas_size(node: NodeId, width: u32, height: u32) {
+    let raw = node.raw();
+    CANVAS_STORE.with(|cell| {
+        cell.borrow_mut()
+            .insert(raw, CanvasSurface::new(width, height));
+    });
+    update_replaced_canvas(node, width, height);
+}
+
+fn update_replaced_canvas(node: NodeId, width: u32, height: u32) {
+    with_state_mut(|state| {
+        let unchanged = matches!(
+            state.page.doc.element(node).and_then(|el| el.replaced()),
+            Some(ReplacedData::Canvas { width: w, height: h, .. }) if *w == width && *h == height
+        );
+        if let Some(slot) = state.page.doc.replaced_mut(node) {
+            *slot = Some(Box::new(ReplacedData::Canvas {
+                canvas_id: node.raw(),
+                width,
+                height,
+            }));
+        }
+        if unchanged {
+            state.page.doc.mark_damage(Damage::PAINT);
+        } else {
+            state.page.doc.mark_node_dirty(node, false, true);
+            state
+                .page
+                .doc
+                .mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+            state.page.layout_dirty = true;
+        }
+        state.page.mark_mutated();
+    });
+}
+
+fn mark_canvas_mutated() {
+    with_state_mut(|state| {
+        state.page.doc.mark_damage(Damage::PAINT);
+        state.page.mark_mutated();
+    });
+}
+
+/// Creates the cached 2D context object for a canvas element.
+pub(crate) fn canvas_context_new(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    canvas: Value,
+    node: NodeId,
+) -> Value {
+    let width = attr_dimension(node, "width", DEFAULT_WIDTH);
+    let height = attr_dimension(node, "height", DEFAULT_HEIGHT);
+    ensure_surface(node.raw(), width, height);
+    let stale = CANVAS_STORE.with(|cell| {
+        cell.borrow()
+            .get(&node.raw())
+            .is_some_and(|surface| surface.width != width || surface.height != height)
+    });
+    if stale {
+        reset_canvas_size(node, width, height);
+    } else {
+        update_replaced_canvas(node, width, height);
+    }
+    let proto = hidden_proto(vm, "__ks_canvas_ctx_proto");
+    let ctx = make_plain_object_with_proto(vm, host, proto, &[]);
+    set_internal(vm, host, ctx, "__ks_ctx_node", Value::from_u32(node.raw()));
+    set_internal(vm, host, ctx, "__ks_canvas", canvas);
+    ctx
+}
+
+fn read_context_raw(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+) -> Result<u32, JsError> {
+    let node = get_internal(vm, host, this, "__ks_ctx_node")
+        .ok_or_else(|| type_error("Illegal invocation"))?;
+    Ok(f64_of(vm, host, node).max(0.0) as u32)
+}
+
+fn with_surface_mut<R>(raw: u32, f: impl FnOnce(&mut CanvasSurface) -> R) -> R {
+    CANVAS_STORE.with(|cell| {
+        let mut map = cell.borrow_mut();
+        let surface = map
+            .entry(raw)
+            .or_insert_with(|| CanvasSurface::new(DEFAULT_WIDTH, DEFAULT_HEIGHT));
+        f(surface)
+    })
+}
+
+fn push_op(raw: u32, op: CanvasOp) {
+    with_surface_mut(raw, |surface| {
+        surface.ops.push(Rc::new(op));
+        surface.raster_cache = None;
+    });
+    mark_canvas_mutated();
+}
+
+// ---------------------------------------------------------------------------
+// Matrices, colors, path primitives and surface state
+// ---------------------------------------------------------------------------
+
+fn mul_mat(a: [f64; 6], b: [f64; 6]) -> [f64; 6] {
+    [
+        a[0] * b[0] + a[2] * b[1],
+        a[1] * b[0] + a[3] * b[1],
+        a[0] * b[2] + a[2] * b[3],
+        a[1] * b[2] + a[3] * b[3],
+        a[0] * b[4] + a[2] * b[5] + a[4],
+        a[1] * b[4] + a[3] * b[5] + a[5],
+    ]
+}
+
+fn apply_mat(m: [f64; 6], x: f64, y: f64) -> (f64, f64) {
+    (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
+}
+
+fn invert_mat(m: [f64; 6]) -> Option<[f64; 6]> {
+    let det = m[0] * m[3] - m[1] * m[2];
+    if !det.is_finite() || det.abs() < 1e-12 {
+        return None;
+    }
+    let inv = 1.0 / det;
+    let a = m[3] * inv;
+    let b = -m[1] * inv;
+    let c = -m[2] * inv;
+    let d = m[0] * inv;
+    let e = -(a * m[4] + c * m[5]);
+    let f = -(b * m[4] + d * m[5]);
+    Some([a, b, c, d, e, f])
+}
+
+fn mat_scale_factor(m: [f64; 6]) -> f64 {
+    let det = m[0] * m[3] - m[1] * m[2];
+    det.abs().sqrt()
+}
+
+fn parse_hex_color(hex: &str) -> Option<Rgba8> {
+    let bytes = hex.as_bytes();
+    let digit = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let pair =
+        |i: usize| -> Option<u8> { Some(digit(*bytes.get(i)?)? * 16 + digit(*bytes.get(i + 1)?)?) };
+    match bytes.len() {
+        3 | 4 => {
+            let r = digit(bytes[0])? * 17;
+            let g = digit(bytes[1])? * 17;
+            let b = digit(bytes[2])? * 17;
+            let a = if bytes.len() == 4 {
+                digit(bytes[3])? * 17
+            } else {
+                255
+            };
+            Some(Rgba8::new(r, g, b, a))
+        }
+        6 | 8 => {
+            let r = pair(0)?;
+            let g = pair(2)?;
+            let b = pair(4)?;
+            let a = if bytes.len() == 8 { pair(6)? } else { 255 };
+            Some(Rgba8::new(r, g, b, a))
+        }
+        _ => None,
+    }
+}
+
+fn parse_rgb_channel(token: &str) -> Option<f64> {
+    if let Some(percent) = token.strip_suffix('%') {
+        let value = percent.trim().parse::<f64>().ok()?;
+        return Some((value * 2.55).clamp(0.0, 255.0));
+    }
+    Some(token.parse::<f64>().ok()?.clamp(0.0, 255.0))
+}
+
+fn parse_alpha_token(token: &str) -> Option<f64> {
+    if let Some(percent) = token.strip_suffix('%') {
+        let value = percent.trim().parse::<f64>().ok()?;
+        return Some((value / 100.0).clamp(0.0, 1.0));
+    }
+    Some(token.parse::<f64>().ok()?.clamp(0.0, 1.0))
+}
+
+fn parse_ratio_token(token: &str) -> Option<f64> {
+    if let Some(percent) = token.strip_suffix('%') {
+        let value = percent.trim().parse::<f64>().ok()?;
+        return Some((value / 100.0).clamp(0.0, 1.0));
+    }
+    Some((token.parse::<f64>().ok()? / 100.0).clamp(0.0, 1.0))
+}
+
+fn parse_hue_token(token: &str) -> Option<f64> {
+    let lower = token.to_ascii_lowercase();
+    let (number, factor) = if let Some(v) = lower.strip_suffix("deg") {
+        (v, 1.0)
+    } else if let Some(v) = lower.strip_suffix("grad") {
+        (v, 0.9)
+    } else if let Some(v) = lower.strip_suffix("rad") {
+        (v, 180.0 / PI)
+    } else if let Some(v) = lower.strip_suffix("turn") {
+        (v, 360.0)
+    } else {
+        (lower.as_str(), 1.0)
+    };
+    Some(number.parse::<f64>().ok()? * factor)
+}
+
+fn hsl_to_rgb(hue: f64, sat: f64, light: f64) -> [u8; 3] {
+    let h = hue.rem_euclid(360.0) / 360.0;
+    let s = sat.clamp(0.0, 1.0);
+    let l = light.clamp(0.0, 1.0);
+    if s == 0.0 {
+        let v = (l * 255.0).round() as u8;
+        return [v, v, v];
+    }
+    let q = if l < 0.5 {
+        l * (1.0 + s)
+    } else {
+        l + s - l * s
+    };
+    let p = 2.0 * l - q;
+    let channel = |mut t: f64| -> f64 {
+        if t < 0.0 {
+            t += 1.0;
+        }
+        if t > 1.0 {
+            t -= 1.0;
+        }
+        if t < 1.0 / 6.0 {
+            return p + (q - p) * 6.0 * t;
+        }
+        if t < 0.5 {
+            return q;
+        }
+        if t < 2.0 / 3.0 {
+            return p + (q - p) * (2.0 / 3.0 - t) * 6.0;
+        }
+        p
+    };
+    let r = (channel(h + 1.0 / 3.0) * 255.0).round() as u8;
+    let g = (channel(h) * 255.0).round() as u8;
+    let b = (channel(h - 1.0 / 3.0) * 255.0).round() as u8;
+    [r, g, b]
+}
+
+fn named_color(name: &str) -> Option<Rgba8> {
+    match name {
+        "transparent" => Some(Rgba8::TRANSPARENT),
+        "black" => Some(Rgba8::new(0, 0, 0, 255)),
+        "white" => Some(Rgba8::new(255, 255, 255, 255)),
+        "red" => Some(Rgba8::new(255, 0, 0, 255)),
+        "green" => Some(Rgba8::new(0, 128, 0, 255)),
+        "blue" => Some(Rgba8::new(0, 0, 255, 255)),
+        "yellow" => Some(Rgba8::new(255, 255, 0, 255)),
+        "cyan" | "aqua" => Some(Rgba8::new(0, 255, 255, 255)),
+        "magenta" | "fuchsia" => Some(Rgba8::new(255, 0, 255, 255)),
+        "gray" | "grey" => Some(Rgba8::new(128, 128, 128, 255)),
+        "lightgray" | "lightgrey" | "silver" => Some(Rgba8::new(192, 192, 192, 255)),
+        "darkgray" | "darkgrey" => Some(Rgba8::new(169, 169, 169, 255)),
+        "dimgray" | "dimgrey" => Some(Rgba8::new(105, 105, 105, 255)),
+        "orange" => Some(Rgba8::new(255, 165, 0, 255)),
+        "purple" => Some(Rgba8::new(128, 0, 128, 255)),
+        "pink" => Some(Rgba8::new(255, 192, 203, 255)),
+        "brown" => Some(Rgba8::new(165, 42, 42, 255)),
+        "navy" => Some(Rgba8::new(0, 0, 128, 255)),
+        "teal" => Some(Rgba8::new(0, 128, 128, 255)),
+        "lime" => Some(Rgba8::new(0, 255, 0, 255)),
+        "olive" => Some(Rgba8::new(128, 128, 0, 255)),
+        "maroon" => Some(Rgba8::new(128, 0, 0, 255)),
+        "gold" => Some(Rgba8::new(255, 215, 0, 255)),
+        "indigo" => Some(Rgba8::new(75, 0, 130, 255)),
+        "violet" => Some(Rgba8::new(238, 130, 238, 255)),
+        "coral" => Some(Rgba8::new(255, 127, 80, 255)),
+        "tomato" => Some(Rgba8::new(255, 99, 71, 255)),
+        "crimson" => Some(Rgba8::new(220, 20, 60, 255)),
+        "salmon" => Some(Rgba8::new(250, 128, 114, 255)),
+        "firebrick" => Some(Rgba8::new(178, 34, 34, 255)),
+        "darkred" => Some(Rgba8::new(139, 0, 0, 255)),
+        "darkgreen" => Some(Rgba8::new(0, 100, 0, 255)),
+        "forestgreen" => Some(Rgba8::new(34, 139, 34, 255)),
+        "seagreen" => Some(Rgba8::new(46, 139, 87, 255)),
+        "lightgreen" => Some(Rgba8::new(144, 238, 144, 255)),
+        "darkblue" => Some(Rgba8::new(0, 0, 139, 255)),
+        "steelblue" => Some(Rgba8::new(70, 130, 180, 255)),
+        "dodgerblue" => Some(Rgba8::new(30, 144, 255, 255)),
+        "skyblue" => Some(Rgba8::new(135, 206, 235, 255)),
+        "lightblue" => Some(Rgba8::new(173, 216, 230, 255)),
+        "aliceblue" => Some(Rgba8::new(240, 248, 255, 255)),
+        "whitesmoke" => Some(Rgba8::new(245, 245, 245, 255)),
+        "gainsboro" => Some(Rgba8::new(220, 220, 220, 255)),
+        "slategray" | "slategrey" => Some(Rgba8::new(112, 128, 144, 255)),
+        "darkorange" => Some(Rgba8::new(255, 140, 0, 255)),
+        "orangered" => Some(Rgba8::new(255, 69, 0, 255)),
+        "beige" => Some(Rgba8::new(245, 245, 220, 255)),
+        "ivory" => Some(Rgba8::new(255, 255, 240, 255)),
+        "khaki" => Some(Rgba8::new(240, 230, 140, 255)),
+        "plum" => Some(Rgba8::new(221, 160, 221, 255)),
+        "orchid" => Some(Rgba8::new(218, 112, 214, 255)),
+        "turquoise" => Some(Rgba8::new(64, 224, 208, 255)),
+        "chocolate" => Some(Rgba8::new(210, 105, 30, 255)),
+        "sienna" => Some(Rgba8::new(160, 82, 45, 255)),
+        "peru" => Some(Rgba8::new(205, 133, 63, 255)),
+        "tan" => Some(Rgba8::new(210, 180, 140, 255)),
+        "rebeccapurple" => Some(Rgba8::new(102, 51, 153, 255)),
+        _ => None,
+    }
+}
+
+fn parse_css_color(input: &str) -> Option<Rgba8> {
+    let text = input.trim().to_ascii_lowercase();
+    if text.is_empty() {
+        return None;
+    }
+    if let Some(hex) = text.strip_prefix('#') {
+        return parse_hex_color(hex);
+    }
+    let (kind, inner) = if let Some(rest) = text.strip_prefix("rgba(") {
+        ("rgba", rest.strip_suffix(')')?)
+    } else if let Some(rest) = text.strip_prefix("rgb(") {
+        ("rgba", rest.strip_suffix(')')?)
+    } else if let Some(rest) = text.strip_prefix("hsla(") {
+        ("hsla", rest.strip_suffix(')')?)
+    } else if let Some(rest) = text.strip_prefix("hsl(") {
+        ("hsla", rest.strip_suffix(')')?)
+    } else {
+        return named_color(&text);
+    };
+    let tokens: Vec<&str> = inner
+        .split(|c: char| c.is_whitespace() || c == ',' || c == '/')
+        .filter(|token| !token.is_empty())
+        .collect();
+    if tokens.len() < 3 || tokens.len() > 4 {
+        return None;
+    }
+    let alpha = match tokens.get(3) {
+        Some(token) => (parse_alpha_token(token)? * 255.0).round() as u8,
+        None => 255,
+    };
+    if kind == "rgba" {
+        let r = parse_rgb_channel(tokens[0])?.round() as u8;
+        let g = parse_rgb_channel(tokens[1])?.round() as u8;
+        let b = parse_rgb_channel(tokens[2])?.round() as u8;
+        return Some(Rgba8::new(r, g, b, alpha));
+    }
+    let hue = parse_hue_token(tokens[0])?;
+    let sat = parse_ratio_token(tokens[1])?;
+    let light = parse_ratio_token(tokens[2])?;
+    let [r, g, b] = hsl_to_rgb(hue, sat, light);
+    Some(Rgba8::new(r, g, b, alpha))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FillRule {
+    NonZero,
+    EvenOdd,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CapKind {
+    Butt,
+    Round,
+    Square,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum JoinKind {
+    Miter,
+    Round,
+    Bevel,
+}
+
+#[derive(Clone, Debug)]
+enum StyleSpec {
+    Color { css: String, color: Rgba8 },
+    Gradient(u32),
+    Pattern(u32),
+}
+
+impl StyleSpec {
+    fn black() -> Self {
+        StyleSpec::Color {
+            css: "#000000".to_owned(),
+            color: Rgba8::BLACK,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct DrawState {
+    fill_style: StyleSpec,
+    stroke_style: StyleSpec,
+    line_width: f64,
+    line_cap: CapKind,
+    line_join: JoinKind,
+    miter_limit: f64,
+    line_dash: Vec<f64>,
+    line_dash_offset: f64,
+    global_alpha: f64,
+    global_composite_operation: String,
+    font: String,
+    text_align: String,
+    text_baseline: String,
+    direction: String,
+    shadow_blur: f64,
+    shadow_color: String,
+    shadow_offset_x: f64,
+    shadow_offset_y: f64,
+    image_smoothing_enabled: bool,
+    image_smoothing_quality: String,
+    filter: String,
+    letter_spacing: String,
+    word_spacing: String,
+    font_kerning: String,
+    font_stretch: String,
+    font_variant_caps: String,
+    text_rendering: String,
+    lang: String,
+    transform: [f64; 6],
+    clip_depth: usize,
+}
+
+impl Default for DrawState {
+    fn default() -> Self {
+        Self {
+            fill_style: StyleSpec::black(),
+            stroke_style: StyleSpec::black(),
+            line_width: 1.0,
+            line_cap: CapKind::Butt,
+            line_join: JoinKind::Miter,
+            miter_limit: 10.0,
+            line_dash: Vec::new(),
+            line_dash_offset: 0.0,
+            global_alpha: 1.0,
+            global_composite_operation: "source-over".to_owned(),
+            font: "10px sans-serif".to_owned(),
+            text_align: "start".to_owned(),
+            text_baseline: "alphabetic".to_owned(),
+            direction: "ltr".to_owned(),
+            shadow_blur: 0.0,
+            shadow_color: "rgba(0, 0, 0, 0)".to_owned(),
+            shadow_offset_x: 0.0,
+            shadow_offset_y: 0.0,
+            image_smoothing_enabled: true,
+            image_smoothing_quality: "low".to_owned(),
+            filter: "none".to_owned(),
+            letter_spacing: "0px".to_owned(),
+            word_spacing: "0px".to_owned(),
+            font_kerning: "auto".to_owned(),
+            font_stretch: "normal".to_owned(),
+            font_variant_caps: "normal".to_owned(),
+            text_rendering: "auto".to_owned(),
+            lang: String::new(),
+            transform: IDENTITY,
+            clip_depth: 0,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CanvasSurface {
+    width: u32,
+    height: u32,
+    state: DrawState,
+    stack: Vec<DrawState>,
+    path: CanvasPath,
+    ops: Vec<Rc<CanvasOp>>,
+    raster_cache: Option<Rc<Vec<u8>>>,
+    tainted: bool,
+}
+
+impl CanvasSurface {
+    fn new(width: u32, height: u32) -> Self {
+        Self {
+            width: width.min(MAX_CANVAS_DIM),
+            height: height.min(MAX_CANVAS_DIM),
+            state: DrawState::default(),
+            stack: Vec::new(),
+            path: CanvasPath::default(),
+            ops: Vec::new(),
+            raster_cache: None,
+            tainted: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum PathCmd {
+    MoveTo(f64, f64),
+    LineTo(f64, f64),
+    QuadTo(f64, f64, f64, f64),
+    CurveTo(f64, f64, f64, f64, f64, f64),
+    Close,
+}
+
+#[derive(Clone, Debug, Default)]
+struct CanvasPath {
+    cmds: Vec<PathCmd>,
+    cur: Option<(f64, f64)>,
+    subpath_start: Option<(f64, f64)>,
+    requires_move: bool,
+    last_cubic: Option<(f64, f64)>,
+    last_quad: Option<(f64, f64)>,
+}
+
+#[derive(Clone, Debug)]
+struct Contour {
+    points: Vec<(f64, f64)>,
+    closed: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum GradientKind {
+    Linear {
+        x0: f64,
+        y0: f64,
+        x1: f64,
+        y1: f64,
+    },
+    Radial {
+        x0: f64,
+        y0: f64,
+        r0: f64,
+        x1: f64,
+        y1: f64,
+        r1: f64,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct GradientData {
+    kind: GradientKind,
+    stops: Vec<GradientStop>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PatternSource {
+    Canvas { raw: u32, width: u32, height: u32 },
+    Image { hash: u64, width: u32, height: u32 },
+}
+
+#[derive(Clone, Debug)]
+struct PatternData {
+    source: PatternSource,
+    repeat: String,
+    transform: [f64; 6],
+}
+
+#[derive(Clone, Debug)]
+enum CanvasPaint {
+    Color(Rgba8),
+    Linear {
+        x0: f64,
+        y0: f64,
+        x1: f64,
+        y1: f64,
+        stops: Vec<GradientStop>,
+    },
+    Radial {
+        x0: f64,
+        y0: f64,
+        r0: f64,
+        x1: f64,
+        y1: f64,
+        r1: f64,
+        stops: Vec<GradientStop>,
+    },
+    Pattern {
+        source: PatternSource,
+        repeat: String,
+        transform: [f64; 6],
+        color: Rgba8,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ImageSource {
+    Canvas { raw: u32, width: u32, height: u32 },
+    Image { hash: u64, width: u32, height: u32 },
+}
+
+#[derive(Clone, Debug)]
+enum CanvasOp {
+    ClearRect {
+        ctm: [f64; 6],
+        rect: (f64, f64, f64, f64),
+    },
+    FillPath {
+        path: CanvasPath,
+        paint: CanvasPaint,
+        alpha: f32,
+        rule: FillRule,
+        paint_ctm: [f64; 6],
+    },
+    StrokePath {
+        outline: CanvasPath,
+        paint: CanvasPaint,
+        alpha: f32,
+        paint_ctm: [f64; 6],
+    },
+    PushClip {
+        path: CanvasPath,
+        rule: FillRule,
+    },
+    PopClip,
+    FillText {
+        text: String,
+        x: f64,
+        y: f64,
+        size: f64,
+        width: f64,
+        ctm: [f64; 6],
+        paint: CanvasPaint,
+        alpha: f32,
+    },
+    StrokeText {
+        text: String,
+        x: f64,
+        y: f64,
+        size: f64,
+        width: f64,
+        ctm: [f64; 6],
+        paint: CanvasPaint,
+        alpha: f32,
+    },
+    DrawImage {
+        ctm: [f64; 6],
+        dest: (f64, f64, f64, f64),
+        src: (f64, f64, f64, f64),
+        source: ImageSource,
+        alpha: f32,
+    },
+    PutImageData {
+        dx: i32,
+        dy: i32,
+        width: u32,
+        height: u32,
+        data: Vec<u8>,
+    },
+}
+
+impl CanvasPath {
+    fn push_move(&mut self, p: (f64, f64)) {
+        self.cmds.push(PathCmd::MoveTo(p.0, p.1));
+        self.cur = Some(p);
+        self.subpath_start = Some(p);
+        self.requires_move = false;
+        self.last_cubic = None;
+        self.last_quad = None;
+    }
+
+    fn push_line(&mut self, p: (f64, f64)) {
+        let Some(cur) = self.cur else {
+            self.push_move(p);
+            return;
+        };
+        if self.requires_move {
+            self.cmds.push(PathCmd::MoveTo(cur.0, cur.1));
+            self.subpath_start = Some(cur);
+            self.requires_move = false;
+        }
+        self.cmds.push(PathCmd::LineTo(p.0, p.1));
+        self.cur = Some(p);
+        self.last_cubic = None;
+        self.last_quad = None;
+    }
+
+    fn push_quad(&mut self, c: (f64, f64), p: (f64, f64)) {
+        if self.cur.is_none() {
+            self.push_move(c);
+        } else if self.requires_move {
+            let cur = self.cur.unwrap_or(c);
+            self.cmds.push(PathCmd::MoveTo(cur.0, cur.1));
+            self.subpath_start = Some(cur);
+            self.requires_move = false;
+        }
+        self.cmds.push(PathCmd::QuadTo(c.0, c.1, p.0, p.1));
+        self.cur = Some(p);
+        self.last_quad = Some(c);
+        self.last_cubic = None;
+    }
+
+    fn push_curve(&mut self, c1: (f64, f64), c2: (f64, f64), p: (f64, f64)) {
+        if self.cur.is_none() {
+            self.push_move(c1);
+        } else if self.requires_move {
+            let cur = self.cur.unwrap_or(c1);
+            self.cmds.push(PathCmd::MoveTo(cur.0, cur.1));
+            self.subpath_start = Some(cur);
+            self.requires_move = false;
+        }
+        self.cmds
+            .push(PathCmd::CurveTo(c1.0, c1.1, c2.0, c2.1, p.0, p.1));
+        self.cur = Some(p);
+        self.last_cubic = Some(c2);
+        self.last_quad = None;
+    }
+
+    fn close(&mut self) {
+        let Some(start) = self.subpath_start else {
+            self.requires_move = true;
+            return;
+        };
+        if self.cur.is_some() {
+            self.cmds.push(PathCmd::Close);
+            self.cur = Some(start);
+        }
+        self.requires_move = true;
+        self.subpath_start = None;
+        self.last_cubic = None;
+        self.last_quad = None;
+    }
+
+    fn move_to(&mut self, x: f64, y: f64, m: [f64; 6]) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        self.push_move(apply_mat(m, x, y));
+    }
+
+    fn line_to(&mut self, x: f64, y: f64, m: [f64; 6]) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        self.push_line(apply_mat(m, x, y));
+    }
+
+    fn quad_to(&mut self, cx: f64, cy: f64, x: f64, y: f64, m: [f64; 6]) {
+        if ![cx, cy, x, y].iter().all(|v| v.is_finite()) {
+            return;
+        }
+        self.push_quad(apply_mat(m, cx, cy), apply_mat(m, x, y));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn curve_to(&mut self, c1x: f64, c1y: f64, c2x: f64, c2y: f64, x: f64, y: f64, m: [f64; 6]) {
+        if ![c1x, c1y, c2x, c2y, x, y].iter().all(|v| v.is_finite()) {
+            return;
+        }
+        self.push_curve(
+            apply_mat(m, c1x, c1y),
+            apply_mat(m, c2x, c2y),
+            apply_mat(m, x, y),
+        );
+    }
+
+    fn rect(&mut self, x: f64, y: f64, w: f64, h: f64, m: [f64; 6]) {
+        if ![x, y, w, h].iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let p0 = apply_mat(m, x, y);
+        let p1 = apply_mat(m, x + w, y);
+        let p2 = apply_mat(m, x + w, y + h);
+        let p3 = apply_mat(m, x, y + h);
+        self.push_move(p0);
+        self.push_line(p1);
+        self.push_line(p2);
+        self.push_line(p3);
+        self.close();
+    }
+
+    fn round_rect(&mut self, x: f64, y: f64, w: f64, h: f64, radii: [(f64, f64); 4], m: [f64; 6]) {
+        if ![x, y, w, h].iter().all(|v| v.is_finite()) || w == 0.0 || h == 0.0 {
+            return;
+        }
+        let (x0, x1) = if w > 0.0 { (x, x + w) } else { (x + w, x) };
+        let (y0, y1) = if h > 0.0 { (y, y + h) } else { (y + h, y) };
+        let width = x1 - x0;
+        let height = y1 - y0;
+        let mut r = radii;
+        for pair in &mut r {
+            pair.0 = pair.0.max(0.0);
+            pair.1 = pair.1.max(0.0);
+        }
+        let max_x = (r[0].0 + r[1].0)
+            .max(r[1].0 + r[2].0)
+            .max(r[2].0 + r[3].0)
+            .max(r[3].0 + r[0].0);
+        let max_y = (r[0].1 + r[1].1)
+            .max(r[1].1 + r[2].1)
+            .max(r[2].1 + r[3].1)
+            .max(r[3].1 + r[0].1);
+        let scale_x = if max_x > width && max_x > 1e-12 {
+            width / max_x
+        } else {
+            1.0
+        };
+        let scale_y = if max_y > height && max_y > 1e-12 {
+            height / max_y
+        } else {
+            1.0
+        };
+        let scale = scale_x.min(scale_y);
+        for pair in &mut r {
+            pair.0 *= scale;
+            pair.1 *= scale;
+        }
+        self.push_move(apply_mat(m, x0 + r[0].0, y0));
+        self.push_line(apply_mat(m, x1 - r[1].0, y0));
+        self.arc_into(
+            x1 - r[1].0,
+            y0 + r[1].1,
+            r[1].0,
+            r[1].1,
+            0.0,
+            -PI / 2.0,
+            PI / 2.0,
+            m,
+            false,
+        );
+        self.push_line(apply_mat(m, x1, y1 - r[2].1));
+        self.arc_into(
+            x1 - r[2].0,
+            y1 - r[2].1,
+            r[2].0,
+            r[2].1,
+            0.0,
+            0.0,
+            PI / 2.0,
+            m,
+            false,
+        );
+        self.push_line(apply_mat(m, x0 + r[3].0, y1));
+        self.arc_into(
+            x0 + r[3].0,
+            y1 - r[3].1,
+            r[3].0,
+            r[3].1,
+            0.0,
+            PI / 2.0,
+            PI / 2.0,
+            m,
+            false,
+        );
+        self.push_line(apply_mat(m, x0, y0 + r[0].1));
+        self.arc_into(
+            x0 + r[0].0,
+            y0 + r[0].1,
+            r[0].0,
+            r[0].1,
+            0.0,
+            PI,
+            PI / 2.0,
+            m,
+            false,
+        );
+        self.close();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ellipse_arc(
+        &mut self,
+        cx: f64,
+        cy: f64,
+        rx: f64,
+        ry: f64,
+        rotation: f64,
+        start: f64,
+        end: f64,
+        ccw: bool,
+        m: [f64; 6],
+    ) {
+        if ![cx, cy, rx, ry, rotation, start, end]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            return;
+        }
+        if rx <= 0.0 || ry <= 0.0 {
+            let p = apply_mat(m, cx, cy);
+            if self.cur.is_none() {
+                self.push_move(p);
+            } else {
+                self.push_line(p);
+            }
+            return;
+        }
+        let delta = normalize_arc_delta(start, end, ccw);
+        let (sx, sy) = ellipse_point(cx, cy, rx, ry, rotation, start);
+        let start_pt = apply_mat(m, sx, sy);
+        if self.cur.is_none() {
+            self.push_move(start_pt);
+        } else {
+            self.push_line(start_pt);
+        }
+        if delta.abs() < 1e-9 {
+            return;
+        }
+        self.arc_into(cx, cy, rx, ry, rotation, start, delta, m, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn arc_into(
+        &mut self,
+        cx: f64,
+        cy: f64,
+        rx: f64,
+        ry: f64,
+        rotation: f64,
+        start: f64,
+        delta: f64,
+        m: [f64; 6],
+        add_start: bool,
+    ) {
+        if add_start {
+            let (sx, sy) = ellipse_point(cx, cy, rx, ry, rotation, start);
+            let sp = apply_mat(m, sx, sy);
+            if self.cur.is_none() {
+                self.push_move(sp);
+            } else {
+                self.push_line(sp);
+            }
+        }
+        let segments = (delta.abs() / (PI / 2.0)).ceil().max(1.0) as usize;
+        let step = delta / segments as f64;
+        for index in 0..segments {
+            let a0 = start + step * index as f64;
+            let a1 = start + step * (index + 1) as f64;
+            let alpha = 4.0 / 3.0 * (step / 4.0).tan();
+            let p0 = ellipse_point(cx, cy, rx, ry, rotation, a0);
+            let p1 = ellipse_point(cx, cy, rx, ry, rotation, a1);
+            let t0 = ellipse_tangent(rx, ry, rotation, a0);
+            let t1 = ellipse_tangent(rx, ry, rotation, a1);
+            let c1 = apply_mat(m, p0.0 + alpha * t0.0, p0.1 + alpha * t0.1);
+            let c2 = apply_mat(m, p1.0 - alpha * t1.0, p1.1 - alpha * t1.1);
+            self.push_curve(c1, c2, apply_mat(m, p1.0, p1.1));
+        }
+        self.last_cubic = None;
+        self.last_quad = None;
+    }
+
+    fn arc_to(&mut self, x1: f64, y1: f64, x2: f64, y2: f64, r: f64, m: [f64; 6]) {
+        if ![x1, y1, x2, y2, r].iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let Some(cur) = self.cur else {
+            self.push_move(apply_mat(m, x1, y1));
+            return;
+        };
+        let Some(inv) = invert_mat(m) else {
+            return;
+        };
+        let p0 = apply_mat(inv, cur.0, cur.1);
+        let p1 = (x1, y1);
+        let p2 = (x2, y2);
+        if r <= 0.0 {
+            self.push_line(apply_mat(m, p1.0, p1.1));
+            return;
+        }
+        let v1 = (p0.0 - p1.0, p0.1 - p1.1);
+        let v2 = (p2.0 - p1.0, p2.1 - p1.1);
+        let l1 = (v1.0 * v1.0 + v1.1 * v1.1).sqrt();
+        let l2 = (v2.0 * v2.0 + v2.1 * v2.1).sqrt();
+        if l1 < 1e-9 || l2 < 1e-9 {
+            self.push_line(apply_mat(m, p1.0, p1.1));
+            return;
+        }
+        let v1n = (v1.0 / l1, v1.1 / l1);
+        let v2n = (v2.0 / l2, v2.1 / l2);
+        let cos_angle = (v1n.0 * v2n.0 + v1n.1 * v2n.1).clamp(-1.0, 1.0);
+        let angle = cos_angle.acos();
+        if angle < 1e-6 || (PI - angle).abs() < 1e-6 {
+            self.push_line(apply_mat(m, p1.0, p1.1));
+            return;
+        }
+        let dist = r / (angle / 2.0).tan();
+        let t1 = (p1.0 + v1n.0 * dist, p1.1 + v1n.1 * dist);
+        let t2 = (p1.0 + v2n.0 * dist, p1.1 + v2n.1 * dist);
+        let mut bisector = (v1n.0 + v2n.0, v1n.1 + v2n.1);
+        let blen = (bisector.0 * bisector.0 + bisector.1 * bisector.1).sqrt();
+        if blen < 1e-9 {
+            self.push_line(apply_mat(m, p1.0, p1.1));
+            return;
+        }
+        bisector = (bisector.0 / blen, bisector.1 / blen);
+        let center_dist = r / (angle / 2.0).sin();
+        let center = (
+            p1.0 + bisector.0 * center_dist,
+            p1.1 + bisector.1 * center_dist,
+        );
+        let a1 = (t1.1 - center.1).atan2(t1.0 - center.0);
+        let a2 = (t2.1 - center.1).atan2(t2.0 - center.0);
+        let mut delta = a2 - a1;
+        while delta > PI {
+            delta -= TAU;
+        }
+        while delta < -PI {
+            delta += TAU;
+        }
+        self.push_line(apply_mat(m, t1.0, t1.1));
+        self.arc_into(center.0, center.1, r, r, 0.0, a1, delta, m, false);
+    }
+
+    fn add_circle(&mut self, cx: f64, cy: f64, r: f64) {
+        if r <= 0.0 || !r.is_finite() {
+            return;
+        }
+        let k = KAPPA * r;
+        self.push_move((cx + r, cy));
+        self.push_curve((cx + r, cy - k), (cx + k, cy - r), (cx, cy - r));
+        self.push_curve((cx - k, cy - r), (cx - r, cy - k), (cx - r, cy));
+        self.push_curve((cx - r, cy + k), (cx - k, cy + r), (cx, cy + r));
+        self.push_curve((cx + k, cy + r), (cx + r, cy + k), (cx + r, cy));
+        self.close();
+    }
+
+    fn push_polygon(&mut self, points: &[(f64, f64)]) {
+        if points.len() < 3 {
+            return;
+        }
+        let mut area = 0.0;
+        for (index, &a) in points.iter().enumerate() {
+            let b = points[(index + 1) % points.len()];
+            area += a.0 * b.1 - b.0 * a.1;
+        }
+        if !area.is_finite() || area.abs() < 1e-12 {
+            return;
+        }
+        let ordered: Vec<(f64, f64)> = if area > 0.0 {
+            points.iter().rev().copied().collect()
+        } else {
+            points.to_vec()
+        };
+        self.push_move(ordered[0]);
+        for &point in ordered.iter().skip(1) {
+            self.cmds.push(PathCmd::LineTo(point.0, point.1));
+        }
+        self.cmds.push(PathCmd::Close);
+        self.cur = None;
+        self.subpath_start = None;
+        self.requires_move = true;
+        self.last_cubic = None;
+        self.last_quad = None;
+    }
+
+    fn append_path(&mut self, other: &CanvasPath, m: [f64; 6]) {
+        let mapped = other.transformed(m);
+        for cmd in &mapped.cmds {
+            self.cmds.push(cmd.clone());
+        }
+        self.cur = mapped.cur;
+        self.subpath_start = mapped.subpath_start;
+        self.requires_move = mapped.requires_move;
+        self.last_cubic = mapped.last_cubic;
+        self.last_quad = mapped.last_quad;
+    }
+
+    fn transformed(&self, m: [f64; 6]) -> CanvasPath {
+        let map = |x: f64, y: f64| apply_mat(m, x, y);
+        let mut cmds = Vec::with_capacity(self.cmds.len());
+        for cmd in &self.cmds {
+            let mapped = match *cmd {
+                PathCmd::MoveTo(x, y) => {
+                    let (nx, ny) = map(x, y);
+                    PathCmd::MoveTo(nx, ny)
+                }
+                PathCmd::LineTo(x, y) => {
+                    let (nx, ny) = map(x, y);
+                    PathCmd::LineTo(nx, ny)
+                }
+                PathCmd::QuadTo(cx, cy, x, y) => {
+                    let (c0, c1) = map(cx, cy);
+                    let (nx, ny) = map(x, y);
+                    PathCmd::QuadTo(c0, c1, nx, ny)
+                }
+                PathCmd::CurveTo(c1x, c1y, c2x, c2y, x, y) => {
+                    let (a0, a1) = map(c1x, c1y);
+                    let (b0, b1) = map(c2x, c2y);
+                    let (nx, ny) = map(x, y);
+                    PathCmd::CurveTo(a0, a1, b0, b1, nx, ny)
+                }
+                PathCmd::Close => PathCmd::Close,
+            };
+            cmds.push(mapped);
+        }
+        CanvasPath {
+            cmds,
+            cur: self.cur.map(|p| map(p.0, p.1)),
+            subpath_start: self.subpath_start.map(|p| map(p.0, p.1)),
+            requires_move: self.requires_move,
+            last_cubic: self.last_cubic.map(|p| map(p.0, p.1)),
+            last_quad: self.last_quad.map(|p| map(p.0, p.1)),
+        }
+    }
+
+    fn bounds(&self) -> Option<(f64, f64, f64, f64)> {
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        let mut add = |x: f64, y: f64| {
+            if x.is_finite() && y.is_finite() {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        };
+        for cmd in &self.cmds {
+            match *cmd {
+                PathCmd::MoveTo(x, y) | PathCmd::LineTo(x, y) => add(x, y),
+                PathCmd::QuadTo(cx, cy, x, y) => {
+                    add(cx, cy);
+                    add(x, y);
+                }
+                PathCmd::CurveTo(c1x, c1y, c2x, c2y, x, y) => {
+                    add(c1x, c1y);
+                    add(c2x, c2y);
+                    add(x, y);
+                }
+                PathCmd::Close => {}
+            }
+        }
+        if min_x.is_finite() && min_y.is_finite() {
+            Some((min_x, min_y, max_x, max_y))
+        } else {
+            None
+        }
+    }
+
+    fn flatten(&self) -> Vec<Contour> {
+        let mut contours = Vec::new();
+        let mut points: Vec<(f64, f64)> = Vec::new();
+        let mut closed = false;
+        let mut pos = (0.0, 0.0);
+        for cmd in &self.cmds {
+            match *cmd {
+                PathCmd::MoveTo(x, y) => {
+                    flush_contour(&mut contours, &mut points, &mut closed);
+                    points.push((x, y));
+                    pos = (x, y);
+                }
+                PathCmd::LineTo(x, y) => {
+                    if points.is_empty() {
+                        points.push(pos);
+                    }
+                    points.push((x, y));
+                    pos = (x, y);
+                }
+                PathCmd::QuadTo(cx, cy, x, y) => {
+                    if points.is_empty() {
+                        points.push(pos);
+                    }
+                    sample_quad(&mut points, pos, (cx, cy), (x, y));
+                    pos = (x, y);
+                }
+                PathCmd::CurveTo(c1x, c1y, c2x, c2y, x, y) => {
+                    if points.is_empty() {
+                        points.push(pos);
+                    }
+                    let step_points = sample_cubic(pos, (c1x, c1y), (c2x, c2y), (x, y));
+                    points.extend(step_points);
+                    pos = (x, y);
+                }
+                PathCmd::Close => closed = true,
+            }
+        }
+        flush_contour(&mut contours, &mut points, &mut closed);
+        contours
+    }
+}
+
+impl CanvasPath {
+    fn parse_svg(data: &str) -> CanvasPath {
+        let tokens = tokenize_svg(data);
+        let mut path = CanvasPath::default();
+        let mut index = 0usize;
+        let mut cmd = ' ';
+        let mut cur = (0.0, 0.0);
+        let mut start = (0.0, 0.0);
+        let mut last_cubic: Option<(f64, f64)> = None;
+        let mut last_quad: Option<(f64, f64)> = None;
+        while index < tokens.len() {
+            if let SvgTok::Cmd(ch) = tokens[index] {
+                cmd = ch;
+                index += 1;
+                if ch == 'Z' || ch == 'z' {
+                    path.close();
+                    cur = start;
+                    last_cubic = None;
+                    last_quad = None;
+                    cmd = ' ';
+                    continue;
+                }
+            }
+            if cmd == ' ' {
+                index += 1;
+                continue;
+            }
+            let before = index;
+            process_svg_cmd(
+                &tokens,
+                &mut index,
+                &mut cmd,
+                &mut SvgState {
+                    path: &mut path,
+                    cur: &mut cur,
+                    start: &mut start,
+                    last_cubic: &mut last_cubic,
+                    last_quad: &mut last_quad,
+                },
+            );
+            if index == before {
+                index += 1;
+            }
+        }
+        path
+    }
+}
+
+struct SvgState<'a> {
+    path: &'a mut CanvasPath,
+    cur: &'a mut (f64, f64),
+    start: &'a mut (f64, f64),
+    last_cubic: &'a mut Option<(f64, f64)>,
+    last_quad: &'a mut Option<(f64, f64)>,
+}
+
+enum SvgTok {
+    Cmd(char),
+    Num(f64),
+}
+
+fn scan_svg_number(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        let ch = bytes[i] as char;
+        if ch.is_ascii_digit() || ch == '.' {
+            i += 1;
+            continue;
+        }
+        if ch == 'e' || ch == 'E' {
+            let has_next = i + 1 < bytes.len()
+                && (bytes[i + 1].is_ascii_digit() || matches!(bytes[i + 1] as char, '+' | '-'));
+            if has_next {
+                i += 1;
+                let sign = i < bytes.len() && matches!(bytes[i] as char, '+' | '-');
+                if sign {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        break;
+    }
+    i
+}
+
+fn tokenize_svg(data: &str) -> Vec<SvgTok> {
+    let bytes = data.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let c = bytes[i] as char;
+        if c.is_ascii_whitespace() || c == ',' {
+            i += 1;
+            continue;
+        }
+        if c.is_ascii_alphabetic() {
+            out.push(SvgTok::Cmd(c));
+            i += 1;
+            continue;
+        }
+        if c.is_ascii_digit() || matches!(c, '+' | '-' | '.') {
+            let start_i = i;
+            i = scan_svg_number(bytes, i).max(start_i + 1).min(data.len());
+            let slice = &data[start_i..i];
+            if let Ok(value) = slice.parse::<f64>() {
+                out.push(SvgTok::Num(value));
+            }
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn take_num(tokens: &[SvgTok], index: &mut usize) -> Option<f64> {
+    match tokens.get(*index) {
+        Some(SvgTok::Num(value)) => {
+            *index += 1;
+            Some(*value)
+        }
+        _ => None,
+    }
+}
+
+fn svg_signed(cmd: char) -> bool {
+    cmd.is_ascii_lowercase()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_svg_cmd(tokens: &[SvgTok], index: &mut usize, cmd: &mut char, state: &mut SvgState<'_>) {
+    let ch = *cmd;
+    let rel = svg_signed(ch);
+    let ox = if rel { state.cur.0 } else { 0.0 };
+    let oy = if rel { state.cur.1 } else { 0.0 };
+    match ch.to_ascii_uppercase() {
+        'M' => {
+            let Some(x) = take_num(tokens, index) else {
+                return;
+            };
+            let Some(y) = take_num(tokens, index) else {
+                return;
+            };
+            let p = (ox + x, oy + y);
+            state.path.push_move(p);
+            *state.cur = p;
+            *state.start = p;
+            *state.last_cubic = None;
+            *state.last_quad = None;
+            *cmd = if rel { 'l' } else { 'L' };
+        }
+        'L' => {
+            let Some(x) = take_num(tokens, index) else {
+                return;
+            };
+            let Some(y) = take_num(tokens, index) else {
+                return;
+            };
+            let p = (ox + x, oy + y);
+            state.path.push_line(p);
+            *state.cur = p;
+            *state.last_cubic = None;
+            *state.last_quad = None;
+        }
+        'H' => {
+            let Some(x) = take_num(tokens, index) else {
+                return;
+            };
+            let p = (if rel { state.cur.0 } else { 0.0 } + x, state.cur.1);
+            state.path.push_line(p);
+            *state.cur = p;
+            *state.last_cubic = None;
+            *state.last_quad = None;
+        }
+        'V' => {
+            let Some(y) = take_num(tokens, index) else {
+                return;
+            };
+            let p = (state.cur.0, if rel { state.cur.1 } else { 0.0 } + y);
+            state.path.push_line(p);
+            *state.cur = p;
+            *state.last_cubic = None;
+            *state.last_quad = None;
+        }
+        'C' => {
+            let Some(c1x) = take_num(tokens, index) else {
+                return;
+            };
+            let Some(c1y) = take_num(tokens, index) else {
+                return;
+            };
+            let Some(c2x) = take_num(tokens, index) else {
+                return;
+            };
+            let Some(c2y) = take_num(tokens, index) else {
+                return;
+            };
+            let Some(x) = take_num(tokens, index) else {
+                return;
+            };
+            let Some(y) = take_num(tokens, index) else {
+                return;
+            };
+            let c1 = (ox + c1x, oy + c1y);
+            let c2 = (ox + c2x, oy + c2y);
+            let p = (ox + x, oy + y);
+            state.path.push_curve(c1, c2, p);
+            *state.cur = p;
+            *state.last_cubic = Some(c2);
+            *state.last_quad = None;
+        }
+        'S' => {
+            let Some(c2x) = take_num(tokens, index) else {
+                return;
+            };
+            let Some(c2y) = take_num(tokens, index) else {
+                return;
+            };
+            let Some(x) = take_num(tokens, index) else {
+                return;
+            };
+            let Some(y) = take_num(tokens, index) else {
+                return;
+            };
+            let c1 = match *state.last_cubic {
+                Some((lx, ly)) => (2.0 * state.cur.0 - lx, 2.0 * state.cur.1 - ly),
+                None => *state.cur,
+            };
+            let c2 = (ox + c2x, oy + c2y);
+            let p = (ox + x, oy + y);
+            state.path.push_curve(c1, c2, p);
+            *state.cur = p;
+            *state.last_cubic = Some(c2);
+            *state.last_quad = None;
+        }
+        'Q' => {
+            let Some(cx) = take_num(tokens, index) else {
+                return;
+            };
+            let Some(cy) = take_num(tokens, index) else {
+                return;
+            };
+            let Some(x) = take_num(tokens, index) else {
+                return;
+            };
+            let Some(y) = take_num(tokens, index) else {
+                return;
+            };
+            let c = (ox + cx, oy + cy);
+            let p = (ox + x, oy + y);
+            state.path.push_quad(c, p);
+            *state.cur = p;
+            *state.last_quad = Some(c);
+            *state.last_cubic = None;
+        }
+        'T' => {
+            let Some(x) = take_num(tokens, index) else {
+                return;
+            };
+            let Some(y) = take_num(tokens, index) else {
+                return;
+            };
+            let c = match *state.last_quad {
+                Some((lx, ly)) => (2.0 * state.cur.0 - lx, 2.0 * state.cur.1 - ly),
+                None => *state.cur,
+            };
+            let p = (ox + x, oy + y);
+            state.path.push_quad(c, p);
+            *state.cur = p;
+            *state.last_quad = Some(c);
+            *state.last_cubic = None;
+        }
+        'A' => {
+            let Some(rx) = take_num(tokens, index) else {
+                return;
+            };
+            let Some(ry) = take_num(tokens, index) else {
+                return;
+            };
+            let Some(rot) = take_num(tokens, index) else {
+                return;
+            };
+            let Some(large) = take_num(tokens, index) else {
+                return;
+            };
+            let Some(sweep) = take_num(tokens, index) else {
+                return;
+            };
+            let Some(x) = take_num(tokens, index) else {
+                return;
+            };
+            let Some(y) = take_num(tokens, index) else {
+                return;
+            };
+            let from = *state.cur;
+            let to = (ox + x, oy + y);
+            svg_arc_to(
+                &mut *state.path,
+                from,
+                to,
+                rx,
+                ry,
+                rot,
+                large != 0.0,
+                sweep != 0.0,
+            );
+            *state.cur = to;
+            *state.last_cubic = None;
+            *state.last_quad = None;
+        }
+        'Z' => {
+            state.path.close();
+            *state.cur = *state.start;
+            *state.last_cubic = None;
+            *state.last_quad = None;
+            *cmd = ' ';
+        }
+        _ => {
+            *cmd = ' ';
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn svg_arc_to(
+    path: &mut CanvasPath,
+    from: (f64, f64),
+    to: (f64, f64),
+    rx: f64,
+    ry: f64,
+    rotation_deg: f64,
+    large_arc: bool,
+    sweep: bool,
+) {
+    if (from.0 - to.0).abs() < 1e-12 && (from.1 - to.1).abs() < 1e-12 {
+        return;
+    }
+    if rx == 0.0 || ry == 0.0 || !rx.is_finite() || !ry.is_finite() {
+        path.push_line(to);
+        return;
+    }
+    let rx = rx.abs();
+    let ry = ry.abs();
+    let phi = rotation_deg.to_radians();
+    let (sin_p, cos_p) = phi.sin_cos();
+    let dx = (from.0 - to.0) / 2.0;
+    let dy = (from.1 - to.1) / 2.0;
+    let x1p = cos_p * dx + sin_p * dy;
+    let y1p = -sin_p * dx + cos_p * dy;
+    let mut rx2 = rx * rx;
+    let mut ry2 = ry * ry;
+    let lambda = x1p * x1p / rx2 + y1p * y1p / ry2;
+    if lambda > 1.0 {
+        let scale = lambda.sqrt();
+        rx2 *= scale * scale;
+        ry2 *= scale * scale;
+    }
+    let effective_rx = rx2.sqrt();
+    let effective_ry = ry2.sqrt();
+    let num = rx2 * ry2 - rx2 * y1p * y1p - ry2 * x1p * x1p;
+    let den = rx2 * y1p * y1p + ry2 * x1p * x1p;
+    let sign = if large_arc != sweep { 1.0 } else { -1.0 };
+    let coef = if den.abs() < 1e-12 {
+        0.0
+    } else {
+        sign * (num.max(0.0) / den).sqrt()
+    };
+    let cxp = coef * effective_rx * y1p / effective_ry;
+    let cyp = -coef * effective_ry * x1p / effective_rx;
+    let cx = cos_p * cxp - sin_p * cyp + (from.0 + to.0) / 2.0;
+    let cy = sin_p * cxp + cos_p * cyp + (from.1 + to.1) / 2.0;
+    let ux = (x1p - cxp) / effective_rx;
+    let uy = (y1p - cyp) / effective_ry;
+    let vx = (-x1p - cxp) / effective_rx;
+    let vy = (-y1p - cyp) / effective_ry;
+    let theta1 = uy.atan2(ux);
+    let mut delta = (ux * vy - uy * vx).atan2(ux * vx + uy * vy);
+    if !sweep && delta > 0.0 {
+        delta -= TAU;
+    }
+    if sweep && delta < 0.0 {
+        delta += TAU;
+    }
+    path.arc_into(
+        cx,
+        cy,
+        effective_rx,
+        effective_ry,
+        phi,
+        theta1,
+        delta,
+        IDENTITY,
+        false,
+    );
+}
+
+fn normalize_arc_delta(start: f64, end: f64, ccw: bool) -> f64 {
+    let raw = end - start;
+    if raw == 0.0 {
+        return 0.0;
+    }
+    let reduced = raw.rem_euclid(TAU);
+    if ccw {
+        if reduced == 0.0 { -TAU } else { reduced - TAU }
+    } else if reduced == 0.0 {
+        TAU
+    } else {
+        reduced
+    }
+}
+
+fn ellipse_point(cx: f64, cy: f64, rx: f64, ry: f64, rotation: f64, angle: f64) -> (f64, f64) {
+    let (sin_a, cos_a) = angle.sin_cos();
+    let (sin_r, cos_r) = rotation.sin_cos();
+    let x = rx * cos_a;
+    let y = ry * sin_a;
+    (cx + x * cos_r - y * sin_r, cy + x * sin_r + y * cos_r)
+}
+
+fn ellipse_tangent(rx: f64, ry: f64, rotation: f64, angle: f64) -> (f64, f64) {
+    let (sin_a, cos_a) = angle.sin_cos();
+    let (sin_r, cos_r) = rotation.sin_cos();
+    let dx = -rx * sin_a;
+    let dy = ry * cos_a;
+    (dx * cos_r - dy * sin_r, dx * sin_r + dy * cos_r)
+}
+
+fn flush_contour(contours: &mut Vec<Contour>, points: &mut Vec<(f64, f64)>, closed: &mut bool) {
+    if points.len() > 1 {
+        contours.push(Contour {
+            points: std::mem::take(points),
+            closed: *closed,
+        });
+    } else {
+        points.clear();
+    }
+    *closed = false;
+}
+
+fn sample_quad(out: &mut Vec<(f64, f64)>, p0: (f64, f64), c: (f64, f64), p1: (f64, f64)) {
+    let est = dist(p0, c) + dist(c, p1);
+    let steps = ((est / 3.0).ceil() as usize).clamp(4, MAX_SUBPIXEL_STEPS);
+    for index in 1..=steps {
+        let t = index as f64 / steps as f64;
+        let mt = 1.0 - t;
+        let x = mt * mt * p0.0 + 2.0 * mt * t * c.0 + t * t * p1.0;
+        let y = mt * mt * p0.1 + 2.0 * mt * t * c.1 + t * t * p1.1;
+        out.push((x, y));
+    }
+}
+
+fn sample_cubic(p0: (f64, f64), c1: (f64, f64), c2: (f64, f64), p1: (f64, f64)) -> Vec<(f64, f64)> {
+    let est = dist(p0, c1) + dist(c1, c2) + dist(c2, p1);
+    let steps = ((est / 3.0).ceil() as usize).clamp(6, MAX_SUBPIXEL_STEPS);
+    let mut out = Vec::with_capacity(steps);
+    for index in 1..=steps {
+        let t = index as f64 / steps as f64;
+        let mt = 1.0 - t;
+        let a = mt * mt * mt;
+        let b = 3.0 * mt * mt * t;
+        let c = 3.0 * mt * t * t;
+        let d = t * t * t;
+        out.push((
+            a * p0.0 + b * c1.0 + c * c2.0 + d * p1.0,
+            a * p0.1 + b * c1.1 + c * c2.1 + d * p1.1,
+        ));
+    }
+    out
+}
+
+fn dist(a: (f64, f64), b: (f64, f64)) -> f64 {
+    ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt()
+}
+
+fn resolve_paint(style: &StyleSpec) -> CanvasPaint {
+    match style {
+        StyleSpec::Color { color, .. } => CanvasPaint::Color(*color),
+        StyleSpec::Gradient(id) => GRADIENT_STORE.with(|cell| {
+            let Some(data) = cell.borrow().get(id).cloned() else {
+                return CanvasPaint::Color(Rgba8::TRANSPARENT);
+            };
+            match data.kind {
+                GradientKind::Linear { x0, y0, x1, y1 } => CanvasPaint::Linear {
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    stops: data.stops,
+                },
+                GradientKind::Radial {
+                    x0,
+                    y0,
+                    r0,
+                    x1,
+                    y1,
+                    r1,
+                } => CanvasPaint::Radial {
+                    x0,
+                    y0,
+                    r0,
+                    x1,
+                    y1,
+                    r1,
+                    stops: data.stops,
+                },
+            }
+        }),
+        StyleSpec::Pattern(id) => PATTERN_STORE.with(|cell| {
+            let Some(data) = cell.borrow().get(id).cloned() else {
+                return CanvasPaint::Color(Rgba8::TRANSPARENT);
+            };
+            CanvasPaint::Pattern {
+                source: data.source,
+                repeat: data.repeat,
+                transform: data.transform,
+                color: Rgba8::TRANSPARENT,
+            }
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stroke expansion for caps, joins, miters and dashes
+// ---------------------------------------------------------------------------
+
+fn clean_points(points: &[(f64, f64)], closed: bool) -> Vec<(f64, f64)> {
+    let mut out: Vec<(f64, f64)> = Vec::with_capacity(points.len());
+    for &point in points {
+        if let Some(last) = out.last()
+            && dist(*last, point) < 1e-9
+        {
+            continue;
+        }
+        out.push(point);
+    }
+    if closed && out.len() > 1 && dist(out[0], *out.last().unwrap_or(&out[0])) < 1e-9 {
+        out.pop();
+    }
+    out
+}
+
+fn unit_vec(a: (f64, f64), b: (f64, f64)) -> Option<(f64, f64)> {
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 1e-12 || !len.is_finite() {
+        return None;
+    }
+    Some((dx / len, dy / len))
+}
+
+fn dashed_pieces(
+    points: &[(f64, f64)],
+    closed: bool,
+    pattern: &[f64],
+    offset: f64,
+) -> Vec<Vec<(f64, f64)>> {
+    let mut pts = points.to_vec();
+    if closed && pts.len() >= 2 {
+        let first = pts[0];
+        pts.push(first);
+    }
+    let mut pat: Vec<f64> = pattern
+        .iter()
+        .copied()
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .collect();
+    if pat.is_empty() || pat.iter().all(|value| *value == 0.0) {
+        return vec![pts];
+    }
+    if !pat.len().is_multiple_of(2) {
+        let clone = pat.clone();
+        pat.extend(clone);
+    }
+    let period: f64 = pat.iter().sum();
+    if !period.is_finite() || period <= 0.0 {
+        return vec![pts];
+    }
+    let mut phase = if offset.is_finite() {
+        offset.rem_euclid(period)
+    } else {
+        0.0
+    };
+    let mut index = 0usize;
+    while phase > 0.0 && phase >= pat[index] {
+        phase -= pat[index];
+        index = (index + 1) % pat.len();
+    }
+    let mut remaining = pat[index] - phase;
+    let mut on = index.is_multiple_of(2);
+    let mut pieces = Vec::new();
+    let mut current: Vec<(f64, f64)> = Vec::new();
+    if on && !pts.is_empty() {
+        current.push(pts[0]);
+    }
+    for pair in pts.windows(2) {
+        let mut a = pair[0];
+        let b = pair[1];
+        let mut seg_len = dist(a, b);
+        let Some(dir) = unit_vec(a, b) else {
+            continue;
+        };
+        while seg_len > 1e-12 {
+            let take = remaining.min(seg_len);
+            let next = (a.0 + dir.0 * take, a.1 + dir.1 * take);
+            if on {
+                current.push(next);
+            }
+            a = next;
+            seg_len -= take;
+            remaining -= take;
+            if remaining > 1e-12 {
+                continue;
+            }
+            if on && current.len() > 1 {
+                pieces.push(std::mem::take(&mut current));
+            } else {
+                current.clear();
+            }
+            index = (index + 1) % pat.len();
+            on = index.is_multiple_of(2);
+            remaining = pat[index];
+            if on {
+                current.push(a);
+            }
+        }
+    }
+    if on && current.len() > 1 {
+        pieces.push(current);
+    }
+    pieces
+}
+
+fn add_cap(
+    outline: &mut CanvasPath,
+    p: (f64, f64),
+    dir: (f64, f64),
+    cap: CapKind,
+    offset: f64,
+    start: bool,
+) {
+    match cap {
+        CapKind::Butt => {}
+        CapKind::Round => outline.add_circle(p.0, p.1, offset),
+        CapKind::Square => {
+            let sign = if start { -1.0 } else { 1.0 };
+            let ext = (dir.0 * offset * sign, dir.1 * offset * sign);
+            let normal = (-dir.1 * offset, dir.0 * offset);
+            outline.push_polygon(&[
+                (p.0 + normal.0, p.1 + normal.1),
+                (p.0 + normal.0 + ext.0, p.1 + normal.1 + ext.1),
+                (p.0 - normal.0 + ext.0, p.1 - normal.1 + ext.1),
+                (p.0 - normal.0, p.1 - normal.1),
+            ]);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stroke_polyline(
+    outline: &mut CanvasPath,
+    points: &[(f64, f64)],
+    closed: bool,
+    cap: CapKind,
+    join: JoinKind,
+    miter_limit: f64,
+    offset: f64,
+) {
+    let count = points.len();
+    if count < 2 {
+        return;
+    }
+    let seg_count = if closed { count } else { count - 1 };
+    for (index, &a) in points.iter().enumerate().take(seg_count) {
+        let b = points[(index + 1) % count];
+        let Some((dx, dy)) = unit_vec(a, b) else {
+            continue;
+        };
+        let nx = -dy * offset;
+        let ny = dx * offset;
+        outline.push_polygon(&[
+            (a.0 + nx, a.1 + ny),
+            (b.0 + nx, b.1 + ny),
+            (b.0 - nx, b.1 - ny),
+            (a.0 - nx, a.1 - ny),
+        ]);
+    }
+    let join_start = if closed { 0 } else { 1 };
+    let join_end = if closed { count } else { count - 1 };
+    for (step, &v) in points[join_start..join_end].iter().enumerate() {
+        let index = join_start + step;
+        let prev = points[(index + count - 1) % count];
+        let next = points[(index + 1) % count];
+        let (Some(d0), Some(d1)) = (unit_vec(prev, v), unit_vec(v, next)) else {
+            continue;
+        };
+        let cross = d0.0 * d1.1 - d0.1 * d1.0;
+        if cross.abs() < 1e-9 {
+            if join == JoinKind::Round {
+                outline.add_circle(v.0, v.1, offset);
+            }
+            continue;
+        }
+        let u0 = (-d0.1, d0.0);
+        let u1 = (-d1.1, d1.0);
+        let side = if cross > 0.0 { -1.0 } else { 1.0 };
+        let a = (v.0 + u0.0 * offset * side, v.1 + u0.1 * offset * side);
+        let b = (v.0 + u1.0 * offset * side, v.1 + u1.1 * offset * side);
+        if join == JoinKind::Round {
+            outline.add_circle(v.0, v.1, offset);
+            continue;
+        }
+        if join == JoinKind::Bevel {
+            outline.push_polygon(&[v, a, b]);
+            continue;
+        }
+        let t = ((b.0 - a.0) * d1.1 - (b.1 - a.1) * d1.0) / cross;
+        let miter = (a.0 + d0.0 * t, a.1 + d0.1 * t);
+        if t.is_finite() && dist(miter, v) <= miter_limit * offset + 1e-9 {
+            outline.push_polygon(&[v, a, miter, b]);
+        } else {
+            outline.push_polygon(&[v, a, b]);
+        }
+    }
+    if !closed && cap != CapKind::Butt {
+        if let Some(dir) = unit_vec(points[0], points[1]) {
+            add_cap(outline, points[0], dir, cap, offset, true);
+        }
+        if let Some(dir) = unit_vec(points[count - 2], points[count - 1]) {
+            add_cap(outline, points[count - 1], dir, cap, offset, false);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_stroke(
+    local_path: &CanvasPath,
+    ctm: [f64; 6],
+    width: f64,
+    cap: CapKind,
+    join: JoinKind,
+    miter_limit: f64,
+    dash: &[f64],
+    dash_offset: f64,
+) -> CanvasPath {
+    if !width.is_finite() || width <= 0.0 {
+        return CanvasPath::default();
+    }
+    let offset = width / 2.0;
+    let mut outline = CanvasPath::default();
+    for contour in local_path.flatten() {
+        let cleaned = clean_points(&contour.points, contour.closed);
+        if cleaned.len() < 2 {
+            continue;
+        }
+        if dash.is_empty() {
+            stroke_polyline(
+                &mut outline,
+                &cleaned,
+                contour.closed,
+                cap,
+                join,
+                miter_limit,
+                offset,
+            );
+            continue;
+        }
+        for piece in dashed_pieces(&cleaned, contour.closed, dash, dash_offset) {
+            stroke_polyline(&mut outline, &piece, false, cap, join, miter_limit, offset);
+        }
+    }
+    outline.transformed(ctm)
+}
+
+fn edge_contribution(prev: (f64, f64), point: (f64, f64), x: f64, y: f64) -> (i32, i32) {
+    let crosses = (prev.1 <= y && point.1 > y) || (point.1 <= y && prev.1 > y);
+    if !crosses {
+        return (0, 0);
+    }
+    let cross = (point.0 - prev.0) * (y - prev.1) - (point.1 - prev.1) * (x - prev.0);
+    if point.1 > prev.1 {
+        (i32::from(cross > 0.0), 1)
+    } else {
+        (-i32::from(cross < 0.0), 1)
+    }
+}
+
+fn point_in_contours(contours: &[Contour], x: f64, y: f64, rule: FillRule) -> bool {
+    let mut winding = 0i32;
+    let mut crossings = 0i32;
+    for contour in contours {
+        let points = &contour.points;
+        if points.len() < 2 {
+            continue;
+        }
+        let mut prev = *points.last().unwrap_or(&points[0]);
+        for &point in points {
+            let (wind, count) = edge_contribution(prev, point, x, y);
+            winding += wind;
+            crossings += count;
+            prev = point;
+        }
+    }
+    match rule {
+        FillRule::NonZero => winding != 0,
+        FillRule::EvenOdd => (crossings & 1) != 0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Vector replay into PaintSink
+// ---------------------------------------------------------------------------
+
+fn canvas_path_to_clip(path: &CanvasPath) -> ClipShape {
+    let mut bez = match ClipShape::Path(Default::default()) {
+        ClipShape::Path(path) => path,
+        _ => return ClipShape::Rect(PhysicalRect::default()),
+    };
+    for cmd in &path.cmds {
+        match *cmd {
+            PathCmd::MoveTo(x, y) => bez.move_to((x, y)),
+            PathCmd::LineTo(x, y) => bez.line_to((x, y)),
+            PathCmd::QuadTo(cx, cy, x, y) => bez.quad_to((cx, cy), (x, y)),
+            PathCmd::CurveTo(c1x, c1y, c2x, c2y, x, y) => {
+                bez.curve_to((c1x, c1y), (c2x, c2y), (x, y));
+            }
+            PathCmd::Close => bez.close_path(),
+        }
+    }
+    ClipShape::Path(bez)
+}
+
+fn bounds_rect(path: &CanvasPath) -> Option<PhysicalRect> {
+    let (min_x, min_y, max_x, max_y) = path.bounds()?;
+    Some(PhysicalRect {
+        x: min_x as f32,
+        y: min_y as f32,
+        width: (max_x - min_x).max(0.0) as f32,
+        height: (max_y - min_y).max(0.0) as f32,
+    })
+}
+
+fn primary_color(paint: &CanvasPaint, alpha: f32) -> Rgba8 {
+    match paint {
+        CanvasPaint::Color(color) => color.with_opacity(alpha),
+        CanvasPaint::Linear { stops, .. } | CanvasPaint::Radial { stops, .. } => stops
+            .first()
+            .map_or(Rgba8::TRANSPARENT, |stop| stop.color.with_opacity(alpha)),
+        CanvasPaint::Pattern { color, .. } => color.with_opacity(alpha),
+    }
+}
+
+fn replay_paint_fill(
+    path: &CanvasPath,
+    paint: &CanvasPaint,
+    alpha: f32,
+    paint_ctm: [f64; 6],
+    sink: &mut dyn PaintSink,
+) {
+    if path.cmds.is_empty() || alpha <= 0.0 {
+        return;
+    }
+    let Some(bbox) = bounds_rect(path) else {
+        return;
+    };
+    match paint {
+        CanvasPaint::Color(color) => {
+            let ClipShape::Path(bez) = canvas_path_to_clip(path) else {
+                return;
+            };
+            sink.fill_path(&bez, color.with_opacity(alpha));
+        }
+        CanvasPaint::Linear {
+            x0,
+            y0,
+            x1,
+            y1,
+            stops,
+        } => {
+            if stops.is_empty() {
+                return;
+            }
+            let (tx0, ty0) = apply_mat(paint_ctm, *x0, *y0);
+            let (tx1, ty1) = apply_mat(paint_ctm, *x1, *y1);
+            sink.push_clip(canvas_path_to_clip(path));
+            let layered = alpha < 1.0;
+            if layered {
+                sink.push_opacity(alpha);
+            }
+            sink.draw_linear_gradient(
+                bbox,
+                [tx0 as f32, ty0 as f32],
+                [tx1 as f32, ty1 as f32],
+                stops,
+            );
+            if layered {
+                sink.pop_opacity();
+            }
+            sink.pop_clip();
+        }
+        CanvasPaint::Radial {
+            x1, y1, r1, stops, ..
+        } => {
+            if stops.is_empty() {
+                return;
+            }
+            let (tx, ty) = apply_mat(paint_ctm, *x1, *y1);
+            let radius = (*r1 * mat_scale_factor(paint_ctm)).max(0.0) as f32;
+            sink.push_clip(canvas_path_to_clip(path));
+            let layered = alpha < 1.0;
+            if layered {
+                sink.push_opacity(alpha);
+            }
+            sink.draw_radial_gradient(bbox, [tx as f32, ty as f32], [radius, radius], stops);
+            if layered {
+                sink.pop_opacity();
+            }
+            sink.pop_clip();
+        }
+        CanvasPaint::Pattern { source, color, .. } => {
+            if let PatternSource::Image {
+                hash,
+                width,
+                height,
+            } = *source
+                && hash != 0
+                && width > 0
+                && height > 0
+            {
+                sink.push_clip(canvas_path_to_clip(path));
+                let tile = PhysicalRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: width as f32,
+                    height: height as f32,
+                };
+                if !sink.fill_image_repeat(bbox, tile, hash) {
+                    sink.draw_image_ref(bbox, hash);
+                }
+                sink.pop_clip();
+                return;
+            }
+            let ClipShape::Path(bez) = canvas_path_to_clip(path) else {
+                return;
+            };
+            sink.fill_path(&bez, color.with_opacity(alpha));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn replay_text(
+    text: &str,
+    x: f64,
+    y: f64,
+    size: f64,
+    width: f64,
+    ctm: [f64; 6],
+    paint: &CanvasPaint,
+    alpha: f32,
+    sink: &mut dyn PaintSink,
+) {
+    if text.is_empty() || alpha <= 0.0 || size <= 0.0 {
+        return;
+    }
+    let color = primary_color(paint, alpha);
+    let rect = PhysicalRect {
+        x: x as f32,
+        y: (y - size) as f32,
+        width: width.max(1.0) as f32,
+        height: size as f32,
+    };
+    sink.push_transform(ctm);
+    sink.draw_form_control_text(rect, text, color);
+    sink.pop_transform();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn replay_draw_image(
+    ctm: [f64; 6],
+    dest: (f64, f64, f64, f64),
+    src: (f64, f64, f64, f64),
+    source: ImageSource,
+    alpha: f32,
+    sink: &mut dyn PaintSink,
+    depth: u32,
+) {
+    let (dx, dy, dw, dh) = dest;
+    let (sx, sy, sw, sh) = src;
+    if dw == 0.0 || dh == 0.0 || sw == 0.0 || sh == 0.0 {
+        return;
+    }
+    let dest_rect = PhysicalRect {
+        x: dx.min(dx + dw) as f32,
+        y: dy.min(dy + dh) as f32,
+        width: dw.abs() as f32,
+        height: dh.abs() as f32,
+    };
+    match source {
+        ImageSource::Canvas { raw, width, height } => {
+            if depth >= 3 || width == 0 || height == 0 {
+                return;
+            }
+            sink.push_transform(ctm);
+            let layered = alpha < 1.0;
+            if layered {
+                sink.push_opacity(alpha);
+            }
+            sink.push_clip(ClipShape::Rect(dest_rect));
+            let local = [
+                dw / sw,
+                0.0,
+                0.0,
+                dh / sh,
+                dx - sx * dw / sw,
+                dy - sy * dh / sh,
+            ];
+            sink.push_transform(local);
+            replay_ops(raw, sink, depth + 1);
+            sink.pop_transform();
+            sink.pop_clip();
+            if layered {
+                sink.pop_opacity();
+            }
+            sink.pop_transform();
+        }
+        ImageSource::Image {
+            hash,
+            width,
+            height,
+        } => {
+            if hash == 0 || width == 0 || height == 0 {
+                return;
+            }
+            let scale_x = dw / sw;
+            let scale_y = dh / sh;
+            let full = PhysicalRect {
+                x: (dx - sx * scale_x) as f32,
+                y: (dy - sy * scale_y) as f32,
+                width: (width as f64 * scale_x.abs()) as f32,
+                height: (height as f64 * scale_y.abs()) as f32,
+            };
+            sink.push_transform(ctm);
+            let layered = alpha < 1.0;
+            if layered {
+                sink.push_opacity(alpha);
+            }
+            sink.push_clip(ClipShape::Rect(dest_rect));
+            sink.draw_image_ref(full, hash);
+            sink.pop_clip();
+            if layered {
+                sink.pop_opacity();
+            }
+            sink.pop_transform();
+        }
+    }
+}
+
+fn active_clip_depth(raw: u32) -> usize {
+    CANVAS_STORE.with(|cell| {
+        cell.borrow()
+            .get(&raw)
+            .map_or(0, |surface| surface.state.clip_depth)
+    })
+}
+
+fn replay_ops(raw: u32, sink: &mut dyn PaintSink, depth: u32) {
+    let count = CANVAS_STORE.with(|cell| {
+        cell.borrow()
+            .get(&raw)
+            .map_or(0, |surface| surface.ops.len())
+    });
+    for index in 0..count {
+        let op = CANVAS_STORE.with(|cell| {
+            cell.borrow()
+                .get(&raw)
+                .and_then(|surface| surface.ops.get(index).cloned())
+        });
+        let Some(op) = op else {
+            continue;
+        };
+        replay_op(&op, raw, sink, depth);
+    }
+    for _ in 0..active_clip_depth(raw) {
+        sink.pop_clip();
+    }
+}
+
+fn replay_op(op: &CanvasOp, owner_raw: u32, sink: &mut dyn PaintSink, depth: u32) {
+    match op {
+        CanvasOp::ClearRect { ctm, rect } => {
+            let (x, y, w, h) = *rect;
+            let (x0, y0) = apply_mat(*ctm, x, y);
+            let (x1, y1) = apply_mat(*ctm, x + w, y + h);
+            let (min_x, max_x) = (x0.min(x1), x0.max(x1));
+            let (min_y, max_y) = (y0.min(y1), y0.max(y1));
+            sink.fill_rect(
+                PhysicalRect {
+                    x: min_x as f32,
+                    y: min_y as f32,
+                    width: (max_x - min_x) as f32,
+                    height: (max_y - min_y) as f32,
+                },
+                Rgba8::WHITE,
+            );
+        }
+        CanvasOp::FillPath {
+            path,
+            paint,
+            alpha,
+            paint_ctm,
+            ..
+        } => replay_paint_fill(path, paint, *alpha, *paint_ctm, sink),
+        CanvasOp::StrokePath {
+            outline,
+            paint,
+            alpha,
+            paint_ctm,
+        } => replay_paint_fill(outline, paint, *alpha, *paint_ctm, sink),
+        CanvasOp::PushClip { path, .. } => {
+            if path.cmds.is_empty() {
+                sink.push_clip(ClipShape::Rect(PhysicalRect::default()));
+            } else {
+                sink.push_clip(canvas_path_to_clip(path));
+            }
+        }
+        CanvasOp::PopClip => sink.pop_clip(),
+        CanvasOp::FillText {
+            text,
+            x,
+            y,
+            size,
+            width,
+            ctm,
+            paint,
+            alpha,
+        }
+        | CanvasOp::StrokeText {
+            text,
+            x,
+            y,
+            size,
+            width,
+            ctm,
+            paint,
+            alpha,
+        } => replay_text(text, *x, *y, *size, *width, *ctm, paint, *alpha, sink),
+        CanvasOp::DrawImage {
+            ctm,
+            dest,
+            src,
+            source,
+            alpha,
+        } => {
+            if matches!(source, ImageSource::Canvas { raw, .. } if *raw == owner_raw) {
+                return;
+            }
+            replay_draw_image(*ctm, *dest, *src, *source, *alpha, sink, depth);
+        }
+        CanvasOp::PutImageData { .. } => {}
+    }
+}
+
+/// Replays a canvas's recorded vector ops into a paint sink inside `rect`.
+pub(crate) fn replay_canvas(node_raw: u32, rect: PhysicalRect, sink: &mut dyn PaintSink) {
+    let dims = CANVAS_STORE.with(|cell| {
+        cell.borrow()
+            .get(&node_raw)
+            .map_or((0, 0, false), |surface| {
+                (surface.width, surface.height, !surface.ops.is_empty())
+            })
+    });
+    let (width, height, has_ops) = dims;
+    if width == 0 || height == 0 || !has_ops || rect.width <= 0.0 || rect.height <= 0.0 {
+        return;
+    }
+    sink.push_clip(ClipShape::Rect(rect));
+    sink.push_transform([
+        f64::from(rect.width) / f64::from(width),
+        0.0,
+        0.0,
+        f64::from(rect.height) / f64::from(height),
+        f64::from(rect.x),
+        f64::from(rect.y),
+    ]);
+    replay_ops(node_raw, sink, 0);
+    sink.pop_transform();
+    sink.pop_clip();
+}
+
+// ---------------------------------------------------------------------------
+// Software rasterizer for getImageData and putImageData
+// ---------------------------------------------------------------------------
+
+struct RasterClip {
+    contours: Vec<Contour>,
+    rule: FillRule,
+}
+
+struct RasterCtx {
+    pixels: Vec<u8>,
+    width: u32,
+    height: u32,
+    clips: Vec<RasterClip>,
+}
+
+impl RasterCtx {
+    fn new(width: u32, height: u32) -> Self {
+        let len = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
+        Self {
+            pixels: vec![0; len],
+            width,
+            height,
+            clips: Vec::new(),
+        }
+    }
+
+    fn clips_contain(&self, x: f64, y: f64) -> bool {
+        for clip in &self.clips {
+            if !point_in_contours(&clip.contours, x, y, clip.rule) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn blend(&mut self, x: i32, y: i32, color: Rgba8, alpha: f32) {
+        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+            return;
+        }
+        let sa = f32::from(color.0[3]) / 255.0 * alpha.clamp(0.0, 1.0);
+        if sa <= 0.0 {
+            return;
+        }
+        let index = ((y as u32 * self.width + x as u32) * 4) as usize;
+        let da = f32::from(self.pixels[index + 3]) / 255.0;
+        let out_a = sa + da * (1.0 - sa);
+        if out_a <= 0.0 {
+            self.pixels[index..index + 4].fill(0);
+            return;
+        }
+        for channel in 0..3 {
+            let sc = f32::from(color.0[channel]);
+            let dc = f32::from(self.pixels[index + channel]);
+            let out = (sc * sa + dc * da * (1.0 - sa)) / out_a;
+            self.pixels[index + channel] = out.round().clamp(0.0, 255.0) as u8;
+        }
+        self.pixels[index + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+}
+
+fn lerp_rgba(a: Rgba8, b: Rgba8, t: f32) -> Rgba8 {
+    let ch = |index: usize| {
+        let av = f32::from(a.0[index]);
+        let bv = f32::from(b.0[index]);
+        (av + (bv - av) * t).round().clamp(0.0, 255.0) as u8
+    };
+    Rgba8([ch(0), ch(1), ch(2), ch(3)])
+}
+
+fn sample_stops(stops: &[GradientStop], t: f64) -> Option<Rgba8> {
+    let first = *stops.first()?;
+    if t.is_nan() || t <= f64::from(first.offset) {
+        return Some(first.color);
+    }
+    let last = *stops.last()?;
+    if t >= f64::from(last.offset) {
+        return Some(last.color);
+    }
+    for pair in stops.windows(2) {
+        let left = pair[0];
+        let right = pair[1];
+        if t <= f64::from(right.offset) {
+            let span = f64::from(right.offset - left.offset);
+            if span <= 0.0 {
+                return Some(right.color);
+            }
+            let frac = ((t - f64::from(left.offset)) / span).clamp(0.0, 1.0) as f32;
+            return Some(lerp_rgba(left.color, right.color, frac));
+        }
+    }
+    Some(last.color)
+}
+
+fn pattern_sample_coord(value: f64, size: u32, repeat: bool) -> Option<usize> {
+    if size == 0 {
+        return None;
+    }
+    let size_f = f64::from(size);
+    let mapped = if repeat {
+        value.rem_euclid(size_f)
+    } else {
+        if value < 0.0 || value >= size_f {
+            return None;
+        }
+        value
+    };
+    Some(mapped.floor().clamp(0.0, size_f - 1.0) as usize)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sample_pattern_at(
+    source: PatternSource,
+    repeat: &str,
+    transform: [f64; 6],
+    _color: Rgba8,
+    alpha: f32,
+    _ctx: &RasterCtx,
+    point: (f64, f64),
+    depth: u32,
+) -> Option<Rgba8> {
+    if depth >= 3 {
+        return None;
+    }
+    let inv_transform = invert_mat(transform).unwrap_or(IDENTITY);
+    let (ux, uy) = apply_mat(inv_transform, point.0, point.1);
+    let (repeat_x, repeat_y) = match repeat {
+        "repeat" => (true, true),
+        "repeat-x" => (true, false),
+        "repeat-y" => (false, true),
+        _ => (false, false),
+    };
+    match source {
+        PatternSource::Canvas { raw, width, height } => {
+            let pixels = rasterize_canvas(raw, depth + 1)?;
+            let x = pattern_sample_coord(ux, width, repeat_x)?;
+            let y = pattern_sample_coord(uy, height, repeat_y)?;
+            let index = (y * width as usize + x) * 4;
+            let bytes = pixels.get(index..index + 4)?;
+            let alpha_byte = (f32::from(bytes[3]) * alpha.clamp(0.0, 1.0)).round() as u8;
+            Some(Rgba8::new(bytes[0], bytes[1], bytes[2], alpha_byte))
+        }
+        PatternSource::Image { .. } => None,
+    }
+}
+
+fn sample_paint_at(
+    paint: &CanvasPaint,
+    alpha: f32,
+    paint_ctm: [f64; 6],
+    point: (f64, f64),
+    ctx: &RasterCtx,
+    depth: u32,
+) -> Option<Rgba8> {
+    match paint {
+        CanvasPaint::Color(color) => Some(color.with_opacity(alpha)),
+        CanvasPaint::Linear {
+            x0,
+            y0,
+            x1,
+            y1,
+            stops,
+        } => {
+            let inv = invert_mat(paint_ctm).unwrap_or(IDENTITY);
+            let (ux, uy) = apply_mat(inv, point.0, point.1);
+            let (x0, y0, x1, y1) = (*x0, *y0, *x1, *y1);
+            let dx = x1 - x0;
+            let dy = y1 - y0;
+            let denom = dx * dx + dy * dy;
+            let t = if denom > 1e-12 {
+                ((ux - x0) * dx + (uy - y0) * dy) / denom
+            } else {
+                0.0
+            };
+            let color = sample_stops(stops, t)?;
+            Some(color.with_opacity(alpha))
+        }
+        CanvasPaint::Radial {
+            x0,
+            y0,
+            r0,
+            x1,
+            y1,
+            r1,
+            stops,
+        } => {
+            let inv = invert_mat(paint_ctm).unwrap_or(IDENTITY);
+            let (ux, uy) = apply_mat(inv, point.0, point.1);
+            let (x0, y0, r0, x1, y1, r1) = (*x0, *y0, *r0, *x1, *y1, *r1);
+            let t = if (r0 <= 0.0) && (x0 == x1) && (y0 == y1) {
+                if r1 > 1e-12 {
+                    ((ux - x1).powi(2) + (uy - y1).powi(2)).sqrt() / r1
+                } else {
+                    1.0
+                }
+            } else {
+                let dist = ((ux - x1).powi(2) + (uy - y1).powi(2)).sqrt();
+                let span = (r1 - r0).abs().max(1e-9);
+                (dist - r0) / span
+            };
+            let color = sample_stops(stops, t)?;
+            Some(color.with_opacity(alpha))
+        }
+        CanvasPaint::Pattern {
+            source,
+            repeat,
+            transform,
+            color,
+        } => {
+            let inv = invert_mat(paint_ctm).unwrap_or(IDENTITY);
+            let (ux, uy) = apply_mat(inv, point.0, point.1);
+            sample_pattern_at(
+                *source,
+                repeat,
+                *transform,
+                *color,
+                alpha,
+                ctx,
+                (ux, uy),
+                depth,
+            )
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn raster_fill_path(
+    ctx: &mut RasterCtx,
+    path: &CanvasPath,
+    rule: FillRule,
+    paint: &CanvasPaint,
+    alpha: f32,
+    paint_ctm: [f64; 6],
+    depth: u32,
+) {
+    if path.cmds.is_empty() || alpha <= 0.0 {
+        return;
+    }
+    let Some((min_x, min_y, max_x, max_y)) = path.bounds() else {
+        return;
+    };
+    let contours = path.flatten();
+    if contours.is_empty() {
+        return;
+    }
+    let x0 = min_x.floor().max(0.0) as i32;
+    let y0 = min_y.floor().max(0.0) as i32;
+    let x1 = max_x.ceil().min(ctx.width as f64) as i32;
+    let y1 = max_y.ceil().min(ctx.height as f64) as i32;
+    for y in y0..y1 {
+        let py = f64::from(y) + 0.5;
+        for x in x0..x1 {
+            let px = f64::from(x) + 0.5;
+            let inside = point_in_contours(&contours, px, py, rule) && ctx.clips_contain(px, py);
+            if !inside {
+                continue;
+            }
+            if let Some(color) = sample_paint_at(paint, alpha, paint_ctm, (px, py), ctx, depth) {
+                ctx.blend(x, y, color, 1.0);
+            }
+        }
+    }
+}
+
+fn raster_clear_rect(ctx: &mut RasterCtx, ctm: [f64; 6], rect: (f64, f64, f64, f64)) {
+    let mut path = CanvasPath::default();
+    path.rect(rect.0, rect.1, rect.2, rect.3, ctm);
+    let Some((min_x, min_y, max_x, max_y)) = path.bounds() else {
+        return;
+    };
+    let contours = path.flatten();
+    let x0 = min_x.floor().max(0.0) as i32;
+    let y0 = min_y.floor().max(0.0) as i32;
+    let x1 = max_x.ceil().min(ctx.width as f64) as i32;
+    let y1 = max_y.ceil().min(ctx.height as f64) as i32;
+    for y in y0..y1 {
+        let py = f64::from(y) + 0.5;
+        for x in x0..x1 {
+            let px = f64::from(x) + 0.5;
+            if point_in_contours(&contours, px, py, FillRule::NonZero) && ctx.clips_contain(px, py)
+            {
+                let index = ((y as u32 * ctx.width + x as u32) * 4) as usize;
+                ctx.pixels[index..index + 4].fill(0);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn raster_draw_image(
+    ctx: &mut RasterCtx,
+    owner_raw: u32,
+    ctm: [f64; 6],
+    dest: (f64, f64, f64, f64),
+    src: (f64, f64, f64, f64),
+    source: ImageSource,
+    alpha: f32,
+    depth: u32,
+) {
+    let ImageSource::Canvas { raw, width, height } = source else {
+        return;
+    };
+    if depth >= 3 || raw == owner_raw || width == 0 || height == 0 {
+        return;
+    }
+    let Some(source_pixels) = rasterize_canvas(raw, depth + 1) else {
+        return;
+    };
+    let Some(inv) = invert_mat(ctm) else {
+        return;
+    };
+    let (dx, dy, dw, dh) = dest;
+    let (sx, sy, sw, sh) = src;
+    if sw == 0.0 || sh == 0.0 || dw == 0.0 || dh == 0.0 {
+        return;
+    }
+    let corners = [
+        apply_mat(ctm, dx, dy),
+        apply_mat(ctm, dx + dw, dy),
+        apply_mat(ctm, dx + dw, dy + dh),
+        apply_mat(ctm, dx, dy + dh),
+    ];
+    let min_x = corners.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+    let max_x = corners
+        .iter()
+        .map(|p| p.0)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let min_y = corners.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+    let max_y = corners
+        .iter()
+        .map(|p| p.1)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let x0 = min_x.floor().max(0.0) as i32;
+    let y0 = min_y.floor().max(0.0) as i32;
+    let x1 = max_x.ceil().min(ctx.width as f64) as i32;
+    let y1 = max_y.ceil().min(ctx.height as f64) as i32;
+    let (left, right) = (dx.min(dx + dw), dx.max(dx + dw));
+    let (top, bottom) = (dy.min(dy + dh), dy.max(dy + dh));
+    for y in y0..y1 {
+        let py = f64::from(y) + 0.5;
+        for x in x0..x1 {
+            let px = f64::from(x) + 0.5;
+            let (ux, uy) = apply_mat(inv, px, py);
+            if ux < left || ux > right || uy < top || uy > bottom {
+                continue;
+            }
+            let sample_x = sx + (ux - dx) / dw * sw;
+            let sample_y = sy + (uy - dy) / dh * sh;
+            if sample_x < 0.0
+                || sample_y < 0.0
+                || sample_x >= f64::from(width)
+                || sample_y >= f64::from(height)
+            {
+                continue;
+            }
+            let ix = sample_x.floor() as usize;
+            let iy = sample_y.floor() as usize;
+            let index = (iy * width as usize + ix) * 4;
+            let Some(bytes) = source_pixels.get(index..index + 4) else {
+                continue;
+            };
+            let pixel = Rgba8::new(bytes[0], bytes[1], bytes[2], bytes[3]);
+            if pixel.0[3] > 0 {
+                ctx.blend(x, y, pixel, alpha);
+            }
+        }
+    }
+}
+
+fn raster_put_image_data(
+    ctx: &mut RasterCtx,
+    dx: i32,
+    dy: i32,
+    width: u32,
+    height: u32,
+    data: &[u8],
+) {
+    for row in 0..height {
+        let target_y = dy + row as i32;
+        if target_y < 0 || target_y >= ctx.height as i32 {
+            continue;
+        }
+        for col in 0..width {
+            let target_x = dx + col as i32;
+            if target_x < 0 || target_x >= ctx.width as i32 {
+                continue;
+            }
+            let source_index = ((row * width + col) * 4) as usize;
+            let target_index = ((target_y as u32 * ctx.width + target_x as u32) * 4) as usize;
+            let Some(bytes) = data.get(source_index..source_index + 4) else {
+                return;
+            };
+            ctx.pixels[target_index..target_index + 4].copy_from_slice(bytes);
+        }
+    }
+}
+
+fn raster_replay_ops(ctx: &mut RasterCtx, raw: u32, depth: u32) {
+    let count = CANVAS_STORE.with(|cell| {
+        cell.borrow()
+            .get(&raw)
+            .map_or(0, |surface| surface.ops.len())
+    });
+    for index in 0..count {
+        let op = CANVAS_STORE.with(|cell| {
+            cell.borrow()
+                .get(&raw)
+                .and_then(|surface| surface.ops.get(index).cloned())
+        });
+        let Some(op) = op else {
+            continue;
+        };
+        match &*op {
+            CanvasOp::ClearRect { ctm, rect } => raster_clear_rect(ctx, *ctm, *rect),
+            CanvasOp::FillPath {
+                path,
+                paint,
+                alpha,
+                rule,
+                paint_ctm,
+            } => raster_fill_path(ctx, path, *rule, paint, *alpha, *paint_ctm, depth),
+            CanvasOp::StrokePath {
+                outline,
+                paint,
+                alpha,
+                paint_ctm,
+            } => raster_fill_path(
+                ctx,
+                outline,
+                FillRule::NonZero,
+                paint,
+                *alpha,
+                *paint_ctm,
+                depth,
+            ),
+            CanvasOp::PushClip { path, rule } => ctx.clips.push(RasterClip {
+                contours: path.flatten(),
+                rule: *rule,
+            }),
+            CanvasOp::PopClip => {
+                ctx.clips.pop();
+            }
+            CanvasOp::DrawImage {
+                ctm,
+                dest,
+                src,
+                source,
+                alpha,
+            } => raster_draw_image(ctx, raw, *ctm, *dest, *src, *source, *alpha, depth),
+            CanvasOp::PutImageData {
+                dx,
+                dy,
+                width,
+                height,
+                data,
+            } => raster_put_image_data(ctx, *dx, *dy, *width, *height, data),
+            CanvasOp::FillText { .. } | CanvasOp::StrokeText { .. } => {}
+        }
+    }
+}
+
+fn rasterize_canvas(raw: u32, depth: u32) -> Option<Rc<Vec<u8>>> {
+    if depth > 4 {
+        return None;
+    }
+    let (width, height, cached) = CANVAS_STORE.with(|cell| {
+        let map = cell.borrow();
+        let surface = map.get(&raw)?;
+        Some((surface.width, surface.height, surface.raster_cache.clone()))
+    })?;
+    if let Some(cached) = cached {
+        return Some(cached);
+    }
+    if width == 0 || height == 0 {
+        return Some(Rc::new(Vec::new()));
+    }
+    let mut ctx = RasterCtx::new(width, height);
+    raster_replay_ops(&mut ctx, raw, depth);
+    let pixels = Rc::new(ctx.pixels);
+    CANVAS_STORE.with(|cell| {
+        if let Some(surface) = cell.borrow_mut().get_mut(&raw) {
+            surface.raster_cache = Some(Rc::clone(&pixels));
+        }
+    });
+    Some(pixels)
+}
+
+fn canvas_pixels(raw: u32) -> Option<Rc<Vec<u8>>> {
+    rasterize_canvas(raw, 0)
+}
+
+fn path_id_of(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Option<u32> {
+    if !value.is_object() {
+        return None;
+    }
+    get_internal(vm, host, value, "__ks_path_id").map(|raw| f64_of(vm, host, raw).max(0.0) as u32)
+}
+
+fn gradient_id_of(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Option<u32> {
+    if !value.is_object() {
+        return None;
+    }
+    get_internal(vm, host, value, "__ks_grad_id").map(|raw| f64_of(vm, host, raw).max(0.0) as u32)
+}
+
+fn pattern_id_of(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Option<u32> {
+    if !value.is_object() {
+        return None;
+    }
+    get_internal(vm, host, value, "__ks_pattern_id")
+        .map(|raw| f64_of(vm, host, raw).max(0.0) as u32)
+}
+
+fn parse_fill_rule_arg(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+) -> Result<FillRule, JsError> {
+    if value.is_undefined() {
+        return Ok(FillRule::NonZero);
+    }
+    let text = str_of(vm, host, value);
+    match text.as_str() {
+        "nonzero" => Ok(FillRule::NonZero),
+        "evenodd" => Ok(FillRule::EvenOdd),
+        _ => Err(type_error("The provided fill rule is invalid.")),
+    }
+}
+
+fn surface_state(raw: u32) -> DrawState {
+    CANVAS_STORE.with(|cell| {
+        cell.borrow()
+            .get(&raw)
+            .map_or_else(DrawState::default, |surface| surface.state.clone())
+    })
+}
+
+fn surface_path(raw: u32) -> CanvasPath {
+    CANVAS_STORE.with(|cell| {
+        cell.borrow()
+            .get(&raw)
+            .map_or_else(CanvasPath::default, |surface| surface.path.clone())
+    })
+}
+
+fn surface_dims(raw: u32) -> (u32, u32) {
+    canvas_dimensions(raw)
+}
+
+fn parse_font_size(font: &str) -> f64 {
+    for token in font.split_whitespace() {
+        let lower = token.to_ascii_lowercase();
+        for (unit, factor) in [
+            ("px", 1.0),
+            ("pt", 96.0 / 72.0),
+            ("pc", 16.0),
+            ("rem", 16.0),
+            ("em", 16.0),
+            ("%", 0.16),
+        ] {
+            if let Some(number) = lower.strip_suffix(unit)
+                && let Ok(value) = number.parse::<f64>()
+                && value.is_finite()
+                && value > 0.0
+            {
+                return value * factor;
+            }
+        }
+    }
+    10.0
+}
+
+fn measure_text_width(text: &str, size: f64, letter_spacing: f64, word_spacing: f64) -> f64 {
+    let mut width = 0.0;
+    let mut count = 0usize;
+    for ch in text.chars() {
+        count += 1;
+        if ch == '\n' || ch == '\r' {
+            continue;
+        }
+        let factor = if ch == ' ' || ch == '\t' {
+            0.3 + word_spacing / size.max(1e-6)
+        } else if ch.is_ascii_uppercase() {
+            0.62
+        } else if ch.is_ascii_lowercase() {
+            0.53
+        } else if ch.is_ascii_digit() {
+            0.56
+        } else if ch.is_ascii_punctuation() {
+            0.32
+        } else {
+            0.9
+        };
+        width += factor * size;
+    }
+    width + letter_spacing * count as f64
+}
+
+fn parse_css_px(value: &str) -> f64 {
+    let lower = value.trim().to_ascii_lowercase();
+    if let Some(number) = lower.strip_suffix("px") {
+        return number.trim().parse::<f64>().unwrap_or(0.0);
+    }
+    if let Some(number) = lower.strip_suffix("em") {
+        return number.trim().parse::<f64>().unwrap_or(0.0) * 16.0;
+    }
+    0.0
+}
+
+fn text_align_shift(align: &str, width: f64, rtl: bool) -> f64 {
+    match align {
+        "center" => -width / 2.0,
+        "right" => -width,
+        "end" => {
+            if rtl {
+                0.0
+            } else {
+                -width
+            }
+        }
+        "start" if rtl => -width,
+        _ => 0.0,
+    }
+}
+
+fn text_baseline_shift(baseline: &str, size: f64) -> f64 {
+    let ascent = size * 0.8;
+    let descent = size * 0.2;
+    match baseline {
+        "top" => ascent,
+        "hanging" => ascent * 0.8,
+        "middle" => (ascent - descent) / 2.0,
+        "bottom" | "ideographic" => -descent,
+        _ => 0.0,
+    }
+}
+
+fn style_from_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Option<StyleSpec> {
+    if let Some(id) = gradient_id_of(vm, host, value) {
+        return Some(StyleSpec::Gradient(id));
+    }
+    if let Some(id) = pattern_id_of(vm, host, value) {
+        return Some(StyleSpec::Pattern(id));
+    }
+    let css = str_of(vm, host, value);
+    let color = parse_css_color(&css)?;
+    Some(StyleSpec::Color { css, color })
+}
+
+fn style_to_value(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, style: &StyleSpec) -> Value {
+    match style {
+        StyleSpec::Color { css, .. } => str_value(vm, css),
+        StyleSpec::Gradient(id) => {
+            GRADIENT_OBJECTS.with(|cell| cell.borrow().get(id).copied().unwrap_or(Value::UNDEFINED))
+        }
+        StyleSpec::Pattern(id) => {
+            PATTERN_OBJECTS.with(|cell| cell.borrow().get(id).copied().unwrap_or(Value::UNDEFINED))
+        }
+    }
+}
+
+fn make_gradient_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, data: GradientData) -> Value {
+    let id = alloc_id();
+    GRADIENT_STORE.with(|cell| cell.borrow_mut().insert(id, data));
+    let proto = hidden_proto(vm, "__ks_canvas_gradient_proto");
+    let value = make_plain_object_with_proto(vm, host, proto, &[]);
+    set_internal(vm, host, value, "__ks_grad_id", Value::from_u32(id));
+    vm.host_roots.add(value);
+    GRADIENT_OBJECTS.with(|cell| cell.borrow_mut().insert(id, value));
+    value
+}
+
+fn make_pattern_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, data: PatternData) -> Value {
+    let id = alloc_id();
+    PATTERN_STORE.with(|cell| cell.borrow_mut().insert(id, data));
+    let proto = hidden_proto(vm, "__ks_canvas_pattern_proto");
+    let value = make_plain_object_with_proto(vm, host, proto, &[]);
+    set_internal(vm, host, value, "__ks_pattern_id", Value::from_u32(id));
+    vm.host_roots.add(value);
+    PATTERN_OBJECTS.with(|cell| cell.borrow_mut().insert(id, value));
+    value
+}
+
+fn make_clamped_array(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    bytes: &[u8],
+) -> Result<Value, JsError> {
+    let ctor = global_value(vm, host, "Uint8ClampedArray");
+    if ctor.is_object() {
+        let array = vm.construct_value_with_target(
+            host,
+            ctor,
+            &[Value::from_u32(bytes.len() as u32)],
+            ctor,
+        )?;
+        for (index, &byte) in bytes.iter().enumerate() {
+            let _ = set_element(
+                vm,
+                host,
+                array,
+                Value::from_i32(index as i32),
+                Value::from_i32(i32::from(byte)),
+                false,
+            );
+        }
+        return Ok(array);
+    }
+    let items: Vec<Value> = bytes
+        .iter()
+        .map(|&b| Value::from_i32(i32::from(b)))
+        .collect();
+    Ok(make_js_array(vm, host, &items, None))
+}
+
+fn make_image_data_value(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    width: u32,
+    height: u32,
+    bytes: &[u8],
+) -> Result<Value, JsError> {
+    let data = make_clamped_array(vm, host, bytes)?;
+    let proto = hidden_proto(vm, "__ks_imagedata_proto");
+    let entries = [
+        ("width", Value::from_u32(width)),
+        ("height", Value::from_u32(height)),
+        ("data", data),
+        ("colorSpace", str_value(vm, "srgb")),
+    ];
+    Ok(make_plain_object_with_proto(vm, host, proto, &entries))
+}
+
+fn read_image_data(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+) -> Result<(u32, u32, Vec<u8>), JsError> {
+    if !value.is_object() {
+        return Err(type_error("The provided value is not an ImageData."));
+    }
+    let width = get_prop(vm, host, value, "width")
+        .map(|v| f64_of(vm, host, v))
+        .unwrap_or(0.0);
+    let height = get_prop(vm, host, value, "height")
+        .map(|v| f64_of(vm, host, v))
+        .unwrap_or(0.0);
+    if !width.is_finite() || !height.is_finite() {
+        return Err(type_error("ImageData dimensions must be finite."));
+    }
+    let w = width.abs().trunc().min(f64::from(MAX_CANVAS_DIM)) as u32;
+    let h = height.abs().trunc().min(f64::from(MAX_CANVAS_DIM)) as u32;
+    let data = get_prop(vm, host, value, "data")?;
+    if !data.is_object() {
+        return Err(type_error("ImageData.data is not an array."));
+    }
+    let length = get_prop(vm, host, data, "length")
+        .map(|v| f64_of(vm, host, v))
+        .unwrap_or(0.0)
+        .max(0.0);
+    let max_len = (MAX_CANVAS_DIM as usize)
+        .saturating_mul(MAX_CANVAS_DIM as usize)
+        .saturating_mul(4);
+    let length = (length as usize).min(max_len);
+    let mut bytes = Vec::with_capacity(length);
+    for index in 0..length {
+        let item = get_element(vm, host, data, Value::from_i32(index as i32))?;
+        let number = f64_of(vm, host, item);
+        bytes.push(number.round().clamp(0.0, 255.0) as u8);
+    }
+    Ok((w, h, bytes))
+}
+
+fn matrix_from_value(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+) -> Result<[f64; 6], JsError> {
+    if value.is_nullish() {
+        return Ok(IDENTITY);
+    }
+    if !value.is_object() {
+        return Err(type_error("The provided matrix is not an object."));
+    }
+    if let Some(m0) = get_internal(vm, host, value, "__ks_m0") {
+        let mut out = IDENTITY;
+        out[0] = f64_of(vm, host, m0);
+        for (index, name) in ["__ks_m1", "__ks_m2", "__ks_m3", "__ks_m4", "__ks_m5"]
+            .iter()
+            .enumerate()
+        {
+            out[index + 1] = get_internal(vm, host, value, name)
+                .map(|v| f64_of(vm, host, v))
+                .unwrap_or(IDENTITY[index + 1]);
+        }
+        return Ok(out);
+    }
+    let read = |vm: &mut Vm, host: &mut dyn HostHooks<Vm>, name: &str| -> Option<f64> {
+        get_prop(vm, host, value, name)
+            .ok()
+            .filter(|v| !v.is_undefined())
+            .map(|v| f64_of(vm, host, v))
+    };
+    let has_short = read(vm, host, "a").is_some();
+    let has_long = read(vm, host, "m11").is_some();
+    if has_short || has_long {
+        let mut out = IDENTITY;
+        if has_short {
+            for (index, name) in ["a", "b", "c", "d", "e", "f"].iter().enumerate() {
+                if let Some(v) = read(vm, host, name) {
+                    out[index] = v;
+                }
+            }
+        } else {
+            for (index, name) in ["m11", "m12", "m21", "m22", "m41", "m42"]
+                .iter()
+                .enumerate()
+            {
+                if let Some(v) = read(vm, host, name) {
+                    out[index] = v;
+                }
+            }
+        }
+        return Ok(out);
+    }
+    let length = read(vm, host, "length").unwrap_or(0.0).max(0.0).trunc() as usize;
+    let mut values = Vec::with_capacity(length.min(16));
+    for index in 0..length.min(16) {
+        let item = get_element(vm, host, value, Value::from_i32(index as i32))?;
+        values.push(f64_of(vm, host, item));
+    }
+    if values.len() >= 16 {
+        return Ok([
+            values[0], values[1], values[4], values[5], values[12], values[13],
+        ]);
+    }
+    if values.len() >= 6 {
+        return Ok([
+            values[0], values[1], values[2], values[3], values[4], values[5],
+        ]);
+    }
+    Ok(IDENTITY)
+}
+
+fn matrix_this(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+) -> Result<[f64; 6], JsError> {
+    let Some(m0) = get_internal(vm, host, this, "__ks_m0") else {
+        return Err(type_error("Illegal invocation"));
+    };
+    let mut out = IDENTITY;
+    out[0] = f64_of(vm, host, m0);
+    for (index, name) in ["__ks_m1", "__ks_m2", "__ks_m3", "__ks_m4", "__ks_m5"]
+        .iter()
+        .enumerate()
+    {
+        out[index + 1] = get_internal(vm, host, this, name)
+            .map(|v| f64_of(vm, host, v))
+            .unwrap_or(IDENTITY[index + 1]);
+    }
+    Ok(out)
+}
+
+fn write_matrix_this(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, m: [f64; 6]) {
+    let names = [
+        "__ks_m0", "__ks_m1", "__ks_m2", "__ks_m3", "__ks_m4", "__ks_m5",
+    ];
+    for (index, name) in names.iter().enumerate() {
+        set_internal(vm, host, this, name, Value::from_number(m[index]));
+    }
+}
+
+fn make_matrix_value(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    matrix: [f64; 6],
+    mutable: bool,
+) -> Value {
+    let proto = hidden_proto(
+        vm,
+        if mutable {
+            "__ks_dommatrix_proto"
+        } else {
+            "__ks_dommatrix_readonly_proto"
+        },
+    );
+    let value = make_plain_object_with_proto(vm, host, proto, &[]);
+    write_matrix_this(vm, host, value, matrix);
+    value
+}
+
+// ---------------------------------------------------------------------------
+// Context state property bindings
+// ---------------------------------------------------------------------------
+
+macro_rules! ctx_str_prop {
+    ($get:ident, $set:ident, $field:ident, $default:literal) => {
+        fn $get(
+            vm: &mut Vm,
+            host: &mut dyn HostHooks<Vm>,
+            this: Value,
+            _args: &[Value],
+        ) -> Result<Value, JsError> {
+            let raw = read_context_raw(vm, host, this)?;
+            let value = CANVAS_STORE.with(|cell| {
+                cell.borrow().get(&raw).map_or_else(
+                    || $default.to_owned(),
+                    |surface| surface.state.$field.clone(),
+                )
+            });
+            Ok(str_value(vm, &value))
+        }
+        fn $set(
+            vm: &mut Vm,
+            host: &mut dyn HostHooks<Vm>,
+            this: Value,
+            args: &[Value],
+        ) -> Result<Value, JsError> {
+            let raw = read_context_raw(vm, host, this)?;
+            let value = str_of(vm, host, arg(args, 0));
+            with_surface_mut(raw, |surface| surface.state.$field = value);
+            Ok(Value::UNDEFINED)
+        }
+    };
+}
+
+macro_rules! ctx_enum_prop {
+    ($get:ident, $set:ident, $field:ident, $default:literal, $normalize:expr) => {
+        fn $get(
+            vm: &mut Vm,
+            host: &mut dyn HostHooks<Vm>,
+            this: Value,
+            _args: &[Value],
+        ) -> Result<Value, JsError> {
+            let raw = read_context_raw(vm, host, this)?;
+            let value = CANVAS_STORE.with(|cell| {
+                cell.borrow().get(&raw).map_or_else(
+                    || $default.to_owned(),
+                    |surface| surface.state.$field.clone(),
+                )
+            });
+            Ok(str_value(vm, &value))
+        }
+        fn $set(
+            vm: &mut Vm,
+            host: &mut dyn HostHooks<Vm>,
+            this: Value,
+            args: &[Value],
+        ) -> Result<Value, JsError> {
+            let raw = read_context_raw(vm, host, this)?;
+            let value = str_of(vm, host, arg(args, 0)).to_ascii_lowercase();
+            if let Some(normalized) = ($normalize)(value) {
+                with_surface_mut(raw, |surface| {
+                    surface.state.$field = normalized.to_owned();
+                });
+            }
+            Ok(Value::UNDEFINED)
+        }
+    };
+}
+
+macro_rules! ctx_f64_prop {
+    ($get:ident, $set:ident, $field:ident, $default:expr) => {
+        fn $get(
+            vm: &mut Vm,
+            host: &mut dyn HostHooks<Vm>,
+            this: Value,
+            _args: &[Value],
+        ) -> Result<Value, JsError> {
+            let raw = read_context_raw(vm, host, this)?;
+            let value = CANVAS_STORE.with(|cell| {
+                cell.borrow()
+                    .get(&raw)
+                    .map_or($default, |surface| surface.state.$field)
+            });
+            Ok(Value::from_number(value))
+        }
+        fn $set(
+            vm: &mut Vm,
+            host: &mut dyn HostHooks<Vm>,
+            this: Value,
+            args: &[Value],
+        ) -> Result<Value, JsError> {
+            let raw = read_context_raw(vm, host, this)?;
+            let value = arg_f64(vm, host, args, 0);
+            if value.is_finite() {
+                with_surface_mut(raw, |surface| surface.state.$field = value);
+            }
+            Ok(Value::UNDEFINED)
+        }
+    };
+}
+
+macro_rules! ctx_f64_get_prop {
+    ($get:ident, $field:ident, $default:expr) => {
+        fn $get(
+            vm: &mut Vm,
+            host: &mut dyn HostHooks<Vm>,
+            this: Value,
+            _args: &[Value],
+        ) -> Result<Value, JsError> {
+            let raw = read_context_raw(vm, host, this)?;
+            let value = CANVAS_STORE.with(|cell| {
+                cell.borrow()
+                    .get(&raw)
+                    .map_or($default, |surface| surface.state.$field)
+            });
+            Ok(Value::from_number(value))
+        }
+    };
+}
+
+ctx_str_prop!(ctx_font_get, ctx_font_set, font, "10px sans-serif");
+ctx_str_prop!(
+    ctx_shadow_color_get,
+    ctx_shadow_color_set,
+    shadow_color,
+    "rgba(0, 0, 0, 0)"
+);
+ctx_str_prop!(ctx_filter_get, ctx_filter_set, filter, "none");
+ctx_str_prop!(
+    ctx_letter_spacing_get,
+    ctx_letter_spacing_set,
+    letter_spacing,
+    "0px"
+);
+ctx_str_prop!(
+    ctx_word_spacing_get,
+    ctx_word_spacing_set,
+    word_spacing,
+    "0px"
+);
+ctx_str_prop!(
+    ctx_image_smoothing_quality_get,
+    ctx_image_smoothing_quality_set,
+    image_smoothing_quality,
+    "low"
+);
+ctx_str_prop!(
+    ctx_font_kerning_get,
+    ctx_font_kerning_set,
+    font_kerning,
+    "auto"
+);
+ctx_str_prop!(
+    ctx_font_stretch_get,
+    ctx_font_stretch_set,
+    font_stretch,
+    "normal"
+);
+ctx_str_prop!(
+    ctx_font_variant_caps_get,
+    ctx_font_variant_caps_set,
+    font_variant_caps,
+    "normal"
+);
+ctx_str_prop!(
+    ctx_text_rendering_get,
+    ctx_text_rendering_set,
+    text_rendering,
+    "auto"
+);
+ctx_str_prop!(ctx_lang_get, ctx_lang_set, lang, "");
+
+fn ctx_line_cap_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let cap = CANVAS_STORE.with(|cell| {
+        cell.borrow()
+            .get(&raw)
+            .map_or(CapKind::Butt, |surface| surface.state.line_cap)
+    });
+    let label = match cap {
+        CapKind::Butt => "butt",
+        CapKind::Round => "round",
+        CapKind::Square => "square",
+    };
+    Ok(str_value(vm, label))
+}
+
+fn ctx_line_cap_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let val = arg_str(vm, host, args, 0);
+    let cap = match val.as_str() {
+        "butt" => CapKind::Butt,
+        "round" => CapKind::Round,
+        "square" => CapKind::Square,
+        _ => return Ok(Value::UNDEFINED),
+    };
+    with_surface_mut(raw, |surface| {
+        surface.state.line_cap = cap;
+    });
+    Ok(Value::UNDEFINED)
+}
+
+fn ctx_line_join_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let join = CANVAS_STORE.with(|cell| {
+        cell.borrow()
+            .get(&raw)
+            .map_or(JoinKind::Miter, |surface| surface.state.line_join)
+    });
+    let label = match join {
+        JoinKind::Miter => "miter",
+        JoinKind::Round => "round",
+        JoinKind::Bevel => "bevel",
+    };
+    Ok(str_value(vm, label))
+}
+
+fn ctx_line_join_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let val = arg_str(vm, host, args, 0);
+    let join = match val.as_str() {
+        "miter" => JoinKind::Miter,
+        "round" => JoinKind::Round,
+        "bevel" => JoinKind::Bevel,
+        _ => return Ok(Value::UNDEFINED),
+    };
+    with_surface_mut(raw, |surface| {
+        surface.state.line_join = join;
+    });
+    Ok(Value::UNDEFINED)
+}
+ctx_enum_prop!(
+    ctx_gco_get,
+    ctx_gco_set,
+    global_composite_operation,
+    "source-over",
+    |value: String| match value.as_str() {
+        "source-over" => Some("source-over"),
+        "source-in" => Some("source-in"),
+        "source-out" => Some("source-out"),
+        "source-atop" => Some("source-atop"),
+        "destination-over" => Some("destination-over"),
+        "destination-in" => Some("destination-in"),
+        "destination-out" => Some("destination-out"),
+        "destination-atop" => Some("destination-atop"),
+        "lighter" => Some("lighter"),
+        "copy" => Some("copy"),
+        "xor" => Some("xor"),
+        "multiply" => Some("multiply"),
+        "screen" => Some("screen"),
+        "overlay" => Some("overlay"),
+        "darken" => Some("darken"),
+        "lighten" => Some("lighten"),
+        "color-dodge" => Some("color-dodge"),
+        "color-burn" => Some("color-burn"),
+        "hard-light" => Some("hard-light"),
+        "soft-light" => Some("soft-light"),
+        "difference" => Some("difference"),
+        "exclusion" => Some("exclusion"),
+        "hue" => Some("hue"),
+        "saturation" => Some("saturation"),
+        "color" => Some("color"),
+        "luminosity" => Some("luminosity"),
+        _ => None,
+    }
+);
+ctx_enum_prop!(
+    ctx_text_align_get,
+    ctx_text_align_set,
+    text_align,
+    "start",
+    |value: String| match value.as_str() {
+        "start" => Some("start"),
+        "end" => Some("end"),
+        "left" => Some("left"),
+        "right" => Some("right"),
+        "center" => Some("center"),
+        _ => None,
+    }
+);
+ctx_enum_prop!(
+    ctx_text_baseline_get,
+    ctx_text_baseline_set,
+    text_baseline,
+    "alphabetic",
+    |value: String| match value.as_str() {
+        "top" => Some("top"),
+        "hanging" => Some("hanging"),
+        "middle" => Some("middle"),
+        "alphabetic" => Some("alphabetic"),
+        "ideographic" => Some("ideographic"),
+        "bottom" => Some("bottom"),
+        _ => None,
+    }
+);
+ctx_enum_prop!(
+    ctx_direction_get,
+    ctx_direction_set,
+    direction,
+    "ltr",
+    |value: String| match value.as_str() {
+        "ltr" => Some("ltr"),
+        "rtl" => Some("rtl"),
+        "inherit" => Some("inherit"),
+        _ => None,
+    }
+);
+
+ctx_f64_get_prop!(ctx_line_width_get, line_width, 1.0);
+ctx_f64_get_prop!(ctx_miter_limit_get, miter_limit, 10.0);
+ctx_f64_prop!(
+    ctx_line_dash_offset_get,
+    ctx_line_dash_offset_set,
+    line_dash_offset,
+    0.0
+);
+ctx_f64_get_prop!(ctx_global_alpha_get, global_alpha, 1.0);
+ctx_f64_get_prop!(ctx_shadow_blur_get, shadow_blur, 0.0);
+ctx_f64_prop!(
+    ctx_shadow_offset_x_get,
+    ctx_shadow_offset_x_set,
+    shadow_offset_x,
+    0.0
+);
+ctx_f64_prop!(
+    ctx_shadow_offset_y_get,
+    ctx_shadow_offset_y_set,
+    shadow_offset_y,
+    0.0
+);
+
+fn ctx_line_width_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let value = arg_f64(vm, host, args, 0);
+    if value.is_finite() && value > 0.0 {
+        with_surface_mut(raw, |surface| surface.state.line_width = value);
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn ctx_miter_limit_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let value = arg_f64(vm, host, args, 0);
+    if value.is_finite() && value > 0.0 {
+        with_surface_mut(raw, |surface| surface.state.miter_limit = value);
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn ctx_global_alpha_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let value = arg_f64(vm, host, args, 0);
+    if value.is_finite() {
+        let clamped = value.clamp(0.0, 1.0);
+        with_surface_mut(raw, |surface| surface.state.global_alpha = clamped);
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn ctx_shadow_blur_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let value = arg_f64(vm, host, args, 0);
+    if value.is_finite() && value >= 0.0 {
+        with_surface_mut(raw, |surface| surface.state.shadow_blur = value);
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn ctx_image_smoothing_enabled_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let enabled = CANVAS_STORE.with(|cell| {
+        cell.borrow()
+            .get(&raw)
+            .is_none_or(|surface| surface.state.image_smoothing_enabled)
+    });
+    Ok(if enabled { Value::TRUE } else { Value::FALSE })
+}
+
+fn ctx_image_smoothing_enabled_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let enabled = crate::dom_bindings::helpers::arg_bool(vm, args, 0);
+    with_surface_mut(raw, |surface| {
+        surface.state.image_smoothing_enabled = enabled;
+    });
+    Ok(Value::UNDEFINED)
+}
+
+fn ctx_fill_style_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let style = surface_state(raw).fill_style;
+    Ok(style_to_value(vm, host, &style))
+}
+
+fn ctx_fill_style_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    if let Some(style) = style_from_value(vm, host, arg(args, 0)) {
+        with_surface_mut(raw, |surface| surface.state.fill_style = style);
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn ctx_stroke_style_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let style = surface_state(raw).stroke_style;
+    Ok(style_to_value(vm, host, &style))
+}
+
+fn ctx_stroke_style_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    if let Some(style) = style_from_value(vm, host, arg(args, 0)) {
+        with_surface_mut(raw, |surface| surface.state.stroke_style = style);
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn ctx_canvas_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let _ = read_context_raw(vm, host, this)?;
+    Ok(get_internal(vm, host, this, "__ks_canvas").unwrap_or(Value::UNDEFINED))
+}
+
+// ---------------------------------------------------------------------------
+// Context transform, state stack and path builder bindings
+// ---------------------------------------------------------------------------
+
+fn context_save(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    with_surface_mut(raw, |surface| {
+        let snapshot = surface.state.clone();
+        surface.stack.push(snapshot);
+    });
+    Ok(Value::UNDEFINED)
+}
+
+fn context_restore(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let mut popped = 0usize;
+    with_surface_mut(raw, |surface| {
+        let Some(saved) = surface.stack.pop() else {
+            return;
+        };
+        if surface.state.clip_depth > saved.clip_depth {
+            popped = surface.state.clip_depth - saved.clip_depth;
+            for _ in 0..popped {
+                surface.ops.push(Rc::new(CanvasOp::PopClip));
+            }
+            surface.raster_cache = None;
+        }
+        surface.state = saved;
+    });
+    if popped > 0 {
+        mark_canvas_mutated();
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn context_reset(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    with_surface_mut(raw, |surface| {
+        surface.state = DrawState::default();
+        surface.stack.clear();
+        surface.path = CanvasPath::default();
+        surface.ops.clear();
+        surface.raster_cache = None;
+        surface.tainted = false;
+    });
+    mark_canvas_mutated();
+    Ok(Value::UNDEFINED)
+}
+
+fn context_scale(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let sx = arg_f64(vm, host, args, 0);
+    let sy = arg_f64(vm, host, args, 1);
+    if sx.is_finite() && sy.is_finite() {
+        with_surface_mut(raw, |surface| {
+            let m = [sx, 0.0, 0.0, sy, 0.0, 0.0];
+            surface.state.transform = mul_mat(surface.state.transform, m);
+        });
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn context_rotate(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let angle = arg_f64(vm, host, args, 0);
+    if angle.is_finite() {
+        let (sin, cos) = angle.sin_cos();
+        with_surface_mut(raw, |surface| {
+            let m = [cos, sin, -sin, cos, 0.0, 0.0];
+            surface.state.transform = mul_mat(surface.state.transform, m);
+        });
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn context_translate(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let x = arg_f64(vm, host, args, 0);
+    let y = arg_f64(vm, host, args, 1);
+    if x.is_finite() && y.is_finite() {
+        with_surface_mut(raw, |surface| {
+            let m = [1.0, 0.0, 0.0, 1.0, x, y];
+            surface.state.transform = mul_mat(surface.state.transform, m);
+        });
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn context_transform(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let mut m = [0.0; 6];
+    for (index, slot) in m.iter_mut().enumerate() {
+        let value = arg_f64(vm, host, args, index);
+        if !value.is_finite() {
+            return Ok(Value::UNDEFINED);
+        }
+        *slot = value;
+    }
+    with_surface_mut(raw, |surface| {
+        surface.state.transform = mul_mat(surface.state.transform, m);
+    });
+    Ok(Value::UNDEFINED)
+}
+
+fn context_set_transform(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let matrix = if args.len() >= 6 {
+        let mut m = [0.0; 6];
+        for (index, slot) in m.iter_mut().enumerate() {
+            let value = arg_f64(vm, host, args, index);
+            if !value.is_finite() {
+                return Ok(Value::UNDEFINED);
+            }
+            *slot = value;
+        }
+        m
+    } else if args.is_empty() {
+        return Ok(Value::UNDEFINED);
+    } else {
+        let matrix = matrix_from_value(vm, host, arg(args, 0))?;
+        if !matrix.iter().all(|value| value.is_finite()) {
+            return Ok(Value::UNDEFINED);
+        }
+        matrix
+    };
+    with_surface_mut(raw, |surface| surface.state.transform = matrix);
+    Ok(Value::UNDEFINED)
+}
+
+fn context_reset_transform(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    with_surface_mut(raw, |surface| surface.state.transform = IDENTITY);
+    Ok(Value::UNDEFINED)
+}
+
+fn context_get_transform(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let matrix = surface_state(raw).transform;
+    Ok(make_matrix_value(vm, host, matrix, true))
+}
+
+fn context_begin_path(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    with_surface_mut(raw, |surface| surface.path = CanvasPath::default());
+    Ok(Value::UNDEFINED)
+}
+
+fn context_close_path(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    with_surface_mut(raw, |surface| surface.path.close());
+    Ok(Value::UNDEFINED)
+}
+
+fn context_move_to(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let x = arg_f64(vm, host, args, 0);
+    let y = arg_f64(vm, host, args, 1);
+    let ctm = surface_state(raw).transform;
+    with_surface_mut(raw, |surface| surface.path.move_to(x, y, ctm));
+    Ok(Value::UNDEFINED)
+}
+
+fn context_line_to(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let x = arg_f64(vm, host, args, 0);
+    let y = arg_f64(vm, host, args, 1);
+    let ctm = surface_state(raw).transform;
+    with_surface_mut(raw, |surface| surface.path.line_to(x, y, ctm));
+    Ok(Value::UNDEFINED)
+}
+
+fn context_quadratic_curve_to(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let cx = arg_f64(vm, host, args, 0);
+    let cy = arg_f64(vm, host, args, 1);
+    let x = arg_f64(vm, host, args, 2);
+    let y = arg_f64(vm, host, args, 3);
+    let ctm = surface_state(raw).transform;
+    with_surface_mut(raw, |surface| surface.path.quad_to(cx, cy, x, y, ctm));
+    Ok(Value::UNDEFINED)
+}
+
+fn context_bezier_curve_to(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let c1x = arg_f64(vm, host, args, 0);
+    let c1y = arg_f64(vm, host, args, 1);
+    let c2x = arg_f64(vm, host, args, 2);
+    let c2y = arg_f64(vm, host, args, 3);
+    let x = arg_f64(vm, host, args, 4);
+    let y = arg_f64(vm, host, args, 5);
+    let ctm = surface_state(raw).transform;
+    with_surface_mut(raw, |surface| {
+        surface.path.curve_to(c1x, c1y, c2x, c2y, x, y, ctm);
+    });
+    Ok(Value::UNDEFINED)
+}
+
+fn parse_radius_arg(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    args: &[Value],
+    index: usize,
+    name: &str,
+) -> Result<Option<f64>, JsError> {
+    let value = arg_f64(vm, host, args, index);
+    if !value.is_finite() {
+        return Ok(None);
+    }
+    if value < 0.0 {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "IndexSizeError",
+            &format!("{name} must not be negative."),
+        ));
+    }
+    Ok(Some(value))
+}
+
+fn context_arc(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let x = arg_f64(vm, host, args, 0);
+    let y = arg_f64(vm, host, args, 1);
+    let Some(radius) = parse_radius_arg(vm, host, args, 2, "Radius")? else {
+        return Ok(Value::UNDEFINED);
+    };
+    let start = arg_f64(vm, host, args, 3);
+    let end = arg_f64(vm, host, args, 4);
+    let ccw = crate::dom_bindings::helpers::arg_bool(vm, args, 5);
+    if ![x, y, start, end].iter().all(|value| value.is_finite()) {
+        return Ok(Value::UNDEFINED);
+    }
+    let ctm = surface_state(raw).transform;
+    with_surface_mut(raw, |surface| {
+        surface
+            .path
+            .ellipse_arc(x, y, radius, radius, 0.0, start, end, ccw, ctm);
+    });
+    Ok(Value::UNDEFINED)
+}
+
+fn context_ellipse(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let x = arg_f64(vm, host, args, 0);
+    let y = arg_f64(vm, host, args, 1);
+    let Some(rx) = parse_radius_arg(vm, host, args, 2, "RadiusX")? else {
+        return Ok(Value::UNDEFINED);
+    };
+    let Some(ry) = parse_radius_arg(vm, host, args, 3, "RadiusY")? else {
+        return Ok(Value::UNDEFINED);
+    };
+    let rotation = arg_f64(vm, host, args, 4);
+    let start = arg_f64(vm, host, args, 5);
+    let end = arg_f64(vm, host, args, 6);
+    let ccw = crate::dom_bindings::helpers::arg_bool(vm, args, 7);
+    if ![x, y, rotation, start, end]
+        .iter()
+        .all(|value| value.is_finite())
+    {
+        return Ok(Value::UNDEFINED);
+    }
+    let ctm = surface_state(raw).transform;
+    with_surface_mut(raw, |surface| {
+        surface
+            .path
+            .ellipse_arc(x, y, rx, ry, rotation, start, end, ccw, ctm);
+    });
+    Ok(Value::UNDEFINED)
+}
+
+fn context_arc_to(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let x1 = arg_f64(vm, host, args, 0);
+    let y1 = arg_f64(vm, host, args, 1);
+    let x2 = arg_f64(vm, host, args, 2);
+    let y2 = arg_f64(vm, host, args, 3);
+    let Some(radius) = parse_radius_arg(vm, host, args, 4, "Radius")? else {
+        return Ok(Value::UNDEFINED);
+    };
+    if ![x1, y1, x2, y2].iter().all(|value| value.is_finite()) {
+        return Ok(Value::UNDEFINED);
+    }
+    let ctm = surface_state(raw).transform;
+    with_surface_mut(raw, |surface| {
+        surface.path.arc_to(x1, y1, x2, y2, radius, ctm);
+    });
+    Ok(Value::UNDEFINED)
+}
+
+fn context_rect(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let x = arg_f64(vm, host, args, 0);
+    let y = arg_f64(vm, host, args, 1);
+    let w = arg_f64(vm, host, args, 2);
+    let h = arg_f64(vm, host, args, 3);
+    let ctm = surface_state(raw).transform;
+    with_surface_mut(raw, |surface| surface.path.rect(x, y, w, h, ctm));
+    Ok(Value::UNDEFINED)
+}
+
+fn parse_radius_pair(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+) -> Result<(f64, f64), JsError> {
+    if value.is_object() {
+        let has_length = get_prop(vm, host, value, "length")
+            .map(|v| f64_of(vm, host, v) > 0.0)
+            .unwrap_or(false);
+        if has_length {
+            let x = get_element(vm, host, value, Value::from_i32(0))?;
+            let y = get_element(vm, host, value, Value::from_i32(1)).unwrap_or(Value::UNDEFINED);
+            let rx = f64_of(vm, host, x);
+            let ry = if y.is_undefined() {
+                rx
+            } else {
+                f64_of(vm, host, y)
+            };
+            return validate_radius_pair(rx, ry);
+        }
+        let rx = get_prop(vm, host, value, "x")
+            .map(|v| f64_of(vm, host, v))
+            .unwrap_or(0.0);
+        let ry = get_prop(vm, host, value, "y")
+            .map(|v| f64_of(vm, host, v))
+            .unwrap_or(rx);
+        return validate_radius_pair(rx, ry);
+    }
+    let radius = f64_of(vm, host, value);
+    validate_radius_pair(radius, radius)
+}
+
+fn validate_radius_pair(rx: f64, ry: f64) -> Result<(f64, f64), JsError> {
+    if !rx.is_finite() || !ry.is_finite() || rx < 0.0 || ry < 0.0 {
+        return Err(type_error("Invalid radius."));
+    }
+    Ok((rx, ry))
+}
+
+fn parse_round_rect_radii(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+) -> Result<[(f64, f64); 4], JsError> {
+    if value.is_undefined() {
+        return Ok([(0.0, 0.0); 4]);
+    }
+    if !value.is_object() {
+        let radius = f64_of(vm, host, value);
+        if !radius.is_finite() || radius < 0.0 {
+            return Err(type_error("Invalid radius."));
+        }
+        return Ok([(radius, radius); 4]);
+    }
+    let length = get_prop(vm, host, value, "length")
+        .map(|v| f64_of(vm, host, v))
+        .unwrap_or(0.0);
+    if length <= 0.0 {
+        let pair = parse_radius_pair(vm, host, value)?;
+        return Ok([pair; 4]);
+    }
+    let count = (length.trunc() as usize).min(4);
+    let mut pairs = [(0.0, 0.0); 4];
+    for (index, slot) in pairs.iter_mut().enumerate().take(count) {
+        let item = get_element(vm, host, value, Value::from_i32(index as i32))?;
+        *slot = parse_radius_pair(vm, host, item)?;
+    }
+    match count {
+        1 => Ok([pairs[0]; 4]),
+        2 => Ok([pairs[0], pairs[1], pairs[0], pairs[1]]),
+        3 => Ok([pairs[0], pairs[1], pairs[2], pairs[1]]),
+        _ => Ok(pairs),
+    }
+}
+
+fn context_round_rect(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let x = arg_f64(vm, host, args, 0);
+    let y = arg_f64(vm, host, args, 1);
+    let w = arg_f64(vm, host, args, 2);
+    let h = arg_f64(vm, host, args, 3);
+    let radii = parse_round_rect_radii(vm, host, arg(args, 4))?;
+    if ![x, y, w, h].iter().all(|value| value.is_finite()) {
+        return Ok(Value::UNDEFINED);
+    }
+    let ctm = surface_state(raw).transform;
+    with_surface_mut(raw, |surface| {
+        surface.path.round_rect(x, y, w, h, radii, ctm);
+    });
+    Ok(Value::UNDEFINED)
+}
+
+fn fill_rule_for_args(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    args: &[Value],
+    index: usize,
+) -> Result<FillRule, JsError> {
+    if args.len() <= index || args[index].is_undefined() {
+        return Ok(FillRule::NonZero);
+    }
+    parse_fill_rule_arg(vm, host, args[index])
+}
+
+fn context_fill(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let state = surface_state(raw);
+    let first = arg(args, 0);
+    let (path, rule) = if let Some(id) = path_id_of(vm, host, first) {
+        let path = PATH2D_STORE
+            .with(|cell| cell.borrow().get(&id).cloned())
+            .ok_or_else(|| type_error("Invalid Path2D."))?;
+        let rule = fill_rule_for_args(vm, host, args, 1)?;
+        (path.transformed(state.transform), rule)
+    } else {
+        let rule = fill_rule_for_args(vm, host, args, 0)?;
+        (surface_path(raw), rule)
+    };
+    let paint = resolve_paint(&state.fill_style);
+    let alpha = state.global_alpha.clamp(0.0, 1.0) as f32;
+    push_op(
+        raw,
+        CanvasOp::FillPath {
+            path,
+            paint,
+            alpha,
+            rule,
+            paint_ctm: state.transform,
+        },
+    );
+    Ok(Value::UNDEFINED)
+}
+
+fn context_stroke(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let state = surface_state(raw);
+    let local = if let Some(id) = path_id_of(vm, host, arg(args, 0)) {
+        PATH2D_STORE
+            .with(|cell| cell.borrow().get(&id).cloned())
+            .ok_or_else(|| type_error("Invalid Path2D."))?
+    } else if !args.is_empty() && !args[0].is_undefined() {
+        return Err(type_error("The provided value is not a Path2D."));
+    } else {
+        let device = surface_path(raw);
+        let Some(inv) = invert_mat(state.transform) else {
+            return Ok(Value::UNDEFINED);
+        };
+        device.transformed(inv)
+    };
+    let outline = expand_stroke(
+        &local,
+        state.transform,
+        state.line_width,
+        state.line_cap,
+        state.line_join,
+        state.miter_limit,
+        &state.line_dash,
+        state.line_dash_offset,
+    );
+    let paint = resolve_paint(&state.stroke_style);
+    let alpha = state.global_alpha.clamp(0.0, 1.0) as f32;
+    push_op(
+        raw,
+        CanvasOp::StrokePath {
+            outline,
+            paint,
+            alpha,
+            paint_ctm: state.transform,
+        },
+    );
+    Ok(Value::UNDEFINED)
+}
+
+fn context_clip(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let state = surface_state(raw);
+    let first = arg(args, 0);
+    let (path, rule) = if let Some(id) = path_id_of(vm, host, first) {
+        let path = PATH2D_STORE
+            .with(|cell| cell.borrow().get(&id).cloned())
+            .ok_or_else(|| type_error("Invalid Path2D."))?;
+        let rule = fill_rule_for_args(vm, host, args, 1)?;
+        (path.transformed(state.transform), rule)
+    } else {
+        let rule = fill_rule_for_args(vm, host, args, 0)?;
+        (surface_path(raw), rule)
+    };
+    if path.cmds.is_empty() {
+        return Ok(Value::UNDEFINED);
+    }
+    with_surface_mut(raw, |surface| {
+        surface.state.clip_depth += 1;
+    });
+    push_op(raw, CanvasOp::PushClip { path, rule });
+    Ok(Value::UNDEFINED)
+}
+
+fn context_clear_rect(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let x = arg_f64(vm, host, args, 0);
+    let y = arg_f64(vm, host, args, 1);
+    let w = arg_f64(vm, host, args, 2);
+    let h = arg_f64(vm, host, args, 3);
+    if ![x, y, w, h].iter().all(|value| value.is_finite()) || w == 0.0 || h == 0.0 {
+        return Ok(Value::UNDEFINED);
+    }
+    let state = surface_state(raw);
+    let x0 = x.min(x + w);
+    let y0 = y.min(y + h);
+    let w0 = w.abs();
+    let h0 = h.abs();
+    if state.transform == IDENTITY && state.clip_depth == 0 {
+        let (width, height) = surface_dims(raw);
+        if x0 <= 0.0 && y0 <= 0.0 && x0 + w0 >= f64::from(width) && y0 + h0 >= f64::from(height) {
+            with_surface_mut(raw, |surface| {
+                surface.ops.clear();
+                surface.raster_cache = None;
+            });
+            mark_canvas_mutated();
+            return Ok(Value::UNDEFINED);
+        }
+    }
+    push_op(
+        raw,
+        CanvasOp::ClearRect {
+            ctm: state.transform,
+            rect: (x0, y0, w0, h0),
+        },
+    );
+    Ok(Value::UNDEFINED)
+}
+
+fn context_fill_rect(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let x = arg_f64(vm, host, args, 0);
+    let y = arg_f64(vm, host, args, 1);
+    let w = arg_f64(vm, host, args, 2);
+    let h = arg_f64(vm, host, args, 3);
+    if ![x, y, w, h].iter().all(|value| value.is_finite()) || w == 0.0 || h == 0.0 {
+        return Ok(Value::UNDEFINED);
+    }
+    let state = surface_state(raw);
+    let mut path = CanvasPath::default();
+    path.rect(x, y, w, h, state.transform);
+    let paint = resolve_paint(&state.fill_style);
+    let alpha = state.global_alpha.clamp(0.0, 1.0) as f32;
+    push_op(
+        raw,
+        CanvasOp::FillPath {
+            path,
+            paint,
+            alpha,
+            rule: FillRule::NonZero,
+            paint_ctm: state.transform,
+        },
+    );
+    Ok(Value::UNDEFINED)
+}
+
+fn context_stroke_rect(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let x = arg_f64(vm, host, args, 0);
+    let y = arg_f64(vm, host, args, 1);
+    let w = arg_f64(vm, host, args, 2);
+    let h = arg_f64(vm, host, args, 3);
+    if ![x, y, w, h].iter().all(|value| value.is_finite()) || (w == 0.0 && h == 0.0) {
+        return Ok(Value::UNDEFINED);
+    }
+    let state = surface_state(raw);
+    let mut local = CanvasPath::default();
+    if w == 0.0 || h == 0.0 {
+        local.move_to(x, y, IDENTITY);
+        local.line_to(x + w, y + h, IDENTITY);
+    } else {
+        local.rect(x, y, w, h, IDENTITY);
+    }
+    let outline = expand_stroke(
+        &local,
+        state.transform,
+        state.line_width,
+        state.line_cap,
+        state.line_join,
+        state.miter_limit,
+        &state.line_dash,
+        state.line_dash_offset,
+    );
+    let paint = resolve_paint(&state.stroke_style);
+    let alpha = state.global_alpha.clamp(0.0, 1.0) as f32;
+    push_op(
+        raw,
+        CanvasOp::StrokePath {
+            outline,
+            paint,
+            alpha,
+            paint_ctm: state.transform,
+        },
+    );
+    Ok(Value::UNDEFINED)
+}
+
+fn context_set_line_dash(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let value = arg(args, 0);
+    if !value.is_object() {
+        return Ok(Value::UNDEFINED);
+    }
+    let length = get_prop(vm, host, value, "length")
+        .map(|v| f64_of(vm, host, v))
+        .unwrap_or(0.0)
+        .max(0.0)
+        .trunc() as usize;
+    let mut pattern = Vec::with_capacity(length);
+    for index in 0..length {
+        let item = get_element(vm, host, value, Value::from_i32(index as i32))?;
+        let number = f64_of(vm, host, item);
+        if !number.is_finite() || number < 0.0 {
+            return Ok(Value::UNDEFINED);
+        }
+        pattern.push(number);
+    }
+    if !pattern.len().is_multiple_of(2) {
+        let clone = pattern.clone();
+        pattern.extend(clone);
+    }
+    with_surface_mut(raw, |surface| surface.state.line_dash = pattern);
+    Ok(Value::UNDEFINED)
+}
+
+fn context_get_line_dash(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let dash = surface_state(raw).line_dash;
+    let items: Vec<Value> = dash.into_iter().map(Value::from_number).collect();
+    Ok(make_js_array(vm, host, &items, None))
+}
+
+fn context_is_point_in_path(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let state = surface_state(raw);
+    let first = arg(args, 0);
+    let (path, rule, x, y) = if let Some(id) = path_id_of(vm, host, first) {
+        if args.len() < 3 {
+            return Err(type_error("isPointInPath requires at least 3 arguments."));
+        }
+        let local = PATH2D_STORE
+            .with(|cell| cell.borrow().get(&id).cloned())
+            .ok_or_else(|| type_error("Invalid Path2D."))?;
+        let rule = fill_rule_for_args(vm, host, args, 3)?;
+        (
+            local.transformed(state.transform),
+            rule,
+            arg_f64(vm, host, args, 1),
+            arg_f64(vm, host, args, 2),
+        )
+    } else {
+        if args.len() > 3 {
+            return Err(type_error("isPointInPath: invalid arguments."));
+        }
+        let rule = fill_rule_for_args(vm, host, args, 2)?;
+        (
+            surface_path(raw),
+            rule,
+            arg_f64(vm, host, args, 0),
+            arg_f64(vm, host, args, 1),
+        )
+    };
+    if !x.is_finite() || !y.is_finite() {
+        return Ok(Value::FALSE);
+    }
+    let contours = path.flatten();
+    Ok(if point_in_contours(&contours, x, y, rule) {
+        Value::TRUE
+    } else {
+        Value::FALSE
+    })
+}
+
+fn context_is_point_in_stroke(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let state = surface_state(raw);
+    let first = arg(args, 0);
+    let (local, x, y) = if let Some(id) = path_id_of(vm, host, first) {
+        if args.len() < 3 {
+            return Err(type_error("isPointInStroke requires at least 3 arguments."));
+        }
+        let local = PATH2D_STORE
+            .with(|cell| cell.borrow().get(&id).cloned())
+            .ok_or_else(|| type_error("Invalid Path2D."))?;
+        (
+            local,
+            arg_f64(vm, host, args, 1),
+            arg_f64(vm, host, args, 2),
+        )
+    } else {
+        if args.len() > 2 {
+            return Err(type_error("parameter 1 is not of type 'Path2D'."));
+        }
+        let device = surface_path(raw);
+        let Some(inv) = invert_mat(state.transform) else {
+            return Ok(Value::FALSE);
+        };
+        (
+            device.transformed(inv),
+            arg_f64(vm, host, args, 0),
+            arg_f64(vm, host, args, 1),
+        )
+    };
+    if !x.is_finite() || !y.is_finite() {
+        return Ok(Value::FALSE);
+    }
+    let outline = expand_stroke(
+        &local,
+        state.transform,
+        state.line_width,
+        state.line_cap,
+        state.line_join,
+        state.miter_limit,
+        &state.line_dash,
+        state.line_dash_offset,
+    );
+    let contours = outline.flatten();
+    Ok(if point_in_contours(&contours, x, y, FillRule::NonZero) {
+        Value::TRUE
+    } else {
+        Value::FALSE
+    })
+}
+
+fn draw_canvas_text(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+    stroke: bool,
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let text = arg_str(vm, host, args, 0);
+    if text.is_empty() {
+        return Ok(Value::UNDEFINED);
+    }
+    let x = arg_f64(vm, host, args, 1);
+    let y = arg_f64(vm, host, args, 2);
+    if !x.is_finite() || !y.is_finite() {
+        return Ok(Value::UNDEFINED);
+    }
+    let state = surface_state(raw);
+    let size = parse_font_size(&state.font);
+    let letter = parse_css_px(&state.letter_spacing);
+    let word = parse_css_px(&state.word_spacing);
+    let width = measure_text_width(&text, size, letter, word);
+    let rtl = state.direction == "rtl";
+    let tx = x + text_align_shift(&state.text_align, width, rtl);
+    let ty = y + text_baseline_shift(&state.text_baseline, size);
+    let style = if stroke {
+        &state.stroke_style
+    } else {
+        &state.fill_style
+    };
+    let paint = resolve_paint(style);
+    let alpha = state.global_alpha.clamp(0.0, 1.0) as f32;
+    let op = if stroke {
+        CanvasOp::StrokeText {
+            text,
+            x: tx,
+            y: ty,
+            size,
+            width,
+            ctm: state.transform,
+            paint,
+            alpha,
+        }
+    } else {
+        CanvasOp::FillText {
+            text,
+            x: tx,
+            y: ty,
+            size,
+            width,
+            ctm: state.transform,
+            paint,
+            alpha,
+        }
+    };
+    push_op(raw, op);
+    Ok(Value::UNDEFINED)
+}
+
+fn context_fill_text(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    draw_canvas_text(vm, host, this, args, false)
+}
+
+fn context_stroke_text(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    draw_canvas_text(vm, host, this, args, true)
+}
+
+fn context_measure_text(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let text = arg_str(vm, host, args, 0);
+    let state = surface_state(raw);
+    let size = parse_font_size(&state.font);
+    let letter = parse_css_px(&state.letter_spacing);
+    let word = parse_css_px(&state.word_spacing);
+    let width = measure_text_width(&text, size, letter, word);
+    let ascent = size * 0.8;
+    let descent = size * 0.2;
+    Ok(make_plain_object(
+        vm,
+        host,
+        &[
+            ("width", Value::from_number(width)),
+            ("actualBoundingBoxAscent", Value::from_number(ascent)),
+            ("actualBoundingBoxDescent", Value::from_number(descent)),
+            ("actualBoundingBoxLeft", Value::from_number(0.0)),
+            ("actualBoundingBoxRight", Value::from_number(width)),
+            ("fontBoundingBoxAscent", Value::from_number(size * 0.9)),
+            ("fontBoundingBoxDescent", Value::from_number(size * 0.25)),
+            ("emHeightAscent", Value::from_number(ascent)),
+            ("emHeightDescent", Value::from_number(descent)),
+            ("alphabeticBaseline", Value::from_number(0.0)),
+            ("hangingBaseline", Value::from_number(ascent)),
+            ("ideographicBaseline", Value::from_number(-descent)),
+        ],
+    ))
+}
+
+fn context_create_linear_gradient(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let x0 = arg_f64(vm, host, args, 0);
+    let y0 = arg_f64(vm, host, args, 1);
+    let x1 = arg_f64(vm, host, args, 2);
+    let y1 = arg_f64(vm, host, args, 3);
+    if ![x0, y0, x1, y1].iter().all(|value| value.is_finite()) {
+        return Err(type_error("Gradient coordinates must be finite."));
+    }
+    let data = GradientData {
+        kind: GradientKind::Linear { x0, y0, x1, y1 },
+        stops: Vec::new(),
+    };
+    Ok(make_gradient_value(vm, host, data))
+}
+
+fn context_create_radial_gradient(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let x0 = arg_f64(vm, host, args, 0);
+    let y0 = arg_f64(vm, host, args, 1);
+    let r0 = arg_f64(vm, host, args, 2);
+    let x1 = arg_f64(vm, host, args, 3);
+    let y1 = arg_f64(vm, host, args, 4);
+    let r1 = arg_f64(vm, host, args, 5);
+    if ![x0, y0, r0, x1, y1, r1]
+        .iter()
+        .all(|value| value.is_finite())
+    {
+        return Err(type_error("Gradient coordinates must be finite."));
+    }
+    if r0 < 0.0 || r1 < 0.0 {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "IndexSizeError",
+            "Radial gradient radii must not be negative.",
+        ));
+    }
+    let data = GradientData {
+        kind: GradientKind::Radial {
+            x0,
+            y0,
+            r0,
+            x1,
+            y1,
+            r1,
+        },
+        stops: Vec::new(),
+    };
+    Ok(make_gradient_value(vm, host, data))
+}
+
+fn context_create_conic_gradient(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let x = arg_f64(vm, host, args, 0);
+    let y = arg_f64(vm, host, args, 1);
+    let angle = arg_f64(vm, host, args, 2);
+    if ![x, y, angle].iter().all(|value| value.is_finite()) {
+        return Err(type_error("Gradient coordinates must be finite."));
+    }
+    let data = GradientData {
+        kind: GradientKind::Linear {
+            x0: x,
+            y0: y,
+            x1: x + 1.0,
+            y1: y,
+        },
+        stops: Vec::new(),
+    };
+    Ok(make_gradient_value(vm, host, data))
+}
+
+fn context_gradient_add_stop(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let id = gradient_id_of(vm, host, this).ok_or_else(|| type_error("Illegal invocation"))?;
+    let offset = arg_f64(vm, host, args, 0);
+    if !offset.is_finite() || !(0.0..=1.0).contains(&offset) {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "IndexSizeError",
+            "Color stop offset must be between 0 and 1.",
+        ));
+    }
+    let css = arg_str(vm, host, args, 1);
+    let color = parse_css_color(&css)
+        .ok_or_else(|| throw_dom_exception(vm, host, "SyntaxError", "Invalid color stop color."))?;
+    GRADIENT_STORE.with(|cell| {
+        if let Some(data) = cell.borrow_mut().get_mut(&id) {
+            data.stops.push(GradientStop {
+                offset: offset as f32,
+                color,
+            });
+            data.stops.sort_by(|a, b| {
+                a.offset
+                    .partial_cmp(&b.offset)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
+    });
+    Ok(Value::UNDEFINED)
+}
+
+fn resolve_image_resource(node: NodeId) -> Option<(u64, u32, u32)> {
+    let raw = attr_string_ro(node, "src")?;
+    with_state(|state| {
+        let url = state
+            .resolve_url(&raw)
+            .map(|value| value.to_string())
+            .unwrap_or(raw);
+        let hash = *state.resources.image_by_url.get(&url)?;
+        let asset = state.resources.images.get(&hash)?;
+        Some((hash, asset.width, asset.height))
+    })
+}
+
+fn image_source_is_cross_origin(node: NodeId) -> bool {
+    let Some(raw) = attr_string_ro(node, "src") else {
+        return false;
+    };
+    if raw.starts_with("data:") || raw.starts_with("blob:") {
+        return false;
+    }
+    with_state(|state| {
+        let Some(url) = state.resolve_url(&raw) else {
+            return false;
+        };
+        url.origin() != state.url.origin()
+    })
+}
+
+fn context_create_pattern(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let source = arg(args, 0);
+    let Some(node) = WaveWindState::unwrap_node(vm, source) else {
+        return Err(type_error(
+            "parameter 1 is not of type 'CanvasImageSource'.",
+        ));
+    };
+    let tag = element_tag(vm, node).to_ascii_lowercase();
+    let pattern_source = match tag.as_str() {
+        "canvas" => PatternSource::Canvas {
+            raw: node.raw(),
+            width: attr_dimension(node, "width", DEFAULT_WIDTH),
+            height: attr_dimension(node, "height", DEFAULT_HEIGHT),
+        },
+        "img" => match resolve_image_resource(node) {
+            Some((hash, width, height)) => PatternSource::Image {
+                hash,
+                width,
+                height,
+            },
+            None => return Ok(Value::NULL),
+        },
+        "video" | "image" => return Ok(Value::NULL),
+        _ => {
+            return Err(type_error(
+                "parameter 1 is not of type 'CanvasImageSource'.",
+            ));
+        }
+    };
+    let repeat = arg_str(vm, host, args, 1);
+    if !matches!(
+        repeat.as_str(),
+        "repeat" | "repeat-x" | "repeat-y" | "no-repeat"
+    ) {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "SyntaxError",
+            "Invalid repetition value.",
+        ));
+    }
+    let data = PatternData {
+        source: pattern_source,
+        repeat,
+        transform: IDENTITY,
+    };
+    Ok(make_pattern_value(vm, host, data))
+}
+
+fn context_pattern_set_transform(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let id = pattern_id_of(vm, host, this).ok_or_else(|| type_error("Illegal invocation"))?;
+    let transform = matrix_from_value(vm, host, arg(args, 0))?;
+    PATTERN_STORE.with(|cell| {
+        if let Some(data) = cell.borrow_mut().get_mut(&id) {
+            data.transform = transform;
+        }
+    });
+    Ok(Value::UNDEFINED)
+}
+
+fn context_draw_image(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let source_value = arg(args, 0);
+    let Some(node) = WaveWindState::unwrap_node(vm, source_value) else {
+        return Err(type_error(
+            "parameter 1 is not of type 'CanvasImageSource'.",
+        ));
+    };
+    let tag = element_tag(vm, node).to_ascii_lowercase();
+    let (image_source, source_w, source_h, tainted) = match tag.as_str() {
+        "canvas" => {
+            let raw_id = node.raw();
+            let (width, height) = with_surface_dims_or_attrs(raw_id, node);
+            let tainted = CANVAS_STORE.with(|cell| {
+                cell.borrow()
+                    .get(&raw_id)
+                    .is_some_and(|surface| surface.tainted)
+            });
+            (
+                ImageSource::Canvas {
+                    raw: raw_id,
+                    width,
+                    height,
+                },
+                f64::from(width),
+                f64::from(height),
+                tainted,
+            )
+        }
+        "img" => {
+            let Some((hash, width, height)) = resolve_image_resource(node) else {
+                return Ok(Value::UNDEFINED);
+            };
+            (
+                ImageSource::Image {
+                    hash,
+                    width,
+                    height,
+                },
+                f64::from(width),
+                f64::from(height),
+                image_source_is_cross_origin(node),
+            )
+        }
+        "video" | "image" => return Ok(Value::UNDEFINED),
+        _ => {
+            return Err(type_error(
+                "parameter 1 is not of type 'CanvasImageSource'.",
+            ));
+        }
+    };
+    let args_len = args.len();
+    let (sx, sy, sw, sh, dx, dy, dw, dh) = match args_len {
+        3 => (
+            0.0,
+            0.0,
+            source_w,
+            source_h,
+            arg_f64(vm, host, args, 1),
+            arg_f64(vm, host, args, 2),
+            source_w,
+            source_h,
+        ),
+        5 => (
+            0.0,
+            0.0,
+            source_w,
+            source_h,
+            arg_f64(vm, host, args, 1),
+            arg_f64(vm, host, args, 2),
+            arg_f64(vm, host, args, 3),
+            arg_f64(vm, host, args, 4),
+        ),
+        9 => (
+            arg_f64(vm, host, args, 1),
+            arg_f64(vm, host, args, 2),
+            arg_f64(vm, host, args, 3),
+            arg_f64(vm, host, args, 4),
+            arg_f64(vm, host, args, 5),
+            arg_f64(vm, host, args, 6),
+            arg_f64(vm, host, args, 7),
+            arg_f64(vm, host, args, 8),
+        ),
+        _ => return Err(type_error("drawImage: valid overload not found.")),
+    };
+    if ![sx, sy, sw, sh, dx, dy, dw, dh]
+        .iter()
+        .all(|value| value.is_finite())
+    {
+        return Ok(Value::UNDEFINED);
+    }
+    if sw == 0.0 || sh == 0.0 || dw == 0.0 || dh == 0.0 {
+        return Ok(Value::UNDEFINED);
+    }
+    if tainted {
+        with_surface_mut(raw, |surface| surface.tainted = true);
+    }
+    let state = surface_state(raw);
+    let alpha = state.global_alpha.clamp(0.0, 1.0) as f32;
+    push_op(
+        raw,
+        CanvasOp::DrawImage {
+            ctm: state.transform,
+            dest: (dx, dy, dw, dh),
+            src: (sx, sy, sw, sh),
+            source: image_source,
+            alpha,
+        },
+    );
+    Ok(Value::UNDEFINED)
+}
+
+fn with_surface_dims_or_attrs(raw: u32, node: NodeId) -> (u32, u32) {
+    let stored = CANVAS_STORE.with(|cell| {
+        cell.borrow()
+            .get(&raw)
+            .map(|surface| (surface.width, surface.height))
+    });
+    stored.unwrap_or_else(|| {
+        (
+            attr_dimension(node, "width", DEFAULT_WIDTH),
+            attr_dimension(node, "height", DEFAULT_HEIGHT),
+        )
+    })
+}
+
+fn context_create_image_data(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let first = arg(args, 0);
+    if first.is_object() {
+        let width = get_prop(vm, host, first, "width")
+            .map(|v| f64_of(vm, host, v))
+            .unwrap_or(f64::NAN);
+        let height = get_prop(vm, host, first, "height")
+            .map(|v| f64_of(vm, host, v))
+            .unwrap_or(f64::NAN);
+        if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+            return Err(type_error("Invalid ImageData dimensions."));
+        }
+        let w = width.abs().trunc().min(f64::from(MAX_CANVAS_DIM)) as u32;
+        let h = height.abs().trunc().min(f64::from(MAX_CANVAS_DIM)) as u32;
+        let bytes = vec![0u8; (w as usize) * (h as usize) * 4];
+        return make_image_data_value(vm, host, w, h, &bytes);
+    }
+    if first.is_nullish() {
+        return Err(type_error("parameter 1 is not of type 'unsigned long'."));
+    }
+    let width = arg_f64(vm, host, args, 0);
+    let height = arg_f64(vm, host, args, 1);
+    if !width.is_finite() || !height.is_finite() {
+        return Err(type_error("The provided value is not a finite number."));
+    }
+    let w = width.abs().trunc();
+    let h = height.abs().trunc();
+    if w <= 0.0 || h <= 0.0 {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "IndexSizeError",
+            "The source width or height is zero.",
+        ));
+    }
+    let w = w.min(f64::from(MAX_CANVAS_DIM)) as u32;
+    let h = h.min(f64::from(MAX_CANVAS_DIM)) as u32;
+    let bytes = vec![0u8; (w as usize) * (h as usize) * 4];
+    make_image_data_value(vm, host, w, h, &bytes)
+}
+
+fn context_get_image_data(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let tainted = CANVAS_STORE.with(|cell| {
+        cell.borrow()
+            .get(&raw)
+            .is_some_and(|surface| surface.tainted)
+    });
+    if tainted {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "SecurityError",
+            "The canvas has been tainted by cross-origin data.",
+        ));
+    }
+    let sx = arg_f64(vm, host, args, 0);
+    let sy = arg_f64(vm, host, args, 1);
+    let sw = arg_f64(vm, host, args, 2);
+    let sh = arg_f64(vm, host, args, 3);
+    if ![sx, sy, sw, sh].iter().all(|value| value.is_finite()) {
+        return Err(type_error("The provided value is not a finite number."));
+    }
+    let sw_abs = sw.abs().trunc();
+    let sh_abs = sh.abs().trunc();
+    if sw_abs == 0.0 || sh_abs == 0.0 {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "IndexSizeError",
+            "The source width or height is zero.",
+        ));
+    }
+    if sw_abs * sh_abs > 16_777_216.0 {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "IndexSizeError",
+            "The source area is too large.",
+        ));
+    }
+    let w = sw_abs as u32;
+    let h = sh_abs as u32;
+    let (canvas_w, canvas_h) = surface_dims(raw);
+    let pixels = canvas_pixels(raw).unwrap_or_else(|| Rc::new(Vec::new()));
+    let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
+    let base_x = sx.trunc() as i64;
+    let base_y = sy.trunc() as i64;
+    for row in 0..h {
+        let source_y = base_y + i64::from(row);
+        if source_y < 0 || source_y >= i64::from(canvas_h) {
+            continue;
+        }
+        for col in 0..w {
+            let source_x = base_x + i64::from(col);
+            if source_x < 0 || source_x >= i64::from(canvas_w) {
+                continue;
+            }
+            let source_index = ((source_y as usize * canvas_w as usize) + source_x as usize) * 4;
+            let target_index = ((row as usize * w as usize) + col as usize) * 4;
+            if let Some(bytes) = pixels.get(source_index..source_index + 4) {
+                out[target_index..target_index + 4].copy_from_slice(bytes);
+            }
+        }
+    }
+    make_image_data_value(vm, host, w, h, &out)
+}
+
+fn context_put_image_data(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let image = arg(args, 0);
+    let (data_w, data_h, bytes) = read_image_data(vm, host, image)?;
+    let dx = arg_f64(vm, host, args, 1);
+    let dy = arg_f64(vm, host, args, 2);
+    if !dx.is_finite() || !dy.is_finite() {
+        return Ok(Value::UNDEFINED);
+    }
+    let mut dirty_x = 0i64;
+    let mut dirty_y = 0i64;
+    let mut dirty_w = i64::from(data_w);
+    let mut dirty_h = i64::from(data_h);
+    if args.len() >= 7 {
+        let values = [
+            arg_f64(vm, host, args, 3),
+            arg_f64(vm, host, args, 4),
+            arg_f64(vm, host, args, 5),
+            arg_f64(vm, host, args, 6),
+        ];
+        if !values.iter().all(|value| value.is_finite()) {
+            return Ok(Value::UNDEFINED);
+        }
+        dirty_x = values[0].trunc() as i64;
+        dirty_y = values[1].trunc() as i64;
+        dirty_w = values[2].trunc() as i64;
+        dirty_h = values[3].trunc() as i64;
+    }
+    let left = dirty_x.max(0);
+    let top = dirty_y.max(0);
+    let right = (dirty_x + dirty_w).min(i64::from(data_w));
+    let bottom = (dirty_y + dirty_h).min(i64::from(data_h));
+    if right <= left || bottom <= top {
+        return Ok(Value::UNDEFINED);
+    }
+    let width = (right - left) as u32;
+    let height = (bottom - top) as u32;
+    let mut sub = vec![0u8; (width as usize) * (height as usize) * 4];
+    for row in 0..height {
+        let source_row = (top as u32 + row) as usize;
+        for col in 0..width {
+            let source_col = (left as u32 + col) as usize;
+            let source_index = (source_row * data_w as usize + source_col) * 4;
+            let target_index = (row as usize * width as usize + col as usize) * 4;
+            if let Some(bytes) = bytes.get(source_index..source_index + 4) {
+                sub[target_index..target_index + 4].copy_from_slice(bytes);
+            }
+        }
+    }
+    push_op(
+        raw,
+        CanvasOp::PutImageData {
+            dx: dx.trunc() as i32 + left as i32,
+            dy: dy.trunc() as i32 + top as i32,
+            width,
+            height,
+            data: sub,
+        },
+    );
+    Ok(Value::UNDEFINED)
+}
+
+fn context_get_context_attributes(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let color_space = str_value(vm, "srgb");
+    Ok(make_plain_object(
+        vm,
+        host,
+        &[
+            ("alpha", Value::TRUE),
+            ("desynchronized", Value::FALSE),
+            ("colorSpace", color_space),
+            ("willReadFrequently", Value::FALSE),
+        ],
+    ))
+}
+
+fn context_is_context_lost(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(Value::FALSE)
+}
+
+// ---------------------------------------------------------------------------
+// Path2D bindings
+// ---------------------------------------------------------------------------
+
+fn make_path2d_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, path: CanvasPath) -> Value {
+    let id = alloc_id();
+    PATH2D_STORE.with(|cell| cell.borrow_mut().insert(id, path));
+    let proto = hidden_proto(vm, "__ks_path2d_proto");
+    let value = make_plain_object_with_proto(vm, host, proto, &[]);
+    set_internal(vm, host, value, "__ks_path_id", Value::from_u32(id));
+    value
+}
+
+fn with_path2d<R>(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    f: impl FnOnce(&mut CanvasPath) -> R,
+) -> Result<R, JsError> {
+    let id = path_id_of(vm, host, this).ok_or_else(|| type_error("Illegal invocation"))?;
+    PATH2D_STORE.with(|cell| {
+        let mut map = cell.borrow_mut();
+        let path = map
+            .get_mut(&id)
+            .ok_or_else(|| type_error("Illegal invocation"))?;
+        Ok(f(path))
+    })
+}
+
+fn path2d_ctor(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let init = arg(args, 0);
+    let path = if let Some(id) = path_id_of(vm, host, init) {
+        PATH2D_STORE
+            .with(|cell| cell.borrow().get(&id).cloned())
+            .unwrap_or_default()
+    } else if init.is_string() {
+        CanvasPath::parse_svg(&str_of(vm, host, init))
+    } else {
+        CanvasPath::default()
+    };
+    Ok(make_path2d_value(vm, host, path))
+}
+
+fn path2d_close_path(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    with_path2d(vm, host, this, |path| path.close())?;
+    Ok(Value::UNDEFINED)
+}
+
+fn path2d_move_to(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let x = arg_f64(vm, host, args, 0);
+    let y = arg_f64(vm, host, args, 1);
+    with_path2d(vm, host, this, |path| path.move_to(x, y, IDENTITY))?;
+    Ok(Value::UNDEFINED)
+}
+
+fn path2d_line_to(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let x = arg_f64(vm, host, args, 0);
+    let y = arg_f64(vm, host, args, 1);
+    with_path2d(vm, host, this, |path| path.line_to(x, y, IDENTITY))?;
+    Ok(Value::UNDEFINED)
+}
+
+fn path2d_quadratic_curve_to(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let cx = arg_f64(vm, host, args, 0);
+    let cy = arg_f64(vm, host, args, 1);
+    let x = arg_f64(vm, host, args, 2);
+    let y = arg_f64(vm, host, args, 3);
+    with_path2d(vm, host, this, |path| path.quad_to(cx, cy, x, y, IDENTITY))?;
+    Ok(Value::UNDEFINED)
+}
+
+fn path2d_bezier_curve_to(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let c1x = arg_f64(vm, host, args, 0);
+    let c1y = arg_f64(vm, host, args, 1);
+    let c2x = arg_f64(vm, host, args, 2);
+    let c2y = arg_f64(vm, host, args, 3);
+    let x = arg_f64(vm, host, args, 4);
+    let y = arg_f64(vm, host, args, 5);
+    with_path2d(vm, host, this, |path| {
+        path.curve_to(c1x, c1y, c2x, c2y, x, y, IDENTITY)
+    })?;
+    Ok(Value::UNDEFINED)
+}
+
+fn path2d_arc(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let x = arg_f64(vm, host, args, 0);
+    let y = arg_f64(vm, host, args, 1);
+    let Some(radius) = parse_radius_arg(vm, host, args, 2, "Radius")? else {
+        return Ok(Value::UNDEFINED);
+    };
+    let start = arg_f64(vm, host, args, 3);
+    let end = arg_f64(vm, host, args, 4);
+    let ccw = crate::dom_bindings::helpers::arg_bool(vm, args, 5);
+    with_path2d(vm, host, this, |path| {
+        path.ellipse_arc(x, y, radius, radius, 0.0, start, end, ccw, IDENTITY)
+    })?;
+    Ok(Value::UNDEFINED)
+}
+
+fn path2d_ellipse(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let x = arg_f64(vm, host, args, 0);
+    let y = arg_f64(vm, host, args, 1);
+    let Some(rx) = parse_radius_arg(vm, host, args, 2, "RadiusX")? else {
+        return Ok(Value::UNDEFINED);
+    };
+    let Some(ry) = parse_radius_arg(vm, host, args, 3, "RadiusY")? else {
+        return Ok(Value::UNDEFINED);
+    };
+    let rotation = arg_f64(vm, host, args, 4);
+    let start = arg_f64(vm, host, args, 5);
+    let end = arg_f64(vm, host, args, 6);
+    let ccw = crate::dom_bindings::helpers::arg_bool(vm, args, 7);
+    with_path2d(vm, host, this, |path| {
+        path.ellipse_arc(x, y, rx, ry, rotation, start, end, ccw, IDENTITY)
+    })?;
+    Ok(Value::UNDEFINED)
+}
+
+fn path2d_arc_to(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let x1 = arg_f64(vm, host, args, 0);
+    let y1 = arg_f64(vm, host, args, 1);
+    let x2 = arg_f64(vm, host, args, 2);
+    let y2 = arg_f64(vm, host, args, 3);
+    let Some(radius) = parse_radius_arg(vm, host, args, 4, "Radius")? else {
+        return Ok(Value::UNDEFINED);
+    };
+    with_path2d(vm, host, this, |path| {
+        path.arc_to(x1, y1, x2, y2, radius, IDENTITY)
+    })?;
+    Ok(Value::UNDEFINED)
+}
+
+fn path2d_rect(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let x = arg_f64(vm, host, args, 0);
+    let y = arg_f64(vm, host, args, 1);
+    let w = arg_f64(vm, host, args, 2);
+    let h = arg_f64(vm, host, args, 3);
+    with_path2d(vm, host, this, |path| path.rect(x, y, w, h, IDENTITY))?;
+    Ok(Value::UNDEFINED)
+}
+
+fn path2d_round_rect(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let x = arg_f64(vm, host, args, 0);
+    let y = arg_f64(vm, host, args, 1);
+    let w = arg_f64(vm, host, args, 2);
+    let h = arg_f64(vm, host, args, 3);
+    let radii = parse_round_rect_radii(vm, host, arg(args, 4))?;
+    with_path2d(vm, host, this, |path| {
+        path.round_rect(x, y, w, h, radii, IDENTITY)
+    })?;
+    Ok(Value::UNDEFINED)
+}
+
+fn path2d_add_path(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let source_id = path_id_of(vm, host, arg(args, 0))
+        .ok_or_else(|| type_error("Path2D.addPath: argument is not a Path2D."))?;
+    let source = PATH2D_STORE
+        .with(|cell| cell.borrow().get(&source_id).cloned())
+        .ok_or_else(|| type_error("Path2D.addPath: argument is not a Path2D."))?;
+    let matrix = matrix_from_value(vm, host, arg(args, 1))?;
+    with_path2d(vm, host, this, |path| path.append_path(&source, matrix))?;
+    Ok(Value::UNDEFINED)
+}
+
+// ---------------------------------------------------------------------------
+// ImageData bindings
+// ---------------------------------------------------------------------------
+
+fn image_data_ctor(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let first = arg(args, 0);
+    if first.is_object() {
+        let width = arg_f64(vm, host, args, 1);
+        if !width.is_finite() || width <= 0.0 {
+            return Err(type_error("ImageData width must be positive."));
+        }
+        let w = width.trunc() as u32;
+        if w == 0 || w > MAX_CANVAS_DIM {
+            return Err(throw_dom_exception(
+                vm,
+                host,
+                "IndexSizeError",
+                "ImageData width is out of range.",
+            ));
+        }
+        let length = get_prop(vm, host, first, "length")
+            .map(|v| f64_of(vm, host, v))
+            .unwrap_or(0.0)
+            .max(0.0) as usize;
+        let height = if args.len() >= 3 && !args[2].is_undefined() {
+            let value = arg_f64(vm, host, args, 2);
+            if !value.is_finite() || value <= 0.0 {
+                return Err(type_error("ImageData height must be positive."));
+            }
+            value.trunc() as u32
+        } else {
+            let derived = length / (4 * w as usize).max(1);
+            if derived == 0 {
+                return Err(type_error("ImageData data length is invalid."));
+            }
+            derived as u32
+        };
+        if height == 0 || height > MAX_CANVAS_DIM {
+            return Err(throw_dom_exception(
+                vm,
+                host,
+                "IndexSizeError",
+                "ImageData height is out of range.",
+            ));
+        }
+        let total = (w as usize) * (height as usize) * 4;
+        let mut bytes = vec![0u8; total];
+        let copy_len = length.min(total);
+        for (index, slot) in bytes.iter_mut().enumerate().take(copy_len) {
+            let item = get_element(vm, host, first, Value::from_i32(index as i32))?;
+            *slot = f64_of(vm, host, item).round().clamp(0.0, 255.0) as u8;
+        }
+        return make_image_data_value(vm, host, w, height, &bytes);
+    }
+    let width = arg_f64(vm, host, args, 0);
+    let height = arg_f64(vm, host, args, 1);
+    if !width.is_finite() || !height.is_finite() {
+        return Err(type_error("ImageData dimensions must be finite."));
+    }
+    let w = width.trunc();
+    let h = height.trunc();
+    if w <= 0.0 || h <= 0.0 {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "IndexSizeError",
+            "ImageData dimensions must be positive.",
+        ));
+    }
+    if w > f64::from(MAX_CANVAS_DIM) || h > f64::from(MAX_CANVAS_DIM) {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "IndexSizeError",
+            "ImageData dimensions are out of range.",
+        ));
+    }
+    let w = w as u32;
+    let h = h as u32;
+    let bytes = vec![0u8; (w as usize) * (h as usize) * 4];
+    make_image_data_value(vm, host, w, h, &bytes)
+}
+
+fn imagedata_prop_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    name: &str,
+) -> Result<Value, JsError> {
+    if !this.is_object() {
+        return Err(type_error("Illegal invocation"));
+    }
+    get_prop(vm, host, this, name)
+}
+
+macro_rules! imagedata_getter {
+    ($fn_name:ident, $prop:literal) => {
+        fn $fn_name(
+            vm: &mut Vm,
+            host: &mut dyn HostHooks<Vm>,
+            this: Value,
+            _args: &[Value],
+        ) -> Result<Value, JsError> {
+            imagedata_prop_get(vm, host, this, $prop)
+        }
+    };
+}
+
+imagedata_getter!(imagedata_width_get, "width");
+imagedata_getter!(imagedata_height_get, "height");
+imagedata_getter!(imagedata_data_get, "data");
+imagedata_getter!(imagedata_color_space_get, "colorSpace");
+
+// ---------------------------------------------------------------------------
+// DOMMatrix / DOMMatrixReadOnly bindings
+// ---------------------------------------------------------------------------
+
+macro_rules! matrix_getter {
+    ($fn_name:ident, $value:expr) => {
+        fn $fn_name(
+            vm: &mut Vm,
+            host: &mut dyn HostHooks<Vm>,
+            this: Value,
+            _args: &[Value],
+        ) -> Result<Value, JsError> {
+            let m = matrix_this(vm, host, this)?;
+            let getter: fn([f64; 6]) -> f64 = $value;
+            Ok(Value::from_number(getter(m)))
+        }
+    };
+}
+
+macro_rules! matrix_setter {
+    ($fn_name:ident, $index:expr) => {
+        fn $fn_name(
+            vm: &mut Vm,
+            host: &mut dyn HostHooks<Vm>,
+            this: Value,
+            args: &[Value],
+        ) -> Result<Value, JsError> {
+            let mut m = matrix_this(vm, host, this)?;
+            let value = arg_f64(vm, host, args, 0);
+            if value.is_finite() {
+                m[$index] = value;
+                write_matrix_this(vm, host, this, m);
+            }
+            Ok(Value::UNDEFINED)
+        }
+    };
+}
+
+matrix_getter!(matrix_get_a, |m| m[0]);
+matrix_getter!(matrix_get_b, |m| m[1]);
+matrix_getter!(matrix_get_c, |m| m[2]);
+matrix_getter!(matrix_get_d, |m| m[3]);
+matrix_getter!(matrix_get_e, |m| m[4]);
+matrix_getter!(matrix_get_f, |m| m[5]);
+matrix_getter!(matrix_get_m11, |m| m[0]);
+matrix_getter!(matrix_get_m12, |m| m[1]);
+matrix_getter!(matrix_get_m13, |_| 0.0);
+matrix_getter!(matrix_get_m14, |_| 0.0);
+matrix_getter!(matrix_get_m21, |m| m[2]);
+matrix_getter!(matrix_get_m22, |m| m[3]);
+matrix_getter!(matrix_get_m23, |_| 0.0);
+matrix_getter!(matrix_get_m24, |_| 0.0);
+matrix_getter!(matrix_get_m31, |_| 0.0);
+matrix_getter!(matrix_get_m32, |_| 0.0);
+matrix_getter!(matrix_get_m33, |_| 1.0);
+matrix_getter!(matrix_get_m34, |_| 0.0);
+matrix_getter!(matrix_get_m41, |m| m[4]);
+matrix_getter!(matrix_get_m42, |m| m[5]);
+matrix_getter!(matrix_get_m43, |_| 0.0);
+matrix_getter!(matrix_get_m44, |_| 1.0);
+matrix_setter!(matrix_set_a, 0);
+matrix_setter!(matrix_set_b, 1);
+matrix_setter!(matrix_set_c, 2);
+matrix_setter!(matrix_set_d, 3);
+matrix_setter!(matrix_set_e, 4);
+matrix_setter!(matrix_set_f, 5);
+matrix_setter!(matrix_set_m11, 0);
+matrix_setter!(matrix_set_m12, 1);
+matrix_setter!(matrix_set_m21, 2);
+matrix_setter!(matrix_set_m22, 3);
+matrix_setter!(matrix_set_m41, 4);
+matrix_setter!(matrix_set_m42, 5);
+
+fn matrix_is2d_get(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(Value::TRUE)
+}
+
+fn matrix_is_identity_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let m = matrix_this(vm, host, this)?;
+    let identity =
+        m[0] == 1.0 && m[1] == 0.0 && m[2] == 0.0 && m[3] == 1.0 && m[4] == 0.0 && m[5] == 0.0;
+    Ok(if identity { Value::TRUE } else { Value::FALSE })
+}
+
+fn opt_arg_f64(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    args: &[Value],
+    index: usize,
+    default: f64,
+) -> f64 {
+    match args.get(index) {
+        Some(value) if !value.is_undefined() => arg_f64(vm, host, args, index),
+        _ => default,
+    }
+}
+
+fn rotation_matrix(angle_rad: f64) -> [f64; 6] {
+    let (sin, cos) = angle_rad.sin_cos();
+    [cos, sin, -sin, cos, 0.0, 0.0]
+}
+
+fn transform_about_origin(m: [f64; 6], op: [f64; 6], ox: f64, oy: f64) -> [f64; 6] {
+    if ox == 0.0 && oy == 0.0 {
+        return mul_mat(m, op);
+    }
+    let to_origin = [1.0, 0.0, 0.0, 1.0, ox, oy];
+    let back = [1.0, 0.0, 0.0, 1.0, -ox, -oy];
+    mul_mat(mul_mat(mul_mat(m, to_origin), op), back)
+}
+
+fn dommatrix_from_matrix(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let matrix = matrix_from_value(vm, host, arg(args, 0))?;
+    Ok(make_matrix_value(vm, host, matrix, true))
+}
+
+fn dommatrix_from_float32_array(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    dommatrix_from_matrix(vm, host, this, args)
+}
+
+fn dommatrix_from_float64_array(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    dommatrix_from_matrix(vm, host, this, args)
+}
+
+fn dommatrix_ctor(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let matrix = matrix_from_value(vm, host, arg(args, 0))?;
+    Ok(make_matrix_value(vm, host, matrix, true))
+}
+
+fn dommatrix_readonly_ctor(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let matrix = matrix_from_value(vm, host, arg(args, 0))?;
+    Ok(make_matrix_value(vm, host, matrix, false))
+}
+
+fn matrix_multiply(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let m = matrix_this(vm, host, this)?;
+    let other = matrix_from_value(vm, host, arg(args, 0))?;
+    Ok(make_matrix_value(vm, host, mul_mat(m, other), true))
+}
+
+fn matrix_multiply_self(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let m = matrix_this(vm, host, this)?;
+    let other = matrix_from_value(vm, host, arg(args, 0))?;
+    write_matrix_this(vm, host, this, mul_mat(m, other));
+    Ok(this)
+}
+
+fn matrix_translate(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let m = matrix_this(vm, host, this)?;
+    let tx = opt_arg_f64(vm, host, args, 0, 0.0);
+    let ty = opt_arg_f64(vm, host, args, 1, 0.0);
+    Ok(make_matrix_value(
+        vm,
+        host,
+        mul_mat(m, [1.0, 0.0, 0.0, 1.0, tx, ty]),
+        true,
+    ))
+}
+
+fn matrix_translate_self(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let m = matrix_this(vm, host, this)?;
+    let tx = opt_arg_f64(vm, host, args, 0, 0.0);
+    let ty = opt_arg_f64(vm, host, args, 1, 0.0);
+    write_matrix_this(vm, host, this, mul_mat(m, [1.0, 0.0, 0.0, 1.0, tx, ty]));
+    Ok(this)
+}
+
+fn matrix_scale(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let m = matrix_this(vm, host, this)?;
+    let sx = opt_arg_f64(vm, host, args, 0, 1.0);
+    let sy = opt_arg_f64(vm, host, args, 1, sx);
+    let ox = opt_arg_f64(vm, host, args, 3, 0.0);
+    let oy = opt_arg_f64(vm, host, args, 4, 0.0);
+    Ok(make_matrix_value(
+        vm,
+        host,
+        transform_about_origin(m, [sx, 0.0, 0.0, sy, 0.0, 0.0], ox, oy),
+        true,
+    ))
+}
+
+fn matrix_scale_self(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let m = matrix_this(vm, host, this)?;
+    let sx = opt_arg_f64(vm, host, args, 0, 1.0);
+    let sy = opt_arg_f64(vm, host, args, 1, sx);
+    let ox = opt_arg_f64(vm, host, args, 3, 0.0);
+    let oy = opt_arg_f64(vm, host, args, 4, 0.0);
+    write_matrix_this(
+        vm,
+        host,
+        this,
+        transform_about_origin(m, [sx, 0.0, 0.0, sy, 0.0, 0.0], ox, oy),
+    );
+    Ok(this)
+}
+
+fn matrix_rotate(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let m = matrix_this(vm, host, this)?;
+    let deg = opt_arg_f64(vm, host, args, 0, 0.0);
+    let ox = opt_arg_f64(vm, host, args, 1, 0.0);
+    let oy = opt_arg_f64(vm, host, args, 2, 0.0);
+    Ok(make_matrix_value(
+        vm,
+        host,
+        transform_about_origin(m, rotation_matrix(deg.to_radians()), ox, oy),
+        true,
+    ))
+}
+
+fn matrix_rotate_self(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let m = matrix_this(vm, host, this)?;
+    let deg = opt_arg_f64(vm, host, args, 0, 0.0);
+    let ox = opt_arg_f64(vm, host, args, 1, 0.0);
+    let oy = opt_arg_f64(vm, host, args, 2, 0.0);
+    write_matrix_this(
+        vm,
+        host,
+        this,
+        transform_about_origin(m, rotation_matrix(deg.to_radians()), ox, oy),
+    );
+    Ok(this)
+}
+
+fn matrix_inverse(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let m = matrix_this(vm, host, this)?;
+    Ok(make_matrix_value(
+        vm,
+        host,
+        invert_mat(m).unwrap_or([f64::NAN; 6]),
+        true,
+    ))
+}
+
+fn matrix_invert_self(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let m = matrix_this(vm, host, this)?;
+    let inv = invert_mat(m).unwrap_or([f64::NAN; 6]);
+    write_matrix_this(vm, host, this, inv);
+    Ok(this)
+}
+
+fn matrix_transform_point(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let m = matrix_this(vm, host, this)?;
+    let point = arg(args, 0);
+    let x = get_prop(vm, host, point, "x")
+        .map(|v| f64_of(vm, host, v))
+        .unwrap_or(0.0);
+    let y = get_prop(vm, host, point, "y")
+        .map(|v| f64_of(vm, host, v))
+        .unwrap_or(0.0);
+    let z = get_prop(vm, host, point, "z")
+        .map(|v| f64_of(vm, host, v))
+        .unwrap_or(0.0);
+    let w = get_prop(vm, host, point, "w")
+        .map(|v| f64_of(vm, host, v))
+        .unwrap_or(1.0);
+    let (nx, ny) = apply_mat(m, x, y);
+    Ok(crate::dom_bindings::dom_rect::make_dom_point(
+        vm,
+        host,
+        [nx, ny, z, w],
+    ))
+}
+
+fn matrix_flip_x(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let m = matrix_this(vm, host, this)?;
+    Ok(make_matrix_value(
+        vm,
+        host,
+        mul_mat(m, [-1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+        true,
+    ))
+}
+
+fn matrix_flip_y(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let m = matrix_this(vm, host, this)?;
+    Ok(make_matrix_value(
+        vm,
+        host,
+        mul_mat(m, [1.0, 0.0, 0.0, -1.0, 0.0, 0.0]),
+        true,
+    ))
+}
+
+fn matrix_values_16(m: [f64; 6]) -> [f64; 16] {
+    [
+        m[0], m[1], 0.0, 0.0, m[2], m[3], 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, m[4], m[5], 0.0, 1.0,
+    ]
+}
+
+fn make_float_array(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    ctor_name: &str,
+    values: &[f64],
+) -> Value {
+    let ctor = global_value(vm, host, ctor_name);
+    if ctor.is_object()
+        && let Ok(array) = vm.construct_value_with_target(
+            host,
+            ctor,
+            &[Value::from_u32(values.len() as u32)],
+            ctor,
+        )
+    {
+        for (index, &value) in values.iter().enumerate() {
+            let _ = set_element(
+                vm,
+                host,
+                array,
+                Value::from_i32(index as i32),
+                Value::from_number(value),
+                false,
+            );
+        }
+        return array;
+    }
+    let items: Vec<Value> = values.iter().map(|&v| Value::from_number(v)).collect();
+    make_js_array(vm, host, &items, None)
+}
+
+fn matrix_to_float32_array(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let m = matrix_this(vm, host, this)?;
+    let values: Vec<f64> = matrix_values_16(m)
+        .into_iter()
+        .map(|value| f64::from(value as f32))
+        .collect();
+    Ok(make_float_array(vm, host, "Float32Array", &values))
+}
+
+fn matrix_to_float64_array(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let m = matrix_this(vm, host, this)?;
+    let values = matrix_values_16(m);
+    Ok(make_float_array(vm, host, "Float64Array", &values))
+}
+
+// ---------------------------------------------------------------------------
+// Prototype and global installation
+// ---------------------------------------------------------------------------
+
+wind_interface! {
+    fn install_context_proto_entries(vm, host, proto) {
+        ctor "CanvasRenderingContext2D" => ctor_illegal;
+        readonly "canvas" => ctx_canvas_get;
+        prop "fillStyle" => (ctx_fill_style_get, ctx_fill_style_set);
+        prop "strokeStyle" => (ctx_stroke_style_get, ctx_stroke_style_set);
+        prop "lineWidth" => (ctx_line_width_get, ctx_line_width_set);
+        prop "lineCap" => (ctx_line_cap_get, ctx_line_cap_set);
+        prop "lineJoin" => (ctx_line_join_get, ctx_line_join_set);
+        prop "miterLimit" => (ctx_miter_limit_get, ctx_miter_limit_set);
+        prop "lineDashOffset" => (ctx_line_dash_offset_get, ctx_line_dash_offset_set);
+        prop "globalAlpha" => (ctx_global_alpha_get, ctx_global_alpha_set);
+        prop "globalCompositeOperation" => (ctx_gco_get, ctx_gco_set);
+        prop "font" => (ctx_font_get, ctx_font_set);
+        prop "textAlign" => (ctx_text_align_get, ctx_text_align_set);
+        prop "textBaseline" => (ctx_text_baseline_get, ctx_text_baseline_set);
+        prop "direction" => (ctx_direction_get, ctx_direction_set);
+        prop "shadowBlur" => (ctx_shadow_blur_get, ctx_shadow_blur_set);
+        prop "shadowColor" => (ctx_shadow_color_get, ctx_shadow_color_set);
+        prop "shadowOffsetX" => (ctx_shadow_offset_x_get, ctx_shadow_offset_x_set);
+        prop "shadowOffsetY" => (ctx_shadow_offset_y_get, ctx_shadow_offset_y_set);
+        prop "imageSmoothingEnabled" => (ctx_image_smoothing_enabled_get, ctx_image_smoothing_enabled_set);
+        prop "imageSmoothingQuality" => (ctx_image_smoothing_quality_get, ctx_image_smoothing_quality_set);
+        prop "filter" => (ctx_filter_get, ctx_filter_set);
+        prop "letterSpacing" => (ctx_letter_spacing_get, ctx_letter_spacing_set);
+        prop "wordSpacing" => (ctx_word_spacing_get, ctx_word_spacing_set);
+        prop "fontKerning" => (ctx_font_kerning_get, ctx_font_kerning_set);
+        prop "fontStretch" => (ctx_font_stretch_get, ctx_font_stretch_set);
+        prop "fontVariantCaps" => (ctx_font_variant_caps_get, ctx_font_variant_caps_set);
+        prop "textRendering" => (ctx_text_rendering_get, ctx_text_rendering_set);
+        prop "lang" => (ctx_lang_get, ctx_lang_set);
+        method "save" => context_save;
+        method "restore" => context_restore;
+        method "reset" => context_reset;
+        method "scale" => context_scale;
+        method "rotate" => context_rotate;
+        method "translate" => context_translate;
+        method "transform" => context_transform;
+        method "setTransform" => context_set_transform;
+        method "resetTransform" => context_reset_transform;
+        method "getTransform" => context_get_transform;
+        method "createLinearGradient" => context_create_linear_gradient;
+        method "createRadialGradient" => context_create_radial_gradient;
+        method "createConicGradient" => context_create_conic_gradient;
+        method "createPattern" => context_create_pattern;
+        method "clearRect" => context_clear_rect;
+        method "fillRect" => context_fill_rect;
+        method "strokeRect" => context_stroke_rect;
+        method "beginPath" => context_begin_path;
+        method "closePath" => context_close_path;
+        method "moveTo" => context_move_to;
+        method "lineTo" => context_line_to;
+        method "quadraticCurveTo" => context_quadratic_curve_to;
+        method "bezierCurveTo" => context_bezier_curve_to;
+        method "arc" => context_arc;
+        method "arcTo" => context_arc_to;
+        method "ellipse" => context_ellipse;
+        method "rect" => context_rect;
+        method "roundRect" => context_round_rect;
+        method "fill" => context_fill;
+        method "stroke" => context_stroke;
+        method "clip" => context_clip;
+        method "isPointInPath" => context_is_point_in_path;
+        method "isPointInStroke" => context_is_point_in_stroke;
+        method "fillText" => context_fill_text;
+        method "strokeText" => context_stroke_text;
+        method "measureText" => context_measure_text;
+        method "drawImage" => context_draw_image;
+        method "createImageData" => context_create_image_data;
+        method "getImageData" => context_get_image_data;
+        method "putImageData" => context_put_image_data;
+        method "setLineDash" => context_set_line_dash;
+        method "getLineDash" => context_get_line_dash;
+        method "getContextAttributes" => context_get_context_attributes;
+        method "isContextLost" => context_is_context_lost;
+    }
+}
+
+wind_interface! {
+    fn install_path2d_proto_entries(vm, host, proto) {
+        ctor "Path2D" => path2d_ctor;
+        method "closePath" => path2d_close_path;
+        method "moveTo" => path2d_move_to;
+        method "lineTo" => path2d_line_to;
+        method "quadraticCurveTo" => path2d_quadratic_curve_to;
+        method "bezierCurveTo" => path2d_bezier_curve_to;
+        method "arc" => path2d_arc;
+        method "arcTo" => path2d_arc_to;
+        method "ellipse" => path2d_ellipse;
+        method "rect" => path2d_rect;
+        method "roundRect" => path2d_round_rect;
+        method "addPath" => path2d_add_path;
+    }
+}
+
+wind_interface! {
+    fn install_imagedata_proto_entries(vm, host, proto) {
+        ctor "ImageData" => image_data_ctor;
+        readonly "width" => imagedata_width_get;
+        readonly "height" => imagedata_height_get;
+        readonly "data" => imagedata_data_get;
+        readonly "colorSpace" => imagedata_color_space_get;
+    }
+}
+
+wind_interface! {
+    fn install_gradient_proto_entries(vm, host, proto) {
+        ctor "CanvasGradient" => ctor_illegal;
+        method "addColorStop" => context_gradient_add_stop;
+    }
+}
+
+wind_interface! {
+    fn install_pattern_proto_entries(vm, host, proto) {
+        ctor "CanvasPattern" => ctor_illegal;
+        method "setTransform" => context_pattern_set_transform;
+    }
+}
+
+wind_interface! {
+    fn install_dommatrix_readonly_entries(vm, host, proto) {
+        method "multiply" => matrix_multiply;
+        method "translate" => matrix_translate;
+        method "scale" => matrix_scale;
+        method "rotate" => matrix_rotate;
+        method "inverse" => matrix_inverse;
+        method "transformPoint" => matrix_transform_point;
+        method "flipX" => matrix_flip_x;
+        method "flipY" => matrix_flip_y;
+        method "toFloat32Array" => matrix_to_float32_array;
+        method "toFloat64Array" => matrix_to_float64_array;
+    }
+}
+
+wind_interface! {
+    fn install_dommatrix_entries(vm, host, proto) {
+        method "multiplySelf" => matrix_multiply_self;
+        method "translateSelf" => matrix_translate_self;
+        method "scaleSelf" => matrix_scale_self;
+        method "rotateSelf" => matrix_rotate_self;
+        method "invertSelf" => matrix_invert_self;
+    }
+}
+
+fn install_context_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    let proto = make_proto(vm, None);
+    declare_hidden_proto(vm, "__ks_canvas_ctx_proto", proto);
+    install_to_string_tag(vm, host, proto, "CanvasRenderingContext2D");
+    install_context_proto_entries(vm, host, proto);
+}
+
+fn install_path2d_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    let proto = make_proto(vm, None);
+    declare_hidden_proto(vm, "__ks_path2d_proto", proto);
+    install_to_string_tag(vm, host, proto, "Path2D");
+    install_path2d_proto_entries(vm, host, proto);
+}
+
+fn install_imagedata_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    let proto = make_proto(vm, None);
+    declare_hidden_proto(vm, "__ks_imagedata_proto", proto);
+    install_to_string_tag(vm, host, proto, "ImageData");
+    install_imagedata_proto_entries(vm, host, proto);
+}
+
+fn install_gradient_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    let proto = make_proto(vm, None);
+    declare_hidden_proto(vm, "__ks_canvas_gradient_proto", proto);
+    install_to_string_tag(vm, host, proto, "CanvasGradient");
+    install_gradient_proto_entries(vm, host, proto);
+}
+
+fn install_pattern_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    let proto = make_proto(vm, None);
+    declare_hidden_proto(vm, "__ks_canvas_pattern_proto", proto);
+    install_to_string_tag(vm, host, proto, "CanvasPattern");
+    install_pattern_proto_entries(vm, host, proto);
+}
+
+fn install_matrix_protos(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    let readonly = make_proto(vm, None);
+    let mutable = make_proto(vm, Some(readonly));
+    declare_hidden_proto(vm, "__ks_dommatrix_readonly_proto", readonly);
+    declare_hidden_proto(vm, "__ks_dommatrix_proto", mutable);
+    install_to_string_tag(vm, host, readonly, "DOMMatrixReadOnly");
+    install_to_string_tag(vm, host, mutable, "DOMMatrix");
+    let readonly_axes: &[(&str, NativeFnPtr)] = &[
+        ("a", matrix_get_a),
+        ("b", matrix_get_b),
+        ("c", matrix_get_c),
+        ("d", matrix_get_d),
+        ("e", matrix_get_e),
+        ("f", matrix_get_f),
+        ("m11", matrix_get_m11),
+        ("m12", matrix_get_m12),
+        ("m13", matrix_get_m13),
+        ("m14", matrix_get_m14),
+        ("m21", matrix_get_m21),
+        ("m22", matrix_get_m22),
+        ("m23", matrix_get_m23),
+        ("m24", matrix_get_m24),
+        ("m31", matrix_get_m31),
+        ("m32", matrix_get_m32),
+        ("m33", matrix_get_m33),
+        ("m34", matrix_get_m34),
+        ("m41", matrix_get_m41),
+        ("m42", matrix_get_m42),
+        ("m43", matrix_get_m43),
+        ("m44", matrix_get_m44),
+        ("is2D", matrix_is2d_get),
+        ("isIdentity", matrix_is_identity_get),
+    ];
+    for &(name, getter) in readonly_axes {
+        install_accessor(vm, host, readonly, name, Some(getter), None);
+    }
+    let mutable_axes: &[(&str, NativeFnPtr, NativeFnPtr)] = &[
+        ("a", matrix_get_a, matrix_set_a),
+        ("b", matrix_get_b, matrix_set_b),
+        ("c", matrix_get_c, matrix_set_c),
+        ("d", matrix_get_d, matrix_set_d),
+        ("e", matrix_get_e, matrix_set_e),
+        ("f", matrix_get_f, matrix_set_f),
+        ("m11", matrix_get_m11, matrix_set_m11),
+        ("m12", matrix_get_m12, matrix_set_m12),
+        ("m21", matrix_get_m21, matrix_set_m21),
+        ("m22", matrix_get_m22, matrix_set_m22),
+        ("m41", matrix_get_m41, matrix_set_m41),
+        ("m42", matrix_get_m42, matrix_set_m42),
+    ];
+    for &(name, getter, setter) in mutable_axes {
+        install_accessor(vm, host, mutable, name, Some(getter), Some(setter));
+    }
+    install_dommatrix_readonly_entries(vm, host, readonly);
+    install_dommatrix_entries(vm, host, mutable);
+    let readonly_ctor = install_ctor(
+        vm,
+        host,
+        "DOMMatrixReadOnly",
+        readonly,
+        dommatrix_readonly_ctor,
+    );
+    let mutable_ctor = install_ctor(vm, host, "DOMMatrix", mutable, dommatrix_ctor);
+    for ctor in [readonly_ctor, mutable_ctor] {
+        install_method(vm, host, ctor, "fromMatrix", dommatrix_from_matrix);
+        install_method(
+            vm,
+            host,
+            ctor,
+            "fromFloat32Array",
+            dommatrix_from_float32_array,
+        );
+        install_method(
+            vm,
+            host,
+            ctor,
+            "fromFloat64Array",
+            dommatrix_from_float64_array,
+        );
+    }
+}
+
+/// Installs all Canvas 2D, Path2D, ImageData and DOMMatrix globals.
+pub(crate) fn install_canvas_media(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    if hidden_proto(vm, "__ks_canvas_ctx_proto").is_some() {
+        return;
+    }
+    install_context_proto(vm, host);
+    install_path2d_proto(vm, host);
+    install_imagedata_proto(vm, host);
+    install_gradient_proto(vm, host);
+    install_pattern_proto(vm, host);
+    install_matrix_protos(vm, host);
+}

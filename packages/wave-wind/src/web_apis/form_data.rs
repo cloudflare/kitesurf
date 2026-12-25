@@ -4,16 +4,19 @@
 
 //! `FormData` implementation and prototype installer.
 
+use markup5ever::LocalName;
 use wind::error::JsError;
 use wind::host::HostHooks;
 use wind::value::{ObjectId, Value};
 use wind::vm::{Vm, get_element, is_callable};
 
-use crate::state::{install_ctor, install_method, make_js_array, make_proto, type_error};
+use crate::state::{install_ctor, install_method, make_js_array, make_proto, type_error, with_state};
+use crate::traits::{WaveElement, WaveNode, WavePage};
 
 use super::helpers::{
-    arg, arg_string, array_len, bool_val, define_hidden, get_hidden, install_symbol_method,
-    make_iterator, new_object_with_proto, proto_of_global, set_hidden, str_value, this_obj,
+    arg, arg_string, array_len, bool_val, define_hidden, define_prop, define_str_prop, get_hidden,
+    get_prop_named, get_prop_str, global_value, install_symbol_method, make_iterator,
+    new_object_with_proto, proto_of_global, set_hidden, str_value, this_obj, unwrap_node_arg,
     value_to_string,
 };
 
@@ -56,28 +59,256 @@ pub(super) fn form_store(
     set_hidden(vm, host, obj, "__ks_entries", array)
 }
 
+fn now_ms(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> f64 {
+    let date = global_value(vm, "Date");
+    if date.is_object()
+        && let Ok(now_fn) = get_prop_named(vm, host, date, "now")
+        && let Ok(value) = vm.call_value(now_fn, date, &[], host)
+        && let Some(ms) = value.as_f64()
+    {
+        return ms;
+    }
+    0.0
+}
+
+fn ensure_file_ctor_name(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    let ctor = global_value(vm, "File");
+    if let Some(ctor_id) = ctor.as_object()
+        && get_prop_str(vm, host, ctor, "name") != "File"
+    {
+        define_str_prop(vm, host, ctor_id, "name", "File");
+    }
+}
+
+fn blob_to_file(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, blob: Value) -> Result<Value, JsError> {
+    ensure_file_ctor_name(vm, host);
+    let proto = proto_of_global(vm, host, "File")?
+        .ok_or_else(|| type_error("File constructor is unavailable"))?;
+    let obj = new_object_with_proto(vm, Some(proto));
+    let content_type = get_prop_str(vm, host, blob, "type");
+    let last_modified = now_ms(vm, host);
+    define_str_prop(vm, host, obj, "name", "blob");
+    define_prop(
+        vm,
+        host,
+        obj,
+        "lastModified",
+        Value::from_number(last_modified),
+    );
+    define_str_prop(vm, host, obj, "type", &content_type);
+    let size = get_prop_named(vm, host, blob, "size")?;
+    define_prop(vm, host, obj, "size", size);
+    if let Some(blob_id) = blob.as_object() {
+        let data = get_hidden(vm, host, blob_id, "__ks_blob_bytes")?;
+        define_hidden(vm, host, obj, "__ks_blob_bytes", data);
+    }
+    Ok(Value::from_object(obj))
+}
+
+fn refile_file(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    file: Value,
+    filename: &str,
+) -> Result<Value, JsError> {
+    ensure_file_ctor_name(vm, host);
+    let proto = proto_of_global(vm, host, "File")?
+        .ok_or_else(|| type_error("File constructor is unavailable"))?;
+    let obj = new_object_with_proto(vm, Some(proto));
+    let content_type = get_prop_str(vm, host, file, "type");
+    define_str_prop(vm, host, obj, "name", filename);
+    let last_modified = get_prop_named(vm, host, file, "lastModified")?;
+    define_prop(vm, host, obj, "lastModified", last_modified);
+    define_str_prop(vm, host, obj, "type", &content_type);
+    let size = get_prop_named(vm, host, file, "size")?;
+    define_prop(vm, host, obj, "size", size);
+    if let Some(file_id) = file.as_object() {
+        let data = get_hidden(vm, host, file_id, "__ks_blob_bytes")?;
+        define_hidden(vm, host, obj, "__ks_blob_bytes", data);
+    }
+    Ok(Value::from_object(obj))
+}
+
 pub(super) fn form_value(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    value: Value,
+    args: &[Value],
 ) -> Result<Value, JsError> {
-    if value.is_object() {
+    let value = arg(args, 1);
+    let filename_arg = arg(args, 2);
+    let has_filename = args.len() >= 3 && !filename_arg.is_undefined();
+    let Some(value_id) = value.as_object() else {
+        if has_filename {
+            return Err(type_error("The value argument must be a Blob"));
+        }
+        let text = value_to_string(vm, host, value)?;
+        return Ok(str_value(vm, &text));
+    };
+    let blob_bytes = get_hidden(vm, host, value_id, "__ks_blob_bytes")?;
+    if blob_bytes.as_object().is_none() {
+        if has_filename {
+            return Err(type_error("The value argument must be a Blob"));
+        }
+        let text = value_to_string(vm, host, value)?;
+        return Ok(str_value(vm, &text));
+    }
+    let existing_name = get_prop_named(vm, host, value, "name")?;
+    let is_file = existing_name.is_string();
+    if is_file && !has_filename {
         return Ok(value);
     }
-    let text = value_to_string(vm, host, value)?;
-    Ok(str_value(vm, &text))
+    let filename = if has_filename {
+        value_to_string(vm, host, filename_arg)?
+    } else {
+        "blob".to_owned()
+    };
+    if is_file {
+        return refile_file(vm, host, value, &filename);
+    }
+    let file = blob_to_file(vm, host, value)?;
+    if has_filename && let Some(file_id) = file.as_object() {
+        define_str_prop(vm, host, file_id, "name", &filename);
+    }
+    Ok(file)
+}
+
+fn form_attr(page: &WavePage, node: wave_dom::NodeId, name: &str) -> Option<String> {
+    let local = LocalName::from(name);
+    page.get_attribute(node, &local).map(|(_, v)| v.to_owned())
+}
+
+fn form_input_value(page: &WavePage, node: wave_dom::NodeId) -> Option<String> {
+    let ty = form_attr(page, node, "type").unwrap_or_else(|| "text".to_owned());
+    let ty = ty.to_ascii_lowercase();
+    if matches!(
+        ty.as_str(),
+        "submit" | "button" | "reset" | "image" | "file"
+    ) {
+        return None;
+    }
+    if (ty == "checkbox" || ty == "radio") && !page.input_checked(node) {
+        return None;
+    }
+    Some(page.input_value(node))
+}
+
+fn form_select_values(page: &WavePage, node: wave_dom::NodeId) -> Vec<String> {
+    let options = page.get_elements_by_tag_name(node, "option");
+    let multiple = page.has_attribute(node, &LocalName::from("multiple"));
+    let mut out = Vec::new();
+    if multiple {
+        for option in &options {
+            if page.has_attribute(*option, &LocalName::from("selected")) {
+                let value =
+                    form_attr(page, *option, "value").unwrap_or_else(|| page.text_content(*option));
+                out.push(value);
+            }
+        }
+        return out;
+    }
+    let chosen = options
+        .iter()
+        .find(|&&option| page.has_attribute(option, &LocalName::from("selected")))
+        .copied()
+        .or_else(|| options.first().copied());
+    if let Some(option) = chosen {
+        let disabled = page.has_attribute(option, &LocalName::from("disabled"));
+        if !disabled {
+            let value =
+                form_attr(page, option, "value").unwrap_or_else(|| page.text_content(option));
+            out.push(value);
+        }
+    }
+    out
+}
+
+fn form_control_strings(page: &WavePage, node: wave_dom::NodeId, tag: &str) -> Vec<String> {
+    match tag {
+        "input" => form_input_value(page, node).into_iter().collect(),
+        "textarea" => {
+            let value = page.input_value(node);
+            vec![value.replace("\r\n", "\n").replace('\r', "\n")]
+        }
+        "select" => form_select_values(page, node),
+        _ => Vec::new(),
+    }
+}
+
+fn collect_form_entries(vm: &mut Vm, form_value: Value) -> Result<Vec<(String, Value)>, JsError> {
+    let form = unwrap_node_arg(vm, form_value)?;
+    let is_form = with_state(|s| {
+        s.page.local_name(form).is_some_and(|name| {
+            let s: &str = name.as_ref();
+            s == "form"
+        })
+    });
+    if !is_form {
+        return Err(type_error("The argument is not an HTMLFormElement"));
+    }
+    let disabled_sets = with_state(|s| {
+        s.page
+            .get_elements_by_tag_name(form, "fieldset")
+            .into_iter()
+            .filter(|&node| s.page.has_attribute(node, &LocalName::from("disabled")))
+            .collect::<Vec<_>>()
+    });
+    let controls = with_state(|s| {
+        let mut nodes = Vec::new();
+        for tag in ["input", "textarea", "select"] {
+            nodes.extend(s.page.get_elements_by_tag_name(form, tag));
+        }
+        nodes
+    });
+    let mut entries = Vec::new();
+    for node in controls {
+        let disabled = with_state(|s| {
+            let attr = s.page.has_attribute(node, &LocalName::from("disabled"));
+            let in_set = disabled_sets
+                .iter()
+                .any(|&set| s.page.doc.is_descendant_of(node, set, true));
+            attr || in_set
+        });
+        if disabled {
+            continue;
+        }
+        let Some(name) = with_state(|s| form_attr(&s.page, node, "name")) else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+        let tag = with_state(|s| {
+            s.page
+                .local_name(node)
+                .map(|n| {
+                    let s: &str = n.as_ref();
+                    s.to_owned()
+                })
+                .unwrap_or_default()
+        });
+        let values = with_state(|s| form_control_strings(&s.page, node, &tag));
+        for value in values {
+            entries.push((name.clone(), str_value(vm, &value)));
+        }
+    }
+    Ok(entries)
 }
 
 pub(super) fn formdata_ctor(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     _this: Value,
-    _args: &[Value],
+    args: &[Value],
 ) -> Result<Value, JsError> {
     let proto = proto_of_global(vm, host, "FormData")?;
     let obj = new_object_with_proto(vm, proto);
-    let array = make_js_array(vm, host, &[], None);
-    define_hidden(vm, host, obj, "__ks_entries", array);
+    let form = arg(args, 0);
+    let entries = if form.is_undefined() || form.is_null() {
+        Vec::new()
+    } else {
+        collect_form_entries(vm, form)?
+    };
+    form_store(vm, host, obj, &entries)?;
     Ok(Value::from_object(obj))
 }
 
@@ -89,7 +320,7 @@ pub(super) fn formdata_append(
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
     let name = arg_string(vm, host, args, 0)?;
-    let value = form_value(vm, host, arg(args, 1))?;
+    let value = form_value(vm, host, args)?;
     let mut entries = form_entries(vm, host, obj)?;
     entries.push((name, value));
     form_store(vm, host, obj, &entries)?;
@@ -104,7 +335,7 @@ pub(super) fn formdata_set(
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
     let name = arg_string(vm, host, args, 0)?;
-    let value = form_value(vm, host, arg(args, 1))?;
+    let value = form_value(vm, host, args)?;
     let entries = form_entries(vm, host, obj)?;
     let mut out = Vec::with_capacity(entries.len() + 1);
     let mut inserted = false;

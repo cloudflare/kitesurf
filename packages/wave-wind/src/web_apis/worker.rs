@@ -14,7 +14,7 @@ use crate::state::{
 };
 
 use super::helpers::{
-    arg, arg_string, define_prop, get_prop_named, json_parse, json_stringify,
+    arg, arg_string, define_prop, get_prop_named, get_prop_str, json_parse, json_stringify,
     new_object_with_proto, proto_of_global, set_prop_named, str_value, this_obj,
 };
 use super::event_init::create_event_obj;
@@ -41,12 +41,69 @@ fn worker_id_of(
     Ok(id)
 }
 
+fn validate_worker_url(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    href: &str,
+) -> Result<(), JsError> {
+    let Ok(parsed) = url::Url::parse(href) else {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "SyntaxError",
+            "Failed to construct 'Worker': Invalid URL",
+        ));
+    };
+    match parsed.scheme() {
+        "http" | "https" => {
+            let same_origin = with_state(|s| s.url.origin() == parsed.origin());
+            if !same_origin {
+                return Err(throw_dom_exception(
+                    vm,
+                    host,
+                    "SecurityError",
+                    "Failed to construct 'Worker': Script URL is not same-origin with the creator",
+                ));
+            }
+            Ok(())
+        }
+        "blob" | "data" => Ok(()),
+        _ => Err(throw_dom_exception(
+            vm,
+            host,
+            "SecurityError",
+            "Failed to construct 'Worker': Unsupported URL scheme",
+        )),
+    }
+}
+
+fn record_worker_name(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: u32, name: &str) {
+    if name.is_empty() {
+        return;
+    }
+    let value = str_value(vm, name);
+    let Some(json) = json_stringify(vm, host, value) else {
+        return;
+    };
+    let script =
+        format!("(globalThis.__ksWorkerNames||(globalThis.__ksWorkerNames={{}}))[{id}]={json};");
+    let _ = vm.eval_source_named(host, &script, Some("<ks-worker-name>"));
+}
+
 pub(super) fn worker_ctor(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
+    if args.is_empty() {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "TypeError",
+            "Failed to construct 'Worker': 1 argument required, but only 0 present.",
+        ));
+    }
     let raw_url = arg_string(vm, host, args, 0)?;
     let resolved = with_state(|s| s.resolve_url(&raw_url).map(|u| u.to_string()));
     let Some(url) = resolved else {
@@ -57,6 +114,9 @@ pub(super) fn worker_ctor(
             "Invalid worker URL",
         ));
     };
+    validate_worker_url(vm, host, &url)?;
+    let options = arg(args, 1);
+    let name = get_prop_str(vm, host, options, "name");
     let proto = proto_of_global(vm, host, "Worker")?;
     let obj = new_object_with_proto(vm, proto);
     define_prop(vm, host, obj, "onmessage", Value::NULL);
@@ -71,6 +131,7 @@ pub(super) fn worker_ctor(
         id
     });
     define_prop(vm, host, obj, "__ks_worker_id", Value::from_u32(worker_id));
+    record_worker_name(vm, host, worker_id, &name);
     Ok(Value::from_object(obj))
 }
 

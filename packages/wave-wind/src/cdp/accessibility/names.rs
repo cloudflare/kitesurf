@@ -6,7 +6,7 @@
 
 use wave_dom::NodeId;
 
-use crate::traits::{WaveDocument, WaveNode};
+use crate::traits::{WaveDocument, WaveElement, WaveNode};
 
 use super::roles::{input_type, role_attribute};
 use super::{
@@ -156,7 +156,8 @@ impl Builder<'_> {
         if let Some(label) =
             attr(self.page, node, "id").and_then(|id| self.label_for.get(&id).copied())
         {
-            let text = self.text_from_subtree(label, None);
+            let exclude = self.page.contains(label, node).then_some(node);
+            let text = self.text_from_subtree(label, exclude);
             if !text.is_empty() {
                 return Some(text);
             }
@@ -171,13 +172,60 @@ impl Builder<'_> {
         attr(self.page, node, "placeholder").filter(|value| !value.is_empty())
     }
 
+    fn labelable_control(&self, node: NodeId) -> bool {
+        if self.page.node_type(node) != 1 {
+            return false;
+        }
+        match tag_of(self.page, node).as_str() {
+            "input" => attr(self.page, node, "type")
+                .is_none_or(|value| !value.trim().eq_ignore_ascii_case("hidden")),
+            "button" | "select" | "textarea" | "meter" | "output" | "progress" => true,
+            _ => false,
+        }
+    }
+
+    fn first_labelable_descendant(&self, parent: NodeId) -> Option<NodeId> {
+        let mut stack = self.page.child_nodes(parent);
+        stack.reverse();
+        while let Some(node) = stack.pop() {
+            if self.labelable_control(node) {
+                return Some(node);
+            }
+            let children = self.page.child_nodes(node);
+            for child in children.into_iter().rev() {
+                stack.push(child);
+            }
+        }
+        None
+    }
+
+    fn label_control(&self, label: NodeId) -> Option<NodeId> {
+        if let Some(raw_for) = attr(self.page, label, "for") {
+            let id = raw_for.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let root = self.page.get_root_node(label);
+            return self
+                .page
+                .get_elements_by_tag_name(root, "*")
+                .into_iter()
+                .find(|&node| {
+                    node != label
+                        && attr(self.page, node, "id").as_deref() == Some(id)
+                        && self.labelable_control(node)
+                });
+        }
+        self.first_labelable_descendant(label)
+    }
+
     fn wrapping_label(&self, node: NodeId) -> String {
         let mut parent = self.page.parent_node(node);
         for _ in 0..8 {
             let Some(id) = parent else {
                 break;
             };
-            if tag_of(self.page, id) == "label" {
+            if tag_of(self.page, id) == "label" && self.label_control(id) == Some(node) {
                 return self.text_from_subtree(id, Some(node));
             }
             parent = self.page.parent_node(id);

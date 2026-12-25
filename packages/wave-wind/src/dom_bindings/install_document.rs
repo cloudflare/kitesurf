@@ -4,11 +4,12 @@
 
 //! Document, DocumentFragment, ShadowRoot and SVG alias prototype installation.
 
+use wave_dom::NodeId;
 use wind::error::JsError;
 use wind::host::HostHooks;
 use wind::value::Value;
 use wind::vm::Vm;
-use crate::state::{install_ctor, with_state};
+use crate::state::{install_ctor, with_state, with_state_mut};
 use crate::traits::WaveDocument;
 use crate::wind_interface;
 
@@ -22,6 +23,7 @@ use super::document_fragments::*;
 use super::document_nodes::*;
 use super::helpers::*;
 use super::html_element::*;
+use super::mutation::{args_to_nodes, dom_insert_before, remove_all_children};
 
 pub(super) fn install_document_proto(
     vm: &mut Vm,
@@ -61,6 +63,73 @@ pub(super) fn install_document_proto(
         ctor_illegal,
     );
     install_ctor_shared(vm, host, "SVGRectElement", protos.svg_element, ctor_illegal);
+    super::node::install_post_install(vm, host);
+}
+
+fn convert_nodes_to_node(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    args: &[Value],
+) -> Result<Option<NodeId>, JsError> {
+    if args.is_empty() {
+        return Ok(None);
+    }
+    let nodes = args_to_nodes(vm, host, args)?;
+    if nodes.len() == 1 {
+        return Ok(Some(nodes[0]));
+    }
+    let fragment = with_state_mut(|s| s.page.create_document_fragment());
+    for node in nodes {
+        dom_insert_before(vm, host, fragment, node, None)?;
+    }
+    Ok(Some(fragment))
+}
+
+fn doc_prepend(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let parent = this_node(vm, this)?;
+    let Some(child) = convert_nodes_to_node(vm, host, args)? else {
+        return Ok(Value::UNDEFINED);
+    };
+    let reference = first_child_of(vm, parent);
+    super::node::pre_insert_validity(vm, host, parent, child, reference)?;
+    dom_insert_before(vm, host, parent, child, reference)?;
+    Ok(Value::UNDEFINED)
+}
+
+fn doc_append(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let parent = this_node(vm, this)?;
+    let Some(child) = convert_nodes_to_node(vm, host, args)? else {
+        return Ok(Value::UNDEFINED);
+    };
+    super::node::pre_insert_validity(vm, host, parent, child, None)?;
+    dom_insert_before(vm, host, parent, child, None)?;
+    Ok(Value::UNDEFINED)
+}
+
+fn doc_replace_children(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let parent = this_node(vm, this)?;
+    let child = convert_nodes_to_node(vm, host, args)?;
+    remove_all_children(vm, host, parent);
+    if let Some(child) = child {
+        super::node::pre_insert_validity(vm, host, parent, child, None)?;
+        dom_insert_before(vm, host, parent, child, None)?;
+    }
+    Ok(Value::UNDEFINED)
 }
 
 fn doc_create_attribute_ns(
@@ -227,6 +296,9 @@ wind_interface! {
         method "createCDATASection" => doc_create_cdata_section;
         method "getAnimations" => doc_get_animations;
         method "exitFullscreen" => doc_exit_fullscreen;
+        method "append" => doc_append;
+        method "prepend" => doc_prepend;
+        method "replaceChildren" => doc_replace_children;
     }
 }
 

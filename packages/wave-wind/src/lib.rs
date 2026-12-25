@@ -25,12 +25,266 @@ use std::rc::Rc;
 use url::Url;
 use wave_dom::{NodeId, NodeKind};
 use wind::error::JsError;
+use wind::heap::ObjectKind;
+use wind::host::{HostHooks, PropDesc};
 use wind::realm::Realm;
-use wind::value::Value;
+use wind::value::{ObjectId, Value};
+use wind::vm::Vm;
 
 use crate::events::{EventRegistry, TargetKey};
-use crate::state::{StateGuard, TimerQueue, WaveWindHost, WaveWindState};
+use crate::state::{
+    StateGuard, TimerQueue, WaveWindHost, WaveWindState, install_ctor, install_data, make_proto,
+    type_error, with_state,
+};
 use crate::traits::{WaveDocument, WaveElement, WaveNode};
+
+fn bool_value(value: bool) -> Value {
+    if value { Value::TRUE } else { Value::FALSE }
+}
+
+fn strip_script_closer(rest: &str) -> String {
+    let trimmed = rest.trim_end();
+    for closer in ["//]]>", "/*]]>*/", "*/]]>", "]]>"] {
+        if let Some(body) = trimmed.strip_suffix(closer) {
+            return body.to_owned();
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn clean_xhtml_script(text: &str) -> String {
+    let trimmed = text.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("//<![CDATA[") {
+        return strip_script_closer(rest);
+    }
+    if let Some(rest) = trimmed.strip_prefix("/*<![CDATA[*/") {
+        return strip_script_closer(rest);
+    }
+    if let Some(rest) = trimmed.strip_prefix("<![CDATA[") {
+        return strip_script_closer(rest);
+    }
+    text.to_owned()
+}
+
+fn js_mutation_record_ctor(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Err(type_error("Illegal constructor"))
+}
+
+fn install_mutation_record(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    let proto = make_proto(vm, None);
+    install_ctor(vm, host, "MutationRecord", proto, js_mutation_record_ctor);
+    let atom = vm.intern("__ks_mutation_record_proto");
+    vm.declare_global(atom, Value::from_object(proto), true);
+}
+
+fn event_object_to_string(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+) -> Result<Option<String>, JsError> {
+    if !value.is_object() {
+        return Ok(None);
+    }
+    let atom = vm.intern("toString");
+    let func = wind::vm::get_property(vm, host, value, atom)?;
+    if !wind::vm::is_callable(vm, func) {
+        return Ok(None);
+    }
+    let result = vm.call_value(func, value, &[], host)?;
+    if result.is_object() {
+        return Ok(None);
+    }
+    Ok(Some(strings::with_js_str(vm, result, |s| s.to_owned())))
+}
+
+fn js_to_string_for_event(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+) -> Result<String, JsError> {
+    if value.is_string() || value.is_number() || value.is_bool() || value.is_nullish() {
+        return Ok(strings::with_js_str(vm, value, |s| s.to_owned()));
+    }
+    if let Some(text) = event_object_to_string(vm, host, value)? {
+        return Ok(text);
+    }
+    let atom = vm.intern("String");
+    let string_ctor = vm
+        .global_binding(atom)
+        .map(|binding| binding.value)
+        .unwrap_or(Value::UNDEFINED);
+    if wind::vm::is_callable(vm, string_ctor) {
+        let result = vm.call_value(string_ctor, Value::UNDEFINED, &[value], host)?;
+        return Ok(strings::with_js_str(vm, result, |s| s.to_owned()));
+    }
+    Ok(strings::with_js_str(vm, value, |s| s.to_owned()))
+}
+
+fn event_init_bool(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    init: Value,
+    name: &str,
+) -> Result<bool, JsError> {
+    if !init.is_object() {
+        return Ok(false);
+    }
+    let atom = vm.intern(name);
+    let value = wind::vm::get_property(vm, host, init, atom)?;
+    if value.is_undefined() {
+        return Ok(false);
+    }
+    Ok(crate::binding_macros::js_to_bool(vm, value))
+}
+
+fn js_event_is_trusted_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let Some(obj) = this.as_object() else {
+        return Err(type_error("Illegal invocation"));
+    };
+    let atom = vm.intern("__ks_isTrusted");
+    let flag = wind::vm::get_property(vm, host, Value::from_object(obj), atom)?;
+    if flag.is_undefined() {
+        return Ok(Value::FALSE);
+    }
+    Ok(bool_value(crate::binding_macros::js_to_bool(vm, flag)))
+}
+
+fn event_is_trusted_getter_value(vm: &mut Vm) -> Value {
+    let atom = vm.intern("__ks_event_is_trusted_getter");
+    if let Some(binding) = vm.global_binding(atom)
+        && binding.value.is_object()
+    {
+        return binding.value;
+    }
+    let name_atom = vm.intern("get isTrusted");
+    let func = vm.register_native(name_atom, js_event_is_trusted_get);
+    vm.declare_global(atom, func, true);
+    func
+}
+
+fn define_own_accessor(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: ObjectId,
+    name: &str,
+    get: Value,
+    set: Option<Value>,
+) {
+    let key = strings::intern_js_str(vm, name);
+    let desc = PropDesc {
+        value: None,
+        writable: None,
+        get: Some(get),
+        set,
+        enumerable: Some(true),
+        configurable: Some(false),
+    };
+    let _ = wind::vm::define_own_property(vm, host, Value::from_object(obj), key, &desc);
+}
+
+fn js_event_ctor(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let constructed = this
+        .as_object()
+        .is_some_and(|id| vm.heap.kind_of(id) == ObjectKind::NativeFn);
+    if !constructed {
+        return Err(type_error(
+            "Failed to construct 'Event': Please use the 'new' operator.",
+        ));
+    }
+    if args.is_empty() {
+        return Err(type_error(
+            "Failed to construct 'Event': 1 argument required, but only 0 present.",
+        ));
+    }
+    let event_type = js_to_string_for_event(vm, host, args[0])?;
+    let init = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    let bubbles = event_init_bool(vm, host, init, "bubbles")?;
+    let cancelable = event_init_bool(vm, host, init, "cancelable")?;
+    let composed = event_init_bool(vm, host, init, "composed")?;
+    let event = web_apis::create_event_obj(vm, host, "Event", &event_type, bubbles, cancelable);
+    let Some(obj) = event.as_object() else {
+        return Ok(event);
+    };
+    let getter = event_is_trusted_getter_value(vm);
+    define_own_accessor(vm, host, obj, "isTrusted", getter, None);
+    install_data(
+        vm,
+        host,
+        obj,
+        "composed",
+        bool_value(composed),
+        true,
+        false,
+        true,
+    );
+    let now = with_state(|s| s.timers.now_ms);
+    let stamp = if now > 0.0 { now } else { 1.0 };
+    install_data(
+        vm,
+        host,
+        obj,
+        "timeStamp",
+        Value::from_number(stamp),
+        true,
+        false,
+        true,
+    );
+    Ok(event)
+}
+
+fn install_event_constructor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    let Some(proto) = with_state(|s| s.protos.event) else {
+        return;
+    };
+    let ctor = install_ctor(vm, host, "Event", proto, js_event_ctor);
+    for (name, value) in [
+        ("NONE", 0),
+        ("CAPTURING_PHASE", 1),
+        ("AT_TARGET", 2),
+        ("BUBBLING_PHASE", 3),
+    ] {
+        install_data(
+            vm,
+            host,
+            ctor,
+            name,
+            Value::from_i32(value),
+            false,
+            true,
+            false,
+        );
+    }
+    install_data(
+        vm,
+        host,
+        ctor,
+        "length",
+        Value::from_i32(1),
+        false,
+        false,
+        true,
+    );
+}
+
+fn install_js_overrides(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    install_mutation_record(vm, host);
+    install_event_constructor(vm, host);
+}
 
 /// Scripts at least this large run a full trim collection before and after execution so compile
 /// and runtime garbage does not grow Wasm linear memory.
@@ -91,6 +345,7 @@ impl WaveWindEngine {
             cssom::install(&mut realm.vm, &mut host);
             observers::install(&mut realm.vm, &mut host);
             web_apis::install(&mut realm.vm, &mut host);
+            install_js_overrides(&mut realm.vm, &mut host);
         }
         Ok(Self { realm, state })
     }
@@ -177,6 +432,7 @@ impl WaveWindEngine {
             s.history_index = 0;
         }
         crate::cdp::mutations::clear_mutations();
+        crate::dom_bindings::canvas2d::clear_all_canvases();
         // Free the previous page's wrappers and script garbage before parsing the new document.
         let _ = self.realm.vm.collect_garbage(&mut host);
         let allocs_before = self.realm.vm.heap.alloc_count();
@@ -550,10 +806,11 @@ impl WaveWindEngine {
                 }
             }
         } else {
-            if inline_code.trim().is_empty() {
+            let cleaned = clean_xhtml_script(&inline_code);
+            if cleaned.trim().is_empty() {
                 return false;
             }
-            (inline_code, "<inline>".to_owned())
+            (cleaned, "<inline>".to_owned())
         };
 
         let large = code.len() >= LARGE_SCRIPT_BYTES;

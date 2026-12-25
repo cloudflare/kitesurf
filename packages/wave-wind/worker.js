@@ -13,6 +13,537 @@ const RELOAD_HOOK_BINDING = "__kitesurf_internal_reload__";
 const CONTEXT_DESTROYED_MESSAGE = "Execution context was destroyed.";
 const NAVIGATION_DESTROYED_MESSAGE =
   "Execution context was destroyed, most likely because of a navigation.";
+const FORM_SUBMIT_BINDING = "__kitesurf_internal_form_submit__";
+const MAX_WORKER_IMPORTS = 64;
+const MAX_WORKER_IMPORT_ATTEMPTS = 256;
+const MAX_WORKER_IMPORT_BYTES = 8 * 1024 * 1024;
+const MAX_WORKER_IMPORT_TOTAL_BYTES = 32 * 1024 * 1024;
+const MAX_IMPORT_SCAN_CHARS = 1024 * 1024;
+const IMAGE_FETCH_CONCURRENCY = 16;
+const EVENT_STREAM_PREFIX_MS = 300;
+const EVENT_STREAM_PREFIX_BYTES = 65536;
+
+const PAGE_SHIM_SCRIPT = `(function () {
+  try {
+    if (typeof WebSocket === "undefined") {
+      function KSWebSocket(url) {
+        this.url = String(url);
+        this.readyState = 1;
+        this.protocol = "";
+        this.extensions = "";
+        this.bufferedAmount = 0;
+        this.binaryType = "blob";
+        this.onopen = null;
+        this.onmessage = null;
+        this.onerror = null;
+        this.onclose = null;
+        this.__ksListeners = {};
+      }
+      KSWebSocket.prototype.CONNECTING = 0;
+      KSWebSocket.prototype.OPEN = 1;
+      KSWebSocket.prototype.CLOSING = 2;
+      KSWebSocket.prototype.CLOSED = 3;
+      KSWebSocket.prototype.addEventListener = function (type, fn) {
+        if (typeof fn !== "function") return;
+        var key = "__ks_" + String(type);
+        var list = this.__ksListeners[key] || (this.__ksListeners[key] = []);
+        if (list.indexOf(fn) < 0) list.push(fn);
+      };
+      KSWebSocket.prototype.removeEventListener = function (type, fn) {
+        var list = this.__ksListeners["__ks_" + String(type)];
+        if (!list) return;
+        var i = list.indexOf(fn);
+        if (i >= 0) list.splice(i, 1);
+      };
+      KSWebSocket.prototype.dispatchEvent = function (event) {
+        var type = String((event && event.type) || "");
+        var list = (this.__ksListeners["__ks_" + type] || []).slice();
+        var handler = this["on" + type];
+        for (var i = 0; i < list.length; i++) {
+          try { list[i].call(this, event); } catch (e) {}
+        }
+        if (typeof handler === "function") {
+          try { handler.call(this, event); } catch (e) {}
+        }
+        return true;
+      };
+      KSWebSocket.prototype.send = function () {};
+      KSWebSocket.prototype.close = function () { this.readyState = 3; };
+      KSWebSocket.CONNECTING = 0;
+      KSWebSocket.OPEN = 1;
+      KSWebSocket.CLOSING = 2;
+      KSWebSocket.CLOSED = 3;
+      try { globalThis.WebSocket = KSWebSocket; } catch (e) { WebSocket = KSWebSocket; }
+    }
+  } catch (e) {}
+  try {
+    if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+      globalThis.__ksBlobText = globalThis.__ksBlobText || {};
+      globalThis.__ksBlobRevoked = globalThis.__ksBlobRevoked || {};
+      if (!URL.createObjectURL.__ksHook) {
+        var origCreate = URL.createObjectURL;
+        var hookedCreate = function (blob) {
+          var url = origCreate.call(URL, blob);
+          try {
+            if (blob && typeof blob.text === "function") {
+              blob.text().then(function (text) {
+                if (!globalThis.__ksBlobRevoked[url]) {
+                  globalThis.__ksBlobText[url] = String(text);
+                }
+              }, function () {});
+            } else if (typeof blob === "string") {
+              globalThis.__ksBlobText[url] = blob;
+            }
+          } catch (e) {}
+          return url;
+        };
+        hookedCreate.__ksHook = true;
+        try { URL.createObjectURL = hookedCreate; } catch (e) {}
+      }
+      if (typeof URL.revokeObjectURL === "function" && !URL.revokeObjectURL.__ksHook) {
+        var origRevoke = URL.revokeObjectURL;
+        var hookedRevoke = function (url) {
+          var key = String(url);
+          try {
+            globalThis.__ksBlobRevoked[key] = true;
+            delete globalThis.__ksBlobText[key];
+          } catch (e) {}
+          try { return origRevoke.call(URL, url); } catch (e) {}
+          return undefined;
+        };
+        hookedRevoke.__ksHook = true;
+        try { URL.revokeObjectURL = hookedRevoke; } catch (e) {}
+      }
+    }
+  } catch (e) {}
+  try {
+    if (typeof HTMLFormElement !== "undefined" && HTMLFormElement.prototype &&
+        !HTMLFormElement.prototype.__ksSubmitHook) {
+      HTMLFormElement.prototype.__ksSubmitHook = true;
+      var encodePart = function (text) {
+        return encodeURIComponent(String(text)).replace(/%20/g, "+");
+      };
+      var collectEntries = function (form) {
+        var out = [];
+        var nodes = form.querySelectorAll("input, textarea, select");
+        for (var i = 0; i < nodes.length; i++) {
+          var el = nodes[i];
+          if (el.disabled) continue;
+          var name = el.getAttribute("name");
+          if (!name) continue;
+          var tag = String(el.tagName || "").toLowerCase();
+          var value = null;
+          if (tag === "input") {
+            var type = String(el.getAttribute("type") || "text").toLowerCase();
+            if (type === "submit" || type === "button" || type === "reset" ||
+                type === "image" || type === "file") continue;
+            if ((type === "checkbox" || type === "radio") && !el.checked) continue;
+            value = el.value == null ? "" : String(el.value);
+          } else if (tag === "textarea") {
+            value = el.value == null ? "" : String(el.value);
+          } else if (tag === "select") {
+            var opts = el.options || [];
+            var chosen = null;
+            for (var j = 0; j < opts.length; j++) {
+              if (opts[j].selected) { chosen = opts[j]; break; }
+            }
+            if (!chosen && opts.length > 0 && !el.multiple) chosen = opts[0];
+            if (!chosen) continue;
+            value = chosen.value != null ? String(chosen.value) : String(chosen.text || "");
+          }
+          if (value !== null) out.push([name, value]);
+        }
+        return out;
+      };
+      var submitForm = function (form) {
+        var method = String(form.getAttribute("method") || "get").toLowerCase();
+        if (method === "dialog") return;
+        var action = form.getAttribute("action");
+        var base = (globalThis.location && globalThis.location.href) || "";
+        var url = base;
+        try {
+          url = new URL(action == null || action === "" ? base : action, base).href;
+        } catch (e) { return; }
+        var entries = collectEntries(form);
+        var pairs = [];
+        for (var i = 0; i < entries.length; i++) {
+          pairs.push(encodePart(entries[i][0]) + "=" + encodePart(entries[i][1]));
+        }
+        var encoded = pairs.join("&");
+        var payload = { url: url, postData: null, postContentType: "" };
+        if (method === "post") {
+          payload.postData = encoded;
+          payload.postContentType = "application/x-www-form-urlencoded";
+        } else if (encoded) {
+          var hash = url.indexOf("#");
+          var noHash = hash >= 0 ? url.slice(0, hash) : url;
+          payload.url = noHash + (noHash.indexOf("?") >= 0 ? "&" : "?") + encoded;
+        }
+        var hook = globalThis.${FORM_SUBMIT_BINDING};
+        if (typeof hook === "function") hook(JSON.stringify(payload));
+      };
+      var submitMethod = function () {
+        try { submitForm(this); } catch (e) {}
+      };
+      try { HTMLFormElement.prototype.submit = submitMethod; } catch (e) {}
+    }
+  } catch (e) {}
+})();`;
+
+function originOfUrl(href) {
+  try {
+    return new URL(href).origin;
+  } catch {
+    return "";
+  }
+}
+
+function decodeJsStringLiteral(raw) {
+  let out = "";
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch !== "\\") {
+      out += ch;
+      continue;
+    }
+    i += 1;
+    if (i >= raw.length) break;
+    const esc = raw[i];
+    if (esc === "n") out += "\n";
+    else if (esc === "r") out += "\r";
+    else if (esc === "t") out += "\t";
+    else if (esc === "b") out += "\b";
+    else if (esc === "f") out += "\f";
+    else if (esc === "v") out += "\v";
+    else if (esc === "\n") {}
+    else if (esc === "\r") {
+      if (raw[i + 1] === "\n") i += 1;
+    } else if (esc === "x") {
+      const hex = raw.slice(i + 1, i + 3);
+      if (/^[0-9a-fA-F]{2}$/.test(hex)) {
+        out += String.fromCharCode(parseInt(hex, 16));
+        i += 2;
+      } else {
+        out += "x";
+      }
+    } else if (esc === "u") {
+      if (raw[i + 1] === "{") {
+        const end = raw.indexOf("}", i + 2);
+        const hex = end >= 0 ? raw.slice(i + 2, end) : "";
+        if (/^[0-9a-fA-F]+$/.test(hex)) {
+          out += String.fromCodePoint(parseInt(hex, 16));
+          i = end;
+        }
+      } else {
+        const hex = raw.slice(i + 1, i + 5);
+        if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+          out += String.fromCharCode(parseInt(hex, 16));
+          i += 4;
+        }
+      }
+    } else {
+      out += esc;
+    }
+  }
+  return out;
+}
+
+const REGEX_KEYWORDS = new Set([
+  "return",
+  "typeof",
+  "case",
+  "delete",
+  "void",
+  "in",
+  "of",
+  "new",
+  "throw",
+  "else",
+  "do",
+  "yield",
+  "await",
+  "instanceof",
+]);
+
+function importScriptsLiterals(source) {
+  const out = [];
+  if (
+    typeof source !== "string" ||
+    source.length > MAX_IMPORT_SCAN_CHARS ||
+    !source.includes("importScripts")
+  ) {
+    return out;
+  }
+  const n = source.length;
+  let i = 0;
+  let lastSig = "";
+  const isIdStart = (ch) =>
+    (ch >= "a" && ch <= "z") ||
+    (ch >= "A" && ch <= "Z") ||
+    ch === "_" ||
+    ch === "$";
+  const isIdPart = (ch) => isIdStart(ch) || (ch >= "0" && ch <= "9");
+  const skipComment = () => {
+    if (source[i] !== "/") return false;
+    if (source[i + 1] === "/") {
+      i += 2;
+      while (i < n && source[i] !== "\n" && source[i] !== "\r") i += 1;
+      return true;
+    }
+    if (source[i + 1] === "*") {
+      i += 2;
+      while (i < n && !(source[i] === "*" && source[i + 1] === "/")) i += 1;
+      i += 2;
+      return true;
+    }
+    return false;
+  };
+  const skipTrivia = () => {
+    while (i < n) {
+      if (/\s/.test(source[i])) {
+        i += 1;
+        continue;
+      }
+      if (!skipComment()) break;
+    }
+  };
+  const readString = (start) => {
+    const quote = source[start];
+    let j = start + 1;
+    let raw = "";
+    let interpolated = false;
+    while (j < n) {
+      const ch = source[j];
+      if (ch === "\\") {
+        raw += ch;
+        if (j + 1 < n) {
+          raw += source[j + 1];
+          j += 2;
+        } else {
+          j += 1;
+        }
+        continue;
+      }
+      if (quote === "`" && ch === "$" && source[j + 1] === "{") {
+        interpolated = true;
+        j += 2;
+        let depth = 1;
+        while (j < n && depth > 0) {
+          if (source[j] === "{") depth += 1;
+          else if (source[j] === "}") depth -= 1;
+          j += 1;
+        }
+        continue;
+      }
+      if (ch === quote) {
+        j += 1;
+        break;
+      }
+      if (quote !== "`" && (ch === "\n" || ch === "\r")) break;
+      raw += ch;
+      j += 1;
+    }
+    return {
+      value: interpolated ? null : decodeJsStringLiteral(raw),
+      end: j,
+      interpolated,
+    };
+  };
+  const skipRegex = (start) => {
+    let j = start + 1;
+    let inClass = false;
+    while (j < n) {
+      const ch = source[j];
+      if (ch === "\\") {
+        j += 2;
+        continue;
+      }
+      if (ch === "[") inClass = true;
+      else if (ch === "]") inClass = false;
+      else if (ch === "/" && !inClass) {
+        j += 1;
+        break;
+      } else if (ch === "\n" || ch === "\r") break;
+      j += 1;
+    }
+    while (j < n && isIdPart(source[j])) j += 1;
+    return j;
+  };
+  const skipExpression = () => {
+    let depth = 0;
+    while (i < n) {
+      const ch = source[i];
+      if (ch === "'" || ch === '"' || ch === "`") {
+        i = readString(i).end;
+        continue;
+      }
+      if (skipComment()) continue;
+      if (ch === "(" || ch === "[" || ch === "{") {
+        depth += 1;
+        i += 1;
+        continue;
+      }
+      if (ch === ")" || ch === "]" || ch === "}") {
+        if (depth === 0) return;
+        depth -= 1;
+        i += 1;
+        continue;
+      }
+      if (ch === "," && depth === 0) return;
+      i += 1;
+    }
+  };
+  const readArguments = () => {
+    i += 1;
+    while (i < n) {
+      skipTrivia();
+      if (i >= n) break;
+      if (source[i] === ")") {
+        i += 1;
+        break;
+      }
+      if (source[i] === ",") {
+        i += 1;
+        continue;
+      }
+      let literal = null;
+      if (source[i] === "'" || source[i] === '"' || source[i] === "`") {
+        const lit = readString(i);
+        if (!lit.interpolated && lit.value !== null) literal = lit.value;
+        i = lit.end;
+        skipTrivia();
+        if (i < n && source[i] !== "," && source[i] !== ")") {
+          literal = null;
+          skipExpression();
+        }
+      } else {
+        skipExpression();
+      }
+      if (literal !== null) out.push(literal);
+      if (i < n && source[i] === ",") {
+        i += 1;
+        continue;
+      }
+      if (i < n && source[i] === ")") {
+        i += 1;
+        break;
+      }
+      if (i >= n) break;
+      i += 1;
+    }
+  };
+  while (i < n) {
+    const ch = source[i];
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+    if (skipComment()) continue;
+    if (ch === "'" || ch === '"' || ch === "`") {
+      i = readString(i).end;
+      lastSig = "s";
+      continue;
+    }
+    if (ch === "/" && (lastSig === "" || "([{=,:;!&|?+-*%^~<>".includes(lastSig))) {
+      i = skipRegex(i);
+      lastSig = "r";
+      continue;
+    }
+    if (isIdStart(ch)) {
+      let j = i + 1;
+      while (j < n && isIdPart(source[j])) j += 1;
+      const word = source.slice(i, j);
+      i = j;
+      lastSig = REGEX_KEYWORDS.has(word) ? "" : "a";
+      if (word !== "importScripts") continue;
+      skipTrivia();
+      if (source[i] !== "(") continue;
+      readArguments();
+      continue;
+    }
+    lastSig = ch;
+    i += 1;
+  }
+  return out;
+}
+
+function isEventStreamResponse(response) {
+  const contentType = response?.headers?.get?.("content-type") || "";
+  return /^\s*text\/event-stream/i.test(contentType);
+}
+
+function hasSseBoundary(bytes) {
+  let newlines = 0;
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i];
+    if (b === 10) {
+      newlines += 1;
+      if (newlines >= 2) return true;
+    } else if (b === 13) {
+      if (bytes[i + 1] === 10) i += 1;
+      newlines += 1;
+      if (newlines >= 2) return true;
+    } else {
+      newlines = 0;
+    }
+  }
+  return false;
+}
+
+async function readEventStreamPrefix(response) {
+  if (!response?.body || typeof response.body.getReader !== "function") {
+    return new Uint8Array(0);
+  }
+  let reader;
+  try {
+    reader = response.body.getReader();
+  } catch {
+    return new Uint8Array(0);
+  }
+  const chunks = [];
+  let total = 0;
+  let boundary = false;
+  const deadline = Date.now() + EVENT_STREAM_PREFIX_MS;
+  try {
+    while (total < EVENT_STREAM_PREFIX_BYTES && !boundary) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      let step;
+      try {
+        step = await Promise.race([
+          reader.read(),
+          new Promise((resolve) => setTimeout(() => resolve({ timedOut: true }), remaining)),
+        ]);
+      } catch {
+        break;
+      }
+      if (!step || step.timedOut || step.done) break;
+      const value = step.value;
+      if (!value || value.byteLength === 0) continue;
+      const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
+      chunks.push(bytes);
+      total += bytes.byteLength;
+      const joined = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        joined.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      boundary = hasSseBoundary(joined);
+    }
+  } finally {
+    try {
+      await reader.cancel();
+    } catch {}
+  }
+  const joined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    joined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return joined;
+}
 
 function dupStub(raw) {
   return raw && typeof raw.dup === "function" ? raw.dup() : raw;
@@ -904,7 +1435,9 @@ class RetainedPageScriptSession extends RpcTarget {
   }
 
   installReloadHook() {
-    this.ksCall("__ks.installBindings", { names: [RELOAD_HOOK_BINDING] });
+    this.ksCall("__ks.installBindings", {
+      names: [RELOAD_HOOK_BINDING, FORM_SUBMIT_BINDING],
+    });
     this.wasm.cdp("Runtime.evaluate", {
       expression:
         `(function(){try{var loc=globalThis.location;` +
@@ -1075,10 +1608,16 @@ class RetainedPageScriptSession extends RpcTarget {
     }
     const rawBindings = Array.isArray(events.bindings) ? events.bindings : [];
     const bindings = [];
+    const formSubmits = [];
     let reload = false;
     for (const item of rawBindings) {
       if (item?.name === RELOAD_HOOK_BINDING) {
         reload = true;
+        count += 1;
+        continue;
+      }
+      if (item?.name === FORM_SUBMIT_BINDING) {
+        if (typeof item.payload === "string") formSubmits.push(item.payload);
         count += 1;
         continue;
       }
@@ -1124,7 +1663,7 @@ class RetainedPageScriptSession extends RpcTarget {
     if (exceptions.length > 0 && !this.bufferingNavs) {
       this.emitUpstream("kitesurf.exceptionsPending", {});
     }
-    return { bindings, count, reload, attachedFrames };
+    return { bindings, formSubmits, count, reload, attachedFrames };
   }
 
   async deliverPendingFetch(item) {
@@ -1143,6 +1682,7 @@ class RetainedPageScriptSession extends RpcTarget {
     if (!reqHeaders.some(([name]) => name.toLowerCase() === "x-kitesurf-resource-type")) {
       reqHeaders.push(["x-kitesurf-resource-type", "Fetch"]);
     }
+    const resourceType = getHeader(reqHeaders, "x-kitesurf-resource-type") || "Fetch";
     let bodyBytes = null;
     if (item?.bodyBase64 && method !== "GET" && method !== "HEAD") {
       const decoded = base64ToBytes(String(item.bodyBase64));
@@ -1169,7 +1709,11 @@ class RetainedPageScriptSession extends RpcTarget {
           respHeaders.push([name, String(value)]);
         });
       }
-      const buffer = await response.arrayBuffer();
+      const eventStream =
+        resourceType === "EventSource" || isEventStreamResponse(response);
+      const body = eventStream
+        ? await readEventStreamPrefix(response)
+        : new Uint8Array(await response.arrayBuffer());
       this.ksCall("__ks.deliverFetch", {
         id,
         ok: true,
@@ -1177,7 +1721,7 @@ class RetainedPageScriptSession extends RpcTarget {
         statusText: String(response.statusText || ""),
         url: followed.url,
         headers: respHeaders,
-        bodyBase64: bytesToBase64(new Uint8Array(buffer)),
+        bodyBase64: bytesToBase64(body),
         error: null,
       });
     } catch (err) {
@@ -1347,6 +1891,121 @@ class RetainedPageScriptSession extends RpcTarget {
     }
   }
 
+  readPageBlobText(url) {
+    try {
+      const key = JSON.stringify(url);
+      const resp = this.wasm.cdp("Runtime.evaluate", {
+        expression:
+          `(globalThis.__ksBlobText && ` +
+          `Object.prototype.hasOwnProperty.call(globalThis.__ksBlobText, ${key})) ` +
+          `? globalThis.__ksBlobText[${key}] : null`,
+        returnByValue: true,
+        awaitPromise: false,
+      });
+      const value = resp?.result?.result?.value;
+      return typeof value === "string" ? value : null;
+    } catch {
+      return null;
+    }
+  }
+
+  readWorkerName(workerId) {
+    try {
+      const resp = this.wasm.cdp("Runtime.evaluate", {
+        expression:
+          `(globalThis.__ksWorkerNames && globalThis.__ksWorkerNames[${workerId}]) || ""`,
+        returnByValue: true,
+        awaitPromise: false,
+      });
+      const value = resp?.result?.result?.value;
+      return typeof value === "string" ? value : "";
+    } catch {
+      return "";
+    }
+  }
+
+  async fetchWorkerScriptSource(url, cors) {
+    if (/^data:/i.test(url)) {
+      const decoded = decodeDataUrl(url);
+      if (!decoded) return null;
+      return { source: dec.decode(decoded.bytes), finalUrl: url };
+    }
+    if (/^blob:/i.test(url)) {
+      const source = this.readPageBlobText(url);
+      if (source === null) return null;
+      return { source, finalUrl: url };
+    }
+    const headers = [
+      ["x-kitesurf-resource-type", "Script"],
+      ["x-kitesurf-allow-cross-origin", "1"],
+      ["x-kitesurf-script-cors", cors ? "cors" : "no-cors"],
+      ["x-kitesurf-credentials", cors ? "same-origin" : "include"],
+      ["accept", "*/*"],
+    ];
+    try {
+      const initial = await sendOutbound(this, url, "GET", headers, null);
+      if (!initial) return null;
+      const followed = await followRedirects(this, initial, url, "GET", headers, null, "follow");
+      const response = followed.response;
+      if (!response) return null;
+      const status = Number(response.status) || 0;
+      if (response.ok === false || status >= 400) {
+        try {
+          await response?.body?.cancel?.();
+        } catch {}
+        return null;
+      }
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      return { source: dec.decode(bytes), finalUrl: followed.url || url };
+    } catch {
+      return null;
+    }
+  }
+
+  async loadWorkerImports(source, base, pageOrigin) {
+    const imports = [];
+    const seen = new Set();
+    let bytes = 0;
+    let sources = [source];
+    while (sources.length > 0 && imports.length < MAX_WORKER_IMPORTS) {
+      const urls = [];
+      for (const text of sources) {
+        for (const spec of importScriptsLiterals(text)) {
+          let href;
+          try {
+            href = new URL(spec, base).href;
+          } catch {
+            continue;
+          }
+          if (seen.has(href) || seen.size >= MAX_WORKER_IMPORT_ATTEMPTS) continue;
+          seen.add(href);
+          urls.push(href);
+        }
+      }
+      if (urls.length === 0) break;
+      const loaded = await Promise.all(
+        urls.map(async (url) => ({
+          url,
+          script: await this.fetchWorkerScriptSource(url, false),
+        })),
+      );
+      sources = [];
+      for (const entry of loaded) {
+        if (!entry.script || imports.length >= MAX_WORKER_IMPORTS) continue;
+        const size = entry.script.source.length;
+        if (size > MAX_WORKER_IMPORT_BYTES || bytes + size > MAX_WORKER_IMPORT_TOTAL_BYTES) {
+          continue;
+        }
+        bytes += size;
+        const finalOrigin = originOfUrl(entry.script.finalUrl || entry.url);
+        const muted = pageOrigin !== "" && finalOrigin !== pageOrigin;
+        imports.push({ url: entry.url, source: entry.script.source, muted });
+        sources.push(entry.script.source);
+      }
+    }
+    return imports;
+  }
+
   async deliverWorkerEvents(events) {
     for (const ev of events) {
       if (!ev || typeof ev !== "object") continue;
@@ -1354,24 +2013,27 @@ class RetainedPageScriptSession extends RpcTarget {
       if (!workerId) continue;
       if (ev.kind === "create") {
         const url = typeof ev.url === "string" ? ev.url : "";
-        let source = "";
-        try {
-          const headers = [["x-kitesurf-resource-type", "Script"]];
-          const response = this.outbound
-            ? await this.outbound({ url, method: "GET", headers, body: null })
-            : await fetch(url, { headers });
-          if (response?.ok !== false) source = await response.text();
-        } catch {}
+        const pageOrigin = originOfUrl(this.url);
+        const loaded = await this.fetchWorkerScriptSource(url, true);
+        if (!loaded) {
+          try {
+            this.ksCall("__ks.deliverWorkerEvent", { workerId, kind: "loadError" });
+          } catch {}
+          continue;
+        }
+        const importBase = loaded.finalUrl || url;
+        const imports = await this.loadWorkerImports(loaded.source, importBase, pageOrigin);
+        const name = this.readWorkerName(workerId);
         try {
           await this.upstream?.({
             event: "kitesurf.workerCreate",
             params: {
               workerId,
               url,
-              name: "",
-              source,
-              importBase: url,
-              imports: [],
+              name,
+              source: loaded.source,
+              importBase,
+              imports,
               navigator: {
                 userAgent: this.userAgent || "",
                 language: "en-US",
@@ -1429,6 +2091,23 @@ class RetainedPageScriptSession extends RpcTarget {
           ).catch(() => {});
         } catch {}
       }
+      for (const raw of absorbed.formSubmits || []) {
+        let data = null;
+        try {
+          data = JSON.parse(raw);
+        } catch {
+          data = null;
+        }
+        if (!data || typeof data.url !== "string" || !data.url) continue;
+        const params = { url: data.url };
+        if (typeof data.postData === "string") {
+          params.postData = data.postData;
+          params.postContentType =
+            typeof data.postContentType === "string" ? data.postContentType : "";
+        }
+        this.emitUpstream("kitesurf.formSubmitNavigate", params);
+      }
+      if ((absorbed.formSubmits || []).length > 0) await this.sendUpstreamQueue();
       if (absorbed.reload) {
         this.reloadSerial += 1;
         this.emitUpstream("kitesurf.navigatedWithinDocument", {
@@ -1450,13 +2129,17 @@ class RetainedPageScriptSession extends RpcTarget {
       const pending = Array.isArray(events.pendingFetches) ? events.pendingFetches : [];
       if (pending.length > 0) {
         busy = true;
-        await Promise.all(pending.map((item) => this.deliverPendingFetch(item)));
+        for (const item of pending) {
+          void this.deliverPendingFetch(item).catch(() => {});
+        }
         continue;
       }
       const pendingXhrs = Array.isArray(events.pendingXhrs) ? events.pendingXhrs : [];
       if (pendingXhrs.length > 0) {
         busy = true;
-        await Promise.all(pendingXhrs.map((item) => this.deliverPendingXhr(item)));
+        for (const item of pendingXhrs) {
+          void this.deliverPendingXhr(item).catch(() => {});
+        }
         continue;
       }
       const pendingScriptLoads = Array.isArray(events.pendingScriptLoads)
@@ -1776,6 +2459,41 @@ class RetainedPageScriptSession extends RpcTarget {
     return insertScriptBeforeBodyClose(extracted.html, `<script>${safe}</script>`);
   }
 
+  async fetchPendingImage(url) {
+    try {
+      const headers = [
+        ["x-kitesurf-resource-type", "Image"],
+        ["x-kitesurf-initiator", "parser"],
+        ["x-kitesurf-allow-cross-origin", "1"],
+        ["x-kitesurf-image-cors", "no-cors"],
+      ];
+      const response = this.outbound
+        ? await this.outbound({ url, method: "GET", headers, body: null })
+        : await fetch(url, { headers });
+      if (!response) return false;
+      if (response.ok === false) {
+        try {
+          await response?.body?.cancel?.();
+        } catch {}
+        return false;
+      }
+      const engineRef = packEngineImageRef(response.headers);
+      if (engineRef) {
+        try {
+          await response.body?.cancel?.();
+        } catch {}
+        this.wasm.preload(url, 200, "application/x-kitesurf-engine-image", engineRef);
+        return true;
+      }
+      const contentType = response.headers?.get?.("content-type") || "application/octet-stream";
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      this.wasm.preload(url, response.status || 200, contentType, bytes);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async loadPendingImages() {
     let rootId = 0;
     try {
@@ -1795,6 +2513,7 @@ class RetainedPageScriptSession extends RpcTarget {
     }
     let changed = false;
     const loaded = [];
+    const nodesByUrl = new Map();
     for (const nodeId of ids) {
       let attrs = [];
       try {
@@ -1834,42 +2553,26 @@ class RetainedPageScriptSession extends RpcTarget {
         changed = true;
         continue;
       }
-      try {
-        const headers = [
-          ["x-kitesurf-resource-type", "Image"],
-          ["x-kitesurf-initiator", "parser"],
-          ["x-kitesurf-allow-cross-origin", "1"],
-          ["x-kitesurf-image-cors", "no-cors"],
-        ];
-        const response = this.outbound
-          ? await this.outbound({ url, method: "GET", headers, body: null })
-          : await fetch(url, { headers });
-        if (!response || response.ok === false) {
-          try {
-            await response?.body?.cancel?.();
-          } catch {}
-          this.dispatchLoadEventForNode(nodeId, "error");
+      const nodes = nodesByUrl.get(url);
+      if (nodes) nodes.push(nodeId);
+      else nodesByUrl.set(url, [nodeId]);
+    }
+    const urls = Array.from(nodesByUrl.keys());
+    for (let i = 0; i < urls.length; i += IMAGE_FETCH_CONCURRENCY) {
+      const batch = urls.slice(i, i + IMAGE_FETCH_CONCURRENCY);
+      await Promise.all(
+        batch.map(async (url) => {
+          const ok = await this.fetchPendingImage(url);
           changed = true;
-          continue;
-        }
-        const engineRef = packEngineImageRef(response.headers);
-        if (engineRef) {
-          try {
-            await response.body?.cancel?.();
-          } catch {}
-          this.wasm.preload(url, 200, "application/x-kitesurf-engine-image", engineRef);
-        } else {
-          const contentType = response.headers?.get?.("content-type") || "application/octet-stream";
-          const bytes = new Uint8Array(await response.arrayBuffer());
-          this.wasm.preload(url, response.status || 200, contentType, bytes);
-        }
-        this.preloaded.add(url);
-        loaded.push(nodeId);
-        changed = true;
-      } catch {
-        this.dispatchLoadEventForNode(nodeId, "error");
-        changed = true;
-      }
+          const nodes = nodesByUrl.get(url) || [];
+          if (ok) {
+            this.preloaded.add(url);
+            for (const nodeId of nodes) loaded.push(nodeId);
+          } else {
+            for (const nodeId of nodes) this.dispatchLoadEventForNode(nodeId, "error");
+          }
+        }),
+      );
     }
     if (changed) {
       try {
@@ -1935,7 +2638,7 @@ class RetainedPageScriptSession extends RpcTarget {
     this.scriptExecutionDisabled = o.scriptExecutionDisabled === true || this.scriptExecutionDisabled;
     this.cookies = typeof o.cookies === "string" ? o.cookies : this.cookies;
     this.ksCall("__ks.syncCookies", { cookies: this.cookies });
-    const initParams = { scripts: this.initScripts.slice() };
+    const initParams = { scripts: this.initScripts.concat([PAGE_SHIM_SCRIPT]) };
     if (this.userAgent) initParams.userAgent = this.userAgent;
     if (this.referrer) initParams.referrer = this.referrer;
     if (o.history && typeof o.history === "object") initParams.history = o.history;
@@ -2010,9 +2713,12 @@ class RetainedPageScriptSession extends RpcTarget {
     }
     this.resetDateClock();
     this.resetPerformanceClock();
+    this.url = docUrl;
+    if (await this.loadPendingImages()) {
+      await this.flushHostEvents({ pumpAsync: false });
+    }
     this.bufferingNavs = false;
     const sameDocumentNavigations = this.bufferedSameDocNavs.splice(0);
-    this.url = docUrl;
     this.title = metrics.title || "";
     this.scrollX = 0;
     this.scrollY = 0;

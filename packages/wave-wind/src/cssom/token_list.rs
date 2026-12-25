@@ -56,6 +56,14 @@ pub(super) fn validate_token(
             "The token provided must not be empty.",
         ));
     }
+    validate_token_chars(vm, host, token)
+}
+
+fn validate_token_chars(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    token: &str,
+) -> Result<(), JsError> {
     if token.chars().any(char::is_whitespace) {
         return Err(throw_dom_exception(
             vm,
@@ -65,6 +73,24 @@ pub(super) fn validate_token(
         ));
     }
     Ok(())
+}
+
+fn validate_replace_tokens(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    token: &str,
+    new_token: &str,
+) -> Result<(), JsError> {
+    if token.is_empty() || new_token.is_empty() {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "SyntaxError",
+            "The token provided must not be empty.",
+        ));
+    }
+    validate_token_chars(vm, host, token)?;
+    validate_token_chars(vm, host, new_token)
 }
 
 pub(super) fn token_list_set(
@@ -184,13 +210,12 @@ fn js_token_list_item(
 
 fn js_token_list_contains(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    _host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
     let (node, attr) = token_target(vm, this)?;
     let token = arg_str(vm, args, 0);
-    validate_token(vm, host, &token)?;
     let contains = token_list_read(node, attr)
         .iter()
         .any(|t| t == token.as_str());
@@ -294,20 +319,21 @@ fn js_token_list_replace(
     let (node, attr) = token_target(vm, this)?;
     let old_token = arg_str(vm, args, 0);
     let new_token = arg_str(vm, args, 1);
-    validate_token(vm, host, &old_token)?;
-    validate_token(vm, host, &new_token)?;
-    let mut tokens = token_list_read(node, attr);
+    validate_replace_tokens(vm, host, &old_token, &new_token)?;
+    let tokens = token_list_read(node, attr);
     let Some(position) = tokens.iter().position(|t| *t == old_token) else {
         return Ok(Value::FALSE);
     };
-    if old_token != new_token {
-        if tokens.contains(&new_token) {
-            tokens.remove(position);
-        } else {
-            tokens[position] = new_token;
-        }
-    }
-    token_list_update(node, attr, &tokens);
+    let insert_at = tokens[..position]
+        .iter()
+        .filter(|t| *t != &old_token && *t != &new_token)
+        .count();
+    let mut next: Vec<String> = tokens
+        .into_iter()
+        .filter(|t| t != &old_token && t != &new_token)
+        .collect();
+    next.insert(insert_at.min(next.len()), new_token);
+    token_list_update(node, attr, &next);
     Ok(Value::TRUE)
 }
 

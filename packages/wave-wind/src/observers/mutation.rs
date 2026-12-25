@@ -7,10 +7,10 @@
 use wave_dom::NodeId;
 use wind::error::JsError;
 use wind::host::HostHooks;
-use wind::value::Value;
+use wind::value::{ObjectId, Value};
 use wind::vm::Vm;
 
-use super::common::{alloc_plain, mutation_id, option_bool, option_has};
+use super::common::{alloc_ordinary, mutation_id, option_bool, option_has};
 use crate::state::{
     MutationRecordData, MutationTarget, WaveWindState, install_data, make_js_array, type_error,
     with_state_mut,
@@ -52,6 +52,11 @@ pub(super) fn js_mutation_observer_observe(
     let subtree = option_bool(vm, host, options, "subtree")?;
     let attribute_old_value = option_bool(vm, host, options, "attributeOldValue")?;
     let character_data_old_value = option_bool(vm, host, options, "characterDataOldValue")?;
+    if attributes_present && !attributes && (attribute_old_present || filter_present) {
+        return Err(type_error(
+            "The options object must set 'attributes' to true when setting 'attributeOldValue' or 'attributeFilter'.",
+        ));
+    }
     if attribute_old_value && !attributes {
         return Err(type_error(
             "The options object must set 'attributes' to true when setting 'attributeOldValue'.",
@@ -284,12 +289,19 @@ pub fn notify_character_data(target: NodeId, old_value: Option<String>) {
     });
 }
 
+fn mutation_record_proto(vm: &mut Vm) -> Option<ObjectId> {
+    let atom = vm.intern("__ks_mutation_record_proto");
+    vm.global_binding(atom)
+        .and_then(|binding| binding.value.as_object())
+}
+
 fn build_mutation_record(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     record: &MutationRecordData,
 ) -> Value {
-    let obj = alloc_plain(vm);
+    let proto = mutation_record_proto(vm);
+    let obj = alloc_ordinary(vm, proto);
     let kind = intern_js_str(vm, record.kind);
     install_data(vm, host, obj, "type", kind, true, true, true);
     let target = with_state_mut(|s| s.wrap_node(vm, record.target));

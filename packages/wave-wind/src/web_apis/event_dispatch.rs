@@ -536,6 +536,36 @@ fn set_event_target(
     let _ = set_prop_named(vm, host, event_val, "srcElement", target);
 }
 
+fn node_is_in_shadow_tree(node: NodeId) -> bool {
+    with_state(|s| {
+        let mut cur = Some(node);
+        while let Some(id) = cur {
+            let Some(links) = s.page.doc.links(id) else {
+                return false;
+            };
+            if links.kind == NodeKind::ShadowRoot {
+                return true;
+            }
+            cur = links.parent;
+        }
+        false
+    })
+}
+
+fn set_current_event_for_key(_vm: &mut Vm, key: TargetKey, event_val: Value) {
+    let value = match key {
+        TargetKey::Node(node) => {
+            if node_is_in_shadow_tree(node) {
+                Value::UNDEFINED
+            } else {
+                event_val
+            }
+        }
+        _ => event_val,
+    };
+    with_state_mut(|s| s.events.current_event = value);
+}
+
 pub(super) fn dispatch_event_core(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -630,6 +660,7 @@ pub(super) fn dispatch_event_core(
             }
             let _ = set_prop_named(vm, host, event_val, "currentTarget", current);
             let _ = set_prop_named(vm, host, event_val, "eventPhase", Value::from_i32(1));
+            set_current_event_for_key(vm, key, event_val);
             let (stop, _) =
                 dispatch_invoke_pass(vm, host, key, &event_type, true, current, event_val);
             if stop {
@@ -645,6 +676,7 @@ pub(super) fn dispatch_event_core(
         let _ = set_prop_named(vm, host, event_val, "srcElement", target_val);
         let _ = set_prop_named(vm, host, event_val, "currentTarget", current);
         let _ = set_prop_named(vm, host, event_val, "eventPhase", Value::from_i32(2));
+        set_current_event_for_key(vm, target_key, event_val);
         let (stop_capture, _) =
             dispatch_invoke_pass(vm, host, target_key, &event_type, true, current, event_val);
         if stop_capture {
@@ -687,6 +719,7 @@ pub(super) fn dispatch_event_core(
             }
             let _ = set_prop_named(vm, host, event_val, "currentTarget", current);
             let _ = set_prop_named(vm, host, event_val, "eventPhase", Value::from_i32(3));
+            set_current_event_for_key(vm, key, event_val);
             ensure_inline_handler_from_attr(vm, host, key, &event_type);
             let (stop, _) =
                 dispatch_invoke_pass(vm, host, key, &event_type, false, current, event_val);
@@ -778,6 +811,14 @@ pub(super) fn dispatch_event_override(
             host,
             "InvalidStateError",
             "The event is already being dispatched.",
+        ));
+    }
+    if !event_hidden_flag(vm, host, event, "__ks_initialized") {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InvalidStateError",
+            "The event is not initialized.",
         ));
     }
     let current = get_prop_named(vm, host, event, "currentTarget")?;

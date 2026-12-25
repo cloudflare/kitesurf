@@ -4,11 +4,14 @@
 
 //! Base64, `TextEncoder`, `TextDecoder` and `structuredClone` bindings.
 
+#[path = "encoding_tables.rs"]
+mod encoding_tables;
+
 use rustc_hash::FxHashMap;
 use wind::error::{ErrorKind, JsError};
 use wind::heap::ObjectKind;
 use wind::host::HostHooks;
-use wind::value::Value;
+use wind::value::{ObjectId, Value};
 use wind::vm::{
     Vm, get_element, get_property, is_callable, own_property_keys, set_element, set_property,
 };
@@ -17,9 +20,9 @@ use crate::state::{make_js_array, make_proto, type_error};
 use crate::wind_interface;
 
 use super::helpers::{
-    arg, arg_string, array_len, bool_val, define_prop, define_str_prop, get_prop_bool,
-    get_prop_named, get_prop_str, global_value, new_object_with_proto, proto_of_global, str_value,
-    value_to_number,
+    arg, arg_string, array_len, bool_val, define_hidden, define_hidden_str, define_prop,
+    define_str_prop, get_hidden, get_hidden_string, get_prop_bool, get_prop_named, get_prop_str,
+    global_value, new_object_with_proto, proto_of_global, set_hidden, str_value, value_to_number,
 };
 use super::event_init::init_bool;
 
@@ -186,14 +189,57 @@ pub(super) fn read_bytes_value(
     if let Some(bl) = byte_len
         && !bl.is_undefined()
     {
-        let ctor = global_value(vm, "Uint8Array");
-        if ctor.is_object()
-            && let Ok(view) = vm.construct_value_with_target(host, ctor, &[value], ctor)
-        {
-            return read_bytes_value(vm, host, view);
+        let len = value_to_number(vm, host, bl).unwrap_or(0.0);
+        if let Some(bytes) = read_byte_view(vm, host, value, len) {
+            return Ok(bytes);
         }
     }
     Ok(Vec::new())
+}
+
+fn read_byte_view(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+    byte_len: f64,
+) -> Option<Vec<u8>> {
+    let ctor = global_value(vm, "Uint8Array");
+    if !ctor.is_object() {
+        return None;
+    }
+    let buffer = get_prop_named(vm, host, value, "buffer").unwrap_or(Value::UNDEFINED);
+    if buffer.is_object() {
+        return read_data_view_bytes(vm, host, buffer, value, byte_len);
+    }
+    let view = vm
+        .construct_value_with_target(host, ctor, &[value], ctor)
+        .ok()?;
+    read_bytes_value(vm, host, view).ok()
+}
+
+fn read_data_view_bytes(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    buffer: Value,
+    value: Value,
+    byte_len: f64,
+) -> Option<Vec<u8>> {
+    let offset_val = get_prop_named(vm, host, value, "byteOffset").ok()?;
+    let offset = value_to_number(vm, host, offset_val).ok()?.max(0.0) as u32;
+    let len = byte_len.max(0.0) as u32;
+    let ctor = global_value(vm, "Uint8Array");
+    if !ctor.is_object() {
+        return None;
+    }
+    let view = vm
+        .construct_value_with_target(
+            host,
+            ctor,
+            &[buffer, Value::from_u32(offset), Value::from_u32(len)],
+            ctor,
+        )
+        .ok()?;
+    read_bytes_value(vm, host, view).ok()
 }
 
 pub(super) fn text_encoder_ctor(
@@ -337,16 +383,189 @@ fn canonical_encoding(label: &str) -> Option<&'static str> {
     encoding_from_label(&lower)
 }
 
-fn decode_utf8(bytes: &[u8], fatal: bool, ignore_bom: bool) -> Result<String, JsError> {
-    let mut text = match std::str::from_utf8(bytes) {
-        Ok(s) => s.to_owned(),
-        Err(_) if fatal => return Err(type_error("The encoded data was not valid")),
-        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
-    };
-    if !ignore_bom && let Some(rest) = text.strip_prefix('\u{FEFF}') {
-        text = rest.to_owned();
+const U16_NO_BYTE: u16 = 0x100;
+
+struct DecodeState {
+    stream: bool,
+    bom_seen: bool,
+    pending: Vec<u8>,
+    u16_lead: u16,
+    u16_sur: u16,
+}
+
+impl DecodeState {
+    fn fresh() -> Self {
+        Self {
+            stream: false,
+            bom_seen: false,
+            pending: Vec::new(),
+            u16_lead: U16_NO_BYTE,
+            u16_sur: 0,
+        }
     }
-    Ok(text)
+}
+
+struct Utf16State {
+    lead_byte: u16,
+    lead_sur: u16,
+}
+
+fn hidden_u16(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: ObjectId,
+    name: &str,
+    default: u16,
+) -> Result<u16, JsError> {
+    let value = get_hidden(vm, host, obj, name)?;
+    if let Some(i) = value.as_i32() {
+        return Ok(i as u16);
+    }
+    if let Some(f) = value.as_f64() {
+        return Ok(f as u16);
+    }
+    Ok(default)
+}
+
+fn load_decoder_state(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: ObjectId,
+) -> Result<DecodeState, JsError> {
+    let stream = get_hidden(vm, host, obj, "__ks_td_stream")?
+        .as_bool()
+        .unwrap_or(false);
+    let bom_seen = get_hidden(vm, host, obj, "__ks_td_bom")?
+        .as_bool()
+        .unwrap_or(false);
+    let pending = get_hidden_string(vm, host, obj, "__ks_td_pending")?
+        .map(|text| text.chars().map(|c| c as u8).collect())
+        .unwrap_or_default();
+    let u16_lead = hidden_u16(vm, host, obj, "__ks_td_u16_lead", U16_NO_BYTE)?;
+    let u16_sur = hidden_u16(vm, host, obj, "__ks_td_u16_sur", 0)?;
+    Ok(DecodeState {
+        stream,
+        bom_seen,
+        pending,
+        u16_lead,
+        u16_sur,
+    })
+}
+
+fn save_decoder_state(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: ObjectId,
+    state: &DecodeState,
+) -> Result<(), JsError> {
+    set_hidden(vm, host, obj, "__ks_td_stream", bool_val(state.stream))?;
+    set_hidden(vm, host, obj, "__ks_td_bom", bool_val(state.bom_seen))?;
+    let pending: String = state.pending.iter().map(|&b| b as char).collect();
+    let pending_val = str_value(vm, &pending);
+    set_hidden(vm, host, obj, "__ks_td_pending", pending_val)?;
+    let lead_val = Value::from_u32(u32::from(state.u16_lead));
+    set_hidden(vm, host, obj, "__ks_td_u16_lead", lead_val)?;
+    let sur_val = Value::from_u32(u32::from(state.u16_sur));
+    set_hidden(vm, host, obj, "__ks_td_u16_sur", sur_val)?;
+    Ok(())
+}
+
+fn push_decode_error(fatal: bool, out: &mut String) -> Result<(), JsError> {
+    if fatal {
+        return Err(type_error("The encoded data was not valid"));
+    }
+    out.push('\u{FFFD}');
+    Ok(())
+}
+
+fn decode_utf8_stream(
+    bytes: &[u8],
+    fatal: bool,
+    flush: bool,
+) -> Result<(String, Vec<u8>), JsError> {
+    let mut out = String::with_capacity(bytes.len());
+    let mut pending = Vec::new();
+    let mut needed: u8 = 0;
+    let mut seen: u8 = 0;
+    let mut code_point: u32 = 0;
+    let mut lower: u8 = 0x80;
+    let mut upper: u8 = 0xBF;
+    let mut partial = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if needed == 0 {
+            i += 1;
+            match byte {
+                0x00..=0x7F => out.push(char::from(byte)),
+                0xC2..=0xDF => {
+                    needed = 1;
+                    code_point = u32::from(byte & 0x1F);
+                    partial.clear();
+                    partial.push(byte);
+                }
+                0xE0..=0xEF => {
+                    if byte == 0xE0 {
+                        lower = 0xA0;
+                    }
+                    if byte == 0xED {
+                        upper = 0x9F;
+                    }
+                    needed = 2;
+                    code_point = u32::from(byte & 0x0F);
+                    partial.clear();
+                    partial.push(byte);
+                }
+                0xF0..=0xF4 => {
+                    if byte == 0xF0 {
+                        lower = 0x90;
+                    }
+                    if byte == 0xF4 {
+                        upper = 0x8F;
+                    }
+                    needed = 3;
+                    code_point = u32::from(byte & 0x07);
+                    partial.clear();
+                    partial.push(byte);
+                }
+                _ => push_decode_error(fatal, &mut out)?,
+            }
+            continue;
+        }
+        if byte < lower || byte > upper {
+            needed = 0;
+            seen = 0;
+            code_point = 0;
+            lower = 0x80;
+            upper = 0xBF;
+            partial.clear();
+            push_decode_error(fatal, &mut out)?;
+            continue;
+        }
+        i += 1;
+        partial.push(byte);
+        lower = 0x80;
+        upper = 0xBF;
+        code_point = (code_point << 6) | u32::from(byte & 0x3F);
+        seen += 1;
+        if seen == needed {
+            if let Some(ch) = char::from_u32(code_point) {
+                out.push(ch);
+            }
+            needed = 0;
+            seen = 0;
+            code_point = 0;
+            partial.clear();
+        }
+    }
+    if needed != 0 {
+        if !flush {
+            pending = partial;
+        } else {
+            push_decode_error(fatal, &mut out)?;
+        }
+    }
+    Ok((out, pending))
 }
 
 fn join_utf16_bytes(first: u8, second: u8, big_endian: bool) -> u16 {
@@ -357,61 +576,180 @@ fn join_utf16_bytes(first: u8, second: u8, big_endian: bool) -> u16 {
     }
 }
 
-fn decode_utf16(
+fn consume_surrogate_pair(
+    out: &mut String,
+    state: &mut Utf16State,
+    unit: u16,
+    fatal: bool,
+) -> Result<bool, JsError> {
+    let lead = state.lead_sur;
+    state.lead_sur = 0;
+    if (0xDC00..=0xDFFF).contains(&unit) {
+        let scalar = 0x10000 + ((u32::from(lead) - 0xD800) << 10) + (u32::from(unit) - 0xDC00);
+        if let Some(ch) = char::from_u32(scalar) {
+            out.push(ch);
+        }
+        return Ok(true);
+    }
+    push_decode_error(fatal, out)?;
+    Ok(false)
+}
+
+fn push_utf16_unit(
+    out: &mut String,
+    state: &mut Utf16State,
+    unit: u16,
+    fatal: bool,
+) -> Result<(), JsError> {
+    if (0xD800..=0xDBFF).contains(&unit) {
+        state.lead_sur = unit;
+        return Ok(());
+    }
+    if (0xDC00..=0xDFFF).contains(&unit) {
+        return push_decode_error(fatal, out);
+    }
+    out.push(char::from_u32(u32::from(unit)).unwrap_or('\u{FFFD}'));
+    Ok(())
+}
+
+fn decode_utf16_stream(
     bytes: &[u8],
     big_endian: bool,
     fatal: bool,
-    ignore_bom: bool,
+    flush: bool,
+    state: &mut Utf16State,
 ) -> Result<String, JsError> {
-    let units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|pair| join_utf16_bytes(pair[0], pair[1], big_endian))
-        .collect();
-    let mut out = String::with_capacity(units.len());
-    for decoded in char::decode_utf16(units.iter().copied()) {
-        match decoded {
-            Ok(ch) => out.push(ch),
-            Err(_) => {
-                if fatal {
-                    return Err(type_error("The encoded data was not valid"));
-                }
-                out.push('\u{FFFD}');
-            }
+    let mut out = String::with_capacity(bytes.len() / 2);
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        i += 1;
+        if state.lead_byte == U16_NO_BYTE {
+            state.lead_byte = u16::from(byte);
+            continue;
         }
-    }
-    let dangling_high = units
-        .last()
-        .is_some_and(|&u| (0xD800..=0xDBFF).contains(&u));
-    if !bytes.len().is_multiple_of(2) && !dangling_high {
-        if fatal {
-            return Err(type_error("The encoded data was not valid"));
+        let first = state.lead_byte as u8;
+        state.lead_byte = U16_NO_BYTE;
+        let unit = join_utf16_bytes(first, byte, big_endian);
+        if state.lead_sur != 0 && consume_surrogate_pair(&mut out, state, unit, fatal)? {
+            continue;
         }
-        out.push('\u{FFFD}');
+        push_utf16_unit(&mut out, state, unit, fatal)?;
     }
-    if !ignore_bom && let Some(rest) = out.strip_prefix('\u{FEFF}') {
-        out = rest.to_owned();
+    if flush && (state.lead_byte != U16_NO_BYTE || state.lead_sur != 0) {
+        state.lead_byte = U16_NO_BYTE;
+        state.lead_sur = 0;
+        push_decode_error(fatal, &mut out)?;
     }
     Ok(out)
 }
 
-const WINDOWS_1252_HIGH: [char; 32] = [
-    '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
-    '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}', '\u{017D}', '\u{008F}',
-    '\u{0090}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
-    '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
-];
+fn single_byte_table(encoding: &str) -> Option<&'static [u16; 128]> {
+    use encoding_tables as t;
+    match encoding {
+        "ibm866" => Some(&t::IBM866),
+        "iso-8859-2" => Some(&t::ISO_8859_2),
+        "iso-8859-3" => Some(&t::ISO_8859_3),
+        "iso-8859-4" => Some(&t::ISO_8859_4),
+        "iso-8859-5" => Some(&t::ISO_8859_5),
+        "iso-8859-6" => Some(&t::ISO_8859_6),
+        "iso-8859-7" => Some(&t::ISO_8859_7),
+        "iso-8859-8" | "iso-8859-8-i" => Some(&t::ISO_8859_8),
+        "iso-8859-10" => Some(&t::ISO_8859_10),
+        "iso-8859-13" => Some(&t::ISO_8859_13),
+        "iso-8859-14" => Some(&t::ISO_8859_14),
+        "iso-8859-15" => Some(&t::ISO_8859_15),
+        "iso-8859-16" => Some(&t::ISO_8859_16),
+        "koi8-r" => Some(&t::KOI8_R),
+        "koi8-u" => Some(&t::KOI8_U),
+        "macintosh" => Some(&t::MACINTOSH),
+        "windows-874" => Some(&t::WINDOWS_874),
+        "windows-1250" => Some(&t::WINDOWS_1250),
+        "windows-1251" => Some(&t::WINDOWS_1251),
+        "windows-1252" => Some(&t::WINDOWS_1252),
+        "windows-1253" => Some(&t::WINDOWS_1253),
+        "windows-1254" => Some(&t::WINDOWS_1254),
+        "windows-1255" => Some(&t::WINDOWS_1255),
+        "windows-1256" => Some(&t::WINDOWS_1256),
+        "windows-1257" => Some(&t::WINDOWS_1257),
+        "windows-1258" => Some(&t::WINDOWS_1258),
+        "x-mac-cyrillic" => Some(&t::X_MAC_CYRILLIC),
+        _ => None,
+    }
+}
 
-fn decode_windows_1252(bytes: &[u8]) -> String {
+fn decode_single_byte(table: &[u16; 128], bytes: &[u8], fatal: bool) -> Result<String, JsError> {
     let mut out = String::with_capacity(bytes.len());
     for &byte in bytes {
-        let ch = if (0x80..=0x9F).contains(&byte) {
-            WINDOWS_1252_HIGH[(byte - 0x80) as usize]
-        } else {
-            char::from(byte)
-        };
-        out.push(ch);
+        if byte < 0x80 {
+            out.push(char::from(byte));
+            continue;
+        }
+        let code = table[usize::from(byte - 0x80)];
+        if code == 0 {
+            push_decode_error(fatal, &mut out)?;
+            continue;
+        }
+        out.push(char::from_u32(u32::from(code)).unwrap_or('\u{FFFD}'));
+    }
+    Ok(out)
+}
+
+fn decode_x_user_defined(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for &byte in bytes {
+        if byte < 0x80 {
+            out.push(char::from(byte));
+            continue;
+        }
+        let code = 0xF780 + u32::from(byte - 0x80);
+        out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
     }
     out
+}
+
+fn decode_stream(
+    encoding: &str,
+    bytes: &[u8],
+    fatal: bool,
+    flush: bool,
+    state: &mut DecodeState,
+) -> Result<String, JsError> {
+    let mut input = std::mem::take(&mut state.pending);
+    input.extend_from_slice(bytes);
+    match encoding {
+        "utf-16le" | "utf-16be" => {
+            let big_endian = encoding == "utf-16be";
+            let mut utf16 = Utf16State {
+                lead_byte: state.u16_lead,
+                lead_sur: state.u16_sur,
+            };
+            let text = decode_utf16_stream(&input, big_endian, fatal, flush, &mut utf16)?;
+            state.u16_lead = utf16.lead_byte;
+            state.u16_sur = utf16.lead_sur;
+            Ok(text)
+        }
+        "x-user-defined" => Ok(decode_x_user_defined(&input)),
+        _ => {
+            if let Some(table) = single_byte_table(encoding) {
+                return decode_single_byte(table, &input, fatal);
+            }
+            let (text, pending) = decode_utf8_stream(&input, fatal, flush)?;
+            state.pending = pending;
+            Ok(text)
+        }
+    }
+}
+
+fn apply_bom(text: String, ignore_bom: bool, bom_seen: &mut bool) -> String {
+    if ignore_bom || *bom_seen || text.is_empty() {
+        return text;
+    }
+    *bom_seen = true;
+    if let Some(rest) = text.strip_prefix('\u{FEFF}') {
+        return rest.to_owned();
+    }
+    text
 }
 
 pub(super) fn text_decoder_ctor(
@@ -435,6 +773,12 @@ pub(super) fn text_decoder_ctor(
     define_str_prop(vm, host, obj, "encoding", encoding);
     define_prop(vm, host, obj, "fatal", bool_val(fatal));
     define_prop(vm, host, obj, "ignoreBOM", bool_val(ignore_bom));
+    define_hidden(vm, host, obj, "__ks_td_stream", bool_val(false));
+    define_hidden(vm, host, obj, "__ks_td_bom", bool_val(false));
+    define_hidden_str(vm, host, obj, "__ks_td_pending", "");
+    let lead_val = Value::from_u32(u32::from(U16_NO_BYTE));
+    define_hidden(vm, host, obj, "__ks_td_u16_lead", lead_val);
+    define_hidden(vm, host, obj, "__ks_td_u16_sur", Value::from_u32(0));
     Ok(Value::from_object(obj))
 }
 
@@ -450,16 +794,35 @@ pub(super) fn text_decoder_decode(
     } else {
         read_bytes_value(vm, host, input)?
     };
+    let options = arg(args, 1);
+    let stream = init_bool(vm, host, options, "stream", false)?;
     let encoding = get_prop_str(vm, host, this, "encoding");
     let fatal = get_prop_bool(vm, host, this, "fatal");
     let ignore_bom = get_prop_bool(vm, host, this, "ignoreBOM");
-    let text = match encoding.as_str() {
-        "utf-16le" => decode_utf16(&bytes, false, fatal, ignore_bom)?,
-        "utf-16be" => decode_utf16(&bytes, true, fatal, ignore_bom)?,
-        "windows-1252" => decode_windows_1252(&bytes),
-        _ => decode_utf8(&bytes, fatal, ignore_bom)?,
+    let obj = this.as_object();
+    let mut state = match obj {
+        Some(id) => load_decoder_state(vm, host, id)?,
+        None => DecodeState::fresh(),
     };
-    Ok(str_value(vm, &text))
+    if !state.stream {
+        state = DecodeState::fresh();
+    }
+    state.stream = stream;
+    match decode_stream(&encoding, &bytes, fatal, !stream, &mut state) {
+        Ok(text) => {
+            let text = apply_bom(text, ignore_bom, &mut state.bom_seen);
+            if let Some(id) = obj {
+                save_decoder_state(vm, host, id, &state)?;
+            }
+            Ok(str_value(vm, &text))
+        }
+        Err(err) => {
+            if let Some(id) = obj {
+                let _ = save_decoder_state(vm, host, id, &DecodeState::fresh());
+            }
+            Err(err)
+        }
+    }
 }
 
 wind_interface! {

@@ -4,16 +4,23 @@
 
 //! DOM, runtime, page and CSS CDP handlers.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use markup5ever::LocalName;
 use style::properties::{PropertyDeclarationId, PropertyId};
 use wave_dom::{NodeId, Viewport};
 use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
+use wind::error::JsError;
+use wind::host::HostHooks;
+use wind::value::{ObjectId, Value};
 use wind::vm::Vm;
 
 use crate::events::TargetKey;
-use crate::state::{StateGuard, WaveWindHost, WaveWindState};
+use crate::state::{
+    StateGuard, WaveWindHost, WaveWindState, install_accessor, make_js_array, with_state,
+    with_state_mut,
+};
 use crate::traits::{WaveDocument, WaveElement, WaveGeometry, WaveNode, WavePage};
 
 use super::dispatch::{
@@ -80,6 +87,191 @@ const COMPUTED_STYLE_PROPS: &[&str] = &[
     "bottom",
     "left",
 ];
+
+thread_local! {
+    static EMULATED_DARK: Cell<Option<bool>> = const { Cell::new(None) };
+    static COMPAT_READY: Cell<bool> = const { Cell::new(false) };
+}
+
+const MATCH_MEDIA_PATCH: &str = r#"(function () {
+  var g = globalThis;
+  if (g.__ksMatchMediaPatched) return true;
+  var orig = g.matchMedia;
+  if (typeof orig !== "function") return false;
+  g.__ksMatchMediaPatched = true;
+  if (typeof g.__ksDarkScheme !== "boolean") g.__ksDarkScheme = false;
+  var re = /\(\s*prefers-color-scheme\s*:\s*(dark|light)\s*\)/gi;
+  g.matchMedia = function (query) {
+    var text = String(query == null ? "" : query);
+    if (text.toLowerCase().indexOf("prefers-color-scheme") >= 0) {
+      var dark = !!g.__ksDarkScheme;
+      text = text.replace(re, function (_, value) {
+        var wantDark = String(value).toLowerCase() === "dark";
+        var ok = wantDark === dark;
+        return ok ? "(prefers-color-scheme: light)" : "(prefers-color-scheme: dark)";
+      });
+    }
+    return orig.call(g, text);
+  };
+  return true;
+})()"#;
+
+fn page_tag(page: &WavePage, node: NodeId) -> String {
+    page.local_name(node)
+        .map(|name| {
+            let s: &str = name.as_ref();
+            s.to_ascii_lowercase()
+        })
+        .unwrap_or_default()
+}
+
+fn cdp_labelable(page: &WavePage, node: NodeId) -> bool {
+    if page.node_type(node) != 1 {
+        return false;
+    }
+    match page_tag(page, node).as_str() {
+        "input" => !page
+            .get_attribute(node, &LocalName::from("type"))
+            .is_some_and(|(_, value)| value.trim().eq_ignore_ascii_case("hidden")),
+        "button" | "select" | "textarea" | "meter" | "output" | "progress" => true,
+        _ => false,
+    }
+}
+
+fn cdp_first_labelable(page: &WavePage, parent: NodeId) -> Option<NodeId> {
+    let mut stack = page.child_nodes(parent);
+    stack.reverse();
+    while let Some(node) = stack.pop() {
+        if cdp_labelable(page, node) {
+            return Some(node);
+        }
+        let children = page.child_nodes(node);
+        for child in children.into_iter().rev() {
+            stack.push(child);
+        }
+    }
+    None
+}
+
+fn cdp_label_control(page: &WavePage, label: NodeId) -> Option<NodeId> {
+    if let Some((_, raw_for)) = page.get_attribute(label, &LocalName::from("for")) {
+        let id = raw_for.trim();
+        if id.is_empty() {
+            return None;
+        }
+        let root = page.get_root_node(label);
+        return page
+            .get_elements_by_tag_name(root, "*")
+            .into_iter()
+            .find(|&node| cdp_label_matches(page, node, label, id));
+    }
+    cdp_first_labelable(page, label)
+}
+
+fn cdp_label_matches(page: &WavePage, node: NodeId, label: NodeId, id: &str) -> bool {
+    node != label
+        && page
+            .get_attribute(node, &LocalName::from("id"))
+            .is_some_and(|(_, value)| value == id)
+        && cdp_labelable(page, node)
+}
+
+fn compat_labels_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let Some(node) = WaveWindState::unwrap_node(vm, this) else {
+        return Ok(Value::NULL);
+    };
+    let labels = with_state(|s| {
+        let page = &s.page;
+        let root = page.get_root_node(node);
+        page.get_elements_by_tag_name(root, "label")
+            .into_iter()
+            .filter(|&label| cdp_label_control(page, label) == Some(node))
+            .collect::<Vec<_>>()
+    });
+    let items: Vec<Value> = labels
+        .into_iter()
+        .map(|label| with_state_mut(|s| s.wrap_node(vm, label)))
+        .collect();
+    Ok(make_js_array(vm, host, &items, None))
+}
+
+fn compat_label_control_get(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let Some(node) = WaveWindState::unwrap_node(vm, this) else {
+        return Ok(Value::NULL);
+    };
+    let control = with_state(|s| cdp_label_control(&s.page, node));
+    Ok(match control {
+        Some(control) => with_state_mut(|s| s.wrap_node(vm, control)),
+        None => Value::NULL,
+    })
+}
+
+fn install_labels_accessor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, proto: Option<ObjectId>) {
+    if let Some(proto) = proto {
+        install_accessor(vm, host, proto, "labels", Some(compat_labels_get), None);
+    }
+}
+
+fn install_compat_accessors(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    let (button, textarea, select, output, label) = with_state(|s| {
+        (
+            s.protos.html_button,
+            s.protos.html_textarea,
+            s.protos.html_select,
+            s.protos.tag_protos.get("output").copied(),
+            s.protos.html_label,
+        )
+    });
+    install_labels_accessor(vm, host, button);
+    install_labels_accessor(vm, host, textarea);
+    install_labels_accessor(vm, host, select);
+    install_labels_accessor(vm, host, output);
+    if let Some(proto) = label {
+        install_accessor(
+            vm,
+            host,
+            proto,
+            "control",
+            Some(compat_label_control_get),
+            None,
+        );
+    }
+}
+
+fn ensure_page_compat(engine: &mut crate::WaveWindEngine, dark: bool) {
+    let mut host = WaveWindHost::new(Rc::clone(&engine.state));
+    let _guard = StateGuard::enter(&engine.state);
+    let vm = &mut engine.realm.vm;
+    if !COMPAT_READY.with(Cell::get) {
+        install_compat_accessors(vm, &mut host);
+        let _ = vm.eval_source(MATCH_MEDIA_PATCH, &mut host);
+        COMPAT_READY.with(|cell| cell.set(true));
+    }
+    let source = format!("globalThis.__ksDarkScheme = {dark}; true");
+    let _ = vm.eval_source(&source, &mut host);
+}
+
+fn apply_persisted_media(engine: &mut crate::WaveWindEngine) {
+    let Some(dark) = EMULATED_DARK.with(Cell::get) else {
+        return;
+    };
+    let mut state = engine.state.borrow_mut();
+    let page = &mut state.page;
+    if page.doc.is_dark_color_scheme() != dark {
+        page.doc.set_color_scheme(dark);
+        page.layout_dirty = true;
+    }
+}
 
 pub(super) fn local_name_string(page: &WavePage, node: NodeId) -> String {
     match page.local_name(node) {
@@ -534,7 +726,10 @@ pub(super) fn cdp_emulation_set_emulated_media(
 ) -> CdpResult {
     let media = opt_str(params, "media").map(str::to_owned);
     let color_scheme = emulated_color_scheme(params);
-    {
+    if let Some(dark) = color_scheme {
+        EMULATED_DARK.with(|cell| cell.set(Some(dark)));
+    }
+    let dark = {
         let mut state = engine.state.borrow_mut();
         let page = &mut state.page;
         if let Some(media) = media {
@@ -545,17 +740,21 @@ pub(super) fn cdp_emulation_set_emulated_media(
             page.doc.set_color_scheme(dark);
             page.layout_dirty = true;
         }
+        page.doc.is_dark_color_scheme()
+    };
+    {
+        let mut host = crate::state::WaveWindHost::new(std::rc::Rc::clone(&engine.state));
+        let _guard = crate::state::StateGuard::enter(&engine.state);
+        crate::observers::flush_layout_observers(&mut engine.realm.vm, &mut host);
+        let _ = crate::web_apis::drain_timers_and_microtasks(
+            &mut engine.realm.vm,
+            &mut host,
+            256,
+            false,
+            0.0,
+        );
     }
-    let mut host = crate::state::WaveWindHost::new(std::rc::Rc::clone(&engine.state));
-    let _guard = crate::state::StateGuard::enter(&engine.state);
-    crate::observers::flush_layout_observers(&mut engine.realm.vm, &mut host);
-    let _ = crate::web_apis::drain_timers_and_microtasks(
-        &mut engine.realm.vm,
-        &mut host,
-        256,
-        false,
-        0.0,
-    );
+    ensure_page_compat(engine, dark);
     Ok(json_obj(Vec::new()))
 }
 
@@ -597,6 +796,9 @@ pub(super) fn cdp_emulation_set_device_metrics_override(
 pub(super) fn cdp_dom_get_document(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpResult {
     let depth = opt_i64(params, "depth").unwrap_or(1);
     let pierce = opt_bool(params, "pierce").unwrap_or(false);
+    apply_persisted_media(engine);
+    let dark = engine.state.borrow().page.doc.is_dark_color_scheme();
+    ensure_page_compat(engine, dark);
     let state = engine.state.borrow();
     let root = state.page.document_root();
     let url = state.url.to_string();
@@ -724,6 +926,46 @@ fn rect_quad(rect: PhysicalRect) -> Json {
     ])
 }
 
+fn safe_click_axis(start: f64, size: f64, center: f64) -> f64 {
+    let floor = center.floor();
+    if floor >= start && floor < start + size {
+        return center;
+    }
+    let end = start + size;
+    let integer = start.ceil();
+    if integer >= end {
+        return center;
+    }
+    let edge = end.min(integer + 1.0);
+    (integer + edge) * 0.5
+}
+
+fn safe_click_rect(rect: PhysicalRect) -> PhysicalRect {
+    let x = f64::from(rect.x);
+    let y = f64::from(rect.y);
+    let width = f64::from(rect.width);
+    let height = f64::from(rect.height);
+    let cx = safe_click_axis(x, width, x + width * 0.5);
+    let cy = safe_click_axis(y, height, y + height * 0.5);
+    PhysicalRect {
+        x: (cx - width * 0.5) as f32,
+        y: (cy - height * 0.5) as f32,
+        width: rect.width,
+        height: rect.height,
+    }
+}
+
+fn box_model_rect(page: &mut WavePage, node: NodeId) -> PhysicalRect {
+    let rects: Vec<PhysicalRect> = client_rects_for_node(page, node)
+        .into_iter()
+        .filter(|rect| rect.width > 0.0 && rect.height > 0.0)
+        .collect();
+    match rects.first() {
+        Some(&rect) if rects.len() > 1 => rect,
+        _ => client_rect_for_node(page, node),
+    }
+}
+
 pub(super) fn cdp_dom_get_box_model(
     engine: &mut crate::WaveWindEngine,
     params: &Json,
@@ -735,10 +977,11 @@ pub(super) fn cdp_dom_get_box_model(
     if hidden_by_closed_details(page, node) {
         return Err(CdpError::new(-32000, "Could not compute box model."));
     }
-    let rect = client_rect_for_node(page, node);
+    let rect = box_model_rect(page, node);
+    let content = rect_quad(safe_click_rect(rect));
     let quad = rect_quad(rect);
     let model = json_obj(vec![
-        ("content", quad.clone()),
+        ("content", content),
         ("padding", quad.clone()),
         ("border", quad.clone()),
         ("margin", quad),
