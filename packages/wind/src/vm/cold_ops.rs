@@ -801,7 +801,9 @@ fn run_iter(
         ExtOp::IterOpen | ExtOp::IterStep | ExtOp::IterSkipClose | ExtOp::IterStepPair => {
             Ok(iterator_op(vm, host, op, args, instr_pc, pc, base))
         }
-        ExtOp::AsyncIterOpen | ExtOp::AsyncIterStep | ExtOp::UnpackArray => {
+        ExtOp::AsyncIterOpen | ExtOp::AsyncIterStep => Ok(ExtOutcome::Continue),
+        ExtOp::UnpackArray => {
+            iter::protocol::unpack_array_slow(vm, host, base, args.arg0, args.payload)?;
             Ok(ExtOutcome::Continue)
         }
         ExtOp::IterClose => {
