@@ -180,10 +180,8 @@ pub(crate) fn record_doc_pdf_page(
     let y_top = page.main.rows.0;
     // A page band moves the viewport scroll and the keep extent. Restore both before returning,
     // or the last band's scroll leaks into hit testing and geometry after the PDF stream ends.
-    let entry_print = doc.dom.is_print_media();
     let entry_keep = doc.layout.inline_keep_extent();
     let entry_scroll = root_scroll(doc);
-    doc.dom.set_media_type(true);
     doc.layout
         .set_inline_keep_extent(Some((page.main.rows.0 as f32, page.main.rows.1 as f32)));
     if lay_out_for_width(doc, page.width) {
@@ -236,7 +234,6 @@ pub(crate) fn record_doc_pdf_page(
     scene.reset_page();
     doc.layout.set_inline_keep_extent(entry_keep);
     doc.layout.set_page_scroll(entry_scroll.x, entry_scroll.y);
-    doc.dom.set_media_type(entry_print);
 }
 
 /// Release text shaped only for recorded pages. A layout pass here would build a second

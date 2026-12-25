@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 use std::panic;
 
 use wasm_bindgen::prelude::*;
-use wave_dom::Damage;
+use wave_dom::{Damage, Document};
 
 use crate::paint::pdf::{
     evict_outside_page, evict_recorded_page_layouts, max_printed_height, plan_pages,
@@ -137,6 +137,131 @@ fn keep_all_inline(doc: &WaveDoc) -> bool {
     !doc.layout.boxes().auto_nodes().is_empty() || doc.layout.boxes().root().is_none()
 }
 
+/// Switches the document's media type, and says whether that needs a style and layout pass.
+/// The two devices differ only in their media type, so a switch that no rule or media attribute
+/// can tell apart leaves every style as it was.
+fn switch_media_type(doc: &mut WaveDoc, print: bool) -> bool {
+    if doc.dom.is_print_media() == print {
+        return false;
+    }
+    let matters = media_type_matters(doc);
+    doc.dom.set_media_type(print);
+    matters
+}
+
+fn media_type_matters(doc: &mut WaveDoc) -> bool {
+    use ::style::context::QuirksMode;
+    use ::style::device::Device;
+    use ::style::media_queries::{MediaList, MediaQuery, MediaQueryType, MediaType};
+    use ::style::shared_lock::SharedRwLockReadGuard;
+    use ::style::stylesheets::{CssRule, CustomMediaEvaluator, CustomMediaMap};
+
+    /// Judges media query lists against this viewport, whichever media type applies.
+    struct Types<'a, 'b> {
+        device: &'a Device,
+        quirks: QuirksMode,
+        custom: CustomMediaEvaluator<'b>,
+    }
+
+    impl Types<'_, '_> {
+        /// Whether a query list matches on one media type and not the other here. Features are
+        /// those of the current viewport, so a query's condition decides whether the type shows.
+        fn differs(&mut self, list: &MediaList) -> bool {
+            let (device, quirks, custom) = (self.device, self.quirks, &mut self.custom);
+            list.media_queries.iter().any(|query| {
+                let applies = |media: MediaType| query.media_type.matches(media);
+                if applies(MediaType::screen()) == applies(MediaType::print()) {
+                    return false;
+                }
+                let condition = MediaList {
+                    media_queries: vec![MediaQuery {
+                        qualifier: None,
+                        media_type: MediaQueryType::All,
+                        condition: query.condition.clone(),
+                    }],
+                };
+                condition.evaluate(device, quirks, &mut *custom)
+            })
+        }
+    }
+
+    /// Whether any rule of the list applies on only one of the two media types.
+    fn rules_differ(
+        rules: &[CssRule],
+        guard: &SharedRwLockReadGuard,
+        types: &mut Types<'_, '_>,
+    ) -> bool {
+        rules.iter().any(|rule| match rule {
+            CssRule::Media(media) => {
+                let queries = media.media_queries.read_with(guard);
+                let children = media.rules.read_with(guard);
+                types.differs(queries) || rules_differ(&children.0, guard, types)
+            }
+            CssRule::Page(_)
+            | CssRule::Margin(_)
+            | CssRule::Import(_)
+            | CssRule::CustomMedia(_) => true,
+            _ => rules_differ(rule.children(guard), guard, types),
+        })
+    }
+
+    doc.dom.settle_style_elements();
+    let dom = &doc.dom;
+    if dom.has_shadow_roots() {
+        return true;
+    }
+    {
+        let guard = dom.shared_lock().read();
+        let map = CustomMediaMap::default();
+        let mut types = Types {
+            device: dom.stylist().device(),
+            quirks: dom.quirks_mode(),
+            custom: CustomMediaEvaluator::new(&map, &guard),
+        };
+        for sheet in dom.author_stylesheets() {
+            let media = sheet.media.read_with(&guard);
+            let contents = sheet.contents.read_with(&guard);
+            if types.differs(media) || rules_differ(contents.rules(&guard), &guard, &mut types) {
+                return true;
+            }
+        }
+    }
+    dom_media_type_matters(dom)
+}
+
+/// Whether the document holds a table group that the UA print sheet styles (its only print rule
+/// is `thead, tfoot { break-inside: avoid }`), or a media or sizes attribute that names screen
+/// or print.
+fn dom_media_type_matters(dom: &Document) -> bool {
+    use html5ever::local_name;
+    let (media, sizes) = (local_name!("media"), local_name!("sizes"));
+    let mut stack = vec![dom.root()];
+    while let Some(node) = stack.pop() {
+        if let Some(el) = dom.element(node) {
+            let name = &*el.local_name;
+            if name == "thead" || name == "tfoot" {
+                return true;
+            }
+            let named = [&media, &sizes]
+                .iter()
+                .any(|attr| dom.attr(node, *attr).is_some_and(mentions_media_type));
+            if named {
+                return true;
+            }
+        }
+        stack.extend(dom.children(node));
+    }
+    false
+}
+
+/// Whether a media or sizes attribute names screen or print, the only media types that the
+/// attribute matcher reads differently.
+fn mentions_media_type(value: &str) -> bool {
+    value
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| word.eq_ignore_ascii_case("screen") || word.eq_ignore_ascii_case("print"))
+}
+
 /// Keep every printed row shaped, or evict rows far from the current page.
 fn apply_print_keep(doc: &mut WaveDoc, keep_all: bool, max_height: f32) {
     if keep_all {
@@ -183,10 +308,10 @@ impl DomHandle {
         // Set before the layout pass it protects: the settle below ends with an eviction scan.
         // Auto content and page widths that differ keep every row shaped and plan at once;
         // other documents stream one shaped page band at a time.
-        let (entry_print, viewport_changed, banded) = {
+        let (entry_print, media_layout, viewport_changed, banded) = {
             let mut doc = self.doc.try_borrow_mut().ok()?;
             let entry_print = doc.dom.is_print_media();
-            doc.dom.set_media_type(true);
+            let media_layout = switch_media_type(&mut doc, true);
             let keep_all = keep_all_inline(&doc);
             let multi_width = sizes
                 .later
@@ -205,9 +330,14 @@ impl DomHandle {
                     emulated_color_scheme(),
                 );
             }
-            (entry_print, viewport_changed, !keep_all && !multi_width)
+            (
+                entry_print,
+                media_layout,
+                viewport_changed,
+                !keep_all && !multi_width,
+            )
         };
-        if !entry_print || viewport_changed {
+        if media_layout || viewport_changed {
             self.layout_dirty.set(true);
         }
         self.resolve_until_images_settle();
@@ -378,8 +508,7 @@ impl DomHandle {
     fn set_print_media(&self, print: bool) -> Option<bool> {
         let mut doc = self.doc.try_borrow_mut().ok()?;
         let entry = doc.dom.is_print_media();
-        if entry != print {
-            doc.dom.set_media_type(print);
+        if switch_media_type(&mut doc, print) {
             drop(doc);
             self.layout_dirty.set(true);
         }
