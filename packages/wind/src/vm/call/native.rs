@@ -30,6 +30,9 @@ mod shortcut;
 pub(super) use shortcut::Shortcut;
 pub(crate) use shortcut::is_string_replace;
 
+const DECODE_URI_COMPONENT: Shortcut = Shortcut(111);
+const DECODE_URI: Shortcut = Shortcut(112);
+
 macro_rules! miss {
     ($value:expr) => {
         match $value {
@@ -56,6 +59,8 @@ const MARKS: [(Owner, &[(&str, Shortcut)]); 23] = [
             ("String", Shortcut::STRING_CALL),
             ("parseInt", Shortcut::PARSE_INT),
             ("Number", Shortcut::NUMBER_CALL),
+            ("decodeURIComponent", DECODE_URI_COMPONENT),
+            ("decodeURI", DECODE_URI),
         ],
     ),
     (
@@ -660,6 +665,15 @@ pub(super) fn run_shortcut(
                 first,
                 second,
             );
+        }
+        if shortcut == DECODE_URI_COMPONENT || shortcut == DECODE_URI {
+            return crate::builtins::uri::decode_uri_shortcut(
+                vm,
+                argc,
+                first,
+                shortcut == DECODE_URI,
+            )
+            .to_bits();
         }
         return date_string::extended_shortcut(
             vm, host, shortcut, arg_window, argc, this, first, second,
