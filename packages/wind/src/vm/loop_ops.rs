@@ -35,6 +35,7 @@ const IN_LOOP: u64 = set_of(&[
     ExtOp::DeleteProp,
     ExtOp::Throw,
     ExtOp::CopyDataProps,
+    ExtOp::GetSuperProp,
 ]);
 
 const fn set_of(ops: &[ExtOp]) -> u64 {
@@ -102,6 +103,9 @@ pub(super) fn run(
     }
     if op == ExtOp::CopyDataProps as u8 {
         return copy_data_props_in_loop(vm, pin, word, payload).then_some(STEP_TWO);
+    }
+    if op == ExtOp::GetSuperProp as u8 {
+        return get_super_prop_in_loop(vm, pin, word, payload);
     }
     let base = vm.top_reg_base();
     if op == ExtOp::AppendLocal as u8 {
@@ -178,6 +182,22 @@ pub(super) fn run(
     if let Some(slot) = vm.regs.get_mut(base + usize::from(decode_bx(word) as u8)) {
         *slot = result;
     }
+    Some(STEP_TWO)
+}
+
+/// Resolves `super.prop` from the running closure's home prototype through `ProtoCache`.
+/// Accessors, missing home/prototype, proxies, and exotic targets bail back to `exec_ext`.
+#[inline(never)]
+fn get_super_prop_in_loop(vm: &mut Vm, pin: Pin, word: u32, payload: u32) -> Option<NonZeroI32> {
+    let closure = vm.frames.last()?.closure();
+    let home = upvalue::closure_home(vm, closure)?;
+    let start = vm.heap.header(home).proto?;
+    let atom = *pin.body().atoms().get(usize::from((payload >> 8) as u16))?;
+    let value = super::ic::inherited(vm, start, atom);
+    if value.is_empty() {
+        return None;
+    }
+    pin.set_reg(usize::from(decode_bx(word) as u8), value);
     Some(STEP_TWO)
 }
 
@@ -824,5 +844,52 @@ mod tests {
             .expect("after gc");
         assert_eq!(result, "0:63,64,65:100:163");
         assert_eq!(engine.realm_mut().vm.heap.miscounted(), []);
+    }
+
+    #[test]
+    fn super_prop_in_loop_fast_path_invalidation_and_bailouts() {
+        let source = r#"
+            class Base {
+                constructor(id) { this.id = id; }
+                add(x) { return this.id + x; }
+                static make() { return 10; }
+            }
+            Base.prototype.val = 10;
+            class Sub extends Base {
+                add(x) { return super.add(x) * 2; }
+                getVal() { return super.val; }
+                getMissing() { return super.missing; }
+                getArrow() { return (() => super.val)(); }
+                static make() { return super.make() + 1; }
+            }
+            const s = new Sub(3);
+            const out = [];
+            let sum = 0;
+            for (let i = 0; i < 4; i++) sum += s.add(i);
+            out.push(sum, s.getVal(), s.getMissing(), s.getArrow(), Sub.make());
+            Base.prototype.missing = 42;
+            Base.prototype.val = 20;
+            out.push(s.getVal(), s.getMissing());
+            delete Base.prototype.val;
+            out.push(String(s.getVal()));
+            Object.defineProperty(Base.prototype, "val", {
+                get() { return this.id * 10; },
+                configurable: true,
+            });
+            out.push(s.getVal());
+            const log = [];
+            const px = new Proxy({ val: 77 }, {
+                get(t, k, r) { log.push(String(k) + ":" + (r === s)); return t[k]; },
+            });
+            Object.setPrototypeOf(Sub.prototype, px);
+            out.push(s.getVal(), log.join(","));
+            Object.setPrototypeOf(Sub.prototype, null);
+            try { s.getVal(); out.push("no"); } catch (e) { out.push(e.name); }
+            out.join("|")
+        "#;
+        assert_eq!(
+            crate::eval_fresh(source).expect("super_prop"),
+            "36|10||10|11|20|42|undefined|30|77|val:true|TypeError"
+        );
     }
 }
