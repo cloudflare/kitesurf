@@ -426,6 +426,94 @@ fn webpack_numeric_module_wrappers_stay_eager_while_inner_functions_preparse() {
 }
 
 #[test]
+fn webpack_string_path_module_wrappers_stay_eager_while_inner_and_regular_keys_preparse() {
+    let pad = "var local = 1; ".repeat(20);
+    let src = format!(
+        "{}var mods = {{
+  \"./node_modules/a/index.js\": /*! banner */ /***/ ((m) => {{
+    function unused(x) {{ {pad} return x + ext; }}
+    return unused;
+  }}),
+  '../shared/b.js': /*! note */ function(m) {{
+    function helper(x) {{ {pad} return x + ext; }}
+    return helper;
+  }},
+  \"regularKey\": function(x) {{ {pad} return x + ext; }},
+  \"./method.js\"(x) {{ {pad} return x + ext; }},
+}};",
+        " ".repeat(super::MIN_PREPARSE_SOURCE)
+    );
+    let (prog, atoms) = parse_lazy(&src, 256).expect("webpack string keys");
+    assert_eq!(prog.arena.functions.len(), 6);
+    for i in [0, 2] {
+        let inner = &prog.arena.functions[i];
+        assert!(inner.lazy.has(LazyBits::PREPARSED), "inner {i}");
+        assert!(inner.body.is_empty(), "inner {i}");
+        assert!(!inner.lazy.has(LazyBits::IMMEDIATE), "inner {i}");
+        assert_eq!(free_names(&prog, inner, &atoms), ["ext"]);
+    }
+    for i in [1, 3] {
+        let outer = &prog.arena.functions[i];
+        assert!(!outer.lazy.has(LazyBits::PREPARSED), "outer {i}");
+        assert!(!outer.body.is_empty(), "outer {i}");
+        assert!(outer.lazy.has(LazyBits::IMMEDIATE), "outer {i}");
+    }
+    let regular = &prog.arena.functions[4];
+    assert!(regular.lazy.has(LazyBits::PREPARSED));
+    assert!(regular.body.is_empty());
+    assert!(!regular.lazy.has(LazyBits::IMMEDIATE));
+    let method = &prog.arena.functions[5];
+    assert!(!method.lazy.has(LazyBits::PREPARSED));
+    assert!(!method.body.is_empty());
+    let run_src = format!(
+        "{}var mods = {{
+  \"./node_modules/a/index.js\": /*! banner */ /***/ ((m) => {{
+    function unused(x) {{ {pad} return x + 1; }}
+    function used(x) {{ return x + 2; }}
+    m.exports = used(40);
+  }}),
+  '../shared/b.js': function(m) {{
+    function helper(x) {{ return x * 3; }}
+    m.exports = helper(7);
+  }},
+  \"regularKey\": function(x) {{ {pad} return x + 5; }}
+}};
+var m1 = {{}}, m2 = {{}};
+mods[\"./node_modules/a/index.js\"](m1);
+mods[\"../shared/b.js\"](m2);
+[m1.exports, m2.exports, mods.regularKey(4)].join(',');",
+        " ".repeat(super::MIN_PREPARSE_SOURCE)
+    );
+    let mut engine = crate::Engine::new().expect("engine");
+    engine.realm_mut().vm.enable_lazy_compilation(256);
+    assert_eq!(engine.eval_script(&run_src).expect("run"), "42,21,9");
+}
+
+#[test]
+fn preceded_by_webpack_prop_colon_handles_comments_quotes_and_bounds() {
+    let long = format!("{{ \"./{}\": function(){{}}", "a".repeat(260));
+    let cases: [(&str, &str, bool); 9] = [
+        ("{ \"./a/b.js\": /***/ function(){}", "function", true),
+        ("{ /***/ './a.js': /*! x */ /***/ () => {}", "(", true),
+        ("{ a: 1, \"../x.js\" : function(){}", "function", true),
+        ("{ 42: function(){}", "function", true),
+        ("{ \"regular\": function(){}", "function", false),
+        ("{ \"./a\nb\": function(){}", "function", false),
+        ("{ \"./\" + \"a\": function(){}", "function", false),
+        ("{ /*/ \"./a.js\": function(){}", "function", false),
+        (&long, "function", false),
+    ];
+    for (src, needle, expected) in cases {
+        let start = src.find(needle).unwrap() as u32;
+        assert_eq!(
+            super::preceded_by_webpack_prop_colon(src, start),
+            expected,
+            "{src:?} at {needle:?}"
+        );
+    }
+}
+
+#[test]
 fn super_call_records_new_target_in_both_full_and_preparsed_arrows() {
     let src = "class B {} class C extends B { constructor() { const init = () => { super(); return 1; }; init(); } }";
     let (full, fa) = parse_lazy(src, 0).expect("full");
@@ -582,9 +670,9 @@ read()"
         "let out;
 if (false) late;
 function f() {{ {pad} return late; }}
-try {{ out = f(); }} catch (e) {{ out = e.name + ':9'; }}
+try {{ out = f(); }} catch (e) {{ out = e.name; }}
 let late = 9;
-out"
+out + ':' + f()"
     );
     let text3 = format!(
         "'use strict';
@@ -604,8 +692,9 @@ r"
 {{
   if (false) late;
   function read() {{ {pad} return late; }}
-  try {{ r = read(); }} catch (e) {{ r = e.name + ':11'; }}
+  try {{ r = read(); }} catch (e) {{ r = e.name; }}
   let late = 11;
+  r = r + ':' + read();
 }}
 r"
     );

@@ -116,31 +116,68 @@ pub(crate) fn preceded_by_lparen(source: &str, start: u32) -> bool {
     false
 }
 
-#[optimize(size)]
-fn preceded_by_numeric_prop_colon(source: &str, start: u32) -> bool {
-    let bytes = source.as_bytes();
-    let mut i = start as usize;
-    while i > 0 && bytes[i - 1].is_ascii_whitespace() {
-        i -= 1;
+fn skip_trivia_back(bytes: &[u8], mut i: usize) -> usize {
+    while i > 0 {
+        match bytes[i - 1] {
+            b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c => i -= 1,
+            b'/' if i >= 2 && bytes[i - 2] == b'*' => {
+                let Some(open) = find_block_comment_start(bytes, i - 2) else {
+                    break;
+                };
+                i = open;
+            }
+            _ => break,
+        }
     }
+    i
+}
+
+fn find_webpack_string_open(bytes: &[u8], close: usize, quote: u8) -> Option<usize> {
+    let floor = close.saturating_sub(256);
+    let mut k = close;
+    while k > floor {
+        k -= 1;
+        let b = bytes[k];
+        if b == b'\n' || b == b'\r' {
+            return None;
+        }
+        if b == quote && (k == 0 || bytes[k - 1] != b'\\') {
+            let inner = &bytes[k + 1..close];
+            return (inner.starts_with(b"./") || inner.starts_with(b"../")).then_some(k);
+        }
+    }
+    None
+}
+
+#[optimize(size)]
+fn preceded_by_webpack_prop_colon(source: &str, start: u32) -> bool {
+    let bytes = source.as_bytes();
+    let i = skip_trivia_back(bytes, start as usize);
     if i == 0 || bytes[i - 1] != b':' {
         return false;
     }
-    i -= 1;
-    while i > 0 && bytes[i - 1].is_ascii_whitespace() {
-        i -= 1;
-    }
-    let digits_end = i;
-    while i > 0 && bytes[i - 1].is_ascii_digit() {
-        i -= 1;
-    }
-    if i == digits_end {
+    let end = skip_trivia_back(bytes, i - 1);
+    if end == 0 {
         return false;
     }
-    while i > 0 && bytes[i - 1].is_ascii_whitespace() {
-        i -= 1;
-    }
-    i > 0 && matches!(bytes[i - 1], b'{' | b',')
+    let key_start = match bytes[end - 1] {
+        b'0'..=b'9' => {
+            let mut k = end;
+            while k > 0 && bytes[k - 1].is_ascii_digit() {
+                k -= 1;
+            }
+            k
+        }
+        q @ (b'"' | b'\'') => {
+            let Some(open) = find_webpack_string_open(bytes, end - 1, q) else {
+                return false;
+            };
+            open
+        }
+        _ => return false,
+    };
+    let before = skip_trivia_back(bytes, key_start);
+    before > 0 && matches!(bytes[before - 1], b'{' | b',')
 }
 
 #[inline]
@@ -686,7 +723,7 @@ impl Parser<'_> {
             || is_generator
             || rem < min as usize
             || preceded_by_lparen(self.source, start)
-            || (min > 1 && preceded_by_numeric_prop_colon(self.source, start))
+            || (min > 1 && preceded_by_webpack_prop_colon(self.source, start))
             || !self.at_punct(Punct::LBrace)
             || self.has_dynamic
             || self.has_with
