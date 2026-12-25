@@ -1955,7 +1955,14 @@ impl LayoutEngine {
             }
             let rect = crate::query::absolute_border_rect(&self.fragments, id, &self.scroll);
             let height = self.height_with_overflow(f);
-            if rect.is_some_and(|r| !crate::intersects_range(r.y, height, band)) {
+            // The page that prints next keeps its rows, or it would have to shape them again.
+            let is_kept = |y: f32| {
+                crate::intersects_range(y, height, band)
+                    || self
+                        .inline_keep_extent
+                        .is_some_and(|rows| crate::intersects_range(y, height, rows))
+            };
+            if rect.is_some_and(|r| !is_kept(r.y)) {
                 far.push(id);
             }
         }
