@@ -160,6 +160,7 @@ impl Heap {
     pub(super) fn reserve_granules(&mut self, additional: usize) {
         let len = self.cells.len();
         if len + additional > self.cells.capacity() {
+            self.strings.clear_large_view();
             let add = growth(len, additional);
             // Publish the hint only once `cells` reaches the 256 KiB top-block threshold so
             // pre-promotion code sees `cell_table_hint() == 0` while `promote_top` still hits.
@@ -184,6 +185,7 @@ impl Heap {
     pub(crate) fn ensure_arena_room(&mut self) {
         // A single imminent arena may extend in place if it sits at the end of the main heap.
         // When two or more arenas are due together, one can block the other, so reserve both.
+        self.strings.clear_large_view();
         let mut due: Option<(usize, usize, usize)> = None;
         let mut max_old = 0usize;
         for_arenas!(
