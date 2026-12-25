@@ -119,9 +119,15 @@ pub(crate) enum Completion {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum AsyncTarget {
+    Promise(ObjectId),
+    Reaction(Reaction),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct AsyncRequest {
     pub(crate) completion: Completion,
-    pub(crate) promise: ObjectId,
+    pub(crate) target: AsyncTarget,
 }
 
 /// Calls of an async generator that have not been answered, oldest first. An executing
@@ -167,7 +173,10 @@ impl AsyncQueue {
     pub(crate) fn visit(&self, visit: &mut dyn FnMut(Value)) {
         for request in self.first.iter().chain(&self.rest) {
             visit(request.completion.value());
-            visit(Value::from_object(request.promise));
+            match request.target {
+                AsyncTarget::Promise(id) => visit(Value::from_object(id)),
+                AsyncTarget::Reaction(reaction) => reaction.visit(visit),
+            }
         }
     }
 }
@@ -434,7 +443,7 @@ mod tests {
     fn an_async_queue_answers_the_oldest_request_first() {
         let request = |raw| AsyncRequest {
             completion: Completion::Normal(Value::from_i32(raw as i32)),
-            promise: id(raw),
+            target: AsyncTarget::Promise(id(raw)),
         };
         let mut queue = AsyncQueue::default();
         let alone = queue.bytes();

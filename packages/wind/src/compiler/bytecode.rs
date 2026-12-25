@@ -332,6 +332,8 @@ impl ExtOp {
             89 => Self::MulMod,
             90 => Self::AppendLocal,
             91 => Self::SealTail,
+            92 => Self::AsyncIterOpen,
+            93 => Self::AsyncIterStep,
             _ => return None,
         })
     }
@@ -521,6 +523,8 @@ pub enum ExtOp {
     MulMod = 89,
     AppendLocal = 90,
     SealTail = 91,
+    AsyncIterOpen = 92,
+    AsyncIterStep = 93,
 }
 
 /// High byte of `ExtOp::RestParams` when the function only reads `rest.length`.

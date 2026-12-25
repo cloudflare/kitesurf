@@ -125,6 +125,7 @@ pub(super) const MAP_INTACT: u8 = 2;
 pub(crate) const ARRAY_SPECIES_INTACT: u8 = 4;
 pub(crate) const ARRAY_CONCAT_INTACT: u8 = 8;
 pub(super) const GENERATOR_INTACT: u8 = 16;
+pub(super) const ASYNC_GENERATOR_INTACT: u8 = 32;
 
 /// Cached epoch and bitmask for unchanged built-in array and map iteration prototypes.
 /// Any write to a watched prototype bumps the epoch and invalidates this entry.
@@ -271,6 +272,12 @@ fn check(vm: &mut Vm) -> u8 {
         }
         ic::watch(vm, gen_proto, None);
     }
+    if let Some(async_gen_proto) = vm.intrinsics.async_generator.proto {
+        if async_generators_intact(vm, async_gen_proto) {
+            flags |= ASYNC_GENERATOR_INTACT;
+        }
+        ic::watch(vm, async_gen_proto, None);
+    }
     let epoch = vm.heap.shapes.global_proto_epoch();
     vm.array_iteration = Some((epoch, arrays, flags));
     flags
@@ -292,6 +299,29 @@ fn generators_intact(vm: &Vm, gen_proto: ObjectId) -> bool {
         && own_entry(vm, gen_proto, iterator_atom()).is_none()
         && vm.heap.header(iter_proto).kind == ObjectKind::Ordinary
         && holds_method(vm, iter_proto, iterator_atom(), vm.intrinsics.iterator_self)
+}
+
+fn async_generators_intact(vm: &Vm, async_gen_proto: ObjectId) -> bool {
+    let header = vm.heap.header(async_gen_proto);
+    let Some(async_iter_proto) = header.proto else {
+        return false;
+    };
+    let async_iter = Atom::from_symbol(SYMBOL_ASYNC_ITERATOR);
+    header.kind == ObjectKind::Ordinary
+        && holds_method(
+            vm,
+            async_gen_proto,
+            Atom::NEXT,
+            vm.intrinsics.async_generator.next,
+        )
+        && own_entry(vm, async_gen_proto, async_iter).is_none()
+        && vm.heap.header(async_iter_proto).kind == ObjectKind::Ordinary
+        && holds_method(
+            vm,
+            async_iter_proto,
+            async_iter,
+            vm.intrinsics.async_iterator_self,
+        )
 }
 
 fn creates_iterators(vm: &Vm) -> bool {
@@ -540,6 +570,55 @@ pub(in crate::vm) fn open_array_fast(
     vm.regs[iter_slot] = iter;
     vm.regs[iter_slot + 1] = next;
     Some(step)
+}
+
+/// Opens an untouched async generator without `exec_ext` or a `[Symbol.asyncIterator]` call.
+/// Returns the jump distance past the fallback, or 2 to run the fallback JS bytecode.
+#[inline(never)]
+pub(in crate::vm) fn open_async_iter_fast(
+    vm: &mut Vm,
+    base: usize,
+    word: u32,
+    payload: u32,
+) -> NonZeroI32 {
+    let fallthrough = NonZeroI32::new(2).unwrap();
+    let arg0 = decode_bx(word);
+    let Some(source) = vm.regs.get(base + usize::from(arg0 as u8)).copied() else {
+        return fallthrough;
+    };
+    let Some(id) = source.as_object() else {
+        return fallthrough;
+    };
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Generator || header.shape != ShapeId::EMPTY {
+        return fallthrough;
+    }
+    if iteration_flags(vm) & ASYNC_GENERATOR_INTACT == 0 {
+        return fallthrough;
+    }
+    let Some(async_gen_proto) = vm.intrinsics.async_generator.proto else {
+        return fallthrough;
+    };
+    let plain = match header.proto {
+        Some(proto) if proto == async_gen_proto => true,
+        Some(proto) => {
+            let proto_header = vm.heap.header(proto);
+            proto_header.kind == ObjectKind::Ordinary
+                && proto_header.shape == ShapeId::EMPTY
+                && proto_header.proto == Some(async_gen_proto)
+        }
+        None => false,
+    };
+    let Some(next) = vm.intrinsics.async_generator.next else {
+        return fallthrough;
+    };
+    let iter_slot = base + usize::from(arg0 >> 8);
+    if !plain || iter_slot + 1 >= vm.regs.len() {
+        return fallthrough;
+    }
+    vm.regs[iter_slot] = source;
+    vm.regs[iter_slot + 1] = Value::from_object(next);
+    NonZeroI32::new(2 + super::super::sign_extend_24(payload) as i32).unwrap_or(fallthrough)
 }
 
 /// Skips `IteratorClose` for an active array cursor when no `return` method exists.

@@ -126,25 +126,21 @@ impl<'a> Compiler<'a> {
         };
         let iter = self.alloc_hidden_locals(3, span)?;
         let (next, exhausted) = (iter + 1, iter + 2);
-        let async_mode = match kind {
-            IterKind::Sync => u8::MAX,
-            IterKind::Await => self.alloc_hidden_local(span)?,
-        };
         self.emit_bool(false, exhausted, span);
         match kind {
             IterKind::Sync => self.emit_sync_iter_open(obj, iter, next, obj_span)?,
             IterKind::Await => {
                 let mark = self.temp_mark();
                 let method = self.alloc_temp(obj_span)?;
-                self.emit_symbol_prop(method, obj, SYMBOL_ASYNC_ITERATOR, obj_span)?;
                 let sync_init = self.new_label();
                 let ready = self.new_label();
+                self.emit_iter_jump(ExtOp::AsyncIterOpen, obj, iter, ready, obj_span);
+                self.emit_symbol_prop(method, obj, SYMBOL_ASYNC_ITERATOR, obj_span)?;
                 self.emit_ext_nullish_jump(ExtOp::JmpIfNullish, method, sync_init, obj_span);
                 self.emit_call_zero(iter, method, obj, obj_span)?;
                 self.emit_check_object(iter, CHECK_ASYNC_ITERATOR, obj_span);
                 let next_atom = self.atoms.intern("next");
                 self.emit_get_prop_atom(next, iter, next_atom, obj_span)?;
-                self.emit_bool(true, async_mode, obj_span);
                 self.emit_jmp_label(ready, obj_span);
                 self.bind_label(sync_init);
                 self.emit_symbol_prop(method, obj, SYMBOL_ITERATOR, obj_span)?;
@@ -166,7 +162,6 @@ impl<'a> Compiler<'a> {
                 self.free_temps(call_mark);
                 self.emit_mov(iter, method, obj_span);
                 self.emit_get_prop_atom(next, iter, next_atom, obj_span)?;
-                self.emit_bool(true, async_mode, obj_span);
                 self.bind_label(ready);
                 self.free_temps(mark);
             }
@@ -206,25 +201,23 @@ impl<'a> Compiler<'a> {
         }
         if kind == IterKind::Sync {
             self.emit_iter_jump(ExtOp::IterStep, val, iter, stepped, span);
+        } else {
+            self.emit_iter_jump(ExtOp::AsyncIterStep, val, iter, stepped, span);
         }
-        let result = if kind == IterKind::Sync {
+        let result = {
             let base = self.alloc_temps(2, span)?;
             self.emit_mov(base, next, span);
             self.emit_mov(base + 1, iter, span);
-            self.emit_abc(Opcode::Call, base, 0, CALL_ITER_NEXT, span.point());
+            let call_flag = if kind == IterKind::Sync {
+                CALL_ITER_NEXT
+            } else {
+                0
+            };
+            self.emit_abc(Opcode::Call, base, 0, call_flag, span.point());
+            if kind == IterKind::Await {
+                self.emit_await_op(base, base, span);
+            }
             base
-        } else {
-            let result = self.alloc_temp(span)?;
-            let sync_step = self.new_label();
-            let result_ready = self.new_label();
-            self.emit_jmp_if_false_label(async_mode, sync_step, span);
-            self.emit_call_zero(result, next, iter, span)?;
-            self.emit_await_op(result, result, span);
-            self.emit_jmp_label(result_ready, span);
-            self.bind_label(sync_step);
-            self.emit_call_zero(result, next, iter, span)?;
-            self.bind_label(result_ready);
-            result
         };
         self.emit_check_object(result, CHECK_STEP_RESULT, span);
         let done_reg = self.alloc_temp(span)?;
@@ -237,18 +230,8 @@ impl<'a> Compiler<'a> {
         self.bind_label(not_done);
         let value_atom = self.atoms.intern("value");
         self.emit_get_prop_atom(val, result, value_atom, span)?;
-        if kind == IterKind::Await {
-            let await_val = self.new_label();
-            let val_ready = self.new_label();
-            self.emit_jmp_if_false_label(async_mode, await_val, span);
-            self.emit_jmp_label(val_ready, span);
-            self.bind_label(await_val);
-            self.emit_await_op(val, val, span);
-            self.bind_label(val_ready);
-        } else {
-            self.bind_label(stepped);
-            self.emit_jmp_if_true_label(exhausted, loop_exit, span);
-        }
+        self.bind_label(stepped);
+        self.emit_jmp_if_true_label(exhausted, loop_exit, span);
         // An error from the iterator itself must not call its return method.
         self.bind_label(try_start);
 

@@ -383,3 +383,327 @@ fn async_generator_survives_young_and_full_gc() {
         "7,false,8,false"
     );
 }
+
+#[test]
+fn for_await_async_gen_microtask_order_and_queued_requests_match_v8() {
+    let source = r#"
+    var log = [];
+    var out = "pending";
+
+    async function t1() {
+      async function* g() {
+        log.push("g0");
+        yield 1;
+        log.push("g1");
+        yield undefined;
+        log.push("g2");
+        return 99;
+      }
+      var ticker = (async function() {
+        for (var i = 1; i <= 6; i++) {
+          await Promise.resolve();
+          log.push("tick" + i);
+        }
+      })();
+      for await (const v of g()) log.push("v:" + String(v));
+      log.push("done1");
+      await ticker;
+    }
+
+    async function t2() {
+      var fin = 0;
+      async function* g() {
+        try {
+          yield 10;
+          throw new Error("boom");
+        } finally {
+          fin++;
+        }
+      }
+      try {
+        for await (const v of g()) log.push("t2v:" + v);
+      } catch (e) {
+        log.push("t2:" + e.message + ":" + fin);
+      }
+    }
+
+    async function t3() {
+      async function* g() {
+        try {
+          yield 1;
+        } finally {
+          log.push("fin0");
+          await Promise.resolve();
+          log.push("fin1");
+        }
+      }
+      for await (const v of g()) {
+        log.push("t3v:" + v);
+        break;
+      }
+      log.push("after-break");
+    }
+
+    async function t4() {
+      async function* g() {
+        yield "a";
+        yield "b";
+        yield "c";
+        yield "d";
+      }
+      const it = g();
+      const p0 = it.next();
+      const loop = (async function() {
+        for await (const v of it) {
+          log.push("loop:" + v);
+          if (v === "b") {
+            const h = await it.next();
+            log.push("hand:" + h.value);
+          }
+        }
+        log.push("loop-end");
+      })();
+      const r0 = await p0;
+      log.push("pre:" + r0.value);
+      await loop;
+    }
+
+    async function t5() {
+      async function* inner() {
+        log.push("in0");
+        yield 1;
+        log.push("in1");
+      }
+      async function* outer() {
+        for await (const x of inner()) {
+          log.push("out:" + x);
+          yield x * 10;
+        }
+        log.push("out-done");
+      }
+      var ticker = (async function() {
+        for (var i = 1; i <= 6; i++) {
+          await Promise.resolve();
+          log.push("T" + i);
+        }
+      })();
+      for await (const y of outer()) log.push("y:" + y);
+      log.push("y-done");
+      await ticker;
+    }
+
+    async function t6() {
+      var it;
+      var pNext;
+      var pRet;
+      var pThr;
+      var seen = "";
+      async function* g1() {
+        yield "one";
+        pNext = it.next();
+        pRet = it.return(7);
+        pThr = it.throw("e");
+      }
+      it = g1();
+      for await (const v of it) seen = v;
+      var rn = await pNext;
+      var rr = await pRet;
+      var caught = "none";
+      try { await pThr; } catch (e) { caught = e; }
+      log.push("qnext:" + seen + ":" + typeof rn.value + ":" + rn.value + ":" + rn.done);
+      log.push("qret:" + seen + ":" + rr.value + ":" + rr.done);
+      log.push("qthr:" + seen + ":" + caught);
+    }
+
+    Promise.resolve()
+      .then(t1)
+      .then(t2)
+      .then(t3)
+      .then(t4)
+      .then(t5)
+      .then(t6)
+      .then(function() { out = log.join("|"); }, function(e) { out = "ERR:" + e; });
+    "#;
+    assert_eq!(
+        run(source),
+        "g0|tick1|tick2|v:1|g1|tick3|tick4|v:undefined|g2|tick5|tick6|done1|t2v:10|t2:boom:1|t3v:1|fin0|fin1|after-break|pre:a|loop:b|hand:c|loop:d|loop-end|in0|T1|T2|out:1|T3|T4|y:10|in1|T5|out-done|T6|y-done|qnext:one:undefined:undefined:true|qret:one:7:true|qthr:one:e"
+    );
+}
+
+#[test]
+fn for_await_deep_recursion_throw_break_and_overflow_match_v8() {
+    let source = r#"
+    var out = "pending";
+    var log = [];
+
+    async function* deep(n) {
+      if (n === 0) {
+        yield "leaf";
+      } else {
+        for await (const v of deep(n - 1)) yield v;
+      }
+    }
+
+    async function* deepThrow(n) {
+      if (n === 0) throw new Error("bottom");
+      for await (const v of deepThrow(n - 1)) yield v;
+    }
+
+    async function* deepBreak(n, closed) {
+      try {
+        if (n === 0) {
+          yield "hit";
+        } else {
+          for await (const v of deepBreak(n - 1, closed)) yield v;
+        }
+      } finally {
+        closed.push(n);
+      }
+    }
+
+    async function* boom() {
+      for await (const x of boom()) yield x;
+    }
+
+    (async function() {
+      var a = await deep(200).next();
+      var b = await deep(1500).next();
+      log.push("deep:" + a.value + ":" + b.value);
+      try {
+        await deepThrow(300).next();
+      } catch (e) {
+        log.push("throw300:" + e.message);
+      }
+      var closed = [];
+      var hit = "";
+      for await (const v of deepBreak(300, closed)) {
+        hit = v;
+        break;
+      }
+      var strict = closed.length === 301;
+      for (var i = 0; i < closed.length; i++) {
+        if (closed[i] !== i) strict = false;
+      }
+      log.push("break300:" + hit + ":" + closed.length + ":" + strict + ":" + closed[0] + ":" + closed[300]);
+      try {
+        await boom().next();
+        log.push("boom:none");
+      } catch (e) {
+        log.push("boom:" + e.name);
+      }
+      out = log.join("|");
+    })().catch(function(e) { out = "ERR:" + e; });
+    "#;
+    let mut engine = Engine::new().expect("engine");
+    engine.eval_script(source).expect("setup");
+    let mut out = String::new();
+    for _ in 0..16 {
+        out = engine.eval_script("String(out)").expect("out");
+        if out != "pending" {
+            break;
+        }
+    }
+    assert_eq!(
+        out,
+        "deep:leaf:leaf|throw300:bottom|break300:hit:301:true:0:300|boom:RangeError"
+    );
+}
+
+#[test]
+fn for_await_proto_patches_match_v8() {
+    let source = r#"
+    var out = "pending";
+    (async function() {
+      async function* g() { yield 1; yield 2; yield 3; }
+      var vals1 = [];
+      var ctorGets = 0;
+      var origCtor = Object.getOwnPropertyDescriptor(Promise.prototype, "constructor");
+      try {
+        for await (const v of g()) {
+          vals1.push(v);
+          if (v === 1) {
+            Object.defineProperty(Promise.prototype, "constructor", {
+              get: function() { ctorGets++; return Promise; },
+              configurable: true,
+            });
+          }
+        }
+      } finally {
+        Object.defineProperty(Promise.prototype, "constructor", origCtor);
+      }
+      var restored = Object.getOwnPropertyDescriptor(Promise.prototype, "constructor").value === Promise;
+
+      var aip = Object.getPrototypeOf(Object.getPrototypeOf(g.prototype));
+      var origAsyncIter = aip[Symbol.asyncIterator];
+      var aipCalls = 0;
+      aip[Symbol.asyncIterator] = function() { aipCalls++; return this; };
+      var vals2 = [];
+      try {
+        for await (const v of g()) vals2.push(v);
+      } finally {
+        aip[Symbol.asyncIterator] = origAsyncIter;
+      }
+
+      async function* g3() { yield 1; yield 2; yield 3; }
+      var nextCalls = 0;
+      g3.prototype.next = function() {
+        nextCalls++;
+        return Promise.resolve(nextCalls === 1
+          ? { value: 1, done: false }
+          : { value: 0, done: true });
+      };
+      var vals3 = [];
+      var err3 = "";
+      try {
+        for await (const v of g3()) vals3.push(v);
+      } catch (e) {
+        err3 = e.name;
+      }
+      delete g3.prototype.next;
+
+      var flag = restored && aipCalls === 1;
+      out = "patches:" + vals1.join(",") + ":" + flag + ":" + vals2.join(",") + ":"
+        + vals3.join(",") + ":" + err3 + ":" + vals3.length;
+    })().catch(function(e) { out = "ERR:" + e; });
+    "#;
+    assert_eq!(run(source), "patches:1,2,3:true:1,2,3:1::1");
+}
+
+#[test]
+fn for_await_plain_async_generator_elides_step_promises_and_results() {
+    let mut engine = Engine::new().expect("engine");
+    assert!(engine.realm().vm.intrinsics.async_iterator_self.is_some());
+    engine
+        .eval_script(
+            "async function* items() { for (let i = 0; i < 100; i++) yield { n: i }; } \
+             var out = 0; async function sum() { let s = 0; \
+             for await (const item of items()) s += item.n; out = s; }",
+        )
+        .expect("setup");
+    engine.eval_script("sum(); 0").expect("warmup");
+    let before = engine.realm().vm.heap.alloc_count();
+    engine.eval_script("sum(); 0").expect("measured");
+    let allocated = engine.realm().vm.heap.alloc_count() - before;
+    if !cfg!(feature = "gc_zeal") {
+        assert!(allocated < 130, "allocated {allocated}");
+    }
+    assert_eq!(engine.eval_script("String(out)").expect("out"), "4950");
+}
+
+#[test]
+fn for_await_reaction_target_survives_young_and_full_gc() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "var release; async function* inner() { \
+             const x = await new Promise(r => { release = r; }); yield { tag: x }; } \
+             async function* mid() { for await (const v of inner()) yield v; } \
+             var got = ''; async function top() { \
+             for await (const v of mid()) got = 'ok:' + v.tag; } top(); 0",
+        )
+        .expect("setup");
+    collect_young_and_full(&mut engine);
+    engine.eval_script("release(42); 0").expect("release");
+    collect_young_and_full(&mut engine);
+    assert_eq!(engine.eval_script("got").expect("got"), "ok:42");
+}

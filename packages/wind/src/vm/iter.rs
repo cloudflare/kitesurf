@@ -13,8 +13,8 @@ use crate::compiler::bytecode::{
 };
 use crate::error::{ErrorKind, JsError};
 use crate::heap::data::{
-    GEN_FLAG_ASYNC, GEN_FLAG_AWAITING, GEN_FLAG_INITIAL, GEN_FLAG_INLINE_THIS, GEN_FLAG_YIELDSTAR,
-    GEN_PHASE_MASK, GEN_PHASE_SHIFT, GenExtra,
+    GEN_FLAG_ASYNC, GEN_FLAG_AWAITING, GEN_FLAG_FOR_AWAIT, GEN_FLAG_INITIAL, GEN_FLAG_INLINE_THIS,
+    GEN_FLAG_YIELDSTAR, GEN_PHASE_MASK, GEN_PHASE_SHIFT, GenExtra,
 };
 use crate::heap::{ElementsKind, GeneratorData, GeneratorState, ObjHeader, ObjectKind, SlabClass};
 use crate::host::HostHooks;
@@ -804,6 +804,7 @@ pub(super) fn suspension(vm: &Vm, payload: u32) -> Option<Suspension> {
 }
 #[inline(always)]
 pub(super) fn restore_regs(d: &mut GeneratorData, registers: &mut [Value]) {
+    d.flags &= !(GEN_FLAG_AWAITING | GEN_FLAG_FOR_AWAIT);
     if let Some(this) = d.inline_this() {
         d.flags &= !GEN_FLAG_INLINE_THIS; d.pc = 0;
         if let Some((first, rest)) = registers.split_first_mut() { *first = this; rest.fill(Value::UNDEFINED); }
@@ -843,8 +844,17 @@ pub(super) fn run_generator_body(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, gen_
     } else if let Some(mut d) = vm.heap.generators.get_raw_mut_storing(payload, Value::UNDEFINED) {
         restore_regs(&mut d, &mut vm.regs[base..base + regs_len]);
     }
-    let ri = usize::from(meta.reg as u8);
-    if write_reg && ri < regs_len { vm.regs[base + ri] = deliver.unwrap_or(Value::UNDEFINED); }
+    if write_reg {
+        let value = deliver.unwrap_or(Value::UNDEFINED);
+        let ri = if value.is_empty() {
+            usize::from(meta.reg >> 8)
+        } else {
+            usize::from(meta.reg as u8)
+        };
+        if ri < regs_len {
+            vm.regs[base + ri] = if value.is_empty() { Value::TRUE } else { value };
+        }
+    }
     if let Some(error) = inject {
         let ipc = meta.pc.saturating_sub(2);
         let outcome = match error {
@@ -980,7 +990,8 @@ pub(crate) use async_fn::{
     await_in_async_fn, call_async_fn, finish_inline_async, is_async_fn_frame, resume_async_fn,
 };
 pub(crate) use async_gen::{
-    async_generator_next, async_generator_return, async_generator_throw, resume_async_generator,
+    async_generator_next, async_generator_return, async_generator_throw, async_iter_step_op,
+    resume_async_generator,
 };
 pub(crate) use gen_impl::{
     GenOp, create_suspended_generator, generator_method, handle_await, handle_yield,
