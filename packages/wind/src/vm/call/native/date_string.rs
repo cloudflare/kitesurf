@@ -322,7 +322,7 @@ fn string_find_shortcut(
         let end = found.map_or(hay.len(), |index| index + pat.len());
         (found, start, end)
     };
-    if vm.fuel != u64::MAX && vm.charge_work(end.saturating_sub(start) as u64).is_err() {
+    if !vm.try_charge_work(end.saturating_sub(start) as u32) {
         return Value::EMPTY;
     }
     if includes {
@@ -412,11 +412,7 @@ fn string_last_index_of_shortcut(
         };
         (found, prefix)
     };
-    if vm.fuel != u64::MAX
-        && vm
-            .charge_work(prefix.saturating_sub(found.unwrap_or(0)) as u64)
-            .is_err()
-    {
+    if !vm.try_charge_work(prefix.saturating_sub(found.unwrap_or(0)) as u32) {
         return Value::EMPTY;
     }
     Value::from_i32(found.map_or(-1, |i| i as i32))
