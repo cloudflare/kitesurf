@@ -877,38 +877,38 @@ impl<'a> Compiler<'a> {
         let param_count =
             u16::try_from(params.len).map_err(|_| internal("too many function parameters"))?;
         let chunk_flags = extra_flags | (parse_flags & (FLAG_STRICT | FLAG_ARROW));
-        self.push_func(Some(parent), strict, is_arrow, name);
-        let child_idx = self.cur;
         let mut plan = LazyPlan::default();
-        let result = (|| -> Result<(), PError> {
-            for &atom in &refs {
-                if atom == Atom::INVALID {
-                    continue;
-                }
-                let Some(binding) = self.lookup_binding_info(atom) else {
-                    continue;
-                };
-                if binding.global
-                    || self.funcs[child_idx]
-                        .upvalue_cache
-                        .get(binding.id)
-                        .is_some()
-                {
-                    continue;
-                }
-                let slot = binding.wide_slot.unwrap_or(u16::from(binding.reg));
-                let index = self.ensure_upvalue(child_idx, binding.owner, binding.id, slot)?;
-                let desc = self.funcs[child_idx].upvalues[index as usize];
-                plan.pairs.push((binding.id, index));
-                plan.descs.push(desc);
+        for &atom in refs.as_ref() {
+            if atom == Atom::INVALID {
+                continue;
             }
-            Ok(())
-        })();
-        if let Some(mut stub) = self.funcs.pop() {
-            self.buffers.take_back(&mut stub);
+            let Some(binding) = self.lookup_binding_from(parent, atom) else {
+                continue;
+            };
+            if binding.global || plan.pairs.iter().any(|&(id, _)| id == binding.id) {
+                continue;
+            }
+            let slot = binding.wide_slot.unwrap_or(u16::from(binding.reg));
+            let desc = if parent == binding.owner {
+                self.mark_captured(parent, binding.id);
+                UpvalueDesc {
+                    is_local: true,
+                    index: slot,
+                }
+            } else {
+                let parent_slot = self.ensure_upvalue(parent, binding.owner, binding.id, slot)?;
+                UpvalueDesc {
+                    is_local: false,
+                    index: parent_slot,
+                }
+            };
+            if plan.descs.len() >= u16::MAX as usize {
+                return Err(internal("upvalue table overflow").into());
+            }
+            let index = plan.descs.len() as u16;
+            plan.pairs.push((binding.id, index));
+            plan.descs.push(desc);
         }
-        self.cur = parent;
-        result?;
         let compiler_snapshot =
             self.lazy_stub_snapshot(parent, &refs, is_arrow, no_refs, plan.pairs.is_empty());
         drop(refs);

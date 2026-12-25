@@ -117,9 +117,21 @@ pub(crate) struct ScopeSnapshot {
 }
 
 impl ScopeFrame {
-    pub(crate) fn snapshot(&self, names: &[Atom]) -> ScopeSnapshot {
+    pub(crate) fn snapshot_retained(
+        &self,
+        names: &[Atom],
+        keep: impl Fn(&Binding) -> bool,
+    ) -> ScopeSnapshot {
+        let mut bindings = Vec::new();
+        for &name in names {
+            if let Some(binding) = self.find(name)
+                && keep(&binding)
+            {
+                bindings.push(binding);
+            }
+        }
         ScopeSnapshot {
-            bindings: names.iter().filter_map(|&name| self.find(name)).collect(),
+            bindings,
             start_reg: self.start_reg,
             wide_start: self.wide_start,
             simple_catch: self.simple_catch,

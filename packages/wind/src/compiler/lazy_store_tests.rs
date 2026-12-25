@@ -679,3 +679,40 @@ fn reserved_script_defers_and_preserves_to_string() {
     let (created, compiled, _) = engine.realm().vm.lazy_run_stats();
     assert!(created >= 1 && compiled >= 1);
 }
+
+#[test]
+fn lazy_stub_captures_local_and_nested_upvalues_without_push_func() {
+    let mut engine = crate::Engine::new().expect("engine");
+    engine.realm_mut().vm.enable_lazy_compilation_forced();
+    let nested = "function outer(a) {\n\
+       let b = a + 1;\n\
+       function mid(c) {\n\
+         let d = c + 2;\n\
+         function leaf(x) { return a + a + b + d + x; }\n\
+         return leaf;\n\
+       }\n\
+       return mid(10)(5);\n\
+     }\n\
+     outer(3)";
+    assert_eq!(engine.eval_script(nested).expect("nested"), "27");
+
+    let mut engine = crate::Engine::new().expect("engine");
+    engine.realm_mut().vm.enable_lazy_compilation_forced();
+    let methods = "class C {\n\
+       /* c */ getWorldMatrix(x) { return x + 1; }\n\
+       async /* c */ loadData(x) { return x + 2; }\n\
+       get /* c */ size() { return 42; }\n\
+     }\n\
+     const c = new C();\n\
+     c.getWorldMatrix(4) + \",\" + c.size";
+    assert_eq!(engine.eval_script(methods).expect("methods"), "5,42");
+
+    assert_eq!(
+        method_params_offset("/* c */ getWorldMatrix(x) { return x; }"),
+        Some(22)
+    );
+    assert_eq!(
+        method_params_offset("get /* c */ size() { return 1; }"),
+        Some(16)
+    );
+}

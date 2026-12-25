@@ -108,29 +108,6 @@ pub(crate) fn finish_body_buf(ctx: &mut FuncCtx, base_depth: usize) -> FuncBuf {
     buf
 }
 
-/// Puts a buffer back into a `FuncCtx` whose tables are already in place.
-pub(crate) fn put_buf(ctx: &mut FuncCtx, buf: FuncBuf) {
-    ctx.code = buf.code;
-    ctx.spans = buf.spans;
-    ctx.labels = buf.labels;
-    ctx.fixups = buf.fixups;
-    ctx.handlers_pending = buf.handlers_pending;
-    ctx.yield_cleanups = buf.yield_cleanups;
-    ctx.break_stack = buf.break_stack;
-    ctx.break_depths = buf.break_depths;
-    ctx.body_label = buf.body_label;
-    ctx.last_op = buf.last_op;
-    ctx.last_label = buf.last_label;
-    ctx.scopes = buf.scopes;
-    ctx.func_scope = buf.func_scope;
-    ctx.locals_next = buf.locals_next;
-    ctx.wide_locals_next = buf.wide_locals_next;
-    ctx.temp_live = buf.temp_live;
-    ctx.max_regs = buf.max_regs;
-    ctx.capture_events = buf.capture_events;
-    ctx.steps_before_jump = buf.steps_before_jump;
-}
-
 /// Reports why two segments cannot be merged.
 pub(crate) fn check_mergeable(prologue: &FuncBuf, body: &FuncBuf) -> Result<(), JsError> {
     if prologue.temp_live != 0 || body.temp_live != 0 {

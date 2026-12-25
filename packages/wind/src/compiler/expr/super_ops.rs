@@ -261,8 +261,8 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    pub(crate) fn lookup_binding_info(&self, atom: Atom) -> Option<Binding> {
-        let mut cursor = Some(self.cur);
+    pub(crate) fn lookup_binding_from(&self, start: usize, atom: Atom) -> Option<Binding> {
+        let mut cursor = Some(start);
         while let Some(index) = cursor {
             if let Some(binding) = self.find_in_func_scopes(index, atom) {
                 return Some(binding);
@@ -270,6 +270,10 @@ impl<'a> Compiler<'a> {
             cursor = self.funcs.get(index).and_then(|ctx| ctx.parent);
         }
         None
+    }
+
+    pub(crate) fn lookup_binding_info(&self, atom: Atom) -> Option<Binding> {
+        self.lookup_binding_from(self.cur, atom)
     }
 
     pub(crate) fn global_lexical_tdz(&self, atom: Atom, at: u32) -> bool {

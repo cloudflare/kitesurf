@@ -15,10 +15,6 @@ use crate::compiler::module::ModulePart;
 use crate::compiler::scope::{
     analyze_lexicals, collect_block_lexicals, collect_function_vars, BindingKind,
 };
-use crate::compiler::segment::{
-    check_mergeable, finish_body_buf, merge_prologue_and_body, put_buf, split_inherited_scopes,
-    take_prologue_buf,
-};
 use crate::parser::PError as JsError;
 use crate::error::{ErrorKind, Span};
 use crate::parser::ast::*;
@@ -234,9 +230,6 @@ impl<'a> Compiler<'a> {
         self.ctx_mut().text_span = span;
         if self.pending_lazy_plan.is_some() {
             self.apply_pending_lazy_plan();
-        }
-        if !body_stmts.is_empty() || !expr_body.is_none() {
-            self.reserve_shared_ic_slots();
         }
         let mut flags = extra_flags
             | chunk_flag(ChunkFlags::STRICT, strict)
@@ -583,12 +576,7 @@ impl<'a> Compiler<'a> {
             self.facts.remove(&fn_id);
             return result;
         }
-        let split = !is_generator
-            && !is_async
-            && !func_has_direct_eval
-            && !func_has_var
-            && flags & (ChunkFlags::CONSTRUCTOR | ChunkFlags::DERIVED_CTOR) == 0;
-        let result = self.compile_block_body(body_stmts, params_range, span, is_generator, split);
+        let result = self.compile_block_body(body_stmts, params_range, span, is_generator);
         self.facts.remove(&fn_id);
         result
     }
@@ -600,14 +588,7 @@ impl<'a> Compiler<'a> {
         params_range: Range,
         span: Span,
         is_generator: bool,
-        split: bool,
     ) -> Result<ChunkId, JsError> {
-        let mut prologue = if split {
-            Some(take_prologue_buf(self.ctx_mut()))
-        } else {
-            None
-        };
-        let base_depth = self.ctx().scopes.len();
         self.compile_statements(body_stmts)?;
         if !body_stmts
             .last()
@@ -615,13 +596,6 @@ impl<'a> Compiler<'a> {
             || !self.ctx().ends_safely()
         {
             self.emit_implicit_return(is_generator, span)?;
-        }
-        if let Some(mut prologue) = prologue.take() {
-            let mut body = finish_body_buf(self.ctx_mut(), base_depth);
-            split_inherited_scopes(&mut prologue, &mut body);
-            debug_assert!(check_mergeable(&prologue, &body).is_ok());
-            let merged = merge_prologue_and_body(prologue, body);
-            put_buf(self.ctx_mut(), merged);
         }
         self.finalize_function(params_range)
     }
@@ -708,9 +682,6 @@ impl<'a> Compiler<'a> {
         let strict_flag = strict || program.strict;
         self.push_func(None, strict_flag, false, name);
         self.ctx_mut().source_span = Span::new(0, u32::MAX);
-        if !program.statements().is_empty() {
-            self.reserve_shared_ic_slots();
-        }
         let mut flags = 0u16;
         if strict_flag {
             flags |= ChunkFlags::STRICT;
