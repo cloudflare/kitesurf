@@ -2,12 +2,575 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use crate::compiler::bytecode::{IcKind, InlineCache, PicEntry};
-use crate::value::{ChunkId, ShapeId, Value};
+use crate::atom::Atom;
+use crate::compiler::bytecode::{
+    ChunkBody, ExtOp, IcKind, InlineCache, Opcode, PicEntry, RETURN_UNDEFINED, decode_a, decode_b,
+    decode_bx, decode_c, decode_op,
+};
+use crate::heap::ObjectKind;
+use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 use crate::vm::{OpResult, Vm};
 
 use super::may_have_accessor;
 use super::proto_cache::{self, Accessor};
+
+const SHAPE_GETTERS: usize = 512;
+pub(crate) const ACCESSOR_TRIVIAL_BIT: u32 = 1 << 8;
+const ACCESSOR_AUX_MASK: u64 = !((ACCESSOR_TRIVIAL_BIT as u64) << 32);
+
+/// Side-effect-free 1-to-4-word getter patterns evaluated without pushing a call frame.
+/// Holds only primitives, atoms, shape ids, or closure-owned upvalue indices (never GC roots).
+#[derive(Clone, Copy)]
+pub(crate) enum TrivialGetter {
+    None,
+    Const(Value),
+    This,
+    Upval(u32),
+    OwnField {
+        atom: Atom,
+        shape: ShapeId,
+        offset: u16,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum TrivialSlot {
+    Shape(usize),
+    Getter(usize),
+}
+
+/// Direct-mapped cache of resolved plain closures for getter-only shape slots.
+/// Not a GC root; `gc_object_epoch` and `chunks.evictions()` invalidate on GC or eviction.
+#[derive(Clone, Copy)]
+pub(super) struct ShapeGetterEntry {
+    getter_bits: u64,
+    epochs: u64,
+    target: Option<crate::vm::call::Target>,
+    trivial: TrivialGetter,
+}
+
+impl ShapeGetterEntry {
+    pub(super) const EMPTY: Self = Self {
+        getter_bits: 0,
+        epochs: 0,
+        target: None,
+        trivial: TrivialGetter::None,
+    };
+}
+
+#[inline(always)]
+fn shape_getter_epochs(vm: &Vm) -> u64 {
+    (u64::from(vm.heap.shapes.gc_object_epoch()) << 32) | u64::from(vm.chunks.evictions())
+}
+
+/// Looks up a cached plain `Target` for a getter `Value` read from an ordinary shape slot.
+/// Shifts right by 1 because closure cells are 2-granule aligned, avoiding half-empty tables.
+#[inline(always)]
+pub(crate) fn probe_shape_getter(vm: &Vm, getter: Value) -> Option<crate::vm::call::Target> {
+    let entries = vm.proto_cache.shape_getters.as_deref()?;
+    let bits = getter.to_bits();
+    let entry = &entries[((bits as usize) >> 1) & (SHAPE_GETTERS - 1)];
+    if entry.getter_bits == bits && entry.epochs == shape_getter_epochs(vm) {
+        return entry.target;
+    }
+    None
+}
+
+/// Records a resolved plain `Target` for a shape-slot getter at the current GC/code epochs.
+/// Lazy chunks are skipped because compilation replaces their `ChunkBody` pointer.
+#[cold]
+#[inline(never)]
+pub(crate) fn record_shape_getter(
+    vm: &mut Vm,
+    getter: Value,
+    target: crate::vm::call::Target,
+) -> TrivialGetter {
+    let Some(chunk) = vm
+        .chunks
+        .get(target.chunk)
+        .and_then(|entry| entry.as_resident())
+    else {
+        return TrivialGetter::None;
+    };
+    if chunk.lazy_id().is_some() {
+        return TrivialGetter::None;
+    }
+    let trivial = classify_trivial(vm, target);
+    let bits = getter.to_bits();
+    let epochs = shape_getter_epochs(vm);
+    let entries = vm
+        .proto_cache
+        .shape_getters
+        .get_or_insert_with(|| vec![ShapeGetterEntry::EMPTY; SHAPE_GETTERS].into_boxed_slice());
+    entries[((bits as usize) >> 1) & (SHAPE_GETTERS - 1)] = ShapeGetterEntry {
+        getter_bits: bits,
+        epochs,
+        target: Some(target),
+        trivial,
+    };
+    trivial
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn classify_trivial(vm: &Vm, target: crate::vm::call::Target) -> TrivialGetter {
+    if target.entry.parameters() != 0 {
+        return TrivialGetter::None;
+    }
+    let Some(body) = vm
+        .chunks
+        .get(target.chunk)
+        .and_then(|entry| entry.as_resident())
+    else {
+        return TrivialGetter::None;
+    };
+    if body.lazy_id().is_some() || body.code.is_empty() {
+        return TrivialGetter::None;
+    }
+    let code = &body.code[..];
+    if decode_op(code[0]) == Opcode::Return
+        && decode_a(code[0]) == 0
+        && decode_bx(code[0]) == RETURN_UNDEFINED
+    {
+        return TrivialGetter::Const(Value::UNDEFINED);
+    }
+    if decode_op(code[0]) == Opcode::Return && decode_a(code[0]) == 0 && decode_bx(code[0]) == 0 {
+        return TrivialGetter::This;
+    }
+    if let [first, ret, ..] = code
+        && decode_op(*ret) == Opcode::Return
+        && decode_bx(*ret) == 0
+        && decode_a(*first) == decode_a(*ret)
+    {
+        match decode_op(*first) {
+            Opcode::LoadSmi => {
+                return TrivialGetter::Const(Value::from_i32(i32::from(decode_bx(*first) as i16)));
+            }
+            Opcode::LoadPrim => {
+                return match decode_bx(*first) {
+                    0 => TrivialGetter::Const(Value::UNDEFINED),
+                    1 => TrivialGetter::Const(Value::NULL),
+                    2 => TrivialGetter::Const(Value::FALSE),
+                    3 => TrivialGetter::Const(Value::TRUE),
+                    5 => TrivialGetter::This,
+                    _ => TrivialGetter::None,
+                };
+            }
+            Opcode::LoadConst => {
+                let Some(val) = body.consts.get(usize::from(decode_bx(*first))).copied() else {
+                    return TrivialGetter::None;
+                };
+                if !val.is_empty()
+                    && (val.is_f64() || val.is_i32() || val.is_bool() || val.is_nullish())
+                {
+                    return TrivialGetter::Const(val);
+                }
+                return TrivialGetter::None;
+            }
+            Opcode::GetUpval => {
+                return trivial_upval(vm, target.closure, usize::from(decode_bx(*first)));
+            }
+            Opcode::GetPropIc if decode_b(*first) == 0 => {
+                return trivial_own_field(vm, body, decode_c(*first));
+            }
+            _ => {}
+        }
+    }
+    if let [first, load_prop, ret, ..] = code
+        && decode_op(*first) == Opcode::LoadPrim
+        && decode_bx(*first) == 5
+        && decode_op(*load_prop) == Opcode::GetPropIc
+        && decode_b(*load_prop) == decode_a(*first)
+        && decode_op(*ret) == Opcode::Return
+        && decode_bx(*ret) == 0
+        && decode_a(*load_prop) == decode_a(*ret)
+    {
+        return trivial_own_field(vm, body, decode_c(*load_prop));
+    }
+    if let [first, check, _payload, ret, ..] = code
+        && decode_op(*first) == Opcode::GetUpval
+        && decode_op(*check) == Opcode::Ext
+        && decode_a(*check) == ExtOp::CheckTdz as u8
+        && (decode_bx(*check) as u8) == decode_a(*first)
+        && decode_op(*ret) == Opcode::Return
+        && decode_bx(*ret) == 0
+        && decode_a(*ret) == decode_a(*first)
+    {
+        return trivial_upval(vm, target.closure, usize::from(decode_bx(*first)));
+    }
+    TrivialGetter::None
+}
+
+fn trivial_upval(vm: &Vm, closure: ObjectId, idx: usize) -> TrivialGetter {
+    let Some((index, _, _)) = crate::vm::call::closure_parts(vm, closure) else {
+        return TrivialGetter::None;
+    };
+    let Some(upval) = vm
+        .heap
+        .closures
+        .get_raw(index)
+        .and_then(|data| data.upvalues.get(idx))
+    else {
+        return TrivialGetter::None;
+    };
+    TrivialGetter::Upval(upval.raw())
+}
+
+fn trivial_own_field(vm: &Vm, body: &ChunkBody, ic_index: u8) -> TrivialGetter {
+    let Some(ic) = body.ics.get(usize::from(ic_index)) else {
+        return TrivialGetter::None;
+    };
+    let atom = ic.atom;
+    if atom == vm.atom_prototype
+        || crate::vm::call_cold::is_private_atom(atom)
+        || proto_cache::answered_by_kind(vm, atom)
+    {
+        return TrivialGetter::None;
+    }
+    TrivialGetter::OwnField {
+        atom,
+        shape: ShapeId::EMPTY,
+        offset: 0,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn fill_shape_getter(vm: &mut Vm, getter: Value) -> TrivialGetter {
+    let bits = getter.to_bits();
+    let idx = ((bits as usize) >> 1) & (SHAPE_GETTERS - 1);
+    if vm
+        .proto_cache
+        .shape_getters
+        .as_deref()
+        .is_some_and(|entries| entries[idx].getter_bits == bits)
+    {
+        proto_cache::note_getter_miss(vm);
+    }
+    let Some(callee) = getter.as_object() else {
+        return TrivialGetter::None;
+    };
+    let Some(target) = crate::vm::call::find_plain(vm, callee) else {
+        return TrivialGetter::None;
+    };
+    record_shape_getter(vm, getter, target)
+}
+
+#[inline(always)]
+fn read_upval(vm: &Vm, upval_raw: u32) -> Value {
+    let Some(cell) = vm.heap.upvalues.get_raw(upval_raw) else {
+        return Value::EMPTY;
+    };
+    if !cell.open {
+        return cell.value;
+    }
+    let slot = cell.value.as_i32_unchecked() as usize;
+    vm.regs.get(slot).copied().unwrap_or(Value::EMPTY)
+}
+
+#[cold]
+#[inline(never)]
+fn own_field_miss(
+    vm: &mut Vm,
+    word3: u64,
+    id: ObjectId,
+    id_shape: ShapeId,
+    atom: Atom,
+    slot_loc: TrivialSlot,
+) -> Value {
+    if !id_shape.is_dynamic() || vm.global_object == Some(id) {
+        return Value::EMPTY;
+    }
+    let Some(prop) = proto_cache::place(vm, id_shape, atom) else {
+        return Value::EMPTY;
+    };
+    if prop.flags.is_accessor() {
+        return Value::EMPTY;
+    }
+    let updated = TrivialGetter::OwnField {
+        atom,
+        shape: id_shape,
+        offset: prop.offset,
+    };
+    match slot_loc {
+        TrivialSlot::Shape(idx) => {
+            if let Some(entries) = vm.proto_cache.shape_getters.as_deref_mut() {
+                entries[idx].trivial = updated;
+            }
+        }
+        TrivialSlot::Getter(idx) => {
+            if let Some(entries) = vm.proto_cache.getters.as_deref_mut() {
+                entries[idx].trivial = updated;
+            }
+        }
+    }
+    let cells = vm.heap.cells.as_mut_ptr() as *mut u64;
+    super::own_value(vm, cells, id, word3, u32::from(prop.offset))
+}
+
+#[inline(always)]
+fn eval_trivial(
+    vm: &mut Vm,
+    cells: *mut u64,
+    word0: u64,
+    word3: u64,
+    id: ObjectId,
+    trivial: TrivialGetter,
+    slot_loc: TrivialSlot,
+) -> Value {
+    match trivial {
+        TrivialGetter::None => Value::EMPTY,
+        TrivialGetter::Const(val) => val,
+        TrivialGetter::This => Value::from_object(id),
+        TrivialGetter::Upval(upval_raw) => read_upval(vm, upval_raw),
+        TrivialGetter::OwnField {
+            atom,
+            shape,
+            offset,
+        } => {
+            if ((word3 >> 16) & 0xFF) != ObjectKind::Ordinary as u64 {
+                return Value::EMPTY;
+            }
+            let id_shape = ShapeId(word0 as u32);
+            if id_shape == shape && id_shape.is_dynamic() {
+                return super::own_value(vm, cells, id, word3, u32::from(offset));
+            }
+            own_field_miss(vm, word3, id, id_shape, atom, slot_loc)
+        }
+    }
+}
+
+#[inline(always)]
+fn eval_own(
+    vm: &mut Vm,
+    cells: *mut u64,
+    word0: u64,
+    word3: u64,
+    id: ObjectId,
+    slot: u32,
+) -> Value {
+    let getter = super::own_value(vm, cells, id, word3, slot);
+    if getter.is_empty() {
+        return Value::EMPTY;
+    }
+    let bits = getter.to_bits();
+    let idx = ((bits as usize) >> 1) & (SHAPE_GETTERS - 1);
+    let epochs = shape_getter_epochs(vm);
+    let cached = {
+        let entries = vm.proto_cache.shape_getters.as_deref();
+        match entries {
+            Some(entries) if entries[idx].getter_bits == bits && entries[idx].epochs == epochs => {
+                Some(entries[idx].trivial)
+            }
+            _ => None,
+        }
+    };
+    let trivial = match cached {
+        Some(trivial) => trivial,
+        None => fill_shape_getter(vm, getter),
+    };
+    eval_trivial(
+        vm,
+        cells,
+        word0,
+        word3,
+        id,
+        trivial,
+        TrivialSlot::Shape(idx),
+    )
+}
+
+#[inline(always)]
+fn eval_proto(
+    vm: &mut Vm,
+    cells: *mut u64,
+    word0: u64,
+    word3: u64,
+    atom: Atom,
+    id: ObjectId,
+    slot: u32,
+) -> Value {
+    let found = {
+        let Some(getters) = vm.proto_cache.getters.as_deref() else {
+            return Value::EMPTY;
+        };
+        let mut found = None;
+        if word0 as u32 == ShapeId::DICT.0 {
+            if ((word3 >> 16) & 0xFF) != ObjectKind::Ordinary as u64 {
+                return Value::EMPTY;
+            }
+            let set = proto_cache::getter_set(id.raw(), atom);
+            let subj = proto_cache::subject(id.raw(), atom);
+            let own_epoch = vm.heap.shapes.own_accessor_epoch();
+            let code_epoch = vm.chunks.evictions();
+            for idx in [set, set + 2] {
+                let entry = &getters[idx];
+                if entry.subject == subj
+                    && entry.epoch == own_epoch
+                    && entry.code_epoch == code_epoch
+                    && entry.flags & (proto_cache::ACCESSOR_OWN | proto_cache::ACCESSOR_SETTER)
+                        == proto_cache::ACCESSOR_OWN
+                {
+                    found = Some((idx, entry.trivial));
+                    break;
+                }
+            }
+        } else if let Some(proto) = ObjectId::from_raw((word0 >> 32) as u32)
+            && let Some(entry) = getters.get(slot as usize)
+        {
+            let above = entry.flags & proto_cache::ACCESSOR_ABOVE != 0;
+            if entry.flags & (proto_cache::ACCESSOR_OWN | proto_cache::ACCESSOR_SETTER) == 0
+                && entry.code_epoch == vm.chunks.evictions()
+                && entry.subject == proto_cache::subject(proto.raw(), atom)
+                && entry.epoch == proto_cache::epoch(vm, proto, above)
+            {
+                found = Some((slot as usize, entry.trivial));
+            }
+        }
+        found
+    };
+    let Some((idx, trivial)) = found else {
+        return Value::EMPTY;
+    };
+    eval_trivial(
+        vm,
+        cells,
+        word0,
+        word3,
+        id,
+        trivial,
+        TrivialSlot::Getter(idx),
+    )
+}
+
+/// Allows ordinary receivers and closures for non-lazy-metadata atoms on trivial proto getters.
+/// Closures create `length`, `name`, and `prototype` on first use, so those stay on slow paths.
+#[inline(always)]
+fn proto_kind_ok(vm: &Vm, kind: u64, atom: Atom) -> bool {
+    kind == ObjectKind::Ordinary as u64
+        || (kind == ObjectKind::Closure as u64
+            && atom != Atom::LENGTH
+            && atom != Atom::NAME
+            && atom != vm.atom_prototype)
+}
+
+#[inline(never)]
+pub(super) fn eval_accessor_fast(
+    vm: &mut Vm,
+    cells: *mut u64,
+    cache: &InlineCache,
+    slot_aux: u64,
+    id: ObjectId,
+) -> Value {
+    let (word0, word3) = (
+        super::header_word(cells, id, 0),
+        super::header_word(cells, id, 3),
+    );
+    if word0 as u32 != cache.shape.0 || vm.frames.len() >= vm.heap.call_limit() {
+        return Value::EMPTY;
+    }
+    let kind = (word3 >> 16) & 0xFF;
+    if (slot_aux as u32) == IcKind::OwnAccessor as u32 {
+        if kind != ObjectKind::Ordinary as u64 {
+            return Value::EMPTY;
+        }
+        eval_own(vm, cells, word0, word3, id, (slot_aux >> 32) as u32)
+    } else if proto_kind_ok(vm, kind, cache.atom) {
+        eval_proto(
+            vm,
+            cells,
+            word0,
+            word3,
+            cache.atom,
+            id,
+            (slot_aux >> 32) as u32,
+        )
+    } else {
+        Value::EMPTY
+    }
+}
+
+#[inline(always)]
+pub(super) fn eval_own_pic(
+    vm: &mut Vm,
+    cells: *mut u64,
+    word0: u64,
+    word3: u64,
+    id: ObjectId,
+    slot: u32,
+) -> Value {
+    if ((word3 >> 16) & 0xFF) != ObjectKind::Ordinary as u64
+        || vm.frames.len() >= vm.heap.call_limit()
+    {
+        return Value::EMPTY;
+    }
+    eval_own(vm, cells, word0, word3, id, slot)
+}
+
+#[inline(always)]
+pub(super) fn eval_proto_pic(
+    vm: &mut Vm,
+    cells: *mut u64,
+    word0: u64,
+    word3: u64,
+    atom: Atom,
+    id: ObjectId,
+    slot: u32,
+) -> Value {
+    if !proto_kind_ok(vm, (word3 >> 16) & 0xFF, atom) || vm.frames.len() >= vm.heap.call_limit() {
+        return Value::EMPTY;
+    }
+    eval_proto(vm, cells, word0, word3, atom, id, slot)
+}
+
+/// Polymorphic getter match returned to `enter_prop_get_fast` from a single PIC scan.
+/// Separates own shape-slot offsets from `ProtoCache::getters` indices.
+#[derive(Clone, Copy)]
+pub(crate) enum PicGetAccessor {
+    OwnSlot(u32),
+    ProtoSlot(u32),
+}
+
+/// Finds an `IcKind::OwnAccessor` or `IcKind::Accessor` PIC entry in one pass.
+/// Unrolls the first two slots where polymorphic getter sites almost always hit.
+#[inline(always)]
+pub(crate) fn pic_get_accessor(pic_index: u32, shape: ShapeId) -> Option<PicGetAccessor> {
+    let table = crate::vm::dispatch_cold::active_chunk_body()
+        .pics
+        .get(pic_index as usize)?;
+    let want_own = u64::from(shape.0) | (u64::from(IcKind::OwnAccessor as u32) << 32);
+    let want_acc = u64::from(shape.0) | (u64::from(IcKind::Accessor as u32) << 32);
+    let s0 = table.shape_aux[0];
+    if s0 == want_own {
+        return Some(PicGetAccessor::OwnSlot(table.slot_or_target[0]));
+    }
+    if (s0 & ACCESSOR_AUX_MASK) == want_acc {
+        return Some(PicGetAccessor::ProtoSlot(table.slot_or_target[0]));
+    }
+    let s1 = table.shape_aux[1];
+    if s1 == want_own {
+        return Some(PicGetAccessor::OwnSlot(table.slot_or_target[1]));
+    }
+    if (s1 & ACCESSOR_AUX_MASK) == want_acc {
+        return Some(PicGetAccessor::ProtoSlot(table.slot_or_target[1]));
+    }
+    if s1 == PicEntry::EMPTY_SHAPE_AUX {
+        return None;
+    }
+    for index in 2..table.shape_aux.len() {
+        let sa = table.shape_aux[index];
+        if sa == want_own {
+            return Some(PicGetAccessor::OwnSlot(table.slot_or_target[index]));
+        }
+        if (sa & ACCESSOR_AUX_MASK) == want_acc {
+            return Some(PicGetAccessor::ProtoSlot(table.slot_or_target[index]));
+        }
+        if sa == PicEntry::EMPTY_SHAPE_AUX {
+            break;
+        }
+    }
+    None
+}
 
 /// What happened when the miss path tried to run a cached accessor in the current loop.
 #[derive(Clone, Copy)]
@@ -27,14 +590,14 @@ pub(crate) fn pic_accessor_slot(pic_index: u32, shape: ShapeId) -> Option<u32> {
         .pics
         .get(pic_index as usize)?;
     let want = u64::from(shape.0) | (u64::from(IcKind::Accessor as u32) << 32);
-    if table.shape_aux[0] == want {
+    if (table.shape_aux[0] & ACCESSOR_AUX_MASK) == want {
         return Some(table.slot_or_target[0]);
     }
-    if table.shape_aux[1] == want {
+    if (table.shape_aux[1] & ACCESSOR_AUX_MASK) == want {
         return Some(table.slot_or_target[1]);
     }
     let s2 = table.shape_aux[2];
-    if s2 == want {
+    if (s2 & ACCESSOR_AUX_MASK) == want {
         return Some(table.slot_or_target[2]);
     }
     if s2 == PicEntry::EMPTY_SHAPE_AUX {
@@ -42,7 +605,7 @@ pub(crate) fn pic_accessor_slot(pic_index: u32, shape: ShapeId) -> Option<u32> {
     }
     for index in 3..table.shape_aux.len() {
         let sa = table.shape_aux[index];
-        if sa == want {
+        if (sa & ACCESSOR_AUX_MASK) == want {
             return Some(table.slot_or_target[index]);
         }
         if sa == PicEntry::EMPTY_SHAPE_AUX {
@@ -52,6 +615,7 @@ pub(crate) fn pic_accessor_slot(pic_index: u32, shape: ShapeId) -> Option<u32> {
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn store_accessor_slot(
     vm: &mut Vm,
     chunk: ChunkId,
@@ -59,6 +623,8 @@ pub(crate) fn store_accessor_slot(
     cache: InlineCache,
     shape: ShapeId,
     slot: u32,
+    is_trivial: bool,
+    is_setter: bool,
 ) {
     let Some(body) = vm
         .chunks
@@ -67,9 +633,13 @@ pub(crate) fn store_accessor_slot(
     else {
         return;
     };
-    if cache.aux() == IcKind::Accessor as u32 {
+    let aux = IcKind::Accessor as u32 | if is_trivial { ACCESSOR_TRIVIAL_BIT } else { 0 };
+    if cache.aux() & 0xFF == IcKind::Accessor as u32 {
         if let Some(ic) = body.ics.get_mut(ic_index) {
             ic.set_slot_or_pic(slot);
+            if !is_setter {
+                ic.set_aux(aux);
+            }
         }
         return;
     }
@@ -86,6 +656,10 @@ pub(crate) fn store_accessor_slot(
     });
     if let Some(index) = found {
         table.slot_or_target[index] = slot;
+        if !is_setter {
+            let shape_bits = u64::from(table.shape_aux[index] as u32);
+            table.shape_aux[index] = shape_bits | (u64::from(aux) << 32);
+        }
     }
 }
 

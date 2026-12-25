@@ -169,17 +169,19 @@ fn cache_entered_accessor(
     target: Target,
     is_setter: bool,
 ) {
-    if cache.aux() != IcKind::Accessor as u32 && cache.aux() != IcKind::Polymorphic as u32 {
+    if cache.aux() & 0xFF != IcKind::Accessor as u32 && cache.aux() != IcKind::Polymorphic as u32 {
         return;
     }
     let Some(id) = object.as_object() else {
         return;
     };
-    let Some(slot) = record_accessor(vm, id, cache.atom, target, is_setter) else {
+    let Some((slot, is_trivial)) = record_accessor(vm, id, cache.atom, target, is_setter) else {
         return;
     };
     let shape = vm.heap.shape_of(id);
-    store_accessor_slot(vm, chunk, ic_index, cache, shape, slot);
+    store_accessor_slot(
+        vm, chunk, ic_index, cache, shape, slot, is_trivial, is_setter,
+    );
 }
 
 /// `this` is always an object here, so sloppy functions need no conversion. Classes, bound
@@ -492,7 +494,7 @@ mod tests {
         let mut engine = Engine::new().expect("engine");
         engine
             .eval_script(
-                "const own = { get a() { return 11 } };
+                "const own = { get a() { return 11 }, set a(v) {} };
                  class Base { constructor(v) { this.v = v } get x() { return this.v } }
                  class Sub extends Base {}
                  const sub = new Sub(22);

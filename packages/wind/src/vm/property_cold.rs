@@ -254,6 +254,14 @@ pub(crate) fn define_accessor_property(
     if super::call_cold::is_user_private(vm, atom) {
         return super::private_members::def_accessor(vm, id, atom, getter, setter);
     }
+    if setter.is_undefined() {
+        let flags = PropertyFlags::ENUMERABLE
+            .union(PropertyFlags::CONFIGURABLE)
+            .union(PropertyFlags::ACCESSOR);
+        if crate::builtins::object::store_accessor_in_shape(vm, id, atom, flags, getter, setter) {
+            return Ok(true);
+        }
+    }
     let header = vm.heap.header(id);
     if header.shape != ShapeId::DICT {
         convert_to_dict(vm, id)?;

@@ -215,6 +215,7 @@ pub struct ShapeTable {
     proto_write_epoch: u32,
     plain_array_word0: u64,
     own_accessor_epoch: u32,
+    gc_object_epoch: u32,
     shapes_for_deletes: u16,
     extra_bytes: usize,
     pending_computed: [(ShapeId, Atom); PENDING_COMPUTED_LEN],
@@ -249,6 +250,7 @@ impl ShapeTable {
             proto_write_epoch: 0,
             plain_array_word0: INVALID_PLAIN_ARRAY_WORD0,
             own_accessor_epoch: 0,
+            gc_object_epoch: 0,
             shapes_for_deletes: MAX_SHAPES_FOR_DELETES,
             extra_bytes: 0,
             pending_computed: [(ShapeId::EMPTY, Atom::INVALID); PENDING_COMPUTED_LEN],
@@ -816,6 +818,13 @@ impl ShapeTable {
         self.own_accessor_epoch
     }
 
+    /// Epoch bumped only when GC frees objects or all epochs reset, never on property defines.
+    /// Keeps shape-slot closure target caches alive across unrelated `Object.defineProperty` calls.
+    #[inline(always)]
+    pub(crate) fn gc_object_epoch(&self) -> u32 {
+        self.gc_object_epoch
+    }
+
     /// Invalidates cached own-dictionary accessors after a dictionary accessor changes or drops.
     /// Leaves prototype epochs untouched so unrelated prototype caches survive.
     #[inline]
@@ -859,6 +868,7 @@ impl ShapeTable {
         self.proto_write_epoch = self.proto_write_epoch.wrapping_add(1);
         self.plain_array_word0 = INVALID_PLAIN_ARRAY_WORD0;
         self.own_accessor_epoch = self.own_accessor_epoch.wrapping_add(1);
+        self.gc_object_epoch = self.gc_object_epoch.wrapping_add(1);
     }
 
     /// Invalidates object-id prototype caches after GC freed objects without bumping
@@ -870,6 +880,7 @@ impl ShapeTable {
         self.global_proto_epoch = self.global_proto_epoch.wrapping_add(1);
         self.plain_array_word0 = INVALID_PLAIN_ARRAY_WORD0;
         self.own_accessor_epoch = self.own_accessor_epoch.wrapping_add(1);
+        self.gc_object_epoch = self.gc_object_epoch.wrapping_add(1);
     }
 }
 
