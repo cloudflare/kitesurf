@@ -66,7 +66,10 @@ wasm32_rust(
     name = "wasm32_unwind",
     constraint = ":unwind",
     rust_std = "@wasm32_unwind_std//:rust_std",
-    rustflags = RUSTFLAGS,
+    rustflags = RUSTFLAGS + [
+        "-Zlocation-detail=none",
+        "-Clink-arg=--merge-data-segments",
+    ],
 )
 
 constraint_setting(name = "stock_rustflags")
