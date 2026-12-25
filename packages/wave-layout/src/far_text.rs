@@ -19,11 +19,17 @@ impl LayoutEngine {
     /// Drop the lines of text far from the screen if there are too many. Call this before a frame
     /// or a read moves the page or shapes text, as what was read before can lose its lines.
     pub fn evict_far_text(&mut self) {
-        // Text that has to stay can be over the budget alone. Waiting until there is twice as much
-        // keeps the walk through the page as rare as it is for other pages.
-        let limit = TEXT_BUDGET.max(2 * self.text_left);
-        if !self.inline_eviction_disabled && self.fragments.text_bytes() > limit {
+        if self.inline_eviction_disabled {
+            return;
+        }
+        // Text that has to stay can be over the budget alone. The room that the vectors of lines,
+        // items and glyphs grew for is text too: 2 MB of lines can sit in 4 MB of room.
+        let (bytes, room) = self.fragments.text_capacity();
+        let limit = TEXT_BUDGET.max(self.text_left);
+        if room > limit || bytes > limit {
             self.drop_far_lines();
+        } else if room > bytes.saturating_mul(2) {
+            self.fragments.shrink_text();
         }
     }
 
@@ -66,6 +72,39 @@ impl LayoutEngine {
             true
         });
         far
+    }
+
+    /// How many texts each condition of `far_text` rejects: visited, with lines, near, without a
+    /// kept layout, around a scrolled box, and far.
+    #[cfg(test)]
+    pub(crate) fn far_text_counts(&self) -> [usize; 6] {
+        let around_scrolled = self.around_scrolled();
+        let mut counts = [0usize; 6];
+        self.visit_frames(|id, fragment, frame| {
+            if self.has_unknown_rows(id, fragment) {
+                return false;
+            }
+            counts[0] += 1;
+            if !matches!(fragment.payload(), FragmentPayload::LineRange { .. }) {
+                return true;
+            }
+            counts[1] += 1;
+            if self.is_near(fragment, frame) {
+                counts[2] += 1;
+                return true;
+            }
+            if self.fragments.evicted_layout(id).is_none() {
+                counts[3] += 1;
+                return true;
+            }
+            if around_scrolled.contains(&id) {
+                counts[4] += 1;
+                return true;
+            }
+            counts[5] += 1;
+            true
+        });
+        counts
     }
 
     /// Everything around a scrolled box. Text that gets its lines back also gets new inline blocks,
