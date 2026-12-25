@@ -10,7 +10,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::atom::{AtomId, AtomTable};
 use crate::conditional::{eval_media_query_list, eval_supports_condition};
-use crate::cssom::container::{compile_container_query, CompiledContainerQuery};
+use crate::cssom::container::{
+    compile_container_query, eval_compiled_container_query, CompiledContainerQuery,
+    ContainerMetrics,
+};
 use crate::cssom::PropertyRegistry;
 use crate::dom::{DomView, ElementState, MediaEnv, NodeId};
 use crate::limits::StyleLimits;
@@ -288,6 +291,11 @@ impl RuleIndex {
         self.feature_set = RuleFeatureSet::default();
     }
 
+    /// Whether any registered `@property` opts out of inheritance.
+    pub fn has_non_inheriting_properties(&self) -> bool {
+        self.properties.iter().any(|reg| !reg.inherits)
+    }
+
     pub fn compile_lazy_decls(
         &self,
         raw: (u16, u32, u32),
@@ -384,7 +392,6 @@ pub fn build_rule_index_with_presence<M: MediaEnv>(
         source_order: 0,
         scratch_shorthand: Vec::new(),
         sel_scratch: String::new(),
-        sheet_idx: 0,
     });
     builder.add_sheet(ua_css, Origin::UserAgent);
     builder.layers.clear();
@@ -548,7 +555,6 @@ struct Builder<'a, M: MediaEnv> {
     source_order: u32,
     scratch_shorthand: Vec<ExpandedDecl>,
     sel_scratch: String,
-    sheet_idx: u16,
 }
 
 #[derive(Default)]
@@ -626,12 +632,12 @@ impl<M: MediaEnv> Builder<'_, M> {
             if name.eq_ignore_ascii_case("supports") {
                 return eval_supports_condition(prelude, limits);
             }
-            true
+            ["layer", "container", "scope", "property"]
+                .iter()
+                .any(|kept| name.eq_ignore_ascii_case(kept))
         };
         let fast_rules = scan_stylesheet_fast(src, limits, &mut keep_at);
         self.index.rules.reserve(fast_rules.len());
-        self.sheet_idx = u16::try_from(self.index.sheet_sources.len()).unwrap_or(u16::MAX);
-        self.index.sheet_sources.push(src.to_owned());
         let ctx = RuleCtx::new(origin, u16::MAX, None, None, None);
         for rule in &fast_rules {
             if let FastRule::At {
@@ -686,15 +692,16 @@ impl<M: MediaEnv> Builder<'_, M> {
         let name = lower_at_name(name.slice(src));
         let prelude = prelude.slice(src).trim_ascii();
         let child = match name.as_str() {
-            "media" | "supports" => None,
+            "media" | "supports" => return self.add_fast_children(nested, src, ctx),
             "layer" => self.enter_layer(prelude, block.is_some(), ctx),
-            "container" => Some(self.container_ctx(prelude, ctx)),
-            "scope" => {
-                let Some(child) = self.scope_ctx(prelude, ctx) else {
-                    return;
-                };
-                Some(child)
-            }
+            "container" => match self.container_ctx(prelude, ctx) {
+                Some(child) => Some(child),
+                None => return,
+            },
+            "scope" => match self.scope_ctx(prelude, ctx) {
+                Some(child) => Some(child),
+                None => return,
+            },
             _ => return,
         };
         match child {
@@ -734,7 +741,10 @@ impl<M: MediaEnv> Builder<'_, M> {
             return;
         }
         let has_content = decl_block_may_have_content(decl_text);
-        let raw = (self.sheet_idx, decls.start, decls.end);
+        let Some(raw) = self.push_raw_decl(decl_text) else {
+            self.add_leaf_eager(ctx, selectors, decl_text, has_content);
+            return;
+        };
         self.push_rules(ctx, selectors, (0, 0), has_content, Some(raw));
     }
 
@@ -807,7 +817,7 @@ impl<M: MediaEnv> Builder<'_, M> {
         self.add_rules(&at.nested_rules, src, decls, ctx);
     }
 
-    fn container_ctx<'a>(&self, prelude: &str, ctx: &RuleCtx<'a>) -> RuleCtx<'a> {
+    fn container_ctx<'a>(&self, prelude: &str, ctx: &RuleCtx<'a>) -> Option<RuleCtx<'a>> {
         let text = match ctx.container_query.as_ref().map(|q| q.prelude.as_str()) {
             Some(parent) if !parent.is_empty() && !prelude.is_empty() => {
                 format!("{parent} and {prelude}")
@@ -816,7 +826,29 @@ impl<M: MediaEnv> Builder<'_, M> {
             _ => prelude.to_owned(),
         };
         let compiled = compile_container_query(&text, self.limits);
-        RuleCtx::new(
+        if !compiled.has_style_queries() {
+            let (width, height) = (self.media.viewport_width(), self.media.viewport_height());
+            let metrics = ContainerMetrics {
+                name: None,
+                width: Some(width),
+                height: Some(height),
+                inline_size: Some(width),
+                block_size: Some(height),
+            };
+            let matches =
+                eval_compiled_container_query(&compiled, &[metrics], &no_style_lookup, self.limits);
+            if !matches {
+                return None;
+            }
+            return Some(RuleCtx::new(
+                ctx.origin,
+                ctx.layer_rank,
+                ctx.parent,
+                ctx.scope_id,
+                ctx.container_query.clone(),
+            ));
+        }
+        Some(RuleCtx::new(
             ctx.origin,
             ctx.layer_rank,
             ctx.parent,
@@ -825,7 +857,7 @@ impl<M: MediaEnv> Builder<'_, M> {
                 prelude: text,
                 compiled,
             }),
-        )
+        ))
     }
 
     fn scope_ctx<'a>(&mut self, prelude: &str, ctx: &RuleCtx<'a>) -> Option<RuleCtx<'a>> {
@@ -841,8 +873,53 @@ impl<M: MediaEnv> Builder<'_, M> {
 
     fn add_container(&mut self, at: &AtRule, src: &str, decls: &[RawDecl], ctx: &RuleCtx<'_>) {
         let prelude = at.prelude_span.slice(src).trim_ascii();
-        let child = self.container_ctx(prelude, ctx);
+        let Some(child) = self.container_ctx(prelude, ctx) else {
+            return;
+        };
         self.add_rules(&at.nested_rules, src, decls, &child);
+    }
+
+    fn push_raw_decl(&mut self, decl_text: &str) -> Option<(u16, u32, u32)> {
+        let max_len = u32::MAX as usize;
+        if decl_text.len() > max_len {
+            return None;
+        }
+        let needs_new = self
+            .index
+            .sheet_sources
+            .last()
+            .is_none_or(|buf| buf.len().saturating_add(decl_text.len()) > max_len);
+        if needs_new {
+            if self.index.sheet_sources.len() > u16::MAX as usize {
+                return None;
+            }
+            self.index.sheet_sources.push(String::new());
+        }
+        let idx = self.index.sheet_sources.len().checked_sub(1)?;
+        let sheet_idx = u16::try_from(idx).ok()?;
+        let buf = self.index.sheet_sources.get_mut(idx)?;
+        let start = u32::try_from(buf.len()).ok()?;
+        buf.push_str(decl_text);
+        let end = u32::try_from(buf.len()).ok()?;
+        Some((sheet_idx, start, end))
+    }
+
+    fn add_leaf_eager(
+        &mut self,
+        ctx: &RuleCtx<'_>,
+        selectors: Vec<CompiledSelector>,
+        decl_text: &str,
+        has_content: bool,
+    ) {
+        let start = self.index.decls.len() as u32;
+        let limits = self.limits;
+        let scratch = &mut self.scratch_shorthand;
+        let out = &mut self.index.decls;
+        parse_declarations_fast(decl_text, limits, scratch, out);
+        let len = (self.index.decls.len() as u32).saturating_sub(start);
+        if len > 0 {
+            self.push_rules(ctx, selectors, (start, len), has_content, None);
+        }
     }
 
     fn enter_layer<'a>(
@@ -1075,14 +1152,9 @@ impl<M: MediaEnv> Builder<'_, M> {
         let mut scoped = false;
         for op in compound {
             match op {
-                SelectorOp::Class(_)
-                | SelectorOp::Tag { .. }
-                | SelectorOp::Id(_)
-                | SelectorOp::Attr(_) => scoped = true,
                 SelectorOp::Pseudo(pseudo) => {
                     pos_only |= is_pos_only_pseudo(pseudo);
                     hard |= is_hard_pseudo(pseudo);
-                    scoped |= matches!(pseudo, PseudoClass::Root);
                 }
                 SelectorOp::Has(_) => hard = true,
                 SelectorOp::Is(list) | SelectorOp::Not(list) => {
@@ -1092,6 +1164,7 @@ impl<M: MediaEnv> Builder<'_, M> {
                 }
                 _ => {}
             }
+            scoped |= has_direct_scope(op);
         }
         if !pos_only && !hard {
             return;
@@ -1100,18 +1173,61 @@ impl<M: MediaEnv> Builder<'_, M> {
             self.record_compound_scope(compound);
             return;
         }
-        if self.record_is_scope(compound) {
+        if self.record_scope_keys(compound) {
             return;
         }
         if !hard {
             self.index.has_universal_pos_pseudo = true;
             return;
         }
-        if ancestor_hash_mask == [0, 0] {
-            self.index.has_unscoped_nth_or_sib = true;
+        if ancestor_hash_mask != [0, 0] {
+            self.record_ancestor_mask(ancestor_hash_mask);
             return;
         }
-        self.record_ancestor_mask(ancestor_hash_mask);
+        self.index.has_unscoped_nth_or_sib = true;
+    }
+
+    fn record_scope_keys(&mut self, compound: &[SelectorOp]) -> bool {
+        if compound.iter().any(has_direct_scope) {
+            self.record_compound_scope(compound);
+            return true;
+        }
+        let mut covered_any = false;
+        let mut all_covered = true;
+        let mut has_is = false;
+        for op in compound {
+            let list = match op {
+                SelectorOp::Is(list) => {
+                    has_is = true;
+                    list
+                }
+                SelectorOp::Not(list) => list,
+                _ => continue,
+            };
+            if self.record_list_scope_keys(list) {
+                covered_any = true;
+            } else {
+                all_covered = false;
+            }
+        }
+        if has_is {
+            return covered_any;
+        }
+        all_covered && covered_any
+    }
+
+    fn record_list_scope_keys(&mut self, list: &[CompiledSelector]) -> bool {
+        if list.is_empty() {
+            return false;
+        }
+        let mut all = true;
+        for branch in list {
+            let compound = rightmost_compound(&branch.ops);
+            if !self.record_scope_keys(compound) {
+                all = false;
+            }
+        }
+        all
     }
 
     fn record_compound_scope(&mut self, compound: &[SelectorOp]) {
@@ -1135,23 +1251,6 @@ impl<M: MediaEnv> Builder<'_, M> {
             let atom = self.atoms.intern_ascii_lowercase(name);
             self.index.structural_tags.insert(atom);
         }
-    }
-
-    fn record_is_scope(&mut self, compound: &[SelectorOp]) -> bool {
-        let mut recorded = false;
-        for op in compound {
-            let SelectorOp::Is(list) = op else {
-                continue;
-            };
-            if list.is_empty() || !list.iter().all(is_branch_scoped) {
-                continue;
-            }
-            for branch in list {
-                self.record_compound_scope(rightmost_compound(&branch.ops));
-            }
-            recorded = true;
-        }
-        recorded
     }
 
     fn record_ancestor_mask(&mut self, mask: [u64; 2]) {
@@ -1181,8 +1280,14 @@ fn is_class_or_style_attr(name: &str) -> bool {
     name.eq_ignore_ascii_case("class") || name.eq_ignore_ascii_case("style")
 }
 
-fn is_branch_scoped(branch: &CompiledSelector) -> bool {
-    has_scope_key(rightmost_compound(&branch.ops))
+fn has_direct_scope(op: &SelectorOp) -> bool {
+    match op {
+        SelectorOp::Class(_) | SelectorOp::Id(_) => true,
+        SelectorOp::Tag { name, .. } => !name.is_empty(),
+        SelectorOp::Attr(attr) => !is_class_or_style_attr(attr.name.as_str()),
+        SelectorOp::Pseudo(PseudoClass::Root) => true,
+        _ => false,
+    }
 }
 
 fn rightmost_compound(ops: &[SelectorOp]) -> &[SelectorOp] {
@@ -1193,12 +1298,8 @@ fn rightmost_compound(ops: &[SelectorOp]) -> &[SelectorOp] {
     ops.get(..end).unwrap_or(&[])
 }
 
-fn has_scope_key(compound: &[SelectorOp]) -> bool {
-    compound.iter().any(|op| match op {
-        SelectorOp::Class(_) | SelectorOp::Id(_) | SelectorOp::Attr(_) => true,
-        SelectorOp::Tag { name, .. } => !name.is_empty(),
-        _ => false,
-    })
+fn no_style_lookup(_: &str) -> Option<&'static str> {
+    None
 }
 
 fn is_pos_only_pseudo(pseudo: &PseudoClass) -> bool {

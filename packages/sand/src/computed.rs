@@ -88,7 +88,19 @@ impl<T: Eq + Hash, Id: PoolIndex> Interner<T, Id> {
         interner
     }
 
+    /// Build an interner with an initial item and no hash table until first use.
+    fn with_initial_lazy(initial: T) -> Self {
+        Self {
+            items: vec![initial],
+            slots: Vec::new(),
+            _id: std::marker::PhantomData,
+        }
+    }
+
     fn intern(&mut self, value: T) -> Id {
+        if self.slots.is_empty() && self.items.first() == Some(&value) {
+            return Id::from_index(0);
+        }
         self.ensure_slots();
         let hash = hash_item(&value);
         if let Some(id) = self.lookup_id(hash, &value) {
@@ -101,6 +113,9 @@ impl<T: Eq + Hash, Id: PoolIndex> Interner<T, Id> {
     where
         T: Clone,
     {
+        if self.slots.is_empty() && self.items.first() == Some(value) {
+            return Id::from_index(0);
+        }
         self.ensure_slots();
         let hash = hash_item(value);
         if let Some(id) = self.lookup_id(hash, value) {
@@ -274,10 +289,10 @@ struct ColdPools {
 impl ColdPools {
     fn new() -> Self {
         Self {
-            cssom_extras: Interner::with_initial(initial_cssom_extra().clone()),
-            font_families: Interner::with_initial(Vec::new()),
-            grids: Interner::with_initial(initial_grid().clone()),
-            effects: Interner::with_initial(initial_effects().clone()),
+            cssom_extras: Interner::with_initial_lazy(initial_cssom_extra().clone()),
+            font_families: Interner::with_initial_lazy(Vec::new()),
+            grids: Interner::with_initial_lazy(initial_grid().clone()),
+            effects: Interner::with_initial_lazy(initial_effects().clone()),
         }
     }
 }
@@ -854,6 +869,26 @@ mod tests {
             pool.serialize_property(id, "DISPLAY").as_deref(),
             Some("flex")
         );
+    }
+
+    #[test]
+    fn cold_pools_defer_hash_tables_until_non_initial_values() {
+        let mut pool = StylePool::new();
+        assert_eq!(
+            pool.intern_cssom_extra(CssomExtra::default()),
+            CssomExtraId(0)
+        );
+        assert!(pool.cold.is_none());
+        let fonts = pool.intern_font_families(vec!["Arial".to_owned()]);
+        assert_ne!(fonts, FontFamilyId(0));
+        let Some(cold) = pool.cold.as_ref() else {
+            panic!("font family interning must allocate cold pools");
+        };
+        assert!(cold.grids.slots.is_empty());
+        assert!(cold.effects.slots.is_empty());
+        assert!(cold.cssom_extras.slots.is_empty());
+        assert!(!cold.font_families.slots.is_empty());
+        assert_eq!(pool.font_families(fonts), ["Arial".to_owned()].as_slice());
     }
 
     #[test]

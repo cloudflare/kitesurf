@@ -26,10 +26,30 @@ impl AtomId {
     }
 }
 
+#[inline]
 fn hash_str(value: &str) -> u32 {
     let mut hasher = FxHasher::default();
     value.hash(&mut hasher);
     hasher.finish() as u32
+}
+
+const STACK_LOWER_LEN: usize = 64;
+
+/// Apply ASCII lowercasing to `value`, using a stack buffer for short strings.
+fn with_ascii_lower<R>(value: &str, visit: impl FnOnce(&str) -> R) -> R {
+    if !value.bytes().any(|b| b.is_ascii_uppercase()) {
+        return visit(value);
+    }
+    let bytes = value.as_bytes();
+    if bytes.len() > STACK_LOWER_LEN {
+        return visit(&value.to_ascii_lowercase());
+    }
+    let mut buffer = [0u8; STACK_LOWER_LEN];
+    for (slot, byte) in buffer[..bytes.len()].iter_mut().zip(bytes) {
+        *slot = byte.to_ascii_lowercase();
+    }
+    let lower = std::str::from_utf8(&buffer[..bytes.len()]).unwrap_or(value);
+    visit(lower)
 }
 
 fn table_capacity(count: usize) -> usize {
@@ -98,13 +118,15 @@ impl AtomTable {
         id
     }
 
-    /// Intern an ASCII-lowercased string without allocating if already lowercase and interned.
+    /// Intern an ASCII-lowercased string without allocating for short uppercase input.
     pub fn intern_ascii_lowercase(&mut self, value: &str) -> AtomId {
-        if !value.bytes().any(|b| b.is_ascii_uppercase()) {
-            return self.intern(value);
-        }
-        let lower = value.to_ascii_lowercase();
-        self.intern(&lower)
+        with_ascii_lower(value, |lower| self.intern(lower))
+    }
+
+    /// Look up an ASCII-lowercased string without mutating the table or allocating.
+    #[inline]
+    pub fn get_ascii_lower(&self, value: &str) -> Option<AtomId> {
+        with_ascii_lower(value, |lower| self.get(lower))
     }
 
     /// Look up an already-interned string without mutating the table.
@@ -156,6 +178,7 @@ impl AtomTable {
         self.offsets.len().saturating_sub(1)
     }
 
+    #[inline]
     fn entry(&self, index: usize) -> &str {
         let start = self.offsets[index] as usize;
         let end = self.offsets[index + 1] as usize;
@@ -174,6 +197,7 @@ impl AtomTable {
         slots[pos] = (hash, stored);
     }
 
+    #[inline]
     fn find_slot(&self, hash: u32, value: &str) -> Option<usize> {
         let mask = self.slots.len().checked_sub(1)?;
         let mut pos = hash as usize & mask;
@@ -248,6 +272,21 @@ mod tests {
             assert_eq!(*id, AtomId(i as u32 + 1));
             assert_eq!(table.intern(&format!("atom-{i}")), *id);
         }
+    }
+
+    #[test]
+    fn get_ascii_lower_matches_case_and_long_inputs() {
+        let mut table = AtomTable::new();
+        let id = table.intern("font-family");
+        assert_eq!(table.get_ascii_lower("FONT-FAMILY"), Some(id));
+        assert_eq!(table.get_ascii_lower("font-family"), Some(id));
+        assert_eq!(table.get_ascii_lower("FONT-FAMILY-X"), None);
+        let long = "a".repeat(80);
+        let long_id = table.intern(&long);
+        assert_eq!(
+            table.get_ascii_lower(&long.to_ascii_uppercase()),
+            Some(long_id)
+        );
     }
 
     #[test]

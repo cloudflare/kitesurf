@@ -55,39 +55,55 @@ pub struct WinnerDecl<'a> {
 }
 
 #[derive(Default)]
-struct ColdApplyState {
+pub(crate) struct ColdApplyState {
     rare: Option<RareLayout>,
     paint: Option<PaintStyle>,
     grid: Option<GridStyle>,
     effects: Option<EffectsStyle>,
     cssom_extra: Option<CssomExtra>,
+    touched: bool,
 }
 
-struct ApplyState {
+impl ColdApplyState {
+    pub(crate) fn clear(&mut self) {
+        if !self.is_touched() {
+            return;
+        }
+        self.rare = None;
+        self.paint = None;
+        self.grid = None;
+        self.effects = None;
+        self.cssom_extra = None;
+        self.touched = false;
+    }
+
+    pub(crate) fn is_touched(&self) -> bool {
+        self.touched
+    }
+}
+
+struct ApplyState<'s> {
     parent: StyleId,
     box_style: ComputedBox,
-    cold: Option<Box<ColdApplyState>>,
+    cold: &'s mut ColdApplyState,
     specified_border_w: [f32; 4],
     specified_outline_w: f32,
     bg_is_current: bool,
 }
 
-impl ApplyState {
-    fn new(parent: StyleId, pool: &StylePool) -> Self {
+impl<'s> ApplyState<'s> {
+    fn new(parent: StyleId, pool: &StylePool, cold: &'s mut ColdApplyState) -> Self {
         let box_style = pool.inherit_from(parent);
         let parent_paint = pool.paint(pool.get(parent).paint);
         let parent_shadows = &pool.effects(parent_paint.effects).text_shadows;
-        let cold = if parent_shadows.is_empty() {
-            None
-        } else {
-            Some(Box::new(ColdApplyState {
-                effects: Some(EffectsStyle {
-                    text_shadows: parent_shadows.clone(),
-                    ..EffectsStyle::default()
-                }),
-                ..ColdApplyState::default()
-            }))
-        };
+        cold.clear();
+        if !parent_shadows.is_empty() {
+            cold.effects = Some(EffectsStyle {
+                text_shadows: parent_shadows.clone(),
+                ..EffectsStyle::default()
+            });
+            cold.touched = true;
+        }
         Self {
             parent,
             box_style,
@@ -98,12 +114,9 @@ impl ApplyState {
         }
     }
 
-    fn cold_ref(&self) -> Option<&ColdApplyState> {
-        self.cold.as_deref()
-    }
-
     fn cold_mut(&mut self) -> &mut ColdApplyState {
-        self.cold.get_or_insert_with(Box::default)
+        self.cold.touched = true;
+        self.cold
     }
 
     fn parent_box<'a>(&self, pool: &'a StylePool) -> &'a ComputedBox {
@@ -119,7 +132,7 @@ impl ApplyState {
     }
 
     fn rare_ref<'a>(&'a self, pool: &'a StylePool) -> &'a RareLayout {
-        match self.cold_ref().and_then(|cold| cold.rare.as_ref()) {
+        match self.cold.rare.as_ref() {
             Some(rare) => rare,
             None => pool.rare_layout(self.box_style.rare_layout),
         }
@@ -133,14 +146,14 @@ impl ApplyState {
     }
 
     fn paint_ref<'a>(&'a self, pool: &'a StylePool) -> &'a PaintStyle {
-        match self.cold_ref().and_then(|cold| cold.paint.as_ref()) {
+        match self.cold.paint.as_ref() {
             Some(paint) => paint,
             None => pool.paint(self.box_style.paint),
         }
     }
 
     fn effects_ref<'a>(&'a self, pool: &'a StylePool) -> &'a EffectsStyle {
-        match self.cold_ref().and_then(|cold| cold.effects.as_ref()) {
+        match self.cold.effects.as_ref() {
             Some(effects) => effects,
             None => pool.effects(self.paint_ref(pool).effects),
         }
@@ -244,27 +257,39 @@ impl ApplyState {
         }
     }
 
-    fn finish(mut self, pool: &mut StylePool) -> StyleId {
-        self.pair_overflow_axes();
-        let grid = self.cold.as_deref_mut().and_then(|cold| cold.grid.take());
+    fn intern_cold_prefix(&mut self, pool: &mut StylePool) {
+        let grid = self.cold.grid.take();
         if let Some(grid) = grid {
             let id = pool.intern_grid(grid);
             self.rare_mut(pool).grid = id;
         }
-        let effects = self
-            .cold
-            .as_deref_mut()
-            .and_then(|cold| cold.effects.take());
+        let effects = self.cold.effects.take();
         if let Some(effects) = effects {
             let id = pool.intern_effects(effects);
             self.paint_mut(pool).effects = id;
         }
-        let extra = self
-            .cold
-            .as_deref_mut()
-            .and_then(|cold| cold.cssom_extra.take());
+        let extra = self.cold.cssom_extra.take();
         if let Some(extra) = extra {
             self.box_style.cssom_extra = pool.intern_cssom_extra(extra);
+        }
+    }
+
+    fn intern_cold_tail(&mut self, pool: &mut StylePool) {
+        let rare = self.cold.rare.take();
+        if let Some(rare) = rare {
+            self.box_style.rare_layout = pool.intern_rare_layout(rare);
+        }
+        let paint = self.cold.paint.take();
+        if let Some(paint) = paint {
+            self.box_style.paint = pool.intern_paint(paint);
+        }
+        self.cold.touched = false;
+    }
+
+    fn finish(mut self, pool: &mut StylePool) -> StyleId {
+        self.pair_overflow_axes();
+        if self.cold.is_touched() {
+            self.intern_cold_prefix(pool);
         }
         let flex_or_grid_parent = matches!(
             self.parent_box(pool).display,
@@ -313,8 +338,8 @@ impl ApplyState {
         }
         // Inherited projections carry outline_width = 0.0, so untouched elements skip
         // cloning and interning PaintStyle here.
-        let outline_needs_zero = self.cold_ref().is_some_and(|cold| cold.paint.is_some())
-            || pool.paint(self.box_style.paint).outline_width != 0.0;
+        let outline_needs_zero =
+            self.cold.paint.is_some() || pool.paint(self.box_style.paint).outline_width != 0.0;
         if outline_needs_zero {
             let new_outline = if outline_none {
                 0.0
@@ -329,13 +354,8 @@ impl ApplyState {
             let color = self.paint_ref(pool).color;
             self.paint_mut(pool).background_color = color;
         }
-        let rare = self.cold.as_deref_mut().and_then(|cold| cold.rare.take());
-        if let Some(rare) = rare {
-            self.box_style.rare_layout = pool.intern_rare_layout(rare);
-        }
-        let paint = self.cold.as_deref_mut().and_then(|cold| cold.paint.take());
-        if let Some(paint) = paint {
-            self.box_style.paint = pool.intern_paint(paint);
+        if self.cold.is_touched() {
+            self.intern_cold_tail(pool);
         }
         pool.intern_box(self.box_style)
     }
@@ -364,12 +384,26 @@ pub fn apply_declarations_with_registry<'a>(
     registry: &PropertyRegistry,
     pool: &mut StylePool,
 ) -> StyleId {
+    let mut cold = ColdApplyState::default();
+    apply_declarations_with_scratch(parent, winners, env, limits, registry, pool, &mut cold)
+}
+
+/// Apply declarations reusing one caller-owned cold buffer across elements.
+pub(crate) fn apply_declarations_with_scratch<'a>(
+    parent: StyleId,
+    winners: &mut [WinnerDecl<'a>],
+    env: ResolveEnv,
+    limits: &StyleLimits,
+    registry: &PropertyRegistry,
+    pool: &mut StylePool,
+    cold_scratch: &mut ColdApplyState,
+) -> StyleId {
     let sorted = winners.len() <= 1 || winners.windows(2).all(|w| w[0].key <= w[1].key);
     if !sorted {
         winners.sort_by_key(|w| w.key);
     }
     let winners: &[WinnerDecl<'a>] = winners;
-    let mut state = ApplyState::new(parent, pool);
+    let mut state = ApplyState::new(parent, pool, cold_scratch);
     let mut has_custom_winner = false;
     let mut has_early = false;
     for decl in winners.iter() {

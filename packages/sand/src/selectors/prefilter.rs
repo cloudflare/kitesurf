@@ -30,9 +30,12 @@ const STATE_PSEUDOS: &[(&str, ElementState)] = &[
 ];
 
 pub fn selector_text_may_match(raw: &str, presence: &DocPresence) -> bool {
+    if !raw.as_bytes().contains(&b',') {
+        return branch_may_match(raw, presence, 0);
+    }
     let mut alive = false;
     for_each_branch(raw, |branch| {
-        alive |= branch_may_match_at(branch, presence, 0);
+        alive |= branch_may_match(branch, presence, 0);
     });
     alive
 }
@@ -42,12 +45,19 @@ pub fn filter_selector_list_text(
     presence: &DocPresence,
     out: &mut String,
 ) -> FilteredSelector {
+    if !raw.as_bytes().contains(&b',') {
+        return if branch_may_match(raw, presence, 0) {
+            FilteredSelector::AllAlive
+        } else {
+            FilteredSelector::Dead
+        };
+    }
     out.clear();
     let mut total = 0usize;
     let mut alive = 0usize;
     for_each_branch(raw, |branch| {
         total += 1;
-        if !branch_may_match_at(branch, presence, 0) {
+        if !branch_may_match(branch, presence, 0) {
             return;
         }
         if alive > 0 {
@@ -83,8 +93,7 @@ fn find_branch_end(bytes: &[u8], start: usize) -> usize {
     let mut index = start;
     let mut depth = 0u32;
     let mut quote = 0u8;
-    while index < bytes.len() {
-        let byte = bytes[index];
+    while let Some(&byte) = bytes.get(index) {
         if quote != 0 {
             index += 1;
             if byte == b'\\' {
@@ -128,8 +137,7 @@ fn skip_comment(bytes: &[u8], start: usize) -> usize {
 fn group_end(bytes: &[u8], start: usize, open: u8, close: u8) -> Option<usize> {
     let mut depth = 1u32;
     let mut index = start + 1;
-    while index < bytes.len() {
-        let byte = bytes[index];
+    while let Some(&byte) = bytes.get(index) {
         if matches!(byte, b'"' | b'\'' | b'\\')
             || (byte == b'/' && bytes.get(index + 1) == Some(&b'*'))
         {
@@ -154,7 +162,10 @@ fn skip_group(bytes: &[u8], start: usize, open: u8, close: u8) -> usize {
 
 fn scan_ident(bytes: &[u8], start: usize) -> (usize, bool) {
     let mut end = start;
-    while end < bytes.len() && is_ident_byte(bytes[end]) {
+    while let Some(&byte) = bytes.get(end) {
+        if !is_ident_byte(byte) {
+            break;
+        }
         end += 1;
     }
     (end, bytes.get(end) == Some(&b'\\'))
@@ -177,7 +188,9 @@ fn ident_may_match(raw: &str, range: core::ops::Range<usize>, presence: &DocPres
 fn check_attr(raw: &str, start: usize, presence: &DocPresence) -> (bool, usize) {
     let bytes = raw.as_bytes();
     let mut name_start = start + 1;
-    name_start += bytes[name_start..]
+    name_start += bytes
+        .get(name_start..)
+        .unwrap_or(&[])
         .iter()
         .take_while(|b| b.is_ascii_whitespace())
         .count();
@@ -195,7 +208,7 @@ const MAX_FUNC_DEPTH: u8 = 3;
 fn any_branch_may_match(raw: &str, presence: &DocPresence, depth: u8) -> bool {
     let mut alive = false;
     for_each_branch(raw, |branch| {
-        alive |= branch_may_match_at(branch, presence, depth);
+        alive |= branch_may_match(branch, presence, depth);
     });
     alive
 }
@@ -209,12 +222,12 @@ fn check_pseudo(raw: &str, start: usize, presence: &DocPresence, depth: u8) -> (
         let Some(end) = group_end(bytes, ident_end, b'(', b')') else {
             return (true, bytes.len().max(start + 2));
         };
-        let name = &raw[ident_start..ident_end];
+        let name = raw.get(ident_start..ident_end).unwrap_or("");
         let is_any = name.eq_ignore_ascii_case("is")
             || name.eq_ignore_ascii_case("where")
             || name.eq_ignore_ascii_case("has");
         if !double && depth < MAX_FUNC_DEPTH && is_any {
-            let inner = &raw[ident_end + 1..end - 1];
+            let inner = raw.get(ident_end + 1..end - 1).unwrap_or("");
             if !any_branch_may_match(inner, presence, depth + 1) {
                 return (false, end.max(start + 2));
             }
@@ -224,7 +237,7 @@ fn check_pseudo(raw: &str, start: usize, presence: &DocPresence, depth: u8) -> (
     if double || escaped || ident_end == ident_start {
         return (true, ident_end.max(start + 1));
     }
-    let name = &raw[start + 1..ident_end];
+    let name = raw.get(start + 1..ident_end).unwrap_or("");
     let ok = STATE_PSEUDOS
         .iter()
         .find(|(entry, _)| name.eq_ignore_ascii_case(entry))
@@ -232,11 +245,10 @@ fn check_pseudo(raw: &str, start: usize, presence: &DocPresence, depth: u8) -> (
     (ok, ident_end)
 }
 
-fn branch_may_match_at(raw: &str, presence: &DocPresence, depth: u8) -> bool {
+fn branch_may_match(raw: &str, presence: &DocPresence, depth: u8) -> bool {
     let bytes = raw.as_bytes();
     let mut index = 0usize;
-    while index < bytes.len() {
-        let byte = bytes[index];
+    while let Some(&byte) = bytes.get(index) {
         if byte.is_ascii_whitespace() {
             index += 1;
         } else if byte == b'/' && bytes.get(index + 1) == Some(&b'*') {

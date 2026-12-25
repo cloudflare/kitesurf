@@ -105,14 +105,20 @@ fn skip_nested(bytes: &[u8], i: usize, hi: usize) -> Option<usize> {
     skip_opaque(bytes, i, hi)
 }
 
+fn next_special(slice: &[u8]) -> Option<(usize, u8)> {
+    slice
+        .iter()
+        .enumerate()
+        .find_map(|(off, &b)| (SPECIAL[b as usize] != 0).then_some((off, b)))
+}
+
 fn scan_statement(bytes: &[u8], mut i: usize, hi: usize) -> (usize, u8) {
     while i < hi {
         let slice = bytes.get(i..hi).unwrap_or(&[]);
-        let Some(off) = slice.iter().position(|&b| SPECIAL[b as usize] != 0) else {
+        let Some((off, b)) = next_special(slice) else {
             break;
         };
         let pos = i + off;
-        let b = slice.get(off).copied().unwrap_or(0);
         if matches!(SPECIAL[b as usize], 1 | 3) {
             return (pos, b);
         }
@@ -127,11 +133,10 @@ fn scan_block_has_nested_brace(bytes: &[u8], open: usize, hi: usize) -> (usize, 
     let mut has_inner = false;
     while i < hi {
         let slice = bytes.get(i..hi).unwrap_or(&[]);
-        let Some(off) = slice.iter().position(|&b| SPECIAL[b as usize] != 0) else {
+        let Some((off, b)) = next_special(slice) else {
             break;
         };
         let pos = i + off;
-        let b = slice.get(off).copied().unwrap_or(0);
         match SPECIAL[b as usize] {
             1 => {
                 depth += 1;
@@ -153,6 +158,32 @@ fn scan_block_has_nested_brace(bytes: &[u8], open: usize, hi: usize) -> (usize, 
 
 fn find_matching_brace(bytes: &[u8], open: usize, hi: usize) -> usize {
     scan_block_has_nested_brace(bytes, open, hi).0
+}
+
+fn skip_braced_block(bytes: &[u8], open: usize, hi: usize) -> usize {
+    let mut depth = 1u32;
+    let mut i = open + 1;
+    while let Some(slice) = bytes.get(i..hi) {
+        let Some((off, b)) = next_special(slice) else {
+            return hi;
+        };
+        let pos = i + off;
+        match SPECIAL[b as usize] {
+            1 => {
+                depth += 1;
+                i = pos + 1;
+            }
+            2 => {
+                depth -= 1;
+                if depth == 0 {
+                    return pos;
+                }
+                i = pos + 1;
+            }
+            _ => i = skip_nested(bytes, pos, hi).unwrap_or(pos + 1),
+        }
+    }
+    hi
 }
 
 fn skip_trivia(bytes: &[u8], mut i: usize, hi: usize) -> usize {
@@ -192,10 +223,15 @@ struct Scanner<'a> {
 
 impl Scanner<'_> {
     fn scan_list(&mut self, lo: usize, hi: usize) -> Vec<FastRule> {
-        let mut out = Vec::new();
         if self.depth >= self.limits.max_nesting_depth {
-            return out;
+            return Vec::new();
         }
+        let capacity = if self.depth == 0 {
+            (hi.saturating_sub(lo) / 96).min(4096)
+        } else {
+            0
+        };
+        let mut out = Vec::with_capacity(capacity);
         self.depth += 1;
         let mut pos = lo;
         while pos < hi && self.emitted < self.limits.max_tokens {
@@ -245,12 +281,12 @@ impl Scanner<'_> {
             out.push(at_rule(name, prelude, None, Vec::new()));
             return if kind == 0 { hi } else { term + 1 };
         }
-        let close = find_matching_brace(self.bytes, term, hi);
-        let next = (close + 1).min(hi);
         let name_str = name.slice(self.src);
         if !(self.keep_at)(name_str, prelude.slice(self.src)) {
-            return next;
+            return (skip_braced_block(self.bytes, term, hi) + 1).min(hi);
         }
+        let close = find_matching_brace(self.bytes, term, hi);
+        let next = (close + 1).min(hi);
         let decl_body = DECL_AT.iter().any(|r| name_str.eq_ignore_ascii_case(r));
         let nested = if decl_body {
             Vec::new()

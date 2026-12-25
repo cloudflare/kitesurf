@@ -13,7 +13,7 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::atom::AtomTable;
-use crate::cascade::apply::{apply_declarations_with_registry, ResolveEnv, WinnerDecl};
+use crate::cascade::apply::{apply_declarations_with_scratch, ColdApplyState, ResolveEnv, WinnerDecl};
 pub use crate::cascade::rule_index::{build_rule_index, build_rule_index_with_presence};
 use crate::cascade::rule_index::{
     expand_raw_decl, with_ascii_lower, CascadeKey, CompiledValue, IndexedDecl, IndexedRule, Origin,
@@ -280,6 +280,16 @@ struct PseudoMatchEntry {
     style: StyleId,
 }
 
+#[derive(Clone, Copy)]
+struct EquivEntry {
+    hash: u32,
+    parent_equiv: u32,
+    style: StyleId,
+    state: ElementState,
+    node: NodeId,
+    equiv_id: u32,
+}
+
 struct Frame {
     parent_style: StyleId,
     parent_equiv: u32,
@@ -327,6 +337,8 @@ struct Resolver<'a, D: DomView> {
     scratch_shorthand: Vec<ExpandedDecl>,
     tag_buf: String,
     hints: Vec<(PropertyId, String)>,
+    equiv_cache: Box<[Option<EquivEntry>]>,
+    cold_apply: Box<ColdApplyState>,
     share_cache: Box<[Option<ShareEntry>]>,
     share_mask: usize,
     post_cache: Box<[Option<PostMatchEntry>]>,
@@ -367,6 +379,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         presence: DocPresence,
     ) -> Self {
         let share_cap = if dom.node_count() < 512 { 64 } else { 1024 };
+        let equiv_cap = if dom.node_count() < 512 { 64 } else { 512 };
         let post_cap = if dom.node_count() < 512 { 128 } else { 512 };
         Self {
             dom,
@@ -383,6 +396,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
             scratch_shorthand: Vec::new(),
             tag_buf: String::new(),
             hints: Vec::new(),
+            equiv_cache: vec![None; equiv_cap].into_boxed_slice(),
+            cold_apply: Box::default(),
             share_cache: vec![None; share_cap].into_boxed_slice(),
             share_mask: share_cap - 1,
             post_cache: vec![None; post_cap].into_boxed_slice(),
@@ -550,8 +565,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 .parent(node)
                 .is_some_and(|p| self.dom.is_element(p));
         let pos_bits = self.position_bits(node);
-        let shareable =
-            self.is_shareable(node, is_document_root || node_pushed_scope, anc_structural);
+        let scoped = is_document_root || node_pushed_scope;
+        let equiv_shareable = self.is_shareable_inner(node, scoped, anc_structural, true);
+        let shareable = equiv_shareable && self.hints.is_empty();
         let key = ShareKey {
             parent_equiv,
             parent_style,
@@ -586,7 +602,11 @@ impl<'a, D: DomView> Resolver<'a, D> {
                     self.pseudo_cache.fill(None);
                 }
                 self.resolve_pseudo_styles(node, filter, style, styles, node_state);
-                let my_equiv = self.alloc_equiv();
+                let my_equiv = if equiv_shareable {
+                    self.equiv_for(node, parent_equiv, style, node_state)
+                } else {
+                    self.alloc_equiv()
+                };
                 if shareable {
                     let entry = ShareEntry {
                         parent_equiv,
@@ -628,9 +648,15 @@ impl<'a, D: DomView> Resolver<'a, D> {
         }
     }
 
-    fn is_shareable(&self, node: NodeId, scoped: bool, anc_structural: bool) -> bool {
+    fn is_shareable_inner(
+        &self,
+        node: NodeId,
+        scoped: bool,
+        anc_structural: bool,
+        hints_empty: bool,
+    ) -> bool {
         if scoped
-            || !self.hints.is_empty()
+            || !hints_empty
             || self.index.has_unscoped_nth_or_sib
             || anc_structural
             || self
@@ -735,6 +761,46 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let id = self.next_equiv;
         self.next_equiv = self.next_equiv.wrapping_add(1).max(2);
         id
+    }
+
+    fn equiv_for(
+        &mut self,
+        node: NodeId,
+        parent_equiv: u32,
+        style: StyleId,
+        state: ElementState,
+    ) -> u32 {
+        let hash = equiv_hash(self.dom, node, parent_equiv, style, state);
+        let slot = (hash as usize) & (self.equiv_cache.len() - 1);
+        let cached = self.equiv_cache.get(slot).copied().flatten();
+        let hit = match cached {
+            Some(entry)
+                if entry.hash == hash
+                    && entry.parent_equiv == parent_equiv
+                    && entry.style == style
+                    && entry.state == state
+                    && self.dom.tag_name(entry.node) == self.dom.tag_name(node)
+                    && same_classes(self.dom, entry.node, node, &mut self.classes) =>
+            {
+                Some(entry.equiv_id)
+            }
+            _ => None,
+        };
+        if let Some(equiv_id) = hit {
+            return equiv_id;
+        }
+        let equiv_id = self.alloc_equiv();
+        if let Some(slot_ref) = self.equiv_cache.get_mut(slot) {
+            *slot_ref = Some(EquivEntry {
+                hash,
+                parent_equiv,
+                style,
+                state,
+                node,
+                equiv_id,
+            });
+        }
+        equiv_id
     }
 
     fn set_path_node(&mut self, node: NodeId, depth: u32) {
@@ -849,7 +915,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             if !self.rule_passes_presence(rule, node_state, false) {
                 continue;
             }
-            if !self.container_matches(rule, parent_style, pool) {
+            if rule.container_query.is_some() && !self.container_matches(rule, parent_style, pool) {
                 continue;
             }
             let hops = if rule.is_trivial_single && !self.quirks {
@@ -911,13 +977,14 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 push_winner(&mut winners, key, decl);
             }
         }
-        let resolved = apply_declarations_with_registry(
+        let resolved = apply_declarations_with_scratch(
             parent_style,
             &mut winners,
             env,
             limits,
             &index.properties,
             pool,
+            &mut self.cold_apply,
         );
         drop(winners);
         if self.expanded.capacity() > 256 {
@@ -1006,6 +1073,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
             .then_some(hops)
     }
 
+    #[cold]
+    #[inline(never)]
     fn container_matches(
         &self,
         rule: &IndexedRule,
@@ -1130,7 +1199,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
             if !self.rule_passes_presence(rule, node_state, false) {
                 continue;
             }
-            if !self.container_matches(rule, parent_style, &styles.pool) {
+            if rule.container_query.is_some()
+                && !self.container_matches(rule, parent_style, &styles.pool)
+            {
                 continue;
             }
             let Some(hops) = self.match_rule_selector(node, rule, filter) else {
@@ -1185,14 +1256,15 @@ impl<'a, D: DomView> Resolver<'a, D> {
             }
             return;
         }
-        let (env, limits, properties) = (self.env, self.limits, &self.index.properties);
-        let pseudo_id = apply_declarations_with_registry(
+        let (env, limits) = (self.env, self.limits);
+        let pseudo_id = apply_declarations_with_scratch(
             parent_style,
             &mut winners,
             env,
             limits,
-            properties,
+            &index.properties,
             &mut styles.pool,
+            &mut self.cold_apply,
         );
         styles
             .pseudo_styles
@@ -1517,6 +1589,30 @@ fn fill_classes<D: DomView>(dom: &D, node: NodeId, scratch: &mut Vec<String>) ->
         count += 1;
     });
     count
+}
+
+fn fold_bytes(hash: &mut u64, bytes: &[u8]) {
+    for &byte in bytes {
+        *hash ^= u64::from(byte);
+        *hash = (*hash).wrapping_mul(0x0000_0100_0000_01B3);
+    }
+}
+
+fn equiv_hash<D: DomView>(
+    dom: &D,
+    node: NodeId,
+    parent_equiv: u32,
+    style: StyleId,
+    state: ElementState,
+) -> u32 {
+    let mut hash = u64::from(parent_equiv).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    hash ^= u64::from(style.0).rotate_left(32);
+    hash = (hash ^ u64::from(state.0)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    if let Some(tag) = dom.tag_name(node) {
+        fold_bytes(&mut hash, tag.as_bytes());
+    }
+    dom.for_each_class(node, &mut |class| fold_bytes(&mut hash, class.as_bytes()));
+    (hash ^ (hash >> 32)) as u32
 }
 
 fn same_classes<D: DomView>(dom: &D, a: NodeId, b: NodeId, scratch: &mut Vec<String>) -> bool {
