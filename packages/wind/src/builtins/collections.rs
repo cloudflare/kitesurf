@@ -55,7 +55,7 @@ fn alloc_map_instance(vm: &mut Vm, proto: ObjectId) -> Value {
 }
 
 fn alloc_set_instance(vm: &mut Vm, proto: ObjectId, data: SetData) -> Value {
-    if data.len() == 0 && data.entries().is_empty() {
+    if data.is_empty() && data.entries().is_empty() {
         return weak::alloc_payload_object(vm, ObjectKind::Set, proto, 0);
     }
     let raw = vm.heap.sets.alloc_raw(data);

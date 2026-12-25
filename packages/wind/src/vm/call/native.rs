@@ -384,7 +384,7 @@ pub(super) fn run_shortcut(
         if shortcut == Shortcut::STRING_SPLIT {
             return date_string::split_shortcut(vm, this, first, second).to_bits();
         }
-        if shortcut.0 >= Shortcut::STRING_INDEX_OF.0 {
+        if (Shortcut::STRING_INDEX_OF.0..=Shortcut::STRING_TRIM.0).contains(&shortcut.0) {
             if shortcut.0 <= Shortcut::NUMBER_IS_NAN.0 && shortcut != Shortcut::STRING_INDEX_OF {
                 return number_pred_shortcut(shortcut, argc, first).to_bits();
             }

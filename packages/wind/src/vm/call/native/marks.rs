@@ -96,7 +96,13 @@ pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 24] = [
             ("defineProperty", Shortcut::OBJECT_DEFINE_PROPERTY),
         ],
     ),
-    (Owner::Object("Array"), &[("isArray", Shortcut::IS_ARRAY)]),
+    (
+        Owner::Object("Array"),
+        &[
+            ("isArray", Shortcut::IS_ARRAY),
+            ("from", Shortcut::round(Method::ARRAY_FROM)),
+        ],
+    ),
     (
         Owner::Object("JSON"),
         &[
