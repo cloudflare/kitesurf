@@ -476,6 +476,18 @@ fn attempt<'a>(
     } else {
         update::check_island(styles, &block, style, &used)?;
     }
+    if parent.is_none() {
+        let entry = styles.get(style);
+        let hash = entry.hash;
+        if block.key != [hash as u32, (hash >> 32) as u32]
+            || block.width.to_bits() != (used.width + used.edges_x).to_bits()
+            || block.margin_top.to_bits() != used.margin_top.to_bits()
+        {
+            return Ok(Attempt::Lift);
+        }
+    } else if block.key != [0; 2] || block.margin_top.to_bits() != used.margin_top.to_bits() {
+        return Ok(Attempt::Lift);
+    }
     let old_end = block.end;
     let runs_unchanged = root_runs_unchanged(doc, styles, root, &block, style, marks);
     let local_old = records.extract(root..old_end)?;
@@ -865,44 +877,17 @@ fn append_last<'a>(
     Ok(())
 }
 
-fn removed_safe(doc: &Document, styles: &mut Styles<'_>, node: NodeId) -> bool {
-    let mut stack = vec![node];
-    let mut steps = 0u32;
-    while let Some(id) = stack.pop() {
-        steps += 1;
-        if steps > 4096 {
-            return false;
-        }
-        if let Some(el) = doc.element(id) {
-            let Some(style) = styles.of(el) else {
-                return false;
-            };
-            let entry = styles.get(style);
-            if !matches!(
-                entry.role,
-                Role::Block | Role::Island | Role::Inline | Role::None
-            ) || !matches!(
-                entry.style.position,
-                PositionKind::Static | PositionKind::Relative
-            ) {
-                return false;
-            }
-            if [PseudoElement::Before, PseudoElement::After]
-                .into_iter()
-                .any(|pseudo| styles.pseudo_of(style, id, pseudo).is_some())
-            {
-                return false;
-            }
-        } else if doc.text(id).is_none() {
-            return false;
-        }
-        let mut child = doc.links(id).and_then(|links| links.first_child());
-        while let Some(next) = child {
-            stack.push(next);
-            child = doc.links(next).and_then(|links| links.next_sibling);
-        }
-    }
-    true
+fn removed_safe(records: &Records, doc: &Document, removed_at: u32, local: &Records) -> bool {
+    let live = |node: NodeId| doc.links(node).is_some();
+    local.positioned.iter().all(|position| live(position.node))
+        && local.atomics.iter().all(|atomic| live(atomic.node))
+        && records
+            .blocks
+            .live()
+            .all(|(id, block)| id == removed_at || live(block.node))
+        && records.positioned.iter().all(|position| {
+            live(position.node) || position.origin == removed_at || position.block == removed_at
+        })
 }
 
 fn remove_last<'a>(
@@ -955,10 +940,7 @@ fn remove_last<'a>(
             at += 1;
         }
     }
-    if at != expect.len()
-        || removed.end != removed_at + 1
-        || !removed_safe(doc, styles, removed.node)
-    {
+    if at != expect.len() || removed.end != removed_at + 1 {
         return Err("child");
     }
     let mut dead = Records::default();
@@ -969,6 +951,9 @@ fn remove_last<'a>(
     dead.blocks.push(record);
     dead.first_dead = Some(0);
     local.splice(removed_at..removed.end, dead)?;
+    if !removed_safe(records, doc, root + removed_at, &local) {
+        return Err("child");
+    }
     let is_body = doc
         .element(block.node)
         .is_some_and(|el| el.ns.is_html() && &*el.local_name == "body");

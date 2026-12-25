@@ -267,7 +267,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
         while let Some(node) = child {
             if let Some(el) = doc.element(node) {
                 if let Some(style) = self.styles.of(el) {
-                    self.open(node, style, true);
+                    self.open(node, style, true, None);
                 }
                 return;
             }
@@ -327,26 +327,10 @@ impl<'a, 'r> Sweep<'a, 'r> {
             Ok(chain) if !chain.is_empty()
         );
         let host = self.state.frames[top].record;
-        let wrap = if in_inline {
-            Some(match self.open_wrap {
-                Some((h, w)) if h == host => w,
-                _ => self.new_split_wrapper(host, node),
-            })
-        } else {
+        if !in_inline {
             self.open_wrap = None;
-            None
-        };
-        self.open(node, style, false);
-        let index = self.state.frames.len() - 1;
-        let record = self.state.frames[index].record;
-        let len = self.records.blocks.len();
-        self.split_wraps.retain(|&(r, _)| r < len && r != record);
-        if let Some(w) = wrap {
-            if let Some(root) = self.records.blocks.get_mut(record) {
-                root.parent = w;
-            }
-            self.split_wraps.push((record, w));
         }
+        self.open(node, style, false, in_inline.then_some(host));
     }
 
     #[cold]
@@ -455,7 +439,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
         is_body && root.is_some_and(|root| self.styles.get(root.style).flags & STYLE_SCROLLS == 0)
     }
 
-    fn open(&mut self, node: NodeId, style_id: u32, is_root: bool) {
+    fn open(&mut self, node: NodeId, style_id: u32, is_root: bool, split_host: Option<u32>) {
         let entry = self.styles.get(style_id);
         let viewport = self.doc.viewport();
         let parent = self.state.frames.last();
@@ -504,7 +488,20 @@ impl<'a, 'r> Sweep<'a, 'r> {
                 return;
             }
         }
+        let wrap = split_host.map(|host| match self.open_wrap {
+            Some((h, w)) if h == host => w,
+            _ => self.new_split_wrapper(host, node),
+        });
         let index = self.build_frame(node, style_id, used, parent_record, is_bfc);
+        let record = self.state.frames[index].record;
+        let len = self.records.blocks.len();
+        self.split_wraps.retain(|&(r, _)| r < len && r != record);
+        if let Some(w) = wrap {
+            if let Some(root) = self.records.blocks.get_mut(record) {
+                root.parent = w;
+            }
+            self.split_wraps.push((record, w));
+        }
         if !self.state.frames[index].has(FRAME_TOP_OPEN) {
             self.settle(index, None);
         }
