@@ -1053,21 +1053,93 @@ fn table_internal_body_margin_logical_sides_match_horizontal_axes() {
     );
 }
 
+/// The browser ASCII break rule as a plain loop, independent of the table and SIMD scan.
+fn scalar_browser_ascii_breaks(bytes: &[u8]) -> Vec<wave_text::bidi_segment::BreakOpportunity> {
+    use wave_text::bidi_segment::BreakOpportunity;
+    let mut out = Vec::new();
+    for at in 1..bytes.len() {
+        let (prev, next) = (bytes[at - 1], bytes[at]);
+        let offset = at as u32;
+        if prev == b'\n' || (prev == b'\r' && next != b'\n') {
+            out.push(BreakOpportunity::new(offset, true));
+            continue;
+        }
+        let next_space = matches!(next, b' ' | b'\t' | b'\n' | b'\r');
+        if prev == b' ' || prev == b'\t' {
+            if !next_space {
+                out.push(BreakOpportunity::new(offset, false));
+            }
+            continue;
+        }
+        if next_space {
+            continue;
+        }
+        if prev == b'-' {
+            let before = if at >= 2 { bytes[at - 2] } else { 0 };
+            let allowed = if next.is_ascii_digit() {
+                before.is_ascii_alphanumeric()
+            } else {
+                !matches!(
+                    next,
+                    b'!' | b'$' | b')' | b',' | b'.' | b'/' | b':' | b';' | b'?' | b']' | b'}'
+                )
+            };
+            if allowed {
+                out.push(BreakOpportunity::new(offset, false));
+            }
+            continue;
+        }
+        if prev == b'?' {
+            if !matches!(
+                next,
+                b'!' | b'"' | b'\'' | b')' | b',' | b'.' | b'/' | b':' | b';' | b'?' | b']' | b'}'
+            ) {
+                out.push(BreakOpportunity::new(offset, false));
+            }
+            continue;
+        }
+        let before_open = matches!(
+            prev,
+            b'!' | b'"'
+                | b'#'
+                | b'%'
+                | b'&'
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b'.'
+                | b':'
+                | b';'
+                | b'='
+                | b'>'
+                | b'\\'
+                | b']'
+                | b'|'
+                | b'}'
+                | b'~'
+        );
+        if before_open && matches!(next, b'(' | b'<' | b'[' | b'{') {
+            out.push(BreakOpportunity::new(offset, false));
+        }
+    }
+    out
+}
+
 #[test]
-fn ascii_line_break_matches_icu4x_exhaustively() {
+fn ascii_line_break_matches_the_browser_rule_exhaustively() {
     use wave_text::bidi_segment::line_break_opportunities_known_ascii;
 
-    // Representative for every UAX #14 class handled by the ASCII fast path.
+    // Representative for every class the ASCII fast path and browser rule handle.
     const REPS: &[char] = &[
         '\n', ' ', 'a', '5', '.', '!', '}', ')', '(', '-', '/', '|', '$', '%', '"', '\u{00A0}',
     ];
     let mut fast = Vec::new();
-    let mut icu = Vec::new();
     let mut buf = String::with_capacity(16);
     let mut mismatches = 0usize;
     let mut first = Vec::new();
 
-    // Check all 1..=4 token combinations against the ICU4X-backed breaker.
+    // Check all 1..=4 token combinations against the scalar browser rule.
     for len in 1..=4usize {
         let total = REPS.len().pow(len as u32);
         for mut code in 0..total {
@@ -1077,17 +1149,17 @@ fn ascii_line_break_matches_icu4x_exhaustively() {
                 code /= REPS.len();
             }
             line_break_opportunities_known_ascii(&buf, buf.is_ascii(), &mut fast);
-            line_break_opportunities_known_ascii(&buf, false, &mut icu);
-            if fast != icu {
+            let expected = scalar_browser_ascii_breaks(buf.as_bytes());
+            if fast != expected {
                 mismatches += 1;
                 if first.len() < 15 {
-                    first.push((buf.clone(), fast.clone(), icu.clone()));
+                    first.push((buf.clone(), fast.clone(), expected));
                 }
             }
         }
     }
     assert_eq!(
         mismatches, 0,
-        "{mismatches} ASCII line-break mismatches vs ICU4X: {first:?}"
+        "{mismatches} ASCII line-break mismatches vs the browser rule: {first:?}"
     );
 }
