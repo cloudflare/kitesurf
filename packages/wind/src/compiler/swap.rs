@@ -300,7 +300,7 @@ fn read_body(body_bytes: &[u8]) -> Result<ChunkBody, JsError> {
     let mut r = Reader::new(body_bytes);
     let name = Atom(r.u32()?);
     let inferred_name = Atom(r.u32()?);
-    let flags = ChunkFlags(r.u16()?);
+    let flags = ChunkFlags(r.u16()? & !ChunkFlags::SCAN_MASK);
     let param_count = r.u16()?;
     let length = r.u16()?;
     let max_regs = r.u16()?;
