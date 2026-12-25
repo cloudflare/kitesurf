@@ -95,6 +95,7 @@ const FLAG_EXPECT_TRUE: u64 = 1 << 54;
 const FLAG_ANY_BOOL: u64 = 1 << 55;
 
 const _: () = assert!(crate::builtins::MAX_DENSE_ARRAY_LEN < POS_MASK);
+const _: () = assert!(FLAG_READS_HOLES >> 50 == ELEMENT_ACCESS_WORK);
 #[inline(always)]
 fn pack_state(method: Method, end: u32, write_argc: usize, slow_only: bool) -> Value {
     let idx = u64::from(method.0 - Method::FOR_EACH.0);
@@ -327,21 +328,6 @@ fn continues_fast_bits(packed: u64, value: Value) -> bool {
     value.to_bits() == want
 }
 #[inline(always)]
-fn next_round_fuel(fuel: u64, rem: u64, packed: u64) -> Option<(u64, u64)> {
-    let work = if packed & FLAG_READS_HOLES != 0 {
-        NATIVE_WORK_PER_STEP + ELEMENT_ACCESS_WORK
-    } else {
-        NATIVE_WORK_PER_STEP + 2 * ELEMENT_ACCESS_WORK
-    };
-    let total = rem.wrapping_add(work);
-    let steps = total / NATIVE_WORK_PER_STEP;
-    if fuel > steps {
-        Some((fuel - steps, total % NATIVE_WORK_PER_STEP))
-    } else {
-        None
-    }
-}
-#[inline(always)]
 fn write_args(args: &mut [Value], write_argc: usize, elem: Value, pos: u32, source: Value) {
     if write_argc == 1 {
         if let Some([_, a1]) = args.first_chunk_mut::<2>() {
@@ -453,14 +439,6 @@ fn step_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
     if (rounds & (TIER_UP_BACK_EDGES - 1)) == 0 || vm.heap.call_limit() == 0 {
         return false;
     }
-    let next_fuel = if vm.fuel == u64::MAX {
-        None
-    } else {
-        let Some(updated) = next_round_fuel(vm.fuel, vm.work_remainder, packed) else {
-            return false;
-        };
-        Some(updated)
-    };
     let source = st[SOURCE];
     let Some(elem) = source
         .as_object()
@@ -468,11 +446,19 @@ fn step_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
     else {
         return false;
     };
-    vm.tier_up.rounds = rounds;
-    if let Some((fuel, rem)) = next_fuel {
-        vm.fuel = fuel;
-        vm.work_remainder = rem;
+    let fuel = vm.fuel;
+    if fuel != u64::MAX {
+        let work = (NATIVE_WORK_PER_STEP + 2 * ELEMENT_ACCESS_WORK)
+            - ((packed >> 50) & ELEMENT_ACCESS_WORK);
+        let total = vm.work_remainder.wrapping_add(work);
+        let steps = total / NATIVE_WORK_PER_STEP;
+        if fuel <= steps {
+            return false;
+        }
+        vm.fuel = fuel - steps;
+        vm.work_remainder = total & (NATIVE_WORK_PER_STEP - 1);
     }
+    vm.tier_up.rounds = rounds;
     st[METHOD] = Value::from_bits(packed + 1);
     if packed & FLAG_HAS_ACTION == 0 {
         if packed & FLAG_NEEDS_ELEM != 0 {
