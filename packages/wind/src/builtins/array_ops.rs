@@ -8,7 +8,7 @@ use core::cmp::Ordering;
 
 use crate::error::{ErrorKind, JsError};
 use crate::heap::ElementsKind;
-use crate::string::{StringArena, StringKind};
+use crate::string::{JsStringData, StringArena};
 use crate::value::{StringId, Value};
 use crate::vm::Vm;
 use crate::vm::ops::string_compare_work;
@@ -481,11 +481,7 @@ fn lex_key(value: Value, vm: &mut Vm) -> Result<Option<SortKey>, JsError> {
             .heap
             .strings
             .get(id)
-            .is_some_and(|data| match &data.kind {
-                StringKind::Rope { .. } => true,
-                StringKind::Slice { parent, .. } => parent.is_gc_managed(),
-                _ => false,
-            });
+            .is_some_and(|data| data.has_children());
         if pending {
             let len = vm.heap.strings.len(id);
             vm.charge_work(u64::from(len).max(1))?;
@@ -545,13 +541,15 @@ fn string_view(strings: &StringArena, id: StringId) -> Option<StrView<'_>> {
         let index = (id.0 - 1) as usize;
         return Some(StrView::Latin1(&STATIC_LATIN1[index..=index]));
     }
-    match strings.get(id).map(|data| &data.kind) {
-        Some(StringKind::Ascii(text)) => Some(StrView::Latin1(text.as_bytes())),
-        Some(StringKind::Slice { parent, start, .. }) if *parent == StringId::EMPTY => Some(
+    match strings.get(id) {
+        Some(data @ (JsStringData::AsciiShort { .. } | JsStringData::AsciiLong { .. })) => {
+            Some(StrView::Latin1(data.ascii_bytes().unwrap_or(&[])))
+        }
+        Some(JsStringData::Slice { parent, start, .. }) if *parent == StringId::EMPTY => Some(
             StrView::Latin1(strings.shared_text(*start).map_or(&[], str::as_bytes)),
         ),
-        Some(StringKind::Latin1(bytes)) => Some(StrView::Latin1(bytes)),
-        Some(StringKind::Utf16(units)) => Some(StrView::Utf16(units)),
+        Some(JsStringData::Latin1 { bytes, .. }) => Some(StrView::Latin1(bytes)),
+        Some(JsStringData::Utf16 { units, .. }) => Some(StrView::Utf16(units)),
         _ => None,
     }
 }

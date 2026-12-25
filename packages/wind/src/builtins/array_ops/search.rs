@@ -5,7 +5,7 @@
 //! Specialized dense-array search kernels for indexOf, includes, and lastIndexOf.
 
 use crate::heap::{ElementsKind, Heap, ObjectKind};
-use crate::string::{DYNAMIC_ID_OFFSET, JsStringData, StringArena, StringKind, Text};
+use crate::string::{DYNAMIC_ID_OFFSET, JsStringData, StringArena, Text};
 use crate::value::{BigIntId, ShapeId, StringId, Value};
 use crate::vm::Vm;
 
@@ -517,15 +517,6 @@ fn same_flat_text(left: Text<'_>, right: Text<'_>) -> bool {
     left.eq_text(right)
 }
 
-#[inline(always)]
-fn string_len(kind: &StringKind) -> u32 {
-    match kind {
-        StringKind::Ascii(text) => text.len() as u32,
-        StringKind::Latin1(bytes) => bytes.len() as u32,
-        StringKind::Utf16(units) => units.len() as u32,
-        StringKind::Slice { len, .. } | StringKind::Rope { len, .. } => *len,
-    }
-}
 #[cold]
 #[inline(never)]
 fn string_matches_data(
@@ -536,13 +527,16 @@ fn string_matches_data(
     target_hash: u32,
     target_text: Option<Text<'_>>,
 ) -> bool {
-    if target_hash != 0 && data.hash != 0 && data.hash != target_hash {
+    let hash = data.stored_hash();
+    if target_hash != 0 && hash != 0 && hash != target_hash {
         return false;
     }
     if let Some(Text::Latin1(left)) = target_text {
-        return match &data.kind {
-            StringKind::Ascii(text) => left == text.as_bytes(),
-            StringKind::Latin1(bytes) => left == &**bytes,
+        if let Some(bytes) = data.ascii_bytes() {
+            return left == bytes;
+        }
+        return match data {
+            JsStringData::Latin1 { bytes, .. } => left == &**bytes,
             _ => strings.text(other_id).map_or_else(
                 || strings.same_text(other_id, target_id),
                 |right| same_flat_text(Text::Latin1(left), right),
@@ -575,7 +569,7 @@ fn find_string_fwd(
 ) -> Option<usize> {
     let target_bits = target.to_bits();
     let target_len = strings.len(target_id);
-    let target_hash = strings.get(target_id).map_or(0, |data| data.hash);
+    let target_hash = strings.get(target_id).map_or(0, |data| data.stored_hash());
     let target_text = strings.text(target_id);
     let slots = strings.dynamic.slots_slice();
     for (offset, &value) in slice.iter().enumerate() {
@@ -587,7 +581,7 @@ fn find_string_fwd(
         };
         let raw = other_id.0.wrapping_sub(DYNAMIC_ID_OFFSET) as usize;
         if let Some(Some(data)) = slots.get(raw) {
-            if string_len(&data.kind) == target_len
+            if data.len() == target_len
                 && string_matches_data(strings, data, other_id, target_id, target_hash, target_text)
             {
                 return Some(offset);
@@ -608,7 +602,7 @@ fn find_string_rev(
 ) -> Option<usize> {
     let target_bits = target.to_bits();
     let target_len = strings.len(target_id);
-    let target_hash = strings.get(target_id).map_or(0, |data| data.hash);
+    let target_hash = strings.get(target_id).map_or(0, |data| data.stored_hash());
     let target_text = strings.text(target_id);
     let slots = strings.dynamic.slots_slice();
     for (offset, &value) in slice.iter().enumerate().rev() {
@@ -620,7 +614,7 @@ fn find_string_rev(
         };
         let raw = other_id.0.wrapping_sub(DYNAMIC_ID_OFFSET) as usize;
         if let Some(Some(data)) = slots.get(raw) {
-            if string_len(&data.kind) == target_len
+            if data.len() == target_len
                 && string_matches_data(strings, data, other_id, target_id, target_hash, target_text)
             {
                 return Some(offset);

@@ -8,7 +8,7 @@ use super::keyed::{
 use crate::Engine;
 use crate::builtins::collections_ops::{COMPARISONS, hash_value, same_value_zero};
 use crate::heap::{Heap, MapData, SetData};
-use crate::string::StringKind;
+use crate::string::JsStringData;
 use crate::value::{StringId, Value};
 
 /// Zeal collects before every object allocation, so long scripts would not finish in time.
@@ -284,10 +284,12 @@ fn hashing_a_rope_flattens_it_once_and_keeps_its_parts() {
     let bytes = heap.strings.live_bytes();
     let hash = heap.strings.hash_of(outer);
     let data = heap.strings.get(outer).expect("outer");
-    assert_eq!(data.kind, StringKind::Ascii("leftrightright".into()));
-    assert_eq!(data.hash, hash);
-    let kind = &heap.strings.get(inner).expect("inner").kind;
-    assert!(matches!(kind, StringKind::Rope { .. }));
+    assert_eq!(data.ascii_str(), Some("leftrightright"));
+    assert_eq!(data.known_hash_raw(), hash);
+    assert!(matches!(
+        heap.strings.get(inner),
+        Some(JsStringData::Rope { .. })
+    ));
     // The flat copy replaces the outer rope, and ropes count towards the heap.
     // The inner one is still a rope, so only one of the two is given back.
     let node = size_of::<crate::string::JsStringData>();

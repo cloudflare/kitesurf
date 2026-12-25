@@ -5,56 +5,17 @@
 //! Strings remember the atom they had as a property key. Scripts look up the same few strings
 //! again and again, and finding an atom means reading the whole text twice.
 
-use super::{JsStringData, StringArena, StringKind};
+use super::ascii::NO_ATOM;
+use super::StringArena;
 use crate::atom::Atom;
 use crate::value::{StringId, Value};
 
-/// Whether a string is all ASCII, whether a rope has UTF-16 parts, and the atom if it has been a
-/// key. No page has so many atoms that the top bits are needed for them.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Traits(u32);
-
-const ASCII: u32 = 1 << 31;
-const WIDE: u32 = 1 << 30;
-const NO_ATOM: u32 = WIDE - 1;
-
-impl Traits {
-    pub(super) fn new(ascii: bool) -> Self {
-        Self(NO_ATOM | if ascii { ASCII } else { 0 })
-    }
-
-    pub(super) fn is_ascii(self) -> bool {
-        self.0 & ASCII != 0
-    }
-
-    pub(super) fn with_ascii(self, ascii: bool) -> Self {
-        Self((self.0 & !ASCII) | if ascii { ASCII } else { 0 })
-    }
-
-    pub(super) fn is_wide(self) -> bool {
-        self.0 & WIDE != 0
-    }
-
-    pub(super) fn with_wide(self, wide: bool) -> Self {
-        Self((self.0 & !WIDE) | if wide { WIDE } else { 0 })
-    }
-
-    fn atom(self) -> Option<Atom> {
-        let raw = self.0 & NO_ATOM;
-        (raw != NO_ATOM).then_some(Atom(raw))
-    }
-
-    fn set_atom(&mut self, raw: u32) {
-        self.0 = (self.0 & !NO_ATOM) | raw;
-    }
-}
-
 impl StringArena {
     /// Returns the atom of a string that has been a key before.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn key_atom(&self, id: StringId) -> Option<Atom> {
         match Atom::of_static(id) {
-            None => self.get(id)?.traits.atom(),
+            None => self.get(id)?.atom(),
             known => known,
         }
     }
@@ -66,7 +27,7 @@ impl StringArena {
             && atom.as_u32() < NO_ATOM
             && let Some(mut data) = self.dynamic.get_raw_mut_storing(raw, Value::UNDEFINED)
         {
-            data.traits.set_atom(atom.as_u32());
+            data.set_atom_raw(atom.as_u32());
         }
     }
 
@@ -79,18 +40,16 @@ impl StringArena {
     ) -> T {
         if let Some(raw) = Self::raw(id)
             && let Some(mut data) = self.dynamic.get_raw_mut_storing(raw, Value::UNDEFINED)
+            && let Some(text) = data.ascii_bytes()
         {
-            let JsStringData { kind, traits, .. } = &mut *data;
-            if let StringKind::Ascii(text) = kind {
-                let (atom, result) = resolve(text.as_bytes());
-                if let Some(atom) = atom
-                    && atom.is_string()
-                    && atom.as_u32() < NO_ATOM
-                {
-                    traits.set_atom(atom.as_u32());
-                }
-                return result;
+            let (atom, result) = resolve(text);
+            if let Some(atom) = atom
+                && atom.is_string()
+                && atom.as_u32() < NO_ATOM
+            {
+                data.set_atom_raw(atom.as_u32());
             }
+            return result;
         }
         let (atom, result) = self.with_key_text(id, resolve);
         if let Some(atom) = atom {
@@ -104,7 +63,7 @@ impl StringArena {
     pub(crate) fn forget_keys(&mut self) {
         for raw in 0..self.dynamic.slots_len() {
             if let Some(mut data) = self.dynamic.get_raw_mut_same_bytes(raw) {
-                data.traits.set_atom(NO_ATOM);
+                data.set_atom_raw(NO_ATOM);
             }
         }
     }
@@ -112,13 +71,14 @@ impl StringArena {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{JsStringData, StringKind};
+    use super::super::JsStringData;
     use super::*;
 
     #[test]
     fn remembering_a_key_takes_no_memory() {
-        let before = size_of::<(u32, StringKind, bool)>();
-        assert_eq!(size_of::<JsStringData>(), before);
+        assert_eq!(size_of::<Option<JsStringData>>(), size_of::<JsStringData>());
+        #[cfg(target_pointer_width = "32")]
+        assert_eq!(size_of::<JsStringData>(), 16);
     }
 
     #[test]
@@ -220,5 +180,75 @@ mod tests {
             (Some(Atom(780)), ())
         });
         assert_eq!(arena.key_atom(rope), Some(Atom(780)));
+    }
+
+    #[test]
+    fn twenty_bit_atom_packing_preserves_flags_and_rejects_overflow() {
+        let mut arena = StringArena::new();
+        let short = arena.intern_str("hello_world!");
+        let long = arena.intern_str("hello_world!x");
+        let latin = arena.intern_str("caf\u{e9}");
+        let slice = arena.slice_view(long, 1, 6);
+        let wide_part = arena.intern_str("\u{3b1}\u{3b2}");
+        let wide_rope = arena.rope(short, wide_part);
+        let ids = [short, long, latin, slice, wide_rope];
+        for atom in [Atom(0), Atom(0xFFFF), Atom(0x1_0000), Atom(NO_ATOM - 1)] {
+            let before: Vec<_> = ids
+                .iter()
+                .map(|&id| {
+                    (
+                        arena.len(id),
+                        arena.is_ascii(id),
+                        arena.is_utf16(id),
+                        arena.to_rust_string_lossy(id),
+                    )
+                })
+                .collect();
+            for &id in &ids {
+                arena.remember_key(id, atom);
+            }
+            for (index, &id) in ids.iter().enumerate() {
+                assert_eq!(arena.key_atom(id), Some(atom));
+                assert_eq!(
+                    (
+                        arena.len(id),
+                        arena.is_ascii(id),
+                        arena.is_utf16(id),
+                        arena.to_rust_string_lossy(id),
+                    ),
+                    before[index]
+                );
+            }
+        }
+        arena.forget_keys();
+        arena.remember_key(short, Atom(NO_ATOM));
+        arena.remember_key(short, Atom(NO_ATOM + 1));
+        assert_eq!(arena.key_atom(short), None);
+        assert_eq!(arena.len(short), 12);
+    }
+
+    #[test]
+    fn atom_survives_share_eval_source_and_tail_append() {
+        let mut arena = StringArena::new();
+        let long = arena.intern_str("var x = 1234567890;");
+        arena.remember_key(long, Atom(1234));
+        let _ = arena.share_eval_source(long);
+        assert!(arena.is_shared(long));
+        assert_eq!(arena.key_atom(long), Some(Atom(1234)));
+        let mut s = StringId::EMPTY;
+        for _ in 0..15 {
+            s = arena
+                .append_local(s, StringId(1 + u32::from(b'a')))
+                .expect("append");
+        }
+        assert_eq!(arena.len(s), 15);
+        arena.remember_key(s, Atom(4321));
+        let latin = arena.intern_latin1(b"\xe9");
+        let s2 = arena.append_local(s, latin).expect("append");
+        assert_eq!(s2, s);
+        assert_eq!(arena.key_atom(s2), Some(Atom(4321)));
+        assert!(!arena.is_ascii(s2));
+        assert_eq!(arena.len(s2), 16);
+        assert_eq!(arena.to_rust_string_lossy(s2), "aaaaaaaaaaaaaaa\u{e9}");
     }
 }

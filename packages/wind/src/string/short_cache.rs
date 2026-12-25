@@ -240,7 +240,7 @@ impl StringArena {
 mod tests {
     use super::*;
     use crate::atom::Atom;
-    use crate::string::StringKind;
+    use crate::string::JsStringData;
     use crate::value::Value;
 
     fn join(arena: &mut StringArena, left: Value, right: Value) -> StringId {
@@ -303,15 +303,15 @@ mod tests {
         let eight_second = join(&mut arena, abcde, Value::from_i32(123));
         assert_ne!(eight_second, eight_first);
         assert!(matches!(
-            arena.get(eight_second).map(|data| &data.kind),
-            Some(StringKind::Ascii(_))
+            arena.get(eight_second),
+            Some(JsStringData::AsciiShort { .. })
         ));
 
         let fourteen = join(&mut arena, abcd, Value::from_i32(1_234_567_890));
         assert_eq!(arena.len(fourteen), 14);
         assert!(matches!(
-            arena.get(fourteen).map(|data| &data.kind),
-            Some(StringKind::Ascii(_))
+            arena.get(fourteen),
+            Some(JsStringData::AsciiLong { .. })
         ));
         let fifteen = join(&mut arena, abcde, Value::from_i32(1_234_567_890));
         assert_eq!(arena.to_rust_string_lossy(fifteen), "abcde1234567890");
@@ -319,8 +319,8 @@ mod tests {
         let min = join(&mut arena, empty, Value::from_i32(i32::MIN));
         assert_eq!(arena.to_rust_string_lossy(min), "-2147483648");
         assert!(matches!(
-            arena.get(min).map(|data| &data.kind),
-            Some(StringKind::Ascii(_))
+            arena.get(min),
+            Some(JsStringData::AsciiShort { .. })
         ));
 
         let neg_zero = join(&mut arena, k, Value::from_f64(-0.0));

@@ -375,7 +375,7 @@ fn join_balanced(strings: &mut StringArena, ids: &[StringId]) -> StringId {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::string::StringKind;
+    use crate::string::JsStringData;
 
     #[test]
     fn direct_copy_lengths_and_scratch_reuse_preserve_ascii_and_latin1() {
@@ -440,8 +440,8 @@ mod tests {
         assert!(empty.is_empty());
         assert!(arena.is_ascii(id257));
         assert!(matches!(
-            arena.get(id257).map(|data| &data.kind),
-            Some(StringKind::Ascii(_))
+            arena.get(id257),
+            Some(JsStringData::AsciiLong { .. })
         ));
         assert_eq!(arena.as_latin1(id257), Some(over_256.as_slice()));
 
@@ -461,18 +461,14 @@ mod tests {
         assert!(empty.is_empty());
         assert!(arena.is_ascii(id));
         assert_eq!(arena.len(id), (CHUNK_BYTES + 10) as u32);
-        let Some(StringKind::Rope { left, right, .. }) =
-            arena.get(id).map(|data| &data.kind).cloned()
-        else {
+        let Some(JsStringData::Rope { left, right, .. }) = arena.get(id) else {
             panic!("expected chunked rope");
         };
+        let (left, right) = (*left, *right);
+        assert!(matches!(arena.get(left), Some(JsStringData::Latin1 { .. })));
         assert!(matches!(
-            arena.get(left).map(|data| &data.kind),
-            Some(StringKind::Latin1(_))
-        ));
-        assert!(matches!(
-            arena.get(right).map(|data| &data.kind),
-            Some(StringKind::Ascii(_))
+            arena.get(right),
+            Some(JsStringData::AsciiShort { .. } | JsStringData::AsciiLong { .. })
         ));
         let mut expected = vec![b'a'; CHUNK_BYTES];
         expected.extend_from_slice(&[b'b'; 10]);
@@ -485,11 +481,10 @@ mod tests {
         let (id, empty) = buf.finish(&mut arena);
         assert!(empty.is_empty());
         assert!(!arena.is_ascii(id));
-        let Some(StringKind::Rope { left, right, .. }) =
-            arena.get(id).map(|data| &data.kind).cloned()
-        else {
+        let Some(JsStringData::Rope { left, right, .. }) = arena.get(id) else {
             panic!("expected mixed chunked rope");
         };
+        let (left, right) = (*left, *right);
         assert!(arena.is_ascii(left));
         assert!(!arena.is_ascii(right));
         let units = arena.code_units(id);
