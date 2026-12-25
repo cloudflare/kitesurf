@@ -82,7 +82,6 @@ impl AsciiText {
         }
     }
 
-    #[cold]
     #[inline(never)]
     fn short_as_str(&self) -> &str {
         core::str::from_utf8(self.as_bytes()).unwrap_or_default()

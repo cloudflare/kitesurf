@@ -138,7 +138,7 @@ pub(crate) use callback::{
 pub(crate) use enter::{FastCall, push_call, push_closure_fast};
 pub(crate) use forward::{apply_arguments, bound_function, is_bound_value, unwind_bound_chain};
 pub(crate) use leave::{FastReturn, IterReturn, fast_return, finish_method_call, return_iter_result};
-pub(crate) use native::{fast_getter_kind, mark_shortcuts, run_fast_getter};
+pub(crate) use native::{fast_getter_kind, mark_shortcuts, raise_regexp_error, run_fast_getter};
 pub(crate) use rounds::finish_round;
 pub(crate) use spread::push_apply_arguments_fast;
 pub(crate) use start::{

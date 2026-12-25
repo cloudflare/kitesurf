@@ -333,6 +333,7 @@ struct PatternCache {
     tick: u64,
     total_units: usize,
     last_slot: u32,
+    last_used: u64,
     scratch: regress::MatchScratch,
     id_hits: Option<Box<[IdHit; ID_CACHE_LEN]>>,
 }
@@ -732,10 +733,10 @@ pub(super) const ASCII_HANDLE_MISS: u64 = u64::MAX - 2;
 pub(super) const ASCII_EXHAUSTED: u64 = u64::MAX - 3;
 pub(super) const ASCII_HAS_CAPTURES: u64 = 1u64 << 63;
 
-/// Runs a cached simple ASCII match with `*budget`, writing steps spent back to `*budget`.
+/// Runs a cached simple ASCII match within `limit`, storing steps spent in `last_used`.
 /// Fits in five register params and returns a packed range or an `ASCII_*` sentinel.
 #[inline(never)]
-pub(super) fn exec_ascii_cached(handle_u64: u64, text: &str, start: u32, budget: &mut u64) -> u64 {
+pub(super) fn exec_ascii_cached(handle_u64: u64, text: &str, start: u32, limit: u64) -> u64 {
     let slot = handle_u64 as u32 as usize;
     let stamp = (handle_u64 >> 32) as u32;
     PATTERN_CACHE.with(|cell| {
@@ -745,6 +746,7 @@ pub(super) fn exec_ascii_cached(handle_u64: u64, text: &str, start: u32, budget:
             tick,
             total_units,
             last_slot,
+            last_used,
             scratch,
             ..
         } = &mut *cache;
@@ -766,7 +768,6 @@ pub(super) fn exec_ascii_cached(handle_u64: u64, text: &str, start: u32, budget:
             *last_slot = slot as u32;
             entry.used = *tick;
         }
-        let limit = *budget;
         let (found, used, exhausted) = entry.compiled.regress.regex.find_from_ascii_with_scratch(
             text,
             start as usize,
@@ -775,7 +776,7 @@ pub(super) fn exec_ascii_cached(handle_u64: u64, text: &str, start: u32, budget:
         );
         #[cfg(test)]
         crate::builtins::regexp_cache::add_steps_spent(used);
-        *budget = used;
+        *last_used = used;
         if exhausted && limit != u64::MAX {
             return ASCII_EXHAUSTED;
         }
@@ -789,6 +790,11 @@ pub(super) fn exec_ascii_cached(handle_u64: u64, text: &str, start: u32, budget:
             packed | ASCII_HAS_CAPTURES
         }
     })
+}
+
+#[inline(never)]
+pub(super) fn last_ascii_steps() -> u64 {
+    PATTERN_CACHE.with(|cell| cell.borrow().last_used)
 }
 
 /// Resolves an uncached or evicted pattern handle in `PATTERN_CACHE` and remembers it on
