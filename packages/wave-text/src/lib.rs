@@ -6,6 +6,7 @@
 
 //! Text fonts, BiDi/segmentation, HarfRust shaping, and eviction for the Kitesurf engine.
 
+mod ascii_shape;
 pub mod bidi_segment;
 pub mod eviction;
 pub mod first_letter;
