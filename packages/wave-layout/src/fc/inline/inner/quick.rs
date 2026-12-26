@@ -851,7 +851,7 @@ pub(super) struct RareItem {
 enum Frame {
     Enter(NodeId, StyleId, u32, BaselineShift),
     /// The closing bidi controls of an inline element that wraps its content, by code.
-    Exit(StyleId, u32, bool, u8),
+    Exit(StyleId, u32, bool, u8, Option<NodeId>),
     /// A generated text piece, by index in the caller's list, with its parent's base and style.
     Piece(u32, BaselineShift, u32),
 }
@@ -892,10 +892,14 @@ pub(super) enum Event {
         base: BaselineShift,
         over: f32,
         under: f32,
+        node: Option<NodeId>,
+        ascent: f32,
+        descent: f32,
     },
     EdgeEnd {
         width: f32,
         opaque: bool,
+        node: Option<NodeId>,
     },
     /// A <br>: it ends the line also when wrapping is off.
     Break,
@@ -1633,6 +1637,16 @@ pub(super) struct Quick {
     pub(super) atomics: Vec<AtomicItem>,
     pub(super) atomic_events: Vec<AtomicEvent>,
     line_state: LineState,
+    /// Whether the paragraph being laid out is an evicted one, whose inline elements stay plain.
+    plain_elems: bool,
+    /// The nodes the evicted walk visited, to register them all on the block's fragment.
+    visited: Vec<NodeId>,
+    /// The inline edges of the evicted paragraph, in item order.
+    edge_marks: Vec<EdgeMark>,
+    /// The decoration rects of the inline elements of the evicted paragraph.
+    spans: Vec<(NodeId, PhysicalRect)>,
+    plain_stack: Vec<PlainFrame>,
+    plain_kids: Vec<NodeId>,
 }
 
 impl Quick {
@@ -1669,6 +1683,12 @@ impl Quick {
             atomics: Vec::new(),
             atomic_events: Vec::new(),
             line_state: LineState::default(),
+            plain_elems: false,
+            visited: Vec::new(),
+            edge_marks: Vec::new(),
+            spans: Vec::new(),
+            plain_stack: Vec::new(),
+            plain_kids: Vec::new(),
             saved: Vec::new(),
             saved_map: FxHashMap::default(),
             last_para: None,
@@ -1956,9 +1976,15 @@ impl QuickState {
     pub(crate) fn keep_boxes(&mut self, new_id: impl Fn(BoxId) -> Option<BoxId>) { self.begin_pass(); let mut kept = Vec::new(); for (index, range) in std::mem::take(&mut self.ranges).into_iter().enumerate() { if let Some(id) = u32::try_from(index).ok().and_then(BoxId::from_index).and_then(&new_id) { let at = id.index() as usize; if kept.len() <= at { kept.resize(at + 1, QuickRange::default()); } kept[at] = range; } } self.ranges = kept; }
     pub(crate) fn retain(&mut self, keep: impl Fn(BoxId) -> bool) { for (index, range) in self.ranges.iter_mut().enumerate() { let live = u32::try_from(index).ok().and_then(BoxId::from_index).is_some_and(&keep); if range.count > 0 && !live { *range = QuickRange::default(); } } }
     /// The lines of a box at this width, when its last layout still covers the width.
-    pub(crate) fn lines(&self, box_id: BoxId, width: f32) -> Option<Lines> { let range = self.ranges.get(box_id.index() as usize).copied()?; range.covers(width).then(|| range.lines()) }
+    pub(crate) fn lines(&mut self, box_id: BoxId, width: f32) -> Option<Lines> { let range = self.ranges.get(box_id.index() as usize).copied()?; if !range.covers(width) { return None; } self.quick.visited.clear(); self.quick.spans.clear(); Some(range.lines()) }
+    /// Whether the last evicted paragraph visited text nodes only, so its range can be kept.
+    pub(crate) fn text_only(&self, doc: &Document) -> bool { self.quick.spans.is_empty() && self.quick.visited.iter().all(|&node| doc.links(node).is_some_and(|links| links.kind == NodeKind::Text)) }
     /// Try the quick path for a plain paragraph, and remember its width range.
     pub(crate) fn find_plain(&mut self, text: &mut TextContext, boxes: &BoxTree, doc: &Document, style: &BoxStyle, style_id: StyleId, node: NodeId, inline: f32) -> Option<Lines> { find_plain(&mut self.quick, text, boxes, doc, style, style_id, node, inline) }
+    /// The nodes that the last evicted paragraph visited, text and inline elements alike.
+    pub(crate) fn visited(&self) -> &[NodeId] { &self.quick.visited }
+    /// The decoration rects of the inline elements of the last evicted paragraph.
+    pub(crate) fn spans(&self) -> &[(NodeId, PhysicalRect)] { &self.quick.spans }
     pub(crate) fn record(&mut self, box_id: BoxId, lines: &Lines) { let at = box_id.index() as usize; if self.ranges.len() <= at { self.ranges.resize(at + 1, QuickRange::default()); } self.ranges[at] = QuickRange::from_lines(lines); }
 }
 
@@ -1976,42 +2002,179 @@ fn ensure_style_id(quick: &mut Quick, boxes: &BoxTree, style_id: StyleId, fonts:
     if reason.is_some() { Err(R_BLOCK_STYLE) } else { Ok(position) }
 }
 
-/// Try the quick path for a paragraph whose DOM children are text nodes only. No paragraph caches.
+/// Try the quick path for an evicted paragraph of text and plain inline elements.
 #[rustfmt::skip]
 #[inline(never)]
 fn find_plain(quick: &mut Quick, text: &mut TextContext, boxes: &BoxTree, doc: &Document, style: &BoxStyle, style_id: StyleId, node: NodeId, inline: f32) -> Option<Lines> {
     quick.quirks = false;
-    let block_qs = match ensure_style_id(quick, boxes, style_id, &text.fonts) { Ok(index) => index, Err(reason) => { quick.fail(doc, &[node], reason); return None; } };
+    quick.plain_elems = true;
+    let block_qs = match ensure_style_id(quick, boxes, style_id, &text.fonts) { Ok(index) => index, Err(reason) => { quick.plain_elems = false; quick.fail(doc, &[node], reason); return None; } };
     let (mut flow, mut events, mut breaks, mut children) = (std::mem::take(&mut quick.flow), std::mem::take(&mut quick.events), std::mem::take(&mut quick.breaks), std::mem::take(&mut quick.children));
     flow.clear(); events.clear(); children.clear();
     quick.rare_para = false; quick.punct_para = false; quick.cjk_para = false; quick.text_rtl = false;
     quick.text_bytes = 0; quick.text_seen = false; quick.text_prior_space = false; quick.text_prev_punct = None;
     quick.bidi_open.clear(); quick.alignment.clear();
+    quick.visited.clear(); quick.edge_marks.clear(); quick.spans.clear();
     push_flat_children(doc, node, &mut children);
     let outcome = (|| -> Result<(), u8> {
-        for &child in &children {
-            let Some(links) = doc.links(child) else { continue };
-            match links.kind {
-                NodeKind::Text => {
-                    let raw = doc.text(child).unwrap_or("");
-                    quick.text_bytes += raw.len() as u64;
-                    if raw.is_empty() { continue; }
-                    push_text_run(quick, doc, &mut flow, &mut events, raw, style_id, block_qs, BaselineShift::default(), Some(child))?;
-                }
-                NodeKind::Element => return Err(R_ELEMENT),
-                _ => {}
-            }
-        }
+        walk_plain(quick, text, boxes, doc, style_id, block_qs, &children, &mut flow, &mut events)?;
         let (mut scratch, mut bidi) = (std::mem::take(&mut quick.scratch), std::mem::take(&mut quick.bidi));
         let result = segment_events_inner(quick, text, boxes, &flow, &events, &mut breaks, &mut scratch, &mut bidi, false, false);
         quick.scratch = scratch; quick.bidi = bidi;
         result
     })();
     quick.flow = flow; quick.events = events; quick.breaks = breaks; quick.children = children;
+    quick.plain_elems = false;
     if let Err(reason) = outcome { quick.fail(doc, &[node], reason); return None; }
     if overflow_refused(quick, style, inline) { quick.fail(doc, &[node], R_OVERFLOW); return None; }
     quick.quick_paragraphs += 1;
-    Some(break_para(quick, style, block_qs, inline, None, None, false))
+    let edged = !quick.edge_marks.is_empty();
+    quick.line_state.record = edged;
+    let lines = break_para(quick, style, block_qs, inline, None, None, false);
+    quick.line_state.record = false;
+    if edged { span_rects(quick, style, block_qs, inline); }
+    Some(lines)
+}
+
+/// Walk the flat children of an evicted paragraph: text runs and plain inline elements.
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments)]
+fn walk_plain(quick: &mut Quick, text: &mut TextContext, boxes: &BoxTree, doc: &Document, style_id: StyleId, block_qs: u32, children: &[NodeId], flow: &mut String, events: &mut Vec<Event>) -> Result<(), u8> {
+    let mut stack = std::mem::take(&mut quick.plain_stack);
+    stack.clear();
+    for &child in children.iter().rev() { stack.push(PlainFrame::Enter(child, style_id, block_qs)); }
+    let mut outcome = Ok(());
+    while let Some(frame) = stack.pop() {
+        let (node, node_style, qs) = match frame {
+            PlainFrame::Enter(node, node_style, qs) => (node, node_style, qs),
+            PlainFrame::Exit(node) => { events.push(Event::EdgeEnd { width: 0.0, opaque: false, node: Some(node) }); continue; }
+        };
+        let Some(links) = doc.links(node) else { continue };
+        match links.kind {
+            NodeKind::Text => {
+                let raw = doc.text(node).unwrap_or("");
+                quick.text_bytes += raw.len() as u64;
+                if raw.is_empty() { continue; }
+                quick.visited.push(node);
+                if let Err(reason) = push_text_run(quick, doc, flow, events, raw, node_style, qs, BaselineShift::default(), Some(node)) { outcome = Err(reason); break; }
+            }
+            NodeKind::Element => if let Err(reason) = plain_element(quick, text, boxes, doc, node, node_style, flow, events, &mut stack) { outcome = Err(reason); break; },
+            _ => {}
+        }
+    }
+    quick.plain_stack = stack;
+    outcome
+}
+
+/// Enter one inline element of an evicted paragraph when it lays out as plain inline text.
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments)]
+fn plain_element(quick: &mut Quick, text: &mut TextContext, boxes: &BoxTree, doc: &Document, node: NodeId, parent_style: StyleId, flow: &mut String, events: &mut Vec<Event>, stack: &mut Vec<PlainFrame>) -> Result<(), u8> {
+    let Some(el) = doc.element(node) else { return Ok(()) };
+    if !el.ns.is_html() || el.shadow_root().is_some() { return Err(R_ELEMENT); }
+    if crate::box_builder::is_unused_embed(doc, node, el) { return Ok(()); }
+    let Some((style_id, ub)) = element_style_id(boxes, doc, node) else { return Err(R_ELEMENT) };
+    if &*el.local_name == "br" {
+        if boxes.style_by_id(style_id).clear != ClearSide::None { return Err(R_BREAK); }
+        quick.visited.push(node);
+        events.push(Event::Break);
+        flow.push('\n');
+        for open in &quick.bidi_open { flow.push_str(open); }
+        quick.text_seen = false; quick.text_prior_space = false;
+        return Ok(());
+    }
+    let style = boxes.style_by_id(style_id);
+    if style.display == DisplayMode::None { return Ok(()); }
+    if ub != UnicodeBidi::Normal || !plain_inline_ok(doc, node, style, boxes.style_by_id(parent_style)) { return Err(R_ELEMENT); }
+    let qs_index = match ensure_style_id(quick, boxes, style_id, &text.fonts) { Ok(index) => index, Err(_) => return Err(R_INLINE_STYLE) };
+    let (extents, ascent, descent) = { let qs = &quick.style_list[qs_index as usize]; (qs.extents, qs.ascent, qs.descent) };
+    quick.visited.push(node);
+    events.push(Event::EdgeStart { width: 0.0, opaque: false, base: BaselineShift::default(), over: extents.over, under: extents.under, node: Some(node), ascent, descent });
+    stack.push(PlainFrame::Exit(node));
+    let mut kids = std::mem::take(&mut quick.plain_kids);
+    kids.clear();
+    push_flat_children(doc, node, &mut kids);
+    for &child in kids.iter().rev() { stack.push(PlainFrame::Enter(child, style_id, qs_index)); }
+    quick.plain_kids = kids;
+    Ok(())
+}
+
+/// Whether an inline element of an evicted paragraph lays out like its parent's plain text.
+#[rustfmt::skip]
+fn plain_inline_ok(doc: &Document, node: NodeId, style: &BoxStyle, parent: &BoxStyle) -> bool {
+    let Some(el) = doc.element(node) else { return false };
+    &*el.local_name != "wbr"
+        && style.display == DisplayMode::Inline
+        && style.position == PositionKind::Static
+        && style.float == FloatSide::None
+        && matches!(style.vertical_align, VerticalAlign::Baseline)
+        && !style.has_inline_edges()
+        && style.transform().is_none()
+        && !style.clips_paint_contain()
+        && matches!(style.overflow_x, OverflowMode::Visible)
+        && matches!(style.overflow_y, OverflowMode::Visible)
+        && style.line_height == parent.line_height
+        && style.direction == parent.direction
+        && matches!(style.text_wrap, TextWrapStyle::Auto)
+        && !style.text_spacing_trim()
+        && doc.with_computed_style(node, |cv| !crate::style_extract::paints_own_box(cv)).unwrap_or(false)
+}
+
+/// The style of an inline element, from the computed styles that the box tree already holds.
+#[rustfmt::skip]
+fn element_style_id(boxes: &BoxTree, doc: &Document, node: NodeId) -> Option<(StyleId, UnicodeBidi)> {
+    doc.with_computed_style(node, |computed| {
+        let address = computed as *const _ as usize;
+        boxes.style_id_for_computed(address).map(|id| (id, *computed.get_unicode_bidi()))
+    }).flatten()
+}
+
+/// The decoration rects of the inline elements of an evicted paragraph, one per line and element.
+#[rustfmt::skip]
+#[inline(never)]
+fn span_rects(quick: &mut Quick, style: &BoxStyle, block_qs: u32, inline: f32) {
+    let marks = std::mem::take(&mut quick.edge_marks);
+    let ranges = std::mem::take(&mut quick.line_state.ranges);
+    quick.spans.clear();
+    let cfg = line_cfg(style, &quick.style_list[block_qs as usize], inline, quick.quirks);
+    let mut open: Vec<(NodeId, f32, f32, f32)> = Vec::new();
+    let mut at = 0usize;
+    for (index, range) in ranges.iter().enumerate() {
+        let mut x = if index == 0 { cfg.indent } else { 0.0 };
+        for slot in open.iter_mut() { slot.3 = x; }
+        let items = &quick.items[range.start as usize..range.end as usize];
+        for item in items {
+            match item.kind {
+                Kind::EdgeStart => {
+                    if let Some(mark) = marks.get(at) { at += 1; if let Some(node) = mark.node { open.push((node, mark.ascent, mark.descent, x)); } }
+                }
+                Kind::EdgeEnd => {
+                    if let Some(mark) = marks.get(at) {
+                        at += 1;
+                        if let Some(node) = mark.node {
+                            if let Some(pos) = open.iter().rposition(|slot| slot.0 == node) {
+                                let (node, ascent, descent, min_x) = open.remove(pos);
+                                quick.spans.push((node, span_rect(range.block, range.ascent, ascent, descent, min_x, x)));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            x += item.width;
+        }
+        for &(node, ascent, descent, min_x) in &open {
+            quick.spans.push((node, span_rect(range.block, range.ascent, ascent, descent, min_x, x)));
+        }
+    }
+    quick.edge_marks = marks;
+    quick.line_state.ranges = ranges;
+}
+
+/// The rect of one line of an inline element's decoration, in the content box of its block.
+#[rustfmt::skip]
+fn span_rect(block: f32, line_ascent: f32, ascent: f32, descent: f32, min_x: f32, max_x: f32) -> PhysicalRect {
+    PhysicalRect { x: min_x, y: block + line_ascent - ascent, width: (max_x - min_x).max(0.0), height: (ascent + descent).max(0.0) }
 }
 
 /// The style record of `address`, built on first use. `address` is a computed style pointer, or
@@ -2510,6 +2673,7 @@ fn para_key(
                 base,
                 over,
                 under,
+                ..
             } => {
                 let (shift, group) = base.bits();
                 key = mix_key(key, 2);
@@ -2520,7 +2684,7 @@ fn para_key(
                 key = mix_key(key, u64::from(shift));
                 key = mix_key(key, u64::from(group));
             }
-            Event::EdgeEnd { width, opaque } => {
+            Event::EdgeEnd { width, opaque, .. } => {
                 key = mix_key(key, 3);
                 key = mix_key(key, u64::from(opaque));
                 key = mix_key(key, u64::from(width.to_bits()));
@@ -3819,6 +3983,7 @@ fn exit_frame(
     emit: bool,
     code: u8,
     inline: f32,
+    node: Option<NodeId>,
 ) {
     let close = close_text(code);
     if !close.is_empty() {
@@ -3837,6 +4002,7 @@ fn exit_frame(
     events.push(Event::EdgeEnd {
         width: edge.width,
         opaque: edge.width != 0.0 || edge.margin != 0.0,
+        node,
     });
 }
 
@@ -4042,6 +4208,9 @@ fn enter_element(
             base: child_base,
             over: extents.over,
             under: extents.under,
+            node: Some(node),
+            ascent,
+            descent,
         });
     }
     if !open.is_empty() {
@@ -4053,6 +4222,7 @@ fn enter_element(
         qs_index,
         !skip_edges,
         close_code(close),
+        Some(node),
     ));
     if !pieces.is_empty() {
         if let Some(index) = piece_index(pieces, node, true) {
@@ -4142,9 +4312,9 @@ pub(super) fn collect_events(
     }
     while let Some(frame) = quick.stack.pop() {
         match frame {
-            Frame::Exit(style_id, qs_index, emit, code) => {
+            Frame::Exit(style_id, qs_index, emit, code, node) => {
                 exit_frame(
-                    quick, boxes, flow, events, style_id, qs_index, emit, code, inline,
+                    quick, boxes, flow, events, style_id, qs_index, emit, code, inline, node,
                 );
             }
             Frame::Piece(index, base, parent_qs) => {
@@ -5448,11 +5618,25 @@ fn segment_events_inner(
                 base,
                 over,
                 under,
+                node,
+                ascent,
+                descent,
             } => {
                 opaque_between |=
                     push_edge(quick, Kind::EdgeStart, width, opaque, base, over, under);
+                if quick.plain_elems {
+                    quick.edge_marks.push(EdgeMark {
+                        node,
+                        ascent,
+                        descent,
+                    });
+                }
             }
-            Event::EdgeEnd { width, opaque } => {
+            Event::EdgeEnd {
+                width,
+                opaque,
+                node,
+            } => {
                 opaque_between |= push_edge(
                     quick,
                     Kind::EdgeEnd,
@@ -5462,6 +5646,13 @@ fn segment_events_inner(
                     0.0,
                     0.0,
                 );
+                if quick.plain_elems {
+                    quick.edge_marks.push(EdgeMark {
+                        node,
+                        ascent: 0.0,
+                        descent: 0.0,
+                    });
+                }
             }
             Event::Break => {
                 push_item(quick, newline_item(0.0, 0.0));
@@ -5777,8 +5968,33 @@ fn wrap_here<I: QItemSource + ?Sized>(
     true
 }
 
+/// One line that the quick breaker finished, for the span rects of an evicted paragraph.
+#[derive(Clone, Copy)]
+struct LineRange {
+    start: u32,
+    end: u32,
+    block: f32,
+    ascent: f32,
+    height: f32,
+}
+
+/// An inline edge of the evicted walk, with the node that owns it and its font box.
+#[derive(Clone, Copy)]
+struct EdgeMark {
+    node: Option<NodeId>,
+    ascent: f32,
+    descent: f32,
+}
+
+/// A frame of the walk over the inline elements of an evicted paragraph.
+#[derive(Clone, Copy)]
+enum PlainFrame {
+    Enter(NodeId, StyleId, u32),
+    Exit(NodeId),
+}
+
 /// What the quick breaker has recorded of the lines it finished so far.
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 struct LineState {
     first: (f32, f32),
     last: (f32, f32),
@@ -5793,10 +6009,14 @@ struct LineState {
     wrap_index: usize,
     wrap_plan: f32,
     wrap_shown: bool,
+    /// The lines of the last break, kept when the paragraph has inline edges to place.
+    ranges: Vec<LineRange>,
+    record: bool,
 }
 
 impl LineState {
     fn reset(&mut self) {
+        self.ranges.clear();
         self.first = (f32::NAN, f32::NAN);
         self.last = (f32::NAN, f32::NAN);
         self.block = 0.0;
@@ -6626,6 +6846,15 @@ fn break_lines<I: QItemSource + ?Sized>(
         index = next;
         if shown {
             let height = finish_line(alignment, cfg, items, state, &mut floats, &mut atoms);
+            if state.record {
+                state.ranges.push(LineRange {
+                    start: state.run.start as u32,
+                    end: state.run.index as u32,
+                    block: state.run.block,
+                    ascent: state.last.1,
+                    height,
+                });
+            }
             state.count += 1;
             state.block += height.max(FIT_SLACK);
         }
@@ -7269,7 +7498,7 @@ pub(super) fn join_after<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{fnv_segment, nodes_key};
+    use super::{fnv_segment, nodes_key, Lines, PhysicalRect, QuickState};
     use wave_dom::NodeId;
 
     const INIT: u64 = 0xcbf2_9ce4_8422_2325;
@@ -7325,6 +7554,41 @@ mod tests {
         ];
         let distinct = keys.iter().collect::<rustc_hash::FxHashSet<_>>();
         assert_eq!(distinct.len(), keys.len());
+    }
+
+    #[test]
+    fn a_width_inside_the_range_hits_and_outside_misses() {
+        let lines = Lines {
+            height: 20.0,
+            count: 2,
+            first: (0.0, 15.0),
+            last: (20.0, 15.0),
+            widths: [120.0, 300.0],
+            scroll: PhysicalRect {
+                x: 0.0,
+                y: 0.0,
+                width: 120.0,
+                height: 40.0,
+            },
+            ink: PhysicalRect::default(),
+        };
+        let id = crate::BoxId::from_index(1).expect("box id");
+        let mut state = QuickState::default();
+        state.record(id, &lines);
+        assert!(
+            state.lines(id, 200.0).is_some(),
+            "a resize inside the range hits"
+        );
+        assert!(
+            state.lines(id, 300.0).is_none(),
+            "the upper end is outside the range"
+        );
+        assert!(
+            state.lines(id, 119.0).is_none(),
+            "the lower end is outside the range"
+        );
+        state.forget(id);
+        assert!(state.lines(id, 200.0).is_none(), "a forgotten range misses");
     }
 
     #[test]
