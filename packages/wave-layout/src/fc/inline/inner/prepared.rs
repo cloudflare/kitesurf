@@ -15,6 +15,8 @@ use crate::fc::inline::baseline::AlignGroup;
 const MAX_KEPT_BYTES: usize = 6 << 20;
 /// Content beyond that is dropped as a whole at this size, and at the end of the pass.
 const MAX_RECENT_BYTES: usize = 1 << 20;
+/// A single paragraph whose prepared form is larger than this is not cached.
+const MAX_PARAGRAPH_BYTES: usize = 256 << 10;
 
 /// What the content of a box depends on besides the box.
 #[derive(Clone, Copy, PartialEq)]
@@ -312,7 +314,7 @@ fn rare_triple(list: &[(u32, NodeId, u32)], at: &mut usize, index: usize) -> Opt
     Some((node, offset))
 }
 impl StoredItems {
-    fn new(items: &[Item]) -> Self {
+    fn new(items: &[Item], atomics_pool: &[Atomic]) -> Self {
         let mut stored = Vec::with_capacity(items.len());
         let mut atomics = Vec::with_capacity(
             items
@@ -347,11 +349,14 @@ impl StoredItems {
                 Item::Pending(id, owner, base, offset, position) => {
                     StoredItem::Pending(id, owner, base, offset, position)
                 }
-                Item::Atomic(atom) => {
-                    let at = u32::try_from(atomics.len()).unwrap_or(u32::MAX);
-                    atomics.push(atom);
-                    StoredItem::Atomic(at)
-                }
+                Item::Atomic(index) => match atomics_pool.get(index as usize) {
+                    Some(atom) => {
+                        let at = u32::try_from(atomics.len()).unwrap_or(u32::MAX);
+                        atomics.push(*atom);
+                        StoredItem::Atomic(at)
+                    }
+                    None => StoredItem::Atomic(u32::MAX),
+                },
                 Item::Oof(id, flag, owner, position) => StoredItem::Oof(id, flag, owner, position),
                 Item::OofBlock(id, flag, owner, position) => {
                     StoredItem::OofBlock(id, flag, owner, position)
@@ -379,7 +384,7 @@ impl StoredItems {
         }
     }
 
-    fn restore(&self, out: &mut Vec<Item>) {
+    fn restore(&self, out: &mut Vec<Item>, atomics_pool: &mut Vec<Atomic>) {
         out.reserve(self.items.len());
         let rare = self.rare.as_deref();
         let has_rare = rare.is_some();
@@ -407,7 +412,11 @@ impl StoredItems {
                     Item::Pending(id, owner, base, offset, position)
                 }
                 StoredItem::Atomic(at) => match atomics.get(at as usize) {
-                    Some(atom) => Item::Atomic(*atom),
+                    Some(atom) => {
+                        let index = u32::try_from(atomics_pool.len()).unwrap_or(u32::MAX);
+                        atomics_pool.push(*atom);
+                        Item::Atomic(index)
+                    }
                     None => continue,
                 },
                 StoredItem::Oof(id, flag, owner, position) => Item::Oof(id, flag, owner, position),
@@ -1104,6 +1113,10 @@ impl PreparedInlines {
         can_outlive_pass: bool,
     ) {
         self.kept.remove(root);
+        if content.bytes() > MAX_PARAGRAPH_BYTES {
+            self.recent.remove(root);
+            return;
+        }
         if can_outlive_pass {
             let hash = styles_hash(styles);
             let (existing, style_bytes) = self.kept.style_probe(styles, hash);
@@ -1212,7 +1225,7 @@ pub(super) fn prepare(
         };
         Box::new(ContentData {
             text: s.collapsed_buf.as_str().into(),
-            items: StoredItems::new(&s.items),
+            items: StoredItems::new(&s.items, &s.atomics_pool),
             parts: StoredParts::new(&s.parts_pool),
             glyphs: StoredGlyphs::new(&s.shaped.glyphs),
             para_bidi,
@@ -1289,7 +1302,7 @@ fn restore(content: &Content, styles: &[BoxStyle], s: &mut InlineScratch) {
         return;
     };
     s.collapsed_buf.push_str(&data.text);
-    data.items.restore(&mut s.items);
+    data.items.restore(&mut s.items, &mut s.atomics_pool);
     data.parts.restore(&mut s.parts_pool);
     data.glyphs.restore(&mut s.shaped.glyphs);
     if data.para_bidi.is_empty() {

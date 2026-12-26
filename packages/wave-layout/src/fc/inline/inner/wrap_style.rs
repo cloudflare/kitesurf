@@ -163,7 +163,7 @@ impl Stop {
 
 /// The places from `start` to `end` where a line can end, or `None` when there are too many.
 fn line_stops(input: PlanInput<'_>, start: usize, end: usize) -> Option<Vec<Stop>> {
-    let (items, pool) = (input.items, input.parts_pool);
+    let (items, pool, atomics) = (input.items, input.parts_pool, input.atomics);
     let mut stops = vec![Stop {
         item: start,
         width: 0.0,
@@ -173,9 +173,9 @@ fn line_stops(input: PlanInput<'_>, start: usize, end: usize) -> Option<Vec<Stop
     let mut has_content = false;
     for index in start..end {
         let item = &items[index];
-        width += item.width(width, pool);
+        width += item.width(width, pool, atomics);
         has_content |= item.visible();
-        if index + 1 < end && !item.break_after(input.wrap) {
+        if index + 1 < end && !item.break_after(input.wrap, atomics) {
             continue;
         }
         let (after, close) = after_end_edges(items, pool, index + 1);

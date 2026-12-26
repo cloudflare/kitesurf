@@ -299,6 +299,7 @@ fn push_piece_stack(
 #[inline(never)]
 fn resolve_pending(
     items: &mut [Item],
+    atomics_pool: &mut Vec<Atomic>,
     doc: &Document,
     style: &BoxStyle,
     space: &ConstraintSpace,
@@ -325,7 +326,7 @@ fn resolve_pending(
                     })
                 })
                 .unwrap_or_else(|| style.white_space.allows_wrap());
-            *item = super::atomic_item(min, max, break_after);
+            *item = super::atomic_item(atomics_pool, min, max, break_after);
         }
     }
     Some(())
@@ -381,7 +382,7 @@ fn full_widths(
         .iter()
         .any(|item| matches!(item, Item::Pending(_, _, _, _, _)))
     {
-        if resolve_pending(&mut s.items, doc, style, space, answer).is_none() {
+        if resolve_pending(&mut s.items, &mut s.atomics_pool, doc, style, space, answer).is_none() {
             *scratch = Some(s);
             return None;
         }
@@ -398,6 +399,7 @@ fn full_widths(
     let (sizes, _) = measure_items(
         &s.items,
         &s.parts_pool,
+        &s.atomics_pool,
         &s.float_sizes,
         &s.breakable,
         indent,

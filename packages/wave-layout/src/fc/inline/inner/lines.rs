@@ -108,6 +108,7 @@ pub(crate) fn shape(
         PlanInput {
             items: &s.items,
             parts_pool: &s.parts_pool,
+            atomics: &s.atomics_pool,
             fonts: &ctx.text.fonts,
             style,
             inline,

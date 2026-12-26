@@ -133,7 +133,7 @@ pub(super) fn make_atomics(
         let padding_edges = padding(atom_style, Some(inline));
         let border_edges = phys(atom_style.border);
         let valign = atom_style.vertical_align;
-        s.items[index] = Item::Atomic(Atomic {
+        let at = s.push_atomic(Atomic {
             saved: 0.0,
             fragment: None,
             size: spec.size,
@@ -161,6 +161,7 @@ pub(super) fn make_atomics(
             over_end: 0.0,
             grows: false,
         });
+        s.items[index] = Item::Atomic(at);
         atomic_nodes.push((index, node));
     }
     atomic_nodes
@@ -188,6 +189,7 @@ pub(super) fn place_atomics(
                 &ctx.text.fonts,
                 &s.items,
                 &s.parts_pool,
+                &s.atomics_pool,
                 &mut s.alignment,
                 plan,
                 style,
@@ -201,6 +203,7 @@ pub(super) fn place_atomics(
         build_visuals(
             &s.items,
             &s.parts_pool,
+            &s.atomics_pool,
             plan,
             (&s.gaps, share),
             trims,
@@ -231,8 +234,10 @@ pub(super) fn place_atomics(
                     }
                 }
                 Visual::Atomic(item) => {
-                    let start = if let Some(Item::Atomic(atom)) = s.items.get(item) {
-                        atom.bidi_offset as usize
+                    let start = if let Some(Item::Atomic(index)) = s.items.get(item) {
+                        s.atomics_pool
+                            .get(*index as usize)
+                            .map_or(0, |atom| atom.bidi_offset as usize)
                     } else {
                         0
                     };
@@ -281,7 +286,11 @@ pub(super) fn place_atomics(
         for &visual_index in &s.order {
             let entry = s.visuals[visual_index];
             if let Visual::Atomic(item) = entry.item {
-                if let Some(Item::Atomic(atom)) = s.items.get(item).copied() {
+                let atom = match s.items.get(item) {
+                    Some(Item::Atomic(index)) => s.atomics_pool.get(*index as usize).copied(),
+                    _ => None,
+                };
+                if let Some(atom) = atom {
                     let shift = s.alignment.resolve(atom.shift(style.writing_mode));
                     let cursor_x = cursor + atom.cursor_margin(style.writing_mode) + atom.offset_x;
                     let block_y =

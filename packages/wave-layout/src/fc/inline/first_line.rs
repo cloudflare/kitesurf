@@ -416,7 +416,11 @@ pub(super) fn first_line_cutoff(s: &InlineScratch, start: usize, end: usize) -> 
                     }
                 }
             }
-            Item::Atomic(atom) => end_offset = end_offset.max(atom.bidi_offset + 1),
+            Item::Atomic(index) => {
+                if let Some(atom) = s.atomics_pool.get(*index as usize) {
+                    end_offset = end_offset.max(atom.bidi_offset + 1);
+                }
+            }
             _ => {}
         }
     }

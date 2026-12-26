@@ -392,6 +392,19 @@ fn grow_steps<T>(buf: &mut Vec<T>, extra: usize, step: usize, cap: usize) {
     }
 }
 
+/// Reserve room for `extra` glyphs without doubling the buffer of a long run.
+fn reserve_glyphs(glyphs: &mut Vec<ShapedGlyph>, extra: usize) {
+    const QUARTER_FROM: usize = 4096;
+    if glyphs.len() < QUARTER_FROM {
+        glyphs.reserve(extra);
+        return;
+    }
+    let target = glyphs.len().saturating_add(extra.max(glyphs.len() / 4));
+    if target > glyphs.capacity() {
+        glyphs.reserve_exact(target - glyphs.len());
+    }
+}
+
 #[derive(Debug)]
 struct WordShapeCache {
     entries: FxHashMap<WordShapeKey, WordShapeEntry>,
@@ -440,7 +453,7 @@ impl WordShapeCache {
         let mut advance = 0.0;
         if entry.is_full() {
             let slice = self.full_glyphs.get(start..end).unwrap_or(&[]);
-            out.glyphs.reserve(slice.len());
+            reserve_glyphs(&mut out.glyphs, slice.len());
             for glyph in slice {
                 let mut copy = *glyph;
                 copy.cluster = copy.cluster.saturating_add(offset);
@@ -458,7 +471,7 @@ impl WordShapeCache {
             return advance;
         }
         let slice = self.glyph_buf.get(start..end).unwrap_or(&[]);
-        out.glyphs.reserve(slice.len());
+        reserve_glyphs(&mut out.glyphs, slice.len());
         for glyph in slice {
             let mut copy = glyph.to_glyph();
             copy.cluster = copy.cluster.saturating_add(offset);
@@ -1994,7 +2007,7 @@ impl Shaper {
         let x_offset = 0.0_f32 * scale;
         let y_offset = -0.0_f32 * scale;
         let kern = table.kern_slice().unwrap_or(&[]);
-        out.glyphs.reserve(bytes.len());
+        reserve_glyphs(&mut out.glyphs, bytes.len());
         let mut advance = 0.0;
         let mut last_cluster: Option<u32> = None;
         let mut prev_pair = 0i16;
