@@ -258,71 +258,10 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
             }
             K_DOT3_MAX => {
                 if op.kind() & 0x80 != 0 {
-                    match op.c() {
-                        EXT_FRAG_X | EXT_FRAG_Y => {
-                            let Some(aux) = aux else { return false };
-                            let dst = op.dst() as usize & (N - 1);
-                            let src = if op.c() == EXT_FRAG_X {
-                                aux.frag_x
-                            } else {
-                                aux.frag_y
-                            };
-                            // Reverse order keeps four v128 loads/stores; forward copies
-                            // lower to eight 64-bit moves in LLVM's 64-byte memcpy.
-                            for q in (0..4).rev() {
-                                regs[dst].0[q] = src[q];
-                            }
-                        }
-                        EXT_DFDX | EXT_DFDY | EXT_FWIDTH => {
-                            if !tape_deriv(regs, op, inputs, uniforms, consts, aux) {
-                                return false;
-                            }
-                        }
-                        EXT_SIN => tape_sin(regs, op, inputs, uniforms, consts),
-                        EXT_COS | EXT_ABS => tape_cos_abs(regs, op, inputs, uniforms, consts),
-                        EXT_MUL_SIN => tape_sin_mul(regs, op, inputs, uniforms, consts),
-                        EXT_MUL_COS => tape_cos_mul(regs, op, inputs, uniforms, consts),
-                        EXT_VADDS | EXT_VSUBS | EXT_VSUBR => {
-                            if !tape_vbin_s(regs, op, inputs, uniforms, consts) {
-                                return false;
-                            }
-                        }
-                        code if (EXT_FLOOR..=EXT_LOG2).contains(&code) => {
-                            if !tape_scalar_unary(regs, op, inputs, uniforms, consts) {
-                                return false;
-                            }
-                        }
-                        code if (EXT_VNEG..=EXT_VCOS).contains(&code) => {
-                            if !tape_vec_unary(regs, op, inputs, uniforms, consts) {
-                                return false;
-                            }
-                        }
-                        code if (EXT_VSTEPS..=EXT_VSTEPR).contains(&code)
-                            && op.kind() & 0x60 == 0 =>
-                        {
-                            if !tape_scalar_step(
-                                regs,
-                                op.head_key(),
-                                code,
-                                inputs,
-                                uniforms,
-                                consts,
-                            ) {
-                                return false;
-                            }
-                        }
-                        code if (EXT_VMAXS..=EXT_VDIVR).contains(&code) => {
-                            if !tape_vec_bin_s_extra(regs, op, inputs, uniforms, consts) {
-                                return false;
-                            }
-                        }
-                        code if (EXT_REFLECT3..=EXT_SAMPLE2D_SHADOW).contains(&code) => {
-                            if !tape_ext_extra(regs, op, inputs, uniforms, consts, samplers, active)
-                            {
-                                return false;
-                            }
-                        }
-                        _ => return false,
+                    if !tape_ext_dispatch::<N>(
+                        regs, op, inputs, uniforms, consts, samplers, active, aux,
+                    ) {
+                        return false;
                     }
                 } else if !tape_dot3_max(regs, op, inputs, uniforms, consts) {
                     return false;
@@ -420,6 +359,78 @@ fn tape_ext_extra(
         return false;
     };
     run(regs, op, inputs, uniforms, consts, samplers, active)
+}
+
+/// Outlined dispatch for the `K_DOT3_MAX` extension ladder.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn tape_ext_dispatch<const N: usize>(
+    regs: &mut TapeRegs,
+    op: &MicroOp,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+    samplers: &dyn TextureSampler,
+    active: &Lane16,
+    aux: Option<&TapeAux<'_>>,
+) -> bool {
+    match op.c() {
+        EXT_FRAG_X | EXT_FRAG_Y => {
+            let Some(aux) = aux else { return false };
+            let dst = op.dst() as usize & (N - 1);
+            let src = if op.c() == EXT_FRAG_X {
+                aux.frag_x
+            } else {
+                aux.frag_y
+            };
+            // Reverse order keeps four v128 loads/stores; forward copies
+            // lower to eight 64-bit moves in LLVM's 64-byte memcpy.
+            for q in (0..4).rev() {
+                regs[dst].0[q] = src[q];
+            }
+        }
+        EXT_DFDX | EXT_DFDY | EXT_FWIDTH => {
+            if !tape_deriv(regs, op, inputs, uniforms, consts, aux) {
+                return false;
+            }
+        }
+        EXT_SIN => tape_sin(regs, op, inputs, uniforms, consts),
+        EXT_COS | EXT_ABS => tape_cos_abs(regs, op, inputs, uniforms, consts),
+        EXT_MUL_SIN => tape_sin_mul(regs, op, inputs, uniforms, consts),
+        EXT_MUL_COS => tape_cos_mul(regs, op, inputs, uniforms, consts),
+        EXT_VADDS | EXT_VSUBS | EXT_VSUBR => {
+            if !tape_vbin_s(regs, op, inputs, uniforms, consts) {
+                return false;
+            }
+        }
+        code if (EXT_FLOOR..=EXT_LOG2).contains(&code) => {
+            if !tape_scalar_unary(regs, op, inputs, uniforms, consts) {
+                return false;
+            }
+        }
+        code if (EXT_VNEG..=EXT_VCOS).contains(&code) => {
+            if !tape_vec_unary(regs, op, inputs, uniforms, consts) {
+                return false;
+            }
+        }
+        code if (EXT_VSTEPS..=EXT_VSTEPR).contains(&code) && op.kind() & 0x60 == 0 => {
+            if !tape_scalar_step(regs, op.head_key(), code, inputs, uniforms, consts) {
+                return false;
+            }
+        }
+        code if (EXT_VMAXS..=EXT_VDIVR).contains(&code) => {
+            if !tape_vec_bin_s_extra(regs, op, inputs, uniforms, consts) {
+                return false;
+            }
+        }
+        code if (EXT_REFLECT3..=EXT_SAMPLE2D_SHADOW).contains(&code) => {
+            if !tape_ext_extra(regs, op, inputs, uniforms, consts, samplers, active) {
+                return false;
+            }
+        }
+        _ => return false,
+    }
+    true
 }
 
 /// Resolves one lane of a contiguous operand run, matching the tape's operand encoding.
