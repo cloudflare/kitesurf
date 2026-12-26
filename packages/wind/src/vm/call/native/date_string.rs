@@ -242,7 +242,7 @@ pub(super) fn split_shortcut(vm: &mut Vm, this: Value, first: Value, second: Val
     if lim == 0 {
         return Value::EMPTY;
     }
-    crate::builtins::string::extra::split_cached(vm, input, sep, lim)
+    crate::builtins::string::extra::split_shortcut_fast(vm, input, sep, lim)
 }
 
 #[inline(always)]

@@ -131,6 +131,8 @@ impl Shortcut {
     pub(in crate::vm::call) const FROM_CODE_POINT: Self = Self(119);
     pub(in crate::vm::call) const ARRAY_AT: Self = Self(120);
     pub(in crate::vm::call) const REFLECT_CONSTRUCT: Self = Self(121);
+    pub(in crate::vm::call) const ENCODE_URI_COMPONENT: Self = Self(122);
+    pub(in crate::vm::call) const ENCODE_URI: Self = Self(123);
 
     /// Built-ins that call a function for each element. They push frames too, one after another,
     /// and `call::rounds` numbers them after all others.

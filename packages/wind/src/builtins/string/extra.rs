@@ -493,6 +493,16 @@ fn split_strings_fast(vm: &mut Vm, input: StringId, sep: StringId, lim: u32) -> 
         return Ok(None);
     };
     vm.charge_work(u64::from(input_len) + 1)?;
+    Ok(Some(split_single_byte_inner(vm, input, sep, needle, lim)))
+}
+
+fn split_single_byte_inner(
+    vm: &mut Vm,
+    input: StringId,
+    sep: StringId,
+    needle: u8,
+    lim: u32,
+) -> Value {
     let share = mark_split_seen(vm, input, sep, lim);
     #[cfg(feature = "gc_zeal")]
     let root_base = {
@@ -509,13 +519,37 @@ fn split_strings_fast(vm: &mut Vm, input: StringId, sep: StringId, lim: u32) -> 
     }
     #[cfg(feature = "gc_zeal")]
     vm.exit_roots(root_base);
-    Ok(Some(array))
+    array
+}
+
+/// Serves cached splits and uncached single-byte ASCII splits directly from the call shortcut.
+/// Ropes, UTF-16 inputs, and multi-byte or non-ASCII separators return `Value::EMPTY`.
+#[inline(never)]
+pub(crate) fn split_shortcut_fast(vm: &mut Vm, input: StringId, sep: StringId, lim: u32) -> Value {
+    if let Some((owner, elements)) = find_split(vm, input, sep, lim) {
+        return alloc_shared_array(vm, owner, elements);
+    }
+    if sep.is_gc_managed() || sep.0 == 0 {
+        return Value::EMPTY;
+    }
+    let needle = (sep.0 - 1) as u8;
+    let Some(Text::Latin1(hay)) = vm.heap.strings.text(input) else {
+        return Value::EMPTY;
+    };
+    let hay_len = hay.len() as u32;
+    if vm.fuel != u64::MAX && !vm.try_charge_work(hay_len.saturating_add(1)) {
+        return Value::EMPTY;
+    }
+    if hay_len == 0 {
+        return finish_single_string_array(vm, input, sep, lim);
+    }
+    split_single_byte_inner(vm, input, sep, needle, lim)
 }
 
 /// Shared by `split_strings_fast` and `call_known_slot` so `wasm-opt` keeps it out of line.
 /// Returns `Value::EMPTY` on miss so callers avoid an `sret` shadow-stack frame.
 #[inline(never)]
-pub(crate) fn split_cached(vm: &mut Vm, input: StringId, sep: StringId, lim: u32) -> Value {
+fn split_cached(vm: &mut Vm, input: StringId, sep: StringId, lim: u32) -> Value {
     let Some((owner, elements)) = find_split(vm, input, sep, lim) else {
         return Value::EMPTY;
     };
