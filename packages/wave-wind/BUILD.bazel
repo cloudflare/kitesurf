@@ -170,6 +170,16 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
+filegroup(
+    name = "webidl_rust_generated",
+    srcs = [
+        "src/idl/gaps.json",
+        "src/idl/runtime.generated.rs",
+        "src/idl/types.generated.rs",
+    ],
+    visibility = ["//scripts:__pkg__"],
+)
+
 rust_test(
     name = "wave_wind_test",
     srcs = glob(["src/**/*.rs"]),
