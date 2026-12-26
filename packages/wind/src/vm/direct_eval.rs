@@ -580,8 +580,9 @@ pub(crate) fn indirect_eval(
             (script, arc)
         }
     };
-    let chunk = compile_eval_program(&mut program, vm, &scope, false, script)?;
+    let compiled = compile_eval_program(&mut program, vm, &scope, false, script);
     vm.chunks.return_ast_arena(program.arena);
+    let chunk = compiled?;
     if !decode_surrogates {
         match (source, arc) {
             (EvalSource::Shared(arc), _) => vm.chunks.set_source_text(first, &arc),
@@ -800,8 +801,9 @@ fn prepare_direct_eval(
         }
         EvalSource::Owned(text) => (None, true, EvalSource::Owned(text)),
     };
-    let chunk = compile_eval_program(&mut program, vm, &eval_scope, class_init, script)?;
+    let compiled = compile_eval_program(&mut program, vm, &eval_scope, class_init, script);
     vm.chunks.return_ast_arena(program.arena);
+    let chunk = compiled?;
     if !decode_surrogates {
         match (owned_source, source) {
             (false, EvalSource::Shared(arc)) => vm.chunks.set_source_text(first, &arc),

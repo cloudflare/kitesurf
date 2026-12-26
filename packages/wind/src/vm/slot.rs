@@ -186,6 +186,7 @@ fn empty_placeholder() -> Vm {
         lazy_compiled: 0,
         lazy_compiled_bytes: 0,
         bigint_scratch: crate::builtins::bigint_div::DivisionScratch::default(),
+        scratch: super::ScratchPool::default(),
         active_sort: None,
         active_replace: None,
         active_revive: None,

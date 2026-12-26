@@ -74,7 +74,18 @@ pub(crate) fn parse_lazy_entry_rules(
     strict: bool,
     rules: super::EvalRules,
 ) -> Result<super::ast::Program, crate::error::JsError> {
-    super::parse_script_inner(source, atoms, strict, rules, true).map_err(PError::into_inner)
+    parse_lazy_entry_rules_with_scratch(source, atoms, strict, rules, None)
+}
+
+pub(crate) fn parse_lazy_entry_rules_with_scratch(
+    source: &str,
+    atoms: &mut AtomTable,
+    strict: bool,
+    rules: super::EvalRules,
+    arena: Option<super::ast::AstArena>,
+) -> Result<super::ast::Program, crate::error::JsError> {
+    super::parse_script_inner_with_scratch(source, atoms, strict, rules, true, arena)
+        .map_err(PError::into_inner)
 }
 
 pub(crate) enum PreparseOutcome {

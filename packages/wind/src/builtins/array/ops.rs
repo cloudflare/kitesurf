@@ -53,9 +53,11 @@ pub(super) fn join_to_value(
             }
             entered = true;
         }
-        let mut out = TextBuilder::default();
+        let mut out = TextBuilder::from_pooled(vm.scratch.take_bytes());
         write_join_parts(vm, host, target, len, sep.as_text(), &mut out)?;
-        Ok(Value::from_string(out.finish(&mut vm.heap.strings)))
+        let (id, buf) = out.finish_pooled(&mut vm.heap.strings);
+        vm.scratch.put_bytes(buf);
+        Ok(Value::from_string(id))
     })();
     if entered {
         super::format::leave_active_join(vm);

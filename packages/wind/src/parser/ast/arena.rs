@@ -133,6 +133,9 @@ const MAX_STMT_HINT: usize = 256 * 1024;
 const MAX_EXPR_MARGIN: usize = 36 * 1024;
 const MAX_LIST_MARGIN: usize = 16 * 1024;
 const MAX_STMT_MARGIN: usize = 4 * 1024;
+/// Caps for an arena kept between parses, so one huge script cannot pin memory.
+const RETAINED_MAX_BYTES: usize = 256 * 1024;
+const RETAINED_MAX_NODES: usize = 4096;
 
 fn projected_capacity(
     count: usize,
@@ -337,6 +340,50 @@ impl AstArena {
         total += self.strings.clear_for_reuse();
         self.source_hint = 0;
         total <= 128 * 1024
+    }
+
+    /// Clears every pooled list, keeping the backing capacities for the next parse.
+    pub fn clear(&mut self) {
+        self.clear_for_reuse();
+        self.shrink_if_large();
+    }
+
+    /// Drops pooled storage when a one-off script left more than the reuse caps behind.
+    pub fn shrink_if_large(&mut self) {
+        if self.retained_bytes() > RETAINED_MAX_BYTES || self.exprs.capacity() > RETAINED_MAX_NODES
+        {
+            self.drop_lists();
+        }
+    }
+
+    pub(crate) fn retained_bytes(&self) -> usize {
+        fn bytes<T>(list: &Vec<T>) -> usize {
+            list.capacity().saturating_mul(core::mem::size_of::<T>())
+        }
+        bytes(&self.exprs)
+            + bytes(&self.expr_list)
+            + bytes(&self.stmts)
+            + bytes(&self.stmt_list)
+            + bytes(&self.pats)
+            + bytes(&self.pat_list)
+            + bytes(&self.functions)
+            + bytes(&self.classes)
+            + bytes(&self.class_elem_list)
+            + bytes(&self.props)
+            + bytes(&self.prop_list)
+            + bytes(&self.module_items)
+            + bytes(&self.module_item_list)
+            + bytes(&self.declarator_list)
+            + bytes(&self.case_list)
+            + bytes(&self.template_list)
+            + bytes(&self.array_elem_list)
+            + bytes(&self.const_arrays)
+            + bytes(&self.pat_prop_list)
+            + bytes(&self.import_spec_list)
+            + bytes(&self.export_spec_list)
+            + bytes(&self.import_attr_list)
+            + bytes(&self.name_list)
+            + self.strings.retained_bytes()
     }
 
     /// Captures current arena lengths for rollback.

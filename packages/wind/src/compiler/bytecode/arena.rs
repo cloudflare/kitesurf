@@ -162,9 +162,16 @@ impl ChunkArena {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn scratch_ast_stats(&self) -> Option<(usize, usize, usize)> {
+        let arena = self.scratch.0.as_deref()?.ast_arena.as_ref()?;
+        Some((arena.exprs.len(), arena.stmts.len(), arena.addr()))
+    }
+
     pub(crate) fn return_ast_arena(&mut self, mut arena: AstArena) {
         let hint = crate::heap::cell_table_hint();
         if (hint == 0 || arena.addr() < hint) && arena.clear_for_reuse() {
+            arena.shrink_if_large();
             let scratch = self.scratch.0.get_or_insert_with(Default::default);
             scratch.ast_arena = Some(arena);
         }

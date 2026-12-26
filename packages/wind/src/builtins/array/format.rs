@@ -77,7 +77,7 @@ pub(super) fn array_to_locale_string(
             entered = true;
         }
         let locale_atom = vm.atoms.intern("toLocaleString");
-        let mut out = TextBuilder::default();
+        let mut out = TextBuilder::from_pooled(vm.scratch.take_bytes());
         for index in 0..len {
             if index > 0 {
                 out.push_text(COMMA);
@@ -99,7 +99,9 @@ pub(super) fn array_to_locale_string(
             let text = ops::to_string_id_value(vm, host, result)?;
             out.push_string(&vm.heap.strings, text);
         }
-        Ok(Value::from_string(out.finish(&mut vm.heap.strings)))
+        let (id, buf) = out.finish_pooled(&mut vm.heap.strings);
+        vm.scratch.put_bytes(buf);
+        Ok(Value::from_string(id))
     })();
     if entered {
         leave_active_join(vm);

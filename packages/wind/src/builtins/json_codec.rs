@@ -92,16 +92,21 @@ const HEX: &[u8; 16] = b"0123456789abcdef";
 pub(crate) fn type_error(message: &str) -> JsError {
     JsError::new(ErrorKind::TypeError, message)
 }
+#[derive(Default)]
+struct ParseScratch {
+    bytes: Vec<u8>,
+    units: Vec<u16>,
+}
 enum ParsedStr<'a> {
     Ascii(&'a [u8]),
-    OwnedAscii(Vec<u8>),
+    ScratchAscii,
     Plain(&'a str),
-    Units(Vec<u16>),
+    ScratchUnits,
 }
 #[rustfmt::skip]
 struct Parser<'a, 'b> {
     input: Option<&'a str>, bytes: &'a [u8], pos: usize,
-    heap: &'a mut Heap, atoms: &'a mut AtomTable,
+    heap: &'a mut Heap, atoms: &'a mut AtomTable, scratch: &'a mut ParseScratch,
     proto_obj: Option<ObjectId>, proto_arr: Option<ObjectId>,
     sources: Option<&'a mut JsonSources>, reject_proto: Option<Atom>,
     entries: Vec<(Atom, Value)>, entry_sources: Vec<(usize, String)>,
@@ -235,16 +240,18 @@ impl<'a, 'b> Parser<'a, 'b> {
             Some(_) => return Err(fault(
                 self.input_str(), "Bad control character in string literal", at)),
         }
-        if let Some(bytes) = self.parse_escaped_ascii(start, at) {
-            return Ok(ParsedStr::OwnedAscii(bytes));
+        if self.parse_escaped_ascii(start, at).is_some() {
+            return Ok(ParsedStr::ScratchAscii);
         }
-        let mut units = Vec::new();
+        let mut units = core::mem::take(&mut self.scratch.units);
+        units.clear();
         push_utf8_units(&self.input_str()[start..at], &mut units); self.pos = at;
         loop {
             let byte = self.bytes.get(self.pos).copied()
                 .ok_or_else(|| fault(self.input_str(), "Unterminated string", self.pos))?;
             match byte {
-                b'"' => { self.pos += 1; return Ok(ParsedStr::Units(units)); }
+                b'"' => { self.pos += 1; self.scratch.units = units;
+                    return Ok(ParsedStr::ScratchUnits); }
                 b'\\' => self.decode_escape(&mut units)?,
                 0..=0x1F => return Err(fault(
                     self.input_str(), "Bad control character in string literal", self.pos)),
@@ -256,16 +263,18 @@ impl<'a, 'b> Parser<'a, 'b> {
         }
     }
     #[rustfmt::skip]
-    fn parse_escaped_ascii(&mut self, start: usize, at: usize) -> Option<Vec<u8>> {
+    fn parse_escaped_ascii(&mut self, start: usize, at: usize) -> Option<()> {
         let prefix = self.bytes.get(start..at)?;
         if !prefix.is_ascii() { return None; }
-        let mut out = Vec::with_capacity(prefix.len() + 8);
+        let out = &mut self.scratch.bytes;
+        out.clear();
+        out.reserve(prefix.len() + 8);
         out.extend_from_slice(prefix);
         let mut pos = at;
         loop {
             let byte = *self.bytes.get(pos)?;
             let value = match byte {
-                b'"' => { self.pos = pos + 1; return Some(out); }
+                b'"' => { self.pos = pos + 1; return Some(()); }
                 b'\\' => {
                     pos += 1;
                     let escape = *self.bytes.get(pos)?;
@@ -313,33 +322,40 @@ impl<'a, 'b> Parser<'a, 'b> {
                 && (2..=7).contains(&bytes.len()) {
                 self.heap.strings.intern_short_ascii(bytes)
             } else { self.string_cache.intern_ascii(&mut self.heap.strings, bytes) },
-            ParsedStr::OwnedAscii(bytes) => if matches!(self.string_cache, StringCacheSlot::Off)
-                && (2..=7).contains(&bytes.len()) {
-                self.heap.strings.intern_short_ascii(&bytes)
-            } else { self.string_cache.intern_ascii(&mut self.heap.strings, &bytes) },
+            ParsedStr::ScratchAscii => {
+                let bytes = &self.scratch.bytes;
+                if matches!(self.string_cache, StringCacheSlot::Off)
+                    && (2..=7).contains(&bytes.len()) {
+                    self.heap.strings.intern_short_ascii(bytes)
+                } else {
+                    self.string_cache.intern_ascii(&mut self.heap.strings, bytes)
+                }
+            }
             ParsedStr::Plain(text) => {
                 if text.len() >= 128 * 1024 {
                     self.heap.ensure_room_below(text.len());
                 }
                 self.heap.strings.intern_name(text)
             }
-            ParsedStr::Units(units) => {
+            ParsedStr::ScratchUnits => {
+                let units = &self.scratch.units;
                 if units.len().saturating_mul(2) >= 128 * 1024 {
                     self.heap.ensure_room_below(units.len().saturating_mul(2));
                 }
-                self.heap.strings.intern_utf16(&units)
+                self.heap.strings.intern_utf16(units)
             }
         }; Ok(Value::from_string(id))
     }
     fn parse_key_atom(&mut self) -> Result<Atom, JsError> {
         let atom = match self.parse_string_parts()? {
             ParsedStr::Ascii(bytes) => self.atoms.intern(core::str::from_utf8(bytes).unwrap_or("")),
-            ParsedStr::OwnedAscii(bytes) => self
-                .atoms
-                .intern(core::str::from_utf8(&bytes).unwrap_or("")),
+            ParsedStr::ScratchAscii => {
+                let text = core::str::from_utf8(&self.scratch.bytes).unwrap_or("");
+                self.atoms.intern(text)
+            }
             ParsedStr::Plain(text) => self.atoms.intern(text),
-            ParsedStr::Units(units) => {
-                let text = crate::names::from_units(&units);
+            ParsedStr::ScratchUnits => {
+                let text = crate::names::from_units(&self.scratch.units);
                 self.atoms.intern(&text)
             }
         };
@@ -845,17 +861,26 @@ pub fn json_parse_into_heap(
     input: &str, heap: &mut Heap, atoms: &mut AtomTable,
     proto_obj: Option<ObjectId>, proto_arr: Option<ObjectId>,
 ) -> Result<Value, JsError> {
-    parse_impl(input, heap, atoms, proto_obj, proto_arr, None, None, CacheSlot::Owned(None))
+    let mut scratch = ParseScratch::default();
+    parse_impl(input, heap, atoms, proto_obj, proto_arr, None, None, CacheSlot::Owned(None),
+        &mut scratch)
 }
 /// Parses a JSON-shaped JS literal into `vm` using its shape cache, failing on any decoded
 /// `__proto__` key so callers fall back to the JS compiler for prototype-mutation semantics.
 #[rustfmt::skip]
 pub(crate) fn json_parse_js_literal(vm: &mut crate::vm::Vm, input: &str) -> Result<Value, JsError> {
     let (proto_obj, proto_arr) = (vm.intrinsics.object_proto, vm.intrinsics.array_proto);
+    let mut scratch = ParseScratch {
+        bytes: vm.scratch.take_bytes(),
+        units: vm.scratch.take_u16(),
+    };
     let (heap, atoms, cache) = vm.json_parse_parts();
     let proto_atom = atoms.intern("__proto__");
-    parse_impl(input, heap, atoms, proto_obj, proto_arr, None, Some(proto_atom),
-        CacheSlot::Borrowed(cache))
+    let result = parse_impl(input, heap, atoms, proto_obj, proto_arr, None, Some(proto_atom),
+        CacheSlot::Borrowed(cache), &mut scratch);
+    vm.scratch.put_bytes(core::mem::take(&mut scratch.bytes));
+    vm.scratch.put_u16(core::mem::take(&mut scratch.units));
+    result
 }
 #[optimize(size)]
 #[rustfmt::skip]
@@ -877,8 +902,9 @@ fn parse_string_impl(
     heap.roots.push(Value::from_string(id));
     heap.ensure_parse_text_room(id);
     let taken = heap.strings.take_parse_text(id);
+    let mut scratch = ParseScratch::default();
     let result = parse_impl(taken.as_str(), heap, atoms, proto_obj, proto_arr, sources, None,
-        CacheSlot::Owned(None));
+        CacheSlot::Owned(None), &mut scratch);
     heap.strings.restore_parse_text(taken);
     heap.roots.pop_frame(base);
     result
@@ -888,6 +914,10 @@ fn parse_string_impl(
 pub(crate) fn json_parse_string_vm(
     vm: &mut crate::vm::Vm, id: StringId,
 ) -> Result<Value, JsError> {
+    let mut scratch = ParseScratch {
+        bytes: vm.scratch.take_bytes(),
+        units: vm.scratch.take_u16(),
+    };
     let (object_proto, array_proto) = (vm.intrinsics.object_proto, vm.intrinsics.array_proto);
     let short_bytes = if !id.is_gc_managed() {
         vm.heap.strings.text(id).and_then(|t| match t {
@@ -900,22 +930,26 @@ pub(crate) fn json_parse_string_vm(
             _ => data.ascii_bytes().filter(|bytes| bytes.len() <= 128),
         })
     };
-    if let Some(src) = short_bytes {
+    let result = if let Some(src) = short_bytes {
         let mut buf = [0u8; 128]; let len = src.len(); buf[..len].copy_from_slice(src);
         let base = if cfg!(feature = "gc_zeal") { vm.enter_roots() } else { 0 };
         let (heap, atoms, cache) = vm.json_parse_parts();
         let result = parse_bytes_impl(None, &buf[..len], heap, atoms, object_proto, array_proto,
-            None, None, CacheSlot::Borrowed(cache));
+            None, None, CacheSlot::Borrowed(cache), &mut scratch);
         if cfg!(feature = "gc_zeal") { vm.exit_roots(base); }
-        return result;
-    }
-    let base = vm.enter_roots();
-    vm.root_temp(Value::from_string(id));
-    vm.heap.ensure_parse_text_room(id); let taken = vm.heap.strings.take_parse_text(id);
-    let (heap, atoms, cache) = vm.json_parse_parts();
-    let result = parse_impl(taken.as_str(), heap, atoms, object_proto,
-        array_proto, None, None, CacheSlot::Borrowed(cache));
-    heap.strings.restore_parse_text(taken); vm.exit_roots(base); result
+        result
+    } else {
+        let base = vm.enter_roots();
+        vm.root_temp(Value::from_string(id));
+        vm.heap.ensure_parse_text_room(id); let taken = vm.heap.strings.take_parse_text(id);
+        let (heap, atoms, cache) = vm.json_parse_parts();
+        let result = parse_impl(taken.as_str(), heap, atoms, object_proto,
+            array_proto, None, None, CacheSlot::Borrowed(cache), &mut scratch);
+        heap.strings.restore_parse_text(taken); vm.exit_roots(base); result
+    };
+    vm.scratch.put_bytes(core::mem::take(&mut scratch.bytes));
+    vm.scratch.put_u16(core::mem::take(&mut scratch.units));
+    result
 }
 #[optimize(size)]
 #[rustfmt::skip]
@@ -928,8 +962,9 @@ pub(crate) fn validate_json_primitive_impl(input: &str) -> Result<(), JsError> {
         return Err(JsError::new(ErrorKind::SyntaxError, "JSON.rawJSON requires a primitive value"));
     }
     let mut heap = Heap::new(); let mut atoms = AtomTable::new();
+    let mut scratch = ParseScratch::default();
     let _ = parse_impl(input, &mut heap, &mut atoms, None, None, None, None,
-        CacheSlot::Owned(None))?;
+        CacheSlot::Owned(None), &mut scratch)?;
     Ok(())
 }
 
@@ -939,9 +974,10 @@ fn parse_impl<'b>(
     input: &str, heap: &mut Heap, atoms: &mut AtomTable,
     proto_obj: Option<ObjectId>, proto_arr: Option<ObjectId>,
     sources: Option<&mut JsonSources>, reject_proto: Option<Atom>, shape_cache: CacheSlot<'b>,
+    scratch: &mut ParseScratch,
 ) -> Result<Value, JsError> {
     parse_bytes_impl(Some(input), input.as_bytes(), heap, atoms, proto_obj, proto_arr,
-        sources, reject_proto, shape_cache)
+        sources, reject_proto, shape_cache, scratch)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -950,10 +986,11 @@ fn parse_bytes_impl<'a, 'b>(
     input: Option<&'a str>, bytes: &'a [u8], heap: &mut Heap, atoms: &mut AtomTable,
     proto_obj: Option<ObjectId>, proto_arr: Option<ObjectId>,
     sources: Option<&mut JsonSources>, reject_proto: Option<Atom>, shape_cache: CacheSlot<'b>,
+    scratch: &mut ParseScratch,
 ) -> Result<Value, JsError> {
     let base = if cfg!(feature = "gc_zeal") { heap.roots.push_frame() } else { 0 };
     let mut parser = Parser {
-        input, bytes, pos: 0, heap, atoms, proto_obj, proto_arr, sources, reject_proto,
+        input, bytes, pos: 0, heap, atoms, scratch, proto_obj, proto_arr, sources, reject_proto,
         entries: Vec::new(), entry_sources: Vec::new(), array_values: Vec::new(),
         shape_cache, string_cache: StringCacheSlot::for_input(bytes.len()), objects_seen: 0,
     };

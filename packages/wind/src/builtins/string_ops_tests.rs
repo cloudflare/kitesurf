@@ -496,3 +496,50 @@ fn normalize_and_case_enforce_string_limit() {
     let fitted = case_with_limit(&mut heap, sharp, true, 8).expect("fits");
     assert_eq!(t(&heap, fitted), "SSSSSSSS");
 }
+
+#[test]
+fn streaming_rope_checks_do_not_flatten() {
+    let mut heap = Heap::new();
+    let leaf = heap.strings.intern_latin1(b"ab");
+    let mut rope = leaf;
+    for _ in 1..40 {
+        rope = heap.strings.rope(rope, leaf);
+    }
+    let needle = heap.strings.intern_latin1(b"abab");
+    let is_rope = |heap: &Heap, id| {
+        matches!(
+            heap.strings.get(id),
+            Some(crate::string::JsStringData::Rope { .. })
+        )
+    };
+    assert!(starts_with(&mut heap, rope, needle, 0));
+    assert!(starts_with(&mut heap, rope, needle, 2));
+    assert!(!starts_with(&mut heap, rope, needle, 1));
+    assert!(ends_with(&mut heap, rope, needle, 80));
+    assert!(!ends_with(&mut heap, rope, needle, 79));
+    assert!(is_rope(&heap, rope));
+    let out = normalize(&mut heap, rope, Nfc).expect("ascii rope");
+    assert_eq!(out, rope);
+    assert!(is_rope(&heap, rope));
+    let lower = to_lower_case(&mut heap, rope).expect("lower");
+    assert_eq!(lower, rope);
+    assert!(is_rope(&heap, rope));
+}
+
+#[test]
+fn huge_non_ascii_rope_normalize_reports_range_error() {
+    let mut heap = Heap::new();
+    let leaf = heap.strings.intern_latin1(b"\xE9");
+    let mut rope = leaf;
+    for _ in 0..28 {
+        rope = heap.strings.try_rope(rope, rope).expect("rope grows");
+    }
+    assert_eq!(heap.strings.len(rope), crate::string::MAX_STRING_UNITS);
+    let error = normalize(&mut heap, rope, Nfc).expect_err("too large to flatten");
+    assert_eq!(error.kind, ErrorKind::RangeError);
+    assert_eq!(error.message, "Invalid string length");
+    assert!(matches!(
+        heap.strings.get(rope),
+        Some(crate::string::JsStringData::Rope { .. })
+    ));
+}

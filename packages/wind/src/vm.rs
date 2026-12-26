@@ -363,6 +363,7 @@ pub struct Vm {
     pub(crate) lazy_compiled_bytes: u64,
     // Raw BigInt limbs for long division, not GC roots.
     pub(crate) bigint_scratch: crate::builtins::bigint_div::DivisionScratch,
+    pub(crate) scratch: ScratchPool,
     pub(crate) active_sort: Option<Box<crate::builtins::sort::machine::ActiveSort>>,
     pub(crate) active_replace: Option<Box<crate::vm::call::ActiveReplace>>,
     pub(crate) active_revive: Option<Box<crate::vm::call::ActiveRevive>>,
@@ -440,6 +441,46 @@ pub struct Vm {
     pub(crate) has_dynamic_binding: bool,
 }
 
+const SCRATCH_KEEP_BYTES: usize = 64 * 1024;
+
+/// Reusable temporary buffers owned by the VM. Callers `mem::take` one before use, so a
+/// re-entrant JS call gets a fresh buffer instead of aliasing the active one.
+#[derive(Default)]
+pub(crate) struct ScratchPool {
+    bytes: Vec<u8>,
+    u16s: Vec<u16>,
+}
+
+impl ScratchPool {
+    pub(crate) fn take_bytes(&mut self) -> Vec<u8> {
+        core::mem::take(&mut self.bytes)
+    }
+
+    pub(crate) fn put_bytes(&mut self, mut value: Vec<u8>) {
+        if value.capacity() > SCRATCH_KEEP_BYTES {
+            return;
+        }
+        value.clear();
+        if value.capacity() > self.bytes.capacity() {
+            self.bytes = value;
+        }
+    }
+
+    pub(crate) fn take_u16(&mut self) -> Vec<u16> {
+        core::mem::take(&mut self.u16s)
+    }
+
+    pub(crate) fn put_u16(&mut self, mut value: Vec<u16>) {
+        if value.capacity().saturating_mul(2) > SCRATCH_KEEP_BYTES {
+            return;
+        }
+        value.clear();
+        if value.capacity() > self.u16s.capacity() {
+            self.u16s = value;
+        }
+    }
+}
+
 impl Default for Vm {
     fn default() -> Self {
         Self::new()
@@ -463,6 +504,7 @@ impl Vm {
             lazy_compiled: 0,
             lazy_compiled_bytes: 0,
             bigint_scratch: crate::builtins::bigint_div::DivisionScratch::default(),
+            scratch: ScratchPool::default(),
             active_sort: None,
             active_replace: None,
             active_revive: None,

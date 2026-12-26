@@ -227,7 +227,17 @@ fn compile_script_with(
         ..Default::default()
     };
     vm.heap.ensure_parse_room(source.len());
-    let program = crate::parser::parse_script_rules(source, &mut vm.atoms, false, rules)?;
+    let (arena, mut lazy_refs) = vm.chunks.take_parser_scratch(source.len());
+    let program = crate::parser::parse_script_rules_with_scratch(
+        source,
+        &mut vm.atoms,
+        false,
+        rules,
+        arena,
+        &mut lazy_refs,
+    );
+    vm.chunks.return_lazy_refs(lazy_refs);
+    let program = program?;
     with_vm_store(vm, |vm, store| {
         store.proposals = vm.proposals;
         let script = store.reserve_script(source.len());
@@ -240,7 +250,7 @@ fn compile_script_with(
             store,
             script,
         );
-        drop(program);
+        vm.chunks.return_ast_arena(program.arena);
         let result = pending.and_then(|pending| {
             crate::compiler::buffers::finalize_detached(pending, &mut vm.heap, &mut vm.chunks)
                 .map_err(PError::into_inner)
@@ -282,7 +292,7 @@ pub(crate) fn compile_function_program(
         &mut store,
         script,
     );
-    drop(program);
+    vm.chunks.return_ast_arena(program.arena);
     if result.is_ok() {
         let sid = vm.chunks.add_source(first, source);
         store.set_script_chunk_source(script, sid);
@@ -365,6 +375,7 @@ pub(crate) fn compile_lazy_entry(
         source_text: None,
     };
     let is_ctor = chunk_flags & (ChunkFlags::CONSTRUCTOR | ChunkFlags::DERIVED_CTOR) != 0;
+    let arena = chunks.take_ast_arena(source.len());
     let (parsed, delta) = match kind {
         FunctionKind::Method => {
             let params_off = method_params_offset(source)
@@ -399,9 +410,10 @@ pub(crate) fn compile_lazy_entry(
                 let delta = i64::from(start_u32) + i64::from(params_off as u32) - header_len as i64;
                 (wrapped, delta)
             };
-            let parsed =
-                crate::parser::preparse::parse_lazy_entry_rules(&wrapped, atoms, strict, rules)
-                    .map_err(|error| shift_error(error, delta))?;
+            let parsed = crate::parser::preparse::parse_lazy_entry_rules_with_scratch(
+                &wrapped, atoms, strict, rules, arena,
+            )
+            .map_err(|error| shift_error(error, delta))?;
             (parsed, delta)
         }
         _ => {
@@ -412,13 +424,16 @@ pub(crate) fn compile_lazy_entry(
             };
             let delta = i64::from(start_u32) - i64::from(origin_offset);
             let parsed = if origin_offset == 0 {
-                crate::parser::preparse::parse_lazy_entry_rules(source, atoms, strict, rules)
+                crate::parser::preparse::parse_lazy_entry_rules_with_scratch(
+                    source, atoms, strict, rules, arena,
+                )
             } else {
-                crate::parser::preparse::parse_lazy_entry_rules(
+                crate::parser::preparse::parse_lazy_entry_rules_with_scratch(
                     &format!("({source})"),
                     atoms,
                     strict,
                     rules,
+                    arena,
                 )
             }
             .map_err(|error| shift_error(error, delta))?;
@@ -474,8 +489,8 @@ pub(crate) fn compile_lazy_entry(
             result
         },
     );
+    chunks.return_ast_arena(parsed.arena);
     let pending = result.map_err(|error| shift_error(error.into_inner(), delta))?;
-    drop(parsed);
     let chunk_id = crate::compiler::buffers::finalize_detached(pending, heap, chunks)
         .map_err(|error| shift_error(error.into_inner(), delta))?;
     if let Some(body) = chunks
@@ -495,6 +510,7 @@ pub(crate) fn compile_lazy_entry(
             Span::new(start_u32, end_u32),
         )
         .map_err(PError::into_inner)?;
+        #[cfg(any(debug_assertions, test))]
         if let Some(body) = chunks.get(chunk_id).and_then(|c| c.as_resident()) {
             crate::compiler::verify::verify_chunk_inner(body).map_err(PError::into_inner)?;
         }

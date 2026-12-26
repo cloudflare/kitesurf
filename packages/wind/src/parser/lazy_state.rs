@@ -132,7 +132,7 @@ impl<'a> Parser<'a> {
                 span,
             ));
         }
-        atoms.reserve(source.len() / 256);
+        atoms.reserve(source.len() / 4096);
         let mut lexer = if is_module {
             Lexer::new_module(source)
         } else {

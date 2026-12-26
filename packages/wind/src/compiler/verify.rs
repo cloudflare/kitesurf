@@ -653,6 +653,7 @@ pub fn verify_chunk(body: &ChunkBody) -> Result<(), CoreError> {
     verify_chunk_checked(body, true).map_err(JsError::into_inner)
 }
 
+#[cfg(any(debug_assertions, test))]
 pub(crate) fn verify_chunk_inner(body: &ChunkBody) -> Result<(), JsError> {
     verify_chunk_checked(body, false)
 }

@@ -201,14 +201,15 @@ fn compile_dynamic_function(
     if lazy {
         return crate::compiler::lazy_store::compile_function_program(vm, program, fn_id, source);
     }
-    let chunk = crate::compiler::compile_function_chunk(
+    let compiled = crate::compiler::compile_function_chunk(
         &program,
         fn_id,
         &mut vm.heap,
         &mut vm.atoms,
         &mut vm.chunks,
-    )?;
+    );
     vm.chunks.return_ast_arena(program.arena);
+    let chunk = compiled?;
     vm.chunks.add_source(first, source);
     let bytes = vm.chunks.page_bytes();
     vm.heap.external.set_code_bytes(bytes);

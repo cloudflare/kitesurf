@@ -60,14 +60,15 @@ fn evaluate(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: &str, is_late: bo
         );
         vm.chunks.return_lazy_refs(lazy_refs);
         let program = parsed?;
-        let chunk = crate::compiler::compile_script(
+        let compiled = crate::compiler::compile_script(
             &program,
             &mut vm.heap,
             &mut vm.atoms,
             &mut vm.chunks,
             false,
-        )?;
+        );
         vm.chunks.return_ast_arena(program.arena);
+        let chunk = compiled?;
         vm.attach_source(first, source);
         chunk
     };

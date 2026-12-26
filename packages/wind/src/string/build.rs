@@ -87,6 +87,17 @@ impl TextBuilder {
         }
     }
 
+    pub(crate) fn from_pooled(bytes: Vec<u8>) -> Self {
+        debug_assert!(bytes.is_empty());
+        Self {
+            buf: [0; STAGING],
+            buf_len: 0,
+            ascii: true,
+            units: Units::Latin1(bytes),
+            chunks: None,
+        }
+    }
+
     pub(crate) fn try_reserve(&mut self, more: usize) -> bool {
         if self.len().saturating_add(more) > super::MAX_STRING_UNITS as usize {
             return false;
@@ -373,6 +384,47 @@ impl TextBuilder {
             }
             Units::Utf16(units) => units.truncate(len),
         }
+    }
+
+    /// Like `finish`, but copies the result into the arena and returns the emptied buffer.
+    pub(crate) fn finish_pooled(mut self, strings: &mut StringArena) -> (StringId, Vec<u8>) {
+        let prev = core::mem::replace(&mut self.units, Units::Latin1(Vec::new()));
+        let mut out = match prev {
+            Units::Latin1(out) => out,
+            Units::Utf16(units) => return (strings.intern_utf16(&units), Vec::new()),
+        };
+        if self.chunks.is_some() {
+            let tail = usize::from(self.buf_len);
+            if tail > 0 {
+                let slice = &self.buf[..tail];
+                if out.len() + tail <= out.capacity() {
+                    out.extend_from_slice(slice);
+                } else {
+                    chunks::push_latin1_grow(&mut self.chunks, &mut out, slice);
+                }
+            }
+            let state = self.chunks.take().expect("chunks");
+            return (
+                chunks::finish_latin1_chunks(strings, state, out, self.ascii),
+                Vec::new(),
+            );
+        }
+        let tail = usize::from(self.buf_len);
+        if tail > 0 {
+            out.extend_from_slice(&self.buf[..tail]);
+        }
+        if out.len() > 4096 {
+            self.units = Units::Latin1(out);
+            self.buf_len = 0;
+            return (self.finish(strings), Vec::new());
+        }
+        let id = if self.ascii {
+            strings.intern_known_ascii(&out)
+        } else {
+            strings.intern_latin1(&out)
+        };
+        out.clear();
+        (id, out)
     }
 
     pub(crate) fn finish(mut self, strings: &mut StringArena) -> StringId {

@@ -89,6 +89,12 @@ impl StringPool {
             + reset_vec(&mut self.utf16, 32 * 1024)
     }
 
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.strs.capacity() * core::mem::size_of::<StrSpan>()
+            + self.ascii.capacity()
+            + self.utf16.capacity() * core::mem::size_of::<u16>()
+    }
+
     pub(super) fn drop_lists(&mut self) {
         self.strs = Vec::new();
         self.ascii = Vec::new();

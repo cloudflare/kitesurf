@@ -355,8 +355,19 @@ pub(super) fn parse_script_inner(
     rules: EvalRules,
     nested: bool,
 ) -> PResult<Program> {
+    parse_script_inner_with_scratch(source, atoms, strict, rules, nested, None)
+}
+
+pub(super) fn parse_script_inner_with_scratch(
+    source: &str,
+    atoms: &mut AtomTable,
+    strict: bool,
+    rules: EvalRules,
+    nested: bool,
+    arena: Option<AstArena>,
+) -> PResult<Program> {
     let _nesting = crate::nesting::start();
-    let mut parser = Parser::new(source, atoms, strict, rules.is_module)?;
+    let mut parser = Parser::new_with_scratch(source, atoms, strict, rules.is_module, arena, None)?;
     parser.ctx.allow_super = rules.allow_super;
     parser.ctx.allow_super_call = rules.allow_super_call;
     parser.ctx.in_function = rules.allow_new_target || rules.class_init;

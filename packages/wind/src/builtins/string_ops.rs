@@ -9,6 +9,7 @@ compile_error!("String normalization needs local-unicode-normalize or host-deleg
 
 #[cfg(feature = "local-unicode-normalize")]
 use std::borrow::Cow;
+use std::ops::ControlFlow;
 #[cfg(feature = "local-unicode-normalize")]
 use icu_normalizer::{ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed};
 use icu_properties::props::{CaseIgnorable, Cased};
@@ -294,8 +295,8 @@ fn rfind_units_kmp(hay: &[u16], needle: &[u16], start: usize) -> Option<usize> {
     }
     None
 }
-fn equals_at(heap: &mut Heap, hay: StringId, needle: StringId, start: usize) -> bool {
-    match heap.strings.read_pair(hay, needle) {
+fn equals_text_at(hay: Text<'_>, pat: Text<'_>, start: usize) -> bool {
+    match (hay, pat) {
         (Text::Latin1(hay), Text::Latin1(pat)) => hay[start..start + pat.len()] == *pat,
         (Text::Wide(wide), Text::Latin1(pat)) => wide.eq_latin1(start, pat),
         (Text::Wide(wide), Text::Utf16(pat)) => wide.eq_utf16(start, pat),
@@ -304,6 +305,21 @@ fn equals_at(heap: &mut Heap, hay: StringId, needle: StringId, start: usize) -> 
             hay[start..start + pat.len()] == pat[..]
         }
     }
+}
+fn equals_at(heap: &mut Heap, hay: StringId, needle: StringId, start: usize) -> bool {
+    if let (Some(hay), Some(pat)) = (heap.strings.text(hay), heap.strings.text(needle)) {
+        return equals_text_at(hay, pat, start);
+    }
+    let needle_len = heap.strings.len(needle);
+    let begin = start as u32;
+    let mut left = crate::string::ChunkCursor::new(
+        &heap.strings,
+        hay,
+        begin,
+        begin.saturating_add(needle_len),
+    );
+    let mut right = crate::string::ChunkCursor::new(&heap.strings, needle, 0, needle_len);
+    left.eq_units(&mut right)
 }
 fn search_pair(
     heap: &mut Heap,
@@ -610,13 +626,37 @@ fn latin1_case_map(bytes: &[u8], to_upper: bool, limit: usize) -> JsResult<Vec<u
     Ok(out)
 }
 
+fn ascii_case_unchanged(heap: &Heap, id: StringId, to_upper: bool) -> bool {
+    let mut unchanged = true;
+    let _ = heap.strings.for_each_chunk(id, true, |text| {
+        let scan = match text {
+            Text::Latin1(bytes) => ascii_case_scan(bytes, to_upper),
+            Text::Utf16(_) | Text::Wide(_) => None,
+        };
+        if matches!(scan, Some(false)) {
+            ControlFlow::Continue(())
+        } else {
+            unchanged = false;
+            ControlFlow::Break(())
+        }
+    });
+    unchanged
+}
+
 fn case_with_limit(
     heap: &mut Heap,
     id: StringId,
     to_upper: bool,
     limit: usize,
 ) -> JsResult<StringId> {
-    let text = heap.strings.read(id);
+    if heap.strings.text(id).is_none()
+        && heap.strings.is_ascii(id)
+        && ascii_case_unchanged(heap, id, to_upper)
+    {
+        check_string_limit(heap.strings.len(id) as usize, limit)?;
+        return Ok(id);
+    }
+    let text = heap.strings.try_read(id)?;
     if let Text::Latin1(bytes) = text {
         if let Some(mapped) = case_ascii_short(bytes, to_upper) {
             return Ok(match mapped {
@@ -713,7 +753,11 @@ fn normalize_with_limit(
     form: NormalizationForm,
     limit: usize,
 ) -> JsResult<StringId> {
-    let text = heap.strings.read(id);
+    if heap.strings.is_ascii(id) {
+        check_string_limit(heap.strings.len(id) as usize, limit)?;
+        return Ok(id);
+    }
+    let text = heap.strings.try_read(id)?;
     if matches!(text, Text::Latin1(bytes) if bytes.is_ascii()) {
         check_string_limit(text.len(), limit)?;
         return Ok(id);

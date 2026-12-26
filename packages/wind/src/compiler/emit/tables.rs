@@ -11,6 +11,7 @@ use crate::compiler::buffers::BufferPool;
 use crate::compiler::bytecode::entry;
 use crate::compiler::bytecode::{ChunkBody, ChunkFlags, ExceptionHandler};
 use crate::compiler::scope::ScopeFrame;
+#[cfg(any(debug_assertions, test))]
 use crate::compiler::verify::verify_chunk_inner;
 use crate::error::ErrorKind;
 use crate::parser::LazyRefs;
@@ -532,6 +533,7 @@ impl super::Compiler<'_> {
         if f.steps_before_jump {
             crate::compiler::verify::fuse_superinstructions(&mut body, &mut self.scratch_jump);
         }
+        #[cfg(any(debug_assertions, test))]
         verify_chunk_inner(&body)?;
         debug_assert_eq!(entry::scan_code(&body.code), Some(f.scan_bits));
         body.flags.0 |= entry::flags_from_scan(f.scan_bits);

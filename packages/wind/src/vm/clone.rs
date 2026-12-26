@@ -25,6 +25,7 @@ impl Clone for Vm {
             lazy_compiled: self.lazy_compiled,
             lazy_compiled_bytes: self.lazy_compiled_bytes,
             bigint_scratch: self.bigint_scratch.clone(),
+            scratch: super::ScratchPool::default(),
             active_sort: None,
             active_replace: None,
             active_revive: None,
