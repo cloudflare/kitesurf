@@ -533,6 +533,9 @@ fn s_norm(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> 
 fn s_pad(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], at_start: bool) -> R<Value> {
     with_string(vm, host, this, true, |vm, host, id| {
         let target = to_length(vm, host, arg(args, 0))? as i64;
+        if target <= i64::from(vm.heap.strings.len(id)) {
+            return Ok(Value::from_string(id));
+        }
         let value = arg(args, 1);
         let fill = if value.is_undefined() {
             vm.heap.strings.intern_latin1(b" ")
@@ -541,10 +544,7 @@ fn s_pad(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], at_start: boo
         } else {
             to_str(vm, host, value)?
         };
-        if target > i64::from(vm.heap.strings.len(id))
-            && target <= i64::from(u32::MAX)
-            && !vm.heap.strings.is_empty(fill)
-        {
+        if target <= i64::from(u32::MAX) && !vm.heap.strings.is_empty(fill) {
             vm.charge_work(target as u64)?;
         }
         let result = if at_start {
