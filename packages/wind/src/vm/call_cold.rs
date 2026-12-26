@@ -688,7 +688,8 @@ fn construct_closure(
         chunk = closure_chunk_of(vm, callee)?;
     }
     let header = vm.heap.header(callee);
-    let dynamic_ctor = header.flags & crate::heap::FLAG_DYNAMIC_CTOR != 0;
+    let dynamic = crate::heap::FLAG_DYNAMIC_CTOR;
+    let dynamic_ctor = header.flags & (dynamic | crate::builtins::function::FLAG_BOUND) == dynamic;
     if vm.frames.len() >= MAX_CALL_DEPTH {
         return Err(JsError::new(
             ErrorKind::RangeError,

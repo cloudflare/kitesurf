@@ -7,7 +7,7 @@
 
 use crate::builtins::function::{FLAG_BOUND, FLAG_BOUND_ARGS};
 use crate::compiler::bytecode::Entry;
-use crate::heap::{ElementsKind, FLAG_CTOR, ObjectKind};
+use crate::heap::{ElementsKind, FLAG_CTOR, FLAG_INLINE_UPVALS, ObjectKind};
 use crate::value::{ChunkId, ElementsId, ObjectId, ShapeId, Value};
 
 use super::super::Vm;
@@ -43,7 +43,8 @@ fn try_forward_method(
     {
         return None;
     }
-    let site = u64::from(a) | (u64::from(argc) << 8) | (u64::from(resume_pc) << 32);
+    let marks = u64::from((word as u16) & FLAG_INLINE_UPVALS) << 16;
+    let site = u64::from(a) | (u64::from(argc) << 8) | marks | (u64::from(resume_pc) << 32);
     if is_call {
         push_fn_call_fast(vm, recv_id.raw(), payload, site).into_option()
     } else {
@@ -110,7 +111,7 @@ pub(crate) fn push_closure_fast<const METHOD: bool>(
             None => FastCall::Other(0),
         };
     }
-    let Some(target) = target_cached(vm, callee, index, chunk) else {
+    let Some(target) = target_cached(vm, callee, index, chunk, marks) else {
         return FastCall::Other(0);
     };
     let site = CallSite {
@@ -156,14 +157,13 @@ fn push_fn_call_fast_body(vm: &mut Vm, target_raw: u32, payload: u64, site: u64)
     let a = site as u8;
     let argc = (site >> 8) as u8;
     let resume_pc = (site >> 32) as u32;
-    let Some(target_id) = ObjectId::from_raw(target_raw) else {
+    let Some(id) = ObjectId::from_raw(target_raw) else {
         return PackedResume::NONE;
     };
     let Some(chunk) = core::num::NonZeroU32::new((payload >> 32) as u32).map(ChunkId::new) else {
         return PackedResume::NONE;
     };
-    let limit = vm.heap.call_limit();
-    let depth = vm.frames.len();
+    let (limit, depth) = (vm.heap.call_limit(), vm.frames.len());
     let Some(caller) = vm.frames.last() else {
         return PackedResume::NONE;
     };
@@ -194,7 +194,7 @@ fn push_fn_call_fast_body(vm: &mut Vm, target_raw: u32, payload: u64, site: u64)
         }
         _ => return PackedResume::NONE,
     };
-    let Some(target) = target_cached(vm, target_id, payload as u32, chunk) else {
+    let Some(target) = target_cached(vm, id, payload as u32, chunk, (site >> 16) as u16) else {
         return PackedResume::NONE;
     };
     let Some(this) = bound_this(vm, target.entry, this) else {
@@ -239,7 +239,7 @@ pub(super) fn resolve_bound_callee(
     if marks & (FLAG_CTOR | FLAG_BOUND) != 0 {
         return None;
     }
-    let target = target_cached(vm, target_id, target_index, chunk)?;
+    let target = target_cached(vm, target_id, target_index, chunk, marks)?;
     if target.entry.has(Entry::ASYNC_SYNC) {
         return None;
     }
@@ -360,7 +360,7 @@ pub(super) fn push_call_more(
     if marks & (FLAG_CTOR | FLAG_BOUND) != 0 {
         return false;
     }
-    let Some(target) = target_cached(vm, target_id, target_index, chunk) else {
+    let Some(target) = target_cached(vm, target_id, target_index, chunk, marks) else {
         return false;
     };
     if target.entry.has(Entry::ASYNC_SYNC) {
@@ -405,14 +405,13 @@ fn push_apply_fast_body(vm: &mut Vm, target_raw: u32, payload: u64, site: u64) -
     let a = site as u8;
     let argc = (site >> 8) as u8;
     let resume_pc = (site >> 32) as u32;
-    let Some(target_id) = ObjectId::from_raw(target_raw) else {
+    let Some(id) = ObjectId::from_raw(target_raw) else {
         return PackedResume::NONE;
     };
     let Some(chunk) = core::num::NonZeroU32::new((payload >> 32) as u32).map(ChunkId::new) else {
         return PackedResume::NONE;
     };
-    let limit = vm.heap.call_limit();
-    let depth = vm.frames.len();
+    let (limit, depth) = (vm.heap.call_limit(), vm.frames.len());
     let Some(caller) = vm.frames.last() else {
         return PackedResume::NONE;
     };
@@ -436,7 +435,7 @@ fn push_apply_fast_body(vm: &mut Vm, target_raw: u32, payload: u64, site: u64) -
             (this, list)
         }
     };
-    let Some(target) = target_cached(vm, target_id, payload as u32, chunk) else {
+    let Some(target) = target_cached(vm, id, payload as u32, chunk, (site >> 16) as u16) else {
         return PackedResume::NONE;
     };
     if target.entry.has(Entry::ASYNC_SYNC) {
@@ -615,8 +614,8 @@ pub(crate) fn push_call(
     if marks & (FLAG_CTOR | FLAG_BOUND) != 0 {
         return None;
     }
-    let target = target_cached(vm, callee, index, chunk)
-        .or_else(|| find(vm, callee, index, chunk, Entry::CALLS | Entry::ASYNC_SYNC))?;
+    let target = target_cached(vm, callee, index, chunk, marks)
+        .or_else(|| find(vm, callee, index, chunk, marks, super::start::CALL_WAYS))?;
     push_target::<false>(vm, &target, site)
 }
 
@@ -660,13 +659,14 @@ pub(super) fn push_known(
     callee: ObjectId,
     index: u32,
     chunk: ChunkId,
+    marks: u16,
     site: CallSite,
 ) -> Option<CallFrame> {
     if vm.frames.len() >= vm.top_frame()?.call_depth(limit) {
         return None;
     }
-    let target = target_cached(vm, callee, index, chunk)
-        .or_else(|| find(vm, callee, index, chunk, Entry::CALLS | Entry::ASYNC_SYNC))?;
+    let target = target_cached(vm, callee, index, chunk, marks)
+        .or_else(|| find(vm, callee, index, chunk, marks, super::start::CALL_WAYS))?;
     push_target::<false>(vm, &target, site)
 }
 

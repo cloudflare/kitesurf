@@ -36,6 +36,7 @@ pub(super) enum Target {
         id: ObjectId,
         index: u32,
         chunk: ChunkId,
+        marks: u16,
     },
     Native(Native),
     Other(ObjectId),
@@ -424,9 +425,12 @@ pub(crate) fn apply_arguments(
         argc = site.argc;
         let limit = vm.heap.call_limit();
         let pushed = match target {
-            Target::Closure { id, index, chunk } => {
-                push_known(vm, limit, id, index, chunk, site).is_some()
-            }
+            Target::Closure {
+                id,
+                index,
+                chunk,
+                marks,
+            } => push_known(vm, limit, id, index, chunk, marks, site).is_some(),
             other => push_call(vm, limit, other.id(), site).is_some(),
         };
         if pushed {
@@ -529,6 +533,7 @@ fn target_of_id(vm: &Vm, id: ObjectId) -> Option<Target> {
             id,
             index: payload as u32,
             chunk: ChunkId::new(raw),
+            marks: flags,
         });
     }
     if kind == ObjectKind::NativeFn as u8 {

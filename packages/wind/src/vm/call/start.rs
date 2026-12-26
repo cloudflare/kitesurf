@@ -22,6 +22,8 @@ use super::leave::PackedResume;
 /// have to compare two numbers and nothing else.
 const ROOM: usize = 1024;
 
+pub(super) const CALL_WAYS: u64 = Entry::CALLS | Entry::ASYNC_SYNC;
+
 /// A function that can run, in the way its frame remembers it.
 #[derive(Clone, Copy)]
 pub(crate) struct Target {
@@ -195,6 +197,19 @@ fn load_for_entry(vm: &mut Vm, chunk: ChunkId, flags: u64) {
     }
 }
 
+#[inline(always)]
+fn closure_upval_list(
+    heap: &crate::heap::Heap,
+    index: u32,
+    marks: u16,
+) -> Option<crate::heap::UpvalListId> {
+    if marks & crate::heap::FLAG_INLINE_UPVALS != 0 {
+        crate::heap::UpvalListId::from_raw(index)
+    } else {
+        Some(heap.closures.get_raw(index)?.upvalues)
+    }
+}
+
 /// Looks up what a frame needs. `flags` are those of `Entry`, one of which the code must have,
 /// and `index` is where the closure has its data.
 #[inline(always)]
@@ -203,6 +218,7 @@ pub(super) fn find(
     closure: ObjectId,
     index: u32,
     chunk: ChunkId,
+    marks: u16,
     flags: u64,
 ) -> Option<Target> {
     let parts = |(entry, body): (Entry, &ChunkBody)| {
@@ -219,10 +235,8 @@ pub(super) fn find(
     };
     let (mut upvals, mut upvals_len) = (0, 0);
     if entry.has(Entry::CAPTURES) {
-        let captured = vm
-            .heap
-            .upval_lists
-            .slice(vm.heap.closures.get_raw(index)?.upvalues);
+        let list = closure_upval_list(&vm.heap, index, marks)?;
+        let captured = vm.heap.upval_lists.slice(list);
         upvals = captured.as_ptr().expose_provenance();
         upvals_len = captured.len() as u32;
     }
@@ -243,14 +257,13 @@ pub(super) fn target_cached(
     closure: ObjectId,
     index: u32,
     chunk: ChunkId,
+    marks: u16,
 ) -> Option<Target> {
     let cached = super::cache::lookup(&mut vm.chunks, &mut vm.call_cache, chunk)?;
     let (mut upvals, mut upvals_len) = (0, 0);
     if cached.entry.has(Entry::CAPTURES) {
-        let captured = vm
-            .heap
-            .upval_lists
-            .slice(vm.heap.closures.get_raw(index)?.upvalues);
+        let list = closure_upval_list(&vm.heap, index, marks)?;
+        let captured = vm.heap.upval_lists.slice(list);
         upvals = captured.as_ptr().expose_provenance();
         upvals_len = captured.len() as u32;
     }
@@ -273,10 +286,10 @@ pub(crate) fn find_plain(vm: &mut Vm, callee: ObjectId) -> Option<Target> {
     if marks & (FLAG_CTOR | FLAG_BOUND) != 0 {
         return None;
     }
-    if let Some(target) = target_cached(vm, callee, index, chunk) {
+    if let Some(target) = target_cached(vm, callee, index, chunk, marks) {
         return (!target.entry.has(Entry::ASYNC_SYNC)).then_some(target);
     }
-    find(vm, callee, index, chunk, Entry::CALLS)
+    find(vm, callee, index, chunk, marks, Entry::CALLS)
 }
 
 /// Pushes an async closure frame on the caller window without a nested run loop.
@@ -286,10 +299,11 @@ pub(crate) fn push_async_inline(
     callee: ObjectId,
     index: u32,
     chunk: ChunkId,
+    marks: u16,
     site: super::CallSite,
     this: Value,
 ) -> bool {
-    let Some(target) = find(vm, callee, index, chunk, Entry::RUNS) else {
+    let Some(target) = find(vm, callee, index, chunk, marks, Entry::RUNS) else {
         return false;
     };
     if let Some(caller) = vm.frames.last_mut() {
@@ -452,8 +466,8 @@ pub(crate) fn restart_frame(vm: &mut Vm) {
 }
 
 fn find_any(vm: &mut Vm, chunk: ChunkId, closure: ObjectId) -> Target {
-    let index = vm.heap.kind_payload_of(closure).1;
-    find(vm, closure, index, chunk, Entry::RUNS).unwrap_or(Target {
+    let (_, index, marks) = vm.heap.callee_words(closure);
+    find(vm, closure, index, chunk, marks, Entry::RUNS).unwrap_or(Target {
         chunk,
         closure,
         entry: Entry::default(),
@@ -475,8 +489,8 @@ pub(crate) fn push_suspended(vm: &mut Vm, closure: ObjectId, place: Place) -> Op
 /// to pass the frame through memory, would show.
 #[inline(always)]
 pub(crate) fn push_generator(vm: &mut Vm, closure: ObjectId, place: Place) -> Option<CallFrame> {
-    let (index, chunk, _) = closure_parts(vm, closure)?;
-    let target = find(vm, closure, index, chunk, Entry::RESUMES)?;
+    let (index, chunk, marks) = closure_parts(vm, closure)?;
+    let target = find(vm, closure, index, chunk, marks, Entry::RESUMES)?;
     let frame = prepare::<false>(vm, &target, place);
     vm.frames.push(frame);
     Some(frame)
@@ -490,8 +504,8 @@ pub(crate) fn push_async_generator(
     closure: ObjectId,
     place: Place,
 ) -> Option<CallFrame> {
-    let (index, chunk, _) = closure_parts(vm, closure)?;
-    let target = find(vm, closure, index, chunk, Entry::RUNS)?;
+    let (index, chunk, marks) = closure_parts(vm, closure)?;
+    let target = find(vm, closure, index, chunk, marks, Entry::RUNS)?;
     let frame = prepare::<false>(vm, &target, place);
     vm.frames.push(frame);
     Some(frame)

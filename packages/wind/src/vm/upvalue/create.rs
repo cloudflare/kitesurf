@@ -10,7 +10,7 @@ use core::num::NonZeroU32;
 use crate::atom::Atom;
 use crate::compiler::bytecode::{ChunkBody, ChunkFlags, UpvalueDesc, decode_bx};
 use crate::error::{ErrorKind, JsError};
-use crate::heap::ClosureData;
+use crate::heap::{ClosureData, FLAG_INLINE_UPVALS, UpvalListId};
 #[cfg(feature = "gc_zeal")]
 use crate::heap::{ObjectKind, ObjHeader, SlabClass};
 use crate::value::{ChunkId, ObjectId, UpvalId, Value};
@@ -169,6 +169,54 @@ fn finish_closure_fast(
     (proto, home, needs_inline): (Option<ObjectId>, Option<ObjectId>, bool),
     plan: CapturePlan,
 ) -> Option<ObjectId> {
+    if home.is_some() {
+        return finish_closure_with_home(
+            vm,
+            (reg_base, parent_closure, chunk),
+            (proto, home, needs_inline),
+            plan,
+        );
+    }
+    let (raw, inline_upvals) = match plan {
+        CapturePlan::SingleLocal(local_idx) => {
+            let slot = reg_base.saturating_add(u32::from(local_idx));
+            let upval = capture_upvalue_in(
+                &mut vm.heap.upvalues,
+                &mut vm.open_upvals,
+                &mut vm.open_upvals_top,
+                &mut vm.open_for_slot,
+                slot,
+            )?;
+            (vm.heap.upval_lists.alloc_one(upval).raw(), true)
+        }
+        CapturePlan::Empty => (0, false),
+        CapturePlan::Many => (
+            alloc_upval_list_many(vm, reg_base, parent_closure, chunk)?.raw(),
+            true,
+        ),
+    };
+    let payload = closure_payload(raw, Some(chunk));
+    if needs_inline {
+        return Some(alloc_closure_cell_class2(
+            &mut vm.heap,
+            proto,
+            payload,
+            inline_upvals,
+        ));
+    }
+    vm.heap.alloc_closure_cell(proto, payload, inline_upvals)
+}
+
+#[cfg(not(feature = "gc_zeal"))]
+#[cold]
+#[inline(never)]
+fn finish_closure_with_home(
+    vm: &mut Vm,
+    (reg_base, parent_closure, chunk): (u32, ObjectId, ChunkId),
+    (proto, home, needs_inline): (Option<ObjectId>, Option<ObjectId>, bool),
+    plan: CapturePlan,
+) -> Option<ObjectId> {
+    let home = home?;
     let index = match plan {
         CapturePlan::SingleLocal(local_idx) => {
             let slot = reg_base.saturating_add(u32::from(local_idx));
@@ -179,23 +227,34 @@ fn finish_closure_fast(
                 &mut vm.open_for_slot,
                 slot,
             )?;
-            alloc_closure_data_one(&mut vm.heap, upval, home)
+            alloc_closure_data_one(&mut vm.heap, upval, Some(home))
         }
-        CapturePlan::Empty => match home {
-            Some(home) => alloc_empty_home_closure(&mut vm.heap, home),
-            None => 0,
-        },
+        CapturePlan::Empty => alloc_empty_home_closure(&mut vm.heap, home),
         CapturePlan::Many => {
-            alloc_closure_data_many(vm, reg_base, parent_closure, chunk, home)?.get()
+            let upvalues = alloc_upval_list_many(vm, reg_base, parent_closure, chunk)?;
+            let data = ClosureData {
+                env: None,
+                home: Some(home),
+                upvalues,
+            };
+            match vm.heap.closures.alloc_free_zero_bytes(|| data) {
+                Some(raw) => raw,
+                None => alloc_closure_data_cold(&mut vm.heap, data),
+            }
         }
     };
     // Outside `gc_zeal`, `alloc_closure_cell` never runs GC or sweeps `heap.closures`,
     // so the new `ClosureData` slot stays live until `payload` binds it to the cell.
     let payload = closure_payload(index, Some(chunk));
     if needs_inline {
-        return Some(alloc_closure_cell_class2(&mut vm.heap, proto, payload));
+        return Some(alloc_closure_cell_class2(
+            &mut vm.heap,
+            proto,
+            payload,
+            false,
+        ));
     }
-    vm.heap.alloc_closure_cell(proto, payload)
+    vm.heap.alloc_closure_cell(proto, payload, false)
 }
 
 #[cfg(not(feature = "gc_zeal"))]
@@ -205,10 +264,14 @@ fn alloc_closure_cell_class2(
     heap: &mut crate::heap::Heap,
     proto: Option<ObjectId>,
     payload: u64,
+    inline_upvals: bool,
 ) -> ObjectId {
     let mut header = crate::heap::ObjHeader::new(crate::heap::ObjectKind::Closure);
     header.proto = proto;
     header.flags |= crate::heap::FLAG_CALLABLE;
+    if inline_upvals {
+        header.flags |= FLAG_INLINE_UPVALS;
+    }
     header.payload = payload;
     heap.alloc_object(crate::heap::SlabClass::Class2, header)
 }
@@ -298,9 +361,16 @@ fn finish_closure_zeal(
         return Some(vm.rooted_alloc_object(class, header));
     }
     // Under `gc_zeal`, `rooted_alloc_object` runs GC before allocating, so the object
-    // cell must be allocated first and linked to `ClosureData` afterward.
+    // cell must be allocated first and linked to its upvalues afterward.
     let object = vm.rooted_alloc_object(class, header);
     let upvalues = vm.heap.upval_lists.alloc_slice(&upvalues);
+    if home.is_none() {
+        let mut updated = vm.heap.header(object);
+        updated.flags |= FLAG_INLINE_UPVALS;
+        updated.payload = closure_payload(upvalues.raw(), Some(chunk));
+        vm.heap.set_header(object, &updated);
+        return Some(object);
+    }
     let index = vm.heap.closures.alloc_raw_with_bytes(
         ClosureData {
             env: None,
@@ -316,30 +386,28 @@ fn finish_closure_zeal(
 
 #[cfg(not(feature = "gc_zeal"))]
 crate::vm::slot::slot_dispatch! {
-    fn alloc_closure_data_many -> (
-        alloc_closure_data_many_slot,
-        alloc_closure_data_many_slow,
-        alloc_closure_data_many_body
+    fn alloc_upval_list_many -> (
+        alloc_upval_list_many_slot,
+        alloc_upval_list_many_slow,
+        alloc_upval_list_many_body
     )(
         vm: &mut Vm,
         reg_base: u32,
         parent_closure: ObjectId,
         chunk: ChunkId,
-        home: Option<ObjectId>,
-    ) -> Option<NonZeroU32>
+    ) -> Option<UpvalListId>
 }
 
 #[cfg(not(feature = "gc_zeal"))]
 #[inline(always)]
-fn alloc_closure_data_many_body(
+fn alloc_upval_list_many_body(
     vm: &mut Vm,
     reg_base: u32,
     parent_closure: ObjectId,
     chunk: ChunkId,
-    home: Option<ObjectId>,
-) -> Option<NonZeroU32> {
+) -> Option<UpvalListId> {
     let descriptors = chunk_closure_meta(&vm.chunks, &vm.lazy_store, chunk)?.2;
-    let data = if descriptors.len() <= 5 {
+    if descriptors.len() <= 5 {
         let mut list = [UpvalId::new(NonZeroU32::MIN); 5];
         let mut len = 0usize;
         resolve_descriptors_each(
@@ -355,12 +423,7 @@ fn alloc_closure_data_many_body(
                 true
             },
         )?;
-        let upvalues = vm.heap.upval_lists.alloc_slice(&list[..len]);
-        ClosureData {
-            env: None,
-            home,
-            upvalues,
-        }
+        Some(vm.heap.upval_lists.alloc_slice(&list[..len]))
     } else {
         let mut list = Vec::with_capacity(descriptors.len());
         resolve_descriptors_each(
@@ -375,18 +438,8 @@ fn alloc_closure_data_many_body(
                 true
             },
         )?;
-        let upvalues = vm.heap.upval_lists.alloc_slice(&list);
-        ClosureData {
-            env: None,
-            home,
-            upvalues,
-        }
-    };
-    let raw = match vm.heap.closures.alloc_free_zero_bytes(|| data) {
-        Some(raw) => raw,
-        None => alloc_closure_data_cold(&mut vm.heap, data),
-    };
-    NonZeroU32::new(raw)
+        Some(vm.heap.upval_lists.alloc_slice(&list))
+    }
 }
 
 #[inline(always)]
@@ -410,10 +463,14 @@ fn resolve_descriptors_each(
             capture_upvalue_in(upvals, open_upvals, open_upvals_top, open_for_slot, slot)?
         } else {
             let slice = *parent_upvals.get_or_insert_with(|| {
-                let raw = cells.get(parent_closure.raw() as usize + 1)?[0] as u32;
-                closures
-                    .get_raw(raw)
-                    .map(|data| upval_lists.slice(data.upvalues))
+                let &[payload, word] = cells.get(parent_closure.raw() as usize + 1)?;
+                let raw = payload as u32;
+                let list_id = if (word as u16) & FLAG_INLINE_UPVALS != 0 {
+                    UpvalListId::from_raw(raw)?
+                } else {
+                    closures.get_raw(raw)?.upvalues
+                };
+                Some(upval_lists.slice(list_id))
             });
             *slice?.get(usize::from(descriptor.index))?
         };

@@ -45,9 +45,9 @@ pub(crate) const BOUND_CELLS: usize = 2;
 // Header flag on `ObjectKind::Closure` marking bound functions so calls skip chunk entry
 // checks. Bit 11 is free on closures and only used as a view flag on typed arrays.
 pub(crate) const FLAG_BOUND: u16 = 1 << 11;
-/// Closure flag set on bound functions that carry at least one bound argument.
-/// Lets `push_closure_fast` jump straight to `push_bound_args` without a relay call.
-pub(crate) const FLAG_BOUND_ARGS: u16 = 1 << 13;
+/// Set beside `FLAG_BOUND` when the function carries arguments, so a call skips one relay.
+/// Shares bit 15 with `FLAG_DYNAMIC_CTOR`: test `FLAG_BOUND` before reading either on closures.
+pub(crate) const FLAG_BOUND_ARGS: u16 = 1 << 15;
 
 fn source_slot_atom(vm: &mut Vm) -> Atom {
     let raw = vm.atoms.intern(SOURCE_SLOT);

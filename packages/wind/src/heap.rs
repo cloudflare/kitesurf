@@ -58,7 +58,7 @@ pub use header::{
     FLAG_CALLABLE, FLAG_CTOR, FLAG_DYNAMIC_CTOR, FLAG_ERROR, FLAG_EXOTIC, FLAG_EXTENSIBLE,
     FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, FLAG_TRACE, ObjHeader, ObjectKind,
 };
-pub(crate) use header::{FLAG_CLEAN, FLAG_SHARED_ELEMENTS, FLAG_VAR_OBJECT};
+pub(crate) use header::{FLAG_CLEAN, FLAG_INLINE_UPVALS, FLAG_SHARED_ELEMENTS, FLAG_VAR_OBJECT};
 
 use crate::bigint::BigInt;
 use rustc_hash::FxHashMap;
