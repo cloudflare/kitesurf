@@ -40,6 +40,19 @@ impl UpvalListId {
         debug_assert!(idx <= (u32::MAX >> 3));
         Self(NonZeroU32::new((idx << 3) | kind).expect("kind is nonzero"))
     }
+
+    #[inline(always)]
+    pub(crate) const fn raw(self) -> u32 {
+        self.0.get()
+    }
+
+    #[inline(always)]
+    pub(crate) const fn from_raw(raw: u32) -> Option<Self> {
+        match NonZeroU32::new(raw) {
+            Some(id) => Some(Self(id)),
+            None => None,
+        }
+    }
 }
 
 /// Owns every live closure's upvalue slice in 256-byte chunks (1..=5) or exact boxes (6+).
@@ -232,7 +245,7 @@ impl UpvalSlab {
         self.large.get((raw >> 3) as usize)?.as_ref()
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn free(&mut self, id: UpvalListId) {
         let raw = id.0.get();
         let kind = raw & KIND_MASK;

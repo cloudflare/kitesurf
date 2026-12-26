@@ -282,7 +282,7 @@ fn push_construct_miss_slot(vm: &mut Vm, callee: ObjectId, site: u64) -> PackedR
         return PackedResume::NONE;
     };
     let ways = ctor_ways(marks);
-    let Some(target) = target_cached(vm, callee, index, chunk) else {
+    let Some(target) = target_cached(vm, callee, index, chunk, marks) else {
         return PackedResume::NONE;
     };
     if !target.entry.has(ways) {
@@ -440,7 +440,7 @@ fn reflect_construct_miss(vm: &mut Vm, callee: ObjectId) -> Option<(Target, Valu
     } else {
         Entry::CONSTRUCTS
     };
-    let target = target_cached(vm, callee, index, chunk)?;
+    let target = target_cached(vm, callee, index, chunk, marks)?;
     if !target.entry.has(ways) || target.entry.has(Entry::ASYNC_SYNC) {
         return None;
     }
@@ -567,10 +567,10 @@ fn push_construct_checked(vm: &mut Vm, callee: ObjectId, site: CallSite) -> Opti
         return None;
     }
     let ways = ctor_ways(marks);
-    let target = match target_cached(vm, callee, index, chunk) {
+    let target = match target_cached(vm, callee, index, chunk, marks) {
         Some(target) if target.entry.has(ways) => target,
         Some(_) => return None,
-        None => find(vm, callee, index, chunk, ways)?,
+        None => find(vm, callee, index, chunk, marks, ways)?,
     };
     let (this, sampled) = if target.entry.has(Entry::CONSTRUCTS_DERIVED) {
         let sampled = match constructor_prototype(vm, callee) {
@@ -886,13 +886,13 @@ fn working_constructor(vm: &mut Vm, mut callee: ObjectId) -> Found {
             return Found::None;
         }
         let ways = ctor_ways(marks);
-        if let Some(target) = target_cached(vm, callee, index, chunk)
+        if let Some(target) = target_cached(vm, callee, index, chunk, marks)
             && target.entry.has(ways)
         {
             return Found::Target(target);
         }
         if marks & FLAG_CTOR == 0 || !is_default_derived_ctor(vm, callee, chunk) {
-            return match find(vm, callee, index, chunk, ways) {
+            return match find(vm, callee, index, chunk, marks, ways) {
                 Some(target) => Found::Target(target),
                 None => Found::None,
             };

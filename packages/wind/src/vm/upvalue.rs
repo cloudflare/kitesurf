@@ -9,7 +9,9 @@ use crate::builtins::function::FLAG_BOUND;
 use crate::builtins::object::{CLOSURE_META_FLAG, own_entry};
 use crate::compiler::bytecode::{ChunkFlags, UpvalueDesc, WIDE_SLOT_BASE};
 use crate::error::JsError;
-use crate::heap::{ClosureData, ObjectKind, ObjHeader, SlabClass, UpvalueCell};
+use crate::heap::{
+    ClosureData, FLAG_INLINE_UPVALS, ObjectKind, ObjHeader, SlabClass, UpvalListId, UpvalueCell,
+};
 use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, ShapeId, UpvalId, Value};
 
@@ -173,12 +175,13 @@ fn write_closed(vm: &mut Vm, raw: u32, value: Value) -> bool {
 fn closure_upvalue(vm: &Vm, frame_index: usize, index: usize) -> Option<UpvalId> {
     let frame = vm.frames.get(frame_index)?;
     let header = vm.heap.header(frame.closure());
-    let closure = vm.heap.closures.get_raw(header.payload as u32)?;
-    vm.heap
-        .upval_lists
-        .slice(closure.upvalues)
-        .get(index)
-        .copied()
+    let raw = header.payload as u32;
+    let list_id = if header.flags & FLAG_INLINE_UPVALS != 0 {
+        UpvalListId::from_raw(raw)?
+    } else {
+        vm.heap.closures.get_raw(raw)?.upvalues
+    };
+    vm.heap.upval_lists.slice(list_id).get(index).copied()
 }
 
 #[inline(always)]
@@ -187,7 +190,7 @@ pub(crate) fn closure_home(vm: &Vm, closure: ObjectId) -> Option<ObjectId> {
     let index = payload as u32;
     if index == 0
         || (word >> 16) & 0xFF != ObjectKind::Closure as u64
-        || (word as u16) & FLAG_BOUND != 0
+        || (word as u16) & (FLAG_BOUND | FLAG_INLINE_UPVALS) != 0
     {
         return None;
     }
@@ -198,19 +201,26 @@ pub(crate) fn set_closure_home(vm: &mut Vm, closure: Value, home: Value) {
     let (Some(closure), Some(home)) = (closure.as_object(), home.as_object()) else {
         return;
     };
-    let header = vm.heap.header(closure);
+    let mut header = vm.heap.header(closure);
     if header.kind != ObjectKind::Closure {
         return;
     }
     let index = header.payload as u32;
-    if index == 0 {
+    let inline = header.flags & FLAG_INLINE_UPVALS != 0;
+    if index == 0 || inline {
+        let upvalues = if inline {
+            UpvalListId::from_raw(index).unwrap_or(UpvalListId::EMPTY)
+        } else {
+            UpvalListId::EMPTY
+        };
         let new_index = vm.heap.alloc_closure(ClosureData {
             env: None,
-            upvalues: crate::heap::UpvalListId::EMPTY,
+            upvalues,
             home: Some(home),
         });
-        vm.heap
-            .set_payload(closure, closure_payload(new_index, closure_chunk(header)));
+        header.flags &= !FLAG_INLINE_UPVALS;
+        header.payload = closure_payload(new_index, closure_chunk(header));
+        vm.heap.set_header(closure, &header);
         return;
     }
     if let Some(mut data) = vm.heap.closures.get_raw_mut(index) {

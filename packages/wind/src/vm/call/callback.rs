@@ -344,7 +344,7 @@ pub(crate) fn call_reaction_handler(
         && vm.frames.len() < MAX_CALL_DEPTH
         && let Some((index, chunk, marks)) = closure_parts(vm, handler)
         && marks & (FLAG_CTOR | FLAG_BOUND) == 0
-        && let Some(target) = target_cached(vm, handler, index, chunk)
+        && let Some(target) = target_cached(vm, handler, index, chunk, marks)
         && !target.entry.has(Entry::ASYNC_SYNC)
     {
         if vm.parked_gen.is_some() {
@@ -404,7 +404,7 @@ pub(crate) fn call_reaction_handler_slot(
     if vm.frames.len() < MAX_CALL_DEPTH
         && let Some((index, chunk, marks)) = closure_parts(vm, handler)
         && marks & (FLAG_CTOR | FLAG_BOUND) == 0
-        && let Some(target) = target_cached(vm, handler, index, chunk)
+        && let Some(target) = target_cached(vm, handler, index, chunk, marks)
         && !target.entry.has(Entry::ASYNC_SYNC)
     {
         if vm.parked_gen.is_some() {
