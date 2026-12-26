@@ -2588,7 +2588,7 @@ fn gather_bucket_candidates<D: DomView>(
         }
     }
     if seen.overflow {
-        out.sort_unstable();
+        shell_sort(out);
         out.dedup();
     }
 }
@@ -2646,11 +2646,32 @@ impl<'a> SeenBuckets<'a> {
     }
 }
 
+/// Compact in-place shellsort avoiding std pdqsort monomorphization bloat in wasm.
+#[inline(never)]
+fn shell_sort<T: Ord + Copy>(slice: &mut [T]) {
+    const GAPS: [usize; 8] = [701, 301, 132, 57, 23, 10, 4, 1];
+    let len = slice.len();
+    for &gap in &GAPS {
+        if gap >= len {
+            continue;
+        }
+        for i in gap..len {
+            let val = slice[i];
+            let mut j = i;
+            while j >= gap && slice[j - gap] > val {
+                slice[j] = slice[j - gap];
+                j -= gap;
+            }
+            slice[j] = val;
+        }
+    }
+}
+
 /// Canonical matched order: ascending rule index with duplicates removed, so the post-match
 /// cache key and the winner order do not depend on the bucket visit order.
 fn canonical_matched(matched: &mut SmallVec<[(u32, u16); 16]>) {
     if !matched.is_sorted_by_key(|entry| entry.0) {
-        matched.sort_unstable();
+        shell_sort(matched);
     }
     matched.dedup_by_key(|entry| entry.0);
 }

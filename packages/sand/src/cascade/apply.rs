@@ -270,6 +270,7 @@ impl<'s> ApplyState<'s> {
         pool.paint(self.parent_box(pool).paint)
     }
 
+    #[inline(never)]
     fn rare_mut(&mut self, pool: &StylePool) -> &mut RareLayout {
         let id = self.box_style.rare_layout;
         self.cold_mut()
@@ -291,6 +292,7 @@ impl<'s> ApplyState<'s> {
         }
     }
 
+    #[inline(never)]
     fn paint_mut(&mut self, pool: &StylePool) -> &mut PaintStyle {
         let id = self.box_style.paint;
         self.cold_mut().paint.get_or_insert_with(|| *pool.paint(id))
@@ -310,6 +312,7 @@ impl<'s> ApplyState<'s> {
         }
     }
 
+    #[inline(never)]
     fn grid_mut(&mut self, pool: &StylePool) -> &mut GridStyle {
         let id = self.rare_grid_id(pool);
         self.cold_mut()
@@ -317,6 +320,7 @@ impl<'s> ApplyState<'s> {
             .get_or_insert_with(|| pool.grid(id).clone())
     }
 
+    #[inline(never)]
     fn effects_mut(&mut self, pool: &StylePool) -> &mut EffectsStyle {
         let id = self.paint_effects_id(pool);
         self.cold_mut()
