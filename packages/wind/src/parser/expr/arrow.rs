@@ -410,14 +410,14 @@ impl Parser<'_> {
     fn parse_arrow_body(
         &mut self,
         start: u32,
-        is_async: bool,
+        _is_async: bool,
         params: &FormalParams,
     ) -> Result<(Range, ExprId, u32, bool, bool), JsError> {
         if self.at_punct(Punct::LBrace) {
             let saved_allow_in = self.allow_in;
             self.allow_in = true;
             let parsed = if self.preparse_min_bytes != 0 {
-                self.parse_or_preparse_body(start, is_async, false, params, None, true)
+                self.parse_or_preparse_body(start, params, None, true)
             } else {
                 self.parse_function_body_block()
                     .map(|(range, strict, span)| (range, strict, span, false, false))

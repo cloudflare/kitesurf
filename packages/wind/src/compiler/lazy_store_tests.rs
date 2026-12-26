@@ -316,6 +316,8 @@ fn lazy_method_compilation_preserves_parity_and_text() {
         "class B { get x() { return 1 } } class C extends B { m() { return () => super.x } }",
         "const o = { [\"m\" + 1](b) { return b } }",
         "const o = { \"str\"(a) { return a }, m(a, b = 2) { return a + b } }",
+        "class C { async m(a) { return await a } *g(a) { yield a } async *ag(a) { yield await a } }",
+        "const o = { async a(x) { return await x }, *g(x) { yield x }, async*ag(x) { yield await x } }",
     ] {
         check_parity_with(source, force(), true);
     }
@@ -333,6 +335,10 @@ fn lazy_parity_matches_eager_for_representative_functions() {
         "function f() { return () => new.target }",
         "const o = { a: 1 }; function f(o) { return o.a }",
         "var o = { f: function (a) { return a }, g: (a) => a }",
+        "async function f(a) { return await a + 1 }",
+        "function* g(a) { yield a; yield* [1, 2] }",
+        "async function* ag(a) { for await (const x of a) yield x }",
+        "const f = async (a) => { return await a }",
     ];
     for source in cases {
         check_parity(source, force());
@@ -395,15 +401,21 @@ fn lazy_policy_threshold_immediate_and_force() {
     );
     assert_eq!(entry_count(immediate, force()), 1);
     for source in [
-        "function* g() { yield 1 }",
-        "async function f() { return 1 }",
         "function f() { eval('1') }",
         "function f(o) { with (o) { } }",
         "function f() { class C { #x; m() { return this.#x } } }",
-        "class C { async m() { return 1 } *g() { yield 2 } }",
     ] {
         assert_eq!(entry_count(source, force()), 0, "source {source}");
     }
+    assert_eq!(entry_count("function* g() { yield 1 }", force()), 1);
+    assert_eq!(entry_count("async function f() { return 1 }", force()), 1);
+    assert_eq!(
+        entry_count(
+            "class C { async m() { return 1 } *g() { yield 2 } }",
+            force()
+        ),
+        2
+    );
     assert_eq!(
         entry_count("class C { constructor() { return 1 } }", force()),
         1
@@ -462,12 +474,17 @@ fn snapshots_hold_only_the_names_a_function_mentions() {
 #[test]
 fn a_failed_compilation_leaves_nothing_behind() {
     let params: String = (0..300).map(|i| format!("p{i},")).collect();
+    let pad = " ".repeat(64);
     let source = format!(
-        "function bad() {{ function good() {{ return 1 }} return {{ async m({params} q = 1) {{}} }} }}
-         let seen = 0; function call() {{ try {{ bad() }} catch (error) {{ seen++ }} }}"
+        "function bad() {{ function good() {{ {pad} return 1 }} \
+         return (function({params} q = 1) {{}})() }}
+         let seen = 0; function call() {{ try {{ bad() }} catch (e) {{ seen++ }} }}"
     );
     let mut realm = crate::realm::Realm::with_options(crate::realm::RealmOptions {
-        lazy: force(),
+        lazy: LazyPolicy {
+            min_bytes: 64,
+            force: false,
+        },
         ..Default::default()
     })
     .expect("realm");

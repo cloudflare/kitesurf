@@ -646,14 +646,7 @@ impl Parser<'_> {
         self.push_lazy_body_scope();
         let (body_range, had_use_strict, body_span, preparsed, no_refs) =
             if self.preparse_min_bytes != 0 {
-                self.parse_or_preparse_body(
-                    start,
-                    is_async,
-                    is_generator,
-                    &params,
-                    name,
-                    mode == FunctionMode::Expression,
-                )?
+                self.parse_or_preparse_body(start, &params, name, mode == FunctionMode::Expression)?
             } else {
                 let (body, strict, span) = self.parse_function_body_block()?;
                 (body, strict, span, false, false)
@@ -748,14 +741,7 @@ impl Parser<'_> {
             .is_some_and(|offset| offset > 0);
         let (body_range, had_use_strict, body_span, preparsed, no_refs) =
             if self.preparse_min_bytes != 0 && opts.lazy_preparse && header_ok {
-                self.parse_or_preparse_body(
-                    opts.start,
-                    opts.is_async,
-                    opts.is_generator,
-                    &params,
-                    None,
-                    false,
-                )?
+                self.parse_or_preparse_body(opts.start, &params, None, false)?
             } else {
                 let (body, strict, span) = self.parse_function_body_block()?;
                 (body, strict, span, false, false)

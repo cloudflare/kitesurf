@@ -8,7 +8,7 @@
 use core::num::NonZeroU32;
 
 use crate::builtins::function::{BOUND_CELLS, FLAG_BOUND};
-use crate::compiler::bytecode::{ChunkBody, ChunkStorage, Entry};
+use crate::compiler::bytecode::{ChunkBody, ChunkFlags, ChunkStorage, Entry};
 use crate::heap::{FLAG_CTOR, ObjectKind};
 use crate::value::{ChunkId, ObjectId, Value};
 
@@ -151,6 +151,34 @@ pub(super) fn push_bound_args(
     PackedResume::some(Resume::at_code(vm, &frame, target.code))
 }
 
+// Load a swapped or lazy chunk on a fast-path miss unless a construct query hits a
+// lazy non-constructor, which will throw TypeError on the slow path without compiling.
+#[cold]
+#[inline(never)]
+fn load_for_entry(vm: &mut Vm, chunk: ChunkId, flags: u64) {
+    const CONSTRUCT_WAYS: u64 =
+        Entry::CONSTRUCTS | Entry::CONSTRUCTS_CLASS | Entry::CONSTRUCTS_DERIVED;
+    const NON_CTOR: u16 =
+        ChunkFlags::ARROW | ChunkFlags::ASYNC | ChunkFlags::GENERATOR | ChunkFlags::METHOD;
+    let Some(storage) = vm.chunks.get(chunk).map(|entry| &entry.storage) else {
+        return;
+    };
+    match storage {
+        ChunkStorage::Swapped(_) => {
+            let _ = vm.load_chunk(chunk);
+        }
+        ChunkStorage::Lazy(_) => {
+            if flags & CONSTRUCT_WAYS != 0
+                && vm.chunk_flags(chunk).is_some_and(|f| f.0 & NON_CTOR != 0)
+            {
+                return;
+            }
+            let _ = vm.load_chunk(chunk);
+        }
+        ChunkStorage::Resident(_) | ChunkStorage::Freed(_) => {}
+    }
+}
+
 /// Looks up what a frame needs. `flags` are those of `Entry`, one of which the code must have,
 /// and `index` is where the closure has its data.
 #[inline(always)]
@@ -169,17 +197,7 @@ pub(super) fn find(
     let (entry, code, body) = match found {
         Some(found) => found,
         None => {
-            let needs_load = vm.chunks.get(chunk).is_some_and(|entry| {
-                matches!(
-                    entry.storage,
-                    ChunkStorage::Swapped(_) | ChunkStorage::Lazy(_)
-                )
-            });
-            if needs_load {
-                // A store or compile failure is reported when the slow path asks for the body.
-                // Compiling lazy chunks here keeps first calls on the in-loop fast paths.
-                let _ = vm.load_chunk(chunk);
-            }
+            load_for_entry(vm, chunk, flags);
             parts(vm.chunks.get_mut(chunk)?.enter(flags)?)
         }
     };

@@ -309,8 +309,6 @@ impl Parser<'_> {
     pub(crate) fn parse_or_preparse_body(
         &mut self,
         start: u32,
-        is_async: bool,
-        is_generator: bool,
         params: &FormalParams,
         name: Option<(Atom, Span)>,
         can_be_iife: bool,
@@ -323,8 +321,6 @@ impl Parser<'_> {
         if min == 0
             || (self.preparse_nested_only && self.lazy_depth <= 2)
             || self.decode_surrogates
-            || is_async
-            || is_generator
             || rem < min as usize
             || !self.at_punct(Punct::LBrace)
             || self.has_dynamic

@@ -240,7 +240,7 @@ pub(crate) fn compile_lazy_entry(
             let params_off = method_params_offset(source)
                 .filter(|&offset| offset > 0)
                 .ok_or_else(|| internal("lazy method header has no parameter list"))?;
-            if is_ctor {
+            let (wrapped, delta) = if is_ctor {
                 let prefix = if chunk_flags & ChunkFlags::DERIVED_CTOR != 0 {
                     "(class extends 0{constructor"
                 } else {
@@ -249,20 +249,30 @@ pub(crate) fn compile_lazy_entry(
                 let wrapped = format!("{prefix}{}}})", &source[params_off..]);
                 let delta =
                     i64::from(start_u32) + i64::from(params_off as u32) - prefix.len() as i64;
-                let parsed =
-                    crate::parser::preparse::parse_lazy_entry_rules(&wrapped, atoms, strict, rules)
-                        .map_err(|error| shift_error(error, delta))?;
-                (parsed, delta)
+                (wrapped, delta)
             } else {
-                // Pad the synthetic key so every wrapped span maps to the original source bytes.
-                let key = "m".repeat(params_off);
-                let wrapped = format!("({{{key}{}}})", &source[params_off..]);
-                let delta = i64::from(start_u32) - 2;
-                let parsed =
-                    crate::parser::preparse::parse_lazy_entry_rules(&wrapped, atoms, strict, rules)
-                        .map_err(|error| shift_error(error, delta))?;
-                (parsed, delta)
-            }
+                let mod_prefix = match (
+                    chunk_flags & ChunkFlags::ASYNC != 0,
+                    chunk_flags & ChunkFlags::GENERATOR != 0,
+                ) {
+                    (true, true) => "async*",
+                    (true, false) => "async ",
+                    (false, true) => "*",
+                    (false, false) => "",
+                };
+                // Pad the synthetic key so wrapped method and implicit-return spans match source.
+                // Guarded against short headers so `delta` never shifts a wrapped span negative.
+                let pad = params_off.saturating_sub(mod_prefix.len()).max(1);
+                let key = "m".repeat(pad);
+                let header_len = 2 + mod_prefix.len() + pad;
+                let wrapped = format!("({{{mod_prefix}{key}{}}})", &source[params_off..]);
+                let delta = i64::from(start_u32) + i64::from(params_off as u32) - header_len as i64;
+                (wrapped, delta)
+            };
+            let parsed =
+                crate::parser::preparse::parse_lazy_entry_rules(&wrapped, atoms, strict, rules)
+                    .map_err(|error| shift_error(error, delta))?;
+            (parsed, delta)
         }
         _ => {
             let origin_offset = match kind {
@@ -360,8 +370,14 @@ pub(crate) fn compile_lazy_entry(
             crate::compiler::verify::verify_chunk_inner(body).map_err(PError::into_inner)?;
         }
     }
-    if kind == FunctionKind::Method && !is_ctor {
-        chunks.set_text_span(chunk_id, Span::new(start_u32, end_u32));
+    if kind == FunctionKind::Method {
+        let span = Span::new(start_u32, end_u32);
+        if let Some(body) = chunks.get_mut(chunk_id).and_then(|c| c.as_resident_mut()) {
+            body.source_span = span;
+        }
+        if !is_ctor {
+            chunks.set_text_span(chunk_id, span);
+        }
     }
     Ok(chunk_id)
 }
@@ -479,8 +495,6 @@ impl<'a> Compiler<'a> {
             ChunkFlags::METHOD | ChunkFlags::CONSTRUCTOR | ChunkFlags::DERIVED_CTOR;
         if !bits.has(LazyBits::ALLOWED)
             || bits.has(LazyBits::DYNAMIC)
-            || func.is_generator
-            || func.is_async
             || (extra_flags & !ALLOWED_EXTRA) != 0
         {
             return false;
@@ -586,7 +600,8 @@ impl<'a> Compiler<'a> {
         let length = self.function_length(params) as u16;
         let param_count =
             u16::try_from(params.len).map_err(|_| internal("too many function parameters"))?;
-        let chunk_flags = extra_flags | (parse_flags & (FLAG_STRICT | FLAG_ARROW));
+        let chunk_flags =
+            extra_flags | (parse_flags & (FLAG_STRICT | FLAG_ARROW | FLAG_GENERATOR | FLAG_ASYNC));
         let mut binding_ids: SmallVec<[u32; 4]> = SmallVec::new();
         let mut descs: SmallVec<[UpvalueDesc; 4]> = SmallVec::new();
         for &atom in refs.as_ref() {
