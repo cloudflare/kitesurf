@@ -293,3 +293,67 @@ fn two_realms_are_isolated_and_snapshot_after_change_keeps_cleared_bit() {
         "true:true"
     );
 }
+
+#[test]
+fn slice_sets_length_on_species_target() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "(() => { \
+               class A extends Array { \
+                 static get [Symbol.species]() { return function(n) { this.n = n; }; } \
+               } \
+               var r = new A(10, 20).slice(0); \
+               return [r.n, r[0], r[1], r.length].join(','); \
+             })()",
+            "2,10,20,2",
+        ),
+        (
+            "(() => { \
+               class A extends Array { \
+                 static get [Symbol.species]() { \
+                   return function() { \
+                     Object.defineProperty(this, 'length', { \
+                       value: 0, writable: false, configurable: false \
+                     }); \
+                   }; \
+                 } \
+               } \
+               try { new A(10, 20).slice(0); return 'ok'; } catch (e) { return e.name; } \
+             })()",
+            "TypeError",
+        ),
+        (
+            "(() => { \
+               var log = []; \
+               class A extends Array { \
+                 static get [Symbol.species]() { \
+                   return function(n) { \
+                     log.push('ctor:' + n); \
+                     return new Proxy({}, { \
+                       set(t, k, v) { log.push('set:' + String(k) + '=' + v); t[k] = v; return true; } \
+                     }); \
+                   }; \
+                 } \
+               } \
+               new A(10, 20).slice(0); \
+               new A(10, 20).slice(2, 1); \
+               return log.join(','); \
+             })()",
+            "ctor:2,set:length=2,ctor:0,set:length=0",
+        ),
+        (
+            "(() => { \
+               class A extends Array { \
+                 static get [Symbol.species]() { return function() {}; } \
+               } \
+               var a = new A(3); a[0] = 'x'; \
+               var r = a.slice(0); \
+               return [r[0], 1 in r, r.length].join(','); \
+             })()",
+            "x,false,3",
+        ),
+    ];
+    for (source, expected) in cases {
+        assert_eq!(eval(source), *expected, "{source}");
+    }
+}

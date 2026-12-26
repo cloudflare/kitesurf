@@ -656,6 +656,7 @@ fn array_slice(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[V
         let count = end.saturating_sub(start);
         let target = species_target(vm, host, this, count)?;
         if let Some(result) = target {
+            vm.root_temp(result);
             for index in start..end {
                 let Some(element) = present_at(vm, host, this, index)? else {
                     continue;
@@ -663,6 +664,14 @@ fn array_slice(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[V
                 vm.root_temp(element);
                 create_data_property_or_throw(vm, host, result, index - start, element)?;
             }
+            set_property(
+                vm,
+                host,
+                result,
+                Atom::LENGTH,
+                Value::from_number(count as f64),
+                true,
+            )?;
             return Ok(result);
         }
         if count > u64::from(u32::MAX) {
