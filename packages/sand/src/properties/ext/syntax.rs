@@ -362,7 +362,7 @@ fn bounded(value: f64, min: f64, max: f64, is_math: bool) -> Option<f64> {
     }
 }
 
-fn is_reserved_ident(text: &str) -> bool {
+pub(crate) fn is_reserved_ident(text: &str) -> bool {
     parse_css_wide(text).is_some() || text.eq_ignore_ascii_case("default")
 }
 

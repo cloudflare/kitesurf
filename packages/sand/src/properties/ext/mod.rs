@@ -4,8 +4,17 @@
 
 //! Value engine for `Ext` longhands: typed computed values and static syntax.
 
+pub mod anchors;
+pub mod animations;
+pub mod backgrounds;
 pub mod basic;
+pub mod containment;
+pub mod fonts;
+pub mod interface;
+pub mod svg;
 pub mod syntax;
+pub mod text;
+pub mod transforms;
 pub mod value;
 
 #[cfg(test)]
@@ -29,8 +38,35 @@ pub struct ExtRow {
     pub syntax: &'static Syntax,
 }
 
+/// Length or percentage with no lower bound, shared by several families.
+pub(crate) static LENGTH_PCT: Syntax = Syntax::LengthPct {
+    min: f32::NEG_INFINITY,
+};
+
+/// Space-separated list that collapses to its single item.
+pub(crate) fn space_list(mut items: Vec<ExtValue>) -> ExtValue {
+    if items.len() == 1 {
+        return items.remove(0);
+    }
+    ExtValue::List {
+        sep: Sep::Space,
+        items: items.into_boxed_slice(),
+    }
+}
+
 /// Every family's rows; family files append their own `ROWS`.
-pub static FAMILIES: &[&[ExtRow]] = &[basic::ROWS];
+pub static FAMILIES: &[&[ExtRow]] = &[
+    basic::ROWS,
+    animations::ROWS,
+    anchors::ROWS,
+    backgrounds::ROWS,
+    containment::ROWS,
+    fonts::ROWS,
+    interface::ROWS,
+    svg::ROWS,
+    text::ROWS,
+    transforms::ROWS,
+];
 
 static ROW_TABLE: OnceLock<Box<[Option<&'static ExtRow>]>> = OnceLock::new();
 
