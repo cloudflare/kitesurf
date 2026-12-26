@@ -651,13 +651,15 @@ fn view_pic_rest(
                 let Some(proto) = proto else {
                     return Value::EMPTY;
                 };
-                return proto_cache::from_prototype(
-                    vm,
-                    proto,
-                    atom,
-                    ShapeId(table.slot_or_target[index]),
-                    aux >> 8,
-                );
+                let holder = table.slot_or_target[index];
+                if header_word(cells, proto, 0) as u32 == holder {
+                    let proto_word3 = header_word(cells, proto, 3);
+                    let value = own_value(vm, cells, proto, proto_word3, aux >> 8);
+                    if !value.is_empty() {
+                        return value;
+                    }
+                }
+                return proto_cache::inherited(vm, proto, atom);
             }
             kind if kind == IcKind::Dictionary as u32 => {
                 return view_dictionary(vm, cells, atom, id);
