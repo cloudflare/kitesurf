@@ -11,12 +11,15 @@ use crate::builtins::{date_math, math_ops};
 use crate::heap::ObjectKind;
 use crate::host::HostHooks;
 use crate::string::{BUFFER_PARENT, JsStringData};
-use crate::value::{StringId, Value};
+use crate::value::{ShapeId, StringId, Value};
 
-use super::super::super::fast_ops::push_array_element;
+use super::super::super::fast_ops::{pop_array_element, push_array_element};
 use super::super::super::packed::Packed;
 use super::super::super::{Vm, plain_object};
-use super::{Shortcut, bool_value, number, object_payload_of, payload_of, unit_at_fallback};
+use super::{
+    SHORTCUT_DIRECT, SHORTCUT_MAP, Shortcut, bool_value, number, object_payload_of, payload_of,
+    unit_at_fallback,
+};
 
 #[cfg(test)]
 #[path = "hot_tests.rs"]
@@ -161,7 +164,32 @@ fn done_or_fallback(value: Value) -> HotOutcome {
     }
 }
 
-/// Runs pure zero-call shortcuts `2..=11` directly from the caller's register window.
+#[inline(always)]
+fn finish_str_unit_leaf(sc: u32, unit: Option<u16>) -> Value {
+    if sc == Shortcut::CHAR_CODE_AT.0 {
+        return unit.map_or(Value::from_f64(f64::NAN), |u| Value::from_i32(i32::from(u)));
+    }
+    let Some(u) = unit else {
+        return if sc == Shortcut::CHAR_AT.0 {
+            Value::from_string(StringId::EMPTY)
+        } else {
+            Value::UNDEFINED
+        };
+    };
+    if sc == Shortcut::CODE_POINT_AT.0 {
+        if u.wrapping_sub(0xD800) > 0x3FF {
+            Value::from_i32(i32::from(u))
+        } else {
+            Value::EMPTY
+        }
+    } else if u < 128 {
+        Value::from_string(StringId(u32::from(u) + 1))
+    } else {
+        Value::EMPTY
+    }
+}
+
+/// Runs pure zero-call leaf shortcuts `0x80..=0x93` directly from the caller's register window.
 /// Shares `number()` across math arms so `call_leaf_slot` stays small with zero spills.
 #[inline(always)]
 pub(in crate::vm::call) fn run_leaf(vm: &Vm, window: u32, argc_sc: u32) -> Value {
@@ -241,20 +269,104 @@ pub(in crate::vm::call) fn run_leaf(vm: &Vm, window: u32, argc_sc: u32) -> Value
                 Value::EMPTY
             }
         }
-        Shortcut::CHAR_CODE_AT => {
+        Shortcut::CHAR_CODE_AT
+        | Shortcut::CHAR_AT
+        | Shortcut::CODE_POINT_AT
+        | Shortcut::STRING_AT => {
             if argc == 0 {
                 return Value::EMPTY;
             }
             let Some(&[this, first]) = vm.regs.get(window + 1..window + 3) else {
                 return Value::EMPTY;
             };
-            let (Some(id), Some(index)) = (this.as_string(), first.as_i32()) else {
+            let (Some(id), Some(mut index)) = (this.as_string(), first.as_i32()) else {
                 return Value::EMPTY;
             };
+            if index < 0 && sc == Shortcut::STRING_AT.0 {
+                let shifted = i64::from(vm.heap.strings.len(id)) + i64::from(index);
+                if shifted < 0 {
+                    return Value::UNDEFINED;
+                }
+                index = shifted as i32;
+            }
             let Some(unit) = unit_at_leaf(vm, id, index) else {
                 return Value::EMPTY;
             };
-            unit.map_or(Value::from_f64(f64::NAN), |u| Value::from_i32(i32::from(u)))
+            finish_str_unit_leaf(sc, unit)
+        }
+        Shortcut::DATE_GET_TIME => {
+            let Some(&this) = vm.regs.get(window + 1) else {
+                return Value::EMPTY;
+            };
+            let Some(id) = this.as_object() else {
+                return Value::EMPTY;
+            };
+            let Some(&[payload, word]) = vm.heap.cells.get(id.raw() as usize + 1) else {
+                return Value::EMPTY;
+            };
+            if (word >> 16) & 0xFF != ObjectKind::Date as u64 {
+                return Value::EMPTY;
+            }
+            number(f64::from_bits(payload))
+        }
+        Shortcut::NUMBER_IS_FINITE | Shortcut::NUMBER_IS_INTEGER | Shortcut::NUMBER_IS_NAN => {
+            let Some(first) = read_arg1(vm, window, argc) else {
+                return Value::FALSE;
+            };
+            if sc == Shortcut::NUMBER_IS_NAN.0 {
+                return bool_value(first.is_f64() && first.as_f64_unchecked().is_nan());
+            }
+            if first.is_i32() {
+                return Value::TRUE;
+            }
+            if !first.is_f64() {
+                return Value::FALSE;
+            }
+            let n = first.as_f64_unchecked();
+            bool_value(if sc == Shortcut::NUMBER_IS_FINITE.0 {
+                n.is_finite()
+            } else {
+                n.is_finite() && n.trunc() == n
+            })
+        }
+        Shortcut::IS_ARRAY => {
+            let Some(first) = read_arg1(vm, window, argc) else {
+                return Value::FALSE;
+            };
+            let Some(id) = first.as_object() else {
+                return Value::FALSE;
+            };
+            let Some((word0, _, word3)) = vm.heap.array_header_words(id) else {
+                return Value::EMPTY;
+            };
+            let kind = (word3 >> 16) & 0xFF;
+            if kind == ObjectKind::Proxy as u64
+                || kind == ObjectKind::Host as u64
+                || word0 as u32 == ShapeId::PROXY.0
+            {
+                return Value::EMPTY;
+            }
+            bool_value(kind == ObjectKind::Array as u64)
+        }
+        Shortcut::OBJECT_VALUE_OF => {
+            let Some(&this) = vm.regs.get(window + 1) else {
+                return Value::EMPTY;
+            };
+            if this.is_object() { this } else { Value::EMPTY }
+        }
+        Shortcut::FROM_CHAR_CODE if argc == 1 => {
+            let Some(first) = read_arg1(vm, window, argc) else {
+                return Value::EMPTY;
+            };
+            let Some(int) = first.as_i32() else {
+                return Value::EMPTY;
+            };
+            let unit = int as u16;
+            if unit < 128 {
+                Value::from_string(StringId(u32::from(unit) + 1))
+            } else {
+                Value::EMPTY
+            }
         }
         _ => Value::EMPTY,
     }
@@ -296,17 +408,60 @@ fn call_forward_hot(vm: &mut Vm, callee: Value, window: usize, argc: u8) -> Opti
         let found = plain_object::has_own(vm, this, first)?;
         return Some(Packed::from_bits(bool_value(found).to_bits()));
     }
-    if target_sc.wrapping_sub(2) <= 9 {
+    if Shortcut::is_leaf(target_sc) {
         let packed_sc = u32::from(argc - 1) | (target_sc << 8);
         let val = super::super::call_leaf_slot(vm, (window + 1) as u32, packed_sc);
         return (!val.is_empty()).then(|| Packed::from_bits(val.to_bits()));
     }
-    if target_sc.wrapping_sub(22) <= 6 {
+    if Shortcut::is_map(target_sc) {
         let packed_sc = u32::from(argc - 1) | (target_sc << 8);
         let val = super::super::call_map_slot(vm, (window + 1) as u32, packed_sc);
         return (!val.is_empty()).then(|| Packed::from_bits(val.to_bits()));
     }
     None
+}
+
+#[inline(always)]
+fn global_num_pred(is_nan: bool, first: Value) -> HotOutcome {
+    let result = if first.is_undefined() {
+        is_nan
+    } else if first.is_i32() || first.is_bool() || first.is_null() {
+        !is_nan
+    } else if first.is_f64() {
+        let n = first.as_f64_unchecked();
+        if is_nan { n.is_nan() } else { n.is_finite() }
+    } else {
+        return HotOutcome::Fallback;
+    };
+    HotOutcome::Done(Packed::from_bits(bool_value(result).to_bits()))
+}
+
+#[inline(always)]
+fn run_hot_direct(vm: &mut Vm, window: usize, argc: u8, sc: u32) -> HotOutcome {
+    match Shortcut(sc) {
+        Shortcut::CHAR_CODE_AT => {
+            let Some((this, first)) = read_this_arg1(vm, window, argc) else {
+                return HotOutcome::Fallback;
+            };
+            let (Some(id), Some(index)) = (this.as_string(), first.as_i32()) else {
+                return HotOutcome::Fallback;
+            };
+            let val = unit_at_fallback(vm, id, index as u32)
+                .map_or(Value::from_f64(f64::NAN), |u| Value::from_i32(i32::from(u)));
+            HotOutcome::Done(Packed::from_bits(val.to_bits()))
+        }
+        Shortcut::CHAR_AT | Shortcut::CODE_POINT_AT | Shortcut::FROM_CHAR_CODE => HotOutcome::Rest,
+        Shortcut::PUSH if argc != 1 => HotOutcome::Rest,
+        _ => {
+            let packed_sc = u32::from(argc) | (sc << 8);
+            let val = if sc & SHORTCUT_MAP == 0 {
+                super::super::call_leaf_slot(vm, window as u32, packed_sc)
+            } else {
+                super::super::call_map_slot(vm, window as u32, packed_sc)
+            };
+            done_or_fallback(val)
+        }
+    }
 }
 
 /// Handles the hottest non-leaf shortcuts directly before `read_operands_fast`.
@@ -329,61 +484,14 @@ pub(in crate::vm::call) fn run_hot(
     }
     let window = win_sc as u32 as usize;
     let argc = (site_bits >> 8) as u8;
+    if sc & SHORTCUT_DIRECT != 0 {
+        return run_hot_direct(vm, window, argc, sc);
+    }
     match Shortcut(sc) {
         Shortcut::FORWARD => match call_forward_hot(vm, callee, window, argc) {
             Some(packed) => HotOutcome::Done(packed),
             None => HotOutcome::Rest,
         },
-        Shortcut::FLOOR
-        | Shortcut::CEIL
-        | Shortcut::TRUNC
-        | Shortcut::ROUND
-        | Shortcut::ABS
-        | Shortcut::SQRT
-        | Shortcut::MIN
-        | Shortcut::MAX
-        | Shortcut::IMUL => {
-            let val = super::super::call_leaf_slot(vm, window as u32, u32::from(argc) | (sc << 8));
-            done_or_fallback(val)
-        }
-        Shortcut::CHAR_CODE_AT => {
-            let Some((this, first)) = read_this_arg1(vm, window, argc) else {
-                return HotOutcome::Fallback;
-            };
-            let (Some(id), Some(index)) = (this.as_string(), first.as_i32()) else {
-                return HotOutcome::Fallback;
-            };
-            let val = unit_at_fallback(vm, id, index as u32)
-                .map_or(Value::from_f64(f64::NAN), |u| Value::from_i32(i32::from(u)));
-            HotOutcome::Done(Packed::from_bits(val.to_bits()))
-        }
-        Shortcut::HAS_OWN_PROPERTY => {
-            let Some((this, first)) = read_this_arg1(vm, window, argc) else {
-                return HotOutcome::Fallback;
-            };
-            match plain_object::has_own(vm, this, first) {
-                Some(found) => HotOutcome::Done(Packed::from_bits(bool_value(found).to_bits())),
-                None => HotOutcome::Fallback,
-            }
-        }
-        Shortcut::HAS_OWN => {
-            let Some((first, second)) = read_args2(vm, window, argc) else {
-                return HotOutcome::Fallback;
-            };
-            match plain_object::has_own(vm, first, second) {
-                Some(found) => HotOutcome::Done(Packed::from_bits(bool_value(found).to_bits())),
-                None => HotOutcome::Fallback,
-            }
-        }
-        Shortcut::PUSH if argc == 1 => {
-            let Some((this, first)) = read_this_arg1(vm, window, argc) else {
-                return HotOutcome::Fallback;
-            };
-            let Some(array) = this.as_object() else {
-                return HotOutcome::Fallback;
-            };
-            done_or_fallback(push_array_element(vm, array, first))
-        }
         Shortcut::INDEX_OF if argc == 1 => {
             let Some((this, first)) = read_this_arg1(vm, window, argc) else {
                 return HotOutcome::Fallback;
@@ -401,16 +509,8 @@ pub(in crate::vm::call) fn run_hot(
                 IndexEqMode::SameValueZero,
             ))
         }
-        Shortcut::MAP_GET
-        | Shortcut::MAP_HAS
-        | Shortcut::MAP_SET
-        | Shortcut::SET_HAS
-        | Shortcut::SET_ADD
-        | Shortcut::WEAK_MAP_GET
-        | Shortcut::WEAK_MAP_HAS => {
-            let val = super::super::call_map_slot(vm, window as u32, u32::from(argc) | (sc << 8));
-            done_or_fallback(val)
-        }
+        Shortcut::GLOBAL_IS_NAN => global_num_pred(true, arg_or_undef(vm, window, argc)),
+        Shortcut::GLOBAL_IS_FINITE => global_num_pred(false, arg_or_undef(vm, window, argc)),
         Shortcut::OBJECT_ASSIGN if argc == 2 => {
             let Some((first, second)) = read_args2(vm, window, argc) else {
                 return HotOutcome::Fallback;
@@ -427,7 +527,7 @@ pub(in crate::vm::call) fn run_hot(
     }
 }
 
-/// Runs Map, Set, and WeakMap shortcuts `22..=28` without host or frame-site parameters.
+/// Runs mutating shortcuts `0xC0..=0xCC` without host or frame-site parameters.
 /// Keeps collection calls off `call_known_slot`'s large frame while preserving one-hop speed.
 #[inline(always)]
 pub(in crate::vm::call) fn run_map(vm: &mut Vm, window: u32, argc_sc: u32) -> Value {
@@ -489,6 +589,48 @@ pub(in crate::vm::call) fn run_map(vm: &mut Vm, window: u32, argc_sc: u32) -> Va
                 return Value::EMPTY;
             };
             weak::weak_map_shortcut(vm, this, first, sc == Shortcut::WEAK_MAP_HAS.0)
+        }
+        Shortcut::WEAK_SET_HAS => {
+            let Some((this, first)) = read_this_arg1(vm, window, argc) else {
+                return Value::EMPTY;
+            };
+            weak::weak_set_shortcut(vm, this, first)
+        }
+        Shortcut::WEAK_SET_ADD => {
+            let Some((this, first)) = read_this_arg1(vm, window, argc) else {
+                return Value::EMPTY;
+            };
+            weak::weak_set_add_shortcut(vm, this, first)
+        }
+        Shortcut::PUSH if argc == 1 => {
+            let Some((this, first)) = read_this_arg1(vm, window, argc) else {
+                return Value::EMPTY;
+            };
+            let Some(array) = this.as_object() else {
+                return Value::EMPTY;
+            };
+            push_array_element(vm, array, first)
+        }
+        Shortcut::POP => {
+            let Some(&this) = vm.regs.get(window + 1) else {
+                return Value::EMPTY;
+            };
+            let Some(array) = this.as_object() else {
+                return Value::EMPTY;
+            };
+            pop_array_element(vm, array)
+        }
+        Shortcut::HAS_OWN_PROPERTY => {
+            let Some((this, first)) = read_this_arg1(vm, window, argc) else {
+                return Value::EMPTY;
+            };
+            plain_object::has_own(vm, this, first).map_or(Value::EMPTY, bool_value)
+        }
+        Shortcut::HAS_OWN => {
+            let Some((first, second)) = read_args2(vm, window, argc) else {
+                return Value::EMPTY;
+            };
+            plain_object::has_own(vm, first, second).map_or(Value::EMPTY, bool_value)
         }
         _ => Value::EMPTY,
     }

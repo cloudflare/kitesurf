@@ -41,15 +41,13 @@ const ENDED: Option<RunStep> = Some(RunStep::Return(Value::UNDEFINED));
 
 #[inline(always)]
 fn leaf_direct(vm: &mut Vm, pin: &Pin, a: u8, argc: u8, shortcut: u32) -> Option<Value> {
-    let leaf = shortcut.wrapping_sub(2) <= 9;
-    let map = !leaf && shortcut.wrapping_sub(22) <= 6;
-    if !leaf && !map {
+    if shortcut & super::call::SHORTCUT_DIRECT == 0 {
         return None;
     }
     let window =
         ((pin.regs as usize).wrapping_sub(vm.regs.as_ptr() as usize) >> 3) as u32 + u32::from(a);
     let packed = u32::from(argc) | (shortcut << 8);
-    let value = if leaf {
+    let value = if shortcut & super::call::SHORTCUT_MAP == 0 {
         call_leaf_hint(vm, window, packed)
     } else {
         call_map_hint(vm, window, packed)

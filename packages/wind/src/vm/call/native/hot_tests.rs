@@ -218,6 +218,7 @@ fn leaf_and_hot_shortcuts_avoid_builtin_calls() {
             var src = { x: 3 };
             var arr = [10, 20, 30];
             var flat = "hello world";
+            var dt = new Date(12345), ws = new WeakSet();
             var concat = (a, b) => a + b;
             var rope = concat("a text that is much too long to be copied ", "when it is joined");
             function spin(n) {
@@ -250,6 +251,21 @@ fn leaf_and_hot_shortcuts_avoid_builtin_calls() {
                     total += arr.push(i);
                     arr.pop();
                     total += Date.now() > 0 ? 1 : 0;
+                    total += flat.charAt(i % flat.length).length;
+                    total += flat.codePointAt(i % flat.length);
+                    total += flat.at(-1).length;
+                    total += String.fromCharCode(65 + (i & 15)).length;
+                    total += dt.getTime() === 12345 ? 1 : 0;
+                    total += dt.valueOf() === 12345 ? 1 : 0;
+                    total += Number.isFinite(i) ? 1 : 0;
+                    total += Number.isInteger(i) ? 1 : 0;
+                    total += Number.isNaN(i) ? 0 : 1;
+                    total += isFinite(1.5) ? 1 : 0;
+                    total += isNaN(i) ? 0 : 1;
+                    total += Array.isArray(arr) ? 1 : 0;
+                    total += o.valueOf() === o ? 1 : 0;
+                    ws.add(key);
+                    total += ws.has(key) ? 1 : 0;
                 }
                 return total;
             }
@@ -263,4 +279,307 @@ fn leaf_and_hot_shortcuts_avoid_builtin_calls() {
     let second = engine.eval_script("spin(10)").expect("spin repeat");
     assert_ne!(first, "0");
     assert_eq!(first, second);
+}
+
+#[test]
+fn leaf_string_char_at_code_point_at_and_at_match_v8() {
+    let source = r#"(() => {
+      const show = (v) => v === undefined ? "undef" : String(v);
+      const shortStr = "hello";
+      const asciiSlice = "0123456789abcdef".slice(2, 10);
+      const utfSlice = "a\u20acb\u20acc".slice(1, 4);
+      const concat = (a, b) => a + b;
+      const rope = concat("abcdefghijklmnopqrstuvwx".slice(0, 24), "yz");
+      const surrRope = concat("0123456789abcdefghij\uD83D", "\uDE00tail");
+      let buf = "";
+      for (let i = 0; i < 40; i++) buf += "ab";
+      const bufSlice = buf.slice(2, 20);
+      const emoji = "\uD83D\uDE00";
+      const loneHi = "\uD800";
+      const loneLo = "\uDC00";
+      class SubStr extends String {}
+      const sub = new SubStr("hi!");
+      const boxed = new String("xyz");
+      const shadowed = new String("abc");
+      shadowed.charAt = () => "own";
+      const ca = String.prototype.charAt;
+      const cp = String.prototype.codePointAt;
+      const sa = String.prototype.at;
+
+      const charAtRes = [
+        shortStr.charAt(),
+        shortStr.charAt(undefined),
+        shortStr.charAt(NaN),
+        shortStr.charAt(-0),
+        shortStr.charAt(-1),
+        shortStr.charAt(1),
+        shortStr.charAt(1.9),
+        shortStr.charAt(99),
+        shortStr.charAt(Infinity),
+        shortStr.charAt(-Infinity),
+        "\u00e9".charAt(0),
+        "\u20ac".charAt(0),
+        emoji.charAt(0).charCodeAt(0),
+        emoji.charAt(1).charCodeAt(0),
+        asciiSlice.charAt(0),
+        utfSlice.charAt(0),
+        rope.charAt(24),
+        buf.charAt(5),
+        bufSlice.charAt(3),
+        boxed.charAt(1),
+        sub.charAt(1),
+        shadowed.charAt(0),
+        ca.call(shortStr, 4),
+        ca.call(rope, 25),
+        ca.call("\u20ac", 0),
+      ];
+
+      const cpRes = [
+        shortStr.codePointAt(),
+        shortStr.codePointAt(undefined),
+        shortStr.codePointAt(NaN),
+        shortStr.codePointAt(-0),
+        shortStr.codePointAt(-1),
+        shortStr.codePointAt(1),
+        shortStr.codePointAt(1.9),
+        shortStr.codePointAt(99),
+        "\u00e9".codePointAt(0),
+        "\u20ac".codePointAt(0),
+        emoji.codePointAt(0),
+        emoji.codePointAt(1),
+        loneHi.codePointAt(0),
+        loneLo.codePointAt(0),
+        asciiSlice.codePointAt(0),
+        rope.codePointAt(24),
+        surrRope.codePointAt(20),
+        boxed.codePointAt(1),
+        sub.codePointAt(2),
+        cp.call(shortStr, 0),
+        cp.call(emoji, 0),
+      ];
+
+      const atRes = [
+        shortStr.at(),
+        shortStr.at(undefined),
+        shortStr.at(NaN),
+        shortStr.at(-0),
+        shortStr.at(-1),
+        shortStr.at(-5),
+        shortStr.at(-6),
+        shortStr.at(1),
+        shortStr.at(1.9),
+        shortStr.at(-1.9),
+        shortStr.at(5),
+        "".at(-1),
+        "\u00e9".at(0),
+        emoji.at(0).charCodeAt(0),
+        emoji.at(-1).charCodeAt(0),
+        asciiSlice.at(-2),
+        rope.at(-1),
+        bufSlice.at(-1),
+        boxed.at(-1),
+        sub.at(-1),
+        sa.call(shortStr, -2),
+      ];
+
+      const fccRes = [
+        String.fromCharCode(65),
+        String.fromCharCode(0).charCodeAt(0),
+        String.fromCharCode(127).charCodeAt(0),
+        String.fromCharCode(128).charCodeAt(0),
+        String.fromCharCode(0x20ac),
+        String.fromCharCode(65.9),
+        String.fromCharCode(65, 66),
+        String.fromCharCode.call(null, 67),
+      ];
+
+      return [
+        charAtRes.map(show).join(","),
+        cpRes.map(show).join(","),
+        atRes.map(show).join(","),
+        fccRes.map(show).join(","),
+      ].join("|");
+    })()"#;
+    assert_eq!(
+        eval(source),
+        "h,h,h,h,,e,e,,,,é,€,55357,56832,2,€,y,b,b,y,i,own,o,z,€|\
+         104,104,104,104,undef,101,101,undef,233,8364,128512,56832,55296,56320,50,121,128512,\
+         121,33,104,128512|\
+         h,h,h,h,o,h,undef,e,e,o,undef,undef,é,55357,56832,8,z,b,z,!,l|\
+         A,0,127,128,€,A,AB,C"
+    );
+}
+
+#[test]
+fn leaf_date_number_array_and_mut_shortcuts_match_v8() {
+    let source = r#"(() => {
+      const errName = (f) => { try { f(); return "ok"; } catch (e) { return e.name; } };
+      const show = (v) => v === undefined ? "undef" : String(v);
+
+      class SubDate extends Date {}
+      const d1 = new Date(12345);
+      const d2 = new Date(1710510300000);
+      const dNan = new Date(NaN);
+      const sd = new SubDate(54321);
+      const dShadow = new Date(10);
+      dShadow.getTime = () => 99;
+      const dateRes = [
+        d1.getTime(), d1.valueOf(), d2.getTime(), dNan.getTime(),
+        sd.getTime(), sd.valueOf(), dShadow.getTime(),
+        Date.prototype.getTime.call(d1),
+        errName(() => Date.prototype.getTime.call({})),
+      ];
+
+      const numRes = [
+        Number.isFinite(), Number.isFinite(undefined), Number.isFinite(1), Number.isFinite(1.5),
+        Number.isFinite(NaN), Number.isFinite(Infinity), Number.isFinite("1"),
+        Number.isFinite(null),
+        Number.isInteger(), Number.isInteger(1), Number.isInteger(1.0), Number.isInteger(1.5),
+        Number.isInteger(2 ** 53), Number.isInteger(Infinity), Number.isInteger("1"),
+        Number.isNaN(), Number.isNaN(NaN), Number.isNaN(1), Number.isNaN("NaN"),
+        isFinite(), isFinite(undefined), isFinite(null), isFinite(true), isFinite(1),
+        isFinite(1.5), isFinite(NaN), isFinite(Infinity), isFinite("1"),
+        isNaN(), isNaN(undefined), isNaN(null), isNaN(false), isNaN(1),
+        isNaN(NaN), isNaN("NaN"), isNaN("1"),
+      ];
+
+      class SubArr extends Array {}
+      const rev = Proxy.revocable([], {});
+      rev.revoke();
+      const ia = Array.isArray;
+      const arrCheckRes = [
+        Array.isArray(), Array.isArray(null), Array.isArray(1), Array.isArray([]),
+        Array.isArray({}), Array.isArray(new SubArr()), Array.isArray(new Proxy([], {})),
+        ia([]), ia({}), errName(() => Array.isArray(rev.proxy)),
+      ];
+
+      const obj = { k: 1 };
+      const valOfRes = [
+        obj.valueOf() === obj,
+        typeof Object.prototype.valueOf.call(5),
+        errName(() => Object.prototype.valueOf.call(null)),
+      ];
+
+      class SubWS extends WeakSet {}
+      const ws = new WeakSet(), sws = new SubWS(), k1 = {}, k2 = {};
+      const wsShadow = new WeakSet();
+      wsShadow.has = () => "own";
+      const wsRes = [
+        ws.has(k1), ws.add(k1) === ws, ws.has(k1), ws.has(k2), ws.has(1), ws.has(),
+        sws.add(k1) === sws, sws.has(k1), wsShadow.has(k1),
+        WeakSet.prototype.has.call(ws, k1),
+        errName(() => ws.add(1)),
+        errName(() => ws.add()),
+        errName(() => WeakSet.prototype.has.call({}, k1)),
+      ];
+
+      const a1 = [1, 2];
+      const a2 = [1.5, 2.5];
+      const a3 = ["a", "b"];
+      const a4 = [42];
+      const aEmpty = [];
+      const aHole = [1, ,];
+      const aSub = new SubArr(7, 8);
+      const aFrozen = Object.freeze([1]);
+      const aLike = { length: 2, 0: "x", 1: "y" };
+      const ppRes = [
+        a1.push(3), a1.pop(), a1.push(4, 5), a1.push(),
+        a2.pop(), a3.pop(), a4.pop(), aEmpty.pop(), aHole.pop(),
+        aSub.push(9), aSub.pop(),
+        Array.prototype.pop.call(aLike), aLike.length,
+        errName(() => aFrozen.push(2)),
+        errName(() => aFrozen.pop()),
+      ];
+
+      const sym = Symbol("s");
+      const ho = { a: 1, [sym]: 2, 0: 3 };
+      const hoShadow = { a: 1, hasOwnProperty: () => "own" };
+      const hoRes = [
+        ho.hasOwnProperty("a"), ho.hasOwnProperty("toString"), ho.hasOwnProperty(sym),
+        ho.hasOwnProperty(0), ho.hasOwnProperty(), hoShadow.hasOwnProperty("a"),
+        Object.hasOwn(ho, "a"), Object.hasOwn(ho, "toString"), Object.hasOwn({ undefined: 1 }),
+        errName(() => Object.prototype.hasOwnProperty.call(null, "a")),
+      ];
+
+      return [
+        dateRes.map(show).join(","),
+        numRes.map(show).join(","),
+        arrCheckRes.map(show).join(","),
+        valOfRes.map(show).join(","),
+        wsRes.map(show).join(","),
+        ppRes.map(show).join(","),
+        hoRes.map(show).join(","),
+      ].join("|");
+    })()"#;
+    assert_eq!(
+        eval(source),
+        "12345,12345,1710510300000,NaN,54321,54321,99,12345,TypeError|\
+         false,false,true,true,false,false,false,false,false,true,true,false,true,false,false,\
+         false,true,false,false,false,false,true,true,true,true,false,false,true,true,true,\
+         false,false,false,true,true,false|\
+         false,false,false,true,false,true,true,true,false,TypeError|\
+         true,object,TypeError|\
+         false,true,true,false,false,false,true,true,own,true,TypeError,TypeError,TypeError|\
+         3,3,4,4,2.5,b,42,undef,undef,3,9,y,1,TypeError,TypeError|\
+         true,false,true,true,false,own,true,false,true,TypeError"
+    );
+}
+
+#[test]
+fn monkey_patching_bypasses_new_direct_shortcuts() {
+    let source = r#"(() => {
+      const d = new Date(100), ws = new WeakSet(), k = {}, arr = [1, 2];
+      ws.add(k);
+      for (let i = 0; i < 100; i++) {
+        "abc".charAt(1);
+        "abc".codePointAt(1);
+        "abc".at(-1);
+        d.getTime();
+        Number.isFinite(i);
+        Array.isArray(arr);
+        ws.has(k);
+        arr.push(i);
+        arr.pop();
+      }
+      const orig = [
+        String.prototype.charAt,
+        String.prototype.codePointAt,
+        String.prototype.at,
+        Date.prototype.getTime,
+        Number.isFinite,
+        Array.isArray,
+        WeakSet.prototype.has,
+        Array.prototype.pop,
+      ];
+      String.prototype.charAt = () => "CA";
+      String.prototype.codePointAt = () => 11;
+      String.prototype.at = () => "AT";
+      Date.prototype.getTime = () => 22;
+      Number.isFinite = () => 33;
+      Array.isArray = () => 44;
+      WeakSet.prototype.has = () => 55;
+      Array.prototype.pop = () => 66;
+      const out = [
+        "abc".charAt(1),
+        "abc".codePointAt(1),
+        "abc".at(-1),
+        d.getTime(),
+        Number.isFinite(1),
+        Array.isArray(arr),
+        ws.has(k),
+        arr.pop(),
+      ].join("|");
+      [
+        String.prototype.charAt,
+        String.prototype.codePointAt,
+        String.prototype.at,
+        Date.prototype.getTime,
+        Number.isFinite,
+        Array.isArray,
+        WeakSet.prototype.has,
+        Array.prototype.pop,
+      ] = orig;
+      return out;
+    })()"#;
+    assert_eq!(eval(source), "CA|11|AT|22|33|44|55|66");
 }

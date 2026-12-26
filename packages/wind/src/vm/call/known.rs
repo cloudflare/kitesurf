@@ -12,7 +12,7 @@ use super::super::frame::MAX_CALL_DEPTH;
 use super::super::indexed_ops::Ran;
 use super::super::packed::Packed;
 use super::super::{OpResult, Vm, iter};
-use super::native::Native;
+use super::native::{Native, Shortcut};
 use super::{
     call_known_slot, call_known_slow, call_leaf_slot, call_map_slot, call_other, enter,
     fail_callee_ran, forward, native, set_reg,
@@ -37,14 +37,14 @@ fn reenter_shortcut(
     new_argc: u8,
     site_bits: u64,
 ) -> Packed {
-    if shortcut_id.wrapping_sub(2) <= 9 {
+    if Shortcut::is_leaf(shortcut_id) {
         let packed_sc = u32::from(new_argc) | (shortcut_id << 8);
         let value = call_leaf_slot(vm, slot as u32, packed_sc);
         if !value.is_empty() {
             return Packed::from_bits(value.to_bits());
         }
     }
-    if shortcut_id.wrapping_sub(22) <= 6 {
+    if Shortcut::is_map(shortcut_id) {
         let packed_sc = u32::from(new_argc) | (shortcut_id << 8);
         let value = call_map_slot(vm, slot as u32, packed_sc);
         if !value.is_empty() {
@@ -74,7 +74,7 @@ pub(super) fn call_known_via_slot(
         .as_object()
         .and_then(|id| Native::find(vm, id))
         .map_or(0, Native::shortcut_id);
-    if sc.wrapping_sub(2) <= 9 {
+    if Shortcut::is_leaf(sc) {
         let argc = (site_bits >> 8) as u8;
         let val = call_leaf_slot(vm, slot as u32, u32::from(argc) | (sc << 8));
         if !val.is_empty() {
@@ -82,7 +82,7 @@ pub(super) fn call_known_via_slot(
             return Ran::Done;
         }
     }
-    if sc.wrapping_sub(22) <= 6 {
+    if Shortcut::is_map(sc) {
         let argc = (site_bits >> 8) as u8;
         let val = call_map_slot(vm, slot as u32, u32::from(argc) | (sc << 8));
         if !val.is_empty() {

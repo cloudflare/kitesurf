@@ -14,7 +14,7 @@ use crate::heap::{FLAG_EXOTIC, ObjectKind};
 use crate::host::HostHooks;
 use crate::value::{ObjectId, ShapeId, StringId, Value};
 
-use super::super::fast_ops::{pop_array_element, push_array_many};
+use super::super::fast_ops::push_array_many;
 use super::super::indexed_ops::Ran;
 use super::super::packed::Packed;
 use super::super::{CallOutcome, OpResult, Vm, exception, iter, ops, plain_object};
@@ -28,6 +28,7 @@ mod object_string_tests;
 #[macro_use]
 mod shortcut;
 pub(super) use shortcut::Shortcut;
+pub(in crate::vm) use shortcut::{SHORTCUT_DIRECT, SHORTCUT_MAP};
 pub(crate) use shortcut::is_string_replace;
 
 macro_rules! miss {
@@ -370,7 +371,7 @@ pub(super) fn run_shortcut(
         let resume_pc = (site_bits >> 32) as u32;
         return call_next_packed(vm, host, window, argc, resume_pc);
     }
-    if shortcut.0 >= Shortcut::BIND.0 {
+    if shortcut.0 >= Shortcut::BIND.0 && shortcut.0 < SHORTCUT_DIRECT {
         if shortcut == Shortcut::OBJECT_KEYS {
             return first
                 .as_object()
@@ -382,28 +383,15 @@ pub(super) fn run_shortcut(
         if shortcut == Shortcut::OBJECT_GET_PROTOTYPE_OF {
             return get_prototype_of_shortcut(vm, first).to_bits();
         }
-        if shortcut == Shortcut::OBJECT_VALUE_OF {
-            return if this.is_object() {
-                this.to_bits()
-            } else {
-                Value::EMPTY.to_bits()
-            };
-        }
         if shortcut == Shortcut::STRING_SPLIT {
             return date_string::split_shortcut(vm, this, first, second).to_bits();
         }
         if (Shortcut::STRING_INDEX_OF.0..=Shortcut::STRING_TRIM.0).contains(&shortcut.0) {
-            if shortcut.0 <= Shortcut::NUMBER_IS_NAN.0 && shortcut != Shortcut::STRING_INDEX_OF {
-                return number_pred_shortcut(shortcut, argc, first).to_bits();
-            }
             return date_string::string_search_shortcut(vm, shortcut, argc, this, first, second)
                 .to_bits();
         }
         if shortcut == Shortcut::CLZ32 {
             return clz32_shortcut(first).to_bits();
-        }
-        if shortcut == Shortcut::WEAK_SET_HAS {
-            return weak::weak_set_shortcut(vm, this, first).to_bits();
         }
         if shortcut == Shortcut::PARSE_INT {
             return parse::parse_int_shortcut(vm, argc, first, second).to_bits();
@@ -478,65 +466,6 @@ pub(super) fn run_shortcut(
     #[cfg(test)]
     assert_eq!(footprint(vm), before, "{shortcut:?} needs a call");
     value.to_bits()
-}
-
-#[inline(always)]
-fn number_pred_shortcut(shortcut: Shortcut, argc: u8, first: Value) -> Value {
-    match shortcut {
-        Shortcut::GLOBAL_IS_NAN => {
-            if argc == 0 || first.is_undefined() {
-                return Value::TRUE;
-            }
-            if first.is_i32() || first.is_bool() || first.is_null() {
-                return Value::FALSE;
-            }
-            if first.is_f64() {
-                return bool_value(first.as_f64_unchecked().is_nan());
-            }
-            Value::EMPTY
-        }
-        Shortcut::GLOBAL_IS_FINITE => {
-            if argc == 0 || first.is_undefined() {
-                return Value::FALSE;
-            }
-            if first.is_i32() || first.is_bool() || first.is_null() {
-                return Value::TRUE;
-            }
-            if first.is_f64() {
-                return bool_value(first.as_f64_unchecked().is_finite());
-            }
-            Value::EMPTY
-        }
-        Shortcut::NUMBER_IS_INTEGER => {
-            if argc == 0 {
-                return Value::FALSE;
-            }
-            if first.is_i32() {
-                return Value::TRUE;
-            }
-            if first.is_f64() {
-                let n = first.as_f64_unchecked();
-                return bool_value(n.is_finite() && n.trunc() == n);
-            }
-            Value::FALSE
-        }
-        Shortcut::NUMBER_IS_FINITE => {
-            if argc == 0 {
-                return Value::FALSE;
-            }
-            if first.is_i32() {
-                return Value::TRUE;
-            }
-            if first.is_f64() {
-                return bool_value(first.as_f64_unchecked().is_finite());
-            }
-            Value::FALSE
-        }
-        Shortcut::NUMBER_IS_NAN => {
-            bool_value(argc > 0 && first.is_f64() && first.as_f64_unchecked().is_nan())
-        }
-        _ => Value::EMPTY,
-    }
 }
 
 #[inline(always)]
@@ -631,14 +560,10 @@ fn answer(
             };
             Value::from_string(id)
         }
-        Shortcut::IS_ARRAY => is_array(vm, first),
+        Shortcut::CODE_POINT_AT => date_string::code_point_at(vm, this, first, count),
         Shortcut::PUSH if count != 1 => {
             let array = miss!(this.as_object());
             push_array_many(vm, array, window, count)
-        }
-        Shortcut::POP => {
-            let array = miss!(this.as_object());
-            pop_array_element(vm, array)
         }
         Shortcut::LAST_INDEX_OF if count == 1 => search_shortcut_rev(vm, this, first),
         Shortcut::JOIN => join::join_plain(vm, this, first),
@@ -650,10 +575,6 @@ fn answer(
             weak::weak_map_store(vm, map, first, second);
             this
         }
-        Shortcut::DATE_GET_TIME => match date_string::date_time(vm, this) {
-            Some(time) => number(time),
-            None => Value::EMPTY,
-        },
         Shortcut::DATE_SET_TIME if count == 1 => date_string::date_set_time(vm, this, first),
         Shortcut::DATE_GET_FULL_YEAR
         | Shortcut::DATE_GET_MONTH
@@ -750,21 +671,6 @@ pub(crate) use marks::mark_shortcuts;
 pub(super) use hot::{HotOutcome, run_hot, run_leaf, run_map, run_rest};
 #[cfg(test)]
 use marks::MARKS;
-
-/// A proxy is an array if its target is one, and only the host knows about its own objects.
-/// Both can also throw, which `Value::EMPTY` leaves to the function itself.
-#[inline(never)]
-fn is_array(vm: &Vm, value: Value) -> Value {
-    let Some(id) = value.as_object() else {
-        return Value::FALSE;
-    };
-    let header = vm.heap.header(id);
-    let elsewhere = matches!(header.kind, ObjectKind::Proxy | ObjectKind::Host);
-    if elsewhere || header.shape == ShapeId::PROXY {
-        return Value::EMPTY;
-    }
-    bool_value(header.kind == ObjectKind::Array)
-}
 
 #[inline(always)]
 fn object_payload_of(vm: &Vm, this: Value, kind: ObjectKind) -> Option<(ObjectId, u32)> {

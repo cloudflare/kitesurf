@@ -63,6 +63,7 @@ pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 24] = [
         &[
             ("charCodeAt", Shortcut::CHAR_CODE_AT),
             ("charAt", Shortcut::CHAR_AT),
+            ("at", Shortcut::STRING_AT),
             ("toLowerCase", Shortcut::TO_LOWER_CASE),
             ("toUpperCase", Shortcut::TO_UPPER_CASE),
             ("replace", Shortcut::REPLACE),

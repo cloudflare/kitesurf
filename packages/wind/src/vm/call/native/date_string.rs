@@ -643,18 +643,13 @@ fn extra_shortcut(
         | Shortcut::AB_BYTE_LENGTH
         | Shortcut::MAP_SIZE
         | Shortcut::SET_SIZE => getter_shortcut(vm, shortcut, this),
-        Shortcut::CODE_POINT_AT => code_point_at(vm, this, first, count),
         Shortcut::RANDOM => math_random(host),
         Shortcut::NUMBER_TO_STRING => number_to_string(vm, this, first, count),
         Shortcut::STRING_SLICE => string_slice(vm, this, first, second, count),
         Shortcut::NUMBER_CALL => super::parse::number_call(vm, first, count),
         Shortcut::BIGINT_CALL => super::shortcut::bigint_call(vm, count, first),
         Shortcut::OBJ_TO_STRING => super::to_string::object_to_string(vm, this),
-        Shortcut::MAP_DELETE
-        | Shortcut::SET_DELETE
-        | Shortcut::MAP_CLEAR
-        | Shortcut::SET_CLEAR
-        | Shortcut::WEAK_SET_ADD => {
+        Shortcut::MAP_DELETE | Shortcut::SET_DELETE | Shortcut::MAP_CLEAR | Shortcut::SET_CLEAR => {
             super::shortcut::collection_extra_shortcut(vm, shortcut, this, first)
         }
         _ => Value::EMPTY,
@@ -678,7 +673,7 @@ fn code_point_at_slow(vm: &mut Vm, id: StringId, at: u32) -> Value {
 }
 
 #[inline(always)]
-fn code_point_at(vm: &mut Vm, this: Value, first: Value, count: usize) -> Value {
+pub(super) fn code_point_at(vm: &mut Vm, this: Value, first: Value, count: usize) -> Value {
     let Some(id) = this.as_string() else {
         return Value::EMPTY;
     };

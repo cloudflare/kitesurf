@@ -10,6 +10,9 @@ use crate::value::Value;
 use crate::vm::Vm;
 use super::super::rounds::Method;
 
+pub(in crate::vm) const SHORTCUT_DIRECT: u32 = 0x80;
+pub(in crate::vm) const SHORTCUT_MAP: u32 = 0x40;
+
 /// Names a built-in that calls treat in a special way. Its function object holds the number, so
 /// a page that replaces the method also gets rid of the shortcut.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -20,33 +23,9 @@ impl Shortcut {
     /// `call` and `apply`, which only rearrange the arguments of another call. That call can
     /// then have a shortcut of its own.
     pub(in crate::vm::call) const FORWARD: Self = Self(1);
-    pub(in crate::vm::call) const FLOOR: Self = Self(2);
-    pub(in crate::vm::call) const CEIL: Self = Self(3);
-    pub(in crate::vm::call) const TRUNC: Self = Self(4);
-    pub(in crate::vm::call) const ROUND: Self = Self(5);
-    pub(in crate::vm::call) const ABS: Self = Self(6);
-    pub(in crate::vm::call) const SQRT: Self = Self(7);
-    pub(in crate::vm::call) const MIN: Self = Self(8);
-    pub(in crate::vm::call) const MAX: Self = Self(9);
-    pub(in crate::vm::call) const IMUL: Self = Self(10);
-    pub(in crate::vm::call) const CHAR_CODE_AT: Self = Self(11);
-    pub(in crate::vm::call) const CHAR_AT: Self = Self(12);
-    pub(in crate::vm::call) const FROM_CHAR_CODE: Self = Self(13);
-    pub(in crate::vm::call) const HAS_OWN_PROPERTY: Self = Self(14);
-    pub(in crate::vm::call) const HAS_OWN: Self = Self(15);
-    pub(in crate::vm::call) const IS_ARRAY: Self = Self(16);
-    pub(in crate::vm::call) const PUSH: Self = Self(17);
-    pub(in crate::vm::call) const POP: Self = Self(18);
     pub(in crate::vm::call) const INDEX_OF: Self = Self(19);
     pub(in crate::vm::call) const INCLUDES: Self = Self(20);
     pub(in crate::vm::call) const JOIN: Self = Self(21);
-    pub(in crate::vm::call) const MAP_GET: Self = Self(22);
-    pub(in crate::vm::call) const MAP_HAS: Self = Self(23);
-    pub(in crate::vm::call) const MAP_SET: Self = Self(24);
-    pub(in crate::vm::call) const SET_HAS: Self = Self(25);
-    pub(in crate::vm::call) const SET_ADD: Self = Self(26);
-    pub(in crate::vm::call) const WEAK_MAP_GET: Self = Self(27);
-    pub(in crate::vm::call) const WEAK_MAP_HAS: Self = Self(28);
     pub(in crate::vm::call) const WEAK_MAP_SET: Self = Self(29);
     pub(in crate::vm::call) const DATE_NOW: Self = Self(30);
     /// The `next` of generators, which run in the current loop, so it can push a frame. It has no
@@ -58,7 +37,6 @@ impl Shortcut {
     pub(in crate::vm::call) const TO_FIXED: Self = Self(35);
     pub(in crate::vm::call) const DV_GET_F64: Self = Self(36);
     pub(in crate::vm::call) const DV_SET_F64: Self = Self(37);
-    pub(in crate::vm::call) const DATE_GET_TIME: Self = Self(38);
     pub(in crate::vm::call) const DATE_SET_TIME: Self = Self(39);
     pub(in crate::vm::call) const DATE_GET_FULL_YEAR: Self = Self(40);
     pub(in crate::vm::call) const DATE_GET_MONTH: Self = Self(41);
@@ -78,7 +56,6 @@ impl Shortcut {
     pub(in crate::vm::call) const AB_BYTE_LENGTH: Self = Self(55);
     pub(in crate::vm::call) const MAP_SIZE: Self = Self(56);
     pub(in crate::vm::call) const SET_SIZE: Self = Self(57);
-    pub(in crate::vm::call) const CODE_POINT_AT: Self = Self(58);
     pub(in crate::vm::call) const RANDOM: Self = Self(59);
     pub(in crate::vm::call) const NUMBER_TO_STRING: Self = Self(60);
     pub(in crate::vm::call) const PARSE_INT: Self = Self(61);
@@ -93,7 +70,6 @@ impl Shortcut {
     pub(in crate::vm::call) const OBJECT_ASSIGN: Self = Self(80);
     pub(in crate::vm::call) const ARRAY_SLICE: Self = Self(81);
     pub(in crate::vm::call) const ARRAY_CONCAT: Self = Self(82);
-    pub(in crate::vm::call) const WEAK_SET_HAS: Self = Self(83);
     pub(in crate::vm::call) const PROMISE_THEN: Self = Self(84);
     pub(in crate::vm::call) const PROMISE_CATCH: Self = Self(85);
     pub(in crate::vm::call) const PROMISE_RESOLVE: Self = Self(86);
@@ -105,21 +81,16 @@ impl Shortcut {
     pub(in crate::vm::call) const STRING_INDEX_OF: Self = Self(92);
     pub(in crate::vm::call) const GLOBAL_IS_NAN: Self = Self(93);
     pub(in crate::vm::call) const GLOBAL_IS_FINITE: Self = Self(94);
-    pub(in crate::vm::call) const NUMBER_IS_INTEGER: Self = Self(95);
-    pub(in crate::vm::call) const NUMBER_IS_FINITE: Self = Self(96);
-    pub(in crate::vm::call) const NUMBER_IS_NAN: Self = Self(97);
     pub(in crate::vm::call) const STRING_INCLUDES: Self = Self(98);
     pub(in crate::vm::call) const STRING_STARTS_WITH: Self = Self(99);
     pub(in crate::vm::call) const STRING_ENDS_WITH: Self = Self(100);
     pub(in crate::vm::call) const STRING_LAST_INDEX_OF: Self = Self(101);
     pub(in crate::vm::call) const STRING_TRIM: Self = Self(102);
     pub(in crate::vm::call) const OBJECT_GET_PROTOTYPE_OF: Self = Self(103);
-    pub(in crate::vm::call) const OBJECT_VALUE_OF: Self = Self(104);
     pub(in crate::vm::call) const MAP_DELETE: Self = Self(105);
     pub(in crate::vm::call) const SET_DELETE: Self = Self(106);
     pub(in crate::vm::call) const MAP_CLEAR: Self = Self(107);
     pub(in crate::vm::call) const SET_CLEAR: Self = Self(108);
-    pub(in crate::vm::call) const WEAK_SET_ADD: Self = Self(109);
     pub(in crate::vm::call) const DECODE_URI_COMPONENT: Self = Self(111);
     pub(in crate::vm::call) const DECODE_URI: Self = Self(112);
     pub(in crate::vm::call) const STRING_SUBSTRING: Self = Self(113);
@@ -131,6 +102,51 @@ impl Shortcut {
     pub(in crate::vm::call) const FROM_CODE_POINT: Self = Self(119);
     pub(in crate::vm::call) const ARRAY_AT: Self = Self(120);
     pub(in crate::vm::call) const REFLECT_CONSTRUCT: Self = Self(121);
+
+    pub(in crate::vm::call) const FLOOR: Self = Self(0x80);
+    pub(in crate::vm::call) const CEIL: Self = Self(0x81);
+    pub(in crate::vm::call) const TRUNC: Self = Self(0x82);
+    pub(in crate::vm::call) const ROUND: Self = Self(0x83);
+    pub(in crate::vm::call) const ABS: Self = Self(0x84);
+    pub(in crate::vm::call) const SQRT: Self = Self(0x85);
+    pub(in crate::vm::call) const MIN: Self = Self(0x86);
+    pub(in crate::vm::call) const MAX: Self = Self(0x87);
+    pub(in crate::vm::call) const IMUL: Self = Self(0x88);
+    pub(in crate::vm::call) const CHAR_CODE_AT: Self = Self(0x89);
+    pub(in crate::vm::call) const CHAR_AT: Self = Self(0x8A);
+    pub(in crate::vm::call) const CODE_POINT_AT: Self = Self(0x8B);
+    pub(in crate::vm::call) const STRING_AT: Self = Self(0x8C);
+    pub(in crate::vm::call) const DATE_GET_TIME: Self = Self(0x8D);
+    pub(in crate::vm::call) const NUMBER_IS_FINITE: Self = Self(0x8E);
+    pub(in crate::vm::call) const NUMBER_IS_INTEGER: Self = Self(0x8F);
+    pub(in crate::vm::call) const NUMBER_IS_NAN: Self = Self(0x90);
+    pub(in crate::vm::call) const IS_ARRAY: Self = Self(0x91);
+    pub(in crate::vm::call) const OBJECT_VALUE_OF: Self = Self(0x92);
+    pub(in crate::vm::call) const FROM_CHAR_CODE: Self = Self(0x93);
+
+    pub(in crate::vm::call) const MAP_GET: Self = Self(0xC0);
+    pub(in crate::vm::call) const MAP_HAS: Self = Self(0xC1);
+    pub(in crate::vm::call) const MAP_SET: Self = Self(0xC2);
+    pub(in crate::vm::call) const SET_HAS: Self = Self(0xC3);
+    pub(in crate::vm::call) const SET_ADD: Self = Self(0xC4);
+    pub(in crate::vm::call) const WEAK_MAP_GET: Self = Self(0xC5);
+    pub(in crate::vm::call) const WEAK_MAP_HAS: Self = Self(0xC6);
+    pub(in crate::vm::call) const WEAK_SET_HAS: Self = Self(0xC7);
+    pub(in crate::vm::call) const WEAK_SET_ADD: Self = Self(0xC8);
+    pub(in crate::vm::call) const PUSH: Self = Self(0xC9);
+    pub(in crate::vm::call) const POP: Self = Self(0xCA);
+    pub(in crate::vm::call) const HAS_OWN_PROPERTY: Self = Self(0xCB);
+    pub(in crate::vm::call) const HAS_OWN: Self = Self(0xCC);
+
+    #[inline(always)]
+    pub(in crate::vm::call) const fn is_leaf(id: u32) -> bool {
+        (id & (SHORTCUT_DIRECT | SHORTCUT_MAP)) == SHORTCUT_DIRECT
+    }
+
+    #[inline(always)]
+    pub(in crate::vm::call) const fn is_map(id: u32) -> bool {
+        (id & (SHORTCUT_DIRECT | SHORTCUT_MAP)) == (SHORTCUT_DIRECT | SHORTCUT_MAP)
+    }
 
     /// Built-ins that call a function for each element. They push frames too, one after another,
     /// and `call::rounds` numbers them after all others.
@@ -173,8 +189,8 @@ pub(super) fn bigint_call(vm: &mut Vm, count: usize, first: Value) -> Value {
     Value::EMPTY
 }
 
-/// Handles Map/Set `delete`/`clear` and `WeakSet.prototype.add` out of `answer`.
-/// Returns `Value::EMPTY` on incompatible receivers or non-object `WeakSet` keys.
+/// Handles Map/Set `delete`/`clear` out of `answer`.
+/// Returns `Value::EMPTY` on incompatible receivers.
 #[inline(never)]
 pub(super) fn collection_extra_shortcut(
     vm: &mut Vm,
@@ -212,9 +228,6 @@ pub(super) fn collection_extra_shortcut(
             };
             crate::builtins::collections::keyed::set_clear(vm, set);
             Value::UNDEFINED
-        }
-        Shortcut::WEAK_SET_ADD => {
-            crate::builtins::collections::weak::weak_set_add_shortcut(vm, this, first)
         }
         _ => Value::EMPTY,
     }
