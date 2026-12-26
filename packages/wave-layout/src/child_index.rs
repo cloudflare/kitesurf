@@ -16,6 +16,24 @@ const NO_BLOCK: u32 = u32::MAX;
 /// One child's band inside its parent: (child, suffix min top, prefix max bottom).
 type Span = (FragmentId, f32, f32);
 
+/// First index whose predicate is false, in `O(log n)` selects and no data-dependent branch.
+/// The probe sequence matches `slice::partition_point` for every input, partitioned or not,
+/// so callers keep bit-identical results while LLVM emits a `select` per step.
+#[inline]
+pub fn branchless_partition_point<T>(slice: &[T], pred: impl Fn(&T) -> bool) -> usize {
+    let mut base = 0usize;
+    let mut len = slice.len();
+    while len > 1 {
+        let half = len / 2;
+        let mid = base + half;
+        let hit = slice.get(mid).is_some_and(&pred);
+        base = if hit { mid } else { base };
+        len -= half;
+    }
+    let tail = len == 1 && slice.get(base).is_some_and(&pred);
+    base + usize::from(tail)
+}
+
 /// Borrowed view of one parent's spans and the slots whose subtree always moves.
 #[derive(Clone, Copy, Debug)]
 pub struct ParentIndex<'a> {
@@ -27,8 +45,8 @@ impl ParentIndex<'_> {
     /// Visit the children that can cross `[top, bottom]`, in descending slot order, with the
     /// unbounded ones always included.
     pub fn visit_rev(&self, top: f32, bottom: f32, mut visit: impl FnMut(FragmentId)) {
-        let lo = self.spans.partition_point(|span| span.2 < top);
-        let hi = self.spans.partition_point(|span| span.1 <= bottom);
+        let lo = branchless_partition_point(self.spans, |span| span.2 < top);
+        let hi = branchless_partition_point(self.spans, |span| span.1 <= bottom);
         let mut bounded = hi;
         let mut moving = self.unbounded.len();
         loop {

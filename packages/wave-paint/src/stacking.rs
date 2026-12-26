@@ -19,6 +19,9 @@ use wave_layout::sort::{ordered_i32, sort_keyed};
 use wave_layout::view::{LayoutView, Piece, PieceFacts, Rounded, ViewItem};
 use wave_layout::{BoxId, FragmentId};
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use core::arch::wasm32::{f32x4_max, f32x4_min, v128};
+
 use crate::border_image;
 use crate::borders_shadows::CornerRadius;
 use crate::box_styles::BoxStyles;
@@ -439,6 +442,13 @@ struct PlanScratch {
     state: FragmentState,
     frames_scratch: Vec<FrameSpec>,
     outline_entries: Vec<ScheduledOutline>,
+<<<<<<< HEAD
+=======
+    dom_scope_cache: GenVec<Option<DomScope>>,
+    dom_own_cache: GenVec<Option<DomScope>>,
+    dom_path_scratch: Vec<NodeId>,
+    z_sort: Vec<ContextItem>,
+>>>>>>> c047fa69f (wave-layout, wave-paint: prefix-max superblock band index, branchless Shar search, Wasm f32x4 rect ops, LSD radix z-sort)
 }
 
 #[derive(Clone, Copy)]
@@ -453,6 +463,13 @@ impl PlanScratch {
         self.pending.clear();
         self.frames_scratch.clear();
         self.outline_entries.clear();
+<<<<<<< HEAD
+=======
+        self.dom_scope_cache.clear();
+        self.dom_own_cache.clear();
+        self.dom_path_scratch.clear();
+        self.z_sort.clear();
+>>>>>>> c047fa69f (wave-layout, wave-paint: prefix-max superblock band index, branchless Shar search, Wasm f32x4 rect ops, LSD radix z-sort)
         for buckets in &mut self.groups {
             buckets.clear();
         }
@@ -522,6 +539,11 @@ impl PlanScratch {
         trim_vec(&mut self.pending);
         trim_vec(&mut self.frames_scratch);
         trim_vec(&mut self.outline_entries);
+<<<<<<< HEAD
+=======
+        trim_vec(&mut self.dom_path_scratch);
+        trim_vec(&mut self.z_sort);
+>>>>>>> c047fa69f (wave-layout, wave-paint: prefix-max superblock band index, branchless Shar search, Wasm f32x4 rect ops, LSD radix z-sort)
         trim_vec(&mut self.free_groups);
         for buckets in &mut self.groups {
             buckets.trim();
@@ -2130,17 +2152,13 @@ impl<'a> PlanBuilder<'a> {
         scratch: &mut PlanScratch,
         outline_base: usize,
     ) {
-        sort_keyed(&mut buckets.negative, &mut |item| {
-            (ordered_i32(item.z_index), 0)
-        });
+        sort_z_index(&mut buckets.negative, &mut scratch.z_sort);
         self.emit_items(&mut buckets.negative, plan, scratch, outline_base);
         self.emit_items(&mut buckets.blocks, plan, scratch, outline_base);
         self.emit_items(&mut buckets.floats, plan, scratch, outline_base);
         self.emit_items(&mut buckets.foreground, plan, scratch, outline_base);
         self.emit_items(&mut buckets.zero, plan, scratch, outline_base);
-        sort_keyed(&mut buckets.positive, &mut |item| {
-            (ordered_i32(item.z_index), 0)
-        });
+        sort_z_index(&mut buckets.positive, &mut scratch.z_sort);
         self.emit_items(&mut buckets.positive, plan, scratch, outline_base);
         scratch.return_buckets(buckets);
     }
@@ -2544,6 +2562,58 @@ fn push_stacking_item(buckets: &mut ContextBuckets, z_index: i32, item: ContextI
     }
 }
 
+/// Buckets at least this long sort by an 8-bit LSD radix pass per byte that actually varies.
+const RADIX_MIN_ITEMS: usize = 64;
+
+/// Order a z-index bucket stably, so equal z-indexes keep their tree order in either path.
+fn sort_z_index(items: &mut Vec<ContextItem>, buffer: &mut Vec<ContextItem>) {
+    let len = items.len();
+    if len < RADIX_MIN_ITEMS {
+        items.sort_by_key(|item| item.z_index);
+        return;
+    }
+    let key = |item: &ContextItem| (item.z_index as u32) ^ 0x8000_0000;
+    let (mut any, mut all) = (0u32, !0u32);
+    for item in items.iter() {
+        let bits = key(item);
+        any |= bits;
+        all &= bits;
+    }
+    let varying = any ^ all;
+    if varying == 0 {
+        return;
+    }
+    buffer.clear();
+    buffer.extend_from_slice(items);
+    let mut counts = [0u32; 256];
+    for shift in (0..u32::BITS).step_by(8) {
+        if (varying >> shift) & 0xff == 0 {
+            continue;
+        }
+        counts.fill(0);
+        for item in items.iter() {
+            counts[((key(item) >> shift) & 0xff) as usize] += 1;
+        }
+        let mut total = 0u32;
+        for count in counts.iter_mut() {
+            let bucket = *count;
+            *count = total;
+            total += bucket;
+        }
+        for item in items.iter() {
+            let byte = ((key(item) >> shift) & 0xff) as usize;
+            let slot = counts[byte] as usize;
+            counts[byte] += 1;
+            if let Some(out) = buffer.get_mut(slot) {
+                *out = *item;
+            }
+        }
+        // Each pass writes into `buffer` and swaps, so the sorted data stays in `items`.
+        std::mem::swap(items, buffer);
+    }
+    buffer.clear();
+}
+
 fn sticky_offset_for(view: LayoutView, id: Piece, scroll: &ScrollState) -> PhysicalPoint {
     if view.is_sticky(id) {
         view.sticky_offset(id, scroll)
@@ -2661,7 +2731,49 @@ fn ink_rect(ink: PhysicalRect, border: PhysicalRect, origin: PhysicalPoint) -> P
     }
 }
 
+/// Edge lanes `(x, y, x + width, y + height)` of one rect, or `None` on a NaN lane, where
+/// wasm `min`/`max` propagates NaN and `f32::min`/`f32::max` ignore it.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+fn simd_rect_edges(rect: PhysicalRect) -> Option<v128> {
+    use core::arch::wasm32::{f32x4_ne, f32x4_replace_lane, f32x4_splat, i32x4_bitmask};
+    let lanes = f32x4_splat(rect.x);
+    let lanes = f32x4_replace_lane::<1>(lanes, rect.y);
+    let lanes = f32x4_replace_lane::<2>(lanes, rect.x + rect.width);
+    let lanes = f32x4_replace_lane::<3>(lanes, rect.y + rect.height);
+    (i32x4_bitmask(f32x4_ne(lanes, lanes)) == 0).then_some(lanes)
+}
+
+/// Rect from `lo` lanes 0,1 and `hi` lanes 2,3, or `None` when a size is NaN, as `f32::max`
+/// would zero it where wasm `max` keeps the NaN.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+fn rect_from_edges(lo: v128, hi: v128) -> Option<PhysicalRect> {
+    use core::arch::wasm32::{
+        f32x4_extract_lane, f32x4_ne, f32x4_splat, f32x4_sub, i32x4_bitmask, i32x4_shuffle,
+    };
+    let edges = i32x4_shuffle::<0, 1, 6, 7>(lo, hi);
+    let span = f32x4_sub(i32x4_shuffle::<2, 3, 0, 0>(edges, edges), edges);
+    let sizes = f32x4_max(span, f32x4_splat(0.0));
+    if i32x4_bitmask(f32x4_ne(sizes, sizes)) != 0 {
+        return None;
+    }
+    let out = i32x4_shuffle::<0, 1, 4, 5>(edges, sizes);
+    Some(PhysicalRect {
+        x: f32x4_extract_lane::<0>(out),
+        y: f32x4_extract_lane::<1>(out),
+        width: f32x4_extract_lane::<2>(out),
+        height: f32x4_extract_lane::<3>(out),
+    })
+}
+
 fn union_rect(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if let (Some(ea), Some(eb)) = (simd_rect_edges(a), simd_rect_edges(b)) {
+        if let Some(rect) = rect_from_edges(f32x4_min(ea, eb), f32x4_max(ea, eb)) {
+            return rect;
+        }
+    }
     let x0 = a.x.min(b.x);
     let y0 = a.y.min(b.y);
     let x1 = (a.x + a.width).max(b.x + b.width);
@@ -2674,7 +2786,17 @@ fn union_rect(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
     }
 }
 
+<<<<<<< HEAD
 fn intersect_rect(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
+=======
+pub(crate) fn intersect_rect(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if let (Some(ea), Some(eb)) = (simd_rect_edges(a), simd_rect_edges(b)) {
+        if let Some(rect) = rect_from_edges(f32x4_max(ea, eb), f32x4_min(ea, eb)) {
+            return rect;
+        }
+    }
+>>>>>>> c047fa69f (wave-layout, wave-paint: prefix-max superblock band index, branchless Shar search, Wasm f32x4 rect ops, LSD radix z-sort)
     let x0 = a.x.max(b.x);
     let y0 = a.y.max(b.y);
     let x1 = (a.x + a.width).min(b.x + b.width);
@@ -2687,7 +2809,18 @@ fn intersect_rect(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
     }
 }
 
+/// Rect intersection test: four comparisons at once on wasm SIMD, with the scalar form for a
+/// host build or a NaN lane, which compares false exactly as the scalar form does.
 pub(crate) fn rects_intersect(a: PhysicalRect, b: PhysicalRect) -> bool {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if let (Some(ea), Some(eb)) = (simd_rect_edges(a), simd_rect_edges(b)) {
+        use core::arch::wasm32::{f32x4_gt, f32x4_lt, i32x4_bitmask, i32x4_shuffle, v128_and};
+        let lo = i32x4_shuffle::<0, 1, 6, 7>(ea, eb);
+        let hi = i32x4_shuffle::<2, 3, 4, 5>(ea, eb);
+        let left = f32x4_lt(lo, i32x4_shuffle::<2, 3, 0, 1>(lo, lo));
+        let above = f32x4_gt(hi, i32x4_shuffle::<2, 3, 0, 1>(hi, hi));
+        return i32x4_bitmask(v128_and(left, above)) & 0b11 == 0b11;
+    }
     a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y
 }
 

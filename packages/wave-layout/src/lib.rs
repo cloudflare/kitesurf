@@ -53,6 +53,7 @@ use crate::box_builder::{
 };
 use crate::box_tree::kept_boxes::KeptBoxes;
 use crate::box_tree::{BoxKind, BoxTree, PseudoSource};
+use crate::child_index::branchless_partition_point;
 use crate::context::{ConstraintSpace, ExclusionSpace};
 use crate::dirty_nodes::DirtyNodes;
 use crate::fc::anchor::AnchorMap;
@@ -229,6 +230,13 @@ struct EvictedInlines {
     simple_unsorted: bool,
     /// Queries served from this cache, saturating. Bands pay only on repeated views.
     simple_queries: u8,
+    /// Prefix max of `y + height` over sorted `simple`, so a query finds its first hit in log n,
+    /// one envelope per `BAND_BLOCK` entries, and the merged ranges of the last band query.
+    band_prefix: Vec<f32>,
+    band_blocks: Vec<BandEnvelope>,
+    band_hits: Vec<(usize, usize)>,
+    /// Whether the three band fields describe the current sorted `simple`.
+    band_valid: bool,
     /// Partial texts, which only a few giant inline roots have, so they are all checked.
     partials: Vec<SimpleEvicted>,
     /// Complex fragments whose frame only an ancestor clip narrows, so a band query finds them.
@@ -277,13 +285,21 @@ fn retain_banded(
     }
 }
 
+/// The first `y` and the greatest `y + height` of one `BAND_BLOCK` of the sorted banded list.
+#[derive(Clone, Copy, Debug)]
+struct BandEnvelope {
+    min_top: f32,
+    max_bottom: f32,
+}
+
 /// One banded list of evicted inlines and the frame that its entries are placed in.
 struct BandQuery<'a> {
     entries: &'a mut Vec<SimpleEvicted>,
-    unsorted: &'a mut bool,
-    max_height: f32,
     use_bands: bool,
     rows: &'a [(f32, f32)],
+    prefix: &'a [f32],
+    blocks: &'a [BandEnvelope],
+    hits: &'a mut Vec<(usize, usize)>,
     complex_ids: &'a DenseBits,
     root_scroll: f32,
     root_band: (f32, f32),
@@ -332,6 +348,29 @@ impl EvictedInlines {
         }
         let (unsorted, max) = (&mut self.simple_unsorted, &mut self.simple_max_height);
         push_banded(&mut self.simple, unsorted, max, entry);
+        self.band_valid = false;
+    }
+
+    /// Rebuild the prefix max bottom and block envelopes of `simple`, which is sorted by `y`.
+    fn rebuild_band_index(&mut self) {
+        self.band_prefix.clear();
+        self.band_blocks.clear();
+        let mut max_bottom = f32::NEG_INFINITY;
+        for (index, entry) in self.simple.iter().enumerate() {
+            // A NaN bottom is never near, and `f32::max` ignores it, so it bounds nothing.
+            let bottom = entry.y + entry.height;
+            max_bottom = max_bottom.max(bottom);
+            self.band_prefix.push(max_bottom);
+            if index.is_multiple_of(BAND_BLOCK) {
+                self.band_blocks.push(BandEnvelope {
+                    min_top: entry.y,
+                    max_bottom: bottom,
+                });
+            } else if let Some(block) = self.band_blocks.last_mut() {
+                block.max_bottom = block.max_bottom.max(bottom);
+            }
+        }
+        self.band_valid = true;
     }
 
     /// Record a moving complex frame and the ancestors to walk to it.
@@ -353,6 +392,7 @@ impl EvictedInlines {
             return;
         }
         retain_banded(&mut self.simple, &mut self.simple_max_height, removed);
+        self.band_valid = false;
         self.partials.retain(|entry| !removed.contains(&entry.id));
         for &id in removed {
             self.complex_ids.remove(id.index());
@@ -366,6 +406,7 @@ impl EvictedInlines {
         self.simple_max_height = 0.0;
         self.simple_unsorted = false;
         self.simple_queries = 0;
+        self.band_valid = false;
         self.partials.clear();
         self.complex_ids.clear();
         self.moving_ids.clear();
@@ -374,6 +415,8 @@ impl EvictedInlines {
 
     fn shrink(&mut self) {
         self.simple.shrink_to_fit();
+        self.band_prefix.shrink_to_fit();
+        self.band_blocks.shrink_to_fit();
         self.partials.shrink_to_fit();
         self.complex_ids.shrink();
         self.moving_ids.shrink();
@@ -696,8 +739,37 @@ const WIDTH_DROP_MIN_BOXES: usize = 4096;
 const BAND_QUERY_MIN: u8 = 2;
 const BAND_MIN_ENTRIES: usize = 64;
 
+/// Entries per superblock envelope: one envelope skips 64 offscreen entries in one check.
+const BAND_BLOCK: usize = 64;
+
 fn intersects_range(y: f32, height: f32, range: (f32, f32)) -> bool {
     y + height >= range.0 && y <= range.1
+}
+
+/// Append the `[lo, hi)` entry ranges whose block envelope reaches `row`, merging the last.
+fn push_row_hits(
+    hits: &mut Vec<(usize, usize)>,
+    blocks: &[BandEnvelope],
+    lo: usize,
+    hi: usize,
+    row: (f32, f32),
+) {
+    let (top, bottom) = row;
+    let mut cursor = lo;
+    while cursor < hi {
+        let block = cursor / BAND_BLOCK;
+        let next = ((block + 1) * BAND_BLOCK).min(hi);
+        let skipped = blocks
+            .get(block)
+            .is_some_and(|envelope| envelope.max_bottom < top || envelope.min_top > bottom);
+        if !skipped {
+            match hits.last_mut() {
+                Some(last) if cursor <= last.1 => last.1 = last.1.max(next),
+                _ => hits.push((cursor, next)),
+            }
+        }
+        cursor = next;
+    }
 }
 
 fn node_connected_to_document(doc: &Document, node: NodeId) -> bool {
@@ -2651,16 +2723,28 @@ impl LayoutEngine {
         let root_scroll = self.scroll.get(root).y;
         let root_band = self.root_frame().band;
         cache.simple_queries = cache.simple_queries.saturating_add(1);
-        let use_bands = cache.simple_queries >= BAND_QUERY_MIN;
+        let use_bands =
+            cache.simple_queries >= BAND_QUERY_MIN && cache.simple.len() > BAND_MIN_ENTRIES;
+        if use_bands {
+            if cache.simple_unsorted {
+                sort_keyed(&mut cache.simple, &mut |entry| (ordered_f32(entry.y), 0));
+                cache.simple_unsorted = false;
+                cache.band_valid = false;
+            }
+            if !cache.band_valid {
+                cache.rebuild_band_index();
+            }
+        }
         let mut rows = [(0.0f32, 0.0f32); 2];
         let row_count = self.near_rows(root_scroll, root_band, &mut rows);
         let rows = &rows[..row_count];
         let banded = BandQuery {
-            use_bands: use_bands && cache.simple.len() > BAND_MIN_ENTRIES,
+            use_bands,
             entries: &mut cache.simple,
-            unsorted: &mut cache.simple_unsorted,
-            max_height: cache.simple_max_height,
             rows,
+            prefix: &cache.band_prefix,
+            blocks: &cache.band_blocks,
+            hits: &mut cache.band_hits,
             complex_ids: &cache.complex_ids,
             root_scroll,
             root_band,
@@ -2710,10 +2794,11 @@ impl LayoutEngine {
     ) {
         let BandQuery {
             entries,
-            unsorted,
-            max_height,
             use_bands,
             rows,
+            prefix,
+            blocks,
+            hits,
             complex_ids,
             root_scroll,
             root_band,
@@ -2721,34 +2806,20 @@ impl LayoutEngine {
         if entries.is_empty() {
             return;
         }
-        let mut ranges = [(0usize, 0usize); 2];
-        let range_count = if use_bands {
-            if *unsorted {
-                sort_keyed(entries, &mut |entry| (ordered_f32(entry.y), 0));
-                *unsorted = false;
-            }
-            let mut count = 0usize;
+        hits.clear();
+        if use_bands {
+            debug_assert_eq!(prefix.len(), entries.len());
             for &(top, bottom) in rows {
-                let lo = entries.partition_point(|entry| entry.y < top - max_height);
-                let hi = entries.partition_point(|entry| entry.y <= bottom);
-                if lo >= hi {
-                    continue;
-                }
-                if count > 0 && lo <= ranges[count - 1].1 {
-                    ranges[count - 1].1 = ranges[count - 1].1.max(hi);
-                    continue;
-                }
-                ranges[count] = (lo, hi);
-                count += 1;
+                let lo = branchless_partition_point(prefix, |&max_bottom| max_bottom < top);
+                let hi = branchless_partition_point(entries, |entry| entry.y <= bottom);
+                push_row_hits(hits, blocks, lo, hi, (top, bottom));
             }
-            count
         } else {
-            ranges[0] = (0, entries.len());
-            1
-        };
+            hits.push((0, entries.len()));
+        }
         let first_row = rows[0];
         let second_row = rows.get(1).copied().unwrap_or(first_row);
-        for &(lo, hi) in &ranges[..range_count] {
+        for &(lo, hi) in hits.iter() {
             for entry in &entries[lo..hi] {
                 #[cfg(test)]
                 crate::lookup_steps::record();
@@ -2762,10 +2833,10 @@ impl LayoutEngine {
                 };
                 let is_complex = complex_ids.contains(entry.id.index());
                 let frame = if is_complex {
-                    match self.frame_of(entry.id) {
-                        Some((frame, _)) => frame,
-                        None => continue,
-                    }
+                    let Some((frame, _)) = self.frame_of(entry.id) else {
+                        continue;
+                    };
+                    frame
                 } else {
                     BandFrame {
                         y: entry.y,

@@ -4,6 +4,7 @@
 
 //! Per-parent child subtree bounds for cutting the stacking walk by viewport.
 use rustc_hash::FxHashMap;
+use wave_layout::child_index::branchless_partition_point;
 use wave_layout::view::{LayoutView, Piece, Rounded, StyleOwner};
 use crate::box_styles::BoxStyles;
 use super::{
@@ -47,8 +48,8 @@ impl ParentIndex {
     /// Visit the children that can cross `[top, bottom]`, in descending slot order, with the
     /// unbounded ones always included.
     pub(super) fn visit_rev(&self, top: f32, bottom: f32, mut visit: impl FnMut(Piece)) {
-        let lo = self.spans.partition_point(|span| span.2 < top);
-        let hi = self.spans.partition_point(|span| span.1 <= bottom);
+        let lo = branchless_partition_point(&self.spans, |span| span.2 < top);
+        let hi = branchless_partition_point(&self.spans, |span| span.1 <= bottom);
         let mut bounded = hi;
         let mut moving = self.unbounded.len();
         loop {
