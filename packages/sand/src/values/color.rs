@@ -238,6 +238,13 @@ impl Color {
             flags: IS_LEGACY_SRGB,
         }
     }
+    pub(crate) fn from_rgba8(rgba: [u8; 4]) -> Self {
+        let [r, g, b, a] = rgba;
+        Self::srgb_legacy(r, g, b, f32::from(a) / 255.0)
+    }
+    pub(crate) fn serializes_as_legacy(&self) -> bool {
+        self.flags & IS_LEGACY_SRGB != 0 && !self.has_none()
+    }
     pub fn convert(self, space: ColorSpace) -> Self {
         convert::convert(self, space)
     }

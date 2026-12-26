@@ -16,6 +16,7 @@ use crate::properties::{
     lookup_property, property_meta, resolve_logical_property, PropertyId, ValueGrammar,
 };
 use crate::values::calc::CalcNode;
+use crate::values::color::Color;
 
 impl StylePool {
     pub fn serialize_property(&self, id: StyleId, prop: &str) -> Option<String> {
@@ -48,12 +49,15 @@ impl StylePool {
                     .ext_value(style.ext, physical)
                     .cloned()
                     .or_else(|| crate::properties::ext::initial_value(self, physical))?;
-                let current = self.paint(style.paint).color;
+                let paint = self.paint(style.paint);
+                let current = paint
+                    .color_full
+                    .unwrap_or_else(|| Color::from_rgba8(paint.color.0));
                 let mut out = String::new();
                 let is_caret_auto = physical == PropertyId::CaretColor
                     && matches!(value, crate::properties::ext::ExtValue::Keyword("auto"));
                 if is_caret_auto {
-                    out.push_str(&fmt_color(current));
+                    current.write(&mut out);
                 } else {
                     value.write_with_current(self, current, &mut out);
                 }
@@ -96,7 +100,15 @@ impl StylePool {
             "border-left-color" => fmt_opt_color(paint.border_color[3]),
             "overflow-x" => style.overflow_x.as_str().to_owned(),
             "overflow-y" => style.overflow_y.as_str().to_owned(),
-            "color" => fmt_color(paint.color),
+            "color" => {
+                if let Some(color) = paint.color_full {
+                    let mut out = String::new();
+                    color.write(&mut out);
+                    out
+                } else {
+                    fmt_color(paint.color)
+                }
+            }
             "background-color" => fmt_color(paint.background_color),
             "opacity" => fmt_num(paint.opacity),
             "visibility" => paint.visibility.as_str().to_owned(),

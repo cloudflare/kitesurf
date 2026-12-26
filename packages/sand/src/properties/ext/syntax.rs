@@ -8,9 +8,9 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::rc::Rc;
 
-use crate::cascade::apply::parse::resolve_color_value;
+use crate::cascade::apply::parse::parse_ext_color;
 use crate::computed::bg_filters::parse_background_images;
-use crate::computed::types::{LengthPct, Rgba8};
+use crate::computed::types::LengthPct;
 use crate::computed::WritingMode;
 use crate::computed::StylePool;
 use crate::limits::StyleLimits;
@@ -602,7 +602,7 @@ fn parse_node<'a>(
             ) {
                 return None;
             }
-            let color = resolve_color_value(component.text(), ctx.dark_mode, Rgba8::BLACK)?;
+            let color = parse_ext_color(component.text(), ctx.dark_mode, ctx.eval, ctx.limits)?;
             Some(Some(ExtValue::Color(color)))
         }
         Syntax::Image => {

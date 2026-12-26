@@ -259,6 +259,50 @@ mod tests {
     }
 
     #[test]
+    fn wide_gamut_color_serializes_and_inherits() {
+        let (styles, parent, child) = resolve_two(".parent { color: color(srgb 0.1 0.1 0.1); }");
+        assert_eq!(
+            serialized(&styles, parent, "color").as_deref(),
+            Some("color(srgb 0.1 0.1 0.1)")
+        );
+        assert_eq!(
+            serialized(&styles, parent, "caret-color").as_deref(),
+            Some("color(srgb 0.1 0.1 0.1)")
+        );
+        assert_eq!(
+            serialized(&styles, parent, "column-rule-color").as_deref(),
+            Some("color(srgb 0.1 0.1 0.1)")
+        );
+        assert_eq!(
+            serialized(&styles, child, "color").as_deref(),
+            Some("color(srgb 0.1 0.1 0.1)")
+        );
+        let (styles, parent, _) = resolve_two(".parent { color: alpha(from red / 0.5); }");
+        assert_eq!(
+            serialized(&styles, parent, "color").as_deref(),
+            Some("color(srgb 1 0 0 / 0.5)")
+        );
+        let (styles, parent, child) =
+            resolve_two(".parent { color: color(srgb 1 0 0 / 0.5); } .child { color: blue; }");
+        let parent_paint = styles
+            .pool
+            .paint(styles.pool.get(styles.style_for(parent.as_usize())).paint);
+        let child_paint = styles
+            .pool
+            .paint(styles.pool.get(styles.style_for(child.as_usize())).paint);
+        assert!(parent_paint.color_full.is_some());
+        assert!(child_paint.color_full.is_none());
+        assert_eq!(
+            serialized(&styles, parent, "color").as_deref(),
+            Some("color(srgb 1 0 0 / 0.5)")
+        );
+        assert_eq!(
+            serialized(&styles, child, "color").as_deref(),
+            Some("rgb(0, 0, 255)")
+        );
+    }
+
+    #[test]
     fn no_ext_value_has_no_entry_and_box_stays_small() {
         let (styles, parent, _) = resolve_two(".parent { color: red; }");
         let id = styles.style_for(parent.as_usize());

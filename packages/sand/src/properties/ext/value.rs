@@ -7,9 +7,10 @@
 use std::hash::{Hash, Hasher};
 
 use crate::computed::bg_filters::{BgImage, GradientStop};
-use crate::computed::serialize::{fmt_color, fmt_lp, fmt_num, fmt_px};
-use crate::computed::types::{FieldOps, LengthPct, Rgba8};
+use crate::computed::serialize::{fmt_lp, fmt_num, fmt_px};
+use crate::computed::types::{FieldOps, LengthPct};
 use crate::computed::StylePool;
+use crate::values::color::Color;
 
 /// Separator between items of a list value.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -33,7 +34,7 @@ pub enum ExtValue {
     LengthPct(LengthPct),
     Angle(f32),
     Time(f32),
-    Color(Option<Rgba8>),
+    Color(Option<Color>),
     Image(Box<BgImage>),
     List {
         sep: Sep,
@@ -197,19 +198,19 @@ fn write_gradient_prefix(kind: &str, repeating: bool, out: &mut String) {
     out.push_str("-gradient(");
 }
 
-fn write_color(value: Option<Rgba8>, current: Option<Rgba8>, out: &mut String) {
+fn write_color(value: Option<Color>, current: Option<Color>, out: &mut String) {
     match value.or(current) {
-        Some(color) => out.push_str(&fmt_color(color)),
+        Some(color) => color.write(out),
         None => out.push_str("currentcolor"),
     }
 }
 
-fn write_stops(stops: &[GradientStop], pool: &StylePool, current: Option<Rgba8>, out: &mut String) {
+fn write_stops(stops: &[GradientStop], pool: &StylePool, current: Option<Color>, out: &mut String) {
     for (index, stop) in stops.iter().enumerate() {
         if index > 0 {
             out.push_str(", ");
         }
-        write_color(stop.color, current, out);
+        write_color(stop.color.map(|c| Color::from_rgba8(c.0)), current, out);
         if let Some(position) = stop.position {
             out.push(' ');
             out.push_str(&fmt_lp(pool, position));
@@ -217,7 +218,7 @@ fn write_stops(stops: &[GradientStop], pool: &StylePool, current: Option<Rgba8>,
     }
 }
 
-fn write_image(image: &BgImage, pool: &StylePool, current: Option<Rgba8>, out: &mut String) {
+fn write_image(image: &BgImage, pool: &StylePool, current: Option<Color>, out: &mut String) {
     match image {
         BgImage::None => out.push_str("none"),
         BgImage::Url(url) => {
@@ -267,11 +268,11 @@ impl ExtValue {
     }
 
     /// Write the resolved text, with `currentcolor` as `current`.
-    pub fn write_with_current(&self, pool: &StylePool, current: Rgba8, out: &mut String) {
+    pub fn write_with_current(&self, pool: &StylePool, current: Color, out: &mut String) {
         self.write_value(pool, Some(current), out);
     }
 
-    fn write_value(&self, pool: &StylePool, current: Option<Rgba8>, out: &mut String) {
+    fn write_value(&self, pool: &StylePool, current: Option<Color>, out: &mut String) {
         match self {
             Self::Keyword(value) => out.push_str(value),
             Self::Ident(value) => serialize_identifier(value, out),

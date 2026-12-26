@@ -9,6 +9,7 @@ use std::hash::{Hash, Hasher};
 use crate::atom::AtomId;
 use crate::properties::ext::ExtValue;
 use crate::properties::PropertyId;
+use crate::values::color::Color;
 
 use super::bg_filters::{BgImage, FilterOp, GradientStop};
 use super::shapes::{
@@ -68,7 +69,7 @@ macro_rules! identity_ops {
     };
 }
 
-identity_ops!(u8, u16, u32, i32, bool, Rgba8);
+identity_ops!(u8, u16, u32, i32, bool, Rgba8, Color);
 
 impl FieldOps for f32 {
     fn canon_field(&self) -> Self {
@@ -1023,7 +1024,8 @@ style_struct! {
 style_struct! {
     /// Paint properties stored in the pool's paint table.
     PaintStyle {
-        color: Rgba8 = Rgba8::BLACK, background_color: Rgba8 = Rgba8::TRANSPARENT,
+        color: Rgba8 = Rgba8::BLACK, color_full: Option<Color> = None,
+        background_color: Rgba8 = Rgba8::TRANSPARENT,
         border_color: [Option<Rgba8>; 4] = [None; 4],
         border_style: [BorderStyle; 4] = [BorderStyle::None; 4],
         border_radius: [CornerRadius; 4] = [CornerRadius { x: LengthPct::Px(0.0), y: LengthPct::Px(0.0) }; 4],
@@ -1060,6 +1062,7 @@ impl PaintStyle {
     pub(crate) fn inherited_projection(self) -> Self {
         Self {
             color: self.color,
+            color_full: self.color_full,
             visibility: self.visibility,
             outline_width: 0.0,
             ..Self::default()

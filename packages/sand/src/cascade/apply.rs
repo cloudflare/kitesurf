@@ -39,6 +39,7 @@ use crate::values::var::{
     collect_var_references, substitute_vars_into_with_budget, substitute_vars_with_limit,
     try_borrow_simple_var,
 };
+use crate::values::color::Color as FullColor;
 use crate::values::EvalContext;
 
 macro_rules! assign_some {
@@ -2195,8 +2196,15 @@ fn apply_compiled_color(
     use PropertyId::*;
     match prop {
         Color => {
-            let fallback = s.parent_paint(pool).color;
-            set(&mut s.paint_mut(pool).color, rgba.unwrap_or(fallback))
+            let parent = s.parent_paint(pool);
+            let (color, color_full) = match rgba {
+                Some(c) => (c, None),
+                None => (parent.color, parent.color_full),
+            };
+            let paint = s.paint_mut(pool);
+            paint.color = color;
+            paint.color_full = color_full;
+            true
         }
         BackgroundColor => match rgba {
             Some(c) => {
@@ -2781,7 +2789,9 @@ fn copy_rare_or_paint(
             s.rare_mut(pool).container_name = r.container_name;
         }
         Color => {
-            s.paint_mut(pool).color = p.color;
+            let paint = s.paint_mut(pool);
+            paint.color = p.color;
+            paint.color_full = p.color_full;
         }
         BackgroundColor => {
             s.bg_is_current = false;
@@ -3271,10 +3281,23 @@ fn apply_paint(
     use PropertyId::*;
     match prop {
         Color => {
-            let parent_color = s.parent_paint(pool).color;
-            match parse::resolve_color_value(v, env.dark_mode, parent_color) {
-                Some(opt) => {
-                    s.paint_mut(pool).color = opt.unwrap_or(parent_color);
+            let parent = s.parent_paint(pool);
+            let parent_color = parent.color;
+            let parent_full = parent
+                .color_full
+                .unwrap_or_else(|| FullColor::from_rgba8(parent_color.0));
+            match parse::resolve_full_color(
+                v,
+                env.dark_mode,
+                parent_full,
+                parent_color,
+                ctx,
+                limits,
+            ) {
+                Some((rgba, full)) => {
+                    let paint = s.paint_mut(pool);
+                    paint.color = rgba;
+                    paint.color_full = full;
                     true
                 }
                 None => false,

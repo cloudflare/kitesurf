@@ -22,6 +22,7 @@ use crate::properties::{
 use crate::values::calc::{
     eval_angle, eval_number, parse_length_or_pct_tree, strip_prefix_ci, CalcLength,
 };
+use crate::values::color::{parse_specified_color, Color, SpecifiedColor};
 use crate::values::{parse_color, parse_length_or_pct, ColorValue, EvalContext, ResolvedLengthPct};
 
 fn find_ci<T: Copy>(table: &[T], as_str: fn(T) -> &'static str, trimmed: &str) -> Option<T> {
@@ -1275,6 +1276,38 @@ pub(crate) fn resolve_color_value(
         ColorValue::CurrentColor => Some(None),
         ColorValue::SystemColor(name) => {
             Some(Some(system_color(name, dark_mode, fallback_current)))
+        }
+    }
+}
+
+pub(crate) fn resolve_full_color(
+    v: &str,
+    dark_mode: bool,
+    current: Color,
+    fallback: Rgba8,
+    eval: &EvalContext,
+    limits: &StyleLimits,
+) -> Option<(Rgba8, Option<Color>)> {
+    let spec = parse_specified_color(v, dark_mode, eval, limits)?;
+    let system = |name: &str| Color::from_rgba8(system_color(name, dark_mode, fallback).0);
+    let resolved = spec.resolve(current, &system, eval, limits);
+    let rgba = Rgba8(resolved.to_rgba8());
+    let full = (!resolved.serializes_as_legacy()).then_some(resolved);
+    Some((rgba, full))
+}
+
+pub(crate) fn parse_ext_color(
+    v: &str,
+    dark_mode: bool,
+    eval: &EvalContext,
+    limits: &StyleLimits,
+) -> Option<Option<Color>> {
+    match parse_specified_color(v, dark_mode, eval, limits)? {
+        SpecifiedColor::CurrentColor => Some(None),
+        spec => {
+            let system =
+                |name: &str| Color::from_rgba8(system_color(name, dark_mode, Rgba8::BLACK).0);
+            Some(Some(spec.resolve(Color::BLACK, &system, eval, limits)))
         }
     }
 }

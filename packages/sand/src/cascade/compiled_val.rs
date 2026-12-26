@@ -15,7 +15,6 @@ use crate::computed::{
 };
 use crate::cascade::apply::parse::{allows_negative_length, allows_none_length_auto};
 use crate::properties::{parse_css_wide, property_meta, CssWideKeyword, PropertyId, ValueGrammar};
-use crate::values::{parse_color, ColorValue};
 
 /// Compact pre-parsed declaration value. Anything complex stays [`CompiledValue::Raw`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -288,9 +287,17 @@ fn compile_color(lower: &str) -> CompiledValue {
     if !lower.starts_with('#') && lower.contains("light-dark(") {
         return CompiledValue::Raw;
     }
-    match parse_color(lower, false) {
-        Some(ColorValue::Rgba(rgba)) => CompiledValue::Color(Rgba8(rgba)),
-        Some(ColorValue::CurrentColor) => CompiledValue::CurrentColor,
+    let eval = crate::values::calc::EvalContext::default();
+    let limits = crate::limits::StyleLimits::default();
+    let Some(spec) = crate::values::color::parse_specified_color(lower, false, &eval, &limits)
+    else {
+        return CompiledValue::Raw;
+    };
+    match spec {
+        crate::values::color::SpecifiedColor::CurrentColor => CompiledValue::CurrentColor,
+        crate::values::color::SpecifiedColor::Absolute(color) if color.serializes_as_legacy() => {
+            CompiledValue::Color(Rgba8(color.to_rgba8()))
+        }
         _ => CompiledValue::Raw,
     }
 }
