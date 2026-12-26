@@ -148,30 +148,36 @@ impl Entry<Accessor> {
 /// Boxed because embedders move the `Vm` in and out of its owner around host callbacks,
 /// and the table would otherwise be copied each time. Tables are allocated on first insert.
 pub(crate) struct ProtoCache {
-    pub(super) entries: Option<Box<[Entry<Value>]>>,
-    accessors: Option<Box<[Entry<Accessor>]>>,
-    additions: Option<Box<[Addition]>>,
-    pub(super) root_additions: Option<Box<[Addition]>>,
+    pub(super) entries: Option<Box<[Entry<Value>; ENTRIES]>>,
+    accessors: Option<Box<[Entry<Accessor>; ACCESSORS]>>,
+    additions: Option<Box<[Addition; ENTRIES]>>,
+    pub(super) root_additions: Option<Box<[Addition; ROOT_ADDITIONS]>>,
     pub(super) root_addition_epoch: u32,
-    pub(super) places: Option<Box<[Place]>>,
+    pub(super) places: Option<Box<[Place; ENTRIES]>>,
     pub(super) last_absent: u64,
     pub(super) indices: [Indices; INDEX_CHAINS],
     pub(super) dv_byte_length_epoch: u64,
     pub(crate) proxy_define_clear_epoch: u64,
     pub(crate) key_cache_gc: u64,
     pub(crate) key_cache: [u64; 16],
-    pub(super) getters: Option<Box<[GetterEntry]>>,
+    pub(super) getters: Option<Box<[GetterEntry; GETTERS]>>,
     typed_lengths: Option<Box<[u64; TYPED_LENGTHS]>>,
     getter_misses: u64,
 }
-fn table<T: Copy, const N: usize>(slot: &mut Option<Box<[T]>>, empty: T) -> &mut [T] {
-    slot.get_or_insert_with(|| vec![empty; N].into_boxed_slice())
+fn table<T: Copy, const N: usize>(slot: &mut Option<Box<[T; N]>>, empty: T) -> &mut [T; N] {
+    slot.get_or_insert_with(|| {
+        vec![empty; N]
+            .into_boxed_slice()
+            .try_into()
+            .ok()
+            .expect("fixed table length")
+    })
 }
-pub(super) fn getters_mut(vm: &mut Vm) -> &mut [GetterEntry] {
+pub(super) fn getters_mut(vm: &mut Vm) -> &mut [GetterEntry; GETTERS] {
     table::<GetterEntry, GETTERS>(&mut vm.proto_cache.getters, GetterEntry::EMPTY)
 }
 /// Clears a table that was allocated already and leaves a missing one missing.
-fn clear_table<T: Copy>(slot: &mut Option<Box<[T]>>, empty: T) {
+fn clear_table<T: Copy, const N: usize>(slot: &mut Option<Box<[T; N]>>, empty: T) {
     if let Some(entries) = slot.as_deref_mut() {
         entries.fill(empty);
     }
@@ -360,7 +366,7 @@ pub(super) fn epoch(vm: &Vm, start: ObjectId, above: bool) -> u32 {
 #[inline(always)]
 fn probe_entry<T: Copy, const N: usize>(
     vm: &Vm,
-    entries: &Option<Box<[Entry<T>]>>,
+    entries: &Option<Box<[Entry<T>; N]>>,
     start: ObjectId,
     atom: Atom,
 ) -> Option<Entry<T>> {
@@ -381,7 +387,7 @@ fn probe_entry<T: Copy, const N: usize>(
 #[inline(always)]
 fn probe<T: Copy, const N: usize>(
     vm: &Vm,
-    entries: &Option<Box<[Entry<T>]>>,
+    entries: &Option<Box<[Entry<T>; N]>>,
     start: ObjectId,
     atom: Atom,
 ) -> Option<T> {
@@ -610,7 +616,7 @@ pub(crate) fn record_accessor(
     Some((pair_base as u32, is_trivial))
 }
 fn insert<T: Copy, const N: usize>(
-    entries: &mut [Entry<T>],
+    entries: &mut [Entry<T>; N],
     start: ObjectId,
     atom: Atom,
     entry: Entry<T>,
