@@ -1356,13 +1356,10 @@ fn run_horizontal(
                     let pb = &padded[s0 + k + 1..s0 + k + 1 + n_samples];
                     let pc = &padded[s0 + k + 2..s0 + k + 2 + n_samples];
                     let pd = &padded[s0 + k + 3..s0 + k + 3 + n_samples];
-                    for j in 0..n_samples {
-                        let mut acc = samples[j];
-                        acc = pa[j].mul_add(wa, acc);
-                        acc = pb[j].mul_add(wb, acc);
-                        acc = pc[j].mul_add(wc, acc);
-                        acc = pd[j].mul_add(wd, acc);
-                        samples[j] = acc;
+                    for ((((out, &a), &b), &c), &d) in
+                        samples.iter_mut().zip(pa).zip(pb).zip(pc).zip(pd)
+                    {
+                        *out = d.mul_add(wd, c.mul_add(wc, b.mul_add(wb, a.mul_add(wa, *out))));
                     }
                     k += 4;
                 }
@@ -1578,13 +1575,10 @@ fn run_vertical(
                 let pb = &cache_data[sb..sb + n_samples];
                 let pc = &cache_data[sc..sc + n_samples];
                 let pd = &cache_data[sd..sd + n_samples];
-                for j in 0..n_samples {
-                    let mut acc = out_row[j];
-                    acc = pa[j].mul_add(wa, acc);
-                    acc = pb[j].mul_add(wb, acc);
-                    acc = pc[j].mul_add(wc, acc);
-                    acc = pd[j].mul_add(wd, acc);
-                    out_row[j] = acc;
+                for ((((out, &a), &b), &c), &d) in
+                    out_row.iter_mut().zip(pa).zip(pb).zip(pc).zip(pd)
+                {
+                    *out = d.mul_add(wd, c.mul_add(wc, b.mul_add(wb, a.mul_add(wa, *out))));
                 }
                 ti += 4;
             }

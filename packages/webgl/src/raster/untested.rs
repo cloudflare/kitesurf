@@ -2504,11 +2504,14 @@ impl<'a> Raster<'a> {
                             bfy[ql] = frag_y;
                         }
                     }
-                    if stride != 0 {
-                        for (out, (&row, &dx)) in fs_in
+                    let n_vary = stride
+                        .min(fs_in.len())
+                        .min(affine_row.len())
+                        .min(affine_dx.len());
+                    if n_vary != 0 {
+                        for (out, (&row, &dx)) in fs_in[..n_vary]
                             .iter_mut()
-                            .zip(affine_row.iter().zip(affine_dx.iter()))
-                            .take(stride)
+                            .zip(affine_row[..n_vary].iter().zip(&affine_dx[..n_vary]))
                         {
                             if dx == 0.0 {
                                 out.0 = [row; QUADS_PER_BATCH];

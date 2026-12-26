@@ -1481,6 +1481,7 @@ impl<'a> Raster<'a> {
                 }
             }
         };
+        let ql = ql & QUAD_MASK;
         let lane0 = ql * 4;
         self.batch.qx[ql] = qx;
         self.batch.qy[ql] = qy;
@@ -1504,26 +1505,19 @@ impl<'a> Raster<'a> {
             );
         }
         let flat_mask = ctx.flat_mask;
+        let (triples, _) = src.as_chunks::<3>();
         if flat_mask == 0 {
-            for (out, v) in self.batch.fs_in.iter_mut().zip(src.chunks_exact(3)) {
-                let [a, d1, d2] = v else { continue };
-                let (s0, s1) = splat_pair(*a, *d1);
-                out.0[ql] = s0.add(s1.mul(pw1)).add(Lane4::splat_f32(*d2).mul(pw2));
+            for (out, &[a, d1, d2]) in self.batch.fs_in.iter_mut().zip(triples) {
+                let (s0, s1) = splat_pair(a, d1);
+                out.0[ql] = s0.add(s1.mul(pw1)).add(Lane4::splat_f32(d2).mul(pw2));
             }
         } else {
-            for (i, (out, v)) in self
-                .batch
-                .fs_in
-                .iter_mut()
-                .zip(src.chunks_exact(3))
-                .enumerate()
-            {
-                let [a, d1, d2] = v else { continue };
+            for (i, (out, &[a, d1, d2])) in self.batch.fs_in.iter_mut().zip(triples).enumerate() {
                 out.0[ql] = if (flat_mask >> i) & 1 != 0 {
                     Lane4::splat_bits(a.to_bits())
                 } else {
-                    let (s0, s1) = splat_pair(*a, *d1);
-                    s0.add(s1.mul(pw1)).add(Lane4::splat_f32(*d2).mul(pw2))
+                    let (s0, s1) = splat_pair(a, d1);
+                    s0.add(s1.mul(pw1)).add(Lane4::splat_f32(d2).mul(pw2))
                 };
             }
         }
@@ -1584,26 +1578,19 @@ impl<'a> Raster<'a> {
             return;
         };
         let flat_mask = ctx.flat_mask;
+        let (triples, _) = src.as_chunks::<3>();
         if flat_mask == 0 {
-            for (out, v) in self.batch.fs_in.iter_mut().zip(src.chunks_exact(3)) {
-                let [a, d1, d2] = v else { continue };
-                let (s0, s1) = splat_pair(*a, *d1);
-                out.0[ql] = s0.add(s1.mul(pw1)).add(Lane4::splat_f32(*d2).mul(pw2));
+            for (out, &[a, d1, d2]) in self.batch.fs_in.iter_mut().zip(triples) {
+                let (s0, s1) = splat_pair(a, d1);
+                out.0[ql] = s0.add(s1.mul(pw1)).add(Lane4::splat_f32(d2).mul(pw2));
             }
         } else {
-            for (i, (out, v)) in self
-                .batch
-                .fs_in
-                .iter_mut()
-                .zip(src.chunks_exact(3))
-                .enumerate()
-            {
-                let [a, d1, d2] = v else { continue };
+            for (i, (out, &[a, d1, d2])) in self.batch.fs_in.iter_mut().zip(triples).enumerate() {
                 out.0[ql] = if (flat_mask >> i) & 1 != 0 {
                     Lane4::splat_bits(a.to_bits())
                 } else {
-                    let (s0, s1) = splat_pair(*a, *d1);
-                    s0.add(s1.mul(pw1)).add(Lane4::splat_f32(*d2).mul(pw2))
+                    let (s0, s1) = splat_pair(a, d1);
+                    s0.add(s1.mul(pw1)).add(Lane4::splat_f32(d2).mul(pw2))
                 };
             }
         }
