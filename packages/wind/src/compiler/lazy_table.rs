@@ -98,6 +98,7 @@ pub(crate) const CTX_CLASS_INIT: u16 = 1 << 4;
 pub(crate) const CTX_AWAIT_RESERVED: u16 = 1 << 5;
 pub(crate) const CTX_YIELD_RESERVED: u16 = 1 << 6;
 pub(crate) const CTX_PROPOSALS: u16 = 1 << 7;
+pub(crate) const CTX_PATCH_FIELDS: u16 = 1 << 12;
 
 pub(crate) fn kind_code(kind: FunctionKind) -> u16 {
     match kind {

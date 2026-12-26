@@ -400,11 +400,14 @@ fn lazy_policy_threshold_immediate_and_force() {
         "function f() { eval('1') }",
         "function f(o) { with (o) { } }",
         "function f() { class C { #x; m() { return this.#x } } }",
-        "class C { constructor() { return 1 } }",
         "class C { async m() { return 1 } *g() { yield 2 } }",
     ] {
         assert_eq!(entry_count(source, force()), 0, "source {source}");
     }
+    assert_eq!(
+        entry_count("class C { constructor() { return 1 } }", force()),
+        1
+    );
     assert_eq!(
         entry_count("class C { m() { return 1 } get x() { return 2 } }", force()),
         2

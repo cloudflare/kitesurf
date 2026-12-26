@@ -238,11 +238,10 @@ impl Parser<'_> {
             allow_super_call,
             strict_override: Some(true),
             arity,
-            lazy_preparse: kind != MethodKind::Constructor
-                && !matches!(
-                    key,
-                    PropKey::Computed(_) | PropKey::Private(_) | PropKey::Number(_)
-                ),
+            lazy_preparse: !matches!(
+                key,
+                PropKey::Computed(_) | PropKey::Private(_) | PropKey::Number(_)
+            ),
         })?;
         Ok(ClassElementAst::Method {
             key,

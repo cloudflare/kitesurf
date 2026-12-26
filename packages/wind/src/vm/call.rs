@@ -20,8 +20,7 @@ pub(crate) use cache::{CallCache, PairPtr};
 use smallvec::SmallVec;
 use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
 use crate::compiler::bytecode::{
-    CALL_ITERATOR_METHOD, Chunk, ChunkBody, ChunkFlags, Entry, Opcode, decode_a, decode_c,
-    decode_op,
+    CALL_ITERATOR_METHOD, ChunkBody, ChunkFlags, Entry, Opcode, decode_a, decode_c, decode_op,
 };
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_CALLABLE, FLAG_CTOR, ObjectKind, ObjHeader};
@@ -75,9 +74,7 @@ pub(super) fn closure_flags(vm: &Vm, header: ObjHeader) -> Option<ChunkFlags> {
     vm.chunk_flags(chunk)
 }
 pub(super) fn chunk_is_derived_ctor(vm: &Vm, chunk: ChunkId) -> bool {
-    vm.chunks
-        .get(chunk)
-        .and_then(Chunk::flags)
+    vm.chunk_flags(chunk)
         .is_some_and(|flags| flags.has(ChunkFlags::DERIVED_CTOR))
 }
 pub(super) fn is_default_derived_ctor(vm: &mut Vm, callee: ObjectId, chunk: ChunkId) -> bool {

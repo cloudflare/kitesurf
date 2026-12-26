@@ -10,7 +10,7 @@ use crate::atom::Atom;
 use crate::compiler::bytecode::{ChunkArena, ChunkMark};
 use crate::error::{ErrorKind, Span};
 use crate::parser::PError as CError;
-use crate::parser::ast::{ExprKind, FnId, Program, PropAst, StmtKind};
+use crate::parser::ast::{ClassElementAst, ExprKind, FnId, Program, PropAst, StmtKind};
 
 /// Parent compiler scope snapshot recorded when a function body was deferred.
 #[derive(Clone, Debug)]
@@ -194,6 +194,13 @@ pub(crate) fn find_function_id(program: &Program) -> Option<FnId> {
                             PropAst::Method { func, .. } => Some(*func),
                             _ => None,
                         }
+                    });
+                }
+                if let ExprKind::Class(class) = kind {
+                    let elems = arena.classes[class.0 as usize].elems;
+                    return arena.class_elems(elems).iter().find_map(|elem| match elem {
+                        ClassElementAst::Method { func, .. } => Some(*func),
+                        _ => None,
                     });
                 }
             }
