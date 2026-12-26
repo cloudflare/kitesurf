@@ -496,19 +496,68 @@ pub(crate) fn push_generator(vm: &mut Vm, closure: ObjectId, place: Place) -> Op
     Some(frame)
 }
 
+#[inline(always)]
+pub(crate) fn push_generator_end(
+    vm: &mut Vm,
+    closure: ObjectId,
+    base: usize,
+    pc: u32,
+    argc: u16,
+    flags: u16,
+) -> Option<u32> {
+    let (index, chunk, marks) = closure_parts(vm, closure)?;
+    let target = find(vm, closure, index, chunk, marks, Entry::RESUMES)?;
+    let place = Place {
+        pc,
+        flags,
+        ..Place::new(base, usize::from(argc))
+    };
+    let frame = prepare::<false>(vm, &target, place);
+    let end = frame.reg_end();
+    vm.frames.push(frame);
+    Some(end)
+}
+
 /// Pushes an async generator frame without `CallFrameCold`, using `Entry::RUNS` since
 /// async generators do not set `Entry::RESUMES`.
 #[inline(never)]
-pub(crate) fn push_async_generator(
+pub(crate) fn push_async_generator_end(
     vm: &mut Vm,
     closure: ObjectId,
-    place: Place,
-) -> Option<CallFrame> {
+    base: usize,
+    pc: u32,
+    argc: u16,
+    flags: u16,
+) -> Option<u32> {
     let (index, chunk, marks) = closure_parts(vm, closure)?;
     let target = find(vm, closure, index, chunk, marks, Entry::RUNS)?;
+    let place = Place {
+        pc,
+        flags,
+        cold_idx: 0,
+        ..Place::new(base, usize::from(argc))
+    };
     let frame = prepare::<false>(vm, &target, place);
+    let end = frame.reg_end();
     vm.frames.push(frame);
-    Some(frame)
+    Some(end)
+}
+
+#[inline(always)]
+pub(crate) fn pop_top_frame_fast(vm: &mut Vm) {
+    let unusual = super::super::frame::FRAME_HAS_COLD | super::super::frame::FRAME_HAS_PARKED;
+    let slow = vm.parked_gen.is_some()
+        || vm
+            .frames
+            .last()
+            .is_some_and(|frame| frame.flags() & unusual != 0 || frame.clears_on_return());
+    if slow {
+        if let Some(frame) = vm.frames.last().copied() {
+            super::pop_frame_cleanup(vm, frame);
+        }
+        return;
+    }
+    vm.frames.pop();
 }
 
 impl Vm {
