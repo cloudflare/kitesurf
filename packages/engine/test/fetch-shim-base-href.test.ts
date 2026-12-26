@@ -141,6 +141,26 @@ describe("fetch shim <base href> resolution", () => {
     expect(seenUrls).toHaveLength(3);
   });
 
+  it("follows a relative redirect for an engine request under a credentialed base", async () => {
+    state.document = { baseURI: "https://user:pass@origin.test/app/" };
+    const seenUrls: string[] = [];
+    installed = async (request) => {
+      seenUrls.push(request.url);
+      if (seenUrls.length === 1) {
+        return new Response(null, { status: 302, headers: { location: "next.json" } });
+      }
+      return new Response("ok", { status: 200 });
+    };
+    setSessionOutbound(installed);
+
+    const response = await trustedFetch("first.json", undefined, { resourceType: "XHR" });
+    expect(response.status).toBe(200);
+    expect(seenUrls).toEqual([
+      "https://origin.test/app/first.json",
+      "https://origin.test/app/next.json",
+    ]);
+  });
+
   it("resolves an explicit relative referrer against document.baseURI", async () => {
     const carriers: Array<string | undefined> = [];
     installed = async (request) => {

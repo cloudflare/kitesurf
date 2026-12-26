@@ -292,8 +292,12 @@ test("XHR and inserted module scripts still load under a credentialed <base href
         const req = new XMLHttpRequest();
         req.open("GET", "echo-headers.json");
         req.addEventListener("load", () => {
-          const echoed = JSON.parse(req.responseText) as Record<string, string>;
-          resolve({ status: req.status, authorization: echoed.authorization ?? null });
+          let authorization: string | null = "unparsed";
+          try {
+            const echoed = JSON.parse(req.responseText) as Record<string, string>;
+            authorization = echoed.authorization ?? null;
+          } catch {}
+          resolve({ status: req.status, authorization });
         });
         req.addEventListener("error", () => resolve({ status: "error", authorization: null }));
         req.send();

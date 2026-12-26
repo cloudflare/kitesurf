@@ -2720,8 +2720,8 @@ export function installFetchShim(): void {
       }
     }
     // Only page fetch() refuses credentials. Engine requests (XHR, WebSocket, EventSource, module
-    // scripts, subresources) load as in Chrome, with the userinfo stripped here so it never leaves
-    // the isolate and a relative redirect does not inherit it.
+    // scripts, subresources) load as in Chrome, with the request URL's userinfo stripped here so
+    // it is not forwarded and a relative redirect does not inherit it.
     if (requestUrlHasCredentials(resolved)) {
       const engineRequest =
         isTrustedInit(init) || (isObjectLike(init) && trustedWebSocketUpgradeInits.has(init));
