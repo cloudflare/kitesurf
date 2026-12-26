@@ -195,7 +195,7 @@ fn finish_method_get_packed(vm: &mut Vm, value: Value, a: u8) -> PackedResume {
     if marks & (FLAG_CTOR | FLAG_BOUND) != 0 {
         return PackedResume::NONE;
     }
-    let Some(target) = super::start::target_cached(vm, callee_id, index, chunk) else {
+    let Some(target) = super::start::target_cached(vm, callee_id, index, chunk, marks) else {
         return PackedResume::NONE;
     };
     if target.entry.has(Entry::ASYNC_SYNC) {

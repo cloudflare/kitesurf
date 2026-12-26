@@ -8,8 +8,9 @@
 use super::bits::take_highest;
 use super::trim::MIN_TRIM_BYTES;
 use super::{
-    ElementsArena, FLAG_CLEAN, FLAG_EXOTIC, FLAG_SHARED_ELEMENTS, FLAG_TRACE, GRANULE_BYTES, Heap,
-    ObjHeader, ObjectKind, PAGE_GRANULES, PAGE_SHIFT, SLAB_CLASSES, SlabClass,
+    ElementsArena, FLAG_CLEAN, FLAG_EXOTIC, FLAG_INLINE_UPVALS, FLAG_SHARED_ELEMENTS, FLAG_TRACE,
+    GRANULE_BYTES, Heap, ObjHeader, ObjectKind, PAGE_GRANULES, PAGE_SHIFT, SLAB_CLASSES, SlabClass,
+    UpvalListId, upval_slab::UpvalSlab,
 };
 use crate::value::{DEAD_POISON_BITS, ElementsId, ObjectId, ShapeId, Value};
 
@@ -74,10 +75,12 @@ fn fresh_header_words(class: SlabClass, header: &ObjHeader) -> ([u64; 2], [u64; 
 
 // Checks word 3 before words 0..2 and skips `dispose` for free, plain ordinary, plain
 // closure, plain inline promise, and plain array cells with no complex cleanup.
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn sweep_word_fast(
     cells: &mut [[u64; 2]],
     elements: &mut ElementsArena,
+    upval_lists: &mut UpvalSlab,
     absent: &mut u64,
     word_base: u32,
     free_word3: u64,
@@ -105,6 +108,12 @@ fn sweep_word_fast(
                 || masked == PLAIN_CLOSURE
                 || (masked == PLAIN_PROMISE && (word3 >> 32) != 0))
         {
+            if masked == PLAIN_CLOSURE
+                && word3 & u64::from(FLAG_INLINE_UPVALS) != 0
+                && let Some(id) = UpvalListId::from_raw(second[0] as u32)
+            {
+                upval_lists.free(id);
+            }
             second[1] = free_word3;
             first[0] = u64::from(*head);
             *head = granule;
@@ -470,6 +479,7 @@ impl Heap {
         &mut self,
         proto: Option<ObjectId>,
         payload: u64,
+        inline_upvals: bool,
     ) -> Option<ObjectId> {
         let head = self.free_heads[0];
         let granule = if head != 0 {
@@ -488,8 +498,9 @@ impl Heap {
         };
         let proto_raw = proto.map_or(0, ObjectId::raw);
         let word0 = u64::from(ShapeId::EMPTY.0) | (u64::from(proto_raw) << 32);
-        let word3 = u64::from(FLAG_EXTENSIBLE | FLAG_CALLABLE)
-            | (u64::from(ObjectKind::Closure.as_u8()) << 16);
+        let flags =
+            FLAG_EXTENSIBLE | FLAG_CALLABLE | if inline_upvals { FLAG_INLINE_UPVALS } else { 0 };
+        let word3 = u64::from(flags) | (u64::from(ObjectKind::Closure.as_u8()) << 16);
         let start = granule as usize;
         let [g0, g1] = self.cells.get_mut(start..start + 2)? else {
             return None;
@@ -648,11 +659,15 @@ impl Heap {
             let word_base = page_base + at as u32 * 64;
             while absent != 0 {
                 let Self {
-                    cells, elements, ..
+                    cells,
+                    elements,
+                    upval_lists,
+                    ..
                 } = self;
                 let Some((granule, header)) = sweep_word_fast(
                     cells.as_mut_slice(),
                     elements,
+                    upval_lists,
                     &mut absent,
                     word_base,
                     free_word3,

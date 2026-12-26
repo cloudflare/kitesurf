@@ -6,7 +6,7 @@
 //! work list, which would otherwise fill with old values in young collections.
 
 use super::{Work, bit_contains};
-use crate::heap::Edges;
+use crate::heap::{Edges, FLAG_INLINE_UPVALS, UpvalListId};
 use crate::string::StringArena;
 use crate::value::{ChunkId, UpvalId, Value};
 
@@ -122,16 +122,24 @@ pub(super) fn scan_closure_fast(
     if slot == 0 {
         return;
     }
-    let Some(&closure) = closures.settle(slot) else {
-        return;
+    let upval_id = if word3 & u64::from(FLAG_INLINE_UPVALS) != 0 {
+        let Some(id) = UpvalListId::from_raw(slot) else {
+            return;
+        };
+        id
+    } else {
+        let Some(&closure) = closures.settle(slot) else {
+            return;
+        };
+        if let Some(env) = closure.env {
+            super::push_obj_raw(marks, &mut work.gray, next, env.raw());
+        }
+        if let Some(home) = closure.home {
+            super::push_obj_raw(marks, &mut work.gray, next, home.raw());
+        }
+        closure.upvalues
     };
-    if let Some(env) = closure.env {
-        super::push_obj_raw(marks, &mut work.gray, next, env.raw());
-    }
-    if let Some(home) = closure.home {
-        super::push_obj_raw(marks, &mut work.gray, next, home.raw());
-    }
-    for &id in upval_lists.slice(closure.upvalues) {
+    for &id in upval_lists.slice(upval_id) {
         if let Some(cell) = upvalues.settle(id.raw()) {
             super::push_slot_words(marks, str_clean, str_compound, work, next, cell.value);
         }

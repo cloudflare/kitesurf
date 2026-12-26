@@ -286,13 +286,21 @@ pub(super) fn classify_trivial(vm: &Vm, target: crate::vm::call::Target) -> Triv
 }
 
 fn trivial_upval(vm: &Vm, closure: ObjectId, idx: usize) -> TrivialGetter {
-    let Some((index, _, _)) = crate::vm::call::closure_parts(vm, closure) else {
+    let Some((index, _, marks)) = crate::vm::call::closure_parts(vm, closure) else {
         return TrivialGetter::None;
     };
-    let Some(data) = vm.heap.closures.get_raw(index) else {
-        return TrivialGetter::None;
+    let list_id = if marks & crate::heap::FLAG_INLINE_UPVALS != 0 {
+        let Some(id) = crate::heap::UpvalListId::from_raw(index) else {
+            return TrivialGetter::None;
+        };
+        id
+    } else {
+        let Some(data) = vm.heap.closures.get_raw(index) else {
+            return TrivialGetter::None;
+        };
+        data.upvalues
     };
-    let Some(&upval) = vm.heap.upval_lists.slice(data.upvalues).get(idx) else {
+    let Some(&upval) = vm.heap.upval_lists.slice(list_id).get(idx) else {
         return TrivialGetter::None;
     };
     TrivialGetter::Upval(upval.raw())

@@ -204,7 +204,15 @@ pub(crate) fn try_call_special(
         }
         this = Value::from_object(vm.global_object?);
     }
-    let started = crate::vm::call::push_async_inline(vm, callee, payload as u32, chunk, site, this);
+    let started = crate::vm::call::push_async_inline(
+        vm,
+        callee,
+        payload as u32,
+        chunk,
+        word as u16,
+        site,
+        this,
+    );
     started.then_some(crate::vm::indexed_ops::Ran::Caught)
 }
 

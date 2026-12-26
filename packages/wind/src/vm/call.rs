@@ -189,8 +189,8 @@ pub(super) fn push_from_rust(
     if vm.parked_gen.is_some() {
         super::iter::spill_parked(vm);
     }
-    let index = vm.heap.header(closure).payload as u32;
-    let Some(target) = find(vm, closure, index, chunk, Entry::RUNS) else {
+    let h = vm.heap.header(closure);
+    let Some(target) = find(vm, closure, h.payload as u32, chunk, h.flags, Entry::RUNS) else {
         body_of(vm, chunk)?;
         return Err(JsError::new(ErrorKind::InternalError, ERR_NO_END));
     };
@@ -501,8 +501,9 @@ fn call_other(
         };
         site = next_site;
         match target {
-            forward::Target::Closure { id, index, chunk } => {
-                if enter::push_known(vm, MAX_CALL_DEPTH, id, index, chunk, site).is_some() {
+            #[rustfmt::skip]
+            forward::Target::Closure { id, index, chunk, marks } => {
+                if enter::push_known(vm, MAX_CALL_DEPTH, id, index, chunk, marks, site).is_some() {
                     return 1;
                 }
                 let outcome = push_js_frame(vm, host, id, site, false);

@@ -12,10 +12,11 @@ use crate::bigint::BigInt;
 use super::arena::{Arena, BufferBytes};
 use super::parts::clip;
 use super::{
-    ArgumentsData, ClosureData, ElementsKind, FLAG_EXOTIC, FLAG_SHARED_ELEMENTS, FLAG_TRACE,
-    FinalizationRegistryData, GeneratorData, Heap, MapData, NativeSlots, ObjHeader, ObjectKind,
-    PromiseData, ProxyData, SetData, StackTraceData, SymbolData, TypedArrayData, UpvalueCell,
-    WeakMapData, WeakRefData, WeakSetData, payload_index,
+    ArgumentsData, ClosureData, ElementsKind, FLAG_EXOTIC, FLAG_INLINE_UPVALS,
+    FLAG_SHARED_ELEMENTS, FLAG_TRACE, FinalizationRegistryData, GeneratorData, Heap, MapData,
+    NativeSlots, ObjHeader, ObjectKind, PromiseData, ProxyData, SetData, StackTraceData,
+    SymbolData, TypedArrayData, UpvalListId, UpvalueCell, WeakMapData, WeakRefData, WeakSetData,
+    payload_index,
 };
 use crate::gc::{FilteredEdges, Work};
 use crate::heap::promise::{PROMISE_SPILLED, trace_inline_promise};
@@ -390,6 +391,7 @@ impl Heap {
         let payload = payload_index(header);
         if header.kind == ObjectKind::Closure
             && payload != 0
+            && header.flags & FLAG_INLINE_UPVALS == 0
             && let Some(closure) = self.closures.get_raw(payload)
         {
             trace_closure(&self.upval_lists, closure, edges);
@@ -432,10 +434,17 @@ impl Heap {
                 edges.value(Value::from_object(set));
             }
         }
-        if header.kind == ObjectKind::Closure
-            && let Some(raw) = core::num::NonZeroU32::new((header.payload >> 32) as u32)
-        {
-            edges.code(ChunkId::new(raw));
+        if header.kind == ObjectKind::Closure {
+            if let Some(raw) = core::num::NonZeroU32::new((header.payload >> 32) as u32) {
+                edges.code(ChunkId::new(raw));
+            }
+            if header.flags & FLAG_INLINE_UPVALS != 0
+                && let Some(id) = UpvalListId::from_raw(header.payload as u32)
+            {
+                for &upvalue in self.upval_lists.slice(id) {
+                    edges.upvalue(upvalue);
+                }
+            }
         }
     }
 
@@ -485,6 +494,9 @@ impl Heap {
             settle(&mut self.stack_traces, slot, &mut edges);
         }
         if header.kind == ObjectKind::Closure && header.payload as u32 != 0 {
+            if header.flags & FLAG_INLINE_UPVALS != 0 {
+                return false;
+            }
             if let Some(&closure) = self.closures.settle(payload) {
                 trace_closure(&self.upval_lists, &closure, &mut edges);
                 return true;
@@ -515,6 +527,11 @@ impl Heap {
             self.stack_traces.free_raw(slot);
         }
         if header.kind == ObjectKind::Closure {
+            if header.flags & FLAG_INLINE_UPVALS != 0
+                && let Some(id) = UpvalListId::from_raw(header.payload as u32)
+            {
+                self.upval_lists.free(id);
+            }
             return;
         }
         let payload = payload_index(header);
@@ -744,7 +761,10 @@ impl Heap {
         let elements = header.elements.map(|elements| elements.raw());
         let dict = self.dict_of(header).map(|dict| dict.raw());
         let payload = Some(payload_index(header));
-        let payload_known = if header.kind == ObjectKind::Closure && header.payload as u32 != 0 {
+        let payload_known = if header.kind == ObjectKind::Closure
+            && header.payload as u32 != 0
+            && header.flags & FLAG_INLINE_UPVALS == 0
+        {
             known(&self.closures, payload)
         } else {
             with_payload_arena!([&] self, header, |arena| known(arena, payload), else true)
