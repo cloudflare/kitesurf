@@ -45,6 +45,9 @@ pub(crate) const BOUND_CELLS: usize = 2;
 // Header flag on `ObjectKind::Closure` marking bound functions so calls skip chunk entry
 // checks. Bit 11 is free on closures and only used as a view flag on typed arrays.
 pub(crate) const FLAG_BOUND: u16 = 1 << 11;
+/// Closure flag set on bound functions that carry at least one bound argument.
+/// Lets `push_closure_fast` jump straight to `push_bound_args` without a relay call.
+pub(crate) const FLAG_BOUND_ARGS: u16 = 1 << 13;
 
 fn source_slot_atom(vm: &mut Vm) -> Atom {
     let raw = vm.atoms.intern(SOURCE_SLOT);
@@ -546,6 +549,9 @@ fn alloc_bound_closure(
     let mut header = ObjHeader::new(ObjectKind::Closure);
     header.proto = proto;
     header.flags |= FLAG_CALLABLE | FLAG_BOUND;
+    if !args.is_empty() {
+        header.flags |= FLAG_BOUND_ARGS;
+    }
     let object = match meta {
         None => {
             let target_len = target
@@ -610,6 +616,9 @@ pub(crate) fn bind_plain_closure(
     let mut header = ObjHeader::new(ObjectKind::Closure);
     header.proto = target_header.proto;
     header.flags |= FLAG_CALLABLE | FLAG_BOUND;
+    if bound_count > 0 {
+        header.flags |= FLAG_BOUND_ARGS;
+    }
     header.aux_u32 = target_len.saturating_sub(bound_count) as u32;
     let object = vm.rooted_alloc_object(SlabClass::Class0, header);
     let (home, this_cell) = bound_this_cell(vm, this_arg, undef, null);
