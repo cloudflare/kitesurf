@@ -42,6 +42,18 @@ pub(super) use scan::scan_ascii_stop_ascii;
 
 /// Maximum object/array nesting accepted by [`json_parse_into_heap`].
 pub const MAX_JSON_DEPTH: usize = 512;
+
+#[cold]
+#[inline(never)]
+fn reserve_json_entries_room(heap: &mut Heap, entries: &Vec<(Atom, Value)>) {
+    let cap = entries.capacity();
+    let elem = core::mem::size_of::<(Atom, Value)>();
+    let old_bytes = cap.saturating_mul(elem);
+    let new_bytes = cap.max(4).saturating_mul(2).saturating_mul(elem);
+    if new_bytes >= 128 * 1024 {
+        heap.ensure_growth_room_below(entries.as_ptr() as usize, old_bytes, new_bytes);
+    }
+}
 /// Source text recorded for one parsed primitive property value.
 pub struct JsonSource {
     pub value: Value,
@@ -441,6 +453,9 @@ impl<'a, 'b> Parser<'a, 'b> {
             let value = self.parse_value(depth)?;
             if self.sources.is_some() && !value.is_object() { self.push_entry_source(base, start); }
             self.root_value(value);
+            if self.entries.len() == self.entries.capacity() {
+                reserve_json_entries_room(self.heap, &self.entries);
+            }
             self.entries.push((atom, value));
             self.skip_ws();
             match self.peek() {
@@ -663,7 +678,15 @@ impl<'a, 'b> Parser<'a, 'b> {
     #[rustfmt::skip]
     fn finish_dict_object(&mut self, base: usize, src_base: usize) -> ObjectId {
         let id = self.alloc_object(SlabClass::Class0, false);
-        let dict_raw = self.heap.alloc_dict(DictObject::new()).raw();
+        let count = self.entries.len() - base;
+        let need = DictObject::bytes_for_indexed_capacity(count);
+        let dict = if need >= 128 * 1024 {
+            self.heap.ensure_room_below(need.saturating_add(64));
+            DictObject::with_indexed_capacity(count)
+        } else {
+            DictObject::new()
+        };
+        let dict_raw = self.heap.alloc_dict(dict).raw();
         let mut header = self.heap.header(id);
         header.shape = ShapeId::DICT; header.aux = dict_raw;
         self.heap.set_header(id, &header);

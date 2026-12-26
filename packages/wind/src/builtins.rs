@@ -292,6 +292,10 @@ pub(crate) fn array_with_len_proto(vm: &mut Vm, len: u32, proto: Option<ObjectId
     let kind = if len > MAX_DENSE_ARRAY_LEN {
         ElementsKind::Sparse(Box::new(SparseElements::with_len(len)))
     } else {
+        let bytes = (len as usize).saturating_mul(core::mem::size_of::<Value>());
+        if bytes >= 128 * 1024 {
+            vm.heap.ensure_room_below(bytes);
+        }
         ElementsKind::PackedValues(vec![Value::EMPTY; len as usize])
     };
     let elements = vm.heap.alloc_elements(kind);

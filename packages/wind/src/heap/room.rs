@@ -188,6 +188,19 @@ impl Heap {
         self.make_room_below_table(Some((0, 0, bytes)));
     }
 
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn ensure_growth_room_below(
+        &mut self,
+        ptr: usize,
+        old_bytes: usize,
+        new_bytes: usize,
+    ) {
+        self.strings.clear_large_view();
+        self.last_room_request = (0, 0);
+        self.make_room_below_table(Some((ptr, old_bytes, new_bytes)));
+    }
+
     /// Allocates an upvalue cell, reserving room below `Heap::cells` before slot growth.
     /// Keeps the common path to one capacity check while preventing fallback table copies.
     pub fn alloc_upvalue(&mut self, cell: UpvalueCell) -> UpvalId {
