@@ -55,8 +55,8 @@ properties! {
     AnimationIterationCount "animation-iteration-count" false Ext;
     AnimationName "animation-name" false Ext;
     AnimationPlayState "animation-play-state" false Ext;
-    AnimationRangeEnd "animation-range-end" false Pending;
-    AnimationRangeStart "animation-range-start" false Pending;
+    AnimationRangeEnd "animation-range-end" false Ext;
+    AnimationRangeStart "animation-range-start" false Ext;
     AnimationTimeline "animation-timeline" false Pending;
     AnimationTimingFunction "animation-timing-function" false Ext;
     Appearance "appearance" false Ext;
@@ -361,15 +361,15 @@ properties! {
     TextAlignLast "text-align-last" true Ext;
     TextAnchor "text-anchor" true Ext;
     TextAutospace "text-autospace" true Ext;
-    TextBoxEdge "text-box-edge" true Pending;
-    TextBoxTrim "text-box-trim" false Pending;
+    TextBoxEdge "text-box-edge" true Ext;
+    TextBoxTrim "text-box-trim" false Ext;
     TextCombineUpright "text-combine-upright" true Ext;
     TextDecorationColor "text-decoration-color" false Color;
     TextDecorationInset "text-decoration-inset" false Ext;
     TextDecorationLine "text-decoration-line" false Keyword;
     TextDecorationSkipInk "text-decoration-skip-ink" true Ext;
     TextDecorationStyle "text-decoration-style" false Keyword;
-    TextDecorationThickness "text-decoration-thickness" false LengthPctAuto;
+    TextDecorationThickness "text-decoration-thickness" false Ext;
     TextEmphasisColor "text-emphasis-color" true Ext;
     TextEmphasisPosition "text-emphasis-position" true Ext;
     TextEmphasisStyle "text-emphasis-style" true Pending;
@@ -380,7 +380,7 @@ properties! {
     TextOverflow "text-overflow" false Ext;
     TextRendering "text-rendering" true Ext;
     TextShadow "text-shadow" true Shadow;
-    TextTransform "text-transform" true Keyword;
+    TextTransform "text-transform" true Ext;
     TextUnderlineOffset "text-underline-offset" true Ext;
     TextUnderlinePosition "text-underline-position" true Ext;
     TextWrapMode "text-wrap-mode" true Keyword;
@@ -511,6 +511,7 @@ pub enum ShorthandId {
     BorderBlockEndRadius,
     BorderInlineStartRadius,
     BorderInlineEndRadius,
+    TextBox,
     All,
 }
 
@@ -873,6 +874,7 @@ pub fn lookup_shorthand(name: &str) -> Option<ShorthandId> {
         (7, b'p') => &[("padding", Padding)],
         (8, b'g') => &[("grid-gap", GridGap), ("grid-row", GridRow)],
         (8, b'o') => &[("overflow", Overflow)],
+        (8, b't') => &[("text-box", TextBox)],
         (9, b'f') => &[("flex-flow", FlexFlow)],
         (9, b'g') => &[("grid-area", GridArea)],
         (9, b't') => &[("text-wrap", TextWrap)],

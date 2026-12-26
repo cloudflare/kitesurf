@@ -289,7 +289,107 @@ fn parse_text_underline_position(
     Some(space_list(items))
 }
 
+static TEXT_TRANSFORM_CASE: Syntax = Syntax::Keywords(&["capitalize", "uppercase", "lowercase"]);
+static TEXT_TRANSFORM_MODS: Syntax = Syntax::Keywords(&["full-width", "full-size-kana"]);
+static TEXT_BOX_OVER: Syntax =
+    Syntax::Keywords(&["text", "cap", "ex", "ideographic", "ideographic-ink"]);
+static TEXT_BOX_UNDER: Syntax =
+    Syntax::Keywords(&["text", "alphabetic", "ideographic", "ideographic-ink"]);
+
+fn parse_text_transform(
+    input: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+) -> Option<ExtValue> {
+    if let Some(kw) = parse_keyword(&Syntax::Keywords(&["none", "math-auto"]), input, pool, ctx) {
+        return input.is_empty().then_some(ExtValue::Keyword(kw));
+    }
+    let (mut case_kw, mut full_width, mut full_kana) = (None, false, false);
+    while !input.is_empty() {
+        if case_kw.is_none() {
+            if let Some(kw) = parse_keyword(&TEXT_TRANSFORM_CASE, input, pool, ctx) {
+                case_kw = Some(kw);
+                continue;
+            }
+        }
+        let kw = parse_keyword(&TEXT_TRANSFORM_MODS, input, pool, ctx)?;
+        match kw {
+            "full-width" if !full_width => full_width = true,
+            "full-size-kana" if !full_kana => full_kana = true,
+            _ => return None,
+        }
+    }
+    let mut items = Vec::with_capacity(3);
+    if let Some(kw) = case_kw {
+        items.push(ExtValue::Keyword(kw));
+    }
+    if full_width {
+        items.push(ExtValue::Keyword("full-width"));
+    }
+    if full_kana {
+        items.push(ExtValue::Keyword("full-size-kana"));
+    }
+    if items.is_empty() {
+        return None;
+    }
+    if items.len() == 1 {
+        return items.pop();
+    }
+    Some(space_list(items))
+}
+
+fn parse_text_box_edge(
+    input: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+) -> Option<ExtValue> {
+    if parse_keyword(&AUTO, input, pool, ctx).is_some() {
+        return input.is_empty().then_some(ExtValue::Keyword("auto"));
+    }
+    let over = parse_keyword(&TEXT_BOX_OVER, input, pool, ctx)?;
+    if input.is_empty() {
+        return matches!(over, "text" | "ideographic" | "ideographic-ink")
+            .then_some(ExtValue::Keyword(over));
+    }
+    let under = parse_keyword(&TEXT_BOX_UNDER, input, pool, ctx)?;
+    if !input.is_empty() {
+        return None;
+    }
+    if over == under && matches!(over, "text" | "ideographic" | "ideographic-ink") {
+        return Some(ExtValue::Keyword(over));
+    }
+    Some(space_list(vec![
+        ExtValue::Keyword(over),
+        ExtValue::Keyword(under),
+    ]))
+}
+
 pub static ROWS: &[ExtRow] = &[
+    ExtRow {
+        id: PropertyId::TextBoxEdge,
+        initial: "auto",
+        syntax: &Syntax::Custom(parse_text_box_edge),
+    },
+    ExtRow {
+        id: PropertyId::TextBoxTrim,
+        initial: "none",
+        syntax: &Syntax::Keywords(&["none", "trim-start", "trim-end", "trim-both"]),
+    },
+    ExtRow {
+        id: PropertyId::TextDecorationThickness,
+        initial: "auto",
+        syntax: &Syntax::OneOf(&[
+            Syntax::Keywords(&["auto", "from-font"]),
+            Syntax::LengthPct {
+                min: f32::NEG_INFINITY,
+            },
+        ]),
+    },
+    ExtRow {
+        id: PropertyId::TextTransform,
+        initial: "none",
+        syntax: &Syntax::Custom(parse_text_transform),
+    },
     ExtRow {
         id: PropertyId::WebkitTextFillColor,
         initial: "currentcolor",

@@ -266,6 +266,7 @@ longhands! {
     BorderBlockEndRadius "border-block-end-radius" => [BorderEndStartRadius, BorderEndEndRadius];
     BorderInlineStartRadius "border-inline-start-radius" => [BorderStartStartRadius, BorderEndStartRadius];
     BorderInlineEndRadius "border-inline-end-radius" => [BorderStartEndRadius, BorderEndEndRadius];
+    TextBox "text-box" => [TextBoxTrim, TextBoxEdge];
 }
 
 /// Canonical lowercase name and longhands for a shorthand property name.
@@ -429,6 +430,7 @@ fn expand_tokens(
         BorderInlineEndRadius => {
             expand_two_corner_radius(tokens, BorderStartEndRadius, BorderEndEndRadius, out)
         }
+        TextBox => expand_text_box(tokens, limits, out),
         Gap | GridGap => expand_gap(tokens, out),
         Overflow => expand_overflow(tokens, out),
         TextDecoration => expand_text_decoration(tokens, limits, out),
@@ -1192,6 +1194,38 @@ fn expand_animation(
         decl(AnimationFillMode, &join(|l| l.fill)),
         decl(AnimationPlayState, &join(|l| l.state)),
     ]);
+    Some(())
+}
+
+fn expand_text_box(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    if tokens.len() == 1 && tokens[0].eq_ignore_ascii_case("normal") {
+        out.extend([decl(TextBoxTrim, "none"), decl(TextBoxEdge, "auto")]);
+        return Some(());
+    }
+    if tokens.is_empty() || tokens.len() > 3 {
+        return None;
+    }
+    let is_trim = |t: &str| keyword_in(t, &["none", "trim-start", "trim-end", "trim-both"]);
+    let (trim, edge_toks) = if is_trim(tokens[0]) {
+        (tokens[0], &tokens[1..])
+    } else if is_trim(tokens[tokens.len() - 1]) {
+        (tokens[tokens.len() - 1], &tokens[..tokens.len() - 1])
+    } else {
+        ("trim-both", tokens)
+    };
+    let edge = if edge_toks.is_empty() {
+        "auto".to_owned()
+    } else {
+        edge_toks.join(" ")
+    };
+    if !longhand_accepts(TextBoxEdge, &edge, limits) {
+        return None;
+    }
+    out.extend([decl(TextBoxTrim, trim), decl(TextBoxEdge, &edge)]);
     Some(())
 }
 

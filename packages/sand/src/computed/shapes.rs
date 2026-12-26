@@ -116,13 +116,29 @@ pub(crate) fn is_zero_len(value: LengthPct) -> bool {
     }
 }
 
-#[rustfmt::skip]
 pub(crate) fn parse_url(token: &str) -> Option<String> {
     let s = token.trim_ascii();
     s.get(..4)?.eq_ignore_ascii_case("url(").then_some(())?;
     let inner = s.get(4..)?.strip_suffix(')')?.trim_ascii();
-    let quoted = ['"', '\''].into_iter().find_map(|q| inner.strip_prefix(q)?.strip_suffix(q));
-    Some(quoted.unwrap_or(inner).to_string())
+    let bytes = inner.as_bytes();
+    if let Some(&q @ (b'"' | b'\'')) = bytes.first() {
+        let mut i = 1;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == q {
+                return (i + 1 == bytes.len()).then(|| inner[1..i].to_string());
+            }
+            i += 1;
+        }
+        return None;
+    }
+    let bad = bytes
+        .iter()
+        .any(|&b| b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b'(' | b')'));
+    (!bad).then(|| inner.to_string())
 }
 
 #[rustfmt::skip]

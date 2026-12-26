@@ -95,7 +95,81 @@ static CLASS: Syntax = Syntax::OneOf(&[Syntax::Keywords(&["none"]), space_list(&
 static WILL_CHANGE: Syntax =
     Syntax::OneOf(&[Syntax::Keywords(&["auto"]), list(&WILL_CHANGE_IDENT)]);
 
+static RANGE_NAME: Syntax = Syntax::Keywords(&[
+    "cover",
+    "contain",
+    "entry",
+    "exit",
+    "entry-crossing",
+    "exit-crossing",
+]);
+static RANGE_LP: Syntax = Syntax::LengthPct {
+    min: f32::NEG_INFINITY,
+};
+
+fn parse_range_item(
+    input: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+    default_pct: f32,
+) -> Option<ExtValue> {
+    let mark = input.save();
+    if let Some(ExtValue::Keyword(kw)) =
+        parse_part(&Syntax::Keywords(&["normal"]), input, pool, ctx)
+    {
+        return Some(ExtValue::Keyword(kw));
+    }
+    input.restore(mark);
+    if let Some(ExtValue::Keyword(name)) = parse_part(&RANGE_NAME, input, pool, ctx) {
+        let m2 = input.save();
+        if let Some(lp) = parse_part(&RANGE_LP, input, pool, ctx) {
+            if matches!(lp, ExtValue::Percent(p) if (p - default_pct).abs() < 1e-6) {
+                return Some(ExtValue::Keyword(name));
+            }
+            return Some(ExtValue::List {
+                sep: Sep::Space,
+                items: Box::new([ExtValue::Keyword(name), lp]),
+            });
+        }
+        input.restore(m2);
+        return Some(ExtValue::Keyword(name));
+    }
+    input.restore(mark);
+    parse_part(&RANGE_LP, input, pool, ctx)
+}
+
+fn parse_range_start_item(
+    input: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+) -> Option<ExtValue> {
+    parse_range_item(input, pool, ctx, 0.0)
+}
+
+fn parse_range_end_item(
+    input: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+) -> Option<ExtValue> {
+    parse_range_item(input, pool, ctx, 100.0)
+}
+
+static RANGE_START_ITEM: Syntax = Syntax::Custom(parse_range_start_item);
+static RANGE_END_ITEM: Syntax = Syntax::Custom(parse_range_end_item);
+static RANGE_START: Syntax = list(&RANGE_START_ITEM);
+static RANGE_END: Syntax = list(&RANGE_END_ITEM);
+
 pub static ROWS: &[ExtRow] = &[
+    ExtRow {
+        id: PropertyId::AnimationRangeEnd,
+        initial: "normal",
+        syntax: &RANGE_END,
+    },
+    ExtRow {
+        id: PropertyId::AnimationRangeStart,
+        initial: "normal",
+        syntax: &RANGE_START,
+    },
     ExtRow {
         id: PropertyId::AnimationComposition,
         initial: "replace",
