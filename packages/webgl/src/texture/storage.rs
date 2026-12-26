@@ -1924,6 +1924,87 @@ impl Texture {
         {
             return Err(GL_INVALID_VALUE);
         }
+        if src == SrcFormat::Rgba
+            && ty == TexDataType::UnsignedByte
+            && !unpack.premultiply_alpha
+            && matches!(
+                internal,
+                TexFormat::Rgba8 | TexFormat::Srgb8Alpha8 | TexFormat::Rgba32F
+            )
+            && self
+                .faces
+                .get(face)
+                .and_then(|l| l.get(level))
+                .is_some_and(|l| matches!(l.data, TexelData::U8(_)))
+        {
+            let row_texels = if unpack.row_length > 0 {
+                unpack.row_length
+            } else {
+                w as usize
+            };
+            let stride = aligned_stride(row_texels.saturating_mul(4), unpack.alignment);
+            let image_stride = stride.saturating_mul(h as usize);
+            super::texel::validate_unpack_bounds(
+                w,
+                h,
+                1,
+                4,
+                stride,
+                image_stride,
+                0,
+                false,
+                unpack,
+                data.len(),
+            )?;
+            let dest = match self.faces.get_mut(face).and_then(|l| l.get_mut(level)) {
+                Some(l) => l,
+                None => return Err(GL_INVALID_VALUE),
+            };
+            dest.ensure_gl_orientation();
+            dest.ensure_writable();
+            if let TexelData::U8(dst_bytes) = &mut dest.data {
+                let row_bytes = (w as usize).saturating_mul(4);
+                let dst_stride = (dst_w as usize).saturating_mul(4);
+                let skip_x = unpack.skip_pixels.saturating_mul(4);
+                if !unpack.flip_y
+                    && x == 0
+                    && w == dst_w
+                    && stride == row_bytes
+                    && skip_x == 0
+                    && unpack.skip_rows == 0
+                {
+                    let dst_off = (y as usize).saturating_mul(dst_stride);
+                    let total = row_bytes.saturating_mul(h as usize);
+                    if let Some(dst_slice) = dst_bytes.get_mut(dst_off..dst_off + total) {
+                        dst_slice.copy_from_slice(&data[..total]);
+                    }
+                } else {
+                    let x_bytes = (x as usize).saturating_mul(4);
+                    for row in 0..h as usize {
+                        let src_row = if unpack.flip_y {
+                            h as usize - 1 - row
+                        } else {
+                            row
+                        };
+                        let src_off = unpack
+                            .skip_rows
+                            .saturating_add(src_row)
+                            .saturating_mul(stride)
+                            .saturating_add(skip_x);
+                        let dst_off = (y as usize + row)
+                            .saturating_mul(dst_stride)
+                            .saturating_add(x_bytes);
+                        if let (Some(dst_slice), Some(src_slice)) = (
+                            dst_bytes.get_mut(dst_off..dst_off + row_bytes),
+                            data.get(src_off..src_off + row_bytes),
+                        ) {
+                            dst_slice.copy_from_slice(src_slice);
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
         let decoded =
             decode_src_texels(w, h, 1, src, ty, internal, Some(data), unpack, true, false)?;
         let dest = match self.faces.get_mut(face).and_then(|l| l.get_mut(level)) {
