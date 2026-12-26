@@ -3931,7 +3931,15 @@ mod tests {
             "InterVariable.ttf",
         ];
         let texts = [
-            "AV", "To", "Wa", "hello", "fi", "fl", "office", "The quick brown fox", "0.5/2",
+            "AV",
+            "To",
+            "Wa",
+            "hello",
+            "fi",
+            "fl",
+            "office",
+            "The quick brown fox",
+            "0.5/2",
             "a b",
         ];
         for name in fonts {
@@ -3970,10 +3978,14 @@ mod tests {
         let single = shape_one(&mut shaper, p);
         assert_eq!(single.glyphs.len(), 1);
         assert_eq!(shaper.ascii_hits, 1);
-        assert!(shaper
+        let table = shaper
             .ascii_tables
             .values()
-            .any(|table| table.as_ref().is_some_and(|t| !t.kern_allocated())));
+            .find_map(|table| table.as_ref())
+            .expect("ASCII table");
+        assert!(table.kern_allocated());
+        assert_eq!(table.pair(b'f', b'i'), crate::ascii_shape::PAIR_SLOW);
+        assert_eq!(table.pair(b'A', b'V'), crate::ascii_shape::PAIR_NEW);
         let mut pair = p;
         pair.text = "AV";
         let kerned = shape_one(&mut shaper, pair);
@@ -4015,6 +4027,58 @@ mod tests {
     }
 
     #[test]
+    fn ascii_parity_for_noto_faces() {
+        use crate::ascii_shape::AsciiTable;
+        let fonts = [
+            "NotoSans.ttf",
+            "NotoSans-Italic.ttf",
+            "NotoSerif.ttf",
+            "NotoSansMono.ttf",
+        ];
+        let fast_text = "of for from function reference default AV To Wa";
+        let ligature_text = "fi fl office";
+        let texts = [
+            fast_text,
+            ligature_text,
+            "AV To Wa",
+            "hello world",
+            "0.5/2",
+            "The quick brown fox jumps over the lazy dog",
+        ];
+        for name in fonts {
+            let bytes = real_font_bytes(name);
+            let font = Font::new(bytes.clone(), 0).expect("font parses");
+            assert!(
+                AsciiTable::build(&font, &bytes, 0).is_some(),
+                "{name} has an ASCII table"
+            );
+            let mut fast = Shaper::new();
+            let mut reference = Shaper::new();
+            reference.ascii_disabled = true;
+            for text in texts {
+                let mut p = params(text);
+                p.font_id = 7;
+                p.font_bytes = &bytes;
+                p.font_size_px = 16.0;
+                let before = fast.ascii_hits;
+                let got = shape_one(&mut fast, p);
+                let expected = shape_one(&mut reference, p);
+                assert_buffer_bit_equal(&got, &expected, &format!("{name} {text:?}"));
+                if text == fast_text {
+                    assert!(fast.ascii_hits > before, "{name} uses the fast path");
+                }
+                if text == ligature_text {
+                    if expected.glyphs.len() < text.len() {
+                        assert_eq!(fast.ascii_hits, before, "{name} falls back on ligatures");
+                    } else {
+                        assert!(fast.ascii_hits > before, "{name} fast paths plain text");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn ascii_table_is_lazy_for_non_ascii_runs() {
         let bytes = real_font_bytes("NotoSans.ttf");
         let mut shaper = Shaper::new();
@@ -4032,4 +4096,3 @@ mod tests {
         assert!(shaper.ascii_tables.is_empty());
     }
 }
-

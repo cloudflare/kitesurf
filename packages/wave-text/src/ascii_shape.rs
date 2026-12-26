@@ -6,9 +6,9 @@
 
 use harfrust::{Font, GlyphId, ShaperFont, Tag};
 use skrifa::raw::collections::IntSet;
-use skrifa::raw::tables::gpos::PositionSubtables;
+use skrifa::raw::tables::gpos::{MarkBasePos, MarkLigPos, MarkMarkPos, PairPos, PositionSubtables};
 use skrifa::raw::tables::gsub::{
-    AlternateSubst, LigatureSubst, SingleSubst, SubstitutionSubtables,
+    AlternateSubst, Ligature, LigatureSubst, SingleSubst, SubstitutionSubtables,
 };
 use skrifa::raw::tables::kern::{Kern, SubtableKind};
 use skrifa::raw::tables::layout::{CoverageTable, Intersect, ScriptList};
@@ -49,13 +49,14 @@ impl AsciiTable {
             advances[index] = i16::try_from(shaper.glyph_h_advance(glyph)).ok()?;
             glyphs[index] = u16::try_from(glyph.to_u32()).ok()?;
         }
-        let slow = study_ascii(bytes, face_index, &glyphs)?;
-        Some(Self {
+        let mut table = Self {
             glyphs,
             advances,
-            slow,
+            slow: [0u64; 2],
             kern: None,
-        })
+        };
+        study_ascii(bytes, face_index, &mut table)?;
+        Some(table)
     }
 
     #[inline]
@@ -100,13 +101,14 @@ fn pair_index(first: u8, second: u8) -> usize {
     (usize::from(first) << 7) | usize::from(second)
 }
 
-fn study_ascii(bytes: &[u8], face_index: u32, glyphs: &[u16; 128]) -> Option<[u64; 2]> {
+fn study_ascii(bytes: &[u8], face_index: u32, table: &mut AsciiTable) -> Option<()> {
     let font = FontRef::from_index(bytes, face_index).ok()?;
     for tag in [b"morx", b"mort", b"kerx", b"trak"] {
         if font.data_for_tag(Tag::new(tag)).is_some() {
             return None;
         }
     }
+    let glyphs = table.glyphs;
     let mut ascii = IntSet::<GlyphId>::empty();
     for byte in ASCII_MIN..=ASCII_MAX {
         ascii.insert(GlyphId::new(u32::from(glyphs[usize::from(byte)])));
@@ -120,11 +122,10 @@ fn study_ascii(bytes: &[u8], face_index: u32, glyphs: &[u16; 128]) -> Option<[u6
         }
     }
     let tags = default_feature_tags();
-    let mut slow = [0u64; 2];
+    let scripts = ascii_scripts();
+    let languages = IntSet::empty();
     if let Ok(gsub) = font.gsub() {
-        let mut features = gsub
-            .collect_features(&IntSet::all(), &IntSet::all(), &tags)
-            .ok()?;
+        let mut features = gsub.collect_features(&scripts, &languages, &tags).ok()?;
         features.union(&required_features(&gsub.script_list().ok()?));
         let lookups = gsub.collect_lookups(&features).ok()?;
         let list = gsub.lookup_list().ok()?;
@@ -138,27 +139,26 @@ fn study_ascii(bytes: &[u8], face_index: u32, glyphs: &[u16; 128]) -> Option<[u6
             }
             match lookup.subtables().ok()? {
                 SubstitutionSubtables::Single(tables) => {
-                    for table in tables.iter() {
-                        let coverage = single_coverage(table.ok()?)?;
-                        mark_coverage(&coverage, glyphs, &mut slow);
+                    for sub in tables.iter() {
+                        let coverage = single_coverage(sub.ok()?)?;
+                        mark_coverage(&coverage, &glyphs, &mut table.slow);
                     }
                 }
                 SubstitutionSubtables::Multiple(tables) => {
-                    for table in tables.iter() {
-                        let coverage = table.ok()?.coverage().ok()?;
-                        mark_coverage(&coverage, glyphs, &mut slow);
+                    for sub in tables.iter() {
+                        let coverage = sub.ok()?.coverage().ok()?;
+                        mark_coverage(&coverage, &glyphs, &mut table.slow);
                     }
                 }
                 SubstitutionSubtables::Alternate(tables) => {
-                    for table in tables.iter() {
-                        let coverage = alternate_coverage(table.ok()?)?;
-                        mark_coverage(&coverage, glyphs, &mut slow);
+                    for sub in tables.iter() {
+                        let coverage = alternate_coverage(sub.ok()?)?;
+                        mark_coverage(&coverage, &glyphs, &mut table.slow);
                     }
                 }
                 SubstitutionSubtables::Ligature(tables) => {
-                    for table in tables.iter() {
-                        let coverage = ligature_coverage(table.ok()?)?;
-                        mark_coverage(&coverage, glyphs, &mut slow);
+                    for sub in tables.iter() {
+                        mark_ligature_pairs(sub.ok()?, &glyphs, table)?;
                     }
                 }
                 SubstitutionSubtables::Contextual(_)
@@ -169,9 +169,7 @@ fn study_ascii(bytes: &[u8], face_index: u32, glyphs: &[u16; 128]) -> Option<[u6
         }
     }
     if let Ok(gpos) = font.gpos() {
-        let mut features = gpos
-            .collect_features(&IntSet::all(), &IntSet::all(), &tags)
-            .ok()?;
+        let mut features = gpos.collect_features(&scripts, &languages, &tags).ok()?;
         features.union(&required_features(&gpos.script_list().ok()?));
         let lookups = gpos.collect_lookups(&features).ok()?;
         let list = gpos.lookup_list().ok()?;
@@ -183,10 +181,7 @@ fn study_ascii(bytes: &[u8], face_index: u32, glyphs: &[u16; 128]) -> Option<[u6
             if !lookup.intersects(&ascii).ok()? {
                 continue;
             }
-            match lookup.subtables().ok()? {
-                PositionSubtables::Pair(_) | PositionSubtables::EmptyExtension => {}
-                _ => return None,
-            }
+            check_gpos_subtables(lookup.subtables().ok()?, &glyphs)?;
         }
     }
     if let Ok(kern) = font.kern() {
@@ -207,7 +202,60 @@ fn study_ascii(bytes: &[u8], face_index: u32, glyphs: &[u16; 128]) -> Option<[u6
             }
         }
     }
-    Some(slow)
+    Some(())
+}
+
+fn check_gpos_subtables(subtables: PositionSubtables<'_>, glyphs: &[u16; 128]) -> Option<()> {
+    match subtables {
+        PositionSubtables::Pair(tables) => {
+            for sub in tables.iter() {
+                if !matches!(sub.ok()?, PairPos::Format1(_) | PairPos::Format2(_)) {
+                    return None;
+                }
+            }
+        }
+        PositionSubtables::MarkToBase(tables) => {
+            for sub in tables.iter() {
+                let coverage = match sub.ok()? {
+                    MarkBasePos::Format1(inner) => inner.mark_coverage().ok()?,
+                    MarkBasePos::Format2(inner) => inner.mark_coverage().ok()?,
+                };
+                if coverage_touches_ascii(&coverage, glyphs) {
+                    return None;
+                }
+            }
+        }
+        PositionSubtables::MarkToLig(tables) => {
+            for sub in tables.iter() {
+                let coverage = match sub.ok()? {
+                    MarkLigPos::Format1(inner) => inner.mark_coverage().ok()?,
+                    MarkLigPos::Format2(inner) => inner.mark_coverage().ok()?,
+                };
+                if coverage_touches_ascii(&coverage, glyphs) {
+                    return None;
+                }
+            }
+        }
+        PositionSubtables::MarkToMark(tables) => {
+            for sub in tables.iter() {
+                let coverage = match sub.ok()? {
+                    MarkMarkPos::Format1(inner) => inner.mark1_coverage().ok()?,
+                    MarkMarkPos::Format2(inner) => inner.mark1_coverage().ok()?,
+                };
+                if coverage_touches_ascii(&coverage, glyphs) {
+                    return None;
+                }
+            }
+        }
+        PositionSubtables::EmptyExtension => {}
+        _ => return None,
+    }
+    Some(())
+}
+
+fn mark_slow_byte(table: &mut AsciiTable, byte: u8) {
+    let index = usize::from(byte);
+    table.slow[index >> 6] |= 1u64 << (index & 63);
 }
 
 fn single_coverage(table: SingleSubst<'_>) -> Option<CoverageTable<'_>> {
@@ -225,13 +273,6 @@ fn alternate_coverage(table: AlternateSubst<'_>) -> Option<CoverageTable<'_>> {
     }
 }
 
-fn ligature_coverage(table: LigatureSubst<'_>) -> Option<CoverageTable<'_>> {
-    match table {
-        LigatureSubst::Format1(inner) => inner.coverage().ok(),
-        _ => None,
-    }
-}
-
 fn mark_coverage(coverage: &CoverageTable<'_>, glyphs: &[u16; 128], slow: &mut [u64; 2]) {
     for byte in ASCII_MIN..=ASCII_MAX {
         let gid = GlyphId::new(u32::from(glyphs[usize::from(byte)]));
@@ -242,22 +283,86 @@ fn mark_coverage(coverage: &CoverageTable<'_>, glyphs: &[u16; 128], slow: &mut [
     }
 }
 
+fn coverage_touches_ascii(coverage: &CoverageTable<'_>, glyphs: &[u16; 128]) -> bool {
+    (ASCII_MIN..=ASCII_MAX).any(|byte| {
+        let gid = GlyphId::new(u32::from(glyphs[usize::from(byte)]));
+        coverage.get(gid).is_some()
+    })
+}
+
+fn ascii_byte_for_glyph(glyphs: &[u16; 128], gid: GlyphId) -> Option<u8> {
+    let target = u16::try_from(gid.to_u32()).ok()?;
+    (ASCII_MIN..=ASCII_MAX).find(|&byte| glyphs[usize::from(byte)] == target)
+}
+
+fn mark_ligature_pairs(
+    table: LigatureSubst<'_>,
+    glyphs: &[u16; 128],
+    ascii_table: &mut AsciiTable,
+) -> Option<()> {
+    let LigatureSubst::Format1(inner) = table else {
+        return None;
+    };
+    let coverage = inner.coverage().ok()?;
+    let sets = inner.ligature_sets();
+    for (first_gid, set) in coverage.iter().zip(sets.iter()) {
+        let Some(first_byte) = ascii_byte_for_glyph(glyphs, first_gid) else {
+            continue;
+        };
+        let set = set.ok()?;
+        for ligature in set.ligatures().iter() {
+            let ligature = ligature.ok()?;
+            mark_one_ligature(&ligature, first_byte, glyphs, ascii_table);
+        }
+    }
+    Some(())
+}
+
+fn mark_one_ligature(
+    ligature: &Ligature<'_>,
+    first_byte: u8,
+    glyphs: &[u16; 128],
+    ascii_table: &mut AsciiTable,
+) {
+    let Some(second) = ligature.component_glyph_ids().first() else {
+        mark_slow_byte(ascii_table, first_byte);
+        return;
+    };
+    let second_gid = GlyphId::from(second.get());
+    if let Some(second_byte) = ascii_byte_for_glyph(glyphs, second_gid) {
+        ascii_table.set_pair(first_byte, second_byte, PAIR_SLOW);
+    }
+}
+
 fn default_feature_tags() -> IntSet<Tag> {
     let mut tags = IntSet::empty();
+    // frac, numr and dnom are non-global: HarfRust sets their masks only for U+2044,
+    // which is outside the ASCII range this table shapes.
     for tag in [
         b"abvm", b"blwm", b"ccmp", b"locl", b"mark", b"mkmk", b"rlig", b"calt", b"clig", b"curs",
-        b"dist", b"kern", b"liga", b"rclt", b"rvrn", b"ltra", b"ltrm", b"frac", b"numr", b"dnom",
-        b"rand", b"trak", b"Harf", b"HARF", b"Buzz", b"BUZZ",
+        b"dist", b"kern", b"liga", b"rclt", b"rvrn", b"ltra", b"ltrm", b"rand", b"trak", b"Harf",
+        b"HARF", b"Buzz", b"BUZZ",
     ] {
         tags.insert(Tag::new(tag));
     }
     tags
 }
 
+fn ascii_scripts() -> IntSet<Tag> {
+    let mut scripts = IntSet::empty();
+    for tag in [b"latn", b"zyyy", b"zzzz", b"DFLT"] {
+        scripts.insert(Tag::new(tag));
+    }
+    scripts
+}
+
 fn required_features(list: &ScriptList<'_>) -> IntSet<u16> {
     let mut out = IntSet::empty();
     let data = list.offset_data();
     for record in list.script_records() {
+        if !is_ascii_script(record.script_tag()) {
+            continue;
+        }
         let Ok(script) = record.script(data) else {
             continue;
         };
@@ -267,16 +372,12 @@ fn required_features(list: &ScriptList<'_>) -> IntSet<u16> {
                 out.insert(index);
             }
         }
-        let script_data = script.offset_data();
-        for record in script.lang_sys_records() {
-            let Ok(lang) = record.lang_sys(script_data) else {
-                continue;
-            };
-            let index = lang.required_feature_index();
-            if index != 0xFFFF {
-                out.insert(index);
-            }
-        }
     }
     out
+}
+
+fn is_ascii_script(tag: Tag) -> bool {
+    [b"latn", b"zyyy", b"zzzz", b"DFLT"]
+        .iter()
+        .any(|script| tag == Tag::new(script))
 }
