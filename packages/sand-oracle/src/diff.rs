@@ -155,10 +155,28 @@ fn compare_element(
     dbg(c, "writing-mode", p, &w.writing_mode, &b.writing_mode);
     dbg(c, "direction", p, &w.direction, &b.direction);
     let pool = s.5;
-    len(c, "width", p, wa(w.width), sa(b.width, pool));
-    len(c, "height", p, wa(w.height), sa(b.height, pool));
+    len_or_anchor(c, "width", p, cv, sid, pool, wa(w.width), sa(b.width, pool));
+    len_or_anchor(
+        c,
+        "height",
+        p,
+        cv,
+        sid,
+        pool,
+        wa(w.height),
+        sa(b.height, pool),
+    );
     for i in 0..4 {
-        len(c, MARGIN[i], p, wa(w.margin[i]), sa(b.margin[i], pool));
+        len_or_anchor(
+            c,
+            MARGIN[i],
+            p,
+            cv,
+            sid,
+            pool,
+            wa(w.margin[i]),
+            sa(b.margin[i], pool),
+        );
         len(c, PADDING[i], p, wl(wr.padding[i]), sl(r.padding[i], pool));
     }
     let border = computed_border_widths(cv);
@@ -178,8 +196,14 @@ fn compare_element(
     dbg(c, "white-space", p, &w.white_space, &b.white_space);
 
     let current = current_color(cv);
-    let wc = absolute_to_rgba8(&current);
-    col(c, "color", p, wc.0, pt.color.0);
+    if pt.color_full.is_some() || !current.is_legacy_syntax() {
+        let expected = crate::coverage::stylo_property_value(cv, "color").unwrap_or_default();
+        let actual = pool.serialize_property(sid, "color").unwrap_or_default();
+        txt(c, "color", p, &expected, &actual);
+    } else {
+        let wc = absolute_to_rgba8(&current);
+        col(c, "color", p, wc.0, pt.color.0);
+    }
     let bg = resolve_color(&cv.get_background().background_color, &current);
     col(c, "background-color", p, bg.0, pt.background_color.0);
     num(c, "opacity", p, wr.opacity, pt.opacity, 0.005);
@@ -206,7 +230,7 @@ fn compare_element(
     txt(c, "order", p, &wo, &so);
     let ow = stylo_outline_width(cv);
     num(c, "outline-width", p, ow, pt.outline_width, 0.01);
-    compare_sizing(c, p, &w, s);
+    compare_sizing(c, p, cv, sid, &w, s);
     compare_flex(c, p, &w, s);
     compare_text(c, p, &w, s);
     compare_table(c, p, &w, r);
@@ -223,28 +247,90 @@ fn compare_element(
     }
 }
 
-fn compare_sizing(c: &mut Collector, p: &str, w: &BoxStyle, s: &Sand) {
+#[allow(clippy::too_many_arguments)]
+fn len_or_anchor(
+    c: &mut Collector,
+    prop: &'static str,
+    p: &str,
+    cv: &ComputedValues,
+    sid: sand::StyleId,
+    pool: &StylePool,
+    e: Len,
+    a: Len,
+) {
+    if e.tag == 0 || a.tag == 8 {
+        let expected = crate::coverage::stylo_property_value(cv, prop).unwrap_or_default();
+        let actual = pool.serialize_property(sid, prop).unwrap_or_default();
+        if expected.contains("anchor") || actual.contains("anchor") {
+            txt(c, prop, p, &expected, &actual);
+            return;
+        }
+    }
+    len(c, prop, p, e, a);
+}
+
+fn compare_sizing(
+    c: &mut Collector,
+    p: &str,
+    cv: &ComputedValues,
+    sid: sand::StyleId,
+    w: &BoxStyle,
+    s: &Sand,
+) {
     let r = s.1;
     let pool = s.5;
-    len(c, "min-width", p, wa(w.min_width()), sa(r.min_width, pool));
-    len(
+    len_or_anchor(
+        c,
+        "min-width",
+        p,
+        cv,
+        sid,
+        pool,
+        wa(w.min_width()),
+        sa(r.min_width, pool),
+    );
+    len_or_anchor(
         c,
         "min-height",
         p,
+        cv,
+        sid,
+        pool,
         wa(w.min_height()),
         sa(r.min_height, pool),
     );
-    len(c, "max-width", p, wa(w.max_width()), sa(r.max_width, pool));
-    len(
+    len_or_anchor(
+        c,
+        "max-width",
+        p,
+        cv,
+        sid,
+        pool,
+        wa(w.max_width()),
+        sa(r.max_width, pool),
+    );
+    len_or_anchor(
         c,
         "max-height",
         p,
+        cv,
+        sid,
+        pool,
         wa(w.max_height()),
         sa(r.max_height, pool),
     );
     let inset = w.inset();
     for i in 0..4 {
-        len(c, INSET[i], p, wa(inset[i]), sa(r.inset[i], pool));
+        len_or_anchor(
+            c,
+            INSET[i],
+            p,
+            cv,
+            sid,
+            pool,
+            wa(inset[i]),
+            sa(r.inset[i], pool),
+        );
     }
 }
 
@@ -1391,6 +1477,27 @@ mod tests {
         with_div_style(
             "<!doctype html><div style='transform: translateX(min(100px, 50%))'></div>",
             |cv| assert_eq!(stylo_lp(translate_x(cv)).format(), "unsupported"),
+        );
+    }
+
+    #[test]
+    fn anchor_and_wide_color_compare_by_serialization() {
+        let html = r#"<!doctype html><style>
+            #a { top: anchor(inside); width: anchor-size(--x width); color: color(a98-rgb 10% 10% 10%); }
+        </style><div id="a"></div>"#;
+        let report = crate::compare_html(html, 800.0, 600.0).unwrap();
+        let props: Vec<&str> = report.buckets.iter().map(|b| b.property.as_str()).collect();
+        assert!(
+            !props.contains(&"top"),
+            "unexpected top mismatch: {report:?}"
+        );
+        assert!(
+            !props.contains(&"width"),
+            "unexpected width mismatch: {report:?}"
+        );
+        assert!(
+            !props.contains(&"color"),
+            "unexpected color mismatch: {report:?}"
         );
     }
 }
