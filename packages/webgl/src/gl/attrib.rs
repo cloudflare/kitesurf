@@ -1475,24 +1475,6 @@ pub(super) fn fetch_float_instance_halves(
     fetch_float_instance_halves_slow(attrib, data, base_a, base_b, inputs);
 }
 
-/// Reads one component of a float attribute element into `out`.
-#[inline(never)]
-pub(super) fn read_float_component_into(
-    attrib: &ResolvedAttrib,
-    data: &[u8],
-    base: usize,
-    comp: usize,
-    out: &mut f32,
-) {
-    let value = read_float_element_fast(attrib, data, base);
-    *out = match comp {
-        0 => value.0,
-        1 => value.1,
-        2 => value.2,
-        _ => value.3,
-    };
-}
-
 /// Slow path of `fetch_float_instance`: a batch spanning several instance runs.
 #[inline(never)]
 pub(super) fn fetch_float_instance_runs(
@@ -1504,15 +1486,28 @@ pub(super) fn fetch_float_instance_runs(
     let Some(quad) = input_quad_mut(inputs, attrib.slot) else {
         return;
     };
-    for (comp, slot) in quad.iter_mut().enumerate() {
+    let mut lanes = [[0.0f32; 16]; 4];
+    let mut last_inst = instances[0];
+    let mut last = read_float_element_fast(attrib, data, instance_base(attrib, last_inst));
+    for (lane, instance) in instances.iter().enumerate() {
+        if *instance != last_inst {
+            last_inst = *instance;
+            last = read_float_element_fast(attrib, data, instance_base(attrib, last_inst));
+        }
+        lanes[0][lane] = last.0;
+        lanes[1][lane] = last.1;
+        lanes[2][lane] = last.2;
+        lanes[3][lane] = last.3;
+    }
+    for (slot, values) in quad.iter_mut().zip(lanes) {
         for q in 0..4 {
             let lane = q * 4;
-            let mut values = [0.0f32; 4];
-            for (offset, value) in values.iter_mut().enumerate() {
-                let base = instance_base(attrib, instances[lane + offset]);
-                read_float_component_into(attrib, data, base, comp, value);
-            }
-            slot.0[q] = Lane4::from_f32s(values[0], values[1], values[2], values[3]);
+            slot.0[q] = Lane4::from_f32s(
+                values[lane],
+                values[lane + 1],
+                values[lane + 2],
+                values[lane + 3],
+            );
         }
     }
 }
@@ -1660,5 +1655,46 @@ pub(super) fn generic_component(
         1.0
     } else {
         0.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fetch_float_instance_runs_matches_per_lane_reads() {
+        let attrib = ResolvedAttrib {
+            stride: 16,
+            divisor: 1,
+            ..ResolvedAttrib::default()
+        };
+        let mut data = [0u8; 16 * 6];
+        for (i, chunk) in data.chunks_mut(16).enumerate() {
+            for (c, word) in chunk.chunks_mut(4).enumerate() {
+                let bits = 0x3f80_0000 + ((i * 4 + c) as u32) * 0x1_0000;
+                word.copy_from_slice(&bits.to_le_bytes());
+            }
+        }
+        let instances = [0u32, 0, 0, 1, 1, 2, 2, 2, 3, 0, 0, 4, 4, 4, 4, 5];
+        let mut inputs = [Lane16([Lane4::splat_f32(0.0); 4]); MAX_ATTRIB_SLOTS];
+        fetch_float_instance_runs(&attrib, &data, &instances, &mut inputs);
+        for (lane, instance) in instances.iter().enumerate() {
+            let (x, y, z, w) =
+                read_float_element_fast(&attrib, &data, instance_base(&attrib, *instance));
+            let q = lane / 4;
+            let i = lane % 4;
+            let got = [
+                inputs[0].0[q].to_f32s()[i],
+                inputs[1].0[q].to_f32s()[i],
+                inputs[2].0[q].to_f32s()[i],
+                inputs[3].0[q].to_f32s()[i],
+            ];
+            assert_eq!(
+                got.map(f32::to_bits),
+                [x, y, z, w].map(f32::to_bits),
+                "lane {lane}"
+            );
+        }
     }
 }

@@ -7,6 +7,9 @@
 
 use super::*;
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use core::arch::wasm32::{u32x4_extend_high_u16x8, u64x2};
+
 // Our storage face order is `[+X, -X, +Y, -Y, +Z, -Z]`, while the canonical remap table uses
 // `[-X, +X, -Y, +Y, -Z, +Z]`. `face ^ 1` swaps opposite faces 0<->1, 2<->3, 4<->5, so mapping
 // in either direction is the same operation.
@@ -301,12 +304,31 @@ fn blend_cube_interior(
             if max_idx >= pixels.len() {
                 return None;
             }
-            let out = blend(
+            // `i00`/`i10` and `i01`/`i11` are adjacent pixels, so each pair is one 8-byte load.
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            let (c00, c10, c01, c11) = {
+                let pair = |lo: usize| -> v128 {
+                    let p = &bytes[lo * 4..lo * 4 + 8];
+                    let w = u64::from_le_bytes([p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]]);
+                    u16x8_extend_low_u8x16(u64x2(w, 0))
+                };
+                let (top, bot) = (pair(i00), pair(i01));
+                let to_f32 = |u32s: v128| Lane4(f32x4_convert_u32x4(u32s));
+                (
+                    to_f32(u32x4_extend_low_u16x8(top)),
+                    to_f32(u32x4_extend_high_u16x8(top)),
+                    to_f32(u32x4_extend_low_u16x8(bot)),
+                    to_f32(u32x4_extend_high_u16x8(bot)),
+                )
+            };
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            let (c00, c10, c01, c11) = (
                 Lane4::from_u8x4(pixels[i00]),
                 Lane4::from_u8x4(pixels[i10]),
                 Lane4::from_u8x4(pixels[i01]),
                 Lane4::from_u8x4(pixels[i11]),
             );
+            let out = blend(c00, c10, c01, c11);
             Some(out.mul(Lane4::splat_f32(INV_255)).to_f32s())
         }
         TexelData::F32(data) => {
@@ -474,19 +496,14 @@ pub(super) fn cube_face_lanes(x: Lane4, y: Lane4, z: Lane4) -> ([usize; 4], [f32
         let face = cube_face_index(face_lane);
         return ([face; 4], s.to_f32s(), t.to_f32s());
     }
-    let xs = x.to_f32s();
-    let ys = y.to_f32s();
-    let zs = z.to_f32s();
-    let mut faces = [0usize; 4];
-    let mut ss = [0.0f32; 4];
-    let mut ts = [0.0f32; 4];
-    for lane in 0..4 {
-        let (face, s, t) = cube_face(xs[lane], ys[lane], zs[lane]);
-        faces[lane] = face;
-        ss[lane] = s;
-        ts[lane] = t;
-    }
-    (faces, ss, ts)
+    // Mixed faces: branchless 4-lane projection, same bits as scalar `cube_face` (which
+    // already selects face 0 at the face centre for zero, NaN and infinite major axes).
+    let (face_lane, s, t) = cube_face_quad(x, y, z);
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let faces = tap_array(crate::math::trunc_i32_bounded_v128(face_lane.0));
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    let faces = face_lane.to_f32s().map(|f| f as usize);
+    (faces, s.to_f32s(), t.to_f32s())
 }
 
 /// Per-lane sample of already-projected cube face lanes at explicit LODs.
@@ -773,6 +790,47 @@ mod tests {
             Lane4::from_f32s(ties[0][2], ties[1][2], ties[2][2], ties[3][2]),
         );
         assert_cube_face_lanes_match_scalar(tx, ty, tz, "ties");
+    }
+
+    #[test]
+    fn cube_face_lanes_mixed_quad_matches_scalar_bits() {
+        // Quads covering all six faces, axis ties, negative zero, zero and NaN.
+        let quads: [[[f32; 4]; 3]; 4] = [
+            [
+                [1.0, -1.0, 0.2, 0.2],
+                [0.2, 0.2, 1.0, -1.0],
+                [0.1, 0.1, 0.1, 0.1],
+            ],
+            [
+                [0.2, -0.2, 0.1, -0.1],
+                [0.1, 0.1, 0.2, -0.2],
+                [1.0, 1.0, -1.0, -1.0],
+            ],
+            [
+                [1.0, 1.0, 0.5, -0.0],
+                [1.0, 0.5, 1.0, -0.0],
+                [0.5, 1.0, 1.0, -0.0],
+            ],
+            [
+                [0.0, -0.0, f32::NAN, f32::INFINITY],
+                [0.0, 0.0, 0.5, 0.0],
+                [0.0, -0.0, 1.0, 0.0],
+            ],
+        ];
+        for (q, [xs, ys, zs]) in quads.iter().enumerate() {
+            let x = Lane4::from_f32s(xs[0], xs[1], xs[2], xs[3]);
+            let y = Lane4::from_f32s(ys[0], ys[1], ys[2], ys[3]);
+            let z = Lane4::from_f32s(zs[0], zs[1], zs[2], zs[3]);
+            let (faces, ss, ts) = cube_face_lanes(x, y, z);
+            for lane in 0..4 {
+                let (wf, ws, wt) = cube_face(xs[lane], ys[lane], zs[lane]);
+                assert_eq!(faces[lane], wf, "quad {q} lane {lane} face");
+                let s_ok = ss[lane].to_bits() == ws.to_bits() || (ss[lane].is_nan() && ws.is_nan());
+                let t_ok = ts[lane].to_bits() == wt.to_bits() || (ts[lane].is_nan() && wt.is_nan());
+                assert!(s_ok, "quad {q} lane {lane} s: {} vs {ws}", ss[lane]);
+                assert!(t_ok, "quad {q} lane {lane} t: {} vs {wt}", ts[lane]);
+            }
+        }
     }
 
     fn gradient_u8_face(size: u32) -> Vec<u8> {
