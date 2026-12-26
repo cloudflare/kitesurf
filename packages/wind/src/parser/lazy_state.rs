@@ -15,7 +15,10 @@ use crate::parser::ast::{
     Range, StmtId, StmtKind, SwitchCase, VarKind,
 };
 use crate::parser::lexer::Lexer;
-use crate::parser::{EvalRules, FuncContext, PError, PResult, Parser, decl_scope, preparse};
+use crate::parser::{
+    EvalRules, FuncContext, IDENT_CACHE_LEN, IDENT_CACHE_MIN_SOURCE, IdentCacheEntry, PError,
+    PResult, Parser, decl_scope, preparse,
+};
 
 /// One open scope of the free-reference stack. `start`, `declared_start` and `var_start` are
 /// offsets into the pools on `LazyRefs`.
@@ -26,6 +29,7 @@ struct LazyScope {
     var_start: usize,
     is_fn_body: bool,
     has_block_fn: bool,
+    merged_body: bool,
 }
 
 /// The names that the current function refers to outside its own scopes. Each scope keeps the
@@ -38,6 +42,8 @@ pub(crate) struct LazyRefs {
     scopes: Vec<LazyScope>,
     scratch_free: Vec<Atom>,
     own_names: [Atom; 3],
+    decl_marks: Vec<u32>,
+    decl_gen: u32,
 }
 
 impl LazyRefs {
@@ -55,6 +61,16 @@ impl LazyRefs {
         clear_bounded(&mut self.var_pool);
         clear_bounded(&mut self.scopes);
         clear_bounded(&mut self.scratch_free);
+        clear_bounded(&mut self.decl_marks);
+    }
+
+    fn next_decl_gen(&mut self) -> u32 {
+        self.decl_gen = self.decl_gen.wrapping_add(1);
+        if self.decl_gen == 0 {
+            self.decl_marks.fill(0);
+            self.decl_gen = 1;
+        }
+        self.decl_gen
     }
 }
 
@@ -184,6 +200,12 @@ impl<'a> Parser<'a> {
             in_direct_eval: false,
             lazy_refs,
             lazy_depth: 0,
+            lazy_user: 0,
+            ident_cache: if source.len() >= IDENT_CACHE_MIN_SOURCE {
+                vec![IdentCacheEntry::EMPTY; IDENT_CACHE_LEN]
+            } else {
+                Vec::new()
+            },
             has_dynamic: false,
             has_with: false,
             has_private: false,
@@ -209,6 +231,8 @@ impl<'a> Parser<'a> {
                     atoms.known_or_intern(Atom::ARGUMENTS, "arguments"),
                     atoms.known_or_intern(Atom::NEW_TARGET, "new.target"),
                 ],
+                decl_marks: Vec::new(),
+                decl_gen: 0,
             })
         });
         let user = atoms.new_user();
@@ -219,7 +243,9 @@ impl<'a> Parser<'a> {
             var_start: state.var_pool.len(),
             is_fn_body: false,
             has_block_fn: false,
+            merged_body: false,
         });
+        self.lazy_user = user;
     }
 
     /// Pushes a scope inside a function. Top-level code records no references, so it skips this.
@@ -241,7 +267,9 @@ impl<'a> Parser<'a> {
             var_start: state.var_pool.len(),
             is_fn_body: false,
             has_block_fn: false,
+            merged_body: false,
         });
+        self.lazy_user = user;
         saved_depth
     }
 
@@ -254,6 +282,14 @@ impl<'a> Parser<'a> {
             return;
         };
         self.lazy_depth = self.lazy_depth.saturating_add(1);
+        if let Some(top) = state.scopes.last_mut()
+            && !top.is_fn_body
+            && state.refs.len() == top.start
+        {
+            top.is_fn_body = true;
+            top.merged_body = true;
+            return;
+        }
         let user = atoms.new_user();
         state.scopes.push(LazyScope {
             user,
@@ -262,7 +298,9 @@ impl<'a> Parser<'a> {
             var_start: state.var_pool.len(),
             is_fn_body: true,
             has_block_fn: false,
+            merged_body: false,
         });
+        self.lazy_user = user;
     }
 
     pub(crate) fn declare_lazy_name(&mut self, atom: Atom) {
@@ -439,9 +477,20 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn pop_lazy_scope(&mut self, saved_depth: u32) {
-        if self.lazy_depth > saved_depth {
-            self.pop_lazy_frame(false, None, false);
+        if self.lazy_depth <= saved_depth {
+            return;
         }
+        let Some(state) = self.lazy_refs.as_deref_mut() else {
+            return;
+        };
+        if let Some(top) = state.scopes.last_mut()
+            && top.merged_body
+        {
+            top.merged_body = false;
+            self.lazy_depth -= 1;
+            return;
+        }
+        self.pop_lazy_frame(false, None, false);
     }
 
     pub(crate) fn finish_lazy_function_scope(
@@ -457,6 +506,11 @@ impl<'a> Parser<'a> {
             .as_ref()
             .and_then(|state| state.scopes.last())
             .is_some_and(|scope| scope.has_block_fn);
+        let merged = self
+            .lazy_refs
+            .as_ref()
+            .and_then(|state| state.scopes.last())
+            .is_some_and(|scope| scope.merged_body);
         if let Some(state) = self.lazy_refs.as_deref_mut()
             && let Some(scope) = state.scopes.last()
             && scope.is_fn_body
@@ -477,7 +531,9 @@ impl<'a> Parser<'a> {
                 push_direct_lexicals(state, &self.arena, self.arena.stmt_items(body));
             }
         }
-        self.pop_lazy_frame(false, None, false);
+        if !merged {
+            self.pop_lazy_frame(false, None, false);
+        }
         self.pop_lazy_frame(!is_arrow, own_name, true);
         let names = match self.lazy_refs.as_deref() {
             Some(state) => self.arena.append_names(state.scratch_free.iter().copied()),
@@ -495,8 +551,10 @@ impl<'a> Parser<'a> {
             if collect_free {
                 state.scratch_free.clear();
             }
+            self.lazy_user = 0;
             return;
         };
+        self.lazy_user = state.scopes.last().map_or(0, |scope| scope.user);
         self.lazy_depth = self.lazy_depth.saturating_sub(1);
         pop_lazy_frame_in_place(
             self.atoms,
@@ -520,15 +578,18 @@ impl<'a> Parser<'a> {
         self.note_lazy_ref(atom);
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn note_lazy_ref(&mut self, atom: Atom) {
-        if self.lazy_depth == 0 || atom.is_invalid() {
+        let user = self.lazy_user;
+        if user == 0 || atom.is_invalid() || self.atoms.last_user_eq(atom, user) {
             return;
         }
+        self.note_lazy_ref_slow(atom, user);
+    }
+
+    #[inline(never)]
+    pub(crate) fn note_lazy_ref_slow(&mut self, atom: Atom, user: u32) {
         let Some(state) = self.lazy_refs.as_deref_mut() else {
-            return;
-        };
-        let Some(user) = state.scopes.last().map(|scope| scope.user) else {
             return;
         };
         let before = self.atoms.set_last_user(atom, user);
@@ -561,12 +622,19 @@ impl<'a> Parser<'a> {
         self.mentions_super = saved & 8 != 0;
     }
 
-    pub(crate) fn lazy_lens(&self) -> (u32, u32, u32) {
-        self.lazy_refs.as_ref().map_or((0, 0, 0), |state| {
+    pub(crate) fn lazy_lens(&self) -> (u16, u32, u32, u32, u8) {
+        self.lazy_refs.as_ref().map_or((0, 0, 0, 0, 0), |state| {
+            let top_flags = state.scopes.last().map_or(0, |scope| {
+                u8::from(scope.is_fn_body)
+                    | (u8::from(scope.merged_body) << 1)
+                    | (u8::from(scope.has_block_fn) << 2)
+            });
             (
+                state.scopes.len() as u16,
                 state.refs.len() as u32,
                 state.declared_pool.len() as u32,
                 state.var_pool.len() as u32,
+                top_flags,
             )
         })
     }
@@ -574,19 +642,32 @@ impl<'a> Parser<'a> {
     pub(crate) fn restore_lazy_checkpoint(
         &mut self,
         depth: u32,
+        scopes_len: usize,
         refs_len: usize,
         declared_len: usize,
         vars_len: usize,
+        top_flags: u8,
     ) {
+        let mut user = 0u32;
         if let Some(state) = self.lazy_refs.as_deref_mut() {
+            let last_users = self.atoms.last_users_mut();
             for (atom, before) in state.refs.drain(refs_len..).rev() {
-                self.atoms.set_last_user(atom, before);
+                if let Some(slot) = last_users.get_mut(atom.0 as usize) {
+                    *slot = before;
+                }
             }
             state.declared_pool.truncate(declared_len);
             state.var_pool.truncate(vars_len);
-            state.scopes.truncate(depth as usize);
+            state.scopes.truncate(scopes_len);
+            if let Some(top) = state.scopes.last_mut() {
+                top.is_fn_body = top_flags & 1 != 0;
+                top.merged_body = top_flags & 2 != 0;
+                top.has_block_fn = top_flags & 4 != 0;
+                user = top.user;
+            }
         }
         self.lazy_depth = depth;
+        self.lazy_user = if depth == 0 { 0 } else { user };
     }
 
     pub(crate) fn mark_immediate_function(&mut self, mut expr: ExprId) -> bool {
@@ -752,6 +833,32 @@ fn push_direct_lexicals(state: &mut LazyRefs, arena: &AstArena, stmts: &[StmtId]
     }
 }
 
+#[inline]
+fn pop_empty_lazy_refs(
+    last_users: &mut [u32],
+    refs: &mut [(Atom, u32)],
+    start: usize,
+    parent_user: Option<u32>,
+) -> usize {
+    let mut kept = start;
+    for i in start..refs.len() {
+        let (atom, before) = refs[i];
+        let Some(slot) = last_users.get_mut(atom.0 as usize) else {
+            continue;
+        };
+        if let Some(pu) = parent_user {
+            *slot = pu;
+            if before != pu {
+                refs[kept] = (atom, before);
+                kept += 1;
+            }
+        } else {
+            *slot = before;
+        }
+    }
+    kept
+}
+
 fn pop_lazy_frame_in_place(
     atoms: &mut AtomTable,
     state: &mut LazyRefs,
@@ -771,40 +878,74 @@ fn pop_lazy_frame_in_place(
         }
         return;
     }
-    let declared = &state.declared_pool[frame.declared_start..];
-    let declared_set: Option<FxHashSet<Atom>> =
-        (declared.len() > 16).then(|| declared.iter().copied().collect());
-    let own_names = state.own_names;
+    let declared_len = state.declared_pool.len() - frame.declared_start;
+    if declared_len == 0 && !collect_free && !skip_specials && own_name.is_none() {
+        let parent_user = state.scopes.last().map(|scope| scope.user);
+        let kept = pop_empty_lazy_refs(atoms.last_users_mut(), &mut state.refs, start, parent_user);
+        state.refs.truncate(kept);
+        state.declared_pool.truncate(frame.declared_start);
+        if frame.is_fn_body {
+            state.var_pool.truncate(frame.var_start);
+        }
+        return;
+    }
+    let mark_gen = if declared_len > 3 {
+        let generation = state.next_decl_gen();
+        let atom_count = atoms.len();
+        if state.decl_marks.len() < atom_count {
+            state.decl_marks.resize(atom_count, 0);
+        }
+        for atom in &state.declared_pool[frame.declared_start..] {
+            state.decl_marks[atom.0 as usize] = generation;
+        }
+        Some(generation)
+    } else {
+        None
+    };
     let parent_user = state.scopes.last().map(|scope| scope.user);
+    let LazyRefs {
+        refs,
+        declared_pool,
+        var_pool,
+        decl_marks,
+        scratch_free,
+        own_names,
+        ..
+    } = state;
+    let declared = &declared_pool[frame.declared_start..];
+    let last_users = atoms.last_users_mut();
     let mut kept = start;
-    for i in start..state.refs.len() {
-        let (atom, before) = state.refs[i];
-        let bound = !declared.is_empty()
-            && match &declared_set {
-                Some(set) => set.contains(&atom),
-                None => declared.contains(&atom),
-            };
+    let refs_len = refs.len();
+    for i in start..refs_len {
+        let (atom, before) = refs[i];
+        let bound = match mark_gen {
+            Some(generation) => decl_marks.get(atom.0 as usize).copied() == Some(generation),
+            None => !declared.is_empty() && declared.contains(&atom),
+        };
+        let Some(slot) = last_users.get_mut(atom.0 as usize) else {
+            continue;
+        };
         if bound {
-            atoms.set_last_user(atom, before);
+            *slot = before;
             continue;
         }
         if collect_free {
-            state.scratch_free.push(atom);
+            scratch_free.push(atom);
         }
         let propagate = !(skip_specials && own_names.contains(&atom)) && Some(atom) != own_name;
         if propagate && let Some(pu) = parent_user {
-            atoms.set_last_user(atom, pu);
+            *slot = pu;
             if before != pu {
-                state.refs[kept] = (atom, before);
+                refs[kept] = (atom, before);
                 kept += 1;
             }
         } else {
-            atoms.set_last_user(atom, before);
+            *slot = before;
         }
     }
-    state.refs.truncate(kept);
-    state.declared_pool.truncate(frame.declared_start);
+    refs.truncate(kept);
+    declared_pool.truncate(frame.declared_start);
     if frame.is_fn_body {
-        state.var_pool.truncate(frame.var_start);
+        var_pool.truncate(frame.var_start);
     }
 }

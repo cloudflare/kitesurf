@@ -45,7 +45,7 @@ impl Parser<'_> {
         let start = self.expect_kw(Kw::Class)?.start;
         let saved_strict = self.strict;
         self.strict = true;
-        let name = if matches!(self.cur.kind, TokenKind::Ident { .. }) {
+        let name = if matches!(self.cur.kind, TokenKind::Ident | TokenKind::IdentEsc) {
             Some(self.parse_binding_identifier(false)?)
         } else if require_name {
             return Err(self.unexpected());
@@ -124,12 +124,12 @@ impl Parser<'_> {
         let mut is_static = false;
         if self.at_contextual("static") {
             let next = self.peek()?;
-            if matches!(next.kind, TokenKind::Punct(Punct::LBrace)) {
+            if matches!(next.kind, Punct::LBrace) {
                 return self.parse_static_block(start);
             }
             let name_only = matches!(
                 next.kind,
-                TokenKind::Punct(Punct::LParen | Punct::Assign | Punct::Semicolon | Punct::RBrace)
+                Punct::LParen | Punct::Assign | Punct::Semicolon | Punct::RBrace
             );
             if !name_only {
                 self.bump()?;
@@ -166,7 +166,8 @@ impl Parser<'_> {
     #[optimize(size)]
     fn parse_class_element_key(&mut self) -> Result<PropKey, JsError> {
         let token = self.cur;
-        if let TokenKind::PrivateIdent { has_escape } = token.kind {
+        if let k @ (TokenKind::PrivateIdent | TokenKind::PrivateIdentEsc) = token.kind {
+            let has_escape = k == TokenKind::PrivateIdentEsc;
             self.bump()?;
             return Ok(PropKey::Private(
                 self.intern_private_name(token, has_escape)?,

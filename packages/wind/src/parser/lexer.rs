@@ -44,9 +44,67 @@ pub(crate) use ident::decode_identifier;
 pub(crate) use strings::{decode_string, decode_template_quasi};
 pub(crate) use swar::{swar_prescan_skip, swar_string_stop_len};
 
-/// Hard reserved keywords.
+/// Flat one-byte token kind shared by keywords, punctuators, and literals.
+#[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Kw {
+pub enum TokenKind {
+    LBrace = 0,
+    RBrace,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    Semicolon,
+    Comma,
+    Colon,
+    Tilde,
+    PlusAssign,
+    MinusAssign,
+    StarAssign,
+    SlashAssign,
+    PercentAssign,
+    StarStarAssign,
+    ShlAssign,
+    ShrAssign,
+    UshrAssign,
+    BitAndAssign,
+    BitOrAssign,
+    BitXorAssign,
+    AndAndAssign,
+    OrOrAssign,
+    NullishAssign,
+    QuestionQuestion,
+    OrOr,
+    AndAnd,
+    BitOr,
+    BitXor,
+    BitAnd,
+    EqEq,
+    Neq,
+    EqEqEq,
+    NeqEq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Shl,
+    Shr,
+    Ushr,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    StarStar,
+    Dot,
+    Ellipsis,
+    Not,
+    Question,
+    QuestionDot,
+    Arrow,
+    Assign,
+    PlusPlus,
+    MinusMinus,
     Break,
     Case,
     Catch,
@@ -83,78 +141,12 @@ pub enum Kw {
     Void,
     While,
     With,
-}
-
-/// Punctuation and operator tokens.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Punct {
-    LBrace,
-    RBrace,
-    LParen,
-    RParen,
-    LBracket,
-    RBracket,
-    Dot,
-    Ellipsis,
-    Semicolon,
-    Comma,
-    Lt,
-    Gt,
-    Le,
-    Ge,
-    EqEq,
-    Neq,
-    EqEqEq,
-    NeqEq,
-    Plus,
-    Minus,
-    Star,
-    Slash,
-    Percent,
-    StarStar,
-    PlusPlus,
-    MinusMinus,
-    Shl,
-    Shr,
-    Ushr,
-    BitAnd,
-    BitOr,
-    BitXor,
-    Not,
-    Tilde,
-    AndAnd,
-    OrOr,
-    Question,
-    QuestionQuestion,
-    QuestionDot,
-    Colon,
-    Arrow,
-    Assign,
-    PlusAssign,
-    MinusAssign,
-    StarAssign,
-    SlashAssign,
-    PercentAssign,
-    StarStarAssign,
-    ShlAssign,
-    ShrAssign,
-    UshrAssign,
-    BitAndAssign,
-    BitOrAssign,
-    BitXorAssign,
-    AndAndAssign,
-    OrOrAssign,
-    NullishAssign,
-}
-
-/// Token kinds produced by the lexer.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum TokenKind {
-    Eof,
-    Ident { has_escape: bool },
-    PrivateIdent { has_escape: bool },
-    Keyword(Kw),
-    Number { legacy_octal: bool },
+    Ident,
+    IdentEsc,
+    PrivateIdent,
+    PrivateIdentEsc,
+    Number,
+    NumberLegacyOctal,
     BigInt,
     String,
     TemplateNoSub,
@@ -162,7 +154,41 @@ pub enum TokenKind {
     TemplateMiddle,
     TemplateTail,
     RegExp,
-    Punct(Punct),
+    Eof,
+}
+
+pub type Punct = TokenKind;
+pub type Kw = TokenKind;
+
+impl TokenKind {
+    #[inline(always)]
+    pub(crate) fn is_keyword(self) -> bool {
+        (self as u8).wrapping_sub(Self::Break as u8) <= (Self::With as u8 - Self::Break as u8)
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_ident(self) -> bool {
+        matches!(self, Self::Ident | Self::IdentEsc)
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_ident_or_keyword(self) -> bool {
+        (self as u8).wrapping_sub(Self::Break as u8) <= (Self::IdentEsc as u8 - Self::Break as u8)
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_compound_assign(self) -> bool {
+        (self as u8).wrapping_sub(Self::PlusAssign as u8)
+            <= (Self::NullishAssign as u8 - Self::PlusAssign as u8)
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_binary_op(self, allow_in: bool) -> bool {
+        (self as u8).wrapping_sub(Self::QuestionQuestion as u8)
+            <= (Self::StarStar as u8 - Self::QuestionQuestion as u8)
+            || self == Self::Instanceof
+            || (allow_in && self == Self::In)
+    }
 }
 
 /// Token with source span and automatic-semicolon-insertion flag.
@@ -197,7 +223,6 @@ pub(super) fn find_block_comment_end(body: &[u8]) -> Option<usize> {
 /// Zero-copy byte lexer over a UTF-8 source buffer.
 pub struct Lexer<'a> {
     pub(crate) source: &'a str,
-    pub(crate) bytes: &'a [u8],
     pub(crate) pos: u32,
     pub(crate) number_value: f64,
     pub(super) trivia_line_term: bool,
@@ -209,7 +234,6 @@ impl<'a> Lexer<'a> {
     pub fn new(source: &'a str) -> Self {
         Self {
             source,
-            bytes: source.as_bytes(),
             pos: 0,
             number_value: 0.0,
             trivia_line_term: false,
@@ -223,6 +247,11 @@ impl<'a> Lexer<'a> {
             forbid_html_comments: true,
             ..Self::new(source)
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn bytes(&self) -> &'a [u8] {
+        self.source.as_bytes()
     }
 
     /// Captures the current position.
@@ -248,7 +277,7 @@ impl<'a> Lexer<'a> {
 
     /// Lexes the next token into `out`, skipping whitespace and comments first.
     pub(crate) fn next_token_into(&mut self, out: &mut Token) -> Result<(), JsError> {
-        let bytes = self.bytes;
+        let bytes = self.bytes();
         let len = bytes.len();
         let mut pos = self.pos as usize;
         let mut line_terminator_before = false;
@@ -296,7 +325,7 @@ impl<'a> Lexer<'a> {
                 ident::ident_or_keyword_checked(bytes, start, end, b)
             } else if let Some(p) = SIMPLE_PUNCT[b as usize] {
                 pos = start + 1;
-                TokenKind::Punct(p)
+                p
             } else if b == b'.' {
                 match bytes.get(start + 1) {
                     Some(b'0'..=b'9') => {
@@ -304,30 +333,30 @@ impl<'a> Lexer<'a> {
                     }
                     Some(b'.') if bytes.get(start + 2) == Some(&b'.') => {
                         pos = start + 3;
-                        TokenKind::Punct(Punct::Ellipsis)
+                        Punct::Ellipsis
                     }
                     _ => {
                         pos = start + 1;
-                        TokenKind::Punct(Punct::Dot)
+                        Punct::Dot
                     }
                 }
             } else if b == b'=' {
                 match bytes.get(start + 1) {
                     Some(b'=') if bytes.get(start + 2) == Some(&b'=') => {
                         pos = start + 3;
-                        TokenKind::Punct(Punct::EqEqEq)
+                        Punct::EqEqEq
                     }
                     Some(b'=') => {
                         pos = start + 2;
-                        TokenKind::Punct(Punct::EqEq)
+                        Punct::EqEq
                     }
                     Some(b'>') => {
                         pos = start + 2;
-                        TokenKind::Punct(Punct::Arrow)
+                        Punct::Arrow
                     }
                     _ => {
                         pos = start + 1;
-                        TokenKind::Punct(Punct::Assign)
+                        Punct::Assign
                     }
                 }
             } else if b.is_ascii_digit() {
@@ -342,9 +371,7 @@ impl<'a> Lexer<'a> {
                 }
                 self.number_value = f64::from(b - b'0');
                 pos = start + 1;
-                TokenKind::Number {
-                    legacy_octal: false,
-                }
+                TokenKind::Number
             } else {
                 match self.lex_other_byte(bytes, start, b, line_terminator_before, out)? {
                     OtherOutcome::Token(kind, next) => {
@@ -378,23 +405,23 @@ impl<'a> Lexer<'a> {
         out: &mut Token,
     ) -> Result<(), JsError> {
         self.pos = start as u32;
-        let b = self.bytes[start];
+        let b = self.bytes()[start];
         let kind = match b {
             b'"' | b'\'' => strings::lex_string(self, start)?,
             b'`' => strings::lex_template_start(self, start)?,
             b'0'..=b'9' => literals::lex_number(self, start)?,
-            b'.' if self.bytes.get(start + 1).is_some_and(u8::is_ascii_digit) => {
+            b'.' if self.bytes().get(start + 1).is_some_and(u8::is_ascii_digit) => {
                 literals::lex_number(self, start)?
             }
             b if b == b'#' || b == b'\\' || ident::is_ascii_ident_start(b) => {
-                let (end, kind) = ident::lex_ident(start, self.source, self.bytes, b == b'#')?;
+                let (end, kind) = ident::lex_ident(start, self.source, self.bytes(), b == b'#')?;
                 self.pos = end as u32;
                 kind
             }
             b if b >= 0x80 => {
                 let ch = self.source[start..].chars().next().unwrap_or('\0');
                 if ident::is_ident_start_char(ch) {
-                    let (end, kind) = ident::lex_ident(start, self.source, self.bytes, false)?;
+                    let (end, kind) = ident::lex_ident(start, self.source, self.bytes(), false)?;
                     self.pos = end as u32;
                     kind
                 } else {
@@ -428,7 +455,7 @@ impl<'a> Lexer<'a> {
         line_terminator_before: bool,
         out: &mut Token,
     ) {
-        let bytes = self.bytes;
+        let bytes = self.bytes();
         let b = bytes[start];
         let (punct, consumed) = if let Some(&next) = bytes.get(start + 1) {
             match (b, next) {
@@ -472,7 +499,7 @@ impl<'a> Lexer<'a> {
         let end = (start + consumed) as u32;
         self.pos = end;
         out.span = Span::new(start as u32, end);
-        out.kind = TokenKind::Punct(punct);
+        out.kind = punct;
         out.line_terminator_before = line_terminator_before;
     }
 
@@ -489,7 +516,7 @@ impl<'a> Lexer<'a> {
 
     #[inline]
     fn starts_comment_or_unicode(&self, pos: usize, b: u8, had_line_term: bool) -> bool {
-        let bytes = self.bytes;
+        let bytes = self.bytes();
         match b {
             b'/' => matches!(bytes.get(pos + 1), Some(b'/') | Some(b'*')),
             b'<' => bytes.get(pos..pos + 4) == Some(b"<!--"),
@@ -509,7 +536,7 @@ impl<'a> Lexer<'a> {
         start: usize,
         mut had_line_term: bool,
     ) -> Result<(), JsError> {
-        let bytes = self.bytes;
+        let bytes = self.bytes();
         let len = bytes.len();
         let mut pos = start;
         loop {
@@ -587,7 +614,7 @@ impl<'a> Lexer<'a> {
     #[inline(never)]
     #[optimize(size)]
     fn first_line_trivia_only(&self, end: usize) -> bool {
-        let bytes = &self.bytes[..end];
+        let bytes = &self.bytes()[..end];
         let mut pos = 0usize;
         while pos < end {
             let b = bytes[pos];
@@ -689,12 +716,7 @@ mod tests {
     fn hashbang_requires_source_start() {
         let mut lexer = Lexer::new("#! comment\n1");
         let token = lexer.next_token().ok().expect("hashbang at offset zero");
-        assert_eq!(
-            token.kind,
-            TokenKind::Number {
-                legacy_octal: false
-            }
-        );
+        assert_eq!(token.kind, TokenKind::Number);
         assert_eq!(lexer.number_value, 1.0);
         assert!(!parses("\u{FEFF}#! comment\n1"));
         assert!(!parses(" #! comment\n1"));
@@ -731,21 +753,11 @@ mod tests {
     fn number_value_survives_peek_and_checkpoint() {
         let mut lexer = Lexer::new("1.5 2.5");
         let first = lexer.next_token().ok().expect("first number");
-        assert_eq!(
-            first.kind,
-            TokenKind::Number {
-                legacy_octal: false
-            }
-        );
+        assert_eq!(first.kind, TokenKind::Number);
         assert_eq!(lexer.number_value, 1.5);
         let state = lexer.state();
         let second = lexer.next_token().ok().expect("second number");
-        assert_eq!(
-            second.kind,
-            TokenKind::Number {
-                legacy_octal: false
-            }
-        );
+        assert_eq!(second.kind, TokenKind::Number);
         assert_eq!(lexer.number_value, 2.5);
         lexer.restore(state);
         assert_eq!(lexer.number_value, 1.5);
@@ -805,7 +817,7 @@ mod tests {
         ];
         for kw in keywords {
             let token = Lexer::new(kw).next_token().ok().expect(kw);
-            assert!(matches!(token.kind, TokenKind::Keyword(_)), "{kw}");
+            assert!(matches!(token.kind, k if k.is_keyword()), "{kw}");
         }
         for ident in [
             "a",
@@ -819,11 +831,7 @@ mod tests {
             "a1_$Z",
         ] {
             let token = Lexer::new(ident).next_token().ok().expect(ident);
-            assert_eq!(
-                token.kind,
-                TokenKind::Ident { has_escape: false },
-                "{ident}"
-            );
+            assert_eq!(token.kind, TokenKind::Ident, "{ident}");
         }
         assert_eq!(
             crate::eval_fresh("var \\u0061 = 7; \\u0061").expect("escape ident"),

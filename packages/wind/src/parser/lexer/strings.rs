@@ -53,21 +53,21 @@ fn skip_escape(bytes: &[u8], source: &str, backslash: usize) -> Option<usize> {
 
 /// Lexes a single- or double-quoted string literal token. Raw U+2028/U+2029 are allowed.
 pub(super) fn lex_string(lexer: &mut Lexer, start: usize) -> Result<TokenKind, JsError> {
-    let quote = lexer.bytes[start];
+    let quote = lexer.bytes()[start];
     let mut pos = start + 1;
     loop {
-        let rest = &lexer.bytes[pos..];
+        let rest = &lexer.bytes()[pos..];
         let stop = if rest.len() < LONG_SCAN {
             swar_string_stop_len(rest, quote)
         } else {
             find_string_stop_long(rest, quote)
         };
         pos += stop;
-        let Some(&b) = lexer.bytes.get(pos) else {
+        let Some(&b) = lexer.bytes().get(pos) else {
             return Err(syntax_at(
                 "Invalid or unexpected token",
                 start,
-                lexer.bytes.len(),
+                lexer.bytes().len(),
             ));
         };
         if b == quote {
@@ -75,11 +75,11 @@ pub(super) fn lex_string(lexer: &mut Lexer, start: usize) -> Result<TokenKind, J
             return Ok(TokenKind::String);
         }
         if b == b'\\' {
-            let Some(next) = skip_escape(lexer.bytes, lexer.source, pos) else {
+            let Some(next) = skip_escape(lexer.bytes(), lexer.source, pos) else {
                 return Err(syntax_at(
                     "Invalid or unexpected token",
                     start,
-                    lexer.bytes.len(),
+                    lexer.bytes().len(),
                 ));
             };
             pos = next;
@@ -472,7 +472,7 @@ fn scan_template_content(
     lexer: &mut Lexer,
     content_start: usize,
 ) -> Result<(usize, bool), JsError> {
-    let bytes = lexer.bytes;
+    let bytes = lexer.bytes();
     let source = lexer.source;
     let mut pos = content_start;
     loop {

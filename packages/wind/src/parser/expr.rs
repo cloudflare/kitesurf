@@ -85,14 +85,14 @@ impl Parser<'_> {
 
     fn try_parse_arrow_or_yield(&mut self) -> Result<Option<ExprId>, JsError> {
         let span = self.cur.span;
-        let ident_candidate = matches!(self.cur.kind, TokenKind::Ident { .. }) && {
-            let next_byte = self.lexer.bytes.get(span.end as usize).copied();
+        let ident_candidate = matches!(self.cur.kind, TokenKind::Ident | TokenKind::IdentEsc) && {
+            let next_byte = self.source.as_bytes().get(span.end as usize).copied();
             let maybe_arrow = matches!(
                 next_byte,
                 None | Some(b' ' | b'\t' | b'\n' | b'\r' | b'/' | b'=' | b'\\')
             ) || next_byte.is_some_and(|b| b >= 0x80);
             let potential = maybe_arrow
-                && arrow::after_ident_arrow_possible(self.lexer.bytes, span.end as usize)
+                && arrow::after_ident_arrow_possible(self.source.as_bytes(), span.end as usize)
                     .unwrap_or(true);
             potential || self.at_async_keyword()
         };
@@ -225,7 +225,7 @@ impl Parser<'_> {
             .push_expr(ExprKind::Yield { arg, delegate }, Span::new(start, end)))
     }
 
-    #[inline]
+    #[inline(never)]
     pub(crate) fn parse_binary_expression(
         &mut self,
         min_prec: u8,
@@ -414,8 +414,8 @@ impl Parser<'_> {
 
     fn update_op(&self) -> Option<UpdateOp> {
         match self.cur.kind {
-            TokenKind::Punct(Punct::PlusPlus) => Some(UpdateOp::Increment),
-            TokenKind::Punct(Punct::MinusMinus) => Some(UpdateOp::Decrement),
+            Punct::PlusPlus => Some(UpdateOp::Increment),
+            Punct::MinusMinus => Some(UpdateOp::Decrement),
             _ => None,
         }
     }
@@ -442,15 +442,15 @@ impl Parser<'_> {
     fn prefix_op(&self) -> Option<PrefixOp> {
         let start = self.cur.span.start;
         let op = match self.cur.kind {
-            TokenKind::Punct(Punct::Plus) => PrefixOp::Unary(UnaryOp::Plus, start),
-            TokenKind::Punct(Punct::Minus) => PrefixOp::Unary(UnaryOp::Minus, start),
-            TokenKind::Punct(Punct::Not) => PrefixOp::Unary(UnaryOp::Not, start),
-            TokenKind::Punct(Punct::Tilde) => PrefixOp::Unary(UnaryOp::BitNot, start),
-            TokenKind::Keyword(Kw::Delete) => PrefixOp::Delete(start),
-            TokenKind::Keyword(Kw::Void) => PrefixOp::Unary(UnaryOp::Void, start),
-            TokenKind::Keyword(Kw::Typeof) => PrefixOp::Unary(UnaryOp::Typeof, start),
-            TokenKind::Punct(Punct::PlusPlus) => PrefixOp::Update(UpdateOp::Increment, start),
-            TokenKind::Punct(Punct::MinusMinus) => PrefixOp::Update(UpdateOp::Decrement, start),
+            Punct::Plus => PrefixOp::Unary(UnaryOp::Plus, start),
+            Punct::Minus => PrefixOp::Unary(UnaryOp::Minus, start),
+            Punct::Not => PrefixOp::Unary(UnaryOp::Not, start),
+            Punct::Tilde => PrefixOp::Unary(UnaryOp::BitNot, start),
+            Kw::Delete => PrefixOp::Delete(start),
+            Kw::Void => PrefixOp::Unary(UnaryOp::Void, start),
+            Kw::Typeof => PrefixOp::Unary(UnaryOp::Typeof, start),
+            Punct::PlusPlus => PrefixOp::Update(UpdateOp::Increment, start),
+            Punct::MinusMinus => PrefixOp::Update(UpdateOp::Decrement, start),
             _ if self.at_contextual("await") && self.ctx.allow_await => PrefixOp::Await(start),
             _ => return None,
         };
@@ -512,22 +512,22 @@ impl Parser<'_> {
 
     fn assignment_op(&self) -> Option<AssignOp> {
         let op = match self.cur.kind {
-            TokenKind::Punct(Punct::Assign) => AssignOp::Assign,
-            TokenKind::Punct(Punct::PlusAssign) => AssignOp::Add,
-            TokenKind::Punct(Punct::MinusAssign) => AssignOp::Sub,
-            TokenKind::Punct(Punct::StarAssign) => AssignOp::Mul,
-            TokenKind::Punct(Punct::SlashAssign) => AssignOp::Div,
-            TokenKind::Punct(Punct::PercentAssign) => AssignOp::Mod,
-            TokenKind::Punct(Punct::StarStarAssign) => AssignOp::Exp,
-            TokenKind::Punct(Punct::ShlAssign) => AssignOp::Shl,
-            TokenKind::Punct(Punct::ShrAssign) => AssignOp::Shr,
-            TokenKind::Punct(Punct::UshrAssign) => AssignOp::Ushr,
-            TokenKind::Punct(Punct::BitAndAssign) => AssignOp::BitAnd,
-            TokenKind::Punct(Punct::BitOrAssign) => AssignOp::BitOr,
-            TokenKind::Punct(Punct::BitXorAssign) => AssignOp::BitXor,
-            TokenKind::Punct(Punct::AndAndAssign) => AssignOp::And,
-            TokenKind::Punct(Punct::OrOrAssign) => AssignOp::Or,
-            TokenKind::Punct(Punct::NullishAssign) => AssignOp::Nullish,
+            Punct::Assign => AssignOp::Assign,
+            Punct::PlusAssign => AssignOp::Add,
+            Punct::MinusAssign => AssignOp::Sub,
+            Punct::StarAssign => AssignOp::Mul,
+            Punct::SlashAssign => AssignOp::Div,
+            Punct::PercentAssign => AssignOp::Mod,
+            Punct::StarStarAssign => AssignOp::Exp,
+            Punct::ShlAssign => AssignOp::Shl,
+            Punct::ShrAssign => AssignOp::Shr,
+            Punct::UshrAssign => AssignOp::Ushr,
+            Punct::BitAndAssign => AssignOp::BitAnd,
+            Punct::BitOrAssign => AssignOp::BitOr,
+            Punct::BitXorAssign => AssignOp::BitXor,
+            Punct::AndAndAssign => AssignOp::And,
+            Punct::OrOrAssign => AssignOp::Or,
+            Punct::NullishAssign => AssignOp::Nullish,
             _ => return None,
         };
         Some(op)
@@ -535,31 +535,31 @@ impl Parser<'_> {
 
     fn binary_op(&self, allow_in: bool) -> Option<BinInfo> {
         let (kind, prec) = match self.cur.kind {
-            TokenKind::Punct(Punct::OrOr) => (BinKind::Logical(LogicalOp::Or), 1),
-            TokenKind::Punct(Punct::QuestionQuestion) => (BinKind::Logical(LogicalOp::Nullish), 1),
-            TokenKind::Punct(Punct::AndAnd) => (BinKind::Logical(LogicalOp::And), 2),
-            TokenKind::Punct(Punct::BitOr) => (BinKind::Binary(BinaryOp::BitOr), 3),
-            TokenKind::Punct(Punct::BitXor) => (BinKind::Binary(BinaryOp::BitXor), 4),
-            TokenKind::Punct(Punct::BitAnd) => (BinKind::Binary(BinaryOp::BitAnd), 5),
-            TokenKind::Punct(Punct::EqEq) => (BinKind::Binary(BinaryOp::Eq), 6),
-            TokenKind::Punct(Punct::Neq) => (BinKind::Binary(BinaryOp::Neq), 6),
-            TokenKind::Punct(Punct::EqEqEq) => (BinKind::Binary(BinaryOp::StrictEq), 6),
-            TokenKind::Punct(Punct::NeqEq) => (BinKind::Binary(BinaryOp::StrictNeq), 6),
-            TokenKind::Punct(Punct::Lt) => (BinKind::Binary(BinaryOp::Lt), 7),
-            TokenKind::Punct(Punct::Le) => (BinKind::Binary(BinaryOp::Le), 7),
-            TokenKind::Punct(Punct::Gt) => (BinKind::Binary(BinaryOp::Gt), 7),
-            TokenKind::Punct(Punct::Ge) => (BinKind::Binary(BinaryOp::Ge), 7),
-            TokenKind::Keyword(Kw::Instanceof) => (BinKind::Binary(BinaryOp::Instanceof), 7),
-            TokenKind::Keyword(Kw::In) if allow_in => (BinKind::RelationalIn, 7),
-            TokenKind::Punct(Punct::Shl) => (BinKind::Binary(BinaryOp::Shl), 8),
-            TokenKind::Punct(Punct::Shr) => (BinKind::Binary(BinaryOp::Shr), 8),
-            TokenKind::Punct(Punct::Ushr) => (BinKind::Binary(BinaryOp::Ushr), 8),
-            TokenKind::Punct(Punct::Plus) => (BinKind::Binary(BinaryOp::Add), 9),
-            TokenKind::Punct(Punct::Minus) => (BinKind::Binary(BinaryOp::Sub), 9),
-            TokenKind::Punct(Punct::Star) => (BinKind::Binary(BinaryOp::Mul), 10),
-            TokenKind::Punct(Punct::Slash) => (BinKind::Binary(BinaryOp::Div), 10),
-            TokenKind::Punct(Punct::Percent) => (BinKind::Binary(BinaryOp::Mod), 10),
-            TokenKind::Punct(Punct::StarStar) => (BinKind::Binary(BinaryOp::Exp), 11),
+            Punct::OrOr => (BinKind::Logical(LogicalOp::Or), 1),
+            Punct::QuestionQuestion => (BinKind::Logical(LogicalOp::Nullish), 1),
+            Punct::AndAnd => (BinKind::Logical(LogicalOp::And), 2),
+            Punct::BitOr => (BinKind::Binary(BinaryOp::BitOr), 3),
+            Punct::BitXor => (BinKind::Binary(BinaryOp::BitXor), 4),
+            Punct::BitAnd => (BinKind::Binary(BinaryOp::BitAnd), 5),
+            Punct::EqEq => (BinKind::Binary(BinaryOp::Eq), 6),
+            Punct::Neq => (BinKind::Binary(BinaryOp::Neq), 6),
+            Punct::EqEqEq => (BinKind::Binary(BinaryOp::StrictEq), 6),
+            Punct::NeqEq => (BinKind::Binary(BinaryOp::StrictNeq), 6),
+            Punct::Lt => (BinKind::Binary(BinaryOp::Lt), 7),
+            Punct::Le => (BinKind::Binary(BinaryOp::Le), 7),
+            Punct::Gt => (BinKind::Binary(BinaryOp::Gt), 7),
+            Punct::Ge => (BinKind::Binary(BinaryOp::Ge), 7),
+            Kw::Instanceof => (BinKind::Binary(BinaryOp::Instanceof), 7),
+            Kw::In if allow_in => (BinKind::RelationalIn, 7),
+            Punct::Shl => (BinKind::Binary(BinaryOp::Shl), 8),
+            Punct::Shr => (BinKind::Binary(BinaryOp::Shr), 8),
+            Punct::Ushr => (BinKind::Binary(BinaryOp::Ushr), 8),
+            Punct::Plus => (BinKind::Binary(BinaryOp::Add), 9),
+            Punct::Minus => (BinKind::Binary(BinaryOp::Sub), 9),
+            Punct::Star => (BinKind::Binary(BinaryOp::Mul), 10),
+            Punct::Slash => (BinKind::Binary(BinaryOp::Div), 10),
+            Punct::Percent => (BinKind::Binary(BinaryOp::Mod), 10),
+            Punct::StarStar => (BinKind::Binary(BinaryOp::Exp), 11),
             _ => return None,
         };
         Some(BinInfo {
@@ -570,47 +570,43 @@ impl Parser<'_> {
     }
 
     pub(crate) fn token_starts_expression(&self) -> bool {
-        match self.cur.kind {
-            TokenKind::Eof => false,
-            TokenKind::Ident { .. }
-            | TokenKind::PrivateIdent { .. }
-            | TokenKind::Number { .. }
-            | TokenKind::BigInt
-            | TokenKind::String
-            | TokenKind::TemplateNoSub
-            | TokenKind::TemplateHead
-            | TokenKind::RegExp => true,
-            TokenKind::Keyword(k) => matches!(
-                k,
-                Kw::This
-                    | Kw::Super
-                    | Kw::New
-                    | Kw::Delete
-                    | Kw::Void
-                    | Kw::Typeof
-                    | Kw::True
-                    | Kw::False
-                    | Kw::Null
-                    | Kw::Function
-                    | Kw::Class
-                    | Kw::Import
-            ),
-            TokenKind::Punct(p) => matches!(
-                p,
-                Punct::LBrace
-                    | Punct::LBracket
-                    | Punct::LParen
-                    | Punct::Plus
-                    | Punct::Minus
-                    | Punct::Not
-                    | Punct::Tilde
-                    | Punct::PlusPlus
-                    | Punct::MinusMinus
-                    | Punct::Slash
-                    | Punct::SlashAssign
-            ),
-            _ => false,
-        }
+        matches!(
+            self.cur.kind,
+            TokenKind::Ident
+                | TokenKind::IdentEsc
+                | TokenKind::PrivateIdent
+                | TokenKind::PrivateIdentEsc
+                | TokenKind::Number
+                | TokenKind::NumberLegacyOctal
+                | TokenKind::BigInt
+                | TokenKind::String
+                | TokenKind::TemplateNoSub
+                | TokenKind::TemplateHead
+                | TokenKind::RegExp
+                | Kw::This
+                | Kw::Super
+                | Kw::New
+                | Kw::Delete
+                | Kw::Void
+                | Kw::Typeof
+                | Kw::True
+                | Kw::False
+                | Kw::Null
+                | Kw::Function
+                | Kw::Class
+                | Kw::Import
+                | Punct::LBrace
+                | Punct::LBracket
+                | Punct::LParen
+                | Punct::Plus
+                | Punct::Minus
+                | Punct::Not
+                | Punct::Tilde
+                | Punct::PlusPlus
+                | Punct::MinusMinus
+                | Punct::Slash
+                | Punct::SlashAssign
+        )
     }
 }
 

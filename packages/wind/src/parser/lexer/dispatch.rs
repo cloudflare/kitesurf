@@ -48,7 +48,7 @@ fn try_emit_after_prop(bytes: &[u8], pos: usize, lexer_pos: &mut u32, out: &mut 
     *lexer_pos = end;
     *out = Token {
         span: Span::new(pos as u32, end),
-        kind: TokenKind::Punct(punct),
+        kind: punct,
         line_terminator_before: false,
     };
     true
@@ -128,14 +128,8 @@ impl Lexer<'_> {
                     self.skip_trivia_slow_from(start, line_terminator_before)?;
                     Ok(OtherOutcome::Trivia)
                 }
-                Some(b'=') => Ok(OtherOutcome::Token(
-                    TokenKind::Punct(Punct::SlashAssign),
-                    start + 2,
-                )),
-                _ => Ok(OtherOutcome::Token(
-                    TokenKind::Punct(Punct::Slash),
-                    start + 1,
-                )),
+                Some(b'=') => Ok(OtherOutcome::Token(Punct::SlashAssign, start + 2)),
+                _ => Ok(OtherOutcome::Token(Punct::Slash, start + 1)),
             },
             b'-' => match bytes.get(start + 1) {
                 Some(b'-') if bytes.get(start + 2) == Some(&b'>') => {
@@ -143,23 +137,11 @@ impl Lexer<'_> {
                     if self.pos as usize != start {
                         return Ok(OtherOutcome::Trivia);
                     }
-                    Ok(OtherOutcome::Token(
-                        TokenKind::Punct(Punct::MinusMinus),
-                        start + 2,
-                    ))
+                    Ok(OtherOutcome::Token(Punct::MinusMinus, start + 2))
                 }
-                Some(b'-') => Ok(OtherOutcome::Token(
-                    TokenKind::Punct(Punct::MinusMinus),
-                    start + 2,
-                )),
-                Some(b'=') => Ok(OtherOutcome::Token(
-                    TokenKind::Punct(Punct::MinusAssign),
-                    start + 2,
-                )),
-                _ => Ok(OtherOutcome::Token(
-                    TokenKind::Punct(Punct::Minus),
-                    start + 1,
-                )),
+                Some(b'-') => Ok(OtherOutcome::Token(Punct::MinusMinus, start + 2)),
+                Some(b'=') => Ok(OtherOutcome::Token(Punct::MinusAssign, start + 2)),
+                _ => Ok(OtherOutcome::Token(Punct::Minus, start + 1)),
             },
             b'<' => match bytes.get(start + 1) {
                 Some(b'!') if bytes.get(start..start + 4) == Some(b"<!--") => {
@@ -167,14 +149,14 @@ impl Lexer<'_> {
                     if self.pos as usize != start {
                         return Ok(OtherOutcome::Trivia);
                     }
-                    Ok(OtherOutcome::Token(TokenKind::Punct(Punct::Lt), start + 1))
+                    Ok(OtherOutcome::Token(Punct::Lt, start + 1))
                 }
-                Some(b'=') => Ok(OtherOutcome::Token(TokenKind::Punct(Punct::Le), start + 2)),
+                Some(b'=') => Ok(OtherOutcome::Token(Punct::Le, start + 2)),
                 Some(b'<') => {
                     self.lex_punct_slow_into(start, Punct::Lt, line_terminator_before, out);
                     Ok(OtherOutcome::Written)
                 }
-                _ => Ok(OtherOutcome::Token(TokenKind::Punct(Punct::Lt), start + 1)),
+                _ => Ok(OtherOutcome::Token(Punct::Lt, start + 1)),
             },
             b'#' => {
                 if start == 0 && bytes.get(1) == Some(&b'!') {
@@ -186,7 +168,7 @@ impl Lexer<'_> {
             }
             b'!' | b'+' | b'&' | b'|' | b'>' | b'*' | b'%' | b'^' | b'?' => {
                 match lex_punct_ext_fast(bytes, start, b) {
-                    Some((p, w)) => Ok(OtherOutcome::Token(TokenKind::Punct(p), start + w)),
+                    Some((p, w)) => Ok(OtherOutcome::Token(p, start + w)),
                     None => {
                         self.lex_punct_slow_into(
                             start,
@@ -215,7 +197,7 @@ impl Lexer<'_> {
 
     #[inline(never)]
     pub(crate) fn skip_dot_chain_into(&mut self, out: &mut Token) -> Result<bool, JsError> {
-        let bytes = self.bytes;
+        let bytes = self.bytes();
         let len = bytes.len();
         let mut pos = self.pos as usize;
         let mut committed = pos;
@@ -253,7 +235,7 @@ impl Lexer<'_> {
         out: &mut Token,
         prev_end: &mut u32,
     ) -> Result<Option<Span>, JsError> {
-        let bytes = self.bytes;
+        let bytes = self.bytes();
         let start = self.pos as usize;
         let Some(&first) = bytes.get(start) else {
             return Ok(None);
@@ -305,17 +287,12 @@ mod tests {
                 let mut lexer = Lexer::new(&src);
                 let id = lexer.next_token().ok().expect("ident");
                 let id_end = (pad_len + 2) as u32;
-                assert_eq!(id.kind, TokenKind::Ident { has_escape: false }, "{src}");
+                assert_eq!(id.kind, TokenKind::Ident, "{src}");
                 assert_eq!(id.span, Span::new(0, id_end), "{src}");
                 let op = lexer.next_token().ok().expect("punct");
-                assert_eq!(op.kind, TokenKind::Punct(expected), "{src}");
+                assert_eq!(op.kind, expected, "{src}");
                 let num = lexer.next_token().ok().expect("num");
-                assert_eq!(
-                    num.kind,
-                    TokenKind::Number {
-                        legacy_octal: false
-                    }
-                );
+                assert_eq!(num.kind, TokenKind::Number);
                 assert_eq!(lexer.number_value, 1.0);
             }
         }
@@ -327,34 +304,34 @@ mod tests {
             "this\\u0073",
         ] {
             let tok = Lexer::new(esc).next_token().ok().expect(esc);
-            assert_eq!(tok.kind, TokenKind::Ident { has_escape: true }, "{esc}");
+            assert_eq!(tok.kind, TokenKind::IdentEsc, "{esc}");
             assert_eq!(tok.span, Span::new(0, esc.len() as u32), "{esc}");
         }
         for uni in ["aé", "abé", "abcdefghié", "abcdefghijé"] {
             let tok = Lexer::new(uni).next_token().ok().expect(uni);
-            assert_eq!(tok.kind, TokenKind::Ident { has_escape: false }, "{uni}");
+            assert_eq!(tok.kind, TokenKind::Ident, "{uni}");
             assert_eq!(tok.span, Span::new(0, uni.len() as u32), "{uni}");
         }
         let quoted = "ab\"café\"";
         let mut lexer = Lexer::new(quoted);
         let t1 = lexer.next_token().ok().expect("ident before utf8 string");
-        assert_eq!(t1.kind, TokenKind::Ident { has_escape: false });
+        assert_eq!(t1.kind, TokenKind::Ident);
         assert_eq!(t1.span, Span::new(0, 2));
         let t2 = lexer.next_token().ok().expect("utf8 string");
         assert_eq!(t2.kind, TokenKind::String);
         assert_eq!(t2.span, Span::new(2, quoted.len() as u32));
         assert_eq!(
             Lexer::new("this").next_token().ok().expect("this").kind,
-            TokenKind::Keyword(Kw::This)
+            Kw::This
         );
         assert_eq!(
             Lexer::new("true").next_token().ok().expect("true").kind,
-            TokenKind::Keyword(Kw::True)
+            Kw::True
         );
         for non_kw in ["this_", "thi"] {
             assert_eq!(
                 Lexer::new(non_kw).next_token().ok().expect(non_kw).kind,
-                TokenKind::Ident { has_escape: false }
+                TokenKind::Ident
             );
         }
         let eval_src = "let a$ = 10, a_ = 20, abcdefgh$ = 30, abcdefgh_ = 40; \
@@ -368,12 +345,7 @@ mod tests {
             let s = d.to_string();
             let mut lexer = Lexer::new(&s);
             let tok = lexer.next_token().ok().expect(&s);
-            assert_eq!(
-                tok.kind,
-                TokenKind::Number {
-                    legacy_octal: false
-                }
-            );
+            assert_eq!(tok.kind, TokenKind::Number);
             assert_eq!(lexer.number_value, f64::from(d));
         }
         for (src, octal, expected) in [
@@ -390,8 +362,10 @@ mod tests {
             let tok = lexer.next_token().ok().expect(src);
             assert_eq!(
                 tok.kind,
-                TokenKind::Number {
-                    legacy_octal: octal
+                if octal {
+                    TokenKind::NumberLegacyOctal
+                } else {
+                    TokenKind::Number
                 },
                 "{src}"
             );
@@ -527,6 +501,49 @@ mod tests {
                 parse_script_with_lazy(bad, &mut AtomTable::new(), false, true, 1).is_err(),
                 "{bad}"
             );
+        }
+    }
+    #[test]
+    fn token_kind_is_one_byte_and_range_helpers_cover_boundaries() {
+        assert_eq!(core::mem::size_of::<TokenKind>(), 1);
+        assert_eq!(core::mem::size_of::<Option<TokenKind>>(), 1);
+        assert!(!Punct::MinusMinus.is_keyword());
+        assert!(Kw::Break.is_keyword());
+        assert!(Kw::With.is_keyword());
+        assert!(!TokenKind::Ident.is_keyword());
+        assert!(!Kw::With.is_ident());
+        assert!(TokenKind::Ident.is_ident());
+        assert!(TokenKind::IdentEsc.is_ident());
+        assert!(!TokenKind::PrivateIdent.is_ident());
+        assert!(!Punct::MinusMinus.is_ident_or_keyword());
+        assert!(Kw::Break.is_ident_or_keyword());
+        assert!(TokenKind::IdentEsc.is_ident_or_keyword());
+        assert!(!TokenKind::PrivateIdent.is_ident_or_keyword());
+        assert!(!Punct::Tilde.is_compound_assign());
+        assert!(Punct::PlusAssign.is_compound_assign());
+        assert!(Punct::NullishAssign.is_compound_assign());
+        assert!(!Punct::QuestionQuestion.is_compound_assign());
+        assert!(!Punct::Assign.is_compound_assign());
+        assert!(!Punct::NullishAssign.is_binary_op(true));
+        assert!(Punct::QuestionQuestion.is_binary_op(false));
+        assert!(Punct::StarStar.is_binary_op(false));
+        assert!(!Punct::Dot.is_binary_op(true));
+        assert!(Kw::Instanceof.is_binary_op(false));
+        assert!(!Kw::In.is_binary_op(false));
+        assert!(Kw::In.is_binary_op(true));
+        for (src, msg) in [
+            ("enum", "Unexpected reserved word"),
+            ("return", "Illegal return statement"),
+            (")", "Unexpected token ')'"),
+            ("1 x", "Unexpected identifier 'x'"),
+            ("var 1", "Unexpected number"),
+            ("{", "Unexpected end of input"),
+        ] {
+            let err = parse_script(src, &mut AtomTable::new(), false)
+                .expect_err(src)
+                .message
+                .to_string();
+            assert_eq!(err, msg, "{src}");
         }
     }
 }

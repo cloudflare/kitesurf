@@ -135,18 +135,24 @@ impl Parser<'_> {
         let text = self.slice(token.span);
         let message = match token.kind {
             TokenKind::Eof => "Unexpected end of input".to_owned(),
-            TokenKind::Ident { .. } => join_parts(&["Unexpected identifier '", text, "'"]),
-            TokenKind::PrivateIdent { .. } => join_parts(&["Unexpected identifier '", text, "'"]),
-            TokenKind::Keyword(Kw::Enum) => "Unexpected reserved word".to_owned(),
-            TokenKind::Keyword(word) => join_parts(&["Unexpected token '", kw_name(word), "'"]),
-            TokenKind::Number { .. } | TokenKind::BigInt => "Unexpected number".to_owned(),
+            TokenKind::Ident | TokenKind::IdentEsc => {
+                join_parts(&["Unexpected identifier '", text, "'"])
+            }
+            TokenKind::PrivateIdent | TokenKind::PrivateIdentEsc => {
+                join_parts(&["Unexpected identifier '", text, "'"])
+            }
+            Kw::Enum => "Unexpected reserved word".to_owned(),
+            word if word.is_keyword() => join_parts(&["Unexpected token '", kw_name(word), "'"]),
+            TokenKind::Number | TokenKind::NumberLegacyOctal | TokenKind::BigInt => {
+                "Unexpected number".to_owned()
+            }
             TokenKind::String => "Unexpected string".to_owned(),
             TokenKind::TemplateNoSub
             | TokenKind::TemplateHead
             | TokenKind::TemplateMiddle
             | TokenKind::TemplateTail => "Unexpected template string".to_owned(),
             TokenKind::RegExp => "Unexpected regular expression".to_owned(),
-            TokenKind::Punct(sign) => join_parts(&["Unexpected token '", punct_name(sign), "'"]),
+            sign => join_parts(&["Unexpected token '", punct_name(sign), "'"]),
         };
         PError::syntax(message, token.span)
     }
