@@ -437,7 +437,7 @@ fn write_node_open(
         NodeKind::Comment => {
             if let Some(text) = doc.text(node) {
                 out.push_str("<!--");
-                out.push_str(text);
+                push_escaped_markup_body(out, text, BodyKind::Comment, doc.is_xml());
                 out.push_str("-->");
             }
         }
@@ -458,7 +458,7 @@ fn write_doctype(doc: &Document, node: NodeId, out: &mut String) {
         return;
     };
     out.push_str("<!DOCTYPE ");
-    out.push_str(&info.name);
+    push_sanitized_name(out, &info.name);
     if !info.public_id.is_empty() {
         out.push_str(" PUBLIC \"");
         out.push_str(&info.public_id);
@@ -481,10 +481,15 @@ fn write_processing_instruction(doc: &Document, node: NodeId, out: &mut String) 
         return;
     };
     out.push_str("<?");
-    out.push_str(&info.target);
+    push_sanitized_name(out, &info.target);
     if !info.data.is_empty() {
         out.push(' ');
-        out.push_str(&info.data);
+        push_escaped_markup_body(
+            out,
+            &info.data,
+            BodyKind::ProcessingInstruction,
+            doc.is_xml(),
+        );
     }
     out.push_str("?>");
 }
@@ -495,10 +500,10 @@ fn write_qualified_element_name(el: &ElementData, out: &mut String) {
         .map(|p| p.as_ref())
         .filter(|p: &&str| !p.is_empty())
     {
-        out.push_str(prefix);
+        push_sanitized_name(out, prefix);
         out.push(':');
     }
-    out.push_str(&el.local_name);
+    push_sanitized_name(out, &el.local_name);
 }
 
 fn write_element_open(
@@ -539,10 +544,10 @@ fn write_element_open(
         }
         out.push(' ');
         if let Some(prefix) = prefix {
-            out.push_str(prefix);
+            push_sanitized_name(out, prefix);
             out.push(':');
         }
-        out.push_str(&attr.local);
+        push_sanitized_name(out, &attr.local);
         out.push_str("=\"");
         let value = doc.strings().get(attr.value);
         if xml {
@@ -647,7 +652,7 @@ fn push_xmlns_declaration(out: &mut String, prefix: &str, uri: &str) {
         out.push_str(" xmlns=\"");
     } else {
         out.push_str(" xmlns:");
-        out.push_str(prefix);
+        push_sanitized_name(out, prefix);
         out.push_str("=\"");
     }
     push_escaped_xml::<true>(out, uri);
@@ -662,7 +667,7 @@ fn write_node_close(doc: &Document, node: NodeId, out: &mut String) {
     if doc.is_xml() {
         write_qualified_element_name(el, out);
     } else {
-        out.push_str(&el.local_name);
+        push_sanitized_name(out, &el.local_name);
     }
     out.push('>');
 }
@@ -686,6 +691,96 @@ fn push_light_children_reversed(doc: &Document, node: NodeId, stack: &mut Vec<No
 fn is_void_element(el: &ElementData) -> bool {
     let name: &str = &el.local_name;
     el.ns.is_html() && VOID_ELEMENTS.contains(&name)
+}
+
+/// What a raw comment or processing-instruction body must not contain.
+#[derive(Clone, Copy)]
+enum BodyKind {
+    Comment,
+    ProcessingInstruction,
+}
+
+/// Escape sequences that could close or reopen a comment or processing instruction.
+fn push_escaped_markup_body(out: &mut String, text: &str, kind: BodyKind, xml: bool) {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if matches!(kind, BodyKind::Comment) && i == 0 {
+            if bytes[i] == b'>' {
+                out.push_str("&gt;");
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'-' && bytes.get(1) == Some(&b'>') {
+                out.push_str("-&gt;");
+                i += 2;
+                continue;
+            }
+        }
+        if matches!(kind, BodyKind::ProcessingInstruction)
+            && bytes[i] == b'?'
+            && bytes.get(i + 1) == Some(&b'>')
+        {
+            out.push_str("?&gt;");
+            i += 2;
+            continue;
+        }
+        if matches!(kind, BodyKind::Comment) {
+            if xml && bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-') {
+                out.push_str("-&#45;");
+                i += 2;
+                continue;
+            }
+            if bytes[i..].starts_with(b"--!>") {
+                out.push_str("--!&gt;");
+                i += 4;
+                continue;
+            }
+            if bytes[i..].starts_with(b"-->") {
+                out.push_str("--&gt;");
+                i += 3;
+                continue;
+            }
+            if bytes[i..].starts_with(b"<!--") {
+                out.push_str("&lt;!--");
+                i += 4;
+                continue;
+            }
+            if xml && bytes[i] == b'-' && i + 1 == bytes.len() {
+                out.push_str("&#45;");
+                i += 1;
+                continue;
+            }
+        }
+        let Some(ch) = text[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+}
+
+/// Whether `byte` is safe inside a serialized tag or attribute name.
+#[inline]
+fn is_name_byte_safe(byte: u8) -> bool {
+    byte > 0x20
+        && byte != 0x7F
+        && !matches!(byte, b'<' | b'>' | b'/' | b'=' | b'"' | b'\'' | b'&' | b'`')
+}
+
+/// Write a tag, attribute, or PI name with markup-breaking bytes replaced by `_`.
+fn push_sanitized_name(out: &mut String, name: &str) {
+    if name.bytes().all(is_name_byte_safe) {
+        out.push_str(name);
+        return;
+    }
+    for ch in name.chars() {
+        if ch.is_ascii() && !is_name_byte_safe(ch as u8) {
+            out.push('_');
+        } else {
+            out.push(ch);
+        }
+    }
 }
 
 fn push_escaped_xml<const ESCAPE_QUOTES: bool>(out: &mut String, text: &str) {
@@ -1362,5 +1457,57 @@ mod tests {
         assert_eq!(text_content(&doc, shadow), "shadow fallback tail");
         assert_eq!(text_content(&doc, slot), "fallback");
         assert_eq!(text_content(&doc, root), "directlight");
+    }
+
+    #[test]
+    fn comments_and_pis_cannot_close_or_reopen_markup() {
+        let mut doc = Document::new();
+        let comment = doc.create_comment("--><img src=x><!--");
+        let html = serialize_outer_html(&doc, comment);
+        assert_eq!(html, "<!----&gt;<img src=x>&lt;!---->");
+        let leading_gt = doc.create_comment(">");
+        assert_eq!(serialize_outer_html(&doc, leading_gt), "<!--&gt;-->");
+        let leading_arrow = doc.create_comment("->");
+        assert_eq!(serialize_outer_html(&doc, leading_arrow), "<!---&gt;-->");
+        let safe = doc.create_comment("note");
+        assert_eq!(serialize_outer_html(&doc, safe), "<!--note-->");
+
+        let pi = doc.create_processing_instruction("pi", "a?>b");
+        assert_eq!(serialize_outer_html(&doc, pi), "<?pi a?&gt;b?>");
+    }
+
+    #[test]
+    fn xml_comments_never_contain_double_hyphens() {
+        let mut doc = Document::new();
+        doc.set_xml(true);
+        let comment = doc.create_comment("a--b-");
+        let out = serialize_outer_html(&doc, comment);
+        assert_eq!(out, "<!--a-&#45;b&#45;-->");
+        assert!(!out[4..out.len() - 3].contains("--"), "{out}");
+        let safe = doc.create_comment("plain");
+        assert_eq!(serialize_outer_html(&doc, safe), "<!--plain-->");
+    }
+
+    #[test]
+    fn crafted_names_cannot_break_out_of_tags_or_attributes() {
+        let mut doc = Document::new();
+        let el = doc.create_element(
+            LocalName::from("div onclick=alert(1)"),
+            NamespaceId::Html,
+            None,
+        );
+        set_attr(&mut doc, el, "x\" onmouseover=\"evil", "v");
+        doc.append_child(doc.root(), el);
+        let html = serialize_outer_html(&doc, el);
+        assert_eq!(
+            html,
+            "<div_onclick_alert(1) x__onmouseover__evil=\"v\"></div_onclick_alert(1)>"
+        );
+        assert!(!html.contains(" onclick="), "{html}");
+        assert!(!html.contains(" onmouseover="), "{html}");
+
+        let safe = html_element(&mut doc, "div");
+        set_attr(&mut doc, safe, "id", "ok");
+        assert_eq!(serialize_outer_html(&doc, safe), "<div id=\"ok\"></div>");
     }
 }

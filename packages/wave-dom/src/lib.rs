@@ -81,7 +81,7 @@ pub use style::stylist::Stylist;
 use style::substitution::AttrTaint;
 use style::values::computed::{Contain, Perspective, Rotate, Scale, Translate};
 use style::values::specified::box_::WillChangeBits;
-use style_traits::{CssWriter, ParsingMode, ToCss as _};
+use style_traits::{CssWriter, ParsingMode};
 use stylo_dom::ElementState;
 use rule_change::KnownRules;
 use text_buf::{StringInterner, TextBuffer, TextSpan, TEXT_CHUNK_BYTES};
@@ -143,11 +143,20 @@ const NODE_INLINE_TEXT: u8 = 1 << 7;
 const NODE_INDEX_BITS: u32 = 24;
 const NODE_INDEX_MASK: u32 = (1 << NODE_INDEX_BITS) - 1;
 
+/// Maximum node slots per document; the top index `NODE_INDEX_MASK` stays reserved for overflow.
+pub const MAX_NODES: u32 = NODE_INDEX_MASK;
+
 /// Identifier of a node in a [`Document`].
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct NodeId(NonZeroU32);
 
 impl NodeId {
+    /// Node id returned at the node limit; no arena slot backs it, so every lookup fails.
+    pub const OVERFLOW: Self = Self(match NonZeroU32::new(u32::MAX) {
+        Some(raw) => raw,
+        None => NonZeroU32::MIN,
+    });
+
     /// Build an id from a zero-based arena index and generation.
     #[inline]
     pub fn from_parts(index: u32, generation: u8) -> Option<Self> {
@@ -516,6 +525,7 @@ pub(crate) struct RareDocumentData {
     pub attr_references: attr_references::AttrReferences,
     pub document_selector_flags: usize,
     pub fragment_scratch: Option<NodeId>,
+    pub node_limit: u32,
     pub shadow_sheet_features: Vec<(NodeId, Option<NodeId>, bool, bool)>,
     pub has_far_shadow_rules: bool,
     pub has_new_shadow_rules: bool,
@@ -598,6 +608,7 @@ impl Default for RareDocumentData {
             attr_references: attr_references::AttrReferences::default(),
             document_selector_flags: 0,
             fragment_scratch: None,
+            node_limit: MAX_NODES,
             shadow_sheet_features: Vec::new(),
             has_far_shadow_rules: false,
             has_new_shadow_rules: false,
@@ -781,7 +792,7 @@ impl Document {
         init_style_prefs();
         let mut nodes = NodeArena::new();
         let root_index = nodes.alloc(TreeLinks::new(NodeKind::Document));
-        let root = NodeId::from_index(root_index).expect("root node index must fit");
+        let root = NodeId::from_index(root_index).unwrap_or(NodeId::OVERFLOW);
         let url_extra_data = UrlExtraData::from(base_url.clone());
         let device = make_stylo_device(viewport, QuirksMode::NoQuirks, false, false);
         let mut stylist = Box::new(Stylist::new(device, QuirksMode::NoQuirks));
@@ -1773,20 +1784,40 @@ impl Document {
         self.mark_preserve_damage();
     }
 
+    /// Node slot budget for this document, clamped to the addressable index space.
+    fn node_limit(&self) -> usize {
+        self.rare_doc
+            .as_deref()
+            .map_or(MAX_NODES, |rare| rare.node_limit) as usize
+    }
+
+    /// Whether another node slot can be allocated, reusing a free slot when one exists.
+    fn can_alloc_node(&self) -> bool {
+        self.nodes.has_free_slot() || self.nodes.len() < self.node_limit()
+    }
+
+    /// Override the node slot budget, for tests and bounded parses.
+    pub fn set_node_limit(&mut self, limit: u32) {
+        self.rare_doc_mut().node_limit = limit.min(MAX_NODES);
+    }
+
     fn alloc_node(&mut self, links: TreeLinks) -> NodeId {
+        if !self.can_alloc_node() {
+            return NodeId::OVERFLOW;
+        }
         let index = self.nodes.alloc(links);
-        let generation = self
-            .nodes
-            .generation(index)
-            .expect("allocated node slot exists");
+        let generation = self.nodes.generation(index).unwrap_or(1);
         if let Some(stored) = self.nodes.get_mut(index) {
             stored.generation = generation;
         }
-        NodeId::from_parts(index, generation).expect("node index must fit in NodeId")
+        NodeId::from_parts(index, generation).unwrap_or(NodeId::OVERFLOW)
     }
 
     /// Allocate a raw detached node with no side payload.
     pub fn create_node(&mut self, kind: NodeKind) -> NodeId {
+        if !self.can_alloc_node() {
+            return NodeId::OVERFLOW;
+        }
         let mut links = TreeLinks::new(kind);
         if matches!(kind, NodeKind::Text | NodeKind::Comment) {
             links.set_inline_text("");
@@ -1805,12 +1836,12 @@ impl Document {
                 return id;
             }
         }
+        if self.nodes.len() >= self.node_limit() {
+            return NodeId::OVERFLOW;
+        }
         let index = self.nodes.alloc_fresh(TreeLinks::new(NodeKind::Document));
-        let generation = self
-            .nodes
-            .generation(index)
-            .expect("allocated node slot exists");
-        let id = NodeId::from_parts(index, generation).expect("node index must fit in NodeId");
+        let generation = self.nodes.generation(index).unwrap_or(1);
+        let id = NodeId::from_parts(index, generation).unwrap_or(NodeId::OVERFLOW);
         self.rare_doc_mut().fragment_scratch = Some(id);
         id
     }
@@ -1822,6 +1853,9 @@ impl Document {
         ns: NamespaceId,
         prefix: Option<Prefix>,
     ) -> NodeId {
+        if !self.can_alloc_node() {
+            return NodeId::OVERFLOW;
+        }
         let is_base = ns.is_html() && local_name == local_name!("base");
         let is_style = ns.is_html() && local_name == local_name!("style");
         let is_selectedcontent = ns.is_html() && local_name == local_name!("selectedcontent");
@@ -1861,6 +1895,9 @@ impl Document {
 
     /// Allocate a detached text node storing its bytes in its links or the chunked text buffer.
     pub fn create_text(&mut self, text: &str) -> NodeId {
+        if !self.can_alloc_node() {
+            return NodeId::OVERFLOW;
+        }
         let mut links = TreeLinks::new(NodeKind::Text);
         if !links.set_inline_text(text) {
             let span = self.text_buf.push(text);
@@ -1871,6 +1908,9 @@ impl Document {
 
     /// Allocate a detached comment node storing its bytes in its links or the chunked text buffer.
     pub fn create_comment(&mut self, text: &str) -> NodeId {
+        if !self.can_alloc_node() {
+            return NodeId::OVERFLOW;
+        }
         let mut links = TreeLinks::new(NodeKind::Comment);
         if !links.set_inline_text(text) {
             let span = self.text_buf.push(text);
@@ -1886,6 +1926,9 @@ impl Document {
 
     /// Allocate a detached document type node with its identifiers.
     pub fn create_document_type(&mut self, name: &str, public_id: &str, system_id: &str) -> NodeId {
+        if !self.can_alloc_node() {
+            return NodeId::OVERFLOW;
+        }
         let id = self.alloc_node(TreeLinks::new(NodeKind::DocumentType));
         if let Some(links) = self.links_mut(id) {
             links.set_payload_idx(id.index());
@@ -1903,6 +1946,9 @@ impl Document {
 
     /// Allocate a detached processing instruction node.
     pub fn create_processing_instruction(&mut self, target: &str, data: &str) -> NodeId {
+        if !self.can_alloc_node() {
+            return NodeId::OVERFLOW;
+        }
         let id = self.alloc_node(TreeLinks::new(NodeKind::ProcessingInstruction));
         if let Some(links) = self.links_mut(id) {
             links.set_payload_idx(id.index());
@@ -1986,6 +2032,9 @@ impl Document {
         }
         let host_el = self.elements.get(host_payload)?;
         if !is_valid_shadow_host(host_el) || host_el.shadow_root().is_some() {
+            return None;
+        }
+        if !self.can_alloc_node() {
             return None;
         }
         let shadow_idx = self.shadows.alloc(ShadowRootData::new(host, mode));
@@ -2642,7 +2691,7 @@ impl Document {
             .author_stylesheets
             .iter()
             .any(|entry| entry.has_has_selector);
-        let mut has_sibling = self
+        let has_sibling = self
             .author_stylesheets
             .iter()
             .any(|entry| entry.has_sibling_selector);
@@ -6757,10 +6806,10 @@ impl Document {
 
     /// Append a freshly created `child` at `parent`'s tail without detach or damage.
     pub(crate) fn append_fresh_child(&mut self, parent: NodeId, child: NodeId) {
-        debug_assert!(self.links(child).is_some_and(|l| l.parent.is_none()));
-        if self.links(parent).is_none() {
+        if self.links(parent).is_none() || self.links(child).is_none() {
             return;
         }
+        debug_assert!(self.links(child).is_some_and(|l| l.parent.is_none()));
         self.link_child_at_tail(parent, child);
         self.mark_slots_dirty(parent, child);
         self.adjust_connected_styles_on_insert(None, parent, child);
@@ -6863,6 +6912,9 @@ impl Document {
     }
 
     pub(crate) fn insert_fresh_before(&mut self, reference: NodeId, child: NodeId) {
+        if self.links(child).is_none() || self.links(reference).is_none() {
+            return;
+        }
         debug_assert!(self.links(child).is_some_and(|l| l.parent.is_none()));
         if reference == child
             || self
@@ -9622,6 +9674,27 @@ mod tests {
         assert_eq!(NodeId::from_index(0).expect("zero index").generation(), 1);
         assert!(NodeId::from_index(0x0100_0000).is_none());
         assert!(NodeId::from_raw(0).is_none());
+    }
+
+    #[test]
+    fn node_limit_degrades_to_overflow_without_panicking() {
+        let mut doc = Document::new();
+        doc.set_node_limit(4);
+        let ids: Vec<NodeId> = (0..8).map(|_| doc.create_node(NodeKind::Element)).collect();
+        assert_eq!(doc.nodes.len(), 4);
+        assert!(ids.contains(&NodeId::OVERFLOW));
+        assert!(!doc.append_child(doc.root(), NodeId::OVERFLOW));
+        doc.append_fresh_child(doc.root(), NodeId::OVERFLOW);
+        let frag = doc.parse_fragment(
+            "<p><span>x</span></p>",
+            markup5ever::LocalName::from("div"),
+            crate::element::NamespaceId::Html,
+            false,
+        );
+        assert_eq!(frag, NodeId::OVERFLOW);
+        assert!(doc.links(doc.root()).is_some());
+        assert!(doc.nodes.len() <= 4);
+        assert!(super::MAX_NODES < 0x0100_0000);
     }
 
     #[test]

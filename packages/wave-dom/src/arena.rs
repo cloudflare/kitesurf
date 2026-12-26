@@ -322,6 +322,12 @@ impl NodeArena {
         self.store.slots_allocated as usize
     }
 
+    /// Whether a vacant slot is ready for reuse without growing the arena.
+    #[inline]
+    pub fn has_free_slot(&self) -> bool {
+        self.free_head != NO_FREE
+    }
+
     /// Whether no slots have been issued since construction or `clear`.
     pub fn is_empty(&self) -> bool {
         self.store.slots_allocated == 0

@@ -126,14 +126,19 @@ pub(crate) fn rewrite_legacy_widget_pseudo_rules(css: &str, thumb_at: &[usize]) 
     let mut extra = String::new();
     let bytes = css.as_bytes();
     let mut last_brace = usize::MAX;
+    let mut brace_cursor = 0usize;
     for &h in thumb_at {
-        let Some(next) = css[h..].find(['{', '}']) else {
-            continue;
-        };
-        if bytes[h + next] == b'}' {
+        brace_cursor = brace_cursor.max(h);
+        while brace_cursor < bytes.len() && !matches!(bytes[brace_cursor], b'{' | b'}') {
+            brace_cursor += 1;
+        }
+        if brace_cursor >= bytes.len() {
+            break;
+        }
+        if bytes[brace_cursor] == b'}' {
             continue;
         }
-        let brace = h + next;
+        let brace = brace_cursor;
         if brace == last_brace {
             continue;
         }
@@ -241,4 +246,37 @@ fn extract_background_color(body: &str) -> Option<&str> {
         }
     }
     shorthand
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{rewrite_legacy_widget_pseudo_rules, SheetScan};
+
+    #[test]
+    fn repeated_thumb_pseudo_without_braces_stays_linear() {
+        use std::time::Instant;
+        let css = "::-webkit-slider-thumb".repeat(4_800);
+        assert!(css.len() > 100_000);
+        let scan = SheetScan::of(&css);
+        assert_eq!(scan.thumb_at.len(), 4_800);
+        let started = Instant::now();
+        assert_eq!(
+            rewrite_legacy_widget_pseudo_rules(&css, &scan.thumb_at),
+            None
+        );
+        let elapsed = started.elapsed();
+        assert!(elapsed.as_secs_f64() < 1.0, "brace scan took {elapsed:?}");
+    }
+
+    #[test]
+    fn thumb_rule_rewrite_is_preserved() {
+        let css = "input::-webkit-slider-thumb { background-color: red; }";
+        let scan = SheetScan::of(css);
+        let out = rewrite_legacy_widget_pseudo_rules(css, &scan.thumb_at).expect("rewrite");
+        assert!(out.ends_with("\ninput { accent-color: red; }"), "{out}");
+        assert_eq!(
+            rewrite_legacy_widget_pseudo_rules("a { color: red }", &[]),
+            None
+        );
+    }
 }

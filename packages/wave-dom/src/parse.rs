@@ -5,8 +5,9 @@
 //! HTML5 and XML parsing into a [`Document`].
 
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
-use std::ops::DerefMut;
+use std::cell::{Cell, Ref, RefCell, RefMut};
+use std::ops::{Deref, DerefMut};
+use std::rc::Rc;
 
 use html5ever::interface::{Attribute, ElemName, ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use html5ever::tendril::{StrTendril, TendrilSink};
@@ -182,8 +183,8 @@ pub struct ParseStream {
 /// The parser the sniff chose once it decided. The parsers are boxed: the XML one is much
 /// smaller than the HTML one.
 enum StreamParser {
-    Html(Box<html5ever::Parser<WaveTreeSink<Box<Document>>>>),
-    Xml(Box<xml5ever::driver::XmlParser<WaveTreeSink<Box<Document>>>>),
+    Html(Box<html5ever::Parser<WaveTreeSink>>),
+    Xml(Box<xml5ever::driver::XmlParser<WaveTreeSink>>),
 }
 
 impl StreamParser {
@@ -390,11 +391,11 @@ pub fn parse_fragment(
         local: context_local,
     };
     {
-        let sink = WaveTreeSink::with_root(doc, temp_root);
+        let (sink, restore) = WaveTreeSink::with_root(doc, temp_root);
         let mut opts = ParseOpts::default();
         opts.tokenizer.discard_bom = false;
         opts.tree_builder.scripting_enabled = scripting_enabled;
-        feed_str(
+        let parsed = feed_str(
             html5ever::driver::parse_fragment_for_element(
                 sink,
                 opts,
@@ -404,6 +405,7 @@ pub fn parse_fragment(
             ),
             html,
         );
+        restore.finish(parsed);
     }
     let root_html = doc.links(temp_root).and_then(|links| links.first_child());
     if let Some(root_html) = root_html {
@@ -437,11 +439,11 @@ pub fn parse_fragment_into(
         local: context_local,
     };
     {
-        let sink = WaveTreeSink::with_root(doc, root);
+        let (sink, restore) = WaveTreeSink::with_root(doc, root);
         let mut opts = ParseOpts::default();
         opts.tokenizer.discard_bom = false;
         opts.tree_builder.scripting_enabled = scripting_enabled;
-        feed_str(
+        let parsed = feed_str(
             html5ever::driver::parse_fragment_for_element(
                 sink,
                 opts,
@@ -451,6 +453,7 @@ pub fn parse_fragment_into(
             ),
             html,
         );
+        restore.finish(parsed);
     }
     let root_html = doc.links(root).and_then(|links| links.first_child());
     if let Some(root_html) = root_html {
@@ -803,36 +806,119 @@ impl ElemName for &WaveHandle {
     }
 }
 
-/// `html5ever` and `xml5ever` tree sink writing directly into a [`Document`]. The sink owns the
-/// document, or borrows it for a fragment parse, so a document parse can be opened and fed later.
-pub struct WaveTreeSink<D: DerefMut<Target = Document>> {
-    doc: RefCell<D>,
+thread_local! {
+    static EMPTY_DOCUMENT_STUB: RefCell<Option<Document>> = const { RefCell::new(None) };
+}
+
+fn take_empty_stub() -> Document {
+    EMPTY_DOCUMENT_STUB
+        .with(|slot| slot.borrow_mut().take())
+        .unwrap_or_else(Document::new)
+}
+
+fn return_empty_stub(stub: Document) {
+    EMPTY_DOCUMENT_STUB.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(stub);
+        }
+    });
+}
+
+/// Guard that puts a fragment parse's document back into its slot on normal return or unwind.
+pub struct DocRestore<'a> {
+    target: &'a mut Document,
+    shared: Rc<RefCell<Option<Box<Document>>>>,
+}
+
+impl DocRestore<'_> {
+    /// Store the finished parse before the guard restores the caller's document.
+    pub fn finish(self, parsed: Box<Document>) {
+        *self.shared.borrow_mut() = Some(parsed);
+    }
+}
+
+impl Drop for DocRestore<'_> {
+    fn drop(&mut self) {
+        let Some(parsed) = self.shared.borrow_mut().take() else {
+            return;
+        };
+        let old_stub = std::mem::replace(&mut *self.target, *parsed);
+        return_empty_stub(old_stub);
+    }
+}
+
+struct SinkDocRef<'a>(RefMut<'a, Option<Box<Document>>>);
+
+impl Deref for SinkDocRef<'_> {
+    type Target = Box<Document>;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("parse document is live")
+    }
+}
+
+impl DerefMut for SinkDocRef<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_mut().expect("parse document is live")
+    }
+}
+
+struct SinkDocShared<'a>(Ref<'a, Option<Box<Document>>>);
+
+impl Deref for SinkDocShared<'_> {
+    type Target = Box<Document>;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("parse document is live")
+    }
+}
+
+/// `html5ever` and `xml5ever` tree sink writing directly into a [`Document`]. One concrete type
+/// serves document and fragment parses so the parser is monomorphized once.
+pub struct WaveTreeSink {
+    doc: Rc<RefCell<Option<Box<Document>>>>,
     root_override: Option<NodeId>,
     declarative_templates: RefCell<Vec<NodeId>>,
     has_templates: Cell<bool>,
 }
 
-impl<D: DerefMut<Target = Document>> WaveTreeSink<D> {
+impl WaveTreeSink {
     /// Create a sink holding `doc` for the duration of parsing.
-    pub fn new(doc: D) -> Self {
+    pub fn new(doc: Box<Document>) -> Self {
         Self {
-            doc: RefCell::new(doc),
+            doc: Rc::new(RefCell::new(Some(doc))),
             root_override: None,
             declarative_templates: RefCell::new(Vec::new()),
             has_templates: Cell::new(false),
         }
     }
-}
 
-impl<'a> WaveTreeSink<&'a mut Document> {
     /// Create a sink that reports `root` as the document handle for fragment parsing.
-    pub fn with_root(doc: &'a mut Document, root: NodeId) -> Self {
-        Self {
-            doc: RefCell::new(doc),
+    pub fn with_root(doc: &mut Document, root: NodeId) -> (Self, DocRestore<'_>) {
+        let shared = Rc::new(RefCell::new(Some(Box::new(std::mem::replace(
+            doc,
+            take_empty_stub(),
+        )))));
+        let restore = DocRestore {
+            target: doc,
+            shared: shared.clone(),
+        };
+        let sink = Self {
+            doc: shared,
             root_override: Some(root),
             declarative_templates: RefCell::new(Vec::new()),
             has_templates: Cell::new(false),
-        }
+        };
+        (sink, restore)
+    }
+
+    fn doc(&self) -> SinkDocRef<'_> {
+        SinkDocRef(self.doc.borrow_mut())
+    }
+
+    fn doc_ref(&self) -> SinkDocShared<'_> {
+        SinkDocShared(self.doc.borrow())
     }
 }
 
@@ -1098,8 +1184,8 @@ fn attach_pending_declarative_shadows(doc: &mut Document) {
     }
 }
 
-impl<D: DerefMut<Target = Document>> TreeSink for WaveTreeSink<D> {
-    type Output = D;
+impl TreeSink for WaveTreeSink {
+    type Output = Box<Document>;
     type Handle = WaveHandle;
     type ElemName<'a>
         = &'a WaveHandle
@@ -1108,7 +1194,13 @@ impl<D: DerefMut<Target = Document>> TreeSink for WaveTreeSink<D> {
 
     fn finish(self) -> Self::Output {
         let fragment = self.root_override.is_some();
-        let mut doc = self.doc.into_inner();
+        let mut doc = {
+            let mut slot = self.doc.borrow_mut();
+            match slot.take() {
+                Some(doc) => doc,
+                None => Box::new(Document::new()),
+            }
+        };
         let templates = self.declarative_templates.into_inner();
         for template in templates {
             let has_shadow_contents = doc
@@ -1133,7 +1225,7 @@ impl<D: DerefMut<Target = Document>> TreeSink for WaveTreeSink<D> {
     fn parse_error(&self, _msg: Cow<'static, str>) {}
 
     fn get_document(&self) -> Self::Handle {
-        let doc = self.doc.borrow();
+        let doc = self.doc_ref();
         let root = self.root_override.unwrap_or_else(|| doc.root());
         WaveHandle::non_element(root)
     }
@@ -1148,7 +1240,7 @@ impl<D: DerefMut<Target = Document>> TreeSink for WaveTreeSink<D> {
         attrs: Vec<Attribute>,
         flags: ElementFlags,
     ) -> Self::Handle {
-        let mut guard = self.doc.borrow_mut();
+        let mut guard = self.doc();
         let doc = &mut **guard;
         let ns = NamespaceId::from_markup5ever(&name.ns);
         let local = name.local.clone();
@@ -1173,21 +1265,17 @@ impl<D: DerefMut<Target = Document>> TreeSink for WaveTreeSink<D> {
     }
 
     fn create_comment(&self, text: StrTendril) -> Self::Handle {
-        WaveHandle::non_element(self.doc.borrow_mut().create_comment(&text))
+        WaveHandle::non_element(self.doc().create_comment(&text))
     }
 
     fn create_pi(&self, target: StrTendril, data: StrTendril) -> Self::Handle {
-        let id = self
-            .doc
-            .borrow_mut()
-            .create_processing_instruction(&target, &data);
-        WaveHandle::non_element(id)
+        WaveHandle::non_element(self.doc().create_processing_instruction(&target, &data))
     }
 
     fn append(&self, parent: &Self::Handle, child: NodeOrText<Self::Handle>) {
         match child {
             NodeOrText::AppendNode(node) => {
-                let mut guard = self.doc.borrow_mut();
+                let mut guard = self.doc();
                 let doc = &mut **guard;
                 let fresh = doc
                     .links(node.id)
@@ -1198,9 +1286,7 @@ impl<D: DerefMut<Target = Document>> TreeSink for WaveTreeSink<D> {
                     doc.append_child(parent.id, node.id);
                 }
             }
-            NodeOrText::AppendText(text) => {
-                append_text(&mut self.doc.borrow_mut(), parent.id, &text)
-            }
+            NodeOrText::AppendText(text) => append_text(&mut self.doc(), parent.id, &text),
         }
     }
 
@@ -1211,7 +1297,7 @@ impl<D: DerefMut<Target = Document>> TreeSink for WaveTreeSink<D> {
         child: NodeOrText<Self::Handle>,
     ) {
         let linked = {
-            let doc = self.doc.borrow();
+            let doc = self.doc_ref();
             doc.links(element.id).is_some_and(|l| l.parent.is_some())
         };
         if linked {
@@ -1227,7 +1313,7 @@ impl<D: DerefMut<Target = Document>> TreeSink for WaveTreeSink<D> {
         public_id: StrTendril,
         system_id: StrTendril,
     ) {
-        let mut guard = self.doc.borrow_mut();
+        let mut guard = self.doc();
         let doc = &mut **guard;
         let root = doc.root();
         let node = doc.create_document_type(&name, &public_id, &system_id);
@@ -1235,7 +1321,7 @@ impl<D: DerefMut<Target = Document>> TreeSink for WaveTreeSink<D> {
     }
 
     fn pop(&self, node: &Self::Handle) {
-        let mut guard = self.doc.borrow_mut();
+        let mut guard = self.doc();
         let doc = &mut **guard;
         let Some(links) = doc.links(node.id).copied() else {
             return;
@@ -1276,11 +1362,11 @@ impl<D: DerefMut<Target = Document>> TreeSink for WaveTreeSink<D> {
     }
 
     fn allow_declarative_shadow_roots(&self, _intended_parent: &Self::Handle) -> bool {
-        self.root_override.is_none() && self.doc.borrow().scripting()
+        self.root_override.is_none() && self.doc_ref().scripting()
     }
 
     fn maybe_clone_an_option_into_selectedcontent(&self, option: &Self::Handle) {
-        let mut guard = self.doc.borrow_mut();
+        let mut guard = self.doc();
         on_option_closed(&mut guard, option.id);
     }
 
@@ -1290,7 +1376,7 @@ impl<D: DerefMut<Target = Document>> TreeSink for WaveTreeSink<D> {
         template: &Self::Handle,
         attrs: &[Attribute],
     ) -> bool {
-        if self.root_override.is_some() || !self.doc.borrow().scripting() {
+        if self.root_override.is_some() || !self.doc_ref().scripting() {
             return false;
         }
         let Some(mode) = declarative_shadow_mode_from_attrs(attrs) else {
@@ -1298,7 +1384,7 @@ impl<D: DerefMut<Target = Document>> TreeSink for WaveTreeSink<D> {
         };
         let options =
             declared_shadow_options(|name| attrs.iter().any(|attr| attr.name.local == *name));
-        let mut guard = self.doc.borrow_mut();
+        let mut guard = self.doc();
         let doc = &mut **guard;
         let Some(shadow) = doc.attach_shadow(location.id, mode) else {
             return false;
@@ -1321,11 +1407,10 @@ impl<D: DerefMut<Target = Document>> TreeSink for WaveTreeSink<D> {
 
     fn get_template_contents(&self, target: &Self::Handle) -> Self::Handle {
         let contents = self
-            .doc
-            .borrow()
+            .doc_ref()
             .element(target.id)
             .and_then(|el| el.template_contents())
-            .expect("template contents allocated on element creation");
+            .unwrap_or(NodeId::OVERFLOW);
         WaveHandle::non_element(contents)
     }
 
@@ -1334,11 +1419,11 @@ impl<D: DerefMut<Target = Document>> TreeSink for WaveTreeSink<D> {
     }
 
     fn set_quirks_mode(&self, mode: QuirksMode) {
-        self.doc.borrow_mut().set_quirks_mode(map_quirks_mode(mode));
+        self.doc().set_quirks_mode(map_quirks_mode(mode));
     }
 
     fn append_before_sibling(&self, sibling: &Self::Handle, new_node: NodeOrText<Self::Handle>) {
-        let mut guard = self.doc.borrow_mut();
+        let mut guard = self.doc();
         let doc = &mut **guard;
         match new_node {
             NodeOrText::AppendNode(node) => {
@@ -1359,29 +1444,32 @@ impl<D: DerefMut<Target = Document>> TreeSink for WaveTreeSink<D> {
 
     fn add_attrs_if_missing(&self, target: &Self::Handle, attrs: Vec<Attribute>) {
         for attr in attrs {
-            add_attr_if_missing(&mut self.doc.borrow_mut(), target.id, attr);
+            add_attr_if_missing(&mut self.doc(), target.id, attr);
         }
     }
 
     fn remove_from_parent(&self, target: &Self::Handle) {
-        self.doc.borrow_mut().detach_node(target.id);
+        self.doc().detach_node(target.id);
     }
 
     fn reparent_children(&self, node: &Self::Handle, new_parent: &Self::Handle) {
         if node.id == new_parent.id {
             return;
         }
-        let mut guard = self.doc.borrow_mut();
+        let mut guard = self.doc();
         let doc = &mut **guard;
+        if doc.links(node.id).is_none() || doc.links(new_parent.id).is_none() {
+            return;
+        }
         while let Some(child) = doc.links(node.id).and_then(|links| links.first_child()) {
             doc.append_child(new_parent.id, child);
         }
     }
 }
 
-impl<D: DerefMut<Target = Document>> FastTreeSink for WaveTreeSink<D> {
+impl FastTreeSink for WaveTreeSink {
     fn append_text_slice(&self, parent: &Self::Handle, text: &str, _known_ascii: bool) {
-        append_text(&mut self.doc.borrow_mut(), parent.id, text);
+        append_text(&mut self.doc(), parent.id, text);
     }
 
     fn create_and_append_element_slices(
@@ -1391,7 +1479,7 @@ impl<D: DerefMut<Target = Document>> FastTreeSink for WaveTreeSink<D> {
         slices: &mut FastElementSlices<'_>,
     ) -> Self::Handle {
         let id = {
-            let mut guard = self.doc.borrow_mut();
+            let mut guard = self.doc();
             let doc = &mut **guard;
             let id = doc.create_element(name.clone(), NamespaceId::Html, None);
             let buf = slices.buf;
@@ -2327,9 +2415,8 @@ mod tests {
 
     #[test]
     fn adjacent_text_chunks_coalesce_into_one_text_node() {
-        let mut doc = Document::new();
-        {
-            let sink = WaveTreeSink::new(&mut doc);
+        let doc = {
+            let sink = WaveTreeSink::new(Box::new(Document::new()));
             let document = sink.get_document();
             let name = QualName::new(None, ns!(html), LocalName::from("div"));
             let div = sink.create_element(name, Vec::new(), ElementFlags::default());
@@ -2338,7 +2425,8 @@ mod tests {
             TreeSink::append(&sink, &div, first);
             let second = NodeOrText::AppendText(StrTendril::from_slice(" world"));
             TreeSink::append(&sink, &div, second);
-        }
+            *TreeSink::finish(sink)
+        };
         let div = find_element(&doc, "div").expect("div exists");
         let first = first_child(&doc, div);
         assert_eq!(doc.text(first), Some("hello world"));

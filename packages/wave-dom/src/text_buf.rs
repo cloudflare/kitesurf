@@ -17,6 +17,9 @@ use crate::inline_style::DeferredText;
 /// Target byte budget for each text chunk (fits in `u16` offset).
 pub const TEXT_CHUNK_BYTES: usize = 64 * 1024;
 
+/// Chunk slots before the reserved sentinel index `u16::MAX`; pushes past it degrade to empty.
+const MAX_CHUNKS: usize = u16::MAX as usize;
+
 /// Whether more than an eighth of a container's capacity is unused.
 pub(crate) fn more_than_eighth_spare(capacity: usize, len: usize) -> bool {
     capacity.saturating_sub(len) > capacity / 8
@@ -109,9 +112,14 @@ impl TextBuffer {
     fn chunk(&self, index: u16) -> &str {
         let chunk = &self.chunks[index as usize];
         if chunk.is_empty() {
-            return &self.frozen[&index];
+            return self.frozen.get(&index).map_or("", |source| &**source);
         }
         chunk
+    }
+
+    /// Next free chunk index, reserving `u16::MAX` for the `DEFERRED` sentinel.
+    fn next_chunk_index(&self) -> Option<u16> {
+        (self.chunks.len() < MAX_CHUNKS).then(|| self.chunks.len() as u16)
     }
 
     /// The parser and DOM share a chunk. A compatibility rewrite may append rules after
@@ -163,7 +171,7 @@ impl TextBuffer {
             .frozen
             .get(&span.chunk)
             .filter(|text| span.len as usize > TEXT_CHUNK_BYTES || span.len as usize == text.len());
-        let (Some(source), Ok(chunk)) = (source, u16::try_from(self.chunks.len())) else {
+        let (Some(source), Some(chunk)) = (source, self.next_chunk_index()) else {
             return self.push(old.get(span));
         };
         self.chunks.push(String::new());
@@ -242,14 +250,13 @@ impl TextBuffer {
     fn append_to_current_chunk(&mut self, text: &str) -> Option<TextSpan> {
         let chunk_index = self.chunks.len().checked_sub(1)?;
         let chunk_u16 = u16::try_from(chunk_index).ok()?;
-        let grows_first_chunk = self.chunks.len() == 1;
         let chunk = &mut self.chunks[chunk_index];
         if chunk.is_empty() {
             return None;
         }
         let offset = u16::try_from(chunk.len()).ok()?;
         let needed = chunk.len().checked_add(text.len())?;
-        if grows_first_chunk && chunk.capacity() < TEXT_CHUNK_BYTES {
+        if chunk.capacity() < TEXT_CHUNK_BYTES {
             if needed > TEXT_CHUNK_BYTES {
                 return None;
             }
@@ -260,7 +267,7 @@ impl TextBuffer {
         } else if chunk.capacity() - chunk.len() < text.len() {
             return None;
         }
-        let len = u32::try_from(text.len()).expect("text length exceeds u32");
+        let len = u32::try_from(text.len()).ok()?;
         chunk.push_str(text);
         Some(TextSpan {
             chunk: chunk_u16,
@@ -270,15 +277,13 @@ impl TextBuffer {
     }
 
     fn push_new_chunk(&mut self, text: &str) -> TextSpan {
-        let chunk = u16::try_from(self.chunks.len()).expect("text chunk index exceeds u16");
-        let len = u32::try_from(text.len()).expect("text length exceeds u32");
-        let capacity = if text.len() >= TEXT_CHUNK_BYTES / 2 {
-            text.len()
-        } else if self.chunks.is_empty() {
-            text.len().next_power_of_two().clamp(256, TEXT_CHUNK_BYTES)
-        } else {
-            TEXT_CHUNK_BYTES
+        let Some(chunk) = self.next_chunk_index() else {
+            return TextSpan::EMPTY;
         };
+        let Ok(len) = u32::try_from(text.len()) else {
+            return TextSpan::EMPTY;
+        };
+        let capacity = self.new_chunk_capacity(text.len());
         let mut buffer = String::with_capacity(capacity);
         buffer.push_str(text);
         self.chunks.push(buffer);
@@ -289,8 +294,19 @@ impl TextBuffer {
         }
     }
 
+    /// Capacity for a new chunk; a chunk after a frozen placeholder starts small again.
+    fn new_chunk_capacity(&self, text_len: usize) -> usize {
+        if text_len >= TEXT_CHUNK_BYTES / 2 {
+            return text_len;
+        }
+        let after_frozen = self.chunks.last().is_some_and(|chunk| chunk.is_empty());
+        if self.chunks.is_empty() || after_frozen {
+            return text_len.next_power_of_two().clamp(256, TEXT_CHUNK_BYTES);
+        }
+        TEXT_CHUNK_BYTES
+    }
+
     fn extend_tail_in_place(&mut self, span: TextSpan, extra: &str) -> Option<TextSpan> {
-        let grows_first_chunk = self.chunks.len() == 1;
         let chunk = self.chunks.get_mut(span.chunk as usize)?;
         let start = span.offset as usize;
         let end = start.checked_add(span.len as usize)?;
@@ -298,7 +314,7 @@ impl TextBuffer {
             return None;
         }
         let needed = chunk.len().checked_add(extra.len())?;
-        if grows_first_chunk && chunk.capacity() < TEXT_CHUNK_BYTES {
+        if chunk.capacity() < TEXT_CHUNK_BYTES {
             if needed > TEXT_CHUNK_BYTES {
                 return None;
             }
@@ -336,11 +352,15 @@ impl TextBuffer {
     }
 
     fn copy_join(&mut self, span: TextSpan, extra: &str) -> TextSpan {
-        let total = (span.len as usize)
-            .checked_add(extra.len())
-            .expect("joined text length overflows usize");
-        let chunk = u16::try_from(self.chunks.len()).expect("text chunk index exceeds u16");
-        let len = u32::try_from(total).expect("joined text length exceeds u32");
+        let Some(total) = (span.len as usize).checked_add(extra.len()) else {
+            return span;
+        };
+        let Some(chunk) = self.next_chunk_index() else {
+            return span;
+        };
+        let Ok(len) = u32::try_from(total) else {
+            return span;
+        };
         let capacity = total
             .checked_next_power_of_two()
             .unwrap_or(total)
@@ -383,8 +403,8 @@ impl InternedStr {
     }
 }
 
-/// The span of a string in `StringInterner::deferred`. An empty text has another one, so no text
-/// in the buffer is mistaken for it.
+/// The span of a string in `StringInterner::deferred`. Chunk `u16::MAX` is reserved by
+/// `MAX_CHUNKS`, so no real buffer span can collide with this sentinel.
 const DEFERRED: TextSpan = TextSpan {
     chunk: u16::MAX,
     offset: u16::MAX,
@@ -671,7 +691,7 @@ pub(crate) fn hash_str(value: &str) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{TextBuffer, TextSpan, TEXT_CHUNK_BYTES};
+    use super::{TextBuffer, TextSpan, MAX_CHUNKS, TEXT_CHUNK_BYTES};
 
     #[test]
     fn empty_spans_do_not_allocate() {
@@ -860,6 +880,41 @@ mod tests {
         assert_eq!(buffer.get(new), "new");
         assert_eq!(buffer.chunk_count(), 1);
         assert_eq!(buffer.total_bytes(), 6);
+    }
+
+    #[test]
+    fn interleaved_frozen_stylesheet_starts_a_small_chunk() {
+        let mut buffer = TextBuffer::new();
+        let big = "a".repeat(TEXT_CHUNK_BYTES / 2);
+        let span = buffer.push(&big);
+        let (source, range) = buffer.sheet_source(span, None);
+        assert_eq!(&source[range], big);
+        let small = buffer.push("x");
+        assert_eq!(small.chunk, 1);
+        assert_eq!(buffer.get(small), "x");
+        assert_eq!(buffer.get(span), big);
+        assert!(
+            buffer.chunks[1].capacity() <= 256,
+            "capacity {}",
+            buffer.chunks[1].capacity()
+        );
+    }
+
+    #[test]
+    fn chunk_index_exhaustion_degrades_without_panic() {
+        let mut buffer = TextBuffer::new();
+        buffer.chunks = vec![String::new(); MAX_CHUNKS];
+        let span = buffer.push("overflow");
+        assert_eq!(span, TextSpan::EMPTY);
+        assert_eq!(buffer.get(span), "");
+        assert_eq!(buffer.chunk_count(), MAX_CHUNKS);
+        assert_eq!(MAX_CHUNKS, u16::MAX as usize);
+        let old = TextSpan {
+            chunk: 0,
+            offset: 0,
+            len: 1,
+        };
+        assert_eq!(buffer.append_in_place(old, "more"), old);
     }
 
     #[test]
