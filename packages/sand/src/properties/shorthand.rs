@@ -194,7 +194,10 @@ longhands! {
     BorderLeft "border-left" => [BorderLeftWidth, BorderLeftStyle, BorderLeftColor];
     BorderRadius "border-radius" => [BorderTopLeftRadius, BorderTopRightRadius, BorderBottomRightRadius, BorderBottomLeftRadius];
     Background "background" => [BackgroundColor, BackgroundImage];
-    Font "font" => [FontStyle, FontWeight, FontSize, LineHeight, FontFamily];
+    Font "font" => [FontStyle, FontVariantAlternates, FontVariantCaps, FontVariantEastAsian,
+        FontVariantLigatures, FontVariantNumeric, FontVariantPosition, FontWeight, FontWidth,
+        FontSize, LineHeight, FontFamily, FontOpticalSizing, FontVariationSettings, FontKerning,
+        FontFeatureSettings, FontLanguageOverride, FontSizeAdjust, FontVariantEmoji];
     Flex "flex" => [FlexGrow, FlexShrink, FlexBasis];
     FlexFlow "flex-flow" => [FlexDirection, FlexWrap];
     Gap "gap" => [RowGap, ColumnGap];
@@ -1128,7 +1131,7 @@ fn is_font_stretch(tok: &str) -> bool {
 #[inline(never)]
 fn expand_font(tokens: &[&str], limits: &StyleLimits, out: &mut Vec<ExpandedDecl>) -> Option<()> {
     let (mut style, mut weight, mut caps, mut width, mut normals, mut i) =
-        (None, None, false, false, 0u8, 0);
+        (None, None, false, None, 0u8, 0);
     loop {
         let tok = *tokens.get(i)?;
         if tok.eq_ignore_ascii_case("normal") {
@@ -1137,8 +1140,16 @@ fn expand_font(tokens: &[&str], limits: &StyleLimits, out: &mut Vec<ExpandedDecl
             continue;
         }
         if style.is_none() && longhand_accepts(FontStyle, tok, limits) {
-            style = Some(tok);
-            i += 1;
+            let angle = tok
+                .eq_ignore_ascii_case("oblique")
+                .then(|| tokens.get(i + 1).copied())
+                .flatten()
+                .filter(|next| {
+                    let joined = format!("{tok} {next}");
+                    longhand_accepts(FontStyle, &joined, limits)
+                });
+            style = Some((tok, angle));
+            i += if angle.is_some() { 2 } else { 1 };
             continue;
         }
         if weight.is_none() && longhand_accepts(FontWeight, tok, limits) {
@@ -1151,8 +1162,8 @@ fn expand_font(tokens: &[&str], limits: &StyleLimits, out: &mut Vec<ExpandedDecl
             i += 1;
             continue;
         }
-        if !width && is_font_stretch(tok) {
-            width = true;
+        if width.is_none() && is_font_stretch(tok) {
+            width = Some(tok);
             i += 1;
             continue;
         }
@@ -1176,7 +1187,7 @@ fn expand_font(tokens: &[&str], limits: &StyleLimits, out: &mut Vec<ExpandedDecl
         + u8::from(style.is_some())
         + u8::from(weight.is_some())
         + u8::from(caps)
-        + u8::from(width)
+        + u8::from(width.is_some())
         > 4
     {
         return None;
@@ -1186,12 +1197,32 @@ fn expand_font(tokens: &[&str], limits: &StyleLimits, out: &mut Vec<ExpandedDecl
         return None;
     }
     let family_text = family.join(" ");
+    let style_text = match style {
+        Some((tok, Some(angle))) => format!("{tok} {angle}"),
+        Some((tok, None)) => tok.to_owned(),
+        None => "normal".to_owned(),
+    };
+    let caps_text = if caps { "small-caps" } else { "normal" };
     out.extend([
-        decl(FontStyle, style.unwrap_or("normal")),
+        decl(FontStyle, &style_text),
+        decl(FontVariantAlternates, "normal"),
+        decl(FontVariantCaps, caps_text),
+        decl(FontVariantEastAsian, "normal"),
+        decl(FontVariantLigatures, "normal"),
+        decl(FontVariantNumeric, "normal"),
+        decl(FontVariantPosition, "normal"),
         decl(FontWeight, weight.unwrap_or("normal")),
+        decl(FontWidth, width.unwrap_or("normal")),
         decl(FontSize, size),
         decl(LineHeight, line_height),
         decl(FontFamily, &family_text),
+        decl(FontOpticalSizing, "auto"),
+        decl(FontVariationSettings, "normal"),
+        decl(FontKerning, "auto"),
+        decl(FontFeatureSettings, "normal"),
+        decl(FontLanguageOverride, "normal"),
+        decl(FontSizeAdjust, "none"),
+        decl(FontVariantEmoji, "normal"),
     ]);
     Some(())
 }
@@ -1649,9 +1680,32 @@ mod tests {
         assert_eq!(values(Flex, "none"), ["0", "0", "auto"]);
         assert_eq!(values(Flex, "1"), ["1", "1", "0%"]);
         assert_eq!(values(FlexFlow, "wrap column"), ["column", "wrap"]);
-        let font_props = [FontStyle, FontWeight, FontSize, LineHeight, FontFamily];
+        let font_props = [
+            FontStyle,
+            FontVariantAlternates,
+            FontVariantCaps,
+            FontVariantEastAsian,
+            FontVariantLigatures,
+            FontVariantNumeric,
+            FontVariantPosition,
+            FontWeight,
+            FontWidth,
+            FontSize,
+            LineHeight,
+            FontFamily,
+            FontOpticalSizing,
+            FontVariationSettings,
+            FontKerning,
+            FontFeatureSettings,
+            FontLanguageOverride,
+            FontSizeAdjust,
+            FontVariantEmoji,
+        ];
         assert_eq!(props(Font, "italic bold 12px/1.5 Arial"), font_props);
-        let font_values = ["italic", "bold", "12px", "1.5", "Arial"];
+        let font_values = [
+            "italic", "normal", "normal", "normal", "normal", "normal", "normal", "bold", "normal",
+            "12px", "1.5", "Arial", "auto", "normal", "auto", "normal", "normal", "none", "normal",
+        ];
         assert_eq!(values(Font, "italic bold 12px/1.5 Arial"), font_values);
         assert_eq!(values(Gap, "10px 20px"), ["10px", "20px"]);
         assert_eq!(values(GridGap, "5px"), ["5px", "5px"]);
@@ -1877,14 +1931,48 @@ mod tests {
             [
                 "italic",
                 "normal",
+                "small-caps",
+                "normal",
+                "normal",
+                "normal",
+                "normal",
+                "normal",
+                "normal",
                 "larger",
                 "calc(120% + 1.2em)",
-                "monospace"
+                "monospace",
+                "auto",
+                "normal",
+                "auto",
+                "normal",
+                "normal",
+                "none",
+                "normal",
             ]
         );
         assert_eq!(
             values(Font, "small-caps medium/normal FB Armada"),
-            ["normal", "normal", "medium", "normal", "FB Armada"]
+            [
+                "normal",
+                "normal",
+                "small-caps",
+                "normal",
+                "normal",
+                "normal",
+                "normal",
+                "normal",
+                "normal",
+                "medium",
+                "normal",
+                "FB Armada",
+                "auto",
+                "normal",
+                "auto",
+                "normal",
+                "normal",
+                "none",
+                "normal",
+            ]
         );
         assert!(expanded(
             Font,
@@ -1893,6 +1981,57 @@ mod tests {
         .is_empty());
         assert!(expanded(Font, "100% larger / 2 fantasy").is_empty());
         assert!(expanded(Font, "normal small-caps 12px / 1.2").is_empty());
+    }
+
+    #[test]
+    fn font_shorthand_expands_all_sub_properties() {
+        // WPT css-fonts/parsing/font-computed.html and font-valid.html.
+        let full = "italic small-caps ultra-condensed bold \
+            calc(30% - 40px)/calc(120% + 1.2em) Non-Generic Example Family Name";
+        let got = expanded(Font, full);
+        let find = |prop: PropertyId| {
+            got.iter()
+                .find(|(p, _)| *p == prop)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(got.len(), 19);
+        assert_eq!(find(FontStyle), Some("italic"));
+        assert_eq!(find(FontVariantCaps), Some("small-caps"));
+        assert_eq!(find(FontWeight), Some("bold"));
+        assert_eq!(find(FontWidth), Some("ultra-condensed"));
+        assert_eq!(find(FontSize), Some("calc(30% - 40px)"));
+        assert_eq!(find(LineHeight), Some("calc(120% + 1.2em)"));
+        assert_eq!(find(FontFamily), Some("Non-Generic Example Family Name"));
+        assert_eq!(find(FontVariantEmoji), Some("normal"));
+        let oblique = expanded(Font, "oblique 10deg 12px Arial");
+        assert_eq!(
+            oblique.first().map(|(_, v)| v.as_str()),
+            Some("oblique 10deg")
+        );
+        let quoted = expanded(Font, "12px \"FB Armada\", serif");
+        assert_eq!(
+            quoted
+                .iter()
+                .find(|(p, _)| *p == FontFamily)
+                .map(|(_, v)| v.as_str()),
+            Some("\"FB Armada\", serif")
+        );
+        assert_eq!(
+            values(Font, "italic 12px Arial"),
+            [
+                "italic", "normal", "normal", "normal", "normal", "normal", "normal", "normal",
+                "normal", "12px", "normal", "Arial", "auto", "normal", "auto", "normal", "normal",
+                "none", "normal",
+            ]
+        );
+        assert_eq!(values(Font, "inherit"), ["inherit"; 19]);
+        assert_eq!(values(Font, "revert-layer"), ["revert-layer"; 19]);
+        assert!(expanded(Font, "italic italic 12px Arial").is_empty());
+        assert!(expanded(Font, "small-caps small-caps 12px Arial").is_empty());
+        assert!(expanded(Font, "condensed expanded 12px Arial").is_empty());
+        assert!(expanded(Font, "bold 1001 12px Arial").is_empty());
+        assert!(expanded(Font, "12px").is_empty());
+        assert!(expanded(Font, "12px Arial /").is_empty());
     }
 
     #[test]
