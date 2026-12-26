@@ -1485,7 +1485,7 @@ mod tests {
         let html = r#"<!doctype html><style>
             #a { top: anchor(inside); width: anchor-size(--x width); color: color(a98-rgb 10% 10% 10%); }
         </style><div id="a"></div>"#;
-        let report = crate::compare_html(html, 800.0, 600.0).unwrap();
+        let report = crate::compare_html(html);
         let props: Vec<&str> = report.buckets.iter().map(|b| b.property.as_str()).collect();
         assert!(
             !props.contains(&"top"),
