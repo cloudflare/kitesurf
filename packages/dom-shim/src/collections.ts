@@ -2230,7 +2230,15 @@ function stripCssComments(src: string, gap = ""): string {
       // separates. Without one, an empty comment keeps the boundary exactly: a space would
       // turn `#u\31/**/span` (invalid) into the descendant selector `#u1 span`.
       const afterEscape = escapeEnd === i && isHexDigit(src[i - 1]);
-      out += src.slice(from, i) + (afterEscape ? (gap ? " " + gap : "/**/") : gap);
+      // Without a gap, an empty comment also stays where removing it would join a name to the
+      // next one: `all/**/and` is not `alland`, and `#u1/**/span` is not `#u1span`.
+      const prev = i > from ? src[i - 1] : out[out.length - 1];
+      const joins =
+        !gap &&
+        end >= 0 &&
+        (escapeEnd === i || isNameChar(prev) || prev === "#" || prev === "@") &&
+        (isNameChar(src[end + 2]) || src[end + 2] === "\\");
+      out += src.slice(from, i) + (afterEscape ? (gap ? " " + gap : "/**/") : joins ? "/**/" : gap);
       if (end < 0) return out;
       i = end + 1;
       from = end + 2;
@@ -2344,6 +2352,9 @@ function isDashedIdent(s: string): boolean {
     i += len;
   }
   return true;
+}
+function isNameChar(ch: string | undefined): boolean {
+  return isNameStart(ch) || ch === "-" || (ch !== undefined && ch >= "0" && ch <= "9");
 }
 function isNameStart(ch: string | undefined): boolean {
   if (ch === undefined) return false;

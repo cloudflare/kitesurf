@@ -910,3 +910,36 @@ test("a comment after a hex escape at the end of a name keeps it", async ({ brow
     }
   }
 }, 60_000);
+
+// A comment is a token boundary: `all/**/and` is not `alland`, `#u1/**/span` is not `#u1span`
+// (and is invalid), and `onl\79 /**/all` is `only all`. Checked in Chrome.
+test("a comment between two names keeps them apart", async ({ page }) => {
+  await setContent(
+    page,
+    `<style id=s>@media all/**/and (min-width:1px){#t{margin-left:3px}}` +
+      ` #u1/**/span{margin-left:5px} @media onl\\79 /**/all{#t{padding-left:2px}}` +
+      ` #t{color:re/**/d}</style>` +
+      `<p id=t>x</p><p id=u1><span id=v>y</span></p><p id=u1span>z</p>`,
+  );
+  const result = await page.evaluate(`(() => {
+    const s = document.getElementById("s").sheet;
+    s.insertRule("#t{padding-right:4px}", s.cssRules.length);
+    const style = (id) => getComputedStyle(document.getElementById(id));
+    return {
+      t: style("t").marginLeft,
+      left: style("t").paddingLeft,
+      right: style("t").paddingRight,
+      color: style("t").color,
+      v: style("v").marginLeft,
+      w: style("u1span").marginLeft,
+    };
+  })()`);
+  expect(result).toEqual({
+    t: "3px",
+    left: "2px",
+    right: "4px",
+    color: "rgb(0, 0, 0)",
+    v: "0px",
+    w: "0px",
+  });
+}, 60_000);
