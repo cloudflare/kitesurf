@@ -229,6 +229,7 @@ pub(crate) fn json_stringify_picked_direct(
     let mut serializer = Serializer {
         out: JsonBuf::from_scratch(scratch),
         gap,
+        indent: None,
         stack: SmallVec::new(),
         mode: Mode::Picked(&mut picked_state),
     };

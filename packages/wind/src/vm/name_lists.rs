@@ -183,11 +183,12 @@ impl DeleteEntry {
     };
 }
 
-pub(crate) const JSON_LAYOUTS: usize = 128;
+pub(crate) const JSON_LAYOUTS: usize = 512;
 
 pub(crate) struct JsonPlainLayout {
     pub(crate) bytes: Box<[u8]>,
     pub(crate) entries: Box<[(u32, u32, u16)]>,
+    pub(crate) key_bytes_len: u32,
     pub(crate) ascii: bool,
     pub(crate) max_offset: u16,
 }
@@ -434,7 +435,7 @@ impl NameLists {
     }
 
     pub(crate) fn json_layout_slot(shape: ShapeId) -> usize {
-        (shape.0.wrapping_mul(0x9E37_79B1) >> (u32::BITS - 7)) as usize
+        (shape.0.wrapping_mul(0x9E37_79B1) >> (u32::BITS - 9)) as usize
     }
 
     pub(crate) fn json_stringify_parts(

@@ -12,6 +12,8 @@ use crate::shape::{DictObject, MAX_SHAPE_PROPS, PropertyFlags};
 use crate::value::{ObjectId, ShapeId, StringId, Value};
 #[path = "json_buf.rs"]
 mod buf;
+#[path = "json_fast.rs"]
+mod fast;
 #[path = "json_scan.rs"]
 mod scan;
 #[path = "json_members.rs"]
@@ -33,7 +35,9 @@ pub(crate) use validator::validate_json_primitive;
 pub use stringify::json_stringify_value;
 pub(crate) use picked::json_stringify_picked_direct;
 pub(crate) use stringify::{DirectResult, json_stringify_direct, push_json_string};
-use scan::{hex_value, push_utf8_units, scan_ascii_stop, scan_utf16_stop, simple_escape};
+use scan::{
+    hex_value, push_utf8_units, scan_ascii_stop, scan_utf16_stop, short_ascii_clean, simple_escape,
+};
 pub(super) use scan::scan_ascii_stop_ascii;
 
 /// Maximum object/array nesting accepted by [`json_parse_into_heap`].
@@ -901,3 +905,6 @@ fn push_f64(out: &mut String, value: f64) {
 #[cfg(test)]
 #[path = "json_parse_tests.rs"]
 mod parse_tests;
+#[cfg(test)]
+#[path = "json_fast_tests.rs"]
+mod fast_tests;
