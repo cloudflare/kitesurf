@@ -119,7 +119,7 @@ wind_interface! {
 
 wind_interface! {
     fn install_html_element(vm, host, proto) {
-        ctor "HTMLElement" => ctor_illegal;
+        ctor "HTMLElement" => crate::web_apis::html_element_ctor;
         prop "style" => (html_style_get, html_style_set);
         readonly "dataset" => element_dataset_proxy;
         readonly "relList" => html_rel_list_get;

@@ -540,16 +540,6 @@ pub(super) fn style_target(vm: &Vm, this: Value) -> Result<(NodeId, bool), JsErr
     .ok_or_else(|| type_error("Illegal invocation"))
 }
 
-pub(super) fn sheet_handle(vm: &Vm, this: Value) -> Result<HostHandle, JsError> {
-    let h = host_handle_of(vm, this).ok_or_else(|| type_error("Illegal invocation"))?;
-    let ok = with_state(|s| matches!(s.host_objs.get(h), Some(HostObjData::StyleSheet { .. })));
-    if ok {
-        Ok(h)
-    } else {
-        Err(type_error("Illegal invocation"))
-    }
-}
-
 pub(super) fn style_prop_at(
     state: &Rc<RefCell<WaveWindState>>,
     node: NodeId,

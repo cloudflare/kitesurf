@@ -7,13 +7,14 @@
 use wind::error::{ErrorKind, JsError};
 use wind::host::HostHooks;
 use wind::value::{ObjectId, Value};
-use wind::vm::{Vm, get_element, get_property, set_element, set_property};
+use wind::vm::{Vm, get_element, get_property, is_callable, set_element, set_property};
 
 use crate::state::{
     install_ctor, install_data, install_method, make_js_array, make_proto, type_error, with_state,
     with_state_mut,
 };
 use crate::strings::with_js_str;
+use crate::traits::{WaveDocument, WaveElement, WaveNode};
 
 use super::helpers::{
     arg, arg_string, array_len, define_hidden, define_prop, get_hidden, get_prop_named,
@@ -26,14 +27,33 @@ use super::helpers::{
 // performance, crypto, console, customElements
 // ---------------------------------------------------------------------------
 
+/// Virtual high-resolution clock step, in milliseconds (5 microseconds).
+const PERF_CLOCK_STEP_MS: f64 = 0.005;
+
+fn next_perf_time() -> f64 {
+    with_state_mut(|s| {
+        s.timers.now_ms += PERF_CLOCK_STEP_MS;
+        s.timers.now_ms
+    })
+}
+
+fn notify_performance_entry(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, entry: Value) {
+    let global = Value::from_object(global_object_id(vm));
+    let Ok(hook) = get_prop_named(vm, host, global, "__ksNotifyPerformanceEntry") else {
+        return;
+    };
+    if is_callable(vm, hook) {
+        let _ = vm.call_value(hook, Value::UNDEFINED, &[entry], host);
+    }
+}
+
 pub(super) fn performance_now(
     _vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
     _this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    let now = with_state(|s| s.timers.now_ms);
-    Ok(Value::from_number(now))
+    Ok(Value::from_number(next_perf_time()))
 }
 
 pub(super) fn perf_entries_array(
@@ -86,12 +106,13 @@ pub(super) fn performance_mark(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let name = arg_string(vm, host, args, 0)?;
-    let now = with_state(|s| s.timers.now_ms);
+    let now = next_perf_time();
     let entry = make_perf_entry(vm, host, &name, "mark", now, 0.0);
     let entries = perf_entries_array(vm, host, this)?;
     let len = array_len(vm, host, entries);
     set_element(vm, host, entries, Value::from_i32(len as i32), entry, false)?;
-    Ok(Value::UNDEFINED)
+    notify_performance_entry(vm, host, entry);
+    Ok(entry)
 }
 
 pub(super) fn find_mark_time(
@@ -120,7 +141,7 @@ pub(super) fn performance_measure(
 ) -> Result<Value, JsError> {
     let name = arg_string(vm, host, args, 0)?;
     let entries = perf_entries_array(vm, host, this)?;
-    let now = with_state(|s| s.timers.now_ms);
+    let now = next_perf_time();
     let start_arg = arg(args, 1);
     let end_arg = arg(args, 2);
     let start = if start_arg.is_string() {
@@ -143,7 +164,8 @@ pub(super) fn performance_measure(
     let entry = make_perf_entry(vm, host, &name, "measure", start, duration);
     let len = array_len(vm, host, entries);
     set_element(vm, host, entries, Value::from_i32(len as i32), entry, false)?;
-    Ok(Value::UNDEFINED)
+    notify_performance_entry(vm, host, entry);
+    Ok(entry)
 }
 
 pub(super) fn performance_get_entries(
@@ -662,6 +684,110 @@ pub(super) fn install_console_override(vm: &mut Vm, host: &mut dyn HostHooks<Vm>
 
 // customElements
 
+std::thread_local! {
+    static PENDING_CE_UPGRADE: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn html_element_ctor(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    if let Some(el) = PENDING_CE_UPGRADE.with(|cell| cell.borrow_mut().pop()) {
+        return Ok(el);
+    }
+    if let Some(obj_id) = this.as_object() {
+        let proto = vm.heap.header(obj_id).proto;
+        if let Some(p) = proto {
+            let p_val = Value::from_object(p);
+            let ctors: Vec<(String, Value)> = with_state(|s| {
+                s.custom_elements
+                    .iter()
+                    .map(|(k, &v)| (k.clone(), v))
+                    .collect()
+            });
+            let matched = ctors.into_iter().find_map(|(tag, ctor)| {
+                let c_proto = get_prop_named(vm, host, ctor, "prototype").ok()?;
+                (c_proto == p_val).then_some(tag)
+            });
+            if let Some(tag) = matched {
+                let node = with_state_mut(|s| {
+                    s.page
+                        .create_element(markup5ever::LocalName::from(tag.as_str()))
+                });
+                let el = with_state_mut(|s| s.wrap_node(vm, node));
+                if let Some(el_id) = el.as_object() {
+                    let mut header = vm.heap.header(el_id);
+                    header.proto = Some(p);
+                    vm.heap.set_header(el_id, &header);
+                }
+                return Ok(el);
+            }
+        }
+    }
+    Err(type_error("Illegal constructor"))
+}
+
+fn upgrade_element_with_ctor(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    node: wave_dom::NodeId,
+    ctor: Value,
+    prototype: Value,
+    invoke_connected: bool,
+) {
+    let element = with_state_mut(|s| s.wrap_node(vm, node));
+    if let (Some(el_id), Some(proto_id)) = (element.as_object(), prototype.as_object()) {
+        let mut header = vm.heap.header(el_id);
+        header.proto = Some(proto_id);
+        vm.heap.set_header(el_id, &header);
+    }
+    let global = Value::from_object(global_object_id(vm));
+    let reflect = get_prop_named(vm, host, global, "Reflect").ok();
+    let construct = reflect.and_then(|r| get_prop_named(vm, host, r, "construct").ok());
+    PENDING_CE_UPGRADE.with(|cell| cell.borrow_mut().push(element));
+    let empty_args = crate::state::make_js_array(vm, host, &[], None);
+    if let (Some(r), Some(c)) = (reflect, construct)
+        && is_callable(vm, c)
+    {
+        let _ = vm.call_value(c, r, &[ctor, empty_args, ctor], host);
+    }
+    PENDING_CE_UPGRADE.with(|cell| {
+        let mut stack = cell.borrow_mut();
+        if stack.last().copied() == Some(element) {
+            stack.pop();
+        }
+    });
+    if invoke_connected
+        && with_state(|s| s.page.is_connected(node))
+        && let Ok(callback) = get_prop_named(vm, host, element, "connectedCallback")
+        && is_callable(vm, callback)
+    {
+        let _ = vm.call_value(callback, element, &[], host);
+    }
+}
+
+pub(crate) fn maybe_upgrade_custom_element(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    node: wave_dom::NodeId,
+    tag: &str,
+) {
+    if !tag.contains('-') {
+        return;
+    }
+    let Some(ctor) = with_state(|s| s.custom_elements.get(tag).copied()) else {
+        return;
+    };
+    let Ok(prototype) = get_prop_named(vm, host, ctor, "prototype") else {
+        return;
+    };
+    if prototype.is_object() {
+        upgrade_element_with_ctor(vm, host, node, ctor, prototype, false);
+    }
+}
+
 pub(super) fn custom_elements_define(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -670,9 +796,21 @@ pub(super) fn custom_elements_define(
 ) -> Result<Value, JsError> {
     let name = arg_string(vm, host, args, 0)?;
     let ctor = arg(args, 1);
+    if !is_callable(vm, ctor) {
+        return Err(type_error("parameter 2 is not of type 'Function'"));
+    }
+    let prototype = get_prop_named(vm, host, ctor, "prototype")?;
+    let root = with_state(|s| s.page.document_root());
+    let nodes = with_state(|s| s.page.get_elements_by_tag_name(root, &name));
     with_state_mut(|s| {
         s.custom_elements.insert(name, ctor);
     });
+    if !prototype.is_object() {
+        return Ok(Value::UNDEFINED);
+    }
+    for node in nodes {
+        upgrade_element_with_ctor(vm, host, node, ctor, prototype, true);
+    }
     Ok(Value::UNDEFINED)
 }
 

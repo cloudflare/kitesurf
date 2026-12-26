@@ -67,6 +67,9 @@ pub(super) fn doc_create_element(
     if is_xml {
         let proto = with_state(|s| s.protos.element);
         set_reflector_proto(vm, val, proto);
+    } else if !detached {
+        let lower = raw.to_ascii_lowercase();
+        crate::web_apis::maybe_upgrade_custom_element(vm, host, node, &lower);
     }
     if detached {
         set_internal(vm, host, val, "__ks_owner_document", this);

@@ -19,8 +19,8 @@ use super::font_feature_values::{
     js_ffv_swash_get, js_namespace_prefix_get, js_namespace_uri_get,
 };
 use super::helpers::{
-    alloc_ordinary, get_symbol_property, global_ctor_proto, install_symbol_data,
-    install_symbol_method,
+    alloc_ordinary, arg_i32, get_prop_named, get_symbol_property, global_ctor_proto,
+    install_symbol_data, install_symbol_method,
 };
 use super::rule_methods::{
     js_condition_text_get, js_condition_text_set, js_container_name_get, js_container_query_get,
@@ -683,4 +683,66 @@ pub(super) fn install_cssom_extensions(
         rule_list_proto,
         js_illegal_constructor,
     );
+
+    // StyleSheetList.
+    let sheet_list_proto = alloc_ordinary(vm, object_proto);
+    install_method(vm, host, sheet_list_proto, "item", js_style_sheet_list_item);
+    let sheet_list_tag = intern_js_str(vm, "StyleSheetList");
+    install_symbol_data(
+        vm,
+        host,
+        sheet_list_proto,
+        "toStringTag",
+        sheet_list_tag,
+        false,
+    );
+    install_ctor(
+        vm,
+        host,
+        "StyleSheetList",
+        sheet_list_proto,
+        js_illegal_constructor,
+    );
+}
+
+fn js_style_sheet_list_item(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this
+        .as_object()
+        .ok_or_else(|| type_error("Illegal invocation"))?;
+    let index = arg_i32(vm, args, 0, 0);
+    if index < 0 {
+        return Ok(Value::NULL);
+    }
+    match get_prop_named(vm, host, Value::from_object(obj), &index.to_string()) {
+        Ok(value) if !value.is_undefined() => Ok(value),
+        _ => Ok(Value::NULL),
+    }
+}
+
+pub(super) fn create_style_sheet_list(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    items: &[Value],
+) -> Value {
+    let proto = global_ctor_proto(vm, host, "StyleSheetList").or(vm.intrinsics.object_proto);
+    let obj = alloc_ordinary(vm, proto);
+    for (index, item) in items.iter().enumerate() {
+        install_data(vm, host, obj, &index.to_string(), *item, false, true, true);
+    }
+    install_data(
+        vm,
+        host,
+        obj,
+        "length",
+        Value::from_i32(items.len() as i32),
+        false,
+        false,
+        true,
+    );
+    Value::from_object(obj)
 }

@@ -18,10 +18,10 @@ use crate::state::{
 
 use super::helpers::{
     arg, arg_string, array_len, bool_val, define_hidden, define_hidden_str, define_prop,
-    define_str_prop, get_hidden, get_prop_bool, get_prop_named, get_prop_str, global_object_id,
-    global_value, json_parse, json_stringify, new_object_with_proto, promise_reject,
-    promise_resolve, proto_of_global, str_value, this_obj, to_bool, value_to_number,
-    value_to_string,
+    define_str_prop, get_global_prop, get_hidden, get_prop_bool, get_prop_named, get_prop_str,
+    global_object_id, global_value, json_parse, json_stringify, new_object_with_proto,
+    promise_reject, promise_resolve, proto_of_global, str_value, this_obj, to_bool,
+    value_to_number, value_to_string,
 };
 use super::encoding::make_uint8_array;
 use super::headers::{
@@ -191,6 +191,78 @@ fn response_type_for(resolved: &str, page_origin: &str, mode: &str) -> &'static 
         return "basic";
     }
     if mode == "no-cors" { "opaque" } else { "cors" }
+}
+
+fn resolve_referrer(
+    page_url: &str,
+    target_url: &str,
+    referrer: &str,
+    policy: &str,
+) -> Option<String> {
+    if referrer == "no-referrer" || referrer.is_empty() {
+        return None;
+    }
+    let page = Url::parse(page_url).ok()?;
+    let mut source = if referrer == "about:client" {
+        page
+    } else {
+        page.join(referrer).ok()?
+    };
+    let target = Url::parse(target_url).ok()?;
+    if !matches!(source.scheme(), "http" | "https") {
+        return None;
+    }
+    let _ = source.set_username("");
+    let _ = source.set_password(None);
+    source.set_fragment(None);
+    let origin = source.origin().ascii_serialization();
+    let target_origin = target.origin().ascii_serialization();
+    let same_origin = origin != "null" && origin == target_origin;
+    let downgrade = source.scheme() == "https" && target.scheme() == "http";
+    let full = source.to_string();
+    let normalized = policy.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "no-referrer" => None,
+        "no-referrer-when-downgrade" => {
+            if downgrade {
+                None
+            } else {
+                Some(full)
+            }
+        }
+        "same-origin" => {
+            if same_origin {
+                Some(full)
+            } else {
+                None
+            }
+        }
+        "origin" => Some(origin),
+        "strict-origin" => {
+            if downgrade {
+                None
+            } else {
+                Some(origin)
+            }
+        }
+        "origin-when-cross-origin" => {
+            if same_origin {
+                Some(full)
+            } else {
+                Some(origin)
+            }
+        }
+        "unsafe-url" => Some(full),
+        _ => {
+            if same_origin {
+                Some(full)
+            } else if downgrade {
+                None
+            } else {
+                Some(origin)
+            }
+        }
+    }
 }
 
 fn headers_content_type(
@@ -740,7 +812,8 @@ pub(super) fn request_clone(
 pub(super) fn install_request(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let proto = make_proto(vm, None);
     with_state_mut(|s| s.protos.request = Some(proto));
-    install_ctor(vm, host, "Request", proto, request_ctor);
+    let ctor = install_ctor(vm, host, "Request", proto, request_ctor);
+    define_str_prop(vm, host, ctor, "name", "Request");
     install_method(vm, host, proto, "text", request_text);
     install_method(vm, host, proto, "json", request_json);
     install_method(vm, host, proto, "arrayBuffer", request_array_buffer);
@@ -930,7 +1003,7 @@ fn body_stream_value(
     if !bytes.is_object() {
         bytes = bytes_to_js_array(vm, host, &[]);
     }
-    let maker = global_value(vm, "__ks_makeByteStream");
+    let maker = get_global_prop(vm, host, "__ks_makeByteStream")?;
     if !is_callable(vm, maker) {
         return Ok(Value::NULL);
     }
@@ -1434,6 +1507,28 @@ if(errored){throw errorValue;}
 while(queue.length>0){appendChunk(out,queue.shift());}
 }finally{locked=false;}
 return out;}});
+self.tee=function(){if(locked){throw new TypeError("ReadableStream is locked");}
+var chunks=[];var guard=0;
+while(!closed&&!errored&&guard<65536){
+if(queue.length>0){chunks.push(queue.shift());continue;}
+if(typeof src.pull!=="function"){break;}
+try{src.pull(controller);}catch(e){errored=true;errorValue=e;}
+guard+=1;
+if(queue.length===0&&!closed&&!errored){break;}}
+while(queue.length>0){chunks.push(queue.shift());}
+var failed=errored;var failure=errorValue;locked=true;
+function branch(){return new ReadableStream({start:function(c){
+for(var i=0;i<chunks.length;i++){c.enqueue(chunks[i]);}
+if(failed){c.error(failure);}else{c.close();}}});}
+return [branch(),branch()];};
+self.pipeTo=function(dest){
+var reader=self.getReader();
+var writer=dest&&typeof dest.getWriter==="function"?dest.getWriter():null;
+function pump(){return reader.read().then(function(r){
+if(r.done){return writer?Promise.resolve(writer.close()):undefined;}
+if(!writer){return pump();}
+return Promise.resolve(writer.write(r.value)).then(pump);});}
+return pump();};
 Object.defineProperty(self,"locked",{get:function(){return locked;}});
 }
 g.ReadableStream=ReadableStream;
@@ -1493,9 +1588,15 @@ fn fetch_finalize_response(
         return Ok(response);
     };
     let response_type = arg_string(vm, host, args, 1)?;
-    let url = arg_string(vm, host, args, 2)?;
+    let fallback_url = arg_string(vm, host, args, 2)?;
     let credentials_include = to_bool(vm, arg(args, 3));
     let method = arg_string(vm, host, args, 4)?;
+    let existing_url = get_prop_str(vm, host, response, "url");
+    let url = if existing_url.is_empty() {
+        fallback_url
+    } else {
+        clean_url(&existing_url).to_owned()
+    };
     define_str_prop(vm, host, obj, "url", &url);
     define_str_prop(vm, host, obj, "type", &response_type);
     if response_type == "opaque" {
@@ -1521,6 +1622,7 @@ pub(super) fn install_response(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let proto = make_proto(vm, None);
     with_state_mut(|s| s.protos.response = Some(proto));
     let ctor = install_ctor(vm, host, "Response", proto, response_ctor);
+    define_str_prop(vm, host, ctor, "name", "Response");
     install_method(vm, host, proto, "text", response_text);
     install_method(vm, host, proto, "json", response_json);
     install_method(vm, host, proto, "arrayBuffer", response_array_buffer);
@@ -1682,8 +1784,8 @@ fn wrap_async_fetch_promise(
     credentials_include: bool,
     method: &str,
 ) -> Result<Value, JsError> {
-    let helper = global_value(vm, "__ks_fetch_then");
-    let finalize = global_value(vm, "__ks_fetch_finalize");
+    let helper = get_global_prop(vm, host, "__ks_fetch_then")?;
+    let finalize = get_global_prop(vm, host, "__ks_fetch_finalize")?;
     if !is_callable(vm, helper) || !is_callable(vm, finalize) {
         return Ok(promise);
     }
@@ -1712,6 +1814,8 @@ pub(super) fn fetch_native(
     let mut mode = "cors".to_owned();
     let mut redirect = "follow".to_owned();
     let mut referrer = String::new();
+    let mut referrer_policy = String::new();
+    let mut referrer_given = false;
     let mut input_has_body = false;
     if let Some(id) = input.as_object() {
         let is_req = get_hidden(vm, host, id, "__ks_req")
@@ -1737,6 +1841,11 @@ pub(super) fn fetch_native(
                 redirect = r.to_lowercase();
             }
             referrer = get_prop_str(vm, host, input, "referrer");
+            referrer_given = !referrer.is_empty();
+            let rp = get_prop_str(vm, host, input, "referrerPolicy");
+            if !rp.is_empty() {
+                referrer_policy = rp;
+            }
         } else {
             raw_url = value_to_string(vm, host, input)?;
         }
@@ -1760,6 +1869,10 @@ pub(super) fn fetch_native(
         }
         if let Some(v) = fetch_init_string(vm, host, init, "referrer") {
             referrer = v;
+            referrer_given = true;
+        }
+        if let Some(v) = fetch_init_string(vm, host, init, "referrerPolicy") {
+            referrer_policy = v;
         }
         if let Ok(signal) = get_prop_named(vm, host, init, "signal")
             && signal.is_object()
@@ -1792,10 +1905,24 @@ pub(super) fn fetch_native(
     let mode_header = if mode == "no-cors" { "no-cors" } else { "cors" };
     headers.push(("x-kitesurf-mode".to_owned(), mode_header.to_owned()));
     headers.push(("x-kitesurf-redirect".to_owned(), redirect));
-    if !referrer.is_empty() && referrer != "about:client" {
-        headers.push(("x-kitesurf-referrer".to_owned(), referrer));
+    let (page_origin, page_url) =
+        with_state(|s| (s.url.origin().ascii_serialization(), s.url.to_string()));
+    let client_referrer = referrer == "about:client" || (referrer.is_empty() && !referrer_given);
+    let policy_lower = referrer_policy.trim().to_ascii_lowercase();
+    let engine_default_policy = matches!(
+        policy_lower.as_str(),
+        "" | "origin-when-cross-origin" | "strict-origin-when-cross-origin"
+    );
+    if !(client_referrer && engine_default_policy) {
+        let effective_ref = if client_referrer {
+            "about:client"
+        } else {
+            referrer.as_str()
+        };
+        let value = resolve_referrer(&page_url, &resolved, effective_ref, &referrer_policy)
+            .unwrap_or_else(|| "no-referrer".to_owned());
+        headers.push(("x-kitesurf-referrer".to_owned(), value));
     }
-    let page_origin = with_state(|s| s.url.origin().ascii_serialization());
     let cross_origin = cross_origin_url(&resolved, &page_origin);
     if !page_origin.is_empty()
         && page_origin != "null"

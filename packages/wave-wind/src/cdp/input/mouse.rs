@@ -8,6 +8,8 @@ use std::rc::Rc;
 
 use markup5ever::LocalName;
 use wave_dom::NodeId;
+use wave_dom::flat_tree::flat_parent;
+use wave_layout::geometry::PhysicalPoint;
 use wind::value::Value;
 use wind::vm::Vm;
 
@@ -19,18 +21,112 @@ use super::super::dispatch::{opt_bool, opt_f64, opt_i64, opt_str, require_str};
 use super::super::dom::{client_rect_for_node, local_name_string};
 use super::super::json::{CdpError, CdpResult, Json};
 use super::caret::utf16_len;
-use super::focus::{focus_element, label_activation_target};
+use super::focus::focus_element;
 use super::{
     MouseEventData, NavOutcome, activate_submit_click, attr_text, dispatch_simple_event,
     ensure_inline_handlers_for_event, input_type_of, is_disabled, is_text_input_type,
     set_event_bool, set_event_int, set_event_num, set_event_str, set_modifier_keys,
 };
 
+fn tree_root(page: &WavePage, node: NodeId) -> NodeId {
+    let mut cur = node;
+    while let Some(parent) = page.parent_node(cur) {
+        if page.node_type(parent) == 11 {
+            return parent;
+        }
+        cur = parent;
+    }
+    cur
+}
+
+fn labelable_control(page: &WavePage, node: NodeId) -> bool {
+    if page.node_type(node) != 1 {
+        return false;
+    }
+    match local_name_string(page, node).as_str() {
+        "input" => input_type_of(page, node) != "hidden",
+        "button" | "select" | "textarea" | "meter" | "output" | "progress" => true,
+        _ => false,
+    }
+}
+
+fn label_control_for(page: &WavePage, label: NodeId) -> Option<NodeId> {
+    if let Some((_, raw_for)) = page.get_attribute(label, &LocalName::from("for")) {
+        let id = raw_for.trim();
+        if id.is_empty() {
+            return None;
+        }
+        let root = tree_root(page, label);
+        return page
+            .get_elements_by_tag_name(root, "*")
+            .into_iter()
+            .find(|&node| {
+                node != label
+                    && page
+                        .get_attribute(node, &LocalName::from("id"))
+                        .is_some_and(|(_, value)| value == id)
+                    && labelable_control(page, node)
+            });
+    }
+    page.get_elements_by_tag_name(label, "*")
+        .into_iter()
+        .find(|&node| labelable_control(page, node))
+}
+
+fn is_interactive_control(page: &WavePage, node: NodeId) -> bool {
+    matches!(
+        local_name_string(page, node).as_str(),
+        "input"
+            | "button"
+            | "select"
+            | "textarea"
+            | "a"
+            | "option"
+            | "meter"
+            | "output"
+            | "progress"
+    )
+}
+
+fn label_activation_target(page: &WavePage, target: NodeId) -> Option<NodeId> {
+    if is_interactive_control(page, target) {
+        return None;
+    }
+    let mut label = None;
+    let mut current = Some(target);
+    while let Some(node) = current {
+        if page.node_type(node) == 1 && local_name_string(page, node) == "label" {
+            label = Some(node);
+            break;
+        }
+        current = page.parent_node(node);
+    }
+    let control = label_control_for(page, label?)?;
+    (!is_disabled(page, control)).then_some(control)
+}
+
 fn hit_test_node(page: &mut WavePage, x: f64, y: f64) -> NodeId {
-    if let Some(mut node) = page.element_from_point(x as f32, y as f32) {
+    page.doc.flush_slot_assignments();
+    page.ensure_layout();
+    let hits = page.layout.hit_test_stack(PhysicalPoint {
+        x: x as f32,
+        y: y as f32,
+    });
+    for hit in hits {
+        let Some(start) = hit.node_id else {
+            continue;
+        };
+        let mut node = start;
         loop {
             if page.node_type(node) == 1 {
-                if local_name_string(page, node) == "svg"
+                let tag = local_name_string(page, node);
+                if tag == "slot"
+                    && let Some(parent) = flat_parent(&page.doc, node)
+                {
+                    node = parent;
+                    continue;
+                }
+                if tag == "svg"
                     && page.namespace(node).is_some_and(|ns| ns.is_svg())
                     && let Some(child) =
                         super::super::dom::svg_descendant_at_point(page, node, x as f32, y as f32)
@@ -39,7 +135,7 @@ fn hit_test_node(page: &mut WavePage, x: f64, y: f64) -> NodeId {
                 }
                 return node;
             }
-            match page.parent_node(node) {
+            match flat_parent(&page.doc, node).or_else(|| page.parent_node(node)) {
                 Some(parent) => node = parent,
                 None => break,
             }
@@ -287,7 +383,7 @@ fn uncheck_radio_group(host: &mut WaveWindHost, target: NodeId) {
 }
 
 fn uncheck_other_radios(page: &mut WavePage, target: NodeId, name: &str) {
-    let root = page.get_root_node(target);
+    let root = tree_root(page, target);
     for other in page.get_elements_by_tag_name(root, "input") {
         if other != target && radio_matches(page, other, name) {
             page.set_input_checked(other, false);

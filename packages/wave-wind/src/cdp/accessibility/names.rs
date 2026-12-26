@@ -6,12 +6,23 @@
 
 use wave_dom::NodeId;
 
-use crate::traits::{WaveDocument, WaveElement, WaveNode};
+use crate::traits::{WaveElement, WaveNode, WavePage};
 
 use super::roles::{input_type, role_attribute};
 use super::{
     Builder, attr, collapse, hidden_by_closed_details, is_skipped_tag, js_trim, split_js_ws, tag_of,
 };
+
+fn tree_root(page: &WavePage, node: NodeId) -> NodeId {
+    let mut cur = node;
+    while let Some(parent) = page.parent_node(cur) {
+        if page.node_type(parent) == 11 {
+            return parent;
+        }
+        cur = parent;
+    }
+    cur
+}
 
 impl Builder<'_> {
     pub(super) fn text_from_subtree(&self, node: NodeId, exclude: Option<NodeId>) -> String {
@@ -75,10 +86,17 @@ impl Builder<'_> {
         }
     }
 
-    fn referenced_text(&self, value: &str) -> String {
+    fn referenced_text(&self, value: &str, scope: NodeId) -> String {
+        let root = tree_root(self.page, scope);
+        let elements = self.page.get_elements_by_tag_name(root, "*");
         let parts: Vec<String> = split_js_ws(value)
             .into_iter()
-            .filter_map(|id| self.page.get_element_by_id(id))
+            .filter_map(|id| {
+                elements
+                    .iter()
+                    .copied()
+                    .find(|&node| attr(self.page, node, "id").as_deref() == Some(id))
+            })
             .map(|id| self.text_from_subtree(id, None))
             .collect();
         js_trim(&parts.join(" ")).to_owned()
@@ -113,7 +131,7 @@ impl Builder<'_> {
 
     fn labelledby_name(&self, node: NodeId) -> Option<String> {
         let ids = attr(self.page, node, "aria-labelledby").filter(|value| !value.is_empty())?;
-        let text = self.referenced_text(&ids);
+        let text = self.referenced_text(&ids, node);
         (!text.is_empty()).then_some(text)
     }
 
@@ -205,7 +223,7 @@ impl Builder<'_> {
             if id.is_empty() {
                 return None;
             }
-            let root = self.page.get_root_node(label);
+            let root = tree_root(self.page, label);
             return self
                 .page
                 .get_elements_by_tag_name(root, "*")
@@ -297,7 +315,7 @@ impl Builder<'_> {
 
     pub(super) fn description(&self, node: NodeId) -> String {
         if let Some(value) = attr(self.page, node, "aria-describedby").filter(|v| !v.is_empty()) {
-            let text = self.referenced_text(&value);
+            let text = self.referenced_text(&value, node);
             if !text.is_empty() {
                 return text;
             }

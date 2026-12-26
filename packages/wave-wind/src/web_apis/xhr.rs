@@ -10,15 +10,15 @@ use wind::value::{ObjectId, Value};
 use wind::vm::Vm;
 
 use crate::state::{
-    PendingXhr, install_accessor, install_ctor, install_data, install_method, make_js_array,
-    make_proto, with_state, with_state_mut,
+    FetchResponse, PendingXhr, install_accessor, install_ctor, install_data, install_method,
+    make_js_array, make_proto, with_state, with_state_mut,
 };
 
 use super::helpers::{
     arg, arg_string, bool_val, define_hidden, define_hidden_str, define_prop, define_str_prop,
     get_hidden, get_hidden_string, get_prop_bool, get_prop_named, global_value, json_parse,
     new_object_with_proto, proto_of_global, registry_get, registry_set, set_hidden, set_prop_named,
-    str_value, this_obj, to_bool, value_to_string,
+    str_value, this_obj, to_bool, value_to_number, value_to_string,
 };
 use super::event_init::create_event_obj;
 use super::event_dispatch::dispatch_object_event;
@@ -29,7 +29,7 @@ use super::headers::{
     bytes_to_js_array, get_hidden_string_array, js_array_to_bytes, set_hidden_string_array,
 };
 use super::fetch::{body_value_parts, set_header_if_missing, status_text_for};
-use super::blob::new_blob_object;
+use super::blob::{blob_url_lookup, new_blob_object};
 
 // XMLHttpRequest
 
@@ -289,7 +289,11 @@ fn xhr_apply_fields(
     let response_type = xhr_response_type(vm, host, obj);
     let label = charset_from_content_type(&content_type);
     let text = match response_type.as_str() {
-        "" | "text" | "json" => decode_text(vm, host, reply.body, label.as_deref()),
+        "" | "text" => decode_text(vm, host, reply.body, label.as_deref()),
+        "json" => {
+            let raw = String::from_utf8_lossy(reply.body);
+            raw.strip_prefix('\u{FEFF}').unwrap_or(&raw).to_owned()
+        }
         _ => String::new(),
     };
     match response_type.as_str() {
@@ -340,6 +344,11 @@ fn xhr_apply_fields(
         flat.push(v.clone());
     }
     set_hidden_string_array(vm, host, obj, "__ks_resp_headers", &flat)?;
+    set_hidden(vm, host, obj, "__ks_done", Value::TRUE)?;
+    let _ = set_prop_named(vm, host, this, "readyState", Value::from_i32(2));
+    xhr_dispatch(vm, host, obj, "readystatechange");
+    let _ = set_prop_named(vm, host, this, "readyState", Value::from_i32(3));
+    xhr_dispatch(vm, host, obj, "readystatechange");
     let _ = set_prop_named(vm, host, this, "readyState", Value::from_i32(4));
     Ok(())
 }
@@ -405,12 +414,114 @@ pub(crate) fn xhr_deliver_async(
         let empty_bytes = make_js_array(vm, host, &[], None);
         set_hidden(vm, host, obj, "__ks_body_bytes", empty_bytes)?;
         reset_xml_cache(vm, host, obj);
+        set_hidden(vm, host, obj, "__ks_done", Value::TRUE)?;
         let _ = set_prop_named(vm, host, this, "readyState", Value::from_i32(4));
         xhr_dispatch(vm, host, obj, "readystatechange");
         xhr_dispatch(vm, host, obj, "error");
         xhr_dispatch(vm, host, obj, "loadend");
     }
     Ok(())
+}
+
+fn percent_decode_bytes(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (hi, lo) {
+                out.push((hi * 16 + lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        if bytes[i] < 0x80 {
+            out.push(bytes[i]);
+            i += 1;
+        } else {
+            let ch = text[i..].chars().next().unwrap_or('\u{FFFD}');
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn xhr_local_response(url: &str) -> Option<FetchResponse> {
+    let lower = url.get(..5).unwrap_or("").to_ascii_lowercase();
+    if lower == "data:" {
+        let rest = &url[5..];
+        let (meta, payload) = rest.split_once(',')?;
+        let meta_lower = meta.to_ascii_lowercase();
+        let decoded = percent_decode_bytes(payload);
+        let bytes = if meta_lower.ends_with(";base64") {
+            let text = String::from_utf8_lossy(&decoded);
+            crate::state::base64_decode(&text)
+        } else {
+            decoded
+        };
+        let content_type = if meta.is_empty() {
+            "text/plain;charset=US-ASCII".to_owned()
+        } else {
+            meta.to_owned()
+        };
+        return Some(FetchResponse {
+            status: 200,
+            content_type,
+            body: bytes,
+        });
+    }
+    if url.starts_with("blob:") {
+        let (content_type, bytes) = blob_url_lookup(url)?;
+        return Some(FetchResponse {
+            status: 200,
+            content_type,
+            body: bytes,
+        });
+    }
+    None
+}
+
+fn xhr_timeout_callback(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let Some(obj) = arg(args, 0).as_object() else {
+        return Ok(Value::UNDEFINED);
+    };
+    let this = Value::from_object(obj);
+    let done = get_hidden(vm, host, obj, "__ks_done")
+        .map(|value| to_bool(vm, value))
+        .unwrap_or(false);
+    let aborted = get_hidden(vm, host, obj, "__ks_aborted")
+        .map(|value| to_bool(vm, value))
+        .unwrap_or(false);
+    if done || aborted {
+        return Ok(Value::UNDEFINED);
+    }
+    set_hidden(vm, host, obj, "__ks_done", Value::TRUE)?;
+    set_hidden(vm, host, obj, "__ks_aborted", Value::TRUE)?;
+    set_hidden(vm, host, obj, "__ks_sent", Value::FALSE)?;
+    let _ = set_prop_named(vm, host, this, "status", Value::from_u32(0));
+    let empty = str_value(vm, "");
+    let _ = set_prop_named(vm, host, this, "statusText", empty);
+    let _ = set_prop_named(vm, host, this, "responseURL", empty);
+    set_hidden(vm, host, obj, "__ks_response_text", empty)?;
+    set_hidden(vm, host, obj, "__ks_response", Value::NULL)?;
+    set_hidden(vm, host, obj, "__ks_content_type", empty)?;
+    let empty_bytes = make_js_array(vm, host, &[], None);
+    set_hidden(vm, host, obj, "__ks_body_bytes", empty_bytes)?;
+    reset_xml_cache(vm, host, obj);
+    let _ = set_prop_named(vm, host, this, "readyState", Value::from_i32(4));
+    xhr_dispatch(vm, host, obj, "readystatechange");
+    xhr_dispatch(vm, host, obj, "timeout");
+    xhr_dispatch(vm, host, obj, "loadend");
+    Ok(Value::UNDEFINED)
 }
 
 pub(super) fn xhr_finish_object(
@@ -430,7 +541,11 @@ pub(super) fn xhr_finish_object(
             .map(|u| u.to_string())
             .unwrap_or_else(|| url.clone())
     });
-    let response = with_state_mut(|s| s.fetch_resource(&method, &resolved));
+    let response = if let Some(local) = xhr_local_response(&resolved) {
+        Some(local)
+    } else {
+        with_state_mut(|s| s.fetch_resource(&method, &resolved))
+    };
     xhr_apply_response(vm, host, obj, response, &resolved)?;
     xhr_dispatch(vm, host, obj, "readystatechange");
     xhr_dispatch(vm, host, obj, "load");
@@ -490,6 +605,7 @@ pub(super) fn xhr_ctor(
     define_hidden_str(vm, host, obj, "__ks_url", "");
     define_hidden(vm, host, obj, "__ks_async", Value::TRUE);
     define_hidden(vm, host, obj, "__ks_aborted", Value::FALSE);
+    define_hidden(vm, host, obj, "__ks_done", Value::FALSE);
     let __req_headers = make_js_array(vm, host, &[], None);
     define_hidden(vm, host, obj, "__ks_req_headers", __req_headers);
     let __resp_headers = make_js_array(vm, host, &[], None);
@@ -528,6 +644,7 @@ pub(super) fn xhr_open(
     set_hidden(vm, host, obj, "__ks_url", url_val)?;
     set_hidden(vm, host, obj, "__ks_async", bool_val(is_async))?;
     set_hidden(vm, host, obj, "__ks_aborted", Value::FALSE)?;
+    set_hidden(vm, host, obj, "__ks_done", Value::FALSE)?;
     set_hidden(vm, host, obj, "__ks_sent", Value::FALSE)?;
     let empty_headers = make_js_array(vm, host, &[], None);
     set_hidden(vm, host, obj, "__ks_req_headers", empty_headers)?;
@@ -581,6 +698,9 @@ fn xhr_try_queue_async(
     });
     let eligible = with_state(|s| {
         if !s.async_fetch_enabled || s.fetch_hook.is_some() {
+            return false;
+        }
+        if resolved.starts_with("data:") || resolved.starts_with("blob:") {
             return false;
         }
         if s.preloaded_resources.contains_key(&resolved) {
@@ -675,6 +795,15 @@ pub(super) fn xhr_send(
         to_bool(vm, __v)
     };
     if is_async {
+        let timeout_ms = get_prop_named(vm, host, this, "timeout")
+            .ok()
+            .and_then(|value| value_to_number(vm, host, value).ok())
+            .unwrap_or(0.0);
+        if timeout_ms > 0.0
+            && let Ok(callback) = registry_get(vm, host, "xhrTimeout")
+        {
+            let _ = timer_schedule(vm, timeout_ms, None, callback, vec![this], false);
+        }
         if xhr_try_queue_async(vm, host, obj, this, args)? {
             return Ok(Value::UNDEFINED);
         }
@@ -956,4 +1085,9 @@ pub(super) fn install_xhr(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         vm.register_native(__a, xhr_finish_callback)
     };
     let _ = registry_set(vm, host, "xhrFinish", finish);
+    let timeout = {
+        let __a = vm.intern("__ks_xhrTimeout");
+        vm.register_native(__a, xhr_timeout_callback)
+    };
+    let _ = registry_set(vm, host, "xhrTimeout", timeout);
 }

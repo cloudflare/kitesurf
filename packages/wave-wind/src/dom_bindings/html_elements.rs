@@ -12,14 +12,14 @@ use wind::host::HostHooks;
 use wind::value::Value;
 use wind::vm::Vm;
 use crate::state::{HostObjData, alloc_host_with_proto, make_js_array, with_state, with_state_mut};
-use crate::traits::{WaveDocument, WaveNode};
+use crate::traits::{WaveDocument, WaveElement, WaveNode};
 use crate::wind_interface;
 
 use super::document::script_supports;
 use super::helpers::{
     arg, arg_bool, arg_i32, arg_str, arg_u32, attr_reflect_get, attr_string, ctor_illegal,
-    element_tag, get_internal, get_prop_bool, node_children, resolve_url_attr, resolved_promise,
-    set_attr_raw, set_internal, str_of, str_value, this_node, wrap_node,
+    element_tag, get_internal, get_prop_bool, node_children, remove_attr_raw, resolve_url_attr,
+    resolved_promise, set_attr_raw, set_internal, str_of, str_value, this_node, wrap_node,
 };
 use super::iframe::{link_sizes_get, link_sizes_set, output_html_for_get, output_html_for_set};
 use super::named_props::sync_named_after_attr;
@@ -142,7 +142,7 @@ pub(super) fn link_disabled_get(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    let disabled = with_state_mut(|s| s.page.doc.stylesheet_disabled(node)).unwrap_or(false);
+    let disabled = with_state(|s| s.page.has_attribute(node, &LocalName::from("disabled")));
     Ok(if disabled { Value::TRUE } else { Value::FALSE })
 }
 pub(super) fn link_disabled_set(
@@ -153,10 +153,23 @@ pub(super) fn link_disabled_set(
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
     let disabled = arg_bool(vm, args, 0);
-    with_state_mut(|s| {
-        s.page.doc.set_stylesheet_disabled(node, disabled);
-        s.page.mark_mutated();
-    });
+    let has_attr = with_state(|s| s.page.has_attribute(node, &LocalName::from("disabled")));
+    if disabled {
+        if !has_attr {
+            set_attr_raw(vm, node, "disabled", "");
+        }
+        with_state_mut(|s| {
+            s.page.doc.set_stylesheet_disabled(node, true);
+            s.page.mark_mutated();
+        });
+    } else if has_attr {
+        remove_attr_raw(vm, node, "disabled");
+        with_state_mut(|s| {
+            s.page.doc.note_enabled_link(node);
+            s.page.doc.set_stylesheet_disabled(node, false);
+            s.page.mark_mutated();
+        });
+    }
     Ok(Value::UNDEFINED)
 }
 pub(super) fn link_sheet_get(

@@ -12,7 +12,7 @@ use wind::host::{HostHooks, PropDesc};
 use wind::value::{ObjectId, Value};
 use wind::vm::Vm;
 
-use crate::state::{HostObjData, WaveWindState, make_js_array, type_error, with_state, with_state_mut};
+use crate::state::{HostObjData, WaveWindState, type_error, with_state, with_state_mut};
 use crate::strings::{intern_js_str, with_js_str};
 use crate::traits::{WaveDocument, WaveElement, WaveNode};
 
@@ -21,15 +21,16 @@ use super::helpers::{
     hidden_text, host_handle_of, install_hidden, is_truthy, registry_get, registry_set,
     throw_dom_exception,
 };
+use super::extensions::create_style_sheet_list;
 use super::rule_methods::update_sheet_rule_text;
 use super::rule_text::{
     after_at_keyword, at_keyword, at_rule_prelude, normalize_css_text, parse_css_url, rule_body,
     split_top_level_rules,
 };
 use super::rules::{
-    adopted_array_for_scope, link_explicit_enabled_key, node_sheet_key, read_js_array_values,
-    register_adopted_scope, replace_js_array_contents, scope_is_shadow, scope_key_for_node,
-    sheet_constructor_doc, sheet_is_constructed, sheet_meta_media_key, sync_adopted_style_sheets,
+    adopted_array_for_scope, node_sheet_key, read_js_array_values, register_adopted_scope,
+    replace_js_array_contents, scope_is_shadow, scope_key_for_node, sheet_constructor_doc,
+    sheet_is_constructed, sheet_meta_media_key, sync_adopted_style_sheets,
 };
 
 pub(super) fn media_entries(text: &str) -> Vec<String> {
@@ -376,8 +377,55 @@ pub(super) fn js_import_rule_style_sheet_get(
         })
     });
     let sheet = Value::from_object(alloc_host_obj(vm, h, proto));
+    let parent_sheet = get_hidden_value(vm, host, obj, "__ks_parent_sheet");
+    registry_set(vm, host, &format!("sheet_parent_{}", h.raw()), parent_sheet);
     install_hidden(vm, host, obj, "__ks_import_sheet", sheet);
     Ok(sheet)
+}
+
+fn sheet_handle_from_value(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+) -> Option<HostHandle> {
+    if let Some(h) = host_handle_of(vm, value) {
+        return Some(h);
+    }
+    let obj = value.as_object()?;
+    let raw = get_hidden_value(vm, host, obj, "__ks_sheet_h").as_i32()?;
+    (raw >= 0).then(|| HostHandle::new(raw as u32))
+}
+
+fn refresh_sheet_from_node(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+    node: NodeId,
+    is_style: bool,
+) {
+    let Some(h) = sheet_handle_from_value(vm, host, value) else {
+        return;
+    };
+    let rules = is_style.then(|| {
+        let css = with_state(|s| s.page.text_content(node));
+        split_top_level_rules(&css)
+    });
+    let disabled = with_state_mut(|s| s.page.doc.stylesheet_disabled(node));
+    with_state_mut(|s| {
+        if let Some(HostObjData::StyleSheet {
+            disabled: slot,
+            rules: slot_rules,
+            ..
+        }) = s.host_objs.get_mut(h)
+        {
+            if let Some(rules) = rules {
+                *slot_rules = rules;
+            }
+            if let Some(disabled) = disabled {
+                *slot = disabled;
+            }
+        }
+    });
 }
 
 fn sheet_for_node(
@@ -390,6 +438,7 @@ fn sheet_for_node(
     if let Some(value) = registry_get(vm, host, &key)
         && value.is_object()
     {
+        refresh_sheet_from_node(vm, host, value, node, is_style);
         return value;
     }
     let disabled = with_state_mut(|s| s.page.doc.stylesheet_disabled(node)).unwrap_or(false);
@@ -427,18 +476,21 @@ fn sheet_for_node(
             rules,
         })
     });
-    let value = Value::from_object(alloc_host_obj(vm, h, proto));
+    let obj = alloc_ordinary(vm, proto);
+    install_hidden(
+        vm,
+        host,
+        obj,
+        "__ks_sheet_h",
+        Value::from_i32(h.raw() as i32),
+    );
+    let value = Value::from_object(obj);
     registry_set(vm, host, &key, value);
     value
 }
 
-fn link_is_disabled(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, node: NodeId) -> bool {
-    let has_attr = with_state(|s| s.page.has_attribute(node, &LocalName::from("disabled")));
-    if !has_attr {
-        return false;
-    }
-    let explicit = registry_get(vm, host, &link_explicit_enabled_key(node)).is_some_and(is_truthy);
-    !explicit
+fn link_is_disabled(_vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, node: NodeId) -> bool {
+    with_state(|s| s.page.has_attribute(node, &LocalName::from("disabled")))
 }
 
 fn collect_style_sheet_items(
@@ -493,7 +545,7 @@ pub(super) fn js_document_style_sheets(
     let root = WaveWindState::unwrap_node(vm, this)
         .unwrap_or_else(|| with_state(|s| s.page.document_root()));
     let items = collect_style_sheet_items(vm, host, root);
-    Ok(make_js_array(vm, host, &items, None))
+    Ok(create_style_sheet_list(vm, host, &items))
 }
 
 pub(super) fn js_shadow_style_sheets(
@@ -503,10 +555,10 @@ pub(super) fn js_shadow_style_sheets(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let Some(root) = WaveWindState::unwrap_node(vm, this) else {
-        return Ok(make_js_array(vm, host, &[], None));
+        return Ok(create_style_sheet_list(vm, host, &[]));
     };
     let items = collect_style_sheet_items(vm, host, root);
-    Ok(make_js_array(vm, host, &items, None))
+    Ok(create_style_sheet_list(vm, host, &items))
 }
 
 pub(super) fn js_html_style_sheet_get(
@@ -602,7 +654,7 @@ pub(super) fn js_adopted_style_sheets_set(
     let items = read_js_array_values(vm, host, value);
     let target_doc = scope_owner_document_node(vm, node);
     for item in &items {
-        let Some(h) = host_handle_of(vm, *item) else {
+        let Some(h) = sheet_handle_from_value(vm, host, *item) else {
             return Err(type_error(
                 "adoptedStyleSheets requires CSSStyleSheet objects",
             ));

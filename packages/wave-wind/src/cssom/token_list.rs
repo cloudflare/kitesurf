@@ -320,20 +320,18 @@ fn js_token_list_replace(
     let old_token = arg_str(vm, args, 0);
     let new_token = arg_str(vm, args, 1);
     validate_replace_tokens(vm, host, &old_token, &new_token)?;
-    let tokens = token_list_read(node, attr);
+    let mut tokens = token_list_read(node, attr);
     let Some(position) = tokens.iter().position(|t| *t == old_token) else {
         return Ok(Value::FALSE);
     };
-    let insert_at = tokens[..position]
-        .iter()
-        .filter(|t| *t != &old_token && *t != &new_token)
-        .count();
-    let mut next: Vec<String> = tokens
-        .into_iter()
-        .filter(|t| t != &old_token && t != &new_token)
-        .collect();
-    next.insert(insert_at.min(next.len()), new_token);
-    token_list_update(node, attr, &next);
+    // `replace` moves `old_token` to `new_token` only when `new_token` is absent; an existing
+    // `new_token` keeps its earlier position and `old_token` is removed.
+    if tokens.iter().any(|t| t == &new_token) {
+        tokens.remove(position);
+    } else {
+        tokens[position] = new_token;
+    }
+    token_list_update(node, attr, &tokens);
     Ok(Value::TRUE)
 }
 

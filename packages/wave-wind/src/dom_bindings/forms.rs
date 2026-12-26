@@ -46,6 +46,17 @@ pub(super) fn nearest_form(vm: &mut Vm, node: NodeId) -> Option<NodeId> {
     None
 }
 
+fn tree_root(page: &WavePage, node: NodeId) -> NodeId {
+    let mut cur = node;
+    while let Some(parent) = page.parent_node(cur) {
+        if page.node_type(parent) == 11 {
+            return parent;
+        }
+        cur = parent;
+    }
+    cur
+}
+
 fn labelable_control(page: &WavePage, node: NodeId) -> bool {
     if page.node_type(node) != 1 {
         return false;
@@ -87,7 +98,7 @@ fn label_control_for(page: &WavePage, label: NodeId) -> Option<NodeId> {
         if id.is_empty() {
             return None;
         }
-        let root = page.get_root_node(label);
+        let root = tree_root(page, label);
         return page
             .get_elements_by_tag_name(root, "*")
             .into_iter()
@@ -107,7 +118,7 @@ fn label_matches(page: &WavePage, node: NodeId, label: NodeId, id: &str) -> bool
 pub(super) fn labels_for(_vm: &mut Vm, node: NodeId) -> Vec<NodeId> {
     with_state(|s| {
         let page = &s.page;
-        let root = page.get_root_node(node);
+        let root = tree_root(page, node);
         page.get_elements_by_tag_name(root, "label")
             .into_iter()
             .filter(|&label| label_control_for(page, label) == Some(node))
@@ -304,11 +315,14 @@ fn first_legend(vm: &Vm, fieldset: NodeId) -> Option<NodeId> {
 }
 
 fn fieldset_disabled(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, fieldset: NodeId) -> bool {
-    if attr_exists(vm, fieldset, "disabled") {
-        return true;
-    }
     let wrapped = wrap_node(vm, fieldset);
-    get_internal(vm, host, wrapped, "disabled").is_some_and(|v| bool_of(vm, v))
+    if let Ok(value) = get_prop(vm, host, wrapped, "disabled")
+        && !value.is_undefined()
+    {
+        return bool_of(vm, value);
+    }
+    attr_exists(vm, fieldset, "disabled")
+        || get_internal(vm, host, wrapped, "disabled").is_some_and(|v| bool_of(vm, v))
 }
 
 fn in_disabled_fieldset(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, node: NodeId) -> bool {
@@ -936,7 +950,7 @@ fn radio_group_missing(vm: &mut Vm, node: NodeId) -> bool {
         return false;
     }
     let form = nearest_form(vm, node);
-    let root = with_state(|s| s.page.document_root());
+    let root = with_state(|s| tree_root(&s.page, node));
     let inputs = with_state(|s| s.page.get_elements_by_tag_name(root, "input"));
     let mut any_required = false;
     let mut any_checked = false;

@@ -116,6 +116,103 @@ const MATCH_MEDIA_PATCH: &str = r#"(function () {
   return true;
 })()"#;
 
+const COMPAT_SCRIPT: &str = r#"(function () {
+  var g = globalThis;
+  function patchQuery(proto) {
+    if (!proto || proto.__ksQueryPatched) return;
+    var origAll = proto.querySelectorAll;
+    if (typeof origAll !== "function") return;
+    proto.__ksQueryPatched = true;
+    function inTemplate(node, scope) {
+      var p = node && node.parentNode;
+      while (p && p !== scope) {
+        if (p.nodeType === 1 && String(p.localName || p.tagName || "").toLowerCase() === "template")
+          return true;
+        p = p.parentNode;
+      }
+      return false;
+    }
+    proto.querySelectorAll = function (selector) {
+      var list = origAll.call(this, selector);
+      var out = [];
+      for (var i = 0; i < list.length; i++)
+        if (!inTemplate(list[i], this)) out.push(list[i]);
+      try {
+        var protoOut = Object.getPrototypeOf(list);
+        if (protoOut) Object.setPrototypeOf(out, protoOut);
+      } catch (e) {}
+      return out;
+    };
+    if (typeof proto.querySelector === "function") {
+      proto.querySelector = function (selector) {
+        var list = origAll.call(this, selector);
+        for (var i = 0; i < list.length; i++)
+          if (!inTemplate(list[i], this)) return list[i];
+        return null;
+      };
+    }
+  }
+  try {
+    patchQuery(g.Document && g.Document.prototype);
+    patchQuery(g.Element && g.Element.prototype);
+    patchQuery(g.DocumentFragment && g.DocumentFragment.prototype);
+    patchQuery(g.ShadowRoot && g.ShadowRoot.prototype);
+  } catch (e) {}
+  function wrapBuiltins(b) {
+    if (!b || typeof b.setTimeout !== "function" || b.__ksCompat) return b;
+    var origSet = b.setTimeout;
+    var origClear = typeof b.clearTimeout === "function" ? b.clearTimeout : null;
+    var tokens = {};
+    var seq = 0;
+    b.__ksCompat = true;
+    b.setTimeout = function (fn, delay) {
+      var ms = Number(delay) || 0;
+      var ready = !g.document || g.document.readyState === "complete";
+      if (typeof fn !== "function" || ms <= 1000 || !ready) return origSet.apply(null, arguments);
+      var id = -(++seq);
+      var token = { cancelled: false, timer: 0, remaining: ms, fn: fn, args: [] };
+      for (var i = 2; i < arguments.length; i++) token.args.push(arguments[i]);
+      tokens[id] = token;
+      var step = function () {
+        if (token.cancelled) return;
+        token.remaining -= 1000;
+        if (token.remaining <= 0) {
+          delete tokens[id];
+          token.fn.apply(g, token.args);
+        } else {
+          token.timer = origSet(step, 1000);
+        }
+      };
+      token.timer = origSet(step, 1000);
+      return id;
+    };
+    b.clearTimeout = function (id) {
+      var token = tokens[id];
+      if (token) {
+        token.cancelled = true;
+        if (origClear && token.timer) origClear(token.timer);
+        delete tokens[id];
+        return;
+      }
+      if (origClear) origClear(id);
+    };
+    return b;
+  }
+  try {
+    var current = g.builtins;
+    var wrapped = wrapBuiltins(current);
+    Object.defineProperty(g, "builtins", {
+      configurable: true,
+      enumerable: true,
+      get: function () { return wrapped; },
+      set: function (v) { wrapped = wrapBuiltins(v); },
+    });
+    if (wrapped !== current) g.builtins = wrapped;
+  } catch (e) {
+    try { if (g.builtins) wrapBuiltins(g.builtins); } catch (e2) {}
+  }
+})()"#;
+
 fn page_tag(page: &WavePage, node: NodeId) -> String {
     page.local_name(node)
         .map(|name| {
@@ -123,6 +220,17 @@ fn page_tag(page: &WavePage, node: NodeId) -> String {
             s.to_ascii_lowercase()
         })
         .unwrap_or_default()
+}
+
+fn tree_root(page: &WavePage, node: NodeId) -> NodeId {
+    let mut cur = node;
+    while let Some(parent) = page.parent_node(cur) {
+        if page.node_type(parent) == 11 {
+            return parent;
+        }
+        cur = parent;
+    }
+    cur
 }
 
 fn cdp_labelable(page: &WavePage, node: NodeId) -> bool {
@@ -159,7 +267,7 @@ fn cdp_label_control(page: &WavePage, label: NodeId) -> Option<NodeId> {
         if id.is_empty() {
             return None;
         }
-        let root = page.get_root_node(label);
+        let root = tree_root(page, label);
         return page
             .get_elements_by_tag_name(root, "*")
             .into_iter()
@@ -187,7 +295,7 @@ fn compat_labels_get(
     };
     let labels = with_state(|s| {
         let page = &s.page;
-        let root = page.get_root_node(node);
+        let root = tree_root(page, node);
         page.get_elements_by_tag_name(root, "label")
             .into_iter()
             .filter(|&label| cdp_label_control(page, label) == Some(node))
@@ -216,6 +324,99 @@ fn compat_label_control_get(
     })
 }
 
+fn value_truthy(vm: &Vm, value: Value) -> bool {
+    if let Some(b) = value.as_bool() {
+        return b;
+    }
+    if value.is_nullish() {
+        return false;
+    }
+    if let Some(n) = value.as_f64() {
+        return n != 0.0 && !n.is_nan();
+    }
+    if let Some(sid) = value.as_string() {
+        return !vm.heap.strings.is_empty(sid);
+    }
+    true
+}
+
+fn compat_fieldset_disabled_get(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let Some(node) = WaveWindState::unwrap_node(vm, this) else {
+        return Ok(Value::FALSE);
+    };
+    let disabled = with_state(|s| s.page.has_attribute(node, &LocalName::from("disabled")));
+    Ok(if disabled { Value::TRUE } else { Value::FALSE })
+}
+
+fn compat_fieldset_disabled_set(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let Some(node) = WaveWindState::unwrap_node(vm, this) else {
+        return Ok(Value::UNDEFINED);
+    };
+    let on = args.first().copied().is_some_and(|v| value_truthy(vm, v));
+    with_state_mut(|s| {
+        let page = &mut s.page;
+        if on {
+            let _ = page.set_attribute(node, LocalName::from("disabled"), "");
+        } else {
+            let _ = page.remove_attribute(node, &LocalName::from("disabled"));
+        }
+    });
+    Ok(Value::UNDEFINED)
+}
+
+fn compat_shadow_active_element_get(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let Some(root) = WaveWindState::unwrap_node(vm, this) else {
+        return Ok(Value::NULL);
+    };
+    let focused = with_state(|s| {
+        let page = &s.page;
+        let focused = page.doc.get_focussed_node_id()?;
+        (page.doc.containing_shadow_root_id(focused) == Some(root)).then_some(focused)
+    });
+    Ok(match focused {
+        Some(node) => with_state_mut(|s| s.wrap_node(vm, node)),
+        None => Value::NULL,
+    })
+}
+
+fn compat_document_active_element_get(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let active = with_state(|s| {
+        let page = &s.page;
+        let mut node = page.active_element()?;
+        while let Some(shadow) = page.doc.containing_shadow_root_id(node) {
+            let Some(host) = page.doc.shadow_root_data(shadow).map(|data| data.host) else {
+                break;
+            };
+            node = host;
+        }
+        Some(node)
+    });
+    Ok(match active {
+        Some(node) => with_state_mut(|s| s.wrap_node(vm, node)),
+        None => Value::NULL,
+    })
+}
+
 fn install_labels_accessor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, proto: Option<ObjectId>) {
     if let Some(proto) = proto {
         install_accessor(vm, host, proto, "labels", Some(compat_labels_get), None);
@@ -223,15 +424,19 @@ fn install_labels_accessor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, proto: Opt
 }
 
 fn install_compat_accessors(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
-    let (button, textarea, select, output, label) = with_state(|s| {
-        (
-            s.protos.html_button,
-            s.protos.html_textarea,
-            s.protos.html_select,
-            s.protos.tag_protos.get("output").copied(),
-            s.protos.html_label,
-        )
-    });
+    let (button, textarea, select, output, label, fieldset, document, shadow_root) =
+        with_state(|s| {
+            (
+                s.protos.html_button,
+                s.protos.html_textarea,
+                s.protos.html_select,
+                s.protos.tag_protos.get("output").copied(),
+                s.protos.html_label,
+                s.protos.tag_protos.get("fieldset").copied(),
+                s.protos.document,
+                s.protos.shadow_root,
+            )
+        });
     install_labels_accessor(vm, host, button);
     install_labels_accessor(vm, host, textarea);
     install_labels_accessor(vm, host, select);
@@ -246,6 +451,36 @@ fn install_compat_accessors(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
             None,
         );
     }
+    if let Some(proto) = fieldset {
+        install_accessor(
+            vm,
+            host,
+            proto,
+            "disabled",
+            Some(compat_fieldset_disabled_get),
+            Some(compat_fieldset_disabled_set),
+        );
+    }
+    if let Some(proto) = document {
+        install_accessor(
+            vm,
+            host,
+            proto,
+            "activeElement",
+            Some(compat_document_active_element_get),
+            None,
+        );
+    }
+    if let Some(proto) = shadow_root {
+        install_accessor(
+            vm,
+            host,
+            proto,
+            "activeElement",
+            Some(compat_shadow_active_element_get),
+            None,
+        );
+    }
 }
 
 fn ensure_page_compat(engine: &mut crate::WaveWindEngine, dark: bool) {
@@ -255,6 +490,7 @@ fn ensure_page_compat(engine: &mut crate::WaveWindEngine, dark: bool) {
     if !COMPAT_READY.with(Cell::get) {
         install_compat_accessors(vm, &mut host);
         let _ = vm.eval_source(MATCH_MEDIA_PATCH, &mut host);
+        let _ = vm.eval_source(COMPAT_SCRIPT, &mut host);
         COMPAT_READY.with(|cell| cell.set(true));
     }
     let source = format!("globalThis.__ksDarkScheme = {dark}; true");
@@ -551,15 +787,10 @@ fn append_iframe_fields(
     depth: i64,
     pierce: bool,
 ) {
-    let record = super::frames::lookup_owner_in(page, node.raw());
-    let frame_id = match &record {
-        Some(record) => record.frame_id.clone(),
-        None => format!("iframe:{}", node.raw()),
-    };
-    fields.push(("frameId", Json::String(frame_id)));
-    let Some(record) = record else {
+    let Some(record) = super::frames::lookup_owner_in(page, node.raw()) else {
         return;
     };
+    fields.push(("frameId", Json::String(record.frame_id.clone())));
     if record.cross_origin || (depth == 0 && !pierce) {
         return;
     }
@@ -1080,6 +1311,12 @@ fn add_frame_id(node: Json) -> Json {
     }
 }
 
+fn is_html_iframe(page: &WavePage, node: NodeId) -> bool {
+    page.node_type(node) == 1
+        && page_tag(page, node) == "iframe"
+        && page.namespace(node).is_some_and(|ns| ns.is_html())
+}
+
 pub(super) fn cdp_dom_describe_node(
     engine: &mut crate::WaveWindEngine,
     params: &Json,
@@ -1088,7 +1325,12 @@ pub(super) fn cdp_dom_describe_node(
     let node = resolve_target_node(engine, params)?;
     let state = engine.state.borrow();
     let serialized = serialize_node(&state.page, node, depth, None, false);
-    Ok(json_obj(vec![("node", add_frame_id(serialized))]))
+    let node = if is_html_iframe(&state.page, node) {
+        serialized
+    } else {
+        add_frame_id(serialized)
+    };
+    Ok(json_obj(vec![("node", node)]))
 }
 
 pub(super) fn cdp_dom_resolve_node(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpResult {

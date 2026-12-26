@@ -4,6 +4,8 @@
 
 //! MutationObserver methods, mutation notification hooks and queued-record delivery.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use wave_dom::NodeId;
 use wind::error::JsError;
 use wind::host::HostHooks;
@@ -15,8 +17,44 @@ use crate::state::{
     MutationRecordData, MutationTarget, WaveWindState, install_data, make_js_array, type_error,
     with_state_mut,
 };
-use crate::strings::intern_js_str;
+use crate::strings::{intern_js_str, with_js_str};
 use crate::traits::{WaveNode, WavePage};
+
+thread_local! {
+    static ATTRIBUTE_FILTERS: RefCell<HashMap<(u32, u32), Vec<String>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn attribute_filter_allows(id: u32, target: NodeId, name: &str) -> bool {
+    ATTRIBUTE_FILTERS.with(|filters| {
+        let filters = filters.borrow();
+        match filters.get(&(id, target.raw())) {
+            Some(names) => names.iter().any(|n| n.eq_ignore_ascii_case(name)),
+            None => true,
+        }
+    })
+}
+
+fn read_attribute_filter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    options: Value,
+) -> Result<Vec<String>, JsError> {
+    let atom = vm.intern("attributeFilter");
+    let value = wind::vm::get_property(vm, host, options, atom)?;
+    if value.is_nullish() {
+        return Ok(Vec::new());
+    }
+    let len_atom = vm.intern("length");
+    let len_value = wind::vm::get_property(vm, host, value, len_atom)?;
+    let len = len_value.as_f64().unwrap_or(0.0).max(0.0) as i32;
+    let mut out = Vec::with_capacity(len.max(0) as usize);
+    for index in 0..len {
+        let item = wind::vm::get_element(vm, host, value, Value::from_i32(index))?;
+        out.push(with_js_str(vm, item, |s| s.to_owned()));
+    }
+    Ok(out)
+}
 
 // ---------------------------------------------------------------------------
 // MutationObserver methods
@@ -52,6 +90,11 @@ pub(super) fn js_mutation_observer_observe(
     let subtree = option_bool(vm, host, options, "subtree")?;
     let attribute_old_value = option_bool(vm, host, options, "attributeOldValue")?;
     let character_data_old_value = option_bool(vm, host, options, "characterDataOldValue")?;
+    let attribute_filter = if filter_present {
+        Some(read_attribute_filter(vm, host, options)?)
+    } else {
+        None
+    };
     if attributes_present && !attributes && (attribute_old_present || filter_present) {
         return Err(type_error(
             "The options object must set 'attributes' to true when setting 'attributeOldValue' or 'attributeFilter'.",
@@ -99,6 +142,15 @@ pub(super) fn js_mutation_observer_observe(
             }
         }
     });
+    let key = (id, target_node.raw());
+    ATTRIBUTE_FILTERS.with(|filters| match attribute_filter {
+        Some(names) => {
+            filters.borrow_mut().insert(key, names);
+        }
+        None => {
+            filters.borrow_mut().remove(&key);
+        }
+    });
     Ok(Value::UNDEFINED)
 }
 
@@ -120,7 +172,17 @@ pub(super) fn js_mutation_observer_disconnect(
             entry.queue.clear();
         }
     });
+    ATTRIBUTE_FILTERS.with(|filters| filters.borrow_mut().retain(|(oid, _), _| *oid != id));
     Ok(Value::UNDEFINED)
+}
+
+const MUTATION_NS_SEP: char = '\u{1f}';
+
+fn split_record_attribute_name(raw: &str) -> (&str, Option<&str>) {
+    match raw.split_once(MUTATION_NS_SEP) {
+        Some((name, ns)) => (name, Some(ns)),
+        None => (raw, None),
+    }
 }
 
 pub(super) fn js_mutation_observer_take_records(
@@ -198,6 +260,7 @@ pub fn notify_child_list(
 }
 
 pub fn notify_attribute(target: NodeId, name: &str, old_value: Option<String>) {
+    let (plain_name, _) = split_record_attribute_name(name);
     with_state_mut(|s| {
         let WaveWindState {
             page, observers, ..
@@ -210,10 +273,14 @@ pub fn notify_attribute(target: NodeId, name: &str, old_value: Option<String>) {
             if entry.targets.is_empty() {
                 continue;
             }
+            let entry_id = entry.id;
             let mut matches = false;
             let mut keep_old = false;
             for t in &entry.targets {
                 if !t.attributes || !should_notify(page, t, target) {
+                    continue;
+                }
+                if !attribute_filter_allows(entry_id, t.node, plain_name) {
                     continue;
                 }
                 matches = true;
@@ -330,9 +397,17 @@ fn build_mutation_record(
     };
     install_data(vm, host, obj, "previousSibling", prev, true, true, true);
     install_data(vm, host, obj, "nextSibling", next, true, true, true);
-    let attribute_name = match &record.attribute_name {
-        Some(name) => intern_js_str(vm, name),
-        None => Value::NULL,
+    let (attribute_name, attribute_namespace) = match &record.attribute_name {
+        Some(raw) => {
+            let (plain, ns) = split_record_attribute_name(raw);
+            let name_val = intern_js_str(vm, plain);
+            let ns_val = match ns {
+                Some(uri) => intern_js_str(vm, uri),
+                None => Value::NULL,
+            };
+            (name_val, ns_val)
+        }
+        None => (Value::NULL, Value::NULL),
     };
     install_data(
         vm,
@@ -349,7 +424,7 @@ fn build_mutation_record(
         host,
         obj,
         "attributeNamespace",
-        Value::NULL,
+        attribute_namespace,
         true,
         true,
         true,

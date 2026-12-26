@@ -4,7 +4,7 @@
 
 //! Element attribute getters, setters, namespaces, Attr nodes and selector errors.
 
-use markup5ever::LocalName;
+use markup5ever::{LocalName, Namespace, Prefix};
 use wave_dom::element::NamespaceId;
 use wave_dom::NodeId;
 use wind::error::JsError;
@@ -22,13 +22,73 @@ use super::helpers::{
 };
 use super::named_props::sync_named_after_attr;
 
-pub(super) fn attr_local_name_for(_vm: &mut Vm, node: NodeId, raw: &str) -> LocalName {
-    let is_html = with_state(|s| s.page.namespace(node).is_some_and(|ns| ns.is_html()));
-    if is_html {
-        LocalName::from(raw.to_ascii_lowercase())
-    } else {
-        LocalName::from(raw)
+/// Encode an attribute's namespace URI with its local name for mutation observer records.
+const MUTATION_NS_SEP: char = '\u{1f}';
+
+pub(super) fn encode_mutation_attr_name(name: &str, namespace: Option<&str>) -> String {
+    match namespace {
+        Some(uri) => format!("{name}{MUTATION_NS_SEP}{uri}"),
+        None => name.to_owned(),
     }
+}
+
+pub(super) fn attr_local_name_for(_vm: &mut Vm, _node: NodeId, raw: &str) -> LocalName {
+    LocalName::from(raw)
+}
+
+struct FirstAttr {
+    local: LocalName,
+    ns: NamespaceId,
+    prefix: Option<Prefix>,
+    custom_ns: Option<Namespace>,
+    name: String,
+    ns_uri: Option<String>,
+    value: String,
+}
+
+fn attr_qualified_name(prefix: Option<&Prefix>, local: &LocalName, out: &mut String) -> String {
+    out.clear();
+    if let Some(prefix) = prefix.filter(|p| !p.is_empty()) {
+        let p: &str = prefix.as_ref();
+        out.push_str(p);
+        out.push(':');
+    }
+    let l: &str = local.as_ref();
+    out.push_str(l);
+    out.clone()
+}
+
+fn find_first_attr_for_qname(
+    page: &crate::traits::WavePage,
+    node: NodeId,
+    wanted: &str,
+) -> Option<FirstAttr> {
+    let el = page.doc.element(node)?;
+    let pool = page.doc.attr_pool();
+    let strings = page.doc.strings();
+    let attrs = el.attrs(pool);
+    let mut qname = String::new();
+    for (rel, entry) in attrs.iter().enumerate() {
+        let slot = el.attr_start + rel as u32;
+        let name = attr_qualified_name(pool.prefix(slot), &entry.local, &mut qname);
+        if name != wanted {
+            continue;
+        }
+        let ns_uri = match entry.ns {
+            NamespaceId::Custom => pool.custom_attr_ns(slot).map(|n| n.to_string()),
+            other => namespace_uri_for(other),
+        };
+        return Some(FirstAttr {
+            local: entry.local.clone(),
+            ns: entry.ns,
+            prefix: pool.prefix(slot).cloned(),
+            custom_ns: pool.custom_attr_ns(slot).cloned(),
+            name,
+            ns_uri,
+            value: strings.get(entry.value).to_owned(),
+        });
+    }
+    None
 }
 
 pub(super) fn resolve_local_name(vm: &mut Vm, node: NodeId, value: Value) -> LocalName {
@@ -41,6 +101,14 @@ pub(super) fn resolve_local_name(vm: &mut Vm, node: NodeId, value: Value) -> Loc
     LocalName::from(raw.as_str())
 }
 
+fn wanted_plain_attr_name(page: &crate::traits::WavePage, node: NodeId, raw: &str) -> String {
+    if page.namespace(node).is_some_and(|ns| ns.is_html()) {
+        raw.to_ascii_lowercase()
+    } else {
+        raw.to_owned()
+    }
+}
+
 pub(super) fn element_get_attribute(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -48,17 +116,15 @@ pub(super) fn element_get_attribute(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    let value = arg(args, 0);
-    let local = resolve_local_name(vm, node, value);
-    let found = with_state_mut(|s| {
-        if let Some((raw, text)) = s.page.get_attribute(node, &local) {
-            Some(s.strings.js_for_wave_interned(vm, raw, text))
-        } else {
-            None
-        }
+    let raw = str_of(vm, host, arg(args, 0));
+    let found = with_state(|s| {
+        let wanted = wanted_plain_attr_name(&s.page, node, &raw);
+        find_first_attr_for_qname(&s.page, node, &wanted)
     });
-    let _ = host;
-    Ok(found.unwrap_or(Value::NULL))
+    match found {
+        Some(attr) => Ok(str_value(vm, &attr.value)),
+        None => Ok(Value::NULL),
+    }
 }
 
 pub(super) fn element_set_attribute(
@@ -75,24 +141,51 @@ pub(super) fn element_set_attribute(
         let name: &str = local.as_ref();
         name.eq_ignore_ascii_case("id") || name.eq_ignore_ascii_case("name")
     };
-    let changed = with_state_mut(|s| {
-        let existing = s.page.get_attribute(node, &local);
-        if existing.is_some_and(|(_, v)| v == text.as_str())
-            && s.observers.mutation_observers.is_empty()
-        {
-            return None;
+    let wanted = local.to_string();
+    let target = with_state(|s| find_first_attr_for_qname(&s.page, node, &wanted));
+    if let Some(target) = &target
+        && target.value == text
+        && with_state(|s| s.observers.mutation_observers.is_empty())
+    {
+        return Ok(Value::UNDEFINED);
+    }
+    let (old, ns_uri) = match target {
+        Some(target) => {
+            let ns = target.ns;
+            let local = target.local.clone();
+            let prefix = target.prefix.clone();
+            let custom = target.custom_ns.clone();
+            let old = target.value;
+            with_state_mut(|s| {
+                s.page.dom_ops += 1;
+                s.page.mark_mutated();
+                if ns == NamespaceId::Custom {
+                    s.page.doc.set_attr_with_custom_ns_public(
+                        node,
+                        local,
+                        ns,
+                        prefix,
+                        custom.as_ref(),
+                        &text,
+                    );
+                } else {
+                    s.page.doc.set_attr(node, local, ns, prefix, &text);
+                }
+            });
+            (Some(old), target.ns_uri)
         }
-        let old = existing.map(|(_, v)| v.to_owned());
-        let attr_name = local.to_string();
-        s.page.set_attribute(node, local, &text);
-        Some((old, attr_name))
-    });
-    if let Some((old, attr_name)) = changed {
-        bump_dom_epoch();
-        ext_notify_attribute(node, &attr_name, old);
-        if sync_named {
-            sync_named_after_attr(vm, host, node);
+        None => {
+            with_state_mut(|s| {
+                s.page.set_attribute(node, local.clone(), &text);
+            });
+            (None, None)
         }
+    };
+    bump_dom_epoch();
+    let record_name = encode_mutation_attr_name(&wanted, ns_uri.as_deref());
+    ext_notify_attribute(node, &record_name, old);
+    if sync_named {
+        sync_named_after_attr(vm, host, node);
     }
     Ok(Value::UNDEFINED)
 }
@@ -105,19 +198,24 @@ pub(super) fn element_remove_attribute(
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
     let local = resolve_local_name(vm, node, arg(args, 0));
-    let attr_name = local.to_string();
-    let (removed, old) = with_state_mut(|s| {
-        let old = s
-            .page
-            .get_attribute(node, &local)
-            .map(|(_, v)| v.to_owned());
-        let removed = s.page.remove_attribute(node, &local);
-        (removed, old)
+    let wanted = local.to_string();
+    let target = with_state(|s| find_first_attr_for_qname(&s.page, node, &wanted));
+    let Some(target) = target else {
+        return Ok(Value::UNDEFINED);
+    };
+    let removed = with_state_mut(|s| {
+        let removed = s.page.doc.remove_attr(node, &target.local, target.ns);
+        if removed {
+            s.page.dom_ops += 1;
+            s.page.mark_mutated();
+        }
+        removed
     });
     if removed {
         bump_dom_epoch();
-        ext_notify_attribute(node, &attr_name, old);
-        if attr_name.eq_ignore_ascii_case("id") || attr_name.eq_ignore_ascii_case("name") {
+        let record_name = encode_mutation_attr_name(&target.name, target.ns_uri.as_deref());
+        ext_notify_attribute(node, &record_name, Some(target.value));
+        if wanted.eq_ignore_ascii_case("id") || wanted.eq_ignore_ascii_case("name") {
             sync_named_after_attr(vm, host, node);
         }
     }
@@ -126,14 +224,21 @@ pub(super) fn element_remove_attribute(
 
 pub(super) fn element_has_attribute(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    let local = resolve_local_name(vm, node, arg(args, 0));
-    let has = with_state(|s| s.page.has_attribute(node, &local));
-    Ok(if has { Value::TRUE } else { Value::FALSE })
+    let raw = str_of(vm, host, arg(args, 0));
+    let found = with_state(|s| {
+        let wanted = wanted_plain_attr_name(&s.page, node, &raw);
+        find_first_attr_for_qname(&s.page, node, &wanted)
+    });
+    Ok(if found.is_some() {
+        Value::TRUE
+    } else {
+        Value::FALSE
+    })
 }
 
 pub(super) fn element_toggle_attribute(
@@ -217,15 +322,15 @@ pub(super) fn element_get_attribute_node(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    let local = resolve_local_name(vm, node, arg(args, 0));
-    let name = local.to_string();
-    let value = with_state(|s| {
-        s.page
-            .get_attribute(node, &local)
-            .map(|(_, v)| v.to_owned())
+    let raw = str_of(vm, host, arg(args, 0));
+    let found = with_state(|s| {
+        let wanted = wanted_plain_attr_name(&s.page, node, &raw);
+        find_first_attr_for_qname(&s.page, node, &wanted)
     });
-    match value {
-        Some(text) => {
+    match found {
+        Some(attr) => {
+            let name = attr.name;
+            let text = attr.value;
             let name_v = str_value(vm, &name);
             let value_v = str_value(vm, &text);
             let local_v = str_value(vm, &name);
@@ -355,14 +460,45 @@ pub(super) fn element_get_attribute_node_ns(
 
 pub(super) fn ns_id_from_uri(uri: Option<&str>) -> NamespaceId {
     match uri {
+        None | Some("") => NamespaceId::None,
         Some("http://www.w3.org/1999/xhtml") => NamespaceId::Html,
         Some("http://www.w3.org/2000/svg") => NamespaceId::Svg,
         Some("http://www.w3.org/1998/Math/MathML") => NamespaceId::MathMl,
         Some("http://www.w3.org/1999/xlink") => NamespaceId::XLink,
         Some("http://www.w3.org/XML/1998/namespace") => NamespaceId::Xml,
         Some("http://www.w3.org/2000/xmlns/") => NamespaceId::Xmlns,
-        _ => NamespaceId::None,
+        Some(_) => NamespaceId::Custom,
     }
+}
+
+fn find_attr_ns_value(
+    page: &crate::traits::WavePage,
+    node: NodeId,
+    ns_id: NamespaceId,
+    ns_uri: Option<&str>,
+    local: &LocalName,
+) -> Option<String> {
+    if ns_id == NamespaceId::Custom {
+        let el = page.doc.element(node)?;
+        let pool = page.doc.attr_pool();
+        let strings = page.doc.strings();
+        let uri = ns_uri.unwrap_or("");
+        for (rel, entry) in el.attrs(pool).iter().enumerate() {
+            if entry.local != *local || entry.ns != NamespaceId::Custom {
+                continue;
+            }
+            let slot = el.attr_start + rel as u32;
+            let exact = pool.custom_attr_ns(slot).is_some_and(|n| {
+                let s: &str = n.as_ref();
+                s == uri
+            });
+            if exact {
+                return Some(strings.get(entry.value).to_owned());
+            }
+        }
+        return None;
+    }
+    page.doc.attr_ns(node, ns_id, local).map(str::to_owned)
 }
 
 pub(super) fn element_set_attribute_ns(
@@ -372,7 +508,7 @@ pub(super) fn element_set_attribute_ns(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    let ns_uri = opt_str(vm, host, args, 0);
+    let ns_uri = opt_str(vm, host, args, 0).filter(|s| !s.is_empty());
     let qualified = arg_str(vm, host, args, 1);
     let value = str_of(vm, host, arg(args, 2));
     let (prefix, local_part) = match qualified.split_once(':') {
@@ -381,14 +517,28 @@ pub(super) fn element_set_attribute_ns(
     };
     let local = attr_local_name_for(vm, node, &local_part);
     let ns_id = ns_id_from_uri(ns_uri.as_deref());
-    let attr_name = qualified;
-    let old = with_state_mut(|s| {
-        let old = s.page.doc.attr_ns(node, ns_id, &local).map(str::to_owned);
-        s.page.set_attribute_ns(node, ns_id, local, prefix, &value);
-        old
+    let old = with_state(|s| find_attr_ns_value(&s.page, node, ns_id, ns_uri.as_deref(), &local));
+    with_state_mut(|s| {
+        if ns_id == NamespaceId::Custom {
+            let ns_atom = ns_uri.as_deref().map(Namespace::from);
+            s.page.doc.set_attr_with_custom_ns_public(
+                node,
+                local.clone(),
+                ns_id,
+                prefix,
+                ns_atom.as_ref(),
+                &value,
+            );
+        } else {
+            s.page
+                .doc
+                .set_attr(node, local.clone(), ns_id, prefix, &value);
+        }
+        s.page.mark_mutated();
     });
     bump_dom_epoch();
-    ext_notify_attribute(node, &attr_name, old);
+    let record_name = encode_mutation_attr_name(&local_part, ns_uri.as_deref());
+    ext_notify_attribute(node, &record_name, old);
     if local_part.eq_ignore_ascii_case("id") || local_part.eq_ignore_ascii_case("name") {
         sync_named_after_attr(vm, host, node);
     }
@@ -402,11 +552,11 @@ pub(super) fn element_get_attribute_ns(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    let ns_uri = opt_str(vm, host, args, 0);
+    let ns_uri = opt_str(vm, host, args, 0).filter(|s| !s.is_empty());
     let local = arg_str(vm, host, args, 1);
     let local = attr_local_name_for(vm, node, &local);
     let ns_id = ns_id_from_uri(ns_uri.as_deref());
-    let found = with_state(|s| s.page.doc.attr_ns(node, ns_id, &local).map(str::to_owned));
+    let found = with_state(|s| find_attr_ns_value(&s.page, node, ns_id, ns_uri.as_deref(), &local));
     match found {
         Some(text) => Ok(str_value(vm, &text)),
         None => Ok(Value::NULL),
@@ -420,23 +570,26 @@ pub(super) fn element_remove_attribute_ns(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    let ns_uri = opt_str(vm, host, args, 0);
-    let local = arg_str(vm, host, args, 1);
-    let local = attr_local_name_for(vm, node, &local);
+    let ns_uri = opt_str(vm, host, args, 0).filter(|s| !s.is_empty());
+    let local_part = arg_str(vm, host, args, 1);
+    let local = attr_local_name_for(vm, node, &local_part);
     let ns_id = ns_id_from_uri(ns_uri.as_deref());
-    let attr_name = local.to_string();
-    let (removed, old) = with_state_mut(|s| {
-        let old = s.page.doc.attr_ns(node, ns_id, &local).map(str::to_owned);
+    let old = with_state(|s| find_attr_ns_value(&s.page, node, ns_id, ns_uri.as_deref(), &local));
+    let Some(old) = old else {
+        return Ok(Value::UNDEFINED);
+    };
+    let removed = with_state_mut(|s| {
         let removed = s.page.doc.remove_attr(node, &local, ns_id);
         if removed {
             s.page.mark_mutated();
         }
-        (removed, old)
+        removed
     });
     if removed {
         bump_dom_epoch();
-        ext_notify_attribute(node, &attr_name, old);
-        if attr_name.eq_ignore_ascii_case("id") || attr_name.eq_ignore_ascii_case("name") {
+        let record_name = encode_mutation_attr_name(&local_part, ns_uri.as_deref());
+        ext_notify_attribute(node, &record_name, Some(old));
+        if local_part.eq_ignore_ascii_case("id") || local_part.eq_ignore_ascii_case("name") {
             sync_named_after_attr(vm, host, node);
         }
     }
@@ -450,10 +603,12 @@ pub(super) fn element_has_attribute_ns(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    let ns_uri = opt_str(vm, host, args, 0);
+    let ns_uri = opt_str(vm, host, args, 0).filter(|s| !s.is_empty());
     let local = arg_str(vm, host, args, 1);
     let local = attr_local_name_for(vm, node, &local);
     let ns_id = ns_id_from_uri(ns_uri.as_deref());
-    let has = with_state(|s| s.page.doc.attr_ns(node, ns_id, &local).is_some());
+    let has = with_state(|s| {
+        find_attr_ns_value(&s.page, node, ns_id, ns_uri.as_deref(), &local).is_some()
+    });
     Ok(if has { Value::TRUE } else { Value::FALSE })
 }

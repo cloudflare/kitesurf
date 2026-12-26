@@ -19,6 +19,9 @@ const MAX_WORKER_IMPORT_ATTEMPTS = 256;
 const MAX_WORKER_IMPORT_BYTES = 8 * 1024 * 1024;
 const MAX_WORKER_IMPORT_TOTAL_BYTES = 32 * 1024 * 1024;
 const MAX_IMPORT_SCAN_CHARS = 1024 * 1024;
+const MAX_MODULE_SCRIPTS = 128;
+const MAX_MODULE_DEPTH = 32;
+const MAX_MODULE_BYTES = 16 * 1024 * 1024;
 const IMAGE_FETCH_CONCURRENCY = 16;
 const EVENT_STREAM_PREFIX_MS = 300;
 const EVENT_STREAM_PREFIX_BYTES = 65536;
@@ -803,11 +806,43 @@ function tagAttrs(tag) {
   return attrs;
 }
 
-const MODULE_IMPORT_SOURCE =
-  "\\bimport\\s+(?:(?:([A-Za-z_$][\\w$]*)\\s*,?\\s*)?" +
-  "(?:\\*\\s*as\\s*([A-Za-z_$][\\w$]*))?" +
-  "(?:\\{([^}]*)\\})?\\s*from\\s*)?" +
-  "(['\"])([^'\"]+)\\4\\s*;?";
+function firstSrcsetUrl(raw) {
+  const text = String(raw ?? "").trim();
+  if (!text) return "";
+  if (!/^data:/i.test(text)) {
+    let end = text.length;
+    for (let i = 0; i < text.length; i += 1) {
+      if (/[\s,]/.test(text[i])) {
+        end = i;
+        break;
+      }
+    }
+    return text.slice(0, end);
+  }
+  let i = 0;
+  while (i < text.length && !/\s/.test(text[i])) i += 1;
+  return text.slice(0, i).replace(/,$/, "");
+}
+
+function looksLikeSvgBytes(bytes) {
+  let i = 0;
+  while (i < bytes.length && i < 512 && /\s/.test(String.fromCharCode(bytes[i]))) i += 1;
+  if (bytes[i] === 0x3c) {
+    const head = dec.decode(bytes.subarray(i, Math.min(bytes.length, i + 256))).toLowerCase();
+    return head.startsWith("<?xml") || head.startsWith("<!--") || head.startsWith("<svg");
+  }
+  return false;
+}
+
+function normalizeImageContentType(url, contentType, bytes) {
+  const raw = String(contentType || "").trim();
+  const essence = raw.split(";")[0].trim().toLowerCase();
+  if (essence === "image/svg+xml" || essence.startsWith("image/")) return raw;
+  if (/\.svg(?:[?#]|$)/i.test(String(url || "")) || looksLikeSvgBytes(bytes)) {
+    return "image/svg+xml";
+  }
+  return raw || "application/octet-stream";
+}
 
 function resolveModuleSpecifier(spec, base) {
   try {
@@ -815,6 +850,818 @@ function resolveModuleSpecifier(spec, base) {
   } catch {
     return spec;
   }
+}
+
+// Self-contained so buildModuleBundle can embed it for runtime dynamic import() chunks.
+function transformModuleSource(source, moduleUrl, options) {
+  const code = String(source ?? "");
+  const n = code.length;
+  const opts = options || {};
+  const collectOnly = opts.collectOnly === true;
+  const specOut = Array.isArray(opts.specs) ? opts.specs : null;
+  const moduleBase = String(moduleUrl || "");
+  const out = collectOnly ? null : [];
+  const emit = (text) => {
+    if (out) out.push(text);
+  };
+  const pushSpec = (spec, kind) => {
+    if (specOut) specOut.push({ spec: String(spec), kind });
+  };
+  const resolveSpec = (spec) => {
+    try {
+      return new URL(String(spec), moduleBase).href;
+    } catch {
+      return String(spec);
+    }
+  };
+  const regexKeywords = new Set([
+    "return",
+    "typeof",
+    "case",
+    "delete",
+    "void",
+    "in",
+    "of",
+    "new",
+    "throw",
+    "else",
+    "do",
+    "yield",
+    "await",
+    "instanceof",
+  ]);
+  const isIdStart = (ch) =>
+    (ch >= "a" && ch <= "z") ||
+    (ch >= "A" && ch <= "Z") ||
+    ch === "_" ||
+    ch === "$";
+  const isIdPart = (ch) => isIdStart(ch) || (ch >= "0" && ch <= "9");
+  const skipLineComment = (pos) => {
+    pos += 2;
+    while (pos < n && code[pos] !== "\n" && code[pos] !== "\r") pos += 1;
+    return pos;
+  };
+  const skipBlockComment = (pos) => {
+    const end = code.indexOf("*/", pos + 2);
+    return end < 0 ? n : end + 2;
+  };
+  const skipTriviaAt = (pos) => {
+    let p = pos;
+    while (p < n) {
+      const ch = code[p];
+      if (/\s/.test(ch)) {
+        p += 1;
+        continue;
+      }
+      if (ch === "/" && code[p + 1] === "/") {
+        p = skipLineComment(p);
+        continue;
+      }
+      if (ch === "/" && code[p + 1] === "*") {
+        p = skipBlockComment(p);
+        continue;
+      }
+      break;
+    }
+    return p;
+  };
+  const decodeRaw = (raw) => {
+    let s = "";
+    for (let p = 0; p < raw.length; p += 1) {
+      const ch = raw[p];
+      if (ch !== "\\") {
+        s += ch;
+        continue;
+      }
+      p += 1;
+      if (p >= raw.length) break;
+      const esc = raw[p];
+      if (esc === "n") s += "\n";
+      else if (esc === "r") s += "\r";
+      else if (esc === "t") s += "\t";
+      else if (esc === "b") s += "\b";
+      else if (esc === "f") s += "\f";
+      else if (esc === "v") s += "\v";
+      else if (esc === "\n") {
+      } else if (esc === "\r") {
+        if (raw[p + 1] === "\n") p += 1;
+      } else if (esc === "x") {
+        const hex = raw.slice(p + 1, p + 3);
+        if (/^[0-9a-fA-F]{2}$/.test(hex)) {
+          s += String.fromCharCode(parseInt(hex, 16));
+          p += 2;
+        } else s += "x";
+      } else if (esc === "u") {
+        if (raw[p + 1] === "{") {
+          const end = raw.indexOf("}", p + 2);
+          const hex = end >= 0 ? raw.slice(p + 2, end) : "";
+          if (/^[0-9a-fA-F]+$/.test(hex)) {
+            s += String.fromCodePoint(parseInt(hex, 16));
+            p = end;
+          }
+        } else {
+          const hex = raw.slice(p + 1, p + 5);
+          if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+            s += String.fromCharCode(parseInt(hex, 16));
+            p += 4;
+          }
+        }
+      } else {
+        s += esc;
+      }
+    }
+    return s;
+  };
+  const readStringAt = (start) => {
+    const quote = code[start];
+    let j = start + 1;
+    let raw = "";
+    while (j < n) {
+      const ch = code[j];
+      if (ch === "\\") {
+        raw += ch;
+        if (j + 1 < n) {
+          raw += code[j + 1];
+          j += 2;
+        } else j += 1;
+        continue;
+      }
+      if (ch === quote) {
+        j += 1;
+        break;
+      }
+      if (ch === "\n" || ch === "\r") break;
+      raw += ch;
+      j += 1;
+    }
+    return { end: j, value: decodeRaw(raw) };
+  };
+  const skipTemplateAt = (start) => {
+    let p = start + 1;
+    while (p < n) {
+      const ch = code[p];
+      if (ch === "\\") {
+        p += 2;
+        continue;
+      }
+      if (ch === "`") return p + 1;
+      if (ch === "$" && code[p + 1] === "{") {
+        p += 2;
+        let depth = 1;
+        let last = "";
+        while (p < n && depth > 0) {
+          const c = code[p];
+          if (/\s/.test(c)) {
+            p += 1;
+            continue;
+          }
+          if (c === "'" || c === '"') {
+            p = readStringAt(p).end;
+            last = "s";
+            continue;
+          }
+          if (c === "`") {
+            p = skipTemplateAt(p);
+            last = "s";
+            continue;
+          }
+          if (c === "/" && code[p + 1] === "/") {
+            p = skipLineComment(p);
+            continue;
+          }
+          if (c === "/" && code[p + 1] === "*") {
+            p = skipBlockComment(p);
+            continue;
+          }
+          if (c === "/" && (last === "" || "([{}=,:;!&|?+-*%^~<>".includes(last))) {
+            p = skipRegexAt(p);
+            last = "r";
+            continue;
+          }
+          if (isIdStart(c)) {
+            const w = readWordAt(p);
+            last = regexKeywords.has(w.word) ? "" : "a";
+            p = w.end;
+            continue;
+          }
+          if (c === "{") {
+            depth += 1;
+            last = "{";
+          } else if (c === "}") {
+            depth -= 1;
+            last = "}";
+          } else {
+            last = c;
+          }
+          p += 1;
+        }
+        continue;
+      }
+      p += 1;
+    }
+    return n;
+  };
+  const skipRegexAt = (start) => {
+    let j = start + 1;
+    let inClass = false;
+    while (j < n) {
+      const ch = code[j];
+      if (ch === "\\") {
+        j += 2;
+        continue;
+      }
+      if (ch === "[") inClass = true;
+      else if (ch === "]") inClass = false;
+      else if (ch === "/" && !inClass) {
+        j += 1;
+        break;
+      } else if (ch === "\n" || ch === "\r") break;
+      j += 1;
+    }
+    while (j < n && isIdPart(code[j])) j += 1;
+    return j;
+  };
+  const readWordAt = (start) => {
+    if (!isIdStart(code[start])) return null;
+    let j = start + 1;
+    while (j < n && isIdPart(code[j])) j += 1;
+    return { word: code.slice(start, j), end: j };
+  };
+  const findMatching = (start, open, close) => {
+    let depth = 0;
+    let pos = start;
+    while (pos < n) {
+      const ch = code[pos];
+      if (ch === "'" || ch === '"') {
+        pos = readStringAt(pos).end;
+        continue;
+      }
+      if (ch === "`") {
+        pos = skipTemplateAt(pos);
+        continue;
+      }
+      if (ch === "/" && code[pos + 1] === "/") {
+        pos = skipLineComment(pos);
+        continue;
+      }
+      if (ch === "/" && code[pos + 1] === "*") {
+        pos = skipBlockComment(pos);
+        continue;
+      }
+      if (ch === open) depth += 1;
+      else if (ch === close) {
+        depth -= 1;
+        if (depth === 0) return pos;
+      }
+      pos += 1;
+    }
+    return -1;
+  };
+  const parseSpecifierParts = (text) => {
+    const parts = [];
+    let start = 0;
+    let quote = "";
+    let depth = 0;
+    for (let p = 0; p < text.length; p += 1) {
+      const ch = text[p];
+      if (quote) {
+        if (ch === "\\") p += 1;
+        else if (ch === quote) quote = "";
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        continue;
+      }
+      if (ch === "(" || ch === "[" || ch === "{") depth += 1;
+      else if (ch === ")" || ch === "]" || ch === "}") depth = Math.max(0, depth - 1);
+      else if (ch === "," && depth === 0) {
+        parts.push(text.slice(start, p));
+        start = p + 1;
+      }
+    }
+    parts.push(text.slice(start));
+    const entries = [];
+    for (const raw of parts) {
+      const part = raw.trim();
+      if (!part) continue;
+      const m =
+        /^(?:([A-Za-z_$][\w$]*)|("(?:[^"\\]|\\.)*")|('(?:[^'\\]|\\.)*'))(?:\s+as\s+([A-Za-z_$][\w$]*))?$/.exec(
+          part,
+        );
+      if (!m) continue;
+      let imported = "";
+      if (m[1]) imported = m[1];
+      else {
+        const lit = m[2] || m[3] || "";
+        imported = decodeRaw(lit.slice(1, -1));
+      }
+      entries.push({
+        imported,
+        alias: m[4] || (m[1] || ""),
+      });
+    }
+    return entries;
+  };
+  const skipInitializerUntil = (start, stops) => {
+    let pos = start;
+    let depth = 0;
+    let last = "=";
+    while (pos < n) {
+      const ch = code[pos];
+      if (ch === "'" || ch === '"') {
+        pos = readStringAt(pos).end;
+        last = "s";
+        continue;
+      }
+      if (ch === "`") {
+        pos = skipTemplateAt(pos);
+        last = "s";
+        continue;
+      }
+      if (ch === "/" && code[pos + 1] === "/") {
+        pos = skipLineComment(pos);
+        continue;
+      }
+      if (ch === "/" && code[pos + 1] === "*") {
+        pos = skipBlockComment(pos);
+        continue;
+      }
+      if (ch === "/" && (last === "" || "([{}=,:;!&|?+-*%^~<>".includes(last))) {
+        pos = skipRegexAt(pos);
+        last = "r";
+        continue;
+      }
+      if (ch === "(" || ch === "[" || ch === "{") {
+        depth += 1;
+        pos += 1;
+        last = ch;
+        continue;
+      }
+      if (ch === ")" || ch === "]" || ch === "}") {
+        if (depth === 0) break;
+        depth -= 1;
+        pos += 1;
+        last = ch;
+        continue;
+      }
+      if (depth === 0) {
+        if (stops.includes(ch)) break;
+        if (ch === "\n" || ch === "\r") {
+          const q = skipTriviaAt(pos);
+          if (q >= n) break;
+          const next = code[q];
+          if (!".[(*+-/%=<>&|^?!:".includes(next) && next !== "}" && next !== "]" && next !== ")") {
+            break;
+          }
+        }
+      }
+      if (isIdStart(ch)) {
+        const w = readWordAt(pos);
+        last = regexKeywords.has(w.word) ? "" : "a";
+        pos = w.end;
+        continue;
+      }
+      if (!/\s/.test(ch)) last = ch;
+      pos += 1;
+    }
+    return pos;
+  };
+  const parseBindingPattern = (start) => {
+    let pos = skipTriviaAt(start);
+    const names = [];
+    const ch = code[pos];
+    if (isIdStart(ch)) {
+      const id = readWordAt(pos);
+      names.push(id.word);
+      pos = id.end;
+    } else if (ch === "{") {
+      pos = skipTriviaAt(pos + 1);
+      while (pos < n && code[pos] !== "}") {
+        if (code[pos] === ",") {
+          pos = skipTriviaAt(pos + 1);
+          continue;
+        }
+        if (code[pos] === "." && code[pos + 1] === "." && code[pos + 2] === ".") {
+          const rest = parseBindingPattern(pos + 3);
+          if (!rest) return null;
+          for (const nm of rest.names) names.push(nm);
+          pos = rest.pos;
+        } else {
+          let keyWord = null;
+          if (code[pos] === '"' || code[pos] === "'") {
+            pos = readStringAt(pos).end;
+          } else if (code[pos] === "[") {
+            const close = findMatching(pos, "[", "]");
+            if (close < 0) return null;
+            pos = close + 1;
+          } else if (isIdStart(code[pos])) {
+            const id = readWordAt(pos);
+            keyWord = id.word;
+            pos = id.end;
+          } else {
+            return null;
+          }
+          pos = skipTriviaAt(pos);
+          if (code[pos] === ":") {
+            const sub = parseBindingPattern(pos + 1);
+            if (!sub) return null;
+            for (const nm of sub.names) names.push(nm);
+            pos = sub.pos;
+          } else {
+            if (!keyWord) return null;
+            names.push(keyWord);
+            pos = skipTriviaAt(pos);
+            if (code[pos] === "=") {
+              pos = skipTriviaAt(skipInitializerUntil(pos + 1, [",", "}"]));
+            }
+          }
+        }
+        pos = skipTriviaAt(pos);
+        if (code[pos] === ",") pos = skipTriviaAt(pos + 1);
+        else if (code[pos] === "=") {
+          pos = skipTriviaAt(skipInitializerUntil(pos + 1, [",", "}"]));
+        } else if (code[pos] !== "}") break;
+      }
+      if (code[pos] !== "}") return null;
+      pos += 1;
+    } else if (ch === "[") {
+      pos = skipTriviaAt(pos + 1);
+      while (pos < n && code[pos] !== "]") {
+        if (code[pos] === ",") {
+          pos = skipTriviaAt(pos + 1);
+          continue;
+        }
+        if (code[pos] === "." && code[pos + 1] === "." && code[pos + 2] === ".") {
+          pos = skipTriviaAt(pos + 3);
+        }
+        const sub = parseBindingPattern(pos);
+        if (!sub) return null;
+        for (const nm of sub.names) names.push(nm);
+        pos = skipTriviaAt(sub.pos);
+        if (code[pos] === ",") pos = skipTriviaAt(pos + 1);
+        else if (code[pos] !== "]") break;
+      }
+      if (code[pos] !== "]") return null;
+      pos += 1;
+    } else {
+      return null;
+    }
+    pos = skipTriviaAt(pos);
+    if (code[pos] === "=") {
+      pos = skipInitializerUntil(pos + 1, [",", ";"]);
+      pos = skipTriviaAt(pos);
+    }
+    return { names, pos };
+  };
+  const deferredExports = [];
+  const hoistedExports = [];
+  const collectVarDeclNames = (keywordEnd) => {
+    let pos = skipTriviaAt(keywordEnd);
+    for (let guard = 0; guard < 64; guard += 1) {
+      const bound = parseBindingPattern(pos);
+      if (!bound || bound.names.length === 0) break;
+      for (const name of bound.names) deferredExports.push([name, name]);
+      pos = skipTriviaAt(bound.pos);
+      if (code[pos] === ",") {
+        pos = skipTriviaAt(pos + 1);
+        continue;
+      }
+      break;
+    }
+  };
+  const dynamicMethodAhead = (parenPos) => {
+    const close = findMatching(parenPos, "(", ")");
+    if (close < 0) return false;
+    return code[skipTriviaAt(close + 1)] === "{";
+  };
+  const emitImport = (pos, end) => {
+    let p = pos;
+    let def = null;
+    let ns = null;
+    let named = null;
+    let ok = true;
+    if (isIdStart(code[p])) {
+      const id = readWordAt(p);
+      def = id.word;
+      p = skipTriviaAt(id.end);
+      if (code[p] === ",") p = skipTriviaAt(p + 1);
+    }
+    if (code[p] === "*") {
+      p = skipTriviaAt(p + 1);
+      const asWord = readWordAt(p);
+      if (asWord && asWord.word === "as") {
+        const id = readWordAt(skipTriviaAt(asWord.end));
+        if (!id) ok = false;
+        else {
+          ns = id.word;
+          p = skipTriviaAt(id.end);
+        }
+      } else ok = false;
+    } else if (code[p] === "{") {
+      const close = findMatching(p, "{", "}");
+      if (close < 0) ok = false;
+      else {
+        named = code.slice(p + 1, close);
+        p = skipTriviaAt(close + 1);
+      }
+    } else if (def === null) {
+      ok = false;
+    }
+    let spec = null;
+    let nextPos = end;
+    if (ok) {
+      const fromWord = readWordAt(p);
+      if (!fromWord || fromWord.word !== "from") ok = false;
+      else {
+        const litPos = skipTriviaAt(fromWord.end);
+        if (code[litPos] !== '"' && code[litPos] !== "'") ok = false;
+        else {
+          const lit = readStringAt(litPos);
+          spec = lit.value;
+          nextPos = lit.end;
+        }
+      }
+    }
+    if (!ok || spec === null) {
+      emit("import");
+      return { nextPos: end, lastSig: "a" };
+    }
+    const resolved = resolveSpec(spec);
+    const req = `__ksReq(${JSON.stringify(resolved)})`;
+    pushSpec(spec, "static");
+    let text = "";
+    if (def) text += `var ${def} = ${req}.default;\n`;
+    if (ns) text += `var ${ns} = ${req};\n`;
+    if (named !== null) {
+      for (const entry of parseSpecifierParts(named)) {
+        const local = entry.alias;
+        if (!local) continue;
+        text += `var ${local} = ${req}[${JSON.stringify(entry.imported)}];\n`;
+      }
+    }
+    if (!text) text = `${req};\n`;
+    emit(text);
+    return { nextPos, lastSig: ";" };
+  };
+  let i = 0;
+  let lastSig = "";
+  while (i < n) {
+    const ch = code[i];
+    if (/\s/.test(ch)) {
+      emit(ch);
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && code[i + 1] === "/") {
+      const end = skipLineComment(i);
+      emit(code.slice(i, end));
+      i = end;
+      continue;
+    }
+    if (ch === "/" && code[i + 1] === "*") {
+      const end = skipBlockComment(i);
+      emit(code.slice(i, end));
+      i = end;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      const lit = readStringAt(i);
+      emit(code.slice(i, lit.end));
+      i = lit.end;
+      lastSig = "s";
+      continue;
+    }
+    if (ch === "`") {
+      const end = skipTemplateAt(i);
+      emit(code.slice(i, end));
+      i = end;
+      lastSig = "s";
+      continue;
+    }
+    if (ch === "/" && (lastSig === "" || "([{}=,:;!&|?+-*%^~<>".includes(lastSig))) {
+      const end = skipRegexAt(i);
+      emit(code.slice(i, end));
+      i = end;
+      lastSig = "r";
+      continue;
+    }
+    if (isIdStart(ch)) {
+      const wordInfo = readWordAt(i);
+      const word = wordInfo.word;
+      const end = wordInfo.end;
+      const propertyAccess = lastSig === "." || lastSig === "#";
+      if (word === "import" && !propertyAccess) {
+        const p = skipTriviaAt(end);
+        if (code[p] === ".") {
+          const metaPos = skipTriviaAt(p + 1);
+          if (code.startsWith("meta", metaPos) && !isIdPart(code[metaPos + 4])) {
+            emit("__ksMeta");
+            i = metaPos + 4;
+            lastSig = "a";
+            continue;
+          }
+        } else if (code[p] === "(" && !dynamicMethodAhead(p)) {
+          emit("__ksDyn");
+          const argPos = skipTriviaAt(p + 1);
+          if (code[argPos] === '"' || code[argPos] === "'") {
+            const lit = readStringAt(argPos);
+            const after = skipTriviaAt(lit.end);
+            if (code[after] === ")" || code[after] === ",") pushSpec(lit.value, "dynamic");
+          }
+          i = end;
+          lastSig = "a";
+          continue;
+        } else if (code[p] === '"' || code[p] === "'") {
+          const lit = readStringAt(p);
+          const resolved = resolveSpec(lit.value);
+          pushSpec(lit.value, "static");
+          emit(`__ksReq(${JSON.stringify(resolved)});\n`);
+          i = lit.end;
+          lastSig = ";";
+          continue;
+        } else {
+          const result = emitImport(p, end);
+          i = result.nextPos;
+          lastSig = result.lastSig;
+          continue;
+        }
+      }
+      if (word === "export" && !propertyAccess) {
+        const p = skipTriviaAt(end);
+        const next = code[p];
+        if (next === "{") {
+          const close = findMatching(p, "{", "}");
+          if (close >= 0) {
+            const entries = parseSpecifierParts(code.slice(p + 1, close));
+            let pos = skipTriviaAt(close + 1);
+            const fromWord = readWordAt(pos);
+            if (fromWord && fromWord.word === "from") {
+              const litPos = skipTriviaAt(fromWord.end);
+              if (code[litPos] === '"' || code[litPos] === "'") {
+                const lit = readStringAt(litPos);
+                const resolved = resolveSpec(lit.value);
+                const req = `__ksReq(${JSON.stringify(resolved)})`;
+                pushSpec(lit.value, "static");
+                let text = "";
+                for (const entry of entries) {
+                  const exported = entry.alias;
+                  if (!exported) continue;
+                  text += `__exports[${JSON.stringify(exported)}] = ${req}[${JSON.stringify(entry.imported)}];\n`;
+                }
+                emit(text);
+                i = lit.end;
+                lastSig = ";";
+                continue;
+              }
+            }
+            for (const entry of entries) {
+              if (!/^[A-Za-z_$][\w$]*$/.test(entry.imported)) continue;
+              const exported = entry.alias || entry.imported;
+              deferredExports.push([entry.imported, exported]);
+            }
+            i = close + 1;
+            lastSig = ";";
+            continue;
+          }
+        } else if (next === "*") {
+          let pos = skipTriviaAt(p + 1);
+          let alias = "";
+          const asWord = readWordAt(pos);
+          if (asWord && asWord.word === "as") {
+            const id = readWordAt(skipTriviaAt(asWord.end));
+            if (!id) {
+              emit("export");
+              i = end;
+              lastSig = "a";
+              continue;
+            }
+            alias = id.word;
+            pos = skipTriviaAt(id.end);
+          }
+          const fromWord = readWordAt(pos);
+          if (fromWord && fromWord.word === "from") {
+            const litPos = skipTriviaAt(fromWord.end);
+            if (code[litPos] === '"' || code[litPos] === "'") {
+              const lit = readStringAt(litPos);
+              const resolved = resolveSpec(lit.value);
+              const req = `__ksReq(${JSON.stringify(resolved)})`;
+              pushSpec(lit.value, "static");
+              if (alias) {
+                emit(
+                  `(function(__m){__exports[${JSON.stringify(alias)}] = __m;})(${req});\n`,
+                );
+              } else {
+                emit(
+                  `(function(__m){for(var __k in __m){if(__k!=="default"&&` +
+                    `Object.prototype.hasOwnProperty.call(__m,__k))` +
+                    `__exports[__k]=__m[__k];}})(${req});\n`,
+                );
+              }
+              i = lit.end;
+              lastSig = ";";
+              continue;
+            }
+          }
+        } else if (isIdStart(next)) {
+          const kw = readWordAt(p);
+          if (kw && kw.word === "default") {
+            let prefix = "__exports.default = ";
+            const afterDefault = skipTriviaAt(kw.end);
+            const head = readWordAt(afterDefault);
+            let declName = "";
+            let fnDecl = false;
+            if (head && head.word === "function") {
+              fnDecl = true;
+              let np = skipTriviaAt(head.end);
+              if (code[np] === "*") np = skipTriviaAt(np + 1);
+              const id = readWordAt(np);
+              if (id) declName = id.word;
+            } else if (head && head.word === "class") {
+              const id = readWordAt(skipTriviaAt(head.end));
+              if (id) declName = id.word;
+            } else if (head && head.word === "async") {
+              const fn = readWordAt(skipTriviaAt(head.end));
+              if (fn && fn.word === "function") {
+                fnDecl = true;
+                let np = skipTriviaAt(fn.end);
+                if (code[np] === "*") np = skipTriviaAt(np + 1);
+                const id = readWordAt(np);
+                if (id) declName = id.word;
+              }
+            }
+            if (fnDecl && declName) {
+              hoistedExports.push(`__exports.default = ${declName};\n`);
+              i = kw.end;
+              lastSig = lastSig;
+              continue;
+            }
+            if (declName) prefix = `var ${declName} = ${prefix}`;
+            emit(prefix);
+            i = kw.end;
+            lastSig = "=";
+            continue;
+          }
+          if (kw && kw.word === "async") {
+            const fn = readWordAt(skipTriviaAt(kw.end));
+            if (fn && fn.word === "function") {
+              let np = skipTriviaAt(fn.end);
+              if (code[np] === "*") np = skipTriviaAt(np + 1);
+              const id = readWordAt(np);
+              if (id) hoistedExports.push(`__exports[${JSON.stringify(id.word)}] = ${id.word};\n`);
+              i = end;
+              lastSig = lastSig;
+              continue;
+            }
+          }
+          if (
+            kw &&
+            (kw.word === "function" ||
+              kw.word === "class" ||
+              kw.word === "const" ||
+              kw.word === "let" ||
+              kw.word === "var")
+          ) {
+            if (kw.word === "function") {
+              let np = skipTriviaAt(kw.end);
+              if (code[np] === "*") np = skipTriviaAt(np + 1);
+              const id = readWordAt(np);
+              if (id) hoistedExports.push(`__exports[${JSON.stringify(id.word)}] = ${id.word};\n`);
+            } else if (kw.word === "class") {
+              const id = readWordAt(skipTriviaAt(kw.end));
+              if (id) deferredExports.push([id.word, id.word]);
+            } else {
+              collectVarDeclNames(kw.end);
+            }
+            i = end;
+            lastSig = lastSig;
+            continue;
+          }
+        }
+      }
+      emit(word);
+      i = end;
+      lastSig = regexKeywords.has(word) ? "" : "a";
+      continue;
+    }
+    emit(ch);
+    lastSig = ch;
+    i += 1;
+  }
+  if (out) {
+    if (hoistedExports.length > 0) out.unshift(hoistedExports.join(""));
+    for (const [local, exported] of deferredExports) {
+      out.push(`__exports[${JSON.stringify(exported)}] = ${local};\n`);
+    }
+    return out.join("");
+  }
+  return "";
+}
+
+function moduleSourceSpecs(source, moduleUrl) {
+  const specs = [];
+  transformModuleSource(source, moduleUrl, { collectOnly: true, specs });
+  return specs;
 }
 
 function extractModuleScripts(html) {
@@ -836,100 +1683,75 @@ function extractModuleScripts(html) {
   return { html: out, scripts };
 }
 
-function transformModuleSource(source, moduleUrl) {
-  let code = String(source || "");
-  const exportedDecls = [];
-  code = code.replace(
-    /export\s*\{([^}]*)\}\s*from\s*(['"])([^'"]+)\2\s*;?/g,
-    (full, list, quote, spec) => {
-      const resolved = resolveModuleSpecifier(spec, moduleUrl);
-      const req = `__ksReq(${JSON.stringify(resolved)})`;
-      let out = "";
-      for (const part of String(list).split(",").map((s) => s.trim()).filter(Boolean)) {
-        const m = /^([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/.exec(part);
-        if (!m) continue;
-        const imported = m[1];
-        const exported = m[2] || m[1];
-        out += `__exports[${JSON.stringify(exported)}] = ${req}[${JSON.stringify(imported)}];\n`;
-      }
-      return out;
-    },
-  );
-  code = code.replace(/export\s*\*\s*from\s*(['"])([^'"]+)\1\s*;?/g, (full, quote, spec) => {
-    const resolved = resolveModuleSpecifier(spec, moduleUrl);
-    const req = `__ksReq(${JSON.stringify(resolved)})`;
-    return (
-      `(function(){var m=${req};Object.keys(m).forEach(function(k){` +
-      `if(k!=="default")__exports[k]=m[k];});})();\n`
-    );
-  });
-  code = code.replace(/export\s+default\s+/g, "__exports.default = ");
-  code = code.replace(/export\s*\{([^}]*)\}\s*;?/g, (full, list) => {
-    let out = "";
-    for (const part of String(list).split(",").map((s) => s.trim()).filter(Boolean)) {
-      const m = /^([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/.exec(part);
-      if (!m) continue;
-      const local = m[1];
-      const exported = m[2] || m[1];
-      out += `__exports[${JSON.stringify(exported)}] = ${local};\n`;
+function extractModulePreloads(html, baseUrl) {
+  const urls = [];
+  const seen = new Set();
+  for (const match of html.matchAll(/<link\b[^>]*>/gi)) {
+    const attrs = tagAttrs(match[0]);
+    const rel = (attrs.get("rel") || "").toLowerCase().split(/\s+/);
+    if (!rel.includes("modulepreload")) continue;
+    const href = (attrs.get("href") || "").trim();
+    if (!href) continue;
+    let url;
+    try {
+      url = new URL(href, baseUrl).href;
+    } catch {
+      continue;
     }
-    return out;
-  });
-  code = code.replace(
-    /\bexport\s+((?:async\s+)?function\s+([A-Za-z_$][\w$]*)|class\s+([A-Za-z_$][\w$]*)|(?:const|let|var)\s+([A-Za-z_$][\w$]*))/g,
-    (full, decl, fnName, className, varName) => {
-      const name = fnName || className || varName;
-      if (name) exportedDecls.push(name);
-      return decl;
-    },
-  );
-  const importRe = new RegExp(MODULE_IMPORT_SOURCE, "g");
-  code = code.replace(importRe, (full, def, ns, named, quote, spec) => {
-    if (!spec) return full;
-    const resolved = resolveModuleSpecifier(spec, moduleUrl);
-    const req = `__ksReq(${JSON.stringify(resolved)})`;
-    let out = "";
-    if (def) out += `var ${def} = ${req}.default;\n`;
-    if (ns) out += `var ${ns} = ${req};\n`;
-    if (named !== undefined) {
-      for (const part of String(named).split(",").map((s) => s.trim()).filter(Boolean)) {
-        const m = /^([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/.exec(part);
-        if (!m) continue;
-        const imported = m[1];
-        const local = m[2] || m[1];
-        out += `var ${local} = ${req}[${JSON.stringify(imported)}];\n`;
-      }
-    }
-    if (!out) out = `${req};\n`;
-    return out;
-  });
-  for (const name of exportedDecls) {
-    code += `\n__exports[${JSON.stringify(name)}] = ${name};`;
+    if (seen.has(url)) continue;
+    seen.add(url);
+    urls.push(url);
   }
-  return code;
-}
-
-function moduleImportSpecifiers(source) {
-  const specs = [];
-  const re = new RegExp(MODULE_IMPORT_SOURCE, "g");
-  let m;
-  while ((m = re.exec(source)) !== null) {
-    if (m[5]) specs.push(m[5]);
-  }
-  return specs;
+  return urls;
 }
 
 function buildModuleBundle(entries, defs) {
-  const lines = ["(function(){", "var __ksM = {};", "var __ksDefs = {};"];
-  lines.push(
-    "function __ksReq(u){if(__ksM[u])return __ksM[u];var e={};__ksM[u]=e;" +
-      "var d=__ksDefs[u];if(d){try{d(e,__ksReq);}catch(err){setTimeout(function(){throw err;},0);}}" +
+  const lines = [
+    "(function(){",
+    "var __ksM = {};",
+    "var __ksDefs = {};",
+    "var __ksLoading = {};",
+    `var __ksTransform = ${transformModuleSource.toString()};`,
+    "function __ksDynImport(spec, base){" +
+      "var url;try{url=new URL(String(spec),base).href;}catch(e){url=String(spec);}" +
+      "if(__ksDefs[url])return Promise.resolve().then(function(){return __ksReq(url);});" +
+      "if(__ksLoading[url])return __ksLoading[url];" +
+      "var promise=new Promise(function(resolve,reject){" +
+      "var seen={};var pending=0;var failed=false;" +
+      "function loadOne(u){" +
+      "if(seen[u]||__ksDefs[u])return;seen[u]=true;pending+=1;" +
+      "var fp;try{fp=fetch(u);}catch(e){if(!failed){failed=true;reject(e);}return;}" +
+      "Promise.resolve(fp).then(function(resp){" +
+      "if(!resp||resp.ok===false)throw new Error('Failed to load module '+u);" +
+      "return resp.text();" +
+      "}).then(function(src){" +
+      "var specs=[];var body=__ksTransform(String(src||''),u,{specs:specs});" +
+      "if(!__ksDefs[u]){__ksDefs[u]=function(__exports,__ksReq,__ksMeta,__ksDyn){" +
+      "var fn=new Function('__exports','__ksReq','__ksMeta','__ksDyn',body);" +
+      "fn(__exports,__ksReq,__ksMeta,__ksDyn);};}" +
+      "for(var k=0;k<specs.length;k++){var item=specs[k];" +
+      "if(!item||item.kind!=='static')continue;var dep;" +
+      "try{dep=new URL(item.spec,u).href;}catch(e2){dep=item.spec;}" +
+      "loadOne(dep);}" +
+      "pending-=1;if(pending===0&&!failed){var ns=__ksReq(url);resolve(ns);}" +
+      "},function(err){if(!failed){failed=true;reject(err);}});" +
+      "}" +
+      "loadOne(url);" +
+      "});" +
+      "__ksLoading[url]=promise;" +
+      "promise.then(function(){delete __ksLoading[url];},function(){delete __ksLoading[url];});" +
+      "return promise;}" +
+      "function __ksReq(u){" +
+      "if(__ksM[u])return __ksM[u];var e={};__ksM[u]=e;var d=__ksDefs[u];" +
+      "if(d){var meta={url:u,resolve:function(s){try{return new URL(s,u).href;}catch(err){return String(s);}}};" +
+      "var dyn=function(s){return __ksDynImport(s,u);};" +
+      "try{d(e,__ksReq,meta,dyn);}catch(err){setTimeout(function(){throw err;},0);}}" +
       "return e;}",
-  );
+  ];
   for (const [url, source] of defs) {
     const body = transformModuleSource(source, url);
     lines.push(
-      `__ksDefs[${JSON.stringify(url)}] = function(__exports, __ksReq) {\n${body}\n};`,
+      `__ksDefs[${JSON.stringify(url)}] = function(__exports, __ksReq, __ksMeta, __ksDyn) {\n${body}\n};`,
     );
   }
   for (const entry of entries) {
@@ -1083,10 +1905,23 @@ function scanSubresources(html, baseUrl) {
     if (as === "font") push(attrs.get("href"), "Font", cors);
     else if (as === "image") push(attrs.get("href"), "Image", cors);
   }
+  for (const m of html.matchAll(/<picture\b[^>]*>([\s\S]*?)<\/picture>/gi)) {
+    const picture = m[1] || "";
+    for (const sourceTag of picture.matchAll(/<source\b[^>]*>/gi)) {
+      const attrs = tagAttrs(sourceTag[0]);
+      const type = (attrs.get("type") || "").trim().toLowerCase();
+      if (type && !type.startsWith("image/")) continue;
+      const candidate = firstSrcsetUrl(attrs.get("srcset") || attrs.get("src") || "");
+      if (!candidate) continue;
+      push(candidate, "Image", attrs.has("crossorigin") ? "cors" : "no-cors");
+    }
+  }
   for (const m of html.matchAll(/<img\b[^>]*>/gi)) {
     const attrs = tagAttrs(m[0]);
-    if (!attrs.has("src")) continue;
-    push(attrs.get("src"), "Image", attrs.has("crossorigin") ? "cors" : "no-cors");
+    const candidate =
+      attrs.get("src") || firstSrcsetUrl(attrs.get("srcset") || "");
+    if (!candidate) continue;
+    push(candidate, "Image", attrs.has("crossorigin") ? "cors" : "no-cors");
   }
   for (const m of html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)) {
     scanCssUrls(m[1] || "", push);
@@ -1227,6 +2062,11 @@ class RetainedPageScriptSession extends RpcTarget {
     this.pendingMutations = [];
     this.pendingUpstream = [];
     this.pendingDocumentReopened = false;
+    this.reopenedNeedsLoad = false;
+    this.reopenedProcessing = false;
+    this.reopenedDepth = 0;
+    this.reopenedScripts = new Set();
+    this.scriptLoadUrls = new Set();
     this.pendingPreloads = [];
     this.initialNavigateFlush = false;
     this.imageStates = new Map();
@@ -1249,6 +2089,7 @@ class RetainedPageScriptSession extends RpcTarget {
     this.scriptExecutionDisabled = false;
     this.layoutMode = "full";
     this.preloaded = new Set();
+    this.preloadTasks = new Map();
     this.uaFontsLoaded = false;
     this.detachedFrames = new Set();
     this.scripts = new Map();
@@ -1256,6 +2097,10 @@ class RetainedPageScriptSession extends RpcTarget {
     this.cookies = "";
     this.reloadSerial = 0;
     this.closed = false;
+    this.closedResolve = null;
+    this.closedPromise = new Promise((resolve) => {
+      this.closedResolve = resolve;
+    });
   }
 
   withLock(fn) {
@@ -1534,7 +2379,10 @@ class RetainedPageScriptSession extends RpcTarget {
     const attachedFrames = [];
     if (events.documentReopened === true) {
       this.pendingDocumentReopened = true;
+      this.reopenedNeedsLoad = true;
       this.imageStates.clear();
+      this.reopenedScripts.clear();
+      this.scriptLoadUrls.clear();
       count += 1;
     }
     const frameEvents = Array.isArray(events.frameEvents) ? events.frameEvents : [];
@@ -1689,17 +2537,22 @@ class RetainedPageScriptSession extends RpcTarget {
       if (decoded.byteLength > 0) bodyBytes = decoded;
     }
     try {
-      const initial = await sendOutbound(this, url, method, reqHeaders, bodyBuffer(bodyBytes));
-      if (!initial) throw new TypeError("Failed to fetch");
-      const followed = await followRedirects(
-        this,
-        initial,
-        url,
-        method,
-        reqHeaders,
-        bodyBytes,
-        redirectMode,
+      const initial = await this.raceClosed(
+        sendOutbound(this, url, method, reqHeaders, bodyBuffer(bodyBytes)),
+        null,
       );
+      if (!initial) {
+        if (this.closed) return;
+        throw new TypeError("Failed to fetch");
+      }
+      const followed = await this.raceClosed(
+        followRedirects(this, initial, url, method, reqHeaders, bodyBytes, redirectMode),
+        null,
+      );
+      if (!followed) {
+        if (this.closed) return;
+        throw new TypeError("Failed to fetch");
+      }
       const response = followed.response;
       const respHeaders = [];
       if (response?.headers && typeof response.headers.forEach === "function") {
@@ -1711,9 +2564,17 @@ class RetainedPageScriptSession extends RpcTarget {
       }
       const eventStream =
         resourceType === "EventSource" || isEventStreamResponse(response);
-      const body = eventStream
-        ? await readEventStreamPrefix(response)
-        : new Uint8Array(await response.arrayBuffer());
+      let body;
+      if (eventStream) {
+        body = await readEventStreamPrefix(response);
+      } else {
+        const bytes = await this.readResponseBytes(response);
+        if (!bytes) {
+          if (this.closed) return;
+          throw new TypeError("Failed to fetch");
+        }
+        body = bytes;
+      }
       this.ksCall("__ks.deliverFetch", {
         id,
         ok: true,
@@ -1759,17 +2620,22 @@ class RetainedPageScriptSession extends RpcTarget {
       if (decoded.byteLength > 0) bodyBytes = decoded;
     }
     try {
-      const initial = await sendOutbound(this, url, method, reqHeaders, bodyBuffer(bodyBytes));
-      if (!initial) throw new TypeError("Failed to fetch");
-      const followed = await followRedirects(
-        this,
-        initial,
-        url,
-        method,
-        reqHeaders,
-        bodyBytes,
-        "follow",
+      const initial = await this.raceClosed(
+        sendOutbound(this, url, method, reqHeaders, bodyBuffer(bodyBytes)),
+        null,
       );
+      if (!initial) {
+        if (this.closed) return;
+        throw new TypeError("Failed to fetch");
+      }
+      const followed = await this.raceClosed(
+        followRedirects(this, initial, url, method, reqHeaders, bodyBytes, "follow"),
+        null,
+      );
+      if (!followed) {
+        if (this.closed) return;
+        throw new TypeError("Failed to fetch");
+      }
       const response = followed.response;
       const respHeaders = [];
       if (response?.headers && typeof response.headers.forEach === "function") {
@@ -1779,7 +2645,11 @@ class RetainedPageScriptSession extends RpcTarget {
           respHeaders.push([name, String(value)]);
         });
       }
-      const buffer = await response.arrayBuffer();
+      const body = await this.readResponseBytes(response);
+      if (!body) {
+        if (this.closed) return;
+        throw new TypeError("Failed to fetch");
+      }
       respHeaders.push(["x-kitesurf-final-url", followed.url]);
       this.ksCall("__ks.deliverXhr", {
         id,
@@ -1788,7 +2658,7 @@ class RetainedPageScriptSession extends RpcTarget {
         statusText: String(response.statusText || ""),
         url: followed.url,
         headers: respHeaders,
-        bodyBase64: bytesToBase64(new Uint8Array(buffer)),
+        bodyBase64: bytesToBase64(body),
         error: null,
       });
     } catch (err) {
@@ -1808,19 +2678,20 @@ class RetainedPageScriptSession extends RpcTarget {
   async deliverPendingScriptLoad(item) {
     const id = item?.id;
     const url = typeof item?.url === "string" ? item.url : "";
+    if (url) this.scriptLoadUrls.add(url);
     const headers = [
       ["x-kitesurf-resource-type", "Script"],
       ["x-kitesurf-allow-cross-origin", "1"],
       ["x-kitesurf-script-cors", "no-cors"],
     ];
     try {
-      const response = this.outbound
-        ? await this.outbound({ url, method: "GET", headers, body: null })
-        : await fetch(url, { headers });
+      const followed = await this.fetchOutboundResource(url, headers, "follow");
+      const response = followed?.response;
       if (!response || response.ok === false) {
         try {
           await response?.body?.cancel?.();
         } catch {}
+        if (this.closed) return;
         this.ksCall("__ks.deliverScriptLoad", {
           id,
           ok: false,
@@ -1829,14 +2700,17 @@ class RetainedPageScriptSession extends RpcTarget {
         });
         return;
       }
-      const text = await response.text();
+      const text = await this.readResponseText(response);
+      if (this.closed) return;
+      if (text === null) throw new TypeError(`Failed to load script at ${url}`);
       this.ksCall("__ks.deliverScriptLoad", {
         id,
         ok: true,
-        source: typeof text === "string" ? text : "",
+        source: text,
         error: null,
       });
     } catch (err) {
+      if (this.closed) return;
       this.ksCall("__ks.deliverScriptLoad", {
         id,
         ok: false,
@@ -1856,13 +2730,13 @@ class RetainedPageScriptSession extends RpcTarget {
       ["x-kitesurf-credentials", "same-origin"],
     ];
     try {
-      const response = this.outbound
-        ? await this.outbound({ url, method: "GET", headers, body: null })
-        : await fetch(url, { headers });
+      const followed = await this.fetchOutboundResource(url, headers, "follow");
+      const response = followed?.response;
       if (!response || response.ok === false) {
         try {
           await response?.body?.cancel?.();
         } catch {}
+        if (this.closed) return;
         this.ksCall("__ks.deliverStyleLoad", {
           id,
           ok: false,
@@ -1872,15 +2746,18 @@ class RetainedPageScriptSession extends RpcTarget {
         });
         return;
       }
-      const text = await response.text();
+      const text = await this.readResponseText(response);
+      if (this.closed) return;
+      if (text === null) throw new TypeError(`Failed to load style at ${url}`);
       this.ksCall("__ks.deliverStyleLoad", {
         id,
         ok: true,
-        css: typeof text === "string" ? text : "",
+        css: text,
         url,
         error: null,
       });
     } catch (err) {
+      if (this.closed) return;
       this.ksCall("__ks.deliverStyleLoad", {
         id,
         ok: false,
@@ -2069,6 +2946,103 @@ class RetainedPageScriptSession extends RpcTarget {
     }
   }
 
+  async executeReopenedExternalScripts() {
+    let rootId = 0;
+    try {
+      const doc = this.wasm.cdp("DOM.getDocument", { depth: 0 });
+      rootId = doc?.result?.root?.nodeId ?? 0;
+    } catch {}
+    if (!rootId) return;
+    let ids = [];
+    try {
+      const found = this.wasm.cdp("DOM.querySelectorAll", { nodeId: rootId, selector: "script" });
+      ids = Array.isArray(found?.result?.nodeIds) ? found.result.nodeIds : [];
+    } catch {
+      return;
+    }
+    const baseUrl =
+      this.url && this.url !== "about:blank" ? this.url : this.readLocationHref() || this.url;
+    for (const nodeId of ids) {
+      if (this.closed) return;
+      if (this.reopenedScripts.has(nodeId)) continue;
+      let attrs = [];
+      try {
+        const result = this.wasm.cdp("DOM.getAttributes", { nodeId });
+        attrs = Array.isArray(result?.result?.attributes) ? result.result.attributes : [];
+      } catch {
+        continue;
+      }
+      let src = "";
+      let type = "";
+      let nomodule = false;
+      for (let i = 0; i + 1 < attrs.length; i += 2) {
+        const name = String(attrs[i]).toLowerCase();
+        if (name === "src") src = decodeHtmlAttr(String(attrs[i + 1]));
+        else if (name === "type") type = String(attrs[i + 1]).trim().toLowerCase();
+        else if (name === "nomodule") nomodule = true;
+      }
+      if (!src.trim() || nomodule) continue;
+      if (
+        type &&
+        ![
+          "text/javascript",
+          "application/javascript",
+          "application/ecmascript",
+          "text/ecmascript",
+          "module",
+        ].includes(type)
+      ) {
+        continue;
+      }
+      let url;
+      try {
+        url = new URL(src.trim(), baseUrl).href;
+      } catch {
+        continue;
+      }
+      if (!/^https?:/i.test(url) && !/^data:/i.test(url)) continue;
+      if (this.scriptLoadUrls.has(url)) continue;
+      this.reopenedScripts.add(nodeId);
+      let source = null;
+      if (/^data:/i.test(url)) {
+        const decoded = decodeDataUrl(url);
+        if (decoded) source = dec.decode(decoded.bytes);
+      } else {
+        source = await this.fetchModuleSource(url);
+      }
+      if (source === null) {
+        this.dispatchLoadEventForNode(nodeId, "error");
+        continue;
+      }
+      let expression = source;
+      if (type === "module") {
+        expression = await this.buildModuleBundleForEntry(url, source);
+      }
+      if (expression.trim()) {
+        try {
+          this.wasm.cdp("Runtime.evaluate", {
+            expression,
+            returnByValue: true,
+            awaitPromise: false,
+          });
+        } catch {}
+      }
+      this.dispatchLoadEventForNode(nodeId, "load");
+    }
+  }
+
+  async loadReopenedDocumentResources() {
+    if (this.closed) return;
+    if (this.reopenedDepth >= 4) return;
+    this.reopenedDepth += 1;
+    try {
+      await this.executeReopenedExternalScripts();
+      await this.loadPendingImages();
+    } finally {
+      this.reopenedDepth -= 1;
+    }
+  }
+
   async flushHostEvents({ pumpAsync = false, maxTimerWaitMs = 2000 } = {}) {
     let busy = false;
     let firedTotal = 0;
@@ -2132,6 +3106,7 @@ class RetainedPageScriptSession extends RpcTarget {
         for (const item of pending) {
           void this.deliverPendingFetch(item).catch(() => {});
         }
+        await new Promise((resolve) => setTimeout(resolve, 0));
         continue;
       }
       const pendingXhrs = Array.isArray(events.pendingXhrs) ? events.pendingXhrs : [];
@@ -2140,6 +3115,7 @@ class RetainedPageScriptSession extends RpcTarget {
         for (const item of pendingXhrs) {
           void this.deliverPendingXhr(item).catch(() => {});
         }
+        await new Promise((resolve) => setTimeout(resolve, 0));
         continue;
       }
       const pendingScriptLoads = Array.isArray(events.pendingScriptLoads)
@@ -2186,6 +3162,16 @@ class RetainedPageScriptSession extends RpcTarget {
       if (fired <= 0) break;
       firedTotal += fired;
       busy = true;
+    }
+    if (this.reopenedNeedsLoad && !this.reopenedProcessing) {
+      this.reopenedNeedsLoad = false;
+      this.reopenedProcessing = true;
+      try {
+        await this.loadReopenedDocumentResources();
+        if (!this.closed) await this.flushHostEvents({ pumpAsync: false });
+      } finally {
+        this.reopenedProcessing = false;
+      }
     }
     return { busy, fired: firedTotal, nextTimerMs };
   }
@@ -2248,16 +3234,69 @@ class RetainedPageScriptSession extends RpcTarget {
     return resp?.result ?? {};
   }
 
+  async raceClosed(promise, fallback = null) {
+    if (this.closed) return fallback;
+    try {
+      return await Promise.race([
+        Promise.resolve(promise),
+        this.closedPromise.then(() => fallback),
+      ]);
+    } catch {
+      return fallback;
+    }
+  }
+
+  async readResponseBytes(response) {
+    const buffer = await this.raceClosed(response.arrayBuffer(), null);
+    if (!buffer) return null;
+    return new Uint8Array(buffer);
+  }
+
+  async readResponseText(response) {
+    const text = await this.raceClosed(response.text(), null);
+    return typeof text === "string" ? text : null;
+  }
+
+  async fetchOutboundResource(url, headers, redirectMode = "follow") {
+    if (this.closed) return null;
+    try {
+      const initial = await this.raceClosed(
+        sendOutbound(this, url, "GET", headers, null),
+        null,
+      );
+      if (!initial) return null;
+      return await this.raceClosed(
+        followRedirects(this, initial, url, "GET", headers, null, redirectMode),
+        null,
+      );
+    } catch {
+      return null;
+    }
+  }
+
   async preloadSubresource(sub) {
-    if (!sub || !sub.url) return;
-    if (this.preloaded.has(sub.url)) return;
-    this.preloaded.add(sub.url);
+    if (!sub || !sub.url) return false;
+    if (this.preloaded.has(sub.url)) return true;
+    const existing = this.preloadTasks.get(sub.url);
+    if (existing) return existing;
+    const task = this.preloadSubresourceInner(sub);
+    this.preloadTasks.set(sub.url, task);
+    try {
+      return await task;
+    } finally {
+      if (this.preloadTasks.get(sub.url) === task) this.preloadTasks.delete(sub.url);
+    }
+  }
+
+  async preloadSubresourceInner(sub) {
     if (/^data:/i.test(sub.url)) {
       const decoded = decodeDataUrl(sub.url);
       if (decoded && decoded.bytes.byteLength > 0) {
         this.wasm.preload(sub.url, 200, decoded.contentType, decoded.bytes);
+        this.preloaded.add(sub.url);
+        return true;
       }
-      return;
+      return false;
     }
     try {
       const headers = [
@@ -2276,15 +3315,14 @@ class RetainedPageScriptSession extends RpcTarget {
           sub.cors || "no-cors",
         ]);
       }
-      const response = this.outbound
-        ? await this.outbound({ url: sub.url, method: "GET", headers, body: null })
-        : await fetch(sub.url, { headers });
-      if (!response) return;
+      const followed = await this.fetchOutboundResource(sub.url, headers, "follow");
+      const response = followed?.response;
+      if (!response) return false;
       if (response.ok === false) {
         try {
           await response.body?.cancel();
         } catch {}
-        return;
+        return false;
       }
       const fallbackTypes = {
         Stylesheet: "text/css",
@@ -2299,11 +3337,17 @@ class RetainedPageScriptSession extends RpcTarget {
           await response.body?.cancel?.();
         } catch {}
         this.wasm.preload(sub.url, 200, "application/x-kitesurf-engine-image", engineRef);
+        this.preloaded.add(sub.url);
         if (this.pageLoaded) this.markPaintDirty();
-        return;
+        return true;
       }
-      const contentType = response.headers?.get?.("content-type") || fallbackType;
-      let body = new Uint8Array(await response.arrayBuffer());
+      let contentType = response.headers?.get?.("content-type") || fallbackType;
+      let body = await this.readResponseBytes(response);
+      if (!body) return false;
+      if (sub.kind === "Image") {
+        contentType = normalizeImageContentType(sub.url, contentType, body);
+        if (body.byteLength === 0) return false;
+      }
       if (
         sub.kind === "Stylesheet" &&
         body.byteLength >= 2 &&
@@ -2318,6 +3362,7 @@ class RetainedPageScriptSession extends RpcTarget {
         } catch {}
       }
       this.wasm.preload(sub.url, response.status || 200, contentType, body);
+      this.preloaded.add(sub.url);
       if (this.pageLoaded && body.byteLength > 0 && sub.kind !== "Stylesheet") {
         this.markPaintDirty();
       }
@@ -2362,7 +3407,10 @@ class RetainedPageScriptSession extends RpcTarget {
           await Promise.all(extra.map((child) => this.preloadSubresource(child)));
         }
       }
-    } catch {}
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async fetchFontBytes(url) {
@@ -2372,9 +3420,8 @@ class RetainedPageScriptSession extends RpcTarget {
         ["x-kitesurf-initiator", "parser"],
         ["x-kitesurf-allow-cross-origin", "1"],
       ];
-      const response = this.outbound
-        ? await this.outbound({ url, method: "GET", headers, body: null })
-        : await fetch(url, { headers });
+      const followed = await this.fetchOutboundResource(url, headers, "follow");
+      const response = followed?.response;
       if (!response || response.ok === false) {
         try {
           await response?.body?.cancel?.();
@@ -2382,8 +3429,8 @@ class RetainedPageScriptSession extends RpcTarget {
         return null;
       }
       const contentType = response.headers?.get?.("content-type") || "font/woff2";
-      const bytes = new Uint8Array(await response.arrayBuffer());
-      if (bytes.byteLength === 0) return null;
+      const bytes = await this.readResponseBytes(response);
+      if (!bytes || bytes.byteLength === 0) return null;
       this.wasm.preload(url, response.status || 200, contentType, bytes);
       return bytes;
     } catch {
@@ -2392,68 +3439,123 @@ class RetainedPageScriptSession extends RpcTarget {
   }
 
   async fetchModuleSource(url) {
+    if (/^data:/i.test(url)) {
+      const decoded = decodeDataUrl(url);
+      if (!decoded) return null;
+      try {
+        return dec.decode(decoded.bytes);
+      } catch {
+        return null;
+      }
+    }
+    if (/^blob:/i.test(url)) {
+      return this.readPageBlobText(url);
+    }
     try {
       const headers = [
         ["x-kitesurf-resource-type", "Script"],
         ["x-kitesurf-initiator", "parser"],
         ["x-kitesurf-allow-cross-origin", "1"],
         ["x-kitesurf-script-cors", "no-cors"],
+        ["x-kitesurf-credentials", "same-origin"],
       ];
-      const response = this.outbound
-        ? await this.outbound({ url, method: "GET", headers, body: null })
-        : await fetch(url, { headers });
+      const followed = await this.fetchOutboundResource(url, headers, "follow");
+      const response = followed?.response;
       if (!response || response.ok === false) {
         try {
           await response?.body?.cancel?.();
         } catch {}
         return null;
       }
-      const text = await response.text();
-      return typeof text === "string" ? text : "";
+      const text = await this.readResponseText(response);
+      return text === null ? null : text;
     } catch {
       return null;
     }
   }
 
+  async collectModuleDefs(entries, extraRoots) {
+    const defs = new Map();
+    const queued = new Set();
+    const queue = [];
+    let bytes = 0;
+    const addSource = (url, source, depth) => {
+      if (!url || defs.has(url)) return;
+      if (defs.size >= MAX_MODULE_SCRIPTS || depth > MAX_MODULE_DEPTH) return;
+      const text = String(source ?? "");
+      if (text.length > MAX_MODULE_BYTES || bytes + text.length > MAX_MODULE_BYTES) {
+        defs.set(url, "");
+        return;
+      }
+      bytes += text.length;
+      defs.set(url, text);
+      for (const item of moduleSourceSpecs(text, url)) {
+        if (!item || item.kind !== "static") continue;
+        const dep = resolveModuleSpecifier(item.spec, url);
+        if (defs.has(dep) || queued.has(dep)) continue;
+        queued.add(dep);
+        queue.push({ url: dep, depth: depth + 1 });
+      }
+    };
+    for (const entry of entries) addSource(entry.url, entry.source, 0);
+    for (const root of extraRoots || []) {
+      if (!root || defs.has(root) || queued.has(root)) continue;
+      queued.add(root);
+      queue.push({ url: root, depth: 0 });
+    }
+    while (queue.length > 0 && defs.size < MAX_MODULE_SCRIPTS) {
+      const wave = queue.splice(0, 16);
+      const loaded = await Promise.all(
+        wave.map(async (item) => ({
+          url: item.url,
+          depth: item.depth,
+          source: await this.fetchModuleSource(item.url),
+        })),
+      );
+      for (const item of loaded) {
+        if (defs.has(item.url)) continue;
+        if (item.source === null) {
+          if (defs.size < MAX_MODULE_SCRIPTS) defs.set(item.url, "");
+          continue;
+        }
+        addSource(item.url, item.source, item.depth);
+      }
+    }
+    return defs;
+  }
+
+  async buildModuleBundleForEntry(url, source) {
+    const defs = await this.collectModuleDefs([{ url, source }], []);
+    return buildModuleBundle([{ url, source }], defs);
+  }
+
   async prepareModuleScripts(html, docUrl) {
     const extracted = extractModuleScripts(html);
     if (!extracted || extracted.scripts.length === 0) return html;
-    const entries = [];
-    for (let i = 0; i < extracted.scripts.length; i++) {
-      const script = extracted.scripts[i];
-      let url;
-      let source;
-      if (script.src) {
+    const scripts = extracted.scripts;
+    const fetched = await Promise.all(
+      scripts.map(async (script, index) => {
+        if (!script.src) {
+          return {
+            url: String(docUrl).split("#")[0] + "#ks-module-" + index,
+            source: script.inline,
+          };
+        }
+        let url;
         try {
           url = new URL(script.src, docUrl).href;
         } catch {
-          continue;
+          return null;
         }
-        source = await this.fetchModuleSource(url);
-        if (source === null) continue;
-      } else {
-        url = String(docUrl).split("#")[0] + "#ks-module-" + i;
-        source = script.inline;
-      }
-      entries.push({ url, source });
-    }
+        const source = await this.fetchModuleSource(url);
+        if (source === null) return null;
+        return { url, source };
+      }),
+    );
+    const entries = fetched.filter(Boolean);
     if (entries.length === 0) return extracted.html;
-    const defs = new Map();
-    const collect = async (url, source) => {
-      if (defs.has(url)) return;
-      defs.set(url, source);
-      for (const spec of moduleImportSpecifiers(source)) {
-        const dep = resolveModuleSpecifier(spec, url);
-        if (defs.has(dep)) continue;
-        const depSource = await this.fetchModuleSource(dep);
-        if (depSource === null) {
-          defs.set(dep, "");
-          continue;
-        }
-        await collect(dep, depSource);
-      }
-    };
-    for (const entry of entries) await collect(entry.url, entry.source);
+    const preloadUrls = extractModulePreloads(extracted.html, docUrl);
+    const defs = await this.collectModuleDefs(entries, preloadUrls);
     const bundle = buildModuleBundle(entries, defs);
     const safe = bundle.replace(/<\/script/gi, "<\\/script");
     return insertScriptBeforeBodyClose(extracted.html, `<script>${safe}</script>`);
@@ -2467,9 +3569,8 @@ class RetainedPageScriptSession extends RpcTarget {
         ["x-kitesurf-allow-cross-origin", "1"],
         ["x-kitesurf-image-cors", "no-cors"],
       ];
-      const response = this.outbound
-        ? await this.outbound({ url, method: "GET", headers, body: null })
-        : await fetch(url, { headers });
+      const followed = await this.fetchOutboundResource(url, headers, "follow");
+      const response = followed?.response;
       if (!response) return false;
       if (response.ok === false) {
         try {
@@ -2483,18 +3584,90 @@ class RetainedPageScriptSession extends RpcTarget {
           await response.body?.cancel?.();
         } catch {}
         this.wasm.preload(url, 200, "application/x-kitesurf-engine-image", engineRef);
+        this.preloaded.add(url);
         return true;
       }
-      const contentType = response.headers?.get?.("content-type") || "application/octet-stream";
-      const bytes = new Uint8Array(await response.arrayBuffer());
+      const rawType = response.headers?.get?.("content-type") || "";
+      const bytes = await this.readResponseBytes(response);
+      if (!bytes || bytes.byteLength === 0) return false;
+      const contentType = normalizeImageContentType(url, rawType, bytes);
       this.wasm.preload(url, response.status || 200, contentType, bytes);
+      this.preloaded.add(url);
       return true;
     } catch {
       return false;
     }
   }
 
+  async loadPendingImageUrl(url) {
+    const task = this.preloadTasks.get(url);
+    if (task) {
+      try {
+        if (await task) return true;
+      } catch {}
+    }
+    if (this.preloaded.has(url)) return true;
+    return this.fetchPendingImage(url);
+  }
+
+  collectPictureImageSources(rootId) {
+    const map = new Map();
+    let pictureIds = [];
+    try {
+      const found = this.wasm.cdp("DOM.querySelectorAll", {
+        nodeId: rootId,
+        selector: "picture",
+      });
+      pictureIds = Array.isArray(found?.result?.nodeIds) ? found.result.nodeIds : [];
+    } catch {
+      return map;
+    }
+    for (const pictureId of pictureIds) {
+      let node = null;
+      try {
+        const described = this.wasm.cdp("DOM.describeNode", { nodeId: pictureId, depth: -1 });
+        node = described?.result?.node ?? null;
+      } catch {
+        continue;
+      }
+      if (!node) continue;
+      let sourceUrl = "";
+      const imgIds = [];
+      const walk = (current) => {
+        if (!current || typeof current !== "object") return;
+        const local = String(current.localName || "").toLowerCase();
+        const attrs = new Map();
+        const list = Array.isArray(current.attributes) ? current.attributes : [];
+        for (let i = 0; i + 1 < list.length; i += 2) {
+          attrs.set(String(list[i]).toLowerCase(), decodeHtmlAttr(String(list[i + 1])));
+        }
+        if (local === "source" && !sourceUrl) {
+          const type = (attrs.get("type") || "").trim().toLowerCase();
+          const media = (attrs.get("media") || "").trim();
+          if (
+            (!type || type.startsWith("image/")) &&
+            (!media || media === "all" || media === "screen")
+          ) {
+            const raw = attrs.get("srcset") || attrs.get("src") || "";
+            const picked = firstSrcsetUrl(raw);
+            if (picked) sourceUrl = picked;
+          }
+        } else if (local === "img" && typeof current.nodeId === "number") {
+          imgIds.push(current.nodeId);
+        }
+        const children = Array.isArray(current.children) ? current.children : [];
+        for (const child of children) walk(child);
+      };
+      walk(node);
+      if (sourceUrl) {
+        for (const id of imgIds) map.set(id, sourceUrl);
+      }
+    }
+    return map;
+  }
+
   async loadPendingImages() {
+    if (this.closed) return false;
     let rootId = 0;
     try {
       const doc = this.wasm.cdp("DOM.getDocument", { depth: 0 });
@@ -2511,6 +3684,11 @@ class RetainedPageScriptSession extends RpcTarget {
     } catch {
       return false;
     }
+    const pictureSources = this.collectPictureImageSources(rootId);
+    const baseUrl =
+      this.url && this.url !== "about:blank"
+        ? this.url
+        : this.readLocationHref() || this.url;
     let changed = false;
     const loaded = [];
     const nodesByUrl = new Map();
@@ -2523,28 +3701,25 @@ class RetainedPageScriptSession extends RpcTarget {
         continue;
       }
       let src = "";
-      let loading = "";
+      let srcset = "";
       for (let i = 0; i + 1 < attrs.length; i += 2) {
         const name = String(attrs[i]).toLowerCase();
-        if (name === "src") src = String(attrs[i + 1]);
-        else if (name === "loading") loading = String(attrs[i + 1]);
+        if (name === "src") src = decodeHtmlAttr(String(attrs[i + 1]));
+        else if (name === "srcset") srcset = decodeHtmlAttr(String(attrs[i + 1]));
       }
-      if (!src.trim()) continue;
-      if (loading.trim().toLowerCase() === "lazy") continue;
+      const pictureSrc = pictureSources.get(nodeId) || "";
+      let chosen = pictureSrc || src;
+      if (!chosen.trim()) chosen = firstSrcsetUrl(srcset);
+      if (!chosen.trim()) continue;
       let url;
       try {
-        url = new URL(src.trim(), this.url).href;
+        url = new URL(chosen.trim(), baseUrl).href;
       } catch {
         continue;
       }
       if (!/^(https?|data):/i.test(url)) continue;
       if (this.imageStates.get(nodeId) === url) continue;
       this.imageStates.set(nodeId, url);
-      if (this.preloaded.has(url)) {
-        loaded.push(nodeId);
-        changed = true;
-        continue;
-      }
       if (/^data:/i.test(url)) {
         const decoded = decodeDataUrl(url);
         if (decoded) this.wasm.preload(url, 200, decoded.contentType, decoded.bytes);
@@ -2562,11 +3737,10 @@ class RetainedPageScriptSession extends RpcTarget {
       const batch = urls.slice(i, i + IMAGE_FETCH_CONCURRENCY);
       await Promise.all(
         batch.map(async (url) => {
-          const ok = await this.fetchPendingImage(url);
+          const ok = await this.loadPendingImageUrl(url);
           changed = true;
           const nodes = nodesByUrl.get(url) || [];
           if (ok) {
-            this.preloaded.add(url);
             for (const nodeId of nodes) loaded.push(nodeId);
           } else {
             for (const nodeId of nodes) this.dispatchLoadEventForNode(nodeId, "error");
@@ -2574,6 +3748,7 @@ class RetainedPageScriptSession extends RpcTarget {
         }),
       );
     }
+    if (this.closed) return changed;
     if (changed) {
       try {
         this.ksCall("__ks.recordScene", {});
@@ -2664,9 +3839,14 @@ class RetainedPageScriptSession extends RpcTarget {
       } catch {}
     }
     this.preloaded.clear();
+    this.preloadTasks.clear();
     this.pendingPreloads = [];
     this.imageStates.clear();
+    this.reopenedScripts.clear();
+    this.scriptLoadUrls.clear();
+    this.reopenedNeedsLoad = false;
     this.pageLoaded = false;
+    this.url = docUrl;
     if (/^https?:/i.test(docUrl)) {
       this.wasm.preload(docUrl, 200, "text/html; charset=utf-8", enc.encode(htmlText));
     }
@@ -3855,6 +5035,9 @@ class RetainedPageScriptSession extends RpcTarget {
   close() {
     if (this.closed) return;
     this.closed = true;
+    try {
+      this.closedResolve?.();
+    } catch {}
     for (const stub of [this.upstream, this.outbound]) {
       try {
         stub?.[Symbol.dispose]?.();

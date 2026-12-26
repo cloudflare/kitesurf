@@ -16,18 +16,23 @@ use crate::state::{WaveWindState, make_dom_rect, make_js_array, with_state, with
 use crate::traits::WaveNode;
 use crate::traits::{WaveDocument, WaveElement, WaveGeometry, WavePage};
 
-use super::collections::{collection_by_class_name, collection_by_tag_name, collection_by_tag_name_ns};
+use super::collections::{
+    bump_dom_epoch, collection_by_class_name, collection_by_tag_name, collection_by_tag_name_ns,
+    is_in_main_document,
+};
 use super::dom_rect::{dict_f64, make_dom_point, make_dom_quad, point_init};
 use super::event_target::{dispatch_event_on, dispatch_simple_event};
 use super::helpers::{
-    arg, arg_f64, arg_i32, arg_str, f64_of, first_child_of, get_internal, get_prop, get_prop_str,
-    is_fragment, node_kind, node_list_value, opt_str, parent_of, set_internal, str_of, this_node,
-    throw_dom_exception, wrap_node, wrap_opt,
+    arg, arg_f64, arg_i32, arg_str, ext_notify_child_list, f64_of, first_child_of, get_internal,
+    get_prop, get_prop_str, is_fragment, node_children, node_kind, node_list_value, opt_str,
+    parent_of, set_internal, str_of, this_node, throw_dom_exception, wrap_node, wrap_opt,
 };
 use super::mutation::{
     RelativeInsert, args_to_nodes, dom_insert_before, dom_remove_child, insert_relative,
-    parse_html_fragment_nodes, remove_all_children, viable_next_sibling,
+    on_subtree_connected, parse_html_fragment_nodes, viable_next_sibling,
 };
+use super::named_props::{register_named_subtree, unregister_named_subtree};
+use super::node::{invalidate_style_sheet_if_style, pre_insert_validity, queue_script_parent_if_needed};
 
 pub(super) fn element_scroll_metrics(
     _vm: &mut Vm,
@@ -598,6 +603,9 @@ pub(super) fn element_append(
     for child in nodes {
         dom_insert_before(vm, host, node, child, None)?;
     }
+    invalidate_style_sheet_if_style(vm, host, node);
+    queue_script_parent_if_needed(vm, node);
+    crate::run_sync_scripts(vm, host);
     Ok(Value::UNDEFINED)
 }
 
@@ -613,6 +621,9 @@ pub(super) fn element_prepend(
     for child in nodes {
         dom_insert_before(vm, host, node, child, reference)?;
     }
+    invalidate_style_sheet_if_style(vm, host, node);
+    queue_script_parent_if_needed(vm, node);
+    crate::run_sync_scripts(vm, host);
     Ok(Value::UNDEFINED)
 }
 
@@ -624,6 +635,11 @@ pub(super) fn element_before(
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
     insert_relative(vm, host, node, args, RelativeInsert::Before)?;
+    if let Some(parent) = parent_of(vm, node) {
+        invalidate_style_sheet_if_style(vm, host, parent);
+        queue_script_parent_if_needed(vm, parent);
+    }
+    crate::run_sync_scripts(vm, host);
     Ok(Value::UNDEFINED)
 }
 
@@ -635,6 +651,11 @@ pub(super) fn element_after(
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
     insert_relative(vm, host, node, args, RelativeInsert::After)?;
+    if let Some(parent) = parent_of(vm, node) {
+        invalidate_style_sheet_if_style(vm, host, parent);
+        queue_script_parent_if_needed(vm, parent);
+    }
+    crate::run_sync_scripts(vm, host);
     Ok(Value::UNDEFINED)
 }
 
@@ -646,6 +667,7 @@ pub(super) fn element_replace_with(
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
     insert_relative(vm, host, node, args, RelativeInsert::ReplaceWith)?;
+    crate::run_sync_scripts(vm, host);
     Ok(Value::UNDEFINED)
 }
 
@@ -656,11 +678,59 @@ pub(super) fn element_replace_children(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    remove_all_children(vm, host, node);
     let nodes = args_to_nodes(vm, host, args)?;
-    for child in nodes {
-        dom_insert_before(vm, host, node, child, None)?;
+    let old_children = node_children(vm, node);
+    let in_main = is_in_main_document(vm, node);
+    let mut added: Vec<NodeId> = Vec::new();
+    for &child in &nodes {
+        if is_fragment(vm, child) {
+            added.extend(node_children(vm, child));
+        } else {
+            added.push(child);
+        }
     }
+    let mut fragment_sources: Vec<NodeId> = Vec::new();
+    for child in &nodes {
+        if is_fragment(vm, *child) {
+            fragment_sources.push(*child);
+        }
+    }
+    let old_fragment_children: Vec<(NodeId, Vec<NodeId>)> = fragment_sources
+        .iter()
+        .map(|&frag| (frag, node_children(vm, frag)))
+        .collect();
+    with_state_mut(|s| {
+        for &child in &old_children {
+            s.page.remove_child(node, child);
+        }
+        for &child in &added {
+            if let Some(old_parent) = s.page.parent_node(child) {
+                s.page.remove_child(old_parent, child);
+            }
+            s.page.append_child(node, child);
+        }
+    });
+    for (frag, kids) in old_fragment_children {
+        if !kids.is_empty() {
+            ext_notify_child_list(frag, &[], &kids, None, None);
+        }
+    }
+    bump_dom_epoch();
+    ext_notify_child_list(node, &added, &old_children, None, None);
+    if in_main {
+        for &child in &old_children {
+            unregister_named_subtree(vm, host, child);
+        }
+        for &child in &added {
+            register_named_subtree(vm, host, child);
+        }
+    }
+    for &child in &added {
+        on_subtree_connected(vm, child);
+    }
+    invalidate_style_sheet_if_style(vm, host, node);
+    queue_script_parent_if_needed(vm, node);
+    crate::run_sync_scripts(vm, host);
     Ok(Value::UNDEFINED)
 }
 
@@ -683,42 +753,40 @@ pub(super) fn insert_adjacent_nodes(
     node: NodeId,
     position: &str,
     nodes: Vec<NodeId>,
-) -> Result<(), JsError> {
-    match position {
-        "beforebegin" => {
-            if let Some(parent) = parent_of(vm, node) {
-                for n in nodes {
-                    dom_insert_before(vm, host, parent, n, Some(node))?;
-                }
-            }
-        }
-        "afterbegin" => {
-            let reference = first_child_of(vm, node);
-            for n in nodes {
-                dom_insert_before(vm, host, node, n, reference)?;
-            }
-        }
-        "beforeend" => {
-            for n in nodes {
-                dom_insert_before(vm, host, node, n, None)?;
-            }
-        }
-        "afterend" => {
-            if let Some(parent) = parent_of(vm, node) {
-                let reference = viable_next_sibling(vm, node, &nodes);
-                for n in nodes {
-                    dom_insert_before(vm, host, parent, n, reference)?;
-                }
-            }
-        }
-        _ => {
-            return Err(JsError::new(
-                ErrorKind::SyntaxError,
-                "insertAdjacent position must be one of 'beforebegin', 'afterbegin', 'beforeend', or 'afterend'",
-            ));
-        }
+) -> Result<bool, JsError> {
+    if !matches!(
+        position,
+        "beforebegin" | "afterbegin" | "beforeend" | "afterend"
+    ) {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "SyntaxError",
+            "insertAdjacent position must be one of 'beforebegin', 'afterbegin', 'beforeend', or 'afterend'",
+        ));
     }
-    Ok(())
+    let parent = if matches!(position, "beforebegin" | "afterend") {
+        parent_of(vm, node)
+    } else {
+        Some(node)
+    };
+    let Some(parent) = parent else {
+        return Ok(false);
+    };
+    let reference = match position {
+        "beforebegin" => Some(node),
+        "afterbegin" => first_child_of(vm, node),
+        "beforeend" => None,
+        _ => viable_next_sibling(vm, node, &nodes),
+    };
+    for n in nodes {
+        pre_insert_validity(vm, host, parent, n, reference)?;
+        dom_insert_before(vm, host, parent, n, reference)?;
+    }
+    invalidate_style_sheet_if_style(vm, host, parent);
+    queue_script_parent_if_needed(vm, parent);
+    crate::run_sync_scripts(vm, host);
+    Ok(true)
 }
 
 pub(super) fn element_insert_adjacent_html(
@@ -750,9 +818,20 @@ pub(super) fn element_insert_adjacent_element(
     let position = arg_str(vm, host, args, 0).to_ascii_lowercase();
     let element_val = arg(args, 1);
     let Some(element) = WaveWindState::unwrap_node(vm, element_val) else {
-        return Ok(Value::NULL);
+        return Err(JsError::new(
+            ErrorKind::TypeError,
+            "Failed to execute 'insertAdjacentElement': parameter 2 is not of type 'Element'.",
+        ));
     };
-    insert_adjacent_nodes(vm, host, node, &position, vec![element])?;
+    if node_kind(vm, element) != Some(NodeKind::Element) {
+        return Err(JsError::new(
+            ErrorKind::TypeError,
+            "Failed to execute 'insertAdjacentElement': parameter 2 is not of type 'Element'.",
+        ));
+    }
+    if !insert_adjacent_nodes(vm, host, node, &position, vec![element])? {
+        return Ok(Value::NULL);
+    }
     Ok(element_val)
 }
 

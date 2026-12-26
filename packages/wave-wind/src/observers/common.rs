@@ -317,20 +317,6 @@ fn constructor_proto(
         .unwrap_or_else(|| vm.intrinsics.object_proto.expect("Object.prototype")))
 }
 
-pub(super) fn js_performance_observer_ctor(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> Result<Value, JsError> {
-    let callback = args.first().copied().unwrap_or(Value::UNDEFINED);
-    if !wind::vm::is_callable(vm, callback) {
-        return Err(type_error("parameter 1 is not of type 'Function'"));
-    }
-    let proto = constructor_proto(vm, host, this)?;
-    Ok(Value::from_object(alloc_ordinary(vm, Some(proto))))
-}
-
 pub(super) fn js_reporting_observer_ctor(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

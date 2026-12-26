@@ -23,8 +23,7 @@ use super::url::url_from_obj;
 // URLSearchParams
 
 pub(super) fn params_decode(text: &str) -> Vec<(String, String)> {
-    let trimmed = text.strip_prefix('?').unwrap_or(text);
-    url::form_urlencoded::parse(trimmed.as_bytes())
+    url::form_urlencoded::parse(text.as_bytes())
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect()
 }
@@ -147,7 +146,14 @@ pub(super) fn params_ctor(
                 pairs.push((key, value));
             }
         } else if let Some(init_id) = init.as_object() {
-            if proto_of_global(vm, host, "DOMException")? == Some(init_id) {
+            let dom_exception_proto = proto_of_global(vm, host, "DOMException")?;
+            let dom_exception_ctor = global_value(vm, "DOMException").as_object();
+            let is_dom_exception_proto = dom_exception_proto == Some(init_id)
+                || (dom_exception_ctor.is_some()
+                    && get_prop_named(vm, host, init, "constructor")?.as_object()
+                        == dom_exception_ctor
+                    && !is_callable(vm, init));
+            if is_dom_exception_proto {
                 return Err(type_error("Illegal invocation"));
             }
             let keys = own_enumerable_keys(vm, host, init)?;
@@ -164,7 +170,8 @@ pub(super) fn params_ctor(
         }
     } else if !init.is_undefined() && !init.is_null() {
         let text = value_to_string(vm, host, init)?;
-        pairs = params_decode(&text);
+        let trimmed = text.strip_prefix('?').unwrap_or(&text);
+        pairs = params_decode(trimmed);
     }
     let encoded = params_encode(&pairs);
     let value = str_value(vm, &encoded);

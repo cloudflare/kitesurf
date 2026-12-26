@@ -28,9 +28,39 @@ fn strip_tabs_newlines(text: &str) -> String {
         .collect()
 }
 
+fn normalize_file_drive_letter(text: &str) -> String {
+    let lower = text.get(..5).unwrap_or("").to_ascii_lowercase();
+    if lower != "file:" {
+        return text.to_owned();
+    }
+    let bytes = text.as_bytes();
+    let mut path_start = 5usize;
+    if text[5..].starts_with("//") {
+        path_start = 7;
+        while path_start < bytes.len() && !matches!(bytes[path_start], b'/' | b'?' | b'#') {
+            path_start += 1;
+        }
+    }
+    if path_start + 3 <= bytes.len()
+        && bytes[path_start] == b'/'
+        && bytes[path_start + 1].is_ascii_alphabetic()
+        && bytes[path_start + 2] == b'|'
+    {
+        let after = path_start + 3;
+        if after == bytes.len() || matches!(bytes[after], b'/' | b'?' | b'#') {
+            let mut fixed = String::with_capacity(text.len());
+            fixed.push_str(&text[..path_start + 2]);
+            fixed.push(':');
+            fixed.push_str(&text[after..]);
+            return fixed;
+        }
+    }
+    text.to_owned()
+}
+
 fn normalize_url_input(text: &str) -> String {
     let trimmed = text.trim_matches(|c: char| c <= ' ');
-    strip_tabs_newlines(trimmed)
+    normalize_file_drive_letter(&strip_tabs_newlines(trimmed))
 }
 
 fn scheme_is_special(scheme: &str) -> bool {
@@ -147,7 +177,16 @@ fn apply_pathname(url: &mut Url, raw: &str) {
     let special = scheme_is_special(url.scheme());
     if stripped.is_empty() {
         if !special && !url.has_host() {
-            url.set_path("/");
+            let scheme_len = url.scheme().len() + 1;
+            let has_authority = url
+                .as_str()
+                .get(scheme_len..)
+                .is_some_and(|r| r.starts_with("//"));
+            if has_authority {
+                url.set_path("");
+            } else {
+                url.set_path("/");
+            }
         } else {
             url.set_path("");
         }

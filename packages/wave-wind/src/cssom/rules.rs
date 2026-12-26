@@ -288,10 +288,6 @@ pub(super) fn node_sheet_key(node: NodeId) -> String {
     format!("node_sheet_{}", node.raw())
 }
 
-pub(super) fn link_explicit_enabled_key(node: NodeId) -> String {
-    format!("link_explicit_enabled_{}", node.raw())
-}
-
 pub(super) fn sheet_is_constructed(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

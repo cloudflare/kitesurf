@@ -104,9 +104,7 @@ pub(super) fn invoke_event_listener(
         if is_callable(vm, handler) {
             return vm.call_value(handler, listener, &[event], host);
         }
-        return Err(type_error(
-            "The event listener's handleEvent property is not callable",
-        ));
+        return Ok(Value::UNDEFINED);
     }
     Ok(Value::UNDEFINED)
 }

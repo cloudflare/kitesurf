@@ -14,7 +14,7 @@ use wave_layout::geometry::PhysicalRect;
 use wave_paint::ksc0_sink::{
     IMAGE_FORMAT_ENCODED, Ksc0Sink, font_data_key, fx_hash_u64, stable_font_hash,
 };
-use wave_paint::{ImageResource, PaintResourceProvider, ReplacedResource};
+use wave_paint::{ImageResource, PaintResourceProvider, ReplacedResource, SvgPaintCommand, SvgResource};
 use wave_text::fonts::{FontFaceDescriptors, FontId, FontStyle};
 use crate::state::{FetchHook, FetchResponse, WaveWindState, fetch_bytes, resolve_against};
 use crate::traits::{WaveDocument, WaveElement, WavePage};
@@ -34,6 +34,7 @@ pub struct ImageAsset {
     pub content_type: String,
     pub pending: bool,
     pub engine_ref: bool,
+    pub svg: Option<Vec<SvgPaintCommand>>,
 }
 #[derive(Clone, Debug)]
 pub struct FontAsset {
@@ -126,7 +127,7 @@ fn webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     (w > 0 && h > 0).then_some((w, h))
 }
 
-/// Parses intrinsic `(width, height)` from PNG, GIF, JPEG or WebP headers.
+/// Parses intrinsic `(width, height)` from PNG, GIF, JPEG, WebP or SVG roots.
 pub fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n")
         && bytes
@@ -143,13 +144,26 @@ pub fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         return jpeg_dimensions(bytes);
     }
     let webp = bytes.len() >= 30 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP";
-    if webp { webp_dimensions(bytes) } else { None }
+    if webp {
+        return webp_dimensions(bytes);
+    }
+    crate::cdp::paint::svg_dimensions(bytes)
 }
 
 fn extension_matches(url: &str, extensions: &[&str]) -> bool {
     let path = url.split(['?', '#']).next().unwrap_or(url);
     let file = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
     extensions.iter().any(|ext| file.ends_with(ext))
+}
+
+fn is_svg_url(url: &str) -> bool {
+    let trimmed = url.trim_start();
+    let prefix = "data:image/svg+xml";
+    let data_svg = trimmed
+        .as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|bytes| bytes.eq_ignore_ascii_case(prefix.as_bytes()));
+    data_svg || extension_matches(url, &[".svg"])
 }
 
 pub(crate) fn is_image_resource(url: &str, content_type: &str) -> bool {
@@ -162,6 +176,7 @@ pub(crate) fn is_image_resource(url: &str, content_type: &str) -> bool {
     ct == ENGINE_IMAGE_MIME
         || ct.starts_with("image/")
         || extension_matches(url, &[".png", ".jpg", ".jpeg", ".gif", ".webp"])
+        || is_svg_url(url)
 }
 
 pub(crate) fn is_font_resource(url: &str, content_type: &str) -> bool {
@@ -303,6 +318,7 @@ impl ResourceStore {
                         content_type: ENGINE_IMAGE_MIME.to_owned(),
                         pending: true,
                         engine_ref: true,
+                        svg: None,
                     },
                 );
                 self.image_by_url.insert(url.to_owned(), key);
@@ -339,7 +355,15 @@ impl ResourceStore {
         bytes: Vec<u8>,
         pending: bool,
     ) -> Option<(u64, u32, u32)> {
-        let (width, height) = image_dimensions(&bytes)?;
+        let svg_dimensions = crate::cdp::paint::svg_dimensions(&bytes);
+        let is_svg = svg_dimensions.is_some() || is_svg_url(url);
+        let (width, height) = match svg_dimensions {
+            Some(dims) => dims,
+            None if is_svg => (300, 150),
+            None => image_dimensions(&bytes)?,
+        };
+        let svg_commands = is_svg
+            .then(|| crate::cdp::paint::svg_paint_commands(&bytes, width as f32, height as f32));
         let hash = fx_hash_u64(&bytes) & HASH_MASK;
         self.images.entry(hash).or_insert_with(|| ImageAsset {
             bytes,
@@ -349,6 +373,7 @@ impl ResourceStore {
             content_type: content_type.to_owned(),
             pending,
             engine_ref: false,
+            svg: svg_commands,
         });
         if let Some(asset) = self.images.get_mut(&hash) {
             asset.pending |= pending;
@@ -451,6 +476,13 @@ impl PaintResourceProvider for WaveWindResourceProvider<'_> {
         }
         let hash = *self.image_by_url.get(&*state.src)?;
         let asset = self.images.get(&hash)?;
+        if let Some(commands) = &asset.svg {
+            return Some(ReplacedResource::Svg(SvgResource {
+                commands: commands.clone(),
+                natural_width: asset.width as f32,
+                natural_height: asset.height as f32,
+            }));
+        }
         let resource = ImageResource {
             image_hash: hash,
             natural_width: asset.width as f32,
@@ -830,11 +862,12 @@ fn load_images(
         };
         let raw = raw.trim().to_owned();
         if !raw.is_empty() {
-            srcs.push((node, resolve_against(base_url, &raw)));
+            let url = resolve_against(base_url, &raw);
+            srcs.push((node, raw, url));
         }
     }
     let mut dirty = false;
-    for (node, url) in srcs {
+    for (node, raw, url) in srcs {
         if let Some((_, width, height)) = resources.image_entry(&url) {
             dirty |= apply_image_node(page, node, &url, width, height);
             continue;
@@ -842,7 +875,9 @@ fn load_images(
         if resources.image_failed.contains(&url) {
             continue;
         }
-        let Some(bytes) = fetch_bytes(preloaded, fetch_hook, &url) else {
+        let fetched = crate::cdp::paint::decode_svg_data_url(&raw)
+            .or_else(|| fetch_bytes(preloaded, fetch_hook, &url));
+        let Some(bytes) = fetched else {
             resources.image_failed.insert(url);
             continue;
         };

@@ -6,7 +6,7 @@
 
 use wind::error::JsError;
 use wind::host::HostHooks;
-use wind::value::Value;
+use wind::value::{ObjectId, Value};
 use wind::vm::{NativeFnPtr, Vm, is_callable, set_property};
 
 use crate::events::TargetKey;
@@ -15,8 +15,9 @@ use crate::traits::WaveDocument;
 
 use super::helpers::{
     arg, arg_string, get_global_prop, get_prop_bool, get_prop_named, global_object_id,
-    global_object_value, new_object_with_proto, registry_get, set_prop_named, str_value, to_bool,
-    value_to_number, value_to_string, viewport_size,
+    global_object_value, global_value, new_object_with_proto, promise_reject, promise_resolve,
+    registry_get, set_prop_named, str_value, to_bool, value_to_number, value_to_string,
+    viewport_size,
 };
 use super::event_init::create_event_obj;
 use super::event_dispatch::{dispatch_event_override, dispatch_window_event_value};
@@ -103,6 +104,17 @@ pub(super) fn window_origin_getter(
     Ok(str_value(vm, &origin))
 }
 
+pub(super) fn window_origin_setter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let global = global_object_id(vm);
+    install_data(vm, host, global, "origin", arg(args, 0), true, true, true);
+    Ok(Value::UNDEFINED)
+}
+
 pub(super) fn window_name_getter(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -167,6 +179,32 @@ pub(super) fn window_event_getter(
     Ok(with_state(|s| s.events.current_event))
 }
 
+fn type_error_value(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    message: &str,
+) -> Result<Value, JsError> {
+    let ctor = global_value(vm, "TypeError");
+    let msg = str_value(vm, message);
+    if ctor.is_object() {
+        return vm.construct_value_with_target(host, ctor, &[msg], ctor);
+    }
+    Ok(msg)
+}
+
+fn scroll_rejected(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    message: &str,
+) -> Result<Value, JsError> {
+    let reason = type_error_value(vm, host, message)?;
+    promise_reject(vm, host, reason)
+}
+
+fn finite_or_zero(value: f64) -> f64 {
+    if value.is_finite() { value } else { 0.0 }
+}
+
 pub(super) fn apply_window_scroll(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -174,35 +212,70 @@ pub(super) fn apply_window_scroll(
     relative: bool,
 ) -> Result<Value, JsError> {
     let (mut x, mut y) = with_state(|s| (s.scroll_x, s.scroll_y));
-    let first = arg(args, 0);
-    if first.is_object() {
+    if args.is_empty() {
+        return promise_resolve(vm, host, Value::UNDEFINED);
+    }
+    if args.len() == 1 {
+        let first = args[0];
+        if first.is_nullish() {
+            return promise_resolve(vm, host, Value::UNDEFINED);
+        }
+        if !first.is_object() {
+            return scroll_rejected(
+                vm,
+                host,
+                "The provided value is not of type 'ScrollToOptions'.",
+            );
+        }
+        if let Ok(behavior) = get_prop_named(vm, host, first, "behavior")
+            && !behavior.is_undefined()
+        {
+            let text = value_to_string(vm, host, behavior).unwrap_or_default();
+            if !matches!(text.as_str(), "auto" | "instant" | "smooth") {
+                return scroll_rejected(
+                    vm,
+                    host,
+                    "The provided value is not of type 'ScrollBehavior'.",
+                );
+            }
+        }
         if let Ok(left) = get_prop_named(vm, host, first, "left")
             && !left.is_undefined()
         {
-            let n = value_to_number(vm, host, left).unwrap_or(0.0);
+            let n = finite_or_zero(value_to_number(vm, host, left).unwrap_or(f64::NAN));
             x = if relative { x + n } else { n };
         }
         if let Ok(top) = get_prop_named(vm, host, first, "top")
             && !top.is_undefined()
         {
-            let n = value_to_number(vm, host, top).unwrap_or(0.0);
+            let n = finite_or_zero(value_to_number(vm, host, top).unwrap_or(f64::NAN));
             y = if relative { y + n } else { n };
         }
     } else {
-        let nx = value_to_number(vm, host, first).unwrap_or(f64::NAN);
-        let ny = value_to_number(vm, host, arg(args, 1)).unwrap_or(f64::NAN);
-        if nx.is_finite() {
-            x = if relative { x + nx } else { nx };
-        }
-        if ny.is_finite() {
-            y = if relative { y + ny } else { ny };
-        }
+        let nx = finite_or_zero(value_to_number(vm, host, args[0]).unwrap_or(f64::NAN));
+        let ny = finite_or_zero(value_to_number(vm, host, args[1]).unwrap_or(f64::NAN));
+        x = if relative { x + nx } else { nx };
+        y = if relative { y + ny } else { ny };
     }
     with_state_mut(|s| {
         s.scroll_x = x.max(0.0);
         s.scroll_y = y.max(0.0);
     });
-    Ok(Value::UNDEFINED)
+    promise_resolve(vm, host, Value::UNDEFINED)
+}
+
+fn prime_initial_style_for_load() {
+    let needs = with_state(|s| s.ready_state != "complete" && s.page.layout_runs == 0);
+    if !needs {
+        return;
+    }
+    let has_sheets = with_state_mut(|s| {
+        s.page.doc.settle_style_elements();
+        s.page.doc.has_style_elements() || s.page.doc.author_stylesheets().next().is_some()
+    });
+    if has_sheets {
+        with_state_mut(|s| s.page.doc.resolve_styles());
+    }
 }
 
 pub(super) fn window_scroll_to(
@@ -230,6 +303,9 @@ pub(super) fn window_add_event_listener(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let event_type = arg_string(vm, host, args, 0)?;
+    if event_type == "load" {
+        prime_initial_style_for_load();
+    }
     let callback = arg(args, 1);
     if callback.is_nullish() {
         return Ok(Value::UNDEFINED);
@@ -472,6 +548,33 @@ window_on_handler_pair!(
     "unhandledrejection"
 );
 
+fn install_named_method(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: ObjectId,
+    name: &str,
+    func: NativeFnPtr,
+    length: i32,
+) {
+    let atom = vm.intern(name);
+    let function = vm.register_native(atom, func);
+    if let Some(id) = function.as_object() {
+        let name_val = str_value(vm, name);
+        install_data(vm, host, id, "name", name_val, false, false, true);
+        install_data(
+            vm,
+            host,
+            id,
+            "length",
+            Value::from_i32(length),
+            false,
+            false,
+            true,
+        );
+    }
+    install_data(vm, host, target, name, function, true, false, true);
+}
+
 pub(super) fn install_window(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let global = global_object_id(vm);
     with_state_mut(|s| s.window_obj = Some(global));
@@ -602,7 +705,14 @@ pub(super) fn install_window(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         Some(window_scroll_y_getter),
         None,
     );
-    install_accessor(vm, host, global, "origin", Some(window_origin_getter), None);
+    install_accessor(
+        vm,
+        host,
+        global,
+        "origin",
+        Some(window_origin_getter),
+        Some(window_origin_setter),
+    );
     install_accessor(
         vm,
         host,
@@ -623,9 +733,9 @@ pub(super) fn install_window(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     );
     install_accessor(vm, host, global, "length", Some(window_zero_getter), None);
     install_accessor(vm, host, global, "event", Some(window_event_getter), None);
-    install_method(vm, host, global, "scroll", window_scroll_to);
-    install_method(vm, host, global, "scrollTo", window_scroll_to);
-    install_method(vm, host, global, "scrollBy", window_scroll_by);
+    install_named_method(vm, host, global, "scroll", window_scroll_to, 0);
+    install_named_method(vm, host, global, "scrollTo", window_scroll_to, 0);
+    install_named_method(vm, host, global, "scrollBy", window_scroll_by, 0);
 
     let existing_add = get_global_prop(vm, host, "addEventListener").unwrap_or(Value::UNDEFINED);
     if !is_callable(vm, existing_add) {

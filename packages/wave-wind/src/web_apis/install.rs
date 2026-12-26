@@ -20,7 +20,9 @@ use super::helpers::{
 use super::event_types::{install_data_transfer, install_event_source, install_events};
 use super::timers::idle_deadline_time_remaining;
 use super::url::install_url;
+use super::url_pattern::install_url_pattern;
 use super::url_search_params::install_url_search_params;
+use super::observable::install_observable;
 use super::location_history::{install_history, install_location};
 use super::storage::install_storage;
 use super::match_media::install_match_media;
@@ -179,7 +181,9 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     );
 
     install_events(vm, host);
+    install_observable(vm, host);
     install_url(vm, host);
+    install_url_pattern(vm, host);
     install_url_search_params(vm, host);
     install_location(vm, host);
     install_history(vm, host);

@@ -34,7 +34,7 @@ use wind::error::{ErrorKind, JsError};
 use wind::host::HostHooks;
 use wind::value::Value;
 use wind::vm::{Vm, get_element, own_enumerable_keys};
-use crate::state::{install_method, make_js_array, with_state, with_state_mut};
+use crate::state::{install_accessor, install_method, make_js_array, with_state, with_state_mut};
 use crate::strings::with_js_str;
 
 use super::helpers::{
@@ -328,7 +328,6 @@ fn make_animation_object(
         host,
         &[
             ("playState", play_state_val),
-            ("currentTime", Value::from_i32(0)),
             ("playbackRate", Value::from_i32(1)),
             ("effect", effect),
             ("finished", finished),
@@ -354,6 +353,14 @@ fn make_animation_object(
         let name_val = str_value(vm, spec.name);
         set_internal(vm, host, obj, "__ks_anim_name", name_val);
         set_internal(vm, host, obj, "__ks_anim_id", Value::from_i32(spec.id));
+        install_accessor(
+            vm,
+            host,
+            obj_id,
+            "currentTime",
+            Some(anim_current_time_get),
+            Some(anim_current_time_set),
+        );
         install_method(vm, host, obj_id, "cancel", anim_cancel);
         install_method(vm, host, obj_id, "play", anim_play);
         install_method(vm, host, obj_id, "pause", anim_pause);
@@ -401,6 +408,74 @@ fn anim_internal_name(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value) ->
         return String::new();
     };
     str_of(vm, host, v)
+}
+
+fn anim_current_time_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    if anim_internal_i32(vm, host, this, "__ks_anim_kind") != Some(1) {
+        return Ok(Value::from_i32(0));
+    }
+    let id = anim_internal_i32(vm, host, this, "__ks_anim_id").unwrap_or(0) as u32;
+    let now = with_state(|s| s.timers.now_ms);
+    let time = ANIM.with(|cell| {
+        let rt = cell.borrow();
+        rt.effects.iter().find(|e| e.id == id).map(|effect| {
+            effect
+                .playback
+                .hold_ms
+                .or_else(|| effect.playback.local_time(now))
+                .unwrap_or(0.0)
+        })
+    });
+    Ok(Value::from_number(time.unwrap_or(0.0)))
+}
+
+fn anim_current_time_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    if anim_internal_i32(vm, host, this, "__ks_anim_kind") != Some(1) {
+        return Ok(Value::UNDEFINED);
+    }
+    let arg = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let Some(ms) = arg.as_f64() else {
+        return Ok(Value::UNDEFINED);
+    };
+    let id = anim_internal_i32(vm, host, this, "__ks_anim_id").unwrap_or(0) as u32;
+    let now = with_state(|s| s.timers.now_ms);
+    let changed = ANIM.with(|cell| {
+        let mut rt = cell.borrow_mut();
+        let Some(effect) = rt.effects.iter_mut().find(|e| e.id == id) else {
+            return false;
+        };
+        if effect.canceled {
+            return false;
+        }
+        let rate = if effect.playback.rate == 0.0 {
+            1.0
+        } else {
+            effect.playback.rate
+        };
+        if effect.playback.hold_ms.is_some() || effect.playback.start_ms.is_none() {
+            effect.playback.hold_ms = Some(ms);
+        } else {
+            effect.playback.start_ms = Some(now - ms / rate);
+        }
+        true
+    });
+    if changed {
+        with_state_mut(|s| {
+            let _ = tick_waapi(&mut s.page.doc, now);
+            s.page.layout_dirty = true;
+        });
+    }
+    Ok(Value::UNDEFINED)
 }
 
 fn anim_cancel(

@@ -19,9 +19,9 @@ use crate::traits::{WaveDocument, WaveElement};
 use crate::wind_interface;
 
 use super::helpers::{
-    arg_i32, arg_str, get_hidden_value, get_prop_named, global_object_value, is_truthy,
-    make_dom_exception, registry_get, registry_set, rejected_promise, resolved_promise,
-    sheet_handle, throw_dom_exception,
+    arg_i32, arg_str, get_hidden_value, get_prop_named, global_object_value, host_handle_of,
+    is_truthy, make_dom_exception, registry_get, registry_set, rejected_promise, resolved_promise,
+    throw_dom_exception,
 };
 use super::host_traps::create_style_sheet;
 use super::rule_text::{at_keyword, is_valid_css_rule, normalize_css_text, split_top_level_rules};
@@ -32,6 +32,34 @@ use super::rules::{
     sync_adopted_style_sheets, sync_sheet_rule_list, write_sheet_rules,
 };
 use super::stylesheet::{create_media_list, media_entries, media_text_join};
+
+fn sheet_handle(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+) -> Result<HostHandle, JsError> {
+    let h = match host_handle_of(vm, this) {
+        Some(h) => h,
+        None => {
+            let obj = this
+                .as_object()
+                .ok_or_else(|| type_error("Illegal invocation"))?;
+            let raw = get_hidden_value(vm, host, obj, "__ks_sheet_h")
+                .as_i32()
+                .unwrap_or(-1);
+            if raw < 0 {
+                return Err(type_error("Illegal invocation"));
+            }
+            HostHandle::new(raw as u32)
+        }
+    };
+    let ok = with_state(|s| matches!(s.host_objs.get(h), Some(HostObjData::StyleSheet { .. })));
+    if ok {
+        Ok(h)
+    } else {
+        Err(type_error("Illegal invocation"))
+    }
+}
 
 pub(super) fn js_rule_list_item(
     vm: &mut Vm,
@@ -79,7 +107,7 @@ pub(super) fn js_style_sheet_replace_sync(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let h = sheet_handle(vm, this)?;
+    let h = sheet_handle(vm, host, this)?;
     if !sheet_is_constructed(vm, host, h) {
         return Err(throw_dom_exception(
             vm,
@@ -99,7 +127,7 @@ pub(super) fn js_style_sheet_replace(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let h = sheet_handle(vm, this)?;
+    let h = sheet_handle(vm, host, this)?;
     if !sheet_is_constructed(vm, host, h) {
         let reason = make_dom_exception(
             vm,
@@ -162,6 +190,7 @@ fn js_css_style_sheet_ctor(
             media_text = media_text_join(&media_entries(&raw));
         }
     }
+    let base_url = base_url.or_else(|| Some(with_state(|s| s.page.doc.base_url().to_string())));
     let value = create_style_sheet(vm, None, None);
     if let Some(id) = value.as_object() {
         let header = vm.heap.header(id);
@@ -206,17 +235,23 @@ fn js_style_sheet_rules_get(
     this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    let h = sheet_handle(vm, this)?;
+    let h = sheet_handle(vm, host, this)?;
     sync_sheet_rule_list(vm, host, h, this)
 }
 
 fn js_style_sheet_disabled_get(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    let h = sheet_handle(vm, this)?;
+    let h = sheet_handle(vm, host, this)?;
+    let owner = with_state(|s| sheet_owner(s, h));
+    if let Some(node) = owner
+        && let Some(disabled) = with_state_mut(|s| s.page.doc.stylesheet_disabled(node))
+    {
+        return Ok(if disabled { Value::TRUE } else { Value::FALSE });
+    }
     let disabled = with_state(|s| match s.host_objs.get(h) {
         Some(HostObjData::StyleSheet { disabled, .. }) => *disabled,
         _ => false,
@@ -230,7 +265,7 @@ fn js_style_sheet_disabled_set(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let h = sheet_handle(vm, this)?;
+    let h = sheet_handle(vm, host, this)?;
     let disabled = is_truthy(args.first().copied().unwrap_or(Value::UNDEFINED));
     let owner = with_state(|s| sheet_owner(s, h));
     with_state_mut(|s| {
@@ -248,11 +283,11 @@ fn js_style_sheet_disabled_set(
 
 fn js_style_sheet_href_get(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    let h = sheet_handle(vm, this)?;
+    let h = sheet_handle(vm, host, this)?;
     let href = with_state(|s| match s.host_objs.get(h) {
         Some(HostObjData::StyleSheet { href, .. }) => href.clone(),
         _ => None,
@@ -265,11 +300,11 @@ fn js_style_sheet_href_get(
 
 fn js_style_sheet_owner_node_get(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    let h = sheet_handle(vm, this)?;
+    let h = sheet_handle(vm, host, this)?;
     let owner = with_state(|s| match s.host_objs.get(h) {
         Some(HostObjData::StyleSheet { owner, .. }) => *owner,
         _ => None,
@@ -289,13 +324,36 @@ fn js_style_sheet_owner_rule_get(
     Ok(Value::NULL)
 }
 
-fn js_style_sheet_title_get(
+fn js_style_sheet_type_get(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(intern_js_str(vm, "text/css"))
+}
+
+fn js_style_sheet_parent_style_sheet_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    let h = sheet_handle(vm, this)?;
+    let h = sheet_handle(vm, host, this)?;
+    let key = format!("sheet_parent_{}", h.raw());
+    Ok(match registry_get(vm, host, &key) {
+        Some(value) if value.is_object() => value,
+        _ => Value::NULL,
+    })
+}
+
+fn js_style_sheet_title_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let h = sheet_handle(vm, host, this)?;
     let owner = with_state(|s| sheet_owner(s, h));
     let Some(node) = owner else {
         return Ok(Value::NULL);
@@ -317,14 +375,29 @@ fn js_style_sheet_media_get(
     this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    let h = sheet_handle(vm, this)?;
+    let h = sheet_handle(vm, host, this)?;
     let key = sheet_meta_media_list_key(h);
     if let Some(value) = registry_get(vm, host, &key)
         && value.is_object()
     {
         return Ok(value);
     }
-    let text = sheet_media_text(vm, host, h);
+    let media_key = sheet_meta_media_key(h);
+    let text = if registry_get(vm, host, &media_key).is_some() {
+        sheet_media_text(vm, host, h)
+    } else {
+        let owner = with_state(|s| sheet_owner(s, h));
+        match owner {
+            Some(node) => with_state(|s| {
+                s.page
+                    .get_attribute(node, &LocalName::from("media"))
+                    .map(|(_, value)| value.trim().to_owned())
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or_else(|| "all".to_owned())
+            }),
+            None => String::new(),
+        }
+    };
     let list = create_media_list(vm, host, &text, Some(h), Value::NULL);
     registry_set(vm, host, &key, list);
     Ok(list)
@@ -448,7 +521,7 @@ fn js_style_sheet_insert_rule(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let h = sheet_handle(vm, this)?;
+    let h = sheet_handle(vm, host, this)?;
     if args.first().is_none_or(|value| value.is_undefined()) {
         return Err(type_error("insertRule requires at least 1 argument"));
     }
@@ -468,7 +541,7 @@ fn js_style_sheet_delete_rule(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let h = sheet_handle(vm, this)?;
+    let h = sheet_handle(vm, host, this)?;
     if args.first().is_none_or(|value| value.is_undefined()) {
         return Err(type_error("deleteRule requires at least 1 argument"));
     }
@@ -483,7 +556,7 @@ pub(super) fn js_style_sheet_add_rule(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let h = sheet_handle(vm, this)?;
+    let h = sheet_handle(vm, host, this)?;
     let selector = match args.first().copied() {
         Some(value) if !value.is_undefined() => with_js_str(vm, value, |s| s.to_owned()),
         _ => "undefined".to_owned(),
@@ -512,7 +585,7 @@ pub(super) fn js_style_sheet_remove_rule(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let h = sheet_handle(vm, this)?;
+    let h = sheet_handle(vm, host, this)?;
     let index = if args.first().is_some_and(|value| !value.is_undefined()) {
         arg_i32(vm, args, 0, 0)
     } else {
@@ -530,8 +603,10 @@ wind_interface! {
         readonly "href" => js_style_sheet_href_get;
         readonly "ownerNode" => js_style_sheet_owner_node_get;
         readonly "ownerRule" => js_style_sheet_owner_rule_get;
+        readonly "parentStyleSheet" => js_style_sheet_parent_style_sheet_get;
         readonly "title" => js_style_sheet_title_get;
         readonly "media" => js_style_sheet_media_get;
+        readonly "type" => js_style_sheet_type_get;
         method "insertRule" => js_style_sheet_insert_rule;
         method "deleteRule" => js_style_sheet_delete_rule;
         ctor "CSSStyleSheet" => js_css_style_sheet_ctor;

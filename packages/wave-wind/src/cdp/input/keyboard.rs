@@ -348,7 +348,8 @@ pub(crate) fn cdp_input_dispatch_key_event(
     let target = {
         let mut state = engine.state.borrow_mut();
         let page = &mut state.page;
-        page.active_element()
+        page.doc
+            .get_focussed_node_id()
             .or_else(|| page.body_element())
             .or_else(|| page.document_element())
             .unwrap_or_else(|| page.document_root())
@@ -407,7 +408,8 @@ pub(crate) fn input_insert_text(engine: &mut crate::WaveWindEngine, params: &Jso
     let target = {
         let mut state = engine.state.borrow_mut();
         let page = &mut state.page;
-        page.active_element()
+        page.doc
+            .get_focussed_node_id()
             .or_else(|| page.body_element())
             .or_else(|| page.document_element())
             .unwrap_or_else(|| page.document_root())

@@ -59,6 +59,55 @@ pub(super) fn form_store(
     set_hidden(vm, host, obj, "__ks_entries", array)
 }
 
+fn patch_page_globals(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    let script = r#"
+(function(){
+  var O = globalThis.Date;
+  if (O && !O.__ksDatePatched) {
+    function D() {
+      var a = arguments;
+      if (!(this instanceof D)) return new O(D.now()).toString();
+      if (a.length === 0) return new O(D.now());
+      if (a.length === 1) return new O(a[0]);
+      if (a.length === 2) return new O(a[0], a[1]);
+      if (a.length === 3) return new O(a[0], a[1], a[2]);
+      if (a.length === 4) return new O(a[0], a[1], a[2], a[3]);
+      if (a.length === 5) return new O(a[0], a[1], a[2], a[3], a[4]);
+      if (a.length === 6) return new O(a[0], a[1], a[2], a[3], a[4], a[5]);
+      return new O(a[0], a[1], a[2], a[3], a[4], a[5], a[6]);
+    }
+    D.prototype = O.prototype;
+    D.now = function(){ return O.now.apply(O, arguments); };
+    D.parse = O.parse;
+    D.UTC = O.UTC;
+    try { Object.defineProperty(D, "name", { value: "Date", configurable: true }); } catch (e) {}
+    Object.defineProperty(D, "__ksDatePatched", { value: true });
+    globalThis.Date = D;
+  }
+  var F = globalThis.File;
+  if (F && !F.__ksFilePatched) {
+    function F2(parts, name, options) {
+      var opts = options;
+      if (opts === undefined || opts === null) {
+        opts = { lastModified: Date.now() };
+      } else if (typeof opts === "object" && opts.lastModified === undefined) {
+        var copy = {};
+        if (opts.type !== undefined) copy.type = opts.type;
+        copy.lastModified = Date.now();
+        opts = copy;
+      }
+      return new F(parts, name, opts);
+    }
+    F2.prototype = F.prototype;
+    try { Object.defineProperty(F2, "name", { value: "File", configurable: true }); } catch (e) {}
+    Object.defineProperty(F2, "__ksFilePatched", { value: true });
+    globalThis.File = F2;
+  }
+})()
+"#;
+    let _ = vm.eval_source_named(host, script, Some("<ks-formdata>"));
+}
+
 fn now_ms(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> f64 {
     let date = global_value(vm, "Date");
     if date.is_object()
@@ -300,6 +349,7 @@ pub(super) fn formdata_ctor(
     _this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
+    patch_page_globals(vm, host);
     let proto = proto_of_global(vm, host, "FormData")?;
     let obj = new_object_with_proto(vm, proto);
     let form = arg(args, 0);
@@ -487,6 +537,7 @@ pub(super) fn formdata_entries_iter(
 }
 
 pub(super) fn install_form_data(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    patch_page_globals(vm, host);
     let proto = make_proto(vm, None);
     install_ctor(vm, host, "FormData", proto, formdata_ctor);
     install_method(vm, host, proto, "append", formdata_append);

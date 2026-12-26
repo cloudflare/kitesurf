@@ -12,6 +12,7 @@ pub mod cdp;
 pub mod cssom;
 pub mod dom_bindings;
 pub mod events;
+pub mod idl;
 pub mod observers;
 pub mod resources;
 pub mod state;
@@ -19,9 +20,11 @@ pub mod strings;
 pub mod traits;
 pub mod web_apis;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+use markup5ever::LocalName;
 use url::Url;
 use wave_dom::{NodeId, NodeKind};
 use wind::error::JsError;
@@ -34,9 +37,164 @@ use wind::vm::Vm;
 use crate::events::{EventRegistry, TargetKey};
 use crate::state::{
     StateGuard, TimerQueue, WaveWindHost, WaveWindState, install_ctor, install_data, make_proto,
-    type_error, with_state,
+    type_error, with_state, with_state_mut,
 };
-use crate::traits::{WaveDocument, WaveElement, WaveNode};
+use crate::traits::{WaveCharacterData, WaveDocument, WaveElement, WaveNode};
+
+thread_local! {
+    static STARTED_SCRIPTS: RefCell<HashSet<u32>> = RefCell::new(HashSet::new());
+    static LATE_INSTALL_FN: Cell<Option<LateInstallFn>> = const { Cell::new(None) };
+}
+
+pub(crate) type LateInstallFn = fn(&mut Vm, &mut dyn HostHooks<Vm>);
+
+pub(crate) fn register_late_install(f: LateInstallFn) {
+    LATE_INSTALL_FN.with(|slot| slot.set(Some(f)));
+}
+
+fn script_started(node: NodeId) -> bool {
+    STARTED_SCRIPTS.with(|set| set.borrow().contains(&node.raw()))
+}
+
+pub(crate) fn mark_script_started(node: NodeId) {
+    STARTED_SCRIPTS.with(|set| {
+        set.borrow_mut().insert(node.raw());
+    });
+}
+
+fn clear_started_scripts() {
+    STARTED_SCRIPTS.with(|set| set.borrow_mut().clear());
+}
+
+enum SyncScript {
+    Inline(String),
+    External,
+    Empty,
+    Skip,
+}
+
+fn sync_script_info(node: NodeId) -> SyncScript {
+    with_state(|s| {
+        let page = &s.page;
+        if page.node_type(node) != 1 {
+            return SyncScript::Skip;
+        }
+        if !page.namespace(node).is_some_and(|ns| ns.is_html()) {
+            return SyncScript::Skip;
+        }
+        if !page.local_name(node).is_some_and(|name| {
+            let s: &str = name.as_ref();
+            s == "script"
+        }) {
+            return SyncScript::Skip;
+        }
+        if page.has_attribute(node, &LocalName::from("nomodule")) {
+            return SyncScript::Skip;
+        }
+        let stype = page
+            .get_attribute(node, &LocalName::from("type"))
+            .map(|(_, v)| v.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        if !stype.is_empty()
+            && !matches!(
+                stype.as_str(),
+                "text/javascript"
+                    | "application/javascript"
+                    | "application/ecmascript"
+                    | "text/ecmascript"
+                    | "module"
+            )
+        {
+            return SyncScript::Skip;
+        }
+        if page.get_attribute(node, &LocalName::from("src")).is_some() {
+            return SyncScript::External;
+        }
+        let mut text = String::new();
+        let mut child = page.first_child(node);
+        while let Some(c) = child {
+            if page.node_type(c) == 3
+                && let Some(data) = page.data(c)
+            {
+                text.push_str(data);
+            }
+            child = page.next_sibling(c);
+        }
+        let code = clean_xhtml_script(&text);
+        if code.trim().is_empty() {
+            SyncScript::Empty
+        } else {
+            SyncScript::Inline(code)
+        }
+    })
+}
+
+fn collect_doc_order(
+    page: &crate::traits::WavePage,
+    node: NodeId,
+    step: &mut u32,
+    order: &mut HashMap<NodeId, u32>,
+) {
+    order.insert(node, *step);
+    *step = step.saturating_add(1);
+    for child in page.child_nodes(node) {
+        collect_doc_order(page, child, step, order);
+    }
+}
+
+fn sort_scripts_document_order(batch: &mut [NodeId]) {
+    if batch.len() < 2 {
+        return;
+    }
+    let root = with_state(|s| s.page.get_root_node(batch[0]));
+    let mut order = HashMap::new();
+    with_state(|s| {
+        let mut step = 0u32;
+        collect_doc_order(&s.page, root, &mut step, &mut order);
+    });
+    batch.sort_by_key(|node| order.get(node).copied().unwrap_or(u32::MAX));
+}
+
+/// Executes inline post-connection `<script>` elements queued by DOM insertion operations.
+pub(crate) fn run_sync_scripts(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    let mut batch: Vec<NodeId> = with_state_mut(|s| std::mem::take(&mut s.pending_scripts));
+    if batch.is_empty() {
+        return;
+    }
+    sort_scripts_document_order(&mut batch);
+    let mut deferred: Vec<NodeId> = Vec::new();
+    for node in batch {
+        if script_started(node) {
+            continue;
+        }
+        if !with_state(|s| s.page.is_connected(node)) {
+            continue;
+        }
+        match sync_script_info(node) {
+            SyncScript::Inline(code) => {
+                mark_script_started(node);
+                with_state_mut(|s| s.current_script = Some(node));
+                let res = vm.eval_source_named(host, &code, Some("<inline>"));
+                with_state_mut(|s| s.current_script = None);
+                if let Err(err) = res {
+                    with_state_mut(|s| s.errors.push(format!("<inline>: {err:?}")));
+                }
+                if with_state(|s| !s.pending_scripts.is_empty()) {
+                    run_sync_scripts(vm, host);
+                }
+            }
+            SyncScript::External => deferred.push(node),
+            SyncScript::Empty | SyncScript::Skip => {}
+        }
+    }
+    if !deferred.is_empty() {
+        with_state_mut(|s| {
+            let existing = std::mem::take(&mut s.pending_scripts);
+            deferred.extend(existing);
+            s.pending_scripts = deferred;
+        });
+    }
+}
 
 fn bool_value(value: bool) -> Value {
     if value { Value::TRUE } else { Value::FALSE }
@@ -284,6 +442,11 @@ fn install_event_constructor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
 fn install_js_overrides(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_mutation_record(vm, host);
     install_event_constructor(vm, host);
+    LATE_INSTALL_FN.with(|slot| {
+        if let Some(install) = slot.get() {
+            install(vm, host);
+        }
+    });
 }
 
 /// Scripts at least this large run a full trim collection before and after execution so compile
@@ -346,6 +509,7 @@ impl WaveWindEngine {
             observers::install(&mut realm.vm, &mut host);
             web_apis::install(&mut realm.vm, &mut host);
             install_js_overrides(&mut realm.vm, &mut host);
+            idl::apply_webidl_metadata(&mut realm.vm, &mut host);
         }
         Ok(Self { realm, state })
     }
@@ -395,6 +559,7 @@ impl WaveWindEngine {
         let _guard = StateGuard::enter(&self.state);
         let _anim_guard = web_apis::LoadPageAnimGuard::enter();
         let mut scripts_executed = 0usize;
+        clear_started_scripts();
 
         // Drop stale per-page state from a previous navigation before collecting old garbage.
         {
@@ -814,6 +979,7 @@ impl WaveWindEngine {
         };
 
         let large = code.len() >= LARGE_SCRIPT_BYTES;
+        mark_script_started(node);
         self.state.borrow_mut().current_script = Some(node);
         if large {
             let _ = self.realm.vm.collect_garbage(host);

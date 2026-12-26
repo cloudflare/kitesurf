@@ -24,6 +24,7 @@ use super::helpers::{
     define_str_prop, get_hidden, get_hidden_string, get_prop_bool, get_prop_named, get_prop_str,
     global_value, new_object_with_proto, proto_of_global, set_hidden, str_value, value_to_number,
 };
+use super::dom_exception::throw_dom_exception;
 use super::event_init::init_bool;
 
 // ---------------------------------------------------------------------------
@@ -374,6 +375,7 @@ fn encoding_from_label(label: &str) -> Option<&'static str> {
         "csunicode" | "iso-10646-ucs-2" | "ucs-2" | "unicode" | "unicodefeff" | "utf-16"
         | "utf-16le" => Some("utf-16le"),
         "x-user-defined" => Some("x-user-defined"),
+        "utf-32" | "utf-32le" => Some("utf-32"),
         _ => None,
     }
 }
@@ -391,6 +393,7 @@ struct DecodeState {
     pending: Vec<u8>,
     u16_lead: u16,
     u16_sur: u16,
+    big5_lead: u16,
 }
 
 impl DecodeState {
@@ -401,6 +404,7 @@ impl DecodeState {
             pending: Vec::new(),
             u16_lead: U16_NO_BYTE,
             u16_sur: 0,
+            big5_lead: 0,
         }
     }
 }
@@ -443,12 +447,14 @@ fn load_decoder_state(
         .unwrap_or_default();
     let u16_lead = hidden_u16(vm, host, obj, "__ks_td_u16_lead", U16_NO_BYTE)?;
     let u16_sur = hidden_u16(vm, host, obj, "__ks_td_u16_sur", 0)?;
+    let big5_lead = hidden_u16(vm, host, obj, "__ks_td_big5_lead", 0)?;
     Ok(DecodeState {
         stream,
         bom_seen,
         pending,
         u16_lead,
         u16_sur,
+        big5_lead,
     })
 }
 
@@ -467,6 +473,8 @@ fn save_decoder_state(
     set_hidden(vm, host, obj, "__ks_td_u16_lead", lead_val)?;
     let sur_val = Value::from_u32(u32::from(state.u16_sur));
     set_hidden(vm, host, obj, "__ks_td_u16_sur", sur_val)?;
+    let big5_val = Value::from_u32(u32::from(state.big5_lead));
+    set_hidden(vm, host, obj, "__ks_td_big5_lead", big5_val)?;
     Ok(())
 }
 
@@ -708,6 +716,35 @@ fn decode_x_user_defined(bytes: &[u8]) -> String {
     out
 }
 
+fn decode_big5_stream(
+    bytes: &[u8],
+    fatal: bool,
+    flush: bool,
+    lead: &mut u16,
+) -> Result<String, JsError> {
+    let mut out = String::with_capacity(bytes.len());
+    for &byte in bytes {
+        if *lead != 0 {
+            *lead = 0;
+            push_decode_error(fatal, &mut out)?;
+            if byte < 0x80 {
+                out.push(char::from(byte));
+            }
+            continue;
+        }
+        match byte {
+            0x00..=0x7F => out.push(char::from(byte)),
+            0x81..=0xFE => *lead = u16::from(byte),
+            _ => push_decode_error(fatal, &mut out)?,
+        }
+    }
+    if flush && *lead != 0 {
+        *lead = 0;
+        push_decode_error(fatal, &mut out)?;
+    }
+    Ok(out)
+}
+
 fn decode_stream(
     encoding: &str,
     bytes: &[u8],
@@ -729,7 +766,29 @@ fn decode_stream(
             state.u16_sur = utf16.lead_sur;
             Ok(text)
         }
+        "utf-32" => {
+            if input.starts_with(&[0xFF, 0xFE]) {
+                let mut utf16 = Utf16State {
+                    lead_byte: state.u16_lead,
+                    lead_sur: state.u16_sur,
+                };
+                let text = decode_utf16_stream(&input, false, fatal, flush, &mut utf16)?;
+                state.u16_lead = utf16.lead_byte;
+                state.u16_sur = utf16.lead_sur;
+                Ok(text)
+            } else {
+                let (text, pending) = decode_utf8_stream(&input, fatal, flush)?;
+                state.pending = pending;
+                Ok(text)
+            }
+        }
         "x-user-defined" => Ok(decode_x_user_defined(&input)),
+        "big5" => {
+            let mut lead = state.big5_lead;
+            let text = decode_big5_stream(&input, fatal, flush, &mut lead)?;
+            state.big5_lead = lead;
+            Ok(text)
+        }
         _ => {
             if let Some(table) = single_byte_table(encoding) {
                 return decode_single_byte(table, &input, fatal);
@@ -779,6 +838,7 @@ pub(super) fn text_decoder_ctor(
     let lead_val = Value::from_u32(u32::from(U16_NO_BYTE));
     define_hidden(vm, host, obj, "__ks_td_u16_lead", lead_val);
     define_hidden(vm, host, obj, "__ks_td_u16_sur", Value::from_u32(0));
+    define_hidden(vm, host, obj, "__ks_td_big5_lead", Value::from_u32(0));
     Ok(Value::from_object(obj))
 }
 
@@ -840,11 +900,48 @@ wind_interface! {
     }
 }
 
+const GLOBAL_WEBASSEMBLY_JS: &str = r#"(function(g){
+if(typeof g.WebAssembly!=="undefined")return;
+function Memory(opts){
+if(!(this instanceof Memory)){throw new TypeError("Failed to construct 'Memory'");}
+opts=opts||{};
+var initial=Number(opts.initial)||0;
+var ctor=opts.shared?g.SharedArrayBuffer:g.ArrayBuffer;
+this.buffer=new ctor(initial*65536);
+}
+g.WebAssembly={Memory:Memory};
+})(globalThis);"#;
+
 pub(super) fn install_text_codecs(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let encoder_proto = make_proto(vm, None);
     install_text_encoder_proto(vm, host, encoder_proto);
     let decoder_proto = make_proto(vm, None);
     install_text_decoder_proto(vm, host, decoder_proto);
+    let _ = vm.eval_source(GLOBAL_WEBASSEMBLY_JS, host);
+}
+
+fn is_instance_of_global(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    id: ObjectId,
+    ctor_name: &str,
+) -> Result<bool, JsError> {
+    let Some(proto) = proto_of_global(vm, host, ctor_name)? else {
+        return Ok(false);
+    };
+    let mut current = Some(id);
+    let mut depth = 0;
+    while let Some(cur) = current {
+        if cur == proto {
+            return Ok(true);
+        }
+        depth += 1;
+        if depth > 64 {
+            break;
+        }
+        current = vm.heap.header(cur).proto;
+    }
+    Ok(false)
 }
 
 pub(super) fn structured_clone_inner(
@@ -853,6 +950,14 @@ pub(super) fn structured_clone_inner(
     value: Value,
     seen: &mut FxHashMap<u32, Value>,
 ) -> Result<Value, JsError> {
+    if value.is_symbol() {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "DataCloneError",
+            "Symbol cannot be cloned",
+        ));
+    }
     if !value.is_object() {
         return Ok(value);
     }
@@ -864,9 +969,22 @@ pub(super) fn structured_clone_inner(
     }
     let kind = vm.heap.kind_of(id);
     if is_callable(vm, value) {
-        return Err(JsError::new(
-            ErrorKind::Error,
-            "DataCloneError: function cannot be cloned",
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "DataCloneError",
+            "Function cannot be cloned",
+        ));
+    }
+    if is_instance_of_global(vm, host, id, "Event")?
+        || is_instance_of_global(vm, host, id, "URL")?
+        || is_instance_of_global(vm, host, id, "URLSearchParams")?
+    {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "DataCloneError",
+            "Object cannot be cloned",
         ));
     }
     match kind {
@@ -918,7 +1036,12 @@ pub(super) fn structured_clone_inner(
             let date_ctor = global_value(vm, "Date");
             vm.construct_value_with_target(host, date_ctor, &[time], date_ctor)
         }
-        ObjectKind::Host | ObjectKind::DomNode => Ok(value),
+        ObjectKind::Host | ObjectKind::DomNode => Err(throw_dom_exception(
+            vm,
+            host,
+            "DataCloneError",
+            "Object cannot be cloned",
+        )),
         _ => {
             let clone_id = {
                 let __p = vm.intrinsics.object_proto;

@@ -9,8 +9,8 @@ use wind::vm::Vm;
 
 use super::common::{
     alloc_ordinary, js_illegal_constructor, js_intersection_observer_ctor,
-    js_mutation_observer_ctor, js_performance_observer_ctor, js_reporting_observer_ctor,
-    js_resize_observer_ctor, js_undefined_getter,
+    js_mutation_observer_ctor, js_reporting_observer_ctor, js_resize_observer_ctor,
+    js_undefined_getter,
 };
 use super::layout::{
     js_empty_take_records, js_intersection_observer_disconnect, js_intersection_observer_observe,
@@ -23,9 +23,7 @@ use super::mutation::{
     js_mutation_observer_disconnect, js_mutation_observer_observe,
     js_mutation_observer_take_records,
 };
-use crate::state::{
-    install_accessor, install_ctor, install_data, install_method, make_js_array, with_state_mut,
-};
+use crate::state::{install_accessor, install_ctor, install_method, with_state_mut};
 
 pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let object_proto = vm.intrinsics.object_proto;
@@ -33,7 +31,6 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let resize_proto = alloc_ordinary(vm, object_proto);
     let intersection_proto = alloc_ordinary(vm, object_proto);
     let intersection_entry_proto = alloc_ordinary(vm, object_proto);
-    let performance_proto = alloc_ordinary(vm, object_proto);
     let reporting_proto = alloc_ordinary(vm, object_proto);
 
     with_state_mut(|s| {
@@ -192,40 +189,8 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         js_illegal_constructor,
     );
 
-    // PerformanceObserver.prototype + static supportedEntryTypes
-    install_method(vm, host, performance_proto, "observe", js_noop_observe);
-    install_method(
-        vm,
-        host,
-        performance_proto,
-        "disconnect",
-        js_noop_disconnect,
-    );
-    install_method(
-        vm,
-        host,
-        performance_proto,
-        "takeRecords",
-        js_empty_take_records,
-    );
-    let perf_ctor = install_ctor(
-        vm,
-        host,
-        "PerformanceObserver",
-        performance_proto,
-        js_performance_observer_ctor,
-    );
-    let supported = make_js_array(vm, host, &[], None);
-    install_data(
-        vm,
-        host,
-        perf_ctor,
-        "supportedEntryTypes",
-        supported,
-        false,
-        true,
-        true,
-    );
+    // PerformanceObserver: JS implementation with buffered entries and entry lists.
+    let _ = vm.eval_source(PERFORMANCE_OBSERVER_JS, host);
 
     // ReportingObserver.prototype
     install_method(vm, host, reporting_proto, "observe", js_noop_observe);
@@ -245,3 +210,133 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         js_reporting_observer_ctor,
     );
 }
+
+const PERFORMANCE_OBSERVER_JS: &str = r#"(function(g){
+"use strict";
+var observers = [];
+function schedule(observer) {
+  if (observer._scheduled) return;
+  observer._scheduled = true;
+  var queue = g.queueMicrotask;
+  var run = function() {
+    observer._scheduled = false;
+    if (!observer._types || observer._types.length === 0) return;
+    if (observer._records.length === 0) return;
+    var entries = observer._records;
+    observer._records = [];
+    var list = new PerformanceObserverEntryList(entries);
+    try {
+      observer._callback.call(observer, list, observer);
+    } catch (err) {
+      try { if (typeof g.reportError === "function") g.reportError(err); } catch (e) {}
+    }
+  };
+  if (typeof queue === "function") queue(run);
+  else Promise.resolve().then(run);
+}
+function PerformanceObserver(callback) {
+  if (!(this instanceof PerformanceObserver)) {
+    throw new TypeError("Failed to construct 'PerformanceObserver': Please use the 'new' operator.");
+  }
+  if (typeof callback !== "function") {
+    throw new TypeError("Failed to construct 'PerformanceObserver': parameter 1 is not of type 'Function'.");
+  }
+  this._callback = callback;
+  this._types = [];
+  this._records = [];
+  this._scheduled = false;
+  observers.push(this);
+}
+function PerformanceObserverEntryList(entries) {
+  this._entries = entries;
+}
+PerformanceObserverEntryList.prototype.getEntries = function getEntries() {
+  return this._entries.slice();
+};
+PerformanceObserverEntryList.prototype.getEntriesByType = function getEntriesByType(type) {
+  var want = String(type);
+  var out = [];
+  for (var i = 0; i < this._entries.length; i++) {
+    if (this._entries[i].entryType === want) out.push(this._entries[i]);
+  }
+  return out;
+};
+PerformanceObserverEntryList.prototype.getEntriesByName = function getEntriesByName(name, type) {
+  var wantName = String(name);
+  var hasType = type !== undefined;
+  var wantType = hasType ? String(type) : "";
+  var out = [];
+  for (var i = 0; i < this._entries.length; i++) {
+    var entry = this._entries[i];
+    if (entry.name === wantName && (!hasType || entry.entryType === wantType)) out.push(entry);
+  }
+  return out;
+};
+PerformanceObserver.prototype.observe = function observe(options) {
+  if (options === null || typeof options !== "object") {
+    throw new TypeError("Failed to execute 'observe' on 'PerformanceObserver': The provided value is not of type 'PerformanceObserverInit'.");
+  }
+  var hasType = options.type !== undefined;
+  var hasEntryTypes = options.entryTypes !== undefined;
+  if (hasType && hasEntryTypes) {
+    throw new TypeError("The 'type' and 'entryTypes' options cannot both be specified.");
+  }
+  if (!hasType && !hasEntryTypes) {
+    throw new TypeError("A 'type' or 'entryTypes' option must be specified.");
+  }
+  var types = [];
+  if (hasType) {
+    types.push(String(options.type));
+  } else {
+    var raw = options.entryTypes;
+    if (raw === null || typeof raw !== "object" || typeof raw.length !== "number") {
+      throw new TypeError("The 'entryTypes' option must be a sequence of strings.");
+    }
+    if (raw.length === 0) {
+      throw new TypeError("The 'entryTypes' option cannot be empty.");
+    }
+    for (var i = 0; i < raw.length; i++) {
+      types.push(String(raw[i]));
+    }
+  }
+  var buffered = !!options.buffered;
+  if (buffered && !hasType) {
+    throw new TypeError("The 'buffered' flag can only be used with the 'type' option.");
+  }
+  this._types = types;
+  if (observers.indexOf(this) < 0) observers.push(this);
+  if (buffered) {
+    var perf = g.performance;
+    if (perf && typeof perf.getEntriesByType === "function") {
+      var existing = perf.getEntriesByType(types[0]);
+      for (var j = 0; j < existing.length; j++) this._records.push(existing[j]);
+      if (this._records.length > 0) schedule(this);
+    }
+  }
+};
+PerformanceObserver.prototype.disconnect = function disconnect() {
+  this._types = [];
+  this._records = [];
+  var index = observers.indexOf(this);
+  if (index >= 0) observers.splice(index, 1);
+};
+PerformanceObserver.prototype.takeRecords = function takeRecords() {
+  var records = this._records;
+  this._records = [];
+  return records;
+};
+PerformanceObserver.supportedEntryTypes = ["mark", "measure"];
+g.PerformanceObserver = PerformanceObserver;
+g.PerformanceObserverEntryList = PerformanceObserverEntryList;
+g.__ksNotifyPerformanceEntry = function(entry) {
+  if (!entry) return;
+  var type = String(entry.entryType);
+  for (var i = observers.length - 1; i >= 0; i--) {
+    var observer = observers[i];
+    if (observer._types && observer._types.indexOf(type) >= 0) {
+      observer._records.push(entry);
+      schedule(observer);
+    }
+  }
+};
+})(globalThis);"#;

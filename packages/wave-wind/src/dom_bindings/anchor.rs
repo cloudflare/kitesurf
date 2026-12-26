@@ -121,6 +121,187 @@ anchor_component_getter!(anchor_search_get, Search);
 anchor_component_getter!(anchor_hash_get, Hash);
 anchor_component_getter!(anchor_origin_get, Origin);
 
+fn strip_tabs_newlines(text: &str) -> String {
+    text.chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect()
+}
+
+fn scheme_is_special(scheme: &str) -> bool {
+    matches!(scheme, "http" | "https" | "ws" | "wss" | "ftp" | "file")
+}
+
+fn host_value_prefix(text: &str, special: bool) -> &str {
+    match text.find(|c| c == '/' || c == '?' || c == '#' || (special && c == '\\')) {
+        Some(index) => &text[..index],
+        None => text,
+    }
+}
+
+fn split_host_port(text: &str) -> (&str, Option<&str>) {
+    let mut in_brackets = false;
+    for (index, c) in text.char_indices() {
+        match c {
+            '[' => in_brackets = true,
+            ']' => in_brackets = false,
+            ':' if !in_brackets => return (&text[..index], Some(&text[index + 1..])),
+            _ => {}
+        }
+    }
+    (text, None)
+}
+
+fn apply_protocol(url: &mut Url, raw: &str) {
+    let stripped = strip_tabs_newlines(raw);
+    let scheme = stripped.split(':').next().unwrap_or("");
+    let _ = url.set_scheme(scheme);
+}
+
+fn apply_host(url: &mut Url, raw: &str, with_port: bool) {
+    let input = strip_tabs_newlines(raw);
+    let scheme = url.scheme().to_owned();
+    let special = scheme_is_special(&scheme);
+    let file = scheme == "file";
+    let value = host_value_prefix(&input, special);
+    let (host_part, port_part) = split_host_port(value);
+    if host_part.is_empty() && port_part.is_some() {
+        return;
+    }
+    if !with_port && port_part.is_some() {
+        return;
+    }
+    if file && port_part.is_some() {
+        return;
+    }
+    if host_part.is_empty() {
+        if special && !file {
+            return;
+        }
+        if special {
+            let _ = url.set_host(None);
+            return;
+        }
+        let has_credentials =
+            !url.username().is_empty() || !url.password().unwrap_or("").is_empty();
+        if has_credentials || url.port().is_some() {
+            return;
+        }
+        if url.has_host() {
+            let _ = url.set_host(Some(""));
+        } else {
+            let scheme = url.scheme().to_owned();
+            let path = url.path().to_owned();
+            let query = url.query().map(|q| format!("?{q}")).unwrap_or_default();
+            let fragment = url.fragment().map(|f| format!("#{f}")).unwrap_or_default();
+            if let Ok(parsed) = Url::parse(&format!("{scheme}://{path}{query}{fragment}")) {
+                *url = parsed;
+            }
+        }
+        return;
+    }
+    let mut candidate = url.clone();
+    if candidate.set_host(Some(host_part)).is_err() {
+        return;
+    }
+    if with_port && let Some(port_text) = port_part {
+        let digits: String = port_text
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if let Ok(port) = digits.parse::<u16>() {
+            let _ = candidate.set_port(Some(port));
+        }
+    }
+    *url = candidate;
+}
+
+fn apply_port(url: &mut Url, raw: &str) {
+    if raw.is_empty() {
+        let _ = url.set_port(None);
+        return;
+    }
+    let stripped = strip_tabs_newlines(raw);
+    if stripped.is_empty() {
+        return;
+    }
+    let digits: String = stripped
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if let Ok(port) = digits.parse::<u16>() {
+        let _ = url.set_port(Some(port));
+    }
+}
+
+fn apply_pathname(url: &mut Url, raw: &str) {
+    if url.cannot_be_a_base() {
+        return;
+    }
+    let stripped = strip_tabs_newlines(raw);
+    let special = scheme_is_special(url.scheme());
+    if stripped.is_empty() {
+        if !special && !url.has_host() {
+            let scheme_len = url.scheme().len() + 1;
+            let has_authority = url
+                .as_str()
+                .get(scheme_len..)
+                .is_some_and(|r| r.starts_with("//"));
+            if has_authority {
+                url.set_path("");
+            } else {
+                url.set_path("/");
+            }
+        } else {
+            url.set_path("");
+        }
+        return;
+    }
+    let mut input = stripped.replace('^', "%5E");
+    if !special {
+        input = input.replace('?', "%3F").replace('#', "%23");
+    }
+    url.set_path(&input);
+    if !special && !url.has_host() && url.path().starts_with("//") {
+        let scheme = url.scheme().to_owned();
+        let rest = url.as_str()[scheme.len() + 1..].to_owned();
+        if let Ok(fixed) = Url::parse(&format!("{scheme}:/.{rest}")) {
+            *url = fixed;
+        }
+    }
+}
+
+fn apply_search(url: &mut Url, raw: &str) {
+    if raw.is_empty() {
+        url.set_query(None);
+        return;
+    }
+    let query = raw.strip_prefix('?').unwrap_or(raw);
+    url.set_query(Some(query));
+}
+
+fn apply_hash(url: &mut Url, raw: &str) {
+    if raw.is_empty() {
+        url.set_fragment(None);
+        return;
+    }
+    let fragment = raw.strip_prefix('#').unwrap_or(raw);
+    url.set_fragment(Some(fragment));
+}
+
+fn normalize_opaque_path(url: &mut Url) {
+    if !url.cannot_be_a_base() {
+        return;
+    }
+    let path = url.path();
+    if !path.ends_with(' ') {
+        return;
+    }
+    let mut normalized = path.to_owned();
+    normalized.pop();
+    normalized.push_str("%20");
+    url.set_path(&normalized);
+}
+
 pub(super) fn anchor_apply_url_change(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -135,6 +316,7 @@ pub(super) fn anchor_apply_url_change(
         return;
     };
     change(&mut url, &raw_value);
+    normalize_opaque_path(&mut url);
     let serialized = url.to_string();
     set_attr_raw(vm, node, "href", &serialized);
     let _ = host;
@@ -148,10 +330,7 @@ pub(super) fn anchor_protocol_set(
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
     let value = arg_str(vm, host, args, 0);
-    anchor_apply_url_change(vm, host, node, value, |url, value| {
-        let scheme = value.trim_end_matches(':');
-        let _ = url.set_scheme(scheme);
-    });
+    anchor_apply_url_change(vm, host, node, value, apply_protocol);
     Ok(Value::UNDEFINED)
 }
 
@@ -164,9 +343,6 @@ pub(super) fn anchor_username_set(
     let node = this_node(vm, this)?;
     let value = arg_str(vm, host, args, 0);
     anchor_apply_url_change(vm, host, node, value, |url, value| {
-        if url.cannot_be_a_base() || url.host_str().is_none() {
-            return;
-        }
         let _ = url.set_username(value);
     });
     Ok(Value::UNDEFINED)
@@ -181,9 +357,6 @@ pub(super) fn anchor_password_set(
     let node = this_node(vm, this)?;
     let value = arg_str(vm, host, args, 0);
     anchor_apply_url_change(vm, host, node, value, |url, value| {
-        if url.cannot_be_a_base() || url.host_str().is_none() {
-            return;
-        }
         let _ = url.set_password(if value.is_empty() { None } else { Some(value) });
     });
     Ok(Value::UNDEFINED)
@@ -198,33 +371,7 @@ pub(super) fn anchor_host_set(
     let node = this_node(vm, this)?;
     let value = arg_str(vm, host, args, 0);
     anchor_apply_url_change(vm, host, node, value, |url, value| {
-        if url.cannot_be_a_base() {
-            return;
-        }
-        let trimmed = value.trim_matches(|c: char| (c as u32) <= 0x20);
-        if trimmed.is_empty() {
-            let _ = url.set_host(None);
-            return;
-        }
-        let (host_part, port_part) = if trimmed.starts_with('[') {
-            match trimmed.find(']') {
-                Some(i) => (&trimmed[..=i], trimmed[i + 1..].strip_prefix(':')),
-                None => (trimmed, None),
-            }
-        } else if let Some((h, p)) = trimmed.rsplit_once(':') {
-            (h, Some(p))
-        } else {
-            (trimmed, None)
-        };
-        if url.set_host(Some(host_part)).is_ok()
-            && let Some(p) = port_part
-        {
-            if p.is_empty() {
-                let _ = url.set_port(None);
-            } else if let Ok(port) = p.parse::<u16>() {
-                let _ = url.set_port(Some(port));
-            }
-        }
+        apply_host(url, value, true);
     });
     Ok(Value::UNDEFINED)
 }
@@ -238,18 +385,7 @@ pub(super) fn anchor_hostname_set(
     let node = this_node(vm, this)?;
     let value = arg_str(vm, host, args, 0);
     anchor_apply_url_change(vm, host, node, value, |url, value| {
-        if url.cannot_be_a_base() {
-            return;
-        }
-        let trimmed = value.trim_matches(|c: char| (c as u32) <= 0x20);
-        if trimmed.is_empty() {
-            let _ = url.set_host(None);
-            return;
-        }
-        if !trimmed.starts_with('[') && trimmed.contains(':') {
-            return;
-        }
-        let _ = url.set_host(Some(trimmed));
+        apply_host(url, value, false);
     });
     Ok(Value::UNDEFINED)
 }
@@ -262,16 +398,7 @@ pub(super) fn anchor_port_set(
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
     let value = arg_str(vm, host, args, 0);
-    anchor_apply_url_change(vm, host, node, value, |url, value| {
-        if url.cannot_be_a_base() || url.host_str().is_none() {
-            return;
-        }
-        if value.is_empty() {
-            let _ = url.set_port(None);
-        } else if let Ok(port) = value.parse::<u16>() {
-            let _ = url.set_port(Some(port));
-        }
-    });
+    anchor_apply_url_change(vm, host, node, value, apply_port);
     Ok(Value::UNDEFINED)
 }
 
@@ -283,12 +410,7 @@ pub(super) fn anchor_pathname_set(
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
     let value = arg_str(vm, host, args, 0);
-    anchor_apply_url_change(vm, host, node, value, |url, value| {
-        if url.cannot_be_a_base() {
-            return;
-        }
-        url.set_path(value);
-    });
+    anchor_apply_url_change(vm, host, node, value, apply_pathname);
     Ok(Value::UNDEFINED)
 }
 
@@ -300,14 +422,7 @@ pub(super) fn anchor_search_set(
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
     let value = arg_str(vm, host, args, 0);
-    anchor_apply_url_change(vm, host, node, value, |url, value| {
-        if value.is_empty() {
-            url.set_query(None);
-        } else {
-            let query = value.strip_prefix('?').unwrap_or(value);
-            url.set_query(Some(query));
-        }
-    });
+    anchor_apply_url_change(vm, host, node, value, apply_search);
     Ok(Value::UNDEFINED)
 }
 
@@ -319,14 +434,7 @@ pub(super) fn anchor_hash_set(
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
     let value = arg_str(vm, host, args, 0);
-    anchor_apply_url_change(vm, host, node, value, |url, value| {
-        if value.is_empty() {
-            url.set_fragment(None);
-        } else {
-            let frag = value.strip_prefix('#').unwrap_or(value);
-            url.set_fragment(Some(frag));
-        }
-    });
+    anchor_apply_url_change(vm, host, node, value, apply_hash);
     Ok(Value::UNDEFINED)
 }
 

@@ -4,19 +4,55 @@
 
 //! Event instance methods, init methods and modifier-state queries.
 
+use wave_layout::geometry::PhysicalPoint;
 use wind::error::JsError;
 use wind::host::HostHooks;
 use wind::value::{ObjectId, Value};
 use wind::vm::Vm;
 
-use crate::state::{make_js_array, type_error};
+use crate::state::{make_js_array, type_error, with_state_mut};
 
 use super::helpers::{
     arg, arg_string, bool_val, get_hidden, get_prop_named, set_hidden, set_prop_named, str_value,
-    this_obj, to_bool,
+    this_obj, to_bool, value_to_number,
 };
 use super::event_init::{init_arg_num, validate_view_value};
 use super::event_dispatch::event_hidden_flag;
+
+/// Returns the pseudo-element selector at a viewport point, or null when no pseudo box hits.
+pub(super) fn pseudo_kind_at_point(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let x = value_to_number(vm, host, arg(args, 0)).unwrap_or(f64::NAN);
+    let y = value_to_number(vm, host, arg(args, 1)).unwrap_or(f64::NAN);
+    if !x.is_finite() || !y.is_finite() {
+        return Ok(Value::NULL);
+    }
+    let kind = with_state_mut(|s| {
+        let scroll_x = s.scroll_x as f32;
+        let scroll_y = s.scroll_y as f32;
+        let page = &mut s.page;
+        page.layout.set_page_scroll(scroll_x, scroll_y);
+        page.ensure_layout();
+        let hit = page.layout.hit_test(PhysicalPoint {
+            x: x as f32,
+            y: y as f32,
+        })?;
+        match page.layout.hit_pseudo(hit)? {
+            style::selector_parser::PseudoElement::Before => Some("::before"),
+            style::selector_parser::PseudoElement::After => Some("::after"),
+            style::selector_parser::PseudoElement::Marker => Some("::marker"),
+            _ => None,
+        }
+    });
+    Ok(match kind {
+        Some(selector) => str_value(vm, selector),
+        None => Value::NULL,
+    })
+}
 
 pub(super) fn event_prevent_default(
     vm: &mut Vm,
