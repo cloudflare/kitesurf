@@ -93,3 +93,4 @@ impl Clone for ShapeCold {
 }
 
 const _: () = assert!(core::mem::size_of::<ShapeHot>() <= 20);
+const _: () = assert!(core::mem::size_of::<ShapeCold>() <= 40);

@@ -711,7 +711,17 @@ pub(crate) fn push_json_string(out: &mut String, value: Value, heap: &Heap) -> b
         return false;
     }
     out.push('"');
-    for &byte in bytes {
+    let mut index = 0;
+    while index < bytes.len() {
+        let stop = super::find_json_special_ascii(bytes, index);
+        if stop > index {
+            out.push_str(core::str::from_utf8(&bytes[index..stop]).unwrap_or(""));
+            index = stop;
+        }
+        if index >= bytes.len() {
+            break;
+        }
+        let byte = bytes[index];
         match byte {
             b'"' => out.push_str("\\\""),
             b'\\' => out.push_str("\\\\"),
@@ -721,6 +731,7 @@ pub(crate) fn push_json_string(out: &mut String, value: Value, heap: &Heap) -> b
             }
             _ => out.push(char::from(byte)),
         }
+        index += 1;
     }
     out.push('"');
     true

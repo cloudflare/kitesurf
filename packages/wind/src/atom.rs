@@ -6,6 +6,7 @@
 
 use hashbrown::HashTable;
 
+use crate::builtins::number_ops::DIGIT_PAIRS;
 use crate::value::{StringId, SymbolId};
 
 /// Compact interned identifier or property key.
@@ -208,13 +209,21 @@ impl Atom {
 #[inline]
 fn write_digits(mut n: u64, buf: &mut [u8]) -> &str {
     let mut pos = buf.len();
-    loop {
+    while n >= 100 {
+        let pair = (n % 100) as usize * 2;
+        n /= 100;
+        pos -= 2;
+        buf[pos] = DIGIT_PAIRS[pair];
+        buf[pos + 1] = DIGIT_PAIRS[pair + 1];
+    }
+    if n >= 10 {
+        let pair = n as usize * 2;
+        pos -= 2;
+        buf[pos] = DIGIT_PAIRS[pair];
+        buf[pos + 1] = DIGIT_PAIRS[pair + 1];
+    } else {
         pos -= 1;
-        buf[pos] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
+        buf[pos] = b'0' + n as u8;
     }
     core::str::from_utf8(&buf[pos..]).unwrap_or("0")
 }

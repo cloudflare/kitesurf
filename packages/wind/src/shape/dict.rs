@@ -71,6 +71,7 @@ impl super::ShapeTable {
         Self {
             hot: Vec::new(),
             cold: Vec::new(),
+            key_bloom: Vec::new(),
             names: Vec::new(),
             proto_epochs: [0; super::PROTO_EPOCH_BUCKETS],
             global_proto_epoch: 0,

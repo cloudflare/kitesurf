@@ -744,6 +744,64 @@ fn json_parse_uses_six_slot_class_for_five_and_six_properties() {
     );
 }
 
+fn reference_special(bytes: &[u8], start: usize) -> usize {
+    bytes[start..]
+        .iter()
+        .position(|&b| b < 0x20 || b == b'"' || b == b'\\' || b >= 0x80)
+        .map_or(bytes.len(), |offset| start + offset)
+}
+
+#[test]
+fn find_json_special_ascii_matches_reference_for_every_byte_and_offset() {
+    for value in 0u8..=0xFF {
+        for offset in 0..8 {
+            let mut buffer = [b'a'; 16];
+            buffer[offset] = value;
+            for start in 0..=buffer.len() {
+                assert_eq!(
+                    super::find_json_special_ascii(&buffer, start),
+                    reference_special(&buffer, start),
+                    "value {value:#04x} offset {offset} start {start}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn find_json_special_ascii_handles_adjacent_boundaries() {
+    static CLEAN: [u8; 24] = [b'a'; 24];
+    let cases: &[&[u8]] = &[
+        &[0x1F, 0x20, b'a', b'a', b'a', b'a', b'a', b'a', b'a'],
+        &[b'a', 0x80, 0x1F, b'a', b'a', b'a', b'a', b'a', b'a'],
+        &[b'a', b'a', 0x20, 0x21, 0x22, b'a', b'a', b'a', b'a'],
+        &[b'a', b'a', b'a', b'a', 0x7F, 0x5C, b'a', b'a', b'a'],
+        &[b'a', b'a', b'a', b'a', b'a', b'a', b'a', 0x80, 0x1F],
+        &CLEAN,
+    ];
+    for case in cases {
+        for start in 0..=case.len() {
+            assert_eq!(
+                super::find_json_special_ascii(case, start),
+                reference_special(case, start),
+                "case {case:?} start {start}"
+            );
+        }
+    }
+}
+
+#[test]
+fn swar_string_scan_and_escape_round_trip() {
+    let long = "abcdefghijklmnopqrstuvwxyz0123456789".repeat(8);
+    let json = format!(
+        "{{\"long\":\"{long}\",\"esc\":\"a\\n\\t\\\"b\\\\c\\u0001\\u001f\",\"utf\":\"héllo 🌍\"}}"
+    );
+    let script = format!(
+        "var o=JSON.parse({json:?}); var s=JSON.stringify(o); [o.long.length, o.esc.length, o.utf === 'héllo 🌍', s === {json:?}].join('|')"
+    );
+    assert_eq!(eval(&script), "288|9|true|true");
+}
+
 #[test]
 fn reviver_sources_and_shared_stringify_stay_correct() {
     assert_eq!(

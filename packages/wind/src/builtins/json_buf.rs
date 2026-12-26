@@ -8,7 +8,7 @@ use super::stringify::{push_ascii_escape, push_control_escape};
 
 const DIGITS2: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
 use super::stringify::{DirectResult, FastError};
-use super::{Ctx, scan_ascii_stop_ascii, short_ascii_clean};
+use super::{Ctx, find_json_special_ascii, short_ascii_clean};
 use crate::heap::{FLAG_CALLABLE, ObjHeader, ObjectKind};
 use crate::string::{StringArena, copy_slice_no_bulk, copy_up_to_8};
 use crate::value::{ObjectId, StringId, Value};
@@ -710,7 +710,7 @@ pub(super) fn write_ascii_json_fused(out: &mut JsonBuf, bytes: &[u8]) {
 }
 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 pub(super) fn write_ascii_json_fused(out: &mut JsonBuf, bytes: &[u8]) {
-    if scan_ascii_stop_ascii(bytes) == bytes.len() {
+    if find_json_special_ascii(bytes, 0) == bytes.len() {
         out.push_quoted_ascii(bytes);
         return;
     }
@@ -730,7 +730,8 @@ fn finish_ascii_escaped(out: &mut JsonBuf, bytes: &[u8]) {
 fn push_ascii_body(out: &mut JsonBuf, bytes: &[u8]) {
     let mut index = 0;
     while index < bytes.len() {
-        let run = scan_ascii_stop_ascii(&bytes[index..]);
+        let stop = find_json_special_ascii(bytes, index);
+        let run = stop - index;
         if run > 0 {
             out.push_ascii(&bytes[index..index + run]);
             index += run;
