@@ -32,6 +32,9 @@ use super::{
 #[path = "replace.rs"]
 mod replace;
 pub(crate) use replace::{ActiveReplace, replace_in_loop};
+#[path = "revive.rs"]
+mod revive;
+pub(crate) use revive::{ActiveRevive, revive_in_loop, reviver_needs_no_context};
 
 /// A function together with the receiver of all its calls. Built-ins get one from
 /// `with_callback`, whose guard covers every call that is made with it.
@@ -538,12 +541,27 @@ crate::vm::slot::slot_dispatch!(
 
 #[inline(always)]
 fn step_sort_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
+    let base = reg_base as usize;
+    let frames_len = vm.frames.len();
+    let sort_matches = vm
+        .active_sort
+        .as_deref()
+        .is_some_and(|sort| ((sort.frame_depth ^ frames_len) | (sort.reg_base ^ base)) == 0);
+    if !sort_matches {
+        if vm.active_replace.is_some() && replace::step_replace_fast(vm, reg_base, value) {
+            return true;
+        }
+        if vm.active_revive.is_some() {
+            return revive::step_revive_fast(vm, reg_base, value);
+        }
+        return false;
+    }
     let less = if let Some(int) = value.as_i32() {
         int < 0
     } else if value.is_f64() {
         value.as_f64_unchecked() < 0.0
     } else {
-        return replace::step_replace_fast(vm, reg_base, value);
+        return false;
     };
     let rounds = vm.tier_up.rounds.wrapping_add(1);
     if (rounds & (TIER_UP_BACK_EDGES - 1)) == 0 || vm.heap.call_limit() == 0 {
@@ -553,16 +571,12 @@ fn step_sort_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
     if fuel <= 1 {
         return false;
     }
-    let base = reg_base as usize;
-    let frames_len = vm.frames.len();
     let regs_len = vm.regs.len();
     let Some(sort) = vm.active_sort.as_deref_mut() else {
         return false;
     };
     let extra = usize::from(sort.extra_params);
-    if ((sort.frame_depth ^ frames_len) | (sort.reg_base ^ base)) != 0
-        || base + 3 + extra > regs_len
-    {
+    if base + 3 + extra > regs_len {
         return false;
     }
     let Some(slice) = vm.regs.get_mut(base + 1..base + 3) else {

@@ -13,29 +13,58 @@ use crate::vm::Vm;
 use crate::vm::ic::watch;
 use crate::vm::property::own_private;
 
-pub(crate) fn json_plain_protos(vm: &mut Vm) -> (bool, bool) {
+pub(crate) fn json_plain_protos(vm: &mut Vm) -> (bool, bool, bool) {
     let object_proto = vm.intrinsics.object_proto;
     let array_proto = vm.intrinsics.array_proto;
     let epoch = vm.heap.shapes.global_proto_epoch() as u32;
-    let cached = vm.name_lists.json.as_deref().and_then(|j| j.protos);
-    if cached == Some((object_proto, array_proto, epoch)) {
-        return (true, true);
+    if let Some((op, ap, ep, bits)) = vm.name_lists.json.as_deref().and_then(|j| j.protos)
+        && op == object_proto
+        && ap == array_proto
+        && ep == epoch
+    {
+        return ((bits & 1) != 0, (bits & 2) != 0, (bits & 4) != 0);
     }
+    json_plain_protos_slow(vm)
+}
+
+#[inline(never)]
+fn json_plain_protos_slow(vm: &mut Vm) -> (bool, bool, bool) {
+    let object_proto = vm.intrinsics.object_proto;
+    let array_proto = vm.intrinsics.array_proto;
     let o_plain = object_proto
         .is_none_or(|id| crate::vm::plain_object::lacks_inherited(vm, id, Atom::TO_JSON));
     let a_plain = array_proto
         .is_none_or(|id| crate::vm::plain_object::lacks_inherited(vm, id, Atom::TO_JSON));
-    if o_plain && a_plain {
-        if let Some(id) = object_proto {
-            watch(vm, id, None);
-        }
-        if let Some(id) = array_proto {
-            watch(vm, id, None);
-        }
-        let epoch = vm.heap.shapes.global_proto_epoch() as u32;
-        vm.name_lists.json_mut().protos = Some((object_proto, array_proto, epoch));
+    let d_plain = date_proto_is_plain(vm);
+    if let Some(id) = object_proto {
+        watch(vm, id, None);
     }
-    (o_plain, a_plain)
+    if let Some(id) = array_proto {
+        watch(vm, id, None);
+    }
+    if let Some(id) = vm.intrinsics.date_proto {
+        watch(vm, id, None);
+    }
+    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    let bits = u8::from(o_plain) | (u8::from(a_plain) << 1) | (u8::from(d_plain) << 2);
+    vm.name_lists.json_mut().protos = Some((object_proto, array_proto, epoch, bits));
+    (o_plain, a_plain, d_plain)
+}
+
+fn date_proto_is_plain(vm: &mut Vm) -> bool {
+    if !clean_date_to_primitive_proto(vm) {
+        return false;
+    }
+    let (Some(proto), Some(to_json), Some(to_iso)) = (
+        vm.intrinsics.date_proto,
+        vm.intrinsics.date_to_json,
+        vm.intrinsics.date_to_iso_string,
+    ) else {
+        return false;
+    };
+    let iso_atom = vm.atoms.intern("toISOString");
+    has_data_object(vm, proto, Atom::TO_JSON, to_json)
+        && has_data_object(vm, proto, iso_atom, to_iso)
 }
 
 pub(crate) fn is_known_empty_for_in_proto(vm: &Vm, proto: ObjectId) -> bool {

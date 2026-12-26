@@ -218,7 +218,7 @@ impl JsonLayoutEntry {
 #[derive(Clone)]
 struct JsonCaches {
     layouts: [JsonLayoutEntry; JSON_LAYOUTS],
-    protos: Option<(Option<ObjectId>, Option<ObjectId>, u32)>,
+    protos: Option<(Option<ObjectId>, Option<ObjectId>, u32, u8)>,
     buf: Vec<u8>,
     parse_shapes: Option<Box<crate::builtins::json_codec::JsonShapeCache>>,
 }
@@ -448,6 +448,23 @@ impl NameLists {
     pub(crate) fn return_json_buf(&mut self, buf: Vec<u8>) {
         if buf.capacity() > 0 && buf.capacity() <= 4096 {
             self.json_mut().buf = buf;
+        }
+    }
+
+    /// Probes cached enumerable string keys for `shape` without mutating cache tables.
+    /// Returns `None` on a miss or when the shape requires general property enumeration.
+    #[inline]
+    pub(crate) fn probe_shape_keys(&self, shape: ShapeId) -> Option<Arc<[ShapeKey]>> {
+        if !shape.is_dynamic() {
+            return None;
+        }
+        let entry = &self.tables()?.shape_keys[Self::shape_slot(shape)];
+        if entry.shape != shape {
+            return None;
+        }
+        match &entry.keys {
+            ShapeKeys::Plain(keys) => Some(Arc::clone(keys)),
+            ShapeKeys::Unsuitable | ShapeKeys::Empty => None,
         }
     }
 

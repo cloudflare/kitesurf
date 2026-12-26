@@ -46,7 +46,7 @@ fn boxed_bigint(vm: &Vm, id: ObjectId) -> Option<Value> {
 }
 
 #[optimize(size)]
-fn key_string(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, key: Value) -> R<Value> {
+pub(crate) fn key_string(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, key: Value) -> R<Value> {
     if key.is_string() {
         return Ok(key);
     }
@@ -54,7 +54,7 @@ fn key_string(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, key: Value) -> R<Value>
 }
 
 #[optimize(size)]
-fn array_index(vm: &Vm, key: Value) -> Option<u32> {
+pub(crate) fn array_index(vm: &Vm, key: Value) -> Option<u32> {
     let id = key.as_string()?;
     let units = vm.heap.strings.code_units(id);
     if units.is_empty() || units.len() > 10 {
@@ -74,7 +74,12 @@ fn array_index(vm: &Vm, key: Value) -> Option<u32> {
 }
 
 #[optimize(size)]
-fn holder_get(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, holder: Value, key: Value) -> R<Value> {
+pub(crate) fn holder_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    holder: Value,
+    key: Value,
+) -> R<Value> {
     if let Some(index) = array_index(vm, key) {
         return get_element(vm, host, holder, Value::from_number(f64::from(index)));
     }
@@ -95,14 +100,14 @@ fn to_length(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u64> 
 }
 
 #[optimize(size)]
-fn length_of(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u64> {
+pub(crate) fn length_of(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u64> {
     let length = get_property(vm, host, value, Atom::LENGTH)?;
     vm.root_temp(length);
     to_length(vm, host, length)
 }
 
 #[optimize(size)]
-fn create_json_property(
+pub(crate) fn create_json_property(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     target: Value,
@@ -124,7 +129,7 @@ fn create_json_property(
 }
 
 #[optimize(size)]
-fn delete_json_property(
+pub(crate) fn delete_json_property(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     target: Value,
@@ -212,6 +217,52 @@ fn source_for<'a>(
     crate::builtins::proxy::same_value(vm, entry.value, value).then_some(entry.source.as_str())
 }
 
+#[optimize(size)]
+pub(crate) fn ordered_object_keys(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+) -> R<Vec<Value>> {
+    let roots = vm.heap.roots.len();
+    let raw_keys = match own_enumerable_keys(vm, host, value) {
+        Ok(keys) => keys,
+        Err(error) => {
+            vm.heap.roots.truncate(roots);
+            return Err(error);
+        }
+    };
+    for &key in &raw_keys {
+        vm.root_temp(key);
+    }
+    let proxy = value
+        .as_object()
+        .is_some_and(|id| is_proxy_header(vm.heap.header(id)));
+    let mut indexed: Vec<(u32, Value)> = Vec::new();
+    let mut named: Vec<Value> = Vec::new();
+    for raw in raw_keys {
+        let key = match key_string(vm, host, raw) {
+            Ok(key) => key,
+            Err(error) => {
+                vm.heap.roots.truncate(roots);
+                return Err(error);
+            }
+        };
+        vm.root_temp(key);
+        match array_index(vm, key) {
+            Some(index) if !proxy => indexed.push((index, key)),
+            _ => named.push(key),
+        }
+    }
+    let mut order: Vec<usize> = (0..indexed.len()).collect();
+    cold_sort_indices(&mut order, &mut |left, right| {
+        indexed[left].0.cmp(&indexed[right].0)
+    });
+    let mut keys: Vec<Value> = order.iter().map(|&index| indexed[index].1).collect();
+    keys.extend(named);
+    vm.heap.roots.truncate(roots);
+    Ok(keys)
+}
+
 /// Runs one level of a reviver. A reviver can make a cycle, so the depth has no other limit.
 #[optimize(size)]
 fn internalize(
@@ -263,31 +314,11 @@ fn internalize_value(
                 index += 1;
             }
         } else {
-            let raw_keys = own_enumerable_keys(vm, host, value)?;
-            // key_string and the reviver can collect, so root the keys first.
-            for &key in &raw_keys {
+            let keys = ordered_object_keys(vm, host, value)?;
+            for &key in &keys {
                 vm.root_temp(key);
             }
-            let proxy = value
-                .as_object()
-                .is_some_and(|id| is_proxy_header(vm.heap.header(id)));
-            let mut indexed: Vec<(u32, Value)> = Vec::new();
-            let mut named: Vec<Value> = Vec::new();
-            for raw in raw_keys {
-                let key = key_string(vm, host, raw)?;
-                vm.root_temp(key);
-                match array_index(vm, key) {
-                    Some(index) if !proxy => indexed.push((index, key)),
-                    _ => named.push(key),
-                }
-            }
-            let mut order: Vec<usize> = (0..indexed.len()).collect();
-            cold_sort_indices(&mut order, &mut |left, right| {
-                indexed[left].0.cmp(&indexed[right].0)
-            });
-            let indexed: Vec<(u32, Value)> = order.iter().map(|&index| indexed[index]).collect();
-            let ordered = indexed.into_iter().map(|(_, key)| key).chain(named);
-            for key in ordered {
+            for key in keys {
                 let roots = vm.heap.roots.len();
                 let updated = internalize(vm, host, value, key, reviver, sources)?;
                 vm.root_temp(updated);
@@ -314,14 +345,20 @@ fn internalize_value(
 }
 
 #[optimize(size)]
-fn root_holder(vm: &mut Vm, value: Value) -> R<(ObjectId, Value, Value)> {
-    let root = plain_object(vm, SlabClass::Class1, vm.intrinsics.object_proto);
+pub(crate) fn root_holder(vm: &mut Vm, value: Value) -> R<(ObjectId, Value, Value)> {
+    let atom = vm.atoms.intern("");
+    let shape = vm
+        .heap
+        .shapes
+        .transition(ShapeId::EMPTY, atom, PropertyFlags::DEFAULT);
+    let mut header = ObjHeader::new(ObjectKind::Ordinary);
+    header.shape = shape;
+    header.proto = vm.intrinsics.object_proto;
+    let root = vm.rooted_alloc_object(SlabClass::Class1, header);
+    vm.heap.set_inline_fresh(root, 0, value);
     let holder = Value::from_object(root);
     vm.root_temp(holder);
-    let empty = sval(vm, "");
-    vm.root_temp(empty);
-    let atom = vm.atoms.intern("");
-    let _ = define_data(vm, root, atom, value, PropertyFlags::DEFAULT)?;
+    let empty = Value::from_string(crate::value::StringId::EMPTY);
     Ok((root, holder, empty))
 }
 
@@ -345,6 +382,16 @@ fn parse_native(
         let array_proto = vm.intrinsics.array_proto;
         if !is_callable(vm, reviver) {
             return super::json_codec::json_parse_string_vm(vm, text);
+        }
+        if crate::vm::reviver_needs_no_context(vm, reviver) {
+            let parsed = super::json_codec::json_parse_string_vm(vm, text)?;
+            vm.root_temp(parsed);
+            if let Some(result) = crate::vm::revive_in_loop(vm, host, parsed, reviver)? {
+                return Ok(result);
+            }
+            let (_, holder, empty) = root_holder(vm, parsed)?;
+            let sources = JsonSources::default();
+            return internalize(vm, host, holder, empty, reviver, &sources);
         }
         let (parsed, mut sources) = json_parse_string_with_sources(
             text,
@@ -653,8 +700,17 @@ fn stringify_native(
     let replacer_callable = is_callable(vm, replacer);
     with_roots(vm, |vm| {
         vm.root_temp(value);
-        if replacer_callable {
+        if replacer_callable || replacer.is_object() {
             vm.root_temp(replacer);
+        }
+        if !replacer_callable && replacer.is_object() {
+            match super::json_codec::json_stringify_picked_direct(vm, value, replacer, &gap)? {
+                super::json_codec::DirectResult::Value(id) => {
+                    return Ok(Value::from_string(id));
+                }
+                super::json_codec::DirectResult::Omitted => return Ok(Value::UNDEFINED),
+                super::json_codec::DirectResult::Fallback => {}
+            }
         }
         let (replacer_fn, property_list) = if replacer_callable {
             (Some(replacer), None)
@@ -689,8 +745,17 @@ fn stringify_native(
 /// Fast path for 1-argument `JSON.parse` and `JSON.stringify` native shortcuts.
 /// Returns `Value::EMPTY` on fallback or error so native entrypoints handle coercion and throws.
 #[inline(never)]
-pub(crate) fn json_shortcut(vm: &mut Vm, is_parse: bool, argc: u8, first: Value) -> u64 {
+pub(crate) fn json_shortcut(
+    vm: &mut Vm,
+    is_parse: bool,
+    argc: u8,
+    first: Value,
+    second: Value,
+) -> u64 {
     if argc != 1 {
+        if argc == 2 && !is_parse {
+            return json_stringify_2_shortcut(vm, first, second);
+        }
         return Value::EMPTY.to_bits();
     }
     if is_parse {
@@ -703,6 +768,20 @@ pub(crate) fn json_shortcut(vm: &mut Vm, is_parse: bool, argc: u8, first: Value)
         };
     }
     match super::json_codec::json_stringify_direct(vm, first, "") {
+        Ok(super::json_codec::DirectResult::Value(id)) => Value::from_string(id).to_bits(),
+        Ok(super::json_codec::DirectResult::Omitted) => Value::UNDEFINED.to_bits(),
+        Ok(super::json_codec::DirectResult::Fallback) | Err(_) => Value::EMPTY.to_bits(),
+    }
+}
+
+#[inline(never)]
+fn json_stringify_2_shortcut(vm: &mut Vm, value: Value, replacer: Value) -> u64 {
+    let result = if replacer.is_object() {
+        super::json_codec::json_stringify_picked_direct(vm, value, replacer, "")
+    } else {
+        super::json_codec::json_stringify_direct(vm, value, "")
+    };
+    match result {
         Ok(super::json_codec::DirectResult::Value(id)) => Value::from_string(id).to_bits(),
         Ok(super::json_codec::DirectResult::Omitted) => Value::UNDEFINED.to_bits(),
         Ok(super::json_codec::DirectResult::Fallback) | Err(_) => Value::EMPTY.to_bits(),
