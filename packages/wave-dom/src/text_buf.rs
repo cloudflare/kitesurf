@@ -417,17 +417,61 @@ struct DeferredTexts {
     texts: FxHashMap<u32, DeferredText>,
 }
 
-/// The slots a new bucket table starts with.
-const INITIAL_BUCKETS: usize = 8;
+/// The slots a new bucket table starts with; one 16-slot group.
+const INITIAL_BUCKETS: usize = 16;
 
-/// Bucket slots pack the top hash bits above the string id while ids fit in 20 bits.
-const ID_BITS: u32 = 20;
-const ID_MASK: u32 = (1 << ID_BITS) - 1;
-const TAG_BITS: u32 = 32 - ID_BITS;
+/// Slots a group probe reads at once, and the width of the control mirror tail.
+const GROUP_WIDTH: usize = 16;
+
+/// Control byte of a slot that holds no string.
+const EMPTY: u8 = 0x80;
+
+/// The seven hash bits a control byte keeps for every occupied slot.
+#[inline]
+fn h2(hash: u64) -> u8 {
+    (hash >> 57) as u8
+}
+
+/// Bit mask of the bytes in `word` equal to `byte`, one bit per byte.
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline]
+fn swar_match_byte(word: u64, byte: u8) -> u8 {
+    let x = word ^ (u64::from(byte) * 0x0101_0101_0101_0101);
+    let high = x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
+    ((high >> 7).wrapping_mul(0x0102_0408_1020_4080) >> 56) as u8
+}
 
 #[inline]
-fn hash_tag(hash: u64) -> u32 {
-    (hash >> (64 - TAG_BITS)) as u32
+fn group_words(bytes: &[u8; 16]) -> (u64, u64) {
+    let lo = u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]);
+    let hi = u64::from_le_bytes([
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+    ]);
+    (lo, hi)
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+fn match_words(words: (u64, u64), byte: u8) -> u16 {
+    use core::arch::wasm32::{u64x2, u8x16_bitmask, u8x16_eq, u8x16_splat};
+    u8x16_bitmask(u8x16_eq(u64x2(words.0, words.1), u8x16_splat(byte))) as u16
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline]
+fn match_words(words: (u64, u64), byte: u8) -> u16 {
+    u16::from(swar_match_byte(words.0, byte)) | (u16::from(swar_match_byte(words.1, byte)) << 8)
+}
+
+/// Bit mask of the slots in the group at `pos` whose control byte equals `byte`.
+#[inline]
+fn match_byte(ctrl: &[u8], pos: usize, byte: u8) -> u16 {
+    let Ok(bytes) = <&[u8; 16]>::try_from(&ctrl[pos..pos + GROUP_WIDTH]) else {
+        return 0;
+    };
+    match_words(group_words(bytes), byte)
 }
 
 /// Per-document deduplicated string pool backed by a [`TextBuffer`].
@@ -438,12 +482,12 @@ pub struct StringInterner {
     /// Strings that are only made when something reads them, by index. No two attributes share
     /// one.
     deferred: Box<DeferredTexts>,
-    /// Open-addressed slots of interned strings by the hash of their text. A slot holds the id
-    /// of the string, and while ids fit in 20 bits also the top 12 bits of its hash, which are
-    /// compared before the text is read. A string is never removed before `clear`, which empties
-    /// the slots too. `rehash` picks the form from the string count.
-    buckets: Vec<u32>,
-    tagged: bool,
+    /// SwissTable control bytes: one per slot plus a 16-byte tail mirroring the first 16, so a
+    /// group load never wraps or leaves the vector. `EMPTY` marks a free slot; an occupied one
+    /// holds the top seven hash bits. A string is never removed before `clear`.
+    ctrl: Vec<u8>,
+    /// Raw id of the string in each slot; zero where `ctrl` is `EMPTY`.
+    slots: Vec<u32>,
     used: usize,
 }
 
@@ -563,7 +607,8 @@ impl StringInterner {
     pub fn reserved_bytes(&self) -> usize {
         self.buffer.reserved_bytes()
             + size_of_val(self.spans.as_slice())
-            + size_of_val(self.buckets.as_slice())
+            + size_of_val(self.ctrl.as_slice())
+            + size_of_val(self.slots.as_slice())
     }
 
     /// Whether no strings are currently interned.
@@ -578,10 +623,10 @@ impl StringInterner {
         if more_than_eighth_spare(self.spans.capacity(), self.spans.len()) {
             self.spans.shrink_to_fit();
         }
-        let needed = (self.used * 4 / 3 + 1)
+        let needed = (self.used * 8 / 7 + 1)
             .next_power_of_two()
             .max(INITIAL_BUCKETS);
-        if self.buckets.len() > needed {
+        if self.slots.len() > needed {
             self.rehash(needed);
         }
         if more_than_eighth_spare(self.deferred.texts.capacity(), self.deferred.texts.len()) {
@@ -594,33 +639,48 @@ impl StringInterner {
         self.buffer.clear();
         self.spans.clear();
         self.deferred.texts.clear();
-        self.buckets.clear();
-        self.tagged = false;
+        self.ctrl.clear();
+        self.slots.clear();
         self.used = 0;
     }
 
     fn find_existing(&self, hash: u64, value: &str) -> Option<InternedStr> {
-        if self.buckets.is_empty() {
+        let capacity = self.slots.len();
+        if capacity == 0 {
             return None;
         }
-        let mask = self.buckets.len() - 1;
-        let mut slot = (hash as usize) & mask;
-        let tag = hash_tag(hash);
-        let tagged = self.tagged;
-        for _ in 0..self.buckets.len() {
-            let raw = self.buckets[slot];
-            if raw == 0 {
+        let mask = capacity - 1;
+        let tag = h2(hash);
+        let mut pos = (hash as usize) & mask;
+        for _ in 0..capacity / GROUP_WIDTH {
+            let candidates = match_byte(&self.ctrl, pos, tag);
+            if let Some(found) = self.match_slots(pos, mask, candidates, value) {
+                return Some(found);
+            }
+            if match_byte(&self.ctrl, pos, EMPTY) != 0 {
                 return None;
             }
-            if tagged && raw >> ID_BITS != tag {
-                slot = (slot + 1) & mask;
-                continue;
-            }
-            let interned = InternedStr::from_raw(if tagged { raw & ID_MASK } else { raw });
+            pos = (pos + GROUP_WIDTH) & mask;
+        }
+        None
+    }
+
+    /// The candidate slot of the group at `pos` whose text equals `value`.
+    fn match_slots(
+        &self,
+        pos: usize,
+        mask: usize,
+        mut candidates: u16,
+        value: &str,
+    ) -> Option<InternedStr> {
+        while candidates != 0 {
+            let bit = candidates.trailing_zeros() as usize;
+            candidates &= candidates - 1;
+            let slot = (pos + bit) & mask;
+            let interned = InternedStr::from_raw(self.slots[slot]);
             if self.text_of(interned) == value {
                 return Some(interned);
             }
-            slot = (slot + 1) & mask;
         }
         None
     }
@@ -631,54 +691,62 @@ impl StringInterner {
     }
 
     fn insert_bucket(&mut self, hash: u64, interned: InternedStr) {
-        if self.buckets.is_empty() || (self.used + 1) * 4 > self.buckets.len() * 3 {
-            let capacity = if self.buckets.is_empty() {
+        let capacity = self.slots.len();
+        if capacity == 0 || self.used * 8 >= capacity * 7 {
+            let grown = if capacity == 0 {
                 INITIAL_BUCKETS
             } else {
-                self.buckets.len() * 2
+                capacity * 2
             };
-            self.rehash(capacity);
+            self.rehash(grown);
         }
-        let mask = self.buckets.len() - 1;
-        let mut slot = (hash as usize) & mask;
-        while self.buckets[slot] != 0 {
-            slot = (slot + 1) & mask;
-        }
-        self.buckets[slot] = self.pack_slot(hash, interned);
-        self.used += 1;
+        self.place(hash, interned);
     }
 
+    /// Write the control byte of `slot`, keeping the mirror tail in step.
     #[inline]
-    fn pack_slot(&self, hash: u64, interned: InternedStr) -> u32 {
-        if self.tagged {
-            (hash_tag(hash) << ID_BITS) | interned.raw()
-        } else {
-            interned.raw()
+    fn write_ctrl(&mut self, slot: usize, tag: u8) {
+        self.ctrl[slot] = tag;
+        if slot < GROUP_WIDTH {
+            let mirror = self.slots.len() + slot;
+            self.ctrl[mirror] = tag;
+        }
+    }
+
+    /// Put `interned` in the first free slot of the probe sequence of `hash`.
+    fn place(&mut self, hash: u64, interned: InternedStr) {
+        let capacity = self.slots.len();
+        let mask = capacity - 1;
+        let tag = h2(hash);
+        let mut pos = (hash as usize) & mask;
+        loop {
+            let empties = match_byte(&self.ctrl, pos, EMPTY);
+            if empties != 0 {
+                let bit = empties.trailing_zeros() as usize;
+                let slot = (pos + bit) & mask;
+                self.write_ctrl(slot, tag);
+                self.slots[slot] = interned.raw();
+                self.used += 1;
+                return;
+            }
+            pos = (pos + GROUP_WIDTH) & mask;
         }
     }
 
     /// Place every indexed string again in a table of `capacity` slots, by the hash of its text.
-    /// The old slots carry only 12 hash bits, so this hashes each text again; that is one hash
-    /// per string per doubling, the same cost as before.
+    /// The control bytes keep only seven hash bits, so this hashes each text again; that is one
+    /// hash per string per doubling, the same cost as before.
     fn rehash(&mut self, capacity: usize) {
-        let old_tagged = self.tagged;
-        self.tagged = self.spans.len() <= ID_MASK as usize;
-        let old = std::mem::replace(&mut self.buckets, vec![0; capacity]);
+        let old_ctrl = std::mem::replace(&mut self.ctrl, vec![EMPTY; capacity + GROUP_WIDTH]);
+        let old_slots = std::mem::replace(&mut self.slots, vec![0; capacity]);
         self.used = 0;
-        let mask = capacity - 1;
-        for raw in old {
-            if raw == 0 {
+        for (&tag, &raw) in old_ctrl.iter().zip(&old_slots) {
+            if tag == EMPTY {
                 continue;
             }
-            let id = if old_tagged { raw & ID_MASK } else { raw };
-            let interned = InternedStr::from_raw(id);
+            let interned = InternedStr::from_raw(raw);
             let hash = hash_str(self.text_of(interned));
-            let mut slot = (hash as usize) & mask;
-            while self.buckets[slot] != 0 {
-                slot = (slot + 1) & mask;
-            }
-            self.buckets[slot] = self.pack_slot(hash, interned);
-            self.used += 1;
+            self.place(hash, interned);
         }
     }
 }
@@ -691,7 +759,10 @@ pub(crate) fn hash_str(value: &str) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{TextBuffer, TextSpan, MAX_CHUNKS, TEXT_CHUNK_BYTES};
+    use super::{
+        hash_str, match_byte, StringInterner, TextBuffer, TextSpan, EMPTY, GROUP_WIDTH, MAX_CHUNKS,
+        TEXT_CHUNK_BYTES,
+    };
 
     #[test]
     fn empty_spans_do_not_allocate() {
@@ -934,5 +1005,79 @@ mod tests {
         assert_ne!(joined.chunk, first.chunk);
         assert_eq!(buffer.get(joined), "é🚀");
         assert_eq!(buffer.get(second), "漢");
+    }
+
+    fn assert_mirror(interner: &StringInterner) {
+        let capacity = interner.slots.len();
+        assert_eq!(
+            interner.ctrl[capacity..capacity + GROUP_WIDTH],
+            interner.ctrl[..GROUP_WIDTH]
+        );
+    }
+
+    #[test]
+    fn interner_grows_past_two_thousand_strings() {
+        let mut interner = StringInterner::new();
+        let texts: Vec<String> = (0..2500).map(|i| format!("tag-{i}")).collect();
+        let ids: Vec<_> = texts.iter().map(|text| interner.intern(text)).collect();
+        assert_eq!(interner.len(), texts.len());
+        for (text, id) in texts.iter().zip(&ids) {
+            assert_eq!(interner.intern(text), *id);
+            assert_eq!(interner.get(*id), text);
+        }
+        assert_mirror(&interner);
+    }
+
+    #[test]
+    fn interner_empty_string_clear_and_reuse() {
+        let mut interner = StringInterner::new();
+        assert_eq!(interner.intern(""), interner.intern(""));
+        let empty = interner.intern("");
+        assert_eq!(interner.get(empty), "");
+        for i in 0..200 {
+            interner.intern(&format!("class-{i}"));
+        }
+        interner.clear();
+        assert!(interner.is_empty() && interner.ctrl.is_empty() && interner.slots.is_empty());
+        let id = interner.intern("div");
+        assert_eq!(id.index(), 0);
+        assert_eq!(interner.get(id), "div");
+        assert_mirror(&interner);
+    }
+
+    #[test]
+    fn interner_probes_across_mirror_boundary() {
+        let mut interner = StringInterner::new();
+        for i in 0..15 {
+            interner.intern(&format!("seed-{i}"));
+        }
+        let capacity = interner.slots.len();
+        assert_eq!(capacity, 32);
+        let mask = capacity - 1;
+        let texts: Vec<String> = (0..512)
+            .map(|i| format!("wrap-{i}"))
+            .filter(|text| (hash_str(text) as usize) & mask >= capacity - GROUP_WIDTH)
+            .take(6)
+            .collect();
+        assert!(!texts.is_empty());
+        for text in &texts {
+            let id = interner.intern(text);
+            assert_eq!(interner.intern(text), id);
+            assert_eq!(interner.get(id), text);
+        }
+        assert_mirror(&interner);
+    }
+
+    #[test]
+    fn match_byte_reads_mirror_tail_at_group_end() {
+        let capacity = GROUP_WIDTH;
+        let mut ctrl = vec![EMPTY; capacity + GROUP_WIDTH];
+        for slot in [2usize, 14] {
+            ctrl[slot] = 0x05;
+            ctrl[capacity + slot] = 0x05;
+        }
+        assert_eq!(match_byte(&ctrl, 12, 0x05), (1 << 2) | (1 << 6));
+        assert_eq!(match_byte(&ctrl, 0, 0x05), (1 << 2) | (1 << 14));
+        assert_eq!(match_byte(&ctrl, 12, EMPTY), 0xFFBB);
     }
 }
