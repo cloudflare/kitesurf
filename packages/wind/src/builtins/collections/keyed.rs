@@ -399,18 +399,6 @@ fn collection_iterator_at(
     Value::from_object(id)
 }
 
-/// Creates a `Map` entries iterator already positioned at `cursor`.
-/// Used when a loop over a `Map` exits early after a `return` method was added.
-pub(crate) fn map_iterator_at(vm: &mut Vm, target: Value, cursor: u64) -> Value {
-    collection_iterator_at(
-        vm,
-        target,
-        cursor,
-        vm.intrinsics.map_iterator.proto,
-        super::weak::MAP_ENTRIES,
-    )
-}
-
 /// Creates a `Set` values iterator already positioned at `cursor`.
 /// Used when a loop over a `Set` exits early after a `return` method was added.
 pub(crate) fn set_iterator_at(vm: &mut Vm, target: Value, cursor: u64) -> Value {
@@ -421,6 +409,14 @@ pub(crate) fn set_iterator_at(vm: &mut Vm, target: Value, cursor: u64) -> Value 
         vm.intrinsics.set_iterator.proto,
         super::weak::SET_VALUES,
     )
+}
+
+pub(crate) fn map_iterator_at_kind(vm: &mut Vm, target: Value, cursor: u64, kind: u32) -> Value {
+    collection_iterator_at(vm, target, cursor, vm.intrinsics.map_iterator.proto, kind)
+}
+
+pub(crate) fn set_iterator_at_kind(vm: &mut Vm, target: Value, cursor: u64, kind: u32) -> Value {
+    collection_iterator_at(vm, target, cursor, vm.intrinsics.set_iterator.proto, kind)
 }
 
 /// Advances a `Map.prototype.entries()` iterator into `(key, value)` without an array.

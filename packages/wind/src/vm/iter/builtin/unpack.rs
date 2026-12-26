@@ -296,7 +296,7 @@ fn unpack_ordinary(
 ) -> Result<bool, JsError> {
     if header.proto == vm.intrinsics.object_proto
         && header.inline_cap >= 3
-        && is_sloppy_arguments_shape(vm, header.shape)
+        && super::fast::is_sloppy_arguments_shape(vm, header.shape)
         && vm.heap.inline_value(id, 2).as_object() == vm.intrinsics.array_values
         && is_intact(vm)
     {
