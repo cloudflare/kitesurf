@@ -14,10 +14,13 @@ const INDEXED_RUNS: usize = 256;
 /// The real count follows then.
 const MANY_WORDS: u64 = 3;
 const LARGE_SPAN_RUNS: usize = 256 * 1024;
+const SPANS_UNDER_1G: u32 = 1 << 31;
+const MAX_UNDER_1G: u32 = 1 << 30;
+const MAX_FAST_SHIFT: i64 = 0xC000_0000;
 
 /// The spans of all code words. Neighbours with the same span are one run, which is stored as
 /// the number of its words, the distance from the start of the run before, and its length.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct SpanTable {
     pub(crate) words: u32,
     /// All starts count from here, so the spans of a function that was compiled on its own can
@@ -25,6 +28,14 @@ pub struct SpanTable {
     pub(crate) origin: u32,
     pub(crate) runs: Box<[u8]>,
 }
+
+impl PartialEq for SpanTable {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.origin == other.origin && self.runs == other.runs
+    }
+}
+
+impl Eq for SpanTable {}
 
 /// The state of a reader that has not decoded the run at `byte` yet.
 /// `word` is the first word of that run.
@@ -54,12 +65,14 @@ impl SpanTable {
         let mut state = Checkpoint::default();
         let mut i = 0usize;
         let mut number = 0usize;
+        let mut over_1g = false;
         while i < total {
             if number > 0 && number.is_multiple_of(INDEXED_RUNS) {
                 state.byte = if spilled { spill.len() } else { stack_len } as u32;
                 index.push(state);
             }
             let span = spans[i];
+            over_1g |= (span.start | span.end) >= MAX_UNDER_1G;
             let mut j = i + 1;
             while j < total && spans[j] == span {
                 j += 1;
@@ -104,7 +117,11 @@ impl SpanTable {
         };
         (
             Self {
-                words: total as u32,
+                words: if !over_1g && total < SPANS_UNDER_1G as usize {
+                    total as u32 | SPANS_UNDER_1G
+                } else {
+                    total as u32
+                },
                 origin,
                 runs,
             },
@@ -175,12 +192,12 @@ impl SpanTable {
 
     /// Returns the number of code words that have a span.
     pub fn len(&self) -> usize {
-        self.words as usize
+        (self.words & !SPANS_UNDER_1G) as usize
     }
 
     /// Returns `true` when no code word has a span.
     pub fn is_empty(&self) -> bool {
-        self.words == 0
+        self.len() == 0
     }
 
     /// Returns the memory that the table owns.
@@ -224,6 +241,18 @@ impl SpanTable {
     /// Moves all spans by `delta`. Returns false, and changes nothing, when one of them would not
     /// fit into 32 bits any more.
     pub(crate) fn shift(&mut self, delta: i64) -> bool {
+        if delta == 0 {
+            return true;
+        }
+        if self.is_empty() {
+            self.origin = self.origin.wrapping_add(delta as u32);
+            return true;
+        }
+        if self.words & SPANS_UNDER_1G != 0 && (0..=MAX_FAST_SHIFT).contains(&delta) {
+            self.origin = self.origin.wrapping_add(delta as u32);
+            self.words &= !SPANS_UNDER_1G;
+            return true;
+        }
         let fits = |position: u32| u32::try_from(i64::from(position) + delta).is_ok();
         let mut reader = self.reader();
         while reader.step().is_some() {
@@ -233,6 +262,7 @@ impl SpanTable {
             }
         }
         self.origin = self.origin.wrapping_add(delta as u32);
+        self.words &= !SPANS_UNDER_1G;
         true
     }
 }
@@ -249,6 +279,7 @@ pub(crate) struct SpanWriter {
     run_count: usize,
     cur_span: Span,
     cur_len: u32,
+    over_1g: bool,
 }
 
 impl SpanWriter {
@@ -296,6 +327,7 @@ impl SpanWriter {
         self.run_count = 0;
         self.cur_span = Span::default();
         self.cur_len = 0;
+        self.over_1g = false;
     }
 
     pub(crate) fn release_large(&mut self, max_bytes: usize) {
@@ -341,17 +373,18 @@ impl SpanWriter {
 
     #[inline(never)]
     fn push_run(&mut self, span: Span, count: u32) {
+        self.over_1g |= (span.start | span.end) >= MAX_UNDER_1G;
         if self.cur_len == 0 && self.words == 0 {
             self.origin = span.start;
         } else {
-            self.flush_cur();
+            self.flush_cur_inline();
         }
         self.cur_span = span;
         self.cur_len = count;
     }
 
-    #[inline(never)]
-    fn flush_cur(&mut self) {
+    #[inline(always)]
+    fn flush_cur_inline(&mut self) {
         if self.cur_len == 0 {
             return;
         }
@@ -381,7 +414,7 @@ impl SpanWriter {
     #[cold]
     #[inline(never)]
     pub(crate) fn insert(&mut self, at: usize, span: Span) {
-        self.flush_cur();
+        self.flush_cur_inline();
         let table = SpanTable {
             words: self.words,
             origin: self.origin,
@@ -397,12 +430,16 @@ impl SpanWriter {
     }
 
     pub(crate) fn finish(&mut self, in_place: bool) -> (SpanTable, Box<[Checkpoint]>) {
-        self.flush_cur();
+        self.flush_cur_inline();
         if self.words == 0 {
             self.clear();
             return (SpanTable::default(), Box::default());
         }
-        let words = self.words;
+        let words = if !self.over_1g && self.words < SPANS_UNDER_1G {
+            self.words | SPANS_UNDER_1G
+        } else {
+            self.words
+        };
         let origin = self.origin;
         let runs = if in_place {
             core::mem::take(&mut self.runs).into_boxed_slice()
@@ -426,7 +463,7 @@ impl SpanWriter {
     }
 
     pub(crate) fn take_table(&mut self) -> SpanTable {
-        self.flush_cur();
+        self.flush_cur_inline();
         let table = SpanTable {
             words: self.words,
             origin: self.origin,
