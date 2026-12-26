@@ -494,6 +494,13 @@ pub enum ShorthandId {
     FontSynthesis,
     FontVariant,
     Mask,
+    BorderImage,
+    ColumnRule,
+    ContainIntrinsicSize,
+    MaskPosition,
+    OverscrollBehavior,
+    PositionTry,
+    Transition,
     All,
 }
 
@@ -863,10 +870,12 @@ pub fn lookup_shorthand(name: &str) -> Option<ShorthandId> {
             ("block-step", BlockStep),
         ],
         (10, b'l') => &[("list-style", ListStyle)],
+        (10, b't') => &[("transition", Transition)],
         (10, b'p') => &[("place-self", PlaceSelf)],
         (11, b'b') => &[("border-left", BorderLeft)],
         (11, b'g') => &[("grid-column", GridColumn)],
         (11, b'i') => &[("inset-block", InsetBlock)],
+        (11, b'c') => &[("column-rule", ColumnRule)],
         (11, b'p') => &[("place-items", PlaceItems)],
         (11, b'w') => &[("white-space", WhiteSpace)],
         (12, b'b') => &[
@@ -875,17 +884,22 @@ pub fn lookup_shorthand(name: &str) -> Option<ShorthandId> {
             ("border-color", BorderColor),
             ("border-right", BorderRight),
             ("border-block", BorderBlock),
+            ("border-image", BorderImage),
         ],
         (12, b'f') => &[("font-variant", FontVariant)],
         (12, b'i') => &[("inset-inline", InsetInline)],
         (12, b'm') => &[("margin-block", MarginBlock)],
+        (12, b'p') => &[("position-try", PositionTry)],
         (13, b'b') => &[
             ("border-bottom", BorderBottom),
             ("border-radius", BorderRadius),
             ("border-inline", BorderInline),
         ],
         (13, b'g') => &[("grid-template", GridTemplate)],
-        (13, b'm') => &[("margin-inline", MarginInline)],
+        (13, b'm') => &[
+            ("margin-inline", MarginInline),
+            ("mask-position", MaskPosition),
+        ],
         (13, b'p') => &[
             ("place-content", PlaceContent),
             ("padding-block", PaddingBlock),
@@ -908,6 +922,8 @@ pub fn lookup_shorthand(name: &str) -> Option<ShorthandId> {
             ("border-inline-start", BorderInlineStart),
             ("background-position", BackgroundPosition),
         ],
+        (19, b'o') => &[("overscroll-behavior", OverscrollBehavior)],
+        (22, b'c') => &[("contain-intrinsic-size", ContainIntrinsicSize)],
         _ => return None,
     };
     candidates

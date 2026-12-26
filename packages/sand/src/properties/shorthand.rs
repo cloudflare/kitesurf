@@ -245,6 +245,15 @@ longhands! {
         FontVariantLigatures, FontVariantNumeric, FontVariantPosition, FontVariantEmoji];
     Mask "mask" => [MaskMode, MaskRepeat, MaskClip, MaskOrigin, MaskComposite,
         MaskPositionX, MaskPositionY, MaskSize, MaskImage];
+    BorderImage "border-image" => [BorderImageOutset, BorderImageRepeat, BorderImageSlice,
+        BorderImageSource, BorderImageWidth];
+    ColumnRule "column-rule" => [ColumnRuleWidth, ColumnRuleStyle, ColumnRuleColor];
+    ContainIntrinsicSize "contain-intrinsic-size" => [ContainIntrinsicWidth, ContainIntrinsicHeight];
+    MaskPosition "mask-position" => [MaskPositionX, MaskPositionY];
+    OverscrollBehavior "overscroll-behavior" => [OverscrollBehaviorX, OverscrollBehaviorY];
+    PositionTry "position-try" => [PositionTryOrder, PositionTryFallbacks];
+    Transition "transition" => [TransitionProperty, TransitionDuration, TransitionTimingFunction,
+        TransitionDelay, TransitionBehavior];
 }
 
 /// Canonical lowercase name and longhands for a shorthand property name.
@@ -286,6 +295,7 @@ fn border_side_props(shorthand: ShorthandId) -> [PropertyId; 3] {
         BorderBottom => [BorderBottomWidth, BorderBottomStyle, BorderBottomColor],
         BorderLeft => [BorderLeftWidth, BorderLeftStyle, BorderLeftColor],
         Outline => [OutlineWidth, OutlineStyle, OutlineColor],
+        ColumnRule => [ColumnRuleWidth, ColumnRuleStyle, ColumnRuleColor],
         BorderBlockStart => [
             BorderBlockStartWidth,
             BorderBlockStartStyle,
@@ -322,6 +332,7 @@ fn place_props(shorthand: ShorthandId) -> (PropertyId, PropertyId) {
         BorderBlockStyle => (BorderBlockStartStyle, BorderBlockEndStyle),
         BorderInlineStyle => (BorderInlineStartStyle, BorderInlineEndStyle),
         BorderBlockColor => (BorderBlockStartColor, BorderBlockEndColor),
+        OverscrollBehavior => (OverscrollBehaviorX, OverscrollBehaviorY),
         _ => (BorderInlineStartColor, BorderInlineEndColor),
     }
 }
@@ -336,8 +347,8 @@ fn expand_tokens(
         Margin | Padding | Inset | BorderWidth | BorderStyle | BorderColor => {
             box_sides(tokens, box_sides_props(shorthand), out)
         }
-        BorderTop | BorderRight | BorderBottom | BorderLeft | Outline | BorderBlockStart
-        | BorderBlockEnd | BorderInlineStart | BorderInlineEnd => {
+        BorderTop | BorderRight | BorderBottom | BorderLeft | Outline | ColumnRule
+        | BorderBlockStart | BorderBlockEnd | BorderInlineStart | BorderInlineEnd => {
             expand_border_side(tokens, border_side_props(shorthand), limits, out)
         }
         PlaceContent | PlaceItems | PlaceSelf => {
@@ -350,7 +361,7 @@ fn expand_tokens(
         }
         MarginBlock | MarginInline | PaddingBlock | PaddingInline | InsetBlock | InsetInline
         | BorderBlockWidth | BorderInlineWidth | BorderBlockStyle | BorderInlineStyle
-        | BorderBlockColor | BorderInlineColor => {
+        | BorderBlockColor | BorderInlineColor | OverscrollBehavior => {
             let (start, end) = place_props(shorthand);
             expand_place(tokens, start, end, out)
         }
@@ -364,11 +375,22 @@ fn expand_tokens(
         Font => expand_font(tokens, limits, out),
         Flex => expand_flex(tokens, limits, out),
         FlexFlow => expand_flex_flow(tokens, limits, out),
-        BackgroundPosition => expand_background_position(tokens, limits, out),
+        BackgroundPosition => expand_pos_shorthand(
+            tokens,
+            BackgroundPositionX,
+            BackgroundPositionY,
+            limits,
+            out,
+        ),
+        MaskPosition => expand_pos_shorthand(tokens, MaskPositionX, MaskPositionY, limits, out),
         BlockStep => expand_block_step(tokens, limits, out),
         FontSynthesis => expand_font_synthesis(tokens, out),
         FontVariant => expand_font_variant(tokens, limits, out),
         Mask => expand_mask(tokens, limits, out),
+        BorderImage => expand_border_image(tokens, limits, out),
+        ContainIntrinsicSize => expand_contain_intrinsic_size(tokens, limits, out),
+        PositionTry => expand_position_try(tokens, limits, out),
+        Transition => expand_transition(tokens, limits, out),
         Gap | GridGap => expand_gap(tokens, out),
         Overflow => expand_overflow(tokens, out),
         TextDecoration => expand_text_decoration(tokens, limits, out),
@@ -768,8 +790,10 @@ fn split_pos_layer(toks: &[&str], limits: &StyleLimits) -> Option<(String, Strin
     }
 }
 
-fn expand_background_position(
+fn expand_pos_shorthand(
     tokens: &[&str],
+    prop_x: PropertyId,
+    prop_y: PropertyId,
     limits: &StyleLimits,
     out: &mut Vec<ExpandedDecl>,
 ) -> Option<()> {
@@ -795,17 +819,268 @@ fn expand_background_position(
             false,
         )?;
         let (x, y) = split_pos_layer(&toks, limits)?;
-        if !longhand_accepts(BackgroundPositionX, &x, limits)
-            || !longhand_accepts(BackgroundPositionY, &y, limits)
-        {
+        if !longhand_accepts(prop_x, &x, limits) || !longhand_accepts(prop_y, &y, limits) {
             return None;
         }
         xs.push(x);
         ys.push(y);
     }
+    out.extend([decl(prop_x, &xs.join(", ")), decl(prop_y, &ys.join(", "))]);
+    Some(())
+}
+
+fn expand_contain_intrinsic_size(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    let mut items: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i].eq_ignore_ascii_case("auto") {
+            let next = *tokens.get(i + 1)?;
+            items.push(format!("auto {next}"));
+            i += 2;
+        } else {
+            items.push(tokens[i].to_owned());
+            i += 1;
+        }
+    }
+    if !(1..=2).contains(&items.len()) {
+        return None;
+    }
+    let w = &items[0];
+    let h = items.get(1).unwrap_or(w);
+    if !longhand_accepts(ContainIntrinsicWidth, w, limits)
+        || !longhand_accepts(ContainIntrinsicHeight, h, limits)
+    {
+        return None;
+    }
     out.extend([
-        decl(BackgroundPositionX, &xs.join(", ")),
-        decl(BackgroundPositionY, &ys.join(", ")),
+        decl(ContainIntrinsicWidth, w),
+        decl(ContainIntrinsicHeight, h),
+    ]);
+    Some(())
+}
+
+fn expand_position_try(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    if tokens.is_empty() {
+        return None;
+    }
+    let (order, rest) = if keyword_in(
+        tokens[0],
+        &[
+            "normal",
+            "most-width",
+            "most-height",
+            "most-block-size",
+            "most-inline-size",
+        ],
+    ) {
+        (tokens[0], &tokens[1..])
+    } else {
+        ("normal", tokens)
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    let fallbacks = rest.join(" ");
+    if !longhand_accepts(PositionTryFallbacks, &fallbacks, limits) {
+        return None;
+    }
+    out.extend([
+        decl(PositionTryOrder, order),
+        decl(PositionTryFallbacks, &fallbacks),
+    ]);
+    Some(())
+}
+
+struct TransLayer<'a> {
+    prop: &'a str,
+    dur: &'a str,
+    timing: &'a str,
+    delay: &'a str,
+    behavior: &'a str,
+}
+
+fn parse_transition_layer<'a>(layer: &'a str, limits: &StyleLimits) -> Option<TransLayer<'a>> {
+    let toks = crate::computed::shapes::split_tokens(
+        layer,
+        crate::computed::shapes::Sep::Whitespace,
+        limits,
+        false,
+    )?;
+    if toks.is_empty() || toks.len() > 5 {
+        return None;
+    }
+    let (mut prop, mut dur, mut timing, mut delay, mut behavior) = (None, None, None, None, None);
+    for tok in toks {
+        if dur.is_none() && longhand_accepts(TransitionDuration, tok, limits) {
+            dur = Some(tok);
+        } else if delay.is_none() && longhand_accepts(TransitionDelay, tok, limits) {
+            delay = Some(tok);
+        } else if behavior.is_none() && keyword_in(tok, &["normal", "allow-discrete"]) {
+            behavior = Some(tok);
+        } else if timing.is_none() && longhand_accepts(TransitionTimingFunction, tok, limits) {
+            timing = Some(tok);
+        } else if prop.is_none() && longhand_accepts(TransitionProperty, tok, limits) {
+            prop = Some(tok);
+        } else {
+            return None;
+        }
+    }
+    Some(TransLayer {
+        prop: prop.unwrap_or("all"),
+        dur: dur.unwrap_or("0s"),
+        timing: timing.unwrap_or("ease"),
+        delay: delay.unwrap_or("0s"),
+        behavior: behavior.unwrap_or("normal"),
+    })
+}
+
+fn expand_transition(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    let joined = tokens.join(" ");
+    let raw_layers = crate::computed::shapes::split_tokens(
+        &joined,
+        crate::computed::shapes::Sep::Comma,
+        limits,
+        false,
+    )?;
+    if raw_layers.is_empty() {
+        return None;
+    }
+    let mut layers = Vec::with_capacity(raw_layers.len());
+    for raw in raw_layers {
+        layers.push(parse_transition_layer(raw, limits)?);
+    }
+    let join = |f: for<'a> fn(&TransLayer<'a>) -> &'a str| -> String {
+        layers.iter().map(f).collect::<Vec<_>>().join(", ")
+    };
+    out.extend([
+        decl(TransitionProperty, &join(|l| l.prop)),
+        decl(TransitionDuration, &join(|l| l.dur)),
+        decl(TransitionTimingFunction, &join(|l| l.timing)),
+        decl(TransitionDelay, &join(|l| l.delay)),
+        decl(TransitionBehavior, &join(|l| l.behavior)),
+    ]);
+    Some(())
+}
+
+fn is_bi_repeat(tok: &str) -> bool {
+    keyword_in(tok, &["stretch", "repeat", "round", "space"])
+}
+
+fn collect_bi_group<'a>(
+    tokens: &[&'a str],
+    i: &mut usize,
+    limits: &StyleLimits,
+    dst: &mut Vec<&'a str>,
+) {
+    while *i < tokens.len()
+        && tokens[*i] != "/"
+        && !is_bi_repeat(tokens[*i])
+        && !tokens[*i].eq_ignore_ascii_case("none")
+        && !longhand_accepts(BorderImageSource, tokens[*i], limits)
+    {
+        dst.push(tokens[*i]);
+        *i += 1;
+    }
+}
+
+fn expand_border_image(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    if tokens.is_empty() {
+        return None;
+    }
+    let (mut source, mut repeat, mut slice, mut width, mut outset) =
+        (None, Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if repeat.is_empty() && is_bi_repeat(tok) {
+            repeat.push(tok);
+            if i + 1 < tokens.len() && is_bi_repeat(tokens[i + 1]) {
+                repeat.push(tokens[i + 1]);
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if source.is_none()
+            && (tok.eq_ignore_ascii_case("none")
+                || longhand_accepts(BorderImageSource, tok, limits))
+        {
+            source = Some(tok);
+            i += 1;
+            continue;
+        }
+        if !slice.is_empty() {
+            return None;
+        }
+        collect_bi_group(tokens, &mut i, limits, &mut slice);
+        if slice.is_empty() {
+            return None;
+        }
+        if tokens.get(i) != Some(&"/") {
+            continue;
+        }
+        i += 1;
+        collect_bi_group(tokens, &mut i, limits, &mut width);
+        if tokens.get(i) == Some(&"/") {
+            i += 1;
+            collect_bi_group(tokens, &mut i, limits, &mut outset);
+            if outset.is_empty() {
+                return None;
+            }
+        } else if width.is_empty() {
+            return None;
+        }
+    }
+    let slice_s = if slice.is_empty() {
+        "100%".to_owned()
+    } else {
+        slice.join(" ")
+    };
+    let width_s = if width.is_empty() {
+        "1".to_owned()
+    } else {
+        width.join(" ")
+    };
+    let outset_s = if outset.is_empty() {
+        "0".to_owned()
+    } else {
+        outset.join(" ")
+    };
+    let repeat_s = if repeat.is_empty() {
+        "stretch".to_owned()
+    } else {
+        repeat.join(" ")
+    };
+    let source_s = source.unwrap_or("none");
+    if !longhand_accepts(BorderImageSlice, &slice_s, limits)
+        || !longhand_accepts(BorderImageWidth, &width_s, limits)
+        || !longhand_accepts(BorderImageOutset, &outset_s, limits)
+        || !longhand_accepts(BorderImageRepeat, &repeat_s, limits)
+    {
+        return None;
+    }
+    out.extend([
+        decl(BorderImageOutset, &outset_s),
+        decl(BorderImageRepeat, &repeat_s),
+        decl(BorderImageSlice, &slice_s),
+        decl(BorderImageSource, source_s),
+        decl(BorderImageWidth, &width_s),
     ]);
     Some(())
 }
