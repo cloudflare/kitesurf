@@ -342,3 +342,28 @@ fn pending_text_preserves_function_and_class_to_string_and_drains() {
         assert_eq!(chunks.pending_text.capacity(), 0, "lazy: {lazy}");
     }
 }
+
+#[test]
+fn set_text_span_past_tail_window_preserves_class_to_string() {
+    let source = r#"class Many {
+  constructor(x) { this.x = x; }
+  m1() { return 1; }
+  m2() { return 2; }
+  m3() { return 3; }
+  m4() { return 4; }
+  m5() { return 5; }
+  m6() { return 6; }
+}
+[Many.toString().startsWith("class Many"), new Many(7).x].join("|")"#;
+    for lazy in [false, true] {
+        let mut engine = Engine::new().expect("engine");
+        if lazy {
+            engine.realm_mut().vm.enable_lazy_compilation_forced();
+        }
+        let result = engine.eval_script(source).expect("class");
+        assert_eq!(result, "true|7", "lazy: {lazy}");
+        let chunks = &engine.realm().vm.chunks;
+        assert!(chunks.pending_text.is_empty());
+        assert_eq!(chunks.pending_text.capacity(), 0);
+    }
+}

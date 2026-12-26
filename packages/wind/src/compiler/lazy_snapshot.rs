@@ -245,7 +245,11 @@ impl<'a> Compiler<'a> {
             }
             ctx.const_scan_done = parent.const_scan_done;
             ctx.func_scope = parent.func_scope;
-            self.funcs.push(ctx);
+            ctx.has_shared_scopes = true;
+            ctx.ancestor_has_dynamic = index > 0
+                && (self.funcs[index - 1].ancestor_has_dynamic
+                    || !self.funcs[index - 1].dynamic_scopes.is_empty());
+            self.funcs.push(Box::new(ctx));
             self.snapshot_cache.push(FuncSnapshotCache {
                 parent: Some(Arc::clone(parent)),
                 full: None,

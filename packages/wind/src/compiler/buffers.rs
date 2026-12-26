@@ -202,7 +202,7 @@ impl BufferPool {
 }
 
 pub(crate) struct PendingChunk {
-    pub(crate) func: FuncCtx,
+    pub(crate) func: Box<FuncCtx>,
     pub(crate) length: Option<u16>,
     pub(crate) pre_ptrs: (usize, usize, usize),
 }
@@ -238,6 +238,7 @@ fn resolve_handlers(func: &FuncCtx) -> Result<(Vec<ExceptionHandler>, u32), PErr
 
 // Finalizes a root or lazy chunk after its AST has been dropped so large buffers
 // relocate into the freed AST hole instead of pinning the upper heap span.
+#[allow(clippy::boxed_local)]
 #[optimize(size)]
 pub(crate) fn finalize_detached(
     pending: Box<PendingChunk>,
@@ -257,6 +258,7 @@ pub(crate) fn finalize_detached(
     func.scopes.clear();
     func.scopes.shrink_to_fit();
     func.const_regs = Default::default();
+    func.ic_shared_map = Default::default();
     func.dynamic_scopes.clear();
     func.dynamic_scopes.shrink_to_fit();
     func.yield_cleanups = Vec::new();
@@ -292,11 +294,11 @@ pub(crate) fn finalize_detached(
     func.ic_atoms = Vec::new();
     let consts = if consts_in_place {
         func.consts.shrink_to_fit();
-        func.consts
+        core::mem::take(&mut func.consts)
     } else if large {
         relocate_copy_vec(&mut func.consts)
     } else {
-        func.consts
+        core::mem::take(&mut func.consts)
     };
     let (chunk_atoms, child_chunks, upvalues, const_arrays) = if large {
         let const_arrays = if func.const_arrays.is_empty() {
@@ -315,10 +317,10 @@ pub(crate) fn finalize_detached(
         )
     } else {
         (
-            func.chunk_atoms,
-            func.child_chunks,
-            func.upvalues,
-            func.const_arrays.into_boxed_slice(),
+            core::mem::take(&mut func.chunk_atoms),
+            core::mem::take(&mut func.child_chunks),
+            core::mem::take(&mut func.upvalues),
+            core::mem::take(&mut func.const_arrays).into_boxed_slice(),
         )
     };
     let cold = ChunkBody::pack_cold(
@@ -536,7 +538,7 @@ mod tests {
             kind: FixupKind::Rel24,
         });
         let pending = PendingChunk {
-            func,
+            func: Box::new(func),
             length: None,
             pre_ptrs: (0, 0, 0),
         };

@@ -144,13 +144,14 @@ impl<'a> Compiler<'a> {
 
     /// Reuses an existing inline cache slot for `atom` before allocating another.
     pub(crate) fn reusable_ic_slot(&mut self, atom: Atom) -> Option<u8> {
-        if let Some(slot) = self.ctx().shared_ic_slot(atom) {
+        let f = self.ctx_mut();
+        if let Some(slot) = f.shared_ic_slot(atom) {
             return Some(slot);
         }
-        if self.ctx().ic_atoms.len() >= OWNED_IC_SLOT_LIMIT {
+        if f.ic_atoms.len() >= OWNED_IC_SLOT_LIMIT {
             return None;
         }
-        self.ic_slot(atom)
+        Some(f.push_shared_ic(atom))
     }
 
     /// Wraps a non-spread call argument so spread flattening keeps it as one value.

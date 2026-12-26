@@ -240,11 +240,14 @@ impl Compiler<'_> {
             depth: 0,
         };
         visit_function(self.arena, id, self.atom_eval, &mut uses);
-        let count = |atom: &Atom| uses.weights.get(atom).copied().unwrap_or(0);
+        let weights: Vec<u64> = variables
+            .iter()
+            .map(|&(atom, _)| uses.weights.get(&atom).copied().unwrap_or(0))
+            .collect();
         let mut order: Vec<usize> = (0..variables.len()).collect();
         cold_sort_indices(&mut order, &mut |left, right| {
-            count(&variables[right].0)
-                .cmp(&count(&variables[left].0))
+            weights[right]
+                .cmp(&weights[left])
                 .then_with(|| left.cmp(&right))
         });
         let ordered: Vec<_> = order.iter().map(|&index| variables[index]).collect();

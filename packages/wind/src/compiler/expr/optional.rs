@@ -12,6 +12,28 @@ use crate::parser::PError as JsError;
 use crate::parser::ast::*;
 
 impl Compiler<'_> {
+    #[inline]
+    pub(super) fn call_needs_optional(&self, expr: ExprId, callee: ExprId, optional: bool) -> bool {
+        if optional {
+            return true;
+        }
+        match self.arena.expr(callee).kind {
+            ExprKind::Identifier(_) => false,
+            ExprKind::Member {
+                object,
+                optional: false,
+                ..
+            } if !matches!(
+                self.arena.expr(object).kind,
+                ExprKind::Member { .. } | ExprKind::Call { .. }
+            ) =>
+            {
+                false
+            }
+            _ => self.chain_needs_optional(expr),
+        }
+    }
+
     #[optimize(size)]
     pub(crate) fn chain_needs_optional(&self, expr: ExprId) -> bool {
         let mut id = expr;

@@ -29,7 +29,7 @@ use crate::value::{ChunkId, Value};
 mod scope_ops;
 mod shared;
 mod tables;
-pub(crate) use tables::{CompilerScratch, ScratchSlot};
+pub(crate) use tables::{CompilerScratch, FuncStack, ScratchSlot};
 
 /// Registers that an instruction can name. The last index stays free, because some operands use
 /// it to say that there is no register.
@@ -105,6 +105,10 @@ pub(crate) struct FuncCtx {
     pub name_consts: FxHashMap<Atom, u32>,
     pub ic_atoms: Vec<Atom>,
     pub literal_ics: [u64; 4],
+    pub ic_shared_mask: u64,
+    pub ic_shared_map: FxHashMap<Atom, u8>,
+    pub ancestor_has_dynamic: bool,
+    pub has_shared_scopes: bool,
     pub upvalues: Vec<UpvalueDesc>,
     pub upvalue_cache: UpvalueCache,
     pub dynamic_scopes: SmallVec<[crate::compiler::dynamic_scope::DynamicScope; 1]>,
@@ -168,7 +172,7 @@ pub(crate) struct FuncCtx {
     pub string_inited_regs: [u64; 4],
 }
 
-const SMALL_MAP_LIMIT: usize = 8;
+pub(crate) const SMALL_MAP_LIMIT: usize = 8;
 
 /// Generated data can have more property names than an instruction can address. They leave the
 /// end of the table to global variables, because only a property can be named by a register.
@@ -190,6 +194,10 @@ impl FuncCtx {
             name_consts: FxHashMap::default(),
             ic_atoms: Vec::new(),
             literal_ics: [0; 4],
+            ic_shared_mask: 0,
+            ic_shared_map: FxHashMap::default(),
+            ancestor_has_dynamic: false,
+            has_shared_scopes: false,
             upvalues: Vec::new(),
             upvalue_cache: UpvalueCache::default(),
             dynamic_scopes: SmallVec::new(),
@@ -273,6 +281,12 @@ impl FuncCtx {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn new_boxed(parent: Option<usize>, strict: bool, arrow: bool, name: Atom) -> Box<FuncCtx> {
+    Box::new(FuncCtx::new(parent, strict, arrow, name))
+}
+
 #[derive(Default)]
 pub(crate) struct FuncSnapshotCache {
     pub(crate) parent: Option<std::sync::Arc<crate::compiler::lazy::LazyParentSnapshot>>,
@@ -292,7 +306,7 @@ pub(crate) struct Compiler<'a> {
     pub heap: &'a mut Heap,
     pub atoms: &'a mut crate::atom::AtomTable,
     pub chunks: &'a mut ChunkArena,
-    pub funcs: Vec<FuncCtx>,
+    pub funcs: FuncStack,
     pub cur: usize,
     pub next_binding_id: u32,
     pub atom_this: Atom,
@@ -303,7 +317,8 @@ pub(crate) struct Compiler<'a> {
     pub const_atoms: FxHashSet<Atom>,
     pub(super) scratch_jump: Vec<bool>,
     pub(crate) buffers: BufferPool,
-    pub(super) spare_funcs: Vec<FuncCtx>,
+    #[allow(clippy::vec_box)]
+    pub(super) spare_funcs: Vec<Box<FuncCtx>>,
     pub(crate) pending_instance_fields: Vec<(PropKey, ExprId)>,
     pub(crate) private_scopes: Vec<Vec<(Atom, Atom)>>,
     /// Set when this source needs more registers than exist. See `spill.rs`.
@@ -374,12 +389,14 @@ impl<'a> Compiler<'a> {
 
     #[inline]
     pub(crate) fn ctx(&self) -> &FuncCtx {
-        &self.funcs[self.cur]
+        debug_assert_eq!(self.cur, self.funcs.len().saturating_sub(1));
+        self.funcs.top()
     }
 
     #[inline]
     pub(crate) fn ctx_mut(&mut self) -> &mut FuncCtx {
-        &mut self.funcs[self.cur]
+        debug_assert_eq!(self.cur, self.funcs.len().saturating_sub(1));
+        self.funcs.top_mut()
     }
 
     pub(crate) fn invalidate_snapshot(&mut self, index: usize) {
@@ -409,8 +426,11 @@ impl<'a> Compiler<'a> {
             ctx.reset_for_reuse(parent, strict, name);
             ctx
         } else {
-            FuncCtx::new(parent, strict, arrow, name)
+            new_boxed(parent, strict, arrow, name)
         };
+        ctx.ancestor_has_dynamic = parent.is_some_and(|p| {
+            self.funcs[p].ancestor_has_dynamic || !self.funcs[p].dynamic_scopes.is_empty()
+        });
         self.buffers.lend(&mut ctx);
         if let Some(outer) = parent.filter(|_| arrow).map(|parent| &self.funcs[parent]) {
             ctx.class_init = outer.class_init;
@@ -429,7 +449,7 @@ impl<'a> Compiler<'a> {
     /// Emits one instruction word and records its span.
     #[inline]
     pub(crate) fn emit(&mut self, word: u32, span: Span) {
-        let f = &mut self.funcs[self.cur];
+        let f = self.ctx_mut();
         f.code.push(word);
         f.spans.push(span);
     }
@@ -437,7 +457,7 @@ impl<'a> Compiler<'a> {
     /// Emits an instruction header; raw `emit` is only for payload words.
     #[inline]
     pub(crate) fn emit_op(&mut self, word: u32, span: Span) {
-        let f = &mut self.funcs[self.cur];
+        let f = self.ctx_mut();
         f.last_op = Some(f.code.len());
         f.code.push(word);
         f.spans.push(span);
@@ -446,7 +466,7 @@ impl<'a> Compiler<'a> {
     #[inline]
     pub(crate) fn emit_abc(&mut self, op: Opcode, a: u8, b: u8, c: u8, span: Span) {
         if matches!(op, Opcode::KeepArguments | Opcode::ApplyArguments) {
-            self.funcs[self.cur].scan_bits |= entry::SCAN_EXTRA_ARGS;
+            self.ctx_mut().scan_bits |= entry::SCAN_EXTRA_ARGS;
         }
         self.emit_op(encode_abc(op, a, b, c), span);
     }
@@ -454,7 +474,7 @@ impl<'a> Compiler<'a> {
     #[inline]
     pub(crate) fn emit_abx(&mut self, op: Opcode, a: u8, bx: u16, span: Span) {
         if matches!(op, Opcode::KeepArguments | Opcode::ApplyArguments) {
-            self.funcs[self.cur].scan_bits |= entry::SCAN_EXTRA_ARGS;
+            self.ctx_mut().scan_bits |= entry::SCAN_EXTRA_ARGS;
         }
         self.emit_op(encode_abx(op, a, bx), span);
     }
@@ -484,12 +504,14 @@ impl<'a> Compiler<'a> {
             | ExtOp::ConstructSpread => entry::SCAN_EXTRA_ARGS,
             _ => 0,
         };
+        let f = self.ctx_mut();
         if bits != 0 {
-            self.funcs[self.cur].scan_bits |= bits;
+            f.scan_bits |= bits;
         }
         let header = encode_abx(Opcode::Ext, op as u8, arg0);
-        self.emit_op(header, span);
-        self.emit(payload, span);
+        f.last_op = Some(f.code.len());
+        f.code.extend_from_slice(&[header, payload]);
+        f.spans.push_n(span, 2);
     }
 
     /// Emits an `await` of the temporary `src`, which it may overwrite. The number of registers
@@ -852,9 +874,7 @@ impl<'a> Compiler<'a> {
     pub(crate) fn ic_slot(&mut self, atom: Atom) -> Option<u8> {
         let f = self.ctx_mut();
         if f.ic_atoms.len() < 256 {
-            let idx = f.ic_atoms.len() as u8;
-            f.ic_atoms.push(atom);
-            return Some(idx);
+            return Some(f.push_shared_ic(atom));
         }
         f.shared_ic_slot(atom)
     }
@@ -924,8 +944,8 @@ impl<'a> Compiler<'a> {
             needs_tdz,
             captured: false,
         };
-        let frame_idx = self.ctx().scopes.len().saturating_sub(1);
-        if let Some(frame) = self.ctx_mut().scopes.get_mut(frame_idx) {
+        let ctx = self.ctx_mut();
+        if let Some(frame) = ctx.scopes.last_mut() {
             frame.push_binding(binding);
         }
         Ok(())
