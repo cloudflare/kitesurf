@@ -238,6 +238,13 @@ longhands! {
     Grid "grid" => [GridTemplateAreas, GridTemplateRows, GridTemplateColumns, GridAutoFlow,
         GridAutoRows, GridAutoColumns];
     Container "container" => [ContainerName, ContainerType];
+    BackgroundPosition "background-position" => [BackgroundPositionX, BackgroundPositionY];
+    BlockStep "block-step" => [BlockStepSize, BlockStepInsert, BlockStepAlign, BlockStepRound];
+    FontSynthesis "font-synthesis" => [FontSynthesisWeight, FontSynthesisStyle, FontSynthesisSmallCaps, FontSynthesisPosition];
+    FontVariant "font-variant" => [FontVariantAlternates, FontVariantCaps, FontVariantEastAsian,
+        FontVariantLigatures, FontVariantNumeric, FontVariantPosition, FontVariantEmoji];
+    Mask "mask" => [MaskMode, MaskRepeat, MaskClip, MaskOrigin, MaskComposite,
+        MaskPositionX, MaskPositionY, MaskSize, MaskImage];
 }
 
 /// Canonical lowercase name and longhands for a shorthand property name.
@@ -357,6 +364,11 @@ fn expand_tokens(
         Font => expand_font(tokens, limits, out),
         Flex => expand_flex(tokens, limits, out),
         FlexFlow => expand_flex_flow(tokens, limits, out),
+        BackgroundPosition => expand_background_position(tokens, limits, out),
+        BlockStep => expand_block_step(tokens, limits, out),
+        FontSynthesis => expand_font_synthesis(tokens, out),
+        FontVariant => expand_font_variant(tokens, limits, out),
+        Mask => expand_mask(tokens, limits, out),
         Gap | GridGap => expand_gap(tokens, out),
         Overflow => expand_overflow(tokens, out),
         TextDecoration => expand_text_decoration(tokens, limits, out),
@@ -685,6 +697,470 @@ fn parse_bg_layer<'a>(
         }
     }
     Some((color, image.unwrap_or("none")))
+}
+
+fn is_pos_x_kw(t: &str) -> bool {
+    t.eq_ignore_ascii_case("left") || t.eq_ignore_ascii_case("right")
+}
+
+fn is_pos_y_kw(t: &str) -> bool {
+    t.eq_ignore_ascii_case("top") || t.eq_ignore_ascii_case("bottom")
+}
+
+fn is_pos_token(t: &str, limits: &StyleLimits) -> bool {
+    is_pos_x_kw(t)
+        || is_pos_y_kw(t)
+        || t.eq_ignore_ascii_case("center")
+        || longhand_accepts(BackgroundPositionX, t, limits)
+}
+
+fn split_pos_layer(toks: &[&str], limits: &StyleLimits) -> Option<(String, String)> {
+    match toks.len() {
+        1 => {
+            let a = toks[0];
+            if is_pos_y_kw(a) {
+                Some(("center".to_owned(), a.to_owned()))
+            } else if is_pos_token(a, limits) {
+                Some((a.to_owned(), "center".to_owned()))
+            } else {
+                None
+            }
+        }
+        2 => {
+            let (a, b) = (toks[0], toks[1]);
+            if (is_pos_y_kw(a) && (is_pos_x_kw(b) || b.eq_ignore_ascii_case("center")))
+                || (a.eq_ignore_ascii_case("center") && is_pos_x_kw(b))
+            {
+                Some((b.to_owned(), a.to_owned()))
+            } else if longhand_accepts(BackgroundPositionX, a, limits)
+                && longhand_accepts(BackgroundPositionY, b, limits)
+            {
+                Some((a.to_owned(), b.to_owned()))
+            } else {
+                None
+            }
+        }
+        3 => {
+            let (a, b, c) = (toks[0], toks[1], toks[2]);
+            if is_pos_x_kw(a) && is_pos_y_kw(c) && !is_pos_x_kw(b) && !is_pos_y_kw(b) {
+                Some((format!("{a} {b}"), c.to_owned()))
+            } else if is_pos_y_kw(a) && is_pos_x_kw(c) && !is_pos_x_kw(b) && !is_pos_y_kw(b) {
+                Some((c.to_owned(), format!("{a} {b}")))
+            } else if is_pos_x_kw(a) && is_pos_y_kw(b) && !is_pos_x_kw(c) && !is_pos_y_kw(c) {
+                Some((a.to_owned(), format!("{b} {c}")))
+            } else if is_pos_y_kw(a) && is_pos_x_kw(b) && !is_pos_x_kw(c) && !is_pos_y_kw(c) {
+                Some((format!("{b} {c}"), a.to_owned()))
+            } else {
+                None
+            }
+        }
+        4 => {
+            let (a, b, c, d) = (toks[0], toks[1], toks[2], toks[3]);
+            if is_pos_x_kw(a) && is_pos_y_kw(c) {
+                Some((format!("{a} {b}"), format!("{c} {d}")))
+            } else if is_pos_y_kw(a) && is_pos_x_kw(c) {
+                Some((format!("{c} {d}"), format!("{a} {b}")))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn expand_background_position(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    let joined = tokens.join(" ");
+    let layers = crate::computed::shapes::split_tokens(
+        &joined,
+        crate::computed::shapes::Sep::Comma,
+        limits,
+        false,
+    )?;
+    if layers.is_empty() {
+        return None;
+    }
+    let (mut xs, mut ys) = (
+        Vec::with_capacity(layers.len()),
+        Vec::with_capacity(layers.len()),
+    );
+    for layer in layers {
+        let toks = crate::computed::shapes::split_tokens(
+            layer,
+            crate::computed::shapes::Sep::Whitespace,
+            limits,
+            false,
+        )?;
+        let (x, y) = split_pos_layer(&toks, limits)?;
+        if !longhand_accepts(BackgroundPositionX, &x, limits)
+            || !longhand_accepts(BackgroundPositionY, &y, limits)
+        {
+            return None;
+        }
+        xs.push(x);
+        ys.push(y);
+    }
+    out.extend([
+        decl(BackgroundPositionX, &xs.join(", ")),
+        decl(BackgroundPositionY, &ys.join(", ")),
+    ]);
+    Some(())
+}
+
+fn expand_block_step(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    if tokens.is_empty() || tokens.len() > 4 {
+        return None;
+    }
+    let (mut size, mut insert, mut align, mut round) = (None, None, None, None);
+    for &tok in tokens {
+        if size.is_none() && longhand_accepts(BlockStepSize, tok, limits) {
+            size = Some(tok);
+        } else if insert.is_none() && longhand_accepts(BlockStepInsert, tok, limits) {
+            insert = Some(tok);
+        } else if align.is_none() && longhand_accepts(BlockStepAlign, tok, limits) {
+            align = Some(tok);
+        } else if round.is_none() && longhand_accepts(BlockStepRound, tok, limits) {
+            round = Some(tok);
+        } else {
+            return None;
+        }
+    }
+    out.extend([
+        decl(BlockStepSize, size.unwrap_or("none")),
+        decl(BlockStepInsert, insert.unwrap_or("margin-box")),
+        decl(BlockStepAlign, align.unwrap_or("auto")),
+        decl(BlockStepRound, round.unwrap_or("up")),
+    ]);
+    Some(())
+}
+
+fn expand_font_synthesis(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
+    if tokens.len() == 1 && tokens[0].eq_ignore_ascii_case("none") {
+        out.extend([
+            decl(FontSynthesisWeight, "none"),
+            decl(FontSynthesisStyle, "none"),
+            decl(FontSynthesisSmallCaps, "none"),
+            decl(FontSynthesisPosition, "none"),
+        ]);
+        return Some(());
+    }
+    if tokens.is_empty() || tokens.len() > 4 {
+        return None;
+    }
+    let (mut weight, mut style, mut caps, mut pos) = (None, None, None, None);
+    for &tok in tokens {
+        if tok.eq_ignore_ascii_case("weight") && weight.is_none() {
+            weight = Some("auto");
+        } else if tok.eq_ignore_ascii_case("style") && style.is_none() {
+            style = Some("auto");
+        } else if tok.eq_ignore_ascii_case("oblique-only") && style.is_none() {
+            style = Some("oblique-only");
+        } else if tok.eq_ignore_ascii_case("small-caps") && caps.is_none() {
+            caps = Some("auto");
+        } else if tok.eq_ignore_ascii_case("position") && pos.is_none() {
+            pos = Some("auto");
+        } else {
+            return None;
+        }
+    }
+    out.extend([
+        decl(FontSynthesisWeight, weight.unwrap_or("none")),
+        decl(FontSynthesisStyle, style.unwrap_or("none")),
+        decl(FontSynthesisSmallCaps, caps.unwrap_or("none")),
+        decl(FontSynthesisPosition, pos.unwrap_or("none")),
+    ]);
+    Some(())
+}
+
+fn expand_font_variant(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    if tokens.len() == 1 && tokens[0].eq_ignore_ascii_case("normal") {
+        for p in longhands_for(FontVariant) {
+            out.push(decl(*p, "normal"));
+        }
+        return Some(());
+    }
+    if tokens.len() == 1 && tokens[0].eq_ignore_ascii_case("none") {
+        out.extend([
+            decl(FontVariantAlternates, "normal"),
+            decl(FontVariantCaps, "normal"),
+            decl(FontVariantEastAsian, "normal"),
+            decl(FontVariantLigatures, "none"),
+            decl(FontVariantNumeric, "normal"),
+            decl(FontVariantPosition, "normal"),
+            decl(FontVariantEmoji, "normal"),
+        ]);
+        return Some(());
+    }
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut alt: Vec<&str> = Vec::new();
+    let mut caps: Option<&str> = None;
+    let mut ea: Vec<&str> = Vec::new();
+    let mut lig: Vec<&str> = Vec::new();
+    let mut num: Vec<&str> = Vec::new();
+    let mut pos: Option<&str> = None;
+    let mut emoji: Option<&str> = None;
+    for &tok in tokens {
+        if tok.eq_ignore_ascii_case("normal") || tok.eq_ignore_ascii_case("none") {
+            return None;
+        }
+        if caps.is_none() && longhand_accepts(FontVariantCaps, tok, limits) {
+            caps = Some(tok);
+        } else if pos.is_none() && longhand_accepts(FontVariantPosition, tok, limits) {
+            pos = Some(tok);
+        } else if emoji.is_none() && longhand_accepts(FontVariantEmoji, tok, limits) {
+            emoji = Some(tok);
+        } else if longhand_accepts(FontVariantLigatures, tok, limits) {
+            lig.push(tok);
+        } else if longhand_accepts(FontVariantNumeric, tok, limits) {
+            num.push(tok);
+        } else if longhand_accepts(FontVariantEastAsian, tok, limits) {
+            ea.push(tok);
+        } else if longhand_accepts(FontVariantAlternates, tok, limits) {
+            alt.push(tok);
+        } else {
+            return None;
+        }
+    }
+    let alt_s = if alt.is_empty() {
+        "normal".to_owned()
+    } else {
+        alt.join(" ")
+    };
+    let ea_s = if ea.is_empty() {
+        "normal".to_owned()
+    } else {
+        ea.join(" ")
+    };
+    let lig_s = if lig.is_empty() {
+        "normal".to_owned()
+    } else {
+        lig.join(" ")
+    };
+    let num_s = if num.is_empty() {
+        "normal".to_owned()
+    } else {
+        num.join(" ")
+    };
+    if !longhand_accepts(FontVariantAlternates, &alt_s, limits)
+        || !longhand_accepts(FontVariantEastAsian, &ea_s, limits)
+        || !longhand_accepts(FontVariantLigatures, &lig_s, limits)
+        || !longhand_accepts(FontVariantNumeric, &num_s, limits)
+    {
+        return None;
+    }
+    out.extend([
+        decl(FontVariantAlternates, &alt_s),
+        decl(FontVariantCaps, caps.unwrap_or("normal")),
+        decl(FontVariantEastAsian, &ea_s),
+        decl(FontVariantLigatures, &lig_s),
+        decl(FontVariantNumeric, &num_s),
+        decl(FontVariantPosition, pos.unwrap_or("normal")),
+        decl(FontVariantEmoji, emoji.unwrap_or("normal")),
+    ]);
+    Some(())
+}
+
+struct MaskLayer {
+    mode: String,
+    repeat: String,
+    clip: String,
+    origin: String,
+    composite: String,
+    pos_x: String,
+    pos_y: String,
+    size: String,
+    image: String,
+}
+
+fn is_mask_box(tok: &str) -> bool {
+    keyword_in(
+        tok,
+        &[
+            "content-box",
+            "padding-box",
+            "border-box",
+            "fill-box",
+            "stroke-box",
+            "view-box",
+        ],
+    )
+}
+
+fn parse_mask_layer(layer: &str, limits: &StyleLimits) -> Option<MaskLayer> {
+    let toks = crate::computed::shapes::split_tokens(
+        layer,
+        crate::computed::shapes::Sep::Whitespace,
+        limits,
+        false,
+    )?;
+    if toks.is_empty() {
+        return None;
+    }
+    let mut mode: Option<&str> = None;
+    let mut repeat: Vec<&str> = Vec::new();
+    let mut boxes: Vec<&str> = Vec::new();
+    let mut no_clip = false;
+    let mut composite: Option<&str> = None;
+    let mut pos: Vec<&str> = Vec::new();
+    let mut size: Vec<&str> = Vec::new();
+    let mut image: Option<&str> = None;
+    let mut i = 0;
+    while i < toks.len() {
+        let tok = toks[i];
+        if tok == "/" {
+            if pos.is_empty() || !size.is_empty() || i + 1 >= toks.len() {
+                return None;
+            }
+            i += 1;
+            let s1 = toks[i];
+            if !longhand_accepts(MaskSize, s1, limits) {
+                return None;
+            }
+            size.push(s1);
+            if i + 1 < toks.len()
+                && !s1.eq_ignore_ascii_case("cover")
+                && !s1.eq_ignore_ascii_case("contain")
+            {
+                let pair = format!("{s1} {}", toks[i + 1]);
+                if longhand_accepts(MaskSize, &pair, limits) {
+                    size.push(toks[i + 1]);
+                    i += 1;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if mode.is_none() && keyword_in(tok, &["alpha", "luminance", "match-source"]) {
+            mode = Some(tok);
+        } else if composite.is_none()
+            && keyword_in(tok, &["add", "subtract", "intersect", "exclude"])
+        {
+            composite = Some(tok);
+        } else if repeat.is_empty()
+            && keyword_in(
+                tok,
+                &[
+                    "repeat-x",
+                    "repeat-y",
+                    "repeat",
+                    "space",
+                    "round",
+                    "no-repeat",
+                ],
+            )
+        {
+            repeat.push(tok);
+            if i + 1 < toks.len()
+                && !tok.eq_ignore_ascii_case("repeat-x")
+                && !tok.eq_ignore_ascii_case("repeat-y")
+                && keyword_in(toks[i + 1], &["repeat", "space", "round", "no-repeat"])
+            {
+                repeat.push(toks[i + 1]);
+                i += 1;
+            }
+        } else if is_mask_box(tok) {
+            if boxes.len() >= 2 || (boxes.len() == 1 && no_clip) {
+                return None;
+            }
+            boxes.push(tok);
+        } else if tok.eq_ignore_ascii_case("no-clip") {
+            if no_clip || boxes.len() >= 2 {
+                return None;
+            }
+            no_clip = true;
+        } else if image.is_none() && longhand_accepts(MaskImage, tok, limits) {
+            image = Some(tok);
+        } else if pos.is_empty() && is_pos_token(tok, limits) {
+            pos.push(tok);
+            while pos.len() < 4 && i + 1 < toks.len() && is_pos_token(toks[i + 1], limits) {
+                if is_mask_box(toks[i + 1]) || toks[i + 1].eq_ignore_ascii_case("none") {
+                    break;
+                }
+                i += 1;
+                pos.push(toks[i]);
+            }
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let (pos_x, pos_y) = if pos.is_empty() {
+        ("0%".to_owned(), "0%".to_owned())
+    } else {
+        split_pos_layer(&pos, limits)?
+    };
+    let (origin, clip) = match (boxes.as_slice(), no_clip) {
+        ([], false) => ("border-box", "border-box"),
+        ([], true) => ("border-box", "no-clip"),
+        ([b], false) => (*b, *b),
+        ([b], true) => (*b, "no-clip"),
+        ([o, c], false) => (*o, *c),
+        _ => return None,
+    };
+    Some(MaskLayer {
+        mode: mode.unwrap_or("match-source").to_owned(),
+        repeat: if repeat.is_empty() {
+            "repeat".to_owned()
+        } else {
+            repeat.join(" ")
+        },
+        clip: clip.to_owned(),
+        origin: origin.to_owned(),
+        composite: composite.unwrap_or("add").to_owned(),
+        pos_x,
+        pos_y,
+        size: if size.is_empty() {
+            "auto".to_owned()
+        } else {
+            size.join(" ")
+        },
+        image: image.unwrap_or("none").to_owned(),
+    })
+}
+
+fn expand_mask(tokens: &[&str], limits: &StyleLimits, out: &mut Vec<ExpandedDecl>) -> Option<()> {
+    let joined = tokens.join(" ");
+    let raw_layers = crate::computed::shapes::split_tokens(
+        &joined,
+        crate::computed::shapes::Sep::Comma,
+        limits,
+        false,
+    )?;
+    if raw_layers.is_empty() {
+        return None;
+    }
+    let mut layers = Vec::with_capacity(raw_layers.len());
+    for raw in raw_layers {
+        layers.push(parse_mask_layer(raw, limits)?);
+    }
+    let join = |f: fn(&MaskLayer) -> &str| -> String {
+        layers.iter().map(f).collect::<Vec<_>>().join(", ")
+    };
+    out.extend([
+        decl(MaskMode, &join(|l| &l.mode)),
+        decl(MaskRepeat, &join(|l| &l.repeat)),
+        decl(MaskClip, &join(|l| &l.clip)),
+        decl(MaskOrigin, &join(|l| &l.origin)),
+        decl(MaskComposite, &join(|l| &l.composite)),
+        decl(MaskPositionX, &join(|l| &l.pos_x)),
+        decl(MaskPositionY, &join(|l| &l.pos_y)),
+        decl(MaskSize, &join(|l| &l.size)),
+        decl(MaskImage, &join(|l| &l.image)),
+    ]);
+    Some(())
 }
 
 fn expand_background(

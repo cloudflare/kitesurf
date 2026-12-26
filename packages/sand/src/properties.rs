@@ -489,6 +489,11 @@ pub enum ShorthandId {
     GridTemplate,
     Grid,
     Container,
+    BackgroundPosition,
+    BlockStep,
+    FontSynthesis,
+    FontVariant,
+    Mask,
     All,
 }
 
@@ -841,6 +846,7 @@ pub fn lookup_shorthand(name: &str) -> Option<ShorthandId> {
         (9, b'c') => &[("container", Container)],
         (4, b'f') => &[("font", Font), ("flex", Flex)],
         (4, b'g') => &[("grid", Grid)],
+        (4, b'm') => &[("mask", Mask)],
         (5, b'i') => &[("inset", Inset)],
         (6, b'b') => &[("border", Border)],
         (6, b'm') => &[("margin", Margin)],
@@ -851,7 +857,11 @@ pub fn lookup_shorthand(name: &str) -> Option<ShorthandId> {
         (9, b'f') => &[("flex-flow", FlexFlow)],
         (9, b'g') => &[("grid-area", GridArea)],
         (9, b't') => &[("text-wrap", TextWrap)],
-        (10, b'b') => &[("border-top", BorderTop), ("background", Background)],
+        (10, b'b') => &[
+            ("border-top", BorderTop),
+            ("background", Background),
+            ("block-step", BlockStep),
+        ],
         (10, b'l') => &[("list-style", ListStyle)],
         (10, b'p') => &[("place-self", PlaceSelf)],
         (11, b'b') => &[("border-left", BorderLeft)],
@@ -866,6 +876,7 @@ pub fn lookup_shorthand(name: &str) -> Option<ShorthandId> {
             ("border-right", BorderRight),
             ("border-block", BorderBlock),
         ],
+        (12, b'f') => &[("font-variant", FontVariant)],
         (12, b'i') => &[("inset-inline", InsetInline)],
         (12, b'm') => &[("margin-block", MarginBlock)],
         (13, b'b') => &[
@@ -879,6 +890,7 @@ pub fn lookup_shorthand(name: &str) -> Option<ShorthandId> {
             ("place-content", PlaceContent),
             ("padding-block", PaddingBlock),
         ],
+        (14, b'f') => &[("font-synthesis", FontSynthesis)],
         (14, b'p') => &[("padding-inline", PaddingInline)],
         (15, b't') => &[("text-decoration", TextDecoration)],
         (16, b'b') => &[("border-block-end", BorderBlockEnd)],
@@ -894,6 +906,7 @@ pub fn lookup_shorthand(name: &str) -> Option<ShorthandId> {
             ("border-inline-style", BorderInlineStyle),
             ("border-inline-color", BorderInlineColor),
             ("border-inline-start", BorderInlineStart),
+            ("background-position", BackgroundPosition),
         ],
         _ => return None,
     };
