@@ -223,6 +223,7 @@ fn empty_placeholder() -> Vm {
         microtasks: std::collections::VecDeque::new(),
         host_microtasks: std::collections::VecDeque::new(),
         active_job: None,
+        skip_host_microtask: false,
         await_suspend: 0,
         pending_error: None,
         pending_throw: None,

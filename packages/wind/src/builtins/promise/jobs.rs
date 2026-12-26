@@ -89,13 +89,21 @@ impl Job {
     }
 }
 
+#[inline(always)]
 pub(super) fn enqueue(vm: &mut Vm, host: Host<'_>, job: Job) {
-    if host.queue_microtask(vm, job).is_none() {
-        if vm.microtasks.len() == vm.microtasks.capacity() {
-            reserve_microtask_room(vm);
-        }
-        vm.microtasks.push_back(job);
+    if !vm.skip_host_microtask && enqueue_host(vm, host, job) {
+        return;
     }
+    if vm.microtasks.len() == vm.microtasks.capacity() {
+        reserve_microtask_room(vm);
+    }
+    vm.microtasks.push_back(job);
+}
+
+#[cold]
+#[inline(never)]
+fn enqueue_host(vm: &mut Vm, host: Host<'_>, job: Job) -> bool {
+    host.queue_microtask(vm, job).is_some()
 }
 
 #[cold]
@@ -143,11 +151,13 @@ fn report_rejection_job(vm: &mut Vm, host: Host<'_>, promise: ObjectId) -> R<()>
 struct ActiveJobGuard<'a> {
     vm: &'a mut Vm,
     prev: Option<Job>,
+    prev_skip: bool,
 }
 
 impl Drop for ActiveJobGuard<'_> {
     fn drop(&mut self) {
         self.vm.active_job = self.prev;
+        self.vm.skip_host_microtask = self.prev_skip;
     }
 }
 
@@ -181,7 +191,8 @@ fn run_job_inner(vm: &mut Vm, host: Host<'_>, job: Job, guarded: bool) -> R<()> 
 /// extending itself would outlive the budget of the script that started it.
 pub fn run_job(vm: &mut Vm, host: Host<'_>, job: Job) -> R<()> {
     let prev = vm.active_job;
-    let guard = ActiveJobGuard { vm, prev };
+    let prev_skip = vm.skip_host_microtask;
+    let guard = ActiveJobGuard { vm, prev, prev_skip };
     guard.vm.active_job = Some(job);
     with_roots(guard.vm, |vm| run_job_inner(vm, host, job, false))
 }
@@ -576,7 +587,9 @@ pub fn drain_microtasks(vm: &mut Vm, host: Host<'_>, max_steps: usize) -> R<usiz
     }
     crate::vm::with_microtask_drain(vm, host, |vm, host, guarded| {
         let prev = vm.active_job;
-        let guard = ActiveJobGuard { vm, prev };
+        let prev_skip = vm.skip_host_microtask;
+        vm.skip_host_microtask = !host.queues_microtasks();
+        let guard = ActiveJobGuard { vm, prev, prev_skip };
         if guarded && core::ptr::eq(guard.vm, crate::vm::slot::addr()) {
             drain_slot(guard.vm, host, max_steps)
         } else {

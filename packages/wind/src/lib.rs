@@ -45,7 +45,11 @@ const MAX_MICROTASK_STEPS: usize = 4096;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DefaultHost;
 
-impl HostHooks<Vm> for DefaultHost {}
+impl HostHooks<Vm> for DefaultHost {
+    fn queues_microtasks(&self) -> bool {
+        false
+    }
+}
 
 /// A result waiting for its caller must survive collections during the checkpoint.
 /// Cleanup callbacks run after the last microtask and may enqueue more of their own.

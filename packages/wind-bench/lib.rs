@@ -34,6 +34,10 @@ thread_local! {
 }
 
 impl HostHooks<Vm> for Host {
+    fn queues_microtasks(&self) -> bool {
+        false
+    }
+
     fn now_ms(&self) -> f64 {
         date_now()
     }

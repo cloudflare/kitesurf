@@ -380,6 +380,12 @@ pub trait HostHooks<V = ()> {
         0.0
     }
 
+    /// Whether `queue_microtask` may accept jobs. Hosts that always return `None`
+    /// can return `false` so microtask draining skips the virtual call per enqueue.
+    fn queues_microtasks(&self) -> bool {
+        true
+    }
+
     /// Schedules a microtask on the embedder's queue. `None` keeps the VM queue.
     fn queue_microtask(&mut self, _vm: &mut V, _job: Job) -> Option<()> {
         None
@@ -411,7 +417,11 @@ pub trait HostHooks<V = ()> {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoopHostHooks;
 
-impl HostHooks<()> for NoopHostHooks {}
+impl HostHooks<()> for NoopHostHooks {
+    fn queues_microtasks(&self) -> bool {
+        false
+    }
+}
 
 /// External store for swapped-out bytecode chunks and source text.
 pub trait CodeStore {
