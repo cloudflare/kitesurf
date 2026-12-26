@@ -144,7 +144,9 @@ pub(crate) fn trace_closure(
 
 impl Trace for UpvalueCell {
     fn trace(&self, edges: &mut impl Edges) {
-        edges.value(self.value);
+        if let Some(value) = self.closed_value() {
+            edges.value(value);
+        }
     }
 }
 
@@ -362,8 +364,10 @@ impl Edges for Through<'_> {
     }
 
     fn upvalue(&mut self, id: UpvalId) {
-        if let Some(cell) = self.heap.upvalues.get_raw(id.raw()) {
-            (self.visit)(cell.value);
+        if let Some(cell) = self.heap.upvalues.get_raw(id.raw())
+            && let Some(value) = cell.closed_value()
+        {
+            (self.visit)(value);
         }
     }
 }

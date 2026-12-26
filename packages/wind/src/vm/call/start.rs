@@ -120,15 +120,15 @@ pub(super) fn push_bound_args(
             let Some(upval) = vm.heap.upvalues.get_raw(this_cell.raw()) else {
                 return PackedResume::NONE;
             };
-            upval.value
+            upval.value()
         }
     };
-    let Some(b0) = vm.heap.upvalues.get_raw(c0.raw()).map(|u| u.value) else {
+    let Some(b0) = vm.heap.upvalues.get_raw(c0.raw()).map(|u| u.value()) else {
         return PackedResume::NONE;
     };
     let b1 = match c1 {
         Some(c1) => {
-            let Some(b1) = vm.heap.upvalues.get_raw(c1.raw()).map(|u| u.value) else {
+            let Some(b1) = vm.heap.upvalues.get_raw(c1.raw()).map(|u| u.value()) else {
                 return PackedResume::NONE;
             };
             b1

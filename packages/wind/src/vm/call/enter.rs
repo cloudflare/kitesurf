@@ -274,7 +274,7 @@ fn push_bound_fast(
             let Some(upval) = vm.heap.upvalues.get_raw(cell.raw()) else {
                 return PackedResume::NONE;
             };
-            upval.value
+            upval.value()
         }
     };
     let Some((target, this)) = resolve_bound_callee(vm, target_id, this) else {

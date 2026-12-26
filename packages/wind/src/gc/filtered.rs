@@ -140,8 +140,10 @@ pub(super) fn scan_closure_fast(
         closure.upvalues
     };
     for &id in upval_lists.slice(upval_id) {
-        if let Some(cell) = upvalues.settle(id.raw()) {
-            super::push_slot_words(marks, str_clean, str_compound, work, next, cell.value);
+        if let Some(cell) = upvalues.settle(id.raw())
+            && let Some(value) = cell.closed_value()
+        {
+            super::push_slot_words(marks, str_clean, str_compound, work, next, value);
         }
     }
 }

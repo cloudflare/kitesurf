@@ -554,22 +554,18 @@ fn plain_closure_upvalue_batch_and_overflow_object_fast_paths() {
                 .heap_mut()
                 .set_inline(closure, 0, Value::from_object(inline_child))
         );
-        let u0 = scope.heap_mut().alloc_upvalue(UpvalueCell {
-            value: Value::from_object(u_obj0),
-            open: false,
-        });
-        let u1 = scope.heap_mut().alloc_upvalue(UpvalueCell {
-            value: Value::from_object(u_obj1),
-            open: false,
-        });
-        let u2 = scope.heap_mut().alloc_upvalue(UpvalueCell {
-            value: Value::from_object(u_obj2),
-            open: false,
-        });
-        let u3 = scope.heap_mut().alloc_upvalue(UpvalueCell {
-            value: Value::from_string(u_str),
-            open: false,
-        });
+        let u0 = scope
+            .heap_mut()
+            .alloc_upvalue(UpvalueCell::closed(Value::from_object(u_obj0)));
+        let u1 = scope
+            .heap_mut()
+            .alloc_upvalue(UpvalueCell::closed(Value::from_object(u_obj1)));
+        let u2 = scope
+            .heap_mut()
+            .alloc_upvalue(UpvalueCell::closed(Value::from_object(u_obj2)));
+        let u3 = scope
+            .heap_mut()
+            .alloc_upvalue(UpvalueCell::closed(Value::from_string(u_str)));
         let upvalues = scope.heap_mut().upval_lists.alloc_slice(&[u0, u1, u2, u3]);
         let closure_index = scope.heap_mut().alloc_closure(ClosureData {
             env: Some(env_obj),
