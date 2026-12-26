@@ -41,6 +41,95 @@ pub(super) const FIELDS: [Atom; 6] = [
     Atom::SET,
 ];
 
+pub(super) struct ScannedDesc {
+    pub(super) value: Value,
+    pub(super) get: Value,
+    pub(super) set: Value,
+    pub(super) flags: PropertyFlags,
+    pub(super) has_data: bool,
+    pub(super) has_accessor: bool,
+}
+
+pub(super) fn scan_desc(vm: &mut Vm, desc_id: ObjectId) -> Option<ScannedDesc> {
+    if vm.global_object == Some(desc_id) {
+        return None;
+    }
+    let desc_hdr = vm.heap.header(desc_id);
+    if desc_hdr.kind != ObjectKind::Ordinary
+        || desc_hdr.elements.is_some()
+        || matches!(desc_hdr.shape, ShapeId::DICT | ShapeId::PROXY)
+        || !has_no_desc_fields(vm, desc_hdr.proto, &FIELDS)
+    {
+        return None;
+    }
+    let mut out = ScannedDesc {
+        value: Value::UNDEFINED,
+        get: Value::UNDEFINED,
+        set: Value::UNDEFINED,
+        flags: PropertyFlags::NONE,
+        has_data: false,
+        has_accessor: false,
+    };
+    let mut cursor = desc_hdr.shape;
+    while cursor.is_dynamic() {
+        let shape = vm.heap.shapes.shape(cursor)?;
+        let atom = shape.last_atom();
+        if matches!(
+            atom,
+            Atom::VALUE
+                | Atom::WRITABLE
+                | Atom::ENUMERABLE
+                | Atom::CONFIGURABLE
+                | Atom::GET
+                | Atom::SET
+        ) {
+            let slot = shape.last_slot();
+            if slot.flags.is_accessor() {
+                return None;
+            }
+            let found = read_own_slot(vm, desc_id, desc_hdr, slot.offset);
+            if found.is_empty() {
+                return None;
+            }
+            match atom {
+                Atom::VALUE => {
+                    out.value = found;
+                    out.has_data = true;
+                }
+                Atom::WRITABLE => {
+                    out.has_data = true;
+                    if to_bool(vm, found) {
+                        out.flags = out.flags.union(PropertyFlags::WRITABLE);
+                    }
+                }
+                Atom::ENUMERABLE => {
+                    if to_bool(vm, found) {
+                        out.flags = out.flags.union(PropertyFlags::ENUMERABLE);
+                    }
+                }
+                Atom::CONFIGURABLE => {
+                    if to_bool(vm, found) {
+                        out.flags = out.flags.union(PropertyFlags::CONFIGURABLE);
+                    }
+                }
+                Atom::GET => {
+                    out.get = found;
+                    out.has_accessor = true;
+                }
+                _ => {
+                    out.set = found;
+                    out.has_accessor = true;
+                }
+            }
+        }
+        cursor = shape.parent().unwrap_or(ShapeId::EMPTY);
+    }
+    if out.has_data && out.has_accessor {
+        return None;
+    }
+    Some(out)
+}
+
 #[optimize(size)]
 fn descriptor_from_object(
     vm: &mut Vm,

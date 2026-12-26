@@ -7,7 +7,7 @@
 #[cfg(feature = "intl")]
 #[rustfmt::skip]
 #[path = "../intl/collator.rs"]
-mod collator;
+pub(crate) mod collator;
 
 use crate::atom::Atom;
 use crate::builtins::object::{define_data, get_global, own_entry, set_function_meta};

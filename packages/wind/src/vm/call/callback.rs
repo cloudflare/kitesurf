@@ -528,14 +528,6 @@ fn clear_sort_extra(vm: &mut Vm, from: usize, to: usize) {
     }
 }
 
-#[cfg(test)]
-fn rewind_sort_test_tail(vm: &mut Vm, from: usize) {
-    let end = vm.frames.last().map_or(0, |frame| frame.reg_end() as usize);
-    if let Some(unwritten) = vm.regs.get_mut(from..end) {
-        unwritten.fill(Value::from_i32(-559_038_737));
-    }
-}
-
 crate::vm::slot::slot_dispatch!(
     fn step_sort_fast -> (step_sort_fast_slot, step_sort_fast_slow, step_sort_fast_body)(
         vm: &mut Vm,
@@ -568,10 +560,9 @@ fn step_sort_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
     } else {
         return false;
     };
-    let rounds = vm.tier_up.rounds.wrapping_add(1);
-    if (rounds & (TIER_UP_BACK_EDGES - 1)) == 0 || vm.heap.call_limit() == 0 {
+    let Some(rounds) = super::rounds::enter_fast_round(vm) else {
         return false;
-    }
+    };
     let fuel = vm.fuel;
     if fuel <= 1 {
         return false;
@@ -603,7 +594,10 @@ fn step_sort_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
         clear_sort_extra(vm, base + 3, base + 3 + extra);
     }
     #[cfg(test)]
-    rewind_sort_test_tail(vm, base + 3 + extra);
+    {
+        let end = vm.frames.last().map_or(0, |frame| frame.reg_end() as usize);
+        super::rounds::poison_unwritten(&mut vm.regs, base + 3 + extra, end);
+    }
     true
 }
 

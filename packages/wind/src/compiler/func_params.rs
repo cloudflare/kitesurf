@@ -240,6 +240,19 @@ impl<'a> Compiler<'a> {
         self.indexed_arguments_reg(object).is_some()
     }
 
+    fn argument_key_reg(&mut self, key_expr: ExprId, span: Span) -> Result<(u16, u8), JsError> {
+        let mark = self.temp_mark();
+        let key_reg = match self.try_direct_local(key_expr)? {
+            Some(reg) => reg,
+            None => {
+                let tmp = self.alloc_temp(span)?;
+                self.compile_expr_to(key_expr, tmp)?;
+                tmp
+            }
+        };
+        Ok((mark, key_reg))
+    }
+
     pub(crate) fn emit_get_argument(
         &mut self,
         dst: u8,
@@ -256,15 +269,7 @@ impl<'a> Compiler<'a> {
             self.emit_ext(ExtOp::GetArgument, header, payload, span);
             return Ok(());
         }
-        let mark = self.temp_mark();
-        let key_reg = match self.try_direct_local(key_expr)? {
-            Some(reg) => reg,
-            None => {
-                let tmp = self.alloc_temp(span)?;
-                self.compile_expr_to(key_expr, tmp)?;
-                tmp
-            }
-        };
+        let (mark, key_reg) = self.argument_key_reg(key_expr, span)?;
         self.emit_ext(ExtOp::GetArgument, header, u32::from(key_reg), span);
         self.free_temps(mark);
         Ok(())
@@ -420,15 +425,7 @@ impl<'a> Compiler<'a> {
             self.emit_ext(ExtOp::GetArgument, header, payload, span);
             return Ok(());
         }
-        let mark = self.temp_mark();
-        let key_reg = match self.try_direct_local(key_expr)? {
-            Some(reg) => reg,
-            None => {
-                let tmp = self.alloc_temp(span)?;
-                self.compile_expr_to(key_expr, tmp)?;
-                tmp
-            }
-        };
+        let (mark, key_reg) = self.argument_key_reg(key_expr, span)?;
         self.emit_ext(
             ExtOp::GetArgument,
             header,

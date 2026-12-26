@@ -465,14 +465,7 @@ impl<'a> Compiler<'a> {
         self.alloc_temp(span)
     }
 
-    #[optimize(size)]
-    fn fill_method_two_phase(
-        &mut self,
-        base: u8,
-        callee: ExprId,
-        arg_ids: &[ExprId],
-        span: Span,
-    ) -> Result<(), JsError> {
+    fn method_target(&self, callee: ExprId) -> Result<(ExprId, Atom), JsError> {
         let ExprKind::Member {
             object, property, ..
         } = self.arena.expr(callee).kind
@@ -482,6 +475,18 @@ impl<'a> Compiler<'a> {
         let MemberProp::Ident(atom) = property else {
             return Err(JsError::new(ErrorKind::InternalError, "not a method call"));
         };
+        Ok((object, atom))
+    }
+
+    #[optimize(size)]
+    fn fill_method_two_phase(
+        &mut self,
+        base: u8,
+        callee: ExprId,
+        arg_ids: &[ExprId],
+        span: Span,
+    ) -> Result<(), JsError> {
+        let (object, atom) = self.method_target(callee)?;
         if self.try_emit_regexp_test_lit(base, object, atom, arg_ids, span)? {
             return Ok(());
         }
@@ -624,15 +629,7 @@ impl<'a> Compiler<'a> {
         arg_ids: &[ExprId],
         span: Span,
     ) -> Result<(), JsError> {
-        let ExprKind::Member {
-            object, property, ..
-        } = self.arena.expr(callee).kind
-        else {
-            return Err(JsError::new(ErrorKind::InternalError, "not a method call"));
-        };
-        let MemberProp::Ident(atom) = property else {
-            return Err(JsError::new(ErrorKind::InternalError, "not a method call"));
-        };
+        let (object, atom) = self.method_target(callee)?;
         self.compile_expr_to(object, base + 1)?;
         self.emit_atom_get(base, base + 1, atom, true, span)?;
         if let Some((prefix, rest)) = self.trailing_virtual_rest(arg_ids) {

@@ -123,31 +123,7 @@ pub(crate) fn json_stringify_direct(
         serializer.write_root_direct(value, &ctx, layouts)
     };
     let out = serializer.out;
-    let outcome = match result {
-        Ok(true) => {
-            let (id, scratch) = out.finish(&mut heap.strings);
-            vm.return_json_buf(scratch);
-            Ok(DirectResult::Value(id))
-        }
-        Ok(false) => {
-            if let Some(buf) = out.into_reusable_buf() {
-                vm.return_json_buf(buf);
-            }
-            Ok(DirectResult::Omitted)
-        }
-        Err(FastError::Fallback) => {
-            if let Some(buf) = out.into_reusable_buf() {
-                vm.return_json_buf(buf);
-            }
-            Ok(DirectResult::Fallback)
-        }
-        Err(FastError::Error(error)) => {
-            if let Some(buf) = out.into_reusable_buf() {
-                vm.return_json_buf(buf);
-            }
-            Err(error)
-        }
-    };
+    let outcome = out.finish_direct(vm, result);
     work.restore(vm);
     outcome
 }
@@ -313,6 +289,30 @@ impl Serializer<'_> {
             }
             None => Ok(false),
         }
+    }
+
+    pub(super) fn write_scalar_fast(
+        &mut self,
+        value: Value,
+        ctx: &Ctx<'_>,
+        depth: usize,
+    ) -> Result<(), FastError> {
+        if value.is_i32() {
+            self.push_i32(value.as_i32_unchecked());
+        } else if let Some(text) = value.as_string() {
+            write_string(&mut self.out, text, ctx.heap);
+        } else if value.is_f64() {
+            self.push_f64(value.as_f64_unchecked());
+        } else if let Some(flag) = value.as_bool() {
+            self.out.push_ascii(if flag { b"true" } else { b"false" });
+        } else if value.is_null() {
+            self.out.push_ascii(b"null");
+        } else if value.is_bigint() {
+            self.bigint_error::<()>()?;
+        } else {
+            self.write_value(value, ctx, depth + 1, None)?;
+        }
+        Ok(())
     }
 
     #[inline]

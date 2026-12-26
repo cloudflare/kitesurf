@@ -403,9 +403,7 @@ fn clear(vm: &mut Vm, from: usize, to: usize) {
 /// read it. A test that depends on more than that fails here, and not by chance on some page.
 #[cfg(test)]
 fn leave_garbage(vm: &mut Vm, from: usize, to: usize) {
-    if let Some(unwritten) = vm.regs.get_mut(from..to) {
-        unwritten.fill(Value::from_i32(-559_038_737));
-    }
+    super::rounds::poison_unwritten(&mut vm.regs, from, to);
 }
 
 /// Lets the top frame start over with `argc` new arguments when its parameter count is known.

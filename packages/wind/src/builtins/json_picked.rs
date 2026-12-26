@@ -204,31 +204,7 @@ pub(crate) fn json_stringify_picked_direct(
         serializer.write_value(value, &ctx, 0, None)
     };
     let out = serializer.out;
-    let outcome = match result {
-        Ok(true) => {
-            let (id, scratch) = out.finish(&mut heap.strings);
-            vm.return_json_buf(scratch);
-            Ok(DirectResult::Value(id))
-        }
-        Ok(false) => {
-            if let Some(buf) = out.into_reusable_buf() {
-                vm.return_json_buf(buf);
-            }
-            Ok(DirectResult::Omitted)
-        }
-        Err(FastError::Fallback) => {
-            if let Some(buf) = out.into_reusable_buf() {
-                vm.return_json_buf(buf);
-            }
-            Ok(DirectResult::Fallback)
-        }
-        Err(FastError::Error(error)) => {
-            if let Some(buf) = out.into_reusable_buf() {
-                vm.return_json_buf(buf);
-            }
-            Err(error)
-        }
-    };
+    let outcome = out.finish_direct(vm, result);
     work.restore(vm);
     outcome
 }

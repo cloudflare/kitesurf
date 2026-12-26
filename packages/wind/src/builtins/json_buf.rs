@@ -7,10 +7,12 @@ use smallvec::SmallVec;
 use super::stringify::{push_ascii_escape, push_control_escape};
 
 const DIGITS2: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+use super::stringify::{DirectResult, FastError};
 use super::{Ctx, scan_ascii_stop_ascii, short_ascii_clean};
 use crate::heap::{FLAG_CALLABLE, ObjHeader, ObjectKind};
 use crate::string::{StringArena, copy_slice_no_bulk, copy_up_to_8};
 use crate::value::{ObjectId, StringId, Value};
+use crate::vm::Vm;
 use crate::vm::name_lists::JsonPlainLayout;
 
 const CHUNK_BYTES: usize = 512 * 1024;
@@ -56,6 +58,38 @@ impl JsonBuf {
             )));
         }
         Ok(())
+    }
+
+    pub(super) fn finish_direct(
+        self,
+        vm: &mut Vm,
+        result: Result<bool, FastError>,
+    ) -> Result<DirectResult, crate::error::JsError> {
+        match result {
+            Ok(true) => {
+                let (id, scratch) = self.finish(&mut vm.heap.strings);
+                vm.return_json_buf(scratch);
+                Ok(DirectResult::Value(id))
+            }
+            Ok(false) => {
+                if let Some(buf) = self.into_reusable_buf() {
+                    vm.return_json_buf(buf);
+                }
+                Ok(DirectResult::Omitted)
+            }
+            Err(FastError::Fallback) => {
+                if let Some(buf) = self.into_reusable_buf() {
+                    vm.return_json_buf(buf);
+                }
+                Ok(DirectResult::Fallback)
+            }
+            Err(FastError::Error(error)) => {
+                if let Some(buf) = self.into_reusable_buf() {
+                    vm.return_json_buf(buf);
+                }
+                Err(error)
+            }
+        }
     }
 
     pub(super) fn into_reusable_buf(self) -> Option<Vec<u8>> {

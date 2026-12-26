@@ -309,10 +309,10 @@ fn unpack_ordinary(
         return Ok(unpack_arguments(vm, id, header, dst, count));
     }
     if header.proto == vm.intrinsics.map_iterator.proto {
-        return unpack_map_iterator(vm, source, id, header, dst, count);
+        return unpack_collection_iterator(vm, source, id, header, dst, count, true);
     }
     if header.proto == vm.intrinsics.set_iterator.proto {
-        return unpack_set_iterator(vm, source, id, header, dst, count);
+        return unpack_collection_iterator(vm, source, id, header, dst, count, false);
     }
     if header.proto == vm.intrinsics.array_iterator.proto {
         return unpack_array_iterator(vm, source, id, header, dst, count);
@@ -347,18 +347,34 @@ fn set_item(vm: &mut Vm, kind: u32, value: Value) -> Value {
     }
 }
 
-fn unpack_map_iterator(
+fn unpack_collection_iterator(
     vm: &mut Vm,
     source: Value,
     id: ObjectId,
     header: ObjHeader,
     dst: usize,
     count: usize,
+    is_map: bool,
 ) -> Result<bool, JsError> {
+    let proto = if is_map {
+        vm.intrinsics.map_iterator.proto
+    } else {
+        vm.intrinsics.set_iterator.proto
+    };
+    let kind_range = if is_map {
+        collections::weak::MAP_KEYS..=collections::weak::MAP_ENTRIES
+    } else {
+        collections::weak::SET_VALUES..=collections::weak::SET_ENTRIES
+    };
+    let intact = if is_map {
+        map_iter_self_intact(vm)
+    } else {
+        set_iter_self_intact(vm)
+    };
     let plain = header.shape == ShapeId::DICT
-        && header.proto == vm.intrinsics.map_iterator.proto
-        && (collections::weak::MAP_KEYS..=collections::weak::MAP_ENTRIES).contains(&header.aux_u32)
-        && map_iter_self_intact(vm)
+        && header.proto == proto
+        && kind_range.contains(&header.aux_u32)
+        && intact
         && vm
             .heap
             .dicts
@@ -378,74 +394,35 @@ fn unpack_map_iterator(
     let payload = vm.heap.header(target).payload as u32;
     with_roots(vm, |vm| {
         vm.root_temp(source);
-        let exhausted = fill_unpacked(
-            vm,
-            dst,
-            count,
-            |vm, _| {
-                Ok::<_, JsError>(collections::keyed::next_entry::<(Value, Value)>(
-                    vm,
-                    payload,
-                    &mut cursor,
-                ))
-            },
-            |vm, (key, val)| map_item(vm, kind, key, val),
-        )?;
-        let next = if exhausted {
-            Value::UNDEFINED
+        let exhausted = if is_map {
+            fill_unpacked(
+                vm,
+                dst,
+                count,
+                |vm, _| {
+                    Ok::<_, JsError>(collections::keyed::next_entry::<(Value, Value)>(
+                        vm,
+                        payload,
+                        &mut cursor,
+                    ))
+                },
+                |vm, (key, val)| map_item(vm, kind, key, val),
+            )?
         } else {
-            encode_cursor(cursor)
+            fill_unpacked(
+                vm,
+                dst,
+                count,
+                |vm, _| {
+                    Ok::<_, JsError>(collections::keyed::next_entry::<Value>(
+                        vm,
+                        payload,
+                        &mut cursor,
+                    ))
+                },
+                |vm, item| set_item(vm, kind, item),
+            )?
         };
-        vm.heap.set_inline_primitive(id, 1, next);
-        Ok(true)
-    })
-}
-
-fn unpack_set_iterator(
-    vm: &mut Vm,
-    source: Value,
-    id: ObjectId,
-    header: ObjHeader,
-    dst: usize,
-    count: usize,
-) -> Result<bool, JsError> {
-    let plain = header.shape == ShapeId::DICT
-        && header.proto == vm.intrinsics.set_iterator.proto
-        && (collections::weak::SET_VALUES..=collections::weak::SET_ENTRIES)
-            .contains(&header.aux_u32)
-        && set_iter_self_intact(vm)
-        && vm
-            .heap
-            .dicts
-            .get_raw(header.aux)
-            .is_some_and(|d| d.is_empty());
-    if !plain {
-        return Ok(false);
-    }
-    let Some(mut cursor) = cursor_of(vm.heap.inline_value(id, 1)) else {
-        fill_undefined(vm, dst, count);
-        return Ok(true);
-    };
-    let Some(target) = vm.heap.inline_value(id, 0).as_object() else {
-        return Ok(false);
-    };
-    let kind = header.aux_u32;
-    let payload = vm.heap.header(target).payload as u32;
-    with_roots(vm, |vm| {
-        vm.root_temp(source);
-        let exhausted = fill_unpacked(
-            vm,
-            dst,
-            count,
-            |vm, _| {
-                Ok::<_, JsError>(collections::keyed::next_entry::<Value>(
-                    vm,
-                    payload,
-                    &mut cursor,
-                ))
-            },
-            |vm, item| set_item(vm, kind, item),
-        )?;
         let next = if exhausted {
             Value::UNDEFINED
         } else {

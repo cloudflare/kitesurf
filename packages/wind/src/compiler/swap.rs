@@ -65,7 +65,7 @@ impl Writer {
     }
 
     #[optimize(size)]
-    fn list<T>(&mut self, items: &[T], mut write: impl FnMut(&mut Self, &T)) {
+    fn list<T>(&mut self, items: &[T], write: fn(&mut Self, &T)) {
         self.u32(items.len() as u32);
         for item in items {
             write(self, item);
@@ -132,7 +132,7 @@ impl<'a> Reader<'a> {
 fn read_vec<T>(
     r: &mut Reader<'_>,
     cap: usize,
-    mut read: impl FnMut(&mut Reader<'_>) -> Result<T, JsError>,
+    read: fn(&mut Reader<'_>) -> Result<T, JsError>,
 ) -> Result<Vec<T>, JsError> {
     let len = r.len()?;
     let mut out = Vec::with_capacity(len.min(cap));
@@ -217,8 +217,11 @@ fn write_const_arrays(arrays: &[ConstArray], w: &mut Writer) {
 
 #[optimize(size)]
 fn read_const_arrays(r: &mut Reader<'_>) -> Result<Vec<ConstArray>, JsError> {
-    let max = crate::builtins::MAX_DENSE_ARRAY_LEN as usize;
-    read_vec(r, 4096, |r| read_const_array(r, max))
+    read_vec(r, 4096, read_const_array_max)
+}
+
+fn read_const_array_max(r: &mut Reader<'_>) -> Result<ConstArray, JsError> {
+    read_const_array(r, crate::builtins::MAX_DENSE_ARRAY_LEN as usize)
 }
 
 #[optimize(size)]

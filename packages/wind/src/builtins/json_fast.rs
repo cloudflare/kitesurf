@@ -249,21 +249,7 @@ impl Serializer<'_> {
             first = false;
             write_json_key(&mut self.out, key);
             self.out.push_ascii_byte(b':');
-            if value.is_i32() {
-                self.push_i32(value.as_i32_unchecked());
-            } else if let Some(text) = value.as_string() {
-                write_string(&mut self.out, text, ctx.heap);
-            } else if value.is_f64() {
-                self.push_f64(value.as_f64_unchecked());
-            } else if let Some(flag) = value.as_bool() {
-                self.out.push_ascii(if flag { b"true" } else { b"false" });
-            } else if value.is_null() {
-                self.out.push_ascii(b"null");
-            } else if value.is_bigint() {
-                self.bigint_error::<()>()?;
-            } else {
-                self.write_value(value, ctx, depth + 1, None)?;
-            }
+            self.write_scalar_fast(value, ctx, depth)?;
         }
         if child_stacked {
             self.pop_stack();

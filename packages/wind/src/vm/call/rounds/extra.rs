@@ -205,10 +205,9 @@ fn step_special_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
     let Some(window) = (reg_base as usize).checked_sub(STATE) else {
         return false;
     };
-    let rounds = vm.tier_up.rounds.wrapping_add(1);
-    if (rounds & (TIER_UP_BACK_EDGES - 1)) == 0 || vm.heap.call_limit() == 0 {
+    let Some(rounds) = super::enter_fast_round(vm) else {
         return false;
-    }
+    };
     let Some(tail) = vm.regs.get_mut(window..) else {
         return false;
     };

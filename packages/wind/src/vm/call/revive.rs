@@ -580,10 +580,9 @@ fn step_revive_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
             return false;
         }
     }
-    let rounds = vm.tier_up.rounds.wrapping_add(1);
-    if (rounds & (TIER_UP_BACK_EDGES - 1)) == 0 || vm.heap.call_limit() == 0 {
+    let Some(rounds) = super::super::rounds::enter_fast_round(vm) else {
         return false;
-    }
+    };
     let next_fuel = if vm.fuel == u64::MAX {
         None
     } else if vm.fuel <= 1 {
@@ -637,9 +636,7 @@ fn step_revive_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
     #[cfg(test)]
     {
         let reg_end = frames.last().map_or(0, |frame| frame.reg_end() as usize);
-        if let Some(unwritten) = regs.get_mut(base + 3..reg_end) {
-            unwritten.fill(Value::from_i32(-559_038_737));
-        }
+        super::super::rounds::poison_unwritten(regs, base + 3, reg_end);
     }
     true
 }

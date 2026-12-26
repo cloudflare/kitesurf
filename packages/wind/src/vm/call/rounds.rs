@@ -31,6 +31,23 @@ mod extra;
 #[cfg(test)]
 mod extra_tests;
 
+#[inline]
+pub(super) fn enter_fast_round(vm: &Vm) -> Option<u32> {
+    let rounds = vm.tier_up.rounds.wrapping_add(1);
+    if (rounds & (TIER_UP_BACK_EDGES - 1)) == 0 || vm.heap.call_limit() == 0 {
+        return None;
+    }
+    Some(rounds)
+}
+
+#[cfg(test)]
+#[inline]
+pub(super) fn poison_unwritten(regs: &mut [Value], from: usize, to: usize) {
+    if let Some(unwritten) = regs.get_mut(from..to) {
+        unwritten.fill(Value::from_i32(-559_038_737));
+    }
+}
+
 /// What a built-in does with the answers of its function. The number is also its shortcut, and
 /// all shortcuts with a smaller one belong to other built-ins.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -452,6 +469,9 @@ fn step_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
     let Some(window) = (reg_base as usize).checked_sub(STATE) else {
         return false;
     };
+    let Some(rounds) = enter_fast_round(vm) else {
+        return false;
+    };
     let Some(tail) = vm.regs.get_mut(window..) else {
         return false;
     };
@@ -468,10 +488,6 @@ fn step_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
     }
     let write_argc = write_argc_of(packed);
     if args.len() <= write_argc || vm.open_upvals_top > reg_base {
-        return false;
-    }
-    let rounds = vm.tier_up.rounds.wrapping_add(1);
-    if (rounds & (TIER_UP_BACK_EDGES - 1)) == 0 || vm.heap.call_limit() == 0 {
         return false;
     }
     let source = st[SOURCE];
