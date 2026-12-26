@@ -293,8 +293,7 @@ impl CompiledRegExp {
     /// are UTF-16 code units, whichever way the heap stores the text.
     pub fn exec_heap(&self, heap: &mut Heap, input: StringId, start: u32) -> Option<RegExpMatch> {
         let mut steps = Steps::new(u64::MAX);
-        heap.strings
-            .with_view(input, false, |text| self.exec_view(text, start, &mut steps))
+        heap.with_string_view(input, false, |text| self.exec_view(text, start, &mut steps))
     }
 
     fn unicode_input(&self) -> bool {

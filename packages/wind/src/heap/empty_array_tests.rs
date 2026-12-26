@@ -719,3 +719,155 @@ fn room_checks_move_cells_for_large_arrays_and_json_dicts() {
 
     room::set_force_move_cells(false);
 }
+
+#[test]
+fn large_json_regex_and_eval_preserve_results_with_room_checks() {
+    let mut engine = Engine::new().expect("engine");
+    let out = engine
+        .eval_script(
+            r#"
+            let s = "abcdefghij";
+            for (let i = 0; i < 14; i++) s = s + s;
+            const parsed = JSON.parse('{"k":"' + s + '","n":7}');
+            const wide = "a".repeat(35000) + "\u20AC42" + "b".repeat(35000);
+            const re = /\u20AC(\d+)/;
+            const m1 = re.exec(wide);
+            const m2 = re.exec(wide);
+            let r = "x".repeat(35000);
+            r = (r + r) + (r + "y".repeat(35000));
+            const pad = " ".repeat(135000);
+            const ev = eval(pad + "(40 + 2)");
+            [parsed.k.length, parsed.k[0], parsed.n, m1[1], m2[1],
+             r.charCodeAt(139999), r.codePointAt(0), r[105000], ev].join("|")
+            "#,
+        )
+        .expect("eval");
+    assert_eq!(out, "163840|a|7|42|42|121|120|y|42");
+}
+
+#[cfg(not(feature = "gc_zeal"))]
+#[test]
+fn room_checks_move_cells_for_large_strings_views_parses_and_shapes() {
+    use crate::atom::Atom;
+    use crate::heap::GRANULE_BYTES;
+    use crate::shape::PropertyFlags;
+    use crate::string::{JsStringData, TextView, WIDE_PARENT};
+    use crate::value::ShapeId;
+
+    room::set_force_move_cells(true);
+
+    let mut heap = Heap::new();
+    let flat_ascii = heap.strings.intern_ascii(&vec![b'a'; 140_000]);
+    let before = heap.cells.as_ptr();
+    heap.ensure_parse_text_room(flat_ascii);
+    assert_eq!(heap.cells.as_ptr(), before);
+
+    let a500 = heap.strings.intern_ascii(&vec![b'a'; 500]);
+    let short_rope = heap.strings.concat(a500, a500).expect("concat");
+    let before = heap.cells.as_ptr();
+    heap.ensure_parse_text_room(short_rope);
+    assert_eq!(heap.cells.as_ptr(), before);
+
+    let a70k = heap.strings.intern_ascii(&vec![b'a'; 70_000]);
+    let large_rope = heap.strings.concat(a70k, a70k).expect("concat");
+    let before = heap.cells.as_ptr();
+    heap.ensure_parse_text_room(large_rope);
+    assert_ne!(heap.cells.as_ptr(), before);
+
+    let latin = heap.strings.intern_latin1(&vec![0xE9u8; 40_000]);
+    let before = heap.cells.as_ptr();
+    heap.ensure_parse_text_room(latin);
+    assert_ne!(heap.cells.as_ptr(), before);
+
+    let mut units = vec![u16::from(b'a'); 70_000];
+    units[10] = 0x20AC;
+    let wide_id = heap.strings.intern_utf16(&units);
+    assert!(matches!(
+        heap.strings.get(wide_id),
+        Some(JsStringData::Slice { parent, .. }) if *parent == WIDE_PARENT
+    ));
+    let before = heap.cells.as_ptr();
+    let first = heap.with_string_view(wide_id, false, |text| match text {
+        TextView::Ascii(_) => 0,
+        TextView::Wide(units) => units[10],
+    });
+    assert_eq!(first, 0x20AC);
+    assert_ne!(heap.cells.as_ptr(), before);
+    let before = heap.cells.as_ptr();
+    let second = heap.with_string_view(wide_id, false, |text| match text {
+        TextView::Ascii(_) => 0,
+        TextView::Wide(units) => units[10],
+    });
+    assert_eq!(second, 0x20AC);
+    assert_eq!(heap.cells.as_ptr(), before);
+
+    let before = heap.cells.as_ptr();
+    let byte = heap.with_string_view(flat_ascii, false, |text| match text {
+        TextView::Ascii(ascii) => ascii.as_bytes()[0],
+        TextView::Wide(_) => 0,
+    });
+    assert_eq!(byte, b'a');
+    assert_eq!(heap.cells.as_ptr(), before);
+
+    let before = heap.cells.as_ptr();
+    let first = heap.with_string_view(flat_ascii, true, |text| match text {
+        TextView::Ascii(_) => 0,
+        TextView::Wide(units) => units[0],
+    });
+    assert_eq!(first, u16::from(b'a'));
+    assert_ne!(heap.cells.as_ptr(), before);
+    let before = heap.cells.as_ptr();
+    let second = heap.with_string_view(flat_ascii, true, |text| match text {
+        TextView::Ascii(_) => 0,
+        TextView::Wide(units) => units[0],
+    });
+    assert_eq!(second, u16::from(b'a'));
+    assert_eq!(heap.cells.as_ptr(), before);
+
+    let q = heap.strings.intern_ascii(&vec![b'x'; 35_000]);
+    let h = heap.strings.concat(q, q).expect("concat");
+    let deep = heap.strings.concat(h, h).expect("concat");
+    let before = heap.cells.as_ptr();
+    assert_eq!(heap.string_unit_at(deep, 139_999), Some(u16::from(b'x')));
+    assert_ne!(heap.cells.as_ptr(), before);
+    let before = heap.cells.as_ptr();
+    assert_eq!(heap.string_unit_at(deep, 0), Some(u16::from(b'x')));
+    assert_eq!(heap.cells.as_ptr(), before);
+
+    let mut heap = Heap::new();
+    let before = heap.cells.as_ptr();
+    heap.ensure_parse_room(200_000);
+    assert_eq!(heap.cells.as_ptr(), before);
+    heap.cells.reserve_exact(512 * 1024 / GRANULE_BYTES);
+    let before = heap.cells.as_ptr();
+    heap.ensure_parse_room(64 * 1024);
+    assert_eq!(heap.cells.as_ptr(), before);
+    heap.ensure_parse_room(200_000);
+    assert_ne!(heap.cells.as_ptr(), before);
+
+    let mut heap = Heap::new();
+    let mut atom = 1u32;
+    while !heap.shapes.at_capacity_for_room() {
+        heap.shapes
+            .transition(ShapeId::EMPTY, Atom(atom), PropertyFlags::DEFAULT);
+        atom += 1;
+    }
+    assert!(heap.shapes.imminent_growth().is_some());
+    let before = heap.cells.as_ptr();
+    heap.ensure_shapes_room();
+    assert_ne!(heap.cells.as_ptr(), before);
+    let before = heap.cells.as_ptr();
+    heap.reset_room_request();
+    heap.ensure_arena_room();
+    assert_ne!(heap.cells.as_ptr(), before);
+
+    let mut heap = Heap::new();
+    while !heap.strings.dynamic.at_capacity_for_room() {
+        heap.strings.alloc_short_ascii([b'a'; 12], 12);
+    }
+    let before = heap.cells.as_ptr();
+    heap.ensure_strings_slot_room();
+    assert_ne!(heap.cells.as_ptr(), before);
+
+    room::set_force_move_cells(false);
+}

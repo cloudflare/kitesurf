@@ -660,6 +660,49 @@ impl ShapeTable {
         Some(next)
     }
 
+    /// Reports an imminent `shapes` growth at or above 256 KiB so `Heap::cells` can make room
+    /// below itself when an object page opens before the table doubles.
+    pub(crate) fn imminent_growth(&self) -> Option<(usize, usize, usize)> {
+        let cap = self.shapes.capacity();
+        let slot = core::mem::size_of::<Shape>();
+        let old_bytes = cap.saturating_mul(slot);
+        if old_bytes < 128 * 1024 {
+            return None;
+        }
+        let free_bytes = (cap - self.shapes.len()).saturating_mul(slot);
+        let lookahead = (old_bytes / 8).min(256 * 1024);
+        if free_bytes > lookahead {
+            return None;
+        }
+        let new_bytes = cap.max(4).saturating_mul(2).saturating_mul(slot);
+        let ptr = (self.shapes.as_ptr() as usize) | usize::from(free_bytes <= lookahead / 4);
+        (new_bytes >= 256 * 1024).then_some((ptr, old_bytes, new_bytes))
+    }
+
+    /// Returns whether the next `shapes.push` will double a table already at least 128 KiB.
+    /// Callers check this before transitions that can happen without opening an object page.
+    #[inline(always)]
+    pub(crate) fn at_capacity_for_room(&self) -> bool {
+        self.shapes.len() == self.shapes.capacity()
+            && self
+                .shapes
+                .capacity()
+                .saturating_mul(core::mem::size_of::<Shape>())
+                >= 128 * 1024
+    }
+
+    /// Returns the exact `(ptr, old_bytes, new_bytes)` growth request for the next `shapes.push`.
+    /// Called only on the cold capacity boundary so `Heap::cells` slides before `shapes` moves.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn exact_growth_request(&self) -> Option<(usize, usize, usize)> {
+        let cap = self.shapes.capacity();
+        let slot = core::mem::size_of::<Shape>();
+        let old_bytes = cap.saturating_mul(slot);
+        let new_bytes = cap.max(4).saturating_mul(2).saturating_mul(slot);
+        (new_bytes >= 256 * 1024).then_some((self.shapes.as_ptr() as usize, old_bytes, new_bytes))
+    }
+
     fn add_transition(
         &mut self,
         parent: ShapeId,

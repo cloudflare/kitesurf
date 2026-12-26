@@ -226,6 +226,7 @@ fn compile_script_with(
         source_text,
         ..Default::default()
     };
+    vm.heap.ensure_parse_room(source.len());
     let program = crate::parser::parse_script_rules(source, &mut vm.atoms, false, rules)?;
     with_vm_store(vm, |vm, store| {
         store.proposals = vm.proposals;

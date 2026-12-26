@@ -7,7 +7,8 @@
 
 use super::trim::for_arenas;
 use super::{GRANULE_BYTES, Heap, PAGE_GRANULES, UpvalueCell};
-use crate::value::{ObjectId, UpvalId};
+use crate::string::{BUFFER_PARENT, JsStringData, StringArena, Text, TextView, VIEW_CACHED_LEN};
+use crate::value::{ObjectId, StringId, UpvalId};
 
 /// Minimum growth step once the cell slab reaches twice this size (256 KiB), keeping small
 /// programs from doubling to 2 MiB when they only need a few pages above 1 MiB.
@@ -144,6 +145,108 @@ pub(super) fn growth(len: usize, additional: usize) -> usize {
     step.max(additional)
 }
 
+const LARGE_ROOM_MIN: usize = 128 * 1024;
+
+fn string_flatten_room(strings: &StringArena, id: StringId) -> usize {
+    if !id.is_gc_managed() {
+        return 0;
+    }
+    let len = match strings.get(id) {
+        Some(JsStringData::Rope { len, .. }) => *len as usize,
+        Some(JsStringData::Slice { parent, len, .. }) if parent.is_gc_managed() => *len as usize,
+        _ => return 0,
+    };
+    if strings.is_utf16(id) {
+        len.saturating_mul(3)
+    } else {
+        len
+    }
+}
+
+fn parse_text_room(strings: &StringArena, id: StringId) -> usize {
+    if !id.is_gc_managed() {
+        return 0;
+    }
+    let Some(data) = strings.get(id) else {
+        return 0;
+    };
+    let zero_copy = match data {
+        JsStringData::AsciiShort { .. }
+        | JsStringData::AsciiLong { .. }
+        | JsStringData::Slice {
+            parent: StringId::EMPTY,
+            ..
+        } => true,
+        JsStringData::Slice { parent, .. } if data.is_ascii() => {
+            strings.get(*parent).is_some_and(|p| {
+                matches!(
+                    p,
+                    JsStringData::AsciiShort { .. }
+                        | JsStringData::AsciiLong { .. }
+                        | JsStringData::Slice {
+                            parent: StringId::EMPTY,
+                            ..
+                        }
+                )
+            })
+        }
+        _ => false,
+    };
+    if zero_copy {
+        return 0;
+    }
+    let len = data.len() as usize;
+    if data.is_ascii() {
+        len
+    } else {
+        len.saturating_mul(4)
+    }
+}
+
+fn string_view_room(strings: &StringArena, id: StringId, wide: bool) -> usize {
+    if !id.is_gc_managed() {
+        return 0;
+    }
+    let Some(data) = strings.get(id) else {
+        return 0;
+    };
+    let len = data.len() as usize;
+    if len < VIEW_CACHED_LEN {
+        return 0;
+    }
+    let fast_ok = match data {
+        JsStringData::AsciiShort { .. } | JsStringData::AsciiLong { .. } => !wide,
+        JsStringData::Latin1 { .. } => !wide && data.is_ascii(),
+        JsStringData::Utf16 { .. } => true,
+        JsStringData::Slice { parent, .. } if *parent == StringId::EMPTY => !wide,
+        JsStringData::Slice { parent, .. } if *parent == BUFFER_PARENT => !wide && data.is_ascii(),
+        JsStringData::Slice { parent, .. } if !wide && data.is_ascii() => {
+            strings.get(*parent).is_some_and(|p| {
+                matches!(
+                    p,
+                    JsStringData::AsciiLong { .. }
+                        | JsStringData::Slice {
+                            parent: StringId::EMPTY,
+                            ..
+                        }
+                        | JsStringData::Latin1 { .. }
+                )
+            })
+        }
+        _ => false,
+    };
+    if fast_ok {
+        return 0;
+    }
+    let flat = string_flatten_room(strings, id);
+    let view = if strings.has_cached_view(id) {
+        0
+    } else {
+        len.saturating_mul(2)
+    };
+    flat.saturating_add(view)
+}
+
 pub(super) fn written_growth(written: &Vec<ObjectId>) -> Option<(usize, usize, usize)> {
     if written.len() != written.capacity() {
         return None;
@@ -240,6 +343,106 @@ impl Heap {
         }
     }
 
+    /// Reserves room below `Heap::cells` before a large parse when the cell table is already
+    /// larger than the expected AST, preventing temporary ASTs from forcing a full table copy.
+    pub(crate) fn ensure_parse_room(&mut self, source_len: usize) {
+        if source_len < LARGE_ROOM_MIN {
+            return;
+        }
+        let need = source_len.saturating_mul(2);
+        if self.cells.capacity().saturating_mul(GRANULE_BYTES) >= need {
+            self.ensure_room_below(need);
+        }
+    }
+
+    pub(crate) fn ensure_parse_text_room(&mut self, id: StringId) {
+        let need = parse_text_room(&self.strings, id);
+        if need >= LARGE_ROOM_MIN {
+            self.ensure_room_below(need);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn ensure_string_flatten_room(&mut self, id: StringId) {
+        let need = string_flatten_room(&self.strings, id);
+        if need >= LARGE_ROOM_MIN {
+            self.ensure_room_below(need);
+        }
+    }
+
+    /// Lends a regex view of `id`, reserving room below `Heap::cells` only on the cold slow path.
+    /// Keeps the fast ASCII and UTF-16 match path free of extra string-table lookups.
+    #[inline(always)]
+    pub(crate) fn with_string_view<T>(
+        &mut self,
+        id: StringId,
+        wide: bool,
+        read: impl FnOnce(TextView<'_>) -> T,
+    ) -> T {
+        if let Some(view) = self.strings.fast_view(id, wide) {
+            return read(view);
+        }
+        let mut read = Some(read);
+        self.with_string_view_slow(id, wide, &mut |view| {
+            read.take().expect("with_string_view_slow calls once")(view)
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn with_string_view_slow<T>(
+        &mut self,
+        id: StringId,
+        wide: bool,
+        read: &mut dyn FnMut(TextView<'_>) -> T,
+    ) -> T {
+        let need = string_view_room(&self.strings, id, wide);
+        if need >= LARGE_ROOM_MIN {
+            self.ensure_room_below(need);
+        }
+        self.strings.with_view_slow(id, wide, read)
+    }
+
+    /// Reads one UTF-16 code unit, reserving room below `Heap::cells` only before rope flattening.
+    /// Already-flat strings take `StringArena::text` directly with no extra length lookup.
+    #[inline(always)]
+    pub(crate) fn string_unit_at(&mut self, id: StringId, index: u32) -> Option<u16> {
+        match self.strings.text(id) {
+            Some(Text::Latin1(bytes)) => bytes.get(index as usize).copied().map(u16::from),
+            Some(Text::Utf16(units)) => units.get(index as usize).copied(),
+            Some(Text::Wide(wide)) => wide.unit_at(index),
+            None => self.string_code_unit_for_index(id, index),
+        }
+    }
+
+    /// Reads one UTF-16 unit from a non-flat string after making room below `Heap::cells` when
+    /// flattening it would allocate at least `LARGE_ROOM_MIN` bytes.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn string_code_unit_for_index(&mut self, id: StringId, index: u32) -> Option<u16> {
+        self.ensure_string_flatten_room(id);
+        self.strings.code_unit_for_index(id, index)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn ensure_strings_slot_room(&mut self) {
+        if let Some(req) = self.strings.dynamic.exact_growth_request() {
+            self.last_room_request = (0, 0);
+            self.make_room_below_table(Some(req));
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn ensure_shapes_room(&mut self) {
+        if let Some(req) = self.shapes.exact_growth_request() {
+            self.last_room_request = (0, 0);
+            self.make_room_below_table(Some(req));
+        }
+    }
+
     #[cold]
     #[inline(never)]
     pub(crate) fn ensure_arena_room(&mut self) {
@@ -264,6 +467,19 @@ impl Heap {
                 });
             }
         );
+        if let Some((ptr, old, new)) = self.shapes.imminent_growth() {
+            due = Some(match due {
+                Some((first, _, sum)) if max_old >= old => (first, 0, sum.saturating_add(new)),
+                Some((_, _, sum)) => {
+                    max_old = old;
+                    (ptr, 0, sum.saturating_add(new))
+                }
+                None => {
+                    max_old = old;
+                    (ptr, old, new)
+                }
+            });
+        }
         let _ = max_old;
         self.make_room_below_table(due);
     }

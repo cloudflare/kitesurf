@@ -302,6 +302,9 @@ impl<'a, 'b> Parser<'a, 'b> {
     }
     #[rustfmt::skip]
     fn parse_string_value(&mut self) -> Result<Value, JsError> {
+        if self.heap.strings.dynamic.at_capacity_for_room() {
+            self.heap.ensure_strings_slot_room();
+        }
         let id = match self.parse_string_parts()? {
             ParsedStr::Ascii(bytes) => if matches!(self.string_cache, StringCacheSlot::Off)
                 && (2..=7).contains(&bytes.len()) {
@@ -311,8 +314,18 @@ impl<'a, 'b> Parser<'a, 'b> {
                 && (2..=7).contains(&bytes.len()) {
                 self.heap.strings.intern_short_ascii(&bytes)
             } else { self.string_cache.intern_ascii(&mut self.heap.strings, &bytes) },
-            ParsedStr::Plain(text) => self.heap.strings.intern_name(text),
-            ParsedStr::Units(units) => self.heap.strings.intern_utf16(&units),
+            ParsedStr::Plain(text) => {
+                if text.len() >= 128 * 1024 {
+                    self.heap.ensure_room_below(text.len());
+                }
+                self.heap.strings.intern_name(text)
+            }
+            ParsedStr::Units(units) => {
+                if units.len().saturating_mul(2) >= 128 * 1024 {
+                    self.heap.ensure_room_below(units.len().saturating_mul(2));
+                }
+                self.heap.strings.intern_utf16(&units)
+            }
         }; Ok(Value::from_string(id))
     }
     fn parse_key_atom(&mut self) -> Result<Atom, JsError> {
@@ -803,6 +816,7 @@ fn parse_string_impl(
 ) -> Result<Value, JsError> {
     let base = heap.roots.push_frame();
     heap.roots.push(Value::from_string(id));
+    heap.ensure_parse_text_room(id);
     let taken = heap.strings.take_parse_text(id);
     let result = parse_impl(taken.as_str(), heap, atoms, proto_obj, proto_arr, sources, None,
         CacheSlot::Owned(None));
@@ -837,7 +851,8 @@ pub(crate) fn json_parse_string_vm(
         return result;
     }
     let base = vm.enter_roots();
-    vm.root_temp(Value::from_string(id)); let taken = vm.heap.strings.take_parse_text(id);
+    vm.root_temp(Value::from_string(id));
+    vm.heap.ensure_parse_text_room(id); let taken = vm.heap.strings.take_parse_text(id);
     let (heap, atoms, cache) = vm.json_parse_parts();
     let result = parse_impl(taken.as_str(), heap, atoms, object_proto,
         array_proto, None, None, CacheSlot::Borrowed(cache));

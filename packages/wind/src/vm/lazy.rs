@@ -237,6 +237,7 @@ fn compile_script_eager(
     into_text: impl FnOnce() -> SourceText,
 ) -> Result<ChunkId, JsError> {
     let first = vm.chunks.mark();
+    vm.heap.ensure_parse_room(source.len());
     let program = crate::parser::parse_script_rules(
         source,
         &mut vm.atoms,
