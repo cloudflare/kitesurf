@@ -634,7 +634,7 @@ pub(in crate::vm::call) fn run_hot(
     }
 }
 
-/// Runs mutating and map shortcuts `0xC0..=0xD1` without host or frame-site parameters.
+/// Runs mutating and map shortcuts `0xC0..=0xD2` without host or frame-site parameters.
 /// Keeps collection calls off `call_known_slot`'s large frame while preserving one-hop speed.
 #[inline(always)]
 pub(in crate::vm::call) fn run_map(vm: &mut Vm, window: u32, argc_sc: u32) -> Value {
@@ -765,6 +765,12 @@ pub(in crate::vm::call) fn run_map(vm: &mut Vm, window: u32, argc_sc: u32) -> Va
                 return Value::EMPTY;
             };
             crate::builtins::array::concat::concat_fast(vm, this, other)
+        }
+        Shortcut::JSON_PARSE if argc == 1 => {
+            let Some(id) = read_arg1(vm, window, argc).and_then(Value::as_string) else {
+                return Value::EMPTY;
+            };
+            crate::builtins::json::json_parse_shortcut(vm, id)
         }
         _ => Value::EMPTY,
     }

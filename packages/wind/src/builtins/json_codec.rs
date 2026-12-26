@@ -317,6 +317,41 @@ impl<'a, 'b> Parser<'a, 'b> {
         };
         Ok(atom)
     }
+    #[inline(always)]
+    fn try_parse_small_uint(&mut self) -> Option<i32> {
+        let bytes = self.bytes;
+        let mut pos = self.pos;
+        let first = *bytes.get(pos)?;
+        if first == b'0' {
+            if matches!(bytes.get(pos + 1), Some(b'0'..=b'9' | b'.' | b'e' | b'E')) {
+                return None;
+            }
+            self.pos = pos + 1;
+            return Some(0);
+        }
+        if !matches!(first, b'1'..=b'9') {
+            return None;
+        }
+        let (mut acc, mut digits) = (i32::from(first - b'0'), 1u8);
+        pos += 1;
+        while let Some(&b) = bytes.get(pos) {
+            let d = b.wrapping_sub(b'0');
+            if d > 9 {
+                if matches!(b, b'.' | b'e' | b'E') {
+                    return None;
+                }
+                break;
+            }
+            if digits >= 9 {
+                return None;
+            }
+            acc = acc * 10 + i32::from(d);
+            digits += 1;
+            pos += 1;
+        }
+        self.pos = pos;
+        Some(acc)
+    }
     #[rustfmt::skip]
     fn parse_number(&mut self) -> Result<Value, JsError> {
         let (start, bytes) = (self.pos, self.bytes);
@@ -514,15 +549,24 @@ impl<'a, 'b> Parser<'a, 'b> {
                     return Ok(CacheOutcome::Continue { is_first: idx == 0 }); }
             }
             self.skip_ws();
-            let value = if self.peek() == Some(b'{') {
-                let child = self.shape_cache.as_deref()
-                    .map_or(ShapeHint::NONE, |c| c.child_hint(slot_idx, expected, idx));
-                let (value, next) = self.parse_object_hint(depth + 1, child)?;
-                if next.slot != NO_HINT && (next.slot != child.slot || next.shape != child.shape)
-                    && let Some(c) = self.shape_cache.as_deref_mut()
-                { c.set_child_hint(slot_idx, expected, idx, next); }
-                value
-            } else { self.parse_value(depth)? };
+            let value = match self.peek() {
+                Some(b'{') => {
+                    let child = self.shape_cache.as_deref()
+                        .map_or(ShapeHint::NONE, |c| c.child_hint(slot_idx, expected, idx));
+                    let (value, next) = self.parse_object_hint(depth + 1, child)?;
+                    if next.slot != NO_HINT && (next.slot != child.slot || next.shape != child.shape)
+                        && let Some(c) = self.shape_cache.as_deref_mut()
+                    { c.set_child_hint(slot_idx, expected, idx, next); }
+                    value
+                }
+                Some(b'[') => self.parse_array(depth + 1)?,
+                Some(b'"') => self.parse_string_value()?,
+                Some(b'0'..=b'9') => match self.try_parse_small_uint() {
+                    Some(int) => Value::from_i32(int),
+                    None => self.parse_value(depth)?,
+                },
+                _ => self.parse_value(depth)?,
+            };
             self.root_value(value);
             vals[idx] = value;
             self.skip_ws();
@@ -690,11 +734,18 @@ impl<'a, 'b> Parser<'a, 'b> {
         let (mut inline_len, mut spilled, mut count) = (0u8, false, 0usize);
         loop {
             self.skip_ws(); let index = count as u32; let start = self.pos;
-            let value = if self.peek() == Some(b'{') {
-                let (object, next_hint) = self.parse_object_hint(depth + 1, hint)?;
-                if next_hint.slot != NO_HINT { hint = next_hint; }
-                object
-            } else { self.parse_value(depth)? };
+            let value = match self.peek() {
+                Some(b'{') => {
+                    let (object, next_hint) = self.parse_object_hint(depth + 1, hint)?;
+                    if next_hint.slot != NO_HINT { hint = next_hint; }
+                    object
+                }
+                Some(b'0'..=b'9') => match self.try_parse_small_uint() {
+                    Some(int) => Value::from_i32(int),
+                    None => self.parse_value(depth)?,
+                },
+                _ => self.parse_value(depth)?,
+            };
             if let Some(id) = id { self.record_array_source(id, index, value, start); }
             self.root_value(value);
             all_i32 &= value.is_i32(); all_number &= value.is_number(); count += 1;
@@ -721,6 +772,11 @@ impl<'a, 'b> Parser<'a, 'b> {
                 _ => return Err(fault(
                     self.input_str(), "Expected ',' or ']' after array element", self.pos)),
             }
+        }
+        #[cfg(not(feature = "gc_zeal"))]
+        if !spilled && id.is_none() {
+            let elem_raw = self.heap.alloc_inline_i32_slot(inline_len, i0, i1, i2);
+            return Ok(self.heap.alloc_dense_array_cell_raw(elem_raw, self.proto_arr));
         }
         let elements = if spilled {
             let packed = pack_array(&self.array_values[base..], all_i32, all_number);

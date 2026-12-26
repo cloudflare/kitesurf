@@ -742,30 +742,25 @@ fn stringify_native(
     })
 }
 
-/// Fast path for 1-argument `JSON.parse` and `JSON.stringify` native shortcuts.
-/// Returns `Value::EMPTY` on fallback or error so native entrypoints handle coercion and throws.
+/// Direct `run_map` entry for 1-argument `JSON.parse` on a string input.
+/// Returns `Value::EMPTY` on syntax error so `json_parse` handles throwing.
 #[inline(never)]
-pub(crate) fn json_shortcut(
-    vm: &mut Vm,
-    is_parse: bool,
-    argc: u8,
-    first: Value,
-    second: Value,
-) -> u64 {
-    if argc != 1 {
-        if argc == 2 && !is_parse {
-            return json_stringify_2_shortcut(vm, first, second);
-        }
-        return Value::EMPTY.to_bits();
+pub(crate) fn json_parse_shortcut(vm: &mut Vm, id: crate::value::StringId) -> Value {
+    match super::json_codec::json_parse_string_vm(vm, id) {
+        Ok(value) => value,
+        Err(_) => Value::EMPTY,
     }
-    if is_parse {
-        let Some(id) = first.as_string() else {
-            return Value::EMPTY.to_bits();
-        };
-        return match super::json_codec::json_parse_string_vm(vm, id) {
-            Ok(value) => value.to_bits(),
-            Err(_) => Value::EMPTY.to_bits(),
-        };
+}
+
+/// Fast path for 1- and 2-argument `JSON.stringify` native shortcuts.
+/// Returns `Value::EMPTY` on fallback or error so `json_stringify` handles throws.
+#[inline(never)]
+pub(crate) fn json_stringify_shortcut(vm: &mut Vm, argc: u8, first: Value, second: Value) -> u64 {
+    if argc == 2 {
+        return json_stringify_2_shortcut(vm, first, second);
+    }
+    if argc != 1 {
+        return Value::EMPTY.to_bits();
     }
     match super::json_codec::json_stringify_direct(vm, first, "") {
         Ok(super::json_codec::DirectResult::Value(id)) => Value::from_string(id).to_bits(),

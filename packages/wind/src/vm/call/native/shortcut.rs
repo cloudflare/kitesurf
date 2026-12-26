@@ -89,7 +89,6 @@ impl Shortcut {
     pub(in crate::vm::call) const PROMISE_THEN: Self = Self(84);
     pub(in crate::vm::call) const PROMISE_CATCH: Self = Self(85);
     pub(in crate::vm::call) const PROMISE_RESOLVE: Self = Self(86);
-    pub(in crate::vm::call) const JSON_PARSE: Self = Self(87);
     pub(in crate::vm::call) const JSON_STRINGIFY: Self = Self(88);
     pub(in crate::vm::call) const OBJECT_DEFINE_PROPERTY: Self = Self(89);
     pub(in crate::vm::call) const CLZ32: Self = Self(90);
@@ -167,6 +166,7 @@ impl Shortcut {
     pub(in crate::vm::call) const OBJECT_ENTRIES: Self = Self(0xCF);
     pub(in crate::vm::call) const ARRAY_SLICE: Self = Self(0xD0);
     pub(in crate::vm::call) const ARRAY_CONCAT: Self = Self(0xD1);
+    pub(in crate::vm::call) const JSON_PARSE: Self = Self(0xD2);
 
     #[inline(always)]
     pub(in crate::vm::call) const fn is_leaf(id: u32) -> bool {
