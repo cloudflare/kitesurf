@@ -36,6 +36,23 @@ impl FragmentTree {
     /// Whether line storage holds many more lines than fragments still point at. Column splits
     /// copy the rest of a block into a new range and leave the old one behind.
     pub(crate) fn has_dead_lines(&self) -> bool {
+        let key = (
+            self.lines.len(),
+            self.alloc_order.len(),
+            self.replaced.len(),
+            self.line_epoch,
+        );
+        if self.dead_lines_key.get() == key {
+            return self.dead_lines.get();
+        }
+        let has_dead = self.scan_dead_lines();
+        self.dead_lines_key.set(key);
+        self.dead_lines.set(has_dead);
+        has_dead
+    }
+
+    /// Count the lines that the fragments still in the tree point at.
+    fn scan_dead_lines(&self) -> bool {
         let total = self.lines.len();
         let limit = |live: usize| live.saturating_mul(2).saturating_add(1024);
         let has_replaced = !self.replaced.is_empty();
@@ -116,6 +133,7 @@ impl FragmentTree {
             text.set_payload(payload);
         }
         self.has_evicted = true;
+        self.line_epoch = self.line_epoch.wrapping_add(1);
         payload
     }
 
@@ -182,6 +200,7 @@ impl FragmentTree {
                 len: new_len,
             });
         }
+        self.line_epoch = self.line_epoch.wrapping_add(1);
         Some(PartialLines {
             keep_top: band.0,
             keep_bottom: band.1,
@@ -223,6 +242,13 @@ impl FragmentTree {
     /// cold fields together. Returns the freed ids. No `FragmentMark` stays valid.
     pub(crate) fn compact(&mut self, backup: &mut RoundBackup) -> FxHashSet<FragmentId> {
         let replaced = std::mem::take(&mut self.replaced);
+        self.line_epoch = self.line_epoch.wrapping_add(1);
+        // Moving the lines and the cold fields changes no child link or ink box, so the child
+        // index stays right once the slots of the freed fragments are cleared.
+        let mut index = self.child_index.take();
+        if let Some(index) = index.as_mut() {
+            index.forget(replaced.keys().copied());
+        }
         self.settle_lookups(&replaced);
         for &id in replaced.keys() {
             self.free_replaced(id);
@@ -233,6 +259,9 @@ impl FragmentTree {
         self.move_rare_together();
         self.move_lines_together(backup);
         self.shrink_to_fit();
+        if let Some(index) = index {
+            self.child_index = std::cell::OnceCell::from(index);
+        }
         replaced.into_keys().collect()
     }
 

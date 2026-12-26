@@ -104,6 +104,20 @@ impl ChildIndex {
         Some(ParentIndex { spans, unbounded })
     }
 
+    /// Clear the slots of fragments that the tree freed, whose ids it may hand out again.
+    pub fn forget(&mut self, ids: impl Iterator<Item = FragmentId>) {
+        for id in ids {
+            self.forget_one(id);
+        }
+    }
+
+    /// Clear one parent's slot, whose children or their bands changed.
+    pub fn forget_one(&mut self, id: FragmentId) {
+        if let Some(slot) = self.slots.get_mut(id.index() as usize) {
+            *slot = 0;
+        }
+    }
+
     pub fn of_tree(tree: &FragmentTree) -> Self {
         let Some(root) = tree.root() else {
             return Self::default();

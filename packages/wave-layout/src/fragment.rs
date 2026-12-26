@@ -932,6 +932,11 @@ pub struct FragmentTree {
     /// because a long text would cost more to copy than the page around it.
     field_texts: FxHashMap<FragmentId, Rc<FieldText>>,
     child_index: std::cell::OnceCell<crate::child_index::ChildIndex>,
+    /// The inputs and answer of the last `has_dead_lines` scan, so a repeat asks nothing.
+    dead_lines_key: std::cell::Cell<(usize, usize, usize, u32)>,
+    dead_lines: std::cell::Cell<bool>,
+    /// Bumped by line payload changes that leave the line and fragment counts as they were.
+    line_epoch: u32,
 }
 
 impl FragmentTree {
@@ -2212,6 +2217,8 @@ impl FragmentTree {
         let (Some(old), Some(new)) = (self.get(old_id).copied(), self.get(new_id).copied()) else {
             return;
         };
+        let old_ink = old.ink_overflow(self);
+        let had_children = old.first_child.is_some() || new.first_child.is_some();
         // Columns cut their text elsewhere once it has lines, so what reached out of them before
         // does not count. Any other text overflows as it did, and can now also paint outside.
         let is_columns = matches!(new.payload(), FragmentPayload::Columns(_));
@@ -2230,6 +2237,7 @@ impl FragmentTree {
             scroll.height = scroll.height.max(size.height);
         }
         self.detach_child_subtree(old.first_child);
+        self.line_epoch = self.line_epoch.wrapping_add(1);
         if let Some(slot) = self.get_mut(old_id) {
             slot.first_child = new.first_child;
             slot.last_child = new.last_child;
@@ -2244,6 +2252,14 @@ impl FragmentTree {
         }
         self.set_ink_overflow(old_id, ink);
         self.set_scroll_overflow(old_id, scroll);
+        // Only its own child spans went stale, unless its band grew and its ancestors' too.
+        if had_children && ink == old_ink {
+            if let Some(index) = self.child_index.get_mut() {
+                index.forget_one(old_id);
+            }
+        } else if had_children {
+            self.invalidate_child_index();
+        }
         let mut child = self.get(old_id).and_then(|f| f.first_child);
         while let Some(child_id) = child {
             let next = self.get(child_id).and_then(|f| f.next_sibling);

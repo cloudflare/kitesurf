@@ -43,13 +43,13 @@ impl LayoutEngine {
 
     pub(crate) fn drop_far_lines(&mut self) {
         self.shaped_view = None;
+        self.evicted_inlines = None;
         for id in self.far_text() {
             let payload = self.fragments.evict_text(id);
             self.round_backup.set_payload(id, payload);
         }
         // The next fragments get the ids of those that this frees.
         self.places.take();
-        self.fragments.invalidate_child_index();
         let freed = self.fragments.compact(&mut self.round_backup);
         self.cache.forget_fragments(&freed);
         self.scroll.forget(&freed);
