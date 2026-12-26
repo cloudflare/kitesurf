@@ -285,8 +285,18 @@ struct StoredItems {
 impl StoredItems {
     fn new(items: &[Item]) -> Self {
         let mut stored = Vec::with_capacity(items.len());
-        let mut atomics = Vec::new();
-        let mut edges = Vec::new();
+        let mut atomics = Vec::with_capacity(
+            items
+                .iter()
+                .filter(|item| matches!(item, Item::Atomic(_)))
+                .count(),
+        );
+        let mut edges = Vec::with_capacity(
+            items
+                .iter()
+                .filter(|item| matches!(item, Item::Edge(_)))
+                .count(),
+        );
         let mut edge_bases = Vec::new();
         let mut newlines = Vec::new();
         for (index, item) in items.iter().enumerate() {
@@ -1166,12 +1176,15 @@ pub(super) fn prepare(
                 generated: s.generated_texts.as_slice().into(),
                 pieces: s.text_pieces.as_slice().into(),
                 source_offsets: s.source_offsets.as_slice().into(),
-                owners: s
-                    .relative_owners
-                    .iter()
-                    .map(|(node, owner)| (*node, owner.clone()))
-                    .collect::<Vec<_>>()
-                    .into_boxed_slice(),
+                owners: {
+                    let mut owners = Vec::with_capacity(s.relative_owners.len());
+                    owners.extend(
+                        s.relative_owners
+                            .iter()
+                            .map(|(node, owner)| (*node, owner.clone())),
+                    );
+                    owners.into_boxed_slice()
+                },
                 breakable: s.breakable.as_slice().into(),
                 align_groups: s.alignment.groups().into(),
                 rubies: s.rubies.as_slice().into(),

@@ -250,8 +250,7 @@ pub(super) fn place_atomics(
         );
         visual_reorder_levels_into(&s.levels, &mut s.order);
         if s.edge_ranges.len() != s.items.len() {
-            let ranges = compute_edge_ranges(&s.items);
-            s.edge_ranges = ranges;
+            compute_edge_ranges(&s.items, &mut s.edge_ranges);
         }
         reorder_inline_edges_for_bidi(
             &s.items,

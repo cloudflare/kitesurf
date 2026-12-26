@@ -524,6 +524,12 @@ pub fn resolve_bidi_runs_known_ascii(
         });
         return;
     }
+    resolve_bidi_slow(text, base_rtl, out);
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_bidi_slow(text: &str, base_rtl: bool, out: &mut Vec<BidiRun>) {
     let base_level = if base_rtl { Level::rtl() } else { Level::ltr() };
     let bidi = BidiInfo::new(text, Some(base_level));
     runs_from_levels_into(&bidi.levels, text.len(), out);
@@ -568,7 +574,8 @@ fn char_may_trigger_bidi(c: char) -> bool {
             | '\u{200F}'
             | '\u{202A}'..='\u{202E}'
             | '\u{2066}'..='\u{2069}'
-            | '\u{FB1D}'..='\u{FEFF}'
+            | '\u{FB1D}'..='\u{FDFF}'
+            | '\u{FE70}'..='\u{FEFF}'
             | '\u{10800}'..='\u{10FFF}'
             | '\u{1E800}'..='\u{1EFFF}'
     )
@@ -1306,11 +1313,18 @@ fn is_mandatory_line_break(ch: char) -> bool {
 
 /// Return UAX #29 grapheme cluster byte boundaries, including both ends.
 pub fn grapheme_boundaries(text: &str) -> Vec<u32> {
-    let mut boundaries: Vec<u32> = UnicodeSegmentation::grapheme_indices(text, true)
-        .map(|(offset, _)| saturating_u32(offset))
-        .collect();
-    boundaries.push(saturating_u32(text.len()));
+    let mut boundaries = Vec::new();
+    grapheme_boundaries_into(text, &mut boundaries);
     boundaries
+}
+
+/// Fill `out` with UAX #29 grapheme cluster byte boundaries, including both ends.
+pub fn grapheme_boundaries_into(text: &str, out: &mut Vec<u32>) {
+    out.clear();
+    out.extend(
+        UnicodeSegmentation::grapheme_indices(text, true).map(|(offset, _)| saturating_u32(offset)),
+    );
+    out.push(saturating_u32(text.len()));
 }
 
 /// The UAX #29 word segments of `text` with their byte offsets. White space and punctuation

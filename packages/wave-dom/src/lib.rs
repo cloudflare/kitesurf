@@ -4651,24 +4651,52 @@ impl Document {
         false
     }
 
+    fn is_style_element(&self, id: NodeId) -> bool {
+        self.element(id)
+            .is_some_and(|el| el.ns.is_html() && &*el.local_name == "style")
+    }
+
     fn subtree_style_count(&self, root: NodeId) -> u32 {
         let live = self.rare_doc.as_ref().map_or(0, |rare| rare.style_elements);
         if live == 0 {
             return 0;
         }
-        let mut count = 0;
-        let mut stack = vec![root];
+        let mut count = u32::from(self.is_style_element(root));
+        let first = self.links(root).and_then(|links| links.first_child());
+        let shadow = self.element(root).and_then(|el| el.shadow_root());
+        if first.is_none() && shadow.is_none() {
+            return count;
+        }
+        if shadow.is_none() {
+            let mut current = first;
+            while let Some(id) = current {
+                if self.is_style_element(id) {
+                    count += 1;
+                }
+                if let Some(child) = self.links(id).and_then(|links| links.first_child()) {
+                    current = Some(child);
+                } else {
+                    current = self.next_subtree_node(id, root);
+                }
+            }
+            return count;
+        }
+        let mut stack = Vec::new();
+        if let Some(shadow) = shadow {
+            stack.push(shadow);
+        }
+        let mut child = first;
+        while let Some(child_id) = child {
+            child = self.links(child_id).and_then(|links| links.next_sibling);
+            stack.push(child_id);
+        }
         while let Some(id) = stack.pop() {
             if let Some(el) = self.element(id) {
                 if el.ns.is_html() && &*el.local_name == "style" {
                     count += 1;
                 }
                 if let Some(shadow) = el.shadow_root() {
-                    let mut shadow_child = self.links(shadow).and_then(|links| links.first_child());
-                    while let Some(child_id) = shadow_child {
-                        shadow_child = self.links(child_id).and_then(|links| links.next_sibling);
-                        stack.push(child_id);
-                    }
+                    stack.push(shadow);
                 }
             }
             let mut child = self.links(id).and_then(|links| links.first_child());
@@ -4678,6 +4706,18 @@ impl Document {
             }
         }
         count
+    }
+
+    fn next_subtree_node(&self, mut node: NodeId, root: NodeId) -> Option<NodeId> {
+        loop {
+            if node == root {
+                return None;
+            }
+            if let Some(sibling) = self.links(node).and_then(|links| links.next_sibling) {
+                return Some(sibling);
+            }
+            node = self.links(node).and_then(|links| links.parent)?;
+        }
     }
 
     fn adjust_connected_styles_on_insert(
@@ -10275,6 +10315,36 @@ mod tests {
         assert!(doc.has_style_elements());
         doc.remove_node(host);
         assert!(!doc.has_style_elements());
+    }
+
+    #[test]
+    fn subtree_style_count_counts_leaf_nested_and_shadow_styles() {
+        let mut doc = Document::new();
+        let connected = |doc: &Document| {
+            doc.rare_doc
+                .as_ref()
+                .map_or(0, |rare| rare.connected_style_elements)
+        };
+        let style = doc.create_element(LocalName::from("style"), NamespaceId::Html, None);
+        doc.append_child(doc.root(), style);
+        assert_eq!(connected(&doc), 1);
+        let outer = doc.create_element(LocalName::from("div"), NamespaceId::Html, None);
+        let inner = doc.create_element(LocalName::from("section"), NamespaceId::Html, None);
+        let nested = doc.create_element(LocalName::from("style"), NamespaceId::Html, None);
+        doc.append_child(doc.root(), outer);
+        doc.append_child(outer, inner);
+        doc.append_child(inner, nested);
+        assert_eq!(connected(&doc), 2);
+        let host = doc.create_element(LocalName::from("div"), NamespaceId::Html, None);
+        doc.append_child(doc.root(), host);
+        let shadow = doc
+            .attach_shadow(host, ShadowRootMode::Open)
+            .expect("shadow root");
+        let shadow_style = doc.create_element(LocalName::from("style"), NamespaceId::Html, None);
+        doc.append_child(shadow, shadow_style);
+        assert_eq!(connected(&doc), 3);
+        doc.remove_node(host);
+        assert_eq!(connected(&doc), 2);
     }
 
     #[test]

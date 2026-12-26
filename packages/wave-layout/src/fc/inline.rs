@@ -150,6 +150,7 @@ pub struct InlineScratch {
     oofs: Vec<(BoxId, OofStaticPosition, bool, Option<NodeId>)>,
     /// The DOM nodes of the out-of-flow items that the DOM path added, in item order.
     pub(super) dom_oof_nodes: Vec<NodeId>,
+    open_edges: Vec<f32>,
     oof_levels: Vec<u8>,
     oof_widths: Vec<f32>,
     oof_phys: Vec<Option<f32>>,
@@ -219,6 +220,7 @@ impl InlineScratch {
         trim(&mut self.children);
         trim(&mut self.oofs);
         trim(&mut self.dom_oof_nodes);
+        trim(&mut self.open_edges);
         trim(&mut self.oof_levels);
         trim(&mut self.oof_widths);
         trim(&mut self.oof_phys);
@@ -269,6 +271,7 @@ impl InlineScratch {
         self.children.clear();
         self.oofs.clear();
         self.dom_oof_nodes.clear();
+        self.open_edges.clear();
         self.oof_levels.clear();
         self.oof_widths.clear();
         self.oof_phys.clear();
@@ -2718,9 +2721,10 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
     let mut language_cache = LanguageCache::new();
     let (mut carried, mut next_language) = (None, None);
     let mut open_inset = 0.0f32;
-    let mut open_edges: Vec<f32> = Vec::new();
+    s.open_edges.clear();
     for ri in 0..s.raw.len() {
-        match s.raw[ri] {
+        let Some(raw) = s.raw.get(ri).copied() else { continue };
+        match raw {
             Raw::Text(text) => {
                 let style_index = text.style_id.0 as usize;
                 let fallback = if style_index >= boxes.style_count() {
@@ -2779,9 +2783,9 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
                 if !edge.is_ruby {
                     if start {
                         let total = edge.width + edge.other_width;
-                        open_edges.push(total);
+                        s.open_edges.push(total);
                         open_inset += total;
-                    } else if let Some(total) = open_edges.pop() {
+                    } else if let Some(total) = s.open_edges.pop() {
                         open_inset -= total;
                     }
                 }
@@ -2813,8 +2817,8 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
                 newline: None,
             })),
             Raw::Break(style_id, _) | Raw::FirstLineBreak(style_id) => {
-                let forced_break = matches!(s.raw[ri], Raw::FirstLineBreak(_));
-                let node = if let Raw::Break(_, node) = s.raw[ri] { node } else { None };
+                let forced_break = matches!(raw, Raw::FirstLineBreak(_));
+                let node = if let Raw::Break(_, node) = raw { node } else { None };
                 let part_start = u32::try_from(s.parts_pool.len()).unwrap_or(u32::MAX);
                 let (ba, bd, clear) = {
                     let st = style_by_id(boxes, &s.dom_styles, style_id);
@@ -2909,8 +2913,9 @@ fn find_language<'a>(
 }
 fn lang_is_ja_zh_text(language: Option<&str>) -> bool {
     language.is_some_and(|lang| {
-        let lower = lang.to_ascii_lowercase();
-        lower.starts_with("ja") || lower.starts_with("zh")
+        let bytes = lang.as_bytes();
+        bytes.len() >= 2
+            && (bytes[..2].eq_ignore_ascii_case(b"ja") || bytes[..2].eq_ignore_ascii_case(b"zh"))
     })
 }
 fn lang_is_ja_zh(doc: Option<&wave_dom::Document>, node_id: Option<NodeId>) -> bool {
@@ -3784,6 +3789,7 @@ fn previous_is_word_boundary(input: &ShapeInput<'_>, start: usize) -> bool {
         .and_then(|prefix| prefix.chars().next_back())
         .map_or(!input.continues_word, |ch| !ch.is_alphanumeric())
 }
+#[inline]
 fn transform_text_for_style(text: &str, style: &BoxStyle, word_start: bool) -> Option<(String, Option<Vec<(u32, u32)>>)> {
     let uppercase = style.text_transform_uppercase();
     let lowercase = style.text_transform_lowercase();
@@ -3791,6 +3797,11 @@ fn transform_text_for_style(text: &str, style: &BoxStyle, word_start: bool) -> O
     if !uppercase && !lowercase && !capitalize {
         return None;
     }
+    transform_text_cold(text, uppercase, lowercase, capitalize, word_start)
+}
+#[cold]
+#[inline(never)]
+fn transform_text_cold(text: &str, uppercase: bool, lowercase: bool, capitalize: bool, word_start: bool) -> Option<(String, Option<Vec<(u32, u32)>>)> {
     let mut out = String::with_capacity(text.len());
     let mut map = Vec::with_capacity(text.len() + 1);
     let mut same_offsets = true;
@@ -4034,8 +4045,10 @@ fn shape_piece_with_font(input: &mut ShapeInput<'_>, start: usize, end: usize, t
         remap_glyph_clusters(&mut input.out.glyphs[glyph_start..], offset, map);
     }
     let run_end = input.out.runs.len();
-    for index in run_index..run_end {
-        let mut run = input.out.runs[index];
+    let ShapedBuffer { runs, glyphs, .. } = &mut *input.out;
+    let Some(records) = runs.get_mut(run_index..run_end) else { return };
+    for record in records {
+        let mut run = *record;
         if let Some(map) = cluster_map.as_deref() {
             let local_start = run.source_start.saturating_sub(offset);
             let local_end = run.source_end.saturating_sub(offset);
@@ -4049,21 +4062,22 @@ fn shape_piece_with_font(input: &mut ShapeInput<'_>, start: usize, end: usize, t
             let run_glyph_start = run.glyph_start as usize;
             let run_glyph_end = run_glyph_start
                 .saturating_add(run.glyph_len as usize)
-                .min(input.out.glyphs.len());
-            for i in run_glyph_start..run_glyph_end {
-                let glyph = &input.out.glyphs[i];
-                let cluster = usize::try_from(glyph.cluster).unwrap_or(usize::MAX);
-                let advance = if input.is_vertical { glyph.y_advance } else { glyph.x_advance };
-                if input.trim < end && cluster >= input.trim && cluster < end {
-                    let rel = u16::try_from(i - run_glyph_start).unwrap_or(u16::MAX);
-                    trailing_start = trailing_start.min(rel);
-                    trailing_len = trailing_len.saturating_add(1);
-                    *input.trailing += advance;
-                    trailing_width += advance;
+                .min(glyphs.len());
+            if let Some(slice) = glyphs.get(run_glyph_start..run_glyph_end) {
+                for (rel_idx, glyph) in slice.iter().enumerate() {
+                    let cluster = usize::try_from(glyph.cluster).unwrap_or(usize::MAX);
+                    let advance = if input.is_vertical { glyph.y_advance } else { glyph.x_advance };
+                    if input.trim < end && cluster >= input.trim && cluster < end {
+                        let rel = u16::try_from(rel_idx).unwrap_or(u16::MAX);
+                        trailing_start = trailing_start.min(rel);
+                        trailing_len = trailing_len.saturating_add(1);
+                        *input.trailing += advance;
+                        trailing_width += advance;
+                    }
                 }
             }
         }
-        if let Some(record) = input.out.runs.get_mut(index) { *record = run; }
+        *record = run;
         input.parts_pool.push(Part {
             run,
             node_id: input.node_id,
@@ -4996,6 +5010,8 @@ struct EllipsisShape {
     descent: f32,
     is_vertical: bool,
 }
+#[cold]
+#[inline(never)]
 fn shape_ellipsis(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, style: &BoxStyle) -> Option<EllipsisShape> {
     let fonts = &ctx.text.fonts;
     let resolved = resolve_style_font(fonts, style, Some('\u{2026}'));
@@ -5130,8 +5146,7 @@ fn emit_line_items(
     reset_trailing_line_ws_levels(&s.collapsed_buf, style.direction == Direction::Rtl, &s.line_ranges, &mut s.levels);
     visual_reorder_levels_into(&s.levels, &mut s.order);
     if s.edge_ranges.len() != s.items.len() {
-        let ranges = compute_edge_ranges(&s.items);
-        s.edge_ranges = ranges;
+        compute_edge_ranges(&s.items, &mut s.edge_ranges);
     }
     reorder_inline_edges_for_bidi(&s.items, &s.parts_pool, &s.visuals, &mut s.order, (plan.start, plan.end), &s.edge_ranges);
     if style.writing_mode == WritingMode::SidewaysLr { s.order.reverse(); }
@@ -5257,8 +5272,15 @@ fn mark_seen(s: &mut InlineScratch, node_id: NodeId) {
     }
 }
 
-fn compute_edge_ranges(items: &[Item]) -> Vec<(usize, usize)> {
-    let mut ranges = vec![(0, 0); items.len()];
+fn compute_edge_ranges(items: &[Item], ranges: &mut Vec<(usize, usize)>) {
+    ranges.clear();
+    ranges.resize(items.len(), (0, 0));
+    if !items
+        .iter()
+        .any(|item| matches!(item, Item::Edge(edge) if edge.node_id.is_some()))
+    {
+        return;
+    }
     let mut last_start: FxHashMap<NodeId, usize> = FxHashMap::default();
     for (idx, item) in items.iter().enumerate() {
         let Item::Edge(edge) = item else { continue };
@@ -5271,7 +5293,6 @@ fn compute_edge_ranges(items: &[Item]) -> Vec<(usize, usize)> {
         let Some(node) = edge.node_id else { continue };
         if edge.start { ranges[idx] = (idx, next_end.get(&node).copied().unwrap_or(items.len())); } else { next_end.insert(node, idx); }
     }
-    ranges
 }
 
 fn visual_content_item(items: &[Item], pool: &[Part], visual: Visual) -> Option<usize> {
@@ -5419,6 +5440,8 @@ fn reorder_small(items: &[Item], pool: &[Part], visuals: &[VisualItem], order: &
     }
 }
 
+#[cold]
+#[inline(never)]
 fn reorder_large(items: &[Item], pool: &[Part], visuals: &[VisualItem], order: &mut Vec<usize>, item_range: (usize, usize), edges: &[(usize, usize, usize, usize, usize, bool)]) {
     let (start, end) = item_range;
     let n_items = end.saturating_sub(start);
@@ -7808,7 +7831,8 @@ mod tests {
         for (items, visuals, order) in cases {
             let (mut old, mut new) = (order.clone(), order.clone());
             old_reorder(&items, &visuals, &mut old);
-            let ranges = compute_edge_ranges(&items);
+            let mut ranges = Vec::new();
+            compute_edge_ranges(&items, &mut ranges);
             reorder_inline_edges_for_bidi(&items, &[], &visuals, &mut new, (0, items.len()), &ranges);
             assert_eq!(new, old);
         }
