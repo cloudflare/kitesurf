@@ -15,6 +15,7 @@ pub(crate) use call::{
     replace_in_loop, revive_in_loop, reviver_needs_no_context, sort_in_loop, unwind_bound_chain,
     with_callback, with_microtask_drain,
 };
+pub(crate) use call::{fast_proxy_delete, fast_proxy_get, fast_proxy_has, fast_proxy_set};
 pub(crate) use call::instance::class_for_create;
 pub(crate) use call_cold::BOUND_CHUNK_FLAG;
 pub(crate) use call_cold::construct_value as construct_value_inner;

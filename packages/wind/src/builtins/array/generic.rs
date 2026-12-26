@@ -198,6 +198,17 @@ pub(crate) fn present_at(
     target: Value,
     index: u64,
 ) -> R<Option<Value>> {
+    if let Some(id) = target.as_object()
+        && vm.heap.kind_of(id) == ObjectKind::Proxy
+    {
+        vm.charge_work(ELEMENT_ACCESS_WORK)?;
+        let atom = index_atom(vm, index);
+        if !proxy::proxy_has(vm, host, id, atom)? {
+            return Ok(None);
+        }
+        vm.charge_work(ELEMENT_ACCESS_WORK)?;
+        return proxy::proxy_get(vm, host, id, atom, target).map(Some);
+    }
     if let Some(value) = own_element(vm, target, index) {
         vm.charge_work(2 * ELEMENT_ACCESS_WORK)?;
         return Ok(Some(value));
@@ -524,6 +535,13 @@ pub(super) fn put_at(
         return Err(err(ErrorKind::TypeError, "cannot set array element"));
     };
     let header = vm.heap.header(id);
+    if header.kind == ObjectKind::Proxy {
+        let atom = index_atom(vm, index);
+        if !proxy::proxy_set(vm, host, id, atom, value, target)? {
+            return Err(property_errors::refused_by_proxy(vm, "set", atom));
+        }
+        return Ok(());
+    }
     if matches!(
         header.kind,
         ObjectKind::Host | ObjectKind::TypedArray | ObjectKind::Arguments
@@ -637,6 +655,12 @@ pub(super) fn delete_at(
         return Ok(());
     }
     let atom = index_atom(vm, index);
+    if header.kind == ObjectKind::Proxy {
+        if !proxy::proxy_delete_property(vm, host, id, atom)? {
+            return Err(property_errors::not_deletable(vm, target, atom));
+        }
+        return Ok(());
+    }
     if matches!(header.kind, ObjectKind::Host | ObjectKind::Arguments)
         || is_proxy_header(header)
         || own_entry(vm, id, atom).is_some()

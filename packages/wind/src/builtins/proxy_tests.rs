@@ -499,3 +499,138 @@ fn proxy_dense_array_length_delete_and_reflect_set_preserve_invariants() {
         )
     );
 }
+
+#[test]
+fn proxied_array_methods_traps_order_and_errors() {
+    let source = r#"
+(() => {
+  const make = (init) => {
+    const ops = [];
+    const raw = init.slice();
+    const p = new Proxy(raw, {
+      get(t, k, r) { ops.push("G:" + String(k)); return Reflect.get(t, k, r); },
+      set(t, k, v, r) {
+        ops.push("S:" + String(k) + "=" + v); return Reflect.set(t, k, v, r);
+      },
+      has(t, k) { ops.push("H:" + String(k)); return Reflect.has(t, k); },
+      deleteProperty(t, k) {
+        ops.push("D:" + String(k)); return Reflect.deleteProperty(t, k);
+      },
+    });
+    return { raw, p, ops };
+  };
+  const name = (f) => { try { return String(f()) } catch (e) { return e.name } };
+  const out = [];
+  {
+    const { p, ops } = make([10, 20, 30, 20]);
+    out.push(p.indexOf(20) + "/" + p.lastIndexOf(20) + "/" + ops.join(","));
+  }
+  {
+    const { p, raw, ops } = make([1, 2, 3, 4]);
+    const rem = p.splice(1, 2, 9);
+    out.push(rem.join(",") + "/" + raw.join(",") + "/" + ops.join(","));
+  }
+  {
+    const { p, raw, ops } = make([2, 3]);
+    out.push(p.unshift(0, 1) + "/" + raw.join(",") + "/" + ops.join(","));
+  }
+  {
+    const { p, ops } = make([1, 2, 3]);
+    out.push(p.map(x => x * 10).join(",") + "/" + ops.join(","));
+  }
+  {
+    const { p } = make([1, 2, 3, 4]);
+    out.push(p.filter(x => x % 2 === 0).join(",") + "/" +
+      p.reduce((a, x) => a + x, 0));
+  }
+  {
+    const sparse = [];
+    for (let i = 0; i < 14; i++) if (i !== 5 && i !== 11) sparse[i] = i * 2;
+    const p = new Proxy(sparse, {
+      get: (t, k, r) => Reflect.get(t, k, r),
+      set: (t, k, v, r) => Reflect.set(t, k, v, r),
+      has: (t, k) => Reflect.has(t, k),
+      deleteProperty: (t, k) => Reflect.deleteProperty(t, k),
+    });
+    out.push(p.indexOf(24) + ":" + p.lastIndexOf(20) + ":" +
+      p.splice(9, 3).join(","));
+  }
+  {
+    const p = new Proxy([5, 6, 7, 8], {});
+    out.push(p.indexOf(6) + ":" + p.splice(1).join(","));
+  }
+  out.push(name(() => new Proxy([1, 2], { set: () => false }).push(3)));
+  out.push(name(() => new Proxy([1, 2], {
+    deleteProperty: () => false,
+  }).pop()));
+  out.push(name(() => new Proxy([1, 2], {
+    has() { throw new RangeError("x"); },
+  }).indexOf(1)));
+  {
+    const pMut = new Proxy([4, 6, 8], {
+      get(t, k, r) {
+        const v = Reflect.get(t, k, r);
+        t = k = r = null;
+        const a = [1, 2, 3];
+        return v;
+      },
+      has(t, k) {
+        t = k = null;
+        const a = [1, 2, 3];
+        return true;
+      },
+    });
+    out.push(Array.prototype.indexOf.call(pMut, 6));
+  }
+  return out.join("|");
+})()
+"#;
+    assert_eq!(
+        eval(source),
+        concat!(
+            "1/3/G:indexOf,G:length,H:0,G:0,H:1,G:1,G:lastIndexOf,G:length,H:3,G:3|",
+            "2,3/1,9,4/G:splice,G:length,G:constructor,H:1,G:1,H:2,G:2,H:3,G:3,",
+            "S:2=4,D:3,S:1=9,S:length=3|",
+            "4/0,1,2,3/G:unshift,G:length,H:1,G:1,S:3=3,H:0,G:0,S:2=2,S:0=0,",
+            "S:1=1,S:length=4|",
+            "10,20,30/G:map,G:length,G:constructor,H:0,G:0,H:1,G:1,H:2,G:2|",
+            "2,4/10|12:10:18,20,|1:6,7,8|TypeError|TypeError|RangeError|1"
+        )
+    );
+}
+
+#[test]
+fn fast_proxy_nested_revoked_and_deep_recursion() {
+    let source = r#"
+(() => {
+  const log = [];
+  const inner = new Proxy([7, 8], {
+    get(t, k, r) { log.push("ig:" + String(k)); return Reflect.get(t, k, r); },
+    has(t, k) { log.push("ih:" + String(k)); return Reflect.has(t, k); },
+  });
+  const outer = new Proxy(inner, {
+    get(t, k, r) { log.push("og:" + String(k)); return Reflect.get(t, k, r); },
+  });
+  const name = (f) => { try { return String(f()) } catch (e) { return e.name } };
+  const first = outer.indexOf(8);
+  const order = log.join(",");
+  let rev;
+  rev = Proxy.revocable([1, 2], {
+    get(t, k, r) { rev.revoke(); return Reflect.get(t, k, r); },
+  });
+  const revoked = name(() => rev.proxy.indexOf(2));
+  const rec = new Proxy({ a: 1 }, { get(t, k, r) { return r[k]; } });
+  const recursiveGet = name(() => rec.a);
+  const recHas = new Proxy([1, 2], { has(t, k) { return k in recHas; } });
+  const recursiveHas = name(() => recHas.indexOf(1));
+  return [first, order, revoked, recursiveGet, recursiveHas].join("|");
+})()
+"#;
+    assert_eq!(
+        eval(source),
+        concat!(
+            "1|og:indexOf,ig:indexOf,og:length,ig:length,ih:0,og:0,ig:0,",
+            "ih:1,og:1,ig:1|TypeError|RangeError|RangeError"
+        )
+    );
+}

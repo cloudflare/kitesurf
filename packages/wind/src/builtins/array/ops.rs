@@ -498,11 +498,9 @@ pub(super) fn index_of(
                 .map_or(Value::from_i32(-1), |i| index_key(u64::from(i))));
         }
         for index in from..len {
-            if !has_at(vm, host, this, index)? {
-                continue;
-            }
-            let value = get_at(vm, host, this, index)?;
-            if ops::strict_eq_value(vm, value, search) {
+            if let Some(value) = present_at(vm, host, this, index)?
+                && ops::strict_eq_value(vm, value, search)
+            {
                 return Ok(index_key(index));
             }
         }
@@ -548,11 +546,10 @@ pub(super) fn rindex(
         let mut cursor = start;
         while cursor >= 0 {
             let index = cursor as u64;
-            if has_at(vm, host, this, index)? {
-                let value = get_at(vm, host, this, index)?;
-                if ops::strict_eq_value(vm, value, search) {
-                    return Ok(index_key(index));
-                }
+            if let Some(value) = present_at(vm, host, this, index)?
+                && ops::strict_eq_value(vm, value, search)
+            {
+                return Ok(index_key(index));
             }
             cursor -= 1;
         }

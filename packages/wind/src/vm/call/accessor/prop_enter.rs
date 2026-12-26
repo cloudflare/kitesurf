@@ -135,11 +135,6 @@ pub(crate) fn enter_prop_set_fast(
     if vm.global_object == Some(id) {
         return PackedResume::NONE;
     }
-    let slot_aux = cache.slot_aux;
-    let aux = slot_aux as u32;
-    if !may_have_accessor(aux) && (aux & 0xFF) != IcKind::OwnAccessor as u32 {
-        return PackedResume::NONE;
-    }
     let Some(cells) = vm.heap.cells.get(id.raw() as usize..) else {
         return PackedResume::NONE;
     };
@@ -148,8 +143,20 @@ pub(crate) fn enter_prop_set_fast(
     };
     let word0 = g0[0];
     let kind = (g1[1] >> 16) & 0xFF;
+    let slot_aux = cache.slot_aux;
+    let aux = slot_aux as u32;
     if kind != ObjectKind::Ordinary as u64 {
-        return enter_prop_other(vm, cache, id, target_val, Some(value), NO_RESULT, resume_pc);
+        if kind == ObjectKind::Proxy as u64 {
+            return enter_proxy_set(vm, target_val, g1[0] as u32, cache.atom, value, resume_pc);
+        }
+        return if may_have_accessor(aux) || (aux & 0xFF) == IcKind::OwnAccessor as u32 {
+            enter_prop_other(vm, cache, id, target_val, Some(value), NO_RESULT, resume_pc)
+        } else {
+            PackedResume::NONE
+        };
+    }
+    if !may_have_accessor(aux) && (aux & 0xFF) != IcKind::OwnAccessor as u32 {
+        return PackedResume::NONE;
     }
     let shape = word0 as u32;
     let slot_or_pic = (slot_aux >> 32) as u32;
@@ -806,6 +813,69 @@ fn enter_proxy_get(
             data.handler,
             data.target,
             key_value,
+            proxy,
+        ];
+    }
+    PackedResume::some(Resume::at_code(vm, &frame, target.code))
+}
+
+#[inline(never)]
+fn enter_proxy_set(
+    vm: &mut Vm,
+    proxy: Value,
+    payload: u32,
+    atom: Atom,
+    value: Value,
+    resume_pc: u32,
+) -> PackedResume {
+    if is_private_atom(atom) {
+        return PackedResume::NONE;
+    }
+    let limit = vm.heap.call_limit();
+    let depth = vm.frames.len();
+    let Some(caller) = vm.frames.last() else {
+        return PackedResume::NONE;
+    };
+    if depth >= caller.call_depth(limit) {
+        return PackedResume::NONE;
+    }
+    let below = caller.reg_end() as usize;
+    let Some(&data) = vm.heap.proxies.get_raw(payload) else {
+        return PackedResume::NONE;
+    };
+    if data.revoked || !answers_itself(vm, data.target) {
+        return PackedResume::NONE;
+    }
+    let Some(Some(trap)) = plain_object::read_set_trap(vm, payload, data) else {
+        return PackedResume::NONE;
+    };
+    let Some(trap_id) = trap.as_object() else {
+        return PackedResume::NONE;
+    };
+    let Some(target) = find_plain(vm, trap_id) else {
+        return PackedResume::NONE;
+    };
+    let key_value = atom_key_value(vm, atom);
+    let base = below + NOTE;
+    if let Some(caller) = vm.frames.last_mut() {
+        caller.set_reg_end(base as u32);
+        caller.set_pc_with_upvals_len(resume_pc, super::super::super::slot::active_upvals_len());
+    }
+    let place = Place {
+        ret_dst: NO_RESULT,
+        flags: FRAME_IS_TRAP,
+        ..Place::new(base, 4)
+    };
+    let frame = start::push(vm, &target, place);
+    if let Some(slots) = vm.regs[below..].first_chunk_mut::<8>() {
+        *slots = [
+            data.target,
+            atom_note(atom),
+            value,
+            data.handler,
+            data.target,
+            key_value,
+            value,
             proxy,
         ];
     }

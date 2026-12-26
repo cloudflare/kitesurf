@@ -838,7 +838,6 @@ fn reflect_set(
         );
     }
     let direct = same_target
-        || (super::trap::defines_on(vm, receiver, id)
-            && super::super::property_cold::atom_index(vm, atom).is_none());
+        || (super::trap::defines_on(vm, receiver, id) && vm.atoms.index_of(atom).is_none());
     (direct && plain_object::assign(vm, id, atom, value)).then_some(Value::TRUE)
 }
