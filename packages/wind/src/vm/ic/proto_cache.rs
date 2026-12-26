@@ -78,6 +78,7 @@ pub(super) struct Key {
     /// A value held further up depends on every object below it, and those can be in any epoch
     /// bucket. Values on the first prototype use its own bucket, so unrelated writes spare them.
     above: bool,
+    missing: bool,
 }
 #[derive(Clone, Copy)]
 pub(super) struct Entry<T> {
@@ -126,6 +127,7 @@ impl Key {
         subject: 0,
         epoch: 0,
         above: false,
+        missing: false,
     };
 }
 impl Entry<Value> {
@@ -633,6 +635,22 @@ pub(crate) fn probe_or_search(vm: &mut Vm, start: ObjectId, atom: Atom) -> Value
         None => search_value(vm, start, atom),
     }
 }
+/// Checks whether `atom` exists on `start`'s prototype chain using `ProtoCache::entries`.
+/// Returns `None` on proxies, host objects, globals, or exotic names so callers bail out.
+#[inline(always)]
+pub(crate) fn probe_has_on_proto(vm: &mut Vm, start: ObjectId, atom: Atom) -> Option<bool> {
+    if let Some(entry) = probe_entry::<Value, ENTRIES>(vm, &vm.proto_cache.entries, start, atom) {
+        return Some(!entry.key.missing);
+    }
+    has_on_proto_miss(vm, start, atom)
+}
+
+#[inline(never)]
+fn has_on_proto_miss(vm: &mut Vm, start: ObjectId, atom: Atom) -> Option<bool> {
+    search_after_entries_miss(vm, start, atom)?;
+    probe_entry::<Value, ENTRIES>(vm, &vm.proto_cache.entries, start, atom)
+        .map(|entry| !entry.key.missing)
+}
 #[inline(never)]
 fn search_value(vm: &mut Vm, start: ObjectId, atom: Atom) -> Value {
     match search_after_entries_miss(vm, start, atom) {
@@ -674,6 +692,7 @@ fn search_after_entries_miss(vm: &mut Vm, start: ObjectId, atom: Atom) -> Option
         subject: subject(start.raw(), atom),
         epoch: epoch(vm, start, above),
         above,
+        missing: owner.is_none(),
     };
     let cache = &mut vm.proto_cache;
     match found {
