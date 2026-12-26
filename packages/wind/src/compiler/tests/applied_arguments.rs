@@ -723,3 +723,238 @@ fn a_long_sum_beside_the_call_does_not_exhaust_the_stack() {
         .expect("join");
     assert_eq!(result, ("30000".to_owned(), 0));
 }
+
+#[test]
+fn kept_arguments_for_of_fast_path_and_fallbacks() {
+    assert_eq!(
+        instructions("(function () { let s = 0; for (const x of arguments) s += x; return s })"),
+        [1, 0, 0]
+    );
+    let with_length = "(function () { for (const x of arguments) {} return arguments.length })";
+    assert_eq!(instructions(with_length), [1, 0, 0]);
+    assert_eq!(count_ext(with_length, ExtOp::GetArgumentsLength), 1);
+    assert_eq!(
+        instructions("(function (a) { a = 1; for (const x of arguments) {} })"),
+        [0, 0, 1]
+    );
+    assert_eq!(
+        instructions("(function () { { let arguments = [1]; for (const x of arguments) {} } })"),
+        [0, 0, 1]
+    );
+    assert_eq!(
+        instructions("(function () { for (const k in arguments) {} })"),
+        [0, 0, 1]
+    );
+    let sum4 =
+        "function f() { let s = 0; for (const x of arguments) s += x; return s } f(1, 2, 3, 4)";
+    assert_eq!(run(sum4), ("10".to_owned(), 0));
+    let sum9 = "function f() { let s = 0; for (const x of arguments) s += x; return s } \
+        f(1,2,3,4,5,6,7,8,9)";
+    assert_eq!(run(sum9), ("45".to_owned(), 1));
+    let script = r#"(() => {
+  const out = [];
+
+  function sum() {
+    let s = 0;
+    for (const x of arguments) s += x;
+    return s;
+  }
+  out.push([
+    sum(), sum(5), sum(1, 2, 3, 4), sum(1, 2, 3, 4, 5, 6, 7, 8),
+    sum(1, 2, 3, 4, 5, 6, 7, 8, 9, 10),
+  ].join(","));
+
+  function sumStrict() {
+    'use strict';
+    let s = 0;
+    for (const x of arguments) s += x;
+    return s + ":" + arguments[0];
+  }
+  out.push([
+    sumStrict(), sumStrict(3), sumStrict(1, 2, 3, 4),
+    sumStrict(1, 2, 3, 4, 5, 6, 7, 8, 9),
+  ].join(","));
+
+  function withLen() {
+    let s = arguments.length;
+    for (const x of arguments) s += x;
+    return s;
+  }
+  out.push(String(withLen(100, 100, 103)));
+
+  function withIdx() {
+    let s = arguments[1];
+    for (const x of arguments) s += x;
+    return s;
+  }
+  out.push(String(withIdx(3, 5, 9, 4)));
+
+  function withSymIter() {
+    let s = 0;
+    for (const x of arguments) s += x;
+    return typeof arguments[Symbol.iterator] + ":" + s;
+  }
+  function withSymIterStrict() {
+    'use strict';
+    let s = 0;
+    for (const x of arguments) s += x;
+    return typeof arguments[Symbol.iterator] + ":" + s;
+  }
+  out.push(withSymIter(1, 2, 3));
+  out.push(withSymIterStrict(1, 2, 3));
+
+  function withApply() {
+    let s = 0;
+    for (const x of arguments) s += x;
+    return Math.max.apply(null, arguments) + ":" + s;
+  }
+  out.push(withApply(13, -1, -2, -3));
+
+  function pairArgs() {
+    const vals = [];
+    for (const [a, b] of arguments) vals.push(a, b);
+    return vals.join(",");
+  }
+  out.push(pairArgs([3, 7]));
+
+  function rec(n) {
+    let s = 0;
+    for (const x of arguments) s += x;
+    if (n > 0) s += rec(n - 1);
+    return s;
+  }
+  out.push(String(rec(2, 2)));
+
+  function mappedClosure(a) {
+    const f = () => { a = 2; };
+    let s = 0;
+    for (const x of arguments) s += x;
+    f();
+    return s + "," + arguments[0];
+  }
+  out.push(mappedClosure(1, 10));
+
+  function shadowLet() {
+    {
+      let arguments = [9, 8];
+      const vals = [];
+      for (const x of arguments) vals.push(x);
+      return vals.join(",");
+    }
+  }
+  out.push(shadowLet(1, 2, 3));
+
+  function shadowTdz() {
+    try {
+      for (const arguments of arguments) {}
+      return "none";
+    } catch (e) {
+      return e.name;
+    }
+  }
+  out.push(shadowTdz(1, 2));
+
+  function arrowArgs() {
+    const f = () => {
+      const vals = [];
+      for (const x of arguments) vals.push(x);
+      return vals.join(",");
+    };
+    return f();
+  }
+  out.push(arrowArgs(4, 5));
+
+  function forInArgs() {
+    const keys = [];
+    for (const k in arguments) keys.push(k);
+    return keys.join(",");
+  }
+  out.push(forInArgs(10, 20));
+
+  const origArrayIter = Array.prototype[Symbol.iterator];
+  function patchedArrayIter() {
+    let s = 0;
+    for (const x of arguments) s += x;
+    return s;
+  }
+  let p1;
+  try {
+    Array.prototype[Symbol.iterator] = function () { return ["bad"][Symbol.iterator](); };
+    p1 = patchedArrayIter(1, 2, 3);
+  } finally {
+    Array.prototype[Symbol.iterator] = origArrayIter;
+  }
+  out.push(String(p1));
+
+  const iterProto = Object.getPrototypeOf([][Symbol.iterator]());
+  const origNext = iterProto.next;
+  function patchedNext() {
+    let s = 0;
+    for (const x of arguments) s += x;
+    return s;
+  }
+  let p2;
+  try {
+    let n = 0;
+    iterProto.next = function () {
+      return n++ < 3 ? { value: 20, done: false } : { value: undefined, done: true };
+    };
+    p2 = patchedNext(1, 2, 3);
+  } finally {
+    iterProto.next = origNext;
+  }
+  out.push(String(p2));
+
+  const origReturn = iterProto.return;
+  function breakClose() {
+    const vals = [];
+    let closed = 0;
+    try {
+      for (const x of arguments) {
+        vals.push(x);
+        if (x === 1) {
+          iterProto.return = function () { closed++; return { value: undefined, done: true }; };
+        }
+        if (x === 2) break;
+      }
+    } finally {
+      if (origReturn === undefined) delete iterProto.return;
+      else iterProto.return = origReturn;
+    }
+    return vals.join(",") + ":" + closed;
+  }
+  out.push(breakClose(1, 2, 3));
+
+  function throwClose() {
+    let closed = 0;
+    try {
+      try {
+        for (const x of arguments) {
+          if (x === 1) {
+            iterProto.return = function () { closed++; return { value: undefined, done: true }; };
+          }
+          if (x === 2) throw new RangeError("x");
+        }
+      } finally {
+        if (origReturn === undefined) delete iterProto.return;
+        else iterProto.return = origReturn;
+      }
+    } catch (e) {
+      return e.name + ":" + closed;
+    }
+    return "none";
+  }
+  out.push(throwClose(1, 2, 3));
+
+  return out.join(" | ");
+})()
+"#;
+    assert_eq!(
+        crate::eval_fresh(script).expect("kept arguments for-of"),
+        concat!(
+            "0,5,10,36,55 | 0:undefined,3:3,10:1,45:1 | 306 | 26 | function:6 | ",
+            "function:6 | 13:7 | 3,7 | 5 | 11,2 | 9,8 | ReferenceError | 4,5 | ",
+            "0,1 | 6 | 60 | 1,2:1 | RangeError:1"
+        )
+    );
+}

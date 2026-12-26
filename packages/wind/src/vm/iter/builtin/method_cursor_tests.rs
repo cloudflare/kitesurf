@@ -189,3 +189,104 @@ fn for_of_collection_method_cursors_and_guards() {
         "ReferenceError"
     );
 }
+
+#[test]
+fn cursor_steps_pair_pooling_tombstones_and_strings() {
+    let script = r#"(() => {
+  const out = [];
+  let emptyCount = 0;
+  for (const x of []) emptyCount++;
+  for (const x of new Map()) emptyCount++;
+  for (const x of new Set()) emptyCount++;
+  for (const x of "") emptyCount++;
+  out.push(String(emptyCount));
+
+  const map = new Map([["a", 1], ["b", 2], ["c", 3]]);
+  const pairStrings = [];
+  for (const p of map.entries()) {
+    pairStrings.push(p[0] + "!:" + p[1]);
+    p[0] = "z";
+    p[1] = 9;
+  }
+  const mapKeys = [];
+  for (const k of map.keys()) mapKeys.push(k);
+  out.push(pairStrings.join(",") + "/" + mapKeys.join(","));
+
+  const intMap = new Map([[1, 10], [2, 20]]);
+  const intPairs = [];
+  for (const p of intMap.entries()) {
+    p[1] += 1;
+    intPairs.push(p[0] + ":" + p[1]);
+  }
+  out.push(intPairs.join(",") + "/" + intMap.get(1));
+
+  const delMap = new Map([["a", 1], ["b", 2], ["c", 3]]);
+  const delKeys = [];
+  for (const k of delMap.keys()) {
+    delKeys.push(k);
+    if (k === "a") { delMap.delete("b"); delMap.delete("c"); delMap.set("d", 4); }
+    if (k === "d") delMap.set("e", 5);
+  }
+  out.push(delKeys.join(","));
+
+  const delSet = new Set([10, 20, 30]);
+  const delVals = [];
+  for (const v of delSet.values()) {
+    delVals.push(v);
+    if (v === 10) { delSet.delete(20); delSet.delete(30); delSet.add(40); }
+    if (v === 40) delSet.add(50);
+  }
+  out.push(delVals.join(","));
+
+  const entrySet = new Set(["x", "y"]);
+  const setEntries = [];
+  for (const p of entrySet.entries()) setEntries.push(p.join("="));
+  out.push(setEntries.join(","));
+
+  const grow = [10, 20];
+  const growKeys = [];
+  for (const k of grow.keys()) {
+    growKeys.push(k);
+    if (k === 0) grow.push(30, 40);
+  }
+  out.push(growKeys.join(","));
+
+  const holed = [10, , 30];
+  Array.prototype[1] = 20;
+  const holedEntries = [];
+  try {
+    for (const p of holed.entries()) holedEntries.push(p.join(":"));
+  } finally {
+    delete Array.prototype[1];
+  }
+  out.push(holedEntries.join(","));
+
+  function codes(s) {
+    const vals = [];
+    for (const ch of s) vals.push(ch.codePointAt(0));
+    return vals.join(",");
+  }
+  let rope = "ab";
+  for (let i = 0; i < 4; i++) rope += "cd";
+  const strings = [
+    codes("hi!"),
+    codes("caf\u00e9"),
+    codes("a\uD83D\uDE00b"),
+    codes("\uD800x"),
+    codes(rope),
+  ];
+  out.push(strings.join(";"));
+
+  return out.join(" | ");
+})()
+"#;
+    assert_eq!(
+        eval_fresh(script).expect("pair pooling tombstones strings"),
+        concat!(
+            "0 | a!:1,b!:2,c!:3/a,b,c | 1:11,2:21/10 | a,d,e | 10,40,50 | ",
+            "x=x,y=y | 0,1,2,3 | 0:10,1:20,2:30 | ",
+            "104,105,33;99,97,102,233;97,128512,98;55296,120;",
+            "97,98,99,100,99,100,99,100,99,100"
+        )
+    );
+}

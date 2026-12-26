@@ -5,8 +5,9 @@
 //! In-loop `ArrayIterator` step for dense local fixed-length `TypedArray`s.
 //! Falls back to `exec_ext` on detach, resize, external buffers, or bad iterator state.
 
-use crate::heap::ObjectKind;
-use crate::value::{ObjectId, Value};
+use crate::error::JsError;
+use crate::heap::{ElementsKind, ObjHeader, ObjectKind};
+use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{Vm, sign_extend_24};
 
 #[inline(always)]
@@ -114,6 +115,195 @@ pub(super) fn step(
             base_delta
         }
     }
+}
+
+fn typed_elem_size(kind: u8) -> usize {
+    match kind {
+        crate::realm::TYPED_INT8
+        | crate::realm::TYPED_UINT8
+        | crate::realm::TYPED_UINT8_CLAMPED => 1,
+        crate::realm::TYPED_INT16 | crate::realm::TYPED_UINT16 => 2,
+        crate::realm::TYPED_INT32 | crate::realm::TYPED_UINT32 | crate::realm::TYPED_FLOAT32 => 4,
+        _ => 8,
+    }
+}
+
+fn i32_elements_from(len: usize, mut read: impl FnMut(usize) -> i32) -> ElementsKind {
+    if len <= 3 {
+        let mut data = [0i32; 3];
+        for (i, slot) in data.iter_mut().take(len).enumerate() {
+            *slot = read(i);
+        }
+        return ElementsKind::InlineI32 {
+            len: len as u8,
+            data,
+        };
+    }
+    ElementsKind::PackedI32((0..len).map(read).collect())
+}
+
+fn u32_typed_elements(bytes: &[u8], len: usize) -> ElementsKind {
+    let mut ints = Vec::new();
+    if len > 3 {
+        ints.reserve_exact(len);
+    }
+    let mut inline = [0i32; 3];
+    for (i, c) in bytes.chunks_exact(4).take(len).enumerate() {
+        let value = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+        if value > i32::MAX as u32 {
+            let mut floats = Vec::with_capacity(len);
+            if len <= 3 {
+                floats.extend(inline[..i].iter().map(|&v| f64::from(v)));
+            } else {
+                floats.extend(ints.into_iter().map(f64::from));
+            }
+            floats.push(f64::from(value));
+            floats.extend(
+                bytes.chunks_exact(4).take(len).skip(i + 1).map(|rest| {
+                    f64::from(u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]))
+                }),
+            );
+            return ElementsKind::PackedF64(floats);
+        }
+        if len <= 3 {
+            inline[i] = value as i32;
+        } else {
+            ints.push(value as i32);
+        }
+    }
+    if len <= 3 {
+        ElementsKind::InlineI32 {
+            len: len as u8,
+            data: inline,
+        }
+    } else {
+        ElementsKind::PackedI32(ints)
+    }
+}
+
+fn dense_typed_elements(bytes: &[u8], kind: u8, len: usize) -> ElementsKind {
+    if len == 0 {
+        return ElementsKind::Empty;
+    }
+    match kind {
+        crate::realm::TYPED_UINT8 | crate::realm::TYPED_UINT8_CLAMPED => {
+            i32_elements_from(len, |i| i32::from(bytes[i]))
+        }
+        crate::realm::TYPED_INT8 => i32_elements_from(len, |i| i32::from(bytes[i] as i8)),
+        crate::realm::TYPED_INT16 => i32_elements_from(len, |i| {
+            let off = i * 2;
+            i32::from(i16::from_le_bytes([bytes[off], bytes[off + 1]]))
+        }),
+        crate::realm::TYPED_UINT16 => i32_elements_from(len, |i| {
+            let off = i * 2;
+            i32::from(u16::from_le_bytes([bytes[off], bytes[off + 1]]))
+        }),
+        crate::realm::TYPED_INT32 => i32_elements_from(len, |i| {
+            let off = i * 4;
+            i32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+        }),
+        crate::realm::TYPED_UINT32 => u32_typed_elements(bytes, len),
+        crate::realm::TYPED_FLOAT32 => {
+            let data = bytes
+                .chunks_exact(4)
+                .take(len)
+                .map(|c| f64::from(f32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+                .collect();
+            ElementsKind::PackedF64(data)
+        }
+        crate::realm::TYPED_FLOAT64 => {
+            let data = bytes
+                .chunks_exact(8)
+                .take(len)
+                .map(|c| f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+                .collect();
+            ElementsKind::PackedF64(data)
+        }
+        _ => ElementsKind::Empty,
+    }
+}
+
+/// Copies a dense plain typed array into a new array without per-element property reads.
+/// Returns `None` for detached, subarray, resizable, external, or BigInt views.
+pub(in crate::vm::iter) fn clone_plain_typed(
+    vm: &mut Vm,
+    header: ObjHeader,
+) -> Result<Option<Value>, JsError> {
+    let plain = header.shape == ShapeId::EMPTY
+        && vm.intrinsics.typed_array_protos.contains(&header.proto)
+        && super::super::builtin::typed_array_is_intact(vm);
+    let fast = (header.payload >> 32) as u32;
+    if !plain || fast == 0 {
+        return Ok(None);
+    }
+    let kind = (fast & 0xF) as u8;
+    if kind > crate::realm::TYPED_FLOAT64 {
+        return Ok(None);
+    }
+    let elem_size = typed_elem_size(kind);
+    let Some(bytes) = vm.heap.array_buffers.bytes_raw(fast >> 4) else {
+        return Ok(None);
+    };
+    let len = bytes.len() / elem_size;
+    if len >= 16_384 {
+        return Ok(None);
+    }
+    super::super::charge_dense_spread(vm, len)?;
+    let Some(bytes) = vm.heap.array_buffers.bytes_raw(fast >> 4) else {
+        return Ok(None);
+    };
+    let elem_kind = dense_typed_elements(bytes, kind, len);
+    Ok(Some(super::super::new_array(vm, elem_kind)))
+}
+
+fn try_flatten_dense_typed(vm: &mut Vm, fast: u32, out: &mut Vec<Value>) -> Result<bool, JsError> {
+    let kind = (fast & 0xF) as u8;
+    let Some(bytes) = vm.heap.array_buffers.bytes_raw(fast >> 4) else {
+        return Ok(false);
+    };
+    let len = bytes.len() / typed_elem_size(kind);
+    super::super::iter_gen::reserve_spread(out, len)?;
+    super::super::charge_dense_spread(vm, len)?;
+    let Some(bytes) = vm.heap.array_buffers.bytes_raw(fast >> 4) else {
+        return Ok(false);
+    };
+    for i in 0..len {
+        if let Some(value) = read_dense_typed_elem(bytes, kind, i) {
+            out.push(value);
+        }
+    }
+    Ok(true)
+}
+
+/// Appends a plain typed array's elements directly without per-element property reads.
+/// Falls back to the slow get loop for views that need detached or subarray checks.
+pub(in crate::vm::iter) fn flatten_plain_typed(
+    vm: &mut Vm,
+    id: ObjectId,
+    out: &mut Vec<Value>,
+) -> Result<bool, JsError> {
+    let header = vm.heap.header(id);
+    let plain = header.shape == ShapeId::EMPTY
+        && vm.intrinsics.typed_array_protos.contains(&header.proto)
+        && super::super::builtin::typed_array_is_intact(vm);
+    let fast = (header.payload >> 32) as u32;
+    if plain
+        && fast != 0
+        && (fast & 0xF) as u8 <= crate::realm::TYPED_FLOAT64
+        && try_flatten_dense_typed(vm, fast, out)?
+    {
+        return Ok(true);
+    }
+    let Some(len) = super::super::iter_gen::plain_typed_len(vm, id) else {
+        return Ok(false);
+    };
+    super::super::iter_gen::reserve_spread(out, len as usize)?;
+    super::super::charge_dense_spread(vm, len as usize)?;
+    for i in 0..len {
+        let item = crate::vm::typed_array_get(vm, id, i).unwrap_or(Value::UNDEFINED);
+        super::super::iter_gen::push_rooted(vm, out, item);
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -277,6 +467,93 @@ mod tests {
         assert_eq!(
             eval_fresh(script).expect("break detach"),
             "4032|1,2,TypeError"
+        );
+    }
+
+    #[test]
+    fn dense_typed_array_spread_and_from_match_v8() {
+        let script = r#"(() => {
+  function show(v) {
+    return Object.is(v, -0) ? "-0" : String(v);
+  }
+  function shape(ta) {
+    const a = [...ta].map(show);
+    const b = Array.from(ta).map(show);
+    const c = [9, ...ta, 8].map(show);
+    if (a.join(",") !== b.join(",")) throw new Error("spread/from mismatch");
+    if (c.join(",") !== ["9", ...a, "8"].join(",")) throw new Error("prefix mismatch");
+    return a.join(",");
+  }
+  const out = [];
+  out.push(shape(new Uint8Array(0)));
+  out.push(shape(new Uint8Array([7])));
+  out.push(shape(new Uint8Array([1, 2, 255])));
+  out.push(shape(new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 255])));
+  out.push(shape(new Uint8ClampedArray([0, 128, 255, 4])));
+  out.push(shape(new Int8Array([-128, -1, 0, 127])));
+  out.push(shape(new Int16Array([-32768, 0, 32767, 5])));
+  out.push(shape(new Uint16Array([0, 65535, 1, 2])));
+  out.push(shape(new Int32Array([-2147483648, 0, 2147483647, -7])));
+  out.push(shape(new Uint32Array([0, 1, 2, 3])));
+  out.push(shape(new Uint32Array([0, 2147483647, 2147483648, 4294967295])));
+  out.push(shape(new Float32Array([-0, 1.5, NaN, Infinity])));
+  out.push(shape(new Float64Array([-0, -1.25, NaN, -Infinity])));
+  out.push(shape(new BigInt64Array([-2n, 3n])));
+  out.push(shape(new Uint16Array([10, 20, 30, 40]).subarray(1, 3)));
+
+  out.push(String(Math.max(...new Uint8Array([4, 9, 2]))));
+
+  const extra = new Uint8Array([4, 5, 6, 7]);
+  extra.extra = 99;
+  out.push([...extra].join(","));
+
+  const own = new Uint8Array([1, 2]);
+  own[Symbol.iterator] = function* () { yield 77; };
+  out.push([...own].join(",") + "/" + Array.from(own).join(","));
+
+  const detached = new Uint8Array(new ArrayBuffer(4));
+  detached.buffer.transfer();
+  let det;
+  try {
+    det = [...detached].join(",");
+  } catch (e) {
+    det = e.name;
+  }
+  out.push(det);
+
+  const rb = new ArrayBuffer(4, { maxByteLength: 8 });
+  const rv = new Uint8Array(rb);
+  rv.set([1, 2, 3, 4]);
+  rb.resize(2);
+  out.push([...rv].join(","));
+
+  const taProto = Object.getPrototypeOf(Uint8Array.prototype);
+  const origIter = taProto[Symbol.iterator];
+  let patched;
+  try {
+    taProto[Symbol.iterator] = function* () { yield 88; };
+    const pa = [...new Uint8Array([1, 2])].join(",");
+    const pb = Array.from(new Uint8Array([1, 2])).join(",");
+    if (pa !== pb) throw new Error("patched mismatch");
+    patched = pa;
+  } finally {
+    taProto[Symbol.iterator] = origIter;
+  }
+  out.push(patched);
+
+  return out.join(" | ");
+})()
+"#;
+        assert_eq!(
+            eval_fresh(script).expect("dense typed array spread and from"),
+            concat!(
+                " | 7 | 1,2,255 | 0,1,2,3,4,5,6,7,8,9,10,255 | 0,128,255,4 | ",
+                "-128,-1,0,127 | -32768,0,32767,5 | 0,65535,1,2 | ",
+                "-2147483648,0,2147483647,-7 | 0,1,2,3 | ",
+                "0,2147483647,2147483648,4294967295 | -0,1.5,NaN,Infinity | ",
+                "-0,-1.25,NaN,-Infinity | -2,3 | 20,30 | 9 | 4,5,6,7 | ",
+                "77/77 | TypeError | 1,2 | 88"
+            )
         );
     }
 }

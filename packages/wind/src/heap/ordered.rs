@@ -512,13 +512,12 @@ impl<E: Entry> OrderedTable<E> {
             return self.next_live_cold(cursor);
         }
         let start = (*cursor as usize).max(self.first as usize);
-        if let Some(&entry) = self.entries.get(start)
-            && !entry.key().is_empty()
-        {
+        let &entry = self.entries.get(start)?;
+        if !entry.key().is_empty() {
             *cursor = (start + 1) as u64;
             return Some(entry);
         }
-        self.next_live_scan(start, cursor)
+        self.next_live_scan(start + 1, cursor)
     }
 
     #[cold]

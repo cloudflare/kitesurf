@@ -26,6 +26,17 @@ pub(super) fn iterator_op(
         iter: base + usize::from(args.arg0 >> 8),
     };
     if op == ExtOp::IterOpen {
+        if args.payload >> 24 == 4 {
+            if read_reg(vm, base, args.reg0()).is_undefined()
+                && let Some(frame) = vm.frames.last().copied()
+            {
+                match crate::vm::arguments::create(vm, host, base, frame, 0) {
+                    Ok(value) => set_dest(vm, base + usize::from(args.reg0()), value),
+                    Err(error) => return error_outcome(vm, instr_pc, error),
+                }
+            }
+            return ExtOutcome::Continue;
+        }
         if args.payload >> 24 != 0 {
             return ExtOutcome::Continue;
         }

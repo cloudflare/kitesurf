@@ -36,7 +36,7 @@ fn range_error() -> JsError {
 }
 
 /// Reserves room for `added` values, failing as an array that is too long would.
-fn reserve_spread(out: &mut Vec<Value>, added: usize) -> Result<(), JsError> {
+pub(super) fn reserve_spread(out: &mut Vec<Value>, added: usize) -> Result<(), JsError> {
     let Some(total) = out.len().checked_add(added) else {
         return Err(range_error());
     };
@@ -56,7 +56,7 @@ pub(crate) fn charge_dense_spread(vm: &mut Vm, len: usize) -> Result<(), JsError
     Ok(())
 }
 
-fn push_rooted(vm: &mut Vm, out: &mut Vec<Value>, value: Value) {
+pub(super) fn push_rooted(vm: &mut Vm, out: &mut Vec<Value>, value: Value) {
     if value.is_gc_managed() {
         vm.root_temp(value);
     }
@@ -383,7 +383,7 @@ fn iterator_target_len(vm: &mut Vm, target: ObjectId) -> Option<u32> {
 }
 
 /// The length of a typed array that still iterates the built-in way, when it can be read.
-fn plain_typed_len(vm: &mut Vm, target: ObjectId) -> Option<u32> {
+pub(super) fn plain_typed_len(vm: &mut Vm, target: ObjectId) -> Option<u32> {
     if !builtin::plain_typed_array(vm, target) {
         return None;
     }
@@ -489,18 +489,7 @@ fn flatten_plain(
             Ok(true)
         }
         ObjectKind::Map => flatten_plain_map(vm, host, id, root_items, out),
-        ObjectKind::TypedArray => {
-            let Some(len) = plain_typed_len(vm, id) else {
-                return Ok(false);
-            };
-            reserve_spread(out, len as usize)?;
-            charge_dense_spread(vm, len as usize)?;
-            for i in 0..len {
-                let item = property::typed_array_get(vm, id, i).unwrap_or(Value::UNDEFINED);
-                push_rooted(vm, out, item);
-            }
-            Ok(true)
-        }
+        ObjectKind::TypedArray => super::resume::typed_array::flatten_plain_typed(vm, id, out),
         ObjectKind::Ordinary => {
             if let Some((target, kind, index)) = plain_array_iterator(vm, id) {
                 return flatten_array_iterator(vm, id, target, kind, index, root_items, out);
@@ -581,6 +570,11 @@ pub(crate) fn collect_plain(
                 }
                 let rx_iter = crate::builtins::regexp::collect_match_all_iter(vm, host, id)?;
                 if rx_iter.is_some() { return Ok(rx_iter); }
+            }
+            ObjectKind::TypedArray => {
+                if let Some(array) = super::resume::typed_array::clone_plain_typed(vm, header)? {
+                    return Ok(Some(array));
+                }
             }
             ObjectKind::Generator => {
                 if let Some(next) = builtin::plain_generator_next(vm, id) {

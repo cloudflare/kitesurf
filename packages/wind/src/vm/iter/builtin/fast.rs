@@ -42,7 +42,7 @@ pub(super) fn is_sloppy_arguments_shape(vm: &Vm, shape_id: ShapeId) -> bool {
 fn open_method_fast(
     vm: &mut Vm,
     source: Value,
-    header: ObjHeader,
+    header: &ObjHeader,
     mode: u8,
 ) -> Option<(Value, Value)> {
     let kind = header.kind;
@@ -89,7 +89,7 @@ fn open_other_fast(
     vm: &mut Vm,
     id: ObjectId,
     source: Value,
-    header: ObjHeader,
+    header: &ObjHeader,
 ) -> Option<(Value, Value)> {
     match header.kind {
         ObjectKind::Generator => Some((source, plain_generator_next_header(vm, header)?)),
@@ -128,7 +128,7 @@ fn open_ordinary_fast(
     vm: &mut Vm,
     id: ObjectId,
     source: Value,
-    header: ObjHeader,
+    header: &ObjHeader,
 ) -> Option<(Value, Value)> {
     if Some(header.shape) == vm.intrinsics.array_iterator_shape
         && header.proto == vm.intrinsics.array_iterator.proto
@@ -203,14 +203,17 @@ pub(in crate::vm) fn open_array_fast(
     let mode = (payload >> 24) as u8;
     let source = pin.reg(usize::from(arg0 as u8));
     let Some(id) = source.as_object() else {
+        if mode == KEPT_ARGS_TAG {
+            return open_kept_arguments_fast(vm, pin, source, arg0, payload);
+        }
         if mode != 0 {
             return None;
         }
         return open_string_cursor(vm, pin, source, arg0, payload);
     };
     let header = vm.heap.header(id);
-    let (iter, next) = if mode != 0 {
-        open_method_fast(vm, source, header, mode)?
+    let (iter, next) = if mode != 0 && mode != KEPT_ARGS_TAG {
+        open_method_fast(vm, source, &header, mode)?
     } else if header.kind == ObjectKind::Array {
         if header.shape != ShapeId::DENSE_ARRAY
             || header.proto != vm.intrinsics.array_proto
@@ -220,12 +223,31 @@ pub(in crate::vm) fn open_array_fast(
         }
         (Value::from_i32(0), source)
     } else {
-        open_other_fast(vm, id, source, header)?
+        open_other_fast(vm, id, source, &header)?
     };
     let iter_slot = usize::from(arg0 >> 8);
     let step = NonZeroI32::new(2 + crate::vm::sign_extend_24(payload) as i32)?;
     pin.set_reg(iter_slot, iter);
     pin.set_reg(iter_slot + 1, next);
+    Some(step)
+}
+
+#[inline(never)]
+fn open_kept_arguments_fast(
+    vm: &mut Vm,
+    pin: Pin,
+    source: Value,
+    arg0: u16,
+    payload: u32,
+) -> Option<NonZeroI32> {
+    if !source.is_undefined() || !is_intact(vm) {
+        return None;
+    }
+    let argc = vm.frames.last()?.argc();
+    let step = NonZeroI32::new(2 + crate::vm::sign_extend_24(payload) as i32)?;
+    let iter_slot = usize::from(arg0 >> 8);
+    pin.set_reg(iter_slot, encode_tagged_cursor(KEPT_ARGS_TAG, 0));
+    pin.set_reg(iter_slot + 1, Value::from_i32(i32::from(argc)));
     Some(step)
 }
 
@@ -242,7 +264,9 @@ fn open_string_cursor(
     if !string_is_intact(vm) {
         return None;
     }
-    vm.heap.strings.flatten(id);
+    if vm.heap.strings.text(id).is_none() {
+        vm.heap.strings.flatten(id);
+    }
     let iter_slot = usize::from(arg0 >> 8);
     let step = NonZeroI32::new(2 + crate::vm::sign_extend_24(payload) as i32)?;
     pin.set_reg(iter_slot, Value::from_i32(0));
@@ -376,13 +400,17 @@ pub(in crate::vm) fn skip_close_array_fast(
         } else {
             is_intact(vm)
         }
-    } else if decode_tagged_cursor(raw).is_some() {
-        match source.as_object().map(|id| vm.heap.kind_of(id)) {
-            Some(ObjectKind::Map) => map_is_intact(vm),
-            Some(ObjectKind::Set) => set_is_intact(vm),
-            Some(ObjectKind::Array) => is_intact(vm),
-            Some(ObjectKind::Ordinary) => is_intact(vm),
-            _ => false,
+    } else if let Some((tag, _)) = decode_tagged_cursor(raw) {
+        if tag == KEPT_ARGS_TAG {
+            is_intact(vm)
+        } else {
+            match source.as_object().map(|id| vm.heap.kind_of(id)) {
+                Some(ObjectKind::Map) => map_is_intact(vm),
+                Some(ObjectKind::Set) => set_is_intact(vm),
+                Some(ObjectKind::Array) => is_intact(vm),
+                Some(ObjectKind::Ordinary) => is_intact(vm),
+                _ => false,
+            }
         }
     } else {
         false
@@ -409,157 +437,144 @@ pub(super) fn step_map_cursor(
     })
 }
 
-/// Steps a register-backed `Map`, `Set`, or `arguments` cursor from `step_object_iter`.
-/// Returns `-1` for any other receiver so `exec_ext` handles it.
+/// Steps a register-backed `Map`, `Set`, array method, or `arguments` cursor from
+/// `step_array_iter`. Returns `None` for receivers that `exec_ext` has to handle.
 #[inline(never)]
-pub(in crate::vm::iter) fn step_cursor_iter(
+fn step_cursor_iter(
     vm: &mut Vm,
-    base: usize,
-    iter: usize,
-    arg0: u16,
+    pin: Pin,
+    word: u32,
     payload: u32,
-    source: Value,
     raw: u32,
-) -> i32 {
-    let tag = (raw >> 28) as u8;
-    let mut cursor = u64::from(raw & CURSOR_MASK);
-    let Some(id) = source.as_object() else {
-        return -1;
-    };
-    let val_slot = base + usize::from(arg0 as u8);
+) -> Option<NonZeroI32> {
+    let arg0 = decode_bx(word);
+    let iter_reg = usize::from(arg0 >> 8);
+    let val_reg = usize::from(arg0 as u8);
     let base_delta = 2 + crate::vm::sign_extend_24(payload) as i32;
-    if base_delta <= 0 || iter + 2 >= vm.regs.len() || val_slot >= vm.regs.len() {
-        return -1;
+    let tag = (raw >> 28) as u8;
+    let cursor_u32 = raw & CURSOR_MASK;
+    let source = pin.reg(iter_reg + 1);
+    if tag == KEPT_ARGS_TAG {
+        let argc = source.as_i32_unchecked() as u32;
+        if cursor_u32 >= argc {
+            pin.set_reg(val_reg, Value::UNDEFINED);
+            pin.set_reg(iter_reg + 2, Value::TRUE);
+            return NonZeroI32::new(base_delta);
+        }
+        let next = !((u32::from(KEPT_ARGS_TAG) << 28) | (cursor_u32 + 1)) as i32;
+        pin.set_reg(iter_reg, Value::from_i32(next));
+        pin.set_reg(val_reg, pin.reg(1 + cursor_u32 as usize));
+        return NonZeroI32::new(base_delta + ((payload >> 24) & 1) as i32);
     }
+    let id = source.as_object()?;
     let (kind, obj_payload) = vm.heap.kind_payload_of(id);
     match kind {
         ObjectKind::Set => {
+            let mut cursor = u64::from(cursor_u32);
             let item = collections::keyed::next_entry::<Value>(vm, obj_payload, &mut cursor);
-            if tag != 0 && cursor >= u64::from(CURSOR_MASK) {
-                return -1;
+            if cursor > u64::from(CURSOR_MASK) {
+                return None;
             }
-            let skip = ((payload >> 24) & 1) as i32 * i32::from(item.is_some());
-            let step = base_delta + skip;
-            if step <= 0 {
-                return -1;
+            let next = Value::from_i32(!(((u32::from(tag) << 28) | (cursor as u32)) as i32));
+            if let Some(v) = item {
+                let value = if tag == 3 { pair_array(vm, v, v) } else { v };
+                pin.set_reg(iter_reg, next);
+                pin.set_reg(val_reg, value);
+                NonZeroI32::new(base_delta + ((payload >> 24) & 1) as i32)
+            } else {
+                pin.set_reg(iter_reg, next);
+                pin.set_reg(val_reg, Value::UNDEFINED);
+                pin.set_reg(iter_reg + 2, Value::TRUE);
+                NonZeroI32::new(base_delta)
             }
-            vm.regs[iter] = encode_tagged_cursor(tag, cursor);
-            let value = match item {
-                Some(v) if tag == 3 => pair_array(vm, v, v),
-                Some(v) => v,
-                None => Value::UNDEFINED,
-            };
-            vm.regs[val_slot] = value;
-            if item.is_none() {
-                vm.regs[iter + 2] = Value::TRUE;
-            }
-            step
         }
         ObjectKind::Map => {
+            let mut cursor = u64::from(cursor_u32);
             let entry =
                 collections::keyed::next_entry::<(Value, Value)>(vm, obj_payload, &mut cursor);
-            if tag != 0 && cursor >= u64::from(CURSOR_MASK) {
-                return -1;
+            if cursor > u64::from(CURSOR_MASK) {
+                return None;
             }
-            vm.regs[iter] = encode_tagged_cursor(tag, cursor);
+            let next = Value::from_i32(!(((u32::from(tag) << 28) | (cursor as u32)) as i32));
             if let Some((k, v)) = entry {
-                let item = match tag {
+                let value = match tag {
                     1 => k,
                     2 => v,
                     _ => pair_array(vm, k, v),
                 };
-                vm.regs[val_slot] = item;
-                base_delta + ((payload >> 24) & 1) as i32
+                pin.set_reg(iter_reg, next);
+                pin.set_reg(val_reg, value);
+                NonZeroI32::new(base_delta + ((payload >> 24) & 1) as i32)
             } else {
-                vm.regs[val_slot] = Value::UNDEFINED;
-                vm.regs[iter + 2] = Value::TRUE;
-                base_delta
+                pin.set_reg(iter_reg, next);
+                pin.set_reg(val_reg, Value::UNDEFINED);
+                pin.set_reg(iter_reg + 2, Value::TRUE);
+                NonZeroI32::new(base_delta)
             }
         }
         ObjectKind::Array => {
-            step_array_method_cursor(vm, id, iter, val_slot, base_delta, payload, tag, cursor)
+            let (word0, word1, _) = vm.heap.array_header_words(id)?;
+            if ShapeId(word0 as u32) != ShapeId::DENSE_ARRAY || cursor_u32 >= CURSOR_MASK {
+                return None;
+            }
+            let elements =
+                ElementsId::from_raw(word1 as u32).and_then(|eid| vm.heap.elements.get(eid));
+            if matches!(elements, Some(ElementsKind::Sparse(_))) {
+                return None;
+            }
+            let len = elements.map_or(0, ElementsKind::len);
+            if cursor_u32 >= len {
+                pin.set_reg(val_reg, Value::UNDEFINED);
+                pin.set_reg(iter_reg + 2, Value::TRUE);
+                return NonZeroI32::new(base_delta);
+            }
+            let value = if tag == 1 {
+                Value::from_i32(cursor_u32 as i32)
+            } else if tag == 3 {
+                let elem = elements.and_then(|k| k.get(cursor_u32))?;
+                if elem.is_empty() {
+                    return None;
+                }
+                pair_array(vm, Value::from_i32(cursor_u32 as i32), elem)
+            } else {
+                return None;
+            };
+            let next = !((u32::from(tag) << 28) | (cursor_u32 + 1)) as i32;
+            pin.set_reg(iter_reg, Value::from_i32(next));
+            pin.set_reg(val_reg, value);
+            NonZeroI32::new(base_delta + ((payload >> 24) & 1) as i32)
         }
-        ObjectKind::Ordinary if tag == 0 => {
-            step_arguments_cursor(vm, id, iter, val_slot, base_delta, payload, cursor)
-        }
-        _ => -1,
+        ObjectKind::Ordinary if tag == 0 => step_arguments_cursor(
+            vm, pin, id, iter_reg, val_reg, base_delta, payload, cursor_u32,
+        ),
+        _ => None,
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn step_array_method_cursor(
-    vm: &mut Vm,
-    id: ObjectId,
-    iter: usize,
-    val_slot: usize,
-    base_delta: i32,
-    payload: u32,
-    tag: u8,
-    cursor: u64,
-) -> i32 {
-    let header = vm.heap.header(id);
-    if header.shape != ShapeId::DENSE_ARRAY
-        || cursor >= u64::from(CURSOR_MASK)
-        || (tag != 1 && tag != 3)
-    {
-        return -1;
-    }
-    let elements = match header.elements {
-        Some(eid) => vm.heap.elements.get(eid),
-        None => None,
-    };
-    let len = match elements {
-        Some(ElementsKind::Sparse(_)) => return -1,
-        Some(kind) => u64::from(kind.len()),
-        None => 0,
-    };
-    if cursor >= len {
-        vm.regs[val_slot] = Value::UNDEFINED;
-        vm.regs[iter + 2] = Value::TRUE;
-        return base_delta;
-    }
-    let step = base_delta + ((payload >> 24) & 1) as i32;
-    if step <= 0 {
-        return -1;
-    }
-    let value = if tag == 1 {
-        Value::from_number(cursor as f64)
-    } else {
-        let Some(elem) = elements.and_then(|kind| kind.get(cursor as u32)) else {
-            return -1;
-        };
-        if elem.is_empty() {
-            return -1;
-        }
-        pair_array(vm, Value::from_number(cursor as f64), elem)
-    };
-    vm.regs[iter] = encode_tagged_cursor(tag, cursor + 1);
-    vm.regs[val_slot] = value;
-    step
-}
-
-#[inline(never)]
 fn step_arguments_cursor(
     vm: &mut Vm,
+    pin: Pin,
     id: ObjectId,
-    iter: usize,
-    val_slot: usize,
+    iter_reg: usize,
+    val_reg: usize,
     base_delta: i32,
     payload: u32,
-    cursor: u64,
-) -> i32 {
+    cursor: u32,
+) -> Option<NonZeroI32> {
+    if cursor >= CURSOR_MASK {
+        return None;
+    }
     let header = vm.heap.header(id);
     if header.inline_cap < 3 || !is_sloppy_arguments_shape(vm, header.shape) {
-        return -1;
+        return None;
     }
-    let Some(len) = vm.heap.inline_value(id, 0).as_i32().filter(|&n| n >= 0) else {
-        return -1;
-    };
-    if cursor >= len as u64 {
-        vm.regs[val_slot] = Value::UNDEFINED;
-        vm.regs[iter + 2] = Value::TRUE;
-        return base_delta;
+    let len = vm.heap.inline_value(id, 0).as_i32().filter(|&n| n >= 0)?;
+    if cursor >= len as u32 {
+        pin.set_reg(val_reg, Value::UNDEFINED);
+        pin.set_reg(iter_reg + 2, Value::TRUE);
+        return NonZeroI32::new(base_delta);
     }
     let idx = cursor as usize;
     let elements = match header.elements {
@@ -576,12 +591,10 @@ fn step_arguments_cursor(
         Some(ElementsKind::InlineValue(v)) => (idx == 0).then_some(*v),
         _ => None,
     };
-    let Some(value) = value else {
-        return -1;
-    };
-    vm.regs[iter] = encode_collection_cursor(cursor + 1);
-    vm.regs[val_slot] = value;
-    base_delta + ((payload >> 24) & 1) as i32
+    let value = value?;
+    pin.set_reg(iter_reg, encode_collection_cursor(u64::from(cursor) + 1));
+    pin.set_reg(val_reg, value);
+    NonZeroI32::new(base_delta + ((payload >> 24) & 1) as i32)
 }
 
 /// Steps a loop over a string by one character, kept apart from the path of arrays.
@@ -598,6 +611,21 @@ fn step_string_cursor(
     let iter_reg = usize::from(arg0 >> 8);
     let val_reg = usize::from(arg0 as u8);
     let base_delta = 2 + crate::vm::sign_extend_24(payload) as i32;
+    if let Some(crate::string::Text::Latin1(bytes)) = vm.heap.strings.text(id) {
+        match bytes.get(pos as usize) {
+            Some(&b) if b < 128 => {
+                pin.set_reg(iter_reg, Value::from_i32(pos + 1));
+                pin.set_reg(val_reg, Value::from_string(StringId(u32::from(b) + 1)));
+                return NonZeroI32::new(base_delta + ((payload >> 24) & 1) as i32);
+            }
+            None => {
+                pin.set_reg(val_reg, Value::UNDEFINED);
+                pin.set_reg(iter_reg + 2, Value::TRUE);
+                return NonZeroI32::new(base_delta);
+            }
+            _ => {}
+        }
+    }
     let Some((piece, next)) = vm.heap.strings.next_code_point(id, pos as u32) else {
         pin.set_reg(val_reg, Value::UNDEFINED);
         pin.set_reg(iter_reg + 2, Value::TRUE);
@@ -654,9 +682,9 @@ pub(in crate::vm) fn step_array_iter(
     payload: u32,
     iter_val: Value,
 ) -> Option<NonZeroI32> {
-    let pos = iter_val.as_i32()?;
+    let pos = iter_val.as_i32_unchecked();
     if pos < 0 {
-        return None;
+        return step_cursor_iter(vm, pin, word, payload, (!pos) as u32);
     }
     let arg0 = decode_bx(word);
     let iter_reg = usize::from(arg0 >> 8);
