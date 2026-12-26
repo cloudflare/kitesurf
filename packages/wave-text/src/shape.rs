@@ -4,11 +4,11 @@
 
 //! HarfRust shaping with flat glyph storage and a bounded word cache.
 
-use std::collections::VecDeque;
 use std::mem::size_of;
 
 use crate::ascii_shape::{pair_at, AsciiKey, AsciiTable, ASCII_MAX, ASCII_MIN, PAIR_NEW, PAIR_SLOW};
 use crate::bidi_segment::grapheme_boundaries;
+use crate::set_assoc_cache::SetAssocCache;
 use harfrust::{
     shape, Buffer, Direction, Feature, Font, GlyphInfo, GlyphPosition, Language, ShapeOptions,
     ShapePlan, ShaperFont, Tag,
@@ -407,8 +407,7 @@ fn reserve_glyphs(glyphs: &mut Vec<ShapedGlyph>, extra: usize) {
 
 #[derive(Debug)]
 struct WordShapeCache {
-    entries: FxHashMap<WordShapeKey, WordShapeEntry>,
-    order: VecDeque<WordShapeKey>,
+    entries: SetAssocCache<WordShapeEntry>,
     word_buf: String,
     glyph_buf: Vec<CompactGlyph>,
     full_glyphs: Vec<ShapedGlyph>,
@@ -420,8 +419,7 @@ struct WordShapeCache {
 impl WordShapeCache {
     fn new(max_entries: usize) -> Self {
         Self {
-            entries: FxHashMap::default(),
-            order: VecDeque::new(),
+            entries: SetAssocCache::new(max_entries),
             word_buf: String::new(),
             glyph_buf: Vec::new(),
             full_glyphs: Vec::new(),
@@ -429,13 +427,6 @@ impl WordShapeCache {
             hits: 0,
             misses: 0,
         }
-    }
-
-    #[inline]
-    fn word_matches(&self, entry: WordShapeEntry, text: &str) -> bool {
-        let start = entry.word_start as usize;
-        let end = start + entry.word_len();
-        self.word_buf.as_bytes().get(start..end) == Some(text.as_bytes())
     }
 
     /// Append the word's glyphs to `out`, scaled and shifted by the run offset. Cached sizes
@@ -522,21 +513,23 @@ impl WordShapeCache {
 
     #[inline]
     fn lookup(
-        &self,
+        &mut self,
         key: WordShapeKey,
         params: &ShapeRunParams<'_>,
         variation: u64,
     ) -> Option<WordShapeEntry> {
-        let entry = *self.entries.get(&key)?;
-        if entry.font_id != params.font_id
-            || entry.font_generation != params.font_generation
-            || entry.flags() != word_shape_flags(params)
-            || entry.variation_key != variation
-            || !self.word_matches(entry, params.text)
-        {
-            return None;
-        }
-        Some(entry)
+        let flags = word_shape_flags(params);
+        let word_buf = &self.word_buf;
+        let text = params.text;
+        self.entries.get(key, |entry| {
+            let start = entry.word_start as usize;
+            let end = start + entry.word_len();
+            entry.font_id == params.font_id
+                && entry.font_generation == params.font_generation
+                && entry.flags() == flags
+                && entry.variation_key == variation
+                && word_buf.as_bytes().get(start..end) == Some(text.as_bytes())
+        })
     }
 
     fn insert(
@@ -558,7 +551,6 @@ impl WordShapeCache {
             || self.glyph_buf.len() + self.full_glyphs.len() + glyphs.len() > glyph_cap
         {
             self.entries.clear();
-            self.order.clear();
             self.word_buf.clear();
             self.glyph_buf.clear();
             self.full_glyphs.clear();
@@ -591,18 +583,7 @@ impl WordShapeCache {
             advance,
             packed,
         };
-        if let std::collections::hash_map::Entry::Occupied(mut occupied) = self.entries.entry(key) {
-            occupied.insert(entry);
-            return;
-        }
-        while self.entries.len() >= self.max_entries {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            self.entries.remove(&oldest);
-        }
         self.entries.insert(key, entry);
-        self.order.push_back(key);
     }
 
     /// Give back the room that nothing uses. A long page fills the cache several times, and after
@@ -617,16 +598,10 @@ impl WordShapeCache {
         if self.word_buf.capacity() > self.word_buf.len() * 2 {
             self.word_buf.shrink_to_fit();
         }
-        if self.entries.capacity() > self.entries.len() * 4 {
-            self.entries.shrink_to_fit();
-            self.order.shrink_to_fit();
-        }
     }
 
     fn clear(&mut self) {
-        self.entries = FxHashMap::default();
-        self.order.clear();
-        self.order.shrink_to_fit();
+        self.entries.clear();
         self.word_buf = String::new();
         self.glyph_buf = Vec::new();
         self.full_glyphs = Vec::new();
@@ -665,7 +640,7 @@ impl WordAdvanceEntry {
 
 #[derive(Debug)]
 struct WordAdvanceCache {
-    entries: FxHashMap<WordShapeKey, WordAdvanceEntry>,
+    entries: SetAssocCache<WordAdvanceEntry>,
     word_buf: String,
     hits: u64,
     misses: u64,
@@ -674,7 +649,7 @@ struct WordAdvanceCache {
 impl WordAdvanceCache {
     fn new() -> Self {
         Self {
-            entries: FxHashMap::default(),
+            entries: SetAssocCache::new(ADVANCE_CACHE_MAX_ENTRIES),
             word_buf: String::new(),
             hits: 0,
             misses: 0,
@@ -682,29 +657,25 @@ impl WordAdvanceCache {
     }
 
     #[inline]
-    fn word_matches(&self, entry: WordAdvanceEntry, text: &str) -> bool {
-        let start = entry.word_start as usize;
-        let end = start + entry.word_len();
-        self.word_buf.as_bytes().get(start..end) == Some(text.as_bytes())
-    }
-
-    #[inline]
     fn lookup(
-        &self,
+        &mut self,
         key: WordShapeKey,
         params: &ShapeRunParams<'_>,
         trim_local_offset: usize,
         variation: u64,
     ) -> Option<(f32, f32)> {
-        let entry = *self.entries.get(&key)?;
-        if entry.font_id != params.font_id
-            || entry.font_generation != params.font_generation
-            || entry.flags() != word_shape_flags(params)
-            || entry.variation_key != variation
-            || !self.word_matches(entry, params.text)
-        {
-            return None;
-        }
+        let flags = word_shape_flags(params);
+        let word_buf = &self.word_buf;
+        let text = params.text;
+        let entry = self.entries.get(key, |entry| {
+            let start = entry.word_start as usize;
+            let end = start + entry.word_len();
+            entry.font_id == params.font_id
+                && entry.font_generation == params.font_generation
+                && entry.flags() == flags
+                && entry.variation_key == variation
+                && word_buf.as_bytes().get(start..end) == Some(text.as_bytes())
+        })?;
         if trim_local_offset >= params.text.len() {
             return Some((entry.unit_advance, 0.0));
         }
@@ -728,9 +699,7 @@ impl WordAdvanceCache {
             return;
         };
         let trim_len = u16::try_from(trim_local_offset).unwrap_or(u16::MAX);
-        if self.entries.len() >= ADVANCE_CACHE_MAX_ENTRIES
-            || self.word_buf.len() + word.len() > ADVANCE_CACHE_WORD_BUF_MAX_BYTES
-        {
+        if self.word_buf.len() + word.len() > ADVANCE_CACHE_WORD_BUF_MAX_BYTES {
             self.clear();
         }
         let word_start = u32::try_from(self.word_buf.len()).unwrap_or(u32::MAX);
@@ -750,7 +719,7 @@ impl WordAdvanceCache {
     }
 
     fn clear(&mut self) {
-        self.entries = FxHashMap::default();
+        self.entries.clear();
         self.word_buf = String::new();
     }
 
@@ -758,9 +727,6 @@ impl WordAdvanceCache {
     fn release_spare(&mut self) {
         if self.word_buf.capacity() > self.word_buf.len() * 2 {
             self.word_buf.shrink_to_fit();
-        }
-        if self.entries.capacity() > self.entries.len() * 4 {
-            self.entries.shrink_to_fit();
         }
     }
 }
@@ -4110,6 +4076,32 @@ mod tests {
             assert_eq!(got.x_offset.to_bits(), (want.x_offset * 10.0).to_bits());
             assert_eq!(got.y_offset.to_bits(), (want.y_offset * 10.0).to_bits());
         }
+    }
+
+    #[test]
+    fn word_cache_glyph_pool_stays_bounded() {
+        let neg_zero = f32::from_bits(0x8000_0000);
+        let mut cache = WordShapeCache::new(1);
+        let glyphs: Vec<ShapedGlyph> = (0..16)
+            .map(|cluster| ShapedGlyph {
+                glyph_id: 36,
+                cluster,
+                x_advance: 0.5,
+                y_advance: 0.0,
+                x_offset: 0.0,
+                y_offset: neg_zero,
+                flags: 0,
+            })
+            .collect();
+        let p = params("ab");
+        for key in 0..100u64 {
+            cache.insert(key, &p, &glyphs, 4.0, 0);
+        }
+        assert!(cache.entries.len() <= 1);
+        assert!(cache.glyph_buf.len() <= 1024);
+        assert!(cache.full_glyphs.is_empty());
+        assert!(cache.word_buf.len() <= 1024);
+        assert!(cache.lookup(99, &p, 0).is_some());
     }
 
     fn assert_buffer_bit_equal(got: &ShapedBuffer, expected: &ShapedBuffer, context: &str) {

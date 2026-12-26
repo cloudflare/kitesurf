@@ -12,6 +12,7 @@ pub mod eviction;
 pub mod first_letter;
 pub mod font_choice;
 pub mod fonts;
+mod set_assoc_cache;
 pub mod shape;
 
 use std::mem::size_of;
