@@ -5,7 +5,7 @@
 //! Calls that stay in the interpreter loop. Each looks the callee up once and hands the loop
 //! what it found, because a short function costs less than finding its parts again.
 
-use crate::builtins::function::{BOUND_CELLS, FLAG_BOUND};
+use crate::builtins::function::{FLAG_BOUND, FLAG_BOUND_ARGS};
 use crate::compiler::bytecode::Entry;
 use crate::heap::{ElementsKind, FLAG_CTOR, ObjectKind};
 use crate::value::{ChunkId, ElementsId, ObjectId, ShapeId, Value};
@@ -100,7 +100,12 @@ pub(crate) fn push_closure_fast<const METHOD: bool>(
         if marks & FLAG_CTOR != 0 {
             return FastCall::Other(0);
         }
-        return match push_bound_fast(vm, index, caller_base, a, argc, resume_pc).into_option() {
+        let resumed = if marks & FLAG_BOUND_ARGS != 0 {
+            push_bound_args(vm, index, caller_base, a, argc, resume_pc)
+        } else {
+            push_bound_fast(vm, index, caller_base, a, argc, resume_pc)
+        };
+        return match resumed.into_option() {
             Some(resume) => FastCall::Pushed(resume),
             None => FastCall::Other(0),
         };
@@ -225,16 +230,11 @@ fn push_fn_call_fast_body(vm: &mut Vm, target_raw: u32, payload: u64, site: u64)
 }
 
 #[inline(always)]
-pub(super) fn resolve_bound_target(vm: &mut Vm, index: u32) -> Option<(Target, Value)> {
-    let data = vm.heap.closures.get_raw(index)?;
-    let target_id = data.env?;
-    let this = match data.home {
-        Some(object) => Value::from_object(object),
-        None => {
-            let upvals = vm.heap.upval_lists.slice(data.upvalues);
-            vm.heap.upvalues.get_raw(upvals.get(1)?.raw())?.value
-        }
-    };
+pub(super) fn resolve_bound_callee(
+    vm: &mut Vm,
+    target_id: ObjectId,
+    this: Value,
+) -> Option<(Target, Value)> {
     let (target_index, chunk, marks) = closure_parts(vm, target_id)?;
     if marks & (FLAG_CTOR | FLAG_BOUND) != 0 {
         return None;
@@ -248,7 +248,7 @@ pub(super) fn resolve_bound_target(vm: &mut Vm, index: u32) -> Option<(Target, V
 }
 
 /// Enters a bound plain closure with no bound arguments without leaving `run_u32`.
-/// Bound-argument calls split out so zero-arg calls keep a minimal frame.
+/// Callers dispatch `FLAG_BOUND_ARGS` straight to `push_bound_args`, keeping this frame tiny.
 #[inline(never)]
 fn push_bound_fast(
     vm: &mut Vm,
@@ -258,22 +258,26 @@ fn push_bound_fast(
     argc: u8,
     resume_pc: u32,
 ) -> PackedResume {
-    let Some(data) = vm.heap.closures.get_raw(index) else {
+    let Some(data) = vm.heap.closures.get_raw(index).copied() else {
         return PackedResume::NONE;
     };
-    let Some(own) = vm
-        .heap
-        .upval_lists
-        .slice(data.upvalues)
-        .len()
-        .checked_sub(BOUND_CELLS)
-    else {
+    let Some(target_id) = data.env else {
         return PackedResume::NONE;
     };
-    if own > 0 {
-        return push_bound_args(vm, index, caller_base, a, argc, resume_pc, own);
-    }
-    let Some((target, this)) = resolve_bound_target(vm, index) else {
+    let this = match data.home {
+        Some(object) => Value::from_object(object),
+        None => {
+            let upvals = vm.heap.upval_lists.slice_small(data.upvalues);
+            let Some(&cell) = upvals.get(1) else {
+                return PackedResume::NONE;
+            };
+            let Some(upval) = vm.heap.upvalues.get_raw(cell.raw()) else {
+                return PackedResume::NONE;
+            };
+            upval.value
+        }
+    };
+    let Some((target, this)) = resolve_bound_callee(vm, target_id, this) else {
         return PackedResume::NONE;
     };
     let base = caller_base + usize::from(a) + 1;
@@ -308,6 +312,7 @@ pub(super) enum ApplyArgs {
     Zero,
     One(Value),
     Two(Value, Value),
+    Three(Value, Value, Value),
     More(ElementsId, usize),
 }
 
@@ -318,6 +323,7 @@ impl ApplyArgs {
             Self::Zero => 0,
             Self::One(_) => 1,
             Self::Two(_, _) => 2,
+            Self::Three(..) => 3,
             Self::More(_, count) => count,
         }
     }
@@ -479,6 +485,11 @@ pub(super) fn read_apply_args(vm: &Vm, list: Value) -> Option<ApplyArgs> {
             [] => Some(ApplyArgs::Zero),
             &[a] => Some(ApplyArgs::One(Value::from_i32(a))),
             &[a, b] => Some(ApplyArgs::Two(Value::from_i32(a), Value::from_i32(b))),
+            &[a, b, c] => Some(ApplyArgs::Three(
+                Value::from_i32(a),
+                Value::from_i32(b),
+                Value::from_i32(c),
+            )),
             _ if items.len() <= MAX_APPLY_ARGS => Some(ApplyArgs::More(elements, items.len())),
             _ => None,
         },
@@ -486,6 +497,11 @@ pub(super) fn read_apply_args(vm: &Vm, list: Value) -> Option<ApplyArgs> {
             [] => Some(ApplyArgs::Zero),
             &[a] => Some(ApplyArgs::One(Value::from_f64(a))),
             &[a, b] => Some(ApplyArgs::Two(Value::from_f64(a), Value::from_f64(b))),
+            &[a, b, c] => Some(ApplyArgs::Three(
+                Value::from_f64(a),
+                Value::from_f64(b),
+                Value::from_f64(c),
+            )),
             _ if items.len() <= MAX_APPLY_ARGS => Some(ApplyArgs::More(elements, items.len())),
             _ => None,
         },
@@ -493,6 +509,9 @@ pub(super) fn read_apply_args(vm: &Vm, list: Value) -> Option<ApplyArgs> {
             [] => Some(ApplyArgs::Zero),
             &[a] if !a.is_empty() => Some(ApplyArgs::One(a)),
             &[a, b] if !a.is_empty() && !b.is_empty() => Some(ApplyArgs::Two(a, b)),
+            &[a, b, c] if !a.is_empty() && !b.is_empty() && !c.is_empty() => {
+                Some(ApplyArgs::Three(a, b, c))
+            }
             _ if items.len() <= MAX_APPLY_ARGS && !items.iter().any(|v| v.is_empty()) => {
                 Some(ApplyArgs::More(elements, items.len()))
             }
@@ -504,6 +523,11 @@ pub(super) fn read_apply_args(vm: &Vm, list: Value) -> Option<ApplyArgs> {
                 [] => Some(ApplyArgs::Zero),
                 &[a] => Some(ApplyArgs::One(Value::from_i32(a))),
                 &[a, b] => Some(ApplyArgs::Two(Value::from_i32(a), Value::from_i32(b))),
+                &[a, b, c] => Some(ApplyArgs::Three(
+                    Value::from_i32(a),
+                    Value::from_i32(b),
+                    Value::from_i32(c),
+                )),
                 _ => Some(ApplyArgs::More(elements, items.len())),
             }
         }
@@ -520,6 +544,13 @@ pub(super) fn write_apply_args(vm: &mut Vm, first: usize, args: ApplyArgs) {
         ApplyArgs::Two(v0, v1) => {
             vm.regs[first] = v0;
             vm.regs[first + 1] = v1;
+        }
+        ApplyArgs::Three(v0, v1, v2) => {
+            if let Some(dst) = vm.regs.get_mut(first..first + 3) {
+                dst[0] = v0;
+                dst[1] = v1;
+                dst[2] = v2;
+            }
         }
         ApplyArgs::More(elements, count) => copy_apply_more(vm, elements, first, count),
     }
@@ -1142,5 +1173,45 @@ mod tests {
                 .expect("after eviction"),
             "12"
         );
+    }
+
+    #[test]
+    fn bound_calls_with_args_and_three_arg_apply_fast_paths() {
+        check(&[
+            (
+                "function sloppy(a, b, c, d) { return [this === globalThis, a, b, c, d].join(','); }
+                 function strict(a, b, c, d) { 'use strict'; return [String(this), a, b, c, d].join(','); }
+                 const obj = { tag: 'o' };
+                 function tagFn(a, b, c) { 'use strict'; return [this && this.tag, a, b, c].join(','); }
+                 const h = [1, , 3];
+                 class Box { constructor(a, b, c) { this.s = a + b + c; } }
+                 [
+                   sloppy.bind(null)(1, 2, 3, 4),
+                   strict.bind(null)(1, 2, 3, 4),
+                   strict.bind(42, 1)(2, 3, 4),
+                   strict.bind(null, 1, 2)(),
+                   strict.bind(null, 1, 2)(3),
+                   strict.bind(null, 1, 2)(3, 4),
+                   strict.bind(null, 1, 2)(3, 4, 5),
+                   strict.bind(null, 1, 2, 3)(4),
+                   tagFn.bind(obj, 'x', 'y')('z'),
+                   strict.apply(null, [1, 2, 3]),
+                   tagFn.apply(obj, [1.5, 2.5, 3.5]),
+                   strict.apply(null, ['a', 'b', 'c']),
+                   strict.apply(null, h),
+                   Reflect.construct(Box, [10, 20, 30]).s,
+                 ].join('|')",
+                "true,1,2,3,4|null,1,2,3,4|42,1,2,3,4|null,1,2,,|null,1,2,3,|null,1,2,3,4|null,1,2,3,4|null,1,2,3,4|o,x,y,z|null,1,2,3,|o,1.5,2.5,3.5|null,a,b,c,|null,1,,3,|60",
+            ),
+            (
+                "function f(a, b, c) { 'use strict'; return [a, b, c].join(','); }
+                 const h = [1, , 3];
+                 Array.prototype[1] = 99;
+                 let out;
+                 try { out = f.apply(null, h); } finally { delete Array.prototype[1]; }
+                 out",
+                "1,99,3",
+            ),
+        ]);
     }
 }

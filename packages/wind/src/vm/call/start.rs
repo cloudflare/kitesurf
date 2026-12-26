@@ -15,7 +15,7 @@ use crate::value::{ChunkId, ObjectId, Value};
 use super::super::Vm;
 use super::super::dispatch_cold::Resume;
 use super::super::frame::{CallFrame, FRAME_IS_CONSTRUCT, FRAME_IS_STRICT};
-use super::enter::resolve_bound_target;
+use super::enter::resolve_bound_callee;
 use super::leave::PackedResume;
 
 /// Registers added at once when the stack of registers is full. All but one of many calls then
@@ -80,7 +80,7 @@ pub(crate) fn closure_parts(vm: &Vm, callee: ObjectId) -> Option<(u32, ChunkId, 
 }
 
 /// Enters a bound plain closure with 1 or 2 bound arguments without leaving `run_u32`.
-/// Writes receiver and shifted arguments after `push` so `regs_limit` is respected.
+/// Called directly on `FLAG_BOUND_ARGS`, loading `ClosureData` and its upvalue slice once.
 #[inline(never)]
 pub(super) fn push_bound_args(
     vm: &mut Vm,
@@ -89,37 +89,51 @@ pub(super) fn push_bound_args(
     a: u8,
     argc: u8,
     resume_pc: u32,
-    own: usize,
 ) -> PackedResume {
-    if own > 2 {
-        return PackedResume::NONE;
-    }
-    let Some(data) = vm.heap.closures.get_raw(index) else {
+    let Some(data) = vm.heap.closures.get_raw(index).copied() else {
         return PackedResume::NONE;
     };
-    let upvalues = vm.heap.upval_lists.slice(data.upvalues);
-    let Some(b0) = vm
-        .heap
+    let Some(target_id) = data.env else {
+        return PackedResume::NONE;
+    };
+    let Some(own) = data
         .upvalues
-        .get_raw(upvalues[BOUND_CELLS].raw())
-        .map(|upval| upval.value)
+        .small_len()
+        .and_then(|len| len.checked_sub(BOUND_CELLS))
     else {
         return PackedResume::NONE;
     };
-    let b1 = if own == 2 {
-        let Some(b1) = vm
-            .heap
-            .upvalues
-            .get_raw(upvalues[BOUND_CELLS + 1].raw())
-            .map(|upval| upval.value)
-        else {
-            return PackedResume::NONE;
-        };
-        b1
-    } else {
-        Value::UNDEFINED
+    if own == 0 || own > 2 {
+        return PackedResume::NONE;
+    }
+    let upvalues = vm.heap.upval_lists.slice_small(data.upvalues);
+    let (this_cell, c0, c1) = match (own, upvalues) {
+        (1, &[_, this_cell, c0]) => (this_cell, c0, None),
+        (2, &[_, this_cell, c0, c1]) => (this_cell, c0, Some(c1)),
+        _ => return PackedResume::NONE,
     };
-    let Some((target, this)) = resolve_bound_target(vm, index) else {
+    let this = match data.home {
+        Some(object) => Value::from_object(object),
+        None => {
+            let Some(upval) = vm.heap.upvalues.get_raw(this_cell.raw()) else {
+                return PackedResume::NONE;
+            };
+            upval.value
+        }
+    };
+    let Some(b0) = vm.heap.upvalues.get_raw(c0.raw()).map(|u| u.value) else {
+        return PackedResume::NONE;
+    };
+    let b1 = match c1 {
+        Some(c1) => {
+            let Some(b1) = vm.heap.upvalues.get_raw(c1.raw()).map(|u| u.value) else {
+                return PackedResume::NONE;
+            };
+            b1
+        }
+        None => Value::UNDEFINED,
+    };
+    let Some((target, this)) = resolve_bound_callee(vm, target_id, this) else {
         return PackedResume::NONE;
     };
     let base = caller_base + usize::from(a) + 1;
@@ -132,22 +146,23 @@ pub(super) fn push_bound_args(
         ..Place::new(base, own + argc)
     };
     let frame = push(vm, &target, place);
-    vm.regs[base] = this;
-    let given = base + 1;
-    match argc {
-        0 => {}
-        1 => vm.regs[given + own] = vm.regs[given],
-        2 => {
-            let a0 = vm.regs[given];
-            let a1 = vm.regs[given + 1];
-            vm.regs[given + own] = a0;
-            vm.regs[given + own + 1] = a1;
+    if let Some(dst) = vm.regs.get_mut(base..base + 1 + own + argc) {
+        dst[0] = this;
+        match argc {
+            0 => {}
+            1 => dst[1 + own] = dst[1],
+            2 => {
+                let a0 = dst[1];
+                let a1 = dst[2];
+                dst[1 + own] = a0;
+                dst[1 + own + 1] = a1;
+            }
+            _ => dst.copy_within(1..1 + argc, 1 + own),
         }
-        _ => vm.regs.copy_within(given..given + argc, given + own),
-    }
-    vm.regs[given] = b0;
-    if own == 2 {
-        vm.regs[given + 1] = b1;
+        dst[1] = b0;
+        if own == 2 {
+            dst[2] = b1;
+        }
     }
     PackedResume::some(Resume::at_code(vm, &frame, target.code))
 }

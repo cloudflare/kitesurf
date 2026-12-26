@@ -40,6 +40,14 @@ impl UpvalListId {
         debug_assert!(idx <= (u32::MAX >> 3));
         Self(NonZeroU32::new((idx << 3) | kind).expect("kind is nonzero"))
     }
+
+    /// Returns `Some(1..=5)` for slab-backed lists and `None` for empty or large lists.
+    /// Lets bound-call fast paths check capture counts with zero heap loads or `large_box` calls.
+    #[inline(always)]
+    pub(crate) const fn small_len(self) -> Option<usize> {
+        let kind = self.0.get() & KIND_MASK;
+        if kind <= 5 { Some(kind as usize) } else { None }
+    }
 }
 
 /// Owns every live closure's upvalue slice in 256-byte chunks (1..=5) or exact boxes (6+).
@@ -206,6 +214,21 @@ impl UpvalSlab {
         let slot = self.large.len() as u32;
         self.large.push(Some(boxed));
         UpvalListId::pack(KIND_LARGE, slot)
+    }
+
+    /// Reads a 1..=5 upvalue slice directly when the caller already verified `len <= 5`.
+    /// Avoids emitting a `large_box` fallback call in bound-call hot paths.
+    #[inline(always)]
+    pub(crate) fn slice_small(&self, id: UpvalListId) -> &[UpvalId] {
+        let raw = id.0.get();
+        let len = (raw & KIND_MASK) as usize;
+        let idx = (raw >> 3) as usize;
+        let off = idx & CHUNK_MASK;
+        self.chunks
+            .get(idx >> CHUNK_SHIFT)
+            .and_then(Option::as_deref)
+            .and_then(|chunk| chunk.get(off..off + len))
+            .unwrap_or(&[])
     }
 
     #[inline(always)]
@@ -389,6 +412,7 @@ mod tests {
         let l6 = slab.alloc_slice(&vals[..6]);
         let l9 = slab.alloc_slice(&vals[..9]);
         assert_eq!(slab.slice(empty), &[]);
+        assert_eq!(empty.small_len(), None);
         for (id, len) in [
             (l1, 1),
             (l2, 2),
@@ -400,6 +424,12 @@ mod tests {
         ] {
             assert_eq!(slab.slice(id), &vals[..len]);
         }
+        for (id, len) in [(l1, 1), (l2, 2), (l3, 3), (l4, 4), (l5, 5)] {
+            assert_eq!(id.small_len(), Some(len));
+            assert_eq!(slab.slice_small(id), &vals[..len]);
+        }
+        assert_eq!(l6.small_len(), None);
+        assert_eq!(l9.small_len(), None);
         assert_eq!(slab.held_bytes(), (1 + 2 + 3 + 4 + 5 + 6 + 9) * 4);
         assert_eq!(slab.held_bytes(), 120);
 
