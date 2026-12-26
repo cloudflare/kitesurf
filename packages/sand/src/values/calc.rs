@@ -107,6 +107,140 @@ pub enum ResolvedLengthPct {
     Calc { px: f32, pct: f32 },
 }
 
+/// Which anchor positioning functions a property accepts.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AnchorFunctions {
+    pub anchor: bool,
+    pub anchor_size: bool,
+}
+
+/// Keyword sides of the `anchor()` function.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum AnchorSideKeyword {
+    Inside,
+    Outside,
+    Top,
+    Left,
+    Right,
+    Bottom,
+    Start,
+    End,
+    SelfStart,
+    SelfEnd,
+    Center,
+}
+
+impl AnchorSideKeyword {
+    fn parse(word: &str) -> Option<Self> {
+        let keyword = match word {
+            "inside" => Self::Inside,
+            "outside" => Self::Outside,
+            "top" => Self::Top,
+            "left" => Self::Left,
+            "right" => Self::Right,
+            "bottom" => Self::Bottom,
+            "start" => Self::Start,
+            "end" => Self::End,
+            "self-start" => Self::SelfStart,
+            "self-end" => Self::SelfEnd,
+            "center" => Self::Center,
+            _ => return None,
+        };
+        Some(keyword)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inside => "inside",
+            Self::Outside => "outside",
+            Self::Top => "top",
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Bottom => "bottom",
+            Self::Start => "start",
+            Self::End => "end",
+            Self::SelfStart => "self-start",
+            Self::SelfEnd => "self-end",
+            Self::Center => "center",
+        }
+    }
+}
+
+/// Side of the anchor element selected by `anchor()`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AnchorSide {
+    Keyword(AnchorSideKeyword),
+    Percentage(f32),
+}
+
+impl AnchorSide {
+    fn hash_calc<H: Hasher>(&self, state: &mut H) {
+        match *self {
+            Self::Keyword(keyword) => {
+                0u8.hash(state);
+                keyword.hash(state);
+            }
+            Self::Percentage(pct) => {
+                1u8.hash(state);
+                canon(pct).to_bits().hash(state);
+            }
+        }
+    }
+}
+
+/// Parsed `anchor()` function.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnchorFunction {
+    pub target: Option<Box<str>>,
+    pub side: AnchorSide,
+    pub fallback: Option<Box<CalcNode>>,
+}
+
+/// Size keywords of the `anchor-size()` function.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum AnchorSizeKeyword {
+    Width,
+    Height,
+    Block,
+    Inline,
+    SelfBlock,
+    SelfInline,
+}
+
+impl AnchorSizeKeyword {
+    fn parse(word: &str) -> Option<Self> {
+        let keyword = match word {
+            "width" => Self::Width,
+            "height" => Self::Height,
+            "block" => Self::Block,
+            "inline" => Self::Inline,
+            "self-block" => Self::SelfBlock,
+            "self-inline" => Self::SelfInline,
+            _ => return None,
+        };
+        Some(keyword)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Width => "width",
+            Self::Height => "height",
+            Self::Block => "block",
+            Self::Inline => "inline",
+            Self::SelfBlock => "self-block",
+            Self::SelfInline => "self-inline",
+        }
+    }
+}
+
+/// Parsed `anchor-size()` function.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnchorSizeFunction {
+    pub target: Option<Box<str>>,
+    pub size: Option<AnchorSizeKeyword>,
+    pub fallback: Option<Box<CalcNode>>,
+}
+
 /// A basis-dependent length expression for min()/max()/clamp() over px and percentages.
 #[derive(Clone, Debug, PartialEq)]
 pub enum CalcNode {
@@ -115,6 +249,8 @@ pub enum CalcNode {
     Max(Vec<CalcNode>),
     Sum(Vec<CalcNode>),
     Scale { factor: f32, child: Box<CalcNode> },
+    Anchor(Box<AnchorFunction>),
+    AnchorSize(Box<AnchorSizeFunction>),
 }
 
 impl Eq for CalcNode {}
@@ -131,6 +267,16 @@ impl Hash for CalcNode {
             Self::Scale { factor, child } => {
                 factor.to_bits().hash(state);
                 child.hash(state);
+            }
+            Self::Anchor(anchor) => {
+                anchor.target.hash(state);
+                anchor.side.hash_calc(state);
+                anchor.fallback.hash(state);
+            }
+            Self::AnchorSize(anchor) => {
+                anchor.target.hash(state);
+                anchor.size.hash(state);
+                anchor.fallback.hash(state);
             }
         }
     }
@@ -149,6 +295,14 @@ impl CalcNode {
             }),
             Self::Sum(items) => items.iter().map(|child| child.resolve(basis_px)).sum(),
             Self::Scale { factor, child } => factor * child.resolve(basis_px),
+            Self::Anchor(anchor) => anchor
+                .fallback
+                .as_ref()
+                .map_or(0.0, |fallback| fallback.resolve(basis_px)),
+            Self::AnchorSize(anchor) => anchor
+                .fallback
+                .as_ref()
+                .map_or(0.0, |fallback| fallback.resolve(basis_px)),
         }
     }
 
@@ -165,6 +319,18 @@ impl CalcNode {
                 1 + items.iter().map(Self::node_count).sum::<usize>()
             }
             Self::Scale { child, .. } => 1 + child.node_count(),
+            Self::Anchor(anchor) => {
+                1 + anchor
+                    .fallback
+                    .as_ref()
+                    .map_or(0, |fallback| fallback.node_count())
+            }
+            Self::AnchorSize(anchor) => {
+                1 + anchor
+                    .fallback
+                    .as_ref()
+                    .map_or(0, |fallback| fallback.node_count())
+            }
         }
     }
 
@@ -191,6 +357,14 @@ impl CalcNode {
                 CalcNode::Scale { child, .. } => {
                     walk(child, depth + 1, max_nodes, max_depth, count)
                 }
+                CalcNode::Anchor(anchor) => anchor
+                    .fallback
+                    .as_ref()
+                    .is_none_or(|child| walk(child, depth + 1, max_nodes, max_depth, count)),
+                CalcNode::AnchorSize(anchor) => anchor
+                    .fallback
+                    .as_ref()
+                    .is_none_or(|child| walk(child, depth + 1, max_nodes, max_depth, count)),
             }
         }
         let mut count = 0;
@@ -242,6 +416,16 @@ pub fn parse_length_or_pct_tree(
     ctx: &EvalContext,
     limits: &StyleLimits,
 ) -> Option<CalcLength> {
+    parse_length_or_pct_tree_with(input, ctx, limits, AnchorFunctions::default())
+}
+
+/// Parse a length or percentage, allowing the requested anchor functions.
+pub fn parse_length_or_pct_tree_with(
+    input: &str,
+    ctx: &EvalContext,
+    limits: &StyleLimits,
+    anchors: AnchorFunctions,
+) -> Option<CalcLength> {
     let trimmed = input.trim_ascii();
     let mut expr = trimmed;
     loop {
@@ -263,13 +447,22 @@ pub fn parse_length_or_pct_tree(
         }
         expr = expr[5..expr.len() - 1].trim_ascii();
     }
-    eval_calc_tree(trimmed, ctx, limits)
+    eval_calc_tree_anchors(trimmed, ctx, limits, anchors)
 }
 
 /// Evaluate a math expression, keeping undecided min()/max() as a tree.
 pub fn eval_calc_tree(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<CalcLength> {
+    eval_calc_tree_anchors(input, ctx, limits, AnchorFunctions::default())
+}
+
+fn eval_calc_tree_anchors(
+    input: &str,
+    ctx: &EvalContext,
+    limits: &StyleLimits,
+    anchors: AnchorFunctions,
+) -> Option<CalcLength> {
     let trimmed = input.trim_ascii();
-    let value = eval_quantity(trimmed, ctx, limits)?;
+    let value = eval_quantity_with(trimmed, ctx, limits, anchors)?;
     let plain_calc = trimmed
         .get(..5)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("calc("));
@@ -377,6 +570,15 @@ fn parse_simple_token(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> O
 }
 
 fn eval_quantity(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<Quantity> {
+    eval_quantity_with(input, ctx, limits, AnchorFunctions::default())
+}
+
+fn eval_quantity_with(
+    input: &str,
+    ctx: &EvalContext,
+    limits: &StyleLimits,
+    anchors: AnchorFunctions,
+) -> Option<Quantity> {
     let trimmed = input.trim_ascii();
     if let Some(value) = parse_simple_token(trimmed, ctx, limits) {
         return Some(value);
@@ -385,12 +587,14 @@ fn eval_quantity(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option
     let max_nodes = limits.max_calc_nodes;
     let max_depth = (limits.max_nesting_depth as usize).min(max_nodes).min(128);
     let mut parser = Parser {
+        input: trimmed,
         toks: toks.as_slice(),
         pos: 0,
         nodes: 0,
         max_nodes,
         max_depth,
         ctx,
+        anchors,
         size_basis: None,
         calc_size_allowed: single_calc_size(&toks),
     };
@@ -479,14 +683,14 @@ fn unit_px(unit: LengthUnit, ctx: &EvalContext) -> f64 {
 #[rustfmt::skip]
 enum FuncKind {
     Calc, Min, Max, Clamp, Round, Mod, Rem, Hypot, Log, Abs, Sign, CalcSize,
-    Sin, Cos, Tan, Asin, Acos, Atan, Atan2, Pow, Sqrt, Exp,
+    Sin, Cos, Tan, Asin, Acos, Atan, Atan2, Pow, Sqrt, Exp, Anchor, AnchorSize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[rustfmt::skip]
 enum Tok {
     Num(f64, Option<LengthUnit>), Angle(f64), Time(f64), Pct(f64),
-    Func(FuncKind), Kw(&'static str), Sym(u8),
+    Func(FuncKind), Kw(&'static str), Sym(u8), Dashed(u32, u32),
 }
 
 #[rustfmt::skip]
@@ -512,13 +716,19 @@ fn parse_time(unit: &str) -> Option<f64> {
 }
 
 #[rustfmt::skip]
-const KEYWORDS: [(&str, Tok); 15] = [
+const KEYWORDS: [(&str, Tok); 32] = [
     ("pi", Tok::Num(std::f64::consts::PI, None)), ("e", Tok::Num(std::f64::consts::E, None)),
     ("nan", Tok::Num(f64::NAN, None)), ("infinity", Tok::Num(f64::INFINITY, None)),
     ("nearest", Tok::Kw("nearest")), ("up", Tok::Kw("up")), ("down", Tok::Kw("down")),
     ("to-zero", Tok::Kw("to-zero")), ("auto", Tok::Kw("auto")), ("fit-content", Tok::Kw("fit-content")),
     ("min-content", Tok::Kw("min-content")), ("max-content", Tok::Kw("max-content")),
     ("size", Tok::Kw("size")), ("none", Tok::Kw("none")), ("stretch", Tok::Kw("stretch")),
+    ("inside", Tok::Kw("inside")), ("outside", Tok::Kw("outside")), ("top", Tok::Kw("top")),
+    ("left", Tok::Kw("left")), ("right", Tok::Kw("right")), ("bottom", Tok::Kw("bottom")),
+    ("start", Tok::Kw("start")), ("end", Tok::Kw("end")), ("self-start", Tok::Kw("self-start")),
+    ("self-end", Tok::Kw("self-end")), ("center", Tok::Kw("center")), ("width", Tok::Kw("width")),
+    ("height", Tok::Kw("height")), ("block", Tok::Kw("block")), ("inline", Tok::Kw("inline")),
+    ("self-block", Tok::Kw("self-block")), ("self-inline", Tok::Kw("self-inline")),
 ];
 
 fn parse_keyword_tok(name: &str) -> Option<Tok> {
@@ -528,13 +738,14 @@ fn parse_keyword_tok(name: &str) -> Option<Tok> {
 }
 
 #[rustfmt::skip]
-const FUNC_NAMES: [(&str, FuncKind); 22] = [
+const FUNC_NAMES: [(&str, FuncKind); 24] = [
     ("calc", FuncKind::Calc), ("min", FuncKind::Min), ("max", FuncKind::Max), ("clamp", FuncKind::Clamp),
     ("round", FuncKind::Round), ("mod", FuncKind::Mod), ("rem", FuncKind::Rem), ("sin", FuncKind::Sin),
     ("cos", FuncKind::Cos), ("tan", FuncKind::Tan), ("asin", FuncKind::Asin), ("acos", FuncKind::Acos),
     ("atan", FuncKind::Atan), ("atan2", FuncKind::Atan2), ("pow", FuncKind::Pow), ("sqrt", FuncKind::Sqrt),
     ("hypot", FuncKind::Hypot), ("log", FuncKind::Log), ("exp", FuncKind::Exp), ("abs", FuncKind::Abs),
-    ("sign", FuncKind::Sign), ("calc-size", FuncKind::CalcSize),
+    ("sign", FuncKind::Sign), ("calc-size", FuncKind::CalcSize), ("anchor", FuncKind::Anchor),
+    ("anchor-size", FuncKind::AnchorSize),
 ];
 
 fn parse_func_name(name: &str) -> Option<FuncKind> {
@@ -604,6 +815,21 @@ fn lex(input: &str, limits: &StyleLimits) -> Option<SmallVec<[Tok; 8]>> {
         }
         if toks.len() > limits.max_tokens {
             return None;
+        }
+        if c == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            let start = i;
+            i += 2;
+            let name_start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_'))
+            {
+                i += 1;
+            }
+            if i == name_start {
+                return None;
+            }
+            toks.push(Tok::Dashed(start as u32, i as u32));
+            continue;
         }
         if matches!(c, b'(' | b')' | b',' | b'+' | b'-' | b'*' | b'/') {
             toks.push(Tok::Sym(c));
@@ -1189,12 +1415,14 @@ fn valid_calc_size_sum(toks: &[Tok]) -> bool {
 }
 
 struct Parser<'a> {
+    input: &'a str,
     toks: &'a [Tok],
     pos: usize,
     nodes: usize,
     max_nodes: usize,
     max_depth: usize,
     ctx: &'a EvalContext,
+    anchors: AnchorFunctions,
     size_basis: Option<Quantity>,
     calc_size_allowed: bool,
 }
@@ -1313,7 +1541,132 @@ impl Parser<'_> {
         }
     }
 
+    fn parse_dashed(&mut self) -> Option<Box<str>> {
+        let Tok::Dashed(start, end) = self.peek()? else {
+            return None;
+        };
+        self.pos += 1;
+        self.count()?;
+        let name = self.input.get(start as usize..end as usize)?;
+        Some(name.into())
+    }
+
+    fn parse_anchor_side(&mut self, depth: usize) -> Option<AnchorSide> {
+        if let Some(Tok::Kw(word)) = self.peek() {
+            let keyword = AnchorSideKeyword::parse(word)?;
+            self.pos += 1;
+            self.count()?;
+            return Some(AnchorSide::Keyword(keyword));
+        }
+        let allowed = match self.peek()? {
+            Tok::Pct(_) => true,
+            Tok::Func(kind) => matches!(
+                kind,
+                FuncKind::Calc | FuncKind::Min | FuncKind::Max | FuncKind::Clamp
+            ),
+            _ => false,
+        };
+        if !allowed {
+            return None;
+        }
+        match self.prefix(depth + 1)? {
+            Quantity::Len { px, pct } if px == 0.0 && pct.is_finite() => {
+                Some(AnchorSide::Percentage(canon(pct as f32)))
+            }
+            _ => None,
+        }
+    }
+
+    fn parse_anchor_fallback(&mut self, depth: usize) -> Option<Box<CalcNode>> {
+        let value = self.parse_bp(0, depth + 1)?;
+        let node = match value {
+            Quantity::Num(0.0) => CalcNode::Linear { px: 0.0, pct: 0.0 },
+            Quantity::Num(_) | Quantity::Angle(_) | Quantity::Time(_) => return None,
+            Quantity::Len { px, pct } => linear_node(px, pct)?,
+            Quantity::Expr(node) => *node,
+        };
+        Some(Box::new(node))
+    }
+
+    fn call_anchor(&mut self, depth: usize) -> Option<Quantity> {
+        let mut target = self.parse_dashed();
+        let side = self.parse_anchor_side(depth)?;
+        if target.is_none() {
+            target = self.parse_dashed();
+        }
+        let fallback = if matches!(self.peek(), Some(Tok::Sym(b','))) {
+            self.pos += 1;
+            self.count()?;
+            Some(self.parse_anchor_fallback(depth)?)
+        } else {
+            None
+        };
+        self.eat(b')')?;
+        Some(Quantity::Expr(Box::new(CalcNode::Anchor(Box::new(
+            AnchorFunction {
+                target,
+                side,
+                fallback,
+            },
+        )))))
+    }
+
+    fn parse_anchor_size_keyword(&mut self) -> Option<AnchorSizeKeyword> {
+        let Tok::Kw(word) = self.peek()? else {
+            return None;
+        };
+        let keyword = AnchorSizeKeyword::parse(word)?;
+        self.pos += 1;
+        self.count()?;
+        Some(keyword)
+    }
+
+    fn call_anchor_size(&mut self, depth: usize) -> Option<Quantity> {
+        let mut target = self.parse_dashed();
+        let size = self.parse_anchor_size_keyword();
+        if target.is_none() {
+            target = self.parse_dashed();
+        }
+        let has_header = target.is_some() || size.is_some();
+        let fallback = if !has_header {
+            if matches!(self.peek(), Some(Tok::Sym(b','))) {
+                return None;
+            }
+            if matches!(self.peek(), Some(Tok::Sym(b')'))) {
+                None
+            } else {
+                Some(self.parse_anchor_fallback(depth)?)
+            }
+        } else if matches!(self.peek(), Some(Tok::Sym(b','))) {
+            self.pos += 1;
+            self.count()?;
+            Some(self.parse_anchor_fallback(depth)?)
+        } else {
+            None
+        };
+        self.eat(b')')?;
+        Some(Quantity::Expr(Box::new(CalcNode::AnchorSize(Box::new(
+            AnchorSizeFunction {
+                target,
+                size,
+                fallback,
+            },
+        )))))
+    }
+
     fn call(&mut self, kind: FuncKind, depth: usize) -> Option<Quantity> {
+        if kind == FuncKind::Anchor {
+            if !self.anchors.anchor {
+                return None;
+            }
+            return self.call_anchor(depth);
+        }
+        if kind == FuncKind::AnchorSize {
+            if !self.anchors.anchor_size {
+                return None;
+            }
+            return self.call_anchor_size(depth);
+        }
         if kind == FuncKind::CalcSize {
             if !self.calc_size_allowed {
                 return None;
@@ -1685,6 +2038,147 @@ mod tests {
         );
         assert_eq!(
             eval_calc("calc-size(calc-size(2in, 30px), 25em)", &c, &l),
+            None
+        );
+    }
+
+    fn anchor_flags() -> AnchorFunctions {
+        AnchorFunctions {
+            anchor: true,
+            anchor_size: true,
+        }
+    }
+
+    fn anchor_node(input: &str, anchors: AnchorFunctions) -> Option<CalcNode> {
+        let c = EvalContext::default();
+        let l = StyleLimits::default();
+        match parse_length_or_pct_tree_with(input, &c, &l, anchors)? {
+            CalcLength::Expr(node) => Some(node),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn anchor_functions_parse_and_gate_by_property() {
+        let both = anchor_flags();
+        // WPT css-anchor-position/anchor-parse-valid.html canonicalizes ident order.
+        assert_eq!(
+            anchor_node("anchor(min(50%, 100%) --foo)", both),
+            Some(CalcNode::Anchor(Box::new(AnchorFunction {
+                target: Some("--foo".into()),
+                side: AnchorSide::Percentage(50.0),
+                fallback: None,
+            })))
+        );
+        // WPT css-anchor-position/anchor-parse-valid.html accepts unitless zero.
+        assert_eq!(
+            anchor_node("anchor(--foo left, 0)", both),
+            Some(CalcNode::Anchor(Box::new(AnchorFunction {
+                target: Some("--foo".into()),
+                side: AnchorSide::Keyword(AnchorSideKeyword::Left),
+                fallback: Some(Box::new(CalcNode::Linear { px: 0.0, pct: 0.0 })),
+            })))
+        );
+        // WPT css-anchor-position/anchor-parse-valid.html nested fallbacks.
+        assert!(anchor_node(
+            "anchor(--foo left, anchor(--bar left, anchor(--baz right)))",
+            both
+        )
+        .is_some());
+        // WPT css-anchor-position/anchor-size-parse-valid.html implicit forms.
+        assert_eq!(
+            anchor_node("anchor-size()", both),
+            Some(CalcNode::AnchorSize(Box::new(AnchorSizeFunction {
+                target: None,
+                size: None,
+                fallback: None,
+            })))
+        );
+        assert_eq!(
+            anchor_node("anchor-size(width --foo)", both),
+            Some(CalcNode::AnchorSize(Box::new(AnchorSizeFunction {
+                target: Some("--foo".into()),
+                size: Some(AnchorSizeKeyword::Width),
+                fallback: None,
+            })))
+        );
+        // WPT css-anchor-position/anchor-parse-valid.html anchor() in calc().
+        assert!(matches!(
+            anchor_node("calc(anchor(--a1 left)*4)", both),
+            Some(CalcNode::Scale { .. })
+        ));
+        assert_eq!(
+            anchor_node("calc(anchor(--foo left, 1px) + 10%)", both),
+            Some(CalcNode::Sum(vec![
+                CalcNode::Linear { px: 0.0, pct: 10.0 },
+                CalcNode::Anchor(Box::new(AnchorFunction {
+                    target: Some("--foo".into()),
+                    side: AnchorSide::Keyword(AnchorSideKeyword::Left),
+                    fallback: Some(Box::new(CalcNode::Linear { px: 1.0, pct: 0.0 })),
+                })),
+            ]))
+        );
+        // WPT css-anchor-position/anchor-parse-invalid.html property gating.
+        let inset_only = AnchorFunctions {
+            anchor: true,
+            anchor_size: false,
+        };
+        assert!(anchor_node("anchor(--foo top)", inset_only).is_some());
+        assert!(anchor_node("anchor-size(--foo)", inset_only).is_none());
+        let size_only = AnchorFunctions {
+            anchor: false,
+            anchor_size: true,
+        };
+        assert!(anchor_node("anchor-size(--foo width)", size_only).is_some());
+        assert!(anchor_node("anchor(--foo top)", size_only).is_none());
+        let none = AnchorFunctions::default();
+        assert!(anchor_node("anchor(--foo top)", none).is_none());
+        assert!(anchor_node("anchor-size(--foo width)", none).is_none());
+    }
+
+    #[test]
+    fn anchor_functions_reject_invalid_syntax() {
+        let both = anchor_flags();
+        // WPT css-anchor-position/anchor-parse-invalid.html.
+        for input in [
+            "anchor()",
+            "anchor(--foo, top)",
+            "anchor(--foo top,)",
+            "anchor(--foo top bottom)",
+            "anchor(2 * 20%)",
+            "anchor((2 * 20%))",
+            "anchor(foo top)",
+            "anchor(top foo)",
+            "anchor(--foo height)",
+            "anchor(--foo 10em)",
+            "anchor(--foo top, 1)",
+            "anchor(--foo top, bottom)",
+            "anchor(--foo top, anchor(bar top))",
+        ] {
+            assert_eq!(anchor_node(input, both), None, "{input}");
+        }
+        // WPT css-anchor-position/anchor-size-parse-invalid.html.
+        for input in [
+            "anchor-size(--foo, width)",
+            "anchor-size(--foo width,)",
+            "anchor-size(--foo width height)",
+            "anchor-size(--foo width, 10px 20%)",
+            "anchor-size(--foo width, 10px, 20%)",
+            "anchor-size(--foo,)",
+            "anchor-size(, 10px)",
+            "anchor-size(foo width)",
+            "anchor-size(--foo top)",
+            "anchor-size(--foo width, 1)",
+            "anchor-size(--foo width, height)",
+        ] {
+            assert_eq!(anchor_node(input, both), None, "{input}");
+        }
+        let size_only = AnchorFunctions {
+            anchor: false,
+            anchor_size: true,
+        };
+        assert_eq!(
+            anchor_node("anchor-size(--foo width, anchor(--bar top))", size_only),
             None
         );
     }

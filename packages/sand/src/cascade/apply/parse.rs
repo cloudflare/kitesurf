@@ -20,7 +20,8 @@ use crate::properties::{
     CONTAINER_TYPE_SIZE,
 };
 use crate::values::calc::{
-    eval_angle, eval_number, parse_length_or_pct_tree, strip_prefix_ci, CalcLength,
+    eval_angle, eval_number, parse_length_or_pct_tree_with, strip_prefix_ci, AnchorFunctions,
+    CalcLength,
 };
 use crate::values::color::{parse_specified_color, Color, SpecifiedColor};
 use crate::values::{parse_color, parse_length_or_pct, ColorValue, EvalContext, ResolvedLengthPct};
@@ -929,6 +930,47 @@ pub(crate) fn allows_none_length_auto(prop: PropertyId) -> bool {
     )
 }
 
+fn anchor_functions(prop: PropertyId) -> AnchorFunctions {
+    use PropertyId::*;
+    let inset = matches!(
+        prop,
+        Top | Right
+            | Bottom
+            | Left
+            | InsetBlockStart
+            | InsetBlockEnd
+            | InsetInlineStart
+            | InsetInlineEnd
+    );
+    let sizing_or_margin = matches!(
+        prop,
+        Width
+            | Height
+            | MinWidth
+            | MaxWidth
+            | MinHeight
+            | MaxHeight
+            | InlineSize
+            | BlockSize
+            | MinInlineSize
+            | MaxInlineSize
+            | MinBlockSize
+            | MaxBlockSize
+            | MarginTop
+            | MarginRight
+            | MarginBottom
+            | MarginLeft
+            | MarginBlockStart
+            | MarginBlockEnd
+            | MarginInlineStart
+            | MarginInlineEnd
+    );
+    AnchorFunctions {
+        anchor: inset,
+        anchor_size: inset || sizing_or_margin,
+    }
+}
+
 pub(super) fn parse_length_pct(
     v: &str,
     ctx: &EvalContext,
@@ -939,41 +981,44 @@ pub(super) fn parse_length_pct(
     let trimmed = v.trim_ascii();
     let is_math = trimmed.contains('(');
     let negative_ok = allows_negative_length(prop);
-    Some(match parse_length_or_pct_tree(trimmed, ctx, limits)? {
-        CalcLength::Px(px) => {
-            if !px.is_finite() {
-                return None;
-            }
-            if px < 0.0 && !negative_ok {
-                if !is_math {
+    let anchors = anchor_functions(prop);
+    Some(
+        match parse_length_or_pct_tree_with(trimmed, ctx, limits, anchors)? {
+            CalcLength::Px(px) => {
+                if !px.is_finite() {
                     return None;
                 }
-                LengthPct::Px(0.0)
-            } else {
-                LengthPct::Px(px)
+                if px < 0.0 && !negative_ok {
+                    if !is_math {
+                        return None;
+                    }
+                    LengthPct::Px(0.0)
+                } else {
+                    LengthPct::Px(px)
+                }
             }
-        }
-        CalcLength::Pct(pct) => {
-            if !pct.is_finite() {
-                return None;
-            }
-            if pct < 0.0 && !negative_ok {
-                if !is_math {
+            CalcLength::Pct(pct) => {
+                if !pct.is_finite() {
                     return None;
                 }
-                LengthPct::Pct(0.0)
-            } else {
-                LengthPct::Pct(pct)
+                if pct < 0.0 && !negative_ok {
+                    if !is_math {
+                        return None;
+                    }
+                    LengthPct::Pct(0.0)
+                } else {
+                    LengthPct::Pct(pct)
+                }
             }
-        }
-        CalcLength::Calc { px, pct } => {
-            if !px.is_finite() || !pct.is_finite() {
-                return None;
+            CalcLength::Calc { px, pct } => {
+                if !px.is_finite() || !pct.is_finite() {
+                    return None;
+                }
+                LengthPct::Calc { px, pct }
             }
-            LengthPct::Calc { px, pct }
-        }
-        CalcLength::Expr(node) => LengthPct::Expr(pool.intern_calc_expr(node)),
-    })
+            CalcLength::Expr(node) => LengthPct::Expr(pool.intern_calc_expr(node)),
+        },
+    )
 }
 
 pub(super) fn parse_length_pct_auto(
@@ -1490,5 +1535,96 @@ mod tests {
             Some(FlexWrap::WrapReverseBalance)
         );
         assert_eq!(parse_outline_style("auto"), Some(OutlineStyle::Auto));
+    }
+
+    #[test]
+    fn anchor_functions_gate_by_property() {
+        let c = ctx();
+        let l = limits();
+        let mut pool = StylePool::new();
+        // WPT css-anchor-position/anchor-parse-invalid.html: inset only.
+        assert!(
+            parse_length_pct("anchor(--foo top)", &c, &l, &mut pool, PropertyId::Top).is_some()
+        );
+        assert!(parse_length_pct(
+            "anchor(--foo top)",
+            &c,
+            &l,
+            &mut pool,
+            PropertyId::MarginTop
+        )
+        .is_none());
+        assert!(
+            parse_length_pct("anchor(--foo top)", &c, &l, &mut pool, PropertyId::Width).is_none()
+        );
+        assert!(
+            parse_length_pct("anchor(--foo top)", &c, &l, &mut pool, PropertyId::FontSize)
+                .is_none()
+        );
+        // WPT css-anchor-position/anchor-size-parse-invalid.html: not font-size.
+        assert!(parse_length_pct(
+            "anchor-size(--foo width)",
+            &c,
+            &l,
+            &mut pool,
+            PropertyId::FontSize
+        )
+        .is_none());
+        assert!(parse_length_pct(
+            "anchor-size(--foo width)",
+            &c,
+            &l,
+            &mut pool,
+            PropertyId::PaddingLeft
+        )
+        .is_none());
+        assert!(parse_length_pct(
+            "anchor-size(--foo width)",
+            &c,
+            &l,
+            &mut pool,
+            PropertyId::Width
+        )
+        .is_some());
+        assert!(parse_length_pct(
+            "anchor-size(--foo width)",
+            &c,
+            &l,
+            &mut pool,
+            PropertyId::MarginLeft
+        )
+        .is_some());
+        assert!(parse_length_pct(
+            "anchor-size(--foo width)",
+            &c,
+            &l,
+            &mut pool,
+            PropertyId::Left
+        )
+        .is_some());
+        assert!(parse_length_pct(
+            "calc(anchor-size(--foo width) + 10%)",
+            &c,
+            &l,
+            &mut pool,
+            PropertyId::Width
+        )
+        .is_some());
+        assert!(parse_length_pct(
+            "calc(anchor(--foo left) + 10px)",
+            &c,
+            &l,
+            &mut pool,
+            PropertyId::Left
+        )
+        .is_some());
+        assert!(parse_length_pct(
+            "calc(anchor(--foo left) + 10px)",
+            &c,
+            &l,
+            &mut pool,
+            PropertyId::Width
+        )
+        .is_none());
     }
 }
