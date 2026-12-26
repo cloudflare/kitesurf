@@ -36,27 +36,26 @@ pub(crate) struct Accessor {
 pub(super) const ACCESSOR_OWN: u8 = 1 << 0;
 pub(super) const ACCESSOR_SETTER: u8 = 1 << 1;
 pub(super) const ACCESSOR_ABOVE: u8 = 1 << 2;
+pub(super) const ACCESSOR_SHAPE: u8 = 1 << 6;
+pub(super) const GETTERS_MASK: usize = GETTERS - 1;
+pub(super) const CODE_EPOCH_MASK: u32 = 0x00FF_FFFF;
+pub(super) const TRIVIAL_SHIFT: u32 = 3;
+pub(super) const TRIVIAL_MASK: u8 = 0x07;
+
 /// One pre-resolved JS accessor for reads and writes: skips dict/proto lookups and `find_plain`.
-/// Not a GC root; `own_accessor_epoch` and proto epochs invalidate stale entries on changes/GC.
+/// Packs 24-bit `code_epoch` with 8-bit `flags` and trivial tag to stay 56 bytes.
 #[derive(Clone, Copy)]
 pub(super) struct GetterEntry {
     pub(super) subject: u64,
     pub(super) epoch: u32,
-    pub(super) code_epoch: u32,
-    target: Option<crate::vm::call::Target>,
-    pub(super) flags: u8,
-    pub(super) trivial: super::accessors::TrivialGetter,
+    pub(super) code_epoch_flags: u32,
+    pub(super) trivial_data: u64,
+    pub(super) target: Option<crate::vm::call::Target>,
 }
-impl GetterEntry {
-    const EMPTY: Self = Self {
-        subject: 0,
-        epoch: 0,
-        code_epoch: 0,
-        target: None,
-        flags: 0,
-        trivial: super::accessors::TrivialGetter::None,
-    };
-}
+
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(core::mem::size_of::<GetterEntry>() == 56);
+
 #[derive(Clone, Copy)]
 pub(crate) enum Found {
     Data(Value),
@@ -150,12 +149,14 @@ pub(crate) struct ProtoCache {
     pub(super) indices: [Indices; INDEX_CHAINS],
     pub(super) dv_byte_length_epoch: u64,
     pub(super) getters: Option<Box<[GetterEntry]>>,
-    pub(super) shape_getters: Option<Box<[super::accessors::ShapeGetterEntry]>>,
     typed_lengths: Option<Box<[u64; TYPED_LENGTHS]>>,
     getter_misses: u64,
 }
 fn table<T: Copy, const N: usize>(slot: &mut Option<Box<[T]>>, empty: T) -> &mut [T] {
     slot.get_or_insert_with(|| vec![empty; N].into_boxed_slice())
+}
+pub(super) fn getters_mut(vm: &mut Vm) -> &mut [GetterEntry] {
+    table::<GetterEntry, GETTERS>(&mut vm.proto_cache.getters, GetterEntry::EMPTY)
 }
 /// Clears a table that was allocated already and leaves a missing one missing.
 fn clear_table<T: Copy>(slot: &mut Option<Box<[T]>>, empty: T) {
@@ -174,7 +175,6 @@ impl ProtoCache {
             indices: [Indices::EMPTY; INDEX_CHAINS],
             dv_byte_length_epoch: u64::MAX,
             getters: None,
-            shape_getters: None,
             typed_lengths: None,
             getter_misses: 0,
         }
@@ -194,10 +194,6 @@ impl ProtoCache {
         self.indices.fill(Indices::EMPTY);
         self.dv_byte_length_epoch = u64::MAX;
         clear_table(&mut self.getters, GetterEntry::EMPTY);
-        clear_table(
-            &mut self.shape_getters,
-            super::accessors::ShapeGetterEntry::EMPTY,
-        );
         if let Some(entries) = self.typed_lengths.as_deref_mut() {
             entries.fill(0);
         }
@@ -210,7 +206,6 @@ impl ProtoCache {
             && self.additions.is_none()
             && self.accessors.is_none()
             && self.getters.is_none()
-            && self.shape_getters.is_none()
             && self.typed_lengths.is_none()
     }
     #[cfg(test)]
@@ -450,14 +445,14 @@ fn probe_own_accessor(
     let subj = subject(id.raw(), atom);
     let expected = ACCESSOR_OWN | if is_setter { ACCESSOR_SETTER } else { 0 };
     let own_epoch = vm.heap.shapes.own_accessor_epoch();
-    let code_epoch = vm.chunks.evictions();
+    let code_epoch = vm.chunks.evictions() & CODE_EPOCH_MASK;
     let off = usize::from(is_setter);
     for way in [set + off, set + 2 + off] {
         let entry = &getters[way];
         if entry.subject == subj
             && entry.epoch == own_epoch
-            && entry.code_epoch == code_epoch
-            && entry.flags & (ACCESSOR_OWN | ACCESSOR_SETTER) == expected
+            && entry.code_epoch() == code_epoch
+            && entry.flags() & (ACCESSOR_OWN | ACCESSOR_SETTER | ACCESSOR_SHAPE) == expected
         {
             return entry.target;
         }
@@ -467,16 +462,19 @@ fn probe_own_accessor(
 /// Reports whether a cached `getters` entry still matches its live epoch and code epoch.
 /// Lets `record_accessor` reuse stale ways after collections before evicting live entries.
 fn getter_entry_live(vm: &Vm, entry: &GetterEntry) -> bool {
-    if entry.subject == 0 || entry.code_epoch != vm.chunks.evictions() {
+    if entry.subject == 0 || entry.code_epoch() != (vm.chunks.evictions() & CODE_EPOCH_MASK) {
         return false;
     }
-    let current = if entry.flags & ACCESSOR_OWN != 0 {
+    if entry.flags() & ACCESSOR_SHAPE != 0 {
+        return entry.epoch == vm.heap.shapes.gc_object_epoch();
+    }
+    let current = if entry.flags() & ACCESSOR_OWN != 0 {
         vm.heap.shapes.own_accessor_epoch()
     } else {
         let Some(proto) = ObjectId::from_raw((entry.subject >> 32) as u32) else {
             return false;
         };
-        epoch(vm, proto, entry.flags & ACCESSOR_ABOVE != 0)
+        epoch(vm, proto, entry.flags() & ACCESSOR_ABOVE != 0)
     };
     entry.epoch == current
 }
@@ -511,12 +509,12 @@ fn validate_proto_accessor(
     let slot = if is_setter { pair_base ^ 1 } else { pair_base };
     let entry = getters.get(slot as usize)?;
     let expected = if is_setter { ACCESSOR_SETTER } else { 0 };
-    if entry.flags & (ACCESSOR_OWN | ACCESSOR_SETTER) != expected
-        || entry.code_epoch != vm.chunks.evictions()
+    if entry.flags() & (ACCESSOR_OWN | ACCESSOR_SETTER | ACCESSOR_SHAPE) != expected
+        || entry.code_epoch() != (vm.chunks.evictions() & CODE_EPOCH_MASK)
     {
         return None;
     }
-    let above = entry.flags & ACCESSOR_ABOVE != 0;
+    let above = entry.flags() & ACCESSOR_ABOVE != 0;
     if entry.subject != subject(proto.raw(), atom) || entry.epoch != epoch(vm, proto, above) {
         return None;
     }
@@ -621,24 +619,17 @@ pub(crate) fn record_accessor(
     let subj = subject(holder.raw(), atom);
     let pair_base = choose_getter_pair(vm, set, subj);
     let slot = if is_setter { pair_base ^ 1 } else { pair_base };
-    let code_epoch = vm.chunks.evictions();
     let trivial = if is_setter {
         super::accessors::TrivialGetter::None
     } else {
         super::accessors::classify_trivial(vm, target)
     };
+    let (tag, data) = trivial.pack();
     let getters = table::<GetterEntry, GETTERS>(&mut vm.proto_cache.getters, GetterEntry::EMPTY);
     if getters[slot ^ 1].subject != subj {
         getters[slot ^ 1] = GetterEntry::EMPTY;
     }
-    getters[slot] = GetterEntry {
-        subject: subj,
-        epoch,
-        code_epoch,
-        target: Some(target),
-        flags,
-        trivial,
-    };
+    getters[slot] = GetterEntry::new(subj, epoch, vm.chunks.evictions(), flags, tag, data, target);
     Some((
         pair_base as u32,
         !matches!(trivial, super::accessors::TrivialGetter::None),
