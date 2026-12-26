@@ -1509,4 +1509,144 @@ mod tests {
             "NPOT repeat and clamp must select different texels"
         );
     }
+
+    /// Per-quad reference for the NPOT linear batch.
+    #[allow(clippy::too_many_arguments)]
+    fn linear_reference_quads(
+        pixels: &[[u8; 4]],
+        w: u32,
+        h: u32,
+        ws: AxisWrap,
+        wt: AxisWrap,
+        u: &Lane16,
+        v: &Lane16,
+        qm: u8,
+        out: &mut [Lane16; 4],
+    ) {
+        for q in 0..4 {
+            if qm & (1 << q) == 0 {
+                continue;
+            }
+            let color = sample_u8_linear_npot_quad(pixels, w as usize, h, u.0[q], v.0[q], ws, wt);
+            for c in 0..4 {
+                out[c].0[q] = color[c];
+            }
+        }
+    }
+
+    fn finite_lanes(coords: &[f32; 16]) -> Lane16 {
+        Lane16::from_array(core::array::from_fn(|i| {
+            let c = coords[i];
+            if c.is_finite() {
+                c
+            } else {
+                0.25
+            }
+        }))
+    }
+
+    /// NPOT linear batches stay bit-exact with the per-quad kernel on edge coordinates,
+    /// 1x1/odd/large dimensions and every wrap pair, and reject non-finite UVs cleanly.
+    #[test]
+    fn linear_npot_batch_matches_quads_on_edges_dims_and_nonfinite_uvs() {
+        let edge = [
+            -2.5f32, -1.0, -1e-7, -0.0, 0.0, 1e-7, 0.25, 0.5, 0.999, 1.0, 1.001, 1.25, 2.0, 3.5,
+            0.125, 0.875,
+        ];
+        let bad = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            1.0,
+            f32::NAN,
+            f32::NEG_INFINITY,
+            1e30,
+            0.5,
+            f32::INFINITY,
+            0.25,
+            -1e30,
+            0.75,
+            f32::NAN,
+            2.0,
+            f32::INFINITY,
+            0.125,
+        ];
+        let u_fin = finite_lanes(&edge);
+        let v_fin = finite_lanes(&core::array::from_fn(|i| edge[(i * 5 + 3) % 16]));
+        let u_bad = Lane16::from_array(bad);
+        let v_bad = Lane16::from_array(core::array::from_fn(|i| bad[(i * 7 + 1) % 16]));
+        for &(w, h) in &[(1u32, 1u32), (3, 5), (7, 3), (13, 7), (64, 32), (1023, 513)] {
+            let pix = pixels(w as usize, h as usize);
+            for ws_mode in WRAPS {
+                for wt_mode in WRAPS {
+                    let ws = axis_wrap(w, ws_mode);
+                    let wt = axis_wrap(h, wt_mode);
+                    for &qm in &[0xF, 0x5] {
+                        let mut got = [Lane16::splat_f32(9.0); 4];
+                        let mut want = [Lane16::splat_f32(9.0); 4];
+                        sample_u8_linear_npot_4quads(
+                            &pix, w, h, ws, wt, &u_fin, &v_fin, qm, &mut got,
+                        );
+                        linear_reference_quads(&pix, w, h, ws, wt, &u_fin, &v_fin, qm, &mut want);
+                        assert_quads_eq(
+                            &got,
+                            &want,
+                            &format!("linear {w}x{h} {ws_mode:?}/{wt_mode:?} qm={qm:#x}"),
+                        );
+                        let mut got_bad = [Lane16::splat_f32(9.0); 4];
+                        let mut want_bad = [Lane16::splat_f32(9.0); 4];
+                        sample_u8_linear_npot_4quads(
+                            &pix,
+                            w,
+                            h,
+                            ws,
+                            wt,
+                            &u_bad,
+                            &v_bad,
+                            qm,
+                            &mut got_bad,
+                        );
+                        linear_reference_quads(
+                            &pix,
+                            w,
+                            h,
+                            ws,
+                            wt,
+                            &u_bad,
+                            &v_bad,
+                            qm,
+                            &mut want_bad,
+                        );
+                        let both_clamp =
+                            matches!(ws, AxisWrap::Clamp(_)) && matches!(wt, AxisWrap::Clamp(_));
+                        if both_clamp {
+                            // Clamp accepts non-finite coordinates on the fixed-point path;
+                            // check it stays a normalized value or NaN instead of matching
+                            // the scalar wrap fallback.
+                            for (c, channel) in got_bad.iter().enumerate() {
+                                for (q, quad) in channel.0.iter().enumerate() {
+                                    if qm & (1 << q) == 0 {
+                                        continue;
+                                    }
+                                    let val = quad.to_f32s()[0];
+                                    assert!(
+                                        val.is_nan() || (0.0..=1.0).contains(&val),
+                                        "clamp non-finite {w}x{h} c{c} q{q}: {val}"
+                                    );
+                                }
+                            }
+                        } else {
+                            assert_quads_eq(
+                                &got_bad,
+                                &want_bad,
+                                &format!(
+                                    "linear bad uv {w}x{h} {ws_mode:?}/{wt_mode:?} qm={qm:#x}"
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

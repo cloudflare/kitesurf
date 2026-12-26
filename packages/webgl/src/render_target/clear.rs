@@ -9,7 +9,9 @@ use super::state::Rect;
 use std::rc::Rc;
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-use core::arch::wasm32::{i32x4, i32x4_splat, u64x2, u64x2_extract_lane, v128_or};
+use core::arch::wasm32::{
+    f32x4_extract_lane, f32x4_splat, i32x4, i32x4_splat, u64x2, u64x2_extract_lane, v128_or,
+};
 
 impl RenderTarget {
     /// Clears every allocated color attachment inside the scissor, honoring the mask.
@@ -327,6 +329,26 @@ pub(super) const PATTERN_COPY_MIN_BYTES: usize = 64 * 1024;
 /// Minimum float span where the aligned vector fill beats the scalar slice fill.
 const VECTOR_FILL_MIN_F32: usize = 16;
 
+/// Builds the four-lane float splat through a SIMD lane round trip.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(never)]
+fn f32_splat(value: f32) -> [f32; 4] {
+    let v = f32x4_splat(value);
+    [
+        f32x4_extract_lane::<0>(v),
+        f32x4_extract_lane::<1>(v),
+        f32x4_extract_lane::<2>(v),
+        f32x4_extract_lane::<3>(v),
+    ]
+}
+
+/// Builds the four-lane float splat on targets without SIMD128.
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+fn f32_splat(value: f32) -> [f32; 4] {
+    [value; 4]
+}
+
 /// Repeats one float over a span with 16-byte-aligned vector stores.
 #[inline(never)]
 fn fill_f32_bulk(span: &mut [f32], value: f32) {
@@ -346,7 +368,7 @@ fn fill_f32_bulk(span: &mut [f32], value: f32) {
             head[2] = value;
         }
     }
-    let splat = [value; 4];
+    let splat = f32_splat(value);
     let (quads, tail) = rest.as_chunks_mut::<4>();
     quads.fill(splat);
     match tail.len() {

@@ -1336,6 +1336,268 @@ impl<'a> Raster<'a> {
 mod tests {
     use super::super::tile_walk_zless::tests::{prep_tri, walk_box};
     use super::*;
+    use crate::shader::compile_and_link;
+    use crate::shader::ir::{GlApi, NullSampler};
+
+    fn vrs_test_tri(inv_w: [f32; 3], z: [f32; 3]) -> PreparedTri {
+        PreparedTri {
+            pos: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            z,
+            inv_w,
+            inv_area: 1.0,
+            depth_bias: 0.0,
+            min: [0, 0],
+            max: [32, 32],
+            front_facing: true,
+            inv_inv_w: tri_affine_inv_inv_w(inv_w),
+            vary_base: 0,
+        }
+    }
+
+    fn with_vrs_raster(
+        vary: &[f32],
+        vary_stride: usize,
+        flat_mask: u64,
+        f: impl FnOnce(&mut Raster<'_>),
+    ) {
+        let vs = "precision highp float;\nattribute vec2 a_pos;\n\
+            void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }";
+        let fs = "precision highp float;\n\
+            void main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }";
+        let prog = compile_and_link(vs, fs, GlApi::WebGl1, &[]).expect("program links");
+        let st = DrawState {
+            viewport: Rect {
+                x: 0,
+                y: 0,
+                w: 32,
+                h: 32,
+            },
+            ..DrawState::default()
+        };
+        let mut t = RenderTarget::new(32, 32, true, true).expect("render target");
+        let mut batch = Box::new(Batch::default());
+        batch.reset(vary_stride);
+        let mut vm = ShaderVm::new();
+        let mut hiz = HizState::default();
+        let mut consts = VrsConsts::default();
+        let mut tile = Rect {
+            x: 0,
+            y: 0,
+            w: 32,
+            h: 32,
+        };
+        let samplers = NullSampler;
+        let mut ctx = Box::new(DrawCtx {
+            program: &prog,
+            fs_uniforms: &[],
+            samplers: &samplers,
+            state: &st,
+            clip: Rect {
+                x: 0,
+                y: 0,
+                w: 32,
+                h: 32,
+            },
+            height: 32.0,
+            vary_stride,
+            flat_mask,
+            uses_discard: false,
+            fast_color: None,
+            fast_rgba: None,
+            fast_packed: None,
+            color_outputs: 1,
+            writes_color: true,
+            has_depth: false,
+            has_stencil: false,
+            cache: CachePlan::default(),
+            builtin_mask: 0,
+            needs_depth: false,
+            has_pixel_test: false,
+            opaque_direct_color: false,
+            color_is_rgba8: true,
+            force_opaque_alpha: false,
+            line_batching: false,
+            frag_depth: false,
+            vrs_2x2: false,
+        });
+        let mut raster = Raster::new(
+            &mut ctx,
+            &[],
+            vary,
+            &mut batch,
+            &mut t,
+            None,
+            &mut vm,
+            None,
+            &mut hiz,
+            &mut consts,
+            &mut tile,
+        );
+        raster.vrs = true;
+        raster.vrs_coarse = false;
+        raster.vrs_uv_slots = None;
+        f(&mut raster);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn expected_stage(
+        tri: &PreparedTri,
+        src: &[f32],
+        stride: usize,
+        c1: [f32; 4],
+        c2: [f32; 4],
+        lo: usize,
+        len: usize,
+        flat_mask: u64,
+    ) -> (Vec<f32>, [f32; 4]) {
+        let bc1 = Lane4::from_f32s(c1[0], c1[1], c1[2], c1[3]);
+        let bc2 = Lane4::from_f32s(c2[0], c2[1], c2[2], c2[3]);
+        let inf = Lane4::splat_f32(f32::INFINITY);
+        let (pw1, pw2) = if tri.inv_inv_w > 0.0 && bc1.add(bc2).abs().lt(inf).mask_all() {
+            let s = Lane4::splat_f32(tri.inv_inv_w);
+            (bc1.mul(s), bc2.mul(s))
+        } else {
+            let iw = tri.inv_w;
+            let raw = Lane4::splat_f32(iw[0])
+                .add(bc1.mul(Lane4::splat_f32(iw[1] - iw[0])))
+                .add(bc2.mul(Lane4::splat_f32(iw[2] - iw[0])));
+            let inv_w = Lane4::select(
+                raw.le(Lane4::zero()),
+                Lane4::splat_f32(f32::MIN_POSITIVE),
+                raw,
+            );
+            let inv_inv_w = Lane4::splat_f32(1.0).div(inv_w);
+            (bc1.mul(inv_inv_w), bc2.mul(inv_inv_w))
+        };
+        let pw_finite = pw1.add(pw2).abs().lt(inf).mask_all();
+        let pw1s = pw1.to_f32s();
+        let pw2s = pw2.to_f32s();
+        let z = tri.z;
+        let depth_v = Lane4::splat_f32(z[0])
+            .add(bc1.mul(Lane4::splat_f32(z[1] - z[0])))
+            .add(bc2.mul(Lane4::splat_f32(z[2] - z[0])))
+            .add(Lane4::splat_f32(tri.depth_bias));
+        let depths = depth_v.to_f32s();
+        let mut vals = vec![0.0f32; stride * 4];
+        for v in 0..stride {
+            let [a, d1, d2] = [src[v * 3], src[v * 3 + 1], src[v * 3 + 2]];
+            let flat_ok = pw_finite && (flat_mask >> v) & 1 != 0;
+            for lane in lo..lo + len {
+                vals[v * 4 + lane] = if flat_ok {
+                    a
+                } else {
+                    (a + d1 * pw1s[lane]) + d2 * pw2s[lane]
+                };
+            }
+        }
+        (vals, depths)
+    }
+
+    #[test]
+    pub(super) fn finish_vrs_stage_matches_scalar_across_varyings_masks_and_slots() {
+        let tris = [
+            ("affine", vrs_test_tri([2.0, 2.0, 2.0], [-0.5, 0.5, 0.25])),
+            (
+                "perspective",
+                vrs_test_tri([0.5, 1.5, 0.25], [-0.5, 0.5, 0.25]),
+            ),
+        ];
+        let quads = [
+            (0, 0, 4),
+            (0, 1, 1),
+            (0, 1, 3),
+            (0, 2, 2),
+            (1, 3, 1),
+            (3, 0, 1),
+        ];
+        let c1 = [0.1f32, 0.2, 0.3, 0.4];
+        let c2 = [0.6f32, 0.5, 0.4, 0.3];
+        for stride in 0..=9usize {
+            let mut src = Vec::with_capacity(stride * 3);
+            for v in 0..stride {
+                let a = 0.25 + v as f32 * 0.125;
+                if v % 3 == 0 {
+                    src.extend_from_slice(&[a, 0.0, 0.0]);
+                } else {
+                    src.extend_from_slice(&[a, -0.5 + v as f32 * 0.1, 0.375 - v as f32 * 0.05]);
+                }
+            }
+            let flat_masks = [0u64, (1u64 << stride.min(64)) - 1];
+            for (name, tri) in &tris {
+                for &flat_mask in &flat_masks {
+                    with_vrs_raster(&src, stride, flat_mask, |raster| {
+                        for &(slot, lo, len) in &quads {
+                            for v in 0..stride {
+                                for q in 0..QUADS_PER_BATCH {
+                                    raster.batch.fs_in[v].0[q] =
+                                        Lane4::from_f32s(100.0, 101.0, 102.0, 103.0);
+                                }
+                            }
+                            for q in 0..QUADS_PER_BATCH {
+                                raster.batch.depth[q] = Lane4::from_f32s(-7.0, -8.0, -9.0, -10.0);
+                            }
+                            raster.batch.vrs_stage_c1 = c1;
+                            raster.batch.vrs_stage_c2 = c2;
+                            raster.batch.vrs_stage_start = slot * 4 + lo;
+                            raster.batch.vrs_stage_len = len;
+                            let (exp_v, exp_z) =
+                                expected_stage(tri, &src, stride, c1, c2, lo, len, flat_mask);
+                            raster.finish_vrs_stage(tri, &src);
+                            assert_eq!(
+                                raster.batch.vrs_stage_len, 0,
+                                "{name} stride={stride} flat={flat_mask} slot={slot}"
+                            );
+                            let out_slot = slot & QUAD_MASK;
+                            for v in 0..stride {
+                                let got = raster.batch.fs_in[v].0[out_slot].to_f32s();
+                                for lane in 0..4 {
+                                    let want = if lane >= lo && lane < lo + len {
+                                        exp_v[v * 4 + lane]
+                                    } else {
+                                        [100.0, 101.0, 102.0, 103.0][lane]
+                                    };
+                                    assert_eq!(
+                                        got[lane].to_bits(),
+                                        want.to_bits(),
+                                        "{name} stride={stride} v={v} flat={flat_mask} \
+                                         slot={slot} lo={lo} len={len} lane={lane}"
+                                    );
+                                }
+                            }
+                            let got_z = raster.batch.depth[out_slot].to_f32s();
+                            for lane in 0..4 {
+                                let want = if lane >= lo && lane < lo + len {
+                                    exp_z[lane]
+                                } else {
+                                    [-7.0, -8.0, -9.0, -10.0][lane]
+                                };
+                                assert_eq!(
+                                    got_z[lane].to_bits(),
+                                    want.to_bits(),
+                                    "{name} stride={stride} z flat={flat_mask} slot={slot} \
+                                     lo={lo} len={len} lane={lane}"
+                                );
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    pub(super) fn pick_cov_lane_matches_lowest_bit_lane_for_every_mask() {
+        let w1 = Lane4::from_f32s(-0.0, 0.0, 1.25, -3.5);
+        let w2 = Lane4::from_f32s(4.5, f32::INFINITY, -2.0, 0.75);
+        let w1s = w1.to_f32s();
+        let w2s = w2.to_f32s();
+        for bits in 0..16u32 {
+            let idx = (bits.trailing_zeros() as usize) & 3;
+            let (got1, got2) = pick_cov_lane(w1, w2, bits);
+            assert_eq!(got1.to_bits(), w1s[idx].to_bits(), "bits={bits} w1");
+            assert_eq!(got2.to_bits(), w2s[idx].to_bits(), "bits={bits} w2");
+        }
+    }
 
     #[test]
     pub(super) fn small_clipped_triangles_take_fast_unclipped_aabb_walk() {
