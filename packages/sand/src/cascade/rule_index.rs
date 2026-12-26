@@ -25,10 +25,11 @@ use crate::selectors::matcher::eval_attr_matcher;
 use crate::selectors::{
     filter_selector_list_text, filter_selector_list_text_limits,
     for_each_rightmost_key_with_presence, hash_str, matches_selector_list,
-    parse_selector_list_with_namespaces, set_mask_bit, AncestorFilter, AttrOp, AttrSelector,
-    Combinator, CompiledSelector, DocPresence, FilteredSelector, MatchContext, NamespaceMap,
-    InvalidationScope, InvalidationSet, NamespaceMatch, NthKind, PseudoClass, PseudoElement,
-    RightmostKeyRef, RuleFeatureSet, SelectorList, SelectorOp, Specificity,
+    parse_selector_list_with_namespaces, parse_selector_list_with_namespaces_into, set_mask_bit,
+    AncestorFilter, AttrOp, AttrSelector, Combinator, CompiledSelector, DocPresence,
+    FilteredSelector, MatchContext, NamespaceMap, InvalidationScope, InvalidationSet,
+    NamespaceMatch, NthKind, PseudoClass, PseudoElement, RightmostKeyRef, RuleFeatureSet,
+    SelectorList, SelectorOp, Specificity,
 };
 use crate::syntax::{
     parse_stylesheet, scan_leading_namespaces, scan_stylesheet_fast,
@@ -1123,6 +1124,7 @@ pub fn build_rule_index_with_presence<M: MediaEnv>(
         scratch_shorthand: Vec::new(),
         sel_scratch: String::new(),
         sel_flat: String::new(),
+        selector_scratch: Vec::new(),
         decl_tokens: Vec::new(),
         at_scratch: String::new(),
         namespaces: NamespaceMap::default(),
@@ -1379,6 +1381,7 @@ struct Builder<'a> {
     scratch_shorthand: Vec<ExpandedDecl>,
     sel_scratch: String,
     sel_flat: String,
+    selector_scratch: Vec<CompiledSelector>,
     decl_tokens: Vec<Token>,
     at_scratch: String,
     namespaces: NamespaceMap,
@@ -1684,14 +1687,20 @@ impl Builder<'_> {
             Cow::Borrowed(raw_sel)
         };
         let selector_text = prepare_selector(selector_text, ctx.scope_id.is_some());
-        let Some(selectors) = self.parse_selectors(&selector_text) else {
-            return;
-        };
-        let decl_text = decls.slice(src);
-        if selectors.is_empty() || trim_css(decl_text).is_empty() {
+        if !parse_selectors_into(
+            &selector_text,
+            self.limits,
+            &self.namespaces,
+            self.presence,
+            &mut self.selector_scratch,
+        ) {
             return;
         }
-        let has_pseudo = selectors.iter().any(|s| {
+        let decl_text = decls.slice(src);
+        if self.selector_scratch.is_empty() || trim_css(decl_text).is_empty() {
+            return;
+        }
+        let has_pseudo = self.selector_scratch.iter().any(|s| {
             matches!(
                 s.pseudo_element,
                 Some(PseudoElement::Before | PseudoElement::After | PseudoElement::Marker)
@@ -1699,10 +1708,10 @@ impl Builder<'_> {
         });
         let has_content = has_pseudo && decl_block_may_have_content(decl_text);
         let Some(raw) = self.push_raw_decl(decl_text) else {
-            self.add_leaf_eager(ctx, selectors, decl_text, has_content);
+            self.add_leaf_eager(ctx, decl_text, has_content);
             return;
         };
-        self.push_rules(ctx, selectors, (0, 0), has_content, Some(raw));
+        self.push_rules(ctx, (0, 0), has_content, Some(raw));
     }
 
     #[cold]
@@ -1724,10 +1733,16 @@ impl Builder<'_> {
             return;
         };
         let selector_text = prepare_selector(selector_text, ctx.scope_id.is_some());
-        let Some(selectors) = self.parse_selectors(&selector_text) else {
+        if !parse_selectors_into(
+            &selector_text,
+            self.limits,
+            &self.namespaces,
+            self.presence,
+            &mut self.selector_scratch,
+        ) {
             return;
-        };
-        if !selectors.is_empty() && rule.decl_len > 0 {
+        }
+        if !self.selector_scratch.is_empty() && rule.decl_len > 0 {
             let start = self.index.decls.len() as u32;
             let lo = rule.decl_start as usize;
             let hi = rule.decl_start.saturating_add(rule.decl_len) as usize;
@@ -1745,7 +1760,7 @@ impl Builder<'_> {
             if len > 0 {
                 let expanded = self.index.decls.get(start as usize..).unwrap_or(&[]);
                 let has_content = expanded.iter().any(|d| d.property == PropertyId::Content);
-                self.push_rules(ctx, selectors, (start, len), has_content, None);
+                self.push_rules(ctx, (start, len), has_content, None);
             }
         }
         let child = RuleCtx::new(
@@ -1837,13 +1852,7 @@ impl Builder<'_> {
 
     #[cold]
     #[inline(never)]
-    fn add_leaf_eager(
-        &mut self,
-        ctx: &RuleCtx<'_>,
-        selectors: Vec<CompiledSelector>,
-        decl_text: &str,
-        has_content: bool,
-    ) {
+    fn add_leaf_eager(&mut self, ctx: &RuleCtx<'_>, decl_text: &str, has_content: bool) {
         let start = self.index.decls.len() as u32;
         {
             let limits = self.limits;
@@ -1860,7 +1869,7 @@ impl Builder<'_> {
         }
         let len = (self.index.decls.len() as u32).saturating_sub(start);
         if len > 0 {
-            self.push_rules(ctx, selectors, (start, len), has_content, None);
+            self.push_rules(ctx, (start, len), has_content, None);
         }
     }
 
@@ -2042,45 +2051,30 @@ impl Builder<'_> {
         matcher
     }
 
-    #[inline(never)]
-    fn parse_selectors(&self, text: &str) -> Option<Vec<CompiledSelector>> {
-        let list = parse_selector_list_with_namespaces(text, self.limits, &self.namespaces).ok()?;
-        let mut selectors = list.selectors;
-        selectors.retain(keep_supported_pseudo);
-        self.retain_present(&mut selectors);
-        Some(selectors)
-    }
-
-    fn retain_present(&self, selectors: &mut Vec<CompiledSelector>) {
-        let Some(presence) = self.presence else {
-            return;
-        };
-        selectors.retain(|selector| crate::selectors::selector_passes_presence(selector, presence));
-    }
-
     fn push_rules(
         &mut self,
         ctx: &RuleCtx<'_>,
-        list: Vec<CompiledSelector>,
         range: (u32, u32),
         content: bool,
         raw: Option<(u16, u32, u32)>,
     ) {
-        if list.is_empty() {
+        if self.selector_scratch.is_empty() {
             return;
         }
+        let mut list = std::mem::take(&mut self.selector_scratch);
         self.index.rules.reserve(list.len());
         self.index.rule_meta.reserve(list.len());
         self.normal_buckets.reserve_rules(list.len());
         let order = self.source_order;
         self.source_order = self.source_order.wrapping_add(1);
-        for selector in list {
+        for selector in list.drain(..) {
             let (rule, meta) = IndexedRule::new(selector, ctx, order, range, content, raw);
             let idx = self.index.rules.len() as u32;
             self.index.rules.push(rule);
             self.index.rule_meta.push(meta);
             self.bucket_at(idx);
         }
+        self.selector_scratch = list;
     }
 
     #[inline(never)]
@@ -2846,6 +2840,24 @@ fn pack_buckets(
         });
     }
     BucketRanges::new(entries, bucket_rules.len() as u32)
+}
+
+#[inline(never)]
+fn parse_selectors_into(
+    text: &str,
+    limits: &StyleLimits,
+    namespaces: &crate::selectors::NamespaceMap,
+    presence: Option<&DocPresence>,
+    out: &mut Vec<CompiledSelector>,
+) -> bool {
+    if parse_selector_list_with_namespaces_into(text, limits, namespaces, out).is_err() {
+        return false;
+    }
+    out.retain(keep_supported_pseudo);
+    if let Some(presence) = presence {
+        out.retain(|selector| crate::selectors::selector_passes_presence(selector, presence));
+    }
+    true
 }
 
 fn keep_supported_pseudo(selector: &CompiledSelector) -> bool {

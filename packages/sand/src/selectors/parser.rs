@@ -84,14 +84,35 @@ pub(crate) fn parse_selector_list_with_namespaces(
     limits: &StyleLimits,
     namespaces: &NamespaceMap,
 ) -> R<SelectorList> {
-    if let Some(list) =
-        try_parse_simple_selector(input, limits.max_selector_ops, namespaces.default)
-    {
-        return Ok(list);
+    let mut selectors = Vec::new();
+    parse_selector_list_with_namespaces_into(input, limits, namespaces, &mut selectors)?;
+    Ok(SelectorList { selectors })
+}
+
+pub(crate) fn parse_selector_list_with_namespaces_into(
+    input: &str,
+    limits: &StyleLimits,
+    namespaces: &NamespaceMap,
+    out: &mut Vec<CompiledSelector>,
+) -> R<()> {
+    out.clear();
+    if try_parse_simple_selector_into(input, limits.max_selector_ops, namespaces.default, out) {
+        return Ok(());
     }
     let mut ops = 0;
-    let selectors = parse_list(input, limits, 0, &mut ops, ListFlags::top(), namespaces)?;
-    Ok(SelectorList { selectors })
+    let result = parse_list_into(
+        input,
+        limits,
+        0,
+        &mut ops,
+        ListFlags::top(),
+        namespaces,
+        out,
+    );
+    if result.is_err() {
+        out.clear();
+    }
+    result
 }
 
 const SIMPLE_MAX_BYTES: usize = 256;
@@ -232,39 +253,43 @@ fn parse_simple_pseudo(compound: &str, local: &mut usize, out: &mut ParsedCompou
 }
 
 #[inline(never)]
-fn try_parse_simple_selector(
+fn try_parse_simple_selector_into(
     input: &str,
     max_ops: usize,
     default_ns: Option<NamespaceId>,
-) -> Option<SelectorList> {
+    out: &mut Vec<CompiledSelector>,
+) -> bool {
     if input.is_empty() || input.len() > SIMPLE_MAX_BYTES {
-        return None;
+        return false;
     }
     let mut commas = 0usize;
     for byte in input.bytes() {
         if !is_simple_byte(byte) {
-            return None;
+            return false;
         }
         commas += usize::from(byte == b',');
     }
     if commas >= SIMPLE_MAX_SELECTORS {
-        return None;
+        return false;
     }
-    let mut selectors = Vec::new();
     let mut total_ops = 0usize;
     for (index, part) in input.split(',').enumerate() {
-        let selector = try_parse_simple_complex(part.trim_ascii(), default_ns)?;
+        let Some(selector) = try_parse_simple_complex(part.trim_ascii(), default_ns) else {
+            out.clear();
+            return false;
+        };
         total_ops = total_ops.saturating_add(selector.ops.len());
         if total_ops > max_ops {
-            return None;
+            out.clear();
+            return false;
         }
         // Reserve only after the first part parses, so a rejected list allocates nothing.
         if index == 0 {
-            selectors.reserve_exact(commas + 1);
+            out.reserve_exact(commas + 1);
         }
-        selectors.push(selector);
+        out.push(selector);
     }
-    Some(SelectorList { selectors })
+    true
 }
 
 #[inline(never)]
@@ -374,12 +399,28 @@ fn parse_list(
     flags: ListFlags,
     namespaces: &NamespaceMap,
 ) -> R<Vec<CompiledSelector>> {
+    let mut out = Vec::new();
+    parse_list_into(src, limits, depth, ops, flags, namespaces, &mut out)?;
+    Ok(out)
+}
+
+#[cold]
+#[inline(never)]
+fn parse_list_into(
+    src: &str,
+    limits: &StyleLimits,
+    depth: u16,
+    ops: &mut usize,
+    flags: ListFlags,
+    namespaces: &NamespaceMap,
+    out: &mut Vec<CompiledSelector>,
+) -> R<()> {
     let commas = src.as_bytes().iter().filter(|byte| **byte == b',').count();
     let cap = commas
         .saturating_add(1)
         .min(limits.max_selector_ops)
         .min(64);
-    let mut out = Vec::with_capacity(cap);
+    out.reserve(cap);
     for part in CommaSplitter::new(src) {
         let trimmed = part.trim();
         match (trimmed.is_empty(), flags.forgiving) {
@@ -410,7 +451,7 @@ fn parse_list(
     if out.is_empty() && !flags.forgiving {
         return Err(Empty);
     }
-    Ok(out)
+    Ok(())
 }
 
 struct CommaSplitter<'a> {
@@ -1578,7 +1619,14 @@ mod tests {
     };
 
     fn fast_selector_list(input: &str) -> Option<SelectorList> {
-        try_parse_simple_selector(input, StyleLimits::default().max_selector_ops, None)
+        let mut selectors = Vec::new();
+        let parsed = try_parse_simple_selector_into(
+            input,
+            StyleLimits::default().max_selector_ops,
+            None,
+            &mut selectors,
+        );
+        parsed.then_some(SelectorList { selectors })
     }
 
     #[test]

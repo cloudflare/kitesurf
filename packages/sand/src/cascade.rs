@@ -314,6 +314,18 @@ struct ShareEntry {
     marker: Option<StyleId>,
 }
 
+/// Key fields of a post-match cache entry, before its match arena span is known.
+#[derive(Clone, Copy)]
+struct PostMatchKey {
+    hash: u32,
+    parent_style: StyleId,
+    parent_flex_grid: bool,
+    inline_hash: u64,
+    container_chain: u64,
+    node: NodeId,
+    style: StyleId,
+}
+
 #[derive(Clone, Copy)]
 struct PostMatchEntry {
     hash: u32,
@@ -690,8 +702,14 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let ranges = &self.lazy_ranges;
         let decls = rule_decl_slice_for(index, meta, &self.lazy_decls, ranges, rule_idx);
         self.winners.reserve(decls.len());
+        let origin = meta.origin;
+        let layer_rank = meta.layer_rank;
+        let specificity = rule.selector.specificity;
+        let order = meta.source_order;
+        let normal = CascadeKey::new(origin, false, layer_rank, hops, specificity, order);
+        let important = CascadeKey::new(origin, true, layer_rank, hops, specificity, order);
         for (i, decl) in decls.iter().enumerate() {
-            let key = rule_key(rule, meta, decl, hops);
+            let key = if decl.important { important } else { normal };
             push_winner(&mut self.winners, key, base.wrapping_add(i as u32), decl);
         }
     }
@@ -1555,13 +1573,6 @@ impl<'a, D: DomView> Resolver<'a, D> {
     ) -> StyleId {
         let dom = self.dom;
         let index = self.index;
-        let rules = index.rules.as_slice();
-        let rule_meta = index.rule_meta.as_slice();
-        let rule_filters = index.rule_filters.as_slice();
-        let doc_filtered = index.doc_presence_filtered;
-        let doc_state_mask = self.doc_state_mask;
-        let doc_bloom = self.doc_bloom;
-        let quirks = self.quirks;
         self.candidates.clear();
         let query = BucketQuery {
             dom,
@@ -1580,6 +1591,69 @@ impl<'a, D: DomView> Resolver<'a, D> {
             Some(&mut self.tag_bucket_cache),
             Some(&mut self.class_bucket_cache),
         );
+        self.match_candidates(node, node_state, filter, parent_style, pool);
+        canonical_matched(&mut self.matched);
+        let container_chain = self.container_chain_id;
+        let post_cacheable = self.hints.is_empty() && self.matched.len() <= 64;
+        let post_hash = post_match_hash(
+            parent_style,
+            parent_flex_grid,
+            inline_hash,
+            container_chain,
+            &self.matched,
+        ) as u32;
+        let post_slot = (post_hash as usize) & self.post_mask;
+        if post_cacheable {
+            let hit = self.lookup_post_match(
+                post_hash,
+                parent_style,
+                parent_flex_grid,
+                inline_hash,
+                container_chain,
+                node,
+                &self.matched,
+            );
+            if let Some(style) = hit {
+                return style;
+            }
+        }
+        let resolved =
+            self.resolve_matched(node, parent_style, parent_flex_grid, pool, known_siblings);
+        if post_cacheable {
+            self.store_post_match(
+                post_slot,
+                PostMatchKey {
+                    hash: post_hash,
+                    parent_style,
+                    parent_flex_grid,
+                    inline_hash,
+                    container_chain,
+                    node,
+                    style: resolved,
+                },
+            );
+        }
+        resolved
+    }
+
+    /// Filters the gathered bucket candidates into `self.matched`.
+    #[inline(never)]
+    fn match_candidates(
+        &mut self,
+        node: NodeId,
+        node_state: ElementState,
+        filter: AncestorFilter,
+        parent_style: StyleId,
+        pool: &mut StylePool,
+    ) {
+        let index = self.index;
+        let rules = index.rules.as_slice();
+        let rule_meta = index.rule_meta.as_slice();
+        let rule_filters = index.rule_filters.as_slice();
+        let doc_filtered = index.doc_presence_filtered;
+        let doc_state_mask = self.doc_state_mask;
+        let doc_bloom = self.doc_bloom;
+        let quirks = self.quirks;
         let ctx = MatchContext {
             scope_root: None,
             ancestor_filter: Some(filter),
@@ -1651,53 +1725,33 @@ impl<'a, D: DomView> Resolver<'a, D> {
             };
             self.matched.push((idx, hops));
         }
-        canonical_matched(&mut self.matched);
-        let container_chain = self.container_chain_id;
-        let post_cacheable = self.hints.is_empty() && self.matched.len() <= 64;
-        let post_hash = post_match_hash(
-            parent_style,
-            parent_flex_grid,
-            inline_hash,
-            container_chain,
-            &self.matched,
-        ) as u32;
-        let post_slot = (post_hash as usize) & self.post_mask;
-        if post_cacheable {
-            let hit = self.lookup_post_match(
-                post_hash,
-                parent_style,
-                parent_flex_grid,
-                inline_hash,
-                container_chain,
-                node,
-                &self.matched,
-            );
-            if let Some(style) = hit {
-                return style;
-            }
+    }
+
+    /// Records a post-match cache entry for a resolved style; cold, one per miss.
+    #[cold]
+    #[inline(never)]
+    fn store_post_match(&mut self, slot: usize, key: PostMatchKey) {
+        if self.post_arena.len() + self.matched.len() > ARENA_CAP {
+            return;
         }
-        let resolved =
-            self.resolve_matched(node, parent_style, parent_flex_grid, pool, known_siblings);
-        if post_cacheable && self.post_arena.len() + self.matched.len() <= ARENA_CAP {
-            let match_start = self.post_arena.len() as u32;
-            let match_len = self.matched.len() as u16;
-            self.post_arena.extend_from_slice(&self.matched);
-            if let Some(slot) = self.post_cache.get_mut(post_slot) {
-                *slot = Some(PostMatchEntry {
-                    hash: post_hash,
-                    parent_style,
-                    parent_flex_grid,
-                    inline_hash,
-                    container_chain,
-                    node,
-                    match_start,
-                    match_len,
-                    style: resolved,
-                });
-                self.post_cache_dirty = true;
-            }
-        }
-        resolved
+        let match_start = self.post_arena.len() as u32;
+        let match_len = self.matched.len() as u16;
+        self.post_arena.extend_from_slice(&self.matched);
+        let Some(entry) = self.post_cache.get_mut(slot) else {
+            return;
+        };
+        *entry = Some(PostMatchEntry {
+            hash: key.hash,
+            parent_style: key.parent_style,
+            parent_flex_grid: key.parent_flex_grid,
+            inline_hash: key.inline_hash,
+            container_chain: key.container_chain,
+            node: key.node,
+            match_start,
+            match_len,
+            style: key.style,
+        });
+        self.post_cache_dirty = true;
     }
 
     #[inline(never)]
@@ -2452,17 +2506,6 @@ fn drop_pseudo_style(
     }
 }
 
-fn rule_key(rule: &IndexedRule, meta: &RuleMeta, decl: &IndexedDecl, hops: u16) -> CascadeKey {
-    CascadeKey::new(
-        meta.origin,
-        decl.important,
-        meta.layer_rank,
-        hops,
-        rule.selector.specificity,
-        meta.source_order,
-    )
-}
-
 fn simple_key(origin: Origin, important: bool, order: u32) -> CascadeKey {
     CascadeKey::new(origin, important, 0, 0, Specificity::ZERO, order)
 }
@@ -2531,22 +2574,50 @@ struct BucketQuery<'a, D: DomView> {
 
 const UNCACHED_BUCKET_RANGE: (u32, u32) = (u32::MAX, 0);
 
-fn cached_bucket_range(
-    cache: &mut Vec<(u32, u32)>,
-    atom: AtomId,
-    compute: impl FnOnce() -> (u32, u32),
+/// Which rule bucket a cached lookup reads.
+#[derive(Clone, Copy)]
+enum BucketKind {
+    Tag,
+    Class,
+}
+
+/// Resolves one tag or class bucket range from its name.
+fn lookup_bucket(
+    buckets: &RuleBuckets,
+    atoms: &AtomTable,
+    name: Option<&str>,
+    kind: BucketKind,
 ) -> (u32, u32) {
+    let Some(name) = name else {
+        return (0, 0);
+    };
+    match kind {
+        BucketKind::Tag => with_ascii_lower(name, |lower| buckets.tag_range_for(atoms, lower)),
+        BucketKind::Class => buckets.class_range_for(atoms, name),
+    }
+}
+
+/// Cached bucket slice for one atom; non-generic so it is emitted once.
+#[inline(never)]
+fn cached_bucket<'a>(
+    cache: &mut Vec<(u32, u32)>,
+    buckets: &'a RuleBuckets,
+    atoms: &AtomTable,
+    atom: AtomId,
+    name: Option<&str>,
+    kind: BucketKind,
+) -> &'a [u32] {
     let index = atom.as_u32() as usize;
     if cache.len() <= index {
         cache.resize(index + 1, UNCACHED_BUCKET_RANGE);
     }
     let Some(slot) = cache.get_mut(index) else {
-        return compute();
+        return bucket_slice(buckets, lookup_bucket(buckets, atoms, name, kind));
     };
     if *slot == UNCACHED_BUCKET_RANGE {
-        *slot = compute();
+        *slot = lookup_bucket(buckets, atoms, name, kind);
     }
-    *slot
+    bucket_slice(buckets, *slot)
 }
 
 fn bucket_slice(buckets: &RuleBuckets, range: (u32, u32)) -> &[u32] {
@@ -2566,6 +2637,18 @@ fn extend_tag_fallback<D: DomView>(
     let Some(tag) = dom.tag_name(node) else {
         return;
     };
+    extend_tag_bucket(out, buckets, atoms, tag, tag_buf);
+}
+
+/// Extends `out` with a tag bucket, lowercasing into `tag_buf` only when needed.
+#[inline(never)]
+fn extend_tag_bucket(
+    out: &mut Candidates,
+    buckets: &RuleBuckets,
+    atoms: &AtomTable,
+    tag: &str,
+    tag_buf: &mut String,
+) {
     let lower = if tag.bytes().any(|b| b.is_ascii_uppercase()) {
         tag_buf.clear();
         tag_buf.push_str(tag);
@@ -2594,13 +2677,11 @@ fn collect_tag_candidates<D: DomView>(
         extend_tag_fallback(dom, node, atoms, buckets, tag_buf, out);
         return;
     };
-    let range = cached_bucket_range(cache, atom, || {
-        let Some(tag) = dom.tag_name(node) else {
-            return (0, 0);
-        };
-        with_ascii_lower(tag, |lower| buckets.tag_range_for(atoms, lower))
-    });
-    extend_bucket(out, bucket_slice(buckets, range));
+    let name = dom.tag_name(node);
+    extend_bucket(
+        out,
+        cached_bucket(cache, buckets, atoms, atom, name, BucketKind::Tag),
+    );
 }
 
 fn collect_class_candidates<D: DomView>(
@@ -2614,8 +2695,8 @@ fn collect_class_candidates<D: DomView>(
 ) {
     if let Some(cache) = cache {
         let handled = dom.for_each_class_atom(node, &mut |atom, class| {
-            let range = cached_bucket_range(cache, atom, || buckets.class_range_for(atoms, class));
-            seen.add(out, bucket_slice(buckets, range));
+            let slice = cached_bucket(cache, buckets, atoms, atom, Some(class), BucketKind::Class);
+            seen.add(out, slice);
         });
         if handled {
             return;
