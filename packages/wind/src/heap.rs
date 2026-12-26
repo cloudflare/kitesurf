@@ -158,7 +158,7 @@ pub struct Heap {
     pub(crate) cells: Vec<[u64; 2]>,
     /// The objects that the last collection reached. Those are old, and all others are young.
     /// One that was written to since then is still old, but also in `written`.
-    pub(crate) marks: bits::MarkBits,
+    pub(crate) marks: bits::BitSet,
     pub(crate) written: Vec<ObjectId>,
     /// How many objects the running collection has made old. A full one marks all of them again,
     /// so the marks alone would not tell how many of the young ones survived.
@@ -249,7 +249,7 @@ impl Heap {
         Self {
             id: clone::next_heap_id(),
             cells: vec![[0u64; 2]; PAGE_GRANULES as usize],
-            marks: bits::MarkBits::default(),
+            marks: bits::BitSet::default(),
             written: Vec::new(),
             became_old: 0,
             page_class: vec![PAGE_RESERVED],

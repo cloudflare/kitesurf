@@ -15,7 +15,6 @@ use crate::heap::{
     FLAG_TRACE, GeneratorData, Heap, ObjHeader, ObjectKind, PromiseData, Trace, UpvalueCell,
     payload_index,
 };
-use crate::heap::bits::MarkWords;
 use crate::heap::upval_slab::UpvalSlab;
 use crate::heap::promise::{
     PROMISE_INLINE_ADOPT, PROMISE_INLINE_FULFILLED, PROMISE_INLINE_THEN_FULFILL, PROMISE_SPILLED,
@@ -363,11 +362,10 @@ fn drain_in(heap: &mut Heap, work: &mut Work) {
             } = heap;
             let (str_clean, str_compound) = strings.mark_parts();
             let (elem_clean, elem_has_values, elem_slots) = elements.mark_parts();
-            let mut mark_words = MarkWords(marks);
             drain_fast(
                 cells.as_mut_slice(),
                 page_class.as_slice(),
-                &mut mark_words,
+                marks.words_mut(),
                 str_clean,
                 str_compound,
                 elem_clean,
@@ -437,23 +435,29 @@ fn mark_string_slot(str_clean: &mut [u64], str_compound: &[u64], id: StringId) -
 #[inline(always)]
 fn pop_value_to_mark(
     cells: &[[u64; 2]],
-    marks: &mut MarkWords,
+    marks: &mut [u64],
     str_clean: &mut [u64],
     str_compound: &[u64],
     value: Value,
 ) -> PopOutcome {
     if let Some(id) = value.as_object() {
         let raw = id.raw();
-        if marks.0.contains(raw) {
+        let Some(word) = marks.get_mut((raw >> 6) as usize) else {
+            return PopOutcome::Continue;
+        };
+        let prev = *word;
+        let bit = 1u64 << (raw & 63);
+        if prev & bit != 0 {
             return PopOutcome::Continue;
         }
         let Some(cell) = cells.get(raw as usize + 1) else {
             return PopOutcome::Continue;
         };
         let kind = ((cell[1] >> 16) & 0xFF) as u8;
-        if kind == ObjectKind::Free.as_u8() || !marks.mark(raw) {
+        if kind == ObjectKind::Free.as_u8() {
             return PopOutcome::Continue;
         }
+        *word = prev | bit;
         return PopOutcome::Object(raw);
     }
     if let Some(id) = value.as_string() {
@@ -467,7 +471,7 @@ fn pop_value_to_mark(
 
 #[inline(always)]
 pub(super) fn push_slot_words(
-    marks: &mut MarkWords,
+    marks: &mut [u64],
     str_clean: &mut [u64],
     str_compound: &[u64],
     work: &mut Work,
@@ -479,8 +483,13 @@ pub(super) fn push_slot_words(
     }
     if let Some(id) = value.as_object() {
         let raw = id.raw();
-        if marks.mark(raw) {
-            push_gray(&mut work.gray, next, raw);
+        if let Some(word) = marks.get_mut((raw >> 6) as usize) {
+            let prev = *word;
+            let bit = 1u64 << (raw & 63);
+            if prev & bit == 0 {
+                *word = prev | bit;
+                push_gray(&mut work.gray, next, raw);
+            }
         }
     } else if let Some(id) = value.as_string() {
         if !mark_string_slot(str_clean, str_compound, id) {
@@ -493,7 +502,7 @@ pub(super) fn push_slot_words(
 
 #[inline(always)]
 pub(super) fn mark_proto_words(
-    marks: &mut MarkWords,
+    marks: &mut [u64],
     gray: &mut Vec<u32>,
     next: &mut u32,
     cached: &mut u32,
@@ -502,8 +511,15 @@ pub(super) fn mark_proto_words(
     if proto == 0 || proto == *cached {
         return;
     }
+    let Some(word) = marks.get_mut((proto >> 6) as usize) else {
+        *cached = proto;
+        return;
+    };
+    let prev = *word;
+    let bit = 1u64 << (proto & 63);
     *cached = proto;
-    if marks.mark(proto) {
+    if prev & bit == 0 {
+        *word = prev | bit;
         push_gray(gray, next, proto);
     }
 }
@@ -512,7 +528,7 @@ pub(super) fn mark_proto_words(
 #[inline(always)]
 pub(super) fn scan_plain_fast(
     cells: &[[u64; 2]],
-    marks: &mut MarkWords,
+    marks: &mut [u64],
     str_clean: &mut [u64],
     str_compound: &[u64],
     work: &mut Work,
@@ -535,7 +551,7 @@ pub(super) fn scan_plain_fast(
 fn scan_elements_slots(
     elem_slots: &[Option<ElementsKind>],
     elements_id: u32,
-    marks: &mut MarkWords,
+    marks: &mut [u64],
     str_clean: &mut [u64],
     str_compound: &[u64],
     work: &mut Work,
@@ -567,8 +583,11 @@ fn scan_elements_slots(
 
 #[cold]
 #[inline(never)]
-fn mark_shared_owner_slow(marks: &mut MarkWords, gray: &mut Vec<u32>, owner: u32) {
-    if marks.mark(owner) {
+fn mark_shared_owner_slow(marks: &mut [u64], gray: &mut Vec<u32>, owner: u32) {
+    if let Some(word) = marks.get_mut((owner >> 6) as usize)
+        && *word & (1u64 << (owner & 63)) == 0
+    {
+        *word |= 1u64 << (owner & 63);
         gray.push(owner);
     }
 }
@@ -576,7 +595,7 @@ fn mark_shared_owner_slow(marks: &mut MarkWords, gray: &mut Vec<u32>, owner: u32
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn scan_array_fast(
-    marks: &mut MarkWords,
+    marks: &mut [u64],
     str_clean: &mut [u64],
     str_compound: &[u64],
     elem_clean: &mut [u64],
@@ -618,7 +637,7 @@ fn scan_array_fast(
 fn scan_overflow_cold(
     cells: &[[u64; 2]],
     page_class: &[u8],
-    marks: &mut MarkWords,
+    marks: &mut [u64],
     str_clean: &mut [u64],
     str_compound: &[u64],
     work: &mut Work,
@@ -635,16 +654,24 @@ fn scan_overflow_cold(
 }
 
 #[inline(always)]
-pub(super) fn push_obj_raw(marks: &mut MarkWords, gray: &mut Vec<u32>, next: &mut u32, raw: u32) {
-    if raw != 0 && marks.mark(raw) {
-        push_gray(gray, next, raw);
+pub(super) fn push_obj_raw(marks: &mut [u64], gray: &mut Vec<u32>, next: &mut u32, raw: u32) {
+    if raw == 0 {
+        return;
+    }
+    if let Some(word) = marks.get_mut((raw >> 6) as usize) {
+        let prev = *word;
+        let bit = 1u64 << (raw & 63);
+        if prev & bit == 0 {
+            *word = prev | bit;
+            push_gray(gray, next, raw);
+        }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn scan_promise_fast(
-    marks: &mut MarkWords,
+    marks: &mut [u64],
     str_clean: &mut [u64],
     str_compound: &[u64],
     promises: &mut Arena<PromiseData>,
@@ -688,7 +715,7 @@ fn scan_promise_fast(
 fn scan_marked_object(
     cells: &mut [[u64; 2]],
     page_class: &[u8],
-    marks: &mut MarkWords,
+    marks: &mut [u64],
     str_clean: &mut [u64],
     str_compound: &[u64],
     elem_clean: &mut [u64],
@@ -839,7 +866,7 @@ fn scan_marked_object(
 fn drain_fast(
     cells: &mut [[u64; 2]],
     page_class: &[u8],
-    marks: &mut MarkWords,
+    marks: &mut [u64],
     str_clean: &mut [u64],
     str_compound: &[u64],
     elem_clean: &mut [u64],

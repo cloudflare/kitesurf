@@ -37,26 +37,8 @@ pub struct DictObject {
 enum DictIndex {
     #[default]
     Empty,
-    Compact(SwissTable),
+    Compact(Box<[u32]>),
     Wide(Box<[u64]>),
-}
-
-/// SwissTable index: `ctrl` holds one control byte per slot plus a copy of its first eight bytes
-/// at the end, so a group load at any slot stays inside the slice. `slots` holds the entry
-/// position plus one, and is only read for a slot whose control byte matched the probe tag.
-#[derive(Clone, Debug)]
-struct SwissTable {
-    ctrl: Box<[u8]>,
-    slots: Box<[u32]>,
-}
-
-impl SwissTable {
-    fn new(cap: usize) -> Self {
-        Self {
-            ctrl: vec![CTRL_EMPTY; cap + GROUP_WIDTH].into_boxed_slice(),
-            slots: vec![0u32; cap].into_boxed_slice(),
-        }
-    }
 }
 
 /// Slot atom marking a removed entry whose order position is no longer used.
@@ -67,20 +49,12 @@ const DICT_COMPACT_MIN: usize = 32;
 /// as long as comparing it with this many.
 const DICT_SCAN_MAX: usize = 8;
 const COMPACT_POS_MAX: usize = 0xFFFE;
+const EMPTY_U32: u32 = 0;
+const TOMB_U32: u32 = 0x0000_FFFF;
 const EMPTY_SLOT: u64 = 0;
 const TOMBSTONE_SLOT: u64 = 1u64 << 32;
 const DICT_HASH_MUL: u32 = 0x9E37_79B1;
 const DICT_INDEX_MIN: usize = 16;
-/// Control byte of a slot that never held an entry.
-const CTRL_EMPTY: u8 = 0x00;
-/// Control byte of a removed slot; probing continues past it.
-const CTRL_DELETED: u8 = 0x01;
-/// Top bit of a live control byte; the other seven bits hold `h2(atom)`.
-const CTRL_LIVE: u8 = 0x80;
-/// Slots one control-byte probe covers, and the length of the mirrored tail.
-const GROUP_WIDTH: usize = 8;
-const SWAR_ONES: u64 = 0x0101_0101_0101_0101;
-const SWAR_HIGHS: u64 = 0x8080_8080_8080_8080;
 
 const REMOVED: DictEntry = DictEntry {
     atom: REMOVED_ATOM,
@@ -176,79 +150,24 @@ fn target_cap(needed: usize) -> usize {
         .max(DICT_INDEX_MIN)
 }
 
-/// Seven-bit tag of `atom`'s hash with the live bit set, stored in a slot's control byte.
 #[inline(always)]
-fn h2(atom: Atom) -> u8 {
-    (atom.0.wrapping_mul(DICT_HASH_MUL) as u8 & 0x7F) | CTRL_LIVE
-}
-
-/// High bit of each byte that is zero, Mycroft's SWAR zero-byte test.
-#[inline(always)]
-fn zero_bytes(word: u64) -> u64 {
-    word.wrapping_sub(SWAR_ONES) & !word & SWAR_HIGHS
-}
-
-/// True when the probed group has an EMPTY slot, which ends the probe.
-#[inline(always)]
-fn has_empty(word: u64) -> bool {
-    zero_bytes(word) != 0
-}
-
-/// High bit of each byte equal to `byte`. A byte above a true match can be flagged too, so
-/// callers take the lowest flagged byte and compare the entry atom before trusting it.
-#[inline(always)]
-fn match_byte(word: u64, byte: u8) -> u64 {
-    zero_bytes(word ^ (u64::from(byte) * SWAR_ONES))
-}
-
-#[inline(always)]
-fn load_group(ctrl: &[u8], pos: usize) -> u64 {
-    let mut bytes = [0u8; GROUP_WIDTH];
-    bytes.copy_from_slice(&ctrl[pos..pos + GROUP_WIDTH]);
-    u64::from_le_bytes(bytes)
-}
-
-#[inline(always)]
-fn match_slot(pos: usize, mask: usize, matches: u64) -> usize {
-    (pos + ((matches.trailing_zeros() as usize) >> 3)) & mask
-}
-
-/// Writes a slot's control byte and keeps the mirrored tail in sync.
-#[inline(always)]
-fn set_ctrl(ctrl: &mut [u8], mask: usize, slot: usize, byte: u8) {
-    ctrl[slot] = byte;
-    ctrl[((slot.wrapping_sub(GROUP_WIDTH)) & mask) + GROUP_WIDTH] = byte;
-}
-
-#[inline(always)]
-fn write_slot(table: &mut SwissTable, mask: usize, slot: usize, tag: u8, position: u32) {
-    table.slots[slot] = position + 1;
-    set_ctrl(&mut table.ctrl, mask, slot, tag);
-}
-
-#[inline(always)]
-fn find_compact(table: &SwissTable, entries: &[DictEntry], atom: Atom) -> Option<(usize, usize)> {
-    let tag = h2(atom);
-    let mask = table.slots.len() - 1;
-    let mut pos = hash_slot(atom.0, table.slots.len());
+fn find_compact(slots: &[u32], entries: &[DictEntry], atom: Atom) -> Option<(usize, usize)> {
+    let tag_hi = atom.0 << 16;
+    let mask = slots.len() - 1;
+    let mut i = hash_slot(atom.0, slots.len());
     loop {
-        let word = load_group(&table.ctrl, pos);
-        let mut matches = match_byte(word, tag);
-        while matches != 0 {
-            let slot = match_slot(pos, mask, matches);
-            matches &= matches - 1;
-            let position = table.slots[slot].wrapping_sub(1) as usize;
-            if entries
-                .get(position)
-                .is_some_and(|entry| entry.atom == atom)
-            {
-                return Some((slot, position));
-            }
-        }
-        if has_empty(word) {
+        let slot = *slots.get(i)?;
+        if slot == EMPTY_U32 {
             return None;
         }
-        pos = (pos + GROUP_WIDTH) & mask;
+        let diff = slot ^ tag_hi;
+        if diff < 0xFFFF {
+            let pos = (diff - 1) as usize;
+            if entries.get(pos).is_some_and(|entry| entry.atom == atom) {
+                return Some((i, pos));
+            }
+        }
+        i = (i + 1) & mask;
     }
 }
 
@@ -270,71 +189,56 @@ fn find_wide(slots: &[u64], atom: Atom) -> Option<(usize, usize)> {
     }
 }
 
-fn append_compact(table: &mut SwissTable, used: &mut u32, atom: Atom, end: u32) {
-    let tag = h2(atom);
-    let mask = table.slots.len() - 1;
-    let mut pos = hash_slot(atom.0, table.slots.len());
-    loop {
-        let word = load_group(&table.ctrl, pos);
-        let free = match_byte(word, CTRL_EMPTY) | match_byte(word, CTRL_DELETED);
-        if free != 0 {
-            let slot = match_slot(pos, mask, free);
-            if table.ctrl[slot] == CTRL_EMPTY {
-                *used += 1;
-            }
-            write_slot(table, mask, slot, tag, end);
-            return;
-        }
-        pos = (pos + GROUP_WIDTH) & mask;
+fn append_compact(slots: &mut [u32], used: &mut u32, atom: Atom, end: u32) {
+    let mask = slots.len() - 1;
+    let mut i = hash_slot(atom.0, slots.len());
+    while slots[i] != EMPTY_U32 && slots[i] != TOMB_U32 {
+        i = (i + 1) & mask;
     }
+    if slots[i] == EMPTY_U32 {
+        *used += 1;
+    }
+    slots[i] = (atom.0 << 16) | (end + 1);
 }
 
 fn claim_compact(
-    table: &mut SwissTable,
+    slots: &mut [u32],
     entries: &[DictEntry],
     used: &mut u32,
     atom: Atom,
     end: u32,
 ) -> usize {
-    let tag = h2(atom);
-    let mask = table.slots.len() - 1;
-    let mut pos = hash_slot(atom.0, table.slots.len());
+    let tag_hi = atom.0 << 16;
+    let mask = slots.len() - 1;
+    let mut i = hash_slot(atom.0, slots.len());
     let mut first_tomb = None;
     loop {
-        let word = load_group(&table.ctrl, pos);
-        let mut matches = match_byte(word, tag);
-        while matches != 0 {
-            let slot = match_slot(pos, mask, matches);
-            matches &= matches - 1;
-            let position = table.slots[slot].wrapping_sub(1) as usize;
-            if entries
-                .get(position)
-                .is_some_and(|entry| entry.atom == atom)
-            {
-                return position;
-            }
-        }
-        let empties = match_byte(word, CTRL_EMPTY);
-        if first_tomb.is_none() {
-            let below_empty = match empties {
-                0 => u64::MAX,
-                _ => (empties & empties.wrapping_neg()) - 1,
-            };
-            let deleted = match_byte(word, CTRL_DELETED) & below_empty;
-            if deleted != 0 {
-                first_tomb = Some(match_slot(pos, mask, deleted));
-            }
-        }
-        if empties != 0 {
-            let empty = match_slot(pos, mask, empties);
-            let target = first_tomb.unwrap_or_else(|| {
+        let slot = slots[i];
+        if slot == EMPTY_U32 {
+            let target = if let Some(tomb) = first_tomb {
+                tomb
+            } else {
                 *used += 1;
-                empty
-            });
-            write_slot(table, mask, target, tag, end);
+                i
+            };
+            slots[target] = tag_hi | (end + 1);
             return end as usize;
         }
-        pos = (pos + GROUP_WIDTH) & mask;
+        if slot == TOMB_U32 {
+            if first_tomb.is_none() {
+                first_tomb = Some(i);
+            }
+        } else {
+            let diff = slot ^ tag_hi;
+            if diff < 0xFFFF
+                && entries
+                    .get((diff - 1) as usize)
+                    .is_some_and(|entry| entry.atom == atom)
+            {
+                return (diff - 1) as usize;
+            }
+        }
+        i = (i + 1) & mask;
     }
 }
 
@@ -403,12 +307,12 @@ impl DictObject {
         let entry_bytes = count.saturating_mul(core::mem::size_of::<DictEntry>());
         let index_bytes = if count > DICT_SCAN_MAX {
             let cap = target_cap(count);
-            if count >= COMPACT_POS_MAX {
-                cap.saturating_mul(core::mem::size_of::<u64>())
+            let slot_bytes = if count >= COMPACT_POS_MAX {
+                core::mem::size_of::<u64>()
             } else {
-                cap.saturating_mul(core::mem::size_of::<u32>())
-                    .saturating_add(cap + GROUP_WIDTH)
-            }
+                core::mem::size_of::<u32>()
+            };
+            cap.saturating_mul(slot_bytes)
         } else {
             0
         };
@@ -423,7 +327,7 @@ impl DictObject {
             if count >= COMPACT_POS_MAX {
                 DictIndex::Wide(vec![EMPTY_SLOT; cap].into_boxed_slice())
             } else {
-                DictIndex::Compact(SwissTable::new(cap))
+                DictIndex::Compact(vec![EMPTY_U32; cap].into_boxed_slice())
             }
         } else {
             DictIndex::Empty
@@ -465,7 +369,7 @@ impl DictObject {
         }
         match &self.index {
             DictIndex::Empty => self.entries.iter().position(|entry| entry.atom == atom),
-            DictIndex::Compact(table) => find_compact(table, &self.entries, atom).map(|(_, p)| p),
+            DictIndex::Compact(slots) => find_compact(slots, &self.entries, atom).map(|(_, p)| p),
             DictIndex::Wide(slots) => find_wide(slots, atom).map(|(_, p)| p),
         }
     }
@@ -476,7 +380,7 @@ impl DictObject {
         }
         match &self.index {
             DictIndex::Empty => None,
-            DictIndex::Compact(table) => find_compact(table, &self.entries, atom),
+            DictIndex::Compact(slots) => find_compact(slots, &self.entries, atom),
             DictIndex::Wide(slots) => find_wide(slots, atom),
         }
     }
@@ -610,8 +514,8 @@ impl DictObject {
         if is_indexed {
             let grow = match &self.index {
                 DictIndex::Empty => false,
-                DictIndex::Compact(table) => {
-                    needs_grow(self.used, table.slots.len()) || end as usize >= COMPACT_POS_MAX
+                DictIndex::Compact(slots) => {
+                    needs_grow(self.used, slots.len()) || end as usize >= COMPACT_POS_MAX
                 }
                 DictIndex::Wide(slots) => needs_grow(self.used, slots.len()),
             };
@@ -620,7 +524,7 @@ impl DictObject {
             }
             match &mut self.index {
                 DictIndex::Empty => {}
-                DictIndex::Compact(table) => append_compact(table, &mut self.used, atom, end),
+                DictIndex::Compact(slots) => append_compact(slots, &mut self.used, atom, end),
                 DictIndex::Wide(slots) => append_wide(slots, &mut self.used, atom, end),
             }
         }
@@ -648,8 +552,8 @@ impl DictObject {
         }
         let grow = match &self.index {
             DictIndex::Empty => false,
-            DictIndex::Compact(table) => {
-                needs_grow(self.used, table.slots.len()) || end >= COMPACT_POS_MAX
+            DictIndex::Compact(slots) => {
+                needs_grow(self.used, slots.len()) || end >= COMPACT_POS_MAX
             }
             DictIndex::Wide(slots) => needs_grow(self.used, slots.len()),
         };
@@ -659,8 +563,8 @@ impl DictObject {
         let end = end as u32;
         match &mut self.index {
             DictIndex::Empty => end as usize,
-            DictIndex::Compact(table) => {
-                claim_compact(table, &self.entries, &mut self.used, atom, end)
+            DictIndex::Compact(slots) => {
+                claim_compact(slots, &self.entries, &mut self.used, atom, end)
             }
             DictIndex::Wide(slots) => claim_wide(slots, &mut self.used, atom, end),
         }
@@ -695,11 +599,7 @@ impl DictObject {
         }
         match &mut self.index {
             DictIndex::Empty => {}
-            DictIndex::Compact(table) => {
-                let mask = table.slots.len() - 1;
-                table.slots[slot_idx] = 0;
-                set_ctrl(&mut table.ctrl, mask, slot_idx, CTRL_DELETED);
-            }
+            DictIndex::Compact(slots) => slots[slot_idx] = TOMB_U32,
             DictIndex::Wide(slots) => slots[slot_idx] = TOMBSTONE_SLOT,
         }
         let removed = core::mem::replace(&mut self.entries[position], REMOVED);
@@ -749,21 +649,22 @@ impl DictObject {
             self.used = used;
             return;
         }
-        let mut table = SwissTable::new(cap);
-        let mask = cap - 1;
+        let mut slots = vec![EMPTY_U32; cap].into_boxed_slice();
+        let mask = slots.len() - 1;
         let mut used = 0u32;
         for (position, entry) in (0u32..).zip(&self.entries) {
             if entry.atom == REMOVED_ATOM {
                 continue;
             }
-            let mut i = hash_slot(entry.atom.0, cap);
-            while table.ctrl[i] != CTRL_EMPTY {
+            let tag_hi = entry.atom.0 << 16;
+            let mut i = hash_slot(entry.atom.0, slots.len());
+            while slots[i] != EMPTY_U32 {
                 i = (i + 1) & mask;
             }
-            write_slot(&mut table, mask, i, h2(entry.atom), position);
+            slots[i] = tag_hi | (position + 1);
             used += 1;
         }
-        self.index = DictIndex::Compact(table);
+        self.index = DictIndex::Compact(slots);
         self.used = used;
     }
 }
@@ -777,9 +678,7 @@ impl crate::heap::arena::BufferBytes for DictObject {
     fn buffer_bytes(&self) -> usize {
         let index_bytes = match &self.index {
             DictIndex::Empty => 0,
-            DictIndex::Compact(table) => {
-                table.slots.len() * core::mem::size_of::<u32>() + table.ctrl.len()
-            }
+            DictIndex::Compact(slots) => slots.len() * core::mem::size_of::<u32>(),
             DictIndex::Wide(slots) => slots.len() * core::mem::size_of::<u64>(),
         };
         self.entries.capacity() * core::mem::size_of::<DictEntry>() + index_bytes
@@ -1077,141 +976,5 @@ mod tests {
             wide.get(atom(COMPACT_POS_MAX as u32)).map(|e| e.value),
             Some(Value::from_i32(-1))
         );
-    }
-
-    #[test]
-    fn swiss_index_reuses_tombstones_and_keeps_small_dicts_unallocated() {
-        use crate::heap::arena::BufferBytes;
-
-        let flags = PropertyFlags::DEFAULT;
-        let mut small = DictObject::new();
-        for name in 1..=DICT_SCAN_MAX as u32 {
-            small.insert(
-                atom(name),
-                flags,
-                Value::from_i32(name as i32),
-                Value::UNDEFINED,
-            );
-        }
-        assert!(matches!(small.index, DictIndex::Empty));
-        assert_eq!(
-            small.buffer_bytes(),
-            small.entries.capacity() * core::mem::size_of::<DictEntry>()
-        );
-
-        let mut dict = DictObject::new();
-        for name in 1..=40u32 {
-            assert!(
-                dict.insert(
-                    atom(name),
-                    flags,
-                    Value::from_i32(name as i32),
-                    Value::UNDEFINED
-                )
-                .is_none()
-            );
-        }
-        let DictIndex::Compact(table) = &dict.index else {
-            panic!("40 keys must be indexed");
-        };
-        assert_eq!(table.ctrl.len(), table.slots.len() + GROUP_WIDTH);
-        assert_eq!(&table.ctrl[..GROUP_WIDTH], &table.ctrl[table.slots.len()..]);
-        let cap = table.slots.len();
-
-        let prev = dict.insert(atom(17), flags, Value::from_i32(-17), Value::UNDEFINED);
-        assert_eq!(prev.map(|e| e.value), Some(Value::from_i32(17)));
-        assert_eq!(dict.get(atom(17)).and_then(|e| e.value.as_i32()), Some(-17));
-        for name in (1..=40u32).step_by(3) {
-            assert!(dict.remove(atom(name)).is_some());
-            assert!(!dict.contains_key(atom(name)));
-        }
-        for name in 1..=40u32 {
-            let found = dict.get(atom(name)).and_then(|e| e.value.as_i32());
-            let wanted = if name % 3 == 1 {
-                None
-            } else if name == 17 {
-                Some(-17)
-            } else {
-                Some(name as i32)
-            };
-            assert_eq!(found, wanted, "atom {name}");
-        }
-        for name in (1..=40u32).step_by(3) {
-            dict.insert(
-                atom(name),
-                flags,
-                Value::from_i32(name as i32 + 100),
-                Value::UNDEFINED,
-            );
-        }
-        let DictIndex::Compact(table) = &dict.index else {
-            panic!("reinserting into tombstones keeps the index compact");
-        };
-        assert_eq!(table.slots.len(), cap);
-        assert_eq!(&table.ctrl[..GROUP_WIDTH], &table.ctrl[cap..]);
-        for name in 1..=40u32 {
-            let found = dict.get(atom(name)).and_then(|e| e.value.as_i32());
-            let wanted = if name % 3 == 1 {
-                Some(name as i32 + 100)
-            } else if name == 17 {
-                Some(-17)
-            } else {
-                Some(name as i32)
-            };
-            assert_eq!(found, wanted, "atom {name}");
-        }
-        assert_eq!(dict.len(), 40);
-    }
-
-    #[test]
-    fn swiss_index_matches_btreemap_under_heavy_churn() {
-        use std::collections::BTreeMap;
-
-        let flags = PropertyFlags::DEFAULT;
-        let mut dict = DictObject::new();
-        let mut model: BTreeMap<u32, i32> = BTreeMap::new();
-        let mut seed = 0x51ED_270Bu32;
-        for step in 0..6000i32 {
-            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-            let name = (seed >> 13) % 700;
-            let value = Value::from_i32(step);
-            match step % 4 {
-                0 | 1 => {
-                    let old = dict.insert(atom(name), flags, value, Value::UNDEFINED);
-                    assert_eq!(old.and_then(|e| e.value.as_i32()), model.insert(name, step));
-                }
-                2 => {
-                    let removed = dict.remove(atom(name)).and_then(|e| e.value.as_i32());
-                    assert_eq!(removed, model.remove(&name));
-                }
-                _ => {
-                    assert_eq!(
-                        dict.get(atom(name)).and_then(|e| e.value.as_i32()),
-                        model.get(&name).copied()
-                    );
-                }
-            }
-            assert_eq!(dict.len(), model.len());
-        }
-        assert!(
-            model.len() > 400,
-            "churn must exercise a large rehashed dict"
-        );
-        let DictIndex::Compact(table) = &dict.index else {
-            panic!("heavy churn keeps the compact index");
-        };
-        assert!(table.slots.len() >= 512);
-        assert_eq!(table.ctrl.len(), table.slots.len() + GROUP_WIDTH);
-        assert_eq!(&table.ctrl[..GROUP_WIDTH], &table.ctrl[table.slots.len()..]);
-        for name in 0..700u32 {
-            assert_eq!(
-                dict.get(atom(name)).and_then(|e| e.value.as_i32()),
-                model.get(&name).copied(),
-                "atom {name}"
-            );
-        }
-        let mut listed: Vec<u32> = dict.iter().map(|e| e.atom.0).collect();
-        listed.sort_unstable();
-        assert_eq!(listed, model.keys().copied().collect::<Vec<_>>());
     }
 }

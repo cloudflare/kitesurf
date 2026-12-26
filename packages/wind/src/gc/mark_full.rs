@@ -9,7 +9,6 @@ use crate::heap::{
     Arena, ClosureData, ElementsKind, FLAG_CLEAN, FLAG_SHARED_ELEMENTS, Heap, ObjectKind,
     PromiseData, UpvalueCell,
 };
-use crate::heap::bits::MarkWords;
 use crate::heap::upval_slab::UpvalSlab;
 use crate::value::{ObjectId, ShapeId, Value};
 
@@ -49,7 +48,7 @@ pub(super) fn prefetch_batch(cells: &[[u64; 2]], batch: &[u32], last_proto: u32)
 fn scan_marked_object_batched(
     cells: &mut [[u64; 2]],
     page_class: &[u8],
-    marks: &mut MarkWords,
+    marks: &mut [u64],
     str_clean: &mut [u64],
     str_compound: &[u64],
     elem_clean: &mut [u64],
@@ -190,7 +189,7 @@ fn scan_marked_object_batched(
 fn drain_fast_full(
     cells: &mut [[u64; 2]],
     page_class: &[u8],
-    marks: &mut MarkWords,
+    marks: &mut [u64],
     str_clean: &mut [u64],
     str_compound: &[u64],
     elem_clean: &mut [u64],
@@ -322,11 +321,10 @@ pub(super) fn drain_full_in(heap: &mut Heap, work: &mut Work) {
             } = heap;
             let (str_clean, str_compound) = strings.mark_parts();
             let (elem_clean, elem_has_values, elem_slots) = elements.mark_parts();
-            let mut mark_words = MarkWords(marks);
             drain_fast_full(
                 cells.as_mut_slice(),
                 page_class.as_slice(),
-                &mut mark_words,
+                marks.words_mut(),
                 str_clean,
                 str_compound,
                 elem_clean,

@@ -23,7 +23,7 @@ impl Heap {
         Self {
             id: 0,
             cells: Vec::new(),
-            marks: super::bits::MarkBits::default(),
+            marks: super::bits::BitSet::default(),
             written: Vec::new(),
             became_old: 0,
             page_class: Vec::new(),
