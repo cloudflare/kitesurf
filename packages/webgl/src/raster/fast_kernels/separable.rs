@@ -1222,8 +1222,7 @@ fn run_horizontal(
         return false;
     }
     let mut row0 = vec![Lane4::zero(); w];
-    let mut row1 = vec![Lane4::zero(); w];
-    let mut samples = vec![Lane4::zero(); n_samples];
+    let mut row1: Vec<Lane4> = Vec::new();
     let x_s0 = if vrs {
         x0 as f32 + 1.0
     } else {
@@ -1247,20 +1246,20 @@ fn run_horizontal(
         return false;
     }
     let integer_step = (step_texels - step_texels.round()).abs() <= 1e-4;
-    let mut padded: Vec<Lane4> = Vec::new();
     let mut dense: Vec<Lane4> = Vec::new();
     let mut terms: Vec<(i32, Lane4)> = Vec::with_capacity(taps.len() * 2);
-    let mut dmin = 0i32;
-    let mut base0 = 0i32;
     let mut step_i = 0i32;
     let mut padded_origin = 0i32;
+    let mut plen = 0usize;
+    let mut start0 = 0i32;
+    let mut guard = 0usize;
     if integer_step {
         step_i = step_texels.round() as i32;
         let fl0 = cx0.floor();
         if !fl0.is_finite() || fl0.abs() > 1e9 {
             return false;
         }
-        base0 = fl0 as i32;
+        let base0 = fl0 as i32;
         let frac = cx0 - fl0;
         if add_weighted_taps(taps, frac, linear, &mut terms).is_none() {
             return false;
@@ -1268,7 +1267,7 @@ fn run_horizontal(
         let Some((dm, kw)) = dense_from_terms(&terms) else {
             return false;
         };
-        dmin = dm;
+        let dmin = dm;
         dense = kw;
         let base_last = base0 + (n_samples as i32 - 1) * step_i;
         let (lo_base, hi_base) = if base_last >= base0 {
@@ -1278,19 +1277,26 @@ fn run_horizontal(
         };
         padded_origin = lo_base + dmin;
         let hi = hi_base + dmin + dense.len() as i32 - 1;
-        let plen = (hi - padded_origin + 1) as usize;
+        plen = (hi - padded_origin + 1) as usize;
         if plen == 0 || plen > (1 << 20) {
             return false;
         }
-        padded = vec![Lane4::zero(); plen];
+        start0 = base0 - padded_origin + dmin;
+        // Pad the gap between `padded` and `samples` so every tap offset lands on a
+        // distinct 4 KiB page offset (no modulo-256 Lane4 index aliasing).
+        let rem = (plen as isize - start0 as isize).rem_euclid(256) as usize;
+        guard = if dense.len() < 256 {
+            dense.len().saturating_sub(rem)
+        } else {
+            0
+        };
     }
-    let rows: Vec<usize> = if vrs {
-        (y0..y1).step_by(2).collect()
-    } else {
-        (y0..y1).collect()
-    };
+    let mut buf = vec![Lane4::zero(); plen + guard + n_samples];
+    let (padded_full, samples) = buf.split_at_mut(plen + guard);
+    let padded = &mut padded_full[..plen];
+    let row_step = if vrs { 2 } else { 1 };
     let wm1 = w as i32 - 1;
-    for py in rows {
+    for py in (y0..y1).step_by(row_step) {
         let sy = if vrs {
             py as f32 + 1.0
         } else {
@@ -1318,6 +1324,9 @@ fn run_horizontal(
         unpack_row(pixels, r0, w, &mut row0);
         let r1 = (iy + 1).clamp(0, h as i32 - 1) as usize;
         if linear && fy != 0.0 && r1 != r0 {
+            if row1.len() != w {
+                row1.resize(w, Lane4::zero());
+            }
             unpack_row(pixels, r1, w, &mut row1);
             let fy_l = Lane4::splat_f32(fy);
             for (a, b) in row0.iter_mut().zip(row1.iter()) {
@@ -1325,7 +1334,6 @@ fn run_horizontal(
             }
         }
         if integer_step {
-            let plen = padded.len();
             let left = (-padded_origin).clamp(0, plen as i32) as usize;
             padded[..left].fill(row0[0]);
             let src_start = (padded_origin + left as i32).max(0) as usize;
@@ -1336,7 +1344,6 @@ fn run_horizontal(
             if left + mid < plen {
                 padded[left + mid..].fill(row0[w - 1]);
             }
-            let start0 = base0 - padded_origin + dmin;
             if step_i == 1 && !dense.is_empty() {
                 let s0 = start0 as usize;
                 if start0 < 0 || s0 + n_samples + dense.len() - 1 > plen {
@@ -1412,7 +1419,7 @@ fn run_horizontal(
                 *out = acc;
             }
         }
-        write_row(plane, py, x0, &samples, vrs, out);
+        write_row(plane, py, x0, samples, vrs, out);
         if vrs {
             duplicate_row(plane, py, x0, x1 - x0);
         }
