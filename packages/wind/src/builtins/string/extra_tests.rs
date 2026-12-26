@@ -267,3 +267,92 @@ fn zero_match_multi_byte_split_shares_elements_and_cows_on_mutation() {
         vm.heap.miscounted()
     );
 }
+
+#[test]
+fn pad_skips_fill_conversion_when_target_does_not_grow_text() {
+    let cases: &[(&str, &str)] = &[
+        (
+            r#"(() => {
+                var hits = 0;
+                var fill = { toString() { hits++; return 'x'; } };
+                var out = [
+                    'abc'.padStart(2, fill),
+                    'abc'.padStart(2.5, fill),
+                    'abc'.padStart('2', fill),
+                    'abc'.padStart(NaN, fill),
+                    'abc'.padStart(-0, fill),
+                    'abc'.padStart({ valueOf() { return 3; } }, fill),
+                    ''.padStart(0, fill),
+                    'abc'.padEnd(2, fill),
+                    'abc'.padEnd(2.5, fill),
+                    'abc'.padEnd(3, fill),
+                    'abc'.padEnd(-5, fill),
+                    'abc'.padEnd(NaN, fill),
+                    'abc'.padEnd(),
+                    ''.padEnd(0, fill),
+                ];
+                return out.join('|') + '#' + hits;
+            })()"#,
+            "abc|abc|abc|abc|abc|abc||abc|abc|abc|abc|abc|abc|#0",
+        ),
+        (
+            r#"(() => {
+                var out = [];
+                for (var f of [
+                    () => 'abc'.padStart(2.5, Symbol()),
+                    () => 'abc'.padStart(NaN, Symbol()),
+                    () => 'abc'.padEnd(2, Symbol()),
+                    () => 'abc'.padEnd(3, Symbol()),
+                    () => 'abc'.padStart(4, Symbol()),
+                    () => 'abc'.padEnd(4, Symbol()),
+                ]) {
+                    try { out.push(f()); } catch (e) { out.push(e.name); }
+                }
+                return out.join('|');
+            })()"#,
+            "abc|abc|abc|abc|TypeError|TypeError",
+        ),
+        (
+            r#"(() => {
+                function run(method, len) {
+                    var log = [];
+                    var r = String.prototype[method].call(
+                        { toString() { log.push('this'); return 'abc'; } },
+                        { valueOf() { log.push('len'); return len; } },
+                        { toString() { log.push('fill'); return 'x'; } }
+                    );
+                    return r + ':' + log.join(',');
+                }
+                return [
+                    run('padStart', 2),
+                    run('padStart', 3),
+                    run('padStart', 5),
+                    run('padEnd', 2),
+                    run('padEnd', 3),
+                    run('padEnd', 5),
+                ].join('|');
+            })()"#,
+            "abc:this,len|abc:this,len|xxabc:this,len,fill|\
+             abc:this,len|abc:this,len|abcxx:this,len,fill",
+        ),
+        (
+            r#"(() => {
+                var log = [];
+                var badLen = { valueOf() { log.push('len'); throw new RangeError('L'); } };
+                var fill = { toString() { log.push('fill'); return 'x'; } };
+                var out = [];
+                for (var m of ['padStart', 'padEnd']) {
+                    try { 'abc'[m](badLen, fill); out.push('ok'); }
+                    catch (e) { out.push(e.name + ':' + e.message); }
+                    try { String.prototype[m].call(null, badLen, fill); out.push('ok'); }
+                    catch (e) { out.push(e.name); }
+                }
+                return out.join('|') + '#' + log.join(',');
+            })()"#,
+            "RangeError:L|TypeError|RangeError:L|TypeError#len,len",
+        ),
+    ];
+    for (src, expected) in cases {
+        assert_eq!(eval(src), *expected, "{src}");
+    }
+}
