@@ -725,6 +725,14 @@ impl Rasterizer {
             state,
             target,
         );
+        let caps = DrawCaps::new(
+            state,
+            writes_color,
+            color_outputs,
+            uses_discard,
+            frag_depth,
+            force_vm,
+        );
         let color_format = target
             .colors
             .first()
@@ -736,12 +744,11 @@ impl Rasterizer {
             && writes_color
             && color_outputs == 1
             && state.draw_buffers[0] == Some(0);
-        let sample_shifted = state.sample_offset != [0.0, 0.0];
-        let fast_color = if !force_vm
-            && !sample_shifted
+        let fast_color = if !caps.force_vm
+            && caps.unshifted_samples
             && writes_color
-            && !uses_discard
-            && !frag_depth
+            && !caps.uses_discard
+            && !caps.frag_depth
             && state.draw_buffers[1..].iter().all(Option::is_none)
             && !single_f32
         {
@@ -758,12 +765,7 @@ impl Rasterizer {
         if frag_depth || stencil_on || force_vm || a2c {
             self.native_kernel = None;
         }
-        let opaque_direct_color = !needs_depth
-            && !stencil_on
-            && !state.blend.enabled
-            && state.color_mask == [true; 4]
-            && color_outputs == 1
-            && state.draw_buffers[0] == Some(0);
+        let opaque_direct_color = !needs_depth && !stencil_on && caps.opaque_single_rgba8();
         let mut ctx = DrawCtx {
             program,
             fs_uniforms,
@@ -963,18 +965,7 @@ impl Rasterizer {
                 if !frag_depth && !stencil_on && !force_vm && !a2c && preset_kernel.is_none() {
                     self.recognize_native_kernel(program, writes_color);
                 }
-                if self.tris.len() <= 2
-                    && writes_color
-                    && color_outputs == 1
-                    && !state.depth.test_enabled
-                    && !state.stencil.enabled
-                    && !state.blend.enabled
-                    && state.color_mask == [true; 4]
-                    && state.draw_buffers[0] == Some(0)
-                    && !frag_depth
-                    && !ctx.uses_discard
-                    && !force_vm
-                {
+                if self.tris.len() <= 2 && caps.separable_eligible() {
                     let sep_index = usize::from(self.vrs_2x2);
                     if SEPARABLE_TRY[sep_index](
                         self,

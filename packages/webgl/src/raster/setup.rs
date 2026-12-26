@@ -4,7 +4,79 @@
 
 use super::*;
 
+/// Draw-level capability flags shared by the tile-cache fast paths and the flushes.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DrawCaps {
+    pub(super) single_color0_target: bool,
+    pub(super) full_color_mask: bool,
+    pub(super) unshifted_samples: bool,
+    pub(super) no_blend: bool,
+    pub(super) no_stencil: bool,
+    pub(super) no_depth_test: bool,
+    pub(super) can_early_z: bool,
+    pub(super) uses_discard: bool,
+    pub(super) frag_depth: bool,
+    pub(super) force_vm: bool,
+}
+
+impl DrawCaps {
+    pub(super) fn single_color0_draw_buffer(state: &DrawState) -> bool {
+        state.draw_buffers[0] == Some(0)
+    }
+
+    pub(super) fn full_color_mask(state: &DrawState) -> bool {
+        state.color_mask == [true; 4]
+    }
+
+    pub(super) fn unshifted_samples(state: &DrawState) -> bool {
+        state.sample_offset == [0.0, 0.0]
+    }
+
+    pub(super) fn new(
+        state: &DrawState,
+        writes_color: bool,
+        color_outputs: usize,
+        uses_discard: bool,
+        frag_depth: bool,
+        force_vm: bool,
+    ) -> Self {
+        let single_color0 = Self::single_color0_draw_buffer(state);
+        Self {
+            single_color0_target: writes_color && color_outputs == 1 && single_color0,
+            full_color_mask: Self::full_color_mask(state),
+            unshifted_samples: Self::unshifted_samples(state),
+            no_blend: !state.blend.enabled,
+            no_stencil: !state.stencil.enabled,
+            no_depth_test: !state.depth.test_enabled,
+            can_early_z: !frag_depth && !uses_discard,
+            uses_discard,
+            frag_depth,
+            force_vm,
+        }
+    }
+
+    /// Separable blur: opaque single RGBA8 with no depth test, frag depth, or VM.
+    pub(super) fn separable_eligible(&self) -> bool {
+        self.opaque_single_rgba8() && self.no_depth_test && !self.frag_depth && !self.force_vm
+    }
+
+    /// Cached single-output opaque flush: one full-mask RGBA8 target, no blend or discard.
+    pub(super) fn opaque_single_rgba8(&self) -> bool {
+        self.single_color0_target
+            && self.no_stencil
+            && self.no_blend
+            && self.full_color_mask
+            && !self.uses_discard
+    }
+}
+
 impl DrawCtx<'_> {
+    pub(super) fn draw_caps(&self) -> DrawCaps {
+        let (writes, outputs) = (self.writes_color, self.color_outputs);
+        let (discard, frag_depth) = (self.uses_discard, self.frag_depth);
+        DrawCaps::new(self.state, writes, outputs, discard, frag_depth, false)
+    }
+
     pub(super) fn is_flat(&self, slot: usize) -> bool {
         (self.flat_mask >> slot) & 1 != 0
     }
@@ -21,7 +93,7 @@ impl DrawCtx<'_> {
         if !solid && self.writes_color {
             return false;
         }
-        !self.writes_color || (!self.state.blend.enabled && self.state.color_mask == [true; 4])
+        !self.writes_color || (DrawCaps::full_color_mask(self.state) && !self.state.blend.enabled)
     }
 
     /// Fast path 2: opaque, depth-tested, single-RGBA8 shader with no stencil or blend.
@@ -97,7 +169,7 @@ pub(super) fn opaque_draw(
                     CompareFunc::Equal | CompareFunc::Greater | CompareFunc::Gequal
                 )))
         && !state.blend.enabled
-        && state.color_mask == [true; 4]
+        && DrawCaps::full_color_mask(state)
 }
 
 /// Opaque, depth-tested, single-RGBA8 cutout draw: `fast_opaque` with discard allowed.
@@ -118,7 +190,7 @@ pub(super) fn opaque_discard_draw(
         && state.depth.test_enabled
         && matches!(state.depth.func, CompareFunc::Less | CompareFunc::Lequal)
         && !state.blend.enabled
-        && state.color_mask == [true; 4]
+        && DrawCaps::full_color_mask(state)
 }
 
 /// Opaque, untested, single-RGBA8 draw with a non-trivial shader: depth is inert.
@@ -136,7 +208,7 @@ pub(super) fn opaque_untested_draw(
         && !state.stencil.enabled
         && !state.depth.test_enabled
         && !state.blend.enabled
-        && state.color_mask == [true; 4]
+        && DrawCaps::full_color_mask(state)
         && state.draw_buffers[0] == Some(0)
 }
 
@@ -216,6 +288,7 @@ pub(super) fn blend_fast_kind(
     color_outputs: usize,
     color_is_rgba8: bool,
 ) -> BlendFastKind {
+    let caps = DrawCaps::new(state, writes_color, color_outputs, false, false, false);
     let blend = &state.blend;
     let depth_ok = !state.depth.test_enabled
         || matches!(
@@ -231,9 +304,9 @@ pub(super) fn blend_fast_kind(
         || color_outputs != 1
         || !color_is_rgba8
         || state.draw_buffers[0] != Some(0)
-        || state.stencil.enabled
-        || state.color_mask != [true; 4]
-        || !blend.enabled
+        || !caps.no_stencil
+        || !caps.full_color_mask
+        || caps.no_blend
         || !depth_ok
     {
         return BlendFastKind::None;
@@ -491,9 +564,28 @@ pub(super) fn blend_fast_color(
 
 /// True when a discard draw commits opaque single-output RGBA8 straight into the tile cache.
 pub(super) fn discard_cached_commit(ctx: &DrawCtx<'_>) -> bool {
-    !ctx.state.stencil.enabled
-        && !ctx.state.blend.enabled
-        && ctx.state.color_mask == [true; 4]
-        && ctx.color_outputs == 1
-        && ctx.state.draw_buffers[0] == Some(0)
+    let caps = ctx.draw_caps();
+    let single = ctx.color_outputs == 1 && ctx.state.draw_buffers[0] == Some(0);
+    caps.no_stencil && caps.no_blend && caps.full_color_mask && single
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draw_caps_predicates_gate_on_state() {
+        let base = DrawState::default();
+        let ok = DrawCaps::new(&base, true, 1, false, false, false);
+        assert!(ok.separable_eligible() && ok.opaque_single_rgba8());
+        let mut states = [base; 3];
+        states[0].blend.enabled = true;
+        states[1].draw_buffers[0] = Some(1);
+        states[2].color_mask = [true, true, true, false];
+        for state in states {
+            let caps = DrawCaps::new(&state, true, 1, false, false, false);
+            assert!(!caps.separable_eligible() && !caps.opaque_single_rgba8());
+        }
+        assert!(!DrawCaps::new(&base, true, 1, false, true, false).separable_eligible());
+    }
 }

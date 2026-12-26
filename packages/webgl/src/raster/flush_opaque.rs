@@ -302,14 +302,13 @@ impl<'a> Raster<'a> {
     #[inline(never)]
     pub(super) fn flush_single(&mut self, alive_bits: u32, early: u32, front: bool) {
         let ctx = self.ctx;
+        let caps = ctx.draw_caps();
         if self.cache.is_none()
-            && ctx.writes_color
-            && ctx.color_outputs == 1
-            && ctx.state.draw_buffers[0] == Some(0)
-            && !ctx.state.stencil.enabled
-            && !ctx.state.depth.test_enabled
-            && !ctx.frag_depth
-            && ctx.state.color_mask == [true; 4]
+            && caps.single_color0_target
+            && caps.no_stencil
+            && caps.no_depth_test
+            && !caps.frag_depth
+            && caps.full_color_mask
         {
             let code = if !ctx.state.blend.enabled {
                 0u8
@@ -335,15 +334,7 @@ impl<'a> Raster<'a> {
             }
         }
         let tile = *self.tile;
-        if self.cache.is_some()
-            && ctx.writes_color
-            && ctx.color_outputs == 1
-            && ctx.state.draw_buffers[0] == Some(0)
-            && !ctx.uses_discard
-            && !ctx.frag_depth
-            && !ctx.state.blend.enabled
-            && ctx.state.color_mask == [true; 4]
-        {
+        if self.cache.is_some() && caps.opaque_single_rgba8() && !caps.frag_depth {
             self.flush_single_cached_color(alive_bits, early, front);
             return;
         }

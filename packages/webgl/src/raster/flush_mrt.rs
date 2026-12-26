@@ -53,10 +53,11 @@ impl<'a> Raster<'a> {
     pub(super) fn flush_mrt_opaque(&mut self, alive_bits: u32, early: u32, front: bool) -> bool {
         let ctx = self.ctx;
         let count = ctx.color_outputs;
-        if ctx.uses_discard
-            || ctx.state.stencil.enabled
-            || ctx.state.blend.enabled
-            || ctx.state.color_mask != [true; 4]
+        let caps = ctx.draw_caps();
+        if caps.uses_discard
+            || !caps.no_stencil
+            || !caps.no_blend
+            || !caps.full_color_mask
             || ctx.force_opaque_alpha
             || count == 0
             || count > MAX_MRT_OUTPUTS

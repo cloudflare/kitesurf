@@ -34,15 +34,14 @@ pub(super) struct RectTri<'a> {
 /// True when this draw routes to the untested tile walkers that understand rects.
 pub(super) fn can_collapse_rect(ctx: &DrawCtx<'_>) -> bool {
     let state = ctx.state;
-    if !ctx.writes_color
-        || ctx.color_outputs != 1
-        || state.draw_buffers[0] != Some(0)
-        || state.color_mask != [true; 4]
-        || state.stencil.enabled
-        || state.depth.test_enabled
-        || ctx.frag_depth
-        || ctx.uses_discard
-        || state.sample_offset != [0.0, 0.0]
+    let caps = ctx.draw_caps();
+    if !caps.single_color0_target
+        || !caps.full_color_mask
+        || !caps.no_stencil
+        || !caps.no_depth_test
+        || caps.frag_depth
+        || caps.uses_discard
+        || !caps.unshifted_samples
     {
         return false;
     }
@@ -60,7 +59,7 @@ pub(super) fn can_collapse_rect(ctx: &DrawCtx<'_>) -> bool {
         return false;
     }
     if ctx.color_is_rgba8 {
-        if state.blend.enabled {
+        if !caps.no_blend {
             blend_fast_kind(
                 state,
                 ctx.writes_color,
@@ -70,7 +69,7 @@ pub(super) fn can_collapse_rect(ctx: &DrawCtx<'_>) -> bool {
         } else {
             ctx.fast_color.is_none()
         }
-    } else if state.blend.enabled {
+    } else if !caps.no_blend {
         is_one_one_add_blend(&state.blend)
     } else {
         ctx.fast_color.is_none()

@@ -304,6 +304,7 @@ impl TileMode {
 
     fn new(r: &Raster<'_>) -> Self {
         let ctx = r.ctx;
+        let caps = ctx.draw_caps();
         let cache = r.cache.is_some();
         let fast_solid = cache && ctx.fast_solid_or_stencil();
         // Blended, untested draws need no per-quad depth work, so they share the cheap
@@ -318,13 +319,12 @@ impl TileMode {
         // testing against the target depth plane and letting `flush_mrt` batch the writes.
         let mrt_opaque_zless = ctx.color_outputs > 1
             && ctx.writes_color
-            && !ctx.uses_discard
-            && !ctx.frag_depth
-            && !ctx.state.stencil.enabled
-            && !ctx.state.blend.enabled
-            && ctx.state.color_mask == [true; 4]
+            && caps.can_early_z
+            && caps.no_stencil
+            && caps.no_blend
+            && caps.full_color_mask
             && ctx.has_depth
-            && ctx.state.depth.test_enabled
+            && !caps.no_depth_test
             && matches!(
                 ctx.state.depth.func,
                 CompareFunc::Less | CompareFunc::Lequal
@@ -339,11 +339,8 @@ impl TileMode {
             && !ctx.cache.depth_store
             && !ctx.cache.stencil_load
             && !ctx.cache.stencil_store;
-        let hiz_track = ctx.state.depth.test_enabled
-            && ctx.state.depth.write_mask
-            && !ctx.uses_discard
-            && !ctx.frag_depth
-            && cache;
+        let hiz_track =
+            !caps.no_depth_test && ctx.state.depth.write_mask && caps.can_early_z && cache;
         #[cfg(test)]
         let persistent = r.persistent_hiz;
         #[cfg(not(test))]
