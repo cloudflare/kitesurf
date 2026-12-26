@@ -29,7 +29,7 @@ import {
   streamGetReader,
 } from "./native-http.ts";
 import { getDocumentBaseUrl, ksGlobal, ksGlobalByKey, state } from "./state.ts";
-import { takeTrustedRequestMeta } from "./trusted-fetch.ts";
+import { isTrustedInit, takeTrustedRequestMeta } from "./trusted-fetch.ts";
 import { routeViaSession } from "./session-outbound.ts";
 import { extractMimeType, serializeMimeType, setBlobMimeType } from "./mime-type.ts";
 import { determineReferrer, parseReferrerPolicy } from "@kitesurf/script-gate/referrer-policy";
@@ -2708,7 +2708,11 @@ export function installFetchShim(): void {
         resolved = (baseUrl ? new URL(text, baseUrl).toString() : text) as typeof input;
       }
     }
-    if (requestUrlHasCredentials(resolved)) {
+    // Only page fetch() refuses credentials. Engine requests (XHR, WebSocket, EventSource, module
+    // scripts, subresources) go out with them stripped, as Chrome loads those.
+    const engineRequest =
+      isTrustedInit(init) || (isObjectLike(init) && trustedWebSocketUpgradeInits.has(init));
+    if (!engineRequest && requestUrlHasCredentials(resolved)) {
       throw new TypeError(
         "Failed to execute 'fetch': Request cannot be constructed from a URL that includes credentials.",
       );

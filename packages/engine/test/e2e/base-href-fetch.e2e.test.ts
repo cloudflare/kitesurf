@@ -278,3 +278,32 @@ test("a runtime-inserted classic script under a credentialed <base href> fires e
   expect(observed).toEqual({ event: "error", ran: [], fetchOutcome: "TypeError" });
   expect(requests.some((url) => url.includes("credentialed-base"))).toBe(false);
 }, 60_000);
+
+test("XHR and inserted module scripts still load under a credentialed <base href>", async ({
+  page,
+}) => {
+  await page.goto(docUrl(`<base href="https://user:pass@ks.invalid/__fixtures/">`), {
+    waitUntil: "load",
+  });
+
+  const observed = await page.evaluate(async () => {
+    const xhrStatus = await new Promise<number | string>((resolve) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open("GET", "echo-headers.json");
+      xhr.addEventListener("load", () => resolve(xhr.status));
+      xhr.addEventListener("error", () => resolve("error"));
+      xhr.send();
+    });
+    const moduleEvent = await new Promise<string>((resolve) => {
+      const script = document.createElement("script");
+      script.type = "module";
+      script.src = "inserted-module/tool.js";
+      script.addEventListener("load", () => resolve("load"));
+      script.addEventListener("error", () => resolve("error"));
+      document.head.appendChild(script);
+    });
+    return { xhrStatus, moduleEvent, moduleRan: Reflect.get(globalThis, "__insertedModule") ?? [] };
+  });
+
+  expect(observed).toEqual({ xhrStatus: 200, moduleEvent: "load", moduleRan: ["tool"] });
+}, 60_000);

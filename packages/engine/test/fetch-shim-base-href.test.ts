@@ -16,6 +16,16 @@ const { cancelSessionResponseBodies, clearSessionOutbound, setSessionOutbound } 
     clearSessionOutbound: (stub: SessionOutbound) => void;
     setSessionOutbound: (stub: SessionOutbound) => void;
   };
+const { captureTrustedFetch, trustedFetch } = (await vi.importActual(
+  "../../page-script/src/trusted-fetch.ts",
+)) as {
+  captureTrustedFetch: () => void;
+  trustedFetch: (
+    input: string,
+    init?: RequestInit,
+    meta?: { resourceType?: string },
+  ) => Promise<Response>;
+};
 const stateModule = (await vi.importActual("../../page-script/src/state.ts")) as {
   getDocumentBaseUrl: () => string;
   state: {
@@ -40,6 +50,7 @@ const originalDocument = state.document;
 
 beforeAll(() => {
   installFetchShim();
+  captureTrustedFetch();
 });
 
 beforeEach(() => {
@@ -101,6 +112,27 @@ describe("fetch shim <base href> resolution", () => {
     await expect(fetch("api/items")).rejects.toThrow(TypeError);
     await expect(fetch("https://user:pass@origin.test/app/api/items")).rejects.toThrow(TypeError);
     expect(seenUrls).toEqual([]);
+  });
+
+  it("lets engine requests through trustedFetch keep a credentialed URL", async () => {
+    state.document = { baseURI: "https://user:pass@origin.test/app/" };
+    const seenUrls: string[] = [];
+    installed = async (request) => {
+      seenUrls.push(request.url);
+      return new Response("ok", { status: 200 });
+    };
+    setSessionOutbound(installed);
+
+    const xhrLike = await trustedFetch("https://user:pass@origin.test/app/api/items", undefined, {
+      resourceType: "XHR",
+    });
+    expect(xhrLike.status).toBe(200);
+    const workerLike = await trustedFetch("https://user:pass@origin.test/app/worker.js");
+    expect(workerLike.status).toBe(200);
+    expect(seenUrls).toHaveLength(2);
+    // Page fetch() under the same base still refuses.
+    await expect(fetch("api/items")).rejects.toThrow(TypeError);
+    expect(seenUrls).toHaveLength(2);
   });
 
   it("resolves an explicit relative referrer against document.baseURI", async () => {
