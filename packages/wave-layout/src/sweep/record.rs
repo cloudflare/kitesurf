@@ -519,6 +519,11 @@ pub(super) struct Origin {
 }
 
 impl Records {
+    /// The first live block record of `node`, when the node map is ready.
+    pub(super) fn node_of(&self, node: NodeId) -> Option<u32> {
+        self.nodes.get(&node).copied()
+    }
+
     pub(super) fn shrink(&mut self) {
         self.blocks.shrink();
         self.paragraphs.shrink();
@@ -535,6 +540,7 @@ impl Records {
         self.counter_pieces.shrink();
         self.live_memo.shrink_to_fit();
         self.leaf_spaces.shrink();
+        self.nodes.shrink_to_fit();
         // A saved range that holds one block skips too little work to keep.
         self.reuse
             .saved

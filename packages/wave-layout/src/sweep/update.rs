@@ -511,6 +511,9 @@ fn write(
         return;
     };
     for (index, block) in patches.blocks {
+        if block.flags & RECORD_FLOATED != 0 {
+            records.has_floats = true;
+        }
         if let Some(slot) = records.blocks.get_mut(index) {
             *slot = block;
         }

@@ -143,6 +143,8 @@ pub(crate) struct RecordLayout {
     leaf_boxes: bool,
     /// Compact fragments of column islands from the last layout.
     column_islands: ColumnIslands,
+    /// The dirty mark buffer, reused between layouts so only touched records clear.
+    marks: Marks,
     scratch: Box<FragScratch>,
 }
 
@@ -919,6 +921,7 @@ fn prepare_layout(
                 print_media: doc.is_print_media(),
                 leaf_boxes: layout.leaf_boxes,
                 column_islands: ColumnIslands::default(),
+                marks: Marks::default(),
                 scratch,
             })
         }
@@ -935,6 +938,7 @@ fn prepare_layout(
             print_media: doc.is_print_media(),
             leaf_boxes: false,
             column_islands: ColumnIslands::default(),
+            marks: Marks::default(),
             scratch: Box::default(),
         }),
     }
@@ -995,7 +999,7 @@ fn layout_phase<'a>(
     missing: &mut Vec<Option<Arc<BoxStyle>>>,
 ) -> Result<(), String> {
     let mut styles = styles;
-    let mut marks = Marks::default();
+    let mut marks = std::mem::take(&mut layout.marks);
     let since = since_for(
         doc,
         &mut *styles,
@@ -1059,9 +1063,8 @@ fn layout_phase<'a>(
             &mut layout.width_store,
         )?;
     }
-    // Marks and the old records are only read during the sweep; drop them before the
-    // fragment bridge so old and new records are not both live at peak.
-    drop(marks);
+    // Keep the mark buffer for the next edit so its bytes need no full zeroing.
+    layout.marks = marks;
     clear_kept(&mut layout.lines);
     *layout.widths = finder.into_widths();
     install_records(&mut layout.records, records);
@@ -1076,7 +1079,7 @@ fn layout_phase<'a>(
         &layout.box_ids,
         &mut *layout.scratch,
     )?;
-    prepare_paragraphs(&layout.records, &mut *layout.scratch)?;
+    prepare_paragraphs(&mut layout.records, &mut *layout.scratch)?;
     fill_missing_styles(
         doc,
         &mut *styles,
@@ -1187,7 +1190,7 @@ fn map_blocks(
 
 /// Build the paragraph index and reset the per-pass fragment scratch.
 #[inline(never)]
-fn prepare_paragraphs(records: &Records, scratch: &mut FragScratch) -> Result<(), String> {
+fn prepare_paragraphs(records: &mut Records, scratch: &mut FragScratch) -> Result<(), String> {
     let block_count = records.blocks.len() as usize;
     reset(&mut scratch.para_start, block_count + 1, 0);
     for paragraph in records.paragraphs.iter() {
@@ -1224,7 +1227,10 @@ fn prepare_paragraphs(records: &Records, scratch: &mut FragScratch) -> Result<()
     }
     reset(&mut scratch.has_child, block_count, false);
     let mut prev: Option<u32> = None;
+    let mut nodes = std::mem::take(&mut records.nodes);
+    nodes.clear();
     for (id, block) in records.blocks.live() {
+        nodes.entry(block.node).or_insert(id);
         if let Some(parent) = prev {
             if block.parent == parent {
                 if block.flags & (RECORD_ATOMIC | RECORD_POSITIONED) != 0 {
@@ -1235,6 +1241,8 @@ fn prepare_paragraphs(records: &Records, scratch: &mut FragScratch) -> Result<()
         }
         prev = Some(id);
     }
+    records.nodes = nodes;
+    records.nodes_ready = true;
     reset(&mut scratch.frag_of, block_count, None);
     reset(&mut scratch.content_widths, block_count, 0.0);
     // Only paragraphs with an atomic range need a fragment and origin; key them by range.

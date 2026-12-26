@@ -134,6 +134,9 @@ impl<'a> NodeLookup<'a> {
     }
 
     pub(super) fn get(&self, node: NodeId) -> Option<u32> {
+        if self.records.nodes_ready {
+            return self.records.node_of(node);
+        }
         if let Some(map) = self.map.get() {
             return map.get(&node).copied();
         }

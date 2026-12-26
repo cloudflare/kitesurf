@@ -289,6 +289,12 @@ pub(crate) struct Records {
     pub(super) live_memo: rustc_hash::FxHashMap<(crate::BoxId, u64), super::island::Island>,
     /// Every live leaf keeps the space it was laid out with, sorted by record.
     pub(super) leaf_spaces: LeafSpaces,
+    /// Node to its first live block record, built by the fragment bridge for the next edit.
+    pub(super) nodes: rustc_hash::FxHashMap<NodeId, u32>,
+    /// Whether `nodes` maps the live blocks of this record set.
+    pub(super) nodes_ready: bool,
+    /// Whether any live block carries `RECORD_FLOATED`, so float scans can skip an empty set.
+    pub(super) has_floats: bool,
 }
 
 impl Records {

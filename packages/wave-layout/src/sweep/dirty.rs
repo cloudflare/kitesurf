@@ -51,11 +51,22 @@ pub struct Marks {
     candidates: Vec<(u32, NodeId, u32)>,
     chain: Vec<(u32, NodeId)>,
     list_parents: Vec<NodeId>,
+    /// Records whose byte was nonzero, so a reused buffer clears only them.
+    touched: Vec<u32>,
 }
 
 impl Marks {
     pub(super) fn reset(&mut self) {
-        self.bytes.clear();
+        if self.spread {
+            self.bytes.fill(0);
+        } else {
+            for &index in &self.touched {
+                if let Some(byte) = self.bytes.get_mut(index as usize) {
+                    *byte = 0;
+                }
+            }
+        }
+        self.touched.clear();
         self.roots.clear();
         self.counters = false;
         self.spread = false;
@@ -120,18 +131,30 @@ impl Marks {
         let Some(&(holder, holder_node)) = self.chain.first() else {
             return;
         };
-        let was_dirty = self.bytes[holder as usize] & ANY != 0;
-        self.bytes[holder as usize] |= mark;
+        let Some(slot) = self.bytes.get_mut(holder as usize) else {
+            return;
+        };
+        let was_dirty = *slot & ANY != 0;
+        if *slot == 0 {
+            self.touched.push(holder);
+        }
+        *slot |= mark;
         if !was_dirty {
             let depth = self.chain.len() as u32;
             self.candidates.push((holder, holder_node, depth));
         }
         for position in 1..self.chain.len() {
             let ancestor = self.chain[position].0;
-            if self.bytes[ancestor as usize] & BELOW != 0 {
+            let Some(slot) = self.bytes.get_mut(ancestor as usize) else {
+                break;
+            };
+            if *slot & BELOW != 0 {
                 break;
             }
-            self.bytes[ancestor as usize] |= BELOW;
+            if *slot == 0 {
+                self.touched.push(ancestor);
+            }
+            *slot |= BELOW;
         }
     }
 
@@ -258,6 +281,17 @@ fn resolve_nodes(
             add_chain(doc, node, &mut found);
         }
     }
+    if found.is_empty() {
+        return found;
+    }
+    if records.nodes_ready {
+        for (node, slot) in found.iter_mut() {
+            if slot.is_none() {
+                *slot = records.node_of(*node);
+            }
+        }
+        return found;
+    }
     for (index, block) in records.blocks.live() {
         if let Some(slot) = found.get_mut(&block.node) {
             if slot.is_none() {
@@ -306,6 +340,7 @@ pub(super) fn build(
         || (!emptied.is_empty() && other_bits);
     out.counters = changes.is_none() && !is_unknown && damage.contains(Damage::COUNTERS);
     if is_unknown {
+        out.bytes.clear();
         out.bytes.resize(record_count as usize, DIRTY);
         out.spread = true;
         if record_count > 0 {
@@ -315,6 +350,7 @@ pub(super) fn build(
     }
     let dirty = DirtyNodes::of(doc);
     if !out.counters && changes.is_none() && emptied.is_empty() && dirty.nodes().is_empty() {
+        out.bytes.clear();
         return;
     }
     out.bytes.resize(record_count as usize, 0);

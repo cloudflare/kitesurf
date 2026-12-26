@@ -321,6 +321,7 @@ impl Records {
     }
 
     fn copy_range(&mut self, old: &Self, saved: &Saved) {
+        self.has_floats |= old.has_floats;
         let start = saved.inputs.start;
         let end = saved.end;
         if let Some(first) = old.first_dead.filter(|first| *first < end.block) {

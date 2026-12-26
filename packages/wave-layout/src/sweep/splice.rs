@@ -11,7 +11,7 @@ use thin_vec::ThinVec;
 use super::walk::nested::Mark;
 use super::record::{
     BlockRecord, ParagraphOverflow, ParagraphRecord, PositionedRecord, RecordList, NO_RECORD,
-    RECORD_DEAD,
+    RECORD_DEAD, RECORD_FLOATED,
 };
 use super::walk::Records;
 use crate::sweep::lines::{AtomicRange, ExclusionRange, ParagraphRange};
@@ -298,6 +298,9 @@ impl Records {
         let mut local = Records::default();
         for at in s..e {
             let block = *self.blocks.get(at).ok_or("block")?;
+            if block.flags & RECORD_FLOATED != 0 {
+                local.has_floats = true;
+            }
             let parent = if block.parent == NO_RECORD || block.parent < s || block.parent >= e {
                 NO_RECORD
             } else {
@@ -552,9 +555,14 @@ impl Records {
             }
         }
 
+        self.nodes_ready = false;
+        self.has_floats |= new.has_floats;
         self.blocks.replace_range(s, e, &new.blocks)?;
         for at in 0..new_len {
             let local = *new.blocks.get(at).ok_or("block")?;
+            if local.flags & RECORD_FLOATED != 0 {
+                self.has_floats = true;
+            }
             let parent = if at == 0 {
                 old_root.parent
             } else {

@@ -1334,26 +1334,14 @@ impl Sweep<'_, '_> {
                 if role == Role::Inline {
                     if let Some(child_style) = style {
                         let special = is_special(el);
-                        let is_atomic = if child_display == DisplayMode::Inline && !special {
-                            false
-                        } else {
-                            self.atomic_candidate(node, Some(child_style))
-                        };
-                        goes_inside = child_display == DisplayMode::Inline && !is_atomic;
-                        if goes_inside {
-                            let obstacle = self.note_inline(
-                                node,
-                                child_style,
-                                child_display,
-                                child_flat,
-                                special,
-                                run,
-                            );
-                            run.obstacle = run.obstacle.or(obstacle);
-                        } else {
-                            self.inline_atomic_candidate(node, Some(child_style), is_atomic, run);
-                        }
-                        run.joins |= !goes_inside;
+                        goes_inside = self.inline_child(
+                            node,
+                            child_style,
+                            child_display,
+                            child_flat,
+                            special,
+                            run,
+                        );
                     }
                 } else {
                     match Self::scan_inline_role(node, role, run) {
@@ -1399,6 +1387,33 @@ impl Sweep<'_, '_> {
             }
             _ => InlineRole::Continue,
         }
+    }
+
+    /// Handle an inline child of an inline element and say whether the scan descends into it.
+    fn inline_child(
+        &mut self,
+        node: NodeId,
+        child_style: u32,
+        child_display: DisplayMode,
+        child_flat: bool,
+        special: bool,
+        run: &mut Run,
+    ) -> bool {
+        let is_atomic = if child_display == DisplayMode::Inline && !special {
+            false
+        } else {
+            self.atomic_candidate(node, Some(child_style))
+        };
+        let goes_inside = child_display == DisplayMode::Inline && !is_atomic;
+        if goes_inside {
+            let obstacle =
+                self.note_inline(node, child_style, child_display, child_flat, special, run);
+            run.obstacle = run.obstacle.or(obstacle);
+        } else {
+            self.inline_atomic_candidate(node, Some(child_style), is_atomic, run);
+        }
+        run.joins |= !goes_inside;
+        goes_inside
     }
 
     /// Why the old engine has to lay out lines with this inline element. Without a reason, its
@@ -1604,6 +1619,7 @@ impl Sweep<'_, '_> {
             root.flags |= super::record::RECORD_FLOATED;
             root.x = dx + phys + used.shift.0;
             root.y = dy + block_origin + used.shift.1;
+            self.records.has_floats = true;
         }
     }
 

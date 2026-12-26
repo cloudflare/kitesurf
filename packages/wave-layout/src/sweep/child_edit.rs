@@ -91,6 +91,9 @@ fn float_reaches(records: &Records, root: u32, child_top: f32) -> bool {
     let Some(top) = absolute(root) else {
         return true;
     };
+    if !records.has_floats {
+        return false;
+    }
     let limit = top + child_top;
     records.blocks.live().any(|(id, block)| {
         block.flags & RECORD_FLOATED != 0
@@ -647,10 +650,10 @@ fn outside_positioned(
                         entry.style.is_abs_cb()
                     }
                 });
+                if establishes && passed_root {
+                    return Err("positioned");
+                }
                 if establishes {
-                    if passed_root {
-                        return Err("positioned");
-                    }
                     break false;
                 }
             }
