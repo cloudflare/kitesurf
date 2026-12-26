@@ -12,9 +12,8 @@ use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 use crate::vm::{OpResult, Vm};
 
 use super::may_have_accessor;
-use super::proto_cache::{self, Accessor};
+use super::proto_cache::{self, Accessor, GetterEntry};
 
-const SHAPE_GETTERS: usize = 512;
 pub(crate) const ACCESSOR_TRIVIAL_BIT: u32 = 1 << 8;
 const ACCESSOR_AUX_MASK: u64 = !((ACCESSOR_TRIVIAL_BIT as u64) << 32);
 
@@ -33,45 +32,129 @@ pub(crate) enum TrivialGetter {
     },
 }
 
-#[derive(Clone, Copy)]
-enum TrivialSlot {
-    Shape(usize),
-    Getter(usize),
-}
+pub(super) const TRIVIAL_NONE: u8 = 0;
+const TRIVIAL_CONST: u8 = 1;
+const TRIVIAL_THIS: u8 = 2;
+const TRIVIAL_UPVAL: u8 = 3;
+const TRIVIAL_OWN_FIELD: u8 = 4;
 
-/// Direct-mapped cache of resolved plain closures for getter-only shape slots.
-/// Not a GC root; `gc_object_epoch` and `chunks.evictions()` invalidate on GC or eviction.
-#[derive(Clone, Copy)]
-pub(super) struct ShapeGetterEntry {
-    getter_bits: u64,
-    epochs: u64,
-    target: Option<crate::vm::call::Target>,
-    trivial: TrivialGetter,
-}
-
-impl ShapeGetterEntry {
+impl GetterEntry {
     pub(super) const EMPTY: Self = Self {
-        getter_bits: 0,
-        epochs: 0,
+        subject: 0,
+        epoch: 0,
+        code_epoch_flags: 0,
+        trivial_data: 0,
         target: None,
-        trivial: TrivialGetter::None,
     };
+
+    #[inline(always)]
+    pub(super) fn flags(self) -> u8 {
+        (self.code_epoch_flags as u8) & 0x47
+    }
+
+    #[inline(always)]
+    pub(super) fn code_epoch(self) -> u32 {
+        self.code_epoch_flags >> 8
+    }
+
+    #[inline(always)]
+    pub(super) fn trivial(self) -> TrivialGetter {
+        TrivialGetter::unpack(
+            ((self.code_epoch_flags as u8) >> proto_cache::TRIVIAL_SHIFT)
+                & proto_cache::TRIVIAL_MASK,
+            self.trivial_data,
+        )
+    }
+
+    #[inline(always)]
+    pub(super) fn set_trivial(&mut self, tag: u8, data: u64) {
+        self.trivial_data = data;
+        self.code_epoch_flags = (self.code_epoch_flags & !0x38)
+            | u32::from((tag & proto_cache::TRIVIAL_MASK) << proto_cache::TRIVIAL_SHIFT);
+    }
+
+    #[inline(always)]
+    pub(super) fn target(self) -> Option<crate::vm::call::Target> {
+        self.target
+    }
+
+    #[inline(always)]
+    pub(super) fn new(
+        subject: u64,
+        epoch: u32,
+        code_epoch: u32,
+        flags: u8,
+        tag: u8,
+        trivial_data: u64,
+        target: crate::vm::call::Target,
+    ) -> Self {
+        let code_epoch_flags = ((code_epoch & proto_cache::CODE_EPOCH_MASK) << 8)
+            | u32::from(flags)
+            | u32::from((tag & proto_cache::TRIVIAL_MASK) << proto_cache::TRIVIAL_SHIFT);
+        Self {
+            subject,
+            epoch,
+            code_epoch_flags,
+            trivial_data,
+            target: Some(target),
+        }
+    }
 }
 
-#[inline(always)]
-fn shape_getter_epochs(vm: &Vm) -> u64 {
-    (u64::from(vm.heap.shapes.gc_object_epoch()) << 32) | u64::from(vm.chunks.evictions())
+impl TrivialGetter {
+    #[inline(always)]
+    pub(super) fn pack(self) -> (u8, u64) {
+        match self {
+            Self::None => (TRIVIAL_NONE, 0),
+            Self::Const(val) => (TRIVIAL_CONST, val.to_bits()),
+            Self::This => (TRIVIAL_THIS, 0),
+            Self::Upval(raw) => (TRIVIAL_UPVAL, u64::from(raw)),
+            Self::OwnField {
+                atom,
+                shape,
+                offset,
+            } => {
+                let shape16 = if shape.0 <= u16::MAX as u32 {
+                    shape.0 as u16
+                } else {
+                    0
+                };
+                let data =
+                    u64::from(atom.0) | (u64::from(shape16) << 32) | (u64::from(offset) << 48);
+                (TRIVIAL_OWN_FIELD, data)
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn unpack(tag: u8, data: u64) -> Self {
+        match tag {
+            TRIVIAL_CONST => Self::Const(Value::from_bits(data)),
+            TRIVIAL_THIS => Self::This,
+            TRIVIAL_UPVAL => Self::Upval(data as u32),
+            TRIVIAL_OWN_FIELD => Self::OwnField {
+                atom: Atom(data as u32),
+                shape: ShapeId(((data >> 32) & 0xFFFF) as u32),
+                offset: (data >> 48) as u16,
+            },
+            _ => Self::None,
+        }
+    }
 }
 
 /// Looks up a cached plain `Target` for a getter `Value` read from an ordinary shape slot.
 /// Shifts right by 1 because closure cells are 2-granule aligned, avoiding half-empty tables.
 #[inline(always)]
 pub(crate) fn probe_shape_getter(vm: &Vm, getter: Value) -> Option<crate::vm::call::Target> {
-    let entries = vm.proto_cache.shape_getters.as_deref()?;
+    let entries = vm.proto_cache.getters.as_deref()?;
     let bits = getter.to_bits();
-    let entry = &entries[((bits as usize) >> 1) & (SHAPE_GETTERS - 1)];
-    if entry.getter_bits == bits && entry.epochs == shape_getter_epochs(vm) {
-        return entry.target;
+    let entry = &entries[((bits as usize) >> 1) & proto_cache::GETTERS_MASK];
+    if entry.subject == bits
+        && entry.epoch == vm.heap.shapes.gc_object_epoch()
+        && entry.code_epoch() == (vm.chunks.evictions() & proto_cache::CODE_EPOCH_MASK)
+        && entry.flags() == proto_cache::ACCESSOR_SHAPE
+    {
+        return entry.target();
     }
     None
 }
@@ -96,18 +179,18 @@ pub(crate) fn record_shape_getter(
         return TrivialGetter::None;
     }
     let trivial = classify_trivial(vm, target);
+    let (tag, data) = trivial.pack();
     let bits = getter.to_bits();
-    let epochs = shape_getter_epochs(vm);
-    let entries = vm
-        .proto_cache
-        .shape_getters
-        .get_or_insert_with(|| vec![ShapeGetterEntry::EMPTY; SHAPE_GETTERS].into_boxed_slice());
-    entries[((bits as usize) >> 1) & (SHAPE_GETTERS - 1)] = ShapeGetterEntry {
-        getter_bits: bits,
-        epochs,
-        target: Some(target),
-        trivial,
-    };
+    let idx = ((bits as usize) >> 1) & proto_cache::GETTERS_MASK;
+    proto_cache::getters_mut(vm)[idx] = GetterEntry::new(
+        bits,
+        vm.heap.shapes.gc_object_epoch(),
+        vm.chunks.evictions(),
+        proto_cache::ACCESSOR_SHAPE,
+        tag,
+        data,
+        target,
+    );
     trivial
 }
 
@@ -238,13 +321,10 @@ fn trivial_own_field(vm: &Vm, body: &ChunkBody, ic_index: u8) -> TrivialGetter {
 #[inline(never)]
 fn fill_shape_getter(vm: &mut Vm, getter: Value) -> TrivialGetter {
     let bits = getter.to_bits();
-    let idx = ((bits as usize) >> 1) & (SHAPE_GETTERS - 1);
-    if vm
-        .proto_cache
-        .shape_getters
-        .as_deref()
-        .is_some_and(|entries| entries[idx].getter_bits == bits)
-    {
+    let idx = ((bits as usize) >> 1) & proto_cache::GETTERS_MASK;
+    if vm.proto_cache.getters.as_deref().is_some_and(|entries| {
+        entries[idx].subject == bits && entries[idx].flags() == proto_cache::ACCESSOR_SHAPE
+    }) {
         proto_cache::note_getter_miss(vm);
     }
     let Some(callee) = getter.as_object() else {
@@ -276,7 +356,7 @@ fn own_field_miss(
     id: ObjectId,
     id_shape: ShapeId,
     atom: Atom,
-    slot_loc: TrivialSlot,
+    idx: usize,
 ) -> Value {
     if !id_shape.is_dynamic() || vm.global_object == Some(id) {
         return Value::EMPTY;
@@ -292,17 +372,9 @@ fn own_field_miss(
         shape: id_shape,
         offset: prop.offset,
     };
-    match slot_loc {
-        TrivialSlot::Shape(idx) => {
-            if let Some(entries) = vm.proto_cache.shape_getters.as_deref_mut() {
-                entries[idx].trivial = updated;
-            }
-        }
-        TrivialSlot::Getter(idx) => {
-            if let Some(entries) = vm.proto_cache.getters.as_deref_mut() {
-                entries[idx].trivial = updated;
-            }
-        }
+    let (tag, data) = updated.pack();
+    if let Some(entries) = vm.proto_cache.getters.as_deref_mut() {
+        entries[idx].set_trivial(tag, data);
     }
     let cells = vm.heap.cells.as_mut_ptr() as *mut u64;
     super::own_value(vm, cells, id, word3, u32::from(prop.offset))
@@ -316,7 +388,7 @@ fn eval_trivial(
     word3: u64,
     id: ObjectId,
     trivial: TrivialGetter,
-    slot_loc: TrivialSlot,
+    idx: usize,
 ) -> Value {
     match trivial {
         TrivialGetter::None => Value::EMPTY,
@@ -335,7 +407,7 @@ fn eval_trivial(
             if id_shape == shape && id_shape.is_dynamic() {
                 return super::own_value(vm, cells, id, word3, u32::from(offset));
             }
-            own_field_miss(vm, word3, id, id_shape, atom, slot_loc)
+            own_field_miss(vm, word3, id, id_shape, atom, idx)
         }
     }
 }
@@ -354,13 +426,18 @@ fn eval_own(
         return Value::EMPTY;
     }
     let bits = getter.to_bits();
-    let idx = ((bits as usize) >> 1) & (SHAPE_GETTERS - 1);
-    let epochs = shape_getter_epochs(vm);
+    let idx = ((bits as usize) >> 1) & proto_cache::GETTERS_MASK;
     let cached = {
-        let entries = vm.proto_cache.shape_getters.as_deref();
+        let entries = vm.proto_cache.getters.as_deref();
         match entries {
-            Some(entries) if entries[idx].getter_bits == bits && entries[idx].epochs == epochs => {
-                Some(entries[idx].trivial)
+            Some(entries)
+                if entries[idx].subject == bits
+                    && entries[idx].epoch == vm.heap.shapes.gc_object_epoch()
+                    && entries[idx].code_epoch()
+                        == (vm.chunks.evictions() & proto_cache::CODE_EPOCH_MASK)
+                    && entries[idx].flags() == proto_cache::ACCESSOR_SHAPE =>
+            {
+                Some(entries[idx].trivial())
             }
             _ => None,
         }
@@ -369,15 +446,7 @@ fn eval_own(
         Some(trivial) => trivial,
         None => fill_shape_getter(vm, getter),
     };
-    eval_trivial(
-        vm,
-        cells,
-        word0,
-        word3,
-        id,
-        trivial,
-        TrivialSlot::Shape(idx),
-    )
+    eval_trivial(vm, cells, word0, word3, id, trivial, idx)
 }
 
 #[inline(always)]
@@ -402,29 +471,36 @@ fn eval_proto(
             let set = proto_cache::getter_set(id.raw(), atom);
             let subj = proto_cache::subject(id.raw(), atom);
             let own_epoch = vm.heap.shapes.own_accessor_epoch();
-            let code_epoch = vm.chunks.evictions();
+            let code_epoch = vm.chunks.evictions() & proto_cache::CODE_EPOCH_MASK;
             for idx in [set, set + 2] {
                 let entry = &getters[idx];
                 if entry.subject == subj
                     && entry.epoch == own_epoch
-                    && entry.code_epoch == code_epoch
-                    && entry.flags & (proto_cache::ACCESSOR_OWN | proto_cache::ACCESSOR_SETTER)
+                    && entry.code_epoch() == code_epoch
+                    && entry.flags()
+                        & (proto_cache::ACCESSOR_OWN
+                            | proto_cache::ACCESSOR_SETTER
+                            | proto_cache::ACCESSOR_SHAPE)
                         == proto_cache::ACCESSOR_OWN
                 {
-                    found = Some((idx, entry.trivial));
+                    found = Some((idx, entry.trivial()));
                     break;
                 }
             }
         } else if let Some(proto) = ObjectId::from_raw((word0 >> 32) as u32)
             && let Some(entry) = getters.get(slot as usize)
         {
-            let above = entry.flags & proto_cache::ACCESSOR_ABOVE != 0;
-            if entry.flags & (proto_cache::ACCESSOR_OWN | proto_cache::ACCESSOR_SETTER) == 0
-                && entry.code_epoch == vm.chunks.evictions()
+            let above = entry.flags() & proto_cache::ACCESSOR_ABOVE != 0;
+            if entry.flags()
+                & (proto_cache::ACCESSOR_OWN
+                    | proto_cache::ACCESSOR_SETTER
+                    | proto_cache::ACCESSOR_SHAPE)
+                == 0
+                && entry.code_epoch() == (vm.chunks.evictions() & proto_cache::CODE_EPOCH_MASK)
                 && entry.subject == proto_cache::subject(proto.raw(), atom)
                 && entry.epoch == proto_cache::epoch(vm, proto, above)
             {
-                found = Some((slot as usize, entry.trivial));
+                found = Some((slot as usize, entry.trivial()));
             }
         }
         found
@@ -432,15 +508,7 @@ fn eval_proto(
     let Some((idx, trivial)) = found else {
         return Value::EMPTY;
     };
-    eval_trivial(
-        vm,
-        cells,
-        word0,
-        word3,
-        id,
-        trivial,
-        TrivialSlot::Getter(idx),
-    )
+    eval_trivial(vm, cells, word0, word3, id, trivial, idx)
 }
 
 /// Allows ordinary receivers and closures for non-lazy-metadata atoms on trivial proto getters.

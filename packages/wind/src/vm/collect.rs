@@ -8,8 +8,10 @@
 use super::Vm;
 use super::frame::{
     CLEAR_ON_RETURN, FRAME_IS_ASYNC, FRAME_IS_ENTRY, FRAME_IS_GENERATOR, FRAME_IS_INVOKE,
-    FRAME_IS_ROUND, MAX_CALL_DEPTH, PendingCompletion,
+    FRAME_IS_ROUND, FRAME_IS_SUPER, FRAME_IS_TRAP, MAX_CALL_DEPTH, METHOD_GET_DST,
+    PendingCompletion,
 };
+use crate::compiler::bytecode::{Opcode, decode_a, decode_op};
 use crate::gc::GcStats;
 use crate::host::HostHooks;
 use crate::value::Value;
@@ -44,6 +46,51 @@ impl Vm {
         for frame in &mut self.frames {
             if frame.flags() & SKIP == 0 {
                 frame.set_ret_dst(frame.ret_dst() | CLEAR_ON_RETURN);
+            }
+        }
+        self.clear_method_call_slots();
+    }
+
+    /// Overwrites stale `CallMethodIc` destination registers with the active callee before GC.
+    /// `push_closure_fast` skips that store on hot calls, which can otherwise pin a prior result.
+    fn clear_method_call_slots(&mut self) {
+        const SKIP_CALLEE: u16 = FRAME_IS_ENTRY
+            | FRAME_IS_INVOKE
+            | FRAME_IS_ROUND
+            | FRAME_IS_GENERATOR
+            | FRAME_IS_TRAP
+            | FRAME_IS_SUPER;
+        for idx in 1..self.frames.len() {
+            let caller = self.frames[idx - 1];
+            let callee = self.frames[idx];
+            let raw_dst = callee.ret_dst();
+            if callee.flags() & SKIP_CALLEE != 0 || raw_dst & METHOD_GET_DST != 0 {
+                continue;
+            }
+            let dst = raw_dst & !CLEAR_ON_RETURN;
+            let slot = caller.reg_base() + u32::from(dst);
+            if callee.reg_base() != slot + 1 || caller.pc() == 0 {
+                continue;
+            }
+            let Some(word) = self
+                .chunks
+                .get(caller.chunk())
+                .and_then(|entry| entry.as_resident())
+                .and_then(|body| body.code.get((caller.pc() - 1) as usize))
+                .copied()
+            else {
+                continue;
+            };
+            if decode_op(word) != Opcode::CallMethodIc || u16::from(decode_a(word)) != dst {
+                continue;
+            }
+            let is_open = self.open_upvals_top > slot
+                && self
+                    .open_for_slot
+                    .get(slot as usize)
+                    .is_some_and(Option::is_some);
+            if !is_open && let Some(reg) = self.regs.get_mut(slot as usize) {
+                *reg = Value::from_object(callee.closure());
             }
         }
     }
