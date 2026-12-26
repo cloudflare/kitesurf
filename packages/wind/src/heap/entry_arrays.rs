@@ -5,6 +5,8 @@
 //! Object.entries allocates one array per pair and one around them. Making them together
 //! updates the counters of the heap once and keeps the free list in a register.
 
+use super::arena::Arena;
+use super::own_elements::SpareElements;
 use super::{ElementsKind, FLAG_EXTENSIBLE, Heap, ObjectKind, SlabClass};
 use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 
@@ -25,6 +27,108 @@ fn pop_entry_cell(
     *g0 = [word0, u64::from(elem_raw)];
     *g1 = [0, word3];
     Some(id)
+}
+
+#[inline(always)]
+fn peek_four_free_cells(cells: &[[u64; 2]], head: u32) -> Option<([ObjectId; 4], u32)> {
+    let id0 = ObjectId::from_raw(head)?;
+    let n1 = cells.get(head as usize)?[0] as u32;
+    let id1 = ObjectId::from_raw(n1)?;
+    let n2 = cells.get(n1 as usize)?[0] as u32;
+    let id2 = ObjectId::from_raw(n2)?;
+    let n3 = cells.get(n2 as usize)?[0] as u32;
+    let id3 = ObjectId::from_raw(n3)?;
+    let next = cells.get(n3 as usize)?[0] as u32;
+    let ok = (head as usize) + 1 < cells.len()
+        && (n1 as usize) + 1 < cells.len()
+        && (n2 as usize) + 1 < cells.len()
+        && (n3 as usize) + 1 < cells.len();
+    ok.then_some(([id0, id1, id2, id3], next))
+}
+
+#[inline(always)]
+fn peek_four_free_slots(slots: &Arena<ElementsKind>) -> Option<([u32; 4], usize)> {
+    let base = slots.meta.unused.checked_sub(4)?;
+    let &[r0, r1, r2, r3] = slots.meta.free.get(base..base + 4)? else {
+        return None;
+    };
+    let table = slots.slots.as_slice();
+    let ready = table.get(r0 as usize).is_some_and(Option::is_none)
+        && table.get(r1 as usize).is_some_and(Option::is_none)
+        && table.get(r2 as usize).is_some_and(Option::is_none)
+        && table.get(r3 as usize).is_some_and(Option::is_none);
+    ready.then_some(([r0, r1, r2, r3], base))
+}
+
+#[inline(always)]
+fn take_three_pairs_and_triple(
+    spares: &mut SpareElements,
+    keys: [Value; 3],
+    vals: [Value; 3],
+    pairs: [Value; 3],
+) -> Option<([Vec<Value>; 4], usize)> {
+    let plen = spares.pairs.len();
+    if plen < 3 || spares.quads.last().is_none_or(|q| q.len() < 3) {
+        return None;
+    }
+    if spares.pairs[plen - 3].len() != 2
+        || spares.pairs[plen - 2].len() != 2
+        || spares.pairs[plen - 1].len() != 2
+    {
+        return None;
+    }
+    let mut p2 = spares.pairs.pop()?;
+    let mut p1 = spares.pairs.pop()?;
+    let mut p0 = spares.pairs.pop()?;
+    let mut outer = spares.quads.pop()?;
+    if let [a, b] = p0.as_mut_slice() {
+        *a = keys[0];
+        *b = vals[0];
+    }
+    if let [a, b] = p1.as_mut_slice() {
+        *a = keys[1];
+        *b = vals[1];
+    }
+    if let [a, b] = p2.as_mut_slice() {
+        *a = keys[2];
+        *b = vals[2];
+    }
+    if let [q0, q1, q2, ..] = outer.as_mut_slice() {
+        *q0 = pairs[0];
+        *q1 = pairs[1];
+        *q2 = pairs[2];
+    }
+    outer.truncate(3);
+    spares.pairs_taken = spares.pairs_taken.saturating_add(3);
+    spares.quads_taken = spares.quads_taken.saturating_add(1);
+    let cap = p0.capacity() + p1.capacity() + p2.capacity() + outer.capacity();
+    Some(([p0, p1, p2, outer], cap * size_of::<Value>()))
+}
+
+#[inline(always)]
+fn write_four_packed_values(
+    elements: &mut super::elements::ElementsArena,
+    raws: [u32; 4],
+    vecs: [Vec<Value>; 4],
+    next_unused: usize,
+    total_bytes: usize,
+) {
+    let [v0, v1, v2, v3] = vecs;
+    let table = elements.slots.slots.as_mut_slice();
+    for (raw, vec) in [(raws[0], v0), (raws[1], v1), (raws[2], v2), (raws[3], v3)] {
+        if let Some(slot) = table.get_mut(raw as usize)
+            && slot.is_none()
+        {
+            *slot = Some(ElementsKind::PackedValues(vec));
+        }
+    }
+    elements.slots.meta.unused = next_unused;
+    elements.slots.meta.bytes += total_bytes + 4 * Arena::<ElementsKind>::SLOT_BYTES;
+    for raw in raws {
+        if !elements.has_values.contains(raw) {
+            elements.note_has_values(raw, true);
+        }
+    }
 }
 
 impl Heap {
@@ -123,9 +227,6 @@ impl Heap {
         len: usize,
         proto: Option<ObjectId>,
     ) -> Option<Value> {
-        if len == 3 {
-            return self.alloc_entry_arrays_three(id, key_elems, proto);
-        }
         if len == 2 || len == 4 {
             return self.alloc_entry_arrays_short(id, key_elems, len, proto);
         }
@@ -149,7 +250,7 @@ impl Heap {
     }
 
     #[inline(never)]
-    fn alloc_entry_arrays_three(
+    pub(crate) fn alloc_entry_arrays_three(
         &mut self,
         id: ObjectId,
         key_elems: ElementsId,
@@ -165,17 +266,61 @@ impl Heap {
         let cells = self.cells.get(start..start + 2)?;
         let (v0, v1, v2) = (Value(cells[0][0]), Value(cells[0][1]), Value(cells[1][0]));
         let (word0, word3) = Self::entry_header_words(proto);
+        if let Some(([c0, c1, c2, outer], next_head)) =
+            peek_four_free_cells(&self.cells, self.free_heads[0])
+            && let Some((raws, next_unused)) = peek_four_free_slots(&self.elements.slots)
+            && let Some((vecs, total_bytes)) = take_three_pairs_and_triple(
+                &mut self.elements.spares,
+                [k0, k1, k2],
+                [v0, v1, v2],
+                [
+                    Value::from_object(c0),
+                    Value::from_object(c1),
+                    Value::from_object(c2),
+                ],
+            )
+        {
+            write_four_packed_values(&mut self.elements, raws, vecs, next_unused, total_bytes);
+            self.free_heads[0] = next_head;
+            let table = self.cells.as_mut_slice();
+            for (cell_id, elem_raw) in [
+                (c0, raws[0]),
+                (c1, raws[1]),
+                (c2, raws[2]),
+                (outer, raws[3]),
+            ] {
+                let at = cell_id.raw() as usize;
+                if let Some([g0, g1]) = table.get_mut(at..at + 2) {
+                    *g0 = [word0, u64::from(elem_raw)];
+                    *g1 = [0, word3];
+                }
+            }
+            self.finish_entry_arrays(4);
+            return Some(Value::from_object(outer));
+        }
+        Some(self.alloc_entry_arrays_three_slow([k0, k1, k2], [v0, v1, v2], word0, word3))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_entry_arrays_three_slow(
+        &mut self,
+        keys: [Value; 3],
+        vals: [Value; 3],
+        word0: u64,
+        word3: u64,
+    ) -> Value {
         let mut head = self.free_heads[0];
-        let pair0 = self.alloc_entry_pair(&mut head, k0, v0, word0, word3);
-        let pair1 = self.alloc_entry_pair(&mut head, k1, v1, word0, word3);
-        let pair2 = self.alloc_entry_pair(&mut head, k2, v2, word0, word3);
+        let pair0 = self.alloc_entry_pair(&mut head, keys[0], vals[0], word0, word3);
+        let pair1 = self.alloc_entry_pair(&mut head, keys[1], vals[1], word0, word3);
+        let pair2 = self.alloc_entry_pair(&mut head, keys[2], vals[2], word0, word3);
         let pairs = [pair0, pair1, pair2];
         let outer_vec = self.elements.spares.take_values_from(&pairs);
         let outer_elems = self.alloc_packed_values_slot(outer_vec);
         let outer_id = self.alloc_entry_cell_with_head(&mut head, outer_elems, word0, word3);
         self.free_heads[0] = head;
         self.finish_entry_arrays(4);
-        Some(Value::from_object(outer_id))
+        Value::from_object(outer_id)
     }
 
     #[inline(never)]

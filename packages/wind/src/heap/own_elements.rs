@@ -22,11 +22,11 @@ const MAX_SPARE_I32S: usize = 16384;
 /// Avoids allocator churn for `Object.entries` pairs and short `slice`/`concat` arrays.
 #[derive(Debug, Default)]
 pub(super) struct SpareElements {
-    pairs: Vec<Vec<Value>>,
-    quads: Vec<Vec<Value>>,
+    pub(super) pairs: Vec<Vec<Value>>,
+    pub(super) quads: Vec<Vec<Value>>,
     i32s: Vec<Vec<i32>>,
-    pairs_taken: u32,
-    quads_taken: u32,
+    pub(super) pairs_taken: u32,
+    pub(super) quads_taken: u32,
     i32s_taken: u32,
     pairs_limit: u32,
     quads_limit: u32,
