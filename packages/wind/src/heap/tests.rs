@@ -812,24 +812,32 @@ fn a_copy_counts_the_room_that_its_own_buffers_have() {
 fn closures_reuse_the_lists_of_dead_ones() {
     let mut heap = Heap::new();
     let mut hooks = crate::host::NoopHostHooks;
+    let anchor = heap.alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Closure));
+    heap.roots.push(Value::from_object(anchor));
     let cell = heap.alloc_upvalue(UpvalueCell::default());
-    let mut upvalues = heap.spare_lists.take(1);
-    upvalues.push(cell);
-    let list = upvalues.as_ptr();
+    let anchor_list = heap.upval_lists.alloc_one(cell);
+    let anchor_data = heap.alloc_closure(ClosureData {
+        upvalues: anchor_list,
+        ..ClosureData::default()
+    });
+    heap.set_payload(anchor, u64::from(anchor_data));
+    let upvalues = heap.upval_lists.alloc_one(cell);
+    let list_ptr = heap.upval_lists.slice(upvalues).as_ptr();
     let closure = heap.alloc_closure(ClosureData {
         upvalues,
         ..ClosureData::default()
     });
     crate::gc::collect(&mut heap, &[], &mut hooks);
     assert!(heap.closures.get_raw(closure).is_none());
-    let large = heap.spare_lists.take(9);
-    assert!(large.capacity() >= 9);
-    let reused = heap.spare_lists.take(3);
-    assert!(reused.is_empty());
-    assert_eq!(reused.as_ptr(), list);
+    let large = heap.upval_lists.alloc_slice(&[cell; 9]);
+    assert_eq!(heap.upval_lists.slice(large).len(), 9);
+    let reused = heap.upval_lists.alloc_one(cell);
+    assert_eq!(heap.upval_lists.slice(reused), &[cell]);
+    assert_eq!(heap.upval_lists.slice(reused).as_ptr(), list_ptr);
+    heap.upval_lists.free(large);
+    heap.upval_lists.free(reused);
     assert_eq!(heap.miscounted(), []);
 }
-
 /// A list that grows without asking lands above the table, which then has to be copied past it.
 /// Each heap here has only one large arena, so no other one can ask in its place.
 #[cfg(not(feature = "gc_zeal"))]

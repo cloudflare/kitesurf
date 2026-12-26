@@ -134,9 +134,10 @@ fn strings_symbols_bigints_closures_and_upvalues_are_swept_and_marked() {
         value: Value::from_string(upvalue_string),
         open: false,
     });
+    let upvalues = heap.upval_lists.alloc_slice(&[upvalue]);
     let closure_index = heap.closures.alloc_raw(ClosureData {
         env: None,
-        upvalues: vec![upvalue],
+        upvalues,
         home: None,
     });
     let mut header = heap.header(closure);

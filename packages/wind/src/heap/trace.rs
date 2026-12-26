@@ -125,14 +125,19 @@ impl Trace for DictObject {
     }
 }
 
-impl Trace for ClosureData {
-    fn trace(&self, edges: &mut impl Edges) {
-        for object in self.env.into_iter().chain(self.home) {
-            edges.value(Value::from_object(object));
-        }
-        for &upvalue in &self.upvalues {
-            edges.upvalue(upvalue);
-        }
+pub(crate) fn trace_closure(
+    upval_lists: &super::upval_slab::UpvalSlab,
+    closure: &ClosureData,
+    edges: &mut impl Edges,
+) {
+    if let Some(env) = closure.env {
+        edges.value(Value::from_object(env));
+    }
+    if let Some(home) = closure.home {
+        edges.value(Value::from_object(home));
+    }
+    for &upvalue in upval_lists.slice(closure.upvalues) {
+        edges.upvalue(upvalue);
     }
 }
 
@@ -281,7 +286,6 @@ impl Trace for StackTraceData {
 macro_rules! with_payload_arena {
     ([$($borrow:tt)+] $heap:ident, $header:expr, |$arena:ident| $body:expr, else $other:expr) => {
         match $header.kind {
-            ObjectKind::Closure if $header.payload as u32 != 0 => { let $arena = $($borrow)+ $heap.closures; $body }
             ObjectKind::TypedArray => { let $arena = $($borrow)+ $heap.typed_arrays; $body }
             ObjectKind::Map => { let $arena = $($borrow)+ $heap.maps; $body }
             ObjectKind::Set => { let $arena = $($borrow)+ $heap.sets; $body }
@@ -384,6 +388,12 @@ impl Heap {
             visit(&self.stack_traces, slot, edges);
         }
         let payload = payload_index(header);
+        if header.kind == ObjectKind::Closure
+            && payload != 0
+            && let Some(closure) = self.closures.get_raw(payload)
+        {
+            trace_closure(&self.upval_lists, closure, edges);
+        }
         with_payload_arena!([&] self, header, |arena| visit(arena, payload, edges), else {});
     }
 
@@ -473,6 +483,13 @@ impl Heap {
         }
         if let Some(slot) = stack_trace {
             settle(&mut self.stack_traces, slot, &mut edges);
+        }
+        if header.kind == ObjectKind::Closure && header.payload as u32 != 0 {
+            if let Some(&closure) = self.closures.settle(payload) {
+                trace_closure(&self.upval_lists, &closure, &mut edges);
+                return true;
+            }
+            return false;
         }
         with_payload_arena!(
             [&mut] self, header, |arena| settle(arena, payload, &mut edges), else false
@@ -598,7 +615,7 @@ impl Heap {
             allocs_since_gc: _,
             key_strings: _,
             shapes: _,
-            spare_lists: _,
+            upval_lists,
             regexp_lookups: _,
             stack_trace_objects: _,
             external: _,
@@ -624,7 +641,9 @@ impl Heap {
             revisit(bigints, full, &mut edges);
             revisit_large(&mut elements.slots, full, &mut edges);
             revisit_large(dicts, full, &mut edges);
-            revisit(closures, full, &mut edges);
+            closures.begin_collection(full, |_, closure| {
+                trace_closure(upval_lists, closure, &mut edges)
+            });
             revisit(upvalues, full, &mut edges);
             array_buffers.begin_collection();
             revisit(typed_arrays, full, &mut edges);
@@ -696,7 +715,13 @@ impl Heap {
         clean(&self.symbols, edges);
         clean_parts(&self.elements.slots, edges);
         clean_parts(&self.dicts, edges);
-        clean(&self.closures, edges);
+        for (_, closure) in self
+            .closures
+            .iter_live()
+            .filter(|&(raw, _)| self.closures.is_clean(raw))
+        {
+            trace_closure(&self.upval_lists, closure, edges);
+        }
         clean(&self.upvalues, edges);
         clean(&self.typed_arrays, edges);
         clean_parts(&self.maps, edges);
@@ -719,10 +744,15 @@ impl Heap {
         let elements = header.elements.map(|elements| elements.raw());
         let dict = self.dict_of(header).map(|dict| dict.raw());
         let payload = Some(payload_index(header));
+        let payload_known = if header.kind == ObjectKind::Closure && header.payload as u32 != 0 {
+            known(&self.closures, payload)
+        } else {
+            with_payload_arena!([&] self, header, |arena| known(arena, payload), else true)
+        };
         known(&self.elements.slots, elements)
             && known(&self.dicts, dict)
             && known(&self.stack_traces, self.stack_trace_of(id, header))
-            && with_payload_arena!([&] self, header, |arena| known(arena, payload), else true)
+            && payload_known
     }
 
     /// Whether `value` still exists. Its id can only be trusted right after a collection, as it

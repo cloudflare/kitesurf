@@ -289,12 +289,10 @@ fn trivial_upval(vm: &Vm, closure: ObjectId, idx: usize) -> TrivialGetter {
     let Some((index, _, _)) = crate::vm::call::closure_parts(vm, closure) else {
         return TrivialGetter::None;
     };
-    let Some(upval) = vm
-        .heap
-        .closures
-        .get_raw(index)
-        .and_then(|data| data.upvalues.get(idx))
-    else {
+    let Some(data) = vm.heap.closures.get_raw(index) else {
+        return TrivialGetter::None;
+    };
+    let Some(&upval) = vm.heap.upval_lists.slice(data.upvalues).get(idx) else {
         return TrivialGetter::None;
     };
     TrivialGetter::Upval(upval.raw())

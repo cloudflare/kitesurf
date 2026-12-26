@@ -220,50 +220,23 @@ fn alloc_closure_data_one(
     upval: UpvalId,
     home: Option<ObjectId>,
 ) -> u32 {
-    let spare_lists = &mut heap.spare_lists;
-    let allocated = heap
-        .closures
-        .alloc_free_with(|| alloc_closure_data_one_build(spare_lists, upval, home));
-    match allocated {
-        Some(raw) => raw,
-        None => alloc_closure_data_one_cold(heap, upval, home),
-    }
-}
-
-#[cfg(not(feature = "gc_zeal"))]
-#[inline(always)]
-fn alloc_closure_data_one_build(
-    spare_lists: &mut crate::heap::data::SpareLists,
-    upval: UpvalId,
-    home: Option<ObjectId>,
-) -> Option<ClosureData> {
-    let mut upvalues = spare_lists.pop_with_room()?;
-    if upvalues.len() >= upvalues.capacity() {
-        return None;
-    }
-    upvalues.push(upval);
-    Some(ClosureData {
+    let upvalues = heap.upval_lists.alloc_one(upval);
+    let data = ClosureData {
         env: None,
-        upvalues,
         home,
-    })
+        upvalues,
+    };
+    match heap.closures.alloc_free_zero_bytes(|| data) {
+        Some(raw) => raw,
+        None => alloc_closure_data_cold(heap, data),
+    }
 }
 
 #[cfg(not(feature = "gc_zeal"))]
 #[cold]
 #[inline(never)]
-fn alloc_closure_data_one_cold(
-    heap: &mut crate::heap::Heap,
-    upval: UpvalId,
-    home: Option<ObjectId>,
-) -> u32 {
-    let mut upvalues = heap.spare_lists.take(1);
-    upvalues.push(upval);
-    heap.closures.alloc_raw(ClosureData {
-        env: None,
-        upvalues,
-        home,
-    })
+fn alloc_closure_data_cold(heap: &mut crate::heap::Heap, data: ClosureData) -> u32 {
+    heap.closures.alloc_raw_with_bytes(data, 0)
 }
 
 #[cfg(not(feature = "gc_zeal"))]
@@ -273,7 +246,7 @@ fn alloc_empty_home_closure(heap: &mut crate::heap::Heap, home: ObjectId) -> u32
     heap.closures.alloc_raw_with_bytes(
         ClosureData {
             env: None,
-            upvalues: Vec::new(),
+            upvalues: crate::heap::UpvalListId::EMPTY,
             home: Some(home),
         },
         0,
@@ -298,9 +271,7 @@ fn finish_closure_zeal(
                 &mut vm.open_for_slot,
                 slot,
             )?;
-            let mut list = vm.heap.spare_lists.take(1);
-            list.push(upval);
-            list
+            vec![upval]
         }
         CapturePlan::Many => {
             let descriptors = chunk_closure_meta(&vm.chunks, &vm.lazy_store, chunk)?.2;
@@ -329,11 +300,15 @@ fn finish_closure_zeal(
     // Under `gc_zeal`, `rooted_alloc_object` runs GC before allocating, so the object
     // cell must be allocated first and linked to `ClosureData` afterward.
     let object = vm.rooted_alloc_object(class, header);
-    let index = vm.heap.closures.alloc_raw(ClosureData {
-        env: None,
-        upvalues,
-        home,
-    });
+    let upvalues = vm.heap.upval_lists.alloc_slice(&upvalues);
+    let index = vm.heap.closures.alloc_raw_with_bytes(
+        ClosureData {
+            env: None,
+            upvalues,
+            home,
+        },
+        0,
+    );
     vm.heap
         .set_payload_fresh(object, closure_payload(index, Some(chunk)));
     Some(object)
@@ -364,67 +339,113 @@ fn alloc_closure_data_many_body(
     home: Option<ObjectId>,
 ) -> Option<NonZeroU32> {
     let descriptors = chunk_closure_meta(&vm.chunks, &vm.lazy_store, chunk)?.2;
-    let upvalues = resolve_descriptors(
-        &mut vm.heap,
-        &mut vm.open_upvals,
-        &mut vm.open_upvals_top,
-        &mut vm.open_for_slot,
-        (reg_base, parent_closure),
-        descriptors,
-    )?;
-    let raw = vm.heap.closures.alloc_raw(ClosureData {
-        env: None,
-        upvalues,
-        home,
-    });
+    let data = if descriptors.len() <= 5 {
+        let mut list = [UpvalId::new(NonZeroU32::MIN); 5];
+        let mut len = 0usize;
+        resolve_descriptors_each(
+            &mut vm.heap,
+            &mut vm.open_upvals,
+            &mut vm.open_upvals_top,
+            &mut vm.open_for_slot,
+            (reg_base, parent_closure),
+            descriptors,
+            |upval| {
+                list[len] = upval;
+                len += 1;
+                true
+            },
+        )?;
+        let upvalues = vm.heap.upval_lists.alloc_slice(&list[..len]);
+        ClosureData {
+            env: None,
+            home,
+            upvalues,
+        }
+    } else {
+        let mut list = Vec::with_capacity(descriptors.len());
+        resolve_descriptors_each(
+            &mut vm.heap,
+            &mut vm.open_upvals,
+            &mut vm.open_upvals_top,
+            &mut vm.open_for_slot,
+            (reg_base, parent_closure),
+            descriptors,
+            |upval| {
+                list.push(upval);
+                true
+            },
+        )?;
+        let upvalues = vm.heap.upval_lists.alloc_slice(&list);
+        ClosureData {
+            env: None,
+            home,
+            upvalues,
+        }
+    };
+    let raw = match vm.heap.closures.alloc_free_zero_bytes(|| data) {
+        Some(raw) => raw,
+        None => alloc_closure_data_cold(&mut vm.heap, data),
+    };
     NonZeroU32::new(raw)
 }
 
 #[inline(always)]
-fn push_upval(list: &mut Vec<UpvalId>, upval: UpvalId) {
-    if list.len() < list.capacity() {
-        list.push(upval);
-    } else {
-        push_upval_cold(list, upval);
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn push_upval_cold(list: &mut Vec<UpvalId>, upval: UpvalId) {
-    list.push(upval);
-}
-
-#[inline(always)]
-fn resolve_descriptors(
+fn resolve_descriptors_each(
     heap: &mut crate::heap::Heap,
     open_upvals: &mut Vec<OpenUpvalue>,
     open_upvals_top: &mut u32,
     open_for_slot: &mut Vec<Option<UpvalId>>,
     (reg_base, parent_closure): (u32, ObjectId),
     descriptors: &[UpvalueDesc],
-) -> Option<Vec<UpvalId>> {
-    let mut list = heap.spare_lists.take(descriptors.len());
-    let mut parent_upvals: Option<Option<&[UpvalId]>> = None;
+    mut push: impl FnMut(UpvalId) -> bool,
+) -> Option<()> {
     let cells = &heap.cells;
     let closures = &heap.closures;
+    let upval_lists = &heap.upval_lists;
     let upvals = &mut heap.upvalues;
+    let mut parent_upvals: Option<Option<&[UpvalId]>> = None;
     for &descriptor in descriptors {
-        if descriptor.is_local {
+        let upval = if descriptor.is_local {
             let slot = reg_base.saturating_add(u32::from(descriptor.index));
-            let upval =
-                capture_upvalue_in(upvals, open_upvals, open_upvals_top, open_for_slot, slot)?;
-            push_upval(&mut list, upval);
+            capture_upvalue_in(upvals, open_upvals, open_upvals_top, open_for_slot, slot)?
         } else {
             let slice = *parent_upvals.get_or_insert_with(|| {
                 let raw = cells.get(parent_closure.raw() as usize + 1)?[0] as u32;
-                closures.get_raw(raw).map(|data| data.upvalues.as_slice())
+                closures
+                    .get_raw(raw)
+                    .map(|data| upval_lists.slice(data.upvalues))
             });
-            if let Some(&upval) = slice.and_then(|s| s.get(usize::from(descriptor.index))) {
-                push_upval(&mut list, upval);
-            }
+            *slice?.get(usize::from(descriptor.index))?
+        };
+        if !push(upval) {
+            return None;
         }
     }
+    Some(())
+}
+
+#[cfg(feature = "gc_zeal")]
+fn resolve_descriptors(
+    heap: &mut crate::heap::Heap,
+    open_upvals: &mut Vec<OpenUpvalue>,
+    open_upvals_top: &mut u32,
+    open_for_slot: &mut Vec<Option<UpvalId>>,
+    parent: (u32, ObjectId),
+    descriptors: &[UpvalueDesc],
+) -> Option<Vec<UpvalId>> {
+    let mut list = Vec::with_capacity(descriptors.len());
+    resolve_descriptors_each(
+        heap,
+        open_upvals,
+        open_upvals_top,
+        open_for_slot,
+        parent,
+        descriptors,
+        |upval| {
+            list.push(upval);
+            true
+        },
+    )?;
     Some(list)
 }
 

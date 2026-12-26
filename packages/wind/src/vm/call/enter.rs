@@ -230,7 +230,10 @@ pub(super) fn resolve_bound_target(vm: &mut Vm, index: u32) -> Option<(Target, V
     let target_id = data.env?;
     let this = match data.home {
         Some(object) => Value::from_object(object),
-        None => vm.heap.upvalues.get_raw(data.upvalues.get(1)?.raw())?.value,
+        None => {
+            let upvals = vm.heap.upval_lists.slice(data.upvalues);
+            vm.heap.upvalues.get_raw(upvals.get(1)?.raw())?.value
+        }
     };
     let (target_index, chunk, marks) = closure_parts(vm, target_id)?;
     if marks & (FLAG_CTOR | FLAG_BOUND) != 0 {
@@ -255,11 +258,15 @@ fn push_bound_fast(
     argc: u8,
     resume_pc: u32,
 ) -> PackedResume {
+    let Some(data) = vm.heap.closures.get_raw(index) else {
+        return PackedResume::NONE;
+    };
     let Some(own) = vm
         .heap
-        .closures
-        .get_raw(index)
-        .and_then(|data| data.upvalues.len().checked_sub(BOUND_CELLS))
+        .upval_lists
+        .slice(data.upvalues)
+        .len()
+        .checked_sub(BOUND_CELLS)
     else {
         return PackedResume::NONE;
     };

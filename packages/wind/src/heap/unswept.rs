@@ -126,8 +126,8 @@ impl Heap {
         self.symbols.sweep(true, |_| {});
         self.bigints.sweep(true, |_| {});
         self.upvalues.sweep(true, |_| {});
-        let spare = &mut self.spare_lists;
-        self.closures.sweep(true, |c| spare.keep(c.upvalues));
+        let upval_lists = &mut self.upval_lists;
+        self.closures.sweep(true, |c| upval_lists.free(c.upvalues));
         let external = &mut self.external;
         self.strings
             .begin_sweep(MIN_STRING_WORK, |t| external.keep_text(&t));

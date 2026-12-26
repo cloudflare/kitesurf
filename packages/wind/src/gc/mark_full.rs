@@ -7,14 +7,16 @@
 
 use crate::heap::{
     Arena, ClosureData, ElementsKind, FLAG_CLEAN, FLAG_SHARED_ELEMENTS, Heap, ObjectKind,
-    PromiseData, Trace,
+    PromiseData, Trace, UpvalueCell,
 };
+use crate::heap::upval_slab::UpvalSlab;
 use crate::value::{ObjectId, ShapeId, Value};
 
+use super::filtered::scan_closure_fast;
 use super::{
     PLAIN_ARRAY, PLAIN_ARRAY_MASK, PLAIN_CLOSURE, PLAIN_MASK, PLAIN_ORDINARY, PLAIN_PROMISE,
     Pending, PopOutcome, Work, mark_other, mark_proto_words, mark_shared_owner_slow,
-    mark_string_fast, pop_value_to_mark, push_slot_words, scan, scan_array_fast, scan_closure_fast,
+    mark_string_fast, pop_value_to_mark, push_slot_words, scan, scan_array_fast,
     scan_overflow_cold, scan_promise_fast,
 };
 
@@ -54,6 +56,8 @@ fn scan_marked_object_batched(
     elem_slots: &[Option<ElementsKind>],
     promises: &mut Arena<PromiseData>,
     closures: &mut Arena<ClosureData>,
+    upvalues: &mut Arena<UpvalueCell>,
+    upval_lists: &UpvalSlab,
     work: &mut Work,
     raw: u32,
     all_clean: bool,
@@ -150,6 +154,8 @@ fn scan_marked_object_batched(
             str_clean,
             str_compound,
             closures,
+            upvalues,
+            upval_lists,
             work,
             next,
             index,
@@ -191,6 +197,8 @@ fn drain_fast_full(
     elem_slots: &[Option<ElementsKind>],
     promises: &mut Arena<PromiseData>,
     closures: &mut Arena<ClosureData>,
+    upvalues: &mut Arena<UpvalueCell>,
+    upval_lists: &UpvalSlab,
     work: &mut Work,
 ) -> (i64, usize, Option<Pending>) {
     let mut newly_old = 0i64;
@@ -254,6 +262,8 @@ fn drain_fast_full(
                 elem_slots,
                 promises,
                 closures,
+                upvalues,
+                upval_lists,
                 work,
                 batch[i],
                 all_clean,
@@ -310,6 +320,8 @@ pub(super) fn drain_full_in(heap: &mut Heap, work: &mut Work) {
                 elements,
                 promises,
                 closures,
+                upvalues,
+                upval_lists,
                 ..
             } = heap;
             let (str_clean, str_compound) = strings.mark_parts();
@@ -325,6 +337,8 @@ pub(super) fn drain_full_in(heap: &mut Heap, work: &mut Work) {
                 elem_slots,
                 promises,
                 closures,
+                upvalues,
+                upval_lists,
                 work,
             )
         };

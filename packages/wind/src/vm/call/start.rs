@@ -94,9 +94,10 @@ pub(super) fn push_bound_args(
     if own > 2 {
         return PackedResume::NONE;
     }
-    let Some(upvalues) = vm.heap.closures.get_raw(index).map(|data| &data.upvalues) else {
+    let Some(data) = vm.heap.closures.get_raw(index) else {
         return PackedResume::NONE;
     };
+    let upvalues = vm.heap.upval_lists.slice(data.upvalues);
     let Some(b0) = vm
         .heap
         .upvalues
@@ -203,7 +204,10 @@ pub(super) fn find(
     };
     let (mut upvals, mut upvals_len) = (0, 0);
     if entry.has(Entry::CAPTURES) {
-        let captured = &vm.heap.closures.get_raw(index)?.upvalues;
+        let captured = vm
+            .heap
+            .upval_lists
+            .slice(vm.heap.closures.get_raw(index)?.upvalues);
         upvals = captured.as_ptr().expose_provenance();
         upvals_len = captured.len() as u32;
     }
@@ -228,7 +232,10 @@ pub(super) fn target_cached(
     let cached = super::cache::lookup(&mut vm.chunks, &mut vm.call_cache, chunk)?;
     let (mut upvals, mut upvals_len) = (0, 0);
     if cached.entry.has(Entry::CAPTURES) {
-        let captured = &vm.heap.closures.get_raw(index)?.upvalues;
+        let captured = vm
+            .heap
+            .upval_lists
+            .slice(vm.heap.closures.get_raw(index)?.upvalues);
         upvals = captured.as_ptr().expose_provenance();
         upvals_len = captured.len() as u32;
     }

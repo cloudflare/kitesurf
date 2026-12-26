@@ -174,7 +174,11 @@ fn closure_upvalue(vm: &Vm, frame_index: usize, index: usize) -> Option<UpvalId>
     let frame = vm.frames.get(frame_index)?;
     let header = vm.heap.header(frame.closure());
     let closure = vm.heap.closures.get_raw(header.payload as u32)?;
-    closure.upvalues.get(index).copied()
+    vm.heap
+        .upval_lists
+        .slice(closure.upvalues)
+        .get(index)
+        .copied()
 }
 
 #[inline(always)]
@@ -202,7 +206,7 @@ pub(crate) fn set_closure_home(vm: &mut Vm, closure: Value, home: Value) {
     if index == 0 {
         let new_index = vm.heap.alloc_closure(ClosureData {
             env: None,
-            upvalues: Vec::new(),
+            upvalues: crate::heap::UpvalListId::EMPTY,
             home: Some(home),
         });
         vm.heap

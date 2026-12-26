@@ -74,6 +74,70 @@ pub(super) fn scan_generator_fast(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub(super) fn scan_closure_fast(
+    cells: &[[u64; 2]],
+    marks: &mut [u64],
+    str_clean: &mut [u64],
+    str_compound: &[u64],
+    closures: &mut crate::heap::Arena<crate::heap::ClosureData>,
+    upvalues: &mut crate::heap::Arena<crate::heap::UpvalueCell>,
+    upval_lists: &crate::heap::upval_slab::UpvalSlab,
+    work: &mut Work,
+    next: &mut u32,
+    index: usize,
+    word0: u64,
+    word3: u64,
+    payload: u64,
+) {
+    let mut cached = work.last[3];
+    if (word3 & (0xFF << 24)) == 0 {
+        super::mark_proto_words(
+            marks,
+            &mut work.gray,
+            next,
+            &mut cached,
+            (word0 >> 32) as u32,
+        );
+    } else {
+        super::scan_plain_fast(
+            cells,
+            marks,
+            str_clean,
+            str_compound,
+            work,
+            next,
+            &mut cached,
+            index,
+            word0,
+            word3,
+        );
+    }
+    work.last[3] = cached;
+    if let Some(raw) = core::num::NonZeroU32::new((payload >> 32) as u32) {
+        work.code(ChunkId::new(raw));
+    }
+    let slot = payload as u32;
+    if slot == 0 {
+        return;
+    }
+    let Some(&closure) = closures.settle(slot) else {
+        return;
+    };
+    if let Some(env) = closure.env {
+        super::push_obj_raw(marks, &mut work.gray, next, env.raw());
+    }
+    if let Some(home) = closure.home {
+        super::push_obj_raw(marks, &mut work.gray, next, home.raw());
+    }
+    for &id in upval_lists.slice(closure.upvalues) {
+        if let Some(cell) = upvalues.settle(id.raw()) {
+            super::push_slot_words(marks, str_clean, str_compound, work, next, cell.value);
+        }
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn trace_gen_extra(extra: &crate::heap::data::GenExtra, work: &mut Work) {
