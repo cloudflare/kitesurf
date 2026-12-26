@@ -192,20 +192,19 @@ const HASH64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const HASH64_PRIME: u64 = 0x517c_c1b7_2722_0a95;
 
 pub fn hash_ascii_lower_64(s: &str) -> u64 {
-    let bytes = s.as_bytes();
+    let mut rest = s.as_bytes();
     let mut hash = HASH64_OFFSET_BASIS;
-    let mut chunks = bytes.chunks_exact(4);
-    for chunk in &mut chunks {
-        let word = [chunk[0], chunk[1], chunk[2], chunk[3]];
-        let lower = swar_lower_u32(u32::from_le_bytes(word));
+    while let Some((chunk, next)) = rest.split_first_chunk::<4>() {
+        let lower = swar_lower_u32(u32::from_le_bytes(*chunk));
         hash = (hash ^ u64::from(lower)).wrapping_mul(HASH64_PRIME);
+        rest = next;
     }
     let mut tail = 0u32;
-    for (index, &byte) in chunks.remainder().iter().enumerate() {
+    for (index, &byte) in rest.iter().enumerate() {
         tail |= u32::from(byte.to_ascii_lowercase()) << (index * 8);
     }
     hash = (hash ^ u64::from(tail)).wrapping_mul(HASH64_PRIME);
-    hash ^= bytes.len() as u64;
+    hash ^= s.len() as u64;
     hash = hash.wrapping_mul(HASH64_PRIME);
     hash ^ (hash >> 32)
 }
@@ -239,23 +238,20 @@ impl DocBloom {
         Self(Box::new([0u64; 256]))
     }
 
-    fn bits(hash: u64) -> [usize; 2] {
-        [
-            hash as usize & DOC_BLOOM_MASK,
-            (hash >> 14) as usize & DOC_BLOOM_MASK,
-        ]
-    }
-
     pub fn insert_hash(&mut self, h: u64) {
-        for bit in Self::bits(h) {
-            self.0[(bit >> 6) & 255] |= 1u64 << (bit & 63);
-        }
+        let words = &mut *self.0;
+        let low = (h as usize & DOC_BLOOM_MASK) >> 6;
+        let high = ((h >> 14) as usize & DOC_BLOOM_MASK) >> 6;
+        words[low & 255] |= 1u64 << (h & 63);
+        words[high & 255] |= 1u64 << ((h >> 14) & 63);
     }
 
     pub fn contains_hash(&self, h: u64) -> bool {
-        Self::bits(h)
-            .into_iter()
-            .all(|bit| (self.0[(bit >> 6) & 255] & (1u64 << (bit & 63))) != 0)
+        let words = &*self.0;
+        let low = (h as usize & DOC_BLOOM_MASK) >> 6;
+        let high = ((h >> 14) as usize & DOC_BLOOM_MASK) >> 6;
+        (words[low & 255] & (1u64 << (h & 63))) != 0
+            && (words[high & 255] & (1u64 << ((h >> 14) & 63))) != 0
     }
 
     pub fn insert_str(&mut self, s: &str) {
@@ -277,11 +273,35 @@ const fn swar_lower_u32(word: u32) -> u32 {
     word | (upper >> 2)
 }
 
-fn insert_presence(bloom: &mut AncestorFilter, doc_bloom: &mut DocBloom, s: &str) -> u32 {
-    let hash = hash_ascii_lower_64(s);
-    set_mask_bit(&mut bloom.0, hash as u32);
-    doc_bloom.insert_hash(hash);
-    hash as u32
+struct PresenceScan {
+    bloom: AncestorFilter,
+    doc_bloom: DocBloom,
+    class_freq: Box<[u16; 2048]>,
+}
+
+impl PresenceScan {
+    fn new() -> Self {
+        Self {
+            bloom: AncestorFilter::new(),
+            doc_bloom: DocBloom::new(),
+            class_freq: Box::new([0u16; 2048]),
+        }
+    }
+
+    /// Hash one token once and record it in both bloom filters.
+    #[inline]
+    fn insert(&mut self, s: &str) -> u32 {
+        let hash = hash_ascii_lower_64(s);
+        set_mask_bit(&mut self.bloom.0, hash as u32);
+        self.doc_bloom.insert_hash(hash);
+        hash as u32
+    }
+
+    #[inline]
+    fn insert_class(&mut self, class: &str) {
+        let slot = (self.insert(class) as usize) & 2047;
+        self.class_freq[slot] = self.class_freq[slot].saturating_add(1);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -302,39 +322,39 @@ impl DocPresence {
 #[inline(never)]
 pub fn scan_doc_presence<D: crate::dom::DomView>(dom: &D) -> DocPresence {
     let mut state_mask = ElementState::EMPTY;
-    let mut bloom = AncestorFilter::new();
-    let mut doc_bloom = DocBloom::new();
-    let mut class_freq = Box::new([0u16; 2048]);
+    let mut scan = PresenceScan::new();
     let mut bloom_ok = true;
-    let mut stack = vec![dom.root()];
+    // Depth-first order keeps the pending stack at tree depth, not tree width.
+    let mut stack = Vec::with_capacity(dom.node_count().clamp(8, 256));
+    stack.push(dom.root());
     while let Some(node) = stack.pop() {
-        if dom.is_element(node) {
+        // An element always has a tag name, so one lookup replaces is_element.
+        if let Some(tag) = dom.tag_name(node) {
             state_mask = state_mask.union(dom.element_state(node));
-            if let Some(tag) = dom.tag_name(node) {
-                insert_presence(&mut bloom, &mut doc_bloom, tag);
-            }
+            scan.insert(tag);
             if let Some(id) = dom.id_str(node) {
-                insert_presence(&mut bloom, &mut doc_bloom, id);
+                scan.insert(id);
             }
-            dom.for_each_class(node, &mut |class| {
-                let slot = (insert_presence(&mut bloom, &mut doc_bloom, class) as usize) & 2047;
-                class_freq[slot] = class_freq[slot].saturating_add(1);
-            });
+            dom.for_each_class(node, &mut |class| scan.insert_class(class));
             bloom_ok = bloom_ok
                 && dom.for_each_attr_name(node, |attr| {
-                    insert_presence(&mut bloom, &mut doc_bloom, attr);
+                    scan.insert(attr);
                 });
         }
-        stack.extend(dom.first_child(node));
-        stack.extend(dom.next_sibling(node));
+        if let Some(sibling) = dom.next_sibling(node) {
+            stack.push(sibling);
+        }
+        if let Some(child) = dom.first_child(node) {
+            stack.push(child);
+        }
     }
-    let bloom = bloom_ok.then_some(bloom);
-    let doc_bloom = bloom_ok.then_some(doc_bloom);
+    let bloom = bloom_ok.then_some(scan.bloom);
+    let doc_bloom = bloom_ok.then_some(scan.doc_bloom);
     DocPresence {
         state_mask,
         bloom,
         doc_bloom,
-        class_freq,
+        class_freq: scan.class_freq,
     }
 }
 
@@ -358,6 +378,7 @@ pub(crate) fn selector_passes_presence(sel: &CompiledSelector, presence: &DocPre
     })
 }
 
+#[inline]
 pub(crate) fn set_mask_bit(mask: &mut [u64; 2], hash: u32) {
     let word = ((hash >> 6) & 1) as usize;
     mask[word] |= 1u64 << (hash & 63);

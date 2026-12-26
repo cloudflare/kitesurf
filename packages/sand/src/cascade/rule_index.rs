@@ -1284,6 +1284,12 @@ struct BucketBuilder {
 }
 
 impl BucketBuilder {
+    /// Reserves link storage for a known rule-count hint from the scanner.
+    fn reserve_rules(&mut self, rules: usize) {
+        self.links.reserve(rules);
+        self.by_attr.reserve(rules);
+    }
+
     fn push(
         &mut self,
         atoms: &mut AtomTable,
@@ -1383,6 +1389,10 @@ impl Builder<'_> {
         // Presence filtering drops dead branches, so the rule count is the better hint.
         let rule_count = count_indexed_rules(&fast_rules);
         self.index.rules.reserve(rule_count);
+        self.normal_buckets.reserve_rules(rule_count);
+        for bucket in &mut self.pseudo_buckets {
+            bucket.reserve_rules(rule_count);
+        }
         if self.presence.is_none() {
             self.index.decls.reserve(rule_count);
         }
@@ -1913,36 +1923,68 @@ impl Builder<'_> {
             rule.selector.flags.uses_structural || rule.selector.flags.uses_has;
         self.index.has_scope_rules |= rule.scope_id.is_some();
         self.index.has_container_rules |= rule.container_query.is_some();
-        {
-            let Self { index, atoms, .. } = self;
-            rule.selector.for_each_attr_name(&mut |attr| {
-                if !index.referenced_attrs.contains(attr) {
-                    index.referenced_attrs.insert(attr.to_ascii_lowercase());
-                }
-            });
-            rule.selector.for_each_id_name(&mut |id| {
-                index.referenced_ids.insert(atoms.intern(id));
-                if id.bytes().any(|b| b.is_ascii_uppercase()) {
-                    let lower = atoms.intern_ascii_lowercase(id);
-                    index.referenced_ids.insert(lower);
-                }
-            });
-        }
+        self.record_referenced_names(&rule.selector);
         self.classify_structural(&rule.selector);
         self.record_ancestor_keys(&rule.selector.ops, false);
         self.classify_attr_sharing(&rule.selector.ops);
-        let pseudo_slot = match rule.selector.pseudo_element {
-            Some(PseudoElement::Before) => Some(0),
-            Some(PseudoElement::After) => Some(1),
-            Some(PseudoElement::Marker) => Some(2),
-            _ => None,
-        };
-        if let Some(slot) = pseudo_slot.filter(|_| rule.has_content_decl) {
-            self.index.pseudo_has_content[slot] = true;
-        }
+        let pseudo_slot = pseudo_slot_for(rule.selector.pseudo_element);
         let ancestor_mask = rule.selector.ancestor_hash_mask;
-        let presence = self.presence;
         let root_only = is_root_or_host_only(&rule.selector);
+        if pseudo_slot.is_some() || root_only || is_unconditional_universal(&rule) {
+            self.bucket_special(idx, &rule, pseudo_slot, ancestor_mask, root_only);
+        } else {
+            let presence = self.presence;
+            let Self {
+                index,
+                atoms,
+                normal_buckets,
+                ..
+            } = self;
+            for_each_rightmost_key_with_presence(&rule.selector, presence, |key| {
+                normal_buckets.push(atoms, key, idx, ancestor_mask);
+            });
+            index.has_attr_rules |= has_attrs || !normal_buckets.by_attr.is_empty();
+        }
+        self.index.rules.push(rule);
+    }
+
+    #[inline(never)]
+    fn record_referenced_names(&mut self, selector: &CompiledSelector) {
+        let Self { index, atoms, .. } = self;
+        selector.for_each_attr_name(&mut |attr| {
+            if !index.referenced_attrs.contains(attr) {
+                index.referenced_attrs.insert(attr.to_ascii_lowercase());
+            }
+        });
+        selector.for_each_id_name(&mut |id| {
+            index.referenced_ids.insert(atoms.intern(id));
+            if id.bytes().any(|b| b.is_ascii_uppercase()) {
+                let lower = atoms.intern_ascii_lowercase(id);
+                index.referenced_ids.insert(lower);
+            }
+        });
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn bucket_special(
+        &mut self,
+        idx: u32,
+        rule: &IndexedRule,
+        pseudo_slot: Option<usize>,
+        ancestor_mask: [u64; 2],
+        root_only: bool,
+    ) {
+        if let Some(slot) = pseudo_slot {
+            if rule.has_content_decl {
+                if let Some(flag) = self.index.pseudo_has_content.get_mut(slot) {
+                    *flag = true;
+                }
+            }
+        }
+        let presence = self.presence;
+        let has_attrs = rule.selector.flags.has_attrs;
+        let unconditional_universal = is_unconditional_universal(rule);
         let Self {
             index,
             atoms,
@@ -1951,14 +1993,12 @@ impl Builder<'_> {
             ..
         } = self;
         let target = match pseudo_slot {
-            Some(slot) => &mut pseudo_buckets[slot],
+            Some(slot) => match pseudo_buckets.get_mut(slot) {
+                Some(bucket) => bucket,
+                None => normal_buckets,
+            },
             None => normal_buckets,
         };
-        let unconditional_universal =
-            matches!(rule.selector.ops.as_slice(), [SelectorOp::Universal])
-                && rule.scope_id.is_none()
-                && rule.container_query.is_none()
-                && rule.requires_state.is_empty();
         if root_only {
             target.root_rules.push(idx);
         } else {
@@ -1970,15 +2010,15 @@ impl Builder<'_> {
             }
         }
         index.has_attr_rules |= has_attrs || !target.by_attr.is_empty();
-        index.rules.push(rule);
     }
 
+    #[inline(never)]
     fn classify_structural(&mut self, sel: &CompiledSelector) {
         let ops = &sel.ops;
         let mut index = 0;
         while index < ops.len() {
             let start = index;
-            while index < ops.len() && !matches!(ops[index], SelectorOp::Combinator(_)) {
+            while index < ops.len() && !matches!(ops.get(index), Some(SelectorOp::Combinator(_))) {
                 index += 1;
             }
             let next_sib = matches!(
@@ -2001,8 +2041,11 @@ impl Builder<'_> {
             let ancestors = ops.get(index..).unwrap_or(&[]);
             let mask = compound_ancestor_mask(ancestors);
             let is_non_rightmost = start > 0;
+            let Some(compound) = ops.get(start..index) else {
+                break;
+            };
             self.classify_compound(
-                &ops[start..index],
+                compound,
                 next_sib,
                 is_non_rightmost,
                 mask,
@@ -2234,6 +2277,7 @@ impl Builder<'_> {
         );
     }
 
+    #[inline(never)]
     fn classify_attr_sharing(&mut self, ops: &[SelectorOp]) {
         for op in ops {
             match op {
@@ -2291,6 +2335,7 @@ impl Builder<'_> {
         self.index.attr_key_hashed = known.len() > 64;
     }
 
+    #[inline(never)]
     fn record_ancestor_keys(&mut self, ops: &[SelectorOp], nested: bool) {
         let mut in_ancestors = nested;
         for op in ops {
@@ -2475,6 +2520,24 @@ fn rightmost_compound(ops: &[SelectorOp]) -> &[SelectorOp] {
     ops.get(..end).unwrap_or(&[])
 }
 
+fn pseudo_slot_for(pseudo: Option<PseudoElement>) -> Option<usize> {
+    match pseudo {
+        Some(PseudoElement::Before) => Some(0),
+        Some(PseudoElement::After) => Some(1),
+        Some(PseudoElement::Marker) => Some(2),
+        _ => None,
+    }
+}
+
+fn is_unconditional_universal(rule: &IndexedRule) -> bool {
+    rule.scope_id.is_none()
+        && rule.container_query.is_none()
+        && rule.requires_state.is_empty()
+        && rule.selector.ops.len() == 1
+        && matches!(rule.selector.ops.first(), Some(SelectorOp::Universal))
+}
+
+#[inline(never)]
 fn is_root_or_host_only(sel: &CompiledSelector) -> bool {
     let compound = rightmost_compound(&sel.ops);
     let has_root = |ops: &[SelectorOp]| {

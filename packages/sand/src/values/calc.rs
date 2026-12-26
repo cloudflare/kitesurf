@@ -27,18 +27,16 @@ pub(crate) fn strip_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
     s.get(..start)
 }
 
-#[inline(never)]
-fn find_ci<T: Copy>(table: &[(&str, T)], name: &str) -> Option<T> {
-    table
-        .iter()
-        .find_map(|&(w, v)| name.eq_ignore_ascii_case(w).then_some(v))
+macro_rules! lookup_table {
+    ($names:ident, $values:ident, $ty:ty, [$(($name:expr, $value:expr)),* $(,)?]) => {
+        const $names: &'static [&'static str] = &[$($name),*];
+        const $values: &'static [$ty] = &[$($value),*];
+    };
 }
 
-fn name_of<T: Copy + PartialEq>(table: &[(&'static str, T)], value: T) -> &'static str {
-    table
-        .iter()
-        .find_map(|&(name, v)| (v == value).then_some(name))
-        .unwrap()
+#[inline(never)]
+fn find_ci_idx(names: &[&str], name: &str) -> Option<usize> {
+    names.iter().position(|&w| name.eq_ignore_ascii_case(w))
 }
 
 /// CSS length units supported by the engine.
@@ -149,20 +147,33 @@ pub enum AnchorSideKeyword {
 }
 
 impl AnchorSideKeyword {
-    #[rustfmt::skip]
-    const TABLE: [(&'static str, Self); 11] = [
-        ("inside", Self::Inside), ("outside", Self::Outside), ("top", Self::Top),
-        ("left", Self::Left), ("right", Self::Right), ("bottom", Self::Bottom),
-        ("start", Self::Start), ("end", Self::End), ("self-start", Self::SelfStart),
-        ("self-end", Self::SelfEnd), ("center", Self::Center),
-    ];
+    lookup_table!(
+        NAMES,
+        VALUES,
+        Self,
+        [
+            ("inside", Self::Inside),
+            ("outside", Self::Outside),
+            ("top", Self::Top),
+            ("left", Self::Left),
+            ("right", Self::Right),
+            ("bottom", Self::Bottom),
+            ("start", Self::Start),
+            ("end", Self::End),
+            ("self-start", Self::SelfStart),
+            ("self-end", Self::SelfEnd),
+            ("center", Self::Center),
+        ]
+    );
 
     fn parse(word: &str) -> Option<Self> {
-        find_ci(&Self::TABLE, word)
+        let idx = find_ci_idx(Self::NAMES, word)?;
+        Self::VALUES.get(idx).copied()
     }
 
     pub fn as_str(self) -> &'static str {
-        name_of(&Self::TABLE, self)
+        let idx = Self::VALUES.iter().position(|&v| v == self).unwrap();
+        Self::NAMES[idx]
     }
 }
 
@@ -208,19 +219,28 @@ pub enum AnchorSizeKeyword {
 }
 
 impl AnchorSizeKeyword {
-    #[rustfmt::skip]
-    const TABLE: [(&'static str, Self); 6] = [
-        ("width", Self::Width), ("height", Self::Height), ("block", Self::Block),
-        ("inline", Self::Inline), ("self-block", Self::SelfBlock),
-        ("self-inline", Self::SelfInline),
-    ];
+    lookup_table!(
+        NAMES,
+        VALUES,
+        Self,
+        [
+            ("width", Self::Width),
+            ("height", Self::Height),
+            ("block", Self::Block),
+            ("inline", Self::Inline),
+            ("self-block", Self::SelfBlock),
+            ("self-inline", Self::SelfInline),
+        ]
+    );
 
     fn parse(word: &str) -> Option<Self> {
-        find_ci(&Self::TABLE, word)
+        let idx = find_ci_idx(Self::NAMES, word)?;
+        Self::VALUES.get(idx).copied()
     }
 
     pub fn as_str(self) -> &'static str {
-        name_of(&Self::TABLE, self)
+        let idx = Self::VALUES.iter().position(|&v| v == self).unwrap();
+        Self::NAMES[idx]
     }
 }
 
@@ -583,42 +603,48 @@ fn eval_quantity_with(
     Some(value)
 }
 
-const UNIT_NAMES: [(&str, LengthUnit); 31] = [
-    ("px", Px),
-    ("em", Em),
-    ("rem", Rem),
-    ("vw", Vw),
-    ("vh", Vh),
-    ("vmin", Vmin),
-    ("vmax", Vmax),
-    ("svw", Svw),
-    ("svh", Svh),
-    ("lvw", Lvw),
-    ("lvh", Lvh),
-    ("dvw", Dvw),
-    ("dvh", Dvh),
-    ("cm", Cm),
-    ("mm", Mm),
-    ("q", Q),
-    ("in", In),
-    ("pt", Pt),
-    ("pc", Pc),
-    ("ch", Ch),
-    ("ex", Ex),
-    ("ic", Ic),
-    ("cap", Cap),
-    ("lh", Lh),
-    ("rlh", Rlh),
-    ("cqw", Cqw),
-    ("cqh", Cqh),
-    ("cqi", Cqi),
-    ("cqb", Cqb),
-    ("cqmin", Cqmin),
-    ("cqmax", Cqmax),
-];
+lookup_table!(
+    UNIT_NAMES,
+    UNIT_VALUES,
+    LengthUnit,
+    [
+        ("px", Px),
+        ("em", Em),
+        ("rem", Rem),
+        ("vw", Vw),
+        ("vh", Vh),
+        ("vmin", Vmin),
+        ("vmax", Vmax),
+        ("svw", Svw),
+        ("svh", Svh),
+        ("lvw", Lvw),
+        ("lvh", Lvh),
+        ("dvw", Dvw),
+        ("dvh", Dvh),
+        ("cm", Cm),
+        ("mm", Mm),
+        ("q", Q),
+        ("in", In),
+        ("pt", Pt),
+        ("pc", Pc),
+        ("ch", Ch),
+        ("ex", Ex),
+        ("ic", Ic),
+        ("cap", Cap),
+        ("lh", Lh),
+        ("rlh", Rlh),
+        ("cqw", Cqw),
+        ("cqh", Cqh),
+        ("cqi", Cqi),
+        ("cqb", Cqb),
+        ("cqmin", Cqmin),
+        ("cqmax", Cqmax),
+    ]
+);
 
 fn parse_unit(unit: &str) -> Option<LengthUnit> {
-    find_ci(&UNIT_NAMES, unit)
+    let idx = find_ci_idx(UNIT_NAMES, unit)?;
+    UNIT_VALUES.get(idx).copied()
 }
 
 fn unit_px(unit: LengthUnit, ctx: &EvalContext) -> f64 {
@@ -669,57 +695,112 @@ enum Tok {
     Func(FuncKind), Kw(&'static str), Sym(u8), Dashed(u32, u32),
 }
 
-#[rustfmt::skip]
-const ANGLE_UNITS: [(&str, f64); 4] = [
-    ("deg", 1.0), ("rad", 180.0 / std::f64::consts::PI),
-    ("grad", 0.9), ("turn", 360.0),
-];
+lookup_table!(
+    ANGLE_NAMES,
+    ANGLE_VALUES,
+    f64,
+    [
+        ("deg", 1.0),
+        ("rad", 180.0 / std::f64::consts::PI),
+        ("grad", 0.9),
+        ("turn", 360.0),
+    ]
+);
 
 fn parse_angle(unit: &str) -> Option<f64> {
-    find_ci(&ANGLE_UNITS, unit)
+    let idx = find_ci_idx(ANGLE_NAMES, unit)?;
+    ANGLE_VALUES.get(idx).copied()
 }
 
-#[rustfmt::skip]
-const TIME_UNITS: [(&str, f64); 2] = [("s", 1.0), ("ms", 0.001)];
+lookup_table!(TIME_NAMES, TIME_VALUES, f64, [("s", 1.0), ("ms", 0.001)]);
 
 fn parse_time(unit: &str) -> Option<f64> {
-    find_ci(&TIME_UNITS, unit)
+    let idx = find_ci_idx(TIME_NAMES, unit)?;
+    TIME_VALUES.get(idx).copied()
 }
 
-#[rustfmt::skip]
-const KEYWORDS: [(&str, Tok); 32] = [
-    ("pi", Tok::Num(std::f64::consts::PI, None)), ("e", Tok::Num(std::f64::consts::E, None)),
-    ("nan", Tok::Num(f64::NAN, None)), ("infinity", Tok::Num(f64::INFINITY, None)),
-    ("nearest", Tok::Kw("nearest")), ("up", Tok::Kw("up")), ("down", Tok::Kw("down")),
-    ("to-zero", Tok::Kw("to-zero")), ("auto", Tok::Kw("auto")), ("fit-content", Tok::Kw("fit-content")),
-    ("min-content", Tok::Kw("min-content")), ("max-content", Tok::Kw("max-content")),
-    ("size", Tok::Kw("size")), ("none", Tok::Kw("none")), ("stretch", Tok::Kw("stretch")),
-    ("inside", Tok::Kw("inside")), ("outside", Tok::Kw("outside")), ("top", Tok::Kw("top")),
-    ("left", Tok::Kw("left")), ("right", Tok::Kw("right")), ("bottom", Tok::Kw("bottom")),
-    ("start", Tok::Kw("start")), ("end", Tok::Kw("end")), ("self-start", Tok::Kw("self-start")),
-    ("self-end", Tok::Kw("self-end")), ("center", Tok::Kw("center")), ("width", Tok::Kw("width")),
-    ("height", Tok::Kw("height")), ("block", Tok::Kw("block")), ("inline", Tok::Kw("inline")),
-    ("self-block", Tok::Kw("self-block")), ("self-inline", Tok::Kw("self-inline")),
-];
+lookup_table!(
+    KEYWORD_NAMES,
+    KEYWORD_VALUES,
+    Tok,
+    [
+        ("pi", Tok::Num(std::f64::consts::PI, None)),
+        ("e", Tok::Num(std::f64::consts::E, None)),
+        ("nan", Tok::Num(f64::NAN, None)),
+        ("infinity", Tok::Num(f64::INFINITY, None)),
+        ("nearest", Tok::Kw("nearest")),
+        ("up", Tok::Kw("up")),
+        ("down", Tok::Kw("down")),
+        ("to-zero", Tok::Kw("to-zero")),
+        ("auto", Tok::Kw("auto")),
+        ("fit-content", Tok::Kw("fit-content")),
+        ("min-content", Tok::Kw("min-content")),
+        ("max-content", Tok::Kw("max-content")),
+        ("size", Tok::Kw("size")),
+        ("none", Tok::Kw("none")),
+        ("stretch", Tok::Kw("stretch")),
+        ("inside", Tok::Kw("inside")),
+        ("outside", Tok::Kw("outside")),
+        ("top", Tok::Kw("top")),
+        ("left", Tok::Kw("left")),
+        ("right", Tok::Kw("right")),
+        ("bottom", Tok::Kw("bottom")),
+        ("start", Tok::Kw("start")),
+        ("end", Tok::Kw("end")),
+        ("self-start", Tok::Kw("self-start")),
+        ("self-end", Tok::Kw("self-end")),
+        ("center", Tok::Kw("center")),
+        ("width", Tok::Kw("width")),
+        ("height", Tok::Kw("height")),
+        ("block", Tok::Kw("block")),
+        ("inline", Tok::Kw("inline")),
+        ("self-block", Tok::Kw("self-block")),
+        ("self-inline", Tok::Kw("self-inline")),
+    ]
+);
 
 fn parse_keyword_tok(name: &str) -> Option<Tok> {
-    find_ci(&KEYWORDS, name)
+    let idx = find_ci_idx(KEYWORD_NAMES, name)?;
+    KEYWORD_VALUES.get(idx).copied()
 }
 
-#[rustfmt::skip]
-const FUNC_NAMES: [(&str, FuncKind); 26] = [
-    ("calc", FuncKind::Calc), ("min", FuncKind::Min), ("max", FuncKind::Max), ("clamp", FuncKind::Clamp),
-    ("round", FuncKind::Round), ("mod", FuncKind::Mod), ("rem", FuncKind::Rem), ("sin", FuncKind::Sin),
-    ("cos", FuncKind::Cos), ("tan", FuncKind::Tan), ("asin", FuncKind::Asin), ("acos", FuncKind::Acos),
-    ("atan", FuncKind::Atan), ("atan2", FuncKind::Atan2), ("pow", FuncKind::Pow), ("sqrt", FuncKind::Sqrt),
-    ("hypot", FuncKind::Hypot), ("log", FuncKind::Log), ("exp", FuncKind::Exp), ("abs", FuncKind::Abs),
-    ("sign", FuncKind::Sign), ("calc-size", FuncKind::CalcSize), ("anchor", FuncKind::Anchor),
-    ("anchor-size", FuncKind::AnchorSize), ("sibling-index", FuncKind::SiblingIndex),
-    ("sibling-count", FuncKind::SiblingCount),
-];
+lookup_table!(
+    FUNC_NAMES,
+    FUNC_VALUES,
+    FuncKind,
+    [
+        ("calc", FuncKind::Calc),
+        ("min", FuncKind::Min),
+        ("max", FuncKind::Max),
+        ("clamp", FuncKind::Clamp),
+        ("round", FuncKind::Round),
+        ("mod", FuncKind::Mod),
+        ("rem", FuncKind::Rem),
+        ("sin", FuncKind::Sin),
+        ("cos", FuncKind::Cos),
+        ("tan", FuncKind::Tan),
+        ("asin", FuncKind::Asin),
+        ("acos", FuncKind::Acos),
+        ("atan", FuncKind::Atan),
+        ("atan2", FuncKind::Atan2),
+        ("pow", FuncKind::Pow),
+        ("sqrt", FuncKind::Sqrt),
+        ("hypot", FuncKind::Hypot),
+        ("log", FuncKind::Log),
+        ("exp", FuncKind::Exp),
+        ("abs", FuncKind::Abs),
+        ("sign", FuncKind::Sign),
+        ("calc-size", FuncKind::CalcSize),
+        ("anchor", FuncKind::Anchor),
+        ("anchor-size", FuncKind::AnchorSize),
+        ("sibling-index", FuncKind::SiblingIndex),
+        ("sibling-count", FuncKind::SiblingCount),
+    ]
+);
 
 fn parse_func_name(name: &str) -> Option<FuncKind> {
-    find_ci(&FUNC_NAMES, name)
+    let idx = find_ci_idx(FUNC_NAMES, name)?;
+    FUNC_VALUES.get(idx).copied()
 }
 
 fn split_number_unit(s: &str) -> Option<(f64, &str)> {

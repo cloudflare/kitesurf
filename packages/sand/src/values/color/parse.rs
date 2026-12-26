@@ -124,7 +124,11 @@ fn allowed_mask(kind: FnKind) -> u16 {
         FnKind::Lch | FnKind::Oklch => LCH_MASK,
         FnKind::Alpha => ALPHA_MASK,
         FnKind::Color(space) => {
-            [RGB_MASK, XYZ_MASK][matches!(space, ColorSpace::XyzD50 | ColorSpace::XyzD65) as usize]
+            if matches!(space, ColorSpace::XyzD50 | ColorSpace::XyzD65) {
+                XYZ_MASK
+            } else {
+                RGB_MASK
+            }
         }
     }
 }
@@ -193,28 +197,42 @@ fn parse_function(stream: &mut Stream, ctx: &Ctx, depth: u8) -> Option<Specified
     let color = match name.as_str() {
         "rgb" | "rgba" => parse_rgb(&mut body, ctx, depth),
         "hsl" | "hsla" => parse_hsl(&mut body, ctx, depth),
-        "hwb" => parse_simple_fn(&mut body, ctx, depth, FnKind::Hwb),
-        "lab" => parse_simple_fn(&mut body, ctx, depth, FnKind::Lab),
-        "lch" => parse_simple_fn(&mut body, ctx, depth, FnKind::Lch),
-        "oklab" => parse_simple_fn(&mut body, ctx, depth, FnKind::Oklab),
-        "oklch" => parse_simple_fn(&mut body, ctx, depth, FnKind::Oklch),
-        "color" => parse_color_fn(&mut body, ctx, depth),
-        "alpha" => parse_alpha_fn(&mut body, ctx, depth),
-        "color-mix" => parse_color_mix(&mut body, ctx, depth),
-        "light-dark" => parse_light_dark(&mut body, ctx, depth),
-        "contrast-color" => parse_contrast(&mut body, ctx, depth),
-        _ => None,
+        _ => parse_cold_function(&name, &mut body, ctx, depth),
     }?;
     body.at_end().then_some(color)
 }
-fn parse_origin(stream: &mut Stream, ctx: &Ctx, depth: u8) -> Option<Option<SpecifiedColor>> {
-    let origin = stream
-        .try_ident_ci("from")
-        .then(|| parse_color(stream, ctx, depth + 1));
-    match origin {
-        Some(color) => Some(Some(color?)),
-        None => Some(None),
+#[cold]
+#[inline(never)]
+fn parse_cold_function(
+    name: &str,
+    body: &mut Stream,
+    ctx: &Ctx,
+    depth: u8,
+) -> Option<SpecifiedColor> {
+    match name {
+        "hwb" => parse_simple_fn(body, ctx, depth, FnKind::Hwb),
+        "lab" => parse_simple_fn(body, ctx, depth, FnKind::Lab),
+        "lch" => parse_simple_fn(body, ctx, depth, FnKind::Lch),
+        "oklab" => parse_simple_fn(body, ctx, depth, FnKind::Oklab),
+        "oklch" => parse_simple_fn(body, ctx, depth, FnKind::Oklch),
+        "color" => parse_color_fn(body, ctx, depth),
+        "alpha" => parse_alpha_fn(body, ctx, depth),
+        "color-mix" => parse_color_mix(body, ctx, depth),
+        "light-dark" => parse_light_dark(body, ctx, depth),
+        "contrast-color" => parse_contrast(body, ctx, depth),
+        _ => None,
     }
+}
+fn parse_origin(stream: &mut Stream, ctx: &Ctx, depth: u8) -> Option<Option<SpecifiedColor>> {
+    if !stream.try_ident_ci("from") {
+        return Some(None);
+    }
+    parse_origin_color(stream, ctx, depth).map(Some)
+}
+#[cold]
+#[inline(never)]
+fn parse_origin_color(stream: &mut Stream, ctx: &Ctx, depth: u8) -> Option<SpecifiedColor> {
+    parse_color(stream, ctx, depth + 1)
 }
 fn parse_hex(hex: &str) -> Option<Color> {
     let bytes = hex.as_bytes();
@@ -224,10 +242,11 @@ fn parse_hex(hex: &str) -> Option<Color> {
     let mut out = [0u8, 0, 0, 255];
     let expand = bytes.len() <= 4;
     for (slot, chunk) in out.iter_mut().zip(bytes.chunks(if expand { 1 } else { 2 })) {
+        let hi = *chunk.first()?;
         *slot = if expand {
-            hex_nibble(chunk[0])? * 17
+            hex_nibble(hi)? * 17
         } else {
-            (hex_nibble(chunk[0])? << 4) | hex_nibble(chunk[1])?
+            (hex_nibble(hi)? << 4) | hex_nibble(*chunk.get(1)?)?
         };
     }
     Some(Color::srgb_legacy(
@@ -264,7 +283,7 @@ fn parse_keyword(name: &str) -> Option<SpecifiedColor> {
     let index = NAMED_COLORS
         .binary_search_by(|(name, _)| (*name).cmp(lower.as_str()))
         .ok()?;
-    let hex = NAMED_COLORS[index].1;
+    let hex = NAMED_COLORS.get(index)?.1;
     let color = Color::srgb_legacy((hex >> 16) as u8, (hex >> 8) as u8, hex as u8, 1.0);
     Some(SpecifiedColor::Absolute(color.adjust_computed()))
 }
@@ -634,28 +653,38 @@ fn finish_function(
             let result = compute_function(kind, None, &comps, &alpha, ctx.eval, ctx.limits)?;
             Some(SpecifiedColor::Absolute(result.adjust_computed()))
         }
-        Some(origin) => {
-            let inner = FunctionExpr {
-                kind,
-                origin,
-                comps,
-                alpha,
-            };
-            let kind = ExprKind::Function(Box::new(inner));
-            Some(SpecifiedColor::Expr(Box::new(ColorExpr { kind })))
-        }
+        Some(origin) => Some(finish_relative(kind, origin, comps, alpha)),
     }
+}
+#[cold]
+#[inline(never)]
+fn finish_relative(
+    kind: FnKind,
+    origin: SpecifiedColor,
+    comps: [Comp; 3],
+    alpha: Comp,
+) -> SpecifiedColor {
+    let inner = FunctionExpr {
+        kind,
+        origin,
+        comps,
+        alpha,
+    };
+    let kind = ExprKind::Function(Box::new(inner));
+    SpecifiedColor::Expr(Box::new(ColorExpr { kind }))
 }
 fn pct_val(p: f32) -> Val {
     Val::Percentage((f64::from(p) / 100.0) as f32)
 }
 fn calc_number(value: f32) -> String {
-    let special =
-        ["infinity", "-infinity", "nan"][(value < 0.0) as usize + 2 * value.is_nan() as usize];
     if value.is_finite() {
         value.to_string()
+    } else if value.is_nan() {
+        "nan".to_string()
+    } else if value < 0.0 {
+        "-infinity".to_string()
     } else {
-        special.to_string()
+        "infinity".to_string()
     }
 }
 fn eval_calc_expr(text: &str, kind: ArgKind, channels: &CalcChannels) -> Option<Val> {

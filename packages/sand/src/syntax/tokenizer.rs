@@ -76,9 +76,11 @@ fn skip_ws_byte(bytes: &[u8], i: usize) -> usize {
 pub fn tokenize_into(src: &str, limits: &StyleLimits, out: &mut Vec<Token>) -> bool {
     out.clear();
     let (len, max_tokens) = (src.len(), limits.max_tokens);
-    let estimate = (len / 5).min(max_tokens).min(4096);
-    if out.capacity() < estimate {
-        out.reserve_exact(estimate);
+    // Dense CSS averages ~3 bytes per token; reserve() (not reserve_exact)
+    // lets one allocation cover growth without realloc cascades.
+    let est = (len / 3).min(max_tokens).min(16384);
+    if out.capacity() < est {
+        out.reserve(est - out.len());
     }
     let mut scanner = Scanner::new(src);
     loop {
