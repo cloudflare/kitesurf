@@ -26,6 +26,7 @@ impl Clone for Vm {
             bigint_scratch: self.bigint_scratch.clone(),
             active_sort: None,
             active_replace: None,
+            active_joins: smallvec::SmallVec::new(),
             intrinsics: self.intrinsics,
             atom_prototype: self.atom_prototype,
             atom_constructor: self.atom_constructor,

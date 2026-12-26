@@ -187,6 +187,7 @@ fn empty_placeholder() -> Vm {
         bigint_scratch: crate::builtins::bigint_div::DivisionScratch::default(),
         active_sort: None,
         active_replace: None,
+        active_joins: smallvec::SmallVec::new(),
         intrinsics: Intrinsics::default(),
         atom_prototype: Atom::PROTOTYPE,
         atom_constructor: Atom::CONSTRUCTOR,
