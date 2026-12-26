@@ -32,14 +32,13 @@ struct AnchorEntry {
     cb_box: BoxId,
     /// The nearest element whose `anchor-scope` covers this name.
     scope_box: Option<BoxId>,
-    /// The shadow root that holds this anchor; `None` in the document tree.
-    tree_scope: Option<NodeId>,
 }
 
 /// Anchor names of one box tree, in tree order. Built once per layout.
 #[derive(Default)]
 pub(crate) struct AnchorMap {
-    by_name: FxHashMap<Atom, VecDeque<AnchorEntry>>,
+    by_name: FxHashMap<Atom, FxHashMap<Option<NodeId>, VecDeque<AnchorEntry>>>,
+    times: Vec<(u32, u32)>,   // Preorder entry and exit stamps, by box index.
     around: FxHashSet<BoxId>, // The anchors, and all boxes with one in them.
     is_cut: bool,             // A name has more anchors than are in here.
 }
@@ -72,8 +71,15 @@ impl AnchorMap {
         let mut scopes: Vec<(BoxId, bool, &[Atom])> = Vec::new();
         let mut stack: Vec<(BoxId, bool)> = vec![(root, false)];
         let mut kids: Vec<BoxId> = Vec::new();
+        let mut timer = 0u32;
         while let Some((box_id, leaving)) = stack.pop() {
             if leaving {
+                let index = box_id.index() as usize;
+                if map.times.len() <= index {
+                    map.times.resize(index + 1, (0, 0));
+                }
+                map.times[index].1 = timer;
+                timer = timer.saturating_add(1);
                 if boxes.style(box_id).is_some_and(|style| style.is_abs_cb()) {
                     cbs.pop();
                 }
@@ -85,6 +91,12 @@ impl AnchorMap {
             let Some(node) = boxes.get(box_id) else {
                 continue;
             };
+            let index = box_id.index() as usize;
+            if map.times.len() <= index {
+                map.times.resize(index + 1, (0, 0));
+            }
+            map.times[index].0 = timer;
+            timer = timer.saturating_add(1);
             let style = boxes.style_by_id(node.style_id);
             if let Some(anchor) = style.anchor_rare() {
                 if anchor.scope_all || !anchor.scope.is_empty() {
@@ -92,15 +104,15 @@ impl AnchorMap {
                 }
                 if let Some(node_id) = node.node_id {
                     let cb_box = cbs.last().copied().unwrap_or(root);
+                    let tree_scope = doc.and_then(|doc| doc.containing_shadow_root_id(node_id));
                     for name in anchor.names.iter() {
                         let entry = AnchorEntry {
                             box_id,
                             node_id,
                             cb_box,
                             scope_box: scope_of(&scopes, name),
-                            tree_scope: doc.and_then(|doc| doc.containing_shadow_root_id(node_id)),
                         };
-                        push_anchor(&mut map, name, entry);
+                        push_anchor(&mut map, tree_scope, name, entry);
                         map.note_around(boxes, box_id);
                     }
                 }
@@ -118,13 +130,21 @@ impl AnchorMap {
     }
 }
 
-fn push_anchor(map: &mut AnchorMap, name: &Atom, entry: AnchorEntry) {
-    let list = map.by_name.entry(name.clone()).or_default();
-    if list.len() == MAX_ANCHORS_PER_NAME {
+fn push_anchor(map: &mut AnchorMap, tree_scope: Option<NodeId>, name: &Atom, entry: AnchorEntry) {
+    let list = map
+        .by_name
+        .entry(name.clone())
+        .or_default()
+        .entry(tree_scope)
+        .or_default();
+    let full = list.len() == MAX_ANCHORS_PER_NAME;
+    if full {
         list.pop_front();
-        map.is_cut = true;
     }
     list.push_back(entry);
+    if full {
+        map.is_cut = true;
+    }
 }
 
 fn scope_of(scopes: &[(BoxId, bool, &[Atom])], name: &Atom) -> Option<BoxId> {
@@ -187,25 +207,33 @@ impl Anchors {
             .boxes
             .style(cb_box)
             .map_or(Direction::Ltr, |style| style.direction);
-        let find =
-            |name: &Atom| find_anchor(ctx, map, cb_box, cb_fragment, cb_padding, name, positioned);
+        let positioned_scope = tree_scope(ctx.doc, ctx.boxes, positioned);
+        let find = |name: &Atom| {
+            find_anchor(
+                ctx,
+                map,
+                cb_box,
+                cb_fragment,
+                cb_padding,
+                name,
+                positioned,
+                positioned_scope,
+            )
+        };
+        let default = rare.default_anchor.as_ref().and_then(&find);
+        let anchor_for = |f: &AnchorFn| match f.name.as_ref() {
+            Some(name) => find(name),
+            None => default,
+        };
         for index in 0..4 {
             if let Some(f) = rare.insets[index].as_ref() {
-                let anchor = f
-                    .name
-                    .as_ref()
-                    .or(rare.default_anchor.as_ref())
-                    .and_then(&find);
+                let anchor = anchor_for(f);
                 out.insets[index] = Some(inset_value(&anchor, f, index, cb_size, cb_dir));
             }
         }
         for index in 0..4 {
             if let Some(f) = rare.margins[index].as_ref() {
-                let anchor = f
-                    .name
-                    .as_ref()
-                    .or(rare.default_anchor.as_ref())
-                    .and_then(&find);
+                let anchor = anchor_for(f);
                 let initial = LengthPctAuto::Px(0.0);
                 let horizontal = index == 1 || index == 3;
                 let value = size_value(&anchor, f, horizontal, initial, style.writing_mode);
@@ -216,11 +244,7 @@ impl Anchors {
             let Some(f) = f.as_ref() else {
                 continue;
             };
-            let anchor = f
-                .name
-                .as_ref()
-                .or(rare.default_anchor.as_ref())
-                .and_then(&find);
+            let anchor = anchor_for(f);
             let value = size_value(
                 &anchor,
                 f,
@@ -234,7 +258,7 @@ impl Anchors {
                 out.height = Some(value);
             }
         }
-        let default_box = rare.default_anchor.as_ref().and_then(&find);
+        let default_box = default;
         if let Some(anchor) = default_box {
             let center = [
                 anchor.rect.x + anchor.rect.width * 0.5,
@@ -399,17 +423,14 @@ fn find_anchor(
     cb_padding: PhysicalRect,
     name: &Atom,
     positioned: BoxId,
+    positioned_scope: Option<NodeId>,
 ) -> Option<AnchorBox> {
-    let positioned_scope = tree_scope(ctx.doc, ctx.boxes, positioned);
-    for entry in map.by_name.get(name)?.iter().rev() {
-        if entry.tree_scope != positioned_scope {
-            continue;
-        }
-        if !is_descendant_or_self(ctx.boxes, cb_box, entry.cb_box) {
+    for entry in map.by_name.get(name)?.get(&positioned_scope)?.iter().rev() {
+        if !map.is_descendant_or_self(ctx.boxes, cb_box, entry.cb_box) {
             continue;
         }
         if let Some(scope) = entry.scope_box {
-            if !is_descendant_or_self(ctx.boxes, scope, positioned) {
+            if !map.is_descendant_or_self(ctx.boxes, scope, positioned) {
                 continue;
             }
         }
@@ -445,7 +466,26 @@ fn laid_out_fragment(fragments: &FragmentTree, node: NodeId) -> Option<FragmentI
         .or_else(|| fragments.inline_fragment_for_node(node))
 }
 
-fn is_descendant_or_self(boxes: &BoxTree, ancestor: BoxId, mut box_id: BoxId) -> bool {
+impl AnchorMap {
+    /// Whether `box_id` is `ancestor` or inside it, from the preorder stamps.
+    fn is_descendant_or_self(&self, boxes: &BoxTree, ancestor: BoxId, box_id: BoxId) -> bool {
+        if ancestor == box_id {
+            return true;
+        }
+        let (Some(&(a_in, a_out)), Some(&(b_in, b_out))) = (
+            self.times.get(ancestor.index() as usize),
+            self.times.get(box_id.index() as usize),
+        ) else {
+            return is_descendant_by_parent(boxes, ancestor, box_id);
+        };
+        if a_in == 0 || b_in == 0 {
+            return is_descendant_by_parent(boxes, ancestor, box_id);
+        }
+        b_in > a_in && b_out <= a_out
+    }
+}
+
+fn is_descendant_by_parent(boxes: &BoxTree, ancestor: BoxId, mut box_id: BoxId) -> bool {
     loop {
         if box_id == ancestor {
             return true;
@@ -711,5 +751,30 @@ fn track_range(track: AreaTrack, lo: f32, hi: f32, extent: f32) -> (f32, f32) {
         AreaTrack::End => (hi, extent),
         AreaTrack::SpanEnd => (lo, extent),
         AreaTrack::SpanAll => (0.0, extent),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::box_tree::{BoxKind, BoxTree};
+    use crate::style_extract::BoxStyle;
+
+    #[test]
+    fn preorder_times_answer_descendant_queries() {
+        let mut boxes = BoxTree::new();
+        let root = boxes.alloc_box_with_style(BoxKind::Block, None, BoxStyle::default());
+        let child = boxes.alloc_box_with_style(BoxKind::Block, None, BoxStyle::default());
+        let grandchild = boxes.alloc_box_with_style(BoxKind::Block, None, BoxStyle::default());
+        let sibling = boxes.alloc_box_with_style(BoxKind::Block, None, BoxStyle::default());
+        boxes.append_child(root, child);
+        boxes.append_child(child, grandchild);
+        boxes.append_child(root, sibling);
+        let map = AnchorMap::build(None, &boxes);
+        assert!(map.is_descendant_or_self(&boxes, root, root));
+        assert!(map.is_descendant_or_self(&boxes, root, grandchild));
+        assert!(map.is_descendant_or_self(&boxes, child, grandchild));
+        assert!(!map.is_descendant_or_self(&boxes, grandchild, root));
+        assert!(!map.is_descendant_or_self(&boxes, child, sibling));
     }
 }

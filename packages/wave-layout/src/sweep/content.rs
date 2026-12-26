@@ -545,11 +545,8 @@ impl Sweep<'_, '_> {
     #[cold]
     #[inline(never)]
     fn record_counter_piece(&mut self, node: NodeId, before: bool, start: usize, end: usize) {
-        self.records.counter_pieces.insert(
-            node,
-            before,
-            &self.styles.generated_buffer()[start..end],
-        );
+        let text = self.styles.generated_buffer().get(start..end).unwrap_or("");
+        self.records.counter_pieces.insert(node, before, text);
     }
 
     /// The line of a block's inline `::after` behind its blocks, in a paragraph of its own.

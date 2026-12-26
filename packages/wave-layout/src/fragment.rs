@@ -1098,8 +1098,12 @@ impl FragmentTree {
         }
     }
     fn push_rare(&mut self, id: FragmentId, rare: FragmentRare) {
-        let slot = u32::try_from(self.rare.len()).expect("fragment rare storage exhausted");
-        assert!(slot != NO_RARE, "fragment rare storage exhausted");
+        let Ok(slot) = u32::try_from(self.rare.len()) else {
+            return;
+        };
+        if slot == NO_RARE {
+            return;
+        }
         self.rare.push(rare);
         if self.recent_rare.len() == RECENT_RARE {
             self.recent_rare.remove(0);
@@ -1125,7 +1129,10 @@ impl FragmentTree {
     fn push_fragment(&mut self, fragment: Fragment) -> FragmentId {
         let node_id = fragment.node_id;
         let index = self.fragments.alloc(fragment);
-        let id = FragmentId::from_index(index).expect("fragment arena exhausted");
+        let Some(id) = FragmentId::from_index(index) else {
+            self.fragments.free(index);
+            return FragmentId::FIRST;
+        };
         self.alloc_order.push(id);
         if let Some(node) = node_id {
             self.register_node_fragment(node, id);
@@ -2471,7 +2478,9 @@ impl FragmentTree {
         }
     }
     pub fn push_sticky(&mut self, s: StickyConstraint) -> u32 {
-        let index = u32_len(self.sticky_constraints.len());
+        let Ok(index) = u32::try_from(self.sticky_constraints.len()) else {
+            return u32::MAX;
+        };
         self.sticky_constraints.push(s);
         index
     }
@@ -2484,7 +2493,9 @@ impl FragmentTree {
         }
     }
     pub fn push_grid_info(&mut self, info: DetailedGridInfo) -> u32 {
-        let index = u32_len(self.grid_infos.len());
+        let Ok(index) = u32::try_from(self.grid_infos.len()) else {
+            return u32::MAX;
+        };
         self.grid_infos.push(info);
         index
     }
@@ -2492,7 +2503,9 @@ impl FragmentTree {
         self.grid_infos.get(idx as usize)
     }
     pub fn push_column_info(&mut self, info: ColumnInfo) -> u32 {
-        let index = u32_len(self.column_infos.len());
+        let Ok(index) = u32::try_from(self.column_infos.len()) else {
+            return u32::MAX;
+        };
         self.column_infos.push(info);
         index
     }
@@ -2587,7 +2600,7 @@ impl FragmentTree {
     }
 }
 fn u32_len(len: usize) -> u32 {
-    u32::try_from(len).expect("layout storage length exceeds u32")
+    u32::try_from(len).unwrap_or(u32::MAX)
 }
 
 fn shift_line_item(item: &mut LineItem, dx: f32, dy: f32) {
@@ -2638,6 +2651,12 @@ mod tests {
     use wave_dom::NodeId;
     use wave_text::shape::ShapedGlyph;
     use std::mem::size_of;
+
+    #[test]
+    fn storage_lengths_saturate_without_panicking() {
+        assert_eq!(super::u32_len(5), 5);
+        assert_eq!(super::u32_len(usize::MAX), u32::MAX);
+    }
 
     fn box_id(index: u32) -> BoxId {
         BoxId::from_index(index).expect("box id")

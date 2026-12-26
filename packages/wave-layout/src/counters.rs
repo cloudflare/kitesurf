@@ -10,6 +10,9 @@ use wave_dom::NodeId;
 
 pub(crate) use author::{AuthorCounterStyles, ResolvedStyle};
 
+/// Longest generated string that one counter expression may make.
+pub(crate) const MAX_GENERATED_CHARS: usize = 4096;
+
 mod author;
 #[cfg(test)]
 mod shadow_tests;
@@ -302,16 +305,21 @@ impl CounterResolver {
             .iter()
             .filter(|counter| &*counter.name == name)
         {
-            if seen {
-                out.push_str(sep);
+            if seen && !push_capped(&mut out, sep) {
+                return out;
             }
-            out.push_str(&format(counter.value));
+            let full = push_capped(&mut out, &format(counter.value));
             seen = true;
+            if !full {
+                return out;
+            }
         }
         if seen {
             out
         } else {
-            format(0)
+            let mut out = String::new();
+            push_capped(&mut out, &format(0));
+            out
         }
     }
 
@@ -394,6 +402,24 @@ impl CounterResolver {
 }
 
 /// Format `value` using a built-in CSS counter style.
+/// Append `text` up to the generated string limit, keeping UTF-8 boundaries.
+fn push_capped(out: &mut String, text: &str) -> bool {
+    let room = MAX_GENERATED_CHARS.saturating_sub(out.len());
+    if room == 0 {
+        return false;
+    }
+    if text.len() <= room {
+        out.push_str(text);
+        return out.len() < MAX_GENERATED_CHARS;
+    }
+    let mut end = room;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    out.push_str(&text[..end]);
+    false
+}
+
 pub fn format_counter_value(value: i32, style: CounterStyleKind) -> String {
     match style {
         CounterStyleKind::Decimal => value.to_string(),
@@ -598,6 +624,42 @@ mod tests {
         assert_eq!(format_counter_value(24, Style::LowerGreek), "ω");
         assert_eq!(format_counter_value(25, Style::LowerGreek), "αα");
         assert_eq!(format_counter_value(0, Style::LowerGreek), "0");
+    }
+
+    #[test]
+    fn generated_counter_text_is_capped() {
+        let mut resolver = super::CounterResolver::new();
+        for value in 0..1000 {
+            resolver.counters.push(super::ActiveCounter {
+                name: Box::from("c"),
+                value,
+                depth: value as u32,
+                reversed: false,
+                is_own: true,
+            });
+        }
+        let out = resolver.format_counters("c", "é|", |value| value.to_string());
+        assert!(out.len() <= super::MAX_GENERATED_CHARS);
+        assert!(out.is_char_boundary(out.len()));
+        let short = super::CounterResolver::new();
+        assert_eq!(
+            short.format_counters("c", "|", |value| value.to_string()),
+            "0"
+        );
+        let mut two = super::CounterResolver::new();
+        for (depth, value) in [(0, 1), (1, 2)] {
+            two.counters.push(super::ActiveCounter {
+                name: Box::from("c"),
+                value,
+                depth,
+                reversed: false,
+                is_own: true,
+            });
+        }
+        assert_eq!(
+            two.format_counters("c", "|", |value| value.to_string()),
+            "1|2"
+        );
     }
 
     #[test]

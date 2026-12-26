@@ -18,6 +18,9 @@ use crate::BoxId;
 use requests::{Marks, Requests};
 pub(crate) use requests::{Question, Request};
 
+/// Most probe answers kept for one box. A box that many constraints reach cannot hold them all.
+pub(crate) const MAX_PROBE_ENTRIES_PER_BOX: usize = 8;
+
 /// Intrinsic sizes and trial layouts of boxes, kept across passes while the box stays clean.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MeasureCache {
@@ -26,6 +29,7 @@ pub(crate) struct MeasureCache {
     valid_from: Vec<u32>,
     intrinsic: StampMap<IntrinsicSizes>,
     probed: StampMap<u32>,
+    probed_counts: FxHashMap<BoxId, u16>,
     probed_values: ProbedPool,
     requests: Requests,
     open_trials: Marks, // Boxes that were as high as their content in a trial layout.
@@ -60,15 +64,22 @@ impl<T: Copy> StampMap<T> {
         Some(entry.value)
     }
 
-    fn insert(&mut self, box_id: BoxId, hash: u64, value: T, pass: u32) {
-        self.entries.insert(
-            (box_id, hash),
-            Stamped {
-                value,
-                measured: pass,
-                used: pass,
-            },
-        );
+    fn insert(&mut self, box_id: BoxId, hash: u64, value: T, pass: u32) -> bool {
+        let stamped = Stamped {
+            value,
+            measured: pass,
+            used: pass,
+        };
+        match self.entries.entry((box_id, hash)) {
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                slot.insert(stamped);
+                false
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(stamped);
+                true
+            }
+        }
     }
 
     fn take(&mut self, box_id: BoxId, hash: u64, valid_from: &[u32]) -> Option<T> {
@@ -200,8 +211,22 @@ impl MeasureCache {
         if valid_from_at(&self.valid_from, box_id) > self.pass {
             return;
         }
+        let count = self.probed_counts.get(&box_id).copied().unwrap_or(0) as usize;
+        if count >= MAX_PROBE_ENTRIES_PER_BOX && !self.probed.entries.contains_key(&(box_id, hash))
+        {
+            return;
+        }
         let at = self.probed_values.intern(value);
-        self.probed.insert(box_id, hash, at, self.pass);
+        if self.probed.insert(box_id, hash, at, self.pass) {
+            *self.probed_counts.entry(box_id).or_default() += 1;
+        }
+    }
+
+    fn rebuild_probed_counts(&mut self) {
+        self.probed_counts.clear();
+        for &(box_id, _) in self.probed.entries.keys() {
+            *self.probed_counts.entry(box_id).or_default() += 1;
+        }
     }
 
     /// Take out an answer, so that the next one is a new one. It can be gone, because answers that
@@ -265,6 +290,7 @@ impl MeasureCache {
         let valid_from = std::mem::take(&mut self.valid_from);
         self.intrinsic.drop_stale(&valid_from);
         self.probed.drop_stale(&valid_from);
+        self.rebuild_probed_counts();
         self.intrinsic.shrink();
         self.probed.shrink();
     }
@@ -277,6 +303,7 @@ impl MeasureCache {
         self.probed_boxes.keep_boxes(&new_id);
         self.intrinsic.keep_boxes(&new_id, &valid_from);
         self.probed.keep_boxes(&new_id, &valid_from);
+        self.rebuild_probed_counts();
     }
 
     pub(crate) fn pass(&self) -> u32 {
@@ -373,6 +400,7 @@ impl MeasureCache {
         let pass = self.pass;
         self.intrinsic.prune(pass, &self.valid_from);
         self.probed.prune(pass, &self.valid_from);
+        self.rebuild_probed_counts();
         self.kept = self.intrinsic.len() + self.probed.len();
     }
 }
@@ -486,7 +514,10 @@ mod tests {
                 format!("<div id='container' style='width:400px'>{items}</div>")
             }
             CaseKind::AnonymousFlex => {
-                let parts = (0..20).map(|i| format!("item {i}")).collect::<Vec<_>>().join("<!-- -->");
+                let parts = (0..20)
+                    .map(|i| format!("item {i}"))
+                    .collect::<Vec<_>>()
+                    .join("<!-- -->");
                 format!(
                     "<div id='container' style='display:flex;flex-wrap:wrap;width:400px'>\
                      {parts}</div>"
@@ -749,6 +780,21 @@ mod tests {
             let _ = engine.layout_document_incremental(&mut doc, &mut text);
         }
         assert!(!engine.cache.measures.has_lost_requests(id));
+    }
+
+    #[test]
+    fn probe_entries_are_capped_per_box() {
+        let mut cache = super::MeasureCache::default();
+        let box_id = crate::BoxId::from_index(1).expect("box id");
+        let limit = super::MAX_PROBE_ENTRIES_PER_BOX as u64;
+        for hash in 0..limit * 4 {
+            cache.insert_probed(box_id, hash, super::Probed::default());
+        }
+        assert_eq!(cache.probed.len(), super::MAX_PROBE_ENTRIES_PER_BOX);
+        assert!(cache.get_probed(box_id, 0).is_some());
+        let other = crate::BoxId::from_index(2).expect("box id");
+        cache.insert_probed(other, 0, super::Probed::default());
+        assert_eq!(cache.probed.len(), super::MAX_PROBE_ENTRIES_PER_BOX + 1);
     }
 
     #[test]

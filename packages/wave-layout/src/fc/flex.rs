@@ -80,6 +80,8 @@ pub(crate) struct Cfg<'a> {
     pub(crate) is_grown: bool,
     /// The most the content box can be high, `INFINITY` without a limit.
     pub(crate) max_block: f32,
+    /// A column trial stays put and as high as its content in a single-line column.
+    pub(crate) column_trials: bool,
 }
 
 fn measure_space(
@@ -455,6 +457,8 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
         style, space, is_row, main_reverse, cross_reverse, content_inline,
         content_block: content_block_explicit, content_origin_block, main_gap,
         is_grown: space.grown_box == Some(box_id), max_block: max_block_content,
+        column_trials: !is_row && !main_reverse && style.flex_wrap() == FlexWrap::NoWrap
+            && !block_style.is_auto_basis_calc(),
     };
     let mut scratch = ctx.take_flex_scratch();
     let FlexScratch { child_ids, items, lines } = &mut scratch;
@@ -972,6 +976,11 @@ pub(crate) mod helpers {
             clamp_size(auto_cross, min_cross, max_cross)
         };
         let mut tried = Tried::default();
+        let has_own_height = has_block_size(ctx, child);
+        let column_trial = cfg.column_trials && !has_own_height
+            && (ratio.is_none() || cross_prop.is_some())
+            && min_main <= 0.0 && !max_main.is_finite()
+            && !notices_height(ctx, cfg, child, basis_prop.is_some() || main_prop.is_some());
         let own_y = cfg.space.abs_block_y + if cfg.main_reverse { 0.0 } else {
             cfg.content_origin_block + *running_col_y + main_margin[0].unwrap_or(0.0)
         };
@@ -983,7 +992,7 @@ pub(crate) mod helpers {
                     let sizes = ctx.measure_for_width(child, &measure, main_style);
                     main_style.calc_size_auto(sizes.max_content.max(0.0), main_pb, sizing, main_basis)
                 } else {
-                    let content = column_content_height(ctx, child, cfg, cross_pre, own_y, main_pb, &mut tried);
+                    let content = column_content_height(ctx, child, cfg, cross_pre, own_y, main_pb, &mut tried, column_trial, has_own_height);
                     main_style.calc_size_auto(content, main_pb, sizing, main_basis)
                 };
                 Some(auto)
@@ -994,7 +1003,7 @@ pub(crate) mod helpers {
                     let sizes = ctx.measure_for_width(child, &measure, main_style);
                     sizes.max_content.max(0.0)
                 }
-                None => column_content_height(ctx, child, cfg, cross_pre, own_y, main_pb, &mut tried),
+                None => column_content_height(ctx, child, cfg, cross_pre, own_y, main_pb, &mut tried, column_trial, has_own_height),
             };
             style.flex_basis().calc_size_auto(auto_basis, main_pb, sizing, main_basis)
         }
@@ -1025,7 +1034,7 @@ pub(crate) mod helpers {
             }
         }
         else {
-            let content = column_content_height(ctx, child, cfg, cross_pre, own_y, main_pb, &mut tried);
+            let content = column_content_height(ctx, child, cfg, cross_pre, own_y, main_pb, &mut tried, column_trial, has_own_height);
             if main_auto_calc { main_style.calc_size_auto(content, main_pb, sizing, main_basis) } else { content }
         };
         let min_intrinsic = min_main_style.is_intrinsic_size();
@@ -1047,7 +1056,7 @@ pub(crate) mod helpers {
             let is_replaced = node.kind == BoxKind::Replaced;
             let has_content = is_replaced || ctx.has_only_inline_children(child) || ctx.boxes.children(child).next().is_some();
             let content_h = if ortho { ortho_main.max(0.0) } else if has_content {
-                column_content_height(ctx, child, cfg, cross_pre, own_y, main_pb, &mut tried)
+                column_content_height(ctx, child, cfg, cross_pre, own_y, main_pb, &mut tried, column_trial, has_own_height)
             } else { 0.0 };
             let transferred = ratio
                 .zip(cross_prop.or(stretched_cross))
@@ -1061,7 +1070,7 @@ pub(crate) mod helpers {
         }
         if min_intrinsic && !cfg.is_row {
             let content_h = if ortho { ortho_main.max(0.0) } else {
-                column_content_height(ctx, child, cfg, cross_pre, own_y, main_pb, &mut tried)
+                column_content_height(ctx, child, cfg, cross_pre, own_y, main_pb, &mut tried, column_trial, has_own_height)
             };
             min_main = min_main.max(content_h);
         }
@@ -1069,11 +1078,11 @@ pub(crate) mod helpers {
             min_main = min_main_style.calc_size_auto(min_main, main_pb, sizing, main_basis);
         }
         let max_main = if !cfg.is_row && !ortho && crate::fc::keyword_limits::is_content_size(max_main_style) {
-            column_content_height(ctx, child, cfg, cross_pre, own_y, main_pb, &mut tried).max(min_main)
+            column_content_height(ctx, child, cfg, cross_pre, own_y, main_pb, &mut tried, column_trial, has_own_height).max(min_main)
         } else { max_main };
         // No limit or shrinking makes a table shorter than its content.
         if is_table && !cfg.is_row && !ortho && ratio.is_none() {
-            let content = column_content_height(ctx, child, cfg, cross_pre, own_y, main_pb, &mut tried);
+            let content = column_content_height(ctx, child, cfg, cross_pre, own_y, main_pb, &mut tried, column_trial, has_own_height);
             min_main = min_main.max(content);
         }
         // Nor does any of them make a table narrower than its columns.
@@ -1190,13 +1199,12 @@ pub(crate) mod helpers {
 
     /// The height of the content, which the item's own preferred height does not change. The trial
     /// can only become the layout of an item without one.
-    pub(super) fn column_content_height(ctx: &mut Ctx<'_>, child: BoxId, cfg: &Cfg<'_>, cross_pre: f32, abs_block_y: f32, main_pb: f32, tried: &mut Tried) -> f32 {
+    pub(super) fn column_content_height(ctx: &mut Ctx<'_>, child: BoxId, cfg: &Cfg<'_>, cross_pre: f32, abs_block_y: f32, main_pb: f32, tried: &mut Tried, may_stay: bool, has_own_height: bool) -> f32 {
         if tried.own.is_none() {
             let mut cs = item_child_space(ctx, cfg, child, cross_pre, 0.0, false);
             cs.abs_block_y = abs_block_y;
-            let has_own_height = has_block_size(ctx, child);
             if has_own_height { cs.content_sized = Some(child); }
-            *tried = try_item(ctx, child, &cs, cfg.style.flex_wrap() == FlexWrap::NoWrap && !has_own_height);
+            *tried = try_item(ctx, child, &cs, may_stay && !has_own_height);
         }
         (tried.own.unwrap_or(0.0) - main_pb).max(0.0)
     }
@@ -2547,5 +2555,41 @@ mod tests {
         });
         let (frags, root) = layout(&tree, flex);
         at(&frags, root, child, (80.0, 20.0, 40.0, 20.0));
+    }
+
+    #[test]
+    fn nested_column_flex_with_heights_does_not_repeat_layouts() {
+        let mut tree = BoxTree::new();
+        let root = flex_box(&mut tree, BoxStyle {
+            display: DisplayMode::Flex,
+            width: p(200.0),
+            height: p(100.0),
+            ..BoxStyle::default()
+        }.with_rare_field(|rare| rare.flex_direction = FlexDirection::Column));
+        let mut parent = root;
+        let mut ids = Vec::new();
+        for _ in 0..8 {
+            let child = flex_box(&mut tree, BoxStyle {
+                display: DisplayMode::Flex,
+                height: p(100.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| rare.flex_direction = FlexDirection::Column));
+            tree.append_child(parent, child);
+            ids.push(child);
+            parent = child;
+        }
+        let leaf = child_box(&mut tree, parent, style! { width: p(20.0), height: p(20.0) });
+        let (mut text, mut fragments, mut cache) =
+            (TextContext::new(), FragmentTree::new(), LayoutCache::new());
+        let space = ConstraintSpace::for_viewport(800.0, 600.0, WritingMode::HorizontalTb, Direction::Ltr, false);
+        let frag_root = {
+            let mut ctx = LayoutCtx::new(None, &tree, &mut text, &mut fragments, &mut cache);
+            layout_flex(&mut ctx, root, &space)
+        };
+        assert!(cache.measures.misses < 32, "misses {}", cache.measures.misses);
+        for id in ids {
+            at(&fragments, frag_root, id, (0.0, 0.0, 200.0, 100.0));
+        }
+        at(&fragments, frag_root, leaf, (0.0, 0.0, 20.0, 20.0));
     }
 }

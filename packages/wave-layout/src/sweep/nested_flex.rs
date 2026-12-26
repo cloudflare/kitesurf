@@ -236,6 +236,7 @@ pub(in crate::sweep) fn config<'a>(
         },
         is_grown: false,
         max_block: f32::INFINITY,
+        column_trials: false,
     }
 }
 

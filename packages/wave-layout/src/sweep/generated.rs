@@ -43,12 +43,48 @@ pub(crate) const HAS_MARKER_INSIDE: u8 = 16;
 const MARKER_INSIDE_BIT: u8 = 16;
 /// In `Open::flags`: the open node is an element.
 const OPEN_ELEMENT: u8 = 32;
+/// Most bytes of generated text kept for one sweep.
+pub(crate) const MAX_GENERATED_TEXT_BYTES: usize = 16 * 1024 * 1024;
 
 /// A byte range in the caller's buffer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Text {
     pub(crate) start: u32,
     pub(crate) end: u32,
+}
+
+/// The range from `start` to the end of `out`, with `start <= end` and both in `u32`.
+fn text_range(out: &str, start: usize) -> Text {
+    let end = u32::try_from(out.len()).unwrap_or(u32::MAX);
+    let start = u32::try_from(start.min(out.len()))
+        .unwrap_or(u32::MAX)
+        .min(end);
+    Text { start, end }
+}
+
+/// The longest prefix of `text` that fits in `room` bytes, on a char boundary.
+fn prefix_within(text: &str, room: usize) -> &str {
+    if text.len() <= room {
+        return text;
+    }
+    let mut end = room;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// The end of a piece at `start`, clamped to `limit` and a char boundary.
+fn clamped_end(buffer: &str, start: usize, limit: usize) -> usize {
+    let floor = start.min(buffer.len());
+    let mut end = buffer.len().min(limit);
+    if end < floor {
+        return floor;
+    }
+    while end > floor && !buffer.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
 }
 
 /// The walker and the state that a stopped sweep needs to go on.
@@ -332,10 +368,7 @@ impl<'a> Walker<'a> {
         let has_content = self.eval_content(&style, quotes, scope, out);
         let reads_counter = self.reads_counter;
         self.counters.exit_pseudo();
-        let text = Text {
-            start: start as u32,
-            end: out.len() as u32,
-        };
+        let text = text_range(out, start);
         if !has_content || text.start == text.end {
             return None;
         }
@@ -363,10 +396,7 @@ impl<'a> Walker<'a> {
         let style = marker_text_style(&text_style, symbol);
         let start = out.len();
         out.push_str(&text);
-        let text = Text {
-            start: start as u32,
-            end: out.len() as u32,
-        };
+        let text = text_range(out, start);
         let style_id = self.push_style(style);
         let address = usize::MAX - style_id as usize;
         Ok(Some(piece(text, style_id, address, false)))
@@ -411,10 +441,7 @@ impl<'a> Walker<'a> {
         }
         let base = marker_pseudo.as_deref().unwrap_or(&style);
         if content_written {
-            let text = Text {
-                start: content_start as u32,
-                end: out.len() as u32,
-            };
+            let text = text_range(out, content_start);
             if text.start == text.end || !inside {
                 return Ok(None);
             }
@@ -567,6 +594,7 @@ struct Open {
 pub(crate) struct GeneratedText<'a> {
     walker: Walker<'a>,
     buffer: String,
+    limit: usize,
     entries: FxHashMap<u32, Entry>,
     open: Vec<Open>,
     started: bool,
@@ -580,6 +608,7 @@ impl<'a> GeneratedText<'a> {
         Self {
             walker: Walker::new(doc),
             buffer: String::new(),
+            limit: MAX_GENERATED_TEXT_BYTES,
             entries: FxHashMap::default(),
             open: Vec::new(),
             started: false,
@@ -643,10 +672,16 @@ impl<'a> GeneratedText<'a> {
         if text.is_empty() {
             return Some(None);
         }
-        let start = self.buffer.len() as u32;
-        self.buffer.push_str(&text);
-        let end = self.buffer.len() as u32;
-        let piece = piece(Text { start, end }, style_id, address, false);
+        let start = self.buffer.len();
+        if start >= self.limit {
+            return Some(None);
+        }
+        let text = prefix_within(text, self.limit - start);
+        if text.is_empty() {
+            return Some(None);
+        }
+        self.buffer.push_str(text);
+        let piece = piece(text_range(&self.buffer, start), style_id, address, false);
         self.entries
             .entry(node.raw())
             .or_default()
@@ -806,10 +841,34 @@ impl<'a> GeneratedText<'a> {
         }
     }
 
+    fn cap_buffer(&mut self, start: usize) -> usize {
+        let end = clamped_end(&self.buffer, start, self.limit);
+        self.buffer.truncate(end);
+        end
+    }
+
     fn take_pseudo(&mut self, node: NodeId, pseudo: PseudoElement) {
-        let Some(piece) = self.walker.pseudo(node, pseudo, &mut self.buffer) else {
+        let start = self.buffer.len();
+        if start >= self.limit {
+            let mut discard = String::new();
+            let _ = self.walker.pseudo(node, pseudo, &mut discard);
+            return;
+        }
+        let Some(mut piece) = self.walker.pseudo(node, pseudo, &mut self.buffer) else {
+            self.buffer.truncate(start);
             return;
         };
+        let end = self.cap_buffer(start);
+        let end32 = u32::try_from(end).unwrap_or(u32::MAX);
+        if (piece.start as usize) >= end || piece.start >= piece.end {
+            self.buffer.truncate(start);
+            return;
+        }
+        piece.end = piece.end.min(end32);
+        if piece.start >= piece.end {
+            self.buffer.truncate(start);
+            return;
+        }
         self.entries
             .entry(node.raw())
             .or_default()
@@ -817,7 +876,32 @@ impl<'a> GeneratedText<'a> {
     }
 
     fn take_marker(&mut self, node: NodeId) {
-        let result = self.walker.marker(node, &mut self.buffer);
+        let start = self.buffer.len();
+        if start >= self.limit {
+            let mut discard = String::new();
+            let result = self.walker.marker(node, &mut discard).map(|_| None);
+            self.entries.entry(node.raw()).or_default().marker = Some(result);
+            return;
+        }
+        let result = match self.walker.marker(node, &mut self.buffer) {
+            Ok(Some(mut piece)) => {
+                let end = self.cap_buffer(start);
+                let end32 = u32::try_from(end).unwrap_or(u32::MAX);
+                if (piece.start as usize) < end && piece.start < piece.end {
+                    piece.end = piece.end.min(end32);
+                }
+                if piece.start < piece.end {
+                    Ok(Some(piece))
+                } else {
+                    self.buffer.truncate(start);
+                    Ok(None)
+                }
+            }
+            other => {
+                self.buffer.truncate(start);
+                other
+            }
+        };
         self.entries.entry(node.raw()).or_default().marker = Some(result);
     }
 }
@@ -937,4 +1021,28 @@ fn is_math_container(doc: &Document, node: NodeId) -> bool {
         display == StyloDisplay::Inline || display.inside() == DisplayInside::Math
     })
     .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_text_ranges_stay_bounded() {
+        let doc = Document::new();
+        let mut generated = GeneratedText::new(&doc);
+        generated.limit = 8;
+        generated.buffer.push_str("abcdefghij");
+        assert_eq!(generated.cap_buffer(0), 8);
+        assert_eq!(generated.buffer(), "abcdefgh");
+        generated.buffer.clear();
+        generated.limit = 5;
+        generated.buffer.push_str("ééééé");
+        let end = generated.cap_buffer(0);
+        assert_eq!(end, 4);
+        assert_eq!(generated.buffer(), "éé");
+        let range = text_range("abc", usize::MAX);
+        assert_eq!((range.start, range.end), (3, 3));
+        assert_eq!(prefix_within("éé", 3), "é");
+    }
 }
