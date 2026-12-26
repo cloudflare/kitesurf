@@ -1887,10 +1887,10 @@ mod tests {
             ]
         );
         let scroll = ScrollState::default();
-        let hit: Vec<FragmentId> = hit_candidates(&tree, None, point(50.0, 50.0), &scroll)
+        let mut hit: Vec<FragmentId> = hit_candidates(&tree, None, point(50.0, 50.0), &scroll)
             .map(|hit| hit.fragment_id)
-            .rev()
             .collect();
+        hit.reverse();
         assert_eq!(
             hit,
             [

@@ -240,7 +240,7 @@ impl StackingWalk for HitWalk<'_> {
         if let Some((_, oy)) = context.offset.scrolled {
             let local = self.point.1 - oy;
             if let Some(index) = tree.child_index().get(parent) {
-                let mut children = SmallVec::new();
+                let mut children: SmallVec<[FragmentId; 8]> = SmallVec::new();
                 index.visit_rev(local as f32 - 8.0, local as f32 + 8.0, |id| {
                     children.push(id)
                 });
