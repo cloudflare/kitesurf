@@ -25,7 +25,7 @@ impl Hasher for IdHasher {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(super) struct IdBuildHasher;
 
 impl BuildHasher for IdBuildHasher {
@@ -37,7 +37,165 @@ impl BuildHasher for IdBuildHasher {
 }
 
 /// Object-id registry, avoiding SipHash on sequential internal ids in hot draw lookups.
-pub(super) type IdMap<V> = HashMap<u32, V, IdBuildHasher>;
+/// Ids `1..=MAX_FLAT_ID` hit a flat slab; id 0 and synthetic ids use a sparse map.
+#[derive(Clone, Debug)]
+pub(super) struct IdMap<V> {
+    slots: Vec<Option<(u32, V)>>,
+    len: usize,
+    overflow: Option<Box<HashMap<u32, V, IdBuildHasher>>>,
+}
+
+const MAX_FLAT_ID: u32 = 131_072;
+
+const fn flat_index(id: u32) -> Option<usize> {
+    if id == 0 || id > MAX_FLAT_ID {
+        return None;
+    }
+    Some((id - 1) as usize)
+}
+
+impl<V> Default for IdMap<V> {
+    fn default() -> Self {
+        Self {
+            slots: Vec::new(),
+            len: 0,
+            overflow: None,
+        }
+    }
+}
+
+impl<V> IdMap<V> {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline(always)]
+    pub(super) fn get(&self, id: &u32) -> Option<&V> {
+        match flat_index(*id) {
+            Some(index) => self.slots.get(index)?.as_ref().map(|(_, value)| value),
+            None => self.overflow.as_ref()?.get(id),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn get_mut(&mut self, id: &u32) -> Option<&mut V> {
+        match flat_index(*id) {
+            Some(index) => self.slots.get_mut(index)?.as_mut().map(|(_, value)| value),
+            None => self.overflow.as_mut()?.get_mut(id),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn contains_key(&self, id: &u32) -> bool {
+        self.get(id).is_some()
+    }
+
+    pub(super) fn insert(&mut self, id: u32, value: V) -> Option<V> {
+        let Some(index) = flat_index(id) else {
+            let map = self.overflow.get_or_insert(Box::new(HashMap::default()));
+            let previous = map.insert(id, value);
+            self.len += usize::from(previous.is_none());
+            return previous;
+        };
+        if index >= self.slots.len() {
+            self.slots.resize_with(index + 1, || None);
+        }
+        let previous = self.slots[index].replace((id, value));
+        self.len += usize::from(previous.is_none());
+        previous.map(|(_, value)| value)
+    }
+
+    pub(super) fn remove(&mut self, id: &u32) -> Option<V> {
+        let Some(index) = flat_index(*id) else {
+            let removed = self.overflow.as_mut()?.remove(id);
+            self.len -= usize::from(removed.is_some());
+            return removed;
+        };
+        let (_, value) = self.slots.get_mut(index)?.take()?;
+        self.len -= 1;
+        Some(value)
+    }
+
+    #[inline(always)]
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline(always)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn clear(&mut self) {
+        self.slots.clear();
+        self.len = 0;
+        self.overflow = None;
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&u32, &V)> {
+        let flat = self.slots.iter().flatten().map(|(id, v)| (id, v));
+        flat.chain(self.overflow.iter().flat_map(|map| map.iter()))
+    }
+
+    pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = (&u32, &mut V)> {
+        let flat = self.slots.iter_mut().filter_map(|slot| {
+            let (id, value) = slot.as_mut()?;
+            Some((&*id, value))
+        });
+        flat.chain(self.overflow.iter_mut().flat_map(|map| map.iter_mut()))
+    }
+
+    pub(super) fn values(&self) -> impl Iterator<Item = &V> {
+        self.iter().map(|(_, value)| value)
+    }
+
+    pub(super) fn keys(&self) -> impl Iterator<Item = &u32> {
+        self.iter().map(|(id, _)| id)
+    }
+
+    pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
+        self.iter_mut().map(|(_, value)| value)
+    }
+}
+
+pub(super) struct IdMapIter<'a, V> {
+    flat: core::slice::Iter<'a, Option<(u32, V)>>,
+    overflow: Option<std::collections::hash_map::Iter<'a, u32, V>>,
+}
+
+impl<'a, V> Iterator for IdMapIter<'a, V> {
+    type Item = (&'a u32, &'a V);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        for slot in self.flat.by_ref() {
+            if let Some((id, value)) = slot {
+                return Some((id, value));
+            }
+        }
+        self.overflow.as_mut().and_then(Iterator::next)
+    }
+}
+
+impl<V> core::ops::Index<&u32> for IdMap<V> {
+    type Output = V;
+
+    fn index(&self, id: &u32) -> &Self::Output {
+        self.get(id).expect("no entry found for id")
+    }
+}
+
+impl<'a, V> IntoIterator for &'a IdMap<V> {
+    type Item = (&'a u32, &'a V);
+    type IntoIter = IdMapIter<'a, V>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        IdMapIter {
+            flat: self.slots.iter(),
+            overflow: self.overflow.as_deref().map(HashMap::iter),
+        }
+    }
+}
 
 /// Hard cap on retained GPU-side memory for one context (Workers isolate safety).
 pub const DEFAULT_MAX_MEMORY_BYTES: usize = 32 * 1024 * 1024;
@@ -2382,5 +2540,46 @@ impl ClipKey {
 
     pub(super) fn finish(self) -> u128 {
         ((self.lo as u128) << 64) | self.hi as u128
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::IdMap;
+
+    #[test]
+    fn flat_ids_round_trip_and_sparse_ids_overflow() {
+        let mut map: IdMap<u32> = IdMap::new();
+        for id in 1..=64 {
+            assert_eq!(map.insert(id, id * 10), None);
+        }
+        assert_eq!(map.len(), 64);
+        for id in 1..=64 {
+            *map.get_mut(&id).unwrap() += 1;
+            assert_eq!(map.get(&id), Some(&(id * 10 + 1)));
+            assert!(map.contains_key(&id));
+        }
+        assert!(map.iter_mut().all(|(id, value)| *value == id * 10 + 1));
+        assert_eq!(map.insert(5, 999), Some(51));
+        assert_eq!(map.len(), 64);
+        assert_eq!(map.iter().count(), 64);
+        assert_eq!(map.values().copied().sum::<u32>(), 21_812);
+        assert_eq!(map.get(&65), None);
+        assert_eq!(map.remove(&65), None);
+        assert_eq!(map.insert(u32::MAX, 7), None);
+        assert_eq!(map.insert(0, 3), None);
+        assert_eq!((map.get(&u32::MAX), map.get(&0)), (Some(&7), Some(&3)));
+        assert_eq!(map.len(), 66);
+        assert!(map.slots.len() <= 64, "sparse ids must not grow the slab");
+        assert_eq!(map.iter().count(), 66);
+        assert_eq!((map.remove(&u32::MAX), map.remove(&0)), (Some(7), Some(3)));
+        assert_eq!(map.len(), 64);
+        assert_eq!(map.remove(&5), Some(999));
+        assert_eq!(map.remove(&5), None);
+        assert_eq!(map.len(), 63);
+        map.clear();
+        assert!(map.is_empty());
+        assert_eq!(map.iter().count(), 0);
+        assert_eq!(map.get(&1), None);
     }
 }
