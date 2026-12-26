@@ -130,6 +130,9 @@ impl Parser<'_> {
         if has_escape {
             return self.check_escaped_identifier_reference(atom, span);
         }
+        if span.end - span.start < 3 {
+            return Ok(());
+        }
         let Some(&first) = self.lexer.bytes.get(span.start as usize) else {
             return Ok(());
         };

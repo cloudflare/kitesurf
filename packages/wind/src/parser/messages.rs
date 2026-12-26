@@ -156,7 +156,26 @@ impl Parser<'_> {
     #[cold]
     #[inline(never)]
     pub(super) fn unfinished_statement(&self) -> PError {
-        let before = &self.source[..self.prev_end as usize];
+        let bytes = self.source.as_bytes();
+        let mut end = (self.cur.span.start as usize).min(bytes.len());
+        while end > 0 {
+            match bytes[end - 1] {
+                b' ' | b'\t' | 0x0B | 0x0C => end -= 1,
+                b'/' if end >= 2 && bytes[end - 2] == b'*' => {
+                    let mut j = end - 2;
+                    while j >= 2 && !(bytes[j - 2] == b'/' && bytes[j - 1] == b'*') {
+                        j -= 1;
+                    }
+                    if j < 2 {
+                        break;
+                    }
+                    end = j - 2;
+                }
+                _ => break,
+            }
+        }
+        let before = self.source[..end]
+            .trim_end_matches(|c: char| c != '\n' && c != '\r' && c.is_whitespace());
         let is_await = before.strip_suffix("await").is_some_and(|rest| {
             !rest.ends_with(|last: char| last.is_alphanumeric() || matches!(last, '_' | '$' | '.'))
         });

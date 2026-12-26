@@ -15,6 +15,118 @@ pub(super) fn is_ascii_ident_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_' || b == b'$'
 }
 
+const fn ident_cont_bool_lut() -> [bool; 256] {
+    let mut table = [false; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        table[i] = b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+        i += 1;
+    }
+    table
+}
+
+pub(super) static IDENT_CONT: [bool; 256] = ident_cont_bool_lut();
+
+const SWAR_H: u64 = 0x8080_8080_8080_8080;
+const SWAR_ONES: u64 = 0x0101_0101_0101_0101;
+
+// Setting bit 7 before subtracting 1 prevents zero lanes from borrowing into
+// the next byte, so '$' and '_' matches cannot corrupt adjacent '%' or '^'.
+#[inline(always)]
+fn swar_ident_invalid(w: u64) -> u64 {
+    const LOWER_BIT: u64 = 0x2020_2020_2020_2020;
+    const ADD_A: u64 = (0x80 - b'a') as u64 * SWAR_ONES;
+    const ADD_Z1: u64 = (0x80 - b'z' - 1) as u64 * SWAR_ONES;
+    const ADD_0: u64 = (0x80 - b'0') as u64 * SWAR_ONES;
+    const ADD_91: u64 = (0x80 - b'9' - 1) as u64 * SWAR_ONES;
+    const UND: u64 = (b'_' as u64) * SWAR_ONES;
+    const DOL: u64 = (b'$' as u64) * SWAR_ONES;
+    let lower = w | LOWER_BIT;
+    let alpha = lower.wrapping_add(ADD_A) & !lower.wrapping_add(ADD_Z1);
+    let digit = w.wrapping_add(ADD_0) & !w.wrapping_add(ADD_91);
+    let vu = w ^ UND;
+    let und = !((vu | SWAR_H).wrapping_sub(SWAR_ONES));
+    let vd = w ^ DOL;
+    let dol = !((vd | SWAR_H).wrapping_sub(SWAR_ONES));
+    !(alpha | digit | und | dol) & SWAR_H
+}
+
+#[inline(always)]
+pub(super) fn scan_ascii_ident_end(bytes: &[u8], start: usize) -> (usize, bool) {
+    let len = bytes.len();
+    let mut end = start + 1;
+    if end >= len {
+        return (end, false);
+    }
+    let c1 = bytes[end];
+    if !IDENT_CONT[c1 as usize] {
+        return (end, c1 == b'\\' || c1 >= 0x80);
+    }
+    end += 1;
+    while let Some(chunk) = bytes.get(end..end + 8) {
+        let Ok(arr) = <[u8; 8]>::try_from(chunk) else {
+            break;
+        };
+        let w = u64::from_le_bytes(arr);
+        if w & SWAR_H != 0 {
+            break;
+        }
+        let inv = swar_ident_invalid(w);
+        if inv != 0 {
+            let tz = inv.trailing_zeros();
+            let stop = (w >> (tz & !7)) as u8;
+            return (end + (tz >> 3) as usize, stop == b'\\');
+        }
+        end += 8;
+    }
+    while end < len {
+        let c = bytes[end];
+        if !IDENT_CONT[c as usize] {
+            return (end, c == b'\\' || c >= 0x80);
+        }
+        end += 1;
+    }
+    (end, false)
+}
+
+const KW_FIRST_MASK: u32 = (1 << (b'b' - b'a'))
+    | (1 << (b'c' - b'a'))
+    | (1 << (b'd' - b'a'))
+    | (1 << (b'e' - b'a'))
+    | (1 << (b'f' - b'a'))
+    | (1 << (b'i' - b'a'))
+    | (1 << (b'n' - b'a'))
+    | (1 << (b'r' - b'a'))
+    | (1 << (b's' - b'a'))
+    | (1 << (b't' - b'a'))
+    | (1 << (b'v' - b'a'))
+    | (1 << (b'w' - b'a'));
+
+#[inline(always)]
+pub(super) fn ident_or_keyword_checked(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+    first: u8,
+) -> TokenKind {
+    let len = end - start;
+    let off = first.wrapping_sub(b'a');
+    if len == 1 || off >= 26 || ((KW_FIRST_MASK >> off) & 1) == 0 {
+        return TokenKind::Ident { has_escape: false };
+    }
+    if first == b't' && len == 4 && bytes.get(start..start + 4) == Some(b"this".as_slice()) {
+        return TokenKind::Keyword(Kw::This);
+    }
+    if maybe_keyword(first, len)
+        && let Some(word) = bytes.get(start..end)
+        && let Some(kw) = keyword_checked(word)
+    {
+        return TokenKind::Keyword(kw);
+    }
+    TokenKind::Ident { has_escape: false }
+}
+
 /// Code points in `ID_Start`/`ID_Continue` but not in `XID_*`.
 #[inline]
 fn is_id_only(ch: char, start: bool) -> bool {

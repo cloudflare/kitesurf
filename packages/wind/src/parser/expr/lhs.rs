@@ -43,9 +43,17 @@ impl Parser<'_> {
         loop {
             match self.cur.kind {
                 TokenKind::Punct(Punct::Dot) => {
-                    self.bump()?;
-                    let (property, end) = self.parse_member_property()?;
-                    expr = self.make_member(expr, property, false, end);
+                    if let Some(sp) = self
+                        .lexer
+                        .lex_ascii_prop_then_next(&mut self.cur, &mut self.prev_end)?
+                    {
+                        let atom = self.atoms.intern_ident(self.slice(sp));
+                        expr = self.make_member(expr, MemberProp::Ident(atom), false, sp.end);
+                    } else {
+                        self.bump()?;
+                        let (property, end) = self.parse_member_property()?;
+                        expr = self.make_member(expr, property, false, end);
+                    }
                 }
                 TokenKind::Punct(Punct::LParen) if !for_new => {
                     if base_is_super && expr == base {
