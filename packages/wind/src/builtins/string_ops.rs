@@ -816,13 +816,13 @@ fn pad_impl(
     if target <= len as i64 {
         return Ok(id);
     }
+    if heap.strings.len(pad) == 0 {
+        return Ok(id);
+    }
     if target as u64 > MAX_STRING_UNITS {
         return invalid_length();
     }
     let target = target as usize;
-    if heap.strings.len(pad) == 0 {
-        return Ok(id);
-    }
     let need = target - len;
     let (text, fill) = heap.strings.read_pair(id, pad);
     if let (Text::Latin1(text), Text::Latin1(fill)) = (text, fill) {
