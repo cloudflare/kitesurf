@@ -533,10 +533,11 @@ export function runInsertedExternalScript(info: InsertedScriptInfo): void {
   const body = async () => {
     let outcome: "load" | "error" | "silent" = "error";
     try {
-      // Chrome refuses a classic script URL with credentials (a credentialed <base href> gives
-      // one): no request, an error event. Module scripts load with the credentials stripped.
+      // Chrome refuses a no-cors classic script URL with credentials (a credentialed <base href>
+      // gives one): no request, an error event. With a crossorigin attribute (any value) it is a
+      // CORS request and loads with the credentials stripped, as module scripts do.
       // The error still fires on a later task, not inside the insertion call.
-      if (urlHasCredentials(url)) {
+      if (info.crossOrigin == null && urlHasCredentials(url)) {
         await new Promise<void>((resolve) => {
           nativeSetTimeout(resolve, 0);
         });

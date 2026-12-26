@@ -321,3 +321,36 @@ test("XHR and inserted module scripts still load under a credentialed <base href
     moduleRan: ["tool"],
   });
 }, 60_000);
+
+test("a runtime-inserted crossorigin classic script loads under a credentialed <base href>", async ({
+  page,
+}) => {
+  const requests = recordRequests(page);
+  await page.goto(docUrl(`<base href="https://user:pass@ks.invalid/__fixtures/">`), {
+    waitUntil: "load",
+  });
+
+  const observed = await page.evaluate(async () => {
+    const load = (tag: string, crossOrigin: string): Promise<string> =>
+      new Promise((resolve) => {
+        const script = document.createElement("script");
+        script.setAttribute("crossorigin", crossOrigin);
+        script.src = `policy-script.js?tag=${tag}`;
+        script.addEventListener("load", () => resolve("load"));
+        script.addEventListener("error", () => resolve("error"));
+        setTimeout(() => resolve("none"), 10_000);
+        document.head.appendChild(script);
+      });
+    const anonymous = await load("cors-anonymous", "anonymous");
+    const empty = await load("cors-empty", "");
+    return { anonymous, empty, ran: Reflect.get(globalThis, "__ksRan") ?? [] };
+  });
+
+  expect(observed).toEqual({
+    anonymous: "load",
+    empty: "load",
+    ran: ["cors-anonymous", "cors-empty"],
+  });
+  expect(requests).toContain(`${ORIGIN}/__fixtures/policy-script.js?tag=cors-anonymous`);
+  expect(requests.some((url) => url.includes("user:pass@"))).toBe(false);
+}, 60_000);
