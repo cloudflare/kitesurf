@@ -22,6 +22,7 @@ pub(crate) enum Sep {
     Comma,
     Whitespace,
 }
+#[cfg(test)]
 #[rustfmt::skip] impl Sep { fn hit(self, byte: u8) -> bool { match self { Sep::Comma => byte == b',', Sep::Whitespace => byte.is_ascii_whitespace() } } }
 
 #[inline(always)]
@@ -37,11 +38,10 @@ fn has_byte_le(word: u64, bound: u8) -> u64 {
     x & !word & 0x8080_8080_8080_8080
 }
 
-/// Advances `i` over 8-byte chunks of `bytes[i..len]` holding none of `stops`.
+/// Advances `i` over 8-byte chunks holding none of `stops`.
 #[inline]
-fn skip_plain<const N: usize>(bytes: &[u8], mut i: usize, len: usize, stops: [u8; N]) -> usize {
-    let end = len.min(bytes.len());
-    for chunk in bytes.get(i..end).unwrap_or(&[]).chunks_exact(8) {
+fn skip_plain<const N: usize>(bytes: &[u8], mut i: usize, stops: [u8; N]) -> usize {
+    for chunk in bytes.get(i..).unwrap_or(&[]).chunks_exact(8) {
         let Ok(word) = <[u8; 8]>::try_from(chunk) else {
             break;
         };
@@ -56,9 +56,8 @@ fn skip_plain<const N: usize>(bytes: &[u8], mut i: usize, len: usize, stops: [u8
 
 /// Advances `i` over 8-byte chunks with no byte `<= 0x20` and no paren.
 #[inline]
-fn skip_ws(bytes: &[u8], mut i: usize, len: usize) -> usize {
-    let end = len.min(bytes.len());
-    for chunk in bytes.get(i..end).unwrap_or(&[]).chunks_exact(8) {
+fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    for chunk in bytes.get(i..).unwrap_or(&[]).chunks_exact(8) {
         let Ok(word) = <[u8; 8]>::try_from(chunk) else {
             break;
         };
@@ -71,27 +70,39 @@ fn skip_ws(bytes: &[u8], mut i: usize, len: usize) -> usize {
     i
 }
 
-pub(crate) fn split_tokens<'a>(
+/// Picks the SWAR stop set for `depth`; `COMMA` is a const so it folds away.
+#[inline(always)]
+fn skip_run<const COMMA: bool>(bytes: &[u8], i: usize, depth: usize) -> usize {
+    if depth > 0 {
+        return skip_plain(bytes, i, *b"()");
+    }
+    if COMMA {
+        skip_plain(bytes, i, *b",()")
+    } else {
+        skip_ws(bytes, i)
+    }
+}
+
+#[inline(always)]
+fn is_sep<const COMMA: bool>(byte: u8) -> bool {
+    if COMMA {
+        byte == b','
+    } else {
+        byte.is_ascii_whitespace()
+    }
+}
+
+#[inline]
+fn split_impl<'a, const COMMA: bool>(
     input: &'a str,
-    sep: Sep,
-    limits: &StyleLimits,
+    max_depth: usize,
     keep_empty: bool,
-) -> Option<SmallVec<[&'a str; 4]>> {
+    out: &mut SmallVec<[&'a str; 4]>,
+) -> Option<()> {
     let bytes = input.as_bytes();
     let len = bytes.len();
-    let max_depth = usize::from(limits.max_nesting_depth);
-    let (mut out, mut depth, mut start) = (SmallVec::new(), 0usize, None);
-    let mut i = 0usize;
+    let (mut i, mut depth, mut start) = (0usize, 0usize, None);
     while i < len {
-        let run_start = i;
-        i = match (depth, sep) {
-            (0, Sep::Comma) => skip_plain(bytes, i, len, *b",()"),
-            (0, Sep::Whitespace) => skip_ws(bytes, i, len),
-            _ => skip_plain(bytes, i, len, *b"()"),
-        };
-        if i > run_start {
-            start.get_or_insert(run_start);
-        }
         let Some(&byte) = bytes.get(i) else {
             break;
         };
@@ -100,19 +111,29 @@ pub(crate) fn split_tokens<'a>(
             if depth > max_depth {
                 return None;
             }
+            start.get_or_insert(i);
+            i += 1;
         } else if byte == b')' {
             depth = depth.checked_sub(1)?;
-        } else if depth == 0 && sep.hit(byte) {
+            start.get_or_insert(i);
+            i += 1;
+        } else if depth == 0 && is_sep::<COMMA>(byte) {
             if let Some(begin) = start.take() {
                 out.extend(input.get(begin..i));
             } else if keep_empty {
-                out.extend(Some(""));
+                out.push("");
             }
             i += 1;
-            continue;
+        } else {
+            let run_start = i;
+            if len - i >= 8 {
+                i = skip_run::<COMMA>(bytes, i, depth);
+            }
+            if i == run_start {
+                i += 1;
+            }
+            start.get_or_insert(run_start);
         }
-        start.get_or_insert(i);
-        i += 1;
     }
     if depth != 0 {
         return None;
@@ -120,7 +141,22 @@ pub(crate) fn split_tokens<'a>(
     if let Some(begin) = start {
         out.extend(input.get(begin..));
     } else if keep_empty {
-        out.extend(Some(""));
+        out.push("");
+    }
+    Some(())
+}
+
+pub(crate) fn split_tokens<'a>(
+    input: &'a str,
+    sep: Sep,
+    limits: &StyleLimits,
+    keep_empty: bool,
+) -> Option<SmallVec<[&'a str; 4]>> {
+    let max_depth = usize::from(limits.max_nesting_depth);
+    let mut out = SmallVec::new();
+    match sep {
+        Sep::Comma => split_impl::<true>(input, max_depth, keep_empty, &mut out)?,
+        Sep::Whitespace => split_impl::<false>(input, max_depth, keep_empty, &mut out)?,
     }
     (out.len() <= limits.max_tokens).then_some(out)
 }

@@ -302,19 +302,27 @@ impl AtomTable {
 
     #[inline]
     fn find_stored(&self, hash: u32, value: &str) -> Option<u32> {
-        let mask = self.slot_ids.len().checked_sub(1)?;
+        // EMPTY is always id 0, whose stored slot value is 1.
+        if value.is_empty() {
+            return Some(1);
+        }
+        let slot_ids = self.slot_ids.as_slice();
+        let ctrl = self.ctrl.as_slice();
+        let offsets = self.offsets.as_slice();
+        let buf = self.buf.as_bytes();
+        let mask = slot_ids.len().checked_sub(1)?;
         let tag = h2_tag(hash);
         let mut pos = hash as usize & mask;
         loop {
-            let word = Self::load_word(&self.ctrl, pos)?;
+            let word = Self::load_word(ctrl, pos)?;
             let mut hits = match_byte(word, tag);
             while hits != 0 {
                 let lane = (hits.trailing_zeros() >> 3) as usize;
                 hits &= hits - 1;
-                let Some(&stored) = self.slot_ids.get((pos + lane) & mask) else {
+                let Some(&stored) = slot_ids.get((pos + lane) & mask) else {
                     continue;
                 };
-                if stored != 0 && self.entry_eq(stored - 1, value) {
+                if stored != 0 && Self::entry_eq(offsets, buf, stored - 1, value) {
                     return Some(stored);
                 }
             }
@@ -326,16 +334,15 @@ impl AtomTable {
     }
 
     #[inline]
-    fn entry_eq(&self, index: u32, value: &str) -> bool {
+    fn entry_eq(offsets: &[u32], buf: &[u8], index: u32, value: &str) -> bool {
         let index = index as usize;
-        let (Some(&start), Some(&end)) = (self.offsets.get(index), self.offsets.get(index + 1))
-        else {
+        let (Some(&start), Some(&end)) = (offsets.get(index), offsets.get(index + 1)) else {
             return false;
         };
-        if end.saturating_sub(start) as usize != value.len() {
+        let Some(span) = buf.get(start as usize..end as usize) else {
             return false;
-        }
-        self.buf.get(start as usize..end as usize) == Some(value)
+        };
+        span == value.as_bytes()
     }
 
     #[cold]

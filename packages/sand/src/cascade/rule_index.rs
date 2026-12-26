@@ -410,13 +410,6 @@ impl BucketRanges {
     }
 
     #[inline(always)]
-    fn match_byte(word: u64, byte: u8) -> u64 {
-        let repeated = (byte as u64).wrapping_mul(0x0101_0101_0101_0101);
-        let x = word ^ repeated;
-        x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080
-    }
-
-    #[inline(always)]
     fn load_group(&self, pos: usize) -> u64 {
         let Some(src) = self.ctrl.get(pos..pos + 8) else {
             return 0;
@@ -472,7 +465,7 @@ impl BucketRanges {
         let mut pos = hash as usize & mask;
         loop {
             let word = self.load_group(pos);
-            let mut hits = Self::match_byte(word, h2);
+            let mut hits = match_byte(word, h2);
             while hits != 0 {
                 let lane = (hits.trailing_zeros() >> 3) as usize;
                 hits &= hits - 1;
@@ -481,7 +474,7 @@ impl BucketRanges {
                     return range;
                 }
             }
-            if Self::match_byte(word, 0) != 0 {
+            if match_byte(word, 0) != 0 {
                 return (0, 0);
             }
             pos = (pos + 8) & mask;
@@ -1302,12 +1295,47 @@ fn expand_raw_decl_into(
     }
 }
 
+#[inline(always)]
+fn match_byte(word: u64, byte: u8) -> u64 {
+    let repeated = (byte as u64).wrapping_mul(0x0101_0101_0101_0101);
+    let x = word ^ repeated;
+    x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080
+}
+
+fn substitution_at(bytes: &[u8], paren: usize) -> bool {
+    if paren < 3 || bytes.get(paren) != Some(&b'(') {
+        return false;
+    }
+    let name = &bytes[paren - 3..paren];
+    name.eq_ignore_ascii_case(b"var") || name.eq_ignore_ascii_case(b"env")
+}
+
 pub(crate) fn contains_substitution(value: &str) -> bool {
-    value.as_bytes().windows(4).any(|window| {
-        window[3] == b'('
-            && (window[..3].eq_ignore_ascii_case(b"var")
-                || window[..3].eq_ignore_ascii_case(b"env"))
-    })
+    let bytes = value.as_bytes();
+    if bytes.len() < 4 {
+        return false;
+    }
+    let mut pos = 3usize;
+    let mut chunks = bytes[3..].chunks_exact(8);
+    for chunk in &mut chunks {
+        let mut buf = [0u8; 8];
+        buf.copy_from_slice(chunk);
+        let mut hits = match_byte(u64::from_le_bytes(buf), b'(');
+        while hits != 0 {
+            let lane = (hits.trailing_zeros() >> 3) as usize;
+            hits &= hits - 1;
+            if substitution_at(bytes, pos + lane) {
+                return true;
+            }
+        }
+        pos += 8;
+    }
+    for (offset, &byte) in chunks.remainder().iter().enumerate() {
+        if byte == b'(' && substitution_at(bytes, pos + offset) {
+            return true;
+        }
+    }
+    false
 }
 
 const NO_LAYER: u16 = u16::MAX;
@@ -3469,6 +3497,56 @@ mod tests {
                 decl_views(&slow, &slow_arena),
                 "source: {src:?}"
             );
+        }
+    }
+
+    #[test]
+    fn contains_substitution_matches_window_scan() {
+        fn reference(value: &str) -> bool {
+            value.as_bytes().windows(4).any(|window| {
+                window[3] == b'('
+                    && (window[..3].eq_ignore_ascii_case(b"var")
+                        || window[..3].eq_ignore_ascii_case(b"env"))
+            })
+        }
+        let cases = [
+            "",
+            "a",
+            "var",
+            "var(",
+            "VAR(--x)",
+            "env(safe-area-inset-top)",
+            "ENV(x)",
+            "calc(1px + var(--w))",
+            "((var(x))",
+            "((((((((",
+            "12345678var(x)",
+            "1234567890123456VAR(--y)",
+            "1234567890123456789012345678901234567890env(z)",
+            "1234567890123456789012345678901234567890envz",
+            "color: red; background: url(x.png)",
+            "content: \"vär(--x)\"",
+            "日本語var(--x)",
+            "日本語テキストのみ",
+            "varx(1) envx(2) foo(var(--a), env(--b))",
+            "((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((",
+        ];
+        for case in cases {
+            assert_eq!(
+                contains_substitution(case),
+                reference(case),
+                "case: {case:?}"
+            );
+        }
+        let mut buf = String::new();
+        for len in 0..80 {
+            for prefix in ["", "v", "va", "var", "e", "en", "env", "x"] {
+                buf.clear();
+                buf.push_str(&"z".repeat(len));
+                buf.push_str(prefix);
+                buf.push('(');
+                assert_eq!(contains_substitution(&buf), reference(&buf), "len: {len}");
+            }
         }
     }
 

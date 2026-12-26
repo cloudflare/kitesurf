@@ -14,6 +14,8 @@ const HAS_CACHE_MAX_ENTRIES: usize = 4096;
 const FACT_SLOTS_LOG2: u32 = 9;
 const ATTEMPT_SLOTS_LOG2: u32 = 12;
 const ATTEMPT_SLOTS: usize = 1 << ATTEMPT_SLOTS_LOG2;
+const MAX_BACKTRACK_STEPS: u32 = 4096;
+const MAX_MATCH_DEPTH: u32 = 256;
 
 /// Something learned about `node`. `key` is the address of a selector tail or language, where
 /// `value` says if the search from `node` upwards matched, or an `nth_key` with its position.
@@ -46,6 +48,9 @@ pub struct MatchCache {
     /// Attempts of the current match. The table is used only after `FREE_ATTEMPTS` of them.
     attempt_count: u32,
     memo_enabled: bool,
+    backtrack_steps: u32,
+    backtrack_depth: u32,
+    budget_epoch: u32,
 }
 
 impl MatchCache {
@@ -57,15 +62,21 @@ impl MatchCache {
         self.attempt_epoch = 0;
         self.attempt_count = 0;
         self.memo_enabled = false;
+        self.budget_epoch = 0;
     }
 
     fn begin_match(&mut self, needs_memo: bool) {
+        let spent = self.backtrack_steps == 0;
+        if spent && self.attempt_epoch != 0 && self.budget_epoch == self.attempt_epoch {
+            self.clear();
+        }
         self.memo_enabled = needs_memo;
         self.attempt_count = 0;
         self.attempt_epoch = self.attempt_epoch.wrapping_add(1);
         if self.attempt_epoch == 0 {
             self.attempts.fill(Attempt::default());
             self.attempt_epoch = 1;
+            self.budget_epoch = 0;
         }
     }
 
@@ -144,6 +155,40 @@ impl MatchCache {
     fn store_chain(&mut self, node: NodeId, tail: usize, matched: bool) {
         self.store(node, tail, i32::from(matched));
     }
+}
+
+type CacheRef<'a> = Option<&'a mut MatchCache>;
+
+fn sync_budget(cache: &mut MatchCache) {
+    if cache.budget_epoch != cache.attempt_epoch {
+        cache.budget_epoch = cache.attempt_epoch;
+        cache.backtrack_steps = MAX_BACKTRACK_STEPS;
+        cache.backtrack_depth = 0;
+    }
+}
+
+#[inline]
+fn spend_step(cache: CacheRef<'_>) -> bool {
+    let Some(cache) = cache else { return true };
+    sync_budget(cache);
+    if cache.backtrack_steps == 0 {
+        return false;
+    }
+    cache.backtrack_steps -= 1;
+    true
+}
+
+fn with_depth<F: for<'b> FnOnce(CacheRef<'b>) -> bool>(cache: CacheRef<'_>, f: F) -> bool {
+    let Some(cache) = cache else { return f(None) };
+    sync_budget(cache);
+    if cache.backtrack_depth >= MAX_MATCH_DEPTH {
+        cache.backtrack_steps = 0;
+        return false;
+    }
+    cache.backtrack_depth += 1;
+    let result = f(Some(&mut *cache));
+    cache.backtrack_depth -= 1;
+    result
 }
 
 #[inline]
@@ -281,15 +326,22 @@ fn match_ops_element<D: DomView>(
     let Some((SelectorOp::Combinator(comb), rest)) = tail.split_first() else {
         return false;
     };
+    let step_to = |next: Option<NodeId>, cache: CacheRef<'_>| {
+        with_depth(cache, |mut cache| {
+            spend_step(cache.as_deref_mut())
+                && next.is_some_and(|node| match_ops(dom, node, rest, ctx, cache))
+        })
+    };
+    let chain = |step: fn(&D, NodeId) -> Option<NodeId>, cache: CacheRef<'_>| {
+        with_depth(cache, |cache| {
+            match_chain(dom, node, rest, ctx, cache, step)
+        })
+    };
     match *comb {
-        Combinator::Child => tree_parent(dom, node)
-            .is_some_and(|parent| match_ops(dom, parent, rest, ctx, cache.as_deref_mut())),
-        Combinator::Descendant => match_chain(dom, node, rest, ctx, cache, tree_parent::<D>),
-        Combinator::NextSibling => prev_element_sibling(dom, node)
-            .is_some_and(|sib| match_ops(dom, sib, rest, ctx, cache.as_deref_mut())),
-        Combinator::SubsequentSibling => {
-            match_chain(dom, node, rest, ctx, cache, prev_element_sibling::<D>)
-        }
+        Combinator::Child => step_to(tree_parent(dom, node), cache.as_deref_mut()),
+        Combinator::Descendant => chain(tree_parent::<D>, cache.as_deref_mut()),
+        Combinator::NextSibling => step_to(prev_element_sibling(dom, node), cache.as_deref_mut()),
+        Combinator::SubsequentSibling => chain(prev_element_sibling::<D>, cache),
     }
 }
 
@@ -316,6 +368,9 @@ fn match_chain<D: DomView>(
     let mut matched = false;
     let mut current = Some(first);
     while let Some(candidate) = current {
+        if !spend_step(cache.as_deref_mut()) {
+            break;
+        }
         let known = match cache.as_deref() {
             Some(cache) if remember => cache.chain(candidate, tail),
             _ => None,
@@ -430,9 +485,11 @@ fn match_has<D: DomView>(
     if let Some(&hit) = cache.has.get(&key) {
         return hit;
     }
-    let result = list
-        .iter()
-        .any(|rel| match_relative(dom, node, rel, ctx, Some(&mut *cache)));
+    let result = list.iter().any(|rel| {
+        with_depth(Some(&mut *cache), |cache| {
+            match_relative(dom, node, rel, ctx, cache)
+        })
+    });
     if cache.has.len() < HAS_CACHE_MAX_ENTRIES {
         cache.has.insert(key, result);
     }
@@ -479,7 +536,9 @@ fn match_single_branch<D: DomView>(
     ctx: &Ctx,
     cache: Option<&mut MatchCache>,
 ) -> bool {
-    passes_ancestor_filter(sel, ctx) && match_ops_element(dom, node, &sel.ops, ctx, cache)
+    with_depth(cache, |cache| {
+        passes_ancestor_filter(sel, ctx) && match_ops_element(dom, node, &sel.ops, ctx, cache)
+    })
 }
 
 #[inline(never)]
@@ -488,14 +547,16 @@ fn matches_any<D: DomView>(
     node: NodeId,
     list: &[Sel],
     ctx: &Ctx,
-    mut cache: Option<&mut MatchCache>,
+    cache: Option<&mut MatchCache>,
 ) -> bool {
-    dom.is_element(node)
-        && list.iter().any(|sel| {
-            passes_doc_presence(sel, ctx)
-                && passes_ancestor_filter(sel, ctx)
-                && match_ops_element(dom, node, &sel.ops, ctx, cache.as_deref_mut())
-        })
+    with_depth(cache, |mut cache| {
+        dom.is_element(node)
+            && list.iter().any(|sel| {
+                passes_doc_presence(sel, ctx)
+                    && passes_ancestor_filter(sel, ctx)
+                    && match_ops_element(dom, node, &sel.ops, ctx, cache.as_deref_mut())
+            })
+    })
 }
 
 fn relative_combinator(rel: &Sel) -> Combinator {
@@ -1403,5 +1464,49 @@ mod tests {
         let matched_after_clear =
             matches_selector_with_has_cache(&dom, outer, &selector, &scope_a, &mut cache);
         assert!(matched_after_clear, "clear() drops the poisoned entry");
+    }
+}
+#[cfg(test)]
+mod backtrack_tests {
+    use super::*;
+    use crate::dom::TestDom;
+    use crate::limits::StyleLimits;
+    fn parse(input: &str) -> Sel {
+        let mut list = crate::selectors::parse_selector_list(input, &StyleLimits::default())
+            .expect("selector parses");
+        list.selectors.remove(0)
+    }
+    fn child(dom: &mut TestDom, parent: NodeId, tag: &str) -> NodeId {
+        let node = dom.create_element(tag);
+        dom.append_child(parent, node);
+        node
+    }
+    #[test]
+    fn deep_descendant_chain_aborts_without_hanging() {
+        let mut dom = TestDom::new();
+        let mut cur = dom.root();
+        for _ in 0..100 {
+            cur = child(&mut dom, cur, "div");
+        }
+        let selector = parse(&format!("{} span", "div ".repeat(100)));
+        let ctx = Ctx {
+            scope_root: Some(dom.root()),
+            ..Ctx::default()
+        };
+        assert!(!matches_selector(&dom, cur, &selector, &ctx));
+    }
+    #[test]
+    fn normal_descendant_and_sibling_selectors_still_match() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let h1 = child(&mut dom, root, "h1");
+        let div = child(&mut dom, root, "div");
+        let p = child(&mut dom, div, "p");
+        let span = child(&mut dom, p, "span");
+        let sibling_p = child(&mut dom, root, "p");
+        let ctx = Ctx::default();
+        assert!(matches_selector(&dom, span, &parse("div p span"), &ctx));
+        assert!(matches_selector(&dom, sibling_p, &parse("h1 ~ p"), &ctx));
+        assert!(!matches_selector(&dom, h1, &parse("h1 ~ p"), &ctx));
     }
 }
