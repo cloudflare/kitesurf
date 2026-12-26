@@ -232,7 +232,7 @@ pub(super) fn resolve_bound_target(vm: &mut Vm, index: u32) -> Option<(Target, V
         Some(object) => Value::from_object(object),
         None => {
             let upvals = vm.heap.upval_lists.slice(data.upvalues);
-            vm.heap.upvalues.get_raw(upvals.get(1)?.raw())?.value
+            vm.heap.upvalues.get_raw(upvals.get(1)?.raw())?.value()
         }
     };
     let (target_index, chunk, marks) = closure_parts(vm, target_id)?;

@@ -104,7 +104,7 @@ pub(super) fn push_bound_args(
         .heap
         .upvalues
         .get_raw(upvalues[BOUND_CELLS].raw())
-        .map(|upval| upval.value)
+        .map(|upval| upval.value())
     else {
         return PackedResume::NONE;
     };
@@ -113,7 +113,7 @@ pub(super) fn push_bound_args(
             .heap
             .upvalues
             .get_raw(upvalues[BOUND_CELLS + 1].raw())
-            .map(|upval| upval.value)
+            .map(|upval| upval.value())
         else {
             return PackedResume::NONE;
         };

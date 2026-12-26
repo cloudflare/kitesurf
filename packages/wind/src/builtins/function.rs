@@ -469,7 +469,7 @@ fn install_bound_template(vm: &mut Vm) -> R<Value> {
 }
 
 fn closed_cell(vm: &mut Vm, value: Value) -> UpvalId {
-    vm.heap.alloc_upvalue(UpvalueCell { value, open: false })
+    vm.heap.alloc_upvalue(UpvalueCell::closed(value))
 }
 
 fn bound_template_parts(vm: &Vm) -> Option<(ChunkId, UpvalId, UpvalId, UpvalId)> {

@@ -345,14 +345,16 @@ fn fill_shape_getter(vm: &mut Vm, getter: Value) -> TrivialGetter {
 
 #[inline(always)]
 fn read_upval(vm: &Vm, upval_raw: u32) -> Value {
-    let Some(cell) = vm.heap.upvalues.get_raw(upval_raw) else {
+    let Some(&cell) = vm.heap.upvalues.get_raw(upval_raw) else {
         return Value::EMPTY;
     };
-    if !cell.open {
-        return cell.value;
+    if let Some(value) = cell.closed_value() {
+        return value;
     }
-    let slot = cell.value.as_i32_unchecked() as usize;
-    vm.regs.get(slot).copied().unwrap_or(Value::EMPTY)
+    vm.regs
+        .get(cell.slot_unchecked())
+        .copied()
+        .unwrap_or(Value::EMPTY)
 }
 
 #[cold]

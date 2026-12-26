@@ -249,7 +249,7 @@ pub(super) fn add_roots(heap: &mut Heap, work: &mut Work, extra_roots: &[Value])
 fn hold_open_cells(heap: &Heap, work: &mut Work) {
     let cells = &heap.upvalues;
     for raw in cells.candidates(work.full) {
-        if cells.get_raw(raw).is_some_and(|cell| cell.open)
+        if cells.get_raw(raw).is_some_and(|cell| cell.is_open())
             && let Some(id) = UpvalId::from_raw(raw)
         {
             work.upvalue(id);

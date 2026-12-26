@@ -46,8 +46,7 @@ pub struct OpenUpvalue {
 }
 
 fn slot_for_raw(vm: &Vm, raw: u32) -> Option<u32> {
-    let cell = vm.heap.upvalues.get_raw(raw)?;
-    cell.open.then(|| cell.value.as_i32_unchecked() as u32)
+    vm.heap.upvalues.get_raw(raw)?.open_slot()
 }
 
 #[inline(always)]
@@ -122,7 +121,7 @@ fn read_cell_opt(vm: &Vm, upval: UpvalId) -> Option<Value> {
                 .unwrap_or(Value::UNDEFINED),
         );
     }
-    vm.heap.upvalues.get_raw(raw).map(|cell| cell.value)
+    vm.heap.upvalues.get_raw(raw).map(|cell| cell.value())
 }
 
 /// Reads upvalue `index` of frame `frame_index`.
@@ -168,7 +167,7 @@ fn write_closed(vm: &mut Vm, raw: u32, value: Value) -> bool {
     let Some(mut cell) = vm.heap.upvalues.get_raw_mut_same_bytes(raw) else {
         return false;
     };
-    cell.value = value;
+    *cell = UpvalueCell::closed(value);
     true
 }
 
@@ -263,7 +262,7 @@ pub(crate) fn close_upvalues(vm: &mut Vm, down_to: u32) {
             .copied()
             .unwrap_or(Value::UNDEFINED);
         if let Some(mut cell) = upvalues.get_raw_mut_storing(entry.upval.raw(), value) {
-            *cell = UpvalueCell { value, open: false };
+            *cell = UpvalueCell::closed(value);
         }
     }
     open_upvals.truncate(len);
@@ -304,7 +303,7 @@ fn close_last_open(vm: &mut Vm, reg_base: u32, down_to: u32, wide_start: u32) ->
         .upvalues
         .get_raw_mut_storing(last.upval.raw(), value)
     {
-        *cell = UpvalueCell { value, open: false };
+        *cell = UpvalueCell::closed(value);
     }
     vm.open_upvals_top = prev_top;
     true
@@ -366,7 +365,7 @@ fn close_scope_upvalues_rest(vm: &mut Vm, reg_base: u32, down_to: u32, wide_star
                 .copied()
                 .unwrap_or(Value::UNDEFINED);
             if let Some(mut cell) = upvalues.get_raw_mut_storing(entry.upval.raw(), value) {
-                *cell = UpvalueCell { value, open: false };
+                *cell = UpvalueCell::closed(value);
             }
         } else {
             top = top.max(entry.slot.saturating_add(1));
@@ -411,7 +410,7 @@ pub(crate) fn suspend_into(vm: &mut Vm, frame_base: u32, saved: &mut Vec<(u16, U
             .copied()
             .unwrap_or(Value::UNDEFINED);
         if let Some(mut cell) = upvalues.get_raw_mut_storing(entry.upval.raw(), value) {
-            *cell = UpvalueCell { value, open: false };
+            *cell = UpvalueCell::closed(value);
         }
     }
     vm.open_upvals_top = open_upvals.last().map_or(0, |entry| entry.max_top);

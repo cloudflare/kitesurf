@@ -36,26 +36,79 @@ pub struct ClosureData {
 #[cfg(target_pointer_width = "32")]
 const _: () = assert!(core::mem::size_of::<Option<ClosureData>>() == 12);
 
-/// Closed upvalue cell.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct UpvalueCell {
-    /// Captured value, or the number of the register that has it while the cell is open. That
-    /// leaves one place to look at, whichever of the two a read finds.
-    pub value: Value,
-    /// The cell still aliases a live register. The VM hands it to the next closure that
-    /// captures the register, so it has to outlive the closures that hold it now.
-    pub open: bool,
+/// Packed 8-byte upvalue cell so `Option<UpvalueCell>` stays 8 bytes inside `Arena`.
+/// Closed values XOR `TAG_DEAD` (nonzero top 16 bits); open slots store `(1 << 47) | slot`.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UpvalueCell(core::num::NonZeroU64);
+
+const _: () = assert!(core::mem::size_of::<Option<UpvalueCell>>() == 8);
+
+impl Default for UpvalueCell {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::closed(Value::UNDEFINED)
+    }
 }
 
 impl UpvalueCell {
-    /// A cell for the variable that is still in register `slot`. A copy of its value would be
-    /// out of date after the next write, so there is none.
-    #[inline]
+    const NICHE: u64 = crate::value::TAG_DEAD;
+    const OPEN_BIT: u64 = 1 << 47;
+    const CLOSED_MIN: u64 = 1 << 48;
+
+    /// Encodes a closed JavaScript value; no live `Value` has top 16 bits `TAG_DEAD`.
+    /// XORing `TAG_DEAD` keeps top 16 bits nonzero so `Option<UpvalueCell>` uses zero as `None`.
+    #[inline(always)]
+    pub fn closed(value: Value) -> Self {
+        let bits = value.to_bits() ^ Self::NICHE;
+        debug_assert!(bits >= Self::CLOSED_MIN, "live value cannot use TAG_DEAD");
+        Self(core::num::NonZeroU64::new(bits).expect("closed upvalue bits nonzero"))
+    }
+
+    /// Encodes an open cell aliasing live register `slot` with top 16 bits zero.
+    /// Bit 47 keeps the value nonzero for slot 0 without colliding with any closed value.
+    #[inline(always)]
     pub(crate) fn open_at(slot: u32) -> Self {
-        Self {
-            value: Value::from_i32(slot as i32),
-            open: true,
-        }
+        let bits = Self::OPEN_BIT | u64::from(slot);
+        Self(core::num::NonZeroU64::new(bits).expect("open bit is nonzero"))
+    }
+
+    /// Reports whether the cell still aliases a live register rather than holding a value.
+    /// Open cells have top 16 bits zero while every closed value has nonzero top 16 bits.
+    #[inline(always)]
+    pub(crate) fn is_open(self) -> bool {
+        self.0.get() < Self::CLOSED_MIN
+    }
+
+    /// Returns the live register index when the cell is open, else `None`.
+    /// Keeps open-slot decoding to one comparison and one truncation.
+    #[inline(always)]
+    pub(crate) fn open_slot(self) -> Option<u32> {
+        let raw = self.0.get();
+        (raw < Self::CLOSED_MIN).then_some(raw as u32)
+    }
+
+    /// Extracts the register index after the caller has already established `self.is_open()`.
+    /// Avoids a redundant tag check on the slow open-upvalue branch of `GetUpval`/`SetUpval`.
+    #[inline(always)]
+    pub(crate) fn slot_unchecked(self) -> usize {
+        debug_assert!(self.is_open());
+        self.0.get() as u32 as usize
+    }
+
+    /// Returns the stored JavaScript value when the cell is closed, else `None`.
+    /// Single comparison rejects open cells and one XOR recovers the canonical `Value`.
+    #[inline(always)]
+    pub(crate) fn closed_value(self) -> Option<Value> {
+        let raw = self.0.get();
+        (raw >= Self::CLOSED_MIN).then_some(Value::from_bits(raw ^ Self::NICHE))
+    }
+
+    /// Decodes a closed value, returning `Value::UNDEFINED` if called on an open cell.
+    /// Used on paths like bound-function arguments that only ever hold closed cells.
+    #[inline(always)]
+    pub(crate) fn value(self) -> Value {
+        self.closed_value().unwrap_or(Value::UNDEFINED)
     }
 }
 
@@ -605,5 +658,63 @@ impl super::arena::BufferBytes for StackTraceData {
             }
             Self::Text(_) | Self::Override(_) => 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UpvalueCell;
+    use crate::value::Value;
+
+    #[test]
+    fn upvalue_cell_packs_open_and_all_value_kinds_in_eight_bytes() {
+        assert_eq!(core::mem::size_of::<UpvalueCell>(), 8);
+        assert_eq!(core::mem::size_of::<Option<UpvalueCell>>(), 8);
+        for slot in [0u32, 1, 42, u32::MAX] {
+            let cell = UpvalueCell::open_at(slot);
+            assert!(cell.is_open());
+            assert_eq!(cell.open_slot(), Some(slot));
+            assert_eq!(cell.slot_unchecked(), slot as usize);
+            assert_eq!(cell.closed_value(), None);
+        }
+        let values = [
+            Value::UNDEFINED,
+            Value::NULL,
+            Value::FALSE,
+            Value::TRUE,
+            Value::EMPTY,
+            Value::ZERO,
+            Value::from_i32(-1),
+            Value::from_i32(i32::MIN),
+            Value::from_i32(i32::MAX),
+            Value::from_f64(0.0),
+            Value::from_f64(-0.0),
+            Value::from_f64(1.5),
+            Value::from_f64(f64::NAN),
+            Value::from_f64(f64::INFINITY),
+            Value::from_f64(f64::NEG_INFINITY),
+            Value::from_bits(crate::value::TAG_STRING | 1),
+            Value::from_bits(crate::value::TAG_SYMBOL | 1),
+            Value::from_bits(crate::value::TAG_BIGINT | 1),
+            Value::from_bits(crate::value::TAG_OBJECT | 1),
+        ];
+        for v in values {
+            let cell = UpvalueCell::closed(v);
+            assert!(!cell.is_open());
+            assert_eq!(cell.open_slot(), None);
+            assert_eq!(cell.closed_value(), Some(v));
+            assert_eq!(cell.value(), v);
+        }
+        let mut arena = crate::heap::Arena::<UpvalueCell>::new();
+        let id = arena.alloc_raw(UpvalueCell::open_at(0));
+        assert_eq!(arena.get_raw(id).and_then(|c| c.open_slot()), Some(0));
+        *arena.get_raw_mut_same_bytes(id).expect("cell") =
+            UpvalueCell::closed(Value::from_f64(0.0));
+        assert_eq!(
+            arena.get_raw(id).and_then(|c| c.closed_value()),
+            Some(Value::from_f64(0.0))
+        );
+        let _ = arena.free_raw(id);
+        assert!(arena.get_raw(id).is_none());
     }
 }
