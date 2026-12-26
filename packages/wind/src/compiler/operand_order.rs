@@ -22,7 +22,7 @@ impl Compiler<'_> {
         let Some(atom) = named_result(self.arena, left) else {
             return Ok(false);
         };
-        let shared = !self.locals_are_private();
+        let shared = !self.local_is_private(atom);
         if shared && self.local_binding(atom).is_some_and(|b| b.captured) {
             return Ok(self.const_expr_value(right).is_none() && !self.is_inert(right)?);
         }

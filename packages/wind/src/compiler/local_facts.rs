@@ -8,6 +8,7 @@
 use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 
 use crate::atom::Atom;
 use crate::cold_sort::cold_sort_indices;
@@ -73,6 +74,12 @@ impl Fact {
 pub(crate) struct LocalFacts {
     owner: Option<FnId>,
     pub(super) open_handlers: u32,
+    /// Set when `owner` is `None` only because the function encloses inner functions or classes.
+    /// Checked lazily to tell uncaptured locals apart from captured ones.
+    enclosing: Option<FnId>,
+    /// Lazily collected names read by inner functions or classes (`Some(None)` means opaque).
+    /// Any local absent from `Some(Some(names))` cannot be mutated by an arbitrary call.
+    inner_refs: Option<Option<SmallVec<[Atom; 8]>>>,
 }
 
 impl Compiler<'_> {
@@ -99,13 +106,41 @@ impl Compiler<'_> {
                 .classes
                 .get(class)
                 .is_some_and(|class| inside(class.span));
-        if !shared && !func.has_direct_eval && !encloses {
-            self.ctx_mut().locals.owner = Some(id);
+        if !shared && !func.has_direct_eval {
+            if !encloses {
+                self.ctx_mut().locals.owner = Some(id);
+            } else {
+                self.ctx_mut().locals.enclosing = Some(id);
+            }
         }
     }
 
     pub(crate) fn locals_are_private(&self) -> bool {
         self.ctx().locals.owner.is_some()
+    }
+
+    /// Whether `atom` cannot be reached by any closure, class initializer, `eval`, or mapped
+    /// `arguments` of the current function. Computed lazily on the first query when needed.
+    pub(crate) fn local_is_private(&mut self, atom: Atom) -> bool {
+        if self.ctx().locals.owner.is_some() {
+            return true;
+        }
+        let Some(id) = self.ctx().locals.enclosing else {
+            return false;
+        };
+        if self.local_binding(atom).is_some_and(|b| b.captured) {
+            return false;
+        }
+        if self.ctx().locals.inner_refs.is_none() {
+            let refs = collect_inner_refs(self.arena, id);
+            self.ctx_mut().locals.inner_refs = Some(refs);
+        }
+        self.ctx()
+            .locals
+            .inner_refs
+            .as_ref()
+            .and_then(|refs| refs.as_ref())
+            .is_some_and(|refs| !refs.contains(&atom))
     }
 
     /// Whether a handler of this function can still see its locals after an exception.
@@ -436,6 +471,51 @@ fn binary_kind(op: BinaryOp, left: Kind, right: Kind) -> Kind {
         BinaryOp::Add => Kind::Primitive,
         _ => Kind::Plain,
     }
+}
+
+fn collect_inner_refs(arena: &AstArena, id: FnId) -> Option<SmallVec<[Atom; 8]>> {
+    let func = &arena.functions[id.0 as usize];
+    let mut refs: SmallVec<[Atom; 8]> = SmallVec::new();
+    for inner in arena.functions[..id.0 as usize].iter().rev() {
+        if inner.span.end <= func.span.start {
+            break;
+        }
+        if inner.span.start < func.span.start
+            || inner.has_direct_eval
+            || inner.lazy.has(LazyBits::DYNAMIC)
+            || inner.lazy.has(LazyBits::NO_REFS)
+        {
+            return None;
+        }
+        for &atom in arena.names(inner.free_refs) {
+            if refs.contains(&atom) {
+                continue;
+            }
+            if refs.len() >= 32 {
+                return None;
+            }
+            refs.push(atom);
+        }
+    }
+    let class_start = arena
+        .classes
+        .partition_point(|class| class.span.end <= func.span.start);
+    for class in &arena.classes[class_start..] {
+        if class.span.end > func.span.end {
+            break;
+        }
+        if class.span.start < func.span.start {
+            continue;
+        }
+        let has_init = arena.class_elems(class.elems).iter().any(|elem| {
+            matches!(elem, ClassElementAst::Field { value, .. } if !value.is_none())
+                || matches!(elem, ClassElementAst::StaticBlock { .. })
+        });
+        if has_init {
+            return None;
+        }
+    }
+    Some(refs)
 }
 
 #[optimize(size)]
