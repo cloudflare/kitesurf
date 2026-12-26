@@ -1325,21 +1325,66 @@ fn run_horizontal(
             }
         }
         if integer_step {
-            for (i, dst) in padded.iter_mut().enumerate() {
-                let idx = (padded_origin + i as i32).clamp(0, wm1) as usize;
-                *dst = row0[idx];
+            let plen = padded.len();
+            let left = (-padded_origin).clamp(0, plen as i32) as usize;
+            padded[..left].fill(row0[0]);
+            let src_start = (padded_origin + left as i32).max(0) as usize;
+            let mid = w.saturating_sub(src_start).min(plen - left);
+            if mid > 0 {
+                padded[left..left + mid].copy_from_slice(&row0[src_start..src_start + mid]);
+            }
+            if left + mid < plen {
+                padded[left + mid..].fill(row0[w - 1]);
             }
             let start0 = base0 - padded_origin + dmin;
-            for (j, out) in samples.iter_mut().enumerate() {
-                let start = (start0 + j as i32 * step_i) as usize;
-                let Some(window) = padded.get(start..start + dense.len()) else {
+            if step_i == 1 && !dense.is_empty() {
+                let s0 = start0 as usize;
+                if start0 < 0 || s0 + n_samples + dense.len() - 1 > plen {
                     return false;
-                };
-                let mut acc = Lane4::zero();
-                for (px, wgt) in window.iter().zip(dense.iter()) {
-                    acc = px.mul_add(*wgt, acc);
                 }
-                *out = acc;
+                let w0 = dense[0];
+                for (out, &px) in samples.iter_mut().zip(&padded[s0..s0 + n_samples]) {
+                    *out = px.mul(w0);
+                }
+                let mut k = 1usize;
+                while k + 4 <= dense.len() {
+                    let wa = dense[k];
+                    let wb = dense[k + 1];
+                    let wc = dense[k + 2];
+                    let wd = dense[k + 3];
+                    let pa = &padded[s0 + k..s0 + k + n_samples];
+                    let pb = &padded[s0 + k + 1..s0 + k + 1 + n_samples];
+                    let pc = &padded[s0 + k + 2..s0 + k + 2 + n_samples];
+                    let pd = &padded[s0 + k + 3..s0 + k + 3 + n_samples];
+                    for j in 0..n_samples {
+                        let mut acc = samples[j];
+                        acc = pa[j].mul_add(wa, acc);
+                        acc = pb[j].mul_add(wb, acc);
+                        acc = pc[j].mul_add(wc, acc);
+                        acc = pd[j].mul_add(wd, acc);
+                        samples[j] = acc;
+                    }
+                    k += 4;
+                }
+                while k < dense.len() {
+                    let wk = dense[k];
+                    for (out, &px) in samples.iter_mut().zip(&padded[s0 + k..s0 + k + n_samples]) {
+                        *out = px.mul_add(wk, *out);
+                    }
+                    k += 1;
+                }
+            } else {
+                for (j, out) in samples.iter_mut().enumerate() {
+                    let start = (start0 + j as i32 * step_i) as usize;
+                    let Some(window) = padded.get(start..start + dense.len()) else {
+                        return false;
+                    };
+                    let mut acc = Lane4::zero();
+                    for (px, wgt) in window.iter().zip(dense.iter()) {
+                        acc = px.mul_add(*wgt, acc);
+                    }
+                    *out = acc;
+                }
             }
         } else {
             for (j, out) in samples.iter_mut().enumerate() {
@@ -1403,10 +1448,9 @@ fn run_vertical(
     if n_samples == 0 {
         return false;
     }
-    let mut col0 = vec![0usize; n_samples];
-    let mut col1 = vec![0usize; n_samples];
-    let mut fx = vec![0.0f32; n_samples];
+    let mut cols: Vec<(usize, usize, f32)> = Vec::with_capacity(n_samples);
     let wm1 = w as i32 - 1;
+    let mut identity_x = n_samples == w;
     for j in 0..n_samples {
         let x_s = if vrs {
             x0 as f32 + 1.0 + 2.0 * j as f32
@@ -1427,9 +1471,13 @@ fn run_vertical(
         }
         let fl = cx.floor();
         let t0 = fl as i32;
-        col0[j] = t0.clamp(0, wm1) as usize;
-        col1[j] = (t0 + 1).clamp(0, wm1) as usize;
-        fx[j] = cx - fl;
+        let c0 = t0.clamp(0, wm1) as usize;
+        let c1 = (t0 + 1).clamp(0, wm1) as usize;
+        let f = cx - fl;
+        if c0 != j || (linear && f != 0.0) {
+            identity_x = false;
+        }
+        cols.push((c0, c1, f));
     }
     let mut off_min = f32::INFINITY;
     let mut off_max = f32::NEG_INFINITY;
@@ -1487,29 +1535,66 @@ fn run_vertical(
             let slot = (row_i as usize) % cap;
             if cache_keys[slot] != row_i {
                 let r = row_i as usize;
-                unpack_row(pixels, r, w, &mut row_scratch);
                 let dst = &mut cache_data[slot * n_samples..slot * n_samples + n_samples];
-                if linear {
-                    for j in 0..n_samples {
-                        let a = row_scratch[col0[j]];
-                        let b = row_scratch[col1[j]];
-                        dst[j] = b.sub(a).mul(Lane4::splat_f32(fx[j])).add(a);
-                    }
+                if identity_x {
+                    unpack_row(pixels, r, w, dst);
                 } else {
-                    for j in 0..n_samples {
-                        dst[j] = row_scratch[col0[j]];
+                    unpack_row(pixels, r, w, &mut row_scratch);
+                    if linear {
+                        for (d, &(c0, c1, f)) in dst.iter_mut().zip(&cols) {
+                            let a = row_scratch[c0];
+                            let b = row_scratch[c1];
+                            *d = b.sub(a).mul(Lane4::splat_f32(f)).add(a);
+                        }
+                    } else {
+                        for (d, &(c0, _, _)) in dst.iter_mut().zip(&cols) {
+                            *d = row_scratch[c0];
+                        }
                     }
                 }
                 cache_keys[slot] = row_i;
             }
             slots.push(slot);
         }
-        out_row.fill(Lane4::zero());
-        for (term_idx, &(_, wgt)) in terms.iter().enumerate() {
-            let slot = slots[term_idx];
-            let src = &cache_data[slot * n_samples..slot * n_samples + n_samples];
-            for (acc, px) in out_row.iter_mut().zip(src.iter()) {
-                *acc = px.mul_add(wgt, *acc);
+        if terms.is_empty() {
+            out_row.fill(Lane4::zero());
+        } else {
+            let s0 = slots[0] * n_samples;
+            let w0 = terms[0].1;
+            for (acc, &px) in out_row.iter_mut().zip(&cache_data[s0..s0 + n_samples]) {
+                *acc = px.mul(w0);
+            }
+            let mut ti = 1usize;
+            while ti + 4 <= terms.len() {
+                let wa = terms[ti].1;
+                let wb = terms[ti + 1].1;
+                let wc = terms[ti + 2].1;
+                let wd = terms[ti + 3].1;
+                let sa = slots[ti] * n_samples;
+                let sb = slots[ti + 1] * n_samples;
+                let sc = slots[ti + 2] * n_samples;
+                let sd = slots[ti + 3] * n_samples;
+                let pa = &cache_data[sa..sa + n_samples];
+                let pb = &cache_data[sb..sb + n_samples];
+                let pc = &cache_data[sc..sc + n_samples];
+                let pd = &cache_data[sd..sd + n_samples];
+                for j in 0..n_samples {
+                    let mut acc = out_row[j];
+                    acc = pa[j].mul_add(wa, acc);
+                    acc = pb[j].mul_add(wb, acc);
+                    acc = pc[j].mul_add(wc, acc);
+                    acc = pd[j].mul_add(wd, acc);
+                    out_row[j] = acc;
+                }
+                ti += 4;
+            }
+            while ti < terms.len() {
+                let wk = terms[ti].1;
+                let sk = slots[ti] * n_samples;
+                for (acc, &px) in out_row.iter_mut().zip(&cache_data[sk..sk + n_samples]) {
+                    *acc = px.mul_add(wk, *acc);
+                }
+                ti += 1;
             }
         }
         write_row(plane, py, x0, &out_row, vrs, out);
