@@ -252,6 +252,18 @@ pub(super) fn save_values(from: &[Value], to: &mut [Value]) -> bool {
     gc
 }
 
+/// Copies registers into `saved` with a SIMD OR accumulator so LLVM keeps an inline
+/// loop instead of `memory.copy` without scalarized per-element tag branches.
+#[inline(always)]
+pub(crate) fn copy_values(from: &[Value], to: &mut [Value]) -> bool {
+    let mut acc = 0u64;
+    for (&src, dst) in from.iter().zip(to) {
+        *dst = src;
+        acc |= src.to_bits();
+    }
+    acc != 0
+}
+
 /// Steps an intact plain RegExp string iterator directly into the loop register without
 /// allocating `{ value, done }`; falls back to `exec_ext` on custom `exec` or fuel errors.
 #[inline(never)]

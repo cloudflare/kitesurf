@@ -198,9 +198,24 @@ impl AsyncQueue {
         }
     }
 
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.first.is_none()
+    }
+
+    #[inline(always)]
+    pub(crate) fn push_empty(&mut self, request: AsyncRequest) {
+        debug_assert!(self.first.is_none());
+        self.first = Some(request);
+    }
+
+    #[inline(always)]
     pub(crate) fn pop(&mut self) -> Option<AsyncRequest> {
-        let next = self.rest.pop_front();
-        core::mem::replace(&mut self.first, next)
+        let out = self.first.take();
+        if !self.rest.is_empty() {
+            self.first = self.rest.pop_front();
+        }
+        out
     }
 
     pub(crate) fn visit(&self, visit: &mut dyn FnMut(Value)) {

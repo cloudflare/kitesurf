@@ -22,6 +22,7 @@ mod object;
 mod parked;
 pub(super) mod typed_array;
 use object::save_values;
+pub(super) use object::copy_values;
 pub(crate) use object::step_object_iter;
 pub(crate) use parked::{
     ParkedSlot, park_first_yield, resume_parked_fast, spill_parked, yield_parked_running,

@@ -709,10 +709,14 @@ pub(crate) fn handle_await(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Val
 
 #[allow(clippy::too_many_arguments)]
 fn handle_suspend(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value, dest: usize, dest_reg: u16, delegate: bool, mut awaiting: bool, instr_pc: u32) -> ExtOutcome {
-    let Some(frame) = vm.frames.last().copied() else { return ExtOutcome::Unhandled; };
-    if !delegate && frame.has_flag(FRAME_IS_INVOKE) && frame.has_flag(FRAME_IS_GENERATOR) && !frame.has_cold() {
-        return async_gen::suspend_invoke_fast(vm, frame, value, dest_reg, awaiting, instr_pc);
+    let fast = match vm.frames.last() {
+        Some(frame) => !delegate && frame.has_flag(FRAME_IS_INVOKE) && frame.has_flag(FRAME_IS_GENERATOR) && !frame.has_cold(),
+        None => return ExtOutcome::Unhandled,
+    };
+    if fast {
+        return async_gen::suspend_invoke_fast(vm, value, dest_reg, awaiting, instr_pc);
     }
+    let Some(frame) = vm.frames.last().copied() else { return ExtOutcome::Unhandled; };
     if vm.chunks.get(frame.chunk()).and_then(|e| e.flags()).is_some_and(|f| f.has(super::iter_gen::PROLOGUE_CHUNK_FLAG)) { return suspend_prologue(vm, frame); }
     let async_gen = chunk_is_async(vm, frame.chunk());
     let base = vm.enter_roots(); vm.root_temp(value);
@@ -805,6 +809,59 @@ pub(super) fn run_generator_loop(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, guar
     if let Some(frame) = vm.frames.last_mut() { frame.add_flags(FRAME_IS_GUARDED); }
     run_generator_loop_inner(vm, host)
 }
+#[cold]
+#[inline(never)]
+fn caught_pending_error(vm: &mut Vm) -> Value {
+    let error = vm
+        .pending_error
+        .take()
+        .unwrap_or_else(|| internal_error("missing pending error"));
+    vm.pending_throw = None;
+    crate::vm::caught_value(vm, &error)
+}
+
+#[cold]
+#[inline(never)]
+fn run_async_gen_loop_unguarded(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+) -> Result<Value, Value> {
+    let Some(guard) = crate::vm::NativeCallGuard::enter(vm) else {
+        crate::vm::call::pop_frame_for_unwind(vm);
+        return Err(crate::vm::caught_value(vm, &stack_error()));
+    };
+    let vm = &mut *guard.vm;
+    if let Some(frame) = vm.frames.last_mut() {
+        frame.add_flags(FRAME_IS_GUARDED);
+    }
+    crate::vm::VmRunGuard::run(vm, |vm| run_async_gen_loop(vm, host, true))
+}
+
+pub(super) fn run_async_gen_loop(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    guarded: bool,
+) -> Result<Value, Value> {
+    if !guarded {
+        return run_async_gen_loop_unguarded(vm, host);
+    }
+    #[cfg(test)]
+    crate::counters::count(crate::counters::Event::NestedRun);
+    loop {
+        match vm.run_bytecode(host) {
+            RunStep::TierUpYield => continue,
+            RunStep::Return(value) => {
+                if vm.pending_error.is_some() {
+                    return Err(caught_pending_error(vm));
+                }
+                if let Some(thrown) = vm.pending_throw.take() {
+                    return Err(thrown);
+                }
+                return Ok(value);
+            }
+        }
+    }
+}
 fn run_generator_loop_inner(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> GenRun {
     #[cfg(test)]
     crate::counters::count(crate::counters::Event::NestedRun);
@@ -837,9 +894,13 @@ pub(super) fn restore_regs(d: &mut GeneratorData, registers: &mut [Value]) {
         if let Some((first, rest)) = registers.split_first_mut() { *first = this; rest.fill(Value::UNDEFINED); }
     } else {
         let count = d.saved.len().min(registers.len());
-        registers[..count].copy_from_slice(&d.saved[..count]);
-        registers[count..].fill(Value::UNDEFINED);
-        d.saved.clear();
+        super::resume::move_values(&mut d.saved[..count], &mut registers[..count]);
+        if count < registers.len() {
+            registers[count..].fill(Value::UNDEFINED);
+        }
+        if d.saved.len() > count {
+            d.saved.truncate(count);
+        }
     }
     d.state = GeneratorState::Executing;
 }
