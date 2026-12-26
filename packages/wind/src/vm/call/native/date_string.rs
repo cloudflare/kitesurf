@@ -462,14 +462,8 @@ pub(super) fn extended_shortcut(
             shortcut == Shortcut::PROMISE_RESOLVING_REJECT,
         );
     }
-    if shortcut.0 >= Shortcut::JSON_PARSE.0 && shortcut.0 <= Shortcut::JSON_STRINGIFY.0 {
-        return crate::builtins::json::json_shortcut(
-            vm,
-            shortcut == Shortcut::JSON_PARSE,
-            argc,
-            first,
-            second,
-        );
+    if shortcut == Shortcut::JSON_STRINGIFY {
+        return crate::builtins::json::json_stringify_shortcut(vm, argc, first, second);
     }
     if shortcut == Shortcut::BIND {
         return crate::builtins::function::bind_plain_closure(

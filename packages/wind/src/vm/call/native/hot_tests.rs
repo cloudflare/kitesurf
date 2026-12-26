@@ -812,3 +812,54 @@ fn direct_map_copy_and_split_shortcuts_take_no_builtin_calls() {
     }
     assert!(engine.realm().vm.heap.miscounted().is_empty());
 }
+
+#[test]
+fn direct_json_parse_shortcut_and_small_uint_paths_match_v8() {
+    let source = r#"(() => {
+      const errName = (fn) => { try { fn(); return "ok"; } catch (e) { return e.name; } };
+      const t = "{\"a\":1,\"b\":[1,2,3],\"c\":\"text\"}";
+      let last;
+      for (let i = 0; i < 400; i++) last = JSON.parse(t);
+      const z = JSON.parse(
+        "{\"a\":0,\"b\":[0,999999999,1000000000,2147483647,2147483648,-0,-5,1.5,1e2],\"c\":\"ok\"}"
+      );
+      const rev = JSON.parse("{\"a\":1,\"b\":[1,2,3]}", (k, v) => typeof v === "number" ? v * 10 : v);
+      const callRes = JSON.parse.call(JSON, t);
+      const det = JSON.parse;
+      const detRes = det(t);
+      const out = [
+        last.a, last.b.join("-"), last.c,
+        z.a, Object.is(z.b[5], -0),
+        z.b.map(v => Object.is(v, -0) ? "-0" : String(v)).join(","), z.c,
+        rev.a, rev.b.join("-"),
+        callRes.a, detRes.b.length,
+        JSON.parse(123),
+        errName(() => JSON.parse()),
+        errName(() => JSON.parse("{\"a\":01}")),
+        errName(() => JSON.parse("[01]")),
+        errName(() => JSON.parse("[1x]")),
+        errName(() => JSON.parse("{\"a\":1x}")),
+        errName(() => JSON.parse("[1.]")),
+      ];
+      return out.join("|");
+    })()"#;
+    assert_eq!(
+        eval(source),
+        "1|1-2-3|text|0|true|0,999999999,1000000000,2147483647,2147483648,-0,-5,1.5,100|\
+         ok|10|10-20-30|1|3|123|SyntaxError|SyntaxError|SyntaxError|SyntaxError|SyntaxError|SyntaxError"
+    );
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "const t = '{\"a\":1,\"b\":[1,2,3],\"c\":\"text\"}'; \
+             function run(n) { let s = 0; for (let i = 0; i < n; i++) s += JSON.parse(t).a; return s; } \
+             run(20);",
+        )
+        .expect("warm");
+    if !cfg!(feature = "gc_zeal") {
+        let before = total(Event::BuiltinCall);
+        assert_eq!(engine.eval_script("run(200)").expect("run"), "200");
+        assert_eq!(total(Event::BuiltinCall) - before, 0);
+    }
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+}
