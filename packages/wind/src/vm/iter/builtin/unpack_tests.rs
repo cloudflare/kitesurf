@@ -166,3 +166,81 @@ fn for_of_sets_skip_done_flag_and_destructuring_emits_unpack_array() {
         "destructuring should emit UnpackArray of count 2"
     );
 }
+
+#[test]
+fn unpack_array_slow_path_matches_iterator_protocol_and_emits_compact_code() {
+    let source = r#"(() => {
+      const out = [];
+      let closed = 0;
+      const throwing = {
+        [Symbol.iterator]() { return this; },
+        i: 0,
+        next() {
+          this.i++;
+          if (this.i === 2) throw "e2";
+          return { value: this.i, done: false };
+        },
+        return() { closed++; return { done: true }; }
+      };
+      try { const [a, b, c] = throwing; } catch (e) { out.push(e + ":" + closed); }
+      const badReturn = {
+        [Symbol.iterator]() { return this; },
+        next() { return { value: 1, done: false }; },
+        return() { return 42; }
+      };
+      try { const [a] = badReturn; } catch (e) { out.push(e.name); }
+      const badMethod = {
+        [Symbol.iterator]() { return this; },
+        next() { return { value: 1, done: false }; },
+        return: 7
+      };
+      try { const [a] = badMethod; } catch (e) { out.push(e.name); }
+      let calls = 0;
+      const short = {
+        [Symbol.iterator]() { return this; },
+        next() {
+          calls++;
+          if (calls === 1) return { value: 5, done: false };
+          return { done: true };
+        },
+        return() { closed++; return { done: true }; }
+      };
+      const [a, b, c] = short;
+      out.push([a, b, c, calls, closed].join(","));
+      try { const [a] = null; } catch (e) { out.push(e.name); }
+      try { const [a] = 42; } catch (e) { out.push(e.name); }
+      return out.join("|");
+    })()"#;
+    assert_eq!(
+        crate::eval_fresh(source).expect("unpack slow path"),
+        "e2:0|TypeError|TypeError|5,,,2,0|TypeError|TypeError"
+    );
+
+    let compact = "function g(a) { const [x, y] = a; return x + y; }";
+    let mut atoms = AtomTable::new();
+    let program = parse_script(compact, &mut atoms, false).expect("parse");
+    let mut heap = Heap::new();
+    let mut chunks = ChunkArena::new();
+    compile_script(&program, &mut heap, &mut atoms, &mut chunks, false).expect("compile");
+    let g = (1..=chunks.len() as u32)
+        .filter_map(core::num::NonZeroU32::new)
+        .filter_map(|raw| chunks.get(ChunkId::new(raw))?.as_resident())
+        .find(|body| atoms.resolve(body.name) == Some("g"))
+        .expect("g chunk");
+    assert!(g.code.len() <= 10, "g code has {} words", g.code.len());
+    assert!(g.handlers().is_empty());
+    let mut found = false;
+    let mut pc = 0;
+    while let Some(&word) = g.code.get(pc) {
+        if decode_op(word) == Opcode::Ext {
+            let op = decode_a(word);
+            let payload = g.code.get(pc + 1).copied().expect("ext payload");
+            if op == ExtOp::UnpackArray as u8 {
+                assert_eq!(payload & 0x00FF_FFFF, 0);
+                found = true;
+            }
+        }
+        pc += instruction_words(word);
+    }
+    assert!(found, "g should emit UnpackArray");
+}

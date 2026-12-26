@@ -93,7 +93,7 @@ mod delegate;
 mod for_in;
 pub(crate) use for_in::{for_in_next_fast, for_in_next_register, for_in_start, for_in_start_fast};
 use for_in::for_in_next;
-mod protocol;
+pub(super) mod protocol;
 use delegate::DelegatePhase;
 pub(crate) use protocol::get_iterator;
 use protocol::{iterator_pair, returns_receiver};
