@@ -14,17 +14,17 @@ use crate::compiler::emit::{Compiler, FixupKind};
 use crate::compiler::scope::Resolved;
 use crate::error::Span;
 use crate::parser::PError as JsError;
-use crate::parser::ast::{BinaryOp, ExprId, ExprKind, LogicalOp, UnaryOp};
+use crate::parser::ast::{BinaryOp, ExprId, ExprKind, LogicalOp, PoolStr, UnaryOp};
 use crate::tuning;
 use crate::value::Value;
 use crate::vm::ops::TYPE_NAMES;
 
 /// The operand of `CmpPrimJmp` for the type with this name.
-pub(crate) fn type_operand(name: &[u16]) -> Option<u16> {
-    let units = || name.iter().copied();
-    let index = TYPE_NAMES
-        .iter()
-        .position(|known| known.encode_utf16().eq(units()))?;
+pub(crate) fn type_operand(name: PoolStr<'_>) -> Option<u16> {
+    let index = TYPE_NAMES.iter().position(|known| match name {
+        PoolStr::Ascii(bytes) => known.as_bytes() == bytes,
+        PoolStr::Utf16(units) => known.encode_utf16().eq(units.iter().copied()),
+    })?;
     Some(PRIM_TYPE + index as u16)
 }
 
@@ -220,7 +220,7 @@ impl Compiler<'_> {
         else {
             return Ok(None);
         };
-        let Some(prim) = type_operand(self.strings.units(name)) else {
+        let Some(prim) = type_operand(self.strings.slice(name)) else {
             return Ok(None);
         };
         let Some(arg) = self.typeof_value_arg(test)? else {
@@ -327,10 +327,7 @@ impl Compiler<'_> {
     pub(crate) fn strict_constant(&mut self, expr: ExprId) -> Result<Option<Value>, JsError> {
         let id = unwrap_paren(self.arena, expr);
         let value = match self.arena.expr(id).kind {
-            ExprKind::String(text) => {
-                let strings = self.strings;
-                Some(self.string_const_value(strings.units(text)))
-            }
+            ExprKind::String(text) => Some(self.pool_str_const_value(text)),
             ExprKind::Identifier(atom) if self.is_global_undefined(atom)? => Some(Value::UNDEFINED),
             _ => self.const_expr_value(id),
         };

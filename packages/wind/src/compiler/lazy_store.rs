@@ -71,7 +71,7 @@ pub(crate) fn compile_script_source(
     vm: &mut crate::vm::Vm,
     source: &str,
 ) -> Result<ChunkId, JsError> {
-    compile_script_with(vm, source, || source_text_from_str(source))
+    compile_script_with(vm, source, None, || source_text_from_str(source))
 }
 
 /// Parses and compiles a classic script from shared `SourceText` without copying its bytes.
@@ -80,12 +80,13 @@ pub(crate) fn compile_script_source_shared(
     vm: &mut crate::vm::Vm,
     source: &SourceText,
 ) -> Result<ChunkId, JsError> {
-    compile_script_with(vm, source, || Arc::clone(source))
+    compile_script_with(vm, source, Some(Arc::clone(source)), || Arc::clone(source))
 }
 
 fn compile_script_with(
     vm: &mut crate::vm::Vm,
     source: &str,
+    source_text: Option<SourceText>,
     into_text: impl FnOnce() -> SourceText,
 ) -> Result<ChunkId, JsError> {
     let first = vm.chunks.mark();
@@ -94,13 +95,13 @@ fn compile_script_with(
     } else {
         vm.lazy_policy.min_bytes
     };
-    let program = crate::parser::parse_script_with_lazy(
-        source,
-        &mut vm.atoms,
-        false,
-        vm.proposals,
+    let rules = crate::parser::EvalRules {
+        proposals: vm.proposals,
         preparse_min_bytes,
-    )?;
+        source_text,
+        ..Default::default()
+    };
+    let program = crate::parser::parse_script_rules(source, &mut vm.atoms, false, rules)?;
     with_vm_store(vm, |vm, store| {
         store.proposals = vm.proposals;
         let script = store.reserve_script(source.len());
@@ -230,6 +231,7 @@ pub(crate) fn compile_lazy_entry(
         preparse_min_bytes,
         in_direct_eval: false,
         in_indirect_eval: false,
+        source_text: None,
     };
     let (parsed, delta) = match kind {
         FunctionKind::Method => {

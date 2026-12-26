@@ -66,9 +66,8 @@ impl Parser<'_> {
         match key {
             PropKey::Number(_) => true,
             PropKey::String(id) => {
-                let units = self.arena.strings.units(*id);
-                units.starts_with(&[u16::from(b'.'), u16::from(b'/')])
-                    || units.starts_with(&[u16::from(b'.'), u16::from(b'.'), u16::from(b'/')])
+                self.arena.strings.starts_with_ascii(*id, b"./")
+                    || self.arena.strings.starts_with_ascii(*id, b"../")
             }
             _ => false,
         }

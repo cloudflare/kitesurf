@@ -524,6 +524,10 @@ pub(crate) fn indirect_eval(
         proposals: vm.proposals,
         preparse_min_bytes,
         in_indirect_eval: true,
+        source_text: match &source {
+            EvalSource::Shared(arc) => Some(Arc::clone(arc)),
+            EvalSource::Owned(_) => None,
+        },
         ..Default::default()
     };
     let (arena, mut lazy_refs) = vm.chunks.take_parser_scratch(source.as_str().len());
@@ -737,6 +741,10 @@ fn prepare_direct_eval(
         preparse_min_bytes,
         in_direct_eval: true,
         in_indirect_eval: false,
+        source_text: match &source {
+            EvalSource::Shared(arc) => Some(Arc::clone(arc)),
+            EvalSource::Owned(_) => None,
+        },
     };
     let (arena, mut lazy_refs) = vm.chunks.take_parser_scratch(source.as_str().len());
     let parsed = crate::parser::parse_script_rules_with_scratch(

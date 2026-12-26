@@ -449,8 +449,7 @@ impl<'a> Compiler<'a> {
         let ExprKind::RegExp { pattern, flags } = self.arena.expr(object).kind else {
             return Ok(None);
         };
-        let strings = self.strings;
-        let pattern_id = self.heap.strings.intern_utf16(strings.units(pattern));
+        let pattern_id = self.intern_pool_str(pattern);
         let pat_idx = self.intern_const(Value::from_string(pattern_id))?;
         Ok(u16::try_from(pat_idx).ok().map(|pat| (pat, flags)))
     }

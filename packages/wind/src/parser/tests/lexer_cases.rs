@@ -101,13 +101,13 @@ fn bigint_literals() {
 fn string_escapes_and_lone_surrogates() {
     let (program, id) = string_units(r#""\u{1F600}\uD800\x41\0\101""#);
     assert_eq!(
-        program.arena.strings.units(id),
+        &*program.arena.strings.to_utf16(id),
         &[0xD83D, 0xDE00, 0xD800, 0x41, 0x00, 0x41]
     );
     let (program, id) = string_units(r#""a\uD800b""#);
-    assert_eq!(program.arena.strings.units(id), &[0x61, 0xD800, 0x62]);
+    assert_eq!(&*program.arena.strings.to_utf16(id), &[0x61, 0xD800, 0x62]);
     let (program, id) = string_units(r#""\uDC00\uD83D""#);
-    assert_eq!(program.arena.strings.units(id), &[0xDC00, 0xD83D]);
+    assert_eq!(&*program.arena.strings.to_utf16(id), &[0xDC00, 0xD83D]);
 }
 
 #[test]
@@ -130,7 +130,7 @@ fn string_errors_and_strict_octal() {
 #[test]
 fn string_line_continuations() {
     let (program, id) = string_units("\"a\\\nb\\\r\nc\"");
-    assert_eq!(program.arena.strings.units(id), &[0x61, 0x62, 0x63]);
+    assert_eq!(&*program.arena.strings.to_utf16(id), &[0x61, 0x62, 0x63]);
 }
 
 #[test]
@@ -146,11 +146,14 @@ fn template_literals_raw_and_cooked() {
         panic!("expected quasi");
     };
     assert_eq!(
-        program.arena.strings.units(first.cooked.expect("cooked")),
+        &*program
+            .arena
+            .strings
+            .to_utf16(first.cooked.expect("cooked")),
         &[0x61, 0x41, 0x0A]
     );
     assert_eq!(
-        program.arena.strings.units(first.raw),
+        &*program.arena.strings.to_utf16(first.raw),
         &[
             0x61u16,
             u16::from(b'\\'),
@@ -164,7 +167,10 @@ fn template_literals_raw_and_cooked() {
     let TemplatePart::Quasi(last) = &items[2] else {
         panic!("expected tail quasi");
     };
-    assert_eq!(program.arena.strings.units(last.raw), &[u16::from(b'b')]);
+    assert_eq!(
+        &*program.arena.strings.to_utf16(last.raw),
+        &[u16::from(b'b')]
+    );
 }
 
 #[test]
@@ -178,10 +184,10 @@ fn template_crlf_normalization_and_invalid_escape() {
         panic!("expected quasi");
     };
     assert_eq!(
-        program.arena.strings.units(q.cooked.expect("cooked")),
+        &*program.arena.strings.to_utf16(q.cooked.expect("cooked")),
         &[0x61, 0x0A, 0x62]
     );
-    assert_eq!(program.arena.strings.units(q.raw), &[0x61, 0x0A, 0x62]);
+    assert_eq!(&*program.arena.strings.to_utf16(q.raw), &[0x61, 0x0A, 0x62]);
     parse_err("`\\1`");
     parse_err("`\\u{zz}`");
     let (program, expr, _) = single_expr("tag`\\1`", false);
@@ -226,7 +232,7 @@ fn regexp_literals_and_flags() {
     match &program.arena.expr(expr).kind {
         ExprKind::RegExp { pattern, flags } => {
             assert_eq!(
-                program.arena.strings.units(*pattern),
+                &*program.arena.strings.to_utf16(*pattern),
                 &[u16::from(b'a'), u16::from(b'b')]
             );
             assert_eq!(flags.0, 0x4 | 0x2);
@@ -311,7 +317,10 @@ fn long_string_with_non_ascii_and_ls_ps() {
     parse_err("'abcdabcdabcdabcdabcdabcdabcdabcd\n'");
     parse_ok("'abcdabcdabcdabcdabcdabcdabcdabcdé'");
     let (program, id) = string_units("'abcdefghijklmnopqrstuvwxyz0123456789é'");
-    assert_eq!(program.arena.strings.units(id).last().copied(), Some(0xE9));
+    assert_eq!(
+        program.arena.strings.to_utf16(id).last().copied(),
+        Some(0xE9)
+    );
 }
 
 #[test]
@@ -327,4 +336,135 @@ fn asi_line_terminators() {
         program.arena.stmt(stmt).kind,
         StmtKind::Expr { expr } if matches!(program.arena.expr(expr).kind, ExprKind::Call { .. })
     ));
+}
+
+fn parse_with_attached_source(source: &str) -> (Program, ExprId) {
+    let text = crate::compiler::bytecode::source_text_from_str(source);
+    let mut atoms = AtomTable::new();
+    let program = crate::parser::parse_script_rules(
+        source,
+        &mut atoms,
+        false,
+        crate::parser::EvalRules {
+            source_text: Some(std::sync::Arc::clone(&text)),
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|err| panic!("parse failed for {source:?}: {err:?}"));
+    let stmt = *program.statements().first().expect("statement");
+    let expr = match &program.arena.stmt(stmt).kind {
+        StmtKind::Expr { expr } => *expr,
+        _ => panic!("expected expression statement for {source:?}"),
+    };
+    (program, expr)
+}
+
+#[test]
+fn string_pool_uses_source_slices_for_unescaped_ascii_and_bytes_for_escaped_ascii() {
+    let (mut program, expr) = parse_with_attached_source(r#""hello world""#);
+    let string_id = match &program.arena.expr(expr).kind {
+        ExprKind::String(id) => *id,
+        _ => panic!("expected string"),
+    };
+    let (_, ascii, utf16) = program.arena.strings.storage_lens();
+    assert_eq!((ascii, utf16), (0, 0));
+    let strings = &program.arena.strings;
+    assert_eq!(strings.to_lossy_string(string_id), "hello world");
+    assert!(strings.eq_ascii(string_id, "hello world"));
+    assert!(strings.starts_with_ascii(string_id, b"hello"));
+
+    let (template_program, template_expr) = parse_with_attached_source("`shader body 123`");
+    let template_id = match &template_program.arena.expr(template_expr).kind {
+        ExprKind::Template { parts } => {
+            let quasi = match &template_program.arena.template_parts(*parts)[0] {
+                TemplatePart::Quasi(quasi) => quasi,
+                _ => panic!("expected quasi"),
+            };
+            assert_eq!(quasi.raw, quasi.cooked.expect("cooked"));
+            quasi.raw
+        }
+        _ => panic!("expected template"),
+    };
+    let (_, ascii, utf16) = template_program.arena.strings.storage_lens();
+    assert_eq!((ascii, utf16), (0, 0));
+    let template_strings = &template_program.arena.strings;
+    assert_eq!(
+        template_strings.to_lossy_string(template_id),
+        "shader body 123"
+    );
+    assert!(template_strings.eq_ascii(template_id, "shader body 123"));
+    assert!(template_strings.starts_with_ascii(template_id, b"shader"));
+
+    let (escaped, escaped_expr) = parse_with_attached_source(r#""line1\nline2""#);
+    let escaped_id = match &escaped.arena.expr(escaped_expr).kind {
+        ExprKind::String(id) => *id,
+        _ => panic!("expected escaped string"),
+    };
+    let (_, ascii, utf16) = escaped.arena.strings.storage_lens();
+    assert!(ascii > 0 && utf16 == 0);
+    assert_eq!(
+        escaped.arena.strings.to_lossy_string(escaped_id),
+        "line1\nline2"
+    );
+
+    let (wide, wide_expr) = parse_with_attached_source(r#""café\uD800""#);
+    let wide_id = match &wide.arena.expr(wide_expr).kind {
+        ExprKind::String(id) => *id,
+        _ => panic!("expected wide string"),
+    };
+    let (_, ascii, utf16) = wide.arena.strings.storage_lens();
+    assert!(ascii == 0 && utf16 > 0);
+    assert!(!wide.arena.strings.is_well_formed(wide_id));
+
+    let ascii_id = program.arena.strings.push_ascii(b"hello world");
+    let utf16_id = program.arena.strings.push_utf16(&[0x61, 0xE9]);
+    let same_utf16 = program.arena.strings.push_utf16(&[0x61, 0xE9]);
+    let strings = &program.arena.strings;
+    assert!(strings.eq_str(string_id, ascii_id));
+    assert!(strings.eq_str(utf16_id, same_utf16));
+    assert!(!strings.eq_str(string_id, utf16_id));
+    assert!(!strings.eq_str(ascii_id, utf16_id));
+
+    let before = program.arena.strings.storage_lens();
+    let mark = program.arena.mark();
+    program.arena.strings.push_ascii(b"more");
+    program.arena.strings.push_utf16(&[0x61, 0x3B1]);
+    let after = program.arena.strings.storage_lens();
+    assert!(after.0 > before.0 && after.1 > before.1 && after.2 > before.2);
+    program.arena.rewind(mark);
+    assert_eq!(program.arena.strings.storage_lens(), before);
+}
+
+#[test]
+fn string_pool_eval_parity_matches_v8_for_source_escaped_template_and_regex() {
+    let source = r#"const plain = "hello world";
+const esc = "line1\nline2\t\"q\"";
+const nonAscii = "café😀";
+const tplPlain = `shader body 123`;
+const tplEsc = `a\nb`;
+const tag = (s, ...v) => [s[0], s.raw[0], v[0], s[1], s.raw[1]].join("|");
+const tagged = tag`raw1${42}raw\n2`;
+const rx = /abc\d+/g;
+[
+  plain,
+  esc.length,
+  nonAscii.length,
+  tplPlain,
+  tplEsc.length,
+  tagged,
+  rx.test("xabc9"),
+  typeof plain === "string",
+].join("::")"#;
+    let mut engine = crate::Engine::new().expect("engine");
+    let value = engine
+        .realm_mut()
+        .vm
+        .eval_source_named_owned(&mut crate::DefaultHost, source.to_owned(), None)
+        .expect("eval");
+    let id = value.as_string().expect("string result");
+    let result = engine.realm().vm.heap.strings.to_rust_string_lossy(id);
+    assert_eq!(
+        result,
+        "hello world::15::6::shader body 123::3::raw1|raw1|42|raw\n2|raw\\n2::true::true"
+    );
 }

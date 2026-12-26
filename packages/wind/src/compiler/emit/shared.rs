@@ -9,8 +9,10 @@ use crate::compiler::bytecode::{
     CompareTest, Opcode, PrimKind, decode_a, decode_b, decode_bx, decode_c, decode_op, encode_abc,
     encode_abx,
 };
-use crate::compiler::emit::{Fixup, FixupKind, FuncCtx, SMALL_MAP_LIMIT};
+use crate::compiler::emit::{Compiler, Fixup, FixupKind, FuncCtx, SMALL_MAP_LIMIT};
 use crate::error::Span;
+use crate::parser::PError as JsError;
+use crate::parser::ast::{PoolStr, StrId};
 use crate::value::Value;
 
 impl FuncCtx {
@@ -120,6 +122,32 @@ impl FuncCtx {
         self.code
             .push(encode_abx(Opcode::LoadPrim, reg, prim as u16));
         self.spans.push(span);
+    }
+}
+
+impl<'a> Compiler<'a> {
+    pub(crate) fn pool_str_const_value(&mut self, id: StrId) -> Value {
+        let strings = self.strings;
+        let heap = &mut self.heap.strings;
+        let id = match strings.slice(id) {
+            PoolStr::Ascii(b) => heap.literal_ascii(b),
+            PoolStr::Utf16(u) => heap.literal(u),
+        };
+        Value::from_string(id)
+    }
+
+    pub(crate) fn emit_pool_str(&mut self, dst: u8, id: StrId, span: Span) -> Result<(), JsError> {
+        let value = self.pool_str_const_value(id);
+        self.emit_const_value(dst, value, span)
+    }
+
+    pub(crate) fn intern_pool_str(&mut self, id: StrId) -> crate::value::StringId {
+        let strings = self.strings;
+        let heap = &mut self.heap.strings;
+        match strings.slice(id) {
+            PoolStr::Ascii(b) => heap.intern_ascii(b),
+            PoolStr::Utf16(u) => heap.intern_utf16(u),
+        }
     }
 }
 
