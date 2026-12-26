@@ -226,6 +226,7 @@ fn function_ctor(
         let lazy = vm.lazy_enabled
             && !vm.installing_builtins
             && source.len() >= crate::compiler::lazy_store::MIN_LAZY_EVAL_SOURCE;
+        vm.heap.ensure_parse_room(source.len());
         let (arena, mut lazy_refs) = if lazy {
             vm.chunks.take_parser_scratch(source.len())
         } else {

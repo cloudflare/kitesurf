@@ -235,7 +235,7 @@ fn s_char_at(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Valu
     })
 }
 fn char_code(vm: &mut Vm, id: StringId, index: u32) -> Value {
-    match vm.heap.strings.unit_at(id, index) {
+    match vm.heap.string_unit_at(id, index) {
         Some(unit) => Value::from_i32(i32::from(unit)),
         None => Value::from_f64(f64::NAN),
     }
@@ -261,12 +261,12 @@ fn s_cp_at(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value>
         let Some(at) = resolve_unit_index(index, len) else {
             return Ok(Value::UNDEFINED);
         };
-        let Some(first) = vm.heap.strings.unit_at(id, at as u32) else {
+        let Some(first) = vm.heap.string_unit_at(id, at as u32) else {
             return Ok(Value::UNDEFINED);
         };
         if is_lead(first)
             && at + 1 < len
-            && let Some(second) = vm.heap.strings.unit_at(id, at as u32 + 1)
+            && let Some(second) = vm.heap.string_unit_at(id, at as u32 + 1)
             && is_trail(second)
         {
             let code =

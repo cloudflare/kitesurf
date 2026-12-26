@@ -543,6 +543,7 @@ pub(crate) fn indirect_eval(
         },
         ..Default::default()
     };
+    vm.heap.ensure_parse_room(source.as_str().len());
     let (arena, mut lazy_refs) = if lazy {
         vm.chunks.take_parser_scratch(source.as_str().len())
     } else {
@@ -771,6 +772,7 @@ fn prepare_direct_eval(
             EvalSource::Owned(_) => None,
         },
     };
+    vm.heap.ensure_parse_room(source.as_str().len());
     let (arena, mut lazy_refs) = vm.chunks.take_parser_scratch(source.as_str().len());
     let parsed = crate::parser::parse_script_rules_with_scratch(
         source.as_str(),

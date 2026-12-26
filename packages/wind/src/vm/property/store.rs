@@ -50,6 +50,9 @@ pub(crate) fn add_property(
     value: Value,
 ) -> Result<(), JsError> {
     let shape = vm.heap.shape_of(id);
+    if vm.heap.shapes.at_capacity_for_room() {
+        vm.heap.ensure_shapes_room();
+    }
     let next = if vm.installing_builtins {
         vm.heap.shapes.transition(shape, atom, flags)
     } else {
@@ -93,6 +96,9 @@ pub(crate) fn add_computed(
             vm.heap.shapes.bump_proto_for_object(id);
         }
         return Ok(());
+    }
+    if vm.heap.shapes.at_capacity_for_room() {
+        vm.heap.ensure_shapes_room();
     }
     let next = if vm.installing_builtins {
         vm.heap.shapes.transition(header.shape, atom, flags)
@@ -244,6 +250,9 @@ fn store_accessor_in_shape(
         (flags.union(PropertyFlags::ACCESSOR_PAIR), pair_val)
     };
     let cur_shape = vm.heap.shape_of(id);
+    if vm.heap.shapes.at_capacity_for_room() {
+        vm.heap.ensure_shapes_room();
+    }
     let next = vm.heap.shapes.transition(cur_shape, atom, stored_flags);
     let stored = next != ShapeId::DICT && enter_shape(vm, id, next, slot_val).is_ok();
     vm.exit_roots(base);

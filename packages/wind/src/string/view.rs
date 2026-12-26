@@ -104,6 +104,7 @@ impl ViewCache {
 /// Shorter text is widened on the stack, which costs less than keeping a copy of it. Skipping it
 /// also stops short tokens from evicting the long subject they were cut from.
 const CACHED_LENGTH: usize = 128;
+pub(crate) const VIEW_CACHED_LEN: usize = CACHED_LENGTH;
 
 /// Threshold above which a cached widened regex view is treated as large (1 MiB in UTF-16).
 /// Medium subjects like 512 KiB stylesheets stay cached while multi-MiB views are evicted early.
@@ -231,6 +232,11 @@ impl StringArena {
             scratch: Vec::new(),
             unswept: None,
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_cached_view(&self, id: StringId) -> bool {
+        self.view.id == id
     }
 
     #[cfg(test)]
@@ -619,8 +625,36 @@ impl StringArena {
         }
     }
 
+    /// Borrows a flat view directly when `id` needs neither flattening nor widening.
+    /// Shared by `StringArena::with_view` and `Heap::with_string_view` to avoid extra lookups.
+    #[inline(always)]
+    pub(crate) fn fast_view(&self, id: StringId, wide: bool) -> Option<TextView<'_>> {
+        if !id.is_gc_managed() && !wide {
+            let raw = id.0 as usize;
+            let bytes = if raw == 0 {
+                &[][..]
+            } else {
+                &STATIC_LATIN1[raw - 1..raw]
+            };
+            return Some(TextView::Ascii(AsciiSlice(bytes)));
+        }
+        let data = self.get(id)?;
+        match data {
+            data @ (JsStringData::AsciiShort { .. } | JsStringData::AsciiLong { .. }) if !wide => {
+                data.ascii_bytes()
+                    .map(|bytes| TextView::Ascii(AsciiSlice(bytes)))
+            }
+            JsStringData::Latin1 { bytes, .. } if !wide && data.is_ascii() => {
+                Some(TextView::Ascii(AsciiSlice(bytes)))
+            }
+            JsStringData::Utf16 { units, .. } => Some(TextView::Wide(units)),
+            _ => None,
+        }
+    }
+
     /// Lends `id` to a matcher, as UTF-16 if `wide` is set. Only Latin-1 text outside ASCII has
     /// to be converted without that, because UTF-8 and UTF-16 both store it differently.
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn with_view<T>(
         &mut self,
@@ -628,32 +662,7 @@ impl StringArena {
         wide: bool,
         read: impl FnOnce(TextView<'_>) -> T,
     ) -> T {
-        let fast = if !id.is_gc_managed() && !wide {
-            let raw = id.0 as usize;
-            let bytes = if raw == 0 {
-                &[][..]
-            } else {
-                &STATIC_LATIN1[raw - 1..raw]
-            };
-            Some(TextView::Ascii(AsciiSlice(bytes)))
-        } else if let Some(data) = self.get(id) {
-            match data {
-                data @ (JsStringData::AsciiShort { .. } | JsStringData::AsciiLong { .. })
-                    if !wide =>
-                {
-                    data.ascii_bytes()
-                        .map(|bytes| TextView::Ascii(AsciiSlice(bytes)))
-                }
-                JsStringData::Latin1 { bytes, .. } if !wide && data.is_ascii() => {
-                    Some(TextView::Ascii(AsciiSlice(bytes)))
-                }
-                JsStringData::Utf16 { units, .. } => Some(TextView::Wide(units)),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        if let Some(view) = fast {
+        if let Some(view) = self.fast_view(id, wide) {
             return read(view);
         }
         let mut read = Some(read);
@@ -664,7 +673,7 @@ impl StringArena {
 
     #[cold]
     #[inline(never)]
-    fn with_view_slow<T>(
+    pub(crate) fn with_view_slow<T>(
         &mut self,
         id: StringId,
         wide: bool,

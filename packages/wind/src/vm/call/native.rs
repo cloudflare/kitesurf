@@ -680,7 +680,7 @@ fn answer(
 #[cold]
 #[inline(never)]
 pub(super) fn unit_at_slow(vm: &mut Vm, id: StringId, index: u32) -> i32 {
-    vm.heap.strings.unit_at(id, index).map_or(-1, i32::from)
+    vm.heap.string_unit_at(id, index).map_or(-1, i32::from)
 }
 #[inline(always)]
 pub(super) fn unit_at_fallback(vm: &mut Vm, id: StringId, index: u32) -> Option<u16> {

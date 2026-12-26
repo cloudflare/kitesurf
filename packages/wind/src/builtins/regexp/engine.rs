@@ -121,8 +121,7 @@ impl CompiledPattern {
         scratch: &mut regress::MatchScratch,
     ) -> R<Option<RegExpMatch>> {
         let mut steps = Steps::of(vm);
-        let strings = &mut vm.heap.strings;
-        let matched = strings.with_view(input, self.needs_units(), |text| {
+        let matched = vm.heap.with_string_view(input, self.needs_units(), |text| {
             self.exec_view_with_scratch(text, start, &mut steps, scratch)
         });
         steps.charge(vm)?;
@@ -164,7 +163,7 @@ impl CompiledPattern {
         }
         let mut guard = ScratchGuard::take();
         let mut steps = Steps::of(vm);
-        let range = vm.heap.strings.with_view(input, false, |text| {
+        let range = vm.heap.with_string_view(input, false, |text| {
             self.regress
                 .exec_view_into(text, start, &mut steps, guard.get_mut())
         });
@@ -191,7 +190,7 @@ impl CompiledPattern {
             ));
         }
         let mut steps = Steps::of(vm);
-        let range = vm.heap.strings.with_view(input, false, |text| {
+        let range = vm.heap.with_string_view(input, false, |text| {
             self.regress
                 .exec_view_into(text, start, &mut steps, scratch)
         });
@@ -209,8 +208,7 @@ impl CompiledPattern {
         let unicode = self.regress.flags().0 & UNICODE != 0;
         let mut steps = Steps::of(vm);
         let mut guard = ScratchGuard::take();
-        let strings = &mut vm.heap.strings;
-        let found = strings.with_view(input, self.needs_units(), |text| {
+        let found = vm.heap.with_string_view(input, self.needs_units(), |text| {
             let mut found = Matches::new();
             let mut from = 0u32;
             while let Some(matched) =
@@ -271,7 +269,7 @@ impl CompiledPattern {
         let mut steps = Steps::of(vm);
         let mut guard = ScratchGuard::take();
         let scratch = guard.get_mut();
-        let result = vm.heap.strings.with_view(input, false, |text| {
+        let result = vm.heap.with_string_view(input, false, |text| {
             let Some(first) = self.regress.exec_view_into(text, 0, &mut steps, scratch) else {
                 return GlobalMatches::Empty;
             };
@@ -782,7 +780,7 @@ pub(super) fn exec_simple_cached<T>(
             return Ok(None);
         }
         let mut steps = Steps::of(vm);
-        let range = vm.heap.strings.with_view(input, false, |text| {
+        let range = vm.heap.with_string_view(input, false, |text| {
             compiled
                 .regress
                 .exec_view_into(text, start, &mut steps, scratch)

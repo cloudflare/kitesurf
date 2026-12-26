@@ -265,6 +265,9 @@ fn define_plain_new(vm: &mut Vm, id: ObjectId, key: KeyKind, desc: &Desc) -> Opt
         flags = flags.union(PropertyFlags::WRITABLE);
     }
     let value = desc.value.unwrap_or(Value::UNDEFINED);
+    if vm.heap.shapes.at_capacity_for_room() {
+        vm.heap.ensure_shapes_room();
+    }
     let next = vm.heap.shapes.transition_bounded(header.shape, atom, flags);
     if next == ShapeId::DICT {
         return None;
@@ -328,6 +331,9 @@ pub(crate) fn store_accessor_in_shape(
     } else {
         flags.union(PropertyFlags::ACCESSOR_PAIR)
     };
+    if vm.heap.shapes.at_capacity_for_room() {
+        vm.heap.ensure_shapes_room();
+    }
     let next = vm
         .heap
         .shapes
