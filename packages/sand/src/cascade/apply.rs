@@ -6,22 +6,24 @@
 
 pub(crate) mod parse;
 
+use std::cell::RefCell;
+
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::atom::AtomId;
 use crate::cascade::rule_index::{contains_substitution, CascadeKey, CompiledValue, CustomNames};
 use crate::cascade::rule_index::IndexedDecl;
-use crate::computed::bg_filters::{
-    parse_background_images, parse_clip_path, parse_filter_list, ClipPathSpec,
-};
-use crate::computed::grid::{self, GridLine, GridStyle, GridTrackList, TrackListItem, TrackSize};
+use crate::computed::bg_filters::{parse_background_images, parse_filter_list};
+use crate::computed::shapes::{parse_clip_path, ClipPathSpec};
+use crate::computed::grid::{self, GridLine, GridStyle, TrackSize};
 use crate::computed::shadows_transforms::{parse_box_shadows, parse_text_shadows, parse_transform_list};
 use crate::computed::{
-    AlignValue, BorderStyle, ComputedBox, CustomPropsId, DisplayMode, EffectsStyle, EffectsStyleId,
-    ExtStyle, FlexDirection, FloatSide, FontFamilyId, GenericFamily, GridStyleId, LengthPct,
-    LengthPctAuto, LineHeightValue, OverflowMode, PaintStyle, PositionKind, RareLayout, Rgba8,
-    StyleId, StylePool, TextAlign as TextAlignValue, TextWrapMode as TextWrapModeValue,
+    AlignValue, BorderStyle, ComputedBox, CornerRadius, CustomPropsId, DisplayMode, EffectsStyle,
+    EffectsStyleId, ExtStyle, FlexDirection, FloatSide, FontFamilyId, GenericFamily, GapValue,
+    GridStyleId, LengthPct, LengthPctAuto, LineHeightValue, OutlineStyle as OutlineStyleValue,
+    OverflowMode, PaintStyle, PositionKind, RareLayout, Rgba8, StyleId, StylePool,
+    TabSize as TabSizeValue, TextAlign as TextAlignValue, TextWrapMode as TextWrapModeValue,
     WhiteSpaceCollapse as WhiteSpaceCollapseValue, WhiteSpaceMode, COLOR_SCHEME_DARK,
     COLOR_SCHEME_LIGHT, FLAG_COLOR_SCHEME_MASK, FLAG_COLOR_SCHEME_SHIFT, FLAG_FONT_SIZE_DEFAULT,
     FLAG_WEBKIT_BOX, FLAG_WS_COLLAPSE_MASK, FLAG_WS_COLLAPSE_SHIFT, FLAG_WS_NOWRAP,
@@ -37,7 +39,7 @@ use crate::values::var::{
     collect_var_references, substitute_vars_into_with_budget, substitute_vars_with_limit,
     try_borrow_simple_var,
 };
-use crate::values::{parse_length_or_pct, EvalContext, ResolvedLengthPct};
+use crate::values::EvalContext;
 
 macro_rules! assign_some {
     ($slot:expr, $value:expr) => {
@@ -56,6 +58,8 @@ macro_rules! assign_some {
 pub struct ResolveEnv {
     pub viewport_width: f32,
     pub viewport_height: f32,
+    pub container_width: f32,
+    pub container_height: f32,
     pub dark_mode: bool,
     pub root_font_size: f32,
     pub ch_ratio: f32,
@@ -403,6 +407,8 @@ impl<'s> ApplyState<'s> {
             root_line_height: self.root_line_height,
             viewport_width: env.viewport_width,
             viewport_height: env.viewport_height,
+            container_width: env.container_width,
+            container_height: env.container_height,
             line_height: self.box_style.line_height_px().unwrap_or(font_size * 1.2),
             ch_ratio: env.ch_ratio,
             ex_ratio: env.ex_ratio,
@@ -517,8 +523,7 @@ impl<'s> ApplyState<'s> {
                         BorderStyle::None | BorderStyle::Hidden
                     ),
                 ];
-                let outline_none =
-                    matches!(paint.outline_style, BorderStyle::None | BorderStyle::Hidden);
+                let outline_none = paint.outline_style.is_none_or_hidden();
                 (border_none, outline_none, paint.outline_width)
             };
             for (side, &is_none) in border_none.iter().enumerate() {
@@ -2230,7 +2235,10 @@ fn apply_compiled_border_style(
             if style == BorderStyle::Hidden {
                 false
             } else {
-                set(&mut s.paint_mut(pool).outline_style, style)
+                set(
+                    &mut s.paint_mut(pool).outline_style,
+                    OutlineStyleValue::Style(style),
+                )
             }
         }
         _ => false,
@@ -2262,11 +2270,17 @@ fn apply_compiled_num(s: &mut ApplyState, prop: PropertyId, value: f32, pool: &S
     use PropertyId::*;
     match prop {
         Opacity => set(&mut s.paint_mut(pool).opacity, value.clamp(0.0, 1.0)),
-        FlexGrow => set(&mut s.rare_mut(pool).flex_grow, value),
-        FlexShrink => set(&mut s.rare_mut(pool).flex_shrink, value),
-        TabSize => set(&mut s.rare_mut(pool).tab_size, value),
+        FlexGrow => set(&mut s.rare_mut(pool).flex_grow, value.max(0.0)),
+        FlexShrink => set(&mut s.rare_mut(pool).flex_shrink, value.max(0.0)),
+        TabSize => set(
+            &mut s.rare_mut(pool).tab_size,
+            TabSizeValue::Number(value.max(0.0)),
+        ),
         FontWeight => set(&mut s.box_style.font_weight, value.clamp(1.0, 1000.0)),
-        LineHeight => set(&mut s.box_style.line_height, LineHeightValue::Number(value)),
+        LineHeight => set(
+            &mut s.box_style.line_height,
+            LineHeightValue::Number(value.max(0.0)),
+        ),
         _ => false,
     }
 }
@@ -2313,8 +2327,8 @@ fn apply_compiled_keyword(
     match value {
         Normal => match prop {
             LineHeight => set(&mut s.box_style.line_height, LineHeightValue::Normal),
-            LetterSpacing => set(&mut s.rare_mut(pool).letter_spacing, 0.0),
-            WordSpacing => set(&mut s.rare_mut(pool).word_spacing, 0.0),
+            LetterSpacing => set(&mut s.rare_mut(pool).letter_spacing, LengthPct::Px(0.0)),
+            WordSpacing => set(&mut s.rare_mut(pool).word_spacing, LengthPct::Px(0.0)),
             Content => apply_compiled_content(s, "normal", pool),
             _ => false,
         },
@@ -2426,13 +2440,37 @@ fn set_length_pct(
         PaddingRight => set(&mut s.rare_mut(pool).padding[1], length),
         PaddingBottom => set(&mut s.rare_mut(pool).padding[2], length),
         PaddingLeft => set(&mut s.rare_mut(pool).padding[3], length),
-        RowGap => set(&mut s.rare_mut(pool).row_gap, length),
-        ColumnGap => set(&mut s.rare_mut(pool).column_gap, length),
+        RowGap => set(&mut s.rare_mut(pool).row_gap, GapValue::Length(length)),
+        ColumnGap => set(&mut s.rare_mut(pool).column_gap, GapValue::Length(length)),
         TextIndent => set(&mut s.rare_mut(pool).text_indent, length),
-        BorderTopLeftRadius => set(&mut s.paint_mut(pool).border_radius[0], length),
-        BorderTopRightRadius => set(&mut s.paint_mut(pool).border_radius[1], length),
-        BorderBottomRightRadius => set(&mut s.paint_mut(pool).border_radius[2], length),
-        BorderBottomLeftRadius => set(&mut s.paint_mut(pool).border_radius[3], length),
+        BorderTopLeftRadius => set(
+            &mut s.paint_mut(pool).border_radius[0],
+            CornerRadius {
+                x: length,
+                y: length,
+            },
+        ),
+        BorderTopRightRadius => set(
+            &mut s.paint_mut(pool).border_radius[1],
+            CornerRadius {
+                x: length,
+                y: length,
+            },
+        ),
+        BorderBottomRightRadius => set(
+            &mut s.paint_mut(pool).border_radius[2],
+            CornerRadius {
+                x: length,
+                y: length,
+            },
+        ),
+        BorderBottomLeftRadius => set(
+            &mut s.paint_mut(pool).border_radius[3],
+            CornerRadius {
+                x: length,
+                y: length,
+            },
+        ),
         BorderTopWidth => set_border_width(&mut s.specified_border_w[0], length),
         BorderRightWidth => set_border_width(&mut s.specified_border_w[1], length),
         BorderBottomWidth => set_border_width(&mut s.specified_border_w[2], length),
@@ -2450,12 +2488,13 @@ fn set_length_pct(
             LengthPct::Px(px) if px.is_finite() => set(&mut s.paint_mut(pool).outline_offset, px),
             _ => false,
         },
-        LetterSpacing => match length {
-            LengthPct::Px(px) => set(&mut s.rare_mut(pool).letter_spacing, px),
-            _ => false,
-        },
-        WordSpacing => match length {
-            LengthPct::Px(px) => set(&mut s.rare_mut(pool).word_spacing, px),
+        LetterSpacing => set(&mut s.rare_mut(pool).letter_spacing, length),
+        WordSpacing => set(&mut s.rare_mut(pool).word_spacing, length),
+        TabSize => match length {
+            LengthPct::Px(px) if px.is_finite() => set(
+                &mut s.rare_mut(pool).tab_size,
+                TabSizeValue::Length(px.max(0.0)),
+            ),
             _ => false,
         },
         _ => false,
@@ -2954,9 +2993,12 @@ fn apply_one(
         }
         FontWeight => assign_some!(
             s.box_style.font_weight,
-            parse::parse_font_weight(v, s.parent_box(pool).font_weight)
+            parse::parse_font_weight_ctx(v, s.parent_box(pool).font_weight, ctx, limits)
         ),
-        FontStyle => assign_some!(s.box_style.font_style, parse::parse_font_style(v)),
+        FontStyle => assign_some!(
+            s.box_style.font_style,
+            parse::parse_font_style_ctx(v, ctx, limits)
+        ),
         TextAlign => {
             if parse::is_internal_center(v) {
                 let parent = s.parent_box(pool).text_align;
@@ -3065,7 +3107,10 @@ fn apply_rare_or_paint(
             s.rare_mut(pool).max_height,
             parse::parse_length_pct_auto(v, ctx, limits, pool, prop)
         ),
-        AspectRatio => assign_some!(s.rare_mut(pool).aspect_ratio, parse::parse_aspect_ratio(v)),
+        AspectRatio => assign_some!(
+            s.rare_mut(pool).aspect_ratio,
+            parse::parse_aspect_ratio(v, ctx, limits)
+        ),
         ZIndex => {
             if v.trim_ascii().eq_ignore_ascii_case("auto") {
                 s.rare_mut(pool).z_index = None;
@@ -3109,19 +3154,50 @@ fn apply_rare_or_paint(
             s.rare_mut(pool).flex_basis,
             parse::parse_length_pct_auto(v, ctx, limits, pool, prop)
         ),
-        AlignItems => assign_some!(s.rare_mut(pool).align_items, parse::parse_align(v)),
-        AlignSelf => assign_some!(s.rare_mut(pool).align_self, parse::parse_align(v)),
-        AlignContent => assign_some!(s.rare_mut(pool).align_content, parse::parse_align(v)),
-        JustifyContent => assign_some!(s.rare_mut(pool).justify_content, parse::parse_align(v)),
-        JustifyItems => assign_some!(s.rare_mut(pool).justify_items, parse::parse_align(v)),
-        JustifySelf => assign_some!(s.rare_mut(pool).justify_self, parse::parse_align(v)),
+        AlignItems => assign_some!(
+            s.rare_mut(pool).align_items,
+            parse::parse_align_for(prop, v)
+        ),
+        AlignSelf => assign_some!(s.rare_mut(pool).align_self, parse::parse_align_for(prop, v)),
+        AlignContent => assign_some!(
+            s.rare_mut(pool).align_content,
+            parse::parse_align_for(prop, v)
+        ),
+        JustifyContent => assign_some!(
+            s.rare_mut(pool).justify_content,
+            parse::parse_align_for(prop, v)
+        ),
+        JustifyItems => {
+            let value = match parse::parse_align_for(prop, v) {
+                Some(AlignValue::Legacy) => {
+                    let parent = pool
+                        .rare_layout(s.parent_box(pool).rare_layout)
+                        .justify_items;
+                    if matches!(
+                        parent,
+                        AlignValue::LegacyLeft | AlignValue::LegacyRight | AlignValue::LegacyCenter
+                    ) {
+                        parent
+                    } else {
+                        AlignValue::Normal
+                    }
+                }
+                Some(value) => value,
+                None => return false,
+            };
+            set(&mut s.rare_mut(pool).justify_items, value)
+        }
+        JustifySelf => assign_some!(
+            s.rare_mut(pool).justify_self,
+            parse::parse_align_for(prop, v)
+        ),
         RowGap => assign_some!(
             s.rare_mut(pool).row_gap,
-            parse::parse_length_pct(v, ctx, limits, pool, prop)
+            parse::parse_gap(v, ctx, limits, pool, prop)
         ),
         ColumnGap => assign_some!(
             s.rare_mut(pool).column_gap,
-            parse::parse_length_pct(v, ctx, limits, pool, prop)
+            parse::parse_gap(v, ctx, limits, pool, prop)
         ),
         _ => apply_cold_rare_or_paint(s, prop, v, ctx, env, limits, pool),
     }
@@ -3149,40 +3225,34 @@ fn apply_cold_rare_or_paint(
         CaptionSide => assign_some!(s.rare_mut(pool).caption_side, parse::parse_caption_side(v)),
         LetterSpacing => assign_some!(
             s.rare_mut(pool).letter_spacing,
-            parse_spacing(v, ctx, limits)
+            parse_spacing(v, ctx, limits, pool, prop)
         ),
-        WordSpacing => assign_some!(s.rare_mut(pool).word_spacing, parse_spacing(v, ctx, limits)),
+        WordSpacing => assign_some!(
+            s.rare_mut(pool).word_spacing,
+            parse_spacing(v, ctx, limits, pool, prop)
+        ),
         TextIndent => assign_some!(
             s.rare_mut(pool).text_indent,
             parse::parse_length_pct(v, ctx, limits, pool, prop)
         ),
-        TabSize => match v.trim_ascii().parse::<f32>() {
-            Ok(x) if x >= 0.0 && x.is_finite() => {
-                s.rare_mut(pool).tab_size = x;
-                true
-            }
-            _ => false,
-        },
+        TabSize => assign_some!(
+            s.rare_mut(pool).tab_size,
+            parse::parse_tab_size(v, ctx, limits)
+        ),
         ListStyleType => assign_some!(
             s.rare_mut(pool).list_style_type,
             parse::parse_list_style_type(v)
         ),
-        ColumnCount => apply_column_count(s, v, pool),
+        ColumnCount => apply_column_count(s, v, ctx, limits, pool),
         ColumnWidth => apply_column_width(s, v, ctx, limits, pool),
-        Orphans => match v.trim_ascii().parse::<u8>() {
-            Ok(x) if x >= 1 => {
-                s.rare_mut(pool).orphans = x;
-                true
-            }
-            _ => false,
-        },
-        Widows => match v.trim_ascii().parse::<u8>() {
-            Ok(x) if x >= 1 => {
-                s.rare_mut(pool).widows = x;
-                true
-            }
-            _ => false,
-        },
+        Orphans => assign_some!(
+            s.rare_mut(pool).orphans,
+            parse_positive_count(v, ctx, limits, u8::MAX)
+        ),
+        Widows => assign_some!(
+            s.rare_mut(pool).widows,
+            parse_positive_count(v, ctx, limits, u8::MAX)
+        ),
         _ => apply_paint(s, prop, v, ctx, env, limits, pool),
     }
 }
@@ -3254,31 +3324,28 @@ fn apply_paint(
         ),
         BorderTopLeftRadius => assign_some!(
             s.paint_mut(pool).border_radius[0],
-            parse::parse_length_pct(v, ctx, limits, pool, prop)
+            parse::parse_corner_radius(v, ctx, limits, pool, prop)
         ),
         BorderTopRightRadius => assign_some!(
             s.paint_mut(pool).border_radius[1],
-            parse::parse_length_pct(v, ctx, limits, pool, prop)
+            parse::parse_corner_radius(v, ctx, limits, pool, prop)
         ),
         BorderBottomRightRadius => assign_some!(
             s.paint_mut(pool).border_radius[2],
-            parse::parse_length_pct(v, ctx, limits, pool, prop)
+            parse::parse_corner_radius(v, ctx, limits, pool, prop)
         ),
         BorderBottomLeftRadius => assign_some!(
             s.paint_mut(pool).border_radius[3],
-            parse::parse_length_pct(v, ctx, limits, pool, prop)
+            parse::parse_corner_radius(v, ctx, limits, pool, prop)
         ),
         OutlineWidth => assign_some!(
             s.specified_outline_w,
             parse::parse_border_width(v, ctx, limits)
         ),
-        OutlineStyle => match parse::parse_border_style(v).filter(|s| *s != BorderStyle::Hidden) {
-            Some(x) => {
-                s.paint_mut(pool).outline_style = x;
-                true
-            }
-            None => false,
-        },
+        OutlineStyle => assign_some!(
+            s.paint_mut(pool).outline_style,
+            parse::parse_outline_style(v)
+        ),
         OutlineColor => apply_opt_color(&mut s.paint_mut(pool).outline_color, v, env.dark_mode),
         OutlineOffset => assign_some!(
             s.paint_mut(pool).outline_offset,
@@ -3293,6 +3360,13 @@ fn apply_paint(
             v,
             env.dark_mode,
         ),
+        TextDecorationStyle => parse::parse_text_decoration_style(v),
+        TextDecorationThickness => {
+            v.trim_ascii().eq_ignore_ascii_case("from-font")
+                || parse::parse_length_pct_auto(v, ctx, limits, pool, prop).is_some()
+        }
+        ListStylePosition => parse::parse_list_style_position(v),
+        ListStyleImage => parse_background_images(v, ctx, env.dark_mode, limits).is_some(),
         _ => apply_extras(s, prop, v, ctx, env, limits, pool),
     }
 }
@@ -3335,10 +3409,10 @@ fn apply_extras(
         GridTemplateAreas => {
             assign_some!(s.grid_mut(pool).areas, grid::parse_grid_template_areas(v))
         }
-        GridRowStart => set_grid_line(s, pool, v, |g| &mut g.row_start),
-        GridRowEnd => set_grid_line(s, pool, v, |g| &mut g.row_end),
-        GridColumnStart => set_grid_line(s, pool, v, |g| &mut g.col_start),
-        GridColumnEnd => set_grid_line(s, pool, v, |g| &mut g.col_end),
+        GridRowStart => set_grid_line(s, pool, v, ctx, limits, |g| &mut g.row_start),
+        GridRowEnd => set_grid_line(s, pool, v, ctx, limits, |g| &mut g.row_end),
+        GridColumnStart => set_grid_line(s, pool, v, ctx, limits, |g| &mut g.col_start),
+        GridColumnEnd => set_grid_line(s, pool, v, ctx, limits, |g| &mut g.col_end),
         BoxShadow => assign_some!(
             s.effects_mut(pool).box_shadows,
             parse_box_shadows(v, ctx, env.dark_mode, limits)
@@ -3388,25 +3462,18 @@ fn apply_extras(
 }
 
 fn parse_auto_tracks(v: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<Vec<TrackSize>> {
-    match grid::parse_track_list(v, ctx, limits)? {
-        GridTrackList::Tracks(items) => items
-            .into_iter()
-            .map(|item| match item {
-                TrackListItem::Track(size) => Some(size),
-                TrackListItem::Repeat(..) => None,
-            })
-            .collect(),
-        _ => None,
-    }
+    grid::parse_implicit_tracks(v, ctx, limits)
 }
 
 fn set_grid_line(
     s: &mut ApplyState,
     pool: &StylePool,
     v: &str,
+    ctx: &EvalContext,
+    limits: &StyleLimits,
     slot: fn(&mut GridStyle) -> &mut GridLine,
 ) -> bool {
-    match grid::parse_grid_line(v) {
+    match grid::parse_grid_line_with(v, ctx, limits) {
         Some(line) => {
             *slot(s.grid_mut(pool)) = line;
             true
@@ -3426,26 +3493,32 @@ fn apply_opt_color(slot: &mut Option<Rgba8>, v: &str, dark_mode: bool) -> bool {
 }
 
 fn parse_opacity(v: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<f32> {
-    let t = v.trim_ascii();
-    let (raw, scale) = match t.strip_suffix('%') {
-        Some(pct) => (pct.trim_ascii(), 0.01),
-        None => (t, 1.0),
-    };
-    let n = parse::parse_number(raw, ctx, limits)?;
-    if n.is_nan() {
-        return None;
-    }
-    Some((n * scale).clamp(0.0, 1.0))
+    let n = crate::values::calc::eval_number_or_percentage(v, ctx, limits)?;
+    Some((n as f32).clamp(0.0, 1.0))
 }
 
-fn parse_spacing(v: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<f32> {
+fn parse_spacing(
+    v: &str,
+    ctx: &EvalContext,
+    limits: &StyleLimits,
+    pool: &mut StylePool,
+    prop: PropertyId,
+) -> Option<LengthPct> {
     if v.trim_ascii().eq_ignore_ascii_case("normal") {
-        return Some(0.0);
+        return Some(LengthPct::Px(0.0));
     }
-    match parse_length_or_pct(v, ctx, limits)? {
-        ResolvedLengthPct::Px(px) => Some(px),
-        _ => None,
+    parse::parse_length_pct(v, ctx, limits, pool, prop)
+}
+
+fn parse_positive_count(v: &str, ctx: &EvalContext, limits: &StyleLimits, max: u8) -> Option<u8> {
+    let trimmed = v.trim_ascii();
+    if !trimmed.contains('(') {
+        let n = trimmed.parse::<u32>().ok()?;
+        return (1..=u32::from(max)).contains(&n).then_some(n as u8);
     }
+    let num = crate::values::calc::eval_number(trimmed, ctx, limits)?;
+    let clamped = num.clamp(1.0, f64::from(max));
+    Some((clamped + 0.5).floor().clamp(1.0, f64::from(max)) as u8)
 }
 
 fn apply_border_spacing(
@@ -3476,20 +3549,35 @@ fn apply_border_spacing(
     true
 }
 
-fn apply_column_count(s: &mut ApplyState, v: &str, pool: &StylePool) -> bool {
+fn apply_column_count(
+    s: &mut ApplyState,
+    v: &str,
+    ctx: &EvalContext,
+    limits: &StyleLimits,
+    pool: &StylePool,
+) -> bool {
     let t = v.trim_ascii();
     if t.eq_ignore_ascii_case("auto") {
         s.rare_mut(pool).column_count = 0;
-        true
-    } else if let Ok(n) = t.parse::<u16>() {
-        if n >= 1 {
-            s.rare_mut(pool).column_count = n;
-            true
-        } else {
-            false
-        }
+        return true;
+    }
+    let max = u16::MAX;
+    let n = if !t.contains('(') {
+        t.parse::<u32>()
+            .ok()
+            .filter(|n| (1..=u32::from(max)).contains(n))
     } else {
-        false
+        crate::values::calc::eval_number(t, ctx, limits).map(|num| {
+            let clamped = num.clamp(1.0, f64::from(max));
+            (clamped + 0.5).floor().clamp(1.0, f64::from(max)) as u32
+        })
+    };
+    match n {
+        Some(n) => {
+            s.rare_mut(pool).column_count = n as u16;
+            true
+        }
+        None => false,
     }
 }
 
@@ -3511,6 +3599,28 @@ fn apply_column_width(
     }
 }
 
+struct AcceptScratch {
+    pool: StylePool,
+    cold: ColdApplyState,
+}
+
+thread_local! {
+    static ACCEPT_SCRATCH: RefCell<Option<Box<AcceptScratch>>> = const { RefCell::new(None) };
+}
+
+fn rejects_percent(prop: PropertyId) -> bool {
+    matches!(
+        prop,
+        PropertyId::BorderTopWidth
+            | PropertyId::BorderRightWidth
+            | PropertyId::BorderBottomWidth
+            | PropertyId::BorderLeftWidth
+            | PropertyId::OutlineWidth
+            | PropertyId::BorderSpacing
+            | PropertyId::ColumnWidth
+            | PropertyId::OutlineOffset
+    )
+}
 /// Answer whether a longhand accepts a value through its real parser.
 pub(crate) fn longhand_accepts(prop: PropertyId, value: &str, limits: &StyleLimits) -> bool {
     let trimmed = value.trim_ascii();
@@ -3525,9 +3635,29 @@ pub(crate) fn longhand_accepts(prop: PropertyId, value: &str, limits: &StyleLimi
         crate::computed::WritingMode::HorizontalTb,
         crate::computed::Direction::Ltr,
     );
+    let compiled = crate::cascade::rule_index::compile_value(physical, trimmed);
+    let needs_raw = match compiled {
+        CompiledValue::Wide(_) => return true,
+        CompiledValue::Raw | CompiledValue::RawNoVar => true,
+        CompiledValue::Pct(_) if rejects_percent(physical) => return false,
+        CompiledValue::BorderStyle(BorderStyle::Hidden) if physical == PropertyId::OutlineStyle => {
+            return false;
+        }
+        CompiledValue::MinContent | CompiledValue::MaxContent | CompiledValue::FitContent
+            if physical == PropertyId::ColumnWidth =>
+        {
+            return false;
+        }
+        _ => false,
+    };
+    if !needs_raw {
+        return true;
+    }
     let env = ResolveEnv {
         viewport_width: 1280.0,
         viewport_height: 720.0,
+        container_width: 1280.0,
+        container_height: 720.0,
         dark_mode: false,
         root_font_size: 16.0,
         ch_ratio: 0.5,
@@ -3535,24 +3665,28 @@ pub(crate) fn longhand_accepts(prop: PropertyId, value: &str, limits: &StyleLimi
         ic_ratio: 1.0,
         cap_ratio: 0.7,
     };
-    let compiled = crate::cascade::rule_index::compile_value(physical, trimmed);
-    let mut pool = StylePool::new();
-    let mut cold = ColdApplyState::default();
-    let mut state = ApplyState::new(StyleId::INITIAL, false, &pool, &mut cold);
-    if !matches!(
-        compiled,
-        CompiledValue::Raw | CompiledValue::RawNoVar | CompiledValue::Wide(_)
-    ) && apply_compiled(&mut state, physical, compiled, env, &mut pool)
-    {
-        return true;
-    }
-    let ctx = state.eval_ctx(state.box_style.font_size, env);
-    if is_early_prop(physical)
-        && apply_early_resolved(&mut state, physical, trimmed, &ctx, limits, &mut pool)
-    {
-        return true;
-    }
-    apply_one(&mut state, physical, trimmed, &ctx, env, limits, &mut pool)
+    ACCEPT_SCRATCH.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let scratch = slot.get_or_insert_with(|| {
+            Box::new(AcceptScratch {
+                pool: StylePool::new(),
+                cold: ColdApplyState::default(),
+            })
+        });
+        if scratch.pool.interned_count() > 1024 {
+            scratch.pool = StylePool::new();
+            scratch.cold = ColdApplyState::default();
+        }
+        let AcceptScratch { pool, cold } = scratch.as_mut();
+        let mut state = ApplyState::new(StyleId::INITIAL, false, pool, cold);
+        let ctx = state.eval_ctx(state.box_style.font_size, env);
+        if is_early_prop(physical)
+            && apply_early_resolved(&mut state, physical, trimmed, &ctx, limits, pool)
+        {
+            return true;
+        }
+        apply_one(&mut state, physical, trimmed, &ctx, env, limits, pool)
+    })
 }
 
 #[cfg(test)]
@@ -4380,5 +4514,46 @@ mod tests {
             styles.pool.paint(b.paint).color,
             Rgba8::rgba(128, 0, 0, 255)
         );
+    }
+
+    #[test]
+    fn longhand_accepts_uses_the_real_parsers() {
+        let limits = StyleLimits::default();
+        assert!(longhand_accepts(PropertyId::Width, "inherit", &limits));
+        assert!(longhand_accepts(PropertyId::Width, "var(--w)", &limits));
+        assert!(longhand_accepts(
+            PropertyId::Width,
+            "calc(10px + 5%)",
+            &limits
+        ));
+        assert!(!longhand_accepts(PropertyId::Width, "10nope", &limits));
+        assert!(longhand_accepts(
+            PropertyId::FontStyle,
+            "oblique 10deg",
+            &limits
+        ));
+        assert!(!longhand_accepts(
+            PropertyId::FontStyle,
+            "oblique 100deg",
+            &limits
+        ));
+        assert!(longhand_accepts(
+            PropertyId::JustifyItems,
+            "legacy left",
+            &limits
+        ));
+        assert!(!longhand_accepts(PropertyId::JustifyItems, "auto", &limits));
+        assert!(longhand_accepts(
+            PropertyId::FlexWrap,
+            "wrap balance",
+            &limits
+        ));
+        assert!(longhand_accepts(PropertyId::RowGap, "normal", &limits));
+        assert!(longhand_accepts(PropertyId::OutlineStyle, "auto", &limits));
+        assert!(longhand_accepts(
+            PropertyId::TabSize,
+            "calc(10px + 0.5em)",
+            &limits
+        ));
     }
 }

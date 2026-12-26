@@ -6,14 +6,16 @@ use std::fmt::Debug;
 
 use rustc_hash::FxHashMap;
 use sand::cascade::DocumentStyles;
-use sand::computed::bg_filters::{ClipPathSpec, FilterOp};
+use sand::computed::bg_filters::FilterOp;
+use sand::computed::shapes::ClipPathSpec;
 use sand::computed::grid::{
     GridLine as SLine, GridStyle, GridTrackBreadth, GridTrackList as STrackList,
     TrackListItem as STrackItem, TrackRepeatCount as STrackCount, TrackSize as STrack,
 };
 use sand::computed::shadows_transforms::TransformOp;
 use sand::computed::{
-    ComputedBox, EffectsStyle, LengthPct, LengthPctAuto, PaintStyle, RareLayout, StylePool,
+    AlignValue, ComputedBox, EffectsStyle, FontStyle, GapValue, LengthPct, LengthPctAuto,
+    PaintStyle, RareLayout, StylePool, TabSize,
 };
 use style::properties::ComputedValues;
 use style::typed_om::{MathValue, NumericValue, ToTyped, TypedValue};
@@ -169,7 +171,7 @@ fn compare_element(
     num(c, "font-size", p, stylo_font_size(cv), b.font_size, 0.01);
     num(c, "font-weight", p, w.font_weight, b.font_weight, 0.01);
     let wave_fs = wave_font_style(&w);
-    let sand_fs = format!("{:?}", b.font_style);
+    let sand_fs = sand_font_style(b.font_style);
     txt(c, "font-style", p, &wave_fs, &sand_fs);
     opt(c, "line-height", p, w.line_height, b.line_height_px());
     dbg(c, "text-align", p, &w.text_align, &b.text_align);
@@ -190,7 +192,13 @@ fn compare_element(
     let wd = &wr.flex_direction;
     let sd = &r.flex_direction;
     dbg(c, "flex-direction", p, wd, sd);
-    dbg(c, "flex-wrap", p, &wr.flex_wrap, &r.flex_wrap);
+    dbg(
+        c,
+        "flex-wrap",
+        p,
+        &wr.flex_wrap,
+        &sand_flex_wrap_for_diff(r.flex_wrap),
+    );
     num(c, "flex-grow", p, wr.flex_grow, r.flex_grow, 0.005);
     num(c, "flex-shrink", p, wr.flex_shrink, r.flex_shrink, 0.005);
     let wo = wr.order.to_string();
@@ -260,29 +268,43 @@ fn compare_flex(c: &mut Collector, p: &str, w: &BoxStyle, s: &Sand) {
         &w.justify_content(),
         &r.justify_content,
     );
-    dbg(c, "justify-items", p, &w.justify_items(), &r.justify_items);
+    dbg(
+        c,
+        "justify-items",
+        p,
+        &w.justify_items(),
+        &sand_align_for_diff(r.justify_items),
+    );
     dbg(c, "justify-self", p, &w.justify_self(), &r.justify_self);
-    len(c, "row-gap", p, wl(w.row_gap()), sl(r.row_gap, pool));
+    len(c, "row-gap", p, wl(w.row_gap()), sgap(r.row_gap, pool));
     len(
         c,
         "column-gap",
         p,
         wl(w.column_gap()),
-        sl(r.column_gap, pool),
+        sgap(r.column_gap, pool),
     );
 }
 
 fn compare_text(c: &mut Collector, p: &str, w: &BoxStyle, s: &Sand) {
     let r = s.1;
+    let font_size = s.0.font_size;
     num(
         c,
         "letter-spacing",
         p,
         w.letter_spacing(),
-        r.letter_spacing,
+        resolve_lp_px(r.letter_spacing, font_size, s.5),
         0.01,
     );
-    num(c, "word-spacing", p, w.word_spacing(), r.word_spacing, 0.01);
+    num(
+        c,
+        "word-spacing",
+        p,
+        w.word_spacing(),
+        resolve_lp_px(r.word_spacing, font_size, s.5),
+        0.01,
+    );
     len(
         c,
         "text-indent",
@@ -290,7 +312,14 @@ fn compare_text(c: &mut Collector, p: &str, w: &BoxStyle, s: &Sand) {
         wl(w.text_indent()),
         sl(r.text_indent, s.5),
     );
-    num(c, "tab-size", p, w.tab_size(), r.tab_size, 0.01);
+    num(
+        c,
+        "tab-size",
+        p,
+        w.tab_size(),
+        sand_tab_size(r.tab_size),
+        0.01,
+    );
     let sand_wb = if s.0.word_break == sand::computed::WordBreak::BreakWord {
         sand::computed::WordBreak::Normal
     } else {
@@ -527,6 +556,9 @@ fn sand_breadth(b: &GridTrackBreadth) -> String {
         GridTrackBreadth::MaxContent => "max-content".to_owned(),
         GridTrackBreadth::Px(v) => format!("{}px", fmt_track_px(*v)),
         GridTrackBreadth::Pct(v) => format!("{}%", fmt_num(*v)),
+        GridTrackBreadth::Calc(px, pct) => {
+            format!("calc({}px + {}%)", fmt_track_px(*px), fmt_num(*pct))
+        }
         GridTrackBreadth::Fr(v) => format!("{}fr", fmt_num(*v)),
     }
 }
@@ -680,6 +712,46 @@ fn compare_transform(
             let d = pf.infinity_or(|l| l.px());
             num(c, "transform-perspective", p, d, *dist, 0.02);
         }
+        (TransformOperation::TranslateZ(z), TransformOp::TranslateZ(az)) => {
+            num(c, "transform-z", p, z.px(), *az, 0.02);
+        }
+        (TransformOperation::Translate3D(x, y, z), TransformOp::Translate3D(ax, ay, az)) => {
+            compare_lp(c, "transform-x", p, x, *ax, pool);
+            compare_lp(c, "transform-y", p, y, *ay, pool);
+            num(c, "transform-z", p, z.px(), *az, 0.02);
+        }
+        (TransformOperation::ScaleZ(z), TransformOp::ScaleZ(az)) => {
+            num(c, "transform-z", p, *z, *az, 0.02);
+        }
+        (TransformOperation::Scale3D(x, y, z), TransformOp::Scale3D(ax, ay, az)) => {
+            num(c, "transform-x", p, *x, *ax, 0.02);
+            num(c, "transform-y", p, *y, *ay, 0.02);
+            num(c, "transform-z", p, *z, *az, 0.02);
+        }
+        (TransformOperation::RotateX(a), TransformOp::RotateX(d)) => {
+            num(c, "transform-angle", p, a.degrees(), *d, 0.02);
+        }
+        (TransformOperation::RotateY(a), TransformOp::RotateY(d)) => {
+            num(c, "transform-angle", p, a.degrees(), *d, 0.02);
+        }
+        (TransformOperation::RotateZ(a), TransformOp::RotateZ(d)) => {
+            num(c, "transform-angle", p, a.degrees(), *d, 0.02);
+        }
+        (TransformOperation::Rotate3D(x, y, z, a), TransformOp::Rotate3D(ax, ay, az, d)) => {
+            num(c, "transform-x", p, *x, *ax, 0.02);
+            num(c, "transform-y", p, *y, *ay, 0.02);
+            num(c, "transform-z", p, *z, *az, 0.02);
+            num(c, "transform-angle", p, a.degrees(), *d, 0.02);
+        }
+        (TransformOperation::Matrix3D(m), TransformOp::Matrix3D(am)) => {
+            let wm = [
+                m.m11, m.m12, m.m13, m.m14, m.m21, m.m22, m.m23, m.m24, m.m31, m.m32, m.m33, m.m34,
+                m.m41, m.m42, m.m43, m.m44,
+            ];
+            for i in 0..16 {
+                num(c, "transform-matrix", p, wm[i], am[i], 0.02);
+            }
+        }
         _ => {
             let we = format!("{:?}", e);
             let ae = format!("{:?}", a);
@@ -718,6 +790,13 @@ fn stylo_lp(value: &LengthPercentage) -> Len {
     let Some(TypedValue::Numeric(numeric)) = value.to_typed_value() else {
         return Len::BAD;
     };
+    if let NumericValue::Unit(unit) = &numeric {
+        return match unit.unit_str() {
+            "px" => Len::simple(1, unit.value, 0.0),
+            "percent" => Len::simple(2, unit.value, 0.0),
+            _ => Len::BAD,
+        };
+    }
     match calc_numeric(&numeric) {
         Some((px, 0.0)) => Len::simple(1, px, 0.0),
         Some((0.0, pct)) => Len::simple(2, pct, 0.0),
@@ -817,6 +896,17 @@ fn compare_filter(
                 sand_color(*color, sand_current),
             );
         }
+        (Filter::Url(u), FilterOp::Url(v)) => {
+            let quote =
+                |s: &str| format!("url(\"{}\")", s.replace('\\', "\\\\").replace('"', "\\\""));
+            let expected = match u {
+                style::url::ComputedUrl::Valid(url) => quote(url.as_str()),
+                style::url::ComputedUrl::Fragment(_, original) => quote(original),
+                style::url::ComputedUrl::Invalid(invalid) => quote(invalid),
+            };
+            let actual = quote(v);
+            txt(c, "filter-url", p, &expected, &actual);
+        }
         _ => {
             let we = format!("{:?}", e);
             let ae = format!("{:?}", a);
@@ -841,20 +931,68 @@ fn stylo_clip_kind(cv: &ComputedValues) -> &'static str {
 
 fn sand_clip_kind(spec: Option<&ClipPathSpec>) -> &'static str {
     match spec {
-        None | Some(ClipPathSpec::None) => "none",
-        Some(ClipPathSpec::Inset { .. } | ClipPathSpec::Rect { .. }) => "inset",
+        None | Some(ClipPathSpec::None | ClipPathSpec::Url(_)) => "none",
+        Some(ClipPathSpec::Inset { .. }) => "inset",
         Some(ClipPathSpec::Circle { .. }) => "circle",
         Some(ClipPathSpec::Ellipse { .. }) => "ellipse",
         Some(ClipPathSpec::Polygon { .. }) => "polygon",
+        Some(ClipPathSpec::Box(_)) => "box",
+        Some(ClipPathSpec::Path { .. } | ClipPathSpec::Shape { .. }) => "other",
     }
 }
 
 fn wave_font_style(w: &BoxStyle) -> String {
-    let raw = format!("{:?}", w.font_style);
-    if raw.starts_with("Oblique") {
-        return "Oblique".to_owned();
+    format!("{:?}", w.font_style)
+}
+
+fn sand_font_style(style: FontStyle) -> String {
+    match style.as_str() {
+        "normal" => "Normal".to_owned(),
+        "italic" => "Italic".to_owned(),
+        _ => format!("Oblique({:?})", style.degrees()),
     }
-    raw
+}
+
+fn sand_flex_wrap_for_diff(value: sand::computed::FlexWrap) -> sand::computed::FlexWrap {
+    use sand::computed::FlexWrap;
+    match value {
+        FlexWrap::Balance => FlexWrap::NoWrap,
+        FlexWrap::WrapReverseBalance => FlexWrap::WrapReverse,
+        other => other,
+    }
+}
+
+fn sand_align_for_diff(value: AlignValue) -> AlignValue {
+    match value {
+        AlignValue::Legacy => AlignValue::Normal,
+        AlignValue::LegacyLeft => AlignValue::Left,
+        AlignValue::LegacyRight => AlignValue::Right,
+        AlignValue::LegacyCenter => AlignValue::Center,
+        other => other,
+    }
+}
+
+fn sgap(value: GapValue, pool: &StylePool) -> Len {
+    match value {
+        GapValue::Normal => Len::simple(1, 0.0, 0.0),
+        GapValue::Length(lp) => sl(lp, pool),
+    }
+}
+
+fn sand_tab_size(value: TabSize) -> f32 {
+    match value {
+        TabSize::Number(n) => n,
+        TabSize::Length(px) => px,
+    }
+}
+
+fn resolve_lp_px(value: LengthPct, basis: f32, pool: &StylePool) -> f32 {
+    match value {
+        LengthPct::Px(px) => px,
+        LengthPct::Pct(pct) => basis * pct / 100.0,
+        LengthPct::Calc { px, pct } => px + basis * pct / 100.0,
+        LengthPct::Expr(id) => pool.resolve_calc_expr(id, basis),
+    }
 }
 
 fn element_path(doc: &Document, node: wave_dom::NodeId) -> String {

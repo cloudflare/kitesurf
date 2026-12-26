@@ -577,7 +577,7 @@ fn parse_node<'a>(
             ) {
                 return None;
             }
-            let degrees = eval_angle(component.text(), ctx.eval, ctx.limits)?;
+            let degrees = eval_angle(component.text(), ctx.eval, ctx.limits)? as f32;
             Some(Some(ExtValue::Angle(degrees)))
         }
         Syntax::Time { min } => {

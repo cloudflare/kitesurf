@@ -55,6 +55,12 @@ pub enum LengthUnit {
     Cap,
     Lh,
     Rlh,
+    Cqw,
+    Cqh,
+    Cqi,
+    Cqb,
+    Cqmin,
+    Cqmax,
 }
 
 /// Metrics used to resolve relative lengths.
@@ -65,6 +71,8 @@ pub struct EvalContext {
     pub root_line_height: f32,
     pub viewport_width: f32,
     pub viewport_height: f32,
+    pub container_width: f32,
+    pub container_height: f32,
     pub line_height: f32,
     pub ch_ratio: f32,
     pub ex_ratio: f32,
@@ -80,6 +88,8 @@ impl Default for EvalContext {
             root_line_height: 19.2,
             viewport_width: 1280.0,
             viewport_height: 720.0,
+            container_width: 1280.0,
+            container_height: 720.0,
             line_height: 19.2,
             ch_ratio: 0.5,
             ex_ratio: 0.5,
@@ -236,7 +246,8 @@ pub fn parse_length_or_pct_tree(
     let mut expr = trimmed;
     loop {
         if let Some(raw) = expr.strip_suffix('%') {
-            if let Ok(pct) = raw.parse::<f32>() {
+            if let Some(pct) = parse_css_number(raw.trim_ascii()) {
+                let pct = pct as f32;
                 if pct.is_finite() {
                     return Some(CalcLength::Pct(pct));
                 }
@@ -257,30 +268,67 @@ pub fn parse_length_or_pct_tree(
 
 /// Evaluate a math expression, keeping undecided min()/max() as a tree.
 pub fn eval_calc_tree(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<CalcLength> {
-    into_calc_length(eval_quantity(input, ctx, limits)?)
+    let trimmed = input.trim_ascii();
+    let value = eval_quantity(trimmed, ctx, limits)?;
+    let plain_calc = trimmed
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("calc("));
+    if plain_calc && matches!(value, Quantity::Num(_)) {
+        return None;
+    }
+    into_calc_length(value)
+}
+
+fn normalize_number(v: f64) -> f64 {
+    let v = if v.is_nan() { 0.0 } else { v };
+    v.clamp(f64::from(f32::MIN), f64::from(f32::MAX))
+}
+fn is_math_function(input: &str) -> bool {
+    input
+        .split_once('(')
+        .is_some_and(|(name, _)| parse_func_name(name.trim_ascii()).is_some())
+}
+
+pub(crate) fn parse_css_number(text: &str) -> Option<f64> {
+    let (num, after) = split_number_unit(text)?;
+    (after.is_empty() && num.is_finite()).then_some(num)
 }
 
 /// Evaluate a math expression to a finite number, accepting plain numeric input.
 /// Refuses any expression that carries a unit.
 pub fn eval_number(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<f64> {
     let trimmed = input.trim_ascii();
-    if let Ok(num) = trimmed.parse::<f64>() {
-        if num.is_finite() {
-            return Some(num);
-        }
+    if let Some(num) = parse_css_number(trimmed) {
+        return Some(num);
+    }
+    if !is_math_function(trimmed) {
+        return None;
     }
     match eval_quantity(trimmed, ctx, limits)? {
-        Quantity::Num(n) if n.is_finite() => Some(n),
+        Quantity::Num(n) => Some(normalize_number(n)),
         _ => None,
     }
 }
 
-/// Evaluate an <angle> expression to degrees; refuses numbers and other units.
-pub fn eval_angle(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<f32> {
-    match eval_quantity(input.trim_ascii(), ctx, limits)? {
-        Quantity::Angle(degrees) if degrees.is_finite() => {
-            let value = degrees as f32;
-            value.is_finite().then_some(value)
+pub fn eval_number_or_percentage(
+    input: &str,
+    ctx: &EvalContext,
+    limits: &StyleLimits,
+) -> Option<f64> {
+    let trimmed = input.trim_ascii();
+    if let Some(raw) = trimmed.strip_suffix('%') {
+        return parse_css_number(raw.trim_ascii()).map(|pct| normalize_number(pct / 100.0));
+    }
+    if let Some(num) = parse_css_number(trimmed) {
+        return Some(num);
+    }
+    if !is_math_function(trimmed) {
+        return None;
+    }
+    match eval_quantity(trimmed, ctx, limits)? {
+        Quantity::Num(n) => Some(normalize_number(n)),
+        Quantity::Len { px, pct } if px == 0.0 && !pct.is_nan() => {
+            Some(normalize_number(pct / 100.0))
         }
         _ => None,
     }
@@ -289,14 +337,25 @@ pub fn eval_angle(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> Optio
 /// Evaluate a <time> expression to seconds; refuses numbers and other units.
 pub fn eval_time(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<f32> {
     match eval_quantity(input.trim_ascii(), ctx, limits)? {
-        Quantity::Time(seconds) if seconds.is_finite() => {
-            let value = seconds as f32;
-            value.is_finite().then_some(value)
-        }
+        Quantity::Time(seconds) => Some(normalize_number(seconds) as f32),
         _ => None,
     }
 }
 
+pub(crate) fn eval_number_constant(input: &str, limits: &StyleLimits) -> Option<f64> {
+    let trimmed = input.trim_ascii();
+    if !is_math_function(trimmed) {
+        return None;
+    }
+    let toks = lex(trimmed, limits)?;
+    if toks.iter().any(|tok| {
+        matches!(tok, Tok::Num(_, Some(_)) | Tok::Pct(_))
+            || matches!(tok, Tok::Kw(name) if *name == "size")
+    }) {
+        return None;
+    }
+    eval_number(trimmed, &EvalContext::default(), limits)
+}
 fn parse_simple_token(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<Quantity> {
     if limits.max_calc_nodes == 0 || input.is_empty() {
         return None;
@@ -306,10 +365,15 @@ fn parse_simple_token(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> O
         return finite_num(num);
     }
     if after == "%" {
-        return Some(Quantity::Len { px: 0.0, pct: num });
+        return (num as f32)
+            .is_finite()
+            .then_some(Quantity::Len { px: 0.0, pct: num });
     }
     let unit = parse_unit(after)?;
-    finite_len(num * unit_px(unit, ctx), 0.0)
+    let px = num * unit_px(unit, ctx);
+    (px as f32)
+        .is_finite()
+        .then_some(Quantity::Len { px, pct: 0.0 })
 }
 
 fn eval_quantity(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<Quantity> {
@@ -328,6 +392,7 @@ fn eval_quantity(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option
         max_depth,
         ctx,
         size_basis: None,
+        calc_size_allowed: single_calc_size(&toks),
     };
     let value = parser.parse_bp(0, 0)?;
     (parser.pos == toks.len()).then_some(())?;
@@ -337,7 +402,7 @@ fn eval_quantity(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option
     Some(value)
 }
 
-const UNIT_NAMES: [(&str, LengthUnit); 25] = [
+const UNIT_NAMES: [(&str, LengthUnit); 31] = [
     ("px", Px),
     ("em", Em),
     ("rem", Rem),
@@ -363,6 +428,12 @@ const UNIT_NAMES: [(&str, LengthUnit); 25] = [
     ("cap", Cap),
     ("lh", Lh),
     ("rlh", Rlh),
+    ("cqw", Cqw),
+    ("cqh", Cqh),
+    ("cqi", Cqi),
+    ("cqb", Cqb),
+    ("cqmin", Cqmin),
+    ("cqmax", Cqmax),
 ];
 
 fn parse_unit(unit: &str) -> Option<LengthUnit> {
@@ -374,6 +445,8 @@ fn parse_unit(unit: &str) -> Option<LengthUnit> {
 fn unit_px(unit: LengthUnit, ctx: &EvalContext) -> f64 {
     let vw = f64::from(ctx.viewport_width) / 100.0;
     let vh = f64::from(ctx.viewport_height) / 100.0;
+    let cqw = f64::from(ctx.container_width) / 100.0;
+    let cqh = f64::from(ctx.container_height) / 100.0;
     let font = f64::from(ctx.font_size);
     match unit {
         Px => 1.0,
@@ -395,6 +468,10 @@ fn unit_px(unit: LengthUnit, ctx: &EvalContext) -> f64 {
         Cap => font * f64::from(ctx.cap_ratio),
         Lh => f64::from(ctx.line_height),
         Rlh => f64::from(ctx.root_line_height),
+        Cqw | Cqi => cqw,
+        Cqh | Cqb => cqh,
+        Cqmin => cqw.min(cqh),
+        Cqmax => cqw.max(cqh),
     }
 }
 
@@ -435,11 +512,13 @@ fn parse_time(unit: &str) -> Option<f64> {
 }
 
 #[rustfmt::skip]
-const KEYWORDS: [(&str, Tok); 11] = [
+const KEYWORDS: [(&str, Tok); 15] = [
     ("pi", Tok::Num(std::f64::consts::PI, None)), ("e", Tok::Num(std::f64::consts::E, None)),
+    ("nan", Tok::Num(f64::NAN, None)), ("infinity", Tok::Num(f64::INFINITY, None)),
     ("nearest", Tok::Kw("nearest")), ("up", Tok::Kw("up")), ("down", Tok::Kw("down")),
     ("to-zero", Tok::Kw("to-zero")), ("auto", Tok::Kw("auto")), ("fit-content", Tok::Kw("fit-content")),
-    ("min-content", Tok::Kw("min-content")), ("max-content", Tok::Kw("max-content")), ("size", Tok::Kw("size")),
+    ("min-content", Tok::Kw("min-content")), ("max-content", Tok::Kw("max-content")),
+    ("size", Tok::Kw("size")), ("none", Tok::Kw("none")), ("stretch", Tok::Kw("stretch")),
 ];
 
 fn parse_keyword_tok(name: &str) -> Option<Tok> {
@@ -477,9 +556,13 @@ fn split_number_unit(s: &str) -> Option<(f64, &str)> {
     }
     if i < bytes.len() && bytes[i] == b'.' {
         i += 1;
+        let frac_start = i;
         while i < bytes.len() && bytes[i].is_ascii_digit() {
             i += 1;
             digits += 1;
+        }
+        if i == frac_start {
+            return None;
         }
     }
     if digits == 0 {
@@ -512,6 +595,11 @@ fn lex(input: &str, limits: &StyleLimits) -> Option<SmallVec<[Tok; 8]>> {
         let c = bytes[i];
         if c.is_ascii_whitespace() {
             i += 1;
+            continue;
+        }
+        if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let rest = input.get(i + 2..)?;
+            i = rest.find("*/").map_or(bytes.len(), |end| i + 2 + end + 2);
             continue;
         }
         if toks.len() > limits.max_tokens {
@@ -586,22 +674,26 @@ impl Quantity {
             Self::Num(_) | Self::Angle(_) | Self::Time(_) | Self::Len { .. } => 0,
         }
     }
+
+    fn is_nan(&self) -> bool {
+        match self {
+            Self::Num(v) | Self::Angle(v) | Self::Time(v) => v.is_nan(),
+            Self::Len { px, pct } => px.is_nan() || pct.is_nan(),
+            Self::Expr(_) => false,
+        }
+    }
 }
 
 fn finite_num(v: f64) -> Option<Quantity> {
-    v.is_finite().then_some(Quantity::Num(v))
-}
-
-fn finite_angle(v: f64) -> Option<Quantity> {
-    v.is_finite().then_some(Quantity::Angle(v))
+    Some(Quantity::Num(v))
 }
 
 fn finite_time(v: f64) -> Option<Quantity> {
-    v.is_finite().then_some(Quantity::Time(v))
+    Some(Quantity::Time(v))
 }
 
 fn finite_len(px: f64, pct: f64) -> Option<Quantity> {
-    (px.is_finite() && pct.is_finite()).then_some(Quantity::Len { px, pct })
+    Some(Quantity::Len { px, pct })
 }
 
 fn canon(value: f32) -> f32 {
@@ -612,11 +704,15 @@ fn canon(value: f32) -> f32 {
     }
 }
 
+fn clamp_f32(value: f64) -> f32 {
+    let value = if value.is_nan() { 0.0 } else { value };
+    canon(value.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32)
+}
+
 fn linear_node(px: f64, pct: f64) -> Option<CalcNode> {
-    let (px, pct) = (px as f32, pct as f32);
-    (px.is_finite() && pct.is_finite()).then_some(CalcNode::Linear {
-        px: canon(px),
-        pct: canon(pct),
+    Some(CalcNode::Linear {
+        px: clamp_f32(px),
+        pct: clamp_f32(pct),
     })
 }
 
@@ -712,19 +808,13 @@ fn neg_node(node: CalcNode) -> Option<CalcNode> {
 }
 
 fn scale_node(node: CalcNode, factor: f64) -> Option<Quantity> {
-    if !factor.is_finite() {
-        return None;
-    }
     if factor == 0.0 {
         return finite_len(0.0, 0.0);
     }
     if factor == 1.0 {
         return quantity_from_node(node);
     }
-    let factor_f32 = factor as f32;
-    if !factor_f32.is_finite() {
-        return None;
-    }
+    let factor_f32 = clamp_f32(factor);
     match node {
         CalcNode::Linear { px, pct } => finite_len(f64::from(px) * factor, f64::from(pct) * factor),
         CalcNode::Scale {
@@ -732,7 +822,7 @@ fn scale_node(node: CalcNode, factor: f64) -> Option<Quantity> {
             child,
         } => scale_node(*child, f64::from(inner) * factor),
         other => Some(Quantity::Expr(Box::new(CalcNode::Scale {
-            factor: canon(factor_f32),
+            factor: factor_f32,
             child: Box::new(other),
         }))),
     }
@@ -741,7 +831,7 @@ fn scale_node(node: CalcNode, factor: f64) -> Option<Quantity> {
 fn neg(q: Quantity) -> Option<Quantity> {
     match q {
         Quantity::Num(v) => finite_num(-v),
-        Quantity::Angle(v) => finite_angle(-v),
+        Quantity::Angle(v) => Some(Quantity::Angle(-v)),
         Quantity::Time(v) => finite_time(-v),
         Quantity::Len { px, pct } => finite_len(-px, -pct),
         Quantity::Expr(node) => quantity_from_node(neg_node(*node)?),
@@ -751,29 +841,44 @@ fn neg(q: Quantity) -> Option<Quantity> {
 fn apply(op: u8, a: Quantity, b: Quantity) -> Option<Quantity> {
     match (op, a, b) {
         (b'+', Quantity::Num(x), Quantity::Num(y)) => finite_num(x + y),
-        (b'+', Quantity::Angle(x), Quantity::Angle(y)) => finite_angle(x + y),
+        (b'+', Quantity::Angle(x), Quantity::Angle(y)) => Some(Quantity::Angle(x + y)),
         (b'+', Quantity::Time(x), Quantity::Time(y)) => finite_time(x + y),
         (b'+', Quantity::Len { px: p1, pct: q1 }, Quantity::Len { px: p2, pct: q2 }) => {
             finite_len(p1 + p2, q1 + q2)
         }
         (b'-', Quantity::Num(x), Quantity::Num(y)) => finite_num(x - y),
-        (b'-', Quantity::Angle(x), Quantity::Angle(y)) => finite_angle(x - y),
+        (b'-', Quantity::Angle(x), Quantity::Angle(y)) => Some(Quantity::Angle(x - y)),
         (b'-', Quantity::Time(x), Quantity::Time(y)) => finite_time(x - y),
         (b'-', Quantity::Len { px: p1, pct: q1 }, Quantity::Len { px: p2, pct: q2 }) => {
             finite_len(p1 - p2, q1 - q2)
         }
         (b'*', Quantity::Num(x), Quantity::Num(y)) => finite_num(x * y),
-        (b'*', Quantity::Angle(x), Quantity::Num(n))
-        | (b'*', Quantity::Num(n), Quantity::Angle(x)) => finite_angle(x * n),
+        (b'*', Quantity::Angle(a), Quantity::Num(n))
+        | (b'*', Quantity::Num(n), Quantity::Angle(a)) => Some(Quantity::Angle(a * n)),
         (b'*', Quantity::Time(x), Quantity::Num(n))
         | (b'*', Quantity::Num(n), Quantity::Time(x)) => finite_time(x * n),
         (b'*', Quantity::Len { px, pct }, Quantity::Num(n))
-        | (b'*', Quantity::Num(n), Quantity::Len { px, pct }) => finite_len(px * n, pct * n),
-        (b'/', Quantity::Num(x), Quantity::Num(y)) if y != 0.0 => finite_num(x / y),
-        (b'/', Quantity::Angle(x), Quantity::Num(y)) if y != 0.0 => finite_angle(x / y),
-        (b'/', Quantity::Time(x), Quantity::Num(y)) if y != 0.0 => finite_time(x / y),
-        (b'/', Quantity::Len { px, pct }, Quantity::Num(y)) if y != 0.0 => {
-            finite_len(px / y, pct / y)
+        | (b'*', Quantity::Num(n), Quantity::Len { px, pct }) => {
+            let scale = |v: f64| if v == 0.0 { 0.0 } else { v * n };
+            finite_len(scale(px), scale(pct))
+        }
+        (b'/', Quantity::Num(x), Quantity::Num(y)) => finite_num(x / y),
+        (b'/', Quantity::Angle(a), Quantity::Num(y)) => Some(Quantity::Angle(a / y)),
+        (b'/', Quantity::Angle(a), Quantity::Angle(b)) => finite_num(a / b),
+        (b'/', Quantity::Time(x), Quantity::Num(y)) => finite_time(x / y),
+        (b'/', Quantity::Time(x), Quantity::Time(y)) => finite_num(x / y),
+        (b'/', Quantity::Len { px, pct }, Quantity::Num(y)) => {
+            let divide = |v: f64| if v == 0.0 { 0.0 } else { v / y };
+            finite_len(divide(px), divide(pct))
+        }
+        (b'/', Quantity::Len { px: p1, pct: q1 }, Quantity::Len { px: p2, pct: q2 }) => {
+            if q1 == 0.0 && q2 == 0.0 {
+                finite_num(p1 / p2)
+            } else if p1 == 0.0 && p2 == 0.0 {
+                finite_num(q1 / q2)
+            } else {
+                None
+            }
         }
         (b'+', Quantity::Expr(a), b) => sum_nodes(*a, to_node(b)?),
         (b'+', a, Quantity::Expr(b)) => sum_nodes(to_node(a)?, *b),
@@ -787,7 +892,7 @@ fn apply(op: u8, a: Quantity, b: Quantity) -> Option<Quantity> {
         }
         (b'*', Quantity::Expr(node), Quantity::Num(n))
         | (b'*', Quantity::Num(n), Quantity::Expr(node)) => scale_node(*node, n),
-        (b'/', Quantity::Expr(node), Quantity::Num(y)) if y != 0.0 => scale_node(*node, 1.0 / y),
+        (b'/', Quantity::Expr(node), Quantity::Num(y)) => scale_node(*node, 1.0 / y),
         _ => None,
     }
 }
@@ -801,9 +906,17 @@ fn pick(a: f64, b: f64, want_min: bool) -> f64 {
 }
 
 fn compare_pick(a: Quantity, b: Quantity, want_min: bool) -> Option<Quantity> {
+    if a.is_nan() || b.is_nan() {
+        return match (a, b) {
+            (Quantity::Num(_), Quantity::Num(_)) => finite_num(f64::NAN),
+            (Quantity::Angle(_), Quantity::Angle(_)) => Some(Quantity::Angle(f64::NAN)),
+            (Quantity::Len { .. }, Quantity::Len { .. }) => finite_len(f64::NAN, 0.0),
+            _ => None,
+        };
+    }
     match (a, b) {
         (Quantity::Num(x), Quantity::Num(y)) => finite_num(pick(x, y, want_min)),
-        (Quantity::Angle(x), Quantity::Angle(y)) => finite_angle(pick(x, y, want_min)),
+        (Quantity::Angle(x), Quantity::Angle(y)) => Some(Quantity::Angle(pick(x, y, want_min))),
         (Quantity::Time(x), Quantity::Time(y)) => finite_time(pick(x, y, want_min)),
         (Quantity::Num(_), _) | (_, Quantity::Num(_)) => None,
         (Quantity::Angle(_), _) | (_, Quantity::Angle(_)) => None,
@@ -888,7 +1001,7 @@ fn unary_angle_num(args: &[Quantity], f: impl Fn(f64) -> f64) -> Option<Quantity
 fn binary_map(a: &Quantity, b: &Quantity, f: impl Fn(f64, f64) -> Option<f64>) -> Option<Quantity> {
     match (a, b) {
         (Quantity::Num(x), Quantity::Num(y)) => finite_num(f(*x, *y)?),
-        (Quantity::Angle(x), Quantity::Angle(y)) => finite_angle(f(*x, *y)?),
+        (Quantity::Angle(x), Quantity::Angle(y)) => Some(Quantity::Angle(f(*x, *y)?)),
         (Quantity::Time(x), Quantity::Time(y)) => finite_time(f(*x, *y)?),
         (Quantity::Len { px: x, pct: p }, Quantity::Len { px: y, pct: q }) if *p == 0.0 && *q == 0.0 => finite_len(f(*x, *y)?, 0.0),
         _ => None,
@@ -919,7 +1032,7 @@ fn eval_call(
         FuncKind::Round | FuncKind::CalcSize => None,
         FuncKind::Abs => match args {
             [Quantity::Num(v)] => finite_num(v.abs()),
-            [Quantity::Angle(v)] => finite_angle(v.abs()),
+            [Quantity::Angle(v)] => Some(Quantity::Angle(v.abs())),
             [Quantity::Time(v)] => finite_time(v.abs()),
             [Quantity::Len { px, pct }] if *pct == 0.0 => finite_len(px.abs(), 0.0),
             [Quantity::Len { px, pct }] if *px == 0.0 => finite_len(0.0, pct.abs()),
@@ -941,12 +1054,14 @@ fn eval_call(
         FuncKind::Sign => {
             let [q] = args else { return None; };
             let v = match q {
-                Quantity::Num(v) => *v,
-                Quantity::Angle(v) | Quantity::Time(v) => *v,
+                Quantity::Num(v) | Quantity::Angle(v) | Quantity::Time(v) => *v,
                 Quantity::Len { px, pct } if *pct == 0.0 => *px,
                 Quantity::Len { px, pct } if *px == 0.0 => *pct,
                 _ => return None,
             };
+            if v.is_nan() {
+                return finite_num(f64::NAN);
+            }
             finite_num((v > 0.0) as u8 as f64 - (v < 0.0) as u8 as f64)
         }
         _ => eval_rare_call(kind, args),
@@ -959,9 +1074,8 @@ fn eval_call(
 fn eval_rare_call(kind: FuncKind, args: &[Quantity]) -> Option<Quantity> {
     match kind {
         FuncKind::Mod | FuncKind::Rem => binary_quantity(args, |x, y| {
-            if y == 0.0 { return None; }
             let v = if kind == FuncKind::Mod { x - y * (x / y).floor() } else { x % y };
-            v.is_finite().then_some(v)
+            Some(v)
         }),
         FuncKind::Sin => unary_angle_num(args, f64::sin), FuncKind::Cos => unary_angle_num(args, f64::cos), FuncKind::Tan => unary_angle_num(args, f64::tan),
         FuncKind::Asin => unary_num(args, f64::asin), FuncKind::Acos => unary_num(args, f64::acos), FuncKind::Atan => unary_num(args, f64::atan),
@@ -986,26 +1100,92 @@ fn into_calc_length(value: Quantity) -> Option<CalcLength> {
         Quantity::Num(n) => (n == 0.0).then_some(CalcLength::Px(0.0)),
         Quantity::Angle(_) | Quantity::Time(_) => None,
         Quantity::Len { px, pct } => {
-            if !px.is_finite() || !pct.is_finite() {
-                return None;
+            let (px_nan, pct_nan) = (px.is_nan(), pct.is_nan());
+            if px_nan {
+                return Some(CalcLength::Px(0.0));
             }
-            let (px, pct) = (px as f32, pct as f32);
-            if !px.is_finite() || !pct.is_finite() {
-                return None;
+            let px = clamp_f32(px);
+            let pct = if pct_nan { 0.0 } else { canon(pct as f32) };
+            if pct_nan && px == 0.0 {
+                return Some(CalcLength::Pct(0.0));
             }
             if pct == 0.0 {
-                return Some(CalcLength::Px(canon(px)));
+                return Some(CalcLength::Px(px));
             }
             if px == 0.0 {
-                return Some(CalcLength::Pct(canon(pct)));
+                return Some(CalcLength::Pct(pct));
             }
-            Some(CalcLength::Calc {
-                px: canon(px),
-                pct: canon(pct),
-            })
+            Some(CalcLength::Calc { px, pct })
         }
         Quantity::Expr(node) => Some(CalcLength::Expr(*node)),
     }
+}
+
+pub fn eval_angle(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<f64> {
+    let trimmed = input.trim_ascii();
+    let first = *trimmed.as_bytes().first()?;
+    if !matches!(first, b'0'..=b'9' | b'.' | b'+' | b'-') && !is_math_function(trimmed) {
+        return None;
+    }
+    match eval_quantity(trimmed, ctx, limits)? {
+        Quantity::Angle(deg) => Some(normalize_number(deg)),
+        _ => None,
+    }
+}
+
+fn single_calc_size(toks: &[Tok]) -> bool {
+    if !matches!(toks.first().copied(), Some(Tok::Func(FuncKind::CalcSize))) {
+        return false;
+    }
+    let mut depth = 1usize;
+    for (idx, tok) in toks.iter().enumerate().skip(1) {
+        match tok {
+            Tok::Func(_) | Tok::Sym(b'(') => depth += 1,
+            Tok::Sym(b')') => {
+                depth -= 1;
+                if depth == 0 {
+                    return idx + 1 == toks.len();
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn is_absolute_length(unit: LengthUnit) -> bool {
+    matches!(unit, Px | Cm | Mm | Q | In | Pt | Pc)
+}
+
+fn valid_calc_size_sum(toks: &[Tok]) -> bool {
+    let mut i = 0;
+    let mut first = true;
+    while i < toks.len() {
+        if !first {
+            if !matches!(toks.get(i), Some(Tok::Sym(b'+' | b'-'))) {
+                return false;
+            }
+            i += 1;
+        }
+        match toks.get(i) {
+            Some(Tok::Kw(name)) if *name == "size" => {}
+            Some(Tok::Num(n, Some(unit)))
+                if is_absolute_length(*unit) && *n >= 0.0 && n.is_finite() => {}
+            Some(Tok::Num(n, None)) if *n == 0.0 => {}
+            Some(Tok::Pct(n)) if *n >= 0.0 && n.is_finite() => {}
+            _ => return false,
+        }
+        i += 1;
+        while matches!(toks.get(i), Some(Tok::Sym(b'*' | b'/'))) {
+            i += 1;
+            match toks.get(i) {
+                Some(Tok::Num(n, None)) if *n >= 0.0 && n.is_finite() => i += 1,
+                _ => return false,
+            }
+        }
+        first = false;
+    }
+    !first
 }
 
 struct Parser<'a> {
@@ -1016,6 +1196,7 @@ struct Parser<'a> {
     max_depth: usize,
     ctx: &'a EvalContext,
     size_basis: Option<Quantity>,
+    calc_size_allowed: bool,
 }
 
 impl Parser<'_> {
@@ -1090,10 +1271,10 @@ impl Parser<'_> {
                     None => finite_num(n),
                 }
             }
-            Tok::Angle(v) => {
+            Tok::Angle(deg) => {
                 self.pos += 1;
                 self.count()?;
-                finite_angle(v)
+                Some(Quantity::Angle(deg))
             }
             Tok::Time(v) => {
                 self.pos += 1;
@@ -1134,7 +1315,14 @@ impl Parser<'_> {
 
     fn call(&mut self, kind: FuncKind, depth: usize) -> Option<Quantity> {
         if kind == FuncKind::CalcSize {
+            if !self.calc_size_allowed {
+                return None;
+            }
+            self.calc_size_allowed = false;
             return self.call_calc_size(depth);
+        }
+        if kind == FuncKind::Clamp {
+            return self.call_clamp(depth);
         }
         if kind == FuncKind::Round {
             return self.call_round(depth);
@@ -1146,6 +1334,32 @@ impl Parser<'_> {
         eval_call(kind, &args, &mut self.nodes, self.max_nodes)
     }
 
+    fn call_clamp(&mut self, depth: usize) -> Option<Quantity> {
+        let parse_optional = |p: &mut Self| -> Option<Option<Quantity>> {
+            if !matches!(p.peek(), Some(Tok::Kw("none"))) {
+                return Some(Some(p.parse_bp(0, depth + 1)?));
+            }
+            p.pos += 1;
+            p.count()?;
+            Some(None)
+        };
+        let min = parse_optional(self)?;
+        self.eat(b',')?;
+        let center = self.parse_bp(0, depth + 1)?;
+        self.eat(b',')?;
+        let max = parse_optional(self)?;
+        self.eat(b')')?;
+        match (min, max) {
+            (None, None) => Some(center),
+            (None, Some(max)) => compare_pick(center, max, true),
+            (Some(min), None) => compare_pick(min, center, false),
+            (Some(min), Some(max)) => {
+                let upper = compare_pick(center, max, true)?;
+                compare_pick(min, upper, false)
+            }
+        }
+    }
+
     #[cold]
     #[inline(never)]
     #[rustfmt::skip]
@@ -1155,26 +1369,50 @@ impl Parser<'_> {
             _ => "nearest",
         };
         let args = self.parse_args(depth)?;
-        let round = |x: f64, y: f64| {
-            if y == 0.0 { return None; }
+        if args.is_empty() || args.len() > 2 { return None; }
+        let step = args.get(1).cloned().unwrap_or(Quantity::Num(1.0));
+        binary_map(args.first()?, &step, |x, y| {
+            if y == 0.0 { return Some(f64::NAN); }
             let q = x / y;
             let r = match kw { "up" => q.ceil(), "down" => q.floor(), "to-zero" => q.trunc(), _ => q.round() };
-            (r * y).is_finite().then_some(r * y)
-        };
-        match args.as_slice() {
-            [x] => binary_map(x, &Quantity::Num(1.0), round),
-            [x, y] => binary_map(x, y, round),
-            _ => None,
-        }
+            Some(r * y)
+        })
     }
 
     #[rustfmt::skip]
     fn call_calc_size(&mut self, depth: usize) -> Option<Quantity> {
         let basis = match self.peek()? {
-            Tok::Kw("auto" | "fit-content" | "min-content" | "max-content") => { self.pos += 1; self.count()?; finite_num(0.0)? }
+            Tok::Kw("auto" | "fit-content" | "min-content" | "max-content") => {
+                self.pos += 1;
+                self.count()?;
+                Quantity::Len { px: 0.0, pct: 0.0 }
+            }
             _ => self.parse_bp(0, depth + 1)?,
         };
+        let basis_ok = match &basis {
+            Quantity::Num(v) => *v == 0.0,
+            Quantity::Len { px, pct } => *px >= 0.0 && *pct >= 0.0,
+            Quantity::Expr(_) => true,
+            _ => false,
+        };
+        if !basis_ok {
+            return None;
+        }
         self.eat(b',')?;
+        let mut end = self.pos;
+        let mut depth_count = 0usize;
+        while let Some(tok) = self.toks.get(end) {
+            match tok {
+                Tok::Func(_) | Tok::Sym(b'(') => depth_count += 1,
+                Tok::Sym(b')') if depth_count == 0 => break,
+                Tok::Sym(b')') => depth_count -= 1,
+                _ => {}
+            }
+            end += 1;
+        }
+        if end >= self.toks.len() || !valid_calc_size_sum(self.toks.get(self.pos..end)?) {
+            return None;
+        }
         let previous = self.size_basis.replace(basis);
         let args = self.parse_args(depth);
         self.size_basis = previous;
@@ -1222,7 +1460,7 @@ mod tests {
         assert_eq!(eval_calc("min(10px, 20px)", &c, &l), px(10.0));
         assert_eq!(eval_calc("max(10px, 20px)", &c, &l), px(20.0));
         assert_eq!(eval_calc("clamp(5px, 100px, 50px)", &c, &l), px(50.0));
-        assert_eq!(eval_calc("calc(1px / 0)", &c, &l), None);
+        assert_eq!(eval_calc("calc(1px / 0)", &c, &l), px(f32::MAX));
         assert_eq!(eval_calc("calc(1px * 1px)", &c, &l), None);
         assert_eq!(eval_calc("calc(10px + 5)", &c, &l), None);
     }
@@ -1292,8 +1530,8 @@ mod tests {
         assert_eq!(sample("abs(100% - 20px)", 100.0), 80.0);
         assert_eq!(sample("abs(20px - 100%)", 100.0), 80.0);
         assert_eq!(eval_calc("abs(-10px)", &c, &l), px(10.0));
-        assert_eq!(eval_calc("1e40px", &c, &l), None);
-        assert_eq!(eval_calc("1e40%", &c, &l), None);
+        assert_eq!(eval_calc("1e40px", &c, &l), px(f32::MAX));
+        assert_eq!(eval_calc("1e40%", &c, &l), pct(f32::INFINITY));
         assert_eq!(eval_calc("calc(10px + 5px)", &c, &l), px(15.0));
     }
 
@@ -1343,8 +1581,8 @@ mod tests {
         assert_eq!(eval_calc("calc(10px * log(100, 10))", &c, &l), px(20.0));
         assert_eq!(eval_calc("calc(10px * exp(0))", &c, &l), px(10.0));
         assert_eq!(eval_calc("calc(100px * sin(0.25turn))", &c, &l), px(100.0));
-        assert_eq!(eval_calc("calc(10px * sqrt(-1))", &c, &l), None);
-        assert_eq!(eval_calc("calc(10px * log(0))", &c, &l), None);
+        assert_eq!(eval_calc("calc(10px * sqrt(-1))", &c, &l), px(0.0));
+        assert_eq!(eval_calc("calc(10px * log(0))", &c, &l), px(f32::MIN));
     }
 
     #[test]
@@ -1363,7 +1601,7 @@ mod tests {
         assert_eq!(eval_calc("calc-size(auto, 10px + 5px)", &c, &l), px(15.0));
         assert_eq!(eval_calc("calc-size(10px, size * 2)", &c, &l), px(20.0));
         assert_eq!(eval_calc("calc-size(fit-content, size)", &c, &l), px(0.0));
-        assert_eq!(eval_calc("round(10px, 0px)", &c, &l), None);
+        assert_eq!(eval_calc("round(10px, 0px)", &c, &l), px(0.0));
     }
 
     #[test]
@@ -1379,5 +1617,75 @@ mod tests {
         assert_eq!(eval_time("calc(500ms + 1s)", &c, &l), Some(1.5));
         assert_eq!(eval_time("calc(1s * 2)", &c, &l), Some(2.0));
         assert_eq!(eval_time("5", &c, &l), None);
+        assert_eq!(parse_css_number("1."), None);
+        assert_eq!(parse_css_number("nan"), None);
+        assert_eq!(eval_number("nan", &c, &l), None);
+        assert_eq!(eval_number("calc(1em / 1px)", &c, &l), Some(16.0));
+        let wide = EvalContext {
+            font_size: 100.0,
+            ..c
+        };
+        assert_eq!(eval_number("calc(1em / 1px)", &wide, &l), Some(100.0));
+    }
+
+    #[test]
+    fn comments_clamp_none_and_container_units() {
+        let (c, l) = (EvalContext::default(), StyleLimits::default());
+        // WPT css-values/clamp-length-serialize.html expects 30px.
+        assert_eq!(
+            eval_calc("clamp(10px, 35px /*foo*/, 30px)", &c, &l),
+            px(30.0)
+        );
+        assert_eq!(eval_calc("calc(clamp(none, 33px, 30px))", &c, &l), px(30.0));
+        assert_eq!(eval_calc("calc(clamp(33px, 30px, none))", &c, &l), px(33.0));
+        // WPT css-fonts/parsing/font-weight-valid.html: 20cqw falls back to viewport width.
+        assert_eq!(
+            eval_number("calc(100 + (sign(20cqw - 10px) * 5))", &c, &l),
+            Some(105.0)
+        );
+        let container = EvalContext {
+            container_width: 10.0,
+            ..c
+        };
+        assert_eq!(
+            eval_number("calc(100 + (sign(20cqw - 10px) * 5))", &container, &l),
+            Some(95.0)
+        );
+    }
+
+    #[test]
+    fn nan_and_percentage_number_contexts() {
+        let (c, l) = (EvalContext::default(), StyleLimits::default());
+        // WPT css-values/calc-infinity-nan-computed.html expects 0px and 0%.
+        assert_eq!(eval_calc("calc(NaN * 1px)", &c, &l), px(0.0));
+        assert_eq!(eval_calc("calc(NaN * 1%)", &c, &l), pct(0.0));
+        assert_eq!(eval_calc("min(50%, NaN * 1px)", &c, &l), px(0.0));
+        // WPT css-color/parsing/opacity-computed.html expects 0.5 and 0.6.
+        assert_eq!(
+            eval_number_or_percentage("calc(25% * 2)", &c, &l),
+            Some(0.5)
+        );
+        assert_eq!(
+            eval_number_or_percentage("clamp(50%, 60%, 70%)", &c, &l),
+            Some(0.6)
+        );
+        // WPT css-values/minmax-number-invalid.html rejects angle arguments.
+        assert_eq!(eval_number_or_percentage("min(0deg)", &c, &l), None);
+    }
+
+    #[test]
+    fn calc_size_refusals() {
+        let (c, l) = (EvalContext::default(), StyleLimits::default());
+        // WPT css-values/calc-size/calc-size-parsing.html rejects these forms.
+        assert_eq!(eval_calc("calc(calc-size(auto, size))", &c, &l), None);
+        assert_eq!(eval_calc("calc-size(30px, 25em)", &c, &l), None);
+        assert_eq!(
+            eval_calc("calc-size(10px, sign(size) * size)", &c, &l),
+            None
+        );
+        assert_eq!(
+            eval_calc("calc-size(calc-size(2in, 30px), 25em)", &c, &l),
+            None
+        );
     }
 }

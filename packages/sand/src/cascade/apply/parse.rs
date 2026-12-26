@@ -7,19 +7,21 @@
 #![forbid(unsafe_code)]
 
 use crate::computed::{
-    AlignValue, BlendMode, BorderCollapse, BorderStyle, BoxSizing, CaptionSide, ClearSide,
-    Direction, DisplayMode, FlexDirection, FlexWrap, FloatSide, FontStyle, GenericFamily,
-    LengthPct, LengthPctAuto, LineBreakMode, LineHeightValue, ListStyleType, OverflowMode,
-    OverflowWrap, PositionKind, Rgba8, StylePool, TableLayoutMode, TextAlign, TextOrientation,
-    TextWrapMode, TextWrapStyle, Visibility, WhiteSpaceCollapse, WordBreak, WritingMode,
-    COLOR_SCHEME_DARK, COLOR_SCHEME_LIGHT,
+    AlignValue, AspectRatio, BlendMode, BorderCollapse, BorderStyle, BoxSizing, CaptionSide,
+    ClearSide, CornerRadius, Direction, DisplayMode, FlexDirection, FlexWrap, FloatSide, FontStyle,
+    GapValue, GenericFamily, LengthPct, LengthPctAuto, LineBreakMode, LineHeightValue,
+    ListStyleType, OutlineStyle, OverflowMode, OverflowWrap, PositionKind, Rgba8, StylePool,
+    TabSize, TableLayoutMode, TextAlign, TextOrientation, TextWrapMode, TextWrapStyle, Visibility,
+    WhiteSpaceCollapse, WordBreak, WritingMode, COLOR_SCHEME_DARK, COLOR_SCHEME_LIGHT,
 };
 use crate::limits::StyleLimits;
 use crate::properties::{
     parse_css_wide, PropertyId, CONTAINER_TYPE_INLINE_SIZE, CONTAINER_TYPE_NORMAL,
     CONTAINER_TYPE_SIZE,
 };
-use crate::values::calc::{eval_number, parse_length_or_pct_tree, strip_prefix_ci, CalcLength};
+use crate::values::calc::{
+    eval_angle, eval_number, parse_length_or_pct_tree, strip_prefix_ci, CalcLength,
+};
 use crate::values::{parse_color, parse_length_or_pct, ColorValue, EvalContext, ResolvedLengthPct};
 
 fn find_ci<T: Copy>(table: &[T], as_str: fn(T) -> &'static str, trimmed: &str) -> Option<T> {
@@ -243,7 +245,11 @@ enum_parser!(
     ]
 );
 enum_parser!(parse_text_wrap_mode, TextWrapMode, [Wrap, Nowrap]);
-enum_parser!(parse_text_wrap, TextWrapStyle, [Auto, Balance, Pretty]);
+enum_parser!(
+    parse_text_wrap,
+    TextWrapStyle,
+    [Auto, Stable, Balance, Pretty]
+);
 enum_parser!(
     parse_word_break,
     WordBreak,
@@ -259,7 +265,44 @@ enum_parser!(
     LineBreakMode,
     [Auto, Loose, Normal, Strict, Anywhere]
 );
-enum_parser!(parse_font_style, FontStyle, [Normal, Italic, Oblique]);
+pub(super) fn parse_font_style_ctx(
+    v: &str,
+    ctx: &EvalContext,
+    limits: &StyleLimits,
+) -> Option<FontStyle> {
+    let trimmed = v.trim_ascii();
+    if trimmed.eq_ignore_ascii_case("normal") {
+        return Some(FontStyle::Normal);
+    }
+    if trimmed.eq_ignore_ascii_case("italic") {
+        return Some(FontStyle::Italic);
+    }
+    let rest = strip_prefix_ci(trimmed, "oblique")?;
+    if rest.is_empty() {
+        return Some(FontStyle::Oblique);
+    }
+    if !rest.as_bytes().first()?.is_ascii_whitespace() {
+        return None;
+    }
+    let angle_text = rest.trim_ascii();
+    let degrees = eval_angle(angle_text, ctx, limits)? as f32;
+    if !angle_text.contains('(') && !(-90.0..=90.0).contains(&degrees) {
+        return None;
+    }
+    Some(FontStyle::oblique(degrees, true))
+}
+
+pub(super) fn parse_outline_style(v: &str) -> Option<OutlineStyle> {
+    let trimmed = v.trim_ascii();
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return Some(OutlineStyle::Auto);
+    }
+    let style = parse_border_style(trimmed)?;
+    if style == BorderStyle::Hidden {
+        return None;
+    }
+    Some(OutlineStyle::Style(style))
+}
 enum_parser!(
     parse_border_style,
     BorderStyle,
@@ -271,7 +314,42 @@ enum_parser!(
     FlexDirection,
     [Row, RowReverse, Column, ColumnReverse,]
 );
-enum_parser!(parse_flex_wrap, FlexWrap, [NoWrap, Wrap, WrapReverse]);
+pub(super) fn parse_flex_wrap(v: &str) -> Option<FlexWrap> {
+    let words: Vec<&str> = v.trim_ascii().split_ascii_whitespace().collect();
+    let has = |word: &str| words.iter().any(|w| w.eq_ignore_ascii_case(word));
+    let wrap = has("wrap");
+    let reverse = has("wrap-reverse");
+    let balance = has("balance");
+    if wrap && reverse {
+        return None;
+    }
+    for word in &words {
+        if !word.eq_ignore_ascii_case("wrap")
+            && !word.eq_ignore_ascii_case("wrap-reverse")
+            && !word.eq_ignore_ascii_case("balance")
+            && !word.eq_ignore_ascii_case("nowrap")
+        {
+            return None;
+        }
+    }
+    if has("nowrap") {
+        return (words.len() == 1).then_some(FlexWrap::NoWrap);
+    }
+    if words.is_empty() || words.len() > 2 {
+        return None;
+    }
+    if balance {
+        return Some(if reverse {
+            FlexWrap::WrapReverseBalance
+        } else {
+            FlexWrap::Balance
+        });
+    }
+    if reverse {
+        return Some(FlexWrap::WrapReverse);
+    }
+    wrap.then_some(FlexWrap::Wrap)
+}
 
 pub(super) fn parse_box_orient(v: &str) -> Option<bool> {
     let trimmed = v.trim_ascii();
@@ -353,45 +431,211 @@ pub(super) fn parse_container_name(v: &str) -> Option<Vec<String>> {
     (valid && !names.is_empty()).then_some(names)
 }
 
-pub(super) fn parse_align(v: &str) -> Option<AlignValue> {
+pub(crate) fn parse_align_for(prop: PropertyId, v: &str) -> Option<AlignValue> {
     let trimmed = v.trim_ascii();
-    let table: &[AlignValue] = &[
-        AlignValue::Auto,
-        AlignValue::Normal,
-        AlignValue::Stretch,
-        AlignValue::Start,
-        AlignValue::End,
-        AlignValue::FlexStart,
-        AlignValue::FlexEnd,
-        AlignValue::SelfStart,
-        AlignValue::SelfEnd,
-        AlignValue::Left,
-        AlignValue::Right,
-        AlignValue::Center,
-        AlignValue::Baseline,
-        AlignValue::SpaceBetween,
-        AlignValue::SpaceAround,
-        AlignValue::SpaceEvenly,
-    ];
-    if let Some(found) = find_ci(table, AlignValue::as_str, trimmed) {
-        return Some(found);
+    match prop {
+        PropertyId::AlignContent => parse_content_align(trimmed, false),
+        PropertyId::JustifyContent => parse_content_align(trimmed, true),
+        PropertyId::AlignItems => parse_item_placement(trimmed, false),
+        PropertyId::JustifyItems => parse_justify_items(trimmed),
+        PropertyId::AlignSelf => parse_self_alignment(trimmed, false),
+        PropertyId::JustifySelf => parse_self_alignment(trimmed, true),
+        _ => None,
     }
-    if eq_words_ci("first baseline", trimmed) {
+}
+
+fn parse_align_baseline(trimmed: &str) -> Option<AlignValue> {
+    if trimmed.eq_ignore_ascii_case("baseline") || eq_words_ci("first baseline", trimmed) {
         return Some(AlignValue::Baseline);
     }
     if eq_words_ci("last baseline", trimmed) || trimmed.eq_ignore_ascii_case("last-baseline") {
         return Some(AlignValue::LastBaseline);
     }
+    None
+}
+
+fn parse_content_position(word: &str, inline: bool) -> Option<AlignValue> {
+    let table: &[AlignValue] = &[
+        AlignValue::Start,
+        AlignValue::End,
+        AlignValue::FlexStart,
+        AlignValue::FlexEnd,
+        AlignValue::Center,
+    ];
+    if let Some(found) = find_ci(table, AlignValue::as_str, word) {
+        return Some(found);
+    }
+    if !inline {
+        return None;
+    }
+    let inline_table: &[AlignValue] = &[AlignValue::Left, AlignValue::Right];
+    find_ci(inline_table, AlignValue::as_str, word)
+}
+
+fn parse_self_position(word: &str, inline: bool) -> Option<AlignValue> {
+    if let Some(found) = parse_content_position(word, inline) {
+        return Some(found);
+    }
+    let table: &[AlignValue] = &[AlignValue::SelfStart, AlignValue::SelfEnd];
+    find_ci(table, AlignValue::as_str, word)
+}
+
+fn parse_overflow_position(
+    trimmed: &str,
+    inline: bool,
+    position: fn(&str, bool) -> Option<AlignValue>,
+) -> Option<AlignValue> {
     let mut words = trimmed.split_ascii_whitespace();
-    let prefix = words.next()?;
-    let rest = words.next()?;
+    let first = words.next()?;
+    let Some(second) = words.next() else {
+        return position(first, inline);
+    };
     if words.next().is_some() {
         return None;
     }
-    if !prefix.eq_ignore_ascii_case("safe") && !prefix.eq_ignore_ascii_case("unsafe") {
+    if !first.eq_ignore_ascii_case("safe") && !first.eq_ignore_ascii_case("unsafe") {
         return None;
     }
-    let positions: &[AlignValue] = &[
+    position(second, inline)
+}
+
+fn parse_content_align(trimmed: &str, inline: bool) -> Option<AlignValue> {
+    if trimmed.eq_ignore_ascii_case("normal") {
+        return Some(AlignValue::Normal);
+    }
+    let baseline = if inline {
+        None
+    } else {
+        parse_align_baseline(trimmed)
+    };
+    if let Some(found) = baseline {
+        return Some(found);
+    }
+    let distribution: &[AlignValue] = &[
+        AlignValue::Stretch,
+        AlignValue::SpaceBetween,
+        AlignValue::SpaceAround,
+        AlignValue::SpaceEvenly,
+    ];
+    if let Some(found) = find_ci(distribution, AlignValue::as_str, trimmed) {
+        return Some(found);
+    }
+    parse_overflow_position(trimmed, inline, parse_content_position)
+}
+
+fn parse_legacy_position(trimmed: &str) -> Option<AlignValue> {
+    if trimmed.eq_ignore_ascii_case("legacy") {
+        return Some(AlignValue::Legacy);
+    }
+    let mut words = trimmed.split_ascii_whitespace();
+    let first = words.next()?;
+    let second = words.next()?;
+    if words.next().is_some() {
+        return None;
+    }
+    let side = if first.eq_ignore_ascii_case("legacy") {
+        second
+    } else if second.eq_ignore_ascii_case("legacy") {
+        first
+    } else {
+        return None;
+    };
+    if side.eq_ignore_ascii_case("left") {
+        Some(AlignValue::LegacyLeft)
+    } else if side.eq_ignore_ascii_case("right") {
+        Some(AlignValue::LegacyRight)
+    } else if side.eq_ignore_ascii_case("center") {
+        Some(AlignValue::LegacyCenter)
+    } else {
+        None
+    }
+}
+
+fn parse_item_placement(trimmed: &str, inline: bool) -> Option<AlignValue> {
+    if let Some(found) = parse_align_baseline(trimmed) {
+        return Some(found);
+    }
+    if trimmed.eq_ignore_ascii_case("normal") {
+        return Some(AlignValue::Normal);
+    }
+    if trimmed.eq_ignore_ascii_case("stretch") {
+        return Some(AlignValue::Stretch);
+    }
+    let legacy = if inline {
+        parse_legacy_position(trimmed)
+    } else {
+        None
+    };
+    if let Some(found) = legacy {
+        return Some(found);
+    }
+    parse_overflow_position(trimmed, inline, parse_self_position)
+}
+
+fn parse_self_alignment(trimmed: &str, inline: bool) -> Option<AlignValue> {
+    if let Some(found) = parse_align_baseline(trimmed) {
+        return Some(found);
+    }
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return Some(AlignValue::Auto);
+    }
+    if trimmed.eq_ignore_ascii_case("normal") {
+        return Some(AlignValue::Normal);
+    }
+    if trimmed.eq_ignore_ascii_case("stretch") {
+        return Some(AlignValue::Stretch);
+    }
+    parse_overflow_position(trimmed, inline, parse_self_position)
+}
+
+pub(super) fn parse_justify_items(v: &str) -> Option<AlignValue> {
+    let trimmed = v.trim_ascii();
+    let words: Vec<&str> = trimmed.split_ascii_whitespace().collect();
+    let legacy = |value: Option<&str>| match value {
+        None => Some(AlignValue::Legacy),
+        Some(w) if w.eq_ignore_ascii_case("left") => Some(AlignValue::LegacyLeft),
+        Some(w) if w.eq_ignore_ascii_case("right") => Some(AlignValue::LegacyRight),
+        Some(w) if w.eq_ignore_ascii_case("center") => Some(AlignValue::LegacyCenter),
+        _ => None,
+    };
+    match words.as_slice() {
+        [w] if w.eq_ignore_ascii_case("legacy") => return Some(AlignValue::Legacy),
+        [a, b] if a.eq_ignore_ascii_case("legacy") => return legacy(Some(b)),
+        [a, b] if b.eq_ignore_ascii_case("legacy") => return legacy(Some(a)),
+        _ => {}
+    }
+    let is_safe = |w: &&str| w.eq_ignore_ascii_case("safe") || w.eq_ignore_ascii_case("unsafe");
+    if words.first().is_some_and(is_safe) && words.len() != 2 {
+        return None;
+    }
+    if words.len() == 2 && words.first().is_some_and(is_safe) {
+        let rest = words[1];
+        if rest.eq_ignore_ascii_case("normal") || rest.eq_ignore_ascii_case("stretch") {
+            return parse_justify_single(rest);
+        }
+        return parse_justify_position(rest);
+    }
+    parse_justify_single(trimmed)
+}
+
+fn parse_justify_single(word: &str) -> Option<AlignValue> {
+    if word.eq_ignore_ascii_case("normal") {
+        return Some(AlignValue::Normal);
+    }
+    if word.eq_ignore_ascii_case("stretch") {
+        return Some(AlignValue::Stretch);
+    }
+    if word.eq_ignore_ascii_case("baseline") || eq_words_ci("first baseline", word) {
+        return Some(AlignValue::Baseline);
+    }
+    if word.eq_ignore_ascii_case("last baseline") || word.eq_ignore_ascii_case("last-baseline") {
+        return Some(AlignValue::LastBaseline);
+    }
+    parse_justify_position(word)
+}
+
+fn parse_justify_position(word: &str) -> Option<AlignValue> {
+    let table: &[AlignValue] = &[
         AlignValue::Start,
         AlignValue::End,
         AlignValue::FlexStart,
@@ -402,33 +646,51 @@ pub(super) fn parse_align(v: &str) -> Option<AlignValue> {
         AlignValue::Right,
         AlignValue::Center,
     ];
-    find_ci(positions, AlignValue::as_str, rest)
+    find_ci(table, AlignValue::as_str, word)
 }
 enum_parser!(parse_table_layout, TableLayoutMode, [Auto, Fixed]);
 enum_parser!(parse_border_collapse, BorderCollapse, [Separate, Collapse]);
 enum_parser!(parse_caption_side, CaptionSide, [Top, Bottom]);
-enum_parser!(
-    parse_list_style_type,
-    ListStyleType,
-    [
-        None,
-        Disc,
-        Circle,
-        Square,
-        Decimal,
-        DecimalLeadingZero,
-        LowerRoman,
-        UpperRoman,
-        LowerAlpha,
-        UpperAlpha,
-        LowerGreek,
-        Armenian,
-        Georgian,
-        DisclosureOpen,
-        DisclosureClosed,
-        Other,
-    ]
-);
+pub(super) fn parse_list_style_type(v: &str) -> Option<ListStyleType> {
+    let trimmed = v.trim_ascii();
+    let table: &[ListStyleType] = &[
+        ListStyleType::None,
+        ListStyleType::Disc,
+        ListStyleType::Circle,
+        ListStyleType::Square,
+        ListStyleType::Decimal,
+        ListStyleType::DecimalLeadingZero,
+        ListStyleType::LowerRoman,
+        ListStyleType::UpperRoman,
+        ListStyleType::LowerAlpha,
+        ListStyleType::UpperAlpha,
+        ListStyleType::LowerGreek,
+        ListStyleType::Armenian,
+        ListStyleType::Georgian,
+        ListStyleType::DisclosureOpen,
+        ListStyleType::DisclosureClosed,
+        ListStyleType::Other,
+    ];
+    if let Some(found) = find_ci(table, ListStyleType::as_str, trimmed) {
+        return Some(found);
+    }
+    let bytes = trimmed.as_bytes();
+    let quoted =
+        bytes.len() >= 2 && matches!(bytes[0], b'"' | b'\'') && bytes[bytes.len() - 1] == bytes[0];
+    let symbols = trimmed.len() > 9
+        && trimmed.as_bytes()[..8].eq_ignore_ascii_case(b"symbols(")
+        && trimmed.ends_with(')');
+    if symbols {
+        return Some(ListStyleType::Other);
+    }
+    let ident = !trimmed.is_empty()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        && !bytes[0].is_ascii_digit()
+        && parse_css_wide(trimmed).is_none();
+    (quoted || ident).then_some(ListStyleType::Other)
+}
 enum_parser!(
     parse_blend_mode,
     BlendMode,
@@ -490,10 +752,16 @@ fn parse_plain_number(text: &str) -> Option<f32> {
     if !first.is_ascii_digit() && !matches!(first, b'.' | b'+' | b'-') {
         return None;
     }
-    text.parse::<f32>().ok()
+    let num = crate::values::calc::parse_css_number(text)? as f32;
+    num.is_finite().then_some(num)
 }
 
-pub(super) fn parse_font_weight(v: &str, parent_weight: f32) -> Option<f32> {
+pub(super) fn parse_font_weight_ctx(
+    v: &str,
+    parent_weight: f32,
+    ctx: &EvalContext,
+    limits: &StyleLimits,
+) -> Option<f32> {
     let trimmed = v.trim_ascii();
     let keyword = if trimmed.eq_ignore_ascii_case("normal") {
         Some(400.0)
@@ -509,11 +777,14 @@ pub(super) fn parse_font_weight(v: &str, parent_weight: f32) -> Option<f32> {
     if let Some(weight) = keyword {
         return Some(weight);
     }
-    let weight = parse_plain_number(trimmed)?;
-    if weight.is_finite() {
-        return Some(weight.clamp(1.0, 1000.0));
+    if let Some(weight) = parse_plain_number(trimmed) {
+        return (1.0..=1000.0).contains(&weight).then_some(weight);
     }
-    None
+    if !trimmed.contains('(') {
+        return None;
+    }
+    let weight = eval_number(trimmed, ctx, limits)? as f32;
+    weight.is_finite().then_some(weight.clamp(1.0, 1000.0))
 }
 
 fn bolder_weight(parent: f32) -> f32 {
@@ -600,33 +871,32 @@ pub(super) fn parse_line_height(
         return Some(LineHeightValue::Normal);
     }
     if let Some(num) = parse_plain_number(trimmed) {
-        if num.is_finite() && num >= 0.0 {
-            return Some(LineHeightValue::Number(num));
-        }
+        return (num.is_finite() && num >= 0.0).then_some(LineHeightValue::Number(num));
     }
-    if let Some(num) = math_number(trimmed, ctx, limits) {
-        return Some(LineHeightValue::Number(num));
+    let local = EvalContext { font_size, ..*ctx };
+    if let Some(num) = math_number(trimmed, &local, limits) {
+        return Some(LineHeightValue::Number(num.max(0.0)));
     }
-    let resolved = parse_length_or_pct(trimmed, ctx, limits)?;
+    let is_math = trimmed.contains('(');
+    let resolved = parse_length_or_pct(trimmed, &local, limits)?;
     let px = match resolved {
         ResolvedLengthPct::Px(px) => px,
         ResolvedLengthPct::Pct(pct) => font_size * pct / 100.0,
         ResolvedLengthPct::Calc { px, pct } => px + font_size * pct / 100.0,
     };
     if px < 0.0 {
-        return None;
+        return is_math.then_some(LineHeightValue::Px(0.0));
     }
     Some(LineHeightValue::Px(px))
 }
 
-/// Evaluate a math function to a non-negative unitless number, e.g.
-/// `calc(1.25/.875)`. Length-valued math returns None for the length path.
+/// Evaluate a math function to a unitless number, e.g. `calc(1.25/.875)`.
 fn math_number(v: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<f32> {
     if !v.contains('(') {
         return None;
     }
     let num = eval_number(v, ctx, limits)? as f32;
-    (num.is_finite() && num >= 0.0).then_some(num)
+    num.is_finite().then_some(num)
 }
 
 pub(crate) fn allows_negative_length(prop: PropertyId) -> bool {
@@ -686,10 +956,14 @@ pub(super) fn parse_length_pct(
             if !pct.is_finite() {
                 return None;
             }
-            if pct < 0.0 && !negative_ok && !is_math {
-                return None;
+            if pct < 0.0 && !negative_ok {
+                if !is_math {
+                    return None;
+                }
+                LengthPct::Pct(0.0)
+            } else {
+                LengthPct::Pct(pct)
             }
-            LengthPct::Pct(pct)
         }
         CalcLength::Calc { px, pct } => {
             if !px.is_finite() || !pct.is_finite() {
@@ -697,8 +971,7 @@ pub(super) fn parse_length_pct(
             }
             LengthPct::Calc { px, pct }
         }
-        CalcLength::Expr(node) if negative_ok => LengthPct::Expr(pool.intern_calc_expr(node)),
-        CalcLength::Expr(node) => LengthPct::Expr(pool.intern_calc_expr(node.non_negative())),
+        CalcLength::Expr(node) => LengthPct::Expr(pool.intern_calc_expr(node)),
     })
 }
 
@@ -768,8 +1041,21 @@ pub(super) fn parse_integer(v: &str, ctx: &EvalContext, limits: &StyleLimits) ->
         return None;
     }
     let num = eval_number(trimmed, ctx, limits)?;
-    let clamped = num.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX));
-    Some(clamped as i32)
+    let clamped = num.clamp(f64::from(f32::MIN), f64::from(f32::MAX));
+    let rounded = (clamped + 0.5).floor();
+    Some(rounded.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32)
+}
+
+pub(super) fn parse_text_decoration_style(v: &str) -> bool {
+    let trimmed = v.trim_ascii();
+    ["solid", "double", "dotted", "dashed", "wavy"]
+        .iter()
+        .any(|keyword| trimmed.eq_ignore_ascii_case(keyword))
+}
+
+pub(super) fn parse_list_style_position(v: &str) -> bool {
+    let trimmed = v.trim_ascii();
+    trimmed.eq_ignore_ascii_case("inside") || trimmed.eq_ignore_ascii_case("outside")
 }
 
 pub(super) fn parse_border_width(v: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<f32> {
@@ -789,53 +1075,194 @@ pub(super) fn parse_border_width(v: &str, ctx: &EvalContext, limits: &StyleLimit
     parse_px_non_neg(trimmed, ctx, limits)
 }
 
-pub(super) fn parse_aspect_ratio(v: &str) -> Option<Option<f32>> {
+fn split_ratio_slash(rest: &str) -> Option<(&str, &str)> {
+    let mut depth = 0usize;
+    for (idx, byte) in rest.bytes().enumerate() {
+        match byte {
+            b'(' => depth += 1,
+            b')' => depth = depth.checked_sub(1)?,
+            b'/' if depth == 0 => return Some((rest.get(..idx)?, rest.get(idx + 1..)?)),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_ratio_number(text: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<f32> {
+    let trimmed = text.trim_ascii();
+    let is_math = trimmed.contains('(');
+    let num = eval_number(trimmed, ctx, limits)? as f32;
+    if !num.is_finite() || (!is_math && num < 0.0) {
+        return None;
+    }
+    Some(num.max(0.0))
+}
+
+fn strip_trailing_auto(input: &str) -> Option<(&str, bool)> {
+    let trimmed = input.trim_ascii();
+    let len = trimmed.len();
+    if len < 4 || !trimmed.is_char_boundary(len - 4) {
+        return None;
+    }
+    if !trimmed[len - 4..].eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    let before = &trimmed[..len - 4];
+    if !before.chars().last().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    let head = before.trim_ascii();
+    (!head.is_empty()).then_some((head, true))
+}
+
+pub(super) fn parse_aspect_ratio(
+    v: &str,
+    ctx: &EvalContext,
+    limits: &StyleLimits,
+) -> Option<AspectRatio> {
     let trimmed = v.trim_ascii();
-    if trimmed.eq_ignore_ascii_case("auto") {
-        return Some(None);
+    let mut auto = false;
+    let mut rest = trimmed;
+    if let Some(after) = strip_prefix_ci(rest, "auto") {
+        if after.is_empty() {
+            return Some(AspectRatio::auto());
+        }
+        if after
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_whitespace)
+        {
+            auto = true;
+            rest = after.trim_ascii();
+        }
     }
-    let rest = match strip_prefix_ci(trimmed, "auto") {
-        Some(after) => match after.as_bytes().first() {
-            Some(b) if b.is_ascii_whitespace() => after.trim_ascii(),
-            _ => return None,
-        },
-        None => trimmed,
-    };
+    if let Some((head, _)) = strip_trailing_auto(rest) {
+        auto = true;
+        rest = head;
+    }
     if rest.is_empty() {
-        return Some(None);
+        return Some(AspectRatio { auto, ratio: None });
     }
-    let (left_text, right_text) = match rest.split_once('/') {
+    let (left_text, right_text) = match split_ratio_slash(rest) {
         Some((left, right)) => (left.trim_ascii(), right.trim_ascii()),
         None => (rest, "1"),
     };
-    let left: f32 = left_text.parse().ok()?;
-    let right: f32 = right_text.parse().ok()?;
-    if !left.is_finite() || !right.is_finite() || left <= 0.0 || right <= 0.0 {
-        return None;
+    let left = parse_ratio_number(left_text, ctx, limits)?;
+    let right = parse_ratio_number(right_text, ctx, limits)?;
+    Some(AspectRatio {
+        auto,
+        ratio: Some((left, right)),
+    })
+}
+
+pub(super) fn parse_tab_size(v: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<TabSize> {
+    let trimmed = v.trim_ascii();
+    let is_math = trimmed.contains('(');
+    if let Some(num) = eval_number(trimmed, ctx, limits) {
+        let num = num as f32;
+        if !num.is_finite() || (!is_math && num < 0.0) {
+            return None;
+        }
+        return Some(TabSize::Number(num.max(0.0)));
     }
-    Some(Some(left / right))
+    let px = parse_px_non_neg(trimmed, ctx, limits)?;
+    Some(TabSize::Length(px.max(0.0)))
+}
+
+pub(super) fn parse_gap(
+    v: &str,
+    ctx: &EvalContext,
+    limits: &StyleLimits,
+    pool: &mut StylePool,
+    prop: PropertyId,
+) -> Option<GapValue> {
+    if v.trim_ascii().eq_ignore_ascii_case("normal") {
+        return Some(GapValue::Normal);
+    }
+    Some(GapValue::Length(parse_length_pct(
+        v, ctx, limits, pool, prop,
+    )?))
+}
+
+fn split_top_level_ws<'a>(input: &'a str, out: &mut [&'a str; 2]) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut depth = 0usize;
+    let mut count = 0usize;
+    let mut start: Option<usize> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let rest = input.get(i + 2..)?;
+            i = rest.find("*/").map_or(bytes.len(), |end| i + 2 + end + 2);
+            continue;
+        }
+        let c = bytes[i];
+        match c {
+            b'(' => depth += 1,
+            b')' => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
+        if depth == 0 && c.is_ascii_whitespace() {
+            if let Some(s) = start.take() {
+                *out.get_mut(count)? = input.get(s..i)?;
+                count += 1;
+            }
+        } else {
+            start.get_or_insert(i);
+        }
+        i += 1;
+    }
+    if let Some(s) = start {
+        *out.get_mut(count)? = input.get(s..)?;
+        count += 1;
+    }
+    (depth == 0 && count > 0).then_some(count)
+}
+
+pub(super) fn parse_corner_radius(
+    v: &str,
+    ctx: &EvalContext,
+    limits: &StyleLimits,
+    pool: &mut StylePool,
+    prop: PropertyId,
+) -> Option<CornerRadius> {
+    let mut parts = [""; 2];
+    let count = split_top_level_ws(v, &mut parts)?;
+    let x = parse_length_pct(parts[0], ctx, limits, pool, prop)?;
+    let y = if count == 2 {
+        parse_length_pct(parts[1], ctx, limits, pool, prop)?
+    } else {
+        x
+    };
+    Some(CornerRadius { x, y })
 }
 
 const TEXT_DECORATION_BITS: &[(&str, u8)] = &[
-    ("none", 0),
     ("underline", 1),
     ("overline", 2),
     ("line-through", 4),
+    ("blink", 8),
+    ("spelling-error", 16),
+    ("grammar-error", 32),
 ];
 
 pub(super) fn parse_text_decoration_line(v: &str) -> Option<u8> {
     let trimmed = v.trim_ascii();
+    if trimmed.eq_ignore_ascii_case("none") {
+        return Some(0);
+    }
     let mut flags = 0u8;
-    let mut any = false;
     for token in trimmed.split_ascii_whitespace() {
         let bit = TEXT_DECORATION_BITS
             .iter()
             .find(|(name, _)| token.eq_ignore_ascii_case(name))
             .map(|(_, bit)| *bit)?;
+        if flags & bit != 0 {
+            return None;
+        }
         flags |= bit;
-        any = true;
     }
-    any.then_some(flags)
+    (flags != 0).then_some(flags)
 }
 
 pub(crate) fn resolve_color_value(
@@ -876,4 +1303,159 @@ fn system_color(name: &str, dark_mode: bool, fallback: Rgba8) -> Rgba8 {
         }
     }
     fallback
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx() -> EvalContext {
+        EvalContext::default()
+    }
+
+    fn limits() -> StyleLimits {
+        StyleLimits::default()
+    }
+
+    #[test]
+    fn font_weight_math_and_plain_range() {
+        // WPT css-fonts/parsing/font-weight-computed.html and -invalid.html.
+        let c = ctx();
+        let l = limits();
+        assert_eq!(
+            parse_font_weight_ctx("calc(sign(1rem - 1px) * 10)", 400.0, &c, &l),
+            Some(10.0)
+        );
+        assert_eq!(
+            parse_font_weight_ctx("calc(-100)", 400.0, &c, &l),
+            Some(1.0)
+        );
+        assert_eq!(
+            parse_font_weight_ctx("calc(600 + 700)", 400.0, &c, &l),
+            Some(1000.0)
+        );
+        assert_eq!(parse_font_weight_ctx("0", 400.0, &c, &l), None);
+        assert_eq!(parse_font_weight_ctx("1623", 400.0, &c, &l), None);
+    }
+
+    #[test]
+    fn line_height_math_clamps_negative_results() {
+        // WPT css-inline/parsing/line-height-computed.html.
+        let c = EvalContext {
+            container_width: 100.0,
+            ..ctx()
+        };
+        let l = limits();
+        assert_eq!(
+            parse_line_height("calc(10px - 0.5em)", 40.0, &c, &l),
+            Some(LineHeightValue::Px(0.0))
+        );
+        assert_eq!(
+            parse_line_height("calc(10 + (sign(2cqw - 10px) * 5))", 40.0, &c, &l),
+            Some(LineHeightValue::Number(5.0))
+        );
+        assert_eq!(
+            parse_line_height("calc(10% + (sign(2cqw - 10px) * 5%))", 40.0, &c, &l),
+            Some(LineHeightValue::Px(2.0))
+        );
+    }
+
+    #[test]
+    fn integer_math_rounds_like_stylo() {
+        // WPT css-multicol/parsing/column-count-computed.html and clamp-integer-computed.html.
+        let c = ctx();
+        let l = limits();
+        assert_eq!(parse_integer("calc(1 + 234)", &c, &l), Some(235));
+        assert_eq!(parse_integer("clamp(none, 30, 33)", &c, &l), Some(30));
+        assert_eq!(parse_integer("calc(1.5)", &c, &l), Some(2));
+        assert_eq!(parse_integer("calc(-1.5)", &c, &l), Some(-1));
+        assert_eq!(parse_integer("1.", &c, &l), None);
+    }
+
+    #[test]
+    fn aspect_ratio_math_and_length_clamp() {
+        let c = ctx();
+        let l = limits();
+        // WPT css-sizing/aspect-ratio/sign-function-aspect-ratio.html expects 1 / 1.
+        assert_eq!(
+            parse_aspect_ratio("sign(1rem - 1px) / sign(1rem - 1px)", &c, &l),
+            Some(AspectRatio {
+                auto: false,
+                ratio: Some((1.0, 1.0))
+            })
+        );
+        assert_eq!(
+            parse_aspect_ratio("0 auto", &c, &l),
+            Some(AspectRatio {
+                auto: true,
+                ratio: Some((0.0, 1.0))
+            })
+        );
+        let mut pool = StylePool::new();
+        assert_eq!(
+            parse_length_pct("calc(10% - 20%)", &c, &l, &mut pool, PropertyId::Width),
+            Some(LengthPct::Pct(0.0))
+        );
+        assert_eq!(
+            parse_length_pct("calc(NaN * 1px)", &c, &l, &mut pool, PropertyId::Width),
+            Some(LengthPct::Px(0.0))
+        );
+    }
+
+    #[test]
+    fn font_style_tab_gap_radius_and_align_types() {
+        let c = EvalContext {
+            font_size: 40.0,
+            container_width: 100.0,
+            ..ctx()
+        };
+        let l = limits();
+        // WPT css-fonts/parsing/font-style-computed.html expects oblique 9deg and normal.
+        let fs = parse_font_style_ctx("oblique 10grad", &c, &l).unwrap();
+        assert_eq!((fs.as_str(), fs.degrees()), ("oblique", 9.0));
+        assert_eq!(
+            parse_font_style_ctx("oblique calc(10deg - 10deg)", &c, &l),
+            Some(FontStyle::Normal)
+        );
+        assert_eq!(parse_font_style_ctx("oblique 100deg", &c, &l), None);
+        // WPT css-text/parsing/tab-size-computed.html expects 30px and 5.
+        assert_eq!(
+            parse_tab_size("calc(10px + 0.5em)", &c, &l),
+            Some(TabSize::Length(30.0))
+        );
+        assert_eq!(
+            parse_tab_size("calc(10 + (sign(2cqw - 10px) * 5))", &c, &l),
+            Some(TabSize::Number(5.0))
+        );
+        // WPT css-align/parsing/gap-valid.html expects normal.
+        let mut pool = StylePool::new();
+        assert_eq!(
+            parse_gap("normal", &c, &l, &mut pool, PropertyId::RowGap),
+            Some(GapValue::Normal)
+        );
+        assert_eq!(
+            parse_corner_radius(
+                "40px 0px",
+                &c,
+                &l,
+                &mut pool,
+                PropertyId::BorderTopLeftRadius
+            ),
+            Some(CornerRadius {
+                x: LengthPct::Px(40.0),
+                y: LengthPct::Px(0.0)
+            })
+        );
+        assert_eq!(
+            parse_justify_items("legacy left"),
+            Some(AlignValue::LegacyLeft)
+        );
+        assert_eq!(parse_justify_items("auto"), None);
+        assert_eq!(parse_flex_wrap("wrap balance"), Some(FlexWrap::Balance));
+        assert_eq!(
+            parse_flex_wrap("balance wrap-reverse"),
+            Some(FlexWrap::WrapReverseBalance)
+        );
+        assert_eq!(parse_outline_style("auto"), Some(OutlineStyle::Auto));
+    }
 }

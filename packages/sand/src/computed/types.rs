@@ -10,7 +10,11 @@ use crate::atom::AtomId;
 use crate::properties::ext::ExtValue;
 use crate::properties::PropertyId;
 
-use super::bg_filters::{BgImage, ClipPathSpec, FilterOp, GradientStop};
+use super::bg_filters::{BgImage, FilterOp, GradientStop};
+use super::shapes::{
+    BorderRadius, ClipPathSpec, ControlReference, FillRule, GeometryBox, ShapeCommand,
+    ShapeControl, ShapeRadius,
+};
 use super::shadows_transforms::{BoxShadow, TextShadow, TransformOp};
 
 /// Canonical float for structural hashing: -0.0 becomes +0.0 and NaN becomes 0.0.
@@ -323,6 +327,259 @@ impl FieldOps for LineHeightValue {
     }
 }
 
+/// Computed font-style in Stylo's fixed-point degrees, with its sentinels.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct FontStyle {
+    fixed: i16,
+}
+
+#[allow(non_upper_case_globals)]
+impl FontStyle {
+    const FRACTION_BITS: u16 = 8;
+    const ITALIC_VALUE: i16 = 100 << Self::FRACTION_BITS;
+    const OBLIQUE_VALUE: i16 = 14 << Self::FRACTION_BITS;
+    const EXPLICIT_DEFAULT: i16 = 101 << Self::FRACTION_BITS;
+    pub const Normal: Self = Self { fixed: 0 };
+    pub const Italic: Self = Self {
+        fixed: Self::ITALIC_VALUE,
+    };
+    pub const Oblique: Self = Self {
+        fixed: Self::OBLIQUE_VALUE,
+    };
+
+    pub fn oblique(degrees: f32, explicit: bool) -> Self {
+        let clamped = degrees.clamp(-90.0, 90.0);
+        let fixed = (clamped * 256.0).round() as i16;
+        if fixed == 0 {
+            return Self::Normal;
+        }
+        if explicit && fixed == Self::OBLIQUE_VALUE {
+            return Self {
+                fixed: Self::EXPLICIT_DEFAULT,
+            };
+        }
+        Self { fixed }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        if self.fixed == 0 {
+            "normal"
+        } else if self.fixed == Self::ITALIC_VALUE {
+            "italic"
+        } else {
+            "oblique"
+        }
+    }
+
+    pub fn degrees(self) -> f32 {
+        let fixed = if self.fixed == Self::EXPLICIT_DEFAULT {
+            Self::OBLIQUE_VALUE
+        } else {
+            self.fixed
+        };
+        f32::from(fixed) / 256.0
+    }
+
+    pub fn is_explicit(self) -> bool {
+        self.fixed == Self::EXPLICIT_DEFAULT
+    }
+
+    pub fn variant_index(self) -> usize {
+        if self.fixed == 0 {
+            0
+        } else if self.fixed == Self::ITALIC_VALUE {
+            1
+        } else {
+            2
+        }
+    }
+}
+
+impl Default for FontStyle {
+    fn default() -> Self {
+        Self::Normal
+    }
+}
+
+impl FieldOps for FontStyle {
+    fn hash_field<H: Hasher>(&self, state: &mut H) {
+        self.hash(state);
+    }
+}
+
+/// Computed aspect-ratio: optional auto keyword plus raw ratio components.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AspectRatio {
+    pub auto: bool,
+    pub ratio: Option<(f32, f32)>,
+}
+
+impl Default for AspectRatio {
+    fn default() -> Self {
+        Self::auto()
+    }
+}
+
+impl AspectRatio {
+    pub const fn auto() -> Self {
+        Self {
+            auto: true,
+            ratio: None,
+        }
+    }
+}
+
+impl FieldOps for AspectRatio {
+    fn canon_field(&self) -> Self {
+        let ratio = self.ratio.map(|(w, h)| (canon_f32(w), canon_f32(h)));
+        Self {
+            auto: self.auto,
+            ratio,
+        }
+    }
+    fn is_canonical(&self) -> bool {
+        self.ratio
+            .is_none_or(|(w, h)| is_canonical_f32(w) && is_canonical_f32(h))
+    }
+    fn hash_field<H: Hasher>(&self, state: &mut H) {
+        state.write_u8(u8::from(self.auto));
+        match self.ratio {
+            None => state.write_u8(0),
+            Some((w, h)) => {
+                state.write_u8(1);
+                state.write_u32(canon_f32(w).to_bits());
+                state.write_u32(canon_f32(h).to_bits());
+            }
+        }
+    }
+}
+
+/// Computed tab-size: a number or an absolute pixel length.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TabSize {
+    Number(f32),
+    Length(f32),
+}
+
+impl Default for TabSize {
+    fn default() -> Self {
+        Self::Number(8.0)
+    }
+}
+
+impl FieldOps for TabSize {
+    fn canon_field(&self) -> Self {
+        match *self {
+            Self::Number(v) => Self::Number(canon_f32(v)),
+            Self::Length(v) => Self::Length(canon_f32(v)),
+        }
+    }
+    fn is_canonical(&self) -> bool {
+        match *self {
+            Self::Number(v) | Self::Length(v) => is_canonical_f32(v),
+        }
+    }
+    fn hash_field<H: Hasher>(&self, state: &mut H) {
+        match self.canon_field() {
+            Self::Number(v) => {
+                state.write_u8(0);
+                state.write_u32(v.to_bits());
+            }
+            Self::Length(v) => {
+                state.write_u8(1);
+                state.write_u32(v.to_bits());
+            }
+        }
+    }
+}
+
+/// Computed row/column gap: normal keyword or a length-percentage.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum GapValue {
+    #[default]
+    Normal,
+    Length(LengthPct),
+}
+
+impl FieldOps for GapValue {
+    fn canon_field(&self) -> Self {
+        match *self {
+            Self::Normal => Self::Normal,
+            Self::Length(v) => Self::Length(v.canon_field()),
+        }
+    }
+    fn is_canonical(&self) -> bool {
+        match *self {
+            Self::Normal => true,
+            Self::Length(v) => v.is_canonical(),
+        }
+    }
+    fn hash_field<H: Hasher>(&self, state: &mut H) {
+        match self.canon_field() {
+            Self::Normal => state.write_u8(0),
+            Self::Length(v) => {
+                state.write_u8(1);
+                v.hash_field(state);
+            }
+        }
+    }
+}
+
+/// One border-radius corner, with horizontal and vertical radii.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CornerRadius {
+    pub x: LengthPct,
+    pub y: LengthPct,
+}
+
+impl FieldOps for CornerRadius {
+    fn canon_field(&self) -> Self {
+        Self {
+            x: self.x.canon_field(),
+            y: self.y.canon_field(),
+        }
+    }
+    fn is_canonical(&self) -> bool {
+        self.x.is_canonical() && self.y.is_canonical()
+    }
+    fn hash_field<H: Hasher>(&self, state: &mut H) {
+        self.x.hash_field(state);
+        self.y.hash_field(state);
+    }
+}
+
+/// Computed outline-style, including the auto keyword.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum OutlineStyle {
+    Auto,
+    Style(BorderStyle),
+}
+
+impl Default for OutlineStyle {
+    fn default() -> Self {
+        Self::Style(BorderStyle::None)
+    }
+}
+
+impl OutlineStyle {
+    pub fn is_none_or_hidden(self) -> bool {
+        matches!(self, Self::Style(BorderStyle::None | BorderStyle::Hidden))
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Style(style) => style.as_str(),
+        }
+    }
+}
+
+impl FieldOps for OutlineStyle {
+    fn hash_field<H: Hasher>(&self, state: &mut H) {
+        self.hash(state);
+    }
+}
+
 impl FieldOps for String {
     fn hash_field<H: Hasher>(&self, state: &mut H) {
         self.hash(state);
@@ -370,16 +627,24 @@ field_hash!(struct TextShadow; TextShadow { offset_x, offset_y, blur, color } =>
 field_hash!(TransformOp;
     TransformOp::Translate(x, y) => [x, y],
     TransformOp::TranslateX(v) | TransformOp::TranslateY(v) => [v],
+    TransformOp::Translate3D(x, y, z) => [x, y, z],
     TransformOp::Scale(x, y) | TransformOp::Skew(x, y) => [x, y],
-    TransformOp::ScaleX(v) | TransformOp::ScaleY(v) | TransformOp::Rotate(v)
-        | TransformOp::SkewX(v) | TransformOp::SkewY(v) | TransformOp::Perspective(v) => [v],
+    TransformOp::TranslateZ(v) | TransformOp::ScaleX(v) | TransformOp::ScaleY(v)
+        | TransformOp::ScaleZ(v) | TransformOp::Rotate(v) | TransformOp::RotateX(v)
+        | TransformOp::RotateY(v)
+        | TransformOp::RotateZ(v) | TransformOp::SkewX(v) | TransformOp::SkewY(v)
+        | TransformOp::Perspective(v) => [v],
+    TransformOp::Scale3D(x, y, z) => [x, y, z],
+    TransformOp::Rotate3D(x, y, z, a) => [x, y, z, a],
     TransformOp::Matrix(m) => [m],
+    TransformOp::Matrix3D(m) => [m],
 );
 field_hash!(FilterOp;
     FilterOp::Blur(v) | FilterOp::Brightness(v) | FilterOp::Contrast(v)
         | FilterOp::Grayscale(v) | FilterOp::HueRotate(v) | FilterOp::Invert(v)
         | FilterOp::Opacity(v) | FilterOp::Saturate(v) | FilterOp::Sepia(v) => [v],
     FilterOp::DropShadow { offset_x, offset_y, blur, color } => [offset_x, offset_y, blur, color],
+    FilterOp::Url(url) => [url],
 );
 field_hash!(BgImage;
     BgImage::None => [],
@@ -389,13 +654,45 @@ field_hash!(BgImage;
         [angle_deg, stops, repeating],
     BgImage::RadialGradient { stops, repeating } => [stops, repeating],
 );
+field_hash!(FillRule; FillRule::Nonzero => [], FillRule::Evenodd => []);
+field_hash!(GeometryBox;
+    GeometryBox::FillBox | GeometryBox::StrokeBox | GeometryBox::ViewBox
+        | GeometryBox::MarginBox | GeometryBox::BorderBox | GeometryBox::PaddingBox
+        | GeometryBox::ContentBox => [],
+);
+field_hash!(ControlReference;
+    ControlReference::Start | ControlReference::End | ControlReference::Origin => [],
+);
+field_hash!(ShapeRadius;
+    ShapeRadius::ClosestSide | ShapeRadius::FarthestSide
+        | ShapeRadius::ClosestCorner | ShapeRadius::FarthestCorner => [],
+    ShapeRadius::Length(v) => [v],
+);
+field_hash!(struct BorderRadius; BorderRadius { widths, heights } => [widths, heights]);
+field_hash!(ShapeControl;
+    ShapeControl::Absolute(x, y) => [x, y],
+    ShapeControl::Relative(x, y, r) => [x, y, r],
+);
+field_hash!(ShapeCommand;
+    ShapeCommand::Move(a, x, y) | ShapeCommand::Line(a, x, y)
+        | ShapeCommand::SmoothQuad(a, x, y) => [a, x, y],
+    ShapeCommand::HLine(a, x) | ShapeCommand::VLine(a, x) => [a, x],
+    ShapeCommand::CubicCurve(a, x, y, c1, c2) => [a, x, y, c1, c2],
+    ShapeCommand::QuadCurve(a, x, y, c1) => [a, x, y, c1],
+    ShapeCommand::SmoothCubic(a, x, y, c2) => [a, x, y, c2],
+    ShapeCommand::Arc(a, x, y, rx, ry, cw, large, rot) => [a, x, y, rx, ry, cw, large, rot],
+    ShapeCommand::Close => [],
+);
 field_hash!(ClipPathSpec;
     ClipPathSpec::None => [],
-    ClipPathSpec::Inset { edges, radius } => [edges, radius],
-    ClipPathSpec::Rect { edges, radius } => [edges, radius],
-    ClipPathSpec::Circle { radius } => [radius],
-    ClipPathSpec::Ellipse { rx, ry } => [rx, ry],
-    ClipPathSpec::Polygon { points } => [points],
+    ClipPathSpec::Inset { edges, round, box_ } => [edges, round, box_],
+    ClipPathSpec::Circle { radius, position, box_ } => [radius, position, box_],
+    ClipPathSpec::Ellipse { rx, ry, position, box_ } => [rx, ry, position, box_],
+    ClipPathSpec::Polygon { fill, points, box_ } => [fill, points, box_],
+    ClipPathSpec::Path { fill, commands, box_ } => [fill, commands, box_],
+    ClipPathSpec::Shape { fill, commands, box_ } => [fill, commands, box_],
+    ClipPathSpec::Box(box_) => [box_],
+    ClipPathSpec::Url(url) => [url],
 );
 
 macro_rules! css_enums {
@@ -449,17 +746,16 @@ css_enums! {
     WhiteSpaceMode default Normal { Normal => "normal", Nowrap => "nowrap", Pre => "pre", PreWrap => "pre-wrap", PreLine => "pre-line", BreakSpaces => "break-spaces" };
     WhiteSpaceCollapse default Collapse { Collapse => "collapse", Preserve => "preserve", PreserveBreaks => "preserve-breaks", BreakSpaces => "break-spaces", PreserveSpaces => "preserve-spaces" };
     TextWrapMode default Wrap { Wrap => "wrap", Nowrap => "nowrap" };
-    TextWrapStyle default Auto { Auto => "auto", Balance => "balance", Pretty => "pretty" };
+    TextWrapStyle default Auto { Auto => "auto", Stable => "stable", Balance => "balance", Pretty => "pretty" };
     WordBreak default Normal { Normal => "normal", BreakAll => "break-all", KeepAll => "keep-all", BreakWord => "break-word" };
     OverflowWrap default Normal { Normal => "normal", BreakWord => "break-word", Anywhere => "anywhere" };
     LineBreakMode default Auto { Auto => "auto", Loose => "loose", Normal => "normal", Strict => "strict", Anywhere => "anywhere" };
-    FontStyle default Normal { Normal => "normal", Italic => "italic", Oblique => "oblique" };
     GenericFamily default Serif { Serif => "serif", SansSerif => "sans-serif", Monospace => "monospace", Cursive => "cursive", Fantasy => "fantasy", SystemUi => "system-ui" };
     BorderStyle default None { None => "none", Hidden => "hidden", Dotted => "dotted", Dashed => "dashed", Solid => "solid", Double => "double", Groove => "groove", Ridge => "ridge", Inset => "inset", Outset => "outset" };
     Visibility default Visible { Visible => "visible", Hidden => "hidden", Collapse => "collapse" };
     FlexDirection default Row { Row => "row", RowReverse => "row-reverse", Column => "column", ColumnReverse => "column-reverse" };
-    FlexWrap default NoWrap { NoWrap => "nowrap", Wrap => "wrap", WrapReverse => "wrap-reverse" };
-    AlignValue default Normal { Auto => "auto", Normal => "normal", Stretch => "stretch", Start => "start", End => "end", FlexStart => "flex-start", FlexEnd => "flex-end", SelfStart => "self-start", SelfEnd => "self-end", Left => "left", Right => "right", Center => "center", Baseline => "baseline", LastBaseline => "last baseline", SpaceBetween => "space-between", SpaceAround => "space-around", SpaceEvenly => "space-evenly" };
+    FlexWrap default NoWrap { NoWrap => "nowrap", Wrap => "wrap", WrapReverse => "wrap-reverse", Balance => "balance", WrapReverseBalance => "wrap-reverse balance" };
+    AlignValue default Normal { Auto => "auto", Normal => "normal", Stretch => "stretch", Start => "start", End => "end", FlexStart => "flex-start", FlexEnd => "flex-end", SelfStart => "self-start", SelfEnd => "self-end", Left => "left", Right => "right", Center => "center", Baseline => "baseline", LastBaseline => "last baseline", SpaceBetween => "space-between", SpaceAround => "space-around", SpaceEvenly => "space-evenly", Legacy => "legacy", LegacyLeft => "legacy left", LegacyRight => "legacy right", LegacyCenter => "legacy center" };
     TableLayoutMode default Auto { Auto => "auto", Fixed => "fixed" };
     BorderCollapse default Separate { Separate => "separate", Collapse => "collapse" };
     CaptionSide default Top { Top => "top", Bottom => "bottom" };
@@ -494,7 +790,6 @@ identity_ops!(
     WordBreak,
     OverflowWrap,
     LineBreakMode,
-    FontStyle,
     GenericFamily,
     BorderStyle,
     Visibility,
@@ -702,7 +997,7 @@ style_struct! {
         min_height: LengthPctAuto = LengthPctAuto::Auto,
         max_width: LengthPctAuto = LengthPctAuto::Auto,
         max_height: LengthPctAuto = LengthPctAuto::Auto,
-        aspect_ratio: Option<f32> = None, z_index: Option<i32> = None, order: i32 = 0,
+        aspect_ratio: AspectRatio = AspectRatio::auto(), z_index: Option<i32> = None, order: i32 = 0,
         flex_direction: FlexDirection = FlexDirection::Row, flex_wrap: FlexWrap = FlexWrap::NoWrap,
         flex_grow: f32 = 0.0, flex_shrink: f32 = 1.0,
         flex_basis: LengthPctAuto = LengthPctAuto::Auto,
@@ -710,12 +1005,12 @@ style_struct! {
         align_content: AlignValue = AlignValue::Normal,
         justify_content: AlignValue = AlignValue::Normal,
         justify_items: AlignValue = AlignValue::Normal, justify_self: AlignValue = AlignValue::Auto,
-        row_gap: LengthPct = LengthPct::Px(0.0), column_gap: LengthPct = LengthPct::Px(0.0),
+        row_gap: GapValue = GapValue::Normal, column_gap: GapValue = GapValue::Normal,
         table_layout: TableLayoutMode = TableLayoutMode::Auto,
         border_collapse: BorderCollapse = BorderCollapse::Separate,
         border_spacing: (f32, f32) = (0.0, 0.0), caption_side: CaptionSide = CaptionSide::Top,
-        letter_spacing: f32 = 0.0, word_spacing: f32 = 0.0,
-        text_indent: LengthPct = LengthPct::Px(0.0), tab_size: f32 = 8.0,
+        letter_spacing: LengthPct = LengthPct::Px(0.0), word_spacing: LengthPct = LengthPct::Px(0.0),
+        text_indent: LengthPct = LengthPct::Px(0.0), tab_size: TabSize = TabSize::Number(8.0),
         list_style_type: ListStyleType = ListStyleType::Disc,
         column_count: u16 = 0, column_width: Option<f32> = None,
         orphans: u8 = 2, widows: u8 = 2, grid: GridStyleId = GridStyleId(0),
@@ -731,10 +1026,10 @@ style_struct! {
         color: Rgba8 = Rgba8::BLACK, background_color: Rgba8 = Rgba8::TRANSPARENT,
         border_color: [Option<Rgba8>; 4] = [None; 4],
         border_style: [BorderStyle; 4] = [BorderStyle::None; 4],
-        border_radius: [LengthPct; 4] = [LengthPct::Px(0.0); 4],
+        border_radius: [CornerRadius; 4] = [CornerRadius { x: LengthPct::Px(0.0), y: LengthPct::Px(0.0) }; 4],
         opacity: f32 = 1.0, visibility: Visibility = Visibility::Visible,
         mix_blend_mode: BlendMode = BlendMode::Normal,
-        outline_width: f32 = 3.0, outline_style: BorderStyle = BorderStyle::None,
+        outline_width: f32 = 3.0, outline_style: OutlineStyle = OutlineStyle::Style(BorderStyle::None),
         outline_color: Option<Rgba8> = None,
         outline_offset: f32 = 0.0, effects: EffectsStyleId = EffectsStyleId(0),
         text_decoration_line: u8 = 0, text_decoration_color: Option<Rgba8> = None,

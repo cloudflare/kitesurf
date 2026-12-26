@@ -496,6 +496,8 @@ pub fn structured_css_fuzz(seed: u64) {
     let env = ResolveEnv {
         viewport_width: 1280.0,
         viewport_height: 720.0,
+        container_width: 1280.0,
+        container_height: 720.0,
         dark_mode: false,
         root_font_size: 16.0,
         ch_ratio: 0.5,

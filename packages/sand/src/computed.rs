@@ -20,6 +20,8 @@ pub mod bg_filters;
 pub mod grid;
 pub(crate) mod serialize;
 pub mod shadows_transforms;
+pub mod shapes;
+mod svg_path;
 pub(crate) mod types;
 
 pub use types::*;
@@ -475,6 +477,22 @@ impl StylePool {
     #[inline]
     pub fn initial_id(&self) -> StyleId {
         StyleId::INITIAL
+    }
+
+    /// Count interned entries across the pool, for bounded scratch reuse.
+    pub(crate) fn interned_count(&self) -> usize {
+        let cold = self.cold.as_ref();
+        self.boxes.items.len()
+            + self.rares.inner.items.len()
+            + self.paints.inner.items.len()
+            + self.custom_props.items.len()
+            + cold.map_or(0, |c| {
+                c.exts.inner.items.len()
+                    + c.font_families.items.len()
+                    + c.grids.items.len()
+                    + c.effects.items.len()
+                    + c.calc_exprs.items.len()
+            })
     }
 
     pub fn get(&self, id: StyleId) -> &ComputedBox {
@@ -972,7 +990,7 @@ mod tests {
         assert_eq!(initial.line_height_px(), None);
         assert_eq!(initial.flags, INITIAL_FLAGS);
         let rare = pool.rare_layout(RareLayoutId(0));
-        assert_eq!(rare.tab_size, 8.0);
+        assert_eq!(rare.tab_size, crate::computed::TabSize::Number(8.0));
         assert_eq!(rare.flex_shrink, 1.0);
         assert_eq!(rare.orphans, 2);
         assert_eq!(rare.list_style_type, ListStyleType::Disc);
@@ -1087,8 +1105,8 @@ mod tests {
         parent.custom_props = pool.set_custom_prop(CustomPropsId(0), accent, "red");
         parent.rare_layout = pool.intern_rare_layout(RareLayout {
             padding: [LengthPct::Px(5.0); 4],
-            letter_spacing: 1.5,
-            tab_size: 4.0,
+            letter_spacing: crate::computed::LengthPct::Px(1.5),
+            tab_size: crate::computed::TabSize::Number(4.0),
             ..RareLayout::default()
         });
         parent.paint = pool.intern_paint(PaintStyle {
@@ -1108,8 +1126,8 @@ mod tests {
         assert_eq!(child.custom_props, pool.get(parent_id).custom_props);
         let rare = pool.rare_layout(child.rare_layout);
         assert_eq!(rare.padding, [LengthPct::Px(0.0); 4]);
-        assert_eq!(rare.letter_spacing, 1.5);
-        assert_eq!(rare.tab_size, 4.0);
+        assert_eq!(rare.letter_spacing, crate::computed::LengthPct::Px(1.5));
+        assert_eq!(rare.tab_size, crate::computed::TabSize::Number(4.0));
         let paint = pool.paint(child.paint);
         assert_eq!(paint.background_color, Rgba8::TRANSPARENT);
         assert_eq!(paint.color, Rgba8::rgba(10, 20, 30, 255));
@@ -1405,7 +1423,7 @@ mod tests {
         );
         assert_eq!(
             pool.serialize_property(id, "width").as_deref(),
-            Some("calc(10px + 50%)")
+            Some("calc(50% + 10px)")
         );
         assert_eq!(
             pool.serialize_property(id, "color").as_deref(),

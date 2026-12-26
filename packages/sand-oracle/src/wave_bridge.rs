@@ -39,10 +39,47 @@ map_enum!(map_text_orientation, sc::TextOrientation => ws::TextOrientation { Mix
 map_enum!(map_direction, sc::Direction => Direction { Ltr, Rtl });
 map_enum!(map_overflow, sc::OverflowMode => ws::OverflowMode { Visible, Hidden, Clip, Scroll, Auto });
 map_enum!(map_text_align, sc::TextAlign => ws::TextAlign { Start, End, Left, Right, Center, Justify });
-map_enum!(map_text_wrap, sc::TextWrapStyle => ws::TextWrapStyle { Auto, Balance, Pretty });
+fn map_text_wrap(value: sc::TextWrapStyle) -> ws::TextWrapStyle {
+    match value {
+        sc::TextWrapStyle::Balance => ws::TextWrapStyle::Balance,
+        sc::TextWrapStyle::Pretty => ws::TextWrapStyle::Pretty,
+        _ => ws::TextWrapStyle::Auto,
+    }
+}
 map_enum!(map_flex_direction, sc::FlexDirection => ws::FlexDirection { Row, RowReverse, Column, ColumnReverse });
-map_enum!(map_flex_wrap, sc::FlexWrap => ws::FlexWrap { NoWrap, Wrap, WrapReverse });
-map_enum!(map_align, sc::AlignValue => ws::AlignValue { Auto, Normal, Stretch, Start, End, FlexStart, FlexEnd, SelfStart, SelfEnd, Left, Right, Center, Baseline, LastBaseline, SpaceBetween, SpaceAround, SpaceEvenly });
+fn map_flex_wrap(value: sc::FlexWrap) -> ws::FlexWrap {
+    match value {
+        sc::FlexWrap::Wrap => ws::FlexWrap::Wrap,
+        sc::FlexWrap::WrapReverse | sc::FlexWrap::WrapReverseBalance => ws::FlexWrap::WrapReverse,
+        _ => ws::FlexWrap::NoWrap,
+    }
+}
+
+fn map_align(value: sc::AlignValue) -> ws::AlignValue {
+    match value {
+        sc::AlignValue::Legacy => ws::AlignValue::Normal,
+        sc::AlignValue::LegacyLeft => ws::AlignValue::Left,
+        sc::AlignValue::LegacyRight => ws::AlignValue::Right,
+        sc::AlignValue::LegacyCenter => ws::AlignValue::Center,
+        sc::AlignValue::Auto => ws::AlignValue::Auto,
+        sc::AlignValue::Normal => ws::AlignValue::Normal,
+        sc::AlignValue::Stretch => ws::AlignValue::Stretch,
+        sc::AlignValue::Start => ws::AlignValue::Start,
+        sc::AlignValue::End => ws::AlignValue::End,
+        sc::AlignValue::FlexStart => ws::AlignValue::FlexStart,
+        sc::AlignValue::FlexEnd => ws::AlignValue::FlexEnd,
+        sc::AlignValue::SelfStart => ws::AlignValue::SelfStart,
+        sc::AlignValue::SelfEnd => ws::AlignValue::SelfEnd,
+        sc::AlignValue::Left => ws::AlignValue::Left,
+        sc::AlignValue::Right => ws::AlignValue::Right,
+        sc::AlignValue::Center => ws::AlignValue::Center,
+        sc::AlignValue::Baseline => ws::AlignValue::Baseline,
+        sc::AlignValue::LastBaseline => ws::AlignValue::LastBaseline,
+        sc::AlignValue::SpaceBetween => ws::AlignValue::SpaceBetween,
+        sc::AlignValue::SpaceAround => ws::AlignValue::SpaceAround,
+        sc::AlignValue::SpaceEvenly => ws::AlignValue::SpaceEvenly,
+    }
+}
 map_enum!(map_table_layout, sc::TableLayoutMode => ws::TableLayoutMode { Auto, Fixed });
 map_enum!(map_border_collapse, sc::BorderCollapse => ws::BorderCollapse { Separate, Collapse });
 map_enum!(map_caption_side, sc::CaptionSide => ws::CaptionSide { Top, Bottom });
@@ -72,6 +109,22 @@ fn map_lp(value: SLen) -> WLen {
         },
         // The oracle diff evaluates sand expressions directly.
         SLen::Expr(_) => WLen::Px(0.0),
+    }
+}
+
+fn map_gap(value: sc::GapValue) -> WLen {
+    match value {
+        sc::GapValue::Normal => WLen::Px(0.0),
+        sc::GapValue::Length(lp) => map_lp(lp),
+    }
+}
+
+fn resolve_lp(value: SLen, basis: f32) -> f32 {
+    match value {
+        SLen::Px(px) => px,
+        SLen::Pct(pct) => basis * pct / 100.0,
+        SLen::Calc { px, pct } => px + basis * pct / 100.0,
+        SLen::Expr(_) => 0.0,
     }
 }
 
@@ -135,8 +188,8 @@ fn map_flags(b: &sc::ComputedBox, rare: &sc::RareLayout, paint: &sc::PaintStyle)
         || rare.padding.iter().any(|v| map_lp(*v).resolve(1.0) != 0.0);
     let hidden = paint.visibility != SVis::Visible;
     let blend = paint.mix_blend_mode != SBlend::Normal;
-    let row_normal = rare.row_gap == SLen::Px(0.0);
-    let col_normal = rare.column_gap == SLen::Px(0.0);
+    let row_normal = rare.row_gap == sc::GapValue::Normal;
+    let col_normal = rare.column_gap == sc::GapValue::Normal;
     flags |= if has_edges { FLAG_HAS_INLINE_EDGES } else { 0 };
     flags |= if hidden { FLAG_VISIBILITY_HIDDEN } else { 0 };
     flags |= if blend { FLAG_HAS_MIX_BLEND_MODE } else { 0 };
@@ -149,7 +202,7 @@ fn map_flags(b: &sc::ComputedBox, rare: &sc::RareLayout, paint: &sc::PaintStyle)
     flags
 }
 
-fn map_rare(rare: &sc::RareLayout) -> RareBoxStyle {
+fn map_rare(rare: &sc::RareLayout, font_size: f32) -> RareBoxStyle {
     let mut out = RareBoxStyle::default();
     out.padding = rare.padding.map(map_lp);
     out.inset = rare.inset.map(map_lpa);
@@ -157,7 +210,11 @@ fn map_rare(rare: &sc::RareLayout) -> RareBoxStyle {
     out.min_height = map_lpa(rare.min_height);
     out.max_width = map_lpa(rare.max_width);
     out.max_height = map_lpa(rare.max_height);
-    out.aspect_ratio = rare.aspect_ratio;
+    out.aspect_ratio = rare
+        .aspect_ratio
+        .ratio
+        .filter(|(w, h)| *w != 0.0 && *h != 0.0)
+        .map(|(w, h)| w / h);
     out.z_index = rare.z_index;
     out.order = rare.order;
     out.flex_direction = map_flex_direction(rare.flex_direction);
@@ -171,16 +228,19 @@ fn map_rare(rare: &sc::RareLayout) -> RareBoxStyle {
     out.justify_content = map_align(rare.justify_content);
     out.justify_items = map_align(rare.justify_items);
     out.justify_self = map_align(rare.justify_self);
-    out.row_gap = map_lp(rare.row_gap);
-    out.column_gap = map_lp(rare.column_gap);
+    out.row_gap = map_gap(rare.row_gap);
+    out.column_gap = map_gap(rare.column_gap);
     out.table_layout = map_table_layout(rare.table_layout);
     out.border_collapse = map_border_collapse(rare.border_collapse);
     out.border_spacing = rare.border_spacing;
     out.caption_side = map_caption_side(rare.caption_side);
-    out.letter_spacing = rare.letter_spacing;
-    out.word_spacing = rare.word_spacing;
+    out.letter_spacing = resolve_lp(rare.letter_spacing, font_size);
+    out.word_spacing = resolve_lp(rare.word_spacing, font_size);
     out.text_indent = map_lp(rare.text_indent);
-    out.tab_size = rare.tab_size;
+    out.tab_size = match rare.tab_size {
+        sc::TabSize::Number(n) => n,
+        sc::TabSize::Length(px) => px,
+    };
     out.list_style_type = map_list_style_type(rare.list_style_type);
     out.column_count = rare.column_count;
     out.column_width = rare.column_width;
@@ -198,7 +258,7 @@ pub fn to_wave_box_style(styles: &DocumentStyles, node_idx: usize) -> ws::BoxSty
     let rare = if b.rare_layout == sc::RareLayoutId(0) {
         None
     } else {
-        Some(Arc::new(map_rare(rare_layout)))
+        Some(Arc::new(map_rare(rare_layout, b.font_size)))
     };
     let (word_break, overflow_wrap) = map_word_break_wrap(b);
     with_variants(|variants| {
@@ -233,7 +293,7 @@ pub fn to_wave_box_style(styles: &DocumentStyles, node_idx: usize) -> ws::BoxSty
             font_families: families.into(),
             generic_family,
             font_weight: b.font_weight,
-            font_style: variants[b.font_style as usize].font_style,
+            font_style: variants[b.font_style.variant_index()].font_style,
             text_align: map_text_align(b.text_align),
             white_space: variants[b.white_space as usize].white_space,
             text_wrap: map_text_wrap(b.text_wrap),

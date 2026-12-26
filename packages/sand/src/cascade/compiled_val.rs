@@ -108,7 +108,7 @@ keyword_props! {
     (OverflowX | OverflowY) OverflowMode, Overflow, OVERFLOW_KEYWORDS: Visible Hidden Clip Scroll
         Auto;
     (TextAlign) TextAlign, TextAlign, TEXT_ALIGN_KEYWORDS: Start End Left Right Center Justify;
-    (TextWrapStyle) TextWrapStyle, TextWrap, TEXT_WRAP_KEYWORDS: Auto Balance Pretty;
+    (TextWrapStyle) TextWrapStyle, TextWrap, TEXT_WRAP_KEYWORDS: Auto Stable Balance Pretty;
     (WordBreak) WordBreak, WordBreak, WORD_BREAK_KEYWORDS: Normal BreakAll KeepAll BreakWord;
     (OverflowWrap) OverflowWrap, OverflowWrap, OVERFLOW_WRAP_KEYWORDS: Normal BreakWord Anywhere;
     (LineBreak) LineBreakMode, LineBreak, LINE_BREAK_KEYWORDS: Auto Loose Normal Strict Anywhere;
@@ -123,7 +123,7 @@ keyword_props! {
         Saturation Color Luminosity;
     (FlexDirection) FlexDirection, FlexDirection, FLEX_DIRECTION_KEYWORDS: Row RowReverse Column
         ColumnReverse;
-    (FlexWrap) FlexWrap, FlexWrap, FLEX_WRAP_KEYWORDS: NoWrap Wrap WrapReverse;
+    (FlexWrap) FlexWrap, FlexWrap, FLEX_WRAP_KEYWORDS: NoWrap Wrap WrapReverse Balance WrapReverseBalance;
     (AlignContent | AlignItems | AlignSelf | JustifyContent | JustifyItems | JustifySelf)
         AlignValue, Align, ALIGN_KEYWORDS: Auto Normal Stretch Start End FlexStart FlexEnd
         SelfStart SelfEnd Left Right Center Baseline LastBaseline SpaceBetween SpaceAround
@@ -302,18 +302,66 @@ fn compile_number(prop: PropertyId, lower: &str) -> CompiledValue {
         Opacity => parse_finite_f32(lower)
             .filter(|value| (0.0..=1.0).contains(value))
             .map_or(CompiledValue::Raw, CompiledValue::Num),
-        FlexGrow | FlexShrink | TabSize => parse_finite_f32(lower)
-            .filter(|value| *value >= 0.0)
-            .map_or(CompiledValue::Raw, CompiledValue::Num),
+        FlexGrow | FlexShrink => compile_non_negative_number(lower),
+        TabSize => compile_tab_size(lower),
         ZIndex if lower == "auto" => CompiledValue::Auto,
         ZIndex | Order => lower
             .parse::<i32>()
             .map_or(CompiledValue::Raw, CompiledValue::Int),
         ColumnCount if lower == "auto" => CompiledValue::Auto,
-        ColumnCount => compile_positive_int(lower, u32::from(u16::MAX)),
-        Orphans | Widows => compile_positive_int(lower, u32::from(u8::MAX)),
+        ColumnCount => compile_positive_int_or_calc(lower, u32::from(u16::MAX)),
+        Orphans | Widows => compile_positive_int_or_calc(lower, u32::from(u8::MAX)),
         _ => CompiledValue::Raw,
     }
+}
+
+fn compile_non_negative_number(lower: &str) -> CompiledValue {
+    if let Some(value) = parse_finite_f32(lower) {
+        return if value >= 0.0 {
+            CompiledValue::Num(value)
+        } else {
+            CompiledValue::Raw
+        };
+    }
+    if !lower.contains('(') {
+        return CompiledValue::Raw;
+    }
+    let limits = crate::limits::StyleLimits::default();
+    match crate::values::calc::eval_number_constant(lower, &limits) {
+        Some(value) => CompiledValue::Num((value as f32).max(0.0)),
+        None => CompiledValue::Raw,
+    }
+}
+
+fn compile_tab_size(lower: &str) -> CompiledValue {
+    if let Some(length) = parse_simple_length(lower) {
+        return match length {
+            CompiledValue::Px(n)
+            | CompiledValue::Em(n)
+            | CompiledValue::Rem(n)
+            | CompiledValue::Vw(n)
+            | CompiledValue::Vh(n)
+                if n >= 0.0 =>
+            {
+                length
+            }
+            _ => CompiledValue::Raw,
+        };
+    }
+    compile_non_negative_number(lower)
+}
+
+fn compile_positive_int_or_calc(text: &str, max: u32) -> CompiledValue {
+    if text.contains('(') {
+        let limits = crate::limits::StyleLimits::default();
+        let Some(value) = crate::values::calc::eval_number_constant(text, &limits) else {
+            return CompiledValue::Raw;
+        };
+        let clamped = value.clamp(1.0, f64::from(max));
+        let rounded = (clamped + 0.5).floor().clamp(1.0, f64::from(max));
+        return CompiledValue::Int(rounded as i32);
+    }
+    compile_positive_int(text, max)
 }
 
 fn compile_font_weight(lower: &str) -> CompiledValue {
@@ -338,23 +386,7 @@ fn compile_positive_int(text: &str, max: u32) -> CompiledValue {
 }
 
 fn parse_finite_f32(text: &str) -> Option<f32> {
-    let bytes = text.as_bytes();
-    if !bytes.is_empty() && bytes.len() <= 9 {
-        let mut value = 0u32;
-        let mut digits = true;
-        for &byte in bytes {
-            let digit = u32::from(byte).wrapping_sub(u32::from(b'0'));
-            if digit > 9 {
-                digits = false;
-                break;
-            }
-            value = value * 10 + digit;
-        }
-        if digits {
-            return Some(value as f32);
-        }
-    }
-    let value = text.parse::<f32>().ok()?;
+    let value = crate::values::calc::parse_css_number(text)? as f32;
     value.is_finite().then_some(value)
 }
 
@@ -471,6 +503,17 @@ fn lookup_keyword<T: Copy>(text: &str, table: &[(&str, T)]) -> Option<T> {
 }
 
 fn compile_keyword(prop: PropertyId, lower: &str) -> CompiledValue {
+    if matches!(
+        prop,
+        PropertyId::AlignContent
+            | PropertyId::AlignItems
+            | PropertyId::AlignSelf
+            | PropertyId::JustifyContent
+            | PropertyId::JustifyItems
+            | PropertyId::JustifySelf
+    ) {
+        return CompiledValue::Raw;
+    }
     if prop == PropertyId::GridAutoFlow {
         return grid::parse_grid_auto_flow(lower)
             .map_or(CompiledValue::Raw, CompiledValue::GridAutoFlow);
@@ -577,6 +620,29 @@ mod tests {
         assert_eq!(
             compile_value(P::OutlineOffset, "-2px"),
             CompiledValue::Px(-2.0)
+        );
+    }
+
+    #[test]
+    fn math_values_compile_when_context_free() {
+        use PropertyId as P;
+        // WPT css-flexbox/parsing/flex-grow-invalid.html rejects "1.".
+        assert_eq!(compile_value(P::FlexGrow, "1."), CompiledValue::RawNoVar);
+        // WPT css-multicol/parsing/column-count-computed.html expects 235.
+        assert_eq!(
+            compile_value(P::ColumnCount, "calc(1 + 234)"),
+            CompiledValue::Int(235)
+        );
+        assert_eq!(
+            compile_value(P::Orphans, "calc(1 + 234)"),
+            CompiledValue::Int(235)
+        );
+        // WPT css-text/parsing/tab-size-valid.html accepts lengths.
+        assert_eq!(compile_value(P::TabSize, "10px"), CompiledValue::Px(10.0));
+        assert_eq!(compile_value(P::TabSize, "-1px"), CompiledValue::RawNoVar);
+        assert_eq!(
+            compile_value(P::FlexGrow, "calc(-1)"),
+            CompiledValue::Num(0.0)
         );
     }
 }

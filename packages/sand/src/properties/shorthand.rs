@@ -10,8 +10,10 @@ use super::{
     all_reset_props, lookup_shorthand, parse_css_wide, CssWideKeyword, ExpandedDecl, PropertyId,
     ShorthandId,
 };
+use crate::cascade::apply::longhand_accepts;
+use crate::computed::grid::{self, GridLine, GridTrackList, TrackListItem};
 use crate::limits::StyleLimits;
-use crate::values::parse_color;
+use crate::values::EvalContext;
 
 /// Expand a shorthand declaration into its longhand declarations.
 pub fn expand_shorthand(
@@ -25,7 +27,7 @@ pub fn expand_shorthand(
 }
 
 /// Clear `out` and append the shorthand's longhand declarations into it.
-pub fn expand_shorthand_into(
+fn expand_raw_into(
     shorthand: ShorthandId,
     raw_value: &str,
     limits: &StyleLimits,
@@ -65,7 +67,7 @@ pub fn expand_shorthand_into(
     let mut simple = [""; 8];
     if let Some(count) = try_split_simple_ws(raw, &mut simple) {
         if count <= limits.max_tokens {
-            let _ = expand_tokens(shorthand, &simple[..count], out);
+            let _ = expand_tokens(shorthand, &simple[..count], limits, out);
             return;
         }
     }
@@ -75,7 +77,53 @@ pub fn expand_shorthand_into(
     if tokens.is_empty() {
         return;
     }
-    let _ = expand_tokens(shorthand, &tokens, out);
+    let _ = expand_tokens(shorthand, &tokens, limits, out);
+}
+
+pub fn expand_shorthand_into(
+    shorthand: ShorthandId,
+    raw_value: &str,
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) {
+    expand_raw_into(shorthand, raw_value, limits, out);
+    if out.is_empty() || is_hot_box(shorthand, raw_value) {
+        return;
+    }
+    if !longhands_accept(out, limits) {
+        out.clear();
+    }
+}
+
+fn longhands_accept(out: &[ExpandedDecl], limits: &StyleLimits) -> bool {
+    out.iter().all(|d| {
+        parse_css_wide(&d.value).is_some() || longhand_accepts(d.property, &d.value, limits)
+    })
+}
+
+fn plain_px(tok: &str) -> Option<f32> {
+    if tok == "0" {
+        return Some(0.0);
+    }
+    let n = tok.strip_suffix("px")?.parse::<f32>().ok()?;
+    n.is_finite().then_some(n)
+}
+
+fn is_hot_box(shorthand: ShorthandId, raw: &str) -> bool {
+    let negative_ok = match shorthand {
+        Margin | Inset | MarginBlock | MarginInline | InsetBlock | InsetInline => true,
+        Padding | BorderWidth | PaddingBlock | PaddingInline | BorderBlockWidth
+        | BorderInlineWidth => false,
+        _ => return false,
+    };
+    let mut buf = [""; 8];
+    let Some(count) = try_split_simple_ws(raw.trim_ascii(), &mut buf) else {
+        return false;
+    };
+    (1..=4).contains(&count)
+        && buf[..count]
+            .iter()
+            .all(|t| plain_px(t).is_some_and(|v| negative_ok || v >= 0.0))
 }
 
 fn css_wide_decls(shorthand: ShorthandId, keyword: CssWideKeyword, out: &mut Vec<ExpandedDecl>) {
@@ -271,6 +319,7 @@ fn place_props(shorthand: ShorthandId) -> (PropertyId, PropertyId) {
 fn expand_tokens(
     shorthand: ShorthandId,
     tokens: &[&str],
+    limits: &StyleLimits,
     out: &mut Vec<ExpandedDecl>,
 ) -> Option<()> {
     match shorthand {
@@ -279,7 +328,7 @@ fn expand_tokens(
         }
         BorderTop | BorderRight | BorderBottom | BorderLeft | Outline | BorderBlockStart
         | BorderBlockEnd | BorderInlineStart | BorderInlineEnd => {
-            expand_border_side(tokens, border_side_props(shorthand), out)
+            expand_border_side(tokens, border_side_props(shorthand), limits, out)
         }
         PlaceContent | PlaceItems | PlaceSelf => {
             let (align, justify) = match shorthand {
@@ -287,7 +336,7 @@ fn expand_tokens(
                 PlaceItems => (AlignItems, JustifyItems),
                 _ => (AlignSelf, JustifySelf),
             };
-            expand_place_align(tokens, align, justify, out)
+            expand_place_align(tokens, align, justify, limits, out)
         }
         MarginBlock | MarginInline | PaddingBlock | PaddingInline | InsetBlock | InsetInline
         | BorderBlockWidth | BorderInlineWidth | BorderBlockStyle | BorderInlineStyle
@@ -295,22 +344,22 @@ fn expand_tokens(
             let (start, end) = place_props(shorthand);
             expand_place(tokens, start, end, out)
         }
-        BorderBlock => expand_border_sides(tokens, &BLOCK_BORDER_SIDES, out),
-        BorderInline => expand_border_sides(tokens, &INLINE_BORDER_SIDES, out),
+        BorderBlock => expand_border_sides(tokens, &BLOCK_BORDER_SIDES, limits, out),
+        BorderInline => expand_border_sides(tokens, &INLINE_BORDER_SIDES, limits, out),
         GridColumn => expand_grid_line(tokens, [GridColumnStart, GridColumnEnd], out),
         GridRow => expand_grid_line(tokens, [GridRowStart, GridRowEnd], out),
         BorderRadius => expand_radius(tokens, out),
-        Border => expand_border_all(tokens, out),
-        Background => expand_background(tokens, out),
-        Font => expand_font(tokens, out),
-        Flex => expand_flex(tokens, out),
-        FlexFlow => expand_flex_flow(tokens, out),
+        Border => expand_border_all(tokens, limits, out),
+        Background => expand_background(tokens, limits, out),
+        Font => expand_font(tokens, limits, out),
+        Flex => expand_flex(tokens, limits, out),
+        FlexFlow => expand_flex_flow(tokens, limits, out),
         Gap | GridGap => expand_gap(tokens, out),
         Overflow => expand_overflow(tokens, out),
-        TextDecoration => expand_text_decoration(tokens, out),
+        TextDecoration => expand_text_decoration(tokens, limits, out),
         TextWrap => expand_text_wrap(tokens, out),
         WhiteSpace => expand_white_space(tokens, out),
-        ListStyle => expand_list_style(tokens, out),
+        ListStyle => expand_list_style(tokens, limits, out),
         GridArea => expand_grid_area(tokens, out),
         Container => expand_container(tokens, out),
         GridTemplate | Grid | All => None,
@@ -488,73 +537,40 @@ fn keyword_in(tok: &str, words: &[&str]) -> bool {
     words.iter().any(|w| tok.eq_ignore_ascii_case(w))
 }
 
-fn starts_with_ignore_ascii_case(text: &str, prefix: &[u8]) -> bool {
-    text.as_bytes()
-        .get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-}
-
-fn contains_ignore_ascii_case(text: &str, needle: &[u8]) -> bool {
-    text.as_bytes()
-        .windows(needle.len())
-        .any(|window| window.eq_ignore_ascii_case(needle))
-}
-
-fn is_length_like(tok: &str) -> bool {
-    const FUNCTIONS: &[&[u8]] = &[b"calc(", b"min(", b"max(", b"clamp(", b"var("];
-    if FUNCTIONS
-        .iter()
-        .any(|prefix| starts_with_ignore_ascii_case(tok, prefix))
-        || tok == "0"
-    {
-        return true;
-    }
-    let Some(&first) = tok.as_bytes().first() else {
-        return false;
-    };
-    if !first.is_ascii_digit() && !matches!(first, b'.' | b'+' | b'-') {
-        return false;
-    }
-    tok.bytes().any(|b| b.is_ascii_alphabetic() || b == b'%')
-}
-
-fn is_color_token(tok: &str) -> bool {
-    const FUNCTIONS: &[&[u8]] = &[b"var(", b"light-dark(", b"color-mix("];
-    parse_color(tok, false).is_some()
-        || FUNCTIONS
-            .iter()
-            .any(|prefix| starts_with_ignore_ascii_case(tok, prefix))
-}
-
 fn classify_border<'a>(
     tokens: &[&'a str],
+    order: [PropertyId; 3],
+    limits: &StyleLimits,
 ) -> Option<(Option<&'a str>, Option<&'a str>, Option<&'a str>)> {
-    const STYLES: &[&str] = &[
-        "none", "hidden", "dotted", "dashed", "solid", "double", "groove", "ridge", "inset",
-        "outset",
-    ];
-    const WIDTHS: &[&str] = &["thin", "medium", "thick"];
-    let mut width = None;
-    let mut style = None;
-    let mut color = None;
+    let mut values = [None; 3];
     for &tok in tokens {
-        if style.is_none() && keyword_in(tok, STYLES) {
-            style = Some(tok);
-        } else if width.is_none() && (keyword_in(tok, WIDTHS) || is_length_like(tok)) {
-            width = Some(tok);
-        } else if color.is_none() && is_color_token(tok) {
-            color = Some(tok);
-        } else {
+        let mut matched = false;
+        for (slot, &prop) in order.iter().enumerate() {
+            if values[slot].is_none() && longhand_accepts(prop, tok, limits) {
+                values[slot] = Some(tok);
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
             return None;
         }
     }
-    Some((width, style, color))
+    (!tokens.is_empty()).then_some((values[0], values[1], values[2]))
 }
 
 #[cold]
 #[inline(never)]
-fn expand_border_all(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
-    let (width, style, color) = classify_border(tokens)?;
+fn expand_border_all(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    let (width, style, color) = classify_border(
+        tokens,
+        [BorderTopWidth, BorderTopStyle, BorderTopColor],
+        limits,
+    )?;
     let (width, style, color) = (
         width.unwrap_or("initial"),
         style.unwrap_or("initial"),
@@ -579,9 +595,10 @@ fn expand_border_all(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()>
 fn expand_border_sides(
     tokens: &[&str],
     sides: &[PropertyId],
+    limits: &StyleLimits,
     out: &mut Vec<ExpandedDecl>,
 ) -> Option<()> {
-    let (width, style, color) = classify_border(tokens)?;
+    let (width, style, color) = classify_border(tokens, [sides[0], sides[1], sides[2]], limits)?;
     let values = [
         width.unwrap_or("initial"),
         style.unwrap_or("initial"),
@@ -600,9 +617,17 @@ fn expand_border_sides(
 fn expand_border_side(
     tokens: &[&str],
     props: [PropertyId; 3],
+    limits: &StyleLimits,
     out: &mut Vec<ExpandedDecl>,
 ) -> Option<()> {
-    let (width, style, color) = classify_border(tokens)?;
+    let outline = props[0] == OutlineWidth;
+    let (width, style, color) = if outline {
+        let (color, style, width) =
+            classify_border(tokens, [OutlineColor, OutlineStyle, OutlineWidth], limits)?;
+        (width, style, color)
+    } else {
+        classify_border(tokens, props, limits)?
+    };
     let values = [
         width.unwrap_or("initial"),
         style.unwrap_or("initial"),
@@ -612,17 +637,24 @@ fn expand_border_side(
     Some(())
 }
 
-fn is_image_token(tok: &str) -> bool {
-    starts_with_ignore_ascii_case(tok, b"url(")
-        || starts_with_ignore_ascii_case(tok, b"image")
-        || contains_ignore_ascii_case(tok, b"gradient(")
-}
-
 #[cold]
 #[inline(never)]
-fn expand_background(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
-    let color = tokens.iter().find(|t| is_color_token(t)).copied();
-    let image = tokens.iter().find(|t| is_image_token(t)).copied();
+fn expand_background(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    let color = tokens
+        .iter()
+        .find(|t| longhand_accepts(BackgroundColor, t, limits))
+        .copied();
+    let image = tokens
+        .iter()
+        .find(|t| {
+            longhand_accepts(BackgroundImage, t, limits)
+                && !longhand_accepts(BackgroundColor, t, limits)
+        })
+        .copied();
     out.extend([
         decl(BackgroundColor, color.unwrap_or("initial")),
         decl(BackgroundImage, image.unwrap_or("none")),
@@ -664,31 +696,23 @@ fn expand_container(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> 
     Some(())
 }
 
-fn is_custom_ident(tok: &str) -> bool {
-    let reserved = tok.eq_ignore_ascii_case("auto")
-        || tok.eq_ignore_ascii_case("span")
-        || tok.parse::<i32>().is_ok();
-    let mut chars = tok.chars();
-    let head = chars
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '-');
-    let rest_ok = chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-    let body = tok.chars().any(|c| c.is_ascii_alphanumeric() || c == '_');
-    !reserved && head && rest_ok && body
-}
-
-fn fill_or_auto(part: Option<&String>, fallback: &str) -> String {
-    if let Some(value) = part {
-        return value.clone();
+fn grid_line_text(line: &GridLine) -> String {
+    match line {
+        GridLine::Auto => "auto".into(),
+        GridLine::Number(n) => n.to_string(),
+        GridLine::Span(n) => format!("span {n}"),
+        GridLine::Named(n, None) => n.clone(),
+        GridLine::Named(n, Some(i)) => format!("{i} {n}"),
+        GridLine::SpanNamed(n, name) => format!("span {n} {name}"),
     }
-    let value = if is_custom_ident(fallback) {
-        fallback
-    } else {
-        "auto"
-    };
-    value.to_owned()
 }
-
+fn auto_line(line: &GridLine) -> GridLine {
+    if let GridLine::Named(name, None) = line {
+        GridLine::Named(name.clone(), None)
+    } else {
+        GridLine::Auto
+    }
+}
 #[cold]
 #[inline(never)]
 fn expand_grid_line(
@@ -700,13 +724,17 @@ fn expand_grid_line(
     if parts.len() > 2 {
         return None;
     }
-    let [start, end] = props;
-    let first = parts.first()?;
-    let second = fill_or_auto(parts.get(1), first);
-    out.extend([decl(start, first), decl(end, &second)]);
+    let start = grid::parse_grid_line(parts.first()?)?;
+    let end = match parts.get(1) {
+        Some(p) => grid::parse_grid_line(p)?,
+        None => auto_line(&start),
+    };
+    out.extend([
+        decl(props[0], &grid_line_text(&start)),
+        decl(props[1], &grid_line_text(&end)),
+    ]);
     Some(())
 }
-
 #[cold]
 #[inline(never)]
 fn expand_grid_area(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
@@ -714,19 +742,45 @@ fn expand_grid_area(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> 
     if parts.len() > 4 {
         return None;
     }
-    let row_start = parts.first()?.clone();
-    let col_start = fill_or_auto(parts.get(1), &row_start);
-    let row_end = fill_or_auto(parts.get(2), &row_start);
-    let col_end = fill_or_auto(parts.get(3), &col_start);
-    let values = [row_start, col_start, row_end, col_end];
-    let props = [GridRowStart, GridColumnStart, GridRowEnd, GridColumnEnd];
-    for (prop, value) in props.into_iter().zip(values) {
-        out.push(decl(prop, &value));
+    let rs = grid::parse_grid_line(parts.first()?)?;
+    let (cs, re, ce) = match parts.get(1) {
+        Some(p2) => {
+            let cs = grid::parse_grid_line(p2)?;
+            match parts.get(2) {
+                Some(p3) => {
+                    let re = grid::parse_grid_line(p3)?;
+                    let ce = match parts.get(3) {
+                        Some(p4) => grid::parse_grid_line(p4)?,
+                        None => auto_line(&cs),
+                    };
+                    (cs, re, ce)
+                }
+                None => {
+                    let re = auto_line(&rs);
+                    let ce = auto_line(&cs);
+                    (cs, re, ce)
+                }
+            }
+        }
+        None => {
+            let line = auto_line(&rs);
+            (line.clone(), line.clone(), line)
+        }
+    };
+    let values = [
+        grid_line_text(&rs),
+        grid_line_text(&cs),
+        grid_line_text(&re),
+        grid_line_text(&ce),
+    ];
+    for (p, v) in [GridRowStart, GridColumnStart, GridRowEnd, GridColumnEnd]
+        .into_iter()
+        .zip(values)
+    {
+        out.push(decl(p, &v));
     }
     Some(())
 }
-
-/// Expand `grid-template` into area, row, and column declarations.
 #[cold]
 #[inline(never)]
 pub fn expand_grid_template(raw_value: &str, limits: &StyleLimits) -> Option<Vec<ExpandedDecl>> {
@@ -734,7 +788,6 @@ pub fn expand_grid_template(raw_value: &str, limits: &StyleLimits) -> Option<Vec
     expand_grid_template_into(raw_value, limits, &mut out)?;
     Some(out)
 }
-
 #[cold]
 #[inline(never)]
 fn expand_grid_template_into(
@@ -746,35 +799,21 @@ fn expand_grid_template_into(
     if raw.is_empty() {
         return None;
     }
-    if let Some(keyword) = parse_css_wide(raw) {
-        let text = css_wide_text(keyword);
-        grid_template_decls(None, text, text, out);
+    if let Some(k) = parse_css_wide(raw) {
+        let t = css_wide_text(k);
+        out.extend([
+            decl(GridTemplateRows, t),
+            decl(GridTemplateColumns, t),
+            decl(GridTemplateAreas, t),
+        ]);
         return Some(());
     }
     let tokens = split_components(raw, limits)?;
-    let slash = tokens.iter().position(|t| *t == "/");
-    let (row_tokens, col_tokens) = match slash {
-        Some(index) => (tokens.get(..index)?, tokens.get(index + 1..)?),
-        None => (tokens.as_slice(), &[][..]),
-    };
-    if row_tokens.is_empty() || (slash.is_some() && col_tokens.is_empty()) {
-        return None;
-    }
-    let (areas, rows) = grid_template_rows(row_tokens)?;
-    let columns = if col_tokens.is_empty() {
-        "none".to_owned()
-    } else {
-        col_tokens.join(" ")
-    };
-    grid_template_decls(areas.as_deref(), &rows, &columns, out);
+    let pieces = flatten_grid_pieces(&tokens, limits)?;
+    let parts = parse_grid_template_pieces(&pieces, limits)?;
+    grid_template_decls(parts.areas.as_deref(), &parts.rows, &parts.columns, out);
     Some(())
 }
-
-fn contains_auto_flow(tokens: &[&str]) -> bool {
-    tokens.iter().any(|t| t.eq_ignore_ascii_case("auto-flow"))
-}
-
-/// Expand `grid` into template and auto-flow declarations.
 #[cold]
 #[inline(never)]
 fn expand_grid(raw_value: &str, limits: &StyleLimits, out: &mut Vec<ExpandedDecl>) -> Option<()> {
@@ -782,24 +821,26 @@ fn expand_grid(raw_value: &str, limits: &StyleLimits, out: &mut Vec<ExpandedDecl
     if raw.is_empty() {
         return None;
     }
-    if let Some(keyword) = parse_css_wide(raw) {
-        css_wide_decls(Grid, keyword, out);
+    if let Some(k) = parse_css_wide(raw) {
+        css_wide_decls(Grid, k, out);
         return Some(());
     }
     let tokens = split_components(raw, limits)?;
     if tokens.is_empty() {
         return None;
     }
-    if !contains_auto_flow(&tokens) {
-        expand_grid_template_into(raw, limits, out)?;
-        out.push(decl(GridAutoFlow, "row"));
-        out.push(decl(GridAutoRows, "auto"));
-        out.push(decl(GridAutoColumns, "auto"));
+    let pieces = flatten_grid_pieces(&tokens, limits)?;
+    if let Some(parts) = parse_grid_template_pieces(&pieces, limits) {
+        grid_template_decls(parts.areas.as_deref(), &parts.rows, &parts.columns, out);
+        out.extend([
+            decl(GridAutoFlow, "row"),
+            decl(GridAutoRows, "initial"),
+            decl(GridAutoColumns, "initial"),
+        ]);
         return Some(());
     }
-    expand_grid_auto_flow(&tokens, out)
+    expand_grid_auto_flow(&pieces, limits, out)
 }
-
 #[cold]
 #[inline(never)]
 fn grid_decls(
@@ -822,52 +863,70 @@ fn grid_decls(
     out.extend(pairs.into_iter().map(|(p, v)| decl(p, v)));
 }
 
-#[cold]
-#[inline(never)]
-fn parse_auto_flow_side(tokens: &[&str], flow: &str) -> Option<(String, String)> {
-    let (first, rest) = tokens.split_first()?;
-    if !first.eq_ignore_ascii_case("auto-flow") {
+fn parse_auto_flow_tokens(tokens: &[&str], is_row: bool) -> Option<(String, usize)> {
+    let (mut track, mut dense, mut used) = (false, false, 0);
+    for _ in 0..2 {
+        let Some(&t) = tokens.get(used) else {
+            break;
+        };
+        if t.eq_ignore_ascii_case("auto-flow") {
+            track = true;
+            used += 1;
+        } else if t.eq_ignore_ascii_case("dense") {
+            dense = true;
+            used += 1;
+        } else {
+            break;
+        }
+    }
+    if !track {
         return None;
     }
-    let dense = rest
-        .first()
-        .is_some_and(|head| head.eq_ignore_ascii_case("dense"));
-    let tracks = if dense { rest.get(1..)? } else { rest };
-    let track_text = tracks.join(" ");
-    let track = if track_text.is_empty() {
-        "auto".to_owned()
-    } else {
-        track_text
+    let flow = match (is_row, dense) {
+        (true, false) => "row",
+        (true, true) => "row dense",
+        (false, false) => "column",
+        (false, true) => "column dense",
     };
-    let flow_value = if dense {
-        format!("{flow} dense")
-    } else {
-        flow.to_owned()
-    };
-    Some((flow_value, track))
+    Some((flow.into(), used))
 }
-
-fn expand_grid_auto_flow(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
-    let slash = tokens.iter().position(|t| *t == "/")?;
-    let left = tokens.get(..slash)?;
-    let right = tokens.get(slash + 1..)?;
+fn implicit_tracks_text(tokens: &[&str], limits: &StyleLimits) -> Option<String> {
+    if tokens.is_empty() || (tokens.len() == 1 && tokens[0].eq_ignore_ascii_case("auto")) {
+        return Some("initial".into());
+    }
+    if tokens.iter().any(|t| t.starts_with('[') || *t == "/") {
+        return None;
+    }
+    let text = tokens.join(" ");
+    match grid::parse_track_list(&text, &EvalContext::default(), limits)? {
+        GridTrackList::Tracks(items)
+            if items.iter().all(|i| matches!(i, TrackListItem::Track(_))) =>
+        {
+            Some(text)
+        }
+        _ => None,
+    }
+}
+fn expand_grid_auto_flow(
+    pieces: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    let slash = pieces.iter().position(|p| *p == "/")?;
+    let (left, right) = (pieces.get(..slash)?, pieces.get(slash + 1..)?);
     if left.is_empty() || right.is_empty() || right.contains(&"/") {
         return None;
     }
-    let left_flow = contains_auto_flow(left);
-    let right_flow = contains_auto_flow(right);
-    if left_flow == right_flow {
-        return None;
-    }
-    if left_flow {
-        let (flow, auto_rows) = parse_auto_flow_side(left, "row")?;
-        let columns = right.join(" ");
-        grid_decls("none", "none", &columns, &flow, &auto_rows, "auto", out);
+    if let Some(rows) = track_list_text(left, limits, true, false) {
+        let (flow, used) = parse_auto_flow_tokens(right, false)?;
+        let cols = implicit_tracks_text(right.get(used..)?, limits)?;
+        grid_decls("none", &rows, "none", &flow, "initial", &cols, out);
         return Some(());
     }
-    let (flow, auto_columns) = parse_auto_flow_side(right, "column")?;
-    let rows = left.join(" ");
-    grid_decls("none", &rows, "none", &flow, "auto", &auto_columns, out);
+    let (flow, used) = parse_auto_flow_tokens(left, true)?;
+    let rows = implicit_tracks_text(left.get(used..)?, limits)?;
+    let cols = track_list_text(right, limits, true, false)?;
+    grid_decls("none", "none", &cols, &flow, &rows, "initial", out);
     Some(())
 }
 
@@ -892,37 +951,130 @@ fn grid_template_decls(
     out.extend(props.into_iter().zip(values).map(|(p, v)| decl(p, v)));
 }
 
-#[cold]
-#[inline(never)]
-fn grid_template_rows(tokens: &[&str]) -> Option<(Option<String>, String)> {
-    if tokens.len() == 1 && tokens[0].eq_ignore_ascii_case("none") {
-        return Some((None, "none".to_owned()));
-    }
-    let (mut areas, mut sizes) = (Vec::new(), Vec::new());
-    let mut pending = false;
-    for &token in tokens {
-        for piece in split_quoted_pieces(token)? {
-            if piece.starts_with('"') || piece.starts_with('\'') {
-                sizes.extend(pending.then_some("auto"));
-                areas.push(piece);
-                pending = true;
-            } else if pending {
-                sizes.push(piece);
-                pending = false;
-            } else if areas.is_empty() {
-                sizes.push(piece);
-            } else {
+fn flatten_grid_pieces<'a>(tokens: &[&'a str], limits: &StyleLimits) -> Option<Vec<&'a str>> {
+    let mut out = Vec::new();
+    for &t in tokens {
+        for p in split_quoted_pieces(t)? {
+            if out.len() >= limits.max_tokens {
                 return None;
             }
+            out.push(p);
         }
     }
-    sizes.extend(pending.then_some("auto"));
-    let area_text = if areas.is_empty() {
-        None
-    } else {
-        Some(areas.join(" "))
-    };
-    Some((area_text, sizes.join(" ")))
+    Some(out)
+}
+fn is_line_piece(p: &str) -> bool {
+    p.starts_with('[') && p.ends_with(']')
+}
+fn is_quoted_piece(p: &str) -> bool {
+    p.starts_with('"') || p.starts_with('\'')
+}
+fn single_track(token: &str, limits: &StyleLimits) -> bool {
+    matches!(grid::parse_track_list(token, &EvalContext::default(), limits), Some(GridTrackList::Tracks(v)) if v.len() == 1 && matches!(v[0], TrackListItem::Track(_)))
+}
+fn track_list_text(
+    pieces: &[&str],
+    limits: &StyleLimits,
+    allow_none: bool,
+    explicit: bool,
+) -> Option<String> {
+    if pieces.is_empty() {
+        return None;
+    }
+    let text = pieces.join(" ");
+    if !allow_none && text.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    let list = grid::parse_track_list(&text, &EvalContext::default(), limits)?;
+    if explicit
+        && matches!(&list, GridTrackList::Tracks(v) if v.iter().any(|i| matches!(i, TrackListItem::Repeat(..))))
+    {
+        return None;
+    }
+    Some(text)
+}
+struct GridTemplateParts {
+    areas: Option<String>,
+    rows: String,
+    columns: String,
+}
+fn parse_grid_template_pieces(pieces: &[&str], limits: &StyleLimits) -> Option<GridTemplateParts> {
+    if pieces.is_empty() {
+        return None;
+    }
+    if pieces.len() == 1 && pieces[0].eq_ignore_ascii_case("none") {
+        return Some(GridTemplateParts {
+            areas: None,
+            rows: "none".into(),
+            columns: "none".into(),
+        });
+    }
+    let start = usize::from(pieces.first().is_some_and(|p| is_line_piece(p)));
+    if pieces.get(start).is_some_and(|p| is_quoted_piece(p)) {
+        let (mut i, mut areas, mut sizes) = (start, Vec::new(), Vec::new());
+        loop {
+            let s = *pieces.get(i)?;
+            if !is_quoted_piece(s) || areas.len() >= limits.max_tokens {
+                return None;
+            }
+            areas.push(s);
+            i += 1;
+            let mut size = "auto";
+            if let Some(p) = pieces
+                .get(i)
+                .copied()
+                .filter(|p| *p != "/" && !is_line_piece(p) && !is_quoted_piece(p))
+            {
+                if !single_track(p, limits) {
+                    return None;
+                }
+                size = p;
+                i += 1;
+            }
+            sizes.push(size);
+            let mut names = 0;
+            while names < 2 && pieces.get(i).is_some_and(|p| is_line_piece(p)) {
+                i += 1;
+                names += 1;
+            }
+            if pieces.get(i).is_some_and(|p| is_quoted_piece(p)) {
+                continue;
+            }
+            if names == 2 {
+                return None;
+            }
+            break;
+        }
+        let area_text = areas.join(" ");
+        grid::parse_grid_template_areas(&area_text)?;
+        let columns = if pieces.get(i) == Some(&"/") {
+            i += 1;
+            let c = track_list_text(pieces.get(i..)?, limits, false, true)?;
+            i = pieces.len();
+            c
+        } else {
+            "none".into()
+        };
+        if i != pieces.len() {
+            return None;
+        }
+        return Some(GridTemplateParts {
+            areas: Some(area_text),
+            rows: sizes.join(" "),
+            columns,
+        });
+    }
+    let slash = pieces.iter().position(|p| *p == "/")?;
+    let (rows, cols) = (pieces.get(..slash)?, pieces.get(slash + 1..)?);
+    if cols.contains(&"/") || (rows.len() >= 2 && is_line_piece(rows[0]) && is_line_piece(rows[1]))
+    {
+        return None;
+    }
+    Some(GridTemplateParts {
+        areas: None,
+        rows: track_list_text(rows, limits, true, false)?,
+        columns: track_list_text(cols, limits, true, false)?,
+    })
 }
 
 fn split_quoted_pieces(token: &str) -> Option<Vec<&str>> {
@@ -957,69 +1109,86 @@ fn split_quoted_pieces(token: &str) -> Option<Vec<&str>> {
     Some(pieces)
 }
 
-fn is_font_style(tok: &str) -> bool {
-    keyword_in(tok, &["normal", "italic", "oblique"])
+fn is_font_stretch(tok: &str) -> bool {
+    keyword_in(
+        tok,
+        &[
+            "ultra-condensed",
+            "extra-condensed",
+            "condensed",
+            "semi-condensed",
+            "semi-expanded",
+            "expanded",
+            "extra-expanded",
+            "ultra-expanded",
+        ],
+    )
 }
-
-fn is_font_weight(tok: &str) -> bool {
-    if keyword_in(tok, &["bold", "bolder", "lighter", "normal"]) {
-        return true;
-    }
-    tok.parse::<u32>().is_ok_and(|n| (1..=1000).contains(&n))
-}
-
-fn is_font_size(tok: &str) -> bool {
-    const SIZES: &[&str] = &[
-        "xx-small",
-        "x-small",
-        "small",
-        "medium",
-        "large",
-        "x-large",
-        "xx-large",
-        "xxx-large",
-        "smaller",
-        "larger",
-    ];
-    keyword_in(tok, SIZES) || is_length_like(tok)
-}
-
 #[cold]
 #[inline(never)]
-fn expand_font(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
-    let mut style = "normal";
-    let mut weight = "normal";
-    let mut i = 0;
-    while i < tokens.len() {
+fn expand_font(tokens: &[&str], limits: &StyleLimits, out: &mut Vec<ExpandedDecl>) -> Option<()> {
+    let (mut style, mut weight, mut caps, mut width, mut normals, mut i) =
+        (None, None, false, false, 0u8, 0);
+    loop {
         let tok = *tokens.get(i)?;
-        if style == "normal" && is_font_style(tok) {
-            style = tok;
+        if tok.eq_ignore_ascii_case("normal") {
+            normals = normals.saturating_add(1);
             i += 1;
-        } else if weight == "normal" && is_font_weight(tok) {
-            weight = tok;
-            i += 1;
-        } else {
-            break;
+            continue;
         }
+        if style.is_none() && longhand_accepts(FontStyle, tok, limits) {
+            style = Some(tok);
+            i += 1;
+            continue;
+        }
+        if weight.is_none() && longhand_accepts(FontWeight, tok, limits) {
+            weight = Some(tok);
+            i += 1;
+            continue;
+        }
+        if !caps && tok.eq_ignore_ascii_case("small-caps") {
+            caps = true;
+            i += 1;
+            continue;
+        }
+        if !width && is_font_stretch(tok) {
+            width = true;
+            i += 1;
+            continue;
+        }
+        break;
     }
     let size = *tokens.get(i)?;
-    if !is_font_size(size) {
+    if !longhand_accepts(FontSize, size, limits) {
         return None;
     }
     i += 1;
     let mut line_height = "normal";
     if tokens.get(i) == Some(&"/") {
-        line_height = *tokens.get(i + 1)?;
+        let v = *tokens.get(i + 1)?;
+        if !longhand_accepts(LineHeight, v, limits) {
+            return None;
+        }
+        line_height = v;
         i += 2;
     }
+    if normals
+        + u8::from(style.is_some())
+        + u8::from(weight.is_some())
+        + u8::from(caps)
+        + u8::from(width)
+        > 4
+    {
+        return None;
+    }
     let family = tokens.get(i..)?;
-    if family.is_empty() {
+    if family.is_empty() || family.contains(&"/") {
         return None;
     }
     let family_text = family.join(" ");
     out.extend([
-        decl(FontStyle, style),
-        decl(FontWeight, weight),
+        decl(FontStyle, style.unwrap_or("normal")),
+        decl(FontWeight, weight.unwrap_or("normal")),
         decl(FontSize, size),
         decl(LineHeight, line_height),
         decl(FontFamily, &family_text),
@@ -1027,41 +1196,38 @@ fn expand_font(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
     Some(())
 }
 
-fn flex_decls(grow: &str, shrink: &str, basis: &str, out: &mut Vec<ExpandedDecl>) {
-    out.extend([
-        decl(FlexGrow, grow),
-        decl(FlexShrink, shrink),
-        decl(FlexBasis, basis),
-    ]);
+fn flex_decls(g: &str, s: &str, b: &str, out: &mut Vec<ExpandedDecl>) {
+    out.extend([decl(FlexGrow, g), decl(FlexShrink, s), decl(FlexBasis, b)]);
 }
-
 #[cold]
 #[inline(never)]
-fn expand_flex(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
+fn expand_flex(tokens: &[&str], limits: &StyleLimits, out: &mut Vec<ExpandedDecl>) -> Option<()> {
     if let [only] = tokens {
         if only.eq_ignore_ascii_case("none") {
             flex_decls("0", "0", "auto", out);
             return Some(());
         }
-        if only.eq_ignore_ascii_case("auto") {
-            flex_decls("1", "1", "auto", out);
-            return Some(());
-        }
     }
-    let mut grow = None;
-    let mut shrink = None;
-    let mut basis = None;
-    for &tok in tokens {
-        let numeric = tok.parse::<f32>().is_ok();
-        if numeric && grow.is_none() {
-            grow = Some(tok);
-        } else if numeric && shrink.is_none() {
-            shrink = Some(tok);
-        } else if basis.is_none() {
-            basis = Some(tok);
-        } else {
-            return None;
+    let (mut grow, mut shrink, mut basis, mut i) = (None, None, None, 0);
+    while i < tokens.len() {
+        if grow.is_none() && longhand_accepts(FlexGrow, tokens[i], limits) {
+            grow = Some(tokens[i]);
+            i += 1;
+            if i < tokens.len() && longhand_accepts(FlexShrink, tokens[i], limits) {
+                shrink = Some(tokens[i]);
+                i += 1;
+            }
+            continue;
         }
+        if basis.is_none() && longhand_accepts(FlexBasis, tokens[i], limits) {
+            basis = Some(tokens[i]);
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    if i != tokens.len() || (grow.is_none() && basis.is_none()) {
+        return None;
     }
     flex_decls(
         grow.unwrap_or("1"),
@@ -1071,27 +1237,60 @@ fn expand_flex(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
     );
     Some(())
 }
-
-#[cold]
-#[inline(never)]
-fn expand_flex_flow(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
-    const DIRECTIONS: &[&str] = &["row", "row-reverse", "column", "column-reverse"];
-    const WRAPS: &[&str] = &["nowrap", "wrap", "wrap-reverse"];
-    let mut direction = None;
-    let mut wrap = None;
-    for &tok in tokens {
-        let is_dir = keyword_in(tok, DIRECTIONS);
-        let is_wrap = keyword_in(tok, WRAPS);
-        if is_dir && direction.is_none() {
-            direction = Some(tok);
-        } else if is_wrap && wrap.is_none() {
-            wrap = Some(tok);
+fn flex_wrap_text(tokens: &[&str]) -> String {
+    let (mut wrap, mut balance) = (None, false);
+    for &t in tokens {
+        if t.eq_ignore_ascii_case("balance") {
+            balance = true;
         } else {
-            return None;
+            wrap = Some(t);
         }
     }
-    let values = [direction.unwrap_or("initial"), wrap.unwrap_or("initial")];
-    out.extend([decl(FlexDirection, values[0]), decl(FlexWrap, values[1])]);
+    match (wrap, balance) {
+        (Some(k), true) if k.eq_ignore_ascii_case("wrap-reverse") => "wrap-reverse balance".into(),
+        (_, true) => "balance".into(),
+        (Some(k), false) => k.into(),
+        (None, false) => "nowrap".into(),
+    }
+}
+#[cold]
+#[inline(never)]
+fn expand_flex_flow(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    let (mut direction, mut wrap, mut i) = (None, None, 0);
+    while i < tokens.len() {
+        if direction.is_none() && longhand_accepts(FlexDirection, tokens[i], limits) {
+            direction = Some(tokens[i]);
+            i += 1;
+            continue;
+        }
+        if wrap.is_none() {
+            let mut found = None;
+            for end in (i + 1..=tokens.len().min(i + 2)).rev() {
+                let candidate = tokens.get(i..end)?.join(" ");
+                if longhand_accepts(FlexWrap, &candidate, limits) {
+                    found = Some((flex_wrap_text(tokens.get(i..end)?), end));
+                    break;
+                }
+            }
+            if let Some((v, e)) = found {
+                wrap = Some(v);
+                i = e;
+                continue;
+            }
+        }
+        break;
+    }
+    if i != tokens.len() || (direction.is_none() && wrap.is_none()) {
+        return None;
+    }
+    out.extend([
+        decl(FlexDirection, direction.unwrap_or("row")),
+        decl(FlexWrap, wrap.as_deref().unwrap_or("nowrap")),
+    ]);
     Some(())
 }
 
@@ -1138,89 +1337,109 @@ fn expand_place(
     Some(())
 }
 
-fn is_alignment_prefix(tok: &str, next: &str) -> bool {
-    keyword_in(tok, &["safe", "unsafe"])
-        || (keyword_in(tok, &["first", "last"]) && next.eq_ignore_ascii_case("baseline"))
+fn normalize_alignment(value: String) -> String {
+    if value.eq_ignore_ascii_case("first baseline") {
+        return "baseline".into();
+    }
+    let mut w = value.split_ascii_whitespace();
+    if let (Some(pos), Some("legacy"), None) = (w.next(), w.next(), w.next()) {
+        if keyword_in(pos, &["left", "right", "center"]) {
+            return format!("legacy {pos}");
+        }
+    }
+    value
 }
-
+fn prefix_value(
+    tokens: &[&str],
+    start: usize,
+    max: usize,
+    prop: PropertyId,
+    limits: &StyleLimits,
+) -> Option<(String, usize)> {
+    for end in (start + 1..=(start + max).min(tokens.len())).rev() {
+        let candidate = tokens.get(start..end)?.join(" ");
+        if longhand_accepts(prop, &candidate, limits) {
+            return Some((candidate, end));
+        }
+    }
+    None
+}
 #[inline(never)]
 fn expand_place_align(
     tokens: &[&str],
     align: PropertyId,
     justify: PropertyId,
+    limits: &StyleLimits,
     out: &mut Vec<ExpandedDecl>,
 ) -> Option<()> {
-    let (a, j) = match tokens {
-        [only] => (*only, *only),
-        [first, second] if !is_alignment_prefix(first, second) => (*first, *second),
-        _ => return expand_place_align_pairs(tokens, align, justify, out),
-    };
-    out.extend([decl(align, a), decl(justify, j)]);
-    Some(())
-}
-
-#[inline(never)]
-fn expand_place_align_pairs(
-    tokens: &[&str],
-    align: PropertyId,
-    justify: PropertyId,
-    out: &mut Vec<ExpandedDecl>,
-) -> Option<()> {
-    let mut groups: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < tokens.len() {
-        let tok = *tokens.get(i)?;
-        match tokens.get(i + 1).copied() {
-            Some(next) if is_alignment_prefix(tok, next) => {
-                groups.push(format!("{tok} {next}"));
-                i += 2;
-            }
-            _ => {
-                groups.push(tok.to_owned());
-                i += 1;
-            }
+    let (a, next) = prefix_value(tokens, 0, 3, align, limits)?;
+    let (j, end) = match prefix_value(tokens, next, 3, justify, limits) {
+        Some((j, end)) => (j, end),
+        None => {
+            let baseline = a.eq_ignore_ascii_case("baseline")
+                || a.eq_ignore_ascii_case("first baseline")
+                || a.eq_ignore_ascii_case("last baseline");
+            let fallback = if align == AlignContent && baseline {
+                "start".into()
+            } else {
+                a.clone()
+            };
+            (fallback, next)
         }
-    }
-    let (a, j) = match groups.as_slice() {
-        [only] => (only.as_str(), only.as_str()),
-        [first, second] => (first.as_str(), second.as_str()),
-        _ => return None,
     };
-    out.extend([decl(align, a), decl(justify, j)]);
+    if end != tokens.len() {
+        return None;
+    }
+    let (a, j) = (normalize_alignment(a), normalize_alignment(j));
+    out.extend([decl(align, &a), decl(justify, &j)]);
     Some(())
 }
 
 #[cold]
 #[inline(never)]
-fn expand_text_decoration(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
-    const LINES: &[&str] = &["none", "underline", "overline", "line-through"];
-    const STYLES: &[&str] = &["solid", "double", "dotted", "dashed", "wavy"];
-    let mut lines: Vec<&str> = Vec::new();
-    let mut style = None;
-    let mut color = None;
-    let mut thickness = None;
-    for &tok in tokens {
-        if keyword_in(tok, LINES) {
-            lines.push(tok);
-        } else if style.is_none() && keyword_in(tok, STYLES) {
-            style = Some(tok);
-        } else if color.is_none() && is_color_token(tok) {
-            color = Some(tok);
-        } else if thickness.is_none()
-            && (keyword_in(tok, &["auto", "from-font"]) || is_length_like(tok))
-        {
-            thickness = Some(tok);
-        } else {
-            return None;
+fn expand_text_decoration(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    let (mut lines, mut style, mut color, mut thickness, mut i) = (None, None, None, None, 0);
+    while i < tokens.len() {
+        if lines.is_none() && longhand_accepts(TextDecorationLine, tokens[i], limits) {
+            let mut end = i + 1;
+            let mut candidate = tokens[i].to_owned();
+            while end < tokens.len() {
+                let next = format!("{candidate} {}", tokens[end]);
+                if longhand_accepts(TextDecorationLine, &next, limits) {
+                    candidate = next;
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            lines = Some(candidate);
+            i = end;
+            continue;
         }
+        let tok = tokens[i];
+        if style.is_none() && longhand_accepts(TextDecorationStyle, tok, limits) {
+            style = Some(tok);
+            i += 1;
+            continue;
+        }
+        if color.is_none() && longhand_accepts(TextDecorationColor, tok, limits) {
+            color = Some(tok);
+            i += 1;
+            continue;
+        }
+        if thickness.is_none() && longhand_accepts(TextDecorationThickness, tok, limits) {
+            thickness = Some(tok);
+            i += 1;
+            continue;
+        }
+        return None;
     }
-    let line_text = if lines.is_empty() {
-        "initial".to_owned()
-    } else {
-        lines.join(" ")
-    };
     out.extend([
-        decl(TextDecorationLine, &line_text),
+        decl(TextDecorationLine, lines.as_deref().unwrap_or("initial")),
         decl(TextDecorationStyle, style.unwrap_or("initial")),
         decl(TextDecorationColor, color.unwrap_or("initial")),
         decl(TextDecorationThickness, thickness.unwrap_or("initial")),
@@ -1234,7 +1453,7 @@ fn expand_text_wrap(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> 
     for &tok in tokens {
         if mode.is_none() && keyword_in(tok, &["wrap", "nowrap"]) {
             mode = Some(tok);
-        } else if style.is_none() && keyword_in(tok, &["auto", "balance", "pretty"]) {
+        } else if style.is_none() && keyword_in(tok, &["auto", "stable", "balance", "pretty"]) {
             style = Some(tok);
         } else {
             return None;
@@ -1288,27 +1507,48 @@ fn expand_white_space(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()
 
 #[cold]
 #[inline(never)]
-fn expand_list_style(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
-    let mut style_type = None;
-    let mut position = None;
-    let mut image = None;
+fn expand_list_style(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    let (mut nones, mut ty, mut pos, mut image, mut parsed) = (0u8, None, None, None, 0);
     for &tok in tokens {
-        if position.is_none() && keyword_in(tok, &["inside", "outside"]) {
-            position = Some(tok);
-        } else if image.is_none() && starts_with_ignore_ascii_case(tok, b"url(") {
+        if tok.eq_ignore_ascii_case("none") {
+            nones += 1;
+            if nones > 2 {
+                return None;
+            }
+            parsed += 1;
+            continue;
+        }
+        if image.is_none() && longhand_accepts(ListStyleImage, tok, limits) {
             image = Some(tok);
-        } else if style_type.is_none() {
-            style_type = Some(tok);
-        } else if image.is_none() && tok.eq_ignore_ascii_case("none") {
-            image = Some(tok);
+        } else if pos.is_none() && longhand_accepts(ListStylePosition, tok, limits) {
+            pos = Some(tok);
+        } else if ty.is_none() && longhand_accepts(ListStyleType, tok, limits) {
+            ty = Some(tok);
         } else {
             return None;
         }
+        parsed += 1;
     }
+    if parsed == 0 {
+        return None;
+    }
+    let pos = pos.unwrap_or("initial");
+    let (image, ty) = match (nones, ty, image) {
+        (2, None, None) => ("none", "none"),
+        (1, None, Some(i)) => (i, "none"),
+        (1, Some(t), None) => ("none", t),
+        (1, None, None) => ("none", "none"),
+        (0, t, i) => (i.unwrap_or("initial"), t.unwrap_or("initial")),
+        _ => return None,
+    };
     out.extend([
-        decl(ListStyleType, style_type.unwrap_or("initial")),
-        decl(ListStylePosition, position.unwrap_or("initial")),
-        decl(ListStyleImage, image.unwrap_or("initial")),
+        decl(ListStyleType, ty),
+        decl(ListStylePosition, pos),
+        decl(ListStyleImage, image),
     ]);
     Some(())
 }
@@ -1517,17 +1757,17 @@ mod tests {
                 "minmax(auto, 0px)",
                 "none",
                 "row",
-                "auto",
-                "auto"
+                "initial",
+                "initial"
             ]
         );
         assert_eq!(
             values(Grid, "auto-flow dense 20px / 1fr 1fr"),
-            ["none", "none", "1fr 1fr", "row dense", "20px", "auto"]
+            ["none", "none", "1fr 1fr", "row dense", "20px", "initial"]
         );
         assert_eq!(
             values(Grid, "1fr / auto-flow dense 20px"),
-            ["none", "1fr", "none", "column dense", "auto", "20px"]
+            ["none", "1fr", "none", "column dense", "initial", "20px"]
         );
         let all_props = props(All, "initial");
         assert!(!all_props.contains(&Direction));
@@ -1545,7 +1785,7 @@ mod tests {
         );
         assert_eq!(
             values(PlaceItems, "first baseline end"),
-            ["first baseline", "end"]
+            ["baseline", "end"]
         );
         assert_eq!(
             values(PlaceSelf, "last baseline"),
@@ -1613,7 +1853,7 @@ mod tests {
             let mut fast = Vec::new();
             expand_shorthand_into(shorthand, raw, &limits, &mut fast);
             let mut slow = Vec::new();
-            expand_tokens(shorthand, &tokens, &mut slow).expect("slow expand");
+            expand_tokens(shorthand, &tokens, &limits, &mut slow).expect("slow expand");
             let fast_pairs: Vec<_> = fast
                 .iter()
                 .map(|d| (d.property, d.value.as_str()))
@@ -1624,6 +1864,238 @@ mod tests {
                 .collect();
             assert_eq!(fast_pairs, slow_pairs, "{raw}");
         }
+    }
+
+    #[test]
+    fn font_shorthand_rules_from_font_parsing() {
+        // Stylo shorthands.rs font: order of style/weight/small-caps/stretch/normal.
+        assert_eq!(
+            values(
+                Font,
+                "normal normal italic small-caps larger/calc(120% + 1.2em) monospace"
+            ),
+            [
+                "italic",
+                "normal",
+                "larger",
+                "calc(120% + 1.2em)",
+                "monospace"
+            ]
+        );
+        assert_eq!(
+            values(Font, "small-caps medium/normal FB Armada"),
+            ["normal", "normal", "medium", "normal", "FB Armada"]
+        );
+        assert!(expanded(
+            Font,
+            "normal normal normal normal normal 20%/1.2 \"FB Armada\""
+        )
+        .is_empty());
+        assert!(expanded(Font, "100% larger / 2 fantasy").is_empty());
+        assert!(expanded(Font, "normal small-caps 12px / 1.2").is_empty());
+    }
+
+    #[test]
+    fn flex_shorthand_rules_from_flexbox_parsing() {
+        // WPT css-flexbox/parsing/flex-valid.html and flex-invalid.html.
+        assert_eq!(values(Flex, "1 2 3px"), ["1", "2", "3px"]);
+        assert_eq!(values(Flex, "auto 0"), ["0", "1", "auto"]);
+        assert_eq!(
+            values(Flex, "calc(1) calc(2 + 1) calc(3px)"),
+            ["calc(1)", "calc(2 + 1)", "calc(3px)"]
+        );
+        for value in [
+            "2 3 4",
+            "1 -1",
+            "1 3px 2",
+            "1 auto 1",
+            "1 2 calc(0)",
+            "1 2 calc(3 - 3)",
+            "none 1",
+            "0 0 1",
+            "0 0px 0",
+        ] {
+            assert!(expanded(Flex, value).is_empty(), "{value}");
+        }
+        // WPT css-flexbox/balance/flex-flow-valid.html.
+        assert_eq!(
+            values(FlexFlow, "column wrap-reverse balance"),
+            ["column", "wrap-reverse balance"]
+        );
+        assert_eq!(values(FlexFlow, "balance wrap row"), ["row", "balance"]);
+    }
+
+    #[test]
+    fn grid_rules_from_grid_parsing() {
+        // WPT css-grid/parsing/grid-row-invalid.html and grid-area-valid.html.
+        for value in [
+            "0 / 6",
+            "4 4 / 3 span",
+            "-3 span / -4",
+            "first last / 3 span",
+        ] {
+            assert!(expanded(GridRow, value).is_empty(), "{value}");
+        }
+        assert_eq!(values(GridRow, "-zπ"), ["-zπ", "-zπ"]);
+        assert_eq!(
+            values(GridArea, "span 2"),
+            ["span 2", "auto", "auto", "auto"]
+        );
+        // Stylo shorthands.rs parse_grid_template and WPT grid-template-shorthand-valid.
+        let template = |raw: &str| {
+            expand_grid_template(raw, &StyleLimits::default())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|d| (d.property, d.value))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            template("\"a\" 10px \"b\" 20px / 30px"),
+            [
+                (GridTemplateAreas, "\"a\" \"b\"".to_owned()),
+                (GridTemplateRows, "10px 20px".to_owned()),
+                (GridTemplateColumns, "30px".to_owned()),
+            ]
+        );
+        assert_eq!(
+            template("\"a\" [a] \"b\" [a] / 0"),
+            [
+                (GridTemplateAreas, "\"a\" \"b\"".to_owned()),
+                (GridTemplateRows, "auto auto".to_owned()),
+                (GridTemplateColumns, "0".to_owned()),
+            ]
+        );
+        for value in [
+            "auto",
+            "10px",
+            "10px \"a\"",
+            "[] 10px \"a\"",
+            "\"a\" none",
+            "\"a\" / none",
+        ] {
+            assert!(
+                expand_grid_template(value, &StyleLimits::default()).is_none(),
+                "{value}"
+            );
+        }
+        // WPT css-grid/parsing/grid-shorthand-valid.html.
+        assert_eq!(
+            values(Grid, "none / none"),
+            ["none", "none", "none", "row", "initial", "initial"]
+        );
+        assert_eq!(
+            values(Grid, "dense auto-flow 1fr / 100px"),
+            ["none", "none", "100px", "row dense", "1fr", "initial"]
+        );
+        for value in [
+            "10px",
+            "none / \"a\"",
+            "auto / auto-flow foo()",
+            "none none",
+        ] {
+            assert!(expanded(Grid, value).is_empty(), "{value}");
+        }
+    }
+
+    #[test]
+    fn place_rules_from_align_parsing() {
+        // WPT css-align/parsing/place-content-valid.html and computed.html.
+        assert_eq!(
+            values(PlaceContent, "first baseline"),
+            ["baseline", "start"]
+        );
+        assert_eq!(
+            values(PlaceContent, "last baseline"),
+            ["last baseline", "start"]
+        );
+        for value in [
+            "auto",
+            "self-start",
+            "left",
+            "unsafe right stretch",
+            "first baseline first baseline",
+            "baseline safe",
+        ] {
+            assert!(expanded(PlaceContent, value).is_empty(), "{value}");
+        }
+        // WPT css-align/parsing/place-items-valid.html.
+        assert_eq!(
+            values(PlaceItems, "stretch legacy left"),
+            ["stretch", "legacy left"]
+        );
+        assert_eq!(
+            values(PlaceItems, "first baseline right legacy"),
+            ["baseline", "legacy right"]
+        );
+        for value in [
+            "auto",
+            "space-around",
+            "left",
+            "unsafe right",
+            "legacy center",
+            "baseline safe",
+        ] {
+            assert!(expanded(PlaceItems, value).is_empty(), "{value}");
+        }
+        for value in ["right", "normal safe", "normal safe normal", "unsafe left"] {
+            assert!(expanded(PlaceSelf, value).is_empty(), "{value}");
+        }
+    }
+
+    #[test]
+    fn list_decoration_outline_and_box_rules() {
+        // WPT css-lists/parsing/list-style-valid.html and computed.sub.html.
+        assert_eq!(
+            values(ListStyle, "inside none disc"),
+            ["disc", "inside", "none"]
+        );
+        assert_eq!(
+            values(ListStyle, "outside none square"),
+            ["square", "outside", "none"]
+        );
+        assert_eq!(
+            values(ListStyle, "inside symbols(\"a\")"),
+            ["symbols(\"a\")", "inside", "initial"]
+        );
+        assert_eq!(
+            values(ListStyle, "square linear-gradient(red,blue) inside"),
+            ["square", "inside", "linear-gradient(red,blue)"]
+        );
+        assert_eq!(
+            values(ListStyle, "outside outside"),
+            ["outside", "outside", "initial"]
+        );
+        assert_eq!(values(ListStyle, "none none"), ["none", "initial", "none"]);
+        assert!(expanded(ListStyle, "none none none").is_empty());
+        // WPT css-text-decor/parsing/text-decoration-valid.html and invalid.html.
+        assert_eq!(
+            values(TextDecoration, "underline overline line-through blink red"),
+            [
+                "underline overline line-through blink",
+                "initial",
+                "red",
+                "initial"
+            ]
+        );
+        assert!(expanded(TextDecoration, "overline blue underline").is_empty());
+        assert_eq!(
+            values(TextDecoration, "from-font"),
+            ["initial", "initial", "initial", "from-font"]
+        );
+        // WPT css-ui/parsing/outline-valid.html.
+        assert_eq!(values(Outline, "auto"), ["initial", "auto", "initial"]);
+        // WPT css-box/parsing/padding-invalid.html and margin-invalid.html.
+        assert!(expanded(Padding, "10px border-box").is_empty());
+        assert!(expanded(Padding, "calc(2em + 3ex) auto").is_empty());
+        assert!(expanded(PaddingBlock, "20% -10px").is_empty());
+        assert!(expanded(PaddingInline, "-20% calc(20% + 10px)").is_empty());
+        assert!(expanded(Margin, "10px border-box").is_empty());
+        assert!(expanded(Inset, "20%, calc(10px - 0.5em)").is_empty());
+        assert!(expanded(InsetBlock, "0deg").is_empty());
+        // WPT css-borders/parsing/border-radius-invalid.html.
+        assert!(expanded(BorderRadius, "1px -2px").is_empty());
+        // WPT css-text/parsing/text-wrap-valid.html.
+        assert_eq!(values(TextWrap, "nowrap stable"), ["nowrap", "stable"]);
     }
 
     #[test]

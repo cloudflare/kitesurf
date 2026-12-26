@@ -241,6 +241,8 @@ fn resolve_env<M: MediaEnv, F: FontMetrics>(media: &M, fonts: &F) -> ResolveEnv 
     ResolveEnv {
         viewport_width: media.viewport_width(),
         viewport_height: media.viewport_height(),
+        container_width: media.viewport_width(),
+        container_height: media.viewport_height(),
         dark_mode: media.prefers_dark_color_scheme(),
         root_font_size: fonts.root_font_size(),
         ch_ratio: fonts.ch_ratio(),
@@ -601,6 +603,25 @@ impl<'a, D: DomView> Resolver<'a, D> {
         }
     }
 
+    fn env_with_container(&self, _node: NodeId) -> ResolveEnv {
+        let mut env = self.env;
+        if let Some(entry) = self
+            .container_stack
+            .iter()
+            .rev()
+            .find(|entry| entry.kind != CONTAINER_TYPE_NORMAL)
+        {
+            if let Some((width, height)) = self.dom.container_size(entry.node) {
+                env.container_width = width;
+                env.container_height = height;
+                return env;
+            }
+        }
+        env.container_width = env.viewport_width;
+        env.container_height = env.viewport_height;
+        env
+    }
+
     fn push_container(&mut self, node: NodeId, pool: &StylePool, style: StyleId) {
         let Some((kind, names)) = container_info(pool, style) else {
             return;
@@ -665,15 +686,12 @@ impl<'a, D: DomView> Resolver<'a, D> {
     fn walk_stack(&mut self, stack: &mut Vec<Frame>, styles: &mut DocumentStyles) -> usize {
         let mut visited = 0usize;
         let has_scopes = self.has_scopes;
-        let has_containers = self.index.has_container_rules;
         let has_sibling_cond = self.index.has_sibling_cond;
         while let Some(frame) = stack.last_mut() {
             let Some(node) = frame.next else {
                 if let Some(popped) = stack.pop() {
                     self.pop_scopes_to(popped.scope_undo_len);
-                    if has_containers {
-                        self.pop_containers_to(popped.container_undo_len);
-                    }
+                    self.pop_containers_to(popped.container_undo_len);
                 }
                 continue;
             };
@@ -681,10 +699,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 self.pop_scopes_to(frame.scope_undo_len);
                 frame.scope_undo_len = self.scope_undo.len();
             }
-            if has_containers {
-                self.pop_containers_to(frame.container_undo_len);
-                frame.container_undo_len = self.container_stack.len();
-            }
+            self.pop_containers_to(frame.container_undo_len);
+            frame.container_undo_len = self.container_stack.len();
             let (depth, filter, sibling_bloom) = (frame.depth, frame.filter, frame.sibling_bloom);
             let pushed =
                 has_scopes && self.dom.is_element(node) && self.enter_scopes(node, depth, filter);
@@ -733,10 +749,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 (display != DisplayMode::Contents).then_some(is_flex_grid(display))
             })
             .unwrap_or(false);
-        if self.index.has_container_rules {
-            self.container_stack.clear();
-            self.container_chain_id = 0;
-        }
+        self.container_stack.clear();
+        self.container_chain_id = 0;
         let mut filter = AncestorFilter::new();
         let mut lower = String::new();
         let mut table_has_cellpadding = false;
@@ -745,10 +759,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
         for (index, &node) in chain.iter().rev().enumerate() {
             let depth = index as u32 + 1;
             if dom.is_element(node) {
-                if self.index.has_container_rules {
-                    let style = styles.style_for(node.as_usize());
-                    self.push_container(node, &styles.pool, style);
-                }
+                let style = styles.style_for(node.as_usize());
+                self.push_container(node, &styles.pool, style);
                 if self.has_scopes {
                     self.set_path_node(node, depth);
                     self.enter_scopes(node, depth, filter);
@@ -935,9 +947,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         if let Some(slot) = styles.node_styles.get_mut(node.as_usize()) {
             *slot = style;
         }
-        if self.index.has_container_rules {
-            self.push_container(node, &styles.pool, style);
-        }
+        self.push_container(node, &styles.pool, style);
         if let Some(child) = first_child {
             let child_filter = filter.union(class_scan.bloom);
             let child_anc_structural = anc_structural
@@ -1007,13 +1017,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
         };
         if self.index.has_pseudo_rules {
             let before = self.container_stack.len();
-            if self.index.has_container_rules {
-                self.push_container(node, &styles.pool, style);
-            }
+            self.push_container(node, &styles.pool, style);
             self.resolve_pseudo_styles(node, filter, style, styles, key.state, child_flex_grid);
-            if self.index.has_container_rules {
-                self.pop_containers_to(before);
-            }
+            self.pop_containers_to(before);
         }
         let my_equiv = if !flags.has(MissFlags::HAS_CHILDREN) {
             0
@@ -1672,7 +1678,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 self.ensure_rule_decls(idx as usize);
             }
         }
-        let (env, limits) = (self.env, self.limits);
+        let (env, limits) = (self.env_with_container(node), self.limits);
         let inline = dom.inline_style(node).map(|style_text| {
             inline_decls(
                 style_text,
@@ -2095,7 +2101,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             }
             return;
         }
-        let (env, limits) = (self.env, self.limits);
+        let (env, limits) = (self.env_with_container(node), self.limits);
         let sources = WinnerSources {
             eager: &index.decls,
             lazy: lazy_decls,
