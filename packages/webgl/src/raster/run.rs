@@ -636,6 +636,9 @@ impl<'a> Raster<'a> {
             ctx.cache.depth_store = false;
         }
         let ctx: &'a DrawCtx<'a> = ctx;
+        let fast_2d = native_kernel.map_or(Fast2DTable::empty(), |k| {
+            Fast2DTable::for_kernel(k, ctx.samplers)
+        });
         hiz.written = [0; 16];
         hiz.written_z = [0.0; 16];
         hiz.tri_blocks = 0;
@@ -652,6 +655,7 @@ impl<'a> Raster<'a> {
             consts,
             tile,
             zless: ZlessTri::default(),
+            fast_2d,
             vm_ready: false,
             fast_opaque,
             fast_opaque_discard,

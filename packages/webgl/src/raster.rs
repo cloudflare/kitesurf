@@ -44,7 +44,7 @@ use core::arch::wasm32::i16x8_narrow_i32x4;
 pub(crate) mod fast_kernels;
 
 pub use crate::shader::gale::TapeAux;
-pub(crate) use self::fast_kernels::NativeFragKernel;
+pub(crate) use self::fast_kernels::{Fast2DTable, NativeFragKernel};
 
 /// Recognizes the fragment kernel, optionally allowing a tape carrying `discard`.
 #[inline(never)]
@@ -544,6 +544,7 @@ struct Raster<'a> {
     consts: &'a mut VrsConsts,
     tile: &'a mut Rect,
     zless: ZlessTri,
+    fast_2d: Fast2DTable<'a>,
     vm_ready: bool,
     /// Per-draw fast-path predicates, so `flush` never re-derives them per batch.
     fast_opaque: bool,

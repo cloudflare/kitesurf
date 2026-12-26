@@ -10,6 +10,7 @@
 use crate::math::{Lane4, Lane16};
 pub use crate::shader::gale::TapeAux;
 use crate::shader::ir::TextureSampler;
+use crate::texture::Fast2DUnit;
 
 use self::eval::{eval_tape, eval_tape_owned};
 use self::specialized::{apply_color_mod_in_place, eval_normal_mapped_tex2d};
@@ -104,14 +105,31 @@ impl NativeFragKernel {
         }
     }
 
-    /// Evaluates the kernel for one 16-lane batch into `outs[0]`. `inputs` are the
-    /// interpolated varying registers the VM would load. Returns false when a slot
-    /// the kernel needs is missing, so the caller can fall back to the VM.
+    /// Evaluates the kernel with no pre-resolved sampler table, resolving per batch.
+    #[allow(dead_code)]
     pub(crate) fn eval_color(
         &self,
         inputs: &[Lane16],
         uniforms: &[f32],
         samplers: &dyn TextureSampler,
+        active: Lane16,
+        outs: &mut [[Lane16; 4]],
+        tape_regs: &mut [Lane16; 32],
+    ) -> bool {
+        let fast_2d = Fast2DTable::empty();
+        self.eval_color_fast(
+            inputs, uniforms, samplers, &fast_2d, active, outs, tape_regs,
+        )
+    }
+
+    /// `eval_color` sampling through the pre-resolved `fast_2d` units.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn eval_color_fast(
+        &self,
+        inputs: &[Lane16],
+        uniforms: &[f32],
+        samplers: &dyn TextureSampler,
+        fast_2d: &Fast2DTable<'_>,
         active: Lane16,
         outs: &mut [[Lane16; 4]],
         tape_regs: &mut [Lane16; 32],
@@ -163,11 +181,15 @@ impl NativeFragKernel {
                 let Some(out) = outs.first_mut() else {
                     return false;
                 };
-                samplers.sample_2d_16(*sampler, &uv[0], &uv[1], &active, out);
+                if let Some(unit) = fast_2d.get(*sampler) {
+                    unit.sample_into(&uv[0], &uv[1], &active, out);
+                } else {
+                    samplers.sample_2d_16(*sampler, &uv[0], &uv[1], &active, out);
+                }
                 apply_color_mod_in_place(color, inputs, uniforms, out)
             }
             Self::NormalMappedTex2D { .. } => {
-                eval_normal_mapped_tex2d(inputs, uniforms, samplers, self, &active, outs)
+                eval_normal_mapped_tex2d(inputs, uniforms, samplers, fast_2d, self, &active, outs)
             }
             Self::Micro(tape) => {
                 // A discard tape needs `eval_color_discard`; falling back keeps discards exact.
@@ -175,7 +197,7 @@ impl NativeFragKernel {
                     return false;
                 }
                 eval_tape(
-                    tape, inputs, uniforms, samplers, &active, outs, None, tape_regs, None,
+                    tape, inputs, uniforms, samplers, fast_2d, &active, outs, None, tape_regs, None,
                 )
             }
             Self::CompiledWasm(shader) => crate::shader::gale::eval_compiled_frag(
@@ -185,12 +207,30 @@ impl NativeFragKernel {
     }
 
     /// Evaluates a micro tape with fragment builtins and derivative scale.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub(crate) fn eval_color_ctx(
         &self,
         inputs: &[Lane16],
         uniforms: &[f32],
         samplers: &dyn TextureSampler,
+        active: Lane16,
+        outs: &mut [[Lane16; 4]],
+        tape_regs: &mut [Lane16; 32],
+        aux: Option<&TapeAux<'_>>,
+    ) -> bool {
+        let fast_2d = Fast2DTable::empty();
+        self.eval_color_ctx_fast(
+            inputs, uniforms, samplers, &fast_2d, active, outs, tape_regs, aux,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn eval_color_ctx_fast(
+        &self,
+        inputs: &[Lane16],
+        uniforms: &[f32],
+        samplers: &dyn TextureSampler,
+        fast_2d: &Fast2DTable<'_>,
         active: Lane16,
         outs: &mut [[Lane16; 4]],
         tape_regs: &mut [Lane16; 32],
@@ -202,13 +242,13 @@ impl NativeFragKernel {
                     return false;
                 }
                 eval_tape(
-                    tape, inputs, uniforms, samplers, &active, outs, None, tape_regs, aux,
+                    tape, inputs, uniforms, samplers, fast_2d, &active, outs, None, tape_regs, aux,
                 )
             }
             Self::CompiledWasm(shader) => crate::shader::gale::eval_compiled_frag(
                 *shader, inputs, uniforms, samplers, active, outs, None, aux,
             ),
-            _ => self.eval_color(inputs, uniforms, samplers, active, outs, tape_regs),
+            _ => self.eval_color_fast(inputs, uniforms, samplers, fast_2d, active, outs, tape_regs),
         }
     }
 
@@ -261,6 +301,33 @@ impl NativeFragKernel {
         tape_regs: &mut [Lane16; 32],
         aux: Option<&TapeAux<'_>>,
     ) -> bool {
+        let fast_2d = Fast2DTable::empty();
+        self.eval_color_discard_ctx_fast(
+            inputs,
+            uniforms,
+            samplers,
+            &fast_2d,
+            active,
+            outs,
+            discard_mask,
+            tape_regs,
+            aux,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn eval_color_discard_ctx_fast(
+        &self,
+        inputs: &[Lane16],
+        uniforms: &[f32],
+        samplers: &dyn TextureSampler,
+        fast_2d: &Fast2DTable<'_>,
+        active: Lane16,
+        outs: &mut [[Lane16; 4]],
+        discard_mask: &mut u16,
+        tape_regs: &mut [Lane16; 32],
+        aux: Option<&TapeAux<'_>>,
+    ) -> bool {
         *discard_mask = 0;
         match self {
             Self::Micro(tape) => {
@@ -272,6 +339,7 @@ impl NativeFragKernel {
                     inputs,
                     uniforms,
                     samplers,
+                    fast_2d,
                     active,
                     outs,
                     Some(discard_mask),
@@ -289,8 +357,66 @@ impl NativeFragKernel {
                 Some(discard_mask),
                 aux,
             ),
-            _ => self.eval_color(inputs, uniforms, samplers, active, outs, tape_regs),
+            _ => self.eval_color_fast(inputs, uniforms, samplers, fast_2d, active, outs, tape_regs),
         }
+    }
+}
+
+/// Pre-resolved 2D sampler units for one kernel, so a batch samples through a direct
+/// call instead of the `TextureSampler` vtable and a per-batch resolve.
+#[derive(Clone, Copy)]
+pub(crate) struct Fast2DTable<'a> {
+    units: [Option<Fast2DUnit<'a>>; 8],
+    /// Bit `s` set when slot `s` was pre-resolved; a set bit with a `None` slot is a
+    /// bound unit that is not a single-level fast 2D texture.
+    mask: u8,
+}
+
+impl<'a> Fast2DTable<'a> {
+    pub(crate) const fn empty() -> Self {
+        Self {
+            units: [None; 8],
+            mask: 0,
+        }
+    }
+
+    /// Resolves the 2D units `kernel` samples once, so no batch resolves them again.
+    pub(crate) fn for_kernel(kernel: &NativeFragKernel, samplers: &'a dyn TextureSampler) -> Self {
+        let mut table = Self::empty();
+        match kernel {
+            NativeFragKernel::TexturedModulated { sampler, .. }
+            | NativeFragKernel::NormalMappedTex2D { sampler, .. } => {
+                table.resolve(*sampler, samplers);
+            }
+            NativeFragKernel::Micro(tape) => {
+                for op in tape.ops() {
+                    let sampler = match op.kind() & 0x1f {
+                        K_SAMPLE2D => op.c(),
+                        K_SAMPLE2D_MULS | K_SAMPLE2D_MADD => ops::fused_sampler(op),
+                        _ => continue,
+                    };
+                    table.resolve(sampler, samplers);
+                }
+            }
+            _ => {}
+        }
+        table
+    }
+
+    #[inline(always)]
+    pub(crate) fn get(&self, sampler: u8) -> Option<&Fast2DUnit<'a>> {
+        if sampler < 8 && (self.mask & (1u8 << sampler)) != 0 {
+            return self.units[usize::from(sampler)].as_ref();
+        }
+        None
+    }
+
+    fn resolve(&mut self, sampler: u8, samplers: &'a dyn TextureSampler) {
+        if sampler >= 8 || self.mask & (1u8 << sampler) != 0 {
+            return;
+        }
+        self.mask |= 1u8 << sampler;
+        self.units[usize::from(sampler)] = samplers.fast_2d_unit(sampler);
     }
 }
 
@@ -590,5 +716,53 @@ impl MicroTape {
     /// Number of entries used in the scalar UV delta table.
     pub(crate) fn uv_delta_count(&self) -> u8 {
         self.uv_delta_count
+    }
+}
+
+#[cfg(test)]
+mod fast_2d_table_tests {
+    use super::*;
+    use crate::texture::{
+        BoundSamplers, SamplerState, TexDataType, TexFormat, Texture, TextureTarget, UnpackParams,
+    };
+
+    fn pot_texture() -> Texture {
+        let mut tex = Texture::new(TextureTarget::Tex2D);
+        let px = [0x7F; 4 * 4 * 4];
+        tex.upload_2d(
+            0,
+            0,
+            4,
+            4,
+            TexFormat::Rgba8,
+            TexDataType::UnsignedByte,
+            Some(&px),
+            UnpackParams::default(),
+        )
+        .expect("upload");
+        tex
+    }
+
+    #[test]
+    fn fast_2d_table_resolves_only_the_kernels_sampler_bits() {
+        let tex = pot_texture();
+        let mut bound = BoundSamplers::new();
+        assert!(bound.bind(3, &tex, SamplerState::default()));
+        let kernel = NativeFragKernel::TexturedModulated {
+            uv_slot: 0,
+            sampler: 3,
+            color: ColorMod::None,
+        };
+        let table = Fast2DTable::for_kernel(&kernel, &bound);
+        assert_eq!(table.mask, 1 << 3, "only the kernel's sampler bit is set");
+        assert!(table.get(3).is_some(), "sampler 3 resolves to a fast unit");
+        assert!(table.get(0).is_none(), "an unreferenced sampler stays None");
+        assert!(
+            table.get(9).is_none(),
+            "a sampler past the table stays None"
+        );
+        let none = Fast2DTable::for_kernel(&NativeFragKernel::DepthOnly, &bound);
+        assert_eq!(none.mask, 0, "a kernel with no 2D sample resolves nothing");
+        assert!(Fast2DTable::empty().get(3).is_none());
     }
 }

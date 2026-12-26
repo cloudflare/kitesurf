@@ -305,10 +305,11 @@ impl<'a> Raster<'a> {
                     tape_regs,
                     ..
                 } = &mut *self.batch;
-                if kernel.eval_color(
+                if kernel.eval_color_fast(
                     fs_in.as_slice(),
                     ctx.fs_uniforms,
                     ctx.samplers,
+                    &self.fast_2d,
                     active,
                     &mut outs[..],
                     tape_regs,
@@ -348,14 +349,16 @@ impl<'a> Raster<'a> {
                         tape_regs,
                         ..
                     } = &mut *self.batch;
-                    if kernel.eval_color_discard(
+                    if kernel.eval_color_discard_ctx_fast(
                         fs_in.as_slice(),
                         ctx.fs_uniforms,
                         ctx.samplers,
+                        &self.fast_2d,
                         active,
                         &mut outs[..],
                         &mut discard_mask,
                         tape_regs,
+                        None,
                     ) {
                         #[cfg(test)]
                         {
@@ -389,10 +392,11 @@ impl<'a> Raster<'a> {
             frag_y: &*frag_y,
             deriv_scale: 1.0,
         };
-        kernel.eval_color_ctx(
+        kernel.eval_color_ctx_fast(
             fs_in.as_slice(),
             ctx.fs_uniforms,
             ctx.samplers,
+            &self.fast_2d,
             active,
             &mut outs[..],
             tape_regs,
@@ -424,10 +428,11 @@ impl<'a> Raster<'a> {
             frag_y: &*frag_y,
             deriv_scale: 1.0,
         };
-        kernel.eval_color_discard_ctx(
+        kernel.eval_color_discard_ctx_fast(
             fs_in.as_slice(),
             ctx.fs_uniforms,
             ctx.samplers,
+            &self.fast_2d,
             active,
             &mut outs[..],
             discard_mask,
@@ -472,10 +477,11 @@ impl<'a> Raster<'a> {
                     (None, Some(coarse)) => coarse,
                     (None, None) => ctx.samplers,
                 };
-                if kernel.eval_color(
+                if kernel.eval_color_fast(
                     fs_in.as_slice(),
                     ctx.fs_uniforms,
                     samplers,
+                    &self.fast_2d,
                     mask16(cov),
                     &mut outs[..],
                     tape_regs,

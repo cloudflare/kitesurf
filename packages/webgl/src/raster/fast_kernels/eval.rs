@@ -65,6 +65,7 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
     inputs: &[Lane16],
     uniforms: &[f32],
     samplers: &dyn TextureSampler,
+    fast_2d: &Fast2DTable<'_>,
     active: &Lane16,
     outs: &mut [[Lane16; 4]],
     mut discard_mask: Option<&mut u16>,
@@ -102,10 +103,15 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
             // A fused sample op resolves its unit once per run of taps that share it, so a
             // 9-tap blur reuses one level, filter and wrap resolution instead of per tap.
             let sampler = fused_sampler(op);
-            if fast_unit.as_ref().map(|(cached, _)| *cached) != Some(sampler) {
-                resolve_fast_unit(&mut fast_unit, samplers, sampler);
-            }
-            let unit = fast_unit.as_ref().and_then(|(_, unit)| unit.as_ref());
+            // A pre-resolved table already holds this draw's units, so no batch resolves.
+            let unit = if fast_2d.mask != 0 {
+                fast_2d.get(sampler)
+            } else {
+                if fast_unit.as_ref().map(|(cached, _)| *cached) != Some(sampler) {
+                    resolve_fast_unit(&mut fast_unit, samplers, sampler);
+                }
+                fast_unit.as_ref().and_then(|(_, unit)| unit.as_ref())
+            };
             if kind == K_SAMPLE2D_MADD {
                 if op.kind() & 0x80 != 0 {
                     let regs = &mut *tape_regs;
@@ -174,7 +180,9 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
         match kind {
             K_SAMPLE2D => {
                 let sampler = op.c();
-                let unit = if cache_fast_unit {
+                let unit = if fast_2d.mask != 0 {
+                    fast_2d.get(sampler)
+                } else if cache_fast_unit {
                     cached_fast_unit(&mut fast_unit, samplers, sampler)
                 } else {
                     None
@@ -722,6 +730,7 @@ pub(super) fn eval_tape_owned(
     inputs: &[Lane16],
     uniforms: &[f32],
     samplers: &dyn TextureSampler,
+    fast_2d: &Fast2DTable<'_>,
     active: Lane16,
     outs: &mut [[Lane16; 4]],
     discard_mask: Option<&mut u16>,
@@ -733,6 +742,7 @@ pub(super) fn eval_tape_owned(
         inputs,
         uniforms,
         samplers,
+        fast_2d,
         &active,
         outs,
         discard_mask,
@@ -749,6 +759,7 @@ pub(super) fn eval_tape(
     inputs: &[Lane16],
     uniforms: &[f32],
     samplers: &dyn TextureSampler,
+    fast_2d: &Fast2DTable<'_>,
     active: &Lane16,
     outs: &mut [[Lane16; 4]],
     mut discard_mask: Option<&mut u16>,
@@ -764,22 +775,22 @@ pub(super) fn eval_tape(
         let mask = discard_mask.as_deref_mut();
         if tape.has_fused() {
             eval_tape_ops::<16, true>(
-                tape, ops, inputs, uniforms, samplers, active, outs, mask, tape_regs, aux,
+                tape, ops, inputs, uniforms, samplers, fast_2d, active, outs, mask, tape_regs, aux,
             )
         } else {
             eval_tape_ops::<16, false>(
-                tape, ops, inputs, uniforms, samplers, active, outs, mask, tape_regs, aux,
+                tape, ops, inputs, uniforms, samplers, fast_2d, active, outs, mask, tape_regs, aux,
             )
         }
     } else {
         let mask = discard_mask;
         if tape.has_fused() {
             eval_tape_ops::<32, true>(
-                tape, ops, inputs, uniforms, samplers, active, outs, mask, tape_regs, aux,
+                tape, ops, inputs, uniforms, samplers, fast_2d, active, outs, mask, tape_regs, aux,
             )
         } else {
             eval_tape_ops::<32, false>(
-                tape, ops, inputs, uniforms, samplers, active, outs, mask, tape_regs, aux,
+                tape, ops, inputs, uniforms, samplers, fast_2d, active, outs, mask, tape_regs, aux,
             )
         }
     }

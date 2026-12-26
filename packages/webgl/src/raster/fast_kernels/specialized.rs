@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use super::{ColorMod, Leaf, NativeFragKernel};
+use super::{ColorMod, Fast2DTable, Leaf, NativeFragKernel};
 use crate::math::{Lane4, Lane16};
 use crate::shader::ir::TextureSampler;
 
@@ -54,6 +54,7 @@ pub(super) fn eval_normal_mapped_tex2d(
     inputs: &[Lane16],
     uniforms: &[f32],
     samplers: &dyn TextureSampler,
+    fast_2d: &Fast2DTable<'_>,
     kernel: &NativeFragKernel,
     active: &Lane16,
     outs: &mut [[Lane16; 4]],
@@ -79,6 +80,7 @@ pub(super) fn eval_normal_mapped_tex2d(
             inputs,
             uniforms,
             samplers,
+            fast_2d,
             normal_slot,
             uv_scale,
             uv_bias,
@@ -106,7 +108,11 @@ pub(super) fn eval_normal_mapped_tex2d(
         &mut u_row[0],
         &mut v_row[0],
     );
-    samplers.sample_2d_16(*sampler, &u_row[0], &v_row[0], active, out);
+    if let Some(unit) = fast_2d.get(*sampler) {
+        unit.sample_into(&u_row[0], &v_row[0], active, out);
+    } else {
+        samplers.sample_2d_16(*sampler, &u_row[0], &v_row[0], active, out);
+    }
     apply_color_mod_in_place(color, inputs, uniforms, out)
 }
 
@@ -118,6 +124,7 @@ fn eval_normal_mapped_tex2d_local(
     inputs: &[Lane16],
     uniforms: &[f32],
     samplers: &dyn TextureSampler,
+    fast_2d: &Fast2DTable<'_>,
     normal_slot: usize,
     uv_scale: &[f32; 2],
     uv_bias: &[f32; 2],
@@ -145,7 +152,11 @@ fn eval_normal_mapped_tex2d_local(
         &mut u_row[0],
         &mut v_row[0],
     );
-    samplers.sample_2d_16(sampler, &uv[0], &uv[1], active, out);
+    if let Some(unit) = fast_2d.get(sampler) {
+        unit.sample_into(&uv[0], &uv[1], active, out);
+    } else {
+        samplers.sample_2d_16(sampler, &uv[0], &uv[1], active, out);
+    }
     apply_color_mod_in_place(color, inputs, uniforms, out)
 }
 
