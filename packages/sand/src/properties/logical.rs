@@ -125,12 +125,42 @@ fn axis_prop(wm: WritingMode, horizontal_tb: PropertyId, vertical: PropertyId) -
     }
 }
 
+fn corner_prop(block: Side, inline: Side, table: [PropertyId; 4]) -> PropertyId {
+    let (vertical, horizontal) = if matches!(block, Side::Top | Side::Bottom) {
+        (block, inline)
+    } else {
+        (inline, block)
+    };
+    let index = match (vertical, horizontal) {
+        (Side::Top, Side::Left) => 0,
+        (Side::Top, Side::Right) => 1,
+        (Side::Bottom, Side::Left) => 2,
+        _ => 3,
+    };
+    table[index]
+}
+
+const RADII: [PropertyId; 4] = [
+    BorderTopLeftRadius,
+    BorderTopRightRadius,
+    BorderBottomLeftRadius,
+    BorderBottomRightRadius,
+];
+const CORNER_SHAPES: [PropertyId; 4] = [
+    CornerTopLeftShape,
+    CornerTopRightShape,
+    CornerBottomLeftShape,
+    CornerBottomRightShape,
+];
+
 /// Resolve a logical longhand property to its physical counterpart.
 pub fn resolve_logical_property(prop: PropertyId, wm: WritingMode, dir: Direction) -> PropertyId {
     if let Some((props, edge)) = side_props(prop) {
         let side = edge_side(edge, wm, dir);
         return props[side as usize];
     }
+    let block = block_start(wm);
+    let inline = inline_start(wm, dir);
     match prop {
         BlockSize => axis_prop(wm, Height, Width),
         InlineSize => axis_prop(wm, Width, Height),
@@ -138,6 +168,20 @@ pub fn resolve_logical_property(prop: PropertyId, wm: WritingMode, dir: Directio
         MinInlineSize => axis_prop(wm, MinWidth, MinHeight),
         MaxBlockSize => axis_prop(wm, MaxHeight, MaxWidth),
         MaxInlineSize => axis_prop(wm, MaxWidth, MaxHeight),
+        OverflowBlock => axis_prop(wm, OverflowY, OverflowX),
+        OverflowInline => axis_prop(wm, OverflowX, OverflowY),
+        OverscrollBehaviorBlock => axis_prop(wm, OverscrollBehaviorY, OverscrollBehaviorX),
+        OverscrollBehaviorInline => axis_prop(wm, OverscrollBehaviorX, OverscrollBehaviorY),
+        ContainIntrinsicBlockSize => axis_prop(wm, ContainIntrinsicHeight, ContainIntrinsicWidth),
+        ContainIntrinsicInlineSize => axis_prop(wm, ContainIntrinsicWidth, ContainIntrinsicHeight),
+        BorderStartStartRadius => corner_prop(block, inline, RADII),
+        BorderStartEndRadius => corner_prop(block, inline.opposite(), RADII),
+        BorderEndStartRadius => corner_prop(block.opposite(), inline, RADII),
+        BorderEndEndRadius => corner_prop(block.opposite(), inline.opposite(), RADII),
+        CornerStartStartShape => corner_prop(block, inline, CORNER_SHAPES),
+        CornerStartEndShape => corner_prop(block, inline.opposite(), CORNER_SHAPES),
+        CornerEndStartShape => corner_prop(block.opposite(), inline, CORNER_SHAPES),
+        CornerEndEndShape => corner_prop(block.opposite(), inline.opposite(), CORNER_SHAPES),
         _ => prop,
     }
 }
@@ -209,6 +253,42 @@ mod tests {
             assert_eq!(resolve(MarginInlineStart), inline_start);
             assert_eq!(resolve(MarginInlineEnd), inline_end);
         }
+    }
+
+    #[test]
+    fn logical_physical_pairs_map() {
+        assert_eq!(
+            resolve_logical_property(OverflowBlock, HorizontalTb, Ltr),
+            OverflowY
+        );
+        assert_eq!(
+            resolve_logical_property(OverflowInline, HorizontalTb, Ltr),
+            OverflowX
+        );
+        assert_eq!(
+            resolve_logical_property(OverflowBlock, VerticalRl, Ltr),
+            OverflowX
+        );
+        assert_eq!(
+            resolve_logical_property(OverscrollBehaviorInline, VerticalLr, Ltr),
+            OverscrollBehaviorY
+        );
+        assert_eq!(
+            resolve_logical_property(ContainIntrinsicBlockSize, HorizontalTb, Ltr),
+            ContainIntrinsicHeight
+        );
+        assert_eq!(
+            resolve_logical_property(BorderStartStartRadius, HorizontalTb, Rtl),
+            BorderTopRightRadius
+        );
+        assert_eq!(
+            resolve_logical_property(BorderEndEndRadius, VerticalRl, Ltr),
+            BorderBottomLeftRadius
+        );
+        assert_eq!(
+            resolve_logical_property(CornerStartEndShape, HorizontalTb, Ltr),
+            CornerTopRightShape
+        );
     }
 
     #[test]

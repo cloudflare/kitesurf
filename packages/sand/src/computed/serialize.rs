@@ -6,7 +6,7 @@
 
 use crate::computed::types::*;
 use crate::computed::StylePool;
-use crate::properties::{lookup_property, property_meta, ValueGrammar};
+use crate::properties::{lookup_property, property_meta, resolve_logical_property, ValueGrammar};
 use crate::values::calc::CalcNode;
 
 impl StylePool {
@@ -26,12 +26,20 @@ impl StylePool {
 
     fn serialize_standard(&self, id: StyleId, prop: &str) -> Option<String> {
         let style = self.get(id);
-        if let Some(prop_id) = lookup_property(prop) {
-            if property_meta(prop_id).grammar == ValueGrammar::Ext {
+        let prop_id = lookup_property(prop).map(|prop_id| {
+            let physical = resolve_logical_property(prop_id, style.writing_mode, style.direction);
+            (prop_id, physical)
+        });
+        let prop = match prop_id {
+            Some((_, physical)) => property_meta(physical).name,
+            None => prop,
+        };
+        if let Some((_, physical)) = prop_id {
+            if property_meta(physical).grammar == ValueGrammar::Ext {
                 let value = self
-                    .ext_value(style.ext, prop_id)
+                    .ext_value(style.ext, physical)
                     .cloned()
-                    .or_else(|| crate::properties::ext::initial_value(self, prop_id))?;
+                    .or_else(|| crate::properties::ext::initial_value(self, physical))?;
                 let mut out = String::new();
                 value.write(self, &mut out);
                 return Some(out);

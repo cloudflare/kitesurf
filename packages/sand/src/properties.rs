@@ -92,8 +92,8 @@ properties! {
     BorderBottomStyle "border-bottom-style" false Keyword;
     BorderBottomWidth "border-bottom-width" false BorderWidth;
     BorderCollapse "border-collapse" true Keyword;
-    BorderEndEndRadius "border-end-end-radius" false Pending;
-    BorderEndStartRadius "border-end-start-radius" false Pending;
+    BorderEndEndRadius "border-end-end-radius" false LengthPct;
+    BorderEndStartRadius "border-end-start-radius" false LengthPct;
     BorderImageOutset "border-image-outset" false Pending;
     BorderImageRepeat "border-image-repeat" false Pending;
     BorderImageSlice "border-image-slice" false Pending;
@@ -112,8 +112,8 @@ properties! {
     BorderRightStyle "border-right-style" false Keyword;
     BorderRightWidth "border-right-width" false BorderWidth;
     BorderSpacing "border-spacing" true LengthPct;
-    BorderStartEndRadius "border-start-end-radius" false Pending;
-    BorderStartStartRadius "border-start-start-radius" false Pending;
+    BorderStartEndRadius "border-start-end-radius" false LengthPct;
+    BorderStartStartRadius "border-start-start-radius" false LengthPct;
     BorderTopColor "border-top-color" false Color;
     BorderTopLeftRadius "border-top-left-radius" false LengthPct;
     BorderTopRightRadius "border-top-right-radius" false LengthPct;
@@ -292,9 +292,9 @@ properties! {
     OutlineOffset "outline-offset" false LengthPct;
     OutlineStyle "outline-style" false Keyword;
     OutlineWidth "outline-width" false BorderWidth;
-    OverflowBlock "overflow-block" false Pending;
+    OverflowBlock "overflow-block" false Keyword;
     OverflowClipMargin "overflow-clip-margin" false Pending;
-    OverflowInline "overflow-inline" false Pending;
+    OverflowInline "overflow-inline" false Keyword;
     OverflowWrap "overflow-wrap" true Keyword;
     OverflowX "overflow-x" false Keyword;
     OverflowY "overflow-y" false Keyword;
