@@ -156,6 +156,7 @@ const SIMPLE_PSEUDO_CLASSES: &[&str] = &[
     "focus-visible",
 ];
 
+#[inline(never)]
 fn parse_simple_compound(
     src: &str,
     pos: &mut usize,
@@ -203,28 +204,26 @@ fn parse_simple_compound(
     Some(())
 }
 
+#[inline(never)]
 fn parse_simple_pseudo(compound: &str, local: &mut usize, out: &mut ParsedCompound) -> Option<()> {
     let bytes = compound.as_bytes();
     *local += 1;
     let double = bytes.get(*local) == Some(&b':');
     *local += usize::from(double);
-    let name = scan_simple_ident(compound, local)?;
-    let element = if name.eq_ignore_ascii_case("before") {
-        Some(PseudoElement::Before)
-    } else if name.eq_ignore_ascii_case("after") {
-        Some(PseudoElement::After)
-    } else {
-        None
+    let raw = scan_simple_ident(compound, local)?;
+    let mut buffer = [0u8; PSEUDO_NAME_MAX];
+    let name = lower_pseudo_name(raw, &mut buffer);
+    let element = match name {
+        "before" => Some(PseudoElement::Before),
+        "after" => Some(PseudoElement::After),
+        _ => None,
     };
     if double || element.is_some() {
         out.pseudo_element = Some(element?);
         out.specificity = out.specificity.add(Specificity::new(0, 0, 1));
         return Some(());
     }
-    if !SIMPLE_PSEUDO_CLASSES
-        .iter()
-        .any(|entry| entry.eq_ignore_ascii_case(name))
-    {
+    if !SIMPLE_PSEUDO_CLASSES.contains(&name) {
         return None;
     }
     out.ops.push(simple_pseudo(name)?);
@@ -290,6 +289,28 @@ fn build_ops(
 }
 
 #[inline(never)]
+fn finish_selector(
+    mut compounds: SmallVec<[ParsedCompound; 4]>,
+    combs: &[Combinator],
+    leading: Option<Combinator>,
+) -> CompiledSelector {
+    let (ops, specificity, pseudo_element) = build_ops(&mut compounds, combs, leading);
+    let mut flags = SelectorFeatureFlags::default();
+    collect_feature_flags(&ops, &mut flags);
+    let (required_states, doc_bloom_mask) = selector_requirements(&ops);
+    CompiledSelector {
+        rightmost_op: rightmost_op_index(&ops),
+        ancestor_hash_mask: ancestor_hash_mask(&ops),
+        ops,
+        specificity,
+        pseudo_element,
+        required_states,
+        doc_bloom_mask,
+        flags,
+    }
+}
+
+#[inline(never)]
 fn try_parse_simple_complex(
     input: &str,
     default_ns: Option<NamespaceId>,
@@ -330,23 +351,7 @@ fn try_parse_simple_complex(
     if compounds.is_empty() {
         return None;
     }
-    let (ops, specificity, pseudo_element) = build_ops(&mut compounds, combs.as_slice(), None);
-    let mut flags = SelectorFeatureFlags::default();
-    collect_feature_flags(&ops, &mut flags);
-    let (required_states, doc_bloom_mask) = selector_requirements(&ops);
-    let rightmost_op = rightmost_op_index(&ops);
-    let ancestor_hash_mask = ancestor_hash_mask(&ops);
-    let selector = CompiledSelector {
-        ops,
-        specificity,
-        rightmost_op,
-        pseudo_element,
-        ancestor_hash_mask,
-        required_states,
-        doc_bloom_mask,
-        flags,
-    };
-    Some(selector)
+    Some(finish_selector(compounds, combs.as_slice(), None))
 }
 
 #[cold]
@@ -1064,23 +1069,7 @@ impl<'a> Parser<'a> {
         if self.pos < self.src.len() {
             return Err(UnexpectedToken);
         }
-        let (ops, specificity, pseudo_element) =
-            build_ops(&mut compounds, combinators.as_slice(), leading);
-        let mut flags = SelectorFeatureFlags::default();
-        collect_feature_flags(&ops, &mut flags);
-        let rightmost_op = rightmost_op_index(&ops);
-        let mask = ancestor_hash_mask(&ops);
-        let (required_states, doc_bloom_mask) = selector_requirements(&ops);
-        Ok(CompiledSelector {
-            ops,
-            specificity,
-            rightmost_op,
-            pseudo_element,
-            ancestor_hash_mask: mask,
-            required_states,
-            doc_bloom_mask,
-            flags,
-        })
+        Ok(finish_selector(compounds, combinators.as_slice(), leading))
     }
 }
 

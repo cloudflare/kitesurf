@@ -213,10 +213,7 @@ fn eval_combination(s: &str, mut eval: impl FnMut(&str) -> bool) -> Option<bool>
         return Some(ors.into_iter().any(&mut eval));
     }
     let ands = split_top_level(s, |s, i, _| matches_keyword(s, i, "and").then_some(3));
-    if ands.len() > 1 {
-        return Some(ands.into_iter().all(&mut eval));
-    }
-    None
+    (ands.len() > 1).then(|| ands.into_iter().all(&mut eval))
 }
 
 fn eval_media_query<M: MediaEnv>(query: &str, media: &M, limits: &StyleLimits) -> bool {
@@ -237,6 +234,7 @@ fn eval_media_query<M: MediaEnv>(query: &str, media: &M, limits: &StyleLimits) -
         && eval_media_condition(trimmed, media, limits, 0).is_some_and(|matched| matched != negate)
 }
 
+#[inline(never)]
 fn eval_typed_media_query<M: MediaEnv>(
     rest: &str,
     negate: bool,
@@ -265,49 +263,35 @@ fn eval_typed_media_query<M: MediaEnv>(
     result != negate
 }
 
+#[inline(never)]
 fn eval_media_comb<M: MediaEnv>(
     s: &str,
     media: &M,
     limits: &StyleLimits,
     depth: u16,
 ) -> Option<Option<bool>> {
-    let (mut unknown, mut decided) = (false, false);
-    let split = visit_top_level(
-        s,
-        |s, i, _| matches_keyword(s, i, "or").then_some(2),
-        |part| {
-            let verdict = eval_media_condition(part, media, limits, depth + 1);
-            unknown |= verdict.is_none();
-            decided |= verdict == Some(true);
-            decided
-        },
-    );
-    if split {
+    for (kw, len, decisive) in [("or", 2, true), ("and", 3, false)] {
+        let (mut unknown, mut decided) = (false, false);
+        let split = visit_top_level(
+            s,
+            |s, i, _| matches_keyword(s, i, kw).then_some(len),
+            |part| {
+                let verdict = eval_media_condition(part, media, limits, depth + 1);
+                unknown |= verdict.is_none();
+                decided |= verdict == Some(decisive);
+                decided
+            },
+        );
+        if !split {
+            continue;
+        }
         return Some(if decided {
-            Some(true)
+            Some(decisive)
         } else {
-            (!unknown).then_some(false)
+            (!unknown).then_some(!decisive)
         });
     }
-    let (mut unknown, mut decided) = (false, false);
-    let split = visit_top_level(
-        s,
-        |s, i, _| matches_keyword(s, i, "and").then_some(3),
-        |part| {
-            let verdict = eval_media_condition(part, media, limits, depth + 1);
-            unknown |= verdict.is_none();
-            decided |= verdict == Some(false);
-            decided
-        },
-    );
-    if !split {
-        return None;
-    }
-    Some(if decided {
-        Some(false)
-    } else {
-        (!unknown).then_some(true)
-    })
+    None
 }
 
 fn eval_media_condition<M: MediaEnv>(
@@ -343,6 +327,7 @@ fn eq_pair(name: &str, value: &str, expected_name: &str, expected_value: &str) -
     name.eq_ignore_ascii_case(expected_name) && value.eq_ignore_ascii_case(expected_value)
 }
 
+#[inline(never)]
 fn eval_named_feature<M: MediaEnv>(
     name: &str,
     value: &str,
@@ -400,24 +385,25 @@ fn feature_bound(name: &str) -> (&str, &str) {
     }
 }
 
+#[inline(never)]
 fn feature_actual<M: MediaEnv>(base: &str, media: &M) -> Option<f32> {
-    if base.eq_ignore_ascii_case("width") {
-        Some(media.viewport_width())
-    } else if base.eq_ignore_ascii_case("height") {
-        Some(media.viewport_height())
-    } else if base.eq_ignore_ascii_case("aspect-ratio") {
-        if media.viewport_height() == 0.0 {
-            Some(0.0)
-        } else {
-            Some(media.viewport_width() / media.viewport_height())
+    match canonical_feature(base)? {
+        "width" => Some(media.viewport_width()),
+        "height" => Some(media.viewport_height()),
+        "aspect-ratio" => {
+            let height = media.viewport_height();
+            if height == 0.0 {
+                Some(0.0)
+            } else {
+                Some(media.viewport_width() / height)
+            }
         }
-    } else if base.eq_ignore_ascii_case("resolution") {
-        Some(media.device_pixel_ratio())
-    } else {
-        None
+        "resolution" => Some(media.device_pixel_ratio()),
+        _ => None,
     }
 }
 
+#[inline(never)]
 fn compare_feature<M: MediaEnv>(
     base: &str,
     op: &str,
@@ -426,12 +412,10 @@ fn compare_feature<M: MediaEnv>(
     limits: &StyleLimits,
 ) -> Option<bool> {
     let actual = feature_actual(base, media)?;
-    let target = if base.eq_ignore_ascii_case("aspect-ratio") {
-        parse_ratio(raw)?
-    } else if base.eq_ignore_ascii_case("resolution") {
-        parse_resolution(raw)?
-    } else {
-        parse_length_px(raw, media, limits)?
+    let target = match canonical_feature(base)? {
+        "aspect-ratio" => parse_ratio(raw)?,
+        "resolution" => parse_resolution(raw)?,
+        _ => parse_length_px(raw, media, limits)?,
     };
     Some(compare(actual, op, target))
 }
@@ -502,6 +486,7 @@ fn flip_op(op: &str) -> &str {
     }
 }
 
+#[inline(never)]
 fn range_tokens(s: &str) -> Vec<&str> {
     let bytes = s.as_bytes();
     let mut out = Vec::new();
@@ -539,6 +524,7 @@ fn valid_op(op: &str) -> bool {
     matches!(op, "<" | ">" | "<=" | ">=" | "=")
 }
 
+#[inline(never)]
 fn eval_range_feature<M: MediaEnv>(inner: &str, media: &M, limits: &StyleLimits) -> Option<bool> {
     let tokens = range_tokens(inner);
     match tokens.as_slice() {
@@ -577,6 +563,7 @@ fn eval_range_feature<M: MediaEnv>(inner: &str, media: &M, limits: &StyleLimits)
     }
 }
 
+#[inline(never)]
 fn eval_selector_fn(s: &str, limits: &StyleLimits) -> Option<bool> {
     let prefix = "selector";
     let open = prefix.len();
@@ -605,41 +592,51 @@ fn has_top_level_colon(s: &str) -> bool {
     false
 }
 
-fn eval_supports(s: &str, limits: &StyleLimits, depth: u16) -> bool {
-    if depth >= limits.max_nesting_depth || s.is_empty() {
-        return false;
-    }
-    if let Some(rest) = take_word(s, "not") {
-        return !eval_supports(rest.trim_ascii(), limits, depth + 1);
-    }
-    if let Some(result) = eval_selector_fn(s, limits) {
-        return result;
-    }
-    if let Some(result) = eval_combination(s, |part| {
+#[inline(never)]
+fn eval_supports_comb(s: &str, limits: &StyleLimits, depth: u16) -> Option<bool> {
+    eval_combination(s, |part| {
         eval_supports(part.trim_ascii(), limits, depth + 1)
-    }) {
-        return result;
-    }
-    let Some(inner) = strip_outer_parens(s, limits.max_nesting_depth) else {
-        return false;
-    };
-    let inner = inner.trim_ascii();
-    if inner.starts_with('(') || take_word(inner, "not").is_some() {
-        return eval_supports(inner, limits, depth + 1);
-    }
-    if let Some(result) = eval_selector_fn(inner, limits) {
-        return result;
-    }
-    if !has_top_level_colon(inner) {
-        if let Some(result) = eval_combination(inner, |part| {
-            eval_supports(part.trim_ascii(), limits, depth + 1)
-        }) {
-            return result;
-        }
-    }
-    eval_supports_decl(inner, limits)
+    })
 }
 
+#[inline(never)]
+fn eval_supports(s: &str, limits: &StyleLimits, depth: u16) -> bool {
+    let (mut s, mut depth) = (s, depth);
+    loop {
+        if depth >= limits.max_nesting_depth || s.is_empty() {
+            return false;
+        }
+        if let Some(rest) = take_word(s, "not") {
+            return !eval_supports(rest.trim_ascii(), limits, depth + 1);
+        }
+        if let Some(result) = eval_selector_fn(s, limits) {
+            return result;
+        }
+        if let Some(result) = eval_supports_comb(s, limits, depth) {
+            return result;
+        }
+        let Some(inner) = strip_outer_parens(s, limits.max_nesting_depth) else {
+            return false;
+        };
+        let inner = inner.trim_ascii();
+        if inner.starts_with('(') || take_word(inner, "not").is_some() {
+            s = inner;
+            depth += 1;
+            continue;
+        }
+        if let Some(result) = eval_selector_fn(inner, limits) {
+            return result;
+        }
+        if !has_top_level_colon(inner) {
+            if let Some(result) = eval_supports_comb(inner, limits, depth) {
+                return result;
+            }
+        }
+        return eval_supports_decl(inner, limits);
+    }
+}
+
+#[inline(never)]
 fn eval_supports_decl(inner: &str, limits: &StyleLimits) -> bool {
     let Some((name, value)) = inner.split_once(':') else {
         return false;
@@ -697,6 +694,7 @@ const UNCOMPUTED_SUPPORTED_PROPERTIES: [&str; 22] = [
     "mask-size",
 ];
 
+#[inline(never)]
 fn is_uncomputed_supported_property(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     UNCOMPUTED_SUPPORTED_PROPERTIES

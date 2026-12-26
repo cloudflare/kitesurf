@@ -14,7 +14,7 @@ use crate::atom::{AtomId, AtomTable};
 use crate::conditional::{eval_media_query_list, eval_supports_condition};
 use crate::cssom::container::{compile_container_query, CompiledContainerQuery};
 use crate::cssom::PropertyRegistry;
-use crate::dom::{DomView, ElementState, MediaEnv, NodeId};
+use crate::dom::{DomView, ElementState, MediaEnv, MediaType, NodeId};
 use crate::limits::StyleLimits;
 use crate::properties::{
     expand_shorthand_into, lookup_property, lookup_shorthand, shorthand_longhands, ExpandedDecl,
@@ -242,6 +242,39 @@ pub struct RuleFilter {
     pub ancestor_mask: [u64; 2],
     pub requires_state: ElementState,
     pub flags: u8,
+}
+
+impl IndexedRule {
+    fn new(
+        selector: CompiledSelector,
+        ctx: &RuleCtx<'_>,
+        order: u32,
+        range: (u32, u32),
+        has_content: bool,
+        raw: Option<(u16, u32, u32)>,
+    ) -> Self {
+        let bloom_safe = !selector.flags.has_attrs && ctx.scope_id.is_none();
+        let is_trivial_single = selector_is_trivial_single(&selector, ctx);
+        let requires_state = rightmost_compound_state(&selector.ops);
+        Self {
+            selector,
+            origin: ctx.origin,
+            layer_rank: ctx.layer_rank,
+            source_order: order,
+            decl_start: range.0,
+            decl_len: range.1,
+            raw_decl: raw,
+            scope_id: ctx.scope_id,
+            bloom_safe,
+            has_content_decl: has_content,
+            container_query: ctx
+                .container_query
+                .as_ref()
+                .map(|query| query.compiled.clone()),
+            is_trivial_single,
+            requires_state,
+        }
+    }
 }
 
 impl RuleFilter {
@@ -1201,8 +1234,25 @@ impl<'a> RuleCtx<'a> {
     }
 }
 
-struct Builder<'a, M: MediaEnv> {
-    media: &'a M,
+macro_rules! forward_media_env {
+    ($($name:ident -> $ret:ty),* $(,)?) => {
+        $(fn $name(&self) -> $ret {
+            (**self).$name()
+        })*
+    };
+}
+
+/// Forwards every `MediaEnv` hook through a trait object so the builder and
+/// the media query evaluator compile once per module, not once per env.
+impl MediaEnv for &dyn MediaEnv {
+    forward_media_env!(
+        viewport_width -> f32, viewport_height -> f32, device_pixel_ratio -> f32,
+        media_type -> MediaType, prefers_dark_color_scheme -> bool, prefers_reduced_motion -> bool,
+    );
+}
+
+struct Builder<'a> {
+    media: &'a dyn MediaEnv,
     limits: &'a StyleLimits,
     presence: Option<&'a DocPresence>,
     index: &'a mut RuleIndex,
@@ -1272,40 +1322,40 @@ impl BucketBuilder {
         let mut scratch = Vec::new();
         // Every link becomes one rule entry, so one reserve covers all four maps.
         out.bucket_rules.reserve(self.links.len());
-        out.id_ranges = pack_buckets(
+        let maps = [
             std::mem::take(&mut self.ids),
-            &self.links,
-            atoms,
-            &mut out.bucket_rules,
-            &mut scratch,
-        );
-        out.class_ranges = pack_buckets(
             std::mem::take(&mut self.classes),
-            &self.links,
-            atoms,
-            &mut out.bucket_rules,
-            &mut scratch,
-        );
-        out.tag_ranges = pack_buckets(
             std::mem::take(&mut self.tags),
-            &self.links,
-            atoms,
-            &mut out.bucket_rules,
-            &mut scratch,
-        );
-        out.attr_ranges = pack_buckets(
             std::mem::take(&mut self.attrs),
-            &self.links,
-            atoms,
-            &mut out.bucket_rules,
-            &mut scratch,
-        );
+        ];
+        let [id_ranges, class_ranges, tag_ranges, attr_ranges] = maps
+            .map(|map| pack_buckets(map, &self.links, atoms, &mut out.bucket_rules, &mut scratch));
+        out.id_ranges = id_ranges;
+        out.class_ranges = class_ranges;
+        out.tag_ranges = tag_ranges;
+        out.attr_ranges = attr_ranges;
         out.universal = std::mem::take(&mut self.universal);
         out.universal_unconditional = std::mem::take(&mut self.universal_unconditional);
         out.universal_anc = std::mem::take(&mut self.universal_anc);
         out.by_attr = std::mem::take(&mut self.by_attr);
         out.root_rules = std::mem::take(&mut self.root_rules);
     }
+}
+
+/// At-rule prefilter for the fast stylesheet scanner.
+#[inline(never)]
+fn keep_at_rule(name: &str, prelude: &str, media: &dyn MediaEnv, limits: &StyleLimits) -> bool {
+    let name = trim_css(name).trim_start_matches('@');
+    let prelude = trim_css(prelude);
+    if name.eq_ignore_ascii_case("media") {
+        return eval_media_query_list(prelude, &media, limits);
+    }
+    if name.eq_ignore_ascii_case("supports") {
+        return eval_supports_condition(prelude, limits);
+    }
+    ["layer", "container", "scope", "property"]
+        .iter()
+        .any(|kept| name.eq_ignore_ascii_case(kept))
 }
 
 fn lower_at_name(raw: &str) -> String {
@@ -1324,23 +1374,11 @@ fn count_indexed_rules(rules: &[FastRule]) -> usize {
     count
 }
 
-impl<M: MediaEnv> Builder<'_, M> {
+impl Builder<'_> {
     fn add_sheet(&mut self, src: &str, origin: Origin) {
         let media = self.media;
         let limits = self.limits;
-        let mut keep_at = |name: &str, prelude: &str| {
-            let name = trim_css(name).trim_start_matches('@');
-            let prelude = trim_css(prelude);
-            if name.eq_ignore_ascii_case("media") {
-                return eval_media_query_list(prelude, media, limits);
-            }
-            if name.eq_ignore_ascii_case("supports") {
-                return eval_supports_condition(prelude, limits);
-            }
-            ["layer", "container", "scope", "property"]
-                .iter()
-                .any(|kept| name.eq_ignore_ascii_case(kept))
-        };
+        let mut keep_at = |name: &str, prelude: &str| keep_at_rule(name, prelude, media, limits);
         let fast_rules = scan_stylesheet_fast(src, limits, &mut keep_at);
         // Presence filtering drops dead branches, so the rule count is the better hint.
         let rule_count = count_indexed_rules(&fast_rules);
@@ -1348,32 +1386,40 @@ impl<M: MediaEnv> Builder<'_, M> {
         if self.presence.is_none() {
             self.index.decls.reserve(rule_count);
         }
-        let mut namespaces = NamespaceMap::default();
+        self.namespaces = NamespaceMap::default();
         for prelude in scan_leading_namespaces(src, limits) {
-            namespaces.declare(prelude.slice(src));
+            self.namespaces.declare(prelude.slice(src));
         }
-        self.namespaces = namespaces;
         let ctx = RuleCtx::new(origin, u16::MAX, None, None, None);
         for rule in &fast_rules {
-            if let FastRule::At {
-                name,
-                prelude,
-                block: Some(block),
-                ..
-            } = rule
-            {
-                let at_name = trim_css(name.slice(src)).trim_start_matches('@');
-                if at_name.eq_ignore_ascii_case("property") {
-                    let at_prelude = trim_css(prelude.slice(src));
-                    let text = format!("@property {at_prelude} {{{}}}", block.slice(src));
-                    let sheet = parse_stylesheet(&text, self.limits);
-                    let properties = &mut self.index.properties;
-                    properties.register_from_stylesheet(&text, &sheet);
-                    continue;
-                }
+            if !self.try_add_property_rule(rule, src) {
+                self.add_fast_rule(rule, src, &ctx);
             }
-            self.add_fast_rule(rule, src, &ctx);
         }
+    }
+
+    #[inline(never)]
+    fn try_add_property_rule(&mut self, rule: &FastRule, src: &str) -> bool {
+        let FastRule::At {
+            name,
+            prelude,
+            block: Some(block),
+            ..
+        } = rule
+        else {
+            return false;
+        };
+        let at_name = trim_css(name.slice(src)).trim_start_matches('@');
+        if !at_name.eq_ignore_ascii_case("property") {
+            return false;
+        }
+        let at_prelude = trim_css(prelude.slice(src));
+        let text = format!("@property {at_prelude} {{{}}}", block.slice(src));
+        let sheet = parse_stylesheet(&text, self.limits);
+        self.index
+            .properties
+            .register_from_stylesheet(&text, &sheet);
+        true
     }
 
     fn add_fast_rule(&mut self, rule: &FastRule, src: &str, ctx: &RuleCtx<'_>) {
@@ -1431,10 +1477,8 @@ impl<M: MediaEnv> Builder<'_, M> {
         } else {
             return;
         };
-        match child {
-            Some(child) => self.add_fast_children(nested, src, &child),
-            None => self.add_fast_children(nested, src, ctx),
-        }
+        let ctx = child.as_ref().unwrap_or(ctx);
+        self.add_fast_children(nested, src, ctx);
     }
 
     fn add_fast_children(&mut self, nested: &[FastRule], src: &str, ctx: &RuleCtx<'_>) {
@@ -1443,29 +1487,27 @@ impl<M: MediaEnv> Builder<'_, M> {
         }
     }
 
+    #[inline(never)]
     fn add_leaf_style(&mut self, selector: Span, decls: Span, src: &str, ctx: &RuleCtx<'_>) {
         let raw_sel = trim_css(selector.slice(src));
+        let flattened = match ctx.parent {
+            Some(parent) => match flatten_nested_selector(parent, raw_sel) {
+                Some(text) => Some(text),
+                None => return,
+            },
+            None => None,
+        };
         if raw_sel.as_bytes().contains(&b'|') {
-            let raw_text = match ctx
-                .parent
-                .map(|parent| flatten_nested_selector(parent, raw_sel))
-            {
-                Some(Some(flattened)) => Cow::Owned(flattened),
-                Some(None) => return,
-                None => Cow::Borrowed(raw_sel),
-            };
-            let prepared = prepare_selector(raw_text, ctx.scope_id.is_some());
+            let raw_text = flattened.as_deref().unwrap_or(raw_sel);
+            let prepared = prepare_selector(Cow::Borrowed(raw_text), ctx.scope_id.is_some());
             if parse_selector_list_with_namespaces(&prepared, self.limits, &self.namespaces)
                 .is_err()
             {
                 return;
             }
         }
-        let selector_text: Cow<'_, str> = if let Some(parent) = ctx.parent {
-            let Some(flattened) = flatten_nested_selector(parent, raw_sel) else {
-                return;
-            };
-            Cow::Owned(flattened)
+        let selector_text: Cow<'_, str> = if let Some(text) = flattened {
+            Cow::Owned(text)
         } else if let Some(presence) = self.presence {
             self.sel_scratch.clear();
             match filter_selector_list_text(raw_sel, presence, &mut self.sel_scratch) {
@@ -1477,15 +1519,9 @@ impl<M: MediaEnv> Builder<'_, M> {
             Cow::Borrowed(raw_sel)
         };
         let selector_text = prepare_selector(selector_text, ctx.scope_id.is_some());
-        let Ok(list) =
-            parse_selector_list_with_namespaces(&selector_text, self.limits, &self.namespaces)
-        else {
+        let Some(selectors) = self.parse_selectors(&selector_text) else {
             return;
         };
-        drop(selector_text);
-        let mut selectors = list.selectors;
-        selectors.retain(keep_supported_pseudo);
-        self.retain_present(&mut selectors);
         let decl_text = decls.slice(src);
         if selectors.is_empty() || trim_css(decl_text).is_empty() {
             return;
@@ -1519,23 +1555,13 @@ impl<M: MediaEnv> Builder<'_, M> {
     #[inline(never)]
     fn add_style(&mut self, rule: &StyleRule, src: &str, decls: &[RawDecl], ctx: &RuleCtx<'_>) {
         let raw = trim_css(rule.selector_span.slice(src));
-        let selector_text = if let Some(parent) = ctx.parent {
-            let Some(flattened) = flatten_nested_selector(parent, raw) else {
-                return;
-            };
-            Cow::Owned(flattened)
-        } else {
-            Cow::Borrowed(raw)
-        };
-        let selector_text = prepare_selector(selector_text, ctx.scope_id.is_some());
-        let Ok(list) =
-            parse_selector_list_with_namespaces(&selector_text, self.limits, &self.namespaces)
-        else {
+        let Some(selector_text) = nested_selector_text(ctx, raw) else {
             return;
         };
-        let mut selectors = list.selectors;
-        selectors.retain(keep_supported_pseudo);
-        self.retain_present(&mut selectors);
+        let selector_text = prepare_selector(selector_text, ctx.scope_id.is_some());
+        let Some(selectors) = self.parse_selectors(&selector_text) else {
+            return;
+        };
         if !selectors.is_empty() && rule.decl_len > 0 {
             let start = self.index.decls.len() as u32;
             let lo = rule.decl_start as usize;
@@ -1573,7 +1599,7 @@ impl<M: MediaEnv> Builder<'_, M> {
         let name = lower_at_name(at.name_span.slice(src));
         let prelude = trim_css(at.prelude_span.slice(src));
         match name.as_str() {
-            "media" if eval_media_query_list(prelude, self.media, self.limits) => {}
+            "media" if eval_media_query_list(prelude, &self.media, self.limits) => {}
             "supports" if eval_supports_condition(prelude, self.limits) => {}
             "layer" => return self.add_layer(at, src, decls, ctx),
             "container" => return self.add_container(at, src, decls, ctx),
@@ -1725,11 +1751,8 @@ impl<M: MediaEnv> Builder<'_, M> {
             }
             return None;
         }
-        let layer = if prelude.is_empty() {
-            self.ensure_layer(parent, None, ctx.origin)?
-        } else {
-            self.ensure_layer(parent, Some(prelude), ctx.origin)?
-        };
+        let name = (!prelude.is_empty()).then_some(prelude);
+        let layer = self.ensure_layer(parent, name, ctx.origin)?;
         Some(RuleCtx::new(
             ctx.origin,
             layer,
@@ -1847,6 +1870,15 @@ impl<M: MediaEnv> Builder<'_, M> {
         matcher
     }
 
+    #[inline(never)]
+    fn parse_selectors(&self, text: &str) -> Option<Vec<CompiledSelector>> {
+        let list = parse_selector_list_with_namespaces(text, self.limits, &self.namespaces).ok()?;
+        let mut selectors = list.selectors;
+        selectors.retain(keep_supported_pseudo);
+        self.retain_present(&mut selectors);
+        Some(selectors)
+    }
+
     fn retain_present(&self, selectors: &mut Vec<CompiledSelector>) {
         let Some(presence) = self.presence else {
             return;
@@ -1859,40 +1891,21 @@ impl<M: MediaEnv> Builder<'_, M> {
         ctx: &RuleCtx<'_>,
         list: Vec<CompiledSelector>,
         range: (u32, u32),
-        has_content_decl: bool,
-        raw_decl: Option<(u16, u32, u32)>,
+        content: bool,
+        raw: Option<(u16, u32, u32)>,
     ) {
         if list.is_empty() {
             return;
         }
-        let source_order = self.source_order;
+        let order = self.source_order;
         self.source_order = self.source_order.wrapping_add(1);
         for selector in list {
-            let bloom_safe = !selector.flags.has_attrs && ctx.scope_id.is_none();
-            let is_trivial_single = selector_is_trivial_single(&selector, ctx);
-            let requires_state = rightmost_compound_state(&selector.ops);
-            let rule = IndexedRule {
-                selector,
-                origin: ctx.origin,
-                layer_rank: ctx.layer_rank,
-                source_order,
-                decl_start: range.0,
-                decl_len: range.1,
-                raw_decl,
-                scope_id: ctx.scope_id,
-                bloom_safe,
-                has_content_decl,
-                container_query: ctx
-                    .container_query
-                    .as_ref()
-                    .map(|query| query.compiled.clone()),
-                is_trivial_single,
-                requires_state,
-            };
+            let rule = IndexedRule::new(selector, ctx, order, range, content, raw);
             self.bucket(rule);
         }
     }
 
+    #[inline(never)]
     fn bucket(&mut self, rule: IndexedRule) {
         let idx = self.index.rules.len() as u32;
         let has_attrs = rule.selector.flags.has_attrs;
@@ -1929,8 +1942,7 @@ impl<M: MediaEnv> Builder<'_, M> {
         }
         let ancestor_mask = rule.selector.ancestor_hash_mask;
         let presence = self.presence;
-        let root_only =
-            is_root_only_selector(&rule.selector) || is_host_only_selector(&rule.selector);
+        let root_only = is_root_or_host_only(&rule.selector);
         let Self {
             index,
             atoms,
@@ -2012,25 +2024,8 @@ impl<M: MediaEnv> Builder<'_, M> {
         sibling_mask: [u64; 2],
         ancestors: &[SelectorOp],
     ) {
-        let mut pos_only = false;
-        let mut hard = touches_sib;
-        let mut scoped = false;
-        for op in compound {
-            match op {
-                SelectorOp::Pseudo(pseudo) => {
-                    pos_only |= is_pos_only_pseudo(pseudo);
-                    hard |= is_hard_pseudo(pseudo);
-                }
-                SelectorOp::Has(_) => hard = true,
-                SelectorOp::Is(list) | SelectorOp::Not(list) => {
-                    let (list_pos, list_hard) = list_has_hard(list);
-                    pos_only |= list_pos;
-                    hard |= list_hard;
-                }
-                _ => {}
-            }
-            scoped |= has_direct_scope(op);
-        }
+        let (pos_only, mut hard) = compound_hard_flags(compound);
+        hard |= touches_sib;
         if is_non_rightmost && hard {
             self.index.has_non_rightmost_structural = true;
         }
@@ -2039,10 +2034,6 @@ impl<M: MediaEnv> Builder<'_, M> {
         }
         if pos_only && !hard {
             self.index.has_universal_pos_pseudo = true;
-            return;
-        }
-        if scoped {
-            self.record_compound_scope(compound, ancestor_hash_mask, sibling_mask);
             return;
         }
         if self.record_scope_keys(compound, ancestor_hash_mask, sibling_mask) {
@@ -2134,14 +2125,12 @@ impl<M: MediaEnv> Builder<'_, M> {
     }
 
     fn record_ancestor_mask(&mut self, mask: [u64; 2]) {
-        if self.index.structural_ancestor_masks.contains(&mask) {
-            return;
-        }
-        if self.index.structural_ancestor_masks.len() < MAX_STRUCTURAL_ANCESTOR_MASKS {
-            self.index.structural_ancestor_masks.push(mask);
-            return;
-        }
-        self.index.has_unscoped_nth_or_sib = true;
+        record_mask(
+            &mut self.index.structural_ancestor_masks,
+            MAX_STRUCTURAL_ANCESTOR_MASKS,
+            mask,
+            &mut self.index.has_unscoped_nth_or_sib,
+        );
     }
 
     fn record_ancestor_key(&mut self, ops: &[SelectorOp]) -> bool {
@@ -2237,14 +2226,12 @@ impl<M: MediaEnv> Builder<'_, M> {
 
     fn record_sibling_mask(&mut self, mask: [u64; 2]) {
         self.index.has_sibling_cond = true;
-        if self.index.structural_sibling_masks.contains(&mask) {
-            return;
-        }
-        if self.index.structural_sibling_masks.len() < MAX_STRUCTURAL_SIBLING_MASKS {
-            self.index.structural_sibling_masks.push(mask);
-            return;
-        }
-        self.index.has_unscoped_nth_or_sib = true;
+        record_mask(
+            &mut self.index.structural_sibling_masks,
+            MAX_STRUCTURAL_SIBLING_MASKS,
+            mask,
+            &mut self.index.has_unscoped_nth_or_sib,
+        );
     }
 
     fn classify_attr_sharing(&mut self, ops: &[SelectorOp]) {
@@ -2259,12 +2246,10 @@ impl<M: MediaEnv> Builder<'_, M> {
                 SelectorOp::Pseudo(PseudoClass::Lang(_)) => {
                     self.index.has_lang_rules = true;
                 }
-                SelectorOp::Is(list) | SelectorOp::Not(list) | SelectorOp::Has(list) => {
-                    for branch in list {
-                        self.classify_attr_sharing(&branch.ops);
-                    }
-                }
-                SelectorOp::Pseudo(
+                SelectorOp::Is(list)
+                | SelectorOp::Not(list)
+                | SelectorOp::Has(list)
+                | SelectorOp::Pseudo(
                     PseudoClass::Host(Some(list))
                     | PseudoClass::HostContext(list)
                     | PseudoClass::Nth { of: Some(list), .. },
@@ -2347,12 +2332,10 @@ impl<M: MediaEnv> Builder<'_, M> {
             | SelectorOp::Pseudo(
                 PseudoClass::State(_) | PseudoClass::AnyLink | PseudoClass::Lang(_),
             ) => self.index.has_ancestor_attr_or_state = true,
-            SelectorOp::Is(list) | SelectorOp::Not(list) | SelectorOp::Has(list) => {
-                for branch in list {
-                    self.record_ancestor_keys(&branch.ops, true);
-                }
-            }
-            SelectorOp::Pseudo(
+            SelectorOp::Is(list)
+            | SelectorOp::Not(list)
+            | SelectorOp::Has(list)
+            | SelectorOp::Pseudo(
                 PseudoClass::Host(Some(list))
                 | PseudoClass::HostContext(list)
                 | PseudoClass::Nth { of: Some(list), .. },
@@ -2385,20 +2368,17 @@ impl<M: MediaEnv> Builder<'_, M> {
                     .map_or(NO_LAYER, |node| node.rank);
             }
         }
+        let atoms = &index.atoms;
+        normal_buckets.finish_into(atoms, &mut index.normal);
+        for (builder, out) in pseudo_buckets
+            .iter_mut()
+            .zip(index.pseudo_buckets.iter_mut())
         {
-            let atoms = &index.atoms;
-            normal_buckets.finish_into(atoms, &mut index.normal);
-            for (builder, out) in pseudo_buckets
-                .iter_mut()
-                .zip(index.pseudo_buckets.iter_mut())
-            {
-                builder.finish_into(atoms, out);
-            }
+            builder.finish_into(atoms, out);
         }
         index.has_pseudo_rules = index.pseudo_buckets.iter().any(|bucket| !bucket.is_empty());
         index.has_unscoped_structural = index.has_unscoped_nth_or_sib;
-        let filters: Vec<RuleFilter> = index.rules.iter().map(RuleFilter::from_rule).collect();
-        index.rule_filters = filters;
+        index.rule_filters = index.rules.iter().map(RuleFilter::from_rule).collect();
         index.doc_presence_filtered = presence.is_some();
         index.feature_set_enabled = presence.is_none();
     }
@@ -2424,6 +2404,18 @@ fn rank_layer_subtree(layers: &mut [LayerNode], node: u32, mut next: u16) -> u16
         next = next.saturating_add(1);
     }
     next
+}
+
+/// Records a structural hash mask, flagging overflow once the cap is reached.
+fn record_mask(list: &mut Vec<[u64; 2]>, max: usize, mask: [u64; 2], overflow: &mut bool) {
+    if list.contains(&mask) {
+        return;
+    }
+    if list.len() < max {
+        list.push(mask);
+        return;
+    }
+    *overflow = true;
 }
 
 fn is_class_or_style_attr(name: &str) -> bool {
@@ -2483,30 +2475,27 @@ fn rightmost_compound(ops: &[SelectorOp]) -> &[SelectorOp] {
     ops.get(..end).unwrap_or(&[])
 }
 
-fn is_root_only_selector(sel: &CompiledSelector) -> bool {
+fn is_root_or_host_only(sel: &CompiledSelector) -> bool {
+    let compound = rightmost_compound(&sel.ops);
     let has_root = |ops: &[SelectorOp]| {
         rightmost_compound(ops)
             .iter()
             .any(|op| matches!(op, SelectorOp::Pseudo(PseudoClass::Root)))
     };
-    has_root(&sel.ops)
-        || rightmost_compound(&sel.ops).iter().any(|op| match op {
+    let root = has_root(&sel.ops)
+        || compound.iter().any(|op| match op {
             SelectorOp::Is(branches) => {
                 !branches.is_empty() && branches.iter().all(|branch| has_root(&branch.ops))
             }
             _ => false,
-        })
-}
-
-fn is_host_only_selector(sel: &CompiledSelector) -> bool {
-    let compound = rightmost_compound(&sel.ops);
+        });
     let host = compound
         .iter()
         .any(|op| matches!(op, SelectorOp::Pseudo(PseudoClass::Host(_))));
     let context = compound
         .iter()
         .any(|op| matches!(op, SelectorOp::Pseudo(PseudoClass::HostContext(_))));
-    host && !context
+    root || (host && !context)
 }
 
 fn is_child_nth(kind: &NthKind) -> bool {
@@ -2549,17 +2538,17 @@ fn list_has_hard(list: &[CompiledSelector]) -> (bool, bool) {
     let mut pos_only = false;
     let mut hard = false;
     for selector in list {
-        let (sel_pos, sel_hard) = selector_hard_flags(selector);
+        let (sel_pos, sel_hard) = compound_hard_flags(&selector.ops);
         pos_only |= sel_pos;
         hard |= sel_hard;
     }
     (pos_only, hard)
 }
 
-fn selector_hard_flags(selector: &CompiledSelector) -> (bool, bool) {
+fn compound_hard_flags(ops: &[SelectorOp]) -> (bool, bool) {
     let mut pos_only = false;
     let mut hard = false;
-    for op in &selector.ops {
+    for op in ops {
         match op {
             SelectorOp::Combinator(Combinator::NextSibling | Combinator::SubsequentSibling) => {
                 hard = true;
@@ -2748,6 +2737,13 @@ const MAX_FLATTENED_PARTS: usize = 1024;
 const MAX_FLATTENED_SELECTOR_BYTES: usize = 1 << 20;
 const MAX_STRUCTURAL_ANCESTOR_MASKS: usize = 256;
 const MAX_STRUCTURAL_SIBLING_MASKS: usize = 256;
+
+fn nested_selector_text<'t>(ctx: &RuleCtx<'_>, raw: &'t str) -> Option<Cow<'t, str>> {
+    match ctx.parent {
+        Some(parent) => flatten_nested_selector(parent, raw).map(Cow::Owned),
+        None => Some(Cow::Borrowed(raw)),
+    }
+}
 
 fn prepare_selector<'t>(text: Cow<'t, str>, scoped: bool) -> Cow<'t, str> {
     if scoped {

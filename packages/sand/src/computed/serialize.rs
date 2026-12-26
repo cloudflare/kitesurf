@@ -36,6 +36,7 @@ impl StylePool {
         Some(value.to_owned())
     }
 
+    #[inline(never)]
     fn serialize_standard(&self, id: StyleId, prop: &str) -> Option<String> {
         let style = self.get(id);
         let prop_id = lookup_property(prop).map(|prop_id| {
@@ -103,15 +104,14 @@ impl StylePool {
             "border-left-color" => fmt_opt_color(paint.border_color[3]),
             "overflow-x" => style.overflow_x.as_str().to_owned(),
             "overflow-y" => style.overflow_y.as_str().to_owned(),
-            "color" => {
-                if let Some(color) = paint.color_full {
+            "color" => paint.color_full.map_or_else(
+                || fmt_color(paint.color),
+                |color| {
                     let mut out = String::new();
                     color.write(&mut out);
                     out
-                } else {
-                    fmt_color(paint.color)
-                }
-            }
+                },
+            ),
             "background-color" => fmt_color(paint.background_color),
             "opacity" => fmt_num(paint.opacity),
             "visibility" => paint.visibility.as_str().to_owned(),
@@ -296,23 +296,31 @@ pub(crate) fn write_lp(value: LengthPct, out: &mut String) {
     }
 }
 
-fn write_sum_items(items: &[CalcNode], out: &mut String) {
+fn write_sum_items(items: &[CalcNode], out: &mut String, sub_neg: bool) {
     for (i, item) in items.iter().enumerate() {
-        if i > 0 {
-            out.push_str(" + ");
+        if i == 0 {
+            write_calc_node_mode(item, out, sub_neg);
+            continue;
         }
-        write_calc_node(item, out);
+        if !sub_neg {
+            out.push_str(" + ");
+            write_calc_node_mode(item, out, sub_neg);
+            continue;
+        }
+        let mut text = String::new();
+        write_calc_node_mode(item, &mut text, sub_neg);
+        if let Some(rest) = text.strip_prefix('-') {
+            out.push_str(" - ");
+            out.push_str(rest.trim_start());
+        } else {
+            out.push_str(" + ");
+            out.push_str(&text);
+        }
     }
 }
 
-fn write_anchor_side(side: AnchorSide, out: &mut String) {
-    match side {
-        AnchorSide::Keyword(keyword) => out.push_str(keyword.as_str()),
-        AnchorSide::Percentage(pct) => out.push_str(&format!("{}%", fmt_num(pct))),
-    }
-}
-
-pub(crate) fn write_calc_node(node: &CalcNode, out: &mut String) {
+#[inline(never)]
+fn write_calc_node_mode(node: &CalcNode, out: &mut String, sub_neg: bool) {
     match node {
         CalcNode::Linear { px, pct } => write_calc(*px, *pct, out),
         CalcNode::Min(items) | CalcNode::Max(items) => {
@@ -327,13 +335,13 @@ pub(crate) fn write_calc_node(node: &CalcNode, out: &mut String) {
                 if i > 0 {
                     out.push_str(", ");
                 }
-                write_calc_node(item, out);
+                write_calc_node_mode(item, out, sub_neg);
             }
             out.push(')');
         }
         CalcNode::Sum(items) => {
             out.push_str("calc(");
-            write_sum_items(items, out);
+            write_sum_items(items, out, sub_neg);
             out.push(')');
         }
         CalcNode::Scale { factor, child } => {
@@ -341,10 +349,10 @@ pub(crate) fn write_calc_node(node: &CalcNode, out: &mut String) {
             match child.as_ref() {
                 CalcNode::Sum(items) => {
                     out.push('(');
-                    write_sum_items(items, out);
+                    write_sum_items(items, out, sub_neg);
                     out.push(')');
                 }
-                other => write_calc_node(other, out),
+                other => write_calc_node_mode(other, out, sub_neg),
             }
             out.push(')');
         }
@@ -354,10 +362,13 @@ pub(crate) fn write_calc_node(node: &CalcNode, out: &mut String) {
                 out.push_str(target);
                 out.push(' ');
             }
-            write_anchor_side(anchor.side, out);
+            match anchor.side {
+                AnchorSide::Keyword(keyword) => out.push_str(keyword.as_str()),
+                AnchorSide::Percentage(pct) => out.push_str(&format!("{}%", fmt_num(pct))),
+            }
             if let Some(fallback) = &anchor.fallback {
                 out.push_str(", ");
-                write_calc_node(fallback, out);
+                write_calc_node_mode(fallback, out, sub_neg);
             }
             out.push(')');
         }
@@ -379,11 +390,21 @@ pub(crate) fn write_calc_node(node: &CalcNode, out: &mut String) {
                 if printed {
                     out.push_str(", ");
                 }
-                write_calc_node(fallback, out);
+                write_calc_node_mode(fallback, out, sub_neg);
             }
             out.push(')');
         }
     }
+}
+
+pub(crate) fn write_calc_node(node: &CalcNode, out: &mut String) {
+    write_calc_node_mode(node, out, false);
+}
+
+pub(crate) fn fmt_calc(node: &CalcNode) -> String {
+    let mut out = String::new();
+    write_calc_node_mode(node, &mut out, true);
+    out
 }
 
 pub(crate) fn write_length(pool: &StylePool, value: LengthPct, out: &mut String) {
@@ -417,8 +438,7 @@ fn fmt_font_style(style: FontStyle) -> String {
 
 fn fmt_aspect_ratio(value: AspectRatio) -> String {
     match (value.auto, value.ratio) {
-        (true, None) => "auto".to_owned(),
-        (false, None) => "auto".to_owned(),
+        (_, None) => "auto".to_owned(),
         (auto, Some((w, h))) => {
             let ratio = format!("{} / {}", fmt_num(w), fmt_num(h));
             if auto {
@@ -501,6 +521,7 @@ fn fmt_font_family(pool: &StylePool, style: &ComputedBox) -> String {
     out.join(", ")
 }
 
+#[inline(never)]
 fn fmt_family_name(name: &str) -> String {
     let wide = matches!(
         name.to_ascii_lowercase().as_str(),
@@ -582,6 +603,7 @@ fn fmt_track(track: &TrackSize, pool: &StylePool) -> String {
     }
 }
 
+#[inline(never)]
 fn fmt_track_items(items: &[TrackListItem], pool: &StylePool) -> String {
     let mut out: Vec<String> = Vec::new();
     for item in items {
@@ -599,11 +621,11 @@ fn fmt_track_items(items: &[TrackListItem], pool: &StylePool) -> String {
                 }
             }
             TrackListItem::Repeat(kind, sizes) => {
-                let keyword = if matches!(kind, TrackRepeatCount::AutoFill) {
-                    "auto-fill"
-                } else {
-                    "auto-fit"
-                };
+                let keyword = pick_str(
+                    matches!(kind, TrackRepeatCount::AutoFill),
+                    "auto-fill",
+                    "auto-fit",
+                );
                 let inner: Vec<String> = sizes.iter().map(|s| fmt_track(s, pool)).collect();
                 out.push(format!("repeat({keyword}, {})", inner.join(" ")));
             }
@@ -632,6 +654,7 @@ fn fmt_auto_tracks(pool: &StylePool, tracks: &[TrackSize]) -> String {
     }
 }
 
+#[inline(never)]
 fn fmt_grid_areas(areas: &[crate::computed::grid::GridTemplateArea]) -> String {
     if areas.is_empty() {
         return "none".to_owned();
@@ -664,6 +687,15 @@ fn fmt_bg_images(images: &[BgImage], current: Rgba8) -> String {
         .join(", ")
 }
 
+fn pick_str<'a>(cond: bool, when_true: &'a str, when_false: &'a str) -> &'a str {
+    if cond {
+        when_true
+    } else {
+        when_false
+    }
+}
+
+#[inline(never)]
 fn fmt_bg_image(image: &BgImage, current: Rgba8) -> String {
     match image {
         BgImage::None => "none".to_owned(),
@@ -678,11 +710,7 @@ fn fmt_bg_image(image: &BgImage, current: Rgba8) -> String {
             repeating,
             interp,
         } => {
-            let prefix = if *repeating {
-                "repeating-linear-gradient"
-            } else {
-                "linear-gradient"
-            };
+            let prefix = pick_str(*repeating, "repeating-linear-gradient", "linear-gradient");
             let mut head = String::new();
             if !dir.is_default() {
                 dir.write(&mut head);
@@ -696,11 +724,7 @@ fn fmt_bg_image(image: &BgImage, current: Rgba8) -> String {
             repeating,
             interp,
         } => {
-            let prefix = if *repeating {
-                "repeating-radial-gradient"
-            } else {
-                "radial-gradient"
-            };
+            let prefix = pick_str(*repeating, "repeating-radial-gradient", "radial-gradient");
             let mut head = prelude.clone();
             write_head(&mut head, interp, stops);
             format!("{prefix}({head}{})", fmt_stops(stops, current))
@@ -712,11 +736,7 @@ fn fmt_bg_image(image: &BgImage, current: Rgba8) -> String {
             repeating,
             interp,
         } => {
-            let prefix = if *repeating {
-                "repeating-conic-gradient"
-            } else {
-                "conic-gradient"
-            };
+            let prefix = pick_str(*repeating, "repeating-conic-gradient", "conic-gradient");
             let mut head = String::new();
             if *from_deg != 0.0 {
                 head.push_str(&format!("from {}deg", fmt_num(*from_deg)));
@@ -747,7 +767,11 @@ fn write_head(head: &mut String, interp: &InterpMethod, stops: &[GradientStop]) 
 
 fn fmt_stop_pos(position: StopPos) -> String {
     match position {
-        StopPos::Lp(lp) => fmt_linear_pct(lp),
+        StopPos::Lp(lp) => {
+            let mut out = String::new();
+            write_lp(lp, &mut out);
+            out
+        }
         StopPos::Angle(deg) => format!("{}deg", fmt_num(deg)),
     }
 }
@@ -771,15 +795,6 @@ fn fmt_stops(stops: &[GradientStop], current: Rgba8) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ")
-}
-
-fn fmt_linear_pct(value: LengthPct) -> String {
-    match value {
-        LengthPct::Px(px) => fmt_px(px),
-        LengthPct::Pct(pct) => format!("{}%", fmt_num(pct)),
-        LengthPct::Calc { px, pct } => fmt_linear(px, pct),
-        LengthPct::Expr(_) => "0px".to_owned(),
-    }
 }
 
 pub(crate) fn fmt_px(value: f32) -> String {
@@ -809,91 +824,6 @@ pub(crate) fn fmt_lpa(pool: &StylePool, value: LengthPctAuto) -> String {
         LengthPctAuto::Stretch => "stretch".to_owned(),
         LengthPctAuto::Content => "content".to_owned(),
     }
-}
-
-fn fmt_sum_items(items: &[CalcNode]) -> String {
-    let mut out = String::new();
-    for (idx, item) in items.iter().enumerate() {
-        let text = fmt_calc(item);
-        if idx == 0 {
-            out.push_str(&text);
-        } else if let Some(rest) = text.strip_prefix("-") {
-            out.push_str(" - ");
-            out.push_str(rest.trim_start());
-        } else {
-            out.push_str(" + ");
-            out.push_str(&text);
-        }
-    }
-    out
-}
-
-fn fmt_anchor_side(side: AnchorSide) -> String {
-    match side {
-        AnchorSide::Keyword(keyword) => keyword.as_str().to_owned(),
-        AnchorSide::Percentage(pct) => format!("{}%", fmt_num(pct)),
-    }
-}
-
-pub(crate) fn fmt_calc(node: &CalcNode) -> String {
-    match node {
-        CalcNode::Linear { px, pct } => fmt_linear(*px, *pct),
-        CalcNode::Min(items) => format!("min({})", fmt_calc_list(items)),
-        CalcNode::Max(items) => format!("max({})", fmt_calc_list(items)),
-        CalcNode::Sum(items) => format!("calc({})", fmt_sum_items(items)),
-        CalcNode::Scale { factor, child } => {
-            let inner = match child.as_ref() {
-                CalcNode::Sum(items) => format!("({})", fmt_sum_items(items)),
-                other => fmt_calc(other),
-            };
-            format!("calc({} * {})", fmt_num(*factor), inner)
-        }
-        CalcNode::Anchor(anchor) => {
-            let mut out = String::from("anchor(");
-            if let Some(target) = &anchor.target {
-                out.push_str(target);
-                out.push(' ');
-            }
-            out.push_str(&fmt_anchor_side(anchor.side));
-            if let Some(fallback) = &anchor.fallback {
-                out.push_str(", ");
-                out.push_str(&fmt_calc(fallback));
-            }
-            out.push(')');
-            out
-        }
-        CalcNode::AnchorSize(anchor) => {
-            let mut out = String::from("anchor-size(");
-            let mut printed = false;
-            if let Some(target) = &anchor.target {
-                out.push_str(target);
-                printed = true;
-            }
-            if let Some(size) = anchor.size {
-                if printed {
-                    out.push(' ');
-                }
-                out.push_str(size.as_str());
-                printed = true;
-            }
-            if let Some(fallback) = &anchor.fallback {
-                if printed {
-                    out.push_str(", ");
-                }
-                out.push_str(&fmt_calc(fallback));
-            }
-            out.push(')');
-            out
-        }
-    }
-}
-
-pub(crate) fn fmt_calc_list(items: &[CalcNode]) -> String {
-    fmt_calc_list_sep(items, ", ")
-}
-
-pub(crate) fn fmt_calc_list_sep(items: &[CalcNode], sep: &str) -> String {
-    items.iter().map(fmt_calc).collect::<Vec<_>>().join(sep)
 }
 
 pub(crate) fn fmt_color(color: Rgba8) -> String {

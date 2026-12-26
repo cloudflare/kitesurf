@@ -419,12 +419,12 @@ fn expand_tokens(
             let (start, end) = place_props(shorthand);
             expand_place(tokens, start, end, out)
         }
+        Border => expand_border_sides(tokens, &ALL_BORDER_SIDES, limits, out),
         BorderBlock => expand_border_sides(tokens, &BLOCK_BORDER_SIDES, limits, out),
         BorderInline => expand_border_sides(tokens, &INLINE_BORDER_SIDES, limits, out),
         GridColumn => expand_grid_line(tokens, [GridColumnStart, GridColumnEnd], out),
         GridRow => expand_grid_line(tokens, [GridRowStart, GridRowEnd], out),
         BorderRadius => expand_radius(tokens, out),
-        Border => expand_border_all(tokens, limits, out),
         Background => expand_background(tokens, limits, out),
         Font => expand_font(tokens, limits, out),
         Flex => expand_flex(tokens, limits, out),
@@ -491,6 +491,21 @@ const INLINE_BORDER_SIDES: [PropertyId; 6] = [
     BorderInlineEndWidth,
     BorderInlineEndStyle,
     BorderInlineEndColor,
+];
+
+const ALL_BORDER_SIDES: [PropertyId; 12] = [
+    BorderTopWidth,
+    BorderTopStyle,
+    BorderTopColor,
+    BorderRightWidth,
+    BorderRightStyle,
+    BorderRightColor,
+    BorderBottomWidth,
+    BorderBottomStyle,
+    BorderBottomColor,
+    BorderLeftWidth,
+    BorderLeftStyle,
+    BorderLeftColor,
 ];
 
 const SIMPLE_WS_EXCLUDED: [u8; 9] = *b"()\"'/\\,[]";
@@ -597,6 +612,14 @@ fn box4<'a>(tokens: &[&'a str]) -> Option<[&'a str; 4]> {
     Some(values)
 }
 
+fn two_values<'a>(tokens: &[&'a str]) -> Option<(&'a str, &'a str)> {
+    match tokens {
+        [a] => Some((*a, *a)),
+        [a, b] => Some((*a, *b)),
+        _ => None,
+    }
+}
+
 #[inline(never)]
 fn box_sides(tokens: &[&str], props: [PropertyId; 4], out: &mut Vec<ExpandedDecl>) -> Option<()> {
     let values = box4(tokens)?;
@@ -666,37 +689,6 @@ fn classify_border<'a>(
         }
     }
     (!tokens.is_empty()).then_some((values[0], values[1], values[2]))
-}
-
-#[cold]
-#[inline(never)]
-fn expand_border_all(
-    tokens: &[&str],
-    limits: &StyleLimits,
-    out: &mut Vec<ExpandedDecl>,
-) -> Option<()> {
-    let (width, style, color) = classify_border(
-        tokens,
-        [BorderTopWidth, BorderTopStyle, BorderTopColor],
-        limits,
-    )?;
-    let (width, style, color) = (
-        width.unwrap_or("initial"),
-        style.unwrap_or("initial"),
-        color.unwrap_or("initial"),
-    );
-    let sides: [(PropertyId, PropertyId, PropertyId); 4] = [
-        (BorderTopWidth, BorderTopStyle, BorderTopColor),
-        (BorderRightWidth, BorderRightStyle, BorderRightColor),
-        (BorderBottomWidth, BorderBottomStyle, BorderBottomColor),
-        (BorderLeftWidth, BorderLeftStyle, BorderLeftColor),
-    ];
-    for (w, s, c) in sides {
-        push_decl(out, w, width);
-        push_decl(out, s, style);
-        push_decl(out, c, color);
-    }
-    Some(())
 }
 
 #[cold]
@@ -803,6 +795,8 @@ fn is_pos_token(t: &str, limits: &StyleLimits) -> bool {
         || longhand_accepts(BackgroundPositionX, t, limits)
 }
 
+#[cold]
+#[inline(never)]
 fn split_pos_layer(
     toks: &[&str],
     allow_three: bool,
@@ -848,6 +842,8 @@ fn split_pos_layer(
     }
 }
 
+#[cold]
+#[inline(never)]
 fn split_pos_three(a: &str, b: &str, c: &str) -> Option<(String, String)> {
     let plain_b = !is_pos_x_kw(b) && !is_pos_y_kw(b);
     let plain_c = !is_pos_x_kw(c) && !is_pos_y_kw(c);
@@ -978,6 +974,8 @@ fn expand_position_try(
     Some(())
 }
 
+#[cold]
+#[inline(never)]
 fn parse_transition_layer<'a>(layer: &'a str, limits: &StyleLimits) -> Option<[&'a str; 5]> {
     let toks = ws_tokens(layer, limits)?;
     if toks.is_empty() || toks.len() > 5 {
@@ -1152,6 +1150,8 @@ fn expand_columns(
     Some(())
 }
 
+#[cold]
+#[inline(never)]
 fn parse_animation_layer<'a>(layer: &'a str, limits: &StyleLimits) -> Option<[&'a str; 8]> {
     let toks = ws_tokens(layer, limits)?;
     if toks.is_empty() || toks.len() > 8 {
@@ -1569,6 +1569,7 @@ fn expand_font_variant(
     Some(())
 }
 
+#[inline(never)]
 fn is_mask_box(tok: &str) -> bool {
     keyword_in(
         tok,
@@ -1583,6 +1584,8 @@ fn is_mask_box(tok: &str) -> bool {
     )
 }
 
+#[cold]
+#[inline(never)]
 fn parse_mask_layer(layer: &str, limits: &StyleLimits) -> Option<[String; 9]> {
     let toks = ws_tokens(layer, limits)?;
     if toks.is_empty() {
@@ -2216,6 +2219,8 @@ fn split_quoted_pieces(token: &str) -> Option<Vec<&str>> {
     Some(pieces)
 }
 
+#[cold]
+#[inline(never)]
 fn is_font_stretch(tok: &str) -> bool {
     keyword_in(
         tok,
@@ -2434,11 +2439,7 @@ fn expand_flex_flow(
 
 #[inline(never)]
 fn expand_gap(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
-    let (row, column) = match tokens {
-        [a] => (*a, *a),
-        [a, b] => (*a, *b),
-        _ => return None,
-    };
+    let (row, column) = two_values(tokens)?;
     push_decls(out, &[(RowGap, row), (ColumnGap, column)]);
     Some(())
 }
@@ -2446,11 +2447,7 @@ fn expand_gap(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
 #[inline(never)]
 fn expand_overflow(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
     const KEYWORDS: &[&str] = &["visible", "hidden", "clip", "scroll", "auto"];
-    let (x, y) = match tokens {
-        [a] => (*a, *a),
-        [a, b] => (*a, *b),
-        _ => return None,
-    };
+    let (x, y) = two_values(tokens)?;
     if !keyword_in(x, KEYWORDS) || !keyword_in(y, KEYWORDS) {
         return None;
     }
@@ -2466,11 +2463,7 @@ fn expand_place(
     justify: PropertyId,
     out: &mut Vec<ExpandedDecl>,
 ) -> Option<()> {
-    let (a, j) = match tokens {
-        [only] => (*only, *only),
-        [first, second] => (*first, *second),
-        _ => return None,
-    };
+    let (a, j) = two_values(tokens)?;
     push_decls(out, &[(align, a), (justify, j)]);
     Some(())
 }
