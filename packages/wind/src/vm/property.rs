@@ -38,13 +38,35 @@ pub(crate) fn atom_key_value(vm: &mut Vm, atom: Atom) -> Value {
     if let Some(id) = atom.static_text() {
         return Value::from_string(id);
     }
-    if let Some(&id) = vm.heap.key_strings.get(&atom) {
-        return Value::from_string(id);
+    let slot = (atom.0 as usize) & 15;
+    if vm.proto_cache.key_cache_gc == vm.heap.gc_count() {
+        let entry = vm.proto_cache.key_cache[slot];
+        if entry != 0 && entry as u32 == atom.0 {
+            return Value::from_string(crate::value::StringId((entry >> 32) as u32));
+        }
     }
-    let text = vm.atoms.resolve(atom).unwrap_or("");
-    let id = vm.heap.strings.intern_name(text);
-    vm.heap.strings.remember_key(id, atom);
-    vm.heap.key_strings.insert(atom, id);
+    atom_key_value_slow(vm, atom, slot)
+}
+
+#[inline(never)]
+fn atom_key_value_slow(vm: &mut Vm, atom: Atom, slot: usize) -> Value {
+    let gc = vm.heap.gc_count();
+    if vm.proto_cache.key_cache_gc != gc {
+        vm.proto_cache.key_cache.fill(0);
+        vm.proto_cache.key_cache_gc = gc;
+    }
+    let id = if let Some(&id) = vm.heap.key_strings.get(&atom) {
+        id
+    } else {
+        let text = vm.atoms.resolve(atom).unwrap_or("");
+        let id = vm.heap.strings.intern_name(text);
+        vm.heap.strings.remember_key(id, atom);
+        vm.heap.key_strings.insert(atom, id);
+        id
+    };
+    if id.0 != 0 {
+        vm.proto_cache.key_cache[slot] = u64::from(atom.0) | (u64::from(id.0) << 32);
+    }
     Value::from_string(id)
 }
 /// Reads an own data property at `offset` from an ordinary object.

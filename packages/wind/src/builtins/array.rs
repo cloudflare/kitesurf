@@ -54,8 +54,8 @@ pub(crate) use generic::{
 };
 use generic::{
     array_length_writable, charged_dense, charged_dense_range, create_data_property_or_throw,
-    define_values, delete_at, dense_mutable, has_at, index_atom, is_callable, proto_range_clear,
-    put_at, shiftable, species_create, to_object,
+    define_values, delete_at, dense_mutable, index_atom, is_callable, proto_range_clear, put_at,
+    shiftable, species_create, to_object,
 };
 
 const SYMBOL_CONCAT_SPREADABLE: SymbolId = SYMBOL_IS_CONCAT_SPREADABLE;
@@ -362,6 +362,11 @@ fn length_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value) -> R<V
         ));
     }
     if let Some(id) = target.as_object()
+        && vm.heap.kind_of(id) == ObjectKind::Proxy
+    {
+        return crate::builtins::proxy::proxy_get(vm, host, id, Atom::LENGTH, target);
+    }
+    if let Some(id) = target.as_object()
         && vm.heap.kind_of(id) == ObjectKind::Array
     {
         let header = vm.heap.header(id);
@@ -405,6 +410,17 @@ pub(super) fn write_length(
     length: u64,
 ) -> R<()> {
     let atom = Atom::LENGTH;
+    if let Some(id) = target.as_object()
+        && vm.heap.kind_of(id) == ObjectKind::Proxy
+    {
+        let value = Value::from_number(length as f64);
+        if crate::builtins::proxy::proxy_set(vm, host, id, atom, value, target)? {
+            return Ok(());
+        }
+        return Err(crate::vm::property_errors::refused_by_proxy(
+            vm, "set", atom,
+        ));
+    }
     if let Some(id) = target.as_object()
         && vm.heap.kind_of(id) == ObjectKind::Array
     {
@@ -508,6 +524,12 @@ pub(super) fn get_at(
     index: u64,
 ) -> R<Value> {
     vm.charge_work(ELEMENT_ACCESS_WORK)?;
+    if let Some(id) = target.as_object()
+        && vm.heap.kind_of(id) == ObjectKind::Proxy
+    {
+        let atom = index_atom(vm, index);
+        return crate::builtins::proxy::proxy_get(vm, host, id, atom, target);
+    }
     if index <= i32::MAX as u64 {
         return get_element(vm, host, target, index_key(index));
     }

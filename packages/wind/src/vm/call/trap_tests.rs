@@ -594,3 +594,192 @@ fn all_configurable_target_invariants_enforced_before_and_during_trap() {
              && name(() => p5.a) === 'TypeError' && p6.a === 2 && p7.a === 1",
     );
 }
+
+#[test]
+fn proxy_set_in_loop_and_defines_on_cache_invalidation() {
+    check_single_loop(
+        r#"const t = { count: 0 };
+        const p = new Proxy(t, {
+          get: (o, k, r) => Reflect.get(o, k, r),
+          set: (o, k, v, r) => Reflect.set(o, k, v, r),
+        });
+        function f(n) {
+          "use strict";
+          let s = 0;
+          for (let i = 0; i < n; i++) { p.count = i; s += p.count; }
+          return s;
+        }"#,
+        "1225",
+    );
+    check(
+        r#"
+        const pFalse = new Proxy({ x: 1 }, { set() { return false; } });
+        const rStrict = name(() => { "use strict"; pFalse.x = 2; });
+        const rSloppy = (() => { return (pFalse.x = 2); })();
+        const tRo = {};
+        Object.defineProperty(tRo, "a", {
+          value: 10, writable: false, configurable: false,
+        });
+        const pRo = new Proxy(tRo, { set: () => true });
+        const rRoDiff = name(() => { pRo.a = 99; });
+        const rRoSame = name(() => { pRo.a = 10; return "ok"; });
+        const tNoSet = {};
+        Object.defineProperty(tNoSet, "a", { get() { return 1; }, configurable: false });
+        const pNoSet = new Proxy(tNoSet, { set: () => true });
+        const rNoSet = name(() => { pNoSet.a = 2; });
+        const midT = { a: 1 };
+        const pMid = new Proxy(midT, { set(o, k, v) { Object.freeze(o); return true; } });
+        const rMid = name(() => { pMid.a = 5; });
+        const log = [];
+        const t1 = { a: 0 };
+        const h1 = { set(o, k, v, r) { return Reflect.set(o, k, v, r); } };
+        const p1 = new Proxy(t1, h1);
+        for (let i = 0; i < 4; i++) p1.a = i;
+        h1.defineProperty = (o, k, d) => {
+          log.push("d1:" + k + "=" + d.value);
+          return Reflect.defineProperty(o, k, d);
+        };
+        p1.a = 10;
+        h1.getOwnPropertyDescriptor = (o, k) => {
+          log.push("g1:" + k);
+          return Reflect.getOwnPropertyDescriptor(o, k);
+        };
+        p1.a = 11;
+        const t2 = { a: 0 };
+        const h2 = {
+          set(o, k, v, r) { return Reflect.set(o, k, v, r); },
+          defineProperty: undefined,
+        };
+        const p2 = new Proxy(t2, h2);
+        for (let i = 0; i < 4; i++) p2.a = i;
+        h2.defineProperty = (o, k, d) => {
+          log.push("d2:" + k + "=" + d.value);
+          return Reflect.defineProperty(o, k, d);
+        };
+        p2.a = 20;
+        const t3 = { a: 0 };
+        const h3 = { set(o, k, v, r) { return Reflect.set(o, k, v, r); } };
+        const p3 = new Proxy(t3, h3);
+        for (let i = 0; i < 4; i++) p3.a = i;
+        Object.setPrototypeOf(h3, {
+          defineProperty(o, k, d) {
+            log.push("d3:" + k);
+            return Reflect.defineProperty(o, k, d);
+          },
+        });
+        p3.a = 30;
+        const t4 = { a: 0 };
+        const h4 = { set(o, k, v, r) { return Reflect.set(o, k, v, r); } };
+        const p4 = new Proxy(t4, h4);
+        for (let i = 0; i < 4; i++) p4.a = i;
+        Object.prototype.defineProperty = function (o, k, d) {
+          log.push("d4:" + k);
+          return Reflect.defineProperty(o, k, d);
+        };
+        try { p4.a = 40; } finally { delete Object.prototype.defineProperty; }
+        const rev = Proxy.revocable({ a: 0 }, {
+          set(o, k, v, r) { return Reflect.set(o, k, v, r); },
+        });
+        for (let i = 0; i < 4; i++) rev.proxy.a = i;
+        rev.revoke();
+        const rRev = name(() => { rev.proxy.a = 1; });
+        const got = [rStrict, rSloppy, rRoDiff, rRoSame, rNoSet, rMid, rRev,
+          log.join("|"), t1.a, t2.a, t3.a, t4.a].join(",");
+        return got === "TypeError,2,TypeError,ok,TypeError,TypeError,TypeError," +
+          "d1:a=10|g1:a|d1:a=11|d2:a=20|d3:a|d4:a,11,20,30,40";
+        "#,
+    );
+}
+
+#[test]
+fn symbol_tagged_array_proxy_invariants_and_key_cache() {
+    check_single_loop(
+        r#"const sym = Symbol("adm");
+        const a = [10, 20];
+        a[sym] = 1;
+        const p = new Proxy(a, {
+          get: (o, k, r) => Reflect.get(o, k, r),
+          set: (o, k, v, r) => Reflect.set(o, k, v, r),
+        });
+        function f(n) {
+          let s = 0;
+          for (let i = 0; i < n; i++) {
+            p[0] = i; p[sym] = i + 1; s += p[0] + p[sym] + p.length;
+          }
+          return s;
+        }"#,
+        "2600",
+    );
+    check(
+        r#"
+        const sym = Symbol("adm");
+        const a2 = [1, 2, 3];
+        a2[sym] = 7;
+        const pLie = new Proxy(a2, {
+          get: () => 99, set: () => true, has: () => false,
+          deleteProperty: () => true,
+        });
+        const a3 = [1, 2];
+        a3[sym] = 1;
+        Object.defineProperty(a3, 0, {
+          value: 1, writable: false, configurable: false,
+        });
+        const pNc = new Proxy(a3, {
+          get: () => 99, set: () => true, has: () => false,
+          deleteProperty: () => true,
+        });
+        const a4 = [1, 2];
+        a4[sym] = 1;
+        Object.defineProperty(a4, "length", { writable: false });
+        const pRoLen = new Proxy(a4, { get: () => 99, set: () => true });
+        const got = [
+          pLie.length, pLie[sym],
+          name(() => { pLie.length = 3; return "ok"; }),
+          name(() => "length" in pLie), name(() => 0 in pLie),
+          name(() => delete pLie.length), name(() => delete pLie[0]),
+          name(() => pNc[0]), name(() => { pNc[0] = 9; }),
+          name(() => 0 in pNc), name(() => delete pNc[0]),
+          name(() => pRoLen.length),
+          name(() => { pRoLen.length = 5; }),
+        ].join(",");
+        return got === "99,99,ok,TypeError,false,TypeError,true,TypeError," +
+          "TypeError,TypeError,TypeError,TypeError,TypeError";
+        "#,
+    );
+}
+
+#[test]
+fn key_cache_reads_dynamic_keys_after_collection() {
+    let mut engine = Engine::new().expect("engine");
+    let first = engine
+        .eval_script(
+            r#"var seen = [];
+            var p = new Proxy({}, { get(t, k) { seen.push(k); return k; } });
+            for (let i = 0; i < 20; i++) p["k" + i];
+            seen.join(",")"#,
+        )
+        .expect("warm keys");
+    let churn = if cfg!(feature = "gc_zeal") { 50 } else { 2000 };
+    engine
+        .eval_script(&format!(
+            r#"seen.length = 0;
+            var junk = [];
+            for (let i = 0; i < {churn}; i++) junk.push("dead" + i + "-" + (i * 7));
+            junk = null; 0"#
+        ))
+        .expect("churn");
+    let mut host = crate::DefaultHost;
+    engine.realm_mut().vm.collect_garbage(&mut host);
+    engine
+        .eval_script(&format!(
+            r#"var junk2 = [];
+            for (let i = 0; i < {churn}; i++) junk2.push("x" + i);
+            for (let i = 0; i < 20; i++) p["k" + i];
+            seen.join(",")"#
+        ))
+        .expect("rebuilt keys");
+    let second = engine.eval_script("seen.join(',')").expect("read keys");
+    let expected: Vec<String> = (0..20).map(|i| format!("k{i}")).collect();
+    assert_eq!(first, expected.join(","));
+    assert_eq!(second, first);
+}

@@ -155,6 +155,9 @@ pub(crate) struct ProtoCache {
     pub(super) last_absent: u64,
     pub(super) indices: [Indices; INDEX_CHAINS],
     pub(super) dv_byte_length_epoch: u64,
+    pub(crate) proxy_define_clear_epoch: u64,
+    pub(crate) key_cache_gc: u64,
+    pub(crate) key_cache: [u64; 16],
     pub(super) getters: Option<Box<[GetterEntry]>>,
     typed_lengths: Option<Box<[u64; TYPED_LENGTHS]>>,
     getter_misses: u64,
@@ -183,6 +186,9 @@ impl ProtoCache {
             last_absent: u64::MAX,
             indices: [Indices::EMPTY; INDEX_CHAINS],
             dv_byte_length_epoch: u64::MAX,
+            proxy_define_clear_epoch: u64::MAX,
+            key_cache_gc: u64::MAX,
+            key_cache: [0; 16],
             getters: None,
             typed_lengths: None,
             getter_misses: 0,
@@ -204,6 +210,9 @@ impl ProtoCache {
         self.last_absent = u64::MAX;
         self.indices.fill(Indices::EMPTY);
         self.dv_byte_length_epoch = u64::MAX;
+        self.proxy_define_clear_epoch = u64::MAX;
+        self.key_cache_gc = u64::MAX;
+        self.key_cache.fill(0);
         clear_table(&mut self.getters, GetterEntry::EMPTY);
         if let Some(entries) = self.typed_lengths.as_deref_mut() {
             entries.fill(0);

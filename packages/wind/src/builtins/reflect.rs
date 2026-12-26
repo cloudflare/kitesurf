@@ -245,7 +245,7 @@ pub fn object_set(
     // Everything else ends up where an assignment to the target would put it.
     if receiver.as_object() != Some(id)
         && proxy::defines_on(vm, receiver, id)
-        && crate::vm::property_cold::atom_index(vm, atom).is_none()
+        && vm.atoms.index_of(atom).is_none()
         && crate::vm::plain_object::assign(vm, id, atom, value)
     {
         return Ok(true);

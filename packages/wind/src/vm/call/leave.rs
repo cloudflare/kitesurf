@@ -298,7 +298,28 @@ fn finish_unusual_slot(vm: &mut Vm, value: Value) -> Value {
         }
         return pop_unusual(vm, reg_base, result);
     }
+    if flags & (FRAME_IS_TRAP | FRAME_HAS_COLD) == FRAME_IS_TRAP {
+        return finish_trap_unusual(
+            vm,
+            caller.has_flag(FRAME_IS_STRICT),
+            reg_base,
+            frame.argc(),
+            value,
+        );
+    }
     finish_unusual_cold(vm, value)
+}
+
+/// Handles clean proxy trap returns without inflating `finish_unusual_slot`.
+/// Keeping `finish_unusual_slot` small lets `wasm-opt` keep constructor returns in `run_u32`.
+#[inline(never)]
+fn finish_trap_unusual(vm: &mut Vm, strict: bool, reg_base: u32, argc: u16, value: Value) -> Value {
+    let answer = super::trap::finish_trap_fast(vm, strict, reg_base, argc, value);
+    if answer.is_empty() {
+        Value::EMPTY
+    } else {
+        pop_unusual(vm, reg_base, answer)
+    }
 }
 
 #[cold]
@@ -311,16 +332,7 @@ fn finish_unusual_cold(vm: &mut Vm, value: Value) -> Value {
     let reg_base = packed as u32;
     let flags = (packed >> 48) as u16;
     if flags & FRAME_IS_TRAP != 0 {
-        if flags & FRAME_HAS_COLD != 0 {
-            return Value::EMPTY;
-        }
-        let (strict, argc) = (caller.has_flag(FRAME_IS_STRICT), frame.argc());
-        let answer = super::trap::finish_trap_fast(vm, strict, reg_base, argc, value);
-        return if answer.is_empty() {
-            Value::EMPTY
-        } else {
-            pop_unusual(vm, reg_base, answer)
-        };
+        return Value::EMPTY;
     }
     let (cold_idx, chunk, caller_base) = (frame.cold_idx(), frame.chunk(), caller.reg_base());
     if flags & FRAME_HAS_COLD != 0

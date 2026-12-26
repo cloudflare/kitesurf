@@ -148,7 +148,8 @@ pub(crate) use super_call::{SuperPush, push_class_ext_resume, push_construct_fas
 pub(super) use super_call::construct_native_with_shim;
 pub(crate) use trap::{
     drop_note, enter_get, enter_get_direct, enter_get_element, enter_has, enter_set,
-    enter_set_element, finish_trap,
+    enter_set_element, fast_proxy_delete, fast_proxy_get, fast_proxy_has, fast_proxy_set,
+    finish_trap,
 };
 pub(crate) use super::call_cold::{
     construct_value, create_class, pop_frame_after_panic, pop_frame_for_unwind, return_value,

@@ -446,6 +446,9 @@ impl AtomTable {
     /// Interns the decimal text of `n` without allocating a `String`.
     #[inline]
     pub(crate) fn intern_u32(&mut self, n: u32) -> Atom {
+        if n < 10 && self.has_known_names {
+            return Atom(Atom::FIRST_TEXT + 1 + u32::from(b'0') + n);
+        }
         let mut buf = [0u8; 10];
         self.intern(format_u32(n, &mut buf))
     }
@@ -453,8 +456,34 @@ impl AtomTable {
     /// Interns the decimal text of `n` without allocating a `String`.
     #[inline]
     pub(crate) fn intern_u64(&mut self, n: u64) -> Atom {
+        if n < 10 && self.has_known_names {
+            return Atom(Atom::FIRST_TEXT + 1 + u32::from(b'0') + n as u32);
+        }
         let mut buf = [0u8; 20];
         self.intern(format_u64(n, &mut buf))
+    }
+
+    /// Returns the array index of `atom` when it is a canonical decimal index (`0..u32::MAX`).
+    /// Outlines dynamic text checks so callers like `plain_object::assign` do not spill `&str`.
+    #[inline(always)]
+    pub(crate) fn index_of(&self, atom: Atom) -> Option<u32> {
+        if atom.is_symbol() {
+            return None;
+        }
+        if self.has_known_names && atom.0 < Atom::KNOWN_COUNT {
+            let diff = atom.0.wrapping_sub(Atom::FIRST_TEXT + 1 + u32::from(b'0'));
+            return (diff < 10).then_some(diff);
+        }
+        self.index_of_slow(atom)
+    }
+
+    #[inline(never)]
+    fn index_of_slow(&self, atom: Atom) -> Option<u32> {
+        let text = self.resolve(atom)?;
+        if !text.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
+        crate::builtins::object::parse_index_string(text)
     }
 
     /// Interns UTF-8 text and tells whether it is new. No object can have a property of a name
