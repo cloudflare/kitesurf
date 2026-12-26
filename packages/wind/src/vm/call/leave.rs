@@ -15,9 +15,9 @@ use crate::value::Value;
 
 use super::super::dispatch_cold::Resume;
 use super::super::frame::{
-    CLEAR_ON_RETURN, FRAME_HAS_COLD, FRAME_HAS_PARKED, FRAME_IS_ASYNC, FRAME_IS_CONSTRUCT,
-    FRAME_IS_ENTRY, FRAME_IS_GENERATOR, FRAME_IS_INVOKE, FRAME_IS_ROUND, FRAME_IS_SAMPLED,
-    FRAME_IS_STRICT, FRAME_IS_SUPER, FRAME_IS_TRAP, METHOD_GET_DST, NO_RESULT,
+    CLEAR_ON_RETURN, FRAME_COLLECTS, FRAME_HAS_COLD, FRAME_HAS_PARKED, FRAME_IS_ASYNC,
+    FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY, FRAME_IS_GENERATOR, FRAME_IS_INVOKE, FRAME_IS_ROUND,
+    FRAME_IS_SAMPLED, FRAME_IS_STRICT, FRAME_IS_SUPER, FRAME_IS_TRAP, METHOD_GET_DST, NO_RESULT,
 };
 use super::super::indexed_ops::Ran;
 use super::super::{Vm, exception, upvalue};
@@ -447,12 +447,55 @@ fn try_return_to_for_of(vm: &mut Vm, val_reg: u8, done_reg: u8) -> Option<Resume
     Some(resume)
 }
 
+fn try_return_to_collect(vm: &mut Vm, val_reg: u8, done_reg: u8) -> Option<IterReturn> {
+    const BLOCKED: u16 = FRAME_IS_ENTRY
+        | FRAME_IS_GENERATOR
+        | FRAME_IS_ASYNC
+        | FRAME_HAS_PARKED
+        | FRAME_IS_ROUND
+        | FRAME_IS_CONSTRUCT
+        | FRAME_HAS_COLD
+        | FRAME_IS_TRAP
+        | FRAME_IS_SAMPLED;
+    const NEEDED: u16 = FRAME_IS_INVOKE | FRAME_COLLECTS;
+    let frame = vm.frames.last()?;
+    let (flags, reg_base) = (frame.flags(), frame.reg_base());
+    if flags & (BLOCKED | NEEDED) != NEEDED {
+        return None;
+    }
+    let value = *vm.regs.get(reg_base as usize + usize::from(val_reg))?;
+    let done_val = *vm.regs.get(reg_base as usize + usize::from(done_reg))?;
+    if super::super::ops::to_boolean(vm, done_val) {
+        return Some(IterReturn::Object(Value::EMPTY));
+    }
+    let rounds = vm.tier_up.rounds.wrapping_add(1);
+    vm.tier_up.rounds = rounds;
+    if (rounds & (crate::vm::TIER_UP_BACK_EDGES - 1)) == 0
+        || vm.heap.call_limit() == 0
+        || vm.fuel <= 1
+        || vm.open_upvals_top > reg_base
+    {
+        return None;
+    }
+    if vm.fuel != u64::MAX {
+        vm.fuel -= 1;
+    }
+    vm.handle_stack.push(value);
+    let regs = vm.regs.as_mut_ptr();
+    let frame = vm.frames.last_mut()?;
+    frame.set_pc(0);
+    Some(IterReturn::Resumed(Resume::at_regs(regs, frame)))
+}
+
 /// Returns `{ value, done }` directly into a sync `for-of` loop when the caller matches its
 /// marked `next()` call, and otherwise allocates the result object for the caller.
 #[inline(never)]
 pub(crate) fn return_iter_result(vm: &mut Vm, val_reg: u8, done_reg: u8) -> IterReturn {
     if let Some(resume) = try_return_to_for_of(vm, val_reg, done_reg) {
         return IterReturn::Resumed(resume);
+    }
+    if let Some(outcome) = try_return_to_collect(vm, val_reg, done_reg) {
+        return outcome;
     }
     let base = vm.top_reg_base();
     let value = vm

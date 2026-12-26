@@ -80,6 +80,37 @@ pub(super) fn array_from(
         }
         if !method.is_nullish() {
             vm.root_temp(method);
+            if mapfn.is_undefined() && plain_target {
+                let iterator = vm.call_value(method, items, &[], host)?;
+                vm.root_temp(iterator);
+                if !iterator.is_object() {
+                    return Err(err(ErrorKind::TypeError, "iterator is not an object"));
+                }
+                let next = get_property(vm, host, iterator, Atom::NEXT)?;
+                if !is_callable(vm, next) {
+                    return Err(err(ErrorKind::TypeError, "iterator next is not callable"));
+                }
+                vm.root_temp(next);
+                let mut out = Vec::new();
+                if crate::vm::collect_js_iterator(vm, host, iterator, next, &mut out)? {
+                    return Ok(crate::vm::new_array(
+                        vm,
+                        array_ops::kind_from_values_owned(out),
+                    ));
+                }
+                let target = array_with_len(vm, 0)?;
+                vm.root_temp(target);
+                from_iterable_loop(
+                    vm,
+                    host,
+                    iterator,
+                    next,
+                    Value::UNDEFINED,
+                    Value::UNDEFINED,
+                    target,
+                )?;
+                return Ok(target);
+            }
             let target = if value_is_constructor(vm, this) {
                 construct_value_inner(vm, host, this, &[])?
             } else {
@@ -290,6 +321,19 @@ fn from_iterable(
         return Err(err(ErrorKind::TypeError, "iterator next is not callable"));
     }
     vm.root_temp(next);
+    from_iterable_loop(vm, host, iterator, next, mapfn, this_arg, target)
+}
+
+#[optimize(size)]
+fn from_iterable_loop(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    iterator: Value,
+    next: Value,
+    mapfn: Value,
+    this_arg: Value,
+    target: Value,
+) -> R<()> {
     with_mapper(vm, host, mapfn, this_arg, |vm, host, mapper| {
         let mut index = 0u64;
         loop {

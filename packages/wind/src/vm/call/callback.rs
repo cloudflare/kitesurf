@@ -17,8 +17,8 @@ use crate::host::HostHooks;
 use crate::value::{ChunkId, ObjectId, Value};
 
 use super::super::frame::{
-    FRAME_HAS_COLD, FRAME_HAS_PARKED, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY, FRAME_IS_GENERATOR,
-    FRAME_IS_GUARDED, FRAME_IS_INVOKE, FRAME_IS_ROUND, MAX_CALL_DEPTH,
+    FRAME_COLLECTS, FRAME_HAS_COLD, FRAME_HAS_PARKED, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY,
+    FRAME_IS_GENERATOR, FRAME_IS_GUARDED, FRAME_IS_INVOKE, FRAME_IS_ROUND, MAX_CALL_DEPTH,
 };
 use super::super::{
     ELEMENT_ACCESS_WORK, NATIVE_WORK_PER_STEP, RunStep, TIER_UP_BACK_EDGES, Vm, VmRunGuard,
@@ -755,4 +755,158 @@ pub(crate) fn sort_in_loop(
         vm.exit_roots(base_roots);
         result.map(|()| true)
     })
+}
+
+fn range_error() -> JsError {
+    JsError::new(ErrorKind::RangeError, "Invalid array length")
+}
+
+pub(crate) fn collect_js_iterator(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    iterator: Value,
+    next: Value,
+    out: &mut Vec<Value>,
+) -> Result<bool, JsError> {
+    let Some(direct) = Direct::new(vm, next, iterator) else {
+        return Ok(false);
+    };
+    if !direct.bound.is_empty() || direct.params != 0 {
+        return Ok(false);
+    }
+    super::super::slot::with_slot(vm, |vm| {
+        if !vm.enter_stack_guard(1) {
+            return Err(JsError::new(ErrorKind::RangeError, ERR_MAX_STACK));
+        }
+        vm.clear_pending_thrown();
+        let callers = vm.frames.len();
+        let mut guard = LoopGuard {
+            run: VmRunGuard::new(vm, callers),
+            entered: true,
+        };
+        let outcome = collect_js_loop(guard.run.vm, host, &direct, out);
+        guard.run.armed = false;
+        drop(guard);
+        outcome.map(|()| true)
+    })
+}
+
+fn collect_js_loop(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    direct: &Direct,
+    out: &mut Vec<Value>,
+) -> Result<(), JsError> {
+    loop {
+        vm.safe_point(host);
+        if vm.parked_gen.is_some() {
+            super::super::iter::spill_parked(vm);
+        }
+        let first = vm.handle_stack.len();
+        direct.push(vm, [], FRAME_COLLECTS)?;
+        let step = match run(vm, host) {
+            Ok(step) => step,
+            Err(err) => {
+                vm.handle_stack.truncate(first);
+                return Err(err);
+            }
+        };
+        drain_handles(vm, first, out)?;
+        if step.is_empty() {
+            return Ok(());
+        }
+        let Some(id) = step.as_object() else {
+            return Err(super::super::known_error::not_an_object(
+                vm,
+                step,
+                crate::compiler::bytecode::CHECK_STEP_RESULT,
+            ));
+        };
+        let Some(value) = read_step(vm, host, step, id)? else {
+            return Ok(());
+        };
+        push_collected(vm, out, value)?;
+    }
+}
+
+fn drain_handles(vm: &mut Vm, first: usize, out: &mut Vec<Value>) -> Result<(), JsError> {
+    let added = vm.handle_stack.len().saturating_sub(first);
+    if let Err(error) = append_handles(vm, first, added, out) {
+        vm.handle_stack.truncate(first);
+        return Err(error);
+    }
+    vm.handle_stack.truncate(first);
+    if vm.handle_stack.capacity() > 1024 {
+        vm.handle_stack.shrink_to(1024);
+    }
+    Ok(())
+}
+
+fn append_handles(
+    vm: &mut Vm,
+    first: usize,
+    added: usize,
+    out: &mut Vec<Value>,
+) -> Result<(), JsError> {
+    let Some(total) = out.len().checked_add(added) else {
+        return Err(range_error());
+    };
+    if total > u32::MAX as usize {
+        return Err(range_error());
+    }
+    out.try_reserve(added).map_err(|_| range_error())?;
+    for index in first..vm.handle_stack.len() {
+        let value = vm.handle_stack[index];
+        if value.is_gc_managed() {
+            vm.root_temp(value);
+        }
+        out.push(value);
+    }
+    Ok(())
+}
+
+fn read_step(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    step: Value,
+    id: ObjectId,
+) -> Result<Option<Value>, JsError> {
+    if Some(vm.heap.header(id).shape) == vm.intrinsics.iter_result_shape {
+        let value = vm.heap.inline_value(id, 0);
+        let done = vm.heap.inline_value(id, 1);
+        return Ok((!super::super::ops::to_boolean(vm, done)).then_some(value));
+    }
+    let base = vm.enter_roots();
+    vm.root_temp(step);
+    let outcome = read_step_properties(vm, host, step);
+    vm.exit_roots(base);
+    outcome
+}
+
+fn read_step_properties(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    step: Value,
+) -> Result<Option<Value>, JsError> {
+    let done = super::super::iter::step_property(vm, host, step, crate::atom::Atom::DONE)?;
+    if super::super::ops::to_boolean(vm, done) {
+        return Ok(None);
+    }
+    super::super::iter::step_property(vm, host, step, crate::atom::Atom::VALUE).map(Some)
+}
+
+fn push_collected(vm: &mut Vm, out: &mut Vec<Value>, value: Value) -> Result<(), JsError> {
+    vm.charge_work(NATIVE_WORK_PER_STEP)?;
+    let Some(total) = out.len().checked_add(1) else {
+        return Err(range_error());
+    };
+    if total > u32::MAX as usize {
+        return Err(range_error());
+    }
+    out.try_reserve(1).map_err(|_| range_error())?;
+    if value.is_gc_managed() {
+        vm.root_temp(value);
+    }
+    out.push(value);
+    Ok(())
 }

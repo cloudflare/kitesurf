@@ -114,6 +114,7 @@ fn flatten_string(vm: &mut Vm, id: StringId, out: &mut Vec<Value>) -> Result<(),
     Ok(())
 }
 
+#[rustfmt::skip]
 fn flatten_iterator(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -121,9 +122,11 @@ fn flatten_iterator(
     next: Value,
     out: &mut Vec<Value>,
 ) -> Result<(), JsError> {
-    vm.root_temp(iterator);
-    vm.root_temp(next);
+    vm.root_temp(iterator); vm.root_temp(next);
     let generator = resume::original(vm, iterator, next);
+    if generator.is_none() && crate::vm::collect_js_iterator(vm, host, iterator, next, out)? {
+        return Ok(());
+    }
     loop {
         if let Some(generator) = generator
             && resume::collect(vm, host, generator, out)?
@@ -137,9 +140,7 @@ fn flatten_iterator(
                 (!done).then_some(item)
             }
         };
-        let Some(item) = item else {
-            return Ok(());
-        };
+        let Some(item) = item else { return Ok(()); };
         vm.charge_work(crate::vm::NATIVE_WORK_PER_STEP)?;
         reserve_spread(out, 1)?;
         push_rooted(vm, out, item);
