@@ -2208,6 +2208,10 @@ impl Builder {
         branch.else_at = Some(else_at);
     }
 
+    pub fn reg_mark(&self) -> usize {
+        self.next_reg
+    }
+
     pub fn end_if(&mut self, branch: Branch) {
         let pop_at = self.ops.len() as u32;
         match branch.else_at {
@@ -2224,6 +2228,24 @@ impl Builder {
         }
         self.push(Op::MaskPop);
         self.mask_depth = self.mask_depth.saturating_sub(1);
+    }
+
+    /// Closes a loop-condition gate, dropping `MaskPush`/`MaskPop` when every op inside the gate
+    /// is pure unmasked ALU writing only fresh registers allocated at or after `reg_before`.
+    /// Side-effecting conditions (`while (i++ < N)`) still write an older register via a masked op
+    /// and therefore keep the gate.
+    pub fn end_if_elide_if_pure(&mut self, branch: Branch, reg_before: usize) {
+        if branch.else_at.is_none()
+            && self
+                .ops
+                .get(branch.push_at + 1..)
+                .is_some_and(|body| body.iter().all(|op| is_pure_fresh_cond_op(op, reg_before)))
+        {
+            self.ops.remove(branch.push_at);
+            self.mask_depth = self.mask_depth.saturating_sub(1);
+            return;
+        }
+        self.end_if(branch);
     }
 
     /// Marks the top of a loop; the condition ops that follow re-run every iteration.
@@ -2269,6 +2291,57 @@ impl Builder {
     pub fn discard(&mut self) {
         self.push(Op::Discard);
     }
+}
+
+/// True when `op` is a pure unmasked op that only writes fresh registers `>= reg_before`, so
+/// evaluating it unconditionally before `And(cond, loop_flag)` cannot observe or mutate any outer
+/// state.
+fn is_pure_fresh_cond_op(op: &Op, reg_before: usize) -> bool {
+    let dst = match *op {
+        Op::Mov { dst, .. }
+        | Op::LoadConst { dst, .. }
+        | Op::Add { dst, .. }
+        | Op::Sub { dst, .. }
+        | Op::Mul { dst, .. }
+        | Op::MulAdd { dst, .. }
+        | Op::Div { dst, .. }
+        | Op::Neg { dst, .. }
+        | Op::Min { dst, .. }
+        | Op::Max { dst, .. }
+        | Op::Clamp { dst, .. }
+        | Op::Abs { dst, .. }
+        | Op::Sqrt { dst, .. }
+        | Op::Rsqrt { dst, .. }
+        | Op::Floor { dst, .. }
+        | Op::Fract { dst, .. }
+        | Op::Lt { dst, .. }
+        | Op::Le { dst, .. }
+        | Op::Gt { dst, .. }
+        | Op::Ge { dst, .. }
+        | Op::Eq { dst, .. }
+        | Op::Ne { dst, .. }
+        | Op::And { dst, .. }
+        | Op::Or { dst, .. }
+        | Op::Not { dst, .. }
+        | Op::Select { dst, .. }
+        | Op::IntBin { dst, .. }
+        | Op::IntUn { dst, .. }
+        | Op::BitBin { dst, .. }
+        | Op::BitUn { dst, .. }
+        | Op::Dot3 { dst, .. }
+        | Op::Cross3 { dst, .. }
+        | Op::Norm3 { dst, .. }
+        | Op::VecMov { dst, .. }
+        | Op::VecBin { dst, .. }
+        | Op::VecBinS { dst, .. }
+        | Op::VecUn { dst, .. }
+        | Op::VecFmaddS { dst, .. }
+        | Op::VecFmadd { dst, .. }
+        | Op::VecFmsubS { dst, .. }
+        | Op::VecSelect { dst, .. } => dst,
+        _ => return false,
+    };
+    usize::from(dst) >= reg_before
 }
 
 /// Evaluates one raw 32-bit `IntBinOp` exactly as the VM lanes do.

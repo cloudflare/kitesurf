@@ -472,6 +472,7 @@ impl Compiler {
 
         let top = self.b.loop_top();
         self.toks.pos = cond_at;
+        let cond_reg_mark = self.b.reg_mark();
         let cond_gate = looping.map(|f| {
             let flag = self.b.flag_val(f).lane(0);
             self.b.begin_if(flag)
@@ -482,7 +483,7 @@ impl Compiler {
             Some(self.condition_value()?)
         };
         if let Some(gate) = cond_gate {
-            self.b.end_if(gate);
+            self.b.end_if_elide_if_pure(gate, cond_reg_mark);
         }
         let l = self.begin_loop(top, cond, looping)?;
         let iterating = continues.then(|| self.b.new_flag(true));
@@ -946,13 +947,14 @@ impl Compiler {
         let (looping, continues) = self.loop_flags(close + 1)?;
         self.b.push_scope();
         let top = self.b.loop_top();
+        let cond_reg_mark = self.b.reg_mark();
         let cond_gate = looping.map(|f| {
             let flag = self.b.flag_val(f).lane(0);
             self.b.begin_if(flag)
         });
         let cond = self.paren_condition()?;
         if let Some(gate) = cond_gate {
-            self.b.end_if(gate);
+            self.b.end_if_elide_if_pure(gate, cond_reg_mark);
         }
         let l = self.begin_loop(top, Some(cond), looping)?;
         let iterating = continues.then(|| self.b.new_flag(true));

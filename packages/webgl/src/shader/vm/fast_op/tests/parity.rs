@@ -823,6 +823,11 @@ void main() {
             expect_chain,
             "Mandelbrot keeps its fused inner-loop chain"
         );
+        assert_eq!(
+            packed.iter().any(|op| op.tag() == Tag::LoopEscapeChain),
+            expect_chain,
+            "Mandelbrot fuses its integer loop into LoopEscapeChain"
+        );
         let inputs: Vec<Lane16> = (0..prog.total_varying_slots as usize)
             .map(|slot| {
                 Lane16::from_array(core::array::from_fn(|i| {
@@ -867,6 +872,109 @@ void main() {
                         "slot {slot} lane {lane}"
                     );
                 }
+            }
+        }
+    }
+}
+
+/// A loop condition with side effects (`while (++k < 5)`) must keep its `cond_gate` so lanes
+/// that already hit `break` do not keep mutating `k` on later iterations.
+#[test]
+fn side_effect_loop_condition_keeps_cond_gate() {
+    use crate::shader::compile_and_link;
+    use crate::shader::ir::GlApi;
+    const VS: &str = r#"#version 300 es
+in vec2 aPos;
+out vec2 vUv;
+void main() {
+  vUv = aPos * 0.5 + 0.5;
+  gl_Position = vec4(aPos, 0.0, 1.0);
+}"#;
+    const FS: &str = r#"#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 fragColor;
+void main() {
+  int k = 0;
+  float acc = 0.0;
+  while (++k < 6) {
+    acc += 1.0;
+    if (vUv.x < 0.0 && k == 2) break;
+  }
+  fragColor = vec4(float(k) / 8.0, acc / 8.0, 0.0, 1.0);
+}"#;
+    let prog =
+        compile_and_link(VS, FS, GlApi::WebGl2, &[("aPos".into(), 0)]).expect("compile_and_link");
+    let wide = prog.fs.clone();
+    let mut fast = prog.fs;
+    fast.compact_for_program();
+    let builtins = FragmentBuiltins {
+        frag_coord_x: Lane16::zero(),
+        frag_coord_y: Lane16::zero(),
+        frag_coord_z: Lane16::zero(),
+        frag_coord_w: Lane16::zero(),
+        front_facing: Lane16::zero(),
+        point_coord_x: Lane16::zero(),
+        point_coord_y: Lane16::zero(),
+    };
+    let inputs: Vec<Lane16> = (0..prog.total_varying_slots as usize)
+        .map(|slot| {
+            Lane16::from_array(core::array::from_fn(|i| {
+                if slot == 0 {
+                    if i % 2 == 0 {
+                        -0.5
+                    } else {
+                        0.5
+                    }
+                } else {
+                    0.0
+                }
+            }))
+        })
+        .collect();
+    for active in parity_masks() {
+        let mut out_fast = [[Lane16::zero(); 4]; MAX_MRT_OUTPUTS];
+        let mut out_wide = [[Lane16::zero(); 4]; MAX_MRT_OUTPUTS];
+        let mut vm_fast = ShaderVm::new();
+        let mut vm_wide = ShaderVm::new();
+        vm_fast.init_draw(&fast, &[], &NullSampler);
+        vm_wide.init_draw(&wide, &[], &NullSampler);
+        let mf = vm_fast.exec_fragment(
+            &fast,
+            &[],
+            &NullSampler,
+            &builtins,
+            &inputs,
+            active,
+            &mut out_fast,
+        );
+        let mw = vm_wide.exec_fragment(
+            &wide,
+            &[],
+            &NullSampler,
+            &builtins,
+            &inputs,
+            active,
+            &mut out_wide,
+        );
+        assert_eq!(
+            mf.to_array().map(f32::to_bits),
+            mw.to_array().map(f32::to_bits)
+        );
+        let active_bits = active.to_array().map(f32::to_bits);
+        let r_fast = out_fast[0][0].to_array();
+        let g_fast = out_fast[0][1].to_array();
+        let r_wide = out_wide[0][0].to_array();
+        let g_wide = out_wide[0][1].to_array();
+        for lane in 0..16 {
+            assert_eq!(r_fast[lane].to_bits(), r_wide[lane].to_bits());
+            assert_eq!(g_fast[lane].to_bits(), g_wide[lane].to_bits());
+            if active_bits[lane] != 0 {
+                // Even lanes break at k == 2 (acc == 2); odd lanes exit when ++k == 6 (acc == 5).
+                let expected_k = if lane % 2 == 0 { 2.0 / 8.0 } else { 6.0 / 8.0 };
+                let expected_acc = if lane % 2 == 0 { 2.0 / 8.0 } else { 5.0 / 8.0 };
+                assert_eq!(r_fast[lane], expected_k, "lane {lane} k");
+                assert_eq!(g_fast[lane], expected_acc, "lane {lane} acc");
             }
         }
     }

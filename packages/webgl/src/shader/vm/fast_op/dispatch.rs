@@ -161,9 +161,11 @@ fn exec_loop_ctl_cold(
     // Defensive second call site keeps `exec_loop_escape_chain` outlined under `wasm-opt -O3`;
     // tag 0xff is never emitted and remaining 0 makes the helper a no-op.
     if op.tag() == 0xFF {
-        let tail = [op; 5];
-        let _ = exec_loop_escape_chain(regs, masks, op, &tail, sp, all_alive, 0);
-        let _ = exec_loop_escape_quads_cold(regs, masks, op, &tail, sp, all_alive, 0);
+        let tail = [op; 10];
+        let _ = exec_loop_escape_chain::<false>(regs, masks, op, &tail[..5], sp, all_alive, 0);
+        let _ = exec_loop_escape_chain::<true>(regs, masks, op, &tail, sp, all_alive, 0);
+        let _ = exec_loop_escape_quads_cold::<false>(regs, masks, op, &tail[..5], sp, all_alive, 0);
+        let _ = exec_loop_escape_quads_cold::<true>(regs, masks, op, &tail, sp, all_alive, 0);
         exec_vec_fmadd_floor_fract_interleaved(regs, op);
         exec_vec_fmadd_s_fast(regs, &masks.active, op, all_active);
     }
@@ -267,13 +269,53 @@ struct LoopQuadResult {
     last_ds2: Lane4,
     last_t8: Lane4,
     prev_t8: Lane4,
+    prev_i: Lane4,
+    prev_flag: Lane4,
+}
+
+#[inline(always)]
+fn loop_counter_lt<const INT_COUNTER: bool>(i_val: Lane4, limit: Lane4) -> Lane4 {
+    if INT_COUNTER {
+        i_val.i32_lt(limit)
+    } else {
+        i_val.lt(limit)
+    }
+}
+
+#[inline(always)]
+fn loop_counter_add<const INT_COUNTER: bool>(i_val: Lane4, step: Lane4) -> Lane4 {
+    if INT_COUNTER {
+        i_val.i32_add(step)
+    } else {
+        i_val.add(step)
+    }
+}
+
+/// Decodes the body ops and step register for either the 5-op float tail (`INT_COUNTER = false`)
+/// or the 10-op integer tail (`INT_COUNTER = true`).
+#[inline(always)]
+fn loop_escape_ops<const INT_COUNTER: bool>(
+    head: FastOp,
+    tail: &[FastOp],
+) -> (FastOp, FastOp, FastOp, FastOp, u8) {
+    if INT_COUNTER {
+        let step_add = tail[7];
+        let i_step = if step_add.b() == head.a() {
+            step_add.c()
+        } else {
+            step_add.b()
+        };
+        (tail[2], tail[3], tail[4], tail[5], i_step)
+    } else {
+        (tail[0], tail[1], tail[2], tail[3], tail[4].c())
+    }
 }
 
 /// Non-`Gt` escape loops keep the generic comparison switch out of the hot function; the four
 /// quads share one runtime loop so the cold code stays small.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn exec_loop_escape_quads_cold(
+fn exec_loop_escape_quads_cold<const INT_COUNTER: bool>(
     regs: &mut [Lane16; FAST_REG_CAP],
     masks: &LaneMasks,
     head: FastOp,
@@ -282,11 +324,8 @@ fn exec_loop_escape_quads_cold(
     all_alive: bool,
     remaining: u32,
 ) -> [LoopQuadResult; 4] {
-    let chain = tail[0];
-    let sub_mul = tail[1];
-    let masked_add_chain = tail[2];
-    let iter_add = tail[3];
-    let loop_end = tail[4];
+    let (chain, sub_mul, masked_add_chain, iter_add, i_step) =
+        loop_escape_ops::<INT_COUNTER>(head, tail);
     let (ra7, rb7, rc7, rd7, cmp_code) = (chain.a(), chain.b(), chain.c(), chain.d(), chain.e());
     let zy_reg = rb7.wrapping_add(1);
     let ra7n = ra7.wrapping_add(1);
@@ -299,7 +338,6 @@ fn exec_loop_escape_quads_cold(
     let i_reg = head.a();
     let limit_reg = head.b();
     let flag_reg = head.c();
-    let i_step = loop_end.c();
     let mut results = [LoopQuadResult {
         used: 0,
         last_cont_any: false,
@@ -307,6 +345,8 @@ fn exec_loop_escape_quads_cold(
         last_ds2: Lane4::zero(),
         last_t8: Lane4::zero(),
         prev_t8: Lane4::zero(),
+        prev_i: Lane4::zero(),
+        prev_flag: Lane4::zero(),
     }; 4];
     for q in 0..4usize {
         let q = q & 3;
@@ -318,10 +358,12 @@ fn exec_loop_escape_quads_cold(
         };
         let initial_flag = regs[usize::from(flag_reg)].0[q];
         let mut flag_nz = base.and(initial_flag.ne(Lane4::zero()));
+        let mut prev_flag_nz = flag_nz;
         let mut zx = regs[usize::from(rb7)].0[q];
         let mut zy = regs[usize::from(zy_reg)].0[q];
         let mut iter = regs[usize::from(iter_dst)].0[q];
         let mut i_val = regs[usize::from(i_reg)].0[q];
+        let mut prev_i = i_val;
         let init_t8 = regs[usize::from(ra8)].0[q];
         let mut last_t8_carried = init_t8;
         let mut last_t8 = init_t8;
@@ -337,17 +379,23 @@ fn exec_loop_escape_quads_cold(
         let i_step_val = regs[usize::from(i_step)].0[q];
         let mut used = 0u32;
         let mut last_cont_any = false;
-        let mut active = i_val.lt(limit).and(flag_nz);
+        let mut active = loop_counter_lt::<INT_COUNTER>(i_val, limit).and(flag_nz);
         if remaining > 0 && active.mask_any() {
             loop {
+                let iter_flag_nz = flag_nz;
+                let iter_i = i_val;
                 let t = zx.mul(zx);
                 let dot = zy.mul_add(zy, t);
                 let cmp = cmp_mask4_code(cmp_code, dot, threshold);
                 let leaving = active.and(cmp);
                 flag_nz = flag_nz.andnot(leaving);
                 let cont = active.and(flag_nz);
-                let new_i = Lane4::select(active, i_val.add(i_step_val), i_val);
-                let active_next = new_i.lt(limit).and(flag_nz);
+                let new_i = Lane4::select(
+                    active,
+                    loop_counter_add::<INT_COUNTER>(i_val, i_step_val),
+                    i_val,
+                );
+                let active_next = loop_counter_lt::<INT_COUNTER>(new_i, limit).and(flag_nz);
                 let next_any = active_next.mask_any();
                 let ds2 = zy.mul(zy);
                 let t8 = t.sub(ds2);
@@ -367,6 +415,8 @@ fn exec_loop_escape_quads_cold(
                     last_ds2 = ds2;
                     last_t8 = t8;
                     prev_t8 = last_t8_carried;
+                    prev_i = iter_i;
+                    prev_flag_nz = iter_flag_nz;
                     last_cont_any = cont.mask_any();
                     break;
                 }
@@ -383,6 +433,7 @@ fn exec_loop_escape_quads_cold(
         let initial_flag_end = regs[usize::from(flag_reg)].0[q];
         let initial_nz = initial_flag_end.ne(Lane4::zero());
         let cleared = initial_flag_end.and(flag_nz.or(base_end.not()));
+        let prev_cleared = initial_flag_end.and(prev_flag_nz.or(base_end.not()));
         regs[usize::from(rb7)].0[q] = zx;
         regs[usize::from(zy_reg)].0[q] = zy;
         regs[usize::from(iter_dst)].0[q] = iter;
@@ -395,6 +446,8 @@ fn exec_loop_escape_quads_cold(
             last_ds2,
             last_t8,
             prev_t8,
+            prev_i,
+            prev_flag: Lane4::select(initial_nz, prev_cleared, initial_flag_end),
         };
     }
     results
@@ -405,7 +458,7 @@ fn exec_loop_escape_quads_cold(
 /// values and mask state. Returns `used | all_active << 32 | stopped << 33`.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn exec_loop_escape_chain(
+fn exec_loop_escape_chain<const INT_COUNTER: bool>(
     regs: &mut [Lane16; FAST_REG_CAP],
     masks: &mut LaneMasks,
     head: FastOp,
@@ -414,11 +467,8 @@ fn exec_loop_escape_chain(
     all_alive: bool,
     remaining: u32,
 ) -> u64 {
-    let chain = tail[0];
-    let sub_mul = tail[1];
-    let masked_add_chain = tail[2];
-    let iter_add = tail[3];
-    let loop_end = tail[4];
+    let (chain, sub_mul, masked_add_chain, iter_add, i_step) =
+        loop_escape_ops::<INT_COUNTER>(head, tail);
     let (ra7, rb7, rc7, rd7, cmp_code) = (chain.a(), chain.b(), chain.c(), chain.d(), chain.e());
     let zy_reg = rb7.wrapping_add(1);
     let ra7n = ra7.wrapping_add(1);
@@ -431,7 +481,6 @@ fn exec_loop_escape_chain(
     let i_reg = head.a();
     let limit_reg = head.b();
     let flag_reg = head.c();
-    let i_step = loop_end.c();
     let mut results = [LoopQuadResult {
         used: 0,
         last_cont_any: false,
@@ -439,6 +488,8 @@ fn exec_loop_escape_chain(
         last_ds2: Lane4::zero(),
         last_t8: Lane4::zero(),
         prev_t8: Lane4::zero(),
+        prev_i: Lane4::zero(),
+        prev_flag: Lane4::zero(),
     }; 4];
     macro_rules! quad {
         ($q:expr) => {{
@@ -451,10 +502,12 @@ fn exec_loop_escape_chain(
             };
             let initial_flag = regs[usize::from(flag_reg)].0[q];
             let mut flag_nz = base.and(initial_flag.ne(Lane4::zero()));
+            let mut prev_flag_nz = flag_nz;
             let mut zx = regs[usize::from(rb7)].0[q];
             let mut zy = regs[usize::from(zy_reg)].0[q];
             let mut iter = regs[usize::from(iter_dst)].0[q];
             let mut i_val = regs[usize::from(i_reg)].0[q];
+            let mut prev_i = i_val;
             let init_t8 = regs[usize::from(ra8)].0[q];
             let mut last_t8_carried = init_t8;
             let mut last_t8 = init_t8;
@@ -473,17 +526,23 @@ fn exec_loop_escape_chain(
             // Two iterations per loop pass halve the stack and remaining-budget checks; the
             // last-iteration temp values are saved only on the exit path so they stay out of the
             // loop-carried vector set.
-            let mut active = i_val.lt(limit).and(flag_nz);
+            let mut active = loop_counter_lt::<INT_COUNTER>(i_val, limit).and(flag_nz);
             if remaining > 0 && active.mask_any() {
                 loop {
+                    let iter_flag_nz = flag_nz;
+                    let iter_i = i_val;
                     let t = zx.mul(zx);
                     let dot = zy.mul_add(zy, t);
                     let cmp = dot.gt(threshold);
                     let leaving = active.and(cmp);
                     flag_nz = flag_nz.andnot(leaving);
                     let cont = active.and(flag_nz);
-                    let new_i = Lane4::select(active, i_val.add(i_step_val), i_val);
-                    let active_next = new_i.lt(limit).and(flag_nz);
+                    let new_i = Lane4::select(
+                        active,
+                        loop_counter_add::<INT_COUNTER>(i_val, i_step_val),
+                        i_val,
+                    );
+                    let active_next = loop_counter_lt::<INT_COUNTER>(new_i, limit).and(flag_nz);
                     let next_any = active_next.mask_any();
                     let ds2 = zy.mul(zy);
                     let t8 = t.sub(ds2);
@@ -503,18 +562,26 @@ fn exec_loop_escape_chain(
                         last_ds2 = ds2;
                         last_t8 = t8;
                         prev_t8 = last_t8_carried;
+                        prev_i = iter_i;
+                        prev_flag_nz = iter_flag_nz;
                         last_cont_any = cont.mask_any();
                         break;
                     }
                     last_t8_carried = t8;
+                    let iter_flag_nz2 = flag_nz;
+                    let iter_i2 = i_val;
                     let t2 = zx.mul(zx);
                     let dot2 = zy.mul_add(zy, t2);
                     let cmp2 = dot2.gt(threshold);
                     let leaving2 = active_next.and(cmp2);
                     flag_nz = flag_nz.andnot(leaving2);
                     let cont2 = active_next.and(flag_nz);
-                    let new_i2 = Lane4::select(active_next, i_val.add(i_step_val), i_val);
-                    let active_next2 = new_i2.lt(limit).and(flag_nz);
+                    let new_i2 = Lane4::select(
+                        active_next,
+                        loop_counter_add::<INT_COUNTER>(i_val, i_step_val),
+                        i_val,
+                    );
+                    let active_next2 = loop_counter_lt::<INT_COUNTER>(new_i2, limit).and(flag_nz);
                     let next_any2 = active_next2.mask_any();
                     let ds2_2 = zy.mul(zy);
                     let t8_2 = t2.sub(ds2_2);
@@ -534,6 +601,8 @@ fn exec_loop_escape_chain(
                         last_ds2 = ds2_2;
                         last_t8 = t8_2;
                         prev_t8 = last_t8_carried;
+                        prev_i = iter_i2;
+                        prev_flag_nz = iter_flag_nz2;
                         last_cont_any = cont2.mask_any();
                         break;
                     }
@@ -550,6 +619,7 @@ fn exec_loop_escape_chain(
             let initial_flag_end = regs[usize::from(flag_reg)].0[q];
             let initial_nz = initial_flag_end.ne(Lane4::zero());
             let cleared = initial_flag_end.and(flag_nz.or(base_end.not()));
+            let prev_cleared = initial_flag_end.and(prev_flag_nz.or(base_end.not()));
             regs[usize::from(rb7)].0[q] = zx;
             regs[usize::from(zy_reg)].0[q] = zy;
             regs[usize::from(iter_dst)].0[q] = iter;
@@ -562,6 +632,8 @@ fn exec_loop_escape_chain(
                 last_ds2,
                 last_t8,
                 prev_t8,
+                prev_i,
+                prev_flag: Lane4::select(initial_nz, prev_cleared, initial_flag_end),
             };
         }};
     }
@@ -571,9 +643,42 @@ fn exec_loop_escape_chain(
         quad!(2);
         quad!(3);
     } else {
-        results = exec_loop_escape_quads_cold(regs, masks, head, tail, sp, all_alive, remaining);
+        results = exec_loop_escape_quads_cold::<INT_COUNTER>(
+            regs, masks, head, tail, sp, all_alive, remaining,
+        );
     }
     let n_global = results.iter().map(|r| r.used).max().unwrap_or(0);
+    let stopped = n_global > 0 && n_global >= remaining;
+    // In the integer-counter shape, `hdr_cmp` (`t_reg`) and `hdr_and` (`u_reg`) execute before
+    // the body when stopping at the back-jump cap, or after the final step when exiting normally.
+    let (t_reg, u_reg, tmp_reg) = if INT_COUNTER {
+        let hdr_and = tail[0];
+        let t = if hdr_and.b() == flag_reg {
+            hdr_and.c()
+        } else {
+            hdr_and.b()
+        };
+        (t, hdr_and.a(), tail[7].a())
+    } else {
+        (0, 0, 0)
+    };
+    if INT_COUNTER && stopped {
+        for (q, result) in results.iter().enumerate() {
+            let i_before = if result.used == n_global {
+                result.prev_i
+            } else {
+                regs[usize::from(i_reg)].0[q]
+            };
+            let flag_before = if result.used == n_global {
+                result.prev_flag
+            } else {
+                regs[usize::from(rd7)].0[q]
+            };
+            let t_val = i_before.i32_lt(regs[usize::from(limit_reg)].0[q]);
+            regs[usize::from(t_reg)].0[q] = t_val;
+            regs[usize::from(u_reg)].0[q] = t_val.and(flag_before);
+        }
+    }
     if n_global > 0 {
         let final_any = results
             .iter()
@@ -611,11 +716,27 @@ fn exec_loop_escape_chain(
                 };
                 regs[usize::from(ra8)].0[q] = r34;
             }
+            if INT_COUNTER {
+                let i_before = if r.used == n_global {
+                    r.prev_i
+                } else {
+                    regs[usize::from(i_reg)].0[q]
+                };
+                regs[usize::from(tmp_reg)].0[q] = i_before.i32_add(regs[usize::from(i_step)].0[q]);
+            }
         }
+    }
+    if INT_COUNTER && !stopped {
+        for q in 0..4usize {
+            let t_val = regs[usize::from(i_reg)].0[q].i32_lt(regs[usize::from(limit_reg)].0[q]);
+            regs[usize::from(t_reg)].0[q] = t_val;
+            regs[usize::from(u_reg)].0[q] = t_val.and(regs[usize::from(rd7)].0[q]);
+        }
+    }
+    if n_global > 0 {
         let active = activate(st(&masks.stack, sp), masks.retired, all_alive);
         masks.active = active;
         let all_active = active.mask_all();
-        let stopped = n_global >= remaining;
         u64::from(n_global) | (u64::from(all_active) << 32) | (u64::from(stopped) << 33)
     } else {
         0
@@ -1195,16 +1316,31 @@ pub(in crate::shader::vm) fn run(
                 masks.active = next_active;
             }
             Tag::LoopEscapeChain => {
-                if let Some(tail) = fast_ops.get(pc + 1..pc + 6) {
-                    let packed = exec_loop_escape_chain(
-                        &mut *regs.0,
-                        &mut *masks,
-                        op,
-                        tail,
-                        sp,
-                        all_alive,
-                        super::super::MAX_BACK_JUMPS.saturating_sub(back_jumps),
-                    );
+                let int_counter = op.d() != 0;
+                let tail_len = if int_counter { 10 } else { 5 };
+                if let Some(tail) = fast_ops.get(pc + 1..pc + 1 + tail_len) {
+                    let remaining = super::super::MAX_BACK_JUMPS.saturating_sub(back_jumps);
+                    let packed = if int_counter {
+                        exec_loop_escape_chain::<true>(
+                            &mut *regs.0,
+                            &mut *masks,
+                            op,
+                            tail,
+                            sp,
+                            all_alive,
+                            remaining,
+                        )
+                    } else {
+                        exec_loop_escape_chain::<false>(
+                            &mut *regs.0,
+                            &mut *masks,
+                            op,
+                            tail,
+                            sp,
+                            all_alive,
+                            remaining,
+                        )
+                    };
                     let used = packed as u32;
                     back_jumps += used;
                     if used != 0 {
@@ -1213,7 +1349,7 @@ pub(in crate::shader::vm) fn run(
                     if (packed >> 33) & 1 != 0 {
                         break;
                     }
-                    pc += 5;
+                    pc += tail_len;
                 }
             }
             Tag::MaskElse => {
@@ -1488,7 +1624,7 @@ mod loop_escape_tests {
     use super::super::{compile, Tag};
     use super::*;
     use crate::math::{Lane16, Lane4};
-    use crate::shader::ir::{CmpOp, NullSampler, Op, VecBinOp, MAX_MRT_OUTPUTS};
+    use crate::shader::ir::{CmpOp, IntBinOp, NullSampler, Op, VecBinOp, MAX_MRT_OUTPUTS};
     use crate::shader::vm::{run_impl, Ctx, FastRegs, LaneMasks, Outs, SliceRegs, FAST_REG_CAP};
 
     fn mandel_ops() -> Vec<Op> {
@@ -1771,6 +1907,143 @@ mod loop_escape_tests {
             *dst = 30;
         }
         assert_parity(&ops, false);
+    }
+
+    fn mandel_int_ops(t_reg: u16, u_reg: u16, tmp_reg: u16) -> Vec<Op> {
+        vec![
+            Op::IntBin {
+                op: IntBinOp::LtS,
+                dst: t_reg,
+                a: 30,
+                b: 8,
+            },
+            Op::And {
+                dst: u_reg,
+                a: t_reg,
+                b: 31,
+            },
+            Op::LoopPush {
+                cond: u_reg,
+                exit: 16,
+            },
+            Op::Mul {
+                dst: 32,
+                a: 27,
+                b: 27,
+            },
+            Op::MulAdd {
+                dst: 33,
+                a: 28,
+                b: 28,
+                c: 32,
+            },
+            Op::ExitIfCmp {
+                op: CmpOp::Gt,
+                a: 33,
+                b: 9,
+                flag: 31,
+                skip: 12,
+            },
+            Op::VecBin {
+                op: VecBinOp::Mul,
+                count: 2,
+                dst: 32,
+                a: 27,
+                b: 27,
+            },
+            Op::Sub {
+                dst: 34,
+                a: 32,
+                b: 33,
+            },
+            Op::Mul {
+                dst: 32,
+                a: 10,
+                b: 27,
+            },
+            Op::MaskedAdd {
+                dst: 27,
+                a: 34,
+                b: 25,
+            },
+            Op::MaskedMulAdd {
+                dst: 28,
+                a: 32,
+                b: 28,
+                c: 26,
+            },
+            Op::MaskedAdd {
+                dst: 29,
+                a: 29,
+                b: 11,
+            },
+            Op::MaskPop,
+            Op::IntBin {
+                op: IntBinOp::Add,
+                dst: tmp_reg,
+                a: 30,
+                b: 12,
+            },
+            Op::MaskedMov {
+                dst: 30,
+                src: tmp_reg,
+            },
+            Op::LoopEnd { target: 0 },
+        ]
+    }
+
+    fn initial_int_regs(limit: i32) -> [Lane16; FAST_REG_CAP] {
+        let mut regs = initial_regs();
+        regs[8] = Lane16::splat_u32(limit as u32);
+        regs[12] = Lane16::splat_u32(1);
+        regs[30] = Lane16::splat_u32(0);
+        regs
+    }
+
+    #[test]
+    fn loop_escape_int_fusion_matches_wide_registers_and_aliasing() {
+        let cmp_ops = [
+            CmpOp::Lt,
+            CmpOp::Le,
+            CmpOp::Gt,
+            CmpOp::Ge,
+            CmpOp::Eq,
+            CmpOp::Ne,
+        ];
+        let limits = [0i32, 1, 2, 3, 4, 5, 8, 32];
+        let thresholds = [4.0f32, -1.0, 0.0];
+        // Both distinct temps and register-allocator reuse of `ra7`/`ra7n` (32/33) must match.
+        for (t_reg, u_reg, tmp_reg) in [(35, 36, 37), (32, 33, 32)] {
+            for &cmp in &cmp_ops {
+                let mut ops = mandel_int_ops(t_reg, u_reg, tmp_reg);
+                if let Op::ExitIfCmp { op, .. } = &mut ops[5] {
+                    *op = cmp;
+                }
+                for &limit in &limits {
+                    for &threshold in &thresholds {
+                        let mut initial = initial_int_regs(limit);
+                        initial[9] = Lane16::splat_f32(threshold);
+                        assert_parity_regs(&ops, true, initial);
+                    }
+                }
+            }
+        }
+        // Cap stop parity: limit above MAX_BACK_JUMPS exercises the stopped == true exit path.
+        let mut cap_regs = initial_int_regs((super::super::super::MAX_BACK_JUMPS + 5) as i32);
+        cap_regs[9] = Lane16::splat_f32(1e30);
+        assert_parity_regs(&mandel_int_ops(32, 33, 32), true, cap_regs);
+    }
+
+    #[test]
+    fn loop_escape_int_fusion_rejects_aliased_temp_or_bad_step() {
+        // Temp aliasing the counter or limit must reject fusion and still match wide.
+        assert_parity_regs(&mandel_int_ops(30, 36, 37), false, initial_int_regs(8));
+        assert_parity_regs(&mandel_int_ops(35, 8, 37), false, initial_int_regs(8));
+        let mut ops = mandel_int_ops(35, 36, 37);
+        if let Op::MaskedMov { dst, .. } = &mut ops[14] {
+            *dst = 38;
+        }
+        assert_parity_regs(&ops, false, initial_int_regs(8));
     }
 }
 

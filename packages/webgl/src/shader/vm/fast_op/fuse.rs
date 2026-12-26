@@ -10,7 +10,7 @@ use super::vec_ops::{
     MARK_MULADD_SQRT3, MARK_MUL_MULADD, MARK_NEG_MAX, MARK_STEP_MUL,
 };
 use super::{FastOp, Tag};
-use crate::shader::ir::{CmpOp, VecBinOp, VecUnOp};
+use crate::shader::ir::{CmpOp, IntBinOp, VecBinOp, VecUnOp};
 
 /// Replaces the immediate field of `op`, preserving tag and operand bytes.
 #[inline(always)]
@@ -1044,33 +1044,28 @@ fn fuse_sub_mul_masked_add_chain(a: FastOp, b: FastOp, c: FastOp) -> Option<Fast
     ))
 }
 
-/// Fuses a constant-bound `LoopLtAnd` loop whose body is the Mandelbrot escape chain, an
-/// accumulator increment and the counter/loop-end tail into one super-op. The head keeps the
-/// header fields and the five following words stay in the stream so jumps into the tail still
-/// execute the original ops; `run` advances past them after the helper finishes.
-fn fuse_loop_escape(raw: &[FastOp], i: usize) -> Option<FastOp> {
-    let hdr = raw[i];
-    let chain = raw[i + 1];
-    let sub_mul = raw[i + 2];
-    let masked_add_chain = raw[i + 3];
-    let iter_add = raw[i + 4];
-    let loop_end = raw[i + 5];
-    if hdr.tag() != Tag::LoopLtAnd
-        || chain.tag() != Tag::SubMulMaskedAddChain
+/// Shared body and register-disjointness validation for float-counter and integer-counter
+/// Mandelbrot escape loops. `extra_temps` are short-lived header/step temps (e.g. `IntBin(LtS)`,
+/// `And`, `IntBin(Add)`) that may alias the body temps or each other, but not carried or
+/// loop-invariant registers.
+#[allow(clippy::too_many_arguments)]
+fn check_loop_escape_body(
+    chain: FastOp,
+    sub_mul: FastOp,
+    masked_add_chain: FastOp,
+    iter_add: FastOp,
+    i_reg: u8,
+    limit_reg: u8,
+    flag_reg: u8,
+    step_reg: u8,
+    extra_temps: &[u8],
+) -> bool {
+    if chain.tag() != Tag::SubMulMaskedAddChain
         || sub_mul.tag() != Tag::SubMul
         || masked_add_chain.tag() != Tag::MaskedAddMaskedMulAdd
         || iter_add.tag() != Tag::MaskedAdd
-        || loop_end.tag() != Tag::MaskPopMaskedAddLoopEnd
     {
-        return None;
-    }
-    // The back edge returns to this header, the exit lands on the op after the loop end, and the
-    // chain's all-escaped skip target is the loop-end tail.
-    if usize::from(loop_end.imm()) != i
-        || usize::from(hdr.imm()) != i + 6
-        || usize::from(chain.imm()) != i + 5
-    {
-        return None;
+        return false;
     }
     let (ra7, rb7, rc7, rd7) = (chain.a(), chain.b(), chain.c(), chain.d());
     let zy = rb7.wrapping_add(1);
@@ -1082,8 +1077,6 @@ fn fuse_loop_escape(raw: &[FastOp], i: usize) -> Option<FastOp> {
     let lo = masked_add_chain.imm() as u8;
     let hi = (masked_add_chain.imm() >> 8) as u8;
     let (iter_dst, iter_a, iter_b) = (iter_add.a(), iter_add.b(), iter_add.c());
-    let (end_a, end_b, end_c) = (loop_end.a(), loop_end.b(), loop_end.c());
-    let (hdr_a, hdr_b, hdr_c) = (hdr.a(), hdr.b(), hdr.c());
     if sub_mul.b() != ra7
         || sub_mul.c() != ra7n
         || sub_mul.d() != ra7
@@ -1094,29 +1087,69 @@ fn fuse_loop_escape(raw: &[FastOp], i: usize) -> Option<FastOp> {
         || mm_dst != zy
         || lo != zy
     {
-        return None;
+        return false;
     }
-    // Counter is `i += step`, the flag is the escape-check destination, and the accumulator is
-    // an in-place `iter += step` whose step register is not the counter.
-    if hdr_a != end_a || end_b != end_a || end_c == end_a {
-        return None;
-    }
-    if hdr_c != rd7 || iter_a != iter_dst || iter_b == iter_dst {
-        return None;
+    if flag_reg != rd7 || iter_a != iter_dst || iter_b == iter_dst || step_reg == i_reg {
+        return false;
     }
     let temps = [ra7, ra7n, ra8];
     if temps[0] == temps[1] || temps[0] == temps[2] || temps[1] == temps[2] {
-        return None;
+        return false;
     }
-    let carried = [rb7, zy, rd7, iter_dst, hdr_a];
+    let carried = [rb7, zy, rd7, iter_dst, i_reg];
     for (k, &r) in carried.iter().enumerate() {
         if carried[..k].contains(&r) || temps.contains(&r) {
-            return None;
+            return false;
         }
     }
-    let written = [rb7, zy, rd7, iter_dst, hdr_a, ra7, ra7n, ra8];
-    let consts = [hdr_b, rc7, re8, op3_c, hi, iter_b, end_c];
+    let written = [rb7, zy, rd7, iter_dst, i_reg, ra7, ra7n, ra8];
+    let consts = [limit_reg, rc7, re8, op3_c, hi, iter_b, step_reg];
     if consts.iter().any(|r| written.contains(r)) {
+        return false;
+    }
+    !extra_temps
+        .iter()
+        .any(|r| carried.contains(r) || consts.contains(r))
+}
+
+/// Fuses a constant-bound `LoopLtAnd` loop whose body is the Mandelbrot escape chain, an
+/// accumulator increment and the counter/loop-end tail into one super-op. The head keeps the
+/// header fields and the five following words stay in the stream so jumps into the tail still
+/// execute the original ops; `run` advances past them after the helper finishes.
+fn fuse_loop_escape(raw: &[FastOp], i: usize) -> Option<FastOp> {
+    let hdr = raw[i];
+    let chain = raw[i + 1];
+    let sub_mul = raw[i + 2];
+    let masked_add_chain = raw[i + 3];
+    let iter_add = raw[i + 4];
+    let loop_end = raw[i + 5];
+    if hdr.tag() != Tag::LoopLtAnd || loop_end.tag() != Tag::MaskPopMaskedAddLoopEnd {
+        return None;
+    }
+    // The back edge returns to this header, the exit lands on the op after the loop end, and the
+    // chain's all-escaped skip target is the loop-end tail.
+    if usize::from(loop_end.imm()) != i
+        || usize::from(hdr.imm()) != i + 6
+        || usize::from(chain.imm()) != i + 5
+    {
+        return None;
+    }
+    let (end_a, end_b, end_c) = (loop_end.a(), loop_end.b(), loop_end.c());
+    let (hdr_a, hdr_b, hdr_c) = (hdr.a(), hdr.b(), hdr.c());
+    if hdr_a != end_a || end_b != end_a {
+        return None;
+    }
+    if !check_loop_escape_body(
+        chain,
+        sub_mul,
+        masked_add_chain,
+        iter_add,
+        hdr_a,
+        hdr_b,
+        hdr_c,
+        end_c,
+        &[],
+    ) {
         return None;
     }
     Some(FastOp::new(
@@ -1125,6 +1158,87 @@ fn fuse_loop_escape(raw: &[FastOp], i: usize) -> Option<FastOp> {
         hdr_b,
         hdr_c,
         0,
+        0,
+        0,
+    ))
+}
+
+/// Fuses an integer-counter `for (int i = 0; i < N; i++)` Mandelbrot escape loop whose header is
+/// `IntBin(LtS)` + `And` + `LoopPush` and whose tail is `MaskPop` + `IntBin(Add)` + `MaskedMov`
+/// + `LoopEnd`. Encodes `d = 1` on `Tag::LoopEscapeChain` and leaves the ten trailing words in
+/// place for `exec_loop_escape_chain::<true>` and any jump into the tail.
+fn fuse_loop_escape_int(raw: &[FastOp], i: usize) -> Option<FastOp> {
+    let hdr_cmp = raw[i];
+    let hdr_and = raw[i + 1];
+    let hdr_push = raw[i + 2];
+    let chain = raw[i + 3];
+    let sub_mul = raw[i + 4];
+    let masked_add_chain = raw[i + 5];
+    let iter_add = raw[i + 6];
+    let mask_pop = raw[i + 7];
+    let step_add = raw[i + 8];
+    let step_mov = raw[i + 9];
+    let loop_end = raw[i + 10];
+    if hdr_cmp.tag() != Tag::IntBin
+        || hdr_cmp.d() != IntBinOp::LtS as u8
+        || hdr_and.tag() != Tag::And
+        || hdr_push.tag() != Tag::LoopPush
+        || mask_pop.tag() != Tag::MaskPop
+        || step_add.tag() != Tag::IntBin
+        || step_add.d() != IntBinOp::Add as u8
+        || step_mov.tag() != Tag::MaskedMov
+        || loop_end.tag() != Tag::LoopEnd
+    {
+        return None;
+    }
+    if usize::from(loop_end.imm()) != i
+        || usize::from(hdr_push.imm()) != i + 11
+        || usize::from(chain.imm()) != i + 7
+    {
+        return None;
+    }
+    let (t_reg, i_reg, limit_reg) = (hdr_cmp.a(), hdr_cmp.b(), hdr_cmp.c());
+    let u_reg = hdr_and.a();
+    let flag_reg = if hdr_and.b() == t_reg && hdr_and.c() != t_reg {
+        hdr_and.c()
+    } else if hdr_and.c() == t_reg && hdr_and.b() != t_reg {
+        hdr_and.b()
+    } else {
+        return None;
+    };
+    if hdr_push.a() != u_reg {
+        return None;
+    }
+    let tmp_reg = step_add.a();
+    let step_reg = if step_add.b() == i_reg {
+        step_add.c()
+    } else if step_add.c() == i_reg {
+        step_add.b()
+    } else {
+        return None;
+    };
+    if step_mov.a() != i_reg || step_mov.b() != tmp_reg {
+        return None;
+    }
+    if !check_loop_escape_body(
+        chain,
+        sub_mul,
+        masked_add_chain,
+        iter_add,
+        i_reg,
+        limit_reg,
+        flag_reg,
+        step_reg,
+        &[t_reg, u_reg, tmp_reg],
+    ) {
+        return None;
+    }
+    Some(FastOp::new(
+        Tag::LoopEscapeChain,
+        i_reg,
+        limit_reg,
+        flag_reg,
+        1,
         0,
         0,
     ))
@@ -1397,8 +1511,9 @@ fn fuse_scalar_sin_chain(a: FastOp, b: FastOp) -> Option<FastOp> {
     }
 }
 
-/// Replaces a matched `LoopLtAnd` header with its whole-loop super-op; the five following words
-/// stay in place so jumps into the loop body still execute the original ops.
+/// Replaces a matched float `LoopLtAnd` or integer `IntBin(LtS)` loop header with its
+/// whole-loop super-op; the trailing words stay in place so jumps into the loop body still execute
+/// the original ops.
 fn fuse_loops(ops: &[FastOp]) -> Vec<FastOp> {
     let mut out = ops.to_vec();
     let mut i = 0usize;
@@ -1410,9 +1525,19 @@ fn fuse_loops(ops: &[FastOp]) -> Vec<FastOp> {
                 continue;
             }
         }
-        if ops[i].tag() == Tag::LoopEscapeChain && i + 6 <= ops.len() {
-            i += 6;
-            continue;
+        if ops[i].tag() == Tag::IntBin && i + 11 <= ops.len() {
+            if let Some(head) = fuse_loop_escape_int(ops, i) {
+                out[i] = head;
+                i += 11;
+                continue;
+            }
+        }
+        if ops[i].tag() == Tag::LoopEscapeChain {
+            let len = if ops[i].d() != 0 { 11 } else { 6 };
+            if i + len <= ops.len() {
+                i += len;
+                continue;
+            }
         }
         i += 1;
     }
