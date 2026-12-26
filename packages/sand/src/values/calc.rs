@@ -233,12 +233,24 @@ pub fn parse_length_or_pct_tree(
     limits: &StyleLimits,
 ) -> Option<CalcLength> {
     let trimmed = input.trim_ascii();
-    if let Some(raw) = trimmed.strip_suffix('%') {
-        if let Ok(pct) = raw.parse::<f32>() {
-            if pct.is_finite() {
-                return Some(CalcLength::Pct(pct));
+    let mut expr = trimmed;
+    loop {
+        if let Some(raw) = expr.strip_suffix('%') {
+            if let Ok(pct) = raw.parse::<f32>() {
+                if pct.is_finite() {
+                    return Some(CalcLength::Pct(pct));
+                }
             }
+            break;
         }
+        let is_calc = expr
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("calc("))
+            && expr.ends_with(')');
+        if !is_calc {
+            break;
+        }
+        expr = expr[5..expr.len() - 1].trim_ascii();
     }
     eval_calc_tree(trimmed, ctx, limits)
 }
@@ -1143,13 +1155,17 @@ impl Parser<'_> {
             _ => "nearest",
         };
         let args = self.parse_args(depth)?;
-        if args.len() != 2 { return None; }
-        binary_map(args.first()?, args.get(1)?, |x, y| {
+        let round = |x: f64, y: f64| {
             if y == 0.0 { return None; }
             let q = x / y;
             let r = match kw { "up" => q.ceil(), "down" => q.floor(), "to-zero" => q.trunc(), _ => q.round() };
             (r * y).is_finite().then_some(r * y)
-        })
+        };
+        match args.as_slice() {
+            [x] => binary_map(x, &Quantity::Num(1.0), round),
+            [x, y] => binary_map(x, y, round),
+            _ => None,
+        }
     }
 
     #[rustfmt::skip]
