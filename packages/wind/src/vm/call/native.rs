@@ -437,6 +437,14 @@ pub(super) fn run_shortcut(
         if shortcut == Shortcut::SYMBOL_FOR {
             return crate::builtins::symbol::symbol_for_shortcut(vm, argc, first).to_bits();
         }
+        if shortcut == Shortcut::IS_PROTOTYPE_OF {
+            return crate::builtins::object::is_prototype_of_shortcut(vm, argc, this, first)
+                .to_bits();
+        }
+        if shortcut == Shortcut::GET_OWN_PROPERTY_SYMBOLS {
+            return crate::builtins::object::get_own_property_symbols_shortcut(vm, argc, first)
+                .to_bits();
+        }
         return date_string::extended_shortcut(
             vm, host, shortcut, arg_window, argc, this, first, second,
         );

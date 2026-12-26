@@ -7,7 +7,7 @@
 use crate::builtins::{R, arg, err, proxy};
 use crate::error::ErrorKind;
 use crate::heap::{FLAG_EXTENSIBLE, ObjectKind};
-use crate::value::{ObjectId, Value};
+use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::Vm;
 
 use super::imp::{Host, bump_proto, is_proxy_header, nn, parse_proto};
@@ -119,4 +119,140 @@ pub(super) fn object_set_prototype_of(
         return Err(refused_proto(vm, id));
     }
     Ok(target)
+}
+
+/// Walks `first`'s prototype chain for `Object.prototype.isPrototypeOf` without call setup.
+/// Proxies, host objects, and non-object receivers fall back to `proto_is_prototype_of`.
+#[inline(never)]
+pub(crate) fn is_prototype_of_shortcut(vm: &Vm, argc: u8, this: Value, first: Value) -> Value {
+    if argc == 0 {
+        return Value::FALSE;
+    }
+    let Some(mut cur) = first.as_object() else {
+        return Value::FALSE;
+    };
+    let Some(wanted) = this.as_object() else {
+        return Value::EMPTY;
+    };
+    loop {
+        let Some((word0, _, word3)) = vm.heap.array_header_words(cur) else {
+            return Value::EMPTY;
+        };
+        let kind = (word3 >> 16) & 0xFF;
+        if kind == ObjectKind::Proxy as u64
+            || kind == ObjectKind::Host as u64
+            || word0 as u32 == ShapeId::PROXY.0
+        {
+            return Value::EMPTY;
+        }
+        let Some(proto) = ObjectId::from_raw((word0 >> 32) as u32) else {
+            return Value::FALSE;
+        };
+        if proto == wanted {
+            return Value::TRUE;
+        }
+        cur = proto;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    fn eval(source: &str) -> String {
+        crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
+    }
+
+    #[test]
+    fn is_prototype_of_shortcut_matches_semantics_and_bailouts() {
+        let source = r#"(() => {
+          const out = [];
+          class A {}
+          class B extends A {}
+          const a = new A(), b = new B();
+          const bare = Object.create(null);
+          out.push([
+            A.prototype.isPrototypeOf(b),
+            B.prototype.isPrototypeOf(b),
+            Object.prototype.isPrototypeOf(b),
+            b.isPrototypeOf(b),
+            B.prototype.isPrototypeOf(a),
+            Object.prototype.isPrototypeOf(bare),
+          ].join(","));
+
+          const p1 = {}, p2 = {}, c = Object.create(p1);
+          const before = p1.isPrototypeOf(c);
+          Object.setPrototypeOf(c, p2);
+          out.push([before, p1.isPrototypeOf(c), p2.isPrototypeOf(c)].join(","));
+
+          out.push([
+            Object.prototype.isPrototypeOf(),
+            Object.prototype.isPrototypeOf(null),
+            Object.prototype.isPrototypeOf(42),
+            Object.prototype.isPrototypeOf("x"),
+            Object.prototype.isPrototypeOf.call(null, 42),
+            Object.prototype.isPrototypeOf.call(undefined),
+          ].join(","));
+
+          const errs = [];
+          for (const fn of [
+            () => Object.prototype.isPrototypeOf.call(null, {}),
+            () => Object.prototype.isPrototypeOf.call(undefined, {}),
+            () => new Object.prototype.isPrototypeOf({}),
+          ]) {
+            try { fn(); errs.push("ok"); } catch (e) { errs.push(e.name); }
+          }
+          out.push(errs.join(","));
+
+          let primTraps = 0;
+          const prNull = new Proxy({}, { getPrototypeOf() { primTraps++; return null; } });
+          const r1 = Object.prototype.isPrototypeOf.call(1, {});
+          const r2 = Object.prototype.isPrototypeOf.call(1, prNull);
+          out.push([r1, r2, primTraps].join(","));
+
+          const log = [];
+          const prA = new Proxy({}, { getPrototypeOf() { log.push("gp"); return A.prototype; } });
+          const child = Object.create(prA);
+          out.push([
+            A.prototype.isPrototypeOf(prA),
+            A.prototype.isPrototypeOf(child),
+            log.join(","),
+          ].join(","));
+
+          let targetTraps = 0;
+          const tp = new Proxy({}, { getPrototypeOf() { targetTraps++; return null; } });
+          out.push([tp.isPrototypeOf(Object.create(tp)), targetTraps].join(","));
+
+          return out.join("|");
+        })()"#;
+        assert_eq!(
+            eval(source),
+            "true,true,true,false,false,false|true,false,true|\
+             false,false,false,false,false,false|TypeError,TypeError,TypeError|\
+             false,false,1|true,true,gp,gp|true,0",
+        );
+        if !cfg!(feature = "gc_zeal") {
+            let mut engine = crate::Engine::new().expect("engine");
+            engine
+                .eval_script(
+                    "class A {} class B extends A {} \
+                     var b = new B(), bare = Object.create(null); 0;",
+                )
+                .expect("setup");
+            let before = crate::counters::total(crate::counters::Event::BuiltinCall);
+            let hits = engine
+                .eval_script(
+                    "(() => { let n = 0; \
+                     for (let i = 0; i < 32; i++) { \
+                       if (A.prototype.isPrototypeOf(b)) n++; \
+                       if (!Object.prototype.isPrototypeOf(bare)) n++; \
+                       if (!A.prototype.isPrototypeOf(42)) n++; \
+                     } return n; })()",
+                )
+                .expect("shortcut loop");
+            assert_eq!(hits, "96");
+            assert_eq!(
+                crate::counters::total(crate::counters::Event::BuiltinCall) - before,
+                0,
+            );
+        }
+    }
 }

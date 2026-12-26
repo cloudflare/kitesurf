@@ -118,6 +118,7 @@ const SHAPE_HAS_TO_STRING_TAG: u8 = 1 << 1;
 const SHAPE_HAS_CALLEE: u8 = 1 << 2;
 const SHAPE_ALL_PLAIN_DATA: u8 = 1 << 3;
 const SHAPE_HAS_TO_PRIMITIVE: u8 = 1 << 4;
+const SHAPE_HAS_SYMBOL: u8 = 1 << 5;
 
 /// One node of the hidden-class transition tree.
 #[derive(Debug)]
@@ -298,6 +299,15 @@ impl ShapeTable {
         self.shapes
             .get(shape.0 as usize)
             .is_none_or(|s| s.flags & MASK != 0)
+    }
+
+    /// Returns `true` when `shape` contains any visible (non-private) symbol property.
+    /// Missing shapes return `true` so callers take the general listing path.
+    #[inline(always)]
+    pub(crate) fn has_symbol(&self, shape: ShapeId) -> bool {
+        self.shapes
+            .get(shape.0 as usize)
+            .is_none_or(|s| s.flags & SHAPE_HAS_SYMBOL != 0)
     }
 
     /// Returns the property count when every property of dynamic `shape` has default
@@ -691,6 +701,11 @@ impl ShapeTable {
             && !atom.is_symbol()
         {
             flags_byte |= SHAPE_ALL_PLAIN_DATA;
+        }
+        if parent_flags & SHAPE_HAS_SYMBOL != 0
+            || (atom.is_symbol() && !crate::vm::is_private_atom(atom))
+        {
+            flags_byte |= SHAPE_HAS_SYMBOL;
         }
         let id = ShapeId(self.shapes.len() as u32);
         self.shapes.push(Shape {

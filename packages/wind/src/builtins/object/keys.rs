@@ -240,6 +240,9 @@ fn symbols_into_sink(
     charge: bool,
     out: &mut OwnKeySink<'_>,
 ) -> R<()> {
+    if header.shape != ShapeId::DICT && !vm.heap.shapes.has_symbol(header.shape) {
+        return Ok(());
+    }
     let start = out.mark();
     let mut scanned = 0u64;
     if header.shape == ShapeId::DICT {
@@ -551,6 +554,33 @@ pub(crate) fn get_names(vm: &mut Vm, host: Host<'_>, args: &[Value], symbols: bo
     }
 }
 
+/// Returns an empty array for primitives and shaped objects without visible own symbols.
+/// Nullish inputs, proxies, host objects, dictionaries, and symbol-bearing shapes fall back.
+#[inline(never)]
+pub(crate) fn get_own_property_symbols_shortcut(vm: &mut Vm, argc: u8, first: Value) -> Value {
+    if argc == 0 || first.is_nullish() {
+        return Value::EMPTY;
+    }
+    let Some(id) = first.as_object() else {
+        return crate::vm::new_array(vm, ElementsKind::Empty);
+    };
+    let Some((word0, _, word3)) = vm.heap.array_header_words(id) else {
+        return Value::EMPTY;
+    };
+    let kind = (word3 >> 16) & 0xFF;
+    let shape = ShapeId(word0 as u32);
+    if kind == ObjectKind::Proxy as u64
+        || kind == ObjectKind::Host as u64
+        || (shape != ShapeId::EMPTY && shape != ShapeId::DENSE_ARRAY && !shape.is_dynamic())
+    {
+        return Value::EMPTY;
+    }
+    if vm.heap.shapes.has_symbol(shape) {
+        return Value::EMPTY;
+    }
+    crate::vm::new_array(vm, ElementsKind::Empty)
+}
+
 #[cfg(test)]
 mod tests {
     fn check(source: &str, expected: &str) {
@@ -700,5 +730,105 @@ mod tests {
             })()"#,
             "0|0",
         );
+    }
+
+    #[test]
+    fn get_own_property_symbols_shortcut_handles_empty_primitives_symbols_and_deletes() {
+        let source = r#"(() => {
+          const out = [];
+          const u = { id: 1, name: "Ann", tags: [] };
+          const hidden = Object.defineProperty({}, "h", { value: 1 });
+          const emptyCases = [
+            u, {}, [1, 2], Object.create(null), () => {}, hidden,
+            1, "abc", true, Symbol("s"), 1n,
+          ];
+          out.push(String(emptyCases.every((v) => {
+            const r = Object.getOwnPropertySymbols(v);
+            return Array.isArray(r) && r.length === 0;
+          })));
+
+          const errs = [];
+          for (const fn of [
+            () => Object.getOwnPropertySymbols(),
+            () => Object.getOwnPropertySymbols(null),
+            () => Object.getOwnPropertySymbols(undefined),
+            () => new Object.getOwnPropertySymbols({}),
+          ]) {
+            try { fn(); errs.push("ok"); } catch (e) { errs.push(e.name); }
+          }
+          out.push(errs.join(","));
+
+          const s1 = Symbol("s1"), s2 = Symbol("s2");
+          const o = { a: 1 };
+          o[s1] = 10;
+          Object.defineProperty(o, s2, { value: 20, enumerable: false, configurable: true });
+          const beforeDel = Object.getOwnPropertySymbols(o).map((s) => s.description).join(",");
+          delete o[s1];
+          delete o[s2];
+          const afterDel = Object.getOwnPropertySymbols(o).length;
+          out.push(beforeDel + ":" + afterDel);
+
+          const protoWithSym = { [s1]: 1 };
+          const child = Object.create(protoWithSym);
+          child.x = 2;
+          out.push(String(Object.getOwnPropertySymbols(child).length));
+
+          class Priv { #x = 1; #m() { return this.#x; } read() { return this.#m(); } }
+          const privInst = new Priv();
+          out.push([
+            privInst.read(),
+            Object.getOwnPropertySymbols(privInst).length,
+            Object.getOwnPropertySymbols(Priv.prototype).length,
+          ].join(","));
+
+          const dictObj = {};
+          for (let i = 0; i < 80; i++) dictObj["k" + i] = i;
+          const dictEmpty = Object.getOwnPropertySymbols(dictObj).length;
+          dictObj[s1] = 9;
+          const dictOne = Object.getOwnPropertySymbols(dictObj).map((s) => s.description).join(",");
+          out.push(dictEmpty + ":" + dictOne);
+
+          const pr = new Proxy({ [s1]: 1, [s2]: 2 }, { ownKeys() { return [s2, "x", s1]; } });
+          out.push(Object.getOwnPropertySymbols(pr).map((s) => s.description).join(","));
+
+          const fresh = Object.getOwnPropertySymbols(u);
+          fresh.push(99);
+          out.push(String(Object.getOwnPropertySymbols(u).length));
+
+          return out.join("|");
+        })()"#;
+        check(
+            source,
+            "true|TypeError,TypeError,TypeError,TypeError|s1,s2:0|0|1,0,0|0:s1|s2,s1|0",
+        );
+        if !cfg!(feature = "gc_zeal") {
+            let mut engine = crate::Engine::new().expect("engine");
+            engine
+                .eval_script(
+                    "class Priv { #x = 1; } \
+                     var u = { id: 1, name: 'Ann', tags: [] }, arr = [1, 2], priv = new Priv(); \
+                     var delObj = { a: 1 }; const tmpSym = Symbol('t'); \
+                     delObj[tmpSym] = 1; delete delObj[tmpSym]; 0;",
+                )
+                .expect("setup");
+            let before = crate::counters::total(crate::counters::Event::BuiltinCall);
+            let count = engine
+                .eval_script(
+                    "(() => { let n = 0; \
+                     for (let i = 0; i < 32; i++) { \
+                       n += Object.getOwnPropertySymbols(u).length; \
+                       n += Object.getOwnPropertySymbols(arr).length; \
+                       n += Object.getOwnPropertySymbols(42).length; \
+                       n += Object.getOwnPropertySymbols(priv).length; \
+                       n += Object.getOwnPropertySymbols(delObj).length; \
+                     } return n; })()",
+                )
+                .expect("shortcut loop");
+            assert_eq!(count, "0");
+            assert_eq!(
+                crate::counters::total(crate::counters::Event::BuiltinCall) - before,
+                0,
+            );
+        }
     }
 }

@@ -105,6 +105,8 @@ impl Shortcut {
     /// New numbers go on from here. From 0x80 to 0xFF the number itself sends a call straight into
     /// the loop, where a built-in it does not know would answer with a wrong value.
     pub(in crate::vm::call) const SYMBOL_FOR: Self = Self(0x100);
+    pub(in crate::vm::call) const IS_PROTOTYPE_OF: Self = Self(0x101);
+    pub(in crate::vm::call) const GET_OWN_PROPERTY_SYMBOLS: Self = Self(0x102);
 
     pub(in crate::vm::call) const FLOOR: Self = Self(0x80);
     pub(in crate::vm::call) const CEIL: Self = Self(0x81);
