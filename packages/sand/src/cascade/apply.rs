@@ -6,8 +6,6 @@
 
 pub(crate) mod parse;
 
-use std::cell::RefCell;
-
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
@@ -3512,15 +3510,6 @@ fn apply_column_width(
     }
 }
 
-struct AcceptScratch {
-    pool: StylePool,
-    cold: ColdApplyState,
-}
-
-thread_local! {
-    static ACCEPT_SCRATCH: RefCell<Option<Box<AcceptScratch>>> = const { RefCell::new(None) };
-}
-
 fn rejects_percent(prop: PropertyId) -> bool {
     matches!(
         prop,
@@ -3580,28 +3569,18 @@ pub(crate) fn longhand_accepts(prop: PropertyId, value: &str, limits: &StyleLimi
         ic_ratio: 1.0,
         cap_ratio: 0.7,
     };
-    ACCEPT_SCRATCH.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let scratch = slot.get_or_insert_with(|| {
-            Box::new(AcceptScratch {
-                pool: StylePool::new(),
-                cold: ColdApplyState::default(),
-            })
-        });
-        if scratch.pool.interned_count() > 1024 {
-            scratch.pool = StylePool::new();
-            scratch.cold = ColdApplyState::default();
-        }
-        let AcceptScratch { pool, cold } = scratch.as_mut();
-        let mut state = ApplyState::new(StyleId::INITIAL, false, pool, cold);
-        let ctx = state.eval_ctx(state.box_style.font_size, env);
-        if is_early_prop(physical)
-            && apply_early_resolved(&mut state, physical, trimmed, &ctx, limits, pool)
-        {
-            return true;
-        }
-        apply_one(&mut state, physical, trimmed, &ctx, env, limits, pool)
-    })
+    // Scratch state is call-local: nothing is pinned across requests, and
+    // re-entrant calls cannot hit a borrowed cell.
+    let mut pool = StylePool::new();
+    let mut cold = ColdApplyState::default();
+    let mut state = ApplyState::new(StyleId::INITIAL, false, &pool, &mut cold);
+    let ctx = state.eval_ctx(state.box_style.font_size, env);
+    if is_early_prop(physical)
+        && apply_early_resolved(&mut state, physical, trimmed, &ctx, limits, &mut pool)
+    {
+        return true;
+    }
+    apply_one(&mut state, physical, trimmed, &ctx, env, limits, &mut pool)
 }
 
 #[cfg(test)]
@@ -4470,5 +4449,21 @@ mod tests {
             "calc(10px + 0.5em)",
             &limits
         ));
+    }
+
+    #[test]
+    fn longhand_accepts_repeated_raw_calls_stay_isolated() {
+        let limits = StyleLimits::default();
+        let cases = [
+            (PropertyId::Width, "calc(10px + 5%)", true),
+            (PropertyId::Width, "10nope", false),
+            (PropertyId::ColumnWidth, "min-content", false),
+            (PropertyId::ColumnWidth, "12px", true),
+        ];
+        for _ in 0..3 {
+            for (prop, value, expected) in cases {
+                assert_eq!(longhand_accepts(prop, value, &limits), expected);
+            }
+        }
     }
 }

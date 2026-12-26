@@ -470,22 +470,6 @@ impl StylePool {
         StyleId::INITIAL
     }
 
-    /// Count interned entries across the pool, for bounded scratch reuse.
-    pub(crate) fn interned_count(&self) -> usize {
-        let cold = self.cold.as_ref();
-        self.boxes.items.len()
-            + self.rares.inner.items.len()
-            + self.paints.inner.items.len()
-            + self.custom_props.items.len()
-            + cold.map_or(0, |c| {
-                c.exts.inner.items.len()
-                    + c.font_families.items.len()
-                    + c.grids.items.len()
-                    + c.effects.items.len()
-                    + c.calc_exprs.items.len()
-            })
-    }
-
     pub fn get(&self, id: StyleId) -> &ComputedBox {
         self.boxes.get(id)
     }
