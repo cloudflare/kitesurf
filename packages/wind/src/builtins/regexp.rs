@@ -7,7 +7,6 @@
 use std::ops::Range;
 
 use super::number::{is_construct_call, new_target_prototype};
-use super::reflect::bool_value;
 use super::number_ops::to_uint32;
 use super::meta::{MethodImpl, define_method_native};
 use super::object::{define_data, set_function_meta};
@@ -32,11 +31,13 @@ use crate::parser::RegExpFlags as Flags;
 use crate::shape::{DictObject, PropertyFlags as PFlags};
 use crate::string::push_units;
 use crate::value::{ObjectId as Oid, ShapeId, StringId as Sid, SymbolId, Value as V};
-use crate::vm::{NativeFnPtr as NFn, Vm, get_element, get_property, set_element, set_property};
+use crate::vm::{NativeFnPtr as NFn, Vm, get_element, get_property, set_property};
 
+mod ascii_scan;
 mod backtrack;
 mod engine;
 mod fast_exec;
+mod fast_replace;
 mod iterator;
 mod legacy;
 mod literal;
@@ -47,6 +48,11 @@ pub(crate) use fast_exec::{exec_or_test_shortcut, test_literal_direct};
 pub(crate) use literal::{replace_literal_direct, replace_literal_shortcut};
 pub(crate) use plain::{match_text, replace_text, search_text};
 pub(crate) use split::split_text;
+pub use iterator::regexp_match_all;
+pub(crate) use iterator::{
+    REGEXP_STRING_ITER, collect_match_all_iter, flatten_match_all_iter, match_all_iter_step,
+    match_all_text, step_match_all_iter,
+};
 
 type H<'a> = &'a mut dyn HostHooks<Vm>;
 const BAD: &str = "RegExp method called on incompatible receiver";
@@ -56,10 +62,6 @@ const METHOD: PFlags = PFlags::WRITABLE.union(PFlags::CONFIGURABLE);
 const STRINGS: u8 = 1;
 const UNICODE: u8 = 2;
 const V0: V = V::from_i32(0);
-const V1: V = V::from_i32(1);
-const V2: V = V::from_i32(2);
-const V3: V = V::from_i32(3);
-const V4: V = V::from_i32(4);
 const FLAG_PROPS: [(&str, char); 8] = [
     ("hasIndices", 'd'),
     ("global", 'g'),
@@ -165,7 +167,6 @@ pub fn install_regexp_builtins_core(vm: &mut Vm) {
 fn install_into_vm(vm: &mut Vm) -> R<()> {
     let proto = match vm.intrinsics.regexp_proto { Some(p) => p, None => { let p = alloc_proto(vm, vm.intrinsics.object_proto); vm.intrinsics.regexp_proto = Some(p); p } };
     vm.root_temp(V::from_object(proto));
-    ensure_dict(vm, proto);
     add_getter(vm, proto, "source", regexp_source_get);
     add_getter(vm, proto, "flags", regexp_flags_get);
     for &(name, func) in FLAG_GETTERS { add_getter(vm, proto, name, func); }
@@ -193,7 +194,7 @@ fn install_into_vm(vm: &mut Vm) -> R<()> {
     dict_put(vm, proto, "constructor", METHOD, ctor);
     add_native(vm, proto, "compile", legacy::regexp_compile, 2, METHOD);
     legacy::install_legacy(vm, ctor_id)?;
-    iterator::install_iterator_proto(vm, ctor_id)?;
+    iterator::install_iterator_proto(vm)?;
     Ok(())
 }
 
@@ -210,10 +211,17 @@ fn dict_put(vm: &mut Vm, id: Oid, name: &str, flags: PFlags, value: V) {
 
 #[optimize(size)]
 fn dict_put_atom(vm: &mut Vm, id: Oid, atom: Atom, flags: PFlags, value: V) {
-    let raw = vm.heap.header(id).aux;
-    if let Some(mut dict) = vm.heap.dicts.get_raw_mut(raw) {
-        dict.insert(atom, flags, value, V::UNDEFINED);
+    let base = vm.enter_roots();
+    vm.root_temp(V::from_object(id));
+    vm.root_temp(value);
+    if !crate::vm::property::store_in_shape(vm, id, atom, flags, value, V::UNDEFINED) {
+        ensure_dict(vm, id);
+        let raw = vm.heap.header(id).aux;
+        if let Some(mut dict) = vm.heap.dicts.get_raw_mut(raw) {
+            dict.insert(atom, flags, value, V::UNDEFINED);
+        }
     }
+    vm.exit_roots(base);
 }
 
 #[rustfmt::skip]
@@ -695,70 +703,6 @@ pub fn regexp_match(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
     })
 }
 
-/// Implements `RegExp.prototype[Symbol.matchAll]`.
-#[rustfmt::skip]
-pub fn regexp_match_all(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
-    this.as_object().ok_or_else(|| type_err("RegExp matchAll called on non-object"))?;
-    with_roots(vm, |vm| {
-        vm.root_temp(this);
-        let input = to_str(vm, host, arg(args, 0))?; let input_value = sv(input); vm.root_temp(input_value);
-        let ctor = species_constructor(vm, host, this)?; vm.root_temp(ctor);
-        let flags = flags_string(vm, host, this)?;
-        let flags_value = sval(vm, &flags); vm.root_temp(flags_value);
-        let matcher = construct_function(vm, host, ctor, &[this, flags_value], ctor)?; vm.root_temp(matcher);
-        let last = prop(vm, host, this, "lastIndex")?; vm.root_temp(last);
-        let last_len = to_length(vm, host, last)?;
-        set_last_index(vm, host, matcher, vnum(last_len))?;
-        let unicode = flags.contains('u') || flags.contains('v');
-        let global = flags.contains('g');
-        let state = make_array(vm, &[matcher, input_value, bool_value(unicode), bool_value(global), FALSE])?; vm.root_temp(state);
-        let ctor_id = legacy::intrinsic_ctor(vm).ok_or_else(|| type_err("missing RegExp constructor"))?;
-        let iterator = iterator::create_iterator(vm, ctor_id, state)?; vm.root_temp(iterator);
-        Ok(iterator)
-    })
-}
-
-#[rustfmt::skip]
-fn regexp_match_all_next(vm: &mut Vm, host: H<'_>, this: V, _: &[V]) -> R<V> {
-    with_roots(vm, |vm| {
-        vm.charge_work(crate::vm::NATIVE_WORK_PER_STEP)?;
-        vm.root_temp(this);
-        let state = iterator::iterator_state(vm, this)?; vm.root_temp(state);
-        let done = get_element(vm, host, state, V4)?;
-        if to_bool(vm, done) { return make_iter_result(vm, host, V::UNDEFINED, true); }
-        let rx = get_element(vm, host, state, V0)?; vm.root_temp(rx);
-        let input = get_element(vm, host, state, V1)?; vm.root_temp(input);
-        let input_id = input.as_string().ok_or_else(|| type_err("invalid matchAll iterator"))?;
-        let result = exec_abstract(vm, host, rx, input_id)?; vm.root_temp(result);
-        if result.is_nullish() {
-            set_element(vm, host, state, V4, TRUE, false)?;
-            return make_iter_result(vm, host, V::UNDEFINED, true);
-        }
-        let flag = get_element(vm, host, state, V3)?; let global = to_bool(vm, flag);
-        if !global { set_element(vm, host, state, V4, TRUE, false)?; }
-        let match_id = result_zero(vm, host, result)?;
-        if global && vm.heap.strings.len(match_id) == 0 {
-            let flag = get_element(vm, host, state, V2)?; let unicode = to_bool(vm, flag);
-            let last = get_last_index(vm, host, rx)?;
-            let units = vm.heap.strings.code_units(input_id);
-            let next = advance_index(&units, to_length(vm, host, last)?, unicode);
-            set_last_index(vm, host, rx, vnum(next))?;
-        }
-        make_iter_result(vm, host, result, false)
-    })
-}
-
-#[rustfmt::skip]
-fn make_iter_result(vm: &mut Vm, host: H<'_>, value: V, done: bool) -> R<V> {
-    with_roots(vm, |vm| {
-        vm.root_temp(value);
-        let proto = vm.intrinsics.object_proto; let result = fresh(vm, proto, SlabClass::Class2); vm.root_temp(result);
-        data_prop(vm, host, result, "value", value)?;
-        data_prop(vm, host, result, "done", bool_value(done))?;
-        Ok(result)
-    })
-}
-
 /// Implements `RegExp.prototype[Symbol.search]`.
 pub fn regexp_search(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
     this.as_object()
@@ -857,7 +801,7 @@ fn replacement_this(vm: &Vm, replace_value: V) -> V {
     let header = vm.heap.header(id);
     if header.kind != ObjectKind::Closure { return V::UNDEFINED; }
     let Some(chunk) = crate::vm::upvalue::closure_chunk(header) else { return V::UNDEFINED; };
-    let Some(flags) = vm.chunks.get(chunk).and_then(|c| c.flags()) else { return V::UNDEFINED; };
+    let Some(flags) = vm.chunk_flags(chunk) else { return V::UNDEFINED; };
     if flags.has(crate::compiler::bytecode::ChunkFlags::ARROW) || flags.has(crate::compiler::bytecode::ChunkFlags::STRICT) { return V::UNDEFINED; }
     vm.global_object.map_or(V::UNDEFINED, V::from_object)
 }

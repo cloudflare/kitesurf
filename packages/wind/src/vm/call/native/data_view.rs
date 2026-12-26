@@ -243,6 +243,212 @@ pub(super) fn dv_set_f64(
     Value::UNDEFINED
 }
 
+pub(super) const DV_I8: u8 = 0;
+pub(super) const DV_U8: u8 = 1;
+pub(super) const DV_I16: u8 = 2;
+pub(super) const DV_U16: u8 = 3;
+pub(super) const DV_I32: u8 = 4;
+pub(super) const DV_U32: u8 = 5;
+pub(super) const DV_F32: u8 = 6;
+
+pub(super) const DV_W8: u8 = 0;
+pub(super) const DV_W16: u8 = 1;
+pub(super) const DV_W32: u8 = 2;
+pub(super) const DV_WF32: u8 = 3;
+
+#[inline(always)]
+fn fast_bool_endian(value: Value) -> Option<bool> {
+    if value.is_undefined() {
+        Some(false)
+    } else if value.is_bool() {
+        Some(value.to_bits() == Value::TRUE.to_bits())
+    } else {
+        None
+    }
+}
+
+/// Reads an integer or float32 from a packed in-bounds DataView without calling `dv_access`.
+/// Unpacked views, non-i32 offsets, and non-boolean endianness fall back to `Value::EMPTY`.
+#[inline(never)]
+pub(super) fn dv_get_small(
+    vm: &Vm,
+    kind: u8,
+    this: Value,
+    first: Value,
+    second: Value,
+    argc: u8,
+) -> Value {
+    let Some(offset) = first.as_i32().and_then(|n| u32::try_from(n).ok()) else {
+        return Value::EMPTY;
+    };
+    let little = if kind <= DV_U8 || argc <= 1 {
+        false
+    } else {
+        let Some(le) = fast_bool_endian(second) else {
+            return Value::EMPTY;
+        };
+        le
+    };
+    let Some((data_slot, length)) = packed_data_view(vm, this) else {
+        return Value::EMPTY;
+    };
+    let size = match kind {
+        DV_I8 | DV_U8 => 1usize,
+        DV_I16 | DV_U16 => 2usize,
+        _ => 4usize,
+    };
+    let offset = offset as usize;
+    let Some(end) = offset.checked_add(size) else {
+        return Value::EMPTY;
+    };
+    if end > length {
+        return Value::EMPTY;
+    }
+    let Some(slice) = vm
+        .heap
+        .array_buffers
+        .bytes_raw(data_slot)
+        .and_then(|bytes| bytes.get(offset..end))
+    else {
+        return Value::EMPTY;
+    };
+    match kind {
+        DV_I8 => Value::from_i32(i32::from(slice[0] as i8)),
+        DV_U8 => Value::from_i32(i32::from(slice[0])),
+        DV_I16 => {
+            let b = [slice[0], slice[1]];
+            let v = if little {
+                i16::from_le_bytes(b)
+            } else {
+                i16::from_be_bytes(b)
+            };
+            Value::from_i32(i32::from(v))
+        }
+        DV_U16 => {
+            let b = [slice[0], slice[1]];
+            let v = if little {
+                u16::from_le_bytes(b)
+            } else {
+                u16::from_be_bytes(b)
+            };
+            Value::from_i32(i32::from(v))
+        }
+        DV_I32 => {
+            let b = [slice[0], slice[1], slice[2], slice[3]];
+            let v = if little {
+                i32::from_le_bytes(b)
+            } else {
+                i32::from_be_bytes(b)
+            };
+            Value::from_i32(v)
+        }
+        DV_U32 => {
+            let b = [slice[0], slice[1], slice[2], slice[3]];
+            let v = if little {
+                u32::from_le_bytes(b)
+            } else {
+                u32::from_be_bytes(b)
+            };
+            Value::from_u32(v)
+        }
+        _ => {
+            let b = [slice[0], slice[1], slice[2], slice[3]];
+            let bits = if little {
+                u32::from_le_bytes(b)
+            } else {
+                u32::from_be_bytes(b)
+            };
+            Value::from_number(f64::from(f32::from_bits(bits)))
+        }
+    }
+}
+
+/// Writes an integer or float32 to a packed in-bounds DataView without calling `dv_access`.
+/// Signed and unsigned integer writers share width tags because ECMAScript writes identical bits.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn dv_set_small(
+    vm: &mut Vm,
+    kind: u8,
+    window: usize,
+    this: Value,
+    first: Value,
+    second: Value,
+    argc: u8,
+) -> Value {
+    let Some(offset) = first.as_i32().and_then(|n| u32::try_from(n).ok()) else {
+        return Value::EMPTY;
+    };
+    let bits = if kind == DV_WF32 {
+        if let Some(int) = second.as_i32() {
+            (int as f32).to_bits()
+        } else if second.is_f64() {
+            (second.as_f64_unchecked() as f32).to_bits()
+        } else {
+            return Value::EMPTY;
+        }
+    } else if let Some(int) = second.as_i32() {
+        int as u32
+    } else if second.is_f64() {
+        crate::builtins::number_ops::to_int32(second.as_f64_unchecked()) as u32
+    } else {
+        return Value::EMPTY;
+    };
+    let little = if kind == DV_W8 || argc <= 2 {
+        false
+    } else {
+        let third = vm.regs.get(window + 4).copied().unwrap_or(Value::UNDEFINED);
+        let Some(le) = fast_bool_endian(third) else {
+            return Value::EMPTY;
+        };
+        le
+    };
+    let Some((data_slot, length)) = packed_data_view(vm, this) else {
+        return Value::EMPTY;
+    };
+    let size = match kind {
+        DV_W8 => 1usize,
+        DV_W16 => 2usize,
+        _ => 4usize,
+    };
+    let offset = offset as usize;
+    let Some(end) = offset.checked_add(size) else {
+        return Value::EMPTY;
+    };
+    if end > length {
+        return Value::EMPTY;
+    }
+    let Some(slot) = vm
+        .heap
+        .array_buffers
+        .bytes_raw_mut(data_slot)
+        .and_then(|bytes| bytes.get_mut(offset..end))
+    else {
+        return Value::EMPTY;
+    };
+    match kind {
+        DV_W8 => slot[0] = bits as u8,
+        DV_W16 => {
+            let raw = bits as u16;
+            let out = if little {
+                raw.to_le_bytes()
+            } else {
+                raw.to_be_bytes()
+            };
+            slot.copy_from_slice(&out);
+        }
+        _ => {
+            let out = if little {
+                bits.to_le_bytes()
+            } else {
+                bits.to_be_bytes()
+            };
+            slot.copy_from_slice(&out);
+        }
+    }
+    Value::UNDEFINED
+}
+
 #[inline]
 pub(super) fn dv_byte_length_id(vm: &Vm, id: ObjectId) -> Value {
     if let Some((_, length)) = packed_data_view(vm, Value::from_object(id)) {

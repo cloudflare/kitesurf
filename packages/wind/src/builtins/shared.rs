@@ -736,4 +736,175 @@ mod tests {
         assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
         assert_eq!(engine.realm().vm.fuel, 0);
     }
+
+    #[test]
+    fn same_element_value_distinguishes_signed_zero_and_matches_equal_numbers() {
+        use crate::heap::Heap;
+
+        assert!(Heap::same_element_value(
+            Value::from_i32(1),
+            Value::from_i32(1)
+        ));
+        assert!(Heap::same_element_value(
+            Value::from_i32(1),
+            Value::from_f64(1.0)
+        ));
+        assert!(Heap::same_element_value(
+            Value::from_f64(1.0),
+            Value::from_i32(1)
+        ));
+        assert!(Heap::same_element_value(
+            Value::from_i32(0),
+            Value::from_f64(0.0)
+        ));
+        assert!(Heap::same_element_value(
+            Value::from_f64(0.0),
+            Value::from_i32(0)
+        ));
+        assert!(!Heap::same_element_value(
+            Value::from_i32(0),
+            Value::from_f64(-0.0)
+        ));
+        assert!(!Heap::same_element_value(
+            Value::from_f64(-0.0),
+            Value::from_i32(0)
+        ));
+        assert!(Heap::same_element_value(
+            Value::from_f64(-0.0),
+            Value::from_f64(-0.0)
+        ));
+        assert!(Heap::same_element_value(
+            Value::from_f64(f64::NAN),
+            Value::from_f64(f64::NAN)
+        ));
+        assert!(!Heap::same_element_value(Value::from_i32(0), Value::FALSE));
+        assert!(!Heap::same_element_value(Value::from_i32(0), Value::NULL));
+        assert!(!Heap::same_element_value(
+            Value::from_i32(1),
+            Value::from_f64(1.5)
+        ));
+        assert!(Heap::same_element_value(Value::TRUE, Value::TRUE));
+        assert!(Heap::same_element_value(Value::UNDEFINED, Value::UNDEFINED));
+    }
+
+    #[test]
+    fn noop_writes_keep_shared_elements_and_edge_cases_match_js() {
+        let mut engine = Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "function mkI() { return [1, 0, 0, 0, 1, 0, 0, 0, 1]; }\n\
+                 function mkF() { return [1, 2.5, -0, 4]; }\n\
+                 function mkV() { return [null, true, false, void 0]; }\n\
+                 var i0 = mkI(), i1 = mkI(), i2 = mkI(), iNeg = mkI();\n\
+                 var iSealed = mkI(), iFrozen = mkI(), iProto = mkI();\n\
+                 var f0 = mkF(), f1 = mkF(), f2 = mkF(), fZero = mkF();\n\
+                 var v0 = mkV(), v1 = mkV(), v2 = mkV();\n\
+                 0",
+            )
+            .expect("setup");
+        let result = engine
+            .eval_script(
+                "(function () {\n\
+                   'use strict';\n\
+                   var out = [];\n\
+                   var fsrc = [1.5, 1.0, 0.0];\n\
+                   fsrc[0] = 1.0;\n\
+                   for (var k = 0; k < 9; k++) i1[k] = i2[k];\n\
+                   i1[0] = fsrc[0];\n\
+                   i1[1] = fsrc[2];\n\
+                   i1['0'] = 1;\n\
+                   Reflect.set(i1, 4, 1);\n\
+                   iNeg[1] = -0;\n\
+                   out.push(Object.is(iNeg[1], -0), Object.is(i2[1], 0));\n\
+                   f1[0] = 1; f1[1] = 2.5; f1[2] = -0; f1[3] = 4;\n\
+                   fZero[2] = 0;\n\
+                   out.push(\n\
+                     Object.is(f1[2], -0), f1[3],\n\
+                     Object.is(fZero[2], 0), Object.is(f2[2], -0)\n\
+                   );\n\
+                   v1[0] = null; v1[1] = true; v1[2] = false; v1[3] = undefined;\n\
+                   Object.freeze(iFrozen);\n\
+                   try { iFrozen[0] = 1; out.push('no-throw'); } catch (e) { out.push(e.name); }\n\
+                   Object.seal(iSealed);\n\
+                   iSealed[0] = 1;\n\
+                   try { iSealed[9] = 2; out.push('no-throw'); } catch (e) { out.push(e.name); }\n\
+                   globalThis.protoChild = Object.create(iProto);\n\
+                   iProto[0] = 1;\n\
+                   out.push(globalThis.protoChild[0]);\n\
+                   var log = '';\n\
+                   Object.defineProperty(Array.prototype, 0, {\n\
+                     set(v) { log += 's0:' + v; }, configurable: true\n\
+                   });\n\
+                   Object.defineProperty(Array.prototype, 9, {\n\
+                     set(v) { log += 's9:' + v; }, configurable: true\n\
+                   });\n\
+                   i1[0] = 1;\n\
+                   i2[9] = 7;\n\
+                   delete Array.prototype[0];\n\
+                   delete Array.prototype[9];\n\
+                   out.push(log, i1.length, i2.length);\n\
+                   return out.join('|');\n\
+                 })()",
+            )
+            .expect("writes");
+        assert_eq!(
+            result,
+            "true|true|true|4|true|true|TypeError|TypeError|1|s9:7|9|9"
+        );
+        let (i1, i2, i_neg, i_sealed, i_frozen, i_proto, f1, f2, f_zero, v1, v2) = {
+            let vm = &mut engine.realm_mut().vm;
+            (
+                global_object(vm, "i1"),
+                global_object(vm, "i2"),
+                global_object(vm, "iNeg"),
+                global_object(vm, "iSealed"),
+                global_object(vm, "iFrozen"),
+                global_object(vm, "iProto"),
+                global_object(vm, "f1"),
+                global_object(vm, "f2"),
+                global_object(vm, "fZero"),
+                global_object(vm, "v1"),
+                global_object(vm, "v2"),
+            )
+        };
+        if !cfg!(feature = "gc_zeal") {
+            let vm = &engine.realm().vm;
+            let i2_elems = vm.heap.header(i2).elements;
+            for id in [i1, i2, i_sealed, i_frozen, i_proto] {
+                let header = vm.heap.header(id);
+                assert_ne!(header.flags & FLAG_SHARED_ELEMENTS, 0);
+                assert_eq!(header.elements, i2_elems);
+            }
+            assert_eq!(vm.heap.header(i_neg).flags & FLAG_SHARED_ELEMENTS, 0);
+            assert_ne!(vm.heap.header(i_neg).elements, i2_elems);
+            let f2_elems = vm.heap.header(f2).elements;
+            assert_ne!(vm.heap.header(f1).flags & FLAG_SHARED_ELEMENTS, 0);
+            assert_eq!(vm.heap.header(f1).elements, f2_elems);
+            assert_eq!(vm.heap.header(f_zero).flags & FLAG_SHARED_ELEMENTS, 0);
+            assert_ne!(vm.heap.header(f_zero).elements, f2_elems);
+            assert_ne!(vm.heap.header(v1).flags & FLAG_SHARED_ELEMENTS, 0);
+            assert_eq!(vm.heap.header(v1).elements, vm.heap.header(v2).elements);
+        }
+        assert_eq!(
+            engine
+                .eval_script("iProto[0] = 42; protoChild[0] + '|' + i2[0]")
+                .expect("proto mutate"),
+            "42|1"
+        );
+        {
+            let vm = &engine.realm().vm;
+            assert_eq!(vm.heap.header(i_proto).flags & FLAG_SHARED_ELEMENTS, 0);
+            assert_ne!(
+                vm.heap.header(i_proto).elements,
+                vm.heap.header(i2).elements
+            );
+        }
+        engine
+            .eval_script(
+                "i0 = i1 = i2 = iNeg = iSealed = iFrozen = iProto = protoChild = \
+                 f0 = f1 = f2 = fZero = v0 = v1 = v2 = null; 0",
+            )
+            .expect("drop");
+        collect_all_and_check(&mut engine);
+    }
 }

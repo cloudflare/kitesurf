@@ -12,12 +12,16 @@ use super::{
     Chunk, ChunkBody, ChunkFlags, ChunkStorage, Entry, InlineCache, SourceText, SwappedChunk,
     UpvalueDesc, WeakSourceText,
 };
-use super::source_text::is_function_text;
+use super::source_text::{ChunkArenaCold, ChunkSource, is_function_text};
 use crate::atom::Atom;
+use crate::compiler::buffers::BufferPool;
+use crate::compiler::emit::{CompilerScratch, FuncCtx, FuncStack, ScratchSlot};
 use crate::compiler::lazy_store::LazyStore;
 use crate::error::Span;
 use crate::gc::ReachedCode;
 use crate::host::CodeStore;
+use crate::parser::LazyRefs;
+use crate::parser::ast::AstArena;
 use crate::value::{ChunkId, Value};
 
 pub(crate) fn trim_list<T>(list: &mut Vec<T>) {
@@ -27,10 +31,18 @@ pub(crate) fn trim_list<T>(list: &mut Vec<T>) {
     }
 }
 
+fn push_chunk_slot(chunks: &mut Vec<Chunk>, chunk: Chunk) {
+    if chunks.len() == chunks.capacity() && chunks.len() >= 1024 {
+        let grow = (chunks.len() >> 2).max(256);
+        chunks.reserve_exact(grow);
+    }
+    chunks.push(chunk);
+}
+
 /// A moment before a compilation, to find the chunks that it added. Their numbers need not
 /// follow each other. It means nothing after a collection, so no script may run in between.
 #[derive(Clone, Copy, Debug)]
-pub struct ChunkMark(pub(super) usize, pub(super) usize);
+pub struct ChunkMark(pub(super) usize);
 
 /// Owned arena of compiled chunks indexed by 1-based `ChunkId`.
 #[derive(Clone, Debug, Default)]
@@ -43,7 +55,9 @@ pub struct ChunkArena {
     /// What was compiled since the last collection, in this order.
     /// A `ChunkMark` is a position in it.
     pub(super) recent: Vec<ChunkId>,
-    pub(super) pending_text: Vec<(ChunkId, Span)>,
+    pub(super) sources: Vec<Option<ChunkSource>>,
+    pub(super) source_free: Vec<u32>,
+    pub(super) cold: Option<Box<ChunkArenaCold>>,
     /// Older chunks that were given other constants since then.
     /// They can be in the list more than once.
     pub(super) renewed: Vec<ChunkId>,
@@ -53,7 +67,7 @@ pub struct ChunkArena {
     /// Stored code of chunks that are gone. A collection has no access to the store, so the
     /// next call that has it passes these on.
     unwanted: Vec<(u64, u32)>,
-    body_bytes: usize,
+    pub(crate) body_bytes: usize,
     text_bytes: usize,
     evictions: u32,
     #[cfg(test)]
@@ -61,6 +75,7 @@ pub struct ChunkArena {
     /// Texts counted in `text_bytes`, kept weak so sweep subtracts each once. A living JS string
     /// counts the text it shares itself, so that one gets in here only when code outlives it.
     counted_texts: Vec<(WeakSourceText, usize)>,
+    scratch: ScratchSlot,
 }
 
 impl ChunkArena {
@@ -69,24 +84,110 @@ impl ChunkArena {
         Self::default()
     }
 
-    /// Inserts a resident `ChunkBody` and returns its `ChunkId`.
-    pub fn push(&mut self, body: ChunkBody) -> ChunkId {
-        self.push_with_text(body, Span::default())
+    #[allow(clippy::vec_box, clippy::type_complexity)]
+    pub(crate) fn take_compiler_scratch(
+        &mut self,
+    ) -> (FuncStack, BufferPool, Vec<Box<FuncCtx>>, Vec<bool>) {
+        if let Some(scratch) = self.scratch.0.as_deref_mut() {
+            return (
+                core::mem::take(&mut scratch.funcs),
+                core::mem::take(&mut scratch.buffers),
+                core::mem::take(&mut scratch.spare_funcs),
+                core::mem::take(&mut scratch.scratch_jump),
+            );
+        }
+        (
+            FuncStack::default(),
+            BufferPool::default(),
+            Vec::new(),
+            Vec::new(),
+        )
     }
 
-    pub(crate) fn push_with_text(&mut self, body: ChunkBody, text_span: Span) -> ChunkId {
-        let chunk = Chunk::resident(body);
+    #[allow(clippy::vec_box)]
+    pub(crate) fn return_compiler_scratch(
+        &mut self,
+        mut funcs: FuncStack,
+        mut buffers: BufferPool,
+        mut spare_funcs: Vec<Box<FuncCtx>>,
+        mut scratch_jump: Vec<bool>,
+    ) {
+        funcs.trim_for_reuse();
+        buffers.trim_for_reuse();
+        spare_funcs.truncate(3);
+        if spare_funcs.capacity() > 4 {
+            spare_funcs = Vec::new();
+        }
+        scratch_jump.clear();
+        if scratch_jump.capacity() > 4096 {
+            scratch_jump = Vec::new();
+        }
+        let scratch: &mut CompilerScratch = self.scratch.0.get_or_insert_with(Default::default);
+        scratch.funcs = funcs;
+        scratch.buffers = buffers;
+        scratch.spare_funcs = spare_funcs;
+        scratch.scratch_jump = scratch_jump;
+    }
+
+    pub(crate) fn take_parser_scratch(
+        &mut self,
+        source_len: usize,
+    ) -> (Option<AstArena>, Option<Box<LazyRefs>>) {
+        let (mut arena, lazy_refs) = match self.scratch.0.as_deref_mut() {
+            Some(scratch) => (scratch.ast_arena.take(), scratch.lazy_refs.take()),
+            None => (None, None),
+        };
+        if let Some(arena) = arena.as_mut() {
+            arena.reserve_for_source(source_len);
+        }
+        (arena, lazy_refs)
+    }
+
+    pub(crate) fn take_ast_arena(&mut self, source_len: usize) -> Option<AstArena> {
+        let mut arena = match self.scratch.0.as_deref_mut() {
+            Some(scratch) => scratch.ast_arena.take(),
+            None => None,
+        };
+        if let Some(arena) = arena.as_mut() {
+            arena.reserve_for_source(source_len);
+        }
+        arena
+    }
+
+    pub(crate) fn return_lazy_refs(&mut self, lazy_refs: Option<Box<LazyRefs>>) {
+        if let Some(mut lazy_refs) = lazy_refs {
+            lazy_refs.clear_for_reuse();
+            let scratch = self.scratch.0.get_or_insert_with(Default::default);
+            scratch.lazy_refs = Some(lazy_refs);
+        }
+    }
+
+    pub(crate) fn return_ast_arena(&mut self, mut arena: AstArena) {
+        let hint = crate::heap::cell_table_hint();
+        if (hint == 0 || arena.addr() < hint) && arena.clear_for_reuse() {
+            let scratch = self.scratch.0.get_or_insert_with(Default::default);
+            scratch.ast_arena = Some(arena);
+        }
+    }
+
+    /// Inserts a resident `ChunkBody` and returns its `ChunkId`.
+    pub fn push(&mut self, body: ChunkBody) -> ChunkId {
+        self.push_chunk(Chunk::resident(body))
+    }
+
+    pub(crate) fn push_lazy(&mut self, lazy_id: u32) -> ChunkId {
+        self.push_chunk(Chunk::lazy(lazy_id))
+    }
+
+    fn push_chunk(&mut self, chunk: Chunk) -> ChunkId {
         self.body_bytes += chunk.bytes();
         let id = self.upcoming(0);
         self.free.pop();
         match self.chunks.get_mut(id.index()) {
             Some(place) => *place = chunk,
-            None => self.chunks.push(chunk),
+            None => push_chunk_slot(&mut self.chunks, chunk),
         }
         self.recent.push(id);
-        if is_function_text(text_span) {
-            self.pending_text.push((id, text_span));
-        }
         #[cfg(test)]
         {
             self.compiled = self.compiled.wrapping_add(1);
@@ -95,15 +196,20 @@ impl ChunkArena {
     }
 
     pub(crate) fn set_text_span(&mut self, id: ChunkId, span: Span) {
-        let found = self
-            .pending_text
-            .iter_mut()
-            .rev()
-            .find(|(pending, _)| *pending == id);
-        if let Some((_, pending)) = found {
-            *pending = span;
-        } else if is_function_text(span) {
-            self.pending_text.push((id, span));
+        if self
+            .get(id)
+            .and_then(Chunk::as_resident)
+            .is_some_and(|body| body.source_span == span)
+        {
+            if let Some(cold) = self.cold.as_deref_mut() {
+                cold.text_spans.remove(&id);
+            }
+            return;
+        }
+        if is_function_text(span) {
+            self.cold_mut().text_spans.insert(id, span);
+        } else if let Some(cold) = self.cold.as_deref_mut() {
+            cold.text_spans.remove(&id);
         }
     }
 
@@ -112,12 +218,22 @@ impl ChunkArena {
         mark: ChunkMark,
         mut shift: impl FnMut(Span) -> Result<Span, E>,
     ) -> Result<(), E> {
-        let len = self.pending_text.len();
-        for at in mark.1.min(len)..len {
-            let span = self.pending_text[at].1;
-            if span.start != span.end {
-                let moved = shift(span)?;
-                self.pending_text[at].1 = moved;
+        if self
+            .cold
+            .as_deref()
+            .is_none_or(|cold| cold.text_spans.is_empty())
+        {
+            return Ok(());
+        }
+        let Some(cold) = self.cold.as_deref_mut() else {
+            return Ok(());
+        };
+        for &id in self.recent.get(mark.0..).unwrap_or(&[]) {
+            if let Some(span) = cold.text_spans.get_mut(&id)
+                && span.start != span.end
+            {
+                let moved = shift(*span)?;
+                *span = moved;
             }
         }
         Ok(())
@@ -163,19 +279,11 @@ impl ChunkArena {
     }
 
     pub fn mark(&self) -> ChunkMark {
-        ChunkMark(self.recent.len(), self.pending_text.len())
+        ChunkMark(self.recent.len())
     }
 
     pub(crate) fn since(&self, mark: ChunkMark) -> &[ChunkId] {
         self.recent.get(mark.0..).unwrap_or(&[])
-    }
-
-    pub(crate) fn update_since(&mut self, mark: ChunkMark, mut update: impl FnMut(&mut Chunk)) {
-        for id in self.recent.get(mark.0..).unwrap_or(&[]) {
-            if let Some(chunk) = self.chunks.get_mut(id.index()) {
-                update(chunk);
-            }
-        }
     }
 
     /// Drops the chunks that were added after `mark`. The numbers go back in reverse, so that
@@ -193,35 +301,46 @@ impl ChunkArena {
             self.body_bytes = self.body_bytes.saturating_sub(bytes);
             self.give_back(id);
         }
-        self.pending_text.truncate(mark.1);
     }
 
-    fn give_back(&mut self, id: ChunkId) {
+    fn give_back(&mut self, id: ChunkId) -> bool {
         if id.index() + 1 == self.chunks.len() {
             self.chunks.pop();
         } else if let Some(place) = self.chunks.get_mut(id.index()) {
             *place = Chunk::with_storage(ChunkStorage::Freed(Atom::INVALID));
             self.free.push(id);
         }
+        self.cold
+            .as_deref_mut()
+            .is_some_and(|cold| cold.remove_chunk(id))
     }
 
     /// Frees the code that a full collection did not reach, and returns how many chunks it was.
     /// Those that a stack trace mentions only keep their name, their URL and the script, in which
     /// the trace still has to count lines.
+    #[optimize(size)]
     pub(crate) fn sweep(&mut self, reached: &ReachedCode, lazy: &mut LazyStore) -> usize {
         self.free.clear();
+        if let Some(scratch) = self.scratch.0.as_deref_mut() {
+            scratch.clear_on_sweep();
+        }
         // This is only needed while something is being compiled, and it never is during a
         // collection. The first compilation of a page would leave a lot of memory in it.
         self.constants_are_marked();
         self.body_bytes = reached.bytes();
         let mut freed = 0;
+        let mut dropped_source = false;
         reached.each_unreached(self.chunks.len(), |id| {
             let is_named = reached.is_named(id);
             freed += usize::from(self.strip(id, is_named, lazy));
             if !is_named {
-                self.give_back(id);
+                dropped_source |= self.give_back(id);
             }
         });
+        if freed > 0 || dropped_source {
+            self.sweep_sources();
+        }
+        self.body_bytes += lazy.live_bytes();
         if freed > 0 {
             self.note_eviction();
         }
@@ -239,13 +358,16 @@ impl ChunkArena {
 
     /// A burst of code leaves room behind like one of objects does. The table itself ends at the
     /// last chunk that is alive already, but numbers in front of it cannot change.
+    #[optimize(size)]
     fn trim(&mut self) {
         trim_list(&mut self.chunks);
         trim_list(&mut self.free);
         trim_list(&mut self.held);
         trim_list(&mut self.unwanted);
         trim_list(&mut self.counted_texts);
-        trim_list(&mut self.pending_text);
+        if self.cold.as_deref().is_some_and(ChunkArenaCold::is_empty) {
+            self.cold = None;
+        }
     }
 
     /// The memory of the table and its lists, in use or not.
@@ -257,18 +379,55 @@ impl ChunkArena {
             + ids * size_of::<ChunkId>()
             + self.unwanted.capacity() * size_of::<(u64, u32)>()
             + self.counted_texts.capacity() * size_of::<(WeakSourceText, usize)>()
-            + self.pending_text.capacity() * size_of::<(ChunkId, Span)>()
+            + self.sources.capacity() * size_of::<Option<ChunkSource>>()
+            + self.source_free.capacity() * size_of::<u32>()
     }
 
     /// Drops everything but what a stack trace needs, and returns whether there was more.
     /// The entry of a function that was never called goes with its stub.
+    #[optimize(size)]
     fn strip(&mut self, id: ChunkId, is_named: bool, lazy: &mut LazyStore) -> bool {
+        let Some(chunk) = self.get(id) else {
+            return false;
+        };
+        let name;
+        let mut named_sid = 0;
+        let mut lazy_source = None;
+        match &chunk.storage {
+            ChunkStorage::Freed(_) => return false,
+            ChunkStorage::Resident(body) => {
+                name = body.name;
+                if is_named {
+                    named_sid = self.source_id_of_body(id, body);
+                }
+            }
+            ChunkStorage::Swapped(meta) => {
+                name = meta.name;
+                if is_named {
+                    named_sid = meta.source_id;
+                }
+            }
+            ChunkStorage::Lazy(lazy_id) => {
+                let entry = lazy.entry(*lazy_id);
+                name = entry.map_or(Atom::INVALID, |entry| entry.name());
+                if is_named {
+                    lazy_source =
+                        entry.and_then(|entry| lazy.script_info(lazy.script_of(*lazy_id, entry)));
+                }
+            }
+        }
+        if let Some((source, url, cached_sid)) = lazy_source {
+            named_sid = self.ensure_source(cached_sid, &source, url.as_ref());
+        }
+        if is_named && named_sid != 0 {
+            self.cold_mut().freed_sources.insert(id, named_sid);
+        }
+        if let Some(cold) = self.cold.as_deref_mut() {
+            cold.strip_chunk(id);
+        }
         let Some(chunk) = self.get_mut(id) else {
             return false;
         };
-        let name = chunk.name();
-        let _text = chunk.text.take_if(|_| !is_named);
-        chunk.prologue = None;
         match replace(&mut chunk.storage, ChunkStorage::Freed(name)) {
             ChunkStorage::Freed(_) => false,
             ChunkStorage::Swapped(meta) => {
@@ -279,6 +438,10 @@ impl ChunkArena {
                 if let Some(id) = body.lazy_id() {
                     lazy.forget(id);
                 }
+                true
+            }
+            ChunkStorage::Lazy(lazy_id) => {
+                lazy.forget(lazy_id);
                 true
             }
         }
@@ -303,14 +466,21 @@ impl ChunkArena {
 
     /// Records the text of a script that was just compiled. Without functions, nothing asks for
     /// it later, and then it is not kept.
-    pub(crate) fn add_source(&mut self, mark: ChunkMark, source: &SourceText) {
+    pub(crate) fn add_source(&mut self, mark: ChunkMark, source: &SourceText) -> u32 {
+        let has_lazy = self.since(mark).iter().any(|&id| {
+            matches!(
+                self.get(id).map(|chunk| &chunk.storage),
+                Some(ChunkStorage::Lazy(_))
+            )
+        });
         let holders = Arc::strong_count(source);
-        self.set_source_text(mark, source);
-        if Arc::strong_count(source) > holders {
+        let sid = self.set_source_text_id(mark, source);
+        if Arc::strong_count(source) > holders || has_lazy {
             self.text_bytes += source.len();
             self.counted_texts
                 .push((Arc::downgrade(source), source.len()));
         }
+        sid
     }
 
     /// Counts texts whose strings are gone while code still refers to them.
@@ -330,17 +500,31 @@ impl ChunkArena {
         self.body_bytes = 0;
         self.text_bytes = 0;
         self.counted_texts.clear();
-        self.pending_text = Vec::new();
+        self.scratch
+            .0
+            .get_or_insert_with(Default::default)
+            .seed_low_heap();
     }
 
     /// Marks the chunks added after `mark` as engine code that a page needed only now.
     /// Like all code of the page, it goes when its last function does.
     pub(crate) fn mark_late_builtins(&mut self, mark: ChunkMark) {
-        self.update_since(mark, |chunk| chunk.is_late_builtin = true);
+        let recent = self.recent.get(mark.0..).unwrap_or(&[]);
+        if recent.is_empty() {
+            return;
+        }
+        let cold = self.cold.get_or_insert_with(Default::default);
+        for &id in recent {
+            cold.late_builtins.insert(id);
+        }
     }
 
     pub(crate) fn is_builtin(&self, id: ChunkId) -> bool {
-        id.index() < self.builtin_len || self.get(id).is_some_and(|chunk| chunk.is_late_builtin)
+        id.index() < self.builtin_len
+            || self
+                .cold
+                .as_deref()
+                .is_some_and(|cold| cold.late_builtins.contains(&id))
     }
 
     /// Replaces a stub chunk in place with the newly compiled root, which was added last. The
@@ -355,9 +539,6 @@ impl ChunkArena {
             };
             let storage = replace(&mut chunk.storage, ChunkStorage::Freed(Atom::INVALID));
             self.recent.pop();
-            if self.pending_text.last().is_some_and(|&(id, _)| id == root) {
-                self.pending_text.pop();
-            }
             self.give_back(root);
             if let Some(stub) = self.get_mut(target) {
                 let inferred = stub.as_resident().map(|body| body.inferred_name);
@@ -379,10 +560,14 @@ impl ChunkArena {
         true
     }
 
-    /// Assigns `url` to every chunk that was added after `mark`.
-    pub fn set_source_url(&mut self, mark: ChunkMark, url: impl Into<Arc<str>>) {
-        let url = url.into();
-        self.update_since(mark, |chunk| chunk.source_url = Some(Arc::clone(&url)));
+    /// Returns the chunks that this one can start or create functions of.
+    /// They do not know it in turn, so a function outlives the script that created it.
+    pub(crate) fn parts(&self, id: ChunkId) -> impl Iterator<Item = ChunkId> + '_ {
+        let children = self.get(id).map_or(&[][..], Chunk::child_chunks);
+        children
+            .iter()
+            .copied()
+            .chain(self.prologue(id).and_then(|prologue| prologue.chunk))
     }
 
     /// Returns a shared reference to `id`.
@@ -435,6 +620,7 @@ impl ChunkArena {
             match &chunk.storage {
                 ChunkStorage::Resident(body) => body.referenced_atoms().for_each(&mut visit),
                 ChunkStorage::Swapped(meta) => meta.atoms.iter().copied().for_each(&mut visit),
+                ChunkStorage::Lazy(_) => {}
                 ChunkStorage::Freed(name) => visit(*name),
             }
         }
@@ -459,6 +645,7 @@ impl ChunkArena {
                         + size_of_val(&*meta.children);
                     continue;
                 }
+                ChunkStorage::Lazy(_) => continue,
                 ChunkStorage::Freed(_) => continue,
             };
             let code_bytes = body.code.len() * size_of::<u32>();
@@ -485,6 +672,12 @@ impl ChunkArena {
                     .const_arrays()
                     .iter()
                     .map(super::ConstArray::heap_bytes)
+                    .sum::<usize>()
+                + size_of_val(body.class_defs())
+                + body
+                    .class_defs()
+                    .iter()
+                    .map(super::ClassDef::heap_bytes)
                     .sum::<usize>();
         }
         (

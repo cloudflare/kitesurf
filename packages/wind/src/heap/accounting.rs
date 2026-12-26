@@ -75,6 +75,7 @@ impl super::Heap {
             + self.dicts.held_bytes()
             + self.closures.held_bytes()
             + self.upvalues.held_bytes()
+            + self.upval_lists.held_bytes()
             + self.array_buffers.held_bytes()
             + self.typed_arrays.held_bytes()
             + self.maps.held_bytes()
@@ -107,7 +108,36 @@ impl super::Heap {
         counts.push(("external", external.bytes(), external.recompute_bytes()));
         let text = self.strings.dynamic.recompute_bytes();
         counts.push(("strings", self.strings.live_bytes(), text));
+        let upval_held: usize = self
+            .closures
+            .iter_live()
+            .map(|(_, c)| size_of_val(self.upval_lists.slice(c.upvalues)))
+            .sum::<usize>()
+            + self.inline_upval_bytes();
+        counts.push(("upval_lists", self.upval_lists.held_bytes(), upval_held));
         counts.retain(|(_, counted, held)| counted != held);
         counts
+    }
+
+    fn inline_upval_bytes(&self) -> usize {
+        let mut total = 0usize;
+        for (page, &byte) in self.page_class.iter().enumerate().skip(1) {
+            let Some(class) = super::SlabClass::from_u8(byte) else {
+                continue;
+            };
+            let stride = class.granules_per_cell() as usize;
+            let base = page << super::PAGE_SHIFT;
+            let end = base + (super::PAGE_GRANULES as usize / stride) * stride;
+            for g in (base..end).step_by(stride) {
+                let [payload, word3] = self.cells[g + 1];
+                if ((word3 >> 16) & 0xFF) as u8 == super::ObjectKind::Closure.as_u8()
+                    && (word3 as u16) & super::FLAG_INLINE_UPVALS != 0
+                    && let Some(id) = super::UpvalListId::from_raw(payload as u32)
+                {
+                    total += size_of_val(self.upval_lists.slice(id));
+                }
+            }
+        }
+        total
     }
 }

@@ -69,6 +69,9 @@ pub const METHOD_GET_DST: u16 = 0x4000;
 /// Marks a non-generator frame that survived a GC so returning drops its stale registers.
 /// Lives in `ret_dst` so `fast_return` detects it inside the existing `SPECIAL_RET_FLAGS` check.
 pub const CLEAR_ON_RETURN: u16 = 0x2000;
+/// Marks a `new Promise(executor)` frame started inside `run_u32`: ignores return value
+/// (the caller's register `a` already holds the promise) and catches throws to reject it.
+pub const PROMISE_EXEC_DST: u16 = 0x1000;
 
 /// Saved completion that a `finally` handler must resume after it finishes.
 #[derive(Clone, Debug)]

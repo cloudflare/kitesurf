@@ -6,7 +6,7 @@
 
 use super::Parser;
 use super::lexer::{Kw, Token, TokenKind};
-use super::{PError, kw_name, punct_name};
+use super::{PError, PResult, kw_name, punct_name};
 use crate::atom::{Atom, AtomTable};
 use crate::error::Span;
 
@@ -44,6 +44,80 @@ pub(super) fn undeclared_private(atoms: &AtomTable, name: Atom, span: Span) -> P
 
 impl Parser<'_> {
     #[cold]
+    #[inline(never)]
+    pub(crate) fn depth_limit_error(&self, span: Span) -> PError {
+        let kind = crate::nesting::limit_error_kind();
+        PError::new(kind, "Maximum parser nesting depth exceeded").with_span(span)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn push_depth_slow(&mut self, next: u32, span: Span) -> PResult<()> {
+        if crate::nesting::check_level_slow(next) {
+            self.safe_depth = crate::nesting::safe_limit();
+            return Ok(());
+        }
+        self.depth -= 1;
+        Err(self.depth_limit_error(span))
+    }
+
+    /// Lowers `safe_depth` and `nesting::SAFE` after deep unwinding or a checkpoint rewind.
+    /// Up to `floor` levels fit at 8 KiB each inside `BUDGET`; above it at most 8 stay unprobed.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn clamp_safe_depth(&mut self) {
+        let cap = self.floor.max(self.depth.saturating_add(self.initial_safe));
+        if self.safe_depth > cap {
+            self.safe_depth = cap;
+        }
+        crate::nesting::clamp_safe(self.safe_depth);
+    }
+
+    #[inline]
+    pub(crate) fn push_depth(&mut self, span: Span) -> PResult<()> {
+        let next = self.depth + 1;
+        self.depth = next;
+        if next <= self.safe_depth {
+            return Ok(());
+        }
+        self.push_depth_slow(next, span)
+    }
+
+    #[inline]
+    pub(crate) fn pop_depth(&mut self) {
+        self.pop_depth_by(1);
+    }
+
+    #[inline]
+    pub(crate) fn pop_depth_by(&mut self, step: u32) {
+        self.depth -= step;
+        if self.safe_depth > self.floor {
+            self.clamp_safe_depth();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn try_push_depth_by(&mut self, step: u32) -> bool {
+        let next = self.depth + step;
+        if next <= self.safe_depth {
+            self.depth = next;
+            return true;
+        }
+        self.try_push_depth_slow(next)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn try_push_depth_slow(&mut self, next: u32) -> bool {
+        if crate::nesting::check_level_slow(next) {
+            self.safe_depth = crate::nesting::safe_limit();
+            self.depth = next;
+            return true;
+        }
+        false
+    }
+
+    #[cold]
     pub(super) fn redeclared(&self, name: Atom, span: Span) -> PError {
         redeclared(self.atoms, name, span)
     }
@@ -61,18 +135,24 @@ impl Parser<'_> {
         let text = self.slice(token.span);
         let message = match token.kind {
             TokenKind::Eof => "Unexpected end of input".to_owned(),
-            TokenKind::Ident { .. } => join_parts(&["Unexpected identifier '", text, "'"]),
-            TokenKind::PrivateIdent { .. } => join_parts(&["Unexpected identifier '", text, "'"]),
-            TokenKind::Keyword(Kw::Enum) => "Unexpected reserved word".to_owned(),
-            TokenKind::Keyword(word) => join_parts(&["Unexpected token '", kw_name(word), "'"]),
-            TokenKind::Number { .. } | TokenKind::BigInt => "Unexpected number".to_owned(),
+            TokenKind::Ident | TokenKind::IdentEsc => {
+                join_parts(&["Unexpected identifier '", text, "'"])
+            }
+            TokenKind::PrivateIdent | TokenKind::PrivateIdentEsc => {
+                join_parts(&["Unexpected identifier '", text, "'"])
+            }
+            Kw::Enum => "Unexpected reserved word".to_owned(),
+            word if word.is_keyword() => join_parts(&["Unexpected token '", kw_name(word), "'"]),
+            TokenKind::Number | TokenKind::NumberLegacyOctal | TokenKind::BigInt => {
+                "Unexpected number".to_owned()
+            }
             TokenKind::String => "Unexpected string".to_owned(),
             TokenKind::TemplateNoSub
             | TokenKind::TemplateHead
             | TokenKind::TemplateMiddle
             | TokenKind::TemplateTail => "Unexpected template string".to_owned(),
-            TokenKind::RegExp { .. } => "Unexpected regular expression".to_owned(),
-            TokenKind::Punct(sign) => join_parts(&["Unexpected token '", punct_name(sign), "'"]),
+            TokenKind::RegExp => "Unexpected regular expression".to_owned(),
+            sign => join_parts(&["Unexpected token '", punct_name(sign), "'"]),
         };
         PError::syntax(message, token.span)
     }
@@ -82,7 +162,26 @@ impl Parser<'_> {
     #[cold]
     #[inline(never)]
     pub(super) fn unfinished_statement(&self) -> PError {
-        let before = &self.source[..self.prev_end as usize];
+        let bytes = self.source.as_bytes();
+        let mut end = (self.cur.span.start as usize).min(bytes.len());
+        while end > 0 {
+            match bytes[end - 1] {
+                b' ' | b'\t' | 0x0B | 0x0C => end -= 1,
+                b'/' if end >= 2 && bytes[end - 2] == b'*' => {
+                    let mut j = end - 2;
+                    while j >= 2 && !(bytes[j - 2] == b'/' && bytes[j - 1] == b'*') {
+                        j -= 1;
+                    }
+                    if j < 2 {
+                        break;
+                    }
+                    end = j - 2;
+                }
+                _ => break,
+            }
+        }
+        let before = self.source[..end]
+            .trim_end_matches(|c: char| c != '\n' && c != '\r' && c.is_whitespace());
         let is_await = before.strip_suffix("await").is_some_and(|rest| {
             !rest.ends_with(|last: char| last.is_alphanumeric() || matches!(last, '_' | '$' | '.'))
         });

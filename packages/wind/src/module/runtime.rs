@@ -166,7 +166,7 @@ fn prepare_module(
             let first = vm.chunks.mark();
             let (info, chunks, immutable) = compile_source(vm, &text)?;
             if let Some(url) = url {
-                vm.chunks.set_source_url(first, url);
+                vm.set_source_url(first, url);
             }
             return Ok((
                 info,

@@ -45,6 +45,7 @@ pub(crate) struct MethodOptions {
     pub(crate) allow_super_call: bool,
     pub(crate) strict_override: Option<bool>,
     pub(crate) arity: ParamArity,
+    pub(crate) lazy_preparse: bool,
 }
 
 /// What a finished function needs to be stored, apart from the parser state it restores.
@@ -59,6 +60,8 @@ pub(crate) struct FunctionSpec {
     pub(crate) kind: FunctionKind,
     pub(crate) span: Span,
     pub(crate) lazy_allowed: bool,
+    pub(crate) preparsed: bool,
+    pub(crate) no_refs: bool,
 }
 
 impl Parser<'_> {
@@ -82,27 +85,37 @@ impl Parser<'_> {
         let has_direct_eval = self.has_direct_eval;
         let has_var = self.has_var;
         let mut lazy = self.function_lazy_bits(spec.lazy_allowed);
-        // Look ahead past grouping so member and sequence callees are marked immediate too.
-        if matches!(spec.kind, FunctionKind::Expression | FunctionKind::Arrow)
-            && is_immediately_invoked(self.source, spec.span.end as usize)
-        {
-            lazy.set(LazyBits::IMMEDIATE);
-        }
-        if spec.expr_body.is_none() {
-            let stmts = self.arena.stmt_items(spec.body);
-            if let Err(error) = decl_scope::check_scope_list(
-                &self.arena,
-                self.atoms,
-                self.var_scopes.top_mut(),
-                stmts,
-                spec.params,
-                &[],
-                spec.strict,
-                ScopeKind::TopLevel,
-            ) {
-                self.record_scope_error(error);
+        if spec.preparsed {
+            lazy.set(LazyBits::PREPARSED);
+            if spec.no_refs {
+                lazy.set(LazyBits::NO_REFS);
             }
-            self.var_scopes.pop_boundary();
+        } else {
+            if self.skip_lazy_refs {
+                lazy.set(LazyBits::NO_REFS);
+            }
+            // Look ahead past grouping so member and sequence callees are marked immediate too.
+            if matches!(spec.kind, FunctionKind::Expression | FunctionKind::Arrow)
+                && is_immediately_invoked(self.source, spec.span.end as usize)
+            {
+                lazy.set(LazyBits::IMMEDIATE);
+            }
+            if spec.expr_body.is_none() {
+                let stmts = self.arena.stmt_items(spec.body);
+                if let Err(error) = decl_scope::check_scope_list(
+                    &self.arena,
+                    self.atoms,
+                    self.var_scopes.top_mut(),
+                    stmts,
+                    spec.params,
+                    &[],
+                    spec.strict,
+                    ScopeKind::TopLevel,
+                ) {
+                    self.record_scope_error(error);
+                }
+                self.var_scopes.pop_boundary();
+            }
         }
         let free_refs = self.restore_scope(saved, spec.body, !spec.strict, spec.name);
         self.arena.push_function(FunctionAst {
@@ -137,15 +150,16 @@ impl Parser<'_> {
     }
 
     fn token_is_contextual(&self, token: &Token, name: &str) -> bool {
-        matches!(token.kind, TokenKind::Ident { has_escape: false })
-            && self.slice(token.span) == name
+        matches!(token.kind, TokenKind::Ident) && self.slice(token.span) == name
     }
 
     /// Whether a `using` declaration starts here. A `for` head rules out `using of of`.
     #[optimize(size)]
     fn using_starts_declaration(&mut self, for_head: bool) -> Result<bool, JsError> {
         let (first, second) = self.peek_after_current()?;
-        if first.line_terminator_before || !matches!(first.kind, TokenKind::Ident { .. }) {
+        if first.line_terminator_before
+            || !matches!(first.kind, TokenKind::Ident | TokenKind::IdentEsc)
+        {
             return Ok(false);
         }
         if !for_head {
@@ -166,7 +180,10 @@ impl Parser<'_> {
         {
             return Ok(false);
         }
-        Ok(matches!(second.kind, TokenKind::Ident { .. }))
+        Ok(matches!(
+            second.kind,
+            TokenKind::Ident | TokenKind::IdentEsc
+        ))
     }
 
     #[optimize(size)]
@@ -356,6 +373,7 @@ impl Parser<'_> {
         Err(JsError::syntax(message, self.arena.pat(decl.pat).span))
     }
 
+    #[inline(never)]
     #[optimize(size)]
     pub(crate) fn parse_for_statement(&mut self) -> Result<StmtId, JsError> {
         let start = self.expect_kw(Kw::For)?.start;
@@ -374,7 +392,7 @@ impl Parser<'_> {
         self.expect_punct(Punct::LParen)?;
         let scope = self.push_lazy_scope();
         let result = match self.cur.kind {
-            TokenKind::Punct(Punct::Semicolon) => {
+            Punct::Semicolon => {
                 if is_await {
                     return Err(JsError::syntax(
                         "for-await can only be used with for-of loops",
@@ -383,8 +401,8 @@ impl Parser<'_> {
                 }
                 self.finish_for_classic(start, ForInit::None)
             }
-            TokenKind::Keyword(Kw::Var | Kw::Const) => self.parse_for_head(start, is_await, true),
-            TokenKind::Ident { .. } => {
+            Kw::Var | Kw::Const => self.parse_for_head(start, is_await, true),
+            TokenKind::Ident | TokenKind::IdentEsc => {
                 let declaration = if self.at_contextual("using") {
                     self.using_starts_declaration(true)?
                 } else if self.at_contextual("await") {
@@ -643,7 +661,13 @@ impl Parser<'_> {
         };
         let params = self.parse_formal_parameters()?;
         self.push_lazy_body_scope();
-        let (body_range, had_use_strict, body_span) = self.parse_function_body_block()?;
+        let (body_range, had_use_strict, body_span, preparsed, no_refs) =
+            if self.preparse_min_bytes != 0 {
+                self.parse_or_preparse_body(start, &params, name, mode == FunctionMode::Expression)?
+            } else {
+                let (body, strict, span) = self.parse_function_body_block()?;
+                (body, strict, span, false, false)
+            };
         let final_strict = self.strict;
         self.validate_params(&params, final_strict, false, had_use_strict)?;
         if final_strict && let Some((atom, span)) = name {
@@ -666,6 +690,8 @@ impl Parser<'_> {
                 kind,
                 span,
                 lazy_allowed: true,
+                preparsed,
+                no_refs,
             },
             saved,
         )?;
@@ -687,7 +713,7 @@ impl Parser<'_> {
 
     #[optimize(size)]
     fn parse_function_name(&mut self, mode: FunctionMode) -> Result<Option<(Atom, Span)>, JsError> {
-        if matches!(self.cur.kind, TokenKind::Ident { .. }) {
+        if matches!(self.cur.kind, TokenKind::Ident | TokenKind::IdentEsc) {
             let pair = self.parse_binding_identifier(false)?;
             return Ok(Some(pair));
         }
@@ -720,11 +746,22 @@ impl Parser<'_> {
         let params = self.parse_formal_parameters()?;
         self.check_param_arity(&params, opts.arity)?;
         self.push_lazy_body_scope();
-        let (body_range, had_use_strict, body_span) = self.parse_function_body_block()?;
+        let header_ok = self
+            .source
+            .get(opts.start as usize..self.cur.span.start as usize)
+            .and_then(crate::compiler::lazy::method_params_offset)
+            .is_some_and(|offset| offset > 0);
+        let (body_range, had_use_strict, body_span, preparsed, no_refs) =
+            if self.preparse_min_bytes != 0 && opts.lazy_preparse && header_ok {
+                self.parse_or_preparse_body(opts.start, &params, None, false)?
+            } else {
+                let (body, strict, span) = self.parse_function_body_block()?;
+                (body, strict, span, false, false)
+            };
         let final_strict = self.strict;
         self.validate_params(&params, final_strict, true, had_use_strict)?;
         let span = Span::new(opts.start, body_span.end);
-        self.finish_function_checked(
+        let func = self.finish_function_checked(
             FunctionSpec {
                 name: None,
                 params: params.range,
@@ -735,10 +772,13 @@ impl Parser<'_> {
                 is_generator: opts.is_generator,
                 kind: FunctionKind::Method,
                 span,
-                lazy_allowed: false,
+                lazy_allowed: header_ok,
+                preparsed,
+                no_refs,
             },
             saved,
-        )
+        )?;
+        Ok(func)
     }
 
     #[optimize(size)]

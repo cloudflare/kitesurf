@@ -14,17 +14,17 @@ use crate::compiler::emit::{Compiler, FixupKind};
 use crate::compiler::scope::Resolved;
 use crate::error::Span;
 use crate::parser::PError as JsError;
-use crate::parser::ast::{BinaryOp, ExprId, ExprKind, LogicalOp, UnaryOp};
+use crate::parser::ast::{BinaryOp, ExprId, ExprKind, LogicalOp, PoolStr, UnaryOp};
 use crate::tuning;
 use crate::value::Value;
 use crate::vm::ops::TYPE_NAMES;
 
 /// The operand of `CmpPrimJmp` for the type with this name.
-pub(crate) fn type_operand(name: &[u16]) -> Option<u16> {
-    let units = || name.iter().copied();
-    let index = TYPE_NAMES
-        .iter()
-        .position(|known| known.encode_utf16().eq(units()))?;
+pub(crate) fn type_operand(name: PoolStr<'_>) -> Option<u16> {
+    let index = TYPE_NAMES.iter().position(|known| match name {
+        PoolStr::Ascii(bytes) => known.as_bytes() == bytes,
+        PoolStr::Utf16(units) => known.encode_utf16().eq(units.iter().copied()),
+    })?;
     Some(PRIM_TYPE + index as u16)
 }
 
@@ -116,6 +116,24 @@ impl Compiler<'_> {
                     BinaryOp::Ge => (CompareTest::Ge, when),
                     _ => return self.emit_truth_jump(id, label, when, span),
                 };
+                if tuning::COMPARISONS
+                    && matches!(test, CompareTest::StrictEq | CompareTest::LooseEq)
+                    && let (Some(l_arg), Some(r_arg)) =
+                        (self.typeof_value_arg(left)?, self.typeof_value_arg(right)?)
+                {
+                    let mark = self.temp_mark();
+                    let lreg = self.prepare_binary_left(l_arg, r_arg, node.span)?;
+                    let rreg = self.operand_reg(r_arg)?.0;
+                    self.emit_register_test(
+                        CompareTest::SameType,
+                        (lreg, rreg),
+                        label,
+                        when,
+                        node.span,
+                    );
+                    self.free_temps(mark);
+                    return Ok(());
+                }
                 if test == CompareTest::LooseEq
                     && self.is_typeof_expr(left)
                     && self.is_typeof_expr(right)
@@ -169,26 +187,14 @@ impl Compiler<'_> {
         )
     }
 
-    /// Returns what `typeof` is asked about in `test`, and the operand for the type that
-    /// `constant` names. A global stays out, because it may be missing.
-    #[optimize(size)]
-    pub(crate) fn tested_type(
-        &mut self,
-        test: ExprId,
-        constant: ExprId,
-    ) -> Result<Option<(ExprId, u16)>, JsError> {
+    /// Returns the operand of a `typeof` expression when evaluating it directly is safe.
+    /// Global and dynamic identifiers stay out because `typeof missing` must not throw.
+    fn typeof_value_arg(&mut self, expr: ExprId) -> Result<Option<ExprId>, JsError> {
         let ExprKind::Unary {
             op: UnaryOp::Typeof,
             arg,
-        } = self.arena.expr(unwrap_paren(self.arena, test)).kind
+        } = self.arena.expr(unwrap_paren(self.arena, expr)).kind
         else {
-            return Ok(None);
-        };
-        let ExprKind::String(name) = self.arena.expr(unwrap_paren(self.arena, constant)).kind
-        else {
-            return Ok(None);
-        };
-        let Some(prim) = type_operand(self.strings.units(name)) else {
             return Ok(None);
         };
         if let ExprKind::Identifier(atom) = self.arena.expr(unwrap_paren(self.arena, arg)).kind
@@ -199,6 +205,27 @@ impl Compiler<'_> {
         {
             return Ok(None);
         }
+        Ok(Some(arg))
+    }
+
+    /// Returns what `typeof` is asked about in `test`, and the operand for the type that
+    /// `constant` names. A global stays out, because it may be missing.
+    #[optimize(size)]
+    pub(crate) fn tested_type(
+        &mut self,
+        test: ExprId,
+        constant: ExprId,
+    ) -> Result<Option<(ExprId, u16)>, JsError> {
+        let ExprKind::String(name) = self.arena.expr(unwrap_paren(self.arena, constant)).kind
+        else {
+            return Ok(None);
+        };
+        let Some(prim) = type_operand(self.strings.slice(name)) else {
+            return Ok(None);
+        };
+        let Some(arg) = self.typeof_value_arg(test)? else {
+            return Ok(None);
+        };
         Ok(Some((arg, prim)))
     }
 
@@ -300,10 +327,7 @@ impl Compiler<'_> {
     pub(crate) fn strict_constant(&mut self, expr: ExprId) -> Result<Option<Value>, JsError> {
         let id = unwrap_paren(self.arena, expr);
         let value = match self.arena.expr(id).kind {
-            ExprKind::String(text) => {
-                let strings = self.strings;
-                Some(self.string_const_value(strings.units(text)))
-            }
+            ExprKind::String(text) => Some(self.pool_str_const_value(text)),
             ExprKind::Identifier(atom) if self.is_global_undefined(atom)? => Some(Value::UNDEFINED),
             _ => self.const_expr_value(id),
         };

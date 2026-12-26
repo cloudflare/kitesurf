@@ -5,7 +5,7 @@
 //! The strings of the source code. Equal literals share one string, so when a script compares a
 //! property with a constant, equal texts mostly have equal ids and nobody has to read them.
 
-use super::{StringArena, Text, hash_latin1, hash_units};
+use super::{JsStringData, StringArena, Text, hash_latin1, hash_units};
 use crate::value::StringId;
 
 /// Longer texts are messages more often than names. Nothing compares those, so hashing them
@@ -29,7 +29,7 @@ impl StringArena {
         if let Some(raw) = Self::raw(id)
             && let Some(mut data) = self.dynamic.get_raw_mut_same_bytes(raw)
         {
-            data.hash = hash;
+            data.set_hash(hash);
         }
         self.literals.insert(hash, id);
         id
@@ -52,7 +52,7 @@ impl StringArena {
         if let Some(raw) = Self::raw(id)
             && let Some(mut data) = self.dynamic.get_raw_mut_same_bytes(raw)
         {
-            data.hash = hash;
+            data.set_hash(hash);
         }
         self.literals.insert(hash, id);
         id
@@ -74,7 +74,10 @@ impl StringArena {
         let dynamic = &self.dynamic;
         self.literals.retain(|&hash, &mut id| {
             Self::raw(id).is_some_and(|r| {
-                dynamic.is_clean(r) && dynamic.get_raw(r).is_some_and(|d| d.hash == hash)
+                dynamic.is_clean(r)
+                    && dynamic
+                        .get_raw(r)
+                        .is_some_and(|d| d.known_hash_raw() == hash)
             })
         });
     }
@@ -85,7 +88,7 @@ impl StringArena {
         self.literals.retain(|&hash, &mut id| {
             Self::raw(id)
                 .and_then(|raw| dynamic.get_raw(raw))
-                .is_some_and(|data| data.hash == hash)
+                .is_some_and(|data| data.known_hash_raw() == hash)
         });
     }
 
@@ -93,7 +96,7 @@ impl StringArena {
     /// one, because their ids are fixed, so those stand in for it.
     #[inline(always)]
     pub(crate) fn known_hash(&self, id: StringId) -> u32 {
-        self.get(id).map_or(id.0, |data| data.hash)
+        self.get(id).map_or(id.0, JsStringData::known_hash_raw)
     }
 
     /// Whether two dynamic strings are known to differ without reading them. Names of the same
@@ -101,7 +104,7 @@ impl StringArena {
     #[cfg(test)]
     #[inline]
     pub(super) fn hashes_differ(&self, left: StringId, right: StringId) -> bool {
-        let hash = |id| self.get(id).map_or(0, |data| data.hash);
+        let hash = |id| self.get(id).map_or(0, |data| data.stored_hash());
         let (left, right) = (hash(left), hash(right));
         left != right && left != 0 && right != 0
     }
@@ -125,9 +128,19 @@ mod tests {
             let known = arena.known_hash(first);
             assert_ne!(known, 0);
             let copy = arena.intern_str(text);
-            assert_eq!(arena.known_hash(copy), 0);
+            let expected = if text.is_ascii() && text.len() <= crate::string::SHORT_ASCII {
+                known
+            } else {
+                0
+            };
+            assert_eq!(arena.known_hash(copy), expected);
             assert_eq!(arena.hash_of(copy), known);
         }
+        let long = arena.literal(&units("IdentifierLonger"));
+        let long_copy = arena.intern_str("IdentifierLonger");
+        assert_ne!(arena.known_hash(long), 0);
+        assert_eq!(arena.known_hash(long_copy), 0);
+        assert_eq!(arena.hash_of(long_copy), arena.known_hash(long));
     }
 
     #[test]
@@ -169,9 +182,9 @@ mod tests {
     #[test]
     fn hashes_only_decide_when_both_are_known() {
         let mut arena = StringArena::new();
-        let left = arena.literal(&units("left"));
-        let same = arena.intern_str("left");
-        let other = arena.literal(&units("lift"));
+        let left = arena.literal(&units("left_side_text"));
+        let same = arena.intern_str("left_side_text");
+        let other = arena.literal(&units("lift_side_text"));
         assert!(arena.hashes_differ(left, other));
         assert!(!arena.hashes_differ(left, same));
         assert!(arena.same_text(left, same) && !arena.same_text(same, other));

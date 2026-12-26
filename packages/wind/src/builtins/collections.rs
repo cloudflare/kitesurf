@@ -18,8 +18,8 @@ pub(crate) mod weak;
 mod weak_tests;
 
 pub use finalization::run_finalization_cleanup_jobs;
-#[cfg(feature = "intl")]
 pub(crate) use iterable_fast::array_fast_path_ok;
+pub(crate) use iterable_fast::string_fast_path_ok;
 pub(crate) use weak::for_each_iterable;
 
 use crate::atom::Atom;
@@ -56,7 +56,7 @@ fn alloc_map_instance(vm: &mut Vm, proto: ObjectId) -> Value {
 }
 
 fn alloc_set_instance(vm: &mut Vm, proto: ObjectId, data: SetData) -> Value {
-    if data.len() == 0 && data.entries().is_empty() {
+    if data.is_empty() && data.entries().is_empty() {
         return weak::alloc_payload_object(vm, ObjectKind::Set, proto, 0);
     }
     let raw = vm.heap.sets.alloc_raw(data);
@@ -258,12 +258,12 @@ fn create_iterator(vm: &mut Vm, target: Value, kind: u32) -> Value {
     Value::from_object(id)
 }
 
-fn map_keys(vm: &mut Vm, _h: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
+pub(crate) fn map_keys(vm: &mut Vm, _h: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
     this_payload(vm, this, ObjectKind::Map, "Map.prototype.keys")?;
     Ok(create_iterator(vm, this, MAP_KEYS))
 }
 
-fn map_values(vm: &mut Vm, _h: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
+pub(crate) fn map_values(vm: &mut Vm, _h: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
     this_payload(vm, this, ObjectKind::Map, "Map.prototype.values")?;
     Ok(create_iterator(vm, this, MAP_VALUES))
 }
@@ -278,7 +278,7 @@ fn set_values(vm: &mut Vm, _h: Host<'_>, this: Value, _a: &[Value]) -> R<Value> 
     Ok(create_iterator(vm, this, SET_VALUES))
 }
 
-fn set_entries(vm: &mut Vm, _h: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
+pub(crate) fn set_entries(vm: &mut Vm, _h: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
     this_payload(vm, this, ObjectKind::Set, "Set.prototype.entries")?;
     Ok(create_iterator(vm, this, SET_ENTRIES))
 }
@@ -577,6 +577,7 @@ fn install_all(vm: &mut Vm) {
         let proto_value = Value::from_object(proto);
         if index == 0 {
             vm.intrinsics.map_proto = Some(proto);
+            vm.intrinsics.map_ctor = ctor_value.as_object();
             vm.intrinsics.map_iterator = ids;
             vm.intrinsics.map_entries = crate::builtins::object::own_entry(vm, proto, symbol)
                 .and_then(|entry| entry.value.as_object());
@@ -585,7 +586,10 @@ fn install_all(vm: &mut Vm) {
             method(vm, &mut host, ctor_value, "groupBy", map_group_by);
         } else {
             vm.intrinsics.set_proto = Some(proto);
+            vm.intrinsics.set_ctor = ctor_value.as_object();
             vm.intrinsics.set_iterator = ids;
+            vm.intrinsics.set_values = crate::builtins::object::own_entry(vm, proto, symbol)
+                .and_then(|entry| entry.value.as_object());
         }
     }
     weak::install(vm, &mut host);

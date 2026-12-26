@@ -12,13 +12,13 @@ mod constants;
 pub use constants::ConstArray;
 pub(crate) use constants::{CONST_ARRAY_MIN_LEN, pack_const_array};
 mod cold;
-pub(crate) use cold::ChunkCold;
+pub(crate) use cold::*;
 mod source_text;
 pub use source_text::{SourceText, source_text_from_str, source_text_from_string};
 pub(crate) use source_text::WeakSourceText;
 mod spans;
 pub use spans::SpanTable;
-pub(crate) use spans::Checkpoint;
+pub(crate) use spans::{Checkpoint, SpanWriter};
 
 pub use known_error::KnownError;
 pub(crate) use known_error::{
@@ -332,6 +332,10 @@ impl ExtOp {
             89 => Self::MulMod,
             90 => Self::AppendLocal,
             91 => Self::SealTail,
+            92 => Self::AsyncIterOpen,
+            93 => Self::AsyncIterStep,
+            94 => Self::UnpackArray,
+            95 => Self::DefineClass,
             _ => return None,
         })
     }
@@ -521,8 +525,15 @@ pub enum ExtOp {
     MulMod = 89,
     AppendLocal = 90,
     SealTail = 91,
+    AsyncIterOpen = 92,
+    AsyncIterStep = 93,
+    UnpackArray = 94,
+    DefineClass = 95,
 }
 
+/// High-byte flag on `ExtOp::IterStep` when `target` is a 1-word `JmpIfTrue` on `exhausted`.
+/// Producing an item jumps one word further, skipping the redundant done check in `for-of`.
+pub(crate) const ITER_STEP_SKIP_DONE: u32 = 1 << 24;
 /// High byte of `ExtOp::RestParams` when the function only reads `rest.length`.
 /// `loop_ops::run` writes `argc - leading` without reserving extra slots.
 pub(crate) const REST_LENGTH_ONLY: u8 = 0xFF;
@@ -549,6 +560,10 @@ pub(crate) const PRIM_STRICT_NULLISH: u16 = 7;
 /// ask for the type of a value to test it, and need no string for that.
 pub(crate) const PRIM_TYPE: u16 = 8;
 pub(crate) const PRIM_TYPE_LAST: u16 = PRIM_TYPE + 7;
+
+/// Second word of `Opcode::Switch` when its eight jumps are indexed directly by `typeof`.
+/// Constant-table starts are indices into `consts`, so `u32::MAX` never collides with them.
+pub(crate) const TYPEOF_SWITCH_TABLE: u32 = u32::MAX;
 
 /// Immediate operand tags for `Opcode::LoadPrim`.
 #[repr(u16)]
@@ -667,6 +682,12 @@ impl ChunkFlags {
     pub const HAS_RUN: u16 = 1 << 8;
     /// Concise method or accessor: non-constructible and no own prototype.
     pub const METHOD: u16 = 1 << 9;
+    pub(crate) const SCAN_VALID: u16 = 1 << 10;
+    pub(crate) const SCAN_NEW_TARGET: u16 = 1 << 11;
+    pub(crate) const SCAN_AWAIT: u16 = 1 << 12;
+    pub(crate) const SCAN_EXTRA_ARGS: u16 = 1 << 13;
+    pub(crate) const SCAN_MASK: u16 =
+        Self::SCAN_VALID | Self::SCAN_NEW_TARGET | Self::SCAN_AWAIT | Self::SCAN_EXTRA_ARGS;
     /// Made by `bind`, or the parameters of a generator. Neither is code that a call can run.
     /// The two never meet, so they share the bit.
     pub(crate) const BOUND: u16 = 1 << 15;
@@ -700,20 +721,13 @@ pub struct ChunkBody {
     pub(crate) cold: Option<Box<ChunkCold>>,
     pub expected_slots: u8,
     pub ctor_samples: u8,
+    pub(crate) source_id: u16,
 }
 
 #[cfg(target_pointer_width = "32")]
 const _: () = assert!(core::mem::size_of::<ChunkBody>() == 104);
 
 impl ChunkBody {
-    pub(crate) fn referenced_atoms(&self) -> impl Iterator<Item = Atom> + '_ {
-        [self.name, self.inferred_name]
-            .into_iter()
-            .chain(self.atoms().iter().copied())
-            .chain(self.ic_atoms.iter().copied())
-            .chain(self.ics.iter().map(|ic| ic.atom))
-    }
-
     /// The entry in the lazy store that this stub stands for.
     /// Once the function is compiled, nothing in the chunk refers to the entry.
     pub(crate) fn lazy_id(&self) -> Option<u32> {
@@ -780,6 +794,7 @@ impl Default for ChunkBody {
             cold: None,
             expected_slots: 0,
             ctor_samples: 0,
+            source_id: 0,
         }
     }
 }
@@ -800,6 +815,8 @@ pub struct SwappedChunk {
     pub(crate) inferred_name: Atom,
     pub(crate) length: u16,
     pub(crate) flags: u16,
+    pub(crate) source_id: u32,
+    pub(crate) source_span: Span,
 }
 
 impl SwappedChunk {
@@ -816,6 +833,7 @@ impl SwappedChunk {
 pub enum ChunkStorage {
     Resident(Box<ChunkBody>),
     Swapped(Box<SwappedChunk>),
+    Lazy(u32),
     /// Nothing could run the code any more. The name stays while a stack trace mentions the
     /// chunk, and without a name the place in the table is free.
     Freed(Atom),
@@ -826,25 +844,11 @@ pub enum ChunkStorage {
 #[derive(Clone, Debug)]
 pub struct Chunk {
     pub(crate) entry: Entry,
-    /// All functions of a script share it.
-    /// A bundle has tens of thousands of them.
-    pub source_url: Option<std::sync::Arc<str>>,
-    /// The script and where the text of the function is in it. It stays when the body is
-    /// stored away.
-    pub text: Option<(SourceText, Span)>,
-    pub(crate) prologue: Option<Box<Prologue>>,
-    /// Whether this is engine code that was compiled after code of the page.
-    is_late_builtin: bool,
-    /// Marks a `new Function` chunk so `toString` inserts `anonymous` into its slice.
-    /// Keeping the flag here avoids defining any property on the closure at creation.
-    pub(crate) anonymous_source: bool,
-    /// Pressure rounds that still leave this chunk alone after it was restored.
-    pub(crate) spare_rounds: u8,
     pub storage: ChunkStorage,
 }
 
 #[cfg(target_pointer_width = "32")]
-const _: () = assert!(core::mem::size_of::<Chunk>() == 48);
+const _: () = assert!(core::mem::size_of::<Chunk>() == 16);
 
 /// Where the body of a generator starts after the code for its parameters, and the chunk with
 /// only that code, which the first call creates.
@@ -859,16 +863,13 @@ impl Chunk {
     pub fn resident(body: ChunkBody) -> Self {
         Self::with_storage(ChunkStorage::Resident(Box::new(body)))
     }
+    pub(crate) fn lazy(lazy_id: u32) -> Self {
+        Self::with_storage(ChunkStorage::Lazy(lazy_id))
+    }
 
     fn with_storage(storage: ChunkStorage) -> Self {
         Self {
             entry: Entry::default(),
-            source_url: None,
-            text: None,
-            prologue: None,
-            is_late_builtin: false,
-            anonymous_source: false,
-            spare_rounds: 0,
             storage,
         }
     }
@@ -878,7 +879,7 @@ impl Chunk {
     pub fn as_resident(&self) -> Option<&ChunkBody> {
         match &self.storage {
             ChunkStorage::Resident(body) => Some(body),
-            ChunkStorage::Swapped(_) | ChunkStorage::Freed(_) => None,
+            ChunkStorage::Lazy(_) | ChunkStorage::Swapped(_) | ChunkStorage::Freed(_) => None,
         }
     }
 
@@ -887,7 +888,7 @@ impl Chunk {
     pub fn as_resident_mut(&mut self) -> Option<&mut ChunkBody> {
         match &mut self.storage {
             ChunkStorage::Resident(body) => Some(body),
-            ChunkStorage::Swapped(_) | ChunkStorage::Freed(_) => None,
+            ChunkStorage::Lazy(_) | ChunkStorage::Swapped(_) | ChunkStorage::Freed(_) => None,
         }
     }
 
@@ -896,6 +897,7 @@ impl Chunk {
         match &self.storage {
             ChunkStorage::Resident(body) => body.name,
             ChunkStorage::Swapped(meta) => meta.name,
+            ChunkStorage::Lazy(_) => Atom::INVALID,
             ChunkStorage::Freed(name) => *name,
         }
     }
@@ -911,6 +913,7 @@ impl Chunk {
                     meta.name
                 }
             }
+            ChunkStorage::Lazy(_) => Atom::INVALID,
             ChunkStorage::Freed(name) => *name,
         }
     }
@@ -920,7 +923,7 @@ impl Chunk {
         match &self.storage {
             ChunkStorage::Resident(body) => body.length,
             ChunkStorage::Swapped(meta) => meta.length,
-            ChunkStorage::Freed(_) => 0,
+            ChunkStorage::Lazy(_) | ChunkStorage::Freed(_) => 0,
         }
     }
 
@@ -929,7 +932,7 @@ impl Chunk {
         match &self.storage {
             ChunkStorage::Resident(body) => Some(body.flags),
             ChunkStorage::Swapped(meta) => Some(ChunkFlags(meta.flags)),
-            ChunkStorage::Freed(_) => None,
+            ChunkStorage::Lazy(_) | ChunkStorage::Freed(_) => None,
         }
     }
 
@@ -939,20 +942,16 @@ impl Chunk {
         match &self.storage {
             ChunkStorage::Resident(body) => &body.consts,
             ChunkStorage::Swapped(meta) => &meta.roots,
-            ChunkStorage::Freed(_) => &[],
+            ChunkStorage::Lazy(_) | ChunkStorage::Freed(_) => &[],
         }
     }
 
-    /// The chunks that this one can start or create functions of. They do not know it in turn,
-    /// so a function outlives the script that created it.
-    pub(crate) fn parts(&self) -> impl Iterator<Item = ChunkId> + '_ {
-        let children: &[ChunkId] = match &self.storage {
+    pub(crate) fn child_chunks(&self) -> &[ChunkId] {
+        match &self.storage {
             ChunkStorage::Resident(body) => body.child_chunks(),
             ChunkStorage::Swapped(meta) => &meta.children,
-            ChunkStorage::Freed(_) => &[],
-        };
-        let prologue = self.prologue.as_deref().and_then(|prologue| prologue.chunk);
-        children.iter().copied().chain(prologue)
+            ChunkStorage::Lazy(_) | ChunkStorage::Freed(_) => &[],
+        }
     }
 
     /// Memory that this chunk's code owns, for callers outside this crate.
@@ -966,7 +965,7 @@ impl Chunk {
         match &self.storage {
             ChunkStorage::Resident(body) => body.bytes(),
             ChunkStorage::Swapped(meta) => meta.bytes(),
-            ChunkStorage::Freed(_) => 0,
+            ChunkStorage::Lazy(_) | ChunkStorage::Freed(_) => 0,
         }
     }
 }

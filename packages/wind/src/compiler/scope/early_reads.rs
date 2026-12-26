@@ -18,6 +18,7 @@ pub(crate) const TRACKED: usize = 64;
 /// The variables written so far, for code that nothing reaches. It keeps such code from
 /// counting where paths meet again.
 const UNREACHED: u64 = u64::MAX;
+const MAX_FLOW_DEPTH: u16 = 256;
 
 /// Returns the first `TRACKED` of `vars` that need an initial value, as one bit for each. The
 /// function must not contain `eval` or `with`, whose accesses to variables are not visible.
@@ -36,6 +37,7 @@ pub(crate) fn early_reads(arena: &AstArena, body: &[StmtId], vars: &[Atom]) -> u
         breaks: UNREACHED,
         continues: UNREACHED,
         far_continue: false,
+        depth: 0,
     };
     for &stmt in body {
         flow.stmt(stmt);
@@ -64,6 +66,7 @@ struct Flow<'a> {
     breaks: u64,
     continues: u64,
     far_continue: bool,
+    depth: u16,
 }
 
 impl AstVisitor for Flow<'_> {
@@ -160,10 +163,12 @@ impl Flow<'_> {
         if self.marks & mark(atom) == 0 {
             return 0;
         }
-        let vars = self.vars.iter().enumerate();
-        vars.fold(0, |bits, (index, &var)| {
-            bits | u64::from(var == atom) << index
-        })
+        for (index, &var) in self.vars.iter().enumerate() {
+            if var == atom {
+                return 1u64 << index;
+            }
+        }
+        0
     }
 
     /// Whether every variable has been written or needs its initial value anyway. The rest of the
@@ -236,11 +241,14 @@ impl Flow<'_> {
     /// Goes one level down, unless the code is nested too deeply for the stack. Every variable
     /// then gets its initial value, as if there were no analysis.
     fn deeper<T>(&mut self, follow: impl FnOnce(&mut Self) -> T) -> Option<T> {
-        let Ok(_guard) = crate::nesting::guard() else {
+        if self.depth >= MAX_FLOW_DEPTH {
             self.early = UNREACHED;
             return None;
-        };
-        Some(follow(self))
+        }
+        self.depth += 1;
+        let result = follow(self);
+        self.depth -= 1;
+        Some(result)
     }
 
     #[optimize(size)]
@@ -340,16 +348,61 @@ impl Flow<'_> {
     /// A function can run at any time after it exists, so it counts as if it read all its names
     /// right here. The parser has collected those, including the names of inner functions.
     fn closure(&mut self, func: FnId) {
+        let unresolved = !(self.early | self.written);
+        if unresolved == 0 {
+            return;
+        }
         let arena = self.arena;
         let node = &arena.functions[func.0 as usize];
-        for &name in arena.names(node.free_refs) {
-            self.read(name);
+        if node.lazy.has(LazyBits::NO_REFS) {
+            self.early |= !self.written;
+            return;
         }
-        self.maybe(|flow| {
-            for &param in arena.pat_items(node.params) {
-                flow.visit_pat(arena, param);
+        let refs = arena.names(node.free_refs);
+        if unresolved.is_power_of_two() {
+            let target = self.vars[unresolved.trailing_zeros() as usize];
+            if refs.contains(&target) {
+                self.early |= unresolved;
+                return;
             }
-        });
+        } else {
+            let mut active_marks = 0u64;
+            let mut rem = unresolved;
+            while rem != 0 {
+                let idx = rem.trailing_zeros() as usize;
+                rem &= rem - 1;
+                active_marks |= mark(self.vars[idx]);
+            }
+            let mut early = self.early;
+            let written = self.written;
+            for &name in refs {
+                if active_marks & mark(name) == 0 {
+                    continue;
+                }
+                let newly = self.bits_of(name) & !written;
+                if newly != 0 {
+                    early |= newly;
+                    if (early | written) == UNREACHED {
+                        break;
+                    }
+                }
+            }
+            self.early = early;
+        }
+        if self.is_settled() {
+            return;
+        }
+        let params = arena.pat_items(node.params);
+        if params
+            .iter()
+            .any(|&param| !matches!(arena.pat(param).kind, PatKind::Ident(_)))
+        {
+            self.maybe(|flow| {
+                for &param in params {
+                    flow.visit_pat(arena, param);
+                }
+            });
+        }
     }
 
     fn bind(&mut self, kind: VarKind, pat: PatId) {

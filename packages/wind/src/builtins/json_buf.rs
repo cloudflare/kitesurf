@@ -4,8 +4,12 @@
 
 use smallvec::SmallVec;
 
+use super::stringify::{DIGITS2, push_ascii_escape, push_control_escape};
+use super::{Ctx, scan_ascii_stop_ascii, short_ascii_clean};
+use crate::heap::{FLAG_CALLABLE, ObjHeader, ObjectKind};
 use crate::string::{StringArena, copy_slice_no_bulk, copy_up_to_8};
-use crate::value::StringId;
+use crate::value::{ObjectId, StringId, Value};
+use crate::vm::name_lists::JsonPlainLayout;
 
 const CHUNK_BYTES: usize = 512 * 1024;
 const INLINE_COPY_MAX: usize = 8;
@@ -41,6 +45,40 @@ impl JsonBuf {
         (self.wide.is_none() && self.chunks.is_none()).then_some(self.cur)
     }
 
+    #[inline(always)]
+    pub(super) fn is_wide(&self) -> bool {
+        self.wide.is_some()
+    }
+
+    #[inline(always)]
+    pub(super) fn ascii_room(&self) -> usize {
+        self.cur.len().saturating_sub(self.pos)
+    }
+
+    #[inline(always)]
+    pub(super) fn cur_and_pos(&mut self) -> (&mut [u8], usize) {
+        (&mut self.cur, self.pos)
+    }
+
+    #[inline(always)]
+    pub(super) fn set_pos(&mut self, pos: usize) {
+        self.pos = pos;
+    }
+
+    #[inline]
+    pub(super) fn ensure_ascii_room(&mut self, need: usize) -> Option<(&mut [u8], usize)> {
+        if self.is_wide() || need > CHUNK_BYTES {
+            return None;
+        }
+        if self.pos.saturating_add(need) > CHUNK_BYTES {
+            self.flush_chunk();
+        }
+        if self.ascii_room() < need {
+            self.reserve_cur(need);
+        }
+        (self.ascii_room() >= need).then_some((&mut self.cur, self.pos))
+    }
+
     // Unoptimized tests recurse 512 levels through JSON layout writes, so forcing inlining under
     // `debug_assertions` bloats their frames past the test stack limit.
     #[cfg_attr(not(debug_assertions), inline(always))]
@@ -61,17 +99,54 @@ impl JsonBuf {
         let start = self.pos;
         let end = start.saturating_add(bytes.len());
         if let Some(dst) = self.cur.get_mut(start..end) {
-            if bytes.len() <= INLINE_COPY_MAX {
-                copy_up_to_8(dst, bytes);
-            } else if bytes.len() <= NO_BULK_COPY_MAX {
-                copy_slice_no_bulk(dst, bytes);
-            } else {
-                dst.copy_from_slice(bytes);
-            }
+            copy_ascii_inline(dst, bytes);
             self.pos = end;
             return;
         }
         self.push_bytes_slow(bytes);
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub(super) fn push_quoted_ascii(&mut self, bytes: &[u8]) {
+        debug_assert!(bytes.is_ascii());
+        let start = self.pos;
+        let end = start.saturating_add(bytes.len() + 2);
+        if let Some(dst) = self.cur.get_mut(start..end) {
+            dst[0] = b'"';
+            copy_ascii_inline(&mut dst[1..1 + bytes.len()], bytes);
+            dst[1 + bytes.len()] = b'"';
+            self.pos = end;
+            return;
+        }
+        self.push_quoted_ascii_slow(bytes);
+    }
+
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub(super) fn push_quoted_short_words(&mut self, w0: u64, w1: u64, len: usize) {
+        let (cur, start) = self.cur_and_pos();
+        if let Some(dst) = cur.get_mut(start..start + 18) {
+            dst[0] = b'"';
+            dst[1..9].copy_from_slice(&w0.to_le_bytes());
+            if len > 8 {
+                dst[9..13].copy_from_slice(&(w1 as u32).to_le_bytes());
+            }
+            dst[1 + len] = b'"';
+            self.pos = start + len + 2;
+            return;
+        }
+        let mut bytes = [0u8; 12];
+        bytes[..8].copy_from_slice(&w0.to_le_bytes());
+        bytes[8..12].copy_from_slice(&(w1 as u32).to_le_bytes());
+        self.push_quoted_ascii_slow(&bytes[..len]);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_quoted_ascii_slow(&mut self, bytes: &[u8]) {
+        self.push_byte_slow(b'"');
+        self.push_bytes_slow(bytes);
+        self.push_byte_slow(b'"');
     }
 
     #[cfg_attr(not(debug_assertions), inline(always))]
@@ -238,9 +313,9 @@ impl JsonBuf {
             }
             return (join_balanced(strings, &ids), Vec::new());
         }
-        if self.pos <= 256 {
+        if self.pos <= 4096 && self.cur.capacity() <= 4096 {
             let id = if self.ascii {
-                strings.intern_ascii(&self.cur[..self.pos])
+                strings.intern_known_ascii(&self.cur[..self.pos])
             } else {
                 strings.intern_latin1(&self.cur[..self.pos])
             };
@@ -248,7 +323,7 @@ impl JsonBuf {
         }
         self.cur.truncate(self.pos);
         let id = if self.ascii {
-            strings.adopt_ascii(self.cur)
+            strings.adopt_latin1_chunk(self.cur, true)
         } else {
             strings.adopt_latin1(self.cur)
         };
@@ -275,6 +350,59 @@ impl JsonBuf {
     }
 }
 
+#[inline(always)]
+fn copy_ends<const N: usize>(dst: &mut [u8], src: &[u8]) {
+    if let (Some(s), Some(d)) = (src.first_chunk::<N>(), dst.first_chunk_mut::<N>()) {
+        *d = *s;
+    }
+    if let (Some(s), Some(d)) = (src.last_chunk::<N>(), dst.last_chunk_mut::<N>()) {
+        *d = *s;
+    }
+}
+
+#[inline(never)]
+fn copy_ascii_33_to_64(dst: &mut [u8], src: &[u8]) {
+    for (s, d) in src.chunks_exact(16).zip(dst.chunks_exact_mut(16)) {
+        d.copy_from_slice(s);
+    }
+    if let (Some(s), Some(d)) = (src.last_chunk::<16>(), dst.last_chunk_mut::<16>()) {
+        *d = *s;
+    }
+}
+
+#[inline(always)]
+fn copy_ascii_inline(dst: &mut [u8], src: &[u8]) {
+    let len = src.len();
+    if len == 0 {
+        return;
+    }
+    if len == 1 {
+        dst[0] = src[0];
+        return;
+    }
+    if len <= 4 {
+        copy_ends::<2>(dst, src);
+        return;
+    }
+    if len <= 8 {
+        copy_ends::<4>(dst, src);
+        return;
+    }
+    if len <= 16 {
+        copy_ends::<8>(dst, src);
+        return;
+    }
+    if len <= 32 {
+        copy_ends::<16>(dst, src);
+        return;
+    }
+    if len <= NO_BULK_COPY_MAX {
+        copy_ascii_33_to_64(dst, src);
+        return;
+    }
+    dst.copy_from_slice(src);
+}
+
 fn join_balanced(strings: &mut StringArena, ids: &[StringId]) -> StringId {
     match ids {
         [] => StringId::EMPTY,
@@ -288,10 +416,351 @@ fn join_balanced(strings: &mut StringArena, ids: &[StringId]) -> StringId {
     }
 }
 
+pub(super) const FRAC_EIGHTHS: [&[u8]; 8] = [
+    b"", b".125", b".25", b".375", b".5", b".625", b".75", b".875",
+];
+#[inline(always)]
+pub(super) fn copy_padded_key(
+    dst: &mut [u8],
+    pos: usize,
+    src: &[u8],
+    ks: usize,
+    kl: usize,
+) -> usize {
+    if kl <= 16 {
+        if let (Some(s), Some(d)) = (src.get(ks..ks + 16), dst.get_mut(pos..pos + 16)) {
+            d.copy_from_slice(s);
+            return pos + kl;
+        }
+    } else if kl <= 32
+        && let (Some(s), Some(d)) = (src.get(ks..ks + 32), dst.get_mut(pos..pos + 32))
+    {
+        d.copy_from_slice(s);
+        return pos + kl;
+    }
+    if let (Some(s), Some(d)) = (src.get(ks..ks + kl), dst.get_mut(pos..pos + kl)) {
+        d.copy_from_slice(s);
+    }
+    pos + kl
+}
+#[inline(always)]
+pub(super) fn write_i32_to_buf(dst: &mut [u8], pos: usize, value: i32) -> usize {
+    if (0..10).contains(&value) {
+        dst[pos] = b'0' + value as u8;
+        return pos + 1;
+    }
+    if (10..100).contains(&value) {
+        let i = (value as usize) * 2;
+        dst[pos] = DIGITS2[i];
+        dst[pos + 1] = DIGITS2[i + 1];
+        return pos + 2;
+    }
+    if (100..1000).contains(&value) {
+        let hi = (value / 100) as u8;
+        let r = (value % 100) as usize * 2;
+        dst[pos] = b'0' + hi;
+        dst[pos + 1] = DIGITS2[r];
+        dst[pos + 2] = DIGITS2[r + 1];
+        return pos + 3;
+    }
+    write_i32_rest_to_buf(dst, pos, value)
+}
+#[inline(never)]
+pub(super) fn write_i32_rest_to_buf(dst: &mut [u8], pos: usize, value: i32) -> usize {
+    let mut buf = [0u8; 12];
+    let neg = value < 0;
+    let mut n = value.unsigned_abs();
+    let mut at = 12;
+    while n >= 100 {
+        let r = (n % 100) as usize * 2;
+        at -= 2;
+        buf[at] = DIGITS2[r];
+        buf[at + 1] = DIGITS2[r + 1];
+        n /= 100;
+    }
+    if n >= 10 {
+        let r = n as usize * 2;
+        at -= 2;
+        buf[at] = DIGITS2[r];
+        buf[at + 1] = DIGITS2[r + 1];
+    } else {
+        at -= 1;
+        buf[at] = b'0' + n as u8;
+    }
+    if neg {
+        at -= 1;
+        buf[at] = b'-';
+    }
+    let len = 12 - at;
+    dst[pos..pos + len].copy_from_slice(&buf[at..]);
+    pos + len
+}
+#[inline(never)]
+pub(super) fn write_u64_to_buf(dst: &mut [u8], pos: usize, mut value: u64) -> usize {
+    let mut buf = [0u8; 20];
+    let mut at = 20;
+    while value >= 100 {
+        let r = (value % 100) as usize * 2;
+        at -= 2;
+        buf[at] = DIGITS2[r];
+        buf[at + 1] = DIGITS2[r + 1];
+        value /= 100;
+    }
+    if value >= 10 {
+        let r = value as usize * 2;
+        at -= 2;
+        buf[at] = DIGITS2[r];
+        buf[at + 1] = DIGITS2[r + 1];
+    } else {
+        at -= 1;
+        buf[at] = b'0' + value as u8;
+    }
+    let len = 20 - at;
+    dst[pos..pos + len].copy_from_slice(&buf[at..]);
+    pos + len
+}
+#[inline]
+pub(super) fn write_f64_to_buf(dst: &mut [u8], pos: usize, value: f64) -> usize {
+    if !value.is_finite() {
+        dst[pos..pos + 4].copy_from_slice(b"null");
+        return pos + 4;
+    }
+    if value == 0.0 {
+        dst[pos] = b'0';
+        return pos + 1;
+    }
+    let abs = value.abs();
+    if abs < 1_000_000_000.0 {
+        let scaled = value * 8.0;
+        if scaled == scaled.trunc() {
+            let mut at = pos;
+            if value.is_sign_negative() {
+                dst[at] = b'-';
+                at += 1;
+            }
+            let mag = scaled.abs() as u64;
+            at = write_i32_to_buf(dst, at, (mag >> 3) as i32);
+            let s = FRAC_EIGHTHS[(mag & 7) as usize];
+            if !s.is_empty() {
+                dst[at..at + s.len()].copy_from_slice(s);
+                at += s.len();
+            }
+            return at;
+        }
+    } else if abs < 9_007_199_254_740_992.0 && value == value.trunc() {
+        let mut at = pos;
+        if value.is_sign_negative() {
+            dst[at] = b'-';
+            at += 1;
+        }
+        return write_u64_to_buf(dst, at, abs as u64);
+    }
+    write_f64_ryu_to_buf(dst, pos, value)
+}
+#[inline(never)]
+fn write_f64_ryu_to_buf(dst: &mut [u8], pos: usize, value: f64) -> usize {
+    let mut b = ryu_js::Buffer::new();
+    let t = b.format_finite(value).as_bytes();
+    dst[pos..pos + t.len()].copy_from_slice(t);
+    pos + t.len()
+}
+#[inline(always)]
+pub(super) fn write_quoted_words_cur(
+    dst: &mut [u8],
+    pos: usize,
+    w0: u64,
+    w1: u64,
+    len: usize,
+) -> usize {
+    dst[pos] = b'"';
+    dst[pos + 1..pos + 9].copy_from_slice(&w0.to_le_bytes());
+    if len > 8 {
+        dst[pos + 9..pos + 13].copy_from_slice(&(w1 as u32).to_le_bytes());
+    }
+    dst[pos + 1 + len] = b'"';
+    pos + len + 2
+}
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub(super) fn write_ascii_json_fused(out: &mut JsonBuf, bytes: &[u8]) {
+    use core::arch::wasm32::{
+        i8x16_bitmask, i8x16_eq, u8x16_lt, u8x16_splat, u64x2, v128_any_true, v128_or,
+    };
+    let Some((dst, mut pos)) = out.ensure_ascii_room(bytes.len() + 2) else {
+        write_ascii_json_chunked(out, bytes);
+        return;
+    };
+    dst[pos] = b'"';
+    pos += 1;
+    let (s20, sq, sb) = (u8x16_splat(0x20), u8x16_splat(b'"'), u8x16_splat(b'\\'));
+    let mut offset = 0usize;
+    while offset + 16 <= bytes.len() {
+        let c = &bytes[offset..offset + 16];
+        let lo = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        let hi = u64::from_le_bytes([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]);
+        let v = u64x2(lo, hi);
+        let bad = v128_or(u8x16_lt(v, s20), v128_or(i8x16_eq(v, sq), i8x16_eq(v, sb)));
+        if v128_any_true(bad) {
+            let k = i8x16_bitmask(bad).trailing_zeros() as usize;
+            dst[pos..pos + k].copy_from_slice(&bytes[offset..offset + k]);
+            pos += k;
+            out.set_pos(pos);
+            finish_ascii_escaped(out, &bytes[offset + k..]);
+            return;
+        }
+        dst[pos..pos + 16].copy_from_slice(c);
+        pos += 16;
+        offset += 16;
+    }
+    while offset < bytes.len() {
+        let b = bytes[offset];
+        if b == b'"' || b == b'\\' || b < 0x20 {
+            out.set_pos(pos);
+            finish_ascii_escaped(out, &bytes[offset..]);
+            return;
+        }
+        dst[pos] = b;
+        pos += 1;
+        offset += 1;
+    }
+    dst[pos] = b'"';
+    out.set_pos(pos + 1);
+}
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+pub(super) fn write_ascii_json_fused(out: &mut JsonBuf, bytes: &[u8]) {
+    if scan_ascii_stop_ascii(bytes) == bytes.len() {
+        out.push_quoted_ascii(bytes);
+        return;
+    }
+    out.push_ascii_byte(b'"');
+    finish_ascii_escaped(out, bytes);
+}
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn write_ascii_json_chunked(out: &mut JsonBuf, bytes: &[u8]) {
+    out.push_ascii_byte(b'"');
+    push_ascii_body(out, bytes);
+    out.push_ascii_byte(b'"');
+}
+fn finish_ascii_escaped(out: &mut JsonBuf, bytes: &[u8]) {
+    push_ascii_body(out, bytes);
+    out.push_ascii_byte(b'"');
+}
+fn push_ascii_body(out: &mut JsonBuf, bytes: &[u8]) {
+    let mut index = 0;
+    while index < bytes.len() {
+        let run = scan_ascii_stop_ascii(&bytes[index..]);
+        if run > 0 {
+            out.push_ascii(&bytes[index..index + run]);
+            index += run;
+        }
+        if index >= bytes.len() {
+            break;
+        }
+        let b = bytes[index];
+        match b {
+            b'"' | b'\\' => push_ascii_escape(out, b),
+            0..=0x1F => push_control_escape(out, b),
+            _ => out.push_ascii_byte(b),
+        }
+        index += 1;
+    }
+}
+pub(super) fn is_plain_ordinary(h: &ObjHeader, op: Option<ObjectId>, opp: bool) -> bool {
+    h.kind == ObjectKind::Ordinary
+        && h.aux_u32 == 0
+        && (h.flags & FLAG_CALLABLE) == 0
+        && h.shape.is_dynamic()
+        && h.elements.is_none()
+        && h.proto == op
+        && opp
+}
+pub(super) fn rem_budget(layout: &JsonPlainLayout, next: usize, len: usize) -> usize {
+    let key = match layout.entries.get(next) {
+        Some(e) => layout.key_bytes_len as usize - e.0 as usize,
+        None => 0,
+    };
+    key + (len - next) * 24 + 32
+}
+
+#[inline(always)]
+pub(super) fn write_scalar_cur(
+    cur: &mut [u8],
+    pos: usize,
+    value: Value,
+    ctx: &Ctx<'_>,
+) -> Option<usize> {
+    if value.is_i32() {
+        return Some(write_i32_to_buf(cur, pos, value.as_i32_unchecked()));
+    }
+    if let Some(sid) = value.as_string() {
+        if !sid.is_gc_managed() {
+            if sid == StringId::EMPTY {
+                cur[pos] = b'"';
+                cur[pos + 1] = b'"';
+                return Some(pos + 2);
+            }
+            if sid.0 <= 128 {
+                let byte = (sid.0 - 1) as u8;
+                if byte >= 0x20 && byte != b'"' && byte != b'\\' {
+                    cur[pos] = b'"';
+                    cur[pos + 1] = byte;
+                    cur[pos + 2] = b'"';
+                    return Some(pos + 3);
+                }
+            }
+            return None;
+        }
+        if let Some(data) = ctx.heap.strings.get(sid)
+            && let Some((w0, w1, len)) = data.short_words()
+            && short_ascii_clean(w0, w1, len)
+        {
+            return Some(write_quoted_words_cur(cur, pos, w0, w1, usize::from(len)));
+        }
+        return None;
+    }
+    if value.is_f64() {
+        return Some(write_f64_to_buf(cur, pos, value.as_f64_unchecked()));
+    }
+    if let Some(flag) = value.as_bool() {
+        let t: &[u8] = if flag { b"true" } else { b"false" };
+        cur[pos..pos + t.len()].copy_from_slice(t);
+        return Some(pos + t.len());
+    }
+    if value.is_null() {
+        cur[pos..pos + 4].copy_from_slice(b"null");
+        return Some(pos + 4);
+    }
+    None
+}
+pub(super) fn inline_value_ok(value: Value, ctx: &Ctx<'_>) -> bool {
+    if value.is_i32()
+        || value.is_bool()
+        || value.is_null()
+        || value.is_undefined()
+        || value.is_symbol()
+    {
+        return true;
+    }
+    let Some(sid) = value.as_string() else {
+        return false;
+    };
+    if !sid.is_gc_managed() {
+        return sid == StringId::EMPTY
+            || (sid.0 <= 128 && {
+                let byte = (sid.0 - 1) as u8;
+                byte >= 0x20 && byte != b'"' && byte != b'\\'
+            });
+    }
+    ctx.heap
+        .strings
+        .get(sid)
+        .and_then(|d| d.short_words())
+        .is_some_and(|(w0, w1, len)| short_ascii_clean(w0, w1, len))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::string::StringKind;
+    use crate::string::JsStringData;
 
     #[test]
     fn direct_copy_lengths_and_scratch_reuse_preserve_ascii_and_latin1() {
@@ -341,25 +810,25 @@ mod tests {
             assert_eq!(arena.code_units(id), expected_units);
         }
 
-        let exact_256 = vec![b'k'; 256];
+        let exact_4096 = vec![b'k'; 4096];
         let mut buf = JsonBuf::from_scratch(scratch);
-        buf.push_ascii(&exact_256);
-        let (id256, scratch) = buf.finish(&mut arena);
-        assert_eq!(scratch.len(), 256);
-        assert!(arena.is_ascii(id256));
-        assert_eq!(arena.as_latin1(id256), Some(exact_256.as_slice()));
+        buf.push_ascii(&exact_4096);
+        let (id4096, scratch) = buf.finish(&mut arena);
+        assert_eq!(scratch.len(), 4096);
+        assert!(arena.is_ascii(id4096));
+        assert_eq!(arena.as_latin1(id4096), Some(exact_4096.as_slice()));
 
-        let over_256 = vec![b'm'; 257];
+        let over_4096 = vec![b'm'; 4097];
         let mut buf = JsonBuf::from_scratch(scratch);
-        buf.push_ascii(&over_256);
-        let (id257, empty) = buf.finish(&mut arena);
+        buf.push_ascii(&over_4096);
+        let (id4097, empty) = buf.finish(&mut arena);
         assert!(empty.is_empty());
-        assert!(arena.is_ascii(id257));
+        assert!(arena.is_ascii(id4097));
         assert!(matches!(
-            arena.get(id257).map(|data| &data.kind),
-            Some(StringKind::Ascii(_))
+            arena.get(id4097),
+            Some(JsStringData::Latin1 { .. })
         ));
-        assert_eq!(arena.as_latin1(id257), Some(over_256.as_slice()));
+        assert_eq!(arena.as_latin1(id4097), Some(over_4096.as_slice()));
 
         let mut reusable = JsonBuf::default();
         reusable.push_ascii(b"ok");
@@ -377,18 +846,14 @@ mod tests {
         assert!(empty.is_empty());
         assert!(arena.is_ascii(id));
         assert_eq!(arena.len(id), (CHUNK_BYTES + 10) as u32);
-        let Some(StringKind::Rope { left, right, .. }) =
-            arena.get(id).map(|data| &data.kind).cloned()
-        else {
+        let Some(JsStringData::Rope { left, right, .. }) = arena.get(id) else {
             panic!("expected chunked rope");
         };
+        let (left, right) = (*left, *right);
+        assert!(matches!(arena.get(left), Some(JsStringData::Latin1 { .. })));
         assert!(matches!(
-            arena.get(left).map(|data| &data.kind),
-            Some(StringKind::Latin1(_))
-        ));
-        assert!(matches!(
-            arena.get(right).map(|data| &data.kind),
-            Some(StringKind::Ascii(_))
+            arena.get(right),
+            Some(JsStringData::AsciiShort { .. } | JsStringData::AsciiLong { .. })
         ));
         let mut expected = vec![b'a'; CHUNK_BYTES];
         expected.extend_from_slice(&[b'b'; 10]);
@@ -401,11 +866,10 @@ mod tests {
         let (id, empty) = buf.finish(&mut arena);
         assert!(empty.is_empty());
         assert!(!arena.is_ascii(id));
-        let Some(StringKind::Rope { left, right, .. }) =
-            arena.get(id).map(|data| &data.kind).cloned()
-        else {
+        let Some(JsStringData::Rope { left, right, .. }) = arena.get(id) else {
             panic!("expected mixed chunked rope");
         };
+        let (left, right) = (*left, *right);
         assert!(arena.is_ascii(left));
         assert!(!arena.is_ascii(right));
         let units = arena.code_units(id);

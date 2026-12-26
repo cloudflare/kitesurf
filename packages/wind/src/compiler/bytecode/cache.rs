@@ -40,6 +40,14 @@ pub enum IcKind {
     /// A property inherited from `Number.prototype`. Every primitive number shares
     /// that prototype, so the lookup needs nothing beyond the name.
     NumberMember = 15,
+    /// A built-in shortcut inherited from an object's prototype, guarded by the global epoch.
+    ProtoShortcut = 16,
+    /// A built-in shortcut stored directly on a permanent static built-in object,
+    /// guarded by `proto_write_epoch` and the object id.
+    OwnShortcut = 17,
+    /// Getter-only own accessor stored directly in an ordinary shape slot.
+    /// `slot_or_pic` holds the slot offset, and `shape_getters` caches the resolved target.
+    OwnAccessor = 18,
 }
 
 impl IcKind {
@@ -63,6 +71,9 @@ impl IcKind {
             13 => Self::TypedLength,
             14 => Self::TransitionOverflow,
             15 => Self::NumberMember,
+            16 => Self::ProtoShortcut,
+            17 => Self::OwnShortcut,
+            18 => Self::OwnAccessor,
             _ => Self::Uninitialized,
         }
     }

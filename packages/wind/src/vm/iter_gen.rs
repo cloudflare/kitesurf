@@ -5,14 +5,12 @@
 //! Generator parameter-prologue execution, spread flattening, and array builders.
 
 use core::ops::Range;
-
 use smallvec::SmallVec;
-
 use super::*;
-use crate::builtins::array_ops::kind_from_values;
-use crate::error::JsError;
+use crate::builtins::array_ops::{kind_from_values, kind_from_values_owned};
+use crate::builtins::collections::{self, weak};
+use crate::error::{JsError, Span};
 use crate::compiler::bytecode::{ChunkBody, ChunkFlags, ExtOp, Opcode, Prologue, SpanTable, encode_abx};
-use crate::error::Span;
 use crate::shape::PropertyFlags;
 
 pub(super) const PROLOGUE_CHUNK_FLAG: u16 = 1 << 15;
@@ -38,7 +36,7 @@ fn range_error() -> JsError {
 }
 
 /// Reserves room for `added` values, failing as an array that is too long would.
-fn reserve_spread(out: &mut Vec<Value>, added: usize) -> Result<(), JsError> {
+pub(super) fn reserve_spread(out: &mut Vec<Value>, added: usize) -> Result<(), JsError> {
     let Some(total) = out.len().checked_add(added) else {
         return Err(range_error());
     };
@@ -58,7 +56,7 @@ pub(crate) fn charge_dense_spread(vm: &mut Vm, len: usize) -> Result<(), JsError
     Ok(())
 }
 
-fn push_rooted(vm: &mut Vm, out: &mut Vec<Value>, value: Value) {
+pub(super) fn push_rooted(vm: &mut Vm, out: &mut Vec<Value>, value: Value) {
     if value.is_gc_managed() {
         vm.root_temp(value);
     }
@@ -85,6 +83,24 @@ fn flatten_array(
 }
 
 fn flatten_string(vm: &mut Vm, id: StringId, out: &mut Vec<Value>) -> Result<(), JsError> {
+    if vm.heap.strings.is_ascii(id)
+        && let Some(crate::string::Text::Latin1(bytes)) = vm.heap.strings.text(id)
+    {
+        let len = bytes.len();
+        let work = u64::try_from(len)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(crate::vm::NATIVE_WORK_PER_STEP);
+        vm.charge_work(work)?;
+        reserve_spread(out, len)?;
+        if let Some(crate::string::Text::Latin1(bytes)) = vm.heap.strings.text(id) {
+            out.extend(
+                bytes
+                    .iter()
+                    .map(|&b| Value::from_string(crate::value::StringId(u32::from(b) + 1))),
+            );
+        }
+        return Ok(());
+    }
     let mut cursor = 0;
     while let Some((piece, next_cursor)) = vm.heap.strings.next_code_point(id, cursor) {
         vm.charge_work(crate::vm::NATIVE_WORK_PER_STEP)?;
@@ -95,6 +111,7 @@ fn flatten_string(vm: &mut Vm, id: StringId, out: &mut Vec<Value>) -> Result<(),
     Ok(())
 }
 
+#[rustfmt::skip]
 fn flatten_iterator(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -102,9 +119,11 @@ fn flatten_iterator(
     next: Value,
     out: &mut Vec<Value>,
 ) -> Result<(), JsError> {
-    vm.root_temp(iterator);
-    vm.root_temp(next);
+    vm.root_temp(iterator); vm.root_temp(next);
     let generator = resume::original(vm, iterator, next);
+    if generator.is_none() && crate::vm::collect_js_iterator(vm, host, iterator, next, out)? {
+        return Ok(());
+    }
     loop {
         if let Some(generator) = generator
             && resume::collect(vm, host, generator, out)?
@@ -118,9 +137,7 @@ fn flatten_iterator(
                 (!done).then_some(item)
             }
         };
-        let Some(item) = item else {
-            return Ok(());
-        };
+        let Some(item) = item else { return Ok(()); };
         vm.charge_work(crate::vm::NATIVE_WORK_PER_STEP)?;
         reserve_spread(out, 1)?;
         push_rooted(vm, out, item);
@@ -169,6 +186,414 @@ fn flatten_values(
     outcome
 }
 
+/// Whether nothing has changed how `id` iterates as a `Set`.
+/// Requires untouched `Set.prototype[Symbol.iterator]`, `SetIterator.next`, and no `return`.
+pub(crate) fn is_plain_set(vm: &mut Vm, id: ObjectId) -> bool {
+    let header = vm.heap.header(id);
+    header.kind == ObjectKind::Set
+        && header.proto == vm.intrinsics.set_proto
+        && (header.shape == ShapeId::EMPTY
+            || crate::builtins::object::own_entry(vm, id, iterator_atom()).is_none())
+        && builtin::set_is_intact(vm)
+}
+
+/// Roots what a source appended from `start`, for a later source that may remove the
+/// array or table they came from.
+fn root_appended(vm: &mut Vm, out: &[Value], start: usize, root_items: bool) {
+    for &item in out[start..].iter().filter(|_| root_items) {
+        if item.is_gc_managed() {
+            vm.root_temp(item);
+        }
+    }
+}
+
+fn flatten_plain_set(
+    vm: &mut Vm,
+    id: ObjectId,
+    root_items: bool,
+    out: &mut Vec<Value>,
+) -> Result<(), JsError> {
+    let payload = vm.heap.header(id).payload as u32;
+    let Some(table) = vm.heap.sets.get_raw(payload) else {
+        return Ok(());
+    };
+    let added = table.len();
+    if added == 0 {
+        return Ok(());
+    }
+    let start = out.len();
+    reserve_spread(out, added)?;
+    let entries = table.entries();
+    if added == entries.len() {
+        out.extend_from_slice(entries);
+    } else {
+        out.extend(entries.iter().copied().filter(|value| !value.is_empty()));
+    }
+    charge_dense_spread(vm, added)?;
+    root_appended(vm, out, start, root_items);
+    Ok(())
+}
+
+/// Whether nothing has changed how `id` iterates as a `Map`: the checks a plain `Set` gets.
+pub(crate) fn is_plain_map(vm: &mut Vm, id: ObjectId) -> bool {
+    let header = vm.heap.header(id);
+    header.kind == ObjectKind::Map
+        && header.proto == vm.intrinsics.map_proto
+        && (header.shape == ShapeId::EMPTY
+            || crate::builtins::object::own_entry(vm, id, iterator_atom()).is_none())
+        && builtin::map_is_intact(vm)
+}
+
+/// The map, entry kind and position of a `Map` iterator that no page has changed.
+#[rustfmt::skip]
+fn plain_map_iterator(vm: &mut Vm, id: ObjectId) -> Option<(ObjectId, u32, u64)> {
+    let header = vm.heap.header(id);
+    let kind = header.aux_u32;
+    if header.kind != ObjectKind::Ordinary || header.shape != ShapeId::DICT
+        || header.proto != vm.intrinsics.map_iterator.proto
+        || !(weak::MAP_KEYS..=weak::MAP_ENTRIES).contains(&kind)
+        || !builtin::map_iter_self_intact(vm)
+        || !vm.heap.dicts.get_raw(header.aux).is_some_and(|d| d.is_empty())
+    {
+        return None;
+    }
+    let target = vm.heap.inline_value(id, 0).as_object()?;
+    let position = vm.heap.inline_value(id, 1).as_f64()?;
+    is_plain_map(vm, target).then_some((target, kind, position as u64))
+}
+
+/// Appends what the rest of a plain `Map`, or a plain `Map` iterator, yields. Returns `false`
+/// when `id` is neither, leaving `out` as it was.
+#[rustfmt::skip]
+fn flatten_plain_map(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    id: ObjectId,
+    root_items: bool,
+    out: &mut Vec<Value>,
+) -> Result<bool, JsError> {
+    let (iterator, target, kind, start) = match plain_map_iterator(vm, id) {
+        Some((target, kind, cursor)) => (Some(id), target, kind, cursor),
+        None if is_plain_map(vm, id) => (None, id, weak::MAP_ENTRIES, 0),
+        None => return Ok(false),
+    };
+    let mut pairs: SmallVec<[(Value, Value); 8]> = SmallVec::new();
+    let mut cursor = start;
+    let payload = vm.heap.header(target).payload as u32;
+    if let Some(table) = vm.heap.maps.get_raw(payload) {
+        pairs.extend(core::iter::from_fn(|| table.next_live(&mut cursor)));
+    }
+    if pairs.len() >= LARGE_SPREAD_ELEMENTS as usize {
+        vm.safe_point(host);
+        let still_plain = match iterator {
+            Some(id) => plain_map_iterator(vm, id) == Some((target, kind, start)),
+            None => is_plain_map(vm, target),
+        };
+        if !still_plain { return Ok(false); }
+    }
+    if let Some(id) = iterator { vm.heap.set_inline_value(id, 1, Value::UNDEFINED); }
+    let added = pairs.len();
+    if added == 0 { return Ok(true); }
+    reserve_spread(out, added)?;
+    charge_dense_spread(vm, added)?;
+    let fresh = kind == weak::MAP_ENTRIES;
+    for (key, value) in pairs {
+        let item = if fresh { builtin::pair_array(vm, key, value) }
+            else if kind == weak::MAP_KEYS { key } else { value };
+        if fresh || root_items { push_rooted(vm, out, item); } else { out.push(item); }
+    }
+    Ok(true)
+}
+
+#[rustfmt::skip]
+fn plain_set_iterator(vm: &mut Vm, id: ObjectId) -> Option<(ObjectId, u32, Option<u64>)> {
+    let header = vm.heap.header(id);
+    let kind = header.aux_u32;
+    if header.kind != ObjectKind::Ordinary || header.shape != ShapeId::DICT
+        || header.proto != vm.intrinsics.set_iterator.proto
+        || !(weak::SET_VALUES..=weak::SET_ENTRIES).contains(&kind)
+        || !builtin::set_iter_self_intact(vm)
+        || !vm.heap.dicts.get_raw(header.aux).is_some_and(|d| d.is_empty())
+    {
+        return None;
+    }
+    let target = vm.heap.inline_value(id, 0).as_object()?;
+    let position = vm.heap.inline_value(id, 1).as_f64().map(|p| p as u64);
+    (vm.heap.kind_of(target) == ObjectKind::Set).then_some((target, kind, position))
+}
+
+#[rustfmt::skip]
+fn flatten_plain_set_iter(
+    vm: &mut Vm,
+    id: ObjectId,
+    root_items: bool,
+    out: &mut Vec<Value>,
+) -> Result<bool, JsError> {
+    let Some((target, kind, position)) = plain_set_iterator(vm, id) else { return Ok(false) };
+    let Some(mut cursor) = position else { return Ok(true) };
+    if kind == weak::SET_VALUES && cursor == 0 {
+        flatten_plain_set(vm, target, root_items, out)?;
+        vm.heap.set_inline_primitive(id, 1, Value::UNDEFINED);
+        return Ok(true);
+    }
+    let mut items: SmallVec<[Value; 8]> = SmallVec::new();
+    let payload = vm.heap.header(target).payload as u32;
+    if let Some(table) = vm.heap.sets.get_raw(payload) {
+        items.extend(core::iter::from_fn(|| table.next_live(&mut cursor)));
+    }
+    let fresh = kind == weak::SET_ENTRIES;
+    if fresh && items.len() >= LARGE_SPREAD_ELEMENTS as usize { return Ok(false); }
+    vm.heap.set_inline_primitive(id, 1, Value::UNDEFINED);
+    let added = items.len();
+    if added == 0 { return Ok(true); }
+    reserve_spread(out, added)?;
+    charge_dense_spread(vm, added)?;
+    for value in items {
+        let item = if fresh { builtin::pair_array(vm, value, value) } else { value };
+        if fresh || root_items { push_rooted(vm, out, item); } else { out.push(item); }
+    }
+    Ok(true)
+}
+
+/// The target, kind and position of an array iterator that no page has changed.
+fn plain_array_iterator(vm: &mut Vm, id: ObjectId) -> Option<(ObjectId, i32, i32)> {
+    let header = vm.heap.header(id);
+    let plain = Some(header.shape) == vm.intrinsics.array_iterator_shape
+        && header.proto == vm.intrinsics.array_iterator.proto
+        && builtin::array_iter_self_intact(vm);
+    if !plain {
+        return None;
+    }
+    let target = vm.heap.inline_value(id, 0).as_object()?;
+    let index = vm.heap.inline_value(id, 1).as_i32()?;
+    let kind = vm.heap.inline_value(id, 2).as_i32()?;
+    Some((target, kind, index))
+}
+
+/// The length of what an array iterator may still yield from `target`, when every index holds
+/// a dense element: a plain array, a typed array, or an array-like object such as `arguments`.
+fn iterator_target_len(vm: &mut Vm, target: ObjectId) -> Option<u32> {
+    if complete_elements(vm, target).is_some() {
+        return Some(crate::builtins::array_len(vm, target));
+    }
+    if let Some(len) = plain_typed_len(vm, target) {
+        return Some(len);
+    }
+    builtin::plain_array_like_len(vm, target)
+}
+
+/// The length of a typed array that still iterates the built-in way, when it can be read.
+pub(super) fn plain_typed_len(vm: &mut Vm, target: ObjectId) -> Option<u32> {
+    if !builtin::plain_typed_array(vm, target) {
+        return None;
+    }
+    let value = Value::from_object(target);
+    let len = crate::builtins::typed_array::view::iteration_length(vm, value);
+    let len = u32::try_from(len.ok().flatten()?).ok()?;
+    let readable = len == 0 || property::typed_array_get(vm, target, 0).is_some();
+    readable.then_some(len)
+}
+
+/// Appends what an untouched array iterator still yields and leaves it at its end.
+fn flatten_array_iterator(
+    vm: &mut Vm,
+    id: ObjectId,
+    target: ObjectId,
+    kind: i32,
+    index: i32,
+    root_items: bool,
+    out: &mut Vec<Value>,
+) -> Result<bool, JsError> {
+    let Some(len) = iterator_target_len(vm, target) else {
+        return Ok(false);
+    };
+    let first = (index.max(0) as u32).min(len) as usize;
+    let added = len as usize - first;
+    if kind == 2 && added >= LARGE_SPREAD_ELEMENTS as usize {
+        return Ok(false);
+    }
+    reserve_spread(out, added)?;
+    charge_dense_spread(vm, added)?;
+    if kind == 0 {
+        out.extend((first..len as usize).map(|i| Value::from_u32(i as u32)));
+    } else {
+        for i in first..len as usize {
+            let item = if vm.heap.kind_of(target) == ObjectKind::TypedArray {
+                property::typed_array_get(vm, target, i as u32).unwrap_or(Value::UNDEFINED)
+            } else {
+                vm.heap
+                    .elements_of(target)
+                    .and_then(|e| vm.heap.elements.get_elem(e, i as u32))
+                    .unwrap_or(Value::UNDEFINED)
+            };
+            let value = match kind {
+                1 => item,
+                _ => builtin::pair_array(vm, Value::from_u32(i as u32), item),
+            };
+            if kind == 2 || root_items || value.is_gc_managed() {
+                push_rooted(vm, out, value);
+            } else {
+                out.push(value);
+            }
+        }
+    }
+    // An exhausted array iterator drops its target, so growing the array later cannot resume it.
+    vm.heap.set_inline_primitive(id, 0, Value::UNDEFINED);
+    vm.heap
+        .set_inline_primitive(id, 1, Value::from_i32(len as i32));
+    Ok(true)
+}
+
+/// Appends what `source` yields as a built-in iterable whose protocol no page has changed.
+/// Returns `false` for anything else, leaving `out` as it was.
+fn flatten_plain(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    source: Value,
+    root_items: bool,
+    out: &mut Vec<Value>,
+) -> Result<bool, JsError> {
+    if let Some(id) = source.as_string() {
+        if !collections::string_fast_path_ok(vm) {
+            return Ok(false);
+        }
+        vm.heap.strings.flatten(id);
+        flatten_string(vm, id, out)?;
+        return Ok(true);
+    }
+    let Some(id) = source.as_object() else {
+        return Ok(false);
+    };
+    match vm.heap.header(id).kind {
+        ObjectKind::Array => {
+            if let Some(kind) = complete_elements(vm, id) {
+                let added = kind.len() as usize;
+                let start = out.len();
+                reserve_spread(out, added)?;
+                kind.append_to(out);
+                charge_dense_spread(vm, added)?;
+                root_appended(vm, out, start, root_items);
+                return Ok(true);
+            }
+            if !builtin::is_plain_array(vm, id) {
+                return Ok(false);
+            }
+            flatten_array(vm, host, source, id, out)?;
+            Ok(true)
+        }
+        ObjectKind::Set => {
+            if !is_plain_set(vm, id) {
+                return Ok(false);
+            }
+            flatten_plain_set(vm, id, root_items, out)?;
+            Ok(true)
+        }
+        ObjectKind::Map => flatten_plain_map(vm, host, id, root_items, out),
+        ObjectKind::TypedArray => super::resume::typed_array::flatten_plain_typed(vm, id, out),
+        ObjectKind::Ordinary => {
+            if let Some((target, kind, index)) = plain_array_iterator(vm, id) {
+                return flatten_array_iterator(vm, id, target, kind, index, root_items, out);
+            }
+            if flatten_plain_map(vm, host, id, root_items, out)?
+                || flatten_plain_set_iter(vm, id, root_items, out)?
+                || crate::builtins::regexp::flatten_match_all_iter(vm, host, id, out)?
+            {
+                return Ok(true);
+            }
+            let Some(len) = builtin::plain_array_like_len(vm, id) else {
+                return Ok(false);
+            };
+            let Some(elements) = vm.heap.elements_of(id) else {
+                return Ok(false);
+            };
+            let start = out.len();
+            reserve_spread(out, len as usize)?;
+            charge_dense_spread(vm, len as usize)?;
+            for i in 0..len {
+                let item = vm
+                    .heap
+                    .elements
+                    .get_elem(elements, i)
+                    .unwrap_or(Value::UNDEFINED);
+                out.push(item);
+            }
+            root_appended(vm, out, start, root_items);
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Copies a plain `Set` into a fresh dense array without an intermediate `Vec`. A table with
+/// removed entries leaves it to the `Vec` path. The caller keeps `id` rooted.
+fn clone_plain_set_array(vm: &mut Vm, id: ObjectId) -> Result<Option<Value>, JsError> {
+    let payload = vm.heap.header(id).payload as u32;
+    let len = {
+        let Some(table) = vm.heap.sets.get_raw(payload) else {
+            return Ok(Some(new_array(vm, ElementsKind::Empty)));
+        };
+        let entries = table.entries();
+        if table.len() != entries.len()
+            || entries.len() > crate::builtins::MAX_DENSE_ARRAY_LEN as usize
+        {
+            return Ok(None);
+        }
+        entries.len()
+    };
+    charge_dense_spread(vm, len)?;
+    let kind = match vm.heap.sets.get_raw(payload) {
+        Some(table) => kind_from_values(table.entries()),
+        None => ElementsKind::Empty,
+    };
+    Ok(Some(new_array(vm, kind)))
+}
+
+/// Collects what `source` yields as a built-in iterable into a fresh dense array, or `None`
+/// when a page changed how it iterates or `source` is anything else.
+#[rustfmt::skip]
+pub(crate) fn collect_plain(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    source: Value,
+) -> Result<Option<Value>, JsError> {
+    if let Some(id) = source.as_object() {
+        let header = vm.heap.header(id);
+        match header.kind {
+            ObjectKind::Set if is_plain_set(vm, id) => {
+                if let Some(array) = clone_plain_set_array(vm, id)? { return Ok(Some(array)); }
+            }
+            ObjectKind::Ordinary if header.shape == ShapeId::DICT => {
+                if let Some((target, weak::SET_VALUES, Some(0))) = plain_set_iterator(vm, id)
+                    && let Some(array) = clone_plain_set_array(vm, target)? {
+                    vm.heap.set_inline_primitive(id, 1, Value::UNDEFINED);
+                    return Ok(Some(array));
+                }
+                let rx_iter = crate::builtins::regexp::collect_match_all_iter(vm, host, id)?;
+                if rx_iter.is_some() { return Ok(rx_iter); }
+            }
+            ObjectKind::TypedArray => {
+                if let Some(array) = super::resume::typed_array::clone_plain_typed(vm, header)? {
+                    return Ok(Some(array));
+                }
+            }
+            ObjectKind::Generator => {
+                if let Some(next) = builtin::plain_generator_next(vm, id) {
+                    let root_base = vm.enter_roots();
+                    let mut items = Vec::new();
+                    let outcome = flatten_iterator(vm, host, source, next, &mut items)
+                        .map(|()| new_array(vm, kind_from_values_owned(items)));
+                    vm.exit_roots(root_base);
+                    return outcome.map(Some);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut items = Vec::new();
+    if !flatten_plain(vm, host, source, false, &mut items)? { return Ok(None); }
+    Ok(Some(new_array(vm, kind_from_values_owned(items))))
+}
+
 fn flatten_values_inner(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -176,29 +601,7 @@ fn flatten_values_inner(
 ) -> Result<Vec<Value>, JsError> {
     let mut out = Vec::new();
     for &value in values {
-        if let Some(id) = value.as_string() {
-            flatten_string(vm, id, &mut out)?;
-            continue;
-        }
-        let Some(id) = value.as_object() else {
-            return Err(known_error::value_not_iterable(vm, value));
-        };
-        if let Some(kind) = complete_elements(vm, id) {
-            let added = kind.len() as usize;
-            let start = out.len();
-            reserve_spread(&mut out, added)?;
-            kind.append_to(&mut out);
-            charge_dense_spread(vm, added)?;
-            // The iterator of a later value may remove these from the array.
-            // Until then the array keeps them alive.
-            for &item in out[start..].iter().filter(|_| values.len() > 1) {
-                if item.is_gc_managed() {
-                    vm.root_temp(item);
-                }
-            }
-        } else if builtin::is_plain_array(vm, id) {
-            flatten_array(vm, host, value, id, &mut out)?;
-        } else {
+        if !flatten_plain(vm, host, value, values.len() > 1, &mut out)? {
             let (iterator, next) = get_iterator(vm, host, value)?;
             flatten_iterator(vm, host, iterator, next, &mut out)?;
         }
@@ -259,6 +662,12 @@ pub(crate) fn array_from_spread(
             let kind = kind.clone();
             return Ok(new_array(vm, kind));
         }
+    }
+    if count == 1
+        && let Some(value) = vm.regs.get(base + usize::from(start)).copied()
+        && let Some(array) = collect_plain(vm, host, value)?
+    {
+        return Ok(array);
     }
     let values = spread_arguments(vm, host, base, start, count)?;
     Ok(array_from_values(vm, &values))
@@ -440,12 +849,13 @@ pub(crate) fn add_join_window(
 /// Where the body of a generator function starts, and the chunk for the code before it once a
 /// call has made that. `None` means that the code of the function is not in memory.
 pub(super) fn prologue_of(vm: &mut Vm, chunk: ChunkId) -> Option<Prologue> {
-    let entry = vm.chunks.get_mut(chunk)?;
-    if entry.prologue.is_none() {
-        let end = entry.as_resident()?.body_start();
-        entry.prologue = Some(Box::new(Prologue { end, chunk: None }));
+    if let Some(prologue) = vm.chunks.prologue(chunk) {
+        return Some(prologue);
     }
-    entry.prologue.as_deref().copied()
+    let end = vm.chunks.get(chunk)?.as_resident()?.body_start();
+    let prologue = Prologue { end, chunk: None };
+    vm.chunks.set_prologue(chunk, prologue);
+    Some(prologue)
 }
 
 fn build_prologue_chunk(
@@ -461,9 +871,11 @@ fn build_prologue_chunk(
     let end = prefix_end.min(body.code.len());
     let mut code = Vec::with_capacity(end + 3);
     code.extend_from_slice(&body.code[..end]);
-    code.push(encode_abx(Opcode::Ext, ExtOp::Yield as u8, 0));
-    code.push(0);
-    code.push(encode_abx(Opcode::Return, 0, 0));
+    code.extend_from_slice(&[
+        encode_abx(Opcode::Ext, ExtOp::Yield as u8, 0),
+        0,
+        encode_abx(Opcode::Return, 0, 0),
+    ]);
     let mut spans = body.spans.unpack();
     spans.resize(end, Span::default());
     spans.resize(end + 3, body.source_span);
@@ -476,7 +888,7 @@ fn build_prologue_chunk(
         span_index,
         0,
     );
-    let chunk = ChunkBody {
+    let mut chunk = ChunkBody {
         name: body.name,
         inferred_name: body.inferred_name,
         flags: ChunkFlags(body.flags.0 | PROLOGUE_CHUNK_FLAG),
@@ -494,12 +906,12 @@ fn build_prologue_chunk(
         cold,
         expected_slots: body.expected_slots,
         ctor_samples: body.ctor_samples,
+        source_id: 0,
     };
-    let text = vm.chunks.get(original).and_then(|entry| entry.text.clone());
+    chunk.set_class_defs(body.class_defs().into());
+    let sid = vm.chunks.source_id_of(original);
     let id = vm.chunks.push(chunk);
-    if let Some(entry) = vm.chunks.get_mut(id) {
-        entry.text = text;
-    }
+    vm.chunks.set_chunk_source_id(id, sid);
     Ok(id)
 }
 
@@ -514,12 +926,11 @@ pub(super) fn prologue_chunk(
         return Ok(chunk);
     }
     let built = build_prologue_chunk(vm, original, prologue.end as usize)?;
-    if let Some(entry) = vm.chunks.get_mut(original) {
-        entry.prologue = Some(Box::new(Prologue {
-            chunk: Some(built),
-            ..prologue
-        }));
-    }
+    let prologue = Prologue {
+        chunk: Some(built),
+        ..prologue
+    };
+    vm.chunks.set_prologue(original, prologue);
     Ok(built)
 }
 
@@ -579,110 +990,4 @@ fn run_prologue_frame_inner(
     }
     vm.handle_stack.truncate(handles_len);
     outcome
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn spread_respects_overridden_array_iterator() {
-        assert_eq!(
-            crate::eval_fresh(
-                "const a = [1, 2]; a[Symbol.iterator] = function*() { yield 9; }; [...a].join(',')"
-            )
-            .expect("own iterator"),
-            "9"
-        );
-        assert_eq!(
-            crate::eval_fresh("[...[1, 2]].join(',')").expect("dense array"),
-            "1,2"
-        );
-    }
-
-    #[test]
-    fn the_parameters_of_a_generator_are_read_at_the_call() {
-        for (head, args, expected) in [
-            ("{ a }", "null", "TypeError"),
-            ("[a]", "{}", "TypeError"),
-            ("{ a = x() }", "{}", "ReferenceError"),
-            ("[{ a }] = [null]", "", "TypeError"),
-            ("{ a } = null, b = log.push(1)", "", "TypeError"),
-            ("...[a = x()]", "", "ReferenceError"),
-            (
-                "a, { b = log.push(a) }, c = (() => a)()",
-                "7, {}",
-                "1;7,1,7",
-            ),
-            (
-                "[a, ...b], { c, ...d }",
-                "[1, 2, 3], { c: 4, e: 5 }",
-                "0;1,2,3,4,5",
-            ),
-        ] {
-            for kind in [
-                "function*",
-                "async function*",
-                "({ async *m",
-                "class { static *m",
-            ] {
-                let body = "{ if (0) yield; return [a, b, c, typeof d === 'object' ? d.e : d] }";
-                let (open, close) = match kind {
-                    "({ async *m" => ("({ async *m", "}).m"),
-                    "class { static *m" => ("(class { static *m", "}).m"),
-                    _ => (kind, ""),
-                };
-                let source = format!(
-                    "var log = [], b, c, d; const g = {open}({head}) {body}{close};
-                     let it; try {{ it = g({args}) }} catch (e) {{ log = e.name }}
-                     typeof log === 'string' ? log : log.length + ';'
-                         + ('next' in it && !g.toString().includes('async')
-                             ? it.next().value.flat().filter((x) => x !== undefined).join() : '')"
-                );
-                let result = crate::eval_fresh(&source).unwrap_or_else(|e| panic!("{source}: {e}"));
-                let expected = match kind.contains("async") {
-                    true => expected.split_inclusive(';').next().unwrap(),
-                    false => expected,
-                };
-                assert_eq!(result, expected, "{source}");
-            }
-        }
-    }
-
-    #[test]
-    fn an_endless_iterator_uses_up_the_fuel() {
-        let mut engine = crate::Engine::new().expect("engine");
-        engine.realm_mut().vm.reset_fuel(1_000);
-        let endless = "[...{ [Symbol.iterator]: () => ({ next: () => ({}) }) }]";
-        let error = engine.eval_script(endless).expect_err("endless");
-        assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
-    }
-
-    #[test]
-    fn spreading_a_large_sparse_array_runs_out_of_fuel() {
-        let mut engine = crate::Engine::new().expect("engine");
-        engine.realm_mut().vm.reset_fuel(1_000);
-        let source = "var a = []; a.length = 5000000; [...a].length";
-        let error = engine.eval_script(source).expect_err("sparse spread");
-        assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
-    }
-
-    #[test]
-    fn spreading_a_long_string_uses_up_the_fuel() {
-        let mut engine = crate::Engine::new().expect("engine");
-        engine.realm_mut().vm.reset_fuel(1_000);
-        let source = "[...'x'.repeat(5000)].length";
-        let error = engine.eval_script(source).expect_err("long string spread");
-        assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
-    }
-
-    #[test]
-    fn spread_reads_what_a_hole_inherits() {
-        let inherited =
-            "Array.prototype[1] = 'p'; const a = [0, , 2]; [...a, Math.max(...[1, , 3])].join()";
-        assert_eq!(crate::eval_fresh(inherited).as_deref(), Ok("0,p,2,NaN"));
-        let shrinks = "const a = [0, , 2, 3]; Object.defineProperty(Array.prototype, 1,
-            { get() { a.length = 3; return 'g' } }); [...a].join()";
-        assert_eq!(crate::eval_fresh(shrinks).as_deref(), Ok("0,g,2"));
-        let holes = "const seen = []; for (const x of [1, , 3]) seen.push(String(x)); seen.join()";
-        assert_eq!(crate::eval_fresh(holes).as_deref(), Ok("1,undefined,3"));
-    }
 }

@@ -12,7 +12,7 @@ mod collator;
 use crate::atom::Atom;
 use crate::builtins::object::{define_data, get_global, own_entry, set_function_meta};
 use crate::builtins::proxy::is_callable_value as is_callable;
-use crate::builtins::regexp::{match_text, replace_text, search_text, split_text};
+use crate::builtins::regexp::{match_all_text, match_text, replace_text, search_text, split_text};
 use crate::builtins::symbol::{
     SYMBOL_MATCH, SYMBOL_MATCH_ALL, SYMBOL_REPLACE, SYMBOL_SEARCH, SYMBOL_SPLIT,
 };
@@ -24,7 +24,7 @@ use crate::string::Text;
 use crate::value::{ShapeId, StringId, SymbolId, Value};
 use crate::vm::{NativeFnPtr, Vm};
 
-use super::replace::{Replacement, replace, replace_first};
+use super::replace::{Replacement, replace, replace_all_plain, replace_first};
 use super::string_ops;
 use super::{SYMBOL_ITERATOR, require_coercible};
 use crate::builtins::shared::{alloc_shared_array, alloc_shared_owner_empty, finish_split_array};
@@ -121,11 +121,15 @@ fn symbol_call(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], op: Sym
     };
     let receiver = require_coercible(this)?;
     let regexp = arg(args, 0);
-    if fast_match
-        && regexp.is_object()
-        && let Some(result) = match_text(vm, &mut *host, regexp, receiver)
-    {
-        return result;
+    if regexp.is_object() {
+        let fast = if fast_match {
+            match_text(vm, &mut *host, regexp, receiver)
+        } else {
+            match_all_text(vm, regexp, receiver)
+        };
+        if let Some(result) = fast {
+            return result;
+        }
     }
     with_roots(vm, |vm| {
         vm.root_temp(receiver);
@@ -282,10 +286,12 @@ fn do_replace(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], all: boo
         search.as_string(),
         replace_value.as_string(),
     ) {
-        if !all
-            && let Some((result, work)) =
-                replace_first(&mut vm.heap.strings, [input, pattern, template])
-        {
+        let fast = if all {
+            replace_all_plain(&mut vm.heap.strings, [input, pattern, template])
+        } else {
+            replace_first(&mut vm.heap.strings, [input, pattern, template])
+        };
+        if let Some((result, work)) = fast {
             vm.charge_work(work)?;
             return Ok(sv(result));
         }
@@ -487,6 +493,16 @@ fn split_strings_fast(vm: &mut Vm, input: StringId, sep: StringId, lim: u32) -> 
         return Ok(None);
     };
     vm.charge_work(u64::from(input_len) + 1)?;
+    Ok(Some(split_single_byte_inner(vm, input, sep, needle, lim)))
+}
+
+fn split_single_byte_inner(
+    vm: &mut Vm,
+    input: StringId,
+    sep: StringId,
+    needle: u8,
+    lim: u32,
+) -> Value {
     let share = mark_split_seen(vm, input, sep, lim);
     #[cfg(feature = "gc_zeal")]
     let root_base = {
@@ -503,13 +519,37 @@ fn split_strings_fast(vm: &mut Vm, input: StringId, sep: StringId, lim: u32) -> 
     }
     #[cfg(feature = "gc_zeal")]
     vm.exit_roots(root_base);
-    Ok(Some(array))
+    array
+}
+
+/// Serves cached splits and uncached single-byte ASCII splits directly from the call shortcut.
+/// Ropes, UTF-16 inputs, and multi-byte or non-ASCII separators return `Value::EMPTY`.
+#[inline(never)]
+pub(crate) fn split_shortcut_fast(vm: &mut Vm, input: StringId, sep: StringId, lim: u32) -> Value {
+    if let Some((owner, elements)) = find_split(vm, input, sep, lim) {
+        return alloc_shared_array(vm, owner, elements);
+    }
+    if sep.is_gc_managed() || sep.0 == 0 {
+        return Value::EMPTY;
+    }
+    let needle = (sep.0 - 1) as u8;
+    let Some(Text::Latin1(hay)) = vm.heap.strings.text(input) else {
+        return Value::EMPTY;
+    };
+    let hay_len = hay.len() as u32;
+    if vm.fuel != u64::MAX && !vm.try_charge_work(hay_len.saturating_add(1)) {
+        return Value::EMPTY;
+    }
+    if hay_len == 0 {
+        return finish_single_string_array(vm, input, sep, lim);
+    }
+    split_single_byte_inner(vm, input, sep, needle, lim)
 }
 
 /// Shared by `split_strings_fast` and `call_known_slot` so `wasm-opt` keeps it out of line.
 /// Returns `Value::EMPTY` on miss so callers avoid an `sret` shadow-stack frame.
 #[inline(never)]
-pub(crate) fn split_cached(vm: &mut Vm, input: StringId, sep: StringId, lim: u32) -> Value {
+fn split_cached(vm: &mut Vm, input: StringId, sep: StringId, lim: u32) -> Value {
     let Some((owner, elements)) = find_split(vm, input, sep, lim) else {
         return Value::EMPTY;
     };

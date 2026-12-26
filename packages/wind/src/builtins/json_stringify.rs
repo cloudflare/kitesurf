@@ -11,10 +11,9 @@ use super::buf::JsonBuf;
 use super::members::needs_lookup;
 use super::{Ctx, is_callable};
 use crate::atom::{Atom, AtomTable};
-use crate::builtins::number_ops::{INT_DIGITS, int_digits};
 use crate::error::JsError;
 use crate::heap::{ElementsKind, FLAG_CALLABLE, Heap, ObjHeader, ObjectKind};
-use crate::string::{StringKind, Text};
+use crate::string::{JsStringData, Text};
 use crate::value::{ObjectId, ShapeId, StringId, Value};
 use crate::vm::name_lists::{JSON_LAYOUTS, JsonLayoutEntry};
 use crate::vm::Vm;
@@ -30,29 +29,64 @@ pub(super) enum FastError {
     Error(JsError),
 }
 
-pub(super) enum Mode {
+pub(super) const DIGITS2: &[u8; 200] = b"\
+00010203040506070809\
+10111213141516171819\
+20212223242526272829\
+30313233343536373839\
+40414243444546474849\
+50515253545556575859\
+60616263646566676869\
+70717273747576777879\
+80818283848586878889\
+90919293949596979899";
+
+pub(super) struct AsciiIndent {
+    pub(super) gap_len: u8,
+    pub(super) buf: [u8; 64],
+}
+
+impl AsciiIndent {
+    pub(super) fn new(gap: &[u8]) -> Self {
+        let mut buf = [0u8; 64];
+        buf[0] = b',';
+        buf[1] = b'\n';
+        for index in 2..64 {
+            buf[index] = gap[(index - 2) % gap.len()];
+        }
+        Self {
+            gap_len: gap.len() as u8,
+            buf,
+        }
+    }
+}
+
+pub(super) enum Mode<'a> {
     Direct {
         object_proto: Option<ObjectId>,
         array_proto: Option<ObjectId>,
+        date_proto: Option<ObjectId>,
         object_proto_plain: bool,
         array_proto_plain: bool,
+        date_proto_plain: bool,
         other_plain_protos: SmallVec<[ObjectId; 8]>,
     },
+    Picked(&'a mut super::picked::PickedState<'a>),
     Raw,
 }
 
-impl Mode {
+impl Mode<'_> {
     pub(super) fn is_direct(&self) -> bool {
-        matches!(self, Self::Direct { .. })
+        matches!(self, Self::Direct { .. } | Self::Picked(_))
     }
 }
 
 pub(super) struct Serializer<'a> {
     pub(super) out: JsonBuf,
     pub(super) gap: &'a str,
-    stack: SmallVec<[ObjectId; 16]>,
-    pub(super) mode: Mode,
-    pub(super) layouts: Option<&'a mut [JsonLayoutEntry; JSON_LAYOUTS]>,
+    pub(super) indent: Option<&'a AsciiIndent>,
+    pub(super) stack: SmallVec<[ObjectId; 16]>,
+    pub(super) mode: Mode<'a>,
 }
 
 pub(crate) fn json_stringify_direct(
@@ -62,33 +96,42 @@ pub(crate) fn json_stringify_direct(
 ) -> Result<DirectResult, JsError> {
     let object_proto = vm.intrinsics.object_proto;
     let array_proto = vm.intrinsics.array_proto;
-    let (object_proto_plain, array_proto_plain) = if value.is_object() {
+    let date_proto = vm.intrinsics.date_proto;
+    let (object_proto_plain, array_proto_plain, date_proto_plain) = if value.is_object() {
         crate::vm::name_lists::json_plain_protos(vm)
     } else {
-        (true, true)
+        (true, true, true)
+    };
+    let indent_buf;
+    let indent = if !gap.is_empty() && gap.is_ascii() {
+        indent_buf = AsciiIndent::new(gap.as_bytes());
+        Some(&indent_buf)
+    } else {
+        None
     };
     let (heap, atoms, layouts, scratch) = vm.json_stringify_parts();
     let mut serializer = Serializer {
         out: JsonBuf::from_scratch(scratch),
         gap,
+        indent,
         stack: SmallVec::new(),
         mode: Mode::Direct {
             object_proto,
             array_proto,
+            date_proto,
             object_proto_plain,
             array_proto_plain,
+            date_proto_plain,
             other_plain_protos: SmallVec::new(),
         },
-        layouts: Some(layouts),
     };
     let result = {
         let ctx = Ctx {
             heap: &*heap,
             atoms: &*atoms,
         };
-        serializer.write_value(value, &ctx, 0)
+        serializer.write_root_direct(value, &ctx, layouts)
     };
-    serializer.layouts = None;
     let out = serializer.out;
     match result {
         Ok(true) => {
@@ -125,15 +168,23 @@ pub fn json_stringify_value(
     atoms: &AtomTable,
     space: Option<&str>,
 ) -> Result<Option<String>, JsError> {
+    let gap = space.unwrap_or("");
+    let indent_buf;
+    let indent = if !gap.is_empty() && gap.is_ascii() {
+        indent_buf = AsciiIndent::new(gap.as_bytes());
+        Some(&indent_buf)
+    } else {
+        None
+    };
     let mut serializer = Serializer {
         out: JsonBuf::default(),
-        gap: space.unwrap_or(""),
+        gap,
+        indent,
         stack: SmallVec::new(),
         mode: Mode::Raw,
-        layouts: None,
     };
     let ctx = Ctx { heap, atoms };
-    match serializer.write_value(value, &ctx, 0) {
+    match serializer.write_value(value, &ctx, 0, None) {
         Ok(true) => Ok(Some(serializer.out.into_lossy_string())),
         Ok(false) => Ok(None),
         Err(FastError::Error(error)) => Err(error),
@@ -142,23 +193,53 @@ pub fn json_stringify_value(
 }
 
 impl Serializer<'_> {
-    #[optimize(size)]
     pub(super) fn newline_indent(&mut self, depth: usize) {
         if self.gap.is_empty() {
             return;
         }
+        if let Some(ind) = self.indent {
+            let end = 2 + depth * usize::from(ind.gap_len);
+            if end <= ind.buf.len() {
+                self.out.push_ascii(&ind.buf[1..end]);
+                return;
+            }
+        }
+        self.newline_indent_slow(depth);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn newline_indent_slow(&mut self, depth: usize) {
         self.out.push_byte(b'\n');
         for _ in 0..depth {
             push_utf8(&mut self.out, self.gap);
         }
     }
 
-    #[optimize(size)]
     pub(super) fn write_member_separator(&mut self, first: bool, depth: usize) {
+        if self.gap.is_empty() {
+            if !first {
+                self.out.push_byte(b',');
+            }
+            return;
+        }
+        if let Some(ind) = self.indent {
+            let end = 2 + (depth + 1) * usize::from(ind.gap_len);
+            if end <= ind.buf.len() {
+                self.out.push_ascii(&ind.buf[usize::from(first)..end]);
+                return;
+            }
+        }
+        self.write_member_separator_slow(first, depth);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_member_separator_slow(&mut self, first: bool, depth: usize) {
         if !first {
             self.out.push_byte(b',');
         }
-        self.newline_indent(depth + 1);
+        self.newline_indent_slow(depth + 1);
     }
 
     #[optimize(size)]
@@ -169,11 +250,21 @@ impl Serializer<'_> {
         }
     }
 
+    #[inline(never)]
+    pub(super) fn write_date_iso(&mut self, t: f64) {
+        let mut buf = [0u8; 29];
+        match crate::builtins::date_math::format_iso_json_bytes(t, &mut buf) {
+            Some(len) => self.out.push_ascii(&buf[..len]),
+            None => self.out.push_ascii(b"null"),
+        }
+    }
+
     pub(super) fn write_value(
         &mut self,
         value: Value,
         ctx: &Ctx<'_>,
         depth: usize,
+        layouts: Option<&mut [JsonLayoutEntry; JSON_LAYOUTS]>,
     ) -> Result<bool, FastError> {
         crate::builtins::check_json_depth(depth).map_err(FastError::Error)?;
         if value.is_undefined() || value.is_symbol() {
@@ -208,44 +299,71 @@ impl Serializer<'_> {
             return self.bigint_error();
         }
         match value.as_object() {
-            Some(id) => self.write_object(id, ctx, depth),
+            Some(id) => self.write_object(id, ctx, depth, layouts),
             None => Ok(false),
         }
     }
 
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub(super) fn push_i32(&mut self, value: i32) {
         if (0..10).contains(&value) {
             self.out.push_ascii_byte(b'0' + value as u8);
             return;
         }
         if (10..100).contains(&value) {
-            let tens = b'0' + (value / 10) as u8;
-            let ones = b'0' + (value % 10) as u8;
-            self.out.push_ascii(&[tens, ones]);
+            let index = (value as usize) * 2;
+            self.out.push_ascii(&DIGITS2[index..index + 2]);
             return;
         }
-        self.push_i32_slow(value);
+        if (100..1000).contains(&value) {
+            let hi = (value / 100) as u8;
+            let rest = (value % 100) as usize * 2;
+            let bytes = [b'0' + hi, DIGITS2[rest], DIGITS2[rest + 1]];
+            self.out.push_ascii(&bytes);
+            return;
+        }
+        self.push_i32_rest(value);
     }
 
-    #[cold]
     #[inline(never)]
-    fn push_i32_slow(&mut self, value: i32) {
-        let mut buffer = [0u8; INT_DIGITS];
-        let digits = int_digits(value, 10, &mut buffer);
-        self.out.push_ascii(digits);
+    fn push_i32_rest(&mut self, value: i32) {
+        let mut buf = [0u8; 12];
+        let negative = value < 0;
+        let mut n = value.unsigned_abs();
+        let mut pos = buf.len();
+        while n >= 100 {
+            let rem = (n % 100) as usize * 2;
+            pos -= 2;
+            buf[pos] = DIGITS2[rem];
+            buf[pos + 1] = DIGITS2[rem + 1];
+            n /= 100;
+        }
+        if n >= 10 {
+            let rem = n as usize * 2;
+            pos -= 2;
+            buf[pos] = DIGITS2[rem];
+            buf[pos + 1] = DIGITS2[rem + 1];
+        } else {
+            pos -= 1;
+            buf[pos] = b'0' + n as u8;
+        }
+        if negative {
+            pos -= 1;
+            buf[pos] = b'-';
+        }
+        self.out.push_ascii(&buf[pos..]);
     }
 
     #[inline]
     pub(super) fn push_f64(&mut self, value: f64) {
-        if !value.is_finite() {
-            self.out.push_ascii(b"null");
-        } else if value == 0.0 {
-            self.out.push_ascii_byte(b'0');
-        } else {
-            let mut buffer = ryu_js::Buffer::new();
-            self.out.push_ascii(buffer.format_finite(value).as_bytes());
+        if let Some((cur, pos)) = self.out.ensure_ascii_room(24) {
+            let end = super::fast::write_f64_to_buf(cur, pos, value);
+            self.out.set_pos(end);
+            return;
         }
+        let mut buffer = [0u8; 32];
+        let end = super::fast::write_f64_to_buf(&mut buffer, 0, value);
+        self.out.push_ascii(&buffer[..end]);
     }
 
     #[optimize(size)]
@@ -263,14 +381,16 @@ impl Serializer<'_> {
         id: ObjectId,
         ctx: &Ctx<'_>,
         depth: usize,
+        layouts: Option<&mut [JsonLayoutEntry; JSON_LAYOUTS]>,
     ) -> Result<bool, FastError> {
         let header = ctx.heap.header(id);
-        self.write_object_with_header(id, &header, ctx, depth)
+        self.write_object_with_header(id, &header, ctx, depth, layouts)
     }
 
     #[rustfmt::skip]
     pub(super) fn write_object_with_header(
         &mut self, id: ObjectId, header: &ObjHeader, ctx: &Ctx<'_>, depth: usize,
+        layouts: Option<&mut [JsonLayoutEntry; JSON_LAYOUTS]>,
     ) -> Result<bool, FastError> {
         // write_layout calls this directly without re-entering write_value,
         // so the depth limit has to be enforced here as well.
@@ -279,27 +399,25 @@ impl Serializer<'_> {
             Mode::Direct {
                 object_proto, array_proto, object_proto_plain, array_proto_plain, ..
             } => Some((*object_proto, *array_proto, *object_proto_plain, *array_proto_plain)),
-            Mode::Raw => None,
+            Mode::Raw | Mode::Picked(_) => None,
         };
         if let Some((object_proto, array_proto, object_proto_plain, array_proto_plain)) = direct {
             let plain = header.kind == ObjectKind::Ordinary && header.aux_u32 == 0
                 && (header.flags & FLAG_CALLABLE) == 0 && header.shape.is_dynamic()
                 && header.elements.is_none() && header.proto == object_proto && object_proto_plain;
             if plain {
-                self.push_stack(id)?;
-                let result = self.write_cached_plain_object(id, header, ctx, depth);
-                self.stack.pop();
-                return result.map(|()| true);
+                self.write_cached_plain_object(id, header, ctx, depth, layouts)?;
+                return Ok(true);
             }
             if header.kind == ObjectKind::Array && header.shape == ShapeId::DENSE_ARRAY
                 && header.proto == array_proto && array_proto_plain {
                 self.push_stack(id)?;
-                let result = self.write_array(header, ctx, depth);
-                self.stack.pop();
+                let result = self.write_array(header, ctx, depth, layouts);
+                self.pop_stack();
                 return result.map(|()| true);
             }
         }
-        self.write_object_slow(id, header, ctx, depth)
+        self.write_object_slow(id, header, ctx, depth, layouts)
     }
 
     fn write_object_slow(
@@ -308,7 +426,26 @@ impl Serializer<'_> {
         header: &ObjHeader,
         ctx: &Ctx<'_>,
         depth: usize,
+        layouts: Option<&mut [JsonLayoutEntry; JSON_LAYOUTS]>,
     ) -> Result<bool, FastError> {
+        if header.kind == ObjectKind::Date && header.shape == ShapeId::EMPTY {
+            let date_ok = match &self.mode {
+                Mode::Direct {
+                    date_proto,
+                    date_proto_plain,
+                    ..
+                } => header.proto == *date_proto && *date_proto_plain,
+                Mode::Picked(state) => header.proto == state.date_proto && state.date_proto_plain,
+                Mode::Raw => false,
+            };
+            if date_ok {
+                self.write_date_iso(f64::from_bits(header.payload));
+                return Ok(true);
+            }
+        }
+        if matches!(&self.mode, Mode::Picked(_)) {
+            return self.write_picked_object_entry(id, header, ctx, depth);
+        }
         if self.mode.is_direct()
             && (is_exotic(header)
                 || is_raw_json_header(header)
@@ -334,43 +471,65 @@ impl Serializer<'_> {
         }
         self.push_stack(id)?;
         let result = if is_array {
-            self.write_array(header, ctx, depth)
+            self.write_array(header, ctx, depth, layouts)
         } else {
-            self.write_plain_object(id, header, ctx, depth)
+            self.write_plain_object(id, header, ctx, depth, layouts)
         };
-        self.stack.pop();
+        self.pop_stack();
         result.map(|()| true)
     }
 
-    fn push_stack(&mut self, id: ObjectId) -> Result<(), FastError> {
-        if self.stack.contains(&id) {
-            return Err(FastError::Error(super::type_error(
-                "Converting circular structure to JSON",
-            )));
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub(super) fn push_stack(&mut self, id: ObjectId) -> Result<(), FastError> {
+        if !self.stack.is_empty() && self.stack.contains(&id) {
+            return Err(circular_error());
         }
         self.stack.push(id);
         Ok(())
+    }
+
+    #[inline(always)]
+    pub(super) fn pop_stack(&mut self) {
+        self.stack.pop();
     }
 
     pub(super) fn is_plain_proto(&mut self, heap: &Heap, proto: Option<ObjectId>) -> bool {
         let Some(id) = proto else {
             return true;
         };
-        let Mode::Direct {
-            object_proto,
-            array_proto,
-            object_proto_plain,
-            array_proto_plain,
-            other_plain_protos,
-        } = &mut self.mode
-        else {
-            return true;
-        };
-        if Some(id) == *object_proto {
-            return *object_proto_plain;
+        let (object_proto, array_proto, object_proto_plain, array_proto_plain, other_plain_protos) =
+            match &mut self.mode {
+                Mode::Direct {
+                    object_proto,
+                    array_proto,
+                    object_proto_plain,
+                    array_proto_plain,
+                    other_plain_protos,
+                    ..
+                } => (
+                    *object_proto,
+                    *array_proto,
+                    *object_proto_plain,
+                    *array_proto_plain,
+                    other_plain_protos,
+                ),
+                Mode::Picked(state) => {
+                    let state = &mut **state;
+                    (
+                        state.object_proto,
+                        state.array_proto,
+                        state.object_proto_plain,
+                        state.array_proto_plain,
+                        &mut state.other_plain_protos,
+                    )
+                }
+                Mode::Raw => return true,
+            };
+        if Some(id) == object_proto {
+            return object_proto_plain;
         }
-        if Some(id) == *array_proto {
-            return *array_proto_plain;
+        if Some(id) == array_proto {
+            return array_proto_plain;
         }
         if other_plain_protos.contains(&id) {
             return true;
@@ -389,11 +548,12 @@ impl Serializer<'_> {
         true
     }
 
-    fn write_array(
+    pub(super) fn write_array(
         &mut self,
         header: &ObjHeader,
         ctx: &Ctx<'_>,
         depth: usize,
+        layouts: Option<&mut [JsonLayoutEntry; JSON_LAYOUTS]>,
     ) -> Result<(), FastError> {
         let kind = header.elements.and_then(|id| ctx.heap.elements.get(id));
         let Some(kind) = kind else {
@@ -417,16 +577,16 @@ impl Serializer<'_> {
                 self.write_f64_array(items, depth);
                 Ok(())
             }
-            ElementsKind::PackedValues(items) => self.write_value_array(items, ctx, depth),
+            ElementsKind::PackedValues(items) => self.write_value_array(items, ctx, depth, layouts),
             ElementsKind::InlineI32 { len, data } => {
                 let items = ElementsKind::inline_i32_slice(*len, data);
                 self.write_i32_array(items, depth);
                 Ok(())
             }
             ElementsKind::InlineValue(value) => {
-                self.write_value_array(core::slice::from_ref(value), ctx, depth)
+                self.write_value_array(core::slice::from_ref(value), ctx, depth, layouts)
             }
-            ElementsKind::Sparse(_) => self.write_sparse_array(kind, ctx, depth),
+            ElementsKind::Sparse(_) => self.write_sparse_array(kind, ctx, depth, layouts),
         }
     }
 
@@ -437,7 +597,24 @@ impl Serializer<'_> {
         self.newline_indent(depth + 1);
     }
 
-    fn write_i32_array(&mut self, items: &[i32], depth: usize) {
+    pub(super) fn write_i32_array(&mut self, items: &[i32], depth: usize) {
+        if self.gap.is_empty()
+            && items.len() <= 4096
+            && let Some((cur, mut pos)) = self.out.ensure_ascii_room(items.len() * 12 + 2)
+        {
+            cur[pos] = b'[';
+            pos += 1;
+            for (index, &item) in items.iter().enumerate() {
+                if index > 0 {
+                    cur[pos] = b',';
+                    pos += 1;
+                }
+                pos = super::fast::write_i32_to_buf(cur, pos, item);
+            }
+            cur[pos] = b']';
+            self.out.set_pos(pos + 1);
+            return;
+        }
         self.out.push_ascii_byte(b'[');
         if self.gap.is_empty() {
             for (index, &item) in items.iter().enumerate() {
@@ -456,7 +633,7 @@ impl Serializer<'_> {
         self.out.push_ascii_byte(b']');
     }
 
-    fn write_f64_array(&mut self, items: &[f64], depth: usize) {
+    pub(super) fn write_f64_array(&mut self, items: &[f64], depth: usize) {
         self.out.push_ascii_byte(b'[');
         if self.gap.is_empty() {
             for (index, &item) in items.iter().enumerate() {
@@ -480,9 +657,18 @@ impl Serializer<'_> {
         items: &[Value],
         ctx: &Ctx<'_>,
         depth: usize,
+        mut layouts: Option<&mut [JsonLayoutEntry; JSON_LAYOUTS]>,
     ) -> Result<(), FastError> {
         self.out.push_ascii_byte(b'[');
         let compact = self.gap.is_empty();
+        if compact
+            && self.mode.is_direct()
+            && let Some(arr) = layouts.as_deref_mut()
+        {
+            self.write_value_array_fast(items, ctx, depth, arr)?;
+            self.out.push_ascii_byte(b']');
+            return Ok(());
+        }
         for (index, &value) in items.iter().enumerate() {
             if compact {
                 if index > 0 {
@@ -498,7 +684,7 @@ impl Serializer<'_> {
                 self.out.push_ascii(b"null");
                 continue;
             }
-            if !self.write_value(value, ctx, depth + 1)? {
+            if !self.write_value(value, ctx, depth + 1, layouts.as_deref_mut())? {
                 self.out.push_ascii(b"null");
             }
         }
@@ -515,6 +701,7 @@ impl Serializer<'_> {
         kind: &ElementsKind,
         ctx: &Ctx<'_>,
         depth: usize,
+        mut layouts: Option<&mut [JsonLayoutEntry; JSON_LAYOUTS]>,
     ) -> Result<(), FastError> {
         if self.mode.is_direct() {
             return Err(FastError::Fallback);
@@ -525,7 +712,7 @@ impl Serializer<'_> {
             self.write_array_separator(index as usize, depth);
             let value = kind.get(index);
             if let Some(value) = value
-                && self.write_value(value, ctx, depth + 1)?
+                && self.write_value(value, ctx, depth + 1, layouts.as_deref_mut())?
             {
                 continue;
             }
@@ -537,8 +724,47 @@ impl Serializer<'_> {
     }
 }
 
+/// Appends a JSON string literal to `out` for ASCII strings, without a temporary buffer.
+pub(crate) fn push_json_string(out: &mut String, value: Value, heap: &Heap) -> bool {
+    let Some(id) = value.as_string() else {
+        return false;
+    };
+    let Some(Text::Latin1(bytes)) = heap.strings.text(id) else {
+        return false;
+    };
+    if !bytes.is_ascii() {
+        return false;
+    }
+    out.push('"');
+    for &byte in bytes {
+        match byte {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            0..=0x1F => {
+                let (escape, len) = control_escape(byte);
+                out.push_str(core::str::from_utf8(&escape[..len]).unwrap_or(""));
+            }
+            _ => out.push(char::from(byte)),
+        }
+    }
+    out.push('"');
+    true
+}
+
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(super) fn write_string(out: &mut JsonBuf, id: StringId, heap: &Heap) {
     if !id.is_gc_managed() {
+        if id == StringId::EMPTY {
+            out.push_ascii(b"\"\"");
+            return;
+        }
+        if id.0 <= 128 {
+            let byte = (id.0 - 1) as u8;
+            if byte >= 0x20 && byte != b'"' && byte != b'\\' {
+                out.push_ascii(&[b'"', byte, b'"']);
+                return;
+            }
+        }
         if let Some(Text::Latin1(bytes)) = heap.strings.text(id) {
             write_ascii_json(out, bytes);
         }
@@ -547,12 +773,32 @@ pub(super) fn write_string(out: &mut JsonBuf, id: StringId, heap: &Heap) {
     let Some(data) = heap.strings.get(id) else {
         return write_string_slow(out, id, heap);
     };
-    match &data.kind {
-        StringKind::Ascii(text) => write_ascii_json(out, text.as_bytes()),
-        StringKind::Latin1(bytes) => write_latin1_json(out, bytes),
-        StringKind::Utf16(units) => write_utf16_json(out, units),
+    if let Some((w0, w1, len)) = data.short_words()
+        && super::short_ascii_clean(w0, w1, len)
+    {
+        out.push_quoted_short_words(w0, w1, usize::from(len));
+        return;
+    }
+    match data {
+        data @ (JsStringData::AsciiShort { .. } | JsStringData::AsciiLong { .. }) => {
+            write_ascii_json(out, data.ascii_bytes().unwrap_or(&[]))
+        }
+        JsStringData::Latin1 { bytes, .. } => {
+            if data.is_ascii() {
+                write_ascii_json(out, bytes);
+            } else {
+                write_latin1_json(out, bytes);
+            }
+        }
+        JsStringData::Utf16 { units, .. } => write_utf16_json(out, units),
         _ => write_string_slow(out, id, heap),
     }
+}
+
+#[cold]
+#[inline(never)]
+fn circular_error() -> FastError {
+    FastError::Error(super::type_error("Converting circular structure to JSON"))
 }
 
 #[cold]
@@ -590,32 +836,7 @@ fn push_utf8(out: &mut JsonBuf, text: &str) {
 
 fn write_ascii_json(out: &mut JsonBuf, bytes: &[u8]) {
     debug_assert!(bytes.is_ascii());
-    if super::scan_ascii_stop::<false>(bytes) == bytes.len() {
-        out.push_ascii_byte(b'"');
-        out.push_ascii(bytes);
-        out.push_ascii_byte(b'"');
-        return;
-    }
-    out.push_ascii_byte(b'"');
-    let mut index = 0;
-    while index < bytes.len() {
-        let run = super::scan_ascii_stop::<false>(&bytes[index..]);
-        if run > 0 {
-            out.push_ascii(&bytes[index..index + run]);
-            index += run;
-        }
-        if index >= bytes.len() {
-            break;
-        }
-        let byte = bytes[index];
-        match byte {
-            b'"' | b'\\' => push_ascii_escape(out, byte),
-            0..=0x1F => push_control_escape(out, byte),
-            _ => out.push_ascii_byte(byte),
-        }
-        index += 1;
-    }
-    out.push_ascii_byte(b'"');
+    super::fast::write_ascii_json_fused(out, bytes);
 }
 
 fn write_latin1_json(out: &mut JsonBuf, bytes: &[u8]) {
@@ -696,13 +917,12 @@ pub(super) fn control_escape(byte: u8) -> ([u8; 6], usize) {
     }
 }
 
-#[optimize(size)]
-fn push_control_escape(out: &mut JsonBuf, byte: u8) {
+pub(super) fn push_control_escape(out: &mut JsonBuf, byte: u8) {
     let (escape, len) = control_escape(byte);
     out.push_ascii(&escape[..len]);
 }
 
-fn push_ascii_escape(out: &mut JsonBuf, byte: u8) {
+pub(super) fn push_ascii_escape(out: &mut JsonBuf, byte: u8) {
     match byte {
         b'"' => out.push_ascii(b"\\\""),
         b'\\' => out.push_ascii(b"\\\\"),

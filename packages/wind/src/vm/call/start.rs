@@ -8,26 +8,28 @@
 use core::num::NonZeroU32;
 
 use crate::builtins::function::{BOUND_CELLS, FLAG_BOUND};
-use crate::compiler::bytecode::{ChunkBody, ChunkStorage, Entry};
+use crate::compiler::bytecode::{ChunkBody, ChunkFlags, ChunkStorage, Entry};
 use crate::heap::{FLAG_CTOR, ObjectKind};
 use crate::value::{ChunkId, ObjectId, Value};
 
 use super::super::Vm;
 use super::super::dispatch_cold::Resume;
 use super::super::frame::{CallFrame, FRAME_IS_CONSTRUCT, FRAME_IS_STRICT};
-use super::enter::resolve_bound_target;
+use super::enter::resolve_bound_callee;
 use super::leave::PackedResume;
 
 /// Registers added at once when the stack of registers is full. All but one of many calls then
 /// have to compare two numbers and nothing else.
 const ROOM: usize = 1024;
 
+pub(super) const CALL_WAYS: u64 = Entry::CALLS | Entry::ASYNC_SYNC;
+
 /// A function that can run, in the way its frame remembers it.
 #[derive(Clone, Copy)]
 pub(crate) struct Target {
     pub(crate) chunk: ChunkId,
     pub(crate) closure: ObjectId,
-    pub(super) entry: Entry,
+    pub(crate) entry: Entry,
     pub(super) body: usize,
     pub(super) code: usize,
     pub(super) upvals: usize,
@@ -69,7 +71,7 @@ pub(crate) fn closure_payload(index: u32, chunk: Option<ChunkId>) -> u64 {
 /// Returns the index of the data, the code and the header flags of a closure.
 /// Reads the cell pair once and decodes the index, chunk id, and marks.
 #[inline(always)]
-pub(super) fn closure_parts(vm: &Vm, callee: ObjectId) -> Option<(u32, ChunkId, u16)> {
+pub(crate) fn closure_parts(vm: &Vm, callee: ObjectId) -> Option<(u32, ChunkId, u16)> {
     let &[payload, word] = vm.heap.cells.get(callee.raw() as usize + 1)?;
     if (word >> 16) & 0xFF != ObjectKind::Closure as u64 {
         return None;
@@ -80,7 +82,7 @@ pub(super) fn closure_parts(vm: &Vm, callee: ObjectId) -> Option<(u32, ChunkId, 
 }
 
 /// Enters a bound plain closure with 1 or 2 bound arguments without leaving `run_u32`.
-/// Writes receiver and shifted arguments after `push` so `regs_limit` is respected.
+/// Called directly on `FLAG_BOUND_ARGS`, loading `ClosureData` and its upvalue slice once.
 #[inline(never)]
 pub(super) fn push_bound_args(
     vm: &mut Vm,
@@ -89,36 +91,51 @@ pub(super) fn push_bound_args(
     a: u8,
     argc: u8,
     resume_pc: u32,
-    own: usize,
 ) -> PackedResume {
-    if own > 2 {
-        return PackedResume::NONE;
-    }
-    let Some(upvalues) = vm.heap.closures.get_raw(index).map(|data| &data.upvalues) else {
+    let Some(data) = vm.heap.closures.get_raw(index).copied() else {
         return PackedResume::NONE;
     };
-    let Some(b0) = vm
-        .heap
+    let Some(target_id) = data.env else {
+        return PackedResume::NONE;
+    };
+    let Some(own) = data
         .upvalues
-        .get_raw(upvalues[BOUND_CELLS].raw())
-        .map(|upval| upval.value)
+        .small_len()
+        .and_then(|len| len.checked_sub(BOUND_CELLS))
     else {
         return PackedResume::NONE;
     };
-    let b1 = if own == 2 {
-        let Some(b1) = vm
-            .heap
-            .upvalues
-            .get_raw(upvalues[BOUND_CELLS + 1].raw())
-            .map(|upval| upval.value)
-        else {
-            return PackedResume::NONE;
-        };
-        b1
-    } else {
-        Value::UNDEFINED
+    if own == 0 || own > 2 {
+        return PackedResume::NONE;
+    }
+    let upvalues = vm.heap.upval_lists.slice_small(data.upvalues);
+    let (this_cell, c0, c1) = match (own, upvalues) {
+        (1, &[_, this_cell, c0]) => (this_cell, c0, None),
+        (2, &[_, this_cell, c0, c1]) => (this_cell, c0, Some(c1)),
+        _ => return PackedResume::NONE,
     };
-    let Some((target, this)) = resolve_bound_target(vm, index) else {
+    let this = match data.home {
+        Some(object) => Value::from_object(object),
+        None => {
+            let Some(upval) = vm.heap.upvalues.get_raw(this_cell.raw()) else {
+                return PackedResume::NONE;
+            };
+            upval.value()
+        }
+    };
+    let Some(b0) = vm.heap.upvalues.get_raw(c0.raw()).map(|u| u.value()) else {
+        return PackedResume::NONE;
+    };
+    let b1 = match c1 {
+        Some(c1) => {
+            let Some(b1) = vm.heap.upvalues.get_raw(c1.raw()).map(|u| u.value()) else {
+                return PackedResume::NONE;
+            };
+            b1
+        }
+        None => Value::UNDEFINED,
+    };
+    let Some((target, this)) = resolve_bound_callee(vm, target_id, this) else {
         return PackedResume::NONE;
     };
     let base = caller_base + usize::from(a) + 1;
@@ -131,24 +148,66 @@ pub(super) fn push_bound_args(
         ..Place::new(base, own + argc)
     };
     let frame = push(vm, &target, place);
-    vm.regs[base] = this;
-    let given = base + 1;
-    match argc {
-        0 => {}
-        1 => vm.regs[given + own] = vm.regs[given],
-        2 => {
-            let a0 = vm.regs[given];
-            let a1 = vm.regs[given + 1];
-            vm.regs[given + own] = a0;
-            vm.regs[given + own + 1] = a1;
+    if let Some(dst) = vm.regs.get_mut(base..base + 1 + own + argc) {
+        dst[0] = this;
+        match argc {
+            0 => {}
+            1 => dst[1 + own] = dst[1],
+            2 => {
+                let a0 = dst[1];
+                let a1 = dst[2];
+                dst[1 + own] = a0;
+                dst[1 + own + 1] = a1;
+            }
+            _ => dst.copy_within(1..1 + argc, 1 + own),
         }
-        _ => vm.regs.copy_within(given..given + argc, given + own),
-    }
-    vm.regs[given] = b0;
-    if own == 2 {
-        vm.regs[given + 1] = b1;
+        dst[1] = b0;
+        if own == 2 {
+            dst[2] = b1;
+        }
     }
     PackedResume::some(Resume::at_code(vm, &frame, target.code))
+}
+
+// Load a swapped or lazy chunk on a fast-path miss unless a construct query hits a
+// lazy non-constructor, which will throw TypeError on the slow path without compiling.
+#[cold]
+#[inline(never)]
+fn load_for_entry(vm: &mut Vm, chunk: ChunkId, flags: u64) {
+    const CONSTRUCT_WAYS: u64 =
+        Entry::CONSTRUCTS | Entry::CONSTRUCTS_CLASS | Entry::CONSTRUCTS_DERIVED;
+    const NON_CTOR: u16 =
+        ChunkFlags::ARROW | ChunkFlags::ASYNC | ChunkFlags::GENERATOR | ChunkFlags::METHOD;
+    let Some(storage) = vm.chunks.get(chunk).map(|entry| &entry.storage) else {
+        return;
+    };
+    match storage {
+        ChunkStorage::Swapped(_) => {
+            let _ = vm.load_chunk(chunk);
+        }
+        ChunkStorage::Lazy(_) => {
+            if flags & CONSTRUCT_WAYS != 0
+                && vm.chunk_flags(chunk).is_some_and(|f| f.0 & NON_CTOR != 0)
+            {
+                return;
+            }
+            let _ = vm.load_chunk(chunk);
+        }
+        ChunkStorage::Resident(_) | ChunkStorage::Freed(_) => {}
+    }
+}
+
+#[inline(always)]
+fn closure_upval_list(
+    heap: &crate::heap::Heap,
+    index: u32,
+    marks: u16,
+) -> Option<crate::heap::UpvalListId> {
+    if marks & crate::heap::FLAG_INLINE_UPVALS != 0 {
+        crate::heap::UpvalListId::from_raw(index)
+    } else {
+        Some(heap.closures.get_raw(index)?.upvalues)
+    }
 }
 
 /// Looks up what a frame needs. `flags` are those of `Entry`, one of which the code must have,
@@ -159,6 +218,7 @@ pub(super) fn find(
     closure: ObjectId,
     index: u32,
     chunk: ChunkId,
+    marks: u16,
     flags: u64,
 ) -> Option<Target> {
     let parts = |(entry, body): (Entry, &ChunkBody)| {
@@ -169,20 +229,14 @@ pub(super) fn find(
     let (entry, code, body) = match found {
         Some(found) => found,
         None => {
-            let swapped = vm
-                .chunks
-                .get(chunk)
-                .is_some_and(|entry| matches!(entry.storage, ChunkStorage::Swapped(_)));
-            if swapped {
-                // A store failure is reported when the slow path asks for the body.
-                let _ = vm.load_chunk(chunk);
-            }
+            load_for_entry(vm, chunk, flags);
             parts(vm.chunks.get_mut(chunk)?.enter(flags)?)
         }
     };
     let (mut upvals, mut upvals_len) = (0, 0);
     if entry.has(Entry::CAPTURES) {
-        let captured = &vm.heap.closures.get_raw(index)?.upvalues;
+        let list = closure_upval_list(&vm.heap, index, marks)?;
+        let captured = vm.heap.upval_lists.slice(list);
         upvals = captured.as_ptr().expose_provenance();
         upvals_len = captured.len() as u32;
     }
@@ -203,11 +257,13 @@ pub(super) fn target_cached(
     closure: ObjectId,
     index: u32,
     chunk: ChunkId,
+    marks: u16,
 ) -> Option<Target> {
     let cached = super::cache::lookup(&mut vm.chunks, &mut vm.call_cache, chunk)?;
     let (mut upvals, mut upvals_len) = (0, 0);
     if cached.entry.has(Entry::CAPTURES) {
-        let captured = &vm.heap.closures.get_raw(index)?.upvalues;
+        let list = closure_upval_list(&vm.heap, index, marks)?;
+        let captured = vm.heap.upval_lists.slice(list);
         upvals = captured.as_ptr().expose_provenance();
         upvals_len = captured.len() as u32;
     }
@@ -225,15 +281,48 @@ pub(super) fn target_cached(
 /// Finds a function whose call needs a frame and nothing else. Classes, generators, async
 /// functions, bound functions and everything that is not a closure do more, or throw.
 #[inline(always)]
-pub(super) fn find_plain(vm: &mut Vm, callee: ObjectId) -> Option<Target> {
+pub(crate) fn find_plain(vm: &mut Vm, callee: ObjectId) -> Option<Target> {
     let (index, chunk, marks) = closure_parts(vm, callee)?;
     if marks & (FLAG_CTOR | FLAG_BOUND) != 0 {
         return None;
     }
-    if let Some(target) = target_cached(vm, callee, index, chunk) {
+    if let Some(target) = target_cached(vm, callee, index, chunk, marks) {
         return (!target.entry.has(Entry::ASYNC_SYNC)).then_some(target);
     }
-    find(vm, callee, index, chunk, Entry::CALLS)
+    find(vm, callee, index, chunk, marks, Entry::CALLS)
+}
+
+/// Pushes an async closure frame on the caller window without a nested run loop.
+/// Clears registers past the passed arguments so the first await saves no stale values.
+pub(crate) fn push_async_inline(
+    vm: &mut Vm,
+    callee: ObjectId,
+    index: u32,
+    chunk: ChunkId,
+    marks: u16,
+    site: super::CallSite,
+    this: Value,
+) -> bool {
+    let Some(target) = find(vm, callee, index, chunk, marks, Entry::RUNS) else {
+        return false;
+    };
+    if let Some(caller) = vm.frames.last_mut() {
+        caller.set_pc(site.resume_pc);
+    }
+    let base = site.window() + 1;
+    let place = Place {
+        ret_dst: u16::from(site.a),
+        flags: crate::vm::frame::FRAME_IS_ASYNC,
+        ..Place::new(base, usize::from(site.argc))
+    };
+    let frame = push(vm, &target, place);
+    vm.regs[base] = this;
+    let first_free = base + 1 + usize::from(site.argc);
+    let reg_end = frame.reg_end() as usize;
+    if first_free < reg_end {
+        clear(vm, first_free, reg_end);
+    }
+    true
 }
 
 /// Pushes the frame of `target`. The arguments may already be in their registers, or follow
@@ -377,8 +466,8 @@ pub(crate) fn restart_frame(vm: &mut Vm) {
 }
 
 fn find_any(vm: &mut Vm, chunk: ChunkId, closure: ObjectId) -> Target {
-    let index = vm.heap.kind_payload_of(closure).1;
-    find(vm, closure, index, chunk, Entry::RUNS).unwrap_or(Target {
+    let (_, index, marks) = vm.heap.callee_words(closure);
+    find(vm, closure, index, chunk, marks, Entry::RUNS).unwrap_or(Target {
         chunk,
         closure,
         entry: Entry::default(),
@@ -400,26 +489,75 @@ pub(crate) fn push_suspended(vm: &mut Vm, closure: ObjectId, place: Place) -> Op
 /// to pass the frame through memory, would show.
 #[inline(always)]
 pub(crate) fn push_generator(vm: &mut Vm, closure: ObjectId, place: Place) -> Option<CallFrame> {
-    let (index, chunk, _) = closure_parts(vm, closure)?;
-    let target = find(vm, closure, index, chunk, Entry::RESUMES)?;
+    let (index, chunk, marks) = closure_parts(vm, closure)?;
+    let target = find(vm, closure, index, chunk, marks, Entry::RESUMES)?;
     let frame = prepare::<false>(vm, &target, place);
     vm.frames.push(frame);
     Some(frame)
 }
 
+#[inline(always)]
+pub(crate) fn push_generator_end(
+    vm: &mut Vm,
+    closure: ObjectId,
+    base: usize,
+    pc: u32,
+    argc: u16,
+    flags: u16,
+) -> Option<u32> {
+    let (index, chunk, marks) = closure_parts(vm, closure)?;
+    let target = find(vm, closure, index, chunk, marks, Entry::RESUMES)?;
+    let place = Place {
+        pc,
+        flags,
+        ..Place::new(base, usize::from(argc))
+    };
+    let frame = prepare::<false>(vm, &target, place);
+    let end = frame.reg_end();
+    vm.frames.push(frame);
+    Some(end)
+}
+
 /// Pushes an async generator frame without `CallFrameCold`, using `Entry::RUNS` since
 /// async generators do not set `Entry::RESUMES`.
 #[inline(never)]
-pub(crate) fn push_async_generator(
+pub(crate) fn push_async_generator_end(
     vm: &mut Vm,
     closure: ObjectId,
-    place: Place,
-) -> Option<CallFrame> {
-    let (index, chunk, _) = closure_parts(vm, closure)?;
-    let target = find(vm, closure, index, chunk, Entry::RUNS)?;
+    base: usize,
+    pc: u32,
+    argc: u16,
+    flags: u16,
+) -> Option<u32> {
+    let (index, chunk, marks) = closure_parts(vm, closure)?;
+    let target = find(vm, closure, index, chunk, marks, Entry::RUNS)?;
+    let place = Place {
+        pc,
+        flags,
+        cold_idx: 0,
+        ..Place::new(base, usize::from(argc))
+    };
     let frame = prepare::<false>(vm, &target, place);
+    let end = frame.reg_end();
     vm.frames.push(frame);
-    Some(frame)
+    Some(end)
+}
+
+#[inline(always)]
+pub(crate) fn pop_top_frame_fast(vm: &mut Vm) {
+    let unusual = super::super::frame::FRAME_HAS_COLD | super::super::frame::FRAME_HAS_PARKED;
+    let slow = vm.parked_gen.is_some()
+        || vm
+            .frames
+            .last()
+            .is_some_and(|frame| frame.flags() & unusual != 0 || frame.clears_on_return());
+    if slow {
+        if let Some(frame) = vm.frames.last().copied() {
+            super::pop_frame_cleanup(vm, frame);
+        }
+        return;
+    }
+    vm.frames.pop();
 }
 
 impl Vm {

@@ -102,9 +102,9 @@ fn destination_driven_assignment_emits_zero_movs() {
 #[test]
 fn updates_and_constants_keep_distinct_immediate_operations() {
     let (chunks, atoms) =
-        compile_chunks("function f(i) { i++; i--; ++i; let x = i + 1; let y = x - 2; return y; }");
+        compile_chunks("function f(i){i++;i--;++i;let x=i+1;let y=x-2;let z=y-200;return z;}");
     let f = body_named(&chunks, &atoms, "f");
-    assert_eq!(count_op(f, Opcode::UpdateNumeric), 3, "code={:?}", f.code);
+    assert_eq!(count_op(f, Opcode::UpdateNumeric), 4, "code={:?}", f.code);
     assert_eq!(count_op(f, Opcode::AddIntImm), 1, "code={:?}", f.code);
     assert_eq!(count_op(f, Opcode::BinaryConst), 1, "code={:?}", f.code);
     assert!(!has_op(f, Opcode::Add), "constant add should fuse");
@@ -316,6 +316,14 @@ fn object_literals_encode_presized_slab_classes() {
         ("function f() { return {a: 1, b: 2, c: 3}; }", 2),
         ("function f() { return {a: 1, b: 2, c: 3, d: 4}; }", 2),
         ("function f() { return {a: 1, b: 2, c: 3, d: 4, e: 5}; }", 3),
+        (
+            "function f() { return {a: 1, b: 2, c: 3, d: 4, e: 5, f: 6}; }",
+            3,
+        ),
+        (
+            "function f() { return {a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7}; }",
+            4,
+        ),
     ] {
         let (chunks, atoms) = compile_chunks(source);
         let f = body_named(&chunks, &atoms, "f");
@@ -325,7 +333,7 @@ fn object_literals_encode_presized_slab_classes() {
             .copied()
             .find(|&w| decode_op(w) == Opcode::NewObject)
             .expect("NewObject");
-        assert_eq!(decode_bx(word) >> 14, expected_class, "source {source}");
+        assert_eq!(decode_bx(word) >> 13, expected_class, "source {source}");
     }
 }
 
@@ -697,7 +705,7 @@ fn swap_roundtrip_determinism_and_crc_corruption() {
     );
     let decoded = deserialize_chunk(&bytes).expect("decode");
     assert_eq!(decoded.name, body.name);
-    assert_eq!(decoded.flags.0, body.flags.0);
+    assert_eq!(decoded.flags.0, body.flags.0 & !ChunkFlags::SCAN_MASK);
     assert_eq!(decoded.param_count, body.param_count);
     assert_eq!(decoded.max_regs, body.max_regs);
     assert_eq!(decoded.code, body.code);

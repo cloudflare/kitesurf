@@ -5,8 +5,11 @@
 //! Properties under a key that the program has computed. An object that a page uses as a map gets
 //! here with every access, so this asks only what can matter for a plain object or an array.
 
+use core::num::NonZeroI32;
+
 use super::Vm;
 use super::call_cold::is_private_atom;
+use super::dispatch_cold::Pin;
 use super::ic::{element_value_to_index, place};
 use super::plain_object;
 use super::property::{add_computed, own_private, read_own_slot, store_element, write_own_slot};
@@ -14,11 +17,14 @@ use super::property_cold::remove_dense_element;
 use super::string_key::{enter_string, find_string_atom};
 use crate::atom::Atom;
 use crate::builtins::number_ops::{INT_DIGITS, int_digits};
+use crate::compiler::bytecode::decode_bx;
 use crate::heap::{FLAG_IS_PROTO, ObjHeader, ObjectKind};
 use crate::value::{ObjectId, ShapeId, StringId, Value};
 
 #[cfg(test)]
 mod tests;
+
+const STEP_TWO: NonZeroI32 = NonZeroI32::new(2).unwrap();
 
 /// A key that needs no conversion. Programs often ask for one that nothing has, so looking for
 /// it stores no name.
@@ -235,10 +241,8 @@ pub(super) fn read(vm: &mut Vm, object: ObjectId, key: Value) -> Value {
         }
         return read_slow(vm, object, key);
     }
-    if shape == ShapeId::DICT
-        && let Some(atom) = vm.heap.strings.key_atom(text)
-    {
-        return read_dict(vm, object, (g0[1] >> 32) as u32, key, atom);
+    if shape == ShapeId::DICT {
+        return read_dict(vm, object, (g0[1] >> 32) as u32, key, text);
     }
     read_slow(vm, object, key)
 }
@@ -246,8 +250,21 @@ pub(super) fn read(vm: &mut Vm, object: ObjectId, key: Value) -> Value {
 /// Reads an own dictionary entry out of line so `keyed::read` keeps its small frame on dynamic
 /// shapes while dictionary hits still skip `find` and `Name::of`.
 #[inline(never)]
-fn read_dict(vm: &mut Vm, object: ObjectId, aux: u32, key: Value, atom: Atom) -> Value {
-    if let Some(entry) = vm.heap.dicts.get_raw(aux).and_then(|dict| dict.get(atom)) {
+fn read_dict(vm: &mut Vm, object: ObjectId, aux: u32, key: Value, text: StringId) -> Value {
+    if let Some((epoch, pos)) = vm
+        .name_lists
+        .hint_dict(aux, text, vm.heap.gc_count() as u32)
+        && let Some(dict) = vm.heap.dicts.get_raw(aux)
+        && dict.layout_epoch() == epoch
+        && let Some(entry) = dict.slots().get(pos as usize)
+        && !entry.flags.is_accessor()
+        && !entry.value.is_empty()
+    {
+        return entry.value;
+    }
+    if let Some(atom) = vm.heap.strings.key_atom(text)
+        && let Some(entry) = vm.heap.dicts.get_raw(aux).and_then(|dict| dict.get(atom))
+    {
         return if entry.flags.is_accessor() || entry.value.is_empty() {
             Value::EMPTY
         } else {
@@ -259,6 +276,25 @@ fn read_dict(vm: &mut Vm, object: ObjectId, aux: u32, key: Value, atom: Atom) ->
 
 #[inline(never)]
 fn read_slow(vm: &mut Vm, object: ObjectId, key: Value) -> Value {
+    if let Some(text) = key.as_string()
+        && let Some(index) = vm.name_lists.hint_index(text, vm.heap.gc_count() as u32)
+    {
+        let g = object.raw() as usize;
+        if let Some(&[g0, g1]) = vm.heap.cells.get(g..).and_then(|s| s.first_chunk::<2>()) {
+            let shape = ShapeId(g0[0] as u32);
+            let elements = g0[1] as u32;
+            let kind = ((g1[1] >> 16) & 0xFF) as u8;
+            if elements != 0
+                && (kind == ObjectKind::Ordinary as u8 || kind == ObjectKind::Array as u8)
+                && shape != ShapeId::PROXY
+                && let Some(elems_id) = crate::value::ElementsId::from_raw(elements)
+                && let Some(value) = vm.heap.elements.get_elem(elems_id, index)
+                && !value.is_empty()
+            {
+                return value;
+            }
+        }
+    }
     match find(vm, object, key) {
         Some(Found::Value(value)) => value,
         Some(Found::Missing) => Value::UNDEFINED,
@@ -415,4 +451,96 @@ pub(super) fn delete(vm: &mut Vm, target: Value, key: Value) -> bool {
 pub(super) fn delete_named(vm: &mut Vm, target: Value, atom: Atom) -> bool {
     let id = target.as_object();
     id.and_then(|id| plain_object::delete(vm, id, atom, true)) == Some(true)
+}
+
+fn plain_ancestor(vm: &Vm, pid: ObjectId) -> Option<ObjHeader> {
+    if vm.global_object == Some(pid) {
+        return None;
+    }
+    let h = vm.heap.header(pid);
+    let plain = h.kind == ObjectKind::Ordinary && h.elements.is_none() && h.shape != ShapeId::PROXY;
+    plain.then_some(h)
+}
+
+fn proto_lookup(vm: &mut Vm, proto: Option<ObjectId>, atom: Option<Atom>) -> Option<bool> {
+    let mut current = proto;
+    while let Some(pid) = current {
+        let h = plain_ancestor(vm, pid)?;
+        if let Some(atom) = atom {
+            let found = if h.shape.is_dynamic() {
+                place(vm, h.shape, atom).is_some()
+            } else if h.shape == ShapeId::DICT {
+                vm.heap.dicts.get_raw(h.aux)?.contains_key(atom)
+            } else {
+                false
+            };
+            if found {
+                return Some(true);
+            }
+        }
+        current = h.proto;
+    }
+    Some(false)
+}
+
+#[inline(never)]
+pub(super) fn in_op_in_loop(vm: &mut Vm, pin: Pin, word: u32, payload: u32) -> Option<NonZeroI32> {
+    let key = pin.reg(usize::from(payload as u8));
+    let target = pin.reg(usize::from((payload >> 8) as u8));
+    let id = target.as_object()?;
+    if vm.global_object == Some(id) {
+        return None;
+    }
+    let text = key.as_string()?;
+    let g = id.raw() as usize;
+    let &[g0, g1] = vm.heap.cells.get(g..)?.first_chunk::<2>()?;
+    let shape = ShapeId(g0[0] as u32);
+    let elements = g0[1] as u32;
+    let word3 = g1[1];
+    let kind = ((word3 >> 16) & 0xFF) as u8;
+    if kind != ObjectKind::Ordinary as u8 || elements != 0 || shape == ShapeId::PROXY {
+        return None;
+    }
+    let atom = match vm.heap.strings.key_atom(text) {
+        Some(atom) => Some(atom),
+        None => {
+            let gc = vm.heap.gc_count() as u32;
+            let atoms_live = vm.atoms.live_len() as u32;
+            if vm.name_lists.is_missing_atom(text, gc, atoms_live) {
+                None
+            } else {
+                let found = find_string_atom(vm, text);
+                if found.is_none() {
+                    vm.name_lists.note_missing_atom(text, gc, atoms_live);
+                }
+                found
+            }
+        }
+    };
+    let dst = usize::from(decode_bx(word) as u8);
+    let Some(atom) = atom else {
+        let proto = ObjectId::from_raw((g0[0] >> 32) as u32);
+        if proto.is_none_or(|p| crate::vm::name_lists::is_known_empty_for_in_proto(vm, p)) {
+            pin.set_reg(dst, Value::FALSE);
+            return Some(STEP_TWO);
+        }
+        proto_lookup(vm, proto, None)?;
+        pin.set_reg(dst, Value::FALSE);
+        return Some(STEP_TWO);
+    };
+    if shape.is_dynamic() && place(vm, shape, atom).is_some() {
+        pin.set_reg(dst, Value::TRUE);
+        return Some(STEP_TWO);
+    }
+    if shape == ShapeId::DICT {
+        let aux = (g0[1] >> 32) as u32;
+        if vm.heap.dicts.get_raw(aux)?.contains_key(atom) {
+            pin.set_reg(dst, Value::TRUE);
+            return Some(STEP_TWO);
+        }
+    }
+    let proto = ObjectId::from_raw((g0[0] >> 32) as u32);
+    let found = proto_lookup(vm, proto, Some(atom))?;
+    pin.set_reg(dst, if found { Value::TRUE } else { Value::FALSE });
+    Some(STEP_TWO)
 }

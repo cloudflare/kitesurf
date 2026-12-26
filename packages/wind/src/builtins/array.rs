@@ -13,10 +13,12 @@ mod generic;
 mod iter_slots;
 pub(crate) mod join;
 mod ops;
-pub(crate) use ops::{iterator_at, iterator_step};
+pub(crate) use ops::{entries, iterator_at, iterator_at_kind, iterator_step, keys};
 mod sort_host;
 #[cfg(test)]
 mod callback_tests;
+#[cfg(test)]
+mod concat_tests;
 #[cfg(test)]
 mod extra_tests;
 #[cfg(test)]
@@ -52,8 +54,8 @@ pub(crate) use generic::{
 };
 use generic::{
     array_length_writable, charged_dense, charged_dense_range, create_data_property_or_throw,
-    define_values, delete_at, dense_mutable, has_at, index_atom, is_callable, proto_range_clear,
-    put_at, shiftable, species_create, to_object,
+    define_values, delete_at, dense_mutable, index_atom, is_callable, proto_range_clear, put_at,
+    shiftable, species_create, to_object,
 };
 
 const SYMBOL_CONCAT_SPREADABLE: SymbolId = SYMBOL_IS_CONCAT_SPREADABLE;
@@ -184,6 +186,12 @@ fn array_species_getter(
     Ok(this)
 }
 
+/// Reports whether `value` is the intrinsic `get [Symbol.species]` getter.
+/// Shared by `Array` and `%TypedArray%` epoch-cached species intactness checks.
+pub(crate) fn is_default_species_getter(vm: &Vm, value: Value) -> bool {
+    super::number::is_construct_call(vm, value, array_species_getter)
+}
+
 /// Installs the built-in `[Symbol.species]` getter on a constructor.
 #[optimize(size)]
 pub(super) fn install_species_getter(
@@ -241,9 +249,12 @@ pub(crate) fn array_ctor(
         && crate::builtins::number::is_construct_call(vm, this, array_ctor)
     {
         return with_roots(vm, |vm| {
-            let proto = get_property(vm, host, this, Atom::PROTOTYPE)?
-                .as_object()
-                .or(vm.intrinsics.array_proto);
+            let proto = crate::builtins::number::new_target_prototype(
+                vm,
+                host,
+                this,
+                vm.intrinsics.array_proto,
+            )?;
             if let Some(id) = proto {
                 vm.root_temp(Value::from_object(id));
             }
@@ -338,6 +349,13 @@ pub(super) fn to_length(vm: &mut Vm, host: Host<'_>, value: Value) -> R<u64> {
     Ok(number.floor() as u64)
 }
 pub(super) fn length_of(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value) -> R<u64> {
+    // A dense array's length is its element count, which needs no conversion step.
+    if let Some(id) = target.as_object() {
+        let header = vm.heap.header(id);
+        if header.kind == ObjectKind::Array && header.shape != ShapeId::DICT {
+            return Ok(u64::from(array_len(vm, id)));
+        }
+    }
     let value = length_value(vm, host, target)?;
     to_length(vm, host, value)
 }
@@ -348,6 +366,11 @@ fn length_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value) -> R<V
             ErrorKind::TypeError,
             "Cannot convert undefined or null to object",
         ));
+    }
+    if let Some(id) = target.as_object()
+        && vm.heap.kind_of(id) == ObjectKind::Proxy
+    {
+        return crate::builtins::proxy::proxy_get(vm, host, id, Atom::LENGTH, target);
     }
     if let Some(id) = target.as_object()
         && vm.heap.kind_of(id) == ObjectKind::Array
@@ -393,6 +416,17 @@ pub(super) fn write_length(
     length: u64,
 ) -> R<()> {
     let atom = Atom::LENGTH;
+    if let Some(id) = target.as_object()
+        && vm.heap.kind_of(id) == ObjectKind::Proxy
+    {
+        let value = Value::from_number(length as f64);
+        if crate::builtins::proxy::proxy_set(vm, host, id, atom, value, target)? {
+            return Ok(());
+        }
+        return Err(crate::vm::property_errors::refused_by_proxy(
+            vm, "set", atom,
+        ));
+    }
     if let Some(id) = target.as_object()
         && vm.heap.kind_of(id) == ObjectKind::Array
     {
@@ -496,6 +530,12 @@ pub(super) fn get_at(
     index: u64,
 ) -> R<Value> {
     vm.charge_work(ELEMENT_ACCESS_WORK)?;
+    if let Some(id) = target.as_object()
+        && vm.heap.kind_of(id) == ObjectKind::Proxy
+    {
+        let atom = index_atom(vm, index);
+        return crate::builtins::proxy::proxy_get(vm, host, id, atom, target);
+    }
     if index <= i32::MAX as u64 {
         return get_element(vm, host, target, index_key(index));
     }

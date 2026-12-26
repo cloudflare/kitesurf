@@ -15,9 +15,10 @@ use crate::value::Value;
 
 use super::super::dispatch_cold::Resume;
 use super::super::frame::{
-    CLEAR_ON_RETURN, FRAME_HAS_COLD, FRAME_HAS_PARKED, FRAME_IS_ASYNC, FRAME_IS_CONSTRUCT,
-    FRAME_IS_ENTRY, FRAME_IS_GENERATOR, FRAME_IS_INVOKE, FRAME_IS_ROUND, FRAME_IS_SAMPLED,
-    FRAME_IS_STRICT, FRAME_IS_SUPER, FRAME_IS_TRAP, METHOD_GET_DST, NO_RESULT,
+    CLEAR_ON_RETURN, FRAME_COLLECTS, FRAME_HAS_COLD, FRAME_HAS_PARKED, FRAME_IS_ASYNC,
+    FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY, FRAME_IS_GENERATOR, FRAME_IS_INVOKE, FRAME_IS_ROUND,
+    FRAME_IS_SAMPLED, FRAME_IS_STRICT, FRAME_IS_SUPER, FRAME_IS_TRAP, METHOD_GET_DST, NO_RESULT,
+    PROMISE_EXEC_DST,
 };
 use super::super::indexed_ops::Ran;
 use super::super::{Vm, exception, upvalue};
@@ -31,7 +32,8 @@ const LEAVES_LOOP: u16 =
 const SPECIAL_FLAGS: u32 =
     ((LEAVES_LOOP | FRAME_IS_ROUND | FRAME_IS_CONSTRUCT | FRAME_HAS_COLD | FRAME_IS_TRAP) as u32)
         << 16;
-const SPECIAL_RET_FLAGS: u32 = SPECIAL_FLAGS | (METHOD_GET_DST | CLEAR_ON_RETURN) as u32;
+const SPECIAL_RET_FLAGS: u32 =
+    SPECIAL_FLAGS | (METHOD_GET_DST | CLEAR_ON_RETURN | PROMISE_EXEC_DST) as u32;
 const SLOW_RETURN_MASK: u32 = ((LEAVES_LOOP as u32) << 16) | CLEAR_ON_RETURN as u32;
 
 /// Outcome of an in-loop return attempt. `Rewound` keeps the current `Pin` and jumps
@@ -95,6 +97,21 @@ impl PackedResume {
     }
 }
 
+impl PackedResume {
+    /// Continues in the active frame at `resume_pc` without rewriting active-frame cells.
+    /// Used by in-loop native `Array`/`Object` shortcuts that do not push a JS frame.
+    #[inline(always)]
+    pub(crate) fn same_frame(vm: &mut Vm, caller_base: usize, resume_pc: u32) -> Self {
+        let regs = vm.regs.as_mut_ptr().wrapping_add(caller_base);
+        let code = core::ptr::with_exposed_provenance::<u32>(super::super::slot::active_code());
+        let pc = code.wrapping_add(resume_pc as usize);
+        Self::some(Resume {
+            pin: super::super::dispatch_cold::Pin { regs },
+            pc,
+        })
+    }
+}
+
 /// Returns `value` to a caller in the same loop, and tells the loop where to continue. `Slow`
 /// leaves everything as it was, and `return_value` takes over.
 #[inline(always)]
@@ -112,14 +129,16 @@ pub(crate) fn fast_return(vm: &mut Vm, value: Value) -> FastReturn {
             return FastReturn::Slow;
         }
         if flags & FRAME_IS_ROUND != 0 {
-            return if flags & FRAME_HAS_COLD == 0 && super::rounds::step_fast(vm, reg_base, value) {
+            return if flags & FRAME_HAS_COLD == 0
+                && super::rounds::step_fast(vm, reg_base, ret_dst, value)
+            {
                 FastReturn::Rewound
             } else {
                 FastReturn::Slow
             };
         }
-        if ret_dst & METHOD_GET_DST != 0 {
-            return match finish_method_get_packed(vm, value, ret_dst as u8).into_option() {
+        if ret_dst & (METHOD_GET_DST | PROMISE_EXEC_DST) != 0 {
+            return match finish_special_dst_packed(vm, value, ret_dst).into_option() {
                 Some(res) => FastReturn::Resumed(res),
                 None => FastReturn::Slow,
             };
@@ -148,7 +167,27 @@ pub(crate) fn fast_return(vm: &mut Vm, value: Value) -> FastReturn {
 }
 
 #[inline(never)]
-fn finish_method_get_packed(vm: &mut Vm, value: Value, a: u8) -> PackedResume {
+fn finish_special_dst_packed(vm: &mut Vm, value: Value, ret_dst: u16) -> PackedResume {
+    if ret_dst & PROMISE_EXEC_DST != 0 {
+        let [.., caller, frame] = vm.frames.as_slice() else {
+            return PackedResume::NONE;
+        };
+        let (caller, frame) = (*caller, *frame);
+        let flags = frame.flags();
+        if flags
+            & (FRAME_HAS_COLD | FRAME_IS_CONSTRUCT | FRAME_IS_ROUND | FRAME_IS_TRAP | LEAVES_LOOP)
+            != 0
+        {
+            return PackedResume::NONE;
+        }
+        let reg_base = frame.reg_base();
+        if vm.open_upvals_top > reg_base {
+            upvalue::close_upvalues(vm, reg_base);
+        }
+        vm.frames.pop();
+        return PackedResume::some(Resume::at_regs(vm.regs.as_mut_ptr(), &caller));
+    }
+    let a = ret_dst as u8;
     let Some(callee_id) = value.as_object() else {
         return PackedResume::NONE;
     };
@@ -178,7 +217,7 @@ fn finish_method_get_packed(vm: &mut Vm, value: Value, a: u8) -> PackedResume {
     if marks & (FLAG_CTOR | FLAG_BOUND) != 0 {
         return PackedResume::NONE;
     }
-    let Some(target) = super::start::target_cached(vm, callee_id, index, chunk) else {
+    let Some(target) = super::start::target_cached(vm, callee_id, index, chunk, marks) else {
         return PackedResume::NONE;
     };
     if target.entry.has(Entry::ASYNC_SYNC) {
@@ -241,10 +280,19 @@ pub(crate) fn finish_method_call(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, a: u
     }
 }
 
-/// Finishes traps, constructors, and cold frames in one call.
-/// Returns `Value::EMPTY` when `return_value` must handle errors, yields, or completions.
-#[inline(never)]
+#[inline(always)]
 fn finish_unusual(vm: &mut Vm, value: Value) -> Value {
+    if core::ptr::eq(vm, super::super::slot::addr()) {
+        finish_unusual_slot(vm, value)
+    } else {
+        Value::EMPTY
+    }
+}
+
+/// Finishes settled constructor returns on the active VM slot without cold branches.
+/// Traps, cold frames, sampling, and primitive returns split into `finish_unusual_cold`.
+#[inline(never)]
+fn finish_unusual_slot(vm: &mut Vm, value: Value) -> Value {
     let [.., caller, frame] = vm.frames.as_slice() else {
         return Value::EMPTY;
     };
@@ -261,10 +309,8 @@ fn finish_unusual(vm: &mut Vm, value: Value) -> Value {
             value
         } else if value.is_undefined() && !instance.is_empty() {
             instance
-        } else if chunk_is_derived_ctor(vm, frame.chunk()) {
-            return Value::EMPTY;
         } else {
-            instance
+            return finish_unusual_cold(vm, value);
         };
         if flags & FRAME_IS_SUPER != 0 {
             let caller_base = caller.reg_base();
@@ -274,17 +320,41 @@ fn finish_unusual(vm: &mut Vm, value: Value) -> Value {
         }
         return pop_unusual(vm, reg_base, result);
     }
+    if flags & (FRAME_IS_TRAP | FRAME_HAS_COLD) == FRAME_IS_TRAP {
+        return finish_trap_unusual(
+            vm,
+            caller.has_flag(FRAME_IS_STRICT),
+            reg_base,
+            frame.argc(),
+            value,
+        );
+    }
+    finish_unusual_cold(vm, value)
+}
+
+/// Handles clean proxy trap returns without inflating `finish_unusual_slot`.
+/// Keeping `finish_unusual_slot` small lets `wasm-opt` keep constructor returns in `run_u32`.
+#[inline(never)]
+fn finish_trap_unusual(vm: &mut Vm, strict: bool, reg_base: u32, argc: u16, value: Value) -> Value {
+    let answer = super::trap::finish_trap_fast(vm, strict, reg_base, argc, value);
+    if answer.is_empty() {
+        Value::EMPTY
+    } else {
+        pop_unusual(vm, reg_base, answer)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn finish_unusual_cold(vm: &mut Vm, value: Value) -> Value {
+    let [.., caller, frame] = vm.frames.as_slice() else {
+        return Value::EMPTY;
+    };
+    let packed = frame.base_ret_flags();
+    let reg_base = packed as u32;
+    let flags = (packed >> 48) as u16;
     if flags & FRAME_IS_TRAP != 0 {
-        if flags & FRAME_HAS_COLD != 0 {
-            return Value::EMPTY;
-        }
-        let (strict, argc) = (caller.has_flag(FRAME_IS_STRICT), frame.argc());
-        let answer = super::trap::finish_trap_fast(vm, strict, reg_base, argc, value);
-        return if answer.is_empty() {
-            Value::EMPTY
-        } else {
-            pop_unusual(vm, reg_base, answer)
-        };
+        return Value::EMPTY;
     }
     let (cold_idx, chunk, caller_base) = (frame.cold_idx(), frame.chunk(), caller.reg_base());
     if flags & FRAME_HAS_COLD != 0
@@ -411,12 +481,55 @@ fn try_return_to_for_of(vm: &mut Vm, val_reg: u8, done_reg: u8) -> Option<Resume
     Some(resume)
 }
 
+fn try_return_to_collect(vm: &mut Vm, val_reg: u8, done_reg: u8) -> Option<IterReturn> {
+    const BLOCKED: u16 = FRAME_IS_ENTRY
+        | FRAME_IS_GENERATOR
+        | FRAME_IS_ASYNC
+        | FRAME_HAS_PARKED
+        | FRAME_IS_ROUND
+        | FRAME_IS_CONSTRUCT
+        | FRAME_HAS_COLD
+        | FRAME_IS_TRAP
+        | FRAME_IS_SAMPLED;
+    const NEEDED: u16 = FRAME_IS_INVOKE | FRAME_COLLECTS;
+    let frame = vm.frames.last()?;
+    let (flags, reg_base) = (frame.flags(), frame.reg_base());
+    if flags & (BLOCKED | NEEDED) != NEEDED {
+        return None;
+    }
+    let value = *vm.regs.get(reg_base as usize + usize::from(val_reg))?;
+    let done_val = *vm.regs.get(reg_base as usize + usize::from(done_reg))?;
+    if super::super::ops::to_boolean(vm, done_val) {
+        return Some(IterReturn::Object(Value::EMPTY));
+    }
+    let rounds = vm.tier_up.rounds.wrapping_add(1);
+    vm.tier_up.rounds = rounds;
+    if (rounds & (crate::vm::TIER_UP_BACK_EDGES - 1)) == 0
+        || vm.heap.call_limit() == 0
+        || vm.fuel <= 1
+        || vm.open_upvals_top > reg_base
+    {
+        return None;
+    }
+    if vm.fuel != u64::MAX {
+        vm.fuel -= 1;
+    }
+    vm.handle_stack.push(value);
+    let regs = vm.regs.as_mut_ptr();
+    let frame = vm.frames.last_mut()?;
+    frame.set_pc(0);
+    Some(IterReturn::Resumed(Resume::at_regs(regs, frame)))
+}
+
 /// Returns `{ value, done }` directly into a sync `for-of` loop when the caller matches its
 /// marked `next()` call, and otherwise allocates the result object for the caller.
 #[inline(never)]
 pub(crate) fn return_iter_result(vm: &mut Vm, val_reg: u8, done_reg: u8) -> IterReturn {
     if let Some(resume) = try_return_to_for_of(vm, val_reg, done_reg) {
         return IterReturn::Resumed(resume);
+    }
+    if let Some(outcome) = try_return_to_collect(vm, val_reg, done_reg) {
+        return outcome;
     }
     let base = vm.top_reg_base();
     let value = vm
@@ -472,5 +585,52 @@ mod tests {
             let actual = eval_fresh(source).unwrap_or_else(|error| error.to_string());
             assert_eq!(actual, expected, "{source}");
         }
+    }
+
+    #[test]
+    fn constructor_return_slot_and_cold_paths_match_chrome() {
+        let actual = eval_fresh(
+            "(() => {
+                 const attempt = (f) => { try { f(); return 'ok'; } catch (e) { return e.name; } };
+                 function Base(mode, obj) {
+                     this.x = 1;
+                     if (mode === 1) return obj;
+                     if (mode === 2) return 42;
+                     if (mode === 3) return null;
+                 }
+                 class Parent {
+                     constructor(mode, obj) {
+                         this.p = 1;
+                         this.nt = new.target;
+                         if (mode === 1) return obj;
+                     }
+                 }
+                 class Child extends Parent {
+                     y = 2;
+                     constructor(mode, obj) {
+                         if (mode === 4) return;
+                         super(mode === 5 ? 1 : 0, obj);
+                         if (mode === 2) return 42;
+                         if (mode === 3) return obj;
+                     }
+                 }
+                 let ok = true;
+                 for (let i = 0; i < 12; i++) {
+                     const o = { k: i };
+                     ok = ok && new Base(0).x === 1 && new Base(1, o) === o &&
+                         new Base(2).x === 1 && new Base(3).x === 1;
+                     const c0 = new Child(0);
+                     ok = ok && c0.p === 1 && c0.y === 2 && c0.nt === Child;
+                     const o2 = { m: i };
+                     ok = ok && new Child(3, o2) === o2;
+                     const o3 = { n: i };
+                     const c5 = new Child(5, o3);
+                     ok = ok && c5 === o3 && o3.y === 2;
+                 }
+                 return [ok, attempt(() => new Child(2)), attempt(() => new Child(4))].join('|');
+             })()",
+        )
+        .expect("constructor returns");
+        assert_eq!(actual, "true|TypeError|ReferenceError");
     }
 }

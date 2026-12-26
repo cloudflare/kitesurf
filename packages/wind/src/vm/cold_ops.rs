@@ -27,7 +27,7 @@ mod define;
 mod globals;
 mod iteration;
 pub(super) use globals::{read_global, write_global};
-use iteration::{iterator_op, yield_op};
+use iteration::{iterator_op, unpack_array_op, yield_op};
 mod helpers;
 pub(crate) use helpers::exec_ext;
 pub(super) use helpers::{await_value, holder_array_values, set_proto, template_object};
@@ -43,7 +43,7 @@ mod with_env;
 
 pub(super) use with_env::skip_empty_scope_step;
 
-use define::{define_accessor_prop, define_computed_prop, define_data_prop};
+use define::{define_accessor_prop, define_class, define_computed_prop, define_data_prop};
 
 pub(super) use direct_eval::{
     GlobalLookup, clear_global_identifier, is_global_object, sync_global_write,
@@ -198,22 +198,15 @@ fn step_ext(
     if op_byte == ExtOp::IterStep as u8 {
         return iterator_op(vm, host, ExtOp::IterStep, args, instr_pc, pc, base);
     }
+    if op_byte == ExtOp::AsyncIterStep as u8 {
+        return iter::async_iter_step_op(vm, host, args.arg0, payload, instr_pc);
+    }
     // With a payload it makes the error itself, and the register only holds what that is about.
     if op_byte == ExtOp::Throw as u8
         && payload == 0
         && exception::throw_to_own_catch(vm, instr_pc, read_reg(vm, base, args.reg0()))
     {
         return ExtOutcome::Caught;
-    }
-    if op_byte == ExtOp::IterStepPair as u8 {
-        let regs = iter::BuiltinIter {
-            value: base + usize::from(args.reg0()),
-            iter: base + usize::from(args.arg0 >> 8),
-        };
-        if iter::step_pair(vm, regs) {
-            *pc = (i64::from(instr_pc) + 2 + sign_extend_24(payload)) as u32;
-        }
-        return ExtOutcome::Continue;
     }
     let Some(op) = decode_extop(op_byte) else {
         return error_outcome(
@@ -294,6 +287,7 @@ fn run_ext_step(
         ExtOp::NewClosure
         | ExtOp::CloseUpvals
         | ExtOp::CreateClass
+        | ExtOp::DefineClass
         | ExtOp::SetHomeObject
         | ExtOp::CreatePrivateKey
         | ExtOp::GetPrivateKey
@@ -311,6 +305,9 @@ fn run_ext_step(
         | ExtOp::IterStep
         | ExtOp::IterSkipClose
         | ExtOp::IterStepPair
+        | ExtOp::AsyncIterOpen
+        | ExtOp::AsyncIterStep
+        | ExtOp::UnpackArray
         | ExtOp::IterClose
         | ExtOp::Yield
         | ExtOp::YieldStar
@@ -578,9 +575,24 @@ fn run_property(
             Ok(put_bool(vm, base, reg, result))
         }
         ExtOp::CopyDataProps => {
-            let dest = read_reg(vm, base, reg);
+            let mode = (args.arg0 >> 8) as u8;
             let source = read_reg(vm, base, args.b0());
             let excluded = (args.b1() != 0).then(|| read_reg(vm, base, args.b1()));
+            if mode != 0 {
+                let class = crate::heap::SlabClass::from_u8(mode - 1)
+                    .unwrap_or(crate::heap::SlabClass::Class2);
+                let roots = vm.enter_roots();
+                vm.root_temp(source);
+                let new_obj =
+                    Value::from_object(vm.alloc_ordinary_empty(class, vm.intrinsics.object_proto));
+                vm.root_temp(new_obj);
+                let res = property::copy_data_properties(vm, host, new_obj, source, excluded);
+                vm.exit_roots(roots);
+                res?;
+                write_reg(vm, base, reg, new_obj);
+                return Ok(ExtOutcome::Continue);
+            }
+            let dest = read_reg(vm, base, reg);
             property::copy_data_properties(vm, host, dest, source, excluded)?;
             Ok(ExtOutcome::Continue)
         }
@@ -700,6 +712,11 @@ fn run_class(
             super::call::create_class(vm, host, base, reg, args.atom16(), heritage, instr_pc)?;
             Ok(ExtOutcome::Continue)
         }
+        ExtOp::DefineClass => {
+            let heritage = (args.payload >> 16) as u16;
+            define_class(vm, host, base, reg, args.atom16(), heritage)?;
+            Ok(ExtOutcome::Continue)
+        }
         ExtOp::SetHomeObject => {
             let home = read_reg(vm, base, args.b0());
             upvalue::set_closure_home(vm, read_reg(vm, base, reg), home);
@@ -759,14 +776,16 @@ fn run_iter(
 ) -> Step {
     let reg = args.reg0();
     match op {
-        ExtOp::GetIter | ExtOp::ForInStart => {
+        ExtOp::GetIter => {
             let source = read_reg(vm, base, args.b0());
-            let token = if op == ExtOp::GetIter {
-                iter::get_iter(vm, host, source, instr_pc)?
-            } else {
-                iter::for_in_start(vm, host, source, instr_pc)?
-            };
-            Ok(put(vm, base, reg, token))
+            let token = iter::get_iter(vm, host, source, instr_pc)?;
+            put(vm, base, reg, token);
+            Ok(ExtOutcome::Continue)
+        }
+        ExtOp::ForInStart => {
+            let source = read_reg(vm, base, args.b0());
+            iter::for_in_start_register(vm, host, source, base + usize::from(reg), instr_pc)?;
+            Ok(ExtOutcome::Continue)
         }
         ExtOp::IterNext | ExtOp::ForInNext => {
             let site = iter::IterSite {
@@ -776,12 +795,18 @@ fn run_iter(
                 payload: args.payload,
                 instr_pc,
             };
-            iter::iter_next_register(vm, host, site, pc)?;
+            if op == ExtOp::ForInNext {
+                iter::for_in_next_register(vm, host, site, pc)?;
+            } else {
+                iter::iter_next_register(vm, host, site, pc)?;
+            }
             Ok(ExtOutcome::Continue)
         }
         ExtOp::IterOpen | ExtOp::IterStep | ExtOp::IterSkipClose | ExtOp::IterStepPair => {
             Ok(iterator_op(vm, host, op, args, instr_pc, pc, base))
         }
+        ExtOp::AsyncIterOpen | ExtOp::AsyncIterStep => Ok(ExtOutcome::Continue),
+        ExtOp::UnpackArray => Ok(unpack_array_op(vm, host, args, instr_pc, pc, base)),
         ExtOp::IterClose => {
             let token = read_reg(vm, base, reg);
             iter::iter_close(vm, token);

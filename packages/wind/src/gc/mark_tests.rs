@@ -11,6 +11,9 @@ use crate::heap::{
 };
 use crate::host::NoopHostHooks;
 
+#[path = "mark_async_tests.rs"]
+mod async_tests;
+
 #[test]
 fn drain_marks_fast_paths_wakes_lazy_weak_entries_and_restores_static_slot() {
     let mut heap = Heap::new();
@@ -551,25 +554,22 @@ fn plain_closure_upvalue_batch_and_overflow_object_fast_paths() {
                 .heap_mut()
                 .set_inline(closure, 0, Value::from_object(inline_child))
         );
-        let u0 = scope.heap_mut().alloc_upvalue(UpvalueCell {
-            value: Value::from_object(u_obj0),
-            open: false,
-        });
-        let u1 = scope.heap_mut().alloc_upvalue(UpvalueCell {
-            value: Value::from_object(u_obj1),
-            open: false,
-        });
-        let u2 = scope.heap_mut().alloc_upvalue(UpvalueCell {
-            value: Value::from_object(u_obj2),
-            open: false,
-        });
-        let u3 = scope.heap_mut().alloc_upvalue(UpvalueCell {
-            value: Value::from_string(u_str),
-            open: false,
-        });
+        let u0 = scope
+            .heap_mut()
+            .alloc_upvalue(UpvalueCell::closed(Value::from_object(u_obj0)));
+        let u1 = scope
+            .heap_mut()
+            .alloc_upvalue(UpvalueCell::closed(Value::from_object(u_obj1)));
+        let u2 = scope
+            .heap_mut()
+            .alloc_upvalue(UpvalueCell::closed(Value::from_object(u_obj2)));
+        let u3 = scope
+            .heap_mut()
+            .alloc_upvalue(UpvalueCell::closed(Value::from_string(u_str)));
+        let upvalues = scope.heap_mut().upval_lists.alloc_slice(&[u0, u1, u2, u3]);
         let closure_index = scope.heap_mut().alloc_closure(ClosureData {
             env: Some(env_obj),
-            upvalues: vec![u0, u1, u2, u3],
+            upvalues,
             home: Some(home_obj),
         });
         scope
@@ -774,4 +774,202 @@ fn drain_fast_marks_shared_array_owner_and_reclaims_when_unreachable() {
     assert!(!heap.is_live(owner));
     assert!(heap.elements.get(elems).is_none());
     assert_eq!(heap.miscounted(), []);
+}
+
+#[test]
+fn drain_full_in_handles_batches_pending_scan_dirty_protos_and_waiting() {
+    let mut heap = Heap::new();
+    let mut hooks = NoopHostHooks;
+    let (proto_a, proto_b, leaves, old_nodes, dirty_leaf, weak_val, weak_map, elems, root) = {
+        let mut scope = RootScope::new(&mut heap);
+        let proto_a = scope
+            .heap_mut()
+            .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Ordinary));
+        scope.root_obj(proto_a);
+        let proto_b = scope
+            .heap_mut()
+            .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Ordinary));
+        scope.root_obj(proto_b);
+        let mut leaves = Vec::new();
+        for _ in 0..6 {
+            let id = scope
+                .heap_mut()
+                .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Ordinary));
+            scope.root_obj(id);
+            leaves.push(id);
+        }
+        let mut old_nodes = Vec::new();
+        let mut node_header = ObjHeader::new(ObjectKind::Ordinary);
+        node_header.proto = Some(proto_a);
+        for &leaf in &leaves {
+            let id = scope
+                .heap_mut()
+                .alloc_object(SlabClass::Class1, node_header);
+            scope.root_obj(id);
+            assert!(scope.heap_mut().set_inline(id, 0, Value::from_object(leaf)));
+            old_nodes.push(id);
+        }
+        let dirty_leaf = scope
+            .heap_mut()
+            .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Ordinary));
+        scope.root_obj(dirty_leaf);
+        let weak_val = scope
+            .heap_mut()
+            .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Ordinary));
+        scope.root_obj(weak_val);
+        let weak_map = scope
+            .heap_mut()
+            .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::WeakMap));
+        scope.root_obj(weak_map);
+        let weak_raw = scope.heap_mut().weak_maps.alloc_raw(WeakMapData::default());
+        scope.heap_mut().set_payload(weak_map, u64::from(weak_raw));
+        let root = scope
+            .heap_mut()
+            .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Array));
+        scope.root_obj(root);
+        let mut values = Vec::new();
+        values.extend(old_nodes[0..4].iter().map(|&id| Value::from_object(id)));
+        values.push(Value::from_object(weak_map));
+        values.push(Value::UNDEFINED);
+        values.extend(old_nodes[4..6].iter().map(|&id| Value::from_object(id)));
+        let elems = scope
+            .heap_mut()
+            .alloc_elements(ElementsKind::PackedValues(values));
+        let mut root_header = scope.heap().header(root);
+        root_header.elements = Some(elems);
+        scope.heap_mut().set_header(root, &root_header);
+        (
+            proto_a, proto_b, leaves, old_nodes, dirty_leaf, weak_val, weak_map, elems, root,
+        )
+    };
+    collect(
+        &mut heap,
+        &[
+            Value::from_object(root),
+            Value::from_object(proto_b),
+            Value::from_object(dirty_leaf),
+            Value::from_object(weak_val),
+        ],
+        &mut hooks,
+    );
+    let dirty_node = {
+        let mut scope = RootScope::new(&mut heap);
+        scope.root_obj(root);
+        scope.root_obj(proto_b);
+        scope.root_obj(dirty_leaf);
+        scope.root_obj(weak_val);
+        let mut hdr_with_proto_b = ObjHeader::new(ObjectKind::Ordinary);
+        hdr_with_proto_b.proto = Some(proto_b);
+        scope.heap_mut().alloc_pair_object(
+            hdr_with_proto_b,
+            Value::from_object(dirty_leaf),
+            Value::UNDEFINED,
+        )
+    };
+    assert!(
+        heap.elements
+            .overwrite(elems, 5, Value::from_object(dirty_node))
+            .is_some()
+    );
+    assert_eq!(
+        heap.get_word(dirty_node.raw(), 3) & u64::from(FLAG_CLEAN),
+        0
+    );
+    let clean_batch = [
+        old_nodes[0].raw(),
+        old_nodes[1].raw(),
+        old_nodes[2].raw(),
+        old_nodes[3].raw(),
+    ];
+    let (proto_diff, and3) =
+        mark_full::prefetch_batch(heap.cells.as_slice(), &clean_batch, proto_a.raw());
+    assert_eq!(proto_diff, 0);
+    assert_ne!(and3 & u64::from(FLAG_CLEAN), 0);
+    let mixed_batch = [
+        old_nodes[0].raw(),
+        dirty_node.raw(),
+        old_nodes[1].raw(),
+        old_nodes[2].raw(),
+    ];
+    let (proto_diff, and3) =
+        mark_full::prefetch_batch(heap.cells.as_slice(), &mixed_batch, proto_a.raw());
+    assert_ne!(proto_diff, 0);
+    assert_eq!(and3 & u64::from(FLAG_CLEAN), 0);
+    let boundary = [(heap.cells.len() - 2) as u32, u32::MAX];
+    let _ = mark_full::prefetch_batch(heap.cells.as_slice(), &boundary, proto_a.raw());
+
+    let mut work = Work::new();
+    work.full = true;
+    add_roots(&mut heap, &mut work, &[Value::from_object(root)]);
+    work.waiting.get_or_insert_with(Default::default).insert(
+        Value::from_object(dirty_leaf),
+        smallvec::smallvec![Value::from_object(weak_val)],
+    );
+    mark_full::drain_full_in(&mut heap, &mut work);
+    assert!(work.gray.is_empty() && work.values.is_empty());
+    assert_eq!(work.weak_maps.len(), 1);
+    assert!(!work.has_waiting());
+    assert_eq!(work.visited, 19);
+    let mut reachable = vec![proto_a, proto_b, dirty_leaf, weak_map, root, dirty_node];
+    reachable.extend(leaves.iter().copied());
+    reachable.extend(old_nodes.iter().copied());
+    let mut all = reachable.clone();
+    all.push(weak_val);
+    for id in all {
+        assert!(heap.marks.contains(id.raw()));
+    }
+    assert_ne!(
+        heap.get_word(dirty_node.raw(), 3) & u64::from(FLAG_CLEAN),
+        0
+    );
+
+    work.clear();
+    work.full = true;
+    add_roots(&mut heap, &mut work, &[Value::from_object(root)]);
+    mark_full::drain_full_in(&mut heap, &mut work);
+    assert_eq!(work.visited, 18);
+    for id in reachable {
+        assert!(heap.marks.contains(id.raw()));
+    }
+}
+
+#[cfg(not(feature = "gc_zeal"))]
+#[test]
+fn collect_uses_batched_full_mark_above_prefetch_threshold() {
+    let mut heap = Heap::new();
+    let mut hooks = NoopHostHooks;
+    let count = 22_000;
+    let proto = heap.alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Ordinary));
+    let mut header = ObjHeader::new(ObjectKind::Ordinary);
+    header.proto = Some(proto);
+    let mut nodes = Vec::with_capacity(count);
+    for _ in 0..count {
+        nodes.push(heap.alloc_object(SlabClass::Class4, header));
+    }
+    for i in 0..count {
+        let left = 2 * i + 1;
+        if left < count {
+            assert!(heap.set_inline(nodes[i], 0, Value::from_object(nodes[left])));
+        }
+        let right = 2 * i + 2;
+        if right < count {
+            assert!(heap.set_inline(nodes[i], 1, Value::from_object(nodes[right])));
+        }
+    }
+    for _ in 0..16 {
+        heap.alloc_object(SlabClass::Class1, ObjHeader::new(ObjectKind::Ordinary));
+    }
+    assert!(heap.cells.len() >= mark_full::MIN_PREFETCH_GRANULES);
+    let stats = collect(&mut heap, &[Value::from_object(nodes[0])], &mut hooks);
+    assert!(stats.full);
+    assert_eq!(stats.objects_visited, count + 1);
+    assert_eq!(stats.objects_freed, 16);
+    assert!(heap.is_live(proto));
+    assert!(heap.is_live(nodes[0]));
+    assert!(heap.is_live(nodes[count - 1]));
+    assert!(heap.miscounted().is_empty());
+    let stats2 = collect(&mut heap, &[Value::from_object(nodes[0])], &mut hooks);
+    assert_eq!(stats2.objects_visited, count + 1);
+    assert_eq!(stats2.objects_freed, 0);
+    assert!(heap.miscounted().is_empty());
 }

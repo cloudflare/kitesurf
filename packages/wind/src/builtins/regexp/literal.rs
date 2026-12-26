@@ -28,6 +28,65 @@ fn is_plain_ascii_byte(b: u8) -> bool {
     mask & (1u64 << (b & 63)) == 0
 }
 
+fn decode_ascii_escape(byte: u8) -> Option<u8> {
+    match byte {
+        b't' => Some(b'\t'),
+        b'n' => Some(b'\n'),
+        b'r' => Some(b'\r'),
+        b'f' => Some(0x0C),
+        b'v' => Some(0x0B),
+        b'^' | b'$' | b'\\' | b'.' | b'*' | b'+' | b'?' | b'(' | b')' | b'[' | b']' | b'{'
+        | b'}' | b'|' | b'/' | b'-' | b'#' | b'&' | b'\'' | b'"' => Some(byte),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn may_be_ascii_literal(strings: &StringArena, pat_id: Sid) -> bool {
+    if !pat_id.is_gc_managed() {
+        return pat_id != Sid::EMPTY && is_plain_ascii_byte((pat_id.0 - 1) as u8);
+    }
+    match strings.text(pat_id) {
+        Some(Text::Latin1([first, rest @ ..])) => {
+            is_plain_ascii_byte(*first)
+                || (*first == b'\\'
+                    && rest
+                        .first()
+                        .is_some_and(|&b| decode_ascii_escape(b).is_some()))
+        }
+        _ => false,
+    }
+}
+
+fn decode_ascii_literal<'a>(pat: &'a [u8], buf: &'a mut [u8; 32]) -> Option<&'a [u8]> {
+    if pat.is_empty() {
+        return None;
+    }
+    if pat.iter().all(|&b| is_plain_ascii_byte(b)) {
+        return Some(pat);
+    }
+    let mut i = 0usize;
+    let mut out = 0usize;
+    while i < pat.len() {
+        if out >= buf.len() {
+            return None;
+        }
+        let b = pat[i];
+        if b == b'\\' {
+            buf[out] = decode_ascii_escape(*pat.get(i + 1)?)?;
+            out += 1;
+            i += 2;
+        } else if is_plain_ascii_byte(b) {
+            buf[out] = b;
+            out += 1;
+            i += 1;
+        } else {
+            return None;
+        }
+    }
+    (out > 0).then_some(&buf[..out])
+}
+
 enum LiteralOutcome {
     Miss,
     Hit { result: Sid, last: Range<u32> },
@@ -184,9 +243,11 @@ fn replace_literal_core(
     ) else {
         return None;
     };
-    if pat.is_empty() || !pat.iter().all(|&b| is_plain_ascii_byte(b)) || with.contains(&b'$') {
+    if with.contains(&b'$') {
         return None;
     }
+    let mut pat_buf = [0u8; 32];
+    let pat = decode_ascii_literal(pat, &mut pat_buf)?;
     let input_len = haystack.len();
     let pat_len = pat.len();
     let Some(first) = find_lit(haystack, pat) else {
@@ -278,23 +339,30 @@ pub(crate) fn replace_literal_shortcut(vm: &mut Vm, rx: V, input: Sid, template:
     if !verdict.has(RegExpProtocol::EXEC) || !verdict.has(RegExpProtocol::REPLACE) {
         return V::EMPTY;
     }
-    if head.flags.0 & (Flags::IGNORE_CASE | Flags::STICKY) != 0 {
+    let flags_bits = head.flags.0;
+    if flags_bits & Flags::STICKY != 0 {
         return V::EMPTY;
     }
-    let global = head.flags.0 & Flags::GLOBAL != 0;
-    let Some(Ok(outcome)) = replace_literal_core(vm, head.source, input, template, global) else {
-        return V::EMPTY;
-    };
-    if global {
-        plain::store_inline_li(vm, head.id, head.raw_li, 0);
-    }
-    match outcome {
-        LiteralOutcome::Miss => sv(input),
-        LiteralOutcome::Hit { result, last } => {
-            legacy::record_match_only(vm, input, last.start, last.end);
-            sv(result)
+    let global = flags_bits & Flags::GLOBAL != 0;
+    if flags_bits & Flags::IGNORE_CASE == 0 && may_be_ascii_literal(&vm.heap.strings, head.source) {
+        match replace_literal_core(vm, head.source, input, template, global) {
+            Some(Ok(outcome)) => {
+                if global {
+                    plain::store_inline_li(vm, head.id, head.raw_li, 0);
+                }
+                return match outcome {
+                    LiteralOutcome::Miss => sv(input),
+                    LiteralOutcome::Hit { result, last } => {
+                        legacy::record_match_only(vm, input, last.start, last.end);
+                        sv(result)
+                    }
+                };
+            }
+            Some(Err(_)) => return V::EMPTY,
+            None => {}
         }
     }
+    super::fast_replace::replace_cached_shortcut(vm, &head, input, template)
 }
 
 #[inline(never)]
@@ -309,20 +377,26 @@ pub(crate) fn replace_literal_direct(
     if !verdict.has(RegExpProtocol::EXEC) || !verdict.has(RegExpProtocol::REPLACE) {
         return V::EMPTY;
     }
-    if flags_bits & (Flags::IGNORE_CASE | Flags::STICKY) != 0 {
+    if flags_bits & Flags::STICKY != 0 {
         return V::EMPTY;
     }
     let global = flags_bits & Flags::GLOBAL != 0;
-    let Some(Ok(outcome)) = replace_literal_core(vm, source, input, template, global) else {
-        return V::EMPTY;
-    };
-    match outcome {
-        LiteralOutcome::Miss => sv(input),
-        LiteralOutcome::Hit { result, last } => {
-            legacy::record_match_only(vm, input, last.start, last.end);
-            sv(result)
+    if flags_bits & Flags::IGNORE_CASE == 0 && may_be_ascii_literal(&vm.heap.strings, source) {
+        match replace_literal_core(vm, source, input, template, global) {
+            Some(Ok(outcome)) => {
+                return match outcome {
+                    LiteralOutcome::Miss => sv(input),
+                    LiteralOutcome::Hit { result, last } => {
+                        legacy::record_match_only(vm, input, last.start, last.end);
+                        sv(result)
+                    }
+                };
+            }
+            Some(Err(_)) => return V::EMPTY,
+            None => {}
         }
     }
+    super::fast_replace::replace_cached_direct(vm, source, flags_bits, input, template)
 }
 
 #[cfg(test)]
@@ -579,5 +653,44 @@ mod tests {
         assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
         engine.realm_mut().vm.reset_fuel(u64::MAX);
         assert_eq!(engine.eval_script("RegExp.$1").expect("statics"), "q");
+    }
+
+    #[test]
+    fn escaped_ascii_literals_replace_and_preserve_statics() {
+        let mut buf = [0u8; 32];
+        assert_eq!(decode_ascii_literal(br"\\", &mut buf), Some(&b"\\"[..]));
+        assert_eq!(decode_ascii_literal(br"\t", &mut buf), Some(&b"\t"[..]));
+        assert_eq!(decode_ascii_literal(br"\{0\}", &mut buf), Some(&b"{0}"[..]));
+        assert_eq!(decode_ascii_literal(br"\?", &mut buf), Some(&b"?"[..]));
+        assert_eq!(decode_ascii_literal(br"a?", &mut buf), None);
+        assert_eq!(decode_ascii_literal(br"\w", &mut buf), None);
+        assert_eq!(decode_ascii_literal(br"\1", &mut buf), None);
+        assert_eq!(decode_ascii_literal(br"a\", &mut buf), None);
+
+        let source = r#"
+            "a\\b#c+d&e?f\tg{0}h\"i"
+                .replace(/\\/g, "_")
+                .replace(/\#/g, "_")
+                .replace(/\+/g, "_")
+                .replace(/\&/g, "_")
+                .replace(/\?/g, "_")
+                .replace(/\t/g, "_")
+                .replace(/\{0\}/g, "_")
+                .replace(/\"/g, "_")
+        "#;
+        assert_eq!(
+            crate::eval_fresh(source).expect("escaped literals"),
+            "a_b_c_d_e_f_g_h_i"
+        );
+        let statics = r#"(() => {
+            "a\\b".replace(/\\/g, "");
+            return String(RegExp.lastMatch === "\\"
+                && RegExp.leftContext === "a"
+                && RegExp.rightContext === "b");
+        })()"#;
+        assert_eq!(
+            crate::eval_fresh(statics).expect("escaped literal statics"),
+            "true"
+        );
     }
 }

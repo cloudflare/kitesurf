@@ -493,18 +493,25 @@ impl<'a> Compiler<'a> {
             ExprKind::Number(n) => Some(Folded::Number(*n)),
             ExprKind::Boolean(b) => Some(Folded::Bool(*b)),
             ExprKind::Null => Some(Folded::Null),
-            ExprKind::String(id) => {
-                let units = self.strings.units(*id);
-                if units.len() > 4096 {
-                    return None;
+            ExprKind::String(id) => match self.strings.slice(*id) {
+                PoolStr::Ascii(bytes) => {
+                    if bytes.len() > 4096 {
+                        return None;
+                    }
+                    Some(Folded::Str(bytes.iter().map(|&b| u16::from(b)).collect()))
                 }
-                Some(Folded::Str(SmallVec::from_slice(units)))
-            }
+                PoolStr::Utf16(units) => {
+                    if units.len() > 4096 {
+                        return None;
+                    }
+                    Some(Folded::Str(SmallVec::from_slice(units)))
+                }
+            },
             ExprKind::Paren { inner } => self.fold_expr_depth(*inner, depth + 1),
             ExprKind::Unary { op, arg } => self.fold_unary(*op, *arg, depth),
             ExprKind::Binary { op, left, right } => {
-                let b = self.fold_expr_depth(*right, depth + 1)?;
                 let a = self.fold_expr_depth(*left, depth + 1)?;
+                let b = self.fold_expr_depth(*right, depth + 1)?;
                 apply_binary_const(*op, &a, &b)
             }
             _ => None,
@@ -582,8 +589,7 @@ impl<'a> Compiler<'a> {
         flags: RegExpFlags,
         span: Span,
     ) -> Result<(), JsError> {
-        let strings = self.strings;
-        let pattern_id = self.heap.strings.intern_utf16(strings.units(pattern));
+        let pattern_id = self.intern_pool_str(pattern);
         let pat_idx = self.intern_const(Value::from_string(pattern_id))?;
         if let Ok(pat) = u16::try_from(pat_idx) {
             let payload = u32::from(pat) | (u32::from(flags.0) << 16);
@@ -670,18 +676,25 @@ impl<'a> Compiler<'a> {
             _ => 1,
         };
         let key_count: usize = entries.iter().map(expected).sum();
-        let class = if key_count == 0 {
-            2u16
-        } else if key_count <= 2 {
-            1
-        } else if key_count <= 4 {
-            2
-        } else {
-            3
+        let class = match key_count {
+            0 | 3..=4 => 2u16,
+            1..=2 => 1,
+            5..=6 => 3,
+            _ => 4,
         };
-        let learn = u16::from(key_count <= 2) * crate::heap::NEW_OBJECT_LEARN;
-        let bx = (class << 14) | learn;
-        self.emit_abx(Opcode::NewObject, dst, bx, span);
+        let entries = if let Some((&first_id, rest)) = entries.split_first()
+            && let PropAst::Spread { arg } = self.arena.props[first_id.0 as usize]
+        {
+            let (src, mark) = self.operand_reg(arg)?;
+            let arg0 = u16::from(dst) | ((class + 1) << 8);
+            self.emit_ext(ExtOp::CopyDataProps, arg0, u32::from(src), span);
+            self.free_temps(mark);
+            rest
+        } else {
+            let learn = u16::from(key_count <= 2) * crate::heap::NEW_OBJECT_LEARN;
+            self.emit_abx(Opcode::NewObject, dst, (class << 13) | learn, span);
+            entries
+        };
         for &prop_id in entries {
             self.emit_object_prop(dst, prop_id, span)?;
         }
@@ -701,24 +714,18 @@ impl<'a> Compiler<'a> {
         let parent = self.cur;
         let child = self.compile_child_function(func, parent, extra_flags)?;
         if let Some(atom) = name
-            && let Some(body) = self
-                .chunks
-                .get_mut(child)
-                .and_then(|entry| entry.as_resident_mut())
+            && let Some(chunk) = self.chunks.get_mut(child)
         {
-            body.name = atom;
-            if body
-                .code
-                .first()
-                .is_some_and(|word| decode_op(*word) == Opcode::CompileLazy)
-                && let Some(&lazy_id) = body.code.get(1)
-                && let Some(store) = self.lazy_store.as_mut()
-                && let Some(entry) = store
-                    .entries
-                    .get_mut(lazy_id as usize)
-                    .and_then(|slot| slot.as_mut())
-            {
-                entry.name = atom;
+            match &mut chunk.storage {
+                ChunkStorage::Resident(body) => body.name = atom,
+                ChunkStorage::Lazy(id) => {
+                    if let Some(store) = self.lazy_store.as_mut()
+                        && let Some(entry) = store.entry_mut(*id)
+                    {
+                        entry.set_name(atom);
+                    }
+                }
+                ChunkStorage::Swapped(_) | ChunkStorage::Freed(_) => {}
             }
         }
         let idx = self.push_child_chunk(child)?;
@@ -769,9 +776,7 @@ impl<'a> Compiler<'a> {
                 result
             }
             PropAst::Spread { arg } => {
-                let mark = self.temp_mark();
-                let src = self.alloc_temp(span)?;
-                self.compile_expr_to(*arg, src)?;
+                let (src, mark) = self.operand_reg(*arg)?;
                 self.emit_ext(ExtOp::CopyDataProps, obj as u16, src as u32, span);
                 self.free_temps(mark);
                 Ok(())

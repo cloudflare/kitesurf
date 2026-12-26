@@ -6,7 +6,7 @@
 
 use crate::atom::Atom;
 use crate::compiler::bytecode::InlineCache;
-use crate::compiler::emit::FuncCtx;
+use crate::compiler::emit::{FuncCtx, SMALL_MAP_LIMIT};
 use crate::value::SymbolId;
 
 /// Leaves slots for destructuring and class emitters, whose IC lookups have no uncached fallback.
@@ -57,17 +57,46 @@ impl FuncCtx {
     /// Without one, the instruction takes the key from a register.
     pub(crate) fn private_ic_slot(&mut self, place: u32) -> Option<u8> {
         let atom = InlineCache::private(place).atom;
-        if let Some(slot) = self.ic_atoms.iter().position(|&a| a == atom) {
-            return u8::try_from(slot).ok();
+        if let Some(slot) = self.shared_ic_slot(atom) {
+            return Some(slot);
         }
         if self.ic_atoms.len() >= OWNED_IC_SLOT_LIMIT {
             return None;
         }
+        Some(self.push_shared_ic(atom))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn build_ic_shared_map(&mut self) {
+        self.ic_shared_map.reserve(self.ic_atoms.len());
+        for (idx, &atom) in self.ic_atoms.iter().enumerate() {
+            if (self.literal_ics[idx >> 6] & (1u64 << (idx & 63))) == 0 {
+                self.ic_shared_map.entry(atom).or_insert(idx as u8);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push_shared_ic(&mut self, atom: Atom) -> u8 {
+        let idx = self.ic_atoms.len() as u8;
         self.ic_atoms.push(atom);
-        u8::try_from(self.ic_atoms.len() - 1).ok()
+        self.ic_shared_mask |= 1u64 << (atom.0 & 63);
+        if !self.ic_shared_map.is_empty() {
+            self.ic_shared_map.entry(atom).or_insert(idx);
+        } else if self.ic_atoms.len() > SMALL_MAP_LIMIT {
+            self.build_ic_shared_map();
+        }
+        idx
     }
 
     pub(crate) fn shared_ic_slot(&self, atom: Atom) -> Option<u8> {
+        if self.ic_shared_mask & (1u64 << (atom.0 & 63)) == 0 {
+            return None;
+        }
+        if !self.ic_shared_map.is_empty() {
+            return self.ic_shared_map.get(&atom).copied();
+        }
         self.ic_atoms
             .iter()
             .enumerate()
@@ -75,5 +104,27 @@ impl FuncCtx {
                 candidate == atom && (self.literal_ics[idx >> 6] & (1u64 << (idx & 63))) == 0
             })
             .map(|idx| idx as u8)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_ic_slot_ignores_literal_slots_across_map_threshold() {
+        let mut ctx = FuncCtx::new(None, false, false, Atom::INVALID);
+        for i in 1..=10u32 {
+            assert_eq!(ctx.literal_ic_slot(Atom(i)), Some((i - 1) as u8));
+        }
+        assert_eq!(ctx.shared_ic_slot(Atom(1)), None);
+        assert_eq!(ctx.shared_ic_slot(Atom(10)), None);
+        assert_eq!(ctx.push_shared_ic(Atom(1)), 10);
+        assert_eq!(ctx.shared_ic_slot(Atom(1)), Some(10));
+        assert_eq!(ctx.shared_ic_slot(Atom(2)), None);
+        assert_eq!(ctx.push_shared_ic(Atom(1)), 11);
+        assert_eq!(ctx.shared_ic_slot(Atom(1)), Some(10));
+        assert_eq!(ctx.private_ic_slot(3), Some(12));
+        assert_eq!(ctx.private_ic_slot(3), Some(12));
     }
 }

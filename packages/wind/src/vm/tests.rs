@@ -881,10 +881,10 @@ fn iterators_and_for_in_enumerate_values() {
         .expect("define k")
     );
     let mut for_in_code = Vec::new();
-    for_in_code.extend_from_slice(&encode_ext(ExtOp::ForInStart, 1, 0));
-    for_in_code.extend_from_slice(&encode_ext(ExtOp::ForInNext, 0x0102, 0));
-    for_in_code.push(encode_abx(Opcode::Return, 2, 0));
-    let for_in_id = vm.register_chunk(body(3, for_in_code));
+    for_in_code.extend_from_slice(&encode_ext(ExtOp::ForInStart, 2, 0));
+    for_in_code.extend_from_slice(&encode_ext(ExtOp::ForInNext, 0x0201, 0));
+    for_in_code.push(encode_abx(Opcode::Return, 1, 0));
+    let for_in_id = vm.register_chunk(body(6, for_in_code));
     let first_key =
         run(&mut vm, for_in_id, Value::from_object(object_id), &mut host).expect("for in");
     let text = vm

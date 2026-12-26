@@ -76,19 +76,54 @@ fn settle(vm: &mut Vm, result: OpResult, dest: Option<u8>) -> Ran {
     Ran::Done
 }
 
-/// Runs an `AddWrap` of two integers, or returns `false`.
-/// The other operands are left to `add_wrap_rest`.
+/// Converts a verified number (`i32` or `f64`) to IEEE-754 bits using an integer select.
+/// Selecting `u64` bits emits `cmov` instead of a branch that mispredicts on hash inputs.
+#[inline(always)]
+fn number_to_f64_bits(value: Value) -> u64 {
+    let from_int = f64::from(value.as_i32_unchecked()).to_bits();
+    if value.is_f64() {
+        value.to_bits()
+    } else {
+        from_int
+    }
+}
+
+/// Runs an `AddWrap` of two numbers whose wrapped sum fits in `i64`, or returns `false`.
+/// Non-numbers and out-of-range doubles (`|sum| >= 2^63` or `±Infinity`) go to `add_wrap_rest`.
 #[inline(always)]
 pub(super) fn fast_add_wrap(pin: Pin, word: u32, operand: u32) -> bool {
     let left = pin.reg(usize::from(decode_b(word)));
     let right = pin.reg(usize::from(decode_c(word)));
-    if !Value::both_i32(left, right) {
-        return false;
-    }
     let operand = WrapOperand::from_word(operand);
-    let sum = operand.sum(left.as_i32_unchecked(), right.as_i32_unchecked());
-    pin.set_reg(usize::from(decode_a(word)), Value::from_i32(sum));
+    let raw = if Value::both_i32(left, right) {
+        operand.raw_sum(left.as_i32_unchecked(), right.as_i32_unchecked())
+    } else if let Some(int) = fast_add_wrap_f64(operand, left, right) {
+        int
+    } else {
+        return false;
+    };
+    let cut = operand.cut(raw);
+    pin.set_reg(usize::from(decode_a(word)), Value::from_i32(cut));
     true
+}
+
+/// Completes `AddWrap` for number pairs containing an `f64` without leaving `run_u32`.
+/// Saturating `as i64` maps `NaN` to 0 like `ToInt32` and sends `±Infinity`/`|sum| >= 2^63` slow.
+#[inline(always)]
+fn fast_add_wrap_f64(operand: WrapOperand, left: Value, right: Value) -> Option<i32> {
+    if !Value::both_number(left, right) {
+        return None;
+    }
+    let a = f64::from_bits(number_to_f64_bits(left));
+    let b = match operand.ready_constant() {
+        Some(ready) => f64::from(ready),
+        None => f64::from_bits(number_to_f64_bits(right) ^ operand.sign_bit_mask()),
+    };
+    let int = (a + b) as i64;
+    if int == i64::MIN || int == i64::MAX {
+        return None;
+    }
+    Some(int as i32)
 }
 
 #[inline(never)]
@@ -308,5 +343,176 @@ fn convert_key(
         (0, false) => OpResult::Value(moved),
         (0, true) => ops::bitwise_slow(vm, host, Opcode::BitOr, moved, shift, pc),
         _ => ops::bitwise_slow(vm, host, Opcode::Shr, moved, shift, pc),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn add_wrap_f64_and_mask_cases_match_v8() {
+        let cases = [
+            ("((a, b) => (a + b) | 0)(0x80000000, 0x80000001)", "1"),
+            ("((a, b) => (a - b) | 0)(0x80000000, 1)", "2147483647"),
+            ("((a) => (a + 7) | 0)(2147483648.0)", "-2147483641"),
+            ("((a) => (a - 7) | 0)(2147483648.0)", "2147483641"),
+            ("((a) => (a - -3) | 0)(2147483648.0)", "-2147483645"),
+            ("((a, b) => (a + b) & 255)(4294967295.0, 2.9)", "1"),
+            (
+                "((a, b) => (a + b) & 0xffffffff)(0x7fffffff, 2)",
+                "-2147483647",
+            ),
+            ("((a, b) => (a - b) & -1)(-2147483648, 1)", "2147483647"),
+            (
+                "((a, b, c) => (a - b + c) | 0)(-2147483648, 1, 0.5)",
+                "-2147483648",
+            ),
+            ("((a, b) => (a + b) | 0)(1.7, 2.6)", "4"),
+            ("((a, b) => (a + b) | 0)(-1.7, -2.6)", "-4"),
+            (
+                "((a, b, c, d) => (a + b + c + d) | 0)(9007199254740992, 1, 1, 0)",
+                "0",
+            ),
+            (
+                "((a, b, c, d) => (a + b + c + d) | 0)(0x7fffffff, 1, 9007199254740992, 1)",
+                "-2147483648",
+            ),
+            ("((a, b) => (a + b) | 0)(9223372036854775808, 1)", "0"),
+            ("((a, b) => (a + b) | 0)(-9223372036854775808, 0)", "0"),
+            ("((a, b) => (a + b) | 0)(1e20, 7)", "1661992960"),
+            ("Object.is(((a, b) => (a + b) | 0)(-0, -0), 0)", "true"),
+            ("Object.is(((a, b) => (a - b) | 0)(-0, 0), 0)", "true"),
+            ("((a, b) => (a + b) | 0)(NaN, 1)", "0"),
+            ("((a, b) => (a + b) | 0)(Infinity, 1)", "0"),
+            ("((a, b) => (a - b) | 0)(-Infinity, 1)", "0"),
+            ("((a, b) => (a - b) | 0)(Infinity, Infinity)", "0"),
+            (
+                "((a, b, c, d) => (a + b + c + d) | 0)('1', 2, 3, 0)",
+                "1230",
+            ),
+            (
+                "((a, b, c, d) => (a + b + c + d) | 0)(0x7fffffff, 1, '1', 0)",
+                "10",
+            ),
+            (
+                "try { ((a, b) => (a + b) | 0)(1n, 2) } catch (e) { e.name }",
+                "TypeError",
+            ),
+            (
+                "try { ((a, b) => (a + b) | 0)(1n, 2n) } catch (e) { e.name }",
+                "TypeError",
+            ),
+            (
+                "try { ((a, b) => (a + b) & 0xffffffff)(1n, 2n) } catch (e) { e.name }",
+                "TypeError",
+            ),
+            (
+                "((a, b, c) => (a * b + c) | 0)(1000000, 1000000, 3)",
+                "-727379965",
+            ),
+            (
+                "((a, b, c) => (a + b + c) >>> 0)(0x7fffffff, 1, 1)",
+                "2147483649",
+            ),
+            (
+                "(() => { const log = []; \
+                 const left = { valueOf() { log.push('L'); return 2147483648; } }; \
+                 const right = { valueOf() { log.push('R'); return 0.5; } }; \
+                 return ((left + right) | 0) + ':' + log.join(''); })()",
+                "-2147483648:LR",
+            ),
+            (
+                "(() => { const log = []; \
+                 const left = { valueOf() { log.push('L'); throw new RangeError('x'); } }; \
+                 const right = { valueOf() { log.push('R'); return 0.5; } }; \
+                 try { return (left + right) | 0 } \
+                 catch (e) { return e.name + ':' + log.join('') } })()",
+                "RangeError:L",
+            ),
+        ];
+        for (source, expected) in cases {
+            let got = crate::eval_fresh(source).unwrap_or_else(|error| error.to_string());
+            assert_eq!(got, expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn random_wrapped_sum_chains_agree_with_unfused() {
+        const POOL: [&str; 25] = [
+            "0",
+            "1",
+            "-1",
+            "0x7fffffff",
+            "-2147483648",
+            "0x80000000",
+            "0xffffffff",
+            "0xdeadbeef",
+            "0.5",
+            "-1.7",
+            "2.6",
+            "9007199254740992",
+            "9223372036854775808",
+            "-9223372036854775808",
+            "1e20",
+            "-0",
+            "NaN",
+            "Infinity",
+            "-Infinity",
+            "'1'",
+            "'0'",
+            "null",
+            "undefined",
+            "{ valueOf() { return 0.5; } }",
+            "2n",
+        ];
+        let mut seed = 0x12345678u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let count = if cfg!(feature = "gc_zeal") { 40 } else { 200 };
+        let mut cases = String::new();
+        for i in 0..count {
+            if i > 0 {
+                cases.push(',');
+            }
+            cases.push('[');
+            for j in 0..4 {
+                if j > 0 {
+                    cases.push(',');
+                }
+                let index = (next() as usize) % POOL.len();
+                cases.push_str(POOL[index]);
+            }
+            cases.push(']');
+        }
+        let source = format!(
+            "[...[]]; const id = (x) => x, bad = []; const cases = [{cases}];
+             const fused = [
+                 (a, b, c, d) => (a + b + c + d) | 0,
+                 (a, b, c, d) => (a - b + c - d) & 0xffffffff,
+                 (a, b, c) => (a + b) & 255,
+                 (a) => (a + 7) | 0,
+                 (a) => (a - 7) | 0,
+             ];
+             const single = [
+                 (a, b, c, d) => id(a + b + c + d) | 0,
+                 (a, b, c, d) => id(a - b + c - d) & 0xffffffff,
+                 (a, b, c) => id(a + b) & 255,
+                 (a) => id(a + 7) | 0,
+                 (a) => id(a - 7) | 0,
+             ];
+             const run = (f, args) => {{
+                 try {{ return f(...args); }} catch (e) {{ return e.name; }}
+             }};
+             for (const args of cases) for (let i = 0; i < fused.length; i++) {{
+                 const x = run(fused[i], args), y = run(single[i], args);
+                 if (!Object.is(x, y)) bad.push(args.map(String).join('/') + '=' + x + '/' + y);
+             }}
+             bad.length"
+        );
+        let result = crate::eval_fresh(&source).expect("eval");
+        assert_eq!(result, "0");
     }
 }

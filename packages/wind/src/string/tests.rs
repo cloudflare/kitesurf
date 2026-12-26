@@ -66,10 +66,7 @@ fn lone_surrogates_survive_utf16_slicing_and_ropes() {
     assert_eq!(arena.code_units(rope), vec![0xD800, 0xDC00]);
     arena.flatten(rope);
     assert_eq!(arena.code_units(rope), vec![0xD800, 0xDC00]);
-    assert!(matches!(
-        arena.get(rope).map(|data| &data.kind),
-        Some(StringKind::Utf16(_))
-    ));
+    assert!(matches!(arena.get(rope), Some(JsStringData::Utf16 { .. })));
     assert_eq!(arena.to_rust_string_lossy(high), "\u{FFFD}");
     assert_eq!(arena.to_rust_string_lossy(rope), "\u{10000}");
 }
@@ -139,7 +136,10 @@ fn hashes_are_nonzero_cached_and_content_stable() {
     let second = arena.intern_utf16(&[0x0100, 0x0101]);
     let hash = arena.hash_of(first);
     assert_ne!(hash, 0);
-    assert_eq!(arena.get(first).map(|data| data.hash), Some(hash));
+    assert_eq!(
+        arena.get(first).map(|data| data.known_hash_raw()),
+        Some(hash)
+    );
     assert_eq!(arena.hash_of(first), hash);
     let second_hash = arena.hash_of(second);
     assert_ne!(second_hash, 0);
@@ -260,14 +260,11 @@ fn indexing_a_deep_rope_flattens_it_once() {
         text = arena.rope(text, StringId(1 + 97 + index % 26));
     }
     assert_eq!(arena.code_unit_for_index(text, 501), Some(97 + 499 % 26));
-    assert!(matches!(
-        arena.get(text).map(|data| &data.kind),
-        Some(StringKind::Rope { .. })
-    ));
+    assert!(matches!(arena.get(text), Some(JsStringData::Rope { .. })));
     assert_eq!(arena.code_unit_for_index(text, 0), Some(97));
     assert!(matches!(
-        arena.get(text).map(|data| &data.kind),
-        Some(StringKind::Ascii(_))
+        arena.get(text),
+        Some(JsStringData::AsciiLong { .. })
     ));
     assert_eq!(arena.code_unit_for_index(text, 502), None);
 }
@@ -294,8 +291,8 @@ fn shared_eval_source_promotes_once_and_preserves_reads() {
     let body = "function f() { return 1234567890; }";
     let id = arena.intern_str(body);
     assert!(matches!(
-        arena.get(id).map(|data| &data.kind),
-        Some(StringKind::Ascii(_))
+        arena.get(id),
+        Some(JsStringData::AsciiLong { .. })
     ));
     let bytes_before = arena.live_bytes();
     assert_eq!(bytes_before, body.len());
@@ -324,8 +321,8 @@ fn shared_eval_source_promotes_once_and_preserves_reads() {
     assert!(matches!(short, EvalSource::Owned(_)));
     assert_eq!(short.as_str(), "1 + 2");
     assert!(matches!(
-        arena.get(short_id).map(|data| &data.kind),
-        Some(StringKind::Ascii(_))
+        arena.get(short_id),
+        Some(JsStringData::AsciiShort { .. })
     ));
     assert!(!arena.is_shared(short_id));
     let sub = arena.slice_view(id, 0, 20);
@@ -374,4 +371,230 @@ fn iterating_appended_text_flattens_it_once() {
     let source = "var s = '', n = 0; for (let i = 0; i < 20000; i++) s += i % 7 ? 'a' : '\\u{1F600}'; \
                   for (let c of s) n += c.length; [n, s.length, [...s].length].join()";
     assert_eq!(crate::eval_fresh(source).unwrap(), "22858,22858,20000");
+}
+
+#[test]
+fn take_and_restore_parse_text_at_short_boundary() {
+    let mut arena = StringArena::new();
+    for text in ["0123456789ab", "0123456789abc"] {
+        let id = arena.intern_str(text);
+        let live_before = arena.live_bytes();
+        let taken = arena.take_parse_text(id);
+        assert_eq!(taken.as_str(), text);
+        arena.restore_parse_text(taken);
+        assert_eq!(arena.to_rust_string_lossy(id), text);
+        assert_eq!(arena.live_bytes(), live_before);
+    }
+}
+
+#[test]
+fn switch_table_matches_short_and_long_dynamic_strings() {
+    let source = r#"
+        function pick(s) {
+          switch (s) {
+            case "a": return 1;
+            case "ab": return 2;
+            case "abcd": return 4;
+            case "abcde": return 5;
+            case "0123456789ab": return 12;
+            case "0123456789abc": return 13;
+            default: return 0;
+          }
+        }
+        [
+          pick("a"), pick("ab"), pick("ab" + "cd"), pick("ab" + "cde"),
+          pick("012345" + "6789ab"), pick("012345" + "6789abc"), pick("miss")
+        ].join(",")
+    "#;
+    assert_eq!(crate::eval_fresh(source).unwrap(), "1,2,4,5,12,13,0");
+}
+
+#[test]
+fn short_cmp_and_eq_handle_nuls_prefixes_and_representations() {
+    let mut arena = StringArena::new();
+    let mut ids = Vec::new();
+    for text in [
+        "",
+        "\0",
+        "\0\0",
+        "a",
+        "a\0",
+        "a\0b",
+        "ab",
+        "abcdefgh",
+        "abcdefgh\0",
+        "abcdefgh\0a",
+        "abcdefghijk",
+        "abcdefghijkl",
+        "abcdefghijklm",
+    ] {
+        ids.push(arena.intern_str(text));
+    }
+    ids.push(arena.intern_known_ascii(b"abcdefghijklm"));
+    ids.push(arena.intern_latin1(b"a\xe9"));
+    ids.push(arena.intern_utf16(&[0x61, 0x03b1]));
+    let base = arena.intern_str("xxabcyy");
+    ids.push(arena.slice_view(base, 2, 3));
+    let ab = arena.intern_str("ab");
+    let c = arena.intern_str("c");
+    ids.push(arena.rope(ab, c));
+    let units: Vec<Vec<u16>> = ids.iter().map(|&id| arena.code_units(id)).collect();
+    for (i, &a) in ids.iter().enumerate() {
+        for (j, &b) in ids.iter().enumerate() {
+            let expected = units[i].cmp(&units[j]);
+            assert_eq!(arena.compare(a, b), expected, "{a:?} <=> {b:?}");
+            assert_eq!(
+                arena.same_text(a, b),
+                units[i] == units[j],
+                "{a:?} == {b:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn join_add_fast_and_short_template_cover_copy_boundaries_and_numbers() {
+    use crate::value::Value;
+
+    let mut arena = StringArena::new();
+    let prefix = Value::from_string(arena.intern_str("pre"));
+    let suffix = Value::from_string(arena.intern_str("suf"));
+    for len in [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 12, 13, 15, 16, 17, 32] {
+        let part_text: String = (0..len)
+            .map(|index| char::from(b'a' + (index % 26) as u8))
+            .collect();
+        let part = Value::from_string(arena.intern_str(&part_text));
+        let parts = [prefix, part, suffix];
+        let expected = format!("pre{part_text}suf");
+        let joined = arena.join_add_fast(&parts).expect("join_add_fast");
+        let template = arena.short_template(&parts).expect("short_template");
+        for id in [joined, template] {
+            assert!(arena.is_ascii(id), "len {len}");
+            assert_eq!(
+                arena.ascii_bytes(id),
+                Some(expected.as_bytes()),
+                "len {len}"
+            );
+            assert_eq!(arena.to_rust_string_lossy(id), expected, "len {len}");
+        }
+    }
+    let numbers = [
+        (Value::from_i32(0), "0"),
+        (Value::from_i32(9), "9"),
+        (Value::from_i32(10), "10"),
+        (Value::from_i32(99), "99"),
+        (Value::from_i32(100), "100"),
+        (Value::from_i32(999), "999"),
+        (Value::from_i32(1000), "1000"),
+        (Value::from_i32(9999), "9999"),
+        (Value::from_i32(10000), "10000"),
+        (Value::from_i32(-1), "-1"),
+        (Value::from_i32(-99), "-99"),
+        (Value::from_i32(-10000), "-10000"),
+        (Value::from_i32(i32::MAX), "2147483647"),
+        (Value::from_i32(i32::MIN), "-2147483648"),
+        (Value::from_f64(-0.0), "0"),
+        (Value::from_f64(1.5), "1.5"),
+        (Value::from_f64(f64::NAN), "NaN"),
+        (Value::from_f64(f64::INFINITY), "Infinity"),
+        (Value::TRUE, "true"),
+        (Value::FALSE, "false"),
+        (Value::NULL, "null"),
+        (Value::UNDEFINED, "undefined"),
+    ];
+    for (value, expected) in numbers {
+        let parts = [value];
+        let joined = arena.join_add_fast(&parts).expect("join number");
+        let template = arena.short_template(&parts).expect("template number");
+        for id in [joined, template] {
+            assert_eq!(arena.to_rust_string_lossy(id), expected);
+        }
+    }
+    for number in 0..=105 {
+        let id = arena
+            .primitive_text(Value::from_i32(number))
+            .expect("primitive int");
+        assert_eq!(arena.to_rust_string_lossy(id), number.to_string());
+    }
+    assert_eq!(
+        arena.primitive_text(Value::from_i32(42)),
+        arena.primitive_text(Value::from_i32(42))
+    );
+}
+
+#[test]
+fn string_compare_and_concat_js_semantics_and_fuel() {
+    let script = r#"JSON.stringify([
+      "a" < "a\0",
+      "a\0" < "ab",
+      "\0" > "",
+      "a\0b" > "a",
+      "a\0" == "a",
+      "a\0" === "a\0",
+      ("hello" + " " + "world" + "!") === "hello world!",
+      ("hello" + " " + "world" + "!") < "hello world\"",
+      ("hello" + " " + "world" + "!") > "hello world ",
+      (() => { let r = ""; if ("a" < "a\0") r += "1"; if ("a\0" <= "a\0") r += "2"; if ("ab" > "a\0") r += "3"; if ("a\0" >= "a") r += "4"; if ("a\0" == ("a" + "\0")) r += "5"; return r; })(),
+      (() => { let s = "a"; for (let i = 0; i < 15; i++) s += String.fromCharCode(98 + i); return s; })(),
+      (() => { const m = new Map(); for (let i = 0; i < 20; i++) m.set("k" + i, i); return m.get(("k" + 15).slice(0)) + ":" + m.has("missing") + ":" + m.has(`k${7}`); })(),
+    ])"#;
+    assert_eq!(
+        crate::eval_fresh(script).as_deref(),
+        Ok(concat!(
+            r#"[true,true,true,true,false,true,true,true,true,"12345","#,
+            r#""abcdefghijklmnop","15:false:true"]"#
+        ))
+    );
+    for source in ["if (a < b) 1; else 0", "a < b", "if (a == b) 1; else 0"] {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script("var a = 'x'.repeat(4096), b = 'y'.repeat(4096); 0")
+            .expect("setup");
+        engine.realm_mut().vm.reset_fuel(10);
+        let error = engine.eval_script(source).expect_err("fuel");
+        assert_eq!(error.kind, crate::error::ErrorKind::InternalError);
+        assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+        engine.realm_mut().vm.reset_fuel(u64::MAX);
+    }
+}
+
+#[test]
+fn shared_eval_slots_reuse_freed_indices() {
+    let mut arena = StringArena::new();
+    let texts = [
+        "function first() { return 1111111111; }",
+        "function second() { return 2222222222; }",
+        "function third() { return 3333333333; }",
+    ];
+    let ids: Vec<_> = texts.iter().map(|text| arena.intern_str(text)).collect();
+    for (id, text) in ids.iter().zip(texts) {
+        let (source, decode) = arena.share_eval_source(*id);
+        assert!(!decode);
+        assert!(matches!(source, EvalSource::Shared(_)));
+        assert_eq!(source.as_str(), text);
+    }
+    assert_eq!(arena.shared.len(), 3);
+    arena.free_dynamic(ids[0]);
+    arena.free_dynamic(ids[2]);
+    assert!(arena.shared.len() <= 3);
+    let more = [
+        "function fourth() { return 4444444444; }",
+        "function fifth() { return 5555555555; }",
+    ];
+    let more_ids: Vec<_> = more.iter().map(|text| arena.intern_str(text)).collect();
+    for (id, text) in more_ids.iter().zip(more) {
+        let (source, decode) = arena.share_eval_source(*id);
+        assert!(!decode);
+        assert_eq!(source.as_str(), text);
+    }
+    assert!(arena.shared.len() <= 3);
+    let (live, decode) = arena.share_eval_source(ids[1]);
+    assert!(!decode);
+    assert_eq!(live.as_str(), texts[1]);
+    for (id, text) in more_ids.iter().zip(more) {
+        assert_eq!(arena.ascii_text(*id), Some(text));
+        let (source, decode) = arena.share_eval_source(*id);
+        assert!(!decode);
+        assert_eq!(source.as_str(), text);
+    }
 }

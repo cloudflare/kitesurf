@@ -6,8 +6,8 @@
 
 use crate::compiler::bytecode::{
     BINARY_CONST_LEFT, BinaryConstOp, CompareTest, ExtOp, JUMP_WHEN_TRUE, NO_RECEIVER, Opcode,
-    PrimKind, RETURN_UNDEFINED, decode_a, decode_b, decode_bx, decode_c, decode_imm8, decode_op,
-    decode_sbx, decode_sjx, number,
+    PrimKind, RETURN_UNDEFINED, TYPEOF_SWITCH_TABLE, decode_a, decode_b, decode_bx, decode_c,
+    decode_imm8, decode_op, decode_sbx, decode_sjx, number,
 };
 use crate::compiler::case_table::case_hash;
 use crate::host::HostHooks;
@@ -19,14 +19,18 @@ use super::dispatch_cold::{
     fast_sub, fast_write_upval, mod_numbers, strict_eq_fast,
 };
 pub(super) use super::dispatch_cold::bool_value;
-use super::call::{FastCall, FastReturn, call_known_hint, fast_return, pack_call_one};
+use super::call::{
+    FastCall, FastReturn, call_known_hint, call_leaf_hint, call_map_hint, fast_return,
+    pack_call_one,
+};
+use super::cold_ops;
 use super::frame::METHOD_GET_DST;
 use super::compare_jumps::{
     PureEq, compare_slow, compare_values, equals_constant, find_clause, follow_get_prop, is_prim,
     load_prims, raise_fuel_error, second_word, strict_eq_slow, word_after,
 };
 use super::fast_ops::loose_eq_fast;
-use super::ic::{fast_get_other, fast_set_prop, is_own, view_own};
+use super::ic::{MethodHit, fast_get_other, fast_method_get, fast_set_prop, is_own, view_own};
 use super::indexed_ops::{
     Ran, add_wrap_rest, fast_add_wrap, fast_get_at, fast_set_at, get_at_rest, set_at_rest,
 };
@@ -35,36 +39,27 @@ use super::{ReturnOutcome, RunStep, Vm};
 /// Ends the loop. If something was thrown, the VM holds it, and otherwise the code is damaged.
 const ENDED: Option<RunStep> = Some(RunStep::Return(Value::UNDEFINED));
 
-/// Runs a helper and follows the registers if it moved them. That is rare, and comparing two
-/// addresses takes half as many loads as finding the registers through the frame every time.
-macro_rules! with_registers {
-    ($vm:expr, $pin:expr, $result:expr) => {{
-        let before = $vm.regs.as_ptr();
-        let result = $result;
-        if $vm.regs.as_ptr() != before {
-            $pin.regs = Pin::registers($vm);
-        }
-        result
-    }};
+#[inline(always)]
+fn leaf_direct(vm: &mut Vm, pin: &Pin, a: u8, argc: u8, shortcut: u32) -> Option<Value> {
+    if shortcut & super::call::SHORTCUT_DIRECT == 0 {
+        return None;
+    }
+    let window =
+        ((pin.regs as usize).wrapping_sub(vm.regs.as_ptr() as usize) >> 3) as u32 + u32::from(a);
+    let packed = u32::from(argc) | (shortcut << 8);
+    let value = if shortcut & super::call::SHORTCUT_MAP == 0 {
+        call_leaf_hint(vm, window, packed)
+    } else {
+        call_map_hint(vm, window, packed)
+    };
+    (!value.is_empty()).then_some(value)
 }
-macro_rules! apply_op_result {
-    ($vm:expr, $pin:expr, $result:expr, $dest:expr) => {{
-        let packed: Packed = with_registers!($vm, $pin, $result);
-        if packed.is_value() {
-            $pin.set_reg(usize::from($dest), packed.value());
-        } else {
-            return if packed.is_caught() { None } else { ENDED };
-        }
-    }};
-}
-macro_rules! apply_void_result {
-    ($vm:expr, $pin:expr, $result:expr) => {{
-        let packed: Packed = with_registers!($vm, $pin, $result);
-        if !packed.is_value() {
-            return if packed.is_caught() { None } else { ENDED };
-        }
-    }};
-}
+
+#[macro_use]
+mod macros;
+#[macro_use]
+mod ext;
+
 /// Applies an accessor fast-path result for a property read.
 macro_rules! apply_accessor_get {
     ($vm:expr, $pin:expr, $pc:expr, $entered:expr, $dest:expr) => {{
@@ -135,151 +130,6 @@ macro_rules! apply_accessor_method {
                 finish_call_hint!($vm, $host, $pin, callee, $a, $argc, $next, shortcut);
                 continue;
             }
-        }
-    }};
-}
-/// For helpers that stored their own result, so they only report how they ended.
-macro_rules! apply_ran {
-    ($vm:expr, $pin:expr, $ran:expr) => {
-        match with_registers!($vm, $pin, $ran) {
-            Ran::Done => {}
-            Ran::Caught => return None,
-            Ran::Unhandled => return ENDED,
-        }
-    };
-}
-
-macro_rules! finish_call_hint {
-    ($vm:expr, $host:expr, $pin:expr, $callee:expr, $a:expr, $argc:expr, $next:expr, $shortcut:expr) => {{
-        let before = $vm.regs.as_ptr();
-        let window =
-            (($pin.regs as usize).wrapping_sub(before as usize) >> 3) as u32 + u32::from($a);
-        let win_sc = u64::from(window) | (u64::from($shortcut) << 32);
-        let packed = call_known_hint($vm, $host, $callee, pack_call_one($a, $argc, $next), win_sc);
-        if $vm.regs.as_ptr() != before {
-            $pin.regs = Pin::registers($vm);
-        }
-        if packed.is_value() {
-            $pin.set_reg(usize::from($a), packed.value());
-        } else {
-            return if packed.is_caught() { None } else { ENDED };
-        }
-    }};
-}
-
-macro_rules! bail_fuel {
-    ($vm:expr, $pin:expr, $ipc:expr) => {{
-        return if raise_fuel_error($vm, $pin.index($ipc)) {
-            None
-        } else {
-            ENDED
-        };
-    }};
-}
-
-macro_rules! strict_eq_or_bail {
-    ($vm:expr, $pin:expr, $ipc:expr, $left:expr, $right:expr) => {{
-        let left = $left;
-        let right = $right;
-        match strict_eq_fast(left, right) {
-            Some(equal) => equal,
-            None => match strict_eq_slow($vm, left, right) {
-                PureEq::False => false,
-                PureEq::True => true,
-                PureEq::OutOfFuel => bail_fuel!($vm, $pin, $ipc),
-            },
-        }
-    }};
-}
-
-macro_rules! backward_jump {
-    ($vm:expr, $host:expr, $pin:expr, $ipc:expr, $target:expr, $pc:expr, $rounds:expr,
-     $back_edges:expr) => {{
-        let target = $target;
-        *$rounds = $rounds.wrapping_sub(1);
-        // Pages always run with a step budget, so this must not leave the loop to count it. The
-        // rest, which includes adding up the size of the heap, can wait for a few rounds.
-        if *$rounds != 0 && $vm.fuel > 1 {
-            $vm.fuel -= u64::from($vm.fuel != u64::MAX);
-            $pc = target;
-        } else {
-            let (ipc, to) = ($pin.index($ipc), $pin.index(target));
-            let outcome = backward_slow($vm, $host, ipc, to, *$rounds, $back_edges);
-            *$rounds = $back_edges.left;
-            match outcome {
-                BackwardOutcome::Continue => $pc = target,
-                BackwardOutcome::Caught => return None,
-                BackwardOutcome::Yield => return Some(RunStep::TierUpYield),
-                BackwardOutcome::Return => return ENDED,
-            }
-        }
-    }};
-}
-macro_rules! jump_delta {
-    ($vm:expr, $host:expr, $pin:expr, $ipc:expr, $delta:expr, $pc:expr, $rounds:expr,
-     $back_edges:expr) => {{
-        let delta: i32 = $delta;
-        let target = $pc.wrapping_offset(delta as isize);
-        if delta < 0 {
-            backward_jump!($vm, $host, $pin, $ipc, target, $pc, $rounds, $back_edges);
-        } else {
-            $pc = target;
-        }
-    }};
-}
-use super::cold_ops;
-macro_rules! bit_arm {
-    ($op:ident, $vm:expr, $host:expr, $pin:expr, $word:expr, $ipc:expr, $pc:expr) => {{
-        let a = decode_a($word);
-        let left = $pin.reg(usize::from(decode_b($word)));
-        let right = $pin.reg(usize::from(decode_c($word)));
-        if let Some(value) = fast_bit_op(Opcode::$op, left, right) {
-            $pin.set_reg(usize::from(a), value);
-        } else {
-            let ipc = $pin.index($ipc);
-            apply_op_result!(
-                $vm,
-                $pin,
-                packed::bitwise_slow($vm, $host, Opcode::$op, left, right, ipc),
-                a
-            );
-        }
-    }};
-}
-macro_rules! bit_imm {
-    ($op:ident, $vm:expr, $host:expr, $pin:expr, $word:expr, $ipc:expr, $pc:expr) => {{
-        let a = decode_a($word);
-        let left = $pin.reg(usize::from(decode_b($word)));
-        let imm = i32::from(decode_c($word));
-        if let Some(value) = fast_bit_imm(Opcode::$op, left, imm) {
-            $pin.set_reg(usize::from(a), value);
-        } else {
-            let ipc = $pin.index($ipc);
-            let right = Value::from_i32(imm);
-            apply_op_result!(
-                $vm,
-                $pin,
-                packed::bitwise_slow($vm, $host, Opcode::$op, left, right, ipc),
-                a
-            );
-        }
-    }};
-}
-macro_rules! ordered_arm {
-    ($op:ident, $vm:expr, $host:expr, $pin:expr, $word:expr, $ipc:expr, $pc:expr) => {{
-        let a = decode_a($word);
-        let left = $pin.reg(usize::from(decode_b($word)));
-        let right = $pin.reg(usize::from(decode_c($word)));
-        if let Some(result) = compare_fast(Opcode::$op, left, right) {
-            $pin.set_reg(usize::from(a), bool_value(result));
-        } else {
-            let ipc = $pin.index($ipc);
-            apply_op_result!(
-                $vm,
-                $pin,
-                packed::cold_compare($vm, $host, Opcode::$op, left, right, ipc),
-                a
-            );
         }
     }};
 }
@@ -807,51 +657,63 @@ impl Vm {
                     let cache = pin.ic_at(c);
                     let view = pin.raw(self);
                     let next = pin.index(pc);
-                    let callee = fast_get_other(self, view, cache, cache.slot_aux, receiver);
-                    if callee.is_empty() {
-                        apply_accessor_method!(
-                            self,
-                            host,
-                            pin,
-                            pc,
-                            super::call::enter_prop_get_fast(
-                                self,
-                                host,
-                                cache,
-                                receiver,
-                                METHOD_GET_DST | u16::from(a),
-                                next,
-                            ),
-                            receiver,
-                            a,
-                            argc,
-                            next
-                        );
-                        apply_ran!(
-                            self,
-                            pin,
-                            super::call::call_method_ic(
-                                self,
-                                host,
-                                a,
-                                argc,
-                                usize::from(c),
-                                pin.index(ipc),
-                                next,
-                            )
-                        );
-                        continue;
-                    }
-                    let shortcut = match super::call::push_closure_fast::<true>(
-                        self, callee, receiver, a, argc, next,
-                    ) {
-                        FastCall::Pushed(resume) => {
-                            pin = resume.pin;
-                            pc = resume.pc;
-                            continue;
-                        }
-                        FastCall::Other(shortcut) => shortcut,
-                    };
+                    let (callee, shortcut) =
+                        match fast_method_get(self, view, cache, cache.slot_aux, receiver) {
+                            MethodHit::Direct(callee, shortcut) => {
+                                if let Some(value) = leaf_direct(self, &pin, a, argc, shortcut) {
+                                    pin.set_reg(usize::from(a), value);
+                                    continue;
+                                }
+                                (callee, shortcut)
+                            }
+                            MethodHit::Callee(callee) => {
+                                let shortcut = match super::call::push_closure_fast::<true>(
+                                    self, callee, receiver, a, argc, next,
+                                ) {
+                                    FastCall::Pushed(resume) => {
+                                        pin = resume.pin;
+                                        pc = resume.pc;
+                                        continue;
+                                    }
+                                    FastCall::Other(shortcut) => shortcut,
+                                };
+                                (callee, shortcut)
+                            }
+                            MethodHit::Miss => {
+                                apply_accessor_method!(
+                                    self,
+                                    host,
+                                    pin,
+                                    pc,
+                                    super::call::enter_prop_get_fast(
+                                        self,
+                                        host,
+                                        cache,
+                                        receiver,
+                                        METHOD_GET_DST | u16::from(a),
+                                        next,
+                                    ),
+                                    receiver,
+                                    a,
+                                    argc,
+                                    next
+                                );
+                                apply_ran!(
+                                    self,
+                                    pin,
+                                    super::call::call_method_ic(
+                                        self,
+                                        host,
+                                        a,
+                                        argc,
+                                        usize::from(c),
+                                        pin.index(ipc),
+                                        next,
+                                    )
+                                );
+                                continue;
+                            }
+                        };
                     finish_call_hint!(self, host, pin, callee, a, argc, next, shortcut);
                 }
                 number::KeepArguments => {
@@ -888,6 +750,7 @@ impl Vm {
                     if let Some(callee_id) = callee.as_object()
                         && let Some(callee) =
                             super::call::push_construct_fast(self, callee_id, a, argc, next)
+                                .into_option()
                     {
                         pin = callee.pin;
                         pc = callee.pc;
@@ -1139,8 +1002,14 @@ impl Vm {
                     let value = pin.reg(usize::from(decode_a(word)));
                     let mask = u32::from(decode_bx(word));
                     let first = second_word(ipc);
-                    let mut slot = case_hash(&self.heap.strings, value) & mask;
-                    if pin.const_at((first + slot) as usize).to_bits() != value.to_bits() {
+                    let mut slot = if first == TYPEOF_SWITCH_TABLE {
+                        super::ops::type_of_value(self, value) as u32
+                    } else {
+                        case_hash(&self.heap.strings, value) & mask
+                    };
+                    if first != TYPEOF_SWITCH_TABLE
+                        && pin.const_at((first + slot) as usize).to_bits() != value.to_bits()
+                    {
                         slot = find_clause(self, first, mask, value);
                         if slot == u32::MAX {
                             bail_fuel!(self, pin, ipc);
@@ -1155,116 +1024,7 @@ impl Vm {
                     let started = super::lazy::lazy_op(self, second_word(ipc), pin.index(ipc));
                     return if started { None } else { ENDED };
                 }
-                number::Ext => {
-                    let op_byte = decode_a(word);
-                    let payload = second_word(ipc);
-                    if op_byte == ExtOp::CheckTdz as u8 {
-                        let value = pin.reg(usize::from(decode_bx(word) as u8));
-                        if !value.is_empty() {
-                            pc = ipc.wrapping_add(2);
-                            continue;
-                        }
-                    } else if op_byte == ExtOp::FindScope as u8 && !self.has_dynamic_binding {
-                        pin.set_reg(usize::from(decode_bx(word) as u8), Value::UNDEFINED);
-                        pc = ipc.wrapping_add(2 + (payload >> 24) as usize);
-                        continue;
-                    } else if super::loop_ops::runs_in_loop(op_byte)
-                        && let Some(step) = super::loop_ops::run(self, pin, word, payload, ipc)
-                    {
-                        pc = ipc.wrapping_offset(step.get() as isize);
-                        continue;
-                    } else if let Some(result) = match op_byte {
-                        op if op == ExtOp::Gt as u8 || op == ExtOp::Ge as u8 => {
-                            let left = pin.reg(usize::from(payload as u8));
-                            let right = pin.reg(usize::from((payload >> 8) as u8));
-                            compare_fast(ext_ordered_opcode(op), right, left)
-                        }
-                        op if op == ExtOp::StrictNotEq as u8 => {
-                            let left = pin.reg(usize::from(payload as u8));
-                            let right = pin.reg(usize::from((payload >> 8) as u8));
-                            ext_strict_not_eq(left, right)
-                        }
-                        op if op == ExtOp::Eq as u8 || op == ExtOp::NotEq as u8 => {
-                            let left = pin.reg(usize::from(payload as u8));
-                            let right = pin.reg(usize::from((payload >> 8) as u8));
-                            loose_eq_fast(self, left, right)
-                                .or_else(|| super::fast_ops::loose_eq_prim(self, left, right))
-                                .map(|equal| equal == (op == ExtOp::Eq as u8))
-                        }
-                        op if op == ExtOp::InstanceOf as u8 => {
-                            let left = pin.reg(usize::from(payload as u8));
-                            let right = pin.reg(usize::from((payload >> 8) as u8));
-                            super::instance_of::instance_of_function(self, left, right)
-                        }
-                        _ => None,
-                    } {
-                        pc = ipc.wrapping_add(2);
-                        pin.set_reg(usize::from(decode_bx(word) as u8), bool_value(result));
-                        continue;
-                    } else if op_byte == ExtOp::CheckObject as u8
-                        && pin.reg(usize::from(decode_bx(word) as u8)).is_object()
-                    {
-                        pc = ipc.wrapping_add(2);
-                        continue;
-                    } else if op_byte == ExtOp::Yield as u8
-                        && let Some(next_pc) = super::iter::yield_parked_fast(
-                            self,
-                            word,
-                            pin.reg(usize::from(payload as u8)),
-                            ipc,
-                        )
-                    {
-                        pin = self.parked_gen.caller_pin();
-                        pc = next_pc.as_ptr().cast_const();
-                        continue;
-                    } else if op_byte == ExtOp::IterStep as u8
-                        && self.parked_gen.is_parked()
-                        && let Some(next_pc) = super::iter::resume_parked_fast(self, ipc)
-                    {
-                        pin = self.parked_gen.gen_pin();
-                        pc = next_pc.as_ptr().cast_const();
-                        continue;
-                    } else if op_byte == ExtOp::IterStep as u8
-                        && pin.reg(usize::from(decode_bx(word) >> 8)).is_object()
-                    {
-                        match super::iter::step_object_iter(self, word, payload, pin.index(ipc)) {
-                            0 => return None,
-                            2 => {
-                                pc = ipc.wrapping_add(2);
-                                continue;
-                            }
-                            _ => {}
-                        }
-                    } else if op_byte == ExtOp::IterStep as u8
-                        && let Some(step) =
-                            super::iter::builtin::step_array_iter(self, word, payload)
-                    {
-                        pc = ipc.wrapping_offset(step.get() as isize);
-                        continue;
-                    } else if super::call::pushes_ext_frame(op_byte)
-                        && let Some(next) = super::call::push_class_ext_resume(
-                            self,
-                            op_byte,
-                            word,
-                            payload,
-                            pin.index(ipc),
-                        )
-                    {
-                        pin = next.pin;
-                        pc = next.pc;
-                        continue;
-                    }
-                    let at = pin.index(ipc);
-                    match with_registers!(
-                        self,
-                        pin,
-                        cold_ops::exec_ext(self, host, at, word, payload)
-                    ) {
-                        cold_ops::MOVED => return None,
-                        cold_ops::UNHANDLED => return ENDED,
-                        distance => pc = ipc.wrapping_offset(distance as isize),
-                    }
-                }
+                number::Ext => ext_arm!(self, host, pin, word, ipc, pc),
                 // This is the default of the jump table, which also covers all higher numbers.
                 // `verify_chunk` lets none of them through.
                 _ => return ENDED,

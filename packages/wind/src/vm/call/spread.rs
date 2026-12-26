@@ -92,7 +92,7 @@ pub(super) fn push_spread_resume(
     if marks & (FLAG_CTOR | FLAG_BOUND) != 0 {
         return None;
     }
-    let target = target_cached(vm, callee, index, chunk)?;
+    let target = target_cached(vm, callee, index, chunk, marks)?;
     let base = window + 1;
     let this = *vm.regs.get(base)?;
     let replace_this = if target.entry.has(Entry::CONVERTS_THIS) {
@@ -168,7 +168,7 @@ fn push_spread_construct(vm: &mut Vm, word: u32, payload: u32, instr_pc: u32) ->
     if marks & (FLAG_NON_CONSTRUCTIBLE | FLAG_CTOR | FLAG_BOUND) != 0 {
         return None;
     }
-    let target = target_cached(vm, callee, index, chunk)?;
+    let target = target_cached(vm, callee, index, chunk, marks)?;
     if !target.entry.has(Entry::CONSTRUCTS) {
         return None;
     }
@@ -376,7 +376,7 @@ fn push_apply_arguments_fast_body(vm: &mut Vm, a: u8, resume_pc: u32) -> PackedR
     if marks & (FLAG_CTOR | FLAG_BOUND) != 0 {
         return PackedResume::NONE;
     }
-    let Some(target) = target_cached(vm, target_id, index, chunk) else {
+    let Some(target) = target_cached(vm, target_id, index, chunk, marks) else {
         return PackedResume::NONE;
     };
     let Some(mut this) = vm.regs.get(window + 2).copied() else {

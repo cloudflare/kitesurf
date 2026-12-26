@@ -144,6 +144,22 @@ fn an_evicted_function_restores_on_call() {
 }
 
 #[test]
+fn an_evicted_string_const_array_restores_with_its_strings() {
+    let (mut engine, store) = engine_with_store();
+    let expected = "Sun|Mon|Tue|Wed|日本語|a string longer than the short-string form holds";
+    run(
+        &mut engine,
+        "function days() { return [\"Sun\", \"Mon\", \"Tue\", \"Wed\", \"日本語\", \
+         \"a string longer than the short-string form holds\"]; } days().join(\"|\")",
+    );
+    let vm = &mut engine.realm_mut().vm;
+    let chunk = global_chunk(vm, "days");
+    evict(vm, chunk, store.as_ref());
+    vm.collect_garbage(&mut crate::DefaultHost);
+    assert_eq!(run(&mut engine, "days().join(\"|\")"), expected);
+}
+
+#[test]
 fn an_evicted_async_function_resumes_after_await() {
     let (mut engine, store) = engine_with_store();
     run(
@@ -364,6 +380,8 @@ fn swapped_meta(bytes: &[u8], roots: Vec<Value>) -> SwappedChunk {
         inferred_name: Atom::INVALID,
         length: 0,
         flags: 0,
+        source_id: 0,
+        source_span: Default::default(),
     }
 }
 

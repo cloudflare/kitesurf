@@ -6,7 +6,7 @@
 //! after that has to take effect in the very next loop.
 
 use super::{ARRAY_INTACT, GENERATOR_INTACT, MAP_INTACT};
-use crate::{Engine, eval_fresh};
+use crate::{DefaultHost, Engine, eval_fresh};
 
 /// Everything runs often enough to be remembered before the page changes something. `closed`
 /// counts the calls of a `return` method, which no loop over an array has at first.
@@ -744,4 +744,85 @@ fn map_early_exit_calls_return_when_added_mid_loop() {
 })()
 "#;
     assert_eq!(eval_fresh(script).expect("map early exit"), "10,30,1");
+}
+
+#[test]
+fn pure_literal_generator_defaults_skip_prologue_and_match_v8() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "function* range(a, b, step = 1) {\n\
+             for (let i = a; i < b; i += step) yield i;\n\
+             }",
+        )
+        .expect("define range");
+    // The defining script's chunk is dead once it returns; collect first so GC-zeal
+    // variants cannot sweep it during the measured eval.
+    engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+    let chunks_before = engine.realm().vm.chunks.len();
+    assert_eq!(
+        engine
+            .eval_script("let s = 0; for (const v of range(0, 5)) s += v; s")
+            .expect("loop"),
+        "10"
+    );
+    assert_eq!(engine.realm().vm.chunks.len(), chunks_before + 1);
+    let script = r#"
+(() => {
+  function* range(a, b, step = 1) {
+    for (let i = a; i < b; i += step) yield i;
+  }
+  function* down(a, b = 4, step = -1) {
+    for (let i = a; i >= b; i += step) yield i;
+  }
+  function* vals(a = "hi", b = false, c = null, d = 2n) {
+    yield a; yield b; yield c; yield d;
+  }
+  function* shad(a = 1) { var a = a + 10; yield a; }
+  const g1 = range(0, 5);
+  const r1 = g1.return(99);
+  const preReturn = `${r1.value}:${r1.done}:${g1.next().done}`;
+  const g2 = range(0, 5);
+  let thrown = "";
+  try { g2.throw("e1"); } catch (e) { thrown = e; }
+  const log = [];
+  function* side(x = (log.push("def"), 1)) {
+    log.push("body");
+    yield x;
+  }
+  const g3 = side();
+  log.push("after");
+  g3.next();
+  let shadowed;
+  {
+    let undefined = 7;
+    function* sh(a = undefined) { yield a; }
+    const g4 = sh();
+    undefined = 8;
+    shadowed = g4.next().value;
+  }
+  function* refParam(a, b = a + 1) { yield b; }
+  function* destr({ a } = { a: 5 }) { yield a; }
+  return [
+    range.length,
+    [...range(0, 5)].join(),
+    [...range(0, 5, undefined)].join(),
+    [...range(0, 5, 2)].join(),
+    [...range(0, 5, 2, 99)].join(),
+    [...down(5)].join(),
+    [...vals()].map(String).join(":"),
+    [...shad()].join(),
+    preReturn,
+    thrown,
+    log.join(","),
+    shadowed,
+    [...refParam(4)].join(),
+    [...destr()].join(),
+  ].join("|");
+})()
+"#;
+    assert_eq!(
+        eval_fresh(script).expect("pure defaults"),
+        "2|0,1,2,3,4|0,1,2,3,4|0,2,4|0,2,4|5,4|hi:false:null:2|11|99:true:true|e1|def,after,body|7|5|5"
+    );
 }

@@ -14,6 +14,7 @@ use crate::error::Span;
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
 use crate::tuning;
+use crate::value::Value;
 
 /// A key split into the expression that is evaluated and what the instruction does with it.
 /// `None` means that the key is used as it is.
@@ -358,10 +359,21 @@ impl Compiler<'_> {
         if !matches!(op, BinaryOp::BitOr | BinaryOp::BitAnd) {
             return Ok(false);
         }
-        let cleared = match (op, self.const_int(mask)) {
-            (BinaryOp::BitOr, Some(0)) => 0,
-            (BinaryOp::BitAnd, Some(mask @ 1..)) if mask & mask.wrapping_add(1) == 0 => {
-                mask.leading_zeros()
+        let cleared = match (op, self.const_expr_value(mask)) {
+            (BinaryOp::BitOr, Some(value)) if value.as_i32() == Some(0) => 0,
+            (BinaryOp::BitAnd, Some(value))
+                if value
+                    .as_i32()
+                    .is_some_and(|m| m > 0 && m & m.wrapping_add(1) == 0) =>
+            {
+                value.as_i32_unchecked().leading_zeros()
+            }
+            (BinaryOp::BitAnd, Some(value))
+                if value
+                    .as_f64()
+                    .is_some_and(|n| crate::builtins::number_ops::to_int32(n) == -1) =>
+            {
+                0
             }
             _ => return Ok(false),
         };
@@ -432,6 +444,36 @@ impl Compiler<'_> {
         Ok(true)
     }
 
+    /// Lowers `lreg + imm` and `lreg - imm` to one-word immediate instructions when safe.
+    /// `UpdateNumeric` with `|imm| == 1` and `dst == lreg` stays reserved for `++`/`--` on BigInts.
+    pub(crate) fn emit_add_sub_imm(
+        &mut self,
+        dst: u8,
+        op: BinaryOp,
+        lreg: u8,
+        value: Value,
+        span: Span,
+    ) -> bool {
+        let Some(int) = value.as_i32() else {
+            return false;
+        };
+        if op == BinaryOp::Add
+            && let Ok(imm) = i8::try_from(int)
+        {
+            self.emit_abci(Opcode::AddIntImm, dst, lreg, imm, span);
+            return true;
+        }
+        if op == BinaryOp::Sub
+            && let Some(imm) = int.checked_neg().and_then(|v| i8::try_from(v).ok())
+            && imm != 0
+            && (imm.unsigned_abs() >= 2 || dst != lreg)
+        {
+            self.emit_abci(Opcode::UpdateNumeric, dst, lreg, imm, span);
+            return true;
+        }
+        false
+    }
+
     /// Emits `dst = left op value` for an operand that already is in a register.
     /// A constant value becomes part of the instruction.
     #[optimize(size)]
@@ -443,8 +485,9 @@ impl Compiler<'_> {
         value: ExprId,
         span: Span,
     ) -> Result<(), JsError> {
-        if let Some(imm) = self.add_imm(op, value) {
-            self.emit_abci(Opcode::AddIntImm, dst, left, imm, span);
+        if let Some(constant) = self.const_expr_value(value)
+            && self.emit_add_sub_imm(dst, op, left, constant, span)
+        {
             return Ok(());
         }
         if let Some(spec) = binary_const_op(op)

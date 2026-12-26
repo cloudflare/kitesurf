@@ -9,7 +9,7 @@ use core::cmp::Ordering;
 
 use crate::bigint::BigInt;
 use crate::builtins::{bigint_div, bigint_ops};
-use crate::compiler::bytecode::CompareTest;
+use crate::compiler::bytecode::{CompareTest, Opcode, decode_a, decode_b, decode_op, encode_abci};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::Heap;
 use crate::host::HostHooks;
@@ -198,7 +198,14 @@ pub(super) fn rem(vm: &mut Vm, left: Value, right: Value, pc: u32) -> OpResult {
         if a.is_zero() {
             return OpResult::Value(left);
         }
-        bigint_div::rem_fast(&mut vm.bigint_scratch, a, b)
+        let gc_count = vm.heap.gc_count();
+        bigint_div::rem_fast(
+            &mut vm.bigint_scratch,
+            a,
+            b,
+            right.bigint_raw_unchecked(),
+            gc_count,
+        )
     };
     match res {
         None => OpResult::Value(left),
@@ -218,7 +225,14 @@ pub(super) fn div(vm: &mut Vm, left: Value, right: Value, pc: u32) -> OpResult {
         if a.is_zero() || b.is_one() {
             return OpResult::Value(left);
         }
-        bigint_div::div_fast(&mut vm.bigint_scratch, a, b)
+        let gc_count = vm.heap.gc_count();
+        bigint_div::div_fast(
+            &mut vm.bigint_scratch,
+            a,
+            b,
+            right.bigint_raw_unchecked(),
+            gc_count,
+        )
     };
     OpResult::Value(Value::from_bigint(vm.heap.alloc_bigint(res)))
 }
@@ -243,11 +257,14 @@ pub(super) fn mul_mod(
             if x.is_zero() || y.is_zero() {
                 return OpResult::Value(Value::from_bigint(vm.heap.alloc_bigint(BigInt::ZERO)));
             }
+            let gc_count = vm.heap.gc_count();
             bigint_div::mul_mod_fast(
                 &mut vm.bigint_scratch,
                 x,
                 y,
                 modulus,
+                m.bigint_raw_unchecked(),
+                gc_count,
                 is_pow2 || a.to_bits() == b.to_bits(),
             )
         };
@@ -296,6 +313,62 @@ fn mul_mod_slow(
     let result = ops::mod_slow(vm, host, prod, m, pc);
     vm.exit_roots(root_base);
     result
+}
+
+/// Dispatches a slow `UpdateNumeric` step: `++`/`--` allows BigInts, while `x - imm` rejects
+/// them. Checks exact instruction boundaries so a payload word cannot spoof postfix `x++`.
+#[cold]
+#[inline(never)]
+pub(crate) fn update_or_sub_slow(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    source: Value,
+    imm: i32,
+    pc: u32,
+) -> OpResult {
+    let right = Value::from_i32(-imm);
+    if is_update_instruction(vm, pc, imm) {
+        return ops::numeric_sub_slow(vm, host, source, right, pc);
+    }
+    ops::sub_slow(vm, host, source, right, pc)
+}
+
+fn is_update_instruction(vm: &Vm, pc: u32, imm: i32) -> bool {
+    if !(-1..=1).contains(&imm) {
+        return false;
+    }
+    if imm == 0 {
+        return true;
+    }
+    let Some(frame) = vm.frames.last() else {
+        return true;
+    };
+    let Some(body) = vm
+        .chunks
+        .get(frame.chunk())
+        .and_then(|chunk| chunk.as_resident())
+    else {
+        return true;
+    };
+    let code = &body.code;
+    let Some(&word) = code.get(pc as usize) else {
+        return true;
+    };
+    let (a, b) = (decode_a(word), decode_b(word));
+    if decode_op(word) == Opcode::StepLtJmp || a == b {
+        return true;
+    }
+    let want = encode_abci(Opcode::UpdateNumeric, b, a, 0);
+    let target = pc as usize;
+    let mut cursor = 0usize;
+    while cursor < target {
+        let width = crate::compiler::instruction_words(code[cursor]);
+        if cursor + width == target {
+            return code[cursor] == want;
+        }
+        cursor += width;
+    }
+    false
 }
 
 #[inline]

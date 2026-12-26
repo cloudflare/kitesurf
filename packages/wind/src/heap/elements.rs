@@ -487,6 +487,11 @@ impl ElementsKind {
                     .collect(),
             );
         }
+        if let [value] = values
+            && !value.is_empty()
+        {
+            return Self::InlineValue(*value);
+        }
         if all_number {
             return Self::PackedF64(
                 values
@@ -494,11 +499,6 @@ impl ElementsKind {
                     .map(|value| value.as_f64().unwrap_or(f64::NAN))
                     .collect(),
             );
-        }
-        if let [value] = values
-            && !value.is_empty()
-        {
-            return Self::InlineValue(*value);
         }
         Self::PackedValues(values.to_vec())
     }
@@ -542,6 +542,8 @@ pub struct ElementsArena {
     #[cfg(any(test, debug_assertions))]
     shared: rustc_hash::FxHashSet<u32>,
     pub(super) has_values: super::bits::BitSet,
+    pub(super) spares: super::own_elements::SpareElements,
+    layout_epoch: u32,
 }
 
 impl ElementsArena {
@@ -559,7 +561,19 @@ impl ElementsArena {
             #[cfg(any(test, debug_assertions))]
             shared: rustc_hash::FxHashSet::default(),
             has_values: super::bits::BitSet::default(),
+            spares: super::own_elements::SpareElements::default(),
+            layout_epoch: 0,
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn layout_epoch(&self) -> u32 {
+        self.layout_epoch
+    }
+
+    #[inline(always)]
+    pub(crate) fn bump_layout_epoch(&mut self) {
+        self.layout_epoch = self.layout_epoch.wrapping_add(1);
     }
 
     #[cfg(any(test, debug_assertions))]
@@ -610,6 +624,7 @@ impl ElementsArena {
     #[inline(always)]
     pub fn get_mut(&mut self, id: ElementsId) -> Option<super::arena::ArenaMut<'_, ElementsKind>> {
         self.assert_mutable(id);
+        self.bump_layout_epoch();
         let raw = id.raw();
         self.mark_has_values(raw);
         self.slots.get_raw_mut(raw)
@@ -625,6 +640,7 @@ impl ElementsArena {
         value: Value,
     ) -> Option<super::arena::ArenaMutFixed<'_, ElementsKind>> {
         self.assert_mutable(id);
+        self.bump_layout_epoch();
         self.slots
             .get_raw_mut_storing_at(id.raw(), index as usize, value)
     }
@@ -636,6 +652,7 @@ impl ElementsArena {
         id: ElementsId,
     ) -> Option<super::arena::ArenaMutFixed<'_, ElementsKind>> {
         self.assert_mutable(id);
+        self.bump_layout_epoch();
         self.slots.get_raw_mut_storing(id.raw(), Value::UNDEFINED)
     }
 
@@ -646,6 +663,7 @@ impl ElementsArena {
         id: ElementsId,
     ) -> Option<super::arena::ArenaMutFixed<'_, ElementsKind>> {
         self.assert_mutable(id);
+        self.bump_layout_epoch();
         self.slots.get_raw_mut_same_bytes(id.raw())
     }
 
@@ -683,18 +701,18 @@ impl ElementsArena {
         let Some(slot) = self.slots.slot_mut(raw) else {
             return Value::EMPTY;
         };
-        match slot {
+        let pushed = match slot {
             ElementsKind::PackedI32(data)
                 if value.is_i32() && data.len() < data.capacity() && data.len() < max =>
             {
                 data.push(value.as_i32_unchecked());
-                return Value::from_i32(data.len() as i32);
+                Value::from_i32(data.len() as i32)
             }
             ElementsKind::PackedF64(data)
                 if value.is_number() && data.len() < data.capacity() && data.len() < max =>
             {
                 data.push(value.as_f64().unwrap_or(f64::NAN));
-                return Value::from_i32(data.len() as i32);
+                Value::from_i32(data.len() as i32)
             }
             ElementsKind::PackedValues(data)
                 if data.len() < data.capacity() && data.len() < max =>
@@ -705,12 +723,13 @@ impl ElementsArena {
                 if value.is_gc_managed() {
                     self.slots.note_write_at(raw, at);
                 }
-                return Value::from_i32(len);
+                Value::from_i32(len)
             }
             ElementsKind::Sparse(_) => return Value::EMPTY,
-            _ => {}
-        }
-        self.push_one_grow(id, value)
+            _ => return self.push_one_grow(id, value),
+        };
+        self.bump_layout_epoch();
+        pushed
     }
 
     #[inline(never)]
@@ -791,13 +810,13 @@ impl ElementsArena {
         let raw = id.raw();
         let pos = index as usize;
         let max = MAX_DENSE_ARRAY_LEN as usize;
-        match self.slots.slot_mut(raw)? {
+        let fast = match self.slots.slot_mut(raw)? {
             ElementsKind::PackedValues(data) if pos < data.len() => {
                 data[pos] = value;
                 if value.is_gc_managed() {
                     self.slots.note_write_at(raw, pos);
                 }
-                return Some(true);
+                true
             }
             ElementsKind::PackedValues(data)
                 if pos == data.len() && data.len() < data.capacity() && data.len() < max =>
@@ -806,7 +825,7 @@ impl ElementsArena {
                 if value.is_gc_managed() {
                     self.slots.note_write_at(raw, pos);
                 }
-                return Some(true);
+                true
             }
             ElementsKind::PackedI32(data)
                 if pos == data.len()
@@ -815,7 +834,7 @@ impl ElementsArena {
                     && data.len() < max =>
             {
                 data.push(value.as_i32_unchecked());
-                return Some(true);
+                true
             }
             ElementsKind::PackedF64(data)
                 if pos == data.len()
@@ -824,13 +843,38 @@ impl ElementsArena {
                     && data.len() < max =>
             {
                 data.push(value.as_f64().unwrap_or(f64::NAN));
-                return Some(true);
+                true
             }
-            _ => {}
+            _ => false,
+        };
+        if fast {
+            self.bump_layout_epoch();
+            return Some(true);
         }
         self.fill_or_append_slow(id, index, value)
     }
 
+    /// Writes into an unfilled `PackedValues` slot without `ArenaMut` or a non-GC barrier.
+    /// Returns `false` if the slot is already filled, out of range, or not `PackedValues`.
+    #[inline(always)]
+    pub(crate) fn set_if_empty(&mut self, id: ElementsId, index: u32, value: Value) -> bool {
+        self.assert_mutable(id);
+        let (raw, pos) = (id.raw(), index as usize);
+        {
+            let Some(ElementsKind::PackedValues(data)) = self.slots.slot_mut(raw) else {
+                return false;
+            };
+            let Some(slot) = data.get_mut(pos).filter(|slot| slot.is_empty()) else {
+                return false;
+            };
+            *slot = value;
+            if value.is_gc_managed() {
+                self.slots.note_write_at(raw, pos);
+            }
+        }
+        self.bump_layout_epoch();
+        true
+    }
     #[inline(never)]
     fn fill_or_append_slow(&mut self, id: ElementsId, index: u32, value: Value) -> Option<bool> {
         let len = self.len(id);
@@ -852,7 +896,11 @@ impl ElementsArena {
             !self.shared.contains(&id.raw()),
             "freeing shared elements {id:?}"
         );
-        self.slots.free_raw(id.raw())
+        let freed = self.slots.free_raw(id.raw());
+        if freed.is_some() {
+            self.bump_layout_epoch();
+        }
+        freed
     }
 
     /// Frees a buffer that its object owns, clearing any shared marker left by the owner.
@@ -861,7 +909,8 @@ impl ElementsArena {
     pub fn free_owner(&mut self, id: ElementsId) {
         #[cfg(any(test, debug_assertions))]
         self.shared.remove(&id.raw());
-        self.slots.drop_raw(id.raw());
+        self.bump_layout_epoch();
+        self.free_owner_inner(id.raw());
     }
 
     /// Returns the number of live buffers.
@@ -924,55 +973,5 @@ impl ElementsArena {
     pub fn promote_to_values(&mut self, id: ElementsId) -> bool {
         self.with_mut(id, ElementsKind::promote_to_values)
             .unwrap_or(false)
-    }
-}
-
-impl crate::vm::Vm {
-    /// Overwrites a dense array element, fills a `PackedValues` hole, or appends to a `PackedF64`
-    /// array with spare capacity when `Array.prototype` is verified free of index names.
-    #[inline(always)]
-    pub(crate) fn overwrite_or_fill_array_slot(
-        &mut self,
-        id: crate::value::ObjectId,
-        elements: ElementsId,
-        index: u32,
-        value: Value,
-    ) -> Option<()> {
-        self.heap.elements.assert_mutable(elements);
-        let position = index as usize;
-        match self.heap.elements.slots.slot_mut(elements.raw())? {
-            ElementsKind::PackedF64(data) => {
-                let number = value.as_f64()?;
-                if let Some(slot) = data.get_mut(position) {
-                    *slot = number;
-                } else if position == data.len()
-                    && position < MAX_DENSE_ARRAY_LEN as usize
-                    && Self::plain_array_hole_clear(&self.heap.cells, &self.heap.shapes, id)
-                    && data.len() < data.capacity()
-                {
-                    data.push(number);
-                } else {
-                    return None;
-                }
-            }
-            ElementsKind::PackedI32(data) => *data.get_mut(position)? = value.as_i32()?,
-            ElementsKind::PackedValues(data) => {
-                let slot = data.get_mut(position)?;
-                if slot.is_empty()
-                    && !Self::plain_array_hole_clear(&self.heap.cells, &self.heap.shapes, id)
-                {
-                    return None;
-                }
-                *slot = value;
-                if value.is_gc_managed() {
-                    self.heap
-                        .elements
-                        .slots
-                        .note_write_at(elements.raw(), position);
-                }
-            }
-            _ => return None,
-        }
-        Some(())
     }
 }

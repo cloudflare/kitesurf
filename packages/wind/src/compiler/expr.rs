@@ -256,12 +256,30 @@ impl<'a> Compiler<'a> {
             self.emit_undefined(dst, span);
             return Ok(());
         }
+        let node = self.arena.expr(expr);
+        let span = node.span;
+        let start = span.start;
+        match &node.kind {
+            ExprKind::Number(n) => return self.emit_number(dst, *n, span),
+            ExprKind::Boolean(b) => {
+                self.emit_bool(*b, dst, span);
+                return Ok(());
+            }
+            ExprKind::Null => {
+                self.emit_load_prim(PrimKind::Null, dst, span);
+                return Ok(());
+            }
+            ExprKind::String(id) => return self.emit_pool_str(dst, *id, span),
+            ExprKind::Identifier(atom) => {
+                return self.emit_identifier_into(*atom, start, span, dst);
+            }
+            ExprKind::This => return self.emit_this(dst, span),
+            _ => {}
+        }
         let _guard = crate::nesting::guard()?;
         if self.must_spill(expr) {
             return self.compile_expr_spilled(expr, dst);
         }
-        let node = self.arena.expr(expr);
-        let span = node.span;
         match &node.kind {
             ExprKind::Paren { inner } => {
                 let inner = *inner;
@@ -270,25 +288,11 @@ impl<'a> Compiler<'a> {
                 }
                 self.compile_expr_to(inner, dst)
             }
-            ExprKind::Number(n) => self.emit_number(dst, *n, span),
-            ExprKind::Boolean(b) => {
-                self.emit_bool(*b, dst, span);
-                Ok(())
-            }
-            ExprKind::Null => {
-                self.emit_load_prim(PrimKind::Null, dst, span);
-                Ok(())
-            }
-            ExprKind::String(id) => {
-                let strings = self.strings;
-                self.emit_string_units(dst, strings.units(*id), span)
-            }
             ExprKind::BigInt(id) => self.emit_bigint(dst, *id, span),
             ExprKind::RegExp { pattern, flags } => self.emit_regexp(dst, *pattern, *flags, span),
-            ExprKind::Identifier(atom) => self.emit_identifier_into(*atom, span.start, span, dst),
-            ExprKind::This => self.emit_this(dst, span),
             ExprKind::Super => self.emit_this(dst, span),
             ExprKind::Array { elems } => self.emit_array_expr(dst, *elems, span),
+            ExprKind::ConstArray(index) => self.emit_const_array_expr(dst, *index, span),
             ExprKind::Object { props } => self.emit_object_literal(dst, *props, span),
             ExprKind::Template { parts } => self.emit_template_ast(dst, *parts, span),
             ExprKind::TaggedTemplate { tag, parts } => {
@@ -321,13 +325,17 @@ impl<'a> Compiler<'a> {
                 if op == BinaryOp::Add && self.try_emit_add_chain(dst, expr, span)? {
                     return Ok(());
                 }
-                if self.chain_length(expr, chains::ChainLink::Binary) > CHAIN_LOOP_THRESHOLD {
+                if matches!(self.arena.expr(left).kind, ExprKind::Binary { .. })
+                    && self.chain_length(expr, chains::ChainLink::Binary) > CHAIN_LOOP_THRESHOLD
+                {
                     return self.emit_binary_chain(dst, expr, span);
                 }
                 self.emit_binary(dst, op, left, right, span)
             }
             ExprKind::Logical { op, left, right } => {
-                if self.chain_length(expr, chains::ChainLink::Logical) > CHAIN_LOOP_THRESHOLD {
+                if matches!(self.arena.expr(*left).kind, ExprKind::Logical { .. })
+                    && self.chain_length(expr, chains::ChainLink::Logical) > CHAIN_LOOP_THRESHOLD
+                {
                     return self.emit_logical_chain(dst, expr, span);
                 }
                 self.emit_logical(dst, *op, *left, *right, span)
@@ -340,7 +348,12 @@ impl<'a> Compiler<'a> {
                 consequent,
                 alternate,
             } => {
-                if self.chain_length(expr, chains::ChainLink::Conditional) > CHAIN_LOOP_THRESHOLD {
+                if matches!(
+                    self.arena.expr(*alternate).kind,
+                    ExprKind::Conditional { .. }
+                ) && self.chain_length(expr, chains::ChainLink::Conditional)
+                    > CHAIN_LOOP_THRESHOLD
+                {
                     self.emit_conditional_chain(dst, expr)
                 } else {
                     self.emit_conditional(dst, *test, *consequent, *alternate, span)
@@ -352,7 +365,14 @@ impl<'a> Compiler<'a> {
                 property,
                 optional,
             } => {
-                if *optional || self.chain_needs_optional(expr) {
+                let plain = !*optional
+                    && !matches!(
+                        self.arena.expr(*object).kind,
+                        ExprKind::Member { .. } | ExprKind::Call { .. }
+                    );
+                if plain {
+                    self.emit_member_into(dst, *object, *property, span)
+                } else if *optional || self.chain_needs_optional(expr) {
                     self.emit_optional_chain(expr, dst)
                 } else if self.chain_length(expr, chains::ChainLink::Member) > CHAIN_LOOP_THRESHOLD
                 {
@@ -367,7 +387,7 @@ impl<'a> Compiler<'a> {
                 optional,
             } => {
                 let span = self.arena.expr(*callee).span;
-                if *optional || self.chain_needs_optional(expr) {
+                if self.call_needs_optional(expr, *callee, *optional) {
                     self.emit_optional_chain(expr, dst)
                 } else if let ExprKind::Member {
                     object,
@@ -410,6 +430,7 @@ impl<'a> Compiler<'a> {
                 self.emit_undefined(dst, span);
                 Ok(())
             }
+            _ => unreachable!(),
         }
     }
 
@@ -468,7 +489,6 @@ impl<'a> Compiler<'a> {
         }
         self.compile_expr_to(*last, dst)
     }
-
     fn emit_conditional(
         &mut self,
         dst: u8,
@@ -487,7 +507,6 @@ impl<'a> Compiler<'a> {
         self.bind_label(end_label);
         Ok(())
     }
-
     fn emit_logical(
         &mut self,
         dst: u8,
@@ -503,7 +522,6 @@ impl<'a> Compiler<'a> {
         self.bind_label(end);
         Ok(())
     }
-
     #[optimize(size)]
     fn emit_unary(&mut self, dst: u8, op: UnaryOp, arg: ExprId, span: Span) -> Result<(), JsError> {
         match op {
@@ -534,7 +552,6 @@ impl<'a> Compiler<'a> {
             }
         }
     }
-
     #[optimize(size)]
     fn emit_delete(&mut self, dst: u8, arg: ExprId, span: Span) -> Result<(), JsError> {
         let node = self.arena.expr(arg);
@@ -600,7 +617,6 @@ impl<'a> Compiler<'a> {
             }
         }
     }
-
     #[optimize(size)]
     fn emit_typeof(&mut self, dst: u8, arg: ExprId, span: Span) -> Result<(), JsError> {
         let inner = unwrap_paren(self.arena, arg);
@@ -636,7 +652,6 @@ impl<'a> Compiler<'a> {
         self.compile_expr_to(expr, dst)?;
         Ok((dst, mark))
     }
-
     #[optimize(size)]
     pub(crate) fn try_direct_local(&mut self, expr: ExprId) -> Result<Option<u8>, JsError> {
         let id = unwrap_paren(self.arena, expr);
@@ -646,13 +661,8 @@ impl<'a> Compiler<'a> {
                 if self.ctx().virtual_rest.is_some_and(|r| r.atom == atom) {
                     return Ok(None);
                 }
-                match self.resolve_name(atom)? {
-                    Resolved::Local {
-                        reg,
-                        kind,
-                        init_pos,
-                        needs_tdz,
-                    } => {
+                match self.resolve_direct_local(atom, true)? {
+                    Some((reg, kind, init_pos, needs_tdz)) => {
                         self.maybe_check_tdz(
                             kind,
                             init_pos,
@@ -663,7 +673,7 @@ impl<'a> Compiler<'a> {
                         );
                         Ok(Some(reg))
                     }
-                    _ => Ok(None),
+                    None => Ok(None),
                 }
             }
             ExprKind::Member { .. } if self.is_arguments_length(id) => {
@@ -678,10 +688,9 @@ impl<'a> Compiler<'a> {
                 if self.ctx().checks_uninitialized_this && !self.ctx().this_initialized {
                     return Ok(None);
                 }
-                match self.resolve_name(self.atom_this)? {
-                    Resolved::Local { reg, .. } => Ok(Some(reg)),
-                    _ => Ok(None),
-                }
+                Ok(self
+                    .resolve_direct_local(self.atom_this, false)?
+                    .map(|(reg, ..)| reg))
             }
             // The value of these is what the local holds afterwards.
             ExprKind::Update {
@@ -713,7 +722,6 @@ impl<'a> Compiler<'a> {
             _ => Ok(None),
         }
     }
-
     #[optimize(size)]
     fn emit_binary(
         &mut self,
@@ -747,17 +755,14 @@ impl<'a> Compiler<'a> {
         if op == BinaryOp::Mod && self.emit_mul_mod(dst, left, right, span)? {
             return Ok(());
         }
-        if let Some(imm) = self.add_imm(op, right) {
-            let mark = self.temp_mark();
-            let lreg = self.binary_left_operand(left, right, dst, span)?;
-            self.emit_abci(Opcode::AddIntImm, dst, lreg, imm, span);
-            self.free_temps(mark);
-            return Ok(());
-        }
         if let Some(spec) = binary_const_op(op) {
             if let Some(value) = self.const_expr_value(right) {
                 let mark = self.temp_mark();
                 let lreg = self.binary_left_operand(left, right, dst, span)?;
+                if self.emit_add_sub_imm(dst, op, lreg, value, span) {
+                    self.free_temps(mark);
+                    return Ok(());
+                }
                 let result = self.emit_binary_const(dst, spec, lreg, value, false, span);
                 self.free_temps(mark);
                 return result;
@@ -781,7 +786,6 @@ impl<'a> Compiler<'a> {
         self.free_temps(mark);
         Ok(())
     }
-
     #[optimize(size)]
     fn emit_binary_const(
         &mut self,
@@ -833,7 +837,6 @@ impl<'a> Compiler<'a> {
         }
         self.const_expr_value(right)?.as_i32()?.try_into().ok()
     }
-
     pub(super) fn prepare_binary_left(
         &mut self,
         left: ExprId,
@@ -851,7 +854,6 @@ impl<'a> Compiler<'a> {
         }
         Ok(reg)
     }
-
     pub(crate) fn emit_binary_regs(
         &mut self,
         dst: u8,
@@ -879,7 +881,6 @@ impl<'a> Compiler<'a> {
         self.compile_expr_to(object, dst)?;
         Ok(dst)
     }
-
     #[optimize(size)]
     fn emit_member_into(
         &mut self,
@@ -945,7 +946,6 @@ impl<'a> Compiler<'a> {
             }
         }
     }
-
     #[optimize(size)]
     fn emit_yield(
         &mut self,
@@ -970,7 +970,6 @@ impl<'a> Compiler<'a> {
         self.free_temps(mark);
         Ok(())
     }
-
     fn emit_await(&mut self, dst: u8, arg: ExprId, span: Span) -> Result<(), JsError> {
         let mark = self.temp_mark();
         let src = self.alloc_temp(span)?;
@@ -979,7 +978,6 @@ impl<'a> Compiler<'a> {
         self.emit_await_op(dst, src, span);
         Ok(())
     }
-
     fn emit_meta(&mut self, dst: u8, property: Atom, span: Span) -> Result<(), JsError> {
         if self.atoms.resolve(property) == Some("meta") {
             self.emit_ext(ExtOp::GetImportMeta, dst as u16, 0, span);

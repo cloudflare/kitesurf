@@ -198,6 +198,13 @@ impl ArenaMeta {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn push_free_cold(&mut self, raw: u32) {
+        self.free.push(raw);
+        self.unused = self.free.len();
+    }
+
     #[inline(never)]
     fn prepare_collection(&mut self, slots_len: usize, full: bool) -> Option<Vec<u32>> {
         self.needed = self.needed.max(self.live_len(slots_len));
@@ -366,8 +373,8 @@ impl<T: BufferBytes> Arena<T> {
         (self.slots.len() - 1) as u32
     }
 
-    /// Fires when free room drops to at most an eighth of `old_bytes` (capped at 256 KiB),
-    /// so freshly grown arenas do not trigger redundant room requests or stale probes.
+    /// Fires when free room drops to an eighth of `old_bytes` (capped at 256 KiB), and sets bit 0
+    /// of the dedup key in the final quarter so a gap shrunk by other allocations is re-checked.
     #[inline]
     pub(crate) fn imminent_growth(&self) -> Option<(usize, usize, usize)> {
         let cap = self.slots.capacity();
@@ -376,10 +383,33 @@ impl<T: BufferBytes> Arena<T> {
             return None;
         }
         let free_slots = self.meta.unused + (cap - self.slots.len());
+        let free_bytes = free_slots.saturating_mul(Self::SLOT_BYTES);
         let lookahead = (old_bytes / 8).min(ROOM_LOOKAHEAD_BYTES);
-        if free_slots.saturating_mul(Self::SLOT_BYTES) > lookahead {
+        if free_bytes > lookahead {
             return None;
         }
+        let add = if old_bytes >= QUARTER_GROW_BYTES {
+            (cap / 4).max(1)
+        } else {
+            cap.max(4)
+        };
+        let new_bytes = cap.saturating_add(add).saturating_mul(Self::SLOT_BYTES);
+        let ptr = (self.slots.as_ptr() as usize) | usize::from(free_bytes <= lookahead / 4);
+        (new_bytes >= ROOM_MIN_BYTES).then_some((ptr, old_bytes, new_bytes))
+    }
+
+    #[inline(always)]
+    pub(crate) fn at_capacity_for_room(&self) -> bool {
+        self.meta.unused == 0
+            && self.slots.len() == self.slots.capacity()
+            && self.slots.capacity().saturating_mul(Self::SLOT_BYTES) >= ROOM_MIN_BYTES / 2
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn exact_growth_request(&self) -> Option<(usize, usize, usize)> {
+        let cap = self.slots.capacity();
+        let old_bytes = cap.saturating_mul(Self::SLOT_BYTES);
         let add = if old_bytes >= QUARTER_GROW_BYTES {
             (cap / 4).max(1)
         } else {
@@ -416,6 +446,62 @@ impl<T: BufferBytes> Arena<T> {
         self.meta.unused = last;
         Some((raw, slot))
     }
+
+    /// Populates a free slot using `build`, returning `None` if the free list is empty.
+    /// Keeps `push_slot_cold` and its by-value `T` argument out of hot callers' frames.
+    #[inline(always)]
+    pub(crate) fn alloc_free_with(&mut self, build: impl FnOnce() -> Option<T>) -> Option<u32> {
+        let last = self.meta.unused.checked_sub(1)?;
+        let raw = *self.meta.free.get(last)?;
+        let slot = self.slots.get_mut(raw as usize)?;
+        let value = build()?;
+        let bytes = value.buffer_bytes();
+        self.meta.unused = last;
+        self.meta.bytes += bytes + Self::SLOT_BYTES;
+        *slot = Some(value);
+        Some(raw)
+    }
+
+    /// Writes a zero-buffer value into a `None` free-list slot without `buffer_bytes` or `Drop`.
+    /// Returns `None` when the free list is empty so callers route growth to a cold helper.
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(always)]
+    pub(crate) fn alloc_free_zero_bytes(&mut self, build: impl FnOnce() -> T) -> Option<u32> {
+        let last = self.meta.unused.checked_sub(1)?;
+        let raw = *self.meta.free.get(last)?;
+        let slot = self.slots.get_mut(raw as usize)?;
+        if slot.is_some() {
+            return None;
+        }
+        self.meta.unused = last;
+        self.meta.bytes += Self::SLOT_BYTES;
+        *slot = Some(build());
+        Some(raw)
+    }
+
+    /// Writes a value with known `bytes` into a `None` free-list slot without `Drop` glue.
+    /// Returns `Err(value)` when the free list is empty so callers route growth to a cold helper.
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(always)]
+    pub(crate) fn try_alloc_free_with_bytes(&mut self, value: T, bytes: usize) -> Result<u32, T> {
+        let Some(last) = self.meta.unused.checked_sub(1) else {
+            return Err(value);
+        };
+        let Some(&raw) = self.meta.free.get(last) else {
+            return Err(value);
+        };
+        let Some(slot) = self.slots.get_mut(raw as usize) else {
+            return Err(value);
+        };
+        if slot.is_some() {
+            return Err(value);
+        }
+        self.meta.unused = last;
+        self.meta.bytes += bytes + Self::SLOT_BYTES;
+        *slot = Some(value);
+        Ok(raw)
+    }
+
     #[inline(always)]
     pub(crate) fn alloc_with_fallback(
         &mut self,
@@ -637,6 +723,30 @@ impl<T: BufferBytes> Arena<T> {
         self.meta.free.truncate(self.meta.unused);
         self.meta.free.push(raw);
         self.meta.unused = self.meta.free.len();
+    }
+
+    /// Borrows the raw `Option<T>` slot at `raw` for specialized in-place drop paths.
+    /// Callers clearing a live slot must follow immediately with `record_freed_raw`.
+    #[inline(always)]
+    pub(crate) fn slot_option_mut(&mut self, raw: u32) -> Option<&mut Option<T>> {
+        self.slots.get_mut(raw as usize)
+    }
+
+    /// Updates arena byte accounting, clean bits, and the free list after clearing slot `raw`.
+    /// Caller must have already set `self.slots[raw]` to `None` and computed its `buffer_bytes`.
+    #[inline(always)]
+    pub(crate) fn record_freed_raw(&mut self, raw: u32, bytes: usize) {
+        self.meta.bytes = self.meta.bytes.saturating_sub(bytes + Self::SLOT_BYTES);
+        self.meta.clean.remove(raw);
+        if self.meta.free.len() > self.meta.unused {
+            self.meta.free.truncate(self.meta.unused);
+        }
+        if self.meta.free.len() < self.meta.free.capacity() {
+            self.meta.free.push(raw);
+            self.meta.unused = self.meta.free.len();
+        } else {
+            self.meta.push_free_cold(raw);
+        }
     }
 
     /// Prepares for a collection and passes on what was written since the last one. A slot can

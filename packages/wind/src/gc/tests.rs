@@ -130,13 +130,11 @@ fn strings_symbols_bigints_closures_and_upvalues_are_swept_and_marked() {
     let bigint = heap.alloc_bigint(crate::bigint::BigInt::from(7));
     heap.roots.push(Value::from_bigint(bigint));
     let upvalue_string = heap.alloc_latin1(b"captured");
-    let upvalue = heap.alloc_upvalue(UpvalueCell {
-        value: Value::from_string(upvalue_string),
-        open: false,
-    });
+    let upvalue = heap.alloc_upvalue(UpvalueCell::closed(Value::from_string(upvalue_string)));
+    let upvalues = heap.upval_lists.alloc_slice(&[upvalue]);
     let closure_index = heap.closures.alloc_raw(ClosureData {
         env: None,
-        upvalues: vec![upvalue],
+        upvalues,
         home: None,
     });
     let mut header = heap.header(closure);
@@ -423,7 +421,7 @@ fn allocs_since_gc_resets_after_collection() {
     }
     let mut hooks = NoopHostHooks;
     collect(&mut heap, &[], &mut hooks);
-    assert_eq!(heap.allocs_since_gc(), [0; 4]);
+    assert_eq!(heap.allocs_since_gc(), [0; 5]);
 }
 
 #[cfg(feature = "gc_zeal")]

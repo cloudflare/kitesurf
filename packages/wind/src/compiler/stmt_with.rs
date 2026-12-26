@@ -14,6 +14,7 @@ use crate::parser::ast::*;
 use super::Ctx;
 
 impl<'a> Compiler<'a> {
+    #[inline(never)]
     #[optimize(size)]
     pub(super) fn compile_with(
         &mut self,
@@ -35,10 +36,12 @@ impl<'a> Compiler<'a> {
         self.funcs[cur]
             .dynamic_scopes
             .push(DynamicScope { reg: node, frame });
+        self.invalidate_snapshot(cur);
         let result = self.compile_stmt_with(body, ctx);
         if let Some(func) = self.funcs.get_mut(cur) {
             func.dynamic_scopes.pop();
         }
+        self.invalidate_snapshot(cur);
         self.free_temps(mark);
         result
     }

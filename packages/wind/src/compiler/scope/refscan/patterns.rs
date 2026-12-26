@@ -28,6 +28,7 @@ struct Walk<'a> {
 pub(super) fn drop_needless_checks(
     arena: &AstArena,
     (pat, value): (PatId, ExprId),
+    plain_lex: bool,
     references: &RefTracker,
     decls: &mut [LexDecl],
     eval_atom: Atom,
@@ -39,7 +40,27 @@ pub(super) fn drop_needless_checks(
     };
     // Another end belongs to a declaration that a function or another `case` may read early.
     let open = |decl: &LexDecl| decl.needs_tdz && decl.init_pos == end;
-    if matches!(arena.pat(pat).kind, PatKind::Ident(_)) || !decls.iter().any(open) {
+    if !decls.iter().any(open) {
+        return;
+    }
+    if let PatKind::Ident(atom) = arena.pat(pat).kind {
+        // Creating a function or arrow expression cannot call it or expose it before the binding
+        // receives its value, so self-references inside the body never observe TDZ.
+        if plain_lex
+            && !value.is_none()
+            && matches!(
+                arena
+                    .expr(crate::compiler::expr::unwrap_paren(arena, value))
+                    .kind,
+                ExprKind::Arrow(_) | ExprKind::Function(_)
+            )
+            && let Some(decl) = decls
+                .iter_mut()
+                .find(|decl| decl.atom == atom && open(decl))
+        {
+            decl.init_pos = span.end;
+            decl.needs_tdz = references.min_start(atom) < span.end;
+        }
         return;
     }
     let mut walk = Walk {

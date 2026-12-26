@@ -22,92 +22,93 @@ pub struct SymbolData {
 }
 
 /// Closure data stored in the closure arena.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct ClosureData {
     /// Captured environment object.
     pub env: Option<ObjectId>,
-    /// Captured upvalue cells.
-    pub upvalues: Vec<UpvalId>,
     /// `[[HomeObject]]` of a method; arrow and eval closures copy their creator's, as
     /// `super` resolves through the nearest non-arrow function.
     pub home: Option<ObjectId>,
+    /// Handle into `Heap::upval_lists` for captured upvalue cells.
+    pub upvalues: super::upval_slab::UpvalListId,
 }
 
 #[cfg(target_pointer_width = "32")]
-const _: () = assert!(core::mem::size_of::<Option<ClosureData>>() == 20);
+const _: () = assert!(core::mem::size_of::<Option<ClosureData>>() == 12);
 
-/// Room in a list that can be used again. Most closures capture fewer variables, and those
-/// that capture more are created too rarely for the extra memory to pay off.
-const LIST_ROOM: usize = 4;
-/// About as many small closures as a program creates between two collections. A burst of more
-/// must not keep its memory afterwards.
-const MAX_SPARE_LISTS: usize = 8192;
+/// Packed 8-byte upvalue cell so `Option<UpvalueCell>` stays 8 bytes inside `Arena`.
+/// Closed values XOR `TAG_DEAD` (nonzero top 16 bits); open slots store `(1 << 47) | slot`.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UpvalueCell(core::num::NonZeroU64);
 
-/// The lists of captured variables that dead closures leave behind. Code that keeps creating
-/// closures would otherwise spend more time in `malloc` and `free` than on the closures.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct SpareLists(Vec<Vec<UpvalId>>);
+const _: () = assert!(core::mem::size_of::<Option<UpvalueCell>>() == 8);
 
-impl SpareLists {
-    /// Returns an empty list for `count` captured variables. It stays where it is while the
-    /// arena grows, which the interpreter relies on for the function it runs.
-    #[inline]
-    pub(crate) fn take(&mut self, count: usize) -> Vec<UpvalId> {
-        if count == 0 {
-            return Vec::new();
-        }
-        if count <= LIST_ROOM
-            && let Some(list) = self.0.pop()
-        {
-            return list;
-        }
-        Vec::with_capacity(count.max(LIST_ROOM))
+impl Default for UpvalueCell {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::closed(Value::UNDEFINED)
     }
-
-    /// Takes back the list of a closure that was freed. All spare lists have the same room,
-    /// so that `take` never has to look for one that is large enough.
-    #[inline]
-    pub(crate) fn keep(&mut self, mut list: Vec<UpvalId>) {
-        if list.capacity() == LIST_ROOM && self.0.len() < MAX_SPARE_LISTS {
-            list.clear();
-            self.0.push(list);
-        }
-    }
-
-    /// Between two full collections there are several young ones, which bring new lists. So this
-    /// one can leave less behind when the program has stopped creating closures.
-    pub(super) fn trim(&mut self) {
-        self.0.truncate(MAX_SPARE_LISTS / 8);
-        self.0.shrink_to_fit();
-    }
-
-    #[cfg(test)]
-    pub(super) fn capacity_bytes(&self) -> usize {
-        let lists = self.0.len() * LIST_ROOM * size_of::<UpvalId>();
-        self.0.capacity() * size_of::<Vec<UpvalId>>() + lists
-    }
-}
-
-/// Closed upvalue cell.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct UpvalueCell {
-    /// Captured value, or the number of the register that has it while the cell is open. That
-    /// leaves one place to look at, whichever of the two a read finds.
-    pub value: Value,
-    /// The cell still aliases a live register. The VM hands it to the next closure that
-    /// captures the register, so it has to outlive the closures that hold it now.
-    pub open: bool,
 }
 
 impl UpvalueCell {
-    /// A cell for the variable that is still in register `slot`. A copy of its value would be
-    /// out of date after the next write, so there is none.
-    #[inline]
+    const NICHE: u64 = crate::value::TAG_DEAD;
+    const OPEN_BIT: u64 = 1 << 47;
+    const CLOSED_MIN: u64 = 1 << 48;
+
+    /// Encodes a closed JavaScript value; no live `Value` has top 16 bits `TAG_DEAD`.
+    /// XORing `TAG_DEAD` keeps top 16 bits nonzero so `Option<UpvalueCell>` uses zero as `None`.
+    #[inline(always)]
+    pub fn closed(value: Value) -> Self {
+        let bits = value.to_bits() ^ Self::NICHE;
+        debug_assert!(bits >= Self::CLOSED_MIN, "live value cannot use TAG_DEAD");
+        Self(core::num::NonZeroU64::new(bits).expect("closed upvalue bits nonzero"))
+    }
+
+    /// Encodes an open cell aliasing live register `slot` with top 16 bits zero.
+    /// Bit 47 keeps the value nonzero for slot 0 without colliding with any closed value.
+    #[inline(always)]
     pub(crate) fn open_at(slot: u32) -> Self {
-        Self {
-            value: Value::from_i32(slot as i32),
-            open: true,
-        }
+        let bits = Self::OPEN_BIT | u64::from(slot);
+        Self(core::num::NonZeroU64::new(bits).expect("open bit is nonzero"))
+    }
+
+    /// Reports whether the cell still aliases a live register rather than holding a value.
+    /// Open cells have top 16 bits zero while every closed value has nonzero top 16 bits.
+    #[inline(always)]
+    pub(crate) fn is_open(self) -> bool {
+        self.0.get() < Self::CLOSED_MIN
+    }
+
+    /// Returns the live register index when the cell is open, else `None`.
+    /// Keeps open-slot decoding to one comparison and one truncation.
+    #[inline(always)]
+    pub(crate) fn open_slot(self) -> Option<u32> {
+        let raw = self.0.get();
+        (raw < Self::CLOSED_MIN).then_some(raw as u32)
+    }
+
+    /// Extracts the register index after the caller has already established `self.is_open()`.
+    /// Avoids a redundant tag check on the slow open-upvalue branch of `GetUpval`/`SetUpval`.
+    #[inline(always)]
+    pub(crate) fn slot_unchecked(self) -> usize {
+        debug_assert!(self.is_open());
+        self.0.get() as u32 as usize
+    }
+
+    /// Returns the stored JavaScript value when the cell is closed, else `None`.
+    /// Single comparison rejects open cells and one XOR recovers the canonical `Value`.
+    #[inline(always)]
+    pub(crate) fn closed_value(self) -> Option<Value> {
+        let raw = self.0.get();
+        (raw >= Self::CLOSED_MIN).then_some(Value::from_bits(raw ^ Self::NICHE))
+    }
+
+    /// Decodes a closed value, returning `Value::UNDEFINED` if called on an open cell.
+    /// Used on paths like bound-function arguments that only ever hold closed cells.
+    #[inline(always)]
+    pub(crate) fn value(self) -> Value {
+        self.closed_value().unwrap_or(Value::UNDEFINED)
     }
 }
 
@@ -295,8 +296,7 @@ pub struct ProxyData {
     pub handler: Value,
     /// `true` after revocation.
     pub revoked: bool,
-    pub(crate) get_kind: u8,
-    pub(crate) get_slot: u16,
+    pub(crate) trap_slots: [u8; 3],
     pub(crate) handler_shape: ShapeId,
 }
 
@@ -308,10 +308,19 @@ impl ProxyData {
             target,
             handler,
             revoked: false,
-            get_kind: 0,
-            get_slot: 0,
+            trap_slots: [0xFF; 3],
             handler_shape: ShapeId::EMPTY,
         }
+    }
+
+    pub(crate) const fn trap_slot(&self, idx: usize) -> u8 {
+        (self.trap_slots[idx >> 1] >> ((idx & 1) * 4)) & 0xF
+    }
+
+    pub(crate) fn set_trap_slot(&mut self, idx: usize, slot: u8) {
+        let shift = (idx & 1) * 4;
+        let byte = &mut self.trap_slots[idx >> 1];
+        *byte = (*byte & !(0xF << shift)) | ((slot & 0xF) << shift);
     }
 }
 
@@ -357,6 +366,16 @@ impl super::header::ObjHeader {
     }
 }
 
+/// Buffered capture-free legacy RegExp statics, flushed lazily on read, capture-bearing
+/// write, realm switch, or collection so hot matches avoid heap array writes.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RegExpLegacyPending {
+    pub(crate) elements: Option<ElementsId>,
+    pub(crate) input: StringId,
+    pub(crate) start: u32,
+    pub(crate) end: u32,
+}
+
 /// RegExp lookups that every match would otherwise repeat. A host can run several realms on one
 /// heap, so each answer that depends on the realm names the prototype it is for.
 #[derive(Clone, Copy, Debug, Default)]
@@ -366,6 +385,7 @@ pub(crate) struct RegExpLookups {
     pub(crate) match_shape: Option<ShapeId>,
     pub(crate) protocol: Option<(u32, ObjectId, RegExpProtocol)>,
     pub(crate) legacy: Option<(ObjectId, ElementsId)>,
+    pub(crate) legacy_pending: RegExpLegacyPending,
 }
 
 /// Bitmask of built-in RegExp protocol members still intact on `RegExp.prototype`.
@@ -380,6 +400,7 @@ impl RegExpProtocol {
     pub(crate) const SEARCH: u8 = 1 << 3;
     pub(crate) const SPLIT: u8 = 1 << 4;
     pub(crate) const TEST: u8 = 1 << 5;
+    pub(crate) const MATCH_ALL: u8 = 1 << 6;
 
     pub(crate) const fn from_bits(bits: u8) -> Self {
         Self(bits)
@@ -407,6 +428,7 @@ pub enum GeneratorState {
 pub const GEN_FLAG_YIELDSTAR: u8 = 1 << 0;
 pub const GEN_FLAG_INITIAL: u8 = 1 << 1;
 pub const GEN_FLAG_AWAITING: u8 = 1 << 2;
+pub const GEN_FLAG_FOR_AWAIT: u8 = 1 << 3;
 pub const GEN_PHASE_SHIFT: u8 = 3;
 pub const GEN_PHASE_MASK: u8 = 0x7;
 pub const GEN_FLAG_ASYNC: u8 = 1 << 6;
@@ -554,11 +576,7 @@ pub enum StackTraceData {
 
 impl super::arena::BufferBytes for SymbolData {}
 
-impl super::arena::BufferBytes for ClosureData {
-    fn buffer_bytes(&self) -> usize {
-        self.upvalues.capacity() * core::mem::size_of::<UpvalId>()
-    }
-}
+impl super::arena::BufferBytes for ClosureData {}
 
 impl super::arena::BufferBytes for UpvalueCell {}
 
@@ -641,5 +659,63 @@ impl super::arena::BufferBytes for StackTraceData {
             }
             Self::Text(_) | Self::Override(_) => 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UpvalueCell;
+    use crate::value::Value;
+
+    #[test]
+    fn upvalue_cell_packs_open_and_all_value_kinds_in_eight_bytes() {
+        assert_eq!(core::mem::size_of::<UpvalueCell>(), 8);
+        assert_eq!(core::mem::size_of::<Option<UpvalueCell>>(), 8);
+        for slot in [0u32, 1, 42, u32::MAX] {
+            let cell = UpvalueCell::open_at(slot);
+            assert!(cell.is_open());
+            assert_eq!(cell.open_slot(), Some(slot));
+            assert_eq!(cell.slot_unchecked(), slot as usize);
+            assert_eq!(cell.closed_value(), None);
+        }
+        let values = [
+            Value::UNDEFINED,
+            Value::NULL,
+            Value::FALSE,
+            Value::TRUE,
+            Value::EMPTY,
+            Value::ZERO,
+            Value::from_i32(-1),
+            Value::from_i32(i32::MIN),
+            Value::from_i32(i32::MAX),
+            Value::from_f64(0.0),
+            Value::from_f64(-0.0),
+            Value::from_f64(1.5),
+            Value::from_f64(f64::NAN),
+            Value::from_f64(f64::INFINITY),
+            Value::from_f64(f64::NEG_INFINITY),
+            Value::from_bits(crate::value::TAG_STRING | 1),
+            Value::from_bits(crate::value::TAG_SYMBOL | 1),
+            Value::from_bits(crate::value::TAG_BIGINT | 1),
+            Value::from_bits(crate::value::TAG_OBJECT | 1),
+        ];
+        for v in values {
+            let cell = UpvalueCell::closed(v);
+            assert!(!cell.is_open());
+            assert_eq!(cell.open_slot(), None);
+            assert_eq!(cell.closed_value(), Some(v));
+            assert_eq!(cell.value(), v);
+        }
+        let mut arena = crate::heap::Arena::<UpvalueCell>::new();
+        let id = arena.alloc_raw(UpvalueCell::open_at(0));
+        assert_eq!(arena.get_raw(id).and_then(|c| c.open_slot()), Some(0));
+        *arena.get_raw_mut_same_bytes(id).expect("cell") =
+            UpvalueCell::closed(Value::from_f64(0.0));
+        assert_eq!(
+            arena.get_raw(id).and_then(|c| c.closed_value()),
+            Some(Value::from_f64(0.0))
+        );
+        let _ = arena.free_raw(id);
+        assert!(arena.get_raw(id).is_none());
     }
 }

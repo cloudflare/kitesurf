@@ -39,11 +39,11 @@ pub(super) const ACCESSOR_FLAGS: PropertyFlags =
     PropertyFlags::ACCESSOR.union(PropertyFlags::CONFIGURABLE);
 // These mark an object as an iterator whose state no script can reach. The tags of boxed
 // primitives start with the same bytes, and other objects have none.
-pub(super) const MAP_KEYS: u32 = 0x4b53_6301;
-pub(super) const MAP_VALUES: u32 = 0x4b53_6302;
-pub(super) const MAP_ENTRIES: u32 = 0x4b53_6303;
-pub(super) const SET_VALUES: u32 = 0x4b53_6304;
-pub(super) const SET_ENTRIES: u32 = 0x4b53_6305;
+pub(crate) const MAP_KEYS: u32 = 0x4b53_6301;
+pub(crate) const MAP_VALUES: u32 = 0x4b53_6302;
+pub(crate) const MAP_ENTRIES: u32 = 0x4b53_6303;
+pub(crate) const SET_VALUES: u32 = 0x4b53_6304;
+pub(crate) const SET_ENTRIES: u32 = 0x4b53_6305;
 
 pub(super) fn bool_value(flag: bool) -> Value {
     if flag { TRUE } else { FALSE }
@@ -209,11 +209,16 @@ pub(super) fn iterator_step_value(
     }
     with_roots(vm, |vm| {
         vm.root_temp(result);
-        let done = get_property(vm, host, result, Atom::DONE)?;
+        let done = crate::vm::step_property(vm, host, result, Atom::DONE)?;
         if to_bool(vm, done) {
             return Ok(None);
         }
-        Ok(Some(get_property(vm, host, result, Atom::VALUE)?))
+        Ok(Some(crate::vm::step_property(
+            vm,
+            host,
+            result,
+            Atom::VALUE,
+        )?))
     })
 }
 pub(super) type Sink<'a, 'b> = dyn FnMut(&mut Vm, Host<'_>, Value) -> R<()> + 'a;
@@ -446,6 +451,35 @@ pub(crate) fn weak_set_shortcut(vm: &Vm, this: Value, key: Value) -> Value {
         .get_raw(set)
         .is_some_and(|data| data.entries.contains(&key));
     bool_value(found)
+}
+
+/// Adds an object key to a `WeakSet` without entering `call_native_slow`.
+/// Non-WeakSet receivers and non-object keys return `Value::EMPTY` for the full built-in.
+#[inline(never)]
+pub(crate) fn weak_set_add_shortcut(vm: &mut Vm, this: Value, key: Value) -> Value {
+    let Some(id) = this.as_object() else {
+        return Value::EMPTY;
+    };
+    let (kind, set) = vm.heap.kind_payload_of(id);
+    if kind != ObjectKind::WeakSet || key.as_object().is_none() {
+        return Value::EMPTY;
+    }
+    let inserted = vm.heap.weak_sets.mutate_bytes(set, |data| {
+        let before_cap = data.entries.capacity();
+        if !data.entries.insert(key) {
+            return (false, None);
+        }
+        let after_cap = data.entries.capacity();
+        let delta = (after_cap != before_cap).then(|| {
+            let stride = core::mem::size_of::<Value>() + 1;
+            (before_cap * stride, after_cap * stride)
+        });
+        (true, delta)
+    });
+    if inserted == Some(true) {
+        vm.heap.weak_sets.note_write(set);
+    }
+    this
 }
 
 /// Allocates a collection object whose state lives in an arena at `raw`.
@@ -705,6 +739,11 @@ pub(super) fn install(vm: &mut Vm, host: Host<'_>) {
     let tag_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
     for (index, &(name, ctor_fn)) in WEAK_CTORS.iter().enumerate() {
         let proto = create_shaped_proto(vm, object_proto);
+        if index == 0 {
+            vm.intrinsics.weak_map_proto = Some(proto);
+        } else if index == 1 {
+            vm.intrinsics.weak_set_proto = Some(proto);
+        }
         vm.root_temp(Value::from_object(proto));
         let ctor_value = ctor(vm, host, name, ctor_fn, Some(proto));
         vm.root_temp(ctor_value);

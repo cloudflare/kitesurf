@@ -144,34 +144,35 @@ impl<'a> Compiler<'a> {
 
     /// Reuses an existing inline cache slot for `atom` before allocating another.
     pub(crate) fn reusable_ic_slot(&mut self, atom: Atom) -> Option<u8> {
-        if let Some(slot) = self.ctx().shared_ic_slot(atom) {
+        let f = self.ctx_mut();
+        if let Some(slot) = f.shared_ic_slot(atom) {
             return Some(slot);
         }
-        if self.ctx().ic_atoms.len() >= OWNED_IC_SLOT_LIMIT {
+        if f.ic_atoms.len() >= OWNED_IC_SLOT_LIMIT {
             return None;
         }
-        self.ic_slot(atom)
-    }
-
-    /// Reserves the atoms pattern and class emitters look up without a fallback.
-    pub(crate) fn reserve_shared_ic_slots(&mut self) {
-        for name in [
-            "iterator",
-            "next",
-            "done",
-            "value",
-            "return",
-            "defineProperty",
-        ] {
-            let atom = self.atoms.intern(name);
-            let _ = self.ic_slot(atom);
-        }
+        Some(f.push_shared_ic(atom))
     }
 
     /// Wraps a non-spread call argument so spread flattening keeps it as one value.
     pub(crate) fn wrap_spread_argument(&mut self, reg: u8, span: Span) {
         let payload = u32::from(reg) | (1u32 << 8);
         self.emit_ext(ExtOp::NewArray, u16::from(reg), payload, span);
+    }
+
+    #[optimize(size)]
+    pub(super) fn emit_const_array_expr(
+        &mut self,
+        dst: u8,
+        ast_idx: u32,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let const_array = self.arena.const_arrays[ast_idx as usize].clone();
+        let index = u32::try_from(self.ctx().const_arrays.len())
+            .map_err(|_| JsError::from(error(ErrorKind::RangeError, "Too many constant arrays")))?;
+        self.ctx_mut().const_arrays.push(const_array);
+        self.emit_ext(ExtOp::NewConstArray, u16::from(dst), index, span);
+        Ok(())
     }
 
     /// Compiles an array literal, chunking large literals below the register cap.
@@ -196,13 +197,20 @@ impl<'a> Compiler<'a> {
         }
         if items.len() >= CONST_ARRAY_MIN_LEN
             && items.len() <= crate::builtins::MAX_DENSE_ARRAY_LEN as usize
-            && let Some(const_array) = pack_const_array(arena, items)
         {
-            let index = self.ctx().const_arrays.len();
-            if let Ok(index) = u32::try_from(index) {
-                self.ctx_mut().const_arrays.push(const_array);
-                self.emit_ext(ExtOp::NewConstArray, u16::from(dst), index, span);
-                return Ok(());
+            let packed = pack_const_array(arena, items, &mut |id| self.pool_str_const_value(id));
+            if let Some(const_array) = packed {
+                if let ConstArray::Values(values) = &const_array {
+                    for &value in values.iter().filter(|value| value.is_string()) {
+                        self.intern_const(value)?;
+                    }
+                }
+                let index = self.ctx().const_arrays.len();
+                if let Ok(index) = u32::try_from(index) {
+                    self.ctx_mut().const_arrays.push(const_array);
+                    self.emit_ext(ExtOp::NewConstArray, u16::from(dst), index, span);
+                    return Ok(());
+                }
             }
         }
         let used = usize::from(self.ctx().locals_next + self.ctx().temp_live);

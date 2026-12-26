@@ -52,12 +52,23 @@ pub struct IteratorIds {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Intrinsics {
     pub object_proto: Option<ObjectId>,
+    pub object_ctor: Option<ObjectId>,
+    pub object_value_of: Option<ObjectId>,
+    pub object_to_string: Option<ObjectId>,
     pub function_proto: Option<ObjectId>,
     pub function_call: Option<ObjectId>,
     pub function_apply: Option<ObjectId>,
     pub bound_template: Option<ObjectId>,
     pub array_proto: Option<ObjectId>,
     pub array_ctor: Option<ObjectId>,
+    pub array_to_string: Option<ObjectId>,
+    pub array_join: Option<ObjectId>,
+    pub date_proto: Option<ObjectId>,
+    pub date_ctor: Option<ObjectId>,
+    pub date_to_json: Option<ObjectId>,
+    pub date_to_iso_string: Option<ObjectId>,
+    pub date_value_of: Option<ObjectId>,
+    pub date_to_primitive: Option<ObjectId>,
     pub string_proto: Option<ObjectId>,
     pub number_proto: Option<ObjectId>,
     pub symbol_proto: Option<ObjectId>,
@@ -80,6 +91,8 @@ pub struct Intrinsics {
     pub typed_array_length_getter: Option<ObjectId>,
     pub typed_array_protos: [Option<ObjectId>; 12],
     pub typed_array_ctors: [Option<ObjectId>; 12],
+    /// `%TypedArray%.prototype[Symbol.iterator]`, which is `values`, not the array one.
+    pub typed_array_values: Option<ObjectId>,
     pub uint8_array_proto: Option<ObjectId>,
     pub uint32_array_proto: Option<ObjectId>,
     pub int32_array_proto: Option<ObjectId>,
@@ -91,14 +104,22 @@ pub struct Intrinsics {
     pub array_iterator_shape: Option<crate::value::ShapeId>,
     pub map_proto: Option<ObjectId>,
     pub set_proto: Option<ObjectId>,
+    pub weak_map_proto: Option<ObjectId>,
+    pub weak_set_proto: Option<ObjectId>,
+    pub map_ctor: Option<ObjectId>,
+    pub set_ctor: Option<ObjectId>,
     pub map_entries: Option<ObjectId>,
+    pub set_values: Option<ObjectId>,
     pub map_iterator: IteratorIds,
     pub set_iterator: IteratorIds,
+    pub regexp_iterator: IteratorIds,
     pub generator: IteratorIds,
+    pub generator_return: Option<ObjectId>,
     pub async_generator: IteratorIds,
     /// `Iterator.prototype[Symbol.iterator]`, which only returns its receiver. Generators and
     /// all other built-in iterators inherit it.
     pub iterator_self: Option<ObjectId>,
+    pub async_iterator_self: Option<ObjectId>,
     /// The shape of the objects that the `next` methods of built-in iterators return. Shapes are
     /// never freed, so this needs no root.
     pub iter_result_shape: Option<ShapeId>,
@@ -108,6 +129,7 @@ pub struct Intrinsics {
     pub throw_type_error: Option<ObjectId>,
     pub host_classes: HostClassIds,
     pub promise: PromiseIntrinsics,
+    pub static_holders: [Option<ObjectId>; 6],
 }
 
 /// The originals that engine code uses whatever the page does to the globals, and that a
@@ -155,16 +177,53 @@ impl PromiseIntrinsics {
 }
 
 impl Intrinsics {
+    pub(crate) fn is_rooted_static(&self, id: ObjectId) -> bool {
+        self.object_ctor == Some(id)
+            || self.array_ctor == Some(id)
+            || self.promise.ctor == Some(id)
+            || self.static_holders.contains(&Some(id))
+    }
+
+    pub(crate) fn is_rooted_proto(&self, id: ObjectId) -> bool {
+        [
+            self.object_proto,
+            self.array_proto,
+            self.date_proto,
+            self.map_proto,
+            self.set_proto,
+            self.weak_map_proto,
+            self.weak_set_proto,
+            self.function_proto,
+            self.regexp_proto,
+            self.data_view_proto,
+            self.array_buffer_proto,
+            self.promise.proto,
+            self.generator.proto,
+        ]
+        .contains(&Some(id))
+    }
+
     /// Visits every intrinsic object id so that the collector keeps all of them alive.
     pub fn visit_roots(&self, visit: &mut impl FnMut(ObjectId)) {
         let Intrinsics {
             object_proto,
+            object_ctor,
+            object_value_of,
+            object_to_string,
             function_proto,
             function_call,
             function_apply,
             bound_template,
             array_proto,
             array_ctor,
+            array_to_string,
+            array_join,
+            date_proto,
+            date_ctor,
+            date_to_json,
+            date_to_iso_string,
+            date_value_of,
+            date_to_primitive,
             string_proto,
             number_proto,
             boolean_proto,
@@ -186,6 +245,7 @@ impl Intrinsics {
             typed_array_proto,
             typed_array_protos,
             typed_array_ctors,
+            typed_array_values,
             uint8_array_proto,
             uint32_array_proto,
             int32_array_proto,
@@ -196,12 +256,20 @@ impl Intrinsics {
             array_iterator_shape: _,
             map_proto,
             set_proto,
+            weak_map_proto,
+            weak_set_proto,
+            map_ctor,
+            set_ctor,
             map_entries,
+            set_values,
             map_iterator,
             set_iterator,
+            regexp_iterator,
             generator,
+            generator_return,
             async_generator,
             iterator_self,
+            async_iterator_self,
             iter_result_shape: _,
             error_ctor,
             error_stack_getter,
@@ -210,15 +278,27 @@ impl Intrinsics {
             host_classes,
             promise,
             typed_array_length_getter,
+            static_holders,
         } = *self;
         for id in [
             object_proto,
+            object_ctor,
+            object_value_of,
+            object_to_string,
             function_proto,
             function_call,
             function_apply,
             bound_template,
             array_proto,
             array_ctor,
+            array_to_string,
+            array_join,
+            date_proto,
+            date_ctor,
+            date_to_json,
+            date_to_iso_string,
+            date_value_of,
+            date_to_primitive,
             string_proto,
             typed_array_length_getter,
             number_proto,
@@ -239,6 +319,7 @@ impl Intrinsics {
             array_buffer_ctor,
             shared_array_buffer_ctor,
             typed_array_proto,
+            typed_array_values,
             uint8_array_proto,
             uint32_array_proto,
             int32_array_proto,
@@ -247,8 +328,15 @@ impl Intrinsics {
             array_values,
             map_proto,
             set_proto,
+            weak_map_proto,
+            weak_set_proto,
+            map_ctor,
+            set_ctor,
             map_entries,
+            set_values,
             iterator_self,
+            async_iterator_self,
+            generator_return,
             error_ctor,
             error_stack_getter,
             error_stack_setter,
@@ -272,9 +360,13 @@ impl Intrinsics {
         array_iterator.visit_roots(visit);
         map_iterator.visit_roots(visit);
         set_iterator.visit_roots(visit);
+        regexp_iterator.visit_roots(visit);
         generator.visit_roots(visit);
         async_generator.visit_roots(visit);
         promise.visit_roots(visit);
+        for id in static_holders.into_iter().flatten() {
+            visit(id);
+        }
     }
 }
 
@@ -470,6 +562,8 @@ fn apply_lazy_options(vm: &mut Vm, lazy: crate::compiler::lazy_store::LazyPolicy
     let force = lazy.force;
     if force {
         vm.enable_lazy_compilation_forced();
+    } else if cfg!(feature = "preparse_all") {
+        vm.enable_lazy_compilation(1);
     } else if lazy.min_bytes > 0 {
         vm.enable_lazy_compilation(lazy.min_bytes);
     }

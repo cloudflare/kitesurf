@@ -54,7 +54,7 @@ impl Vm {
         let first = self.chunks.mark();
         let chunk = crate::vm::lazy::compile_script_chunk(self, source)?;
         if let Some(url) = url {
-            self.chunks.set_source_url(first, url);
+            self.set_source_url(first, url);
         }
         Ok(PreparedScript::Chunk(chunk))
     }
@@ -74,7 +74,7 @@ impl Vm {
         let first = self.chunks.mark();
         let chunk = crate::vm::lazy::compile_script_chunk_shared(self, source)?;
         if let Some(url) = url {
-            self.chunks.set_source_url(first, url);
+            self.set_source_url(first, url);
         }
         Ok(PreparedScript::Chunk(chunk))
     }

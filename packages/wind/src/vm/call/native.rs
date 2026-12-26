@@ -7,19 +7,14 @@
 
 use crate::atom::Atom;
 use crate::builtins::array::join;
-use crate::builtins::array_ops::{IndexEqMode, search_shortcut_fwd, search_shortcut_rev};
-use crate::builtins::collections::{keyed, weak};
-use crate::builtins::object::{get_global, own_entry};
-use crate::builtins::{date_math, math_ops};
+use crate::builtins::array_ops::search_shortcut_rev;
+use crate::builtins::collections::weak;
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{
-    FLAG_EXOTIC, FLAG_EXTENSIBLE, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, FLAG_SHARED_ELEMENTS,
-    ObjectKind,
-};
+use crate::heap::{FLAG_EXOTIC, ObjectKind};
 use crate::host::HostHooks;
 use crate::value::{ObjectId, ShapeId, StringId, Value};
 
-use super::super::fast_ops::{pop_array_element, push_array_element, push_array_many};
+use super::super::fast_ops::push_array_many;
 use super::super::indexed_ops::Ran;
 use super::super::packed::Packed;
 use super::super::{CallOutcome, OpResult, Vm, exception, iter, ops, plain_object};
@@ -28,9 +23,12 @@ use super::{CallSite, ERR_NATIVE_MISSING, fail_call, fail_kind, read_call_args, 
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod object_string_tests;
 #[macro_use]
 mod shortcut;
 pub(super) use shortcut::Shortcut;
+pub(in crate::vm) use shortcut::{SHORTCUT_DIRECT, SHORTCUT_MAP};
 pub(crate) use shortcut::is_string_replace;
 
 macro_rules! miss {
@@ -40,225 +38,6 @@ macro_rules! miss {
             None => return Value::EMPTY,
         }
     };
-}
-
-/// Where the realm keeps a built-in: on a global object, or on the prototype of a global
-/// constructor.
-#[derive(Clone, Copy)]
-enum Owner {
-    Global,
-    Object(&'static str),
-    Prototype(&'static str),
-}
-
-#[rustfmt::skip]
-const MARKS: [(Owner, &[(&str, Shortcut)]); 22] = [
-    (
-        Owner::Global,
-        &[
-            ("String", Shortcut::STRING_CALL),
-            ("parseInt", Shortcut::PARSE_INT),
-            ("Number", Shortcut::NUMBER_CALL),
-        ],
-    ),
-    (
-        Owner::Prototype("Function"),
-        &[
-            ("call", Shortcut::FORWARD),
-            ("apply", Shortcut::FORWARD),
-            ("bind", Shortcut::BIND),
-        ],
-    ),
-    (
-        Owner::Object("Math"),
-        &[
-            ("floor", Shortcut::FLOOR),
-            ("ceil", Shortcut::CEIL),
-            ("trunc", Shortcut::TRUNC),
-            ("round", Shortcut::ROUND),
-            ("abs", Shortcut::ABS),
-            ("sqrt", Shortcut::SQRT),
-            ("min", Shortcut::MIN),
-            ("max", Shortcut::MAX),
-            ("imul", Shortcut::IMUL),
-            ("random", Shortcut::RANDOM),
-        ],
-    ),
-    (
-        Owner::Prototype("String"),
-        &[
-            ("charCodeAt", Shortcut::CHAR_CODE_AT),
-            ("charAt", Shortcut::CHAR_AT),
-            ("toLowerCase", Shortcut::TO_LOWER_CASE),
-            ("toUpperCase", Shortcut::TO_UPPER_CASE),
-            ("replace", Shortcut::REPLACE),
-            ("codePointAt", Shortcut::CODE_POINT_AT),
-            ("slice", Shortcut::STRING_SLICE),
-            ("split", Shortcut::STRING_SPLIT),
-        ],
-    ),
-    (
-        Owner::Object("String"),
-        &[("fromCharCode", Shortcut::FROM_CHAR_CODE)],
-    ),
-    (
-        Owner::Prototype("Object"),
-        &[
-            ("hasOwnProperty", Shortcut::HAS_OWN_PROPERTY),
-            ("toString", Shortcut::OBJ_TO_STRING),
-        ],
-    ),
-    (Owner::Object("Object"), &[("hasOwn", Shortcut::HAS_OWN), ("keys", Shortcut::OBJECT_KEYS), ("entries", Shortcut::OBJECT_ENTRIES), ("assign", Shortcut::OBJECT_ASSIGN)]),
-    (Owner::Object("Array"), &[("isArray", Shortcut::IS_ARRAY)]),
-    (
-        Owner::Prototype("Array"),
-        &[
-            ("push", Shortcut::PUSH),
-            ("pop", Shortcut::POP),
-            ("indexOf", Shortcut::INDEX_OF),
-            ("includes", Shortcut::INCLUDES),
-            ("lastIndexOf", Shortcut::LAST_INDEX_OF),
-            ("join", Shortcut::JOIN),
-            ("slice", Shortcut::ARRAY_SLICE),
-            ("concat", Shortcut::ARRAY_CONCAT),
-            ("forEach", Shortcut::round(Method::FOR_EACH)),
-            ("map", Shortcut::round(Method::MAP)),
-            ("filter", Shortcut::round(Method::FILTER)),
-            ("find", Shortcut::round(Method::FIND)),
-            ("findIndex", Shortcut::round(Method::FIND_INDEX)),
-            ("some", Shortcut::round(Method::SOME)),
-            ("every", Shortcut::round(Method::EVERY)),
-            ("reduce", Shortcut::round(Method::REDUCE)),
-        ],
-    ),
-    (
-        Owner::Prototype("Map"),
-        &[
-            ("get", Shortcut::MAP_GET),
-            ("has", Shortcut::MAP_HAS),
-            ("set", Shortcut::MAP_SET),
-            ("size", Shortcut::MAP_SIZE),
-            ("forEach", Shortcut::round(Method::FOR_EACH_ENTRY)),
-        ],
-    ),
-    (
-        Owner::Prototype("Set"),
-        &[
-            ("has", Shortcut::SET_HAS),
-            ("add", Shortcut::SET_ADD),
-            ("size", Shortcut::SET_SIZE),
-            ("forEach", Shortcut::round(Method::FOR_EACH_MEMBER)),
-        ],
-    ),
-    (
-        Owner::Prototype("WeakMap"),
-        &[
-            ("get", Shortcut::WEAK_MAP_GET),
-            ("has", Shortcut::WEAK_MAP_HAS),
-            ("set", Shortcut::WEAK_MAP_SET),
-        ],
-    ),
-    (Owner::Prototype("WeakSet"), &[("has", Shortcut::WEAK_SET_HAS)]),
-    (
-        Owner::Prototype("DataView"),
-        &[
-            ("getFloat64", Shortcut::DV_GET_F64),
-            ("setFloat64", Shortcut::DV_SET_F64),
-            ("byteLength", Shortcut::DV_BYTE_LENGTH),
-        ],
-    ),
-    (Owner::Object("Date"), &[("now", Shortcut::DATE_NOW)]),
-    (
-        Owner::Prototype("Date"),
-        &[
-            ("getTime", Shortcut::DATE_GET_TIME),
-            ("setTime", Shortcut::DATE_SET_TIME),
-            ("getFullYear", Shortcut::DATE_GET_FULL_YEAR),
-            ("getMonth", Shortcut::DATE_GET_MONTH),
-            ("getDate", Shortcut::DATE_GET_DATE),
-            ("getDay", Shortcut::DATE_GET_DAY),
-            ("getHours", Shortcut::DATE_GET_HOURS),
-            ("getMinutes", Shortcut::DATE_GET_MINUTES),
-            ("getSeconds", Shortcut::DATE_GET_SECONDS),
-            ("getMilliseconds", Shortcut::DATE_GET_MILLISECONDS),
-        ],
-    ),
-    (
-        Owner::Object("Reflect"),
-        &[
-            ("get", Shortcut::REFLECT_GET),
-            ("has", Shortcut::REFLECT_HAS),
-            ("set", Shortcut::REFLECT_SET),
-        ],
-    ),
-    (
-        Owner::Prototype("Number"),
-        &[
-            ("toFixed", Shortcut::TO_FIXED),
-            ("toString", Shortcut::NUMBER_TO_STRING),
-        ],
-    ),
-    (
-        Owner::Prototype("RegExp"),
-        &[
-            ("exec", Shortcut::REGEXP_EXEC),
-            ("test", Shortcut::REGEXP_TEST),
-        ],
-    ),
-    (
-        Owner::Prototype("ArrayBuffer"),
-        &[("byteLength", Shortcut::AB_BYTE_LENGTH)],
-    ),
-    (Owner::Prototype("Promise"),
-        &[("then", Shortcut::PROMISE_THEN), ("catch", Shortcut::PROMISE_CATCH)]),
-    (Owner::Object("Promise"), &[("resolve", Shortcut::PROMISE_RESOLVE)]),
-];
-
-/// Marks the built-ins of a new realm. This has to happen before a script can run, because the
-/// names in `MARKS` can lead to other functions afterwards.
-pub(crate) fn mark_shortcuts(vm: &mut Vm) {
-    for (owner, methods) in MARKS {
-        match owner {
-            Owner::Global => {
-                for &(name, shortcut) in methods {
-                    let method = get_global(vm, name).and_then(Value::as_object);
-                    mark(vm, method, shortcut);
-                }
-            }
-            _ => {
-                let Some(owner) = find_owner(vm, owner) else {
-                    continue;
-                };
-                for &(name, shortcut) in methods {
-                    let atom = vm.atoms.intern(name);
-                    let method =
-                        own_entry(vm, owner, atom).and_then(|entry| entry.value.as_object());
-                    mark(vm, method, shortcut);
-                }
-            }
-        }
-    }
-    mark(vm, vm.intrinsics.generator.next, Shortcut::NEXT);
-}
-
-fn mark(vm: &mut Vm, method: Option<ObjectId>, shortcut: Shortcut) {
-    let Some(id) = method.filter(|&id| vm.heap.kind_of(id) == ObjectKind::NativeFn) else {
-        return;
-    };
-    let mut header = vm.heap.header(id);
-    header.payload = u64::from(shortcut.0) << 32;
-    vm.heap.set_header(id, &header);
-}
-fn find_owner(vm: &mut Vm, owner: Owner) -> Option<ObjectId> {
-    match owner {
-        Owner::Global => None,
-        Owner::Object(name) => get_global(vm, name)?.as_object(),
-        Owner::Prototype(name) => {
-            let constructor = get_global(vm, name)?.as_object()?;
-            let prototype = own_entry(vm, constructor, vm.atom_prototype)?;
-            prototype.value.as_object()
-        }
-    }
 }
 
 /// What a call reads from the object of a built-in function. All of it is in one half of the
@@ -287,7 +66,8 @@ impl Native {
             callee,
             index: (word >> 32) as u32,
             shortcut: Shortcut((payload >> 32) as u32),
-            has_state: word & u64::from(FLAG_EXOTIC) != 0,
+            has_state: word & u64::from(FLAG_EXOTIC | crate::heap::header::FLAG_INLINE_RESOLVING)
+                != 0,
         })
     }
 
@@ -305,6 +85,11 @@ impl Native {
     pub(super) fn shortcut_id(self) -> u32 {
         self.shortcut.0
     }
+}
+
+#[inline(always)]
+pub(in crate::vm) fn shortcut_id_of(vm: &Vm, callee: ObjectId) -> u32 {
+    Native::find(vm, callee).map_or(0, Native::shortcut_id)
 }
 
 #[inline(always)]
@@ -579,9 +364,6 @@ pub(super) fn run_shortcut(
     arg_window: usize,
     site_bits: u64,
 ) -> u64 {
-    if shortcut == Shortcut::DATE_NOW {
-        return number(date_math::time_clip(host.now_ms())).to_bits();
-    }
     let argc = (site_bits >> 8) as u8;
     let Some((this, first, second)) = read_operands_fast(vm, arg_window, argc) else {
         return Value::EMPTY.to_bits();
@@ -590,7 +372,7 @@ pub(super) fn run_shortcut(
         let resume_pc = (site_bits >> 32) as u32;
         return call_next_packed(vm, host, window, argc, resume_pc);
     }
-    if shortcut.0 >= Shortcut::BIND.0 {
+    if shortcut.0 >= Shortcut::BIND.0 && shortcut.0 & SHORTCUT_DIRECT == 0 {
         if shortcut == Shortcut::OBJECT_KEYS {
             return first
                 .as_object()
@@ -599,11 +381,21 @@ pub(super) fn run_shortcut(
                 })
                 .to_bits();
         }
+        if shortcut == Shortcut::OBJECT_GET_PROTOTYPE_OF {
+            return get_prototype_of_shortcut(vm, first).to_bits();
+        }
         if shortcut == Shortcut::STRING_SPLIT {
             return date_string::split_shortcut(vm, this, first, second).to_bits();
         }
-        if shortcut == Shortcut::WEAK_SET_HAS {
-            return weak::weak_set_shortcut(vm, this, first).to_bits();
+        if (Shortcut::STRING_INDEX_OF.0..=Shortcut::STRING_TRIM.0).contains(&shortcut.0) {
+            return date_string::string_search_shortcut(vm, shortcut, argc, this, first, second)
+                .to_bits();
+        }
+        if shortcut == Shortcut::CLZ32 {
+            return clz32_shortcut(first).to_bits();
+        }
+        if shortcut == Shortcut::PARSE_INT {
+            return parse::parse_int_shortcut(vm, argc, first, second).to_bits();
         }
         if let Some(method) = Method::of(shortcut.0) {
             let a = site_bits as u8;
@@ -625,6 +417,116 @@ pub(super) fn run_shortcut(
                 first,
                 second,
             );
+        }
+        if shortcut == Shortcut::DECODE_URI_COMPONENT || shortcut == Shortcut::DECODE_URI {
+            return crate::builtins::uri::decode_uri_shortcut(
+                vm,
+                argc,
+                first,
+                shortcut == Shortcut::DECODE_URI,
+            )
+            .to_bits();
+        }
+        if shortcut == Shortcut::ENCODE_URI_COMPONENT || shortcut == Shortcut::ENCODE_URI {
+            return crate::builtins::uri::encode_uri_shortcut(
+                vm,
+                argc,
+                first,
+                shortcut == Shortcut::ENCODE_URI,
+            )
+            .to_bits();
+        }
+        if (Shortcut::STRING_SUBSTRING.0..=Shortcut::ARRAY_AT.0).contains(&shortcut.0) {
+            return text_methods::run(vm, shortcut, argc, this, first, second).to_bits();
+        }
+        if shortcut == Shortcut::REFLECT_CONSTRUCT {
+            return super::super_call::reflect_construct_packed(
+                vm, window, site_bits, first, second,
+            );
+        }
+        if shortcut == Shortcut::SYMBOL_FOR {
+            return crate::builtins::symbol::symbol_for_shortcut(vm, argc, first).to_bits();
+        }
+        if shortcut == Shortcut::IS_PROTOTYPE_OF {
+            return crate::builtins::object::is_prototype_of_shortcut(vm, argc, this, first)
+                .to_bits();
+        }
+        if shortcut == Shortcut::GET_OWN_PROPERTY_SYMBOLS {
+            return crate::builtins::object::get_own_property_symbols_shortcut(vm, argc, first)
+                .to_bits();
+        }
+        if shortcut == Shortcut::OBJECT_CREATE {
+            return crate::builtins::object::create_shortcut(vm, argc, first, second).to_bits();
+        }
+        if shortcut == Shortcut::OBJECT_DEFINE_PROPERTIES {
+            return crate::builtins::object::define_properties_shortcut(vm, argc, first, second)
+                .to_bits();
+        }
+        if shortcut.0 >= Shortcut::TA_SUBARRAY.0 && shortcut.0 <= Shortcut::DV_SET_F32.0 {
+            return match shortcut {
+                Shortcut::TA_SUBARRAY => typed_array::subarray(vm, argc, this, first, second),
+                Shortcut::TA_SET => typed_array::set(vm, argc, this, first, second),
+                Shortcut::TA_FILL => typed_array::fill(vm, arg_window, argc, this, first, second),
+                Shortcut::DV_GET_INT8 => {
+                    data_view::dv_get_small(vm, data_view::DV_I8, this, first, second, argc)
+                }
+                Shortcut::DV_GET_UINT8 => {
+                    data_view::dv_get_small(vm, data_view::DV_U8, this, first, second, argc)
+                }
+                Shortcut::DV_SET_8 => data_view::dv_set_small(
+                    vm,
+                    data_view::DV_W8,
+                    arg_window,
+                    this,
+                    first,
+                    second,
+                    argc,
+                ),
+                Shortcut::DV_GET_INT16 => {
+                    data_view::dv_get_small(vm, data_view::DV_I16, this, first, second, argc)
+                }
+                Shortcut::DV_GET_UINT16 => {
+                    data_view::dv_get_small(vm, data_view::DV_U16, this, first, second, argc)
+                }
+                Shortcut::DV_SET_16 => data_view::dv_set_small(
+                    vm,
+                    data_view::DV_W16,
+                    arg_window,
+                    this,
+                    first,
+                    second,
+                    argc,
+                ),
+                Shortcut::DV_GET_INT32 => {
+                    data_view::dv_get_small(vm, data_view::DV_I32, this, first, second, argc)
+                }
+                Shortcut::DV_GET_UINT32 => {
+                    data_view::dv_get_small(vm, data_view::DV_U32, this, first, second, argc)
+                }
+                Shortcut::DV_SET_32 => data_view::dv_set_small(
+                    vm,
+                    data_view::DV_W32,
+                    arg_window,
+                    this,
+                    first,
+                    second,
+                    argc,
+                ),
+                Shortcut::DV_GET_F32 => {
+                    data_view::dv_get_small(vm, data_view::DV_F32, this, first, second, argc)
+                }
+                Shortcut::DV_SET_F32 => data_view::dv_set_small(
+                    vm,
+                    data_view::DV_WF32,
+                    arg_window,
+                    this,
+                    first,
+                    second,
+                    argc,
+                ),
+                _ => Value::EMPTY,
+            }
+            .to_bits();
         }
         return date_string::extended_shortcut(
             vm, host, shortcut, arg_window, argc, this, first, second,
@@ -658,6 +560,36 @@ pub(super) fn run_shortcut(
     #[cfg(test)]
     assert_eq!(footprint(vm), before, "{shortcut:?} needs a call");
     value.to_bits()
+}
+
+#[inline(always)]
+fn clz32_shortcut(first: Value) -> Value {
+    match first.as_i32() {
+        Some(int) => Value::from_u32((int as u32).leading_zeros()),
+        None if first.is_f64() => Value::from_u32(
+            crate::builtins::number_ops::to_uint32(first.as_f64_unchecked()).leading_zeros(),
+        ),
+        None if first.is_undefined() || first.is_null() => Value::from_u32(32),
+        None => Value::EMPTY,
+    }
+}
+
+#[inline(always)]
+fn get_prototype_of_shortcut(vm: &Vm, first: Value) -> Value {
+    let Some(id) = first.as_object() else {
+        return Value::EMPTY;
+    };
+    let Some((word0, _, word3)) = vm.heap.array_header_words(id) else {
+        return Value::EMPTY;
+    };
+    let kind = (word3 >> 16) & 0xFF;
+    if kind == ObjectKind::Proxy as u64
+        || kind == ObjectKind::Host as u64
+        || word0 as u32 == ShapeId::PROXY.0
+    {
+        return Value::EMPTY;
+    }
+    ObjectId::from_raw((word0 >> 32) as u32).map_or(Value::NULL, Value::from_object)
 }
 
 #[inline(never)]
@@ -698,31 +630,6 @@ fn answer(
     window: usize,
 ) -> Value {
     match shortcut {
-        Shortcut::FLOOR => rounded(first, f64::floor).unwrap_or(Value::EMPTY),
-        Shortcut::CEIL => rounded(first, f64::ceil).unwrap_or(Value::EMPTY),
-        Shortcut::TRUNC => rounded(first, f64::trunc).unwrap_or(Value::EMPTY),
-        Shortcut::ROUND => rounded(first, math_ops::round).unwrap_or(Value::EMPTY),
-        Shortcut::ABS => match first.as_i32() {
-            Some(int) => Value::from_u32(int.unsigned_abs()),
-            None => first
-                .as_f64()
-                .map_or(Value::EMPTY, |value| number(value.abs())),
-        },
-        Shortcut::SQRT => first
-            .as_f64()
-            .map_or(Value::EMPTY, |value| number(value.sqrt())),
-        Shortcut::MIN if count == 2 => extreme(first, second, true),
-        Shortcut::MAX if count == 2 => extreme(first, second, false),
-        Shortcut::IMUL => {
-            let (a, b) = (miss!(first.as_i32()), miss!(second.as_i32()));
-            Value::from_i32(a.wrapping_mul(b))
-        }
-        Shortcut::CHAR_CODE_AT => {
-            let (id, index) = (miss!(this.as_string()), miss!(first.as_i32()));
-            let missing = Value::from_f64(f64::NAN);
-            date_string::unit_at(vm, id, index)
-                .map_or(missing, |unit| Value::from_i32(i32::from(unit)))
-        }
         Shortcut::CHAR_AT => {
             let (id, index) = (miss!(this.as_string()), miss!(first.as_i32()));
             let out = match date_string::unit_at(vm, id, index) {
@@ -747,57 +654,13 @@ fn answer(
             };
             Value::from_string(id)
         }
-        Shortcut::HAS_OWN_PROPERTY => {
-            plain_object::has_own(vm, this, first).map_or(Value::EMPTY, bool_value)
-        }
-        Shortcut::HAS_OWN => {
-            plain_object::has_own(vm, first, second).map_or(Value::EMPTY, bool_value)
-        }
-        Shortcut::IS_ARRAY => is_array(vm, first),
-        Shortcut::PUSH => {
+        Shortcut::CODE_POINT_AT => date_string::code_point_at(vm, this, first, count),
+        Shortcut::PUSH if count != 1 => {
             let array = miss!(this.as_object());
-            if count == 1 {
-                push_array_element(vm, array, first)
-            } else {
-                push_array_many(vm, array, window, count)
-            }
-        }
-        Shortcut::POP => {
-            let array = miss!(this.as_object());
-            pop_array_element(vm, array)
-        }
-        Shortcut::INDEX_OF if count == 1 => {
-            search_shortcut_fwd(vm, this, first, IndexEqMode::StrictEq)
-        }
-        Shortcut::INCLUDES if count == 1 => {
-            search_shortcut_fwd(vm, this, first, IndexEqMode::SameValueZero)
+            push_array_many(vm, array, window, count)
         }
         Shortcut::LAST_INDEX_OF if count == 1 => search_shortcut_rev(vm, this, first),
         Shortcut::JOIN => join::join_plain(vm, this, first),
-        Shortcut::MAP_GET => {
-            let map = miss!(payload_of(vm, this, ObjectKind::Map));
-            keyed::map_get(vm, map, first)
-        }
-        Shortcut::MAP_HAS => {
-            let map = miss!(payload_of(vm, this, ObjectKind::Map));
-            bool_value(keyed::map_has(vm, map, first))
-        }
-        Shortcut::MAP_SET => {
-            let (id, map) = miss!(object_payload_of(vm, this, ObjectKind::Map));
-            keyed::map_store_obj(vm, id, map, first, second);
-            this
-        }
-        Shortcut::SET_HAS => {
-            let set = miss!(payload_of(vm, this, ObjectKind::Set));
-            bool_value(keyed::set_has(vm, set, first))
-        }
-        Shortcut::SET_ADD => {
-            let (id, set) = miss!(object_payload_of(vm, this, ObjectKind::Set));
-            keyed::set_add_obj(vm, id, set, first);
-            this
-        }
-        Shortcut::WEAK_MAP_GET => weak::weak_map_shortcut(vm, this, first, false),
-        Shortcut::WEAK_MAP_HAS => weak::weak_map_shortcut(vm, this, first, true),
         Shortcut::WEAK_MAP_SET => {
             let map = miss!(payload_of(vm, this, ObjectKind::WeakMap));
             if first.as_object().is_none() {
@@ -806,11 +669,6 @@ fn answer(
             weak::weak_map_store(vm, map, first, second);
             this
         }
-        Shortcut::DATE_NOW => number(date_math::time_clip(host.now_ms())),
-        Shortcut::DATE_GET_TIME => match date_string::date_time(vm, this) {
-            Some(time) => number(time),
-            None => Value::EMPTY,
-        },
         Shortcut::DATE_SET_TIME if count == 1 => date_string::date_set_time(vm, this, first),
         Shortcut::DATE_GET_FULL_YEAR
         | Shortcut::DATE_GET_MONTH
@@ -832,15 +690,7 @@ fn answer(
             };
             date_string::date_part(vm, host, field, this)
         }
-        Shortcut::STRING_CALL if count == 1 => {
-            if first.is_string() {
-                first
-            } else if first.is_i32() {
-                i32_to_string(vm, first)
-            } else {
-                Value::EMPTY
-            }
-        }
+        Shortcut::STRING_CALL => string_call_shortcut(vm, count, first),
         Shortcut::TO_FIXED => date_string::to_fixed_short(vm, this, first),
         Shortcut::DV_GET_F64 => data_view::dv_get_f64(vm, this, first, second, count),
         Shortcut::DV_SET_F64 => data_view::dv_set_f64(vm, window, this, first, second, count),
@@ -862,11 +712,29 @@ pub(super) fn unit_at_fallback(vm: &mut Vm, id: StringId, index: u32) -> Option<
     (unit >= 0).then_some(unit as u16)
 }
 
+/// Converts primitive values, clean plain objects, and dense arrays for `String(x)`.
+/// Symbols, BigInts, and customized objects return `Value::EMPTY` for `string_ctor`.
 #[inline(never)]
-fn i32_to_string(vm: &mut Vm, value: Value) -> Value {
+fn string_call_shortcut(vm: &mut Vm, count: usize, first: Value) -> Value {
+    if count == 0 {
+        return Value::from_string(StringId::EMPTY);
+    }
+    if first.is_string() {
+        return first;
+    }
+    if first.is_undefined() {
+        return vm.type_names[0].unwrap_or_else(|| {
+            let val = Value::from_string(vm.heap.strings.literal_ascii(b"undefined"));
+            vm.type_names[0] = Some(val);
+            val
+        });
+    }
+    if first.is_object() {
+        return ops::to_primitive_object_fast(vm, first, false).unwrap_or(Value::EMPTY);
+    }
     vm.heap
         .strings
-        .primitive_text(value)
+        .primitive_text(first)
         .map_or(Value::EMPTY, Value::from_string)
 }
 fn bool_value(flag: bool) -> Value {
@@ -885,43 +753,19 @@ fn number(value: f64) -> Value {
     }
 }
 
-#[inline(always)]
-fn rounded(value: Value, round: impl FnOnce(f64) -> f64) -> Option<Value> {
-    if value.is_i32() {
-        return Some(value);
-    }
-    let exact = value.is_f64().then(|| value.as_f64_unchecked())?;
-    Some(number(round(exact)))
-}
-
-#[inline(always)]
-fn extreme(first: Value, second: Value, smaller: bool) -> Value {
-    if Value::both_i32(first, second) {
-        let (a, b) = (first.as_i32_unchecked(), second.as_i32_unchecked());
-        return Value::from_i32(if smaller { a.min(b) } else { a.max(b) });
-    }
-    let (a, b) = (miss!(first.as_f64()), miss!(second.as_f64()));
-    date_string::extreme_f64(a, b, smaller)
-}
-
 mod data_view;
 mod date_string;
-pub(crate) use date_string::{fast_getter_kind, run_fast_getter};
-
-/// A proxy is an array if its target is one, and only the host knows about its own objects.
-/// Both can also throw, which `Value::EMPTY` leaves to the function itself.
-#[inline(never)]
-fn is_array(vm: &Vm, value: Value) -> Value {
-    let Some(id) = value.as_object() else {
-        return Value::FALSE;
-    };
-    let header = vm.heap.header(id);
-    let elsewhere = matches!(header.kind, ObjectKind::Proxy | ObjectKind::Host);
-    if elsewhere || header.shape == ShapeId::PROXY {
-        return Value::EMPTY;
-    }
-    bool_value(header.kind == ObjectKind::Array)
-}
+mod typed_array;
+mod hot;
+mod marks;
+mod parse;
+mod text_methods;
+mod to_string;
+pub(crate) use date_string::{fast_getter_kind, raise_regexp_error, run_fast_getter};
+pub(crate) use marks::mark_shortcuts;
+pub(super) use hot::{HotOutcome, run_hot, run_leaf, run_map, run_rest};
+#[cfg(test)]
+use marks::MARKS;
 
 #[inline(always)]
 fn object_payload_of(vm: &Vm, this: Value, kind: ObjectKind) -> Option<(ObjectId, u32)> {
@@ -984,20 +828,17 @@ fn reflect_set(
     let same_target = receiver.as_object() == Some(id);
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Array && header.shape == ShapeId::DENSE_ARRAY {
-        let checked =
-            FLAG_EXTENSIBLE | FLAG_IS_PROTO | FLAG_FROZEN | FLAG_SEALED | FLAG_SHARED_ELEMENTS;
-        if header.flags & checked != FLAG_EXTENSIBLE {
-            return None;
-        }
-        let index = super::super::property_cold::atom_index(vm, atom)?;
-        if !same_target && !super::trap::defines_on(vm, receiver, id) {
-            return None;
-        }
-        vm.heap.elements.overwrite(header.elements?, index, value)?;
-        return Some(Value::TRUE);
+        return super::trap::reflect_set_dense_array(
+            vm,
+            id,
+            header,
+            atom,
+            value,
+            receiver,
+            same_target,
+        );
     }
     let direct = same_target
-        || (super::trap::defines_on(vm, receiver, id)
-            && super::super::property_cold::atom_index(vm, atom).is_none());
+        || (super::trap::defines_on(vm, receiver, id) && vm.atoms.index_of(atom).is_none());
     (direct && plain_object::assign(vm, id, atom, value)).then_some(Value::TRUE)
 }

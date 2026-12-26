@@ -9,8 +9,11 @@ use std::sync::Arc;
 
 use smallvec::SmallVec;
 
+use super::buf::{
+    inline_value_ok, is_plain_ordinary, write_i32_to_buf, write_quoted_words_cur, write_scalar_cur,
+};
 use super::stringify::{
-    FastError, Serializer, control_escape, has_own, is_exotic, is_latin1_key, write_json_key,
+    FastError, Mode, Serializer, control_escape, has_own, is_exotic, is_latin1_key, write_json_key,
     write_string, write_utf16_json,
 };
 use super::{Ctx, is_callable};
@@ -19,9 +22,10 @@ use crate::cold_sort::cold_sort_indices;
 use crate::heap::{ElementsKind, Heap, ObjHeader, ObjectKind};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
-use crate::vm::name_lists::{JsonPlainLayout, JsonShapePlan, NameLists};
+use crate::vm::name_lists::{JsonLayoutEntry, JsonPlainLayout, JsonShapePlan};
+use crate::vm::name_lists::{NameLists, JSON_LAYOUTS};
 
-enum ShapeWalk {
+pub(super) enum ShapeWalk {
     Inline(SmallVec<[(Atom, u16); 16]>),
     Indexed,
 }
@@ -33,11 +37,16 @@ impl Serializer<'_> {
         header: &ObjHeader,
         ctx: &Ctx<'_>,
         depth: usize,
+        layouts: Option<&mut [JsonLayoutEntry; JSON_LAYOUTS]>,
     ) -> Result<(), FastError> {
         self.out.push_ascii_byte(b'{');
         let mut first = true;
-        self.write_planned_object(id, header, ctx, depth, &mut first)?;
-        self.finish_object(first, depth);
+        self.write_planned_object(id, header, ctx, depth, &mut first, layouts, false)?;
+        if self.gap.is_empty() {
+            self.out.push_ascii_byte(b'}');
+        } else {
+            self.finish_object(first, depth);
+        }
         Ok(())
     }
 
@@ -47,6 +56,7 @@ impl Serializer<'_> {
         header: &ObjHeader,
         ctx: &Ctx<'_>,
         depth: usize,
+        layouts: Option<&mut [JsonLayoutEntry; JSON_LAYOUTS]>,
     ) -> Result<(), FastError> {
         if header.shape == ShapeId::EMPTY && header.elements.is_none() {
             self.out.push_ascii(b"{}");
@@ -55,14 +65,17 @@ impl Serializer<'_> {
         self.out.push_ascii_byte(b'{');
         let mut first = true;
         if header.elements.is_none() && header.shape != ShapeId::DICT {
-            self.write_planned_object(id, header, ctx, depth, &mut first)?;
+            self.write_planned_object(id, header, ctx, depth, &mut first, layouts, true)?;
         } else {
-            self.write_indexed_object(id, header, ctx, depth, &mut first)?;
+            self.write_indexed_object(id, header, ctx, depth, &mut first, layouts)?;
         }
         self.finish_object(first, depth);
         Ok(())
     }
 
+    // Defers `Arc::clone` and `push_stack` until a non-leaf child object is hit because
+    // primitive properties and inline empty/`i32` arrays cannot recurse or form cycles.
+    #[allow(clippy::too_many_arguments)]
     fn write_planned_object(
         &mut self,
         id: ObjectId,
@@ -70,34 +83,106 @@ impl Serializer<'_> {
         ctx: &Ctx<'_>,
         depth: usize,
         first: &mut bool,
+        mut layouts: Option<&mut [JsonLayoutEntry; JSON_LAYOUTS]>,
+        already_stacked: bool,
     ) -> Result<(), FastError> {
-        let direct = self.mode.is_direct();
-        let plan = self.layouts.as_deref_mut().map(|layouts| {
-            let slot = NameLists::json_layout_slot(header.shape);
-            let entry = &mut layouts[slot];
-            if entry.shape != header.shape {
-                entry.shape = header.shape;
-                entry.plan = build_shape_plan(header.shape, ctx, direct);
+        if layouts.is_none() {
+            if !already_stacked {
+                self.push_stack(id)?;
             }
-            entry.plan.clone()
-        });
-        let Some(plan) = plan else {
-            return match self.walk_shape_direct(header.shape, ctx)? {
-                ShapeWalk::Inline(slots) => {
-                    self.write_inline_slots(id, header, ctx, depth, first, &slots)
+            let result = match self.walk_shape_direct(header.shape, ctx) {
+                Ok(ShapeWalk::Inline(slots)) => {
+                    self.write_inline_slots(id, header, ctx, depth, first, &slots, None)
                 }
-                ShapeWalk::Indexed => self.write_indexed_object(id, header, ctx, depth, first),
+                Ok(ShapeWalk::Indexed) => {
+                    self.write_indexed_object(id, header, ctx, depth, first, None)
+                }
+                Err(err) => Err(err),
             };
-        };
-        match plan {
-            JsonShapePlan::Plain(layout) => {
-                self.write_layout(id, header, ctx, depth, first, &layout)
+            if !already_stacked {
+                self.pop_stack();
             }
-            JsonShapePlan::Fallback => Err(FastError::Fallback),
-            JsonShapePlan::Indexed | JsonShapePlan::Empty => {
-                self.write_indexed_object(id, header, ctx, depth, first)
+            return result;
+        }
+        let direct = self.mode.is_direct();
+        let slot = NameLists::json_layout_slot(header.shape);
+        let mut route = 0u8;
+        {
+            let Some(arr) = layouts.as_deref_mut() else {
+                return Ok(());
+            };
+            if arr[slot].shape != header.shape {
+                arr[slot].shape = header.shape;
+                arr[slot].plan = build_shape_plan(header.shape, ctx, direct);
+            }
+            match &arr[slot].plan {
+                JsonShapePlan::Plain(layout) if layout.ascii && self.gap.is_empty() => {}
+                JsonShapePlan::Plain(_) => route = 1,
+                JsonShapePlan::Fallback => return Err(FastError::Fallback),
+                JsonShapePlan::Indexed | JsonShapePlan::Empty => route = 2,
             }
         }
+        if route == 0 {
+            let Some(arr) = layouts.as_deref_mut() else {
+                return Ok(());
+            };
+            return self.write_planned_fast(
+                id,
+                header,
+                ctx,
+                depth,
+                first,
+                arr,
+                slot,
+                already_stacked,
+            );
+        }
+        let owned = if route == 1 {
+            layouts.as_deref().and_then(|arr| match &arr[slot].plan {
+                JsonShapePlan::Plain(layout) => Some(Arc::clone(layout)),
+                _ => None,
+            })
+        } else {
+            None
+        };
+        if !already_stacked {
+            self.push_stack(id)?;
+        }
+        let result = if route == 2 {
+            self.write_indexed_object(id, header, ctx, depth, first, layouts)
+        } else if let Some(owned) = owned {
+            if self.gap.is_empty() {
+                self.write_layout(id, header, ctx, depth, first, &owned, layouts)
+            } else {
+                self.write_layout_formatted(id, header, ctx, depth, first, &owned, layouts)
+            }
+        } else {
+            Ok(())
+        };
+        if !already_stacked {
+            self.pop_stack();
+        }
+        result
+    }
+
+    pub(super) fn array_needs_pause(
+        &self,
+        items: &[Value],
+        ctx: &Ctx<'_>,
+        ls: &[JsonLayoutEntry; JSON_LAYOUTS],
+    ) -> bool {
+        let Some(obj_id) = items.iter().find_map(|v| v.as_object()) else {
+            return false;
+        };
+        let h = ctx.heap.header(obj_id);
+        let (op, ap, opp, app) = self.direct_protos();
+        if h.kind == ObjectKind::Array && h.shape == ShapeId::DENSE_ARRAY && h.proto == ap && app {
+            return true;
+        }
+        if !is_plain_ordinary(&h, op, opp) {
+            return false;
+        }
+        ls[NameLists::json_layout_slot(h.shape)].shape != h.shape
     }
 
     fn finish_object(&mut self, first: bool, depth: usize) {
@@ -107,7 +192,11 @@ impl Serializer<'_> {
         self.out.push_ascii_byte(b'}');
     }
 
-    fn walk_shape_direct(&self, shape: ShapeId, ctx: &Ctx<'_>) -> Result<ShapeWalk, FastError> {
+    pub(super) fn walk_shape_direct(
+        &self,
+        shape: ShapeId,
+        ctx: &Ctx<'_>,
+    ) -> Result<ShapeWalk, FastError> {
         let slots = collect_shape_slots(ctx.heap, shape, self.mode.is_direct())?;
         for &(atom, _) in &slots {
             if let Some(key) = ctx.atoms.resolve(atom)
@@ -119,6 +208,7 @@ impl Serializer<'_> {
         Ok(ShapeWalk::Inline(slots))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_inline_slots(
         &mut self,
         id: ObjectId,
@@ -127,6 +217,7 @@ impl Serializer<'_> {
         depth: usize,
         first: &mut bool,
         slots: &[(Atom, u16)],
+        mut layouts: Option<&mut [JsonLayoutEntry; JSON_LAYOUTS]>,
     ) -> Result<(), FastError> {
         for &(atom, offset) in slots {
             let value = read_plain_property(ctx.heap, id, header, offset);
@@ -140,12 +231,14 @@ impl Serializer<'_> {
             *first = false;
             write_json_key(&mut self.out, key);
             self.write_colon();
-            self.write_value(value, ctx, depth + 1)?;
+            self.write_value(value, ctx, depth + 1, layouts.as_deref_mut())?;
         }
         Ok(())
     }
 
-    fn write_layout(
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    pub(super) fn write_ascii_entries(
         &mut self,
         id: ObjectId,
         header: &ObjHeader,
@@ -153,16 +246,27 @@ impl Serializer<'_> {
         depth: usize,
         first: &mut bool,
         layout: &JsonPlainLayout,
-    ) -> Result<(), FastError> {
-        if !self.gap.is_empty() {
-            return self.write_layout_formatted(id, header, ctx, depth, first, layout);
-        }
-        for &(start, end, offset) in layout.entries.iter() {
-            let value = if offset < u16::from(header.inline_cap) {
-                ctx.heap.inline_value(id, offset as u8)
-            } else {
-                let slot = u32::from(offset) - u32::from(header.inline_cap);
-                ctx.heap.outside_value(id, slot).unwrap_or(Value::UNDEFINED)
+        start: usize,
+    ) -> Result<Option<(usize, ObjectId, ObjHeader)>, FastError> {
+        let inline_cells = (usize::from(layout.max_offset) < usize::from(header.inline_cap))
+            .then(|| {
+                let base = id.raw() as usize + 2;
+                let words = (usize::from(header.inline_cap) + 1) >> 1;
+                ctx.heap.cells.get(base..base + words)
+            })
+            .flatten();
+        let (array_proto, array_proto_plain) = match &self.mode {
+            Mode::Direct {
+                array_proto,
+                array_proto_plain,
+                ..
+            } => (*array_proto, *array_proto_plain),
+            Mode::Raw | Mode::Picked { .. } => (None, false),
+        };
+        for (idx, &(entry_start, entry_end, offset)) in layout.entries[start..].iter().enumerate() {
+            let value = match inline_cells {
+                Some(cells) => Value(cells[usize::from(offset >> 1)][usize::from(offset & 1)]),
+                None => read_plain_property_fast(ctx.heap, id, header, offset),
             };
             if value.is_undefined() || value.is_symbol() {
                 continue;
@@ -179,22 +283,39 @@ impl Serializer<'_> {
                     }
                     continue;
                 }
-                let key = &layout.bytes[start as usize + usize::from(*first)..end as usize];
-                if layout.ascii {
-                    self.out.push_ascii(key);
+                let key =
+                    &layout.bytes[entry_start as usize + usize::from(*first)..entry_end as usize];
+                let inline_array = if obj_header.kind == ObjectKind::Array
+                    && obj_header.shape == ShapeId::DENSE_ARRAY
+                    && obj_header.proto == array_proto
+                    && array_proto_plain
+                {
+                    match obj_header.elements.and_then(|id| ctx.heap.elements.get(id)) {
+                        None | Some(ElementsKind::Empty) => Some(None),
+                        Some(ElementsKind::InlineI32 { len, data }) => Some(Some((*len, *data))),
+                        _ => None,
+                    }
                 } else {
-                    self.out.push_latin1(key);
+                    None
+                };
+                if let Some(inline) = inline_array {
+                    crate::builtins::check_json_depth(depth + 1).map_err(FastError::Error)?;
+                    self.out.push_ascii(key);
+                    *first = false;
+                    if let Some((len, data)) = inline {
+                        let items = ElementsKind::inline_i32_slice(len, &data);
+                        self.write_i32_array(items, depth + 1);
+                    } else {
+                        self.out.push_ascii(b"[]");
+                    }
+                    continue;
                 }
-                *first = false;
-                self.write_object_with_header(obj_id, &obj_header, ctx, depth + 1)?;
-                continue;
-            }
-            let key = &layout.bytes[start as usize + usize::from(*first)..end as usize];
-            if layout.ascii {
                 self.out.push_ascii(key);
-            } else {
-                self.out.push_latin1(key);
+                *first = false;
+                return Ok(Some((start + idx, obj_id, obj_header)));
             }
+            let key = &layout.bytes[entry_start as usize + usize::from(*first)..entry_end as usize];
+            self.out.push_ascii(key);
             *first = false;
             if value.is_i32() {
                 self.push_i32(value.as_i32_unchecked());
@@ -209,38 +330,97 @@ impl Serializer<'_> {
             } else if value.is_bigint() {
                 self.bigint_error::<()>()?;
             } else {
-                self.write_value(value, ctx, depth + 1)?;
+                self.write_value(value, ctx, depth + 1, None)?;
             }
+        }
+        Ok(None)
+    }
+
+    #[rustfmt::skip]
+    #[cold] #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn write_layout(&mut self, id: ObjectId, header: &ObjHeader, ctx: &Ctx<'_>, depth: usize,
+        first: &mut bool, layout: &JsonPlainLayout,
+        mut layouts: Option<&mut [JsonLayoutEntry; JSON_LAYOUTS]>) -> Result<(), FastError> {
+        if !self.gap.is_empty() {
+            return self.write_layout_formatted(id, header, ctx, depth, first, layout, layouts);
+        }
+        for &(start, end, offset) in layout.entries.iter() {
+            let value = read_plain_property_fast(ctx.heap, id, header, offset);
+            if value.is_undefined() || value.is_symbol() { continue; }
+            if let Some(obj_id) = value.as_object() {
+                let oh = ctx.heap.header(obj_id);
+                if is_callable(&oh) {
+                    if self.mode.is_direct() && (is_exotic(&oh)
+                        || has_own(ctx.heap, &oh, Atom::TO_JSON)
+                        || !self.is_plain_proto(ctx.heap, oh.proto)) {
+                        return Err(FastError::Fallback);
+                    }
+                    continue;
+                }
+                let key = &layout.bytes[start as usize + usize::from(*first)..end as usize];
+                if layout.ascii { self.out.push_ascii(key); } else { self.out.push_latin1(key); }
+                *first = false;
+                self.write_object_with_header(obj_id, &oh, ctx, depth + 1, layouts.as_deref_mut())?;
+                continue;
+            }
+            let key = &layout.bytes[start as usize + usize::from(*first)..end as usize];
+            if layout.ascii { self.out.push_ascii(key); } else { self.out.push_latin1(key); }
+            *first = false;
+            if value.is_i32() { self.push_i32(value.as_i32_unchecked()); }
+            else if let Some(text) = value.as_string() {
+                write_string(&mut self.out, text, ctx.heap);
+            }
+            else if value.is_f64() { self.push_f64(value.as_f64_unchecked()); }
+            else if let Some(flag) = value.as_bool() {
+                self.out.push_ascii(if flag { b"true" } else { b"false" });
+            } else if value.is_null() { self.out.push_ascii(b"null"); }
+            else if value.is_bigint() { self.bigint_error::<()>()?; }
+            else { self.write_value(value, ctx, depth + 1, None)?; }
         }
         Ok(())
     }
 
-    #[cold]
+    #[rustfmt::skip]
     #[inline(never)]
-    fn write_layout_formatted(
-        &mut self,
-        id: ObjectId,
-        header: &ObjHeader,
-        ctx: &Ctx<'_>,
-        depth: usize,
-        first: &mut bool,
-        layout: &JsonPlainLayout,
-    ) -> Result<(), FastError> {
+    #[allow(clippy::too_many_arguments)]
+    fn write_layout_formatted(&mut self, id: ObjectId, header: &ObjHeader, ctx: &Ctx<'_>,
+        depth: usize, first: &mut bool, layout: &JsonPlainLayout,
+        mut layouts: Option<&mut [JsonLayoutEntry; JSON_LAYOUTS]>) -> Result<(), FastError> {
         for &(start, end, offset) in layout.entries.iter() {
-            let value = read_plain_property(ctx.heap, id, header, offset);
-            if self.is_omitted_property(value, ctx)? {
+            let value = read_plain_property_fast(ctx.heap, id, header, offset);
+            if value.is_undefined() || value.is_symbol() { continue; }
+            if let Some(obj_id) = value.as_object() {
+                let oh = ctx.heap.header(obj_id);
+                if is_callable(&oh) {
+                    if self.mode.is_direct() && (is_exotic(&oh)
+                        || has_own(ctx.heap, &oh, Atom::TO_JSON)
+                        || !self.is_plain_proto(ctx.heap, oh.proto)) {
+                        return Err(FastError::Fallback);
+                    }
+                    continue;
+                }
+                self.write_member_separator(*first, depth); *first = false;
+                let key = &layout.bytes[start as usize + 1..end as usize];
+                if layout.ascii { self.out.push_ascii(key); } else { self.out.push_latin1(key); }
+                self.out.push_byte(b' ');
+                self.write_object_with_header(obj_id, &oh, ctx, depth + 1, layouts.as_deref_mut())?;
                 continue;
             }
-            self.write_member_separator(*first, depth);
-            *first = false;
+            self.write_member_separator(*first, depth); *first = false;
             let key = &layout.bytes[start as usize + 1..end as usize];
-            if layout.ascii {
-                self.out.push_ascii(key);
-            } else {
-                self.out.push_latin1(key);
-            }
+            if layout.ascii { self.out.push_ascii(key); } else { self.out.push_latin1(key); }
             self.out.push_byte(b' ');
-            self.write_value(value, ctx, depth + 1)?;
+            if value.is_i32() { self.push_i32(value.as_i32_unchecked()); }
+            else if let Some(text) = value.as_string() {
+                write_string(&mut self.out, text, ctx.heap);
+            }
+            else if value.is_f64() { self.push_f64(value.as_f64_unchecked()); }
+            else if let Some(flag) = value.as_bool() {
+                self.out.push_ascii(if flag { b"true" } else { b"false" });
+            } else if value.is_null() { self.out.push_ascii(b"null"); }
+            else if value.is_bigint() { self.bigint_error::<()>()?; }
+            else { self.write_value(value, ctx, depth + 1, layouts.as_deref_mut())?; }
         }
         Ok(())
     }
@@ -252,6 +432,7 @@ impl Serializer<'_> {
         ctx: &Ctx<'_>,
         depth: usize,
         first: &mut bool,
+        mut layouts: Option<&mut [JsonLayoutEntry; JSON_LAYOUTS]>,
     ) -> Result<(), FastError> {
         if header.kind == ObjectKind::BoxedString {
             self.write_characters(id, ctx, depth, first);
@@ -266,7 +447,7 @@ impl Serializer<'_> {
             *first = false;
             self.push_index_key(index);
             self.write_colon();
-            self.write_value(value, ctx, depth + 1)?;
+            self.write_value(value, ctx, depth + 1, layouts.as_deref_mut())?;
         }
         for (atom, value) in named {
             let Some(key) = ctx.atoms.resolve(atom) else {
@@ -279,7 +460,7 @@ impl Serializer<'_> {
             *first = false;
             write_json_key(&mut self.out, key);
             self.write_colon();
-            self.write_value(value, ctx, depth + 1)?;
+            self.write_value(value, ctx, depth + 1, layouts.as_deref_mut())?;
         }
         Ok(())
     }
@@ -397,7 +578,7 @@ fn collect_shape_slots(
     Ok(slots)
 }
 
-fn build_shape_plan(shape: ShapeId, ctx: &Ctx<'_>, direct: bool) -> JsonShapePlan {
+pub(super) fn build_shape_plan(shape: ShapeId, ctx: &Ctx<'_>, direct: bool) -> JsonShapePlan {
     let Ok(slots) = collect_shape_slots(ctx.heap, shape, direct) else {
         return JsonShapePlan::Fallback;
     };
@@ -419,10 +600,15 @@ fn build_shape_plan(shape: ShapeId, ctx: &Ctx<'_>, direct: bool) -> JsonShapePla
         let end = bytes.len() as u32;
         entries.push((start, end, offset));
     }
+    let max_offset = entries.iter().map(|entry| entry.2).max().unwrap_or(0);
+    let key_bytes_len = bytes.len() as u32;
+    bytes.resize(bytes.len() + 16, 0);
     JsonShapePlan::Plain(Arc::new(JsonPlainLayout {
         bytes: bytes.into_boxed_slice(),
         entries: entries.into_boxed_slice(),
+        key_bytes_len,
         ascii,
+        max_offset,
     }))
 }
 
@@ -532,274 +718,118 @@ pub(crate) fn read_plain_property(
     heap.outside_value(id, index).unwrap_or(Value::UNDEFINED)
 }
 
-#[cfg(test)]
-#[rustfmt::skip]
-mod tests {
-    #[track_caller]
-    fn check(cases: &[(&str, &str)]) {
-        let mut failures = Vec::new();
-        for &(source, expected) in cases {
-            let actual = crate::eval_fresh(source).map_err(|error| error.to_string());
-            if actual.as_deref() != Ok(expected) {
-                failures.push(format!("{source}\n    got {actual:?}\n    expected {expected:?}"));
-            }
-        }
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
+#[inline]
+pub(super) fn read_plain_property_fast(
+    heap: &Heap,
+    id: ObjectId,
+    header: &ObjHeader,
+    offset: u16,
+) -> Value {
+    if offset < u16::from(header.inline_cap) {
+        return heap.inline_value(id, offset as u8);
     }
-
-    #[test]
-    fn stringify_writes_integer_keys_first_and_keeps_every_member() {
-        check(&[
-            ("var o = {k: 2}; o[1] = 9; JSON.stringify(o)", r#"{"1":9,"k":2}"#),
-            ("JSON.stringify({k: 2, 1: 9})", r#"{"1":9,"k":2}"#),
-            ("JSON.stringify({b: 1, 10: 2, 2: 3, a: 4, 0: 5})", r#"{"0":5,"2":3,"10":2,"b":1,"a":4}"#),
-            ("var o = {b: 1}; o[70000] = 2; o[3] = 3; JSON.stringify(o)", r#"{"3":3,"70000":2,"b":1}"#),
-            ("var o = {'01': 1, '-1': 2, '1.5': 3, '4294967295': 4, 7: 5}; JSON.stringify(o)", r#"{"7":5,"01":1,"-1":2,"1.5":3,"4294967295":4}"#),
-            ("var o = {}; for (var i = 0; i < 80; i++) o['k' + i] = i; o[5] = 1; JSON.stringify(o).slice(0, 18)", r#"{"5":1,"k0":0,"k1""#),
-            ("var o = {a: 1, 2: 2}; delete o.a; o[1] = 3; JSON.stringify(o)", r#"{"1":3,"2":2}"#),
-            ("var o = {1: 'a', b: 0}; o[1] = 'c'; JSON.stringify(o)", r#"{"1":"c","b":0}"#),
-            ("JSON.stringify({b: {y: 1, 1: 2}, 3: [1]}, null, 1)", "{\n \"3\": [\n  1\n ],\n \"b\": {\n  \"1\": 2,\n  \"y\": 1\n }\n}"),
-            ("var o = {a: 1}; o[2] = undefined; o[1] = function () {}; JSON.stringify(o)", r#"{"a":1}"#),
-            ("var o = JSON.parse('{\"b\":1,\"2\":3,\"1\":4}'); o[1] = 7; [JSON.stringify(o), Object.keys(o).join()].join('|')", r#"{"1":7,"2":3,"b":1}|1,2,b"#),
-            ("(function () { return JSON.stringify(arguments); })(4, 5)", r#"{"0":4,"1":5}"#),
-            ("JSON.stringify(new Uint8Array([3, 4]))", r#"{"0":3,"1":4}"#),
-        ]);
-    }
-
-    #[test]
-    fn stringify_uses_the_current_length_of_arrays() {
-        check(&[
-            ("var a = [1, 2, 3]; a.x = 1; JSON.stringify(a)", "[1,2,3]"),
-            ("var a = [1, 2, 3]; a.x = 1; a.y = 2; delete a.x; JSON.stringify(a)", "[1,2,3]"),
-            ("var a = JSON.parse('[1]'); a.push(2); JSON.stringify(a)", "[1,2]"),
-            ("var a = JSON.parse('[1,2,3]'); a.pop(); JSON.stringify(a)", "[1,2]"),
-            ("var a = JSON.parse('[1,2,3]'); a.length = 0; JSON.stringify(a)", "[]"),
-            ("JSON.stringify([1, , 3])", "[1,null,3]"),
-            ("var a = [1, 2]; Object.defineProperty(a, 0, {value: 5}); JSON.stringify(a)", "[5,2]"),
-            ("var a = [1, 2]; Object.defineProperty(a, 1, {get() { return 6; }}); JSON.stringify(a)", "[1,6]"),
-        ]);
-    }
-
-    #[test]
-    fn parsed_arrays_own_the_properties_added_to_them() {
-        check(&[
-            ("var a = JSON.parse('[1,2,3]'); a.total = 5; [a.total, a.length, a.join()].join('|')", "5|3|1,2,3"),
-            (
-                "var others = []; for (var i = 0; i < 40; i++) { var o = {}; \
-                 for (var j = 0; j < 14; j++) o['p' + j] = i * 100 + j; others.push(o); } \
-                 for (var n = 1; n < 40; n++) { \
-                   var a = JSON.parse('[' + '7,'.repeat(n - 1) + '7]'); \
-                   for (var j = 0; j < 14; j++) a['q' + j] = 'x'; delete a.q3; } \
-                 var bad = 0; others.forEach((o, i) => { \
-                   for (var j = 0; j < 14; j++) if (o['p' + j] !== i * 100 + j) bad++; }); bad",
-                "0",
-            ),
-        ]);
-    }
-
-    #[test]
-    fn direct_stringify_falls_back_for_to_json_on_objects_functions_prototypes_and_bigint() {
-        check(&[
-            (
-                "var o = {a: 1}; Object.defineProperty(o, 'toJSON', {value() { return 2; }}); JSON.stringify(o)",
-                "2",
-            ),
-            ("var a = [1]; a.toJSON = () => 3; JSON.stringify(a)", "3"),
-            ("var f = () => {}; f.toJSON = () => 4; JSON.stringify({f})", r#"{"f":4}"#),
-            (
-                "Function.prototype.toJSON = () => 5; var r = JSON.stringify({f: () => {}}); delete Function.prototype.toJSON; r",
-                r#"{"f":5}"#,
-            ),
-            (
-                "Object.prototype.toJSON = () => 6; var r1 = JSON.stringify({a: 1}); delete Object.prototype.toJSON; var r2 = JSON.stringify({a: 1}); r1 + '|' + r2",
-                r#"6|{"a":1}"#,
-            ),
-            (
-                "Object.defineProperty(Array.prototype, 'toJSON', {get() { return () => 7; }, configurable: true}); var r = JSON.stringify([1, 2]); delete Array.prototype.toJSON; r",
-                "7",
-            ),
-            (
-                "BigInt.prototype.toJSON = function() { return this.toString(); }; var r = JSON.stringify({a: 1n}); delete BigInt.prototype.toJSON; r",
-                r#"{"a":"1"}"#,
-            ),
-        ]);
-    }
-
-    #[test]
-    fn direct_stringify_falls_back_for_getters_proxies_wrappers_and_array_holes() {
-        check(&[
-            (
-                "var o = {a: 1, get b() { this.c = 2; return 3; }}; JSON.stringify(o) + '|' + o.c",
-                r#"{"a":1,"b":3}|2"#,
-            ),
-            (
-                "var s = Symbol('s'); var o = {a: 1}; Object.defineProperty(o, 'h', {get() { throw 1; }, enumerable: false}); Object.defineProperty(o, s, {get() { throw 2; }, enumerable: true}); JSON.stringify(o)",
-                r#"{"a":1}"#,
-            ),
-            (
-                "JSON.stringify(new Proxy({a: 1}, {get() { return 9; }}))",
-                r#"{"a":9}"#,
-            ),
-            (
-                "var p = new Proxy({}, {get(t, k) { return k === 'toJSON' ? () => 8 : t[k]; }}); JSON.stringify(Object.create(p))",
-                "8",
-            ),
-            (
-                "Array.prototype[1] = 7; var r = JSON.stringify([1, , 3]); delete Array.prototype[1]; r",
-                "[1,7,3]",
-            ),
-            (
-                "JSON.stringify({n: new Number(2), s: new String('hi'), b: new Boolean(false)})",
-                r#"{"n":2,"s":"hi","b":false}"#,
-            ),
-            ("JSON.stringify({f: new Proxy(() => {}, {})})", "{}"),
-        ]);
-    }
-
-    #[test]
-    fn direct_stringify_handles_cycles_latin1_surrogates_and_repeated_shapes() {
-        check(&[
-            (
-                "var o = {}; o.self = o; o.toJSON = () => 'ok'; JSON.stringify(o)",
-                r#""ok""#,
-            ),
-            (
-                "var a = []; for (var i = 0; i < 10; i++) a.push({k: 'caf\\u00e9', u: '\\u2603', p: '\\ud83d\\ude00', l: '\\ud800'}); JSON.stringify(a[9])",
-                "{\"k\":\"caf\u{e9}\",\"u\":\"\u{2603}\",\"p\":\"\u{1f600}\",\"l\":\"\\ud800\"}",
-            ),
-            (
-                "JSON.stringify([-2147483648, -0, NaN, Infinity, -Infinity])",
-                "[-2147483648,0,null,null,null]",
-            ),
-            (
-                "JSON.stringify({a: 1}, null, '\\u00e9')",
-                "{\n\u{e9}\"a\": 1\n}",
-            ),
-            (
-                r#"var a = []; for (var i = 0; i < 8; i++) a.push(JSON.parse('{"__proto__":{"x":1},"b":2}')); JSON.stringify(a[7])"#,
-                r#"{"__proto__":{"x":1},"b":2}"#,
-            ),
-            (
-                "var a = []; for (var i = 0; i < 8; i++) a.push({b: i, 2: i, 0: i}); JSON.stringify(a[7])",
-                r#"{"0":7,"2":7,"b":7}"#,
-            ),
-        ]);
-    }
-
-    #[test]
-    fn stringify_whole_array_past_shape_plan_threshold() {
-        let latin1_expected = format!(
-            "[{}]",
-            (0..6)
-                .map(|i| format!(
-                    "{{\"caf\u{e9}\":{i},\"a\\\"b\\n\u{ff}\":\"x\u{1f600}\\ud800\"}}"
-                ))
-                .collect::<Vec<_>>()
-                .join(",")
-        );
-        let surrogate_expected = format!(
-            "[{}]",
-            (0..6)
-                .map(|i| format!(
-                    "{{\"\u{1f600}\":{i},\"\\ud800\":{}}}",
-                    i + 1
-                ))
-                .collect::<Vec<_>>()
-                .join(",")
-        );
-        let proto_expected = format!(
-            "[{}]",
-            (0..6)
-                .map(|i| format!(
-                    "{{\"__proto__\":{{\"x\":{i}}},\"caf\u{e9}\":\"\\ud800\"}}"
-                ))
-                .collect::<Vec<_>>()
-                .join(",")
-        );
-        check(&[
-            (
-                r#"var a = []; for (var i = 0; i < 6; i++) a.push({'caf\u00e9': i, 'a"b\n\u00ff': 'x\ud83d\ude00\ud800'}); JSON.stringify(a)"#,
-                latin1_expected.as_str(),
-            ),
-            (
-                r#"var a = []; for (var i = 0; i < 6; i++) { var o = {}; o['\ud83d\ude00'] = i; o['\ud800'] = i + 1; a.push(o); } JSON.stringify(a)"#,
-                surrogate_expected.as_str(),
-            ),
-            (
-                r#"var a = []; for (var i = 0; i < 6; i++) a.push(JSON.parse('{"__proto__":{"x":' + i + '},"caf\\u00e9":"\\ud800"}')); JSON.stringify(a)"#,
-                proto_expected.as_str(),
-            ),
-        ]);
-    }
-    #[test]
-    fn stringify_depth_guard_proto_invalidation_layout_omissions_and_chunking() {
-        let error = crate::eval_fresh(
-            "var o = {}; for (var i = 0; i < 600; i++) o = { a: o }; JSON.stringify(o)",
-        )
-        .expect_err("depth");
-        assert_eq!(error.kind, crate::error::ErrorKind::RangeError);
-        check(&[
-            (
-                "var r0 = JSON.stringify({a: 1}); Object.prototype.toJSON = () => 7; var r1 = JSON.stringify({a: 1}); delete Object.prototype.toJSON; var r2 = JSON.stringify({a: 1}); [r0, r1, r2].join('|')",
-                r#"{"a":1}|7|{"a":1}"#,
-            ),
-            (
-                "var r0 = JSON.stringify([1, 2]); Array.prototype.toJSON = () => 9; var r1 = JSON.stringify([1, 2]); delete Array.prototype.toJSON; var r2 = JSON.stringify([1, 2]); [r0, r1, r2].join('|')",
-                "[1,2]|9|[1,2]",
-            ),
-            (
-                "JSON.stringify({ a: undefined, b: 1, c: () => {}, d: 2 })",
-                r#"{"b":1,"d":2}"#,
-            ),
-            (
-                "JSON.stringify({ a: undefined, b: 1, c: () => {}, d: 2 }, null, 2)",
-                "{\n  \"b\": 1,\n  \"d\": 2\n}",
-            ),
-            (
-                "JSON.stringify({ a: undefined, b: () => {} })",
-                "{}",
-            ),
-            (
-                "JSON.stringify([-2147483648, -100, -10, -1, 0, 1, 9, 10, 11, 99, 100, 2147483647])",
-                "[-2147483648,-100,-10,-1,0,1,9,10,11,99,100,2147483647]",
-            ),
-            (
-                "var o = { a: 1 }; JSON.stringify(o) + '|' + JSON.stringify({ a: undefined, b: 2 })",
-                r#"{"a":1}|{"b":2}"#,
-            ),
-        ]);
-        let mut engine = crate::Engine::new().expect("engine");
-        let value = engine
-            .eval_value(
-                "var o = { 'caf\\u00e9': 1 }; JSON.stringify(o); JSON.stringify(o)",
-            )
-            .expect("latin1 key");
-        let id = value.as_string().expect("string id");
-        let vm = &engine.realm().vm;
-        assert!(!vm.heap.strings.is_ascii(id));
-        assert_eq!(vm.heap.strings.to_rust_string_lossy(id), "{\"caf\u{e9}\":1}");
-        let mut engine = crate::Engine::new().expect("engine");
-        let value = engine
-            .eval_value("var s = 'a'.repeat(600000); var r = JSON.stringify({ x: s }); r")
-            .expect("ascii chunk");
-        let id = value.as_string().expect("string id");
-        let vm = &engine.realm().vm;
-        assert_eq!(vm.heap.strings.len(id), 600008);
-        assert!(vm.heap.strings.is_ascii(id));
-        let text = vm.heap.strings.to_rust_string_lossy(id);
-        assert!(text.starts_with("{\"x\":\"aaa"));
-        assert!(text.ends_with("aaa\"}"));
-        let mut engine = crate::Engine::new().expect("engine");
-        let value = engine
-            .eval_value(
-                "var s = 'a'.repeat(600000); var r = JSON.stringify({ x: s, y: '\\u2603\\ud800' }); r",
-            )
-            .expect("wide chunk");
-        let id = value.as_string().expect("string id");
-        let vm = &engine.realm().vm;
-        assert_eq!(vm.heap.strings.len(id), 600022);
-        let text = vm.heap.strings.to_rust_string_lossy(id);
-        assert!(text.ends_with(",\"y\":\"\u{2603}\\ud800\"}"));
-    }
-
+    let slot = u32::from(offset) - u32::from(header.inline_cap);
+    heap.outside_value(id, slot).unwrap_or(Value::UNDEFINED)
 }
+
+pub(super) fn try_inline_values_cur(
+    cur: &mut [u8],
+    pos: usize,
+    items: &[Value],
+    ctx: &Ctx<'_>,
+    depth: usize,
+    rem_budget: usize,
+) -> Result<Option<usize>, FastError> {
+    if items.len() > 4 || !items.iter().all(|&v| inline_value_ok(v, ctx)) {
+        return Ok(None);
+    }
+    if cur.len() - pos < items.len() * 16 + 2 + rem_budget {
+        return Ok(None);
+    }
+    crate::builtins::check_json_depth(depth + 1).map_err(FastError::Error)?;
+    cur[pos] = b'[';
+    let mut at = pos + 1;
+    for (index, &value) in items.iter().enumerate() {
+        if index > 0 {
+            cur[at] = b',';
+            at += 1;
+        }
+        if let Some(next) = write_scalar_cur(cur, at, value, ctx) {
+            at = next;
+            continue;
+        }
+        if value.is_null() || value.is_undefined() || value.is_symbol() {
+            cur[at..at + 4].copy_from_slice(b"null");
+            at += 4;
+            continue;
+        }
+        let Some(sid) = value.as_string() else {
+            return Ok(None);
+        };
+        let Some((w0, w1, len)) = ctx.heap.strings.get(sid).and_then(|d| d.short_words()) else {
+            return Ok(None);
+        };
+        at = write_quoted_words_cur(cur, at, w0, w1, usize::from(len));
+    }
+    cur[at] = b']';
+    Ok(Some(at + 1))
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_inline_array_cur(
+    cur: &mut [u8],
+    pos: usize,
+    header: &ObjHeader,
+    ctx: &Ctx<'_>,
+    depth: usize,
+    ap: Option<ObjectId>,
+    app: bool,
+    rem_budget: usize,
+) -> Result<Option<usize>, FastError> {
+    if header.kind != ObjectKind::Array
+        || header.shape != ShapeId::DENSE_ARRAY
+        || header.proto != ap
+        || !app
+    {
+        return Ok(None);
+    }
+    let kind = header.elements.and_then(|eid| ctx.heap.elements.get(eid));
+    match kind {
+        None | Some(ElementsKind::Empty) => {
+            crate::builtins::check_json_depth(depth + 1).map_err(FastError::Error)?;
+            cur[pos] = b'[';
+            cur[pos + 1] = b']';
+            Ok(Some(pos + 2))
+        }
+        Some(ElementsKind::InlineI32 { len, data }) => {
+            crate::builtins::check_json_depth(depth + 1).map_err(FastError::Error)?;
+            let items = ElementsKind::inline_i32_slice(*len, data);
+            if cur.len() - pos < usize::from(*len) * 12 + 2 + rem_budget {
+                return Ok(None);
+            }
+            cur[pos] = b'[';
+            let mut at = pos + 1;
+            for (index, &item) in items.iter().enumerate() {
+                if index > 0 {
+                    cur[at] = b',';
+                    at += 1;
+                }
+                at = write_i32_to_buf(cur, at, item);
+            }
+            cur[at] = b']';
+            Ok(Some(at + 1))
+        }
+        Some(ElementsKind::PackedValues(items)) => {
+            try_inline_values_cur(cur, pos, items, ctx, depth, rem_budget)
+        }
+        Some(ElementsKind::InlineValue(v)) => {
+            try_inline_values_cur(cur, pos, core::slice::from_ref(v), ctx, depth, rem_budget)
+        }
+        _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+#[path = "json_members_tests.rs"]
+mod tests;

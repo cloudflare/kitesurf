@@ -155,7 +155,7 @@ impl Program {
             chunks,
             |heap, atoms, chunks, spill| {
                 if let Some(lazy) = lazy.as_deref_mut() {
-                    lazy.store.undo_pending();
+                    chunks.body_bytes = chunks.body_bytes.saturating_sub(lazy.store.undo_pending());
                 }
                 let mut compiler =
                     Compiler::new(&self.arena, &self.arena.strings, heap, atoms, chunks, spill);
@@ -176,7 +176,7 @@ impl Program {
         if result.is_err()
             && let Some(lazy) = lazy
         {
-            lazy.store.undo_pending();
+            chunks.body_bytes = chunks.body_bytes.saturating_sub(lazy.store.undo_pending());
         }
         result
     }
@@ -204,51 +204,77 @@ impl Program {
         }
         if !privates.is_empty() {
             c.private_scopes.push(privates);
+            c.private_epoch = c.private_epoch.wrapping_add(1);
         }
-        c.push_func(None, false, false, Atom::INVALID);
-        c.ctx_mut().class_init = class_init;
-        c.ctx_mut().super_call = scope.super_call;
         let bindings = &scope.bindings;
-        let mut frame_depths: Vec<u8> = Vec::new();
-        let mut end = bindings.len();
-        while end > 0 {
-            let (depth, own) = (bindings[end - 1].depth, bindings[end - 1].own);
-            let mut start = end - 1;
-            while start > 0 && bindings[start - 1].depth == depth && bindings[start - 1].own == own
-            {
-                start -= 1;
+        let has_outer = !bindings.is_empty() || scope.total > 0 || class_init || scope.super_call;
+        if has_outer {
+            c.push_func(None, false, false, Atom::INVALID);
+            c.ctx_mut().class_init = class_init;
+            c.ctx_mut().super_call = scope.super_call;
+            let mut frame_depths: Vec<u8> = Vec::new();
+            let mut end = bindings.len();
+            while end > 0 {
+                let (depth, own) = (bindings[end - 1].depth, bindings[end - 1].own);
+                let mut start = end - 1;
+                while start > 0
+                    && bindings[start - 1].depth == depth
+                    && bindings[start - 1].own == own
+                {
+                    start -= 1;
+                }
+                if frame_depths.is_empty() {
+                    c.init_root_scope(0);
+                } else {
+                    c.push_scope_frame(0);
+                }
+                let frame_idx = c.funcs[0].scopes.len() - 1;
+                c.funcs[0].scopes[frame_idx].own_vars = own;
+                for binding in &bindings[start..end] {
+                    push_eval_binding(c, binding, binding_kind_from_eval(binding.kind))?;
+                }
+                frame_depths.push(depth);
+                end = start;
             }
-            c.push_scope_frame(0);
-            let frame_idx = c.funcs[0].scopes.len() - 1;
-            c.funcs[0].scopes[frame_idx].own_vars = own;
-            for binding in &bindings[start..end] {
-                push_eval_binding(c, binding, binding_kind_from_eval(binding.kind))?;
+            if !bindings.is_empty() {
+                c.ctx_mut().func_scope = 0;
             }
-            frame_depths.push(depth);
-            end = start;
+            for d in 1..=scope.total {
+                let frame = frame_depths.iter().filter(|&&dep| dep >= d).count();
+                c.funcs[0]
+                    .dynamic_scopes
+                    .push(DynamicScope { reg: 0, frame });
+            }
+            c.push_func(Some(0), strict, true, Atom::INVALID);
+        } else {
+            c.push_func(None, strict, false, Atom::INVALID);
         }
-        if !bindings.is_empty() {
-            c.ctx_mut().func_scope = 0;
-        }
-        for d in 1..=scope.total {
-            let frame = frame_depths.iter().filter(|&&dep| dep >= d).count();
-            c.funcs[0]
-                .dynamic_scopes
-                .push(DynamicScope { reg: 0, frame });
-        }
-        c.push_func(Some(0), strict, true, Atom::INVALID);
         c.ctx_mut().name = c.atom_eval;
         c.ctx_mut().eval.eval_script = Some(scope.script);
         c.ctx_mut().flags = if strict { ChunkFlags::STRICT } else { 0 };
-        let eval_frame = c.push_scope_frame(0);
+        let eval_frame = c.init_root_scope(0);
         c.ctx_mut().func_scope = eval_frame;
         let span = Span::default();
         // Only an indirect eval has no caller whose `this` it sees. It is called with its own.
         if !bindings.iter().any(|binding| binding.atom == c.atom_this) {
             c.bind_local(c.atom_this, BindingKind::Param, 0, 0, false, false)?;
         }
+        let expr_only = stmts.iter().all(|&id| {
+            matches!(
+                arena.stmt(id).kind,
+                StmtKind::Expr { .. } | StmtKind::Empty | StmtKind::Debugger
+            )
+        });
+        if expr_only {
+            c.compile_completion_body(stmts)?;
+            return c.finalize_current();
+        }
         let all = collect_function_vars(arena, stmts, sloppy);
-        let real = collect_function_vars(arena, stmts, false);
+        let real = if !strict && !all.is_empty() && !bindings.is_empty() {
+            collect_function_vars(arena, stmts, false)
+        } else {
+            SmallVec::new()
+        };
         if strict {
             for &(atom, kind) in &all {
                 if c.local_binding(atom).is_some() {
@@ -285,7 +311,7 @@ impl Program {
                         let idx = c.chunk_atom_idx(atom)?;
                         c.emit_ext(ExtOp::DeclareGlobalVar, 0, u32::from(idx), span);
                     }
-                    if own.is_none() && c.local_binding(atom).is_none() {
+                    if scope.total == 0 && own.is_none() && c.local_binding(atom).is_none() {
                         c.bind_local(atom, kind, 0, 0, false, true)?;
                     }
                 } else {
@@ -298,8 +324,9 @@ impl Program {
         }
         let mut resets: SmallVec<[(u8, Option<u16>); 4]> = SmallVec::new();
         let mut lexicals = collect_block_lexicals(arena, stmts);
-        let eval_atom = c.atom_eval;
-        analyze_lexicals(arena, stmts, &mut lexicals, eval_atom);
+        if !lexicals.is_empty() {
+            analyze_lexicals(arena, stmts, &mut lexicals, c.atom_eval);
+        }
         for decl in lexicals {
             if decl.kind == BindingKind::Function || c.local_binding(decl.atom).is_some() {
                 continue;

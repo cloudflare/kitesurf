@@ -10,11 +10,9 @@ use core::hash::{Hash, Hasher};
 use rustc_hash::FxHasher;
 
 use crate::heap::Heap;
-use crate::string::StringKind;
-use crate::value::{BigIntId, CANON_NAN, StringId, Value};
+use crate::value::{BigIntId, CANON_NAN, Value};
 
 const DOMAIN_NUMBER: u8 = 1;
-const DOMAIN_STRING: u8 = 2;
 const DOMAIN_BIGINT: u8 = 3;
 const DOMAIN_RAW: u8 = 4;
 
@@ -65,6 +63,13 @@ fn hash_parts_slow(
     strings: &mut crate::string::StringArena,
     bigints: &crate::heap::Arena<crate::bigint::BigInt>,
 ) -> u32 {
+    if let Some(id) = value.as_string() {
+        let hash = match strings.known_hash_fast(id) {
+            0 => strings.hash_of(id),
+            known => known,
+        };
+        return hash ^ 0xA5A5_5A5A;
+    }
     if value.is_f64() {
         let number = value.as_f64_unchecked();
         let int = number as i32;
@@ -77,9 +82,6 @@ fn hash_parts_slow(
             number.to_bits()
         };
         return mix64(DOMAIN_NUMBER, bits);
-    }
-    if let Some(id) = value.as_string() {
-        return mix64(DOMAIN_STRING, u64::from(strings.hash_of(id)));
     }
     if let Some(id) = value.as_bigint() {
         let mut hasher = FxHasher::default();
@@ -132,7 +134,7 @@ fn same_value_zero_slow(
         return Value::same_value_zero(left, right);
     }
     if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
-        return string_eq_in(strings, a, b);
+        return strings.same_text(a, b);
     }
     if let (Some(a), Some(b)) = (left.as_bigint(), right.as_bigint()) {
         return bigint_eq_in(bigints, a, b);
@@ -162,54 +164,10 @@ fn bigint_eq_in(
     }
 }
 
-fn string_eq_in(strings: &crate::string::StringArena, left: StringId, right: StringId) -> bool {
-    if left == right {
-        return true;
-    }
-    let len = strings.len(left);
-    if len != strings.len(right) {
-        return false;
-    }
-    if len == 0 {
-        return true;
-    }
-    if !left.is_gc_managed() && !right.is_gc_managed() {
-        return false;
-    }
-    if !left.is_gc_managed() || !right.is_gc_managed() {
-        return strings.code_units(left) == strings.code_units(right);
-    }
-    let Some(left_data) = strings.get(left) else {
-        return false;
-    };
-    let Some(right_data) = strings.get(right) else {
-        return false;
-    };
-    match (&left_data.kind, &right_data.kind) {
-        (StringKind::Ascii(a), StringKind::Ascii(b)) => a == b,
-        (StringKind::Ascii(a), StringKind::Latin1(b)) => a.as_bytes() == b.as_ref(),
-        (StringKind::Latin1(a), StringKind::Ascii(b)) => a.as_ref() == b.as_bytes(),
-        (StringKind::Latin1(a), StringKind::Latin1(b)) => a == b,
-        (StringKind::Utf16(a), StringKind::Utf16(b)) => a == b,
-        (StringKind::Ascii(a), StringKind::Utf16(b)) => latin1_eq_utf16(a.as_bytes(), b),
-        (StringKind::Utf16(a), StringKind::Ascii(b)) => latin1_eq_utf16(b.as_bytes(), a),
-        (StringKind::Latin1(a), StringKind::Utf16(b)) => latin1_eq_utf16(a, b),
-        (StringKind::Utf16(a), StringKind::Latin1(b)) => latin1_eq_utf16(b, a),
-        _ => strings.same_text(left, right),
-    }
-}
-
-fn latin1_eq_utf16(latin: &[u8], utf16: &[u16]) -> bool {
-    latin.len() == utf16.len()
-        && latin
-            .iter()
-            .zip(utf16)
-            .all(|(&byte, &unit)| u16::from(byte) == unit)
-}
-
 #[cfg(test)]
 mod tests {
     use crate::bigint::BigInt;
+    use crate::value::StringId;
 
     use super::*;
     use crate::heap::{Heap, ObjHeader, ObjectKind, SlabClass};
@@ -316,5 +274,62 @@ mod tests {
         assert!(same_value_zero(first_symbol, first_symbol, &heap));
         assert!(!same_value_zero(first_symbol, second_symbol, &heap));
         assert!(!same_value_zero(Value::TRUE, Value::FALSE, &heap));
+    }
+    #[test]
+    fn short_string_hash_matches_across_all_representations_and_lengths() {
+        let source = "abcdefghijklm";
+        let mut heap = Heap::new();
+        for len in 0..=source.len() {
+            let text = &source[..len];
+            let mut values = Vec::new();
+            let direct = heap.strings.intern_str(text);
+            values.push(Value::from_string(direct));
+            let known = heap.strings.intern_known_ascii(text.as_bytes());
+            values.push(Value::from_string(known));
+            let padded = format!("xx{text}yy");
+            let base = heap.strings.intern_str(&padded);
+            let slice = heap.strings.slice_view(base, 2, len as u32);
+            values.push(Value::from_string(slice));
+            if len >= 2 {
+                let mid = len / 2;
+                let left = heap.strings.intern_str(&text[..mid]);
+                let right = heap.strings.intern_str(&text[mid..]);
+                let rope = heap.strings.rope(left, right);
+                values.push(Value::from_string(rope));
+            }
+            let units: Vec<u16> = text.bytes().map(u16::from).collect();
+            let utf16 = heap.strings.intern_utf16(&units);
+            values.push(Value::from_string(utf16));
+            if len <= 1 {
+                let static_id = if len == 0 {
+                    StringId::EMPTY
+                } else {
+                    StringId(u32::from(b'a') + 1)
+                };
+                values.push(Value::from_string(static_id));
+            }
+            let different = (len > 0).then(|| {
+                let other = "z".repeat(len);
+                Value::from_string(heap.strings.intern_str(&other))
+            });
+            let hashes: Vec<u32> = values
+                .iter()
+                .map(|&value| hash_value(value, &mut heap))
+                .collect();
+            for i in 0..values.len() {
+                for j in 0..values.len() {
+                    assert_eq!(hashes[i], hashes[j], "len {len}: {i} vs {j}");
+                    assert!(
+                        same_value_zero(values[i], values[j], &heap),
+                        "len {len}: {i} vs {j}"
+                    );
+                }
+            }
+            if let Some(other) = different {
+                for &value in &values {
+                    assert!(!same_value_zero(value, other, &heap), "len {len}");
+                }
+            }
+        }
     }
 }

@@ -43,6 +43,32 @@ pub(super) struct PrivateMethodInit {
     pub kind: MethodKind,
 }
 
+/// Makes a constructor set the fields. That comes before its parameters are looked at, or
+/// right after `super()`, which an implicit constructor calls with its own arguments.
+#[optimize(size)]
+pub(crate) fn patch_constructor_fields_chunk(
+    chunks: &mut ChunkArena,
+    chunk: ChunkId,
+    empty_derived: bool,
+    span: Span,
+) -> Result<(), JsError> {
+    let body = chunks
+        .get_mut(chunk)
+        .and_then(|entry| entry.as_resident_mut())
+        .ok_or_else(|| JsError::new(ErrorKind::InternalError, "constructor chunk missing"))?;
+    let init = [encode_abx(Opcode::Ext, ExtOp::InitFields as u8, 0), 0];
+    if empty_derived {
+        let super_call = encode_abx(Opcode::Ext, ExtOp::SuperConstruct as u8, 0);
+        prepend_code(body, &[super_call, 0, init[0], init[1]], span);
+        return Ok(());
+    }
+    if body.flags.has(ChunkFlags::DERIVED_CTOR) {
+        return insert_fields_after_super(body, &init, span);
+    }
+    prepend_code(body, &init, span);
+    Ok(())
+}
+
 impl<'a> Compiler<'a> {
     #[optimize(size)]
     pub(crate) fn intern_hidden(&mut self, class_id: ClassId, tag: &str, index: usize) -> Atom {
@@ -286,7 +312,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
-    fn simple_key_atom(&mut self, key: PropKey) -> Option<Atom> {
+    pub(super) fn simple_key_atom(&mut self, key: PropKey) -> Option<Atom> {
         Some(match key {
             PropKey::Ident(atom) => atom,
             PropKey::String(id) => {
@@ -443,8 +469,6 @@ impl<'a> Compiler<'a> {
         result
     }
 
-    /// Makes a constructor set the fields. That comes before its parameters are looked at, or
-    /// right after `super()`, which an implicit constructor calls with its own arguments.
     #[optimize(size)]
     pub(super) fn patch_constructor_fields(
         &mut self,
@@ -452,22 +476,16 @@ impl<'a> Compiler<'a> {
         empty_derived: bool,
         span: Span,
     ) -> Result<(), JsError> {
-        let body = self
-            .chunks
-            .get_mut(chunk)
-            .and_then(|entry| entry.as_resident_mut())
-            .ok_or_else(|| JsError::new(ErrorKind::InternalError, "constructor chunk missing"))?;
-        let init = [encode_abx(Opcode::Ext, ExtOp::InitFields as u8, 0), 0];
-        if empty_derived {
-            let super_call = encode_abx(Opcode::Ext, ExtOp::SuperConstruct as u8, 0);
-            prepend_code(body, &[super_call, 0, init[0], init[1]], span);
+        if let Some(crate::compiler::bytecode::ChunkStorage::Lazy(lazy_id)) =
+            self.chunks.get(chunk).map(|c| &c.storage)
+        {
+            debug_assert!(!empty_derived);
+            if let Some(entry) = self.lazy_store.as_mut().and_then(|s| s.entry_mut(*lazy_id)) {
+                entry.set_ctx_flag(crate::compiler::lazy_table::CTX_PATCH_FIELDS);
+            }
             return Ok(());
         }
-        if body.flags.has(ChunkFlags::DERIVED_CTOR) {
-            return insert_fields_after_super(body, &init, span);
-        }
-        prepend_code(body, &init, span);
-        Ok(())
+        patch_constructor_fields_chunk(self.chunks, chunk, empty_derived, span)
     }
 
     #[optimize(size)]

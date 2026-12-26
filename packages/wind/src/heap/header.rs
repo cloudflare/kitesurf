@@ -35,6 +35,12 @@ pub(crate) const FLAG_VAR_OBJECT: u16 = 1 << 11;
 /// Header flag on `ObjectKind::Array`: `elements` is shared with `payload`'s owner array.
 /// Every write must copy the buffer, clear this bit and zero `payload` before mutating.
 pub(crate) const FLAG_SHARED_ELEMENTS: u16 = 1 << 12;
+/// Header flag on `ObjectKind::Closure`: low 32 bits of `payload` hold `UpvalListId` directly.
+/// Only set when `env` and `home` are `None` and `FLAG_BOUND` is clear; spills on mutation.
+pub(crate) const FLAG_INLINE_UPVALS: u16 = 1 << 13;
+/// Header flag on `ObjectKind::NativeFn`: `payload` low 32 bits hold a promise `ObjectId`
+/// directly (no `NativeSlots` arena slot), armed while the promise has `uses == 0`.
+pub(crate) const FLAG_INLINE_RESOLVING: u16 = 1 << 13;
 /// Header flag: dynamic function constructor that reads `newTarget.prototype` itself.
 pub const FLAG_DYNAMIC_CTOR: u16 = 1 << 15;
 
@@ -86,8 +92,10 @@ pub enum ObjectKind {
     Arguments,
     /// `String` object that has not stored its characters as properties.
     BoxedString,
+    /// Internal 32-byte cell packing `(getter_id, setter_id)` in `payload`.
+    AccessorPair = 22,
     /// Embedder DOM node wrapper.
-    DomNode = 22,
+    DomNode = 23,
 }
 
 impl ObjectKind {
@@ -127,7 +135,8 @@ impl ObjectKind {
             19 => Self::TypedArray,
             20 => Self::Arguments,
             21 => Self::BoxedString,
-            22 => Self::DomNode,
+            22 => Self::AccessorPair,
+            23 => Self::DomNode,
             _ => Self::Free,
         }
     }
@@ -152,7 +161,7 @@ pub struct ObjHeader {
     pub flags: u16,
     /// Kind-specific behavior.
     pub kind: ObjectKind,
-    /// Inline property slot capacity (`0`, `2`, `4`, or `8`).
+    /// Inline property slot capacity (`0`, `2`, `4`, `6`, or `8`).
     pub inline_cap: u8,
     /// Secondary kind-specific field.
     pub aux_u32: u32,
@@ -186,5 +195,192 @@ impl ObjHeader {
     #[inline(always)]
     pub const fn host_handle(&self) -> HostHandle {
         HostHandle::new(self.payload as u32)
+    }
+}
+
+impl super::Heap {
+    /// Allocates a `Date` cell directly from `free_heads[0]` with `time_bits` in `payload`.
+    /// Callers must keep `proto` rooted because the cold fallback can grow slab pages.
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(always)]
+    pub(crate) fn alloc_date_fast(&mut self, proto: ObjectId, time_bits: u64) -> ObjectId {
+        let head = self.free_heads[0];
+        if let Some(id) = ObjectId::from_raw(head)
+            && let Some([g0, g1]) = self.cells.get_mut(head as usize..head as usize + 2)
+        {
+            let word0 = u64::from(ShapeId::EMPTY.0) | (u64::from(proto.raw()) << 32);
+            let word3 = u64::from(FLAG_EXTENSIBLE) | (u64::from(ObjectKind::Date.as_u8()) << 16);
+            self.free_heads[0] = g0[0] as u32;
+            *g0 = [word0, 0];
+            *g1 = [time_bits, word3];
+            self.live_bytes += super::SlabClass::Class0.cell_bytes() as usize;
+            self.alloc_count += 1;
+            self.allocs_since_gc[0] = self.allocs_since_gc[0].saturating_add(1);
+            return id;
+        }
+        self.alloc_date_slow(proto, time_bits)
+    }
+
+    #[cfg(not(feature = "gc_zeal"))]
+    #[cold]
+    #[inline(never)]
+    fn alloc_date_slow(&mut self, proto: ObjectId, time_bits: u64) -> ObjectId {
+        let mut header = ObjHeader::new(ObjectKind::Date);
+        header.proto = Some(proto);
+        header.payload = time_bits;
+        self.alloc_object(super::SlabClass::Class0, header)
+    }
+
+    /// Allocates an inline-pending `Promise` cell from `free_heads[0]` without an `ObjHeader`.
+    /// Callers must keep `proto` rooted because the cold fallback can grow slab pages.
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(always)]
+    pub(crate) fn alloc_inline_promise_fast(&mut self, proto: Option<ObjectId>) -> ObjectId {
+        let head = self.free_heads[0];
+        if let Some(id) = ObjectId::from_raw(head)
+            && let Some([g0, g1]) = self.cells.get_mut(head as usize..head as usize + 2)
+        {
+            let proto_raw = proto.map_or(0, ObjectId::raw);
+            let word0 = u64::from(ShapeId::EMPTY.0) | (u64::from(proto_raw) << 32);
+            let word3 = u64::from(FLAG_EXTENSIBLE)
+                | (u64::from(ObjectKind::Promise.as_u8()) << 16)
+                | (u64::from(super::promise::PROMISE_INLINE_PENDING) << 32);
+            self.free_heads[0] = g0[0] as u32;
+            *g0 = [word0, 0];
+            *g1 = [0, word3];
+            self.live_bytes += super::SlabClass::Class0.cell_bytes() as usize;
+            self.alloc_count += 1;
+            self.allocs_since_gc[0] = self.allocs_since_gc[0].saturating_add(1);
+            return id;
+        }
+        self.alloc_inline_promise_slow(proto)
+    }
+
+    #[cfg(not(feature = "gc_zeal"))]
+    #[cold]
+    #[inline(never)]
+    fn alloc_inline_promise_slow(&mut self, proto: Option<ObjectId>) -> ObjectId {
+        let mut header = ObjHeader::new(ObjectKind::Promise);
+        header.proto = proto;
+        header.aux_u32 = super::promise::PROMISE_INLINE_PENDING;
+        self.alloc_object(super::SlabClass::Class0, header)
+    }
+
+    /// Allocates an inline resolving `NativeFn` (`Class1`) directly from `free_heads[1]`.
+    /// Stores `promise` in `payload` lo32 and `shortcut` in hi32, with `length = 1, name = ""`.
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(always)]
+    pub(crate) fn alloc_resolving_fn_fast(
+        &mut self,
+        shape: ShapeId,
+        proto: Option<ObjectId>,
+        fn_index: u32,
+        promise: ObjectId,
+        shortcut: u32,
+    ) -> ObjectId {
+        let head = self.free_heads[1];
+        if let Some(id) = ObjectId::from_raw(head)
+            && let Some([g0, g1, g2]) = self.cells.get_mut(head as usize..head as usize + 3)
+        {
+            let proto_raw = proto.map_or(0, ObjectId::raw);
+            let flags = FLAG_EXTENSIBLE
+                | FLAG_CALLABLE
+                | crate::builtins::FLAG_NON_CONSTRUCTIBLE
+                | FLAG_INLINE_RESOLVING;
+            let word0 = u64::from(shape.0) | (u64::from(proto_raw) << 32);
+            let word2 = u64::from(promise.raw()) | (u64::from(shortcut) << 32);
+            let word3 = u64::from(flags)
+                | (u64::from(ObjectKind::NativeFn.as_u8()) << 16)
+                | (u64::from(super::SlabClass::Class1.inline_slots()) << 24)
+                | (u64::from(fn_index) << 32);
+            self.free_heads[1] = g0[0] as u32;
+            *g0 = [word0, 0];
+            *g1 = [word2, word3];
+            *g2 = [
+                crate::value::Value::from_i32(1).to_bits(),
+                crate::value::Value::from_string(crate::value::StringId::EMPTY).to_bits(),
+            ];
+            self.live_bytes += super::SlabClass::Class1.cell_bytes() as usize;
+            self.alloc_count += 1;
+            self.allocs_since_gc[1] = self.allocs_since_gc[1].saturating_add(1);
+            return id;
+        }
+        self.alloc_resolving_fn_slow(shape, proto, fn_index, promise, shortcut)
+    }
+
+    #[cfg(not(feature = "gc_zeal"))]
+    #[cold]
+    #[inline(never)]
+    fn alloc_resolving_fn_slow(
+        &mut self,
+        shape: ShapeId,
+        proto: Option<ObjectId>,
+        fn_index: u32,
+        promise: ObjectId,
+        shortcut: u32,
+    ) -> ObjectId {
+        let mut header = ObjHeader::new(ObjectKind::NativeFn);
+        header.shape = shape;
+        header.proto = proto;
+        header.payload = u64::from(promise.raw()) | (u64::from(shortcut) << 32);
+        header.flags |=
+            FLAG_CALLABLE | crate::builtins::FLAG_NON_CONSTRUCTIBLE | FLAG_INLINE_RESOLVING;
+        header.aux_u32 = fn_index;
+        let id = self.alloc_object(super::SlabClass::Class1, header);
+        self.set_inline_primitive(id, 0, crate::value::Value::from_i32(1));
+        self.set_inline_value(
+            id,
+            1,
+            crate::value::Value::from_string(crate::value::StringId::EMPTY),
+        );
+        id
+    }
+
+    /// Allocates a `Class0` cell with custom `payload` and `aux_u32` from `free_heads[0]`.
+    /// Callers must keep `proto` rooted because the cold fallback can grow slab pages.
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(always)]
+    pub(crate) fn alloc_class0_payload_fast(
+        &mut self,
+        kind: ObjectKind,
+        proto: Option<ObjectId>,
+        payload: u64,
+        aux_u32: u32,
+    ) -> ObjectId {
+        let head = self.free_heads[0];
+        if let Some(id) = ObjectId::from_raw(head)
+            && let Some([g0, g1]) = self.cells.get_mut(head as usize..head as usize + 2)
+        {
+            let word0 =
+                u64::from(ShapeId::EMPTY.0) | (u64::from(proto.map_or(0, ObjectId::raw)) << 32);
+            let word3 = u64::from(FLAG_EXTENSIBLE)
+                | (u64::from(kind.as_u8()) << 16)
+                | (u64::from(aux_u32) << 32);
+            self.free_heads[0] = g0[0] as u32;
+            *g0 = [word0, 0];
+            *g1 = [payload, word3];
+            self.live_bytes += super::SlabClass::Class0.cell_bytes() as usize;
+            self.alloc_count += 1;
+            self.allocs_since_gc[0] = self.allocs_since_gc[0].saturating_add(1);
+            return id;
+        }
+        self.alloc_c0_payload_slow(kind, proto, payload, aux_u32)
+    }
+
+    #[cfg(not(feature = "gc_zeal"))]
+    #[cold]
+    #[inline(never)]
+    fn alloc_c0_payload_slow(
+        &mut self,
+        kind: ObjectKind,
+        proto: Option<ObjectId>,
+        payload: u64,
+        aux_u32: u32,
+    ) -> ObjectId {
+        let mut header = ObjHeader::new(kind);
+        header.proto = proto;
+        header.payload = payload;
+        header.aux_u32 = aux_u32;
+        self.alloc_object(super::SlabClass::Class0, header)
     }
 }

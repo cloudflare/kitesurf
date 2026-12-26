@@ -27,9 +27,12 @@ use super::{ExtArgs, Step, put, read_reg, set_dest, unhandled, with_env};
 #[rustfmt::skip]
 #[optimize(size)]
 fn chunk_named(vm: &Vm, chunk: ChunkId, name: &str) -> bool {
-    vm.chunks.get(chunk).is_some_and(|chunk| vm.atoms.resolve(chunk.name()) == Some(name))
+    vm.atoms.resolve(vm.chunk_name(chunk)) == Some(name)
 }
 const LEXICAL_MARKER_BIT: u32 = 0x4000_0000;
+// Small direct-eval bundles run most of their functions immediately, so deferring them
+// double-parses and raises peak memory. Forced mode still uses MIN_LAZY_EVAL_SOURCE.
+const MIN_LAZY_DIRECT_EVAL_SOURCE: usize = 64 * 1024;
 const GLOBAL_VAR_FLAGS: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags::ENUMERABLE);
 
 #[optimize(size)]
@@ -304,6 +307,17 @@ fn is_intrinsic_eval(vm: &Vm, value: Value) -> bool {
         .is_some_and(|native| vm.atoms.resolve(native.name) == Some("eval"))
 }
 
+fn has_no_eval_decls(program: &Program) -> bool {
+    program.statements().iter().all(|&id| {
+        matches!(
+            program.arena.stmt(id).kind,
+            crate::parser::ast::StmtKind::Expr { .. }
+                | crate::parser::ast::StmtKind::Empty
+                | crate::parser::ast::StmtKind::Debugger
+        )
+    })
+}
+
 /// Checks the names that sloppy eval code adds to the globals and creates its functions.
 #[optimize(size)]
 fn declare_eval_functions(
@@ -311,7 +325,7 @@ fn declare_eval_functions(
     host: &mut dyn HostHooks<Vm>,
     program: &Program,
 ) -> Result<(), JsError> {
-    if program.strict {
+    if program.strict || has_no_eval_decls(program) {
         return Ok(());
     }
     let functions = top_function_names(program);
@@ -332,26 +346,160 @@ fn declare_eval_functions(
     Ok(())
 }
 
-/// Runs an indirect eval that only stores data, or returns the source to compile. Data leaves
-/// no code behind that could share the text, so its string stays as it is.
+const MAX_OUTER_PARENS: usize = 8;
+const MAX_LITERAL_NATIVE_DEPTH: u32 = 64;
+
+fn trim_json_ws(bytes: &[u8], mut start: usize, mut end: usize) -> (usize, usize) {
+    while start < end && matches!(bytes[start], b' ' | b'\t' | b'\n' | b'\r') {
+        start += 1;
+    }
+    while end > start && matches!(bytes[end - 1], b' ' | b'\t' | b'\n' | b'\r') {
+        end -= 1;
+    }
+    (start, end)
+}
+
+/// Strips outer JSON whitespace, trailing semicolons, and balanced `(...)` pairs so bare
+/// `{...}` blocks and non-literal scripts bail out in O(1) before invoking `json_codec`.
+fn peel_json_literal(text: &str) -> Option<core::ops::Range<usize>> {
+    let bytes = text.as_bytes();
+    let (mut start, mut end) = trim_json_ws(bytes, 0, bytes.len());
+    while end > start && bytes[end - 1] == b';' {
+        (_, end) = trim_json_ws(bytes, start, end - 1);
+    }
+    let mut parens = 0usize;
+    while parens < MAX_OUTER_PARENS
+        && end - start >= 2
+        && bytes[start] == b'('
+        && bytes[end - 1] == b')'
+    {
+        parens += 1;
+        (start, end) = trim_json_ws(bytes, start + 1, end - 1);
+    }
+    if start >= end {
+        return None;
+    }
+    let slice = &bytes[start..end];
+    let first = slice[0];
+    let last = slice[slice.len() - 1];
+    let ok = match first {
+        b'[' => last == b']',
+        b'{' => parens > 0 && last == b'}',
+        b'"' => parens > 0 && last == b'"' && slice.len() >= 2,
+        b't' => parens > 0 && slice == b"true",
+        b'f' => parens > 0 && slice == b"false",
+        b'n' => parens > 0 && slice == b"null",
+        b'-' | b'0'..=b'9' => parens > 0 && last.is_ascii_digit(),
+        _ => false,
+    };
+    ok.then_some(start..end)
+}
+
+/// Evaluates a JSON-shaped literal directly into `vm.heap`, returning `None` on any syntax
+/// or limit outside the fast path so the JS parser and compiler run unchanged.
+fn try_parse_literal(vm: &mut Vm, text: &str, known_ascii: bool) -> Option<Result<Value, JsError>> {
+    if vm.installing_builtins
+        || vm.frames.len() >= crate::vm::frame::MAX_CALL_DEPTH
+        || vm.native_depth >= MAX_LITERAL_NATIVE_DEPTH
+    {
+        return None;
+    }
+    let range = peel_json_literal(text)?;
+    let inner = &text[range];
+    if !known_ascii && crate::names::has_stand_in(inner) {
+        return None;
+    }
+    let value = crate::builtins::json_codec::json_parse_js_literal(vm, inner).ok()?;
+    vm.clear_pending_thrown();
+    if vm.fuel != u64::MAX
+        && let Err(err) = vm.charge_work(inner.len() as u64)
+    {
+        return Some(Err(err));
+    }
+    Some(Ok(value))
+}
+
+/// Entry point for top-level scripts and `ks_eval_page` when source is already a `&str`.
+/// Roots VM state under `gc_zeal` when `peel_json_literal` matches and parsing may allocate.
+pub(super) fn try_eval_literal_str(vm: &mut Vm, text: &str) -> Option<Result<Value, JsError>> {
+    if cfg!(feature = "gc_zeal") && peel_json_literal(text).is_some() {
+        let base = vm.enter_roots();
+        let result = try_parse_literal(vm, text, false);
+        vm.exit_roots(base);
+        return result;
+    }
+    try_parse_literal(vm, text, false)
+}
+
+/// Evaluates a direct-eval string as a JSON literal without promoting it to a shared source,
+/// or returns the source to compile without copying ropes a second time.
+#[inline(never)]
+fn direct_source(
+    vm: &mut Vm,
+    source_id: StringId,
+) -> ControlFlow<Result<Value, JsError>, (EvalSource, bool)> {
+    if let Some(text) = vm.heap.strings.ascii_text(source_id) {
+        if peel_json_literal(text).is_some() {
+            let taken = vm.heap.strings.take_parse_text(source_id);
+            let result = try_parse_literal(vm, taken.as_str(), true);
+            vm.heap.strings.restore_parse_text(taken);
+            if let Some(result) = result {
+                return ControlFlow::Break(result);
+            }
+        }
+        return ControlFlow::Continue(vm.heap.strings.share_eval_source(source_id));
+    }
+    let known_ascii = vm.heap.strings.is_ascii(source_id);
+    let (text, decode_surrogates) = crate::parser::string_source(&vm.heap.strings, source_id);
+    if !decode_surrogates && let Some(result) = try_parse_literal(vm, &text, known_ascii) {
+        return ControlFlow::Break(result);
+    }
+    ControlFlow::Continue((EvalSource::Owned(text), decode_surrogates))
+}
+
+/// Runs an indirect eval that is a JSON literal or data script, or returns the source to
+/// compile. Data leaves no code behind that could share the text, so its string stays flat.
 #[inline(never)]
 fn indirect_source(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     source_id: StringId,
 ) -> ControlFlow<Result<Value, JsError>, (EvalSource, bool)> {
-    let copy = data_script::candidate_text(vm, source_id);
-    if let Some((text, false)) = &copy
-        && let Some(result) = data_script::try_eval_indirect_data_script(vm, host, text)
-    {
-        return ControlFlow::Break(result);
-    }
-    ControlFlow::Continue(match copy {
-        Some((text, decode_surrogates)) if !vm.heap.strings.can_share_eval_source(source_id) => {
-            (EvalSource::Owned(text), decode_surrogates)
+    if let Some(text) = vm.heap.strings.ascii_text(source_id) {
+        if peel_json_literal(text).is_some() {
+            let taken = vm.heap.strings.take_parse_text(source_id);
+            let result = try_parse_literal(vm, taken.as_str(), true);
+            vm.heap.strings.restore_parse_text(taken);
+            if let Some(result) = result {
+                return ControlFlow::Break(result);
+            }
         }
-        _ => vm.heap.strings.share_eval_source(source_id),
-    })
+        let copy = data_script::candidate_text(vm, source_id);
+        if let Some((text, false)) = &copy
+            && let Some(result) = data_script::try_eval_indirect_data_script(vm, host, text)
+        {
+            return ControlFlow::Break(result);
+        }
+        return ControlFlow::Continue(match copy {
+            Some((text, decode_surrogates))
+                if !vm.heap.strings.can_share_eval_source(source_id) =>
+            {
+                (EvalSource::Owned(text), decode_surrogates)
+            }
+            _ => vm.heap.strings.share_eval_source(source_id),
+        });
+    }
+    let known_ascii = vm.heap.strings.is_ascii(source_id);
+    let (text, decode_surrogates) = crate::parser::string_source(&vm.heap.strings, source_id);
+    if !decode_surrogates {
+        if let Some(result) = try_parse_literal(vm, &text, known_ascii) {
+            return ControlFlow::Break(result);
+        }
+        if let Some(result) = data_script::try_eval_indirect_data_script(vm, host, &text) {
+            return ControlFlow::Break(result);
+        }
+    }
+    ControlFlow::Continue((EvalSource::Owned(text), decode_surrogates))
 }
 
 /// Runs code passed to `eval` under another name. Its `let`, `const` and strict `var` bindings
@@ -371,23 +519,53 @@ pub(crate) fn indirect_eval(
         ControlFlow::Break(result) => return result,
         ControlFlow::Continue(source) => source,
     };
+    let lazy = vm.lazy_enabled
+        && !vm.installing_builtins
+        && !decode_surrogates
+        && (cfg!(feature = "preparse_all") || source.as_str().len() >= MIN_LAZY_EVAL_SOURCE);
+    let preparse_min_bytes = if !lazy {
+        0
+    } else if vm.lazy_policy.force || cfg!(feature = "preparse_all") {
+        1
+    } else {
+        vm.lazy_policy.min_bytes
+    };
     let rules = crate::parser::EvalRules {
         decode_surrogates,
         proposals: vm.proposals,
+        skip_lazy_blocks: !lazy,
+        skip_lazy_refs: !lazy,
+        preparse_min_bytes,
+        in_indirect_eval: true,
+        source_text: match &source {
+            EvalSource::Shared(arc) => Some(Arc::clone(arc)),
+            EvalSource::Owned(_) => None,
+        },
         ..Default::default()
     };
-    let mut program =
-        crate::parser::parse_direct_eval(source.as_str(), &mut vm.atoms, false, rules)?;
+    let (arena, mut lazy_refs) = if lazy {
+        vm.chunks.take_parser_scratch(source.as_str().len())
+    } else {
+        (vm.chunks.take_ast_arena(source.as_str().len()), None)
+    };
+    let parsed = crate::parser::parse_script_rules_with_scratch(
+        source.as_str(),
+        &mut vm.atoms,
+        false,
+        rules,
+        arena,
+        &mut lazy_refs,
+    );
+    if lazy {
+        vm.chunks.return_lazy_refs(lazy_refs);
+    }
+    let mut program = parsed?;
     declare_eval_functions(vm, host, &program)?;
     let first = vm.chunks.mark();
     let scope = EvalScope {
         script: true,
         ..EvalScope::default()
     };
-    let lazy = vm.lazy_enabled
-        && !vm.installing_builtins
-        && !decode_surrogates
-        && source.as_str().len() >= MIN_LAZY_EVAL_SOURCE;
     let (script, arc) = match &source {
         EvalSource::Shared(arc) => {
             let script = lazy.then(|| vm.lazy_store.add_script(Arc::clone(arc)));
@@ -402,19 +580,23 @@ pub(crate) fn indirect_eval(
         }
     };
     let chunk = compile_eval_program(&mut program, vm, &scope, false, script)?;
-    drop(program);
+    vm.chunks.return_ast_arena(program.arena);
     if !decode_surrogates {
-        match (&source, arc) {
-            (EvalSource::Shared(arc), _) => vm.chunks.set_source_text(first, arc),
+        match (source, arc) {
+            (EvalSource::Shared(arc), _) => vm.chunks.set_source_text(first, &arc),
             (EvalSource::Owned(_), Some(arc)) => {
                 vm.chunks.add_source(first, &arc);
                 let bytes = vm.chunks.page_bytes();
                 vm.heap.external.set_code_bytes(bytes);
             }
-            (EvalSource::Owned(text), None) => vm.attach_source(first, text),
+            (EvalSource::Owned(text), None) => {
+                let arc = crate::compiler::bytecode::source_text_from_string(text);
+                vm.attach_source_shared(first, &arc);
+            }
         }
+    } else {
+        drop(source);
     }
-    drop(source);
     let base = vm.enter_roots();
     let closure = crate::builtins::install::alloc_script_closure(vm, chunk);
     vm.root_temp(closure);
@@ -451,7 +633,7 @@ fn make_eval_closure(
     let mut header = ObjHeader::new(ObjectKind::Closure);
     header.proto = vm.intrinsics.function_proto;
     header.flags |= FLAG_CALLABLE;
-    let object = vm.heap.alloc_object(SlabClass::Class2, header);
+    let object = vm.heap.alloc_object(SlabClass::Class0, header);
     let value = Value::from_object(object);
     vm.heap.roots.push(value);
     let upvalues = upvalue::resolve_upvalues(vm, frame_index, frame.reg_base(), &descriptors);
@@ -459,6 +641,7 @@ fn make_eval_closure(
     let index = if env.is_none() && upvalues.is_empty() && home.is_none() {
         0
     } else {
+        let upvalues = vm.heap.upval_lists.alloc_slice(&upvalues);
         vm.heap.alloc_closure(ClosureData {
             env,
             upvalues,
@@ -505,7 +688,7 @@ fn compile_eval_program(
             // A collection would free the entries of stubs that stay behind, and by then their
             // numbers can belong to other functions.
             vm.chunks.truncate(first);
-            store.undo_pending();
+            vm.chunks.body_bytes = vm.chunks.body_bytes.saturating_sub(store.undo_pending());
         }
         store.drop_empty_script(script);
         vm.lazy_store = store;
@@ -532,13 +715,13 @@ fn prepare_direct_eval(
     frame: CallFrame,
     frame_index: usize,
     strict: bool,
-    source: &EvalSource,
+    source: EvalSource,
     decode_surrogates: bool,
     args: ExtArgs,
     source_reg: u8,
 ) -> Result<(Value, Value), JsError> {
     let mut eval_scope = parse_eval_scope(vm, frame.chunk(), args.atom_hi16());
-    let new_target = vm.atoms.intern("new.target");
+    let new_target = vm.atoms.known_or_intern(Atom::NEW_TARGET, "new.target");
     let private_names: Vec<String> = eval_scope
         .bindings
         .iter()
@@ -551,6 +734,22 @@ fn prepare_direct_eval(
         .collect();
     let class_init = args.b1() & 1 != 0;
     eval_scope.super_call = args.b1() & 4 != 0;
+    let min_source = if vm.lazy_policy.force {
+        MIN_LAZY_EVAL_SOURCE
+    } else {
+        MIN_LAZY_DIRECT_EVAL_SOURCE
+    };
+    let lazy = vm.lazy_enabled
+        && !vm.installing_builtins
+        && !decode_surrogates
+        && (cfg!(feature = "preparse_all") || source.as_str().len() >= min_source);
+    let preparse_min_bytes = if !lazy {
+        0
+    } else if vm.lazy_policy.force || cfg!(feature = "preparse_all") {
+        1
+    } else {
+        vm.lazy_policy.min_bytes
+    };
     let rules = crate::parser::EvalRules {
         allow_super: upvalue::closure_home(vm, frame.closure()).is_some(),
         allow_super_call: eval_scope.super_call,
@@ -562,20 +761,54 @@ fn prepare_direct_eval(
         await_reserved: false,
         yield_reserved: false,
         proposals: vm.proposals,
-        skip_lazy_blocks: true,
+        skip_lazy_blocks: !lazy,
+        skip_lazy_refs: !lazy,
+        preparse_min_bytes,
+        in_direct_eval: true,
+        in_indirect_eval: false,
+        source_text: match &source {
+            EvalSource::Shared(arc) => Some(Arc::clone(arc)),
+            EvalSource::Owned(_) => None,
+        },
     };
-    let mut program =
-        crate::parser::parse_direct_eval(source.as_str(), &mut vm.atoms, strict, rules)?;
+    let (arena, mut lazy_refs) = vm.chunks.take_parser_scratch(source.as_str().len());
+    let parsed = crate::parser::parse_script_rules_with_scratch(
+        source.as_str(),
+        &mut vm.atoms,
+        strict,
+        rules,
+        arena,
+        &mut lazy_refs,
+    );
+    vm.chunks.return_lazy_refs(lazy_refs);
+    let mut program = parsed?;
     if eval_scope.script {
         declare_eval_functions(vm, host, &program)?;
     }
     let first = vm.chunks.mark();
-    let chunk = compile_eval_program(&mut program, vm, &eval_scope, class_init, None)?;
-    drop(program);
+    let (script, owned_source, source) = match source {
+        EvalSource::Shared(arc) => {
+            let script = lazy.then(|| vm.lazy_store.add_script(Arc::clone(&arc)));
+            (script, false, EvalSource::Shared(arc))
+        }
+        EvalSource::Owned(text) if lazy => {
+            let arc = crate::compiler::bytecode::source_text_from_string(text);
+            let script = vm.lazy_store.add_script(Arc::clone(&arc));
+            (Some(script), true, EvalSource::Shared(arc))
+        }
+        EvalSource::Owned(text) => (None, true, EvalSource::Owned(text)),
+    };
+    let chunk = compile_eval_program(&mut program, vm, &eval_scope, class_init, script)?;
+    vm.chunks.return_ast_arena(program.arena);
     if !decode_surrogates {
-        match source {
-            EvalSource::Shared(arc) => vm.chunks.set_source_text(first, arc),
-            EvalSource::Owned(text) => vm.attach_source(first, text),
+        match (owned_source, source) {
+            (false, EvalSource::Shared(arc)) => vm.chunks.set_source_text(first, &arc),
+            (true, EvalSource::Shared(arc)) => vm.attach_source_shared(first, &arc),
+            (true, EvalSource::Owned(text)) => {
+                let arc = crate::compiler::bytecode::source_text_from_string(text);
+                vm.attach_source_shared(first, &arc);
+            }
+            (false, EvalSource::Owned(_)) => {}
         }
     }
     let closure = make_eval_closure(vm, chunk, frame_index, source_reg)?;
@@ -629,9 +862,20 @@ pub(super) fn direct_eval(
     let Some(source_id) = arg.as_string() else {
         return Ok(put(vm, base, args.reg0(), arg));
     };
-    let (source, decode_surrogates) = vm.heap.strings.share_eval_source(source_id);
     let Some(frame) = vm.frames.last().copied() else {
         return unhandled();
+    };
+    let root_base = vm.enter_roots();
+    vm.root_temp(Value::from_string(source_id));
+    vm.collect_if_due(host, vm.heap.strings.len(source_id) as usize);
+    let found = direct_source(vm, source_id);
+    vm.exit_roots(root_base);
+    let (source, decode_surrogates) = match found {
+        ControlFlow::Break(result) => {
+            set_dest(vm, base + window, result?);
+            return Ok(ExtOutcome::Continue);
+        }
+        ControlFlow::Continue(source) => source,
     };
     let strict = frame.has_flag(FRAME_IS_STRICT);
     if !strict {
@@ -646,7 +890,6 @@ pub(super) fn direct_eval(
             *entry = Value::from_object(global);
         }
     }
-    vm.collect_if_due(host, source.as_str().len());
     let frame_index = vm.frames.len() - 1;
     let (closure, this) = prepare_direct_eval(
         vm,
@@ -654,265 +897,19 @@ pub(super) fn direct_eval(
         frame,
         frame_index,
         strict,
-        &source,
+        source,
         decode_surrogates,
         args,
         source_reg,
     )?;
-    drop(source);
     let value = vm.call_value(closure, this, &[], host)?;
     set_dest(vm, base + window, value);
     Ok(ExtOutcome::Continue)
 }
 
 #[cfg(test)]
-mod tests {
-    use crate::error::ErrorKind;
-    use crate::eval_fresh;
-
-    #[test]
-    fn global_object_properties_resolve_as_identifiers() {
-        assert_eq!(
-            eval_fresh("this.foo = 42; foo").expect("this property"),
-            "42"
-        );
-        assert_eq!(
-            eval_fresh("globalThis.bar = 7; bar").expect("globalThis property"),
-            "7"
-        );
-        assert_eq!(
-            eval_fresh("this.p = 1; this.p = 2; p").expect("updated property"),
-            "2"
-        );
-        assert_eq!(
-            eval_fresh("Object.defineProperty(globalThis, 'g', { get() { return 7; } }); g")
-                .expect("global getter"),
-            "7"
-        );
-        assert_eq!(
-            eval_fresh(
-                "Object.defineProperty(globalThis, 'g', { get() { return 7 }, set() {} }); \
-                 g = 1; globalThis.g = 2; [g, globalThis.g].join()"
-            )
-            .expect("write to a global setter"),
-            "7,7"
-        );
-    }
-
-    #[test]
-    fn missing_globals_and_tdz_still_throw() {
-        let missing = eval_fresh("bar").expect_err("undeclared global");
-        assert_eq!(missing.kind, ErrorKind::ReferenceError);
-        assert!(missing.message.contains("bar is not defined"));
-        assert_eq!(
-            eval_fresh("typeof bar").expect("typeof undeclared"),
-            "undefined"
-        );
-        let tdz = eval_fresh("x; let x = 1;").expect_err("global tdz");
-        assert_eq!(tdz.kind, ErrorKind::ReferenceError);
-        assert!(tdz.message.contains("before initialization"));
-    }
-
-    #[test]
-    fn global_declarations_and_deletion_stay_in_sync() {
-        assert_eq!(eval_fresh("var v = 3; this.v").expect("var property"), "3");
-        assert_eq!(
-            eval_fresh("var v = 3; [delete this.v, v].join()").expect("var delete"),
-            "false,3"
-        );
-        assert_eq!(eval_fresh("q = 5; this.q").expect("sloppy property"), "5");
-        assert_eq!(
-            eval_fresh("this.q = 5; delete globalThis.q; typeof q").expect("delete property"),
-            "undefined"
-        );
-        let deleted = eval_fresh("this.q = 5; delete globalThis.q; q").expect_err("deleted global");
-        assert_eq!(deleted.kind, ErrorKind::ReferenceError);
-        assert_eq!(
-            eval_fresh("let shadow = 4; [shadow, this.hasOwnProperty('shadow')].join()")
-                .expect("lexical shadow"),
-            "4,false"
-        );
-        assert_eq!(
-            eval_fresh("with ({}) { w = 8; } w").expect("with sloppy global"),
-            "8"
-        );
-    }
-
-    #[test]
-    fn eval_preserves_placeholders_and_lone_surrogates() {
-        let high = "\u{10F800}";
-        let placeholder = "\u{10F000}";
-        assert_eq!(
-            eval_fresh(&format!(
-                "'{high}'.length + ':' + ('{high}' === String.fromCodePoint(0x10F800))"
-            ))
-            .expect("string literal"),
-            "2:true"
-        );
-        assert_eq!(
-            eval_fresh(&format!("/{high}/.source === '{high}'")).expect("regexp literal"),
-            "true"
-        );
-        assert_eq!(
-            eval_fresh(&format!(
-                "'{placeholder}' === String.fromCodePoint(0x10F000)"
-            ))
-            .expect("placeholder string"),
-            "true"
-        );
-        assert_eq!(
-            eval_fresh(&format!("/{placeholder}/.source === '{placeholder}'"))
-                .expect("placeholder regexp"),
-            "true"
-        );
-        assert_eq!(
-            eval_fresh(
-                r#"var c=String.fromCodePoint(0x10F800); [eval("'"+c+"'")===c, eval("/"+c+"/").source===c].join("|")"#
-            )
-            .expect("eval placeholder text"),
-            "true|true"
-        );
-        assert_eq!(
-            eval_fresh(
-                r#"var s=String.fromCharCode(0xD800); [eval("'"+s+"'").charCodeAt(0), eval("'"+s+"'")===s, eval("`"+s+"`")===s, eval("((x)=>x.raw[0])`"+s+"`")===s].join("|")"#
-            )
-            .expect("eval lone surrogate"),
-            "55296|true|true|true"
-        );
-    }
-
-    #[test]
-    fn global_declaration_restrictions() {
-        let restricted = eval_fresh("let undefined;").expect_err("restricted lexical");
-        assert_eq!(restricted.kind, ErrorKind::SyntaxError);
-        let sealed = eval_fresh("Object.preventExtensions(this); eval('var nope;');")
-            .expect_err("non-extensible global var");
-        assert_eq!(sealed.kind, ErrorKind::TypeError);
-        assert_eq!(
-            eval_fresh(
-                "eval('var ev = 1;'); \
-                 [ev, Object.getOwnPropertyDescriptor(this, 'ev').configurable].join()"
-            )
-            .expect("eval var configurable"),
-            "1,true"
-        );
-    }
-
-    fn lazy_engine() -> crate::Engine {
-        let mut engine = crate::Engine::new().expect("engine");
-        engine.realm_mut().vm.enable_lazy_compilation_forced();
-        engine
-    }
-
-    #[test]
-    fn lazy_indirect_eval_keeps_early_errors_and_compiles_on_first_call() {
-        let pad = "/* pad */ ".repeat(600);
-        let mut engine = lazy_engine();
-        let bad = format!("(0, eval)('function bad() {{ let a; let a; {pad} }}')");
-        let error = engine.eval_script(&bad).expect_err("early error");
-        assert_eq!(error.kind, ErrorKind::SyntaxError);
-        assert!(
-            error.message.contains("already been declared"),
-            "{}",
-            error.message
-        );
-        assert_eq!(engine.realm().vm.lazy_mem_stats().live_entries, 0);
-
-        let good = format!("(0, eval)('function good() {{ {pad} return 41 }}')");
-        engine.eval_script(&good).expect("indirect eval");
-        let (created, compiled, _) = engine.realm().vm.lazy_run_stats();
-        assert!(created > 0, "created {created}");
-        assert_eq!(compiled, 0, "compiled before the first call");
-        assert_eq!(engine.eval_script("good() + 1").expect("call"), "42");
-        let (_, compiled_after, _) = engine.realm().vm.lazy_run_stats();
-        assert!(compiled_after > 0);
-        assert_eq!(
-            engine
-                .eval_script("good.toString().startsWith('function good()')")
-                .expect("source"),
-            "true"
-        );
-    }
-
-    #[test]
-    fn small_eval_stays_eager_and_large_scripts_without_functions_are_dropped() {
-        let mut engine = lazy_engine();
-        for _ in 0..50 {
-            engine
-                .eval_script("(0, eval)('var small = 1; small')")
-                .expect("small eval");
-        }
-        let (created, _, _) = engine.realm().vm.lazy_run_stats();
-        assert_eq!(created, 0);
-        assert_eq!(engine.realm().vm.lazy_mem_stats().script_bytes, 0);
-
-        let pad = "/* pad */ ".repeat(600);
-        let source = format!("(0, eval)('var large = 1; {pad}')");
-        engine.eval_script(&source).expect("large eval");
-        let stats = engine.realm().vm.lazy_mem_stats();
-        assert_eq!(stats.live_entries, 0);
-        assert_eq!(stats.script_bytes, 0);
-    }
-
-    #[test]
-    fn lazy_new_function_compiles_on_first_call_and_keeps_metadata() {
-        let pad = "/* pad */ ".repeat(600);
-        let body = format!("{pad} return 41");
-        let mut engine = lazy_engine();
-        let source = format!("var f = new Function('a', '{body}'); [f.name, f.length].join('|')");
-        assert_eq!(
-            engine.eval_script(&source).expect("new Function"),
-            "anonymous|1"
-        );
-        let (created, compiled, _) = engine.realm().vm.lazy_run_stats();
-        assert!(created > 0, "created {created}");
-        assert_eq!(compiled, 0, "compiled before the first call");
-        assert_eq!(engine.eval_script("f() + 1").expect("call"), "42");
-        let expected = format!("function anonymous(a\n) {{\n{body}\n}}");
-        assert_eq!(
-            engine.eval_script("f.toString()").expect("toString"),
-            expected
-        );
-        let bad =
-            format!("try {{ new Function('a', '{pad} let a; let a;') }} catch (e) {{ e.name }}");
-        assert_eq!(
-            engine.eval_script(&bad).expect("early error"),
-            "SyntaxError"
-        );
-    }
-
-    #[test]
-    fn lazy_new_function_with_many_inner_functions_defers_them_until_the_call() {
-        let mut engine = crate::Engine::new().expect("engine");
-        engine.realm_mut().vm.enable_lazy_compilation(512);
-        let mut body = String::new();
-        for i in 0..200 {
-            body.push_str(&format!("function f{i}(x) {{ return x + {i}; }}\n"));
-        }
-        engine
-            .eval_script(&format!("var body = {body:?}; var made;"))
-            .expect("setup");
-        let before = engine.realm().vm.chunks.used_len();
-        engine
-            .eval_script("made = new Function(body + 'return f7;')")
-            .expect("compile");
-        let compiled = engine.realm().vm.chunks.used_len();
-        let added = compiled - before;
-        assert!(added >= 1, "added {added}");
-        assert!(added < 50, "added {added}");
-        assert_eq!(engine.eval_script("made()(1)").expect("call"), "8");
-        let ran = engine.realm().vm.chunks.used_len() - before;
-        assert!(ran >= 201, "ran {ran}");
-        assert!(ran < 300, "ran {ran}");
-    }
-
-    #[test]
-    fn large_direct_eval_stays_eager() {
-        let pad = "/* pad */ ".repeat(600);
-        let mut engine = lazy_engine();
-        let source = format!("var x = 5; eval('function inner() {{ {pad} return x }} inner()')");
-        assert_eq!(engine.eval_script(&source).expect("direct eval"), "5");
-        let (created, _, _) = engine.realm().vm.lazy_run_stats();
-        assert_eq!(created, 0);
-    }
-}
+#[path = "direct_eval/literal_tests.rs"]
+mod literal_tests;
+#[cfg(test)]
+#[path = "direct_eval/tests.rs"]
+mod tests;

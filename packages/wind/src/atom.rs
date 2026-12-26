@@ -15,7 +15,7 @@ pub struct Atom(pub u32);
 
 /// Names the engine looks up while a page runs. A VM interns them first and in this order,
 /// so each one has a fixed atom and needs no lookup by text.
-const KNOWN_NAMES: [&str; 44] = [
+const KNOWN_NAMES: [&str; 53] = [
     "prototype",
     "length",
     "name",
@@ -60,6 +60,15 @@ const KNOWN_NAMES: [&str; 44] = [
     "stackTraceLimit",
     "cause",
     "add",
+    "this",
+    "arguments",
+    "new.target",
+    "eval",
+    "push",
+    "anonymous",
+    "keys",
+    "values",
+    "entries",
 ];
 /// Marks a symbol that no script can reach, whose text is the atom in the lower bits.
 /// Built-ins keep their state in properties with such names.
@@ -115,6 +124,15 @@ impl Atom {
     pub(crate) const STACK_TRACE_LIMIT: Self = Self(41);
     pub(crate) const CAUSE: Self = Self(42);
     pub(crate) const ADD: Self = Self(43);
+    pub(crate) const THIS: Self = Self(44);
+    pub(crate) const ARGUMENTS: Self = Self(45);
+    pub(crate) const NEW_TARGET: Self = Self(46);
+    pub(crate) const EVAL: Self = Self(47);
+    pub(crate) const PUSH: Self = Self(48);
+    pub(crate) const ANONYMOUS: Self = Self(49);
+    pub(crate) const KEYS: Self = Self(50);
+    pub(crate) const VALUES: Self = Self(51);
+    pub(crate) const ENTRIES: Self = Self(52);
 
     /// Sentinel for an absent atom.
     pub const INVALID: Self = Self(u32::MAX);
@@ -282,7 +300,7 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
 }
 
 #[inline]
-fn bytes_equal(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn bytes_equal(a: &[u8], b: &[u8]) -> bool {
     // Comparing slices is a call to `memcmp`, which reads one byte at a time in Wasm. Most names
     // have four to eight bytes, and two words that may overlap cover those.
     if a.len() != b.len() {
@@ -385,14 +403,28 @@ impl AtomTable {
         table.reserve(extra, table_hasher(&|&id| hash_entry(buf, offsets, id)));
     }
 
+    /// Looks up an already-interned UTF-8 string without inserting it.
+    pub fn lookup(&self, s: &str) -> Option<Atom> {
+        let bytes = s.as_bytes();
+        if let Some(atom) = self.static_atom(bytes) {
+            return Some(atom);
+        }
+        self.find_hashed(hash_bytes(bytes), bytes)
+    }
+
     /// Interns a UTF-8 string and returns its stable `Atom`.
     pub fn intern(&mut self, s: &str) -> Atom {
         #[cfg(test)]
         crate::counters::count(crate::counters::Event::Intern);
-        let bytes = s.as_bytes();
-        if let Some(atom) = self.static_atom(bytes) {
+        if let Some(atom) = self.static_atom(s.as_bytes()) {
             return atom;
         }
+        self.intern_slow(s)
+    }
+
+    #[inline(never)]
+    fn intern_slow(&mut self, s: &str) -> Atom {
+        let bytes = s.as_bytes();
         let hash = hash_bytes(bytes);
         match self.find_hashed(hash, bytes) {
             Some(atom) => atom,
@@ -400,9 +432,23 @@ impl AtomTable {
         }
     }
 
+    /// Returns `known` in O(1) when the table was initialized with `KNOWN_NAMES`,
+    /// falling back to `intern` for standalone tables created with `AtomTable::new`.
+    #[inline(always)]
+    pub(crate) fn known_or_intern(&mut self, known: Atom, name: &str) -> Atom {
+        if self.has_known_names {
+            known
+        } else {
+            self.intern(name)
+        }
+    }
+
     /// Interns the decimal text of `n` without allocating a `String`.
     #[inline]
     pub(crate) fn intern_u32(&mut self, n: u32) -> Atom {
+        if n < 10 && self.has_known_names {
+            return Atom(Atom::FIRST_TEXT + 1 + u32::from(b'0') + n);
+        }
         let mut buf = [0u8; 10];
         self.intern(format_u32(n, &mut buf))
     }
@@ -410,8 +456,34 @@ impl AtomTable {
     /// Interns the decimal text of `n` without allocating a `String`.
     #[inline]
     pub(crate) fn intern_u64(&mut self, n: u64) -> Atom {
+        if n < 10 && self.has_known_names {
+            return Atom(Atom::FIRST_TEXT + 1 + u32::from(b'0') + n as u32);
+        }
         let mut buf = [0u8; 20];
         self.intern(format_u64(n, &mut buf))
+    }
+
+    /// Returns the array index of `atom` when it is a canonical decimal index (`0..u32::MAX`).
+    /// Outlines dynamic text checks so callers like `plain_object::assign` do not spill `&str`.
+    #[inline(always)]
+    pub(crate) fn index_of(&self, atom: Atom) -> Option<u32> {
+        if atom.is_symbol() {
+            return None;
+        }
+        if self.has_known_names && atom.0 < Atom::KNOWN_COUNT {
+            let diff = atom.0.wrapping_sub(Atom::FIRST_TEXT + 1 + u32::from(b'0'));
+            return (diff < 10).then_some(diff);
+        }
+        self.index_of_slow(atom)
+    }
+
+    #[inline(never)]
+    fn index_of_slow(&self, atom: Atom) -> Option<u32> {
+        let text = self.resolve(atom)?;
+        if !text.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
+        crate::builtins::object::parse_index_string(text)
     }
 
     /// Interns UTF-8 text and tells whether it is new. No object can have a property of a name
@@ -466,9 +538,37 @@ impl AtomTable {
         Atom(id)
     }
 
+    pub(crate) const USER_DECL_BIT: u32 = 1 << 31;
+
     pub(crate) fn new_user(&mut self) -> u32 {
-        self.users = self.users.wrapping_add(1);
+        self.users = (self.users + 1) & !Self::USER_DECL_BIT;
+        if self.users == 0 {
+            self.last_users.fill(0);
+            self.users = 1;
+        }
         self.users
+    }
+
+    #[inline(always)]
+    pub(crate) fn ascii_byte_atom(&self, b: u8) -> Option<Atom> {
+        (self.has_known_names && b < 0x80).then(|| Atom(Atom::FIRST_TEXT + 1 + u32::from(b)))
+    }
+
+    #[inline(always)]
+    pub(crate) fn last_user_eq(&self, atom: Atom, user: u32) -> bool {
+        self.last_users.get(atom.0 as usize).copied() == Some(user)
+    }
+
+    #[inline(always)]
+    pub(crate) fn last_users_mut(&mut self) -> &mut [u32] {
+        &mut self.last_users
+    }
+
+    #[inline(never)]
+    pub(crate) fn intern_multi(&mut self, s: &str) -> Atom {
+        #[cfg(test)]
+        crate::counters::count(crate::counters::Event::Intern);
+        self.intern_slow(s)
     }
 
     #[inline]
@@ -669,6 +769,15 @@ mod tests {
             (Atom::STACK_TRACE_LIMIT, "stackTraceLimit"),
             (Atom::CAUSE, "cause"),
             (Atom::ADD, "add"),
+            (Atom::THIS, "this"),
+            (Atom::ARGUMENTS, "arguments"),
+            (Atom::NEW_TARGET, "new.target"),
+            (Atom::EVAL, "eval"),
+            (Atom::PUSH, "push"),
+            (Atom::ANONYMOUS, "anonymous"),
+            (Atom::KEYS, "keys"),
+            (Atom::VALUES, "values"),
+            (Atom::ENTRIES, "entries"),
         ];
         let mut table = AtomTable::with_known_names();
         assert_eq!(known.len(), KNOWN_NAMES.len());

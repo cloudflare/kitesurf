@@ -206,6 +206,30 @@ impl<'a> Compiler<'a> {
         self.store_in_scope(atom, Some(scope), value_reg, span)
     }
 
+    fn try_unpack_array_target(&mut self, items: &[PatId]) -> Result<Option<(u8, u8)>, JsError> {
+        if items.is_empty() || items.len() > 255 {
+            return Ok(None);
+        }
+        let mut first: Option<u8> = None;
+        for (i, &item) in items.iter().enumerate() {
+            if item.is_none() {
+                return Ok(None);
+            }
+            let PatKind::Ident(atom) = self.arena.pat(item).kind else {
+                return Ok(None);
+            };
+            let Resolved::Local { reg, .. } = self.resolve_name(atom)? else {
+                return Ok(None);
+            };
+            if i == 0 {
+                first = Some(reg);
+            } else if Some(reg) != first.and_then(|r| r.checked_add(i as u8)) {
+                return Ok(None);
+            }
+        }
+        Ok(first.map(|first| (first, items.len() as u8)))
+    }
+
     #[optimize(size)]
     fn bind_array_pattern(
         &mut self,
@@ -215,6 +239,24 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         let arena = self.arena;
         let items = arena.pat_items(elems);
+        let unpack_after = if let Some((first_reg, count)) = self.try_unpack_array_target(items)? {
+            let arg0 = u16::from(value_reg) | (u16::from(first_reg) << 8);
+            let one_shot_eval = count == 1
+                && self.funcs.iter().any(|f| f.eval.eval_script.is_some())
+                && (self.ctx().flags & (ChunkFlags::GENERATOR | ChunkFlags::ASYNC)) == 0
+                && self.ctx().name.is_invalid();
+            if one_shot_eval {
+                self.emit_ext(ExtOp::UnpackArray, arg0, u32::from(count) << 24, span);
+                return Ok(());
+            }
+            let after = self.new_label();
+            let pc = self.ctx().code.len();
+            self.emit_ext(ExtOp::UnpackArray, arg0, u32::from(count) << 24, span);
+            self.add_fixup(pc, after, crate::compiler::emit::FixupKind::ExtRel24);
+            Some(after)
+        } else {
+            None
+        };
         let iter = self.emit_get_iterator(value_reg, span)?;
         let handler = self.emit_iter_open(span)?;
         let saved_locals = self.ctx().locals_next;
@@ -246,7 +288,11 @@ impl<'a> Compiler<'a> {
             self.bind_element(inner, scope, array, span.point())?;
             self.free_temps(mark);
         }
-        self.emit_iter_guard(&iter, handler, span)
+        self.emit_iter_guard(&iter, handler, span)?;
+        if let Some(after) = unpack_after {
+            self.bind_label(after);
+        }
+        Ok(())
     }
 
     fn emit_iter_open(&mut self, span: Span) -> Result<(u8, usize, usize, usize), JsError> {
@@ -306,7 +352,7 @@ impl<'a> Compiler<'a> {
         let step = self.alloc_temp(span)?;
         self.emit_call_zero(step, iter.next, iter.iter, span)?;
         self.emit_check_object(step, CHECK_STEP_RESULT, span);
-        let done_atom = self.atoms.intern("done");
+        let done_atom = self.atoms.known_or_intern(Atom::DONE, "done");
         let done_val = self.alloc_temp(span)?;
         self.emit_get_prop_atom(done_val, step, done_atom, span)?;
         let not_done = self.new_label();
@@ -315,7 +361,7 @@ impl<'a> Compiler<'a> {
         self.emit_bool(true, iter.done, span);
         self.emit_jmp_label(finished, span);
         self.bind_label(not_done);
-        let value_atom = self.atoms.intern("value");
+        let value_atom = self.atoms.known_or_intern(Atom::VALUE, "value");
         self.emit_get_prop_atom(val_reg, step, value_atom, span)?;
         self.bind_label(finished);
         self.bind_label(try_end);
@@ -839,6 +885,23 @@ impl<'a> Compiler<'a> {
     }
 
     pub(crate) fn emit_atom_key_const(
+        &mut self,
+        atom: Atom,
+        dst: u8,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let text = self.atoms.resolve(atom).unwrap_or("");
+        if text.is_ascii() {
+            let id = self.heap.strings.literal_ascii(text.as_bytes());
+            return self.emit_const_value(dst, crate::value::Value::from_string(id), span);
+        }
+        self.emit_atom_key_const_non_ascii(atom, dst, span)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
+    fn emit_atom_key_const_non_ascii(
         &mut self,
         atom: Atom,
         dst: u8,

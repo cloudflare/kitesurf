@@ -14,12 +14,14 @@ use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 
-use super::ic::{Entered, Found, answered_by_kind, describe, find, may_add, may_have_accessor, watch};
+use super::ic::{
+    Entered, Found, NO_HOLDER, answered_by_kind, describe, find, may_add, may_have_accessor, watch,
+};
 use super::call::{call_getter, enter_get, enter_get_direct, enter_getter, enter_set, enter_setter};
 use super::call_cold::is_private_atom;
 use super::frame::METHOD_GET_DST;
 use super::private_ops::{self, PrivateSite};
-use super::upvalue::creates_on_first_use;
+use super::upvalue::{self, creates_on_first_use};
 use super::{OpResult, Vm};
 use super::{exception, property};
 
@@ -27,6 +29,8 @@ const OVERFLOW_BIT: u32 = 1 << 31;
 const SLOT_MASK: u32 = !OVERFLOW_BIT;
 const PIC_CAPACITY: usize = 8;
 mod elements;
+mod symbol;
+pub(super) use symbol::in_symbol_in_loop;
 pub(super) use elements::{get_elem_by_name, set_elem_by_name};
 pub(crate) use elements::{get_elem_slow, set_elem_slow};
 use elements::set_elsewhere;
@@ -122,7 +126,11 @@ pub(super) fn add_pic_entry(
     cache: InlineCache,
     entry: PicEntry,
 ) -> InlineCache {
-    let current = make_entry(cache.shape, cache.slot_or_pic(), cache.aux());
+    let current = if cache.kind() == IcKind::ProtoShortcut {
+        make_entry(cache.shape, NO_HOLDER.0, pack_kind(IcKind::ProtoConst))
+    } else {
+        make_entry(cache.shape, cache.slot_or_pic(), cache.aux())
+    };
     let single = match cache.kind() {
         // Starting over with a new table would leak one each time the site filled it again.
         // A full site stays full, and named reads go through the shared lookup instead.
@@ -131,7 +139,9 @@ pub(super) fn add_pic_entry(
         | IcKind::HostDirect
         | IcKind::StringLength
         | IcKind::StringMember
-        | IcKind::NumberMember => true,
+        | IcKind::NumberMember
+        | IcKind::OwnShortcut => true,
+        IcKind::ProtoShortcut => cache.shape == entry.shape(),
         IcKind::Polymorphic => false,
         _ => same_case(&current, &entry),
     };
@@ -211,6 +221,27 @@ fn describe_get(
         // write needs. Otherwise the write finds a filled slot it cannot use, every time.
         let aux = pack_kind(kind) | (u32::from(writable) << 8);
         return Some(make_entry(header.shape, slot, aux));
+    }
+    let own_acc_kind = header.kind == ObjectKind::Ordinary
+        || (header.kind == ObjectKind::Closure
+            && atom != Atom::LENGTH
+            && atom != Atom::NAME
+            && atom != vm.atom_prototype);
+    if own_acc_kind
+        && header.shape.is_dynamic()
+        && vm.global_object != Some(id)
+        && atom != vm.atom_prototype
+        && !is_private_atom(atom)
+        && let Some(slot) = vm.heap.shapes.lookup(header.shape, atom)
+        && slot.flags.is_accessor()
+    {
+        let aux = pack_kind(IcKind::OwnAccessor)
+            | if slot.flags.is_accessor_pair() {
+                super::ic::OWN_ACCESSOR_PAIR_BIT
+            } else {
+                0
+            };
+        return Some(make_entry(header.shape, u32::from(slot.offset), aux));
     }
     if header.kind == ObjectKind::Array && header.shape != ShapeId::DICT && atom == Atom::LENGTH {
         let aux = pack_kind(IcKind::ArrayLength);
@@ -387,8 +418,11 @@ fn populate_set_ic(
     if !stored
         && atom != Atom::LENGTH
         && vm.global_object != Some(id)
-        && let Some(entry) =
-            describe_get(vm, id, header, atom).filter(|entry| entry_kind(entry) == IcKind::Accessor)
+        && let Some(entry) = describe_get(vm, id, header, atom).filter(|entry| {
+            entry_kind(entry) == IcKind::Accessor
+                || (entry_kind(entry) == IcKind::OwnAccessor
+                    && entry.aux() & super::ic::OWN_ACCESSOR_PAIR_BIT != 0)
+        })
     {
         let next = add_pic_entry(vm, chunk, cache, entry);
         return store_next(vm, chunk, ic_index, next);
@@ -444,6 +478,16 @@ fn prop_ic_common(
         && let Some(result) = enter_get_direct(vm, obj, payload, cache.atom, dest, instr_pc + 1)
     {
         return result;
+    }
+    if cache.atom == Atom::PROTOTYPE
+        && let Some(id) = obj.as_object()
+        && let header = vm.heap.header(id)
+        && header.kind == ObjectKind::Closure
+        && header.shape == ShapeId::EMPTY
+        && header.flags & crate::builtins::object::CLOSURE_META_FLAG == 0
+        && let Some(proto_val) = upvalue::read_unmaterialized_prototype(vm, id, header)
+    {
+        return OpResult::Value(proto_val);
     }
     let entered = if may_have_accessor(cache.aux()) {
         match enter_getter(vm, host, cache, obj, dest, instr_pc, chunk, ic_index) {
@@ -533,7 +577,10 @@ fn fill_primitive_member(
     {
         watch(vm, start, Some(start));
         next.shape = ShapeId(vm.heap.shapes.global_proto_epoch() as u32);
-        next.set_slot_aux(callee.raw(), InlineCache::pack_aux(kind, 1));
+        let sc = super::call::native_shortcut_id(vm, callee);
+        let sc_byte = if (2..=255).contains(&sc) { sc } else { 0 };
+        let aux = pack_kind(kind) | (1 << 8) | (sc_byte << 16);
+        next.set_slot_aux(callee.raw(), aux);
     }
     next
 }
@@ -546,6 +593,71 @@ fn primitive_member_kind(vm: &Vm, obj: Value, atom: Atom) -> Option<IcKind> {
         return Some(IcKind::StringMember);
     }
     obj.is_number().then_some(IcKind::NumberMember)
+}
+
+fn demote_method_entry(fresh: InlineCache, header: ObjHeader, entry: PicEntry) -> PicEntry {
+    let demote = fresh.kind() == IcKind::ProtoShortcut
+        && fresh.shape == header.shape
+        && entry_kind(&entry) == IcKind::ProtoConst;
+    if demote {
+        make_entry(header.shape, NO_HOLDER.0, pack_kind(IcKind::ProtoConst))
+    } else {
+        entry
+    }
+}
+
+fn cache_method_shortcut(
+    vm: &mut Vm,
+    fresh: InlineCache,
+    id: ObjectId,
+    header: ObjHeader,
+    entry: PicEntry,
+    value: Value,
+) -> Option<InlineCache> {
+    let callee_id = value.as_object()?;
+    let sc = super::call::native_shortcut_id(vm, callee_id);
+    if !(2..=255).contains(&sc) {
+        return None;
+    }
+    let kind = entry_kind(&entry);
+    if kind == IcKind::ProtoConst {
+        let proto = header.proto?;
+        let cached_proto = ((fresh.slot_aux >> 16) & 0xFFFF) as u32;
+        let same = fresh.kind() == IcKind::Uninitialized
+            || (fresh.kind() == IcKind::ProtoShortcut
+                && fresh.shape == header.shape
+                && cached_proto == proto.raw());
+        if !same || proto.raw() > u16::MAX as u32 || !vm.intrinsics.is_rooted_proto(proto) {
+            return None;
+        }
+        watch(vm, proto, None);
+        let aux = pack_kind(IcKind::ProtoShortcut) | (sc << 8) | (proto.raw() << 16);
+        let epoch = vm.heap.shapes.proto_write_epoch();
+        return Some(InlineCache::with_fields(
+            fresh.atom,
+            header.shape,
+            epoch,
+            aux,
+        ));
+    }
+    let is_own = matches!(
+        kind,
+        IcKind::OwnInline | IcKind::OwnOverflow | IcKind::Dictionary
+    );
+    let same = fresh.kind() == IcKind::Uninitialized
+        || (fresh.kind() == IcKind::OwnShortcut && fresh.shape.0 == id.raw());
+    if !is_own || !same || !vm.intrinsics.is_rooted_static(id) {
+        return None;
+    }
+    watch(vm, id, None);
+    let aux = pack_kind(IcKind::OwnShortcut) | (sc << 8);
+    let epoch = vm.heap.shapes.proto_write_epoch();
+    Some(InlineCache::with_fields(
+        fresh.atom,
+        ShapeId(id.raw()),
+        epoch,
+        aux,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -567,6 +679,7 @@ fn get_prop_ic_with(
         index: ic_index,
         cache,
     };
+    let for_method = dest.is_some_and(|d| d >= METHOD_GET_DST);
     if let Some(id) = obj.as_string()
         && cache.atom == Atom::LENGTH
     {
@@ -611,8 +724,16 @@ fn get_prop_ic_with(
                 let fresh = load_ic(vm, chunk, ic_index).unwrap_or(cache);
                 let header = vm.heap.header(id);
                 if let Some(entry) = describe_get(vm, id, header, fresh.atom) {
-                    let next = add_pic_entry(vm, chunk, fresh, entry);
-                    ic.store(vm, next);
+                    let fallback = demote_method_entry(fresh, header, entry);
+                    if for_method
+                        && let Some(next) =
+                            cache_method_shortcut(vm, fresh, id, header, entry, value)
+                    {
+                        ic.store(vm, next);
+                    } else {
+                        let next = add_pic_entry(vm, chunk, fresh, fallback);
+                        ic.store(vm, next);
+                    }
                 }
             } else if let Some(kind) = primitive_member_kind(vm, obj, cache.atom)
                 && (cache.kind() == IcKind::Uninitialized || cache.kind() == kind)
@@ -651,6 +772,15 @@ pub(crate) fn set_prop_ic(
         );
     };
     let defines = decode_op(word) == Opcode::DefinePropIc;
+    if !defines
+        && cache.atom == Atom::LENGTH
+        && let Some(id) = target.as_object()
+        && let Some(new_len) = value.as_i32()
+        && new_len >= 0
+        && property::array_set_length::shrink_dense_array_fast(vm, id, new_len as u32)
+    {
+        return OpResult::Value(Value::TRUE);
+    }
     if let Some(site) = PrivateSite::of(cache, chunk, ic_index, instr_pc) {
         return match defines {
             true => private_ops::define(vm, site, target, value),
@@ -689,6 +819,14 @@ pub(crate) fn set_prop_ic(
         }
         if matches!(header.kind, ObjectKind::Host | ObjectKind::Proxy) {
             return set_elsewhere(vm, host, (chunk, ic_index), cache, target, value, instr_pc);
+        }
+        if !defines
+            && cache.atom == Atom::PROTOTYPE
+            && header.kind == ObjectKind::Closure
+            && header.flags & crate::builtins::object::CLOSURE_META_FLAG == 0
+            && super::upvalue::assign_unmaterialized_prototype(vm, id, header, value)
+        {
+            return OpResult::Value(Value::TRUE);
         }
         if !defines
             && let Entered::Failed(setter) = entered

@@ -36,6 +36,7 @@ pub(super) enum Target {
         id: ObjectId,
         index: u32,
         chunk: ChunkId,
+        marks: u16,
     },
     Native(Native),
     Other(ObjectId),
@@ -79,6 +80,7 @@ pub(super) fn try_unwrap_shortcut(
     if sc.0 < 2
         || sc == super::native::Shortcut::NEXT
         || sc == super::native::Shortcut::REFLECT_GET
+        || sc == super::native::Shortcut::REFLECT_CONSTRUCT
         || super::rounds::Method::of(sc.0).is_some()
     {
         return None;
@@ -344,10 +346,11 @@ fn spread_array_like(
 fn forward_bound(vm: &mut Vm, index: u32, site: CallSite) -> Option<(Target, CallSite)> {
     let data = vm.heap.closures.get_raw(index)?;
     let target_id = data.env?;
-    let own = data.upvalues.len().checked_sub(BOUND_CELLS)?;
+    let upvals = vm.heap.upval_lists.slice(data.upvalues);
+    let own = upvals.len().checked_sub(BOUND_CELLS)?;
     let this = match data.home {
         Some(object) => Value::from_object(object),
-        None => vm.heap.upvalues.get_raw(data.upvalues.get(1)?.raw())?.value,
+        None => vm.heap.upvalues.get_raw(upvals.get(1)?.raw())?.value(),
     };
     let target = target_of_id(vm, target_id)?;
     if own > 0 {
@@ -368,9 +371,12 @@ fn insert_arguments(vm: &mut Vm, index: u32, site: CallSite, own: usize) -> Opti
         1 => vm.regs[given + own] = vm.regs[given],
         _ => vm.regs.copy_within(given..given + argc, given + own),
     }
-    let cells = &vm.heap.closures.get_raw(index)?.upvalues;
+    let cells = vm
+        .heap
+        .upval_lists
+        .slice(vm.heap.closures.get_raw(index)?.upvalues);
     for (at, cell) in cells.iter().skip(BOUND_CELLS).enumerate() {
-        vm.regs[given + at] = vm.heap.upvalues.get_raw(cell.raw())?.value;
+        vm.regs[given + at] = vm.heap.upvalues.get_raw(cell.raw())?.value();
     }
     Some(())
 }
@@ -419,9 +425,12 @@ pub(crate) fn apply_arguments(
         argc = site.argc;
         let limit = vm.heap.call_limit();
         let pushed = match target {
-            Target::Closure { id, index, chunk } => {
-                push_known(vm, limit, id, index, chunk, site).is_some()
-            }
+            Target::Closure {
+                id,
+                index,
+                chunk,
+                marks,
+            } => push_known(vm, limit, id, index, chunk, marks, site).is_some(),
             other => push_call(vm, limit, other.id(), site).is_some(),
         };
         if pushed {
@@ -524,6 +533,7 @@ fn target_of_id(vm: &Vm, id: ObjectId) -> Option<Target> {
             id,
             index: payload as u32,
             chunk: ChunkId::new(raw),
+            marks: flags,
         });
     }
     if kind == ObjectKind::NativeFn as u8 {
@@ -690,16 +700,16 @@ pub(crate) fn bound_function(vm: &mut Vm, callee: ObjectId) -> Option<BoundFunct
     }
     let data = vm.heap.closures.get_raw(index)?;
     let target = Value::from_object(data.env?);
-    let read = |cell: &UpvalId| Some(vm.heap.upvalues.get_raw(cell.raw())?.value);
+    let read = |cell: &UpvalId| Some(vm.heap.upvalues.get_raw(cell.raw())?.value());
+    let upvals = vm.heap.upval_lists.slice(data.upvalues);
     let this = match data.home {
         Some(object) => Value::from_object(object),
-        None => read(data.upvalues.get(1)?)?,
+        None => read(upvals.get(1)?)?,
     };
     Some(BoundFunction {
         target,
         this,
-        args: data
-            .upvalues
+        args: upvals
             .iter()
             .skip(BOUND_CELLS)
             .map(read)

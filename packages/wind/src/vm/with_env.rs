@@ -7,7 +7,7 @@
 use crate::atom::Atom;
 use crate::compiler::bytecode::{ExtOp, SCOPE_FROM_CLOSURE};
 use crate::error::{ErrorKind, JsError, error_wrap};
-use crate::heap::{FLAG_VAR_OBJECT, ObjectKind, ObjHeader, SlabClass};
+use crate::heap::{FLAG_INLINE_UPVALS, FLAG_VAR_OBJECT, ObjectKind, ObjHeader, SlabClass, UpvalListId};
 use crate::host::HostHooks;
 use crate::shape::{DictObject, PropertyFlags};
 use crate::value::{ShapeId, Value};
@@ -88,6 +88,9 @@ pub(super) fn source_node(vm: &Vm, base: usize, source: u8) -> Option<Value> {
     if source == SCOPE_FROM_CLOSURE {
         let frame = vm.frames.last().copied()?;
         let header = vm.heap.header(frame.closure());
+        if header.kind != ObjectKind::Closure || header.flags & FLAG_INLINE_UPVALS != 0 {
+            return None;
+        }
         let closure = vm.heap.closures.get_raw(header.payload as u32)?;
         return closure.env.map(Value::from_object);
     }
@@ -133,17 +136,27 @@ pub(super) fn capture_closure_env(
     let Some(env) = node.as_object() else {
         return;
     };
-    let header = vm.heap.header(object);
+    let mut header = vm.heap.header(object);
+    if header.kind != ObjectKind::Closure {
+        return;
+    }
     let index = header.payload as u32;
-    if index == 0 {
+    let inline = header.flags & FLAG_INLINE_UPVALS != 0;
+    if index == 0 || inline {
+        let upvalues = if inline {
+            UpvalListId::from_raw(index).unwrap_or(UpvalListId::EMPTY)
+        } else {
+            UpvalListId::EMPTY
+        };
         let new_index = vm.heap.alloc_closure(crate::heap::ClosureData {
             env: Some(env),
-            upvalues: Vec::new(),
+            upvalues,
             home: None,
         });
         let chunk = super::upvalue::closure_chunk(header);
-        vm.heap
-            .set_payload(object, crate::vm::closure_payload(new_index, chunk));
+        header.flags &= !FLAG_INLINE_UPVALS;
+        header.payload = crate::vm::closure_payload(new_index, chunk);
+        vm.heap.set_header(object, &header);
         return;
     }
     if let Some(mut data) = vm.heap.closures.get_raw_mut(index) {

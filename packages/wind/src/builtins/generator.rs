@@ -939,7 +939,7 @@ asyncIterProto|proto=Object.prototype|extensible=true|names=|symbols=[Symbol(Sym
 AsyncFunction|proto=function|extensible=true|names=length:data:w0e0c1=number:1,name:data:w0e0c1=str:AsyncFunction,prototype:data:w0e0c0=obj:asyncFuncProto|symbols=
 asyncFuncProto|proto=Function.prototype|extensible=true|names=constructor:data:w0e0c1=obj:AsyncFunction|symbols=[Symbol(Symbol.toStringTag)]:data:w0e0c1=str:AsyncFunction
 asyncFromSyncProto|proto=asyncIterProto|extensible=true|names=next:data:w1e0c1=fn:next/1,return:data:w1e0c1=fn:return/1,throw:data:w1e0c1=fn:throw/1|symbols=
-arrayIteratorProto|proto=Iterator.prototype|extensible=true|names=next:data:w1e0c1=fn:next/0|symbols=[Symbol(Symbol.toStringTag)]:data:w0e0c1=str:Array Iterator,[Symbol(Symbol.iterator)]:data:w1e0c1=fn:[Symbol.iterator]/0"#;
+arrayIteratorProto|proto=Iterator.prototype|extensible=true|names=next:data:w1e0c1=fn:next/0|symbols=[Symbol(Symbol.toStringTag)]:data:w0e0c1=str:Array Iterator"#;
         assert_eq!(dump, expected);
     }
 }

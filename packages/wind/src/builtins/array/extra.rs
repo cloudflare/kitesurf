@@ -78,15 +78,6 @@ pub(super) fn install_extra(
         PropertyFlags::CONFIGURABLE,
     );
     crate::builtins::object::add_method(vm, iterator_proto_value, "next", ops::iter_next, 0);
-    let self_fn = vm.register_native(iterator_atom, ops::iter_self);
-    crate::builtins::object::set_function_meta(vm, self_fn, "[Symbol.iterator]", 0);
-    let _ = crate::builtins::object::define_data(
-        vm,
-        iterator_proto,
-        iterator_atom,
-        self_fn,
-        PropertyFlags::WRITABLE | PropertyFlags::CONFIGURABLE,
-    );
     let proto_slot = Atom::ARRAY_ITER_PROTO;
     let _ = crate::builtins::object::define_data(
         vm,
@@ -534,6 +525,36 @@ struct FlatFrame {
     next: u64,
 }
 
+/// Appends the elements of a plain hole-free dense array of exactly `len` elements and charges
+/// the element accesses the generic path would. Returns false for anything else.
+fn extend_dense(vm: &mut Vm, value: Value, len: u64, out: &mut Vec<Value>) -> R<bool> {
+    let Some(kind) = dense_concat_kind(vm, value, len) else {
+        return Ok(false);
+    };
+    let first = out.len();
+    match kind {
+        ElementsKind::PackedValues(data) => out.extend_from_slice(data),
+        ElementsKind::PackedI32(data) => {
+            out.extend(data.iter().map(|&value| Value::from_i32(value)));
+        }
+        ElementsKind::PackedF64(data) => {
+            out.extend(data.iter().map(|&value| Value::from_f64(value)));
+        }
+        ElementsKind::InlineI32 { len: count, data } => {
+            let items = ElementsKind::inline_i32_slice(*count, data);
+            out.extend(items.iter().map(|&value| Value::from_i32(value)));
+        }
+        ElementsKind::InlineValue(value) if !value.is_empty() => out.push(*value),
+        _ => return Ok(false),
+    }
+    // A later callback or getter can collect, so the appended values have to be rooted.
+    for &value in out[first..].iter().filter(|value| value.is_gc_managed()) {
+        vm.root_temp(value);
+    }
+    vm.charge_work(len * 2 * ELEMENT_ACCESS_WORK)?;
+    Ok(true)
+}
+
 #[optimize(size)]
 fn flatten_into(
     vm: &mut Vm,
@@ -543,6 +564,18 @@ fn flatten_into(
     depth: u32,
     out: &mut Vec<Value>,
 ) -> R<()> {
+    if depth == 0 {
+        if extend_dense(vm, source, len, out)? {
+            return Ok(());
+        }
+        for index in 0..len {
+            if let Some(value) = present_at(vm, host, source, index)? {
+                vm.root_temp(value);
+                out.push(value);
+            }
+        }
+        return Ok(());
+    }
     let mut stack = vec![FlatFrame {
         source,
         len,
@@ -564,6 +597,9 @@ fn flatten_into(
         vm.root_temp(value);
         if remaining > 0 && is_array_value(vm, host, value)? {
             let nested_len = length_of(vm, host, value)?;
+            if remaining == 1 && extend_dense(vm, value, nested_len, out)? {
+                continue;
+            }
             stack.push(FlatFrame {
                 source: value,
                 len: nested_len,
@@ -585,7 +621,7 @@ fn array_flat(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Va
         let len = length_of(vm, host, this)?;
         let depth = flat_depth(vm, host, arg(args, 0))?;
         let target = species_target(vm, host, this, 0)?;
-        let mut out: Vec<Value> = Vec::new();
+        let mut out: Vec<Value> = Vec::with_capacity(len.min(4096) as usize);
         flatten_into(vm, host, this, len, depth, &mut out)?;
         match target {
             Some(result) => {
@@ -620,6 +656,7 @@ fn array_slice(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[V
         let count = end.saturating_sub(start);
         let target = species_target(vm, host, this, count)?;
         if let Some(result) = target {
+            vm.root_temp(result);
             for index in start..end {
                 let Some(element) = present_at(vm, host, this, index)? else {
                     continue;
@@ -627,6 +664,14 @@ fn array_slice(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[V
                 vm.root_temp(element);
                 create_data_property_or_throw(vm, host, result, index - start, element)?;
             }
+            set_property(
+                vm,
+                host,
+                result,
+                Atom::LENGTH,
+                Value::from_number(count as f64),
+                true,
+            )?;
             return Ok(result);
         }
         if count > u64::from(u32::MAX) {

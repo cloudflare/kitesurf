@@ -11,14 +11,17 @@ pub(crate) mod call_text;
 mod collect;
 pub(crate) use call::{
     Callback, bound_function, call_reaction_handler, call_reaction_handler_slot, closure_payload,
-    fast_prototype, is_bound_value, mark_shortcuts, replace_in_loop, sort_in_loop,
-    unwind_bound_chain, with_callback, with_microtask_drain,
+    collect_js_iterator, fast_prototype, is_bound_value, mark_shortcuts, raise_regexp_error,
+    replace_in_loop, revive_in_loop, reviver_needs_no_context, sort_in_loop, unwind_bound_chain,
+    with_callback, with_microtask_drain,
 };
+pub(crate) use call::{fast_proxy_delete, fast_proxy_get, fast_proxy_has, fast_proxy_set};
 pub(crate) use call::instance::class_for_create;
 pub(crate) use call_cold::BOUND_CHUNK_FLAG;
 pub(crate) use call_cold::construct_value as construct_value_inner;
 pub(crate) use call_cold::context_new_target;
 pub(crate) use call_cold::mark_new_target_prototype_read;
+pub(crate) use instance_of::constructor_prototype;
 pub(crate) use call_cold::{is_private_atom, value_is_constructor};
 pub(crate) mod cold_ops;
 pub(crate) use cold_ops::define_on_window;
@@ -43,7 +46,7 @@ mod host_class;
 mod host_roots;
 pub use host_roots::HostRoots;
 mod ic;
-pub(crate) use ic::lookup as lookup_data;
+pub(crate) use ic::{lookup as lookup_data, place, probe_place};
 mod ic_cold;
 mod inherited_set;
 mod iter;
@@ -56,7 +59,8 @@ pub(crate) use iter::{GenOp, advance_builtin, generator_method, iterator_ids};
 pub(crate) use iter::{iter_result_shape, make_iter_result, remember_generators};
 pub(crate) use iter::{
     ARRAY_CONCAT_INTACT, ARRAY_SPECIES_INTACT, array_concat_intact, array_from_values,
-    array_species_intact, arrays_are_intact, new_array, object_with,
+    array_species_intact, arrays_are_intact, collect_plain, is_plain_map, is_plain_set, new_array,
+    object_with, regexp_iter_self_intact, sets_are_intact, string_is_intact,
 };
 pub(crate) mod lazy;
 mod loop_ops;
@@ -107,7 +111,7 @@ pub use property::{
 pub(crate) use property::{atom_key_value, typed_array_get};
 pub(crate) use iter::{
     async_generator_next, async_generator_return, async_generator_throw, get_iterator,
-    protocol_step, resume_async_fn, resume_async_generator,
+    protocol_step, resume_async_fn, resume_async_generator, step_property,
 };
 pub use reflect_api::{
     define_own_property, delete_element, has_element, is_extensible, own_property_keys,
@@ -156,6 +160,45 @@ pub(crate) const NATIVE_WORK_PER_STEP: u64 = 32;
 pub(crate) const REGEX_WORK_PER_STEP: u64 = 2;
 pub(crate) const ELEMENT_ACCESS_WORK: u64 = 8;
 
+/// Computes the remaining regex work units from preloaded `fuel` and `rem`.
+/// Returns `u64::MAX` when unbounded so hot paths can skip charging altogether.
+#[inline(always)]
+pub(crate) fn regex_budget_of(fuel: u64, rem: u64) -> u64 {
+    if fuel == u64::MAX {
+        u64::MAX
+    } else {
+        fuel.saturating_mul(REGEX_WORK_PER_STEP).saturating_sub(rem)
+    }
+}
+
+/// Charges `units` of regex work using preloaded `(cur_fuel, cur_rem)` without a `JsError`.
+/// Returns `false` on exhaustion while leaving both fields unchanged for fallback or raise.
+#[inline(always)]
+pub(crate) fn apply_regex_fuel(
+    fuel: &mut u64,
+    rem: &mut u64,
+    cur_fuel: u64,
+    cur_rem: u64,
+    units: u64,
+) -> bool {
+    const _: () = assert!(REGEX_WORK_PER_STEP.is_power_of_two());
+    let total = cur_rem.saturating_add(units);
+    let steps = total / REGEX_WORK_PER_STEP;
+    if steps != 0 {
+        if cur_fuel <= steps {
+            return false;
+        }
+        *fuel = cur_fuel - steps;
+    } else if cur_fuel == 0 {
+        return false;
+    }
+    let next_rem = total & (REGEX_WORK_PER_STEP - 1);
+    if next_rem != cur_rem {
+        *rem = next_rem;
+    }
+    true
+}
+
 /// Encodes a two-word `Opcode::Ext` instruction matching the compiler emitter.
 pub fn encode_ext(op: ExtOp, arg0: u16, payload: u32) -> [u32; 2] {
     [encode_abx(Opcode::Ext, op as u8, arg0), payload]
@@ -163,7 +206,7 @@ pub fn encode_ext(op: ExtOp, arg0: u16, payload: u32) -> [u32; 2] {
 
 /// Encodes a `NewObject` immediate from a slab class and template shape.
 pub fn encode_new_object(class: SlabClass, shape: ShapeId) -> u16 {
-    ((class as u16) << 14) | (shape.0 as u16 & 0x3FFF)
+    ((class as u16) << 13) | (shape.0 as u16 & 0x0FFF)
 }
 
 /// Decodes the cold sub-opcode byte from an `Opcode::Ext` header.
@@ -177,9 +220,19 @@ pub(crate) fn sign_extend_24(value: u32) -> i64 {
     i64::from((raw << 8) >> 8)
 }
 
+#[inline(never)]
 pub(crate) fn new_object(vm: &mut Vm, bx: u16) -> Value {
-    let class = SlabClass::from_u8((bx >> 14) as u8).unwrap_or(SlabClass::Class0);
-    let shape = ShapeId(u32::from(bx & 0x3FFF));
+    let class = SlabClass::from_u8((bx >> 13) as u8).unwrap_or(SlabClass::Class0);
+    let shape = ShapeId(u32::from(bx & 0x0FFF));
+    if shape == ShapeId::EMPTY {
+        #[cfg(not(feature = "gc_zeal"))]
+        return Value::from_object(
+            vm.heap
+                .alloc_ordinary_empty_fast(class, vm.intrinsics.object_proto),
+        );
+        #[cfg(feature = "gc_zeal")]
+        return Value::from_object(vm.alloc_ordinary_empty(class, vm.intrinsics.object_proto));
+    }
     let mut header = ObjHeader::new(ObjectKind::Ordinary);
     header.shape = shape;
     header.proto = vm.intrinsics.object_proto;
@@ -298,6 +351,8 @@ pub struct Vm {
     pub(crate) bigint_scratch: crate::builtins::bigint_div::DivisionScratch,
     pub(crate) active_sort: Option<Box<crate::builtins::sort::machine::ActiveSort>>,
     pub(crate) active_replace: Option<Box<crate::vm::call::ActiveReplace>>,
+    pub(crate) active_revive: Option<Box<crate::vm::call::ActiveRevive>>,
+    pub(crate) active_joins: smallvec::SmallVec<[ObjectId; 4]>,
     pub intrinsics: Intrinsics,
     pub(crate) atom_prototype: Atom,
     pub(crate) atom_constructor: Atom,
@@ -315,6 +370,7 @@ pub struct Vm {
     kept_targets: FxHashSet<Value>,
     job_epoch: u64,
     pub global_object: Option<ObjectId>,
+    pub(crate) symbol_registry: Option<ObjectId>,
     pub globals: Vec<GlobalBinding>,
     pub global_index: FxHashMap<Atom, u32>,
     /// Engine-internal globals (`__ks*`) are kept out of the global object and page lookup.
@@ -346,8 +402,8 @@ pub struct Vm {
     pub(crate) pending_thrown_value: Option<Value>,
     pub(crate) pending_thrown_error: Option<JsError>,
     pub fuel: u64,
-    work_remainder: u64,
-    regex_work_remainder: u64,
+    pub(crate) work_remainder: u64,
+    pub(crate) regex_work_remainder: u64,
     pub tier_up: TierUpState,
     pub(crate) native_depth: u32,
     pub(crate) stack_base: usize,
@@ -392,6 +448,8 @@ impl Vm {
             bigint_scratch: crate::builtins::bigint_div::DivisionScratch::default(),
             active_sort: None,
             active_replace: None,
+            active_revive: None,
+            active_joins: smallvec::SmallVec::new(),
             intrinsics: Intrinsics::default(),
             atom_prototype: Atom::PROTOTYPE,
             atom_constructor: Atom::CONSTRUCTOR,
@@ -407,6 +465,7 @@ impl Vm {
             kept_targets: FxHashSet::default(),
             job_epoch: 0,
             global_object: None,
+            symbol_registry: None,
             globals: Vec::new(),
             global_index: FxHashMap::default(),
             hidden_globals: FxHashMap::default(),
@@ -598,6 +657,27 @@ impl Vm {
         }
     }
 
+    /// Allocates an empty ordinary instance, rooting `proto` under `gc_zeal` and inlining
+    /// the slab write on normal builds so hot constructor paths avoid `ObjHeader` stack frames.
+    #[inline(always)]
+    pub(crate) fn alloc_ordinary_empty(
+        &mut self,
+        class: SlabClass,
+        proto: Option<ObjectId>,
+    ) -> ObjectId {
+        #[cfg(feature = "gc_zeal")]
+        {
+            let mut header = ObjHeader::new(ObjectKind::Ordinary);
+            header.shape = ShapeId::EMPTY;
+            header.proto = proto;
+            self.rooted_alloc_object(class, header)
+        }
+        #[cfg(not(feature = "gc_zeal"))]
+        {
+            self.heap.alloc_ordinary_empty(class, proto)
+        }
+    }
+
     /// Opens a root frame holding a snapshot of all live VM roots.
     pub fn enter_roots(&mut self) -> usize {
         let base = self.heap.roots.push_frame();
@@ -650,14 +730,10 @@ impl Vm {
     }
 
     /// Remaining regex work units under the current fuel, or `u64::MAX` when unbounded.
+    /// Shared with the cached ASCII path so both use one exact unit-to-step conversion.
+    #[inline(always)]
     pub(crate) fn regex_work_budget(&self) -> u64 {
-        if self.fuel == u64::MAX {
-            u64::MAX
-        } else {
-            self.fuel
-                .saturating_mul(REGEX_WORK_PER_STEP)
-                .saturating_sub(self.regex_work_remainder)
-        }
+        regex_budget_of(self.fuel, self.regex_work_remainder)
     }
 
     /// Marks the fuel budget exhausted and returns the loop-limit error.
@@ -681,6 +757,24 @@ impl Vm {
             return Err(exception::fuel_error());
         }
         Ok(())
+    }
+
+    /// Charges `units` of native work inline without building a `JsError`.
+    /// Returns `false` on fuel exhaustion without mutating `fuel` or `work_remainder`.
+    #[inline(always)]
+    pub(crate) fn try_charge_work(&mut self, units: u32) -> bool {
+        let fuel = self.fuel;
+        if units == 0 || fuel == u64::MAX {
+            return true;
+        }
+        let total = self.work_remainder.wrapping_add(u64::from(units));
+        let steps = total / NATIVE_WORK_PER_STEP;
+        if fuel <= steps {
+            return false;
+        }
+        self.fuel = fuel - steps;
+        self.work_remainder = total & (NATIVE_WORK_PER_STEP - 1);
+        true
     }
 
     /// Spends one full step of back-edge fuel without touching `work_remainder`.
@@ -782,9 +876,7 @@ impl Vm {
     /// Returns the source URL of the innermost active frame's chunk.
     pub(crate) fn active_source_url(&self) -> Option<&str> {
         let frame = self.frames.last()?;
-        self.chunks
-            .get(frame.chunk())
-            .and_then(|chunk| chunk.source_url.as_deref())
+        self.chunk_source_url(frame.chunk())
     }
 
     /// Returns the register base of the top frame.

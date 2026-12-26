@@ -186,3 +186,22 @@ fn a_parent_from_another_script_keeps_its_private_members() {
     let child = "class B extends A { last; constructor() { super() } } String(new B().n)";
     assert_eq!(engine.eval_script(child).expect("child"), "1");
 }
+
+#[test]
+fn atom_key_const_ascii_non_ascii_and_surrogate_roundtrip() {
+    let source = r#"
+        class K {
+          getWorldMatrix() { return 1; }
+          café() { return 2; }
+          "\uD800"() { return 3; }
+        }
+        const k = new K();
+        const tag = "getWorldMatrix";
+        [k[tag](), k.café(), k["\uD800"](), k.café.name,
+         k["\uD800"].name.charCodeAt(0)].join(",")
+    "#;
+    assert_eq!(
+        crate::eval_fresh(source).expect("atom key constants"),
+        "1,2,3,café,55296"
+    );
+}

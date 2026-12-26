@@ -82,6 +82,47 @@ fn parse_int_shortcut_matches_v8_and_builtin() {
 }
 
 #[test]
+fn parse_int_u32_fast_path_and_radices_match_v8() {
+    let script = r#"(() => {
+        const rads = [];
+        for (let r = 2; r <= 36; r++) rads.push(parseInt("10", r) === r);
+        return [
+            rads.every(Boolean),
+            parseInt("zz", 36),
+            parseInt("101", 2),
+            parseInt("0", 0),
+            parseInt("9", 10),
+            String(parseInt("a", 10)),
+            String(parseInt(" ", 10)),
+            parseInt("09", 0),
+            parseInt("999999999", 10),
+            parseInt("1000000000", 10),
+            parseInt("2147483647", 10),
+            parseInt("2147483648", 10),
+        ].join("|");
+    })()"#;
+    assert_eq!(
+        eval_fresh(script).expect("parseInt radices"),
+        "true|1295|5|0|9|NaN|NaN|9|999999999|1000000000|2147483647|2147483648",
+    );
+    if !cfg!(feature = "gc_zeal") {
+        let mut engine = Engine::new().expect("engine");
+        let before = total(Event::BuiltinCall);
+        let out = engine
+            .eval_script(
+                "(function() { let s = 0; \
+                 for (let i = 0; i < 16; i++) { \
+                   s += parseInt('42', 10) + parseInt('999999999') \
+                        + parseInt('7', 10) + parseInt('0x1f') + parseInt('zz', 36); \
+                 } return s; })()",
+            )
+            .expect("shortcut loop");
+        assert_eq!(out, "16000021984");
+        assert_eq!(total(Event::BuiltinCall) - before, 0);
+    }
+}
+
+#[test]
 fn number_call_shortcut_matches_v8_and_builtin() {
     let script = r#"(() => {
         const tag = (v) => (Object.is(v, -0) ? "-0" : String(v));
@@ -802,6 +843,148 @@ fn shortcut_hint_dispatch_and_forward_call_fallbacks() {
         engine.eval_script("spin(4)").expect("warm");
         let before = total(Event::BuiltinCall);
         assert_eq!(engine.eval_script("spin(8)").expect("spin"), "1273");
+        assert_eq!(total(Event::BuiltinCall), before);
+    }
+}
+
+#[test]
+fn fn_call_multi_arg_apply_and_bound_methods_in_loop() {
+    let script = r#"(() => {
+        const box = { base: 100 };
+        function sum(a, b, c, d, e, f, g, h, i) {
+            const base = this && this.base ? this.base : 0;
+            return base + (a || 0) + (b || 0) + (c || 0) + (d || 0)
+                + (e || 0) + (f || 0) + (g || 0) + (h || 0) + (i || 0);
+        }
+        function strictThis(a, b) {
+            "use strict";
+            return [this === null, a, b].join(",");
+        }
+        function sloppyPrim() {
+            return typeof this + ":" + this;
+        }
+        const hasOwnProperty = Object.prototype.hasOwnProperty;
+        const bf = (function (a, b) {
+            return this.base + a + b;
+        }).bind({ base: 100 }, 7);
+        const arr9 = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+        const arrayLike = { length: 2, 0: 3, 1: 4 };
+        const sparse = [1, , 3];
+        const obj = {
+            base: 999,
+            b0: (function (a) { return this.base + a; }).bind(box),
+            b1: (function (a, b) { return this.base + a + b; }).bind(box, 10),
+            b2: (function (a, b, c) {
+                return this.base + a + b + c;
+            }).bind(box, 10, 20),
+            bn: (function (a) { return this === box && a === "x"; }).bind(box),
+        };
+        let loop = 0;
+        for (let i = 0; i < 4; i++) {
+            loop += sum.call(box, 1, 2, 3) + sum.apply(box, [4, 5]) + obj.b0(6);
+        }
+        return [
+            sum.call(),
+            sum.call(box),
+            sum.call(box, 1),
+            sum.call(box, 1, 2),
+            sum.call(box, 1, 2, 3),
+            sum.call(box, 1, 2, 3, 4, 5, 6, 7),
+            sum.call(box, 1, 2, 3, 4, 5, 6, 7, 8),
+            strictThis.call(null, 2, 3),
+            sloppyPrim.call(5),
+            hasOwnProperty.call({ a: 1 }, "a"),
+            bf.call({ base: 999 }, 8),
+            sum.apply(),
+            sum.apply(box),
+            sum.apply(box, null),
+            sum.apply(box, undefined),
+            sum.apply(box, []),
+            sum.apply(box, [1]),
+            sum.apply(box, [1, 2]),
+            sum.apply(box, [1, 2, 3, 4]),
+            sum.apply(box, [1.5, 2.5]),
+            sum.apply(box, arr9),
+            sum.apply(box, arrayLike),
+            sum.apply(box, sparse),
+            Math.max.apply(null, [3, 9, 2]),
+            obj.b0(5),
+            obj.b1(5),
+            obj.b2(5),
+            obj.bn("x"),
+            loop,
+        ].join("|");
+    })()"#;
+    assert_eq!(
+        eval_fresh(script).expect("call apply bound"),
+        "0|100|101|103|106|128|136|true,2,3|object:5|true|115|0|100|100|100|100|\
+         101|103|110|104|145|107|104|9|105|115|135|true|1284"
+    );
+    if !cfg!(feature = "gc_zeal") {
+        let mut engine = Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "var box = { base: 100 };
+                 function add3(a, b, c) { return this.base + a + b + (c || 0); }
+                 var obj = { base: 999, b0: add3.bind(box) };
+                 function spin(n) {
+                     var s = 0;
+                     for (var i = 0; i < n; i++) {
+                         s += add3.call(box, 1, 2, 3)
+                             + add3.apply(box, [4, 5]) + obj.b0(6, 7);
+                     }
+                     return s;
+                 }",
+            )
+            .expect("setup");
+        engine.eval_script("spin(4)").expect("warm");
+        let before = total(Event::SlowCall);
+        assert_eq!(engine.eval_script("spin(8)").expect("spin"), "2624");
+        assert_eq!(total(Event::SlowCall), before);
+    }
+}
+
+#[test]
+fn bigint_call_shortcut_matches_v8_and_skips_builtin_call() {
+    let script = r#"(() => {
+        const err = (f) => {
+            try { const v = f(); return typeof v + ":" + String(v); }
+            catch (e) { return e.name; }
+        };
+        return [
+            err(() => BigInt(0)), err(() => BigInt(-0)),
+            err(() => BigInt(1)), err(() => BigInt(-1)),
+            err(() => BigInt(255)), err(() => BigInt(2147483647)),
+            err(() => BigInt(-2147483648)), err(() => BigInt(2147483648)),
+            err(() => BigInt(42n)), err(() => BigInt(-99999999999999999999n)),
+            err(() => BigInt(true)), err(() => BigInt(false)),
+            err(() => BigInt("123")), err(() => BigInt("0xff")),
+            err(() => BigInt({ valueOf() { return 7; } })), err(() => BigInt(1, 2)),
+            err(() => BigInt()), err(() => BigInt(undefined)),
+            err(() => BigInt(null)), err(() => BigInt(1.5)),
+            err(() => BigInt(NaN)), err(() => BigInt(Infinity)),
+            err(() => BigInt(Symbol())), err(() => new BigInt(1)),
+            err(() => BigInt.call(null, 42)),
+        ].join("|");
+    })()"#;
+    assert_eq!(
+        eval_fresh(script).expect("BigInt"),
+        "bigint:0|bigint:0|bigint:1|bigint:-1|bigint:255|bigint:2147483647|\
+         bigint:-2147483648|bigint:2147483648|bigint:42|bigint:-99999999999999999999|\
+         bigint:1|bigint:0|bigint:123|bigint:255|bigint:7|bigint:1|TypeError|TypeError|\
+         TypeError|RangeError|RangeError|RangeError|TypeError|TypeError|bigint:42"
+    );
+    if !cfg!(feature = "gc_zeal") {
+        let mut engine = Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "function spin(n) { let s = 0n; for (let i = 0; i < n; i++) \
+                 s += BigInt(i) + BigInt(true) + BigInt(1n); return s === 44n; }",
+            )
+            .expect("setup");
+        assert_eq!(engine.eval_script("spin(4)").expect("warm"), "false");
+        let before = total(Event::BuiltinCall);
+        assert_eq!(engine.eval_script("spin(8)").expect("spin"), "true");
         assert_eq!(total(Event::BuiltinCall), before);
     }
 }

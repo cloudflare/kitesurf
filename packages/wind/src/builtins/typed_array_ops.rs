@@ -199,7 +199,7 @@ pub(super) fn element_from_bits(kind: TypedArrayKind, raw: u64) -> TypedElement 
     TypedElement::Number(number)
 }
 
-pub(super) fn number_bits(kind: TypedArrayKind, value: f64) -> Res<u64> {
+pub(crate) fn number_bits(kind: TypedArrayKind, value: f64) -> Res<u64> {
     Ok(match kind {
         TypedArrayKind::Int8 | TypedArrayKind::Uint8 => u64::from(to_int32(value) as u8),
         TypedArrayKind::Uint8Clamped => u64::from(to_uint8_clamp(value)),
@@ -298,19 +298,21 @@ pub fn fill(buffer: &mut Buf, view: &View, start: u32, end: u32, value: TypedEle
     }
     let size = kind.elem_size() as usize;
     let raw = element_to_bits(kind, value)?;
-    let mut encoded = [0u8; 8];
-    write_le(&mut encoded[..size], raw);
-    let begin = offset + start * size;
-    let finish = offset + end * size;
     let bytes = buffer.owned_mut().ok_or_else(|| type_error(OOB))?;
-    if size == 1 {
-        bytes[begin..finish].fill(encoded[0]);
-        return Ok(());
-    }
-    for chunk in bytes[begin..finish].chunks_exact_mut(size) {
-        chunk.copy_from_slice(&encoded[..size]);
+    let span = &mut bytes[offset + start * size..offset + end * size];
+    match size {
+        1 => span.fill(raw as u8),
+        2 => fill_chunks(span, (raw as u16).to_le_bytes()),
+        4 => fill_chunks(span, (raw as u32).to_le_bytes()),
+        _ => fill_chunks(span, raw.to_le_bytes()),
     }
     Ok(())
+}
+
+fn fill_chunks<const N: usize>(span: &mut [u8], chunk: [u8; N]) {
+    for slot in span.chunks_exact_mut(N) {
+        slot.copy_from_slice(&chunk);
+    }
 }
 
 /// Copies `count` elements like `memmove`, rejecting out-of-range spans.

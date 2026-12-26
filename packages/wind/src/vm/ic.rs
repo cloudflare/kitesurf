@@ -7,11 +7,12 @@
 use crate::atom::Atom;
 use crate::compiler::bytecode::{IcKind, InlineCache, PicEntry, PicTable};
 use crate::heap::{FLAG_CLEAN, FLAG_EXTENSIBLE, FLAG_IS_PROTO, ObjectKind};
-use crate::value::{ChunkId, ElementsId, ObjectId, OverflowId, ShapeId, Value};
+use crate::value::{ElementsId, ObjectId, OverflowId, ShapeId, Value};
 
 use super::property::write_own_slot;
-use super::{OpResult, Vm};
+use super::Vm;
 
+mod accessors;
 mod index_cache;
 mod proto_cache;
 mod typed_length;
@@ -22,13 +23,22 @@ mod length_tests;
 #[cfg(test)]
 mod tests;
 
+use accessors::{eval_accessor_fast, eval_own_pic, eval_proto_pic};
+pub(crate) use accessors::{
+    Entered, OWN_ACCESSOR_PAIR_BIT, PicGetAccessor, PicSetAccessor, cached_getter, cached_setter,
+    pic_accessor_slot, pic_get_accessor, pic_set_accessor, probe_shape_getter, record_shape_getter,
+    store_accessor_slot,
+};
 pub(crate) use index_cache::{inherits_no_index, inherits_no_index_at, inherits_no_index_push};
-use proto_cache::Accessor;
+pub(super) use proto_cache::NO_HOLDER;
+#[cfg(test)]
+pub(crate) use proto_cache::getter_at;
 pub(crate) use proto_cache::{
     FastTarget, Found, GETTER_SLOTS, ProtoCache, accessor as proto_accessor, accessor_target_at,
     accessor_target_ordinary, answered_by_kind, describe, fast_native_index, find, inherited,
-    is_absent_in_shape, lookup, note_getter_miss, place, probe_ordinary_getter_set, probe_place,
-    record_accessor, record_native_getter, record_native_setter, setter_at, watch,
+    is_absent_in_shape, lookup, note_getter_miss, place, place_inline, probe_has_on_proto,
+    probe_or_search, probe_ordinary_getter_set, probe_place, record_accessor, record_native_getter,
+    record_native_setter, setter_at, watch,
 };
 pub(super) use typed_length::{fast_native_getter_tag, typed_length_fill};
 use typed_length::{pic_typed_length, view_elsewhere};
@@ -198,7 +208,7 @@ pub(crate) fn fast_pic_set(
                 }
                 return true;
             }
-            kind if kind == IcKind::Accessor as u32 => {}
+            kind if kind == IcKind::Accessor as u32 || kind == IcKind::OwnAccessor as u32 => {}
             _ => {
                 let outside = InlineCache::with_fields(
                     atom,
@@ -301,7 +311,7 @@ fn can_transition_other(vm: &Vm, kind: ObjectKind, flags: u16, atom: Atom) -> bo
 }
 
 #[inline]
-pub(super) fn may_add(vm: &mut Vm, proto: Option<ObjectId>, atom: crate::atom::Atom) -> bool {
+pub(crate) fn may_add(vm: &mut Vm, proto: Option<ObjectId>, atom: crate::atom::Atom) -> bool {
     match proto {
         Some(proto) => proto_cache::inherited_allows_addition(vm, proto, atom),
         None => true,
@@ -674,6 +684,29 @@ fn view_pic_rest(
                     return value;
                 }
             }
+            kind if kind == IcKind::OwnAccessor as u32 => {
+                return eval_own_pic(
+                    vm,
+                    cells,
+                    shape_word,
+                    word3,
+                    atom,
+                    id,
+                    table.slot_or_target[index],
+                    aux & OWN_ACCESSOR_PAIR_BIT != 0,
+                );
+            }
+            kind if kind == IcKind::Accessor as u32 && aux > 0xFF => {
+                return eval_proto_pic(
+                    vm,
+                    cells,
+                    shape_word,
+                    word3,
+                    atom,
+                    id,
+                    table.slot_or_target[index],
+                );
+            }
             kind if kind == IcKind::Accessor as u32 && shape != ShapeId::DICT.0 => {
                 return Value::EMPTY;
             }
@@ -683,37 +716,46 @@ fn view_pic_rest(
     Value::EMPTY
 }
 
-/// Resolves a cached property hit without touching the chunk IC slot.
 #[inline(always)]
-pub(crate) fn fast_get_other(
+fn fast_get_object_rest(
     vm: &mut Vm,
     view: RawView,
     cache: &InlineCache,
     slot_aux: u64,
+    kind: u32,
+    id: ObjectId,
+) -> Value {
+    if is_own(kind) {
+        return view_own_id(vm, view.cells, cache.shape, slot_aux, id);
+    }
+    if kind == IcKind::ArrayLength as u32 {
+        return view_array_length(view.cells, vm, cache, id);
+    }
+    if kind == IcKind::Polymorphic as u32 {
+        return view_pic_get(view, vm, cache, (slot_aux >> 32) as u32, id);
+    }
+    match kind {
+        k if k == IcKind::Dictionary as u32 => view_dictionary(vm, view.cells, cache.atom, id),
+        k if k == IcKind::OwnAccessor as u32
+            || (k == IcKind::Accessor as u32 && (slot_aux as u32) > 0xFF) =>
+        {
+            eval_accessor_fast(vm, view.cells, cache, slot_aux, id)
+        }
+        k if k == IcKind::Megamorphic as u32 || k == IcKind::TypedLength as u32 => {
+            view_elsewhere(vm, view.cells, cache, slot_aux as u32, id)
+        }
+        _ => Value::EMPTY,
+    }
+}
+
+#[inline(always)]
+fn fast_get_primitive_rest(
+    vm: &mut Vm,
+    cache: &InlineCache,
+    slot_aux: u64,
+    kind: u32,
     obj: Value,
 ) -> Value {
-    let kind = (slot_aux as u32) & 0xFF;
-    if let Some(id) = obj.as_object() {
-        if kind == IcKind::ProtoConst as u32 {
-            return view_proto_get(view.cells, vm, cache, slot_aux, id);
-        }
-        if is_own(kind) {
-            return view_own_id(vm, view.cells, cache.shape, slot_aux, id);
-        }
-        if kind == IcKind::ArrayLength as u32 {
-            return view_array_length(view.cells, vm, cache, id);
-        }
-        if kind == IcKind::Polymorphic as u32 {
-            return view_pic_get(view, vm, cache, (slot_aux >> 32) as u32, id);
-        }
-        return match kind {
-            k if k == IcKind::Dictionary as u32 => view_dictionary(vm, view.cells, cache.atom, id),
-            k if k == IcKind::Megamorphic as u32 || k == IcKind::TypedLength as u32 => {
-                view_elsewhere(vm, view.cells, cache, slot_aux as u32, id)
-            }
-            _ => Value::EMPTY,
-        };
-    }
     let member_kind = if let Some(id) = obj.as_string() {
         if cache.atom == Atom::LENGTH && kind != IcKind::Uninitialized as u32 {
             return Value::from_u32(vm.heap.strings.len(id));
@@ -748,139 +790,114 @@ pub(crate) fn fast_get_other(
     }
 }
 
-/// What happened when the miss path tried to run a cached accessor in the current loop.
-#[derive(Clone, Copy)]
-#[allow(clippy::enum_variant_names)]
-pub(crate) enum Entered {
-    Entered,
-    Done(OpResult),
-    Absent,
-    Failed(Value),
-}
-
-/// Finds an `IcKind::Accessor` PIC slot in one pass using a single 64-bit shape+kind key.
-/// Unrolls the first three slots where polymorphic accessor sites almost always hit.
+/// Resolves a cached property hit without touching the chunk IC slot.
 #[inline(always)]
-pub(crate) fn pic_accessor_slot(pic_index: u32, shape: ShapeId) -> Option<u32> {
-    let table = super::dispatch_cold::active_chunk_body()
-        .pics
-        .get(pic_index as usize)?;
-    let want = u64::from(shape.0) | (u64::from(IcKind::Accessor as u32) << 32);
-    if table.shape_aux[0] == want {
-        return Some(table.slot_or_target[0]);
-    }
-    if table.shape_aux[1] == want {
-        return Some(table.slot_or_target[1]);
-    }
-    let s2 = table.shape_aux[2];
-    if s2 == want {
-        return Some(table.slot_or_target[2]);
-    }
-    if s2 == PicEntry::EMPTY_SHAPE_AUX {
-        return None;
-    }
-    for index in 3..table.shape_aux.len() {
-        let sa = table.shape_aux[index];
-        if sa == want {
-            return Some(table.slot_or_target[index]);
-        }
-        if sa == PicEntry::EMPTY_SHAPE_AUX {
-            break;
-        }
-    }
-    None
-}
-
-pub(crate) fn store_accessor_slot(
+pub(crate) fn fast_get_other(
     vm: &mut Vm,
-    chunk: ChunkId,
-    ic_index: usize,
-    cache: InlineCache,
-    shape: ShapeId,
-    slot: u32,
-) {
-    let Some(body) = vm
-        .chunks
-        .get_mut(chunk)
-        .and_then(|entry| entry.as_resident_mut())
-    else {
-        return;
-    };
-    if cache.aux() == IcKind::Accessor as u32 {
-        if let Some(ic) = body.ics.get_mut(ic_index) {
-            ic.set_slot_or_pic(slot);
+    view: RawView,
+    cache: &InlineCache,
+    slot_aux: u64,
+    obj: Value,
+) -> Value {
+    let kind = (slot_aux as u32) & 0xFF;
+    if let Some(id) = obj.as_object() {
+        if kind == IcKind::ProtoConst as u32 {
+            return view_proto_get(view.cells, vm, cache, slot_aux, id);
         }
-        return;
+        return fast_get_object_rest(vm, view, cache, slot_aux, kind, id);
     }
-    if cache.aux() != IcKind::Polymorphic as u32 {
-        return;
-    }
-    let Some(table) = body.pics.get_mut(cache.slot_or_pic() as usize) else {
-        return;
-    };
-    let len = table.len();
-    let found = table.shape_aux[..len].iter().position(|&shape_aux| {
-        let aux = (shape_aux >> 32) as u32;
-        ShapeId(shape_aux as u32) == shape && aux & 0xFF == IcKind::Accessor as u32
-    });
-    if let Some(index) = found {
-        table.slot_or_target[index] = slot;
+    fast_get_primitive_rest(vm, cache, slot_aux, kind, obj)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum MethodHit {
+    Direct(Value, u32),
+    Callee(Value),
+    Miss,
+}
+
+impl MethodHit {
+    #[inline(always)]
+    fn from_value(value: Value) -> Self {
+        if value.is_empty() {
+            Self::Miss
+        } else {
+            Self::Callee(value)
+        }
     }
 }
 
-/// Whether a polymorphic site holds an accessor entry for `shape`.
-#[inline(never)]
-fn pic_promises_accessor(vm: &Vm, cache: InlineCache, shape: ShapeId) -> bool {
-    let Some(chunk) = vm.frames.last().map(|frame| frame.chunk()) else {
-        return false;
-    };
-    let Some(body) = vm.chunks.get(chunk).and_then(|entry| entry.as_resident()) else {
-        return false;
-    };
-    let Some(table) = body.pics.get(cache.slot_or_pic() as usize) else {
-        return false;
-    };
-    let len = table.len();
-    table.shape_aux[..len].iter().any(|&shape_aux| {
-        let aux = (shape_aux >> 32) as u32;
-        ShapeId(shape_aux as u32) == shape && aux & 0xFF == IcKind::Accessor as u32
-    })
-}
-
-/// Returns the accessor that `cache` promises for objects like this one. The chunk of the
-/// running frame has to own the cache, because that is where its table is.
-fn cached_accessor(vm: &mut Vm, cache: InlineCache, object: Value) -> Option<Accessor> {
-    debug_assert!(may_have_accessor(cache.aux()));
-    let kind = cache.aux() & 0xFF;
-    let id = object.as_object()?;
-    let shape = vm.heap.shape_of(id);
-    let expected = if kind == IcKind::Accessor as u32 {
-        cache.shape == shape
-    } else if kind == IcKind::Megamorphic as u32 {
-        cache.aux_meta() != 0
+#[inline(always)]
+pub(crate) fn fast_method_get(
+    vm: &mut Vm,
+    view: RawView,
+    cache: &InlineCache,
+    slot_aux: u64,
+    obj: Value,
+) -> MethodHit {
+    let kind = (slot_aux as u32) & 0xFF;
+    if let Some(id) = obj.as_object() {
+        if kind == IcKind::ProtoConst as u32 {
+            return MethodHit::from_value(view_proto_get(view.cells, vm, cache, slot_aux, id));
+        }
+        if kind == IcKind::ProtoShortcut as u32 {
+            let word0 = header_word(view.cells, id, 0);
+            let expected = u64::from(cache.shape.0) | (((slot_aux >> 16) & 0xFFFF) << 32);
+            if word0 == expected && vm.heap.shapes.proto_write_epoch() == (slot_aux >> 32) as u32 {
+                return MethodHit::Direct(Value::EMPTY, ((slot_aux >> 8) & 0xFF) as u32);
+            }
+            return MethodHit::Miss;
+        }
+        if kind == IcKind::OwnShortcut as u32 {
+            if id.raw() == cache.shape.0
+                && vm.heap.shapes.proto_write_epoch() == (slot_aux >> 32) as u32
+            {
+                return MethodHit::Direct(Value::EMPTY, ((slot_aux >> 8) & 0xFF) as u32);
+            }
+            return MethodHit::Miss;
+        }
+        return MethodHit::from_value(fast_get_object_rest(vm, view, cache, slot_aux, kind, id));
+    }
+    let member_kind = if let Some(id) = obj.as_string() {
+        if cache.atom == Atom::LENGTH && kind != IcKind::Uninitialized as u32 {
+            return MethodHit::Callee(Value::from_u32(vm.heap.strings.len(id)));
+        }
+        IcKind::StringMember as u32
+    } else if obj.is_number() {
+        IcKind::NumberMember as u32
     } else {
-        pic_promises_accessor(vm, cache, shape)
+        return MethodHit::Miss;
     };
-    if !expected {
-        return None;
+    if kind == member_kind && slot_aux as u32 > 0xFF {
+        if vm.heap.shapes.global_proto_epoch() as u32 != cache.shape.0 {
+            return MethodHit::Miss;
+        }
+        let Some(id) = ObjectId::from_raw((slot_aux >> 32) as u32) else {
+            return MethodHit::Miss;
+        };
+        let callee = Value::from_object(id);
+        let sc = ((slot_aux >> 16) & 0xFF) as u32;
+        return if sc >= 2 {
+            MethodHit::Direct(callee, sc)
+        } else {
+            MethodHit::Callee(callee)
+        };
     }
-    // `caller` and `arguments` of all functions share one function that throws, as getter and as
-    // setter. The general path knows the functions for which it has to answer instead.
-    proto_cache::accessor(vm, id, cache.atom, kind == IcKind::Megamorphic as u32)
-        .filter(|found| found.getter.to_bits() != found.setter.to_bits())
-}
-
-pub(crate) fn cached_getter(vm: &mut Vm, cache: InlineCache, object: Value) -> Option<Value> {
-    cached_accessor(vm, cache, object).map(|accessor| accessor.getter)
-}
-
-/// An assignment to the global object can also change a binding outside of it. The general path
-/// takes care of that, so it keeps all assignments to that object.
-pub(crate) fn cached_setter(vm: &mut Vm, cache: InlineCache, object: Value) -> Option<Value> {
-    if object.as_object() == vm.global_object {
-        return None;
+    let start = if member_kind == IcKind::StringMember as u32 {
+        vm.intrinsics.string_proto
+    } else {
+        vm.intrinsics.number_proto
+    };
+    let Some(start) = start else {
+        return MethodHit::Miss;
+    };
+    let inherited = kind == member_kind
+        || (kind != IcKind::Uninitialized as u32 && !answered_by_kind(vm, cache.atom));
+    if inherited {
+        MethodHit::from_value(proto_cache::inherited(vm, start, cache.atom))
+    } else {
+        MethodHit::Miss
     }
-    cached_accessor(vm, cache, object).map(|accessor| accessor.setter)
 }
 
 #[inline(always)]

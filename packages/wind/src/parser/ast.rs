@@ -8,8 +8,11 @@ use crate::atom::Atom;
 use crate::error::Span;
 
 mod arena;
+mod strings;
 pub mod visit;
-pub use arena::{ArenaMark, AstArena, StringPool};
+pub use arena::{ArenaMark, AstArena};
+pub use strings::StringPool;
+pub(crate) use strings::PoolStr;
 
 /// Index of an expression node in `AstArena::exprs`.
 #[repr(transparent)]
@@ -150,6 +153,7 @@ pub enum ExprKind {
     Array {
         elems: Range,
     },
+    ConstArray(u32),
     Object {
         props: Range,
     },
@@ -560,6 +564,11 @@ impl LazyBits {
     pub const YIELD_RESERVED: u16 = 1 << 8;
     pub const IN_FUNCTION: u16 = 1 << 9;
     pub const IS_MODULE: u16 = 1 << 10;
+    /// Body was zero-AST preparsed and must be compiled lazily from source.
+    pub const PREPARSED: u16 = 1 << 11;
+    /// Top-level preparsed function whose body skipped free-reference collection.
+    /// `make_lazy_stub` derives any visible script/eval bindings directly from parent scopes.
+    pub const NO_REFS: u16 = 1 << 12;
 
     /// Returns `true` when `flag` is set.
     pub const fn has(self, flag: u16) -> bool {
@@ -586,8 +595,8 @@ pub enum FunctionKind {
 pub struct FunctionAst {
     pub name: Option<Atom>,
     pub params: Range,
-    pub body: Range,
-    pub expr_body: ExprId,
+    pub(in crate::parser) body: Range,
+    pub(in crate::parser) expr_body: ExprId,
     pub strict: bool,
     pub is_async: bool,
     pub is_generator: bool,
@@ -602,6 +611,43 @@ pub struct FunctionAst {
     pub has_var: bool,
     pub lazy: LazyBits,
     pub free_refs: Range,
+}
+
+/// Parsed body of a function, or its preparsed free-reference summary when skipped.
+/// Forces callers outside the parser to handle preparsed functions explicitly.
+#[derive(Debug, Clone, Copy)]
+pub enum FunctionBody<'a> {
+    Stmts {
+        range: Range,
+        stmts: &'a [StmtId],
+    },
+    Expr(ExprId),
+    Preparsed {
+        free_refs: &'a [Atom],
+        no_refs: bool,
+    },
+}
+
+impl FunctionAst {
+    /// Returns the parsed statements or expression, or the preparsed summary if skipped.
+    /// Compiler passes use this instead of reading `body` directly so skips are never silent.
+    #[inline]
+    pub fn body<'a>(&self, arena: &'a AstArena) -> FunctionBody<'a> {
+        if self.lazy.has(LazyBits::PREPARSED) {
+            return FunctionBody::Preparsed {
+                free_refs: arena.names(self.free_refs),
+                no_refs: self.lazy.has(LazyBits::NO_REFS),
+            };
+        }
+        if !self.expr_body.is_none() {
+            FunctionBody::Expr(self.expr_body)
+        } else {
+            FunctionBody::Stmts {
+                range: self.body,
+                stmts: arena.stmt_items(self.body),
+            }
+        }
+    }
 }
 
 /// Class node stored in the arena.

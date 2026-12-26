@@ -331,10 +331,7 @@ impl Parser<'_> {
     fn parse_module_item(&mut self) -> Result<ModuleItemId, JsError> {
         if self.at_kw(Kw::Import) {
             let next = self.peek()?;
-            let is_expression = matches!(
-                next.kind,
-                TokenKind::Punct(Punct::LParen) | TokenKind::Punct(Punct::Dot)
-            );
+            let is_expression = matches!(next.kind, Punct::LParen | Punct::Dot);
             if !is_expression {
                 let global = self.parse_import_declaration()?;
                 return Ok(self.arena.push_module_item(ModuleItem::Import(global)));
@@ -363,8 +360,7 @@ impl Parser<'_> {
                 span: Span::new(start, self.prev_end),
             });
         }
-        let deferred = self.at_contextual("defer")
-            && matches!(self.peek()?.kind, TokenKind::Punct(Punct::Star));
+        let deferred = self.at_contextual("defer") && matches!(self.peek()?.kind, Punct::Star);
         if deferred {
             if !self.proposals {
                 return Err(JsError::syntax(
@@ -471,7 +467,7 @@ impl Parser<'_> {
     }
 
     fn parse_import_attributes(&mut self) -> Result<Range, JsError> {
-        if !self.at_kw(Kw::With) || !matches!(self.peek()?.kind, TokenKind::Punct(Punct::LBrace)) {
+        if !self.at_kw(Kw::With) || !matches!(self.peek()?.kind, Punct::LBrace) {
             return Ok(Range::EMPTY);
         }
         self.bump()?;
@@ -507,7 +503,7 @@ impl Parser<'_> {
         match token.kind {
             TokenKind::String => {
                 let (id, span) = self.parse_string_token()?;
-                if !is_well_formed_utf16(self.arena.strings.units(id)) {
+                if !self.arena.strings.is_well_formed(id) {
                     return Err(JsError::syntax(
                         "String export name must be well-formed Unicode",
                         span,
@@ -515,12 +511,13 @@ impl Parser<'_> {
                 }
                 Ok((ModuleExportName::String(id), span, false))
             }
-            TokenKind::Ident { has_escape } => {
+            k @ (TokenKind::Ident | TokenKind::IdentEsc) => {
+                let has_escape = k == TokenKind::IdentEsc;
                 self.bump()?;
                 let atom = self.intern_ident_span(token.span, has_escape)?;
                 Ok((ModuleExportName::Ident(atom), token.span, true))
             }
-            TokenKind::Keyword(_) => {
+            k if k.is_keyword() => {
                 self.bump()?;
                 let atom = self.atoms.intern(self.slice(token.span));
                 Ok((ModuleExportName::Ident(atom), token.span, false))
@@ -533,7 +530,7 @@ impl Parser<'_> {
         match (left, right) {
             (ModuleExportName::Ident(a), ModuleExportName::Ident(b)) => a == b,
             (ModuleExportName::String(a), ModuleExportName::String(b)) => {
-                self.arena.strings.units(a) == self.arena.strings.units(b)
+                self.arena.strings.eq_str(a, b)
             }
             _ => false,
         }
@@ -542,14 +539,14 @@ impl Parser<'_> {
     fn parse_export_declaration(&mut self) -> Result<ExportDecl, JsError> {
         self.expect_kw(Kw::Export)?;
         match self.cur.kind {
-            TokenKind::Keyword(Kw::Default) => self.parse_export_default(),
-            TokenKind::Punct(Punct::Star) => self.parse_export_all(),
-            TokenKind::Punct(Punct::LBrace) => self.parse_export_named(),
-            TokenKind::Keyword(Kw::Var | Kw::Const | Kw::Function | Kw::Class) => {
+            Kw::Default => self.parse_export_default(),
+            Punct::Star => self.parse_export_all(),
+            Punct::LBrace => self.parse_export_named(),
+            Kw::Var | Kw::Const | Kw::Function | Kw::Class => {
                 let stmt = self.parse_exported_declaration()?;
                 Ok(ExportDecl::Declaration(stmt))
             }
-            TokenKind::Ident { .. } => {
+            TokenKind::Ident | TokenKind::IdentEsc => {
                 let stmt = self.parse_exported_declaration()?;
                 Ok(ExportDecl::Declaration(stmt))
             }
@@ -563,21 +560,17 @@ impl Parser<'_> {
     fn parse_exported_declaration(&mut self) -> Result<StmtId, JsError> {
         let start = self.cur.span.start;
         match self.cur.kind {
-            TokenKind::Keyword(Kw::Var) => self.parse_var_statement(super::ast::VarKind::Var),
-            TokenKind::Keyword(Kw::Const) => self.parse_var_statement(super::ast::VarKind::Const),
-            TokenKind::Keyword(Kw::Function) => {
-                self.parse_function_declaration(start, false, false)
-            }
-            TokenKind::Keyword(Kw::Class) => self.parse_class_declaration_statement(),
-            TokenKind::Ident { .. } => {
+            Kw::Var => self.parse_var_statement(super::ast::VarKind::Var),
+            Kw::Const => self.parse_var_statement(super::ast::VarKind::Const),
+            Kw::Function => self.parse_function_declaration(start, false, false),
+            Kw::Class => self.parse_class_declaration_statement(),
+            TokenKind::Ident | TokenKind::IdentEsc => {
                 if self.at_contextual("let") && self.let_starts_declaration()? {
                     return self.parse_var_statement(super::ast::VarKind::Let);
                 }
                 if self.at_contextual("async") {
                     let next = self.peek()?;
-                    if matches!(next.kind, TokenKind::Keyword(Kw::Function))
-                        && !next.line_terminator_before
-                    {
+                    if matches!(next.kind, Kw::Function) && !next.line_terminator_before {
                         return self.parse_function_declaration(start, true, false);
                     }
                 }
@@ -607,8 +600,7 @@ impl Parser<'_> {
         }
         if self.at_contextual("async") {
             let next = self.peek()?;
-            if matches!(next.kind, TokenKind::Keyword(Kw::Function)) && !next.line_terminator_before
-            {
+            if matches!(next.kind, Kw::Function) && !next.line_terminator_before {
                 let start = self.cur.span.start;
                 self.bump()?;
                 let (func, _) = self.parse_function_after_keyword(
@@ -702,28 +694,6 @@ impl Parser<'_> {
         }
         self.bump()
     }
-}
-
-fn is_well_formed_utf16(units: &[u16]) -> bool {
-    let mut index = 0;
-    while index < units.len() {
-        let unit = units[index];
-        if (0xD800..=0xDBFF).contains(&unit) {
-            let Some(&next) = units.get(index + 1) else {
-                return false;
-            };
-            if !(0xDC00..=0xDFFF).contains(&next) {
-                return false;
-            }
-            index += 2;
-            continue;
-        }
-        if (0xDC00..=0xDFFF).contains(&unit) {
-            return false;
-        }
-        index += 1;
-    }
-    true
 }
 
 #[cfg(test)]

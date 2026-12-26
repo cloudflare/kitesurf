@@ -45,7 +45,7 @@ pub(crate) struct FuncBuf {
 pub(crate) fn take_buf(ctx: &mut FuncCtx) -> FuncBuf {
     let buf = FuncBuf {
         code: core::mem::take(&mut ctx.code),
-        spans: core::mem::take(&mut ctx.spans),
+        spans: ctx.spans.unpack(),
         labels: core::mem::take(&mut ctx.labels),
         fixups: core::mem::take(&mut ctx.fixups),
         handlers_pending: core::mem::take(&mut ctx.handlers_pending),
@@ -79,7 +79,7 @@ pub(crate) fn take_buf(ctx: &mut FuncCtx) -> FuncBuf {
 pub(crate) fn take_prologue_buf(ctx: &mut FuncCtx) -> FuncBuf {
     FuncBuf {
         code: core::mem::take(&mut ctx.code),
-        spans: core::mem::take(&mut ctx.spans),
+        spans: ctx.spans.unpack(),
         labels: core::mem::take(&mut ctx.labels),
         fixups: core::mem::take(&mut ctx.fixups),
         handlers_pending: core::mem::take(&mut ctx.handlers_pending),
@@ -106,29 +106,6 @@ pub(crate) fn finish_body_buf(ctx: &mut FuncCtx, base_depth: usize) -> FuncBuf {
     let mut buf = take_buf(ctx);
     buf.base_depth = base_depth;
     buf
-}
-
-/// Puts a buffer back into a `FuncCtx` whose tables are already in place.
-pub(crate) fn put_buf(ctx: &mut FuncCtx, buf: FuncBuf) {
-    ctx.code = buf.code;
-    ctx.spans = buf.spans;
-    ctx.labels = buf.labels;
-    ctx.fixups = buf.fixups;
-    ctx.handlers_pending = buf.handlers_pending;
-    ctx.yield_cleanups = buf.yield_cleanups;
-    ctx.break_stack = buf.break_stack;
-    ctx.break_depths = buf.break_depths;
-    ctx.body_label = buf.body_label;
-    ctx.last_op = buf.last_op;
-    ctx.last_label = buf.last_label;
-    ctx.scopes = buf.scopes;
-    ctx.func_scope = buf.func_scope;
-    ctx.locals_next = buf.locals_next;
-    ctx.wide_locals_next = buf.wide_locals_next;
-    ctx.temp_live = buf.temp_live;
-    ctx.max_regs = buf.max_regs;
-    ctx.capture_events = buf.capture_events;
-    ctx.steps_before_jump = buf.steps_before_jump;
 }
 
 /// Reports why two segments cannot be merged.
@@ -258,7 +235,7 @@ fn prologue_owner(prologue: &FuncBuf) -> Option<usize> {
     let mut bindings = prologue
         .scopes
         .iter()
-        .flat_map(|frame| frame.bindings.iter());
+        .flat_map(|frame| frame.owned_bindings().iter());
     bindings.next().map(|binding| binding.owner)
 }
 
@@ -306,9 +283,7 @@ pub(crate) fn merge_prologue_and_body(mut prologue: FuncBuf, mut body: FuncBuf) 
     body.scopes.drain(..body.base_depth);
     if let Some(owner) = owner {
         for frame in &mut body.scopes {
-            for binding in &mut frame.bindings {
-                binding.owner = owner;
-            }
+            frame.set_owner(owner);
         }
     }
     let last = prologue.code.last().copied().map(decode_op);

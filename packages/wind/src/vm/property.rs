@@ -10,10 +10,13 @@ use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 use super::Vm;
-mod array_set_length;
+pub(super) mod array_set_length;
 pub(super) mod spread;
 mod store;
-pub(crate) use store::{add_computed, add_property, change_attributes, close_gap, store_in_shape};
+pub(crate) use store::{
+    add_computed, add_property, alloc_accessor_pair, change_attributes, close_gap,
+    pack_accessor_pair, read_shaped_accessor, store_in_shape,
+};
 #[cfg(test)]
 mod assignment_tests;
 #[cfg(test)]
@@ -35,13 +38,35 @@ pub(crate) fn atom_key_value(vm: &mut Vm, atom: Atom) -> Value {
     if let Some(id) = atom.static_text() {
         return Value::from_string(id);
     }
-    if let Some(&id) = vm.heap.key_strings.get(&atom) {
-        return Value::from_string(id);
+    let slot = (atom.0 as usize) & 15;
+    if vm.proto_cache.key_cache_gc == vm.heap.gc_count() {
+        let entry = vm.proto_cache.key_cache[slot];
+        if entry != 0 && entry as u32 == atom.0 {
+            return Value::from_string(crate::value::StringId((entry >> 32) as u32));
+        }
     }
-    let text = vm.atoms.resolve(atom).unwrap_or("");
-    let id = vm.heap.strings.intern_name(text);
-    vm.heap.strings.remember_key(id, atom);
-    vm.heap.key_strings.insert(atom, id);
+    atom_key_value_slow(vm, atom, slot)
+}
+
+#[inline(never)]
+fn atom_key_value_slow(vm: &mut Vm, atom: Atom, slot: usize) -> Value {
+    let gc = vm.heap.gc_count();
+    if vm.proto_cache.key_cache_gc != gc {
+        vm.proto_cache.key_cache.fill(0);
+        vm.proto_cache.key_cache_gc = gc;
+    }
+    let id = if let Some(&id) = vm.heap.key_strings.get(&atom) {
+        id
+    } else {
+        let text = vm.atoms.resolve(atom).unwrap_or("");
+        let id = vm.heap.strings.intern_name(text);
+        vm.heap.strings.remember_key(id, atom);
+        vm.heap.key_strings.insert(atom, id);
+        id
+    };
+    if id.0 != 0 {
+        vm.proto_cache.key_cache[slot] = u64::from(atom.0) | (u64::from(id.0) << 32);
+    }
     Value::from_string(id)
 }
 /// Reads an own data property at `offset` from an ordinary object.
@@ -55,6 +80,10 @@ pub(super) fn own_private(vm: &Vm, id: ObjectId, atom: Atom) -> Option<Entry> {
     }
     let s = vm.heap.shapes.lookup(h.shape, atom)?;
     let v = read_own_slot(vm, id, h, s.offset);
+    if s.flags.is_accessor() {
+        let (get, set) = read_shaped_accessor(vm, s.flags, v);
+        return Some((s.flags.without_accessor_pair(), get, set));
+    }
     Some((s.flags, v, Value::UNDEFINED))
 }
 pub(super) fn find_private(vm: &Vm, id: ObjectId, atom: Atom) -> Option<ObjectId> {
@@ -182,7 +211,15 @@ fn own_read_only(vm: &Vm, id: ObjectId, atom: Atom) -> bool {
     vm.heap
         .shapes
         .lookup(header.shape, atom)
-        .is_some_and(|slot| slot.flags.is_accessor() || !slot.flags.is_writable())
+        .is_some_and(|slot| {
+            if slot.flags.is_accessor() {
+                let raw = read_own_slot(vm, id, header, slot.offset);
+                let (_, setter) = read_shaped_accessor(vm, slot.flags, raw);
+                !is_callable(vm, setter)
+            } else {
+                !slot.flags.is_writable()
+            }
+        })
 }
 /// Writes an own data property at `offset` and makes room for it if there is none yet. That can
 /// move the cells, so whoever points at them has to look again.
@@ -199,6 +236,9 @@ pub(crate) fn write_own_slot(
     };
     let room = vm.heap.outside_room(id);
     if usize::from(index) >= room {
+        if inline_cap == 0 {
+            super::upvalue::note_closure_overflow(vm, id);
+        }
         let (expected, exact) = super::call::instance::outgrown(vm, id, offset + 1);
         let count = usize::from(expected - inline_cap);
         let reserved = if exact {
@@ -759,11 +799,11 @@ fn set_ordinary_index(
         return Ok(true);
     }
     if let Some(elements_id) = header.elements
-        && vm
+        && let Some(current) = vm
             .heap
             .elements
             .get_elem(elements_id, index)
-            .is_some_and(|current| !current.is_empty())
+            .filter(|current| !current.is_empty())
     {
         if header.flags & crate::heap::FLAG_FROZEN != 0 {
             if strict {
@@ -771,6 +811,11 @@ fn set_ordinary_index(
                 return Err(property_errors::read_only(vm, recv, atom));
             }
             return Ok(false);
+        }
+        if header.flags & crate::heap::FLAG_SHARED_ELEMENTS != 0
+            && crate::heap::Heap::same_element_value(current, value)
+        {
+            return Ok(true);
         }
         if let Some(owned) = vm.heap.own_elements(id) {
             vm.heap.elements.set_elem(owned, index, value);
@@ -871,9 +916,12 @@ pub(crate) fn copy_data_properties(
     let Some(id) = source.as_object() else {
         return Ok(());
     };
-    if excluded.is_none() && spread::copy_plain(vm, dest_id, id)
-        || spread::copy_listed(vm, host, dest_id, id, excluded)?
-    {
+    let copied = if excluded.is_none() {
+        spread::copy_plain(vm, dest_id, id)
+    } else {
+        spread::copy_plain_excluding(vm, dest_id, id, excluded)
+    };
+    if copied || spread::copy_listed(vm, host, dest_id, id, excluded)? {
         return Ok(());
     }
     let exotic = is_proxy(vm, id) || vm.heap.header(id).kind == ObjectKind::Host;

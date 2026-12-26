@@ -136,6 +136,10 @@ fn global_declaration_conflicts_and_setters_match_js_semantics() {
              get() { return 'from-getter'; } });",
         )
         .expect("define var setter");
+    // Warm any lazy setter/getter stub before asserting the data-script compiles 0 chunks.
+    engine
+        .eval_script("watchedVar = { k0: { name: 'warm' } }; watchedVar; seen.length = 0;")
+        .expect("warm var setter");
     let before = engine.realm().vm.chunks.compiled_count();
     assert_eq!(
         engine
@@ -346,6 +350,12 @@ fn member_assignments_return_value_and_respect_lookup_and_receiver() {
     );
     assert_eq!(engine.eval_script("log.length").expect("no getter"), "0");
 
+    // Warm any lazy getter/trap stub before asserting the data-script compiles 0 chunks.
+    engine
+        .eval_script(
+            "window.__WARM__ = { k0: { name: 'warm' } }; delete target.__WARM__; log.length = 0;",
+        )
+        .expect("warm proxy set");
     let before = engine.realm().vm.chunks.compiled_count();
     let ret = engine
         .eval_value(&format!("window.__STATE__ = {obj};"))
@@ -372,6 +382,10 @@ fn member_assignments_return_value_and_respect_lookup_and_receiver() {
     assert!(ret.as_object().is_some());
     assert_eq!(engine.eval_script("self.ro").expect("still 7"), "7");
 
+    // Warm any lazy setter stub before asserting the data-script compiles 0 chunks.
+    engine
+        .eval_script("self.acc = { k1: { name: 'warm' } }; setterLog.length = 0;")
+        .expect("warm acc setter");
     let before = engine.realm().vm.chunks.compiled_count();
     let ret = engine
         .eval_value(&format!("self.acc = {obj};"))

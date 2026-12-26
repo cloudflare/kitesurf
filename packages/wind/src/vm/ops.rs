@@ -17,6 +17,12 @@ use crate::value::{ObjectId, StringId, Value};
 use super::{OpResult, Vm, exception, property};
 pub(crate) use super::string_key::{find_string_atom, string_to_atom};
 
+#[path = "to_primitive_fast.rs"]
+mod to_primitive_fast;
+pub(crate) use to_primitive_fast::{
+    date_time_number_fast, number_or_date_pair, to_primitive_object_fast,
+};
+
 use crate::bigint::BigInt;
 use std::cmp::Ordering;
 
@@ -85,6 +91,11 @@ fn to_primitive(vm: &mut Vm, host: Host<'_>, value: Value, hint: Hint) -> Res<Va
     if !value.is_object() {
         return Ok(value);
     }
+    if let Some(prim) =
+        to_primitive_fast::to_primitive_object_fast(vm, value, hint == PrimitiveHint::Number)
+    {
+        return Ok(prim);
+    }
     let base = vm.enter_roots();
     vm.root_temp(value);
     let result = to_primitive_object(vm, host, value, hint);
@@ -92,6 +103,8 @@ fn to_primitive(vm: &mut Vm, host: Host<'_>, value: Value, hint: Hint) -> Res<Va
     result
 }
 
+#[cold]
+#[inline(never)]
 fn to_primitive_object(vm: &mut Vm, host: Host<'_>, value: Value, hint: Hint) -> Res<Value> {
     let exotic_key = Atom::from_symbol(SYMBOL_TO_PRIMITIVE);
     let exotic = property::get_property(vm, host, value, exotic_key)?;
@@ -153,7 +166,8 @@ fn convert_operands(
 /// Converts `value` to an IEEE 754 number.
 pub(crate) fn to_number(vm: &mut Vm, host: Host<'_>, value: Value) -> Res<f64> {
     if value.is_object() {
-        return crate::builtins::to_num(vm, host, value);
+        return to_primitive_fast::date_time_number_fast(vm, value)
+            .map_or_else(|| crate::builtins::to_num(vm, host, value), Ok);
     }
     if value.is_f64() {
         return Ok(value.as_f64_unchecked());
@@ -307,17 +321,12 @@ pub(crate) fn string_eq_checked(
     left: StringId,
     right: StringId,
 ) -> Result<bool, JsError> {
-    if left == right {
-        return Ok(true);
+    let (eq, min_len) = vm.heap.strings.same_text_with_work(left, right);
+    if let Some(equal) = eq {
+        return Ok(equal);
     }
-    if !left.is_gc_managed() && !right.is_gc_managed() {
-        return Ok(false);
-    }
-    if vm.fuel != u64::MAX && left.is_gc_managed() && right.is_gc_managed() {
-        let work = string_compare_work(vm.heap.strings.len(left), vm.heap.strings.len(right));
-        if work > 0 {
-            vm.charge_work(work)?;
-        }
+    if vm.fuel != u64::MAX {
+        vm.charge_work(u64::from(min_len))?;
     }
     Ok(vm.heap.strings.same_text(left, right))
 }
@@ -540,6 +549,18 @@ pub(crate) fn add_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, p
     if Value::both_bigint(left, right) {
         return super::bigint_fast::add(vm, left, right, pc);
     }
+    if left.to_bits() == to_primitive_fast::EMPTY_STRING_BITS
+        || right.to_bits() == to_primitive_fast::EMPTY_STRING_BITS
+    {
+        let other = if left.to_bits() == to_primitive_fast::EMPTY_STRING_BITS {
+            right
+        } else {
+            left
+        };
+        if let Some(value) = to_primitive_fast::add_with_empty(vm, other) {
+            return OpResult::Value(value);
+        }
+    }
     if let Some(text) = vm.heap.strings.add_primitives(left, right) {
         return text_result(vm, pc, text);
     }
@@ -635,7 +656,7 @@ pub(crate) fn add_imm_slow(
     pc: u32,
 ) -> Op {
     if matches!(op, Opcode::UpdateNumeric | Opcode::UpdateNumericJmp) {
-        return numeric_sub_slow(vm, host, source, Value::from_i32(-imm), pc);
+        return super::bigint_fast::update_or_sub_slow(vm, host, source, imm, pc);
     }
     add_slow(vm, host, source, Value::from_i32(imm), pc)
 }
@@ -887,17 +908,26 @@ pub(super) fn has_type(vm: &Vm, value: Value, index: u16) -> bool {
 }
 
 #[inline(always)]
-fn type_of_value(vm: &Vm, value: Value) -> usize {
+pub(super) fn type_of_value(vm: &Vm, value: Value) -> usize {
     let Some(id) = value.as_object().filter(|_| value.is_detectable_object()) else {
         return type_index(value);
     };
     let (kind, _, flags) = vm.heap.callee_words(id);
-    let callable = match kind {
-        ObjectKind::Closure | ObjectKind::NativeFn => true,
-        ObjectKind::Host | ObjectKind::Proxy => flags & FLAG_CALLABLE != 0,
-        _ => false,
-    };
-    if callable { FUNCTION_TYPE } else { OBJECT_TYPE }
+    match kind {
+        ObjectKind::Closure | ObjectKind::NativeFn => FUNCTION_TYPE,
+        ObjectKind::Host | ObjectKind::Proxy => host_type(flags),
+        _ => OBJECT_TYPE,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn host_type(flags: u16) -> usize {
+    if flags & FLAG_CALLABLE != 0 {
+        FUNCTION_TYPE
+    } else {
+        OBJECT_TYPE
+    }
 }
 
 /// Scripts compare the type of a value far more often than they keep it, so every result is

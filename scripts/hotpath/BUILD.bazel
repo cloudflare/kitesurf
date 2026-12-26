@@ -9,6 +9,7 @@ load("//bazel:rust_checks.bzl", "rust_comments_test", "rust_lint_tests", "rust_n
 exports_files([
     "Cargo.lock",
     "Cargo.toml",
+    "boa-cases.mjs",
     "external-timing.patch",
 ])
 

@@ -89,7 +89,7 @@ fn digit_value(b: u8, radix: u32) -> Option<u32> {
 
 /// Lexes a numeric, BigInt, or legacy octal literal starting at `start`.
 pub(super) fn lex_number(lexer: &mut Lexer, start: usize) -> Result<TokenKind, JsError> {
-    let bytes = lexer.bytes;
+    let bytes = lexer.bytes();
     if bytes[start] == b'0'
         && let Some(&next) = bytes.get(start + 1)
     {
@@ -110,10 +110,8 @@ pub(super) fn lex_number(lexer: &mut Lexer, start: usize) -> Result<TokenKind, J
     if let Some((end, value)) = scan_plain_integer(bytes, start) {
         check_numeric_follow(lexer.source, end, start)?;
         lexer.pos = end as u32;
-        return Ok(TokenKind::Number {
-            value: value as f64,
-            legacy_octal: false,
-        });
+        lexer.number_value = value as f64;
+        return Ok(TokenKind::Number);
     }
     lex_number_generic(lexer, start)
 }
@@ -148,7 +146,7 @@ fn scan_plain_integer(bytes: &[u8], start: usize) -> Option<(usize, u64)> {
 #[inline(never)]
 #[optimize(size)]
 fn lex_number_generic(lexer: &mut Lexer, start: usize) -> Result<TokenKind, JsError> {
-    let bytes = lexer.bytes;
+    let bytes = lexer.bytes();
     let end = lex_decimal(bytes, start)?;
     let is_bigint = bytes.get(end) == Some(&b'n')
         && !bytes[start..end]
@@ -161,10 +159,8 @@ fn lex_number_generic(lexer: &mut Lexer, start: usize) -> Result<TokenKind, JsEr
         return Ok(TokenKind::BigInt);
     }
     let value = parse_decimal_slice(&bytes[start..end], start)?;
-    Ok(TokenKind::Number {
-        value,
-        legacy_octal: false,
-    })
+    lexer.number_value = value;
+    Ok(TokenKind::Number)
 }
 
 #[optimize(size)]
@@ -240,7 +236,7 @@ fn scan_decimal_digits(bytes: &[u8], mut i: usize, start: usize) -> Result<usize
 
 #[optimize(size)]
 fn lex_leading_zero(lexer: &mut Lexer, start: usize) -> Result<TokenKind, JsError> {
-    let bytes = lexer.bytes;
+    let bytes = lexer.bytes();
     let mut i = start;
     while let Some(&b) = bytes.get(i) {
         if b.is_ascii_digit() {
@@ -272,21 +268,17 @@ fn lex_leading_zero(lexer: &mut Lexer, start: usize) -> Result<TokenKind, JsErro
         for &b in digits {
             bits.feed(u32::from(b - b'0'), 3);
         }
-        return Ok(TokenKind::Number {
-            value: bits.finish(),
-            legacy_octal: true,
-        });
+        lexer.number_value = bits.finish();
+        return Ok(TokenKind::NumberLegacyOctal);
     }
     let value = parse_decimal_slice(digits, start)?;
-    Ok(TokenKind::Number {
-        value,
-        legacy_octal: true,
-    })
+    lexer.number_value = value;
+    Ok(TokenKind::NumberLegacyOctal)
 }
 
 #[optimize(size)]
 fn lex_radix(lexer: &mut Lexer, start: usize, prefix: u8) -> Result<TokenKind, JsError> {
-    let bytes = lexer.bytes;
+    let bytes = lexer.bytes();
     let (radix, width) = match prefix {
         b'x' | b'X' => (16u32, 4u32),
         b'b' | b'B' => (2, 1),
@@ -330,10 +322,8 @@ fn lex_radix(lexer: &mut Lexer, start: usize, prefix: u8) -> Result<TokenKind, J
     if is_bigint {
         return Ok(TokenKind::BigInt);
     }
-    Ok(TokenKind::Number {
-        value: bits.finish(),
-        legacy_octal: false,
-    })
+    lexer.number_value = bits.finish();
+    Ok(TokenKind::Number)
 }
 
 #[inline]
@@ -392,8 +382,8 @@ fn regexp_flags_error(start: usize, end: usize) -> JsError {
 
 /// Lexes a RegExp literal starting at the current `/` position.
 #[optimize(size)]
-pub(super) fn lex_regexp(lexer: &mut Lexer) -> Result<Token, JsError> {
-    let bytes = lexer.bytes;
+pub(super) fn lex_regexp(lexer: &mut Lexer) -> Result<(Token, RegExpFlags, u32), JsError> {
+    let bytes = lexer.bytes();
     let source = lexer.source;
     let start = lexer.pos as usize;
     let mut i = start + 1;
@@ -446,14 +436,15 @@ pub(super) fn lex_regexp(lexer: &mut Lexer) -> Result<Token, JsError> {
     i += ascii_ident_continue_len(&bytes[i..]);
     let flags = parse_regexp_flags(&bytes[flags_start..i], flags_start)?;
     lexer.pos = i as u32;
-    Ok(Token {
-        kind: TokenKind::RegExp {
-            flags,
-            pattern_end: body_end as u32,
+    Ok((
+        Token {
+            span: Span::new(start as u32, i as u32),
+            kind: TokenKind::RegExp,
+            line_terminator_before: false,
         },
-        span: Span::new(start as u32, i as u32),
-        line_terminator_before: false,
-    })
+        flags,
+        body_end as u32,
+    ))
 }
 
 #[optimize(size)]

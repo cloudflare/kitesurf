@@ -5,7 +5,7 @@
 //! Legacy `caller` and `arguments` views of a sloppy plain function.
 
 use crate::atom::Atom;
-use crate::compiler::bytecode::{ChunkBody, ChunkFlags};
+use crate::compiler::bytecode::ChunkFlags;
 use crate::error::JsError;
 use crate::host::HostHooks;
 use crate::value::{ChunkId, ObjectId, Value};
@@ -40,10 +40,6 @@ fn is_realm_thrower(vm: &mut Vm, value: Value) -> bool {
         .is_some_and(|binding| binding.value.to_bits() == value.to_bits())
 }
 
-fn resident(vm: &Vm, chunk: ChunkId) -> Option<&ChunkBody> {
-    vm.chunks.get(chunk)?.as_resident()
-}
-
 /// Returns whether `value` is a sloppy plain function with legacy properties.
 pub(crate) fn is_legacy_sloppy_function(vm: &Vm, value: Value) -> bool {
     let Some(id) = value.as_object() else {
@@ -52,22 +48,18 @@ pub(crate) fn is_legacy_sloppy_function(vm: &Vm, value: Value) -> bool {
     let Some(chunk) = crate::builtins::function::closure_chunk_of(vm, id) else {
         return false;
     };
-    let Some(body) = resident(vm, chunk) else {
+    let Some(flags) = vm.chunk_flags(chunk) else {
         return false;
     };
-    body.flags.0 & RESTRICTED == 0
+    flags.0 & RESTRICTED == 0
 }
 
 fn chunk_named(vm: &Vm, chunk: ChunkId, name: &str) -> bool {
-    vm.chunks
-        .get(chunk)
-        .is_some_and(|entry| vm.atoms.resolve(entry.name()) == Some(name))
+    vm.atoms.resolve(vm.chunk_name(chunk)) == Some(name)
 }
 
 fn is_bound_frame(vm: &Vm, frame: CallFrame) -> bool {
-    vm.chunks
-        .get(frame.chunk())
-        .and_then(|entry| entry.flags())
+    vm.chunk_flags(frame.chunk())
         .is_some_and(|flags| flags.0 & BOUND_CHUNK_FLAG != 0)
 }
 
@@ -91,9 +83,7 @@ fn is_strict_frame(vm: &Vm, frame: CallFrame) -> bool {
     if frame.has_flag(FRAME_IS_STRICT) {
         return true;
     }
-    vm.chunks
-        .get(frame.chunk())
-        .and_then(|entry| entry.flags())
+    vm.chunk_flags(frame.chunk())
         .is_some_and(|flags| flags.has(ChunkFlags::STRICT))
 }
 

@@ -69,6 +69,9 @@ impl<'a> Compiler<'a> {
             }
             frame.push((raw, hidden));
         }
+        if !frame.is_empty() {
+            self.private_epoch = self.private_epoch.wrapping_add(1);
+        }
         self.private_scopes.push(frame);
         Ok(())
     }

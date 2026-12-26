@@ -18,6 +18,10 @@ use crate::{ElementsKind, Engine, eval_fresh};
 
 #[path = "parse_call_tests.rs"]
 mod parse_call_tests;
+#[path = "search_pred_tests.rs"]
+mod search_pred_tests;
+#[path = "text_methods_tests.rs"]
+mod text_methods_tests;
 
 const COMPARE: &str = r#"
     const bad = [];
@@ -71,9 +75,17 @@ fn every_shortcut_belongs_to_a_built_in() {
         .filter(|native| native.shortcut.0 != 0)
         .count();
     let named: usize = MARKS.iter().map(|(_, methods)| methods.len()).sum();
-    // The `next` of generators is the one that no name leads to.
-    // It is found by its object, as the realm remembers that for loops.
-    assert_eq!(marked, named + 1);
+    // Generator `next` has no entry in `MARKS`, and `BigInt` is removed from `native_objects`
+    // so `normalize_native_metadata` leaves its constructible flag intact.
+    assert_eq!(marked, named);
+    let bigint = vm
+        .atoms
+        .find("BigInt")
+        .and_then(|atom| vm.global_binding(atom))
+        .and_then(|binding| binding.value.as_object())
+        .and_then(|id| Native::find(vm, id))
+        .expect("BigInt");
+    assert_eq!(bigint.shortcut, Shortcut::BIGINT_CALL);
     let next = vm.intrinsics.generator.next.expect("next");
     let next = Native::find(vm, next).expect("built-in");
     assert_eq!(next.shortcut, Shortcut::NEXT);
@@ -533,7 +545,7 @@ fn shortcuts_still_apply_where_the_registers_end() {
     let before = total(Event::BuiltinCall);
     assert_eq!(run(&mut engine, source), "211000");
     assert!(engine.realm().vm.heap.gc_count() > collections);
-    assert_eq!(total(Event::BuiltinCall) - before, 6);
+    assert_eq!(total(Event::BuiltinCall) - before, 0);
 }
 
 #[test]

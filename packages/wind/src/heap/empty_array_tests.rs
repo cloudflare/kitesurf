@@ -2,9 +2,10 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use crate::heap::{BufferBytes, ElementsKind};
+use crate::heap::{BufferBytes, ElementsKind, Heap, UpvalueCell};
 #[cfg(not(feature = "gc_zeal"))]
-use crate::heap::{Heap, WeakMapData, WeakSetData, room};
+use crate::heap::{WeakMapData, WeakSetData, room};
+use crate::value::Value;
 use crate::{DefaultHost, Engine};
 
 #[test]
@@ -228,6 +229,72 @@ fn ensure_arena_room_clears_old_bytes_for_multiple_imminent_arenas() {
     assert_ne!(heap.cells.as_ptr(), before);
 }
 
+#[cfg(not(feature = "gc_zeal"))]
+#[test]
+fn ensure_arena_room_rechecks_in_final_quarter_of_lookahead() {
+    let mut heap = Heap::new();
+    while heap.weak_maps.imminent_growth().is_none() {
+        heap.weak_maps.alloc_raw(WeakMapData::default());
+    }
+    let first = heap.weak_maps.imminent_growth().expect("first imminent");
+    assert_eq!(first.0 & 1, 0);
+    room::set_force_move_cells(true);
+    heap.ensure_arena_room();
+    let after_first = heap.cells.as_ptr();
+    // Repeated checks within the first tier deduplicate without moving `cells`.
+    // Reaching the final quarter sets the urgent bit so a shrunk gap is re-checked.
+    heap.ensure_arena_room();
+    assert_eq!(heap.cells.as_ptr(), after_first);
+    while heap
+        .weak_maps
+        .imminent_growth()
+        .is_some_and(|r| r.0 & 1 == 0)
+    {
+        heap.weak_maps.alloc_raw(WeakMapData::default());
+    }
+    let urgent = heap.weak_maps.imminent_growth().expect("urgent imminent");
+    assert_eq!(urgent.0, first.0 | 1);
+    heap.ensure_arena_room();
+    room::set_force_move_cells(false);
+    assert_ne!(heap.cells.as_ptr(), after_first);
+}
+
+#[cfg(not(feature = "gc_zeal"))]
+#[test]
+fn large_view_clears_on_table_growth_and_arena_room_checks() {
+    let mut heap = Heap::new();
+    let medium_bytes = vec![0xe9; 256 * 1024];
+    let large_bytes = vec![0xe9; 512 * 1024];
+    let medium = heap.strings.intern_latin1(&medium_bytes);
+    let large = heap.strings.intern_latin1(&large_bytes);
+    let cache = |heap: &mut Heap, id| {
+        heap.strings.with_view(id, false, |view| match view {
+            crate::string::TextView::Wide(units) => units.len(),
+            crate::string::TextView::Ascii(_) => 0,
+        })
+    };
+    // Views below 1 MiB (512K UTF-16 units) stay cached across page opens and table growth.
+    // Otherwise medium regex subjects would re-widen repeatedly in tight loops.
+    assert_eq!(cache(&mut heap, medium), 256 * 1024);
+    heap.ensure_arena_room();
+    assert!(!heap.strings.view_is_empty());
+    let needed = heap.cells.capacity() - heap.cells.len() + 1;
+    heap.reserve_granules(needed);
+    assert!(!heap.strings.view_is_empty());
+
+    // Views of at least 1 MiB clear on both `ensure_arena_room` and `reserve_granules`.
+    // Clearing before arena or table growth keeps multi-MiB caches from pinning `cells`.
+    assert_eq!(cache(&mut heap, large), 512 * 1024);
+    assert!(!heap.strings.view_is_empty());
+    heap.ensure_arena_room();
+    assert!(heap.strings.view_is_empty());
+
+    assert_eq!(cache(&mut heap, large), 512 * 1024);
+    let needed = heap.cells.capacity() - heap.cells.len() + 1;
+    heap.reserve_granules(needed);
+    assert!(heap.strings.view_is_empty());
+}
+
 #[test]
 fn inline_i32_and_inline_value_storage_and_transitions() {
     fn kind_of(engine: &mut Engine, source: &str) -> ElementsKind {
@@ -421,4 +488,234 @@ fn drop_raw_and_dense_array_alloc_keep_accounting_and_reuse_exact() {
     assert_eq!(engine.realm().vm.heap.miscounted(), []);
     engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
     assert_eq!(engine.realm().vm.heap.miscounted(), []);
+}
+
+#[test]
+fn upvalues_and_elements_growth_at_exact_capacity_preserves_every_slot() {
+    let mut heap = Heap::new();
+    let mut upvals = Vec::new();
+    let mut i = 0i32;
+    while !heap.upvalues.at_capacity_for_room() {
+        upvals.push((
+            i,
+            heap.alloc_upvalue(UpvalueCell::closed(Value::from_i32(i))),
+        ));
+        i += 1;
+    }
+    let boundary = upvals.len();
+    for _ in 0..16 {
+        upvals.push((
+            i,
+            heap.alloc_upvalue(UpvalueCell::closed(Value::from_i32(i))),
+        ));
+        i += 1;
+    }
+    for idx in [0, boundary / 2, boundary - 1, boundary, upvals.len() - 1] {
+        let (expected, id) = upvals[idx];
+        let got = heap
+            .upvalues
+            .get_raw(id.raw())
+            .and_then(|c| c.closed_value());
+        assert_eq!(got, Some(Value::from_i32(expected)));
+    }
+
+    let mut heap = Heap::new();
+    let mut elems = Vec::new();
+    let mut j = 0i32;
+    while !heap.elements.slots.at_capacity_for_room() {
+        let kind = ElementsKind::InlineI32 {
+            len: 1,
+            data: [j, 0, 0],
+        };
+        elems.push((j, heap.alloc_elements(kind)));
+        j += 1;
+    }
+    let elem_boundary = elems.len();
+    for _ in 0..16 {
+        let kind = ElementsKind::InlineI32 {
+            len: 1,
+            data: [j, 0, 0],
+        };
+        elems.push((j, heap.alloc_elements(kind)));
+        j += 1;
+    }
+    for idx in [
+        0,
+        elem_boundary / 2,
+        elem_boundary - 1,
+        elem_boundary,
+        elems.len() - 1,
+    ] {
+        let (expected, id) = elems[idx];
+        assert!(matches!(
+            heap.elements.get(id),
+            Some(ElementsKind::InlineI32 { len: 1, data }) if data[0] == expected
+        ));
+    }
+
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "var fns = [], arrs = []; \
+             for (let i = 0; i < 64; i++) { \
+                 let x = i, y = i * 2; \
+                 let a = [x, y, x + y]; \
+                 fns.push(() => { x += 3; a[0] = x; return a[0] + y + a[2]; }); \
+                 arrs.push(a); \
+             } 0",
+        )
+        .expect("setup");
+    engine.realm_mut().vm.heap.ensure_room_below(256 * 1024);
+    engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+    let out = engine
+        .eval_script(
+            "var s = 0; for (let i = 0; i < fns.length; i++) s += fns[i](); \
+             s + ':' + arrs[63].join(',')",
+        )
+        .expect("run");
+    assert_eq!(out, "12288:66,126,189");
+}
+
+#[cfg(not(feature = "gc_zeal"))]
+#[test]
+fn room_checks_move_cells_for_microtasks_upvalues_elements_and_begin_collection() {
+    room::set_force_move_cells(true);
+
+    let mut heap = Heap::new();
+    let b0 = heap.cells.as_ptr();
+    heap.ensure_room_below(256 * 1024);
+    let b1 = heap.cells.as_ptr();
+    assert_ne!(b1, b0);
+    heap.ensure_room_below(256 * 1024);
+    assert_ne!(heap.cells.as_ptr(), b1);
+
+    let mut heap = Heap::new();
+    while !heap.upvalues.at_capacity_for_room() {
+        heap.upvalues.alloc_id(UpvalueCell::default());
+    }
+    let before = heap.cells.as_ptr();
+    let _ = heap.alloc_upvalue(UpvalueCell::default());
+    assert_ne!(heap.cells.as_ptr(), before);
+
+    let mut heap = Heap::new();
+    while !heap.elements.slots.at_capacity_for_room() {
+        heap.elements.alloc(ElementsKind::Empty);
+    }
+    let before = heap.cells.as_ptr();
+    let _ = heap.alloc_elements(ElementsKind::Empty);
+    assert_ne!(heap.cells.as_ptr(), before);
+
+    let mut heap = Heap::new();
+    while heap.weak_maps.imminent_growth().is_none() {
+        heap.weak_maps.alloc_raw(WeakMapData::default());
+    }
+    let before = heap.cells.as_ptr();
+    let mut work = crate::gc::Work::default();
+    let _ = heap.begin_collection(&mut work);
+    assert_ne!(heap.cells.as_ptr(), before);
+
+    room::set_force_move_cells(false);
+}
+
+#[test]
+fn large_new_array_and_set_length_preserve_holes_and_entries() {
+    let mut engine = Engine::new().expect("engine");
+    let out = engine
+        .eval_script(
+            "const a = new Array(20000); \
+             a[0] = 7; \
+             a[19999] = 42; \
+             const b = []; \
+             b.length = 20000; \
+             b[19999] = 99; \
+             const c = [1, 2, 3]; \
+             c.length = 20000; \
+             const cGrow = [c.length, c[2], 3 in c].join(','); \
+             c.length = 17000; \
+             const cShrink = [c.length, c[0] + c[1] + c[2], 16999 in c].join(','); \
+             const parts = []; \
+             for (let i = 0; i < 100; i++) parts.push('\"k' + i + '\":' + i); \
+             parts.push('\"k5\":555'); \
+             const o = JSON.parse('{' + parts.join(',') + '}'); \
+             const keys = Object.keys(o); \
+             [a.length, 0 in a, 1 in a, 19999 in a, a[0] + a[19999], \
+              b.length, 0 in b, 19999 in b, b[19999], \
+              cGrow, cShrink, \
+              keys.length, keys[5], o.k5, keys[99], o.k99].join('|')",
+        )
+        .expect("eval");
+    assert_eq!(
+        out,
+        "20000|true|false|true|49|20000|false|true|99|20000,3,false|17000,6,false|100|k5|555|k99|99"
+    );
+}
+
+#[cfg(not(feature = "gc_zeal"))]
+#[test]
+fn room_checks_move_cells_for_large_arrays_and_json_dicts() {
+    use core::fmt::Write;
+
+    room::set_force_move_cells(true);
+
+    let mut heap = Heap::new();
+    let b0 = heap.cells.as_ptr();
+    heap.ensure_growth_room_below(0x1000, 64 * 1024, 128 * 1024);
+    let b1 = heap.cells.as_ptr();
+    assert_ne!(b1, b0);
+    heap.ensure_growth_room_below(0x1000, 64 * 1024, 128 * 1024);
+    assert_ne!(heap.cells.as_ptr(), b1);
+
+    let mut engine = Engine::new().expect("engine");
+    engine.eval_script("var b = [], c = [1]; 0").expect("init");
+    let before = engine.realm().vm.heap.cells.as_ptr();
+    let _ = crate::builtins::array_with_len_proto(&mut engine.realm_mut().vm, 100, None);
+    assert_eq!(engine.realm().vm.heap.cells.as_ptr(), before);
+
+    let before = engine.realm().vm.heap.cells.as_ptr();
+    let _ = crate::builtins::array_with_len_proto(&mut engine.realm_mut().vm, 20_000, None);
+    assert_ne!(engine.realm().vm.heap.cells.as_ptr(), before);
+
+    let before = engine.realm().vm.heap.cells.as_ptr();
+    engine.eval_script("b.length = 20000; 0").expect("attach");
+    assert_ne!(engine.realm().vm.heap.cells.as_ptr(), before);
+
+    let before = engine.realm().vm.heap.cells.as_ptr();
+    engine.eval_script("c.length = 20000; 0").expect("grow");
+    assert_ne!(engine.realm().vm.heap.cells.as_ptr(), before);
+
+    let before = engine.realm().vm.heap.cells.as_ptr();
+    engine.eval_script("c.length = 17000; 0").expect("shrink");
+    assert_eq!(engine.realm().vm.heap.cells.as_ptr(), before);
+
+    let mut heap = Heap::new();
+    let mut atoms = crate::atom::AtomTable::new();
+    let mut json = String::from("{");
+    for i in 0..8500 {
+        if i > 0 {
+            json.push(',');
+        }
+        let _ = write!(json, "\"k{i}\":{i}");
+    }
+    json.push_str(",\"k7\":777}");
+    let before = heap.cells.as_ptr();
+    let val =
+        crate::builtins::json_codec::json_parse_into_heap(&json, &mut heap, &mut atoms, None, None)
+            .expect("parse large dict");
+    assert_ne!(heap.cells.as_ptr(), before);
+    let obj = val.as_object().expect("object");
+    let header = heap.header(obj);
+    assert_eq!(header.shape, crate::value::ShapeId::DICT);
+    let dict = heap.dicts.get_raw(header.aux).expect("dict");
+    assert_eq!(dict.len(), 8500);
+    let k0 = atoms.intern("k0");
+    let k7 = atoms.intern("k7");
+    let klast = atoms.intern("k8499");
+    assert_eq!(dict.get(k0).map(|e| e.value), Some(Value::from_i32(0)));
+    assert_eq!(dict.get(k7).map(|e| e.value), Some(Value::from_i32(777)));
+    assert_eq!(
+        dict.get(klast).map(|e| e.value),
+        Some(Value::from_i32(8499))
+    );
+
+    room::set_force_move_cells(false);
 }

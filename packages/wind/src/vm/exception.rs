@@ -13,7 +13,8 @@ use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ShapeId, Value};
 
 use super::frame::{
-    CallFrameCold, FRAME_HAS_COLD, FRAME_IS_ASYNC, FRAME_IS_INVOKE, NO_RESULT, PendingCompletion,
+    CallFrameCold, FRAME_HAS_COLD, FRAME_IS_ASYNC, FRAME_IS_INVOKE, NO_RESULT, PROMISE_EXEC_DST,
+    PendingCompletion,
 };
 use super::{OpResult, Vm};
 
@@ -269,6 +270,9 @@ pub(crate) fn propagate(vm: &mut Vm, instruction_pc: u32) -> OpResult {
         if frame.flags() & (FRAME_IS_ASYNC | FRAME_IS_INVOKE) == FRAME_IS_ASYNC {
             return reject_inline_async(vm, frame.ret_dst());
         }
+        if frame.ret_dst() & PROMISE_EXEC_DST != 0 {
+            return reject_promise_exec(vm, frame.ret_dst());
+        }
         if frame.is_invoke() {
             super::call::pop_frame_for_unwind(vm);
             return OpResult::Unhandled;
@@ -299,6 +303,24 @@ fn reject_inline_async(vm: &mut Vm, ret_dst: u16) -> OpResult {
         }
     }
     vm.pending_rejection = Some(promise);
+    OpResult::Caught
+}
+
+#[cold]
+#[inline(never)]
+fn reject_promise_exec(vm: &mut Vm, ret_dst: u16) -> OpResult {
+    let reason = exception_value(vm);
+    vm.clear_pending();
+    super::call::pop_frame_for_unwind(vm);
+    let Some(caller) = vm.frames.last() else {
+        return OpResult::Unhandled;
+    };
+    let slot = caller.reg_base() as usize + usize::from(ret_dst as u8);
+    if let Some(promise) = vm.regs.get(slot).copied().and_then(Value::as_object)
+        && crate::builtins::promise::reject_from_executor(vm, promise, reason)
+    {
+        vm.pending_rejection = Some(promise);
+    }
     OpResult::Caught
 }
 
@@ -813,12 +835,11 @@ mod tests {
         for index in before..realm.vm.chunks.len() {
             let id =
                 crate::value::ChunkId::new(std::num::NonZeroU32::new((index + 1) as u32).unwrap());
-            if realm.vm.chunks.get(id).is_some_and(|chunk| {
-                chunk
-                    .text
-                    .as_ref()
-                    .is_some_and(|(text, _)| text.as_ptr() == input_ptr)
-            }) {
+            if realm
+                .vm
+                .chunk_script_source(id)
+                .is_some_and(|text| text.as_ptr() == input_ptr)
+            {
                 reused = true;
             }
         }

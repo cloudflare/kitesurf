@@ -372,3 +372,16 @@ fn code_that_is_skipped_does_not_change_the_result() {
         ),
     ]);
 }
+
+#[test]
+fn closures_with_single_and_multiple_unresolved_vars_match_semantics() {
+    for (body, expected) in [
+        ("var a; p.q(() => a); a = 1; p.q(a)", (1, 1)),
+        ("var a; p.q(() => p); a = 1; p.q(a)", (0, 0)),
+        ("var a = 1, b; p.q(() => a + b); b = 2; p.q(a, b)", (1, 1)),
+        ("var a; p.q((x = a) => x); a = 1; p.q(a)", (1, 1)),
+        ("var a, b; p.q(() => b); a = 1; b = 2; p.q(a, b)", (1, 1)),
+    ] {
+        assert_eq!(initialized(body), expected, "{body}");
+    }
+}

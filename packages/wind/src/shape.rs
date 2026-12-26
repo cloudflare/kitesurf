@@ -5,8 +5,6 @@
 //! Hidden classes in a transition tree, and the epochs that tell when a prototype changed.
 //! Objects that no shape can describe keep their properties in a dictionary.
 
-use core::ops::BitOr;
-
 use hashbrown::{HashMap, HashSet};
 use rustc_hash::FxBuildHasher;
 use smallvec::SmallVec;
@@ -16,6 +14,8 @@ use crate::value::{ObjectId, ShapeId, SymbolId};
 
 mod dict;
 pub use dict::{DictEntry, DictObject};
+mod flags;
+pub use flags::{PropSlot, PropertyFlags, inline_slot_count, pool_for_prop_count};
 
 impl ShapeId {
     /// Empty ordinary object with no own properties.
@@ -60,6 +60,12 @@ const MAX_COMPUTED_SHAPE_PROPS: u16 = 16;
 /// How many computed keys may each lead from one shape to a new one. More of them are the keys
 /// of a map, even if it never holds many at once, and their shapes would pile up for ever.
 const MAX_COMPUTED_BRANCHES: u16 = 128;
+/// Cap branches past `MAX_COMPUTED_SHAPE_PROPS` tightly so repeated records stay shaped while
+/// accidental key collisions across maps cannot fan out the shape tree.
+const MAX_REPEATED_COMPUTED_BRANCHES: u16 = 8;
+/// Ring buffer of recent `(parent, atom)` misses past `MAX_COMPUTED_SHAPE_PROPS`; a second miss
+/// on the same pair proves the key sequence repeats and admits that transition up to 64 props.
+const PENDING_COMPUTED_LEN: usize = 16;
 /// How many properties an object may have to get `atom` as a computed key and keep its shape.
 /// Programs make few symbols, so one says nothing about a map.
 fn computed_limit(atom: Atom) -> u16 {
@@ -86,98 +92,6 @@ pub const PROTO_EPOCH_BUCKETS: usize = 16;
 /// No live object can carry `ShapeId(u32::MAX)`, so one `u64` compare never false-matches.
 const INVALID_PLAIN_ARRAY_WORD0: u64 = u64::MAX;
 
-/// Property attribute bits stored in shapes and dictionary entries.
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-pub struct PropertyFlags(pub u8);
-
-impl PropertyFlags {
-    /// No attributes set.
-    pub const NONE: Self = Self(0);
-    /// `[[Writable]]` is true.
-    pub const WRITABLE: Self = Self(1 << 0);
-    /// `[[Enumerable]]` is true.
-    pub const ENUMERABLE: Self = Self(1 << 1);
-    /// `[[Configurable]]` is true.
-    pub const CONFIGURABLE: Self = Self(1 << 2);
-    /// Accessor property holding getter and setter instead of a value.
-    pub const ACCESSOR: Self = Self(1 << 3);
-    /// Default data-property attributes used by object literals.
-    pub const DEFAULT: Self = Self(Self::WRITABLE.0 | Self::ENUMERABLE.0 | Self::CONFIGURABLE.0);
-
-    /// Returns `true` when every bit in `other` is set.
-    #[inline(always)]
-    pub const fn contains(self, other: Self) -> bool {
-        self.0 & other.0 == other.0
-    }
-
-    /// Returns a copy with the bits in `other` set.
-    #[inline(always)]
-    pub const fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
-    }
-
-    /// Returns `true` when the property is writable.
-    #[inline(always)]
-    pub const fn is_writable(self) -> bool {
-        self.contains(Self::WRITABLE)
-    }
-
-    /// Returns `true` when the property is an accessor.
-    #[inline(always)]
-    pub const fn is_accessor(self) -> bool {
-        self.contains(Self::ACCESSOR)
-    }
-
-    /// Returns `true` when adding this property can change prototype-chain reads.
-    #[inline(always)]
-    pub const fn invalidates_prototype_ic(self) -> bool {
-        self.is_accessor() || !self.is_writable()
-    }
-}
-
-impl BitOr for PropertyFlags {
-    type Output = Self;
-
-    fn bitor(self, rhs: Self) -> Self::Output {
-        self.union(rhs)
-    }
-}
-
-/// Shape-tree slot describing where a property lives and its attributes.
-#[repr(C)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct PropSlot {
-    /// Property ordinal in the shape; inline while below `inline_cap`.
-    pub offset: u16,
-    /// Property attributes.
-    pub flags: PropertyFlags,
-}
-
-const _: () = assert!(core::mem::size_of::<PropSlot>() == 4);
-
-/// Returns the slab class `0..=3` for an object holding `prop_count` properties.
-#[inline]
-pub const fn pool_for_prop_count(prop_count: u16) -> u8 {
-    match prop_count {
-        0 => 0,
-        1..=2 => 1,
-        3..=4 => 2,
-        _ => 3,
-    }
-}
-
-/// Returns the inline slot capacity `0`, `2`, `4`, or `8` for `prop_count`.
-#[inline]
-pub const fn inline_slot_count(prop_count: u16) -> u8 {
-    match pool_for_prop_count(prop_count) {
-        0 => 0,
-        1 => 2,
-        2 => 4,
-        _ => 8,
-    }
-}
-
 #[derive(Clone, Debug)]
 enum Transitions {
     None,
@@ -203,6 +117,8 @@ const SHAPE_ALL_CONFIGURABLE: u8 = 1 << 0;
 const SHAPE_HAS_TO_STRING_TAG: u8 = 1 << 1;
 const SHAPE_HAS_CALLEE: u8 = 1 << 2;
 const SHAPE_ALL_PLAIN_DATA: u8 = 1 << 3;
+const SHAPE_HAS_TO_PRIMITIVE: u8 = 1 << 4;
+const SHAPE_HAS_SYMBOL: u8 = 1 << 5;
 
 /// One node of the hidden-class transition tree.
 #[derive(Debug)]
@@ -297,10 +213,14 @@ pub struct ShapeTable {
     symbols: HashSet<SymbolId, FxBuildHasher>,
     proto_epochs: [u32; PROTO_EPOCH_BUCKETS],
     global_proto_epoch: u64,
+    proto_write_epoch: u32,
     plain_array_word0: u64,
     own_accessor_epoch: u32,
+    gc_object_epoch: u32,
     shapes_for_deletes: u16,
     extra_bytes: usize,
+    pending_computed: [(ShapeId, Atom); PENDING_COMPUTED_LEN],
+    pending_next: u8,
 }
 
 /// The symbol a property is named by, if the collector could free it.
@@ -328,10 +248,14 @@ impl ShapeTable {
             symbols: HashSet::default(),
             proto_epochs: [0; PROTO_EPOCH_BUCKETS],
             global_proto_epoch: 0,
+            proto_write_epoch: 0,
             plain_array_word0: INVALID_PLAIN_ARRAY_WORD0,
             own_accessor_epoch: 0,
+            gc_object_epoch: 0,
             shapes_for_deletes: MAX_SHAPES_FOR_DELETES,
             extra_bytes: 0,
+            pending_computed: [(ShapeId::EMPTY, Atom::INVALID); PENDING_COMPUTED_LEN],
+            pending_next: 0,
         }
     }
 
@@ -365,6 +289,25 @@ impl ShapeTable {
         self.shapes
             .get(shape.0 as usize)
             .is_none_or(|s| s.flags & (SHAPE_HAS_TO_STRING_TAG | SHAPE_HAS_CALLEE) != 0)
+    }
+
+    /// Returns `true` when `shape` may override ToPrimitive or `Object.prototype.toString`.
+    /// Missing shapes are treated as dirty so callers take the general lookup path.
+    #[inline(always)]
+    pub(crate) fn has_custom_to_primitive(&self, shape: ShapeId) -> bool {
+        const MASK: u8 = SHAPE_HAS_TO_PRIMITIVE | SHAPE_HAS_TO_STRING_TAG | SHAPE_HAS_CALLEE;
+        self.shapes
+            .get(shape.0 as usize)
+            .is_none_or(|s| s.flags & MASK != 0)
+    }
+
+    /// Returns `true` when `shape` contains any visible (non-private) symbol property.
+    /// Missing shapes return `true` so callers take the general listing path.
+    #[inline(always)]
+    pub(crate) fn has_symbol(&self, shape: ShapeId) -> bool {
+        self.shapes
+            .get(shape.0 as usize)
+            .is_none_or(|s| s.flags & SHAPE_HAS_SYMBOL != 0)
     }
 
     /// Returns the property count when every property of dynamic `shape` has default
@@ -427,7 +370,7 @@ impl ShapeTable {
         }
     }
 
-    fn find_transition(
+    pub(crate) fn find_transition(
         &self,
         parent: ShapeId,
         atom: Atom,
@@ -577,6 +520,36 @@ impl ShapeTable {
         }
     }
 
+    pub(crate) fn transition_named(
+        &mut self,
+        parent: ShapeId,
+        atom: Atom,
+        flags: PropertyFlags,
+    ) -> ShapeId {
+        if let Some(next) = self.find_transition(parent, atom, flags) {
+            return next;
+        }
+        if parent.is_reserved() && parent != ShapeId::EMPTY && parent != ShapeId::DENSE_ARRAY {
+            return ShapeId::DICT;
+        }
+        let count = self
+            .shape(parent)
+            .map_or(MAX_NAMED_SHAPE_PROPS, |shape| shape.prop_count);
+        if self.shapes.len() < MAX_TOTAL_SHAPES
+            && count < MAX_NAMED_SHAPE_PROPS
+            && self.lookup(parent, atom).is_none()
+        {
+            return self.add_transition(parent, count, atom, flags);
+        }
+        ShapeId::DICT
+    }
+
+    #[cfg(test)]
+    pub(crate) fn computed_branches_in_use(&self) -> usize {
+        let used = |shape: &Shape| usize::from(shape.computed_branches);
+        self.shapes.iter().map(used).sum()
+    }
+
     /// Whether an object with `shape` that gets the computed key `atom` should keep a shape. It
     /// does when it is small, and when another object took the same way before.
     pub(crate) fn expects_computed(&self, shape: ShapeId, atom: Atom) -> bool {
@@ -595,10 +568,20 @@ impl ShapeTable {
         if let Some(next) = self.find_transition(parent, atom, flags) {
             return next;
         }
-        let fits = self
-            .shape(parent)
-            .is_some_and(|shape| shape.prop_count < computed_limit(atom));
-        if (parent != ShapeId::EMPTY && !parent.is_dynamic()) || !fits {
+        if parent != ShapeId::EMPTY && !parent.is_dynamic() {
+            return ShapeId::DICT;
+        }
+        let Some(shape) = self.shape(parent) else {
+            return ShapeId::DICT;
+        };
+        if shape.prop_count < computed_limit(atom) {
+            return self.transition_bounded(parent, atom, flags);
+        }
+        if shape.prop_count >= MAX_SHAPE_PROPS
+            || shape.computed_branches >= MAX_REPEATED_COMPUTED_BRANCHES
+            || self.shapes.len() >= MAX_TOTAL_SHAPES
+            || !self.confirm_computed(parent, atom)
+        {
             return ShapeId::DICT;
         }
         self.transition_bounded(parent, atom, flags)
@@ -706,11 +689,23 @@ impl ShapeTable {
         if parent_flags & SHAPE_HAS_CALLEE != 0 || atom == Atom::CALLEE {
             flags_byte |= SHAPE_HAS_CALLEE;
         }
+        if parent_flags & SHAPE_HAS_TO_PRIMITIVE != 0
+            || atom == Atom::VALUE_OF
+            || atom == Atom::TO_STRING
+            || atom == Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_PRIMITIVE)
+        {
+            flags_byte |= SHAPE_HAS_TO_PRIMITIVE;
+        }
         if parent_flags & SHAPE_ALL_PLAIN_DATA != 0
             && flags == PropertyFlags::DEFAULT
             && !atom.is_symbol()
         {
             flags_byte |= SHAPE_ALL_PLAIN_DATA;
+        }
+        if parent_flags & SHAPE_HAS_SYMBOL != 0
+            || (atom.is_symbol() && !crate::vm::is_private_atom(atom))
+        {
+            flags_byte |= SHAPE_HAS_SYMBOL;
         }
         let id = ShapeId(self.shapes.len() as u32);
         self.shapes.push(Shape {
@@ -824,6 +819,11 @@ impl ShapeTable {
         self.global_proto_epoch
     }
 
+    #[inline]
+    pub fn proto_write_epoch(&self) -> u32 {
+        self.proto_write_epoch
+    }
+
     #[inline(always)]
     fn plain_array_word0_for(proto: ObjectId) -> u64 {
         (u64::from(proto.raw()) << 32) | u64::from(ShapeId::DENSE_ARRAY.0)
@@ -857,6 +857,13 @@ impl ShapeTable {
         self.own_accessor_epoch
     }
 
+    /// Epoch bumped only when GC frees objects or all epochs reset, never on property defines.
+    /// Keeps shape-slot closure target caches alive across unrelated `Object.defineProperty` calls.
+    #[inline(always)]
+    pub(crate) fn gc_object_epoch(&self) -> u32 {
+        self.gc_object_epoch
+    }
+
     /// Invalidates cached own-dictionary accessors after a dictionary accessor changes or drops.
     /// Leaves prototype epochs untouched so unrelated prototype caches survive.
     #[inline]
@@ -881,6 +888,7 @@ impl ShapeTable {
         let slot = &mut self.proto_epochs[bucket & (PROTO_EPOCH_BUCKETS - 1)];
         *slot = slot.wrapping_add(1);
         self.global_proto_epoch = self.global_proto_epoch.wrapping_add(1);
+        self.proto_write_epoch = self.proto_write_epoch.wrapping_add(1);
         self.plain_array_word0 = INVALID_PLAIN_ARRAY_WORD0;
         *slot
     }
@@ -896,288 +904,24 @@ impl ShapeTable {
             *epoch = epoch.wrapping_add(1);
         }
         self.global_proto_epoch = self.global_proto_epoch.wrapping_add(1);
+        self.proto_write_epoch = self.proto_write_epoch.wrapping_add(1);
         self.plain_array_word0 = INVALID_PLAIN_ARRAY_WORD0;
         self.own_accessor_epoch = self.own_accessor_epoch.wrapping_add(1);
+        self.gc_object_epoch = self.gc_object_epoch.wrapping_add(1);
+    }
+
+    /// Invalidates object-id prototype caches after GC freed objects without bumping
+    /// `proto_write_epoch`, which guards only permanent realm-rooted prototypes.
+    pub fn bump_gc_proto_epochs(&mut self) {
+        for epoch in &mut self.proto_epochs {
+            *epoch = epoch.wrapping_add(1);
+        }
+        self.global_proto_epoch = self.global_proto_epoch.wrapping_add(1);
+        self.plain_array_word0 = INVALID_PLAIN_ARRAY_WORD0;
+        self.own_accessor_epoch = self.own_accessor_epoch.wrapping_add(1);
+        self.gc_object_epoch = self.gc_object_epoch.wrapping_add(1);
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use core::num::NonZeroU32;
-
-    fn atom(raw: u32) -> Atom {
-        Atom(raw)
-    }
-
-    #[test]
-    fn reserved_shape_ids_match_the_contract() {
-        assert_eq!(ShapeId::EMPTY.0, 0);
-        assert_eq!(ShapeId::DICT.0, 1);
-        assert_eq!(ShapeId::HOST_OBJ.0, 2);
-        assert_eq!(ShapeId::HOST_FN.0, 3);
-        assert_eq!(ShapeId::PROXY.0, 4);
-        assert_eq!(ShapeId::DENSE_ARRAY.0, 5);
-        assert_eq!(ShapeId::FIRST_DYNAMIC, 6);
-        assert!(ShapeId::EMPTY.is_reserved());
-        assert!(!ShapeId(ShapeId::FIRST_DYNAMIC).is_reserved());
-    }
-
-    #[test]
-    fn pool_helpers_match_slab_classes() {
-        assert_eq!(pool_for_prop_count(0), 0);
-        assert_eq!(inline_slot_count(0), 0);
-        assert_eq!(pool_for_prop_count(1), 1);
-        assert_eq!(pool_for_prop_count(2), 1);
-        assert_eq!(inline_slot_count(2), 2);
-        assert_eq!(pool_for_prop_count(3), 2);
-        assert_eq!(pool_for_prop_count(4), 2);
-        assert_eq!(inline_slot_count(4), 4);
-        assert_eq!(pool_for_prop_count(5), 3);
-        assert_eq!(pool_for_prop_count(64), 3);
-        assert_eq!(inline_slot_count(64), 8);
-    }
-
-    #[test]
-    fn transitions_share_and_lookup_properties() {
-        let mut table = ShapeTable::new();
-        let flags = PropertyFlags::DEFAULT;
-        let first = table.transition(ShapeId::EMPTY, atom(1), flags);
-        let second = table.transition(first, atom(2), flags);
-        assert_eq!(second, table.transition(first, atom(2), flags));
-        assert_ne!(first, second);
-        assert_eq!(table.lookup(first, atom(1)).map(|s| s.offset), Some(0));
-        assert_eq!(table.lookup(second, atom(1)).map(|s| s.offset), Some(0));
-        assert_eq!(table.lookup(second, atom(2)).map(|s| s.offset), Some(1));
-        assert_eq!(table.lookup(second, atom(3)), None);
-        assert_eq!(table.lookup(ShapeId::EMPTY, atom(1)), None);
-        assert_eq!(table.lookup(ShapeId::DICT, atom(1)), None);
-    }
-
-    #[test]
-    fn transition_table_branches_and_builds_lookup_map() {
-        let mut table = ShapeTable::new();
-        let flags = PropertyFlags::DEFAULT;
-        let a = table.transition(ShapeId::EMPTY, atom(1), flags);
-        let ab = table.transition(a, atom(2), flags);
-        let ac = table.transition(a, atom(3), flags);
-        assert_ne!(ab, ac);
-        let mut current = ShapeId::EMPTY;
-        for index in 0..=MAX_FAST_LOOKUP_PROPS {
-            current = table.transition(current, atom(10 + u32::from(index)), flags);
-        }
-        for index in 0..=MAX_FAST_LOOKUP_PROPS {
-            let slot = table.lookup(current, atom(10 + u32::from(index)));
-            assert_eq!(slot.map(|s| s.offset), Some(index));
-        }
-        assert_eq!(
-            table.shape(current).map(|shape| shape.prop_count()),
-            Some(MAX_FAST_LOOKUP_PROPS + 1)
-        );
-    }
-
-    fn chain(table: &mut ShapeTable, start: ShapeId, names: core::ops::Range<u32>) -> Vec<ShapeId> {
-        let mut shapes = vec![start];
-        for name in names {
-            let parent = shapes[shapes.len() - 1];
-            table.prepare_named(parent, atom(name));
-            shapes.push(table.transition(parent, atom(name), PropertyFlags::DEFAULT));
-        }
-        shapes
-    }
-
-    #[test]
-    fn shapes_that_share_a_table_see_only_their_own_names() {
-        let mut table = ShapeTable::new();
-        let shapes = chain(&mut table, ShapeId::EMPTY, 0..100);
-        for (count, &shape) in shapes.iter().enumerate() {
-            for name in 0..100u32 {
-                let own = (name < count as u32).then_some(name as u16);
-                let found = table.lookup(shape, atom(name)).map(|slot| slot.offset);
-                assert_eq!(found, own, "{name} in {count}");
-            }
-        }
-        let mut branch = chain(&mut table, shapes[50], 70..90);
-        branch.extend(chain(&mut table, shapes[100], 100..110));
-        for name in 0..110u32 {
-            let found = table.lookup(branch[20], atom(name)).map(|slot| slot.offset);
-            let own = match name {
-                0..50 => Some(name as u16),
-                70..90 => Some(name as u16 - 20),
-                _ => None,
-            };
-            assert_eq!(found, own, "{name} in the branch");
-            let first = table
-                .lookup(shapes[100], atom(name))
-                .map(|slot| slot.offset);
-            assert_eq!(
-                first,
-                (name < 100).then_some(name as u16),
-                "{name} in the first"
-            );
-        }
-    }
-
-    #[test]
-    fn many_names_need_one_entry_each() {
-        let mut table = ShapeTable::new();
-        let shapes = chain(&mut table, ShapeId::EMPTY, 0..600);
-        let last = usize::from(MAX_NAMED_SHAPE_PROPS);
-        assert!(shapes[last].is_dynamic());
-        assert_eq!(shapes[last + 1], ShapeId::DICT);
-        let entries: usize = table.names.iter().map(HashMap::len).sum();
-        assert_eq!(entries, last);
-        let other = table.transition(shapes[80], atom(1000), PropertyFlags::DEFAULT);
-        assert_eq!(other, ShapeId::DICT);
-    }
-
-    #[test]
-    fn symbol_computed_keys_keep_shapes_past_the_string_limit() {
-        let mut table = ShapeTable::new();
-        let flags = PropertyFlags::DEFAULT;
-        let mut parent = ShapeId::EMPTY;
-        for index in 0..20u32 {
-            parent = table.transition(parent, atom(index), flags);
-        }
-        let symbol = Atom::from_symbol(SymbolId(100));
-        assert!(table.expects_computed(parent, symbol));
-        let with_symbol = table.transition_computed(parent, symbol);
-        assert!(with_symbol.is_dynamic());
-        let string = atom(100);
-        assert!(!table.expects_computed(parent, string));
-        assert_eq!(table.transition_computed(parent, string), ShapeId::DICT);
-        for index in 0..MAX_COMPUTED_BRANCHES - 1 {
-            let name = Atom::from_symbol(SymbolId(200 + u32::from(index)));
-            assert!(table.transition_computed(parent, name).is_dynamic());
-        }
-        let last = Atom::from_symbol(SymbolId(200 + u32::from(MAX_COMPUTED_BRANCHES - 1)));
-        assert_eq!(table.transition_computed(parent, last), ShapeId::DICT);
-    }
-
-    #[test]
-    fn property_limit_falls_back_to_dict_and_reserved_shapes_stay_sentinel() {
-        let mut table = ShapeTable::new();
-        let flags = PropertyFlags::DEFAULT;
-        let mut current = ShapeId::EMPTY;
-        for index in 0..MAX_SHAPE_PROPS {
-            current = table.transition(current, atom(100 + u32::from(index)), flags);
-        }
-        assert!(current.is_dynamic());
-        assert_eq!(table.transition(current, atom(200), flags), ShapeId::DICT);
-        assert_eq!(
-            table.transition(ShapeId::DICT, atom(1), flags),
-            ShapeId::DICT
-        );
-        assert_eq!(
-            table.transition(ShapeId::HOST_OBJ, atom(1), flags),
-            ShapeId::DICT
-        );
-        assert_eq!(
-            table.transition(ShapeId::HOST_FN, atom(1), flags),
-            ShapeId::DICT
-        );
-        assert_eq!(
-            table.transition(ShapeId::PROXY, atom(1), flags),
-            ShapeId::DICT
-        );
-    }
-
-    #[test]
-    fn deleting_last_property_returns_parent_and_middle_returns_dict() {
-        let mut table = ShapeTable::new();
-        let flags = PropertyFlags::DEFAULT;
-        let a = table.transition(ShapeId::EMPTY, atom(1), flags);
-        let ab = table.transition(a, atom(2), flags);
-        assert_eq!(table.delete_property(ab, atom(2)), a);
-        assert_eq!(table.delete_property(ab, atom(1)), ShapeId::DICT);
-        assert_eq!(table.delete_property(a, atom(1)), ShapeId::EMPTY);
-        assert_eq!(table.delete_property(ab, atom(9)), ab);
-        assert_eq!(table.without(ab, atom(9), true), None);
-        assert_eq!(table.without(ab, atom(2), false), Some(a));
-        assert_eq!(table.without(ab, atom(1), false), None);
-        let b = table.without(ab, atom(1), true).expect("a new shape");
-        assert_eq!(table.without(ab, atom(1), false), Some(b));
-        assert_eq!(table.lookup(b, atom(2)).map(|slot| slot.offset), Some(0));
-        assert_eq!(table.lookup(b, atom(1)), None);
-        assert_eq!(
-            table.delete_property(ShapeId::EMPTY, atom(1)),
-            ShapeId::DICT
-        );
-    }
-
-    #[test]
-    fn proto_epochs_bump_per_bucket_and_globally() {
-        let mut table = ShapeTable::new();
-        assert_eq!(table.proto_epoch(0), 0);
-        let object = ObjectId::new(NonZeroU32::new(21).expect("21 is nonzero"));
-        let bumped = table.bump_proto_for_object(object);
-        assert_eq!(bumped, 1);
-        assert_eq!(table.proto_epoch_for(object), 1);
-        assert_eq!(table.proto_epoch(((object.raw() + 1) % 16) as usize), 0);
-        assert_eq!(table.global_proto_epoch(), 1);
-        table.bump_all_proto_epochs();
-        assert_eq!(table.proto_epoch(0), 1);
-        assert_eq!(table.proto_epoch((object.raw() & 15) as usize), 2);
-        assert_eq!(table.proto_epoch(15), 1);
-        assert_eq!(table.global_proto_epoch(), 2);
-        let before = table.global_proto_epoch();
-        let ordinary = table.transition(ShapeId::EMPTY, atom(1), PropertyFlags::DEFAULT);
-        assert!(ordinary.is_dynamic());
-        assert_eq!(table.global_proto_epoch(), before);
-        let accessor = table.transition(
-            ordinary,
-            atom(2),
-            PropertyFlags::DEFAULT.union(PropertyFlags::ACCESSOR),
-        );
-        assert!(accessor.is_dynamic());
-        assert_eq!(table.global_proto_epoch(), before + 1);
-        let non_writable = table.transition(
-            accessor,
-            atom(3),
-            PropertyFlags::ENUMERABLE | PropertyFlags::CONFIGURABLE,
-        );
-        assert!(non_writable.is_dynamic());
-        assert_eq!(table.global_proto_epoch(), before + 2);
-    }
-
-    #[test]
-    fn flags_cover_attributes_and_prototype_ic_invalidation() {
-        let combined = PropertyFlags::WRITABLE | PropertyFlags::ENUMERABLE;
-        assert!(combined.contains(PropertyFlags::WRITABLE));
-        assert!(!combined.contains(PropertyFlags::CONFIGURABLE));
-        assert!(!combined.invalidates_prototype_ic());
-        assert!(PropertyFlags::ACCESSOR.invalidates_prototype_ic());
-        assert!(PropertyFlags::ENUMERABLE.invalidates_prototype_ic());
-        assert!(PropertyFlags::DEFAULT.contains(PropertyFlags::CONFIGURABLE));
-    }
-
-    #[test]
-    fn changed_attributes_keep_every_name_in_its_slot() {
-        let mut table = ShapeTable::new();
-        for count in [1u32, 3, 9, 64] {
-            let shapes = chain(&mut table, ShapeId::DENSE_ARRAY, 0..count);
-            let shape = shapes[shapes.len() - 1];
-            let frozen = table
-                .with_attributes(shape, |_, _| PropertyFlags::ENUMERABLE)
-                .expect("frozen");
-            let again = table
-                .with_attributes(shape, |_, _| PropertyFlags::ENUMERABLE)
-                .expect("again");
-            assert_eq!(frozen, again);
-            assert_ne!(frozen, shape);
-            assert_eq!(table.with_attributes(shape, |_, old| old), Some(shape));
-            for name in 0..count {
-                let slot = table.lookup(frozen, atom(name)).expect("name");
-                assert_eq!(u32::from(slot.offset), name);
-                assert_eq!(slot.flags, PropertyFlags::ENUMERABLE);
-                let old = table.lookup(shape, atom(name)).expect("name");
-                assert_eq!(old.flags, PropertyFlags::DEFAULT);
-            }
-        }
-        let shapes = chain(&mut table, ShapeId::EMPTY, 0..100);
-        let changed = table.with_attributes(shapes[100], |_, _| PropertyFlags::NONE);
-        assert_eq!(changed, Some(ShapeId::DICT));
-        let same = table.with_attributes(ShapeId::DICT, |_, old| old);
-        assert_eq!(same, Some(ShapeId::DICT));
-    }
-}
+mod tests;

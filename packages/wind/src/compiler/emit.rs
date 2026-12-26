@@ -15,9 +15,9 @@ use smallvec::SmallVec;
 use crate::atom::Atom;
 use crate::compiler::buffers::BufferPool;
 use crate::compiler::bytecode::*;
+use crate::compiler::bytecode::entry;
 use crate::compiler::scope::analysis::Facts;
 use crate::compiler::scope::{Binding, BindingKind, ScopeFrame, UpvalueCache};
-use crate::compiler::verify::verify_chunk_inner;
 use crate::parser::PError as JsError;
 use crate::error::{ErrorKind, Span};
 use crate::heap::Heap;
@@ -29,6 +29,7 @@ use crate::value::{ChunkId, Value};
 mod scope_ops;
 mod shared;
 mod tables;
+pub(crate) use tables::{CompilerScratch, FuncStack, ScratchSlot};
 
 /// Registers that an instruction can name. The last index stays free, because some operands use
 /// it to say that there is no register.
@@ -95,7 +96,7 @@ pub(crate) struct FuncCtx {
     pub parent: Option<usize>,
     pub strict: bool,
     pub code: Vec<u32>,
-    pub spans: Vec<Span>,
+    pub spans: SpanWriter,
     pub consts: Vec<Value>,
     pub const_map: FxHashMap<u64, u32>,
     pub chunk_atoms: Vec<Atom>,
@@ -104,6 +105,10 @@ pub(crate) struct FuncCtx {
     pub name_consts: FxHashMap<Atom, u32>,
     pub ic_atoms: Vec<Atom>,
     pub literal_ics: [u64; 4],
+    pub ic_shared_mask: u64,
+    pub ic_shared_map: FxHashMap<Atom, u8>,
+    pub ancestor_has_dynamic: bool,
+    pub has_shared_scopes: bool,
     pub upvalues: Vec<UpvalueDesc>,
     pub upvalue_cache: UpvalueCache,
     pub dynamic_scopes: SmallVec<[crate::compiler::dynamic_scope::DynamicScope; 1]>,
@@ -111,6 +116,7 @@ pub(crate) struct FuncCtx {
     pub(super) yield_cleanups: Vec<super::stmt::YieldCleanup>,
     pub child_chunks: Vec<ChunkId>,
     pub const_arrays: Vec<ConstArray>,
+    pub class_defs: Vec<ClassDef>,
     pub labels: SmallVec<[Option<usize>; 8]>,
     pub last_op: Option<usize>,
     pub last_label: Option<usize>,
@@ -124,6 +130,7 @@ pub(crate) struct FuncCtx {
     pub locals: crate::compiler::local_facts::LocalFacts,
     pub name: Atom,
     pub flags: u16,
+    pub scan_bits: u8,
     pub param_count: u16,
     /// How many arguments stay in their registers because no `arguments` object exists before a
     /// call needs it, or 0 when the function starts by making one.
@@ -135,7 +142,6 @@ pub(crate) struct FuncCtx {
     /// once for each function with a constant, would take longer than compiling it.
     pub body: Range,
     pub source_span: Span,
-    pub text_span: Span,
     /// The label of `ChunkBody::body_start`.
     pub body_label: Option<usize>,
     pub expected_slots: u8,
@@ -166,7 +172,7 @@ pub(crate) struct FuncCtx {
     pub string_inited_regs: [u64; 4],
 }
 
-const SMALL_MAP_LIMIT: usize = 8;
+pub(crate) const SMALL_MAP_LIMIT: usize = 8;
 
 /// Generated data can have more property names than an instruction can address. They leave the
 /// end of the table to global variables, because only a property can be named by a register.
@@ -180,7 +186,7 @@ impl FuncCtx {
             parent,
             strict,
             code: Vec::new(),
-            spans: Vec::new(),
+            spans: SpanWriter::new(),
             consts: Vec::new(),
             const_map: FxHashMap::default(),
             chunk_atoms: Vec::new(),
@@ -188,6 +194,10 @@ impl FuncCtx {
             name_consts: FxHashMap::default(),
             ic_atoms: Vec::new(),
             literal_ics: [0; 4],
+            ic_shared_mask: 0,
+            ic_shared_map: FxHashMap::default(),
+            ancestor_has_dynamic: false,
+            has_shared_scopes: false,
             upvalues: Vec::new(),
             upvalue_cache: UpvalueCache::default(),
             dynamic_scopes: SmallVec::new(),
@@ -195,6 +205,7 @@ impl FuncCtx {
             yield_cleanups: Vec::new(),
             child_chunks: Vec::new(),
             const_arrays: Vec::new(),
+            class_defs: Vec::new(),
             labels: SmallVec::new(),
             last_op: None,
             last_label: None,
@@ -208,6 +219,7 @@ impl FuncCtx {
             locals: Default::default(),
             name,
             flags: 0,
+            scan_bits: 0,
             param_count: 0,
             kept_arguments: 0,
             arguments_length_reg: None,
@@ -215,7 +227,6 @@ impl FuncCtx {
             eval: Default::default(),
             body: Range::EMPTY,
             source_span: Span::default(),
-            text_span: Span::default(),
             body_label: None,
             expected_slots: 0,
             ctor_samples: 0,
@@ -252,6 +263,40 @@ impl FuncCtx {
             }
         }
     }
+
+    /// True when the last emitted instruction is `Return` or `Ext(Throw)`, without rescanning the
+    /// code buffer. Falls back to `ends_safely_code` only when `last_op` was cleared.
+    pub(crate) fn ends_safely(&self) -> bool {
+        let Some(pc) = self.last_op else {
+            return crate::compiler::bytecode::entry::ends_safely_code(&self.code);
+        };
+        let Some(&word) = self.code.get(pc) else {
+            return false;
+        };
+        match decode_op(word) {
+            Opcode::Return => pc + 1 == self.code.len(),
+            Opcode::Ext => pc + 2 == self.code.len() && decode_a(word) == ExtOp::Throw as u8,
+            _ => false,
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn new_boxed(parent: Option<usize>, strict: bool, arrow: bool, name: Atom) -> Box<FuncCtx> {
+    Box::new(FuncCtx::new(parent, strict, arrow, name))
+}
+
+#[derive(Default)]
+pub(crate) struct FuncSnapshotCache {
+    pub(crate) parent: Option<std::sync::Arc<crate::compiler::lazy::LazyParentSnapshot>>,
+    pub(crate) full: Option<(
+        i64,
+        u32,
+        std::sync::Arc<crate::compiler::lazy::LazyCompilerSnapshot>,
+    )>,
+    #[cfg(test)]
+    pub(crate) restored_origin: Option<i64>,
 }
 
 /// Whole-program compiler state shared across nested function chunks.
@@ -261,7 +306,7 @@ pub(crate) struct Compiler<'a> {
     pub heap: &'a mut Heap,
     pub atoms: &'a mut crate::atom::AtomTable,
     pub chunks: &'a mut ChunkArena,
-    pub funcs: Vec<FuncCtx>,
+    pub funcs: FuncStack,
     pub cur: usize,
     pub next_binding_id: u32,
     pub atom_this: Atom,
@@ -270,9 +315,10 @@ pub(crate) struct Compiler<'a> {
     pub atom_eval: Atom,
     pub atom_push: Atom,
     pub const_atoms: FxHashSet<Atom>,
-    scratch_jump: Vec<bool>,
+    pub(super) scratch_jump: Vec<bool>,
     pub(crate) buffers: BufferPool,
-    spare_tables: Vec<tables::Tables>,
+    #[allow(clippy::vec_box)]
+    pub(super) spare_funcs: Vec<Box<FuncCtx>>,
     pub(crate) pending_instance_fields: Vec<(PropKey, ExprId)>,
     pub(crate) private_scopes: Vec<Vec<(Atom, Atom)>>,
     /// Set when this source needs more registers than exist. See `spill.rs`.
@@ -284,6 +330,8 @@ pub(crate) struct Compiler<'a> {
     pub(crate) proposals: bool,
     pub(crate) lazy_plan: Option<Box<(usize, crate::compiler::lazy_store::LazyPlan)>>,
     pub(crate) pending_lazy_plan: Option<Box<crate::compiler::lazy_store::LazyPlan>>,
+    pub(crate) private_epoch: u32,
+    pub(crate) snapshot_cache: Vec<FuncSnapshotCache>,
     /// Facts about each function, computed at most once per source.
     pub(crate) facts: FxHashMap<FnId, Rc<Facts>>,
 }
@@ -298,19 +346,20 @@ impl<'a> Compiler<'a> {
         chunks: &'a mut ChunkArena,
         spill: bool,
     ) -> Self {
-        let atom_this = atoms.intern("this");
-        let atom_arguments = atoms.intern("arguments");
+        let atom_this = atoms.known_or_intern(Atom::THIS, "this");
+        let atom_arguments = atoms.known_or_intern(Atom::ARGUMENTS, "arguments");
         // The dot keeps the hidden binding apart from every identifier.
-        let atom_new_target = atoms.intern("new.target");
-        let atom_eval = atoms.intern("eval");
-        let atom_push = atoms.intern("push");
+        let atom_new_target = atoms.known_or_intern(Atom::NEW_TARGET, "new.target");
+        let atom_eval = atoms.known_or_intern(Atom::EVAL, "eval");
+        let atom_push = atoms.known_or_intern(Atom::PUSH, "push");
+        let (funcs, buffers, spare_funcs, scratch_jump) = chunks.take_compiler_scratch();
         Self {
             arena,
             strings,
             heap,
             atoms,
             chunks,
-            funcs: Vec::new(),
+            funcs,
             cur: 0,
             next_binding_id: 1,
             atom_this,
@@ -319,9 +368,9 @@ impl<'a> Compiler<'a> {
             atom_eval,
             atom_push,
             const_atoms: FxHashSet::default(),
-            scratch_jump: Vec::new(),
-            buffers: BufferPool::default(),
-            spare_tables: Vec::new(),
+            scratch_jump,
+            buffers,
+            spare_funcs,
             pending_instance_fields: Vec::new(),
             private_scopes: Vec::new(),
             spill,
@@ -332,18 +381,34 @@ impl<'a> Compiler<'a> {
             proposals: false,
             lazy_plan: None,
             pending_lazy_plan: None,
+            private_epoch: 0,
+            snapshot_cache: Vec::new(),
             facts: FxHashMap::default(),
         }
     }
 
     #[inline]
     pub(crate) fn ctx(&self) -> &FuncCtx {
-        &self.funcs[self.cur]
+        debug_assert_eq!(self.cur, self.funcs.len().saturating_sub(1));
+        self.funcs.top()
     }
 
     #[inline]
     pub(crate) fn ctx_mut(&mut self) -> &mut FuncCtx {
-        &mut self.funcs[self.cur]
+        debug_assert_eq!(self.cur, self.funcs.len().saturating_sub(1));
+        self.funcs.top_mut()
+    }
+
+    pub(crate) fn invalidate_snapshot(&mut self, index: usize) {
+        if let Some(slot) = self.snapshot_cache.get_mut(index) {
+            #[cfg(test)]
+            assert!(
+                slot.restored_origin.is_none(),
+                "restored ancestor snapshot invalidated"
+            );
+            slot.parent = None;
+            slot.full = None;
+        }
     }
 
     /// Stays out of line, because the new state would take stack in every nested class.
@@ -357,11 +422,16 @@ impl<'a> Compiler<'a> {
         name: Atom,
     ) {
         let index = self.funcs.len();
-        let mut ctx = FuncCtx::new(parent, strict, arrow, name);
+        let mut ctx = if let Some(mut ctx) = self.spare_funcs.pop() {
+            ctx.reset_for_reuse(parent, strict, name);
+            ctx
+        } else {
+            new_boxed(parent, strict, arrow, name)
+        };
+        ctx.ancestor_has_dynamic = parent.is_some_and(|p| {
+            self.funcs[p].ancestor_has_dynamic || !self.funcs[p].dynamic_scopes.is_empty()
+        });
         self.buffers.lend(&mut ctx);
-        if let Some(tables) = self.spare_tables.pop() {
-            tables.lend(&mut ctx);
-        }
         if let Some(outer) = parent.filter(|_| arrow).map(|parent| &self.funcs[parent]) {
             ctx.class_init = outer.class_init;
             ctx.super_call = outer.super_call;
@@ -379,7 +449,7 @@ impl<'a> Compiler<'a> {
     /// Emits one instruction word and records its span.
     #[inline]
     pub(crate) fn emit(&mut self, word: u32, span: Span) {
-        let f = &mut self.funcs[self.cur];
+        let f = self.ctx_mut();
         f.code.push(word);
         f.spans.push(span);
     }
@@ -387,7 +457,7 @@ impl<'a> Compiler<'a> {
     /// Emits an instruction header; raw `emit` is only for payload words.
     #[inline]
     pub(crate) fn emit_op(&mut self, word: u32, span: Span) {
-        let f = &mut self.funcs[self.cur];
+        let f = self.ctx_mut();
         f.last_op = Some(f.code.len());
         f.code.push(word);
         f.spans.push(span);
@@ -395,11 +465,17 @@ impl<'a> Compiler<'a> {
 
     #[inline]
     pub(crate) fn emit_abc(&mut self, op: Opcode, a: u8, b: u8, c: u8, span: Span) {
+        if matches!(op, Opcode::KeepArguments | Opcode::ApplyArguments) {
+            self.ctx_mut().scan_bits |= entry::SCAN_EXTRA_ARGS;
+        }
         self.emit_op(encode_abc(op, a, b, c), span);
     }
 
     #[inline]
     pub(crate) fn emit_abx(&mut self, op: Opcode, a: u8, bx: u16, span: Span) {
+        if matches!(op, Opcode::KeepArguments | Opcode::ApplyArguments) {
+            self.ctx_mut().scan_bits |= entry::SCAN_EXTRA_ARGS;
+        }
         self.emit_op(encode_abx(op, a, bx), span);
     }
 
@@ -416,9 +492,26 @@ impl<'a> Compiler<'a> {
     /// Emits a two-word `Ext` instruction: header and payload.
     #[inline]
     pub(crate) fn emit_ext(&mut self, op: ExtOp, arg0: u16, payload: u32, span: Span) {
+        let bits = match op {
+            ExtOp::Await => entry::SCAN_AWAIT,
+            ExtOp::CallDirectEval => entry::SCAN_NEW_TARGET | entry::SCAN_EXTRA_ARGS,
+            ExtOp::GetNewTarget | ExtOp::SuperConstruct => entry::SCAN_NEW_TARGET,
+            ExtOp::CreateArguments
+            | ExtOp::RestParams
+            | ExtOp::GetArgumentsLength
+            | ExtOp::GetArgument
+            | ExtOp::CallSpread
+            | ExtOp::ConstructSpread => entry::SCAN_EXTRA_ARGS,
+            _ => 0,
+        };
+        let f = self.ctx_mut();
+        if bits != 0 {
+            f.scan_bits |= bits;
+        }
         let header = encode_abx(Opcode::Ext, op as u8, arg0);
-        self.emit_op(header, span);
-        self.emit(payload, span);
+        f.last_op = Some(f.code.len());
+        f.code.extend_from_slice(&[header, payload]);
+        f.spans.push_n(span, 2);
     }
 
     /// Emits an `await` of the temporary `src`, which it may overwrite. The number of registers
@@ -781,9 +874,7 @@ impl<'a> Compiler<'a> {
     pub(crate) fn ic_slot(&mut self, atom: Atom) -> Option<u8> {
         let f = self.ctx_mut();
         if f.ic_atoms.len() < 256 {
-            let idx = f.ic_atoms.len() as u8;
-            f.ic_atoms.push(atom);
-            return Some(idx);
+            return Some(f.push_shared_ic(atom));
         }
         f.shared_ic_slot(atom)
     }
@@ -795,6 +886,7 @@ impl<'a> Compiler<'a> {
 
     /// Adds a scope frame and returns its index.
     pub(crate) fn push_scope_frame(&mut self, start_reg: u8) -> usize {
+        self.invalidate_snapshot(self.cur);
         let f = self.ctx_mut();
         let frame = ScopeFrame::new(start_reg, f.wide_locals_next);
         f.scopes.push(frame);
@@ -802,6 +894,7 @@ impl<'a> Compiler<'a> {
     }
 
     pub(crate) fn pop_scope_frame(&mut self) {
+        self.invalidate_snapshot(self.cur);
         let f = self.ctx_mut();
         f.scopes.pop();
     }
@@ -836,6 +929,7 @@ impl<'a> Compiler<'a> {
         if kind == BindingKind::Const || kind == BindingKind::FunctionName {
             self.const_atoms.insert(atom);
         }
+        self.invalidate_snapshot(self.cur);
         let id = self.alloc_binding_id();
         let owner = self.cur;
         let binding = Binding {
@@ -850,82 +944,10 @@ impl<'a> Compiler<'a> {
             needs_tdz,
             captured: false,
         };
-        let frame_idx = self.ctx().scopes.len().saturating_sub(1);
-        if let Some(frame) = self.ctx_mut().scopes.get_mut(frame_idx) {
+        let ctx = self.ctx_mut();
+        if let Some(frame) = ctx.scopes.last_mut() {
             frame.push_binding(binding);
         }
         Ok(())
-    }
-
-    /// Compiles a script body starting from a global/root chunk.
-    #[optimize(size)]
-    pub(crate) fn finalize_current(&mut self) -> Result<ChunkId, JsError> {
-        let mut f = self.funcs.pop().ok_or_else(|| {
-            JsError::new(ErrorKind::InternalError, "missing active compiler frame")
-        })?;
-        crate::compiler::resolve_jumps(&mut f)?;
-        let max_regs = f.max_regs.max(1);
-        let mut handlers = Vec::with_capacity(f.handlers_pending.len());
-        for pending in &f.handlers_pending {
-            let try_start = crate::compiler::label_pos(&f, pending.try_start)? as u32;
-            let try_end = crate::compiler::label_pos(&f, pending.try_end)? as u32;
-            let handler_pc = crate::compiler::label_pos(&f, pending.handler)? as u32;
-            handlers.push(ExceptionHandler {
-                try_start,
-                try_end,
-                handler_pc,
-                catch_reg: pending.catch_reg,
-                is_finally: pending.is_finally,
-            });
-        }
-        let body_start = match f.body_label {
-            Some(label) => crate::compiler::label_pos(&f, label)? as u32,
-            None => 0,
-        };
-        let finished = self.buffers.finish(&mut f);
-        let cold = ChunkBody::pack_cold(
-            f.chunk_atoms,
-            handlers.into_boxed_slice(),
-            f.child_chunks,
-            f.const_arrays.into_boxed_slice(),
-            finished.span_index,
-            body_start,
-        );
-        let mut body = ChunkBody {
-            name: f.name,
-            inferred_name: Atom::INVALID,
-            flags: ChunkFlags(f.flags),
-            param_count: f.param_count,
-            length: f.param_count,
-            max_regs,
-            code: finished.code,
-            consts: f.consts,
-            ics: Box::default(),
-            ic_atoms: finished.ic_atoms,
-            pics: Box::default(),
-            upvalues: f.upvalues,
-            spans: finished.spans,
-            source_span: f.source_span,
-            cold,
-            expected_slots: f.expected_slots,
-            ctor_samples: f.ctor_samples,
-        };
-        if f.steps_before_jump {
-            crate::compiler::verify::fuse_superinstructions(&mut body, &mut self.scratch_jump);
-        }
-        verify_chunk_inner(&body)?;
-        let tables = tables::Tables {
-            const_map: f.const_map,
-            atom_map: f.atom_map,
-            upvalue_cache: f.upvalue_cache,
-            labels: f.labels,
-            fixups: f.fixups,
-            scopes: f.scopes,
-        };
-        if tables.is_worth_keeping() {
-            self.spare_tables.push(tables);
-        }
-        self.cur = f.parent.unwrap_or(0);
-        Ok(self.chunks.push_with_text(body, f.text_span))
     }
 }

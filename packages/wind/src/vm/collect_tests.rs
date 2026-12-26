@@ -161,7 +161,7 @@ fn convert_to_dict_does_not_retain_overwritten_inline_properties() {
              var refA = new WeakRef(holder.a);
              var refB = new WeakRef(holder.b);
              var refKeep = new WeakRef(holder.keep);
-             Object.defineProperty(holder, 'c', { get() { return 1; } });
+             Object.defineProperty(holder, '5', { value: 1 });
              delete holder.b;
              holder.a = null;"#,
         )
@@ -185,6 +185,78 @@ fn convert_to_dict_does_not_retain_overwritten_inline_properties() {
             .expect("after gc"),
         "undefined|undefined|3"
     );
+}
+
+#[test]
+fn method_call_does_not_retain_previous_rewound_result_across_gc() {
+    use core::cell::Cell;
+    use crate::value::ObjectId;
+
+    thread_local! {
+        static PREV: Cell<Option<ObjectId>> = const { Cell::new(None) };
+    }
+
+    fn track(
+        _vm: &mut Vm,
+        _host: &mut dyn HostHooks<Vm>,
+        _this: Value,
+        args: &[Value],
+    ) -> Result<Value, crate::error::JsError> {
+        PREV.with(|cell| cell.set(args.first().and_then(|v| v.as_object())));
+        Ok(Value::UNDEFINED)
+    }
+
+    fn collect_and_check(
+        vm: &mut Vm,
+        host: &mut dyn HostHooks<Vm>,
+        _this: Value,
+        _args: &[Value],
+    ) -> Result<Value, crate::error::JsError> {
+        vm.collect_garbage(host);
+        let dead = PREV.with(|cell| cell.get().is_some_and(|id| !vm.heap.is_live(id)));
+        Ok(if dead { Value::TRUE } else { Value::FALSE })
+    }
+
+    PREV.with(|cell| cell.set(None));
+    let mut engine = Engine::new().expect("engine");
+    {
+        let vm = &mut engine.realm_mut().vm;
+        let t_atom = vm.atoms.intern("trackObj");
+        let t_fn = vm.register_native(t_atom, track);
+        vm.declare_global(t_atom, t_fn, true);
+        let c_atom = vm.atoms.intern("collectAndCheck");
+        let c_fn = vm.register_native(c_atom, collect_and_check);
+        vm.declare_global(c_atom, c_fn, true);
+    }
+    let source = r#"(() => {
+        "use strict";
+        const ex = {};
+        let hasPrev = false;
+        let collected = 0;
+        let fail = false;
+        function work(i) {
+            if (fail) throw new Error("boom");
+            if (hasPrev && collectAndCheck()) collected++;
+            const ast = { tag: i };
+            trackObj(ast);
+            hasPrev = true;
+            return ast;
+        }
+        Object.defineProperty(ex, "work", { enumerable: true, get: () => work });
+        const counts = [0, 1, 2, 3, 4, 5].map((i) => {
+            const ast = ex.work(i);
+            return ast.tag;
+        });
+        let kept = { tag: 99 };
+        for (let i = 0; i < 4; i++) kept = ex.work(i);
+        fail = true;
+        let caught = "";
+        try { kept = ex.work(77); } catch (e) { caught = e.message + ":" + kept.tag; }
+        return [counts.join(","), collected, caught].join("|");
+    })()"#;
+    let got = engine.eval_script(source).expect("run");
+    PREV.with(|cell| cell.set(None));
+    assert_eq!(got, "0,1,2,3,4,5|6|boom:3");
 }
 
 /// Boxed primitives and collection iterators have the shape of a dictionary, but keep what they

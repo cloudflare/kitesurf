@@ -142,6 +142,7 @@ impl Compiler<'_> {
             | ExprKind::Null
             | ExprKind::BigInt(_)
             | ExprKind::Array { .. }
+            | ExprKind::ConstArray(_)
             | ExprKind::Object { .. } => {
                 self.ctx_mut().string_inited_regs[word] &= !bit;
             }

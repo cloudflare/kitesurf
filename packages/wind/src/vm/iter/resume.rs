@@ -13,15 +13,21 @@ use super::*;
 use crate::compiler::bytecode::decode_bx;
 use crate::heap::data::{GEN_FLAG_ASYNC, GEN_FLAG_INITIAL, GEN_FLAG_INLINE_THIS, GEN_FLAG_YIELDSTAR};
 use crate::vm::call::{pop_frame_cleanup, push_generator, push_suspended};
-use crate::vm::frame::{FRAME_COLLECTS, FRAME_FEEDS_LOOP, FRAME_IS_DELEGATE};
-use crate::vm::frame::MAX_CALL_DEPTH;
+use crate::vm::frame::{FRAME_COLLECTS, FRAME_FEEDS_LOOP, FRAME_IS_DELEGATE, MAX_CALL_DEPTH};
 use crate::vm::{
     CallOutcome, NativeCallGuard, ReturnOutcome, VmRunGuard, exception, ic, sign_extend_24, upvalue,
 };
 
+mod object;
 mod parked;
-use parked::loop_consumer;
-pub(crate) use parked::{ParkedSlot, resume_parked_fast, spill_parked, yield_parked_fast};
+pub(super) mod typed_array;
+use object::save_values;
+pub(super) use object::copy_values;
+pub(crate) use object::step_object_iter;
+pub(crate) use parked::{
+    ParkedSlot, park_first_yield, resume_parked_fast, spill_parked, yield_parked_running,
+};
+pub(super) use parked::try_discard_parked;
 
 /// What became of one step of a generator. `Item` has the value already, and without one the
 /// generator has ended.
@@ -208,60 +214,6 @@ fn resume_plain(vm: &mut Vm, generator: ObjectId, sent: Value, consumer: Consume
         vm.regs[base + usize::from(dest)] = sent;
     }
     Some(())
-}
-
-#[inline(never)]
-pub(crate) fn step_object_iter(vm: &mut Vm, word: u32, payload: u32, instr_pc: u32) -> i32 {
-    let arg0 = decode_bx(word);
-    let iter = vm.top_reg_base() + usize::from(arg0 >> 8);
-    let Some(&[iterator, next]) = vm.regs.get(iter..iter + 2) else {
-        return -1;
-    };
-    let next_id = next.as_object();
-    if let Some(id) = iterator.as_object()
-        && next_id.is_some()
-        && next_id == vm.intrinsics.generator.next
-    {
-        if parked::resume_parked(vm, id, arg0 as u8, payload, instr_pc) {
-            return 0;
-        }
-        if let Some(caller) = vm.frames.last_mut() {
-            caller.set_pc(instr_pc + 2);
-        }
-        let consumer = loop_consumer(arg0 as u8, payload);
-        if resume_plain(vm, id, Value::UNDEFINED, consumer).is_some() {
-            return 0;
-        }
-        return -1;
-    }
-    if iterator.is_object() && !is_builtin_next(vm, next_id) {
-        return 2;
-    }
-    -1
-}
-
-#[inline(always)]
-fn is_builtin_next(vm: &Vm, next: Option<ObjectId>) -> bool {
-    let Some(id) = next else {
-        return false;
-    };
-    let intrinsics = &vm.intrinsics;
-    Some(id) == intrinsics.array_iterator.next
-        || Some(id) == intrinsics.map_iterator.next
-        || Some(id) == intrinsics.set_iterator.next
-        || Some(id) == intrinsics.generator.next
-}
-
-/// Copies registers into `saved` while checking for GC-managed tags so LLVM keeps an inline
-/// loop instead of `memory.copy` and numeric yields can skip the write barrier.
-#[inline(always)]
-fn save_values(from: &[Value], to: &mut [Value]) -> bool {
-    let mut gc = false;
-    for (&src, dst) in from.iter().zip(to) {
-        *dst = src;
-        gc |= src.is_gc_managed();
-    }
-    gc
 }
 
 /// Runs the `yield` of most generators: its value goes to a spread, a loop or a call right below,

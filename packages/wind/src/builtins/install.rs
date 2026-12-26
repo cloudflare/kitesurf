@@ -42,8 +42,23 @@ fn evaluate(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: &str, is_late: bo
     let chunk = if lazy {
         crate::compiler::lazy_store::compile_script_source(vm, source)?
     } else {
-        let program =
-            crate::parser::parse_script_with_proposals(source, &mut vm.atoms, false, vm.proposals)?;
+        let (arena, mut lazy_refs) = (vm.chunks.take_ast_arena(source.len()), None);
+        let rules = crate::parser::EvalRules {
+            proposals: vm.proposals,
+            skip_lazy_blocks: true,
+            skip_lazy_refs: true,
+            ..Default::default()
+        };
+        let parsed = crate::parser::parse_script_rules_with_scratch(
+            source,
+            &mut vm.atoms,
+            false,
+            rules,
+            arena,
+            &mut lazy_refs,
+        );
+        vm.chunks.return_lazy_refs(lazy_refs);
+        let program = parsed?;
         let chunk = crate::compiler::compile_script(
             &program,
             &mut vm.heap,
@@ -51,7 +66,7 @@ fn evaluate(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: &str, is_late: bo
             &mut vm.chunks,
             false,
         )?;
-        drop(program);
+        vm.chunks.return_ast_arena(program.arena);
         vm.attach_source(first, source);
         chunk
     };
@@ -85,7 +100,7 @@ pub(crate) fn alloc_script_closure(vm: &mut Vm, chunk: ChunkId) -> Value {
     header.proto = vm.intrinsics.function_proto;
     header.flags |= FLAG_CALLABLE;
     header.payload = crate::vm::closure_payload(0, Some(chunk));
-    let object = vm.rooted_alloc_object(SlabClass::Class2, header);
+    let object = vm.rooted_alloc_object(SlabClass::Class0, header);
     let value = Value::from_object(object);
     vm.root_temp(value);
     value
@@ -148,11 +163,28 @@ pub fn install_bootstrap_realm(
     let mut intrinsics = install_all(vm, host, intrinsics);
     crate::vm::install_host_classes(vm, host, &mut intrinsics);
     crate::vm::mark_shortcuts(vm);
+    capture_to_primitive_intrinsics(vm, &mut intrinsics);
     vm.chunks.mark_builtins();
     vm.installing_builtins = false;
     vm.intrinsics = intrinsics;
     let _ = super::array::array_species_is_default(vm);
     Ok(intrinsics)
+}
+
+fn capture_to_primitive_intrinsics(vm: &mut Vm, intrinsics: &mut Intrinsics) {
+    if let Some(obj_proto) = intrinsics.object_proto {
+        intrinsics.object_value_of = super::object::own_entry(vm, obj_proto, Atom::VALUE_OF)
+            .and_then(|entry| entry.value.as_object());
+        intrinsics.object_to_string = super::object::own_entry(vm, obj_proto, Atom::TO_STRING)
+            .and_then(|entry| entry.value.as_object());
+    }
+    if let Some(arr_proto) = intrinsics.array_proto {
+        let join_atom = vm.atoms.intern("join");
+        intrinsics.array_to_string = super::object::own_entry(vm, arr_proto, Atom::TO_STRING)
+            .and_then(|entry| entry.value.as_object());
+        intrinsics.array_join = super::object::own_entry(vm, arr_proto, join_atom)
+            .and_then(|entry| entry.value.as_object());
+    }
 }
 
 /// Installs all extended builtin namespaces on top of the bootstrap realm.
@@ -177,13 +209,20 @@ pub fn install_all(
     super::promise::install_promise_builtins(vm, &mut intrinsics);
     super::generator::install_iterator_builtins(vm);
     intrinsics.generator = vm.intrinsics.generator;
+    intrinsics.generator_return = vm.intrinsics.generator_return;
     intrinsics.async_generator = vm.intrinsics.async_generator;
     intrinsics.iterator_self = vm.intrinsics.iterator_self;
+    intrinsics.async_iterator_self = vm.intrinsics.async_iterator_self;
     intrinsics.iter_result_shape = Some(crate::vm::iter_result_shape(vm));
     super::collections::install_collections_builtins(vm);
     intrinsics.map_proto = vm.intrinsics.map_proto;
     intrinsics.set_proto = vm.intrinsics.set_proto;
+    intrinsics.weak_map_proto = vm.intrinsics.weak_map_proto;
+    intrinsics.weak_set_proto = vm.intrinsics.weak_set_proto;
+    intrinsics.map_ctor = vm.intrinsics.map_ctor;
+    intrinsics.set_ctor = vm.intrinsics.set_ctor;
     intrinsics.map_entries = vm.intrinsics.map_entries;
+    intrinsics.set_values = vm.intrinsics.set_values;
     intrinsics.map_iterator = vm.intrinsics.map_iterator;
     intrinsics.set_iterator = vm.intrinsics.set_iterator;
     super::typed_array::install_typed_array_builtins(vm, &mut intrinsics);
@@ -196,11 +235,16 @@ pub fn install_all(
     super::string::install_string_builtins(vm, &mut intrinsics);
     super::regexp::install_regexp_builtins_core(vm);
     intrinsics.regexp_ctor = vm.intrinsics.regexp_ctor;
+    intrinsics.regexp_iterator = vm.intrinsics.regexp_iterator;
     super::proxy::install_proxy_builtins(vm, host);
     super::reflect::install_reflect_builtins(vm, host);
     super::generator::capture_iterator_helpers(vm, host).expect("iterator helper intrinsics");
     super::console::install_console_builtins(vm);
     sync_global_object_properties(vm);
+    const STATIC_HOLDERS: [&str; 6] = ["Math", "Date", "Number", "String", "JSON", "Reflect"];
+    for (slot, name) in intrinsics.static_holders.iter_mut().zip(STATIC_HOLDERS) {
+        *slot = super::object::get_global(vm, name).and_then(Value::as_object);
+    }
     intrinsics
 }
 

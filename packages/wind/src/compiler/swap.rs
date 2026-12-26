@@ -9,11 +9,11 @@ use crate::compiler::bytecode::*;
 use crate::compiler::verify_chunk;
 use crate::error::{ErrorKind, JsError};
 use crate::host::CodeStore;
-use crate::value::{ChunkId, Value};
+use crate::value::{ChunkId, ShapeId, Value};
 use crate::vm::CallFrame;
 
 const MAGIC: &[u8; 4] = b"KSJB";
-pub(crate) const SWAP_VERSION: u16 = 18;
+pub(crate) const SWAP_VERSION: u16 = 25;
 
 fn corrupt(message: impl Into<String>) -> JsError {
     JsError::new(ErrorKind::InternalError, message)
@@ -188,6 +188,7 @@ fn write_body(body: &ChunkBody, w: &mut Writer) {
     });
     w.list(body.child_chunks(), |w, chunk| w.u32(chunk.0.get()));
     write_const_arrays(body.const_arrays(), w);
+    write_class_defs(body.class_defs(), w);
     write_spans(&body.spans, body.span_index(), w);
     w.u32(body.source_span.start);
     w.u32(body.source_span.end);
@@ -267,8 +268,114 @@ fn read_const_array(r: &mut Reader<'_>, max: usize) -> Result<ConstArray, JsErro
 }
 
 #[optimize(size)]
+fn write_class_defs(defs: &[ClassDef], w: &mut Writer) {
+    w.list(defs, |w, def| {
+        w.u16(def.ctor_child);
+        w.u16(def.ctor_length);
+        w.u16(def.name_const);
+        w.u16(def.fields_child);
+        w.u8(def.flags);
+        write_class_members(&def.proto_members, w);
+        write_class_members(&def.static_members, w);
+    });
+}
+
+#[optimize(size)]
+fn write_class_members(members: &[ClassMember], w: &mut Writer) {
+    w.list(members, |w, member| {
+        w.u32(member.atom.0);
+        match member.kind {
+            ClassMemberKind::Method {
+                child_idx,
+                needs_home,
+            } => {
+                w.u8(0);
+                w.u16(child_idx);
+                w.u8(u8::from(needs_home));
+            }
+            ClassMemberKind::Getter {
+                get_idx,
+                needs_home,
+            } => {
+                w.u8(1);
+                w.u16(get_idx);
+                w.u8(u8::from(needs_home));
+            }
+            ClassMemberKind::AccessorPair {
+                get_idx,
+                set_idx,
+                get_needs_home,
+                set_needs_home,
+            } => {
+                w.u8(2);
+                w.u16(get_idx);
+                w.u16(set_idx);
+                w.u8(u8::from(get_needs_home));
+                w.u8(u8::from(set_needs_home));
+            }
+            ClassMemberKind::ConstField { const_idx } => {
+                w.u8(3);
+                w.u16(const_idx);
+            }
+        }
+    });
+}
+
+#[optimize(size)]
+fn read_class_defs(r: &mut Reader<'_>) -> Result<Vec<ClassDef>, JsError> {
+    read_vec(r, 4096, |r| {
+        let ctor_child = r.u16()?;
+        let ctor_length = r.u16()?;
+        let name_const = r.u16()?;
+        let fields_child = r.u16()?;
+        let flags = r.u8()?;
+        let proto_members = read_class_members(r)?.into_boxed_slice();
+        let static_members = read_class_members(r)?.into_boxed_slice();
+        Ok(ClassDef {
+            ctor_child,
+            ctor_length,
+            name_const,
+            fields_child,
+            flags,
+            proto_members,
+            static_members,
+            proto_shape: ShapeId::EMPTY,
+            ctor_shape: ShapeId::EMPTY,
+        })
+    })
+}
+
+#[optimize(size)]
+fn read_class_members(r: &mut Reader<'_>) -> Result<Vec<ClassMember>, JsError> {
+    read_vec(r, 4096, |r| {
+        let atom = Atom(r.u32()?);
+        let kind = match r.u8()? {
+            0 => ClassMemberKind::Method {
+                child_idx: r.u16()?,
+                needs_home: r.u8()? != 0,
+            },
+            1 => ClassMemberKind::Getter {
+                get_idx: r.u16()?,
+                needs_home: r.u8()? != 0,
+            },
+            2 => ClassMemberKind::AccessorPair {
+                get_idx: r.u16()?,
+                set_idx: r.u16()?,
+                get_needs_home: r.u8()? != 0,
+                set_needs_home: r.u8()? != 0,
+            },
+            3 => ClassMemberKind::ConstField {
+                const_idx: r.u16()?,
+            },
+            _ => return Err(corrupt("invalid class member kind")),
+        };
+        Ok(ClassMember { atom, kind })
+    })
+}
+
+#[optimize(size)]
 fn write_spans(spans: &SpanTable, index: &[Checkpoint], w: &mut Writer) {
-    w.u32(spans.words);
+    w.u32(spans.len() as u32);
     w.u32(spans.origin);
     w.u32(spans.runs.len() as u32);
     w.slice(&spans.runs);
@@ -300,7 +407,7 @@ fn read_body(body_bytes: &[u8]) -> Result<ChunkBody, JsError> {
     let mut r = Reader::new(body_bytes);
     let name = Atom(r.u32()?);
     let inferred_name = Atom(r.u32()?);
-    let flags = ChunkFlags(r.u16()?);
+    let flags = ChunkFlags(r.u16()? & !ChunkFlags::SCAN_MASK);
     let param_count = r.u16()?;
     let length = r.u16()?;
     let max_regs = r.u16()?;
@@ -359,6 +466,7 @@ fn read_body(body_bytes: &[u8]) -> Result<ChunkBody, JsError> {
         Ok(ChunkId::new(nz))
     })?;
     let const_arrays = read_const_arrays(&mut r)?.into_boxed_slice();
+    let class_defs = read_class_defs(&mut r)?.into_boxed_slice();
     let (spans, span_index) = read_spans(&mut r)?;
     let source_span = crate::error::Span::new(r.u32()?, r.u32()?);
     let body_start = r.u32()?;
@@ -375,7 +483,7 @@ fn read_body(body_bytes: &[u8]) -> Result<ChunkBody, JsError> {
         span_index,
         body_start,
     );
-    Ok(ChunkBody {
+    let mut body = ChunkBody {
         name,
         inferred_name,
         flags,
@@ -393,7 +501,10 @@ fn read_body(body_bytes: &[u8]) -> Result<ChunkBody, JsError> {
         cold,
         expected_slots,
         ctor_samples,
-    })
+        source_id: 0,
+    };
+    body.set_class_defs(class_defs);
+    Ok(body)
 }
 
 #[optimize(size)]
@@ -466,6 +577,10 @@ pub fn evict_chunk(
     store: &dyn CodeStore,
 ) -> Result<bool, JsError> {
     chunks.drop_unwanted(store);
+    let source_id = chunks
+        .get(id)
+        .and_then(Chunk::as_resident)
+        .map_or(0, |body| chunks.source_id_of_body(id, body));
     let Some(chunk) = chunks.get_mut(id) else {
         return Err(corrupt("unknown chunk id for eviction"));
     };
@@ -508,7 +623,10 @@ pub fn evict_chunk(
         inferred_name: body.inferred_name,
         length: body.length,
         flags: body.flags.0,
+        source_id,
+        source_span: body.source_span,
     }));
+    chunks.clear_overflow_source(id);
     chunks.note_eviction();
     Ok(true)
 }
@@ -559,6 +677,15 @@ fn verify_restored_constants(body: &ChunkBody, roots: &[Value]) -> Result<(), Js
             return Err(corrupt("swapped chunk has an invalid constant"));
         }
     }
+    for array in body.const_arrays() {
+        if let ConstArray::Values(values) = array {
+            for &value in values.iter() {
+                if value.is_gc_managed() && allowed.binary_search(&value.to_bits()).is_err() {
+                    return Err(corrupt("swapped const array value is not a root"));
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -570,13 +697,22 @@ pub fn restore_chunk(
     store: &dyn CodeStore,
 ) -> Result<(), JsError> {
     chunks.drop_unwanted(store);
-    let Some(chunk) = chunks.get_mut(id) else {
-        return Err(corrupt("unknown chunk id for restore"));
-    };
-    let (key, byte_len, expected_crc, roots) = match &chunk.storage {
-        ChunkStorage::Resident(_) => return Ok(()),
-        ChunkStorage::Swapped(meta) => (meta.key, meta.byte_len, meta.crc32, meta.roots.to_vec()),
-        ChunkStorage::Freed(_) => return Err(corrupt("the chunk was freed")),
+    let (key, byte_len, expected_crc, roots, source_id) = {
+        let Some(chunk) = chunks.get_mut(id) else {
+            return Err(corrupt("unknown chunk id for restore"));
+        };
+        match &chunk.storage {
+            ChunkStorage::Resident(_) => return Ok(()),
+            ChunkStorage::Swapped(meta) => (
+                meta.key,
+                meta.byte_len,
+                meta.crc32,
+                meta.roots.to_vec(),
+                meta.source_id,
+            ),
+            ChunkStorage::Lazy(_) => return Err(corrupt("chunk is lazy")),
+            ChunkStorage::Freed(_) => return Err(corrupt("the chunk was freed")),
+        }
     };
     let key32 = u32::try_from(key).map_err(|_| corrupt("swapped chunk key out of range"))?;
     let mut bytes = Vec::with_capacity(byte_len as usize);
@@ -589,9 +725,13 @@ pub fn restore_chunk(
     let body = deserialize_chunk(&bytes)?;
     verify_chunk(&body).map_err(|_| corrupt("swapped chunk failed verification"))?;
     verify_restored_constants(&body, &roots)?;
+    let Some(chunk) = chunks.get_mut(id) else {
+        return Err(corrupt("unknown chunk id for restore"));
+    };
     chunk.storage = ChunkStorage::Resident(Box::new(body));
     chunk.entry = Entry::default();
-    chunk.spare_rounds = SPARE_ROUNDS;
+    chunks.set_chunk_source_id(id, source_id);
+    chunks.set_spare_rounds(id, SPARE_ROUNDS);
     store.release(key32, byte_len as usize);
     Ok(())
 }
@@ -603,10 +743,7 @@ pub fn evict_chunk_round(
     id: ChunkId,
     store: &dyn CodeStore,
 ) -> Result<bool, JsError> {
-    if let Some(chunk) = chunks.get_mut(id)
-        && chunk.spare_rounds > 0
-    {
-        chunk.spare_rounds -= 1;
+    if chunks.consume_spare_round(id) {
         return Ok(false);
     }
     evict_chunk(chunks, frames, id, store)

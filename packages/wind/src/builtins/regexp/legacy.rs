@@ -28,15 +28,7 @@ enum Span {
 }
 
 fn dict_value(vm: &Vm, id: Oid, atom: Atom) -> Option<V> {
-    let header = vm.heap.header(id);
-    if header.shape != ShapeId::DICT {
-        return None;
-    }
-    vm.heap
-        .dicts
-        .get_raw(header.aux)?
-        .get(atom)
-        .map(|entry| entry.value)
+    crate::builtins::object::own_entry(vm, id, atom).map(|entry| entry.value)
 }
 
 pub(super) fn hidden_get(vm: &mut Vm, id: Oid, key: &str) -> Option<V> {
@@ -78,6 +70,7 @@ fn state_object(vm: &mut Vm, ctor: Oid) -> R<Oid> {
 }
 
 fn get_slot(vm: &mut Vm, this: V, slot: usize) -> R<V> {
+    vm.heap.flush_regexp_legacy();
     let ctor = receiver_ctor(vm, this)?;
     let state = state_object(vm, ctor)?;
     let elements = vm
@@ -151,6 +144,7 @@ span_getter!(get_cap8, Span::Group(7));
 span_getter!(get_cap9, Span::Group(8));
 
 fn set_input(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
+    vm.heap.flush_regexp_legacy();
     let ctor = receiver_ctor(vm, this)?;
     let value = sv(to_str(vm, host, arg(args, 0))?);
     set_slot(vm, ctor, SLOT_INPUT, value);
@@ -177,6 +171,7 @@ fn add_accessor(vm: &mut Vm, ctor: Oid, name: &str, getter: NFn, setter: Option<
 }
 
 pub(super) fn install_legacy(vm: &mut Vm, ctor: Oid) -> R<()> {
+    vm.heap.flush_regexp_legacy();
     let mut slots = vec![V0; SLOT_COUNT];
     slots[SLOT_INPUT] = sv(Sid::EMPTY);
     slots[SLOT_SUBJECT] = sv(Sid::EMPTY);
@@ -249,6 +244,12 @@ fn write_slots(
     let Some(elements) = state_elements(vm) else {
         return;
     };
+    let pending = &mut vm.heap.regexp_lookups.legacy_pending;
+    if pending.elements == Some(elements) {
+        pending.elements = None;
+    } else if pending.elements.is_some() {
+        vm.heap.flush_regexp_legacy();
+    }
     let Some(mut kind) = vm.heap.elements.get_mut_same_bytes(elements) else {
         return;
     };
@@ -276,26 +277,22 @@ fn write_slots(
     }
 }
 
+#[inline(always)]
 pub(super) fn record_match_only(vm: &mut Vm, input: Sid, start: u32, end: u32) {
     let Some(elements) = state_elements(vm) else {
         return;
     };
-    let Some(mut kind) = vm.heap.elements.get_mut_same_bytes(elements) else {
-        return;
-    };
-    let ElementsKind::PackedValues(slots) = &mut *kind else {
-        return;
-    };
-    let Some(slots) = slots.get_mut(..SLOT_COUNT) else {
-        return;
-    };
-    slots[SLOT_INPUT] = sv(input);
-    slots[SLOT_SUBJECT] = sv(input);
-    slots[SLOT_GROUPS] = V0;
-    slots[SPAN_MATCH] = V::from_i32(start as i32);
-    slots[SPAN_MATCH + 1] = V::from_i32(end as i32);
-    slots[SPAN_PAREN] = V0;
-    slots[SPAN_PAREN + 1] = V0;
+    let pending = &mut vm.heap.regexp_lookups.legacy_pending;
+    if let Some(prev) = pending.elements
+        && prev != elements
+    {
+        vm.heap.flush_regexp_legacy();
+    }
+    let pending = &mut vm.heap.regexp_lookups.legacy_pending;
+    pending.elements = Some(elements);
+    pending.input = input;
+    pending.start = start;
+    pending.end = end;
 }
 
 pub(super) fn record_plain(
@@ -325,6 +322,25 @@ pub(super) fn record_scratch(
     let last = captures.last().and_then(|c| c.as_ref().map(pair));
     write_slots(vm, input, pair(range), last, captures.len(), |i| {
         captures[i].as_ref().map(pair)
+    });
+}
+
+/// Records legacy statics from pre-copied stack spans after a direct replace loop.
+/// Falls through to `record_match_only` when the pattern has no capture groups.
+pub(super) fn record_direct_captures(
+    vm: &mut Vm,
+    input: Sid,
+    whole: (u32, u32),
+    last_paren: Option<(u32, u32)>,
+    count: usize,
+    caps: &[Option<(u32, u32)>],
+) {
+    if count == 0 {
+        record_match_only(vm, input, whole.0, whole.1);
+        return;
+    }
+    write_slots(vm, input, whole, last_paren, count, |i| {
+        caps.get(i).copied().flatten()
     });
 }
 

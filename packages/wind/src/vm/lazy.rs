@@ -7,15 +7,24 @@
 use std::sync::Arc;
 
 use crate::compiler::bytecode::{ChunkMark, SourceText, source_text_from_str};
-use crate::compiler::lazy_store::{LazyMemStats, LazyPolicy, compile_lazy_at};
+use crate::compiler::lazy_store::{LazyMemStats, LazyPolicy};
 use crate::error::JsError;
 use crate::value::ChunkId;
 
 use super::{OpResult, Vm, exception};
 
 impl Vm {
+    /// Minimum function byte length deferred by page realms and standalone benchmarks.
+    /// Shared so wind-bench and the nesting test run the same parser path as pages.
+    pub const DEFAULT_LAZY_MIN_BYTES: u32 = 256;
+
     /// Enables deferred function compilation for scripts compiled by this VM.
     pub fn enable_lazy_compilation(&mut self, min_bytes: u32) {
+        let min_bytes = if cfg!(feature = "preparse_all") {
+            1
+        } else {
+            min_bytes
+        };
         let policy = LazyPolicy {
             min_bytes,
             force: false,
@@ -50,7 +59,7 @@ impl Vm {
         let first = self.chunks.mark();
         let chunk = crate::compiler::lazy_store::compile_script_source(self, source)?;
         if let Some(url) = url {
-            self.chunks.set_source_url(first, url);
+            self.set_source_url(first, url);
         }
         Ok(chunk)
     }
@@ -67,6 +76,124 @@ impl Vm {
     /// Returns retained lazy-entry and snapshot memory for measurement.
     pub fn lazy_mem_stats(&self) -> LazyMemStats {
         self.lazy_store.mem_stats()
+    }
+
+    #[inline]
+    pub(crate) fn chunk_name(&self, id: ChunkId) -> crate::atom::Atom {
+        let Some(chunk) = self.chunks.get(id) else {
+            return crate::atom::Atom::INVALID;
+        };
+        match &chunk.storage {
+            crate::compiler::bytecode::ChunkStorage::Lazy(lazy_id) => self
+                .lazy_store
+                .entry(*lazy_id)
+                .map_or(crate::atom::Atom::INVALID, |entry| entry.name()),
+            _ => chunk.name(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn chunk_property_name(&self, id: ChunkId) -> crate::atom::Atom {
+        let Some(chunk) = self.chunks.get(id) else {
+            return crate::atom::Atom::INVALID;
+        };
+        match &chunk.storage {
+            crate::compiler::bytecode::ChunkStorage::Lazy(lazy_id) => self
+                .lazy_store
+                .entry(*lazy_id)
+                .map_or(crate::atom::Atom::INVALID, |entry| entry.property_name()),
+            _ => chunk.property_name(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn chunk_length(&self, id: ChunkId) -> u16 {
+        let Some(chunk) = self.chunks.get(id) else {
+            return 0;
+        };
+        match &chunk.storage {
+            crate::compiler::bytecode::ChunkStorage::Lazy(lazy_id) => self
+                .lazy_store
+                .entry(*lazy_id)
+                .map_or(0, |entry| self.lazy_store.length_of(*lazy_id, entry)),
+            _ => chunk.length(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn chunk_flags(&self, id: ChunkId) -> Option<crate::compiler::bytecode::ChunkFlags> {
+        let chunk = self.chunks.get(id)?;
+        match &chunk.storage {
+            crate::compiler::bytecode::ChunkStorage::Lazy(lazy_id) => self
+                .lazy_store
+                .entry(*lazy_id)
+                .map(|entry| crate::compiler::bytecode::ChunkFlags(entry.chunk_flags())),
+            _ => chunk.flags(),
+        }
+    }
+
+    /// Assigns `url` to every chunk that was added after `mark`.
+    pub fn set_source_url(&mut self, mark: ChunkMark, url: impl Into<Arc<str>>) {
+        self.set_source_url_arc(mark, url.into());
+    }
+
+    #[optimize(size)]
+    pub fn set_source_url_arc(&mut self, mark: ChunkMark, url: Arc<str>) {
+        let sid = self.chunks.set_source_url_arc(mark, Arc::clone(&url));
+        self.lazy_store
+            .set_url_for_chunks(&self.chunks, mark, url, sid);
+    }
+
+    pub fn chunk_source_text(&self, id: ChunkId) -> Option<&str> {
+        self.chunks.source_text(&self.lazy_store, id)
+    }
+
+    #[optimize(size)]
+    pub fn chunk_script_source(&self, id: ChunkId) -> Option<SourceText> {
+        let chunk = self.chunks.get(id)?;
+        match &chunk.storage {
+            crate::compiler::bytecode::ChunkStorage::Lazy(lazy_id) => {
+                let entry = self.lazy_store.entry(*lazy_id)?;
+                let script = self.lazy_store.script_of(*lazy_id, entry);
+                self.lazy_store.script_source(script)
+            }
+            _ => self
+                .chunks
+                .source_text_by_id(self.chunks.source_id_of(id))
+                .cloned(),
+        }
+    }
+
+    #[optimize(size)]
+    pub(crate) fn chunk_source_url(&self, id: ChunkId) -> Option<&str> {
+        let chunk = self.chunks.get(id)?;
+        match &chunk.storage {
+            crate::compiler::bytecode::ChunkStorage::Lazy(lazy_id) => {
+                let entry = self.lazy_store.entry(*lazy_id)?;
+                let script = self.lazy_store.script_of(*lazy_id, entry);
+                self.lazy_store.script_url_ref(script).map(Arc::as_ref)
+            }
+            _ => self
+                .chunks
+                .source_url_by_id(self.chunks.source_id_of(id))
+                .map(Arc::as_ref),
+        }
+    }
+
+    #[optimize(size)]
+    pub(crate) fn chunk_source_url_arc(&self, id: ChunkId) -> Option<Arc<str>> {
+        let chunk = self.chunks.get(id)?;
+        match &chunk.storage {
+            crate::compiler::bytecode::ChunkStorage::Lazy(lazy_id) => {
+                let entry = self.lazy_store.entry(*lazy_id)?;
+                let script = self.lazy_store.script_of(*lazy_id, entry);
+                self.lazy_store.script_url_ref(script).cloned()
+            }
+            _ => self
+                .chunks
+                .source_url_by_id(self.chunks.source_id_of(id))
+                .cloned(),
+        }
     }
 
     /// Records `source` for the code compiled after `mark`.
@@ -88,7 +215,7 @@ pub(crate) fn compile_script_chunk(vm: &mut Vm, source: &str) -> Result<ChunkId,
     if vm.lazy_enabled && !vm.installing_builtins {
         return crate::compiler::lazy_store::compile_script_source(vm, source);
     }
-    compile_script_eager(vm, source, || source_text_from_str(source))
+    compile_script_eager(vm, source, None, || source_text_from_str(source))
 }
 
 /// Compiles one classic script from shared `SourceText` without copying its bytes.
@@ -100,12 +227,13 @@ pub(crate) fn compile_script_chunk_shared(
     if vm.lazy_enabled && !vm.installing_builtins {
         return crate::compiler::lazy_store::compile_script_source_shared(vm, source);
     }
-    compile_script_eager(vm, source, || Arc::clone(source))
+    compile_script_eager(vm, source, Some(Arc::clone(source)), || Arc::clone(source))
 }
 
 fn compile_script_eager(
     vm: &mut Vm,
     source: &str,
+    source_text: Option<SourceText>,
     into_text: impl FnOnce() -> SourceText,
 ) -> Result<ChunkId, JsError> {
     let first = vm.chunks.mark();
@@ -116,6 +244,8 @@ fn compile_script_eager(
         crate::parser::EvalRules {
             proposals: vm.proposals,
             skip_lazy_blocks: true,
+            skip_lazy_refs: true,
+            source_text,
             ..Default::default()
         },
     )?;
@@ -137,14 +267,21 @@ fn compile_script_eager(
 /// ends the loop, with the error of a compilation that failed and that nothing catches.
 #[cold]
 #[inline(never)]
-pub(super) fn lazy_op(vm: &mut Vm, lazy_id: u32, instr_pc: u32) -> bool {
+pub(super) fn lazy_op(vm: &mut Vm, _lazy_id: u32, instr_pc: u32) -> bool {
     let Some(chunk) = vm.top_frame().map(|frame| frame.chunk()) else {
         return false;
     };
-    match compile_lazy_at(vm, lazy_id, chunk) {
-        Ok(()) => {
+    match vm.load_chunk(chunk) {
+        Ok(true) => {
             super::call::restart_frame(vm);
             true
+        }
+        Ok(false) => {
+            let err = crate::error::JsError::new(
+                crate::error::ErrorKind::InternalError,
+                "invalid lazy stub",
+            );
+            matches!(exception::raise_error(vm, instr_pc, err), OpResult::Caught)
         }
         Err(error) => matches!(
             exception::raise_error(vm, instr_pc, error),

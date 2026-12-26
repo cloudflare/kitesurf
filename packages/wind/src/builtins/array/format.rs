@@ -8,6 +8,8 @@ use super::join::COMMA;
 use super::ops;
 use crate::builtins::sval;
 use crate::string::TextBuilder;
+use crate::value::StringId;
+use smallvec::SmallVec;
 use super::*;
 
 pub(super) fn array_to_string(
@@ -32,6 +34,23 @@ pub(super) fn array_to_string(
     Ok(sval(vm, &format!("[object {builtin}]")))
 }
 
+#[inline(never)]
+pub(super) fn enter_active_join(vm: &mut Vm, id: ObjectId) -> bool {
+    if vm.active_joins.contains(&id) {
+        return false;
+    }
+    vm.active_joins.push(id);
+    true
+}
+
+#[inline(never)]
+pub(super) fn leave_active_join(vm: &mut Vm) {
+    vm.active_joins.pop();
+    if vm.active_joins.is_empty() && vm.active_joins.spilled() {
+        vm.active_joins = SmallVec::new();
+    }
+}
+
 pub(super) fn array_to_locale_string(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -41,11 +60,22 @@ pub(super) fn array_to_locale_string(
     let this = to_object(vm, host, this)?;
     let locales = arg(args, 0);
     let options = arg(args, 1);
-    with_roots(vm, |vm| {
-        vm.root_temp(this);
-        vm.root_temp(locales);
-        vm.root_temp(options);
+    let base = vm.enter_roots();
+    vm.root_temp(this);
+    vm.root_temp(locales);
+    vm.root_temp(options);
+    let mut entered = false;
+    let outcome = (|| -> R<Value> {
         let len = length_of(vm, host, this)?;
+        if len == 0 {
+            return Ok(Value::from_string(StringId::EMPTY));
+        }
+        if let Some(id) = this.as_object() {
+            if !enter_active_join(vm, id) {
+                return Ok(Value::from_string(StringId::EMPTY));
+            }
+            entered = true;
+        }
         let locale_atom = vm.atoms.intern("toLocaleString");
         let mut out = TextBuilder::default();
         for index in 0..len {
@@ -70,5 +100,10 @@ pub(super) fn array_to_locale_string(
             out.push_string(&vm.heap.strings, text);
         }
         Ok(Value::from_string(out.finish(&mut vm.heap.strings)))
-    })
+    })();
+    if entered {
+        leave_active_join(vm);
+    }
+    vm.exit_roots(base);
+    outcome
 }

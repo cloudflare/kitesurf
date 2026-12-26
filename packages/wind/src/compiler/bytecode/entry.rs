@@ -55,7 +55,11 @@ impl Entry {
     /// Returns `None` for code that could run past its end. The interpreter loop relies on the
     /// last instruction, as comparing the position with the length each time would cost more.
     fn of(body: &ChunkBody) -> Option<Self> {
-        let scan = scan_code(&body.code)?;
+        let scan = if body.flags.has(ChunkFlags::SCAN_VALID) {
+            ((body.flags.0 >> 11) & 0b111) as u8
+        } else {
+            scan_code(&body.code)?
+        };
         const UNUSUAL: u16 = ChunkFlags::GENERATOR | ChunkFlags::ASYNC | ChunkFlags::BOUND;
         const NEVER_NEW: u16 =
             UNUSUAL | ChunkFlags::ARROW | ChunkFlags::METHOD | ChunkFlags::DERIVED_CTOR;
@@ -145,11 +149,15 @@ fn is_default_derived_body(body: &ChunkBody) -> bool {
         && body.child_chunks().is_empty()
 }
 
-const SCAN_NEW_TARGET: u8 = 1 << 0;
-const SCAN_AWAIT: u8 = 1 << 1;
-const SCAN_EXTRA_ARGS: u8 = 1 << 2;
+pub(crate) const SCAN_NEW_TARGET: u8 = 1 << 0;
+pub(crate) const SCAN_AWAIT: u8 = 1 << 1;
+pub(crate) const SCAN_EXTRA_ARGS: u8 = 1 << 2;
 
-fn scan_code(code: &[u32]) -> Option<u8> {
+pub(crate) const fn flags_from_scan(bits: u8) -> u16 {
+    ChunkFlags::SCAN_VALID | (((bits & 0b111) as u16) << 11)
+}
+
+pub(crate) fn scan_code(code: &[u32]) -> Option<u8> {
     let mut pc = 0usize;
     let mut last = None;
     let mut bits = 0u8;
@@ -398,5 +406,39 @@ mod tests {
             let entry = make(0, code);
             assert!(entry.has(Entry::READS_EXTRA_ARGS), "{op:?}");
         }
+    }
+
+    #[test]
+    fn verified_scan_bits_match_scan_code_across_all_ext_and_arg_forms() {
+        let source = r#"
+            function plain(a) { return a + 1; }
+            function extra() { return arguments.length; }
+            function applied() { return f.apply(this, arguments); }
+            async function waits(x) { return await x; }
+            function target() { return new.target; }
+            function evals() { return eval("1"); }
+        "#;
+        let mut atoms = crate::atom::AtomTable::new();
+        let program = crate::parser::parse_script(source, &mut atoms, false).expect("parse");
+        let mut heap = crate::heap::Heap::new();
+        let mut chunks = crate::compiler::bytecode::ChunkArena::new();
+        crate::compiler::compile_script(&program, &mut heap, &mut atoms, &mut chunks, false)
+            .expect("compile");
+        let mut found = 0;
+        for index in 0..chunks.len() {
+            let Some(chunk) = chunks.get(crate::value::ChunkId::from_index(index)) else {
+                continue;
+            };
+            let Some(body) = chunk.as_resident() else {
+                continue;
+            };
+            assert!(body.flags.has(ChunkFlags::SCAN_VALID));
+            assert_eq!(
+                ((body.flags.0 >> 11) & 0b111) as u8,
+                scan_code(&body.code).unwrap()
+            );
+            found += 1;
+        }
+        assert!(found >= 6, "found {found}");
     }
 }

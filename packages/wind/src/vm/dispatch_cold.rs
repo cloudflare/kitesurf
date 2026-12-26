@@ -749,11 +749,11 @@ pub(super) fn fast_read_upval(_pin: Pin, vm: &Vm, index: usize) -> Option<Value>
     // SAFETY: `active_upvals` points into the active frame's closure upvalue
     // vector, refreshed on every frame switch, and the index check bounds it.
     let raw = unsafe { (*upvals.add(index)).raw() };
-    let cell = vm.heap.upvalues.get_raw(raw)?;
-    if !cell.open {
-        return Some(cell.value);
+    let cell = *vm.heap.upvalues.get_raw(raw)?;
+    if let Some(value) = cell.closed_value() {
+        return Some(value);
     }
-    let slot = cell.value.as_i32_unchecked() as usize;
+    let slot = cell.slot_unchecked();
     Some(vm.regs.get(slot).copied().unwrap_or(Value::UNDEFINED))
 }
 /// Reads what `fast_read_upval` does not find. That is an error, unless the closure of the frame
@@ -780,12 +780,9 @@ pub(super) fn fast_write_upval(_pin: Pin, vm: &mut Vm, index: usize, value: Valu
     let Some(mut cell) = vm.heap.upvalues.get_raw_mut_storing(raw, value) else {
         return false;
     };
-    if !cell.open {
-        cell.value = value;
-        return true;
-    }
-    let slot = cell.value.as_i32_unchecked() as usize;
-    if let Some(register) = vm.regs.get_mut(slot) {
+    if !cell.is_open() {
+        *cell = crate::heap::UpvalueCell::closed(value);
+    } else if let Some(register) = vm.regs.get_mut(cell.slot_unchecked()) {
         *register = value;
     }
     true

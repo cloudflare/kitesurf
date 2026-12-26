@@ -25,23 +25,24 @@ pub(super) fn sweep<V>(heap: &mut Heap, work: &Work, host: &mut dyn HostHooks<V>
         }
         dispose_complex(heap, id, header, host);
     };
+    heap.elements.begin_sweep();
     for page in heap.pages_to_sweep(full).into_iter().rev() {
         let swept = heap.sweep_page(page, &mut dispose);
         stats.cells_swept += swept.cells;
         stats.objects_freed += swept.freed;
     }
     if stats.objects_freed > 0 {
-        heap.shapes.bump_all_proto_epochs();
+        heap.shapes.bump_gc_proto_epochs();
     }
     let external = &mut heap.external;
     stats.strings_freed = heap.strings.sweep(full, |text| external.keep_text(&text));
     stats.symbols_freed = heap.symbols.sweep(full, drop);
     stats.bigints_freed = heap.bigints.sweep(full, drop);
     stats.upvalues_freed = heap.upvalues.sweep(full, drop);
-    let spare = &mut heap.spare_lists;
+    let upval_lists = &mut heap.upval_lists;
     stats.closures_freed = heap
         .closures
-        .sweep(full, |closure| spare.keep(closure.upvalues));
+        .sweep(full, |closure| upval_lists.free(closure.upvalues));
     stats.total_freed = stats.objects_freed
         + stats.strings_freed
         + stats.symbols_freed
@@ -76,6 +77,9 @@ fn dispose_complex<V>(
 /// Forgets what the host shares with a dead buffer or view, and returns the handle that the host
 /// can let go of. This comes before `free_slots`, because the slot of a view names its buffer.
 fn release_external(heap: &mut Heap, id: ObjectId, header: &ObjHeader) -> Option<HostHandle> {
+    if !heap.external.has_host_objects() {
+        return None;
+    }
     let slot = payload_index(header);
     if header.kind == ObjectKind::ArrayBuffer {
         return heap.external.remove_buffer(slot).map(|entry| entry.handle);

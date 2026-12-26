@@ -8,8 +8,10 @@
 use super::Vm;
 use super::frame::{
     CLEAR_ON_RETURN, FRAME_IS_ASYNC, FRAME_IS_ENTRY, FRAME_IS_GENERATOR, FRAME_IS_INVOKE,
-    FRAME_IS_ROUND, MAX_CALL_DEPTH, PendingCompletion,
+    FRAME_IS_ROUND, FRAME_IS_SUPER, FRAME_IS_TRAP, MAX_CALL_DEPTH, METHOD_GET_DST,
+    PROMISE_EXEC_DST, PendingCompletion,
 };
+use crate::compiler::bytecode::{Opcode, decode_a, decode_op};
 use crate::gc::GcStats;
 use crate::host::HostHooks;
 use crate::value::Value;
@@ -17,11 +19,18 @@ use crate::value::Value;
 /// Collects roots for a young collection without checking each value at every call site.
 struct Roots<'a> {
     values: &'a mut Vec<Value>,
+    heap: &'a crate::heap::Heap,
 }
 
 impl Roots<'_> {
+    #[inline(always)]
     fn add(&mut self, value: Value) {
-        self.values.push(value);
+        if !value.is_gc_managed() {
+            return;
+        }
+        if cfg!(test) || !self.heap.is_settled(value) {
+            self.values.push(value);
+        }
     }
 }
 
@@ -37,6 +46,53 @@ impl Vm {
         for frame in &mut self.frames {
             if frame.flags() & SKIP == 0 {
                 frame.set_ret_dst(frame.ret_dst() | CLEAR_ON_RETURN);
+            }
+        }
+        self.clear_method_call_slots();
+    }
+
+    /// Overwrites stale `CallMethodIc` destination registers with the active callee before GC.
+    /// `push_closure_fast` skips that store on hot calls, which can otherwise pin a prior result.
+    fn clear_method_call_slots(&mut self) {
+        const SKIP_CALLEE: u16 = FRAME_IS_ENTRY
+            | FRAME_IS_INVOKE
+            | FRAME_IS_ROUND
+            | FRAME_IS_GENERATOR
+            | FRAME_IS_TRAP
+            | FRAME_IS_SUPER;
+        for idx in 1..self.frames.len() {
+            let caller = self.frames[idx - 1];
+            let callee = self.frames[idx];
+            let raw_dst = callee.ret_dst();
+            if callee.flags() & SKIP_CALLEE != 0
+                || raw_dst & (METHOD_GET_DST | PROMISE_EXEC_DST) != 0
+            {
+                continue;
+            }
+            let dst = raw_dst & !CLEAR_ON_RETURN;
+            let slot = caller.reg_base() + u32::from(dst);
+            if callee.reg_base() != slot + 1 || caller.pc() == 0 {
+                continue;
+            }
+            let Some(word) = self
+                .chunks
+                .get(caller.chunk())
+                .and_then(|entry| entry.as_resident())
+                .and_then(|body| body.code.get((caller.pc() - 1) as usize))
+                .copied()
+            else {
+                continue;
+            };
+            if decode_op(word) != Opcode::CallMethodIc || u16::from(decode_a(word)) != dst {
+                continue;
+            }
+            let is_open = self.open_upvals_top > slot
+                && self
+                    .open_for_slot
+                    .get(slot as usize)
+                    .is_some_and(Option::is_some);
+            if !is_open && let Some(reg) = self.regs.get_mut(slot as usize) {
+                *reg = Value::from_object(callee.closure());
             }
         }
     }
@@ -64,6 +120,7 @@ impl Vm {
     pub(crate) fn collect_due(&mut self, host: &mut dyn HostHooks<Vm>) -> GcStats {
         if self.heap.unswept.is_some() {
             self.heap.sweep_step();
+            self.clear_collection_caches();
             return GcStats::default();
         }
         if !self.heap.wants_full_collection() {
@@ -72,12 +129,20 @@ impl Vm {
         self.collect_all(host, false)
     }
 
+    pub(super) fn clear_collection_caches(&mut self) {
+        self.proto_cache.bump_root_additions();
+        self.name_lists.clear_root_shape_cache();
+    }
+
     pub(crate) fn collect_young(&mut self, host: &mut dyn HostHooks<Vm>) -> GcStats {
         host.before_gc(self);
         self.drop_unused_registers();
         self.mark_frames_for_clear();
         let mut roots = Vec::new();
-        let mut sink = Roots { values: &mut roots };
+        let mut sink = Roots {
+            values: &mut roots,
+            heap: &self.heap,
+        };
         self.visit_data_roots(&mut |value| sink.add(value));
         host.visit_roots(&*self, &mut |value| sink.add(value));
         self.chunks
@@ -92,14 +157,9 @@ impl Vm {
             sink.add(value);
         });
         self.chunks.constants_are_marked();
-        // Test builds follow the old roots too, to check that nothing was freed too early.
-        // Otherwise they would only be queued to find out that they are old.
-        if !cfg!(test) {
-            let heap = &self.heap;
-            roots.retain(|value| !heap.is_settled(*value));
-        }
         let stats = crate::gc::collect_young(&mut self.heap, &roots, host);
         self.adopt_texts();
+        self.clear_collection_caches();
         stats
     }
 
@@ -157,6 +217,9 @@ impl Vm {
         if let Some(global) = self.global_object {
             visit(Value::from_object(global));
         }
+        if let Some(registry) = self.symbol_registry {
+            visit(Value::from_object(registry));
+        }
         for binding in &self.globals {
             visit(binding.value);
         }
@@ -184,6 +247,11 @@ impl Vm {
             if let Some(&value) = self.regs.get(upvalue.slot as usize) {
                 visit(value);
             }
+        }
+        let mut rev = self.active_revive.as_deref();
+        while let Some(active) = rev {
+            active.visit_roots(visit);
+            rev = active.prev.as_deref();
         }
         self.intrinsics
             .visit_roots(&mut |id| visit(Value::from_object(id)));

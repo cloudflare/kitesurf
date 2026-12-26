@@ -458,3 +458,119 @@ fn cached_instance_of_does_not_watch_constructor_or_bump_proto_epoch() {
         assert!(is_instance_of_cached(vm, c_val));
     }
 }
+
+#[test]
+fn dict_constructor_prototype_cache_tracks_mutations_compaction_and_gc() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "class D {
+                 static get [Symbol.species]() { return this; }
+                 static count = 0;
+                 constructor(v) { this.v = v; }
+             }
+             Object.defineProperty(D, '5', { value: 1 });
+             for (let i = 0; i < 12; i++) new D(i); 0",
+        )
+        .expect("dict class setup");
+    let epoch_before = {
+        let vm = &mut engine.realm_mut().vm;
+        let d_val = vm.eval_source("D", &mut crate::DefaultHost).expect("D");
+        let d_id = d_val.as_object().expect("D object");
+        assert_eq!(vm.heap.header(d_id).shape, crate::value::ShapeId::DICT);
+        assert_eq!(vm.heap.header(d_id).flags & crate::heap::FLAG_IS_PROTO, 0);
+        vm.heap.shapes.global_proto_epoch()
+    };
+    assert_eq!(
+        engine
+            .eval_script(
+                "(() => {
+                     let sum = 0;
+                     for (let i = 0; i < 50; i++) {
+                         D.count++;
+                         const x = new D(i);
+                         if (Object.getPrototypeOf(x) === D.prototype) sum += x.v;
+                     }
+                     return [sum, D.count].join(',');
+                 })()",
+            )
+            .expect("static writes"),
+        "1225,50"
+    );
+    {
+        let vm = &mut engine.realm_mut().vm;
+        let d_val = vm.eval_source("D", &mut crate::DefaultHost).expect("D");
+        let d_id = d_val.as_object().expect("D object");
+        assert_eq!(vm.heap.header(d_id).flags & crate::heap::FLAG_IS_PROTO, 0);
+        if !cfg!(feature = "gc_zeal") {
+            assert_eq!(vm.heap.shapes.global_proto_epoch(), epoch_before);
+        }
+    }
+    assert_eq!(
+        engine
+            .eval_script(
+                "(() => {
+                     function F(v) { this.v = v; }
+                     for (let i = 0; i < 40; i++) F['k' + i] = i;
+                     for (let i = 0; i < 12; i++) new F(i);
+                     for (let i = 0; i < 40; i++) delete F['k' + i];
+                     const afterCompact = Object.getPrototypeOf(new F(1)) === F.prototype;
+                     const alt = { tag: 'alt' };
+                     F.prototype = alt;
+                     const afterAlt = Object.getPrototypeOf(new F(2)) === alt;
+                     F.prototype = null;
+                     const afterNull = Object.getPrototypeOf(new F(3)) === Object.prototype;
+                     class SubArrB extends Array { constructor(n) { super(n); } }
+                     const B = (function () {}).bind();
+                     for (let i = 0; i < 40; i++) B['k' + i] = i;
+                     B.prototype = alt;
+                     const r1 = Reflect.construct(SubArrB, [1], B);
+                     const r2 = Reflect.construct(SubArrB, [2], B);
+                     let getterCalls = 0;
+                     const gProto = { tag: 'g' };
+                     Object.defineProperty(B, 'prototype', {
+                         configurable: true,
+                         get() { getterCalls++; return gProto; },
+                     });
+                     const r3 = Reflect.construct(SubArrB, [3], B);
+                     delete B.prototype;
+                     const inherited = { tag: 'inh' };
+                     Object.setPrototypeOf(B, { prototype: inherited });
+                     const r4 = Reflect.construct(SubArrB, [4], B);
+                     return [
+                         afterCompact,
+                         afterAlt,
+                         afterNull,
+                         Object.getPrototypeOf(r1) === alt && r1.length === 1,
+                         Object.getPrototypeOf(r2) === alt && r2.length === 2,
+                         Object.getPrototypeOf(r3) === gProto && r3.length === 3 && \
+                         getterCalls === 1,
+                         Object.getPrototypeOf(r4) === inherited && r4.length === 4,
+                     ].join('|');
+                 })()",
+            )
+            .expect("dict mutations"),
+        "true|true|true|true|true|true|true"
+    );
+    engine
+        .eval_script(
+            "var Temp = class { static get [Symbol.species]() { return this; } };
+             for (let i = 0; i < 4; i++) new Temp();
+             Temp = null; 0",
+        )
+        .expect("drop dict ctor");
+    {
+        let vm = &mut engine.realm_mut().vm;
+        vm.collect_young(&mut crate::DefaultHost);
+        vm.collect_garbage(&mut crate::DefaultHost);
+    }
+    assert_eq!(
+        engine
+            .eval_script(
+                "var Fresh = class { static get [Symbol.species]() { return this; } };
+                 Object.getPrototypeOf(new Fresh()) === Fresh.prototype",
+            )
+            .expect("fresh dict ctor"),
+        "true"
+    );
+}

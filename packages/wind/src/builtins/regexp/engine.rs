@@ -19,10 +19,11 @@ use super::super::regexp_cache::{
     scan_pattern,
 };
 pub(super) use super::super::regexp_cache::read_group_name;
+use super::ascii_scan::FastAsciiClass;
 use super::backtrack::OwnRegex;
 use crate::heap::{CompiledHandle, Heap, RegExpData};
 use crate::parser::RegExpFlags;
-use crate::string::TextView;
+use crate::string::{AsciiSlice, TextView};
 use crate::value::{ObjectId, StringId};
 use crate::vm::Vm;
 
@@ -38,11 +39,10 @@ pub(super) type Matches = SmallVec<[RegExpMatch; 8]>;
 
 /// Result of collecting all global matches: empty, capture-free ranges, or full matches.
 /// Capture-free ranges avoid allocating `RegExpMatch` values for simple patterns.
-#[allow(clippy::large_enum_variant)]
 pub(super) enum GlobalMatches {
     Empty,
     Ranges(Vec<Range<u32>>),
-    Full(Matches),
+    Full(Vec<RegExpMatch>),
 }
 
 static NEXT_STAMP: AtomicU32 = AtomicU32::new(1);
@@ -58,6 +58,7 @@ pub struct CompiledPattern {
     own: Option<OwnRegex>,
     has_named_groups: bool,
     simple: bool,
+    fast_ascii: Option<FastAsciiClass>,
 }
 
 pub(super) enum SimpleExec {
@@ -71,6 +72,16 @@ impl CompiledPattern {
     /// A global loop then shares one widened copy instead of making one for every match.
     fn needs_units(&self) -> bool {
         self.own.is_some()
+    }
+
+    #[inline(always)]
+    pub(super) fn regex(&self) -> &regress::Regex {
+        &self.regress.regex
+    }
+
+    #[inline(always)]
+    pub(super) fn fast_ascii(&self) -> Option<FastAsciiClass> {
+        self.fast_ascii
     }
 
     fn exec_view_with_scratch(
@@ -126,6 +137,23 @@ impl CompiledPattern {
         input: StringId,
         start: u32,
     ) -> R<Option<Range<u32>>> {
+        if let Some(fast) = self.fast_ascii
+            && fast.supports_capture_free()
+            && let Some((scanned, range)) = vm.heap.strings.fast_ascii_bytes(input).map(|bytes| {
+                let slice = bytes.as_bytes();
+                let from = start as usize;
+                (
+                    slice.len().saturating_sub(from),
+                    fast.find_first(slice, from),
+                )
+            })
+        {
+            vm.charge_work(scanned.max(1) as u64)?;
+            if let Some(ref r) = range {
+                super::legacy::record_scratch(vm, input, &(r.start as usize..r.end as usize), &[]);
+            }
+            return Ok(range);
+        }
         if self.own.is_some() {
             let matched = self.exec_heap_fuel(vm, input, start)?;
             let Some(matched) = matched else {
@@ -202,13 +230,40 @@ impl CompiledPattern {
 
     /// Collects every global match from index zero, sharing one view and fuel budget.
     /// Simple capture-free patterns use a tight ASCII loop that returns only ranges.
-    pub(super) fn exec_all_global_fuel(&self, vm: &mut Vm, input: StringId) -> R<GlobalMatches> {
-        if !self.simple {
+    pub(super) fn exec_all_global_fuel(
+        &self,
+        vm: &mut Vm,
+        input: StringId,
+        ranges_only: bool,
+    ) -> R<GlobalMatches> {
+        if let Some(fast) = self.fast_ascii
+            && fast.supports_capture_free()
+            && let Some((len, ranges)) = vm.heap.strings.fast_ascii_bytes(input).map(|bytes| {
+                let slice = bytes.as_bytes();
+                (slice.len(), fast.find_all(slice))
+            })
+        {
+            vm.charge_work(len.max(1) as u64)?;
+            if let Some(last) = ranges.last() {
+                super::legacy::record_scratch(
+                    vm,
+                    input,
+                    &(last.start as usize..last.end as usize),
+                    &[],
+                );
+                return Ok(GlobalMatches::Ranges(ranges));
+            }
+            return Ok(GlobalMatches::Empty);
+        }
+        if self.own.is_some() || (!ranges_only && !self.simple) {
             let found = self.exec_all_fuel(vm, input)?;
+            if let Some(last) = found.last() {
+                super::legacy::record_plain(vm, input, last.range.clone(), &last.captures);
+            }
             return Ok(if found.is_empty() {
                 GlobalMatches::Empty
             } else {
-                GlobalMatches::Full(found)
+                GlobalMatches::Full(found.into_vec())
             });
         }
         const UNICODE: u16 = RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS;
@@ -224,7 +279,7 @@ impl CompiledPattern {
             if first.is_empty() {
                 from = text.after_empty(from, unicode);
             }
-            if scratch.captures().is_empty() {
+            if ranges_only || scratch.captures().is_empty() {
                 let mut ranges = Vec::new();
                 ranges.push(first.start as u32..first.end as u32);
                 collect_ranges(
@@ -239,7 +294,7 @@ impl CompiledPattern {
                 return GlobalMatches::Ranges(ranges);
             }
             let first_match = self.regress.build_from_scratch(first, scratch.captures());
-            let mut found = Matches::new();
+            let mut found = Vec::new();
             found.push(first_match);
             while let Some(matched) = self.exec_view_with_scratch(text, from, &mut steps, scratch) {
                 from = matched.range.end;
@@ -251,6 +306,24 @@ impl CompiledPattern {
             GlobalMatches::Full(found)
         });
         steps.charge(vm)?;
+        match &result {
+            GlobalMatches::Empty => {}
+            GlobalMatches::Ranges(ranges) => {
+                if let Some(last) = ranges.last() {
+                    super::legacy::record_scratch(
+                        vm,
+                        input,
+                        &(last.start as usize..last.end as usize),
+                        scratch.captures(),
+                    );
+                }
+            }
+            GlobalMatches::Full(found) => {
+                if let Some(last) = found.last() {
+                    super::legacy::record_plain(vm, input, last.range.clone(), &last.captures);
+                }
+            }
+        }
         Ok(result)
     }
 }
@@ -264,12 +337,13 @@ fn collect_ranges(
     scratch: &mut regress::MatchScratch,
     ranges: &mut Vec<Range<u32>>,
 ) {
-    if let TextView::Ascii(ascii_text) = text {
+    if let TextView::Ascii(ascii) = text {
         let re = &regress.regex;
-        let len = ascii_text.len();
+        let bytes = ascii.as_bytes();
+        let len = bytes.len();
         while (from as usize) <= len {
             let Some(r) = steps.run(|budget| {
-                re.find_from_ascii_with_scratch(ascii_text, from as usize, budget, scratch)
+                re.find_from_ascii_bytes_with_scratch(bytes, from as usize, budget, scratch)
             }) else {
                 break;
             };
@@ -726,16 +800,73 @@ pub(super) fn exec_simple_cached<T>(
     Ok(outcome)
 }
 
+/// Lends a cached simple `CompiledPattern` and `MatchScratch` in one TLS borrow.
+/// Returns `None` when the pattern is uncached, evicted, or uses non-simple features.
+pub(super) fn with_cached_simple<T>(
+    heap: &mut Heap,
+    compiled: CompiledHandle,
+    source: StringId,
+    flags: RegExpFlags,
+    run: impl FnOnce(&Heap, &CompiledPattern, &mut regress::MatchScratch) -> T,
+) -> Option<T> {
+    PATTERN_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let slot = if compiled.stamp != 0
+            && cache
+                .entries
+                .get(compiled.slot as usize)
+                .and_then(Option::as_ref)
+                .is_some_and(|entry| entry.stamp == compiled.stamp)
+        {
+            compiled.slot as usize
+        } else {
+            cache.lookup_uncached(heap, source, flags)?.slot as usize
+        };
+        let entry_count = cache.entries.len();
+        let PatternCache {
+            entries,
+            tick,
+            total_units,
+            last_slot,
+            scratch,
+            ..
+        } = &mut *cache;
+        let entry = entries[slot].as_mut()?;
+        if !entry.compiled.simple {
+            return None;
+        }
+        if (entry_count >= PATTERN_CACHE_CAPACITY / 2
+            || *total_units >= PATTERN_CACHE_MAX_UNITS / 2)
+            && *last_slot != slot as u32
+        {
+            *tick += 1;
+            *last_slot = slot as u32;
+            entry.used = *tick;
+        }
+        let out = run(heap, &entry.compiled, scratch);
+        if scratch.captures().len() > 128 {
+            *scratch = regress::MatchScratch::default();
+        }
+        Some(out)
+    })
+}
+
 pub(super) const ASCII_NO_MATCH: u64 = u64::MAX;
 pub(super) const ASCII_FALLBACK: u64 = u64::MAX - 1;
 pub(super) const ASCII_HANDLE_MISS: u64 = u64::MAX - 2;
 pub(super) const ASCII_EXHAUSTED: u64 = u64::MAX - 3;
 pub(super) const ASCII_HAS_CAPTURES: u64 = 1u64 << 63;
 
-/// Runs a cached simple ASCII match with `*budget`, writing steps spent back to `*budget`.
-/// Fits in five register params and returns a packed range or an `ASCII_*` sentinel.
+/// Runs a cached simple ASCII match and charges regex fuel inline when bounded.
+/// Returns a packed range or an `ASCII_*` sentinel, leaving fuel untouched on exhaustion.
 #[inline(never)]
-pub(super) fn exec_ascii_cached(handle_u64: u64, text: &str, start: u32, budget: &mut u64) -> u64 {
+pub(super) fn exec_ascii_cached(
+    handle_u64: u64,
+    text: AsciiSlice<'_>,
+    start: u32,
+    fuel: &mut u64,
+    rem: &mut u64,
+) -> u64 {
     let slot = handle_u64 as u32 as usize;
     let stamp = (handle_u64 >> 32) as u32;
     PATTERN_CACHE.with(|cell| {
@@ -766,17 +897,18 @@ pub(super) fn exec_ascii_cached(handle_u64: u64, text: &str, start: u32, budget:
             *last_slot = slot as u32;
             entry.used = *tick;
         }
-        let limit = *budget;
-        let (found, used, exhausted) = entry.compiled.regress.regex.find_from_ascii_with_scratch(
-            text,
-            start as usize,
-            limit,
-            scratch,
-        );
+        let (fuel_val, rem_val) = (*fuel, *rem);
+        let limit = crate::vm::regex_budget_of(fuel_val, rem_val);
+        let (found, used, exhausted) = entry
+            .compiled
+            .regress
+            .regex
+            .find_from_ascii_bytes_with_scratch(text.as_bytes(), start as usize, limit, scratch);
         #[cfg(test)]
         crate::builtins::regexp_cache::add_steps_spent(used);
-        *budget = used;
-        if exhausted && limit != u64::MAX {
+        if fuel_val != u64::MAX
+            && (exhausted || !crate::vm::apply_regex_fuel(fuel, rem, fuel_val, rem_val, used))
+        {
             return ASCII_EXHAUSTED;
         }
         let Some(range) = found else {
@@ -839,6 +971,7 @@ fn compile_variants(units: &[u16], flags: RegExpFlags) -> R<CompiledPattern> {
             own: None,
             has_named_groups: false,
             simple,
+            fast_ascii: FastAsciiClass::from_pattern(units, flags),
         });
     }
     let scan = scan_pattern(units, flags.0 & RegExpFlags::UNICODE_SETS != 0);
@@ -858,6 +991,7 @@ fn compile_variants(units: &[u16], flags: RegExpFlags) -> R<CompiledPattern> {
         own,
         has_named_groups,
         simple,
+        fast_ascii: None,
     })
 }
 

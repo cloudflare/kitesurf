@@ -42,22 +42,30 @@ impl Parser<'_> {
         let mut had_optional = false;
         loop {
             match self.cur.kind {
-                TokenKind::Punct(Punct::Dot) => {
-                    self.bump()?;
-                    let (property, end) = self.parse_member_property()?;
-                    expr = self.make_member(expr, property, false, end);
+                Punct::Dot => {
+                    if let Some(sp) = self
+                        .lexer
+                        .lex_ascii_prop_then_next(&mut self.cur, &mut self.prev_end)?
+                    {
+                        let atom = self.intern_plain_ident(sp);
+                        expr = self.make_member(expr, MemberProp::Ident(atom), false, sp.end);
+                    } else {
+                        self.bump()?;
+                        let (property, end) = self.parse_member_property()?;
+                        expr = self.make_member(expr, property, false, end);
+                    }
                 }
-                TokenKind::Punct(Punct::LParen) if !for_new => {
+                Punct::LParen if !for_new => {
                     if base_is_super && expr == base {
                         self.check_super_call()?;
                     }
                     let (args, end) = self.parse_call_arguments()?;
                     expr = self.make_call(expr, args, false, end);
                 }
-                TokenKind::Punct(Punct::LBracket) => {
+                Punct::LBracket => {
                     expr = self.parse_computed_member(expr, false)?;
                 }
-                TokenKind::Punct(Punct::QuestionDot) => {
+                Punct::QuestionDot => {
                     expr = self.parse_optional_chain(expr, for_new)?;
                     had_optional = true;
                 }
@@ -73,8 +81,8 @@ impl Parser<'_> {
     #[inline]
     fn continues_member_chain(kind: TokenKind, for_new: bool) -> bool {
         match kind {
-            TokenKind::Punct(Punct::Dot | Punct::LBracket | Punct::QuestionDot) => true,
-            TokenKind::Punct(Punct::LParen) => !for_new,
+            Punct::Dot | Punct::LBracket | Punct::QuestionDot => true,
+            Punct::LParen => !for_new,
             TokenKind::TemplateNoSub | TokenKind::TemplateHead => true,
             _ => false,
         }
@@ -142,12 +150,16 @@ impl Parser<'_> {
     #[optimize(size)]
     fn parse_optional_continuation(&mut self, base: ExprId) -> Result<ExprId, JsError> {
         match self.cur.kind {
-            TokenKind::Punct(Punct::LParen) => {
+            Punct::LParen => {
                 let (args, end) = self.parse_call_arguments()?;
                 Ok(self.make_call(base, args, true, end))
             }
-            TokenKind::Punct(Punct::LBracket) => self.parse_computed_member(base, true),
-            TokenKind::Ident { .. } | TokenKind::Keyword(_) | TokenKind::PrivateIdent { .. } => {
+            Punct::LBracket => self.parse_computed_member(base, true),
+            TokenKind::PrivateIdent | TokenKind::PrivateIdentEsc => {
+                let (property, end) = self.parse_member_property()?;
+                Ok(self.make_member(base, property, true, end))
+            }
+            k if k.is_ident_or_keyword() => {
                 let (property, end) = self.parse_member_property()?;
                 Ok(self.make_member(base, property, true, end))
             }
@@ -169,17 +181,19 @@ impl Parser<'_> {
     pub(crate) fn parse_member_property(&mut self) -> Result<(MemberProp, u32), JsError> {
         let token = self.cur;
         match token.kind {
-            TokenKind::Ident { has_escape } => {
+            k @ (TokenKind::Ident | TokenKind::IdentEsc) => {
+                let has_escape = k == TokenKind::IdentEsc;
                 self.bump()?;
                 let atom = self.intern_ident_span(token.span, has_escape)?;
                 Ok((MemberProp::Ident(atom), token.span.end))
             }
-            TokenKind::Keyword(_) => {
+            k if k.is_keyword() => {
                 self.bump()?;
                 let atom = self.atoms.intern(self.slice(token.span));
                 Ok((MemberProp::Ident(atom), token.span.end))
             }
-            TokenKind::PrivateIdent { has_escape } => {
+            k @ (TokenKind::PrivateIdent | TokenKind::PrivateIdentEsc) => {
+                let has_escape = k == TokenKind::PrivateIdentEsc;
                 self.parse_private_member_property(token, has_escape)
             }
             _ => Err(self.unexpected_token(token)),

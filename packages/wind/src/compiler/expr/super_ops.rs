@@ -79,11 +79,19 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         let child = self.ctx().last_closure(value_reg);
-        if let Some(chunk) = child.and_then(|child| self.chunks.get_mut(child))
-            && let Some(body) = chunk.as_resident_mut()
-            && body.infer_name(name)
-        {
-            return Ok(());
+        if let Some(chunk) = child.and_then(|child| self.chunks.get_mut(child)) {
+            let inferred = match &mut chunk.storage {
+                ChunkStorage::Resident(body) => body.infer_name(name),
+                ChunkStorage::Lazy(id) => self
+                    .lazy_store
+                    .as_mut()
+                    .and_then(|store| store.entry_mut(*id))
+                    .is_some_and(|entry| entry.infer_name(name)),
+                _ => false,
+            };
+            if inferred {
+                return Ok(());
+            }
         }
         let mark = self.temp_mark();
         let text = self.alloc_temp(span)?;
@@ -261,8 +269,8 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    pub(crate) fn lookup_binding_info(&self, atom: Atom) -> Option<Binding> {
-        let mut cursor = Some(self.cur);
+    pub(crate) fn lookup_binding_from(&self, start: usize, atom: Atom) -> Option<Binding> {
+        let mut cursor = Some(start);
         while let Some(index) = cursor {
             if let Some(binding) = self.find_in_func_scopes(index, atom) {
                 return Some(binding);
@@ -270,6 +278,10 @@ impl<'a> Compiler<'a> {
             cursor = self.funcs.get(index).and_then(|ctx| ctx.parent);
         }
         None
+    }
+
+    pub(crate) fn lookup_binding_info(&self, atom: Atom) -> Option<Binding> {
+        self.lookup_binding_from(self.cur, atom)
     }
 
     pub(crate) fn global_lexical_tdz(&self, atom: Atom, at: u32) -> bool {
@@ -320,7 +332,7 @@ impl<'a> Compiler<'a> {
     ) -> Result<u8, JsError> {
         // The second largest size, since most patterns leave only a few properties.
         // Both objects would otherwise need a second allocation for the first one.
-        const ROOM: u16 = 2 << 14;
+        const ROOM: u16 = 2 << 13;
         let rest = self.alloc_temp(span)?;
         self.emit_abx(Opcode::NewObject, rest, ROOM, span);
         let mark = self.temp_mark();

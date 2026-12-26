@@ -83,8 +83,8 @@ fn short_ascii_concat_and_i32_primitive_text_reuse_cache() {
         .expect("min");
     assert_eq!(arena.to_rust_string_lossy(min), "-2147483648");
     assert!(matches!(
-        arena.get(min).map(|data| &data.kind),
-        Some(StringKind::Ascii(_))
+        arena.get(min),
+        Some(JsStringData::AsciiShort { .. })
     ));
     let zero = StringId(1 + u32::from(b'0'));
     let joined = arena.concat(zero, five).expect("short");
@@ -95,8 +95,8 @@ fn short_ascii_concat_and_i32_primitive_text_reuse_cache() {
     let date = arena.concat(date, day).expect("date");
     assert_eq!(arena.to_rust_string_lossy(date), "2007-01-01");
     assert!(matches!(
-        arena.get(date).map(|data| &data.kind),
-        Some(StringKind::Ascii(_))
+        arena.get(date),
+        Some(JsStringData::AsciiShort { .. })
     ));
     let a = arena.intern_latin1(b"a");
     assert_eq!(arena.concat(StringId::EMPTY, a), Ok(a));
@@ -181,6 +181,31 @@ fn templates_copy_short_parts_and_leave_long_ones() {
     let whole = arena.short_template(&[half, half]).expect("at the limit");
     assert_eq!(arena.len(whole) as usize, SHORT_TEMPLATE);
     assert_eq!(arena.short_template(&[half, open, half]), None);
+}
+
+#[test]
+fn templates_past_the_inline_buffer_still_copy_short_text() {
+    let mut arena = StringArena::new();
+    let head = Value::from_string(arena.intern_latin1(b"<li class=\""));
+    let name = Value::from_string(arena.intern_latin1(b"product-1"));
+    let tail = Value::from_string(arena.intern_latin1(b"\">7</li>"));
+    let parts = [head, name, Value::from_i32(7), tail];
+    let id = arena.short_template(&parts).expect("template");
+    assert_eq!(
+        arena.to_rust_string_lossy(id),
+        "<li class=\"product-17\">7</li>"
+    );
+    assert!(arena.is_ascii(id));
+    let fill = arena.intern_latin1(&[b'x'; TEMPLATE_INLINE]);
+    let wide = arena
+        .short_template(&[Value::from_string(fill), Value::from_string(fill)])
+        .expect("past the inline buffer");
+    assert_eq!(arena.len(wide) as usize, TEMPLATE_INLINE * 2);
+    let full = arena.intern_latin1(&[b'x'; SHORT_TEMPLATE]);
+    assert_eq!(
+        arena.short_template(&[Value::from_string(full), head]),
+        None
+    );
 }
 
 #[test]
@@ -301,10 +326,11 @@ fn tiny_templates_match_general_path_around_short_boundary() {
     let exact_parts = [open, Value::from_i32(1234567890), close];
     let exact = arena.short_template(&exact_parts).expect("exact");
     assert_eq!(arena.len(exact), 14);
-    assert!(matches!(
-        arena.get(exact).map(|data| &data.kind),
-        Some(StringKind::Ascii(text)) if text.as_bytes() == b"<123456789012>"
-    ));
+    assert!(arena.is_ascii(exact));
+    assert_eq!(
+        arena.get(exact).and_then(JsStringData::ascii_bytes),
+        Some(&b"<123456789012>"[..])
+    );
     let overflow_close = Value::from_string(arena.intern_latin1(b"123>"));
     let overflow_parts = [open, Value::from_i32(1234567890), overflow_close];
     let overflow = arena.short_template(&overflow_parts).expect("overflow");
@@ -314,10 +340,11 @@ fn tiny_templates_match_general_path_around_short_boundary() {
     let min_id = arena
         .short_template(&[open, Value::from_i32(i32::MIN), min_close])
         .expect("i32::MIN tiny");
-    assert!(matches!(
-        arena.get(min_id).map(|data| &data.kind),
-        Some(StringKind::Ascii(text)) if text.as_bytes() == b"<-2147483648>"
-    ));
+    assert!(arena.is_ascii(min_id));
+    assert_eq!(
+        arena.get(min_id).and_then(JsStringData::ascii_bytes),
+        Some(&b"<-2147483648>"[..])
+    );
     let ascii = arena.intern_latin1(b"slice text");
     let slice = arena.slice(ascii, 0, 5);
     let rope = arena.rope(slice, ascii);
@@ -588,9 +615,6 @@ fn chunked_text_builder_boundary_and_rope_shape() {
         arena.latin1_bytes(multi_id).as_deref(),
         Some(expected.as_slice())
     );
-    let lossy = build().into_lossy_string();
-    let expected_lossy = expected.iter().map(|&b| char::from(b)).collect::<String>();
-    assert_eq!(lossy, expected_lossy);
 }
 
 #[test]
@@ -724,28 +748,31 @@ fn intern_ascii_and_text_builder_ascii_flag_preserve_representation() {
         assert_eq!(arena.to_rust_string_lossy(id).as_bytes(), bytes);
         assert!(arena.is_ascii(id));
         if bytes.len() >= 2 {
-            assert!(matches!(
-                arena.get(id).map(|data| &data.kind),
-                Some(StringKind::Ascii(_))
-            ));
+            assert!(
+                arena
+                    .get(id)
+                    .is_some_and(|data| data.ascii_bytes().is_some())
+            );
         }
     }
     let mut flat = TextBuilder::default();
     flat.push_ascii(b"0123456789abcdefghij");
     let flat_id = flat.finish(&mut arena);
     assert!(arena.is_ascii(flat_id));
-    assert!(matches!(
-        arena.get(flat_id).map(|data| &data.kind),
-        Some(StringKind::Ascii(_))
-    ));
+    assert!(
+        arena
+            .get(flat_id)
+            .is_some_and(|data| data.ascii_bytes().is_some())
+    );
     let mut spilled = TextBuilder::default();
     spilled.push_ascii(&[b's'; 100]);
     let spilled_id = spilled.finish(&mut arena);
     assert!(arena.is_ascii(spilled_id));
-    assert!(matches!(
-        arena.get(spilled_id).map(|data| &data.kind),
-        Some(StringKind::Ascii(_))
-    ));
+    assert!(
+        arena
+            .get(spilled_id)
+            .is_some_and(|data| data.ascii_bytes().is_some())
+    );
     let mut chunked = TextBuilder::default();
     chunked.push_ascii(&vec![b'c'; 600_000]);
     let chunked_id = chunked.finish(&mut arena);
@@ -757,8 +784,8 @@ fn intern_ascii_and_text_builder_ascii_flag_preserve_representation() {
     let mixed_id = mixed.finish(&mut arena);
     assert!(!arena.is_ascii(mixed_id));
     assert!(matches!(
-        arena.get(mixed_id).map(|data| &data.kind),
-        Some(StringKind::Latin1(_))
+        arena.get(mixed_id),
+        Some(JsStringData::Latin1 { .. })
     ));
     assert_eq!(
         arena.latin1_bytes(mixed_id).as_deref(),
@@ -794,10 +821,11 @@ fn staging_text_builder_boundaries_ascii_and_latin1() {
             match total {
                 0 => assert_eq!(id, StringId::EMPTY),
                 1 => assert_eq!(id, StringId(1 + u32::from(expected[0]))),
-                29 => assert!(matches!(
-                    arena.get(id).map(|data| &data.kind),
-                    Some(StringKind::Ascii(_))
-                )),
+                29 => assert!(
+                    arena
+                        .get(id)
+                        .is_some_and(|data| data.ascii_bytes().is_some())
+                ),
                 _ => {}
             }
             assert_eq!(arena.latin1_bytes(id).as_deref(), Some(expected.as_slice()));

@@ -32,12 +32,18 @@ fn run_reference(input: &[i32]) -> (Vec<i32>, Vec<(i32, i32)>) {
 
 fn run_machine(machine: &mut PowerSortMachine, input: &[i32]) -> (Vec<i32>, Vec<(i32, i32)>) {
     let mut calls = Vec::new();
-    let mut next = machine.start(to_values(input));
-    while let Some((left, right)) = next {
-        let l = left.as_i32().unwrap();
-        let r = right.as_i32().unwrap();
+    let Some((first_left, first_right)) = machine.start(to_values(input)) else {
+        assert!(machine.is_done());
+        return (to_ints(&machine.take_values()), calls);
+    };
+    let mut pair = [first_left, first_right];
+    loop {
+        let l = pair[0].as_i32().unwrap();
+        let r = pair[1].as_i32().unwrap();
         calls.push((l, r));
-        next = machine.step(l < r);
+        if !machine.step_into(l < r, &mut pair) {
+            break;
+        }
     }
     assert!(machine.is_done());
     (to_ints(&machine.take_values()), calls)

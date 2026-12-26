@@ -465,3 +465,529 @@ fn close_last_open_and_storing_barrier_survive_young_and_full_gc() {
         "012345|v0-v1-v2-v3-v4-v5|100:111:122:100"
     );
 }
+
+const CLOSURE_ALLOC_RUN_PASS: &str = r#"
+function runPass(seed) {
+    const empty = () => 42;
+    let a = seed + 10;
+    const arrowOne = () => a;
+    let b = seed + 11;
+    const fnOne = function () { return b; };
+    let c = seed + 15, d = seed + 16;
+    const many = () => c + d;
+    const nested = () => {
+        let local = 11;
+        const inner = () => a + local;
+        return inner();
+    };
+    class Base { v() { return 7; } }
+    class Sub extends Base {
+        zeroHome() { const fn = () => super.v(); return fn(); }
+        oneHome() { let k = 5; const fn = () => super.v() + k; return fn(); }
+    }
+    const sub = new Sub();
+    return [
+        empty(), arrowOne(), fnOne(), many(), nested(),
+    ].join(',')
+        + '|' + sub.zeroHome()
+        + '|' + sub.oneHome()
+        + '|' + (Object.getPrototypeOf(async function () {}) !== Function.prototype)
+        + '|' + (Object.getPrototypeOf(function* () {}) !== Function.prototype
+            && (function* () {}).prototype instanceof Object)
+        + '|' + (Object.getPrototypeOf(async function* () {}) !== Function.prototype)
+        + '|' + typeof Object.getPrototypeOf(async function () {})
+        + '|' + typeof (async function () {}).prototype
+        + '|' + typeof Object.getPrototypeOf(async function () {}).prototype
+        + '|' + typeof (async function* () {}).prototype;
+}
+"#;
+
+#[test]
+fn closure_alloc_paths_cover_spare_list_recycling_special_protos_and_gc_accounting() {
+    const EXPECTED_ONE: &str =
+        "42,11,12,33,22|7|12|true|true|true|object|undefined|undefined|object";
+    const EXPECTED_TWO: &str =
+        "42,12,13,35,23|7|12|true|true|true|object|undefined|undefined|object";
+    check(
+        &format!("{CLOSURE_ALLOC_RUN_PASS} runPass(1)"),
+        EXPECTED_ONE,
+    );
+    let mut engine = Engine::new().expect("engine");
+    assert_eq!(
+        engine
+            .eval_script(&format!("{CLOSURE_ALLOC_RUN_PASS} runPass(1)"))
+            .expect("cold pass"),
+        EXPECTED_ONE
+    );
+    {
+        let vm = &mut engine.realm_mut().vm;
+        vm.collect_young(&mut DefaultHost);
+        assert!(vm.heap.miscounted().is_empty());
+        vm.collect_garbage(&mut DefaultHost);
+        assert!(vm.heap.miscounted().is_empty());
+    }
+    assert_eq!(
+        engine.eval_script("runPass(2)").expect("hot pass"),
+        EXPECTED_TWO
+    );
+    {
+        let vm = &mut engine.realm_mut().vm;
+        vm.collect_young(&mut DefaultHost);
+        assert!(vm.heap.miscounted().is_empty());
+        vm.collect_garbage(&mut DefaultHost);
+        assert!(vm.heap.miscounted().is_empty());
+    }
+}
+
+#[test]
+fn close_last_open_handles_wide_start_and_preserves_enclosing_wide_captures() {
+    let mut source = String::from("(() => {\n");
+    for i in 0..262 {
+        source.push_str(&format!("let v{i} = {i};\n"));
+    }
+    source.push_str(
+        r#"
+        let innerFn;
+        const keepWide = () => v260;
+        {
+            let w = 10;
+            innerFn = () => w + v260;
+            w = 30;
+        }
+        v260 = 500;
+        let sum = 0;
+        const fns = [];
+        for (let i = 0; i < 6; i++) {
+            const f = () => i;
+            sum += f();
+            if (i % 2 === 0) fns.push(f);
+        }
+        const inner = (() => {
+"#,
+    );
+    for i in 0..262 {
+        source.push_str(&format!("let u{i} = {i};\n"));
+    }
+    source.push_str(
+        r#"
+            let innerSum = 0;
+            const innerFns = [];
+            for (let j = 0; j < 6; j++) {
+                const g = () => j;
+                innerSum += g();
+                if (j % 2 === 0) innerFns.push(g);
+            }
+            return innerSum + '|' + innerFns.map((f) => f()).join(',');
+        })();
+        return [keepWide(), innerFn(), sum, fns.map((f) => f()).join(','), inner].join('|');
+    })()
+"#,
+    );
+    let mut engine = Engine::new().expect("engine");
+    assert_eq!(
+        engine.eval_script(&source).expect("wide close"),
+        "500|530|15|0,2,4|15|0,2,4"
+    );
+    let vm = &mut engine.realm_mut().vm;
+    assert!(vm.open_upvals.is_empty());
+    assert_eq!(vm.open_upvals_top, 0);
+}
+
+#[test]
+fn assign_unmaterialized_prototype_fast_path_and_bailouts() {
+    let source = r#"(() => {
+        function descStr(o, k) {
+            const d = Object.getOwnPropertyDescriptor(o, k);
+            const v = d.value === o
+                ? "self"
+                : typeof d.value === "object" && d.value !== null
+                    ? "obj"
+                    : String(d.value);
+            return [v, d.writable, d.enumerable, d.configurable].join(":");
+        }
+        const custom = { tag: 99 };
+        function D() {}
+        D.prototype = custom;
+        function multiCharName(a, b) {}
+        multiCharName.prototype = custom;
+        const inferred = function (a) {};
+        inferred.prototype = custom;
+        const anon = (0, function () {});
+        anon.prototype = custom;
+        function Prim() {}
+        Prim.prototype = 5;
+        function* Gen(a) {}
+        Gen.prototype = custom;
+        function ReadLenFirst(a, b, c) {}
+        const lenBefore = ReadLenFirst.length;
+        ReadLenFirst.prototype = custom;
+        function PreProp() {}
+        PreProp.x = 1;
+        PreProp.prototype = custom;
+        function Frozen() {}
+        Object.freeze(Frozen);
+        let freezeErr = "none";
+        try {
+            (function () { "use strict"; Frozen.prototype = custom; })();
+        } catch (e) {
+            freezeErr = e.name;
+        }
+        function NonExt() {}
+        Object.preventExtensions(NonExt);
+        NonExt.prototype = custom;
+        class K {}
+        let classErr = "none";
+        try {
+            (function () { "use strict"; K.prototype = custom; })();
+        } catch (e) {
+            classErr = e.name;
+        }
+
+        const setterLog = [];
+        Object.defineProperty(Function.prototype, "prototype", {
+            set(v) { setterLog.push(v); },
+            configurable: true,
+        });
+        let regularSetOk, arrowSetVal;
+        try {
+            function Reg() {}
+            Reg.prototype = custom;
+            regularSetOk = Reg.prototype === custom;
+            const arr = () => {};
+            arr.prototype = 77;
+            arrowSetVal = arr.prototype;
+        } finally {
+            delete Function.prototype.prototype;
+        }
+
+        const protoFn = function () {};
+        const child = Object.create(protoFn);
+        protoFn.prototype = custom;
+
+        return [
+            Object.getOwnPropertyNames(D).join(","),
+            descStr(D, "length"),
+            descStr(D, "name"),
+            descStr(D, "prototype"),
+            D.prototype === custom,
+            new D().tag,
+            multiCharName.length,
+            multiCharName.name,
+            multiCharName.prototype === custom,
+            inferred.length,
+            inferred.name,
+            inferred.prototype === custom,
+            anon.name,
+            anon.prototype === custom,
+            Object.getPrototypeOf(new Prim()) === Object.prototype,
+            Gen.length,
+            Gen.name,
+            Gen.prototype === custom,
+            descStr(Gen, "prototype"),
+            lenBefore,
+            ReadLenFirst.length,
+            ReadLenFirst.prototype === custom,
+            PreProp.x,
+            PreProp.prototype === custom,
+            freezeErr,
+            NonExt.prototype === custom,
+            classErr,
+            regularSetOk,
+            String(arrowSetVal),
+            setterLog.join(","),
+            child.prototype === custom,
+        ].join("|");
+    })()"#;
+    let actual = crate::eval_fresh(source).expect("unmaterialized prototype assign");
+    assert_eq!(
+        actual,
+        "length,name,prototype|0:false:false:true|D:false:false:true|obj:true:false:false|\
+         true|99|2|multiCharName|true|1|inferred|true||true|true|1|Gen|true|\
+         obj:true:false:false|3|3|true|1|true|TypeError|true|TypeError|true|undefined|77|true"
+    );
+}
+
+#[test]
+fn class0_closure_cells_and_adaptive_inline_promotion() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "globalThis.arrowFn = () => 1;
+             globalThis.plainFn = function () { return 2; };
+             globalThis.classCtor = class { m() { return 3; } };
+             function makeProto() {
+                 function F() {}
+                 F.prototype = { tag: 7 };
+                 return F;
+             }
+             globalThis.p1 = makeProto();
+             new globalThis.p1();
+             globalThis.p2 = makeProto();
+             globalThis.p3 = makeProto();
+             function makeReq() {
+                 function r() {}
+                 r.d = 11;
+                 r.e = 22;
+                 return r;
+             }
+             globalThis.r1 = makeReq();
+             globalThis.r1();
+             globalThis.r2 = makeReq();
+             globalThis.r3 = makeReq();",
+        )
+        .expect("setup");
+    let obj = |engine: &mut Engine, name: &str| {
+        let vm = &mut engine.realm_mut().vm;
+        let atom = vm.intern(name);
+        vm.global_binding(atom)
+            .expect("global")
+            .value
+            .as_object()
+            .expect("object")
+    };
+    let arrow = obj(&mut engine, "arrowFn");
+    let plain = obj(&mut engine, "plainFn");
+    let ctor = obj(&mut engine, "classCtor");
+    let p1 = obj(&mut engine, "p1");
+    let p3 = obj(&mut engine, "p3");
+    let r1 = obj(&mut engine, "r1");
+    let r3 = obj(&mut engine, "r3");
+    let heap = &engine.realm().vm.heap;
+    assert_eq!(heap.inline_cap(arrow), 0);
+    assert_eq!(heap.outside_room(arrow), 0);
+    assert_eq!(heap.inline_cap(plain), 0);
+    assert_eq!(heap.outside_room(plain), 0);
+    assert_eq!(heap.inline_cap(ctor), 4);
+    assert_eq!(heap.inline_cap(p1), 0);
+    assert!(heap.outside_room(p1) >= 3);
+    assert_eq!(heap.inline_cap(p3), 4);
+    assert_eq!(heap.outside_room(p3), 0);
+    assert_eq!(heap.inline_cap(r1), 0);
+    assert!(heap.outside_room(r1) >= 2);
+    assert_eq!(heap.inline_cap(r3), 4);
+    assert_eq!(heap.outside_room(r3), 0);
+    engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+    let out = engine
+        .eval_script(
+            "[new p1().tag, new p1() instanceof p1, p1.name,
+              new p3().tag, new p3() instanceof p3, p3.name,
+              r1.d + r1.e, r3.d + r3.e].join('|')",
+        )
+        .expect("after gc");
+    assert_eq!(out, "7|true|F|7|true|F|33|33");
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+}
+
+#[test]
+fn class0_es5_ctor_cache_and_instanceof_with_overflow_prototype() {
+    let mut engine = Engine::new().expect("engine");
+    let out = engine
+        .eval_script(
+            "function Foo(v) { this.v = v; }
+             globalThis.FooRef = Foo;
+             Foo.prototype.kind = 'ok';
+             var last;
+             for (var i = 0; i < 20; i++) {
+                 last = new Foo(i);
+                 if (last.v !== i || last.kind !== 'ok' || !(last instanceof Foo)) {
+                     throw new Error('bad ' + i);
+                 }
+             }
+             Foo.prototype = { kind: 'swap' };
+             var o2 = new Foo(99);
+             var r1 = [o2.v, o2.kind, o2 instanceof Foo, last instanceof Foo,
+                       null instanceof Foo, 42 instanceof Foo].join(':');
+             Foo.prototype = 123;
+             var o3 = new Foo(5);
+             var err = 'none';
+             try { o3 instanceof Foo; } catch (e) { err = e.name; }
+             r1 + '|' + (Object.getPrototypeOf(o3) === Object.prototype) + '|' + err",
+        )
+        .expect("es5 ctor overflow");
+    assert_eq!(out, "99:swap:true:false:false:false|true|TypeError");
+    let vm = &mut engine.realm_mut().vm;
+    let atom = vm.intern("FooRef");
+    let foo = vm
+        .global_binding(atom)
+        .expect("FooRef")
+        .value
+        .as_object()
+        .expect("Foo object");
+    assert_eq!(vm.heap.inline_cap(foo), 0);
+    assert!(vm.heap.outside_room(foo) >= 3);
+    vm.collect_garbage(&mut DefaultHost);
+    assert!(vm.heap.miscounted().is_empty());
+}
+
+#[test]
+fn close_scope_preserves_wide_outer_upvalues_across_blocks_loops_eval_and_throws() {
+    let mut source = String::from("(() => {\n");
+    for i in 0..180 {
+        source.push_str(&format!("let v{i} = {i};\n"));
+    }
+    source.push_str("const keep = [");
+    for i in 0..180 {
+        if i > 0 {
+            source.push(',');
+        }
+        source.push_str(&format!("() => v{i}"));
+    }
+    source.push_str(
+        r#"];
+        class C { static self() { return C; } static outer() { return v0 + v175; } }
+        class D { static outer() { return v1 + v176; } }
+        let f1, f2;
+        {
+            let inner = 10;
+            f1 = () => inner + v177;
+            f2 = () => v2 + inner;
+            inner = 25;
+        }
+        const loops = [];
+        for (let i = 0; i < 4; i++) {
+            loops.push(() => i * 10 + v178);
+        }
+        let fromTry;
+        try {
+            {
+                let a = 7;
+                {
+                    let b = 9;
+                    fromTry = () => a + b + v179;
+                    a = 17;
+                    throw 1;
+                }
+            }
+        } catch (_) {}
+        let fromEval;
+        {
+            let ev = 33;
+            fromEval = eval('() => ev + v174');
+            ev = 44;
+        }
+        v0 = 1000; v1 = 1001; v2 = 1002;
+        v174 = 2004; v175 = 2005; v176 = 2006; v177 = 2007; v178 = 2008; v179 = 2009;
+        return [
+            C.self() === C, C.outer(), D.outer(), f1(), f2(),
+            loops.map(f => f()).join(','), fromTry(), fromEval(),
+            keep[0]() + keep[179](),
+        ].join('|');
+    })()"#,
+    );
+    check(
+        &source,
+        "true|3005|3007|2032|1027|2008,2018,2028,2038|2035|2048|3009",
+    );
+}
+
+#[test]
+fn close_scope_in_wide_generator_survives_suspend_resume() {
+    let mut source = String::from("(() => {\nfunction* gen() {\n");
+    for i in 0..175 {
+        source.push_str(&format!("let g{i} = {i};\n"));
+    }
+    source.push_str("const keep = [");
+    for i in 0..175 {
+        if i > 0 {
+            source.push(',');
+        }
+        source.push_str(&format!("() => g{i}"));
+    }
+    source.push_str(
+        r#"];
+        const fns = [];
+        for (let k = 0; k < 3; k++) {
+            let blk = k + 1;
+            fns.push(() => k * 100 + blk + g174);
+            yield fns[k]();
+            blk += 10;
+            g174 += 1;
+        }
+        yield fns.map(f => f()).join(',') + ':' + (keep[0]() + keep[174]());
+    }
+    function stepDeep(it, depth) {
+        return depth > 0 ? stepDeep(it, depth - 1) : it.next().value;
+    }
+    const it = gen();
+    return [it.next().value, stepDeep(it, 3), stepDeep(it, 6), it.next().value].join('|');
+    })()"#,
+    );
+    check(&source, "175|277|379|188,289,390:177");
+}
+
+#[test]
+fn scope_close_rest_invariants_for_mixed_fast_wide_and_out_of_order_slots() {
+    use crate::value::Value;
+    let mut engine = Engine::new().expect("engine");
+    let vm = &mut engine.realm_mut().vm;
+    vm.regs.clear();
+    for slot in 0..400i32 {
+        vm.regs.push(Value::from_i32(slot * 10));
+    }
+    let u_caller = super::capture_upvalue(vm, 2);
+    let u_outer_fast = super::capture_upvalue(vm, 12);
+    let u_outer_wide1 = super::capture_upvalue(vm, 270);
+    let u_outer_wide2 = super::capture_upvalue(vm, 280);
+
+    super::close_scope_upvalues(vm, 10, 5, 290);
+    assert_eq!(vm.open_upvals.len(), 4);
+    assert_eq!(vm.open_upvals_top, 281);
+
+    let u_inner_fast = super::capture_upvalue(vm, 20);
+    let u_inner_wide = super::capture_upvalue(vm, 305);
+    let u_outer_fast2 = super::capture_upvalue(vm, 13);
+    let u_outer_wide3 = super::capture_upvalue(vm, 275);
+    vm.regs[20] = Value::from_i32(201);
+    vm.regs[305] = Value::from_i32(3051);
+    vm.regs[13] = Value::from_i32(131);
+    vm.regs[275] = Value::from_i32(2751);
+
+    super::close_scope_upvalues(vm, 10, 5, 290);
+    vm.regs[20] = Value::from_i32(-1);
+    vm.regs[305] = Value::from_i32(-1);
+    vm.regs[2] = Value::from_i32(29);
+    vm.regs[12] = Value::from_i32(129);
+    vm.regs[13] = Value::from_i32(139);
+    vm.regs[270] = Value::from_i32(2709);
+    vm.regs[275] = Value::from_i32(2759);
+    vm.regs[280] = Value::from_i32(2809);
+
+    assert_eq!(super::read_cell(vm, u_inner_fast), Value::from_i32(201));
+    assert_eq!(super::read_cell(vm, u_inner_wide), Value::from_i32(3051));
+    assert_eq!(super::read_cell(vm, u_caller), Value::from_i32(29));
+    assert_eq!(super::read_cell(vm, u_outer_fast), Value::from_i32(129));
+    assert_eq!(super::read_cell(vm, u_outer_fast2), Value::from_i32(139));
+    assert_eq!(super::read_cell(vm, u_outer_wide1), Value::from_i32(2709));
+    assert_eq!(super::read_cell(vm, u_outer_wide2), Value::from_i32(2809));
+    assert_eq!(super::read_cell(vm, u_outer_wide3), Value::from_i32(2759));
+    assert_eq!(vm.open_upvals.len(), 6);
+    assert_eq!(vm.open_upvals_top, 281);
+    assert!(vm.open_for_slot[20].is_none());
+    assert!(vm.open_for_slot[305].is_none());
+    assert_eq!(vm.open_for_slot[13], Some(u_outer_fast2));
+    assert_eq!(vm.open_for_slot[275], Some(u_outer_wide3));
+    let mut prefix = 0u32;
+    for entry in &vm.open_upvals {
+        prefix = prefix.max(entry.slot + 1);
+        assert_eq!(entry.max_top, prefix);
+    }
+
+    super::close_scope_upvalues(vm, 10, 3, 0);
+    for slot in [13usize, 270, 275, 280] {
+        vm.regs[slot] = Value::from_i32(-1);
+    }
+    vm.regs[2] = Value::from_i32(30);
+    vm.regs[12] = Value::from_i32(130);
+    assert_eq!(vm.open_upvals.len(), 2);
+    assert_eq!(vm.open_upvals_top, 13);
+    assert_eq!(super::read_cell(vm, u_caller), Value::from_i32(30));
+    assert_eq!(super::read_cell(vm, u_outer_fast), Value::from_i32(130));
+    assert_eq!(super::read_cell(vm, u_outer_fast2), Value::from_i32(139));
+    assert_eq!(super::read_cell(vm, u_outer_wide1), Value::from_i32(2709));
+    assert_eq!(super::read_cell(vm, u_outer_wide2), Value::from_i32(2809));
+    assert_eq!(super::read_cell(vm, u_outer_wide3), Value::from_i32(2759));
+
+    super::close_upvalues(vm, 0);
+    assert!(vm.open_upvals.is_empty());
+    assert_eq!(vm.open_upvals_top, 0);
+}

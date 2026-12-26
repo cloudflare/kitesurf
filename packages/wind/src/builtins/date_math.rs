@@ -31,12 +31,14 @@ fn modulo(n: f64, d: f64) -> f64 {
     n - (n / d).floor() * d
 }
 /// Applies ECMAScript `TimeClip`: truncates toward zero and rejects out-of-range times.
+#[inline]
 pub fn time_clip(time: f64) -> f64 {
     let clipped = time.trunc();
-    if !time.is_finite() || clipped.abs() > MAX_TIME_VALUE {
-        return f64::NAN;
+    if clipped.abs() <= MAX_TIME_VALUE {
+        if clipped == 0.0 { 0.0 } else { clipped }
+    } else {
+        f64::NAN
     }
-    if clipped == 0.0 { 0.0 } else { clipped }
 }
 /// ECMAScript `Day(t)`: number of whole days since the epoch.
 pub fn day(t: f64) -> f64 {
@@ -202,6 +204,61 @@ fn split_utc(t: f64) -> Option<DateTime> {
         sec: ((within / 1_000) % 60) as u32,
         ms: (within % 1_000) as u32,
     })
+}
+/// Formats `t` as a quoted JSON ISO-8601 UTC string into `out` and returns its byte length.
+/// Returns `None` for non-finite or out-of-range times, which serialize as JSON `null`.
+pub(crate) fn format_iso_json_bytes(t: f64, out: &mut [u8; 29]) -> Option<usize> {
+    const DIGITS2: &[u8; 200] = b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+    let parts = split_utc(t)?;
+    let mut pos = 0usize;
+    out[pos] = b'"';
+    pos += 1;
+    let put2 = |buf: &mut [u8; 29], p: &mut usize, v: u32| {
+        let i = (v as usize) * 2;
+        buf[*p] = DIGITS2[i];
+        buf[*p + 1] = DIGITS2[i + 1];
+        *p += 2;
+    };
+    if (0..=9_999).contains(&parts.year) {
+        let y = parts.year as u32;
+        put2(out, &mut pos, y / 100);
+        put2(out, &mut pos, y % 100);
+    } else {
+        out[pos] = if parts.year < 0 { b'-' } else { b'+' };
+        pos += 1;
+        let y = parts.year.unsigned_abs() as u32;
+        put2(out, &mut pos, y / 10_000);
+        put2(out, &mut pos, (y / 100) % 100);
+        put2(out, &mut pos, y % 100);
+    }
+    out[pos] = b'-';
+    pos += 1;
+    put2(out, &mut pos, parts.month);
+    out[pos] = b'-';
+    pos += 1;
+    put2(out, &mut pos, parts.day);
+    out[pos] = b'T';
+    pos += 1;
+    put2(out, &mut pos, parts.hour);
+    out[pos] = b':';
+    pos += 1;
+    put2(out, &mut pos, parts.min);
+    out[pos] = b':';
+    pos += 1;
+    put2(out, &mut pos, parts.sec);
+    out[pos] = b'.';
+    pos += 1;
+    out[pos] = b'0' + (parts.ms / 100) as u8;
+    pos += 1;
+    put2(out, &mut pos, parts.ms % 100);
+    out[pos] = b'Z';
+    out[pos + 1] = b'"';
+    Some(pos + 2)
 }
 fn year_iso(year: i64) -> String {
     let mut out = String::with_capacity(7);

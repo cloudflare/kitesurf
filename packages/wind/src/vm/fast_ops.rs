@@ -5,7 +5,8 @@
 //! Checks that let the interpreter loop finish common operations without a slow call.
 
 use crate::heap::{
-    ElementsKind, FLAG_EXTENSIBLE, FLAG_IS_PROTO, FLAG_SHARED_ELEMENTS, ObjHeader, ObjectKind,
+    ElementsKind, FLAG_EXTENSIBLE, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SHARED_ELEMENTS, ObjHeader,
+    ObjectKind,
 };
 use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 
@@ -59,7 +60,7 @@ pub(super) fn append_array_element(
     let expected = vm.heap.shapes.plain_array_word0();
     let (word0, word1, word3) = vm.heap.array_header_words(id)?;
     if !is_plain_array_word3(word3) {
-        return None;
+        return shared_array_write(vm, id, word0, word1, word3, index, value);
     }
     let Some(elements) = ElementsId::from_raw(word1 as u32) else {
         return append_first_element(vm, id, word0, expected, index, value);
@@ -68,6 +69,29 @@ pub(super) fn append_array_element(
         return None;
     }
     vm.heap.elements.fill_or_append(elements, index, value)
+}
+
+/// Keeps shared-element array overwrites off the full `set_elem_slow` path so no-op writes stay
+/// shared and fast while non-shared arrays never enter this branch.
+#[inline]
+fn shared_array_write(
+    vm: &mut Vm,
+    id: ObjectId,
+    word0: u64,
+    word1: u64,
+    word3: u64,
+    index: u32,
+    value: Value,
+) -> Option<bool> {
+    let flags = FLAG_EXTENSIBLE | FLAG_FROZEN | FLAG_IS_PROTO | FLAG_SHARED_ELEMENTS;
+    let checked = u64::from(flags) | (0xFF << 16);
+    let want = u64::from(FLAG_EXTENSIBLE | FLAG_SHARED_ELEMENTS)
+        | (u64::from(ObjectKind::Array as u8) << 16);
+    if word3 & checked != want || ShapeId(word0 as u32) != ShapeId::DENSE_ARRAY {
+        return None;
+    }
+    let elements = ElementsId::from_raw(word1 as u32)?;
+    vm.heap.overwrite_shared_element(id, elements, index, value)
 }
 
 #[cold]
@@ -315,17 +339,10 @@ pub(super) fn loose_eq_prim(vm: &Vm, left: Value, right: Value) -> Option<bool> 
         return Some(true);
     }
     if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
-        if !a.is_gc_managed() && !b.is_gc_managed() {
-            return Some(false);
+        if let (Some(equal), _) = vm.heap.strings.same_text_with_work(a, b) {
+            return Some(equal);
         }
-        if vm.fuel != u64::MAX
-            && a.is_gc_managed()
-            && b.is_gc_managed()
-            && ops::string_compare_work(vm.heap.strings.len(a), vm.heap.strings.len(b)) > 0
-        {
-            return None;
-        }
-        return Some(vm.heap.strings.same_text(a, b));
+        return (vm.fuel == u64::MAX).then(|| vm.heap.strings.same_text(a, b));
     }
     if left.is_object() || right.is_object() || left.is_bigint() || right.is_bigint() {
         return None;

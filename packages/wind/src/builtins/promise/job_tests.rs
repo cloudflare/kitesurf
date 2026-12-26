@@ -71,7 +71,8 @@ fn promise_costs_are_records_and_jobs_not_closures() {
         objects,
         jobs,
     };
-    let setup = "const done = Promise.resolve(1), f = v => v, start = () => {}; \
+    let setup = "const done = Promise.resolve(1), f = v => v, start = () => {}, \
+                 one = r => r(1), two = (r, j) => r(1); \
                  async function leaf() { return 1; } async function waits() { await 1; }";
     let rows = [
         ("await done;", cost(0, 0, 0, 1)),
@@ -80,7 +81,9 @@ fn promise_costs_are_records_and_jobs_not_closures() {
         ("done.catch(f);", cost(0, 0, 1, 1)),
         ("await done.then(f);", cost(0, 0, 1, 2)),
         ("Promise.resolve(i);", cost(0, 0, 1, 0)),
-        ("new Promise(start);", cost(0, 2, 3, 0)),
+        ("new Promise(start);", cost(0, 0, 1, 0)),
+        ("new Promise(one);", cost(0, 1, 2, 0)),
+        ("new Promise(two);", cost(0, 2, 3, 0)),
         ("leaf();", cost(0, 0, 1, 0)),
         ("await leaf();", cost(0, 0, 0, 1)),
         ("waits();", cost(0, 0, 2, 1)),
@@ -99,17 +102,19 @@ fn promise_costs_are_records_and_jobs_not_closures() {
     }
 }
 
-/// A combinator only needs the pair of its result and a record. The functions for the elements
-/// appear when a `then` of the page gets to see them.
+/// Plain `all`/`allSettled` on plain arrays allocate only the combinator record, one function,
+/// and `race` over values that have settled allocates none.
+/// Other combinators or non-plain inputs also create the resolving pair.
 #[test]
 fn combinators_create_no_functions_that_nobody_can_see() {
     let setup = "const done = Promise.resolve(1), no = Promise.reject(1), \
                  own = Promise.resolve(1); own.then = own.then; no.catch(() => {});";
     for (body, expected) in [
-        ("Promise.all([done, i, done]);", 3),
-        ("Promise.allSettled([done, no, i]);", 3),
+        ("Promise.all([done, i, done]);", 1),
+        ("Promise.allSettled([done, i, done]);", 1),
+        ("Promise.allSettled([done, no, i]);", 1),
         ("Promise.any([no, done]);", 3),
-        ("Promise.race([done, i]);", 2),
+        ("Promise.race([done, i]);", 0),
         ("Promise.all([own, done]);", 4),
         ("Promise.allSettled([own, done]);", 5),
         ("Promise.any([own, done]);", 4),
@@ -117,6 +122,126 @@ fn combinators_create_no_functions_that_nobody_can_see() {
     ] {
         assert_eq!(cost_per_pass(setup, body).functions, expected, "{body}");
     }
+}
+
+#[test]
+fn combinators_plain_array_fast_path_and_bailouts() {
+    let mut engine = Engine::new().expect("engine");
+    let body = r#"
+const out = [];
+const part = s => out.push(s);
+const e1 = await Promise.all([]);
+const e2 = await Promise.allSettled([]);
+part("empty:" + e1.length + "," + e2.length);
+let r1;
+const p1 = new Promise(r => { r1 = r; });
+const p2 = Promise.resolve(20);
+const dup = Promise.all([p1, p2, 3, p1]);
+r1(10);
+part("dup:" + (await dup).join(","));
+let ra, rb;
+const pa = new Promise(r => { ra = r; });
+const pb = new Promise((_, j) => { rb = j; });
+const rejAll = Promise.all([pa, pb]);
+rb("boom");
+ra("late");
+try {
+  await rejAll;
+  part("rej:ok");
+} catch (e) {
+  part("rej:err:" + e);
+}
+let s1, s2;
+const sp1 = new Promise(r => { s1 = r; });
+const sp2 = new Promise((_, j) => { s2 = j; });
+const settled = Promise.allSettled([sp1, 2, sp2]);
+s2("no");
+s1(1);
+part("settled:" + JSON.stringify(await settled));
+Object.prototype[1] = 99;
+try {
+  part("hole:" + (await Promise.all([1, , 3])).join(","));
+} finally {
+  delete Object.prototype[1];
+}
+const grow = [1, 2, 3];
+grow[0] = { get then() { grow.push(Promise.resolve(4)); return resolve => resolve(1); } };
+part("grow:" + (await Promise.all(grow)).join(","));
+let pthenCalls = 0;
+try {
+  Array.prototype.then = function (resolve) { pthenCalls++; resolve("from-proto"); };
+  const v = await Promise.all([]);
+  part("pthen:" + v + ":" + pthenCalls);
+} finally {
+  delete Array.prototype.then;
+}
+const p5 = Promise.resolve(5);
+let rgetCount = 0;
+const origResolve = Promise.resolve;
+const resolveDesc = Object.getOwnPropertyDescriptor(Promise, "resolve");
+try {
+  Object.defineProperty(Promise, "resolve", {
+    get() { rgetCount++; return origResolve; },
+    configurable: true
+  });
+  const v = await Promise.all([p5, 6]);
+  part("rget:" + v.join(",") + ":" + rgetCount);
+} finally {
+  Object.defineProperty(Promise, "resolve", resolveDesc);
+}
+const p7 = Promise.resolve(7);
+const origThen = Promise.prototype.then;
+let thenCalls = 0;
+try {
+  Promise.prototype.then = function (a, b) { thenCalls++; return origThen.call(this, a, b); };
+  const v = await Promise.all([p7, 8]);
+  part("tpatch:" + v.join(",") + ":" + (thenCalls > 0));
+} finally {
+  Promise.prototype.then = origThen;
+}
+const iterProto = Object.getPrototypeOf([][Symbol.iterator]());
+const origNext = iterProto.next;
+let nextCalls = 0;
+try {
+  iterProto.next = function () { nextCalls++; return origNext.call(this); };
+  const v = await Promise.all([Promise.resolve(9)]);
+  part("iter:" + v.join(",") + ":" + nextCalls);
+} finally {
+  iterProto.next = origNext;
+}
+return out.join("|");
+"#;
+    let source = format!(
+        "var __res = 'pending'; (async () => {{ {body} }})().then(\
+         v => {{ __res = String(v); }}, e => {{ __res = 'ERR:' + e; }}); 0"
+    );
+    assert_eq!(engine.eval_script(&source).expect("start"), "0");
+    let expected = r#"empty:0,0|dup:10,20,3,10|rej:err:boom|settled:[{"status":"fulfilled","value":1},{"status":"fulfilled","value":2},{"status":"rejected","reason":"no"}]|hole:1,99,3|grow:1,2,3,4|pthen:from-proto:1|rget:5,6:1|tpatch:7,8:true|iter:9:2"#;
+    assert_eq!(engine.eval_script("__res").expect("res"), expected);
+}
+
+#[test]
+fn all_settled_fast_path_keeps_entries_rejections_and_microtask_order() {
+    let mut realm = Realm::new().expect("realm");
+    let host = &mut DefaultHost;
+    let src = r#"
+        var log = [];
+        var p1 = Promise.resolve(1), p2 = Promise.reject("no");
+        Promise.allSettled([p1, 2, p2, Promise.resolve(3)]).then(v => log.push(JSON.stringify(v)));
+        queueMicrotask(() => log.push("micro"));
+        var custom = { then(resolve, reject) { log.push("then"); reject("bad"); } };
+        Promise.allSettled([custom]).then(v => log.push(v[0].status + ":" + v[0].reason));
+        Promise.resolve().then(() => log.push("tick"));
+        0;
+    "#;
+    realm.vm.eval_source(src, host).expect("setup");
+    drain_microtasks(&mut realm.vm, host, usize::MAX).expect("drain");
+    let log = realm.vm.eval_source("log.join('|')", host).expect("log");
+    let log = log.as_string().expect("string");
+    assert_eq!(
+        realm.vm.heap.strings.to_rust_string_lossy(log),
+        "micro|then|tick|[{\"status\":\"fulfilled\",\"value\":1},{\"status\":\"fulfilled\",\"value\":2},{\"status\":\"rejected\",\"reason\":\"no\"},{\"status\":\"fulfilled\",\"value\":3}]|rejected:bad"
+    );
 }
 
 #[derive(Default)]

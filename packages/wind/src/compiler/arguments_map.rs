@@ -61,6 +61,7 @@ impl Compiler<'_> {
             applied: false,
             length_read: false,
             indexed_read: false,
+            iterated: false,
             read: false,
             nested: 0,
         };
@@ -117,6 +118,7 @@ struct Scan<'a, 'b> {
     applied: bool,
     length_read: bool,
     indexed_read: bool,
+    iterated: bool,
     /// Reads the object in a way that works the same whether it is mapped or not, but does not
     /// work without one.
     read: bool,
@@ -132,21 +134,23 @@ impl Scan<'_, '_> {
         }
         self.function(func, true)?;
         if !self.unsafe_args && !self.declared_args && !self.read && !self.applied {
-            if self.length_read && !self.indexed_read {
+            if self.length_read && !self.indexed_read && !self.iterated {
                 return Ok(ArgumentsUse::LengthOnly);
             }
-            if self.indexed_read && !self.param_written {
+            if (self.indexed_read || (self.iterated && self.length_read)) && !self.param_written {
                 return Ok(ArgumentsUse::Indexed);
             }
         }
         let mapped = self.param_written || self.unsafe_args;
-        Ok(
-            match (mapped, self.read || self.length_read || self.indexed_read) {
-                (true, _) => ArgumentsUse::Mapped,
-                (false, true) => ArgumentsUse::Object,
-                (false, false) => ArgumentsUse::Applied,
-            },
-        )
+        let needs_object = self.read
+            || self.length_read
+            || self.indexed_read
+            || (self.declared_args && self.iterated);
+        Ok(match (mapped, needs_object) {
+            (true, _) => ArgumentsUse::Mapped,
+            (false, true) => ArgumentsUse::Object,
+            (false, false) => ArgumentsUse::Applied,
+        })
     }
 
     fn is_param(&self, atom: Atom) -> bool {
@@ -223,14 +227,27 @@ impl Scan<'_, '_> {
         for &pat in arena.pat_items(func.params) {
             self.pattern_defaults(pat, visible)?;
         }
-        if !func.body.is_empty() {
-            for &stmt in arena.stmt_items(func.body) {
-                self.stmt(stmt, visible)?;
+        match func.body(arena) {
+            FunctionBody::Preparsed { free_refs, no_refs } => {
+                // A skipped function has no statements to look at, only the names it takes from
+                // outside. It may read `arguments` or write a parameter, so assume the slow form.
+                if no_refs || free_refs.iter().any(|&atom| self.is_param(atom)) {
+                    self.param_written = true;
+                }
+                if visible
+                    && (no_refs || func.mentions_arguments || free_refs.contains(&self.args_atom))
+                {
+                    self.unsafe_args = true;
+                }
             }
-        }
-        if !func.expr_body.is_none() {
-            let expr_body = func.expr_body;
-            self.expr(expr_body, visible, false)?;
+            FunctionBody::Stmts { stmts, .. } => {
+                for &stmt in stmts {
+                    self.stmt(stmt, visible)?;
+                }
+            }
+            FunctionBody::Expr(expr_body) => {
+                self.expr(expr_body, visible, false)?;
+            }
         }
         Ok(())
     }
@@ -549,7 +566,8 @@ impl Scan<'_, '_> {
             | ExprKind::This
             | ExprKind::Super
             | ExprKind::MetaProperty { .. }
-            | ExprKind::PrivateName(_) => {}
+            | ExprKind::PrivateName(_)
+            | ExprKind::ConstArray(_) => {}
             ExprKind::Identifier(atom) => {
                 let atom = *atom;
                 if write {
@@ -811,12 +829,40 @@ impl Scan<'_, '_> {
                 }
                 self.stmt(body, visible)?;
             }
-            StmtKind::ForIn { left, right, body }
-            | StmtKind::ForOf {
-                left, right, body, ..
-            } => {
+            StmtKind::ForIn { left, right, body } => {
                 let (right, body) = (*right, *body);
                 self.expr(right, visible, false)?;
+                match left {
+                    ForHead::Expr(expr) => {
+                        let expr = *expr;
+                        self.expr(expr, visible, true)?;
+                    }
+                    ForHead::Var(kind, decls) => {
+                        let (kind, decls) = (*kind, *decls);
+                        for decl in arena.declarators(decls) {
+                            let pat = decl.pat;
+                            self.pattern_declares(pat, visible)?;
+                            self.pattern_defaults(pat, visible)?;
+                            if kind == VarKind::Var {
+                                self.pattern_writes(pat, visible)?;
+                            }
+                        }
+                    }
+                }
+                self.stmt(body, visible)?;
+            }
+            StmtKind::ForOf {
+                is_await,
+                left,
+                right,
+                body,
+            } => {
+                let (is_await, right, body) = (*is_await, *right, *body);
+                if !is_await && visible && self.nested == 0 && self.is_args(right) {
+                    self.iterated = true;
+                } else {
+                    self.expr(right, visible, false)?;
+                }
                 match left {
                     ForHead::Expr(expr) => {
                         let expr = *expr;

@@ -9,8 +9,8 @@ use crate::compiler::bytecode::*;
 use crate::compiler::emit::{Compiler, FixupKind};
 use crate::compiler::expr::unwrap_paren;
 use crate::compiler::scope::{
-    analyze_for_decl_lexicals, analyze_lexicals, collect_block_lexicals, expr_references_any,
-    pattern_names, BindingKind, LexDecl, LexDecls, NameList, Resolved,
+    analyze_for_decl_lexicals, analyze_lexicals, expr_references_any, pattern_names, BindingKind,
+    LexDecl, LexDecls, NameList, Resolved,
 };
 use crate::parser::PError as JsError;
 use crate::error::{ErrorKind, Span};
@@ -84,7 +84,7 @@ struct Ctx {
 }
 
 #[optimize(size)]
-fn stmt_terminates(a: &AstArena, s: StmtId) -> bool {
+pub(super) fn stmt_terminates(a: &AstArena, s: StmtId) -> bool {
     if s.is_none() {
         return false;
     }
@@ -255,6 +255,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[inline(never)]
     #[optimize(size)]
     fn enter_lexical_scope(
         &mut self,
@@ -311,6 +312,22 @@ impl<'a> Compiler<'a> {
         self.pop_scope_frame();
     }
 
+    fn block_has_scope_decls(arena: &AstArena, stmts: &[StmtId]) -> bool {
+        stmts.iter().any(|&stmt_id| {
+            if stmt_id.is_none() {
+                return false;
+            }
+            matches!(
+                arena.stmt(stmt_id).kind,
+                StmtKind::ClassDecl { .. } | StmtKind::FunctionDecl { .. }
+            ) || matches!(
+                arena.stmt(stmt_id).kind,
+                StmtKind::VarDecl { kind, .. } if kind != VarKind::Var
+            )
+        })
+    }
+
+    #[inline(never)]
     #[optimize(size)]
     fn compile_block_with(
         &mut self,
@@ -318,33 +335,11 @@ impl<'a> Compiler<'a> {
         span: Span,
         ctx: &mut Ctx,
     ) -> Result<(), JsError> {
-        let arena = self.arena;
-        let stmts = arena.stmt_items(body);
-        let using_entries = collect_using_stmt_entries(arena, stmts);
-        let mut decls = collect_block_lexicals(arena, stmts);
-        if decls.is_empty() && using_entries.is_empty() {
+        let stmts = self.arena.stmt_items(body);
+        if !Self::block_has_scope_decls(self.arena, stmts) {
             return self.compile_statements_with(stmts, ctx);
         }
-        let exit = self.enter_lexical_scope(stmts, &mut decls, span)?;
-        let using_enter = if using_entries.is_empty() {
-            None
-        } else {
-            Some(self.enter_using_scope(ctx, &using_entries, span)?)
-        };
-        let result = self.compile_statements_with(stmts, ctx);
-        let result = match using_enter {
-            Some(using_enter) if result.is_ok() => self.finish_using_scope(ctx, using_enter, span),
-            _ => result,
-        };
-        let terminated = stmts
-            .last()
-            .is_some_and(|&stmt| stmt_terminates(self.arena, stmt));
-        if terminated {
-            self.pop_scope_frame();
-        } else {
-            self.leave_lexical_scope(exit, span);
-        }
-        result
+        self.compile_scoped_block_with(stmts, span, ctx)
     }
 
     fn compile_stmt_with(&mut self, stmt_id: StmtId, ctx: &mut Ctx) -> Result<(), JsError> {
@@ -412,6 +407,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[inline(never)]
     #[optimize(size)]
     fn compile_var_decl(
         &mut self,
@@ -506,6 +502,7 @@ impl<'a> Compiler<'a> {
         result
     }
 
+    #[inline(never)]
     #[optimize(size)]
     fn compile_if(
         &mut self,
@@ -641,6 +638,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
     #[optimize(size)]
     fn compile_for_stmt(
         &mut self,
@@ -782,11 +780,12 @@ impl<'a> Compiler<'a> {
         let update_start = self.bind_label(update_label);
         let mut update_closed = false;
         if let Some((scope_idx, start_reg)) = per_iteration
-            && self
-                .ctx()
-                .scopes
-                .get(scope_idx)
-                .is_some_and(|frame| frame.bindings.iter().any(|binding| binding.captured))
+            && self.ctx().scopes.get(scope_idx).is_some_and(|frame| {
+                frame
+                    .owned_bindings()
+                    .iter()
+                    .any(|binding| binding.captured)
+            })
         {
             self.emit_scope_close_if_captured(scope_idx, start_reg, span);
             update_closed = true;
@@ -797,7 +796,10 @@ impl<'a> Compiler<'a> {
         if !update_closed
             && let Some((scope_idx, start_reg)) = per_iteration
             && let Some(frame) = self.ctx().scopes.get(scope_idx)
-            && frame.bindings.iter().any(|binding| binding.captured)
+            && frame
+                .owned_bindings()
+                .iter()
+                .any(|binding| binding.captured)
         {
             let wide_start = frame.wide_start;
             self.insert_close_upvals_at(update_start, start_reg, wide_start, span);
@@ -809,6 +811,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[inline(never)]
     #[optimize(size)]
     fn compile_for_in(
         &mut self,
@@ -896,14 +899,19 @@ impl<'a> Compiler<'a> {
                 reg
             }
         };
-        let iter = self.alloc_hidden_local(span)?;
+        let iter = self.alloc_hidden_locals(4, span)?;
         self.emit_ext(ExtOp::ForInStart, iter as u16, obj as u32, span);
         let loop_label = self.new_label();
         let cont_label = self.new_label();
         let done = self.new_label();
+        let break_label = self.new_label();
+        let ident_target = self.simple_ident_target(left);
         self.bind_label(loop_label);
         let iter_mark = self.temp_mark();
-        let val = self.alloc_temp(span)?;
+        let val = match ident_target {
+            Some(reg) => reg,
+            None => self.alloc_temp(span)?,
+        };
         let pc = self.ctx().code.len();
         self.emit_ext(
             ExtOp::ForInNext,
@@ -912,25 +920,29 @@ impl<'a> Compiler<'a> {
             span,
         );
         self.add_fixup(pc, done, FixupKind::ExtRel24);
-        for &(reg, wide) in resets {
-            self.emit_reset_local(reg, wide, span)?;
-        }
-        let assigned = match left {
-            ForHead::Var(kind, decls) => {
-                if let Some(decl) = self.arena.declarators(*decls).first() {
-                    if kind.is_using() {
-                        self.emit_using_head_binding(ctx, decl.pat, val, span)
-                    } else {
-                        self.bind_pattern_from_reg(decl.pat, val, span)
-                    }
-                } else {
-                    Ok(())
-                }
+        let assigned = if ident_target.is_some() {
+            Ok(())
+        } else {
+            for &(reg, wide) in resets {
+                self.emit_reset_local(reg, wide, span)?;
             }
-            ForHead::Expr(expr) => self.assign_destructure_expr(*expr, val, span),
+            match left {
+                ForHead::Var(kind, decls) => {
+                    if let Some(decl) = self.arena.declarators(*decls).first() {
+                        if kind.is_using() {
+                            self.emit_using_head_binding(ctx, decl.pat, val, span)
+                        } else {
+                            self.bind_pattern_from_reg(decl.pat, val, span)
+                        }
+                    } else {
+                        Ok(())
+                    }
+                }
+                ForHead::Expr(expr) => self.assign_destructure_expr(*expr, val, span),
+            }
         };
         if assigned.is_ok() {
-            self.push_loop_targets(labels, done, cont_label);
+            self.push_loop_targets(labels, break_label, cont_label);
             let body_result = self.compile_stmt_with(body, ctx);
             self.pop_loop_targets(labels);
             if let Err(err) = body_result {
@@ -946,12 +958,15 @@ impl<'a> Compiler<'a> {
             self.emit_scope_close_if_captured(scope_idx, start_reg, span);
         }
         self.emit_jmp_label(loop_label, span);
-        self.bind_label(done);
+        self.bind_label(break_label);
         self.emit_load_prim(PrimKind::Null, iter, span);
+        self.emit_load_prim(PrimKind::Null, iter + 2, span);
+        self.bind_label(done);
         self.free_temps(mark);
         Ok(())
     }
 
+    #[inline(never)]
     #[optimize(size)]
     fn compile_class_decl(&mut self, class: ClassId, span: Span) -> Result<(), JsError> {
         let name = self.arena.classes[class.0 as usize].name;

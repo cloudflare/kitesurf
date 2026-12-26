@@ -7,7 +7,7 @@
 
 use core::cmp::Ordering;
 
-use super::arith::{mul_wide, mul_wide_split};
+use super::arith::{mul_wide, mul_wide_split, sqr_wide};
 use super::{BigInt, BigUint, Limbs, Sign, inline_u64};
 
 #[inline(always)]
@@ -73,10 +73,14 @@ fn negate_sign(sign: Sign) -> Sign {
 
 #[inline(always)]
 fn mac(acc: u64, a_lo: u64, a_hi: u64, b: u64, carry: u64) -> (u64, u64) {
-    let (p_hi, p_lo) = mul_wide_split(b, a_lo, a_hi);
-    let (s1, c1) = p_lo.overflowing_add(acc);
-    let (s2, c2) = s1.overflowing_add(carry);
-    (s2, p_hi + u64::from(c1) + u64::from(c2))
+    let b_lo = b & 0xffff_ffff;
+    let b_hi = b >> 32;
+    let t0 = b_lo * a_lo + (acc & 0xffff_ffff) + (carry & 0xffff_ffff);
+    let m1 = (t0 >> 32) + (acc >> 32) + b_lo * a_hi;
+    let m2 = (m1 & 0xffff_ffff) + (carry >> 32) + b_hi * a_lo;
+    let lo = (t0 & 0xffff_ffff) | (m2 << 32);
+    let hi = b_hi * a_hi + (m1 >> 32) + (m2 >> 32);
+    (lo, hi)
 }
 
 #[inline(always)]
@@ -212,7 +216,7 @@ fn combine_small(a_sign: Sign, a_mag: &BigUint, b_sign: Sign, b_mag: &BigUint) -
 }
 
 #[inline(always)]
-fn mul_4x4(a: [u64; 4], b: [u64; 4]) -> [u64; 8] {
+pub(crate) fn mul_4x4(a: [u64; 4], b: [u64; 4]) -> [u64; 8] {
     let (a0_lo, a0_hi) = (a[0] & 0xffff_ffff, a[0] >> 32);
     let (c, r0) = mul_wide_split(b[0], a0_lo, a0_hi);
     let (r1, c) = mac(0, a0_lo, a0_hi, b[1], c);
@@ -237,7 +241,7 @@ fn mul_4x4(a: [u64; 4], b: [u64; 4]) -> [u64; 8] {
 }
 
 #[inline(always)]
-fn sqr_4(a: [u64; 4]) -> [u64; 8] {
+pub(crate) fn sqr_4(a: [u64; 4]) -> [u64; 8] {
     let (a0_lo, a0_hi) = (a[0] & 0xffff_ffff, a[0] >> 32);
     let (c, r1) = mul_wide_split(a[1], a0_lo, a0_hi);
     let (r2, c) = mac(0, a0_lo, a0_hi, a[2], c);
@@ -254,22 +258,21 @@ fn sqr_4(a: [u64; 4]) -> [u64; 8] {
     let r3 = (r3 << 1) | (r2 >> 63);
     let r2 = (r2 << 1) | (r1 >> 63);
     let r1 = r1 << 1;
-    let (p0_hi, r0) = mul_wide_split(a[0], a0_lo, a0_hi);
+    let (p0_hi, r0) = sqr_wide(a[0]);
     let (r1, c) = r1.overflowing_add(p0_hi);
-    let (p1_hi, p1_lo) = mul_wide_split(a[1], a1_lo, a1_hi);
+    let (p1_hi, p1_lo) = sqr_wide(a[1]);
     let (s, c1) = r2.overflowing_add(p1_lo);
     let (r2, c2) = s.overflowing_add(u64::from(c));
     let (s, c3) = r3.overflowing_add(p1_hi);
     let (r3, c4) = s.overflowing_add(u64::from(c1) + u64::from(c2));
     let c = u64::from(c3) + u64::from(c4);
-    let (p2_hi, p2_lo) = mul_wide_split(a[2], a2_lo, a2_hi);
+    let (p2_hi, p2_lo) = sqr_wide(a[2]);
     let (s, c1) = r4.overflowing_add(p2_lo);
     let (r4, c2) = s.overflowing_add(c);
     let (s, c3) = r5.overflowing_add(p2_hi);
     let (r5, c4) = s.overflowing_add(u64::from(c1) + u64::from(c2));
     let c = u64::from(c3) + u64::from(c4);
-    let (a3_lo, a3_hi) = (a[3] & 0xffff_ffff, a[3] >> 32);
-    let (p3_hi, p3_lo) = mul_wide_split(a[3], a3_lo, a3_hi);
+    let (p3_hi, p3_lo) = sqr_wide(a[3]);
     let (s, c1) = r6.overflowing_add(p3_lo);
     let (r6, c2) = s.overflowing_add(c);
     let r7 = r7
@@ -279,7 +282,7 @@ fn sqr_4(a: [u64; 4]) -> [u64; 8] {
 }
 
 #[inline(always)]
-fn mul_6x6(a: [u64; 6], b: [u64; 6]) -> [u64; 12] {
+pub(crate) fn mul_6x6(a: [u64; 6], b: [u64; 6]) -> [u64; 12] {
     let (a0_lo, a0_hi) = (a[0] & 0xffff_ffff, a[0] >> 32);
     let (c, r0) = mul_wide_split(b[0], a0_lo, a0_hi);
     let (r1, c) = mac(0, a0_lo, a0_hi, b[1], c);
@@ -342,7 +345,7 @@ fn sqr_small_slices(a: &[u64]) -> ([u64; 12], usize) {
     }
     let mut carry = 0u64;
     for (pair, &x) in out[..2 * n].chunks_exact_mut(2).zip(a) {
-        let (p_hi, p_lo) = mul_wide(x, x);
+        let (p_hi, p_lo) = sqr_wide(x);
         let (s0, c0) = pair[0].overflowing_add(p_lo);
         let (s0b, c1) = s0.overflowing_add(carry);
         pair[0] = s0b;
@@ -362,10 +365,9 @@ fn mul_small_slices(a: &[u64], b: &[u64]) -> ([u64; 12], usize) {
             let (x_lo, x_hi) = (x & 0xffff_ffff, x >> 32);
             let mut carry = 0u64;
             for (slot, &y) in out[..b.len()].iter_mut().zip(b) {
-                let (prod_hi, prod_lo) = mul_wide_split(y, x_lo, x_hi);
-                let (lo, c) = prod_lo.overflowing_add(carry);
+                let (lo, hi) = mac(0, x_lo, x_hi, y, carry);
                 *slot = lo;
-                carry = prod_hi + u64::from(c);
+                carry = hi;
             }
             out[b.len()] = carry;
         }

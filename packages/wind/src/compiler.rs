@@ -9,7 +9,7 @@ pub mod bytecode;
 
 pub(crate) mod case_table;
 mod class;
-pub(crate) use class::private_atom;
+pub(crate) use class::{class_fields, private_atom};
 mod const_fold;
 mod dynamic_scope;
 mod emit;
@@ -18,6 +18,7 @@ mod function;
 mod ic_slots;
 pub mod lazy;
 pub mod lazy_store;
+pub(crate) mod lazy_table;
 mod lazy_snapshot;
 mod local_facts;
 mod module;
@@ -26,6 +27,7 @@ mod pattern;
 mod private_names;
 mod retarget;
 pub(crate) mod scope;
+#[cfg(test)]
 mod segment;
 pub(crate) mod spill;
 mod stmt;
@@ -211,12 +213,26 @@ fn expand_unfit_pass(f: &mut emit::FuncCtx, fused: bool) -> CResult<bool> {
     });
     let old_len = f.code.len();
     let mut new_code = Vec::with_capacity(old_len + expansions.len());
-    let mut new_spans = Vec::with_capacity(old_len + expansions.len());
+    let old_spans = f.spans.take_table();
+    let mut reader = old_spans.reader();
+    let mut rem = 0usize;
+    let mut cur_span = crate::error::Span::default();
+    let mut new_spans = bytecode::SpanWriter::with_capacity(old_spans.runs.len());
     let mut remap = vec![0usize; old_len + 1];
     let mut next = 0usize;
     for (pc, remap_slot) in remap.iter_mut().enumerate().take(old_len) {
         *remap_slot = new_code.len();
-        let span = f.spans.get(pc).copied().unwrap_or_default();
+        if rem == 0 {
+            if let Some(count) = reader.step_limited(old_len - pc) {
+                rem = count;
+                cur_span = reader.span();
+            } else {
+                rem = old_len - pc;
+                cur_span = crate::error::Span::default();
+            }
+        }
+        rem -= 1;
+        let span = cur_span;
         while next < order.len() && expansions[order[next]].old_pc < pc {
             next += 1;
         }
@@ -268,8 +284,32 @@ fn expand_unfit_pass(f: &mut emit::FuncCtx, fused: bool) -> CResult<bool> {
     Ok(true)
 }
 
+fn iter_step_skip_done(code: &[u32], pc: usize, target: usize) -> u32 {
+    let hdr = code[pc];
+    if bytecode::decode_op(hdr) != bytecode::Opcode::Ext
+        || bytecode::decode_a(hdr) != bytecode::ExtOp::IterStep as u8
+        || target + 1 >= code.len()
+    {
+        return 0;
+    }
+    let next = code[target];
+    let exhausted = ((bytecode::decode_bx(hdr) >> 8) as u8).wrapping_add(2);
+    if bytecode::decode_op(next) == bytecode::Opcode::JmpIfTrue
+        && bytecode::decode_a(next) == exhausted
+    {
+        bytecode::ITER_STEP_SKIP_DONE
+    } else {
+        0
+    }
+}
+
 pub(crate) fn resolve_jumps(f: &mut emit::FuncCtx) -> CResult<()> {
-    thread_jumps(f);
+    if f.fixups.is_empty() {
+        return Ok(());
+    }
+    if f.fixups.len() > 1 {
+        thread_jumps(f);
+    }
     while expand_unfit_pass(f, true)? {}
     while expand_unfit_pass(f, false)? {}
     for index in 0..f.fixups.len() {
@@ -312,8 +352,9 @@ pub(crate) fn resolve_jumps(f: &mut emit::FuncCtx) -> CResult<()> {
                         "ext jump delta out of 24-bit range",
                     ));
                 }
+                let flag = iter_step_skip_done(&f.code, fixup.pc, target as usize);
                 if let Some(word) = f.code.get_mut(fixup.pc + 1) {
-                    *word = (*word & 0xFF00_0000) | ((delta as i32 as u32) & 0x00FF_FFFF);
+                    *word = (*word & 0xFF00_0000) | flag | ((delta as i32 as u32) & 0x00FF_FFFF);
                 }
             }
         }
@@ -363,7 +404,7 @@ pub fn compile_script_in_vm(
     let proposals = store.proposals;
     let (arena, strings) = (&program.arena, &program.arena.strings);
     let result = spill::compile_or_spill(heap, atoms, chunks, |heap, atoms, chunks, spill| {
-        store.undo_pending();
+        chunks.body_bytes = chunks.body_bytes.saturating_sub(store.undo_pending());
         let mut compiler = Compiler::new(arena, strings, heap, atoms, chunks, spill);
         compiler.lazy_script = script;
         compiler.lazy_origin = 0;
@@ -371,6 +412,35 @@ pub fn compile_script_in_vm(
         compiler.proposals = proposals;
         compiler.lazy_store = Some(std::mem::take(store));
         let result = compiler.compile_root(program, None, strict);
+        *store = compiler.lazy_store.take().unwrap_or_default();
+        result
+    });
+    result.map_err(PError::into_inner)
+}
+
+pub(crate) fn compile_script_in_vm_pending(
+    program: &Program,
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    chunks: &mut ChunkArena,
+    strict: bool,
+    store: &mut lazy_store::LazyStore,
+    script: u32,
+) -> Result<Box<buffers::PendingChunk>, JsError> {
+    let _nesting = crate::nesting::start();
+    store.begin();
+    let policy = store.policy;
+    let proposals = store.proposals;
+    let (arena, strings) = (&program.arena, &program.arena.strings);
+    let result = spill::compile_or_spill(heap, atoms, chunks, |heap, atoms, chunks, spill| {
+        chunks.body_bytes = chunks.body_bytes.saturating_sub(store.undo_pending());
+        let mut compiler = Compiler::new(arena, strings, heap, atoms, chunks, spill);
+        compiler.lazy_script = script;
+        compiler.lazy_origin = 0;
+        compiler.lazy_policy = policy;
+        compiler.proposals = proposals;
+        compiler.lazy_store = Some(std::mem::take(store));
+        let result = compiler.compile_root_pending(program, None, strict);
         *store = compiler.lazy_store.take().unwrap_or_default();
         result
     });
@@ -390,8 +460,7 @@ pub(crate) fn compile_function_chunk(
     let (arena, strings) = (&program.arena, &program.arena.strings);
     spill::compile_or_spill(heap, atoms, chunks, |heap, atoms, chunks, spill| {
         let mut compiler = Compiler::new(arena, strings, heap, atoms, chunks, spill);
-        compiler.push_func(None, false, false, crate::atom::Atom::INVALID);
-        compiler.compile_child_function(fn_id, 0, 0)
+        compiler.compile_root_function(fn_id)
     })
     .map_err(PError::into_inner)
 }
@@ -413,7 +482,7 @@ pub(crate) fn compile_function_in_vm(
     let proposals = store.proposals;
     let (arena, strings) = (&program.arena, &program.arena.strings);
     let result = spill::compile_or_spill(heap, atoms, chunks, |heap, atoms, chunks, spill| {
-        store.undo_pending();
+        chunks.body_bytes = chunks.body_bytes.saturating_sub(store.undo_pending());
         let mut compiler = Compiler::new(arena, strings, heap, atoms, chunks, spill);
         compiler.lazy_script = script;
         compiler.lazy_origin = 0;

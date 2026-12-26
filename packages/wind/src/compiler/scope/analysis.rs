@@ -193,7 +193,8 @@ impl<V: Visit> AstVisitor for BodyScanner<'_, V> {
                 | ExprKind::This
                 | ExprKind::Super
                 | ExprKind::PrivateName(_)
-                | ExprKind::MetaProperty { .. } => {}
+                | ExprKind::MetaProperty { .. }
+                | ExprKind::ConstArray(_) => {}
                 ExprKind::Identifier(atom) => {
                     self.tracker.identifier(*atom, node.span.start);
                 }
@@ -252,6 +253,16 @@ impl<V: Visit> AstVisitor for BodyScanner<'_, V> {
         }
         if func.lazy.has(LazyBits::DYNAMIC) {
             walk_function(self, arena, id);
+            return;
+        }
+        if func.lazy.has(LazyBits::NO_REFS) {
+            if !func.lazy.has(LazyBits::PREPARSED) {
+                walk_function(self, arena, id);
+                return;
+            }
+            // A `NO_REFS` preparse skipped collecting free names, so treat the function as
+            // potentially reading every tracked binding at its position.
+            self.tracker.eval_call(func.span.start);
             return;
         }
         for &atom in arena.names(func.free_refs) {

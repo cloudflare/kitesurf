@@ -151,6 +151,17 @@ pub(crate) fn wait_for(vm: &mut Vm, host: Host<'_>, operand: Value, reaction: Re
     }
 }
 
+/// Enqueues a settled reaction job without allocating an intermediate promise.
+/// Direct `for await` steps use this to deliver values, exhaustion, or rejections.
+pub(crate) fn enqueue_reaction(
+    vm: &mut Vm,
+    host: Host<'_>,
+    reaction: Reaction,
+    outcome: Result<Value, Value>,
+) {
+    enqueue(vm, host, Job::react(reaction, outcome));
+}
+
 /// Subscribes an `await` to `value`. An error comes from a `constructor` or `then` that the
 /// page defined, and then nothing waits.
 pub(crate) fn await_value(vm: &mut Vm, host: Host<'_>, value: Value, reaction: Reaction) -> R<()> {

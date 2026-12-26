@@ -11,8 +11,10 @@ mod buffer_arena;
 pub mod data;
 mod clone;
 mod elements;
+#[cfg(not(feature = "gc_zeal"))]
+mod entry_arrays;
 pub(crate) mod external;
-mod header;
+pub(crate) mod header;
 pub(crate) mod literal_sites;
 mod ordered;
 mod outside;
@@ -25,6 +27,7 @@ pub(crate) mod room;
 mod trace;
 mod trim;
 mod unswept;
+pub(crate) mod upval_slab;
 #[cfg(test)]
 mod tests;
 
@@ -34,6 +37,7 @@ pub use data::{
     FinalizationRegistryData, GeneratorData, GeneratorState, ProxyData, RegExpData, StackFrame,
     StackTraceData, SymbolData, TypedArrayData, UpvalueCell, WeakMapData, WeakRefData, WeakSetData,
 };
+pub use upval_slab::UpvalListId;
 pub(crate) use data::{RegExpLookups, RegExpProtocol};
 pub use elements::{ElementsArena, ElementsKind, SparseElements};
 pub(crate) use ordered::{Entry, MapData, OrderedTable, SetData};
@@ -54,7 +58,7 @@ pub use header::{
     FLAG_CALLABLE, FLAG_CTOR, FLAG_DYNAMIC_CTOR, FLAG_ERROR, FLAG_EXOTIC, FLAG_EXTENSIBLE,
     FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, FLAG_TRACE, ObjHeader, ObjectKind,
 };
-pub(crate) use header::{FLAG_CLEAN, FLAG_SHARED_ELEMENTS, FLAG_VAR_OBJECT};
+pub(crate) use header::{FLAG_CLEAN, FLAG_INLINE_UPVALS, FLAG_SHARED_ELEMENTS, FLAG_VAR_OBJECT};
 
 use crate::bigint::BigInt;
 use rustc_hash::FxHashMap;
@@ -66,9 +70,7 @@ use crate::shape::{DictObject, ShapeTable};
 use crate::string::StringArena;
 #[cfg(test)]
 use room::growth;
-use crate::value::{
-    BigIntId, DictId, ElementsId, ObjectId, ShapeId, StringId, SymbolId, UpvalId, Value,
-};
+use crate::value::{BigIntId, DictId, ElementsId, ObjectId, ShapeId, StringId, SymbolId, Value};
 
 /// Bytes in one 16-byte memory granule.
 pub const GRANULE_BYTES: usize = 16;
@@ -80,6 +82,8 @@ pub const PAGE_SHIFT: u32 = 10;
 const PAGE_RESERVED: u8 = 0xFF;
 /// Minimum GC trigger threshold.
 pub const MIN_GC_THRESHOLD: usize = 512 * 1024;
+/// Number of object slab classes.
+pub(crate) const SLAB_CLASSES: usize = 5;
 
 /// Object size class selecting a homogeneous slab page layout.
 #[repr(u8)]
@@ -91,12 +95,14 @@ pub enum SlabClass {
     Class1 = 1,
     /// 64 B cell, four inline slots.
     Class2 = 2,
-    /// 96 B cell, eight inline slots.
+    /// 80 B cell, six inline slots.
     Class3 = 3,
+    /// 96 B cell, eight inline slots.
+    Class4 = 4,
 }
 
 impl SlabClass {
-    /// Returns the class index `0..=3`.
+    /// Returns the class index `0..=4`.
     #[inline(always)]
     pub const fn index(self) -> usize {
         self as usize
@@ -105,12 +111,7 @@ impl SlabClass {
     /// Returns the granule stride of one cell.
     #[inline(always)]
     pub const fn granules_per_cell(self) -> u32 {
-        match self {
-            Self::Class0 => 2,
-            Self::Class1 => 3,
-            Self::Class2 => 4,
-            Self::Class3 => 6,
-        }
+        self as u32 + 2
     }
 
     /// Returns the cell size in bytes.
@@ -122,12 +123,7 @@ impl SlabClass {
     /// Returns the number of inline `Value` slots in the cell.
     #[inline(always)]
     pub const fn inline_slots(self) -> u8 {
-        match self {
-            Self::Class0 => 0,
-            Self::Class1 => 2,
-            Self::Class2 => 4,
-            Self::Class3 => 8,
-        }
+        (self as u8) * 2
     }
 
     /// Selects the smallest class that holds `prop_count` inline properties.
@@ -137,7 +133,8 @@ impl SlabClass {
             0 => Self::Class0,
             1..=2 => Self::Class1,
             3..=4 => Self::Class2,
-            _ => Self::Class3,
+            5..=6 => Self::Class3,
+            _ => Self::Class4,
         }
     }
 
@@ -149,6 +146,7 @@ impl SlabClass {
             1 => Some(Self::Class1),
             2 => Some(Self::Class2),
             3 => Some(Self::Class3),
+            4 => Some(Self::Class4),
             _ => None,
         }
     }
@@ -166,11 +164,11 @@ pub struct Heap {
     /// so the marks alone would not tell how many of the young ones survived.
     pub(crate) became_old: i64,
     pub(crate) page_class: Vec<u8>,
-    pub(crate) free_heads: [u32; 4],
-    pub(crate) bump_next: [u32; 4],
-    pub(crate) bump_end: [u32; 4],
+    pub(crate) free_heads: [u32; SLAB_CLASSES],
+    pub(crate) bump_next: [u32; SLAB_CLASSES],
+    pub(crate) bump_end: [u32; SLAB_CLASSES],
     pages: pages::Pages,
-    pub(crate) allocs_since_gc: [u32; 4],
+    pub(crate) allocs_since_gc: [u32; SLAB_CLASSES],
     pub strings: StringArena,
     /// Strings made from property names. This does not keep them alive, so a collection drops
     /// the ones that nothing else refers to.
@@ -183,7 +181,7 @@ pub struct Heap {
     pub(crate) dicts: Arena<DictObject>,
     pub(crate) closures: Arena<ClosureData>,
     pub(crate) upvalues: Arena<UpvalueCell>,
-    pub(crate) spare_lists: data::SpareLists,
+    pub(crate) upval_lists: upval_slab::UpvalSlab,
     pub(crate) array_buffers: buffer_arena::BufferArena,
     pub(crate) typed_arrays: Arena<TypedArrayData>,
     pub(crate) maps: Arena<MapData>,
@@ -231,11 +229,11 @@ impl Heap {
             written: Vec::new(),
             became_old: 0,
             page_class: vec![PAGE_RESERVED],
-            free_heads: [0; 4],
-            bump_next: [0; 4],
-            bump_end: [0; 4],
+            free_heads: [0; SLAB_CLASSES],
+            bump_next: [0; SLAB_CLASSES],
+            bump_end: [0; SLAB_CLASSES],
             pages: pages::Pages::default(),
-            allocs_since_gc: [0; 4],
+            allocs_since_gc: [0; SLAB_CLASSES],
             strings: StringArena::new(),
             key_strings: FxHashMap::default(),
             shapes: ShapeTable::new(),
@@ -246,7 +244,7 @@ impl Heap {
             dicts: Arena::new(),
             closures: Arena::new(),
             upvalues: Arena::new(),
-            spare_lists: data::SpareLists::default(),
+            upval_lists: upval_slab::UpvalSlab::default(),
             array_buffers: buffer_arena::BufferArena::new(),
             typed_arrays: Arena::new(),
             maps: Arena::new(),
@@ -382,7 +380,7 @@ impl Heap {
         young_died: bool,
     ) {
         self.gc_count += 1;
-        self.allocs_since_gc = [0; 4];
+        self.allocs_since_gc = [0; SLAB_CLASSES];
         let (live, buffers) = (self.live_bytes(), self.buffer_bytes());
         if full {
             self.pace.after_full(
@@ -449,7 +447,7 @@ impl Heap {
 
     /// Returns per-class allocation counts since the last collection.
     #[inline]
-    pub fn allocs_since_gc(&self) -> [u32; 4] {
+    pub fn allocs_since_gc(&self) -> [u32; SLAB_CLASSES] {
         self.allocs_since_gc
     }
 
@@ -730,6 +728,11 @@ impl Heap {
                 cells[2] = undef;
                 cells[3] = undef;
                 cells[4] = undef;
+            }
+            SlabClass::Class4 => {
+                cells[2] = undef;
+                cells[3] = undef;
+                cells[4] = undef;
                 cells[5] = undef;
             }
         }
@@ -739,14 +742,60 @@ impl Heap {
         ObjectId::from_raw(granule).expect("granted slab granule is nonzero")
     }
 
-    /// Allocates an elements buffer.
-    #[inline]
-    pub fn alloc_elements(&mut self, kind: ElementsKind) -> ElementsId {
-        let id = self.elements.alloc(kind);
-        if self.elements.slots.has_grown() {
-            self.ask_for_look();
+    /// Allocates an empty ordinary instance without passing a 32-byte header on the stack.
+    /// Inlining this into slot-specialized constructors removes VM bounds checks and sret spills.
+    #[inline(always)]
+    #[cfg_attr(feature = "gc_zeal", allow(dead_code))]
+    pub(crate) fn alloc_ordinary_empty(
+        &mut self,
+        class: SlabClass,
+        proto: Option<ObjectId>,
+    ) -> ObjectId {
+        #[cfg(feature = "gc_zeal")]
+        {
+            let mut header = ObjHeader::new(ObjectKind::Ordinary);
+            header.shape = ShapeId::EMPTY;
+            header.proto = proto;
+            self.alloc_object(class, header)
         }
-        id
+        #[cfg(not(feature = "gc_zeal"))]
+        {
+            let granule = self.take_granule(class);
+            let proto_raw = proto.map_or(0, ObjectId::raw);
+            let word0 = u64::from(ShapeId::EMPTY.0) | (u64::from(proto_raw) << 32);
+            let word3 = u64::from(FLAG_EXTENSIBLE)
+                | (u64::from(ObjectKind::Ordinary as u8) << 16)
+                | (u64::from(class.inline_slots()) << 24);
+            let start = granule as usize;
+            let cells = &mut self.cells[start..start + class.granules_per_cell() as usize];
+            cells[0] = [word0, 0];
+            cells[1] = [0, word3];
+            let undef = [Value::UNDEFINED.to_bits(); 2];
+            match class {
+                SlabClass::Class0 => {}
+                SlabClass::Class1 => cells[2] = undef,
+                SlabClass::Class2 => {
+                    cells[2] = undef;
+                    cells[3] = undef;
+                }
+                SlabClass::Class3 => {
+                    cells[2] = undef;
+                    cells[3] = undef;
+                    cells[4] = undef;
+                }
+                SlabClass::Class4 => {
+                    cells[2] = undef;
+                    cells[3] = undef;
+                    cells[4] = undef;
+                    cells[5] = undef;
+                }
+            }
+            self.live_bytes += class.cell_bytes() as usize;
+            self.alloc_count += 1;
+            let index = class.index();
+            self.allocs_since_gc[index] = self.allocs_since_gc[index].saturating_add(1);
+            ObjectId::from_raw(granule).expect("granted slab granule is nonzero")
+        }
     }
 
     /// Allocates a dictionary object.
@@ -807,11 +856,6 @@ impl Heap {
     /// Allocates a closure data slot.
     pub fn alloc_closure(&mut self, data: ClosureData) -> u32 {
         self.closures.alloc_raw(data)
-    }
-
-    /// Allocates an upvalue cell.
-    pub fn alloc_upvalue(&mut self, cell: UpvalueCell) -> UpvalId {
-        UpvalId::new(self.upvalues.alloc_id(cell))
     }
 
     /// Allocates mapping cells for a mapped `arguments` object.

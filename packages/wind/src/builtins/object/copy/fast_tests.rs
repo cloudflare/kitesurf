@@ -555,3 +555,368 @@ fn object_spread_and_assign_shortcuts_cover_old_gen_primitives_and_fallbacks() {
     assert_eq!(old, "1,3,4|7,3");
     assert!(engine.realm().vm.heap.miscounted().is_empty());
 }
+
+#[test]
+fn entries_recycles_spare_buffers_across_sizes_and_gc() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "var o1 = { a: { tag: 1 } };
+             var o2 = { a: 1, b: { tag: 2 } };
+             var o3 = { a: 1, b: 2, c: { tag: 3 } };
+             var o4 = { a: 1, b: 2, c: 3, d: { tag: 4 } };
+             var o5 = { a: 1, b: 2, c: 3, d: 4, e: 5 };
+             var ov = {};
+             ov.p1 = 1; ov.p2 = 2; ov.p3 = 3; ov.p4 = 4; ov.p5 = 5; ov.p6 = 6; ov.p7 = 7;
+             for (var i = 0; i < 32; i++) {
+                 Object.entries(o3);
+             }
+             var popped = Object.entries(o2);
+             popped[0].pop();
+             popped = null;",
+        )
+        .expect("burst");
+    engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+    engine
+        .eval_script(
+            "var e1 = Object.entries(o1);
+             var e2 = Object.entries(o2);
+             var e3 = Object.entries(o3);
+             var e4 = Object.entries(o4);
+             var e5 = Object.entries(o5);
+             var eov = Object.entries(ov);",
+        )
+        .expect("entries");
+    engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+    let out = engine
+        .eval_script(
+            "[
+                 e1.length + ':' + e1[0][0] + '=' + e1[0][1].tag,
+                 e2.length + ':' + e2[0][1] + ',' + e2[1][1].tag,
+                 e3.length + ':' + e3[0][0] + e3[1][0] + e3[2][0] + '=' + e3[2][1].tag,
+                 e4.length + ':' + e4[3][0] + '=' + e4[3][1].tag,
+                 e5.length + ':' + e5[4][0] + '=' + e5[4][1],
+                 eov.length + ':' + eov[0][1] + ',' + eov[6][1],
+             ].join('|')",
+        )
+        .expect("read");
+    assert_eq!(out, "1:a=1|2:1,2|3:abc=3|4:d=4|5:e=5|7:1,7");
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+    let cloned = engine.realm().vm.heap.clone();
+    assert_eq!(cloned.elements.spares_capacity_bytes(), 0);
+    engine.realm_mut().vm.heap.trim(true);
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+}
+
+#[test]
+fn fused_object_spread_covers_fast_paths_edge_cases_and_gc() {
+    let out = run(r#"(() => {
+        const o1 = { a: 1 };
+        const o2 = { a: 1, b: 2 };
+        const o3 = { a: 1, b: 2, c: 3 };
+        const oDel = { a: 1, b: 2, c: 3, d: 4 };
+        delete oDel.d;
+        const o6 = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6 };
+        const o9 = { p0: 0, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7, p8: 8 };
+        let selfObj = { a: 1, b: 2, c: 3 };
+        selfObj = { ...selfObj, d: 4 };
+        const s1 = { ...o1, b: 2 };
+        const s2 = { ...o2, c: 3 };
+        const s3 = { ...o3, d: 4 };
+        const sDel = { ...oDel, e: 5 };
+        const s6 = { ...o6, g: 7 };
+        const s9 = { ...o9, p9: 9 };
+        const chain = { ...o1, ...o2, z: 9 };
+        const prims = [
+            Object.keys({ ...null, d: 4 }).join(","),
+            Object.keys({ ...undefined, d: 4 }).join(","),
+            Object.keys({ ...42, d: 4 }).join(","),
+            Object.keys({ ...true, d: 4 }).join(","),
+            Object.keys({ ...{}, d: 4 }).join(","),
+            (() => { const x = { ..."ab", c: 3 }; return x[0] + x[1] + x.c; })(),
+        ].join(";");
+        const sym = Symbol("k");
+        const symSrc = { a: 1, [sym]: 8 };
+        const symDst = { ...symSrc, b: 2 };
+        const numSrc = { 0: "z", 1: "o", a: 5 };
+        const numDst = { ...numSrc, b: 6 };
+        const protoKeySrc = JSON.parse("{\"__proto__\":7,\"a\":1}");
+        const protoKeyDst = { ...protoKeySrc, b: 2 };
+        const protoKeyOk = Object.getPrototypeOf(protoKeyDst) === Object.prototype
+            && Object.prototype.hasOwnProperty.call(protoKeyDst, "__proto__")
+            && protoKeyDst["__proto__"] === 7 && protoKeyDst.a === 1 && protoKeyDst.b === 2;
+        const protoSrc = { a: 10, b: 20 };
+        const child = Object.create(protoSrc);
+        const protoDst = { ...protoSrc, c: 30 };
+        const assignProto = Object.assign(Object.create(protoSrc), protoSrc);
+        const getterSrc = { a: 1, get b() { delete this.c; return 11; }, c: 3 };
+        const getterDst = { ...getterSrc, d: 4 };
+        let tdzErr = "";
+        try { (() => { const r = { ...x, a: 1 }; let x = { b: 2 }; return r; })(); }
+        catch (e) { tdzErr = e.name; }
+        let throwErr = "";
+        try { const r = { ...(() => { throw new RangeError("bad"); })(), a: 1 }; }
+        catch (e) { throwErr = e.name + ":" + e.message; }
+        return [
+            selfObj.a + "," + selfObj.d,
+            s1.a + "," + s1.b + ":" + ("c" in s1),
+            s2.a + "," + s2.b + "," + s2.c,
+            s3.a + "," + s3.c + "," + s3.d,
+            sDel.a + "," + sDel.c + "," + ("d" in sDel) + "," + sDel.e,
+            s6.a + "," + s6.f + "," + s6.g,
+            s9.p0 + "," + s9.p8 + "," + s9.p9,
+            chain.a + "," + chain.b + "," + chain.z,
+            prims,
+            symDst.a + "," + symDst[sym] + "," + symDst.b,
+            numDst[0] + numDst[1] + numDst.a + numDst.b,
+            protoKeyOk,
+            child.a + ":" + protoDst.a + "," + protoDst.c + ":" + assignProto.a + ","
+                + (Object.getPrototypeOf(assignProto) === protoSrc),
+            getterDst.a + "," + getterDst.b + "," + ("c" in getterDst) + "," + getterDst.d,
+            tdzErr,
+            throwErr,
+        ].join("|");
+    })()"#);
+    assert_eq!(
+        out,
+        "1,4|1,2:false|1,2,3|1,3,4|1,3,false,5|1,6,7|0,8,9|1,2,9|d;d;d;d;d;ab3|\
+         1,8,2|zo56|true|10:10,30:10,true|1,11,false,4|ReferenceError|RangeError:bad"
+    );
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "var oldSrc = { a: { tag: 11 }, b: { tag: 22 }, c: { tag: 33 } };
+             var oldEmpty = {};
+             var gcGetter = {
+                 a: { tag: 44 },
+                 get b() {
+                     for (var i = 0; i < 4096; i++) { var t = { k: i }; }
+                     return { tag: 55 };
+                 },
+                 c: { tag: 66 },
+             };",
+        )
+        .expect("gc setup");
+    engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+    engine
+        .eval_script(
+            "var spreadFast = { ...oldSrc, d: { tag: 77 } };
+             var spreadGc = { ...gcGetter, d: { tag: 88 } };
+             Object.assign(oldEmpty, { a: { tag: 99 }, b: 2, c: 3 });",
+        )
+        .expect("spread with gc");
+    engine.realm_mut().vm.collect_young(&mut DefaultHost);
+    let gc_out = engine
+        .eval_script(
+            "[
+                 spreadFast.a.tag + ',' + spreadFast.c.tag + ',' + spreadFast.d.tag,
+                 spreadGc.a.tag + ',' + spreadGc.b.tag + ',' + spreadGc.c.tag + ','
+                     + spreadGc.d.tag,
+                 oldEmpty.a.tag + ',' + oldEmpty.c,
+             ].join('|')",
+        )
+        .expect("gc read");
+    assert_eq!(gc_out, "11,33,77|44,55,66,88|99,3");
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+}
+
+#[test]
+fn spread_wide_plain_source_and_accessor_slow_path() {
+    let out = run(r#"(() => {
+        const src = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6 }, copy = { ...src }, over = { ...src, b: 20, g: 7 };
+        let seen = 0; const acc = { a: 1, get b() { seen++; return 2; }, c: 3, d: 4, e: 5, f: 6 }, fallback = { ...acc };
+        return [copy.a + copy.f, over.b + over.g + over.c, fallback.b, seen].join(',');
+    })()"#);
+    assert_eq!(out, "7,30,2,1");
+}
+
+#[test]
+fn object_rest_plain_excluding_and_elements_slow_path() {
+    let out = run(r#"(() => {
+        const user = { id: 1, name: 'Ann', email: 'a@b', age: 41, admin: false, tags: [1] };
+        const { id, role = 'guest', ...rest } = user, src = { a: 1, get b() { return 2; }, c: 3 }, { a, ...acc } = src;
+        const withSym = { a: 1, [Symbol.for('s')]: 5, b: 2 }, { a: a2, ...symRest } = withSym, idx = { b: 2, 0: 1 }, { ...all } = idx;
+        return [Object.keys(rest).join(':'), rest.role, rest.tags[0], a + acc.b + acc.c, symRest[Symbol.for('s')] + symRest.b, Object.keys(all).join(':')].join(',');
+    })()"#);
+    assert_eq!(out, "name:email:age:admin:tags,,1,6,7,0:b");
+}
+
+#[test]
+fn from_entries_dense_pairs_and_general_slow_paths() {
+    let out = run(r#"(() => {
+        const obj = Object.fromEntries([['a', 1], ['b', 2], ['a', 3]]), sym = Symbol('s');
+        const mixed = Object.fromEntries([[sym, 4], ['0', 5]]), general = Object.fromEntries([{ 0: 'x', 1: 1, get 2() { return 2; } }, ['y', 2]]);
+        let err = ''; try { Object.fromEntries([['k', 1], 'no']); } catch (e) { err = e.name; }
+        return [Object.keys(obj).join(':'), obj.a, mixed[sym] + mixed[0], general.x + general.y, err, Object.keys(Object.fromEntries([])).length].join(',');
+    })()"#);
+    assert_eq!(out, "a:b,3,9,3,TypeError,0");
+}
+
+#[test]
+fn from_entries_plain_map_fast_path_and_key_edge_cases() {
+    let out = run(r#"(() => {
+        const empty0 = Object.fromEntries(new Map());
+        const cleared = new Map([["x", 1]]);
+        cleared.clear();
+        const empty1 = Object.fromEntries(cleared);
+
+        const m12 = new Map(Array.from({ length: 12 }, (_, i) => ["v" + i, i * 10]));
+        const cold12 = Object.fromEntries(m12);
+        const warm12 = Object.fromEntries(m12);
+        const d11 = Object.getOwnPropertyDescriptor(warm12, "v11");
+
+        const gcMap = new Map(Array.from({ length: 10 }, (_, i) => ["k" + i, { n: i, s: "val" + i }]));
+        const gcObj = Object.fromEntries(gcMap);
+
+        const holed = new Map([["a", 1], ["b", 2], ["c", 3]]);
+        holed.delete("a");
+        holed.set("a", 4);
+        const holedObj = Object.fromEntries(holed);
+
+        const protoObj = Object.fromEntries(new Map([["__proto__", { x: 7 }], ["k", 9]]));
+        let setterCalls = 0;
+        Object.defineProperty(Object.prototype, "v0", {
+            configurable: true,
+            set() { setterCalls++; },
+        });
+        const noSetter = Object.fromEntries(new Map([["v0", 55]]));
+        delete Object.prototype.v0;
+
+        const sym = Symbol("s");
+        const symObj = Object.fromEntries(new Map([[sym, 1], ["01", 2], ["4294967295", 3], ["z", 4]]));
+
+        const idxObj = Object.fromEntries(new Map([
+            ["b", 1], ["2", 2], [0, 3], ["0", 4], [1, 5], ["1", 6], [null, 7], ["null", 8], ["a", 9],
+        ]));
+
+        const bigMap = new Map(Array.from({ length: 70 }, (_, i) => ["k" + i, i]));
+        const bigObj = Object.fromEntries(bigMap);
+
+        return [
+            Object.keys(empty0).length + ":" + Object.keys(empty1).length,
+            Object.keys(cold12).join(",") === Object.keys(warm12).join(","),
+            warm12.v0 + ":" + warm12.v7 + ":" + warm12.v8 + ":" + warm12.v11,
+            d11.writable && d11.enumerable && d11.configurable,
+            gcObj.k0.s + ":" + gcObj.k7.n + ":" + gcObj.k8.s + ":" + gcObj.k9.n,
+            Object.keys(holedObj).join(":") + "=" + holedObj.a,
+            (Object.getPrototypeOf(protoObj) === Object.prototype) + ":"
+                + Object.prototype.hasOwnProperty.call(protoObj, "__proto__") + ":"
+                + protoObj.__proto__.x + ":" + protoObj.k,
+            setterCalls + ":" + noSetter.v0,
+            Object.keys(symObj).join(":") + "|" + (Object.getOwnPropertySymbols(symObj)[0] === sym)
+                + "|" + symObj[sym] + ":" + symObj["01"] + ":" + symObj["4294967295"],
+            Object.keys(idxObj).join(",") + "=" + idxObj[0] + ":" + idxObj[1] + ":"
+                + idxObj[2] + ":" + idxObj.null,
+            Object.keys(bigObj).length + ":" + bigObj.k0 + ":" + bigObj.k69,
+        ].join(" | ");
+    })()"#);
+    assert_eq!(
+        out,
+        concat!(
+            "0:0 | true | 0:70:80:110 | true | val0:7:val8:9 | b:c:a=4 | ",
+            "true:true:7:9 | 0:55 | 01:4294967295:z|true|1:2:3 | ",
+            "0,1,2,b,null,a=4:6:2:8 | 70:0:69"
+        )
+    );
+}
+
+#[test]
+fn from_entries_map_guards_mutations_and_side_effects() {
+    let out = run(r#"(() => {
+        const warm = new Map([["a", 1], ["b", 2]]);
+        Object.fromEntries(warm);
+
+        const mut = new Map();
+        const keyObj = {
+            toString() {
+                mut.delete("drop");
+                mut.set("added", 99);
+                return "dyn";
+            },
+        };
+        mut.set(keyObj, 1);
+        mut.set("drop", 2);
+        const mutObj = Object.fromEntries(mut);
+
+        const mapIterProto = Object.getPrototypeOf(new Map().entries());
+        let closed = 0;
+        mapIterProto.return = function () { closed++; return { done: true }; };
+        let throwName = "";
+        try {
+            Object.fromEntries(new Map([
+                [{ toString() { throw new RangeError("boom"); } }, 1],
+                ["never", 2],
+            ]));
+        } catch (e) {
+            throwName = e.name;
+        } finally {
+            delete mapIterProto.return;
+        }
+
+        const origIter = Map.prototype[Symbol.iterator];
+        let badEntryErr = "";
+        Map.prototype[Symbol.iterator] = function* () { yield 42; };
+        try {
+            Object.fromEntries(warm);
+        } catch (e) {
+            badEntryErr = e.name;
+        } finally {
+            Map.prototype[Symbol.iterator] = origIter;
+        }
+
+        const origNext = mapIterProto.next;
+        let nextCalls = 0;
+        mapIterProto.next = function () {
+            nextCalls++;
+            return origNext.call(this);
+        };
+        let patchedObj;
+        try {
+            patchedObj = Object.fromEntries(warm);
+        } finally {
+            mapIterProto.next = origNext;
+        }
+
+        const ownMap = new Map([["a", 1]]);
+        ownMap[Symbol.iterator] = function* () { yield ["own", 7]; };
+        const ownObj = Object.fromEntries(ownMap);
+
+        class SubMap extends Map {
+            *[Symbol.iterator]() { yield ["sub", 8]; }
+        }
+        const subObj = Object.fromEntries(new SubMap([["a", 1]]));
+
+        let branchSum = 0;
+        for (let i = 0; i < 140; i++) {
+            const k = "br_" + i;
+            branchSum += Object.fromEntries(new Map([[k, i]]))[k];
+        }
+
+        return [
+            Object.keys(mutObj).join(",") + "=" + mutObj.dyn + ":" + mutObj.added + ":" + ("drop" in mutObj),
+            throwName + ":" + closed,
+            badEntryErr,
+            nextCalls + ":" + patchedObj.a + ":" + patchedObj.b,
+            Object.keys(ownObj).join(",") + "=" + ownObj.own,
+            Object.keys(subObj).join(",") + "=" + subObj.sub,
+            branchSum,
+        ].join(" | ");
+    })()"#);
+    assert_eq!(
+        out,
+        "dyn,added=1:99:false | RangeError:1 | TypeError | 3:1:2 | own=7 | sub=8 | 9730"
+    );
+}
+
+#[test]
+fn assign_plain_slots_and_proto_setter_slow_path() {
+    let out = run(r#"(() => {
+        const defaults = { color: 'red', size: 10, visible: true }, user = { id: 1, name: 'Ann', email: 'a@b', age: 41, admin: false, tags: [1, 2] };
+        const merged = Object.assign({}, defaults, user), overlap = Object.assign({}, { a: 1, b: 2 }, { b: 20, c: 3, d: 4, e: 5, f: 6 });
+        let setter = 0, getter = 0; Object.defineProperty(Object.prototype, 'z', { configurable: true, set(v) { setter = v; } });
+        const proto = Object.assign({}, { a: 1, z: 9 }); delete Object.prototype.z;
+        const copied = Object.assign({}, { a: 1, get b() { getter++; return 2; } });
+        return [merged.size, merged.tags[1], Object.keys(overlap).join(':'), overlap.b + overlap.f, setter, 'z' in proto, getter, copied.b].join(',');
+    })()"#);
+    assert_eq!(out, "10,2,a:b:c:d:e:f,26,9,false,1,2");
+}

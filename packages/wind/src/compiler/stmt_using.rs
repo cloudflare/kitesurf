@@ -9,11 +9,15 @@ use crate::builtins::symbol::{SYMBOL_ASYNC_DISPOSE, SYMBOL_DISPOSE};
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::{Compiler, PendingHandler};
 use crate::compiler::module::ModItem;
+use crate::compiler::scope::collect_block_lexicals;
 use crate::error::Span;
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
 
-use super::{Ctx, FinalizerFrame, R, STATE_JUMP_BASE, STATE_NORMAL, STATE_RETURN, STATE_THROW};
+use super::{
+    BlockExit, Ctx, FinalizerFrame, R, STATE_JUMP_BASE, STATE_NORMAL, STATE_RETURN, STATE_THROW,
+    stmt_terminates,
+};
 
 const USING_TYPES: &[&str] = &["object", "function"];
 const CALLABLE: &[&str] = &["function"];
@@ -553,6 +557,57 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[inline(never)]
+    #[optimize(size)]
+    fn enter_block_lexical_scope(
+        &mut self,
+        stmts: &[StmtId],
+        span: Span,
+    ) -> Result<Option<BlockExit>, JsError> {
+        let mut decls = collect_block_lexicals(self.arena, stmts);
+        if decls.is_empty() {
+            return Ok(None);
+        }
+        self.enter_lexical_scope(stmts, &mut decls, span).map(Some)
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    pub(super) fn compile_scoped_block_with(
+        &mut self,
+        stmts: &[StmtId],
+        span: Span,
+        ctx: &mut Ctx,
+    ) -> Result<(), JsError> {
+        let using_entries = collect_using_stmt_entries(self.arena, stmts);
+        let exit = self.enter_block_lexical_scope(stmts, span)?;
+        if exit.is_none() && using_entries.is_empty() {
+            return self.compile_statements_with(stmts, ctx);
+        }
+        let using_enter = if using_entries.is_empty() {
+            None
+        } else {
+            Some(self.enter_using_scope(ctx, &using_entries, span)?)
+        };
+        let result = self.compile_statements_with(stmts, ctx);
+        let result = match using_enter {
+            Some(using_enter) if result.is_ok() => self.finish_using_scope(ctx, using_enter, span),
+            _ => result,
+        };
+        if let Some(exit) = exit {
+            let terminated = stmts
+                .last()
+                .is_some_and(|&stmt| stmt_terminates(self.arena, stmt));
+            if terminated {
+                self.pop_scope_frame();
+            } else {
+                self.leave_lexical_scope(exit, span);
+            }
+        }
+        result
+    }
+
+    #[inline(never)]
     #[optimize(size)]
     pub(super) fn compile_return(&mut self, arg: ExprId, span: Span, ctx: &Ctx) -> R {
         let finalized = ctx.finalizers.last().map(|frame| frame.value_reg);
@@ -560,29 +615,20 @@ impl<'a> Compiler<'a> {
             self.emit_abx(Opcode::Return, 0, RETURN_UNDEFINED, span);
             return Ok(());
         }
-        if !arg.is_none()
-            && finalized.is_none()
-            && self.try_compile_return_iter_result(arg, span)?
-        {
-            return Ok(());
+        let async_gen = self.ctx().flags & (ChunkFlags::GENERATOR | ChunkFlags::ASYNC)
+            == (ChunkFlags::GENERATOR | ChunkFlags::ASYNC);
+        if !arg.is_none() && finalized.is_none() && !async_gen {
+            return self.compile_return_expr(arg, span);
         }
         let mark = self.temp_mark();
         let reg = match finalized {
             Some(reg) => reg,
             None => self.alloc_temp(span)?,
         };
-        let async_gen = self.ctx().flags & (ChunkFlags::GENERATOR | ChunkFlags::ASYNC)
-            == (ChunkFlags::GENERATOR | ChunkFlags::ASYNC);
         if arg.is_none() {
             self.emit_undefined(reg, span);
         } else if !async_gen && let Some(local) = self.try_direct_local(arg)? {
-            if finalized.is_some() {
-                self.emit_mov(reg, local, span);
-            } else {
-                self.emit_abx(Opcode::Return, local, 0, span);
-                self.free_temps(mark);
-                return Ok(());
-            }
+            self.emit_mov(reg, local, span);
         } else {
             self.compile_expr_to(arg, reg)?;
             if async_gen {
@@ -597,6 +643,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[inline(never)]
     #[optimize(size)]
     pub(super) fn compile_break_continue(
         &mut self,

@@ -59,6 +59,9 @@ fn view_slot(vm: &Vm, id: ObjectId) -> Option<(u32, TypedArrayData)> {
 
 /// Returns the host handle of an external ArrayBuffer, if it has one.
 pub fn external_buffer_handle(vm: &Vm, id: ObjectId) -> Option<HostHandle> {
+    if !vm.heap.external.has_host_objects() {
+        return None;
+    }
     let payload = buffer_payload(vm, id)?;
     vm.heap.external.buffer(payload).map(|ext| ext.handle)
 }
@@ -68,7 +71,9 @@ pub fn buffer_byte_len(vm: &Vm, id: ObjectId) -> usize {
     let Some(payload) = buffer_payload(vm, id) else {
         return 0;
     };
-    if let Some(ext) = vm.heap.external.buffer(payload) {
+    if vm.heap.external.has_host_objects()
+        && let Some(ext) = vm.heap.external.buffer(payload)
+    {
         return ext.len as usize;
     }
     vm.heap
@@ -473,6 +478,9 @@ pub(crate) fn external_atomic_write(
 
 /// Adds a view id to its external buffer's view list when the buffer is external.
 pub(super) fn register_buffer_view(vm: &mut Vm, buffer: ObjectId, view: ObjectId) {
+    if !vm.heap.external.has_host_objects() {
+        return;
+    }
     let Some(payload) = buffer_payload(vm, buffer) else {
         return;
     };

@@ -7,16 +7,29 @@
 
 use smallvec::SmallVec;
 
-use super::super::StringKind;
+use super::super::JsStringData;
 use super::super::Text;
-use super::super::ascii::{AsciiText, SHORT};
+use super::super::ascii::SHORT;
 use super::CHUNK_BYTES;
-use super::{FEW, SHORT_CONCAT, SHORT_JOIN_MAX, SHORT_TEMPLATE, StringMeta, TextBuilder};
+use super::{SHORT_CONCAT, SHORT_JOIN_MAX, SHORT_TEMPLATE, StringMeta, TextBuilder};
 use crate::builtins::number_ops::{INT_DIGITS, int_digits};
 use crate::string::StringArena;
 use crate::value::{StringId, Value};
 
 const HIGH_BITS_MASK: u64 = 0x8080_8080_8080_8080;
+
+const fn two_digits() -> [u8; 200] {
+    let mut out = [0u8; 200];
+    let mut value = 0;
+    while value < 100 {
+        out[value * 2] = b'0' + (value / 10) as u8;
+        out[value * 2 + 1] = b'0' + (value % 10) as u8;
+        value += 1;
+    }
+    out
+}
+
+pub(super) const TWO_DIGITS: [u8; 200] = two_digits();
 
 pub(super) struct Latin1Chunks {
     pub(super) chunks: Vec<Vec<u8>>,
@@ -137,6 +150,47 @@ pub(crate) fn copy_up_to_8(mut dst: &mut [u8], mut src: &[u8]) -> bool {
 }
 
 #[inline(always)]
+pub(super) fn copy_up_to_16_raw(dst: &mut [u8], src: &[u8]) {
+    let n = src.len();
+    if n >= 8 {
+        if let (Some(&head), Some(&tail)) = (src.first_chunk::<8>(), src.last_chunk::<8>()) {
+            if let Some(d) = dst.first_chunk_mut::<8>() {
+                *d = head;
+            }
+            if let Some(d) = dst.last_chunk_mut::<8>() {
+                *d = tail;
+            }
+        }
+        return;
+    }
+    if n >= 4 {
+        if let (Some(&head), Some(&tail)) = (src.first_chunk::<4>(), src.last_chunk::<4>()) {
+            if let Some(d) = dst.first_chunk_mut::<4>() {
+                *d = head;
+            }
+            if let Some(d) = dst.last_chunk_mut::<4>() {
+                *d = tail;
+            }
+        }
+        return;
+    }
+    if n >= 2 {
+        if let (Some(&head), Some(&tail)) = (src.first_chunk::<2>(), src.last_chunk::<2>()) {
+            if let Some(d) = dst.first_chunk_mut::<2>() {
+                *d = head;
+            }
+            if let Some(d) = dst.last_chunk_mut::<2>() {
+                *d = tail;
+            }
+        }
+        return;
+    }
+    if let (Some(&b), Some(d)) = (src.first(), dst.first_mut()) {
+        *d = b;
+    }
+}
+
+#[inline(always)]
 pub(super) fn push_tiny_bytes<const N: usize>(
     out: &mut [u8; N],
     len: &mut usize,
@@ -147,10 +201,10 @@ pub(super) fn push_tiny_bytes<const N: usize>(
     if end > N {
         return false;
     }
-    if src.len() <= FEW {
-        copy_up_to_8(&mut out[start..end], src);
+    if src.len() <= 16 {
+        copy_up_to_16_raw(&mut out[start..end], src);
     } else {
-        copy_slice_no_bulk(&mut out[start..end], src);
+        out[start..end].copy_from_slice(src);
     }
     *len = end;
     true
@@ -176,22 +230,43 @@ pub(super) fn push_tiny_string<const N: usize>(
     let Some(data) = strings.get(id) else {
         return false;
     };
-    if !data.traits.is_ascii() {
+    if let Some(bytes) = data.ascii_bytes() {
+        return push_tiny_bytes(out, len, bytes);
+    }
+    match data {
+        JsStringData::Slice { .. } | JsStringData::Rope { .. } => {
+            push_tiny_compound(strings, out, len, id)
+        }
+        _ => false,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn push_tiny_compound<const N: usize>(
+    strings: &StringArena,
+    out: &mut [u8; N],
+    len: &mut usize,
+    id: StringId,
+) -> bool {
+    let Some(data) = strings.get(id) else {
+        return false;
+    };
+    if !data.is_ascii() {
         return false;
     }
-    match &data.kind {
-        StringKind::Ascii(text) => push_tiny_bytes(out, len, text.as_bytes()),
-        StringKind::Latin1(raw) => push_tiny_bytes(out, len, raw),
-        StringKind::Slice { .. } => {
+    match data {
+        JsStringData::Slice { .. } => {
             let Some(Text::Latin1(raw)) = strings.text(id) else {
                 return false;
             };
             push_tiny_bytes(out, len, raw)
         }
-        StringKind::Rope {
+        JsStringData::Rope {
             left,
             right,
             len: rope_len,
+            ..
         } => {
             if *len + *rope_len as usize > N {
                 return false;
@@ -203,7 +278,7 @@ pub(super) fn push_tiny_string<const N: usize>(
             };
             push_tiny_bytes(out, len, a) && push_tiny_bytes(out, len, b)
         }
-        StringKind::Utf16(_) => false,
+        _ => false,
     }
 }
 
@@ -223,6 +298,12 @@ pub(super) fn push_tiny_part<const N: usize>(
         let mut buffer = ryu_js::Buffer::new();
         return push_tiny_bytes(out, len, buffer.format(part.as_f64_unchecked()).as_bytes());
     }
+    push_tiny_other(out, len, part)
+}
+
+#[cold]
+#[inline(never)]
+fn push_tiny_other<const N: usize>(out: &mut [u8; N], len: &mut usize, part: Value) -> bool {
     let text: &[u8] = match part.as_bool() {
         Some(true) => b"true",
         Some(false) => b"false",
@@ -249,16 +330,13 @@ pub(super) fn sep_ascii<'a>(
         byte[0] = (id.0 - 1) as u8;
         return Some(byte);
     }
-    let StringKind::Ascii(text) = &strings.get(id)?.kind else {
-        return None;
-    };
-    Some(text.as_bytes())
+    strings.get(id).and_then(JsStringData::ascii_bytes)
 }
 
 #[inline(always)]
 pub(super) fn copy_short(buf: &mut [u8; SHORT_JOIN_MAX], pos: &mut usize, bytes: &[u8]) {
     let end = *pos + bytes.len();
-    buf[*pos..end].copy_from_slice(bytes);
+    copy_up_to_16_raw(&mut buf[*pos..end], bytes);
     *pos = end;
 }
 
@@ -272,10 +350,7 @@ pub(super) fn write_ascii_i32(
     let src = if !str_id.is_gc_managed() {
         StringArena::static_latin1(str_id)?
     } else {
-        let StringKind::Ascii(text) = &strings.get(str_id)?.kind else {
-            return None;
-        };
-        text.as_bytes()
+        strings.get(str_id).and_then(JsStringData::ascii_bytes)?
     };
     if src.len() > SHORT_CONCAT as usize {
         return None;
@@ -306,6 +381,7 @@ pub(super) fn string_meta(strings: &StringArena, id: StringId) -> StringMeta<'_>
             ascii: true,
             wide: false,
             flat_ascii: Some(bytes),
+            tail_candidate: false,
         };
     }
     let Some(data) = strings.get(id) else {
@@ -314,26 +390,27 @@ pub(super) fn string_meta(strings: &StringArena, id: StringId) -> StringMeta<'_>
             ascii: true,
             wide: false,
             flat_ascii: None,
+            tail_candidate: false,
         };
     };
-    let wide = match &data.kind {
-        StringKind::Utf16(_) => true,
-        StringKind::Rope { .. } => data.traits.is_wide(),
-        StringKind::Slice { parent, .. } => {
+    let wide = match data {
+        JsStringData::Utf16 { .. } => true,
+        JsStringData::Rope { .. } => data.is_wide_flag(),
+        JsStringData::Slice { parent, .. } => {
             *parent == super::super::WIDE_PARENT
                 || (parent.is_gc_managed() && strings.is_utf16(*parent))
         }
-        StringKind::Ascii(_) | StringKind::Latin1(_) => false,
+        JsStringData::AsciiShort { .. }
+        | JsStringData::AsciiLong { .. }
+        | JsStringData::Latin1 { .. } => false,
     };
-    let flat_ascii = match &data.kind {
-        StringKind::Ascii(text) => Some(text.as_bytes()),
-        _ => None,
-    };
+    let flat_ascii = data.ascii_bytes();
     StringMeta {
-        len: data.kind.len(),
-        ascii: data.traits.is_ascii(),
+        len: data.len(),
+        ascii: data.is_ascii(),
         wide,
         flat_ascii,
+        tail_candidate: matches!(data, JsStringData::Slice { .. } | JsStringData::Rope { .. }),
     }
 }
 
@@ -342,6 +419,57 @@ pub(super) fn push_tiny_i32<const N: usize>(
     len: &mut usize,
     value: i32,
 ) -> bool {
+    let start = *len;
+    match value {
+        0..=9 => {
+            if start >= N {
+                return false;
+            }
+            out[start] = b'0' + value as u8;
+            *len = start + 1;
+            true
+        }
+        10..=99 => {
+            if start + 2 > N {
+                return false;
+            }
+            let index = value as usize * 2;
+            out[start] = TWO_DIGITS[index];
+            out[start + 1] = TWO_DIGITS[index + 1];
+            *len = start + 2;
+            true
+        }
+        100..=9_999 => {
+            let high = (value / 100) as usize;
+            let low = (value % 100) as usize * 2;
+            if high < 10 {
+                if start + 3 > N {
+                    return false;
+                }
+                out[start] = b'0' + high as u8;
+                out[start + 1] = TWO_DIGITS[low];
+                out[start + 2] = TWO_DIGITS[low + 1];
+                *len = start + 3;
+                return true;
+            }
+            if start + 4 > N {
+                return false;
+            }
+            let hi = high * 2;
+            out[start] = TWO_DIGITS[hi];
+            out[start + 1] = TWO_DIGITS[hi + 1];
+            out[start + 2] = TWO_DIGITS[low];
+            out[start + 3] = TWO_DIGITS[low + 1];
+            *len = start + 4;
+            true
+        }
+        _ => push_tiny_i32_slow(out, len, value),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn push_tiny_i32_slow<const N: usize>(out: &mut [u8; N], len: &mut usize, value: i32) -> bool {
     let mut rest = value.unsigned_abs();
     let digits = match rest {
         0..=9 => 1,
@@ -394,19 +522,19 @@ pub(super) fn with_primitive_text<T>(value: Value, read: impl FnOnce(&[u8]) -> T
 
 /// Bytes above 0x7F are characters of their own here, even where they look like UTF-8, so only
 /// ASCII may be stored as Rust text.
-pub(crate) fn latin1_kind(bytes: Vec<u8>) -> StringKind {
+pub(crate) fn latin1_kind(bytes: Vec<u8>) -> JsStringData {
     if bytes.len() <= SHORT {
-        return match AsciiText::short(&bytes) {
-            Some(text) => StringKind::Ascii(text),
-            None => StringKind::Latin1(bytes.into_boxed_slice()),
+        return match JsStringData::short(&bytes) {
+            Some(data) => data,
+            None => JsStringData::latin1(bytes.into_boxed_slice(), false),
         };
     }
     if !bytes.is_ascii() {
-        return StringKind::Latin1(bytes.into_boxed_slice());
+        return JsStringData::latin1(bytes.into_boxed_slice(), false);
     }
     match String::from_utf8(bytes) {
-        Ok(text) => StringKind::Ascii(AsciiText::from_long_str(text)),
-        Err(error) => StringKind::Latin1(error.into_bytes().into_boxed_slice()),
+        Ok(text) => JsStringData::from_long_str(text),
+        Err(error) => JsStringData::latin1(error.into_bytes().into_boxed_slice(), false),
     }
 }
 
@@ -593,17 +721,4 @@ fn join_balanced(strings: &mut StringArena, ids: &[StringId]) -> StringId {
             strings.rope(left, right)
         }
     }
-}
-
-#[allow(clippy::boxed_local)]
-#[optimize(size)]
-#[cold]
-#[inline(never)]
-pub(super) fn chunks_to_lossy_string(state: Box<Latin1Chunks>, cur: Vec<u8>) -> String {
-    let mut out = String::with_capacity(state.prefix + cur.len());
-    for chunk in state.chunks {
-        out.extend(chunk.iter().map(|&byte| char::from(byte)));
-    }
-    out.extend(cur.iter().map(|&byte| char::from(byte)));
-    out
 }

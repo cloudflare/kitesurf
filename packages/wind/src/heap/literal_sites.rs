@@ -7,24 +7,25 @@
 
 use rustc_hash::FxHashMap;
 
-use super::{Heap, SlabClass};
+use super::{Heap, SLAB_CLASSES, SlabClass};
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 use crate::vm::CallFrame;
 
 /// Marks a `NewObject` operand whose literal site is still sampling final sizes.
 /// Cleared when the instruction is patched in place to its learned slab class.
-pub(crate) const NEW_OBJECT_LEARN: u16 = 1 << 13;
+pub(crate) const NEW_OBJECT_LEARN: u16 = 1 << 12;
 
 const SAMPLES: u8 = 8;
 const MAX_SITES: usize = 2048;
 
 /// Cell plus doubling-overflow byte cost (plus 8 B overflow penalty) per `(class, need)`.
 /// Picks the cheapest class for the observed samples while avoiding unnecessary overflows.
-const COST: [[u16; 4]; 4] = [
-    [32, 72, 72, 104],
-    [48, 48, 88, 120],
-    [64, 64, 64, 104],
-    [96, 96, 96, 96],
+const COST: [[u16; SLAB_CLASSES]; SLAB_CLASSES] = [
+    [32, 72, 72, 104, 104],
+    [48, 48, 88, 88, 120],
+    [64, 64, 64, 104, 104],
+    [80, 80, 80, 80, 120],
+    [96, 96, 96, 96, 96],
 ];
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -32,7 +33,7 @@ struct LiteralSite {
     last: Option<ObjectId>,
     last_depth: u16,
     last_reg_base: u32,
-    counts: [u8; 4],
+    counts: [u8; SLAB_CLASSES],
     samples: u8,
 }
 
@@ -184,7 +185,7 @@ fn is_settled(site: &LiteralSite) -> bool {
     site.samples >= SAMPLES
 }
 
-fn pick_class(counts: [u8; 4], min_class: SlabClass) -> SlabClass {
+fn pick_class(counts: [u8; SLAB_CLASSES], min_class: SlabClass) -> SlabClass {
     let start = min_class.index();
     let mut best = start;
     let mut best_cost = u32::MAX;
@@ -253,9 +254,10 @@ mod tests {
             function f1() { const o = {}; o.a = 1; return o; }
             function f2() { const o = {}; o.a = 1; o.b = 2; o.c = 3; return o; }
             function f3() { const o = {}; o.a=1; o.b=2; o.c=3; o.d=4; o.e=5; o.f=6; return o; }
-            function f4() {
+            function f6() { const o = {}; o.a=1; o.b=2; o.c=3; o.d=4; o.e=5; o.f=6; o.g=7; return o; }
+            function f4(i) {
                 const o = {};
-                for (let k = 0; k < 20; k++) o['k' + k] = k;
+                for (let k = 0; k < 20; k++) o['k' + i + '_' + k] = k;
                 return o;
             }
             function f5() {
@@ -266,7 +268,8 @@ mod tests {
             }
             for (let i = 0; i < 12; i++) {
                 globalThis.r0 = f0(); globalThis.r1 = f1(); globalThis.r2 = f2();
-                globalThis.r3 = f3(); globalThis.r4 = f4(); globalThis.r5 = f5();
+                globalThis.r3 = f3(); globalThis.r4 = f4(i); globalThis.r5 = f5();
+                globalThis.r6 = f6();
             }
         ";
         engine.eval_script(script).expect("script");
@@ -276,14 +279,16 @@ mod tests {
         let r3 = object(&mut engine, "r3");
         let r4 = object(&mut engine, "r4");
         let r5 = object(&mut engine, "r5");
+        let r6 = object(&mut engine, "r6");
         let vm = &engine.realm().vm;
         assert_eq!(vm.heap.inline_cap(r0), 0);
         assert_eq!(vm.heap.inline_cap(r1), 2);
         assert_eq!(vm.heap.inline_cap(r2), 4);
-        assert_eq!(vm.heap.inline_cap(r3), 8);
+        assert_eq!(vm.heap.inline_cap(r3), 6);
         assert_eq!(vm.heap.shape_of(r4), ShapeId::DICT);
         assert_eq!(vm.heap.inline_cap(r4), 0);
         assert_eq!(vm.heap.inline_cap(r5), 4);
+        assert_eq!(vm.heap.inline_cap(r6), 8);
         let f0 = object(&mut engine, "f0");
         let vm = &engine.realm().vm;
         let chunk = crate::builtins::function::closure_chunk_of(vm, f0).expect("chunk");
@@ -300,7 +305,7 @@ mod tests {
             .find(|&word| decode_op(word) == Opcode::NewObject)
             .expect("NewObject");
         assert_eq!(decode_bx(word) & NEW_OBJECT_LEARN, 0);
-        assert_eq!(decode_bx(word) >> 14, 0);
+        assert_eq!(decode_bx(word) >> 13, 0);
         assert!(engine.realm().vm.heap.literal_sites.is_none());
     }
 

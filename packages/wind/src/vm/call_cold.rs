@@ -3,6 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 //! Cold class creation, super-call, Rust-invoked construct, and unwind helpers.
 use crate::atom::Atom;
+use crate::builtins::function::{FLAG_BOUND, FLAG_BOUND_ARGS};
 use crate::builtins::{FLAG_NON_CONSTRUCTIBLE, generator::iterator_proto, with_roots};
 use crate::compiler::bytecode::ChunkFlags;
 use crate::error::{ErrorKind, JsError};
@@ -19,7 +20,7 @@ use super::call::{
 use super::frame::{
     CLEAR_ON_RETURN, CallFrame, FRAME_IS_CONSTRUCT, FRAME_IS_GUARDED, FRAME_IS_INVOKE,
     FRAME_IS_SAMPLED, FRAME_IS_SUPER, FRAME_IS_TRAP, MAX_CALL_DEPTH, METHOD_GET_DST, NO_RESULT,
-    PendingCompletion,
+    PROMISE_EXEC_DST, PendingCompletion,
 };
 use super::indexed_ops::Ran;
 use super::Vm;
@@ -86,16 +87,16 @@ pub(crate) fn value_is_constructor(vm: &Vm, value: Value) -> bool {
                 if header.flags & FLAG_NON_CONSTRUCTIBLE != 0 {
                     return false;
                 }
-                let Some(flags) = closure_flags(vm, header) else {
-                    return false;
-                };
-                if flags.0 & BOUND_CHUNK_FLAG != 0 {
+                if header.flags & FLAG_BOUND != 0 {
                     let Some(target) = bound_target(vm, header) else {
                         return false;
                     };
                     current = target;
                     continue;
                 }
+                let Some(flags) = closure_flags(vm, header) else {
+                    return false;
+                };
                 const NON_CTOR: u16 = ChunkFlags::ARROW
                     | ChunkFlags::GENERATOR
                     | ChunkFlags::ASYNC
@@ -149,7 +150,7 @@ fn finish_return(vm: &mut Vm, host: Hooks<'_>, i: usize, f: CallFrame, v: Value)
                 _ => ReturnOutcome::Resumed,
             };
         }
-        if ret_dst != NO_RESULT {
+        if ret_dst != NO_RESULT && ret_dst & PROMISE_EXEC_DST == 0 {
             vm.regs[caller.reg_base() as usize + usize::from(ret_dst)] = v;
         }
         if f.has_flag(FRAME_IS_SUPER) {
@@ -264,8 +265,15 @@ pub(crate) fn create_class(
     // A constructor that the class does not have itself was compiled with the span of the class,
     // and that is also the span of this instruction.
     let ctor_chunk = upvalue::closure_chunk(vm.heap.header(ctor));
-    let ctor_span =
-        ctor_chunk.and_then(|chunk| vm.chunk_body(chunk).ok().map(|body| body.source_span));
+    let ctor_span = ctor_chunk.and_then(|chunk| {
+        if matches!(
+            vm.chunks.get(chunk)?.storage,
+            crate::compiler::bytecode::ChunkStorage::Lazy(_)
+        ) {
+            return None;
+        }
+        vm.chunk_body(chunk).ok().map(|body| body.source_span)
+    });
     let implicit = ctor_span.is_some_and(|span| {
         vm.frames
             .last()
@@ -322,15 +330,9 @@ pub(crate) fn create_class(
     vm.heap.set_header(ctor, &ctor_header);
     let proto_value = Value::from_object(proto_id);
     upvalue::set_closure_home(vm, ctor_value, proto_value);
-    property::define_data_property(
-        vm,
-        host,
-        ctor,
-        proto_atom,
-        proto_value,
-        PropertyFlags::WRITABLE,
-    )?;
-    let ctor_atom = vm.atoms.intern("constructor");
+    property::define_data_property(vm, host, ctor, proto_atom, proto_value, PropertyFlags::NONE)?;
+    upvalue::materialize_closure_meta(vm, ctor);
+    let ctor_atom = Atom::CONSTRUCTOR;
     let ctor_flags = PropertyFlags::WRITABLE | PropertyFlags::CONFIGURABLE;
     property::define_data_property(vm, host, proto_id, ctor_atom, ctor_value, ctor_flags)?;
     if let Some(slot) = vm.regs.get_mut(base + usize::from(dest_reg)) {
@@ -360,29 +362,6 @@ pub(crate) fn construct_value_with_target(
     } else {
         new_target
     };
-    if let Some(id) = callee.as_object()
-        && is_bound_value(vm, callee)
-        && bound_target(vm, vm.heap.header(id)).is_some_and(|target| is_bound_value(vm, target))
-    {
-        let Some(first) = bound_function(vm, id) else {
-            return Err(JsError::new(
-                ErrorKind::InternalError,
-                "bound function is missing",
-            ));
-        };
-        let unwound = unwind_bound_chain(vm, first, id, new_target, args.len(), |_vm, out| {
-            out.extend_from_slice(args);
-            Ok(())
-        })?;
-        return rooted_construct(
-            vm,
-            host,
-            unwound.target,
-            &unwound.args,
-            unwound.new_target,
-            None,
-        );
-    }
     rooted_construct(vm, host, callee, args, new_target, None)
 }
 impl Vm {
@@ -439,6 +418,9 @@ fn construct_with_target(
             if !closure_is_constructor(vm, id) {
                 return Err(super::call_text::not_constructible(vm, callee));
             }
+            if header.flags & FLAG_BOUND != 0 {
+                return construct_bound(vm, host, id, args, new_target, existing);
+            }
             construct_closure(vm, host, id, args, new_target, existing)
         }
         ObjectKind::NativeFn => construct_native(vm, host, callee, header, args, new_target),
@@ -450,6 +432,59 @@ fn construct_with_target(
         }
         _ => Err(super::call_text::not_constructible(vm, callee)),
     }
+}
+/// Unwinds one or more bound functions before constructing the underlying target.
+/// Avoids allocating a throwaway instance or reading `new_target.prototype` twice.
+fn construct_bound(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    id: ObjectId,
+    args: &[Value],
+    new_target: Value,
+    existing: Option<Value>,
+) -> Result<Value, JsError> {
+    let header = vm.heap.header(id);
+    if header.flags & FLAG_BOUND_ARGS == 0
+        && let Some(target) = bound_target(vm, header)
+        && !is_bound_value(vm, target)
+    {
+        vm.charge_work(1)?;
+        let effective = if new_target.as_object() == Some(id) {
+            target
+        } else {
+            new_target
+        };
+        return with_roots(vm, |vm| {
+            vm.root_temp(target);
+            vm.root_temp(effective);
+            construct_with_target(vm, host, target, args, effective, existing)
+        });
+    }
+    let Some(first) = bound_function(vm, id) else {
+        return Err(JsError::new(
+            ErrorKind::InternalError,
+            "bound function is missing",
+        ));
+    };
+    let unwound = unwind_bound_chain(vm, first, id, new_target, args.len(), |_vm, out| {
+        out.extend_from_slice(args);
+        Ok(())
+    })?;
+    with_roots(vm, |vm| {
+        vm.root_temp(unwound.target);
+        vm.root_temp(unwound.new_target);
+        for &arg in &unwound.args {
+            vm.root_temp(arg);
+        }
+        construct_with_target(
+            vm,
+            host,
+            unwound.target,
+            &unwound.args,
+            unwound.new_target,
+            existing,
+        )
+    })
 }
 /// Reading `prototype` can revoke a Proxy. The default prototype then has no realm to come from.
 fn check_function_realm(vm: &Vm, mut function: Value) -> Result<(), JsError> {
@@ -677,7 +712,8 @@ fn construct_closure(
             return Err(JsError::new(ErrorKind::TypeError, "no super constructor"));
         };
         let parent = Value::from_object(parent_id);
-        if vm.heap.header(parent_id).kind != ObjectKind::Closure {
+        let parent_header = vm.heap.header(parent_id);
+        if parent_header.kind != ObjectKind::Closure || parent_header.flags & FLAG_BOUND != 0 {
             return construct_with_target(vm, host, parent, args, new_target, existing);
         }
         if !closure_is_constructor(vm, parent_id) {
@@ -687,7 +723,8 @@ fn construct_closure(
         chunk = closure_chunk_of(vm, callee)?;
     }
     let header = vm.heap.header(callee);
-    let dynamic_ctor = header.flags & crate::heap::FLAG_DYNAMIC_CTOR != 0;
+    let dynamic = crate::heap::FLAG_DYNAMIC_CTOR;
+    let dynamic_ctor = header.flags & (dynamic | crate::builtins::function::FLAG_BOUND) == dynamic;
     if vm.frames.len() >= MAX_CALL_DEPTH {
         return Err(JsError::new(
             ErrorKind::RangeError,
@@ -778,7 +815,6 @@ pub(super) fn call_unusual(
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

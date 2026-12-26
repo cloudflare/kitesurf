@@ -88,7 +88,6 @@ pub(crate) struct PowerSortMachine {
     powers: [u32; MAX_RUN_STACK],
     size: usize,
     min_gallop: usize,
-
     total_len: usize,
     remaining: usize,
     mr_step: usize,
@@ -100,9 +99,7 @@ pub(crate) struct PowerSortMachine {
     pending_power: u32,
     pending_run_len: usize,
     collapsing_final: bool,
-
     phase: Phase,
-
     bi_low: usize,
     bi_start: usize,
     bi_high: usize,
@@ -111,14 +108,12 @@ pub(crate) struct PowerSortMachine {
     bi_middle: usize,
     bi_pivot: Value,
     bi_after: BiAfter,
-
     cr_low_arg: usize,
     cr_high: usize,
     cr_index: usize,
     cr_run_len: usize,
     cr_prev: Value,
     cr_descending: bool,
-
     m_base_a: usize,
     m_len_a: usize,
     m_base_b: usize,
@@ -129,7 +124,6 @@ pub(crate) struct PowerSortMachine {
     m_wins_a: usize,
     m_wins_b: usize,
     m_first_gallop_iter: bool,
-
     g_right: bool,
     g_in_temp: bool,
     g_key: Value,
@@ -141,6 +135,14 @@ pub(crate) struct PowerSortMachine {
     g_max_ofs: isize,
     g_up: bool,
     g_after: GallopAfter,
+}
+
+#[inline(always)]
+fn write_pair(out: &mut [Value; 2], pair: Option<(Value, Value)>) -> bool {
+    pair.is_some_and(|(left, right)| {
+        *out = [left, right];
+        true
+    })
 }
 
 impl PowerSortMachine {
@@ -249,21 +251,22 @@ impl PowerSortMachine {
         self.begin_next_run()
     }
     #[inline(always)]
-    pub(crate) fn step(&mut self, less: bool) -> Option<(Value, Value)> {
+    pub(crate) fn step_into(&mut self, less: bool, out: &mut [Value; 2]) -> bool {
         match self.phase {
-            Phase::MergeLowLoop => self.step_merge_low_hot(less),
-            Phase::MergeHighLoop => self.step_merge_high_hot(less),
-            Phase::BinaryInsert => self.step_binary_insert_hot(less),
-            _ => self.step_cold(less),
+            Phase::MergeLowLoop => self.step_merge_low_hot(less, out),
+            Phase::MergeHighLoop => self.step_merge_high_hot(less, out),
+            Phase::BinaryInsert => self.step_binary_insert_hot(less, out),
+            _ => self.step_cold_into(less, out),
         }
     }
     #[inline(always)]
-    fn step_merge_low_hot(&mut self, less: bool) -> Option<(Value, Value)> {
+    fn step_merge_low_hot(&mut self, less: bool, out: &mut [Value; 2]) -> bool {
         let dest = self.m_dest as usize;
         let cursor_b = self.m_cursor_other as usize;
         let cursor_temp = self.m_cursor_temp as usize;
+        let (values, temp) = (self.values.as_mut_slice(), self.temp.as_slice());
         if less {
-            self.values[dest] = self.values[cursor_b];
+            values[dest] = values[cursor_b];
             let next_b = cursor_b + 1;
             self.m_dest = (dest + 1) as isize;
             self.m_cursor_other = next_b as isize;
@@ -271,11 +274,12 @@ impl PowerSortMachine {
             self.m_len_b -= 1;
             self.m_wins_a = 0;
             if self.m_len_b != 0 && self.m_wins_b < self.min_gallop {
-                return Some((self.values[next_b], self.temp[cursor_temp]));
+                *out = [values[next_b], temp[cursor_temp]];
+                return true;
             }
-            return self.merge_low_after_b();
+            return self.merge_low_after_b(out);
         }
-        self.values[dest] = self.temp[cursor_temp];
+        values[dest] = temp[cursor_temp];
         let next_t = cursor_temp + 1;
         self.m_dest = (dest + 1) as isize;
         self.m_cursor_temp = next_t as isize;
@@ -283,17 +287,19 @@ impl PowerSortMachine {
         self.m_len_a -= 1;
         self.m_wins_b = 0;
         if self.m_len_a != 1 && self.m_wins_a < self.min_gallop {
-            return Some((self.values[cursor_b], self.temp[next_t]));
+            *out = [values[cursor_b], temp[next_t]];
+            return true;
         }
-        self.merge_low_after_a()
+        self.merge_low_after_a(out)
     }
     #[inline(always)]
-    fn step_merge_high_hot(&mut self, less: bool) -> Option<(Value, Value)> {
+    fn step_merge_high_hot(&mut self, less: bool, out: &mut [Value; 2]) -> bool {
         let dest = self.m_dest;
         let cursor_a = self.m_cursor_other;
         let cursor_temp = self.m_cursor_temp;
+        let (values, temp) = (self.values.as_mut_slice(), self.temp.as_slice());
         if less {
-            self.values[dest as usize] = self.values[cursor_a as usize];
+            values[dest as usize] = values[cursor_a as usize];
             let next_a = cursor_a - 1;
             self.m_dest = dest - 1;
             self.m_cursor_other = next_a;
@@ -301,14 +307,12 @@ impl PowerSortMachine {
             self.m_len_a -= 1;
             self.m_wins_b = 0;
             if self.m_len_a != 0 && self.m_wins_a < self.min_gallop {
-                return Some((
-                    self.temp[cursor_temp as usize],
-                    self.values[next_a as usize],
-                ));
+                *out = [temp[cursor_temp as usize], values[next_a as usize]];
+                return true;
             }
-            return self.merge_high_after_a();
+            return self.merge_high_after_a(out);
         }
-        self.values[dest as usize] = self.temp[cursor_temp as usize];
+        values[dest as usize] = temp[cursor_temp as usize];
         let next_t = cursor_temp - 1;
         self.m_dest = dest - 1;
         self.m_cursor_temp = next_t;
@@ -316,12 +320,13 @@ impl PowerSortMachine {
         self.m_len_b -= 1;
         self.m_wins_a = 0;
         if self.m_len_b != 1 && self.m_wins_b < self.min_gallop {
-            return Some((self.temp[next_t as usize], self.values[cursor_a as usize]));
+            *out = [temp[next_t as usize], values[cursor_a as usize]];
+            return true;
         }
-        self.merge_high_after_b()
+        self.merge_high_after_b(out)
     }
     #[inline(always)]
-    fn step_binary_insert_hot(&mut self, less: bool) -> Option<(Value, Value)> {
+    fn step_binary_insert_hot(&mut self, less: bool, out: &mut [Value; 2]) -> bool {
         if less {
             self.bi_right = self.bi_middle;
         } else {
@@ -330,42 +335,42 @@ impl PowerSortMachine {
         if self.bi_left < self.bi_right {
             let mid = self.bi_left + ((self.bi_right - self.bi_left) >> 1);
             self.bi_middle = mid;
-            return Some((self.bi_pivot, self.values[mid]));
+            *out = [self.bi_pivot, self.values[mid]];
+            return true;
         }
-        self.binary_insert_place()
+        self.binary_insert_place(out)
     }
     #[inline(never)]
-    fn step_cold(&mut self, less: bool) -> Option<(Value, Value)> {
-        match self.phase {
+    fn step_cold_into(&mut self, less: bool, out: &mut [Value; 2]) -> bool {
+        let next = match self.phase {
             Phase::CountRunInit => self.step_count_run_init(less),
             Phase::CountRunLoop => self.step_count_run_loop(less),
             Phase::GallopInit => self.step_gallop_init(less),
             Phase::GallopSearch => self.step_gallop_search(less),
             Phase::GallopBinary => self.step_gallop_binary(less),
-            Phase::Done => None,
-            Phase::MergeLowLoop | Phase::MergeHighLoop | Phase::BinaryInsert => None,
-        }
+            _ => None,
+        };
+        write_pair(out, next)
     }
     #[inline(never)]
-    fn binary_insert_place(&mut self) -> Option<(Value, Value)> {
-        let left = self.bi_left;
-        let mut position = self.bi_start;
-        while position > left {
-            self.values[position] = self.values[position - 1];
-            position -= 1;
+    fn binary_insert_place(&mut self, out: &mut [Value; 2]) -> bool {
+        let (left, start) = (self.bi_left, self.bi_start);
+        if start > left {
+            self.values.copy_within(left..start, left + 1);
         }
         self.values[left] = self.bi_pivot;
-        self.bi_start += 1;
-        if self.bi_start < self.bi_high {
-            return self.begin_bi_element();
+        self.bi_start = start + 1;
+        if start + 1 < self.bi_high {
+            return write_pair(out, self.begin_bi_element());
         }
-        match self.bi_after {
+        let next = match self.bi_after {
             BiAfter::SmallSortDone => {
                 self.phase = Phase::Done;
                 None
             }
             BiAfter::RunExtended => self.after_run_ready(self.pending_run_len),
-        }
+        };
+        write_pair(out, next)
     }
     fn start_binary_insertion(
         &mut self,
@@ -720,22 +725,22 @@ impl PowerSortMachine {
         Some((self.values[base_b + 1], self.temp[0]))
     }
     #[inline(never)]
-    fn merge_low_after_b(&mut self) -> Option<(Value, Value)> {
+    fn merge_low_after_b(&mut self, out: &mut [Value; 2]) -> bool {
         if self.m_len_b == 0 {
-            return self.finish_merge_low_succeed();
+            return write_pair(out, self.finish_merge_low_succeed());
         }
         self.min_gallop += 1;
         self.m_first_gallop_iter = true;
-        self.enter_merge_low_gallop()
+        write_pair(out, self.enter_merge_low_gallop())
     }
     #[inline(never)]
-    fn merge_low_after_a(&mut self) -> Option<(Value, Value)> {
+    fn merge_low_after_a(&mut self, out: &mut [Value; 2]) -> bool {
         if self.m_len_a == 1 {
-            return self.finish_merge_low_copy_b();
+            return write_pair(out, self.finish_merge_low_copy_b());
         }
         self.min_gallop += 1;
         self.m_first_gallop_iter = true;
-        self.enter_merge_low_gallop()
+        write_pair(out, self.enter_merge_low_gallop())
     }
     fn enter_merge_low_gallop(&mut self) -> Option<(Value, Value)> {
         if self.m_wins_a >= K_MIN_GALLOP_WINS
@@ -869,22 +874,22 @@ impl PowerSortMachine {
         ))
     }
     #[inline(never)]
-    fn merge_high_after_a(&mut self) -> Option<(Value, Value)> {
+    fn merge_high_after_a(&mut self, out: &mut [Value; 2]) -> bool {
         if self.m_len_a == 0 {
-            return self.finish_merge_high_succeed();
+            return write_pair(out, self.finish_merge_high_succeed());
         }
         self.min_gallop += 1;
         self.m_first_gallop_iter = true;
-        self.enter_merge_high_gallop()
+        write_pair(out, self.enter_merge_high_gallop())
     }
     #[inline(never)]
-    fn merge_high_after_b(&mut self) -> Option<(Value, Value)> {
+    fn merge_high_after_b(&mut self, out: &mut [Value; 2]) -> bool {
         if self.m_len_b == 1 {
-            return self.finish_merge_high_copy_a();
+            return write_pair(out, self.finish_merge_high_copy_a());
         }
         self.min_gallop += 1;
         self.m_first_gallop_iter = true;
-        self.enter_merge_high_gallop()
+        write_pair(out, self.enter_merge_high_gallop())
     }
     fn enter_merge_high_gallop(&mut self) -> Option<(Value, Value)> {
         if self.m_wins_a >= K_MIN_GALLOP_WINS

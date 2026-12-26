@@ -5,8 +5,6 @@
 //! Where the instructions of a function are in the source. Only errors ask for it, but as a plain
 //! list it takes twice as much memory as the code. The compiler packs it when a function is done.
 
-use smallvec::SmallVec;
-
 use crate::error::Span;
 
 /// A search decodes at most this many runs. Most functions have fewer, and need no index.
@@ -16,10 +14,13 @@ const INDEXED_RUNS: usize = 256;
 /// The real count follows then.
 const MANY_WORDS: u64 = 3;
 const LARGE_SPAN_RUNS: usize = 256 * 1024;
+const SPANS_UNDER_1G: u32 = 1 << 31;
+const MAX_UNDER_1G: u32 = 1 << 30;
+const MAX_FAST_SHIFT: i64 = 0xC000_0000;
 
 /// The spans of all code words. Neighbours with the same span are one run, which is stored as
 /// the number of its words, the distance from the start of the run before, and its length.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct SpanTable {
     pub(crate) words: u32,
     /// All starts count from here, so the spans of a function that was compiled on its own can
@@ -27,6 +28,14 @@ pub struct SpanTable {
     pub(crate) origin: u32,
     pub(crate) runs: Box<[u8]>,
 }
+
+impl PartialEq for SpanTable {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.origin == other.origin && self.runs == other.runs
+    }
+}
+
+impl Eq for SpanTable {}
 
 /// The state of a reader that has not decoded the run at `byte` yet.
 /// `word` is the first word of that run.
@@ -43,38 +52,76 @@ impl SpanTable {
     }
 
     fn pack_indexed_with_hint(spans: &[Span], hint: usize) -> (Self, Box<[Checkpoint]>) {
-        let origin = spans.first().map_or(0, |span| span.start);
-        let mut runs: SmallVec<[u8; 256]> = SmallVec::new();
+        let total = spans.len();
+        if total == 0 {
+            return (Self::default(), Box::default());
+        }
+        let origin = spans[0].start;
+        let mut stack = [0u8; 256];
+        let mut stack_len = 0usize;
+        let mut spill: Vec<u8> = Vec::new();
+        let mut spilled = false;
         let mut index = Vec::new();
         let mut state = Checkpoint::default();
-        for (number, run) in spans.chunk_by(|left, right| left == right).enumerate() {
+        let mut i = 0usize;
+        let mut number = 0usize;
+        let mut over_1g = false;
+        while i < total {
             if number > 0 && number.is_multiple_of(INDEXED_RUNS) {
-                state.byte = runs.len() as u32;
+                state.byte = if spilled { spill.len() } else { stack_len } as u32;
                 index.push(state);
             }
-            let Span { start, end } = run[0];
-            let start_here = start.wrapping_sub(origin);
-            let count = run.len() as u64;
+            let span = spans[i];
+            over_1g |= (span.start | span.end) >= MAX_UNDER_1G;
+            let mut j = i + 1;
+            while j < total && spans[j] == span {
+                j += 1;
+            }
+            let count = (j - i) as u64;
+            let start_here = span.start.wrapping_sub(origin);
             let moved = zigzag(start_here.wrapping_sub(state.start) as i32);
             let short_count = (count - 1).min(MANY_WORDS);
-            write_number(&mut runs, u64::from(moved) << 2 | short_count);
-            if short_count == MANY_WORDS {
-                write_number(&mut runs, count);
+            let head = u64::from(moved) << 2 | short_count;
+            let span_len = u64::from(span.end.wrapping_sub(span.start));
+            if !spilled && stack_len + 24 > stack.len() {
+                spill.reserve(512);
+                spill.extend_from_slice(&stack[..stack_len]);
+                spilled = true;
             }
-            write_number(&mut runs, u64::from(end.wrapping_sub(start)));
+            if !spilled {
+                write_varint_buf(&mut stack, &mut stack_len, head);
+                if short_count == MANY_WORDS {
+                    write_varint_buf(&mut stack, &mut stack_len, count);
+                }
+                write_varint_buf(&mut stack, &mut stack_len, span_len);
+            } else {
+                write_varint_vec(&mut spill, head);
+                if short_count == MANY_WORDS {
+                    write_varint_vec(&mut spill, count);
+                }
+                write_varint_vec(&mut spill, span_len);
+            }
             state.start = start_here;
             state.word += count as u32;
+            i = j;
+            number += 1;
         }
         // Shrink large spilled runs in place once the cell table is promoted, avoiding a copy
         // above the AST while leaving pre-promotion top-level compiles on their compact path.
-        let runs = if hint != 0 && runs.spilled() && runs.capacity() >= LARGE_SPAN_RUNS {
-            runs.into_vec().into_boxed_slice()
+        let runs = if !spilled {
+            Box::from(&stack[..stack_len])
+        } else if hint != 0 && spill.capacity() >= LARGE_SPAN_RUNS {
+            spill.into_boxed_slice()
         } else {
-            runs.as_slice().into()
+            spill.as_slice().into()
         };
         (
             Self {
-                words: spans.len() as u32,
+                words: if !over_1g && total < SPANS_UNDER_1G as usize {
+                    total as u32 | SPANS_UNDER_1G
+                } else {
+                    total as u32
+                },
                 origin,
                 runs,
             },
@@ -145,12 +192,12 @@ impl SpanTable {
 
     /// Returns the number of code words that have a span.
     pub fn len(&self) -> usize {
-        self.words as usize
+        (self.words & !SPANS_UNDER_1G) as usize
     }
 
     /// Returns `true` when no code word has a span.
     pub fn is_empty(&self) -> bool {
-        self.words == 0
+        self.len() == 0
     }
 
     /// Returns the memory that the table owns.
@@ -194,6 +241,18 @@ impl SpanTable {
     /// Moves all spans by `delta`. Returns false, and changes nothing, when one of them would not
     /// fit into 32 bits any more.
     pub(crate) fn shift(&mut self, delta: i64) -> bool {
+        if delta == 0 {
+            return true;
+        }
+        if self.is_empty() {
+            self.origin = self.origin.wrapping_add(delta as u32);
+            return true;
+        }
+        if self.words & SPANS_UNDER_1G != 0 && (0..=MAX_FAST_SHIFT).contains(&delta) {
+            self.origin = self.origin.wrapping_add(delta as u32);
+            self.words &= !SPANS_UNDER_1G;
+            return true;
+        }
         let fits = |position: u32| u32::try_from(i64::from(position) + delta).is_ok();
         let mut reader = self.reader();
         while reader.step().is_some() {
@@ -203,7 +262,239 @@ impl SpanTable {
             }
         }
         self.origin = self.origin.wrapping_add(delta as u32);
+        self.words &= !SPANS_UNDER_1G;
         true
+    }
+}
+
+// Streams run-length-encoded spans during emission instead of buffering one 8-byte Span
+// per bytecode word, avoiding multi-MiB temporary Vec<Span> growth on large functions.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SpanWriter {
+    words: u32,
+    origin: u32,
+    runs: Vec<u8>,
+    index: Vec<Checkpoint>,
+    state: Checkpoint,
+    run_count: usize,
+    cur_span: Span,
+    cur_len: u32,
+    over_1g: bool,
+}
+
+impl SpanWriter {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn with_capacity(run_bytes: usize) -> Self {
+        Self {
+            runs: Vec::with_capacity(run_bytes),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn try_with_capacity(run_bytes: usize) -> Option<Self> {
+        let mut runs = Vec::new();
+        runs.try_reserve_exact(run_bytes).ok()?;
+        Some(Self {
+            runs,
+            ..Self::default()
+        })
+    }
+
+    #[inline]
+    pub(crate) fn runs_ptr(&self) -> usize {
+        self.runs.as_ptr() as usize
+    }
+
+    #[inline]
+    pub(crate) fn runs_capacity(&self) -> usize {
+        self.runs.capacity()
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        (self.words + self.cur_len) as usize
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.words = 0;
+        self.origin = 0;
+        self.runs.clear();
+        self.index.clear();
+        self.state = Checkpoint::default();
+        self.run_count = 0;
+        self.cur_span = Span::default();
+        self.cur_len = 0;
+        self.over_1g = false;
+    }
+
+    pub(crate) fn release_large(&mut self, max_bytes: usize) {
+        if self.runs.capacity() >= max_bytes {
+            self.runs = Vec::new();
+            self.index = Vec::new();
+        }
+        self.clear();
+    }
+
+    #[inline(always)]
+    pub(crate) fn push(&mut self, span: Span) {
+        if self.cur_len != 0 && self.cur_span == span {
+            self.cur_len += 1;
+            return;
+        }
+        self.push_run(span, 1);
+    }
+
+    #[inline]
+    pub(crate) fn push_n(&mut self, span: Span, count: usize) {
+        let Ok(count) = u32::try_from(count) else {
+            return;
+        };
+        if count == 0 {
+            return;
+        }
+        if self.cur_len != 0
+            && self.cur_span == span
+            && let Some(next) = self.cur_len.checked_add(count)
+        {
+            self.cur_len = next;
+            return;
+        }
+        self.push_run(span, count);
+    }
+
+    #[inline]
+    pub(crate) fn resize(&mut self, new_len: usize, span: Span) {
+        let extra = new_len.saturating_sub(self.len());
+        self.push_n(span, extra);
+    }
+
+    #[inline(never)]
+    fn push_run(&mut self, span: Span, count: u32) {
+        self.over_1g |= (span.start | span.end) >= MAX_UNDER_1G;
+        if self.cur_len == 0 && self.words == 0 {
+            self.origin = span.start;
+        } else {
+            self.flush_cur_inline();
+        }
+        self.cur_span = span;
+        self.cur_len = count;
+    }
+
+    #[inline(always)]
+    fn flush_cur_inline(&mut self) {
+        if self.cur_len == 0 {
+            return;
+        }
+        if self.run_count > 0 && (self.run_count & (INDEXED_RUNS - 1)) == 0 {
+            self.state.byte = self.runs.len() as u32;
+            self.index.push(self.state);
+        }
+        let span = self.cur_span;
+        let count = self.cur_len;
+        let start_here = span.start.wrapping_sub(self.origin);
+        let moved = zigzag(start_here.wrapping_sub(self.state.start) as i32);
+        let span_len = span.end.wrapping_sub(span.start);
+        if count <= 3 && moved < 32 && span_len < 128 {
+            if self.runs.capacity() == 0 {
+                self.runs.reserve(64);
+            }
+            self.runs
+                .extend_from_slice(&[((moved << 2) | (count - 1)) as u8, span_len as u8]);
+        } else {
+            let count = u64::from(count);
+            let short_count = (count - 1).min(MANY_WORDS);
+            let head = (u64::from(moved) << 2) | short_count;
+            let span_len = u64::from(span_len);
+            write_varint_vec(&mut self.runs, head);
+            if short_count == MANY_WORDS {
+                write_varint_vec(&mut self.runs, count);
+            }
+            write_varint_vec(&mut self.runs, span_len);
+        }
+        self.state.start = start_here;
+        self.state.word += self.cur_len;
+        self.words += self.cur_len;
+        self.run_count += 1;
+        self.cur_len = 0;
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn insert(&mut self, at: usize, span: Span) {
+        self.flush_cur_inline();
+        let table = SpanTable {
+            words: self.words,
+            origin: self.origin,
+            runs: self.runs.as_slice().into(),
+        };
+        let mut spans = table.unpack();
+        let at = at.min(spans.len());
+        spans.insert(at, span);
+        self.clear();
+        for item in spans {
+            self.push(item);
+        }
+    }
+
+    pub(crate) fn finish(&mut self, in_place: bool) -> (SpanTable, Box<[Checkpoint]>) {
+        self.flush_cur_inline();
+        if self.words == 0 {
+            self.clear();
+            return (SpanTable::default(), Box::default());
+        }
+        let words = if !self.over_1g && self.words < SPANS_UNDER_1G {
+            self.words | SPANS_UNDER_1G
+        } else {
+            self.words
+        };
+        let origin = self.origin;
+        let runs = if in_place {
+            core::mem::take(&mut self.runs).into_boxed_slice()
+        } else {
+            self.runs.as_slice().into()
+        };
+        let index = if in_place {
+            core::mem::take(&mut self.index).into_boxed_slice()
+        } else {
+            self.index.as_slice().into()
+        };
+        self.clear();
+        (
+            SpanTable {
+                words,
+                origin,
+                runs,
+            },
+            index,
+        )
+    }
+
+    pub(crate) fn take_table(&mut self) -> SpanTable {
+        self.flush_cur_inline();
+        let table = SpanTable {
+            words: self.words,
+            origin: self.origin,
+            runs: core::mem::take(&mut self.runs).into_boxed_slice(),
+        };
+        self.clear();
+        table
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_slice(spans: &[Span]) -> Self {
+        let mut out = Self::new();
+        for &span in spans {
+            out.push(span);
+        }
+        out
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unpack(&mut self) -> Vec<Span> {
+        self.take_table().unpack()
     }
 }
 
@@ -235,7 +526,7 @@ impl SpanReader<'_> {
         self.span()
     }
 
-    fn span(&self) -> Span {
+    pub(crate) fn span(&self) -> Span {
         let start = self.table.origin.wrapping_add(self.start);
         Span::new(start, start.wrapping_add(self.length))
     }
@@ -255,7 +546,7 @@ impl SpanReader<'_> {
     }
 
     /// Like `step`, but refuses a run that is empty or longer than `max`.
-    fn step_limited(&mut self, max: usize) -> Option<usize> {
+    pub(crate) fn step_limited(&mut self, max: usize) -> Option<usize> {
         let head = self.read_number()?;
         let count = match head & MANY_WORDS {
             MANY_WORDS => self.read_number()?,
@@ -286,9 +577,28 @@ impl SpanReader<'_> {
     }
 }
 
-/// Seven bits per byte, the lowest first. Nearly all distances and lengths in a function are
-/// small, so a run takes two or three bytes.
-fn write_number(out: &mut SmallVec<[u8; 256]>, mut value: u64) {
+#[inline(always)]
+fn write_varint_buf(buf: &mut [u8], pos: &mut usize, mut value: u64) {
+    if value < 0x80 {
+        buf[*pos] = value as u8;
+        *pos += 1;
+        return;
+    }
+    while value >= 0x80 {
+        buf[*pos] = value as u8 | 0x80;
+        *pos += 1;
+        value >>= 7;
+    }
+    buf[*pos] = value as u8;
+    *pos += 1;
+}
+
+#[inline]
+fn write_varint_vec(out: &mut Vec<u8>, mut value: u64) {
+    if value < 0x80 {
+        out.push(value as u8);
+        return;
+    }
     while value >= 0x80 {
         out.push(value as u8 | 0x80);
         value >>= 7;

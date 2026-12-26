@@ -10,15 +10,17 @@ use core::ops::Range;
 use crate::bigint::BigInt;
 
 use super::arena::{Arena, BufferBytes};
+use super::header::FLAG_INLINE_RESOLVING;
 use super::parts::clip;
 use super::{
-    ArgumentsData, ClosureData, ElementsKind, FLAG_EXOTIC, FLAG_SHARED_ELEMENTS, FLAG_TRACE,
-    FinalizationRegistryData, GeneratorData, Heap, MapData, NativeSlots, ObjHeader, ObjectKind,
-    PromiseData, ProxyData, SetData, StackTraceData, SymbolData, TypedArrayData, UpvalueCell,
-    WeakMapData, WeakRefData, WeakSetData, payload_index,
+    ArgumentsData, ClosureData, ElementsKind, FLAG_EXOTIC, FLAG_INLINE_UPVALS,
+    FLAG_SHARED_ELEMENTS, FLAG_TRACE, FinalizationRegistryData, GeneratorData, Heap, MapData,
+    NativeSlots, ObjHeader, ObjectKind, PromiseData, ProxyData, SetData, StackTraceData,
+    SymbolData, TypedArrayData, UpvalListId, UpvalueCell, WeakMapData, WeakRefData, WeakSetData,
+    payload_index,
 };
 use crate::gc::{FilteredEdges, Work};
-use crate::heap::promise::PROMISE_INLINE_FULFILLED;
+use crate::heap::promise::{PROMISE_SPILLED, trace_inline_promise};
 use crate::shape::DictObject;
 use crate::string::JsStringData;
 use crate::value::{ChunkId, ObjectId, StringId, UpvalId, Value};
@@ -105,6 +107,7 @@ impl Trace for ElementsKind {
 }
 
 impl Trace for Vec<Value> {
+    #[inline]
     fn trace(&self, edges: &mut impl Edges) {
         for &value in self {
             edges.value(value);
@@ -124,20 +127,27 @@ impl Trace for DictObject {
     }
 }
 
-impl Trace for ClosureData {
-    fn trace(&self, edges: &mut impl Edges) {
-        for object in self.env.into_iter().chain(self.home) {
-            edges.value(Value::from_object(object));
-        }
-        for &upvalue in &self.upvalues {
-            edges.upvalue(upvalue);
-        }
+pub(crate) fn trace_closure(
+    upval_lists: &super::upval_slab::UpvalSlab,
+    closure: &ClosureData,
+    edges: &mut impl Edges,
+) {
+    if let Some(env) = closure.env {
+        edges.value(Value::from_object(env));
+    }
+    if let Some(home) = closure.home {
+        edges.value(Value::from_object(home));
+    }
+    for &upvalue in upval_lists.slice(closure.upvalues) {
+        edges.upvalue(upvalue);
     }
 }
 
 impl Trace for UpvalueCell {
     fn trace(&self, edges: &mut impl Edges) {
-        edges.value(self.value);
+        if let Some(value) = self.closed_value() {
+            edges.value(value);
+        }
     }
 }
 
@@ -229,6 +239,7 @@ impl Trace for NativeSlots {
 }
 
 impl Trace for GeneratorData {
+    #[inline]
     fn trace(&self, edges: &mut impl Edges) {
         if let Some(closure) = self.closure {
             edges.value(Value::from_object(closure));
@@ -279,7 +290,6 @@ impl Trace for StackTraceData {
 macro_rules! with_payload_arena {
     ([$($borrow:tt)+] $heap:ident, $header:expr, |$arena:ident| $body:expr, else $other:expr) => {
         match $header.kind {
-            ObjectKind::Closure if $header.payload as u32 != 0 => { let $arena = $($borrow)+ $heap.closures; $body }
             ObjectKind::TypedArray => { let $arena = $($borrow)+ $heap.typed_arrays; $body }
             ObjectKind::Map => { let $arena = $($borrow)+ $heap.maps; $body }
             ObjectKind::Set => { let $arena = $($borrow)+ $heap.sets; $body }
@@ -355,8 +365,10 @@ impl Edges for Through<'_> {
     }
 
     fn upvalue(&mut self, id: UpvalId) {
-        if let Some(cell) = self.heap.upvalues.get_raw(id.raw()) {
-            (self.visit)(cell.value);
+        if let Some(cell) = self.heap.upvalues.get_raw(id.raw())
+            && let Some(value) = cell.closed_value()
+        {
+            (self.visit)(value);
         }
     }
 }
@@ -382,6 +394,13 @@ impl Heap {
             visit(&self.stack_traces, slot, edges);
         }
         let payload = payload_index(header);
+        if header.kind == ObjectKind::Closure
+            && payload != 0
+            && header.flags & FLAG_INLINE_UPVALS == 0
+            && let Some(closure) = self.closures.get_raw(payload)
+        {
+            trace_closure(&self.upval_lists, closure, edges);
+        }
         with_payload_arena!([&] self, header, |arena| visit(arena, payload, edges), else {});
     }
 
@@ -406,16 +425,37 @@ impl Heap {
         {
             edges.value(Value::from_object(owner));
         }
-        if header.kind == ObjectKind::Promise && header.aux_u32 == PROMISE_INLINE_FULFILLED {
-            edges.value(Value::from_bits(header.payload));
+        if header.kind == ObjectKind::Promise && header.aux_u32 != PROMISE_SPILLED {
+            trace_inline_promise(header.aux_u32, header.payload, edges);
+        }
+        if header.kind == ObjectKind::NativeFn
+            && header.flags & FLAG_INLINE_RESOLVING != 0
+            && let Some(promise) = ObjectId::from_raw(header.payload as u32)
+        {
+            edges.value(Value::from_object(promise));
         }
         if header.kind == ObjectKind::RegExp {
             edges.value(Value::from_string(StringId(header.payload as u32)));
         }
-        if header.kind == ObjectKind::Closure
-            && let Some(raw) = core::num::NonZeroU32::new((header.payload >> 32) as u32)
-        {
-            edges.code(ChunkId::new(raw));
+        if header.kind == ObjectKind::AccessorPair {
+            if let Some(get) = ObjectId::from_raw(header.payload as u32) {
+                edges.value(Value::from_object(get));
+            }
+            if let Some(set) = ObjectId::from_raw((header.payload >> 32) as u32) {
+                edges.value(Value::from_object(set));
+            }
+        }
+        if header.kind == ObjectKind::Closure {
+            if let Some(raw) = core::num::NonZeroU32::new((header.payload >> 32) as u32) {
+                edges.code(ChunkId::new(raw));
+            }
+            if header.flags & FLAG_INLINE_UPVALS != 0
+                && let Some(id) = UpvalListId::from_raw(header.payload as u32)
+            {
+                for &upvalue in self.upval_lists.slice(id) {
+                    edges.upvalue(upvalue);
+                }
+            }
         }
     }
 
@@ -424,7 +464,9 @@ impl Heap {
     pub(crate) fn is_plain_inline(header: &ObjHeader) -> bool {
         let inline_kind = header.kind == ObjectKind::Ordinary
             || header.kind == ObjectKind::RegExp
-            || (header.kind == ObjectKind::Promise && header.aux_u32 == PROMISE_INLINE_FULFILLED)
+            || header.kind == ObjectKind::AccessorPair
+            || header.kind == ObjectKind::NativeFn
+            || (header.kind == ObjectKind::Promise && header.aux_u32 != PROMISE_SPILLED)
             || (header.kind == ObjectKind::Closure && header.payload as u32 == 0);
         inline_kind
             && header.elements.is_none()
@@ -463,6 +505,16 @@ impl Heap {
         if let Some(slot) = stack_trace {
             settle(&mut self.stack_traces, slot, &mut edges);
         }
+        if header.kind == ObjectKind::Closure && header.payload as u32 != 0 {
+            if header.flags & FLAG_INLINE_UPVALS != 0 {
+                return false;
+            }
+            if let Some(&closure) = self.closures.settle(payload) {
+                trace_closure(&self.upval_lists, &closure, &mut edges);
+                return true;
+            }
+            return false;
+        }
         with_payload_arena!(
             [&mut] self, header, |arena| settle(arena, payload, &mut edges), else false
         )
@@ -487,6 +539,11 @@ impl Heap {
             self.stack_traces.free_raw(slot);
         }
         if header.kind == ObjectKind::Closure {
+            if header.flags & FLAG_INLINE_UPVALS != 0
+                && let Some(id) = UpvalListId::from_raw(header.payload as u32)
+            {
+                self.upval_lists.free(id);
+            }
             return;
         }
         let payload = payload_index(header);
@@ -510,11 +567,48 @@ impl Heap {
         self.stack_trace_objects.get(&id).copied()
     }
 
+    /// Writes any buffered capture-free legacy RegExp match into its realm's state array.
+    /// Must run before GC scanning and before any read or conflicting write of legacy statics.
+    #[inline(always)]
+    pub(crate) fn flush_regexp_legacy(&mut self) {
+        if self.regexp_lookups.legacy_pending.elements.is_some() {
+            self.flush_regexp_legacy_slow();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_regexp_legacy_slow(&mut self) {
+        let Some(elements) = self.regexp_lookups.legacy_pending.elements.take() else {
+            return;
+        };
+        let pending = self.regexp_lookups.legacy_pending;
+        let Some(mut kind) = self.elements.get_mut_same_bytes(elements) else {
+            return;
+        };
+        let ElementsKind::PackedValues(slots) = &mut *kind else {
+            return;
+        };
+        let Some(slots) = slots.get_mut(..7) else {
+            return;
+        };
+        let input = Value::from_string(pending.input);
+        slots[0] = input;
+        slots[1] = input;
+        slots[2] = Value::ZERO;
+        slots[3] = Value::from_i32(pending.start as i32);
+        slots[4] = Value::from_i32(pending.end as i32);
+        slots[5] = Value::ZERO;
+        slots[6] = Value::ZERO;
+    }
+
     /// Passes on what was written since the last collection, and returns the objects among it.
     /// The pattern names every field, so a new arena does not compile until it is added here.
     pub(crate) fn begin_collection(&mut self, work: &mut Work) -> Vec<ObjectId> {
+        self.flush_regexp_legacy();
         let room = self.marks.next_growth(self.cells.len());
         self.make_room_below_table(room);
+        self.ensure_arena_room();
         let full = work.full;
         let Self {
             cells,
@@ -551,7 +645,7 @@ impl Heap {
             allocs_since_gc: _,
             key_strings: _,
             shapes: _,
-            spare_lists: _,
+            upval_lists,
             regexp_lookups: _,
             stack_trace_objects: _,
             external: _,
@@ -577,7 +671,9 @@ impl Heap {
             revisit(bigints, full, &mut edges);
             revisit_large(&mut elements.slots, full, &mut edges);
             revisit_large(dicts, full, &mut edges);
-            revisit(closures, full, &mut edges);
+            closures.begin_collection(full, |_, closure| {
+                trace_closure(upval_lists, closure, &mut edges)
+            });
             revisit(upvalues, full, &mut edges);
             array_buffers.begin_collection();
             revisit(typed_arrays, full, &mut edges);
@@ -608,6 +704,7 @@ impl Heap {
 
     /// Whether the collection that is running, or else the last one, has reached `value`.
     /// Values that are never freed always count as reached.
+    #[inline]
     pub(crate) fn is_settled(&self, value: Value) -> bool {
         if let Some(id) = value.as_object() {
             return self.marks.contains(id.raw());
@@ -648,7 +745,13 @@ impl Heap {
         clean(&self.symbols, edges);
         clean_parts(&self.elements.slots, edges);
         clean_parts(&self.dicts, edges);
-        clean(&self.closures, edges);
+        for (_, closure) in self
+            .closures
+            .iter_live()
+            .filter(|&(raw, _)| self.closures.is_clean(raw))
+        {
+            trace_closure(&self.upval_lists, closure, edges);
+        }
         clean(&self.upvalues, edges);
         clean(&self.typed_arrays, edges);
         clean_parts(&self.maps, edges);
@@ -671,10 +774,18 @@ impl Heap {
         let elements = header.elements.map(|elements| elements.raw());
         let dict = self.dict_of(header).map(|dict| dict.raw());
         let payload = Some(payload_index(header));
+        let payload_known = if header.kind == ObjectKind::Closure
+            && header.payload as u32 != 0
+            && header.flags & FLAG_INLINE_UPVALS == 0
+        {
+            known(&self.closures, payload)
+        } else {
+            with_payload_arena!([&] self, header, |arena| known(arena, payload), else true)
+        };
         known(&self.elements.slots, elements)
             && known(&self.dicts, dict)
             && known(&self.stack_traces, self.stack_trace_of(id, header))
-            && with_payload_arena!([&] self, header, |arena| known(arena, payload), else true)
+            && payload_known
     }
 
     /// Whether `value` still exists. Its id can only be trusted right after a collection, as it

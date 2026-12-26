@@ -20,6 +20,7 @@ use crate::vm::{
     NativeFn, Vm, bound_function, closure_payload, encode_ext, get_property, is_bound_value,
     object_with, unwind_bound_chain,
 };
+use smallvec::SmallVec;
 
 mod instance_of;
 pub(crate) use instance_of::instance_of_operator;
@@ -44,12 +45,14 @@ pub(crate) const BOUND_CELLS: usize = 2;
 // Header flag on `ObjectKind::Closure` marking bound functions so calls skip chunk entry
 // checks. Bit 11 is free on closures and only used as a view flag on typed arrays.
 pub(crate) const FLAG_BOUND: u16 = 1 << 11;
+/// Set beside `FLAG_BOUND` when the function carries arguments, so a call skips one relay.
+/// Shares bit 15 with `FLAG_DYNAMIC_CTOR`: test `FLAG_BOUND` before reading either on closures.
+pub(crate) const FLAG_BOUND_ARGS: u16 = 1 << 15;
 
 fn source_slot_atom(vm: &mut Vm) -> Atom {
     let raw = vm.atoms.intern(SOURCE_SLOT);
     Atom::from_symbol(crate::value::SymbolId(raw.0 | PRIVATE_SYMBOL_BIT))
 }
-
 /// Records the exact source text shown by `Function.prototype.toString`.
 pub(crate) fn set_function_source(
     vm: &mut Vm,
@@ -75,17 +78,10 @@ pub(crate) fn set_function_source(
         )
     });
 }
-
 /// The code of `id` when it is a closure, also when its code is not resident.
 pub(crate) fn closure_chunk_of(vm: &Vm, id: ObjectId) -> Option<ChunkId> {
     crate::vm::upvalue::closure_chunk_of_id(vm, id)
 }
-
-fn closure_body(vm: &Vm, value: Value) -> Option<&ChunkBody> {
-    let chunk = closure_chunk_of(vm, value.as_object()?)?;
-    vm.chunks.get(chunk)?.as_resident()
-}
-
 fn bound_target(vm: &Vm, value: Value) -> Option<Value> {
     let id = value.as_object()?;
     let header = vm.heap.header(id);
@@ -96,56 +92,82 @@ fn bound_target(vm: &Vm, value: Value) -> Option<Value> {
     data.env.map(Value::from_object)
 }
 
-fn push_source_escape(out: &mut String, unit: u16) {
+fn push_source_escape(out: &mut Vec<u8>, unit: u16) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    out.push('\\');
-    out.push('u');
+    out.extend_from_slice(b"\\u");
     for shift in (0..4u32).rev() {
         let nibble = ((u32::from(unit) >> (shift * 4)) & 0xF) as usize;
-        out.push(char::from(HEX[nibble]));
+        out.push(HEX[nibble]);
     }
 }
 
-fn function_source_text(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<String> {
+fn push_function_source_arg(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+    out: &mut Vec<u8>,
+) -> R<()> {
     let id = to_str(vm, host, value)?;
+    if let Some(ascii) = vm.heap.strings.ascii_text(id) {
+        out.extend_from_slice(ascii.as_bytes());
+        return Ok(());
+    }
     if vm.heap.strings.is_ascii(id) {
-        return Ok(vm.heap.strings.to_rust_string_lossy(id));
+        let start = out.len();
+        if vm.heap.strings.push_latin1_into(id, out) {
+            return Ok(());
+        }
+        out.truncate(start);
     }
     let (source, has_surrogates) = crate::parser::string_source(&vm.heap.strings, id);
     if !has_surrogates {
-        return Ok(source);
+        out.extend_from_slice(source.as_bytes());
+        return Ok(());
     }
-    let mut escaped = String::with_capacity(source.len() + 12);
     for ch in source.chars() {
         if let Some(unit) = crate::parser::surrogate_placeholder_unit(ch) {
-            push_source_escape(&mut escaped, unit);
+            push_source_escape(out, unit);
         } else {
-            escaped.push(ch);
+            out.extend_from_slice(ch.encode_utf8(&mut [0u8; 4]).as_bytes());
         }
     }
-    Ok(escaped)
+    Ok(())
 }
 
-fn function_ctor_parts(
+fn build_function_source(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     args: &[Value],
-) -> R<(String, String)> {
-    let mut params = String::new();
-    let mut body = String::new();
+) -> R<(String, u32)> {
+    let sum_lens: usize = args
+        .iter()
+        .filter_map(|v| v.as_string())
+        .map(|id| vm.heap.strings.len(id) as usize)
+        .sum();
+    let commas = args.len().saturating_sub(2);
+    let mut out = Vec::with_capacity(sum_lens.saturating_add(commas).saturating_add(19));
+    out.extend_from_slice(b"(function (");
     let count = args.len();
-    for (index, &value) in args.iter().enumerate() {
-        let text = function_source_text(vm, host, value)?;
-        if index + 1 == count {
-            body = text;
-        } else {
-            if index > 0 {
-                params.push(',');
-            }
-            params.push_str(&text);
+    for (index, &value) in args.iter().take(count.saturating_sub(1)).enumerate() {
+        if index > 0 {
+            out.push(b',');
         }
+        push_function_source_arg(vm, host, value, &mut out)?;
     }
-    Ok((params, body))
+    let body_open = u32::try_from(out.len() + 3).map_err(|_| {
+        err(
+            ErrorKind::SyntaxError,
+            "Source exceeds maximum parser input size",
+        )
+    })?;
+    out.extend_from_slice(b"\n) {\n");
+    if let Some(&body) = args.last() {
+        push_function_source_arg(vm, host, body, &mut out)?;
+    }
+    out.extend_from_slice(b"\n})");
+    let out = String::from_utf8(out)
+        .map_err(|_| err(ErrorKind::InternalError, "invalid function source text"))?;
+    Ok((out, body_open))
 }
 
 /// Compiles a parsed `new Function` body directly, keeping the 4 KB lazy deferral threshold.
@@ -170,7 +192,7 @@ fn compile_dynamic_function(
         &mut vm.atoms,
         &mut vm.chunks,
     )?;
-    drop(program);
+    vm.chunks.return_ast_arena(program.arena);
     vm.chunks.add_source(first, source);
     let bytes = vm.chunks.page_bytes();
     vm.heap.external.set_code_bytes(bytes);
@@ -182,7 +204,7 @@ fn alloc_dynamic_closure(vm: &mut Vm, chunk: ChunkId) -> Value {
     header.proto = vm.intrinsics.function_proto;
     header.flags |= FLAG_CALLABLE;
     header.payload = closure_payload(0, Some(chunk));
-    Value::from_object(vm.rooted_alloc_object(SlabClass::Class2, header))
+    Value::from_object(vm.rooted_alloc_object(SlabClass::Class0, header))
 }
 
 #[optimize(size)]
@@ -196,31 +218,47 @@ fn function_ctor(
         for &value in args {
             vm.root_temp(value);
         }
-        let (params, body) = function_ctor_parts(vm, host, args)?;
-        vm.collect_if_due(host, params.len().saturating_add(body.len()));
+        let (raw_source, body_open) = build_function_source(vm, host, args)?;
+        vm.collect_if_due(host, raw_source.len());
         // Omit the name from the wrapper so the body never sees an inner `anonymous` binding.
         // `anonymous_source` and `inferred_name` supply `toString` and `name` lazily instead.
-        let source = crate::compiler::bytecode::source_text_from_string(format!(
-            "(function ({params}\n) {{\n{body}\n}})"
-        ));
-        let body_open = params
-            .len()
-            .checked_add(14)
-            .and_then(|offset| u32::try_from(offset).ok())
-            .ok_or_else(|| {
-                err(
-                    ErrorKind::SyntaxError,
-                    "Source exceeds maximum parser input size",
-                )
-            })?;
-        let (program, fn_id) =
-            crate::parser::parse_dynamic_function(&source, &mut vm.atoms, vm.proposals, body_open)?;
+        let source = crate::compiler::bytecode::source_text_from_string(raw_source);
+        let lazy = vm.lazy_enabled
+            && !vm.installing_builtins
+            && source.len() >= crate::compiler::lazy_store::MIN_LAZY_EVAL_SOURCE;
+        let (arena, mut lazy_refs) = if lazy {
+            vm.chunks.take_parser_scratch(source.len())
+        } else {
+            (vm.chunks.take_ast_arena(source.len()), None)
+        };
+        let parsed = crate::parser::parse_dynamic_function_with_scratch(
+            &source,
+            &mut vm.atoms,
+            vm.proposals,
+            body_open,
+            !lazy,
+            arena,
+            &mut lazy_refs,
+        );
+        if lazy {
+            vm.chunks.return_lazy_refs(lazy_refs);
+        }
+        let (program, fn_id) = parsed?;
         let chunk = compile_dynamic_function(vm, program, fn_id, &source)?;
-        let anonymous = vm.atoms.intern("anonymous");
+        let anonymous = vm.atoms.known_or_intern(Atom::ANONYMOUS, "anonymous");
+        vm.chunks.set_anonymous_source(chunk);
         if let Some(entry) = vm.chunks.get_mut(chunk) {
-            entry.anonymous_source = true;
-            if let Some(body) = entry.as_resident_mut() {
-                body.inferred_name = anonymous;
+            match &mut entry.storage {
+                crate::compiler::bytecode::ChunkStorage::Resident(body) => {
+                    body.inferred_name = anonymous;
+                }
+                crate::compiler::bytecode::ChunkStorage::Lazy(id) => {
+                    if let Some(lazy) = vm.lazy_store.entry_mut(*id) {
+                        lazy.set_inferred_name(anonymous);
+                    }
+                }
+                crate::compiler::bytecode::ChunkStorage::Swapped(_)
+                | crate::compiler::bytecode::ChunkStorage::Freed(_) => {}
             }
         }
         Ok(alloc_dynamic_closure(vm, chunk))
@@ -237,7 +275,9 @@ fn coerce_this_argument(
         return Ok(this_arg);
     };
     if vm.heap.kind_of(id) != ObjectKind::Closure
-        || closure_body(vm, callee).is_some_and(|body| body.flags.has(ChunkFlags::STRICT))
+        || closure_chunk_of(vm, id)
+            .and_then(|c| vm.chunk_flags(c))
+            .is_some_and(|f| f.has(ChunkFlags::STRICT))
     {
         return Ok(this_arg);
     }
@@ -430,11 +470,8 @@ fn install_bound_template(vm: &mut Vm) -> R<Value> {
         let mut header = ObjHeader::new(ObjectKind::Closure);
         header.flags |= CLOSURE_META_FLAG | FLAG_BOUND;
         let object = vm.rooted_alloc_object(SlabClass::Class1, header);
-        let upvalues = [helper, Value::UNDEFINED, Value::NULL]
-            .map(|value| closed_cell(vm, value))
-            .into_iter()
-            .collect();
-        set_bound_data(vm, object, chunk, (None, None), upvalues);
+        let upvalues = [helper, Value::UNDEFINED, Value::NULL].map(|value| closed_cell(vm, value));
+        set_bound_data(vm, object, chunk, (None, None), &upvalues);
         Ok(Value::from_object(object))
     })?;
     vm.native_objects.push(template);
@@ -442,14 +479,14 @@ fn install_bound_template(vm: &mut Vm) -> R<Value> {
 }
 
 fn closed_cell(vm: &mut Vm, value: Value) -> UpvalId {
-    vm.heap.alloc_upvalue(UpvalueCell { value, open: false })
+    vm.heap.alloc_upvalue(UpvalueCell::closed(value))
 }
 
 fn bound_template_parts(vm: &Vm) -> Option<(ChunkId, UpvalId, UpvalId, UpvalId)> {
     let template = vm.intrinsics.bound_template?;
     let header = vm.heap.header(template);
     let data = vm.heap.closures.get_raw(header.payload as u32)?;
-    let &[helper, undef, null] = data.upvalues.as_slice() else {
+    let &[helper, undef, null] = vm.heap.upval_lists.slice(data.upvalues) else {
         return None;
     };
     Some((
@@ -478,18 +515,27 @@ fn bound_this_cell(
     (home, cell)
 }
 
+#[inline(always)]
 fn set_bound_data(
     vm: &mut Vm,
     object: ObjectId,
     chunk: ChunkId,
     (env, home): (Option<ObjectId>, Option<ObjectId>),
-    upvalues: Vec<UpvalId>,
+    upvalues: &[UpvalId],
 ) {
-    let index = vm.heap.alloc_closure(ClosureData {
+    let upvalues = vm.heap.upval_lists.alloc_slice(upvalues);
+    let data = ClosureData {
         env,
         upvalues,
         home,
-    });
+    };
+    #[cfg(not(feature = "gc_zeal"))]
+    let index = match vm.heap.closures.alloc_free_zero_bytes(|| data) {
+        Some(raw) => raw,
+        None => vm.heap.alloc_closure(data),
+    };
+    #[cfg(feature = "gc_zeal")]
+    let index = vm.heap.alloc_closure(data);
     vm.heap
         .set_payload(object, closure_payload(index, Some(chunk)));
 }
@@ -510,15 +556,17 @@ fn alloc_bound_closure(
     let mut header = ObjHeader::new(ObjectKind::Closure);
     header.proto = proto;
     header.flags |= FLAG_CALLABLE | FLAG_BOUND;
+    if !args.is_empty() {
+        header.flags |= FLAG_BOUND_ARGS;
+    }
     let object = match meta {
         None => {
             let target_len = target
                 .as_object()
                 .and_then(|id| closure_chunk_of(vm, id))
-                .and_then(|chunk| vm.chunks.get(chunk))
-                .map_or(0, |entry| usize::from(entry.length()));
+                .map_or(0, |chunk| usize::from(vm.chunk_length(chunk)));
             header.aux_u32 = target_len.saturating_sub(args.len()) as u32;
-            vm.rooted_alloc_object(SlabClass::Class1, header)
+            vm.rooted_alloc_object(SlabClass::Class0, header)
         }
         Some([length, name]) => {
             header.flags |= CLOSURE_META_FLAG;
@@ -527,14 +575,14 @@ fn alloc_bound_closure(
         }
     };
     // Nothing can collect from here on, as a collection would free cells without a closure.
-    let mut upvalues = vm.heap.spare_lists.take(BOUND_CELLS + args.len());
+    let mut upvalues = SmallVec::<[UpvalId; 5]>::new();
     let (home, this_cell) = bound_this_cell(vm, this, undef, null);
     upvalues.push(helper);
     upvalues.push(this_cell);
     for &value in args {
         upvalues.push(closed_cell(vm, value));
     }
-    set_bound_data(vm, object, chunk, (target.as_object(), home), upvalues);
+    set_bound_data(vm, object, chunk, (target.as_object(), home), &upvalues);
     Ok(Value::from_object(object))
 }
 
@@ -561,13 +609,13 @@ pub(crate) fn bind_plain_closure(
         return Value::EMPTY;
     }
     let target_chunk = crate::vm::upvalue::closure_chunk(target_header);
-    let Some(target_entry) = target_chunk.and_then(|chunk| vm.chunks.get(chunk)) else {
+    let Some(target_chunk) = target_chunk else {
         return Value::EMPTY;
     };
-    if target_entry.flags().is_none() {
+    if vm.chunk_flags(target_chunk).is_none() {
         return Value::EMPTY;
     }
-    let target_len = usize::from(target_entry.length());
+    let target_len = usize::from(vm.chunk_length(target_chunk));
     let Some((chunk, helper, undef, null)) = bound_template_parts(vm) else {
         return Value::EMPTY;
     };
@@ -575,27 +623,62 @@ pub(crate) fn bind_plain_closure(
     let mut header = ObjHeader::new(ObjectKind::Closure);
     header.proto = target_header.proto;
     header.flags |= FLAG_CALLABLE | FLAG_BOUND;
+    if bound_count > 0 {
+        header.flags |= FLAG_BOUND_ARGS;
+    }
     header.aux_u32 = target_len.saturating_sub(bound_count) as u32;
-    let object = vm.rooted_alloc_object(SlabClass::Class1, header);
-    let mut upvalues = vm.heap.spare_lists.take(BOUND_CELLS + bound_count);
+    let object = vm.rooted_alloc_object(SlabClass::Class0, header);
     let (home, this_cell) = bound_this_cell(vm, this_arg, undef, null);
+    match bound_count {
+        0 => set_bound_data(
+            vm,
+            object,
+            chunk,
+            (Some(target_id), home),
+            &[helper, this_cell],
+        ),
+        1 => {
+            let arg0 = closed_cell(vm, first_bound);
+            set_bound_data(
+                vm,
+                object,
+                chunk,
+                (Some(target_id), home),
+                &[helper, this_cell, arg0],
+            );
+        }
+        _ => bind_plain_many(
+            vm,
+            object,
+            chunk,
+            (target_id, home),
+            (helper, this_cell, first_bound),
+            (window + 4, bound_count - 1),
+        ),
+    }
+    Value::from_object(object)
+}
+
+#[cold]
+#[inline(never)]
+fn bind_plain_many(
+    vm: &mut Vm,
+    object: ObjectId,
+    chunk: ChunkId,
+    (target_id, home): (ObjectId, Option<ObjectId>),
+    (helper, this_cell, first_bound): (UpvalId, UpvalId, Value),
+    (start, count): (usize, usize),
+) {
+    let mut upvalues = SmallVec::<[UpvalId; 5]>::new();
     upvalues.push(helper);
     upvalues.push(this_cell);
-    match bound_count {
-        0 => {}
-        1 => upvalues.push(closed_cell(vm, first_bound)),
-        _ => {
-            upvalues.push(closed_cell(vm, first_bound));
-            let start = window + 4;
-            let end = start + (bound_count - 1);
-            for slot in start..end {
-                let value = vm.regs.get(slot).copied().unwrap_or_default();
-                upvalues.push(closed_cell(vm, value));
-            }
-        }
+    upvalues.push(closed_cell(vm, first_bound));
+    let end = start + count;
+    for slot in start..end {
+        let value = vm.regs.get(slot).copied().unwrap_or_default();
+        upvalues.push(closed_cell(vm, value));
     }
-    set_bound_data(vm, object, chunk, (Some(target_id), home), upvalues);
-    Value::from_object(object)
+    set_bound_data(vm, object, chunk, (Some(target_id), home), &upvalues);
 }
 
 /// Reads a plain property that a function has itself, which is where `length` and `name` are
@@ -650,7 +733,10 @@ fn has_initial_meta(vm: &Vm, target: Value) -> bool {
     let untouched = header.kind == ObjectKind::Closure
         && header.flags & CLOSURE_META_FLAG == 0
         && header.shape == ShapeId::EMPTY;
-    untouched && closure_body(vm, target).is_some_and(|body| body.flags.0 & BOUND_CHUNK_FLAG == 0)
+    untouched
+        && closure_chunk_of(vm, id)
+            .and_then(|c| vm.chunk_flags(c))
+            .is_some_and(|f| f.0 & BOUND_CHUNK_FLAG == 0)
 }
 
 /// Returns `name` with the prefix of bound functions. Both parts are strings that already
@@ -748,30 +834,26 @@ fn function_to_string(
         return Ok(source);
     }
     let header = vm.heap.header(id);
-    if header.kind == ObjectKind::Closure {
-        let entry =
-            crate::vm::upvalue::closure_chunk(header).and_then(|chunk| vm.chunks.get(chunk));
-        if let Some(entry) = entry
-            && let Some(text) = entry.source_text()
+    if header.kind == ObjectKind::Closure
+        && let Some(chunk) = crate::vm::upvalue::closure_chunk(header)
+        && let Some(text) = vm.chunks.source_text(&vm.lazy_store, chunk)
+    {
+        if vm.chunks.is_anonymous_source(chunk)
+            && let Some(rest) = text.strip_prefix("function ")
         {
-            if entry.anonymous_source
-                && let Some(rest) = text.strip_prefix("function ")
-            {
-                let formatted = format!("function anonymous{rest}");
-                return Ok(sval(vm, &formatted));
-            }
-            let id = if text.is_ascii() {
-                vm.heap.strings.intern_latin1(text.as_bytes())
-            } else {
-                vm.heap.strings.intern_str(text)
-            };
-            return Ok(Value::from_string(id));
+            let formatted = format!("function anonymous{rest}");
+            return Ok(sval(vm, &formatted));
         }
+        let id = if text.is_ascii() {
+            vm.heap.strings.intern_latin1(text.as_bytes())
+        } else {
+            vm.heap.strings.intern_str(text)
+        };
+        return Ok(Value::from_string(id));
     }
     let name = match header.kind {
         ObjectKind::Closure => crate::vm::upvalue::closure_chunk(header)
-            .and_then(|chunk| vm.chunks.get(chunk))
-            .map(|entry| vm.atoms.resolve(entry.name()).unwrap_or(""))
+            .and_then(|chunk| vm.atoms.resolve(vm.chunk_name(chunk)))
             .unwrap_or(""),
         ObjectKind::NativeFn => vm
             .natives

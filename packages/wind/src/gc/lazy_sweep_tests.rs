@@ -9,7 +9,7 @@ use crate::value::{ObjectId, Value};
 use crate::{DefaultHost, Engine};
 
 fn object(heap: &mut Heap) -> ObjectId {
-    heap.alloc_object(SlabClass::Class3, ObjHeader::new(ObjectKind::Ordinary))
+    heap.alloc_object(SlabClass::Class4, ObjHeader::new(ObjectKind::Ordinary))
 }
 
 fn keep_objects(heap: &mut Heap, count: usize) {
@@ -177,7 +177,7 @@ fn host_wrappers_fall_back_to_eager_sweep_even_on_large_heaps() {
     waste_objects(&mut heap, 190_000);
     let mut header = ObjHeader::new(ObjectKind::Host);
     header.payload = u64::from(HostHandle::new(42).raw());
-    heap.alloc_object(SlabClass::Class3, header);
+    heap.alloc_object(SlabClass::Class4, header);
     heap.external.add_wrapper();
     let mut host = RecordingHost(Vec::new());
     collect_due(&mut heap, &[], &mut host);
@@ -196,7 +196,7 @@ fn lazy_sweep_invalidates_own_keys_and_split_cache_and_frees_shared_elements_onc
         for _ in 0..190_000 {
             let id = vm
                 .heap
-                .alloc_object(SlabClass::Class3, ObjHeader::new(ObjectKind::Ordinary));
+                .alloc_object(SlabClass::Class4, ObjHeader::new(ObjectKind::Ordinary));
             vm.heap.roots.push(Value::from_object(id));
         }
         vm.collect_young(&mut DefaultHost);
@@ -271,7 +271,7 @@ fn regexp_string_id_cache_invalidates_across_lazy_sweep() {
         for _ in 0..190_000 {
             let id = vm
                 .heap
-                .alloc_object(SlabClass::Class3, ObjHeader::new(ObjectKind::Ordinary));
+                .alloc_object(SlabClass::Class4, ObjHeader::new(ObjectKind::Ordinary));
             vm.heap.roots.push(Value::from_object(id));
         }
         for _ in 0..40_000 {
@@ -311,7 +311,7 @@ fn detach_array_buffer_mid_lazy_sweep_skips_dead_unswept_dataview() {
         for _ in 0..190_000 {
             let id = vm
                 .heap
-                .alloc_object(SlabClass::Class3, ObjHeader::new(ObjectKind::Ordinary));
+                .alloc_object(SlabClass::Class4, ObjHeader::new(ObjectKind::Ordinary));
             vm.heap.roots.push(Value::from_object(id));
         }
         vm.collect_young(&mut DefaultHost);
@@ -345,7 +345,7 @@ fn array_buffer_pace_excludes_buffers_from_room_and_tracks_freed_buffers() {
         for _ in 0..190_000 {
             let id = vm
                 .heap
-                .alloc_object(SlabClass::Class3, ObjHeader::new(ObjectKind::Ordinary));
+                .alloc_object(SlabClass::Class4, ObjHeader::new(ObjectKind::Ordinary));
             vm.heap.roots.push(Value::from_object(id));
         }
         vm.collect_young(&mut DefaultHost);

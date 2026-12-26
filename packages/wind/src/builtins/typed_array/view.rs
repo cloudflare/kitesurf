@@ -30,7 +30,7 @@ pub(super) const VIEW_KIND: u8 = u8::MAX;
 /// Sits above `TYPED_FLOAT64` (`8`) so `typed_get_fast` and `typed_set_fast` ignore it.
 pub(crate) const FAST_DATA_VIEW: u32 = 0xF;
 /// NativeFn payload tag prefix for the twelve TypedArray constructors.
-pub(super) const TAG_TA: u64 = 0x100;
+pub(crate) const TAG_TA: u64 = 0x100;
 /// NativeFn payload tag for the ArrayBuffer constructor.
 pub(super) const TAG_AB: u64 = 0x201;
 /// NativeFn payload tag for the SharedArrayBuffer constructor.
@@ -38,10 +38,10 @@ pub(super) const TAG_SAB: u64 = 0x202;
 /// NativeFn payload tag for the DataView constructor.
 pub(super) const TAG_DV: u64 = 0x203;
 
-pub(super) const AB_RESIZABLE: u16 = 1 << 8;
-pub(super) const AB_SHARED: u16 = 1 << 9;
-pub(super) const AB_GROWABLE: u16 = 1 << 10;
-pub(super) const VIEW_TRACKING: u16 = 1 << 11;
+pub(crate) const AB_RESIZABLE: u16 = 1 << 8;
+pub(crate) const AB_SHARED: u16 = 1 << 9;
+pub(crate) const AB_GROWABLE: u16 = 1 << 10;
+pub(crate) const VIEW_TRACKING: u16 = 1 << 11;
 pub(crate) const VIEW_OOB: u16 = 1 << 12;
 const AB_IMMUTABLE: u16 = 1 << 13;
 
@@ -229,7 +229,7 @@ pub(crate) fn pack_typed_payload(
         && data != 0
         && data < (1 << 28)
         && buf_header.flags & blocked == 0
-        && vm.heap.external.buffer(data).is_none()
+        && (!vm.heap.external.has_host_objects() || vm.heap.external.buffer(data).is_none())
         && vm.heap.array_buffers.get_raw(data).is_some_and(|buffer| {
             !buffer.is_detached()
                 && expected_bytes.is_none_or(|expected| buffer.len() as u64 == expected)
@@ -309,6 +309,9 @@ pub(super) fn ctor_id(vm: &Vm, this: Value, expected: u64) -> R<ObjectId> {
 /// Reads the `prototype` property of a constructor.
 pub(super) fn ctor_proto(vm: &mut Vm, host: HostRef<'_>, ctor: ObjectId) -> R<ObjectId> {
     let atom = crate::atom::Atom::PROTOTYPE;
+    if let Some(own) = crate::vm::fast_prototype(vm, ctor, atom) {
+        return own.ok_or(te("bad constructor prototype"));
+    }
     let value = get_property(vm, host, Value::from_object(ctor), atom)?;
     value.as_object().ok_or(te("bad constructor prototype"))
 }
@@ -393,13 +396,25 @@ pub(super) fn require_ctor_context(
     Err(te("constructor requires new"))
 }
 
+#[inline]
 pub(super) fn resolve_dv(vm: &Vm, this: Value) -> R<(ObjectId, TypedArrayData, bool)> {
-    let (view, _, flags) = typed_parts(vm, this)?;
+    let bad = || te("DataView method receiver is invalid");
+    let id = this
+        .as_object()
+        .filter(|&id| vm.heap.kind_of(id) == ObjectKind::TypedArray)
+        .ok_or_else(bad)?;
+    let header = vm.heap.header(id);
+    let view = vm
+        .heap
+        .typed_arrays
+        .get_raw(header.payload as u32)
+        .copied()
+        .ok_or_else(bad)?;
     if view.kind != VIEW_KIND {
-        return Err(te("DataView method receiver is invalid"));
+        return Err(bad());
     }
     let buf = view.buffer.ok_or_else(|| te("invalid DataView"))?;
-    Ok((buf, view, flags & VIEW_TRACKING != 0))
+    Ok((buf, view, header.flags & VIEW_TRACKING != 0))
 }
 /// Checks a DataView's backing buffer and returns its current bounds.
 pub(super) fn dv_bounds(
@@ -412,7 +427,11 @@ pub(super) fn dv_bounds(
     if data.is_detached() {
         return Err(te("detached ArrayBuffer"));
     }
-    let total = buffer_byte_len(vm, buf);
+    let total = if vm.heap.external.has_host_objects() {
+        buffer_byte_len(vm, buf)
+    } else {
+        data.len()
+    };
     let offset = view.byte_offset as usize;
     if tracking {
         let Some(remaining) = total.checked_sub(offset) else {
@@ -483,6 +502,11 @@ pub(super) fn to_index(vm: &mut Vm, host: HostRef<'_>, value: Value) -> R<u32> {
 }
 /// Converts a TypedArray constructor length argument, reporting V8's message on failure.
 pub(super) fn to_typed_array_length(vm: &mut Vm, host: HostRef<'_>, value: Value) -> R<u32> {
+    if let Some(length) = value.as_i32()
+        && length >= 0
+    {
+        return Ok(length as u32);
+    }
     let trunc = to_trunc(vm, host, value)?;
     if trunc < 0.0 || trunc > f64::from(u32::MAX) {
         return Err(invalid_ta_length(vm, value));
@@ -586,6 +610,9 @@ pub(super) fn value_to_element(
             return Ok(bigint_element(kind, &big));
         }
         return Err(te("cannot convert value to BigInt"));
+    }
+    if let Some(number) = value.as_f64() {
+        return Ok(TypedElement::Number(number));
     }
     Ok(TypedElement::Number(to_num(vm, host, value)?))
 }
@@ -726,7 +753,16 @@ pub(super) fn ta_checked(vm: &Vm, this: Value) -> R<ResolvedView> {
         return Err(te("TypedArray view is out of bounds"));
     }
     if external_buffer_handle(vm, parts.buf).is_none() {
-        ops::checked_view(data, &parts.view)?;
+        let size = parts.kind.elem_size() as usize;
+        let byte_length = (parts.view.length as usize)
+            .checked_mul(size)
+            .ok_or_else(|| te("TypedArray view is out of bounds"))?;
+        let end = (parts.view.byte_offset as usize)
+            .checked_add(byte_length)
+            .ok_or_else(|| te("TypedArray view is out of bounds"))?;
+        if end > data.len() {
+            return Err(te("TypedArray view is out of bounds"));
+        }
     }
     Ok(parts)
 }
@@ -862,11 +898,20 @@ pub(super) fn ta_slice(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Valu
 pub(super) fn ta_fill(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
     let parts = ta_checked_write(vm, this)?;
     let len = parts.view.length;
-    let element = value_to_element(vm, host, parts.kind, arg(args, 0))?;
-    let start = norm_rel(vm, host, arg(args, 1), len, 0)?;
-    let end = norm_rel(vm, host, arg(args, 2), len, len)?;
-    let current = ta_checked_write(vm, this)?;
-    let end = end.min(current.view.length);
+    let value_arg = arg(args, 0);
+    let start_arg = arg(args, 1);
+    let end_arg = arg(args, 2);
+    let may_run_code = value_arg.is_object() || start_arg.is_object() || end_arg.is_object();
+    let element = value_to_element(vm, host, parts.kind, value_arg)?;
+    let start = norm_rel(vm, host, start_arg, len, 0)?;
+    let end = norm_rel(vm, host, end_arg, len, len)?;
+    let (current, end) = if may_run_code {
+        let current = ta_checked_write(vm, this)?;
+        let end = end.min(current.view.length);
+        (current, end)
+    } else {
+        (parts, end.min(len))
+    };
     if start >= end {
         return Ok(this);
     }

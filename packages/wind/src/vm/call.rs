@@ -16,12 +16,11 @@ mod known;
 mod spread;
 mod super_call;
 mod trap;
-pub(crate) use cache::CallCache;
+pub(crate) use cache::{CallCache, PairPtr};
 use smallvec::SmallVec;
 use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
 use crate::compiler::bytecode::{
-    CALL_ITERATOR_METHOD, Chunk, ChunkBody, ChunkFlags, Entry, Opcode, decode_a, decode_c,
-    decode_op,
+    CALL_ITERATOR_METHOD, ChunkBody, ChunkFlags, Entry, Opcode, decode_a, decode_c, decode_op,
 };
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_CALLABLE, FLAG_CTOR, ObjectKind, ObjHeader};
@@ -35,7 +34,8 @@ use super::indexed_ops::Ran;
 use super::packed::Packed;
 use super::{CallOutcome, OpResult, Vm, call_text, exception, ic, known_error, property};
 use native::Native;
-pub(super) use native::is_string_replace;
+pub(super) use native::{SHORTCUT_DIRECT, SHORTCUT_MAP, is_string_replace};
+pub(super) use native::shortcut_id_of as native_shortcut_id;
 use start::{find, push};
 const ERR_NATIVE_MISSING: &str = "native function is missing";
 pub(crate) const ERR_MAX_STACK: &str = "Maximum call stack size exceeded";
@@ -71,12 +71,10 @@ pub(crate) fn fast_prototype(
 }
 pub(super) fn closure_flags(vm: &Vm, header: ObjHeader) -> Option<ChunkFlags> {
     let chunk = crate::vm::upvalue::closure_chunk(header)?;
-    vm.chunks.get(chunk)?.flags()
+    vm.chunk_flags(chunk)
 }
 pub(super) fn chunk_is_derived_ctor(vm: &Vm, chunk: ChunkId) -> bool {
-    vm.chunks
-        .get(chunk)
-        .and_then(Chunk::flags)
+    vm.chunk_flags(chunk)
         .is_some_and(|flags| flags.has(ChunkFlags::DERIVED_CTOR))
 }
 pub(super) fn is_default_derived_ctor(vm: &mut Vm, callee: ObjectId, chunk: ChunkId) -> bool {
@@ -132,23 +130,27 @@ pub(crate) use accessor::{
     enter_prop_set_fast, enter_setter,
 };
 pub(crate) use callback::{
-    ActiveReplace, Callback, InvokeReturn, call_reaction_handler, call_reaction_handler_slot,
-    finish_invoked, replace_in_loop, sort_in_loop, with_callback, with_microtask_drain,
+    ActiveReplace, ActiveRevive, Callback, InvokeReturn, call_reaction_handler,
+    call_reaction_handler_slot, collect_js_iterator, finish_invoked, replace_in_loop,
+    revive_in_loop, reviver_needs_no_context, sort_in_loop, with_callback, with_microtask_drain,
 };
 pub(crate) use enter::{FastCall, push_call, push_closure_fast};
 pub(crate) use forward::{apply_arguments, bound_function, is_bound_value, unwind_bound_chain};
 pub(crate) use leave::{FastReturn, IterReturn, fast_return, finish_method_call, return_iter_result};
-pub(crate) use native::{fast_getter_kind, mark_shortcuts, run_fast_getter};
+pub(crate) use native::{fast_getter_kind, mark_shortcuts, raise_regexp_error, run_fast_getter};
 pub(crate) use rounds::finish_round;
 pub(crate) use spread::push_apply_arguments_fast;
 pub(crate) use start::{
-    Place, Target, closure_payload, push_async_generator, push_frame, push_generator,
+    Place, Target, closure_parts, closure_payload, find_plain, pop_top_frame_fast,
+    push_async_generator_end, push_async_inline, push_frame, push_generator, push_generator_end,
     push_suspended, restart_frame,
 };
 pub(crate) use super_call::{SuperPush, push_class_ext_resume, push_construct_fast, pushes_ext_frame};
+pub(super) use super_call::construct_native_with_shim;
 pub(crate) use trap::{
     drop_note, enter_get, enter_get_direct, enter_get_element, enter_has, enter_set,
-    enter_set_element, finish_trap,
+    enter_set_element, fast_proxy_delete, fast_proxy_get, fast_proxy_has, fast_proxy_set,
+    finish_trap,
 };
 pub(crate) use super::call_cold::{
     construct_value, create_class, pop_frame_after_panic, pop_frame_for_unwind, return_value,
@@ -189,8 +191,8 @@ pub(super) fn push_from_rust(
     if vm.parked_gen.is_some() {
         super::iter::spill_parked(vm);
     }
-    let index = vm.heap.header(closure).payload as u32;
-    let Some(target) = find(vm, closure, index, chunk, Entry::RUNS) else {
+    let h = vm.heap.header(closure);
+    let Some(target) = find(vm, closure, h.payload as u32, chunk, h.flags, Entry::RUNS) else {
         body_of(vm, chunk)?;
         return Err(JsError::new(ErrorKind::InternalError, ERR_NO_END));
     };
@@ -259,18 +261,21 @@ fn push_js_frame(
         let error = JsError::new(ErrorKind::InternalError, "closure has no chunk");
         return fail_call(vm, instr_pc, error);
     };
-    let (strict, arrow, generator, is_async, derived) = match chunk_layout(vm, chunk) {
-        Ok(layout) => layout,
-        Err(error) => return fail_call(vm, instr_pc, error),
-    };
     if construct {
         if !super::call_cold::closure_is_constructor(vm, callee) {
             return fail_constructor(vm, instr_pc, Value::from_object(callee));
+        }
+        if header.flags & crate::builtins::function::FLAG_BOUND != 0 {
+            return super_call::construct_bound_slow(vm, host, callee, site);
         }
     } else if header.flags & FLAG_CTOR != 0 {
         let error = call_text::class_without_new(vm, callee, chunk);
         return fail_call(vm, instr_pc, error);
     }
+    let (strict, arrow, generator, is_async, derived) = match chunk_layout(vm, chunk) {
+        Ok(layout) => layout,
+        Err(error) => return fail_call(vm, instr_pc, error),
+    };
     if generator || is_async {
         if construct {
             return fail_constructor(vm, instr_pc, Value::from_object(callee));
@@ -320,6 +325,18 @@ fn push_js_frame(
         }
         let args = read_call_args(vm, caller_base + usize::from(a) + 1, argc);
         let new_target = Value::from_object(callee);
+        if let Some(parent_id) = vm.heap.proto_of(callee)
+            && let Some(outcome) =
+                super_call::construct_native_with_shim(vm, host, parent_id, &args, new_target, 1)
+        {
+            return match outcome {
+                Ok(value) => {
+                    set_reg(vm, caller_base + usize::from(a), value);
+                    CallOutcome::Value(value)
+                }
+                Err(error) => fail_call(vm, instr_pc, error),
+            };
+        }
         match super::call_cold::construct_default_derived(
             vm, host, callee, chunk, &args, new_target,
         ) {
@@ -489,8 +506,9 @@ fn call_other(
         };
         site = next_site;
         match target {
-            forward::Target::Closure { id, index, chunk } => {
-                if enter::push_known(vm, MAX_CALL_DEPTH, id, index, chunk, site).is_some() {
+            #[rustfmt::skip]
+            forward::Target::Closure { id, index, chunk, marks } => {
+                if enter::push_known(vm, MAX_CALL_DEPTH, id, index, chunk, marks, site).is_some() {
                     return 1;
                 }
                 let outcome = push_js_frame(vm, host, id, site, false);
@@ -536,6 +554,10 @@ fn settle(vm: &mut Vm, slot: usize, outcome: CallOutcome) -> Ran {
     }
 }
 
+#[inline(always)]
+fn settle_outcome(outcome: CallOutcome, vm: &mut Vm, slot: usize) -> Ran {
+    settle(vm, slot, outcome)
+}
 #[cold]
 #[inline(never)]
 fn fail_callee_ran(vm: &mut Vm, instr_pc: u32, callee: Value) -> Ran {
@@ -570,40 +592,38 @@ pub(crate) fn call_known(
     site_bits: u64,
 ) -> Ran {
     if core::ptr::eq(vm, super::slot::addr()) {
-        call_known_via_slot(vm, host, callee, site_bits)
+        known::call_known_via_slot(vm, host, callee, site_bits)
     } else {
         call_known_slow(vm, host, callee, site_bits)
     }
 }
 
-/// Dispatches cold `call_known` callers on the active VM slot through `call_known_slot`.
-/// Ensures IC-miss first calls take shortcuts without giving shortcut helpers a second caller.
-#[cold]
-#[inline(never)]
-fn call_known_via_slot(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    callee: Value,
-    site_bits: u64,
-) -> Ran {
-    let Some(caller) = vm.frames.last() else {
-        return Ran::Unhandled;
-    };
-    let slot = caller.reg_base() as usize + usize::from(site_bits as u8);
-    let sc = callee
-        .as_object()
-        .and_then(|id| Native::find(vm, id))
-        .map_or(0, Native::shortcut_id);
-    let win_sc = u64::from(slot as u32) | (u64::from(sc) << 32);
-    let packed = call_known_slot(vm, host, callee, site_bits, win_sc);
-    if packed.is_value() {
-        set_reg(vm, slot, packed.value());
-        Ran::Done
-    } else if packed.is_caught() {
-        Ran::Caught
+#[inline(always)]
+pub(super) fn call_leaf_hint(vm: &Vm, window: u32, argc_sc: u32) -> Value {
+    if core::ptr::eq(vm, super::slot::addr()) {
+        call_leaf_slot(vm, window, argc_sc)
     } else {
-        Ran::Unhandled
+        Value::EMPTY
     }
+}
+
+#[inline(never)]
+pub(super) fn call_leaf_slot(vm: &Vm, window: u32, argc_sc: u32) -> Value {
+    native::run_leaf(vm, window, argc_sc)
+}
+
+#[inline(always)]
+pub(super) fn call_map_hint(vm: &mut Vm, window: u32, argc_sc: u32) -> Value {
+    if core::ptr::eq(vm, super::slot::addr()) {
+        call_map_slot(vm, window, argc_sc)
+    } else {
+        Value::EMPTY
+    }
+}
+
+#[inline(never)]
+pub(super) fn call_map_slot(vm: &mut Vm, window: u32, argc_sc: u32) -> Value {
+    native::run_map(vm, window, argc_sc)
 }
 
 #[inline(always)]
@@ -629,25 +649,11 @@ fn call_known_slot(
     site_bits: u64,
     win_sc: u64,
 ) -> Packed {
-    let window = win_sc as u32 as usize;
-    let mut arg_window = window;
-    let mut shortcut = native::Shortcut((win_sc >> 32) as u32);
-    let mut eff_site = site_bits;
-    if shortcut == native::Shortcut::FORWARD
-        && let Some((target_sc, shifted)) =
-            forward::try_unwrap_shortcut(vm, callee, window, site_bits)
-    {
-        shortcut = target_sc;
-        arg_window = window + 1;
-        eff_site = shifted;
+    match native::run_hot(vm, host, callee, site_bits, win_sc) {
+        native::HotOutcome::Done(packed) => packed,
+        native::HotOutcome::Fallback => known::call_known_fallback(vm, host, callee, site_bits),
+        native::HotOutcome::Rest => native::run_rest(vm, host, callee, site_bits, win_sc),
     }
-    if shortcut.0 >= 2 {
-        let packed = native::run_shortcut(vm, host, shortcut, window, arg_window, eff_site);
-        if packed != Value::EMPTY.to_bits() {
-            return Packed::from_bits(packed);
-        }
-    }
-    known::call_known_fallback(vm, host, callee, site_bits)
 }
 
 /// Cold fallback when a second nested VM runs outside the static slot.
@@ -735,10 +741,19 @@ pub(crate) fn construct_ic(
     resume_pc: u32,
 ) -> Ran {
     let slot = vm.top_reg_base() + usize::from(a);
-    let outcome = construct_any(vm, host, a, argc, instr_pc, resume_pc);
-    settle(vm, slot, outcome)
+    if argc == 0
+        && let Some(date_proto) = vm.intrinsics.date_proto
+        && vm.heap.call_limit() != 0
+        && vm.regs.get(slot).and_then(|v| v.as_object()) == vm.intrinsics.date_ctor
+    {
+        let time = crate::builtins::date_math::time_clip(host.now_ms());
+        let id = crate::builtins::date::alloc_date_object(vm, date_proto, time.to_bits());
+        set_reg(vm, slot, Value::from_object(id));
+        return Ran::Done;
+    }
+    construct_any(vm, host, a, argc, instr_pc, resume_pc)
 }
-#[inline(always)]
+#[inline(never)]
 fn construct_any(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -746,18 +761,14 @@ fn construct_any(
     argc: u8,
     instr_pc: u32,
     resume_pc: u32,
-) -> CallOutcome {
+) -> Ran {
     let Some((site, _)) = current_site(vm, a, argc, instr_pc, resume_pc) else {
-        return CallOutcome::Unhandled;
+        return Ran::Unhandled;
     };
-    let callee_slot = site.caller_base + usize::from(a);
-    let callee = vm
-        .regs
-        .get(callee_slot)
-        .copied()
-        .unwrap_or(Value::UNDEFINED);
+    let slot = site.caller_base + usize::from(a);
+    let callee = vm.regs.get(slot).copied().unwrap_or(Value::UNDEFINED);
     let Some(callee_id) = callee.as_object() else {
-        return fail_constructor(vm, instr_pc, callee);
+        return settle_outcome(fail_constructor(vm, instr_pc, callee), vm, slot);
     };
     vm.safe_point(host);
     // Direct `new Array(n)` cannot throw for non-negative i32 lengths and uses the fixed
@@ -767,33 +778,36 @@ fn construct_any(
             Some(0u32)
         } else {
             vm.regs
-                .get(callee_slot + 1)
+                .get(slot + 1)
                 .and_then(|v| v.as_i32())
                 .and_then(|n| u32::try_from(n).ok())
         };
         if let Some(len) = len {
             let value = crate::builtins::array_with_len_proto(vm, len, vm.intrinsics.array_proto);
-            return CallOutcome::Value(value);
+            set_reg(vm, slot, value);
+            return Ran::Done;
         }
     }
     if super_call::push_construct(vm, MAX_CALL_DEPTH, callee_id, site).is_some() {
-        return CallOutcome::Pushed;
+        return Ran::Caught;
     }
     let header = vm.heap.header(callee_id);
     if header.kind == ObjectKind::Closure {
         #[cfg(test)]
         crate::counters::count(crate::counters::Event::SlowCall);
-        return push_js_frame(vm, host, callee_id, site, true);
+        let outcome = push_js_frame(vm, host, callee_id, site, true);
+        return settle_outcome(outcome, vm, slot);
     }
     store_pc(vm, resume_pc);
     let args = read_call_args(vm, site.caller_base + usize::from(a) + 1, argc);
     let result = match header.kind {
         ObjectKind::NativeFn => {
             if header.flags & FLAG_CTOR == 0 || header.flags & FLAG_NON_CONSTRUCTIBLE != 0 {
-                return fail_constructor(vm, instr_pc, callee);
+                return settle_outcome(fail_constructor(vm, instr_pc, callee), vm, slot);
             }
             let Some(native) = vm.natives.get(header.aux_u32 as usize).copied() else {
-                return fail_kind(vm, instr_pc, ErrorKind::InternalError, ERR_NATIVE_MISSING);
+                let outcome = fail_kind(vm, instr_pc, ErrorKind::InternalError, ERR_NATIVE_MISSING);
+                return settle_outcome(outcome, vm, slot);
             };
             native.invoke(vm, host, callee, &args)
         }
@@ -803,11 +817,14 @@ fn construct_any(
         ObjectKind::Proxy => {
             crate::builtins::proxy::proxy_construct(vm, host, callee_id, &args, callee)
         }
-        _ => return fail_constructor(vm, instr_pc, callee),
+        _ => return settle_outcome(fail_constructor(vm, instr_pc, callee), vm, slot),
     };
     match result {
-        Ok(value) => CallOutcome::Value(value),
-        Err(error) => fail_call(vm, instr_pc, error),
+        Ok(value) => {
+            set_reg(vm, slot, value);
+            Ran::Done
+        }
+        Err(error) => settle_outcome(fail_call(vm, instr_pc, error), vm, slot),
     }
 }
 /// Calls a host object method in one crossing; `None` falls back to get+call.

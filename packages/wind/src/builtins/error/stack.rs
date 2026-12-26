@@ -10,7 +10,7 @@ use smallvec::SmallVec;
 
 use crate::atom::Atom;
 use crate::builtins::object::{define_accessor, own_entry};
-use crate::builtins::{R, arg, err, sval, to_str};
+use crate::builtins::{R, arg, err, sval};
 use crate::error::ErrorKind;
 use crate::heap::{
     FLAG_ERROR, FLAG_EXOTIC, FLAG_TRACE, ObjHeader, ObjectKind, SlabClass, StackFrame,
@@ -20,9 +20,10 @@ use crate::host::{HostHooks, PropDesc};
 use crate::realm::Intrinsics;
 use crate::shape::{DictObject, PropertyFlags};
 use crate::value::{ObjectId, ShapeId, StringId, Value};
-use crate::vm::{CallFrame, FRAME_IS_CONSTRUCT, Vm, get_property};
+use crate::vm::{CallFrame, FRAME_IS_CONSTRUCT, Vm};
 
 mod call_sites;
+mod format;
 #[cfg(test)]
 mod header_tests;
 mod position;
@@ -403,28 +404,27 @@ pub(crate) const fn default_stack_trace_limit() -> i32 {
 /// and not at construction, so a name assigned by a subclass constructor still leads it.
 #[optimize(size)]
 pub(super) fn read(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -> R<Value> {
-    match trace_of(vm, id) {
-        None => return Ok(Value::UNDEFINED),
-        Some(&StackTraceData::Text(text)) => return Ok(Value::from_string(text)),
-        Some(&StackTraceData::Override(value)) => return Ok(value),
-        Some(StackTraceData::Frames(..)) => {}
-    }
-    let error = Value::from_object(id);
-    let name = super::property_text(vm, host, error, "name", "Error")?;
-    let constructed = trace_of(vm, id).and_then(|trace| match trace {
-        StackTraceData::Frames(_, message) => *message,
-        _ => None,
-    });
-    let message = match constructed {
-        Some(text) => vm.heap.strings.name_text(text),
-        None => header_part(vm, host, error, "message", "")?,
-    };
+    format::read(vm, host, id)
+}
+
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+pub(super) fn finish_with_prepare(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    id: ObjectId,
+    name_id: Option<StringId>,
+    msg_id: Option<StringId>,
+) -> R<Value> {
     let frames = match trace_of(vm, id) {
         Some(StackTraceData::Frames(frames, _)) => frames.clone(),
         Some(&StackTraceData::Text(text)) => return Ok(Value::from_string(text)),
         Some(&StackTraceData::Override(value)) => return Ok(value),
         None => return Ok(Value::UNDEFINED),
     };
+    let name = name_id.map_or_else(|| "Error".to_owned(), |sid| vm.heap.strings.name_text(sid));
+    let message = msg_id.map_or_else(String::new, |sid| vm.heap.strings.name_text(sid));
     // The hook below can run code of the page, and a collection may then free what the frames
     // refer to, because nothing but the trace keeps that.
     let rows: Vec<FrameInfo> = frame_infos(vm, &frames);
@@ -450,10 +450,7 @@ pub(super) fn read(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -> R
     {
         *trace = StackTraceData::Text(text);
     }
-    if vm.proposals {
-        return Ok(value);
-    }
-    let Some(result) = call_sites::prepare(vm, host, error, rows)? else {
+    let Some(result) = call_sites::prepare(vm, host, Value::from_object(id), rows)? else {
         return Ok(value);
     };
     store_override(vm, id, result);
@@ -461,7 +458,7 @@ pub(super) fn read(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -> R
 }
 
 #[optimize(size)]
-fn trace_slot(vm: &Vm, id: ObjectId) -> Option<u32> {
+pub(super) fn trace_slot(vm: &Vm, id: ObjectId) -> Option<u32> {
     let header = vm.heap.header(id);
     if header.flags & FLAG_TRACE != 0 {
         return vm.heap.stack_trace_objects.get(&id).copied();
@@ -470,25 +467,8 @@ fn trace_slot(vm: &Vm, id: ObjectId) -> Option<u32> {
 }
 
 #[optimize(size)]
-fn trace_of(vm: &Vm, id: ObjectId) -> Option<&StackTraceData> {
+pub(super) fn trace_of(vm: &Vm, id: ObjectId) -> Option<&StackTraceData> {
     vm.heap.stack_traces.get_raw(trace_slot(vm, id)?)
-}
-
-#[optimize(size)]
-fn header_part(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    error: Value,
-    key: &str,
-    missing: &str,
-) -> R<String> {
-    let atom = vm.atoms.intern(key);
-    let value = get_property(vm, host, error, atom)?;
-    if value.is_undefined() {
-        return Ok(missing.to_owned());
-    }
-    let id = to_str(vm, host, value)?;
-    Ok(vm.heap.strings.name_text(id))
 }
 
 /// One frame's name, URL, position and constructor mark, shared by stack text and call sites.
@@ -517,20 +497,20 @@ fn frame_info(vm: &mut Vm, tables: &mut SourceTables, frame: &StackFrame) -> Opt
     if !frame.resolved {
         let _ = vm.load_chunk(frame.chunk);
     }
-    let chunk = vm.chunks.get(frame.chunk)?;
-    let name = vm.atoms.resolve(chunk.name()).unwrap_or("");
+    let name = vm.atoms.resolve(vm.chunk_name(frame.chunk)).unwrap_or("");
     let named = !matches!(name, "" | "script" | "module");
     let offset = if frame.resolved {
         frame.offset
     } else {
         position::source_offset_at(&vm.chunks, frame.chunk, frame.offset)
     };
-    let table = chunk.text.as_ref().map(|(source, _)| tables.of(source));
+    let source = vm.chunk_script_source(frame.chunk);
+    let table = source.as_ref().map(|source| tables.of(source));
     let own_url = table.and_then(|table| table.own_url.clone());
     let (line, column) = table.map_or((1, 1), |table| table.locate(offset));
     Some(FrameInfo {
         name: named.then(|| name.to_owned()),
-        url: own_url.or_else(|| chunk.source_url.clone()),
+        url: own_url.or_else(|| vm.chunk_source_url_arc(frame.chunk)),
         line,
         column,
         construct: frame.construct,

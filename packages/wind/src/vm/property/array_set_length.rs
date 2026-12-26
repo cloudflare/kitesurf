@@ -4,7 +4,10 @@
 
 use crate::atom::Atom;
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{ElementsKind, FLAG_FROZEN, FLAG_SEALED, ObjHeader, SparseElements};
+use crate::heap::{
+    ElementsKind, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, FLAG_SHARED_ELEMENTS, ObjHeader,
+    ObjectKind, SparseElements,
+};
 use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
@@ -20,6 +23,10 @@ fn attach_hole_elements(vm: &mut Vm, id: ObjectId, length: u32) {
     let kind = if length > MAX_DENSE_ARRAY_LEN {
         ElementsKind::Sparse(Box::new(SparseElements::with_len(length)))
     } else {
+        let bytes = (length as usize).saturating_mul(core::mem::size_of::<Value>());
+        if bytes >= 128 * 1024 {
+            vm.heap.ensure_room_below(bytes);
+        }
         ElementsKind::PackedValues(vec![Value::EMPTY; length as usize])
     };
     let holes = vm.heap.alloc_elements(kind);
@@ -28,12 +35,68 @@ fn attach_hole_elements(vm: &mut Vm, id: ObjectId, length: u32) {
     vm.heap.set_header(id, &header);
 }
 
+/// Shrinks a clean writable dense array to `new_len` without coercing or materializing inline
+/// storage. Returns `false` when growth, frozen/sealed/shared/proto flags, or dict mode apply.
+#[inline(always)]
+pub(in crate::vm) fn shrink_dense_array_fast(vm: &mut Vm, id: ObjectId, new_len: u32) -> bool {
+    let header = vm.heap.header(id);
+    const BLOCKED: u16 = FLAG_FROZEN | FLAG_SEALED | FLAG_SHARED_ELEMENTS | FLAG_IS_PROTO;
+    if header.kind != ObjectKind::Array
+        || header.shape != ShapeId::DENSE_ARRAY
+        || header.flags & BLOCKED != 0
+    {
+        return false;
+    }
+    let Some(elements_id) = header.elements else {
+        return new_len == 0;
+    };
+    let Some(mut kind) = vm.heap.elements.get_mut(elements_id) else {
+        return false;
+    };
+    match &mut *kind {
+        ElementsKind::PackedI32(data) if new_len as usize <= data.len() => {
+            data.truncate(new_len as usize);
+            true
+        }
+        ElementsKind::PackedF64(data) if new_len as usize <= data.len() => {
+            data.truncate(new_len as usize);
+            true
+        }
+        ElementsKind::PackedValues(data) if new_len as usize <= data.len() => {
+            data.truncate(new_len as usize);
+            true
+        }
+        ElementsKind::InlineI32 { len, .. } if new_len <= u32::from(*len) => {
+            if new_len == 0 {
+                *kind = ElementsKind::Empty;
+            } else {
+                *len = new_len as u8;
+            }
+            true
+        }
+        ElementsKind::InlineValue(_) if new_len <= 1 => {
+            if new_len == 0 {
+                *kind = ElementsKind::Empty;
+            }
+            true
+        }
+        ElementsKind::Empty => new_len == 0,
+        _ => false,
+    }
+}
+
 pub(super) fn set_array_length(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     id: ObjectId,
     raw: Value,
 ) -> Result<bool, JsError> {
+    if let Some(new_len) = raw.as_i32()
+        && new_len >= 0
+        && shrink_dense_array_fast(vm, id, new_len as u32)
+    {
+        return Ok(true);
+    }
     let header = vm.heap.header(id);
     if !super::super::reflect_api::is_array_length_writable(vm, header) {
         return Ok(false);
@@ -109,6 +172,12 @@ pub(super) fn set_array_length(
         bump_proto_if_needed(vm, id);
         return Ok(!blocked);
     };
+    if final_len <= MAX_DENSE_ARRAY_LEN && final_len > vm.heap.elements.len(elements_id) {
+        let bytes = (final_len as usize).saturating_mul(core::mem::size_of::<Value>());
+        if bytes >= 128 * 1024 {
+            vm.heap.ensure_room_below(bytes);
+        }
+    }
     let Some(mut kind) = vm.heap.elements.get_mut(elements_id) else {
         return Ok(!blocked);
     };
@@ -206,4 +275,59 @@ fn array_shrink_stop(vm: &Vm, header: ObjHeader, current: u32, new_len: u32) -> 
         }
     }
     stop
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn dense_array_length_shrink_fast_path_and_bailouts() {
+        let source = r#"
+            const out = [];
+            const i1 = [1]; i1.length = 0; i1.push(9);
+            const i3 = [1, 2, 3]; i3.length = 1;
+            const iv = ["a"]; iv.length = 0;
+            const pi = [1, 2, 3, 4, 5]; pi.length = 2;
+            const pf = [1.5, 2.5, 3.5, 4.5]; pf.length = 2;
+            const pv = [{ a: 1 }, "x", 1, 2]; pv.length = 1;
+            const em = []; em.length = 0;
+            out.push(
+                i1.join(","), i3.join(","), iv.length, pi.join(","),
+                pf.join(","), pv.length, em.length
+            );
+            function shared() { const a = [1, 2, 3]; a.length = 0; return a.length; }
+            function sharedRead() { return [1, 2, 3].length; }
+            out.push(shared(), shared(), sharedRead());
+            const sealed = Object.seal([1, 2]);
+            sealed.length = 0;
+            let strictErr = "";
+            try {
+                (function() { "use strict"; sealed.length = 0; })();
+            } catch (e) { strictErr = e.name; }
+            const nw = [1, 2];
+            Object.defineProperty(nw, "length", { writable: false });
+            let nwErr = "";
+            try {
+                (function() { "use strict"; nw.length = 0; })();
+            } catch (e) { nwErr = e.name; }
+            const p = [10, 20, 30];
+            const c = Object.create(p);
+            let before = 0;
+            for (let i = 0; i < 4; i++) before = c[2];
+            p.length = 1;
+            const after = c[2];
+            const g = [1]; g.length = 3;
+            let negErr = "", objLog = 0;
+            try { g.length = -1; } catch (e) { negErr = e.name; }
+            g.length = { valueOf() { objLog++; return 1; } };
+            out.push(
+                sealed.length, strictErr, nwErr, before, String(after),
+                g.length, negErr, objLog
+            );
+            out.join("|")
+        "#;
+        assert_eq!(
+            crate::eval_fresh(source).expect("array_length_shrink"),
+            "9|1|0|1,2|1.5,2.5|1|0|0|0|3|2|TypeError|TypeError|30|undefined|1|RangeError|2"
+        );
+    }
 }

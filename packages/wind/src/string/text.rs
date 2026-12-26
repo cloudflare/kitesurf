@@ -18,7 +18,7 @@ use super::ascii::SHORT;
 use super::view::{STATIC_TEXT, alloc_shared_slot};
 pub(super) use super::view::{alloc_buffer_slot, free_buffer, free_shared};
 use super::{
-    BUFFER_PARENT, Pending, Piece, STATIC_LAST_ID, SourceText, StringArena, StringKind,
+    BUFFER_PARENT, JsStringData, Pending, Piece, STATIC_LAST_ID, SourceText, StringArena,
     WIDE_PARENT, WideSlice,
 };
 
@@ -169,10 +169,10 @@ impl StringArena {
             .map(u16::from)
     }
 
-    pub(super) fn shared_slice(&self, slot: u32, begin: usize, end: usize) -> Option<StringKind> {
+    pub(super) fn shared_slice(&self, slot: u32, begin: usize, end: usize) -> Option<JsStringData> {
         self.shared_text(slot)?
             .get(begin..end)
-            .map(|s| StringKind::Ascii(s.into()))
+            .map(JsStringData::from_ascii)
     }
 
     pub(super) fn append_shared(&self, out: &mut Vec<u16>, slot: u32, start: u32, len: u32) {
@@ -201,7 +201,7 @@ impl StringArena {
         self.buffer_byte(slot, index as usize).map(u16::from)
     }
 
-    pub(super) fn buffer_slice(&self, slot: u32, begin: usize, end: usize) -> Option<StringKind> {
+    pub(super) fn buffer_slice(&self, slot: u32, begin: usize, end: usize) -> Option<JsStringData> {
         self.buffer_bytes(slot)?
             .get(begin..end)
             .map(|s| super::build::latin1_kind(s.to_vec()))
@@ -216,25 +216,27 @@ impl StringArena {
     #[cfg(test)]
     pub(crate) fn is_shared(&self, id: StringId) -> bool {
         matches!(
-            self.get(id).map(|data| &data.kind),
-            Some(StringKind::Slice {
+            self.get(id),
+            Some(JsStringData::Slice {
                 parent: StringId::EMPTY,
                 ..
             })
         )
     }
 
-    pub(super) fn single_ascii_id(&self, kind: &StringKind, index: usize) -> Option<StringId> {
-        let byte = match kind {
-            StringKind::Ascii(text) => *text.as_bytes().get(index)?,
-            StringKind::Slice { parent, start, .. } if *parent == StringId::EMPTY => {
+    pub(super) fn single_ascii_id(&self, data: &JsStringData, index: usize) -> Option<StringId> {
+        let byte = match data {
+            JsStringData::AsciiShort { .. } | JsStringData::AsciiLong { .. } => {
+                *data.ascii_bytes()?.get(index)?
+            }
+            JsStringData::Slice { parent, start, .. } if *parent == StringId::EMPTY => {
                 *self.shared_text(*start)?.as_bytes().get(index)?
             }
-            StringKind::Latin1(bytes) => *bytes.get(index)?,
-            StringKind::Slice { parent, start, .. } if *parent == BUFFER_PARENT => {
+            JsStringData::Latin1 { bytes, .. } => *bytes.get(index)?,
+            JsStringData::Slice { parent, start, .. } if *parent == BUFFER_PARENT => {
                 *self.buffer_bytes(*start)?.get(index)?
             }
-            StringKind::Slice { parent, start, .. } if *parent == WIDE_PARENT => {
+            JsStringData::Slice { parent, start, .. } if *parent == WIDE_PARENT => {
                 let unit = self.wide_unit(*start, index as u32)?;
                 (unit < 128).then_some(unit as u8)?
             }
@@ -259,7 +261,7 @@ impl StringArena {
             ..
         } = self;
         dynamic.sweep(full, |data| {
-            if let StringKind::Slice { parent, start, .. } = data.kind {
+            if let JsStringData::Slice { parent, start, .. } = data {
                 match parent {
                     StringId::EMPTY => free_shared(shared, start, outlived),
                     BUFFER_PARENT => free_buffer(buffers, buffer_free, start),
@@ -276,23 +278,31 @@ impl StringArena {
         if !id.is_gc_managed() {
             return Self::static_latin1(id).map(Text::Latin1);
         }
-        match &self.get(id)?.kind {
-            StringKind::Ascii(text) => Some(Text::Latin1(text.as_bytes())),
-            StringKind::Slice { parent, start, .. } if *parent == StringId::EMPTY => {
+        self.data_text(self.get(id)?)
+    }
+
+    #[inline(always)]
+    pub(super) fn data_text<'a>(&'a self, data: &'a JsStringData) -> Option<Text<'a>> {
+        match data {
+            JsStringData::AsciiShort { hi, bytes, .. } => Some(Text::Latin1(
+                bytes.get(..usize::from(*hi >> 4)).unwrap_or(bytes),
+            )),
+            JsStringData::AsciiLong { text, .. } => Some(Text::Latin1(text.as_bytes())),
+            JsStringData::Latin1 { bytes, .. } => Some(Text::Latin1(bytes)),
+            JsStringData::Slice { parent, start, .. } if *parent == StringId::EMPTY => {
                 Some(Text::Latin1(self.shared_text(*start)?.as_bytes()))
             }
-            StringKind::Latin1(bytes) => Some(Text::Latin1(bytes)),
-            StringKind::Slice { parent, start, .. } if *parent == BUFFER_PARENT => {
+            JsStringData::Slice { parent, start, .. } if *parent == BUFFER_PARENT => {
                 Some(Text::Latin1(self.buffer_bytes(*start)?))
             }
-            StringKind::Utf16(units) => Some(Text::Utf16(units)),
-            StringKind::Slice { parent, start, len } if *parent == WIDE_PARENT => {
-                Some(Text::Wide(self.wide_slice_view(*start, 0, *len)?))
-            }
-            StringKind::Slice { parent, start, len } => {
-                Some(self.text(*parent)?.part(*start, *len))
-            }
-            StringKind::Rope { .. } => None,
+            JsStringData::Utf16 { units, .. } => Some(Text::Utf16(units)),
+            JsStringData::Slice {
+                parent, start, len, ..
+            } if *parent == WIDE_PARENT => Some(Text::Wide(self.wide_slice_view(*start, 0, *len)?)),
+            JsStringData::Slice {
+                parent, start, len, ..
+            } => Some(self.text(*parent)?.part(*start, *len)),
+            JsStringData::Rope { .. } => None,
         }
     }
 
@@ -366,29 +376,31 @@ impl StringArena {
             let Some(data) = self.get(id) else {
                 return Some(None);
             };
-            match &data.kind {
-                StringKind::Ascii(text) => {
-                    let unit = text.as_bytes().get(index as usize);
+            match data {
+                data @ (JsStringData::AsciiShort { .. } | JsStringData::AsciiLong { .. }) => {
+                    let unit = data.ascii_bytes().and_then(|b| b.get(index as usize));
                     return Some(unit.copied().map(u16::from));
                 }
-                StringKind::Latin1(bytes) => {
+                JsStringData::Latin1 { bytes, .. } => {
                     return Some(bytes.get(index as usize).copied().map(u16::from));
                 }
-                StringKind::Utf16(units) => return Some(units.get(index as usize).copied()),
-                StringKind::Slice { parent, start, .. } if *parent == StringId::EMPTY => {
+                JsStringData::Utf16 { units, .. } => {
+                    return Some(units.get(index as usize).copied());
+                }
+                JsStringData::Slice { parent, start, .. } if *parent == StringId::EMPTY => {
                     return Some(self.shared_unit(*start, index));
                 }
-                StringKind::Slice { parent, start, .. } if *parent == BUFFER_PARENT => {
+                JsStringData::Slice { parent, start, .. } if *parent == BUFFER_PARENT => {
                     return Some(self.buffer_unit(*start, index));
                 }
-                StringKind::Slice { parent, start, .. } if *parent == WIDE_PARENT => {
+                JsStringData::Slice { parent, start, .. } if *parent == WIDE_PARENT => {
                     return Some(self.wide_unit(*start, index));
                 }
-                StringKind::Slice { parent, start, .. } => {
+                JsStringData::Slice { parent, start, .. } => {
                     index += *start;
                     id = *parent;
                 }
-                StringKind::Rope { left, right, .. } => {
+                JsStringData::Rope { left, right, .. } => {
                     let split = self.len(*left);
                     if index < split {
                         id = *left;
@@ -466,11 +478,11 @@ impl StringArena {
 
     fn take_ascii_slice(&mut self, owner: StringId, start: usize, len: usize) -> Option<TakenText> {
         let raw = Self::raw(owner)?;
-        if let Some(StringKind::Slice {
+        if let Some(JsStringData::Slice {
             parent: StringId::EMPTY,
             start: slot,
             ..
-        }) = self.get(owner).map(|data| &data.kind)
+        }) = self.get(owner)
         {
             let text = self.shared.get(*slot as usize)?.as_ref()?;
             let begin = start.min(text.len());
@@ -481,27 +493,28 @@ impl StringArena {
                 end,
             });
         }
-        self.dynamic.revise(raw, |data| match &mut data.kind {
-            StringKind::Ascii(ascii) => {
-                if let Some(text) = ascii.take_long() {
-                    let begin = start.min(text.len());
-                    let end = begin.saturating_add(len).min(text.len());
-                    return Some(TakenText::Taken {
-                        owner,
-                        text,
-                        start: begin,
-                        end,
-                    });
-                }
-                let raw_bytes = ascii.as_bytes();
+        self.dynamic.revise(raw, |data| match data {
+            JsStringData::AsciiLong { text, .. } => {
+                let owned = core::mem::take(text);
+                let begin = start.min(owned.len());
+                let end = begin.saturating_add(len).min(owned.len());
+                Some(TakenText::Taken {
+                    owner,
+                    text: owned,
+                    start: begin,
+                    end,
+                })
+            }
+            JsStringData::AsciiShort { hi, bytes, .. } => {
+                let raw_bytes = bytes.get(..usize::from(*hi >> 4)).unwrap_or(bytes);
                 let begin = start.min(raw_bytes.len());
                 let end = begin.saturating_add(len).min(raw_bytes.len());
                 let slice = &raw_bytes[begin..end];
-                let mut bytes = [0u8; SHORT];
-                bytes[..slice.len()].copy_from_slice(slice);
+                let mut short = [0u8; SHORT];
+                short[..slice.len()].copy_from_slice(slice);
                 Some(TakenText::Short {
                     len: slice.len() as u8,
-                    bytes,
+                    bytes: short,
                 })
             }
             _ => None,
@@ -514,9 +527,11 @@ impl StringArena {
         if !id.is_gc_managed() {
             return TakenText::Static(Self::static_str(id));
         }
-        if let Some(len) = self.get(id).and_then(|data| match &data.kind {
-            StringKind::Ascii(text) => Some(text.len()),
-            StringKind::Slice {
+        if let Some(len) = self.get(id).and_then(|data| match data {
+            JsStringData::AsciiShort { .. } | JsStringData::AsciiLong { .. } => {
+                Some(data.len() as usize)
+            }
+            JsStringData::Slice {
                 parent: StringId::EMPTY,
                 len,
                 ..
@@ -550,8 +565,8 @@ impl StringArena {
             return;
         };
         self.dynamic.revise(raw, |data| {
-            if let StringKind::Ascii(ascii) = &mut data.kind {
-                ascii.restore_long(text);
+            if let JsStringData::AsciiLong { text: slot, .. } = data {
+                *slot = text;
             }
         });
         if self.dynamic.has_grown() {
@@ -562,15 +577,19 @@ impl StringArena {
     /// Returns the string as ASCII text when no copy is needed for that. Other Latin-1 text
     /// stays out: its bytes can happen to be valid UTF-8 for different characters.
     pub(crate) fn ascii_text(&self, id: StringId) -> Option<&str> {
-        let (root, part) = match self.get(id).map(|data| &data.kind) {
-            Some(&StringKind::Slice { parent, start, len }) if parent.is_gc_managed() => {
-                (parent, start as usize..start as usize + len as usize)
+        let (root, part) = match self.get(id) {
+            Some(JsStringData::Slice {
+                parent, start, len, ..
+            }) if parent.is_gc_managed() => {
+                (*parent, *start as usize..*start as usize + *len as usize)
             }
             _ => (id, 0..self.len(id) as usize),
         };
-        match self.get(root).map(|data| &data.kind) {
-            Some(StringKind::Ascii(text)) => return text.get(part),
-            Some(StringKind::Slice { parent, start, .. }) if *parent == StringId::EMPTY => {
+        match self.get(root) {
+            Some(data @ (JsStringData::AsciiShort { .. } | JsStringData::AsciiLong { .. })) => {
+                return data.ascii_str_range(part);
+            }
+            Some(JsStringData::Slice { parent, start, .. }) if *parent == StringId::EMPTY => {
                 return self.shared_text(*start)?.get(part);
             }
             _ => {}
@@ -582,25 +601,23 @@ impl StringArena {
     }
 
     fn share_eval_target(&self, id: StringId) -> Option<StringId> {
-        match self.get(id).map(|data| &data.kind) {
-            Some(StringKind::Ascii(_)) => Some(id),
-            Some(StringKind::Slice {
+        match self.get(id) {
+            Some(JsStringData::AsciiShort { .. } | JsStringData::AsciiLong { .. }) => Some(id),
+            Some(JsStringData::Slice {
                 parent: StringId::EMPTY,
                 ..
             }) => Some(id),
-            Some(&StringKind::Slice { parent, start, len })
-                if start == 0 && len == self.len(parent) =>
-            {
-                matches!(
-                    self.get(parent).map(|data| &data.kind),
-                    Some(StringKind::Ascii(_))
-                        | Some(StringKind::Slice {
-                            parent: StringId::EMPTY,
-                            ..
-                        })
-                )
-                .then_some(parent)
-            }
+            Some(JsStringData::Slice {
+                parent, start, len, ..
+            }) if *start == 0 && *len == self.len(*parent) => matches!(
+                self.get(*parent),
+                Some(JsStringData::AsciiShort { .. } | JsStringData::AsciiLong { .. })
+                    | Some(JsStringData::Slice {
+                        parent: StringId::EMPTY,
+                        ..
+                    })
+            )
+            .then_some(*parent),
             _ => None,
         }
     }
@@ -611,9 +628,9 @@ impl StringArena {
         let Some(owner) = self.share_eval_target(id) else {
             return false;
         };
-        match self.get(owner).map(|data| &data.kind) {
-            Some(StringKind::Ascii(text)) => text.len() > SHORT,
-            Some(StringKind::Slice { parent, .. }) => *parent == StringId::EMPTY,
+        match self.get(owner) {
+            Some(JsStringData::AsciiLong { text, .. }) => text.len() > SHORT,
+            Some(JsStringData::Slice { parent, .. }) => *parent == StringId::EMPTY,
             _ => false,
         }
     }
@@ -627,8 +644,8 @@ impl StringArena {
             let Self {
                 dynamic, shared, ..
             } = self;
-            if let Some(Some(text)) = dynamic.revise(raw, |data| match &mut data.kind {
-                StringKind::Slice {
+            if let Some(Some(text)) = dynamic.revise(raw, |data| match data {
+                JsStringData::Slice {
                     parent: StringId::EMPTY,
                     start,
                     ..
@@ -636,16 +653,18 @@ impl StringArena {
                     .get(*start as usize)
                     .and_then(Option::as_ref)
                     .map(Arc::clone),
-                StringKind::Ascii(ascii) => {
-                    let owned = ascii.take_long()?;
+                JsStringData::AsciiLong { text, .. } => {
+                    if text.len() <= SHORT {
+                        return None;
+                    }
+                    let owned = core::mem::take(text);
                     let len = owned.len() as u32;
+                    let atom = data.atom_raw();
                     let arc: SourceText = Arc::new(owned);
                     let slot = alloc_shared_slot(shared, Arc::clone(&arc));
-                    data.kind = StringKind::Slice {
-                        parent: StringId::EMPTY,
-                        start: slot,
-                        len,
-                    };
+                    let mut slice = JsStringData::slice(StringId::EMPTY, slot, len, true, false);
+                    slice.set_atom_raw(atom);
+                    *data = slice;
                     Some(arc)
                 }
                 _ => None,
@@ -679,10 +698,10 @@ impl StringArena {
     }
 
     /// The bytes of a string that is ASCII and in one piece.
-    #[inline]
+    #[inline(always)]
     fn flat_ascii(&self, id: StringId) -> Option<&[u8]> {
-        if let Some(StringKind::Ascii(text)) = self.get(id).map(|data| &data.kind) {
-            return Some(text.as_bytes());
+        if let Some(bytes) = self.get(id).and_then(JsStringData::ascii_bytes) {
+            return Some(bytes);
         }
         match self.text(id)? {
             Text::Latin1(bytes) if bytes.is_ascii() => Some(bytes),
@@ -693,7 +712,7 @@ impl StringArena {
     /// Fills `out`, which has the length of the string. A rope has no empty parts, so this
     /// cannot call itself more often than there are characters.
     #[optimize(size)]
-    fn copy_ascii(&self, id: StringId, out: &mut [u8]) -> Option<()> {
+    pub(crate) fn copy_ascii(&self, id: StringId, out: &mut [u8]) -> Option<()> {
         if let Some(text) = self.flat_ascii(id) {
             if text.len() != out.len() {
                 return None;
@@ -701,12 +720,12 @@ impl StringArena {
             out.copy_from_slice(text);
             return Some(());
         }
-        let StringKind::Rope { left, right, .. } = self.get(id)?.kind else {
+        let Some(JsStringData::Rope { left, right, .. }) = self.get(id) else {
             return None;
         };
-        let (start, end) = out.split_at_mut_checked(self.len(left) as usize)?;
-        self.copy_ascii(left, start)?;
-        self.copy_ascii(right, end)
+        let (start, end) = out.split_at_mut_checked(self.len(*left) as usize)?;
+        self.copy_ascii(*left, start)?;
+        self.copy_ascii(*right, end)
     }
 
     pub(crate) fn same_text(&self, left: StringId, right: StringId) -> bool {
@@ -716,58 +735,50 @@ impl StringArena {
         if !left.is_gc_managed() && !right.is_gc_managed() {
             return false;
         }
-        fn text_of<'a>(arena: &'a StringArena, data: &'a super::JsStringData) -> Option<Text<'a>> {
-            match &data.kind {
-                StringKind::Ascii(text) => Some(Text::Latin1(text.as_bytes())),
-                StringKind::Slice { parent, start, .. } if *parent == StringId::EMPTY => {
-                    Some(Text::Latin1(arena.shared_text(*start)?.as_bytes()))
-                }
-                StringKind::Latin1(bytes) => Some(Text::Latin1(bytes)),
-                StringKind::Slice { parent, start, .. } if *parent == BUFFER_PARENT => {
-                    Some(Text::Latin1(arena.buffer_bytes(*start)?))
-                }
-                StringKind::Utf16(units) => Some(Text::Utf16(units)),
-                StringKind::Slice { parent, start, len } if *parent == WIDE_PARENT => {
-                    Some(Text::Wide(arena.wide_slice_view(*start, 0, *len)?))
-                }
-                StringKind::Slice { parent, start, len } => {
-                    Some(arena.text(*parent)?.part(*start, *len))
-                }
-                StringKind::Rope { .. } => None,
-            }
-        }
         let (a, b) = match (left.is_gc_managed(), right.is_gc_managed()) {
             (true, true) => {
                 let (Some(a), Some(b)) = (self.get(left), self.get(right)) else {
                     return self.get(left).is_none() && self.get(right).is_none();
                 };
-                if a.hash != 0 && b.hash != 0 && a.hash != b.hash {
+                if let (
+                    JsStringData::AsciiShort {
+                        hi: ah, bytes: ab, ..
+                    },
+                    JsStringData::AsciiShort {
+                        hi: bh, bytes: bb, ..
+                    },
+                ) = (a, b)
+                {
+                    return super::ascii::short_eq(*ah, ab, *bh, bb);
+                }
+                let (ah, bh) = (a.stored_hash(), b.stored_hash());
+                if ah != 0 && bh != 0 && ah != bh {
                     return false;
                 }
-                if a.kind.len() != b.kind.len() {
+                if a.len() != b.len() {
                     return false;
                 }
-                (text_of(self, a), text_of(self, b))
+                (self.data_text(a), self.data_text(b))
             }
             (false, true) => {
                 let static_text = Self::static_latin1(left).unwrap_or(&[]);
                 let Some(b) = self.get(right) else {
                     return static_text.is_empty();
                 };
-                if b.kind.len() as usize != static_text.len() {
+                if b.len() as usize != static_text.len() {
                     return false;
                 }
-                (Some(Text::Latin1(static_text)), text_of(self, b))
+                (Some(Text::Latin1(static_text)), self.data_text(b))
             }
             (true, false) => {
                 let static_text = Self::static_latin1(right).unwrap_or(&[]);
                 let Some(a) = self.get(left) else {
                     return static_text.is_empty();
                 };
-                if a.kind.len() as usize != static_text.len() {
+                if a.len() as usize != static_text.len() {
                     return false;
                 }
-                (text_of(self, a), Some(Text::Latin1(static_text)))
+                (self.data_text(a), Some(Text::Latin1(static_text)))
             }
             (false, false) => return false,
         };
@@ -779,6 +790,17 @@ impl StringArena {
 
     /// Orders two strings by UTF-16 code units, as the relational operators do.
     pub(crate) fn compare(&self, left: StringId, right: StringId) -> Ordering {
+        if left == right {
+            return Ordering::Equal;
+        }
+        if !left.is_gc_managed() && !right.is_gc_managed() {
+            return left.0.cmp(&right.0);
+        }
+        if let (Some(a), Some(b)) = (self.get(left), self.get(right))
+            && let Some(ord) = super::ascii::compare_flat(a, b)
+        {
+            return ord;
+        }
         match (self.text(left), self.text(right)) {
             (Some(a), Some(b)) => a.compare(b),
             _ => self.code_units(left).cmp(&self.code_units(right)),
@@ -808,7 +830,7 @@ impl StringArena {
 
     /// Returns `None` for text that is stored as UTF-16.
     /// Equal halves are copied once: doubling a string can stack thousands of them.
-    pub(super) fn push_latin1_into(&self, id: StringId, out: &mut Vec<u8>) -> bool {
+    pub(crate) fn push_latin1_into(&self, id: StringId, out: &mut Vec<u8>) -> bool {
         let mut stack: SmallVec<[Piece; 16]> = smallvec![Piece::Text(id)];
         while let Some(piece) = stack.pop() {
             let current = match piece {

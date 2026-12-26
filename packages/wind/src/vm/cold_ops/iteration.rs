@@ -26,6 +26,20 @@ pub(super) fn iterator_op(
         iter: base + usize::from(args.arg0 >> 8),
     };
     if op == ExtOp::IterOpen {
+        if args.payload >> 24 == 4 {
+            if read_reg(vm, base, args.reg0()).is_undefined()
+                && let Some(frame) = vm.frames.last().copied()
+            {
+                match crate::vm::arguments::create(vm, host, base, frame, 0) {
+                    Ok(value) => set_dest(vm, base + usize::from(args.reg0()), value),
+                    Err(error) => return error_outcome(vm, instr_pc, error),
+                }
+            }
+            return ExtOutcome::Continue;
+        }
+        if args.payload >> 24 != 0 {
+            return ExtOutcome::Continue;
+        }
         let source = read_reg(vm, base, args.reg0());
         if source.is_nullish() {
             let error = known_error::not_iterable(vm, instr_pc, source);
@@ -40,6 +54,36 @@ pub(super) fn iterator_op(
         Ok(iter::Advanced::Call) => ExtOutcome::Continue,
         Ok(iter::Advanced::Pushed) => ExtOutcome::Pushed,
         Ok(iter::Advanced::Unhandled) => ExtOutcome::Unhandled,
+        Err(error) => error_outcome(vm, instr_pc, error),
+    }
+}
+
+#[inline(never)]
+pub(super) fn unpack_array_op(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    args: ExtArgs,
+    instr_pc: u32,
+    pc: &mut u32,
+    base: usize,
+) -> ExtOutcome {
+    match iter::builtin::unpack_array_builtin(vm, host, base, args.arg0, args.payload) {
+        Ok(true) => {
+            let delta = sign_extend_24(args.payload);
+            if delta != 0 {
+                *pc = (i64::from(instr_pc) + 2 + delta) as u32;
+            }
+            ExtOutcome::Continue
+        }
+        Ok(false) => {
+            if sign_extend_24(args.payload) == 0
+                && let Err(error) =
+                    iter::protocol::unpack_array_slow(vm, host, base, args.arg0, args.payload)
+            {
+                return error_outcome(vm, instr_pc, error);
+            }
+            ExtOutcome::Continue
+        }
         Err(error) => error_outcome(vm, instr_pc, error),
     }
 }

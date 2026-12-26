@@ -31,6 +31,23 @@ const NOT_DATE: &str = "this is not a Date object.";
 const NOT_PRIMITIVE: &str = "cannot convert object to primitive value";
 const TO_PRIMITIVE_NAME: &str = "[Symbol.toPrimitive]";
 
+/// Allocates an empty `Date` instance with clipped millisecond bits `time_bits`.
+/// Roots `proto` under `gc_zeal` and pops directly from `free_heads[0]` otherwise.
+#[inline(always)]
+pub(crate) fn alloc_date_object(vm: &mut Vm, proto: ObjectId, time_bits: u64) -> ObjectId {
+    #[cfg(not(feature = "gc_zeal"))]
+    {
+        vm.heap.alloc_date_fast(proto, time_bits)
+    }
+    #[cfg(feature = "gc_zeal")]
+    {
+        let mut header = crate::heap::ObjHeader::new(ObjectKind::Date);
+        header.proto = Some(proto);
+        header.payload = time_bits;
+        vm.rooted_alloc_object(SlabClass::Class0, header)
+    }
+}
+
 fn require_date(vm: &Vm, this: Value) -> R<ObjectId> {
     this.as_object()
         .filter(|id| vm.heap.kind_of(*id) == ObjectKind::Date)
@@ -48,6 +65,14 @@ fn store_time(vm: &mut Vm, id: ObjectId, time: f64) -> Value {
     header.payload = clipped.to_bits();
     vm.heap.set_header(id, &header);
     Value::from_number(clipped)
+}
+
+fn hint_value(vm: &mut Vm, hint: &str) -> Value {
+    if (2..=7).contains(&hint.len()) && hint.is_ascii() {
+        let id = vm.heap.strings.intern_short_ascii(hint.as_bytes());
+        return Value::from_string(id);
+    }
+    sval(vm, hint)
 }
 
 fn to_primitive_impl(
@@ -72,7 +97,7 @@ fn to_primitive_impl(
                     ),
                 ));
             }
-            let hint = sval(vm, hint);
+            let hint = hint_value(vm, hint);
             let result = vm.call_value(exotic, value, &[hint], host)?;
             if result.is_object() {
                 return Err(err(ErrorKind::TypeError, NOT_PRIMITIVE));
@@ -88,6 +113,14 @@ fn to_primitive_impl(
     for atom in order {
         let method = get_property(vm, host, value, atom)?;
         if is_callable(vm, method) {
+            if let Some(id) = value.as_object()
+                && vm.heap.kind_of(id) == ObjectKind::Date
+                && crate::builtins::number::is_construct_call(vm, method, get_time_native)
+            {
+                return Ok(Value::from_number(f64::from_bits(
+                    vm.heap.header(id).payload,
+                )));
+            }
             let result = vm.call_value(method, value, &[], host)?;
             if !result.is_object() {
                 return Ok(result);
@@ -112,11 +145,28 @@ fn date_to_primitive(
     let Some(hint_id) = arg(args, 0).as_string() else {
         return Err(err(ErrorKind::TypeError, "invalid hint"));
     };
-    let hint = vm.heap.strings.to_rust_string_lossy(hint_id);
-    match hint.as_str() {
-        "number" => to_primitive_impl(vm, host, this, None, false),
-        "string" | "default" => to_primitive_impl(vm, host, this, None, true),
-        _ => Err(err(ErrorKind::TypeError, "invalid hint")),
+    let hint_string = match vm.heap.strings.text(hint_id) {
+        Some(text) => match hint_from_text(text) {
+            Some(value) => value,
+            None => return Err(err(ErrorKind::TypeError, "invalid hint")),
+        },
+        None => match vm.heap.strings.name_text(hint_id).as_str() {
+            "number" => false,
+            "string" | "default" => true,
+            _ => return Err(err(ErrorKind::TypeError, "invalid hint")),
+        },
+    };
+    to_primitive_impl(vm, host, this, None, hint_string)
+}
+
+fn hint_from_text(text: crate::string::Text<'_>) -> Option<bool> {
+    use crate::string::Text;
+    if text.eq_text(Text::Latin1(b"number")) {
+        Some(false)
+    } else if text.eq_text(Text::Latin1(b"string")) || text.eq_text(Text::Latin1(b"default")) {
+        Some(true)
+    } else {
+        None
     }
 }
 
@@ -204,8 +254,15 @@ fn adjust_year(year: f64) -> f64 {
     }
 }
 
+fn number_arg(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<f64> {
+    if let Some(number) = value.as_f64() {
+        return Ok(number);
+    }
+    to_num(vm, host, value)
+}
+
 fn component_time(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, args: &[Value], utc: bool) -> R<f64> {
-    let year = adjust_year(to_num(vm, host, arg(args, 0))?);
+    let year = adjust_year(number_arg(vm, host, arg(args, 0))?);
     let month = optional_num(vm, host, args, 1)?.unwrap_or(0.0);
     let date = optional_num(vm, host, args, 2)?.unwrap_or(1.0);
     let hours = optional_num(vm, host, args, 3)?.unwrap_or(0.0);
@@ -221,15 +278,18 @@ fn single_arg_time(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R
     if let Some(id) = value.as_string() {
         return parse_string_id(vm, host, id);
     }
-    if let Some(id) = value.as_object()
-        && vm.heap.kind_of(id) == ObjectKind::Date
-    {
-        return Ok(f64::from_bits(vm.heap.header(id).payload));
-    }
-    if let Some(time) = crate::vm::host_date_time(vm, host, value) {
-        return Ok(time);
+    if let Some(id) = value.as_object() {
+        if vm.heap.kind_of(id) == ObjectKind::Date {
+            return Ok(f64::from_bits(vm.heap.header(id).payload));
+        }
+        if let Some(time) = crate::vm::host_date_time(vm, host, value) {
+            return Ok(time);
+        }
     }
     let primitive = to_primitive_impl(vm, host, value, Some("default"), false)?;
+    if let Some(number) = primitive.as_f64() {
+        return Ok(number);
+    }
     if let Some(id) = primitive.as_string() {
         return parse_string_id(vm, host, id);
     }
@@ -243,9 +303,18 @@ fn date_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Val
     }
     let time = match args {
         [] => host.now_ms(),
-        [value] => single_arg_time(vm, host, *value)?,
+        [value] => match value.as_f64() {
+            Some(number) => number,
+            None => single_arg_time(vm, host, *value)?,
+        },
         _ => component_time(vm, host, args, false)?,
     };
+    if this.as_object() == vm.intrinsics.date_ctor
+        && let Some(date_proto) = vm.intrinsics.date_proto
+    {
+        let id = alloc_date_object(vm, date_proto, dm::time_clip(time).to_bits());
+        return Ok(Value::from_object(id));
+    }
     let proto = match this
         .as_object()
         .and_then(|id| crate::vm::fast_prototype(vm, id, Atom::PROTOTYPE))
@@ -370,7 +439,7 @@ fn optional_num(
     index: usize,
 ) -> R<Option<f64>> {
     let value = args.get(index).copied();
-    value.map(|value| to_num(vm, host, value)).transpose()
+    value.map(|value| number_arg(vm, host, value)).transpose()
 }
 
 #[derive(Clone, Copy)]
@@ -550,7 +619,10 @@ fn to_temporal_instant(
 
 #[optimize(size)]
 fn to_json(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value]) -> R<Value> {
-    let primitive = to_primitive_impl(vm, host, this, Some("number"), false)?;
+    let primitive = match crate::vm::ops::date_time_number_fast(vm, this) {
+        Some(time) => Value::from_number(time),
+        None => to_primitive_impl(vm, host, this, Some("number"), false)?,
+    };
     if primitive.is_number() {
         let number = primitive.as_f64().unwrap_or(f64::NAN);
         if !number.is_finite() {
@@ -564,11 +636,18 @@ fn to_json(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Valu
     }
     let atom = vm.atoms.intern("toISOString");
     let method = get_property(vm, host, this, atom)?;
+    if let Some(id) = this.as_object()
+        && vm.heap.kind_of(id) == ObjectKind::Date
+        && crate::builtins::number::is_construct_call(vm, method, to_iso_string)
+    {
+        let t = get_time_value(vm, this)?;
+        return Ok(sval(vm, &dm::to_iso_string(t)?));
+    }
     vm.call_value(method, this, &[], host)
 }
 
 #[optimize(size)]
-fn install_to_primitive(vm: &mut Vm, date_proto: ObjectId) {
+fn install_to_primitive(vm: &mut Vm, date_proto: ObjectId) -> Option<ObjectId> {
     let name_atom = vm.atoms.intern(TO_PRIMITIVE_NAME);
     let native = vm.register_native(name_atom, date_to_primitive);
     if let Some(id) = native.as_object() {
@@ -579,6 +658,7 @@ fn install_to_primitive(vm: &mut Vm, date_proto: ObjectId) {
     set_function_meta(vm, native, TO_PRIMITIVE_NAME, 1);
     let atom = Atom::from_symbol(SYMBOL_TO_PRIMITIVE);
     let _ = define_data(vm, date_proto, atom, native, PropertyFlags::CONFIGURABLE);
+    native.as_object()
 }
 
 const DATE_METHODS: &[MethodSpec] = &[
@@ -655,7 +735,17 @@ pub fn install_date_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         let flags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
         let _ = define_data(vm, date_proto, gmt_atom, utc, flags);
     }
-    install_to_primitive(vm, date_proto);
+    let date_to_primitive = install_to_primitive(vm, date_proto);
+    intrinsics.date_proto = Some(date_proto);
+    intrinsics.date_ctor = constructor.as_object();
+    intrinsics.date_value_of = super::object::own_entry(vm, date_proto, Atom::VALUE_OF)
+        .and_then(|entry| entry.value.as_object());
+    intrinsics.date_to_primitive = date_to_primitive;
+    let iso_atom = vm.atoms.intern("toISOString");
+    intrinsics.date_to_json = super::object::own_entry(vm, date_proto, Atom::TO_JSON)
+        .and_then(|entry| entry.value.as_object());
+    intrinsics.date_to_iso_string = super::object::own_entry(vm, date_proto, iso_atom)
+        .and_then(|entry| entry.value.as_object());
     vm.exit_roots(base);
 }
 
@@ -864,6 +954,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn constructor_fast_paths_keep_subclassing_and_hints() {
+        assert_eq!(eval("var d = new Date(1234); [d.getTime(), new Date(d).getTime(), new Date(NaN).getTime()].join('|')"), "1234|1234|NaN");
+        assert_eq!(eval("var log = []; var o = { valueOf: function () { log.push('v'); return 0; }, [Symbol.toPrimitive]: function (h) { log.push(h); return 5; } }; var d = new Date(o); [d.getTime(), log.join(',')].join('|')"), "5|default");
+        assert_eq!(eval("class D extends Date {} var d = new D(7); [d instanceof D, d.getTime(), Object.getPrototypeOf(d) === D.prototype].join('|')"), "true|7|true");
+        assert_eq!(eval("var d = new Date(5); var hint = 'num' + 'ber'; d[Symbol.toPrimitive](hint)"), "5");
+        assert_eq!(eval_err("Date.prototype[Symbol.toPrimitive].call(new Date(0), 'Default')"), ErrorKind::TypeError);
+        assert_eq!(eval("new Date(2020, 0, 1, 2, 3, 4, 5).getTime()"), "1577844184005");
+    }
+
+    #[test]
+    fn date_primitive_fast_paths_keep_patched_methods() {
+        assert_eq!(eval("var d = new Date(1000); [d - new Date(0), JSON.stringify({d: d})].join('|')"), "1000|{\"d\":\"1970-01-01T00:00:01.000Z\"}");
+        assert_eq!(eval("var d = new Date(1000); d.valueOf = function () { return 7; }; d - 0"), "7");
+    }
     /// Only a call without arguments means now.
     #[test]
     fn a_date_from_a_missing_value_is_invalid() {

@@ -6,7 +6,10 @@
 //! clause as comparing the value with one case after the other, which these tests do as well.
 
 use super::{compile_source, eval_both, run_with};
-use crate::compiler::bytecode::{ChunkBody, Opcode, decode_bx, decode_op, encode_abx};
+use crate::compiler::bytecode::{
+    ChunkBody, CompareTest, ExtOp, Opcode, PRIM_TYPE, PRIM_TYPE_LAST, TYPEOF_SWITCH_TABLE,
+    decode_a, decode_bx, decode_op, encode_abx, encode_sjx,
+};
 use crate::compiler::{deserialize_chunk, instruction_words, serialize_chunk, verify_chunk};
 use crate::value::{ChunkId, Value};
 use crate::{DefaultHost, Engine};
@@ -46,6 +49,60 @@ fn ops(body: &ChunkBody) -> Vec<Opcode> {
 
 fn count(ops: &[Opcode], op: Opcode) -> usize {
     ops.iter().filter(|&&other| other == op).count()
+}
+
+fn has_typeof_switch(body: &ChunkBody) -> bool {
+    let mut pc = 0;
+    while let Some(&word) = body.code.get(pc) {
+        if decode_op(word) == Opcode::Switch && body.code.get(pc + 1) == Some(&TYPEOF_SWITCH_TABLE)
+        {
+            return true;
+        }
+        pc += instruction_words(word);
+    }
+    false
+}
+
+fn has_same_type_cmp(body: &ChunkBody) -> bool {
+    let mut pc = 0;
+    while let Some(&word) = body.code.get(pc) {
+        if decode_op(word) == Opcode::CmpJmp
+            && body
+                .code
+                .get(pc + 1)
+                .copied()
+                .and_then(CompareTest::from_payload)
+                == Some(CompareTest::SameType)
+        {
+            return true;
+        }
+        pc += instruction_words(word);
+    }
+    false
+}
+
+fn has_type_prim_jmp(body: &ChunkBody) -> bool {
+    let mut pc = 0;
+    while let Some(&word) = body.code.get(pc) {
+        if decode_op(word) == Opcode::CmpPrimJmp
+            && (PRIM_TYPE..=PRIM_TYPE_LAST).contains(&decode_bx(word))
+        {
+            return true;
+        }
+        pc += instruction_words(word);
+    }
+    false
+}
+
+fn has_ext_op(body: &ChunkBody, target: ExtOp) -> bool {
+    let mut pc = 0;
+    while let Some(&word) = body.code.get(pc) {
+        if decode_op(word) == Opcode::Ext && decode_a(word) == target as u8 {
+            return true;
+        }
+        pc += instruction_words(word);
+    }
+    false
 }
 
 const VALUES: &str =
@@ -333,6 +390,7 @@ fn a_loop_through_a_table_or_a_text_counts_its_rounds() {
     for body in [
         "switch (v) { case 1: continue; case 2: case 3: case 4: return 1 }",
         "switch (v) { case 'a': case 'b': case 'c': case 'd': return 1 }",
+        "switch (typeof v) { case 'number': continue; case 'string': return 1 }",
         "if (v === 'a') return 1",
         "if (v !== 'a') continue; return 1",
     ] {
@@ -474,18 +532,188 @@ fn typeof_switch_and_equality_match_v8() {
          :num,string:str,string:def|u|d1|ReferenceError|s|\
          u,o,b,n,s,d,d,o,f|same,diff,same,diff|10",
     );
-    let small_ops = ops(&body_named(source, "swSmall"));
-    assert!(small_ops.contains(&Opcode::CmpPrimJmp));
-    assert!(!small_ops.contains(&Opcode::Switch));
+    let small = body_named(source, "swSmall");
+    let small_ops = ops(&small);
+    assert!(has_typeof_switch(&small));
+    assert!(!has_type_prim_jmp(&small));
     assert!(!small_ops.contains(&Opcode::CmpConstJmp));
-    let dup_ops = ops(&body_named(source, "swDupAndMidDefault"));
-    assert!(dup_ops.contains(&Opcode::CmpPrimJmp));
-    assert!(!dup_ops.contains(&Opcode::Switch));
+    let dup = body_named(source, "swDupAndMidDefault");
+    let dup_ops = ops(&dup);
+    assert!(has_typeof_switch(&dup));
+    assert!(!dup_ops.contains(&Opcode::CmpPrimJmp));
+    assert!(!dup_ops.contains(&Opcode::Ext));
     let non_lit_ops = ops(&body_named(source, "swNonLiteral"));
     assert!(!non_lit_ops.contains(&Opcode::CmpPrimJmp));
+    assert!(!non_lit_ops.contains(&Opcode::Switch));
     let undecl_ops = ops(&body_named(source, "swUndeclared"));
     assert!(!undecl_ops.contains(&Opcode::CmpPrimJmp));
-    let large_ops = ops(&body_named(source, "swLarge"));
-    assert!(large_ops.contains(&Opcode::Switch));
+    assert!(!undecl_ops.contains(&Opcode::Switch));
+    let large = body_named(source, "swLarge");
+    let large_ops = ops(&large);
+    assert!(has_typeof_switch(&large));
     assert!(!large_ops.contains(&Opcode::CmpPrimJmp));
+    assert!(!large_ops.contains(&Opcode::Ext));
+    let same = body_named(source, "sameType");
+    assert!(has_same_type_cmp(&same));
+    assert!(!ops(&same).contains(&Opcode::Ext));
+    let same_undef = body_named(source, "sameTypeUndeclared");
+    assert!(!has_same_type_cmp(&same_undef));
+    assert!(ops(&same_undef).contains(&Opcode::Ext));
+}
+
+#[test]
+fn typeof_switch_table_and_same_type_edge_cases() {
+    let source = "\
+        function swOne(x) { \
+          switch (typeof x) { case 'number': return 'n'; default: return 'd'; } \
+        } \
+        function swZero(x) { \
+          switch (typeof x) { case 'bogus': return 'b'; default: return 'd'; } \
+        } \
+        function swAll(x) { \
+          switch (typeof x) { \
+            case 'undefined': return 'u'; case 'object': return 'o'; \
+            case 'boolean': return 'b'; case 'number': return 'n'; \
+            case 'string': return 's'; case 'symbol': return 'y'; \
+            case 'bigint': return 'i'; case 'function': return 'f'; \
+          } \
+          return 'none'; \
+        } \
+        function swNoDefault(x) { \
+          let out = 'miss'; \
+          switch (typeof x) { \
+            case 'number': out = 'n'; break; case 'string': out = 's'; break; \
+          } \
+          return out; \
+        } \
+        function sameAll(a, b) { \
+          const eq = (typeof a == typeof b) ? 1 : 0; \
+          const neq = (typeof a != typeof b) ? 1 : 0; \
+          const seq = (typeof a === typeof b) ? 1 : 0; \
+          const sneq = (typeof a !== typeof b) ? 1 : 0; \
+          const neg = !(typeof a != typeof b) ? 1 : 0; \
+          return '' + eq + neq + seq + sneq + neg; \
+        } \
+        function mutOrder() { \
+          let x = 1; \
+          const a = (typeof x == typeof (x = 'str')) ? 'same' : 'diff'; \
+          let y = 'hi'; \
+          const b = (typeof y === typeof (y = 'bye')) ? 'same' : 'diff'; \
+          const log = []; \
+          const f = (t, v) => { log.push(t); return v; }; \
+          const c = (typeof f('l', 1.5) == typeof f('r', NaN)) ? 'same' : 'diff'; \
+          let tdz = 'no'; \
+          try { \
+            if (typeof late == typeof f('skip', 1)) tdz = 'yes'; \
+            let late = 1; \
+          } catch (e) { tdz = e.name; } \
+          return [a, x, b, c, log.join(','), tdz].join(':'); \
+        } \
+        function sameWith() { \
+          let x = 1; let y = 'a'; \
+          with ({ x: 'b' }) { return (typeof x == typeof y) ? 'same' : 'diff'; } \
+        } \
+        const revFn = Proxy.revocable(() => 1, {}); \
+        revFn.revoke(); \
+        const fnProxy = new Proxy(() => 1, {}); \
+        const objProxy = new Proxy({}, {}); \
+        const vals = [undefined, null, false, 0, -0, NaN, 1.5, 'a', Symbol(), 1n, \
+          {}, () => {}, Math.max, fnProxy, objProxy, revFn.proxy]; \
+        [vals.map(swAll).join(''), \
+          [swOne(1), swOne('a'), swZero(1), swNoDefault(1), swNoDefault('a'), \
+            swNoDefault(true)].join(','), \
+          [sameAll(1, 2), sameAll(1, 1.5), sameAll(0, -0), sameAll(1, NaN), \
+            sameAll(1, '1'), sameAll(null, {}), sameAll(null, undefined), \
+            sameAll(() => {}, Math.max), sameAll(fnProxy, () => {}), \
+            sameAll(objProxy, {}), sameAll(fnProxy, objProxy), \
+            sameAll(revFn.proxy, Math.max), sameAll(1n, 2n), sameAll(1n, 1), \
+            sameAll(Symbol('a'), Symbol('b')), sameAll(true, false)].join(','), \
+          mutOrder(), sameWith()].join('|')";
+    check(
+        source,
+        "uobnnnnsyiofffof|n,d,d,n,s,miss|\
+         10101,10101,10101,10101,01010,10101,01010,10101,\
+         10101,10101,01010,10101,10101,01010,10101,10101|\
+         diff:str:same:same:l,r:ReferenceError|same",
+    );
+    let one_ops = ops(&body_named(source, "swOne"));
+    assert!(one_ops.contains(&Opcode::CmpPrimJmp));
+    assert!(!one_ops.contains(&Opcode::Switch));
+    assert!(!one_ops.contains(&Opcode::Ext));
+    let zero_ops = ops(&body_named(source, "swZero"));
+    assert!(!zero_ops.contains(&Opcode::CmpPrimJmp));
+    assert!(!zero_ops.contains(&Opcode::Switch));
+    assert!(!zero_ops.contains(&Opcode::Ext));
+    let all = body_named(source, "swAll");
+    assert!(has_typeof_switch(&all));
+    assert!(!ops(&all).contains(&Opcode::Ext));
+    let same = body_named(source, "sameAll");
+    assert!(has_same_type_cmp(&same));
+    assert!(!has_ext_op(&same, ExtOp::TypeOf));
+    assert!(!has_same_type_cmp(&body_named(source, "sameWith")));
+}
+
+#[test]
+fn typeof_switch_and_same_type_verify_and_swap() {
+    let source = "\
+        function swAll(x) { \
+          switch (typeof x) { \
+            case 'undefined': return 0; case 'object': return 1; \
+            case 'boolean': return 2; case 'number': return 3; \
+            case 'string': return 4; case 'symbol': return 5; \
+            case 'bigint': return 6; case 'function': return 7; \
+          } \
+        } \
+        function same(a, b) { return typeof a == typeof b ? 1 : 0; }";
+    let sw = body_named(source, "swAll");
+    verify_chunk(&sw).expect("typeof switch verifies");
+    let restored_sw = deserialize_chunk(&serialize_chunk(&sw)).expect("restore sw");
+    assert_eq!(
+        (restored_sw.code, restored_sw.consts),
+        (sw.code.clone(), sw.consts.clone())
+    );
+    let at = sw
+        .code
+        .iter()
+        .position(|&word| decode_op(word) == Opcode::Switch)
+        .expect("Switch");
+    let reg = decode_a(sw.code[at]);
+    let damage: [&dyn Fn(&mut ChunkBody); 5] = [
+        &|body| body.code[at] = encode_abx(Opcode::Switch, reg, 6),
+        &|body| body.code[at] = encode_abx(Opcode::Switch, reg, 15),
+        &|body| body.code[at + 2 + 7] = encode_abx(Opcode::LoadSmi, 0, 0),
+        &|body| body.code[at + 2] = encode_sjx(Opcode::Jmp, -10),
+        &|body| {
+            let mut short = body.code[..at + 9].to_vec();
+            short[at + 8] = encode_abx(Opcode::Return, 0, 0);
+            body.code = short.into_boxed_slice();
+        },
+    ];
+    for (index, apply) in damage.iter().enumerate() {
+        let mut bad = sw.clone();
+        apply(&mut bad);
+        assert!(verify_chunk(&bad).is_err(), "typeof switch damage {index}");
+    }
+    let same = body_named(source, "same");
+    verify_chunk(&same).expect("same type verifies");
+    let restored_same = deserialize_chunk(&serialize_chunk(&same)).expect("restore same");
+    assert_eq!(
+        (restored_same.code, restored_same.consts),
+        (same.code, same.consts)
+    );
+    for bad_header in [
+        encode_abx(Opcode::CmpImmJmp, 0, 0),
+        encode_abx(Opcode::CmpPrimJmp, 0, PRIM_TYPE),
+    ] {
+        let bad = ChunkBody {
+            max_regs: 1,
+            code: Box::from([
+                bad_header,
+                CompareTest::SameType.payload(true),
+                encode_abx(Opcode::Return, 0, 0),
+            ]),
+            ..ChunkBody::default()
+        };
+        assert!(verify_chunk(&bad).is_err());
+    }
 }

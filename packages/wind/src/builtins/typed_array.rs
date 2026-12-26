@@ -242,9 +242,7 @@ fn is_sloppy_closure(vm: &Vm, value: Value) -> bool {
     let Some(chunk) = crate::vm::upvalue::closure_chunk(header) else {
         return false;
     };
-    !vm.chunks
-        .get(chunk)
-        .and_then(|entry| entry.flags())
+    !vm.chunk_flags(chunk)
         .is_some_and(|flags| flags.has(crate::compiler::bytecode::ChunkFlags::STRICT))
 }
 
@@ -565,6 +563,7 @@ pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     install_methods(vm, &mut host, ta_value, TA_METHODS);
     let values_atom = vm.atoms.intern("values");
     if let Ok(values_fn) = get_property(vm, &mut host, ta_value, values_atom) {
+        intrinsics.typed_array_values = values_fn.as_object();
         let _ = define_data(
             vm,
             ta_proto,

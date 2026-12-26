@@ -8,7 +8,9 @@
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
-use crate::heap::{FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, ObjHeader, ObjectKind, ProxyData};
+use crate::heap::{
+    FLAG_EXTENSIBLE, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, ObjHeader, ObjectKind, ProxyData,
+};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
 
@@ -45,7 +47,7 @@ pub(crate) type Properties = SmallVec<[NamedProperty; 8]>;
 fn holds_by_name(vm: &Vm, header: ObjHeader, atom: Atom) -> bool {
     header.kind.is_ordinary_like()
         && header.shape != ShapeId::PROXY
-        && (header.elements.is_none() || atom_index(vm, atom).is_none())
+        && (header.elements.is_none() || vm.atoms.index_of(atom).is_none())
 }
 
 fn accepts_writes(flags: PropertyFlags) -> bool {
@@ -113,7 +115,7 @@ fn read_dense_array(vm: &mut Vm, header: ObjHeader, atom: Atom) -> Option<Value>
             .map_or(0, |elements| vm.heap.elements.len(elements));
         return Some(Value::from_u32(len));
     }
-    if let Some(index) = atom_index(vm, atom) {
+    if let Some(index) = vm.atoms.index_of(atom) {
         let value = header
             .elements
             .and_then(|elements| vm.heap.elements.get_elem(elements, index))?;
@@ -150,21 +152,82 @@ pub(crate) fn read_cached(vm: &mut Vm, id: ObjectId, atom: Atom) -> Option<Value
     (!found.is_empty()).then_some(found)
 }
 
-const GET_OWN_INLINE: u8 = 1;
+const TRAP_NO_DEFINE: u8 = 0xE;
+
+#[inline(always)]
+fn trap_index(atom: Atom) -> Option<usize> {
+    match atom {
+        Atom::GET => Some(0),
+        Atom::SET => Some(1),
+        Atom::HAS => Some(2),
+        Atom::DELETE_PROPERTY => Some(3),
+        Atom::OWN_KEYS => Some(4),
+        Atom::GET_OWN_PROPERTY_DESCRIPTOR => Some(5),
+        _ => None,
+    }
+}
 
 /// Reads `handler.get` from the cached inline slot when `handler`'s shape still matches.
 /// Populates the cache on first hit; returns `None` when the general path must run.
 #[inline(always)]
 pub(crate) fn read_get_trap(vm: &mut Vm, payload: u32, data: ProxyData) -> Option<Option<Value>> {
+    read_trap_slot(vm, payload, data, 0, Atom::GET)
+}
+
+#[inline(always)]
+pub(crate) fn read_set_trap(vm: &mut Vm, payload: u32, data: ProxyData) -> Option<Option<Value>> {
+    read_trap_slot(vm, payload, data, 1, Atom::SET)
+}
+
+#[inline(always)]
+pub(crate) fn read_has_trap(vm: &mut Vm, payload: u32, data: ProxyData) -> Option<Option<Value>> {
+    read_trap_slot(vm, payload, data, 2, Atom::HAS)
+}
+
+#[inline(always)]
+pub(crate) fn read_delete_trap(
+    vm: &mut Vm,
+    payload: u32,
+    data: ProxyData,
+) -> Option<Option<Value>> {
+    read_trap_slot(vm, payload, data, 3, Atom::DELETE_PROPERTY)
+}
+
+/// Reads any proxy trap from `ProxyData`'s inline slot cache or plain prototype cache.
+/// Returns `None` only when an accessor or exotic handler requires the general `get_trap`.
+#[inline(always)]
+pub(crate) fn read_trap(
+    vm: &mut Vm,
+    payload: u32,
+    data: ProxyData,
+    atom: Atom,
+) -> Option<Option<Value>> {
+    if let Some(idx) = trap_index(atom) {
+        return read_trap_slot(vm, payload, data, idx, atom);
+    }
     let handler_id = data.handler.as_object()?;
+    let trap = read_cached(vm, handler_id, atom)?;
+    Some((!trap.is_nullish()).then_some(trap))
+}
+
+#[inline(always)]
+fn read_trap_slot(
+    vm: &mut Vm,
+    payload: u32,
+    data: ProxyData,
+    idx: usize,
+    atom: Atom,
+) -> Option<Option<Value>> {
+    let handler_id = data.handler.as_object()?;
+    let slot = data.trap_slot(idx);
     let g = handler_id.raw() as usize;
-    if data.get_kind == GET_OWN_INLINE
+    if slot < TRAP_NO_DEFINE
         && let Some(&[hg0, hg1]) = vm.heap.cells.get(g..).and_then(|s| s.first_chunk::<2>())
         && hg0[0] as u32 == data.handler_shape.0
         && (((hg1[1] >> 16) & 0xFF) == ObjectKind::Ordinary as u64
             || ((hg1[1] >> 16) & 0xFF) == ObjectKind::DomNode as u64)
     {
-        let slot = usize::from(data.get_slot);
+        let slot = usize::from(slot);
         let trap = vm
             .heap
             .cells
@@ -172,37 +235,133 @@ pub(crate) fn read_get_trap(vm: &mut Vm, payload: u32, data: ProxyData) -> Optio
             .map(|cell| Value::from_bits(cell[slot & 1]))?;
         return Some((!trap.is_nullish()).then_some(trap));
     }
-    read_get_trap_slow(vm, payload, handler_id)
+    read_trap_slow(vm, payload, handler_id, idx, atom)
 }
 
 #[cold]
 #[inline(never)]
-fn read_get_trap_slow(vm: &mut Vm, payload: u32, handler_id: ObjectId) -> Option<Option<Value>> {
+fn read_trap_slow(
+    vm: &mut Vm,
+    payload: u32,
+    handler_id: ObjectId,
+    idx: usize,
+    atom: Atom,
+) -> Option<Option<Value>> {
     let hh = vm.heap.header(handler_id);
     if hh.kind.is_ordinary_like()
         && hh.shape.is_dynamic()
         && hh.elements.is_none()
-        && let Some(slot) = vm.heap.shapes.lookup(hh.shape, Atom::GET)
+        && let Some(slot) = vm.heap.shapes.lookup(hh.shape, atom)
         && !slot.flags.is_accessor()
         && slot.offset < u16::from(hh.inline_cap)
+        && slot.offset < u16::from(TRAP_NO_DEFINE)
     {
         if let Some(mut entry) = vm.heap.proxies.get_raw_mut_same_bytes(payload) {
-            entry.get_kind = GET_OWN_INLINE;
-            entry.get_slot = slot.offset;
-            entry.handler_shape = hh.shape;
+            if entry.handler_shape != hh.shape {
+                entry.trap_slots = [0xFF; 3];
+                entry.handler_shape = hh.shape;
+            }
+            entry.set_trap_slot(idx, slot.offset as u8);
         }
         let trap = vm.heap.inline_value(handler_id, slot.offset as u8);
         return Some((!trap.is_nullish()).then_some(trap));
     }
-    let trap = read_cached(vm, handler_id, Atom::GET)?;
+    let trap = read_cached(vm, handler_id, atom)?;
     Some((!trap.is_nullish()).then_some(trap))
+}
+
+/// Whether a definition on `receiver` forwards directly to `target`, caching the absence of
+/// define traps in `ProxyData` slot 5 guarded by `handler_shape` and `global_proto_epoch`.
+#[inline]
+pub(crate) fn proxy_defines_on(vm: &mut Vm, receiver: Value, target: ObjectId) -> bool {
+    let Some(recv_id) = receiver.as_object() else {
+        return false;
+    };
+    let (kind, raw) = vm.heap.kind_payload_of(recv_id);
+    if kind != ObjectKind::Proxy {
+        return false;
+    }
+    let Some(&data) = vm.heap.proxies.get_raw(raw) else {
+        return false;
+    };
+    if data.revoked || data.target.as_object() != Some(target) {
+        return false;
+    }
+    let Some(handler_id) = data.handler.as_object() else {
+        return false;
+    };
+    if data.trap_slot(5) == TRAP_NO_DEFINE
+        && let Some(obj_proto) = vm.intrinsics.object_proto
+        && vm.proto_cache.proxy_define_clear_epoch == vm.heap.shapes.global_proto_epoch()
+        && let Some(&[hg0, hg1]) = vm
+            .heap
+            .cells
+            .get(handler_id.raw() as usize..)
+            .and_then(|s| s.first_chunk::<2>())
+        && hg0[0] == (u64::from(data.handler_shape.0) | (u64::from(obj_proto.raw()) << 32))
+        && ((hg1[1] >> 16) & 0xFF) == ObjectKind::Ordinary as u64
+    {
+        return true;
+    }
+    proxy_defines_on_slow(vm, raw, handler_id)
+}
+
+#[cold]
+#[inline(never)]
+fn proxy_defines_on_slow(vm: &mut Vm, raw: u32, handler_id: ObjectId) -> bool {
+    let hh = vm.heap.header(handler_id);
+    if hh.kind == ObjectKind::Ordinary
+        && hh.shape.is_dynamic()
+        && hh.proto == vm.intrinsics.object_proto
+        && vm
+            .heap
+            .shapes
+            .lookup(hh.shape, Atom::GET_OWN_PROPERTY_DESCRIPTOR)
+            .is_none()
+        && vm
+            .heap
+            .shapes
+            .lookup(hh.shape, Atom::DEFINE_PROPERTY)
+            .is_none()
+        && object_proto_lacks_define_traps(vm)
+    {
+        if let Some(mut entry) = vm.heap.proxies.get_raw_mut_same_bytes(raw) {
+            if entry.handler_shape != hh.shape {
+                entry.trap_slots = [0xFF; 3];
+                entry.handler_shape = hh.shape;
+            }
+            entry.set_trap_slot(5, TRAP_NO_DEFINE);
+        }
+        return true;
+    }
+    read_cached(vm, handler_id, Atom::GET_OWN_PROPERTY_DESCRIPTOR).is_some_and(Value::is_nullish)
+        && read_cached(vm, handler_id, Atom::DEFINE_PROPERTY).is_some_and(Value::is_nullish)
+}
+
+fn object_proto_lacks_define_traps(vm: &mut Vm) -> bool {
+    let epoch = vm.heap.shapes.global_proto_epoch();
+    if vm.proto_cache.proxy_define_clear_epoch == epoch {
+        return true;
+    }
+    let Some(proto) = vm.intrinsics.object_proto else {
+        return false;
+    };
+    let header = vm.heap.header(proto);
+    let clear = header.flags & FLAG_IS_PROTO != 0
+        && read(vm, proto, Atom::GET_OWN_PROPERTY_DESCRIPTOR) == Some(None)
+        && read(vm, proto, Atom::DEFINE_PROPERTY) == Some(None);
+    if clear {
+        vm.proto_cache.proxy_define_clear_epoch = epoch;
+    }
+    clear
 }
 
 fn has_dense_array(vm: &Vm, header: ObjHeader, atom: Atom) -> bool {
     if atom == Atom::LENGTH {
         return true;
     }
-    atom_index(vm, atom)
+    vm.atoms
+        .index_of(atom)
         .and_then(|index| vm.heap.elements.get_elem(header.elements?, index))
         .is_some_and(|value| !value.is_empty())
 }
@@ -350,7 +509,7 @@ fn has_own_atom(vm: &mut Vm, header: ObjHeader, atom: Atom) -> Option<bool> {
         if atom == Atom::LENGTH {
             return Some(true);
         }
-        if let Some(index) = atom_index(vm, atom)
+        if let Some(index) = vm.atoms.index_of(atom)
             && header
                 .elements
                 .and_then(|e| vm.heap.elements.get_elem(e, index))
@@ -380,7 +539,7 @@ fn has_own_atom(vm: &mut Vm, header: ObjHeader, atom: Atom) -> Option<bool> {
         return None;
     }
     if header.elements.is_some()
-        && let Some(index) = atom_index(vm, atom)
+        && let Some(index) = vm.atoms.index_of(atom)
         && header
             .elements
             .and_then(|e| vm.heap.elements.get_elem(e, index))
@@ -429,6 +588,97 @@ pub(crate) fn allows_any_answer(vm: &Vm, target: Value, atom: Atom) -> bool {
             .map(|slot| slot.flags)
     };
     flags.is_none_or(|flags| flags.contains(PropertyFlags::CONFIGURABLE))
+}
+
+/// Whether `target` has no non-configurable non-writable data or unsettable accessor
+/// property, so any `get` or `set` trap result satisfies proxy invariants.
+#[inline(always)]
+pub(crate) fn target_allows_any_get_set(vm: &Vm, target: Value) -> bool {
+    let Some(id) = target.as_object() else {
+        return false;
+    };
+    if vm.global_object == Some(id) {
+        return false;
+    }
+    let Some(&[g0, g1]) = vm
+        .heap
+        .cells
+        .get(id.raw() as usize..)
+        .and_then(|s| s.first_chunk::<2>())
+    else {
+        return false;
+    };
+    let shape = ShapeId(g0[0] as u32);
+    let word3 = g1[1];
+    let flags = word3 as u16;
+    if flags & (FLAG_FROZEN | FLAG_SEALED) != 0 {
+        return false;
+    }
+    let kind = ((word3 >> 16) & 0xFF) as u8;
+    if kind == ObjectKind::Array as u8 {
+        return shape == ShapeId::DENSE_ARRAY
+            || shape == ShapeId::EMPTY
+            || (shape.is_dynamic() && vm.heap.shapes.all_configurable(shape));
+    }
+    (kind == ObjectKind::Ordinary as u8
+        || kind == ObjectKind::DomNode as u8
+        || kind == ObjectKind::Map as u8
+        || kind == ObjectKind::Set as u8)
+        && (g0[1] as u32 == 0 || kind == ObjectKind::Ordinary as u8)
+        && (shape == ShapeId::EMPTY
+            || (shape.is_dynamic() && vm.heap.shapes.all_configurable(shape)))
+}
+
+/// Whether `target` is extensible and cannot have a non-configurable own `atom`, so a
+/// falsish `has` or truish `deleteProperty` trap result satisfies proxy invariants.
+#[inline(always)]
+pub(crate) fn target_allows_any_has_delete(vm: &Vm, target: Value, atom: Atom) -> bool {
+    let Some(id) = target.as_object() else {
+        return false;
+    };
+    if vm.global_object == Some(id) {
+        return false;
+    }
+    let Some(&[g0, g1]) = vm
+        .heap
+        .cells
+        .get(id.raw() as usize..)
+        .and_then(|s| s.first_chunk::<2>())
+    else {
+        return false;
+    };
+    let word3 = g1[1];
+    let flags = word3 as u16;
+    if flags & (FLAG_EXTENSIBLE | FLAG_FROZEN | FLAG_SEALED) != FLAG_EXTENSIBLE {
+        return false;
+    }
+    let shape = ShapeId(g0[0] as u32);
+    let kind = ((word3 >> 16) & 0xFF) as u8;
+    if kind == ObjectKind::Array as u8 {
+        return atom != Atom::LENGTH
+            && (shape == ShapeId::DENSE_ARRAY
+                || shape == ShapeId::EMPTY
+                || (shape.is_dynamic() && vm.heap.shapes.all_configurable(shape)));
+    }
+    (kind == ObjectKind::Ordinary as u8
+        || kind == ObjectKind::DomNode as u8
+        || kind == ObjectKind::Map as u8
+        || kind == ObjectKind::Set as u8)
+        && (g0[1] as u32 == 0 || kind == ObjectKind::Ordinary as u8)
+        && (shape == ShapeId::EMPTY
+            || (shape.is_dynamic() && vm.heap.shapes.all_configurable(shape)))
+}
+
+/// Whether `target` is an unfrozen dense array, whose `length` is always writable.
+/// Writable non-configurable data properties never violate proxy `get` or `set` invariants.
+#[inline]
+pub(crate) fn is_writable_dense_array(vm: &Vm, target: Value) -> bool {
+    target.as_object().is_some_and(|id| {
+        let header = vm.heap.header(id);
+        header.kind == ObjectKind::Array
+            && header.shape == ShapeId::DENSE_ARRAY
+            && header.flags & FLAG_FROZEN == 0
+    })
 }
 
 /// Assigns `value` when that calls nothing and is allowed. Otherwise it returns false and has
@@ -520,9 +770,12 @@ pub(crate) fn delete(vm: &mut Vm, id: ObjectId, atom: Atom, from_source: bool) -
         if !configurable(slot.flags) {
             return Some(false);
         }
-        if let Some(next) = vm.heap.shapes.without(header.shape, atom, from_source) {
-            if from_source
-                && header.shape.is_dynamic()
+        let mut next = vm.heap.shapes.without(header.shape, atom, from_source);
+        if next.is_none() && !from_source && vm.heap.shapes.confirm_computed(header.shape, atom) {
+            next = vm.heap.shapes.without(header.shape, atom, true);
+        }
+        if let Some(next) = next {
+            if header.shape.is_dynamic()
                 && !slot.flags.invalidates_prototype_ic()
                 && let Some(shape_data) = vm.heap.shapes.shape(header.shape)
             {
@@ -620,9 +873,12 @@ fn visit_plain(vm: &Vm, id: ObjectId, mut visit: impl FnMut(NamedProperty)) -> b
 /// Whether a shape or dictionary holds all names of this object. That includes arrays, except
 /// for their `length`, and says nothing about elements.
 pub(crate) fn stores_names(vm: &Vm, id: ObjectId, header: ObjHeader) -> bool {
-    (header.kind.is_ordinary_like() || header.kind == ObjectKind::Array)
-        && header.shape != ShapeId::PROXY
-        && vm.global_object != Some(id)
+    let plain_kind = matches!(
+        header.kind,
+        ObjectKind::Ordinary | ObjectKind::DomNode | ObjectKind::Array | ObjectKind::NativeFn
+    ) || (header.kind == ObjectKind::Closure
+        && header.flags & crate::builtins::object::CLOSURE_META_FLAG != 0);
+    plain_kind && header.shape != ShapeId::PROXY && vm.global_object != Some(id)
 }
 
 /// Visits the string names of an object that stores them, from last to first, until `visit`
@@ -652,6 +908,18 @@ pub(crate) fn enumerable_properties(vm: &Vm, id: ObjectId) -> Option<Properties>
     });
     found.reverse();
     plain.then_some(found)
+}
+
+/// The atom and slot offset of every property of a plain dynamic shape, oldest first.
+pub(crate) fn plain_slots(vm: &Vm, shape: ShapeId) -> Option<SmallVec<[(Atom, u16); 8]>> {
+    vm.heap.shapes.plain_spread_count(shape)?;
+    let props = crate::vm::property_cold::shape_props(vm, shape);
+    Some(
+        props
+            .into_iter()
+            .map(|(atom, offset, _)| (atom, offset))
+            .collect(),
+    )
 }
 
 /// Returns all own properties of `id` in the order of its keys, for a copy. Returns `None` when

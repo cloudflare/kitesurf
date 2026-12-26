@@ -144,7 +144,7 @@ fn s_from_chars(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<
     Ok(Value::from_string(vm.heap.strings.intern_utf16(&units)))
 }
 fn s_from_cp(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
-    let mut units = Vec::with_capacity(args.len());
+    let mut units: SmallVec<[u16; 16]> = SmallVec::with_capacity(args.len());
     for &value in args {
         let number = to_num(vm, host, value)?;
         let valid =
@@ -309,7 +309,12 @@ fn string_search(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], magic
         })
     })
 }
-fn search_forward(vm: &mut Vm, id: StringId, search: StringId, start: usize) -> R<Option<usize>> {
+pub(crate) fn search_forward(
+    vm: &mut Vm,
+    id: StringId,
+    search: StringId,
+    start: usize,
+) -> R<Option<usize>> {
     let found = string_ops::index_of(&mut vm.heap, id, search, start as i64);
     let end = found.map_or(vm.heap.strings.len(id) as usize, |index| {
         index + vm.heap.strings.len(search) as usize
@@ -420,16 +425,35 @@ fn s_to_well(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Value>
     let fixed = string_ops::to_well_formed(&mut vm.heap, id);
     Ok(Value::from_string(fixed))
 }
+#[cfg(feature = "local-unicode-normalize")]
+fn local_locale_order(vm: &mut Vm, left: StringId, right: StringId) -> R<i32> {
+    if left == right {
+        return Ok(0);
+    }
+    let left_id = if vm.heap.strings.is_ascii(left) {
+        left
+    } else {
+        string_ops::normalize(&mut vm.heap, left, NormalizationForm::Nfc)?
+    };
+    let right_id = if vm.heap.strings.is_ascii(right) {
+        right
+    } else {
+        string_ops::normalize(&mut vm.heap, right, NormalizationForm::Nfc)?
+    };
+    Ok(match vm.heap.strings.compare(left_id, right_id) {
+        core::cmp::Ordering::Less => -1,
+        core::cmp::Ordering::Equal => 0,
+        core::cmp::Ordering::Greater => 1,
+    })
+}
+
 fn s_locale(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     with_string(vm, host, this, true, |vm, host, id| {
         with_string(vm, host, arg(args, 0), false, |vm, _host, that| {
             #[cfg(feature = "local-unicode-normalize")]
-            let (left_id, right_id) = (
-                string_ops::normalize(&mut vm.heap, id, NormalizationForm::Nfc)?,
-                string_ops::normalize(&mut vm.heap, that, NormalizationForm::Nfc)?,
-            );
+            let order = local_locale_order(vm, id, that)?;
             #[cfg(not(feature = "local-unicode-normalize"))]
-            let (left_id, right_id) = {
+            let order = {
                 let call_args = [Value::from_string(that)];
                 if let Some(result) = _host.host_call_builtin(
                     vm,
@@ -440,14 +464,11 @@ fn s_locale(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value
                 ) {
                     return result;
                 }
-                (id, that)
-            };
-            let left = vm.heap.strings.code_units(left_id);
-            let right = vm.heap.strings.code_units(right_id);
-            let order = match left.cmp(&right) {
-                core::cmp::Ordering::Less => -1,
-                core::cmp::Ordering::Equal => 0,
-                core::cmp::Ordering::Greater => 1,
+                match vm.heap.strings.compare(id, that) {
+                    core::cmp::Ordering::Less => -1,
+                    core::cmp::Ordering::Equal => 0,
+                    core::cmp::Ordering::Greater => 1,
+                }
             };
             Ok(Value::from_i32(order))
         })
@@ -512,15 +533,18 @@ fn s_norm(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> 
 fn s_pad(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], at_start: bool) -> R<Value> {
     with_string(vm, host, this, true, |vm, host, id| {
         let target = to_length(vm, host, arg(args, 0))? as i64;
-        let fill = if arg(args, 1).is_undefined() {
+        if target <= i64::from(vm.heap.strings.len(id)) {
+            return Ok(Value::from_string(id));
+        }
+        let value = arg(args, 1);
+        let fill = if value.is_undefined() {
             vm.heap.strings.intern_latin1(b" ")
+        } else if let Some(id) = value.as_string() {
+            id
         } else {
-            to_str(vm, host, arg(args, 1))?
+            to_str(vm, host, value)?
         };
-        if target > i64::from(vm.heap.strings.len(id))
-            && target <= i64::from(u32::MAX)
-            && !vm.heap.strings.is_empty(fill)
-        {
+        if target <= i64::from(u32::MAX) && !vm.heap.strings.is_empty(fill) {
             vm.charge_work(target as u64)?;
         }
         let result = if at_start {
@@ -581,6 +605,9 @@ fn string_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Va
         }
         if let Some(symbol) = args[0].as_symbol() {
             return super::symbol::descriptive_string(vm, symbol);
+        }
+        if let Some(id) = vm.heap.strings.primitive_text(args[0]) {
+            return Ok(Value::from_string(id));
         }
         return Ok(Value::from_string(to_str(vm, host, args[0])?));
     }
@@ -886,6 +913,26 @@ mod tests {
             err_kind("String.fromCodePoint(Infinity)"),
             ErrorKind::RangeError
         );
+    }
+
+    #[cfg(feature = "local-unicode-normalize")]
+    #[cfg(feature = "local-unicode-normalize")]
+    #[test]
+    fn locale_compare_orders_ascii_and_normalizes_non_ascii() {
+        let mut env = TestEnv::new();
+        env.cases(&[
+            ("'abc'.localeCompare('abc')", "0"),
+            ("'a'.localeCompare('b')", "-1"),
+            ("'b'.localeCompare('a')", "1"),
+            ("'A'.localeCompare('a') !== 0", "true"),
+            ("'a'.localeCompare('A') === -'A'.localeCompare('a')", "true"),
+            ("'\\u00e9'.localeCompare('e\\u0301')", "0"),
+            ("'z'.localeCompare('\\u00e9') !== 0", "true"),
+            (
+                "'z'.localeCompare('\\u00e9') === -'\\u00e9'.localeCompare('z')",
+                "true",
+            ),
+        ]);
     }
 
     #[test]
