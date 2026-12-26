@@ -499,6 +499,7 @@ pub(super) fn extended_shortcut(
             shortcut == Shortcut::JSON_PARSE,
             argc,
             first,
+            second,
         );
     }
     if shortcut == Shortcut::BIND {

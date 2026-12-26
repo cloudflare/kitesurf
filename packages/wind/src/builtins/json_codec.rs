@@ -22,6 +22,8 @@ mod shape_cache;
 mod string_cache;
 #[path = "json_stringify.rs"]
 mod stringify;
+#[path = "json_picked.rs"]
+mod picked;
 #[path = "json_validator.rs"]
 mod validator;
 use shape_cache::{CacheSlot, KeyMatch, NO_HINT, ShapeHint};
@@ -29,6 +31,7 @@ use string_cache::StringCacheSlot;
 pub(crate) use shape_cache::ShapeCache as JsonShapeCache;
 pub(crate) use validator::validate_json_primitive;
 pub use stringify::json_stringify_value;
+pub(crate) use picked::json_stringify_picked_direct;
 pub(crate) use stringify::{DirectResult, json_stringify_direct, push_json_string};
 use scan::{hex_value, push_utf8_units, scan_ascii_stop, scan_utf16_stop, simple_escape};
 pub(super) use scan::scan_ascii_stop_ascii;

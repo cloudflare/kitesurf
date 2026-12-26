@@ -235,6 +235,11 @@ impl Vm {
                 visit(value);
             }
         }
+        let mut rev = self.active_revive.as_deref();
+        while let Some(active) = rev {
+            active.visit_roots(visit);
+            rev = active.prev.as_deref();
+        }
         self.intrinsics
             .visit_roots(&mut |id| visit(Value::from_object(id)));
     }

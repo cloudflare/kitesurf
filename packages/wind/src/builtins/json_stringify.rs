@@ -41,28 +41,31 @@ const DIGITS2: &[u8; 200] = b"\
 80818283848586878889\
 90919293949596979899";
 
-pub(super) enum Mode {
+pub(super) enum Mode<'a> {
     Direct {
         object_proto: Option<ObjectId>,
         array_proto: Option<ObjectId>,
+        date_proto: Option<ObjectId>,
         object_proto_plain: bool,
         array_proto_plain: bool,
+        date_proto_plain: bool,
         other_plain_protos: SmallVec<[ObjectId; 8]>,
     },
+    Picked(&'a mut super::picked::PickedState<'a>),
     Raw,
 }
 
-impl Mode {
+impl Mode<'_> {
     pub(super) fn is_direct(&self) -> bool {
-        matches!(self, Self::Direct { .. })
+        matches!(self, Self::Direct { .. } | Self::Picked(_))
     }
 }
 
 pub(super) struct Serializer<'a> {
     pub(super) out: JsonBuf,
     pub(super) gap: &'a str,
-    stack: SmallVec<[ObjectId; 16]>,
-    pub(super) mode: Mode,
+    pub(super) stack: SmallVec<[ObjectId; 16]>,
+    pub(super) mode: Mode<'a>,
 }
 
 pub(crate) fn json_stringify_direct(
@@ -72,10 +75,11 @@ pub(crate) fn json_stringify_direct(
 ) -> Result<DirectResult, JsError> {
     let object_proto = vm.intrinsics.object_proto;
     let array_proto = vm.intrinsics.array_proto;
-    let (object_proto_plain, array_proto_plain) = if value.is_object() {
+    let date_proto = vm.intrinsics.date_proto;
+    let (object_proto_plain, array_proto_plain, date_proto_plain) = if value.is_object() {
         crate::vm::name_lists::json_plain_protos(vm)
     } else {
-        (true, true)
+        (true, true, true)
     };
     let (heap, atoms, layouts, scratch) = vm.json_stringify_parts();
     let mut serializer = Serializer {
@@ -85,8 +89,10 @@ pub(crate) fn json_stringify_direct(
         mode: Mode::Direct {
             object_proto,
             array_proto,
+            date_proto,
             object_proto_plain,
             array_proto_plain,
+            date_proto_plain,
             other_plain_protos: SmallVec::new(),
         },
     };
@@ -173,6 +179,15 @@ impl Serializer<'_> {
         self.out.push_byte(b':');
         if !self.gap.is_empty() {
             self.out.push_byte(b' ');
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn write_date_iso(&mut self, t: f64) {
+        let mut buf = [0u8; 29];
+        match crate::builtins::date_math::format_iso_json_bytes(t, &mut buf) {
+            Some(len) => self.out.push_ascii(&buf[..len]),
+            None => self.out.push_ascii(b"null"),
         }
     }
 
@@ -316,7 +331,7 @@ impl Serializer<'_> {
             Mode::Direct {
                 object_proto, array_proto, object_proto_plain, array_proto_plain, ..
             } => Some((*object_proto, *array_proto, *object_proto_plain, *array_proto_plain)),
-            Mode::Raw => None,
+            Mode::Raw | Mode::Picked(_) => None,
         };
         if let Some((object_proto, array_proto, object_proto_plain, array_proto_plain)) = direct {
             let plain = header.kind == ObjectKind::Ordinary && header.aux_u32 == 0
@@ -345,6 +360,24 @@ impl Serializer<'_> {
         depth: usize,
         layouts: Option<&mut [JsonLayoutEntry; JSON_LAYOUTS]>,
     ) -> Result<bool, FastError> {
+        if header.kind == ObjectKind::Date && header.shape == ShapeId::EMPTY {
+            let date_ok = match &self.mode {
+                Mode::Direct {
+                    date_proto,
+                    date_proto_plain,
+                    ..
+                } => header.proto == *date_proto && *date_proto_plain,
+                Mode::Picked(state) => header.proto == state.date_proto && state.date_proto_plain,
+                Mode::Raw => false,
+            };
+            if date_ok {
+                self.write_date_iso(f64::from_bits(header.payload));
+                return Ok(true);
+            }
+        }
+        if matches!(&self.mode, Mode::Picked(_)) {
+            return self.write_picked_object_entry(id, header, ctx, depth);
+        }
         if self.mode.is_direct()
             && (is_exotic(header)
                 || is_raw_json_header(header)
@@ -396,21 +429,39 @@ impl Serializer<'_> {
         let Some(id) = proto else {
             return true;
         };
-        let Mode::Direct {
-            object_proto,
-            array_proto,
-            object_proto_plain,
-            array_proto_plain,
-            other_plain_protos,
-        } = &mut self.mode
-        else {
-            return true;
-        };
-        if Some(id) == *object_proto {
-            return *object_proto_plain;
+        let (object_proto, array_proto, object_proto_plain, array_proto_plain, other_plain_protos) =
+            match &mut self.mode {
+                Mode::Direct {
+                    object_proto,
+                    array_proto,
+                    object_proto_plain,
+                    array_proto_plain,
+                    other_plain_protos,
+                    ..
+                } => (
+                    *object_proto,
+                    *array_proto,
+                    *object_proto_plain,
+                    *array_proto_plain,
+                    other_plain_protos,
+                ),
+                Mode::Picked(state) => {
+                    let state = &mut **state;
+                    (
+                        state.object_proto,
+                        state.array_proto,
+                        state.object_proto_plain,
+                        state.array_proto_plain,
+                        &mut state.other_plain_protos,
+                    )
+                }
+                Mode::Raw => return true,
+            };
+        if Some(id) == object_proto {
+            return object_proto_plain;
         }
-        if Some(id) == *array_proto {
-            return *array_proto_plain;
+        if Some(id) == array_proto {
+            return array_proto_plain;
         }
         if other_plain_protos.contains(&id) {
             return true;
@@ -429,7 +480,7 @@ impl Serializer<'_> {
         true
     }
 
-    fn write_array(
+    pub(super) fn write_array(
         &mut self,
         header: &ObjHeader,
         ctx: &Ctx<'_>,

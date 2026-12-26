@@ -741,6 +741,11 @@ pub fn install_date_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     intrinsics.date_value_of = super::object::own_entry(vm, date_proto, Atom::VALUE_OF)
         .and_then(|entry| entry.value.as_object());
     intrinsics.date_to_primitive = date_to_primitive;
+    let iso_atom = vm.atoms.intern("toISOString");
+    intrinsics.date_to_json = super::object::own_entry(vm, date_proto, Atom::TO_JSON)
+        .and_then(|entry| entry.value.as_object());
+    intrinsics.date_to_iso_string = super::object::own_entry(vm, date_proto, iso_atom)
+        .and_then(|entry| entry.value.as_object());
     vm.exit_roots(base);
 }
 
