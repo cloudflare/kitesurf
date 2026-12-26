@@ -86,6 +86,10 @@ pub extern "C" fn sand_wasm_bench(elem_count: u32, iters: u32) -> u32 {
     let env = ResolveEnv {
         viewport_width: media.width,
         viewport_height: media.height,
+        container_width: media.width,
+        container_height: media.height,
+        sibling_index: 1,
+        sibling_count: 1,
         dark_mode: false,
         root_font_size: 16.0,
         ch_ratio: 0.5,
