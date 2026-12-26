@@ -668,3 +668,17 @@ it("keeps the MathML namespace for annotation-xml without an HTML encoding", () 
     contextLocalName: "annotation-xml",
   });
 });
+
+it("reads annotation-xml encoding in no namespace through the Element intrinsic", () => {
+  const math = page.createElementNS(MATHML_NS, "math");
+  const annotation = page.createElementNS(MATHML_NS, "annotation-xml");
+  annotation.setAttributeNS("urn:other", "encoding", "text/html");
+  Object.defineProperty(annotation, "getAttribute", { value: () => "text/html" });
+  math.appendChild(annotation);
+  const child = page.createElementNS(MATHML_NS, "mi");
+  annotation.appendChild(child);
+
+  child.outerHTML = "<mn>1</mn>";
+
+  expect(dom.setInnerHtmlCalls[0]).toMatchObject({ contextNs: MATHML_NS });
+});

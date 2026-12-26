@@ -1978,7 +1978,7 @@ class Element extends NodeBase implements Idl.Element {
     // https://html.spec.whatwg.org/#mathml-annotation-xml-integration-point
     const encoding =
       useParent && contextNs === MATHML_NS && contextLocalName === "annotation-xml"
-        ? parent.getAttribute("encoding")
+        ? elementAttributes.getNS.call(parent, null, "encoding")
         : null;
     const parseNs =
       encoding !== null && /^(?:text\/html|application\/xhtml\+xml)$/i.test(encoding)
@@ -3328,6 +3328,7 @@ function renderedTextFragmentNodes(value: unknown, doc: TextFragmentDocument): N
 // matching property would otherwise re-enter it without end.
 const elementAttributes = {
   get: Element.prototype.getAttribute,
+  getNS: Element.prototype.getAttributeNS,
   set: Element.prototype.setAttribute,
   has: Element.prototype.hasAttribute,
   remove: Element.prototype.removeAttribute,
