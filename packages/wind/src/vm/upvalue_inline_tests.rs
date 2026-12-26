@@ -156,3 +156,129 @@ fn constructing_a_bound_function_with_arguments_uses_the_new_target() {
     let out = engine.eval_script(source).expect("script");
     assert_eq!(out, "3|true|true|3|false|true");
 }
+
+#[test]
+fn fused_capture_sizes_zero_through_seven_free_list_reuse_and_special_closures() {
+    let mut engine = Engine::new().expect("engine");
+    let (closures_before, upvals_before) = {
+        let heap = &engine.realm().vm.heap;
+        (heap.closures.held_bytes(), heap.upval_lists.held_bytes())
+    };
+    engine
+        .eval_script(
+            "function outer(a, b, c) {
+               let d = 4, e = 5, f = 6, g = 7;
+               function mid(x, y) {
+                 globalThis.f0 = () => 99;
+                 globalThis.f1l = () => x;
+                 globalThis.f1p = () => a;
+                 globalThis.f2 = () => a + x;
+                 globalThis.f3 = () => a + b + x;
+                 globalThis.f4 = () => a + b + x + y;
+                 globalThis.f5 = () => a + b + c + x + y;
+                 globalThis.f6 = () => a + b + c + d + x + y;
+                 globalThis.f7 = () => a + b + c + d + e + f + g;
+               }
+               return mid(10, 20);
+             }
+             function warm(a, b, c, d, e, f) {
+               for (let i = 0; i < 80; i++) {
+                 let x = i, y = i + 1;
+                 (() => x)();
+                 (() => a + x)();
+                 (() => a + b + x)();
+                 (() => a + b + x + y)();
+                 (() => a + b + c + x + y)();
+                 (() => a + b + c + d + x + y)();
+               }
+             }
+             warm(1, 2, 3, 4, 5, 6);",
+        )
+        .expect("setup");
+    {
+        let vm = &mut engine.realm_mut().vm;
+        vm.collect_garbage(&mut DefaultHost);
+        vm.collect_garbage(&mut DefaultHost);
+        vm.heap.complete_sweep();
+    }
+    engine.eval_script("outer(1, 2, 3)").expect("outer");
+    let vm = &mut engine.realm_mut().vm;
+    let f0_atom = vm.intern("f0");
+    let f0 = vm
+        .global_binding(f0_atom)
+        .expect("f0")
+        .value
+        .as_object()
+        .expect("closure");
+    let f0_header = vm.heap.header(f0);
+    assert_eq!(f0_header.flags & crate::heap::FLAG_INLINE_UPVALS, 0);
+    assert_eq!(f0_header.payload as u32, 0);
+    for name in ["f1l", "f1p", "f2", "f3", "f4", "f5", "f6", "f7"] {
+        let atom = vm.intern(name);
+        let id = vm
+            .global_binding(atom)
+            .expect(name)
+            .value
+            .as_object()
+            .expect("closure");
+        let header = vm.heap.header(id);
+        assert_ne!(header.flags & crate::heap::FLAG_INLINE_UPVALS, 0, "{name}");
+        assert_ne!(header.payload as u32, 0, "{name}");
+    }
+    assert_eq!(vm.heap.closures.held_bytes(), closures_before);
+    vm.collect_garbage(&mut DefaultHost);
+    vm.collect_garbage(&mut DefaultHost);
+    vm.heap.complete_sweep();
+    assert!(vm.heap.miscounted().is_empty());
+    assert_eq!(
+        engine
+            .eval_script("[f0(), f1l(), f1p(), f2(), f3(), f4(), f5(), f6(), f7()].join(',')")
+            .expect("after gc"),
+        "99,10,1,11,13,33,36,40,28"
+    );
+    engine
+        .eval_script(
+            "(() => {
+               const base = { tag(n) { return 'B' + n; } };
+               const obj = {
+                 __proto__: base,
+                 makeSpecial(a, b, c) {
+                   let d = 4, e = 5, f = 6;
+                   const asyncArrow = async () => super.tag(a + b);
+                   function* genMany() { yield a + b + c; }
+                   function* genLarge() { yield a + b + c + d + e + f; }
+                   return {
+                     isAsync: asyncArrow.constructor.name,
+                     g1: genMany().next().value,
+                     g2: genLarge().next().value,
+                     p: asyncArrow(),
+                   };
+                 },
+               };
+               const r = obj.makeSpecial(1, 2, 3);
+               r.p.then(v => {
+                 globalThis.specialOut = [r.isAsync, r.g1, r.g2, v].join(',');
+               });
+             })();",
+        )
+        .expect("special setup");
+    crate::builtins::promise::drain_microtasks(&mut engine.realm_mut().vm, &mut DefaultHost, 4096)
+        .expect("drain");
+    let vm = &mut engine.realm_mut().vm;
+    vm.collect_garbage(&mut DefaultHost);
+    vm.heap.complete_sweep();
+    assert!(vm.heap.miscounted().is_empty());
+    assert_eq!(
+        engine.eval_script("specialOut").expect("specialOut"),
+        "AsyncFunction,6,21,B3"
+    );
+    engine
+        .eval_script("f0 = f1l = f1p = f2 = f3 = f4 = f5 = f6 = f7 = specialOut = null; 0")
+        .expect("drop");
+    let vm = &mut engine.realm_mut().vm;
+    vm.collect_garbage(&mut DefaultHost);
+    vm.collect_garbage(&mut DefaultHost);
+    vm.heap.complete_sweep();
+    assert!(vm.heap.miscounted().is_empty());
+    assert_eq!(vm.heap.upval_lists.held_bytes(), upvals_before);
+}
