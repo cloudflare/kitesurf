@@ -851,7 +851,19 @@ test("escapes in @import clauses keep the rule", async ({ browser }) => {
     ["@import url(a.b.css) layer(foo\\)) all;", '@import url("a.b.css") layer(foo\\)) all;'],
     ['@import "a\\"b.css";', '@import url("a\\"b.css");'],
     ["@import url(a\\62.css);", '@import url("ab.css");'],
-  ]) {
+    // An escaped trailing space is kept, or its `\` would escape the `)` after it.
+    ["@import url(a\\ );", '@import url("a ");'],
+    ["@import url(a\\\t);", '@import url("a\\9 ");'],
+    // A `\` before a line break escapes nothing: a url with one is bad, and Chrome drops it.
+    ["@import url(a\\\n);", null],
+    ["@import url(a\\\r\n);", null],
+    ["@import url(a\\\\\n);", '@import url("a\\\\");'],
+    ['@import "x.css" layer(foo\\)\\ );', '@import url("x.css") layer(foo\\)\\ );'],
+    ['@import "x.css" supports(--x: a\\ );', '@import url("x.css") supports(--x: a\\ );'],
+    // Chrome keeps the line break after a lone `\`; Kitesurf writes an escaped space. Either
+    // way the `)` after it still closes the clause.
+    ['@import "x.css" supports(--x: a\\\r\n);', '@import url("x.css") supports(--x: a\\ );'],
+  ] as [string, string | null][]) {
     const page = await browser.newPage();
     try {
       await setContent(page, `<style id=s></style><p id=t>x</p>`);
@@ -864,7 +876,7 @@ test("escapes in @import clauses keep the rule", async ({ browser }) => {
         return { rules, margin: t.marginLeft, padding: t.paddingRight };
       })()`);
       expect(result, css).toEqual({
-        rules: [text, "#t { margin-left: 3px; }"],
+        rules: text === null ? ["#t { margin-left: 3px; }"] : [text, "#t { margin-left: 3px; }"],
         margin: "3px",
         padding: "4px",
       });

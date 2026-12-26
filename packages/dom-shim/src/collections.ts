@@ -1367,7 +1367,7 @@ function extractImportSupports(raw: string): { rest: string; supportsText: strin
       if (close >= 0) {
         return {
           rest: raw.slice(0, i) + raw.slice(close + 1),
-          supportsText: raw.slice(open + 1, close).trim(),
+          supportsText: trimCss(raw.slice(open + 1, close)),
         };
       }
       return { rest: raw, supportsText: null };
@@ -2246,6 +2246,21 @@ function stripCssComments(src: string, gap = ""): string {
   }
   return out + src.slice(from);
 }
+// Whether a `\` in s comes before a line break.
+function hasBrokenEscape(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] !== "\\") continue;
+    if (isStringBreak(s[i + 1])) return true;
+    i += escapeLength(s, i) - 1;
+  }
+  return false;
+}
+// Whether the character at i follows an odd run of backslashes.
+function isEscapedAt(s: string, i: number): boolean {
+  let n = 0;
+  while (i - n - 1 >= 0 && s[i - n - 1] === "\\") n++;
+  return n % 2 === 1;
+}
 function isUnquotedUrlAt(src: string, i: number): boolean {
   // Runs on every character outside strings: rule most out before slicing.
   if (src[i] !== "u" && src[i] !== "U") return false;
@@ -2434,8 +2449,15 @@ function keepStringBreak(t: string): string {
 function isCssSpace(ch: string | undefined): boolean {
   return ch === " " || ch === "\t" || isStringBreak(ch);
 }
+// Trims CSS whitespace, but keeps an escaped space or tab at the end (`a\<tab>`) as written.
+// A `\` before a line break escapes nothing.
 function trimCss(s: string): string {
-  return keepStringBreak(trimCssSpace(s));
+  let a = 0;
+  let b = s.length;
+  while (a < b && isCssSpace(s[a])) a++;
+  const escapedSpace = (k: number) => isEscapedAt(s, k) && !isStringBreak(s[k]);
+  while (b > a && isCssSpace(s[b - 1]) && !escapedSpace(b - 1)) b--;
+  return keepStringBreak(s.slice(a, b));
 }
 // A trimmed name. stripCssComments keeps an empty comment after a hex escape to end it
 // (`--p\79/**/` is `--py`). At the end of a name it ends nothing else, so it is dropped.
@@ -3414,14 +3436,17 @@ function constructRule(
     // invalid. Both as in Chrome.
     const st = sup.supportsText;
     if (st != null && (st === "" || !isClosedPrelude("(" + st + ")"))) return null;
+    // In an unquoted url a `\` before a line break makes a bad url: Chrome drops the rule.
+    if (m && m[3] !== undefined && hasBrokenEscape(m[3])) return null;
     if (m) {
-      // The url text is held decoded (`a\\)b.css` is `a)b.css`), as in Chrome.
+      // The url text is held decoded (`a\)b.css` is `a)b.css`), as in Chrome.
       const href = decodeCssEscapes(
-        m[1] ?? m[2] ?? (m[3] !== undefined ? trimCssSpace(m[3]) : undefined) ?? m[4] ?? m[5] ?? "",
+        m[1] ?? m[2] ?? (m[3] !== undefined ? trimCss(m[3]) : undefined) ?? m[4] ?? m[5] ?? "",
       );
-      const layerName = m[6] ? (m[7] !== undefined ? m[7].trim() : "") : null;
-      const supportsText = sup.supportsText ?? (m[8] !== undefined ? m[8].trim() : null);
-      const media = makeMediaList((m[9] || "").trim(), onMutate);
+      // trimCss keeps an escaped trailing space (`foo\)\ `): cut, its `\` would escape the `)`.
+      const layerName = m[6] ? (m[7] !== undefined ? trimCss(m[7]) : "") : null;
+      const supportsText = sup.supportsText ?? (m[8] !== undefined ? trimCss(m[8]) : null);
+      const media = makeMediaList(trimCss(m[9] || ""), onMutate);
       const rule = mk(CSSImportRuleCls);
       // An @import rule's styleSheet is not constructable: replace() and
       // replaceSync() must reject with NotAllowedError even though the sheet
