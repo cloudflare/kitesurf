@@ -199,19 +199,18 @@ pub(super) fn fast_get_elem_index(vm: &Vm, obj: Value, index: u32) -> Option<Val
     if value.is_empty() { None } else { Some(value) }
 }
 #[inline(always)]
-pub(super) fn fast_set_elem(vm: &mut Vm, target: Value, key: Value, value: Value) -> Option<bool> {
-    let index = super::ic::element_value_to_index(vm, key)?;
+pub(super) fn fast_set_elem(vm: &mut Vm, target: Value, key: Value, value: Value) -> bool {
+    let Some(index) = super::ic::element_value_to_index(vm, key) else {
+        return false;
+    };
     fast_set_elem_index(vm, target, index, value)
 }
 #[inline(always)]
-pub(super) fn fast_set_elem_index(
-    vm: &mut Vm,
-    target: Value,
-    index: u32,
-    value: Value,
-) -> Option<bool> {
+pub(super) fn fast_set_elem_index(vm: &mut Vm, target: Value, index: u32, value: Value) -> bool {
     let cells = cells(vm);
-    let id = target.as_object()?;
+    let Some(id) = target.as_object() else {
+        return false;
+    };
     let base = cell_base(id);
     // SAFETY: ObjectId granules come from alloc_object cells, which never
     // shrink; header words lie inside the object's cell.
@@ -225,21 +224,24 @@ pub(super) fn fast_set_elem_index(
     if kind == ObjectKind::TypedArray as u64 {
         // SAFETY: same object cell as above; payload word lies in the header.
         let payload = unsafe { *cells.add((base + 2) as usize) };
-        return typed_set_fast(vm, payload, index, value);
+        return typed_set_fast(vm, payload, index, value) == Some(true);
     }
     let elements_raw = word1 as u32;
     if kind == ObjectKind::Array as u64 {
-        return overwrite_array_element(vm, id, word3, elements_raw, index, value)
-            .or_else(|| append_array_element(vm, id, index, value));
+        return overwrite_array_element(vm, id, word3, elements_raw, index, value) == Some(true)
+            || append_array_element(vm, id, index, value) == Some(true);
     }
     if elements_raw == 0
         || kind == ObjectKind::Host as u64
         || word3 & u64::from(FLAG_EXTENSIBLE) == 0
         || vm.heap.header(id).shape != ShapeId::EMPTY
     {
-        return None;
+        return false;
     }
-    set_lone_element(vm, id, ElementsId::from_raw(elements_raw)?, index, value)
+    let Some(elements) = ElementsId::from_raw(elements_raw) else {
+        return false;
+    };
+    set_lone_element(vm, id, elements, index, value) == Some(true)
 }
 /// Where an element of `N` bytes should be. The length of a view can be out of date, so the
 /// buffer may have become too small for it.
@@ -283,7 +285,7 @@ macro_rules! chunk_or_undef {
     ($bytes:expr, $index:expr) => {
         match load_chunk($bytes, $index) {
             Some(raw) => raw,
-            None => return Some(Value::UNDEFINED),
+            None => return Value::UNDEFINED,
         }
     };
 }
@@ -296,7 +298,15 @@ fn typed_get_fast(vm: &Vm, payload_word: u64, index: u32) -> Option<Value> {
         return (!value.is_empty()).then_some(value);
     }
     let bytes = vm.heap.array_buffers.bytes_raw(fast >> 4)?;
-    Some(match (fast & 0xF) as u8 {
+    let value = typed_get_kind(bytes, (fast & 0xF) as u8, index);
+    (!value.is_empty()).then_some(value)
+}
+
+/// Reads one element of a plain typed array out of line, keeping the kind switch out of
+/// `run_u32`. `EMPTY` means the kind needs the general path.
+#[inline(never)]
+fn typed_get_kind(bytes: &[u8], kind: u8, index: u32) -> Value {
+    match kind {
         realm::TYPED_INT8 => {
             Value::from_i32(i32::from(i8::from_le_bytes(chunk_or_undef!(bytes, index))))
         }
@@ -315,8 +325,8 @@ fn typed_get_fast(vm: &Vm, payload_word: u64, index: u32) -> Option<Value> {
             Value::from_number(f64::from(f32::from_le_bytes(chunk_or_undef!(bytes, index))))
         }
         realm::TYPED_FLOAT64 => Value::from_f64(f64::from_le_bytes(chunk_or_undef!(bytes, index))),
-        _ => return None,
-    })
+        _ => Value::EMPTY,
+    }
 }
 
 #[inline(always)]
@@ -335,6 +345,13 @@ fn typed_set_fast(vm: &mut Vm, payload_word: u64, index: u32, value: Value) -> O
         return None;
     }
     let bytes = vm.heap.array_buffers.bytes_raw_mut(fast >> 4)?;
+    typed_set_kind(bytes, kind, index, value).then_some(true)
+}
+
+/// Writes one element of a plain typed array out of line, keeping the kind switch out of
+/// `run_u32`. Returns `false` for a kind that needs the general path.
+#[inline(never)]
+fn typed_set_kind(bytes: &mut [u8], kind: u8, index: u32, value: Value) -> bool {
     match kind {
         realm::TYPED_INT8 | realm::TYPED_UINT8 => {
             store_chunk(bytes, index, (value.as_i32_unchecked() as u8).to_le_bytes());
@@ -360,9 +377,9 @@ fn typed_set_fast(vm: &mut Vm, payload_word: u64, index: u32, value: Value) -> O
         realm::TYPED_FLOAT64 => {
             store_chunk(bytes, index, value.as_number_unchecked().to_le_bytes());
         }
-        _ => return None,
+        _ => return false,
     }
-    Some(true)
+    true
 }
 
 #[inline(always)]
@@ -860,12 +877,6 @@ pub(super) fn fast_mod_value(left: Value, right: Value) -> Option<Value> {
         return Some(Value::from_number(x % y));
     }
     None
-}
-/// The remainder of two numbers, or `EMPTY` for anything else. This is a call from the loop, and
-/// an `Option` would come back through memory.
-#[inline(never)]
-pub(super) fn mod_numbers(left: Value, right: Value) -> Value {
-    fast_mod_value(left, right).unwrap_or(Value::EMPTY)
 }
 /// Starting distance between heap checks in a loop. The first backward jump always checks, then
 /// this many rounds pass before the distance adapts to heap growth.

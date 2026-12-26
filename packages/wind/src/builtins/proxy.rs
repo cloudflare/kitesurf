@@ -116,14 +116,17 @@ fn call_function_weighted(
     }
     vm.call_value_weighted(callee, this, args, host, weight)
 }
-fn call_trap(
+fn call_trap<const N: usize>(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     trap: Value,
     handler: Value,
-    args: &[Value],
+    args: [Value; N],
 ) -> R<Value> {
-    call_function_weighted(vm, host, trap, handler, args, 2)
+    if let Some(result) = crate::vm::call_plain_trap(vm, host, trap, handler, args) {
+        return result;
+    }
+    call_function_weighted(vm, host, trap, handler, &args, 2)
 }
 pub(crate) fn construct_function(
     vm: &mut Vm,
@@ -160,14 +163,20 @@ fn get_trap(
     handler: Value,
     atom: Atom,
 ) -> R<Option<Value>> {
-    let Some(guard) = crate::vm::NativeCallGuard::enter(vm) else {
-        return Err(err(
-            ErrorKind::RangeError,
-            "Maximum call stack size exceeded",
-        ));
+    let value = if let Some(handler_id) = handler.as_object()
+        && let Some(value) = plain_object::read_cached(vm, handler_id, atom)
+    {
+        value
+    } else {
+        let Some(guard) = crate::vm::NativeCallGuard::enter(vm) else {
+            return Err(err(
+                ErrorKind::RangeError,
+                "Maximum call stack size exceeded",
+            ));
+        };
+        let vm = &mut *guard.vm;
+        object_get(vm, host, handler, atom, handler)?
     };
-    let vm = &mut *guard.vm;
-    let value = object_get(vm, host, handler, atom, handler)?;
     if value.is_nullish() {
         return Ok(None);
     }
@@ -398,7 +407,7 @@ pub fn proxy_apply(
         let arguments = make_array_owned(vm, args.to_vec())?;
         vm.root_temp(arguments);
         let trap_args = [data.target, this_value, arguments];
-        call_trap(vm, host, trap, data.handler, &trap_args)
+        call_trap(vm, host, trap, data.handler, trap_args)
     })
 }
 /// Implements the `Proxy` `[[Construct]]` internal method and its trap.
@@ -443,7 +452,7 @@ pub fn proxy_construct(
         let arguments = make_array_owned(vm, args.to_vec())?;
         vm.root_temp(arguments);
         let trap_args = [data.target, arguments, new_target];
-        let result = call_trap(vm, host, trap, data.handler, &trap_args)?;
+        let result = call_trap(vm, host, trap, data.handler, trap_args)?;
         vm.root_temp(result);
         if !result.is_object() {
             return Err(type_error("proxy construct trap must return an object"));
@@ -484,7 +493,7 @@ fn proxy_get_slow(
         let key = atom_key(vm, atom);
         vm.root_temp(key);
         let trap_args = [data.target, key, receiver];
-        let result = call_trap(vm, host, trap, data.handler, &trap_args)?;
+        let result = call_trap(vm, host, trap, data.handler, trap_args)?;
         checks::get(vm, host, data.target, atom, result)?;
         Ok(result)
     })
@@ -525,7 +534,7 @@ fn proxy_set_slow(
         let key = atom_key(vm, atom);
         vm.root_temp(key);
         let trap_args = [data.target, key, value, receiver];
-        let result = call_trap(vm, host, trap, data.handler, &trap_args)?;
+        let result = call_trap(vm, host, trap, data.handler, trap_args)?;
         vm.root_temp(result);
         if !to_bool(vm, result) {
             return Ok(false);
@@ -551,7 +560,7 @@ fn proxy_has_slow(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId, atom:
         };
         let key = atom_key(vm, atom);
         vm.root_temp(key);
-        let result = call_trap(vm, host, trap, data.handler, &[data.target, key])?;
+        let result = call_trap(vm, host, trap, data.handler, [data.target, key])?;
         vm.root_temp(result);
         let present = to_bool(vm, result);
         checks::has(vm, host, data.target, atom, present)?;
@@ -585,7 +594,7 @@ fn proxy_delete_property_slow(
         };
         let key = atom_key(vm, atom);
         vm.root_temp(key);
-        let result = call_trap(vm, host, trap, data.handler, &[data.target, key])?;
+        let result = call_trap(vm, host, trap, data.handler, [data.target, key])?;
         vm.root_temp(result);
         if !to_bool(vm, result) {
             return Ok(false);
@@ -606,7 +615,7 @@ pub fn proxy_get_prototype_of(
             Hop::Target(target) => return object_get_proto(vm, host, target),
             Hop::Trap { data, trap } => (data, trap),
         };
-        let result = call_trap(vm, host, trap, data.handler, &[data.target])?;
+        let result = call_trap(vm, host, trap, data.handler, [data.target])?;
         vm.root_temp(result);
         let trap_proto = if result.is_null() {
             None
@@ -640,7 +649,7 @@ pub fn proxy_set_prototype_of(
             Hop::Trap { data, trap } => (data, trap),
         };
         let proto_value = proto.map_or(Value::NULL, Value::from_object);
-        let result = call_trap(vm, host, trap, data.handler, &[data.target, proto_value])?;
+        let result = call_trap(vm, host, trap, data.handler, [data.target, proto_value])?;
         vm.root_temp(result);
         if !to_bool(vm, result) {
             return Ok(false);
@@ -664,7 +673,7 @@ pub fn proxy_is_extensible(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: Object
             Hop::Target(target) => return object_is_extensible(vm, host, target),
             Hop::Trap { data, trap } => (data, trap),
         };
-        let result = call_trap(vm, host, trap, data.handler, &[data.target])?;
+        let result = call_trap(vm, host, trap, data.handler, [data.target])?;
         vm.root_temp(result);
         let trap_result = to_bool(vm, result);
         let target_extensible = object_is_extensible(vm, host, data.target)?;
@@ -694,7 +703,7 @@ pub fn proxy_prevent_extensions(
             Hop::Target(target) => return object_prevent_extensions(vm, host, target),
             Hop::Trap { data, trap } => (data, trap),
         };
-        let result = call_trap(vm, host, trap, data.handler, &[data.target])?;
+        let result = call_trap(vm, host, trap, data.handler, [data.target])?;
         vm.root_temp(result);
         let trap_result = to_bool(vm, result);
         if trap_result && object_is_extensible(vm, host, data.target)? {
@@ -722,7 +731,7 @@ pub fn proxy_get_own_property_descriptor(
         };
         let key = atom_key(vm, atom);
         vm.root_temp(key);
-        let result = call_trap(vm, host, trap, data.handler, &[data.target, key])?;
+        let result = call_trap(vm, host, trap, data.handler, [data.target, key])?;
         vm.root_temp(result);
         let key_name = key_text(vm, atom);
         let trap_desc = if result.is_undefined() {
@@ -831,7 +840,7 @@ pub fn proxy_define_own_property(
         let desc_object = from_property_descriptor(vm, host, desc)?;
         vm.root_temp(desc_object);
         let trap_args = [data.target, key, desc_object];
-        let result = call_trap(vm, host, trap, data.handler, &trap_args)?;
+        let result = call_trap(vm, host, trap, data.handler, trap_args)?;
         vm.root_temp(result);
         if !to_bool(vm, result) {
             return Ok(false);
@@ -912,7 +921,7 @@ pub fn proxy_own_keys(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -
             Hop::Target(target) => return object_own_keys(vm, host, target),
             Hop::Trap { data, trap } => (data, trap),
         };
-        let result = call_trap(vm, host, trap, data.handler, &[data.target])?;
+        let result = call_trap(vm, host, trap, data.handler, [data.target])?;
         vm.root_temp(result);
         if !result.is_object() {
             return Err(type_error("CreateListFromArrayLike called on non-object"));

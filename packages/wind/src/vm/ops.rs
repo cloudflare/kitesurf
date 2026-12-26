@@ -57,12 +57,17 @@ pub(crate) fn to_boolean(vm: &Vm, value: Value) -> bool {
         return !vm.heap.strings.is_empty(id);
     }
     if let Some(id) = value.as_bigint() {
-        return vm
-            .heap
-            .bigint(id)
-            .is_some_and(|big| big != &crate::bigint::BigInt::from(0));
+        return bigint_is_truthy(vm, id);
     }
     !value.is_undetectable()
+}
+
+#[cold]
+#[inline(never)]
+fn bigint_is_truthy(vm: &Vm, id: crate::value::BigIntId) -> bool {
+    vm.heap
+        .bigint(id)
+        .is_some_and(|big| big != &crate::bigint::BigInt::from(0))
 }
 
 fn type_error(message: &str) -> JsError {

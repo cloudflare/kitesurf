@@ -72,6 +72,7 @@ impl Packed {
 /// frame of that function, and is gone when the loop goes on.
 macro_rules! packed {
     ($($helper:ident($($argument:ident: $kind:ty),*) in $module:ident;)*) => {$(
+        #[cold]
         #[inline(never)]
         pub(super) fn $helper(
             vm: &mut Vm,

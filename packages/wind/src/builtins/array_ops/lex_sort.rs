@@ -33,14 +33,16 @@ impl SortKey {
     }
 }
 
-/// Non-generic sort core so callers share one `sort_unstable_by` instantiation.
+/// Non-generic sort core so callers share one cold sort.
 #[inline(never)]
 fn sort_indices_stable_dyn(
     len: usize,
     cmp: &mut dyn FnMut(usize, usize) -> Ordering,
 ) -> Vec<usize> {
     let mut order: Vec<usize> = (0..len).collect();
-    order.sort_unstable_by(|&left, &right| cmp(left, right).then_with(|| left.cmp(&right)));
+    crate::cold_sort::cold_sort_indices(&mut order, &mut |left, right| {
+        cmp(left, right).then_with(|| left.cmp(&right))
+    });
     order
 }
 

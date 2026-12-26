@@ -574,7 +574,7 @@ fn sort_integers(span: &mut [u8], length: usize, size: usize, signed: bool) -> R
     for chunk in span.chunks_exact(size) {
         values.push(read_le(chunk) ^ sign);
     }
-    values.sort_unstable();
+    crate::cold_sort::cold_sort_u64(&mut values);
     for (chunk, value) in span.chunks_exact_mut(size).zip(values.iter()) {
         write_le(chunk, *value ^ sign);
     }
@@ -622,7 +622,7 @@ fn sort_float(span: &mut [u8], size: usize, exp: u64, mant: u64, sign: u64) -> R
     for chunk in active.chunks_exact(size) {
         values.push(flip(read_le(chunk)));
     }
-    values.sort_unstable();
+    crate::cold_sort::cold_sort_u64(&mut values);
     for (chunk, bits) in active.chunks_exact_mut(size).zip(values.iter()) {
         write_le(chunk, unflip(*bits));
     }

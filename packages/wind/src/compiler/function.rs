@@ -27,6 +27,8 @@ mod direct_eval;
 #[path = "func_params.rs"]
 mod func_params;
 
+#[path = "ast_scan.rs"]
+mod ast_scan;
 #[path = "arguments_map.rs"]
 mod arguments_map;
 #[path = "rest_use.rs"]

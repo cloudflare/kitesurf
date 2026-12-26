@@ -736,6 +736,20 @@ fn fast_get_object_rest(
     if kind == IcKind::Polymorphic as u32 {
         return view_pic_get(view, vm, cache, (slot_aux >> 32) as u32, id);
     }
+    cold_get_object_rest(vm, view, cache, slot_aux, kind, id)
+}
+
+/// Dictionary, accessor and megamorphic reads stay out of `run_u32`.
+#[cold]
+#[inline(never)]
+fn cold_get_object_rest(
+    vm: &mut Vm,
+    view: RawView,
+    cache: &InlineCache,
+    slot_aux: u64,
+    kind: u32,
+    id: ObjectId,
+) -> Value {
     match kind {
         k if k == IcKind::Dictionary as u32 => view_dictionary(vm, view.cells, cache.atom, id),
         k if k == IcKind::OwnAccessor as u32
@@ -775,6 +789,13 @@ fn fast_get_primitive_rest(
         return ObjectId::from_raw((slot_aux >> 32) as u32)
             .map_or(Value::EMPTY, Value::from_object);
     }
+    primitive_member_slow(vm, cache, kind, member_kind)
+}
+
+/// Looks up a member of a string or number that the cached shortcut did not answer.
+#[cold]
+#[inline(never)]
+fn primitive_member_slow(vm: &mut Vm, cache: &InlineCache, kind: u32, member_kind: u32) -> Value {
     let start = if member_kind == IcKind::StringMember as u32 {
         vm.intrinsics.string_proto
     } else {
@@ -885,21 +906,7 @@ pub(crate) fn fast_method_get(
             MethodHit::Callee(callee)
         };
     }
-    let start = if member_kind == IcKind::StringMember as u32 {
-        vm.intrinsics.string_proto
-    } else {
-        vm.intrinsics.number_proto
-    };
-    let Some(start) = start else {
-        return MethodHit::Miss;
-    };
-    let inherited = kind == member_kind
-        || (kind != IcKind::Uninitialized as u32 && !answered_by_kind(vm, cache.atom));
-    if inherited {
-        MethodHit::from_value(proto_cache::inherited(vm, start, cache.atom))
-    } else {
-        MethodHit::Miss
-    }
+    MethodHit::from_value(primitive_member_slow(vm, cache, kind, member_kind))
 }
 
 #[inline(always)]

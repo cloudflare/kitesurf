@@ -152,7 +152,7 @@ impl<E: Entry> super::arena::BufferBytes for OrderedTable<E> {
         self.entries.len()
     }
 
-    #[inline(always)]
+    #[inline]
     fn buffer_bytes(&self) -> usize {
         let entries = self.entries.capacity() * core::mem::size_of::<E>();
         let buckets = self.buckets.len() * core::mem::size_of::<Slot>();
@@ -424,7 +424,7 @@ impl<E: Entry> OrderedTable<E> {
 
     /// Clears a small table whose buffers and iterator state box stay unchanged.
     /// Returns `false` when buffers must be freed or iterator state allocated.
-    #[inline(always)]
+    #[inline]
     pub(crate) fn clear_if_small_unchanged(&mut self) -> bool {
         if !self.buckets.is_empty() || self.entries.capacity() > 2 * SCAN_LIMIT {
             return false;

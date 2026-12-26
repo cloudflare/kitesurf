@@ -15,8 +15,8 @@ use crate::value::Value;
 use super::dispatch_cold::{
     BackEdges, BackwardOutcome, CompareVerdict, Pin, Resume, backward_slow, compare_fast,
     ext_ordered_opcode, ext_strict_not_eq, fast_add, fast_add_imm, fast_binary_const, fast_bit_imm,
-    fast_bit_op, fast_div, fast_get_elem, fast_mul, fast_mul_imm, fast_read_upval, fast_set_elem,
-    fast_sub, fast_write_upval, mod_numbers, strict_eq_fast,
+    fast_bit_op, fast_div, fast_get_elem, fast_mod_value, fast_mul, fast_mul_imm, fast_read_upval,
+    fast_set_elem, fast_sub, fast_write_upval, strict_eq_fast,
 };
 pub(super) use super::dispatch_cold::bool_value;
 use super::call::{
@@ -220,16 +220,15 @@ impl Vm {
                     let a = decode_a(word);
                     let left = pin.reg(usize::from(decode_b(word)));
                     let right = pin.reg(usize::from(decode_c(word)));
-                    let value = mod_numbers(left, right);
-                    if value.is_empty() {
+                    if let Some(value) = fast_mod_value(left, right) {
+                        pin.set_reg(usize::from(a), value);
+                    } else {
                         apply_op_result!(
                             self,
                             pin,
                             packed::mod_slow(self, host, left, right, pin.index(ipc)),
                             a
                         );
-                    } else {
-                        pin.set_reg(usize::from(a), value);
                     }
                 }
                 number::AddIntImm | number::UpdateNumeric => {
@@ -435,7 +434,7 @@ impl Vm {
                     let target = pin.reg(usize::from(a));
                     let key = pin.reg(usize::from(decode_b(word)));
                     let value = pin.reg(usize::from(decode_c(word)));
-                    let stored = fast_set_elem(self, target, key, value) == Some(true)
+                    let stored = fast_set_elem(self, target, key, value)
                         || super::ic::set_elem_by_name(self, target, key, value);
                     if !stored {
                         apply_void_result!(

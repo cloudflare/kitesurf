@@ -5,9 +5,11 @@
 //! Classifies how a function uses a simple rest parameter so the compiler can
 //! keep its elements in registers when no eager array is needed.
 
+use super::ast_scan::{AstScan, walk_class, walk_expr, walk_function, walk_stmt};
 use crate::atom::Atom;
 use crate::compiler::emit::Compiler;
 use crate::nesting::NestingGuard;
+use crate::parser::PError as JsError;
 use crate::parser::ast::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -53,7 +55,8 @@ struct RestScan<'a> {
 
 impl RestScan<'_> {
     fn run(mut self, func: &FunctionAst) -> RestUse {
-        self.function(func);
+        let arena = self.arena;
+        let _ = walk_function(&mut self, arena, func, ());
         if self.disqualified {
             return RestUse::Array;
         }
@@ -64,14 +67,6 @@ impl RestScan<'_> {
             return RestUse::Kept;
         }
         RestUse::Array
-    }
-
-    /// Goes one level down, unless the code is nested too deeply for the stack. The function then
-    /// gets an ordinary array, which is right for every use.
-    fn deeper(&mut self) -> Option<NestingGuard> {
-        let guard = crate::nesting::guard().ok();
-        self.disqualified |= guard.is_none();
-        guard
     }
 
     fn note_plain_read(&mut self) {
@@ -97,278 +92,18 @@ impl RestScan<'_> {
         )
     }
 
-    fn in_branch<F: FnOnce(&mut Self)>(&mut self, f: F) {
-        self.branch_depth += 1;
-        f(self);
-        self.branch_depth -= 1;
-    }
-
-    fn function(&mut self, func: &FunctionAst) {
-        if func.has_direct_eval {
-            self.disqualified = true;
-        }
-        let arena = self.arena;
-        for &pat in arena.pat_items(func.params) {
-            self.pattern_defaults(pat);
-        }
-        match func.body(arena) {
-            FunctionBody::Preparsed { free_refs, no_refs } => {
-                // A skipped function has no statements to look at, only the names it takes from
-                // outside. If the rest list is among them, it must exist as an ordinary array.
-                if no_refs || free_refs.contains(&self.rest_atom) {
-                    self.disqualified = true;
-                }
-            }
-            FunctionBody::Stmts { stmts, .. } => {
-                for &stmt in stmts {
-                    self.stmt(stmt);
-                }
-            }
-            FunctionBody::Expr(expr_body) => {
-                self.expr(expr_body, false);
-            }
-        }
-    }
-
-    fn nested_function(&mut self, id: FnId) {
-        let arena = self.arena;
-        let Some(func) = arena.functions.get(id.0 as usize) else {
-            return;
-        };
-        self.nested += 1;
-        self.function(func);
-        self.nested -= 1;
-    }
-
-    fn pattern_declares(&mut self, pat: PatId) {
-        if pat.is_none() {
-            return;
-        }
-        let Some(_guard) = self.deeper() else {
-            return;
-        };
-        let arena = self.arena;
-        match &arena.pat(pat).kind {
-            PatKind::Ident(atom) => {
-                if *atom == self.rest_atom {
-                    self.disqualified = true;
-                }
-            }
-            PatKind::Default { pat, .. } | PatKind::Rest(pat) => {
-                let inner = *pat;
-                self.pattern_declares(inner);
-            }
-            PatKind::Array { elems } => {
-                let elems = *elems;
-                for &elem in arena.pat_items(elems) {
-                    self.pattern_declares(elem);
-                }
-            }
-            PatKind::Object { props } => {
-                let props = *props;
-                for prop in arena.pat_props(props) {
-                    match prop {
-                        PatProp::KeyValue { value, .. } => self.pattern_declares(*value),
-                        PatProp::Shorthand { name, .. } => {
-                            if *name == self.rest_atom {
-                                self.disqualified = true;
-                            }
-                        }
-                        PatProp::Rest(inner) => self.pattern_declares(*inner),
-                    }
-                }
-            }
-        }
-    }
-
-    fn prop_key(&mut self, key: PropKey) {
-        if let PropKey::Computed(expr) = key {
-            self.expr(expr, false);
-        }
-    }
-
-    fn pattern_defaults(&mut self, pat: PatId) {
-        if pat.is_none() {
-            return;
-        }
-        let Some(_guard) = self.deeper() else {
-            return;
-        };
-        let arena = self.arena;
-        match &arena.pat(pat).kind {
-            PatKind::Ident(_) => {}
-            PatKind::Default { pat, init } => {
-                let (inner, init) = (*pat, *init);
-                self.pattern_defaults(inner);
-                self.expr(init, false);
-            }
-            PatKind::Rest(inner) => {
-                let inner = *inner;
-                self.pattern_defaults(inner);
-            }
-            PatKind::Array { elems } => {
-                let elems = *elems;
-                for &elem in arena.pat_items(elems) {
-                    self.pattern_defaults(elem);
-                }
-            }
-            PatKind::Object { props } => {
-                let props = *props;
-                for prop in arena.pat_props(props) {
-                    match prop {
-                        PatProp::KeyValue { key, value } => {
-                            let (key, value) = (*key, *value);
-                            self.prop_key(key);
-                            self.pattern_defaults(value);
-                        }
-                        PatProp::Shorthand { init, .. } => {
-                            let init = *init;
-                            if !init.is_none() {
-                                self.expr(init, false);
-                            }
-                        }
-                        PatProp::Rest(inner) => {
-                            let inner = *inner;
-                            self.pattern_defaults(inner);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn pattern_writes(&mut self, pat: PatId) {
-        if pat.is_none() {
-            return;
-        }
-        let Some(_guard) = self.deeper() else {
-            return;
-        };
-        let arena = self.arena;
-        match &arena.pat(pat).kind {
-            PatKind::Ident(atom) => {
-                if *atom == self.rest_atom {
-                    self.disqualified = true;
-                }
-            }
-            PatKind::Default { pat, init } => {
-                let (inner, init) = (*pat, *init);
-                self.pattern_writes(inner);
-                self.expr(init, false);
-            }
-            PatKind::Rest(inner) => {
-                let inner = *inner;
-                self.pattern_writes(inner);
-            }
-            PatKind::Array { elems } => {
-                let elems = *elems;
-                for &elem in arena.pat_items(elems) {
-                    self.pattern_writes(elem);
-                }
-            }
-            PatKind::Object { props } => {
-                let props = *props;
-                for prop in arena.pat_props(props) {
-                    match prop {
-                        PatProp::KeyValue { key, value } => {
-                            let (key, value) = (*key, *value);
-                            self.prop_key(key);
-                            self.pattern_writes(value);
-                        }
-                        PatProp::Shorthand { name, init } => {
-                            let (name, init) = (*name, *init);
-                            if name == self.rest_atom {
-                                self.disqualified = true;
-                            }
-                            if !init.is_none() {
-                                self.expr(init, false);
-                            }
-                        }
-                        PatProp::Rest(inner) => {
-                            let inner = *inner;
-                            self.pattern_writes(inner);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn class(&mut self, id: ClassId) {
-        let arena = self.arena;
-        let Some(class) = arena.classes.get(id.0 as usize) else {
-            return;
-        };
-        let (heritage, elems) = (class.heritage, class.elems);
-        if !heritage.is_none() {
-            self.expr(heritage, false);
-        }
-        for elem in arena.class_elems(elems) {
-            match elem {
-                ClassElementAst::Method { key, func, .. } => {
-                    let (key, func) = (*key, *func);
-                    self.prop_key(key);
-                    self.nested_function(func);
-                }
-                ClassElementAst::Field { key, value, .. } => {
-                    let (key, value) = (*key, *value);
-                    self.prop_key(key);
-                    self.nested += 1;
-                    self.expr(value, false);
-                    self.nested -= 1;
-                }
-                ClassElementAst::StaticBlock { body, .. } => {
-                    let body = *body;
-                    self.nested += 1;
-                    for &stmt in arena.stmt_items(body) {
-                        self.stmt(stmt);
-                    }
-                    self.nested -= 1;
-                }
-            }
-        }
-    }
-
-    fn delete_target(&mut self, arg: ExprId) {
-        let arena = self.arena;
-        let id = self.strip(arg);
-        match &arena.expr(id).kind {
-            ExprKind::Identifier(atom) => {
-                if *atom == self.rest_atom {
-                    self.disqualified = true;
-                }
-            }
-            ExprKind::Member {
-                object, property, ..
-            } if self.is_rest(*object) => {
-                let property = *property;
-                if self.nested > 0 {
-                    self.disqualified = true;
-                } else {
-                    self.note_plain_read();
-                }
-                if let MemberProp::Expr(key) = property {
-                    self.expr(key, false);
-                }
-            }
-            _ => self.expr(arg, false),
-        }
-    }
-
-    fn scan_call_callee(&mut self, callee: ExprId) {
+    fn scan_call_callee(&mut self, callee: ExprId) -> Result<(), JsError> {
         let arena = self.arena;
         let stripped = self.strip(callee);
         let ExprKind::Member {
             object, property, ..
         } = &arena.expr(stripped).kind
         else {
-            self.expr(callee, false);
-            return;
+            return self.expr(callee, (), false);
         };
         let (object, property) = (*object, *property);
         if !self.is_rest(object) {
-            self.expr(callee, false);
-            return;
+            return self.expr(callee, (), false);
         }
         if self.nested > 0 {
             self.disqualified = true;
@@ -376,262 +111,154 @@ impl RestScan<'_> {
             self.note_plain_read();
         }
         if let MemberProp::Expr(key) = property {
-            self.expr(key, false);
+            self.expr(key, (), false)?;
         }
+        Ok(())
     }
 
-    fn scan_call_args(&mut self, id: ExprId, callee: ExprId, args: Range, optional: bool) {
+    fn scan_call_args(
+        &mut self,
+        id: ExprId,
+        callee: ExprId,
+        args: Range,
+        optional: bool,
+    ) -> Result<(), JsError> {
         let arena = self.arena;
         let arg_ids = arena.expr_items(args);
         let trailing = self.nested == 0
             && !optional
             && !matches!(arena.expr(self.strip(callee)).kind, ExprKind::Super)
             && !self.compiler.chain_needs_optional(id);
-        if trailing && self.scan_trailing_rest(arg_ids) {
-            return;
+        if trailing && self.scan_trailing_rest(arg_ids)? {
+            return Ok(());
         }
         for &arg in arg_ids {
-            self.expr(arg, false);
+            self.expr(arg, (), false)?;
         }
+        Ok(())
     }
 
-    fn scan_trailing_rest(&mut self, arg_ids: &[ExprId]) -> bool {
+    fn scan_trailing_rest(&mut self, arg_ids: &[ExprId]) -> Result<bool, JsError> {
         let Some((&last, prefix)) = arg_ids.split_last() else {
-            return false;
+            return Ok(false);
         };
         let ExprKind::Spread { arg } = self.arena.expr(last).kind else {
-            return false;
+            return Ok(false);
         };
         if !self.is_rest(arg) {
-            return false;
+            return Ok(false);
         }
         if prefix
             .iter()
             .any(|&id| matches!(self.arena.expr(id).kind, ExprKind::Spread { .. }))
         {
-            return false;
+            return Ok(false);
         }
         self.fast_use = true;
         for &arg in prefix {
-            self.expr(arg, false);
+            self.expr(arg, (), false)?;
         }
-        true
+        Ok(true)
+    }
+}
+
+impl AstScan for RestScan<'_> {
+    type Ctx = ();
+
+    fn deeper(&mut self) -> Result<Option<NestingGuard>, JsError> {
+        let guard = crate::nesting::guard().ok();
+        self.disqualified |= guard.is_none();
+        Ok(guard)
     }
 
-    fn template(&mut self, parts: Range) {
+    fn function_guard(&mut self) -> Result<Option<NestingGuard>, JsError> {
+        Ok(None)
+    }
+
+    fn class_enter(&mut self) -> Result<Option<NestingGuard>, JsError> {
+        Ok(None)
+    }
+
+    fn class_exit(&mut self) {}
+
+    fn branch_depth_mut(&mut self) -> &mut u32 {
+        &mut self.branch_depth
+    }
+
+    fn binary_write(&self, _write: bool) -> bool {
+        false
+    }
+
+    fn expr(&mut self, id: ExprId, ctx: (), write: bool) -> Result<(), JsError> {
         let arena = self.arena;
-        for part in arena.template_parts(parts) {
-            if let TemplatePart::Expr(id) = part {
-                let id = *id;
-                self.expr(id, false);
-            }
-        }
+        walk_expr(self, arena, id, ctx, write)
     }
 
-    /// The parser accepts chains of these operators that are longer than the stack is deep, as
-    /// it does not recurse for them either.
-    fn expr(&mut self, mut id: ExprId, mut write: bool) {
-        if id.is_none() {
-            return;
-        }
-        let Some(_guard) = self.deeper() else {
-            return;
+    fn stmt(&mut self, id: StmtId, ctx: ()) -> Result<(), JsError> {
+        let arena = self.arena;
+        walk_stmt(self, arena, id, ctx)
+    }
+
+    fn nested_function(&mut self, id: FnId, ctx: ()) -> Result<(), JsError> {
+        let arena = self.arena;
+        let Some(func) = arena.functions.get(id.0 as usize) else {
+            return Ok(());
         };
-        let arena = self.arena;
-        let depth = self.branch_depth;
-        loop {
-            let next = match arena.expr(id).kind {
-                ExprKind::Binary { left, right, .. } => {
-                    self.expr(right, false);
-                    left
-                }
-                ExprKind::Logical { left, right, .. } => {
-                    self.in_branch(|scan| scan.expr(right, false));
-                    left
-                }
-                ExprKind::Conditional {
-                    test,
-                    consequent,
-                    alternate,
-                } => {
-                    self.expr(test, false);
-                    self.branch_depth += 1;
-                    self.expr(consequent, false);
-                    alternate
-                }
-                _ => break,
-            };
-            (id, write) = (next, false);
-        }
-        self.operand(id, write);
-        self.branch_depth = depth;
+        self.nested += 1;
+        walk_function(self, arena, func, ctx)?;
+        self.nested -= 1;
+        Ok(())
     }
 
-    fn operand(&mut self, id: ExprId, write: bool) {
+    fn class(&mut self, id: ClassId, ctx: ()) -> Result<(), JsError> {
         let arena = self.arena;
-        match &arena.expr(id).kind {
-            ExprKind::Binary { .. }
-            | ExprKind::Logical { .. }
-            | ExprKind::Conditional { .. }
-            | ExprKind::Number(_)
-            | ExprKind::BigInt(_)
-            | ExprKind::String(_)
-            | ExprKind::RegExp { .. }
-            | ExprKind::Boolean(_)
-            | ExprKind::Null
-            | ExprKind::This
-            | ExprKind::Super
-            | ExprKind::MetaProperty { .. }
-            | ExprKind::PrivateName(_)
-            | ExprKind::ConstArray(_) => {}
-            ExprKind::Identifier(atom) => {
-                let atom = *atom;
-                if atom != self.rest_atom {
-                    return;
-                }
-                if write || self.nested > 0 {
-                    self.disqualified = true;
-                } else {
-                    self.note_plain_read();
-                }
-            }
-            ExprKind::Paren { inner } => {
-                let inner = *inner;
-                self.expr(inner, write);
-            }
-            ExprKind::Assign { target, value, .. } => {
-                let (target, value) = (*target, *value);
-                self.expr(target, true);
-                self.expr(value, false);
-            }
-            ExprKind::Update { arg, .. } => {
-                let arg = *arg;
-                self.expr(arg, true);
-            }
-            ExprKind::Unary { op, arg } => {
-                let (op, arg) = (*op, *arg);
-                if op == UnaryOp::Delete {
-                    self.delete_target(arg);
-                } else {
-                    self.expr(arg, false);
-                }
-            }
-            ExprKind::Sequence { items } => {
-                let items = *items;
-                for &item in arena.expr_items(items) {
-                    self.expr(item, false);
-                }
-            }
-            ExprKind::Array { elems } => {
-                let elems = *elems;
-                for elem in arena.array_elems(elems) {
-                    if let ArrayElem::Expr(id) = elem {
-                        let id = *id;
-                        self.expr(id, write);
-                    }
-                }
-            }
-            ExprKind::Object { props } => {
-                let props = *props;
-                for &prop_id in arena.prop_items(props) {
-                    let prop = &arena.props[prop_id.0 as usize];
-                    match prop {
-                        PropAst::Init { key, value, .. } => {
-                            let (key, value) = (*key, *value);
-                            self.prop_key(key);
-                            self.expr(value, write);
-                        }
-                        PropAst::Method { key, func, .. } => {
-                            let (key, func) = (*key, *func);
-                            self.prop_key(key);
-                            self.nested_function(func);
-                        }
-                        PropAst::Spread { arg } => {
-                            let arg = *arg;
-                            self.expr(arg, write);
-                        }
-                        PropAst::CoverInitialized { name, init } => {
-                            let (name, init) = (*name, *init);
-                            if write && name == self.rest_atom {
-                                self.disqualified = true;
-                            }
-                            self.expr(init, false);
-                        }
-                    }
-                }
-            }
-            ExprKind::Spread { arg } => {
-                let arg = *arg;
-                self.expr(arg, write);
-            }
-            ExprKind::Member {
-                object,
-                property,
-                optional,
-            } => {
-                let (object, property, optional) = (*object, *property, *optional);
-                self.member(object, property, optional, write);
-            }
-            ExprKind::Call {
-                callee,
-                args,
-                optional,
-            } => {
-                let (callee, args, optional) = (*callee, *args, *optional);
-                if self.compiler.is_direct_eval_callee(callee) {
-                    self.disqualified = true;
-                }
-                self.scan_call_callee(callee);
-                self.scan_call_args(id, callee, args, optional);
-            }
-            ExprKind::New { callee, args } => {
-                let (callee, args) = (*callee, *args);
-                self.expr(callee, false);
-                let arg_ids = arena.expr_items(args);
-                if self.nested == 0 && self.scan_trailing_rest(arg_ids) {
-                    return;
-                }
-                for &arg in arg_ids {
-                    self.expr(arg, false);
-                }
-            }
-            ExprKind::Template { parts } => {
-                let parts = *parts;
-                self.template(parts);
-            }
-            ExprKind::TaggedTemplate { tag, parts } => {
-                let (tag, parts) = (*tag, *parts);
-                self.expr(tag, false);
-                self.template(parts);
-            }
-            ExprKind::Yield { arg, .. } => {
-                let arg = *arg;
-                if !arg.is_none() {
-                    self.expr(arg, false);
-                }
-            }
-            ExprKind::Await { arg } => {
-                let arg = *arg;
-                self.expr(arg, false);
-            }
-            ExprKind::ImportCall { args } => {
-                let args = *args;
-                for &arg in arena.expr_items(args) {
-                    self.expr(arg, false);
-                }
-            }
-            ExprKind::Function(func) | ExprKind::Arrow(func) => {
-                let func = *func;
-                self.nested_function(func);
-            }
-            ExprKind::Class(class) => {
-                let class = *class;
-                self.class(class);
-            }
+        walk_class(self, arena, id, ctx)
+    }
+
+    fn declare_ident(&mut self, atom: Atom, _ctx: ()) {
+        if atom == self.rest_atom {
+            self.disqualified = true;
         }
     }
 
-    fn member(&mut self, object: ExprId, property: MemberProp, optional: bool, write: bool) {
+    fn write_ident(&mut self, atom: Atom, _ctx: ()) {
+        if atom == self.rest_atom {
+            self.disqualified = true;
+        }
+    }
+
+    fn operand_ident(&mut self, atom: Atom, _ctx: (), write: bool) {
+        if atom != self.rest_atom {
+            return;
+        }
+        if write || self.nested > 0 {
+            self.disqualified = true;
+        } else {
+            self.note_plain_read();
+        }
+    }
+
+    fn cover_initialized(
+        &mut self,
+        name: Atom,
+        init: ExprId,
+        _ctx: (),
+        write: bool,
+    ) -> Result<(), JsError> {
+        if write && name == self.rest_atom {
+            self.disqualified = true;
+        }
+        self.expr(init, (), false)
+    }
+
+    fn member(
+        &mut self,
+        object: ExprId,
+        property: MemberProp,
+        optional: bool,
+        write: bool,
+        _ctx: (),
+    ) -> Result<(), JsError> {
         if self.is_rest(object) {
             if self.nested > 0 {
                 self.disqualified = true;
@@ -646,53 +273,104 @@ impl RestScan<'_> {
                 self.note_plain_read();
             }
             if let MemberProp::Expr(key) = property {
-                self.expr(key, false);
+                self.expr(key, (), false)?;
             }
-            return;
+            return Ok(());
         }
-        self.expr(object, false);
+        self.expr(object, (), false)?;
         if let MemberProp::Expr(key) = property {
-            self.expr(key, false);
+            self.expr(key, (), false)?;
         }
+        Ok(())
     }
 
-    fn var_decl(&mut self, kind: VarKind, decls: Range) {
+    fn call(
+        &mut self,
+        id: ExprId,
+        callee: ExprId,
+        args: Range,
+        optional: bool,
+        _ctx: (),
+    ) -> Result<(), JsError> {
+        if self.compiler.is_direct_eval_callee(callee) {
+            self.disqualified = true;
+        }
+        self.scan_call_callee(callee)?;
+        self.scan_call_args(id, callee, args, optional)?;
+        Ok(())
+    }
+
+    fn new_expr(&mut self, callee: ExprId, args: Range, _ctx: ()) -> Result<(), JsError> {
+        self.expr(callee, (), false)?;
         let arena = self.arena;
-        for decl in arena.declarators(decls) {
-            let (pat, init) = (decl.pat, decl.init);
-            self.pattern_declares(pat);
-            self.pattern_defaults(pat);
-            if !init.is_none() {
-                self.expr(init, false);
-                if kind == VarKind::Var {
-                    self.pattern_writes(pat);
-                }
-            }
+        let arg_ids = arena.expr_items(args);
+        if self.nested == 0 && self.scan_trailing_rest(arg_ids)? {
+            return Ok(());
         }
+        for &arg in arg_ids {
+            self.expr(arg, (), false)?;
+        }
+        Ok(())
     }
 
-    fn for_head(&mut self, head: &ForHead) {
+    fn delete_target(&mut self, arg: ExprId, _ctx: ()) -> Result<(), JsError> {
         let arena = self.arena;
-        match head {
-            ForHead::Expr(expr) => {
-                let expr = *expr;
-                self.expr(expr, true);
-            }
-            ForHead::Var(kind, decls) => {
-                let (kind, decls) = (*kind, *decls);
-                for decl in arena.declarators(decls) {
-                    let pat = decl.pat;
-                    self.pattern_declares(pat);
-                    self.pattern_defaults(pat);
-                    if kind == VarKind::Var {
-                        self.pattern_writes(pat);
-                    }
+        let id = self.strip(arg);
+        match &arena.expr(id).kind {
+            ExprKind::Identifier(atom) => {
+                if *atom == self.rest_atom {
+                    self.disqualified = true;
                 }
+                Ok(())
             }
+            ExprKind::Member {
+                object, property, ..
+            } if self.is_rest(*object) => {
+                let property = *property;
+                if self.nested > 0 {
+                    self.disqualified = true;
+                } else {
+                    self.note_plain_read();
+                }
+                if let MemberProp::Expr(key) = property {
+                    self.expr(key, (), false)?;
+                }
+                Ok(())
+            }
+            _ => self.expr(arg, (), false),
         }
     }
 
-    fn if_chain(&mut self, mut id: StmtId) {
+    fn function_prologue(&mut self, func: &FunctionAst, _ctx: ()) {
+        if func.has_direct_eval {
+            self.disqualified = true;
+        }
+    }
+
+    fn preparsed_body(&mut self, _func: &FunctionAst, free_refs: &[Atom], no_refs: bool, _ctx: ()) {
+        if no_refs || free_refs.contains(&self.rest_atom) {
+            self.disqualified = true;
+        }
+    }
+
+    fn class_field(&mut self, value: ExprId, ctx: ()) -> Result<(), JsError> {
+        self.nested += 1;
+        self.expr(value, ctx, false)?;
+        self.nested -= 1;
+        Ok(())
+    }
+
+    fn class_static_block(&mut self, body: Range, ctx: ()) -> Result<(), JsError> {
+        let arena = self.arena;
+        self.nested += 1;
+        for &stmt in arena.stmt_items(body) {
+            self.stmt(stmt, ctx)?;
+        }
+        self.nested -= 1;
+        Ok(())
+    }
+
+    fn if_stmt(&mut self, mut id: StmtId, ctx: ()) -> Result<(), JsError> {
         let arena = self.arena;
         let depth = self.branch_depth;
         while let StmtKind::If {
@@ -701,157 +379,41 @@ impl RestScan<'_> {
             alternate,
         } = arena.stmt(id).kind
         {
-            self.expr(test, false);
+            self.expr(test, ctx, false)?;
             self.branch_depth = depth + 1;
-            self.stmt(consequent);
+            self.stmt(consequent, ctx)?;
             id = alternate;
             if id.is_none() {
                 break;
             }
         }
-        self.stmt(id);
+        self.stmt(id, ctx)?;
         self.branch_depth = depth;
+        Ok(())
     }
 
-    fn stmt(&mut self, id: StmtId) {
-        if id.is_none() {
-            return;
-        }
-        let Some(_guard) = self.deeper() else {
-            return;
-        };
+    fn for_of_right(&mut self, _is_await: bool, right: ExprId, ctx: ()) -> Result<(), JsError> {
+        self.expr(right, ctx, false)
+    }
+
+    fn with_enter(&mut self, ctx: ()) -> Self::Ctx {
+        self.disqualified = true;
+        ctx
+    }
+
+    fn function_decl(&mut self, func: FnId, ctx: ()) -> Result<(), JsError> {
         let arena = self.arena;
-        match &arena.stmt(id).kind {
-            StmtKind::Block { body } => {
-                let body = *body;
-                for &stmt in arena.stmt_items(body) {
-                    self.stmt(stmt);
-                }
-            }
-            StmtKind::Empty | StmtKind::Break { .. } | StmtKind::Continue { .. } => {}
-            StmtKind::Debugger => {}
-            StmtKind::Expr { expr } => {
-                let expr = *expr;
-                self.expr(expr, false);
-            }
-            StmtKind::VarDecl { kind, decls } => {
-                let (kind, decls) = (*kind, *decls);
-                self.var_decl(kind, decls);
-            }
-            StmtKind::If { .. } => self.if_chain(id),
-            StmtKind::For {
-                init,
-                test,
-                update,
-                body,
-            } => {
-                let (test, update, body) = (*test, *update, *body);
-                match init {
-                    ForInit::None => {}
-                    ForInit::Expr(expr) => {
-                        let expr = *expr;
-                        self.expr(expr, false);
-                    }
-                    ForInit::Var(kind, decls) => {
-                        let (kind, decls) = (*kind, *decls);
-                        self.var_decl(kind, decls);
-                    }
-                }
-                self.in_branch(|scan| {
-                    if !test.is_none() {
-                        scan.expr(test, false);
-                    }
-                    if !update.is_none() {
-                        scan.expr(update, false);
-                    }
-                    scan.stmt(body);
-                });
-            }
-            StmtKind::ForIn { left, right, body }
-            | StmtKind::ForOf {
-                left, right, body, ..
-            } => {
-                let (right, body) = (*right, *body);
-                self.expr(right, false);
-                self.for_head(left);
-                self.in_branch(|scan| scan.stmt(body));
-            }
-            StmtKind::While { test, body } => {
-                let (test, body) = (*test, *body);
-                self.expr(test, false);
-                self.in_branch(|scan| scan.stmt(body));
-            }
-            StmtKind::DoWhile { body, test } => {
-                let (body, test) = (*body, *test);
-                self.stmt(body);
-                self.expr(test, false);
-            }
-            StmtKind::Switch {
-                discriminant,
-                cases,
-            } => {
-                let (discriminant, cases) = (*discriminant, *cases);
-                self.expr(discriminant, false);
-                for case in arena.cases(cases) {
-                    let (test, consequent) = (case.test, case.consequent);
-                    self.in_branch(|scan| {
-                        if !test.is_none() {
-                            scan.expr(test, false);
-                        }
-                        for &stmt in arena.stmt_items(consequent) {
-                            scan.stmt(stmt);
-                        }
-                    });
-                }
-            }
-            StmtKind::Try {
-                block,
-                handler,
-                finalizer,
-            } => {
-                let (block, finalizer) = (*block, *finalizer);
-                self.stmt(block);
-                if let Some(clause) = handler {
-                    let (param, body) = (clause.param, clause.body);
-                    self.pattern_declares(param);
-                    self.pattern_defaults(param);
-                    self.in_branch(|scan| scan.stmt(body));
-                }
-                if !finalizer.is_none() {
-                    self.stmt(finalizer);
-                }
-            }
-            StmtKind::Throw { arg } | StmtKind::Return { arg } => {
-                let arg = *arg;
-                if !arg.is_none() {
-                    self.expr(arg, false);
-                }
-            }
-            StmtKind::With { object, body } => {
-                let (object, body) = (*object, *body);
-                self.disqualified = true;
-                self.expr(object, false);
-                self.stmt(body);
-            }
-            StmtKind::Labeled { body, .. } => {
-                let body = *body;
-                self.stmt(body);
-            }
-            StmtKind::FunctionDecl { func } => {
-                let func = *func;
-                if arena.functions[func.0 as usize].name == Some(self.rest_atom) {
-                    self.disqualified = true;
-                }
-                self.nested_function(func);
-            }
-            StmtKind::ClassDecl { class } => {
-                let class = *class;
-                if arena.classes.get(class.0 as usize).and_then(|c| c.name) == Some(self.rest_atom)
-                {
-                    self.disqualified = true;
-                }
-                self.class(class);
-            }
+        if arena.functions[func.0 as usize].name == Some(self.rest_atom) {
+            self.disqualified = true;
         }
+        self.nested_function(func, ctx)
+    }
+
+    fn class_decl(&mut self, class: ClassId, ctx: ()) -> Result<(), JsError> {
+        let arena = self.arena;
+        if arena.classes.get(class.0 as usize).and_then(|c| c.name) == Some(self.rest_atom) {
+            self.disqualified = true;
+        }
+        self.class(class, ctx)
     }
 }

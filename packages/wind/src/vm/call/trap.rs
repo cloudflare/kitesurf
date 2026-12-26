@@ -518,6 +518,20 @@ fn finish_trap_fast_inner(
     Some(answer)
 }
 
+/// Runs a plain JS trap from Rust when `trap` is a closure that needs only a frame.
+/// Returns `None` for every other callee so the general call path keeps its rules.
+#[inline(never)]
+pub(crate) fn call_plain_trap<const N: usize>(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    trap: Value,
+    handler: Value,
+    args: [Value; N],
+) -> Option<Result<Value, JsError>> {
+    let target = find_plain(vm, trap.as_object()?)?;
+    Some(invoke_trap_fast(vm, host, &target, handler, args))
+}
+
 /// Runs a plain JS proxy trap from Rust with a minimal stack frame and stack-depth guard.
 /// Keeps 512-deep Wasm recursion safe while bypassing `call_value_weighted` and `push_from_rust`.
 #[inline(never)]

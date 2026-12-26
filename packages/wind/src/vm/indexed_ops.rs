@@ -200,7 +200,7 @@ pub(super) fn fast_set_at(vm: &mut Vm, pin: Pin, word: u32, index: u32) -> bool 
     };
     let target = pin.reg(usize::from(decode_a(word)));
     let value = pin.reg(usize::from(decode_c(word)));
-    if fast_set_elem_index(vm, target, at, value) != Some(true) {
+    if !fast_set_elem_index(vm, target, at, value) {
         return false;
     }
     pin.set_reg(slot, Value::from_i32(key + index.step_by()));

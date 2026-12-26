@@ -196,7 +196,7 @@ pub(crate) fn collect_export_names(graph: &ModuleGraph, id: ModuleId) -> Res<Vec
             names.push(name);
         }
     }
-    names.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+    crate::cold_sort::cold_sort_strings_utf16(&mut names);
     Ok(names)
 }
 

@@ -671,8 +671,22 @@ impl ModuleGraph {
         self.mark_evaluated(m, None);
         let mut ready = Vec::new();
         self.gather_available_ancestors(m, &mut ready);
-        ready.sort_by_key(|id| self.record(*id).async_eval_order.unwrap_or(u32::MAX));
-        for next in ready {
+        let mut keyed: Vec<(u32, u32)> = ready
+            .iter()
+            .enumerate()
+            .map(|(index, id)| {
+                (
+                    self.record(*id).async_eval_order.unwrap_or(u32::MAX),
+                    index as u32,
+                )
+            })
+            .collect();
+        crate::cold_sort::cold_sort_u32_pairs(&mut keyed);
+        let mut ordered = Vec::with_capacity(ready.len());
+        for &(_, index) in &keyed {
+            ordered.push(ready[index as usize]);
+        }
+        for next in ordered {
             self.run_available_ancestor(next, host);
         }
     }

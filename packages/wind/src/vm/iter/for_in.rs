@@ -361,7 +361,7 @@ fn collect_names(vm: &Vm, id: ObjectId) -> Option<(Names, bool)> {
         current = vm.heap.proto_of(id);
     }
     let all_own = own == names.len();
-    indices.sort_unstable();
+    crate::cold_sort::cold_sort_u64(&mut indices);
     names.insert_many(0, indices.into_iter().map(|packed| Atom(packed as u32)));
     Some((names, all_own))
 }

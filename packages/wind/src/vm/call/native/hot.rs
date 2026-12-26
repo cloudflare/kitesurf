@@ -555,6 +555,59 @@ fn math_unary_hot(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, site_bits: u64, win
     }
 }
 
+/// Calls an unmarked stateless built-in directly from the caller's window.
+/// Keeps general native functions off the cold forwarding path when their arguments are short.
+#[inline(never)]
+fn run_general_native(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    callee: Value,
+    site_bits: u64,
+    win_sc: u64,
+) -> HotOutcome {
+    let Some(id) = callee.as_object() else {
+        return HotOutcome::Fallback;
+    };
+    let Some(native) = super::Native::find(vm, id) else {
+        return HotOutcome::Fallback;
+    };
+    let argc = (site_bits >> 8) as u8;
+    if native.forwards() || native.has_state || usize::from(argc) > super::FAST_ARGS {
+        return HotOutcome::Fallback;
+    }
+    let window = win_sc as u32 as usize;
+    let Some(entry) = vm.natives.get(native.index as usize).copied() else {
+        return HotOutcome::Fallback;
+    };
+    let resume_pc = (site_bits >> 32) as u32;
+    let instr_pc = resume_pc.wrapping_sub(u32::from((site_bits >> 16) as u8));
+    let caller_base = window - usize::from(site_bits as u8);
+    if let Some(caller) = vm.frames.last_mut() {
+        caller.set_pc(resume_pc);
+    }
+    super::super::set_reg(vm, window, callee);
+    vm.safe_point(host);
+    let (this, first, second) = super::read_operands(vm, window, argc);
+    let extra = window + 4;
+    let get = |at: usize| vm.regs.get(at).copied().unwrap_or_default();
+    let few = [first, second, get(extra), get(extra + 1)];
+    match entry.invoke(vm, host, this, &few[..usize::from(argc)]) {
+        Ok(value) => HotOutcome::Done(Packed::from_bits(value.to_bits())),
+        Err(error) => {
+            let site = super::super::CallSite {
+                caller_base,
+                a: site_bits as u8,
+                argc,
+                instr_pc,
+                resume_pc,
+            };
+            HotOutcome::Done(Packed::from_call(super::failed(
+                vm, host, native, site, error,
+            )))
+        }
+    }
+}
+
 /// Handles the hottest non-leaf shortcuts directly before `read_operands_fast`.
 /// Returns `Rest` to stay one-hop in `call_known_slot` for all remaining shortcuts.
 #[inline(always)]
@@ -567,7 +620,7 @@ pub(in crate::vm::call) fn run_hot(
 ) -> HotOutcome {
     let sc = (win_sc >> 32) as u32;
     if sc == 0 {
-        return HotOutcome::Fallback;
+        return run_general_native(vm, host, callee, site_bits, win_sc);
     }
     if sc == Shortcut::DATE_NOW.0 {
         let val = number(date_math::time_clip(host.now_ms()));

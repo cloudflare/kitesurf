@@ -371,7 +371,7 @@ const NUMBERING_SYSTEMS: &str = "adlm ahom arab arabext armn armnlow bali beng b
 pub(super) const CURRENCIES: &str = "AUD BRL CAD CHF CNY CZK DKK EUR GBP HKD INR JPY KRW MXN NOK NZD PLN SEK SGD THB TRY USD XTS ZAR";
 const TIME_ZONES: &str = "Africa/Cairo Africa/Johannesburg Africa/Lagos Africa/Nairobi America/Chicago America/Denver America/Los_Angeles America/Mexico_City America/New_York America/Sao_Paulo America/Toronto Asia/Bangkok Asia/Dubai Asia/Hong_Kong Asia/Jakarta Asia/Kolkata Asia/Manila Asia/Seoul Asia/Shanghai Asia/Singapore Asia/Taipei Asia/Tokyo Australia/Melbourne Australia/Sydney Etc/GMT+1 Etc/GMT+10 Etc/GMT+11 Etc/GMT+12 Etc/GMT+2 Etc/GMT+3 Etc/GMT+4 Etc/GMT+5 Etc/GMT+6 Etc/GMT+7 Etc/GMT+8 Etc/GMT+9 Etc/GMT-1 Etc/GMT-10 Etc/GMT-11 Etc/GMT-12 Etc/GMT-13 Etc/GMT-14 Etc/GMT-2 Etc/GMT-3 Etc/GMT-4 Etc/GMT-5 Etc/GMT-6 Etc/GMT-7 Etc/GMT-8 Etc/GMT-9 Europe/Amsterdam Europe/Berlin Europe/Brussels Europe/Dublin Europe/Lisbon Europe/London Europe/Madrid Europe/Moscow Europe/Paris Europe/Rome Europe/Stockholm Europe/Vienna Europe/Warsaw Europe/Zurich Pacific/Auckland Pacific/Honolulu UTC";
 
-#[rustfmt::skip] pub(super) fn sorted_list(text: &'static str) -> Vec<&'static str> { let mut values: Vec<&'static str> = text.split_ascii_whitespace().collect(); values.sort_unstable(); values }
+#[rustfmt::skip] pub(super) fn sorted_list(text: &'static str) -> Vec<&'static str> { let mut values: Vec<&'static str> = text.split_ascii_whitespace().collect(); crate::cold_sort::cold_sort_strs(&mut values); values }
 #[rustfmt::skip] fn complete_tag_mapping(tag: &str) -> Option<&'static str> { match tag { "art-lojban" => Some("jbo"), "cel-gaulish" => Some("xtg"), "zh-guoyu" => Some("zh"), "zh-hakka" => Some("hak"), "zh-xiang" => Some("hsn"), "sgn-gr" => Some("gss"), _ => None } }
 #[rustfmt::skip] fn complex_region(region: &str, language: &str, script: Option<&str>) -> Option<String> {
     let key = match script { Some(script) => format!("{language}-{script}"), None => language.to_owned() };
@@ -470,7 +470,7 @@ const TIME_ZONES: &str = "Africa/Cairo Africa/Johannesburg Africa/Lagos Africa/N
         fields.push((key.to_owned(), value));
     }
     if tlang.is_empty() && fields.is_empty() { return None }
-    fields.sort();
+    crate::cold_sort::cold_sort_string_pairs(&mut fields);
     for (key, value) in fields { text.push('-'); text.push_str(&key); text.push('-'); text.push_str(&value); }
     loc.transformed = Some(text); Some(())
 }
@@ -535,7 +535,7 @@ const TIME_ZONES: &str = "Africa/Cairo Africa/Johannesburg Africa/Lagos Africa/N
     let mut resolved = parsed.clone(); resolved.attrs.clear(); resolved
 }
 #[rustfmt::skip] fn canonicalize_id(mut loc: LocaleId) -> LocaleId {
-    loc.attrs.sort(); loc.attrs.dedup();
+    crate::cold_sort::cold_sort_strings(&mut loc.attrs); loc.attrs.dedup();
     let base = base_string(&loc).to_ascii_lowercase();
     if let Some(mapped) = complete_tag_mapping(&base) {
         loc.language = mapped.to_owned(); loc.script = None; loc.region = None; loc.variants.clear();
@@ -543,7 +543,7 @@ const TIME_ZONES: &str = "Africa/Cairo Africa/Johannesburg Africa/Lagos Africa/N
         canonicalize_language(&mut loc); canonicalize_region(&mut loc); canonicalize_variants(&mut loc);
         misc::canonicalize_grandfathered_variants(&mut loc);
     }
-    loc.variants.sort(); loc.keywords.sort_by(|a, b| a.0.cmp(&b.0)); loc.others.sort();
+    crate::cold_sort::cold_sort_strings(&mut loc.variants); crate::cold_sort::cold_sort_string_pairs_by_key(&mut loc.keywords); crate::cold_sort::cold_sort_strings(&mut loc.others);
     loc.transformed = loc.transformed.take().map(|text| text.to_ascii_lowercase());
     loc
 }
@@ -603,7 +603,7 @@ impl LocaleId {
             }
             extensions.push(extension);
         }
-        extensions.sort();
+        crate::cold_sort::cold_sort_strings(&mut extensions);
         for extension in extensions { out.push('-'); out.push_str(&extension); }
         if !self.private_use.is_empty() {
             out.push_str("-x");

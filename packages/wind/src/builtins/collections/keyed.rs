@@ -219,7 +219,7 @@ fn store_indexed_grow<E: Entry>(
     }
 }
 
-#[inline(always)]
+#[inline]
 fn store_payload<E: Entry>(vm: &mut Vm, payload: u32, entry: E) {
     let (arena, strings, bigints) = E::split_mut(&mut vm.heap);
     let Some(table) = arena.slot_mut(payload) else {

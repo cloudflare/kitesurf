@@ -670,7 +670,7 @@ fn valid_constant(value: Value) -> bool {
 
 fn verify_restored_constants(body: &ChunkBody, roots: &[Value]) -> Result<(), JsError> {
     let mut allowed: Vec<u64> = roots.iter().map(|value| value.to_bits()).collect();
-    allowed.sort_unstable();
+    crate::cold_sort::cold_sort_u64(&mut allowed);
     for &value in &body.consts {
         if value.is_gc_managed() {
             if allowed.binary_search(&value.to_bits()).is_err() {
