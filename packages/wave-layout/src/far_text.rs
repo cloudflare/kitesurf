@@ -42,8 +42,13 @@ impl LayoutEngine {
     }
 
     pub(crate) fn drop_far_lines(&mut self) {
-        self.shaped_view = None;
         let far = self.far_text();
+        if far.is_empty() && !self.fragments.has_dead_lines() {
+            self.fragments.shrink_text();
+            self.text_left = self.fragments.text_bytes();
+            return;
+        }
+        self.shaped_view = None;
         let mut cache = self.evicted_inlines.take();
         if let Some(cache) = cache.as_mut() {
             let ids: FxHashSet<FragmentId> = far.iter().map(|&(id, _, _)| id).collect();

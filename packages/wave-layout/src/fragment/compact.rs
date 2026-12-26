@@ -395,6 +395,13 @@ impl FragmentTree {
                 }
             }
         }
+        if counts[0] == self.lines.len()
+            && counts[1] == self.line_items.len()
+            && counts[2] == self.shaped_glyphs.len()
+        {
+            self.shrink_text();
+            return;
+        }
         let mut moved = MovedLines::with_capacity(counts);
         for index in 0..self.alloc_order.len() {
             let id = self.alloc_order[index];
