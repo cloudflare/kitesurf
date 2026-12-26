@@ -648,6 +648,9 @@ fn eval_supports_decl(inner: &str, limits: &StyleLimits) -> bool {
     if name.is_empty() || value.is_empty() {
         return false;
     }
+    let Some(value) = crate::syntax::parser::strip_important_value(value, limits) else {
+        return false;
+    };
     if name.starts_with("--") {
         return name.len() > 2;
     }
@@ -812,6 +815,11 @@ mod tests {
     #[test]
     fn supports_conditions() {
         assert!(sup("(display: grid)"));
+        assert!(sup("(display: inline-block !important)"));
+        assert!(sup("(display: inline-block ! /*x*/ important)"));
+        assert!(!sup("(display: inline-block !important !important)"));
+        assert!(!sup("(!important)"));
+        assert!(!sup("(display: !important)"));
         assert!(sup("(margin: 0)"));
         assert!(sup("(--brand: red)"));
         assert!(!sup("(--brand: )"));

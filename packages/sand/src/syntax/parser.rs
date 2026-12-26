@@ -32,6 +32,76 @@ fn update_delims(kind: TokenKind, paren: &mut u32, bracket: &mut u32, brace: &mu
     }
 }
 
+fn has_top_level_bang_in(tokens: &[Token], lo: usize, hi: usize) -> bool {
+    let (mut paren, mut bracket, mut brace) = (0u32, 0u32, 0u32);
+    for token in &tokens[lo..hi] {
+        let kind = token.kind;
+        if paren == 0 && bracket == 0 && brace == 0 && kind == TokenKind::Delim('!') {
+            return true;
+        }
+        update_delims(kind, &mut paren, &mut bracket, &mut brace);
+    }
+    false
+}
+
+fn strip_important_in(src: &str, tokens: &[Token], lo: usize, hi: usize) -> (usize, bool) {
+    let mut end = hi;
+    while end > lo && tokens[end - 1].kind == TokenKind::Whitespace {
+        end -= 1;
+    }
+    if end == lo {
+        return (hi, false);
+    }
+    let ident_index = end - 1;
+    let is_important = tokens[ident_index].kind == TokenKind::Ident
+        && tokens[ident_index]
+            .span
+            .slice(src)
+            .eq_ignore_ascii_case("important");
+    if !is_important {
+        return (hi, false);
+    }
+    let mut bang_end = ident_index;
+    while bang_end > lo && tokens[bang_end - 1].kind == TokenKind::Whitespace {
+        bang_end -= 1;
+    }
+    if bang_end == lo || tokens[bang_end - 1].kind != TokenKind::Delim('!') {
+        return (hi, false);
+    }
+    (bang_end - 1, true)
+}
+
+fn trimmed_span_in(tokens: &[Token], lo: usize, hi: usize) -> Span {
+    let mut start = lo;
+    while start < hi && tokens[start].kind == TokenKind::Whitespace {
+        start += 1;
+    }
+    let mut end = hi;
+    while end > start && tokens[end - 1].kind == TokenKind::Whitespace {
+        end -= 1;
+    }
+    if start >= end {
+        let pos = tokens.get(lo).map_or(0, |token| token.span.start);
+        return Span::new(pos, pos);
+    }
+    Span::new(tokens[start].span.start, tokens[end - 1].span.end)
+}
+
+/// Strip a trailing important marker from a value and refuse any other top-level bang.
+pub(crate) fn strip_important_value<'a>(src: &'a str, limits: &StyleLimits) -> Option<&'a str> {
+    let mut tokens = Vec::new();
+    if super::tokenizer::tokenize_into(src, limits, &mut tokens) {
+        return None;
+    }
+    let hi = tokens.len().checked_sub(1)?;
+    let (end, _) = strip_important_in(src, &tokens, 0, hi);
+    if has_top_level_bang_in(&tokens, 0, end) {
+        return None;
+    }
+    let value = trimmed_span_in(&tokens, 0, end).slice(src);
+    (!value.is_empty()).then_some(value)
+}
+
 pub fn parse_stylesheet(src: &str, limits: &StyleLimits) -> Stylesheet {
     parse_stylesheet_filtered(src, limits, &mut |_: &str, _: &str| true)
 }
@@ -489,42 +559,11 @@ impl<'a> Parser<'a> {
     }
 
     fn has_top_level_bang(&self, lo: usize, hi: usize) -> bool {
-        let (mut paren, mut bracket, mut brace) = (0u32, 0u32, 0u32);
-        for index in lo..hi {
-            let kind = self.kind_at(index);
-            if paren == 0 && bracket == 0 && brace == 0 && kind == TokenKind::Delim('!') {
-                return true;
-            }
-            update_delims(kind, &mut paren, &mut bracket, &mut brace);
-        }
-        false
+        has_top_level_bang_in(self.tokens, lo, hi)
     }
 
     fn strip_important(&self, lo: usize, hi: usize) -> (usize, bool) {
-        let mut end = hi;
-        while end > lo && self.kind_at(end - 1) == TokenKind::Whitespace {
-            end -= 1;
-        }
-        if end == lo {
-            return (hi, false);
-        }
-        let ident_index = end - 1;
-        let is_important = self.kind_at(ident_index) == TokenKind::Ident
-            && self
-                .span_at(ident_index)
-                .slice(self.src)
-                .eq_ignore_ascii_case("important");
-        if !is_important {
-            return (hi, false);
-        }
-        let mut bang_end = ident_index;
-        while bang_end > lo && self.kind_at(bang_end - 1) == TokenKind::Whitespace {
-            bang_end -= 1;
-        }
-        if bang_end == lo || self.kind_at(bang_end - 1) != TokenKind::Delim('!') {
-            return (hi, false);
-        }
-        (bang_end - 1, true)
+        strip_important_in(self.src, self.tokens, lo, hi)
     }
 }
 
