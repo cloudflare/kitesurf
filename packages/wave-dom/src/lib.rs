@@ -585,6 +585,8 @@ pub(crate) struct RareDocumentData {
     pub background_attachment_changed: bool,
     pub has_unstyled_change: bool,
     pub has_unplaced_change: bool,
+    /// Slots whose first free bumped them past generation 1, in free order.
+    pub freed_node_slots: Vec<u32>,
 }
 
 /// An element that just lost `text`, its only child. Other text in its place would leave the
@@ -666,6 +668,7 @@ impl Default for RareDocumentData {
             background_attachment_changed: false,
             has_unstyled_change: false,
             has_unplaced_change: false,
+            freed_node_slots: Vec::new(),
         }
     }
 }
@@ -888,6 +891,26 @@ impl Document {
     #[inline]
     pub fn live_node_count(&self) -> usize {
         self.nodes.live_count()
+    }
+
+    /// Number of node arena slots issued so far.
+    #[inline]
+    pub fn node_slot_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Generation of the occupied node at arena slot `index`, or `None` when vacant.
+    #[inline]
+    pub fn node_slot_generation(&self, index: u32) -> Option<u8> {
+        self.nodes.get(index).map(|links| links.generation)
+    }
+
+    /// Arena slots whose first free bumped them past generation 1.
+    #[inline]
+    pub fn freed_node_slots(&self) -> &[u32] {
+        self.rare_doc
+            .as_deref()
+            .map_or(&[][..], |rare| rare.freed_node_slots.as_slice())
     }
 
     /// Return the document quirks mode.
@@ -8423,7 +8446,11 @@ impl Document {
                 child = next;
             }
             self.drop_style_snapshot(node);
-            let Some(freed) = self.nodes.free(node.index()) else {
+            let index = node.index();
+            if self.nodes.generation(index) == Some(1) {
+                self.rare_doc_mut().freed_node_slots.push(index);
+            }
+            let Some(freed) = self.nodes.free(index) else {
                 continue;
             };
             self.free_payload(node, freed, on_drop);

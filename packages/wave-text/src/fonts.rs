@@ -10,7 +10,7 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::mem::size_of;
 use std::num::NonZeroU32;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use icu_properties::props::{EmojiPresentation, Script};
 use icu_properties::{CodePointMapData, CodePointSetData, PropertyNamesLong, PropertyNamesShort};
@@ -184,6 +184,35 @@ impl fmt::Display for FontError {
     }
 }
 
+/// Tables parsed on first use of a face, not when it is registered.
+#[derive(Clone, Debug)]
+struct FaceTables {
+    ascii_mask: [u64; 2],
+    em_ascender: i16,
+    em_descender: i16,
+    unit_metrics: FontMetrics,
+}
+
+impl FaceTables {
+    fn parse(blob: &Blob<u8>, face_index: u32) -> Self {
+        let Ok(font) = FontRef::from_index(blob.data(), face_index) else {
+            return Self {
+                ascii_mask: [0; 2],
+                em_ascender: 0,
+                em_descender: 0,
+                unit_metrics: FontRegistry::fallback_metrics(1.0),
+            };
+        };
+        let (em_ascender, em_descender) = em_box_units(&font);
+        Self {
+            ascii_mask: ascii_coverage_mask(&font),
+            em_ascender,
+            em_descender,
+            unit_metrics: unit_metrics_for(&font),
+        }
+    }
+}
+
 /// A font face registered in a [`FontRegistry`].
 #[derive(Clone, Debug)]
 pub struct RegisteredFont {
@@ -198,10 +227,7 @@ pub struct RegisteredFont {
     stretch_max: f32,
     slant_range: Option<(f32, f32)>,
     unicode_ranges: Arc<[(u32, u32)]>,
-    ascii_mask: [u64; 2],
-    em_ascender: i16,
-    em_descender: i16,
-    unit_metrics: FontMetrics,
+    tables: OnceLock<FaceTables>,
     has_variable_wght: bool,
     has_trusted_box: bool,
     active: bool,
@@ -220,8 +246,14 @@ impl RegisteredFont {
                 .any(|&(start, end)| start <= code && code <= end)
     }
 
+    fn tables(&self) -> &FaceTables {
+        self.tables
+            .get_or_init(|| FaceTables::parse(&self.blob, self.face_index))
+    }
+
     fn covers_ascii(&self, code: u32) -> bool {
-        self.ascii_mask[(code >> 6) as usize] & (1u64 << (code & 63)) != 0
+        let mask = self.tables().ascii_mask;
+        mask[(code >> 6) as usize] & (1u64 << (code & 63)) != 0
     }
 }
 
@@ -446,9 +478,6 @@ impl FontRegistry {
             };
             let index = start + face_index as usize;
             ids.push(FontId::from_index(index as u32).ok_or(FontError::TooManyFonts)?);
-            let unit_metrics = unit_metrics_for(&font);
-            let (em_ascender, em_descender) = em_box_units(&font);
-            let ascii_mask = ascii_coverage_mask(&font);
             new_fonts.push(RegisteredFont {
                 blob: blob.clone(),
                 face_index,
@@ -461,10 +490,7 @@ impl FontRegistry {
                 stretch_max,
                 slant_range,
                 unicode_ranges: Arc::clone(&unicode_ranges),
-                ascii_mask,
-                em_ascender,
-                em_descender,
-                unit_metrics,
+                tables: OnceLock::new(),
                 has_variable_wght,
                 has_trusted_box: false,
                 active: true,
@@ -592,9 +618,6 @@ impl FontRegistry {
         if new_total > MAX_TOTAL_FONT_BYTES {
             return false;
         }
-        let unit_metrics = unit_metrics_for(&font);
-        let (em_ascender, em_descender) = em_box_units(&font);
-        let ascii_mask = ascii_coverage_mask(&font);
         let has_variable_wght = variation_axis(&font, Tag::new(b"wght")).is_some();
         let generation = self.generation.wrapping_add(1);
         let Some(face) = self.fonts.get_mut(index) else {
@@ -602,10 +625,7 @@ impl FontRegistry {
         };
         face.blob = sfnt;
         face.face_index = face_index;
-        face.em_ascender = em_ascender;
-        face.em_descender = em_descender;
-        face.unit_metrics = unit_metrics;
-        face.ascii_mask = ascii_mask;
+        face.tables = OnceLock::new();
         face.has_variable_wght = has_variable_wght;
         face.has_trusted_box = false;
         face.generation = generation;
@@ -1194,13 +1214,14 @@ impl FontRegistry {
     pub fn metrics(&self, id: FontId, font_size_px: f32) -> Option<FontMetrics> {
         let font = self.active_font(id)?;
         let size_px = sanitize_size(font_size_px);
-        if font.unit_metrics.units_per_em == 0 {
+        let tables = font.tables();
+        if tables.unit_metrics.units_per_em == 0 {
             // Skrifa ignores size when units_per_em is zero, so keep the slow path.
             let font_ref = FontRef::from_index(font.blob.data(), font.face_index).ok()?;
             let metrics = Metrics::new(&font_ref, Size::new(size_px), LocationRef::default());
             return Some(metrics_from_skrifa(&metrics, size_px));
         }
-        Some(font.unit_metrics.scaled(size_px))
+        Some(tables.unit_metrics.scaled(size_px))
     }
 
     /// Em box of a registered face at `font_size_px`: ascent and descent in pixels.
@@ -1208,13 +1229,22 @@ impl FontRegistry {
         let size = sanitize_size(font_size);
         let span = self
             .active_font(id)
-            .map(|font| (f32::from(font.em_ascender), f32::from(font.em_descender)))
+            .map(|font| {
+                let tables = font.tables();
+                (
+                    f32::from(tables.em_ascender),
+                    f32::from(tables.em_descender),
+                )
+            })
             .map(|(ascender, descender)| (ascender, ascender - descender))
             .filter(|&(_, span)| span > 0.0);
         let Some((ascender, span)) = span else {
             return (whole_up(size * 0.8), whole_up(size * 0.2));
         };
-        (whole_up(size * ascender / span), whole_up(size * (span - ascender) / span))
+        (
+            whole_up(size * ascender / span),
+            whole_up(size * (span - ascender) / span),
+        )
     }
 
     /// Deterministic metrics used when no font has been loaded.
@@ -3063,8 +3093,14 @@ mod tests {
                 .expect("a box");
             // The two are scaled with different rounding.
             let near = 0.05;
-            assert!(bounds[0] - near <= left && bounds[1] - near <= bottom, "{glyph}");
-            assert!(bounds[2] + near >= right && bounds[3] + near >= top, "{glyph}");
+            assert!(
+                bounds[0] - near <= left && bounds[1] - near <= bottom,
+                "{glyph}"
+            );
+            assert!(
+                bounds[2] + near >= right && bounds[3] + near >= top,
+                "{glyph}"
+            );
         }
         let heavy = registry.normalized_coords(bare, 900.0, None);
         assert_eq!(registry.glyph_extent(bare, 1, 16.0, &heavy), None);

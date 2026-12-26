@@ -72,15 +72,14 @@ pub(crate) struct NodeHandleMap {
     displaced: HandleMap<NodeId, u32>,
 }
 
-/// [`NodeHandleMap::seeded_versions`] in about two bits a slot: almost every
-/// slot of a parsed tree holds its first version, so only the others are kept.
+/// Seeded handle state kept sparse: a slot holds its first version unless it
+/// was freed before seeding, which leaves a retired or later-version override.
 struct SeededVersions {
     len: usize,
-    /// Bit `e`: handle `e` is live.
-    live: Box<[u32]>,
-    /// Bit `e`: handle `e`'s version is in `other`, not [`Self::FIRST`].
-    has_other: Box<[u32]>,
+    /// Slots whose seeded version is a later one, not [`Self::FIRST`].
     other: HandleMap<u32, u32>,
+    /// Seeded slots whose handle is retired.
+    retired: rustc_hash::FxHashSet<u32>,
 }
 
 impl SeededVersions {
@@ -89,45 +88,9 @@ impl SeededVersions {
     /// The version of a handle that is no longer live.
     const RETIRED: u32 = 0;
 
-    fn new(len: usize, versions: impl IntoIterator<Item = (usize, u32)>) -> Self {
-        let words = len.div_ceil(32);
-        let mut seeded = Self {
-            len,
-            live: vec![0; words].into_boxed_slice(),
-            has_other: vec![0; words].into_boxed_slice(),
-            other: HandleMap::default(),
-        };
-        for (index, version) in versions {
-            debug_assert_ne!(version, Self::RETIRED, "a live node's version is never 0");
-            Self::set(&mut seeded.live, index);
-            if version != Self::FIRST {
-                Self::set(&mut seeded.has_other, index);
-                seeded.other.insert(index as u32, version);
-            }
-        }
-        seeded
-    }
-
     #[inline]
     fn len(&self) -> usize {
         self.len
-    }
-
-    /// Set bit `index` of `bits`, which packs 32 slots to a word.
-    #[inline]
-    fn set(bits: &mut [u32], index: usize) {
-        bits[index / 32] |= 1 << (index % 32);
-    }
-
-    /// Clear bit `index` of `bits`.
-    #[inline]
-    fn clear(bits: &mut [u32], index: usize) {
-        bits[index / 32] &= !(1 << (index % 32));
-    }
-
-    #[inline]
-    fn bit(bits: &[u32], index: usize) -> bool {
-        bits[index / 32] & (1 << (index % 32)) != 0
     }
 
     /// Handle `index`'s version, [`Self::RETIRED`] once retired; `None` past the seeded range.
@@ -136,13 +99,11 @@ impl SeededVersions {
         if index >= self.len {
             return None;
         }
-        if !Self::bit(&self.live, index) {
+        let slot = index as u32;
+        if self.retired.contains(&slot) {
             return Some(Self::RETIRED);
         }
-        if !Self::bit(&self.has_other, index) {
-            return Some(Self::FIRST);
-        }
-        Some(self.other[&(index as u32)])
+        Some(self.other.get(&slot).copied().unwrap_or(Self::FIRST))
     }
 
     /// Retire handle `index`, returning whether it is in the seeded range.
@@ -150,11 +111,9 @@ impl SeededVersions {
         if index >= self.len {
             return false;
         }
-        Self::clear(&mut self.live, index);
-        if Self::bit(&self.has_other, index) {
-            Self::clear(&mut self.has_other, index);
-            self.other.remove(&(index as u32));
-        }
+        let slot = index as u32;
+        self.other.remove(&slot);
+        self.retired.insert(slot);
         true
     }
 }
@@ -164,27 +123,36 @@ fn slot_of(id: NodeId) -> usize {
     id.index() as usize
 }
 
-#[inline]
-fn version_of(id: NodeId) -> u32 {
-    u32::from(id.generation())
-}
-
 impl NodeHandleMap {
     const NO_EXTERNAL: u32 = u32::MAX;
 
     fn seeded(doc: &crate::wave_doc::WaveDoc) -> Self {
         let root = doc.root();
         assert_eq!(slot_of(root), 0, "the document root must be handle 0");
-        let slots = doc
-            .iter_nodes()
-            .map(|(id, _)| slot_of(id))
-            .max()
-            .map_or(1, |max| max + 1);
-        let versions = SeededVersions::new(
-            slots,
-            doc.iter_nodes()
-                .map(|(id, _)| (slot_of(id), version_of(id))),
-        );
+        let mut slots = doc.node_slot_count();
+        while slots > 1 && doc.node_slot_generation((slots - 1) as u32).is_none() {
+            slots -= 1;
+        }
+        let slots = slots.max(1);
+        let mut versions = SeededVersions {
+            len: slots,
+            other: HandleMap::default(),
+            retired: rustc_hash::FxHashSet::default(),
+        };
+        for &slot in doc.freed_node_slots() {
+            if slot as usize >= slots {
+                continue;
+            }
+            match doc.node_slot_generation(slot) {
+                None => {
+                    versions.retired.insert(slot);
+                }
+                Some(version) if u32::from(version) == SeededVersions::FIRST => {}
+                Some(version) => {
+                    versions.other.insert(slot, u32::from(version));
+                }
+            }
+        }
         Self {
             next_external: u32::try_from(slots).expect("external node handle space exhausted"),
             seeded_versions: versions,

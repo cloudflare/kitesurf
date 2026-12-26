@@ -863,7 +863,7 @@ pub fn line_break_opportunities_configured(
     }
     if is_ascii && cfg.word_break != WordBreak::BreakAll {
         ascii_line_breaks_configured(text.as_bytes(), out);
-    } else {
+    } else if !(is_ascii && ascii_simple_break_all(text.as_bytes(), out)) {
         let segmenter = line_segmenter_for(cfg);
         for offset in segmenter.segment_str(text) {
             if offset == 0 || offset >= text.len() {
@@ -1273,6 +1273,27 @@ fn ascii_line_breaks_configured(bytes: &[u8], out: &mut Vec<BreakOpportunity>) {
         ascii_line_break_step(bytes, at, out);
         at += 1;
     }
+}
+
+/// Break-all breaks for ASCII letters, digits, spaces and newlines, matching
+/// the ICU properties after its AL and NU remap. Returns false for other bytes.
+fn ascii_simple_break_all(bytes: &[u8], out: &mut Vec<BreakOpportunity>) -> bool {
+    let simple = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'\n' | b'\r');
+    if !bytes.iter().all(|&b| simple(b)) {
+        return false;
+    }
+    for at in 1..bytes.len() {
+        let prev = bytes[at - 1];
+        let next = bytes[at];
+        if prev == b'\n' || (prev == b'\r' && next != b'\n') {
+            out.push(BreakOpportunity::new(saturating_u32(at), true));
+        } else if prev == b' ' && !matches!(next, b' ' | b'\n' | b'\r') {
+            out.push(BreakOpportunity::new(saturating_u32(at), false));
+        } else if prev != b'\r' && !matches!(next, b' ' | b'\n' | b'\r') {
+            out.push(BreakOpportunity::new(saturating_u32(at), false));
+        }
+    }
+    true
 }
 
 /// Take the breaks between ASCII characters from the table, also in a text that has others.
