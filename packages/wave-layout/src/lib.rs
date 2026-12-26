@@ -65,7 +65,7 @@ use crate::geometry::{Direction, PhysicalPoint, PhysicalRect, PhysicalSize, Writ
 use crate::query::{Places, ScrollState};
 use crate::sort::{ordered_f32, sort_keyed};
 use crate::style_extract::FLAG_SKIPS_CONTENTS;
-use crate::sweep::read::{NodeIndex, ReadStyles};
+use crate::sweep::read::{NodeIndex, ReadStyles, RoundedCache};
 
 const _: () = assert!(size_of::<BoxId>() == 4);
 const _: () = assert!(size_of::<Option<BoxId>>() == 4);
@@ -189,6 +189,8 @@ pub struct LayoutEngine {
     record_index: OnceCell<NodeIndex>,
     /// Lazy per-record style slots over `records`, filled on demand and kept for one layout.
     record_styles: OnceCell<ReadStyles>,
+    /// Memoized rounded box and origin per record, dropped when the records change.
+    record_rounded: RoundedCache,
     /// The sweep's records when it laid out the current page, or `None` for the old layout.
     records: Option<Box<sweep::RecordLayout>>,
     /// The fonts of the last layout, for shaping record lines on demand.
@@ -1003,6 +1005,7 @@ impl LayoutEngine {
         self.places.take();
         self.record_index.take();
         self.record_styles.take();
+        self.record_rounded.clear();
         self.fragments.invalidate_child_index();
         let inputs = self.inputs(doc, text);
         let has_same_inputs = self.laid_out_with.as_ref() == Some(&inputs);

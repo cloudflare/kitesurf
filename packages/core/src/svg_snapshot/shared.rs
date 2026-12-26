@@ -230,6 +230,12 @@ impl InlineSvgs {
         !self.outdated.is_empty()
     }
 
+    pub(crate) fn outdated_roots(&self) -> Vec<NodeId> {
+        let mut roots: Vec<NodeId> = self.outdated.iter().copied().collect();
+        roots.sort_unstable_by_key(|root| root.raw());
+        roots
+    }
+
     pub(crate) fn take_outdated(&mut self) -> Vec<NodeId> {
         let mut roots: Vec<NodeId> = std::mem::take(&mut self.outdated).into_iter().collect();
         roots.sort_unstable_by_key(|root| root.raw());

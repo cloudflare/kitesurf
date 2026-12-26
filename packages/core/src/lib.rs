@@ -1385,9 +1385,18 @@ impl DomHandle {
     }
 
     fn resolve_until_images_settle(&self) {
+        self.resolve_until_images_settle_with(Flush::All);
+    }
+
+    /// Like `resolve_until_images_settle`, but leaves inline SVG pictures for the clip to refresh.
+    fn resolve_until_images_settle_boxes(&self) {
+        self.resolve_until_images_settle_with(Flush::Boxes);
+    }
+
+    fn resolve_until_images_settle_with(&self, flush: Flush) {
         const MAX_RESOURCE_SETTLE_PASSES: usize = 3;
         for _ in 0..MAX_RESOURCE_SETTLE_PASSES {
-            self.ensure_layout();
+            self.flush_resolve(flush);
             let sync_image_urls = self.net_provider.take_sync_image_urls();
             let mut layout_image_applied = false;
             if let Ok(mut d) = self.doc.try_borrow_mut() {

@@ -650,6 +650,9 @@ fn scroll_to_rows(doc: &mut WaveDoc, x: f32, rows: (f32, f32)) {
     }
     fragments_changed |= layout.ensure_visible_inline_shaped(dom, text) > 0;
     layout.finish_scroll_frame(keep, fragments_changed);
+    if fragments_changed {
+        doc.clear_plan_style_cache();
+    }
 }
 
 /// Shape the text in the document `rows` of a clip that starts at `x`. One on the screen takes what
@@ -960,7 +963,7 @@ impl DomHandle {
         if clip_w == 0 || clip_h == 0 {
             return Vec::new();
         }
-        self.resolve_until_images_settle();
+        self.resolve_until_images_settle_boxes();
         let Some(mut doc) = self.borrow_doc_mut() else {
             return Vec::new();
         };
@@ -1015,6 +1018,9 @@ impl DomHandle {
                 width: w as f32,
                 height: h as f32,
             };
+            if doc.refresh_svgs_in_clip(clip_rect) {
+                doc.layout_only();
+            }
             doc.paint_into_recording_scene(&mut scene, clip_rect, omit_background);
             scene.set_viewport(w, h, sx, sy);
             self.finish_recording_scene(scene, &mut cache_ref, &mut fonts_ref, &mut images_ref)

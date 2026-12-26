@@ -20,7 +20,7 @@ use crate::fragment::{
 use crate::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
 use crate::query::{self, RunText, ScrollState};
 use crate::sort::{ordered_i32, sort_keyed};
-use crate::sweep::read::{NodeIndex, ReadStyles, RecordChildren, RecordPiece, RecordView};
+use crate::sweep::read::{NodeIndex, ReadStyles, RecordChildren, RecordPiece, RecordView, RoundedCache};
 use crate::sweep::read_lines::LinesRef;
 
 use crate::sweep::walk::Records;
@@ -38,6 +38,7 @@ pub struct RecordRead<'a> {
     pub(crate) records: &'a Records,
     pub(crate) styles: &'a ReadStyles,
     pub(crate) index: &'a NodeIndex,
+    pub(crate) rounded: &'a RoundedCache,
     pub(crate) line_cache: Option<LineCache<'a>>,
     pub(crate) borrowed_lines: OnceCell<Vec<OnceCell<Option<LinesRef>>>>,
     #[allow(dead_code)]
@@ -459,6 +460,7 @@ impl LayoutEngine {
             records,
             styles,
             index,
+            rounded: &self.record_rounded,
             line_cache,
             borrowed_lines: OnceCell::new(),
             _calcs: calcs,

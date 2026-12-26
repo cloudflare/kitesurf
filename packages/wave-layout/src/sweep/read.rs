@@ -4,7 +4,7 @@
 
 //! Geometry answers read from the sweep's records, beside the old FragmentTree answers.
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::sync::Arc;
 
 use smallvec::SmallVec;
@@ -315,6 +315,18 @@ fn text_style(base: &BoxStyle) -> BoxStyle {
     super::generated::inline_text_style(base)
 }
 
+/// Memoized rounded border box and origin of each record, keyed by record index.
+#[derive(Debug, Default)]
+pub(crate) struct RoundedCache {
+    slots: RefCell<Vec<Option<(PhysicalRect, Origin)>>>,
+}
+
+impl RoundedCache {
+    pub(crate) fn clear(&self) {
+        self.slots.borrow_mut().clear();
+    }
+}
+
 /// Geometry over the sweep's block records.
 #[derive(Clone, Copy)]
 pub(crate) struct RecordView<'a> {
@@ -323,6 +335,7 @@ pub(crate) struct RecordView<'a> {
     pub(super) records: &'a Records,
     pub(super) index: &'a NodeIndex,
     fragments: Option<&'a FragmentTree>,
+    rounded: Option<&'a RoundedCache>,
 }
 
 impl<'a> RecordView<'a> {
@@ -333,12 +346,24 @@ impl<'a> RecordView<'a> {
         index: &'a NodeIndex,
         fragments: Option<&'a FragmentTree>,
     ) -> Self {
+        Self::with_rounded(doc, styles, records, index, fragments, None)
+    }
+
+    pub(crate) fn with_rounded(
+        doc: &'a Document,
+        styles: &'a ReadStyles,
+        records: &'a Records,
+        index: &'a NodeIndex,
+        fragments: Option<&'a FragmentTree>,
+        rounded: Option<&'a RoundedCache>,
+    ) -> Self {
         Self {
             doc,
             styles,
             records,
             index,
             fragments,
+            rounded,
         }
     }
 
@@ -605,18 +630,54 @@ impl<'a> RecordView<'a> {
         moved.rounded(parent).1
     }
 
+    fn cached_rounded(&self, piece: RecordPiece) -> Option<(PhysicalRect, Origin)> {
+        let cache = self.rounded?;
+        let slots = cache.slots.borrow();
+        slots.get(piece.0 as usize).copied().flatten()
+    }
+
+    fn store_rounded(&self, piece: RecordPiece, value: (PhysicalRect, Origin)) {
+        let Some(cache) = self.rounded else {
+            return;
+        };
+        let mut slots = cache.slots.borrow_mut();
+        let index = piece.0 as usize;
+        if slots.len() <= index {
+            slots.resize(index + 1, None);
+        }
+        slots[index] = Some(value);
+    }
+
     fn rounded_with_origin(&self, piece: RecordPiece) -> Option<(PhysicalRect, Origin)> {
-        let chain = self.chain(piece)?;
+        let mut pending: SmallVec<[u32; 16]> = SmallVec::new();
+        let mut current = piece.0;
         let mut parent = Origin::default();
-        let mut result = None;
         let mut parent_id = NO_RECORD;
-        for &id in chain.iter().rev() {
+        loop {
+            if let Some(hit) = self.cached_rounded(RecordPiece(current)) {
+                if current == piece.0 {
+                    return Some(hit);
+                }
+                parent = hit.1;
+                parent_id = current;
+                break;
+            }
+            let block = *self.records.blocks.get(current)?;
+            pending.push(current);
+            if block.parent == NO_RECORD {
+                break;
+            }
+            current = block.parent;
+        }
+        let mut result = None;
+        for &id in pending.iter().rev() {
             let block = *self.records.blocks.get(id)?;
             let (rect, _) = block.rounded(parent);
             let origin = self.moved_origin(block, id, parent_id, parent);
             if id == piece.0 {
                 result = Some((rect, origin));
             }
+            self.store_rounded(RecordPiece(id), (rect, origin));
             parent = origin;
             parent_id = id;
         }
@@ -818,7 +879,14 @@ fn axis_overflow_excess(extent: f32, border_box: f32, border_end: f32, raw: f32)
 /// Record answers for the queries that the old fragment tree still serves.
 impl<'a> RecordRead<'a> {
     pub(crate) fn view(&self) -> RecordView<'a> {
-        RecordView::new(self.doc, self.styles, self.records, self.index, None)
+        RecordView::with_rounded(
+            self.doc,
+            self.styles,
+            self.records,
+            self.index,
+            None,
+            Some(self.rounded),
+        )
     }
 
     pub(super) fn transform(&self, view: RecordView<'a>) -> RecordTransform<'a> {

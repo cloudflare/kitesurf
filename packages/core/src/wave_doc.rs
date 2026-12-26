@@ -33,7 +33,7 @@ use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
 use wave_layout::query::ScrollState;
 use wave_layout::restyle::RestyleEffect;
 use wave_layout::style_extract::{BoxStyle, FontFamilyEntry, MAX_CONTENT_IMAGES};
-use wave_layout::view::Rounded;
+use wave_layout::view::{LayoutView, Rounded};
 use wave_layout::LayoutEngine;
 use wave_paint::{DisplayListBuilder, Rgba8};
 use wave_text::fonts::{FontFaceDescriptors, FontRegistry, FontStyle, GenericFamily, UnicodeRange};
@@ -281,6 +281,8 @@ pub struct WaveDoc {
     pub text: TextContext,
     pub layout: LayoutEngine,
     pub paint: DisplayListBuilder,
+    /// Paint style facts and child bounds reused across frames until styles or layout change.
+    plan_style_cache: Option<wave_paint::stacking::PlanStyleCache>,
     pub images: FxHashMap<NodeId, CoreImageData>,
     /// Every delivered image by resolved URL. Backgrounds and masks paint from here, so it
     /// must not matter whether an `<img>` or a CSS image asked for the URL first.
@@ -546,6 +548,7 @@ impl WaveDoc {
             text,
             layout: LayoutEngine::new(),
             paint: DisplayListBuilder::new(),
+            plan_style_cache: None,
             images: FxHashMap::default(),
             image_cache: FxHashMap::default(),
             image_costs: ImageCosts::default(),
@@ -736,6 +739,7 @@ impl WaveDoc {
     }
 
     fn flush_style_invalidations(&mut self) {
+        self.clear_plan_style_cache();
         let _ = self.dom.resolve_styles_at(self.last_resolve_now);
         self.dom.mark_preserve_damage();
         // The next resolution replaces this list, and nothing else names the markers that changed
@@ -777,11 +781,13 @@ impl WaveDoc {
 
     /// Append a user-agent stylesheet to the document cascade.
     pub fn add_ua_stylesheet(&mut self, css: &str) {
+        self.clear_plan_style_cache();
         self.dom.add_ua_stylesheet(css);
     }
 
     /// Set viewport dimensions, device scale, and color scheme preference.
     pub fn set_viewport_with_scale(&mut self, width: f32, height: f32, scale: f32, dark: bool) {
+        self.clear_plan_style_cache();
         let old = self.dom.viewport();
         let old_dark = self.dom.is_dark_color_scheme();
         self.dom.set_viewport(Viewport {
@@ -800,6 +806,7 @@ impl WaveDoc {
 
     /// Store the terminal cell rounding grid.
     pub fn set_round_grid(&mut self, cw: f32, ch: f32) {
+        self.clear_plan_style_cache();
         let ok = |v: f32| v.is_finite() && v >= 1.0;
         let grid = (ok(cw) && ok(ch)).then_some((cw, ch));
         self.round_grid = grid;
@@ -815,6 +822,9 @@ impl WaveDoc {
             .map(|provider| provider.take_deliveries())
             .unwrap_or_default();
         let count = deliveries.len();
+        if count > 0 {
+            self.clear_plan_style_cache();
+        }
         for delivery in deliveries {
             self.apply_delivery(delivery);
         }
@@ -898,6 +908,7 @@ impl WaveDoc {
 
     /// Restyle the whole tree after a cascade panic.
     pub fn recover_from_layout_panic(&mut self) {
+        self.clear_plan_style_cache();
         self.font_needs = None;
         let root = self.dom.root();
         self.dom
@@ -908,10 +919,18 @@ impl WaveDoc {
 
     /// Record damage, attributing changed inner scroll offsets to their containers.
     pub(crate) fn mark_damage(&mut self, damage: Damage) {
+        if damage != Damage::PAINT {
+            self.clear_plan_style_cache();
+        }
         if damage == Damage::PAINT {
             self.record_changed_scrolls();
         }
         self.dom.mark_damage(damage);
+    }
+
+    /// Drop the paint cache after any change to styles, boxes, or the viewport.
+    pub(crate) fn clear_plan_style_cache(&mut self) {
+        self.plan_style_cache = None;
     }
 
     /// Record that `node` shows other pixels in the same box, such as a canvas that a script drew
@@ -981,6 +1000,7 @@ impl WaveDoc {
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
     #[allow(clippy::drop_non_drop)]
     fn resolve_style_and_svgs(&mut self, now: f64, update: SvgUpdate) -> bool {
+        self.clear_plan_style_cache();
         self.last_resolve_now = now;
         self.dom.settle_child_lists();
         let had_font_invalidation = self.pending_font_invalidation;
@@ -1271,6 +1291,7 @@ impl WaveDoc {
     /// Like `resolve_style_only`, for readers that can do without the pictures or the sizes of
     /// the inline SVGs that changed.
     pub(crate) fn flush_style(&mut self, now: f64, update: SvgUpdate) -> bool {
+        self.clear_plan_style_cache();
         self.handle_messages();
         if self.has_pending_critical_resources() || self.dom.node_count() <= 1 {
             // The layout can go on without new styles, and takes the marks of the changed texts.
@@ -1289,6 +1310,7 @@ impl WaveDoc {
     /// the last layout if none of them can change it.
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
     pub fn layout_only(&mut self) {
+        self.clear_plan_style_cache();
         let restyled = std::mem::take(&mut self.restyled);
         // Styles that wait for a render-blocking sheet are no work for a layout, and a pass on each
         // read would find nothing to do. Their damage has to come back, because the resolution that
@@ -1411,6 +1433,7 @@ impl WaveDoc {
 
     /// Update the document viewport dimensions.
     pub fn set_viewport(&mut self, width: f32, height: f32) {
+        self.clear_plan_style_cache();
         let old = self.dom.viewport();
         let hidpi_scale = old.hidpi_scale;
         self.dom.set_viewport(Viewport {
@@ -2274,6 +2297,40 @@ impl WaveDoc {
         self.svg_measurements.forget(&self.dom, root, node);
         let parent = self.dom.links(node).and_then(|links| links.parent);
         self.svg_changes.extend(parent.into_iter().chain([node]));
+    }
+
+    /// Refresh only the outdated inline SVG pictures that this clip can paint or that another
+    /// element can reference by id. The rest stay outdated for a later frame or full resolve.
+    pub(crate) fn refresh_svgs_in_clip(&mut self, clip: PhysicalRect) -> bool {
+        let outdated = self.svgs.outdated_roots();
+        if outdated.is_empty() {
+            return false;
+        }
+        const MARGIN: f32 = 64.0;
+        let clip = PhysicalRect {
+            x: clip.x - MARGIN,
+            y: clip.y - MARGIN,
+            width: clip.width + 2.0 * MARGIN,
+            height: clip.height + 2.0 * MARGIN,
+        };
+        let dom = &self.dom;
+        let scroll = self.layout.scroll();
+        let refresh = self.layout.with_view(dom, |view| {
+            let mut refresh = Vec::new();
+            for root in outdated {
+                if !dom.is_in_document(root)
+                    || svg_may_be_referenced(dom, root)
+                    || svg_box_meets_clip(view, root, &clip, scroll)
+                {
+                    refresh.push(root);
+                }
+            }
+            refresh
+        });
+        if refresh.is_empty() {
+            return false;
+        }
+        self.refresh_svg_snapshots(refresh, false).needs_layout
     }
 
     /// Choosing another id prefix reads the whole document and refreshing a snapshot adds no ids
@@ -3613,7 +3670,9 @@ impl WaveDoc {
         clip: PhysicalRect,
         omit_bg: bool,
     ) {
-        self.paint_with(scene, clip, omit_bg, false, None);
+        let mut cache = self.plan_style_cache.take().unwrap_or_default();
+        self.paint_with(scene, clip, omit_bg, false, Some(&mut cache));
+        self.plan_style_cache = Some(cache);
     }
 
     /// Paint what the viewport shows in `clip` to the same place of `scene`, and nothing around it.
@@ -3743,6 +3802,52 @@ pub(crate) fn count_visits(nodes: usize) {
 #[cfg(test)]
 thread_local! {
     pub(crate) static FONT_DEMANDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether an SVG root or anything inside it can be referenced from outside by id.
+fn svg_may_be_referenced(dom: &Document, root: NodeId) -> bool {
+    const TAGS: [&str; 9] = [
+        "defs",
+        "filter",
+        "clipPath",
+        "mask",
+        "linearGradient",
+        "radialGradient",
+        "pattern",
+        "symbol",
+        "marker",
+    ];
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if let Some(el) = dom.element(id) {
+            let name = &*el.local_name;
+            if TAGS.iter().any(|tag| name.eq_ignore_ascii_case(tag)) {
+                return true;
+            }
+        }
+        let mut child = dom.links(id).and_then(|links| links.first_child());
+        while let Some(id) = child {
+            stack.push(id);
+            child = dom.links(id).and_then(|links| links.next_sibling);
+        }
+    }
+    false
+}
+
+/// Whether the client box of an SVG root meets the clip, or there is no box to test.
+fn svg_box_meets_clip(
+    view: LayoutView<'_>,
+    root: NodeId,
+    clip: &PhysicalRect,
+    scroll: &ScrollState,
+) -> bool {
+    let Some(rect) = view.bounding_client_rect(root, scroll) else {
+        return true;
+    };
+    rect.x <= clip.x + clip.width
+        && rect.x + rect.width >= clip.x
+        && rect.y <= clip.y + clip.height
+        && rect.y + rect.height >= clip.y
 }
 
 /// The images that the styles of an element and its pseudo-elements name.

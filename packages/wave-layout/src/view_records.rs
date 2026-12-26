@@ -12,7 +12,7 @@ use crate::box_tree::PseudoSource;
 use crate::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
 use crate::style_extract::BoxStyle;
 use crate::query::ScrollState;
-use crate::sweep::read::{NodeIndex, ReadStyles, RecordChildren, RecordPiece, RecordView};
+use crate::sweep::read::{NodeIndex, ReadStyles, RecordChildren, RecordPiece, RecordView, RoundedCache};
 use crate::sweep::read_lines::LineCache;
 use crate::sweep::read_scroll::ScrollView;
 use crate::sweep::read_transform::RecordTransform;
@@ -22,7 +22,13 @@ use crate::view::{Edges, RecordRead, Rounded};
 impl<'a> RecordRead<'a> {
     /// The readers over these records, borrowing the tables of `self`.
     pub fn source<'s>(&'s self) -> RecordSource<'s> {
-        RecordSource::new(self.doc, self.records, self.styles, self.index)
+        RecordSource::new(
+            self.doc,
+            self.records,
+            self.styles,
+            self.index,
+            self.rounded,
+        )
     }
 }
 
@@ -61,8 +67,9 @@ impl<'a> RecordSource<'a> {
         records: &'a Records,
         styles: &'a ReadStyles,
         index: &'a NodeIndex,
+        rounded: &'a RoundedCache,
     ) -> Self {
-        let view = RecordView::new(doc, styles, records, index, None);
+        let view = RecordView::with_rounded(doc, styles, records, index, None, Some(rounded));
         let transform = RecordTransform::new(doc, view, records, index);
         let scroll_view = ScrollView::without_text(doc, records, view);
         Self {
