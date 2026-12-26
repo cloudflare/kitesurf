@@ -134,6 +134,8 @@ impl Shortcut {
     pub(in crate::vm::call) const SYMBOL_FOR: Self = Self(140);
     pub(in crate::vm::call) const IS_PROTOTYPE_OF: Self = Self(141);
     pub(in crate::vm::call) const GET_OWN_PROPERTY_SYMBOLS: Self = Self(142);
+    pub(in crate::vm::call) const OBJECT_CREATE: Self = Self(143);
+    pub(in crate::vm::call) const OBJECT_DEFINE_PROPERTIES: Self = Self(144);
 
     /// Built-ins that call a function for each element. They push frames too, one after another,
     /// and `call::rounds` numbers them after all others.

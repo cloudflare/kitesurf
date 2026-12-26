@@ -457,6 +457,13 @@ pub(super) fn run_shortcut(
             return crate::builtins::object::get_own_property_symbols_shortcut(vm, argc, first)
                 .to_bits();
         }
+        if shortcut == Shortcut::OBJECT_CREATE {
+            return crate::builtins::object::create_shortcut(vm, argc, first, second).to_bits();
+        }
+        if shortcut == Shortcut::OBJECT_DEFINE_PROPERTIES {
+            return crate::builtins::object::define_properties_shortcut(vm, argc, first, second)
+                .to_bits();
+        }
         return date_string::extended_shortcut(
             vm, host, shortcut, arg_window, argc, this, first, second,
         );

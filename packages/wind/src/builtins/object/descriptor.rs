@@ -28,7 +28,7 @@ use super::imp::{Desc, KeyKind, OwnEntry, is_callable};
 
 /// The order in which a getter or a proxy sees the lookups.
 /// The specification fixes it.
-const FIELDS: [Atom; 6] = [
+pub(super) const FIELDS: [Atom; 6] = [
     Atom::ENUMERABLE,
     Atom::CONFIGURABLE,
     Atom::VALUE,
