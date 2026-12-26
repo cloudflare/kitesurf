@@ -4,9 +4,9 @@
 
 //! Base64, `TextEncoder`, `TextDecoder` and `structuredClone` bindings.
 
-#[path = "encoding_tables.rs"]
-mod encoding_tables;
+use std::cell::{Cell, RefCell};
 
+use encoding_rs::{CoderResult, Decoder, DecoderResult, Encoding, UTF_8};
 use rustc_hash::FxHashMap;
 use wind::error::{ErrorKind, JsError};
 use wind::heap::ObjectKind;
@@ -29,7 +29,7 @@ use super::dom_exception::throw_dom_exception;
 use super::helpers::{
     arg, arg_string, array_len, bool_val, define_hidden, define_hidden_str, define_prop,
     get_hidden, get_hidden_string, get_prop_named, global_value, new_object_with_proto,
-    proto_of_global, set_hidden, str_value, this_obj, value_to_number,
+    proto_of_global, str_value, this_obj, value_to_number,
 };
 
 // ---------------------------------------------------------------------------
@@ -371,513 +371,114 @@ pub(super) fn text_encoder_encode_into(
     Ok(Value::from_object(obj))
 }
 
-fn trim_ascii_whitespace(label: &str) -> &str {
-    label.trim_matches(['\t', '\n', '\x0C', '\r', ' '])
+struct TextDecoderState {
+    decoder: Decoder,
 }
 
-fn encoding_from_label(label: &str) -> Option<&'static str> {
-    match label {
-        "unicode-1-1-utf-8" | "unicode11utf8" | "unicode20utf8" | "utf-8" | "utf8"
-        | "x-unicode20utf8" => Some("utf-8"),
-        "866" | "cp866" | "csibm866" | "ibm866" => Some("ibm866"),
-        "csisolatin2" | "iso-8859-2" | "iso-ir-101" | "iso8859-2" | "iso88592" | "iso_8859-2"
-        | "iso_8859-2:1987" | "l2" | "latin2" => Some("iso-8859-2"),
-        "csisolatin3" | "iso-8859-3" | "iso-ir-109" | "iso8859-3" | "iso88593" | "iso_8859-3"
-        | "iso_8859-3:1988" | "l3" | "latin3" => Some("iso-8859-3"),
-        "csisolatin4" | "iso-8859-4" | "iso-ir-110" | "iso8859-4" | "iso88594" | "iso_8859-4"
-        | "iso_8859-4:1988" | "l4" | "latin4" => Some("iso-8859-4"),
-        "csisolatincyrillic" | "cyrillic" | "iso-8859-5" | "iso-ir-144" | "iso8859-5"
-        | "iso88595" | "iso_8859-5" | "iso_8859-5:1988" => Some("iso-8859-5"),
-        "arabic" | "asmo-708" | "csiso88596e" | "csiso88596i" | "csisolatinarabic" | "ecma-114"
-        | "iso-8859-6" | "iso-8859-6-e" | "iso-8859-6-i" | "iso-ir-127" | "iso8859-6"
-        | "iso88596" | "iso_8859-6" | "iso_8859-6:1987" => Some("iso-8859-6"),
-        "csisolatingreek" | "ecma-118" | "elot_928" | "greek" | "greek8" | "iso-8859-7"
-        | "iso-ir-126" | "iso8859-7" | "iso88597" | "iso_8859-7" | "iso_8859-7:1987"
-        | "sun_eu_greek" => Some("iso-8859-7"),
-        "csiso88598e" | "csisolatinhebrew" | "hebrew" | "iso-8859-8" | "iso-8859-8-e"
-        | "iso-ir-138" | "iso8859-8" | "iso88598" | "iso_8859-8" | "iso_8859-8:1988" | "visual" => {
-            Some("iso-8859-8")
-        }
-        "csiso88598i" | "iso-8859-8-i" | "logical" => Some("iso-8859-8-i"),
-        "csisolatin6" | "iso-8859-10" | "iso-ir-157" | "iso8859-10" | "iso885910" | "l6"
-        | "latin6" => Some("iso-8859-10"),
-        "iso-8859-13" | "iso8859-13" | "iso885913" => Some("iso-8859-13"),
-        "iso-8859-14" | "iso8859-14" | "iso885914" => Some("iso-8859-14"),
-        "csisolatin9" | "iso-8859-15" | "iso8859-15" | "iso885915" | "iso_8859-15" | "l9" => {
-            Some("iso-8859-15")
-        }
-        "iso-8859-16" => Some("iso-8859-16"),
-        "cskoi8r" | "koi" | "koi8" | "koi8-r" | "koi8_r" => Some("koi8-r"),
-        "koi8-ru" | "koi8-u" => Some("koi8-u"),
-        "csmacintosh" | "mac" | "macintosh" | "x-mac-roman" => Some("macintosh"),
-        "dos-874" | "iso-8859-11" | "iso8859-11" | "iso885911" | "tis-620" | "windows-874" => {
-            Some("windows-874")
-        }
-        "cp1250" | "windows-1250" | "x-cp1250" => Some("windows-1250"),
-        "cp1251" | "windows-1251" | "x-cp1251" => Some("windows-1251"),
-        "ansi_x3.4-1968" | "ascii" | "cp1252" | "cp819" | "csisolatin1" | "ibm819"
-        | "iso-8859-1" | "iso-ir-100" | "iso8859-1" | "iso88591" | "iso_8859-1"
-        | "iso_8859-1:1987" | "l1" | "latin1" | "us-ascii" | "windows-1252" | "x-cp1252" => {
-            Some("windows-1252")
-        }
-        "cp1253" | "windows-1253" | "x-cp1253" => Some("windows-1253"),
-        "cp1254" | "csisolatin5" | "iso-8859-9" | "iso-ir-148" | "iso8859-9" | "iso88599"
-        | "iso_8859-9" | "iso_8859-9:1989" | "l5" | "latin5" | "windows-1254" | "x-cp1254" => {
-            Some("windows-1254")
-        }
-        "cp1255" | "windows-1255" | "x-cp1255" => Some("windows-1255"),
-        "cp1256" | "windows-1256" | "x-cp1256" => Some("windows-1256"),
-        "cp1257" | "windows-1257" | "x-cp1257" => Some("windows-1257"),
-        "cp1258" | "windows-1258" | "x-cp1258" => Some("windows-1258"),
-        "x-mac-cyrillic" | "x-mac-ukrainian" => Some("x-mac-cyrillic"),
-        "chinese" | "csgb2312" | "csiso58gb231280" | "gb2312" | "gb_2312" | "gb_2312-80"
-        | "gbk" | "iso-ir-58" | "x-gbk" => Some("gbk"),
-        "gb18030" => Some("gb18030"),
-        "big5" | "big5-hkscs" | "cn-big5" | "csbig5" | "x-x-big5" => Some("big5"),
-        "cseucpkdfmtjapanese" | "euc-jp" | "x-euc-jp" => Some("euc-jp"),
-        "csiso2022jp" | "iso-2022-jp" => Some("iso-2022-jp"),
-        "csshiftjis" | "ms932" | "ms_kanji" | "shift-jis" | "shift_jis" | "sjis"
-        | "windows-31j" | "x-sjis" => Some("shift_jis"),
-        "cseuckr" | "csksc56011987" | "euc-kr" | "iso-ir-149" | "korean" | "ks_c_5601-1987"
-        | "ks_c_5601-1989" | "ksc5601" | "ksc_5601" | "windows-949" => Some("euc-kr"),
-        "unicodefffe" | "utf-16be" => Some("utf-16be"),
-        "csunicode" | "iso-10646-ucs-2" | "ucs-2" | "unicode" | "unicodefeff" | "utf-16"
-        | "utf-16le" => Some("utf-16le"),
-        "x-user-defined" => Some("x-user-defined"),
-        "utf-32" | "utf-32le" => Some("utf-32"),
-        _ => None,
+thread_local! {
+    static TEXT_DECODER_STATES: RefCell<FxHashMap<u32, TextDecoderState>> =
+        RefCell::new(FxHashMap::default());
+    static NEXT_TEXT_DECODER_ID: Cell<u32> = const { Cell::new(1) };
+}
+
+fn next_text_decoder_id() -> u32 {
+    NEXT_TEXT_DECODER_ID.with(|cell| {
+        let id = cell.get();
+        cell.set(id.wrapping_add(1).max(1));
+        id
+    })
+}
+
+fn new_text_decoder(encoding: &str, ignore_bom: bool) -> Decoder {
+    let encoding = Encoding::for_label(encoding.as_bytes()).unwrap_or(UTF_8);
+    if ignore_bom {
+        encoding.new_decoder_without_bom_handling()
+    } else {
+        encoding.new_decoder_with_bom_removal()
     }
 }
 
-fn canonical_encoding(label: &str) -> Option<&'static str> {
-    let lower = trim_ascii_whitespace(label).to_ascii_lowercase();
-    encoding_from_label(&lower)
+fn reserve_decode_output(out: &mut String, decoder: &Decoder, remaining: usize, fatal: bool) {
+    let needed = if fatal {
+        decoder.max_utf8_buffer_length_without_replacement(remaining)
+    } else {
+        decoder.max_utf8_buffer_length(remaining)
+    };
+    let additional = needed.unwrap_or_else(|| remaining.saturating_mul(4).saturating_add(16));
+    out.reserve(additional.max(4));
 }
 
-const U16_NO_BYTE: u16 = 0x100;
+fn decode_chunk_replacement(decoder: &mut Decoder, bytes: &[u8], last: bool) -> String {
+    let mut out = String::new();
+    let mut rest = bytes;
+    loop {
+        reserve_decode_output(&mut out, decoder, rest.len(), false);
+        let (result, read, _had_errors) = decoder.decode_to_string(rest, &mut out, last);
+        rest = &rest[read..];
+        if result == CoderResult::InputEmpty {
+            return out;
+        }
+    }
+}
 
-struct DecodeState {
+fn decode_chunk_fatal(decoder: &mut Decoder, bytes: &[u8], last: bool) -> Result<String, JsError> {
+    let mut out = String::new();
+    let mut rest = bytes;
+    loop {
+        reserve_decode_output(&mut out, decoder, rest.len(), true);
+        let (result, read) = decoder.decode_to_string_without_replacement(rest, &mut out, last);
+        rest = &rest[read..];
+        match result {
+            DecoderResult::InputEmpty => return Ok(out),
+            DecoderResult::OutputFull => continue,
+            DecoderResult::Malformed(_, _) => {
+                return Err(type_error("The encoded data was not valid"));
+            }
+        }
+    }
+}
+
+fn decode_text_decoder(
+    slot_id: u32,
+    encoding: &str,
+    fatal: bool,
+    ignore_bom: bool,
     stream: bool,
-    bom_seen: bool,
-    pending: Vec<u8>,
-    u16_lead: u16,
-    u16_sur: u16,
-    big5_lead: u16,
-}
-
-impl DecodeState {
-    fn fresh() -> Self {
-        Self {
-            stream: false,
-            bom_seen: false,
-            pending: Vec::new(),
-            u16_lead: U16_NO_BYTE,
-            u16_sur: 0,
-            big5_lead: 0,
+    bytes: &[u8],
+) -> Result<String, JsError> {
+    TEXT_DECODER_STATES.with(|cell| {
+        let mut states = cell.borrow_mut();
+        let result = {
+            let state = states.entry(slot_id).or_insert_with(|| TextDecoderState {
+                decoder: new_text_decoder(encoding, ignore_bom),
+            });
+            if fatal {
+                decode_chunk_fatal(&mut state.decoder, bytes, !stream)
+            } else {
+                Ok(decode_chunk_replacement(&mut state.decoder, bytes, !stream))
+            }
+        };
+        if result.is_err() || !stream {
+            states.remove(&slot_id);
         }
-    }
+        result
+    })
 }
 
-struct Utf16State {
-    lead_byte: u16,
-    lead_sur: u16,
-}
-
-fn hidden_u16(
+fn hidden_u32(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     obj: ObjectId,
     name: &str,
-    default: u16,
-) -> Result<u16, JsError> {
+) -> Result<Option<u32>, JsError> {
     let value = get_hidden(vm, host, obj, name)?;
     if let Some(i) = value.as_i32() {
-        return Ok(i as u16);
+        return Ok(Some(i as u32));
     }
     if let Some(f) = value.as_f64() {
-        return Ok(f as u16);
+        return Ok(Some(f as u32));
     }
-    Ok(default)
-}
-
-fn load_decoder_state(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    obj: ObjectId,
-) -> Result<DecodeState, JsError> {
-    let stream = get_hidden(vm, host, obj, "__ks_td_stream")?
-        .as_bool()
-        .unwrap_or(false);
-    let bom_seen = get_hidden(vm, host, obj, "__ks_td_bom")?
-        .as_bool()
-        .unwrap_or(false);
-    let pending = get_hidden_string(vm, host, obj, "__ks_td_pending")?
-        .map(|text| text.chars().map(|c| c as u8).collect())
-        .unwrap_or_default();
-    let u16_lead = hidden_u16(vm, host, obj, "__ks_td_u16_lead", U16_NO_BYTE)?;
-    let u16_sur = hidden_u16(vm, host, obj, "__ks_td_u16_sur", 0)?;
-    let big5_lead = hidden_u16(vm, host, obj, "__ks_td_big5_lead", 0)?;
-    Ok(DecodeState {
-        stream,
-        bom_seen,
-        pending,
-        u16_lead,
-        u16_sur,
-        big5_lead,
-    })
-}
-
-fn save_decoder_state(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    obj: ObjectId,
-    state: &DecodeState,
-) -> Result<(), JsError> {
-    set_hidden(vm, host, obj, "__ks_td_stream", bool_val(state.stream))?;
-    set_hidden(vm, host, obj, "__ks_td_bom", bool_val(state.bom_seen))?;
-    let pending: String = state.pending.iter().map(|&b| b as char).collect();
-    let pending_val = str_value(vm, &pending);
-    set_hidden(vm, host, obj, "__ks_td_pending", pending_val)?;
-    let lead_val = Value::from_u32(u32::from(state.u16_lead));
-    set_hidden(vm, host, obj, "__ks_td_u16_lead", lead_val)?;
-    let sur_val = Value::from_u32(u32::from(state.u16_sur));
-    set_hidden(vm, host, obj, "__ks_td_u16_sur", sur_val)?;
-    let big5_val = Value::from_u32(u32::from(state.big5_lead));
-    set_hidden(vm, host, obj, "__ks_td_big5_lead", big5_val)?;
-    Ok(())
-}
-
-fn push_decode_error(fatal: bool, out: &mut String) -> Result<(), JsError> {
-    if fatal {
-        return Err(type_error("The encoded data was not valid"));
-    }
-    out.push('\u{FFFD}');
-    Ok(())
-}
-
-fn decode_utf8_stream(
-    bytes: &[u8],
-    fatal: bool,
-    flush: bool,
-) -> Result<(String, Vec<u8>), JsError> {
-    let mut out = String::with_capacity(bytes.len());
-    let mut pending = Vec::new();
-    let mut needed: u8 = 0;
-    let mut seen: u8 = 0;
-    let mut code_point: u32 = 0;
-    let mut lower: u8 = 0x80;
-    let mut upper: u8 = 0xBF;
-    let mut partial = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        let byte = bytes[i];
-        if needed == 0 {
-            i += 1;
-            match byte {
-                0x00..=0x7F => out.push(char::from(byte)),
-                0xC2..=0xDF => {
-                    needed = 1;
-                    code_point = u32::from(byte & 0x1F);
-                    partial.clear();
-                    partial.push(byte);
-                }
-                0xE0..=0xEF => {
-                    if byte == 0xE0 {
-                        lower = 0xA0;
-                    }
-                    if byte == 0xED {
-                        upper = 0x9F;
-                    }
-                    needed = 2;
-                    code_point = u32::from(byte & 0x0F);
-                    partial.clear();
-                    partial.push(byte);
-                }
-                0xF0..=0xF4 => {
-                    if byte == 0xF0 {
-                        lower = 0x90;
-                    }
-                    if byte == 0xF4 {
-                        upper = 0x8F;
-                    }
-                    needed = 3;
-                    code_point = u32::from(byte & 0x07);
-                    partial.clear();
-                    partial.push(byte);
-                }
-                _ => push_decode_error(fatal, &mut out)?,
-            }
-            continue;
-        }
-        if byte < lower || byte > upper {
-            needed = 0;
-            seen = 0;
-            code_point = 0;
-            lower = 0x80;
-            upper = 0xBF;
-            partial.clear();
-            push_decode_error(fatal, &mut out)?;
-            continue;
-        }
-        i += 1;
-        partial.push(byte);
-        lower = 0x80;
-        upper = 0xBF;
-        code_point = (code_point << 6) | u32::from(byte & 0x3F);
-        seen += 1;
-        if seen == needed {
-            if let Some(ch) = char::from_u32(code_point) {
-                out.push(ch);
-            }
-            needed = 0;
-            seen = 0;
-            code_point = 0;
-            partial.clear();
-        }
-    }
-    if needed != 0 {
-        if !flush {
-            pending = partial;
-        } else {
-            push_decode_error(fatal, &mut out)?;
-        }
-    }
-    Ok((out, pending))
-}
-
-fn join_utf16_bytes(first: u8, second: u8, big_endian: bool) -> u16 {
-    if big_endian {
-        (u16::from(first) << 8) | u16::from(second)
-    } else {
-        u16::from(first) | (u16::from(second) << 8)
-    }
-}
-
-fn consume_surrogate_pair(
-    out: &mut String,
-    state: &mut Utf16State,
-    unit: u16,
-    fatal: bool,
-) -> Result<bool, JsError> {
-    let lead = state.lead_sur;
-    state.lead_sur = 0;
-    if (0xDC00..=0xDFFF).contains(&unit) {
-        let scalar = 0x10000 + ((u32::from(lead) - 0xD800) << 10) + (u32::from(unit) - 0xDC00);
-        if let Some(ch) = char::from_u32(scalar) {
-            out.push(ch);
-        }
-        return Ok(true);
-    }
-    push_decode_error(fatal, out)?;
-    Ok(false)
-}
-
-fn push_utf16_unit(
-    out: &mut String,
-    state: &mut Utf16State,
-    unit: u16,
-    fatal: bool,
-) -> Result<(), JsError> {
-    if (0xD800..=0xDBFF).contains(&unit) {
-        state.lead_sur = unit;
-        return Ok(());
-    }
-    if (0xDC00..=0xDFFF).contains(&unit) {
-        return push_decode_error(fatal, out);
-    }
-    out.push(char::from_u32(u32::from(unit)).unwrap_or('\u{FFFD}'));
-    Ok(())
-}
-
-fn decode_utf16_stream(
-    bytes: &[u8],
-    big_endian: bool,
-    fatal: bool,
-    flush: bool,
-    state: &mut Utf16State,
-) -> Result<String, JsError> {
-    let mut out = String::with_capacity(bytes.len() / 2);
-    let mut i = 0;
-    while i < bytes.len() {
-        let byte = bytes[i];
-        i += 1;
-        if state.lead_byte == U16_NO_BYTE {
-            state.lead_byte = u16::from(byte);
-            continue;
-        }
-        let first = state.lead_byte as u8;
-        state.lead_byte = U16_NO_BYTE;
-        let unit = join_utf16_bytes(first, byte, big_endian);
-        if state.lead_sur != 0 && consume_surrogate_pair(&mut out, state, unit, fatal)? {
-            continue;
-        }
-        push_utf16_unit(&mut out, state, unit, fatal)?;
-    }
-    if flush && (state.lead_byte != U16_NO_BYTE || state.lead_sur != 0) {
-        state.lead_byte = U16_NO_BYTE;
-        state.lead_sur = 0;
-        push_decode_error(fatal, &mut out)?;
-    }
-    Ok(out)
-}
-
-fn single_byte_table(encoding: &str) -> Option<&'static [u16; 128]> {
-    use encoding_tables as t;
-    match encoding {
-        "ibm866" => Some(&t::IBM866),
-        "iso-8859-2" => Some(&t::ISO_8859_2),
-        "iso-8859-3" => Some(&t::ISO_8859_3),
-        "iso-8859-4" => Some(&t::ISO_8859_4),
-        "iso-8859-5" => Some(&t::ISO_8859_5),
-        "iso-8859-6" => Some(&t::ISO_8859_6),
-        "iso-8859-7" => Some(&t::ISO_8859_7),
-        "iso-8859-8" | "iso-8859-8-i" => Some(&t::ISO_8859_8),
-        "iso-8859-10" => Some(&t::ISO_8859_10),
-        "iso-8859-13" => Some(&t::ISO_8859_13),
-        "iso-8859-14" => Some(&t::ISO_8859_14),
-        "iso-8859-15" => Some(&t::ISO_8859_15),
-        "iso-8859-16" => Some(&t::ISO_8859_16),
-        "koi8-r" => Some(&t::KOI8_R),
-        "koi8-u" => Some(&t::KOI8_U),
-        "macintosh" => Some(&t::MACINTOSH),
-        "windows-874" => Some(&t::WINDOWS_874),
-        "windows-1250" => Some(&t::WINDOWS_1250),
-        "windows-1251" => Some(&t::WINDOWS_1251),
-        "windows-1252" => Some(&t::WINDOWS_1252),
-        "windows-1253" => Some(&t::WINDOWS_1253),
-        "windows-1254" => Some(&t::WINDOWS_1254),
-        "windows-1255" => Some(&t::WINDOWS_1255),
-        "windows-1256" => Some(&t::WINDOWS_1256),
-        "windows-1257" => Some(&t::WINDOWS_1257),
-        "windows-1258" => Some(&t::WINDOWS_1258),
-        "x-mac-cyrillic" => Some(&t::X_MAC_CYRILLIC),
-        _ => None,
-    }
-}
-
-fn decode_single_byte(table: &[u16; 128], bytes: &[u8], fatal: bool) -> Result<String, JsError> {
-    let mut out = String::with_capacity(bytes.len());
-    for &byte in bytes {
-        if byte < 0x80 {
-            out.push(char::from(byte));
-            continue;
-        }
-        let code = table[usize::from(byte - 0x80)];
-        if code == 0 {
-            push_decode_error(fatal, &mut out)?;
-            continue;
-        }
-        out.push(char::from_u32(u32::from(code)).unwrap_or('\u{FFFD}'));
-    }
-    Ok(out)
-}
-
-fn decode_x_user_defined(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len());
-    for &byte in bytes {
-        if byte < 0x80 {
-            out.push(char::from(byte));
-            continue;
-        }
-        let code = 0xF780 + u32::from(byte - 0x80);
-        out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
-    }
-    out
-}
-
-fn decode_big5_stream(
-    bytes: &[u8],
-    fatal: bool,
-    flush: bool,
-    lead: &mut u16,
-) -> Result<String, JsError> {
-    let mut out = String::with_capacity(bytes.len());
-    for &byte in bytes {
-        if *lead != 0 {
-            *lead = 0;
-            push_decode_error(fatal, &mut out)?;
-            if byte < 0x80 {
-                out.push(char::from(byte));
-            }
-            continue;
-        }
-        match byte {
-            0x00..=0x7F => out.push(char::from(byte)),
-            0x81..=0xFE => *lead = u16::from(byte),
-            _ => push_decode_error(fatal, &mut out)?,
-        }
-    }
-    if flush && *lead != 0 {
-        *lead = 0;
-        push_decode_error(fatal, &mut out)?;
-    }
-    Ok(out)
-}
-
-fn decode_stream(
-    encoding: &str,
-    bytes: &[u8],
-    fatal: bool,
-    flush: bool,
-    state: &mut DecodeState,
-) -> Result<String, JsError> {
-    let mut input = std::mem::take(&mut state.pending);
-    input.extend_from_slice(bytes);
-    match encoding {
-        "utf-16le" | "utf-16be" => {
-            let big_endian = encoding == "utf-16be";
-            let mut utf16 = Utf16State {
-                lead_byte: state.u16_lead,
-                lead_sur: state.u16_sur,
-            };
-            let text = decode_utf16_stream(&input, big_endian, fatal, flush, &mut utf16)?;
-            state.u16_lead = utf16.lead_byte;
-            state.u16_sur = utf16.lead_sur;
-            Ok(text)
-        }
-        "utf-32" => {
-            if input.starts_with(&[0xFF, 0xFE]) {
-                let mut utf16 = Utf16State {
-                    lead_byte: state.u16_lead,
-                    lead_sur: state.u16_sur,
-                };
-                let text = decode_utf16_stream(&input, false, fatal, flush, &mut utf16)?;
-                state.u16_lead = utf16.lead_byte;
-                state.u16_sur = utf16.lead_sur;
-                Ok(text)
-            } else {
-                let (text, pending) = decode_utf8_stream(&input, fatal, flush)?;
-                state.pending = pending;
-                Ok(text)
-            }
-        }
-        "x-user-defined" => Ok(decode_x_user_defined(&input)),
-        "big5" => {
-            let mut lead = state.big5_lead;
-            let text = decode_big5_stream(&input, fatal, flush, &mut lead)?;
-            state.big5_lead = lead;
-            Ok(text)
-        }
-        _ => {
-            if let Some(table) = single_byte_table(encoding) {
-                return decode_single_byte(table, &input, fatal);
-            }
-            let (text, pending) = decode_utf8_stream(&input, fatal, flush)?;
-            state.pending = pending;
-            Ok(text)
-        }
-    }
-}
-
-fn apply_bom(text: String, ignore_bom: bool, bom_seen: &mut bool) -> String {
-    if ignore_bom || *bom_seen || text.is_empty() {
-        return text;
-    }
-    *bom_seen = true;
-    if let Some(rest) = text.strip_prefix('\u{FEFF}') {
-        return rest.to_owned();
-    }
-    text
+    Ok(None)
 }
 
 pub(super) fn text_decoder_ctor(
@@ -894,20 +495,21 @@ pub(super) fn text_decoder_ctor(
     let options = TextDecoderOptions::from_js(vm, host, arg(args, 1))?;
     let fatal = options.fatal;
     let ignore_bom = options.ignoreBOM;
-    let encoding = canonical_encoding(&label)
+    let encoding = Encoding::for_label_no_replacement(label.as_bytes())
         .ok_or_else(|| JsError::new(ErrorKind::RangeError, "The encoding label is not valid"))?;
+    let canonical = encoding.name().to_ascii_lowercase();
     let proto = proto_of_global(vm, host, "TextDecoder")?;
     let obj = new_object_with_proto(vm, proto);
-    define_hidden_str(vm, host, obj, "__ks_td_encoding", encoding);
+    define_hidden_str(vm, host, obj, "__ks_td_encoding", &canonical);
     define_hidden(vm, host, obj, "__ks_td_fatal", bool_val(fatal));
     define_hidden(vm, host, obj, "__ks_td_ignore_bom", bool_val(ignore_bom));
-    define_hidden(vm, host, obj, "__ks_td_stream", bool_val(false));
-    define_hidden(vm, host, obj, "__ks_td_bom", bool_val(false));
-    define_hidden_str(vm, host, obj, "__ks_td_pending", "");
-    let lead_val = Value::from_u32(u32::from(U16_NO_BYTE));
-    define_hidden(vm, host, obj, "__ks_td_u16_lead", lead_val);
-    define_hidden(vm, host, obj, "__ks_td_u16_sur", Value::from_u32(0));
-    define_hidden(vm, host, obj, "__ks_td_big5_lead", Value::from_u32(0));
+    define_hidden(
+        vm,
+        host,
+        obj,
+        "__ks_td_id",
+        Value::from_u32(next_text_decoder_id()),
+    );
     Ok(Value::from_object(obj))
 }
 
@@ -952,8 +554,10 @@ fn decoder_decode_impl(
     let stream = options.is_some_and(|options| options.stream);
     let obj = this.as_object();
     let encoding = match obj {
-        Some(id) => get_hidden_string(vm, host, id, "__ks_td_encoding")?.unwrap_or_default(),
-        None => String::new(),
+        Some(id) => get_hidden_string(vm, host, id, "__ks_td_encoding")?
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "utf-8".to_owned()),
+        None => "utf-8".to_owned(),
     };
     let fatal = match obj {
         Some(id) => get_hidden(vm, host, id, "__ks_td_fatal")?
@@ -967,29 +571,11 @@ fn decoder_decode_impl(
             .unwrap_or(false),
         None => false,
     };
-    let mut state = match obj {
-        Some(id) => load_decoder_state(vm, host, id)?,
-        None => DecodeState::fresh(),
+    let slot_id = match obj {
+        Some(id) => hidden_u32(vm, host, id, "__ks_td_id")?.unwrap_or(0),
+        None => 0,
     };
-    if !state.stream {
-        state = DecodeState::fresh();
-    }
-    state.stream = stream;
-    match decode_stream(&encoding, &bytes, fatal, !stream, &mut state) {
-        Ok(text) => {
-            let text = apply_bom(text, ignore_bom, &mut state.bom_seen);
-            if let Some(id) = obj {
-                save_decoder_state(vm, host, id, &state)?;
-            }
-            Ok(text)
-        }
-        Err(err) => {
-            if let Some(id) = obj {
-                let _ = save_decoder_state(vm, host, id, &DecodeState::fresh());
-            }
-            Err(err)
-        }
-    }
+    decode_text_decoder(slot_id, &encoding, fatal, ignore_bom, stream, &bytes)
 }
 
 #[allow(non_snake_case)]

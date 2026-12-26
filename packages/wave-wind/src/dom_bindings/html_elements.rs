@@ -464,6 +464,7 @@ pub(super) fn audio_ctor(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let node = with_state_mut(|s| s.page.create_element(LocalName::from("audio")));
+    set_attr_raw(vm, node, "preload", "auto");
     if args.first().is_some_and(|v| !v.is_undefined()) {
         let src = arg_str(vm, host, args, 0);
         set_attr_raw(vm, node, "src", &src);
@@ -669,10 +670,20 @@ wind_interface! {
 }
 
 wind_interface! {
-    pub(super) fn install_slot_proto(vm, host, proto) {
+    pub(super) fn install_slot_proto_base(vm, host, proto) {
         ctor "HTMLSlotElement" => slot_ctor;
         prop "name" => (name_attr_get, name_attr_set);
         method "assignedNodes" => slot_assigned_nodes;
         method "assignedElements" => slot_assigned_elements;
     }
+}
+
+pub(super) fn install_slot_proto(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    proto: wind::value::ObjectId,
+) {
+    install_slot_proto_base(vm, host, proto);
+    super::forms::install_form_extras_all(vm, host);
+    super::element_ops::install_element_extras(vm, host);
 }

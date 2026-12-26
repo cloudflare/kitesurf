@@ -9,6 +9,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 cssparser = "0.38"
+encoding_rs = "0.8"
 markup5ever = "0.40"
 rustc-hash = "2"
 style = { package = "stylo", version = "0.25", default-features = false, features = ["servo"] }

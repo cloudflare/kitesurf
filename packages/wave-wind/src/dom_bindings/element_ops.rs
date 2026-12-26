@@ -12,20 +12,25 @@ use wind::error::{ErrorKind, JsError};
 use wind::host::HostHooks;
 use wind::value::Value;
 use wind::vm::Vm;
-use crate::state::{WaveWindState, make_dom_rect, make_js_array, with_state, with_state_mut};
+use crate::state::{
+    WaveWindState, install_data, make_dom_rect, make_js_array, with_state, with_state_mut,
+};
 use crate::traits::WaveNode;
 use crate::traits::{WaveDocument, WaveElement, WaveGeometry, WavePage};
+use crate::wind_interface;
 
 use super::collections::{
     bump_dom_epoch, collection_by_class_name, collection_by_tag_name, collection_by_tag_name_ns,
-    is_in_main_document,
+    is_in_main_document, make_collection_object, refresh_collection,
 };
 use super::dom_rect::{dict_f64, make_dom_point, make_dom_quad, point_init};
 use super::event_target::{dispatch_event_on, dispatch_simple_event};
 use super::helpers::{
-    arg, arg_f64, arg_i32, arg_str, ext_notify_child_list, f64_of, first_child_of, get_internal,
-    get_prop, get_prop_str, is_fragment, node_children, node_kind, node_list_value, opt_str,
-    parent_of, set_internal, str_of, this_node, throw_dom_exception, wrap_node, wrap_opt,
+    arg, arg_bool, arg_f64, arg_i32, arg_str, attr_bool, attr_reflect_get, attr_string,
+    ext_notify_child_list, f64_of, first_child_of, get_internal, get_prop, get_prop_str,
+    is_fragment, next_sibling_of, node_children, node_kind, node_list_value, opt_str, parent_of,
+    remove_attr_raw, set_attr_raw, set_bool_attr, set_internal, str_of, str_value, this_node,
+    throw_dom_exception, wrap_node, wrap_opt,
 };
 use super::mutation::{
     RelativeInsert, args_to_nodes, dom_insert_before, dom_remove_child, insert_relative,
@@ -1814,4 +1819,1117 @@ pub(super) fn element_has_pointer_capture(
     } else {
         Value::FALSE
     })
+}
+
+// ---------------------------------------------------------------------------
+// Table helpers and extra element bindings
+// ---------------------------------------------------------------------------
+
+fn html_element_is(page: &WavePage, node: NodeId, tag: &str) -> bool {
+    page.namespace(node).is_some_and(|ns| ns.is_html())
+        && page.local_name(node).is_some_and(|name| {
+            let text: &str = name.as_ref();
+            text == tag
+        })
+}
+
+fn arg_table_index(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, args: &[Value]) -> i32 {
+    if args.first().is_none_or(|v| v.is_undefined()) {
+        -1
+    } else {
+        arg_i32(vm, host, args, 0)
+    }
+}
+
+fn indexed_collection(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    nodes: &[NodeId],
+) -> Result<Value, JsError> {
+    let obj = make_collection_object(vm, true);
+    refresh_collection(vm, host, obj, nodes, true)?;
+    Ok(obj)
+}
+
+fn direct_children_with_tags(page: &WavePage, parent: NodeId, tags: &[&str]) -> Vec<NodeId> {
+    page.element_children(parent)
+        .into_iter()
+        .filter(|&child| tags.iter().any(|tag| html_element_is(page, child, tag)))
+        .collect()
+}
+
+fn section_rows_nodes(page: &WavePage, section: NodeId) -> Vec<NodeId> {
+    direct_children_with_tags(page, section, &["tr"])
+}
+
+fn table_rows_nodes_with_page(page: &WavePage, table: NodeId) -> Vec<NodeId> {
+    let mut head = Vec::new();
+    let mut body = Vec::new();
+    let mut foot = Vec::new();
+    for child in page.element_children(table) {
+        if html_element_is(page, child, "thead") {
+            head.extend(section_rows_nodes(page, child));
+        } else if html_element_is(page, child, "tfoot") {
+            foot.extend(section_rows_nodes(page, child));
+        } else if html_element_is(page, child, "tbody") {
+            body.extend(section_rows_nodes(page, child));
+        } else if html_element_is(page, child, "tr") {
+            body.push(child);
+        }
+    }
+    head.extend(body);
+    head.extend(foot);
+    head
+}
+
+fn table_rows_nodes(vm: &mut Vm, table: NodeId) -> Vec<NodeId> {
+    let _ = vm;
+    with_state(|s| table_rows_nodes_with_page(&s.page, table))
+}
+
+fn row_cells_nodes(page: &WavePage, row: NodeId) -> Vec<NodeId> {
+    direct_children_with_tags(page, row, &["td", "th"])
+}
+
+fn first_direct_child(page: &WavePage, parent: NodeId, tag: &str) -> Option<NodeId> {
+    direct_children_with_tags(page, parent, &[tag])
+        .into_iter()
+        .next()
+}
+
+fn table_caption_node(page: &WavePage, table: NodeId) -> Option<NodeId> {
+    first_direct_child(page, table, "caption")
+}
+
+fn table_head_node(page: &WavePage, table: NodeId) -> Option<NodeId> {
+    first_direct_child(page, table, "thead")
+}
+
+fn table_foot_node(page: &WavePage, table: NodeId) -> Option<NodeId> {
+    first_direct_child(page, table, "tfoot")
+}
+
+fn create_html_element(_vm: &mut Vm, tag: &str) -> NodeId {
+    with_state_mut(|s| s.page.create_element(LocalName::from(tag)))
+}
+
+fn table_thead_reference(table: NodeId) -> Option<NodeId> {
+    with_state(|s| {
+        let page = &s.page;
+        page.element_children(table).into_iter().find(|&child| {
+            !html_element_is(page, child, "caption") && !html_element_is(page, child, "colgroup")
+        })
+    })
+}
+
+pub(super) fn table_caption_get(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let caption = with_state(|s| table_caption_node(&s.page, node));
+    Ok(wrap_opt(vm, caption))
+}
+
+pub(super) fn table_caption_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let value = arg(args, 0);
+    if value.is_nullish() {
+        table_delete_caption(vm, host, this, args)?;
+        return Ok(Value::UNDEFINED);
+    }
+    let Some(caption) = WaveWindState::unwrap_node(vm, value) else {
+        return Err(JsError::new(
+            ErrorKind::TypeError,
+            "Value is not an HTMLTableCaptionElement.",
+        ));
+    };
+    if !with_state(|s| html_element_is(&s.page, caption, "caption")) {
+        return Err(JsError::new(
+            ErrorKind::TypeError,
+            "Value is not an HTMLTableCaptionElement.",
+        ));
+    }
+    if with_state(|s| s.page.contains(caption, node)) {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "HierarchyRequestError",
+            "The new child element contains the parent.",
+        ));
+    }
+    if let Some(existing) = with_state(|s| table_caption_node(&s.page, node)) {
+        if existing == caption {
+            return Ok(Value::UNDEFINED);
+        }
+        if let Some(parent) = parent_of(vm, existing) {
+            let _ = dom_remove_child(vm, host, parent, existing);
+        }
+    }
+    let reference = first_child_of(vm, node);
+    dom_insert_before(vm, host, node, caption, reference)?;
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn table_delete_caption(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    if let Some(caption) = with_state(|s| table_caption_node(&s.page, node)) {
+        let _ = dom_remove_child(vm, host, node, caption);
+    }
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn table_create_caption(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    if let Some(caption) = with_state(|s| table_caption_node(&s.page, node)) {
+        return Ok(wrap_node(vm, caption));
+    }
+    let caption = create_html_element(vm, "caption");
+    let reference = first_child_of(vm, node);
+    dom_insert_before(vm, host, node, caption, reference)?;
+    Ok(wrap_node(vm, caption))
+}
+
+pub(super) fn table_create_tbody(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let tbody = create_html_element(vm, "tbody");
+    let last = with_state(|s| {
+        direct_children_with_tags(&s.page, node, &["tbody"])
+            .into_iter()
+            .last()
+    });
+    let reference = last.and_then(|last| next_sibling_of(vm, last));
+    dom_insert_before(vm, host, node, tbody, reference)?;
+    Ok(wrap_node(vm, tbody))
+}
+
+pub(super) fn table_tbodies_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let bodies = with_state(|s| direct_children_with_tags(&s.page, node, &["tbody"]));
+    indexed_collection(vm, host, &bodies)
+}
+
+pub(super) fn table_rows_get_ext(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let rows = table_rows_nodes(vm, node);
+    indexed_collection(vm, host, &rows)
+}
+
+pub(super) fn table_thead_get(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let head = with_state(|s| table_head_node(&s.page, node));
+    Ok(wrap_opt(vm, head))
+}
+
+fn section_setter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+    expected: &str,
+    append_last: bool,
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let value = arg(args, 0);
+    if value.is_nullish() {
+        let existing = with_state(|s| {
+            if expected == "thead" {
+                table_head_node(&s.page, node)
+            } else {
+                table_foot_node(&s.page, node)
+            }
+        });
+        if let Some(child) = existing {
+            let _ = dom_remove_child(vm, host, node, child);
+        }
+        return Ok(Value::UNDEFINED);
+    }
+    let Some(section) = WaveWindState::unwrap_node(vm, value) else {
+        return Err(JsError::new(
+            ErrorKind::TypeError,
+            "Value is not an HTMLTableSectionElement.",
+        ));
+    };
+    let is_section = with_state(|s| {
+        let page = &s.page;
+        ["thead", "tbody", "tfoot"]
+            .iter()
+            .any(|tag| html_element_is(page, section, tag))
+    });
+    if !is_section {
+        return Err(JsError::new(
+            ErrorKind::TypeError,
+            "Value is not an HTMLTableSectionElement.",
+        ));
+    }
+    let matches_tag = with_state(|s| html_element_is(&s.page, section, expected));
+    if !matches_tag {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "HierarchyRequestError",
+            "The provided element is not the correct table section.",
+        ));
+    }
+    if let Some(parent) = parent_of(vm, section)
+        && parent != node
+    {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "HierarchyRequestError",
+            "The provided element has a different parent.",
+        ));
+    }
+    let existing = with_state(|s| {
+        if expected == "thead" {
+            table_head_node(&s.page, node)
+        } else {
+            table_foot_node(&s.page, node)
+        }
+    });
+    if existing == Some(section) {
+        return Ok(Value::UNDEFINED);
+    }
+    if let Some(child) = existing {
+        let _ = dom_remove_child(vm, host, node, child);
+    }
+    let reference = if append_last {
+        None
+    } else {
+        let ref_first = table_thead_reference(node);
+        if ref_first == Some(section) {
+            None
+        } else {
+            ref_first
+        }
+    };
+    dom_insert_before(vm, host, node, section, reference)?;
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn table_thead_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    section_setter(vm, host, this, args, "thead", false)
+}
+
+pub(super) fn table_tfoot_get(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let foot = with_state(|s| table_foot_node(&s.page, node));
+    Ok(wrap_opt(vm, foot))
+}
+
+pub(super) fn table_tfoot_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    section_setter(vm, host, this, args, "tfoot", true)
+}
+
+pub(super) fn table_create_thead(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    if let Some(head) = with_state(|s| table_head_node(&s.page, node)) {
+        return Ok(wrap_node(vm, head));
+    }
+    let head = create_html_element(vm, "thead");
+    let reference = table_thead_reference(node);
+    dom_insert_before(vm, host, node, head, reference)?;
+    Ok(wrap_node(vm, head))
+}
+
+pub(super) fn table_create_tfoot(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    if let Some(foot) = with_state(|s| table_foot_node(&s.page, node)) {
+        return Ok(wrap_node(vm, foot));
+    }
+    let foot = create_html_element(vm, "tfoot");
+    dom_insert_before(vm, host, node, foot, None)?;
+    Ok(wrap_node(vm, foot))
+}
+
+pub(super) fn table_delete_thead(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    if let Some(head) = with_state(|s| table_head_node(&s.page, node)) {
+        let _ = dom_remove_child(vm, host, node, head);
+    }
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn table_delete_tfoot(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    if let Some(foot) = with_state(|s| table_foot_node(&s.page, node)) {
+        let _ = dom_remove_child(vm, host, node, foot);
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn section_parent_for_row(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    table: NodeId,
+) -> Result<NodeId, JsError> {
+    let last = with_state(|s| {
+        direct_children_with_tags(&s.page, table, &["tbody"])
+            .into_iter()
+            .last()
+    });
+    if let Some(tbody) = last {
+        return Ok(tbody);
+    }
+    let tbody = create_html_element(vm, "tbody");
+    dom_insert_before(vm, host, table, tbody, None)?;
+    Ok(tbody)
+}
+
+pub(super) fn table_insert_row(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let table = this_node(vm, this)?;
+    let index = arg_table_index(vm, host, args);
+    let rows = table_rows_nodes(vm, table);
+    let len = rows.len() as i32;
+    if index < -1 || index > len {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "IndexSizeError",
+            "The index provided is out of range.",
+        ));
+    }
+    let row = create_html_element(vm, "tr");
+    if index == -1 || index == len {
+        if rows.is_empty() {
+            let parent = section_parent_for_row(vm, host, table)?;
+            dom_insert_before(vm, host, parent, row, None)?;
+        } else {
+            let last = rows[rows.len() - 1];
+            let parent = parent_of(vm, last).unwrap_or(table);
+            let reference = next_sibling_of(vm, last);
+            dom_insert_before(vm, host, parent, row, reference)?;
+        }
+    } else {
+        let target = rows[index as usize];
+        let parent = parent_of(vm, target).unwrap_or(table);
+        dom_insert_before(vm, host, parent, row, Some(target))?;
+    }
+    Ok(wrap_node(vm, row))
+}
+
+pub(super) fn table_delete_row(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let table = this_node(vm, this)?;
+    delete_row_from(vm, host, table, args, true)
+}
+
+pub(super) fn section_rows_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let rows = with_state(|s| section_rows_nodes(&s.page, node));
+    indexed_collection(vm, host, &rows)
+}
+
+pub(super) fn section_insert_row(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let section = this_node(vm, this)?;
+    let index = arg_table_index(vm, host, args);
+    let rows = with_state(|s| section_rows_nodes(&s.page, section));
+    let len = rows.len() as i32;
+    if index < -1 || index > len {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "IndexSizeError",
+            "The index provided is out of range.",
+        ));
+    }
+    let row = create_html_element(vm, "tr");
+    let reference = if index == -1 || index == len {
+        rows.last().and_then(|&last| next_sibling_of(vm, last))
+    } else {
+        Some(rows[index as usize])
+    };
+    dom_insert_before(vm, host, section, row, reference)?;
+    Ok(wrap_node(vm, row))
+}
+
+pub(super) fn section_delete_row(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let section = this_node(vm, this)?;
+    delete_row_from(vm, host, section, args, false)
+}
+
+fn delete_row_from(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    container: NodeId,
+    args: &[Value],
+    is_table: bool,
+) -> Result<Value, JsError> {
+    let index = arg_table_index(vm, host, args);
+    let rows = if is_table {
+        table_rows_nodes(vm, container)
+    } else {
+        with_state(|s| section_rows_nodes(&s.page, container))
+    };
+    let len = rows.len() as i32;
+    if index == -1 {
+        if let Some(&last) = rows.last()
+            && let Some(parent) = parent_of(vm, last)
+        {
+            let _ = dom_remove_child(vm, host, parent, last);
+        }
+        return Ok(Value::UNDEFINED);
+    }
+    if index < 0 || index >= len {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "IndexSizeError",
+            "The index provided is out of range.",
+        ));
+    }
+    let row = rows[index as usize];
+    if let Some(parent) = parent_of(vm, row) {
+        let _ = dom_remove_child(vm, host, parent, row);
+    }
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn row_cells_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let cells = with_state(|s| row_cells_nodes(&s.page, node));
+    indexed_collection(vm, host, &cells)
+}
+
+pub(super) fn row_insert_cell(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let row = this_node(vm, this)?;
+    let index = arg_table_index(vm, host, args);
+    let cells = with_state(|s| row_cells_nodes(&s.page, row));
+    let len = cells.len() as i32;
+    if index < -1 || index > len {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "IndexSizeError",
+            "The index provided is out of range.",
+        ));
+    }
+    let cell = create_html_element(vm, "td");
+    let reference = if index == -1 || index == len {
+        None
+    } else {
+        Some(cells[index as usize])
+    };
+    dom_insert_before(vm, host, row, cell, reference)?;
+    Ok(wrap_node(vm, cell))
+}
+
+pub(super) fn row_delete_cell(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let row = this_node(vm, this)?;
+    let index = arg_table_index(vm, host, args);
+    let cells = with_state(|s| row_cells_nodes(&s.page, row));
+    let len = cells.len() as i32;
+    if index == -1 {
+        if let Some(&last) = cells.last() {
+            let _ = dom_remove_child(vm, host, row, last);
+        }
+        return Ok(Value::UNDEFINED);
+    }
+    if index < 0 || index >= len {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "IndexSizeError",
+            "The index provided is out of range.",
+        ));
+    }
+    let cell = cells[index as usize];
+    let _ = dom_remove_child(vm, host, row, cell);
+    Ok(Value::UNDEFINED)
+}
+
+fn row_table_ancestor(page: &WavePage, row: NodeId) -> Option<NodeId> {
+    if !html_element_is(page, row, "tr") {
+        return None;
+    }
+    let parent = page.parent_node(row)?;
+    if html_element_is(page, parent, "table") {
+        return Some(parent);
+    }
+    if html_element_is(page, parent, "thead")
+        || html_element_is(page, parent, "tbody")
+        || html_element_is(page, parent, "tfoot")
+    {
+        let grand = page.parent_node(parent)?;
+        if html_element_is(page, grand, "table") {
+            return Some(grand);
+        }
+    }
+    None
+}
+
+pub(super) fn row_index_get(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let row = this_node(vm, this)?;
+    let index = with_state(|s| {
+        let page = &s.page;
+        let Some(table) = row_table_ancestor(page, row) else {
+            return -1;
+        };
+        table_rows_nodes_with_page(page, table)
+            .iter()
+            .position(|&r| r == row)
+            .map(|i| i as i32)
+            .unwrap_or(-1)
+    });
+    Ok(Value::from_i32(index))
+}
+
+pub(super) fn row_section_row_index_get(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let row = this_node(vm, this)?;
+    let index = with_state(|s| {
+        let page = &s.page;
+        if !html_element_is(page, row, "tr") {
+            return -1;
+        }
+        let Some(parent) = page.parent_node(row) else {
+            return -1;
+        };
+        let allowed = html_element_is(page, parent, "table")
+            || html_element_is(page, parent, "thead")
+            || html_element_is(page, parent, "tbody")
+            || html_element_is(page, parent, "tfoot");
+        if !allowed {
+            return -1;
+        }
+        direct_children_with_tags(page, parent, &["tr"])
+            .iter()
+            .position(|&r| r == row)
+            .map(|i| i as i32)
+            .unwrap_or(-1)
+    });
+    Ok(Value::from_i32(index))
+}
+
+pub(super) fn cell_index_get(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let cell = this_node(vm, this)?;
+    let index = with_state(|s| {
+        let page = &s.page;
+        let is_cell = html_element_is(page, cell, "td") || html_element_is(page, cell, "th");
+        if !is_cell {
+            return -1;
+        }
+        let Some(parent) = page.parent_node(cell) else {
+            return -1;
+        };
+        if !html_element_is(page, parent, "tr") {
+            return -1;
+        }
+        row_cells_nodes(page, parent)
+            .iter()
+            .position(|&c| c == cell)
+            .map(|i| i as i32)
+            .unwrap_or(-1)
+    });
+    Ok(Value::from_i32(index))
+}
+
+fn parse_html_int_prefix(raw: &str) -> Option<i64> {
+    let text = raw.trim_start();
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let (negative, start) = if bytes[0] == b'-' {
+        (true, 1)
+    } else if bytes[0] == b'+' {
+        (false, 1)
+    } else {
+        (false, 0)
+    };
+    let mut end = start;
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+    }
+    if end == start {
+        return None;
+    }
+    let value: i64 = text[start..end].parse().ok()?;
+    Some(if negative { -value } else { value })
+}
+
+fn int_prop_arg(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, args: &[Value]) -> i32 {
+    arg_i32(vm, host, args, 0)
+}
+
+pub(super) fn ol_start_get(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let value = attr_string(vm, node, "start")
+        .and_then(|raw| parse_html_int_prefix(&raw))
+        .map(|n| n.clamp(f64::from(i32::MIN) as i64, f64::from(i32::MAX) as i64) as i32)
+        .unwrap_or(1);
+    Ok(Value::from_i32(value))
+}
+
+pub(super) fn ol_start_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let value = int_prop_arg(vm, host, args);
+    set_attr_raw(vm, node, "start", &value.to_string());
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn ol_reversed_get(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    Ok(if attr_bool(vm, node, "reversed") {
+        Value::TRUE
+    } else {
+        Value::FALSE
+    })
+}
+
+pub(super) fn ol_reversed_set(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let on = arg_bool(vm, args, 0);
+    set_bool_attr(vm, node, "reversed", on);
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn ol_type_get(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    Ok(attr_reflect_get(vm, node, "type"))
+}
+
+pub(super) fn ol_type_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let value = arg_str(vm, host, args, 0);
+    set_attr_raw(vm, node, "type", &value);
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn li_value_get(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let value = attr_string(vm, node, "value")
+        .and_then(|raw| parse_html_int_prefix(&raw))
+        .map(|n| n.clamp(f64::from(i32::MIN) as i64, f64::from(i32::MAX) as i64) as i32)
+        .unwrap_or(0);
+    Ok(Value::from_i32(value))
+}
+
+pub(super) fn li_value_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let value = int_prop_arg(vm, host, args);
+    set_attr_raw(vm, node, "value", &value.to_string());
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn time_datetime_get(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    Ok(attr_reflect_get(vm, node, "datetime"))
+}
+
+pub(super) fn time_datetime_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let value = arg_str(vm, host, args, 0);
+    set_attr_raw(vm, node, "datetime", &value);
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn template_html_for_get(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    Ok(attr_reflect_get(vm, node, "for"))
+}
+
+pub(super) fn template_html_for_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let value = arg_str(vm, host, args, 0);
+    set_attr_raw(vm, node, "for", &value);
+    Ok(Value::UNDEFINED)
+}
+
+fn valid_referrer_policy(value: &str) -> bool {
+    matches!(
+        value,
+        "" | "no-referrer"
+            | "no-referrer-when-downgrade"
+            | "origin"
+            | "origin-when-cross-origin"
+            | "same-origin"
+            | "strict-origin"
+            | "strict-origin-when-cross-origin"
+            | "unsafe-url"
+    )
+}
+
+pub(super) fn script_referrer_policy_get(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let raw = attr_string(vm, node, "referrerpolicy").unwrap_or_default();
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let value = if valid_referrer_policy(&trimmed) {
+        trimmed
+    } else {
+        String::new()
+    };
+    Ok(str_value(vm, &value))
+}
+
+pub(super) fn script_referrer_policy_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    if arg(args, 0).is_nullish() {
+        remove_attr_raw(vm, node, "referrerpolicy");
+        return Ok(Value::UNDEFINED);
+    }
+    let raw = arg_str(vm, host, args, 0).trim().to_ascii_lowercase();
+    if valid_referrer_policy(&raw) {
+        set_attr_raw(vm, node, "referrerpolicy", &raw);
+    } else {
+        remove_attr_raw(vm, node, "referrerpolicy");
+    }
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn object_content_window_get(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let ty = attr_string(vm, node, "type").unwrap_or_default();
+    if ty.trim().to_ascii_lowercase().starts_with("image/") {
+        return Ok(Value::NULL);
+    }
+    Ok(Value::NULL)
+}
+
+wind_interface! {
+    pub(super) fn install_table_extras(vm, host, proto) {
+        prop "caption" => (table_caption_get, table_caption_set);
+        method "createCaption" => table_create_caption;
+        method "deleteCaption" => table_delete_caption;
+        method "createTBody" => table_create_tbody;
+        readonly "tBodies" => table_tbodies_get;
+        readonly "rows" => table_rows_get_ext;
+        prop "tHead" => (table_thead_get, table_thead_set);
+        prop "tFoot" => (table_tfoot_get, table_tfoot_set);
+        method "createTHead" => table_create_thead;
+        method "deleteTHead" => table_delete_thead;
+        method "createTFoot" => table_create_tfoot;
+        method "deleteTFoot" => table_delete_tfoot;
+        method "insertRow" => table_insert_row;
+        method "deleteRow" => table_delete_row;
+    }
+}
+
+wind_interface! {
+    pub(super) fn install_table_section_extras(vm, host, proto) {
+        readonly "rows" => section_rows_get;
+        method "insertRow" => section_insert_row;
+        method "deleteRow" => section_delete_row;
+    }
+}
+
+wind_interface! {
+    pub(super) fn install_table_row_extras(vm, host, proto) {
+        readonly "cells" => row_cells_get;
+        method "insertCell" => row_insert_cell;
+        method "deleteCell" => row_delete_cell;
+        readonly "rowIndex" => row_index_get;
+        readonly "sectionRowIndex" => row_section_row_index_get;
+    }
+}
+
+wind_interface! {
+    pub(super) fn install_table_cell_extras(vm, host, proto) {
+        readonly "cellIndex" => cell_index_get;
+    }
+}
+
+wind_interface! {
+    pub(super) fn install_ol_extras(vm, host, proto) {
+        prop "start" => (ol_start_get, ol_start_set);
+        prop "reversed" => (ol_reversed_get, ol_reversed_set);
+        prop "type" => (ol_type_get, ol_type_set);
+    }
+}
+
+wind_interface! {
+    pub(super) fn install_li_extras(vm, host, proto) {
+        prop "value" => (li_value_get, li_value_set);
+    }
+}
+
+wind_interface! {
+    pub(super) fn install_time_extras(vm, host, proto) {
+        prop "dateTime" => (time_datetime_get, time_datetime_set);
+    }
+}
+
+wind_interface! {
+    pub(super) fn install_template_extras(vm, host, proto) {
+        prop "htmlFor" => (template_html_for_get, template_html_for_set);
+    }
+}
+
+wind_interface! {
+    pub(super) fn install_script_extras(vm, host, proto) {
+        prop "referrerPolicy" => (
+            script_referrer_policy_get,
+            script_referrer_policy_set
+        );
+    }
+}
+
+wind_interface! {
+    pub(super) fn install_object_extras(vm, host, proto) {
+        readonly "contentWindow" => object_content_window_get;
+        readonly "form" => super::forms::fieldset_form_get;
+    }
+}
+
+pub(super) fn install_late_tag_extras(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    if let Some(proto) = with_state(|s| s.protos.tag_protos.get("time").copied()) {
+        install_time_extras(vm, host, proto);
+    }
+}
+
+pub(super) fn install_element_extras(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    let protos = with_state(|s| {
+        (
+            s.protos.tag_protos.get("table").copied(),
+            s.protos.tag_protos.get("tbody").copied(),
+            s.protos.tag_protos.get("tr").copied(),
+            s.protos.tag_protos.get("td").copied(),
+            s.protos.tag_protos.get("ol").copied(),
+            s.protos.tag_protos.get("li").copied(),
+            s.protos.tag_protos.get("time").copied(),
+            s.protos.html_template,
+            s.protos.html_script,
+            s.protos.tag_protos.get("object").copied(),
+        )
+    });
+    if let Some(proto) = protos.0 {
+        install_table_extras(vm, host, proto);
+    }
+    if let Some(proto) = protos.1 {
+        install_table_section_extras(vm, host, proto);
+    }
+    if let Some(proto) = protos.2 {
+        install_table_row_extras(vm, host, proto);
+    }
+    if let Some(proto) = protos.3 {
+        install_table_cell_extras(vm, host, proto);
+    }
+    if let Some(proto) = protos.4 {
+        install_ol_extras(vm, host, proto);
+    }
+    if let Some(proto) = protos.5 {
+        install_li_extras(vm, host, proto);
+    }
+    if let Some(proto) = protos.6 {
+        install_time_extras(vm, host, proto);
+    }
+    if let Some(proto) = protos.7 {
+        install_template_extras(vm, host, proto);
+    }
+    if let Some(proto) = protos.8 {
+        install_script_extras(vm, host, proto);
+    }
+    if let Some(proto) = protos.9 {
+        install_object_extras(vm, host, proto);
+    }
+    if let Some(global) = vm.global_object {
+        let global_val = Value::from_object(global);
+        if let Ok(image) = get_prop(vm, host, global_val, "Image")
+            && let Some(id) = image.as_object()
+        {
+            let image_name = str_value(vm, "Image");
+            install_data(vm, host, id, "name", image_name, false, false, true);
+        }
+    }
 }

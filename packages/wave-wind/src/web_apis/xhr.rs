@@ -4,6 +4,7 @@
 
 //! `XMLHttpRequest` implementation and prototype installer.
 
+use encoding_rs::{Encoding, UTF_8};
 use wind::error::JsError;
 use wind::host::HostHooks;
 use wind::value::{ObjectId, Value};
@@ -325,38 +326,15 @@ fn sniff_html_encoding(bytes: &[u8]) -> Option<String> {
     Some(rest[..end].to_ascii_lowercase())
 }
 
-fn decode_text(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    bytes: &[u8],
-    label: Option<&str>,
-) -> String {
-    let label = label.unwrap_or("utf-8");
-    if label.eq_ignore_ascii_case("utf-8") || label.eq_ignore_ascii_case("utf8") {
-        return String::from_utf8_lossy(bytes).into_owned();
-    }
-    let ctor = global_value(vm, "TextDecoder");
-    if ctor.is_object() {
-        let label_val = str_value(vm, label);
-        if let Ok(decoder) = vm.construct_value_with_target(host, ctor, &[label_val], ctor)
-            && let Ok(decode) = get_prop_named(vm, host, decoder, "decode")
-            && let Ok(view) = make_uint8_array(vm, host, bytes)
-            && let Ok(result) = vm.call_value(decode, decoder, &[view], host)
-            && let Ok(text) = value_to_string(vm, host, result)
-        {
-            return text;
-        }
-    }
-    String::from_utf8_lossy(bytes).into_owned()
+fn decode_text(bytes: &[u8], label: Option<&str>) -> String {
+    let encoding = label
+        .and_then(|label| Encoding::for_label(label.trim().as_bytes()))
+        .unwrap_or(UTF_8);
+    let (text, _, _) = encoding.decode(bytes);
+    text.into_owned()
 }
 
-fn decode_document_text(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    bytes: &[u8],
-    content_type: &str,
-    is_html: bool,
-) -> String {
+fn decode_document_text(bytes: &[u8], content_type: &str, is_html: bool) -> String {
     let label = charset_from_content_type(content_type).or_else(|| {
         if is_html {
             sniff_html_encoding(bytes)
@@ -364,7 +342,7 @@ fn decode_document_text(
             sniff_xml_encoding(bytes)
         }
     });
-    decode_text(vm, host, bytes, label.as_deref())
+    decode_text(bytes, label.as_deref())
 }
 
 fn reset_xml_cache(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, obj: ObjectId) {
@@ -427,7 +405,7 @@ fn xhr_compute_response_xml(
     } else {
         let body = get_hidden(vm, host, obj, "__ks_body_bytes")?;
         let bytes = js_array_to_bytes(vm, host, body)?;
-        let text = decode_document_text(vm, host, &bytes, &content_type, is_html);
+        let text = decode_document_text(&bytes, &content_type, is_html);
         let mime = if is_html {
             "text/html"
         } else {
@@ -478,7 +456,7 @@ fn xhr_apply_fields(
     let response_type = xhr_response_type(vm, host, obj);
     let label = charset_from_content_type(&content_type);
     let text = match response_type.as_str() {
-        "" | "text" => decode_text(vm, host, reply.body, label.as_deref()),
+        "" | "text" => decode_text(reply.body, label.as_deref()),
         "json" => {
             let raw = String::from_utf8_lossy(reply.body);
             raw.strip_prefix('\u{FEFF}').unwrap_or(&raw).to_owned()

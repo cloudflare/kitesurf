@@ -39,11 +39,19 @@ pub struct ImageAsset {
     pub svg: RefCell<Option<Vec<SvgPaintCommand>>>,
 }
 #[derive(Clone, Debug)]
+pub struct AuthorFontMeta {
+    pub family: String,
+    pub weight_min: f32,
+    pub weight_max: f32,
+    pub style: FontStyle,
+}
+#[derive(Clone, Debug)]
 pub struct FontAsset {
     pub face_ids: Vec<u32>,
     pub keys: Vec<u64>,
     pub content_type: String,
     pub pending: bool,
+    pub author: Option<AuthorFontMeta>,
 }
 #[derive(Clone, Debug)]
 pub struct FontFaceEntry {
@@ -448,10 +456,62 @@ impl ResourceStore {
         *page_fonts = self.ua_fonts.clone();
     }
 
-    /// Copies persistent UA system fonts into a fresh page `FontRegistry`.
-    pub fn apply_ua_fonts(&self, page_fonts: &mut wave_text::fonts::FontRegistry) {
-        if !self.ua_font_faces.is_empty() {
-            *page_fonts = self.ua_fonts.clone();
+    /// Copies persistent UA system fonts into a fresh page `FontRegistry`, then registers any
+    /// author `@font-face` fonts preloaded with family metadata so they shape before first layout.
+    pub fn apply_ua_fonts(&mut self, page_fonts: &mut wave_text::fonts::FontRegistry) {
+        *page_fonts = self.ua_fonts.clone();
+        let pending: Vec<String> = self
+            .fonts_by_url
+            .iter()
+            .filter(|(_, asset)| asset.face_ids.is_empty() && asset.author.is_some())
+            .map(|(url, _)| url.clone())
+            .collect();
+        for url in pending {
+            self.register_early_author_font(page_fonts, &url);
+        }
+    }
+
+    fn register_early_author_font(
+        &mut self,
+        page_fonts: &mut wave_text::fonts::FontRegistry,
+        url: &str,
+    ) {
+        let Some(meta) = self.fonts_by_url.get(url).and_then(|a| a.author.clone()) else {
+            return;
+        };
+        let Some(bytes) = self.font_bytes.remove(url) else {
+            return;
+        };
+        let desc = FontFaceDescriptors {
+            family: Some(meta.family),
+            weight_min: Some(meta.weight_min),
+            weight_max: Some(meta.weight_max),
+            style: Some(meta.style),
+            stretch: Some(100.0),
+            unicode_ranges: Vec::new(),
+        };
+        let Ok(ids) = page_fonts.register_font_with_descriptors(bytes, desc) else {
+            return;
+        };
+        let (mut face_ids, mut keys) = (Vec::new(), Vec::new());
+        for id in ids {
+            face_ids.push(id.index());
+            if let Some((sfnt, face_index)) = page_fonts.font_data(id) {
+                let key = font_data_key(fx_hash_u64(sfnt), face_index);
+                keys.push(key);
+                self.font_faces.insert(
+                    key,
+                    FontFaceEntry {
+                        url: url.to_owned(),
+                        face_index,
+                        sfnt: sfnt.to_vec(),
+                    },
+                );
+            }
+        }
+        if let Some(asset) = self.fonts_by_url.get_mut(url) {
+            asset.face_ids = face_ids;
+            asset.keys = keys;
         }
     }
 
@@ -466,6 +526,7 @@ impl ResourceStore {
         if !unchanged {
             self.font_bytes.insert(url.to_owned(), body);
         }
+        let (stored_type, meta) = split_font_content_type(content_type);
         let asset = self
             .fonts_by_url
             .entry(url.to_owned())
@@ -474,12 +535,83 @@ impl ResourceStore {
                 keys: Vec::new(),
                 content_type: String::new(),
                 pending: false,
+                author: None,
             });
         asset.pending = true;
-        if !content_type.is_empty() {
-            asset.content_type = content_type.to_owned();
+        if !stored_type.is_empty() {
+            asset.content_type = stored_type;
+        }
+        if let Some(meta) = meta {
+            asset.author = Some(meta);
         }
     }
+}
+
+fn parse_font_style_value(raw: &str) -> FontStyle {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.starts_with("italic") {
+        FontStyle::Italic
+    } else if lower.starts_with("oblique") {
+        FontStyle::Oblique(0.0)
+    } else {
+        FontStyle::Normal
+    }
+}
+
+fn split_font_content_type(content_type: &str) -> (String, Option<AuthorFontMeta>) {
+    let mut base = String::new();
+    let mut family: Option<String> = None;
+    let mut weight_min: Option<f32> = None;
+    let mut weight_max: Option<f32> = None;
+    let mut style = FontStyle::Normal;
+    let mut saw_meta = false;
+    for (index, part) in content_type.split(';').enumerate() {
+        let trimmed = part.trim();
+        if index == 0 {
+            base = trimmed.to_owned();
+            continue;
+        }
+        let Some((name, value)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let raw_bytes = crate::cdp::paint::percent_decode(value.trim());
+        let decoded = String::from_utf8_lossy(&raw_bytes).into_owned();
+        match name.trim().to_ascii_lowercase().as_str() {
+            "x-kitesurf-font-family" => {
+                saw_meta = true;
+                if !decoded.is_empty() {
+                    family = Some(decoded);
+                }
+            }
+            "x-kitesurf-font-weight-min" => {
+                saw_meta = true;
+                weight_min = decoded.trim().parse::<f32>().ok();
+            }
+            "x-kitesurf-font-weight-max" => {
+                saw_meta = true;
+                weight_max = decoded.trim().parse::<f32>().ok();
+            }
+            "x-kitesurf-font-style" => {
+                saw_meta = true;
+                style = parse_font_style_value(&decoded);
+            }
+            _ => {}
+        }
+    }
+    let stored = if saw_meta {
+        base
+    } else {
+        content_type.to_owned()
+    };
+    let min = weight_min.unwrap_or(400.0).clamp(1.0, 1000.0);
+    let max = weight_max.unwrap_or(min).max(min).clamp(1.0, 1000.0);
+    let meta = family.map(|family| AuthorFontMeta {
+        family,
+        weight_min: min,
+        weight_max: max,
+        style,
+    });
+    (stored, meta)
 }
 
 pub struct WaveWindResourceProvider<'a> {
@@ -487,6 +619,29 @@ pub struct WaveWindResourceProvider<'a> {
     pub fonts: &'a wave_text::fonts::FontRegistry,
     pub images: &'a FxHashMap<u64, ImageAsset>,
     pub image_by_url: &'a FxHashMap<String, u64>,
+}
+
+fn lookup_image(
+    images: &FxHashMap<u64, ImageAsset>,
+    image_by_url: &FxHashMap<String, u64>,
+    url: &str,
+) -> Option<(u64, u32, u32)> {
+    let entry = |key: &str| -> Option<(u64, u32, u32)> {
+        let hash = *image_by_url.get(key)?;
+        let asset = images.get(&hash)?;
+        Some((hash, asset.width, asset.height))
+    };
+    if let Some(found) = entry(url) {
+        return Some(found);
+    }
+    let trimmed = url.trim();
+    if trimmed != url
+        && let Some(found) = entry(trimmed)
+    {
+        return Some(found);
+    }
+    let base = trimmed.split_once('#').map_or(trimmed, |(base, _)| base);
+    if base != trimmed { entry(base) } else { None }
 }
 
 impl PaintResourceProvider for WaveWindResourceProvider<'_> {
@@ -502,7 +657,7 @@ impl PaintResourceProvider for WaveWindResourceProvider<'_> {
         if !state.loaded || state.failed {
             return None;
         }
-        let hash = *self.image_by_url.get(&*state.src)?;
+        let (hash, _, _) = lookup_image(self.images, self.image_by_url, &state.src)?;
         let asset = self.images.get(&hash)?;
         if asset.is_svg {
             let bytes = &asset.bytes;
@@ -526,9 +681,8 @@ impl PaintResourceProvider for WaveWindResourceProvider<'_> {
         Some(ReplacedResource::Image(resource))
     }
     fn background_image(&self, _node: NodeId, url: &str) -> Option<(u64, f32, f32)> {
-        let hash = *self.image_by_url.get(url)?;
-        let asset = self.images.get(&hash)?;
-        Some((hash, asset.width as f32, asset.height as f32))
+        let (hash, width, height) = lookup_image(self.images, self.image_by_url, url)?;
+        Some((hash, width as f32, height as f32))
     }
     fn rounded_font_metrics(&self, font_id: u32, font_size_px: f32) -> Option<(f32, f32)> {
         let id = FontId::from_index(font_id)?;
@@ -866,6 +1020,10 @@ fn load_fonts(
                 resources.font_faces.insert(key, entry);
             }
         }
+        let author = resources
+            .fonts_by_url
+            .get(&resolved)
+            .and_then(|asset| asset.author.clone());
         resources.fonts_by_url.insert(
             resolved,
             FontAsset {
@@ -873,6 +1031,7 @@ fn load_fonts(
                 keys,
                 content_type,
                 pending: false,
+                author,
             },
         );
         page.layout_dirty = true;

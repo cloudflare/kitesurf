@@ -282,10 +282,8 @@ fn encode_paint_resources(
         out.extend_from_slice(&asset.bytes);
     }
     for (key, face) in fonts {
-        let is_asset = face.face_index == 0
-            && (face.url.starts_with("/fonts/")
-                || face.url.starts_with("http://")
-                || face.url.starts_with("https://"));
+        let is_asset =
+            face.face_index == 0 && face.sfnt.is_empty() && face.url.starts_with("/fonts/");
         let body: &[u8] = if is_asset {
             face.url.as_bytes()
         } else {
@@ -658,7 +656,7 @@ fn hex_digit(byte: u8) -> Option<u8> {
     }
 }
 
-fn percent_decode(input: &str) -> Vec<u8> {
+pub(crate) fn percent_decode(input: &str) -> Vec<u8> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0usize;

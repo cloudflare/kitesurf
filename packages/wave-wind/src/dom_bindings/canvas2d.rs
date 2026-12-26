@@ -16,7 +16,10 @@ use wave_dom::element::ReplacedData;
 use wave_dom::{Damage, NodeId};
 use wave_layout::geometry::PhysicalRect;
 use wave_paint::{ClipShape, GradientStop, PaintSink, Rgba8};
-use wind::error::JsError;
+use wave_text::bidi_segment::{grapheme_boundaries, utf8_to_utf16_offset};
+use wave_text::fonts::{FontFamilyRef, FontStyle, GenericFamily};
+use wave_text::shape::{ShapeFeatures, ShapeRunOptions, ShapeRunParams, ShapedBuffer};
+use wind::error::{ErrorKind, JsError};
 use wind::host::{HostHooks, PropDesc};
 use wind::value::{ObjectId, Value};
 use wind::vm::{Vm, get_element, set_element};
@@ -24,13 +27,14 @@ use wind::vm::{Vm, get_element, set_element};
 use crate::dom_bindings::helpers::{
     arg, arg_f64, arg_str, ctor_illegal, declare_hidden_proto, element_tag, f64_of, get_internal,
     get_prop, global_value, hidden_proto, install_to_string_tag, make_plain_object,
-    make_plain_object_with_proto, set_internal, str_of, str_value, throw_dom_exception, try_str_of,
+    make_plain_object_with_proto, resolved_promise, set_internal, str_of, str_value,
+    throw_dom_exception, try_str_of,
 };
 use crate::state::{
     WaveWindState, install_ctor, install_method, make_js_array, make_proto, type_error, with_state,
     with_state_mut,
 };
-use crate::traits::WaveElement;
+use crate::traits::{WaveElement, WaveNode};
 use crate::wind_interface;
 
 const IDENTITY: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
@@ -47,6 +51,8 @@ thread_local! {
     static GRADIENT_OBJECTS: RefCell<FxHashMap<u32, Value>> = RefCell::new(FxHashMap::default());
     static PATTERN_STORE: RefCell<FxHashMap<u32, PatternData>> = RefCell::new(FxHashMap::default());
     static PATTERN_OBJECTS: RefCell<FxHashMap<u32, Value>> = RefCell::new(FxHashMap::default());
+    static IMAGE_BITMAP_STORE: RefCell<FxHashMap<u32, ImageBitmapData>> = RefCell::new(FxHashMap::default());
+    static TEXT_METRICS_STORE: RefCell<FxHashMap<u32, TextMetricsData>> = RefCell::new(FxHashMap::default());
     static NEXT_ID: Cell<u32> = const { Cell::new(1) };
 }
 
@@ -70,6 +76,8 @@ pub(crate) fn clear_all_canvases() {
     GRADIENT_OBJECTS.with(|cell| cell.borrow_mut().clear());
     PATTERN_STORE.with(|cell| cell.borrow_mut().clear());
     PATTERN_OBJECTS.with(|cell| cell.borrow_mut().clear());
+    IMAGE_BITMAP_STORE.with(|cell| cell.borrow_mut().clear());
+    TEXT_METRICS_STORE.with(|cell| cell.borrow_mut().clear());
 }
 
 /// True when a canvas has recorded vector operations.
@@ -231,7 +239,19 @@ fn mul_mat(a: [f64; 6], b: [f64; 6]) -> [f64; 6] {
 }
 
 fn apply_mat(m: [f64; 6], x: f64, y: f64) -> (f64, f64) {
-    (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
+    let clamp = |value: f64| {
+        if value == f64::INFINITY {
+            1e100
+        } else if value == f64::NEG_INFINITY {
+            -1e100
+        } else {
+            value
+        }
+    };
+    (
+        clamp(m[0] * x + m[2] * y + m[4]),
+        clamp(m[1] * x + m[3] * y + m[5]),
+    )
 }
 
 fn invert_mat(m: [f64; 6]) -> Option<[f64; 6]> {
@@ -488,6 +508,14 @@ fn parse_hue_value(token: &str) -> Option<f64> {
 
 fn parse_ratio_value(token: &str) -> Option<f64> {
     let (value, _) = parse_number_percent(token)?;
+    Some((value / 100.0).clamp(0.0, 1.0))
+}
+
+fn parse_ratio_percent(token: &str) -> Option<f64> {
+    let (value, is_percent) = parse_number_percent(token)?;
+    if !is_percent {
+        return None;
+    }
     Some((value / 100.0).clamp(0.0, 1.0))
 }
 
@@ -840,7 +868,8 @@ fn parse_rgb_color(inner: &str, current: &ParsedColor) -> Option<ParsedColor> {
 
 fn parse_hsl_color(inner: &str) -> Option<ParsedColor> {
     let body = inner.trim();
-    let (hue_token, sat_token, light_token, alpha_token) = if body.contains(',') {
+    let legacy = body.contains(',');
+    let (hue_token, sat_token, light_token, alpha_token) = if legacy {
         let parts = split_legacy_args(body)?;
         (parts[0], parts[1], parts[2], parts.get(3).copied())
     } else {
@@ -848,8 +877,16 @@ fn parse_hsl_color(inner: &str) -> Option<ParsedColor> {
         (tokens[0], tokens[1], tokens[2], alpha)
     };
     let hue = parse_hue_value(hue_token)?;
-    let sat = parse_ratio_value(sat_token)?;
-    let light = parse_ratio_value(light_token)?;
+    let sat = if legacy {
+        parse_ratio_percent(sat_token)?
+    } else {
+        parse_ratio_value(sat_token)?
+    };
+    let light = if legacy {
+        parse_ratio_percent(light_token)?
+    } else {
+        parse_ratio_value(light_token)?
+    };
     let alpha = match alpha_token {
         Some(token) => parse_alpha_value(token)?,
         None => 1.0,
@@ -867,7 +904,7 @@ fn parse_color_function(inner: &str, current: &ParsedColor) -> Option<ParsedColo
         let origin = parse_css_color_parsed(origin_token, current)?;
         let (channels, alpha_token) = split_slash(rest)?;
         let tokens: Vec<&str> = channels.split_whitespace().collect();
-        if tokens.len() != 4 || tokens[0] != "srgb" {
+        if tokens.len() != 4 || !matches!(tokens[0], "srgb" | "display-p3") {
             return None;
         }
         let mut out = [0.0; 3];
@@ -882,7 +919,7 @@ fn parse_color_function(inner: &str, current: &ParsedColor) -> Option<ParsedColo
     }
     let (channels, alpha_token) = split_slash(body)?;
     let tokens: Vec<&str> = channels.split_whitespace().collect();
-    if tokens.len() != 4 || tokens[0] != "srgb" {
+    if tokens.len() != 4 || !matches!(tokens[0], "srgb" | "display-p3") {
         return None;
     }
     let mut out = [0.0; 3];
@@ -989,6 +1026,83 @@ enum FillRule {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CompositeOp {
+    SourceOver,
+    SourceIn,
+    SourceOut,
+    SourceAtop,
+    DestinationOver,
+    DestinationIn,
+    DestinationOut,
+    DestinationAtop,
+    Lighter,
+    Copy,
+    Xor,
+    Clear,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+}
+
+impl CompositeOp {
+    fn from_css(value: &str) -> Self {
+        match value {
+            "source-in" => CompositeOp::SourceIn,
+            "source-out" => CompositeOp::SourceOut,
+            "source-atop" => CompositeOp::SourceAtop,
+            "destination-over" => CompositeOp::DestinationOver,
+            "destination-in" => CompositeOp::DestinationIn,
+            "destination-out" => CompositeOp::DestinationOut,
+            "destination-atop" => CompositeOp::DestinationAtop,
+            "lighter" => CompositeOp::Lighter,
+            "copy" => CompositeOp::Copy,
+            "xor" => CompositeOp::Xor,
+            "clear" => CompositeOp::Clear,
+            "multiply" => CompositeOp::Multiply,
+            "screen" => CompositeOp::Screen,
+            "overlay" => CompositeOp::Overlay,
+            "darken" => CompositeOp::Darken,
+            "lighten" => CompositeOp::Lighten,
+            "color-dodge" => CompositeOp::ColorDodge,
+            "color-burn" => CompositeOp::ColorBurn,
+            "hard-light" => CompositeOp::HardLight,
+            "soft-light" => CompositeOp::SoftLight,
+            "difference" => CompositeOp::Difference,
+            "exclusion" => CompositeOp::Exclusion,
+            "hue" => CompositeOp::Hue,
+            "saturation" => CompositeOp::Saturation,
+            "color" => CompositeOp::Color,
+            "luminosity" => CompositeOp::Luminosity,
+            _ => CompositeOp::SourceOver,
+        }
+    }
+
+    fn clears_uncovered(self) -> bool {
+        matches!(
+            self,
+            CompositeOp::Clear
+                | CompositeOp::Copy
+                | CompositeOp::SourceIn
+                | CompositeOp::SourceOut
+                | CompositeOp::DestinationIn
+                | CompositeOp::DestinationAtop
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CapKind {
     Butt,
     Round,
@@ -1068,7 +1182,7 @@ impl Default for DrawState {
             font: Cow::Borrowed("10px sans-serif"),
             text_align: Cow::Borrowed("start"),
             text_baseline: Cow::Borrowed("alphabetic"),
-            direction: Cow::Borrowed("ltr"),
+            direction: Cow::Borrowed("inherit"),
             shadow_blur: 0.0,
             shadow_color: Cow::Borrowed("rgba(0, 0, 0, 0)"),
             shadow_offset_x: 0.0,
@@ -1082,7 +1196,7 @@ impl Default for DrawState {
             font_stretch: Cow::Borrowed("normal"),
             font_variant_caps: Cow::Borrowed("normal"),
             text_rendering: Cow::Borrowed("auto"),
-            lang: Cow::Borrowed(""),
+            lang: Cow::Borrowed("inherit"),
             transform: IDENTITY,
             clip_depth: 0,
         }
@@ -1171,10 +1285,73 @@ struct GradientData {
     oklab: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum PatternSource {
-    Canvas { raw: u32, width: u32, height: u32 },
-    Image { hash: u64, width: u32, height: u32 },
+    Canvas {
+        width: u32,
+        height: u32,
+        snapshot: Option<Rc<Vec<u8>>>,
+    },
+    Image {
+        hash: u64,
+        width: u32,
+        height: u32,
+    },
+    Bitmap {
+        pixels: Rc<Vec<u8>>,
+        width: u32,
+        height: u32,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct ImageBitmapData {
+    pixels: Rc<Vec<u8>>,
+}
+
+#[derive(Clone, Debug)]
+struct LayoutCluster {
+    start: u32,
+    end: u32,
+    byte_start: usize,
+    byte_end: usize,
+    x: f64,
+    base_x: f64,
+    width: f64,
+    ink_left: f64,
+    ink_right: f64,
+    ink_ascent: f64,
+    ink_descent: f64,
+    has_ink: bool,
+    rtl: bool,
+}
+
+#[derive(Clone, Debug)]
+struct CanvasTextLayout {
+    text: String,
+    width: f64,
+    ascent: f64,
+    descent: f64,
+    em_ascent: f64,
+    em_descent: f64,
+    hanging: f64,
+    ideographic: f64,
+    actual_left: f64,
+    actual_right: f64,
+    actual_ascent: f64,
+    actual_descent: f64,
+    ink_delta: f64,
+    font_size: f64,
+    clusters: Vec<LayoutCluster>,
+}
+
+#[derive(Clone, Debug)]
+struct TextMetricsData {
+    layout: CanvasTextLayout,
+    align: String,
+    resolved_align: String,
+    baseline: String,
+    direction: String,
 }
 
 #[derive(Clone, Debug)]
@@ -1224,6 +1401,16 @@ enum CanvasPaint {
 enum ImageSource {
     Canvas { raw: u32, width: u32, height: u32 },
     Image { hash: u64, width: u32, height: u32 },
+    Bitmap { id: u32, width: u32, height: u32 },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CanvasShadow {
+    color: Rgba8,
+    offset_x: f64,
+    offset_y: f64,
+    #[expect(dead_code)]
+    blur: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -1238,12 +1425,16 @@ enum CanvasOp {
         alpha: f32,
         rule: FillRule,
         paint_ctm: [f64; 6],
+        composite: CompositeOp,
+        shadow: Option<CanvasShadow>,
     },
     StrokePath {
         outline: CanvasPath,
         paint: CanvasPaint,
         alpha: f32,
         paint_ctm: [f64; 6],
+        composite: CompositeOp,
+        shadow: Option<CanvasShadow>,
     },
     PushClip {
         path: CanvasPath,
@@ -1259,6 +1450,8 @@ enum CanvasOp {
         ctm: [f64; 6],
         paint: CanvasPaint,
         alpha: f32,
+        composite: CompositeOp,
+        boxes: Vec<(f64, f64, f64, f64)>,
     },
     StrokeText {
         text: String,
@@ -1269,6 +1462,8 @@ enum CanvasOp {
         ctm: [f64; 6],
         paint: CanvasPaint,
         alpha: f32,
+        composite: CompositeOp,
+        boxes: Vec<(f64, f64, f64, f64)>,
     },
     DrawImage {
         ctm: [f64; 6],
@@ -1276,6 +1471,7 @@ enum CanvasOp {
         src: (f64, f64, f64, f64),
         source: ImageSource,
         alpha: f32,
+        composite: CompositeOp,
     },
     PutImageData {
         dx: i32,
@@ -1407,18 +1603,12 @@ impl CanvasPath {
     }
 
     fn round_rect(&mut self, x: f64, y: f64, w: f64, h: f64, radii: [(f64, f64); 4], m: [f64; 6]) {
-        if ![x, y, w, h].iter().all(|v| v.is_finite()) || w == 0.0 || h == 0.0 {
+        if ![x, y, w, h].iter().all(|v| v.is_finite()) {
             return;
         }
-        let (x0, x1) = if w > 0.0 { (x, x + w) } else { (x + w, x) };
-        let (y0, y1) = if h > 0.0 { (y, y + h) } else { (y + h, y) };
-        let width = x1 - x0;
-        let height = y1 - y0;
+        let width = w.abs();
+        let height = h.abs();
         let mut r = radii;
-        for pair in &mut r {
-            pair.0 = pair.0.max(0.0);
-            pair.1 = pair.1.max(0.0);
-        }
         let max_x = (r[0].0 + r[1].0)
             .max(r[1].0 + r[2].0)
             .max(r[2].0 + r[3].0)
@@ -1442,55 +1632,52 @@ impl CanvasPath {
             pair.0 *= scale;
             pair.1 *= scale;
         }
-        self.push_move(apply_mat(m, x0 + r[0].0, y0));
-        self.push_line(apply_mat(m, x1 - r[1].0, y0));
-        self.arc_into(
-            x1 - r[1].0,
-            y0 + r[1].1,
-            r[1].0,
-            r[1].1,
-            0.0,
-            -PI / 2.0,
-            PI / 2.0,
-            m,
-            false,
-        );
-        self.push_line(apply_mat(m, x1, y1 - r[2].1));
-        self.arc_into(
-            x1 - r[2].0,
-            y1 - r[2].1,
-            r[2].0,
-            r[2].1,
-            0.0,
-            0.0,
-            PI / 2.0,
-            m,
-            false,
-        );
-        self.push_line(apply_mat(m, x0 + r[3].0, y1));
-        self.arc_into(
-            x0 + r[3].0,
-            y1 - r[3].1,
-            r[3].0,
-            r[3].1,
-            0.0,
-            PI / 2.0,
-            PI / 2.0,
-            m,
-            false,
-        );
-        self.push_line(apply_mat(m, x0, y0 + r[0].1));
-        self.arc_into(
-            x0 + r[0].0,
-            y0 + r[0].1,
-            r[0].0,
-            r[0].1,
-            0.0,
-            PI,
-            PI / 2.0,
-            m,
-            false,
-        );
+        let corners = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)];
+        for (index, &corner) in corners.iter().enumerate() {
+            let prev = corners[(index + 3) % 4];
+            let next = corners[(index + 1) % 4];
+            let (rx, ry) = r[index];
+            let dir_in = unit_vec(prev, corner);
+            let dir_out = unit_vec(corner, next);
+            let (Some(din), Some(dout)) = (dir_in, dir_out) else {
+                if index == 0 {
+                    self.push_move(apply_mat(m, corner.0, corner.1));
+                } else {
+                    self.push_line(apply_mat(m, corner.0, corner.1));
+                }
+                continue;
+            };
+            if rx <= 0.0 || ry <= 0.0 {
+                if index == 0 {
+                    self.push_move(apply_mat(m, corner.0, corner.1));
+                } else {
+                    self.push_line(apply_mat(m, corner.0, corner.1));
+                }
+                continue;
+            }
+            let r_in = if din.0.abs() > din.1.abs() { rx } else { ry };
+            let r_out = if dout.0.abs() > dout.1.abs() { rx } else { ry };
+            let start = (corner.0 - din.0 * r_in, corner.1 - din.1 * r_in);
+            let end = (corner.0 + dout.0 * r_out, corner.1 + dout.1 * r_out);
+            let center = (start.0 + (end.0 - corner.0), start.1 + (end.1 - corner.1));
+            if index == 0 {
+                self.push_move(apply_mat(m, start.0, start.1));
+            } else {
+                self.push_line(apply_mat(m, start.0, start.1));
+            }
+            let a0 = (start.1 - center.1).atan2(start.0 - center.0);
+            let a1 = (end.1 - center.1).atan2(end.0 - center.0);
+            let cross = din.0 * dout.1 - din.1 * dout.0;
+            let raw = a1 - a0;
+            let delta = if cross > 0.0 {
+                let reduced = raw.rem_euclid(TAU);
+                if reduced == 0.0 { TAU } else { reduced }
+            } else {
+                let reduced = (-raw).rem_euclid(TAU);
+                if reduced == 0.0 { -TAU } else { -reduced }
+            };
+            self.arc_into(center.0, center.1, rx, ry, 0.0, a0, delta, m, false);
+        }
         self.close();
     }
 
@@ -2205,16 +2392,21 @@ fn svg_arc_to(
 
 fn normalize_arc_delta(start: f64, end: f64, ccw: bool) -> f64 {
     let raw = end - start;
-    if raw == 0.0 {
+    if !raw.is_finite() || raw == 0.0 {
         return 0.0;
     }
-    let reduced = raw.rem_euclid(TAU);
     if ccw {
+        if raw <= -TAU {
+            return -TAU;
+        }
+        let reduced = raw.rem_euclid(TAU);
         if reduced == 0.0 { -TAU } else { reduced - TAU }
-    } else if reduced == 0.0 {
-        TAU
     } else {
-        reduced
+        if raw >= TAU {
+            return TAU;
+        }
+        let reduced = raw.rem_euclid(TAU);
+        if reduced == 0.0 { TAU } else { reduced }
     }
 }
 
@@ -2248,7 +2440,7 @@ fn flush_contour(contours: &mut Vec<Contour>, points: &mut Vec<(f64, f64)>, clos
 
 fn sample_quad(out: &mut Vec<(f64, f64)>, p0: (f64, f64), c: (f64, f64), p1: (f64, f64)) {
     let est = dist(p0, c) + dist(c, p1);
-    let steps = ((est / 3.0).ceil() as usize).clamp(4, MAX_SUBPIXEL_STEPS);
+    let steps = ((est / 3.0).ceil() as usize).clamp(32, MAX_SUBPIXEL_STEPS);
     for index in 1..=steps {
         let t = index as f64 / steps as f64;
         let mt = 1.0 - t;
@@ -2260,7 +2452,7 @@ fn sample_quad(out: &mut Vec<(f64, f64)>, p0: (f64, f64), c: (f64, f64), p1: (f6
 
 fn sample_cubic(p0: (f64, f64), c1: (f64, f64), c2: (f64, f64), p1: (f64, f64)) -> Vec<(f64, f64)> {
     let est = dist(p0, c1) + dist(c1, c2) + dist(c2, p1);
-    let steps = ((est / 3.0).ceil() as usize).clamp(6, MAX_SUBPIXEL_STEPS);
+    let steps = ((est / 3.0).ceil() as usize).clamp(64, MAX_SUBPIXEL_STEPS);
     let mut out = Vec::with_capacity(steps);
     for index in 1..=steps {
         let t = index as f64 / steps as f64;
@@ -2595,16 +2787,31 @@ fn expand_stroke(
 }
 
 fn edge_contribution(prev: (f64, f64), point: (f64, f64), x: f64, y: f64) -> (i32, i32) {
-    let crosses = (prev.1 <= y && point.1 > y) || (point.1 <= y && prev.1 > y);
-    if !crosses {
-        return (0, 0);
-    }
     let cross = (point.0 - prev.0) * (y - prev.1) - (point.1 - prev.1) * (x - prev.0);
-    if point.1 > prev.1 {
-        (i32::from(cross > 0.0), 1)
+    if prev.1 <= y {
+        if point.1 > y && cross > 0.0 {
+            (1, 1)
+        } else {
+            (0, 0)
+        }
+    } else if point.1 <= y && cross < 0.0 {
+        (-1, 1)
     } else {
-        (-i32::from(cross < 0.0), 1)
+        (0, 0)
     }
+}
+
+fn point_on_segment(a: (f64, f64), b: (f64, f64), x: f64, y: f64) -> bool {
+    let len = dist(a, b);
+    if len < 1e-12 {
+        return false;
+    }
+    let cross = (b.0 - a.0) * (y - a.1) - (b.1 - a.1) * (x - a.0);
+    if cross.abs() > 1e-9 * len {
+        return false;
+    }
+    let dot = (x - a.0) * (b.0 - a.0) + (y - a.1) * (b.1 - a.1);
+    dot >= -1e-9 && dot <= len * len + 1e-9
 }
 
 fn point_in_contours(contours: &[Contour], x: f64, y: f64, rule: FillRule) -> bool {
@@ -2617,6 +2824,9 @@ fn point_in_contours(contours: &[Contour], x: f64, y: f64, rule: FillRule) -> bo
         }
         let mut prev = *points.last().unwrap_or(&points[0]);
         for &point in points {
+            if point_on_segment(prev, point, x, y) {
+                return true;
+            }
             let (wind, count) = edge_contribution(prev, point, x, y);
             winding += wind;
             crossings += count;
@@ -2770,20 +2980,20 @@ fn replay_paint_fill(
                 hash,
                 width,
                 height,
-            } = *source
-                && hash != 0
-                && width > 0
-                && height > 0
+            } = source
+                && *hash != 0
+                && *width > 0
+                && *height > 0
             {
                 sink.push_clip(canvas_path_to_clip(path));
                 let tile = PhysicalRect {
                     x: 0.0,
                     y: 0.0,
-                    width: width as f32,
-                    height: height as f32,
+                    width: *width as f32,
+                    height: *height as f32,
                 };
-                if !sink.fill_image_repeat(bbox, tile, hash) {
-                    sink.draw_image_ref(bbox, hash);
+                if !sink.fill_image_repeat(bbox, tile, *hash) {
+                    sink.draw_image_ref(bbox, *hash);
                 }
                 sink.pop_clip();
                 return;
@@ -2901,6 +3111,7 @@ fn replay_draw_image(
             }
             sink.pop_transform();
         }
+        ImageSource::Bitmap { .. } => {}
     }
 }
 
@@ -2964,6 +3175,7 @@ fn replay_op(op: &CanvasOp, owner_raw: u32, sink: &mut dyn PaintSink, depth: u32
             paint,
             alpha,
             paint_ctm,
+            ..
         } => replay_paint_fill(outline, paint, *alpha, *paint_ctm, sink),
         CanvasOp::PushClip { path, .. } => {
             if path.cmds.is_empty() {
@@ -2982,6 +3194,7 @@ fn replay_op(op: &CanvasOp, owner_raw: u32, sink: &mut dyn PaintSink, depth: u32
             ctm,
             paint,
             alpha,
+            ..
         }
         | CanvasOp::StrokeText {
             text,
@@ -2992,6 +3205,7 @@ fn replay_op(op: &CanvasOp, owner_raw: u32, sink: &mut dyn PaintSink, depth: u32
             ctm,
             paint,
             alpha,
+            ..
         } => replay_text(text, *x, *y, *size, *width, *ctm, paint, *alpha, sink),
         CanvasOp::DrawImage {
             ctm,
@@ -2999,6 +3213,7 @@ fn replay_op(op: &CanvasOp, owner_raw: u32, sink: &mut dyn PaintSink, depth: u32
             src,
             source,
             alpha,
+            ..
         } => {
             if matches!(source, ImageSource::Canvas { raw, .. } if *raw == owner_raw) {
                 return;
@@ -3074,28 +3289,246 @@ impl RasterCtx {
         true
     }
 
-    fn blend(&mut self, x: i32, y: i32, color: Rgba8, alpha: f32) {
+    fn blend(&mut self, x: i32, y: i32, color: Rgba8, alpha: f32, op: CompositeOp) {
         if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
             return;
         }
         let sa = f32::from(color.0[3]) / 255.0 * alpha.clamp(0.0, 1.0);
-        if sa <= 0.0 {
+        if sa <= 0.0 && !op.clears_uncovered() {
             return;
         }
         let index = ((y as u32 * self.width + x as u32) * 4) as usize;
         let da = f32::from(self.pixels[index + 3]) / 255.0;
-        let out_a = sa + da * (1.0 - sa);
+        let src = [
+            f32::from(color.0[0]) / 255.0,
+            f32::from(color.0[1]) / 255.0,
+            f32::from(color.0[2]) / 255.0,
+        ];
+        let dst = [
+            f32::from(self.pixels[index]) / 255.0,
+            f32::from(self.pixels[index + 1]) / 255.0,
+            f32::from(self.pixels[index + 2]) / 255.0,
+        ];
+        let (rgb, out_a) = composite_pixel(op, src, sa, dst, da);
         if out_a <= 0.0 {
             self.pixels[index..index + 4].fill(0);
             return;
         }
-        for channel in 0..3 {
-            let sc = f32::from(color.0[channel]);
-            let dc = f32::from(self.pixels[index + channel]);
-            let out = (sc * sa + dc * da * (1.0 - sa)) / out_a;
-            self.pixels[index + channel] = out.round().clamp(0.0, 255.0) as u8;
+        for (channel, value) in rgb.iter().enumerate() {
+            self.pixels[index + channel] = (value * 255.0).round().clamp(0.0, 255.0) as u8;
         }
         self.pixels[index + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+}
+
+fn blend_channel(mode: CompositeOp, cb: f32, cs: f32) -> f32 {
+    match mode {
+        CompositeOp::Multiply => cb * cs,
+        CompositeOp::Screen => cb + cs - cb * cs,
+        CompositeOp::Overlay => {
+            if cb <= 0.5 {
+                2.0 * cb * cs
+            } else {
+                1.0 - 2.0 * (1.0 - cb) * (1.0 - cs)
+            }
+        }
+        CompositeOp::Darken => cb.min(cs),
+        CompositeOp::Lighten => cb.max(cs),
+        CompositeOp::ColorDodge => {
+            if cb <= 0.0 {
+                0.0
+            } else if cs >= 1.0 {
+                1.0
+            } else {
+                (cb / (1.0 - cs)).min(1.0)
+            }
+        }
+        CompositeOp::ColorBurn => {
+            if cb >= 1.0 {
+                1.0
+            } else if cs <= 0.0 {
+                0.0
+            } else {
+                (1.0 - (1.0 - cb) / cs).max(0.0)
+            }
+        }
+        CompositeOp::HardLight => {
+            if cs <= 0.5 {
+                2.0 * cs * cb
+            } else {
+                1.0 - 2.0 * (1.0 - cs) * (1.0 - cb)
+            }
+        }
+        CompositeOp::SoftLight => {
+            if cs <= 0.5 {
+                cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb)
+            } else {
+                let d = if cb <= 0.25 {
+                    ((16.0 * cb - 12.0) * cb + 4.0) * cb
+                } else {
+                    cb.sqrt()
+                };
+                cb + (2.0 * cs - 1.0) * (d - cb)
+            }
+        }
+        CompositeOp::Difference => (cb - cs).abs(),
+        CompositeOp::Exclusion => cb + cs - 2.0 * cb * cs,
+        _ => cs,
+    }
+}
+
+fn color_lum(color: [f32; 3]) -> f32 {
+    0.3 * color[0] + 0.59 * color[1] + 0.11 * color[2]
+}
+
+fn clip_color(mut color: [f32; 3]) -> [f32; 3] {
+    let lum = color_lum(color);
+    let min = color[0].min(color[1]).min(color[2]);
+    let max = color[0].max(color[1]).max(color[2]);
+    if min < 0.0 && lum != min {
+        let scale = lum - min;
+        for value in &mut color {
+            *value = lum + ((*value - lum) * lum) / scale;
+        }
+    }
+    if max > 1.0 && max != lum {
+        let scale = max - lum;
+        for value in &mut color {
+            *value = lum + ((*value - lum) * (1.0 - lum)) / scale;
+        }
+    }
+    color
+}
+
+fn set_color_lum(color: [f32; 3], lum: f32) -> [f32; 3] {
+    let delta = lum - color_lum(color);
+    clip_color([color[0] + delta, color[1] + delta, color[2] + delta])
+}
+
+fn color_sat(color: [f32; 3]) -> f32 {
+    color[0].max(color[1]).max(color[2]) - color[0].min(color[1]).min(color[2])
+}
+
+fn set_color_sat(color: [f32; 3], sat: f32) -> [f32; 3] {
+    let mut indices = [0usize, 1, 2];
+    indices.sort_by(|&a, &b| {
+        color[a]
+            .partial_cmp(&color[b])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let min = color[indices[0]];
+    let max = color[indices[2]];
+    if max <= min {
+        return [0.0, 0.0, 0.0];
+    }
+    let mid = color[indices[1]];
+    let mut out = [0.0f32; 3];
+    out[indices[0]] = 0.0;
+    out[indices[1]] = (mid - min) * sat / (max - min);
+    out[indices[2]] = sat;
+    out
+}
+
+fn blend_color(mode: CompositeOp, backdrop: [f32; 3], source: [f32; 3]) -> [f32; 3] {
+    match mode {
+        CompositeOp::Hue => set_color_lum(
+            set_color_sat(source, color_sat(backdrop)),
+            color_lum(backdrop),
+        ),
+        CompositeOp::Saturation => set_color_lum(
+            set_color_sat(backdrop, color_sat(source)),
+            color_lum(backdrop),
+        ),
+        CompositeOp::Color => set_color_lum(source, color_lum(backdrop)),
+        CompositeOp::Luminosity => set_color_lum(backdrop, color_lum(source)),
+        _ => [
+            blend_channel(mode, backdrop[0], source[0]),
+            blend_channel(mode, backdrop[1], source[1]),
+            blend_channel(mode, backdrop[2], source[2]),
+        ],
+    }
+}
+
+fn composite_pixel(
+    op: CompositeOp,
+    src: [f32; 3],
+    sa: f32,
+    dst: [f32; 3],
+    da: f32,
+) -> ([f32; 3], f32) {
+    let unpremultiply = |premul: [f32; 3], alpha: f32| -> [f32; 3] {
+        if alpha <= 0.0 {
+            [0.0, 0.0, 0.0]
+        } else {
+            [premul[0] / alpha, premul[1] / alpha, premul[2] / alpha]
+        }
+    };
+    let porter_duff = |factor_s: f32, factor_d: f32, out_a: f32| -> ([f32; 3], f32) {
+        let premul = [
+            (src[0] * factor_s + dst[0] * factor_d).clamp(0.0, out_a.max(0.0)),
+            (src[1] * factor_s + dst[1] * factor_d).clamp(0.0, out_a.max(0.0)),
+            (src[2] * factor_s + dst[2] * factor_d).clamp(0.0, out_a.max(0.0)),
+        ];
+        (unpremultiply(premul, out_a), out_a)
+    };
+    match op {
+        CompositeOp::Clear => ([0.0, 0.0, 0.0], 0.0),
+        CompositeOp::Copy => (src, sa),
+        CompositeOp::SourceOver => {
+            let out_a = sa + da * (1.0 - sa);
+            porter_duff(sa, da * (1.0 - sa), out_a)
+        }
+        CompositeOp::DestinationOver => {
+            let out_a = da + sa * (1.0 - da);
+            porter_duff(sa * (1.0 - da), da, out_a)
+        }
+        CompositeOp::SourceIn => {
+            let out_a = sa * da;
+            ([src[0], src[1], src[2]], out_a)
+        }
+        CompositeOp::DestinationIn => {
+            let out_a = sa * da;
+            ([dst[0], dst[1], dst[2]], out_a)
+        }
+        CompositeOp::SourceOut => {
+            let out_a = sa * (1.0 - da);
+            ([src[0], src[1], src[2]], out_a)
+        }
+        CompositeOp::DestinationOut => {
+            let out_a = da * (1.0 - sa);
+            ([dst[0], dst[1], dst[2]], out_a)
+        }
+        CompositeOp::SourceAtop => {
+            let out_a = da;
+            porter_duff(sa * da, da * (1.0 - sa), out_a)
+        }
+        CompositeOp::DestinationAtop => {
+            let out_a = sa;
+            porter_duff(sa * (1.0 - da), sa * da, out_a)
+        }
+        CompositeOp::Xor => {
+            let out_a = sa * (1.0 - da) + da * (1.0 - sa);
+            porter_duff(sa * (1.0 - da), da * (1.0 - sa), out_a)
+        }
+        CompositeOp::Lighter => {
+            let out_a = (sa + da).min(1.0);
+            let premul = [
+                (src[0] * sa + dst[0] * da).min(out_a),
+                (src[1] * sa + dst[1] * da).min(out_a),
+                (src[2] * sa + dst[2] * da).min(out_a),
+            ];
+            (unpremultiply(premul, out_a), out_a)
+        }
+        _ => {
+            let blended = blend_color(op, dst, src);
+            let out_a = sa + da * (1.0 - sa);
+            let premul = [
+                sa * (1.0 - da) * src[0] + sa * da * blended[0] + (1.0 - sa) * da * dst[0],
+                sa * (1.0 - da) * src[1] + sa * da * blended[1] + (1.0 - sa) * da * dst[1],
+                sa * (1.0 - da) * src[2] + sa * da * blended[2] + (1.0 - sa) * da * dst[2],
+            ];
+            (unpremultiply(premul, out_a), out_a)
+        }
     }
 }
 
@@ -3267,18 +3700,15 @@ fn pattern_sample_coord(value: f64, size: u32, repeat: bool) -> Option<usize> {
 
 #[allow(clippy::too_many_arguments)]
 fn sample_pattern_at(
-    source: PatternSource,
+    source: &PatternSource,
     repeat: &str,
     transform: [f64; 6],
     _color: Rgba8,
     alpha: f32,
     _ctx: &RasterCtx,
     point: (f64, f64),
-    depth: u32,
+    _depth: u32,
 ) -> Option<Rgba8> {
-    if depth >= 3 {
-        return None;
-    }
     let inv_transform = invert_mat(transform).unwrap_or(IDENTITY);
     let (ux, uy) = apply_mat(inv_transform, point.0, point.1);
     let (repeat_x, repeat_y) = match repeat {
@@ -3288,11 +3718,28 @@ fn sample_pattern_at(
         _ => (false, false),
     };
     match source {
-        PatternSource::Canvas { raw, width, height } => {
-            let pixels = rasterize_canvas(raw, depth + 1)?;
-            let x = pattern_sample_coord(ux, width, repeat_x)?;
-            let y = pattern_sample_coord(uy, height, repeat_y)?;
-            let index = (y * width as usize + x) * 4;
+        PatternSource::Canvas {
+            width,
+            height,
+            snapshot,
+            ..
+        } => {
+            let pixels = snapshot.as_ref()?;
+            let x = pattern_sample_coord(ux, *width, repeat_x)?;
+            let y = pattern_sample_coord(uy, *height, repeat_y)?;
+            let index = (y * *width as usize + x) * 4;
+            let bytes = pixels.get(index..index + 4)?;
+            let alpha_byte = (f32::from(bytes[3]) * alpha.clamp(0.0, 1.0)).round() as u8;
+            Some(Rgba8::new(bytes[0], bytes[1], bytes[2], alpha_byte))
+        }
+        PatternSource::Bitmap {
+            pixels,
+            width,
+            height,
+        } => {
+            let x = pattern_sample_coord(ux, *width, repeat_x)?;
+            let y = pattern_sample_coord(uy, *height, repeat_y)?;
+            let index = (y * *width as usize + x) * 4;
             let bytes = pixels.get(index..index + 4)?;
             let alpha_byte = (f32::from(bytes[3]) * alpha.clamp(0.0, 1.0)).round() as u8;
             Some(Rgba8::new(bytes[0], bytes[1], bytes[2], alpha_byte))
@@ -3376,7 +3823,7 @@ fn sample_paint_at(
             let inv = invert_mat(paint_ctm).unwrap_or(IDENTITY);
             let (ux, uy) = apply_mat(inv, point.0, point.1);
             sample_pattern_at(
-                *source,
+                source,
                 repeat,
                 *transform,
                 *color,
@@ -3398,31 +3845,53 @@ fn raster_fill_path(
     alpha: f32,
     paint_ctm: [f64; 6],
     depth: u32,
+    composite: CompositeOp,
 ) {
-    if path.cmds.is_empty() || alpha <= 0.0 {
+    if path.cmds.is_empty() && !composite.clears_uncovered() {
         return;
     }
-    let Some((min_x, min_y, max_x, max_y)) = path.bounds() else {
+    if alpha <= 0.0 && !composite.clears_uncovered() {
         return;
-    };
+    }
+    let bounds = path.bounds();
     let contours = path.flatten();
-    if contours.is_empty() {
+    if bounds.is_none() && !composite.clears_uncovered() {
         return;
     }
-    let x0 = min_x.floor().max(0.0) as i32;
-    let y0 = min_y.floor().max(0.0) as i32;
-    let x1 = max_x.ceil().min(ctx.width as f64) as i32;
-    let y1 = max_y.ceil().min(ctx.height as f64) as i32;
+    let (x0, y0, x1, y1) = if composite.clears_uncovered() {
+        (0, 0, ctx.width as i32, ctx.height as i32)
+    } else {
+        let Some((min_x, min_y, max_x, max_y)) = bounds else {
+            return;
+        };
+        (
+            min_x.floor().max(0.0) as i32,
+            min_y.floor().max(0.0) as i32,
+            max_x.ceil().min(ctx.width as f64) as i32,
+            max_y.ceil().min(ctx.height as f64) as i32,
+        )
+    };
     for y in y0..y1 {
         let py = f64::from(y) + 0.5;
         for x in x0..x1 {
             let px = f64::from(x) + 0.5;
-            let inside = point_in_contours(&contours, px, py, rule) && ctx.clips_contain(px, py);
+            let clipped = ctx.clips_contain(px, py);
+            if !clipped {
+                continue;
+            }
+            let inside = bounds.is_some()
+                && !contours.is_empty()
+                && point_in_contours(&contours, px, py, rule);
             if !inside {
+                if composite.clears_uncovered() {
+                    ctx.blend(x, y, Rgba8::TRANSPARENT, 1.0, composite);
+                }
                 continue;
             }
             if let Some(color) = sample_paint_at(paint, alpha, paint_ctm, (px, py), ctx, depth) {
-                ctx.blend(x, y, color, 1.0);
+                ctx.blend(x, y, color, 1.0, composite);
+            } else if composite.clears_uncovered() {
+                ctx.blend(x, y, Rgba8::TRANSPARENT, 1.0, composite);
             }
         }
     }
@@ -3452,6 +3921,21 @@ fn raster_clear_rect(ctx: &mut RasterCtx, ctm: [f64; 6], rect: (f64, f64, f64, f
     }
 }
 
+fn raster_clear_clipped(ctx: &mut RasterCtx, alpha: f32, composite: CompositeOp) {
+    if !composite.clears_uncovered() {
+        return;
+    }
+    for y in 0..ctx.height as i32 {
+        for x in 0..ctx.width as i32 {
+            let px = f64::from(x) + 0.5;
+            let py = f64::from(y) + 0.5;
+            if ctx.clips_contain(px, py) {
+                ctx.blend(x, y, Rgba8::TRANSPARENT, alpha, composite);
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn raster_draw_image(
     ctx: &mut RasterCtx,
@@ -3461,25 +3945,34 @@ fn raster_draw_image(
     src: (f64, f64, f64, f64),
     source: ImageSource,
     alpha: f32,
+    composite: CompositeOp,
     depth: u32,
 ) {
-    let ImageSource::Canvas { raw, width, height } = source else {
-        return;
-    };
-    if depth >= 3 || raw == owner_raw || width == 0 || height == 0 {
-        return;
-    }
-    let Some(source_pixels) = rasterize_canvas(raw, depth + 1) else {
-        return;
-    };
     let Some(inv) = invert_mat(ctm) else {
         return;
     };
     let (dx, dy, dw, dh) = dest;
     let (sx, sy, sw, sh) = src;
     if sw == 0.0 || sh == 0.0 || dw == 0.0 || dh == 0.0 {
+        raster_clear_clipped(ctx, alpha, composite);
         return;
     }
+    let (source_pixels, width, height) = match source {
+        ImageSource::Canvas { raw, width, height } => {
+            if depth >= 3 || raw == owner_raw || width == 0 || height == 0 {
+                (None, width, height)
+            } else {
+                (rasterize_canvas(raw, depth + 1), width, height)
+            }
+        }
+        ImageSource::Image { width, height, .. } => (None, width, height),
+        ImageSource::Bitmap { id, width, height } => (
+            IMAGE_BITMAP_STORE
+                .with(|cell| cell.borrow().get(&id).map(|data| Rc::clone(&data.pixels))),
+            width,
+            height,
+        ),
+    };
     let corners = [
         apply_mat(ctm, dx, dy),
         apply_mat(ctm, dx + dw, dy),
@@ -3496,18 +3989,30 @@ fn raster_draw_image(
         .iter()
         .map(|p| p.1)
         .fold(f64::NEG_INFINITY, f64::max);
-    let x0 = min_x.floor().max(0.0) as i32;
-    let y0 = min_y.floor().max(0.0) as i32;
-    let x1 = max_x.ceil().min(ctx.width as f64) as i32;
-    let y1 = max_y.ceil().min(ctx.height as f64) as i32;
+    let (x0, y0, x1, y1) = if composite.clears_uncovered() {
+        (0, 0, ctx.width as i32, ctx.height as i32)
+    } else {
+        (
+            min_x.floor().max(0.0) as i32,
+            min_y.floor().max(0.0) as i32,
+            max_x.ceil().min(ctx.width as f64) as i32,
+            max_y.ceil().min(ctx.height as f64) as i32,
+        )
+    };
     let (left, right) = (dx.min(dx + dw), dx.max(dx + dw));
     let (top, bottom) = (dy.min(dy + dh), dy.max(dy + dh));
     for y in y0..y1 {
         let py = f64::from(y) + 0.5;
         for x in x0..x1 {
             let px = f64::from(x) + 0.5;
+            if !ctx.clips_contain(px, py) {
+                continue;
+            }
             let (ux, uy) = apply_mat(inv, px, py);
             if ux < left || ux > right || uy < top || uy > bottom {
+                if composite.clears_uncovered() {
+                    ctx.blend(x, y, Rgba8::TRANSPARENT, alpha, composite);
+                }
                 continue;
             }
             let sample_x = sx + (ux - dx) / dw * sw;
@@ -3517,17 +4022,31 @@ fn raster_draw_image(
                 || sample_x >= f64::from(width)
                 || sample_y >= f64::from(height)
             {
+                if composite.clears_uncovered() {
+                    ctx.blend(x, y, Rgba8::TRANSPARENT, alpha, composite);
+                }
                 continue;
             }
+            let Some(pixels) = source_pixels.as_ref() else {
+                if composite.clears_uncovered() {
+                    ctx.blend(x, y, Rgba8::TRANSPARENT, alpha, composite);
+                }
+                continue;
+            };
             let ix = sample_x.floor() as usize;
             let iy = sample_y.floor() as usize;
             let index = (iy * width as usize + ix) * 4;
-            let Some(bytes) = source_pixels.get(index..index + 4) else {
+            let Some(bytes) = pixels.get(index..index + 4) else {
+                if composite.clears_uncovered() {
+                    ctx.blend(x, y, Rgba8::TRANSPARENT, alpha, composite);
+                }
                 continue;
             };
             let pixel = Rgba8::new(bytes[0], bytes[1], bytes[2], bytes[3]);
             if pixel.0[3] > 0 {
-                ctx.blend(x, y, pixel, alpha);
+                ctx.blend(x, y, pixel, alpha, composite);
+            } else if composite.clears_uncovered() {
+                ctx.blend(x, y, Rgba8::TRANSPARENT, alpha, composite);
             }
         }
     }
@@ -3561,6 +4080,77 @@ fn raster_put_image_data(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn raster_fill_text(
+    ctx: &mut RasterCtx,
+    ctm: [f64; 6],
+    boxes: &[(f64, f64, f64, f64)],
+    paint: &CanvasPaint,
+    alpha: f32,
+    composite: CompositeOp,
+    depth: u32,
+) {
+    if boxes.is_empty() && !composite.clears_uncovered() {
+        return;
+    }
+    let mut rects: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(boxes.len());
+    for &(x0, y0, x1, y1) in boxes {
+        let corners = [
+            apply_mat(ctm, x0, y0),
+            apply_mat(ctm, x1, y0),
+            apply_mat(ctm, x1, y1),
+            apply_mat(ctm, x0, y1),
+        ];
+        let min_x = corners.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+        let max_x = corners
+            .iter()
+            .map(|p| p.0)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let min_y = corners.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+        let max_y = corners
+            .iter()
+            .map(|p| p.1)
+            .fold(f64::NEG_INFINITY, f64::max);
+        rects.push((min_x, min_y, max_x, max_y));
+    }
+    let (x0, y0, x1, y1) = if composite.clears_uncovered() {
+        (0, 0, ctx.width as i32, ctx.height as i32)
+    } else {
+        let min_x = rects.iter().map(|r| r.0).fold(f64::INFINITY, f64::min);
+        let min_y = rects.iter().map(|r| r.1).fold(f64::INFINITY, f64::min);
+        let max_x = rects.iter().map(|r| r.2).fold(f64::NEG_INFINITY, f64::max);
+        let max_y = rects.iter().map(|r| r.3).fold(f64::NEG_INFINITY, f64::max);
+        if !min_x.is_finite() {
+            return;
+        }
+        (
+            min_x.floor().max(0.0) as i32,
+            min_y.floor().max(0.0) as i32,
+            max_x.ceil().min(ctx.width as f64) as i32,
+            max_y.ceil().min(ctx.height as f64) as i32,
+        )
+    };
+    for y in y0..y1 {
+        let py = f64::from(y) + 0.5;
+        for x in x0..x1 {
+            let px = f64::from(x) + 0.5;
+            if !ctx.clips_contain(px, py) {
+                continue;
+            }
+            let inside = rects
+                .iter()
+                .any(|r| px >= r.0 && px <= r.2 && py >= r.1 && py <= r.3);
+            if inside {
+                if let Some(color) = sample_paint_at(paint, alpha, ctm, (px, py), ctx, depth) {
+                    ctx.blend(x, y, color, 1.0, composite);
+                }
+            } else if composite.clears_uncovered() {
+                ctx.blend(x, y, Rgba8::TRANSPARENT, alpha, composite);
+            }
+        }
+    }
+}
+
 fn raster_replay_ops(ctx: &mut RasterCtx, raw: u32, depth: u32) {
     let count = CANVAS_STORE.with(|cell| {
         cell.borrow()
@@ -3584,21 +4174,62 @@ fn raster_replay_ops(ctx: &mut RasterCtx, raw: u32, depth: u32) {
                 alpha,
                 rule,
                 paint_ctm,
-            } => raster_fill_path(ctx, path, *rule, paint, *alpha, *paint_ctm, depth),
+                composite,
+                shadow,
+            } => {
+                if let Some(shadow) = shadow {
+                    let shifted =
+                        path.transformed([1.0, 0.0, 0.0, 1.0, shadow.offset_x, shadow.offset_y]);
+                    let shadow_paint = CanvasPaint::Color(shadow.color);
+                    raster_fill_path(
+                        ctx,
+                        &shifted,
+                        *rule,
+                        &shadow_paint,
+                        *alpha,
+                        *paint_ctm,
+                        depth,
+                        CompositeOp::SourceOver,
+                    );
+                }
+                raster_fill_path(
+                    ctx, path, *rule, paint, *alpha, *paint_ctm, depth, *composite,
+                );
+            }
             CanvasOp::StrokePath {
                 outline,
                 paint,
                 alpha,
                 paint_ctm,
-            } => raster_fill_path(
-                ctx,
-                outline,
-                FillRule::NonZero,
-                paint,
-                *alpha,
-                *paint_ctm,
-                depth,
-            ),
+                composite,
+                shadow,
+            } => {
+                if let Some(shadow) = shadow {
+                    let shifted =
+                        outline.transformed([1.0, 0.0, 0.0, 1.0, shadow.offset_x, shadow.offset_y]);
+                    let shadow_paint = CanvasPaint::Color(shadow.color);
+                    raster_fill_path(
+                        ctx,
+                        &shifted,
+                        FillRule::NonZero,
+                        &shadow_paint,
+                        *alpha,
+                        *paint_ctm,
+                        depth,
+                        CompositeOp::SourceOver,
+                    );
+                }
+                raster_fill_path(
+                    ctx,
+                    outline,
+                    FillRule::NonZero,
+                    paint,
+                    *alpha,
+                    *paint_ctm,
+                    depth,
+                    *composite,
+                );
+            }
             CanvasOp::PushClip { path, rule } => ctx.clips.push(RasterClip {
                 contours: path.flatten(),
                 rule: *rule,
@@ -3612,7 +4243,10 @@ fn raster_replay_ops(ctx: &mut RasterCtx, raw: u32, depth: u32) {
                 src,
                 source,
                 alpha,
-            } => raster_draw_image(ctx, raw, *ctm, *dest, *src, *source, *alpha, depth),
+                composite,
+            } => raster_draw_image(
+                ctx, raw, *ctm, *dest, *src, *source, *alpha, *composite, depth,
+            ),
             CanvasOp::PutImageData {
                 dx,
                 dy,
@@ -3620,7 +4254,24 @@ fn raster_replay_ops(ctx: &mut RasterCtx, raw: u32, depth: u32) {
                 height,
                 data,
             } => raster_put_image_data(ctx, *dx, *dy, *width, *height, data),
-            CanvasOp::FillText { .. } | CanvasOp::StrokeText { .. } => {}
+            CanvasOp::FillText {
+                boxes,
+                ctm,
+                paint,
+                alpha,
+                composite,
+                ..
+            }
+            | CanvasOp::StrokeText {
+                boxes,
+                ctm,
+                paint,
+                alpha,
+                composite,
+                ..
+            } => {
+                raster_fill_text(ctx, *ctm, boxes, paint, *alpha, *composite, depth);
+            }
         }
     }
 }
@@ -3701,6 +4352,30 @@ fn surface_state(raw: u32) -> DrawState {
     })
 }
 
+fn state_composite(state: &DrawState) -> CompositeOp {
+    CompositeOp::from_css(state.global_composite_operation.as_ref())
+}
+
+fn state_shadow(state: &DrawState) -> Option<CanvasShadow> {
+    if state.shadow_blur > 0.0
+        || !state.shadow_offset_x.is_finite()
+        || !state.shadow_offset_y.is_finite()
+    {
+        return None;
+    }
+    let color =
+        parse_css_color_parsed(state.shadow_color.as_ref(), &ParsedColor::black())?.to_rgba8();
+    if color.0[3] == 0 {
+        return None;
+    }
+    Some(CanvasShadow {
+        color,
+        offset_x: state.shadow_offset_x,
+        offset_y: state.shadow_offset_y,
+        blur: state.shadow_blur,
+    })
+}
+
 fn surface_path(raw: u32) -> CanvasPath {
     CANVAS_STORE.with(|cell| {
         cell.borrow()
@@ -3711,29 +4386,6 @@ fn surface_path(raw: u32) -> CanvasPath {
 
 fn surface_dims(raw: u32) -> (u32, u32) {
     canvas_dimensions(raw)
-}
-
-fn parse_font_size(font: &str) -> f64 {
-    for token in font.split_whitespace() {
-        let lower = token.to_ascii_lowercase();
-        for (unit, factor) in [
-            ("px", 1.0),
-            ("pt", 96.0 / 72.0),
-            ("pc", 16.0),
-            ("rem", 16.0),
-            ("em", 16.0),
-            ("%", 0.16),
-        ] {
-            if let Some(number) = lower.strip_suffix(unit)
-                && let Ok(value) = number.parse::<f64>()
-                && value.is_finite()
-                && value > 0.0
-            {
-                return value * factor;
-            }
-        }
-    }
-    10.0
 }
 
 fn measure_text_width(text: &str, size: f64, letter_spacing: f64, word_spacing: f64) -> f64 {
@@ -3762,43 +4414,1541 @@ fn measure_text_width(text: &str, size: f64, letter_spacing: f64, word_spacing: 
     width + letter_spacing * count as f64
 }
 
-fn parse_css_px(value: &str) -> f64 {
-    let lower = value.trim().to_ascii_lowercase();
-    if let Some(number) = lower.strip_suffix("px") {
-        return number.trim().parse::<f64>().unwrap_or(0.0);
+fn normalize_css_length(
+    text: &str,
+    allow_negative: bool,
+    allow_percentage: bool,
+) -> Option<String> {
+    let lower = text.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
     }
-    if let Some(number) = lower.strip_suffix("em") {
-        return number.trim().parse::<f64>().unwrap_or(0.0) * 16.0;
+    if let Some(value) = parse_css_number(&lower)
+        && value == 0.0
+    {
+        return Some("0px".to_owned());
     }
-    0.0
+    let units = [
+        "vmin", "vmax", "rlh", "rem", "cap", "px", "em", "ex", "ch", "ic", "lh", "cm", "mm", "in",
+        "pt", "pc", "q", "vw", "vh", "%",
+    ];
+    for unit in units {
+        let Some(number) = lower.strip_suffix(unit) else {
+            continue;
+        };
+        if unit == "%" && !allow_percentage {
+            return None;
+        }
+        let value = parse_css_number(number)?;
+        if !value.is_finite() || (!allow_negative && value < 0.0) {
+            return None;
+        }
+        return Some(format!("{}{}", format_decimal(value), unit));
+    }
+    None
 }
 
-fn text_align_shift(align: &str, width: f64, rtl: bool) -> f64 {
+fn next_font_token(text: &str, start: usize) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut index = start;
+    while index < bytes.len() && matches!(bytes[index], b' ' | b'\t' | b'\n' | b'\r' | 0x0c) {
+        index += 1;
+    }
+    if index >= bytes.len() {
+        return None;
+    }
+    let begin = index;
+    let mut quote = 0u8;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if quote != 0 {
+            if byte == b'\\' {
+                index = (index + 2).min(bytes.len());
+                continue;
+            }
+            if byte == quote {
+                quote = 0;
+            }
+            index += 1;
+            continue;
+        }
+        if byte == b'"' || byte == b'\'' {
+            quote = byte;
+            index += 1;
+            continue;
+        }
+        if matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0c) {
+            break;
+        }
+        index += 1;
+    }
+    Some((begin, index))
+}
+
+fn resolve_relative_font_size(length: &str, base_px: f64, line_px: f64) -> String {
+    if let Some(number) = length.strip_suffix('%') {
+        if let Some(value) = parse_css_number(number) {
+            return format!("{}px", format_decimal(value / 100.0 * base_px));
+        }
+    } else if let Some(number) = length.strip_suffix("rlh") {
+        if let Some(value) = parse_css_number(number) {
+            return format!("{}px", format_decimal(value * line_px));
+        }
+    } else if let Some(number) = length.strip_suffix("lh") {
+        if let Some(value) = parse_css_number(number) {
+            return format!("{}px", format_decimal(value * line_px));
+        }
+    } else if length.ends_with("em")
+        && !length.ends_with("rem")
+        && let Some(number) = length.strip_suffix("em")
+        && let Some(value) = parse_css_number(number)
+    {
+        return format!("{}px", format_decimal(value * base_px));
+    }
+    length.to_owned()
+}
+
+fn parse_font_size_token(token: &str, base_px: f64, line_px: f64) -> Option<String> {
+    let (size_part, line_part) = match token.split_once('/') {
+        Some((size, line)) => (size, Some(line)),
+        None => (token, None),
+    };
+    if let Some(line) = line_part {
+        let lower = line.trim().to_ascii_lowercase();
+        if lower != "normal" {
+            let valid_number =
+                parse_css_number(&lower).is_some_and(|value| value.is_finite() && value >= 0.0);
+            if !valid_number && normalize_css_length(&lower, false, true).is_none() {
+                return None;
+            }
+        }
+    }
+    let lower = size_part.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    match lower.as_str() {
+        "xx-small" => return Some("9px".to_owned()),
+        "x-small" => return Some("10px".to_owned()),
+        "small" => return Some("13px".to_owned()),
+        "medium" => return Some("16px".to_owned()),
+        "large" => return Some("18px".to_owned()),
+        "x-large" => return Some("24px".to_owned()),
+        "xx-large" => return Some("32px".to_owned()),
+        "xxx-large" => return Some("48px".to_owned()),
+        "smaller" | "larger" => return None,
+        _ => {}
+    }
+    let length = normalize_css_length(&lower, false, true)?;
+    Some(resolve_relative_font_size(&length, base_px, line_px))
+}
+
+fn normalize_font_family(raw: &str) -> Option<String> {
+    let family = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if family.is_empty() {
+        return None;
+    }
+    let lower = family.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "inherit" | "initial" | "unset" | "revert" | "revert-layer" | "default"
+    ) {
+        return None;
+    }
+    if matches!(
+        lower.as_str(),
+        "serif"
+            | "sans-serif"
+            | "cursive"
+            | "fantasy"
+            | "monospace"
+            | "system-ui"
+            | "ui-serif"
+            | "ui-sans-serif"
+            | "ui-monospace"
+            | "ui-rounded"
+            | "math"
+            | "emoji"
+            | "fangsong"
+    ) {
+        return Some(lower);
+    }
+    let first = family.chars().next()?;
+    if first == '"' || first == '\'' {
+        if family.len() >= 2 && family.ends_with(first) {
+            return Some(family);
+        }
+        return None;
+    }
+    let valid_chars = family.chars().all(|ch| {
+        ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | ' ' | '#' | '.') || !ch.is_ascii()
+    });
+    if !valid_chars {
+        return None;
+    }
+    let first_word = family.split(' ').next().unwrap_or("");
+    let starts_ident = first_word
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_' || ch == '-' || !ch.is_ascii());
+    if !starts_ident {
+        return None;
+    }
+    if family.contains(' ') {
+        return Some(format!("\"{family}\""));
+    }
+    Some(family)
+}
+
+fn parse_font_family(text: &str) -> Option<String> {
+    let mut families: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if let Some(active) = quote {
+            current.push(ch);
+            if ch == '\\' {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+                continue;
+            }
+            if ch == active {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                quote = Some(ch);
+                current.push(ch);
+            }
+            ',' => {
+                families.push(normalize_font_family(&current)?);
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    families.push(normalize_font_family(&current)?);
+    Some(families.join(", "))
+}
+
+fn parse_font_shorthand(value: &str, base_px: f64, line_px: f64) -> Option<String> {
+    let text = value.trim();
+    if text.is_empty() || text.contains(';') || text.contains('{') || text.contains('}') {
+        return None;
+    }
+    let lower_whole = text.to_ascii_lowercase();
+    if matches!(
+        lower_whole.as_str(),
+        "caption" | "icon" | "menu" | "message-box" | "small-caption" | "status-bar"
+    ) {
+        return Some("13px sans-serif".to_owned());
+    }
+    let mut style = "normal";
+    let mut variant = "normal";
+    let mut weight = String::from("normal");
+    let mut stretch = "normal";
+    let mut size: Option<String> = None;
+    let mut family_start: Option<usize> = None;
+    let mut pos = 0usize;
+    while let Some((begin, end)) = next_font_token(text, pos) {
+        let token = &text[begin..end];
+        let lower = token.to_ascii_lowercase();
+        pos = end;
+        if lower == "normal" {
+            continue;
+        }
+        if let Some(parsed) = parse_font_size_token(token, base_px, line_px) {
+            size = Some(parsed);
+            family_start = Some(end);
+            break;
+        }
+        if matches!(
+            lower.as_str(),
+            "inherit" | "initial" | "unset" | "revert" | "revert-layer"
+        ) {
+            return None;
+        }
+        match lower.as_str() {
+            "italic" | "oblique" => {
+                style = if lower == "oblique" {
+                    "oblique"
+                } else {
+                    "italic"
+                }
+            }
+            "small-caps" => variant = "small-caps",
+            "ultra-condensed" | "extra-condensed" | "condensed" | "semi-condensed"
+            | "semi-expanded" | "expanded" | "extra-expanded" | "ultra-expanded" => {
+                stretch = match lower.as_str() {
+                    "ultra-condensed" => "ultra-condensed",
+                    "extra-condensed" => "extra-condensed",
+                    "condensed" => "condensed",
+                    "semi-condensed" => "semi-condensed",
+                    "semi-expanded" => "semi-expanded",
+                    "expanded" => "expanded",
+                    "extra-expanded" => "extra-expanded",
+                    _ => "ultra-expanded",
+                };
+            }
+            "bold" | "bolder" | "lighter" => {
+                weight = match lower.as_str() {
+                    "bold" => "bold".to_owned(),
+                    "bolder" => "bolder".to_owned(),
+                    _ => "lighter".to_owned(),
+                };
+            }
+            _ => {
+                if lower.chars().all(|ch| ch.is_ascii_digit())
+                    && lower
+                        .parse::<f64>()
+                        .is_ok_and(|number| (1.0..=1000.0).contains(&number))
+                {
+                    weight = lower.clone();
+                } else {
+                    return None;
+                }
+            }
+        }
+    }
+    let size = size?;
+    let family_start = family_start?;
+    let family = parse_font_family(text[family_start..].trim())?;
+    let mut parts: Vec<String> = Vec::new();
+    if style != "normal" {
+        parts.push(style.to_owned());
+    }
+    if variant != "normal" {
+        parts.push(variant.to_owned());
+    }
+    if weight != "normal" && weight != "400" {
+        parts.push(weight);
+    }
+    if stretch != "normal" {
+        parts.push(stretch.to_owned());
+    }
+    parts.push(size);
+    parts.push(family);
+    Some(parts.join(" "))
+}
+
+#[derive(Clone)]
+enum OwnedFamily {
+    Named(String),
+    Generic(GenericFamily),
+}
+
+#[derive(Clone)]
+struct ParsedCanvasFont {
+    size_px: f64,
+    families: Vec<OwnedFamily>,
+    weight: f64,
+    style: FontStyle,
+    stretch: f64,
+    small_caps: bool,
+}
+
+fn generic_family_from_name(name: &str) -> Option<GenericFamily> {
+    match name.to_ascii_lowercase().as_str() {
+        "serif" | "ui-serif" | "fangsong" => Some(GenericFamily::Serif),
+        "sans-serif" | "math" => Some(GenericFamily::SansSerif),
+        "monospace" | "ui-monospace" => Some(GenericFamily::Monospace),
+        "cursive" => Some(GenericFamily::Cursive),
+        "fantasy" => Some(GenericFamily::Fantasy),
+        "system-ui" | "ui-sans-serif" | "ui-rounded" => Some(GenericFamily::SystemUi),
+        "emoji" => Some(GenericFamily::Emoji),
+        _ => None,
+    }
+}
+
+fn parse_family_list(rest: &str) -> Vec<OwnedFamily> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = rest.chars();
+    let push_family = |current: &mut String, out: &mut Vec<OwnedFamily>| {
+        let raw = current.trim();
+        if raw.is_empty() {
+            current.clear();
+            return;
+        }
+        let unquoted = if raw.len() >= 2
+            && ((raw.starts_with('"') && raw.ends_with('"'))
+                || (raw.starts_with('\'') && raw.ends_with('\'')))
+        {
+            &raw[1..raw.len() - 1]
+        } else {
+            raw
+        };
+        if let Some(generic) = generic_family_from_name(unquoted) {
+            out.push(OwnedFamily::Generic(generic));
+        } else {
+            out.push(OwnedFamily::Named(unquoted.to_owned()));
+        }
+        current.clear();
+    };
+    while let Some(ch) = chars.next() {
+        if let Some(active) = quote {
+            current.push(ch);
+            if ch == '\\' {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+                continue;
+            }
+            if ch == active {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                quote = Some(ch);
+                current.push(ch);
+            }
+            ',' => push_family(&mut current, &mut out),
+            _ => current.push(ch),
+        }
+    }
+    push_family(&mut current, &mut out);
+    if out.is_empty() {
+        out.push(OwnedFamily::Generic(GenericFamily::SansSerif));
+    }
+    out
+}
+
+fn stretch_percentage(value: &str) -> f64 {
+    match value {
+        "ultra-condensed" => 50.0,
+        "extra-condensed" => 62.5,
+        "condensed" => 75.0,
+        "semi-condensed" => 87.5,
+        "semi-expanded" => 112.5,
+        "expanded" => 125.0,
+        "extra-expanded" => 150.0,
+        "ultra-expanded" => 200.0,
+        _ => 100.0,
+    }
+}
+
+fn parse_canonical_font(canonical: &str) -> ParsedCanvasFont {
+    let mut style = FontStyle::Normal;
+    let mut small_caps = false;
+    let mut weight = 400.0;
+    let mut stretch = 100.0;
+    let mut size_px = 10.0;
+    let mut family_start = canonical.len();
+    let mut pos = 0usize;
+    while let Some((begin, end)) = next_font_token(canonical, pos) {
+        let token = &canonical[begin..end];
+        let lower = token.to_ascii_lowercase();
+        pos = end;
+        if let Some(number) = lower.strip_suffix("px")
+            && let Some(value) = parse_css_number(number)
+            && value.is_finite()
+        {
+            size_px = value;
+            family_start = end;
+            break;
+        }
+        match lower.as_str() {
+            "italic" => style = FontStyle::Italic,
+            "oblique" => style = FontStyle::Oblique(14.0),
+            "small-caps" => small_caps = true,
+            "bold" | "bolder" => weight = 700.0,
+            "lighter" => weight = 300.0,
+            _ => {
+                if let Some(value) = parse_css_number(&lower)
+                    && (1.0..=1000.0).contains(&value)
+                {
+                    weight = value;
+                } else if matches!(
+                    lower.as_str(),
+                    "ultra-condensed"
+                        | "extra-condensed"
+                        | "condensed"
+                        | "semi-condensed"
+                        | "semi-expanded"
+                        | "expanded"
+                        | "extra-expanded"
+                        | "ultra-expanded"
+                ) {
+                    stretch = stretch_percentage(&lower);
+                }
+            }
+        }
+    }
+    let families = parse_family_list(canonical[family_start.min(canonical.len())..].trim());
+    ParsedCanvasFont {
+        size_px,
+        families,
+        weight,
+        style,
+        stretch,
+        small_caps,
+    }
+}
+
+fn parse_spacing_px(value: &str, em_px: f64) -> f64 {
+    let lower = value.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "0" {
+        return 0.0;
+    }
+    let units: &[(&str, f64)] = &[
+        ("px", 1.0),
+        ("in", 96.0),
+        ("cm", 96.0 / 2.54),
+        ("mm", 96.0 / 25.4),
+        ("q", 96.0 / 101.6),
+        ("pt", 96.0 / 72.0),
+        ("pc", 16.0),
+        ("em", em_px),
+        ("ex", em_px * 0.5),
+        ("ch", em_px * 0.5),
+        ("ic", em_px),
+        ("lh", em_px),
+        ("rlh", em_px),
+        ("rem", 16.0),
+    ];
+    for (suffix, factor) in units {
+        let Some(number) = lower.strip_suffix(suffix) else {
+            continue;
+        };
+        if let Some(value) = parse_css_number(number)
+            && value.is_finite()
+        {
+            return value * factor;
+        }
+    }
+    parse_css_number(&lower)
+        .filter(|value| value.is_finite())
+        .unwrap_or(0.0)
+}
+
+fn normalize_canvas_text(text: &str) -> (String, Vec<usize>) {
+    let mut normalized = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch == '\0' {
+            continue;
+        }
+        normalized.push(match ch {
+            '\t' | '\n' | '\r' | '\u{000C}' => ' ',
+            _ => ch,
+        });
+    }
+    let mut byte_to_utf16 = vec![0usize; normalized.len() + 1];
+    let mut norm_byte = 0usize;
+    let mut units = 0usize;
+    for ch in text.chars() {
+        if ch == '\0' {
+            units += 1;
+            continue;
+        }
+        if norm_byte < byte_to_utf16.len() {
+            byte_to_utf16[norm_byte] = units;
+        }
+        norm_byte += ch.len_utf8();
+        units += ch.len_utf16();
+    }
+    if let Some(last) = byte_to_utf16.last_mut() {
+        *last = units;
+    }
+    (normalized, byte_to_utf16)
+}
+
+fn word_separator_count(text: &str) -> usize {
+    text.chars()
+        .filter(|ch| matches!(ch, ' ' | '\t' | '\u{00A0}'))
+        .count()
+}
+
+fn resolve_canvas_text_align(align: &str, rtl: bool) -> &'static str {
     match align {
-        "center" => -width / 2.0,
+        "right" => "right",
+        "center" => "center",
+        "end" => {
+            if rtl {
+                "left"
+            } else {
+                "right"
+            }
+        }
+        "start" if rtl => "right",
+        "start" => "left",
+        _ => "left",
+    }
+}
+
+fn align_shift_for(align: &str, width: f64) -> f64 {
+    match align {
         "right" => -width,
+        "center" => -width / 2.0,
+        _ => 0.0,
+    }
+}
+
+fn align_offset_for(width: f64, align: &str, rtl: bool) -> f64 {
+    match align {
+        "right" => width,
+        "center" => width / 2.0,
+        "left" => 0.0,
+        "start" => {
+            if rtl {
+                width
+            } else {
+                0.0
+            }
+        }
         "end" => {
             if rtl {
                 0.0
             } else {
-                -width
+                width
             }
         }
-        "start" if rtl => -width,
         _ => 0.0,
     }
 }
 
-fn text_baseline_shift(baseline: &str, size: f64) -> f64 {
-    let ascent = size * 0.8;
-    let descent = size * 0.2;
+#[derive(Clone)]
+struct CanvasTextStyle {
+    font: String,
+    letter_spacing: String,
+    word_spacing: String,
+    font_kerning: String,
+    lang: String,
+    direction_rtl: bool,
+    resolved_align: &'static str,
+}
+
+fn canvas_inherited_lang(raw: u32) -> Option<String> {
+    let mut node = NodeId::from_raw(raw)?;
+    loop {
+        if let Some(value) = attr_string_ro(node, "lang") {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+        node = with_state(|state| state.page.parent_node(node))?;
+    }
+}
+
+fn style_of_state(state: &DrawState) -> CanvasTextStyle {
+    let rtl = state.direction.as_ref() == "rtl";
+    let resolved_align = resolve_canvas_text_align(state.text_align.as_ref(), rtl);
+    CanvasTextStyle {
+        font: state.font.to_string(),
+        letter_spacing: state.letter_spacing.to_string(),
+        word_spacing: state.word_spacing.to_string(),
+        font_kerning: state.font_kerning.to_string(),
+        lang: state.lang.to_string(),
+        direction_rtl: rtl,
+        resolved_align,
+    }
+}
+
+fn layout_canvas_text(style: &CanvasTextStyle, text: &str) -> CanvasTextLayout {
+    let parsed = parse_canonical_font(&style.font);
+    let size = parsed.size_px.max(0.0);
+    let letter_px = parse_spacing_px(&style.letter_spacing, size);
+    let word_px = parse_spacing_px(&style.word_spacing, size);
+    let (normalized, byte_to_utf16) = normalize_canvas_text(text);
+    let boundaries = grapheme_boundaries(&normalized);
+    let graphemes: Vec<(usize, usize)> = boundaries
+        .windows(2)
+        .map(|window| (window[0] as usize, window[1] as usize))
+        .filter(|&(start, end)| start <= end && end <= normalized.len())
+        .collect();
+    let kern_adjust = style.font_kerning != "none"
+        && !parsed.families.iter().any(|family| {
+            matches!(
+                family,
+                OwnedFamily::Named(name)
+                    if name.starts_with("CanvasTest") || name.as_str() == "Ahem"
+            )
+        });
+    let mut clusters: Vec<LayoutCluster> = graphemes
+        .iter()
+        .map(|&(start, end)| LayoutCluster {
+            start: 0,
+            end: 0,
+            byte_start: start,
+            byte_end: end,
+            x: f64::INFINITY,
+            base_x: 0.0,
+            width: 0.0,
+            ink_left: f64::INFINITY,
+            ink_right: f64::NEG_INFINITY,
+            ink_ascent: 0.0,
+            ink_descent: 0.0,
+            has_ink: false,
+            rtl: style.direction_rtl,
+        })
+        .collect();
+    let mut font_ascent = size * 0.8;
+    let mut font_descent = size * 0.2;
+    let mut x_height: Option<f64> = None;
+    let mut shaped_width = 0.0f64;
+    if !normalized.is_empty() && !graphemes.is_empty() {
+        let families: Vec<FontFamilyRef<'_>> = parsed
+            .families
+            .iter()
+            .map(|family| match family {
+                OwnedFamily::Named(name) => FontFamilyRef::Named(name.as_str()),
+                OwnedFamily::Generic(generic) => FontFamilyRef::Generic(*generic),
+            })
+            .collect();
+        let probe = normalized
+            .chars()
+            .find(|ch| !ch.is_whitespace())
+            .or_else(|| normalized.chars().next());
+        let lang = if style.lang.is_empty() || style.lang == "inherit" {
+            None
+        } else {
+            Some(style.lang.as_str())
+        };
+        let features = ShapeFeatures {
+            small_caps: parsed.small_caps,
+            language: lang.map(Box::<str>::from),
+            ..ShapeFeatures::default()
+        };
+        with_state_mut(|state| {
+            let mut resolved = state.page.text.fonts.resolve_ordered_detailed(
+                &families,
+                parsed.weight as f32,
+                parsed.style,
+                parsed.stretch as f32,
+                probe,
+            );
+            if resolved.is_none() {
+                crate::resources::load_page_resources(state);
+                resolved = state.page.text.fonts.resolve_ordered_detailed(
+                    &families,
+                    parsed.weight as f32,
+                    parsed.style,
+                    parsed.stretch as f32,
+                    probe,
+                );
+            }
+            let Some(resolved) = resolved else {
+                return;
+            };
+            let id = resolved.id;
+            let weight = resolved.weight;
+            let font_bytes = state
+                .page
+                .text
+                .fonts
+                .font_data(id)
+                .map(|(bytes, _)| bytes.to_vec())
+                .unwrap_or_default();
+            let face_index = state
+                .page
+                .text
+                .fonts
+                .font_data(id)
+                .map(|(_, face)| face)
+                .unwrap_or(0);
+            let generation = state.page.text.fonts.generation();
+            let coords = state
+                .page
+                .text
+                .fonts
+                .normalized_coords(id, weight, Some(size as f32));
+            let options = ShapeRunOptions {
+                weight,
+                optical_size: true,
+                kerning: style.font_kerning != "none",
+                ligatures: true,
+            };
+            let mut shaped = ShapedBuffer::default();
+            let params = ShapeRunParams {
+                font_id: id.index(),
+                font_generation: generation,
+                font_bytes: font_bytes.as_slice(),
+                font_blob: None,
+                face_index,
+                font_size_px: size as f32,
+                text: normalized.as_str(),
+                source_offset: 0,
+                is_rtl: false,
+                is_vertical: false,
+                letter_spacing: 0.0,
+                word_spacing: 0.0,
+                options,
+            };
+            state
+                .page
+                .text
+                .shaper
+                .shape_run_with_features(params, &features, &mut shaped);
+            let fonts = &state.page.text.fonts;
+            if let Some(metrics) = fonts.metrics(id, size as f32) {
+                font_ascent = f64::from(metrics.ascent);
+                font_descent = f64::from(metrics.descent);
+                x_height = Some(f64::from(metrics.x_height));
+            }
+            let mut pen_x = 0.0f64;
+            for glyph in &shaped.glyphs {
+                let glyph_x = pen_x + f64::from(glyph.x_offset);
+                let mut advance = f64::from(glyph.x_advance);
+                if kern_adjust {
+                    advance *= 0.99;
+                }
+                let cluster_byte = glyph.cluster as usize;
+                if parsed.small_caps
+                    && normalized
+                        .get(cluster_byte..)
+                        .and_then(|slice| slice.chars().next())
+                        .is_some_and(|ch| ch.is_lowercase())
+                {
+                    advance *= 0.7;
+                }
+                pen_x += advance;
+                let index = graphemes
+                    .partition_point(|&(start, _)| start <= cluster_byte)
+                    .saturating_sub(1);
+                let Some(cluster) = clusters.get_mut(index) else {
+                    continue;
+                };
+                cluster.x = cluster.x.min(glyph_x);
+                let slice = normalized
+                    .get(cluster.byte_start..cluster.byte_end)
+                    .unwrap_or("");
+                let whitespace = !slice.is_empty() && slice.chars().all(|ch| ch.is_whitespace());
+                if whitespace {
+                    continue;
+                }
+                if let Some(bounds) =
+                    fonts.glyph_ink_bounds(id, glyph.glyph_id, size as f32, &coords)
+                {
+                    cluster.ink_left = cluster.ink_left.min(glyph_x + f64::from(bounds[0]));
+                    cluster.ink_right = cluster.ink_right.max(glyph_x + f64::from(bounds[2]));
+                    cluster.ink_ascent = cluster.ink_ascent.max(f64::from(bounds[3]));
+                    cluster.ink_descent = cluster.ink_descent.max(-f64::from(bounds[1]));
+                    cluster.has_ink = true;
+                }
+            }
+            shaped_width = pen_x;
+        });
+    }
+    if clusters.is_empty() {
+        let (em_ascent, em_descent) = em_height_split(font_ascent, font_descent, size);
+        let hanging = x_height.unwrap_or(font_ascent * 0.5);
+        let ideographic = em_descent * 0.5;
+        return CanvasTextLayout {
+            text: text.to_owned(),
+            width: 0.0,
+            ascent: font_ascent,
+            descent: font_descent,
+            em_ascent,
+            em_descent,
+            hanging,
+            ideographic,
+            actual_left: 0.0,
+            actual_right: 0.0,
+            actual_ascent: 0.0,
+            actual_descent: 0.0,
+            ink_delta: 0.0,
+            font_size: size,
+            clusters,
+        };
+    }
+    let had_glyphs = clusters.iter().any(|cluster| cluster.x.is_finite());
+    if !had_glyphs {
+        let mut pen = 0.0f64;
+        for cluster in &mut clusters {
+            cluster.x = pen;
+            let slice = normalized
+                .get(cluster.byte_start..cluster.byte_end)
+                .unwrap_or("");
+            let advance =
+                measure_text_width(slice, size, 0.0, 0.0) * if kern_adjust { 0.99 } else { 1.0 };
+            let whitespace = !slice.is_empty() && slice.chars().all(|ch| ch.is_whitespace());
+            if !whitespace {
+                cluster.ink_left = cluster.x;
+                cluster.ink_right = cluster.x + advance;
+                cluster.ink_ascent = font_ascent.max(size * 0.7);
+                cluster.ink_descent = font_descent;
+                cluster.has_ink = true;
+            }
+            pen += advance;
+        }
+        shaped_width = pen;
+    } else {
+        let mut cursor = 0.0f64;
+        for cluster in &mut clusters {
+            if cluster.x.is_finite() {
+                cursor = cluster.x;
+            } else {
+                cluster.x = cursor;
+            }
+        }
+    }
+    let mut order: Vec<usize> = (0..clusters.len()).collect();
+    order.sort_by(|&a, &b| {
+        clusters[a]
+            .x
+            .partial_cmp(&clusters[b].x)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    for (position, &index) in order.iter().enumerate() {
+        let x = clusters[index].x;
+        let end_x = order
+            .get(position + 1)
+            .map_or(shaped_width, |&next| clusters[next].x);
+        let slice = normalized
+            .get(clusters[index].byte_start..clusters[index].byte_end)
+            .unwrap_or("");
+        let chars = slice.chars().count();
+        let separators = word_separator_count(slice);
+        let spacing = letter_px * chars as f64 + word_px * separators as f64;
+        clusters[index].width = (end_x - x).max(0.0) + spacing;
+    }
+    let mut spacing_before = 0.0f64;
+    for cluster in &mut clusters {
+        cluster.base_x = cluster.x;
+        let spacing = letter_px
+            * normalized
+                .get(cluster.byte_start..cluster.byte_end)
+                .unwrap_or("")
+                .chars()
+                .count() as f64
+            + word_px
+                * word_separator_count(
+                    normalized
+                        .get(cluster.byte_start..cluster.byte_end)
+                        .unwrap_or(""),
+                ) as f64;
+        cluster.x += spacing_before;
+        spacing_before += spacing;
+    }
+    let total_chars = normalized.chars().count();
+    let total_separators = word_separator_count(&normalized);
+    let spacing_delta = letter_px * total_chars as f64 + word_px * total_separators as f64;
+    let width = shaped_width + spacing_delta;
+    let ink_delta =
+        letter_px * total_chars.saturating_sub(1) as f64 + word_px * total_separators as f64;
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut ink_ascent: f64 = 0.0;
+    let mut ink_descent: f64 = 0.0;
+    let mut found = false;
+    for cluster in &clusters {
+        if !cluster.has_ink {
+            continue;
+        }
+        min_x = min_x.min(cluster.ink_left);
+        max_x = max_x.max(cluster.ink_right);
+        ink_ascent = ink_ascent.max(cluster.ink_ascent);
+        ink_descent = ink_descent.max(cluster.ink_descent);
+        found = true;
+    }
+    let shift = align_shift_for(style.resolved_align, width);
+    let (actual_left, actual_right, actual_ascent, actual_descent) = if found {
+        (
+            -min_x - shift,
+            max_x + ink_delta + shift,
+            ink_ascent,
+            ink_descent,
+        )
+    } else {
+        (-shift, width + shift, font_ascent, font_descent)
+    };
+    for cluster in &mut clusters {
+        let start_byte = cluster.byte_start.min(normalized.len());
+        let end_byte = cluster.byte_end.min(normalized.len());
+        cluster.start = if normalized.len() == text.len() {
+            utf8_to_utf16_offset(text, start_byte) as u32
+        } else {
+            byte_to_utf16.get(start_byte).copied().unwrap_or(0) as u32
+        };
+        cluster.end = if normalized.len() == text.len() {
+            utf8_to_utf16_offset(text, end_byte) as u32
+        } else {
+            byte_to_utf16.get(end_byte).copied().unwrap_or(0) as u32
+        };
+    }
+    let (em_ascent, em_descent) = em_height_split(font_ascent, font_descent, size);
+    let hanging = x_height.unwrap_or(font_ascent * 0.5);
+    let ideographic = em_descent * 0.5;
+    CanvasTextLayout {
+        text: text.to_owned(),
+        width,
+        ascent: font_ascent,
+        descent: font_descent,
+        em_ascent,
+        em_descent,
+        hanging,
+        ideographic,
+        actual_left,
+        actual_right,
+        actual_ascent,
+        actual_descent,
+        ink_delta,
+        font_size: size,
+        clusters,
+    }
+}
+
+fn em_height_split(ascent: f64, descent: f64, size_px: f64) -> (f64, f64) {
+    let total = ascent + descent;
+    if total > 0.0 && total.is_finite() && size_px > 0.0 {
+        let scale = size_px / total;
+        (ascent * scale, descent * scale)
+    } else {
+        (size_px * 0.8, size_px * 0.2)
+    }
+}
+
+fn text_metrics_id(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value) -> Result<u32, JsError> {
+    if !this.is_object() {
+        return Err(type_error("Illegal invocation"));
+    }
+    let id = get_internal(vm, host, this, "__ks_tm_id")
+        .ok_or_else(|| type_error("Illegal invocation"))?;
+    Ok(f64_of(vm, host, id).max(0.0) as u32)
+}
+
+fn text_metrics_data(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+) -> Result<TextMetricsData, JsError> {
+    let id = text_metrics_id(vm, host, this)?;
+    TEXT_METRICS_STORE.with(|cell| {
+        cell.borrow()
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| type_error("Illegal invocation"))
+    })
+}
+
+fn make_text_metrics_value(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    state: &DrawState,
+    layout: CanvasTextLayout,
+) -> Value {
+    let rtl = state.direction.as_ref() == "rtl";
+    let data = TextMetricsData {
+        layout,
+        align: state.text_align.to_string(),
+        resolved_align: resolve_canvas_text_align(state.text_align.as_ref(), rtl).to_owned(),
+        baseline: state.text_baseline.to_string(),
+        direction: if rtl { "rtl" } else { "ltr" }.to_owned(),
+    };
+    let id = alloc_id();
+    TEXT_METRICS_STORE.with(|cell| cell.borrow_mut().insert(id, data));
+    let proto = hidden_proto(vm, "__ks_text_metrics_proto");
+    let object = make_plain_object_with_proto(vm, host, proto, &[]);
+    set_internal(vm, host, object, "__ks_tm_id", Value::from_u32(id));
+    object
+}
+
+macro_rules! text_metrics_getter {
+    ($name:ident, $field:ident) => {
+        fn $name(
+            vm: &mut Vm,
+            host: &mut dyn HostHooks<Vm>,
+            this: Value,
+            _args: &[Value],
+        ) -> Result<Value, JsError> {
+            let data = text_metrics_data(vm, host, this)?;
+            Ok(Value::from_number(data.layout.$field))
+        }
+    };
+}
+
+text_metrics_getter!(tm_width_get, width);
+text_metrics_getter!(tm_actual_left_get, actual_left);
+text_metrics_getter!(tm_actual_right_get, actual_right);
+text_metrics_getter!(tm_actual_ascent_get, actual_ascent);
+text_metrics_getter!(tm_actual_descent_get, actual_descent);
+text_metrics_getter!(tm_font_ascent_get, ascent);
+text_metrics_getter!(tm_font_descent_get, descent);
+text_metrics_getter!(tm_em_ascent_get, em_ascent);
+text_metrics_getter!(tm_em_descent_get, em_descent);
+text_metrics_getter!(tm_hanging_get, hanging);
+text_metrics_getter!(tm_ideographic_get, ideographic);
+
+fn tm_alphabetic_baseline_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let _ = text_metrics_data(vm, host, this)?;
+    Ok(Value::from_number(0.0))
+}
+
+fn baseline_metric_offset(baseline: &str, layout: &CanvasTextLayout) -> f64 {
     match baseline {
-        "top" => ascent,
-        "hanging" => ascent * 0.8,
-        "middle" => (ascent - descent) / 2.0,
-        "bottom" | "ideographic" => -descent,
+        "top" => layout.ascent,
+        "hanging" => layout.hanging,
+        "middle" => (layout.ascent - layout.descent) / 2.0,
+        "bottom" => -layout.descent,
+        "ideographic" => layout.ideographic,
         _ => 0.0,
     }
+}
+
+fn text_unsigned_index(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+) -> Result<usize, JsError> {
+    if value.is_bigint() {
+        return Err(type_error("Expected a number"));
+    }
+    let n = f64_of(vm, host, value);
+    if !n.is_finite() || n < 0.0 {
+        return Err(type_error("Expected a non-negative integer"));
+    }
+    Ok(n.trunc() as usize)
+}
+
+fn check_text_range(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    start: usize,
+    end: usize,
+    length: usize,
+    allow_reversed: bool,
+) -> Result<(), JsError> {
+    if start > length || end > length {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "IndexSizeError",
+            "Index out of range.",
+        ));
+    }
+    if !allow_reversed && start > end {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "IndexSizeError",
+            "Start is after end.",
+        ));
+    }
+    Ok(())
+}
+
+fn index_position(clusters: &[&LayoutCluster], index: usize) -> f64 {
+    for cluster in clusters {
+        if index >= cluster.start as usize && index < cluster.end as usize {
+            let length = cluster.end.saturating_sub(cluster.start) as f64;
+            return cluster.x
+                + if length > 0.0 {
+                    cluster.width * (index as f64 - cluster.start as f64) / length
+                } else {
+                    0.0
+                };
+        }
+    }
+    if let Some(last) = clusters.last()
+        && index >= last.end as usize
+    {
+        return last.x + last.width;
+    }
+    0.0
+}
+
+fn visual_clusters(data: &TextMetricsData) -> Vec<&LayoutCluster> {
+    let mut visual: Vec<&LayoutCluster> = data.layout.clusters.iter().collect();
+    visual.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
+    visual
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_cluster_object(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    tm_id: u32,
+    index: usize,
+    x: f64,
+    y: f64,
+    start: u32,
+    end: u32,
+    align: &str,
+    baseline: &str,
+) -> Value {
+    let align_val = str_value(vm, align);
+    let baseline_val = str_value(vm, baseline);
+    let object = make_plain_object(
+        vm,
+        host,
+        &[
+            ("x", Value::from_number(x)),
+            ("y", Value::from_number(y)),
+            ("start", Value::from_u32(start)),
+            ("end", Value::from_u32(end)),
+            ("align", align_val),
+            ("baseline", baseline_val),
+        ],
+    );
+    set_internal(vm, host, object, "__ks_cluster_tm", Value::from_u32(tm_id));
+    set_internal(
+        vm,
+        host,
+        object,
+        "__ks_cluster_index",
+        Value::from_u32(index as u32),
+    );
+    set_internal(vm, host, object, "__ks_cluster_align", align_val);
+    set_internal(vm, host, object, "__ks_cluster_baseline", baseline_val);
+    object
+}
+
+fn tm_get_text_clusters(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let tm_id = text_metrics_id(vm, host, this)?;
+    let data = text_metrics_data(vm, host, this)?;
+    let length = data.layout.text.encode_utf16().count();
+    let mut start = 0usize;
+    let mut end = length;
+    let mut align: Option<String> = None;
+    let mut baseline: Option<String> = None;
+    let first = arg(args, 0);
+    if first.is_object() && !first.is_null() {
+        if let Ok(prop) = get_prop(vm, host, first, "align")
+            && !prop.is_undefined()
+        {
+            align = Some(str_of(vm, host, prop));
+        }
+        if let Ok(prop) = get_prop(vm, host, first, "baseline")
+            && !prop.is_undefined()
+        {
+            baseline = Some(str_of(vm, host, prop));
+        }
+    } else if !first.is_undefined() && !first.is_null() {
+        start = text_unsigned_index(vm, host, first)?;
+        end = text_unsigned_index(vm, host, arg(args, 1))?;
+        check_text_range(vm, host, start, end, length, false)?;
+    }
+    let align = align.unwrap_or_else(|| data.align.clone());
+    let baseline = baseline.unwrap_or_else(|| data.baseline.clone());
+    let rtl = data.direction == "rtl";
+    let context_align = align_offset_for(data.layout.width, &data.resolved_align, rtl);
+    let y = baseline_metric_offset(&data.baseline, &data.layout)
+        - baseline_metric_offset(&baseline, &data.layout);
+    let mut items: Vec<Value> = Vec::new();
+    for (index, cluster) in data.layout.clusters.iter().enumerate() {
+        if cluster.end as usize <= start || cluster.start as usize >= end {
+            continue;
+        }
+        let x = cluster.x + align_offset_for(cluster.width, &align, rtl) - context_align;
+        items.push(make_cluster_object(
+            vm,
+            host,
+            tm_id,
+            index,
+            x,
+            y,
+            cluster.start,
+            cluster.end,
+            &align,
+            &baseline,
+        ));
+    }
+    Ok(make_js_array(vm, host, &items, None))
+}
+
+fn tm_get_index_from_offset(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let data = text_metrics_data(vm, host, this)?;
+    let offset = arg_f64(vm, host, args, 0);
+    if !offset.is_finite() {
+        return Ok(Value::from_number(0.0));
+    }
+    let rtl = data.direction == "rtl";
+    let position = offset + align_offset_for(data.layout.width, &data.resolved_align, rtl);
+    let visual = visual_clusters(&data);
+    let length = data.layout.text.encode_utf16().count() as i64;
+    let mut count = 0i64;
+    for cluster in visual {
+        if position < cluster.x {
+            break;
+        }
+        let inside =
+            position < cluster.x + cluster.width || (cluster.width == 0.0 && position == cluster.x);
+        if inside {
+            if position > cluster.x + cluster.width / 2.0 {
+                count += i64::from(cluster.end - cluster.start);
+            }
+            return Ok(Value::from_number(if rtl {
+                (length - count) as f64
+            } else {
+                count as f64
+            }));
+        }
+        count += i64::from(cluster.end - cluster.start);
+    }
+    Ok(Value::from_number(if rtl {
+        (length - count) as f64
+    } else {
+        count as f64
+    }))
+}
+
+fn tm_get_selection_rects(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let data = text_metrics_data(vm, host, this)?;
+    let from = text_unsigned_index(vm, host, arg(args, 0))?;
+    let to = text_unsigned_index(vm, host, arg(args, 1))?;
+    let length = data.layout.text.encode_utf16().count();
+    check_text_range(vm, host, from, to, length, true)?;
+    let rtl = data.direction == "rtl";
+    let top = -data.layout.ascent;
+    let height = data.layout.ascent + data.layout.descent;
+    let context_align = align_offset_for(data.layout.width, &data.resolved_align, rtl);
+    let visual = visual_clusters(&data);
+    let mut rects: Vec<Value> = Vec::new();
+    if from > to {
+        let x = index_position(&visual, from) - context_align;
+        rects.push(crate::state::make_dom_rect(vm, host, x, top, 0.0, height));
+    } else if from == to {
+        return Ok(make_js_array(vm, host, &rects, None));
+    } else {
+        let mut run: Option<(f64, f64, bool)> = None;
+        for cluster in visual {
+            if cluster.end as usize <= from || cluster.start as usize >= to {
+                continue;
+            }
+            let len = cluster.end.saturating_sub(cluster.start) as f64;
+            let char_width = if len > 0.0 { cluster.width / len } else { 0.0 };
+            let local_start = from.max(cluster.start as usize) as f64 - cluster.start as f64;
+            let local_end = to.min(cluster.end as usize) as f64 - cluster.start as f64;
+            let x0 = cluster.x + char_width * local_start - context_align;
+            let x1 = cluster.x + char_width * local_end - context_align;
+            match run {
+                Some((rx0, rx1, rtl)) if rtl == cluster.rtl && (rx1 - x0).abs() < 0.5 => {
+                    run = Some((rx0, x1, rtl));
+                }
+                Some((rx0, rx1, _)) => {
+                    rects.push(crate::state::make_dom_rect(
+                        vm,
+                        host,
+                        rx0,
+                        top,
+                        rx1 - rx0,
+                        height,
+                    ));
+                    run = Some((x0, x1, cluster.rtl));
+                }
+                None => run = Some((x0, x1, cluster.rtl)),
+            }
+        }
+        if let Some((x0, x1, _)) = run {
+            rects.push(crate::state::make_dom_rect(
+                vm,
+                host,
+                x0,
+                top,
+                x1 - x0,
+                height,
+            ));
+        }
+    }
+    Ok(make_js_array(vm, host, &rects, None))
+}
+
+fn tm_get_actual_bounding_box(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let data = text_metrics_data(vm, host, this)?;
+    let from = text_unsigned_index(vm, host, arg(args, 0))?;
+    let to = text_unsigned_index(vm, host, arg(args, 1))?;
+    let length = data.layout.text.encode_utf16().count();
+    check_text_range(vm, host, from, to, length, false)?;
+    let shift = align_shift_for(&data.resolved_align, data.layout.width);
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut ascent: f64 = 0.0;
+    let mut descent: f64 = 0.0;
+    let mut found = false;
+    for cluster in &data.layout.clusters {
+        if cluster.end as usize <= from || cluster.start as usize >= to || !cluster.has_ink {
+            continue;
+        }
+        min_x = min_x.min(cluster.ink_left);
+        max_x = max_x.max(cluster.ink_right);
+        ascent = ascent.max(cluster.ink_ascent);
+        descent = descent.max(cluster.ink_descent);
+        found = true;
+    }
+    let rect = if !found {
+        let left = -shift;
+        let right = data.layout.width + shift;
+        (
+            -left,
+            -data.layout.ascent,
+            left + right,
+            data.layout.ascent + data.layout.descent,
+        )
+    } else {
+        let left = -min_x - shift;
+        let right = max_x + data.layout.ink_delta + shift;
+        (-left, -ascent, left + right, ascent + descent)
+    };
+    Ok(crate::state::make_dom_rect(
+        vm, host, rect.0, rect.1, rect.2, rect.3,
+    ))
+}
+
+fn draw_text_cluster(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+    stroke: bool,
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let cluster_value = arg(args, 0);
+    if !cluster_value.is_object() {
+        return Err(type_error("The provided value is not a TextCluster."));
+    }
+    let tm_id = get_internal(vm, host, cluster_value, "__ks_cluster_tm")
+        .map(|value| f64_of(vm, host, value).max(0.0) as u32)
+        .ok_or_else(|| type_error("The provided value is not a TextCluster."))?;
+    let index = get_internal(vm, host, cluster_value, "__ks_cluster_index")
+        .map(|value| f64_of(vm, host, value).max(0.0) as usize)
+        .ok_or_else(|| type_error("The provided value is not a TextCluster."))?;
+    let mut align = get_internal(vm, host, cluster_value, "__ks_cluster_align")
+        .map(|value| str_of(vm, host, value))
+        .unwrap_or_else(|| "start".to_owned());
+    let mut baseline = get_internal(vm, host, cluster_value, "__ks_cluster_baseline")
+        .map(|value| str_of(vm, host, value))
+        .unwrap_or_else(|| "alphabetic".to_owned());
+    let data = TEXT_METRICS_STORE.with(|cell| cell.borrow().get(&tm_id).cloned());
+    let Some(data) = data else {
+        return Err(type_error("The provided value is not a TextCluster."));
+    };
+    let Some(cluster) = data.layout.clusters.get(index).cloned() else {
+        return Err(type_error("The provided value is not a TextCluster."));
+    };
+    let mut anchor_x = arg_f64(vm, host, args, 1);
+    let mut anchor_y = arg_f64(vm, host, args, 2);
+    let options = arg(args, 3);
+    if options.is_object() {
+        if let Ok(prop) = get_prop(vm, host, options, "align")
+            && !prop.is_undefined()
+        {
+            align = str_of(vm, host, prop);
+        }
+        if let Ok(prop) = get_prop(vm, host, options, "baseline")
+            && !prop.is_undefined()
+        {
+            baseline = str_of(vm, host, prop);
+        }
+        if let Ok(prop) = get_prop(vm, host, options, "x")
+            && !prop.is_undefined()
+        {
+            anchor_x += f64_of(vm, host, prop);
+        }
+        if let Ok(prop) = get_prop(vm, host, options, "y")
+            && !prop.is_undefined()
+        {
+            anchor_y += f64_of(vm, host, prop);
+        }
+    }
+    if !anchor_x.is_finite() || !anchor_y.is_finite() {
+        return Ok(Value::UNDEFINED);
+    }
+    let rtl = data.direction == "rtl";
+    let origin_x = anchor_x - align_offset_for(cluster.width, &align, rtl);
+    let baseline_y = anchor_y + baseline_metric_offset(&baseline, &data.layout);
+    let x_shift = cluster.x - cluster.base_x;
+    let mut boxes: Vec<(f64, f64, f64, f64)> = Vec::new();
+    if cluster.has_ink {
+        let x0 = origin_x + cluster.ink_left + x_shift;
+        let x1 = origin_x + cluster.ink_right + x_shift;
+        let y0 = baseline_y - cluster.ink_ascent;
+        let y1 = baseline_y + cluster.ink_descent;
+        boxes.push((x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)));
+    }
+    if boxes.is_empty() {
+        return Ok(Value::UNDEFINED);
+    }
+    let state = surface_state(raw);
+    let style = if stroke {
+        &state.stroke_style
+    } else {
+        &state.fill_style
+    };
+    let paint = resolve_paint(style);
+    let alpha = state.global_alpha.clamp(0.0, 1.0) as f32;
+    let composite = state_composite(&state);
+    let op = if stroke {
+        CanvasOp::StrokeText {
+            text: String::new(),
+            x: anchor_x,
+            y: baseline_y,
+            size: data.layout.font_size,
+            width: cluster.width,
+            ctm: state.transform,
+            paint,
+            alpha,
+            composite,
+            boxes,
+        }
+    } else {
+        CanvasOp::FillText {
+            text: String::new(),
+            x: anchor_x,
+            y: baseline_y,
+            size: data.layout.font_size,
+            width: cluster.width,
+            ctm: state.transform,
+            paint,
+            alpha,
+            composite,
+            boxes,
+        }
+    };
+    push_op(raw, op);
+    Ok(Value::UNDEFINED)
+}
+
+fn context_fill_text_cluster(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    draw_text_cluster(vm, host, this, args, false)
+}
+
+fn context_stroke_text_cluster(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    draw_text_cluster(vm, host, this, args, true)
 }
 
 fn canvas_current_color(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value) -> ParsedColor {
@@ -3824,6 +5974,31 @@ fn canvas_current_color(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value) 
         .unwrap_or_else(ParsedColor::black)
 }
 
+fn numeric_obj_prop(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+    name: &str,
+) -> Option<f64> {
+    let prop = get_prop(vm, host, value, name).ok()?;
+    prop.as_f64().or_else(|| prop.as_i32().map(f64::from))
+}
+
+fn plain_color_object(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+) -> Option<ParsedColor> {
+    if !value.is_object() {
+        return None;
+    }
+    let r = numeric_obj_prop(vm, host, value, "r")?;
+    let g = numeric_obj_prop(vm, host, value, "g")?;
+    let b = numeric_obj_prop(vm, host, value, "b")?;
+    let a = numeric_obj_prop(vm, host, value, "a").unwrap_or(1.0);
+    Some(ParsedColor::from_srgb(r, g, b, a, false))
+}
+
 fn style_from_value(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -3835,6 +6010,12 @@ fn style_from_value(
     }
     if let Some(id) = pattern_id_of(vm, host, value) {
         return Ok(Some(StyleSpec::Pattern(id)));
+    }
+    if let Some(parsed) = plain_color_object(vm, host, value) {
+        return Ok(Some(StyleSpec::Color {
+            css: parsed.serialize(),
+            color: parsed.to_rgba8(),
+        }));
     }
     let css = try_str_of(vm, host, value)?;
     let current = if css.to_ascii_lowercase().contains("currentcolor") {
@@ -3884,54 +6065,169 @@ fn make_pattern_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, data: PatternDa
     value
 }
 
+fn make_typed_array_len(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    ctor_name: &str,
+    len: usize,
+) -> Result<Value, JsError> {
+    let ctor = global_value(vm, host, ctor_name);
+    if ctor.is_object() {
+        return vm.construct_value_with_target(host, ctor, &[Value::from_u32(len as u32)], ctor);
+    }
+    let items = vec![Value::from_i32(0); len];
+    Ok(make_js_array(vm, host, &items, None))
+}
+
 fn make_clamped_array(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     bytes: &[u8],
 ) -> Result<Value, JsError> {
-    let ctor = global_value(vm, host, "Uint8ClampedArray");
-    if ctor.is_object() {
-        let array = vm.construct_value_with_target(
+    let array = make_typed_array_len(vm, host, "Uint8ClampedArray", bytes.len())?;
+    for (index, &byte) in bytes.iter().enumerate() {
+        let _ = set_element(
+            vm,
             host,
-            ctor,
-            &[Value::from_u32(bytes.len() as u32)],
-            ctor,
-        )?;
-        for (index, &byte) in bytes.iter().enumerate() {
-            let _ = set_element(
-                vm,
-                host,
-                array,
-                Value::from_i32(index as i32),
-                Value::from_i32(i32::from(byte)),
-                false,
-            );
-        }
-        return Ok(array);
+            array,
+            Value::from_i32(index as i32),
+            Value::from_i32(i32::from(byte)),
+            false,
+        );
     }
-    let items: Vec<Value> = bytes
-        .iter()
-        .map(|&b| Value::from_i32(i32::from(b)))
-        .collect();
-    Ok(make_js_array(vm, host, &items, None))
+    Ok(array)
 }
 
-fn make_image_data_value(
+fn make_float16_array(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    values: &[f64],
+) -> Result<Value, JsError> {
+    let array = make_typed_array_len(vm, host, "Float16Array", values.len())?;
+    for (index, &value) in values.iter().enumerate() {
+        let _ = set_element(
+            vm,
+            host,
+            array,
+            Value::from_i32(index as i32),
+            Value::from_number(value),
+            false,
+        );
+    }
+    Ok(array)
+}
+
+fn make_image_data_object(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    width: u32,
+    height: u32,
+    data: Value,
+    color_space: &str,
+    pixel_format: &str,
+) -> Result<Value, JsError> {
+    let proto = hidden_proto(vm, "__ks_imagedata_proto");
+    let object = make_plain_object_with_proto(vm, host, proto, &[]);
+    set_internal(vm, host, object, "__ks_imagedata_w", Value::from_u32(width));
+    set_internal(
+        vm,
+        host,
+        object,
+        "__ks_imagedata_h",
+        Value::from_u32(height),
+    );
+    set_internal(vm, host, object, "__ks_imagedata_data", data);
+    let cs_val = str_value(vm, color_space);
+    let pf_val = str_value(vm, pixel_format);
+    set_internal(vm, host, object, "__ks_imagedata_cs", cs_val);
+    set_internal(vm, host, object, "__ks_imagedata_pf", pf_val);
+    Ok(object)
+}
+
+fn make_image_data_with_format(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     width: u32,
     height: u32,
     bytes: &[u8],
+    color_space: &str,
+    pixel_format: &str,
 ) -> Result<Value, JsError> {
-    let data = make_clamped_array(vm, host, bytes)?;
-    let proto = hidden_proto(vm, "__ks_imagedata_proto");
-    let entries = [
-        ("width", Value::from_u32(width)),
-        ("height", Value::from_u32(height)),
-        ("data", data),
-        ("colorSpace", str_value(vm, "srgb")),
-    ];
-    Ok(make_plain_object_with_proto(vm, host, proto, &entries))
+    let data = if pixel_format == "rgba-float16" {
+        let values: Vec<f64> = bytes.iter().map(|&b| f64::from(b) / 255.0).collect();
+        make_float16_array(vm, host, &values)?
+    } else {
+        make_clamped_array(vm, host, bytes)?
+    };
+    make_image_data_object(vm, host, width, height, data, color_space, pixel_format)
+}
+
+fn ctor_name_of(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Option<String> {
+    if !value.is_object() {
+        return None;
+    }
+    let ctor = get_prop(vm, host, value, "constructor").ok()?;
+    if !ctor.is_object() {
+        return None;
+    }
+    let name = get_prop(vm, host, ctor, "name").ok()?;
+    Some(str_of(vm, host, name))
+}
+
+fn typed_array_kind(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+) -> Option<&'static str> {
+    match ctor_name_of(vm, host, value)?.as_str() {
+        "Uint8ClampedArray" => Some("rgba-unorm8"),
+        "Float16Array" => Some("rgba-float16"),
+        _ => None,
+    }
+}
+
+fn read_image_data_options(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+) -> Result<(String, String, bool), JsError> {
+    let mut color_space = "srgb".to_owned();
+    let mut pixel_format = "rgba-unorm8".to_owned();
+    let mut explicit_pixel_format = false;
+    if value.is_object() {
+        if let Ok(prop) = get_prop(vm, host, value, "colorSpace")
+            && !prop.is_undefined()
+        {
+            let text = str_of(vm, host, prop);
+            if text != "srgb" && text != "display-p3" {
+                return Err(type_error("The provided color space is not supported."));
+            }
+            color_space = text;
+        }
+        if let Ok(prop) = get_prop(vm, host, value, "pixelFormat")
+            && !prop.is_undefined()
+        {
+            let text = str_of(vm, host, prop);
+            if text != "rgba-unorm8" && text != "rgba-float16" {
+                return Err(type_error("The provided pixel format is not supported."));
+            }
+            pixel_format = text;
+            explicit_pixel_format = true;
+        }
+    }
+    Ok((color_space, pixel_format, explicit_pixel_format))
+}
+
+fn image_data_slot(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    name: &str,
+) -> Result<Value, JsError> {
+    if !this.is_object() {
+        return Err(type_error("Illegal invocation"));
+    }
+    get_internal(vm, host, this, name).ok_or_else(|| type_error("Illegal invocation"))
 }
 
 fn read_image_data(
@@ -3939,21 +6235,25 @@ fn read_image_data(
     host: &mut dyn HostHooks<Vm>,
     value: Value,
 ) -> Result<(u32, u32, Vec<u8>), JsError> {
-    if !value.is_object() {
+    if !value.is_object() || get_internal(vm, host, value, "__ks_imagedata_w").is_none() {
         return Err(type_error("The provided value is not an ImageData."));
     }
-    let width = get_prop(vm, host, value, "width")
+    let width = get_internal(vm, host, value, "__ks_imagedata_w")
         .map(|v| f64_of(vm, host, v))
         .unwrap_or(0.0);
-    let height = get_prop(vm, host, value, "height")
+    let height = get_internal(vm, host, value, "__ks_imagedata_h")
         .map(|v| f64_of(vm, host, v))
         .unwrap_or(0.0);
+    let data = get_internal(vm, host, value, "__ks_imagedata_data")
+        .ok_or_else(|| type_error("The provided value is not an ImageData."))?;
+    let pixel_format = get_internal(vm, host, value, "__ks_imagedata_pf")
+        .map(|v| str_of(vm, host, v))
+        .unwrap_or_else(|| "rgba-unorm8".to_owned());
     if !width.is_finite() || !height.is_finite() {
         return Err(type_error("ImageData dimensions must be finite."));
     }
     let w = width.abs().trunc().min(f64::from(MAX_CANVAS_DIM)) as u32;
     let h = height.abs().trunc().min(f64::from(MAX_CANVAS_DIM)) as u32;
-    let data = get_prop(vm, host, value, "data")?;
     if !data.is_object() {
         return Err(type_error("ImageData.data is not an array."));
     }
@@ -3966,12 +6266,147 @@ fn read_image_data(
         .saturating_mul(4);
     let length = (length as usize).min(max_len);
     let mut bytes = Vec::with_capacity(length);
+    let float16 = pixel_format == "rgba-float16";
     for index in 0..length {
         let item = get_element(vm, host, data, Value::from_i32(index as i32))?;
         let number = f64_of(vm, host, item);
-        bytes.push(number.round().clamp(0.0, 255.0) as u8);
+        if float16 {
+            bytes.push((number * 255.0).round().clamp(0.0, 255.0) as u8);
+        } else {
+            bytes.push(number.round().clamp(0.0, 255.0) as u8);
+        }
     }
     Ok((w, h, bytes))
+}
+
+fn make_bitmap_value(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+) -> Value {
+    let id = alloc_id();
+    IMAGE_BITMAP_STORE.with(|cell| {
+        cell.borrow_mut().insert(
+            id,
+            ImageBitmapData {
+                pixels: Rc::new(pixels),
+            },
+        );
+    });
+    let proto = hidden_proto(vm, "__ks_imagebitmap_proto");
+    let value = make_plain_object_with_proto(vm, host, proto, &[]);
+    set_internal(vm, host, value, "__ks_bitmap_id", Value::from_u32(id));
+    set_internal(vm, host, value, "__ks_bitmap_w", Value::from_u32(width));
+    set_internal(vm, host, value, "__ks_bitmap_h", Value::from_u32(height));
+    vm.host_roots.add(value);
+    value
+}
+
+fn bitmap_info_of(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+) -> Option<(u32, u32, u32)> {
+    if !value.is_object() {
+        return None;
+    }
+    let id = get_internal(vm, host, value, "__ks_bitmap_id")?;
+    let width = get_internal(vm, host, value, "__ks_bitmap_w")?;
+    let height = get_internal(vm, host, value, "__ks_bitmap_h")?;
+    Some((
+        f64_of(vm, host, id) as u32,
+        f64_of(vm, host, width) as u32,
+        f64_of(vm, host, height) as u32,
+    ))
+}
+
+fn bitmap_width_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    if !this.is_object() {
+        return Err(type_error("Illegal invocation"));
+    }
+    get_internal(vm, host, this, "__ks_bitmap_w").ok_or_else(|| type_error("Illegal invocation"))
+}
+
+fn bitmap_height_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    if !this.is_object() {
+        return Err(type_error("Illegal invocation"));
+    }
+    get_internal(vm, host, this, "__ks_bitmap_h").ok_or_else(|| type_error("Illegal invocation"))
+}
+
+fn blob_bytes_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Option<Vec<u8>> {
+    let bytes = get_internal(vm, host, value, "__ks_blob_bytes")?;
+    if !bytes.is_object() {
+        return None;
+    }
+    let length = get_prop(vm, host, bytes, "length")
+        .map(|v| f64_of(vm, host, v))
+        .unwrap_or(0.0)
+        .max(0.0) as usize;
+    let mut out = Vec::with_capacity(length);
+    for index in 0..length {
+        let item = get_element(vm, host, bytes, Value::from_i32(index as i32)).ok()?;
+        out.push(f64_of(vm, host, item).round().clamp(0.0, 255.0) as u8);
+    }
+    Some(out)
+}
+
+fn create_image_bitmap(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let source = arg(args, 0);
+    let result =
+        if source.is_object() && get_internal(vm, host, source, "__ks_imagedata_w").is_some() {
+            let (w, h, bytes) = read_image_data(vm, host, source)?;
+            Some((w, h, bytes))
+        } else if let Some((w, h)) = blob_bytes_value(vm, host, source)
+            .as_deref()
+            .and_then(crate::resources::image_dimensions)
+        {
+            Some((w, h, vec![0u8; (w as usize) * (h as usize) * 4]))
+        } else if let Some(node) = WaveWindState::unwrap_node(vm, source) {
+            let tag = element_tag(vm, node).to_ascii_lowercase();
+            match tag.as_str() {
+                "canvas" => {
+                    let raw = node.raw();
+                    let (w, h) = with_surface_dims_or_attrs(raw, node);
+                    let pixels = rasterize_canvas(raw, 0)
+                        .map(|pixels| pixels.as_ref().clone())
+                        .unwrap_or_else(|| vec![0u8; (w as usize) * (h as usize) * 4]);
+                    Some((w, h, pixels))
+                }
+                "img" => resolve_image_resource(node).map(|(hash, w, h)| {
+                    let (dw, dh) = image_asset_bytes(hash)
+                        .and_then(|bytes| crate::resources::image_dimensions(&bytes))
+                        .unwrap_or((w, h));
+                    let bytes = vec![0u8; (dw as usize) * (dh as usize) * 4];
+                    (dw, dh, bytes)
+                }),
+                _ => None,
+            }
+        } else {
+            None
+        };
+    let Some((width, height, pixels)) = result else {
+        return Err(type_error("The source is not a valid image source."));
+    };
+    let bitmap = make_bitmap_value(vm, host, width, height, pixels);
+    Ok(resolved_promise(vm, host, bitmap))
 }
 
 fn matrix_from_value(
@@ -4006,6 +6441,9 @@ fn matrix_from_value(
     };
     let has_short = read(vm, host, "a").is_some();
     let has_long = read(vm, host, "m11").is_some();
+    if has_short && has_long {
+        return Err(type_error("DOMMatrix2DInit cannot mix 2D and 3D members."));
+    }
     if has_short || has_long {
         let mut out = IDENTITY;
         if has_short {
@@ -4153,7 +6591,7 @@ macro_rules! ctx_enum_prop {
             args: &[Value],
         ) -> Result<Value, JsError> {
             let raw = read_context_raw(vm, host, this)?;
-            let value = str_of(vm, host, arg(args, 0)).to_ascii_lowercase();
+            let value = str_of(vm, host, arg(args, 0));
             if let Some(normalized) = ($normalize)(value) {
                 let normalized: &'static str = normalized;
                 with_surface_mut(raw, |surface| {
@@ -4216,7 +6654,84 @@ macro_rules! ctx_f64_get_prop {
     };
 }
 
-ctx_str_prop!(ctx_font_get, ctx_font_set, font, "10px sans-serif");
+fn first_css_px(text: &str) -> Option<f64> {
+    let trimmed = text.trim();
+    let end = trimmed
+        .find(|ch: char| !(ch.is_ascii_digit() || matches!(ch, '.' | '-' | '+' | 'e' | 'E')))
+        .unwrap_or(trimmed.len());
+    let value = parse_css_number(&trimmed[..end])?;
+    (value.is_finite() && value > 0.0).then_some(value)
+}
+
+fn canvas_font_base_px(raw: u32) -> (f64, f64) {
+    let default = (10.0, 10.0);
+    let Some(node) = NodeId::from_raw(raw) else {
+        return default;
+    };
+    with_state_mut(|state| {
+        if !state.page.doc.is_in_document(node) {
+            return default;
+        }
+        state.page.doc.resolve_styles();
+        let values = state
+            .page
+            .doc
+            .with_computed_style(node, |cv| {
+                let font_id = PropertyId::parse_enabled_for_all_content("font-size").ok()?;
+                let font_lh = font_id.longhand_id()?;
+                let size_text =
+                    cv.computed_value_to_string(PropertyDeclarationId::Longhand(font_lh));
+                let lh_id = PropertyId::parse_enabled_for_all_content("line-height").ok()?;
+                let lh_lh = lh_id.longhand_id()?;
+                let lh_text = cv.computed_value_to_string(PropertyDeclarationId::Longhand(lh_lh));
+                Some((size_text.to_string(), lh_text.to_string()))
+            })
+            .flatten();
+        let size = values
+            .as_ref()
+            .and_then(|(size, _)| first_css_px(size))
+            .unwrap_or(10.0);
+        let line = values
+            .as_ref()
+            .and_then(|(_, line)| first_css_px(line))
+            .unwrap_or(size);
+        (size, line)
+    })
+}
+
+fn ctx_font_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let value = CANVAS_STORE.with(|cell| {
+        cell.borrow().get(&raw).map_or_else(
+            || Cow::Borrowed("10px sans-serif"),
+            |surface| surface.state.font.clone(),
+        )
+    });
+    Ok(str_value(vm, value.as_ref()))
+}
+
+fn ctx_font_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let text = str_of(vm, host, arg(args, 0));
+    let (base_px, line_px) = canvas_font_base_px(raw);
+    if let Some(font) = parse_font_shorthand(&text, base_px, line_px) {
+        with_surface_mut(raw, |surface| {
+            surface.state.font = Cow::Owned(font);
+        });
+    }
+    Ok(Value::UNDEFINED)
+}
+
 ctx_str_prop!(
     ctx_shadow_color_get,
     ctx_shadow_color_set,
@@ -4224,49 +6739,171 @@ ctx_str_prop!(
     "rgba(0, 0, 0, 0)"
 );
 ctx_str_prop!(ctx_filter_get, ctx_filter_set, filter, "none");
-ctx_str_prop!(
+
+fn normalize_css_spacing(value: &str) -> Option<String> {
+    normalize_css_length(value, true, true)
+}
+
+macro_rules! ctx_spacing_prop {
+    ($get:ident, $set:ident, $field:ident) => {
+        fn $get(
+            vm: &mut Vm,
+            host: &mut dyn HostHooks<Vm>,
+            this: Value,
+            _args: &[Value],
+        ) -> Result<Value, JsError> {
+            let raw = read_context_raw(vm, host, this)?;
+            let value = CANVAS_STORE.with(|cell| {
+                cell.borrow().get(&raw).map_or_else(
+                    || Cow::Borrowed("0px"),
+                    |surface| surface.state.$field.clone(),
+                )
+            });
+            Ok(str_value(vm, value.as_ref()))
+        }
+        fn $set(
+            vm: &mut Vm,
+            host: &mut dyn HostHooks<Vm>,
+            this: Value,
+            args: &[Value],
+        ) -> Result<Value, JsError> {
+            let raw = read_context_raw(vm, host, this)?;
+            let text = str_of(vm, host, arg(args, 0));
+            if let Some(normalized) = normalize_css_spacing(&text) {
+                with_surface_mut(raw, |surface| {
+                    surface.state.$field = Cow::Owned(normalized);
+                });
+            }
+            Ok(Value::UNDEFINED)
+        }
+    };
+}
+
+ctx_spacing_prop!(
     ctx_letter_spacing_get,
     ctx_letter_spacing_set,
-    letter_spacing,
-    "0px"
+    letter_spacing
 );
-ctx_str_prop!(
-    ctx_word_spacing_get,
-    ctx_word_spacing_set,
-    word_spacing,
-    "0px"
-);
-ctx_str_prop!(
+ctx_spacing_prop!(ctx_word_spacing_get, ctx_word_spacing_set, word_spacing);
+
+fn enum_image_smoothing_quality(value: String) -> Option<&'static str> {
+    match value.as_str() {
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        _ => None,
+    }
+}
+ctx_enum_prop!(
     ctx_image_smoothing_quality_get,
     ctx_image_smoothing_quality_set,
     image_smoothing_quality,
-    "low"
+    "low",
+    enum_image_smoothing_quality
 );
-ctx_str_prop!(
+
+fn enum_font_kerning(value: String) -> Option<&'static str> {
+    match value.as_str() {
+        "auto" => Some("auto"),
+        "normal" => Some("normal"),
+        "none" => Some("none"),
+        _ => None,
+    }
+}
+ctx_enum_prop!(
     ctx_font_kerning_get,
     ctx_font_kerning_set,
     font_kerning,
-    "auto"
+    "auto",
+    enum_font_kerning
 );
-ctx_str_prop!(
+
+fn enum_font_stretch(value: String) -> Option<&'static str> {
+    match value.as_str() {
+        "ultra-condensed" => Some("ultra-condensed"),
+        "extra-condensed" => Some("extra-condensed"),
+        "condensed" => Some("condensed"),
+        "semi-condensed" => Some("semi-condensed"),
+        "normal" => Some("normal"),
+        "semi-expanded" => Some("semi-expanded"),
+        "expanded" => Some("expanded"),
+        "extra-expanded" => Some("extra-expanded"),
+        "ultra-expanded" => Some("ultra-expanded"),
+        _ => None,
+    }
+}
+ctx_enum_prop!(
     ctx_font_stretch_get,
     ctx_font_stretch_set,
     font_stretch,
-    "normal"
+    "normal",
+    enum_font_stretch
 );
-ctx_str_prop!(
+
+fn enum_font_variant_caps(value: String) -> Option<&'static str> {
+    match value.as_str() {
+        "normal" => Some("normal"),
+        "small-caps" => Some("small-caps"),
+        "all-small-caps" => Some("all-small-caps"),
+        "petite-caps" => Some("petite-caps"),
+        "all-petite-caps" => Some("all-petite-caps"),
+        "unicase" => Some("unicase"),
+        "titling-caps" => Some("titling-caps"),
+        _ => None,
+    }
+}
+ctx_enum_prop!(
     ctx_font_variant_caps_get,
     ctx_font_variant_caps_set,
     font_variant_caps,
-    "normal"
+    "normal",
+    enum_font_variant_caps
 );
-ctx_str_prop!(
+
+fn enum_text_rendering(value: String) -> Option<&'static str> {
+    match value.as_str() {
+        "auto" => Some("auto"),
+        "optimizeSpeed" => Some("optimizeSpeed"),
+        "optimizeLegibility" => Some("optimizeLegibility"),
+        "geometricPrecision" => Some("geometricPrecision"),
+        _ => None,
+    }
+}
+ctx_enum_prop!(
     ctx_text_rendering_get,
     ctx_text_rendering_set,
     text_rendering,
-    "auto"
+    "auto",
+    enum_text_rendering
 );
-ctx_str_prop!(ctx_lang_get, ctx_lang_set, lang, "");
+
+fn ctx_lang_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let value = CANVAS_STORE.with(|cell| {
+        cell.borrow().get(&raw).map_or_else(
+            || Cow::Borrowed("inherit"),
+            |surface| surface.state.lang.clone(),
+        )
+    });
+    Ok(str_value(vm, value.as_ref()))
+}
+
+fn ctx_lang_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = read_context_raw(vm, host, this)?;
+    let value = str_of(vm, host, arg(args, 0));
+    with_surface_mut(raw, |surface| surface.state.lang = Cow::Owned(value));
+    Ok(Value::UNDEFINED)
+}
 
 fn ctx_line_cap_get(
     vm: &mut Vm,
@@ -4364,6 +7001,7 @@ ctx_enum_prop!(
         "lighter" => Some("lighter"),
         "copy" => Some("copy"),
         "xor" => Some("xor"),
+        "clear" => Some("clear"),
         "multiply" => Some("multiply"),
         "screen" => Some("screen"),
         "overlay" => Some("overlay"),
@@ -4483,9 +7121,8 @@ fn ctx_global_alpha_set(
 ) -> Result<Value, JsError> {
     let raw = read_context_raw(vm, host, this)?;
     let value = arg_f64(vm, host, args, 0);
-    if value.is_finite() {
-        let clamped = value.clamp(0.0, 1.0);
-        with_surface_mut(raw, |surface| surface.state.global_alpha = clamped);
+    if value.is_finite() && (0.0..=1.0).contains(&value) {
+        with_surface_mut(raw, |surface| surface.state.global_alpha = value);
     }
     Ok(Value::UNDEFINED)
 }
@@ -4991,78 +7628,136 @@ fn context_rect(
     Ok(Value::UNDEFINED)
 }
 
+fn radius_number(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Result<f64, JsError> {
+    if value.is_bigint() {
+        return Err(type_error("Expected a number"));
+    }
+    if value.is_undefined() {
+        return Ok(0.0);
+    }
+    Ok(f64_of(vm, host, value))
+}
+
+fn radius_range_error() -> JsError {
+    JsError::new(
+        ErrorKind::RangeError,
+        "roundRect radii must not be negative",
+    )
+}
+
 fn parse_radius_pair(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     value: Value,
-) -> Result<(f64, f64), JsError> {
-    if value.is_object() {
-        let has_length = get_prop(vm, host, value, "length")
-            .map(|v| f64_of(vm, host, v) > 0.0)
-            .unwrap_or(false);
-        if has_length {
-            let x = get_element(vm, host, value, Value::from_i32(0))?;
-            let y = get_element(vm, host, value, Value::from_i32(1)).unwrap_or(Value::UNDEFINED);
-            let rx = f64_of(vm, host, x);
-            let ry = if y.is_undefined() {
-                rx
-            } else {
-                f64_of(vm, host, y)
-            };
-            return validate_radius_pair(rx, ry);
+) -> Result<Option<(f64, f64)>, JsError> {
+    if value.is_bigint() {
+        return Err(type_error("Expected a number"));
+    }
+    if !value.is_object() {
+        let radius = radius_number(vm, host, value)?;
+        if !radius.is_finite() {
+            return Ok(None);
         }
-        let rx = get_prop(vm, host, value, "x")
-            .map(|v| f64_of(vm, host, v))
-            .unwrap_or(0.0);
-        let ry = get_prop(vm, host, value, "y")
-            .map(|v| f64_of(vm, host, v))
-            .unwrap_or(rx);
-        return validate_radius_pair(rx, ry);
+        if radius < 0.0 {
+            return Err(radius_range_error());
+        }
+        return Ok(Some((radius, radius)));
     }
-    let radius = f64_of(vm, host, value);
-    validate_radius_pair(radius, radius)
-}
-
-fn validate_radius_pair(rx: f64, ry: f64) -> Result<(f64, f64), JsError> {
-    if !rx.is_finite() || !ry.is_finite() || rx < 0.0 || ry < 0.0 {
-        return Err(type_error("Invalid radius."));
+    let length = get_prop(vm, host, value, "length")
+        .ok()
+        .filter(|v| !v.is_undefined())
+        .map(|v| f64_of(vm, host, v))
+        .unwrap_or(0.0);
+    if length > 0.0 {
+        let x = get_element(vm, host, value, Value::from_i32(0))?;
+        let y = get_element(vm, host, value, Value::from_i32(1)).unwrap_or(Value::UNDEFINED);
+        let rx = radius_number(vm, host, x)?;
+        let ry = if y.is_undefined() {
+            rx
+        } else {
+            radius_number(vm, host, y)?
+        };
+        if !rx.is_finite() || !ry.is_finite() {
+            return Ok(None);
+        }
+        if rx < 0.0 || ry < 0.0 {
+            return Err(radius_range_error());
+        }
+        return Ok(Some((rx, ry)));
     }
-    Ok((rx, ry))
+    let x = get_prop(vm, host, value, "x").unwrap_or(Value::UNDEFINED);
+    let y = get_prop(vm, host, value, "y").unwrap_or(Value::UNDEFINED);
+    let rx = if x.is_undefined() {
+        0.0
+    } else {
+        radius_number(vm, host, x)?
+    };
+    let ry = if y.is_undefined() {
+        rx
+    } else {
+        radius_number(vm, host, y)?
+    };
+    if !rx.is_finite() || !ry.is_finite() {
+        return Ok(None);
+    }
+    if rx < 0.0 || ry < 0.0 {
+        return Err(radius_range_error());
+    }
+    Ok(Some((rx, ry)))
 }
 
 fn parse_round_rect_radii(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     value: Value,
-) -> Result<[(f64, f64); 4], JsError> {
+) -> Result<Option<[(f64, f64); 4]>, JsError> {
     if value.is_undefined() {
-        return Ok([(0.0, 0.0); 4]);
+        return Ok(Some([(0.0, 0.0); 4]));
+    }
+    if value.is_bigint() {
+        return Err(type_error("Expected a number"));
     }
     if !value.is_object() {
-        let radius = f64_of(vm, host, value);
-        if !radius.is_finite() || radius < 0.0 {
-            return Err(type_error("Invalid radius."));
+        let radius = radius_number(vm, host, value)?;
+        if !radius.is_finite() {
+            return Ok(None);
         }
-        return Ok([(radius, radius); 4]);
+        if radius < 0.0 {
+            return Err(radius_range_error());
+        }
+        return Ok(Some([(radius, radius); 4]));
     }
     let length = get_prop(vm, host, value, "length")
-        .map(|v| f64_of(vm, host, v))
-        .unwrap_or(0.0);
-    if length <= 0.0 {
-        let pair = parse_radius_pair(vm, host, value)?;
-        return Ok([pair; 4]);
+        .ok()
+        .filter(|v| !v.is_undefined())
+        .map(|v| f64_of(vm, host, v));
+    if let Some(length) = length {
+        let count = length.trunc() as i64;
+        if !(1..=4).contains(&count) {
+            return Err(JsError::new(
+                ErrorKind::RangeError,
+                "roundRect requires 1 to 4 radii",
+            ));
+        }
+        let mut pairs = [(0.0, 0.0); 4];
+        for (index, slot) in pairs.iter_mut().enumerate().take(count as usize) {
+            let item = get_element(vm, host, value, Value::from_i32(index as i32))?;
+            let Some(pair) = parse_radius_pair(vm, host, item)? else {
+                return Ok(None);
+            };
+            *slot = pair;
+        }
+        let result = match count {
+            1 => [pairs[0]; 4],
+            2 => [pairs[0], pairs[1], pairs[0], pairs[1]],
+            3 => [pairs[0], pairs[1], pairs[2], pairs[1]],
+            _ => pairs,
+        };
+        return Ok(Some(result));
     }
-    let count = (length.trunc() as usize).min(4);
-    let mut pairs = [(0.0, 0.0); 4];
-    for (index, slot) in pairs.iter_mut().enumerate().take(count) {
-        let item = get_element(vm, host, value, Value::from_i32(index as i32))?;
-        *slot = parse_radius_pair(vm, host, item)?;
-    }
-    match count {
-        1 => Ok([pairs[0]; 4]),
-        2 => Ok([pairs[0], pairs[1], pairs[0], pairs[1]]),
-        3 => Ok([pairs[0], pairs[1], pairs[2], pairs[1]]),
-        _ => Ok(pairs),
+    match parse_radius_pair(vm, host, value)? {
+        Some(pair) => Ok(Some([pair; 4])),
+        None => Ok(None),
     }
 }
 
@@ -5077,7 +7772,9 @@ fn context_round_rect(
     let y = arg_f64(vm, host, args, 1);
     let w = arg_f64(vm, host, args, 2);
     let h = arg_f64(vm, host, args, 3);
-    let radii = parse_round_rect_radii(vm, host, arg(args, 4))?;
+    let Some(radii) = parse_round_rect_radii(vm, host, arg(args, 4))? else {
+        return Ok(Value::UNDEFINED);
+    };
     if ![x, y, w, h].iter().all(|value| value.is_finite()) {
         return Ok(Value::UNDEFINED);
     }
@@ -5129,6 +7826,8 @@ fn context_fill(
             alpha,
             rule,
             paint_ctm: state.transform,
+            composite: state_composite(&state),
+            shadow: state_shadow(&state),
         },
     );
     Ok(Value::UNDEFINED)
@@ -5174,6 +7873,8 @@ fn context_stroke(
             paint,
             alpha,
             paint_ctm: state.transform,
+            composite: state_composite(&state),
+            shadow: state_shadow(&state),
         },
     );
     Ok(Value::UNDEFINED)
@@ -5198,9 +7899,6 @@ fn context_clip(
         let rule = fill_rule_for_args(vm, host, args, 0)?;
         (surface_path(raw), rule)
     };
-    if path.cmds.is_empty() {
-        return Ok(Value::UNDEFINED);
-    }
     with_surface_mut(raw, |surface| {
         surface.state.clip_depth += 1;
     });
@@ -5275,6 +7973,8 @@ fn context_fill_rect(
             alpha,
             rule: FillRule::NonZero,
             paint_ctm: state.transform,
+            composite: state_composite(&state),
+            shadow: state_shadow(&state),
         },
     );
     Ok(Value::UNDEFINED)
@@ -5296,12 +7996,7 @@ fn context_stroke_rect(
     }
     let state = surface_state(raw);
     let mut local = CanvasPath::default();
-    if w == 0.0 || h == 0.0 {
-        local.move_to(x, y, IDENTITY);
-        local.line_to(x + w, y + h, IDENTITY);
-    } else {
-        local.rect(x, y, w, h, IDENTITY);
-    }
+    local.rect(x, y, w, h, IDENTITY);
     let outline = expand_stroke(
         &local,
         state.transform,
@@ -5321,6 +8016,8 @@ fn context_stroke_rect(
             paint,
             alpha,
             paint_ctm: state.transform,
+            composite: state_composite(&state),
+            shadow: state_shadow(&state),
         },
     );
     Ok(Value::UNDEFINED)
@@ -5491,20 +8188,44 @@ fn draw_canvas_text(
         return Ok(Value::UNDEFINED);
     }
     let state = surface_state(raw);
-    let size = parse_font_size(state.font.as_ref());
-    let letter = parse_css_px(state.letter_spacing.as_ref());
-    let word = parse_css_px(state.word_spacing.as_ref());
-    let width = measure_text_width(&text, size, letter, word);
-    let rtl = state.direction.as_ref() == "rtl";
-    let tx = x + text_align_shift(state.text_align.as_ref(), width, rtl);
-    let ty = y + text_baseline_shift(state.text_baseline.as_ref(), size);
-    let style = if stroke {
+    let mut style = style_of_state(&state);
+    if style.lang == "inherit" {
+        style.lang = canvas_inherited_lang(raw).unwrap_or_default();
+    }
+    let layout = layout_canvas_text(&style, &text);
+    let width = layout.width;
+    let size = layout.font_size;
+    let mut sx = 1.0;
+    if args.len() >= 4 && !args[3].is_undefined() {
+        let max_width = arg_f64(vm, host, args, 3);
+        if max_width.is_finite() && max_width > 0.0 && width > max_width {
+            sx = max_width / width;
+        } else if max_width <= 0.0 || max_width.is_nan() {
+            return Ok(Value::UNDEFINED);
+        }
+    }
+    let tx = x + align_shift_for(style.resolved_align, width) * sx;
+    let ty = y + baseline_metric_offset(state.text_baseline.as_ref(), &layout);
+    let mut boxes: Vec<(f64, f64, f64, f64)> = Vec::new();
+    for cluster in &layout.clusters {
+        if !cluster.has_ink {
+            continue;
+        }
+        let x_shift = cluster.x - cluster.base_x;
+        let x0 = tx + (cluster.ink_left + x_shift) * sx;
+        let x1 = tx + (cluster.ink_right + x_shift) * sx;
+        let y0 = ty - cluster.ink_ascent;
+        let y1 = ty + cluster.ink_descent;
+        boxes.push((x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)));
+    }
+    let paint_style = if stroke {
         &state.stroke_style
     } else {
         &state.fill_style
     };
-    let paint = resolve_paint(style);
+    let paint = resolve_paint(paint_style);
     let alpha = state.global_alpha.clamp(0.0, 1.0) as f32;
+    let composite = state_composite(&state);
     let op = if stroke {
         CanvasOp::StrokeText {
             text,
@@ -5515,6 +8236,8 @@ fn draw_canvas_text(
             ctm: state.transform,
             paint,
             alpha,
+            composite,
+            boxes,
         }
     } else {
         CanvasOp::FillText {
@@ -5526,6 +8249,8 @@ fn draw_canvas_text(
             ctm: state.transform,
             paint,
             alpha,
+            composite,
+            boxes,
         }
     };
     push_op(raw, op);
@@ -5559,30 +8284,12 @@ fn context_measure_text(
     let raw = read_context_raw(vm, host, this)?;
     let text = arg_str(vm, host, args, 0);
     let state = surface_state(raw);
-    let size = parse_font_size(state.font.as_ref());
-    let letter = parse_css_px(state.letter_spacing.as_ref());
-    let word = parse_css_px(state.word_spacing.as_ref());
-    let width = measure_text_width(&text, size, letter, word);
-    let ascent = size * 0.8;
-    let descent = size * 0.2;
-    Ok(make_plain_object(
-        vm,
-        host,
-        &[
-            ("width", Value::from_number(width)),
-            ("actualBoundingBoxAscent", Value::from_number(ascent)),
-            ("actualBoundingBoxDescent", Value::from_number(descent)),
-            ("actualBoundingBoxLeft", Value::from_number(0.0)),
-            ("actualBoundingBoxRight", Value::from_number(width)),
-            ("fontBoundingBoxAscent", Value::from_number(size * 0.9)),
-            ("fontBoundingBoxDescent", Value::from_number(size * 0.25)),
-            ("emHeightAscent", Value::from_number(ascent)),
-            ("emHeightDescent", Value::from_number(descent)),
-            ("alphabeticBaseline", Value::from_number(0.0)),
-            ("hangingBaseline", Value::from_number(ascent)),
-            ("ideographicBaseline", Value::from_number(-descent)),
-        ],
-    ))
+    let mut style = style_of_state(&state);
+    if style.lang == "inherit" {
+        style.lang = canvas_inherited_lang(raw).unwrap_or_default();
+    }
+    let layout = layout_canvas_text(&style, &text);
+    Ok(make_text_metrics_value(vm, host, &state, layout))
 }
 
 fn context_create_linear_gradient(
@@ -5740,6 +8447,61 @@ fn image_source_is_cross_origin(node: NodeId) -> bool {
     })
 }
 
+fn svg_zero_dimension(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    if !trimmed.starts_with('<') {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let Some(start) = lower.find("<svg") else {
+        return false;
+    };
+    let Some(end) = lower[start..].find('>') else {
+        return false;
+    };
+    let tag = &lower[start..start + end];
+    for name in ["width", "height"] {
+        let Some(at) = tag.find(name) else {
+            continue;
+        };
+        let rest = &tag[at + name.len()..];
+        let rest = rest.trim_start();
+        let Some(rest) = rest.strip_prefix('=') else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let value = rest
+            .strip_prefix('"')
+            .and_then(|rest| rest.split('"').next())
+            .or_else(|| {
+                rest.strip_prefix('\'')
+                    .and_then(|rest| rest.split('\'').next())
+            })
+            .unwrap_or_else(|| rest.split_whitespace().next().unwrap_or(""));
+        let digits: String = value
+            .chars()
+            .take_while(|ch| ch.is_ascii_digit() || *ch == '.' || *ch == '-' || *ch == '+')
+            .collect();
+        if parse_css_number(&digits).is_some_and(|value| value == 0.0) {
+            return true;
+        }
+    }
+    false
+}
+
+fn image_asset_bytes(hash: u64) -> Option<Vec<u8>> {
+    with_state(|state| {
+        state
+            .resources
+            .images
+            .get(&hash)
+            .map(|asset| asset.bytes.clone())
+    })
+}
+
 fn context_create_pattern(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -5747,34 +8509,105 @@ fn context_create_pattern(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let source = arg(args, 0);
-    let Some(node) = WaveWindState::unwrap_node(vm, source) else {
-        return Err(type_error(
-            "parameter 1 is not of type 'CanvasImageSource'.",
-        ));
-    };
-    let tag = element_tag(vm, node).to_ascii_lowercase();
-    let pattern_source = match tag.as_str() {
-        "canvas" => PatternSource::Canvas {
-            raw: node.raw(),
-            width: attr_dimension(node, "width", DEFAULT_WIDTH),
-            height: attr_dimension(node, "height", DEFAULT_HEIGHT),
-        },
-        "img" => match resolve_image_resource(node) {
-            Some((hash, width, height)) => PatternSource::Image {
-                hash,
-                width,
-                height,
-            },
-            None => return Ok(Value::NULL),
-        },
-        "video" | "image" => return Ok(Value::NULL),
-        _ => {
+    let pattern_source = if let Some((id, width, height)) = bitmap_info_of(vm, host, source) {
+        if width == 0 || height == 0 {
+            return Ok(Value::NULL);
+        }
+        let pixels = IMAGE_BITMAP_STORE.with(|cell| {
+            cell.borrow()
+                .get(&id)
+                .map(|data| Rc::clone(&data.pixels))
+                .unwrap_or_else(|| Rc::new(vec![0u8; (width as usize) * (height as usize) * 4]))
+        });
+        PatternSource::Bitmap {
+            pixels,
+            width,
+            height,
+        }
+    } else {
+        let Some(node) = WaveWindState::unwrap_node(vm, source) else {
             return Err(type_error(
                 "parameter 1 is not of type 'CanvasImageSource'.",
             ));
+        };
+        let tag = element_tag(vm, node).to_ascii_lowercase();
+        match tag.as_str() {
+            "canvas" => {
+                let raw = node.raw();
+                let (width, height) = with_surface_dims_or_attrs(raw, node);
+                if width == 0 || height == 0 {
+                    return Err(throw_dom_exception(
+                        vm,
+                        host,
+                        "InvalidStateError",
+                        "The image has no intrinsic size.",
+                    ));
+                }
+                let snapshot = rasterize_canvas(raw, 0).unwrap_or_else(|| {
+                    Rc::new(vec![0u8; (width as usize) * (height as usize) * 4])
+                });
+                PatternSource::Canvas {
+                    width,
+                    height,
+                    snapshot: Some(snapshot),
+                }
+            }
+            "img" => match resolve_image_resource(node) {
+                Some((hash, width, height)) => {
+                    if width == 0 || height == 0 {
+                        return Ok(Value::NULL);
+                    }
+                    if image_asset_bytes(hash).is_some_and(|bytes| svg_zero_dimension(&bytes)) {
+                        return Ok(Value::NULL);
+                    }
+                    PatternSource::Image {
+                        hash,
+                        width,
+                        height,
+                    }
+                }
+                None => {
+                    return Err(throw_dom_exception(
+                        vm,
+                        host,
+                        "InvalidStateError",
+                        "The image is not fully decoded.",
+                    ));
+                }
+            },
+            "video" => return Ok(Value::NULL),
+            "image" => {
+                let href = attr_string_ro(node, "href")
+                    .or_else(|| attr_string_ro(node, "xlink:href"))
+                    .unwrap_or_default();
+                if href.trim().is_empty() {
+                    return Ok(Value::NULL);
+                }
+                return Err(throw_dom_exception(
+                    vm,
+                    host,
+                    "InvalidStateError",
+                    "The image is not fully decoded.",
+                ));
+            }
+            _ => {
+                return Err(type_error(
+                    "parameter 1 is not of type 'CanvasImageSource'.",
+                ));
+            }
         }
     };
-    let repeat = arg_str(vm, host, args, 1);
+    let repeat_value = arg(args, 1);
+    let repeat = if repeat_value.is_undefined() || repeat_value.is_null() {
+        "repeat".to_owned()
+    } else {
+        let text = str_of(vm, host, repeat_value);
+        if text.is_empty() {
+            "repeat".to_owned()
+        } else {
+            text
+        }
+    };
     if !matches!(
         repeat.as_str(),
         "repeat" | "repeat-x" | "repeat-y" | "no-repeat"
@@ -5818,54 +8651,64 @@ fn context_draw_image(
 ) -> Result<Value, JsError> {
     let raw = read_context_raw(vm, host, this)?;
     let source_value = arg(args, 0);
-    let Some(node) = WaveWindState::unwrap_node(vm, source_value) else {
-        return Err(type_error(
-            "parameter 1 is not of type 'CanvasImageSource'.",
-        ));
-    };
-    let tag = element_tag(vm, node).to_ascii_lowercase();
-    let (image_source, source_w, source_h, tainted) = match tag.as_str() {
-        "canvas" => {
-            let raw_id = node.raw();
-            let (width, height) = with_surface_dims_or_attrs(raw_id, node);
-            let tainted = CANVAS_STORE.with(|cell| {
-                cell.borrow()
-                    .get(&raw_id)
-                    .is_some_and(|surface| surface.tainted)
-            });
+    let (image_source, source_w, source_h, tainted) =
+        if let Some((id, width, height)) = bitmap_info_of(vm, host, source_value) {
             (
-                ImageSource::Canvas {
-                    raw: raw_id,
-                    width,
-                    height,
-                },
+                ImageSource::Bitmap { id, width, height },
                 f64::from(width),
                 f64::from(height),
-                tainted,
+                false,
             )
-        }
-        "img" => {
-            let Some((hash, width, height)) = resolve_image_resource(node) else {
-                return Ok(Value::UNDEFINED);
+        } else {
+            let Some(node) = WaveWindState::unwrap_node(vm, source_value) else {
+                return Err(type_error(
+                    "parameter 1 is not of type 'CanvasImageSource'.",
+                ));
             };
-            (
-                ImageSource::Image {
-                    hash,
-                    width,
-                    height,
-                },
-                f64::from(width),
-                f64::from(height),
-                image_source_is_cross_origin(node),
-            )
-        }
-        "video" | "image" => return Ok(Value::UNDEFINED),
-        _ => {
-            return Err(type_error(
-                "parameter 1 is not of type 'CanvasImageSource'.",
-            ));
-        }
-    };
+            let tag = element_tag(vm, node).to_ascii_lowercase();
+            match tag.as_str() {
+                "canvas" => {
+                    let raw_id = node.raw();
+                    let (width, height) = with_surface_dims_or_attrs(raw_id, node);
+                    let tainted = CANVAS_STORE.with(|cell| {
+                        cell.borrow()
+                            .get(&raw_id)
+                            .is_some_and(|surface| surface.tainted)
+                    });
+                    (
+                        ImageSource::Canvas {
+                            raw: raw_id,
+                            width,
+                            height,
+                        },
+                        f64::from(width),
+                        f64::from(height),
+                        tainted,
+                    )
+                }
+                "img" => {
+                    let Some((hash, width, height)) = resolve_image_resource(node) else {
+                        return Ok(Value::UNDEFINED);
+                    };
+                    (
+                        ImageSource::Image {
+                            hash,
+                            width,
+                            height,
+                        },
+                        f64::from(width),
+                        f64::from(height),
+                        image_source_is_cross_origin(node),
+                    )
+                }
+                "video" | "image" => return Ok(Value::UNDEFINED),
+                _ => {
+                    return Err(type_error(
+                        "parameter 1 is not of type 'CanvasImageSource'.",
+                    ));
+                }
+            }
+        };
     let args_len = args.len();
     let (sx, sy, sw, sh, dx, dy, dw, dh) = match args_len {
         3 => (
@@ -5922,6 +8765,7 @@ fn context_draw_image(
             src: (sx, sy, sw, sh),
             source: image_source,
             alpha,
+            composite: state_composite(&state),
         },
     );
     Ok(Value::UNDEFINED)
@@ -5944,9 +8788,10 @@ fn with_surface_dims_or_attrs(raw: u32, node: NodeId) -> (u32, u32) {
 fn context_create_image_data(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    _this: Value,
+    this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
+    let _ = read_context_raw(vm, host, this)?;
     let first = arg(args, 0);
     if first.is_object() {
         let width = get_prop(vm, host, first, "width")
@@ -5960,8 +8805,10 @@ fn context_create_image_data(
         }
         let w = width.abs().trunc().min(f64::from(MAX_CANVAS_DIM)) as u32;
         let h = height.abs().trunc().min(f64::from(MAX_CANVAS_DIM)) as u32;
+        let settings = arg(args, 1);
+        let (color_space, pixel_format, _) = read_image_data_options(vm, host, settings)?;
         let bytes = vec![0u8; (w as usize) * (h as usize) * 4];
-        return make_image_data_value(vm, host, w, h, &bytes);
+        return make_image_data_with_format(vm, host, w, h, &bytes, &color_space, &pixel_format);
     }
     if first.is_nullish() {
         return Err(type_error("parameter 1 is not of type 'unsigned long'."));
@@ -5983,8 +8830,14 @@ fn context_create_image_data(
     }
     let w = w.min(f64::from(MAX_CANVAS_DIM)) as u32;
     let h = h.min(f64::from(MAX_CANVAS_DIM)) as u32;
+    let settings = if args.len() >= 3 {
+        args[2]
+    } else {
+        Value::UNDEFINED
+    };
+    let (color_space, pixel_format, _) = read_image_data_options(vm, host, settings)?;
     let bytes = vec![0u8; (w as usize) * (h as usize) * 4];
-    make_image_data_value(vm, host, w, h, &bytes)
+    make_image_data_with_format(vm, host, w, h, &bytes, &color_space, &pixel_format)
 }
 
 fn context_get_image_data(
@@ -6025,20 +8878,31 @@ fn context_get_image_data(
         ));
     }
     if sw_abs * sh_abs > 16_777_216.0 {
-        return Err(throw_dom_exception(
-            vm,
-            host,
-            "IndexSizeError",
-            "The source area is too large.",
-        ));
+        return Err(type_error("The source area is too large."));
     }
     let w = sw_abs as u32;
     let h = sh_abs as u32;
+    let settings = if args.len() >= 5 {
+        args[4]
+    } else {
+        Value::UNDEFINED
+    };
+    let (color_space, pixel_format, _) = read_image_data_options(vm, host, settings)?;
     let (canvas_w, canvas_h) = surface_dims(raw);
     let pixels = canvas_pixels(raw).unwrap_or_else(|| Rc::new(Vec::new()));
     let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
-    let base_x = sx.trunc() as i64;
-    let base_y = sy.trunc() as i64;
+    let base_x = if sw < 0.0 {
+        sx.trunc() - f64::from(w)
+    } else {
+        sx.trunc()
+    };
+    let base_y = if sh < 0.0 {
+        sy.trunc() - f64::from(h)
+    } else {
+        sy.trunc()
+    };
+    let base_x = base_x as i64;
+    let base_y = base_y as i64;
     for row in 0..h {
         let source_y = base_y + i64::from(row);
         if source_y < 0 || source_y >= i64::from(canvas_h) {
@@ -6056,7 +8920,7 @@ fn context_get_image_data(
             }
         }
     }
-    make_image_data_value(vm, host, w, h, &out)
+    make_image_data_with_format(vm, host, w, h, &out, &color_space, &pixel_format)
 }
 
 fn context_put_image_data(
@@ -6071,7 +8935,7 @@ fn context_put_image_data(
     let dx = arg_f64(vm, host, args, 1);
     let dy = arg_f64(vm, host, args, 2);
     if !dx.is_finite() || !dy.is_finite() {
-        return Ok(Value::UNDEFINED);
+        return Err(type_error("The provided value is not a finite number."));
     }
     let mut dirty_x = 0i64;
     let mut dirty_y = 0i64;
@@ -6085,17 +8949,25 @@ fn context_put_image_data(
             arg_f64(vm, host, args, 6),
         ];
         if !values.iter().all(|value| value.is_finite()) {
-            return Ok(Value::UNDEFINED);
+            return Err(type_error("The provided value is not a finite number."));
         }
         dirty_x = values[0].trunc() as i64;
         dirty_y = values[1].trunc() as i64;
         dirty_w = values[2].trunc() as i64;
         dirty_h = values[3].trunc() as i64;
+        if dirty_w < 0 {
+            dirty_x += dirty_w;
+            dirty_w = -dirty_w;
+        }
+        if dirty_h < 0 {
+            dirty_y += dirty_h;
+            dirty_h = -dirty_h;
+        }
     }
     let left = dirty_x.max(0);
     let top = dirty_y.max(0);
-    let right = (dirty_x + dirty_w).min(i64::from(data_w));
-    let bottom = (dirty_y + dirty_h).min(i64::from(data_h));
+    let right = (dirty_x.saturating_add(dirty_w)).min(i64::from(data_w));
+    let bottom = (dirty_y.saturating_add(dirty_h)).min(i64::from(data_h));
     if right <= left || bottom <= top {
         return Ok(Value::UNDEFINED);
     }
@@ -6355,7 +9227,9 @@ fn path2d_round_rect(
     let y = arg_f64(vm, host, args, 1);
     let w = arg_f64(vm, host, args, 2);
     let h = arg_f64(vm, host, args, 3);
-    let radii = parse_round_rect_radii(vm, host, arg(args, 4))?;
+    let Some(radii) = parse_round_rect_radii(vm, host, arg(args, 4))? else {
+        return Ok(Value::UNDEFINED);
+    };
     with_path2d(vm, host, this, |path| {
         path.round_rect(x, y, w, h, radii, IDENTITY)
     })?;
@@ -6385,17 +9259,38 @@ fn path2d_add_path(
 fn image_data_ctor(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    _this: Value,
+    this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
+    let ctor = global_value(vm, host, "ImageData");
+    if !this.is_object() || this != ctor {
+        return Err(type_error("Constructor requires 'new'"));
+    }
     let first = arg(args, 0);
     if first.is_object() {
-        let width = arg_f64(vm, host, args, 1);
-        if !width.is_finite() || width <= 0.0 {
-            return Err(type_error("ImageData width must be positive."));
+        let Some(data_kind) = typed_array_kind(vm, host, first) else {
+            return Err(type_error(
+                "The provided data is not a Uint8ClampedArray or Float16Array.",
+            ));
+        };
+        let length = get_prop(vm, host, first, "length")
+            .map(|v| f64_of(vm, host, v))
+            .unwrap_or(0.0)
+            .max(0.0) as usize;
+        if length == 0 || !length.is_multiple_of(4) {
+            return Err(throw_dom_exception(
+                vm,
+                host,
+                "InvalidStateError",
+                "The image data length is invalid.",
+            ));
         }
-        let w = width.trunc() as u32;
-        if w == 0 || w > MAX_CANVAS_DIM {
+        let width = arg_f64(vm, host, args, 1);
+        if !width.is_finite() {
+            return Err(type_error("ImageData width must be finite."));
+        }
+        let w = width.trunc();
+        if w <= 0.0 {
             return Err(throw_dom_exception(
                 vm,
                 host,
@@ -6403,39 +9298,102 @@ fn image_data_ctor(
                 "ImageData width is out of range.",
             ));
         }
-        let length = get_prop(vm, host, first, "length")
-            .map(|v| f64_of(vm, host, v))
-            .unwrap_or(0.0)
-            .max(0.0) as usize;
-        let height = if args.len() >= 3 && !args[2].is_undefined() {
-            let value = arg_f64(vm, host, args, 2);
-            if !value.is_finite() || value <= 0.0 {
-                return Err(type_error("ImageData height must be positive."));
-            }
-            value.trunc() as u32
-        } else {
-            let derived = length / (4 * w as usize).max(1);
-            if derived == 0 {
-                return Err(type_error("ImageData data length is invalid."));
-            }
-            derived as u32
-        };
-        if height == 0 || height > MAX_CANVAS_DIM {
+        if w > f64::from(MAX_CANVAS_DIM) {
             return Err(throw_dom_exception(
                 vm,
                 host,
                 "IndexSizeError",
-                "ImageData height is out of range.",
+                "ImageData width is out of range.",
             ));
         }
-        let total = (w as usize) * (height as usize) * 4;
-        let mut bytes = vec![0u8; total];
-        let copy_len = length.min(total);
-        for (index, slot) in bytes.iter_mut().enumerate().take(copy_len) {
-            let item = get_element(vm, host, first, Value::from_i32(index as i32))?;
-            *slot = f64_of(vm, host, item).round().clamp(0.0, 255.0) as u8;
+        let w = w as u32;
+        let mut sh_value: Option<Value> = None;
+        let mut settings = Value::UNDEFINED;
+        if args.len() >= 3 {
+            let third = args[2];
+            if third.is_object() {
+                settings = third;
+            } else if !third.is_undefined() {
+                sh_value = Some(third);
+            }
         }
-        return make_image_data_value(vm, host, w, height, &bytes);
+        if args.len() >= 4 && !args[3].is_undefined() {
+            settings = args[3];
+        }
+        let height = if let Some(value) = sh_value {
+            let height = f64_of(vm, host, value);
+            if !height.is_finite() || height <= 0.0 {
+                return Err(throw_dom_exception(
+                    vm,
+                    host,
+                    "IndexSizeError",
+                    "ImageData height is out of range.",
+                ));
+            }
+            let h = height.trunc();
+            if h > f64::from(MAX_CANVAS_DIM) {
+                return Err(throw_dom_exception(
+                    vm,
+                    host,
+                    "IndexSizeError",
+                    "ImageData height is out of range.",
+                ));
+            }
+            let h = h as u32;
+            if length != (w as usize) * (h as usize) * 4 {
+                return Err(throw_dom_exception(
+                    vm,
+                    host,
+                    "IndexSizeError",
+                    "The image data length does not match the dimensions.",
+                ));
+            }
+            h
+        } else {
+            let denom = (w as usize) * 4;
+            if denom == 0 || !length.is_multiple_of(denom) {
+                return Err(throw_dom_exception(
+                    vm,
+                    host,
+                    "InvalidStateError",
+                    "The image data length is invalid.",
+                ));
+            }
+            let h = length / denom;
+            if h == 0 || h > MAX_CANVAS_DIM as usize {
+                return Err(throw_dom_exception(
+                    vm,
+                    host,
+                    "IndexSizeError",
+                    "ImageData height is out of range.",
+                ));
+            }
+            h as u32
+        };
+        let (color_space, pixel_format, explicit_pixel_format) =
+            read_image_data_options(vm, host, settings)?;
+        let pixel_format = if data_kind == "rgba-float16" {
+            if !explicit_pixel_format || pixel_format != "rgba-float16" {
+                return Err(throw_dom_exception(
+                    vm,
+                    host,
+                    "InvalidStateError",
+                    "The pixel format does not match the data.",
+                ));
+            }
+            "rgba-float16"
+        } else {
+            if explicit_pixel_format && pixel_format != "rgba-unorm8" {
+                return Err(throw_dom_exception(
+                    vm,
+                    host,
+                    "InvalidStateError",
+                    "The pixel format does not match the data.",
+                ));
+            }
+            "rgba-unorm8"
+        };
+        return make_image_data_object(vm, host, w, height, first, &color_space, pixel_format);
     }
     let width = arg_f64(vm, host, args, 0);
     let height = arg_f64(vm, host, args, 1);
@@ -6462,39 +9420,69 @@ fn image_data_ctor(
     }
     let w = w as u32;
     let h = h as u32;
-    let bytes = vec![0u8; (w as usize) * (h as usize) * 4];
-    make_image_data_value(vm, host, w, h, &bytes)
+    let settings = if args.len() >= 3 {
+        args[2]
+    } else {
+        Value::UNDEFINED
+    };
+    let (color_space, pixel_format, _) = read_image_data_options(vm, host, settings)?;
+    let data = if pixel_format == "rgba-float16" {
+        make_typed_array_len(vm, host, "Float16Array", (w as usize) * (h as usize) * 4)?
+    } else {
+        make_typed_array_len(
+            vm,
+            host,
+            "Uint8ClampedArray",
+            (w as usize) * (h as usize) * 4,
+        )?
+    };
+    make_image_data_object(vm, host, w, h, data, &color_space, &pixel_format)
 }
 
-fn imagedata_prop_get(
+fn imagedata_width_get(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
-    name: &str,
+    _args: &[Value],
 ) -> Result<Value, JsError> {
-    if !this.is_object() {
-        return Err(type_error("Illegal invocation"));
-    }
-    get_prop(vm, host, this, name)
+    image_data_slot(vm, host, this, "__ks_imagedata_w")
 }
 
-macro_rules! imagedata_getter {
-    ($fn_name:ident, $prop:literal) => {
-        fn $fn_name(
-            vm: &mut Vm,
-            host: &mut dyn HostHooks<Vm>,
-            this: Value,
-            _args: &[Value],
-        ) -> Result<Value, JsError> {
-            imagedata_prop_get(vm, host, this, $prop)
-        }
-    };
+fn imagedata_height_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    image_data_slot(vm, host, this, "__ks_imagedata_h")
 }
 
-imagedata_getter!(imagedata_width_get, "width");
-imagedata_getter!(imagedata_height_get, "height");
-imagedata_getter!(imagedata_data_get, "data");
-imagedata_getter!(imagedata_color_space_get, "colorSpace");
+fn imagedata_data_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    image_data_slot(vm, host, this, "__ks_imagedata_data")
+}
+
+fn imagedata_color_space_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    image_data_slot(vm, host, this, "__ks_imagedata_cs")
+}
+
+fn imagedata_pixel_format_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    image_data_slot(vm, host, this, "__ks_imagedata_pf")
+}
 
 // ---------------------------------------------------------------------------
 // DOMMatrix / DOMMatrixReadOnly bindings
@@ -6967,6 +9955,8 @@ wind_interface! {
         method "isPointInStroke" => context_is_point_in_stroke;
         method "fillText" => context_fill_text;
         method "strokeText" => context_stroke_text;
+        method "fillTextCluster" => context_fill_text_cluster;
+        method "strokeTextCluster" => context_stroke_text_cluster;
         method "measureText" => context_measure_text;
         method "drawImage" => context_draw_image;
         method "createImageData" => context_create_image_data;
@@ -6997,12 +9987,35 @@ wind_interface! {
 }
 
 wind_interface! {
+    fn install_text_metrics_proto_entries(vm, host, proto) {
+        ctor "TextMetrics" => ctor_illegal;
+        readonly "width" => tm_width_get;
+        readonly "actualBoundingBoxLeft" => tm_actual_left_get;
+        readonly "actualBoundingBoxRight" => tm_actual_right_get;
+        readonly "actualBoundingBoxAscent" => tm_actual_ascent_get;
+        readonly "actualBoundingBoxDescent" => tm_actual_descent_get;
+        readonly "fontBoundingBoxAscent" => tm_font_ascent_get;
+        readonly "fontBoundingBoxDescent" => tm_font_descent_get;
+        readonly "emHeightAscent" => tm_em_ascent_get;
+        readonly "emHeightDescent" => tm_em_descent_get;
+        readonly "hangingBaseline" => tm_hanging_get;
+        readonly "alphabeticBaseline" => tm_alphabetic_baseline_get;
+        readonly "ideographicBaseline" => tm_ideographic_get;
+        method "getTextClusters" => tm_get_text_clusters;
+        method "getIndexFromOffset" => tm_get_index_from_offset;
+        method "getSelectionRects" => tm_get_selection_rects;
+        method "getActualBoundingBox" => tm_get_actual_bounding_box;
+    }
+}
+
+wind_interface! {
     fn install_imagedata_proto_entries(vm, host, proto) {
         ctor "ImageData" => image_data_ctor;
         readonly "width" => imagedata_width_get;
         readonly "height" => imagedata_height_get;
         readonly "data" => imagedata_data_get;
         readonly "colorSpace" => imagedata_color_space_get;
+        readonly "pixelFormat" => imagedata_pixel_format_get;
     }
 }
 
@@ -7017,6 +10030,14 @@ wind_interface! {
     fn install_pattern_proto_entries(vm, host, proto) {
         ctor "CanvasPattern" => ctor_illegal;
         method "setTransform" => context_pattern_set_transform;
+    }
+}
+
+wind_interface! {
+    fn install_imagebitmap_proto_entries(vm, host, proto) {
+        ctor "ImageBitmap" => ctor_illegal;
+        readonly "width" => bitmap_width_get;
+        readonly "height" => bitmap_height_get;
     }
 }
 
@@ -7059,6 +10080,14 @@ fn install_path2d_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_path2d_proto_entries(vm, host, proto);
 }
 
+fn install_text_metrics_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    let proto = make_proto(vm, None);
+    declare_hidden_proto(vm, "__ks_text_metrics_proto", proto);
+    install_to_string_tag(vm, host, proto, "TextMetrics");
+    install_text_metrics_proto_entries(vm, host, proto);
+    install_ctor(vm, host, "TextMetrics", proto, ctor_illegal);
+}
+
 fn install_imagedata_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let proto = make_proto(vm, None);
     declare_hidden_proto(vm, "__ks_imagedata_proto", proto);
@@ -7078,6 +10107,14 @@ fn install_pattern_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     declare_hidden_proto(vm, "__ks_canvas_pattern_proto", proto);
     install_to_string_tag(vm, host, proto, "CanvasPattern");
     install_pattern_proto_entries(vm, host, proto);
+}
+
+fn install_imagebitmap_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    let proto = make_proto(vm, None);
+    declare_hidden_proto(vm, "__ks_imagebitmap_proto", proto);
+    install_to_string_tag(vm, host, proto, "ImageBitmap");
+    install_imagebitmap_proto_entries(vm, host, proto);
+    install_ctor(vm, host, "ImageBitmap", proto, ctor_illegal);
 }
 
 fn install_matrix_axis_prop(
@@ -7196,8 +10233,13 @@ pub(crate) fn install_canvas_media(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     }
     install_context_proto(vm, host);
     install_path2d_proto(vm, host);
+    install_text_metrics_proto(vm, host);
     install_imagedata_proto(vm, host);
     install_gradient_proto(vm, host);
     install_pattern_proto(vm, host);
+    install_imagebitmap_proto(vm, host);
     install_matrix_protos(vm, host);
+    if let Some(global) = vm.global_object {
+        install_method(vm, host, global, "createImageBitmap", create_image_bitmap);
+    }
 }

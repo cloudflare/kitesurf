@@ -15,6 +15,7 @@ _DEPS = [
     "//packages/wave-text:wave_text",
     "//packages/wind:wind_standalone",
     "@crates//:cssparser",
+    "@crates//:encoding_rs",
     "@crates//:markup5ever",
     "@crates//:rustc-hash",
     "@crates//:stylo",

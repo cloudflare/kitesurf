@@ -182,6 +182,38 @@ const PAGE_SHIM_SCRIPT = `(function () {
           var noHash = hash >= 0 ? url.slice(0, hash) : url;
           payload.url = noHash + (noHash.indexOf("?") >= 0 ? "&" : "?") + encoded;
         }
+        var targetName = String(form.getAttribute("target") || "").trim();
+        if (targetName && targetName.charAt(0) !== "_") {
+          var frame = null;
+          try { frame = document.getElementById(targetName); } catch (e) {}
+          if (!frame || String(frame.tagName || "").toLowerCase() !== "iframe") {
+            try {
+              var frames = document.getElementsByTagName("iframe");
+              for (var fi = 0; fi < frames.length; fi++) {
+                var candidate = frames[fi];
+                if (String(candidate.name || "") === targetName ||
+                    String(candidate.id || "") === targetName ||
+                    String(candidate.getAttribute("name") || "") === targetName) {
+                  frame = candidate;
+                  break;
+                }
+              }
+            } catch (e) {}
+          }
+          if (frame && String(frame.tagName || "").toLowerCase() === "iframe") {
+            try {
+              var win = frame.contentWindow;
+              if (win && win.location) {
+                try { win.location.href = payload.url; } catch (e) {}
+              }
+              try { frame.setAttribute("src", payload.url); } catch (e) {}
+              setTimeout(function () {
+                try { frame.dispatchEvent(new Event("load")); } catch (e) {}
+              }, 0);
+              return;
+            } catch (e) {}
+          }
+        }
         var hook = globalThis.${FORM_SUBMIT_BINDING};
         if (typeof hook === "function") hook(JSON.stringify(payload));
       };
@@ -295,6 +327,161 @@ const PAGE_SHIM_SCRIPT = `(function () {
       ksPrev.active = active === true;
       return ksQueue.length;
     };
+  } catch (e) {}
+  try {
+    if (typeof HTMLIFrameElement !== "undefined" && HTMLIFrameElement.prototype &&
+        !HTMLIFrameElement.prototype.__ksContentWindowHook) {
+      HTMLIFrameElement.prototype.__ksContentWindowHook = true;
+      var ksLocationIndex = function (href, marker) {
+        var i = href.indexOf(marker);
+        return i >= 0 ? i : -1;
+      };
+      var ksHookIframeWindow = function (win) {
+        if (!win || typeof win !== "object") return win;
+        try {
+          var loc = win.location;
+          if (!loc || typeof loc !== "object") return win;
+          var proto = Object.getPrototypeOf(loc);
+          if (proto && !Object.prototype.hasOwnProperty.call(proto, "search")) {
+            Object.defineProperty(proto, "search", {
+              configurable: true,
+              enumerable: true,
+              get: function () {
+                var href = "";
+                try { href = String(this.href || ""); } catch (e) { href = ""; }
+                var q = ksLocationIndex(href, "?");
+                if (q < 0) return "";
+                var hash = href.indexOf("#");
+                return href.slice(q, hash < 0 ? href.length : hash);
+              },
+            });
+            Object.defineProperty(proto, "hash", {
+              configurable: true,
+              enumerable: true,
+              get: function () {
+                var href = "";
+                try { href = String(this.href || ""); } catch (e) { href = ""; }
+                var hash = ksLocationIndex(href, "#");
+                return hash < 0 ? "" : href.slice(hash);
+              },
+            });
+            Object.defineProperty(proto, "pathname", {
+              configurable: true,
+              enumerable: true,
+              get: function () {
+                var href = "";
+                try { href = String(this.href || ""); } catch (e) { href = ""; }
+                var start = href.indexOf("://");
+                start = start < 0 ? 0 : href.indexOf("/", start + 3);
+                if (start < 0) return "/";
+                var end = href.length;
+                var q = href.indexOf("?", start);
+                var h = href.indexOf("#", start);
+                if (q >= 0 && q < end) end = q;
+                if (h >= 0 && h < end) end = h;
+                return href.slice(start, end) || "/";
+              },
+            });
+          }
+        } catch (e) {}
+        return win;
+      };
+      var cwDesc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, "contentWindow");
+      if (cwDesc && typeof cwDesc.get === "function") {
+        Object.defineProperty(HTMLIFrameElement.prototype, "contentWindow", {
+          configurable: true,
+          enumerable: cwDesc.enumerable !== false,
+          get: function () {
+            return ksHookIframeWindow(cwDesc.get.call(this));
+          },
+        });
+      }
+    }
+  } catch (e) {}
+  try {
+    if (globalThis.__ksDeferLoadGate === true) {
+      var ksGate = { active: true, loadListeners: [], onload: null, bodyOnload: null };
+      globalThis.__ksDeferLoadGate = ksGate;
+      var ksOrigAdd = globalThis.addEventListener;
+      if (typeof ksOrigAdd === "function") {
+        globalThis.addEventListener = function (type, fn, opts) {
+          if (ksGate.active && String(type) === "load") {
+            ksGate.loadListeners.push([fn, opts]);
+            return;
+          }
+          return ksOrigAdd.apply(globalThis, arguments);
+        };
+      }
+      var ksOnloadDesc = null;
+      try {
+        ksOnloadDesc = Object.getOwnPropertyDescriptor(globalThis, "onload");
+        if (ksOnloadDesc) {
+          Object.defineProperty(globalThis, "onload", {
+            configurable: true,
+            enumerable: ksOnloadDesc.enumerable !== false,
+            get: function () { return ksGate.onload; },
+            set: function (fn) { ksGate.onload = fn; },
+          });
+        }
+      } catch (e) {}
+      try {
+        if (typeof HTMLBodyElement !== "undefined" && HTMLBodyElement.prototype) {
+          var bdDesc = Object.getOwnPropertyDescriptor(HTMLBodyElement.prototype, "onload");
+          if (bdDesc && (bdDesc.get || bdDesc.set)) {
+            Object.defineProperty(HTMLBodyElement.prototype, "onload", {
+              configurable: true,
+              enumerable: bdDesc.enumerable !== false,
+              get: function () { return ksGate.bodyOnloadProp || null; },
+              set: function (fn) { ksGate.bodyOnloadProp = fn; },
+            });
+          }
+        }
+      } catch (e) {}
+      try {
+        var ksBody = document && document.body;
+        if (ksBody && typeof ksBody.getAttribute === "function") {
+          var ksAttr = ksBody.getAttribute("onload");
+          if (ksAttr) {
+            ksGate.bodyOnload = ksAttr;
+            if (typeof ksBody.removeAttribute === "function") ksBody.removeAttribute("onload");
+          }
+        }
+      } catch (e) {}
+      globalThis.__ksDeferredLoadFlush = function () {
+        if (!ksGate.active) return false;
+        ksGate.active = false;
+        globalThis.__ksDeferLoadGate = null;
+        try {
+          if (ksOrigAdd) globalThis.addEventListener = ksOrigAdd;
+        } catch (e) {}
+        try {
+          if (ksOnloadDesc) Object.defineProperty(globalThis, "onload", ksOnloadDesc);
+          if (ksGate.onload) globalThis.onload = ksGate.onload;
+        } catch (e) {}
+        for (var i = 0; i < ksGate.loadListeners.length; i++) {
+          try {
+            var pair = ksGate.loadListeners[i];
+            if (ksOrigAdd) ksOrigAdd.call(globalThis, "load", pair[0], pair[1]);
+          } catch (e) {}
+        }
+        var bodyFn = null;
+        if (ksGate.bodyOnload) {
+          try { bodyFn = new Function("event", ksGate.bodyOnload); } catch (e) {}
+        }
+        var ev = null;
+        try { ev = new Event("load"); } catch (e) {}
+        try {
+          if (ev) globalThis.dispatchEvent(ev);
+        } catch (e) {}
+        if (typeof ksGate.bodyOnloadProp === "function") {
+          try { ksGate.bodyOnloadProp.call(globalThis, ev); } catch (e) {}
+        }
+        if (typeof bodyFn === "function") {
+          try { bodyFn.call(globalThis, ev); } catch (e) {}
+        }
+        return true;
+      };
+    }
   } catch (e) {}
 })();`;
 
@@ -1928,29 +2115,60 @@ const CSS_IMPORT_RE =
   /@import\s+(?:url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s]+))\s*\)|"([^"]*)"|'([^']*)')/gi;
 const FONT_EXT_RE = /\.(?:woff2?|ttf|otf|eot)$/i;
 
-function fontFaceRanges(css) {
-  const ranges = [];
+function findCssBlockEnd(css, open) {
+  let depth = 0;
+  for (let i = open; i < css.length; i++) {
+    if (css[i] === "{") depth++;
+    else if (css[i] === "}") {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return css.length;
+}
+function parseFontWeightToken(raw) {
+  const parseOne = (token) => {
+    const t = String(token || "").trim().toLowerCase();
+    if (!t) return null;
+    if (t === "normal") return 400;
+    if (t === "bold" || t === "bolder") return 700;
+    if (t === "lighter") return 300;
+    const n = Number(t);
+    return Number.isFinite(n) ? n : null;
+  };
+  const parts = String(raw || "").trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 2) {
+    const a = parseOne(parts[0]);
+    const b = parseOne(parts[1]);
+    if (a !== null && b !== null) return [Math.min(a, b), Math.max(a, b)];
+  }
+  if (parts.length === 0) return null;
+  const v = parseOne(parts.join(" "));
+  return v === null ? null : [v, v];
+}
+function parseFontStyleToken(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  if (s.startsWith("italic")) return "italic";
+  if (s.startsWith("oblique")) return "oblique";
+  return "normal";
+}
+function fontFaceBlocks(css) {
+  const blocks = [];
   for (const m of css.matchAll(/@font-face\s*\{/gi)) {
     const start = m.index ?? 0;
     const open = css.indexOf("{", start);
-    let depth = 0;
-    let end = css.length;
-    for (let i = open; i < css.length; i++) {
-      const ch = css[i];
-      if (ch === "{") depth++;
-      else if (ch === "}") {
-        depth--;
-        if (depth === 0) {
-          end = i;
-          break;
-        }
-      }
-    }
-    ranges.push([start, end]);
+    if (open < 0) continue;
+    const end = findCssBlockEnd(css, open);
+    const body = css.slice(open + 1, end).replace(/\/\*[\s\S]*?\*\//g, " ");
+    const familyRaw = (/font-family\s*:\s*([^;{}]+)/i.exec(body) || [])[1];
+    let family = String(familyRaw || "").trim();
+    family = family.split(",")[0].trim().replace(/^["']|["']$/g, "").trim();
+    const weight = parseFontWeightToken((/font-weight\s*:\s*([^;{}]+)/i.exec(body) || [])[1]);
+    const style = parseFontStyleToken((/font-style\s*:\s*([^;{}]+)/i.exec(body) || [])[1]);
+    blocks.push({ start, end, family, weight, style });
   }
-  return ranges;
+  return blocks;
 }
-
 function cssUrlKind(raw, inFontFace) {
   if (inFontFace) return "Font";
   if (/^data:font\//i.test(raw)) return "Font";
@@ -1959,10 +2177,9 @@ function cssUrlKind(raw, inFontFace) {
   } catch {}
   return "Image";
 }
-
 function scanCssUrls(css, push) {
-  const fontRanges = fontFaceRanges(css);
-  const inFontFace = (index) => fontRanges.some(([s, e]) => index >= s && index <= e);
+  const blocks = fontFaceBlocks(css);
+  const faceAt = (index) => blocks.find((b) => index >= b.start && index <= b.end) || null;
   const importSpans = [];
   for (const m of css.matchAll(CSS_IMPORT_RE)) {
     const index = m.index ?? 0;
@@ -1974,7 +2191,103 @@ function scanCssUrls(css, push) {
     const index = m.index ?? 0;
     if (inImport(index)) continue;
     const raw = m[1] ?? m[2] ?? m[3] ?? "";
-    push(raw, cssUrlKind(raw, inFontFace(index)), "no-cors");
+    const face = faceAt(index);
+    const kind = cssUrlKind(raw, Boolean(face));
+    const meta =
+      kind === "Font" && face && face.family
+        ? {
+            family: face.family,
+            weightMin: face.weight ? face.weight[0] : 400,
+            weightMax: face.weight ? face.weight[1] : 400,
+            style: face.style || "normal",
+          }
+        : null;
+    push(raw, kind, "no-cors", meta);
+  }
+}
+function absolutizeCssUrls(css, baseUrl) {
+  return String(css ?? "").replace(CSS_URL_RE, (match, dq, sq, bare) => {
+    const raw = String(dq ?? sq ?? bare ?? "").trim();
+    if (!raw || /^(?:data:|blob:|https?:|file:|\/\/|#)/i.test(raw)) return match;
+    try {
+      const abs = new URL(raw, baseUrl).href;
+      return `url("${abs}")`;
+    } catch {
+      return match;
+    }
+  });
+}
+function applyFontMetaToContentType(contentType, meta) {
+  const base = String(contentType || "").split(";")[0].trim() || "font/woff2";
+  if (!meta || !meta.family) return base;
+  const parts = [base];
+  parts.push(`x-kitesurf-font-family=${encodeURIComponent(meta.family)}`);
+  if (meta.weightMin !== undefined && meta.weightMin !== null) {
+    parts.push(`x-kitesurf-font-weight-min=${encodeURIComponent(meta.weightMin)}`);
+  }
+  if (meta.weightMax !== undefined && meta.weightMax !== null) {
+    parts.push(`x-kitesurf-font-weight-max=${encodeURIComponent(meta.weightMax)}`);
+  }
+  if (meta.style) parts.push(`x-kitesurf-font-style=${encodeURIComponent(meta.style)}`);
+  return parts.join("; ");
+}
+function cleanCssCdata(text) {
+  let s = String(text ?? "");
+  s = s.replace(/^\s*(?:\/\*<!\[CDATA\[\*\/|<!\[CDATA\[)/i, "");
+  s = s.replace(/\s*(?:\/\*\]\]>\*\/|\/\/\]\]>|\]\]>)\s*$/i, "");
+  return s;
+}
+function stripXhtmlStyleCdata(html) {
+  const text = String(html ?? "");
+  if (!/<!\[CDATA\[/i.test(text) && !/\]\]>/.test(text)) return text;
+  return text.replace(
+    /(<style\b[^>]*>)([\s\S]*?)(<\/style\s*>)/gi,
+    (match, open, body, close) => open + cleanCssCdata(body) + close,
+  );
+}
+function charsetFromContentType(contentType) {
+  const m = /charset\s*=\s*"?([^\s;"]+)"?/i.exec(String(contentType || ""));
+  return m ? m[1].trim().toLowerCase() : "";
+}
+function bomCharsetLabel(bytes) {
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    return "utf-8";
+  }
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) return "utf-16le";
+  if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) return "utf-16be";
+  return "";
+}
+function metaCharsetLabel(bytes) {
+  const limit = Math.min(bytes.length, 1024);
+  let head = "";
+  for (let i = 0; i < limit; i += 1) {
+    const b = bytes[i];
+    head += b === 0 ? " " : String.fromCharCode(b);
+  }
+  const direct = /<meta\s+[^>]*charset\s*=\s*["']?\s*([a-z0-9][a-z0-9._:-]*)/i.exec(head);
+  if (direct) return direct[1].toLowerCase();
+  for (const tag of head.matchAll(/<meta\b[^>]*>/gi)) {
+    const text = tag[0];
+    if (!/http-equiv\s*=\s*["']?content-type/i.test(text)) continue;
+    const m = /content\s*=\s*["'][^"']*charset\s*=\s*([a-z0-9][a-z0-9._:-]*)/i.exec(text);
+    if (m) return m[1].toLowerCase();
+  }
+  return "";
+}
+function decodeHtmlResponseBytes(bytes, contentType) {
+  const label =
+    charsetFromContentType(contentType) ||
+    bomCharsetLabel(bytes) ||
+    metaCharsetLabel(bytes) ||
+    "utf-8";
+  try {
+    return new TextDecoder(label).decode(bytes);
+  } catch {
+    try {
+      return new TextDecoder("utf-8").decode(bytes);
+    } catch {
+      return "";
+    }
   }
 }
 
@@ -2018,12 +2331,16 @@ function decodeDataUrl(url) {
 function scanSubresources(html, baseUrl) {
   const out = [];
   const seen = new Set();
-  const push = (raw, kind, cors) => {
+  const push = (raw, kind, cors, meta) => {
     const value = String(raw ?? "").trim();
     if (!value) return;
     let url;
     if (/^data:/i.test(value)) {
-      url = value;
+      try {
+        url = new URL(value).href;
+      } catch {
+        url = value;
+      }
     } else {
       try {
         url = new URL(value, baseUrl).href;
@@ -2032,10 +2349,12 @@ function scanSubresources(html, baseUrl) {
       }
     }
     if (!/^https?:/i.test(url) && !/^data:/i.test(url)) return;
-    const key = `${kind}:${url}:${cors}`;
+    const key = `${kind}:${url}:${cors}:${meta && meta.family ? meta.family : ""}`;
     if (seen.has(key)) return;
     seen.add(key);
-    out.push({ url, kind, cors });
+    const sub = { url, kind, cors };
+    if (meta && meta.family) sub.fontFace = meta;
+    out.push(sub);
   };
   for (const m of html.matchAll(/<script\b[^>]*>/gi)) {
     const attrs = tagAttrs(m[0]);
@@ -2215,6 +2534,8 @@ class RetainedPageScriptSession extends RpcTarget {
     this.pendingMutations = [];
     this.pendingUpstream = [];
     this.pendingDocumentReopened = false;
+    this.loadGatePending = false;
+    this.loadGateSerial = 0;
     this.reopenedNeedsLoad = false;
     this.reopenedProcessing = false;
     this.reopenedDepth = 0;
@@ -2294,7 +2615,7 @@ class RetainedPageScriptSession extends RpcTarget {
       case "installIframeContent":
         return this.installIframeContent(params);
       case "iframeInstallsSettled":
-        return { ok: true };
+        return this.iframeInstallsSettled();
       case "setFrameBitmap":
         return { ok: false, rc: -1, error: "drop-v8: unsupported" };
       case "clearFrameBitmap":
@@ -3471,7 +3792,11 @@ class RetainedPageScriptSession extends RpcTarget {
     if (/^data:/i.test(sub.url)) {
       const decoded = decodeDataUrl(sub.url);
       if (decoded && decoded.bytes.byteLength > 0) {
-        this.wasm.preload(sub.url, 200, decoded.contentType, decoded.bytes);
+        const dataType =
+          sub.kind === "Font"
+            ? applyFontMetaToContentType(decoded.contentType, sub.fontFace)
+            : decoded.contentType;
+        this.wasm.preload(sub.url, 200, dataType, decoded.bytes);
         this.preloaded.add(sub.url);
         return true;
       }
@@ -3527,6 +3852,9 @@ class RetainedPageScriptSession extends RpcTarget {
         contentType = normalizeImageContentType(sub.url, contentType, body);
         if (body.byteLength === 0) return false;
       }
+      if (sub.kind === "Font") {
+        contentType = applyFontMetaToContentType(contentType, sub.fontFace);
+      }
       if (
         sub.kind === "Stylesheet" &&
         body.byteLength >= 2 &&
@@ -3540,13 +3868,17 @@ class RetainedPageScriptSession extends RpcTarget {
           body = new Uint8Array(await new Response(stream).arrayBuffer());
         } catch {}
       }
+      let cssText = "";
+      if (sub.kind === "Stylesheet" && body.byteLength > 0) {
+        cssText = absolutizeCssUrls(cleanCssCdata(dec.decode(body)), sub.url);
+        body = enc.encode(cssText);
+      }
       this.wasm.preload(sub.url, response.status || 200, contentType, body);
       this.preloaded.add(sub.url);
       if (this.pageLoaded && body.byteLength > 0 && sub.kind !== "Stylesheet") {
         this.markPaintDirty();
       }
-      if (sub.kind === "Stylesheet" && body.byteLength > 0) {
-        const cssText = dec.decode(body);
+      if (sub.kind === "Stylesheet" && cssText) {
         if (this.pageLoaded) {
           try {
             this.ksCall("__ks.addStyleSheet", { css: cssText, href: sub.url });
@@ -3563,12 +3895,16 @@ class RetainedPageScriptSession extends RpcTarget {
         }
         const extra = [];
         const seenExtra = new Set();
-        scanCssUrls(cssText, (raw, kind, cors) => {
+        scanCssUrls(cssText, (raw, kind, cors, meta) => {
           const value = String(raw ?? "").trim();
           if (!value) return;
           let url;
           if (/^data:/i.test(value)) {
-            url = value;
+            try {
+              url = new URL(value).href;
+            } catch {
+              url = value;
+            }
           } else {
             try {
               url = new URL(value, sub.url).href;
@@ -3577,10 +3913,12 @@ class RetainedPageScriptSession extends RpcTarget {
             }
           }
           if (!/^https?:/i.test(url) && !/^data:/i.test(url)) return;
-          const key = `${kind}:${url}:${cors}`;
+          const key = `${kind}:${url}:${cors}:${meta && meta.family ? meta.family : ""}`;
           if (seenExtra.has(key)) return;
           seenExtra.add(key);
-          extra.push({ url, kind, cors });
+          const child = { url, kind, cors };
+          if (meta && meta.family) child.fontFace = meta;
+          extra.push(child);
         });
         if (extra.length > 0) {
           await Promise.all(extra.map((child) => this.preloadSubresource(child)));
@@ -3981,7 +4319,8 @@ class RetainedPageScriptSession extends RpcTarget {
 
   async navigate(html, url, opts) {
     const o = opts || {};
-    const htmlText = typeof html === "string" ? html : dec.decode(html?.utf8 ?? new Uint8Array(0));
+    let htmlText = typeof html === "string" ? html : dec.decode(html?.utf8 ?? new Uint8Array(0));
+    htmlText = stripXhtmlStyleCdata(htmlText);
     const docUrl = typeof url === "string" && url ? url : "about:blank";
     const vw = typeof o.viewportWidth === "number" ? o.viewportWidth : this.viewportWidth;
     const vh = typeof o.viewportHeight === "number" ? o.viewportHeight : this.viewportHeight;
@@ -4004,7 +4343,12 @@ class RetainedPageScriptSession extends RpcTarget {
     this.scriptExecutionDisabled = o.scriptExecutionDisabled === true || this.scriptExecutionDisabled;
     this.cookies = typeof o.cookies === "string" ? o.cookies : this.cookies;
     this.ksCall("__ks.syncCookies", { cookies: this.cookies });
-    const initParams = { scripts: this.initScripts.concat([PAGE_SHIM_SCRIPT]) };
+    const initScripts = this.initScripts.slice();
+    if (o.expectIframeInstalls === true) {
+      initScripts.push("globalThis.__ksDeferLoadGate = true;");
+    }
+    initScripts.push(PAGE_SHIM_SCRIPT);
+    const initParams = { scripts: initScripts };
     if (this.userAgent) initParams.userAgent = this.userAgent;
     if (this.referrer) initParams.referrer = this.referrer;
     if (o.history && typeof o.history === "object") initParams.history = o.history;
@@ -4037,6 +4381,8 @@ class RetainedPageScriptSession extends RpcTarget {
     this.scriptLoadUrls.clear();
     this.reopenedNeedsLoad = false;
     this.pageLoaded = false;
+    this.loadGatePending = o.expectIframeInstalls === true;
+    const gateSerial = (this.loadGateSerial = (this.loadGateSerial || 0) + 1);
     this.url = docUrl;
     if (/^https?:/i.test(docUrl)) {
       this.wasm.preload(docUrl, 200, "text/html; charset=utf-8", enc.encode(htmlText));
@@ -4069,6 +4415,12 @@ class RetainedPageScriptSession extends RpcTarget {
       true,
     );
     this.pageLoaded = true;
+    if (this.loadGatePending) {
+      setTimeout(() => {
+        if (this.closed || !this.loadGatePending || this.loadGateSerial !== gateSerial) return;
+        void this.withLock(() => this.releaseDeferredLoadInner()).catch(() => {});
+      }, 4000);
+    }
     this.timerClockAt = Date.now();
     this.wasm.cdp("Runtime.evaluate", {
       expression:
@@ -4204,10 +4556,38 @@ class RetainedPageScriptSession extends RpcTarget {
 
   async installIframeContent(params) {
     const p = params || {};
-    const out = this.ksCall("__ks.installIframeContent", p);
+    const install = typeof p.html === "string"
+      ? { ...p, html: stripXhtmlStyleCdata(p.html) }
+      : p;
+    const out = this.ksCall("__ks.installIframeContent", install);
     if (out && out.ok !== false) this.dispatchLoadEventForNode(p.ownerBackendNodeId);
     await this.flushHostEvents({ pumpAsync: false });
     return { ok: Boolean(out && out.ok !== false) };
+  }
+
+  async iframeInstallsSettled() {
+    await this.releaseDeferredLoadInner();
+    return { ok: true };
+  }
+
+  async releaseDeferredLoadInner() {
+    if (!this.loadGatePending) return false;
+    this.loadGatePending = false;
+    const expression =
+      "(function(){var f=globalThis.__ksDeferredLoadFlush;" +
+      "if(typeof f!=='function')return false;" +
+      "try{return f()===true;}catch(e){return false;}})()";
+    try {
+      this.wasm.cdp("Runtime.evaluate", {
+        expression,
+        returnByValue: true,
+        awaitPromise: false,
+      });
+    } catch {}
+    try {
+      await this.flushHostEvents({ pumpAsync: false });
+    } catch {}
+    return true;
   }
 
   async fetchFrameDocument(url) {
@@ -4230,8 +4610,10 @@ class RetainedPageScriptSession extends RpcTarget {
         return { url, html: "" };
       }
       const finalUrl = typeof response.url === "string" && response.url ? response.url : url;
-      const html = await response.text();
-      return { url: finalUrl, html: typeof html === "string" ? html : "" };
+      const contentType = response.headers?.get?.("content-type") || "";
+      const bytes = await this.readResponseBytes(response);
+      const html = bytes ? decodeHtmlResponseBytes(bytes, contentType) : "";
+      return { url: finalUrl, html: stripXhtmlStyleCdata(html) };
     } catch {
       return { url, html: "" };
     }
@@ -4270,7 +4652,7 @@ class RetainedPageScriptSession extends RpcTarget {
     const out = this.ksCall("__ks.installIframeContent", {
       frameId,
       ownerBackendNodeId,
-      html,
+      html: stripXhtmlStyleCdata(html),
       url: finalUrl,
       baseUrl,
       crossOrigin,

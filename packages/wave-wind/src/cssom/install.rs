@@ -13,6 +13,7 @@ use crate::wind_interface;
 
 use super::computed::{js_css_escape, js_css_supports, js_get_computed_style};
 use super::extensions::install_cssom_extensions;
+use super::typed_om::install_typed_om;
 use super::helpers::alloc_ordinary;
 use super::style_decl::install_style_decl_proto;
 use super::style_sheet::install_style_sheet_proto;
@@ -71,4 +72,5 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         style_sheet_proto,
         css_obj,
     );
+    install_typed_om(vm, host);
 }

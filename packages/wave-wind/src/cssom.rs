@@ -20,6 +20,7 @@ mod style_decl;
 mod style_sheet;
 mod stylesheet;
 mod token_list;
+mod typed_om;
 
 pub use host_traps::{
     create_computed_style_decl, create_rel_list, create_style_sheet, get_or_create_class_list,
