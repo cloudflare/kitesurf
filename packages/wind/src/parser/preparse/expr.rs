@@ -17,7 +17,6 @@ use crate::error::Span;
 impl Parser<'_> {
     #[inline(always)]
     pub(super) fn pp_bump(&mut self, pp: &mut PpState) -> bool {
-        self.prev_end = self.cur.span.end;
         match self.lexer.next_token_into(&mut self.cur) {
             Ok(()) => true,
             Err(err) => pp.fail_false(err),
@@ -47,10 +46,13 @@ impl Parser<'_> {
             TokenKind::Ident { .. } => {
                 pp_guard!(self.ctx.in_generator || self.at_async_keyword(), true);
                 let end = self.cur.span.end as usize;
-                match self.lexer.bytes.get(end).copied() {
-                    Some(b'=') => self.lexer.bytes.get(end + 1) == Some(&b'>'),
-                    Some(b' ' | b'\t' | 0x0B | 0x0C | b'/' | 0x80..=0xFF) => true,
-                    _ => false,
+                let Some(&next) = self.lexer.bytes.get(end) else {
+                    return false;
+                };
+                if next > b' ' && next < 0x80 {
+                    (next == b'=' && self.lexer.bytes.get(end + 1) == Some(&b'>')) || next == b'/'
+                } else {
+                    next != b'\n' && next != b'\r'
                 }
             }
             _ => false,
@@ -400,6 +402,14 @@ impl Parser<'_> {
         loop {
             match self.cur.kind {
                 TokenKind::Punct(Punct::Dot) => {
+                    match self.lexer.skip_dot_chain_into(&mut self.cur) {
+                        Ok(true) => {
+                            lhs = Lhs::Member;
+                            continue;
+                        }
+                        Ok(false) => {}
+                        Err(err) => return pp.fail_none(err),
+                    }
                     pp_guard!(!self.pp_bump(pp), None);
                     if !matches!(
                         self.cur.kind,
@@ -495,7 +505,9 @@ impl Parser<'_> {
                 let sp = self.cur.span;
                 pp_guard!(!self.pp_bump(pp), None);
                 let first = self.lexer.bytes[sp.start as usize];
-                if matches!(first, b'e' | b'a' | b'y' | b'l' | b'p' | b's' | b'i') {
+                if sp.end - sp.start >= 3
+                    && matches!(first, b'e' | b'a' | b'y' | b'l' | b'p' | b's' | b'i')
+                {
                     self.pp_check_fast_ident(pp, sp)
                 } else {
                     Some(Lhs::Ident)
