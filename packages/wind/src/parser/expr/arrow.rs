@@ -394,14 +394,11 @@ impl Parser<'_> {
                 kind: FunctionKind::Arrow,
                 span,
                 lazy_allowed: true,
+                preparsed,
+                no_refs: false,
             },
             saved,
         );
-        if preparsed {
-            self.arena.functions[func.0 as usize]
-                .lazy
-                .set(crate::parser::ast::LazyBits::PREPARSED);
-        }
         Ok(self.arena.push_expr(ExprKind::Arrow(func), span))
     }
 

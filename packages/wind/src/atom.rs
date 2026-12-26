@@ -509,9 +509,11 @@ impl AtomTable {
         Atom(id)
     }
 
+    pub(crate) const USER_DECL_BIT: u32 = 1 << 31;
+
     pub(crate) fn new_user(&mut self) -> u32 {
-        self.users = self.users.wrapping_add(1);
-        if self.users == 0 || self.users == u32::MAX {
+        self.users = (self.users + 1) & !Self::USER_DECL_BIT;
+        if self.users == 0 {
             self.last_users.fill(0);
             self.users = 1;
         }

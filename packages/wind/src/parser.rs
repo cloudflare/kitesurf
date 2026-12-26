@@ -493,6 +493,8 @@ impl<'a> Parser<'a> {
                 kind: FunctionKind::Expression,
                 span: fn_span,
                 lazy_allowed: true,
+                preparsed: false,
+                no_refs: false,
             },
             saved,
         );

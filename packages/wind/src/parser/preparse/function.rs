@@ -23,6 +23,20 @@ impl Parser<'_> {
         lex: &mut SmallVec<[BoundName; 8]>,
         top: bool,
         is_async: bool,
+    ) -> bool {
+        match self.pp_fn_decl_inner(pp, lex, top, is_async) {
+            Ok(ok) => ok,
+            Err(err) => pp.fail_false(err),
+        }
+    }
+
+    #[optimize(size)]
+    fn pp_fn_decl_inner(
+        &mut self,
+        pp: &mut PpState,
+        lex: &mut SmallVec<[BoundName; 8]>,
+        top: bool,
+        is_async: bool,
     ) -> PResult<bool> {
         self.expect_kw(Kw::Function)?;
         let is_generator = self.eat_punct(Punct::Star)?;
@@ -30,10 +44,10 @@ impl Parser<'_> {
             return Ok(false);
         }
         let (atom, span) = self.parse_binding_identifier(false)?;
-        self.declare_lazy_name(atom);
         if top {
             self.has_var = true;
             pp.vars.push(atom);
+            self.declare_lazy_name(atom);
         } else {
             lex.push((atom, span));
         }

@@ -95,6 +95,24 @@ enum TryPreparse {
     DepthLimit,
 }
 
+/// Preparser rollback state: it omits arena and labels because `preparse_function_body`
+/// never mutates them, so restoring only lexer and lazy fields is enough.
+#[derive(Clone, Copy)]
+struct PreparseMark {
+    lexer: super::lexer::LexerState,
+    cur: super::lexer::Token,
+    prev_end: u32,
+    depth: u32,
+    ctx: FuncContext,
+    flags: u16,
+    lazy_depth: u16,
+    lazy_scopes_len: u16,
+    lazy_refs_len: u32,
+    lazy_declared_len: u32,
+    lazy_vars_len: u32,
+    lazy_top_flags: u8,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 enum Lhs {
@@ -232,7 +250,7 @@ mod stmt;
 
 use prescan::*;
 
-#[inline]
+#[inline(always)]
 fn is_assignable_lhs(lhs: Lhs, strict: bool) -> bool {
     matches!(lhs, Lhs::Ident | Lhs::Member)
         || (!strict && matches!(lhs, Lhs::Eval | Lhs::Arguments))
@@ -243,7 +261,7 @@ fn is_destruct_elem(lhs: Lhs, strict: bool) -> bool {
     is_assignable_lhs(lhs, strict) || matches!(lhs, Lhs::Destruct | Lhs::DefaultTarget)
 }
 
-#[inline]
+#[inline(always)]
 fn is_binary_op(kind: TokenKind, allow_in: bool) -> bool {
     kind.is_binary_op(allow_in)
 }
@@ -344,7 +362,6 @@ impl Parser<'_> {
         {
             return Ok(TryPreparse::Fallback);
         }
-        let cp = self.checkpoint();
         let skip_refs = !self.is_module
             && !self.in_direct_eval
             && !self.ctx.in_arrow
@@ -352,6 +369,7 @@ impl Parser<'_> {
             && !(can_be_iife && name.is_some())
             && self.lazy_depth == 2
             && self.var_scopes.depth() == 2;
+        let mark = self.mark_preparse(skip_refs);
         let saved_lazy_depth = self.lazy_depth;
         let saved_lazy_user = self.lazy_user;
         if skip_refs {
@@ -382,13 +400,78 @@ impl Parser<'_> {
                 })
             }
             PreparseOutcome::DepthLimit => {
-                self.restore_checkpoint(cp);
+                self.restore_preparse_mark(mark, skip_refs);
                 Ok(TryPreparse::DepthLimit)
             }
             _ => {
-                self.restore_checkpoint(cp);
+                self.restore_preparse_mark(mark, skip_refs);
                 Ok(TryPreparse::Fallback)
             }
+        }
+    }
+
+    fn mark_preparse(&self, skip_refs: bool) -> PreparseMark {
+        let flags = u16::from(self.strict)
+            | (u16::from(self.allow_in) << 1)
+            | (u16::from(self.mentions_arguments) << 2)
+            | (u16::from(self.mentions_new_target) << 3)
+            | (u16::from(self.mentions_super) << 4)
+            | (u16::from(self.has_direct_eval) << 5)
+            | (u16::from(self.has_var) << 6)
+            | (u16::from(self.has_dynamic) << 7)
+            | (u16::from(self.has_with) << 8)
+            | (u16::from(self.has_private) << 9);
+        let (lazy_scopes_len, lazy_refs_len, lazy_declared_len, lazy_vars_len, lazy_top_flags) =
+            if skip_refs {
+                (0, 0, 0, 0, 0)
+            } else {
+                self.lazy_lens()
+            };
+        PreparseMark {
+            lexer: self.lexer.state(),
+            cur: self.cur,
+            prev_end: self.prev_end,
+            depth: self.depth,
+            ctx: self.ctx,
+            flags,
+            lazy_depth: self.lazy_depth as u16,
+            lazy_scopes_len,
+            lazy_refs_len,
+            lazy_declared_len,
+            lazy_vars_len,
+            lazy_top_flags,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn restore_preparse_mark(&mut self, mark: PreparseMark, skip_refs: bool) {
+        self.lexer.restore(mark.lexer);
+        self.cur = mark.cur;
+        self.prev_end = mark.prev_end;
+        self.depth = mark.depth;
+        self.clamp_safe_depth();
+        self.ctx = mark.ctx;
+        let flags = mark.flags;
+        self.strict = flags & 1 != 0;
+        self.allow_in = flags & 2 != 0;
+        self.mentions_arguments = flags & 4 != 0;
+        self.mentions_new_target = flags & 8 != 0;
+        self.mentions_super = flags & 16 != 0;
+        self.has_direct_eval = flags & 32 != 0;
+        self.has_var = flags & 64 != 0;
+        self.has_dynamic = flags & 128 != 0;
+        self.has_with = flags & 256 != 0;
+        self.has_private = flags & 512 != 0;
+        if !skip_refs {
+            self.restore_lazy_checkpoint(
+                u32::from(mark.lazy_depth),
+                mark.lazy_scopes_len as usize,
+                mark.lazy_refs_len as usize,
+                mark.lazy_declared_len as usize,
+                mark.lazy_vars_len as usize,
+                mark.lazy_top_flags,
+            );
         }
     }
 
@@ -402,7 +485,6 @@ impl Parser<'_> {
             return Ok(PreparseOutcome::Fallback);
         }
         let open = self.bump()?;
-        self.var_scopes.push();
         let mut pp = PpState {
             vars: SmallVec::new(),
             labels: SmallVec::new(),
@@ -443,3 +525,7 @@ mod sibling_tests;
 #[cfg(test)]
 #[path = "preparse/argument_list_tests.rs"]
 mod argument_list_tests;
+
+#[cfg(test)]
+#[path = "preparse/skip_frames_tests.rs"]
+mod skip_frames_tests;

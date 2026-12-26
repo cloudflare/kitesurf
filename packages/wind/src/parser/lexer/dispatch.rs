@@ -196,7 +196,7 @@ impl Lexer<'_> {
     }
 
     #[inline(never)]
-    pub(crate) fn skip_dot_chain_into(&mut self, out: &mut Token) -> Result<bool, JsError> {
+    pub(crate) fn skip_dot_chain_into(&mut self, out: &mut Token) -> Result<(), JsError> {
         let bytes = self.bytes();
         let len = bytes.len();
         let mut pos = self.pos as usize;
@@ -219,14 +219,13 @@ impl Lexer<'_> {
             break;
         }
         if !consumed {
-            return Ok(false);
+            return Ok(());
         }
         if try_emit_after_prop(bytes, committed, &mut self.pos, out) {
-            return Ok(true);
+            return Ok(());
         }
         self.pos = committed as u32;
-        self.next_token_into(out)?;
-        Ok(true)
+        self.next_token_into(out)
     }
 
     #[inline(never)]

@@ -497,7 +497,7 @@ impl<'a> Parser<'a> {
             let vars = &state.var_pool[scope.var_start..];
             state.declared_pool.extend_from_slice(vars);
         }
-        if !self.skip_lazy_blocks {
+        if !self.skip_lazy_blocks && body.len != 0 {
             if sloppy && has_block_fn {
                 let extra = collect_function_vars(&self.arena, self.arena.stmt_items(body), true);
                 if let Some(state) = self.lazy_refs.as_deref_mut() {
@@ -647,6 +647,58 @@ impl<'a> Parser<'a> {
         }
         self.lazy_depth = depth;
         self.lazy_user = if depth == 0 { 0 } else { user };
+    }
+
+    #[inline(always)]
+    pub(crate) fn lazy_refs_len(&self) -> usize {
+        self.lazy_refs
+            .as_deref()
+            .map_or(0, |state| state.refs.len())
+    }
+
+    #[inline(never)]
+    pub(crate) fn filter_block_lazy_refs(&mut self, refs_start: usize, lex: &[(Atom, Span)]) {
+        let user = self.lazy_user;
+        if user == 0 || lex.is_empty() {
+            return;
+        }
+        let Some(state) = self.lazy_refs.as_deref_mut() else {
+            return;
+        };
+        if state.refs.len() <= refs_start {
+            return;
+        }
+        let marked_user = user | AtomTable::USER_DECL_BIT;
+        let last_users = self.atoms.last_users_mut();
+        for &(atom, _) in lex {
+            if let Some(slot) = last_users.get_mut(atom.0 as usize)
+                && *slot == user
+            {
+                *slot = marked_user;
+            }
+        }
+        let mut kept = refs_start;
+        let refs_len = state.refs.len();
+        for i in refs_start..refs_len {
+            let (atom, before) = state.refs[i];
+            let Some(slot) = last_users.get_mut(atom.0 as usize) else {
+                continue;
+            };
+            if *slot == marked_user {
+                *slot = before;
+                continue;
+            }
+            state.refs[kept] = (atom, before);
+            kept += 1;
+        }
+        state.refs.truncate(kept);
+        for &(atom, _) in lex {
+            if let Some(slot) = last_users.get_mut(atom.0 as usize)
+                && *slot == marked_user
+            {
+                *slot = user;
+            }
+        }
     }
 
     pub(crate) fn mark_immediate_function(&mut self, mut expr: ExprId) -> bool {
@@ -868,7 +920,8 @@ fn pop_lazy_frame_in_place(
         }
         return;
     }
-    const DECL_MARK: u32 = u32::MAX;
+    let frame_user = frame.user;
+    let marked_user = frame_user | AtomTable::USER_DECL_BIT;
     let parent_user = state.scopes.last().map(|scope| scope.user);
     let LazyRefs {
         refs,
@@ -878,17 +931,12 @@ fn pop_lazy_frame_in_place(
         own_names,
         ..
     } = state;
-    let declared = &declared_pool[frame.declared_start..];
     let last_users = atoms.last_users_mut();
-    let use_mark = declared.len() > 3;
-    if use_mark {
-        let frame_user = frame.user;
-        for &atom in declared {
-            if let Some(slot) = last_users.get_mut(atom.0 as usize)
-                && *slot == frame_user
-            {
-                *slot = DECL_MARK;
-            }
+    for &atom in &declared_pool[frame.declared_start..] {
+        if let Some(slot) = last_users.get_mut(atom.0 as usize)
+            && *slot == frame_user
+        {
+            *slot = marked_user;
         }
     }
     let mut kept = start;
@@ -898,12 +946,7 @@ fn pop_lazy_frame_in_place(
         let Some(slot) = last_users.get_mut(atom.0 as usize) else {
             continue;
         };
-        let bound = if use_mark {
-            *slot == DECL_MARK
-        } else {
-            !declared.is_empty() && declared.contains(&atom)
-        };
-        if bound {
+        if *slot == marked_user {
             *slot = before;
             continue;
         }

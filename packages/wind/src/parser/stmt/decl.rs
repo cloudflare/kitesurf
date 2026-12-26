@@ -60,6 +60,8 @@ pub(crate) struct FunctionSpec {
     pub(crate) kind: FunctionKind,
     pub(crate) span: Span,
     pub(crate) lazy_allowed: bool,
+    pub(crate) preparsed: bool,
+    pub(crate) no_refs: bool,
 }
 
 impl Parser<'_> {
@@ -83,27 +85,34 @@ impl Parser<'_> {
         let has_direct_eval = self.has_direct_eval;
         let has_var = self.has_var;
         let mut lazy = self.function_lazy_bits(spec.lazy_allowed);
-        // Look ahead past grouping so member and sequence callees are marked immediate too.
-        if matches!(spec.kind, FunctionKind::Expression | FunctionKind::Arrow)
-            && is_immediately_invoked(self.source, spec.span.end as usize)
-        {
-            lazy.set(LazyBits::IMMEDIATE);
-        }
-        if spec.expr_body.is_none() {
-            let stmts = self.arena.stmt_items(spec.body);
-            if let Err(error) = decl_scope::check_scope_list(
-                &self.arena,
-                self.atoms,
-                self.var_scopes.top_mut(),
-                stmts,
-                spec.params,
-                &[],
-                spec.strict,
-                ScopeKind::TopLevel,
-            ) {
-                self.record_scope_error(error);
+        if spec.preparsed {
+            lazy.set(LazyBits::PREPARSED);
+            if spec.no_refs {
+                lazy.set(LazyBits::NO_REFS);
             }
-            self.var_scopes.pop_boundary();
+        } else {
+            // Look ahead past grouping so member and sequence callees are marked immediate too.
+            if matches!(spec.kind, FunctionKind::Expression | FunctionKind::Arrow)
+                && is_immediately_invoked(self.source, spec.span.end as usize)
+            {
+                lazy.set(LazyBits::IMMEDIATE);
+            }
+            if spec.expr_body.is_none() {
+                let stmts = self.arena.stmt_items(spec.body);
+                if let Err(error) = decl_scope::check_scope_list(
+                    &self.arena,
+                    self.atoms,
+                    self.var_scopes.top_mut(),
+                    stmts,
+                    spec.params,
+                    &[],
+                    spec.strict,
+                    ScopeKind::TopLevel,
+                ) {
+                    self.record_scope_error(error);
+                }
+                self.var_scopes.pop_boundary();
+            }
         }
         let free_refs = self.restore_scope(saved, spec.body, !spec.strict, spec.name);
         self.arena.push_function(FunctionAst {
@@ -678,16 +687,11 @@ impl Parser<'_> {
                 kind,
                 span,
                 lazy_allowed: true,
+                preparsed,
+                no_refs,
             },
             saved,
         )?;
-        if preparsed {
-            let lazy = &mut self.arena.functions[func.0 as usize].lazy;
-            lazy.set(LazyBits::PREPARSED);
-            if no_refs {
-                lazy.set(LazyBits::NO_REFS);
-            }
-        }
         Ok((func, span))
     }
 
@@ -766,16 +770,11 @@ impl Parser<'_> {
                 kind: FunctionKind::Method,
                 span,
                 lazy_allowed: header_ok,
+                preparsed,
+                no_refs,
             },
             saved,
         )?;
-        if preparsed {
-            let lazy = &mut self.arena.functions[func.0 as usize].lazy;
-            lazy.set(LazyBits::PREPARSED);
-            if no_refs {
-                lazy.set(LazyBits::NO_REFS);
-            }
-        }
         Ok(func)
     }
 
