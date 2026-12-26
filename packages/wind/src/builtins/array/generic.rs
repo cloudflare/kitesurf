@@ -780,7 +780,7 @@ pub(super) fn array_concat_is_default(vm: &mut Vm) -> bool {
 pub(crate) fn check_array_protocol_flags(
     vm: &Vm,
     array_proto: ObjectId,
-) -> (u16, Option<ObjectId>) {
+) -> (u32, Option<ObjectId>) {
     let Some(ctor) = own_entry(vm, array_proto, Atom::CONSTRUCTOR) else {
         return (0, None);
     };

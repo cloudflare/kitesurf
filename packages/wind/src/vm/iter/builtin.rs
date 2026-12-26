@@ -178,26 +178,27 @@ fn open_collection(
     plain
 }
 
-pub(super) const ARRAY_INTACT: u16 = 1;
-pub(super) const MAP_INTACT: u16 = 2;
-pub(crate) const ARRAY_SPECIES_INTACT: u16 = 4;
-pub(crate) const ARRAY_CONCAT_INTACT: u16 = 8;
-pub(super) const GENERATOR_INTACT: u16 = 16;
-pub(super) const ASYNC_GENERATOR_INTACT: u16 = 32;
-pub(super) const GENERATOR_RETURN_INTACT: u16 = 64;
-pub(super) const SET_INTACT: u16 = 128;
-pub(super) const STRING_INTACT: u16 = 256;
-pub(super) const ARRAY_ITER_SELF_INTACT: u16 = 512;
-pub(super) const MAP_ITER_SELF_INTACT: u16 = 1024;
-pub(super) const SET_ITER_SELF_INTACT: u16 = 2048;
-pub(super) const TYPED_ARRAY_INTACT: u16 = 4096;
-pub(super) const ARRAY_METHODS_INTACT: u16 = 8192;
-pub(super) const MAP_METHODS_INTACT: u16 = 16384;
-pub(super) const SET_METHODS_INTACT: u16 = 32768;
+pub(super) const ARRAY_INTACT: u32 = 1;
+pub(super) const MAP_INTACT: u32 = 2;
+pub(crate) const ARRAY_SPECIES_INTACT: u32 = 4;
+pub(crate) const ARRAY_CONCAT_INTACT: u32 = 8;
+pub(super) const GENERATOR_INTACT: u32 = 16;
+pub(super) const ASYNC_GENERATOR_INTACT: u32 = 32;
+pub(super) const GENERATOR_RETURN_INTACT: u32 = 64;
+pub(super) const SET_INTACT: u32 = 128;
+pub(super) const STRING_INTACT: u32 = 256;
+pub(super) const ARRAY_ITER_SELF_INTACT: u32 = 512;
+pub(super) const MAP_ITER_SELF_INTACT: u32 = 1024;
+pub(super) const SET_ITER_SELF_INTACT: u32 = 2048;
+pub(super) const TYPED_ARRAY_INTACT: u32 = 4096;
+pub(super) const ARRAY_METHODS_INTACT: u32 = 8192;
+pub(super) const MAP_METHODS_INTACT: u32 = 16384;
+pub(super) const SET_METHODS_INTACT: u32 = 32768;
+pub(super) const REGEXP_ITER_SELF_INTACT: u32 = 65536;
 
 /// Cached epoch and bitmask for unchanged built-in iteration prototypes. Any write to a
 /// watched prototype bumps the epoch and invalidates this entry.
-pub(crate) type KnownIteration = Option<(u64, ObjectId, u16)>;
+pub(crate) type KnownIteration = Option<(u64, ObjectId, u32)>;
 
 pub(super) const CURSOR_MASK: u32 = 0x0FFF_FFFF;
 const WIDE_TAG_SHIFT: u32 = 40;
@@ -286,9 +287,9 @@ fn has_no_return(vm: &mut Vm) -> bool {
 }
 
 /// Whether built-in iteration prototypes are unchanged since the last check. Returns a
-/// `u16` bitmask so the cold check stays in one Wasm register without a stack slot.
+/// `u32` bitmask so the cold check stays in one Wasm register without a stack slot.
 #[inline]
-fn iteration_flags(vm: &mut Vm) -> u16 {
+fn iteration_flags(vm: &mut Vm) -> u32 {
     let epoch = vm.heap.shapes.global_proto_epoch();
     match vm.array_iteration {
         Some((seen, proto, flags)) if seen == epoch && Some(proto) == vm.intrinsics.array_proto => {
@@ -326,6 +327,11 @@ pub(super) fn map_iter_self_intact(vm: &mut Vm) -> bool {
 #[inline]
 pub(super) fn set_iter_self_intact(vm: &mut Vm) -> bool {
     iteration_flags(vm) & SET_ITER_SELF_INTACT != 0
+}
+
+#[inline]
+pub(crate) fn regexp_iter_self_intact(vm: &mut Vm) -> bool {
+    iteration_flags(vm) & REGEXP_ITER_SELF_INTACT != 0
 }
 
 /// Whether strings still iterate the built-in way, with no `return` to call on an early end.
@@ -367,14 +373,14 @@ fn creates_string_iterators(vm: &mut Vm, iter_proto: Option<ObjectId>) -> bool {
 
 #[inline(never)]
 #[rustfmt::skip]
-fn check(vm: &mut Vm) -> u16 {
+fn check(vm: &mut Vm) -> u32 {
     let (Some(arrays), Some(array_iter)) = (
         vm.intrinsics.array_proto,
         vm.intrinsics.array_iterator.proto,
     ) else {
         return 0;
     };
-    let mut flags = 0u16;
+    let mut flags = 0u32;
     if creates_iterators(vm) && inherits_no_return(vm, Some(array_iter)) {
         flags |= ARRAY_INTACT;
     }
@@ -471,6 +477,19 @@ fn check(vm: &mut Vm) -> u16 {
             flags |= ASYNC_GENERATOR_INTACT;
         }
         ic::watch(vm, async_gen_proto, None);
+    }
+    if let Some(regexp_iter) = vm.intrinsics.regexp_iterator.proto {
+        if holds_method(
+            vm,
+            regexp_iter,
+            Atom::NEXT,
+            vm.intrinsics.regexp_iterator.next,
+        ) && inherits_iterator_self(vm, regexp_iter)
+            && inherits_no_return(vm, Some(regexp_iter))
+        {
+            flags |= REGEXP_ITER_SELF_INTACT;
+        }
+        ic::watch(vm, regexp_iter, None);
     }
     let epoch = vm.heap.shapes.global_proto_epoch();
     vm.array_iteration = Some((epoch, arrays, flags));
@@ -779,6 +798,9 @@ pub(crate) fn advance_builtin(
         id if id == intrinsics.array_iterator.next => array::iterator_step(vm, host, iterator)?,
         id if id == intrinsics.map_iterator.next => collections::map_iterator_step(vm, iterator)?,
         id if id == intrinsics.set_iterator.next => collections::set_iterator_step(vm, iterator)?,
+        id if id == intrinsics.regexp_iterator.next => {
+            crate::builtins::regexp::match_all_iter_step(vm, host, iterator)?
+        }
         Some(_) => {
             let Some(generator) = resume::original(vm, iterator, next) else {
                 return Ok(None);

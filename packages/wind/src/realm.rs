@@ -112,6 +112,7 @@ pub struct Intrinsics {
     pub set_values: Option<ObjectId>,
     pub map_iterator: IteratorIds,
     pub set_iterator: IteratorIds,
+    pub regexp_iterator: IteratorIds,
     pub generator: IteratorIds,
     pub generator_return: Option<ObjectId>,
     pub async_generator: IteratorIds,
@@ -263,6 +264,7 @@ impl Intrinsics {
             set_values,
             map_iterator,
             set_iterator,
+            regexp_iterator,
             generator,
             generator_return,
             async_generator,
@@ -358,6 +360,7 @@ impl Intrinsics {
         array_iterator.visit_roots(visit);
         map_iterator.visit_roots(visit);
         set_iterator.visit_roots(visit);
+        regexp_iterator.visit_roots(visit);
         generator.visit_roots(visit);
         async_generator.visit_roots(visit);
         promise.visit_roots(visit);

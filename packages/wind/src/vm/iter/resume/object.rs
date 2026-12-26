@@ -42,6 +42,9 @@ pub(crate) fn step_object_iter(vm: &mut Vm, word: u32, payload: u32, instr_pc: u
         if next_id.is_some() && next_id == vm.intrinsics.set_iterator.next {
             return step_collection_iterator(vm, id, base, iter, arg0, payload, false);
         }
+        if next_id.is_some() && next_id == vm.intrinsics.regexp_iterator.next {
+            return step_regexp_iterator(vm, id, base, iter, arg0, payload);
+        }
         return 2;
     }
     match iterator.as_i32().filter(|&p| p < 0) {
@@ -250,4 +253,34 @@ pub(super) fn save_values(from: &[Value], to: &mut [Value]) -> bool {
         gc |= src.is_gc_managed();
     }
     gc
+}
+
+/// Steps an intact plain RegExp string iterator directly into the loop register without
+/// allocating `{ value, done }`; falls back to `exec_ext` on custom `exec` or fuel errors.
+#[inline(never)]
+fn step_regexp_iterator(
+    vm: &mut Vm,
+    id: ObjectId,
+    base: usize,
+    iter: usize,
+    arg0: u16,
+    payload: u32,
+) -> i32 {
+    let val_slot = base + usize::from(arg0 as u8);
+    let base_delta = 2 + crate::vm::sign_extend_24(payload) as i32;
+    if base_delta <= 0 || iter + 2 >= vm.regs.len() || val_slot >= vm.regs.len() {
+        return -1;
+    }
+    match crate::builtins::regexp::step_match_all_iter(vm, id) {
+        Some(Ok(Some(item))) => {
+            vm.regs[val_slot] = item;
+            base_delta + ((payload >> 24) & 1) as i32
+        }
+        Some(Ok(None)) => {
+            vm.regs[val_slot] = Value::UNDEFINED;
+            vm.regs[iter + 2] = Value::TRUE;
+            base_delta
+        }
+        Some(Err(_)) | None => -1,
+    }
 }

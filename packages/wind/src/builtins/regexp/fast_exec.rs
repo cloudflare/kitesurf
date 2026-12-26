@@ -5,7 +5,7 @@
 use super::*;
 use crate::heap::{FLAG_IS_PROTO, RegExpProtocol};
 
-const NO_SINGLE: u32 = u32::MAX;
+pub(super) const NO_SINGLE: u32 = u32::MAX;
 
 #[inline(always)]
 fn match_shape_fast(vm: &mut Vm) -> ShapeId {
@@ -161,7 +161,7 @@ fn collect_many_captures(
 }
 
 #[inline(never)]
-fn build_match_array_0(vm: &mut Vm, input: Sid, packed: u64, single_raw: u32) -> V {
+pub(super) fn build_match_array_0(vm: &mut Vm, input: Sid, packed: u64, single_raw: u32) -> V {
     let start = packed as u32;
     let end = (packed >> 32) as u32;
     let input_value = sv(input);
