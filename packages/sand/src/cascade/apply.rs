@@ -2867,6 +2867,7 @@ fn apply_one(
             eval: ctx,
             dark_mode: env.dark_mode,
             limits,
+            writing_mode: s.box_style.writing_mode,
         };
         let Some(value) = ext::parse(row.syntax, v, pool, &ext_ctx) else {
             return false;

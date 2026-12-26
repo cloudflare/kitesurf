@@ -39,6 +39,7 @@ fn run(syntax: &'static Syntax, text: &str, limits: &StyleLimits) -> Option<(Ext
         eval: &eval,
         dark_mode: false,
         limits,
+        writing_mode: crate::computed::WritingMode::HorizontalTb,
     };
     let mut pool = StylePool::new();
     let value = parse(syntax, text, &mut pool, &ctx)?;

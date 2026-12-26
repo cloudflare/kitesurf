@@ -62,6 +62,7 @@ pub fn initial_value(pool: &StylePool, id: PropertyId) -> Option<ExtValue> {
         eval: &eval,
         dark_mode: false,
         limits: &limits,
+        writing_mode: crate::computed::WritingMode::HorizontalTb,
     };
     let mut scratch = StylePool::new();
     let value = parse(row.syntax, row.initial, &mut scratch, &ctx)?;
@@ -90,6 +91,7 @@ mod wiring_tests {
                     eval: &eval,
                     dark_mode: false,
                     limits: &limits,
+                    writing_mode: crate::computed::WritingMode::HorizontalTb,
                 };
                 let mut pool = StylePool::new();
                 assert!(

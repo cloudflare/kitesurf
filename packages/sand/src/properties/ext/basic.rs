@@ -60,7 +60,24 @@ pub static ROWS: &[ExtRow] = &[
     ExtRow {
         id: PropertyId::Resize,
         initial: "none",
-        syntax: &Syntax::Keywords(&["none", "both", "horizontal", "vertical", "inline", "block"]),
+        syntax: &Syntax::AxisAliases {
+            horizontal: &[
+                ("none", "none"),
+                ("both", "both"),
+                ("horizontal", "horizontal"),
+                ("vertical", "vertical"),
+                ("inline", "horizontal"),
+                ("block", "vertical"),
+            ],
+            vertical: &[
+                ("none", "none"),
+                ("both", "both"),
+                ("horizontal", "horizontal"),
+                ("vertical", "vertical"),
+                ("inline", "vertical"),
+                ("block", "horizontal"),
+            ],
+        },
     },
     ExtRow {
         id: PropertyId::ScrollBehavior,

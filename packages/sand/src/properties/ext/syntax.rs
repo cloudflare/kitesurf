@@ -4,12 +4,14 @@
 
 //! Static syntax combinators over CSS component values.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::cascade::apply::parse::resolve_color_value;
 use crate::computed::bg_filters::parse_background_images;
 use crate::computed::types::{LengthPct, Rgba8};
+use crate::computed::WritingMode;
 use crate::computed::StylePool;
 use crate::limits::StyleLimits;
 use crate::properties::parse_css_wide;
@@ -26,6 +28,7 @@ pub struct ExtCtx<'a> {
     pub eval: &'a EvalContext,
     pub dark_mode: bool,
     pub limits: &'a StyleLimits,
+    pub writing_mode: WritingMode,
 }
 
 /// Static grammar for one `Ext` property value.
@@ -33,6 +36,10 @@ pub struct ExtCtx<'a> {
 pub enum Syntax {
     Keywords(&'static [&'static str]),
     Alias(&'static [(&'static str, &'static str)]),
+    AxisAliases {
+        horizontal: &'static [(&'static str, &'static str)],
+        vertical: &'static [(&'static str, &'static str)],
+    },
     Integer {
         min: i32,
         max: i32,
@@ -418,6 +425,25 @@ fn parse_node<'a>(
                 .find(|(input, _)| input.eq_ignore_ascii_case(&ident))?;
             Some(Some(ExtValue::Keyword(computed)))
         }
+        Syntax::AxisAliases {
+            horizontal,
+            vertical,
+        } => {
+            let component = input.next_component()?;
+            if component.kind() != ComponentKind::Ident {
+                return None;
+            }
+            let ident = unescape_css(component.text());
+            let table = if matches!(ctx.writing_mode, WritingMode::HorizontalTb) {
+                *horizontal
+            } else {
+                *vertical
+            };
+            let (_, computed) = table
+                .iter()
+                .find(|(input, _)| input.eq_ignore_ascii_case(&ident))?;
+            Some(Some(ExtValue::Keyword(computed)))
+        }
         Syntax::Integer { min, max } => {
             let component = input.next_component()?;
             let (value, is_math) = match component.kind() {
@@ -425,8 +451,9 @@ fn parse_node<'a>(
                     (f64::from(component.text().parse::<i32>().ok()?), false)
                 }
                 ComponentKind::Function => {
-                    let rounded = eval_number(component.text(), ctx.eval, ctx.limits)?.round();
-                    (rounded, true)
+                    let value = eval_number(component.text(), ctx.eval, ctx.limits)?;
+                    let clamped = value.min(f64::from(f32::MAX)).max(f64::from(f32::MIN));
+                    ((clamped + 0.5).floor(), true)
                 }
                 _ => return None,
             };
@@ -436,7 +463,17 @@ fn parse_node<'a>(
         Syntax::Number { min, max } => {
             let component = input.next_component()?;
             let (value, is_math) = match component.kind() {
-                ComponentKind::Number => (f64::from(component.number()), false),
+                ComponentKind::Number => {
+                    let raw = f64::from(component.number());
+                    let value = if raw == f64::INFINITY {
+                        f64::from(f32::MAX)
+                    } else if raw == f64::NEG_INFINITY {
+                        f64::from(f32::MIN)
+                    } else {
+                        raw
+                    };
+                    (value, false)
+                }
                 ComponentKind::Function => {
                     (eval_number(component.text(), ctx.eval, ctx.limits)?, true)
                 }
@@ -779,6 +816,40 @@ pub fn parse_part(
     parse_node(syntax, input, pool, ctx, 0)?
 }
 
+fn close_open_blocks<'a>(text: &'a str, limits: &StyleLimits) -> Option<Cow<'a, str>> {
+    let (tokens, truncated) = tokenize(text, limits);
+    if truncated {
+        return None;
+    }
+    let mut stack: Vec<u8> = Vec::new();
+    for token in &tokens {
+        match token.kind {
+            TokenKind::Function | TokenKind::LParen => stack.push(b')'),
+            TokenKind::LBracket => stack.push(b']'),
+            TokenKind::LBrace => stack.push(b'}'),
+            TokenKind::RParen if stack.last() == Some(&b')') => {
+                stack.pop();
+            }
+            TokenKind::RBracket if stack.last() == Some(&b']') => {
+                stack.pop();
+            }
+            TokenKind::RBrace if stack.last() == Some(&b'}') => {
+                stack.pop();
+            }
+            _ => {}
+        }
+    }
+    if stack.is_empty() {
+        return Some(Cow::Borrowed(text));
+    }
+    let mut closed = String::with_capacity(text.len() + stack.len());
+    closed.push_str(text);
+    for closer in stack.iter().rev() {
+        closed.push(*closer as char);
+    }
+    Some(Cow::Owned(closed))
+}
+
 /// Parse `text` completely against `syntax`.
 pub fn parse(
     syntax: &'static Syntax,
@@ -786,10 +857,102 @@ pub fn parse(
     pool: &mut StylePool,
     ctx: &ExtCtx<'_>,
 ) -> Option<ExtValue> {
-    let mut input = Input::new(text, ctx.limits)?;
+    let closed = close_open_blocks(text, ctx.limits)?;
+    let mut input = Input::new(closed.as_ref(), ctx.limits)?;
     let value = parse_node(syntax, &mut input, pool, ctx, 0)??;
     if input.peek().is_some() {
         return None;
     }
     Some(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::values::calc::EvalContext;
+
+    fn parse_value(syntax: &'static Syntax, text: &str) -> Option<ExtValue> {
+        let eval = EvalContext::default();
+        let limits = StyleLimits::default();
+        let ctx = ExtCtx {
+            eval: &eval,
+            dark_mode: false,
+            limits: &limits,
+            writing_mode: WritingMode::HorizontalTb,
+        };
+        let mut pool = StylePool::new();
+        parse(syntax, text, &mut pool, &ctx)
+    }
+
+    #[test]
+    fn integer_calc_rounds_like_stylo() {
+        let syntax = Box::leak(Box::new(Syntax::Integer { min: -10, max: 10 }));
+        assert_eq!(
+            parse_value(syntax, "calc(-2.5)"),
+            Some(ExtValue::Integer(-2))
+        );
+        assert_eq!(
+            parse_value(syntax, "calc(-3.6)"),
+            Some(ExtValue::Integer(-4))
+        );
+        assert_eq!(parse_value(syntax, "calc(2.5)"), Some(ExtValue::Integer(3)));
+    }
+
+    #[test]
+    fn unclosed_function_closes_at_end() {
+        let inner = Box::leak(Box::new(Syntax::Length { min: 0.0 }));
+        let func = Box::leak(Box::new(Syntax::Func("foo", inner)));
+        assert_eq!(
+            parse_value(func, "foo(10px"),
+            Some(ExtValue::Func {
+                name: "foo",
+                args: Box::new(ExtValue::Px(10.0)),
+            })
+        );
+        assert_eq!(parse_value(inner, "calc(10px"), Some(ExtValue::Px(10.0)));
+    }
+
+    #[test]
+    fn finite_literal_over_f32_is_clamped() {
+        let syntax = Box::leak(Box::new(Syntax::Number {
+            min: 0.0,
+            max: f32::MAX,
+        }));
+        assert_eq!(
+            parse_value(syntax, "1e40"),
+            Some(ExtValue::Number(f32::MAX))
+        );
+        assert_eq!(parse_value(syntax, "-1e40"), None);
+        let bounded = Box::leak(Box::new(Syntax::Number { min: 0.0, max: 1.0 }));
+        assert_eq!(parse_value(bounded, "1e40"), None);
+    }
+
+    #[test]
+    fn axis_aliases_follow_writing_mode() {
+        let syntax = Box::leak(Box::new(Syntax::AxisAliases {
+            horizontal: &[("inline", "horizontal"), ("block", "vertical")],
+            vertical: &[("inline", "vertical"), ("block", "horizontal")],
+        }));
+        let eval = EvalContext::default();
+        let limits = StyleLimits::default();
+        let mut pool = StylePool::new();
+        let h = ExtCtx {
+            eval: &eval,
+            dark_mode: false,
+            limits: &limits,
+            writing_mode: WritingMode::HorizontalTb,
+        };
+        assert_eq!(
+            parse(syntax, "inline", &mut pool, &h),
+            Some(ExtValue::Keyword("horizontal"))
+        );
+        let v = ExtCtx {
+            writing_mode: WritingMode::VerticalRl,
+            ..h
+        };
+        assert_eq!(
+            parse(syntax, "inline", &mut pool, &v),
+            Some(ExtValue::Keyword("vertical"))
+        );
+    }
 }
