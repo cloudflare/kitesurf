@@ -5,13 +5,14 @@
 //! Timer, animation frame, idle callback and microtask scheduling.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 
 use wind::error::JsError;
 use wind::host::HostHooks;
 use wind::value::Value;
 use wind::vm::{Vm, is_callable};
 
-use crate::state::{type_error, with_state, with_state_mut};
+use crate::state::{TimerEntry, TimerQueue, type_error, with_state, with_state_mut};
 
 use super::helpers::{
     arg, define_prop, get_prop_named, global_object_value, new_object_with_proto, promise_resolve,
@@ -196,6 +197,12 @@ pub(super) fn queue_microtask_native(
 /// 120 s chunk timeout) do not fire during page load.
 pub const MAX_TIMER_ADVANCE_MS: f64 = 2000.0;
 
+/// Maximum requestAnimationFrame callbacks one clock-advancing drain may run.
+const MAX_RAF_PER_DRAIN: usize = 2;
+
+/// Maximum times one repeating setInterval ID may fire in a single drain call.
+const MAX_INTERVAL_FIRES_PER_DRAIN: usize = 4;
+
 thread_local! {
     static IN_LOAD_PAGE: Cell<bool> = const { Cell::new(false) };
 }
@@ -249,9 +256,10 @@ fn advance_idle_clock(base_now: f64, max_advance_ms: f64) {
             return;
         }
         let horizon = base_now + MAX_TIMER_ADVANCE_MS.max(max_advance_ms);
-        let pending = s.timers.entries.iter().any(|e| {
-            !e.cancelled && !e.is_raf && e.interval_ms != Some(-1.0) && e.due_ms <= horizon
-        });
+        let pending =
+            s.timers.entries.iter().any(|e| {
+                !e.cancelled && !e.is_raf && e.interval_ms.is_none() && e.due_ms <= horizon
+            });
         if !pending {
             return;
         }
@@ -260,6 +268,45 @@ fn advance_idle_clock(base_now: f64, max_advance_ms: f64) {
             s.timers.now_ms = limit;
         }
     });
+}
+
+/// Pops the earliest eligible timer like `TimerQueue::pop_next`, skipping deferred rAF entries
+/// and repeating intervals that already hit their per-drain cap.
+fn pop_next_drain_entry(
+    timers: &mut TimerQueue,
+    advance_clock: bool,
+    max_advance_ms: f64,
+    allow_raf: bool,
+    interval_fires: &HashMap<u32, usize>,
+) -> Option<TimerEntry> {
+    timers.entries.retain(|e| !e.cancelled);
+    let now_ms = timers.now_ms;
+    let limit = now_ms + max_advance_ms.max(0.0);
+    let best_idx = timers
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| {
+            let due = if advance_clock {
+                e.due_ms <= limit
+            } else {
+                e.due_ms <= now_ms
+            };
+            let fires = interval_fires.get(&e.id).copied().unwrap_or(0);
+            due && (allow_raf || !e.is_raf) && fires < MAX_INTERVAL_FIRES_PER_DRAIN
+        })
+        .min_by(|(_, a), (_, b)| {
+            a.due_ms
+                .partial_cmp(&b.due_ms)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.id.cmp(&b.id))
+        })
+        .map(|(i, _)| i)?;
+    let entry = timers.entries.remove(best_idx);
+    if entry.due_ms > timers.now_ms {
+        timers.now_ms = entry.due_ms;
+    }
+    Some(entry)
 }
 
 /// Drains microtasks, flushes mutation observers, runs due timers, and reschedules intervals.
@@ -273,6 +320,8 @@ pub fn drain_timers_and_microtasks(
     tick_animations();
     let base_now = with_state(|s| s.timers.now_ms);
     let mut steps = 0usize;
+    let mut raf_count = 0usize;
+    let mut interval_fires: HashMap<u32, usize> = HashMap::new();
     while steps < max_steps {
         match wind::builtins::promise::drain_microtasks(vm, host, max_steps - steps) {
             Ok(count) => steps += count,
@@ -285,28 +334,37 @@ pub fn drain_timers_and_microtasks(
         if steps >= max_steps {
             break;
         }
+        let allow_raf = !advance_clock || raf_count < MAX_RAF_PER_DRAIN;
         let next = with_state_mut(|s| {
             let remaining = if advance_clock {
                 (base_now + max_advance_ms.max(0.0) - s.timers.now_ms).max(0.0)
             } else {
                 0.0
             };
-            s.timers.pop_next(advance_clock, remaining)
+            pop_next_drain_entry(
+                &mut s.timers,
+                advance_clock,
+                remaining,
+                allow_raf,
+                &interval_fires,
+            )
         });
         let Some(entry) = next else {
             break;
         };
         steps += 1;
         if entry.is_raf {
+            raf_count += 1;
             tick_animations();
         }
         let is_idle = entry.interval_ms == Some(-1.0);
         if let Some(interval) = entry.interval_ms
             && interval > 0.0
         {
+            *interval_fires.entry(entry.id).or_insert(0) += 1;
             let due = with_state(|s| s.timers.now_ms) + interval;
             with_state_mut(|s| {
-                s.timers.entries.push(crate::state::TimerEntry {
+                s.timers.entries.push(TimerEntry {
                     id: entry.id,
                     due_ms: due,
                     interval_ms: Some(interval),

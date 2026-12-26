@@ -4,11 +4,155 @@
 
 //! WHATWG Streams (`ReadableStream`, `WritableStream`, `TransformStream`, queuing strategies).
 
-use wind::host::HostHooks;
-use wind::vm::Vm;
+use wind::error::{ErrorKind, JsError};
+use wind::host::{HostHooks, PropDesc};
+use wind::value::{ObjectId, Value};
+use wind::vm::{Vm, define_own_property, get_property};
+
+use crate::strings::intern_js_str;
+
+const LAZY_SET_BIT: u16 = 0x8000;
+const MAKE_BYTE_STREAM_INDEX: u16 = 13;
+const STREAM_GLOBAL_NAMES: &[&str] = &[
+    "ReadableStream",
+    "WritableStream",
+    "TransformStream",
+    "ByteLengthQueuingStrategy",
+    "CountQueuingStrategy",
+    "ReadableStreamDefaultReader",
+    "ReadableStreamBYOBReader",
+    "ReadableStreamDefaultController",
+    "ReadableByteStreamController",
+    "ReadableStreamBYOBRequest",
+    "WritableStreamDefaultWriter",
+    "WritableStreamDefaultController",
+    "TransformStreamDefaultController",
+    "__ks_makeByteStream",
+];
+
+fn streams_ready(vm: &mut Vm) -> bool {
+    let atom = vm.intern("__ks_streams_ready");
+    vm.global_binding(atom).is_some()
+}
+
+fn lazy_meta_scan_active(vm: &mut Vm) -> bool {
+    let atom = vm.intern("__ks_lazy_meta_scan");
+    vm.global_binding(atom)
+        .is_some_and(|binding| binding.value.as_bool() == Some(true))
+}
+
+fn ensure_streams_installed(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<(), JsError> {
+    if streams_ready(vm) {
+        return Ok(());
+    }
+    vm.eval_source(STREAMS_JS, host)?;
+    let scan = vm.intern("__ks_lazy_meta_scan");
+    vm.declare_global(scan, Value::TRUE, true);
+    crate::idl::apply_webidl_metadata(vm, host);
+    vm.declare_global(scan, Value::FALSE, true);
+    let ready = vm.intern("__ks_streams_ready");
+    vm.declare_global(ready, Value::TRUE, true);
+    Ok(())
+}
+
+fn streams_placeholder_fn(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Err(JsError::new(ErrorKind::TypeError, "Illegal constructor"))
+}
+
+fn stream_placeholder(vm: &mut Vm) -> Value {
+    let marker = vm.intern("__ks_streams_placeholder");
+    if let Some(binding) = vm.global_binding(marker) {
+        return binding.value;
+    }
+    let atom = vm.intern("Streams");
+    let placeholder = vm.register_native(atom, streams_placeholder_fn);
+    vm.declare_global(marker, placeholder, true);
+    placeholder
+}
+
+fn lazy_receiver(vm: &Vm, this: Value) -> Value {
+    if this.is_object() {
+        this
+    } else if let Some(global) = vm.global_object {
+        Value::from_object(global)
+    } else {
+        Value::UNDEFINED
+    }
+}
+
+fn install_lazy_stream_property(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: ObjectId,
+    name: &str,
+    index: u16,
+) {
+    let atom = vm.intern(name);
+    let getter = vm.register_magic_native(atom, streams_lazy, index);
+    let setter = vm.register_magic_native(atom, streams_lazy, index | LAZY_SET_BIT);
+    let descriptor = PropDesc {
+        value: None,
+        writable: None,
+        get: Some(getter),
+        set: Some(setter),
+        enumerable: Some(index == MAKE_BYTE_STREAM_INDEX),
+        configurable: Some(true),
+    };
+    let key = intern_js_str(vm, name);
+    let _ = define_own_property(vm, host, Value::from_object(target), key, &descriptor);
+}
+
+fn streams_lazy(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+    magic: u16,
+) -> Result<Value, JsError> {
+    let is_setter = magic & LAZY_SET_BIT != 0;
+    let index = magic & !LAZY_SET_BIT;
+    let Some(&name) = STREAM_GLOBAL_NAMES.get(usize::from(index)) else {
+        return Ok(Value::UNDEFINED);
+    };
+    if is_setter {
+        ensure_streams_installed(vm, host)?;
+        let value = args.first().copied().unwrap_or(Value::UNDEFINED);
+        let target = lazy_receiver(vm, this);
+        if target.is_object() {
+            let key = intern_js_str(vm, name);
+            let enumerable = index == MAKE_BYTE_STREAM_INDEX;
+            let descriptor = PropDesc::data(value, true, enumerable, true);
+            let _ = define_own_property(vm, host, target, key, &descriptor)?;
+        }
+        return Ok(value);
+    }
+    let helper = index == MAKE_BYTE_STREAM_INDEX;
+    // IDL metadata probes globals before any script runs; answer with a placeholder
+    // so Streams JS still evaluates lazily on the first real page access.
+    if !helper && !streams_ready(vm) && (vm.frames.is_empty() || lazy_meta_scan_active(vm)) {
+        return Ok(stream_placeholder(vm));
+    }
+    ensure_streams_installed(vm, host)?;
+    let target = lazy_receiver(vm, this);
+    let atom = vm.intern(name);
+    get_property(vm, host, target, atom)
+}
 
 pub(super) fn install_streams(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
-    let _ = vm.eval_source(STREAMS_JS, host);
+    if streams_ready(vm) {
+        return;
+    }
+    let Some(global) = vm.global_object else {
+        return;
+    };
+    for (index, name) in STREAM_GLOBAL_NAMES.iter().enumerate() {
+        install_lazy_stream_property(vm, host, global, name, index as u16);
+    }
 }
 
 const STREAMS_JS: &str = r#"(function(g){
@@ -2742,18 +2886,21 @@ installGlobalCtor("TransformStreamDefaultController", TransformStreamDefaultCont
 installGlobalCtor("CountQueuingStrategy", CountQueuingStrategy, 1);
 installGlobalCtor("ByteLengthQueuingStrategy", ByteLengthQueuingStrategy, 1);
 
-g.__ks_makeByteStream = function(bytes) {
-  var data = new Uint8ArrayCtor(bytes);
-  return new ReadableStream({
-    type: "bytes",
-    start: function(c) {
-      if (data.length === 0) { c.close(); return; }
-      var chunkSize = data.length > 1 ? MathCeil(data.length / 2) : data.length;
-      for (var i = 0; i < data.length; i += chunkSize) {
-        c.enqueue(data.slice(i, i + chunkSize));
+defProp(g, "__ks_makeByteStream", {
+  value: function __ks_makeByteStream(bytes) {
+    var data = new Uint8ArrayCtor(bytes);
+    return new ReadableStream({
+      type: "bytes",
+      start: function(c) {
+        if (data.length === 0) { c.close(); return; }
+        var chunkSize = data.length > 1 ? MathCeil(data.length / 2) : data.length;
+        for (var i = 0; i < data.length; i += chunkSize) {
+          c.enqueue(data.slice(i, i + chunkSize));
+        }
+        c.close();
       }
-      c.close();
-    }
-  });
-};
+    });
+  },
+  writable: true, enumerable: true, configurable: true
+});
 })(globalThis);"#;

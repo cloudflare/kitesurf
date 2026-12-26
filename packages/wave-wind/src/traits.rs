@@ -20,6 +20,15 @@ use wave_text::TextContext;
 /// Maximum cached parsed CSS selectors per document.
 const MAX_SELECTOR_CACHE: usize = 256;
 
+/// Node count that enables per-layout cache trimming.
+const HUGE_DOCUMENT_NODES: usize = 50_000;
+
+/// Node count that enables low-memory layout with offscreen block virtualization.
+pub(crate) const LOW_MEMORY_DOCUMENT_NODES: usize = 100_000;
+
+/// Selector cache entries kept before trimming on huge documents.
+const HUGE_DOCUMENT_SELECTOR_CACHE_LIMIT: usize = 64;
+
 /// Damage flags that make layout stale. `Damage::PAINT` is intentionally left in `doc.damage()`
 /// until the next paint, so it must not force a layout pass.
 const LAYOUT_DAMAGE: Damage = Damage::STYLE
@@ -99,24 +108,34 @@ impl WavePage {
         }
     }
 
+    /// Installs a parsed document and resets per-document layout, cache and iframe state.
+    pub fn install_parsed_document(&mut self, doc: Document, has_iframe_hint: bool) {
+        self.doc = doc;
+        self.fragments.clear();
+        self.selector_cache.clear();
+        self.layout = LayoutEngine::new();
+        self.layout
+            .set_low_memory_mode(self.doc.node_count() >= LOW_MEMORY_DOCUMENT_NODES);
+        self.layout_dirty = true;
+        self.animation_time_s = 0.0;
+        self.has_any_iframe = has_iframe_hint;
+        self.initial_iframes.clear();
+        if has_iframe_hint {
+            let root = self.doc.root();
+            self.initial_iframes = self
+                .get_elements_by_tag_name(root, "iframe")
+                .into_iter()
+                .map(|node| node.raw())
+                .collect();
+        }
+    }
+
     pub fn load_html(&mut self, html: &str, url_str: &str) {
         let url = Url::parse(url_str)
             .unwrap_or_else(|_| Url::parse("about:blank").expect("valid about:blank"));
         let viewport = self.doc.viewport();
         let doc = Document::parse_html(html, url, viewport);
-        self.doc = doc;
-        self.fragments.clear();
-        self.selector_cache.clear();
-        self.layout = LayoutEngine::new();
-        self.layout_dirty = true;
-        self.animation_time_s = 0.0;
-        self.has_any_iframe = contains_iframe_tag(html);
-        let root = self.doc.root();
-        self.initial_iframes = self
-            .get_elements_by_tag_name(root, "iframe")
-            .into_iter()
-            .map(|node| node.raw())
-            .collect();
+        self.install_parsed_document(doc, contains_iframe_tag(html));
     }
 
     pub(crate) fn is_initial_iframe(&self, raw: u32) -> bool {
@@ -136,9 +155,18 @@ impl WavePage {
         {
             return;
         }
+        if self.doc.node_count() >= LOW_MEMORY_DOCUMENT_NODES {
+            self.layout.set_low_memory_mode(true);
+        }
         self.doc.resolve_styles_at(self.animation_time_s);
         self.layout
             .layout_document_incremental(&mut self.doc, &mut self.text);
+        if self.doc.node_count() >= HUGE_DOCUMENT_NODES {
+            self.text.shaper.release_spare();
+            if self.selector_cache.len() > HUGE_DOCUMENT_SELECTOR_CACHE_LIMIT {
+                self.selector_cache.clear();
+            }
+        }
         self.layout_dirty = false;
         self.layout_runs += 1;
     }
@@ -168,20 +196,25 @@ impl WavePage {
         bytes
     }
 
-    /// Cached selector parse + query.
-    fn cached_selector(&mut self, selector: &str) -> Result<SelectorList, String> {
-        if let Some(list) = self.selector_cache.get(selector) {
+    /// Cached selector parse + query, borrowing the cached list without cloning it.
+    fn with_selector<R>(
+        &mut self,
+        selector: &str,
+        query: impl FnOnce(&Document, &SelectorList) -> R,
+    ) -> Result<R, String> {
+        let key = selector.trim();
+        if let Some(list) = self.selector_cache.get(key) {
             self.selector_cache_hits += 1;
-            return Ok(list.clone());
+            return Ok(query(&self.doc, list));
         }
         self.selector_cache_misses += 1;
-        let parsed = self.doc.try_parse_selector_list(selector)?;
+        let parsed = self.doc.try_parse_selector_list(key)?;
+        let result = query(&self.doc, &parsed);
         if self.selector_cache.len() >= MAX_SELECTOR_CACHE {
             self.selector_cache.clear();
         }
-        self.selector_cache
-            .insert(selector.to_owned(), parsed.clone());
-        Ok(parsed)
+        self.selector_cache.insert(key.to_owned(), parsed);
+        Ok(result)
     }
 
     #[inline]
@@ -806,26 +839,24 @@ impl WaveElement for WavePage {
         {
             return Ok(self.doc.get_element_by_id(id));
         }
-        let list = self.cached_selector(trimmed)?;
-        Ok(self.doc.query_selector_in_raw(scope, &list))
+        self.with_selector(trimmed, |doc, list| doc.query_selector_in_raw(scope, list))
     }
 
     fn query_selector_all(&mut self, scope: NodeId, selector: &str) -> Result<Vec<NodeId>, String> {
         self.dom_ops += 1;
-        let list = self.cached_selector(selector.trim())?;
-        Ok(self.doc.query_selector_all_in_raw(scope, &list))
+        self.with_selector(selector, |doc, list| {
+            doc.query_selector_all_in_raw(scope, list)
+        })
     }
 
     fn matches(&mut self, node: NodeId, selector: &str) -> Result<bool, String> {
         self.dom_ops += 1;
-        let list = self.cached_selector(selector.trim())?;
-        Ok(self.doc.matches_selector_raw(node, &list))
+        self.with_selector(selector, |doc, list| doc.matches_selector_raw(node, list))
     }
 
     fn closest(&mut self, node: NodeId, selector: &str) -> Result<Option<NodeId>, String> {
         self.dom_ops += 1;
-        let list = self.cached_selector(selector.trim())?;
-        Ok(self.doc.closest_raw(node, &list))
+        self.with_selector(selector, |doc, list| doc.closest_raw(node, list))
     }
 
     fn inner_html(&self, node: NodeId) -> String {

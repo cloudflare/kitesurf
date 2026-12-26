@@ -17,7 +17,7 @@ use crate::traits::{WaveDocument, WaveElement, WaveNode, WavePage};
 use crate::wind_interface;
 
 use super::collections::{make_collection_object, refresh_collection};
-use super::event_target::{dispatch_simple_event, et_add_event_listener};
+use super::event_target::dispatch_simple_event;
 use super::helpers::{
     arg, arg_bool, arg_i32, arg_str, arg_u32, arg_webidl_u32, attr_bool, attr_exists,
     attr_reflect_get, attr_string, bool_of, element_tag, f64_of, first_child_of, get_internal,
@@ -4498,6 +4498,11 @@ wind_interface! {
 }
 
 pub(super) fn install_late_tag_extras(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    let ready = vm.intern("__ks_late_extras_ready");
+    if vm.global_binding(ready).is_some() {
+        return;
+    }
+    vm.declare_global(ready, Value::TRUE, true);
     let protos = with_state(|s| {
         (
             s.protos.tag_protos.get("fieldset").copied(),
@@ -4521,112 +4526,8 @@ pub(super) fn install_late_tag_extras(vm: &mut Vm, host: &mut dyn HostHooks<Vm>)
     super::element_ops::install_late_tag_extras(vm, host);
 }
 
-fn ensure_late_extras_once(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
-    let atom = vm.intern("__ks_late_extras_ready");
-    if vm.global_binding(atom).is_some() {
-        return;
-    }
-    vm.declare_global(atom, Value::TRUE, true);
-    install_late_tag_extras(vm, host);
-}
-
-pub(super) fn event_target_add_event_listener_wrap(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> Result<Value, JsError> {
-    ensure_late_extras_once(vm, host);
-    let atom = vm.intern("__ks_orig_add_event_listener");
-    let original = vm
-        .global_binding(atom)
-        .map(|binding| binding.value)
-        .unwrap_or(Value::UNDEFINED);
-    if !wind::vm::is_callable(vm, original) {
-        return Ok(Value::UNDEFINED);
-    }
-    vm.call_value(original, this, args, host)
-}
-
-fn prime_initial_style_for_load_ext() {
-    let needs = with_state(|s| {
-        if s.ready_state == "complete" || s.page.layout_runs != 0 {
-            return false;
-        }
-        let Some(el) = s.page.document_element() else {
-            return false;
-        };
-        s.page.doc.with_computed_style(el, |_| ()).is_none()
-    });
-    if !needs {
-        return;
-    }
-    let has_sheets = with_state_mut(|s| {
-        s.page.doc.settle_style_elements();
-        s.page.doc.has_style_elements()
-    });
-    if has_sheets {
-        with_state_mut(|s| s.page.doc.resolve_styles());
-    }
-}
-
-pub(super) fn global_add_event_listener_wrap(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> Result<Value, JsError> {
-    ensure_late_extras_once(vm, host);
-    let event_type = arg_str(vm, host, args, 0);
-    if event_type == "load" {
-        prime_initial_style_for_load_ext();
-    }
-    let target = if this.is_object() {
-        this
-    } else if let Some(global) = vm.global_object {
-        Value::from_object(global)
-    } else {
-        this
-    };
-    et_add_event_listener(vm, host, target, args)
-}
-
-fn install_global_add_event_listener_hook(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
-    let Some(global) = vm.global_object else {
-        return;
-    };
-    crate::state::install_method(
-        vm,
-        host,
-        global,
-        "addEventListener",
-        global_add_event_listener_wrap,
-    );
-}
-
-fn install_event_target_late_hook(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    event_target: Option<wind::value::ObjectId>,
-) {
-    if let Some(proto) = event_target
-        && let Ok(original) = get_prop(vm, host, Value::from_object(proto), "addEventListener")
-        && wind::vm::is_callable(vm, original)
-    {
-        let atom = vm.intern("__ks_orig_add_event_listener");
-        vm.declare_global(atom, original, true);
-        crate::state::install_method(
-            vm,
-            host,
-            proto,
-            "addEventListener",
-            event_target_add_event_listener_wrap,
-        );
-    }
-    install_global_add_event_listener_hook(vm, host);
-}
-
 pub(super) fn install_form_extras_all(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    crate::register_late_install(install_late_tag_extras);
     let protos = with_state(|s| {
         (
             s.protos.html_input,
@@ -4639,11 +4540,6 @@ pub(super) fn install_form_extras_all(vm: &mut Vm, host: &mut dyn HostHooks<Vm>)
             s.protos.tag_protos.get("output").copied(),
             s.protos.html_collection,
             s.protos.node_list,
-            s.protos.tag_protos.get("fieldset").copied(),
-            s.protos.tag_protos.get("legend").copied(),
-            s.protos.tag_protos.get("meter").copied(),
-            s.protos.tag_protos.get("progress").copied(),
-            s.protos.event_target,
         )
     });
     if let Some(proto) = protos.0 {
@@ -4693,17 +4589,4 @@ pub(super) fn install_form_extras_all(vm: &mut Vm, host: &mut dyn HostHooks<Vm>)
             super::helpers::ctor_illegal,
         );
     }
-    if let Some(proto) = protos.10 {
-        install_fieldset_extras(vm, host, proto);
-    }
-    if let Some(proto) = protos.11 {
-        install_legend_extras(vm, host, proto);
-    }
-    if let Some(proto) = protos.12 {
-        install_meter_extras(vm, host, proto);
-    }
-    if let Some(proto) = protos.13 {
-        install_progress_extras(vm, host, proto);
-    }
-    install_event_target_late_hook(vm, host, protos.14);
 }

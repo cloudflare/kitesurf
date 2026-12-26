@@ -79,11 +79,36 @@ pub fn build_box_tree_with_skips(
     auto_skipped: &FxHashSet<NodeId>,
     auto_sizes: &FxHashMap<NodeId, (f32, f32)>,
 ) -> BoxTree {
+    build_box_tree_configured(doc, fonts, auto_skipped, auto_sizes, None)
+}
+
+/// Build a CSS box tree, also virtualizing the skipped nodes in `virtual_auto`.
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
+pub(crate) fn build_box_tree_with_virtual_skips(
+    doc: &Document,
+    fonts: Option<&FontRegistry>,
+    auto_skipped: &FxHashSet<NodeId>,
+    auto_sizes: &FxHashMap<NodeId, (f32, f32)>,
+    virtual_auto: &FxHashSet<NodeId>,
+) -> BoxTree {
+    build_box_tree_configured(doc, fonts, auto_skipped, auto_sizes, Some(virtual_auto))
+}
+
+fn build_box_tree_configured(
+    doc: &Document,
+    fonts: Option<&FontRegistry>,
+    auto_skipped: &FxHashSet<NodeId>,
+    auto_sizes: &FxHashMap<NodeId, (f32, f32)>,
+    virtual_auto: Option<&FxHashSet<NodeId>>,
+) -> BoxTree {
     #[cfg(test)]
     TREE_BUILDS.with(|count| count.set(count.get() + 1));
     let mut tree = BoxTree::new();
     tree.set_auto_skipped(auto_skipped.clone());
     tree.set_auto_sizes(auto_sizes.clone());
+    if let Some(virtual_auto) = virtual_auto {
+        tree.set_virtual_auto_nodes(virtual_auto.clone());
+    }
     let root_style = tree.push_style(BoxStyle {
         display: DisplayMode::Block,
         ..BoxStyle::default()
@@ -713,6 +738,13 @@ impl Builder<'_> {
             return;
         };
         let mut style = self.element_style(node, el);
+        if self.tree.is_virtual_auto(node) && self.tree.skips_auto(node) {
+            let box_id = self
+                .tree
+                .alloc_box(BoxNode::new(BoxKind::Block, Some(node), style));
+            self.child_stack.push(box_id);
+            return;
+        }
         let alt = self.alt_box(node, el, style);
         if let Some(alt) = alt {
             style = self.alt_text_style(style, alt);
@@ -984,6 +1016,14 @@ impl Builder<'_> {
     }
 
     fn element_style(&mut self, node: NodeId, el: &ElementData) -> StyleId {
+        if self.tree.is_virtual_auto(node) {
+            self.tree.record_auto_node(node);
+            if self.tree.skips_auto(node) {
+                let height = self.tree.auto_size(node).map_or(64.0, |size| size.1);
+                let height_px = height.round().max(0.0) as u32;
+                return self.tree.skipped_virtual_style(height_px);
+            }
+        }
         if let Some(id) = self.doc.with_computed_style(node, |computed| {
             if *computed.get_content_visibility()
                 == style::values::computed::ContentVisibility::Auto

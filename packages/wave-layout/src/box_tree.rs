@@ -13,8 +13,8 @@ use wave_dom::arena::ChunkedArena;
 use wave_dom::{Document, NodeId};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::style_extract::{BoxStyle, DisplayMode, GridTrackList, ListStyleType};
-use crate::BoxId;
+use crate::style_extract::{BoxStyle, DisplayMode, GridTrackList, ListStyleType, RareBoxStyle};
+use crate::{BoxId, HUGE_BOX_THRESHOLD};
 use kept_boxes::KeptBoxes;
 use style_table::StyleTable;
 
@@ -318,6 +318,10 @@ pub struct BoxTree {
     auto_skipped: FxHashSet<NodeId>,
     /// Last rendered content size of the `auto` elements that were rendered.
     auto_sizes: FxHashMap<NodeId, (f32, f32)>,
+    /// Off-screen flow children virtualized by low-memory layout.
+    virtual_auto_nodes: FxHashSet<NodeId>,
+    /// Deduplicated placeholder styles of virtualized blocks, keyed by height in pixels.
+    virtual_skipped_styles: FxHashMap<u32, StyleId>,
     counters: splice::CounterUse,
     dropped: usize,
     root: Option<BoxId>,
@@ -348,9 +352,56 @@ impl BoxTree {
         self.auto_nodes.clear();
         self.auto_skipped.clear();
         self.auto_sizes.clear();
+        self.virtual_auto_nodes.clear();
+        self.virtual_skipped_styles.clear();
         self.counters = splice::CounterUse::default();
         self.dropped = 0;
         self.root = None;
+    }
+
+    /// Give back spare room in the side tables of a huge box build. Layout grows them by doubling,
+    /// which can leave nearly half of each one unused. No-op below the huge threshold.
+    pub(crate) fn release_spare_after_build(&mut self) {
+        if self.boxes.len() < HUGE_BOX_THRESHOLD {
+            return;
+        }
+        self.meta_table.shrink_to_fit();
+        self.text_slices.shrink_to_fit();
+        self.synthetic_texts.shrink_to_fit();
+        self.first_line_boxes.shrink_to_fit();
+        self.pseudo_sources.shrink_to_fit();
+    }
+
+    /// Record the off-screen flow children that low-memory layout virtualizes.
+    #[inline]
+    pub(crate) fn set_virtual_auto_nodes(&mut self, nodes: FxHashSet<NodeId>) {
+        self.virtual_auto_nodes = nodes;
+    }
+
+    /// Whether low-memory layout virtualizes `node` when it is off screen.
+    #[inline]
+    pub(crate) fn is_virtual_auto(&self, node: NodeId) -> bool {
+        !self.virtual_auto_nodes.is_empty() && self.virtual_auto_nodes.contains(&node)
+    }
+
+    /// One shared placeholder style per 32px height bucket of a skipped virtualized block.
+    pub(crate) fn skipped_virtual_style(&mut self, height_px: u32) -> StyleId {
+        let bucket_px = ((height_px as f32 / 32.0).round() as u32).max(1) * 32;
+        if let Some(&id) = self.virtual_skipped_styles.get(&bucket_px) {
+            return id;
+        }
+        let mut rare = RareBoxStyle::default();
+        rare.contain_intrinsic_height_auto = true;
+        let mut style = BoxStyle {
+            display: DisplayMode::Block,
+            rare: Some(std::sync::Arc::new(rare)),
+            ..BoxStyle::default()
+        };
+        style.skip_auto_contents();
+        style.apply_remembered_size((0.0, bucket_px as f32));
+        let id = self.push_style(style);
+        self.virtual_skipped_styles.insert(bucket_px, id);
+        id
     }
 
     /// Record an element whose computed `content-visibility` is `auto`.

@@ -25,6 +25,8 @@ const MAX_MODULE_BYTES = 16 * 1024 * 1024;
 const IMAGE_FETCH_CONCURRENCY = 16;
 const EVENT_STREAM_PREFIX_MS = 300;
 const EVENT_STREAM_PREFIX_BYTES = 65536;
+const STREAM_PARSE_THRESHOLD = 262144;
+const STREAM_PARSE_CHUNK = 256 * 1024;
 
 const PAGE_SHIM_SCRIPT = `(function () {
   try {
@@ -2177,6 +2179,13 @@ function cssUrlKind(raw, inFontFace) {
   } catch {}
   return "Image";
 }
+function isLegacyFontUrl(raw) {
+  const path = String(raw ?? "")
+    .trim()
+    .split(/[?#]/, 1)[0]
+    .toLowerCase();
+  return path.endsWith(".eot") || path.endsWith(".svg");
+}
 function scanCssUrls(css, push) {
   const blocks = fontFaceBlocks(css);
   const faceAt = (index) => blocks.find((b) => index >= b.start && index <= b.end) || null;
@@ -2192,6 +2201,7 @@ function scanCssUrls(css, push) {
     if (inImport(index)) continue;
     const raw = m[1] ?? m[2] ?? m[3] ?? "";
     const face = faceAt(index);
+    if (face && isLegacyFontUrl(raw)) continue;
     const kind = cssUrlKind(raw, Boolean(face));
     const meta =
       kind === "Font" && face && face.family
@@ -2238,8 +2248,8 @@ function cleanCssCdata(text) {
   return s;
 }
 function stripXhtmlStyleCdata(html) {
-  const text = String(html ?? "");
-  if (!/<!\[CDATA\[/i.test(text) && !/\]\]>/.test(text)) return text;
+  const text = typeof html === "string" ? html : String(html ?? "");
+  if (!text || !text.includes("<![CDATA[")) return text;
   return text.replace(
     /(<style\b[^>]*>)([\s\S]*?)(<\/style\s*>)/gi,
     (match, open, body, close) => open + cleanCssCdata(body) + close,
@@ -2432,6 +2442,51 @@ function createWasm() {
       return { error: { code: -32000, message: "drop-v8: bad CDP JSON: " + text.slice(0, 200) } };
     }
   };
+  const decodeLoadResult = (len) => {
+    const text = dec.decode(readResult(len));
+    if (!text) {
+      return {
+        title: "",
+        domNodes: 0,
+        scripts: 0,
+        errors: 1,
+        errorList: ["ww_load_page failed"],
+      };
+    }
+    return JSON.parse(text);
+  };
+  const streamLoadPage = (urlPtr, urlLen, html, runFlag, paintFlag) => {
+    if (ex.ww_parse_begin(urlPtr, urlLen) !== 0) return 0;
+    const scratchLen = STREAM_PARSE_CHUNK;
+    const scratchPtr = ex.ww_alloc(scratchLen);
+    try {
+      const total = html.length;
+      let start = 0;
+      while (start < total) {
+        let end = Math.min(start + STREAM_PARSE_CHUNK, total);
+        if (end < total && end - start > 1) {
+          const code = html.charCodeAt(end - 1);
+          if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+        }
+        const piece = html.slice(start, end);
+        let offset = 0;
+        while (offset < piece.length) {
+          const slice = offset === 0 ? piece : piece.slice(offset);
+          const view = new Uint8Array(mem.buffer, scratchPtr, scratchLen);
+          const encoded = enc.encodeInto(slice, view);
+          if (encoded.written > 0 && ex.ww_parse_chunk(scratchPtr, encoded.written) !== 0) {
+            return 0;
+          }
+          if (encoded.read <= 0) break;
+          offset += encoded.read;
+        }
+        start = end;
+      }
+      return ex.ww_parse_finish(runFlag, paintFlag);
+    } finally {
+      ex.ww_dealloc(scratchPtr, scratchLen);
+    }
+  };
   return {
     init(width, height) {
       return ex.ww_init(width, height) === 0;
@@ -2450,23 +2505,25 @@ function createWasm() {
     },
     loadPage(url, html, runScripts, paint) {
       const u = enc.encode(url);
-      const h = enc.encode(html);
       const up = writeBytes(u);
-      const hp = writeBytes(h);
-      const len = ex.ww_load_page(up, u.length, hp, h.length, runScripts ? 1 : 0, paint ? 1 : 0);
-      ex.ww_dealloc(up, u.length);
-      ex.ww_dealloc(hp, h.length);
-      const text = dec.decode(readResult(len));
-      if (!text) {
-        return {
-          title: "",
-          domNodes: 0,
-          scripts: 0,
-          errors: 1,
-          errorList: ["ww_load_page failed"],
-        };
+      const runFlag = runScripts ? 1 : 0;
+      const paintFlag = paint ? 1 : 0;
+      let len = 0;
+      if (
+        typeof html === "string" &&
+        html.length > STREAM_PARSE_THRESHOLD &&
+        typeof ex.ww_parse_begin === "function"
+      ) {
+        len = streamLoadPage(up, u.length, html, runFlag, paintFlag);
       }
-      return JSON.parse(text);
+      if (!len) {
+        const h = enc.encode(html);
+        const hp = writeBytes(h);
+        len = ex.ww_load_page(up, u.length, hp, h.length, runFlag, paintFlag);
+        ex.ww_dealloc(hp, h.length);
+      }
+      ex.ww_dealloc(up, u.length);
+      return decodeLoadResult(len);
     },
     renderKsc0() {
       return readResult(ex.ww_render_ksc0());
@@ -2474,6 +2531,13 @@ function createWasm() {
     cdp,
     memoryBytes() {
       return mem.buffer.byteLength;
+    },
+    allocStats() {
+      const liveBytes =
+        typeof ex.ww_alloc_live_bytes === "function" ? ex.ww_alloc_live_bytes() : 0;
+      const peakBytes =
+        typeof ex.ww_alloc_peak_bytes === "function" ? ex.ww_alloc_peak_bytes() : 0;
+      return { liveBytes, peakBytes };
     },
   };
 }
@@ -4047,6 +4111,7 @@ class RetainedPageScriptSession extends RpcTarget {
   }
 
   async prepareModuleScripts(html, docUrl) {
+    if (!html || !/type\s*=\s*["']?module/i.test(html)) return html;
     const extracted = extractModuleScripts(html);
     if (!extracted || extracted.scripts.length === 0) return html;
     const scripts = extracted.scripts;
@@ -4183,7 +4248,7 @@ class RetainedPageScriptSession extends RpcTarget {
     return map;
   }
 
-  async loadPendingImages() {
+  async loadPendingImages({ skipLazy = false } = {}) {
     if (this.closed) return false;
     let rootId = 0;
     try {
@@ -4219,11 +4284,14 @@ class RetainedPageScriptSession extends RpcTarget {
       }
       let src = "";
       let srcset = "";
+      let loading = "";
       for (let i = 0; i + 1 < attrs.length; i += 2) {
         const name = String(attrs[i]).toLowerCase();
         if (name === "src") src = decodeHtmlAttr(String(attrs[i + 1]));
         else if (name === "srcset") srcset = decodeHtmlAttr(String(attrs[i + 1]));
+        else if (name === "loading") loading = decodeHtmlAttr(String(attrs[i + 1]));
       }
+      if (skipLazy && ids.length > 16 && loading.trim().toLowerCase() === "lazy") continue;
       const pictureSrc = pictureSources.get(nodeId) || "";
       let chosen = pictureSrc || src;
       if (!chosen.trim()) chosen = firstSrcsetUrl(srcset);
@@ -4279,9 +4347,7 @@ class RetainedPageScriptSession extends RpcTarget {
     }
     if (this.closed) return changed;
     if (changed) {
-      try {
-        this.ksCall("__ks.recordScene", {});
-      } catch {}
+      this.markPaintDirty();
       for (const nodeId of loaded) this.dispatchLoadEventForNode(nodeId, "load");
     }
     return changed;
@@ -4384,26 +4450,34 @@ class RetainedPageScriptSession extends RpcTarget {
     this.loadGatePending = o.expectIframeInstalls === true;
     const gateSerial = (this.loadGateSerial = (this.loadGateSerial || 0) + 1);
     this.url = docUrl;
-    if (/^https?:/i.test(docUrl)) {
+    if (/^https?:/i.test(docUrl) && htmlText.length <= STREAM_PARSE_THRESHOLD) {
       this.wasm.preload(docUrl, 200, "text/html; charset=utf-8", enc.encode(htmlText));
     }
-    const effectiveHtml = await this.prepareModuleScripts(htmlText, docUrl);
+    let effectiveHtml = await this.prepareModuleScripts(htmlText, docUrl);
     const subs = scanSubresources(effectiveHtml, docUrl);
-    const critical = [];
+    const criticalScripts = [];
+    const criticalStyles = [];
     const deferred = [];
     for (const sub of subs) {
       const task = this.preloadSubresource(sub);
-      if (sub.kind === "Script") critical.push(task);
+      if (sub.kind === "Script") criticalScripts.push(task);
+      else if (sub.kind === "Stylesheet") criticalStyles.push(task);
       else deferred.push(task);
     }
-    await Promise.all(critical);
+    await Promise.all(criticalScripts);
+    if (criticalStyles.length > 0) {
+      await Promise.race([
+        Promise.allSettled(criticalStyles),
+        new Promise((resolve) => setTimeout(resolve, 2500)),
+      ]);
+    }
     if (deferred.length > 0) {
       await Promise.race([
         Promise.allSettled(deferred),
         new Promise((resolve) => setTimeout(resolve, 500)),
       ]);
     }
-    this.pendingPreloads = deferred;
+    this.pendingPreloads = criticalStyles.concat(deferred);
     this.bufferingNavs = true;
     this.bufferedSameDocNavs = [];
     this.detachedFrames.clear();
@@ -4412,8 +4486,11 @@ class RetainedPageScriptSession extends RpcTarget {
       docUrl,
       effectiveHtml,
       !this.scriptExecutionDisabled,
-      true,
+      false,
     );
+    html = "";
+    htmlText = "";
+    effectiveHtml = "";
     this.pageLoaded = true;
     if (this.loadGatePending) {
       setTimeout(() => {
@@ -4439,7 +4516,7 @@ class RetainedPageScriptSession extends RpcTarget {
     this.resetDateClock();
     this.resetPerformanceClock();
     this.url = docUrl;
-    if (await this.loadPendingImages()) {
+    if (await this.loadPendingImages({ skipLazy: true })) {
       await this.flushHostEvents({ pumpAsync: false });
     }
     this.bufferingNavs = false;
@@ -5192,9 +5269,21 @@ class RetainedPageScriptSession extends RpcTarget {
     };
   }
 
+  dispatchWindowResize() {
+    try {
+      this.wasm.cdp("Runtime.evaluate", {
+        expression: "window.dispatchEvent(new Event('resize'))",
+        returnByValue: true,
+        awaitPromise: false,
+      });
+    } catch {}
+  }
+
   setViewport(args) {
-    const width = typeof args?.width === "number" ? args.width : this.viewportWidth;
-    const height = typeof args?.height === "number" ? args.height : this.viewportHeight;
+    const prevWidth = this.viewportWidth;
+    const prevHeight = this.viewportHeight;
+    const width = typeof args?.width === "number" ? args.width : prevWidth;
+    const height = typeof args?.height === "number" ? args.height : prevHeight;
     this.viewportWidth = width;
     this.viewportHeight = height;
     try {
@@ -5213,6 +5302,9 @@ class RetainedPageScriptSession extends RpcTarget {
         scrollY: this.scrollY,
         error: errorMessage(err),
       };
+    }
+    if (this.pageLoaded && (width !== prevWidth || height !== prevHeight)) {
+      this.dispatchWindowResize();
     }
     this.markPaintDirty();
     return { ok: true, width, height, scrollX: this.scrollX, scrollY: this.scrollY };
@@ -5545,8 +5637,15 @@ class RetainedPageScriptSession extends RpcTarget {
           scrollY: this.scrollY,
           statsJson: "{}",
         };
-      case "getMemoryStats":
-        return { bytes: this.wasm.memoryBytes(), initialBytes: 0, deltaBytes: 0 };
+      case "getMemoryStats": {
+        const out = { bytes: this.wasm.memoryBytes(), initialBytes: 0, deltaBytes: 0 };
+        if (typeof this.wasm.allocStats === "function") {
+          const stats = this.wasm.allocStats();
+          out.liveBytes = stats.liveBytes;
+          out.peakBytes = stats.peakBytes;
+        }
+        return out;
+      }
       case "markPaintDamage":
         return { ok: true };
       case "paintDamageSince":

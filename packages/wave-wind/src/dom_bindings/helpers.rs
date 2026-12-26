@@ -8,12 +8,11 @@ use markup5ever::LocalName;
 use wave_dom::element::NamespaceId;
 use wave_dom::{NodeId, NodeKind};
 use wind::error::{ErrorKind, JsError};
+use wind::heap::{ElementsKind, ObjHeader, ObjectKind, SlabClass};
 use wind::host::{HostHooks, PropDesc};
-use wind::value::{ObjectId, Value};
+use wind::value::{ObjectId, ShapeId, Value};
 use wind::vm::{MagicNativeFnPtr, NativeFnPtr, Vm};
-use crate::state::{
-    WaveWindState, install_data, make_js_array, make_proto, type_error, with_state, with_state_mut,
-};
+use crate::state::{WaveWindState, install_data, make_proto, type_error, with_state, with_state_mut};
 use crate::strings::{intern_js_str, with_js_str};
 use crate::traits::{WaveElement, WaveNode};
 
@@ -521,7 +520,7 @@ pub(super) fn attr_bool(vm: &Vm, node: NodeId, name: &str) -> bool {
 
 pub(super) fn node_list_value(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    _host: &mut dyn HostHooks<Vm>,
     nodes: Vec<NodeId>,
     collection: bool,
 ) -> Value {
@@ -533,7 +532,18 @@ pub(super) fn node_list_value(
         }
     });
     let items: Vec<Value> = nodes.into_iter().map(|n| wrap_node(vm, n)).collect();
-    make_js_array(vm, host, &items, proto)
+    make_js_array_owned(vm, items, proto)
+}
+
+/// Packs an owned value vector into a dense JS Array without copying it again.
+fn make_js_array_owned(vm: &mut Vm, items: Vec<Value>, proto: Option<ObjectId>) -> Value {
+    let elems = vm.heap.alloc_elements(ElementsKind::PackedValues(items));
+    let mut header = ObjHeader::new(ObjectKind::Array);
+    header.proto = proto.or(vm.intrinsics.array_proto);
+    header.elements = Some(elems);
+    header.shape = ShapeId::EMPTY;
+    let arr_id = vm.heap.alloc_object(SlabClass::Class0, header);
+    Value::from_object(arr_id)
 }
 
 pub(super) fn make_plain_object(

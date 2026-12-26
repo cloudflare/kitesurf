@@ -15,7 +15,7 @@ use wind::HostHandle;
 use wind::atom::Atom;
 use wind::error::JsError;
 use wind::heap::ObjectKind;
-use wind::host::PropDesc;
+use wind::host::{HostHooks, PropDesc};
 use wind::value::{ObjectId, Value};
 use wind::vm::Vm;
 
@@ -191,6 +191,111 @@ pub fn create_style_sheet(vm: &mut Vm, owner: Option<NodeId>, href: Option<Strin
 // Dynamic host-object property traps
 // ---------------------------------------------------------------------------
 
+/// Host handle of the lazy `WindowProperties` prototype object; keep in sync with web_apis::window.
+const WINDOW_NAMED_PROPS_HANDLE: u32 = 0xFFFF_FF01;
+
+#[inline]
+fn is_window_named_props(h: HostHandle) -> bool {
+    h.raw() == WINDOW_NAMED_PROPS_HANDLE
+}
+
+fn is_window_named_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with("__ks")
+}
+
+fn window_named_lookup(
+    state: &Rc<RefCell<WaveWindState>>,
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    key: Atom,
+) -> Result<Option<Value>, JsError> {
+    if key.is_symbol() {
+        return Ok(None);
+    }
+    let named = {
+        let name = vm.atoms.resolve(key).unwrap_or("");
+        is_window_named_name(name) && state.borrow().window_named_exists(name)
+    };
+    if !named {
+        return Ok(None);
+    }
+    let name = vm.atoms.resolve(key).unwrap_or("").to_owned();
+    let (nodes, via_name) = state.borrow().window_named_nodes(vm, &name);
+    if nodes.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(window_named_value(state, vm, host, &nodes, via_name)))
+}
+
+fn window_named_descriptor_value(
+    state: &Rc<RefCell<WaveWindState>>,
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    key: Value,
+) -> Result<Option<Value>, JsError> {
+    if key.is_symbol() {
+        return Ok(None);
+    }
+    let named = with_js_str(vm, key, |name| {
+        is_window_named_name(name) && state.borrow().window_named_exists(name)
+    });
+    if !named {
+        return Ok(None);
+    }
+    let name = with_js_str(vm, key, |s| s.to_owned());
+    let (nodes, via_name) = state.borrow().window_named_nodes(vm, &name);
+    if nodes.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(window_named_value(state, vm, host, &nodes, via_name)))
+}
+
+fn is_iframe_node(state: &Rc<RefCell<WaveWindState>>, node: NodeId) -> bool {
+    let s = state.borrow();
+    if !s.page.namespace(node).is_some_and(|ns| ns.is_html()) {
+        return false;
+    }
+    s.page.local_name(node).is_some_and(|name| {
+        let tag: &str = name.as_ref();
+        tag == "iframe"
+    })
+}
+
+fn window_named_value(
+    state: &Rc<RefCell<WaveWindState>>,
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    nodes: &[NodeId],
+    via_name: bool,
+) -> Value {
+    if nodes.len() == 1 {
+        let node = nodes[0];
+        let base = vm.enter_roots();
+        let element = state.borrow_mut().wrap_node(vm, node);
+        vm.root_temp(element);
+        let mut value = element;
+        if via_name && is_iframe_node(state, node) {
+            let atom = vm.intern("contentWindow");
+            if let Ok(window) = wind::vm::get_property(vm, host, element, atom) {
+                value = window;
+            }
+        }
+        vm.exit_roots(base);
+        return value;
+    }
+    let base = vm.enter_roots();
+    let mut items = Vec::with_capacity(nodes.len());
+    for &node in nodes {
+        let item = state.borrow_mut().wrap_node(vm, node);
+        vm.root_temp(item);
+        items.push(item);
+    }
+    let proto = state.borrow().protos.html_collection;
+    let collection = crate::state::make_js_array(vm, host, &items, proto);
+    vm.exit_roots(base);
+    collection
+}
+
 pub fn host_get_prop(
     state: &Rc<RefCell<WaveWindState>>,
     vm: &mut Vm,
@@ -198,6 +303,17 @@ pub fn host_get_prop(
     recv: Value,
     key: Atom,
 ) -> Result<Value, JsError> {
+    if is_window_named_props(h) {
+        let mut host = temp_host(state);
+        let proto = state.borrow().protos.event_target;
+        if let Some(value) = get_proto_property(vm, &mut host, proto, recv, key)? {
+            return Ok(value);
+        }
+        if let Some(value) = window_named_lookup(state, vm, &mut host, key)? {
+            return Ok(value);
+        }
+        return Ok(Value::UNDEFINED);
+    }
     let data = state.borrow().host_objs.get(h).cloned();
     let Some(data) = data else {
         return Ok(Value::UNDEFINED);
@@ -395,6 +511,9 @@ pub fn host_own_keys(
     vm: &mut Vm,
     h: HostHandle,
 ) -> Result<Vec<Value>, JsError> {
+    if is_window_named_props(h) {
+        return Ok(Vec::new());
+    }
     let data = state.borrow().host_objs.get(h).cloned();
     let Some(data) = data else {
         return Ok(Vec::new());
@@ -603,6 +722,26 @@ pub fn host_has_prop(
     h: HostHandle,
     key: Value,
 ) -> Result<bool, JsError> {
+    if is_window_named_props(h) {
+        if key.is_symbol() {
+            return Ok(false);
+        }
+        let (skip, named) = with_js_str(vm, key, |name| {
+            if is_window_named_name(name) {
+                (false, state.borrow().window_named_exists(name))
+            } else {
+                (true, false)
+            }
+        });
+        if skip {
+            return Ok(false);
+        }
+        if named {
+            return Ok(true);
+        }
+        let event_target = state.borrow().protos.event_target;
+        return proto_has_value_key(state, vm, event_target, key);
+    }
     let data = state.borrow().host_objs.get(h).cloned();
     let Some(data) = data else {
         return Ok(false);
@@ -709,6 +848,15 @@ pub fn host_get_own_prop_desc(
     h: HostHandle,
     key: Value,
 ) -> Result<Option<PropDesc>, JsError> {
+    if is_window_named_props(h) {
+        let event_target = state.borrow().protos.event_target;
+        if proto_has_value_key(state, vm, event_target, key)? {
+            return Ok(None);
+        }
+        let mut host = temp_host(state);
+        let value = window_named_descriptor_value(state, vm, &mut host, key)?;
+        return Ok(value.map(|value| PropDesc::data(value, true, false, true)));
+    }
     let data = state.borrow().host_objs.get(h).cloned();
     let Some(data) = data else {
         return Ok(None);
@@ -806,6 +954,9 @@ pub fn host_get_proto(
     vm: &mut Vm,
     h: HostHandle,
 ) -> Result<Option<ObjectId>, JsError> {
+    if is_window_named_props(h) {
+        return Ok(state.borrow().protos.event_target);
+    }
     let data = state.borrow().host_objs.get(h).cloned();
     Ok(match data {
         Some(data) => host_data_proto(state, vm, &data),

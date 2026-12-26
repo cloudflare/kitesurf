@@ -20,7 +20,14 @@ pub mod strings;
 pub mod traits;
 pub mod web_apis;
 
-use std::cell::{Cell, RefCell};
+#[cfg(target_arch = "wasm32")]
+mod small_alloc;
+
+#[cfg(target_arch = "wasm32")]
+#[global_allocator]
+static ALLOCATOR: small_alloc::WaveWindAlloc = small_alloc::WaveWindAlloc;
+
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use markup5ever::LocalName;
@@ -39,7 +46,7 @@ use crate::state::{
     StateGuard, TimerQueue, WaveWindHost, WaveWindState, install_ctor, install_data, make_proto,
     type_error, with_state, with_state_mut,
 };
-use crate::traits::{WaveCharacterData, WaveDocument, WaveElement, WaveNode};
+use crate::traits::{WaveCharacterData, WaveDocument, WaveElement, WaveNode, WavePage};
 
 #[derive(Default)]
 struct ScriptState {
@@ -49,13 +56,23 @@ struct ScriptState {
 
 thread_local! {
     static SCRIPT_STATE: RefCell<ScriptState> = RefCell::new(ScriptState::default());
-    static LATE_INSTALL_FN: Cell<Option<LateInstallFn>> = const { Cell::new(None) };
+    static LATE_INSTALL_FN: RefCell<Vec<LateInstallFn>> = const { RefCell::new(Vec::new()) };
 }
 
 pub(crate) type LateInstallFn = fn(&mut Vm, &mut dyn HostHooks<Vm>);
 
 pub(crate) fn register_late_install(f: LateInstallFn) {
-    LATE_INSTALL_FN.with(|slot| slot.set(Some(f)));
+    LATE_INSTALL_FN.with(|slot| {
+        let mut installs = slot.borrow_mut();
+        let addr = f as usize;
+        if !installs.iter().any(|existing| *existing as usize == addr) {
+            installs.push(f);
+        }
+    });
+}
+
+fn parse_page_url(url_str: &str) -> Url {
+    Url::parse(url_str).unwrap_or_else(|_| Url::parse("about:blank").expect("valid about:blank"))
 }
 
 fn script_started(node: NodeId) -> bool {
@@ -503,11 +520,10 @@ fn install_event_constructor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
 fn install_js_overrides(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_mutation_record(vm, host);
     install_event_constructor(vm, host);
-    LATE_INSTALL_FN.with(|slot| {
-        if let Some(install) = slot.get() {
-            install(vm, host);
-        }
-    });
+    let installs: Vec<LateInstallFn> = LATE_INSTALL_FN.with(|slot| slot.borrow().clone());
+    for install in installs {
+        install(vm, host);
+    }
 }
 
 /// Scripts at least this large run a full trim collection before and after execution so compile
@@ -521,6 +537,8 @@ const LOAD_PAGE_GC_ALLOCS: u64 = 2048;
 const GC_EVAL_TIMER_STEPS: usize = 64;
 /// `WASM_LAST_RESULT` buffers above this size are dropped before the next export writes a result.
 const LAST_RESULT_KEEP_BYTES: usize = 64 * 1024;
+/// Cached non-image/non-font preloads above this size are dropped after a page finish load.
+const PRELOAD_KEEP_BYTES: usize = 64 * 1024;
 
 /// High-level page runtime combining one Wind `Realm` + one `WaveWindState`.
 pub struct WaveWindEngine {
@@ -605,28 +623,15 @@ impl WaveWindEngine {
             .is_some_and(|r| r.status == status && r.content_type == content_type && r.body == body)
     }
 
-    /// Navigates to `url_str` with `html`, loads external `<link rel="stylesheet">` and `<script>`
-    /// resources from preloaded resources or the fetch hook, runs scripts, dispatches
-    /// `DOMContentLoaded` + `load`, drains timers/microtasks, and runs Wave layout + KSC0 paint.
-    pub fn load_page(
-        &mut self,
-        url_str: &str,
-        html: &str,
-        extra_css: &[&str],
-        run_scripts: bool,
-        paint: bool,
-    ) -> PageMetrics {
-        let mut host = WaveWindHost::new(Rc::clone(&self.state));
-        let _guard = StateGuard::enter(&self.state);
-        let _anim_guard = web_apis::LoadPageAnimGuard::enter();
-        let mut scripts_executed = 0usize;
+    /// Drops the previous page's DOM and per-page state so a new load starts clean.
+    fn reset_page_state(&mut self, url_str: &str) {
         clear_started_scripts();
-
-        // Drop stale per-page state from a previous navigation before collecting old garbage.
         {
             let mut s = self.state.borrow_mut();
-            s.url = Url::parse(url_str)
-                .unwrap_or_else(|_| Url::parse("about:blank").expect("valid about:blank"));
+            let viewport = s.page.doc.viewport();
+            s.page = WavePage::new(viewport.width, viewport.height);
+            s.page.doc.set_viewport(viewport);
+            s.url = parse_page_url(url_str);
             s.ready_state = "loading";
             s.reflectors.clear();
             s.host_objs.clear_node_caches();
@@ -659,13 +664,55 @@ impl WaveWindEngine {
         }
         crate::cdp::mutations::clear_mutations();
         crate::dom_bindings::canvas2d::clear_all_canvases();
-        // Free the previous page's wrappers and script garbage before parsing the new document.
-        let _ = self.realm.vm.collect_garbage(&mut host);
+    }
+
+    /// Navigates to `url_str` with `html`, loads external `<link rel="stylesheet">` and `<script>`
+    /// resources from preloaded resources or the fetch hook, runs scripts, dispatches
+    /// `DOMContentLoaded` + `load`, drains timers/microtasks, and runs Wave layout + KSC0 paint.
+    pub fn load_page(
+        &mut self,
+        url_str: &str,
+        html: &str,
+        extra_css: &[&str],
+        run_scripts: bool,
+        paint: bool,
+    ) -> PageMetrics {
+        let mut host = WaveWindHost::new(Rc::clone(&self.state));
+        {
+            let _guard = StateGuard::enter(&self.state);
+            self.reset_page_state(url_str);
+            // Free the previous page's wrappers and script garbage before parsing the new document.
+            let _ = self.realm.vm.collect_garbage(&mut host);
+            self.state.borrow_mut().page.load_html(html, url_str);
+        }
+        self.finish_load_page(url_str, extra_css, run_scripts, paint)
+    }
+
+    /// Runs the post-parse half of a page load: stylesheets, scripts, events, layout and paint.
+    fn finish_load_page(
+        &mut self,
+        url_str: &str,
+        extra_css: &[&str],
+        run_scripts: bool,
+        paint: bool,
+    ) -> PageMetrics {
+        let mut host = WaveWindHost::new(Rc::clone(&self.state));
+        let _guard = StateGuard::enter(&self.state);
+        let _anim_guard = web_apis::LoadPageAnimGuard::enter();
+        let page_url = parse_page_url(url_str);
+        {
+            let mut s = self.state.borrow_mut();
+            if s.url != page_url {
+                s.url = page_url;
+                s.history_stack = vec![(s.url.to_string(), Value::NULL)];
+                s.history_index = 0;
+            }
+        }
         let allocs_before = self.realm.vm.heap.alloc_count();
+        let mut scripts_executed = 0usize;
         {
             let mut s = self.state.borrow_mut();
             let s = &mut *s;
-            s.page.load_html(html, url_str);
             s.page.text = wave_text::TextContext::new();
             s.resources.apply_ua_fonts(&mut s.page.text.fonts);
             s.page.paint = wave_paint::DisplayListBuilder::new();
@@ -741,15 +788,15 @@ impl WaveWindEngine {
             self.dispatch_window_event("load", &mut host);
             let _ = self.dispatch_pending_links(&mut host);
 
-            // Drain scheduled tasks/rAF/MessageChannel (React scheduler, Vue nextTick, etc.).
+            // Drain bounded load tasks/rAF/MessageChannel (React scheduler, Vue nextTick, etc.).
             for _ in 0..8 {
                 let mut ran_links = self.dispatch_pending_links(&mut host);
                 let ran = web_apis::drain_timers_and_microtasks(
                     &mut self.realm.vm,
                     &mut host,
-                    512,
+                    64,
                     true,
-                    web_apis::MAX_TIMER_ADVANCE_MS,
+                    100.0,
                 )
                 .unwrap_or(0);
                 ran_links += self.dispatch_pending_links(&mut host);
@@ -786,6 +833,7 @@ impl WaveWindEngine {
                 } = &mut *s;
                 let _ksc0 = crate::resources::render_frame(page, resources);
             }
+            release_large_preloads(&mut s);
         }
         if run_scripts
             && self
@@ -1040,6 +1088,10 @@ impl WaveWindEngine {
         };
 
         let large = code.len() >= LARGE_SCRIPT_BYTES;
+        let external = name != "<inline>";
+        let huge_doc =
+            self.state.borrow().page.doc.node_count() >= traits::LOW_MEMORY_DOCUMENT_NODES;
+        let external_huge_gc = external && huge_doc;
         mark_script_started(node);
         self.state.borrow_mut().current_script = Some(node);
         if large {
@@ -1048,6 +1100,9 @@ impl WaveWindEngine {
         let res = self.realm.vm.eval_source_named(host, &code, Some(&name));
         drop(code);
         self.state.borrow_mut().current_script = None;
+        if external_huge_gc {
+            let _ = self.realm.vm.collect_garbage(host);
+        }
 
         if let Err(err) = res {
             self.state
@@ -1066,7 +1121,7 @@ impl WaveWindEngine {
         let _ = self.dispatch_pending_links(host);
 
         // Fire `load` event on external script elements (webpack chunk loader relies on this!).
-        if name != "<inline>" {
+        if external {
             self.dispatch_node_event(node, "load", host);
             let _ = web_apis::drain_timers_and_microtasks(
                 &mut self.realm.vm,
@@ -1076,7 +1131,7 @@ impl WaveWindEngine {
                 web_apis::MAX_TIMER_ADVANCE_MS,
             );
         }
-        if large {
+        if large && !external_huge_gc {
             let _ = self.realm.vm.collect_garbage(host);
         }
         true
@@ -1188,6 +1243,97 @@ impl WaveWindEngine {
 thread_local! {
     static WASM_ENGINE: RefCell<Option<WaveWindEngine>> = const { RefCell::new(None) };
     static WASM_LAST_RESULT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static WASM_PARSE_STREAM: RefCell<Option<PendingParse>> = const { RefCell::new(None) };
+}
+
+const IFRAME_TAG: &[u8] = b"<iframe";
+const IFRAME_TAG_LEN: usize = 7;
+const IFRAME_TAIL_LEN: usize = IFRAME_TAG_LEN - 1;
+
+/// Active streaming document parse for one `ww_parse_*` sequence.
+struct PendingParse {
+    url: String,
+    stream: wave_dom::parse::ParseStream,
+    has_iframe: bool,
+    scan_tail: [u8; IFRAME_TAIL_LEN],
+    scan_tail_len: usize,
+}
+
+fn contains_iframe_bytes(bytes: &[u8]) -> bool {
+    let mut start = 0usize;
+    while start + IFRAME_TAG_LEN <= bytes.len() {
+        let Some(offset) = bytes[start..].iter().position(|&b| b == b'<') else {
+            return false;
+        };
+        let at = start + offset;
+        if at + IFRAME_TAG_LEN > bytes.len() {
+            return false;
+        }
+        if bytes[at..at + IFRAME_TAG_LEN].eq_ignore_ascii_case(IFRAME_TAG) {
+            return true;
+        }
+        start = at + 1;
+    }
+    false
+}
+
+fn scan_chunk_iframe(pending: &mut PendingParse, bytes: &[u8]) {
+    if pending.has_iframe || bytes.is_empty() {
+        return;
+    }
+    let tail_len = pending.scan_tail_len;
+    let head_len = bytes.len().min(IFRAME_TAIL_LEN);
+    let mut probe = [0u8; IFRAME_TAG_LEN * 2 - 2];
+    probe[..tail_len].copy_from_slice(&pending.scan_tail[..tail_len]);
+    probe[tail_len..tail_len + head_len].copy_from_slice(&bytes[..head_len]);
+    let probe_len = tail_len + head_len;
+    if contains_iframe_bytes(bytes)
+        || (probe_len >= IFRAME_TAG_LEN && contains_iframe_bytes(&probe[..probe_len]))
+    {
+        pending.has_iframe = true;
+        pending.scan_tail_len = 0;
+        return;
+    }
+    if bytes.len() >= IFRAME_TAIL_LEN {
+        pending
+            .scan_tail
+            .copy_from_slice(&bytes[bytes.len() - IFRAME_TAIL_LEN..]);
+        pending.scan_tail_len = IFRAME_TAIL_LEN;
+    } else {
+        let mut merged = [0u8; IFRAME_TAG_LEN * 2 - 2];
+        let merged_len = tail_len + bytes.len();
+        merged[..tail_len].copy_from_slice(&pending.scan_tail[..tail_len]);
+        merged[tail_len..merged_len].copy_from_slice(bytes);
+        let start = merged_len.saturating_sub(IFRAME_TAIL_LEN);
+        let new_len = merged_len - start;
+        pending.scan_tail[..new_len].copy_from_slice(&merged[start..merged_len]);
+        pending.scan_tail_len = new_len;
+    }
+}
+
+impl WaveWindEngine {
+    /// Tears down the previous page state and opens a streaming parse for `url_str`.
+    fn begin_parse(&mut self, url_str: &str) -> PendingParse {
+        let mut host = WaveWindHost::new(Rc::clone(&self.state));
+        {
+            let _guard = StateGuard::enter(&self.state);
+            self.reset_page_state(url_str);
+            let _ = self.realm.vm.collect_garbage(&mut host);
+        }
+        let (url, viewport) = {
+            let s = self.state.borrow();
+            (s.url.clone(), s.page.doc.viewport())
+        };
+        let url_string = url.to_string();
+        let stream = wave_dom::parse::ParseStream::new(url, viewport, true);
+        PendingParse {
+            url: url_string,
+            stream,
+            has_iframe: false,
+            scan_tail: [0; IFRAME_TAIL_LEN],
+            scan_tail_len: 0,
+        }
+    }
 }
 
 /// Drops the previous result buffer when it is large enough that holding it wastes memory.
@@ -1230,11 +1376,38 @@ pub unsafe extern "C" fn ww_dealloc(ptr: *mut u8, len: usize) {
     }
 }
 
+/// Live bytes handed out by the slab allocator, for memory diagnostics.
+#[unsafe(no_mangle)]
+pub extern "C" fn ww_alloc_live_bytes() -> usize {
+    #[cfg(target_arch = "wasm32")]
+    {
+        small_alloc::live_bytes()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        0
+    }
+}
+
+/// High-water mark of the slab allocator live bytes since isolate start.
+#[unsafe(no_mangle)]
+pub extern "C" fn ww_alloc_peak_bytes() -> usize {
+    #[cfg(target_arch = "wasm32")]
+    {
+        small_alloc::peak_bytes()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        0
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn ww_init(width: f32, height: f32) -> i32 {
     // Drop the previous engine before constructing the new one so peak memory never holds
     // two engines simultaneously.
     WASM_ENGINE.with(|cell| *cell.borrow_mut() = None);
+    WASM_PARSE_STREAM.with(|slot| *slot.borrow_mut() = None);
     WASM_LAST_RESULT.with(|r| *r.borrow_mut() = Vec::new());
     match WaveWindEngine::new(width, height) {
         Ok(engine) => {
@@ -1276,6 +1449,15 @@ pub unsafe extern "C" fn ww_preload(
     })
 }
 
+/// Drops cached non-image/non-font preload bodies above the keep threshold after a page load.
+fn release_large_preloads(state: &mut WaveWindState) {
+    state.preloaded_resources.retain(|url, resp| {
+        resp.body.len() <= PRELOAD_KEEP_BYTES
+            || crate::resources::is_image_resource(url, &resp.content_type)
+            || crate::resources::is_font_resource(url, &resp.content_type)
+    });
+}
+
 fn json_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -1292,6 +1474,109 @@ fn json_string(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+fn store_page_metrics(m: &PageMetrics) -> usize {
+    let error_list = m
+        .errors
+        .iter()
+        .take(10)
+        .map(|e| json_string(e))
+        .collect::<Vec<_>>()
+        .join(",");
+    let json = format!(
+        "{{\"title\":{},\"domNodes\":{},\"reflectorsLive\":{},\"reflectorsAllocated\":{},\"reflectorsSwept\":{},\"listenerNodes\":{},\"domOps\":{},\"selectorHits\":{},\"selectorMisses\":{},\"attrHits\":{},\"attrMisses\":{},\"layoutRuns\":{},\"paintRuns\":{},\"ksc0Bytes\":{},\"ksc0Ops\":{},\"windAllocs\":{},\"windGcs\":{},\"scripts\":{},\"errors\":{},\"errorList\":[{}]}}",
+        json_string(&m.title),
+        m.dom_nodes,
+        m.reflectors_live,
+        m.reflectors_allocated,
+        m.reflectors_swept,
+        m.listener_nodes,
+        m.dom_ops,
+        m.selector_cache_hits,
+        m.selector_cache_misses,
+        m.attr_cache_hits,
+        m.attr_cache_misses,
+        m.layout_runs,
+        m.paint_runs,
+        m.ksc0_bytes,
+        m.ksc0_ops,
+        m.wind_alloc_count,
+        m.wind_gc_count,
+        m.scripts_executed,
+        m.errors.len(),
+        error_list,
+    );
+    let bytes = json.into_bytes();
+    let len = bytes.len();
+    store_last_result(bytes);
+    len
+}
+
+/// # Safety
+/// `url` pointer/length must be a valid UTF-8 slice for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ww_parse_begin(url_ptr: *const u8, url_len: usize) -> i32 {
+    let url =
+        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(url_ptr, url_len)) };
+    WASM_PARSE_STREAM.with(|slot| *slot.borrow_mut() = None);
+    WASM_LAST_RESULT.with(|r| *r.borrow_mut() = Vec::new());
+    WASM_ENGINE.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(engine) = borrow.as_mut() else {
+            return -1;
+        };
+        let pending = engine.begin_parse(url);
+        WASM_PARSE_STREAM.with(|slot| *slot.borrow_mut() = Some(pending));
+        0
+    })
+}
+
+/// # Safety
+/// `ptr` must point to `len` readable bytes for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ww_parse_chunk(ptr: *const u8, len: usize) -> i32 {
+    if ptr.is_null() || len == 0 {
+        return 0;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    WASM_PARSE_STREAM.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(pending) = slot.as_mut() else {
+            return -1;
+        };
+        scan_chunk_iframe(pending, bytes);
+        pending.stream.feed(bytes);
+        0
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ww_parse_finish(run_scripts: u32, paint: u32) -> usize {
+    WASM_LAST_RESULT.with(|r| *r.borrow_mut() = Vec::new());
+    let pending = WASM_PARSE_STREAM.with(|slot| slot.borrow_mut().take());
+    let Some(pending) = pending else {
+        return 0;
+    };
+    let PendingParse {
+        url,
+        stream,
+        has_iframe,
+        ..
+    } = pending;
+    let doc = stream.finish();
+    WASM_ENGINE.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(engine) = borrow.as_mut() else {
+            return 0;
+        };
+        {
+            let mut s = engine.state.borrow_mut();
+            s.page.install_parsed_document(doc, has_iframe);
+        }
+        let m = engine.finish_load_page(&url, &[], run_scripts != 0, paint != 0);
+        store_page_metrics(&m)
+    })
 }
 
 /// # Safety
@@ -1316,40 +1601,7 @@ pub unsafe extern "C" fn ww_load_page(
             return 0;
         };
         let m = engine.load_page(url, html, &[], run_scripts != 0, paint != 0);
-        let error_list = m
-            .errors
-            .iter()
-            .take(10)
-            .map(|e| json_string(e))
-            .collect::<Vec<_>>()
-            .join(",");
-        let json = format!(
-            "{{\"title\":{},\"domNodes\":{},\"reflectorsLive\":{},\"reflectorsAllocated\":{},\"reflectorsSwept\":{},\"listenerNodes\":{},\"domOps\":{},\"selectorHits\":{},\"selectorMisses\":{},\"attrHits\":{},\"attrMisses\":{},\"layoutRuns\":{},\"paintRuns\":{},\"ksc0Bytes\":{},\"ksc0Ops\":{},\"windAllocs\":{},\"windGcs\":{},\"scripts\":{},\"errors\":{},\"errorList\":[{}]}}",
-            json_string(&m.title),
-            m.dom_nodes,
-            m.reflectors_live,
-            m.reflectors_allocated,
-            m.reflectors_swept,
-            m.listener_nodes,
-            m.dom_ops,
-            m.selector_cache_hits,
-            m.selector_cache_misses,
-            m.attr_cache_hits,
-            m.attr_cache_misses,
-            m.layout_runs,
-            m.paint_runs,
-            m.ksc0_bytes,
-            m.ksc0_ops,
-            m.wind_alloc_count,
-            m.wind_gc_count,
-            m.scripts_executed,
-            m.errors.len(),
-            error_list,
-        );
-        let bytes = json.into_bytes();
-        let len = bytes.len();
-        store_last_result(bytes);
-        len
+        store_page_metrics(&m)
     })
 }
 

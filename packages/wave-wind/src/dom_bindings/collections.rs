@@ -103,6 +103,9 @@ fn node_has_name(vm: &Vm, item: Value, name: &str) -> bool {
 pub(super) const NAMED_SEP: char = '\u{1f}';
 pub(super) const COLLECTION_PROTO_INDEX_COUNT: u16 = 64;
 
+/// Collections larger than this skip eager named-property getters to bound heap size.
+const COLLECTION_NAMED_EAGER_LIMIT: usize = 1024;
+
 thread_local! {
     static DOM_MUTATION_EPOCH: Cell<u64> = const { Cell::new(1) };
 }
@@ -411,6 +414,16 @@ pub(super) fn collection_named_get(
     Ok(Value::UNDEFINED)
 }
 
+fn push_collection_name(vm: &Vm, node: NodeId, attr: &str, names: &mut Vec<String>) {
+    let Some(name) = attr_string(vm, node, attr) else {
+        return;
+    };
+    if name.is_empty() || is_array_index_name(&name) || names.contains(&name) {
+        return;
+    }
+    names.push(name);
+}
+
 pub(super) fn refresh_collection(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -454,25 +467,10 @@ pub(super) fn refresh_collection(
     };
     let old_names = split_names(&old_names_str);
     let mut new_names: Vec<String> = Vec::new();
-    if named {
+    if named && len <= COLLECTION_NAMED_EAGER_LIMIT {
         for &node in nodes {
-            let mut candidates: Vec<String> = Vec::new();
-            if let Some(id) = attr_string(vm, node, "id")
-                && !id.is_empty()
-            {
-                candidates.push(id);
-            }
-            if let Some(name) = attr_string(vm, node, "name")
-                && !name.is_empty()
-            {
-                candidates.push(name);
-            }
-            for name in candidates {
-                if is_array_index_name(&name) || new_names.contains(&name) {
-                    continue;
-                }
-                new_names.push(name);
-            }
+            push_collection_name(vm, node, "id", &mut new_names);
+            push_collection_name(vm, node, "name", &mut new_names);
         }
     }
     for name in &old_names {

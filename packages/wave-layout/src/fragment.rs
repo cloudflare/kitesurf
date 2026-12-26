@@ -838,6 +838,20 @@ struct RecentRare {
 /// enough to find nearly all that are the same.
 const RECENT_RARE: usize = 8;
 
+/// Shrink a table whose spare room outgrew an eighth of what it holds.
+fn shrink_spare<T>(items: &mut Vec<T>) {
+    if items.capacity() > items.len() + items.len() / 8 + 16 {
+        items.shrink_to_fit();
+    }
+}
+
+/// Shrink a map whose spare room outgrew an eighth of what it holds.
+fn shrink_map_spare<K: Eq + std::hash::Hash, V>(items: &mut FxHashMap<K, V>) {
+    if items.capacity() > items.len() + items.len() / 8 + 16 {
+        items.shrink_to_fit();
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct FragmentTree {
     fragments: ChunkedArena<Fragment>,
@@ -922,6 +936,43 @@ impl FragmentTree {
     /// below it, so it is the length of a table by fragment.
     pub(crate) fn slot_count(&self) -> usize {
         self.fragments.len()
+    }
+    /// Give back the spare room that a huge layout leaves behind. Only call this when nothing can
+    /// reuse the tree, because the space cache and the extra columns are dedup state for a pass.
+    pub(crate) fn release_spare_after_huge_layout(&mut self) {
+        shrink_spare(&mut self.rare);
+        shrink_spare(&mut self.recent_rare);
+        shrink_spare(&mut self.lines);
+        shrink_spare(&mut self.line_items);
+        shrink_spare(&mut self.shaped_glyphs);
+        shrink_spare(&mut self.sticky_constraints);
+        shrink_spare(&mut self.grid_infos);
+        shrink_spare(&mut self.column_infos);
+        shrink_spare(&mut self.alloc_order);
+        shrink_spare(&mut self.inline_log);
+        shrink_map_spare(&mut self.transforms);
+        shrink_map_spare(&mut self.perspectives);
+        shrink_map_spare(&mut self.collapsed_margins);
+        shrink_map_spare(&mut self.subgrid_baselines);
+        shrink_map_spare(&mut self.node_first_fragment);
+        shrink_map_spare(&mut self.node_extra_fragments);
+        shrink_map_spare(&mut self.inline_node_fragment);
+        shrink_map_spare(&mut self.inline_node_extra);
+        shrink_map_spare(&mut self.letter_fragments);
+        shrink_map_spare(&mut self.split_blocks);
+        shrink_map_spare(&mut self.split_parts);
+        shrink_map_spare(&mut self.ruby_extents);
+        shrink_map_spare(&mut self.inline_bottom_gaps);
+        shrink_map_spare(&mut self.replaced);
+        shrink_map_spare(&mut self.evicted_text);
+        shrink_map_spare(&mut self.slices);
+        shrink_map_spare(&mut self.evicted_layouts);
+        shrink_map_spare(&mut self.flows);
+        shrink_map_spare(&mut self.pending_oofs);
+        shrink_map_spare(&mut self.left_floats);
+        shrink_map_spare(&mut self.field_texts);
+        self.spaces = SharedSpaces::default();
+        self.checked_columns = FxHashSet::default();
     }
     #[inline]
     pub fn alloc_fragment(&mut self, init: FragmentInit) -> FragmentId {

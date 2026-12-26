@@ -39,11 +39,15 @@ use std::num::NonZeroU32;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use style::selector_parser::PseudoElement;
+use style::values::computed::{Display as StyloDisplay, Float, PositionProperty};
+use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use wave_dom::{Damage, Document, NodeId};
 use wave_text::fonts::FontRegistry;
 use wave_text::TextContext;
 
-use crate::box_builder::{build_box_tree_with_skips, form_control_metadata_changed, sync_dirty_styles};
+use crate::box_builder::{
+    build_box_tree_with_virtual_skips, form_control_metadata_changed, sync_dirty_styles,
+};
 use crate::box_tree::kept_boxes::KeptBoxes;
 use crate::box_tree::{BoxKind, BoxTree, PseudoSource};
 use crate::context::{ConstraintSpace, ExclusionSpace};
@@ -60,6 +64,15 @@ const _: () = assert!(size_of::<Option<BoxId>>() == 4);
 const _: () = assert!(size_of::<FragmentId>() == 4);
 const _: () = assert!(size_of::<Option<FragmentId>>() == 4);
 const _: () = assert!(size_of::<LayoutCacheEntry>() == 24);
+
+/// Box count from which a layout runs without reuse or caches and returns spare memory.
+pub(crate) const HUGE_BOX_THRESHOLD: usize = 32_768;
+
+/// Node count from which low-memory layout virtualizes off-screen flow children.
+const VIRTUAL_AUTO_MIN_NODES: usize = 100_000;
+
+/// Subtree node count of flow children kept laid out at the top of a virtualized page.
+const VIRTUAL_AUTO_ACTIVE_BUDGET: usize = 12_000;
 
 /// Identifier of a layout box.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -146,6 +159,12 @@ pub struct LayoutEngine {
     auto_sizes: FxHashMap<NodeId, (f32, f32)>,
     /// `auto` elements kept laid out because they hold the focused element.
     auto_forced: FxHashSet<NodeId>,
+    /// Whether huge-document memory-saving behavior is enabled.
+    low_memory_mode: bool,
+    /// Off-screen flow children that low-memory layout may skip.
+    virtual_auto_nodes: FxHashSet<NodeId>,
+    /// Whether the virtualized flow children were already found for this document.
+    virtual_auto_seeded: bool,
     laid_out_with: Option<restyle::LayoutInputs>,
     text_left: usize,
     /// Where no text near the screen lacked its lines when a frame last looked for some. All that
@@ -220,6 +239,92 @@ fn node_connected_to_document(doc: &Document, node: NodeId) -> bool {
     false
 }
 
+/// Number of nodes in the subtree of `root`, including `root`.
+fn subtree_node_count(doc: &Document, root: NodeId) -> usize {
+    let mut count = 0usize;
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        count += 1;
+        let mut child = doc.links(node).and_then(|links| links.first_child());
+        while let Some(id) = child {
+            stack.push(id);
+            child = doc.links(id).and_then(|links| links.next_sibling);
+        }
+    }
+    count
+}
+
+fn find_body_element(doc: &Document) -> Option<NodeId> {
+    let root = doc.root();
+    let html = doc.children(root).into_iter().find(|&node| {
+        doc.element(node)
+            .is_some_and(|el| el.ns.is_html() && &*el.local_name == "html")
+    })?;
+    doc.children(html).into_iter().find(|&node| {
+        doc.element(node)
+            .is_some_and(|el| el.ns.is_html() && &*el.local_name == "body")
+    })
+}
+
+fn element_child_subtree_counts(doc: &Document, parent: NodeId) -> Vec<(NodeId, usize)> {
+    let mut children = Vec::new();
+    let mut next = doc.links(parent).and_then(|links| links.first_child());
+    while let Some(id) = next {
+        next = doc.links(id).and_then(|links| links.next_sibling);
+        if doc.element(id).is_some() {
+            children.push((id, subtree_node_count(doc, id)));
+        }
+    }
+    children
+}
+
+/// Direct element children of the dominant flow container, with their subtree node counts.
+fn dominant_flow_children(doc: &Document) -> Option<Vec<(NodeId, usize)>> {
+    let total = doc.node_count();
+    let mut container = find_body_element(doc)?;
+    for _ in 0..6 {
+        let children = element_child_subtree_counts(doc, container);
+        let dominant = children
+            .iter()
+            .find(|&&(_, count)| count > total / 2)
+            .map(|&(node, _)| node);
+        match dominant {
+            Some(node) => container = node,
+            None => return Some(children),
+        }
+    }
+    Some(element_child_subtree_counts(doc, container))
+}
+
+/// Whether a flow child can stand in as one skipped virtualized block when off screen.
+fn is_virtualizable_flow_child(doc: &Document, node: NodeId) -> bool {
+    let Some(el) = doc.element(node) else {
+        return false;
+    };
+    if el.ns.is_html() {
+        let name: &str = &el.local_name;
+        if matches!(
+            name,
+            "script" | "style" | "link" | "meta" | "template" | "header" | "nav"
+        ) {
+            return false;
+        }
+    }
+    doc.with_computed_style(node, |computed| {
+        let box_style = computed.get_box();
+        let display = *box_style.get_display();
+        display != StyloDisplay::None
+            && display.outside() == DisplayOutside::Block
+            && display.inside() != DisplayInside::Contents
+            && matches!(
+                box_style.position,
+                PositionProperty::Static | PositionProperty::Relative
+            )
+            && matches!(box_style.float, Float::None)
+    })
+    .unwrap_or(false)
+}
+
 fn reshape_band_for(
     band: (f32, f32),
     keep: Option<(f32, f32)>,
@@ -242,6 +347,51 @@ impl LayoutEngine {
     /// Create an empty layout engine.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Enable or disable low-memory layout for huge documents.
+    pub fn set_low_memory_mode(&mut self, enabled: bool) {
+        if self.low_memory_mode == enabled {
+            return;
+        }
+        self.low_memory_mode = enabled;
+        self.has_laid_out = false;
+        if !enabled {
+            for node in self.virtual_auto_nodes.drain() {
+                self.auto_skipped.remove(&node);
+            }
+            self.virtual_auto_seeded = false;
+        }
+    }
+
+    /// Find the dominant flow container of a huge document and virtualize its far children.
+    fn seed_virtual_auto_nodes(&mut self, doc: &Document) {
+        if !self.low_memory_mode
+            || self.virtual_auto_seeded
+            || doc.node_count() < VIRTUAL_AUTO_MIN_NODES
+        {
+            return;
+        }
+        self.virtual_auto_seeded = true;
+        let Some(children) = dominant_flow_children(doc) else {
+            return;
+        };
+        let mut active_budget = 0usize;
+        for (child, subtree_nodes) in children {
+            if !is_virtualizable_flow_child(doc, child) {
+                continue;
+            }
+            self.virtual_auto_nodes.insert(child);
+            self.auto_sizes.entry(child).or_insert_with(|| {
+                let buckets = ((subtree_nodes as f32) * 4.0).clamp(32.0, 4096.0) / 32.0;
+                (0.0, buckets.round() * 32.0)
+            });
+            if active_budget < VIRTUAL_AUTO_ACTIVE_BUDGET {
+                active_budget = active_budget.saturating_add(subtree_nodes);
+                continue;
+            }
+            self.auto_skipped.insert(child);
+        }
     }
 
     /// Rebuild boxes if needed and lay out `doc` into the owned [`FragmentTree`].
@@ -490,14 +640,24 @@ impl LayoutEngine {
         }
         let mut added_text = self.added_text();
         let page_scroll = self.capture_scroll_offsets();
+        let mut huge_boxes = self.low_memory_mode
+            && (self.boxes.len() >= HUGE_BOX_THRESHOLD
+                || self.fragments.slot_count() >= HUGE_BOX_THRESHOLD);
         let mut prev_fragments = std::mem::take(&mut self.fragments);
-        self.round_backup.restore(&mut prev_fragments);
+        if huge_boxes {
+            // A huge pass never copies the previous tree, nor reads its saved geometry.
+            prev_fragments.clear();
+            self.round_backup = round_grid::RoundBackup::default();
+        } else {
+            self.round_backup.restore(&mut prev_fragments);
+        }
         self.cache.begin_pass();
         let mut reuse_allowed = self.has_laid_out
             && !quirks_changed
             && !style_epoch_changed
-            && !font_generation_changed;
-        if style_epoch_changed || font_generation_changed {
+            && !font_generation_changed
+            && !huge_boxes;
+        if huge_boxes || style_epoch_changed || font_generation_changed {
             self.cache.clear();
         }
         if reuse_allowed && viewport_size_changed && prev_fragments.sticky(0).is_some() {
@@ -516,13 +676,15 @@ impl LayoutEngine {
                 prev_fragments.clear();
                 self.boxes = BoxTree::new();
             }
+            self.seed_virtual_auto_nodes(doc);
             #[cfg(test)]
             KEPT_FOR_BUILD.set(self.boxes.len() + prev_fragments.len());
-            let new_boxes = build_box_tree_with_skips(
+            let new_boxes = build_box_tree_with_virtual_skips(
                 doc,
                 Some(&text.fonts),
                 &self.auto_skipped,
                 &self.auto_sizes,
+                &self.virtual_auto_nodes,
             );
             self.auto_skipped_applied = self.auto_skipped.clone();
             if reuse_allowed {
@@ -531,6 +693,12 @@ impl LayoutEngine {
                 self.cache.clear();
             }
             self.boxes = new_boxes;
+            huge_boxes |= self.low_memory_mode && self.boxes.len() >= HUGE_BOX_THRESHOLD;
+        }
+        if huge_boxes {
+            // The computed style map is keyed by Stylo pointers and only serves the box build.
+            self.boxes.clear_computed_style_cache();
+            self.boxes.release_spare_after_build();
         }
         let uses_anchors = self.boxes.uses_anchors();
         let anchors = uses_anchors.then(|| AnchorMap::build(Some(doc), &self.boxes));
@@ -561,7 +729,7 @@ impl LayoutEngine {
         let dir = root_style.map_or(Direction::Ltr, |s| s.direction);
         let mut space =
             ConstraintSpace::for_viewport(viewport.width, viewport.height, mode, dir, quirks);
-        space.keep_inline_band = self.layout_keep_band(viewport.height);
+        space.keep_inline_band = self.layout_keep_band(viewport.height, huge_boxes);
         space.keep_inline_extent = if self.inline_eviction_disabled {
             None
         } else {
@@ -581,7 +749,7 @@ impl LayoutEngine {
             let cache = &mut self.cache;
             let mut ctx = LayoutCtx::new(Some(doc), boxes, text, fragments, cache);
             ctx.first_line_sources = first_line_sources;
-            ctx.cache_enabled = reuse_allowed || incremental;
+            ctx.cache_enabled = !huge_boxes && (reuse_allowed || incremental);
             ctx.has_cell_rows = self.round_grid.is_some();
             if let Some(anchors) = anchors {
                 ctx.anchors = OnceCell::from(anchors);
@@ -603,6 +771,9 @@ impl LayoutEngine {
         // and so do the caller's next steps: keeping the tree would add its size to their peaks.
         drop(prev_fragments);
         self.cache.prepared.end_pass();
+        if huge_boxes {
+            self.cache.clear();
+        }
         text.shaper.release_spare();
         self.fragments.drop_undo_log();
         self.fragments.set_root(root_frag);
@@ -616,6 +787,11 @@ impl LayoutEngine {
             self.round_grid.unwrap_or(round_grid::LAYOUT_UNIT),
             &mut self.round_backup,
         );
+        if huge_boxes {
+            // Nothing reads the round backup or spare tables until a later pass needs them.
+            self.round_backup = round_grid::RoundBackup::default();
+            self.fragments.release_spare_after_huge_layout();
+        }
         self.text_left = self.fragments.text_bytes().saturating_sub(added_text);
         self.restore_scroll_offsets(doc, page_scroll);
         self.cache_hits = hits;
@@ -773,11 +949,14 @@ impl LayoutEngine {
         }
     }
 
-    fn layout_keep_band(&self, viewport_height: f32) -> (f32, f32) {
+    fn layout_keep_band(&self, viewport_height: f32, huge: bool) -> (f32, f32) {
         if self.inline_eviction_disabled {
             return (f32::NEG_INFINITY, f32::INFINITY);
         }
         let vh = viewport_height.max(1.0);
+        if huge {
+            return (-vh, 2.0 * vh);
+        }
         (-2.0 * vh, 3.0 * vh)
     }
 

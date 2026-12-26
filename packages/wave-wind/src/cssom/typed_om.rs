@@ -20,18 +20,151 @@ use style::typed_om::{
 use style::values::specified::calc::{CalcNode, CalcParseFlags, PercentageContext};
 use style_traits::{ParseError, ParsingMode, StyleParseErrorKind, ToCss};
 use url::Url;
-use wind::error::JsError;
-use wind::host::HostHooks;
-use wind::value::Value;
-use wind::vm::Vm;
+use wind::error::{ErrorKind, JsError};
+use wind::host::{HostHooks, PropDesc};
+use wind::value::{ObjectId, Value};
+use wind::vm::{Vm, define_own_property, get_own_property_desc, get_property, is_callable};
 
 use crate::state::install_method;
 use crate::strings::intern_js_str;
 
-use super::helpers::arg_str;
+use super::helpers::{arg_str, global_ctor_proto};
 
-pub(super) fn install_typed_om(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
-    let global = vm.global_object.expect("global object");
+const LAZY_SET_BIT: u16 = 0x8000;
+const CSS_LAZY_BASE: u16 = 0x1000;
+const ELEMENT_ATTR_MAP_CODE: u16 = 0x2000;
+const ELEMENT_COMPUTED_MAP_CODE: u16 = 0x2001;
+const RULE_STYLE_MAP_CODE: u16 = 0x2002;
+
+const GLOBAL_LAZY_NAMES: &[&str] = &[
+    "CSSStyleValue",
+    "CSSImageValue",
+    "CSSKeywordValue",
+    "CSSNumericValue",
+    "CSSUnitValue",
+    "CSSMathValue",
+    "CSSMathSum",
+    "CSSMathProduct",
+    "CSSMathNegate",
+    "CSSMathInvert",
+    "CSSMathMin",
+    "CSSMathMax",
+    "CSSMathClamp",
+    "CSSNumericArray",
+    "CSSColorValue",
+    "CSSRGB",
+    "CSSHSL",
+    "CSSHWB",
+    "CSSLab",
+    "CSSLCH",
+    "CSSOKLab",
+    "CSSOKLCH",
+    "CSSColor",
+    "CSSUnparsedValue",
+    "CSSVariableReferenceValue",
+    "StylePropertyMapReadOnly",
+    "StylePropertyMap",
+    "CSSTransformValue",
+    "CSSTransformComponent",
+    "CSSTranslate",
+    "CSSRotate",
+    "CSSScale",
+    "CSSSkew",
+    "CSSSkewX",
+    "CSSSkewY",
+    "CSSPerspective",
+    "CSSMatrixComponent",
+    "DOMMatrixReadOnly",
+    "DOMMatrix",
+    "DOMPointReadOnly",
+    "DOMPoint",
+    "SVGMatrix",
+    "WebKitCSSMatrix",
+    "SVGPoint",
+];
+
+const CSS_FACTORY_NAMES: &[&str] = &[
+    "number", "percent", "px", "cm", "mm", "Q", "in", "pt", "pc", "em", "ex", "ch", "cap", "ic",
+    "rem", "lh", "rlh", "rcap", "rch", "rex", "ric", "vw", "vh", "vi", "vb", "vmin", "vmax", "svw",
+    "svh", "svi", "svb", "svmin", "svmax", "lvw", "lvh", "lvi", "lvb", "lvmin", "lvmax", "dvw",
+    "dvh", "dvi", "dvb", "dvmin", "dvmax", "cqw", "cqh", "cqi", "cqb", "cqmin", "cqmax", "deg",
+    "grad", "rad", "turn", "s", "ms", "Hz", "kHz", "dpi", "dpcm", "dppx", "fr",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LazyKind {
+    Global,
+    CssFactory,
+    ElementAttrMap,
+    ElementComputedMap,
+    RuleStyleMap,
+}
+
+impl LazyKind {
+    fn enumerable(self) -> bool {
+        !matches!(self, Self::Global)
+    }
+
+    fn writable(self) -> bool {
+        !matches!(self, Self::ElementAttrMap | Self::RuleStyleMap)
+    }
+}
+
+fn lazy_spec(code: u16) -> Option<(&'static str, LazyKind)> {
+    if let Some(name) = GLOBAL_LAZY_NAMES.get(usize::from(code)) {
+        return Some((name, LazyKind::Global));
+    }
+    if let Some(offset) = code.checked_sub(CSS_LAZY_BASE)
+        && let Some(name) = CSS_FACTORY_NAMES.get(usize::from(offset))
+    {
+        return Some((name, LazyKind::CssFactory));
+    }
+    match code {
+        ELEMENT_ATTR_MAP_CODE => Some(("attributeStyleMap", LazyKind::ElementAttrMap)),
+        ELEMENT_COMPUTED_MAP_CODE => Some(("computedStyleMap", LazyKind::ElementComputedMap)),
+        RULE_STYLE_MAP_CODE => Some(("styleMap", LazyKind::RuleStyleMap)),
+        _ => None,
+    }
+}
+
+fn typed_om_ready(vm: &mut Vm) -> bool {
+    let atom = vm.intern("__ks_typed_om_ready");
+    vm.global_binding(atom).is_some()
+}
+
+fn lazy_meta_scan_active(vm: &mut Vm) -> bool {
+    let atom = vm.intern("__ks_lazy_meta_scan");
+    vm.global_binding(atom)
+        .is_some_and(|binding| binding.value.as_bool() == Some(true))
+}
+
+fn typed_om_placeholder_fn(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Err(JsError::new(ErrorKind::TypeError, "Illegal constructor"))
+}
+
+fn typed_om_placeholder(vm: &mut Vm) -> Value {
+    let marker = vm.intern("__ks_typed_om_placeholder");
+    if let Some(binding) = vm.global_binding(marker) {
+        return binding.value;
+    }
+    let atom = vm.intern("CSSStyleValue");
+    let placeholder = vm.register_native(atom, typed_om_placeholder_fn);
+    vm.declare_global(marker, placeholder, true);
+    placeholder
+}
+
+fn ensure_typed_om(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<(), JsError> {
+    if typed_om_ready(vm) {
+        return Ok(());
+    }
+    let Some(global) = vm.global_object else {
+        return Ok(());
+    };
     install_method(
         vm,
         host,
@@ -53,7 +186,181 @@ pub(super) fn install_typed_om(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         "__ks_typed_om_canonicalize",
         js_canonicalize,
     );
-    let _ = vm.eval_source(TYPED_OM_JS, host);
+    vm.eval_source(TYPED_OM_JS, host)?;
+    let ready = vm.intern("__ks_typed_om_ready");
+    vm.declare_global(ready, Value::TRUE, true);
+    let scan = vm.intern("__ks_lazy_meta_scan");
+    vm.declare_global(scan, Value::TRUE, true);
+    crate::idl::apply_webidl_metadata(vm, host);
+    vm.declare_global(scan, Value::FALSE, true);
+    Ok(())
+}
+
+fn install_lazy_property(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: ObjectId,
+    name: &str,
+    code: u16,
+    kind: LazyKind,
+) {
+    let atom = vm.intern(name);
+    let getter = vm.register_magic_native(atom, typed_om_lazy, code);
+    let setter = kind
+        .writable()
+        .then(|| vm.register_magic_native(atom, typed_om_lazy, code | LAZY_SET_BIT));
+    let descriptor = PropDesc {
+        value: None,
+        writable: None,
+        get: Some(getter),
+        set: setter,
+        enumerable: Some(kind.enumerable()),
+        configurable: Some(true),
+    };
+    let key = intern_js_str(vm, name);
+    let _ = define_own_property(vm, host, Value::from_object(target), key, &descriptor);
+}
+
+fn lazy_target(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, kind: LazyKind) -> Option<ObjectId> {
+    match kind {
+        LazyKind::Global => vm.global_object,
+        LazyKind::CssFactory => {
+            let global = vm.global_object?;
+            let atom = vm.intern("CSS");
+            get_property(vm, host, Value::from_object(global), atom)
+                .ok()?
+                .as_object()
+        }
+        LazyKind::ElementAttrMap | LazyKind::ElementComputedMap => {
+            global_ctor_proto(vm, host, "Element")
+        }
+        LazyKind::RuleStyleMap => global_ctor_proto(vm, host, "CSSStyleRule"),
+    }
+}
+
+fn read_installed_typed_om_property(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    name: &str,
+    kind: LazyKind,
+    receiver: Value,
+) -> Result<Value, JsError> {
+    let key = intern_js_str(vm, name);
+    if let Some(target) = lazy_target(vm, host, kind)
+        && let Some(descriptor) = get_own_property_desc(vm, host, Value::from_object(target), key)?
+    {
+        if let Some(value) = descriptor.value {
+            return Ok(value);
+        }
+        if let Some(getter) = descriptor.get
+            && is_callable(vm, getter)
+        {
+            return vm.call_value(getter, receiver, &[], host);
+        }
+    }
+    let fallback = if receiver.is_object() {
+        receiver
+    } else {
+        vm.global_object
+            .map(Value::from_object)
+            .unwrap_or(Value::UNDEFINED)
+    };
+    let atom = vm.intern(name);
+    get_property(vm, host, fallback, atom)
+}
+
+fn define_typed_om_override(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    name: &str,
+    kind: LazyKind,
+    receiver: Value,
+    value: Value,
+) -> Result<Value, JsError> {
+    let target = if receiver.is_object() {
+        receiver
+    } else if let Some(global) = vm.global_object {
+        Value::from_object(global)
+    } else {
+        return Ok(value);
+    };
+    let key = intern_js_str(vm, name);
+    let descriptor = PropDesc::data(value, true, kind.enumerable(), true);
+    let _ = define_own_property(vm, host, target, key, &descriptor)?;
+    Ok(value)
+}
+
+fn typed_om_lazy(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+    magic: u16,
+) -> Result<Value, JsError> {
+    let is_setter = magic & LAZY_SET_BIT != 0;
+    let code = magic & !LAZY_SET_BIT;
+    let Some((name, kind)) = lazy_spec(code) else {
+        return Ok(Value::UNDEFINED);
+    };
+    if is_setter {
+        ensure_typed_om(vm, host)?;
+        let value = args.first().copied().unwrap_or(Value::UNDEFINED);
+        return define_typed_om_override(vm, host, name, kind, this, value);
+    }
+    if kind == LazyKind::Global
+        && !typed_om_ready(vm)
+        && (vm.frames.is_empty() || lazy_meta_scan_active(vm))
+    {
+        return Ok(typed_om_placeholder(vm));
+    }
+    ensure_typed_om(vm, host)?;
+    read_installed_typed_om_property(vm, host, name, kind, this)
+}
+
+pub(super) fn install_typed_om(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    if typed_om_ready(vm) {
+        return;
+    }
+    let Some(global) = vm.global_object else {
+        return;
+    };
+    for (index, name) in GLOBAL_LAZY_NAMES.iter().enumerate() {
+        install_lazy_property(vm, host, global, name, index as u16, LazyKind::Global);
+    }
+    if let Some(css) = lazy_target(vm, host, LazyKind::CssFactory) {
+        for (index, name) in CSS_FACTORY_NAMES.iter().enumerate() {
+            let code = CSS_LAZY_BASE + index as u16;
+            install_lazy_property(vm, host, css, name, code, LazyKind::CssFactory);
+        }
+    }
+    if let Some(element) = global_ctor_proto(vm, host, "Element") {
+        install_lazy_property(
+            vm,
+            host,
+            element,
+            "attributeStyleMap",
+            ELEMENT_ATTR_MAP_CODE,
+            LazyKind::ElementAttrMap,
+        );
+        install_lazy_property(
+            vm,
+            host,
+            element,
+            "computedStyleMap",
+            ELEMENT_COMPUTED_MAP_CODE,
+            LazyKind::ElementComputedMap,
+        );
+    }
+    if let Some(rule) = global_ctor_proto(vm, host, "CSSStyleRule") {
+        install_lazy_property(
+            vm,
+            host,
+            rule,
+            "styleMap",
+            RULE_STYLE_MAP_CODE,
+            LazyKind::RuleStyleMap,
+        );
+    }
 }
 
 fn js_parse_style(

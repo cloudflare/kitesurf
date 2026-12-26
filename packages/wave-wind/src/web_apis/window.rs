@@ -4,10 +4,11 @@
 
 //! Window global properties, scroll helpers, event handlers and installer.
 
-use wind::error::JsError;
+use wind::error::{ErrorKind, JsError};
 use wind::host::HostHooks;
 use wind::value::{ObjectId, Value};
 use wind::vm::{NativeFnPtr, Vm, is_callable, set_property};
+use wind::HostHandle;
 
 use crate::binding_macros::{FromJs, IntoJs};
 use crate::events::TargetKey;
@@ -16,7 +17,10 @@ use crate::idl::types::{
     DeferredRequestInit, RequestInit, ScrollBehavior, ScrollToOptions, StructuredSerializeOptions,
     WindowScrollIdl,
 };
-use crate::state::{install_accessor, install_data, install_method, with_state, with_state_mut};
+use crate::state::{
+    install_accessor, install_ctor, install_data, install_method, make_proto, with_state,
+    with_state_mut,
+};
 use crate::traits::WaveDocument;
 
 use super::helpers::{
@@ -38,6 +42,43 @@ use super::encoding::{atob_native, btoa_native, structured_clone_native};
 // ---------------------------------------------------------------------------
 // Window global wiring
 // ---------------------------------------------------------------------------
+
+/// Host handle of the lazy `WindowProperties` object; keep in sync with cssom::host_traps.
+const WINDOW_NAMED_PROPS_HANDLE: u32 = 0xFFFF_FF01;
+
+fn window_ctor(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Err(JsError::new(ErrorKind::TypeError, "Illegal constructor"))
+}
+
+/// Builds `window -> Window.prototype -> WindowProperties -> EventTarget.prototype`.
+fn install_window_prototype_chain(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, global: ObjectId) {
+    let event_target = with_state(|s| s.protos.event_target)
+        .or(vm.intrinsics.object_proto)
+        .expect("Object.prototype");
+    let base = vm.enter_roots();
+    let named_props = vm.alloc_host_object(HostHandle::new(WINDOW_NAMED_PROPS_HANDLE), false);
+    let Some(named_id) = named_props.as_object() else {
+        vm.exit_roots(base);
+        return;
+    };
+    vm.root_temp(named_props);
+    let mut header = vm.heap.header(named_id);
+    header.proto = Some(event_target);
+    vm.heap.set_header(named_id, &header);
+    let window_proto = make_proto(vm, Some(named_id));
+    vm.root_temp(Value::from_object(window_proto));
+    let _ = install_ctor(vm, host, "Window", window_proto, window_ctor);
+    let mut global_header = vm.heap.header(global);
+    global_header.proto = Some(window_proto);
+    vm.heap.set_header(global, &global_header);
+    vm.heap.shapes.bump_proto_for_object(global);
+    vm.exit_roots(base);
+}
 
 pub(super) fn window_document_getter(
     vm: &mut Vm,
@@ -577,7 +618,10 @@ fn install_named_method(
 
 pub(super) fn install_window(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let global = global_object_id(vm);
-    with_state_mut(|s| s.window_obj = Some(global));
+    with_state_mut(|s| {
+        s.window_obj = Some(global);
+        s.reset_window_named_names();
+    });
     let global_val = Value::from_object(global);
     for name in ["window", "self", "top", "parent", "frames"] {
         install_data(vm, host, global, name, global_val, true, true, true);
@@ -812,6 +856,7 @@ pub(super) fn install_window(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_method(vm, host, global, "btoa", btoa_native);
     install_method(vm, host, global, "atob", atob_native);
     install_method(vm, host, global, "structuredClone", structured_clone_native);
+    install_window_prototype_chain(vm, host, global);
 }
 
 // ---------------------------------------------------------------------------
