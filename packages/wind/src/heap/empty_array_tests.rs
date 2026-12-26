@@ -2,9 +2,10 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use crate::heap::{BufferBytes, ElementsKind};
+use crate::heap::{BufferBytes, ElementsKind, Heap, UpvalueCell};
 #[cfg(not(feature = "gc_zeal"))]
-use crate::heap::{Heap, WeakMapData, WeakSetData, room};
+use crate::heap::{WeakMapData, WeakSetData, room};
+use crate::value::Value;
 use crate::{DefaultHost, Engine};
 
 #[test]
@@ -487,4 +488,131 @@ fn drop_raw_and_dense_array_alloc_keep_accounting_and_reuse_exact() {
     assert_eq!(engine.realm().vm.heap.miscounted(), []);
     engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
     assert_eq!(engine.realm().vm.heap.miscounted(), []);
+}
+
+#[test]
+fn upvalues_and_elements_growth_at_exact_capacity_preserves_every_slot() {
+    let mut heap = Heap::new();
+    let mut upvals = Vec::new();
+    let mut i = 0i32;
+    while !heap.upvalues.at_capacity_for_room() {
+        upvals.push((
+            i,
+            heap.alloc_upvalue(UpvalueCell::closed(Value::from_i32(i))),
+        ));
+        i += 1;
+    }
+    let boundary = upvals.len();
+    for _ in 0..16 {
+        upvals.push((
+            i,
+            heap.alloc_upvalue(UpvalueCell::closed(Value::from_i32(i))),
+        ));
+        i += 1;
+    }
+    for idx in [0, boundary / 2, boundary - 1, boundary, upvals.len() - 1] {
+        let (expected, id) = upvals[idx];
+        let got = heap
+            .upvalues
+            .get_raw(id.raw())
+            .and_then(|c| c.closed_value());
+        assert_eq!(got, Some(Value::from_i32(expected)));
+    }
+
+    let mut heap = Heap::new();
+    let mut elems = Vec::new();
+    let mut j = 0i32;
+    while !heap.elements.slots.at_capacity_for_room() {
+        let kind = ElementsKind::InlineI32 {
+            len: 1,
+            data: [j, 0, 0],
+        };
+        elems.push((j, heap.alloc_elements(kind)));
+        j += 1;
+    }
+    let elem_boundary = elems.len();
+    for _ in 0..16 {
+        let kind = ElementsKind::InlineI32 {
+            len: 1,
+            data: [j, 0, 0],
+        };
+        elems.push((j, heap.alloc_elements(kind)));
+        j += 1;
+    }
+    for idx in [
+        0,
+        elem_boundary / 2,
+        elem_boundary - 1,
+        elem_boundary,
+        elems.len() - 1,
+    ] {
+        let (expected, id) = elems[idx];
+        assert!(matches!(
+            heap.elements.get(id),
+            Some(ElementsKind::InlineI32 { len: 1, data }) if data[0] == expected
+        ));
+    }
+
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "var fns = [], arrs = []; \
+             for (let i = 0; i < 64; i++) { \
+                 let x = i, y = i * 2; \
+                 let a = [x, y, x + y]; \
+                 fns.push(() => { x += 3; a[0] = x; return a[0] + y + a[2]; }); \
+                 arrs.push(a); \
+             } 0",
+        )
+        .expect("setup");
+    engine.realm_mut().vm.heap.ensure_room_below(256 * 1024);
+    engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+    let out = engine
+        .eval_script(
+            "var s = 0; for (let i = 0; i < fns.length; i++) s += fns[i](); \
+             s + ':' + arrs[63].join(',')",
+        )
+        .expect("run");
+    assert_eq!(out, "12288:66,126,189");
+}
+
+#[cfg(not(feature = "gc_zeal"))]
+#[test]
+fn room_checks_move_cells_for_microtasks_upvalues_elements_and_begin_collection() {
+    room::set_force_move_cells(true);
+
+    let mut heap = Heap::new();
+    let b0 = heap.cells.as_ptr();
+    heap.ensure_room_below(256 * 1024);
+    let b1 = heap.cells.as_ptr();
+    assert_ne!(b1, b0);
+    heap.ensure_room_below(256 * 1024);
+    assert_ne!(heap.cells.as_ptr(), b1);
+
+    let mut heap = Heap::new();
+    while !heap.upvalues.at_capacity_for_room() {
+        heap.upvalues.alloc_id(UpvalueCell::default());
+    }
+    let before = heap.cells.as_ptr();
+    let _ = heap.alloc_upvalue(UpvalueCell::default());
+    assert_ne!(heap.cells.as_ptr(), before);
+
+    let mut heap = Heap::new();
+    while !heap.elements.slots.at_capacity_for_room() {
+        heap.elements.alloc(ElementsKind::Empty);
+    }
+    let before = heap.cells.as_ptr();
+    let _ = heap.alloc_elements(ElementsKind::Empty);
+    assert_ne!(heap.cells.as_ptr(), before);
+
+    let mut heap = Heap::new();
+    while heap.weak_maps.imminent_growth().is_none() {
+        heap.weak_maps.alloc_raw(WeakMapData::default());
+    }
+    let before = heap.cells.as_ptr();
+    let mut work = crate::gc::Work::default();
+    let _ = heap.begin_collection(&mut work);
+    assert_ne!(heap.cells.as_ptr(), before);
+
+    room::set_force_move_cells(false);
 }

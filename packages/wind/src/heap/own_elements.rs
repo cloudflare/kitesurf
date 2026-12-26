@@ -671,6 +671,9 @@ impl super::Heap {
     #[cold]
     #[inline(never)]
     fn alloc_inline_i32_slot_slow(&mut self, len: u8, d0: i32, d1: i32, d2: i32) -> u32 {
+        if self.elements.slots.at_capacity_for_room() {
+            self.ensure_elements_slot_room();
+        }
         let raw = self.elements.slots.alloc_raw_with_bytes(
             ElementsKind::InlineI32 {
                 len,
@@ -722,6 +725,9 @@ impl super::Heap {
     #[cold]
     #[inline(never)]
     fn alloc_inline_value_slot_slow(&mut self, value: Value) -> u32 {
+        if self.elements.slots.at_capacity_for_room() {
+            self.ensure_elements_slot_room();
+        }
         let raw = self
             .elements
             .slots
@@ -752,6 +758,9 @@ impl super::Heap {
     #[cold]
     #[inline(never)]
     fn alloc_packed_values_slot_slow(&mut self, kind: ElementsKind, bytes: usize) -> u32 {
+        if self.elements.slots.at_capacity_for_room() {
+            self.ensure_elements_slot_room();
+        }
         let raw = self.elements.slots.alloc_raw_with_bytes(kind, bytes);
         if !self.elements.has_values.contains(raw) {
             self.elements.note_has_values(raw, true);
@@ -779,6 +788,9 @@ impl super::Heap {
     #[cold]
     #[inline(never)]
     fn alloc_packed_i32_slot_slow(&mut self, kind: ElementsKind, bytes: usize) -> u32 {
+        if self.elements.slots.at_capacity_for_room() {
+            self.ensure_elements_slot_room();
+        }
         let raw = self.elements.slots.alloc_raw_with_bytes(kind, bytes);
         if self.elements.has_values.contains(raw) {
             self.elements.note_has_values(raw, false);

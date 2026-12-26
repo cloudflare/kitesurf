@@ -600,6 +600,7 @@ impl Heap {
         self.flush_regexp_legacy();
         let room = self.marks.next_growth(self.cells.len());
         self.make_room_below_table(room);
+        self.ensure_arena_room();
         let full = work.full;
         let Self {
             cells,

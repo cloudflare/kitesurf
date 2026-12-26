@@ -405,3 +405,47 @@ fn the_shortcuts_take_as_many_turns_as_the_functions_they_replace() {
         assert_eq!(log, log_of(patch, source), "{source}");
     }
 }
+
+#[test]
+fn large_microtask_burst_keeps_order_across_mid_drain_gc_and_second_burst() {
+    let mut realm = Realm::new().expect("realm");
+    let host = &mut DefaultHost;
+    let setup = "var log = [], step = 0, sum = 0; \
+        function queueBurst(count, tag) { \
+            const p = Promise.resolve(tag); \
+            const r = Promise.reject(tag * 3); \
+            const onStep = v => { step++; sum += v + step; }; \
+            p.then(v => { log.push('first:' + v + ':' + step); }); \
+            for (let i = 0; i < count; i++) { \
+                p.then(onStep); \
+                if (i === 2250) { \
+                    p.then(v => { log.push('mid:' + v + ':' + step); }); \
+                } \
+            } \
+            r.catch(e => { log.push('rej:' + e + ':' + step); }); \
+            p.then(v => { log.push('last:' + v + ':' + step); }); \
+        } 0";
+    realm.vm.eval_source(setup, host).expect("setup");
+
+    for tag in [10, 20] {
+        realm
+            .vm
+            .eval_source(&format!("queueBurst(4500, {tag}); 0"), host)
+            .expect("queue");
+        drain_microtasks(&mut realm.vm, host, 2251).expect("first half");
+        realm.vm.collect_garbage(host);
+        drain_microtasks(&mut realm.vm, host, usize::MAX).expect("second half");
+    }
+
+    let out = realm
+        .vm
+        .eval_source("step + '|' + sum + '|' + log.join(',')", host)
+        .expect("result");
+    let id = out.as_string().expect("string");
+    let text = realm.vm.heap.strings.to_rust_string_lossy(id);
+    assert_eq!(
+        text,
+        "9000|40639500|first:10:0,mid:10:2251,rej:30:4500,last:10:4500,\
+         first:20:4500,mid:20:6751,rej:60:9000,last:20:9000"
+    );
+}

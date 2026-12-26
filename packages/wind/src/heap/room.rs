@@ -6,8 +6,8 @@
 //! Kept apart from `heap.rs` so the heap module stays within its line budget.
 
 use super::trim::for_arenas;
-use super::{GRANULE_BYTES, Heap, PAGE_GRANULES};
-use crate::value::ObjectId;
+use super::{GRANULE_BYTES, Heap, PAGE_GRANULES, UpvalueCell};
+use crate::value::{ObjectId, UpvalId};
 
 /// Minimum growth step once the cell slab reaches twice this size (256 KiB), keeping small
 /// programs from doubling to 2 MiB when they only need a few pages above 1 MiB.
@@ -178,6 +178,53 @@ impl Heap {
 
     pub(crate) fn make_room_below_table(&mut self, req: Option<(usize, usize, usize)>) {
         make_room_in_cells(&mut self.cells, &mut self.last_room_request, req);
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn ensure_room_below(&mut self, bytes: usize) {
+        self.strings.clear_large_view();
+        self.last_room_request = (0, 0);
+        self.make_room_below_table(Some((0, 0, bytes)));
+    }
+
+    /// Allocates an upvalue cell, reserving room below `Heap::cells` before slot growth.
+    /// Keeps the common path to one capacity check while preventing fallback table copies.
+    pub fn alloc_upvalue(&mut self, cell: UpvalueCell) -> UpvalId {
+        if self.upvalues.at_capacity_for_room() {
+            self.ensure_upvalues_slot_room();
+        }
+        UpvalId::new(self.upvalues.alloc_id(cell))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ensure_upvalues_slot_room(&mut self) {
+        if let Some(req) = self.upvalues.exact_growth_request() {
+            self.last_room_request = (0, 0);
+            self.make_room_below_table(Some(req));
+        }
+    }
+
+    #[inline]
+    pub fn alloc_elements(&mut self, kind: super::ElementsKind) -> crate::value::ElementsId {
+        if self.elements.slots.at_capacity_for_room() {
+            self.ensure_elements_slot_room();
+        }
+        let id = self.elements.alloc(kind);
+        if self.elements.slots.has_grown() {
+            self.ask_for_look();
+        }
+        id
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn ensure_elements_slot_room(&mut self) {
+        if let Some(req) = self.elements.slots.exact_growth_request() {
+            self.last_room_request = (0, 0);
+            self.make_room_below_table(Some(req));
+        }
     }
 
     #[cold]
