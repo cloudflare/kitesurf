@@ -753,6 +753,162 @@ fn from_entries_dense_pairs_and_general_slow_paths() {
 }
 
 #[test]
+fn from_entries_plain_map_fast_path_and_key_edge_cases() {
+    let out = run(r#"(() => {
+        const empty0 = Object.fromEntries(new Map());
+        const cleared = new Map([["x", 1]]);
+        cleared.clear();
+        const empty1 = Object.fromEntries(cleared);
+
+        const m12 = new Map(Array.from({ length: 12 }, (_, i) => ["v" + i, i * 10]));
+        const cold12 = Object.fromEntries(m12);
+        const warm12 = Object.fromEntries(m12);
+        const d11 = Object.getOwnPropertyDescriptor(warm12, "v11");
+
+        const gcMap = new Map(Array.from({ length: 10 }, (_, i) => ["k" + i, { n: i, s: "val" + i }]));
+        const gcObj = Object.fromEntries(gcMap);
+
+        const holed = new Map([["a", 1], ["b", 2], ["c", 3]]);
+        holed.delete("a");
+        holed.set("a", 4);
+        const holedObj = Object.fromEntries(holed);
+
+        const protoObj = Object.fromEntries(new Map([["__proto__", { x: 7 }], ["k", 9]]));
+        let setterCalls = 0;
+        Object.defineProperty(Object.prototype, "v0", {
+            configurable: true,
+            set() { setterCalls++; },
+        });
+        const noSetter = Object.fromEntries(new Map([["v0", 55]]));
+        delete Object.prototype.v0;
+
+        const sym = Symbol("s");
+        const symObj = Object.fromEntries(new Map([[sym, 1], ["01", 2], ["4294967295", 3], ["z", 4]]));
+
+        const idxObj = Object.fromEntries(new Map([
+            ["b", 1], ["2", 2], [0, 3], ["0", 4], [1, 5], ["1", 6], [null, 7], ["null", 8], ["a", 9],
+        ]));
+
+        const bigMap = new Map(Array.from({ length: 70 }, (_, i) => ["k" + i, i]));
+        const bigObj = Object.fromEntries(bigMap);
+
+        return [
+            Object.keys(empty0).length + ":" + Object.keys(empty1).length,
+            Object.keys(cold12).join(",") === Object.keys(warm12).join(","),
+            warm12.v0 + ":" + warm12.v7 + ":" + warm12.v8 + ":" + warm12.v11,
+            d11.writable && d11.enumerable && d11.configurable,
+            gcObj.k0.s + ":" + gcObj.k7.n + ":" + gcObj.k8.s + ":" + gcObj.k9.n,
+            Object.keys(holedObj).join(":") + "=" + holedObj.a,
+            (Object.getPrototypeOf(protoObj) === Object.prototype) + ":"
+                + Object.prototype.hasOwnProperty.call(protoObj, "__proto__") + ":"
+                + protoObj.__proto__.x + ":" + protoObj.k,
+            setterCalls + ":" + noSetter.v0,
+            Object.keys(symObj).join(":") + "|" + (Object.getOwnPropertySymbols(symObj)[0] === sym)
+                + "|" + symObj[sym] + ":" + symObj["01"] + ":" + symObj["4294967295"],
+            Object.keys(idxObj).join(",") + "=" + idxObj[0] + ":" + idxObj[1] + ":"
+                + idxObj[2] + ":" + idxObj.null,
+            Object.keys(bigObj).length + ":" + bigObj.k0 + ":" + bigObj.k69,
+        ].join(" | ");
+    })()"#);
+    assert_eq!(
+        out,
+        concat!(
+            "0:0 | true | 0:70:80:110 | true | val0:7:val8:9 | b:c:a=4 | ",
+            "true:true:7:9 | 0:55 | 01:4294967295:z|true|1:2:3 | ",
+            "0,1,2,b,null,a=4:6:2:8 | 70:0:69"
+        )
+    );
+}
+
+#[test]
+fn from_entries_map_guards_mutations_and_side_effects() {
+    let out = run(r#"(() => {
+        const warm = new Map([["a", 1], ["b", 2]]);
+        Object.fromEntries(warm);
+
+        const mut = new Map();
+        const keyObj = {
+            toString() {
+                mut.delete("drop");
+                mut.set("added", 99);
+                return "dyn";
+            },
+        };
+        mut.set(keyObj, 1);
+        mut.set("drop", 2);
+        const mutObj = Object.fromEntries(mut);
+
+        const mapIterProto = Object.getPrototypeOf(new Map().entries());
+        let closed = 0;
+        mapIterProto.return = function () { closed++; return { done: true }; };
+        let throwName = "";
+        try {
+            Object.fromEntries(new Map([
+                [{ toString() { throw new RangeError("boom"); } }, 1],
+                ["never", 2],
+            ]));
+        } catch (e) {
+            throwName = e.name;
+        } finally {
+            delete mapIterProto.return;
+        }
+
+        const origIter = Map.prototype[Symbol.iterator];
+        let badEntryErr = "";
+        Map.prototype[Symbol.iterator] = function* () { yield 42; };
+        try {
+            Object.fromEntries(warm);
+        } catch (e) {
+            badEntryErr = e.name;
+        } finally {
+            Map.prototype[Symbol.iterator] = origIter;
+        }
+
+        const origNext = mapIterProto.next;
+        let nextCalls = 0;
+        mapIterProto.next = function () {
+            nextCalls++;
+            return origNext.call(this);
+        };
+        let patchedObj;
+        try {
+            patchedObj = Object.fromEntries(warm);
+        } finally {
+            mapIterProto.next = origNext;
+        }
+
+        const ownMap = new Map([["a", 1]]);
+        ownMap[Symbol.iterator] = function* () { yield ["own", 7]; };
+        const ownObj = Object.fromEntries(ownMap);
+
+        class SubMap extends Map {
+            *[Symbol.iterator]() { yield ["sub", 8]; }
+        }
+        const subObj = Object.fromEntries(new SubMap([["a", 1]]));
+
+        let branchSum = 0;
+        for (let i = 0; i < 140; i++) {
+            const k = "br_" + i;
+            branchSum += Object.fromEntries(new Map([[k, i]]))[k];
+        }
+
+        return [
+            Object.keys(mutObj).join(",") + "=" + mutObj.dyn + ":" + mutObj.added + ":" + ("drop" in mutObj),
+            throwName + ":" + closed,
+            badEntryErr,
+            nextCalls + ":" + patchedObj.a + ":" + patchedObj.b,
+            Object.keys(ownObj).join(",") + "=" + ownObj.own,
+            Object.keys(subObj).join(",") + "=" + subObj.sub,
+            branchSum,
+        ].join(" | ");
+    })()"#);
+    assert_eq!(
+        out,
+        "dyn,added=1:99:false | RangeError:1 | TypeError | 3:1:2 | own=7 | sub=8 | 9730"
+    );
+}
+
+#[test]
 fn assign_plain_slots_and_proto_setter_slow_path() {
     let out = run(r#"(() => {
         const defaults = { color: 'red', size: 10, visible: true }, user = { id: 1, name: 'Ann', email: 'a@b', age: 41, admin: false, tags: [1, 2] };

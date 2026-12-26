@@ -7,14 +7,15 @@
 
 use smallvec::SmallVec;
 
-use crate::atom::Atom;
+use crate::atom::{Atom, AtomTable};
 use crate::builtins::collections::plain_array_values;
 use crate::builtins::number::box_primitive;
 use crate::builtins::shared::MAX_SHARED_ELEMENTS_LEN;
 use crate::builtins::shared::{alloc_shared_array, alloc_shared_owner_empty};
 use crate::builtins::{Host, R, arg, fresh_object, make_array, make_array_owned, with_roots};
-use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, ObjectKind, SlabClass};
-use crate::shape::PropertyFlags;
+use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, Heap, ObjectKind, SlabClass};
+use crate::shape::{MAX_SHAPE_PROPS, PropertyFlags};
+use crate::string::StringArena;
 use crate::value::{ElementsId, ObjectId, ShapeId, StringId, Value};
 use crate::vm::name_lists::{find_own_keys, insert_own_keys, own_shape_keys, plain_assign_count};
 use crate::vm::property::{add_property, read_own_slot, write_own_slot};
@@ -22,6 +23,7 @@ use crate::vm::{Vm, array_from_values, atom_key_value, new_array, plain_object};
 
 use super::imp::{
     KeyKind, key_kind, key_value, keys_of, nn, own_get, own_key_list, own_lookup, own_set,
+    parse_index_string,
 };
 
 #[cfg(test)]
@@ -141,12 +143,16 @@ fn entries_fast_overflow(
     )
 }
 
-/// Builds `Object.fromEntries` for a dense array of dense pairs with atom keys, or returns None.
+/// Builds `Object.fromEntries` for an intact plain `Map` or a small dense array of dense pairs.
+/// Returns `None` so exotic iterables, index keys, and side effects stay on the general path.
 pub(super) fn from_entries_fast(vm: &mut Vm, host: Host<'_>, iterable: Value) -> R<Option<Value>> {
     let Some(id) = iterable.as_object() else {
         return Ok(None);
     };
     let header = vm.heap.header(id);
+    if header.kind == ObjectKind::Map {
+        return Ok(from_entries_map_fast(vm, iterable, id));
+    }
     if header.kind != ObjectKind::Array {
         return Ok(None);
     }
@@ -228,6 +234,126 @@ pub(super) fn from_entries_fast(vm: &mut Vm, host: Host<'_>, iterable: Value) ->
         }
         Ok(Some(result))
     })
+}
+
+/// Reads entries directly from an intact `Map` with non-index string or symbol keys so callers
+/// avoid allocating a map iterator, pair arrays, and step objects for every entry.
+fn from_entries_map_fast(vm: &mut Vm, iterable: Value, id: ObjectId) -> Option<Value> {
+    if !crate::vm::is_plain_map(vm, id) {
+        return None;
+    }
+    let payload = vm.heap.header(id).payload as u32;
+    let len = if payload == 0 {
+        0
+    } else {
+        vm.heap.maps.get_raw(payload).map_or(0, |table| table.len())
+    };
+    if len == 0 {
+        let empty = vm.alloc_ordinary_empty(SlabClass::Class0, vm.intrinsics.object_proto);
+        return Some(Value::from_object(empty));
+    }
+    if len > usize::from(MAX_SHAPE_PROPS) {
+        return None;
+    }
+    let mut pairs: SmallVec<[(Atom, Value); 16]> = SmallVec::with_capacity(len);
+    if !collect_map_atom_entries(vm, payload, &mut pairs) {
+        return None;
+    }
+    let mut shape = ShapeId::EMPTY;
+    for &(atom, _) in &pairs {
+        let next = vm
+            .heap
+            .shapes
+            .transition_bounded(shape, atom, PropertyFlags::DEFAULT);
+        if next == ShapeId::DICT {
+            return None;
+        }
+        shape = next;
+    }
+    alloc_shaped_from_entries(vm, iterable, shape, &pairs)
+}
+
+fn collect_map_atom_entries(
+    vm: &mut Vm,
+    payload: u32,
+    out: &mut SmallVec<[(Atom, Value); 16]>,
+) -> bool {
+    let Heap { maps, strings, .. } = &mut vm.heap;
+    let atoms = &mut vm.atoms;
+    let Some(table) = maps.get_raw(payload) else {
+        return false;
+    };
+    for &(key, value) in table.entries() {
+        if key.is_empty() {
+            continue;
+        }
+        let Some(atom) = map_key_atom(strings, atoms, key) else {
+            return false;
+        };
+        out.push((atom, value));
+    }
+    true
+}
+
+/// Restricts the fast path to non-index string and symbol keys because `Map` deduplicates them
+/// losslessly by UTF-16 or identity, guaranteeing unique shape transitions without side effects.
+#[inline(always)]
+fn map_key_atom(strings: &mut StringArena, atoms: &mut AtomTable, key: Value) -> Option<Atom> {
+    if let Some(str_id) = key.as_string() {
+        let atom = match strings.key_atom(str_id) {
+            Some(atom) => atom,
+            None => strings.lookup_and_remember(str_id, |text| {
+                let (atom, _) = atoms.enter(text);
+                (Some(atom), atom)
+            }),
+        };
+        let text = atoms.resolve(atom)?;
+        if text.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            && parse_index_string(text).is_some()
+        {
+            return None;
+        }
+        return Some(atom);
+    }
+    key.as_symbol().map(Atom::from_symbol)
+}
+
+/// Allocates the result at its final slab class and writes slots directly before setting the
+/// shape, rooting `iterable` under `gc_zeal` so every copied map value stays alive.
+fn alloc_shaped_from_entries(
+    vm: &mut Vm,
+    iterable: Value,
+    shape: ShapeId,
+    pairs: &[(Atom, Value)],
+) -> Option<Value> {
+    let len = pairs.len();
+    let class = SlabClass::for_prop_count(len as u16);
+    #[cfg(feature = "gc_zeal")]
+    let result_id = {
+        let base = vm.enter_roots();
+        vm.root_temp(iterable);
+        let id = vm.alloc_ordinary_empty(class, vm.intrinsics.object_proto);
+        vm.exit_roots(base);
+        id
+    };
+    #[cfg(not(feature = "gc_zeal"))]
+    let result_id = {
+        let _ = iterable;
+        vm.alloc_ordinary_empty(class, vm.intrinsics.object_proto)
+    };
+    let inline_cap = usize::from(class.inline_slots());
+    for (slot, &(_, value)) in pairs.iter().take(inline_cap).enumerate() {
+        vm.heap.set_inline_fresh(result_id, slot as u8, value);
+    }
+    if len > inline_cap {
+        let extra = len - inline_cap;
+        vm.heap.reserve_outside_exact(result_id, extra)?;
+        for (idx, &(_, value)) in pairs[inline_cap..].iter().enumerate() {
+            vm.heap.set_outside_admitted(result_id, idx as u32, value);
+        }
+    }
+    vm.heap.set_shape_admitted(result_id, shape);
+    Some(Value::from_object(result_id))
 }
 
 /// Lists the enumerable string keys (`mode` 0), their values (1) or pairs of both (2), as
