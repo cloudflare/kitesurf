@@ -860,3 +860,40 @@ test("escapes in @import clauses keep the rule", async ({ browser }) => {
     }
   }
 }, 60_000);
+
+// A comment after a hex escape ends the escape, then the name: `--p\79/**/` is `--py`. Chrome
+// keeps all three rules and the descriptor. Kitesurf keeps palette names escaped where Chrome
+// writes them decoded (that predates this test).
+test("a comment after a hex escape at the end of a name keeps it", async ({ browser }) => {
+  for (const [css, text] of [
+    [
+      "@font-palette-values --p\\79/**/{font-family:x}",
+      "@font-palette-values --p\\79 { font-family: x; }",
+    ],
+    [
+      "@font-palette-values --p{font-famil\\79/**/: x}",
+      "@font-palette-values --p { font-famil\\79: x; }",
+    ],
+    ["@font-feature-values f{@swash{a\\31/**/:1}}", "@font-feature-values f { @swash { a1: 1; } }"],
+  ]) {
+    const page = await browser.newPage();
+    try {
+      await setContent(page, `<style id=s></style><p id=t>x</p>`);
+      const result = await page.evaluate(`(() => {
+        const s = document.getElementById("s");
+        s.textContent = ${JSON.stringify(css + " #t{margin-left:3px}")};
+        const rules = Array.from(s.sheet.cssRules, (r) => r.cssText);
+        s.sheet.insertRule("#t{padding-right:4px}", s.sheet.cssRules.length);
+        const t = getComputedStyle(document.getElementById("t"));
+        return { rules, margin: t.marginLeft, padding: t.paddingRight };
+      })()`);
+      expect(result, css).toEqual({
+        rules: [text, "#t { margin-left: 3px; }"],
+        margin: "3px",
+        padding: "4px",
+      });
+    } finally {
+      await page.close();
+    }
+  }
+}, 60_000);

@@ -2426,6 +2426,12 @@ function isCssSpace(ch: string | undefined): boolean {
 function trimCss(s: string): string {
   return keepStringBreak(trimCssSpace(s));
 }
+// A trimmed name. stripCssComments keeps an empty comment after a hex escape to end it
+// (`--p\79/**/` is `--py`). At the end of a name it ends nothing else, so it is dropped.
+function trimCssName(s: string): string {
+  const t = trimCss(s);
+  return t.endsWith("/**/") ? t.slice(0, -4) : t;
+}
 // Trims CSS whitespace only, for plain text that is not parsed as CSS.
 function trimCssSpace(s: string): string {
   let a = 0;
@@ -3482,7 +3488,7 @@ function constructRule(
   if (kind === "font-palette-values") {
     // The name is a dashed identifier, as Chrome requires; anything else (a brace, say) would
     // be pasted into the mirror raw.
-    const paletteName = trimCss(sel.replace(/^@font-palette-values/i, ""));
+    const paletteName = trimCssName(sel.replace(/^@font-palette-values/i, ""));
     if (!isDashedIdent(paletteName)) return null;
     const rule = mk(CSSFontPaletteValuesRuleCls);
     const declBag: Record<string, string> = Object.create(null);
@@ -3490,7 +3496,7 @@ function constructRule(
     // serialized value with an open block that swallows the rules after it.
     for (const decl of splitCssList(String(parsed.declText || ""), ";")) {
       const colon = decl.indexOf(":");
-      const name = colon > 0 ? trimCss(decl.slice(0, colon)) : "";
+      const name = colon > 0 ? trimCssName(decl.slice(0, colon)) : "";
       // A descriptor name is an identifier; anything else (an open string, say) is dropped.
       if (isCssIdent(name)) {
         declBag[cssPropToCamel(name)] = decl.slice(colon + 1).trim();
@@ -3534,7 +3540,7 @@ function constructRule(
         const colon = decl.indexOf(":");
         if (colon <= 0) continue;
         // A feature name is an identifier; anything else would be pasted into the mirror raw.
-        const raw = trimCss(decl.slice(0, colon));
+        const raw = trimCssName(decl.slice(0, colon));
         if (!isCssIdent(raw)) continue;
         // Store the name decoded, as Chrome does (`fam\69 ly` is `family`).
         const name = decodeCssEscapes(raw);
