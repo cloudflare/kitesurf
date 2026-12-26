@@ -702,22 +702,26 @@ pub(super) fn overwrite(
     value: Value,
 ) -> Option<bool> {
     if header.shape == ShapeId::DICT {
-        let dicts = &mut vm.heap.dicts;
-        let place = dicts.get_raw(header.aux)?.position(atom)?;
-        let current = *dicts.get_raw(header.aux)?.slots().get(place)?;
-        if !accepts_writes(current.flags) {
-            return Some(false);
-        }
-        if current.value.to_bits() == value.to_bits() {
+        let mut dict = vm
+            .heap
+            .dicts
+            .get_raw_mut_storing(header.aux, Value::UNDEFINED)?;
+        let status = dict.overwrite_data(atom, value);
+        drop(dict);
+        if status >= 0 {
+            if value.is_gc_managed() {
+                vm.heap.dicts.note_write_at(header.aux, status as usize);
+            }
+            if header.flags & FLAG_IS_PROTO != 0 {
+                vm.heap.shapes.bump_proto_for_object(id);
+            }
             return Some(true);
         }
-        let mut dict = dicts.get_raw_mut_storing_at(header.aux, place, value)?;
-        dict.entry_mut(place)?.value = value;
-        drop(dict);
-        if header.flags & FLAG_IS_PROTO != 0 {
-            vm.heap.shapes.bump_proto_for_object(id);
-        }
-        return Some(true);
+        return match status {
+            crate::shape::DictObject::WRITE_SAME => Some(true),
+            crate::shape::DictObject::WRITE_REJECTED => Some(false),
+            _ => None,
+        };
     }
     let slot = place(vm, header.shape, atom)?;
     if !accepts_writes(slot.flags) {

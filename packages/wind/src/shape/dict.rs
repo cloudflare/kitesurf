@@ -426,6 +426,30 @@ impl DictObject {
         }
     }
 
+    pub(crate) const WRITE_MISSING: i32 = -1;
+    pub(crate) const WRITE_REJECTED: i32 = -2;
+    pub(crate) const WRITE_SAME: i32 = -3;
+
+    /// Overwrites an existing plain writable data entry for `atom` in one lookup.
+    /// Returns slot index on write, or `WRITE_SAME`, `WRITE_REJECTED`, `WRITE_MISSING`.
+    #[inline(always)]
+    pub(crate) fn overwrite_data(&mut self, atom: Atom, value: Value) -> i32 {
+        let Some(pos) = self.position(atom) else {
+            return Self::WRITE_MISSING;
+        };
+        let Some(entry) = self.entries.get_mut(pos) else {
+            return Self::WRITE_MISSING;
+        };
+        if !entry.flags.is_writable() || entry.flags.is_accessor() {
+            return Self::WRITE_REJECTED;
+        }
+        if entry.value.to_bits() == value.to_bits() {
+            return Self::WRITE_SAME;
+        }
+        entry.value = value;
+        pos as i32
+    }
+
     /// Returns `true` when `atom` is present.
     #[inline]
     pub fn contains_key(&self, atom: Atom) -> bool {
