@@ -304,7 +304,12 @@ fn iter_step_skip_done(code: &[u32], pc: usize, target: usize) -> u32 {
 }
 
 pub(crate) fn resolve_jumps(f: &mut emit::FuncCtx) -> CResult<()> {
-    thread_jumps(f);
+    if f.fixups.is_empty() {
+        return Ok(());
+    }
+    if f.fixups.len() > 1 {
+        thread_jumps(f);
+    }
     while expand_unfit_pass(f, true)? {}
     while expand_unfit_pass(f, false)? {}
     for index in 0..f.fixups.len() {

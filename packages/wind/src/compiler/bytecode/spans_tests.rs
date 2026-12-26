@@ -333,3 +333,35 @@ fn span_writer_matches_pack_indexed_across_runs_checkpoints_and_insert() {
     assert_eq!(w.len(), 0);
     assert_eq!(table.unpack(), expected);
 }
+
+#[test]
+fn span_writer_fast_shift_and_second_shift_match_pack() {
+    let mut writer = SpanWriter::new();
+    for i in 0..300u32 {
+        writer.push(Span::new(10 + i, 20 + i));
+    }
+    let (mut table, _) = writer.finish(false);
+    assert_eq!(table.len(), 300);
+    assert!(table.shift(0));
+    assert!(table.shift(1_000));
+    let shifted_by_1000: Vec<Span> = (0..300u32)
+        .map(|i| Span::new(10 + i + 1_000, 20 + i + 1_000))
+        .collect();
+    assert_eq!(table, SpanTable::pack(&shifted_by_1000));
+    assert!(!table.shift(i64::from(u32::MAX) - 1_200));
+    assert_eq!(table, SpanTable::pack(&shifted_by_1000));
+
+    let mut writer = SpanWriter::new();
+    writer.push(Span::new(u32::MAX - 10, u32::MAX - 2));
+    let (mut near_max, _) = writer.finish(false);
+    assert!(!near_max.shift(20));
+    assert!(near_max.shift(2));
+    assert_eq!(
+        near_max,
+        SpanTable::pack(&[Span::new(u32::MAX - 8, u32::MAX)])
+    );
+
+    let mut empty = SpanTable::default();
+    assert!(empty.shift(50));
+    assert!(empty.is_empty());
+}

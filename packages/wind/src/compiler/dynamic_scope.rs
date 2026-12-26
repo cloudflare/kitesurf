@@ -70,23 +70,10 @@ fn eval_kind(kind: BindingKind) -> EvalKind {
 }
 
 impl<'a> Compiler<'a> {
-    #[optimize(size)]
-    fn parent_has_dynamic(&self) -> bool {
-        let mut parent = self.ctx().parent;
-        while let Some(index) = parent {
-            let Some(ctx) = self.funcs.get(index) else {
-                break;
-            };
-            if !ctx.dynamic_scopes.is_empty() {
-                return true;
-            }
-            parent = ctx.parent;
-        }
-        false
-    }
-
+    #[inline(always)]
     pub(crate) fn has_dynamic_scopes(&self) -> bool {
-        !self.ctx().dynamic_scopes.is_empty() || self.parent_has_dynamic()
+        let ctx = self.ctx();
+        !ctx.dynamic_scopes.is_empty() || ctx.ancestor_has_dynamic
     }
 
     pub(crate) fn dynamic_shadows(&self, atom: Atom) -> bool {
@@ -118,7 +105,9 @@ impl<'a> Compiler<'a> {
         if let Some(scope) = self.ctx().dynamic_scopes.last() {
             return Some(scope.reg);
         }
-        self.parent_has_dynamic().then_some(SCOPE_FROM_CLOSURE)
+        self.ctx()
+            .ancestor_has_dynamic
+            .then_some(SCOPE_FROM_CLOSURE)
     }
 
     #[optimize(size)]

@@ -15,7 +15,7 @@ use super::{
 use super::source_text::is_function_text;
 use crate::atom::Atom;
 use crate::compiler::buffers::BufferPool;
-use crate::compiler::emit::{CompilerScratch, FuncCtx, ScratchSlot};
+use crate::compiler::emit::{CompilerScratch, FuncCtx, FuncStack, ScratchSlot};
 use crate::compiler::lazy_store::LazyStore;
 use crate::error::Span;
 use crate::gc::ReachedCode;
@@ -82,9 +82,10 @@ impl ChunkArena {
         Self::default()
     }
 
+    #[allow(clippy::vec_box, clippy::type_complexity)]
     pub(crate) fn take_compiler_scratch(
         &mut self,
-    ) -> (Vec<FuncCtx>, BufferPool, Vec<FuncCtx>, Vec<bool>) {
+    ) -> (FuncStack, BufferPool, Vec<Box<FuncCtx>>, Vec<bool>) {
         if let Some(scratch) = self.scratch.0.as_deref_mut() {
             return (
                 core::mem::take(&mut scratch.funcs),
@@ -93,19 +94,23 @@ impl ChunkArena {
                 core::mem::take(&mut scratch.scratch_jump),
             );
         }
-        (Vec::new(), BufferPool::default(), Vec::new(), Vec::new())
+        (
+            FuncStack::default(),
+            BufferPool::default(),
+            Vec::new(),
+            Vec::new(),
+        )
     }
 
+    #[allow(clippy::vec_box)]
     pub(crate) fn return_compiler_scratch(
         &mut self,
-        mut funcs: Vec<FuncCtx>,
+        mut funcs: FuncStack,
         mut buffers: BufferPool,
-        mut spare_funcs: Vec<FuncCtx>,
+        mut spare_funcs: Vec<Box<FuncCtx>>,
         mut scratch_jump: Vec<bool>,
     ) {
-        if funcs.capacity() > 8 {
-            funcs = Vec::new();
-        }
+        funcs.trim_for_reuse();
         buffers.trim_for_reuse();
         spare_funcs.truncate(2);
         if spare_funcs.capacity() > 4 {
@@ -184,6 +189,21 @@ impl ChunkArena {
     }
 
     pub(crate) fn set_text_span(&mut self, id: ChunkId, span: Span) {
+        if is_function_text(span) {
+            let tail = self.pending_text.len().saturating_sub(4);
+            let found = self
+                .pending_text
+                .iter_mut()
+                .skip(tail)
+                .rev()
+                .find(|(pending, _)| *pending == id);
+            if let Some((_, pending)) = found {
+                *pending = span;
+            } else {
+                self.pending_text.push((id, span));
+            }
+            return;
+        }
         let found = self
             .pending_text
             .iter_mut()
@@ -191,8 +211,6 @@ impl ChunkArena {
             .find(|(pending, _)| *pending == id);
         if let Some((_, pending)) = found {
             *pending = span;
-        } else if is_function_text(span) {
-            self.pending_text.push((id, span));
         }
     }
 

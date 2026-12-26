@@ -9,7 +9,7 @@ use super::FuncCtx;
 use crate::atom::Atom;
 use crate::compiler::buffers::BufferPool;
 use crate::compiler::bytecode::entry;
-use crate::compiler::bytecode::{ChunkBody, ChunkFlags, ExceptionHandler, SpanWriter};
+use crate::compiler::bytecode::{ChunkBody, ChunkFlags, ExceptionHandler};
 use crate::compiler::verify::verify_chunk_inner;
 use crate::error::ErrorKind;
 use crate::parser::LazyRefs;
@@ -26,6 +26,7 @@ impl FuncCtx {
         self.const_map.capacity().max(self.atom_map.capacity()) <= MAX_KEPT
             && self.name_consts.capacity() <= 64
             && self.const_regs.capacity() <= 64
+            && self.ic_shared_map.capacity() <= 256
             && self.labels.capacity() <= 1024
             && self.fixups.capacity() <= 1024
             && self.scopes.capacity() <= 16
@@ -35,9 +36,15 @@ impl FuncCtx {
     }
 
     pub(super) fn clear_for_reuse(&mut self) {
-        self.const_map.clear();
-        self.atom_map.clear();
-        self.name_consts.clear();
+        if !self.const_map.is_empty() {
+            self.const_map.clear();
+        }
+        if !self.atom_map.is_empty() {
+            self.atom_map.clear();
+        }
+        if !self.name_consts.is_empty() {
+            self.name_consts.clear();
+        }
         self.upvalue_cache.clear();
         self.dynamic_scopes.clear();
         self.handlers_pending.clear();
@@ -48,7 +55,13 @@ impl FuncCtx {
         self.eval.eval_vars.clear();
         self.break_stack.clear();
         self.break_depths.clear();
-        self.const_regs.clear();
+        if !self.const_regs.is_empty() {
+            self.const_regs.clear();
+        }
+        self.ic_shared_mask = 0;
+        if !self.ic_shared_map.is_empty() {
+            self.ic_shared_map.clear();
+        }
     }
 
     #[optimize(size)]
@@ -65,6 +78,10 @@ impl FuncCtx {
             name_consts,
             ic_atoms,
             literal_ics,
+            ic_shared_mask,
+            ic_shared_map,
+            ancestor_has_dynamic,
+            has_shared_scopes,
             upvalues,
             upvalue_cache,
             dynamic_scopes,
@@ -116,36 +133,39 @@ impl FuncCtx {
         debug_assert!(code.is_empty());
         *code = Vec::new();
         debug_assert!(spans.len() == 0);
-        *spans = SpanWriter::new();
         debug_assert!(consts.is_empty());
         *consts = Vec::new();
-        const_map.clear();
+        debug_assert!(const_map.is_empty());
         debug_assert!(chunk_atoms.is_empty());
         *chunk_atoms = Vec::new();
-        atom_map.clear();
-        name_consts.clear();
+        debug_assert!(atom_map.is_empty());
+        debug_assert!(name_consts.is_empty());
         debug_assert!(ic_atoms.is_empty());
         *ic_atoms = Vec::new();
         *literal_ics = [0; 4];
+        *ic_shared_mask = 0;
+        debug_assert!(ic_shared_map.is_empty());
+        *ancestor_has_dynamic = false;
+        *has_shared_scopes = false;
         debug_assert!(upvalues.is_empty());
         *upvalues = Vec::new();
-        upvalue_cache.clear();
-        dynamic_scopes.clear();
-        handlers_pending.clear();
-        yield_cleanups.clear();
+        debug_assert!(upvalue_cache.is_empty());
+        debug_assert!(dynamic_scopes.is_empty());
+        debug_assert!(handlers_pending.is_empty());
+        debug_assert!(yield_cleanups.is_empty());
         debug_assert!(child_chunks.is_empty());
         *child_chunks = Vec::new();
         debug_assert!(const_arrays.is_empty());
         *const_arrays = Vec::new();
-        labels.clear();
+        debug_assert!(labels.is_empty());
         *last_op = None;
         *last_label = None;
-        fixups.clear();
+        debug_assert!(fixups.is_empty());
         *locals_next = 1;
         *wide_locals_next = crate::compiler::bytecode::WIDE_SLOT_BASE;
         *temp_live = 0;
         *max_regs = 1;
-        scopes.clear();
+        debug_assert!(scopes.is_empty());
         *func_scope = 0;
         *locals = Default::default();
         *ctx_name = name;
@@ -156,7 +176,7 @@ impl FuncCtx {
         *arguments_length_reg = None;
         *virtual_rest = None;
         eval.in_params = false;
-        eval.eval_vars.clear();
+        debug_assert!(eval.eval_vars.is_empty());
         eval.eval_script = None;
         *body = crate::parser::ast::Range::EMPTY;
         *source_span = crate::error::Span::default();
@@ -164,10 +184,10 @@ impl FuncCtx {
         *body_label = None;
         *expected_slots = 0;
         *ctor_samples = 0;
-        break_stack.clear();
-        break_depths.clear();
+        debug_assert!(break_stack.is_empty());
+        debug_assert!(break_depths.is_empty());
         *capture_events = 0;
-        const_regs.clear();
+        debug_assert!(const_regs.is_empty());
         *const_scan_done = false;
         *class_init = false;
         *super_call = false;
@@ -180,11 +200,135 @@ impl FuncCtx {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn missing_active_func() -> ! {
+    panic!("missing active compiler frame")
+}
+
+#[derive(Default)]
+pub(crate) struct FuncStack {
+    active: Option<Box<FuncCtx>>,
+    #[allow(clippy::vec_box)]
+    parents: Vec<Box<FuncCtx>>,
+}
+
+impl FuncStack {
+    #[inline(always)]
+    pub(crate) fn len(&self) -> usize {
+        self.parents.len() + usize::from(self.active.is_some())
+    }
+
+    #[inline(always)]
+    pub(crate) fn top(&self) -> &FuncCtx {
+        match self.active.as_deref() {
+            Some(ctx) => ctx,
+            None => missing_active_func(),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn top_mut(&mut self) -> &mut FuncCtx {
+        match self.active.as_deref_mut() {
+            Some(ctx) => ctx,
+            None => missing_active_func(),
+        }
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &FuncCtx> {
+        self.parents
+            .iter()
+            .map(|ctx| &**ctx)
+            .chain(self.active.as_deref())
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, index: usize) -> Option<&FuncCtx> {
+        let top = self.parents.len();
+        if index == top {
+            return self.active.as_deref();
+        }
+        self.parents.get(index).map(|b| &**b)
+    }
+
+    #[inline]
+    pub(crate) fn get_mut(&mut self, index: usize) -> Option<&mut FuncCtx> {
+        let top = self.parents.len();
+        if index == top {
+            return self.active.as_deref_mut();
+        }
+        self.parents.get_mut(index).map(|b| &mut **b)
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, ctx: Box<FuncCtx>) {
+        if let Some(prev) = self.active.replace(ctx) {
+            self.parents.push(prev);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn pop(&mut self) -> Option<Box<FuncCtx>> {
+        let top = self.active.take()?;
+        self.active = self.parents.pop();
+        Some(top)
+    }
+
+    pub(crate) fn truncate(&mut self, new_len: usize) {
+        if new_len == 0 {
+            self.active = None;
+            self.parents.clear();
+            return;
+        }
+        if new_len < self.len() {
+            self.parents.truncate(new_len);
+            self.active = self.parents.pop();
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.active = None;
+        self.parents.clear();
+    }
+
+    pub(crate) fn trim_for_reuse(&mut self) {
+        self.clear();
+        if self.parents.capacity() > 8 {
+            self.parents = Vec::new();
+        }
+    }
+}
+
+impl core::ops::Index<usize> for FuncStack {
+    type Output = FuncCtx;
+
+    #[inline]
+    fn index(&self, index: usize) -> &FuncCtx {
+        let top = self.parents.len();
+        if index == top {
+            return self.top();
+        }
+        &self.parents[index]
+    }
+}
+
+impl core::ops::IndexMut<usize> for FuncStack {
+    #[inline]
+    fn index_mut(&mut self, index: usize) -> &mut FuncCtx {
+        let top = self.parents.len();
+        if index == top {
+            return self.top_mut();
+        }
+        &mut self.parents[index]
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct CompilerScratch {
-    pub(crate) funcs: Vec<FuncCtx>,
+    pub(crate) funcs: FuncStack,
     pub(crate) buffers: BufferPool,
-    pub(crate) spare_funcs: Vec<FuncCtx>,
+    #[allow(clippy::vec_box)]
+    pub(crate) spare_funcs: Vec<Box<FuncCtx>>,
     pub(crate) scratch_jump: Vec<bool>,
     pub(crate) ast_arena: Option<AstArena>,
     pub(crate) lazy_refs: Option<Box<LazyRefs>>,
@@ -207,7 +351,7 @@ impl core::fmt::Debug for ScratchSlot {
 
 impl Drop for super::Compiler<'_> {
     fn drop(&mut self) {
-        for mut ctx in self.funcs.drain(..) {
+        while let Some(mut ctx) = self.funcs.pop() {
             self.buffers.take_back(&mut ctx);
         }
         let funcs = core::mem::take(&mut self.funcs);
@@ -227,7 +371,9 @@ impl super::Compiler<'_> {
             JsError::new(ErrorKind::InternalError, "missing active compiler frame")
         })?;
         self.snapshot_cache.truncate(self.funcs.len());
-        crate::compiler::resolve_jumps(&mut f)?;
+        if !f.fixups.is_empty() {
+            crate::compiler::resolve_jumps(&mut f)?;
+        }
         let max_regs = f.max_regs.max(1);
         let mut handlers = Vec::with_capacity(f.handlers_pending.len());
         for pending in &f.handlers_pending {
@@ -296,5 +442,53 @@ impl super::Compiler<'_> {
         }
         self.cur = parent.unwrap_or(0);
         Ok(self.chunks.push_with_text(body, text_span))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Engine;
+
+    #[test]
+    fn func_stack_push_pop_truncate_and_lazy_with_snapshot() {
+        let mut stack = FuncStack::default();
+        for name in [1u32, 2, 3] {
+            stack.push(Box::new(FuncCtx::new(None, false, false, Atom(name))));
+        }
+        assert_eq!(stack.len(), 3);
+        assert_eq!(stack.top().name, Atom(3));
+        for (index, expected) in [1u32, 2, 3].into_iter().enumerate() {
+            assert_eq!(stack.get(index).map(|ctx| ctx.name), Some(Atom(expected)));
+        }
+        stack.truncate(2);
+        assert_eq!(stack.len(), 2);
+        assert_eq!(stack.top().name, Atom(2));
+        let popped = stack.pop().expect("top");
+        assert_eq!(popped.name, Atom(2));
+        assert_eq!(stack.top().name, Atom(1));
+        stack.truncate(0);
+        assert_eq!(stack.len(), 0);
+        assert!(stack.get(0).is_none());
+
+        let source = r#"function run(o) {
+  let y = 10;
+  with (o) {
+    const inner = function(z) {
+      let a = x + y + z;
+      return a;
+    };
+    return inner(2);
+  }
+}
+[run({ x: 30 }), run({ x: 100 })].join(",")"#;
+        for lazy in [false, true] {
+            let mut engine = Engine::new().expect("engine");
+            if lazy {
+                engine.realm_mut().vm.enable_lazy_compilation_forced();
+            }
+            let result = engine.eval_script(source).expect("with closure");
+            assert_eq!(result, "42,112", "lazy: {lazy}");
+        }
     }
 }

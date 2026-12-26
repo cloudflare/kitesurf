@@ -268,7 +268,7 @@ fn read_const_array(r: &mut Reader<'_>, max: usize) -> Result<ConstArray, JsErro
 
 #[optimize(size)]
 fn write_spans(spans: &SpanTable, index: &[Checkpoint], w: &mut Writer) {
-    w.u32(spans.words);
+    w.u32(spans.len() as u32);
     w.u32(spans.origin);
     w.u32(spans.runs.len() as u32);
     w.slice(&spans.runs);

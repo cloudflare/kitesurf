@@ -17,6 +17,7 @@ use std::cell::Cell;
 #[derive(Clone, Debug)]
 pub(crate) struct ScopeSnapshot {
     pub bindings: Box<[Binding]>,
+    pub atom_mask: u64,
     pub index: Option<Box<FxHashMap<Atom, u32>>>,
     pub start_reg: u8,
     pub wide_start: u16,
@@ -105,6 +106,7 @@ impl ScopeFrame {
         origin: i64,
     ) -> Self {
         let mut frame = ScopeFrame::new(snap.start_reg, snap.wide_start);
+        frame.atom_mask = snap.atom_mask;
         frame.simple_catch = snap.simple_catch;
         frame.own_vars = snap.own_vars;
         frame.cache = Some(Box::new(ScopeCache::Shared(SharedScope {
@@ -155,6 +157,10 @@ impl ScopeFrame {
                 ..b
             })
             .collect();
+        let mut atom_mask = 0u64;
+        for binding in bindings.iter() {
+            atom_mask |= 1u64 << (binding.atom.0 & 63);
+        }
         let index = if bindings.len() > SCOPE_INDEX_THRESHOLD {
             let mut map: FxHashMap<Atom, u32> = FxHashMap::default();
             map.reserve(bindings.len() * 2);
@@ -167,6 +173,7 @@ impl ScopeFrame {
         };
         ScopeSnapshot {
             bindings,
+            atom_mask,
             index,
             start_reg: self.start_reg,
             wide_start: self.wide_start,
@@ -225,21 +232,38 @@ impl ScopeFrame {
     }
 
     #[inline(always)]
-    pub(crate) fn find(&self, atom: Atom) -> Option<Binding> {
-        if let Some(ScopeCache::Shared(shared)) = self.cache.as_deref() {
-            return shared.find(atom);
-        }
-        if self.atoms.is_empty() {
+    pub(crate) fn find_owned_ref(&self, atom: Atom) -> Option<&Binding> {
+        if self.atom_mask & (1u64 << (atom.0 & 63)) == 0 {
             return None;
         }
+        self.find_owned_hit(atom)
+    }
+
+    #[inline(never)]
+    fn find_owned_hit(&self, atom: Atom) -> Option<&Binding> {
         if let Some(index) = &self.index {
             return index
                 .get(&atom)
-                .and_then(|&slot| self.bindings.get(slot as usize))
-                .copied();
+                .and_then(|&slot| self.bindings.get(slot as usize));
         }
         let pos = self.atoms.iter().position(|&entry| entry == atom)?;
-        self.bindings.get(pos).copied()
+        self.bindings.get(pos)
+    }
+
+    #[inline(always)]
+    pub(crate) fn find(&self, atom: Atom) -> Option<Binding> {
+        if self.atom_mask & (1u64 << (atom.0 & 63)) == 0 {
+            return None;
+        }
+        self.find_hit(atom)
+    }
+
+    #[inline(never)]
+    fn find_hit(&self, atom: Atom) -> Option<Binding> {
+        if let Some(ScopeCache::Shared(shared)) = self.cache.as_deref() {
+            return shared.find(atom);
+        }
+        self.find_owned_hit(atom).copied()
     }
 
     pub(crate) fn mark_captured(&mut self, id: u32) -> bool {
