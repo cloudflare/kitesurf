@@ -128,7 +128,10 @@ fn append_owned<T>(dst: &mut Vec<T>, items: impl IntoIterator<Item = T>) -> Rang
     Range::new(start, dst.len() as u32 - start)
 }
 
-const QUARTER_GROW_AT: usize = 128 * 1024;
+const EXPRS_QUARTER_AT: usize = 64 * 1024;
+const STMTS_QUARTER_AT: usize = 8 * 1024;
+const FNS_QUARTER_AT: usize = 8 * 1024;
+const PATS_QUARTER_AT: usize = 24 * 1024;
 const ADAPTIVE_SOURCE_MIN: usize = 128 * 1024;
 const ADAPTIVE_INIT_EXPRS: usize = 32 * 1024;
 const ADAPTIVE_INIT_LISTS: usize = 8 * 1024;
@@ -137,14 +140,23 @@ const ADAPTIVE_INIT_STMT_LIST: usize = 4 * 1024;
 const MAX_EXPR_HINT: usize = 2 * 1024 * 1024;
 const MAX_LIST_HINT: usize = 512 * 1024;
 const MAX_STMT_HINT: usize = 256 * 1024;
+const MAX_EXPR_MARGIN: usize = 36 * 1024;
+const MAX_LIST_MARGIN: usize = 16 * 1024;
+const MAX_STMT_MARGIN: usize = 4 * 1024;
 
-fn projected_capacity(count: usize, done: usize, total: usize, max_cap: usize) -> usize {
+fn projected_capacity(
+    count: usize,
+    done: usize,
+    total: usize,
+    max_cap: usize,
+    max_margin: usize,
+) -> usize {
     if count == 0 || done == 0 || done >= total {
         return 0;
     }
     let est = ((count as u64).saturating_mul(total as u64) / done as u64) as usize;
-    est.saturating_add((est.saturating_mul(3)) >> 3)
-        .min(max_cap)
+    let margin = ((est.saturating_mul(3)) >> 3).min(max_margin);
+    est.saturating_add(margin).min(max_cap)
 }
 
 fn reserve_if_larger<T>(list: &mut Vec<T>, target: usize) {
@@ -158,9 +170,9 @@ fn reserve_if_larger<T>(list: &mut Vec<T>, target: usize) {
 /// half a vector unused or copy into a 2x block alongside the old one.
 #[cold]
 #[inline(never)]
-fn grow_arena_list<T>(list: &mut Vec<T>) {
+fn grow_arena_list<T>(list: &mut Vec<T>, quarter_at: usize) {
     let len = list.len();
-    if len >= QUARTER_GROW_AT {
+    if len >= quarter_at {
         list.reserve_exact(len / 4);
     } else {
         list.reserve(1);
@@ -368,7 +380,7 @@ impl AstArena {
     fn grow_exprs(&mut self, pos: u32) {
         let total = self.source_hint as usize;
         if total == 0 {
-            grow_arena_list(&mut self.exprs);
+            grow_arena_list(&mut self.exprs, EXPRS_QUARTER_AT);
             return;
         }
         let pos = if pos != 0 {
@@ -377,8 +389,8 @@ impl AstArena {
             self.exprs.last().map_or(0, |expr| expr.span.end as usize)
         };
         let done = pos.min(total);
-        if done < total / 16 {
-            grow_arena_list(&mut self.exprs);
+        if done < total / 8 {
+            grow_arena_list(&mut self.exprs, EXPRS_QUARTER_AT);
             return;
         }
         // Clear `source_hint` so projection runs once and never triggers repeated
@@ -387,17 +399,30 @@ impl AstArena {
         let max_stmts = (total / 64).min(MAX_STMT_HINT);
         let max_lists = (total / 18).min(MAX_LIST_HINT);
         let max_exprs = (total / 6).min(MAX_EXPR_HINT);
-        let stmts_want = projected_capacity(self.stmts.len(), done, total, max_stmts);
-        let expr_list_want = projected_capacity(self.expr_list.len(), done, total, max_lists);
-        let stmt_list_want = projected_capacity(self.stmt_list.len(), done, total, max_lists);
+        let stmts_want =
+            projected_capacity(self.stmts.len(), done, total, max_stmts, MAX_STMT_MARGIN);
+        let expr_list_want = projected_capacity(
+            self.expr_list.len(),
+            done,
+            total,
+            max_lists,
+            MAX_LIST_MARGIN,
+        );
+        let stmt_list_want = projected_capacity(
+            self.stmt_list.len(),
+            done,
+            total,
+            max_lists,
+            MAX_LIST_MARGIN,
+        );
         // Reserve secondary lists before `exprs` so the projected `exprs` block lands
         // last at the heap tail and can extend in place if a dense tail exceeds it.
         reserve_if_larger(&mut self.stmts, stmts_want);
         reserve_if_larger(&mut self.expr_list, expr_list_want);
         reserve_if_larger(&mut self.stmt_list, stmt_list_want);
         let len = self.exprs.len();
-        let projected = projected_capacity(len, done, total, max_exprs);
-        let min_step = if len >= QUARTER_GROW_AT {
+        let projected = projected_capacity(len, done, total, max_exprs, MAX_EXPR_MARGIN);
+        let min_step = if len >= EXPRS_QUARTER_AT {
             len / 4
         } else {
             len.max(1)
@@ -411,7 +436,7 @@ impl AstArena {
     #[inline]
     pub(crate) fn push_stmt(&mut self, kind: StmtKind, span: Span) -> StmtId {
         if self.stmts.len() == self.stmts.capacity() {
-            grow_arena_list(&mut self.stmts);
+            grow_arena_list(&mut self.stmts, STMTS_QUARTER_AT);
         }
         let id = StmtId(self.stmts.len() as u32);
         self.stmts.push(Stmt { kind, span });
@@ -419,12 +444,18 @@ impl AstArena {
     }
 
     pub(crate) fn push_pat(&mut self, kind: PatKind, span: Span) -> PatId {
+        if self.pats.len() == self.pats.capacity() {
+            grow_arena_list(&mut self.pats, PATS_QUARTER_AT);
+        }
         let id = PatId(self.pats.len() as u32);
         self.pats.push(Pat { kind, span });
         id
     }
 
     pub(crate) fn push_function(&mut self, func: FunctionAst) -> FnId {
+        if self.functions.len() == self.functions.capacity() {
+            grow_arena_list(&mut self.functions, FNS_QUARTER_AT);
+        }
         let id = FnId(self.functions.len() as u32);
         self.functions.push(func);
         id
@@ -690,37 +721,37 @@ mod tests {
     #[test]
     fn large_expr_and_stmt_lists_grow_by_quarter() {
         let mut arena = AstArena::new();
-        arena.exprs.reserve_exact(QUARTER_GROW_AT);
-        for i in 0..QUARTER_GROW_AT {
+        arena.exprs.reserve_exact(EXPRS_QUARTER_AT);
+        for i in 0..EXPRS_QUARTER_AT {
             let id = arena.push_expr(ExprKind::Null, Span::new(i as u32, i as u32));
             assert_eq!(id.0, i as u32);
         }
-        assert_eq!(arena.exprs.len(), QUARTER_GROW_AT);
-        assert_eq!(arena.exprs.capacity(), QUARTER_GROW_AT);
+        assert_eq!(arena.exprs.len(), EXPRS_QUARTER_AT);
+        assert_eq!(arena.exprs.capacity(), EXPRS_QUARTER_AT);
 
         let mark = arena.mark();
         let id = arena.push_expr(ExprKind::Boolean(true), Span::new(1, 2));
-        assert_eq!(id.0, QUARTER_GROW_AT as u32);
+        assert_eq!(id.0, EXPRS_QUARTER_AT as u32);
         assert_eq!(
             arena.exprs.capacity(),
-            QUARTER_GROW_AT + QUARTER_GROW_AT / 4
+            EXPRS_QUARTER_AT + EXPRS_QUARTER_AT / 4
         );
         assert!(matches!(arena.expr(id).kind, ExprKind::Boolean(true)));
         arena.rewind(mark);
-        assert_eq!(arena.exprs.len(), QUARTER_GROW_AT);
+        assert_eq!(arena.exprs.len(), EXPRS_QUARTER_AT);
 
-        arena.stmts.reserve_exact(QUARTER_GROW_AT);
-        for i in 0..QUARTER_GROW_AT {
+        arena.stmts.reserve_exact(STMTS_QUARTER_AT);
+        for i in 0..STMTS_QUARTER_AT {
             let sid = arena.push_stmt(StmtKind::Empty, Span::new(i as u32, i as u32));
             assert_eq!(sid.0, i as u32);
         }
-        assert_eq!(arena.stmts.capacity(), QUARTER_GROW_AT);
+        assert_eq!(arena.stmts.capacity(), STMTS_QUARTER_AT);
 
         let sid = arena.push_stmt(StmtKind::Debugger, Span::new(3, 4));
-        assert_eq!(sid.0, QUARTER_GROW_AT as u32);
+        assert_eq!(sid.0, STMTS_QUARTER_AT as u32);
         assert_eq!(
             arena.stmts.capacity(),
-            QUARTER_GROW_AT + QUARTER_GROW_AT / 4
+            STMTS_QUARTER_AT + STMTS_QUARTER_AT / 4
         );
         assert!(matches!(arena.stmt(sid).kind, StmtKind::Debugger));
     }
@@ -793,7 +824,67 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_projection_waits_for_one_sixteenth_then_projects_once() {
+    fn projected_capacity_applies_bounded_margin_and_cap() {
+        assert_eq!(
+            projected_capacity(1_000, 10_000, 100_000, 50_000, MAX_EXPR_MARGIN),
+            13_750
+        );
+        assert_eq!(
+            projected_capacity(20_000, 10_000, 100_000, 500_000, MAX_EXPR_MARGIN),
+            236_864
+        );
+        assert_eq!(
+            projected_capacity(10_000, 10_000, 100_000, 50_000, MAX_EXPR_MARGIN),
+            50_000
+        );
+        assert_eq!(
+            projected_capacity(0, 10_000, 100_000, 50_000, MAX_EXPR_MARGIN),
+            0
+        );
+        assert_eq!(
+            projected_capacity(1_000, 0, 100_000, 50_000, MAX_EXPR_MARGIN),
+            0
+        );
+        assert_eq!(
+            projected_capacity(1_000, 100_000, 100_000, 50_000, MAX_EXPR_MARGIN),
+            0
+        );
+    }
+
+    #[test]
+    fn large_function_and_pat_lists_quarter_grow() {
+        use crate::parser::ast::{FunctionKind, LazyBits};
+        let mut arena = AstArena::new();
+        for _ in 0..10_000 {
+            arena.push_function(FunctionAst {
+                name: None,
+                params: Range::EMPTY,
+                body: Range::EMPTY,
+                expr_body: ExprId::NONE,
+                strict: false,
+                is_async: false,
+                is_generator: false,
+                is_arrow: false,
+                kind: FunctionKind::Declaration,
+                span: Span::new(0, 0),
+                mentions_arguments: false,
+                mentions_new_target: false,
+                mentions_super: false,
+                has_direct_eval: false,
+                has_var: false,
+                lazy: LazyBits::default(),
+                free_refs: Range::EMPTY,
+            });
+        }
+        for _ in 0..28_000 {
+            arena.push_pat(PatKind::Ident(crate::atom::Atom::INVALID), Span::new(0, 0));
+        }
+        assert!(arena.functions.capacity() < 16_384);
+        assert!(arena.pats.capacity() < 49_152);
+    }
+
+    #[test]
+    fn adaptive_projection_waits_for_one_eighth_then_projects_once() {
         let mut early = AstArena::with_source_hint(8_000_000);
         for _ in 0..32_768 {
             early.push_expr(ExprKind::Null, Span::new(0, 100_000));
@@ -814,14 +905,14 @@ mod tests {
             arena.stmt_list.push(StmtId(0));
         }
         for _ in 0..32_768 {
-            arena.push_expr(ExprKind::Null, Span::new(0, 800_000));
+            arena.push_expr(ExprKind::Null, Span::new(0, 1_000_000));
         }
         arena.push_expr(ExprKind::Null, Span::new(0, 0));
         assert_eq!(arena.source_hint, 0);
-        assert_eq!(arena.stmts.capacity(), 55_000);
-        assert_eq!(arena.expr_list.capacity(), 110_000);
-        assert_eq!(arena.stmt_list.capacity(), 41_250);
-        assert_eq!(arena.exprs.capacity(), 450_560);
+        assert_eq!(arena.stmts.capacity(), 36_096);
+        assert_eq!(arena.expr_list.capacity(), 80_384);
+        assert_eq!(arena.stmt_list.capacity(), 33_000);
+        assert_eq!(arena.exprs.capacity(), 299_008);
     }
 
     #[test]
