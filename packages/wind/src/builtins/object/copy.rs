@@ -5,6 +5,7 @@
 //! `Object.keys`, `values`, `entries` and `assign`. A plain object is listed at once, and the
 //! general path looks every key up again, because a getter or a proxy can change what follows.
 
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::atom::{Atom, AtomTable};
@@ -64,6 +65,9 @@ pub(crate) fn copy_cached_keys(vm: &mut Vm, id: ObjectId) -> Value {
     if shape == ShapeId::EMPTY {
         return alloc_empty_keys_array(vm);
     }
+    if shape == ShapeId::DICT {
+        return collect_dict_keys_shortcut(vm, (word1 >> 32) as u32);
+    }
     let Some((cached, elems)) = find_own_keys(vm, shape) else {
         return Value::EMPTY;
     };
@@ -74,6 +78,107 @@ pub(crate) fn copy_cached_keys(vm: &mut Vm, id: ObjectId) -> Value {
     #[cfg(feature = "gc_zeal")]
     let list = alloc_shared_array(vm, cached, elems);
     list
+}
+
+#[cold]
+#[inline(never)]
+fn intern_dict_key_id(
+    strings: &mut StringArena,
+    key_strings: &mut FxHashMap<Atom, StringId>,
+    atom: Atom,
+    text: &str,
+) -> StringId {
+    let id = strings.intern_name(text);
+    strings.remember_key(id, atom);
+    key_strings.insert(atom, id);
+    id
+}
+
+#[inline(always)]
+fn resolve_dict_key_id(
+    strings: &mut StringArena,
+    key_strings: &mut FxHashMap<Atom, StringId>,
+    atom: Atom,
+    text: &str,
+) -> StringId {
+    if let Some(static_id) = atom.static_text() {
+        return static_id;
+    }
+    if let Some(&cached) = key_strings.get(&atom) {
+        return cached;
+    }
+    intern_dict_key_id(strings, key_strings, atom, text)
+}
+
+#[inline(always)]
+fn finish_keys_array(vm: &mut Vm, out: Vec<Value>) -> Value {
+    #[cfg(feature = "gc_zeal")]
+    {
+        let base = vm.enter_roots();
+        for &value in &out {
+            vm.root_temp(value);
+        }
+        let kind = if out.len() == 1 {
+            ElementsKind::InlineValue(out[0])
+        } else {
+            ElementsKind::PackedValues(out)
+        };
+        let array = new_array(vm, kind);
+        vm.exit_roots(base);
+        return array;
+    }
+    #[cfg(not(feature = "gc_zeal"))]
+    {
+        let kind = if out.len() == 1 {
+            ElementsKind::InlineValue(out[0])
+        } else {
+            ElementsKind::PackedValues(out)
+        };
+        new_array(vm, kind)
+    }
+}
+
+/// Lists own enumerable string keys of a plain `ShapeId::DICT` object in insertion order.
+/// Returns `Value::EMPTY` on index or private keys so `collect_kinds` handles sorting.
+#[inline(never)]
+fn collect_dict_keys_shortcut(vm: &mut Vm, aux: u32) -> Value {
+    let Heap {
+        dicts,
+        strings,
+        key_strings,
+        ..
+    } = &mut vm.heap;
+    let Some(dict) = dicts.get_raw(aux) else {
+        return Value::EMPTY;
+    };
+    let atoms = &vm.atoms;
+    let mut out = Vec::with_capacity(dict.len());
+    for entry in dict.iter() {
+        let atom = entry.atom;
+        if atom.is_symbol() {
+            if crate::vm::is_private_atom(atom) {
+                return Value::EMPTY;
+            }
+            continue;
+        }
+        let Some(text) = atoms.resolve(atom) else {
+            return Value::EMPTY;
+        };
+        if text.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            && parse_index_string(text).is_some()
+        {
+            return Value::EMPTY;
+        }
+        if !entry.flags.contains(PropertyFlags::ENUMERABLE) {
+            continue;
+        }
+        let id = resolve_dict_key_id(strings, key_strings, atom, text);
+        out.push(Value::from_string(id));
+    }
+    if out.is_empty() {
+        return alloc_empty_keys_array(vm);
+    }
+    finish_keys_array(vm, out)
 }
 
 #[cfg(feature = "gc_zeal")]

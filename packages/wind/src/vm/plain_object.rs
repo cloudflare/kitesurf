@@ -18,7 +18,7 @@ use super::Vm;
 use super::call_cold::{is_private_atom, private_raw_atom};
 use super::ic::{inherited, may_add, place, probe_place};
 use super::property::{add_property, close_gap, own_private, read_own_slot, write_own_slot};
-use super::property_cold::{atom_index, convert_to_dict};
+use super::property_cold::convert_to_dict;
 
 /// Whether `proto` and its chain have no `atom` property and no exotic or global object.
 /// Uses the shared prototype cache so callers pay one probe after the first call.
@@ -858,7 +858,7 @@ fn visit_plain(vm: &Vm, id: ObjectId, mut visit: impl FnMut(NamedProperty)) -> b
         if property.name.is_symbol() {
             return private_raw_atom(property.name).is_none();
         }
-        if atom_index(vm, property.name).is_some() {
+        if vm.atoms.index_of(property.name).is_some() {
             return false;
         }
         visit(property);
@@ -927,7 +927,7 @@ pub(crate) fn own_properties(vm: &Vm, id: ObjectId) -> Option<Properties> {
             return true;
         }
         found.push(property);
-        !property.name.is_symbol() && atom_index(vm, property.name).is_none()
+        !property.name.is_symbol() && vm.atoms.index_of(property.name).is_none()
     });
     found.reverse();
     plain.then_some(found)

@@ -920,3 +920,71 @@ fn assign_plain_slots_and_proto_setter_slow_path() {
     })()"#);
     assert_eq!(out, "10,2,a:b:c:d:e:f,26,9,false,1,2");
 }
+
+#[test]
+fn dict_object_keys_fast_path_and_fallbacks() {
+    let out = run(r#"(() => {
+        const big = {}; for (let i = 0; i < 80; i++) big["row" + i] = i;
+        const k1 = Object.keys(big); k1.push("mut");
+        const k2 = Object.keys(big);
+        const mix = {}; for (let i = 0; i < 70; i++) mix["p" + i] = i;
+        for (let i = 0; i < 70; i++) delete mix["p" + i];
+        let gets = 0;
+        mix[""] = 1; mix.z = 2; mix["01"] = 3;
+        mix["4294967295"] = 4; mix[Symbol("s")] = 5;
+        Object.defineProperty(mix, "hid", { value: 6, enumerable: false });
+        Object.defineProperty(mix, "acc", { enumerable: true, get() { gets++; return 7; } });
+        const mixKeys = Object.keys(mix).join(",");
+        const idx = {}; for (let i = 0; i < 70; i++) idx["x" + i] = i;
+        for (let i = 0; i < 70; i++) delete idx["x" + i];
+        idx.b = 1;
+        idx["10"] = 2;
+        idx["0"] = 3;
+        Object.defineProperty(idx, "2", { value: 4, enumerable: false });
+        const idxKeys = Object.keys(idx).join(",");
+        const one = {}; for (let i = 0; i < 70; i++) one["q" + i] = i;
+        for (let i = 0; i < 69; i++) delete one["q" + i];
+        const oneKeys = Object.keys(one).join(",");
+        delete one.q69;
+        const zeroKeys = Object.keys(one).length;
+        class WithPriv {
+            #p = 1;
+            constructor() { for (let i = 0; i < 70; i++) this["k" + i] = i; }
+            read() { return this.#p; }
+        }
+        const priv = new WithPriv();
+        const privLen = Object.keys(priv).length + ":" + priv.read();
+        const lone = {};
+        for (let i = 0; i < 70; i++) lone["s" + i] = i;
+        for (let i = 0; i < 70; i++) delete lone["s" + i];
+        lone["\uD800"] = 9;
+        const loneCode = Object.keys(lone)[0].charCodeAt(0);
+        return [
+            k1.length, k2.length, k2[0], k2[79],
+            mixKeys, gets, idxKeys, oneKeys, zeroKeys, privLen, loneCode,
+        ].join("|");
+    })()"#);
+    assert_eq!(
+        out,
+        "81|80|row0|row79|,z,01,4294967295,acc|0|0,10,b|q69|0|70:1|55296"
+    );
+}
+
+#[test]
+fn dict_object_keys_repopulates_after_gc() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script("var d = {}; for (var i = 0; i < 80; i++) d['k' + i] = i; 0")
+        .expect("setup");
+    let before = engine
+        .eval_script("var a = Object.keys(d); a.length + ':' + a[79]")
+        .expect("before gc");
+    assert_eq!(before, "80:k79");
+    engine.eval_script("a = null; 0").expect("drop");
+    engine.realm_mut().vm.collect_young(&mut DefaultHost);
+    engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+    let after = engine
+        .eval_script("var b = Object.keys(d); b.length + ':' + b[0] + ':' + b[79]")
+        .expect("after gc");
+    assert_eq!(after, "80:k0:k79");
+}
