@@ -295,6 +295,17 @@ pub fn padding_clip_elliptical_radii(
         return radii;
     }
     let border = computed_border_widths(cv);
+    padding_clip_elliptical_radii_from(radii, border)
+}
+
+/// Padding-box elliptical radii from already-resolved border radii and widths.
+pub fn padding_clip_elliptical_radii_from(
+    radii: [CornerRadius; 4],
+    border: PhysicalEdges,
+) -> [CornerRadius; 4] {
+    if radii.iter().all(|r| r.is_zero()) {
+        return radii;
+    }
     inset_radii(radii, border, PhysicalEdges::default(), false)
 }
 
@@ -343,14 +354,21 @@ pub fn extract_border_spec(
     widths: PhysicalEdges,
     border_rect: PhysicalRect,
 ) -> BorderSpec {
-    if widths.top <= 0.0 && widths.right <= 0.0 && widths.bottom <= 0.0 && widths.left <= 0.0 {
-        return BorderSpec {
-            widths,
-            colors: [Rgba8::TRANSPARENT; 4],
-            styles: [BorderStyleKind::None; 4],
-            radii: [CornerRadius::ZERO; 4],
-            corner_shapes: [CornerShape::Round; 4],
-        };
+    if !border_widths_visible(widths) {
+        return empty_border_spec(widths);
+    }
+    let radii = border_radii_of(cv.get_border(), border_rect);
+    extract_border_spec_with_radii(cv, widths, radii)
+}
+
+/// Extract a border specification with border radii already resolved.
+pub fn extract_border_spec_with_radii(
+    cv: &ComputedValues,
+    widths: PhysicalEdges,
+    radii: [CornerRadius; 4],
+) -> BorderSpec {
+    if !border_widths_visible(widths) {
+        return empty_border_spec(widths);
     }
     let b = cv.get_border();
     let current = current_color(cv);
@@ -364,8 +382,22 @@ pub fn extract_border_spec(
         widths,
         colors: sides.map(|(color, _)| resolve_color(color, &current)),
         styles: sides.map(|(_, style)| stylo_border_style(style)),
-        radii: border_radii_of(b, border_rect),
+        radii,
         corner_shapes: border_corner_shapes_of(b),
+    }
+}
+
+fn border_widths_visible(widths: PhysicalEdges) -> bool {
+    widths.top > 0.0 || widths.right > 0.0 || widths.bottom > 0.0 || widths.left > 0.0
+}
+
+fn empty_border_spec(widths: PhysicalEdges) -> BorderSpec {
+    BorderSpec {
+        widths,
+        colors: [Rgba8::TRANSPARENT; 4],
+        styles: [BorderStyleKind::None; 4],
+        radii: [CornerRadius::ZERO; 4],
+        corner_shapes: [CornerShape::Round; 4],
     }
 }
 

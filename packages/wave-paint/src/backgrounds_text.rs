@@ -10,9 +10,10 @@ use crate::effects_replaced::{extract_mask_spec, pop_effects, push_effects, Effe
 use crate::selected_text::{source_text, split_selected, SelectedTexts, SourceText};
 use crate::style_extract::{
     absolute_to_rgba8, border_radii, computed_border_widths, extract_background_clip_text_layers,
-    extract_background_layers_with_viewport, extract_border_spec, extract_inline_effect_spec,
-    extract_text_decoration, extract_text_shadows, has_background_clip_text, resolve_box_element,
-    resolve_color, resolve_element_node, text_run_font,
+    extract_background_layers_with_viewport, extract_border_spec_with_radii,
+    extract_inline_effect_spec, extract_text_decoration, extract_text_shadows, has_background,
+    has_background_clip_text, resolve_box_element, resolve_color, resolve_element_node,
+    text_run_font,
 };
 use crate::{
     BlendModeKind, ClipShape, FilterOp, GlyphRunStyle, GradientSpace, GradientStop, PaintGlyph,
@@ -803,20 +804,30 @@ fn decoration_depth(
     ctx: &LinePaintContext<'_>,
     node_id: Option<NodeId>,
     generated_by: Option<BoxId>,
+    cache: &mut LineInlineCache,
 ) -> usize {
     let Some(doc) = ctx.doc else {
         return 0;
     };
     if let Some(node) = node_id {
-        return flat_depth(doc, node);
+        return cached_flat_depth(cache, doc, node);
     }
     let source = generated_by.and_then(|id| ctx.provider?.pseudo_box(id));
     source.map_or(0, |source| {
         if source.pseudo.is_first_letter() {
             return usize::MAX;
         }
-        flat_depth(doc, source.origin) + 1
+        cached_flat_depth(cache, doc, source.origin) + 1
     })
+}
+
+fn cached_flat_depth(cache: &mut LineInlineCache, doc: &Document, node: NodeId) -> usize {
+    if let Some(&depth) = cache.depths.get(&node) {
+        return depth;
+    }
+    let depth = flat_depth(doc, node);
+    cache.depths.insert(node, depth);
+    depth
 }
 
 /// How far a blur carries past the box it blurs, as the damage walk measures it.
@@ -1293,11 +1304,16 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
                         )
                     });
                 }
-                decorations.push((decoration_depth(ctx, *node_id, *generated_by), index));
+                decorations.push((
+                    decoration_depth(ctx, *node_id, *generated_by, &mut line_cache),
+                    index,
+                ));
             }
         }
         // The tuple is already the sort key and `index` is unique.
-        decorations.sort_unstable();
+        if decorations.len() > 1 {
+            decorations.sort_unstable();
+        }
         for &(_, index) in &decorations {
             if let LineItem::InlineBoxDecoration {
                 rect: local,
@@ -1358,16 +1374,16 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
                     continue;
                 };
                 let key = (*node_id, *generated_by, font_size_px.to_bits());
-                if !style_cache.contains_key(&key) {
-                    let resolved = resolve_text_run_style(ctx, generated, item);
-                    style_cache.insert(key, resolved);
-                }
-                if let Some(style) = style_cache.get(&key).and_then(Option::as_ref) {
+                let resolved = style_cache
+                    .entry(key)
+                    .or_insert_with(|| resolve_text_run_style(ctx, generated, item));
+                if let Some(style) = resolved.as_ref() {
                     let effects = text_run_effects(ctx, line, item, generated, &mut line_cache);
                     let inline_pseudo = generated.filter(|text| !text.owns_fragment);
                     let (doc, selection) = (ctx.doc, ctx.selection);
                     let source = source_text(doc, selection, item, wants_text, &mut last_source);
                     let decorations = &line_cache.decorations;
+                    let clip_text = &mut line_cache.clip_text;
                     paint_with_inline_effects(sink, &effects, layer_budget, &mut |sink| {
                         if let Some(text) = inline_pseudo {
                             sink.begin_pseudo(text.origin, None);
@@ -1385,6 +1401,7 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
                             generated,
                             source,
                             glyph_scratch,
+                            clip_text,
                         );
                         if inline_pseudo.is_some() {
                             sink.end_pseudo();
@@ -1518,6 +1535,9 @@ struct LineInlineCache {
     terminal_steps: FxHashMap<NodeId, InlineEffectStep>,
     effect_chains: FxHashMap<NodeId, ()>,
     opacity: FxHashMap<NodeId, f32>,
+    depths: FxHashMap<NodeId, usize>,
+    clip_text: FxHashMap<NodeId, bool>,
+    walked: Vec<NodeId>,
 }
 
 fn inline_ancestor_opacity(
@@ -1663,6 +1683,8 @@ fn inline_effect_specs(
     };
     let mut current = Some(start);
     let mut any_effect = false;
+    let mut exhaustive = true;
+    cache.walked.clear();
     while let Some(id) = current {
         if Some(id) == ctx.frag_node {
             break;
@@ -1678,6 +1700,7 @@ fn inline_effect_specs(
                 } else if let Some(found) = run_rect {
                     found
                 } else {
+                    exhaustive = false;
                     break;
                 }
             }
@@ -1695,14 +1718,22 @@ fn inline_effect_specs(
                 specs.push(spec);
                 current = flat_parent(doc, id);
             }
-            Some(InlineEffectStep::Stop) | None => break,
+            Some(InlineEffectStep::Stop) | None => {
+                cache.walked.push(id);
+                break;
+            }
             Some(InlineEffectStep::Continue) => {
+                cache.walked.push(id);
                 current = flat_parent(doc, id);
             }
         }
     }
-    if !any_effect {
+    if !any_effect && exhaustive {
         cache.effect_chains.insert(start_node, ());
+        for index in 0..cache.walked.len() {
+            let id = cache.walked[index];
+            cache.effect_chains.insert(id, ());
+        }
     }
     specs.reverse();
     specs
@@ -1764,6 +1795,7 @@ fn inline_piece_edges(
     cv: &ComputedValues,
     target: PhysicalRect,
     piece: InlinePiece,
+    border: PhysicalEdges,
 ) -> InlinePieceEdges {
     let (mode, direction) = inline_axis(cv);
     let side = |on: bool| if on { 1.0 } else { 0.0 };
@@ -1774,7 +1806,7 @@ fn inline_piece_edges(
         block_end: 0.0,
     }
     .to_physical(mode, direction);
-    let mut border = computed_border_widths(cv);
+    let mut border = border;
     let mut radii = border_radii(cv, target);
     if cut.top > 0.0 {
         border.top = 0.0;
@@ -1912,15 +1944,50 @@ fn inline_shadow_clip(
     ))
 }
 
+fn outline_may_paint(cv: &ComputedValues) -> bool {
+    use style::values::computed::OutlineStyle;
+    use style::values::specified::BorderStyle;
+    let outline = cv.get_outline();
+    if outline.outline_width.0.to_f32_px() <= 0.0 {
+        return false;
+    }
+    match outline.outline_style {
+        OutlineStyle::Auto => true,
+        OutlineStyle::BorderStyle(style) => {
+            !matches!(style, BorderStyle::None | BorderStyle::Hidden)
+        }
+    }
+}
+
+fn shadow_params_with_radii(
+    mut shadow: crate::BoxShadowParams,
+    rect: PhysicalRect,
+    radii: [CornerRadius; 4],
+) -> crate::BoxShadowParams {
+    shadow.rect = rect;
+    shadow.radii = radii.map(|r| r.rx.max(r.ry).max(0.0));
+    let mut radii_xy = [0.0_f32; 8];
+    for (index, radius) in radii.iter().enumerate() {
+        radii_xy[index * 2] = radius.rx.max(0.0);
+        radii_xy[index * 2 + 1] = radius.ry.max(0.0);
+    }
+    shadow.radii_xy = Some(radii_xy);
+    shadow
+}
+
 fn paint_inline_outer_shadows<S: PaintSink>(
     sink: &mut S,
     cv: &ComputedValues,
     target: PhysicalRect,
     radii: [CornerRadius; 4],
     cut: PhysicalEdges,
+    shadows: &[crate::BoxShadowParams],
 ) {
-    let shadows = crate::style_extract::extract_box_shadows(cv, target, radii);
-    let outset: Vec<_> = shadows.into_iter().filter(|shadow| !shadow.inset).collect();
+    let outset: Vec<_> = shadows
+        .iter()
+        .copied()
+        .filter(|shadow| !shadow.inset)
+        .collect();
     if outset.is_empty() {
         return;
     }
@@ -1946,7 +2013,11 @@ fn paint_inline_inset_shadows<S: PaintSink>(
     cv: &ComputedValues,
     target: PhysicalRect,
     edges: &InlinePieceEdges,
+    shadows: &[crate::BoxShadowParams],
 ) {
+    if !shadows.iter().any(|shadow| shadow.inset) {
+        return;
+    }
     let border = edges.border;
     let padding = PhysicalRect {
         x: target.x + border.left,
@@ -1954,14 +2025,14 @@ fn paint_inline_inset_shadows<S: PaintSink>(
         width: (target.width - border.left - border.right).max(0.0),
         height: (target.height - border.top - border.bottom).max(0.0),
     };
-    let mut padding_radii = crate::style_extract::padding_clip_elliptical_radii(cv, target);
-    for (inner, outer) in padding_radii.iter_mut().zip(edges.radii) {
-        if outer.is_zero() {
-            *inner = CornerRadius::ZERO;
-        }
-    }
-    let shadows = crate::style_extract::extract_box_shadows(cv, padding, padding_radii);
-    let inset: Vec<_> = shadows.into_iter().filter(|shadow| shadow.inset).collect();
+    let padding_radii =
+        crate::style_extract::padding_clip_elliptical_radii_from(edges.radii, border);
+    let inset: Vec<_> = shadows
+        .iter()
+        .copied()
+        .filter(|shadow| shadow.inset)
+        .map(|shadow| shadow_params_with_radii(shadow, padding, padding_radii))
+        .collect();
     if inset.is_empty() {
         return;
     }
@@ -2098,6 +2169,23 @@ fn paint_inline_box<S: PaintSink>(
     if pushed {
         sink.push_opacity(alpha);
     }
+    let has_shadows = !cv.get_effects().box_shadow.0.is_empty();
+    let has_background = has_background(cv);
+    let has_border_image = crate::border_image::has_border_image_source(cv);
+    let border_widths = computed_border_widths(cv);
+    let has_border = border_widths.top > 0.0
+        || border_widths.right > 0.0
+        || border_widths.bottom > 0.0
+        || border_widths.left > 0.0;
+    let outline = outline_may_paint(cv)
+        .then(|| crate::style_extract::extract_outline(cv))
+        .flatten();
+    if !(has_shadows || has_background || has_border_image || has_border || outline.is_some()) {
+        if pushed {
+            sink.pop_opacity();
+        }
+        return;
+    }
     let piece = if matches!(
         cv.get_border().box_decoration_break,
         style::values::computed::BoxDecorationBreak::Clone
@@ -2106,35 +2194,44 @@ fn paint_inline_box<S: PaintSink>(
     } else {
         piece
     };
-    let edges = inline_piece_edges(cv, target, piece);
-    paint_inline_outer_shadows(sink, cv, target, edges.radii, edges.cut);
+    let edges = inline_piece_edges(cv, target, piece, border_widths);
+    let shadows = if has_shadows {
+        crate::style_extract::extract_box_shadows(cv, target, edges.radii)
+    } else {
+        Vec::new()
+    };
+    paint_inline_outer_shadows(sink, cv, target, edges.radii, edges.cut, &shadows);
     let cut = edges.cut.top > 0.0
         || edges.cut.right > 0.0
         || edges.cut.bottom > 0.0
         || edges.cut.left > 0.0;
-    let area = (cut && inline_has_background_image(cv)).then(|| {
+    let area = (cut && has_background && inline_has_background_image(cv)).then(|| {
         let total = inline_piece_total(ctx, view, fragment, (part, generated_by));
         inline_background_area(cv, target, piece.before, total)
     });
     // The whole box, which positions the image, has both ends.
     let area_border = if area.is_some() {
-        computed_border_widths(cv)
+        border_widths
     } else {
         edges.border
     };
     let border_rect = area.unwrap_or(target);
-    let layers = extract_background_layers_with_viewport(
-        cv,
-        Some(element),
-        border_rect,
-        border_rect,
-        border_rect,
-        edges.radii,
-        area_border,
-        PhysicalEdges::default(),
-        ctx.provider,
-        Some(ctx.viewport_clip),
-    );
+    let layers = if has_background {
+        extract_background_layers_with_viewport(
+            cv,
+            Some(element),
+            border_rect,
+            border_rect,
+            border_rect,
+            edges.radii,
+            area_border,
+            PhysicalEdges::default(),
+            ctx.provider,
+            Some(ctx.viewport_clip),
+        )
+    } else {
+        Vec::new()
+    };
     if !layers.is_empty() {
         let clip = area.map(|_| {
             if edges.radii.iter().any(|radius| !radius.is_zero()) {
@@ -2154,8 +2251,8 @@ fn paint_inline_box<S: PaintSink>(
             sink.pop_clip();
         }
     }
-    paint_inline_inset_shadows(sink, cv, target, &edges);
-    let border_image_painted = if crate::border_image::has_border_image_source(cv) {
+    paint_inline_inset_shadows(sink, cv, target, &edges, &shadows);
+    let border_image_painted = if has_border_image {
         if let Some(part) = part {
             sink.begin_part(part, PaintPartKind::Border);
         }
@@ -2180,8 +2277,7 @@ fn paint_inline_box<S: PaintSink>(
             || edges.border.bottom > 0.0
             || edges.border.left > 0.0)
     {
-        let mut spec = extract_border_spec(cv, edges.border, target);
-        spec.radii = edges.radii;
+        let spec = extract_border_spec_with_radii(cv, edges.border, edges.radii);
         if let Some(part) = part {
             sink.begin_part(part, PaintPartKind::Border);
         }
@@ -2190,7 +2286,7 @@ fn paint_inline_box<S: PaintSink>(
             sink.end_part();
         }
     }
-    if let Some(outline) = crate::style_extract::extract_outline(cv) {
+    if let Some(outline) = outline {
         if let Some(part) = part {
             sink.begin_part(part, PaintPartKind::Outline);
         }
@@ -2714,6 +2810,48 @@ fn round_half_away(v: f32) -> f32 {
     (whole + step).copysign(v)
 }
 
+fn element_has_text_clip(
+    doc: &Document,
+    element: NodeId,
+    cache: &mut FxHashMap<NodeId, bool>,
+) -> bool {
+    if let Some(&found) = cache.get(&element) {
+        return found;
+    }
+    let found = doc
+        .with_computed_style(element, has_background_clip_text)
+        .unwrap_or(false);
+    cache.insert(element, found);
+    found
+}
+
+fn text_clip_may_apply(
+    ctx: &LinePaintContext<'_>,
+    item: &LineItem,
+    generated: Option<&GeneratedText>,
+    cache: &mut FxHashMap<NodeId, bool>,
+) -> bool {
+    let Some(doc) = ctx.doc else {
+        return false;
+    };
+    if generated
+        .and_then(|text| text.style.as_deref())
+        .is_some_and(has_background_clip_text)
+    {
+        return true;
+    }
+    let LineItem::TextRun { node_id, .. } = item else {
+        return false;
+    };
+    let Some(owner) = node_id.or(ctx.frag_node) else {
+        return false;
+    };
+    let Some(element) = resolve_box_element(doc, owner) else {
+        return false;
+    };
+    element_has_text_clip(doc, element, cache)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_text_run<S: PaintSink>(
     sink: &mut S,
@@ -2728,6 +2866,7 @@ fn paint_text_run<S: PaintSink>(
     generated: Option<&GeneratedText>,
     text: Option<&SourceText<'_>>,
     glyph_scratch: &mut Vec<PaintGlyph>,
+    clip_text_cache: &mut FxHashMap<NodeId, bool>,
 ) {
     let LineItem::TextRun {
         node_id,
@@ -2874,16 +3013,21 @@ fn paint_text_run<S: PaintSink>(
     sink.set_glyph_run_style(Some(style.glyph_style));
     let wants_hint = sink.wants_text_run_hint();
     let text_hint = text.filter(|_| wants_hint).and_then(SourceText::text);
-    if let Some(bg) = text_clip_background(
-        ctx,
-        view,
-        fragment,
-        frag_node,
-        decorations,
-        line,
-        item,
-        generated,
-    ) {
+    let bg = text_clip_may_apply(ctx, item, generated, clip_text_cache)
+        .then(|| {
+            text_clip_background(
+                ctx,
+                view,
+                fragment,
+                frag_node,
+                decorations,
+                line,
+                item,
+                generated,
+            )
+        })
+        .flatten();
+    if let Some(bg) = bg {
         sink.push_layer(BlendModeKind::Normal, 1.0, Some(ClipShape::Rect(bg.bounds)));
         paint_backgrounds(
             sink,
@@ -3544,7 +3688,7 @@ mod tests {
             let mut scratch = Vec::new();
             let decorations: rustc_hash::FxHashMap<NodeId, PhysicalRect> = Default::default();
             super::paint_text_run(&mut sink, view, frag, None, &decorations, &line_box, &item, &ctx,
-                &style, None, None, &mut scratch);
+                &style, None, None, &mut scratch, &mut Default::default());
             sink.glyph_runs.remove(0).3
         };
         let fields = |g: &PaintGlyph| (g.glyph_id, g.x.to_bits(), g.y.to_bits(), g.source_start, g.source_end);
