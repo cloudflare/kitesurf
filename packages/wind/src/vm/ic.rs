@@ -600,7 +600,7 @@ fn view_pic_get(
         } else if e1 == PicEntry::EMPTY_SHAPE_AUX {
             return Value::EMPTY;
         } else {
-            return view_pic_rest(vm, view.cells, table, cache.atom, id);
+            return view_pic_rest(vm, view.cells, table, cache.atom, id, 2);
         }
     };
     if is_own((shape_aux >> 32) as u32) {
@@ -616,10 +616,10 @@ fn view_pic_get(
             return value;
         }
     }
-    view_pic_rest(vm, view.cells, table, cache.atom, id)
+    view_pic_rest(vm, view.cells, table, cache.atom, id, slot_idx)
 }
 
-/// Scans all PIC slots for entries beyond the first two or non-own cache kinds.
+/// Scans PIC slots starting at `start_idx` for non-own cache kinds or slots beyond the first two.
 /// Keeping the loop out of line avoids V8 loop stack checks and spills in `run_u32`.
 #[inline(never)]
 fn view_pic_rest(
@@ -628,11 +628,13 @@ fn view_pic_rest(
     table: &PicTable,
     atom: Atom,
     id: ObjectId,
+    start_idx: usize,
 ) -> Value {
-    let (shape_word, word3) = (header_word(cells, id, 0), header_word(cells, id, 3));
+    let shape_word = header_word(cells, id, 0);
     let shape = shape_word as u32;
     let proto = ObjectId::from_raw((shape_word >> 32) as u32);
-    for (index, &shape_aux) in table.shape_aux.iter().enumerate() {
+    for (offset, &shape_aux) in table.shape_aux[start_idx..].iter().enumerate() {
+        let index = start_idx + offset;
         if shape_aux as u32 != shape {
             if shape_aux == PicEntry::EMPTY_SHAPE_AUX {
                 break;
@@ -642,6 +644,7 @@ fn view_pic_rest(
         let aux = (shape_aux >> 32) as u32;
         match aux & 0xFF {
             kind if is_own(kind) => {
+                let word3 = header_word(cells, id, 3);
                 let value = own_value(vm, cells, id, word3, table.slot_or_target[index] & 0x7FFF);
                 if !value.is_empty() {
                     return value;
@@ -652,19 +655,22 @@ fn view_pic_rest(
                     return Value::EMPTY;
                 };
                 let holder = table.slot_or_target[index];
-                if header_word(cells, proto, 0) as u32 == holder {
+                if holder != proto_cache::NO_HOLDER.0
+                    && header_word(cells, proto, 0) as u32 == holder
+                {
                     let proto_word3 = header_word(cells, proto, 3);
                     let value = own_value(vm, cells, proto, proto_word3, aux >> 8);
                     if !value.is_empty() {
                         return value;
                     }
                 }
-                return proto_cache::inherited(vm, proto, atom);
+                return proto_cache::probe_or_search(vm, proto, atom);
             }
             kind if kind == IcKind::Dictionary as u32 => {
                 return view_dictionary(vm, cells, atom, id);
             }
             kind if kind == IcKind::ArrayLength as u32 => {
+                let word3 = header_word(cells, id, 3);
                 if shape == ShapeId::DICT.0 || ((word3 >> 16) & 0xFF) != ObjectKind::Array as u64 {
                     continue;
                 }
@@ -685,7 +691,7 @@ fn view_pic_rest(
                     vm,
                     cells,
                     shape_word,
-                    word3,
+                    header_word(cells, id, 3),
                     atom,
                     id,
                     table.slot_or_target[index],
@@ -697,7 +703,7 @@ fn view_pic_rest(
                     vm,
                     cells,
                     shape_word,
-                    word3,
+                    header_word(cells, id, 3),
                     atom,
                     id,
                     table.slot_or_target[index],
