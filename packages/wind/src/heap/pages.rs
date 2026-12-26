@@ -59,6 +59,7 @@ fn decode_header(word0: u64, word1: u64, word2: u64, word3: u64) -> ObjHeader {
     }
 }
 
+#[allow(dead_code)]
 #[inline(always)]
 fn fresh_header_words(class: SlabClass, header: &ObjHeader) -> ([u64; 2], [u64; 2]) {
     let proto = header.proto.map_or(0, ObjectId::raw);
@@ -504,6 +505,7 @@ impl Heap {
 
     /// Allocates a `Class2` cell with all four inline slots populated directly.
     /// Skips write barriers and redundant undefined fills for freshly born cells.
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn alloc_class2_inline4(
         &mut self,

@@ -770,17 +770,15 @@ fn run_iter(
 ) -> Step {
     let reg = args.reg0();
     match op {
-        ExtOp::GetIter | ExtOp::ForInStart => {
+        ExtOp::GetIter => {
             let source = read_reg(vm, base, args.b0());
-            let token = if op == ExtOp::GetIter {
-                iter::get_iter(vm, host, source, instr_pc)?
-            } else {
-                iter::for_in_start(vm, host, source, instr_pc)?
-            };
+            let token = iter::get_iter(vm, host, source, instr_pc)?;
             put(vm, base, reg, token);
-            if op == ExtOp::ForInStart {
-                set_dest(vm, base + usize::from(reg) + 1, Value::UNDEFINED);
-            }
+            Ok(ExtOutcome::Continue)
+        }
+        ExtOp::ForInStart => {
+            let source = read_reg(vm, base, args.b0());
+            iter::for_in_start_register(vm, host, source, base + usize::from(reg), instr_pc)?;
             Ok(ExtOutcome::Continue)
         }
         ExtOp::IterNext | ExtOp::ForInNext => {

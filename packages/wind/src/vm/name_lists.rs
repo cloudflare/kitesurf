@@ -29,13 +29,20 @@ const INDEX_BITS: u32 = 6;
 const LISTS: usize = 1 << INDEX_BITS;
 const FOR_IN_BITS: u32 = 8;
 const FOR_IN_LISTS: usize = 1 << FOR_IN_BITS;
-
+const OBJ_FOR_IN_BITS: u32 = 5;
+const OBJ_FOR_IN_LISTS: usize = 1 << OBJ_FOR_IN_BITS;
+const MISSING_ATOMS: usize = 16;
+pub(crate) const OBJ_FOR_IN_DICT: u8 = 1;
+pub(crate) const OBJ_FOR_IN_ELEM: u8 = 2;
+pub(crate) const OBJ_FOR_IN_DENSE_LEN: u8 = 3;
 #[derive(Clone, Copy)]
 struct Entry {
     shape: ShapeId,
     proto: Option<ObjectId>,
     epoch: u32,
     list: Option<ObjectId>,
+    list_elems: Option<ElementsId>,
+    first: u8,
 }
 
 impl Entry {
@@ -44,6 +51,8 @@ impl Entry {
         proto: None,
         epoch: 0,
         list: None,
+        list_elems: None,
+        first: 0,
     };
 }
 
@@ -161,7 +170,70 @@ impl ForInHint {
         offset: 0,
     };
 }
-
+#[derive(Clone, Copy)]
+struct ObjForInEntry {
+    id: Option<ObjectId>,
+    aux: u32,
+    layout_epoch: u32,
+    proto_epoch: u32,
+    list: Option<ObjectId>,
+    list_elems: Option<ElementsId>,
+    kind: u8,
+}
+impl ObjForInEntry {
+    const EMPTY: Self = Self {
+        id: None,
+        aux: 0,
+        layout_epoch: 0,
+        proto_epoch: 0,
+        list: None,
+        list_elems: None,
+        kind: 0,
+    };
+}
+#[derive(Clone, Copy)]
+struct ForInDictHint {
+    aux: u32,
+    layout_epoch: u32,
+    key: StringId,
+    gc_count: u32,
+    pos: u32,
+}
+impl ForInDictHint {
+    const EMPTY: Self = Self {
+        aux: 0,
+        layout_epoch: 0,
+        key: StringId::EMPTY,
+        gc_count: u32::MAX,
+        pos: 0,
+    };
+}
+#[derive(Clone, Copy)]
+struct ForInIndexHint {
+    key: StringId,
+    gc_count: u32,
+    index: u32,
+}
+impl ForInIndexHint {
+    const EMPTY: Self = Self {
+        key: StringId::EMPTY,
+        gc_count: u32::MAX,
+        index: 0,
+    };
+}
+#[derive(Clone, Copy)]
+struct MissingAtomEntry {
+    text: StringId,
+    gc_count: u32,
+    atoms_live: u32,
+}
+impl MissingAtomEntry {
+    const EMPTY: Self = Self {
+        text: StringId::EMPTY,
+        gc_count: u32::MAX,
+        atoms_live: u32::MAX,
+    };
+}
 /// Cached plain-object shape transition for a named `delete o.prop`.
 /// Both shapes and the deleted atom stay pinned in `ShapeTable`, so entries never dangle.
 #[derive(Clone, Copy)]
@@ -246,10 +318,15 @@ struct Tables {
     plain_desc_proto: Option<(ObjectId, u32)>,
     empty_enum_proto: Option<(ObjectId, u32)>,
     empty_fn_proto: Option<(ObjectId, u32)>,
+    empty_arr_proto: Option<(ObjectId, u32)>,
     clean_to_string_protos: Option<u32>,
     clean_to_primitive_protos: Option<u32>,
     clean_date_to_primitive_proto: Option<u32>,
     hint: ForInHint,
+    obj_for_in: [ObjForInEntry; OBJ_FOR_IN_LISTS],
+    missing_atoms: [MissingAtomEntry; MISSING_ATOMS],
+    dict_hint: ForInDictHint,
+    index_hint: ForInIndexHint,
 }
 
 impl Tables {
@@ -265,10 +342,15 @@ impl Tables {
             plain_desc_proto: None,
             empty_enum_proto: None,
             empty_fn_proto: None,
+            empty_arr_proto: None,
             clean_to_string_protos: None,
             clean_to_primitive_protos: None,
             clean_date_to_primitive_proto: None,
             hint: ForInHint::EMPTY,
+            obj_for_in: [ObjForInEntry::EMPTY; OBJ_FOR_IN_LISTS],
+            missing_atoms: [MissingAtomEntry::EMPTY; MISSING_ATOMS],
+            dict_hint: ForInDictHint::EMPTY,
+            index_hint: ForInIndexHint::EMPTY,
         }
     }
 }
@@ -302,22 +384,18 @@ impl NameLists {
     fn tables(&self) -> Option<&Tables> {
         self.tables.as_deref()
     }
-
     fn tables_mut(&mut self) -> &mut Tables {
         self.tables.get_or_insert_with(|| Box::new(Tables::empty()))
     }
-
     fn json_mut(&mut self) -> &mut JsonCaches {
         self.json
             .get_or_insert_with(|| Box::new(JsonCaches::empty()))
     }
-
     fn slot(shape: ShapeId, proto: Option<ObjectId>) -> usize {
         let proto = proto.map_or(0, ObjectId::raw);
         let mixed = (shape.0 ^ proto.rotate_left(16)).wrapping_mul(0x9E37_79B1);
         (mixed >> (u32::BITS - INDEX_BITS)) as usize
     }
-
     fn for_in_slot(shape: ShapeId, proto: Option<ObjectId>) -> usize {
         let proto = proto.map_or(0, ObjectId::raw);
         let mixed = (shape.0 ^ proto.rotate_left(16)).wrapping_mul(0x9E37_79B1);
@@ -367,17 +445,6 @@ impl NameLists {
         };
     }
 
-    pub(crate) fn find(
-        &self,
-        shape: ShapeId,
-        proto: Option<ObjectId>,
-        epoch: u32,
-    ) -> Option<ObjectId> {
-        let entry = self.tables()?.for_in[Self::for_in_slot(shape, proto)];
-        let same = entry.shape == shape && entry.proto == proto && entry.epoch == epoch;
-        entry.list.filter(|_| same)
-    }
-
     /// Looks up a cached `for-in` list and whether `proto` is known empty in one table read.
     /// Avoids a second table lookup and an out-of-line `proto_is_empty_for_in` call on hits.
     #[inline(always)]
@@ -386,13 +453,15 @@ impl NameLists {
         shape: ShapeId,
         proto: Option<ObjectId>,
         epoch: u32,
-    ) -> Option<(ObjectId, bool)> {
+    ) -> Option<(ObjectId, ElementsId, u8, bool)> {
         let tables = self.tables()?;
         let entry = tables.for_in[Self::for_in_slot(shape, proto)];
         let same = entry.shape == shape && entry.proto == proto && entry.epoch == epoch;
-        let list = entry.list.filter(|_| same)?;
+        if !same {
+            return None;
+        }
         let empty_proto = proto.is_none_or(|p| tables.empty_enum_proto == Some((p, epoch)));
-        Some((list, empty_proto))
+        Some((entry.list?, entry.list_elems?, entry.first, empty_proto))
     }
 
     pub(crate) fn insert(
@@ -401,12 +470,16 @@ impl NameLists {
         proto: Option<ObjectId>,
         epoch: u32,
         list: ObjectId,
+        list_elems: ElementsId,
+        first: u8,
     ) {
         self.tables_mut().for_in[Self::for_in_slot(shape, proto)] = Entry {
             shape,
             proto,
             epoch,
             list: Some(list),
+            list_elems: Some(list_elems),
+            first,
         };
     }
 
@@ -432,11 +505,111 @@ impl NameLists {
         let matched = hint.shape == shape && hint.key == key && hint.gc_count == gc_count;
         matched.then_some(hint.offset)
     }
-
+    fn obj_for_in_slot(kind: u8, id: Option<ObjectId>, aux: u32) -> usize {
+        let raw = id.map_or(0, ObjectId::raw);
+        let mixed = (aux ^ raw.rotate_left(13) ^ u32::from(kind)).wrapping_mul(0x9E37_79B1);
+        (mixed >> (u32::BITS - OBJ_FOR_IN_BITS)) as usize
+    }
+    #[inline(always)]
+    pub(crate) fn find_obj_for_in(
+        &self,
+        kind: u8,
+        id: Option<ObjectId>,
+        aux: u32,
+        layout_epoch: u32,
+        proto_epoch: u32,
+    ) -> Option<(ObjectId, ElementsId)> {
+        let entry = self.tables()?.obj_for_in[Self::obj_for_in_slot(kind, id, aux)];
+        let same = entry.kind == kind
+            && entry.id == id
+            && entry.aux == aux
+            && entry.layout_epoch == layout_epoch
+            && entry.proto_epoch == proto_epoch;
+        same.then_some((entry.list?, entry.list_elems?))
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn insert_obj_for_in(
+        &mut self,
+        kind: u8,
+        id: Option<ObjectId>,
+        aux: u32,
+        layout_epoch: u32,
+        proto_epoch: u32,
+        list: ObjectId,
+        list_elems: ElementsId,
+    ) {
+        let slot = Self::obj_for_in_slot(kind, id, aux);
+        self.tables_mut().obj_for_in[slot] = ObjForInEntry {
+            id,
+            aux,
+            layout_epoch,
+            proto_epoch,
+            list: Some(list),
+            list_elems: Some(list_elems),
+            kind,
+        };
+    }
+    #[inline(always)]
+    pub(crate) fn set_dict_hint(
+        &mut self,
+        aux: u32,
+        layout_epoch: u32,
+        key: StringId,
+        pos: u32,
+        gc_count: u32,
+    ) {
+        if let Some(tables) = self.tables.as_deref_mut() {
+            tables.dict_hint = ForInDictHint {
+                aux,
+                layout_epoch,
+                key,
+                gc_count,
+                pos,
+            };
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn hint_dict(&self, aux: u32, key: StringId, gc_count: u32) -> Option<(u32, u32)> {
+        let hint = self.tables()?.dict_hint;
+        let matched = aux != 0 && hint.aux == aux && hint.key == key && hint.gc_count == gc_count;
+        matched.then_some((hint.layout_epoch, hint.pos))
+    }
+    #[inline(always)]
+    pub(crate) fn set_index_hint(&mut self, key: StringId, index: u32, gc_count: u32) {
+        if let Some(tables) = self.tables.as_deref_mut() {
+            tables.index_hint = ForInIndexHint {
+                key,
+                gc_count,
+                index,
+            };
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn hint_index(&self, key: StringId, gc_count: u32) -> Option<u32> {
+        let hint = self.tables()?.index_hint;
+        (key != StringId::EMPTY && hint.key == key && hint.gc_count == gc_count)
+            .then_some(hint.index)
+    }
+    #[inline(always)]
+    pub(crate) fn is_missing_atom(&self, text: StringId, gc_count: u32, atoms_live: u32) -> bool {
+        let Some(tables) = self.tables() else {
+            return false;
+        };
+        let entry = tables.missing_atoms[(text.0 as usize) & (MISSING_ATOMS - 1)];
+        entry.text == text && entry.gc_count == gc_count && entry.atoms_live == atoms_live
+    }
+    #[inline(always)]
+    pub(crate) fn note_missing_atom(&mut self, text: StringId, gc_count: u32, atoms_live: u32) {
+        let slot = (text.0 as usize) & (MISSING_ATOMS - 1);
+        self.tables_mut().missing_atoms[slot] = MissingAtomEntry {
+            text,
+            gc_count,
+            atoms_live,
+        };
+    }
     pub(crate) fn json_layout_slot(shape: ShapeId) -> usize {
         (shape.0.wrapping_mul(0x9E37_79B1) >> (u32::BITS - 7)) as usize
     }
-
     pub(crate) fn json_stringify_parts(
         &mut self,
     ) -> (&mut [JsonLayoutEntry; JSON_LAYOUTS], Vec<u8>) {
@@ -444,13 +617,11 @@ impl NameLists {
         let buf = core::mem::take(&mut json.buf);
         (&mut json.layouts, buf)
     }
-
     pub(crate) fn return_json_buf(&mut self, buf: Vec<u8>) {
         if buf.capacity() > 0 && buf.capacity() <= 4096 {
             self.json_mut().buf = buf;
         }
     }
-
     /// Probes cached enumerable string keys for `shape` without mutating cache tables.
     /// Returns `None` on a miss or when the shape requires general property enumeration.
     #[inline]
@@ -467,7 +638,6 @@ impl NameLists {
             ShapeKeys::Unsuitable | ShapeKeys::Empty => None,
         }
     }
-
     pub(crate) fn json_parse_shapes_mut(
         &mut self,
     ) -> &mut crate::builtins::json_codec::JsonShapeCache {

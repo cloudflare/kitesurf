@@ -87,7 +87,7 @@ impl super::ShapeTable {
 
     /// Promotes a `(parent, atom)` pair past `MAX_COMPUTED_SHAPE_PROPS` only on its second miss,
     /// leaving one-off maps at 16 shapes while letting repeated record clones stay shaped.
-    pub(super) fn confirm_computed(&mut self, parent: ShapeId, atom: Atom) -> bool {
+    pub(crate) fn confirm_computed(&mut self, parent: ShapeId, atom: Atom) -> bool {
         for slot in &mut self.pending_computed {
             if *slot == (parent, atom) {
                 *slot = (ShapeId::EMPTY, Atom::INVALID);
