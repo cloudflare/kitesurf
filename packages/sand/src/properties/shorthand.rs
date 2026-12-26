@@ -267,6 +267,12 @@ longhands! {
     BorderInlineStartRadius "border-inline-start-radius" => [BorderStartStartRadius, BorderEndStartRadius];
     BorderInlineEndRadius "border-inline-end-radius" => [BorderStartEndRadius, BorderEndEndRadius];
     TextBox "text-box" => [TextBoxTrim, TextBoxEdge];
+    CornerShape "corner-shape" => [CornerTopLeftShape, CornerTopRightShape,
+        CornerBottomRightShape, CornerBottomLeftShape];
+    CornerTopShape "corner-top-shape" => [CornerTopLeftShape, CornerTopRightShape];
+    CornerRightShape "corner-right-shape" => [CornerTopRightShape, CornerBottomRightShape];
+    CornerBottomShape "corner-bottom-shape" => [CornerBottomRightShape, CornerBottomLeftShape];
+    CornerLeftShape "corner-left-shape" => [CornerBottomLeftShape, CornerTopLeftShape];
 }
 
 /// Canonical lowercase name and longhands for a shorthand property name.
@@ -291,6 +297,12 @@ fn box_sides_props(shorthand: ShorthandId) -> [PropertyId; 4] {
             BorderRightStyle,
             BorderBottomStyle,
             BorderLeftStyle,
+        ],
+        CornerShape => [
+            CornerTopLeftShape,
+            CornerTopRightShape,
+            CornerBottomRightShape,
+            CornerBottomLeftShape,
         ],
         _ => [
             BorderTopColor,
@@ -346,6 +358,10 @@ fn place_props(shorthand: ShorthandId) -> (PropertyId, PropertyId) {
         BorderInlineStyle => (BorderInlineStartStyle, BorderInlineEndStyle),
         BorderBlockColor => (BorderBlockStartColor, BorderBlockEndColor),
         OverscrollBehavior => (OverscrollBehaviorX, OverscrollBehaviorY),
+        CornerTopShape => (CornerTopLeftShape, CornerTopRightShape),
+        CornerRightShape => (CornerTopRightShape, CornerBottomRightShape),
+        CornerBottomShape => (CornerBottomRightShape, CornerBottomLeftShape),
+        CornerLeftShape => (CornerBottomLeftShape, CornerTopLeftShape),
         _ => (BorderInlineStartColor, BorderInlineEndColor),
     }
 }
@@ -357,7 +373,7 @@ fn expand_tokens(
     out: &mut Vec<ExpandedDecl>,
 ) -> Option<()> {
     match shorthand {
-        Margin | Padding | Inset | BorderWidth | BorderStyle | BorderColor => {
+        Margin | Padding | Inset | BorderWidth | BorderStyle | BorderColor | CornerShape => {
             box_sides(tokens, box_sides_props(shorthand), out)
         }
         BorderTop | BorderRight | BorderBottom | BorderLeft | Outline | ColumnRule
@@ -374,7 +390,8 @@ fn expand_tokens(
         }
         MarginBlock | MarginInline | PaddingBlock | PaddingInline | InsetBlock | InsetInline
         | BorderBlockWidth | BorderInlineWidth | BorderBlockStyle | BorderInlineStyle
-        | BorderBlockColor | BorderInlineColor | OverscrollBehavior => {
+        | BorderBlockColor | BorderInlineColor | OverscrollBehavior | CornerTopShape
+        | CornerRightShape | CornerBottomShape | CornerLeftShape => {
             let (start, end) = place_props(shorthand);
             expand_place(tokens, start, end, out)
         }

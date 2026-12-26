@@ -191,6 +191,7 @@ fn rgba_to_color(color: Rgba8) -> Color {
 pub enum BgImage {
     None,
     Url(String),
+    Raw(String),
     LinearGradient {
         dir: LineDir,
         stops: Vec<GradientStop>,
@@ -382,11 +383,98 @@ fn bg_layer(layer: &str, env: &Env) -> Option<BgImage> {
         return Some(BgImage::Url(url));
     }
     let (name, args) = function(s)?;
+    if name.eq_ignore_ascii_case("light-dark") {
+        let parts = split_tokens(args, Sep::Comma, env.2, false)?;
+        if parts.len() != 2 {
+            return None;
+        }
+        let a = bg_layer(parts[0], env)?;
+        let _b = bg_layer(parts[1], env)?;
+        return Some(if env.1 { _b } else { a });
+    }
+    if name.eq_ignore_ascii_case("image-set") || name.eq_ignore_ascii_case("-webkit-image-set") {
+        return parse_image_set(args, env);
+    }
+    if name.eq_ignore_ascii_case("image") {
+        return parse_image_fn(args, env);
+    }
     let (repeating, base) = match strip_prefix_ci(name, "repeating-") {
         Some(rest) => (true, rest),
         None => (false, name),
     };
     gradient(base, args, repeating, env)
+}
+
+fn is_resolution(tok: &str) -> bool {
+    let low = tok.to_ascii_lowercase();
+    for suf in ["dppx", "dpi", "dpcm", "x"] {
+        if let Some(num) = low.strip_suffix(suf) {
+            if let Ok(v) = num.parse::<f32>() {
+                return v.is_finite() && v > 0.0;
+            }
+        }
+    }
+    false
+}
+
+fn is_quoted_str(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    b.len() >= 2 && (b[0] == b'"' || b[0] == b'\'') && b[b.len() - 1] == b[0]
+}
+
+fn parse_image_set(args: &str, env: &Env) -> Option<BgImage> {
+    let items = split_tokens(args, Sep::Comma, env.2, false)?;
+    if items.is_empty() {
+        return None;
+    }
+    for item in items {
+        let toks = split_tokens(item, Sep::Whitespace, env.2, false)?;
+        if toks.is_empty() || toks.len() > 3 {
+            return None;
+        }
+        let (mut has_img, mut has_res, mut has_type) = (false, false, false);
+        for tok in toks {
+            if !has_res && is_resolution(tok) {
+                has_res = true;
+            } else if !has_type
+                && function(tok).is_some_and(|(n, a)| {
+                    n.eq_ignore_ascii_case("type") && is_quoted_str(a.trim_ascii())
+                })
+            {
+                has_type = true;
+            } else if !has_img
+                && (is_quoted_str(tok)
+                    || parse_url(tok).is_some()
+                    || (!tok.eq_ignore_ascii_case("none") && bg_layer(tok, env).is_some()))
+            {
+                has_img = true;
+            } else {
+                return None;
+            }
+        }
+        if !has_img {
+            return None;
+        }
+    }
+    Some(BgImage::Raw(format!("image-set({})", args.trim_ascii())))
+}
+
+fn parse_image_fn(args: &str, env: &Env) -> Option<BgImage> {
+    let parts = split_tokens(args, Sep::Comma, env.2, false)?;
+    if parts.is_empty() {
+        return None;
+    }
+    for (idx, part) in parts.iter().enumerate() {
+        let trimmed = part.trim_ascii();
+        let is_last = idx + 1 == parts.len();
+        let ok = is_quoted_str(trimmed)
+            || parse_url(trimmed).is_some()
+            || (is_last && parse_color(trimmed, env.1).is_some());
+        if !ok {
+            return None;
+        }
+    }
+    Some(BgImage::Raw(format!("image({})", args.trim_ascii())))
 }
 
 #[derive(Clone, Copy)]

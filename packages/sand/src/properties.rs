@@ -512,6 +512,11 @@ pub enum ShorthandId {
     BorderInlineStartRadius,
     BorderInlineEndRadius,
     TextBox,
+    CornerShape,
+    CornerTopShape,
+    CornerRightShape,
+    CornerBottomShape,
+    CornerLeftShape,
     All,
 }
 
@@ -892,6 +897,7 @@ pub fn lookup_shorthand(name: &str) -> Option<ShorthandId> {
         (11, b'c') => &[("column-rule", ColumnRule)],
         (11, b'p') => &[("place-items", PlaceItems)],
         (11, b'w') => &[("white-space", WhiteSpace)],
+        (12, b'c') => &[("corner-shape", CornerShape)],
         (12, b'b') => &[
             ("border-width", BorderWidth),
             ("border-style", BorderStyle),
@@ -921,11 +927,14 @@ pub fn lookup_shorthand(name: &str) -> Option<ShorthandId> {
         (14, b'f') => &[("font-synthesis", FontSynthesis)],
         (14, b'p') => &[("padding-inline", PaddingInline)],
         (15, b't') => &[("text-decoration", TextDecoration)],
+        (16, b'c') => &[("corner-top-shape", CornerTopShape)],
         (16, b'b') => &[("border-block-end", BorderBlockEnd)],
+        (17, b'c') => &[("corner-left-shape", CornerLeftShape)],
         (17, b'b') => &[
             ("border-inline-end", BorderInlineEnd),
             ("border-top-radius", BorderTopRadius),
         ],
+        (18, b'c') => &[("corner-right-shape", CornerRightShape)],
         (18, b'b') => &[
             ("border-block-width", BorderBlockWidth),
             ("border-block-style", BorderBlockStyle),
@@ -946,6 +955,7 @@ pub fn lookup_shorthand(name: &str) -> Option<ShorthandId> {
         (24, b'b') => &[("border-inline-end-radius", BorderInlineEndRadius)],
         (25, b'b') => &[("border-block-start-radius", BorderBlockStartRadius)],
         (26, b'b') => &[("border-inline-start-radius", BorderInlineStartRadius)],
+        (19, b'c') => &[("corner-bottom-shape", CornerBottomShape)],
         (19, b'o') => &[("overscroll-behavior", OverscrollBehavior)],
         (22, b'c') => &[("contain-intrinsic-size", ContainIntrinsicSize)],
         _ => return None,

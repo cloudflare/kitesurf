@@ -651,6 +651,7 @@ fn fmt_bg_images(images: &[BgImage], current: Rgba8) -> String {
 fn fmt_bg_image(image: &BgImage, current: Rgba8) -> String {
     match image {
         BgImage::None => "none".to_owned(),
+        BgImage::Raw(r) => r.clone(),
         BgImage::Url(url) => format!(
             "url(\"{}\")",
             url.replace('\\', "\\\\").replace('"', "\\\"")

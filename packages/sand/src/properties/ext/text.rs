@@ -291,10 +291,8 @@ fn parse_text_underline_position(
 
 static TEXT_TRANSFORM_CASE: Syntax = Syntax::Keywords(&["capitalize", "uppercase", "lowercase"]);
 static TEXT_TRANSFORM_MODS: Syntax = Syntax::Keywords(&["full-width", "full-size-kana"]);
-static TEXT_BOX_OVER: Syntax =
-    Syntax::Keywords(&["text", "cap", "ex", "ideographic", "ideographic-ink"]);
-static TEXT_BOX_UNDER: Syntax =
-    Syntax::Keywords(&["text", "alphabetic", "ideographic", "ideographic-ink"]);
+static TEXT_BOX_OVER: Syntax = Syntax::Keywords(&["text", "cap", "ex"]);
+static TEXT_BOX_UNDER: Syntax = Syntax::Keywords(&["text", "alphabetic"]);
 
 fn parse_text_transform(
     input: &mut Input<'_>,

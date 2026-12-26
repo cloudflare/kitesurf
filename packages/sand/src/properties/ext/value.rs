@@ -258,6 +258,7 @@ fn write_head(head: &mut String, interp: &InterpMethod, stops: &[GradientStop]) 
 fn write_image(image: &BgImage, pool: &StylePool, current: Option<Color>, out: &mut String) {
     match image {
         BgImage::None => out.push_str("none"),
+        BgImage::Raw(r) => out.push_str(r),
         BgImage::Url(url) => {
             out.push_str("url(");
             serialize_string(url, out);

@@ -664,6 +664,7 @@ field_hash!(FilterOp;
 field_hash!(BgImage;
     BgImage::None => [],
     BgImage::Url(url) => [url],
+    BgImage::Raw(raw) => [raw],
     BgImage::LinearGradient { dir, stops, repeating, interp } =>
         [dir, stops, repeating, interp],
     BgImage::ConicGradient { from_deg, stops, repeating, interp } =>

@@ -687,9 +687,13 @@ pub(super) fn parse_container_name(v: &str) -> Option<Vec<String>> {
         .split_ascii_whitespace()
         .map(str::to_owned)
         .collect();
-    let valid = names
-        .iter()
-        .all(|name| parse_css_wide(name).is_none() && !name.eq_ignore_ascii_case("none"));
+    let valid = names.iter().all(|name| {
+        is_valid_family_ident(name)
+            && !name.eq_ignore_ascii_case("none")
+            && !name.eq_ignore_ascii_case("and")
+            && !name.eq_ignore_ascii_case("not")
+            && !name.eq_ignore_ascii_case("or")
+    });
     (valid && !names.is_empty()).then_some(names)
 }
 
