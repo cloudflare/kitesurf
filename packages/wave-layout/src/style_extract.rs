@@ -1004,85 +1004,107 @@ fn shared_cold(cold: ColdRare) -> Option<Box<ColdRare>> {
 }
 
 macro_rules! rare_style_fields {
-    ($( $(#[$meta:meta])* $name:ident: $ty:ty = $default:expr ),* $(,)?) => {
+    ($( $(#[$meta:meta])* $tag:ident $name:ident $(, $set:ident)?: $ty:ty = $default:expr ),*
+     $(,)?) => {
         /// Cold style fields stored out of line so [`BoxStyle`] stays compact and cheap to clone.
         #[derive(Clone, Debug, PartialEq)]
         pub struct RareBoxStyle {
-            $(
-                $(#[$meta])*
-                pub $name: $ty,
-            )*
+            $( $(#[$meta])* pub $name: $ty, )*
             /// Transform waiting on the used box size, owned and reclaimed with this style.
             deferred_transform: DeferredSlot,
         }
-
         impl Default for RareBoxStyle {
             fn default() -> Self {
                 Self { $($name: $default,)* deferred_transform: DeferredSlot(None) }
             }
         }
+        impl BoxStyle {
+            $( rare_style_fields!(@method $tag $name $(, $set)?: $ty = $default); )*
+            /// Drop the rare fields that inline text does not inherit, keeping the inherited ones.
+            pub fn keep_inherited_rare(&mut self) {
+                let Some(rare) = self.rare.as_deref() else { return; };
+                let mut kept = RareBoxStyle::default();
+                $( rare_style_fields!(@keep $tag $name, kept, rare); )*
+                self.rare = kept.into_shared();
+            }
+        }
     };
+    (@method plain $name:ident: $ty:ty = $default:expr) => {};
+    (@method $tag:ident $name:ident, $set:ident: $ty:ty = $default:expr) => {
+        #[inline] pub fn $name(&self) -> $ty { self.rare.as_ref().map_or($default, |r| r.$name) }
+        /// Store the field only when it changes, so its default leaves `rare` unallocated.
+        #[inline]
+        pub fn $set(&mut self, value: $ty) {
+            if self.$name() != value {
+                self.rare_mut().$name = value;
+            }
+        }
+    };
+    (@keep inherit $name:ident, $kept:ident, $rare:ident) => {
+        $kept.$name = $rare.$name;
+    };
+    (@keep $tag:ident $name:ident, $kept:ident, $rare:ident) => {};
 }
 
 rare_style_fields! {
-    transform: Option<[f32; 6]> = None,
-    transform_origin_pct: [f32; 2] = [0.5, 0.5],
-    align_content_unsafe: bool = false,
-    clips_paint_contain: bool = false,
-    aspect_ratio_auto: bool = false,
-    grid: Option<Box<GridRareStyle>> = None,
-    column_count: u16 = 0,
-    column_width: Option<f32> = None,
-    column_height: Option<f32> = None,
+    plain transform: Option<[f32; 6]> = None,
+    plain transform_origin_pct: [f32; 2] = [0.5, 0.5],
+    plain align_content_unsafe: bool = false,
+    plain clips_paint_contain: bool = false,
+    plain aspect_ratio_auto: bool = false,
+    plain grid: Option<Box<GridRareStyle>> = None,
+    plain column_count: u16 = 0,
+    plain column_width: Option<f32> = None,
+    plain column_height: Option<f32> = None,
     /// How `<center>` and the `align` attributes align the block-level children: `Left`, `Center`
     /// or `Right`.
-    block_align: Option<AlignValue> = None,
-    anchor: Option<Box<AnchorRare>> = None,
-    cold: Option<Box<ColdRare>> = None,
-    padding: [LengthPct; 4] = [LengthPct::Px(0.0); 4],
-    inset: [LengthPctAuto; 4] = [LengthPctAuto::Auto; 4],
-    min_width: LengthPctAuto = LengthPctAuto::Auto,
-    min_height: LengthPctAuto = LengthPctAuto::Auto,
-    max_width: LengthPctAuto = LengthPctAuto::Auto,
-    max_height: LengthPctAuto = LengthPctAuto::Auto,
-    aspect_ratio: Option<f32> = None,
-    z_index: Option<i32> = None,
-    opacity: f32 = 1.0,
-    order: i32 = 0,
-    flex_direction: FlexDirection = FlexDirection::Row,
-    flex_wrap: FlexWrap = FlexWrap::NoWrap,
-    flex_grow: f32 = 0.0,
-    flex_shrink: f32 = 1.0,
-    flex_basis: LengthPctAuto = LengthPctAuto::Auto,
-    align_items: AlignValue = AlignValue::Normal,
-    align_self: AlignValue = AlignValue::Auto,
-    align_content: AlignValue = AlignValue::Normal,
-    justify_content: AlignValue = AlignValue::Normal,
-    justify_items: AlignValue = AlignValue::Normal,
-    justify_self: AlignValue = AlignValue::Auto,
-    row_gap: LengthPct = LengthPct::Px(0.0),
-    column_gap: LengthPct = LengthPct::Px(0.0),
-    table_layout: TableLayoutMode = TableLayoutMode::Auto,
-    border_collapse: BorderCollapse = BorderCollapse::Separate,
-    border_spacing: (f32, f32) = (0.0, 0.0),
-    caption_side: CaptionSide = CaptionSide::Top,
-    font_stretch: f32 = 100.0,
-    text_align_last: Option<TextAlign> = None,
-    text_indent: LengthPct = LengthPct::Px(0.0),
-    indented_lines: IndentedLines = IndentedLines::First,
-    orphans: u8 = 2,
-    widows: u8 = 2,
-    tab_size: f32 = 8.0,
-    letter_spacing: f32 = 0.0,
-    word_spacing: f32 = 0.0,
-    list_style_type: ListStyleType = ListStyleType::Disc,
-    ruby_align: RubyAlign = RubyAlign::SpaceAround,
-    ruby_overhang: RubyOverhang = RubyOverhang::Auto,
-    line_clamp: Option<NonZeroU32> = None,
-    text_box: TextBox = TextBox::default(),
-    break_before: BreakValue = BreakValue::Auto,
-    break_after: BreakValue = BreakValue::Auto,
-    break_inside: BreakValue = BreakValue::Auto,
+    plain block_align: Option<AlignValue> = None,
+    plain anchor: Option<Box<AnchorRare>> = None,
+    plain cold: Option<Box<ColdRare>> = None,
+    accessor padding, set_padding: [LengthPct; 4] = [LengthPct::Px(0.0); 4],
+    accessor inset, set_inset: [LengthPctAuto; 4] = [LengthPctAuto::Auto; 4],
+    accessor min_width, set_min_width: LengthPctAuto = LengthPctAuto::Auto,
+    accessor min_height, set_min_height: LengthPctAuto = LengthPctAuto::Auto,
+    accessor max_width, set_max_width: LengthPctAuto = LengthPctAuto::Auto,
+    accessor max_height, set_max_height: LengthPctAuto = LengthPctAuto::Auto,
+    accessor aspect_ratio, set_aspect_ratio: Option<f32> = None,
+    accessor z_index, set_z_index: Option<i32> = None,
+    accessor opacity, set_opacity: f32 = 1.0,
+    accessor order, set_order: i32 = 0,
+    accessor flex_direction, set_flex_direction: FlexDirection = FlexDirection::Row,
+    accessor flex_wrap, set_flex_wrap: FlexWrap = FlexWrap::NoWrap,
+    accessor flex_grow, set_flex_grow: f32 = 0.0,
+    accessor flex_shrink, set_flex_shrink: f32 = 1.0,
+    accessor flex_basis, set_flex_basis: LengthPctAuto = LengthPctAuto::Auto,
+    accessor align_items, set_align_items: AlignValue = AlignValue::Normal,
+    accessor align_self, set_align_self: AlignValue = AlignValue::Auto,
+    accessor align_content, set_align_content: AlignValue = AlignValue::Normal,
+    accessor justify_content, set_justify_content: AlignValue = AlignValue::Normal,
+    accessor justify_items, set_justify_items: AlignValue = AlignValue::Normal,
+    accessor justify_self, set_justify_self: AlignValue = AlignValue::Auto,
+    accessor row_gap, set_row_gap: LengthPct = LengthPct::Px(0.0),
+    accessor column_gap, set_column_gap: LengthPct = LengthPct::Px(0.0),
+    accessor table_layout, set_table_layout: TableLayoutMode = TableLayoutMode::Auto,
+    inherit border_collapse, set_border_collapse: BorderCollapse = BorderCollapse::Separate,
+    inherit border_spacing, set_border_spacing: (f32, f32) = (0.0, 0.0),
+    inherit caption_side, set_caption_side: CaptionSide = CaptionSide::Top,
+    inherit font_stretch, set_font_stretch: f32 = 100.0,
+    inherit text_align_last, set_text_align_last: Option<TextAlign> = None,
+    inherit text_indent, set_text_indent: LengthPct = LengthPct::Px(0.0),
+    inherit indented_lines, set_indented_lines: IndentedLines = IndentedLines::First,
+    inherit orphans, set_orphans: u8 = 2,
+    inherit widows, set_widows: u8 = 2,
+    inherit tab_size, set_tab_size: f32 = 8.0,
+    inherit letter_spacing, set_letter_spacing: f32 = 0.0,
+    inherit word_spacing, set_word_spacing: f32 = 0.0,
+    inherit list_style_type, set_list_style_type: ListStyleType = ListStyleType::Disc,
+    inherit ruby_align, set_ruby_align: RubyAlign = RubyAlign::SpaceAround,
+    inherit ruby_overhang, set_ruby_overhang: RubyOverhang = RubyOverhang::Auto,
+    accessor line_clamp, set_line_clamp: Option<NonZeroU32> = None,
+    inherit text_box, set_text_box: TextBox = TextBox::default(),
+    accessor break_before, set_break_before: BreakValue = BreakValue::Auto,
+    accessor break_after, set_break_after: BreakValue = BreakValue::Auto,
+    accessor break_inside, set_break_inside: BreakValue = BreakValue::Auto,
 }
 
 /// Deduplicates the rare fields and font lists of one document's styles, so equal values share
@@ -1214,122 +1236,71 @@ impl PartialEq for DeferredSlot {
     }
 }
 
-/// Concrete layout style values for one box.
-#[derive(Clone, Debug)]
-pub struct BoxStyle {
-    pub display: DisplayMode,
-    pub position: PositionKind,
-    pub float: FloatSide,
-    pub clear: ClearSide,
-    pub box_sizing: BoxSizing,
-    pub writing_mode: WritingMode,
-    pub text_orientation: TextOrientation,
-    pub direction: Direction,
-    pub width: LengthPctAuto,
-    pub height: LengthPctAuto,
-    pub margin: [LengthPctAuto; 4],
-    pub border: [f32; 4],
-    pub overflow_x: OverflowMode,
-    pub overflow_y: OverflowMode,
-    pub flags: u32,
-    pub font_size: f32,
-    pub line_height: Option<f32>,
-    pub font_families: FontFamilies,
-    pub generic_family: GenericFamily,
-    pub font_weight: f32,
-    pub font_style: FontStyle,
-    pub text_align: TextAlign,
-    pub white_space: WhiteSpaceMode,
-    /// How lines are distributed in the block, as `text-wrap-style` asks.
-    pub text_wrap: TextWrapStyle,
-    pub word_break: WordBreak,
-    pub overflow_wrap: OverflowWrap,
-    pub line_break: LineBreakStrictnessMode,
-    pub vertical_align: VerticalAlign,
-    pub rare: Option<Arc<RareBoxStyle>>,
+macro_rules! box_style_fields {
+    ($( $(#[$meta:meta])* $name:ident: $ty:ty = $default:expr ),* $(,)?) => {
+        /// Concrete layout style values for one box.
+        #[derive(Clone, Debug)]
+        pub struct BoxStyle {
+            $( $(#[$meta])* pub $name: $ty, )*
+            pub rare: Option<Arc<RareBoxStyle>>,
+        }
+        impl Default for BoxStyle {
+            fn default() -> Self {
+                Self { $($name: $default,)* rare: None }
+            }
+        }
+        impl PartialEq for BoxStyle {
+            fn eq(&self, other: &Self) -> bool {
+                $( self.$name == other.$name && )*
+                match (&self.rare, &other.rare) {
+                    (None, None) => true,
+                    (Some(left), Some(right)) => {
+                        Arc::ptr_eq(left, right) || left.as_ref() == right.as_ref()
+                    }
+                    _ => false,
+                }
+            }
+        }
+    };
 }
 
-impl PartialEq for BoxStyle {
-    fn eq(&self, other: &Self) -> bool {
-        self.display == other.display
-            && self.position == other.position
-            && self.float == other.float
-            && self.clear == other.clear
-            && self.box_sizing == other.box_sizing
-            && self.writing_mode == other.writing_mode
-            && self.text_orientation == other.text_orientation
-            && self.direction == other.direction
-            && self.width == other.width
-            && self.height == other.height
-            && self.margin == other.margin
-            && self.border == other.border
-            && self.overflow_x == other.overflow_x
-            && self.overflow_y == other.overflow_y
-            && self.flags == other.flags
-            && self.font_size == other.font_size
-            && self.line_height == other.line_height
-            && self.generic_family == other.generic_family
-            && self.font_weight == other.font_weight
-            && self.font_style == other.font_style
-            && self.text_align == other.text_align
-            && self.white_space == other.white_space
-            && self.text_wrap == other.text_wrap
-            && self.word_break == other.word_break
-            && self.overflow_wrap == other.overflow_wrap
-            && self.line_break == other.line_break
-            && self.vertical_align == other.vertical_align
-            && self.font_families == other.font_families
-            && match (&self.rare, &other.rare) {
-                (None, None) => true,
-                (Some(left), Some(right)) => {
-                    Arc::ptr_eq(left, right) || left.as_ref() == right.as_ref()
-                }
-                _ => false,
-            }
-    }
+box_style_fields! {
+    display: DisplayMode = DisplayMode::Inline,
+    position: PositionKind = PositionKind::Static,
+    float: FloatSide = FloatSide::None,
+    clear: ClearSide = ClearSide::None,
+    box_sizing: BoxSizing = BoxSizing::ContentBox,
+    writing_mode: WritingMode = WritingMode::HorizontalTb,
+    text_orientation: TextOrientation = TextOrientation::Mixed,
+    direction: Direction = Direction::Ltr,
+    width: LengthPctAuto = LengthPctAuto::Auto,
+    height: LengthPctAuto = LengthPctAuto::Auto,
+    margin: [LengthPctAuto; 4] = [LengthPctAuto::Px(0.0); 4],
+    border: [f32; 4] = [0.0; 4],
+    overflow_x: OverflowMode = OverflowMode::Visible,
+    overflow_y: OverflowMode = OverflowMode::Visible,
+    flags: u32 = FLAG_COLUMN_GAP_NORMAL
+        | FLAG_ROW_GAP_NORMAL
+        | FLAG_FONT_KERNING
+        | FLAG_FONT_LIGATURES,
+    font_size: f32 = 16.0,
+    line_height: Option<f32> = None,
+    font_families: FontFamilies = FontFamilies::default(),
+    generic_family: GenericFamily = GenericFamily::Serif,
+    font_weight: f32 = 400.0,
+    font_style: FontStyle = FontStyle::Normal,
+    text_align: TextAlign = TextAlign::Start,
+    white_space: WhiteSpaceMode = WhiteSpaceMode::Normal,
+    /// How lines are distributed in the block, as `text-wrap-style` asks.
+    text_wrap: TextWrapStyle = TextWrapStyle::Auto,
+    word_break: WordBreak = WordBreak::Normal,
+    overflow_wrap: OverflowWrap = OverflowWrap::Normal,
+    line_break: LineBreakStrictnessMode = LineBreakStrictnessMode::Auto,
+    vertical_align: VerticalAlign = VerticalAlign::Baseline,
 }
 
 #[cfg(target_pointer_width = "32")]
 const _: () = assert!(std::mem::size_of::<BoxStyle>() == 156);
-
-impl Default for BoxStyle {
-    fn default() -> Self {
-        Self {
-            display: DisplayMode::Inline,
-            position: PositionKind::Static,
-            float: FloatSide::None,
-            clear: ClearSide::None,
-            box_sizing: BoxSizing::ContentBox,
-            writing_mode: WritingMode::HorizontalTb,
-            text_orientation: TextOrientation::Mixed,
-            direction: Direction::Ltr,
-            width: LengthPctAuto::Auto,
-            height: LengthPctAuto::Auto,
-            margin: [LengthPctAuto::Px(0.0); 4],
-            border: [0.0; 4],
-            overflow_x: OverflowMode::Visible,
-            overflow_y: OverflowMode::Visible,
-            flags: FLAG_COLUMN_GAP_NORMAL
-                | FLAG_ROW_GAP_NORMAL
-                | FLAG_FONT_KERNING
-                | FLAG_FONT_LIGATURES,
-            font_size: 16.0,
-            line_height: None,
-            font_families: FontFamilies::default(),
-            generic_family: GenericFamily::Serif,
-            font_weight: 400.0,
-            font_style: FontStyle::Normal,
-            text_align: TextAlign::Start,
-            white_space: WhiteSpaceMode::Normal,
-            text_wrap: TextWrapStyle::Auto,
-            word_break: WordBreak::Normal,
-            overflow_wrap: OverflowWrap::Normal,
-            line_break: LineBreakStrictnessMode::Auto,
-            vertical_align: VerticalAlign::Baseline,
-            rare: None,
-        }
-    }
-}
 
 fn empty_grid_track_list() -> &'static GridTrackList {
     static EMPTY: OnceLock<GridTrackList> = OnceLock::new();
@@ -1341,48 +1312,18 @@ fn auto_track_size() -> &'static TrackSize {
     AUTO.get_or_init(|| TrackSize::Auto)
 }
 
-macro_rules! rare_fields {
-    ($($name:ident, $set:ident: $ty:ty = $default:expr),* $(,)?) => {
-        $(
-            #[inline]
-            pub fn $name(&self) -> $ty {
-                self.rare.as_ref().map_or($default, |rare| rare.$name)
-            }
-            /// Store the field only when it changes, so its default leaves `rare` unallocated.
-            #[inline]
-            pub fn $set(&mut self, value: $ty) {
-                if self.$name() == value {
-                    return;
-                }
-                self.rare_mut().$name = value;
-            }
-        )*
-    };
-}
-
-macro_rules! flag_accessors {
-    ($($name:ident: $set:ident = $flag:ident),* $(,)?) => {
-        $(
-            #[inline]
-            pub fn $name(&self) -> bool {
-                self.flag($flag)
-            }
-            #[inline]
-            pub fn $set(&mut self, value: bool) {
-                self.flags = if value { self.flags | $flag } else { self.flags & !$flag };
-            }
-        )*
-    };
-}
-
-macro_rules! flag_getters {
-    ($( $(#[$meta:meta])* $name:ident = $flag:ident ),* $(,)?) => {
+macro_rules! flag_methods {
+    ($( $(#[$meta:meta])* $name:ident $(: $set:ident)? = $flag:ident ),* $(,)?) => {
         $(
             $(#[$meta])*
             #[inline]
-            pub fn $name(&self) -> bool {
-                self.flag($flag)
-            }
+            pub fn $name(&self) -> bool { self.flag($flag) }
+            $(
+                #[inline]
+                pub fn $set(&mut self, value: bool) {
+                    self.flags = if value { self.flags | $flag } else { self.flags & !$flag };
+                }
+            )?
         )*
     };
 }
@@ -1392,62 +1333,13 @@ macro_rules! rare_flags {
         $(
             $(#[$meta])*
             #[inline]
-            pub fn $name(&self) -> bool {
-                self.rare.as_ref().is_some_and(|rare| rare.$field)
-            }
+            pub fn $name(&self) -> bool { self.rare.as_ref().is_some_and(|rare| rare.$field) }
         )*
     };
 }
 
 impl BoxStyle {
-    rare_fields! {
-        padding, set_padding: [LengthPct; 4] = [LengthPct::Px(0.0); 4],
-        inset, set_inset: [LengthPctAuto; 4] = [LengthPctAuto::Auto; 4],
-        min_width, set_min_width: LengthPctAuto = LengthPctAuto::Auto,
-        min_height, set_min_height: LengthPctAuto = LengthPctAuto::Auto,
-        max_width, set_max_width: LengthPctAuto = LengthPctAuto::Auto,
-        max_height, set_max_height: LengthPctAuto = LengthPctAuto::Auto,
-        aspect_ratio, set_aspect_ratio: Option<f32> = None,
-        z_index, set_z_index: Option<i32> = None,
-        opacity, set_opacity: f32 = 1.0,
-        order, set_order: i32 = 0,
-        flex_direction, set_flex_direction: FlexDirection = FlexDirection::Row,
-        flex_wrap, set_flex_wrap: FlexWrap = FlexWrap::NoWrap,
-        flex_grow, set_flex_grow: f32 = 0.0,
-        flex_shrink, set_flex_shrink: f32 = 1.0,
-        flex_basis, set_flex_basis: LengthPctAuto = LengthPctAuto::Auto,
-        align_items, set_align_items: AlignValue = AlignValue::Normal,
-        align_self, set_align_self: AlignValue = AlignValue::Auto,
-        align_content, set_align_content: AlignValue = AlignValue::Normal,
-        justify_content, set_justify_content: AlignValue = AlignValue::Normal,
-        justify_items, set_justify_items: AlignValue = AlignValue::Normal,
-        justify_self, set_justify_self: AlignValue = AlignValue::Auto,
-        row_gap, set_row_gap: LengthPct = LengthPct::Px(0.0),
-        column_gap, set_column_gap: LengthPct = LengthPct::Px(0.0),
-        table_layout, set_table_layout: TableLayoutMode = TableLayoutMode::Auto,
-        border_collapse, set_border_collapse: BorderCollapse = BorderCollapse::Separate,
-        border_spacing, set_border_spacing: (f32, f32) = (0.0, 0.0),
-        caption_side, set_caption_side: CaptionSide = CaptionSide::Top,
-        font_stretch, set_font_stretch: f32 = 100.0,
-        text_align_last, set_text_align_last: Option<TextAlign> = None,
-        text_indent, set_text_indent: LengthPct = LengthPct::Px(0.0),
-        indented_lines, set_indented_lines: IndentedLines = IndentedLines::First,
-        orphans, set_orphans: u8 = 2,
-        widows, set_widows: u8 = 2,
-        tab_size, set_tab_size: f32 = 8.0,
-        letter_spacing, set_letter_spacing: f32 = 0.0,
-        word_spacing, set_word_spacing: f32 = 0.0,
-        list_style_type, set_list_style_type: ListStyleType = ListStyleType::Disc,
-        ruby_align, set_ruby_align: RubyAlign = RubyAlign::SpaceAround,
-        ruby_overhang, set_ruby_overhang: RubyOverhang = RubyOverhang::Auto,
-        line_clamp, set_line_clamp: Option<NonZeroU32> = None,
-        text_box, set_text_box: TextBox = TextBox::default(),
-        break_before, set_break_before: BreakValue = BreakValue::Auto,
-        break_after, set_break_after: BreakValue = BreakValue::Auto,
-        break_inside, set_break_inside: BreakValue = BreakValue::Auto,
-    }
-
-    flag_accessors! {
+    flag_methods! {
         visibility_hidden: set_visibility_hidden = FLAG_VISIBILITY_HIDDEN,
         pointer_events_none: set_pointer_events_none = FLAG_POINTER_EVENTS_NONE,
         font_kerning: set_font_kerning = FLAG_FONT_KERNING,
@@ -1458,6 +1350,46 @@ impl BoxStyle {
         ruby_under: set_ruby_under = FLAG_RUBY_UNDER,
         grid_auto_flow_column: set_grid_auto_flow_column = FLAG_GRID_AUTO_FLOW_COLUMN,
         grid_auto_flow_dense: set_grid_auto_flow_dense = FLAG_GRID_AUTO_FLOW_DENSE,
+        /// Whether the element has any transform, translate, rotate, or scale.
+        has_transform = FLAG_HAS_TRANSFORM,
+        /// Whether the element has a backdrop-filter.
+        has_backdrop_filter = FLAG_HAS_BACKDROP_FILTER,
+        /// Whether the element has a filter.
+        has_filter = FLAG_HAS_FILTER,
+        /// Whether the element has isolation: isolate.
+        has_isolation = FLAG_HAS_ISOLATION,
+        /// Whether the element has a non-normal mix-blend-mode.
+        has_mix_blend_mode = FLAG_HAS_MIX_BLEND_MODE,
+        /// Whether the element has a clip-path.
+        has_clip_path = FLAG_HAS_CLIP_PATH,
+        /// Whether the element has a mask image.
+        has_mask = FLAG_HAS_MASK,
+        /// Whether the element has a perspective.
+        has_perspective = FLAG_HAS_PERSPECTIVE,
+        /// Whether layout/paint containment creates a stacking context and CB.
+        has_contain_cb = FLAG_HAS_CONTAIN_CB,
+        /// Whether this box is a size container for container queries.
+        is_size_container = FLAG_IS_SIZE_CONTAINER,
+        /// Whether size containment makes auto block size ignore the box's contents.
+        has_size_containment = FLAG_HAS_SIZE_CONTAINMENT,
+        /// Whether inline-size containment makes the intrinsic inline size ignore the contents.
+        has_inline_size_containment = FLAG_HAS_INLINE_SIZE_CONTAINMENT,
+        /// Whether the box skips painting and hit testing its contents.
+        skips_contents = FLAG_SKIPS_CONTENTS,
+        /// Whether this box is an inline-level list item.
+        is_inline_list_item = FLAG_INLINE_LIST_ITEM,
+        /// Whether the element's original display was inline-level before blockification.
+        original_inline_level = FLAG_ORIGINAL_INLINE_LEVEL,
+        /// Whether `text-transform` requests uppercase mapping.
+        text_transform_uppercase = FLAG_TEXT_TRANSFORM_UPPERCASE,
+        /// Whether `text-transform` requests lowercase mapping.
+        text_transform_lowercase = FLAG_TEXT_TRANSFORM_LOWERCASE,
+        /// Whether `text-transform` requests titlecase per word.
+        text_transform_capitalize = FLAG_TEXT_TRANSFORM_CAPITALIZE,
+        /// Whether `column-gap` is the `normal` keyword.
+        column_gap_normal = FLAG_COLUMN_GAP_NORMAL,
+        /// Whether `row-gap` is the `normal` keyword.
+        row_gap_normal = FLAG_ROW_GAP_NORMAL,
     }
 
     #[inline]
@@ -1534,86 +1466,6 @@ impl BoxStyle {
         self
     }
 
-    /// Drop the rare fields that inline text does not inherit, keeping the inherited ones.
-    pub fn keep_inherited_rare(&mut self) {
-        let Some(rare) = self.rare.as_deref() else {
-            return;
-        };
-        let RareBoxStyle {
-            transform: _,
-            transform_origin_pct: _,
-            align_content_unsafe: _,
-            clips_paint_contain: _,
-            aspect_ratio_auto: _,
-            grid: _,
-            column_count: _,
-            column_width: _,
-            column_height: _,
-            block_align: _,
-            anchor: _,
-            cold: _,
-            deferred_transform: _,
-            padding: _,
-            inset: _,
-            min_width: _,
-            min_height: _,
-            max_width: _,
-            max_height: _,
-            aspect_ratio: _,
-            z_index: _,
-            opacity: _,
-            order: _,
-            flex_direction: _,
-            flex_wrap: _,
-            flex_grow: _,
-            flex_shrink: _,
-            flex_basis: _,
-            align_items: _,
-            align_self: _,
-            align_content: _,
-            justify_content: _,
-            justify_items: _,
-            justify_self: _,
-            row_gap: _,
-            column_gap: _,
-            table_layout: _,
-            line_clamp: _,
-            break_before: _,
-            break_after: _,
-            break_inside: _,
-            border_collapse,
-            border_spacing,
-            caption_side,
-            font_stretch,
-            text_align_last,
-            text_indent,
-            indented_lines,
-            orphans,
-            widows,
-            tab_size,
-            letter_spacing,
-            word_spacing,
-            list_style_type,
-            ruby_align,
-            ruby_overhang,
-            text_box,
-        } = rare;
-        let mut kept = RareBoxStyle::default();
-        (kept.border_collapse, kept.border_spacing) = (*border_collapse, *border_spacing);
-        (kept.caption_side, kept.font_stretch) = (*caption_side, *font_stretch);
-        (kept.text_align_last, kept.text_indent) = (*text_align_last, *text_indent);
-        (kept.indented_lines, kept.orphans, kept.widows) = (*indented_lines, *orphans, *widows);
-        (kept.tab_size, kept.letter_spacing, kept.word_spacing) =
-            (*tab_size, *letter_spacing, *word_spacing);
-        (
-            kept.list_style_type,
-            kept.ruby_align,
-            kept.ruby_overhang,
-            kept.text_box,
-        ) = (*list_style_type, *ruby_align, *ruby_overhang, *text_box);
-        self.rare = kept.into_shared();
-    }
-
     #[inline]
     fn flag(&self, bit: u32) -> bool {
         self.flags & bit != 0
@@ -1662,49 +1514,6 @@ impl BoxStyle {
         key
     }
 
-    flag_getters! {
-        /// Whether the element has any transform, translate, rotate, or scale.
-        has_transform = FLAG_HAS_TRANSFORM,
-        /// Whether the element has a backdrop-filter.
-        has_backdrop_filter = FLAG_HAS_BACKDROP_FILTER,
-        /// Whether the element has a filter.
-        has_filter = FLAG_HAS_FILTER,
-        /// Whether the element has isolation: isolate.
-        has_isolation = FLAG_HAS_ISOLATION,
-        /// Whether the element has a non-normal mix-blend-mode.
-        has_mix_blend_mode = FLAG_HAS_MIX_BLEND_MODE,
-        /// Whether the element has a clip-path.
-        has_clip_path = FLAG_HAS_CLIP_PATH,
-        /// Whether the element has a mask image.
-        has_mask = FLAG_HAS_MASK,
-        /// Whether the element has a perspective.
-        has_perspective = FLAG_HAS_PERSPECTIVE,
-        /// Whether layout/paint containment creates a stacking context and CB.
-        has_contain_cb = FLAG_HAS_CONTAIN_CB,
-        /// Whether this box is a size container for container queries.
-        is_size_container = FLAG_IS_SIZE_CONTAINER,
-        /// Whether size containment makes auto block size ignore the box's contents.
-        has_size_containment = FLAG_HAS_SIZE_CONTAINMENT,
-        /// Whether inline-size containment makes the intrinsic inline size ignore the contents.
-        has_inline_size_containment = FLAG_HAS_INLINE_SIZE_CONTAINMENT,
-        /// Whether the box skips painting and hit testing its contents.
-        skips_contents = FLAG_SKIPS_CONTENTS,
-        /// Whether this box is an inline-level list item.
-        is_inline_list_item = FLAG_INLINE_LIST_ITEM,
-        /// Whether the element's original display was inline-level before blockification.
-        original_inline_level = FLAG_ORIGINAL_INLINE_LEVEL,
-        /// Whether `text-transform` requests uppercase mapping.
-        text_transform_uppercase = FLAG_TEXT_TRANSFORM_UPPERCASE,
-        /// Whether `text-transform` requests lowercase mapping.
-        text_transform_lowercase = FLAG_TEXT_TRANSFORM_LOWERCASE,
-        /// Whether `text-transform` requests titlecase per word.
-        text_transform_capitalize = FLAG_TEXT_TRANSFORM_CAPITALIZE,
-        /// Whether `column-gap` is the `normal` keyword.
-        column_gap_normal = FLAG_COLUMN_GAP_NORMAL,
-        /// Whether `row-gap` is the `normal` keyword.
-        row_gap_normal = FLAG_ROW_GAP_NORMAL,
-    }
-
     rare_flags! {
         /// Whether will-change hints at a fixed-position containing block.
         has_will_change_cb = will_change_cb,
@@ -1724,6 +1533,24 @@ impl BoxStyle {
         content_image = content_image,
         /// Whether a clipped single-line block truncates with an ellipsis.
         text_overflow_ellipsis = text_overflow_ellipsis,
+        /// Whether `align-items` specified the `safe` overflow keyword.
+        align_items_safe = safe_align_items,
+        /// Whether `align-self` specified the `safe` overflow keyword.
+        align_self_safe = safe_align_self,
+        /// Whether `align-content` specified the `safe` overflow keyword.
+        align_content_safe = safe_align_content,
+        /// Whether `align-content` specified the `unsafe` overflow keyword.
+        align_content_unsafe = align_content_unsafe,
+        /// Whether `align-self` specified the `unsafe` overflow keyword.
+        align_self_unsafe = align_self_unsafe,
+        /// Whether `justify-self` specified the `unsafe` overflow keyword.
+        justify_self_unsafe = justify_self_unsafe,
+        /// Whether `justify-content` specified the `safe` overflow keyword.
+        justify_content_safe = safe_justify_content,
+        /// Whether `justify-items` specified the `safe` overflow keyword.
+        justify_items_safe = safe_justify_items,
+        /// Whether `justify-self` specified the `safe` overflow keyword.
+        justify_self_safe = safe_justify_self,
     }
 
     /// Content-box intrinsic inline size from `contain-intrinsic-size`, zero when unset.
@@ -1777,27 +1604,6 @@ impl BoxStyle {
         if rare.contain_intrinsic_height_auto {
             rare.contain_intrinsic_height = Some(size.1.max(0.0));
         }
-    }
-
-    rare_flags! {
-        /// Whether `align-items` specified the `safe` overflow keyword.
-        align_items_safe = safe_align_items,
-        /// Whether `align-self` specified the `safe` overflow keyword.
-        align_self_safe = safe_align_self,
-        /// Whether `align-content` specified the `safe` overflow keyword.
-        align_content_safe = safe_align_content,
-        /// Whether `align-content` specified the `unsafe` overflow keyword.
-        align_content_unsafe = align_content_unsafe,
-        /// Whether `align-self` specified the `unsafe` overflow keyword.
-        align_self_unsafe = align_self_unsafe,
-        /// Whether `justify-self` specified the `unsafe` overflow keyword.
-        justify_self_unsafe = justify_self_unsafe,
-        /// Whether `justify-content` specified the `safe` overflow keyword.
-        justify_content_safe = safe_justify_content,
-        /// Whether `justify-items` specified the `safe` overflow keyword.
-        justify_items_safe = safe_justify_items,
-        /// Whether `justify-self` specified the `safe` overflow keyword.
-        justify_self_safe = safe_justify_self,
     }
 
     /// Cold grid metadata when present.
