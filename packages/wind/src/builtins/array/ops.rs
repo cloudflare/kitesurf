@@ -4,8 +4,6 @@
 
 //! Join formatting, splice and sort, searching, ES2023 copies, and iterators.
 
-use smallvec::SmallVec;
-
 use super::array_ops::{DenseHit, IndexEqMode};
 use super::sort_host::{collect_sortable, sort_defined_values, sort_generic};
 use super::*;
@@ -13,12 +11,8 @@ use super::join::{self, COMMA};
 use crate::builtins::{Host, err, fresh_object, make_array, to_str, to_text};
 use crate::heap::{ElementsKind, ObjectKind, SlabClass};
 use crate::string::{Text, TextBuilder};
-use crate::value::{ObjectId, ShapeId, StringId, Value};
+use crate::value::{ShapeId, StringId, Value};
 use crate::vm::{get_property, ops, set_property};
-
-/// The arrays that one join is inside of, to notice cycles.
-/// Kept off the heap, because hardly any join nests.
-pub(super) type Active = SmallVec<[ObjectId; 4]>;
 
 pub(super) fn to_string_id_value(
     vm: &mut Vm,
@@ -41,8 +35,11 @@ pub(super) fn join_to_value(
     target: Value,
     separator: Value,
 ) -> R<Value> {
-    with_roots(vm, |vm| {
-        vm.root_temp(target);
+    let base = vm.enter_roots();
+    vm.root_temp(target);
+    vm.root_temp(separator);
+    let mut entered = false;
+    let outcome = (|| -> R<Value> {
         let len = length_of(vm, host, target)?;
         let mut sep = TextBuilder::default();
         if separator.is_undefined() {
@@ -51,11 +48,24 @@ pub(super) fn join_to_value(
             let id = to_string_id_value(vm, host, separator)?;
             sep.push_string(&vm.heap.strings, id);
         }
+        if len == 0 {
+            return Ok(Value::from_string(StringId::EMPTY));
+        }
+        if let Some(id) = target.as_object() {
+            if !super::format::enter_active_join(vm, id) {
+                return Ok(Value::from_string(StringId::EMPTY));
+            }
+            entered = true;
+        }
         let mut out = TextBuilder::default();
-        let mut active: Active = target.as_object().into_iter().collect();
-        write_join_parts(vm, host, target, len, sep.as_text(), &mut out, &mut active)?;
+        write_join_parts(vm, host, target, len, sep.as_text(), &mut out)?;
         Ok(Value::from_string(out.finish(&mut vm.heap.strings)))
-    })
+    })();
+    if entered {
+        super::format::leave_active_join(vm);
+    }
+    vm.exit_roots(base);
+    outcome
 }
 
 fn join_into(
@@ -63,11 +73,10 @@ fn join_into(
     host: &mut dyn HostHooks<Vm>,
     target: Value,
     out: &mut TextBuilder,
-    active: &mut Active,
 ) -> R<()> {
     let object_id = target.as_object();
     if let Some(id) = object_id
-        && active.contains(&id)
+        && vm.active_joins.contains(&id)
     {
         return Ok(());
     }
@@ -80,15 +89,27 @@ fn join_into(
         ));
     };
     let vm = &mut *guard.vm;
-    let len = length_of(vm, host, target)?;
-    if let Some(id) = object_id {
-        active.push(id);
+    let base = vm.enter_roots();
+    vm.root_temp(target);
+    let mut entered = false;
+    let outcome = (|| -> R<()> {
+        let len = length_of(vm, host, target)?;
+        if len == 0 {
+            return Ok(());
+        }
+        if let Some(id) = object_id {
+            if !super::format::enter_active_join(vm, id) {
+                return Ok(());
+            }
+            entered = true;
+        }
+        write_join_parts(vm, host, target, len, COMMA, out)
+    })();
+    if entered {
+        super::format::leave_active_join(vm);
     }
-    let result = write_join_parts(vm, host, target, len, COMMA, out, active);
-    if object_id.is_some() {
-        active.pop();
-    }
-    result
+    vm.exit_roots(base);
+    outcome
 }
 
 fn write_join_parts(
@@ -98,7 +119,6 @@ fn write_join_parts(
     len: u64,
     separator: Text<'_>,
     out: &mut TextBuilder,
-    active: &mut Active,
 ) -> R<()> {
     let dense = target
         .as_object()
@@ -118,7 +138,7 @@ fn write_join_parts(
             out.push_text(separator);
         }
         let value = get_at(vm, host, target, index)?;
-        append_join_element(vm, host, value, out, active)?;
+        append_join_element(vm, host, value, out)?;
         vm.charge_work((out.len() - written) as u64)?;
         index += 1;
     }
@@ -130,16 +150,15 @@ pub(super) fn append_join_element(
     host: &mut dyn HostHooks<Vm>,
     value: Value,
     out: &mut TextBuilder,
-    active: &mut Active,
 ) -> R<()> {
     if value.is_nullish() || out.push_primitive(&vm.heap.strings, value) {
         return Ok(());
     }
     if let Some(object_id) = value.as_object() {
         if vm.heap.kind_of(object_id) == ObjectKind::Array {
-            return join_into(vm, host, value, out, active);
+            return join_into(vm, host, value, out);
         }
-        return append_object_text(vm, host, value, out, active);
+        return append_object_text(vm, host, value, out);
     }
     let text = ops::to_string_value_with_host(vm, host, value)?;
     let Some(id) = text.as_string() else {
@@ -154,7 +173,6 @@ fn append_object_text(
     host: &mut dyn HostHooks<Vm>,
     value: Value,
     out: &mut TextBuilder,
-    active: &mut Active,
 ) -> R<()> {
     for atom in [Atom::TO_STRING, Atom::VALUE_OF] {
         let method = get_property(vm, host, value, atom)?;
@@ -165,7 +183,7 @@ fn append_object_text(
         if result.is_object() {
             continue;
         }
-        return append_join_element(vm, host, result, out, active);
+        return append_join_element(vm, host, result, out);
     }
     Err(err(
         ErrorKind::TypeError,
@@ -176,11 +194,10 @@ fn append_object_text(
 pub(super) fn to_rust_string(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<String> {
     if let Some(id) = value.as_object() {
         let mut out = TextBuilder::default();
-        let mut active = Active::new();
         if vm.heap.kind_of(id) == ObjectKind::Array {
-            join_into(vm, host, value, &mut out, &mut active)?;
+            join_into(vm, host, value, &mut out)?;
         } else {
-            append_object_text(vm, host, value, &mut out, &mut active)?;
+            append_object_text(vm, host, value, &mut out)?;
         }
         return Ok(out.into_lossy_string());
     }

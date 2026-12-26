@@ -35,7 +35,7 @@ pub(super) fn array_to_string(
 }
 
 #[inline(never)]
-fn enter_active_join(vm: &mut Vm, id: ObjectId) -> bool {
+pub(super) fn enter_active_join(vm: &mut Vm, id: ObjectId) -> bool {
     if vm.active_joins.contains(&id) {
         return false;
     }
@@ -44,7 +44,7 @@ fn enter_active_join(vm: &mut Vm, id: ObjectId) -> bool {
 }
 
 #[inline(never)]
-fn leave_active_join(vm: &mut Vm) {
+pub(super) fn leave_active_join(vm: &mut Vm) {
     vm.active_joins.pop();
     if vm.active_joins.is_empty() && vm.active_joins.spilled() {
         vm.active_joins = SmallVec::new();
