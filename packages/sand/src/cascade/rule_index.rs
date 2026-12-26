@@ -343,37 +343,104 @@ struct BucketEntry {
 pub struct BucketRanges {
     entries: Vec<BucketEntry>,
     slots: Vec<u32>,
+    ctrl: Vec<u8>,
     end: u32,
 }
 
 impl BucketRanges {
     fn new(entries: Vec<BucketEntry>, end: u32) -> Self {
         let mut slots = Vec::new();
+        let mut ctrl = Vec::new();
         if !entries.is_empty() {
-            let mut cap = 4usize;
+            let mut cap = 8usize;
             while cap < entries.len().saturating_mul(2) {
                 cap *= 2;
             }
             slots = vec![0u32; cap];
+            ctrl = vec![0u8; cap + 8];
             let mask = cap - 1;
             for (index, entry) in entries.iter().enumerate() {
-                let mut pos = entry.hash as usize & mask;
-                while let Some(&existing) = slots.get(pos) {
-                    if existing == 0 {
-                        break;
-                    }
-                    pos = (pos + 1) & mask;
-                }
+                let pos = Self::insert_slot(&mut slots, entry.hash as usize, mask);
                 if let Some(slot) = slots.get_mut(pos) {
                     *slot = index as u32 + 1;
                 }
+                Self::set_ctrl(&mut ctrl, cap, pos, Self::h2_tag(entry.hash));
             }
         }
         Self {
             entries,
             slots,
+            ctrl,
             end,
         }
+    }
+
+    fn insert_slot(slots: &mut [u32], start: usize, mask: usize) -> usize {
+        let mut pos = start & mask;
+        while matches!(slots.get(pos), Some(&slot) if slot != 0) {
+            pos = (pos + 1) & mask;
+        }
+        pos
+    }
+
+    fn set_ctrl(ctrl: &mut [u8], cap: usize, pos: usize, tag: u8) {
+        if let Some(byte) = ctrl.get_mut(pos) {
+            *byte = tag;
+        }
+        if pos >= 8 {
+            return;
+        }
+        if let Some(byte) = ctrl.get_mut(cap + pos) {
+            *byte = tag;
+        }
+    }
+
+    #[inline(always)]
+    const fn h2_tag(hash: u32) -> u8 {
+        0x80 | ((hash >> 25) as u8)
+    }
+
+    #[inline(always)]
+    fn match_byte(word: u64, byte: u8) -> u64 {
+        let repeated = (byte as u64).wrapping_mul(0x0101_0101_0101_0101);
+        let x = word ^ repeated;
+        x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080
+    }
+
+    #[inline(always)]
+    fn load_group(&self, pos: usize) -> u64 {
+        let Some(src) = self.ctrl.get(pos..pos + 8) else {
+            return 0;
+        };
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(src);
+        u64::from_le_bytes(bytes)
+    }
+
+    #[inline(always)]
+    fn probe_slot<'a>(
+        &self,
+        slot_index: usize,
+        hash: u32,
+        atoms: &AtomTable,
+        key: &str,
+        bucket_rules: &'a [u32],
+    ) -> Option<&'a [u32]> {
+        let slot = *self.slots.get(slot_index)?;
+        if slot == 0 {
+            return None;
+        }
+        let index = (slot - 1) as usize;
+        let entry = self.entries.get(index)?;
+        if entry.hash != hash || atoms.resolve(entry.atom) != key {
+            return None;
+        }
+        let start = entry.start as usize;
+        let end = match self.entries.get(index + 1) {
+            Some(next) => next.start as usize,
+            None => self.end as usize,
+        };
+        Some(bucket_rules.get(start..end).unwrap_or(&[]))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -386,27 +453,23 @@ impl BucketRanges {
         }
         let hash = hash_str(key);
         let mask = self.slots.len() - 1;
+        let h2 = Self::h2_tag(hash);
         let mut pos = hash as usize & mask;
         loop {
-            let Some(&slot) = self.slots.get(pos) else {
-                return &[];
-            };
-            if slot == 0 {
+            let word = self.load_group(pos);
+            let mut hits = Self::match_byte(word, h2);
+            while hits != 0 {
+                let lane = (hits.trailing_zeros() >> 3) as usize;
+                hits &= hits - 1;
+                let slot_index = (pos + lane) & mask;
+                if let Some(range) = self.probe_slot(slot_index, hash, atoms, key, bucket_rules) {
+                    return range;
+                }
+            }
+            if Self::match_byte(word, 0) != 0 {
                 return &[];
             }
-            let index = (slot - 1) as usize;
-            let Some(entry) = self.entries.get(index) else {
-                return &[];
-            };
-            if entry.hash == hash && atoms.resolve(entry.atom) == key {
-                let start = entry.start as usize;
-                let end = match self.entries.get(index + 1) {
-                    Some(next) => next.start as usize,
-                    None => self.end as usize,
-                };
-                return bucket_rules.get(start..end).unwrap_or(&[]);
-            }
-            pos = (pos + 1) & mask;
+            pos = (pos + 8) & mask;
         }
     }
 }
@@ -3699,5 +3762,102 @@ mod tests {
         let a = ordered.rules_for_class("a")[0] as usize;
         let b = ordered.rules_for_class("b")[0] as usize;
         assert!(ordered.rule_meta[a].layer_rank < ordered.rule_meta[b].layer_rank);
+    }
+}
+
+#[cfg(test)]
+mod bucket_ranges_tests {
+    use super::*;
+
+    fn build_ranges(keys: &[&str]) -> (AtomTable, BucketRanges, Vec<u32>) {
+        let mut atoms = AtomTable::new();
+        let mut entries = Vec::with_capacity(keys.len());
+        let mut rules = Vec::with_capacity(keys.len());
+        for (i, &key) in keys.iter().enumerate() {
+            let start = rules.len() as u32;
+            rules.push(i as u32 + 1);
+            entries.push(BucketEntry {
+                hash: hash_str(key),
+                atom: atoms.intern(key),
+                start,
+            });
+        }
+        let end = rules.len() as u32;
+        (atoms, BucketRanges::new(entries, end), rules)
+    }
+
+    fn keys_with_low_bits(count: usize, bits: usize, want: usize) -> Vec<String> {
+        let mask = (1usize << bits) - 1;
+        let mut keys = Vec::new();
+        let mut i = 0usize;
+        while keys.len() < count {
+            let key = format!("wrap{i}");
+            if hash_str(&key) as usize & mask == want {
+                keys.push(key);
+            }
+            i += 1;
+        }
+        keys
+    }
+
+    #[test]
+    fn empty_table_misses() {
+        let atoms = AtomTable::new();
+        let ranges = BucketRanges::new(Vec::new(), 0);
+        assert!(ranges.is_empty());
+        assert!(ranges.ctrl.is_empty());
+        assert!(ranges.lookup(&atoms, "missing", &[]).is_empty());
+    }
+
+    #[test]
+    fn single_entry_lookup_and_miss() {
+        let (atoms, ranges, rules) = build_ranges(&["alpha"]);
+        assert_eq!(ranges.lookup(&atoms, "alpha", &rules), &[1]);
+        assert!(ranges.lookup(&atoms, "beta", &rules).is_empty());
+    }
+
+    #[test]
+    fn probe_wraps_across_group_boundary() {
+        let keys = keys_with_low_bits(2, 3, 7);
+        let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let (atoms, ranges, rules) = build_ranges(&refs);
+        assert_eq!(ranges.slots.len(), 8);
+        assert_eq!(&ranges.ctrl[8..16], &ranges.ctrl[0..8]);
+        for (i, key) in keys.iter().enumerate() {
+            assert_eq!(ranges.lookup(&atoms, key, &rules), &[i as u32 + 1]);
+        }
+        assert!(ranges.lookup(&atoms, "not-present", &rules).is_empty());
+    }
+
+    #[test]
+    fn many_entries_and_missing_keys() {
+        let keys: Vec<String> = (0..100).map(|i| format!("cls{i}")).collect();
+        let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let (atoms, ranges, rules) = build_ranges(&refs);
+        assert!(ranges.slots.len() >= 128);
+        for (i, key) in keys.iter().enumerate() {
+            assert_eq!(ranges.lookup(&atoms, key, &rules), &[i as u32 + 1]);
+        }
+        for i in 0..100 {
+            let missing = format!("absent{i}");
+            assert!(ranges.lookup(&atoms, &missing, &rules).is_empty());
+        }
+    }
+
+    #[test]
+    fn h2_collision_misses() {
+        let (atoms, ranges, rules) = build_ranges(&["target"]);
+        let target_h2 = hash_str("target") >> 25;
+        let mut i = 0usize;
+        let collision = loop {
+            let candidate = format!("other{i}");
+            if hash_str(&candidate) >> 25 == target_h2 {
+                break candidate;
+            }
+            i += 1;
+        };
+        assert_ne!(collision, "target");
+        assert!(ranges.lookup(&atoms, &collision, &rules).is_empty());
+        assert_eq!(ranges.lookup(&atoms, "target", &rules), &[1]);
     }
 }

@@ -58,7 +58,8 @@ fn ci_eq_any<'a>(name: &str, names: &[&'a str]) -> Option<&'a str> {
 }
 
 macro_rules! ci_lookup {
-    ($name:ident, $cases:ident -> $ret:ty, [$($c:ident = $lit:literal => $val:expr),* $(,)?] $(; $fallback:expr)?) => {
+    ($(#[$attr:meta])* $name:ident, $cases:ident -> $ret:ty, [$($c:ident = $lit:literal => $val:expr),* $(,)?] $(; $fallback:expr)?) => {
+        $(#[$attr])*
         fn $name(s: &str) -> Option<$ret> {
             $(const $c: u64 = pack_ci_u64($lit.as_bytes());)*
             match pack_ci_u64(s.as_bytes()) {
@@ -202,6 +203,7 @@ impl AnchorSideKeyword {
     );
 
     ci_lookup!(
+        #[inline(never)]
         parse,
         anchor_side_keyword_cases -> Self,
         [
@@ -282,6 +284,7 @@ impl AnchorSizeKeyword {
     );
 
     ci_lookup!(
+        #[inline(never)]
         parse,
         anchor_size_keyword_cases -> Self,
         [
@@ -663,6 +666,7 @@ fn eval_quantity_with(
 }
 
 ci_lookup!(
+    #[inline(never)]
     parse_unit,
     unit_cases -> LengthUnit,
     [
@@ -769,6 +773,7 @@ ci_lookup!(
 );
 
 ci_lookup!(
+    #[inline(never)]
     parse_keyword_tok,
     keyword_cases -> Tok,
     [
@@ -816,6 +821,7 @@ ci_lookup!(
 );
 
 ci_lookup!(
+    #[inline(never)]
     parse_func_name,
     func_cases -> FuncKind,
     [
@@ -961,26 +967,42 @@ fn lex_ident(input: &str, start: usize) -> Option<(Tok, usize)> {
 
 fn lex(input: &str, limits: &StyleLimits) -> Option<SmallVec<[Tok; 8]>> {
     let bytes = input.as_bytes();
+    let len = bytes.len();
     let mut toks: SmallVec<[Tok; 8]> = SmallVec::new();
     let mut i = 0;
-    while let Some(&c) = bytes.get(i) {
+    while i < len {
+        let Some(&c) = bytes.get(i) else {
+            break;
+        };
         if c.is_ascii_whitespace() {
-            i += 1;
+            i += bytes
+                .get(i..)
+                .unwrap_or(&[])
+                .iter()
+                .take_while(|b| b.is_ascii_whitespace())
+                .count();
             continue;
         }
         if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
             let rest = input.get(i + 2..)?;
-            i = rest.find("*/").map_or(bytes.len(), |end| i + 2 + end + 2);
+            i = rest.find("*/").map_or(len, |end| i + 2 + end + 2);
             continue;
         }
         if toks.len() > limits.max_tokens {
             return None;
         }
-        let (tok, next) = if c == b'-' && bytes.get(i + 1) == Some(&b'-') {
-            lex_dashed(bytes, i)?
-        } else if matches!(c, b'(' | b')' | b',' | b'+' | b'-' | b'*' | b'/') {
-            (Tok::Sym(c), i + 1)
-        } else if c.is_ascii_digit() || c == b'.' {
+        if c == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            let (tok, next) = lex_dashed(bytes, i)?;
+            toks.push(tok);
+            i = next;
+            continue;
+        }
+        if matches!(c, b'(' | b')' | b',' | b'+' | b'-' | b'*' | b'/') {
+            toks.push(Tok::Sym(c));
+            i += 1;
+            continue;
+        }
+        let (tok, next) = if c.is_ascii_digit() || c == b'.' {
             lex_number(input, i)?
         } else if c.is_ascii_alphabetic() {
             lex_ident(input, i)?

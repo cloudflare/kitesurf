@@ -58,11 +58,23 @@ fn with_ascii_lower<R>(value: &str, visit: impl FnOnce(&str) -> R) -> R {
 }
 
 fn table_capacity(count: usize) -> usize {
-    let mut cap = 4usize;
+    let mut cap = 8usize;
     while cap * 7 < count * 10 {
         cap *= 2;
     }
     cap
+}
+
+/// 7-bit h2 fingerprint with the MSB set, so 0x00 means EMPTY.
+const fn h2_tag(hash: u32) -> u8 {
+    0x80 | ((hash >> 25) as u8)
+}
+
+/// Mycroft has-byte: bit 7 of each byte lane is set for a candidate match.
+#[inline(always)]
+fn match_byte(word: u64, byte: u8) -> u64 {
+    let x = word ^ (u64::from(byte) * 0x0101_0101_0101_0101);
+    (x.wrapping_sub(0x0101_0101_0101_0101)) & !x & 0x8080_8080_8080_8080
 }
 
 /// Per-document single-threaded string interner backed by one UTF-8 slab.
@@ -70,7 +82,8 @@ fn table_capacity(count: usize) -> usize {
 pub struct AtomTable {
     buf: String,
     offsets: Vec<u32>,
-    slots: Vec<(u32, u32)>,
+    ctrl: Vec<u8>,
+    slot_ids: Vec<u32>,
     ci_hashes: Vec<u64>,
 }
 
@@ -86,10 +99,11 @@ impl AtomTable {
         let mut table = Self {
             buf: String::new(),
             offsets: vec![0, 0],
-            slots: Vec::new(),
+            ctrl: Vec::new(),
+            slot_ids: Vec::new(),
             ci_hashes: vec![hash_ascii_lower_64("")],
         };
-        table.fill_slots(4);
+        table.fill_slots(table_capacity(1));
         table
     }
 
@@ -97,21 +111,23 @@ impl AtomTable {
     pub fn with_capacity(strings: usize, bytes: usize) -> Self {
         let mut offsets = Vec::with_capacity(strings.saturating_add(1));
         offsets.extend_from_slice(&[0, 0]);
-        let mut slots = vec![(0u32, 0u32); table_capacity(strings.saturating_add(1))];
-        Self::place(&mut slots, hash_str(""), 1);
+        let cap = table_capacity(strings.saturating_add(1));
+        let (mut ctrl, mut slot_ids) = Self::empty_slots(cap);
+        Self::place(&mut ctrl, &mut slot_ids, hash_str(""), 1);
         let mut ci_hashes = Vec::with_capacity(strings.saturating_add(1));
         ci_hashes.push(hash_ascii_lower_64(""));
         Self {
             buf: String::with_capacity(bytes),
             offsets,
-            slots,
+            ctrl,
+            slot_ids,
             ci_hashes,
         }
     }
 
     /// Intern an exact string, returning its stable AtomId.
     pub fn intern(&mut self, value: &str) -> AtomId {
-        if self.slots.is_empty() {
+        if self.slot_ids.is_empty() {
             self.fill_slots(table_capacity(self.count()));
         }
         let hash = hash_str(value);
@@ -122,11 +138,12 @@ impl AtomTable {
         self.buf.push_str(value);
         self.offsets.push(self.buf.len() as u32);
         self.ci_hashes.push(hash_ascii_lower_64(value));
-        let len = self.slots.len();
+        let len = self.slot_ids.len();
         if (id as usize + 1) * 10 > len * 7 {
             self.grow_slots(len * 2);
+        } else {
+            Self::place(&mut self.ctrl, &mut self.slot_ids, hash, id + 1);
         }
-        Self::place(&mut self.slots, hash, id + 1);
         AtomId(id)
     }
 
@@ -144,7 +161,7 @@ impl AtomTable {
     /// Look up an already-interned string without mutating the table.
     #[inline]
     pub fn get(&self, value: &str) -> Option<AtomId> {
-        if self.slots.is_empty() {
+        if self.slot_ids.is_empty() {
             return self.scan(value);
         }
         let hash = hash_str(value);
@@ -201,7 +218,8 @@ impl AtomTable {
 
     /// Drop the hash index; get scans linearly and intern rebuilds it lazily.
     pub fn release_lookup(&mut self) {
-        self.slots = Vec::new();
+        self.ctrl = Vec::new();
+        self.slot_ids = Vec::new();
     }
 
     #[inline]
@@ -220,38 +238,69 @@ impl AtomTable {
         self.buf.get(start as usize..end as usize).unwrap_or("")
     }
 
-    fn place(slots: &mut [(u32, u32)], hash: u32, stored: u32) {
-        let Some(mask) = slots.len().checked_sub(1) else {
+    fn empty_slots(cap: usize) -> (Vec<u8>, Vec<u32>) {
+        (vec![0u8; cap + 8], vec![0u32; cap])
+    }
+
+    #[inline(always)]
+    fn load_word(ctrl: &[u8], pos: usize) -> Option<u64> {
+        let bytes: [u8; 8] = ctrl.get(pos..pos + 8)?.try_into().ok()?;
+        Some(u64::from_le_bytes(bytes))
+    }
+
+    fn place(ctrl: &mut [u8], slot_ids: &mut [u32], hash: u32, stored: u32) {
+        let cap = slot_ids.len();
+        let Some(mask) = cap.checked_sub(1) else {
             return;
         };
+        let tag = h2_tag(hash);
         let mut pos = hash as usize & mask;
         loop {
-            let Some(&(_, existing)) = slots.get(pos) else {
+            let Some(word) = Self::load_word(ctrl, pos) else {
                 return;
             };
-            if existing == 0 {
-                if let Some(slot) = slots.get_mut(pos) {
-                    *slot = (hash, stored);
-                }
-                return;
+            let empty = match_byte(word, 0);
+            if empty == 0 {
+                pos = (pos + 8) & mask;
+                continue;
             }
-            pos = (pos + 1) & mask;
+            let lane = (empty.trailing_zeros() >> 3) as usize;
+            let idx = (pos + lane) & mask;
+            if let Some(slot) = slot_ids.get_mut(idx) {
+                *slot = stored;
+            }
+            if let Some(byte) = ctrl.get_mut(idx) {
+                *byte = tag;
+            }
+            if let Some(byte) = ctrl.get_mut(cap + idx) {
+                *byte = tag;
+            }
+            return;
         }
     }
 
     #[inline]
     fn find_stored(&self, hash: u32, value: &str) -> Option<u32> {
-        let mask = self.slots.len().checked_sub(1)?;
+        let mask = self.slot_ids.len().checked_sub(1)?;
+        let tag = h2_tag(hash);
         let mut pos = hash as usize & mask;
         loop {
-            let &(slot_hash, stored) = self.slots.get(pos)?;
-            if stored == 0 {
+            let word = Self::load_word(&self.ctrl, pos)?;
+            let mut hits = match_byte(word, tag);
+            while hits != 0 {
+                let lane = (hits.trailing_zeros() >> 3) as usize;
+                hits &= hits - 1;
+                let Some(&stored) = self.slot_ids.get((pos + lane) & mask) else {
+                    continue;
+                };
+                if stored != 0 && self.entry_eq(stored - 1, value) {
+                    return Some(stored);
+                }
+            }
+            if match_byte(word, 0) != 0 {
                 return None;
             }
-            if slot_hash == hash && self.entry_eq(stored - 1, value) {
-                return Some(stored);
-            }
-            pos = (pos + 1) & mask;
+            pos = (pos + 8) & mask;
         }
     }
 
@@ -271,24 +320,20 @@ impl AtomTable {
     #[cold]
     #[inline(never)]
     fn fill_slots(&mut self, cap: usize) {
-        let mut slots = vec![(0u32, 0u32); cap];
+        let cap = cap.max(8);
+        let (mut ctrl, mut slot_ids) = Self::empty_slots(cap);
         for index in 0..self.count() {
             let hash = hash_str(self.entry(index));
-            Self::place(&mut slots, hash, index as u32 + 1);
+            Self::place(&mut ctrl, &mut slot_ids, hash, index as u32 + 1);
         }
-        self.slots = slots;
+        self.ctrl = ctrl;
+        self.slot_ids = slot_ids;
     }
 
     #[cold]
     #[inline(never)]
     fn grow_slots(&mut self, cap: usize) {
-        let mut slots = vec![(0u32, 0u32); cap];
-        for &(hash, stored) in &self.slots {
-            if stored != 0 {
-                Self::place(&mut slots, hash, stored);
-            }
-        }
-        self.slots = slots;
+        self.fill_slots(cap);
     }
 }
 
@@ -381,16 +426,137 @@ mod tests {
         );
     }
 
+    fn assert_mirror(table: &AtomTable) {
+        let cap = table.slot_ids.len();
+        if cap == 0 {
+            assert!(table.ctrl.is_empty());
+            return;
+        }
+        assert_eq!(table.ctrl.len(), cap + 8);
+        assert_eq!(&table.ctrl[cap..cap + 8], &table.ctrl[..8]);
+    }
+
+    #[test]
+    fn empty_table_has_mirrored_control_bytes() {
+        let table = AtomTable::new();
+        assert_eq!(table.slot_ids.len(), 8);
+        assert_mirror(&table);
+        assert_eq!(table.get(""), Some(AtomId::EMPTY));
+        assert_eq!(table.get("missing"), None);
+        assert_eq!(table.ctrl[..8].iter().filter(|&&b| b != 0).count(), 1);
+        assert!(table.ctrl.iter().all(|&b| b == 0 || b & 0x80 != 0));
+    }
+
+    #[test]
+    fn single_item_is_found_and_mirrored() {
+        let mut table = AtomTable::new();
+        let id = table.intern("div");
+        assert_eq!(table.get("div"), Some(id));
+        assert_eq!(table.intern("div"), id);
+        assert_eq!(table.resolve(id), "div");
+        assert_mirror(&table);
+        assert_eq!(table.get("sp"), None);
+        assert_eq!(table.slot_ids.iter().filter(|&&s| s != 0).count(), 2);
+    }
+
+    #[test]
+    fn probe_wraps_through_mirror_tail() {
+        let mut table = AtomTable::new();
+        let cap = table.slot_ids.len();
+        let tail_start = cap - 2;
+        let mask = cap - 1;
+        let late = (0u32..10_000)
+            .map(|i| format!("late-{i}"))
+            .find(|s| hash_str(s) as usize & mask == tail_start)
+            .expect("tail key");
+        let head = (0u32..10_000)
+            .map(|i| format!("head-{i}"))
+            .find(|s| hash_str(s) as usize & mask == 0)
+            .expect("head key");
+        let late_id = table.intern(&late);
+        let head_id = table.intern(&head);
+        assert_eq!(table.slot_ids.len(), cap);
+        assert_mirror(&table);
+        assert_eq!(table.get(&late), Some(late_id));
+        assert_eq!(table.get(&head), Some(head_id));
+        let head_slot = table
+            .slot_ids
+            .iter()
+            .position(|&s| s == head_id.0 + 1)
+            .expect("head slot");
+        let lane = (head_slot + cap - tail_start) % cap;
+        let word = AtomTable::load_word(&table.ctrl, tail_start).expect("word");
+        let hits = match_byte(word, h2_tag(hash_str(&head)));
+        assert_ne!(hits & (0x80u64 << (lane * 8)), 0);
+    }
+
+    #[test]
+    fn swar_table_grows_past_five_hundred_atoms() {
+        let mut table = AtomTable::new();
+        let mut ids = Vec::new();
+        for i in 0..600 {
+            let text = format!("swar-{i}");
+            let id = table.intern(&text);
+            assert_eq!(table.resolve(id), text);
+            assert_mirror(&table);
+            ids.push((id, text));
+        }
+        assert!(table.slot_ids.len() >= 1024);
+        assert_eq!(table.len(), 601);
+        for (id, text) in &ids {
+            assert_eq!(table.get(text), Some(*id));
+            assert_eq!(table.intern(text), *id);
+        }
+        assert_eq!(table.get("swar-missing"), None);
+    }
+
+    #[test]
+    fn swar_probe_rejects_non_matches() {
+        let mut table = AtomTable::with_capacity(4, 16);
+        let mut ids = Vec::new();
+        for i in 0..40 {
+            ids.push(table.intern(&format!("neg-{i}")));
+        }
+        for (i, id) in ids.iter().enumerate() {
+            assert_eq!(table.get(&format!("neg-{i}")), Some(*id));
+            assert_eq!(table.get(&format!("neg-{i}x")), None);
+            assert_eq!(table.get(&format!("neg-{}", i + 1000)), None);
+        }
+        assert_eq!(table.get_bytes(b"neg-7"), Some(ids[7]));
+        assert_eq!(table.get_bytes(&[0xff, 0xfe]), None);
+        assert_eq!(table.resolve(AtomId(u32::MAX)), "");
+    }
+
+    #[test]
+    fn match_byte_flags_only_present_lanes() {
+        assert_eq!(match_byte(0, 0), 0x8080_8080_8080_8080);
+        assert_eq!(match_byte(0, 0x80), 0);
+        assert_eq!(
+            match_byte(u64::from_le_bytes([0x80; 8]), 0x80),
+            0x8080_8080_8080_8080
+        );
+        let word = u64::from_le_bytes([0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
+        let hits = match_byte(word, 0x33);
+        assert_eq!(hits.trailing_zeros() >> 3, 2);
+        assert_ne!(hits & (0x80u64 << 16), 0);
+        assert_eq!(match_byte(word, 0), 0);
+        assert_eq!(h2_tag(0), 0x80);
+        assert_eq!(h2_tag(u32::MAX), 0xff);
+    }
+
     #[test]
     fn release_lookup_keeps_gets_and_rebuilds_on_intern() {
         let mut table = AtomTable::new();
         let ids: Vec<AtomId> = (0..50).map(|i| table.intern(&format!("k{i}"))).collect();
         table.release_lookup();
-        assert!(table.slots.is_empty());
+        assert!(table.slot_ids.is_empty());
+        assert!(table.ctrl.is_empty());
+        assert_mirror(&table);
         assert_eq!(table.get("k7"), Some(ids[7]));
         assert_eq!(table.get("missing"), None);
         assert_eq!(table.intern("k7"), ids[7]);
-        assert!(!table.slots.is_empty());
+        assert!(!table.slot_ids.is_empty());
+        assert_mirror(&table);
         let fresh = table.intern("fresh");
         assert_eq!(table.resolve(fresh), "fresh");
         assert_eq!(table.get("fresh"), Some(fresh));

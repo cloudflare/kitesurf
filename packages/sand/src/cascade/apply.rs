@@ -638,7 +638,7 @@ fn apply_with_state<'a>(
     }
     let (has_custom_winner, has_early, sorted) = scan_winners(winners);
     if !sorted {
-        winners.sort_by_key(|w| w.key);
+        sort_winners(winners);
     }
     let entries: &[WinnerEntry] = winners;
     let set = WinnerSet { entries, sources };
@@ -664,7 +664,7 @@ fn apply_with_state<'a>(
     }
     let env = state.effective_env(env);
     let mut seen = [0u64; PROPERTY_ID_COUNT.div_ceil(64)];
-    let mut ceilings: CeilingTable<PropertyId> = CeilingTable::new();
+    let mut ceilings: Option<Box<CeilingTable<PropertyId>>> = None;
     for entry in set.entries.iter().rev() {
         if entry.property == PropertyId::Custom || is_early_prop(entry.property) {
             continue;
@@ -679,20 +679,32 @@ fn apply_with_state<'a>(
         if seen.get(slot).is_some_and(|mask| mask & bit != 0) {
             continue;
         }
-        if !ceilings.allows(physical, entry.key.origin_band(), entry.key.layer_key()) {
+        if ceilings
+            .as_deref()
+            .is_some_and(|c| !c.allows(physical, entry.key.origin_band(), entry.key.layer_key()))
+        {
             continue;
         }
-        if decide_main_entry(
-            state,
-            entry,
-            physical,
-            env,
-            limits,
-            pool,
-            scratch,
-            &mut ceilings,
-            set,
-        ) {
+        let applied = if let CompiledValue::Wide(wide) = entry.compiled {
+            note_wide(state, physical, entry.key, wide, &mut ceilings, pool)
+        } else if !matches!(entry.compiled, CompiledValue::Raw | CompiledValue::RawNoVar)
+            && apply_compiled(state, physical, entry.compiled, env, pool)
+        {
+            true
+        } else {
+            decide_main_raw(
+                state,
+                entry,
+                physical,
+                env,
+                limits,
+                pool,
+                scratch,
+                &mut ceilings,
+                set,
+            )
+        };
+        if applied {
             if let Some(mask) = seen.get_mut(slot) {
                 *mask |= bit;
             }
@@ -728,6 +740,28 @@ fn scan_winners(winners: &[WinnerEntry]) -> (bool, bool, bool) {
         }
     }
     (has_custom, has_early, sorted)
+}
+
+const SORT_WINNERS_INLINE_MAX: usize = 24;
+
+fn sort_winners(winners: &mut [WinnerEntry]) {
+    if winners.len() > SORT_WINNERS_INLINE_MAX {
+        sort_winners_large(winners);
+        return;
+    }
+    for i in 1..winners.len() {
+        let mut j = i;
+        while j > 0 && winners[j - 1].key > winners[j].key {
+            winners.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn sort_winners_large(winners: &mut [WinnerEntry]) {
+    winners.sort_by_key(|w| w.key);
 }
 
 fn expand_pending(
@@ -874,14 +908,15 @@ fn note_wide(
     physical: PropertyId,
     key: CascadeKey,
     wide: CssWideKeyword,
-    ceilings: &mut CeilingTable<PropertyId>,
+    ceilings: &mut Option<Box<CeilingTable<PropertyId>>>,
     pool: &StylePool,
 ) -> bool {
     match wide {
         CssWideKeyword::RevertRule => false,
         CssWideKeyword::Revert | CssWideKeyword::RevertLayer => {
             let (band, layer) = rollback_ceiling(key, wide);
-            ceilings.set(physical, band, layer);
+            let table = ceilings.get_or_insert_with(|| Box::new(CeilingTable::new()));
+            table.set(physical, band, layer);
             false
         }
         other => {
@@ -891,8 +926,9 @@ fn note_wide(
     }
 }
 
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn decide_main_entry<'a>(
+fn decide_main_raw<'a>(
     state: &mut ApplyState,
     entry: &WinnerEntry,
     physical: PropertyId,
@@ -900,16 +936,9 @@ fn decide_main_entry<'a>(
     limits: &StyleLimits,
     pool: &mut StylePool,
     scratch: &mut ApplyScratch<'a>,
-    ceilings: &mut CeilingTable<PropertyId>,
+    ceilings: &mut Option<Box<CeilingTable<PropertyId>>>,
     set: WinnerSet<'_, 'a>,
 ) -> bool {
-    if let CompiledValue::Wide(wide) = entry.compiled {
-        return note_wide(state, physical, entry.key, wide, ceilings, pool);
-    }
-    let skip_fast = matches!(entry.compiled, CompiledValue::Raw | CompiledValue::RawNoVar);
-    if !skip_fast && apply_compiled(state, physical, entry.compiled, env, pool) {
-        return true;
-    }
     let Some(decl) = set.sources.decl(*entry) else {
         return false;
     };
@@ -948,7 +977,7 @@ fn decide_early_entry<'a>(
     limits: &StyleLimits,
     pool: &mut StylePool,
     scratch: &mut ApplyScratch<'a>,
-    ceilings: &mut CeilingTable<PropertyId>,
+    ceilings: &mut Option<Box<CeilingTable<PropertyId>>>,
     set: WinnerSet<'_, 'a>,
 ) -> bool {
     if let CompiledValue::Wide(wide) = entry.compiled {
@@ -1845,13 +1874,15 @@ fn apply_early_property<'a>(
     pool: &mut StylePool,
     scratch: &mut ApplyScratch<'a>,
 ) {
-    let mut ceilings: CeilingTable<PropertyId> = CeilingTable::new();
+    let mut ceilings: Option<Box<CeilingTable<PropertyId>>> = None;
     for &raw_idx in early_indices.iter().rev() {
         let Some(entry) = set.entries.get(raw_idx as usize) else {
             continue;
         };
         if entry.property != prop
-            || !ceilings.allows(prop, entry.key.origin_band(), entry.key.layer_key())
+            || ceilings
+                .as_deref()
+                .is_some_and(|c| !c.allows(prop, entry.key.origin_band(), entry.key.layer_key()))
         {
             continue;
         }
@@ -4513,5 +4544,41 @@ mod tests {
                 assert_eq!(longhand_accepts(prop, value, &limits), expected);
             }
         }
+    }
+
+    #[test]
+    fn sort_winners_is_stable_for_small_and_large_slices() {
+        for len in [2usize, 24, 25, 40] {
+            let mut winners: Vec<WinnerEntry> = (0..len as u32)
+                .map(|i| WinnerEntry {
+                    key: CascadeKey::new(Origin::Author, false, 0, 0, Specificity::ZERO, i % 3),
+                    compiled: CompiledValue::Raw,
+                    src: i,
+                    property: PropertyId::Color,
+                })
+                .collect();
+            sort_winners(&mut winners);
+            assert_eq!(winners.len(), len);
+            for pair in winners.windows(2) {
+                assert!(pair[0].key <= pair[1].key);
+                if pair[0].key == pair[1].key {
+                    assert!(pair[0].src < pair[1].src);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn revert_and_revert_layer_use_lazy_ceilings() {
+        let (styles, _, b) = style("div { color: red; color: revert }");
+        assert_eq!(styles.pool.paint(b.paint).color, Rgba8::BLACK);
+        let red = Rgba8::rgba(255, 0, 0, 255);
+        let css = "@layer a { div { color: red; width: 10px } } \
+                   @layer b { div { color: revert-layer; width: revert-layer } }";
+        let (styles, _, b) = style(css);
+        assert_eq!(styles.pool.paint(b.paint).color, red);
+        assert_eq!(b.width, LengthPctAuto::Px(10.0));
+        let (styles, _, b) = style("div { color: blue; color: revert }");
+        assert_eq!(styles.pool.paint(b.paint).color, Rgba8::BLACK);
     }
 }
