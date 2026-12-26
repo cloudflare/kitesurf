@@ -583,3 +583,116 @@ fn monkey_patching_bypasses_new_direct_shortcuts() {
     })()"#;
     assert_eq!(eval(source), "CA|11|AT|22|33|44|55|66");
 }
+
+#[test]
+fn unary_math_shortcuts_match_v8_and_handle_fallbacks() {
+    let source = r#"(() => {
+      const show = (v) => Object.is(v, -0) ? "-0" : String(v);
+      const errName = (fn) => { try { fn(); return "ok"; } catch (e) { return e.name; } };
+      const s = Math.sin;
+      let calls = 0;
+      const box = { valueOf() { calls++; return 0; } };
+      const extra = { valueOf() { throw new Error("extra"); } };
+      const saved = Math.sin;
+      Math.sin = () => 99;
+      const replaced = Math.sin(0);
+      Math.sin = saved;
+      const restored = Math.sin(0);
+      const out = [
+        Math.sin(0), Math.sin(-0), Math.sin(NaN), Math.sin(Infinity), Math.sin(-Infinity), Math.sin(),
+        Math.cos(0), Math.cos(-0), Math.cos(NaN), Math.cos(Infinity), Math.cos(-Infinity), Math.cos(),
+        Math.tan(0), Math.tan(-0), Math.tan(Infinity),
+        Math.asin(0), Math.asin(-0), Math.asin(2),
+        Math.acos(1), Math.acos(2),
+        Math.atan(0), Math.atan(-0),
+        Math.exp(0), Math.exp(-Infinity), Math.exp(Infinity),
+        Math.expm1(0), Math.expm1(-0), Math.expm1(-Infinity),
+        Math.log(1), Math.log(0), Math.log(-1),
+        Math.log1p(0), Math.log1p(-0), Math.log1p(-1),
+        Math.log10(1), Math.log10(100), Math.log10(0),
+        Math.log2(1), Math.log2(8), Math.log2(0),
+        Math.cbrt(0), Math.cbrt(-0), Math.cbrt(8), Math.cbrt(-27),
+        Math.sinh(0), Math.sinh(-0), Math.cosh(0), Math.tanh(0), Math.tanh(-0), Math.tanh(Infinity),
+        Math.asinh(0), Math.asinh(-0), Math.acosh(1), Math.acosh(0), Math.atanh(0), Math.atanh(-0), Math.atanh(1),
+        Math.fround(0), Math.fround(-0), Math.fround(1.5), Math.fround(Infinity), Math.fround(NaN),
+        Math.sign(0), Math.sign(-0), Math.sign(5), Math.sign(-5), Math.sign(NaN), Math.sign(Infinity), Math.sign(-Infinity), Math.sign(),
+        s(-0), Math.sin.call(null, -0), Math.cos.apply(null, [0]), Math.sin(0, extra),
+        Math.cos(box), calls,
+        Math.sin("0"), Math.cos(null), Math.sign(true), Math.sign(false), Math.sin(undefined),
+        errName(() => Math.sin(1n)), errName(() => Math.cos(Symbol())),
+        replaced, restored,
+      ];
+      return out.map(show).join("|");
+    })()"#;
+    assert_eq!(
+        eval(source),
+        "0|-0|NaN|NaN|NaN|NaN|1|1|NaN|NaN|NaN|NaN|0|-0|NaN|0|-0|NaN|0|NaN|0|-0|\
+         1|0|Infinity|0|-0|-1|0|-Infinity|NaN|0|-0|-Infinity|0|2|-Infinity|0|3|-Infinity|\
+         0|-0|2|-3|0|-0|1|0|-0|1|0|-0|0|NaN|0|-0|Infinity|0|-0|1.5|Infinity|NaN|\
+         0|-0|1|-1|NaN|1|-1|NaN|-0|-0|1|0|1|1|0|1|1|0|NaN|TypeError|TypeError|99|0"
+    );
+}
+
+#[test]
+fn unary_math_shortcuts_agree_with_reflect_apply() {
+    let source = r#"(() => {
+      const names = [
+        "acos", "acosh", "asin", "asinh", "atan", "atanh", "cbrt", "cos", "cosh",
+        "exp", "expm1", "fround", "log", "log1p", "log10", "log2", "sin", "sinh",
+        "tan", "tanh", "sign",
+      ];
+      const inputs = [0, -0, 1, -1, 0.5, -0.5, 2, 18, 1000, 1e20, NaN, Infinity, -Infinity];
+      let bad = 0;
+      for (const name of names) {
+        const fn = Math[name];
+        for (const x of inputs) {
+          const ref = Reflect.apply(fn, Math, [x]);
+          if (!Object.is(fn(x), ref)) bad++;
+          if (!Object.is(fn.call(null, x), ref)) bad++;
+        }
+      }
+      for (const x of inputs) {
+        if (!Object.is(Math.sin(x), Reflect.apply(Math.sin, Math, [x]))) bad++;
+        if (!Object.is(Math.cos(x), Reflect.apply(Math.cos, Math, [x]))) bad++;
+      }
+      return bad;
+    })()"#;
+    assert_eq!(eval(source), "0");
+}
+
+#[test]
+fn unary_math_shortcuts_take_no_builtin_call() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            r#"
+            function spin(n) {
+                let sum = 0;
+                for (let i = 0; i < n; i++) {
+                    sum += Math.sin(i) + Math.cos(i) + Math.tan(i);
+                    sum += Math.asin(0.5) + Math.acos(0.5) + Math.atan(i);
+                    sum += Math.exp(0.5) + Math.expm1(0.5);
+                    sum += Math.log(i + 1) + Math.log1p(i) + Math.log10(i + 1) + Math.log2(i + 1);
+                    sum += Math.cbrt(i) + Math.sinh(0.5) + Math.cosh(0.5) + Math.tanh(0.5);
+                    sum += Math.asinh(i) + Math.acosh(i + 1) + Math.atanh(0.5);
+                    sum += Math.fround(i + 0.25) + Math.sign(i - 5);
+                }
+                return sum;
+            }
+            "#,
+        )
+        .expect("setup");
+    engine.eval_script("spin(2)").expect("warm");
+    let before = total(Event::BuiltinCall);
+    let first = engine.eval_script("spin(10)").expect("spin");
+    assert_eq!(total(Event::BuiltinCall) - before, 0);
+    let second = engine.eval_script("spin(10)").expect("spin repeat");
+    assert_eq!(first, second);
+
+    let fb_before = total(Event::BuiltinCall);
+    let fb = engine
+        .eval_script("var calls = 0; Math.sin({ valueOf() { calls++; return 0; } }); calls")
+        .expect("fallback");
+    assert_eq!(fb, "1");
+    assert!(total(Event::BuiltinCall) > fb_before);
+}

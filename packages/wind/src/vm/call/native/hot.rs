@@ -464,6 +464,71 @@ fn run_hot_direct(vm: &mut Vm, window: usize, argc: u8, sc: u32) -> HotOutcome {
     }
 }
 
+#[cfg(not(feature = "local-math-cold"))]
+#[inline(always)]
+fn math_unary_host(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    index: usize,
+    first: Value,
+    site_bits: u64,
+) -> u64 {
+    let resume_pc = (site_bits >> 32) as u32;
+    let Some(frame) = vm.frames.last_mut() else {
+        return Value::EMPTY.to_bits();
+    };
+    frame.set_pc(resume_pc);
+    let Some(name) = crate::builtins::math::unary_name(index) else {
+        return Value::EMPTY.to_bits();
+    };
+    let Some(result) = host.host_call_builtin(vm, "Math", name, Value::UNDEFINED, &[first]) else {
+        return Value::EMPTY.to_bits();
+    };
+    match result {
+        Ok(value) => value.to_bits(),
+        Err(error) => {
+            let instr_pc = resume_pc.wrapping_sub(u32::from((site_bits >> 16) as u8));
+            Packed::from_call(super::super::fail_call(vm, instr_pc, error)).to_bits()
+        }
+    }
+}
+
+/// Dispatches unary `Math` shortcuts `MATH_ACOS..=MATH_SIGN` for numeric first arguments.
+/// Keeps non-leaf math and host calls out of `call_leaf_slot` so leaf shortcuts stay spill-free.
+#[inline(never)]
+fn math_unary_hot(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, site_bits: u64, win_sc: u64) -> u64 {
+    let window = win_sc as u32 as usize;
+    let sc = (win_sc >> 32) as u32;
+    let argc = (site_bits >> 8) as u8;
+    let Some(first) = read_arg1(vm, window, argc) else {
+        return Value::EMPTY.to_bits();
+    };
+    let Some(exact) = first.as_f64() else {
+        return Value::EMPTY.to_bits();
+    };
+    if sc == Shortcut::MATH_FROUND.0 {
+        return number(math_ops::fround(exact)).to_bits();
+    }
+    if sc == Shortcut::MATH_SIGN.0 {
+        return number(math_ops::sign(exact)).to_bits();
+    }
+    let index = (sc - Shortcut::MATH_ACOS.0) as usize;
+    #[cfg(feature = "local-math-cold")]
+    {
+        let _ = (host, site_bits);
+        let out = match Shortcut(sc) {
+            Shortcut::MATH_SIN => math_ops::sin(exact),
+            Shortcut::MATH_COS => math_ops::cos(exact),
+            _ => crate::builtins::math::eval_unary_local(index, exact),
+        };
+        number(out).to_bits()
+    }
+    #[cfg(not(feature = "local-math-cold"))]
+    {
+        math_unary_host(vm, host, index, first, site_bits)
+    }
+}
+
 /// Handles the hottest non-leaf shortcuts directly before `read_operands_fast`.
 /// Returns `Rest` to stay one-hop in `call_known_slot` for all remaining shortcuts.
 #[inline(always)]
@@ -486,6 +551,14 @@ pub(in crate::vm::call) fn run_hot(
     let argc = (site_bits >> 8) as u8;
     if sc & SHORTCUT_DIRECT != 0 {
         return run_hot_direct(vm, window, argc, sc);
+    }
+    if sc.wrapping_sub(Shortcut::MATH_ACOS.0) <= (Shortcut::MATH_SIGN.0 - Shortcut::MATH_ACOS.0) {
+        let bits = math_unary_hot(vm, host, site_bits, win_sc);
+        return if bits != Value::EMPTY.to_bits() {
+            HotOutcome::Done(Packed::from_bits(bits))
+        } else {
+            HotOutcome::Fallback
+        };
     }
     match Shortcut(sc) {
         Shortcut::FORWARD => match call_forward_hot(vm, callee, window, argc) {
