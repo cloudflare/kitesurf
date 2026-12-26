@@ -3408,6 +3408,9 @@ fn apply_extras(
     use PropertyId::*;
     match prop {
         Content => {
+            if !parse::is_valid_content(v, ctx, limits) {
+                return false;
+            }
             let atom = pool.intern_atom(v.trim_ascii());
             s.rare_mut(pool).content = atom;
             true

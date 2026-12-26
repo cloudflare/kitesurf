@@ -29,7 +29,41 @@ macro_rules! map_enum {
     };
 }
 
-map_enum!(map_display, sc::DisplayMode => ws::DisplayMode { None, Contents, Block, Inline, InlineBlock, Flex, InlineFlex, Grid, InlineGrid, Table, InlineTable, TableRowGroup, TableHeaderGroup, TableFooterGroup, TableRow, TableCell, TableColumn, TableColumnGroup, TableCaption, ListItem, FlowRoot, Ruby, BlockRuby, RubyBase, RubyBaseContainer, RubyText, RubyTextContainer });
+fn map_display(v: sc::DisplayMode) -> ws::DisplayMode {
+    use sc::DisplayMode as S;
+    use ws::DisplayMode as W;
+    match v {
+        S::None => W::None,
+        S::Contents => W::Contents,
+        S::Block => W::Block,
+        S::Inline => W::Inline,
+        S::InlineBlock => W::InlineBlock,
+        S::Flex => W::Flex,
+        S::InlineFlex => W::InlineFlex,
+        S::Grid => W::Grid,
+        S::InlineGrid => W::InlineGrid,
+        S::Table => W::Table,
+        S::InlineTable => W::InlineTable,
+        S::TableRowGroup => W::TableRowGroup,
+        S::TableHeaderGroup => W::TableHeaderGroup,
+        S::TableFooterGroup => W::TableFooterGroup,
+        S::TableRow => W::TableRow,
+        S::TableCell => W::TableCell,
+        S::TableColumn => W::TableColumn,
+        S::TableColumnGroup => W::TableColumnGroup,
+        S::TableCaption => W::TableCaption,
+        S::ListItem | S::FlowRootListItem | S::InlineListItem | S::InlineFlowRootListItem => {
+            W::ListItem
+        }
+        S::FlowRoot => W::FlowRoot,
+        S::Ruby => W::Ruby,
+        S::BlockRuby => W::BlockRuby,
+        S::RubyBase => W::RubyBase,
+        S::RubyBaseContainer => W::RubyBaseContainer,
+        S::RubyText => W::RubyText,
+        S::RubyTextContainer => W::RubyTextContainer,
+    }
+}
 map_enum!(map_position, sc::PositionKind => ws::PositionKind { Static, Relative, Absolute, Fixed, Sticky });
 map_enum!(map_float, sc::FloatSide => ws::FloatSide { None, Left, Right });
 map_enum!(map_clear, sc::ClearSide => ws::ClearSide { None, Left, Right, Both });

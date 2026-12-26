@@ -642,25 +642,80 @@ fn expand_border_side(
 
 #[cold]
 #[inline(never)]
+fn parse_bg_layer<'a>(
+    layer: &'a str,
+    allow_color: bool,
+    limits: &StyleLimits,
+) -> Option<(Option<&'a str>, &'a str)> {
+    let ltoks = crate::computed::shapes::split_tokens(
+        layer,
+        crate::computed::shapes::Sep::Whitespace,
+        limits,
+        false,
+    )?;
+    if ltoks.is_empty() {
+        return None;
+    }
+    let (mut color, mut image, mut prev_pos) = (None, None, false);
+    for (i, &tok) in ltoks.iter().enumerate() {
+        if tok == "/" {
+            if !prev_pos || i + 1 >= ltoks.len() {
+                return None;
+            }
+            prev_pos = false;
+            continue;
+        }
+        let is_col = longhand_accepts(BackgroundColor, tok, limits);
+        if is_col {
+            if !allow_color || color.replace(tok).is_some() {
+                return None;
+            }
+            prev_pos = false;
+        } else if longhand_accepts(BackgroundImage, tok, limits) {
+            if image.replace(tok).is_some() {
+                return None;
+            }
+            prev_pos = false;
+        } else {
+            prev_pos = tok.ends_with("px")
+                || tok.ends_with('%')
+                || tok.ends_with("em")
+                || tok == "0"
+                || keyword_in(tok, &["left", "right", "top", "bottom", "center"]);
+        }
+    }
+    Some((color, image.unwrap_or("none")))
+}
+
 fn expand_background(
     tokens: &[&str],
     limits: &StyleLimits,
     out: &mut Vec<ExpandedDecl>,
 ) -> Option<()> {
-    let color = tokens
-        .iter()
-        .find(|t| longhand_accepts(BackgroundColor, t, limits))
-        .copied();
-    let image = tokens
-        .iter()
-        .find(|t| {
-            longhand_accepts(BackgroundImage, t, limits)
-                && !longhand_accepts(BackgroundColor, t, limits)
-        })
-        .copied();
+    let joined = tokens.join(" ");
+    let layers = crate::computed::shapes::split_tokens(
+        &joined,
+        crate::computed::shapes::Sep::Comma,
+        limits,
+        false,
+    )?;
+    if layers.is_empty() {
+        return None;
+    }
+    let mut final_color = None;
+    let mut images = Vec::with_capacity(layers.len());
+    for (idx, layer) in layers.iter().enumerate() {
+        let is_last = idx + 1 == layers.len();
+        let (color, image) = parse_bg_layer(layer, is_last, limits)?;
+        if is_last {
+            final_color = color;
+        }
+        images.push(image);
+    }
+    let image_val = images.join(", ");
     out.extend([
-        decl(BackgroundColor, color.unwrap_or("initial")),
-        decl(BackgroundImage, image.unwrap_or("none")),
+        decl(BackgroundColor, final_color.unwrap_or("initial")),
+        decl(BackgroundImage, &image_val),
     ]);
     Some(())
 }

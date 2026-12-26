@@ -87,26 +87,11 @@ enum_parser!(
         RubyTextContainer,
     ]
 );
-const DISPLAY_ALIASES: &[(&str, DisplayMode)] = &[
-    ("inline math", DisplayMode::InlineBlock),
-    ("inline flow-root", DisplayMode::InlineBlock),
-    ("block math", DisplayMode::Block),
-    ("block flow", DisplayMode::Block),
-    ("inline flow", DisplayMode::Inline),
-    ("block flow-root", DisplayMode::FlowRoot),
-    ("block flex", DisplayMode::Flex),
-    ("inline flex", DisplayMode::InlineFlex),
-    ("block grid", DisplayMode::Grid),
-    ("inline grid", DisplayMode::InlineGrid),
-    ("block table", DisplayMode::Table),
-    ("inline table", DisplayMode::InlineTable),
-    ("list-item block", DisplayMode::ListItem),
-    ("block list-item", DisplayMode::ListItem),
-];
-
 fn parse_display_single(trimmed: &str) -> Option<(DisplayMode, bool)> {
     let alias = if trimmed.eq_ignore_ascii_case("math") {
         Some((DisplayMode::InlineBlock, false))
+    } else if trimmed.eq_ignore_ascii_case("flow") {
+        Some((DisplayMode::Block, false))
     } else if trimmed.eq_ignore_ascii_case("-webkit-box") {
         Some((DisplayMode::Flex, true))
     } else if trimmed.eq_ignore_ascii_case("-webkit-flex") {
@@ -121,16 +106,215 @@ fn parse_display_single(trimmed: &str) -> Option<(DisplayMode, bool)> {
     alias.or_else(|| parse_display_keyword(trimmed).map(|mode| (mode, false)))
 }
 
+fn parse_display_multi(trimmed: &str) -> Option<DisplayMode> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Out {
+        Block,
+        Inline,
+    }
+    #[derive(Clone, Copy, PartialEq)]
+    enum In {
+        Flow,
+        FlowRoot,
+        Table,
+        Flex,
+        Grid,
+        Ruby,
+        Math,
+    }
+
+    let (mut out, mut inside, mut list_item, mut count) = (None, None, false, 0u8);
+    for word in trimmed.split_ascii_whitespace() {
+        count += 1;
+        if count > 3 {
+            return None;
+        }
+        if word.eq_ignore_ascii_case("block") {
+            if out.replace(Out::Block).is_some() {
+                return None;
+            }
+        } else if word.eq_ignore_ascii_case("inline") {
+            if out.replace(Out::Inline).is_some() {
+                return None;
+            }
+        } else if word.eq_ignore_ascii_case("list-item") {
+            if list_item {
+                return None;
+            }
+            list_item = true;
+        } else {
+            let kind = if word.eq_ignore_ascii_case("flow") {
+                In::Flow
+            } else if word.eq_ignore_ascii_case("flow-root") {
+                In::FlowRoot
+            } else if word.eq_ignore_ascii_case("table") {
+                In::Table
+            } else if word.eq_ignore_ascii_case("flex") {
+                In::Flex
+            } else if word.eq_ignore_ascii_case("grid") {
+                In::Grid
+            } else if word.eq_ignore_ascii_case("ruby") {
+                In::Ruby
+            } else if word.eq_ignore_ascii_case("math") {
+                In::Math
+            } else {
+                return None;
+            };
+            if inside.replace(kind).is_some() {
+                return None;
+            }
+        }
+    }
+    let o = out.unwrap_or(Out::Block);
+    let i = inside.unwrap_or(In::Flow);
+    if list_item {
+        return match (o, i) {
+            (Out::Block, In::Flow) => Some(DisplayMode::ListItem),
+            (Out::Block, In::FlowRoot) => Some(DisplayMode::FlowRootListItem),
+            (Out::Inline, In::Flow) => Some(DisplayMode::InlineListItem),
+            (Out::Inline, In::FlowRoot) => Some(DisplayMode::InlineFlowRootListItem),
+            _ => None,
+        };
+    }
+    Some(match (o, i) {
+        (Out::Block, In::Flow | In::Math) => DisplayMode::Block,
+        (Out::Block, In::FlowRoot) => DisplayMode::FlowRoot,
+        (Out::Block, In::Flex) => DisplayMode::Flex,
+        (Out::Block, In::Grid) => DisplayMode::Grid,
+        (Out::Block, In::Table) => DisplayMode::Table,
+        (Out::Block, In::Ruby) => DisplayMode::BlockRuby,
+        (Out::Inline, In::Flow) => DisplayMode::Inline,
+        (Out::Inline, In::FlowRoot | In::Math) => DisplayMode::InlineBlock,
+        (Out::Inline, In::Flex) => DisplayMode::InlineFlex,
+        (Out::Inline, In::Grid) => DisplayMode::InlineGrid,
+        (Out::Inline, In::Table) => DisplayMode::InlineTable,
+        (Out::Inline, In::Ruby) => DisplayMode::Ruby,
+    })
+}
+
 pub(super) fn parse_display(v: &str) -> Option<(DisplayMode, bool)> {
     let trimmed = v.trim_ascii();
     if !trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
         return parse_display_single(trimmed);
     }
-    DISPLAY_ALIASES
-        .iter()
-        .find(|(name, _)| eq_words_ci(name, trimmed))
-        .map(|(_, mode)| (*mode, false))
-        .or_else(|| parse_display_keyword(trimmed).map(|mode| (mode, false)))
+    parse_display_multi(trimmed).map(|mode| (mode, false))
+}
+
+fn is_quoted_css_string(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 2 || (b[0] != b'"' && b[0] != b'\'') || b[b.len() - 1] != b[0] {
+        return false;
+    }
+    let quote = b[0];
+    let mut i = 1;
+    while i + 1 < b.len() {
+        if b[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if b[i] == quote {
+            return false;
+        }
+        i += 1;
+    }
+    i + 1 == b.len()
+}
+
+fn is_valid_counter_ident(s: &str) -> bool {
+    let t = s.trim_ascii();
+    !t.is_empty()
+        && !t.eq_ignore_ascii_case("none")
+        && !t.eq_ignore_ascii_case("initial")
+        && !t.eq_ignore_ascii_case("inherit")
+        && !t.eq_ignore_ascii_case("unset")
+        && !t.eq_ignore_ascii_case("revert")
+        && !t.eq_ignore_ascii_case("revert-layer")
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b >= 0x80)
+        && !t.as_bytes()[0].is_ascii_digit()
+}
+
+fn is_valid_counter_fn(tok: &str, multi: bool, limits: &StyleLimits) -> bool {
+    let open = tok.find('(');
+    let (Some(i), true) = (open, tok.ends_with(')')) else {
+        return false;
+    };
+    let inner = tok[i + 1..tok.len() - 1].trim_ascii();
+    let Some(parts) = crate::computed::shapes::split_tokens(
+        inner,
+        crate::computed::shapes::Sep::Comma,
+        limits,
+        false,
+    ) else {
+        return false;
+    };
+    if multi {
+        if !(2..=3).contains(&parts.len()) {
+            return false;
+        }
+        is_valid_counter_ident(parts[0])
+            && is_quoted_css_string(parts[1].trim_ascii())
+            && parts.get(2).is_none_or(|st| is_valid_counter_ident(st))
+    } else {
+        if !(1..=2).contains(&parts.len()) {
+            return false;
+        }
+        is_valid_counter_ident(parts[0]) && parts.get(1).is_none_or(|st| is_valid_counter_ident(st))
+    }
+}
+
+pub(super) fn is_valid_content(v: &str, ctx: &EvalContext, limits: &StyleLimits) -> bool {
+    let trimmed = v.trim_ascii();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.eq_ignore_ascii_case("normal") || trimmed.eq_ignore_ascii_case("none") {
+        return true;
+    }
+    let Some(tokens) = crate::computed::shapes::split_tokens(
+        trimmed,
+        crate::computed::shapes::Sep::Whitespace,
+        limits,
+        false,
+    ) else {
+        return false;
+    };
+    let (mut before, mut after, mut seen_slash) = (0usize, 0usize, false);
+    for tok in tokens {
+        if tok == "/" {
+            if seen_slash || before == 0 {
+                return false;
+            }
+            seen_slash = true;
+            continue;
+        }
+        if seen_slash {
+            if !is_quoted_css_string(tok) {
+                return false;
+            }
+            after += 1;
+            continue;
+        }
+        let ok = is_quoted_css_string(tok)
+            || tok.eq_ignore_ascii_case("open-quote")
+            || tok.eq_ignore_ascii_case("close-quote")
+            || tok.eq_ignore_ascii_case("no-open-quote")
+            || tok.eq_ignore_ascii_case("no-close-quote")
+            || (tok.len() > 8
+                && tok[..8].eq_ignore_ascii_case("counter(")
+                && is_valid_counter_fn(tok, false, limits))
+            || (tok.len() > 9
+                && tok[..9].eq_ignore_ascii_case("counters(")
+                && is_valid_counter_fn(tok, true, limits))
+            || (!tok.eq_ignore_ascii_case("none")
+                && crate::computed::bg_filters::parse_background_images(tok, ctx, false, limits)
+                    .is_some_and(|v| v.len() == 1));
+        if !ok {
+            return false;
+        }
+        before += 1;
+    }
+    before > 0 && (!seen_slash || after > 0)
 }
 enum_parser!(
     parse_position,

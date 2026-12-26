@@ -147,7 +147,9 @@ fn compare_element(
     let wr = w.rare.as_deref().unwrap_or(&default_rare);
     let (b, r, pt) = (s.0, s.1, s.2);
 
-    dbg(c, "display", p, &w.display, &b.display);
+    let exp_disp = crate::coverage::stylo_property_value(cv, "display").unwrap_or_default();
+    let act_disp = s.5.serialize_property(sid, "display").unwrap_or_default();
+    txt(c, "display", p, &exp_disp, &act_disp);
     dbg(c, "position", p, &w.position, &b.position);
     dbg(c, "float", p, &w.float, &b.float);
     dbg(c, "clear", p, &w.clear, &b.clear);
