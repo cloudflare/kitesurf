@@ -1084,6 +1084,117 @@ fn quick_parity(ctx: &LayoutCtx<'_>, fragment: FragmentId, lines: Lines, border_
     let _ = node_id;
 }
 
+#[cold]
+#[inline(never)]
+fn prepare_first_line(
+    ctx: &mut LayoutCtx<'_>,
+    box_id: BoxId,
+    root_style_id: StyleId,
+    style: &BoxStyle,
+    child_space: &ConstraintSpace,
+    source: &super::first_line::FirstLineSource,
+    s: &mut InlineScratch,
+    inline: f32,
+    mode: WritingMode,
+    direction: Direction,
+    root_plaintext: bool,
+    relative_block: Option<f32>,
+    strut_quirks: bool,
+) {
+    let pseudo_style = s.push_dom_style(ctx.boxes, extract_box_style(&source.style));
+    let base_line = FirstLineRun::new(
+        source.origin,
+        source.target,
+        source.style.clone(),
+        pseudo_style,
+        source.pseudo_box,
+        root_style_id,
+    );
+    s.first_line = Some(base_line.measuring(inline));
+    collect(ctx, box_id, child_space, relative_block, s);
+    shape_items(ctx, s, false, Some(inline), root_plaintext, direction == Direction::Rtl);
+    for idx in 0..s.items.len() {
+        match s.items[idx] {
+            Item::Pending(id, owner, base, bidi_offset, (offset_x, offset_y)) => {
+                let mut atom = Atomic {
+                    span_owner: owner,
+                    base,
+                    bidi_offset,
+                    level: bidi_level_at(&s.para_bidi, bidi_offset),
+                    ..atomic_dimensions(ctx, id, child_space, mode, false)
+                };
+                atom.offset_x += offset_x;
+                atom.offset_y += offset_y;
+                s.items[idx] = Item::Atomic(atom);
+            }
+            Item::PendingFloat(id, offset_x, offset_y) => {
+                let mut atom = atomic_dimensions(ctx, id, child_space, mode, false);
+                atom.offset_x += offset_x;
+                atom.offset_y += offset_y;
+                let float_style = ctx.boxes.style(id).unwrap_or(style);
+                let size = LogicalSize { inline: atom.inline, block: atom.block };
+                let margin = LogicalEdges {
+                    inline_start: atom.margin_start,
+                    inline_end: atom.margin_end,
+                    block_start: atom.margin_before,
+                    block_end: atom.margin_after,
+                };
+                s.items[idx] = Item::Float(u32::try_from(s.floats.len()).unwrap_or(u32::MAX));
+                s.floats.push(LineFloat::new(size, margin, float_style, direction));
+                s.float_atoms.push(atom);
+            }
+            _ => {}
+        }
+    }
+    let indent = first_line_indent(ctx.boxes, box_id, style, Some(inline));
+    let strut_height = strut_line_height(style, &ctx.text.fonts);
+    let mut measuring_exclusions = ExclusionSpace::new();
+    make_plans(
+        PlanInput {
+            items: &s.items,
+            parts_pool: &s.parts_pool,
+            fonts: &ctx.text.fonts,
+            style,
+            inline,
+            block_origin: 0.0,
+            exclusion_inline_origin: 0.0,
+            indent,
+            strut_height,
+            first_line_style: None,
+            wrap: style.white_space.allows_wrap(),
+            quirks: strut_quirks,
+            para_base: &s.para_base,
+            annotation_space: 0.0,
+            track_ruby: false,
+            holds_annotations: false,
+            line_ends: &[],
+            trim_start: false,
+        },
+        &mut s.alignment,
+        &mut s.floats,
+        &mut measuring_exclusions,
+        &mut s.plans,
+    );
+    let cutoff = s
+        .plans
+        .iter()
+        .find(|plan| plan.visible && !plan.hidden)
+        .map_or(0, |plan| first_line_cutoff(s, plan.start, plan.end));
+    let cutoff = if cutoff > 0 && cutoff < s.collapsed_buf.len() as u32 {
+        cutoff
+    } else {
+        u32::MAX
+    };
+    s.clear_for_pass();
+    let pseudo_style = s.push_dom_style(ctx.boxes, extract_box_style(&source.style));
+    s.first_line = Some(FirstLineRun {
+        pseudo_style,
+        cutoff,
+        ..base_line
+    });
+    collect(ctx, box_id, child_space, relative_block, s);
+    shape_items(ctx, s, false, Some(inline), root_plaintext, direction == Direction::Rtl);
+}
 /// Lay out an inline formatting context into line fragments.
 #[cfg_attr(hotpath_wasm, hotpath::measure)]
 pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintSpace, exclusions: &mut ExclusionSpace) -> FragmentId {
@@ -1258,101 +1369,10 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     // An anonymous block is no containing block: percentages look through it.
     let relative_block = if root.kind == BoxKind::AnonymousBlock { space.pct_block } else { definite_block };
     if let Some(source) = ctx.first_line_sources.get(&box_id).cloned() {
-        let pseudo_style = s.push_dom_style(ctx.boxes, extract_box_style(&source.style));
-        let base_line = FirstLineRun::new(
-            source.origin,
-            source.target,
-            source.style.clone(),
-            pseudo_style,
-            source.pseudo_box,
-            root.style_id,
+        prepare_first_line(
+            ctx, box_id, root.style_id, style, &child_space, &source, &mut s, inline, mode, direction,
+            root_plaintext, relative_block, strut_quirks,
         );
-        s.first_line = Some(base_line.measuring(inline));
-        collect(ctx, box_id, &child_space, relative_block, &mut s);
-        shape_items(ctx, &mut s, false, Some(inline), root_plaintext, direction == Direction::Rtl);
-        for idx in 0..s.items.len() {
-            match s.items[idx] {
-                Item::Pending(id, owner, base, bidi_offset, (offset_x, offset_y)) => {
-                    let mut atom = Atomic {
-                        span_owner: owner,
-                        base,
-                        bidi_offset,
-                        level: bidi_level_at(&s.para_bidi, bidi_offset),
-                        ..atomic_dimensions(ctx, id, &child_space, mode, false)
-                    };
-                    atom.offset_x += offset_x;
-                    atom.offset_y += offset_y;
-                    s.items[idx] = Item::Atomic(atom);
-                }
-                Item::PendingFloat(id, offset_x, offset_y) => {
-                    let mut atom = atomic_dimensions(ctx, id, &child_space, mode, false);
-                    atom.offset_x += offset_x;
-                    atom.offset_y += offset_y;
-                    let float_style = ctx.boxes.style(id).unwrap_or(style);
-                    let size = LogicalSize { inline: atom.inline, block: atom.block };
-                    let margin = LogicalEdges {
-                        inline_start: atom.margin_start,
-                        inline_end: atom.margin_end,
-                        block_start: atom.margin_before,
-                        block_end: atom.margin_after,
-                    };
-                    s.items[idx] = Item::Float(
-                        u32::try_from(s.floats.len()).unwrap_or(u32::MAX),
-                    );
-                    s.floats.push(LineFloat::new(size, margin, float_style, direction));
-                    s.float_atoms.push(atom);
-                }
-                _ => {}
-            }
-        }
-        let indent = first_line_indent(ctx.boxes, box_id, style, Some(inline));
-        let strut_height = strut_line_height(style, &ctx.text.fonts);
-        let mut measuring_exclusions = ExclusionSpace::new();
-        make_plans(
-            PlanInput {
-                items: &s.items,
-                parts_pool: &s.parts_pool,
-                fonts: &ctx.text.fonts,
-                style,
-                inline,
-                block_origin: 0.0,
-                exclusion_inline_origin: 0.0,
-                indent,
-                strut_height,
-                first_line_style: None,
-                wrap: style.white_space.allows_wrap(),
-                quirks: strut_quirks,
-                para_base: &s.para_base,
-                annotation_space: 0.0,
-                track_ruby: false,
-                holds_annotations: false,
-                line_ends: &[],
-                trim_start: false,
-            },
-            &mut s.alignment,
-            &mut s.floats,
-            &mut measuring_exclusions,
-            &mut s.plans,
-        );
-        let cutoff = s
-            .plans
-            .iter()
-            .find(|plan| plan.visible && !plan.hidden)
-            .map_or(0, |plan| first_line_cutoff(&s, plan.start, plan.end));
-        let cutoff = if cutoff > 0 && cutoff < s.collapsed_buf.len() as u32 {
-            cutoff
-        } else {
-            u32::MAX
-        };
-        s.clear_for_pass();
-        let pseudo_style = s.push_dom_style(ctx.boxes, extract_box_style(&source.style));
-        s.first_line = Some(FirstLineRun {
-            pseudo_style,
-            cutoff,
-            ..base_line
-        });
-        collect(ctx, box_id, &child_space, relative_block, &mut s);
-        shape_items(ctx, &mut s, false, Some(inline), root_plaintext, direction == Direction::Rtl);
     } else {
         let key = ContentKey { mode, quirks: child_space.quirks_mode, plaintext: root_plaintext, base_rtl: direction == Direction::Rtl, central_baseline: s.central_baseline, ruby_keeps_space: child_space.ruby_keeps_space, ruby_ends_line: child_space.ruby_ends_line, basis: inline.max(0.0), relative_block, available: Some(inline) };
         prepare(ctx, box_id, &child_space, key, &mut s);
@@ -2728,7 +2748,7 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
             Raw::Text(text) => {
                 let style_index = text.style_id.0 as usize;
                 let fallback = if style_index >= boxes.style_count() {
-                    Some(s.dom_styles[style_index - boxes.style_count()].clone())
+                    s.dom_styles.get(style_index - boxes.style_count()).cloned()
                 } else {
                     None
                 };
@@ -3310,7 +3330,7 @@ fn shape_text(
     let source_offset = s.source_offset(text.start);
     let mut metrics_memo: FontMetricsMemo = None;
     let InlineScratch { collapsed_buf, bidi, para_bidi, breaks, parts_pool, shaped, items, dom_styles, size_use, breakable, .. } = s;
-    let source = &collapsed_buf[source_start..source_end];
+    let source = collapsed_buf.get(source_start..source_end).unwrap_or("");
     clip_bidi_runs(para_bidi.as_slice(), source_start, source_end, bidi);
     let joins = if before.is_some() || next.is_some() {
         let next = next.map(|(item, language)| (item, style_by_id(boxes, dom_styles.as_slice(), item.style_id), language));
@@ -3338,7 +3358,10 @@ fn shape_text(
     let last_break_index = breaks.len() - 1;
     let mut start = 0usize;
     let mut bidi_idx = 0usize;
-    let single_level = if bidi.len() == 1 { Some(bidi[0].level) } else { None };
+    let single_level = match bidi.as_slice() {
+        [only] => Some(only.level),
+        _ => None,
+    };
     let base_level = if style.direction == Direction::Rtl { 1u8 } else { 0u8 };
     for (br_idx, br) in breaks.iter().copied().enumerate() {
         let is_sentinel = br_idx == last_break_index;
@@ -3348,14 +3371,15 @@ fn shape_text(
             style.white_space.allows_wrap() && !br.mandatory && !br.soft_hyphen
         };
         let end = usize::try_from(br.byte_offset).unwrap_or(source.len());
-        if end < start || end > source.len() { continue; }
+        if end < start { continue; }
+        let Some(head) = source.get(..end) else { continue };
         let mut visible_end = end;
         if br.mandatory {
-            visible_end = source[..end].char_indices().next_back().map_or(end, |(offset, _)| offset);
+            visible_end = head.char_indices().next_back().map_or(end, |(offset, _)| offset);
         }
         let soft_hyphen = br.soft_hyphen
             && visible_end >= 2
-            && &source.as_bytes()[visible_end - 2..visible_end] == b"\xC2\xAD";
+            && head.as_bytes().get(visible_end - 2..visible_end) == Some(&b"\xC2\xAD"[..]);
         if soft_hyphen {
             visible_end -= 2;
         }
@@ -3363,7 +3387,7 @@ fn shape_text(
             || (style.white_space.allows_wrap()
                 && (style.white_space != WhiteSpaceMode::BreakSpaces || !advance_only))
         {
-            trim_end_ws_len(&source[..visible_end])
+            trim_end_ws_len(head.get(..visible_end).unwrap_or(head))
         } else {
             visible_end
         };
@@ -3410,12 +3434,12 @@ fn shape_text(
                 shape_range_with_bidi(&mut input, start, visible_end);
             }
         } else {
-            while bidi_idx < bidi.len() && usize::try_from(bidi[bidi_idx].end).unwrap_or(source.len()) <= start {
+            while let Some(run) = bidi.get(bidi_idx) {
+                if usize::try_from(run.end).unwrap_or(source.len()) > start { break; }
                 bidi_idx += 1;
             }
             let mut cur = bidi_idx;
-            while cur < bidi.len() {
-                let run = bidi[cur];
+            while let Some(&run) = bidi.get(cur) {
                 let run_start = usize::try_from(run.start).unwrap_or(0);
                 if run_start >= visible_end { break; }
                 let a = run_start.max(start);
@@ -3427,8 +3451,10 @@ fn shape_text(
                 cur += 1;
             }
         }
-        let segment_chars = source[start..visible_end].chars().count();
-        let total_advance: f32 = parts_pool[part_start as usize..].iter().map(|part| part.run.advance).sum();
+        let mut segment = head.get(start..visible_end).unwrap_or("");
+        let segment_chars = segment.chars().count();
+        let produced = parts_pool.get(part_start as usize..).unwrap_or(&[]);
+        let total_advance: f32 = produced.iter().map(|part| part.run.advance).sum();
         // A collapsible space at the end of a line takes no advance, so the word before it is
         // measured without that space.
         let word_end = trim.max(start);
@@ -3442,19 +3468,19 @@ fn shape_text(
             size_use.widest_word = size_use.widest_word.max(word_advance + open_inset);
             size_use.split |= split_overflow;
             if style.overflow_wrap == OverflowWrap::Anywhere && !split_overflow && style.white_space.allows_wrap() {
-                let clusters = Clusters::of(&parts_pool[part_start as usize..], &shaped.glyphs);
+                let clusters = Clusters::of(produced, &shaped.glyphs);
                 breakable.push((u32::try_from(items.len()).unwrap_or(u32::MAX), clusters));
             }
         }
         if split_overflow
             && segment_chars > 1
-            && !source[start..visible_end].chars().all(char::is_whitespace)
+            && !segment.chars().all(char::is_whitespace)
         {
-            let mut pieces = WordPieces::new(if advance_only { Vec::new() } else { parts_pool[part_start as usize..].to_vec() });
+            let mut pieces = WordPieces::new(if advance_only { Vec::new() } else { produced.to_vec() });
             parts_pool.truncate(part_start as usize);
             shaped.runs.truncate(shaped_runs_mark);
             let mut run_idx = 0usize;
-            let boundaries = grapheme_boundaries(&source[start..word_end]);
+            let boundaries = grapheme_boundaries(head.get(start..word_end).unwrap_or(""));
             let last_piece = boundaries.len().saturating_sub(2);
             for (piece_index, window) in boundaries.windows(2).enumerate() {
                 let char_start = start + window[0] as usize;
@@ -3479,7 +3505,8 @@ fn shape_text(
                     piece_trailing = pieces.push(piece, &shaped.glyphs, parts_pool);
                 }
                 let piece_len = u16::try_from(parts_pool.len().saturating_sub(piece_start as usize)).unwrap_or(u16::MAX);
-                let visible = content(&source[char_start..char_end], style.white_space);
+                let piece_text = head.get(char_start..char_end).unwrap_or("");
+                let visible = content(piece_text, style.white_space);
                 let breaks_after_word = !br.mandatory && (!is_sentinel || boundary_break);
                 items.push(Item::Text(TextAtom {
                     part_start: piece_start,
@@ -3487,7 +3514,7 @@ fn shape_text(
                     trailing_width: if attach_trailing && hangs && style.white_space != WhiteSpaceMode::BreakSpaces { piece_trailing } else { 0.0 },
                     trailing_space: if attach_trailing { piece_trailing } else { 0.0 },
                     kept_space: if attach_trailing && is_kept { piece_trailing } else { 0.0 },
-                    starts_space: source[char_start..char_end].chars().next().is_some_and(is_collapsible_space),
+                    starts_space: piece_text.chars().next().is_some_and(is_collapsible_space),
                     visible,
                     break_after: style.white_space.allows_wrap() && (char_end < word_end || breaks_after_word),
                     is_cut: char_end < word_end || !breaks_after_word,
@@ -3507,6 +3534,7 @@ fn shape_text(
             // would go on in the same line.
             hangs = true;
             start = word_end;
+            segment = head.get(start..visible_end).unwrap_or("");
             part_start = u32::try_from(parts_pool.len()).unwrap_or(u32::MAX);
             trailing = 0.0;
             if word_end < visible_end {
@@ -3523,19 +3551,23 @@ fn shape_text(
             } else {
                 symbol_marker_advance(style_font_box(fonts, style).0, style.font_size)
             };
-            apply_symbol_marker_advance(&mut parts_pool[part_start as usize..], &mut shaped.glyphs, advance);
+            if let Some(marked) = parts_pool.get_mut(part_start as usize..) {
+                apply_symbol_marker_advance(marked, &mut shaped.glyphs, advance);
+            }
             // A symbol marker's line box comes from its own font, never the fallback that draws it.
             let (ascent, descent, line_height) = style_metrics(fonts, style);
-            for part in &mut parts_pool[part_start as usize..] {
-                part.ascent = ascent;
-                part.descent = descent;
-                part.line_height = line_height;
+            if let Some(marked) = parts_pool.get_mut(part_start as usize..) {
+                for part in marked {
+                    part.ascent = ascent;
+                    part.descent = descent;
+                    part.line_height = line_height;
+                }
             }
         }
         let part_len = u16::try_from(parts_pool.len() - part_start as usize).unwrap_or(u16::MAX);
         if visible_end > start || br.mandatory {
             let visible = visible_end > start
-                && content(&source[start..visible_end], style.white_space);
+                && content(segment, style.white_space);
             let break_metrics = if br.mandatory {
                 let (a, d, _) = style_metrics(fonts, style);
                 (a, d)
@@ -3549,7 +3581,7 @@ fn shape_text(
                 trailing_width: if hangs && !break_spaces { trailing } else { 0.0 },
                 trailing_space: trailing,
                 kept_space: if is_kept { trailing } else { 0.0 },
-                starts_space: source[start..visible_end].chars().next().is_some_and(is_collapsible_space),
+                starts_space: segment.chars().next().is_some_and(is_collapsible_space),
                 visible,
                 break_after: text_break_after,
                 is_cut: false,
@@ -3634,7 +3666,8 @@ fn shape_text(
 }
 #[inline]
 fn run_level_at(bidi: &[BidiRun], run_idx: &mut usize, offset: usize, source_len: usize, base_level: u8) -> u8 {
-    while *run_idx + 1 < bidi.len() && usize::try_from(bidi[*run_idx].end).unwrap_or(source_len) <= offset {
+    while let Some(run) = bidi.get(*run_idx) {
+        if *run_idx + 1 >= bidi.len() || usize::try_from(run.end).unwrap_or(source_len) > offset { break; }
         *run_idx += 1;
     }
     bidi.get(*run_idx).map_or(base_level, |run| run.level)
@@ -4527,7 +4560,8 @@ fn make_plans(input: PlanInput<'_>, alignment: &mut Alignment, floats: &mut [Lin
     let (mut index, mut block, mut count) = (0usize, 0.0f32, 0usize);
     // The last run of out-of-flow boxes, so that a long run is only searched once.
     let mut out_of_flow = 0..0usize;
-    while index < items.len() {
+    let items_len = items.len();
+    while index < items_len {
         if let Some((from, to)) = waiting.take() {
             place_floats(&items[from..to], floats, frame, exclusions, block);
         }
@@ -4565,7 +4599,7 @@ fn make_plans(input: PlanInput<'_>, alignment: &mut Alignment, floats: &mut [Lin
         let first_indent = if is_indented != style.indented_lines().is_hanging() { indent } else { 0.0 };
         let mut retry_advance = None;
         let line_end = line_ends.get(plans.len()).copied();
-        while index < items.len() {
+        while index < items_len {
             if line_end == Some(index) && index > start {
                 wrapped = true;
                 break;
@@ -4587,6 +4621,9 @@ fn make_plans(input: PlanInput<'_>, alignment: &mut Alignment, floats: &mut [Lin
             }
             let width = item.width(first_indent + used, parts_pool);
             let band_width = band.1 - band.0;
+            let is_edge = matches!(item, Item::Edge(_));
+            let is_break_chance = item.is_break_chance();
+            let bidi_marker = !is_edge && item.is_bidi_marker(parts_pool);
             if index == first_content && !shown {
                 if let Some(delta) = first_item_retry(exclusions, at, width, band_width, first_indent, step, within) {
                     retry_advance = Some(delta);
@@ -4594,7 +4631,7 @@ fn make_plans(input: PlanInput<'_>, alignment: &mut Alignment, floats: &mut [Lin
                 }
             }
             // A break chance after a space in its own item wraps a line that the space overflows.
-            if item.is_break_chance() && shown && index > start {
+            if is_break_chance && shown && index > start {
                 let limit = band_width - first_indent + FIT_SLACK;
                 let by_space = last_space_starts && used - tail - last_space_nonhang <= limit;
                 if used - tail > limit && by_space {
@@ -4602,15 +4639,15 @@ fn make_plans(input: PlanInput<'_>, alignment: &mut Alignment, floats: &mut [Lin
                     break;
                 }
             }
-            if matches!(item, Item::Edge(_)) && index >= gap.end {
+            if is_edge && index >= gap.end {
                 gap = EdgeGap::after(items, parts_pool, index);
             }
             // A space before an end edge or an empty box hangs, so that edge never starts a line.
             // It is only measured when nothing comes after it.
-            let hangs = tail > 0.0 && matches!(item, Item::Edge(_)) && index < gap.last;
-            let trailing_break = if hangs || item.keeps_trailing(width) || item.is_break_chance() { tail } else { item.tail_after(width, tail) };
+            let hangs = tail > 0.0 && is_edge && index < gap.last;
+            let trailing_break = if hangs || item.keeps_trailing(width) || is_break_chance { tail } else { item.tail_after(width, tail) };
             if is_out_of_flow(item) && !out_of_flow.contains(&index) {
-                out_of_flow = index..items[index..].iter().position(|item| !is_out_of_flow(item)).map_or(items.len(), |run| index + run);
+                out_of_flow = index..items[index..].iter().position(|item| !is_out_of_flow(item)).map_or(items_len, |run| index + run);
             }
             // Spaces and a forced break stay on the line of the box before them, even when that
             // overflows. So does an out-of-flow box with only a forced break or the end behind it.
@@ -4620,15 +4657,15 @@ fn make_plans(input: PlanInput<'_>, alignment: &mut Alignment, floats: &mut [Lin
             let closes_ruby = matches!(item, Item::Edge(edge) if !edge.start && (edge.is_ruby || after_ruby));
             after_ruby = match item {
                 Item::Atomic(atom) => atom.ruby.is_some(),
-                item if item.is_bidi_marker(parts_pool) => after_ruby,
+                _ if bidi_marker => after_ruby,
                 _ => closes_ruby,
             };
             let over = !ends_line
                 && !closes_ruby
-                && !item.is_break_chance()
+                && !is_break_chance
                 && !(width == 0.0 && item.mandatory())
-                && !(hangs && gap.last < items.len())
-                && !(is_break_spaces && matches!(item, Item::Edge(_)))
+                && !(hangs && gap.last < items_len)
+                && !(is_break_spaces && is_edge)
                 && used + width - trailing_break.max(item.kept_space()) + clone_end.get(index + 1).copied().unwrap_or(0.0) > band_width - first_indent + FIT_SLACK;
             if shown && index > start && over {
                 let before_word = wrap_at_previous_break(last_whole_break, start, index).filter(|found| prev_is_cut && found.4);
@@ -4656,16 +4693,16 @@ fn make_plans(input: PlanInput<'_>, alignment: &mut Alignment, floats: &mut [Lin
             match item {
                 Item::Edge(edge) if edge.start && prev_break_after => { open_edge.get_or_insert((index, used, plan_height)); }
                 Item::Edge(_) => {}
-                item if item.is_bidi_marker(parts_pool) => {}
+                _ if bidi_marker => {}
                 _ => open_edge = None,
             }
-            if matches!(item, Item::Edge(_)) && tail > 0.0 {
+            if is_edge && tail > 0.0 {
                 tail_spaces.edge_since = true;
             }
             used += width;
             plan_height = plan_height.max(item_line_height(item, parts_pool, 0.0, quirks));
             shown |= item.visible();
-            if !matches!(item, Item::Edge(_)) && !item.is_bidi_marker(parts_pool) {
+            if !is_edge && !bidi_marker {
                 let is_empty = matches!(item, Item::Oof(..) | Item::OofBlock(..)) || item.is_break_chance();
                 if !is_empty && !item.keeps_trailing(width) {
                     tail_spaces.add(item, width, used, tail > 0.0);
@@ -4677,7 +4714,7 @@ fn make_plans(input: PlanInput<'_>, alignment: &mut Alignment, floats: &mut [Lin
                     last_space_nonhang = Some(stays).filter(|_| last_space_starts).unwrap_or(0.0);
                 }
                 // After the last space only end edges may follow, and none of them starts a line.
-                let closes = tail > 0.0 && index + 1 < items.len() && index + 1 >= closing_start;
+                let closes = tail > 0.0 && index + 1 < items_len && index + 1 >= closing_start;
                 if !is_empty && !(item.trailing() > 0.0 && item.trailing() >= width) {
                     (content_break, has_opened) = (last_break, false);
                 }
@@ -4709,7 +4746,7 @@ fn make_plans(input: PlanInput<'_>, alignment: &mut Alignment, floats: &mut [Lin
             if withdraw_floats(&items[index..reached.max(index)], floats, exclusions) { band = line_band(exclusions, at, step, exclusion_inline_origin, inline); }
             waiting = waiting.filter(|&(from, _)| from < index).map(|(from, to)| (from, to.min(index)));
         }
-        if index > start && items[index - 1].is_conditional_hyphen() && (index < items.len() || wrapped) {
+        if index > start && items[index - 1].is_conditional_hyphen() && (index < items_len || wrapped) {
             used += items[index - 1].hyphen_width(first_indent + used, parts_pool);
         }
         used += clone_end.get(index).copied().unwrap_or(0.0);
@@ -5123,7 +5160,10 @@ fn emit_line_items(
         match visual.item {
             Visual::Text(item, part_idx) => {
                 if let Some(Item::Text(text)) = s.items.get(item) {
-                    let part = text.parts(&s.parts_pool)[part_idx];
+                    let Some(part) = text.parts(&s.parts_pool).get(part_idx) else {
+                        s.line_ranges.push((0, 0));
+                        continue;
+                    };
                     if part.bidi_only {
                         s.line_ranges.push((0, 0));
                     } else {
@@ -5172,10 +5212,11 @@ fn emit_line_items(
     });
     let left_edge = cursor;
     let mut previous_extra = 0.0f32;
-    for order_index in 0..s.order.len() {
-        let visual_index = s.order[order_index];
-        let entry = s.visuals[visual_index];
-        let shown = cut.as_ref().map_or(Shown::All, |cut| cut.shown[visual_index]);
+    let order_len = s.order.len();
+    for order_index in 0..order_len {
+        let Some(&visual_index) = s.order.get(order_index) else { continue };
+        let Some(&entry) = s.visuals.get(visual_index) else { continue };
+        let shown = cut.as_ref().map_or(Shown::All, |cut| cut.shown.get(visual_index).copied().unwrap_or(Shown::All));
         match entry.item {
             Visual::Text(item, part_idx) if retain_lines => {
                 let bidi_only = matches!(s.items.get(item), Some(Item::Text(text)) if text.parts(&s.parts_pool).get(part_idx).is_some_and(|part| part.bidi_only));

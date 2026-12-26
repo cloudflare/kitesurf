@@ -282,6 +282,35 @@ struct StoredItems {
     rare: Option<Box<StoredItemsRare>>,
 }
 
+#[inline]
+fn rare_at<T: Copy>(list: &[(u32, T)], at: &mut usize, index: usize) -> Option<T> {
+    let &(position, value) = list.get(*at)?;
+    if position as usize != index {
+        return None;
+    }
+    *at += 1;
+    Some(value)
+}
+#[inline]
+fn rare_pair(list: &[(u32, f32, f32)], at: &mut usize, index: usize) -> (f32, f32) {
+    let Some(&(position, first, second)) = list.get(*at) else {
+        return (0.0, 0.0);
+    };
+    if position as usize != index {
+        return (0.0, 0.0);
+    }
+    *at += 1;
+    (first, second)
+}
+#[inline]
+fn rare_triple(list: &[(u32, NodeId, u32)], at: &mut usize, index: usize) -> Option<(NodeId, u32)> {
+    let &(position, node, offset) = list.get(*at)?;
+    if position as usize != index {
+        return None;
+    }
+    *at += 1;
+    Some((node, offset))
+}
 impl StoredItems {
     fn new(items: &[Item]) -> Self {
         let mut stored = Vec::with_capacity(items.len());
@@ -353,33 +382,34 @@ impl StoredItems {
     fn restore(&self, out: &mut Vec<Item>) {
         out.reserve(self.items.len());
         let rare = self.rare.as_deref();
+        let has_rare = rare.is_some();
         let atomics = rare.map_or(&[][..], |rare| rare.atomics.as_ref());
         let edges = rare.map_or(&[][..], |rare| rare.edges.as_ref());
         let bases = rare.map_or(&[][..], |rare| rare.edge_bases.as_ref());
         let newlines = rare.map_or(&[][..], |rare| rare.newlines.as_ref());
         let (mut base_at, mut newline_at) = (0usize, 0usize);
         for (index, item) in self.items.iter().enumerate() {
-            let mut base = BaselineShift::default();
-            if let Some(&(at, value)) = bases.get(base_at) {
-                if at as usize == index {
-                    base = value;
-                    base_at += 1;
-                }
-            }
-            let mut newline = None;
-            if let Some(&(at, node, offset)) = newlines.get(newline_at) {
-                if at as usize == index {
-                    newline = Some((node, offset));
-                    newline_at += 1;
-                }
-            }
+            let (base, newline) = if has_rare {
+                (
+                    rare_at(bases, &mut base_at, index).unwrap_or_default(),
+                    rare_triple(newlines, &mut newline_at, index),
+                )
+            } else {
+                (BaselineShift::default(), None)
+            };
             out.push(match *item {
                 StoredItem::Text(text) => Item::Text(text.to_text(newline)),
-                StoredItem::Edge(at) => Item::Edge(edges[at as usize].to_edge(base)),
+                StoredItem::Edge(at) => match edges.get(at as usize) {
+                    Some(edge) => Item::Edge(edge.to_edge(base)),
+                    None => continue,
+                },
                 StoredItem::Pending(id, owner, base, offset, position) => {
                     Item::Pending(id, owner, base, offset, position)
                 }
-                StoredItem::Atomic(at) => Item::Atomic(atomics[at as usize]),
+                StoredItem::Atomic(at) => match atomics.get(at as usize) {
+                    Some(atom) => Item::Atomic(*atom),
+                    None => continue,
+                },
                 StoredItem::Oof(id, flag, owner, position) => Item::Oof(id, flag, owner, position),
                 StoredItem::OofBlock(id, flag, owner, position) => {
                     Item::OofBlock(id, flag, owner, position)
@@ -532,44 +562,21 @@ impl StoredParts {
         let offsets = rare.map_or(&[][..], |rare| rare.offsets.as_ref());
         let first_lines = rare.map_or(&[][..], |rare| rare.first_lines.as_ref());
         let trims = rare.map_or(&[][..], |rare| rare.trims.as_ref());
+        let has_rare = rare.is_some();
         let (mut tab_at, mut base_at, mut offset_at, mut first_at) = (0, 0, 0, 0);
         let mut trim_at = 0;
         for (index, part) in self.parts.iter().enumerate() {
-            let mut tab = None;
-            if let Some(&(at, value)) = tabs.get(tab_at) {
-                if at as usize == index {
-                    tab = Some(value);
-                    tab_at += 1;
-                }
-            }
-            let mut base = BaselineShift::default();
-            if let Some(&(at, value)) = bases.get(base_at) {
-                if at as usize == index {
-                    base = value;
-                    base_at += 1;
-                }
-            }
-            let mut offset = (0.0, 0.0);
-            if let Some(&(at, x, y)) = offsets.get(offset_at) {
-                if at as usize == index {
-                    offset = (x, y);
-                    offset_at += 1;
-                }
-            }
-            let mut first_line = None;
-            if let Some(&(at, value)) = first_lines.get(first_at) {
-                if at as usize == index {
-                    first_line = Some(value);
-                    first_at += 1;
-                }
-            }
-            let mut trim = (0.0, 0.0);
-            if let Some(&(at, leading, trailing)) = trims.get(trim_at) {
-                if at as usize == index {
-                    trim = (leading, trailing);
-                    trim_at += 1;
-                }
-            }
+            let (tab, base, offset, first_line, trim) = if has_rare {
+                (
+                    rare_at(tabs, &mut tab_at, index),
+                    rare_at(bases, &mut base_at, index).unwrap_or_default(),
+                    rare_pair(offsets, &mut offset_at, index),
+                    rare_at(first_lines, &mut first_at, index),
+                    rare_pair(trims, &mut trim_at, index),
+                )
+            } else {
+                (None, BaselineShift::default(), (0.0, 0.0), None, (0.0, 0.0))
+            };
             let (line_height, ascent, descent) = self
                 .metrics
                 .get(part.metrics as usize)
