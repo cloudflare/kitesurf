@@ -964,8 +964,8 @@ mod proto;
 use copy::{assign, collect_kinds, keys_fast};
 use descriptor::{define_fast, entry_object, to_desc};
 pub(crate) use descriptor::store_accessor_in_shape;
-pub(crate) use keys::{own_keys, own_keys_into, KeyFilter};
-pub(crate) use proto::{get_proto, set_proto};
+pub(crate) use keys::{get_own_property_symbols_shortcut, own_keys, own_keys_into, KeyFilter};
+pub(crate) use proto::{get_proto, is_prototype_of_shortcut, set_proto};
 use proto::{object_proto_value, object_set_prototype_of, refused_proto};
 pub use imp::install_object_builtins;
 pub(crate) use imp::{
