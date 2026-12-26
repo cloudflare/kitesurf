@@ -980,7 +980,7 @@ impl Sweep<'_, '_> {
     }
 
     /// A layout context and the width store, borrowed from different fields.
-    pub(super) fn context_and_store(
+    pub(in crate::sweep) fn context_and_store(
         &mut self,
     ) -> (LayoutCtx<'_>, &mut crate::sweep::width_store::WidthStore) {
         let doc = self.doc;

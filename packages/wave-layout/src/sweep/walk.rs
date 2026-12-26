@@ -34,8 +34,6 @@ use super::width_store::{self, WidthStore};
 
 use crate::fc::inline::{AtomicPos, AtomicSpec, LineFinder, LineOof};
 use crate::context::{ConstraintSpace, FloatExclusion};
-use crate::fragment::{FragmentTree, LayoutCache};
-use crate::fc::LayoutCtx;
 use crate::geometry::{Direction, IntrinsicSizes, PhysicalEdges, PhysicalRect};
 use crate::style_extract::{AlignValue, DisplayMode, FloatSide, PositionKind};
 
@@ -963,18 +961,10 @@ impl<'a, 'r> Sweep<'a, 'r> {
             return IntrinsicSizes::default();
         };
         self.tally_old("widths", box_id, || "block".to_string());
-        let mut fragments = FragmentTree::new();
-        let mut cache = LayoutCache::new();
-        let mut ctx = LayoutCtx::new(
-            Some(self.doc),
-            old.boxes,
-            self.finder.text,
-            &mut fragments,
-            &mut cache,
-        );
+        let (mut ctx, store) = self.context_and_store();
         ctx.suppress_cache = true;
         ctx.cache_enabled = false;
-        width_store::old_measure(self.store, &mut ctx, box_id, Some(node), space, false)
+        width_store::old_measure(store, &mut ctx, box_id, Some(node), space, false)
     }
 
     /// The floats of the formatting context that `index` belongs to.

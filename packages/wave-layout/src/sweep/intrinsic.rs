@@ -264,7 +264,7 @@ pub(super) fn cell_widths<'a>(
     // content.
     let ignore = match width {
         LengthPctAuto::Auto => false,
-        LengthPctAuto::Px(_) => true,
+        LengthPctAuto::Px(_) | LengthPctAuto::Percent(_) => true,
         _ => return Err(Reason::Width),
     };
     let mut only_text = None;
@@ -604,9 +604,6 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
         let style = &styles.get(style_id).style;
         let meta = replaced::meta(doc, node, style, finder.text).map_err(|_| Reason::Missing)?;
         let (min, max) = replaced::intrinsic(style, &meta, space);
-        if max <= 0.0 {
-            return Err(Reason::Replaced);
-        }
         Ok(IntrinsicSizes {
             min_content: min,
             max_content: max,
@@ -653,9 +650,6 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
             } else {
                 0.0
             };
-            if max <= 0.0 {
-                return Err(Reason::Replaced);
-            }
             return Ok((max - saved, max));
         }
         let intrinsic = self.atomic_content(node, style_id, space)?;
@@ -753,7 +747,7 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
                     return Err(Reason::Generated);
                 }
                 if is_replaced_tag(el) {
-                    return Err(Reason::Replaced);
+                    continue;
                 }
                 if matches!(display, DisplayMode::InlineBlock | DisplayMode::InlineFlex) {
                     continue;
