@@ -159,6 +159,7 @@ properties! {
     ContainerName "container-name" false Raw;
     ContainerType "container-type" false Raw;
     Content "content" false Raw;
+    ContentVisibility "content-visibility" false Ext;
     CornerBottomLeftShape "corner-bottom-left-shape" false Ext;
     CornerBottomRightShape "corner-bottom-right-shape" false Ext;
     CornerEndEndShape "corner-end-end-shape" false Ext;
@@ -333,6 +334,7 @@ properties! {
     Rotate "rotate" false Ext;
     RowGap "row-gap" false LengthPct;
     RubyAlign "ruby-align" true Ext;
+    RubyOverhang "ruby-overhang" true Ext;
     RubyPosition "ruby-position" true Ext;
     Rx "rx" false Ext;
     Ry "ry" false Ext;
@@ -382,6 +384,7 @@ properties! {
     TextOverflow "text-overflow" false Ext;
     TextRendering "text-rendering" true Ext;
     TextShadow "text-shadow" true Shadow;
+    TextSpacingTrim "text-spacing-trim" true Ext;
     TextTransform "text-transform" true Ext;
     TextUnderlineOffset "text-underline-offset" true Ext;
     TextUnderlinePosition "text-underline-position" true Ext;

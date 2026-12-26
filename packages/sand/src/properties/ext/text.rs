@@ -442,6 +442,21 @@ pub static ROWS: &[ExtRow] = &[
         syntax: &Syntax::Keywords(&["solid", "double", "dotted", "dashed", "wavy"]),
     },
     ExtRow {
+        id: PropertyId::TextSpacingTrim,
+        initial: "normal",
+        syntax: &Syntax::Keywords(&["normal", "space-all", "trim-start", "space-first"]),
+    },
+    ExtRow {
+        id: PropertyId::ContentVisibility,
+        initial: "visible",
+        syntax: &Syntax::Keywords(&["visible", "auto", "hidden"]),
+    },
+    ExtRow {
+        id: PropertyId::RubyOverhang,
+        initial: "auto",
+        syntax: &Syntax::Keywords(&["auto", "spaces", "none"]),
+    },
+    ExtRow {
         id: PropertyId::TextDecorationThickness,
         initial: "auto",
         syntax: &Syntax::OneOf(&[

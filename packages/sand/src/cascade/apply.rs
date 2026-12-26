@@ -3567,23 +3567,28 @@ fn apply_border_spacing(
     limits: &StyleLimits,
     pool: &StylePool,
 ) -> bool {
-    let mut parts = v.split_ascii_whitespace();
-    let Some(first) = parts
-        .next()
-        .and_then(|t| parse::parse_px_non_neg(t, ctx, limits))
-    else {
+    let Some(parts) = crate::computed::shapes::split_tokens(
+        v,
+        crate::computed::shapes::Sep::Whitespace,
+        limits,
+        false,
+    ) else {
         return false;
     };
-    let second = match parts.next() {
-        Some(token) => match parse::parse_px_non_neg(token, ctx, limits) {
-            Some(value) => value,
-            None => return false,
-        },
-        None => first,
-    };
-    if parts.next().is_some() {
+    if parts.is_empty() || parts.len() > 2 {
         return false;
     }
+    let Some(first) = parse::parse_px_non_neg(parts[0], ctx, limits) else {
+        return false;
+    };
+    let second = if let Some(&token) = parts.get(1) {
+        let Some(value) = parse::parse_px_non_neg(token, ctx, limits) else {
+            return false;
+        };
+        value
+    } else {
+        first
+    };
     s.rare_mut(pool).border_spacing = (first, second);
     true
 }

@@ -683,9 +683,10 @@ field_hash!(BgImage;
     BgImage::Raw(raw) => [raw],
     BgImage::LinearGradient { dir, stops, repeating, interp } =>
         [dir, stops, repeating, interp],
-    BgImage::ConicGradient { from_deg, stops, repeating, interp } =>
-        [from_deg, stops, repeating, interp],
-    BgImage::RadialGradient { stops, repeating, interp } => [stops, repeating, interp],
+    BgImage::ConicGradient { from_deg, pos, stops, repeating, interp } =>
+        [from_deg, pos, stops, repeating, interp],
+    BgImage::RadialGradient { prelude, stops, repeating, interp } =>
+        [prelude, stops, repeating, interp],
 );
 field_hash!(FillRule; FillRule::Nonzero => [], FillRule::Evenodd => []);
 field_hash!(GeometryBox;

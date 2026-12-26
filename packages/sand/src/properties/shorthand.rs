@@ -435,10 +435,13 @@ fn expand_tokens(
             tokens,
             BackgroundPositionX,
             BackgroundPositionY,
+            true,
             limits,
             out,
         ),
-        MaskPosition => expand_pos_shorthand(tokens, MaskPositionX, MaskPositionY, limits, out),
+        MaskPosition => {
+            expand_pos_shorthand(tokens, MaskPositionX, MaskPositionY, false, limits, out)
+        }
         BlockStep => expand_block_step(tokens, limits, out),
         FontSynthesis => expand_font_synthesis(tokens, out),
         FontVariant => expand_font_variant(tokens, limits, out),
@@ -820,7 +823,11 @@ fn is_pos_token(t: &str, limits: &StyleLimits) -> bool {
         || longhand_accepts(BackgroundPositionX, t, limits)
 }
 
-fn split_pos_layer(toks: &[&str], limits: &StyleLimits) -> Option<(String, String)> {
+fn split_pos_layer(
+    toks: &[&str],
+    allow_three: bool,
+    limits: &StyleLimits,
+) -> Option<(String, String)> {
     match toks.len() {
         1 => {
             let a = toks[0];
@@ -846,7 +853,7 @@ fn split_pos_layer(toks: &[&str], limits: &StyleLimits) -> Option<(String, Strin
                 None
             }
         }
-        3 => {
+        3 if allow_three => {
             let (a, b, c) = (toks[0], toks[1], toks[2]);
             if is_pos_x_kw(a) && is_pos_y_kw(c) && !is_pos_x_kw(b) && !is_pos_y_kw(b) {
                 Some((format!("{a} {b}"), c.to_owned()))
@@ -902,6 +909,7 @@ fn expand_pos_shorthand(
     tokens: &[&str],
     prop_x: PropertyId,
     prop_y: PropertyId,
+    allow_three: bool,
     limits: &StyleLimits,
     out: &mut Vec<ExpandedDecl>,
 ) -> Option<()> {
@@ -926,7 +934,7 @@ fn expand_pos_shorthand(
             limits,
             false,
         )?;
-        let (x, y) = split_pos_layer(&toks, limits)?;
+        let (x, y) = split_pos_layer(&toks, allow_three, limits)?;
         if !longhand_accepts(prop_x, &x, limits) || !longhand_accepts(prop_y, &y, limits) {
             return None;
         }
@@ -1734,7 +1742,7 @@ fn parse_mask_layer(layer: &str, limits: &StyleLimits) -> Option<MaskLayer> {
     let (pos_x, pos_y) = if pos.is_empty() {
         ("0%".to_owned(), "0%".to_owned())
     } else {
-        split_pos_layer(&pos, limits)?
+        split_pos_layer(&pos, true, limits)?
     };
     let (origin, clip) = match (boxes.as_slice(), no_clip) {
         ([], false) => ("border-box", "border-box"),

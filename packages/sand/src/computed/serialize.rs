@@ -684,6 +684,7 @@ fn fmt_bg_image(image: &BgImage, current: Rgba8) -> String {
             format!("{prefix}({head}{})", fmt_stops(stops, current))
         }
         BgImage::RadialGradient {
+            prelude,
             stops,
             repeating,
             interp,
@@ -693,12 +694,13 @@ fn fmt_bg_image(image: &BgImage, current: Rgba8) -> String {
             } else {
                 "radial-gradient"
             };
-            let mut head = String::new();
+            let mut head = prelude.clone();
             write_head(&mut head, interp, stops);
             format!("{prefix}({head}{})", fmt_stops(stops, current))
         }
         BgImage::ConicGradient {
             from_deg,
+            pos,
             stops,
             repeating,
             interp,
@@ -711,6 +713,12 @@ fn fmt_bg_image(image: &BgImage, current: Rgba8) -> String {
             let mut head = String::new();
             if *from_deg != 0.0 {
                 head.push_str(&format!("from {}deg", fmt_num(*from_deg)));
+            }
+            if !pos.is_empty() {
+                if !head.is_empty() {
+                    head.push(' ');
+                }
+                head.push_str(pos);
             }
             write_head(&mut head, interp, stops);
             format!("{prefix}({head}{})", fmt_stops(stops, current))

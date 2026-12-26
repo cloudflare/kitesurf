@@ -281,12 +281,13 @@ fn write_image(image: &BgImage, pool: &StylePool, current: Option<Color>, out: &
             out.push(')');
         }
         BgImage::RadialGradient {
+            prelude,
             stops,
             repeating,
             interp,
         } => {
             write_gradient_prefix("radial", *repeating, out);
-            let mut head = String::new();
+            let mut head = prelude.clone();
             write_head(&mut head, interp, stops);
             out.push_str(&head);
             write_stops(stops, pool, current, out);
@@ -294,6 +295,7 @@ fn write_image(image: &BgImage, pool: &StylePool, current: Option<Color>, out: &
         }
         BgImage::ConicGradient {
             from_deg,
+            pos,
             stops,
             repeating,
             interp,
@@ -304,6 +306,12 @@ fn write_image(image: &BgImage, pool: &StylePool, current: Option<Color>, out: &
                 head.push_str("from ");
                 head.push_str(&fmt_num(*from_deg));
                 head.push_str("deg");
+            }
+            if !pos.is_empty() {
+                if !head.is_empty() {
+                    head.push(' ');
+                }
+                head.push_str(pos);
             }
             write_head(&mut head, interp, stops);
             out.push_str(&head);

@@ -199,12 +199,14 @@ pub enum BgImage {
         interp: InterpMethod,
     },
     RadialGradient {
+        prelude: String,
         stops: Vec<GradientStop>,
         repeating: bool,
         interp: InterpMethod,
     },
     ConicGradient {
         from_deg: f32,
+        pos: String,
         stops: Vec<GradientStop>,
         repeating: bool,
         interp: InterpMethod,
@@ -587,18 +589,18 @@ fn gradient(kind: &str, args: &str, repeating: bool, env: &Env) -> Option<BgImag
     let kind = gradient_kind(kind)?;
     let parts = split_tokens(args, Sep::Comma, env.2, true)?;
     let first = *parts.first()?;
-    let (dir, from_deg, interp, rest) = match kind {
+    let (dir, from_deg, prelude, interp, rest) = match kind {
         GradientKind::Linear => match linear_prefix(first, env) {
-            Some((dir, interp)) => (dir, 0.0, interp, parts.get(1..)?),
-            None => (LineDir::Angle(180.0), 0.0, None, &parts[..]),
+            Some((dir, interp)) => (dir, 0.0, String::new(), interp, parts.get(1..)?),
+            None => (LineDir::Angle(180.0), 0.0, String::new(), None, &parts[..]),
         },
         GradientKind::Radial => match radial_prefix(first, env) {
-            Some(interp) => (LineDir::Angle(0.0), 0.0, interp, parts.get(1..)?),
-            None => (LineDir::Angle(0.0), 0.0, None, &parts[..]),
+            Some((pre, interp)) => (LineDir::Angle(0.0), 0.0, pre, interp, parts.get(1..)?),
+            None => (LineDir::Angle(0.0), 0.0, String::new(), None, &parts[..]),
         },
         GradientKind::Conic => match conic_prefix(first, env) {
-            Some((from, interp)) => (LineDir::Angle(0.0), from, interp, parts.get(1..)?),
-            None => (LineDir::Angle(0.0), 0.0, None, &parts[..]),
+            Some((from, pos, interp)) => (LineDir::Angle(0.0), from, pos, interp, parts.get(1..)?),
+            None => (LineDir::Angle(0.0), 0.0, String::new(), None, &parts[..]),
         },
     };
     if rest.is_empty() || rest.len() > MAX_GRADIENT_STOPS {
@@ -615,12 +617,14 @@ fn gradient(kind: &str, args: &str, repeating: bool, env: &Env) -> Option<BgImag
             interp,
         },
         GradientKind::Radial => BgImage::RadialGradient {
+            prelude,
             stops,
             repeating,
             interp,
         },
         GradientKind::Conic => BgImage::ConicGradient {
             from_deg,
+            pos: prelude,
             stops,
             repeating,
             interp,
@@ -779,7 +783,7 @@ fn corner_dir(a: &str, b: &str) -> Option<SideDir> {
 
 #[cold]
 #[inline(never)]
-fn radial_prefix(part: &str, env: &Env) -> Option<Option<InterpMethod>> {
+fn radial_prefix(part: &str, env: &Env) -> Option<(String, Option<InterpMethod>)> {
     let tokens = split_tokens(part, Sep::Whitespace, env.2, false)?;
     if tokens.is_empty() {
         return None;
@@ -787,23 +791,32 @@ fn radial_prefix(part: &str, env: &Env) -> Option<Option<InterpMethod>> {
     let mut idx = 0usize;
     let mut interp = interp_at(&tokens, &mut idx);
     let mut has = false;
+    let mut prelude = String::new();
     if let Some(next) = ending_shape_end(&tokens, idx, env) {
+        prelude = format_ending_shape(&tokens[idx..next], env);
         idx = next;
         has = true;
     }
     if let Some(next) = at_position_end(&tokens, idx, env) {
+        let pos = format_at_position(&tokens[idx + 1..next], env);
+        if !pos.is_empty() {
+            if !prelude.is_empty() {
+                prelude.push(' ');
+            }
+            prelude.push_str(&pos);
+        }
         idx = next;
         has = true;
     }
     if has && interp.is_none() {
         interp = interp_at(&tokens, &mut idx);
     }
-    (idx == tokens.len()).then_some(interp)
+    (idx == tokens.len()).then_some((prelude, interp))
 }
 
 #[cold]
 #[inline(never)]
-fn conic_prefix(part: &str, env: &Env) -> Option<(f32, Option<InterpMethod>)> {
+fn conic_prefix(part: &str, env: &Env) -> Option<(f32, String, Option<InterpMethod>)> {
     let tokens = split_tokens(part, Sep::Whitespace, env.2, false)?;
     if tokens.is_empty() {
         return None;
@@ -812,6 +825,7 @@ fn conic_prefix(part: &str, env: &Env) -> Option<(f32, Option<InterpMethod>)> {
     let mut interp = interp_at(&tokens, &mut idx);
     let mut has = false;
     let mut from = 0.0;
+    let mut pos = String::new();
     if tokens
         .get(idx)
         .is_some_and(|t| t.eq_ignore_ascii_case("from"))
@@ -821,13 +835,121 @@ fn conic_prefix(part: &str, env: &Env) -> Option<(f32, Option<InterpMethod>)> {
         has = true;
     }
     if let Some(next) = at_position_end(&tokens, idx, env) {
+        pos = format_at_position(&tokens[idx + 1..next], env);
         idx = next;
         has = true;
     }
     if has && interp.is_none() {
         interp = interp_at(&tokens, &mut idx);
     }
-    (idx == tokens.len()).then_some((from, interp))
+    (idx == tokens.len()).then_some((from, pos, interp))
+}
+
+fn fmt_resolved_lp(lp: ResolvedLengthPct, clamp_nonneg: bool) -> String {
+    match lp {
+        ResolvedLengthPct::Px(px) => {
+            let v = if clamp_nonneg { px.max(0.0) } else { px };
+            format!("{}px", fmt_num(v))
+        }
+        ResolvedLengthPct::Pct(pct) => {
+            let v = if clamp_nonneg { pct.max(0.0) } else { pct };
+            format!("{}%", fmt_num(v))
+        }
+        ResolvedLengthPct::Calc { px, pct } => {
+            format!("calc({}% + {}px)", fmt_num(pct), fmt_num(px))
+        }
+    }
+}
+
+fn format_ending_shape(tokens: &[&str], env: &Env) -> String {
+    let mut shape: Option<&str> = None;
+    let mut extent: Option<&str> = None;
+    let mut sizes: Vec<ResolvedLengthPct> = Vec::new();
+    for &t in tokens {
+        if t.eq_ignore_ascii_case("circle") {
+            shape = Some("circle");
+        } else if t.eq_ignore_ascii_case("ellipse") {
+            shape = Some("ellipse");
+        } else if is_extent(t) {
+            extent = Some(t);
+        } else if let Some(lp) = parse_length_or_pct(t, env.0, env.2) {
+            sizes.push(lp);
+        }
+    }
+    if sizes.len() == 1 {
+        return fmt_resolved_lp(sizes[0], true);
+    }
+    if sizes.len() == 2 {
+        return format!(
+            "{} {}",
+            fmt_resolved_lp(sizes[0], true),
+            fmt_resolved_lp(sizes[1], true)
+        );
+    }
+    let is_circle = shape == Some("circle");
+    let ext = extent.and_then(|e| {
+        if e.eq_ignore_ascii_case("farthest-corner") {
+            None
+        } else {
+            Some(e.to_ascii_lowercase())
+        }
+    });
+    match (is_circle, ext) {
+        (true, Some(e)) => format!("circle {e}"),
+        (true, None) => "circle".to_owned(),
+        (false, Some(e)) => e,
+        (false, None) => String::new(),
+    }
+}
+
+fn pos_kw_or_lp(tok: &str, env: &Env) -> String {
+    if tok.eq_ignore_ascii_case("left") || tok.eq_ignore_ascii_case("top") {
+        return "0%".to_owned();
+    }
+    if tok.eq_ignore_ascii_case("center") {
+        return "50%".to_owned();
+    }
+    if tok.eq_ignore_ascii_case("right") || tok.eq_ignore_ascii_case("bottom") {
+        return "100%".to_owned();
+    }
+    if let Some(lp) = parse_length_or_pct(tok, env.0, env.2) {
+        return fmt_resolved_lp(lp, false);
+    }
+    tok.to_ascii_lowercase()
+}
+
+fn format_at_position(tokens: &[&str], env: &Env) -> String {
+    let (x, y) = match tokens.len() {
+        1 => {
+            let t = tokens[0];
+            if t.eq_ignore_ascii_case("top") || t.eq_ignore_ascii_case("bottom") {
+                ("50%".to_owned(), pos_kw_or_lp(t, env))
+            } else {
+                (pos_kw_or_lp(t, env), "50%".to_owned())
+            }
+        }
+        2 => {
+            let (a, b) = (tokens[0], tokens[1]);
+            let swapped = a.eq_ignore_ascii_case("top")
+                || a.eq_ignore_ascii_case("bottom")
+                || b.eq_ignore_ascii_case("left")
+                || b.eq_ignore_ascii_case("right");
+            if swapped {
+                (pos_kw_or_lp(b, env), pos_kw_or_lp(a, env))
+            } else {
+                (pos_kw_or_lp(a, env), pos_kw_or_lp(b, env))
+            }
+        }
+        _ => {
+            let joined: Vec<String> = tokens.iter().map(|t| pos_kw_or_lp(t, env)).collect();
+            return format!("at {}", joined.join(" "));
+        }
+    };
+    if x == "50%" && y == "50%" {
+        String::new()
+    } else {
+        format!("at {x} {y}")
+    }
 }
 
 const SHAPE_EXTENTS: [&str; 4] = [
