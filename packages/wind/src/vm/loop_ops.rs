@@ -36,6 +36,7 @@ const IN_LOOP: u64 = set_of(&[
     ExtOp::Throw,
     ExtOp::CopyDataProps,
     ExtOp::GetSuperProp,
+    ExtOp::In,
 ]);
 
 const fn set_of(ops: &[ExtOp]) -> u64 {
@@ -78,6 +79,18 @@ pub(super) fn run(
     ipc: *const u32,
 ) -> Option<NonZeroI32> {
     let op = decode_a(word);
+    if op == ExtOp::In as u8 {
+        let key = pin.reg(usize::from(payload as u8));
+        let target = pin.reg(usize::from((payload >> 8) as u8));
+        let found = target
+            .as_object()
+            .and_then(|id| super::keyed::has(vm, id, key))?;
+        pin.set_reg(
+            usize::from(decode_bx(word) as u8),
+            super::dispatch_cold::bool_value(found),
+        );
+        return Some(STEP_TWO);
+    }
     if op == ExtOp::ForInNext as u8 {
         let arg0 = decode_bx(word);
         return iter::for_in_next_fast(vm, pin, arg0 as u8, (arg0 >> 8) as u8, payload);

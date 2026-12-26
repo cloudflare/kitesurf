@@ -605,6 +605,12 @@ impl ChunkArena {
                     .const_arrays()
                     .iter()
                     .map(super::ConstArray::heap_bytes)
+                    .sum::<usize>()
+                + size_of_val(body.class_defs())
+                + body
+                    .class_defs()
+                    .iter()
+                    .map(super::ClassDef::heap_bytes)
                     .sum::<usize>();
         }
         (

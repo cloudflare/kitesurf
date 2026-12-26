@@ -32,10 +32,13 @@ impl Vm {
         self.mark_frames_for_clear();
         if self.installing_builtins {
             let roots = self.collect_roots();
-            if asked {
-                return crate::gc::collect(&mut self.heap, &roots, host);
-            }
-            return crate::gc::collect_due(&mut self.heap, &roots, host);
+            let stats = if asked {
+                crate::gc::collect(&mut self.heap, &roots, host)
+            } else {
+                crate::gc::collect_due(&mut self.heap, &roots, host)
+            };
+            self.clear_collection_caches();
+            return stats;
         }
         let mut roots = Vec::new();
         self.visit_data_roots(&mut |value| roots.push(value));
@@ -49,6 +52,7 @@ impl Vm {
             self.private_names.forget_freed_code(&self.chunks);
         }
         self.adopt_texts();
+        self.clear_collection_caches();
         stats
     }
 

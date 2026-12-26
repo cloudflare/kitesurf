@@ -761,6 +761,50 @@ impl<'a> Compiler<'a> {
         fields: &[(PropKey, ExprId)],
         span: Span,
     ) -> Result<ChunkId, JsError> {
+        if fields.is_empty() {
+            let kind = if derived {
+                ChunkFlags::DERIVED_CTOR
+            } else {
+                ChunkFlags::CONSTRUCTOR
+            };
+            let flags = kind
+                | chunk_flag(ChunkFlags::STRICT, self.funcs[parent].strict)
+                | crate::compiler::bytecode::entry::flags_from_scan(0);
+            let code = Box::from([
+                encode_abx(Opcode::LoadPrim, 1, PrimKind::Undefined as u16),
+                encode_abx(Opcode::Return, 1, 0),
+            ]);
+            let (spans, span_index) = SpanTable::pack_indexed(&[span, span]);
+            let cold = ChunkBody::pack_cold(
+                Vec::new(),
+                Box::default(),
+                Vec::new(),
+                Box::default(),
+                span_index,
+                0,
+            );
+            let body = ChunkBody {
+                name: Atom::INVALID,
+                inferred_name: Atom::INVALID,
+                flags: ChunkFlags(flags),
+                param_count: 0,
+                length: 0,
+                max_regs: 2,
+                code,
+                consts: Vec::new(),
+                ics: Box::default(),
+                ic_atoms: Box::default(),
+                pics: Box::default(),
+                upvalues: Vec::new(),
+                spans,
+                source_span: span,
+                cold,
+                expected_slots: 0,
+                ctor_samples: 0,
+            };
+            debug_assert!(crate::compiler::verify_chunk(&body).is_ok());
+            return Ok(self.chunks.push_with_text(body, span));
+        }
         self.push_func(
             Some(parent),
             self.funcs[parent].strict,

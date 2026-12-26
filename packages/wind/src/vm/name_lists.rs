@@ -244,6 +244,7 @@ struct Tables {
     const_arrays: [ConstArrayEntry; LISTS],
     deletes: [DeleteEntry; LISTS],
     plain_desc_proto: Option<(ObjectId, u32)>,
+    plain_desc_root_shape: Option<ShapeId>,
     empty_enum_proto: Option<(ObjectId, u32)>,
     empty_fn_proto: Option<(ObjectId, u32)>,
     clean_to_string_protos: Option<u32>,
@@ -263,6 +264,7 @@ impl Tables {
             const_arrays: [ConstArrayEntry::EMPTY; LISTS],
             deletes: [DeleteEntry::EMPTY; LISTS],
             plain_desc_proto: None,
+            plain_desc_root_shape: None,
             empty_enum_proto: None,
             empty_fn_proto: None,
             clean_to_string_protos: None,
@@ -286,6 +288,12 @@ impl NameLists {
         Self {
             tables: Some(Box::new(Tables::empty())),
             json: None,
+        }
+    }
+
+    pub(crate) fn clear_root_shape_cache(&mut self) {
+        if let Some(tables) = self.tables.as_deref_mut() {
+            tables.plain_desc_root_shape = None;
         }
     }
 
@@ -709,6 +717,21 @@ pub(crate) fn has_no_desc_fields(vm: &mut Vm, proto: Option<ObjectId>, fields: &
     let Some(proto) = proto else {
         return true;
     };
+    let header = vm.heap.header(proto);
+    if header.proto.is_none()
+        && header.kind == ObjectKind::Ordinary
+        && vm.global_object != Some(proto)
+        && (header.shape == ShapeId::EMPTY || header.shape.is_dynamic())
+    {
+        if vm.name_lists.tables().and_then(|t| t.plain_desc_root_shape) == Some(header.shape) {
+            return true;
+        }
+        if !check_no_desc_fields(vm, proto, fields) {
+            return false;
+        }
+        vm.name_lists.tables_mut().plain_desc_root_shape = Some(header.shape);
+        return true;
+    }
     let epoch = vm.heap.shapes.global_proto_epoch() as u32;
     if vm.name_lists.tables().and_then(|t| t.plain_desc_proto) == Some((proto, epoch)) {
         return true;

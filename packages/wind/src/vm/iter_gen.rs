@@ -5,15 +5,12 @@
 //! Generator parameter-prologue execution, spread flattening, and array builders.
 
 use core::ops::Range;
-
 use smallvec::SmallVec;
-
 use super::*;
 use crate::builtins::array_ops::{kind_from_values, kind_from_values_owned};
 use crate::builtins::collections::{self, weak};
-use crate::error::JsError;
+use crate::error::{JsError, Span};
 use crate::compiler::bytecode::{ChunkBody, ChunkFlags, ExtOp, Opcode, Prologue, SpanTable, encode_abx};
-use crate::error::Span;
 use crate::shape::PropertyFlags;
 
 pub(super) const PROLOGUE_CHUNK_FLAG: u16 = 1 << 15;
@@ -879,9 +876,11 @@ fn build_prologue_chunk(
     let end = prefix_end.min(body.code.len());
     let mut code = Vec::with_capacity(end + 3);
     code.extend_from_slice(&body.code[..end]);
-    code.push(encode_abx(Opcode::Ext, ExtOp::Yield as u8, 0));
-    code.push(0);
-    code.push(encode_abx(Opcode::Return, 0, 0));
+    code.extend_from_slice(&[
+        encode_abx(Opcode::Ext, ExtOp::Yield as u8, 0),
+        0,
+        encode_abx(Opcode::Return, 0, 0),
+    ]);
     let mut spans = body.spans.unpack();
     spans.resize(end, Span::default());
     spans.resize(end + 3, body.source_span);
@@ -894,7 +893,7 @@ fn build_prologue_chunk(
         span_index,
         0,
     );
-    let chunk = ChunkBody {
+    let mut chunk = ChunkBody {
         name: body.name,
         inferred_name: body.inferred_name,
         flags: ChunkFlags(body.flags.0 | PROLOGUE_CHUNK_FLAG),
@@ -913,6 +912,7 @@ fn build_prologue_chunk(
         expected_slots: body.expected_slots,
         ctor_samples: body.ctor_samples,
     };
+    chunk.set_class_defs(body.class_defs().into());
     let text = vm.chunks.get(original).and_then(|entry| entry.text.clone());
     let id = vm.chunks.push(chunk);
     if let Some(entry) = vm.chunks.get_mut(id) {

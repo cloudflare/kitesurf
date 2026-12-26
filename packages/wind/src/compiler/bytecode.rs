@@ -12,7 +12,7 @@ mod constants;
 pub use constants::ConstArray;
 pub(crate) use constants::{CONST_ARRAY_MIN_LEN, pack_const_array};
 mod cold;
-pub(crate) use cold::ChunkCold;
+pub(crate) use cold::*;
 mod source_text;
 pub use source_text::{SourceText, source_text_from_str, source_text_from_string};
 pub(crate) use source_text::WeakSourceText;
@@ -335,6 +335,7 @@ impl ExtOp {
             92 => Self::AsyncIterOpen,
             93 => Self::AsyncIterStep,
             94 => Self::UnpackArray,
+            95 => Self::DefineClass,
             _ => return None,
         })
     }
@@ -527,6 +528,7 @@ pub enum ExtOp {
     AsyncIterOpen = 92,
     AsyncIterStep = 93,
     UnpackArray = 94,
+    DefineClass = 95,
 }
 
 /// High-byte flag on `ExtOp::IterStep` when `target` is a 1-word `JmpIfTrue` on `exhausted`.
@@ -725,14 +727,6 @@ pub struct ChunkBody {
 const _: () = assert!(core::mem::size_of::<ChunkBody>() == 104);
 
 impl ChunkBody {
-    pub(crate) fn referenced_atoms(&self) -> impl Iterator<Item = Atom> + '_ {
-        [self.name, self.inferred_name]
-            .into_iter()
-            .chain(self.atoms().iter().copied())
-            .chain(self.ic_atoms.iter().copied())
-            .chain(self.ics.iter().map(|ic| ic.atom))
-    }
-
     /// The entry in the lazy store that this stub stands for.
     /// Once the function is compiled, nothing in the chunk refers to the entry.
     pub(crate) fn lazy_id(&self) -> Option<u32> {

@@ -22,6 +22,10 @@ use crate::vm::property::{
 };
 use crate::vm::{Vm, get_property, has_property, object_with, plain_object};
 
+#[path = "descriptor_shortcut.rs"]
+mod descriptor_shortcut;
+use descriptor_shortcut::{define_shortcut_accessor, read_shortcut_desc};
+
 use crate::builtins::proxy;
 use super::define_own;
 use super::imp::{Desc, KeyKind, OwnEntry, is_callable};
@@ -477,68 +481,6 @@ fn plain_prop_atom(vm: &mut Vm, prop: Value) -> Option<Atom> {
     Some(string_to_atom(vm, id))
 }
 
-#[inline(always)]
-fn apply_plain_data_field(
-    vm: &Vm,
-    atom: Atom,
-    found: Value,
-    value: &mut Value,
-    flags: &mut PropertyFlags,
-) {
-    match atom {
-        Atom::VALUE => *value = found,
-        Atom::WRITABLE if to_bool(vm, found) => *flags = flags.union(PropertyFlags::WRITABLE),
-        Atom::ENUMERABLE if to_bool(vm, found) => {
-            *flags = flags.union(PropertyFlags::ENUMERABLE);
-        }
-        Atom::CONFIGURABLE if to_bool(vm, found) => {
-            *flags = flags.union(PropertyFlags::CONFIGURABLE);
-        }
-        _ => {}
-    }
-}
-
-#[inline(always)]
-fn read_plain_data_desc(vm: &mut Vm, desc_id: ObjectId) -> Option<(Value, PropertyFlags)> {
-    if vm.global_object == Some(desc_id) {
-        return None;
-    }
-    let desc_hdr = vm.heap.header(desc_id);
-    if desc_hdr.kind != ObjectKind::Ordinary
-        || desc_hdr.elements.is_some()
-        || matches!(desc_hdr.shape, ShapeId::DICT | ShapeId::PROXY)
-        || !has_no_desc_fields(vm, desc_hdr.proto, &FIELDS)
-    {
-        return None;
-    }
-    let mut value = Value::UNDEFINED;
-    let mut flags = PropertyFlags::NONE;
-    let mut cursor = desc_hdr.shape;
-    while cursor.is_dynamic() {
-        let shape = vm.heap.shapes.shape(cursor)?;
-        let atom = shape.last_atom();
-        if matches!(atom, Atom::GET | Atom::SET) {
-            return None;
-        }
-        if matches!(
-            atom,
-            Atom::VALUE | Atom::WRITABLE | Atom::ENUMERABLE | Atom::CONFIGURABLE
-        ) {
-            let slot = shape.last_slot();
-            if slot.flags.is_accessor() {
-                return None;
-            }
-            let found = read_own_slot(vm, desc_id, desc_hdr, slot.offset);
-            if found.is_empty() {
-                return None;
-            }
-            apply_plain_data_field(vm, atom, found, &mut value, &mut flags);
-        }
-        cursor = shape.parent().unwrap_or(ShapeId::EMPTY);
-    }
-    Some((value, flags))
-}
-
 /// Defines a new non-index data property on an extensible ordinary object without full
 /// builtin dispatch; non-plain targets, descriptors, existing keys, or index keys bail out.
 #[inline(never)]
@@ -561,45 +503,57 @@ pub(crate) fn define_property_shortcut(
     {
         return Value::EMPTY;
     }
-    let data = read_plain_data_desc(vm, desc_id);
+    let Some(desc) = read_shortcut_desc(vm, desc_id) else {
+        return Value::EMPTY;
+    };
     let Some(atom) = plain_prop_atom(vm, prop) else {
         return Value::EMPTY;
     };
-    if let Some((value, flags)) = data {
-        if target_hdr.shape != ShapeId::EMPTY
-            && vm.heap.shapes.lookup(target_hdr.shape, atom).is_some()
-        {
-            return Value::EMPTY;
-        }
-        let next = vm
-            .heap
-            .shapes
-            .transition_bounded(target_hdr.shape, atom, flags);
-        if next == ShapeId::DICT {
-            return Value::EMPTY;
-        }
-        let Some(offset) = vm.heap.shapes.shape(next).map(|s| s.last_slot().offset) else {
-            return Value::EMPTY;
-        };
-        vm.heap.set_shape(target_id, next);
-        if offset < u16::from(target_hdr.inline_cap) {
-            vm.heap.set_inline_value(target_id, offset as u8, value);
-        } else if write_own_slot(vm, target_id, offset, value).is_err() {
-            vm.heap.set_shape(target_id, target_hdr.shape);
-            return Value::EMPTY;
-        }
-        if target_hdr.flags & FLAG_IS_PROTO != 0 {
-            vm.heap.shapes.bump_proto_for_object(target_id);
-        }
-        return target;
+    if desc.has_accessor && desc.has_data {
+        return Value::EMPTY;
     }
-    let Some(Ok(desc)) = read_plain_desc(vm, desc_id, false) else {
+    if desc.has_accessor {
+        return if define_shortcut_accessor(vm, target_id, target_hdr, atom, desc) {
+            target
+        } else {
+            Value::EMPTY
+        };
+    }
+    let next = match vm
+        .heap
+        .shapes
+        .find_transition(target_hdr.shape, atom, desc.flags)
+    {
+        Some(next) => next,
+        None => {
+            if target_hdr.shape != ShapeId::EMPTY
+                && vm.heap.shapes.lookup(target_hdr.shape, atom).is_some()
+            {
+                return Value::EMPTY;
+            }
+            vm.heap
+                .shapes
+                .transition_bounded(target_hdr.shape, atom, desc.flags)
+        }
+    };
+    if next == ShapeId::DICT {
+        return Value::EMPTY;
+    }
+    let Some(offset) = vm.heap.shapes.shape(next).map(|s| s.last_slot().offset) else {
         return Value::EMPTY;
     };
-    match define_plain_new(vm, target_id, KeyKind::Atom(atom), &desc) {
-        Some(Ok(true)) => target,
-        _ => Value::EMPTY,
+    vm.heap.set_shape(target_id, next);
+    if offset < u16::from(target_hdr.inline_cap) {
+        vm.heap
+            .set_inline_value(target_id, offset as u8, desc.value);
+    } else if write_own_slot(vm, target_id, offset, desc.value).is_err() {
+        vm.heap.set_shape(target_id, target_hdr.shape);
+        return Value::EMPTY;
     }
+    if target_hdr.flags & FLAG_IS_PROTO != 0 {
+        vm.heap.shapes.bump_proto_for_object(target_id);
+    }
+    target
 }
 
 /// Converts an object to a descriptor, which holds only the fields that the object has or

@@ -360,7 +360,7 @@ impl ShapeTable {
         }
     }
 
-    fn find_transition(
+    pub(crate) fn find_transition(
         &self,
         parent: ShapeId,
         atom: Atom,
@@ -508,6 +508,30 @@ impl ShapeTable {
         {
             self.add_transition(parent, count, atom, flags);
         }
+    }
+
+    pub(crate) fn transition_named(
+        &mut self,
+        parent: ShapeId,
+        atom: Atom,
+        flags: PropertyFlags,
+    ) -> ShapeId {
+        if let Some(next) = self.find_transition(parent, atom, flags) {
+            return next;
+        }
+        if parent.is_reserved() && parent != ShapeId::EMPTY && parent != ShapeId::DENSE_ARRAY {
+            return ShapeId::DICT;
+        }
+        let count = self
+            .shape(parent)
+            .map_or(MAX_NAMED_SHAPE_PROPS, |shape| shape.prop_count);
+        if self.shapes.len() < MAX_TOTAL_SHAPES
+            && count < MAX_NAMED_SHAPE_PROPS
+            && self.lookup(parent, atom).is_none()
+        {
+            return self.add_transition(parent, count, atom, flags);
+        }
+        ShapeId::DICT
     }
 
     #[cfg(test)]

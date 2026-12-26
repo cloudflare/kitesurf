@@ -11,7 +11,6 @@ use crate::atom::Atom;
 use crate::compiler::bytecode::{ChunkBody, ChunkFlags, UpvalueDesc, decode_bx};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::ClosureData;
-#[cfg(feature = "gc_zeal")]
 use crate::heap::{ObjectKind, ObjHeader, SlabClass};
 use crate::value::{ChunkId, ObjectId, UpvalId, Value};
 
@@ -90,6 +89,188 @@ pub(crate) fn create_closure(
     }
     create_closure_for(vm, frame.reg_base(), frame.closure(), chunk)
         .ok_or_else(|| JsError::new(ErrorKind::InternalError, "chunk is not resident"))
+}
+
+pub(crate) fn create_closure_with(
+    vm: &mut Vm,
+    reg_base: u32,
+    parent_closure: ObjectId,
+    chunk: ChunkId,
+    proto_override: Option<Option<ObjectId>>,
+    home: Option<ObjectId>,
+    slab_class: SlabClass,
+) -> Result<ObjectId, JsError> {
+    if vm.chunks.get(chunk).is_some_and(|c| {
+        matches!(
+            c.storage,
+            crate::compiler::bytecode::ChunkStorage::Swapped(_)
+        )
+    }) {
+        vm.ensure_resident(chunk)?;
+    }
+    let (flags, has_slots, plan) = {
+        let (flags, has_slots, upvalues) = chunk_closure_meta(&vm.chunks, &vm.lazy_store, chunk)
+            .ok_or_else(|| JsError::new(ErrorKind::InternalError, "chunk is not resident"))?;
+        let plan = match upvalues {
+            [] => CapturePlan::Empty,
+            &[d] if d.is_local => CapturePlan::SingleLocal(d.index),
+            _ => CapturePlan::Many,
+        };
+        (flags, has_slots, plan)
+    };
+    let proto = proto_override.unwrap_or_else(|| {
+        if (flags.0 & (ChunkFlags::GENERATOR | ChunkFlags::ASYNC)) != 0 {
+            special_proto(vm, flags).or(vm.intrinsics.function_proto)
+        } else {
+            vm.intrinsics.function_proto
+        }
+    });
+    let effective_class = if slab_class == SlabClass::Class0 && has_slots {
+        SlabClass::Class2
+    } else {
+        slab_class
+    };
+    #[cfg(not(feature = "gc_zeal"))]
+    {
+        create_closure_with_fast(
+            vm,
+            reg_base,
+            parent_closure,
+            chunk,
+            proto,
+            home,
+            effective_class,
+            plan,
+        )
+    }
+    #[cfg(feature = "gc_zeal")]
+    {
+        create_closure_with_zeal(
+            vm,
+            reg_base,
+            parent_closure,
+            chunk,
+            proto,
+            home,
+            effective_class,
+            plan,
+        )
+    }
+}
+
+#[cfg(not(feature = "gc_zeal"))]
+#[allow(clippy::too_many_arguments)]
+fn create_closure_with_fast(
+    vm: &mut Vm,
+    reg_base: u32,
+    parent_closure: ObjectId,
+    chunk: ChunkId,
+    proto: Option<ObjectId>,
+    home: Option<ObjectId>,
+    effective_class: SlabClass,
+    plan: CapturePlan,
+) -> Result<ObjectId, JsError> {
+    let index = match plan {
+        CapturePlan::SingleLocal(local_idx) => {
+            let slot = reg_base.saturating_add(u32::from(local_idx));
+            let upval = capture_upvalue_in(
+                &mut vm.heap.upvalues,
+                &mut vm.open_upvals,
+                &mut vm.open_upvals_top,
+                &mut vm.open_for_slot,
+                slot,
+            )
+            .ok_or_else(closure_error)?;
+            alloc_closure_data_one(&mut vm.heap, upval, home)
+        }
+        CapturePlan::Empty => match home {
+            Some(home) => alloc_empty_home_closure(&mut vm.heap, home),
+            None => 0,
+        },
+        CapturePlan::Many => alloc_closure_data_many(vm, reg_base, parent_closure, chunk, home)
+            .ok_or_else(closure_error)?
+            .get(),
+    };
+    let payload = closure_payload(index, Some(chunk));
+    if effective_class == SlabClass::Class0 {
+        vm.heap
+            .alloc_closure_cell(proto, payload)
+            .ok_or_else(closure_error)
+    } else {
+        let mut header = ObjHeader::new(ObjectKind::Closure);
+        header.proto = proto;
+        header.flags |= crate::heap::FLAG_CALLABLE;
+        header.payload = payload;
+        Ok(vm.heap.alloc_object(effective_class, header))
+    }
+}
+
+#[cfg(feature = "gc_zeal")]
+#[allow(clippy::too_many_arguments)]
+fn create_closure_with_zeal(
+    vm: &mut Vm,
+    reg_base: u32,
+    parent_closure: ObjectId,
+    chunk: ChunkId,
+    proto: Option<ObjectId>,
+    home: Option<ObjectId>,
+    effective_class: SlabClass,
+    plan: CapturePlan,
+) -> Result<ObjectId, JsError> {
+    let upvalues = match plan {
+        CapturePlan::Empty => Vec::new(),
+        CapturePlan::SingleLocal(local_idx) => {
+            let slot = reg_base.saturating_add(u32::from(local_idx));
+            let upval = capture_upvalue_in(
+                &mut vm.heap.upvalues,
+                &mut vm.open_upvals,
+                &mut vm.open_upvals_top,
+                &mut vm.open_for_slot,
+                slot,
+            )
+            .ok_or_else(closure_error)?;
+            vec![upval]
+        }
+        CapturePlan::Many => {
+            let descriptors = chunk_closure_meta(&vm.chunks, &vm.lazy_store, chunk)
+                .ok_or_else(closure_error)?
+                .2;
+            resolve_descriptors(
+                &mut vm.heap,
+                &mut vm.open_upvals,
+                &mut vm.open_upvals_top,
+                &mut vm.open_for_slot,
+                (reg_base, parent_closure),
+                descriptors,
+            )
+            .ok_or_else(closure_error)?
+        }
+    };
+    let mut header = ObjHeader::new(ObjectKind::Closure);
+    header.proto = proto;
+    header.flags |= crate::heap::FLAG_CALLABLE;
+    if upvalues.is_empty() && home.is_none() {
+        header.payload = closure_payload(0, Some(chunk));
+        return Ok(vm.rooted_alloc_object(effective_class, header));
+    }
+    let object = vm.rooted_alloc_object(effective_class, header);
+    let upvalues = vm.heap.upval_lists.alloc_slice(&upvalues);
+    let index = vm.heap.closures.alloc_raw_with_bytes(
+        ClosureData {
+            env: None,
+            upvalues,
+            home,
+        },
+        0,
+    );
+    vm.heap
+        .set_payload_fresh(object, closure_payload(index, Some(chunk)));
+    Ok(object)
+}
+
+#[cold]
+fn closure_error() -> JsError {
+    JsError::new(ErrorKind::InternalError, "closure allocation failed")
 }
 
 #[cold]

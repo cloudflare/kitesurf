@@ -12,6 +12,10 @@ use crate::heap::ObjHeader;
 use crate::value::{ObjectId, ShapeId};
 use crate::vm::string_key::string_to_atom;
 
+#[path = "class_def.rs"]
+mod class_def;
+pub(super) use class_def::define_class;
+
 #[optimize(size)]
 pub(super) fn define_data_prop(
     vm: &mut Vm,
