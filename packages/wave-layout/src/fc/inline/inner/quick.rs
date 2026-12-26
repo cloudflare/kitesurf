@@ -1916,6 +1916,104 @@ fn build_style(style: &BoxStyle, fonts: &FontRegistry, ok: bool) -> QuickStyle {
     }
 }
 
+/// Where the lines of one paragraph stay the same, and what they come to.
+#[derive(Clone, Copy, Default, Debug)]
+#[rustfmt::skip]
+pub(super) struct QuickRange {
+    lo: f32, hi: f32, height: f32, first_ascent: f32, last_block: f32, last_ascent: f32, right: f32, count: u32,
+}
+
+#[rustfmt::skip]
+impl QuickRange {
+    fn from_lines(l: &Lines) -> Self { Self { lo: l.widths[0], hi: l.widths[1], height: l.height, first_ascent: l.first.1, last_block: l.last.0, last_ascent: l.last.1, right: l.scroll.x + l.scroll.width, count: l.count } }
+    fn covers(self, w: f32) -> bool { self.count > 0 && w >= self.lo && if self.lo == self.hi { w == self.lo } else { w < self.hi } }
+    fn lines(self) -> Lines { Lines { height: self.height, count: self.count, first: (0.0, self.first_ascent), last: (self.last_block, self.last_ascent), widths: [self.lo, self.hi], scroll: PhysicalRect { x: 0.0, y: 0.0, width: self.right, height: self.height }, ink: PhysicalRect::default() } }
+}
+
+/// The quick path state of one layout engine: the bounded word table, and the width ranges.
+pub(crate) struct QuickState {
+    quick: Quick,
+    ranges: Vec<QuickRange>,
+}
+
+#[rustfmt::skip]
+impl Default for QuickState {
+    fn default() -> Self { Self { quick: Quick::new(WordWidths::default()), ranges: Vec::new() } }
+}
+
+#[rustfmt::skip]
+impl std::fmt::Debug for QuickState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.debug_struct("QuickState").field("table_bytes", &self.quick.table_bytes()).field("ranges", &self.ranges.len()).finish() }
+}
+
+#[rustfmt::skip]
+impl QuickState {
+    /// Clear the styles of a pass, and keep the word table and the width ranges.
+    pub(crate) fn begin_pass(&mut self) { self.quick.styles.clear(); self.quick.style_list = StyleList::default(); self.quick.boundary_cache.clear(); self.quick.cjk = quick_cjk::CjkCache::default(); self.quick.last_para = None; }
+    /// Drop the buffers of a pass, and keep only the bounded word table and the ranges.
+    pub(crate) fn end_pass(&mut self) { let table = std::mem::take(&mut self.quick.table); self.quick = Quick::new(table); }
+    pub(crate) fn forget(&mut self, box_id: BoxId) { if let Some(slot) = self.ranges.get_mut(box_id.index() as usize) { *slot = QuickRange::default(); } }
+    pub(crate) fn keep_boxes(&mut self, new_id: impl Fn(BoxId) -> Option<BoxId>) { self.begin_pass(); let mut kept = Vec::new(); for (index, range) in std::mem::take(&mut self.ranges).into_iter().enumerate() { if let Some(id) = u32::try_from(index).ok().and_then(BoxId::from_index).and_then(&new_id) { let at = id.index() as usize; if kept.len() <= at { kept.resize(at + 1, QuickRange::default()); } kept[at] = range; } } self.ranges = kept; }
+    pub(crate) fn retain(&mut self, keep: impl Fn(BoxId) -> bool) { for (index, range) in self.ranges.iter_mut().enumerate() { let live = u32::try_from(index).ok().and_then(BoxId::from_index).is_some_and(&keep); if range.count > 0 && !live { *range = QuickRange::default(); } } }
+    /// The lines of a box at this width, when its last layout still covers the width.
+    pub(crate) fn lines(&self, box_id: BoxId, width: f32) -> Option<Lines> { let range = self.ranges.get(box_id.index() as usize).copied()?; range.covers(width).then(|| range.lines()) }
+    /// Try the quick path for a plain paragraph, and remember its width range.
+    pub(crate) fn find_plain(&mut self, text: &mut TextContext, boxes: &BoxTree, doc: &Document, style: &BoxStyle, style_id: StyleId, node: NodeId, inline: f32) -> Option<Lines> { find_plain(&mut self.quick, text, boxes, doc, style, style_id, node, inline) }
+    pub(crate) fn record(&mut self, box_id: BoxId, lines: &Lines) { let at = box_id.index() as usize; if self.ranges.len() <= at { self.ranges.resize(at + 1, QuickRange::default()); } self.ranges[at] = QuickRange::from_lines(lines); }
+}
+
+/// The style record of an effective style id, built on first use. Styles live for one pass.
+#[rustfmt::skip]
+#[inline(never)]
+fn ensure_style_id(quick: &mut Quick, boxes: &BoxTree, style_id: StyleId, fonts: &FontRegistry) -> Result<u32, u8> {
+    let key = style_id.0 as usize;
+    if let Some(&existing) = quick.styles.get(&key) { return if quick.style_list[existing as usize].ok { Ok(existing) } else { Err(R_BLOCK_STYLE) }; }
+    let style = boxes.style_by_id(style_id);
+    let reason = style_reason(style, &mut quick.style_fails);
+    let position = quick.style_list.len() as u32;
+    quick.style_list.push(build_style(style, fonts, reason.is_none()));
+    quick.styles.insert(key, position);
+    if reason.is_some() { Err(R_BLOCK_STYLE) } else { Ok(position) }
+}
+
+/// Try the quick path for a paragraph whose DOM children are text nodes only. No paragraph caches.
+#[rustfmt::skip]
+#[inline(never)]
+fn find_plain(quick: &mut Quick, text: &mut TextContext, boxes: &BoxTree, doc: &Document, style: &BoxStyle, style_id: StyleId, node: NodeId, inline: f32) -> Option<Lines> {
+    quick.quirks = false;
+    let block_qs = match ensure_style_id(quick, boxes, style_id, &text.fonts) { Ok(index) => index, Err(reason) => { quick.fail(doc, &[node], reason); return None; } };
+    let (mut flow, mut events, mut breaks, mut children) = (std::mem::take(&mut quick.flow), std::mem::take(&mut quick.events), std::mem::take(&mut quick.breaks), std::mem::take(&mut quick.children));
+    flow.clear(); events.clear(); children.clear();
+    quick.rare_para = false; quick.punct_para = false; quick.cjk_para = false; quick.text_rtl = false;
+    quick.text_bytes = 0; quick.text_seen = false; quick.text_prior_space = false; quick.text_prev_punct = None;
+    quick.bidi_open.clear(); quick.alignment.clear();
+    push_flat_children(doc, node, &mut children);
+    let outcome = (|| -> Result<(), u8> {
+        for &child in &children {
+            let Some(links) = doc.links(child) else { continue };
+            match links.kind {
+                NodeKind::Text => {
+                    let raw = doc.text(child).unwrap_or("");
+                    quick.text_bytes += raw.len() as u64;
+                    if raw.is_empty() { continue; }
+                    push_text_run(quick, doc, &mut flow, &mut events, raw, style_id, block_qs, BaselineShift::default(), Some(child))?;
+                }
+                NodeKind::Element => return Err(R_ELEMENT),
+                _ => {}
+            }
+        }
+        let (mut scratch, mut bidi) = (std::mem::take(&mut quick.scratch), std::mem::take(&mut quick.bidi));
+        let result = segment_events_inner(quick, text, boxes, &flow, &events, &mut breaks, &mut scratch, &mut bidi, false, false);
+        quick.scratch = scratch; quick.bidi = bidi;
+        result
+    })();
+    quick.flow = flow; quick.events = events; quick.breaks = breaks; quick.children = children;
+    if let Err(reason) = outcome { quick.fail(doc, &[node], reason); return None; }
+    if overflow_refused(quick, style, inline) { quick.fail(doc, &[node], R_OVERFLOW); return None; }
+    quick.quick_paragraphs += 1;
+    Some(break_para(quick, style, block_qs, inline, None, None, false))
+}
+
 /// The style record of `address`, built on first use. `address` is a computed style pointer, or
 /// the block's text style key, which is the same pointer with its aligned low bit set.
 #[inline(never)]
