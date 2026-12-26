@@ -524,6 +524,10 @@ pub(crate) fn indirect_eval(
         proposals: vm.proposals,
         preparse_min_bytes,
         in_indirect_eval: true,
+        source_text: match &source {
+            EvalSource::Shared(arc) => Some(Arc::clone(arc)),
+            EvalSource::Owned(_) => None,
+        },
         ..Default::default()
     };
     let mut program =
@@ -728,6 +732,10 @@ fn prepare_direct_eval(
         preparse_min_bytes,
         in_direct_eval: true,
         in_indirect_eval: false,
+        source_text: match &source {
+            EvalSource::Shared(arc) => Some(Arc::clone(arc)),
+            EvalSource::Owned(_) => None,
+        },
     };
     let mut program =
         crate::parser::parse_direct_eval(source.as_str(), &mut vm.atoms, strict, rules)?;

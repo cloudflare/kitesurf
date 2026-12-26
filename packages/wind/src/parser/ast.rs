@@ -8,8 +8,11 @@ use crate::atom::Atom;
 use crate::error::Span;
 
 mod arena;
+mod strings;
 pub mod visit;
-pub use arena::{ArenaMark, AstArena, StringPool};
+pub use arena::{ArenaMark, AstArena};
+pub use strings::StringPool;
+pub(crate) use strings::PoolStr;
 
 /// Index of an expression node in `AstArena::exprs`.
 #[repr(transparent)]

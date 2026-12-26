@@ -30,7 +30,7 @@ impl<'a> Compiler<'a> {
         {
             return self.emit_template(dst, parts, span);
         }
-        let (arena, strings) = (self.arena, self.strings);
+        let arena = self.arena;
         let mark = self.temp_mark();
         let start = self.alloc_temps(count as u16, span)?;
         let items = arena.template_parts(parts);
@@ -40,7 +40,7 @@ impl<'a> Compiler<'a> {
             match part {
                 TemplatePart::Quasi(quasi) => {
                     let id = quasi.cooked.unwrap_or(quasi.raw);
-                    self.emit_string_units(target, strings.units(id), span)?;
+                    self.emit_pool_str(target, id, span)?;
                 }
                 TemplatePart::Expr(expr) => {
                     self.compile_expr_to(*expr, target)?;
@@ -73,14 +73,13 @@ impl<'a> Compiler<'a> {
             match part {
                 TemplatePart::Quasi(quasi) => {
                     let id = quasi.cooked.unwrap_or(quasi.raw);
-                    let units = self.strings.units(id);
                     if first {
-                        self.emit_string_units(dst, units, span)?;
+                        self.emit_pool_str(dst, id, span)?;
                         first = false;
                     } else {
                         let mark = self.temp_mark();
                         let rhs = self.alloc_temp(span)?;
-                        self.emit_string_units(rhs, units, span)?;
+                        self.emit_pool_str(rhs, id, span)?;
                         self.emit_abc(Opcode::Add, dst, dst, rhs, span);
                         self.free_temps(mark);
                     }
@@ -295,10 +294,10 @@ impl<'a> Compiler<'a> {
         self.ctx_mut().consts.push(Value::UNDEFINED);
         for &(cooked, raw) in quasi_ids {
             let cooked_value = match cooked {
-                Some(id) => self.string_const_value(self.strings.units(id)),
+                Some(id) => self.pool_str_const_value(id),
                 None => Value::UNDEFINED,
             };
-            let raw_value = self.string_const_value(self.strings.units(raw));
+            let raw_value = self.pool_str_const_value(raw);
             self.ctx_mut().consts.push(cooked_value);
             self.ctx_mut().consts.push(raw_value);
         }

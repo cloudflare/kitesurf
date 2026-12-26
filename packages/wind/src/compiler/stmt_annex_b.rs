@@ -253,7 +253,7 @@ impl Compiler<'_> {
             let ExprKind::String(name) = self.arena.expr(test_id).kind else {
                 continue;
             };
-            let Some(prim) = type_operand(self.strings.units(name)) else {
+            let Some(prim) = type_operand(self.strings.slice(name)) else {
                 continue;
             };
             let index = usize::from(prim - PRIM_TYPE);

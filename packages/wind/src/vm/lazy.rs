@@ -146,7 +146,7 @@ pub(crate) fn compile_script_chunk(vm: &mut Vm, source: &str) -> Result<ChunkId,
     if vm.lazy_enabled && !vm.installing_builtins {
         return crate::compiler::lazy_store::compile_script_source(vm, source);
     }
-    compile_script_eager(vm, source, || source_text_from_str(source))
+    compile_script_eager(vm, source, None, || source_text_from_str(source))
 }
 
 /// Compiles one classic script from shared `SourceText` without copying its bytes.
@@ -158,12 +158,13 @@ pub(crate) fn compile_script_chunk_shared(
     if vm.lazy_enabled && !vm.installing_builtins {
         return crate::compiler::lazy_store::compile_script_source_shared(vm, source);
     }
-    compile_script_eager(vm, source, || Arc::clone(source))
+    compile_script_eager(vm, source, Some(Arc::clone(source)), || Arc::clone(source))
 }
 
 fn compile_script_eager(
     vm: &mut Vm,
     source: &str,
+    source_text: Option<SourceText>,
     into_text: impl FnOnce() -> SourceText,
 ) -> Result<ChunkId, JsError> {
     let first = vm.chunks.mark();
@@ -174,6 +175,7 @@ fn compile_script_eager(
         crate::parser::EvalRules {
             proposals: vm.proposals,
             skip_lazy_blocks: true,
+            source_text,
             ..Default::default()
         },
     )?;

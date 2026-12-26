@@ -507,7 +507,7 @@ impl Parser<'_> {
         match token.kind {
             TokenKind::String => {
                 let (id, span) = self.parse_string_token()?;
-                if !is_well_formed_utf16(self.arena.strings.units(id)) {
+                if !self.arena.strings.is_well_formed(id) {
                     return Err(JsError::syntax(
                         "String export name must be well-formed Unicode",
                         span,
@@ -533,7 +533,7 @@ impl Parser<'_> {
         match (left, right) {
             (ModuleExportName::Ident(a), ModuleExportName::Ident(b)) => a == b,
             (ModuleExportName::String(a), ModuleExportName::String(b)) => {
-                self.arena.strings.units(a) == self.arena.strings.units(b)
+                self.arena.strings.eq_str(a, b)
             }
             _ => false,
         }
@@ -702,28 +702,6 @@ impl Parser<'_> {
         }
         self.bump()
     }
-}
-
-fn is_well_formed_utf16(units: &[u16]) -> bool {
-    let mut index = 0;
-    while index < units.len() {
-        let unit = units[index];
-        if (0xD800..=0xDBFF).contains(&unit) {
-            let Some(&next) = units.get(index + 1) else {
-                return false;
-            };
-            if !(0xDC00..=0xDFFF).contains(&next) {
-                return false;
-            }
-            index += 2;
-            continue;
-        }
-        if (0xDC00..=0xDFFF).contains(&unit) {
-            return false;
-        }
-        index += 1;
-    }
-    true
 }
 
 #[cfg(test)]

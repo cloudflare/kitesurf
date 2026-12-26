@@ -55,6 +55,10 @@ fn has_lone_surrogate(units: &[u16]) -> bool {
     false
 }
 
+pub(crate) fn is_well_formed_utf16(units: &[u16]) -> bool {
+    !has_lone_surrogate(units)
+}
+
 /// Returns the parser input for a string, and whether it has placeholders for lone surrogates.
 /// Going through UTF-16 for all strings would take as long as reading the tokens.
 pub(crate) fn string_source(strings: &StringArena, id: StringId) -> (String, bool) {
@@ -320,6 +324,7 @@ pub(crate) struct EvalRules {
     pub(crate) preparse_min_bytes: u32,
     pub(crate) in_direct_eval: bool,
     pub(crate) in_indirect_eval: bool,
+    pub(crate) source_text: Option<crate::compiler::bytecode::SourceText>,
 }
 
 pub(crate) fn parse_script_rules(
@@ -349,6 +354,9 @@ pub(super) fn parse_script_inner(
     parser.ctx.await_reserved |= rules.await_reserved;
     parser.ctx.yield_reserved |= rules.yield_reserved;
     parser.preparse_min_bytes = preparse::entry_min_bytes(&rules, source.len(), nested);
+    if let Some(source_text) = rules.source_text {
+        parser.arena.strings.attach_source(source_text);
+    }
     parser.preparse_nested_only = nested;
     parser.eval_privates = rules.privates;
     parser.decode_surrogates = rules.decode_surrogates;

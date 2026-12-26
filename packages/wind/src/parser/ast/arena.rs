@@ -2,7 +2,8 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Arena storage, pooled ranges, and UTF-16 literal string pool.
+//! Arena storage and pooled ranges; literal strings live in the sibling `strings` module.
+//! Arena nodes own their pooled index vectors for speculative rollback.
 
 #![allow(private_interfaces)]
 
@@ -17,124 +18,10 @@ use super::{
     PatProp, PropAst, PropId, Range, Stmt, StmtId, StmtKind, StrId, SwitchCase, TemplatePart,
     VarDeclarator,
 };
+use super::strings::StringPool;
 use crate::atom::Atom;
 use crate::compiler::bytecode::ConstArray;
 use crate::error::Span;
-
-#[derive(Debug)]
-struct StrSpan {
-    start: u32,
-    len: u32,
-}
-
-/// UTF-16 literal string pool preserving lone surrogates.
-#[derive(Debug)]
-pub struct StringPool {
-    strs: Vec<StrSpan>,
-    utf16: Vec<u16>,
-}
-
-impl StringPool {
-    fn new() -> Self {
-        Self {
-            strs: vec![StrSpan { start: 0, len: 0 }],
-            utf16: Vec::new(),
-        }
-    }
-
-    fn reserve(&mut self, strs: usize, units: usize) {
-        self.strs.reserve(strs);
-        self.utf16.reserve(units);
-    }
-
-    fn mark(&self) -> (usize, usize) {
-        (self.strs.len(), self.utf16.len())
-    }
-
-    fn rewind(&mut self, mark: (usize, usize)) {
-        self.strs.truncate(mark.0);
-        self.utf16.truncate(mark.1);
-    }
-
-    /// Interns a slice of UTF-16 code units and returns its stable id.
-    pub fn push_utf16(&mut self, units: &[u16]) -> StrId {
-        if units.is_empty() {
-            return StrId(0);
-        }
-        let start = self.utf16.len() as u32;
-        self.utf16.extend_from_slice(units);
-        let id = StrId(self.strs.len() as u32);
-        self.strs.push(StrSpan {
-            start,
-            len: units.len() as u32,
-        });
-        id
-    }
-
-    /// Interns a UTF-8 string, widening to UTF-16.
-    pub fn push_str(&mut self, text: &str) -> StrId {
-        if text.is_empty() {
-            return StrId(0);
-        }
-        if text.is_ascii() {
-            let start = self.utf16.len() as u32;
-            self.utf16.extend(text.bytes().map(u16::from));
-            let id = StrId(self.strs.len() as u32);
-            self.strs.push(StrSpan {
-                start,
-                len: text.len() as u32,
-            });
-            return id;
-        }
-        let mut units = Vec::with_capacity(text.len());
-        for ch in text.chars() {
-            let mut buf = [0u16; 2];
-            units.extend_from_slice(ch.encode_utf16(&mut buf));
-        }
-        self.push_utf16(&units)
-    }
-
-    /// Returns the UTF-16 code units of `id`.
-    #[inline]
-    pub fn units(&self, id: StrId) -> &[u16] {
-        let Some(span) = self.strs.get(id.0 as usize) else {
-            return &[];
-        };
-        let start = span.start as usize;
-        let end = start + span.len as usize;
-        &self.utf16[start..end]
-    }
-
-    /// Returns the number of UTF-16 code units of `id`.
-    #[inline]
-    pub fn units_len(&self, id: StrId) -> usize {
-        self.strs
-            .get(id.0 as usize)
-            .map_or(0, |span| span.len as usize)
-    }
-
-    /// The text of `id` as the name of a property, which keeps lone surrogates.
-    pub(crate) fn name(&self, id: StrId) -> String {
-        crate::names::from_units(self.units(id))
-    }
-
-    /// Converts `id` to a Rust string, replacing lone surrogates lossily.
-    pub fn to_lossy_string(&self, id: StrId) -> String {
-        String::from_utf16_lossy(self.units(id))
-    }
-
-    /// Compares `id` against an ASCII byte string.
-    pub fn eq_ascii(&self, id: StrId, text: &str) -> bool {
-        let units = self.units(id);
-        if units.len() != text.len() {
-            return false;
-        }
-        units
-            .iter()
-            .zip(text.bytes())
-            .all(|(u, b)| *u == u16::from(b))
-    }
-}
 
 /// Flat arena owning every parsed AST node and pooled list.
 #[derive(Debug)]
@@ -226,7 +113,7 @@ pub struct ArenaMark {
     export_spec_list: usize,
     import_attr_list: usize,
     name_list: usize,
-    strings: (usize, usize),
+    strings: (usize, usize, usize),
 }
 
 fn append_slice<T: Copy>(dst: &mut Vec<T>, items: &[T]) -> Range {
@@ -351,7 +238,7 @@ impl AstArena {
         arena.prop_list.reserve(small / 224);
         arena.declarator_list.reserve(small / 96);
         arena.array_elem_list.reserve(small / 512);
-        arena.strings.reserve(small / 96, small / 8);
+        arena.strings.reserve_strs(small / 96);
         // Reserve `exprs` last so it sits at the heap tail and can grow in place
         // without being pinned by smaller AST lists allocated alongside it.
         arena.exprs.reserve(exprs);

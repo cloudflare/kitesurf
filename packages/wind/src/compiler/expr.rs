@@ -279,10 +279,7 @@ impl<'a> Compiler<'a> {
                 self.emit_load_prim(PrimKind::Null, dst, span);
                 Ok(())
             }
-            ExprKind::String(id) => {
-                let strings = self.strings;
-                self.emit_string_units(dst, strings.units(*id), span)
-            }
+            ExprKind::String(id) => self.emit_pool_str(dst, *id, span),
             ExprKind::BigInt(id) => self.emit_bigint(dst, *id, span),
             ExprKind::RegExp { pattern, flags } => self.emit_regexp(dst, *pattern, *flags, span),
             ExprKind::Identifier(atom) => self.emit_identifier_into(*atom, span.start, span, dst),

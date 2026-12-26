@@ -126,8 +126,14 @@ pub(crate) fn decode_string(
     }
     let raw = &source[start + 1..end - 1];
     let bytes = raw.as_bytes();
-    // No escapes: push_str decodes UTF-8; only surrogate placeholders need decode_units.
+    // No escapes: unescaped ASCII points into the attached source, and only surrogate
+    // placeholders need decode_units.
     if memchr(b'\\', bytes).is_none() && (!decode_surrogates || bytes.is_ascii()) {
+        if bytes.is_ascii() {
+            return Ok(arena
+                .strings
+                .push_source_ascii(source, start + 1, bytes.len()));
+        }
         return Ok(arena.strings.push_str(raw));
     }
     let units = decode_units::<STRING_UNITS>(
@@ -526,6 +532,16 @@ pub(crate) fn decode_template_quasi(
     let bytes = source.as_bytes();
     let start = span.start as usize;
     let end = span.end as usize;
+    let raw_slice = &bytes[start..end];
+    if memchr2(b'\\', b'\r', raw_slice).is_none() && raw_slice.is_ascii() {
+        let id = arena
+            .strings
+            .push_source_ascii(source, start, raw_slice.len());
+        return Ok(TemplateQuasi {
+            cooked: Some(id),
+            raw: id,
+        });
+    }
     let raw_units = decode_units::<RAW_UNITS>(bytes, source, start, end, false, decode_surrogates)?;
     let raw = arena.strings.push_utf16(&raw_units);
     let cooked =

@@ -197,10 +197,7 @@ impl<'a> Compiler<'a> {
         if items.len() >= CONST_ARRAY_MIN_LEN
             && items.len() <= crate::builtins::MAX_DENSE_ARRAY_LEN as usize
         {
-            let strings = self.strings;
-            let packed = pack_const_array(arena, items, &mut |id| {
-                self.string_const_value(strings.units(id))
-            });
+            let packed = pack_const_array(arena, items, &mut |id| self.pool_str_const_value(id));
             if let Some(const_array) = packed {
                 if let ConstArray::Values(values) = &const_array {
                     for &value in values.iter().filter(|value| value.is_string()) {

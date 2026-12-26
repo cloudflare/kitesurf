@@ -493,13 +493,20 @@ impl<'a> Compiler<'a> {
             ExprKind::Number(n) => Some(Folded::Number(*n)),
             ExprKind::Boolean(b) => Some(Folded::Bool(*b)),
             ExprKind::Null => Some(Folded::Null),
-            ExprKind::String(id) => {
-                let units = self.strings.units(*id);
-                if units.len() > 4096 {
-                    return None;
+            ExprKind::String(id) => match self.strings.slice(*id) {
+                PoolStr::Ascii(bytes) => {
+                    if bytes.len() > 4096 {
+                        return None;
+                    }
+                    Some(Folded::Str(bytes.iter().map(|&b| u16::from(b)).collect()))
                 }
-                Some(Folded::Str(SmallVec::from_slice(units)))
-            }
+                PoolStr::Utf16(units) => {
+                    if units.len() > 4096 {
+                        return None;
+                    }
+                    Some(Folded::Str(SmallVec::from_slice(units)))
+                }
+            },
             ExprKind::Paren { inner } => self.fold_expr_depth(*inner, depth + 1),
             ExprKind::Unary { op, arg } => self.fold_unary(*op, *arg, depth),
             ExprKind::Binary { op, left, right } => {
@@ -582,8 +589,7 @@ impl<'a> Compiler<'a> {
         flags: RegExpFlags,
         span: Span,
     ) -> Result<(), JsError> {
-        let strings = self.strings;
-        let pattern_id = self.heap.strings.intern_utf16(strings.units(pattern));
+        let pattern_id = self.intern_pool_str(pattern);
         let pat_idx = self.intern_const(Value::from_string(pattern_id))?;
         if let Ok(pat) = u16::try_from(pat_idx) {
             let payload = u32::from(pat) | (u32::from(flags.0) << 16);
