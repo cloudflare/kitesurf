@@ -39,6 +39,8 @@ pub struct RecordRead<'a> {
     pub(crate) index: &'a NodeIndex,
     pub(crate) line_cache: Option<LineCache<'a>>,
     pub(crate) borrowed_lines: OnceCell<Vec<OnceCell<Option<LinesRef>>>>,
+    #[allow(dead_code)]
+    _calcs: crate::style_extract::CalcGuard,
 }
 
 #[derive(Clone, Copy)]
@@ -444,6 +446,7 @@ impl LayoutEngine {
     /// The records of the last layout, with the tables that read them. None when the old
     /// layout owns the page.
     pub fn record_read<'a>(&'a self, doc: &'a Document) -> Option<RecordRead<'a>> {
+        let calcs = self.calcs.enter();
         let records = self.records.as_deref()?.read_records();
         let index = self.record_index.get_or_init(|| NodeIndex::build(records));
         let styles = self.record_styles.get_or_init(|| ReadStyles::new(records));
@@ -457,6 +460,7 @@ impl LayoutEngine {
             index,
             line_cache,
             borrowed_lines: OnceCell::new(),
+            _calcs: calcs,
         })
     }
 

@@ -717,7 +717,13 @@ fn build_contribution_item(
         row: (area.y, area.row_span),
     };
     let gaps = (frame.gap_c, frame.gap_r);
-    let names = lend_names(child_id, child_style, lines, covered);
+    let names = lend_names(
+        ctx.boxes.subgrid_names(),
+        child_id,
+        child_style,
+        lines,
+        covered,
+    );
     let space = unsized_tracks(child_style, lines, covered, gaps, root.space);
     let c = contribution(
         ctx,

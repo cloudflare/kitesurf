@@ -138,6 +138,7 @@ pub struct LayoutCacheEntry {
 #[derive(Debug, Default)]
 pub struct LayoutEngine {
     boxes: BoxTree,
+    calcs: crate::style_extract::CalcStore,
     fragments: FragmentTree,
     cache: LayoutCache,
     scroll: ScrollState,
@@ -773,6 +774,7 @@ impl LayoutEngine {
         text: &mut TextContext,
         incremental: bool,
     ) -> &FragmentTree {
+        let _calcs = self.calcs.enter();
         const MAX_AUTO_PASSES: usize = 4;
         let mut converged = false;
         for _ in 0..MAX_AUTO_PASSES {
@@ -993,6 +995,7 @@ impl LayoutEngine {
         text: &mut TextContext,
         incremental: bool,
     ) -> &FragmentTree {
+        self.boxes.clear_subgrid_names();
         self.shaped_view = None;
         self.evicted_inlines = None;
         self.print_dead_text = 0;
@@ -1803,6 +1806,7 @@ impl LayoutEngine {
         text: &mut TextContext,
         skip_giant: bool,
     ) -> usize {
+        let _calcs = self.calcs.enter();
         let view = TextView {
             scroll: self.scroll.clone(),
             keep_extent: self.inline_keep_extent,
@@ -2045,6 +2049,7 @@ impl LayoutEngine {
     /// Drop the lines of text far from the kept print rows, keeping lookups that eviction cannot
     /// change and compacting line storage only after enough dead lines have piled up.
     pub fn evict_far_text_for_print(&mut self) {
+        let _calcs = self.calcs.enter();
         let limit = crate::far_text::TEXT_BUDGET.max(2 * self.text_left);
         if !self.inline_eviction_disabled && self.fragments.text_bytes() > limit {
             self.drop_far_lines_for_print();
@@ -2053,6 +2058,7 @@ impl LayoutEngine {
 
     /// Drop the lines that a print rebuilt far from the view once the print has finished.
     pub fn release_far_text_for_print(&mut self) {
+        let _calcs = self.calcs.enter();
         if !self.inline_eviction_disabled {
             self.drop_far_lines_for_print();
         }
@@ -2152,6 +2158,7 @@ impl LayoutEngine {
         text: &mut TextContext,
         id: FragmentId,
     ) -> bool {
+        let _calcs = self.calcs.enter();
         self.shaped_view = None;
         self.evicted_inlines = None;
         if self.ensure_columns_shaped(doc, text, id) {
@@ -2200,6 +2207,7 @@ impl LayoutEngine {
         text: &mut TextContext,
         id: FragmentId,
     ) -> bool {
+        let _calcs = self.calcs.enter();
         if !self.fragments.has_evicted() {
             return false;
         }
@@ -3124,16 +3132,19 @@ impl LayoutEngine {
 
     /// Viewport-space bounding client rect for a DOM node.
     pub fn bounding_client_rect(&self, node: NodeId) -> Option<PhysicalRect> {
+        let _calcs = self.calcs.enter();
         query::bounding_client_rect(&self.fragments, node, &self.scroll)
     }
 
     /// Topmost hit-test result at a viewport point.
     pub fn hit_test(&self, hit_point: PhysicalPoint) -> Option<query::HitTestResult> {
+        let _calcs = self.calcs.enter();
         self.hit_candidates(hit_point).next()
     }
 
     /// All hit-test results at a viewport point, topmost first.
     pub fn hit_test_stack(&self, hit_point: PhysicalPoint) -> Vec<query::HitTestResult> {
+        let _calcs = self.calcs.enter();
         self.hit_candidates(hit_point).collect()
     }
 
@@ -3169,6 +3180,7 @@ impl LayoutEngine {
     /// The pseudo-element a hit landed in. The hit's own node is the originating element, so
     /// this is the only way to tell `::before` or `::after` from the element itself.
     pub fn hit_pseudo(&self, hit: query::HitTestResult) -> Option<PseudoElement> {
+        let _calcs = self.calcs.enter();
         let fragment = self.fragments.get(hit.fragment_id)?;
         Some(self.enclosing_pseudo_box(fragment.box_id)?.pseudo)
     }
@@ -3218,16 +3230,19 @@ impl LayoutEngine {
 
     /// Viewport-space client rects for a DOM node.
     pub fn client_rects(&self, node: NodeId) -> Vec<PhysicalRect> {
+        let _calcs = self.calcs.enter();
         query::client_rects(&self.fragments, node, &self.scroll)
     }
 
     /// Layout offset metrics for a DOM node.
     pub fn offset_metrics(&self, node: NodeId) -> Option<query::OffsetMetrics> {
+        let _calcs = self.calcs.enter();
         query::offset_metrics(&self.fragments, node)
     }
 
     /// Scroll metrics for a DOM node under the current scroll state.
     pub fn scroll_metrics(&self, node: NodeId) -> Option<query::ScrollMetrics> {
+        let _calcs = self.calcs.enter();
         query::scroll_metrics(&self.fragments, node, &self.scroll)
     }
 

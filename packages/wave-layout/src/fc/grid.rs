@@ -57,8 +57,6 @@ use subgrid_items::{collect_subgrid_items, map_axis, RootGrid, RootTracks};
 
 thread_local! {
     static PROBE_DEPTH: Cell<u8> = const { Cell::new(0) };
-    static SUBGRID_NAMES: RefCell<FxHashMap<(BoxId, bool), Vec<Vec<String>>>> =
-        RefCell::new(FxHashMap::default());
 }
 
 struct ProbeGuard;
@@ -465,7 +463,13 @@ pub fn measure_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace)
     } else {
         axis_line_names(style, Axis::Rows, row_defs.len(), row_auto)
     };
-    merge_inherited_names(id, style, &mut col_names, &mut row_names);
+    merge_inherited_names(
+        ctx.boxes.subgrid_names(),
+        id,
+        style,
+        &mut col_names,
+        &mut row_names,
+    );
     let fixed_rows = item_row_tracks(&row_defs, nr, row_gap, container_block_basis);
     let fixed_cols = fixed_row_tracks(&col_defs, space.pct_inline);
     let (mut items, _) = collect(
@@ -846,7 +850,13 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
     } else {
         axis_line_names(style, Axis::Rows, row_defs.len(), row_auto)
     };
-    merge_inherited_names(id, style, &mut col_names, &mut row_names);
+    merge_inherited_names(
+        ctx.boxes.subgrid_names(),
+        id,
+        style,
+        &mut col_names,
+        &mut row_names,
+    );
     let fixed_rows = item_row_tracks(&row_defs, nr, gap_r, definite_b);
     let fixed_cols = fixed_row_tracks(&col_defs, Some(content_i));
     let mut item_space = space.clone();
@@ -1255,7 +1265,13 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             col: (item.x, item.col.span),
             row: (item.y, item.row.span),
         };
-        let _names = lend_names(item.id, child_style, lines, covered);
+        let _names = lend_names(
+            ctx.boxes.subgrid_names(),
+            item.id,
+            child_style,
+            lines,
+            covered,
+        );
         let measure_space = placed_tracks(child_style, lines, covered, tracks, &item_space);
         let Contribution {
             min_i: old_min_i,
@@ -2003,7 +2019,13 @@ fn collect(
                 col: (col_start, col.span),
                 row: (row_start, row.span),
             };
-            let _names = lend_names(child_id, child_style, lines, covered);
+            let _names = lend_names(
+                ctx.boxes.subgrid_names(),
+                child_id,
+                child_style,
+                lines,
+                covered,
+            );
             contribution(
                 ctx,
                 child_id,
@@ -2129,12 +2151,13 @@ fn probe_orthogonal_block(
 
 /// Add the line names that a subgrid takes from its parent.
 fn merge_inherited_names(
+    names: &RefCell<FxHashMap<(BoxId, bool), Vec<Vec<String>>>>,
     id: BoxId,
     style: &BoxStyle,
     col_names: &mut Vec<Vec<String>>,
     row_names: &mut Vec<Vec<String>>,
 ) {
-    let inherited = |rows: bool| SUBGRID_NAMES.with(|map| map.borrow().get(&(id, rows)).cloned());
+    let inherited = |rows: bool| names.borrow().get(&(id, rows)).cloned();
     if matches!(style.grid_template_columns(), GridTrackList::Subgrid) {
         if let Some(names) = inherited(false) {
             *col_names = merge_subgrid_names(names, col_names);
@@ -3836,7 +3859,8 @@ fn base_total(tracks: &[Track]) -> f32 {
     tracks.iter().map(|t| t.times(t.base)).sum()
 }
 
-/// The entries that hold the grid tracks from `start` to `end`. An item edge always starts an entry.
+/// The entries that hold the grid tracks from `start` to `end`. An item edge always
+/// starts an entry.
 pub(crate) fn covered(tracks: &[Track], start: usize, end: usize) -> Range<usize> {
     let entry = |line: usize| match tracks.get(line) {
         Some(track) if track.start == line => line,
@@ -4862,7 +4886,10 @@ fn measure_auto_row_heights(
                 if reversed {
                     names.reverse();
                 }
-                SUBGRID_NAMES.with(|map| map.borrow_mut().insert((item.id, false), names));
+                boxes
+                    .subgrid_names()
+                    .borrow_mut()
+                    .insert((item.id, false), names);
             }
             let mut cs = trial_space(ctx, item, s, space, style, ai, sub_c);
             let (probed, trial) = if keepable {
@@ -4879,7 +4906,7 @@ fn measure_auto_row_heights(
                 trial,
             });
             if sub_col {
-                SUBGRID_NAMES.with(|map| map.borrow_mut().remove(&(item.id, false)));
+                boxes.subgrid_names().borrow_mut().remove(&(item.id, false));
             }
             (
                 probed.block_size(mode),
@@ -5454,7 +5481,7 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
         col: (i.x, i.col.span),
         row: (i.y, i.row.span),
     };
-    let names = lend_names(i.id, s, lines, covered);
+    let names = lend_names(ctx.boxes.subgrid_names(), i.id, s, lines, covered);
     if keeps_height {
         leave_height_open(&mut cs);
     }
@@ -8852,5 +8879,35 @@ mod tests {
         );
         let (f, r) = layout(&t, root, &space(800.0, 600.0));
         close(find(&f, r, second).border_rect.y, 12.0);
+    }
+
+    #[test]
+    fn subgrid_names_are_owned_by_the_box_tree_and_restored_on_drop() {
+        let tree_a = crate::box_tree::BoxTree::new();
+        let tree_b = crate::box_tree::BoxTree::new();
+        let parent_style = BoxStyle::default();
+        let child_style = BoxStyle::default().with_rare_field(|rare| {
+            let grid = rare.grid.get_or_insert_with(Default::default);
+            grid.template_columns = GridTrackList::Subgrid;
+            grid.template_rows = GridTrackList::Subgrid;
+        });
+        let names = [vec!["a".to_string()], vec!["b".to_string()]];
+        let parent = ParentLines {
+            style: &parent_style,
+            mode: WritingMode::HorizontalTb,
+            dir: Direction::Ltr,
+            cols: &names,
+            rows: &names,
+        };
+        let lines = Lines {
+            col: (0, 1),
+            row: (0, 1),
+        };
+        let id = BoxId::from_index(1).expect("box id");
+        let lent = lend_names(tree_a.subgrid_names(), id, &child_style, parent, lines);
+        assert!(!tree_a.subgrid_names().borrow().is_empty());
+        assert!(tree_b.subgrid_names().borrow().is_empty());
+        drop(lent);
+        assert!(tree_a.subgrid_names().borrow().is_empty());
     }
 }

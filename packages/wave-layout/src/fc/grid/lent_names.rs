@@ -24,33 +24,33 @@ pub(super) struct Lines {
 }
 
 /// The inherited line names of one subgrid. They are gone once this value is dropped.
-pub(super) struct LentNames {
+pub(super) struct LentNames<'a> {
+    names: &'a RefCell<FxHashMap<(BoxId, bool), Vec<Vec<String>>>>,
     id: BoxId,
     before: [Option<Option<Vec<Vec<String>>>>; 2],
 }
 
-impl Drop for LentNames {
+impl Drop for LentNames<'_> {
     fn drop(&mut self) {
-        SUBGRID_NAMES.with(|map| {
-            let mut map = map.borrow_mut();
-            for (rows, before) in [false, true].into_iter().zip(&mut self.before) {
-                match before.take() {
-                    Some(Some(names)) => map.insert((self.id, rows), names),
-                    Some(None) => map.remove(&(self.id, rows)),
-                    None => None,
-                };
-            }
-        });
+        let mut map = self.names.borrow_mut();
+        for (rows, before) in [false, true].into_iter().zip(&mut self.before) {
+            match before.take() {
+                Some(Some(names)) => map.insert((self.id, rows), names),
+                Some(None) => map.remove(&(self.id, rows)),
+                None => None,
+            };
+        }
     }
 }
 
 /// Lend the names of the lines that `id` covers. Only its subgridded axes take any.
-pub(super) fn lend_names(
+pub(super) fn lend_names<'a>(
+    table: &'a RefCell<FxHashMap<(BoxId, bool), Vec<Vec<String>>>>,
     id: BoxId,
     style: &BoxStyle,
     parent: ParentLines<'_>,
     lines: Lines,
-) -> LentNames {
+) -> LentNames<'a> {
     let lend = |list: &GridTrackList, own_axis: Axis| {
         if !matches!(list, GridTrackList::Subgrid) {
             return None;
@@ -71,13 +71,17 @@ pub(super) fn lend_names(
             sliced.reverse();
         }
         let key = (id, own_axis == Axis::Rows);
-        Some(SUBGRID_NAMES.with(|map| map.borrow_mut().insert(key, sliced)))
+        Some(table.borrow_mut().insert(key, sliced))
     };
     let before = [
         lend(style.grid_template_columns(), Axis::Columns),
         lend(style.grid_template_rows(), Axis::Rows),
     ];
-    LentNames { id, before }
+    LentNames {
+        names: table,
+        id,
+        before,
+    }
 }
 
 /// The track sizes of a grid, with its column gap and its row gap.

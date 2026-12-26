@@ -388,6 +388,8 @@ pub struct BoxTree {
     counters: splice::CounterUse,
     dropped: usize,
     root: Option<BoxId>,
+    /// Line names lent to subgrids of this tree during layout, keyed by box and axis.
+    subgrid_names: std::cell::RefCell<FxHashMap<(BoxId, bool), Vec<Vec<String>>>>,
 }
 
 impl BoxTree {
@@ -399,6 +401,20 @@ impl BoxTree {
     /// Reset all boxes, styles, and side tables.
     pub fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    /// The subgrid line-name table owned by this box tree.
+    #[inline]
+    pub(crate) fn subgrid_names(
+        &self,
+    ) -> &std::cell::RefCell<FxHashMap<(BoxId, bool), Vec<Vec<String>>>> {
+        &self.subgrid_names
+    }
+
+    /// Forget line names left by a layout pass that did not finish.
+    #[inline]
+    pub(crate) fn clear_subgrid_names(&self) {
+        self.subgrid_names.borrow_mut().clear();
     }
 
     /// Give back spare room that the tree's vectors and maps grew for a larger page.

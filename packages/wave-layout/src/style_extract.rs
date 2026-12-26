@@ -8,7 +8,7 @@ use std::cell::{Cell, RefCell};
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroU32;
 use std::ops::{Deref, DerefMut};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rustc_hash::FxHashMap;
 use thin_vec::ThinVec;
@@ -1012,11 +1012,13 @@ macro_rules! rare_style_fields {
                 $(#[$meta])*
                 pub $name: $ty,
             )*
+            /// Transform waiting on the used box size, owned and reclaimed with this style.
+            deferred_transform: DeferredSlot,
         }
 
         impl Default for RareBoxStyle {
             fn default() -> Self {
-                Self { $($name: $default,)* }
+                Self { $($name: $default,)* deferred_transform: DeferredSlot(None) }
             }
         }
     };
@@ -1111,7 +1113,7 @@ impl StyleInterner {
 
     fn adopt_rare(&mut self, rare: Option<Arc<RareBoxStyle>>) -> Option<Arc<RareBoxStyle>> {
         let rare = rare?;
-        // A transform that waits on layout is looked up by the address of its rare style.
+        // A transform that waits on layout is owned by its rare style.
         if has_deferred_transform(&rare) {
             return Some(rare);
         }
@@ -1143,10 +1145,7 @@ impl StyleInterner {
 }
 
 fn has_deferred_transform(rare: &Arc<RareBoxStyle>) -> bool {
-    let key = Arc::as_ptr(rare) as *const RareBoxStyle as usize;
-    DEFERRED_TRANSFORMS
-        .try_with(|map| map.borrow().contains_key(&key))
-        .unwrap_or(false)
+    rare.deferred_transform.0.is_some()
 }
 
 impl RareBoxStyle {
@@ -1197,7 +1196,7 @@ pub struct DeferredTransform {
 }
 
 /// Resolved state for a transform deferred until the used box size is known.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct TransformState {
     deferred: DeferredTransform,
     resolved: Cell<Option<[f32; 6]>>,
@@ -1205,17 +1204,13 @@ struct TransformState {
     origin_pct: Cell<[f32; 2]>,
 }
 
-thread_local! {
-    static DEFERRED_TRANSFORMS: RefCell<FxHashMap<usize, TransformState>> =
-        RefCell::new(FxHashMap::default());
-}
+/// Owned deferred transform state; equality ignores the resolved cache like the old map.
+#[derive(Clone, Debug)]
+struct DeferredSlot(Option<Box<TransformState>>);
 
-impl Drop for RareBoxStyle {
-    fn drop(&mut self) {
-        let key = self as *const RareBoxStyle as usize;
-        let _ = DEFERRED_TRANSFORMS.try_with(|map| {
-            map.borrow_mut().remove(&key);
-        });
+impl PartialEq for DeferredSlot {
+    fn eq(&self, _other: &Self) -> bool {
+        true
     }
 }
 
@@ -1541,19 +1536,67 @@ impl BoxStyle {
 
     /// Drop the rare fields that inline text does not inherit, keeping the inherited ones.
     pub fn keep_inherited_rare(&mut self) {
-        let Some(rare) = self.rare.as_deref() else { return };
+        let Some(rare) = self.rare.as_deref() else {
+            return;
+        };
         let RareBoxStyle {
-            transform: _, transform_origin_pct: _, align_content_unsafe: _, clips_paint_contain: _,
-            aspect_ratio_auto: _, grid: _, column_count: _, column_width: _, column_height: _,
-            block_align: _, anchor: _, cold: _, padding: _, inset: _, min_width: _, min_height: _,
-            max_width: _, max_height: _, aspect_ratio: _, z_index: _, opacity: _, order: _,
-            flex_direction: _, flex_wrap: _, flex_grow: _, flex_shrink: _, flex_basis: _,
-            align_items: _, align_self: _, align_content: _, justify_content: _, justify_items: _,
-            justify_self: _, row_gap: _, column_gap: _, table_layout: _, line_clamp: _,
-            break_before: _, break_after: _, break_inside: _,
-            border_collapse, border_spacing, caption_side, font_stretch, text_align_last,
-            text_indent, indented_lines, orphans, widows, tab_size, letter_spacing,
-            word_spacing, list_style_type, ruby_align, ruby_overhang, text_box,
+            transform: _,
+            transform_origin_pct: _,
+            align_content_unsafe: _,
+            clips_paint_contain: _,
+            aspect_ratio_auto: _,
+            grid: _,
+            column_count: _,
+            column_width: _,
+            column_height: _,
+            block_align: _,
+            anchor: _,
+            cold: _,
+            deferred_transform: _,
+            padding: _,
+            inset: _,
+            min_width: _,
+            min_height: _,
+            max_width: _,
+            max_height: _,
+            aspect_ratio: _,
+            z_index: _,
+            opacity: _,
+            order: _,
+            flex_direction: _,
+            flex_wrap: _,
+            flex_grow: _,
+            flex_shrink: _,
+            flex_basis: _,
+            align_items: _,
+            align_self: _,
+            align_content: _,
+            justify_content: _,
+            justify_items: _,
+            justify_self: _,
+            row_gap: _,
+            column_gap: _,
+            table_layout: _,
+            line_clamp: _,
+            break_before: _,
+            break_after: _,
+            break_inside: _,
+            border_collapse,
+            border_spacing,
+            caption_side,
+            font_stretch,
+            text_align_last,
+            text_indent,
+            indented_lines,
+            orphans,
+            widows,
+            tab_size,
+            letter_spacing,
+            word_spacing,
+            list_style_type,
+            ruby_align,
+            ruby_overhang,
+            text_box,
         } = rare;
         let mut kept = RareBoxStyle::default();
         (kept.border_collapse, kept.border_spacing) = (*border_collapse, *border_spacing);
@@ -1562,8 +1605,12 @@ impl BoxStyle {
         (kept.indented_lines, kept.orphans, kept.widows) = (*indented_lines, *orphans, *widows);
         (kept.tab_size, kept.letter_spacing, kept.word_spacing) =
             (*tab_size, *letter_spacing, *word_spacing);
-        (kept.list_style_type, kept.ruby_align, kept.ruby_overhang, kept.text_box) =
-            (*list_style_type, *ruby_align, *ruby_overhang, *text_box);
+        (
+            kept.list_style_type,
+            kept.ruby_align,
+            kept.ruby_overhang,
+            kept.text_box,
+        ) = (*list_style_type, *ruby_align, *ruby_overhang, *text_box);
         self.rare = kept.into_shared();
     }
 
@@ -1782,16 +1829,7 @@ impl BoxStyle {
         rare.transform_origin_pct = self.transform_origin_pct();
         rare.keeps_auto_min = axes;
         rare.normalize_cold();
-        let rare = Arc::new(rare);
-        // The part of a transform that waits for the size of the box is kept by address.
-        if let Some(old) = self.rare.as_ref() {
-            DEFERRED_TRANSFORMS.with(|map| {
-                let mut map = map.borrow_mut();
-                let state = map.get(&(Arc::as_ptr(old) as usize)).cloned();
-                state.and_then(|state| map.insert(Arc::as_ptr(&rare) as usize, state));
-            });
-        }
-        self.rare = Some(rare);
+        self.rare = Some(Arc::new(rare));
     }
 
     /// Whether the automatic minimum also holds in the width (0) or the height (1).
@@ -1866,11 +1904,7 @@ impl BoxStyle {
 
     fn deferred_state<T>(&self, read: impl FnOnce(&TransformState) -> T) -> Option<T> {
         let rare = self.rare.as_ref()?;
-        let key = Arc::as_ptr(rare) as *const RareBoxStyle as usize;
-        DEFERRED_TRANSFORMS
-            .try_with(|map| map.borrow().get(&key).map(read))
-            .ok()
-            .flatten()
+        rare.deferred_transform.0.as_deref().map(read)
     }
 
     /// CSS transform matrix, if the element has one.
@@ -1909,12 +1943,10 @@ impl BoxStyle {
         let Some(rare) = &self.rare else {
             return;
         };
-        let key = Arc::as_ptr(rare) as *const RareBoxStyle as usize;
-        let _ = DEFERRED_TRANSFORMS.try_with(|map| {
-            let mut map = map.borrow_mut();
-            let Some(state) = map.get_mut(&key) else {
-                return;
-            };
+        let Some(state) = rare.deferred_transform.0.as_deref() else {
+            return;
+        };
+        {
             let deferred = state.deferred;
             let mut matrix = [0.0f32; 16];
             for i in 0..16 {
@@ -1946,7 +1978,7 @@ impl BoxStyle {
             };
             state.resolved.set(resolved);
             state.origin_pct.set(origin_pct);
-        });
+        }
     }
 
     /// Concatenated string content of a `content` property.
@@ -2083,7 +2115,7 @@ impl BoxStyle {
         }
         h.vertical_align(self.vertical_align);
         match self.rare.as_deref() {
-            Some(rare) => h.hash_rare(self, rare),
+            Some(rare) => h.hash_rare(rare),
             None => h.u8(0),
         }
         h.finish()
@@ -2494,10 +2526,15 @@ impl StyleHasher {
     /// Hash every field of the out-of-line style and the deferred transform it owns.
     #[cold]
     #[inline(never)]
-    fn hash_rare(&mut self, style: &BoxStyle, rare: &RareBoxStyle) {
+    fn hash_rare(&mut self, rare: &RareBoxStyle) {
         self.u8(1);
         self.rare(rare);
-        match style.deferred_state(|state| state.deferred) {
+        match rare
+            .deferred_transform
+            .0
+            .as_deref()
+            .map(|state| state.deferred)
+        {
             Some(deferred) => {
                 self.u8(1);
                 for value in deferred
@@ -3381,19 +3418,14 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
             break_before: break_before_value,
             break_after: break_after_value,
             break_inside: break_inside_value,
+            deferred_transform: DeferredSlot(transform_state.map(Box::new)),
         };
-        if transform_state.is_some() {
+        if rare.deferred_transform.0.is_some() {
             Some(Arc::new(rare))
         } else {
             rare.into_shared()
         }
     };
-    if let (Some(state), Some(rare_ref)) = (transform_state, rare.as_ref()) {
-        let key = Arc::as_ptr(rare_ref) as *const RareBoxStyle as usize;
-        DEFERRED_TRANSFORMS.with(|map| {
-            map.borrow_mut().insert(key, state);
-        });
-    }
 
     BoxStyle {
         display,
@@ -4102,59 +4134,92 @@ fn length_pct(lp: &LengthPercentage) -> LengthPct {
     }
 }
 
+#[derive(Debug)]
 struct InternedCalc {
     calc: CalcLengthPercentage,
     px: f32,
     pct: f32,
 }
 
-/// Entries live as long as the isolate, so scripts that keep producing new expressions hit this
-/// bound and then get the linear approximation.
+/// Entries live with one layout engine, so a document that fills this bound frees it on drop.
 const MAX_INTERNED_CALCS: usize = 1024;
 
-static INTERNED_CALCS: OnceLock<RwLock<Vec<InternedCalc>>> = OnceLock::new();
+/// Per-layout interned calc and calc-size tables, reclaimed when the owner drops.
+#[derive(Debug, Default)]
+pub(crate) struct CalcStore {
+    tables: Arc<Mutex<CalcTables>>,
+}
 
-static INTERNED_CALC_SIZES: OnceLock<RwLock<Vec<CalcSizeData>>> = OnceLock::new();
+#[derive(Debug, Default)]
+struct CalcTables {
+    calcs: Vec<InternedCalc>,
+    sizes: Vec<CalcSizeData>,
+}
 
-/// Drop every interned expression. Only safe once no live document holds an index.
-pub fn clear_interned_calcs() {
-    if let Some(table) = INTERNED_CALCS.get() {
-        table.write().unwrap_or_else(|e| e.into_inner()).clear();
-    }
-    if let Some(table) = INTERNED_CALC_SIZES.get() {
-        table.write().unwrap_or_else(|e| e.into_inner()).clear();
+thread_local! {
+    static ACTIVE_CALCS: RefCell<Option<Arc<Mutex<CalcTables>>>> = const { RefCell::new(None) };
+}
+
+pub(crate) struct CalcGuard {
+    _owner: Arc<Mutex<CalcTables>>,
+    prev: Option<Arc<Mutex<CalcTables>>>,
+}
+
+impl CalcStore {
+    /// Activate this store for calc interning and resolution until the guard drops.
+    pub(crate) fn enter(&self) -> CalcGuard {
+        let current = Arc::clone(&self.tables);
+        let prev = ACTIVE_CALCS.with(|slot| slot.replace(Some(current)));
+        CalcGuard {
+            _owner: Arc::clone(&self.tables),
+            prev,
+        }
     }
 }
 
+impl Drop for CalcGuard {
+    fn drop(&mut self) {
+        ACTIVE_CALCS.with(|slot| {
+            *slot.borrow_mut() = self.prev.take();
+        });
+    }
+}
+
+fn with_calcs<R>(f: impl FnOnce(&mut CalcTables) -> R) -> Option<R> {
+    let owner = ACTIVE_CALCS.with(|slot| slot.borrow().clone())?;
+    let mut tables = owner.lock().unwrap_or_else(|e| e.into_inner());
+    Some(f(&mut tables))
+}
+
+fn read_calcs<R>(f: impl FnOnce(&CalcTables) -> R) -> Option<R> {
+    let owner = ACTIVE_CALCS.with(|slot| slot.borrow().clone())?;
+    let tables = owner.lock().unwrap_or_else(|e| e.into_inner());
+    Some(f(&tables))
+}
+
+/// Tables live with each layout engine now; nothing process-global remains to clear.
+pub fn clear_interned_calcs() {}
+
 fn intern_calc_size(data: CalcSizeData) -> Option<u32> {
-    let table = INTERNED_CALC_SIZES.get_or_init(|| RwLock::new(Vec::new()));
-    let mut entries = table
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(index) = entries.iter().position(|entry| *entry == data) {
-        return u32::try_from(index).ok();
-    }
-    if entries.len() >= MAX_INTERNED_CALCS {
-        return None;
-    }
-    entries.push(data);
-    u32::try_from(entries.len() - 1).ok()
+    with_calcs(|tables| {
+        if let Some(index) = tables.sizes.iter().position(|entry| *entry == data) {
+            return u32::try_from(index).ok();
+        }
+        if tables.sizes.len() >= MAX_INTERNED_CALCS {
+            return None;
+        }
+        tables.sizes.push(data);
+        u32::try_from(tables.sizes.len() - 1).ok()
+    })
+    .flatten()
 }
 
 fn calc_size_data(index: u32) -> Option<CalcSizeData> {
-    let table = INTERNED_CALC_SIZES.get()?;
-    let entries = table
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    entries.get(index as usize).copied()
+    read_calcs(|tables| tables.sizes.get(index as usize).copied()).flatten()
 }
 
 fn intern_calc(calc: &CalcLengthPercentage, px: f32, pct: f32) -> Option<u32> {
-    let table = INTERNED_CALCS.get_or_init(|| RwLock::new(Vec::new()));
-    let mut entries = table
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    intern_calc_in(&mut entries, calc, px, pct)
+    with_calcs(|tables| intern_calc_in(&mut tables.calcs, calc, px, pct)).flatten()
 }
 
 fn intern_calc_in(
@@ -4178,27 +4243,22 @@ fn intern_calc_in(
 }
 
 fn resolve_calc_expr(index: u32, basis: f32) -> f32 {
-    let Some(table) = INTERNED_CALCS.get() else {
-        return 0.0;
-    };
-    let entries = table
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    entries.get(index as usize).map_or(0.0, |entry| {
-        clamp_used_length(entry.calc.resolve(Length::new(basis)).px())
+    read_calcs(|tables| {
+        tables.calcs.get(index as usize).map_or(0.0, |entry| {
+            clamp_used_length(entry.calc.resolve(Length::new(basis)).px())
+        })
     })
+    .unwrap_or(0.0)
 }
 
 fn calc_expr_parts(index: u32) -> (f32, f32) {
-    let Some(table) = INTERNED_CALCS.get() else {
-        return (0.0, 0.0);
-    };
-    let entries = table
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    entries
-        .get(index as usize)
-        .map_or((0.0, 0.0), |entry| (entry.px, entry.pct))
+    read_calcs(|tables| {
+        tables
+            .calcs
+            .get(index as usize)
+            .map_or((0.0, 0.0), |entry| (entry.px, entry.pct))
+    })
+    .unwrap_or((0.0, 0.0))
 }
 
 fn calc_matches_line(sample: &impl Fn(f32) -> f32, px: f32, pct: f32, basis: f32) -> bool {
@@ -5458,15 +5518,22 @@ mod tests {
         }
     }
 
+    thread_local! {
+        static TEST_CALCS: CalcStore = CalcStore::default();
+    }
+
     fn style_for(declarations: &str) -> BoxStyle {
-        let mut doc = Document::new();
-        let div = doc.create_element(LocalName::from("div"), NamespaceId::Html, None);
-        let attr = LocalName::from("style");
-        doc.set_attr(div, attr, NamespaceId::None, None, declarations);
-        doc.append_child(doc.root(), div);
-        doc.resolve_styles();
-        let computed = doc.computed_style(div).expect("computed style");
-        extract_box_style(&computed)
+        TEST_CALCS.with(|store| {
+            let _calcs = store.enter();
+            let mut doc = Document::new();
+            let div = doc.create_element(LocalName::from("div"), NamespaceId::Html, None);
+            let attr = LocalName::from("style");
+            doc.set_attr(div, attr, NamespaceId::None, None, declarations);
+            doc.append_child(doc.root(), div);
+            doc.resolve_styles();
+            let computed = doc.computed_style(div).expect("computed style");
+            extract_box_style(&computed)
+        })
     }
 
     #[test]
@@ -5702,15 +5769,18 @@ mod tests {
 
     #[test]
     fn three_part_clamp_resolves_every_segment() {
-        let style = style_for("width: clamp(20px, 10% + 5px, 80px);");
-        assert!(style.width.has_percentage());
-        for (basis, expected) in [(100.0, 20.0), (400.0, 45.0), (2000.0, 80.0)] {
-            assert_close(
-                style.width.resolve(Some(basis)).expect("definite"),
-                expected,
-            );
-        }
-        assert_eq!(style.width.resolve(None), None);
+        TEST_CALCS.with(|store| {
+            let _calcs = store.enter();
+            let style = style_for("width: clamp(20px, 10% + 5px, 80px);");
+            assert!(style.width.has_percentage());
+            for (basis, expected) in [(100.0, 20.0), (400.0, 45.0), (2000.0, 80.0)] {
+                assert_close(
+                    style.width.resolve(Some(basis)).expect("definite"),
+                    expected,
+                );
+            }
+            assert_eq!(style.width.resolve(None), None);
+        });
     }
 
     #[test]
@@ -5746,47 +5816,94 @@ mod tests {
     }
 
     #[test]
-    fn interned_calcs_outlive_a_page_and_the_next_page_reads_them() {
-        let calc = {
-            let mut doc = Document::new();
-            let div = doc.create_element(LocalName::from("div"), NamespaceId::Html, None);
-            let attr = LocalName::from("style");
-            doc.set_attr(
+    fn a_full_calc_table_in_one_store_does_not_degrade_another() {
+        let store_a = CalcStore::default();
+        let store_b = CalcStore::default();
+        let attr = LocalName::from("style");
+        let mut doc_a = Document::new();
+        let container = doc_a.create_element(LocalName::from("div"), NamespaceId::Html, None);
+        doc_a.append_child(doc_a.root(), container);
+        let mut nodes = Vec::new();
+        for px in 0..=MAX_INTERNED_CALCS {
+            let div = doc_a.create_element(LocalName::from("div"), NamespaceId::Html, None);
+            let css = format!("width: clamp({}px, 10% + 5px, 9999px)", px + 10);
+            doc_a.set_attr(div, attr.clone(), NamespaceId::None, None, &css);
+            doc_a.append_child(container, div);
+            nodes.push(div);
+        }
+        doc_a.resolve_styles();
+        {
+            let _calcs = store_a.enter();
+            for (index, node) in nodes.into_iter().enumerate() {
+                let computed = doc_a.computed_style(node).expect("computed style");
+                let style = extract_box_style(&computed);
+                if index < MAX_INTERNED_CALCS {
+                    assert!(matches!(style.width, LengthPctAuto::CalcExpr(_)));
+                } else {
+                    assert!(matches!(style.width, LengthPctAuto::Calc { .. }));
+                }
+            }
+            for px in 0..MAX_INTERNED_CALCS {
+                let data = CalcSizeData {
+                    basis: CalcSizeBasis::Auto,
+                    size_coeff: 1.0,
+                    px: px as f32,
+                    pct: 0.0,
+                };
+                assert!(intern_calc_size(data).is_some());
+            }
+            assert_eq!(
+                store_a.tables.lock().unwrap().calcs.len(),
+                MAX_INTERNED_CALCS
+            );
+            assert_eq!(
+                store_a.tables.lock().unwrap().sizes.len(),
+                MAX_INTERNED_CALCS
+            );
+            let mut extra = Document::new();
+            let div = extra.create_element(LocalName::from("div"), NamespaceId::Html, None);
+            extra.set_attr(
                 div,
-                attr,
+                attr.clone(),
                 NamespaceId::None,
                 None,
-                "margin-left: clamp(1234px, 10% + 5px, 9999px)",
+                "width: clamp(5px, 10% + 5px, 9999px)",
             );
-            doc.append_child(doc.root(), div);
-            doc.resolve_styles();
-            let computed = doc.computed_style(div).expect("computed style");
-            match &computed.get_margin().margin_left {
-                Margin::LengthPercentage(lp) => match lp.unpack() {
-                    Unpacked::Calc(calc) => calc.clone(),
-                    _ => panic!("expected a calc"),
-                },
-                _ => panic!("expected a length-percentage"),
-            }
-        };
-        let index = intern_calc(&calc, 12.0, 0.1).expect("interned");
-        let table = INTERNED_CALCS.get().expect("table");
-        let before = table.read().unwrap_or_else(|e| e.into_inner()).len();
-        let again = intern_calc(&calc, 12.0, 0.1).expect("interned");
-        assert_eq!(again, index, "later page reuses old page's calc entry");
-        let after = table.read().unwrap_or_else(|e| e.into_inner()).len();
-        assert_eq!(after, before, "later page added no calc entry");
-        assert_eq!(calc_expr_parts(again), (12.0, 0.1));
-        let data = CalcSizeData {
-            basis: CalcSizeBasis::Auto,
-            size_coeff: 1.0,
-            px: 7.0,
-            pct: 0.25,
-        };
-        let size_index = intern_calc_size(data).expect("interned size");
-        let size_again = intern_calc_size(data).expect("reused size");
-        assert_eq!(size_again, size_index);
-        assert_eq!(calc_size_data(size_again), Some(data));
+            extra.append_child(extra.root(), div);
+            extra.resolve_styles();
+            let computed = extra.computed_style(div).expect("computed style");
+            let style = extract_box_style(&computed);
+            assert!(matches!(style.width, LengthPctAuto::Calc { .. }));
+        }
+        let mut doc_b = Document::new();
+        let div = doc_b.create_element(LocalName::from("div"), NamespaceId::Html, None);
+        doc_b.set_attr(
+            div,
+            attr,
+            NamespaceId::None,
+            None,
+            "width: calc-size(auto, size + 70px); height: clamp(20px, 10% + 5px, 80px);",
+        );
+        doc_b.append_child(doc_b.root(), div);
+        doc_b.resolve_styles();
+        let computed = doc_b.computed_style(div).expect("computed style");
+        {
+            let _calcs = store_b.enter();
+            let style = extract_box_style(&computed);
+            assert!(matches!(style.width, LengthPctAuto::CalcSize { .. }));
+            assert_close(
+                style
+                    .width
+                    .calc_size_basis(0.0, 0.0, 200.0, None)
+                    .expect("calc-size"),
+                270.0,
+            );
+            assert_close(style.height.resolve(Some(100.0)).expect("definite"), 20.0);
+            assert_close(style.height.resolve(Some(400.0)).expect("definite"), 45.0);
+            assert_close(style.height.resolve(Some(2000.0)).expect("definite"), 80.0);
+            assert_eq!(store_b.tables.lock().unwrap().calcs.len(), 1);
+            assert_eq!(store_b.tables.lock().unwrap().sizes.len(), 1);
+        }
     }
 
     #[test]
