@@ -565,7 +565,7 @@ impl FrameWalk for EvictedTreeWalk<'_> {
         let is_partial = self.engine.partial_lines(id, fragment).is_some();
         if is_evicted || is_partial {
             let height = self.engine.height_with_overflow(fragment);
-            let is_moving = self.engine.frame_moves(frame);
+            let is_moving = self.engine.frame_moves_at(id, frame, is_complex);
             self.cache.insert_entry(
                 id,
                 frame.y,
@@ -612,7 +612,7 @@ impl FrameWalk for SubtreeEvictedWalk<'_> {
         let is_partial = self.engine.partial_lines(id, fragment).is_some();
         if is_evicted || is_partial {
             let height = self.engine.height_with_overflow(fragment);
-            let is_moving = self.engine.frame_moves(frame);
+            let is_moving = self.engine.frame_moves_at(id, frame, complex);
             self.cache.insert_entry(
                 id,
                 frame.y,
@@ -1917,7 +1917,7 @@ impl LayoutEngine {
                     continue;
                 };
                 let height = self.height_with_overflow(fragment);
-                let is_moving = self.frame_moves(frame);
+                let is_moving = self.frame_moves_at(id, frame, is_complex);
                 cache.insert_entry(id, frame.y, height, is_complex, is_moving, &self.fragments);
             }
         }
@@ -1961,7 +1961,7 @@ impl LayoutEngine {
         };
         if is_evicted || is_partial {
             let height = self.height_with_overflow(fragment);
-            let is_moving = self.frame_moves(frame);
+            let is_moving = self.frame_moves_at(old_id, frame, is_complex);
             cache.insert_entry(
                 old_id,
                 frame.y,
@@ -2332,6 +2332,29 @@ impl LayoutEngine {
             .root()
             .map_or(0.0, |root| self.scroll.get(root).y);
         frame.scroll != root_scroll
+    }
+
+    /// Whether the frame of `id` scrolls past the root's at some scroll, so a band query cannot
+    /// place it. A sticky or fixed box, or one inside either, moves with the scroll.
+    fn frame_moves_at(&self, id: FragmentId, frame: BandFrame, is_complex: bool) -> bool {
+        if self.frame_moves(frame) {
+            return true;
+        }
+        if !is_complex {
+            return false;
+        }
+        let mut current = Some(id);
+        while let Some(step) = current {
+            let Some(fragment) = self.fragments.get(step) else {
+                break;
+            };
+            let sticky = matches!(fragment.payload(), FragmentPayload::Sticky(_));
+            if sticky || fragment.is_fixed_position() {
+                return true;
+            }
+            current = fragment.parent;
+        }
+        false
     }
 
     /// The frame and complex flag that the walk gives `id`, found through its ancestors alone.

@@ -239,6 +239,20 @@ fn evicted_ruby_takes_the_space_that_shaped_ruby_takes() {
 }
 
 #[test]
+fn scrolling_past_an_evicted_sticky_reshapes_its_text() {
+    let body = "<div class='pin'><p>sticky <a>link</a></p></div>\
+        <div style='height:10000px'></div>";
+    let mut page = Page::new(body, true);
+    let paragraph = page.select("p")[0];
+    assert!(page.is_evicted(paragraph), "far sticky text is evicted");
+    assert!(page.scroll_to(9000.0) > 0, "the stuck text is reshaped");
+    assert!(!page.is_evicted(paragraph));
+    let mut fresh = Page::new(body, false);
+    fresh.scroll_to(9000.0);
+    page.assert_matches(&fresh, "p, a, .pin");
+}
+
+#[test]
 fn shaping_inside_a_scrolled_box_matches_a_page_without_eviction() {
     let body = format!("<div id='port'>{}</div>", PARAGRAPH.repeat(120));
     let mut page = Page::new(&body, true);
