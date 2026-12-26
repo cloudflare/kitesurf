@@ -37,7 +37,7 @@ mod revive;
 pub(crate) use revive::{ActiveRevive, revive_in_loop, reviver_needs_no_context};
 
 /// A function together with the receiver of all its calls. Built-ins get one from
-/// `with_callback`, whose guard covers every call that is made with it.
+/// `with_callback_dyn`, whose guard covers every call that is made with it.
 pub(crate) struct Callback {
     callee: Value,
     this: Value,
@@ -278,9 +278,10 @@ impl Drop for LoopGuard<'_> {
     }
 }
 
-/// Non-generic core of `with_callback` so callers do not each monomorphize the guard frame.
+/// Runs a loop that calls `callee` with the receiver `this`. When the stack is already full,
+/// it is the first call that throws, so a loop without elements still succeeds.
 #[inline(never)]
-fn with_callback_dyn(
+pub(crate) fn with_callback_dyn(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     callee: Value,
@@ -310,30 +311,6 @@ fn with_callback_dyn(
         drop(guard);
         result
     })
-}
-
-/// Runs a loop that calls `callee` with the receiver `this`. When the stack is already full,
-/// it is the first call that throws, so a loop without elements still succeeds.
-#[inline(always)]
-pub(crate) fn with_callback<T>(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    callee: Value,
-    this: Value,
-    body: impl FnOnce(&mut Vm, &mut dyn HostHooks<Vm>, &Callback) -> Result<T, JsError>,
-) -> Result<T, JsError> {
-    let mut body = Some(body);
-    let mut out = None;
-    with_callback_dyn(vm, host, callee, this, &mut |vm, host, callback| {
-        if let Some(f) = body.take() {
-            out = Some(f(vm, host, callback)?);
-        }
-        Ok(())
-    })?;
-    match out {
-        Some(value) => Ok(value),
-        None => unreachable!(),
-    }
 }
 
 /// Holds one root frame, panic guard and stack-guard entry across a microtask drain.
@@ -766,7 +743,7 @@ fn run_sort_driver(
 }
 
 /// Runs a plain JS sort comparator inside `run_u32` via `ActiveSort`, returning `Ok(false)`
-/// when the comparator needs the general `with_callback` path instead.
+/// when the comparator needs the general `with_callback_dyn` path instead.
 pub(crate) fn sort_in_loop(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

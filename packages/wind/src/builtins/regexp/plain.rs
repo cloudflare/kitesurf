@@ -13,7 +13,7 @@ pub(super) use crate::builtins::regexp_cache::last_index_atom;
 use crate::heap::{FLAG_IS_PROTO, RegExpProtocol};
 use crate::string::{MAX_STRING_UNITS, Text, TextBuilder};
 use crate::vm::property::{read_own_slot, write_own_slot};
-use crate::vm::with_callback;
+use crate::vm::with_callback_dyn;
 
 /// The `$` reference marker in a replacement template.
 const DOLLAR: u16 = b'$' as u16;
@@ -727,18 +727,24 @@ fn call_replacer(vm: &mut Vm, host: H<'_>, function: V, input: Sid, found: &[Reg
         vm.root_temp(sv(input));
         vm.root_temp(function);
         let mut out = Output::for_input(vm.heap.strings.read(input));
-        with_callback(vm, host, function, V::UNDEFINED, |vm, host, replacer| {
-            for matched in found {
-                let roots = vm.heap.roots.len();
-                let args = replacer_args(vm, host, input, matched)?;
-                let value = replacer.call_all(vm, host, &args)?;
-                vm.root_temp(value);
-                out.keep(vm.heap.strings.read(input), &matched.range)?;
-                out.push_value(vm, host, value)?;
-                vm.heap.roots.truncate(roots);
-            }
-            Ok(())
-        })?;
+        with_callback_dyn(
+            vm,
+            host,
+            function,
+            V::UNDEFINED,
+            &mut |vm, host, replacer| {
+                for matched in found {
+                    let roots = vm.heap.roots.len();
+                    let args = replacer_args(vm, host, input, matched)?;
+                    let value = replacer.call_all(vm, host, &args)?;
+                    vm.root_temp(value);
+                    out.keep(vm.heap.strings.read(input), &matched.range)?;
+                    out.push_value(vm, host, value)?;
+                    vm.heap.roots.truncate(roots);
+                }
+                Ok(())
+            },
+        )?;
         out.finish(vm, input)
     })
 }
@@ -774,23 +780,30 @@ fn call_replacer_ranges_fallback(
         vm.root_temp(sv(input));
         vm.root_temp(function);
         let mut out = Output::for_input(vm.heap.strings.read(input));
-        with_callback(vm, host, function, V::UNDEFINED, |vm, host, replacer| {
-            for range in ranges {
-                let roots = vm.heap.roots.len();
-                let slice = vm
-                    .heap
-                    .strings
-                    .slice_match_cached(input, range.start, range.end);
-                let slice_val = sv(slice);
-                vm.root_temp(slice_val);
-                let value = replacer.call(vm, host, [slice_val, num(range.start), sv(input)])?;
-                vm.root_temp(value);
-                out.keep(vm.heap.strings.read(input), range)?;
-                out.push_value(vm, host, value)?;
-                vm.heap.roots.truncate(roots);
-            }
-            Ok(())
-        })?;
+        with_callback_dyn(
+            vm,
+            host,
+            function,
+            V::UNDEFINED,
+            &mut |vm, host, replacer| {
+                for range in ranges {
+                    let roots = vm.heap.roots.len();
+                    let slice = vm
+                        .heap
+                        .strings
+                        .slice_match_cached(input, range.start, range.end);
+                    let slice_val = sv(slice);
+                    vm.root_temp(slice_val);
+                    let value =
+                        replacer.call(vm, host, [slice_val, num(range.start), sv(input)])?;
+                    vm.root_temp(value);
+                    out.keep(vm.heap.strings.read(input), range)?;
+                    out.push_value(vm, host, value)?;
+                    vm.heap.roots.truncate(roots);
+                }
+                Ok(())
+            },
+        )?;
         out.finish(vm, input)
     })
 }

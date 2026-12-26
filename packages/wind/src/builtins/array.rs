@@ -46,7 +46,7 @@ use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
 use crate::value::{ElementsId, ObjectId, ShapeId, SymbolId, Value};
 use crate::vm::{
-    Callback, ELEMENT_ACCESS_WORK, Vm, get_element, get_property, set_property, with_callback,
+    Callback, ELEMENT_ACCESS_WORK, Vm, get_element, get_property, set_property, with_callback_dyn,
 };
 use from::{array_from, array_of};
 pub(crate) use generic::{

@@ -127,14 +127,20 @@ fn with_elements<T>(
         vm.root_temp(this_arg);
         let len = length_of(vm, host, source)?;
         require_callable(vm, callback)?;
-        with_callback(vm, host, callback, this_arg, |vm, host, callback| {
+        let mut body = Some(body);
+        let mut out = None;
+        with_callback_dyn(vm, host, callback, this_arg, &mut |vm, host, callback| {
             let list = Elements {
                 source,
                 len,
                 callback,
             };
-            body(vm, host, list)
-        })
+            if let Some(run) = body.take() {
+                out = Some(run(vm, host, list)?);
+            }
+            Ok(())
+        })?;
+        out.ok_or_else(|| err(ErrorKind::InternalError, "callback body did not run"))
     })
 }
 

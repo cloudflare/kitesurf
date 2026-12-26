@@ -192,7 +192,7 @@ fn sort_with_callback_slow(
     comparator: Value,
 ) -> R<()> {
     let this = Value::UNDEFINED;
-    with_callback(vm, host, comparator, this, |vm, host, comparator| {
+    with_callback_dyn(vm, host, comparator, this, &mut |vm, host, comparator| {
         let mut error = None;
         power_sort_values(values, |left, right| {
             match comparator.order_step(vm, host, left, right, &mut error) {

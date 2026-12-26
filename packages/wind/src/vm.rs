@@ -13,7 +13,7 @@ pub(crate) use call::{
     Callback, bound_function, call_reaction_handler, call_reaction_handler_slot, closure_payload,
     collect_js_iterator, fast_prototype, is_bound_value, mark_shortcuts, raise_regexp_error,
     replace_in_loop, revive_in_loop, reviver_needs_no_context, sort_in_loop, unwind_bound_chain,
-    with_callback, with_microtask_drain,
+    with_callback_dyn, with_microtask_drain,
 };
 pub(crate) use call::{fast_proxy_delete, fast_proxy_get, fast_proxy_has, fast_proxy_set};
 pub(crate) use call::instance::class_for_create;

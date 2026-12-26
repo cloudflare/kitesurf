@@ -32,7 +32,7 @@ use crate::error::ErrorKind;
 use crate::heap::{Entry, ObjHeader, ObjectKind, SetData, SlabClass};
 use crate::shape::{DictObject, PropertyFlags};
 use crate::value::{ObjectId, ShapeId, Value};
-use crate::vm::{NativeFnPtr, Vm, array_from_values, get_property, set_element, with_callback};
+use crate::vm::{NativeFnPtr, Vm, array_from_values, get_property, set_element, with_callback_dyn};
 use keyed::{canonical_key, clear, lookup, map_store_obj, next_entry, remove, set_add_obj, size};
 use set_ops::{
     set_difference, set_intersection, set_is_disjoint_from, set_is_subset_of, set_is_superset_of,
@@ -211,20 +211,27 @@ fn collection_for_each(
     let payload = this_payload(vm, this, kind, method)?;
     let callback = arg(args, 0);
     crate::builtins::array::require_callable(vm, callback)?;
-    with_callback(vm, host, callback, arg(args, 1), |vm, host, callback| {
-        let mut cursor = 0;
-        loop {
-            let entry = if kind == ObjectKind::Map {
-                next_entry::<MapEntry>(vm, payload, &mut cursor)
-            } else {
-                next_entry::<Value>(vm, payload, &mut cursor).map(|value| (value, value))
-            };
-            let Some((key, value)) = entry else {
-                return Ok(Value::UNDEFINED);
-            };
-            callback.call(vm, host, [value, key, this])?;
-        }
-    })
+    with_callback_dyn(
+        vm,
+        host,
+        callback,
+        arg(args, 1),
+        &mut |vm, host, callback| {
+            let mut cursor = 0;
+            loop {
+                let entry = if kind == ObjectKind::Map {
+                    next_entry::<MapEntry>(vm, payload, &mut cursor)
+                } else {
+                    next_entry::<Value>(vm, payload, &mut cursor).map(|value| (value, value))
+                };
+                let Some((key, value)) = entry else {
+                    return Ok(());
+                };
+                callback.call(vm, host, [value, key, this])?;
+            }
+        },
+    )?;
+    Ok(Value::UNDEFINED)
 }
 
 fn map_for_each(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {

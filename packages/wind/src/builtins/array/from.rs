@@ -152,7 +152,7 @@ fn from_plain_set_mapped(
         vm.root_temp(target);
         let target_id = target.as_object().expect("array");
         let elements_id = vm.heap.elements_of(target_id).expect("packed elements");
-        with_callback(vm, host, mapfn, this_arg, |vm, host, mapper| {
+        with_callback_dyn(vm, host, mapfn, this_arg, &mut |vm, host, mapper| {
             let mut cursor = 0u64;
             let mut index = 0u64;
             loop {
@@ -164,7 +164,7 @@ fn from_plain_set_mapped(
                     payload,
                     &mut cursor,
                 ) else {
-                    return Ok(target);
+                    return Ok(());
                 };
                 let mapped = match mapper.call(vm, host, [value, index_key(index)]) {
                     Ok(mapped) => mapped,
@@ -193,7 +193,8 @@ fn from_plain_set_mapped(
                     .checked_add(1)
                     .ok_or_else(|| err(ErrorKind::RangeError, "Invalid array length"))?;
             }
-        })
+        })?;
+        Ok(target)
     })
 }
 
@@ -299,9 +300,15 @@ fn with_mapper<T>(
     this_arg: Value,
     body: impl FnOnce(&mut Vm, &mut dyn HostHooks<Vm>, Option<&Callback>) -> R<T>,
 ) -> R<T> {
-    with_callback(vm, host, mapfn, this_arg, |vm, host, mapper| {
-        body(vm, host, (!mapfn.is_undefined()).then_some(mapper))
-    })
+    let mut body = Some(body);
+    let mut out = None;
+    with_callback_dyn(vm, host, mapfn, this_arg, &mut |vm, host, mapper| {
+        if let Some(run) = body.take() {
+            out = Some(run(vm, host, (!mapfn.is_undefined()).then_some(mapper))?);
+        }
+        Ok(())
+    })?;
+    out.ok_or_else(|| err(ErrorKind::InternalError, "callback body did not run"))
 }
 
 #[optimize(size)]

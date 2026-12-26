@@ -15,9 +15,9 @@ use crate::value::{ObjectId, ShapeId, Value};
 use super::filtered::scan_closure_fast;
 use super::{
     PLAIN_ARRAY, PLAIN_ARRAY_MASK, PLAIN_CLOSURE, PLAIN_MASK, PLAIN_ORDINARY, PLAIN_PROMISE,
-    Pending, PopOutcome, Work, mark_other, mark_proto_words, mark_shared_owner_slow,
-    drain_after_batch, drain_prepare, mark_string_fast, pop_value_to_mark, push_slot_words, scan,
-    scan_array_fast, scan_overflow_cold, scan_promise_fast,
+    Pending, PopOutcome, Work, mark_proto_words, mark_shared_owner_slow, drain_after_batch,
+    drain_prepare, pop_value_to_mark, push_slot_words, scan_array_fast, scan_overflow_cold,
+    scan_promise_fast,
 };
 
 const BATCH_LEN: usize = 8;
