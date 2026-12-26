@@ -13,7 +13,7 @@ mod generic;
 mod iter_slots;
 pub(crate) mod join;
 mod ops;
-pub(crate) use ops::{iter_self, iterator_at, iterator_step};
+pub(crate) use ops::{iterator_at, iterator_step};
 mod sort_host;
 #[cfg(test)]
 mod callback_tests;

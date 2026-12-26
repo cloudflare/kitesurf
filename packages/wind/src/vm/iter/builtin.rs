@@ -505,30 +505,15 @@ fn creates_set_iterators(vm: &Vm) -> bool {
         })
 }
 
-fn is_iter_self_fn(vm: &Vm, value: Value) -> bool {
-    let Some(id) = value.as_object() else {
-        return false;
-    };
-    if Some(id) == vm.intrinsics.iterator_self {
-        return true;
-    }
-    let header = vm.heap.header(id);
-    header.kind == ObjectKind::NativeFn
-        && vm
-            .natives
-            .get(header.aux_u32 as usize)
-            .is_some_and(|native| {
-                core::ptr::fn_addr_eq(native.func, array::iter_self as crate::vm::NativeFnPtr)
-            })
-}
-
 fn inherits_iterator_self(vm: &Vm, iter_proto: ObjectId) -> bool {
     let header = vm.heap.header(iter_proto);
     if header.kind != ObjectKind::Ordinary {
         return false;
     }
     if let Some(entry) = own_entry(vm, iter_proto, iterator_atom()) {
-        return !entry.flags.is_accessor() && is_iter_self_fn(vm, entry.value);
+        return !entry.flags.is_accessor()
+            && entry.value.is_object()
+            && entry.value.as_object() == vm.intrinsics.iterator_self;
     }
     let Some(base) = header.proto else {
         return false;

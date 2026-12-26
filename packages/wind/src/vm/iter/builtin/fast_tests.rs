@@ -773,3 +773,107 @@ fn arguments_cursor_mutations_getters_and_fallbacks() {
         "0,10 | 1,2 | 1,2,undefined,4 | 1,2:2 | 1,2,99,4 | 50,51 | 1,2:1 | 70,2 | 5,6,7 | 88,44"
     );
 }
+
+#[test]
+fn iterator_prototype_symbol_iterator_override_applies_to_array_iterators() {
+    let mut engine = Engine::new().expect("engine");
+    let flags = |engine: &Engine| {
+        engine
+            .realm()
+            .vm
+            .array_iteration
+            .map(|(.., flags)| flags)
+            .unwrap_or(0)
+    };
+    engine
+        .eval_script("for (const x of [1].values()) {}")
+        .expect("warm array iterator flags");
+    assert_ne!(flags(&engine) & ARRAY_ITER_SELF_INTACT, 0);
+    assert_eq!(
+        engine
+            .eval_script(
+                "var AI = Object.getPrototypeOf([].values()); \
+                 var IP = Object.getPrototypeOf(AI); \
+                 [Object.hasOwn(AI, Symbol.iterator), \
+                  Reflect.ownKeys(AI).map(String).join(','), \
+                  AI[Symbol.iterator] === IP[Symbol.iterator], \
+                  IP === Iterator.prototype].join('|')",
+            )
+            .expect("prototype surface"),
+        "false|next,Symbol(Symbol.toStringTag)|true|true"
+    );
+    engine
+        .eval_script(
+            "var saved = Object.getOwnPropertyDescriptor(IP, Symbol.iterator); \
+             Object.defineProperty(IP, Symbol.iterator, { \
+               value: function () { return [0].values(); }, \
+               configurable: true, \
+               writable: true, \
+             });",
+        )
+        .expect("patch Iterator.prototype[Symbol.iterator]");
+    let patched = r#"(() => {
+        var f1 = []; for (var x of [1, 2, 3].values()) f1.push(x);
+        var f2 = []; for (var x of ['a', 'b'].keys()) f2.push(x);
+        var f3 = []; for (var x of ['a', 'b'].entries()) f3.push(x);
+        var f4 = []; for (var x of new Uint8Array([5, 6]).values()) f4.push(x);
+        var s1 = [...[1, 2, 3].values()];
+        var m1 = Array.from([1, 2, 3].values());
+        var [d1, d2] = [1, 2, 3].values();
+        var m2 = Array.from(new Uint8Array([5, 6]).entries());
+        return [
+            f1.join(','), f2.join(','), f3.join(','), f4.join(','),
+            s1.join(','), m1.join(','), d1 + ':' + d2, m2.join(','),
+        ].join('|');
+    })()"#;
+    assert_eq!(
+        engine
+            .eval_script(patched)
+            .expect("patched array iterators"),
+        "0|0|0|0|0|0|0:undefined|0"
+    );
+    assert_eq!(flags(&engine) & ARRAY_ITER_SELF_INTACT, 0);
+    engine
+        .eval_script("Object.defineProperty(IP, Symbol.iterator, saved);")
+        .expect("restore Iterator.prototype[Symbol.iterator]");
+    let restored = r#"(() => {
+        var f1 = []; for (var x of [1, 2, 3].values()) f1.push(x);
+        var f2 = []; for (var x of ['a', 'b'].keys()) f2.push(x);
+        var f3 = []; for (var x of ['a', 'b'].entries()) f3.push(x.join(':'));
+        var f4 = []; for (var x of new Uint8Array([5, 6]).values()) f4.push(x);
+        var s1 = [...[1, 2, 3].values()];
+        var m1 = Array.from([1, 2, 3].values());
+        var [d1, d2] = [1, 2, 3].values();
+        return [
+            f1.join(','), f2.join(','), f3.join(','), f4.join(','),
+            s1.join(','), m1.join(','), d1 + ':' + d2,
+        ].join('|');
+    })()"#;
+    assert_eq!(
+        engine
+            .eval_script(restored)
+            .expect("restored array iterators"),
+        "1,2,3|0,1|0:a,1:b|5,6|1,2,3|1,2,3|1:2"
+    );
+    assert_ne!(flags(&engine) & ARRAY_ITER_SELF_INTACT, 0);
+    engine
+        .eval_script("AI[Symbol.iterator] = function () { return [9].values(); };")
+        .expect("patch own AI[Symbol.iterator]");
+    assert_eq!(
+        engine
+            .eval_script("[...[1, 2].values()].join(',')")
+            .expect("own AI override"),
+        "9"
+    );
+    assert_eq!(flags(&engine) & ARRAY_ITER_SELF_INTACT, 0);
+    engine
+        .eval_script("delete AI[Symbol.iterator];")
+        .expect("delete own AI[Symbol.iterator]");
+    assert_eq!(
+        engine
+            .eval_script("[...[1, 2].values()].join(',')")
+            .expect("deleted own AI override"),
+        "1,2"
+    );
+    assert_ne!(flags(&engine) & ARRAY_ITER_SELF_INTACT, 0);
+}
