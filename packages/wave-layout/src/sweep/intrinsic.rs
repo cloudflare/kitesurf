@@ -230,11 +230,11 @@ pub(super) fn cell_widths<'a>(
         return Err(Reason::Unsupported);
     }
     let el = doc.element(node).ok_or(Reason::Unsupported)?;
-    special_child(el)?;
     if is_replaced_tag(el) {
         return Err(Reason::Replaced);
     }
     let style_id = styles.of(el).ok_or(Reason::Missing)?;
+    special_child(styles, node, style_id, el)?;
     let (display, mode, width, bounds, flat, aspect, contain) = {
         let entry = styles.get(style_id);
         let style = &entry.style;
@@ -285,11 +285,11 @@ pub(super) fn cell_widths<'a>(
         let Some(child_el) = doc.element(child) else {
             continue;
         };
-        special_child(child_el)?;
         if is_replaced_tag(child_el) {
             return Err(Reason::Replaced);
         }
         let child_id = styles.of(child_el).ok_or(Reason::Missing)?;
+        special_child(styles, child, child_id, child_el)?;
         let entry = styles.get(child_id);
         if entry.flat {
             return Err(Reason::Unsupported);
@@ -736,7 +736,7 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
                 if oof {
                     return Err(Reason::Unsupported);
                 }
-                special_child(el)?;
+                special_child(&mut self.styles, current, style_id, el)?;
                 if self.styles.get(style_id).flat {
                     return Err(Reason::Unsupported);
                 }
@@ -924,11 +924,11 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
             let Some(el) = self.doc.element(child) else {
                 continue;
             };
-            special_child(el)?;
+            let child_id = self.styles.of(el).ok_or(Reason::Missing)?;
+            special_child(&mut self.styles, child, child_id, el)?;
             if self.alt_refused(child, el) {
                 return Err(Reason::Replaced);
             }
-            let child_id = self.styles.of(el).ok_or(Reason::Missing)?;
             if self.styles.get(child_id).flat {
                 return Err(Reason::Unsupported);
             }
@@ -1124,11 +1124,8 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
                 let Some(el) = self.doc.element(child) else {
                     continue;
                 };
-                special_child(el)?;
                 let child_id = self.styles.of(el).ok_or(Reason::Missing)?;
-                if self.styles.get(child_id).flat {
-                    return Err(Reason::Unsupported);
-                }
+                special_child(&mut self.styles, child, child_id, el)?;
                 if self.alt_refused(child, el) {
                     return Err(Reason::Replaced);
                 }
@@ -1143,6 +1140,9 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
                     if self.styles.has_first_styles(child) || self.has_shown_pseudo(child, child_id)
                     {
                         return Err(Reason::Generated);
+                    }
+                    if self.styles.get(child_id).flat {
+                        return Err(Reason::Unsupported);
                     }
                     push_flat_children(self.doc, child, false, &mut self.pending);
                     continue;
@@ -1322,12 +1322,27 @@ fn kind_of(style: &BoxStyle) -> Result<BoxKind, Reason> {
 }
 
 /// Whether an element is a special tag that the sweep does not lay out.
-fn special_child(el: &wave_dom::element::ElementData) -> Result<(), Reason> {
-    if is_special(el) && !is_replaced_tag(el) {
-        Err(special_reason(el))
-    } else {
-        Ok(())
+fn special_child(
+    styles: &mut Styles<'_>,
+    node: NodeId,
+    style_id: u32,
+    el: &wave_dom::element::ElementData,
+) -> Result<(), Reason> {
+    if !is_special(el) || is_replaced_tag(el) {
+        return Ok(());
     }
+    let button = el.ns.is_html() && &*el.local_name == "button";
+    if button
+        && styles
+            .pseudo_box(style_id, node, PseudoElement::Before)
+            .is_none()
+        && styles
+            .pseudo_box(style_id, node, PseudoElement::After)
+            .is_none()
+    {
+        return Ok(());
+    }
+    Err(special_reason(el))
 }
 
 /// The inline padding and border of a style at a zero basis, and its two inline margins.

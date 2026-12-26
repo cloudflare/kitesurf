@@ -22,7 +22,7 @@ use crate::box_tree::StyleId;
 use crate::fc::keyword_limits::is_content_size;
 use crate::style_extract::{
     extract_box_style, AlignValue, BoxStyle, ClearSide, ContentPiece, DisplayMode, FloatSide,
-    LengthPctAuto, ListStyleType, OverflowMode, PositionKind, StyleInterner,
+    LengthPct, LengthPctAuto, ListStyleType, OverflowMode, PositionKind, StyleInterner,
 };
 
 /// What an element is to the block around it.
@@ -499,7 +499,7 @@ impl<'a> Styles<'a> {
         let info = is_shown.then(|| PseudoInfo {
             role: box_role(&style),
             display: style.display,
-            edges: style.has_inline_edges(),
+            edges: width_edges(&style),
             image: content_image,
         });
         self.cache.pseudo_infos.insert(
@@ -516,6 +516,19 @@ impl<'a> Styles<'a> {
 
 /// An eager `::first-line` or `::first-letter` style is present.
 const PSEUDO_FIRST: u8 = 1 << 2;
+
+/// Whether a pseudo box adds inline width beyond its text: padding, border or margin.
+fn width_edges(style: &BoxStyle) -> bool {
+    style
+        .padding()
+        .iter()
+        .any(|v| !matches!(v, LengthPct::Px(0.0)))
+        || style.border.iter().any(|&w| w != 0.0)
+        || style
+            .margin
+            .iter()
+            .any(|v| !matches!(v, LengthPctAuto::Px(0.0) | LengthPctAuto::Auto))
+}
 
 /// Which eager pseudo styles an element has that the sweep keys on.
 #[inline]
