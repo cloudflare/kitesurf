@@ -706,3 +706,115 @@ fn assign_unmaterialized_prototype_fast_path_and_bailouts() {
          obj:true:false:false|3|3|true|1|true|TypeError|true|TypeError|true|undefined|77|true"
     );
 }
+
+#[test]
+fn class0_closure_cells_and_adaptive_inline_promotion() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "globalThis.arrowFn = () => 1;
+             globalThis.plainFn = function () { return 2; };
+             globalThis.classCtor = class { m() { return 3; } };
+             function makeProto() {
+                 function F() {}
+                 F.prototype = { tag: 7 };
+                 return F;
+             }
+             globalThis.p1 = makeProto();
+             new globalThis.p1();
+             globalThis.p2 = makeProto();
+             globalThis.p3 = makeProto();
+             function makeReq() {
+                 function r() {}
+                 r.d = 11;
+                 r.e = 22;
+                 return r;
+             }
+             globalThis.r1 = makeReq();
+             globalThis.r1();
+             globalThis.r2 = makeReq();
+             globalThis.r3 = makeReq();",
+        )
+        .expect("setup");
+    let obj = |engine: &mut Engine, name: &str| {
+        let vm = &mut engine.realm_mut().vm;
+        let atom = vm.intern(name);
+        vm.global_binding(atom)
+            .expect("global")
+            .value
+            .as_object()
+            .expect("object")
+    };
+    let arrow = obj(&mut engine, "arrowFn");
+    let plain = obj(&mut engine, "plainFn");
+    let ctor = obj(&mut engine, "classCtor");
+    let p1 = obj(&mut engine, "p1");
+    let p3 = obj(&mut engine, "p3");
+    let r1 = obj(&mut engine, "r1");
+    let r3 = obj(&mut engine, "r3");
+    let heap = &engine.realm().vm.heap;
+    assert_eq!(heap.inline_cap(arrow), 0);
+    assert_eq!(heap.outside_room(arrow), 0);
+    assert_eq!(heap.inline_cap(plain), 0);
+    assert_eq!(heap.outside_room(plain), 0);
+    assert_eq!(heap.inline_cap(ctor), 4);
+    assert_eq!(heap.inline_cap(p1), 0);
+    assert!(heap.outside_room(p1) >= 3);
+    assert_eq!(heap.inline_cap(p3), 4);
+    assert_eq!(heap.outside_room(p3), 0);
+    assert_eq!(heap.inline_cap(r1), 0);
+    assert!(heap.outside_room(r1) >= 2);
+    assert_eq!(heap.inline_cap(r3), 4);
+    assert_eq!(heap.outside_room(r3), 0);
+    engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+    let out = engine
+        .eval_script(
+            "[new p1().tag, new p1() instanceof p1, p1.name,
+              new p3().tag, new p3() instanceof p3, p3.name,
+              r1.d + r1.e, r3.d + r3.e].join('|')",
+        )
+        .expect("after gc");
+    assert_eq!(out, "7|true|F|7|true|F|33|33");
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+}
+
+#[test]
+fn class0_es5_ctor_cache_and_instanceof_with_overflow_prototype() {
+    let mut engine = Engine::new().expect("engine");
+    let out = engine
+        .eval_script(
+            "function Foo(v) { this.v = v; }
+             globalThis.FooRef = Foo;
+             Foo.prototype.kind = 'ok';
+             var last;
+             for (var i = 0; i < 20; i++) {
+                 last = new Foo(i);
+                 if (last.v !== i || last.kind !== 'ok' || !(last instanceof Foo)) {
+                     throw new Error('bad ' + i);
+                 }
+             }
+             Foo.prototype = { kind: 'swap' };
+             var o2 = new Foo(99);
+             var r1 = [o2.v, o2.kind, o2 instanceof Foo, last instanceof Foo,
+                       null instanceof Foo, 42 instanceof Foo].join(':');
+             Foo.prototype = 123;
+             var o3 = new Foo(5);
+             var err = 'none';
+             try { o3 instanceof Foo; } catch (e) { err = e.name; }
+             r1 + '|' + (Object.getPrototypeOf(o3) === Object.prototype) + '|' + err",
+        )
+        .expect("es5 ctor overflow");
+    assert_eq!(out, "99:swap:true:false:false:false|true|TypeError");
+    let vm = &mut engine.realm_mut().vm;
+    let atom = vm.intern("FooRef");
+    let foo = vm
+        .global_binding(atom)
+        .expect("FooRef")
+        .value
+        .as_object()
+        .expect("Foo object");
+    assert_eq!(vm.heap.inline_cap(foo), 0);
+    assert!(vm.heap.outside_room(foo) >= 3);
+    vm.collect_garbage(&mut DefaultHost);
+    assert!(vm.heap.miscounted().is_empty());
+}

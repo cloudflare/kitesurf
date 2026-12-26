@@ -462,58 +462,43 @@ impl Heap {
         ObjectId::from_raw(granule).expect("granted slab granule is nonzero")
     }
 
-    /// Allocates a `Class1` or `Class2` closure cell with its final `payload` written once.
-    /// Inlining removes the shadow-stack `ObjHeader` copy and dynamic class table lookups.
+    /// Allocates a `Class0` closure cell with its final `payload` written once.
+    /// Most closures never gain own properties; rare property writes use overflow buffers.
     #[cfg(not(feature = "gc_zeal"))]
     #[inline(always)]
     pub(crate) fn alloc_closure_cell(
         &mut self,
-        is_class1: bool,
         proto: Option<ObjectId>,
         payload: u64,
     ) -> Option<ObjectId> {
-        let (class, index, stride, inline_slots, cell_bytes) = if is_class1 {
-            (SlabClass::Class1, 1usize, 3u32, 2u8, 48usize)
-        } else {
-            (SlabClass::Class2, 2usize, 4u32, 4u8, 64usize)
-        };
-        let head = self.free_heads[index];
+        let head = self.free_heads[0];
         let granule = if head != 0 {
             let next = self.cells.get(head as usize)?[0] as u32;
-            self.free_heads[index] = next;
+            self.free_heads[0] = next;
             head
         } else {
-            let cur = self.bump_next[index];
-            let next = cur + stride;
-            if next > self.bump_end[index] {
-                self.take_from_next_page(class)
+            let cur = self.bump_next[0];
+            let next = cur + 2;
+            if next > self.bump_end[0] {
+                self.take_from_next_page(SlabClass::Class0)
             } else {
-                self.bump_next[index] = next;
+                self.bump_next[0] = next;
                 cur
             }
         };
         let proto_raw = proto.map_or(0, ObjectId::raw);
         let word0 = u64::from(ShapeId::EMPTY.0) | (u64::from(proto_raw) << 32);
         let word3 = u64::from(FLAG_EXTENSIBLE | FLAG_CALLABLE)
-            | (u64::from(ObjectKind::Closure.as_u8()) << 16)
-            | (u64::from(inline_slots) << 24);
+            | (u64::from(ObjectKind::Closure.as_u8()) << 16);
         let start = granule as usize;
-        let undef = [Value::UNDEFINED.to_bits(); 2];
-        if is_class1 {
-            let cells = self.cells.get_mut(start..start + 3)?;
-            cells[0] = [word0, 0];
-            cells[1] = [payload, word3];
-            cells[2] = undef;
-        } else {
-            let cells = self.cells.get_mut(start..start + 4)?;
-            cells[0] = [word0, 0];
-            cells[1] = [payload, word3];
-            cells[2] = undef;
-            cells[3] = undef;
-        }
-        self.live_bytes += cell_bytes;
+        let [g0, g1] = self.cells.get_mut(start..start + 2)? else {
+            return None;
+        };
+        *g0 = [word0, 0];
+        *g1 = [payload, word3];
+        self.live_bytes += SlabClass::Class0.cell_bytes() as usize;
         self.alloc_count += 1;
-        self.allocs_since_gc[index] = self.allocs_since_gc[index].saturating_add(1);
+        self.allocs_since_gc[0] = self.allocs_since_gc[0].saturating_add(1);
         ObjectId::from_raw(granule)
     }
 

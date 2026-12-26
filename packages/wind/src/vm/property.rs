@@ -214,6 +214,9 @@ pub(crate) fn write_own_slot(
     };
     let room = vm.heap.outside_room(id);
     if usize::from(index) >= room {
+        if inline_cap == 0 {
+            super::upvalue::note_closure_overflow(vm, id);
+        }
         let (expected, exact) = super::call::instance::outgrown(vm, id, offset + 1);
         let count = usize::from(expected - inline_cap);
         let reserved = if exact {

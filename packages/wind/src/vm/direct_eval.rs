@@ -610,7 +610,7 @@ fn make_eval_closure(
     let mut header = ObjHeader::new(ObjectKind::Closure);
     header.proto = vm.intrinsics.function_proto;
     header.flags |= FLAG_CALLABLE;
-    let object = vm.heap.alloc_object(SlabClass::Class2, header);
+    let object = vm.heap.alloc_object(SlabClass::Class0, header);
     let value = Value::from_object(object);
     vm.heap.roots.push(value);
     let upvalues = upvalue::resolve_upvalues(vm, frame_index, frame.reg_base(), &descriptors);
