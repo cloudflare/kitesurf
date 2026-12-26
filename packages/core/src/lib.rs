@@ -21,7 +21,6 @@ use style::transitions::{
 };
 use wave_doc::SvgUpdate;
 
-mod backend;
 mod dom;
 mod js;
 mod json_js;
