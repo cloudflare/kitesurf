@@ -900,6 +900,12 @@ test("a comment after a hex escape at the end of a name keeps it", async ({ brow
       "@font-palette-values --p { font-famil\\79: x; }",
     ],
     ["@font-feature-values f{@swash{a\\31/**/:1}}", "@font-feature-values f { @swash { a1: 1; } }"],
+    // A comment after the at-keyword is a boundary too.
+    ["@font-palette-values/**/--p{font-family:x}", "@font-palette-values --p { font-family: x; }"],
+    [
+      "@font-palette-values/**//**/--p{font-family:x}",
+      "@font-palette-values --p { font-family: x; }",
+    ],
   ]) {
     const page = await browser.newPage();
     try {
@@ -924,14 +930,17 @@ test("a comment after a hex escape at the end of a name keeps it", async ({ brow
 }, 60_000);
 
 // A comment is a token boundary: `all/**/and` is not `alland`, `#u1/**/span` is not `#u1span`
-// (and is invalid), and `onl\79 /**/all` is `only all`. Checked in Chrome.
+// (and is invalid), `onl\79 /**/all` is `only all`, `@media/**/all` is `@media all`, and
+// `rgb/**/(` is no function. Checked in Chrome.
 test("a comment between two names keeps them apart", async ({ page }) => {
   await setContent(
     page,
     `<style id=s>@media all/**/and (min-width:1px){#t{margin-left:3px}}` +
       ` #u1/**/span{margin-left:5px} @media onl\\79 /**/all{#t{padding-left:2px}}` +
-      ` #t{color:re/**/d}</style>` +
-      `<p id=t>x</p><p id=u1><span id=v>y</span></p><p id=u1span>z</p>`,
+      ` #t{color:re/**/d} @media/**//**/all{#t{padding-top:1px}} #u\\@foo/**/span{margin-left:6px}` +
+      ` #t{background-color:rgb/**/(0,0,255)}</style>` +
+      `<p id=t>x</p><p id=u1><span id=v>y</span></p><p id=u1span>z</p>` +
+      `<p id="u@foo"><span id=x>y</span></p>`,
   );
   const result = await page.evaluate(`(() => {
     const s = document.getElementById("s").sheet;
@@ -942,8 +951,11 @@ test("a comment between two names keeps them apart", async ({ page }) => {
       left: style("t").paddingLeft,
       right: style("t").paddingRight,
       color: style("t").color,
+      top: style("t").paddingTop,
+      background: style("t").backgroundColor,
       v: style("v").marginLeft,
       w: style("u1span").marginLeft,
+      x: style("x").marginLeft,
     };
   })()`);
   expect(result).toEqual({
@@ -951,7 +963,10 @@ test("a comment between two names keeps them apart", async ({ page }) => {
     left: "2px",
     right: "4px",
     color: "rgb(0, 0, 0)",
+    top: "1px",
+    background: "rgba(0, 0, 0, 0)",
     v: "0px",
     w: "0px",
+    x: "0px",
   });
 }, 60_000);

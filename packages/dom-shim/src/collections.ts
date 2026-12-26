@@ -2224,27 +2224,43 @@ function stripCssComments(src: string, gap = ""): string {
       continue;
     }
     if (ch === "/" && src[i + 1] === "*") {
-      const end = src.indexOf("*/", i + 2);
+      let end = src.indexOf("*/", i + 2);
+      // Adjacent comments are one boundary.
+      while (end >= 0 && src[end + 2] === "/" && src[end + 3] === "*") {
+        end = src.indexOf("*/", end + 4);
+      }
       // After a hex escape the comment still ends the escape and the token: `onl\79/**/all`
       // is `only all`, not `\79a`. With a gap, one space terminates the escape and the gap
       // separates. Without one, an empty comment keeps the boundary exactly: a space would
       // turn `#u\31/**/span` (invalid) into the descendant selector `#u1 span`.
       const afterEscape = escapeEnd === i && isHexDigit(src[i - 1]);
       // Without a gap, an empty comment also stays where removing it would join a name to the
-      // next one: `all/**/and` is not `alland`, and `#u1/**/span` is not `#u1span`.
+      // next name or `(`: `all/**/and` is not `alland`, `#u1/**/span` is not `#u1span`, and
+      // `rgb/**/(` is no function. After an at-keyword a space is the same boundary, and the
+      // prelude reads as usual: `@media/**/all` is `@media all`.
       const prev = i > from ? src[i - 1] : out[out.length - 1];
+      const next = src[end + 2];
       const joins =
         !gap &&
         end >= 0 &&
         (escapeEnd === i || isNameChar(prev) || prev === "#" || prev === "@") &&
-        (isNameChar(src[end + 2]) || src[end + 2] === "\\");
-      out += src.slice(from, i) + (afterEscape ? (gap ? " " + gap : "/**/") : joins ? "/**/" : gap);
+        (isNameChar(next) || next === "\\" || next === "(");
+      let sep = gap;
+      if (afterEscape) sep = gap ? " " + gap : "/**/";
+      else if (joins) sep = afterAtKeyword(src, from, i) ? " " : "/**/";
+      out += src.slice(from, i) + sep;
       if (end < 0) return out;
       i = end + 1;
       from = end + 2;
     }
   }
   return out + src.slice(from);
+}
+// Whether src[from..i) ends in an at-keyword (`@media`), not an escaped `@` in a name.
+function afterAtKeyword(src: string, from: number, i: number): boolean {
+  let j = i - 1;
+  while (j >= from && isNameChar(src[j])) j--;
+  return j >= from && j < i - 1 && src[j] === "@" && !isEscapedAt(src, j);
 }
 // Whether a `\` in s comes before a line break.
 function hasBrokenEscape(s: string): boolean {
