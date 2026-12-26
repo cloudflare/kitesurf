@@ -114,7 +114,7 @@ describe("fetch shim <base href> resolution", () => {
     expect(seenUrls).toEqual([]);
   });
 
-  it("lets engine requests through trustedFetch keep a credentialed URL", async () => {
+  it("sends engine requests through trustedFetch with the credentials stripped", async () => {
     state.document = { baseURI: "https://user:pass@origin.test/app/" };
     const seenUrls: string[] = [];
     installed = async (request) => {
@@ -129,10 +129,16 @@ describe("fetch shim <base href> resolution", () => {
     expect(xhrLike.status).toBe(200);
     const workerLike = await trustedFetch("https://user:pass@origin.test/app/worker.js");
     expect(workerLike.status).toBe(200);
-    expect(seenUrls).toHaveLength(2);
+    const relative = await trustedFetch("chunk.js", undefined, { resourceType: "Script" });
+    expect(relative.status).toBe(200);
+    expect(seenUrls).toEqual([
+      "https://origin.test/app/api/items",
+      "https://origin.test/app/worker.js",
+      "https://origin.test/app/chunk.js",
+    ]);
     // Page fetch() under the same base still refuses.
     await expect(fetch("api/items")).rejects.toThrow(TypeError);
-    expect(seenUrls).toHaveLength(2);
+    expect(seenUrls).toHaveLength(3);
   });
 
   it("resolves an explicit relative referrer against document.baseURI", async () => {

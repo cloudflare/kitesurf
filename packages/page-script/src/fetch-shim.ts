@@ -787,6 +787,17 @@ function requestUrlHasCredentials(resolvedInput: unknown): boolean {
   return url.username !== "" || url.password !== "";
 }
 
+function stripUrlCredentials(href: string): string {
+  try {
+    const url = new URL(href);
+    url.username = "";
+    url.password = "";
+    return url.href;
+  } catch {
+    return href;
+  }
+}
+
 function installRequestShim(): typeof Request {
   const RealRequest = ksGlobal.Request;
   if (typeof RealRequest !== "function" || isShimInstalled(RealRequest)) return RealRequest;
@@ -2709,13 +2720,17 @@ export function installFetchShim(): void {
       }
     }
     // Only page fetch() refuses credentials. Engine requests (XHR, WebSocket, EventSource, module
-    // scripts, subresources) go out with them stripped, as Chrome loads those.
-    const engineRequest =
-      isTrustedInit(init) || (isObjectLike(init) && trustedWebSocketUpgradeInits.has(init));
-    if (!engineRequest && requestUrlHasCredentials(resolved)) {
-      throw new TypeError(
-        "Failed to execute 'fetch': Request cannot be constructed from a URL that includes credentials.",
-      );
+    // scripts, subresources) load as in Chrome, with the userinfo stripped here so it never leaves
+    // the isolate and a relative redirect does not inherit it.
+    if (requestUrlHasCredentials(resolved)) {
+      const engineRequest =
+        isTrustedInit(init) || (isObjectLike(init) && trustedWebSocketUpgradeInits.has(init));
+      if (!engineRequest) {
+        throw new TypeError(
+          "Failed to execute 'fetch': Request cannot be constructed from a URL that includes credentials.",
+        );
+      }
+      resolved = stripUrlCredentials(String(resolved)) as typeof input;
     }
     const inputRequest =
       typeof EngineRequest === "function" && input instanceof EngineRequest

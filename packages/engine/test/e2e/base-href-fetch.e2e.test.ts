@@ -287,13 +287,18 @@ test("XHR and inserted module scripts still load under a credentialed <base href
   });
 
   const observed = await page.evaluate(async () => {
-    const xhrStatus = await new Promise<number | string>((resolve) => {
-      const xhr = new XMLHttpRequest();
-      xhr.open("GET", "echo-headers.json");
-      xhr.addEventListener("load", () => resolve(xhr.status));
-      xhr.addEventListener("error", () => resolve("error"));
-      xhr.send();
-    });
+    const xhr = await new Promise<{ status: number | string; authorization: string | null }>(
+      (resolve) => {
+        const req = new XMLHttpRequest();
+        req.open("GET", "echo-headers.json");
+        req.addEventListener("load", () => {
+          const echoed = JSON.parse(req.responseText) as Record<string, string>;
+          resolve({ status: req.status, authorization: echoed.authorization ?? null });
+        });
+        req.addEventListener("error", () => resolve({ status: "error", authorization: null }));
+        req.send();
+      },
+    );
     const moduleEvent = await new Promise<string>((resolve) => {
       const script = document.createElement("script");
       script.type = "module";
@@ -302,8 +307,13 @@ test("XHR and inserted module scripts still load under a credentialed <base href
       script.addEventListener("error", () => resolve("error"));
       document.head.appendChild(script);
     });
-    return { xhrStatus, moduleEvent, moduleRan: Reflect.get(globalThis, "__insertedModule") ?? [] };
+    return { xhr, moduleEvent, moduleRan: Reflect.get(globalThis, "__insertedModule") ?? [] };
   });
 
-  expect(observed).toEqual({ xhrStatus: 200, moduleEvent: "load", moduleRan: ["tool"] });
+  // The userinfo is stripped, so the origin sees neither credentials nor an Authorization header.
+  expect(observed).toEqual({
+    xhr: { status: 200, authorization: null },
+    moduleEvent: "load",
+    moduleRan: ["tool"],
+  });
 }, 60_000);
