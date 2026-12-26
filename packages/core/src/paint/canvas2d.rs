@@ -19,12 +19,7 @@ use style::color::{
     AbsoluteColor as StyleAbsoluteColor, ColorFlags as StyleColorFlags,
     ColorSpace as StyleColorSpace,
 };
-use style::context::QuirksMode;
-use style::parser::ParserContext;
-use style::stylesheets::{Origin, UrlExtraData};
-use style::values::computed::color::Color as ComputedColor;
-use style::values::specified::color::Color as SpecifiedColor;
-use style_traits::{CssWriter, ParsingMode, ToCss as StyleToCss};
+use style_traits::{CssWriter, ToCss as StyleToCss};
 use peniko::{
     BlendMode, ColorStop, ColorStops, Compose, Extend, Fill, Gradient, ImageAlphaType, ImageBrush,
     ImageQuality, ImageSampler, InterpolationAlphaSpace, Mix,
@@ -2718,30 +2713,8 @@ fn is_modern_color_syntax(css: &str) -> bool {
     lower.contains("from ") || lower.contains("from(")
 }
 
-/// Parse a standalone `<color>` through Stylo, the parser the style system
-/// already uses. `parse_and_compute` keeps `currentcolor` symbolic, so the
-/// caller resolves it against the canvas element's computed colour.
-fn parse_computed_css_color(css: &str) -> Option<ComputedColor> {
-    crate::style::cssom::init_style_prefs();
-    let url = url::Url::parse("about:kitesurf-canvas-color").ok()?;
-    let url_data = UrlExtraData::from(url);
-    let context = ParserContext::new(
-        Origin::Author,
-        &url_data,
-        None,
-        ParsingMode::DEFAULT,
-        QuirksMode::NoQuirks,
-        Default::default(),
-        None,
-        None,
-        Default::default(),
-    );
-    let mut input = cssparser::Parser::new(css);
-    SpecifiedColor::parse_and_compute(&context, &mut input, None).ok()
-}
-
 fn parse_modern_css_color(css: &str) -> Option<StyleAbsoluteColor> {
-    let computed = parse_computed_css_color(css)?;
+    let computed = crate::style::values::parse_computed_color(css)?;
     Some(computed.resolve_to_absolute(&StyleAbsoluteColor::BLACK))
 }
 
@@ -2824,6 +2797,9 @@ pub fn serialize_css_color(css: &str) -> Option<String> {
     }
 }
 
+/// Canvas keeps its own shorthand parser: Stylo resolves `bolder`/`lighter` against a parent,
+/// needs a parent for percentage sizes, and does not strip `generic(...)` families the way Canvas
+/// does. Keep these canvas-specific rules local instead of reusing the CSS font parser.
 fn parse_font_shorthand(s: &str) -> Option<FontSpec> {
     let mut weight = 400.0f32;
     let mut italic = false;
@@ -2913,22 +2889,18 @@ fn strip_unquoted_generic_families(family: &str) -> String {
 }
 
 fn parse_css_length(s: &str) -> Option<f32> {
-    let units: &[(&str, f32)] = &[
-        ("px", 1.0),
-        ("pt", 4.0 / 3.0),
-        ("rem", 16.0),
-        ("em", 16.0),
-        ("%", 0.16),
-    ];
-    for (suffix, factor) in units {
-        if let Some(num) = s.strip_suffix(suffix) {
-            let v: f32 = num.parse().ok()?;
-            if v.is_finite() && v >= 0.0 {
-                return Some(v * factor);
-            }
-        }
+    let (number, unit) = crate::style::values::parse_length_token(s)?;
+    if number < 0.0 {
+        return None;
     }
-    None
+    let factor = match unit {
+        "px" => 1.0,
+        "pt" => 4.0 / 3.0,
+        "rem" | "em" => 16.0,
+        "%" => 0.16,
+        _ => return None,
+    };
+    Some(number * factor)
 }
 
 /// Canvas preprocesses text before shaping: horizontal tab, line feed, form

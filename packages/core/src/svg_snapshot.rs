@@ -15,19 +15,18 @@ use wave_text::fonts::{FontFamilyRef, FontId, FontRegistry, FontStyle as WaveFon
 use style::color::ColorSpace;
 use style::computed_values::visibility::T as Visibility;
 use style::properties::ComputedValues;
-use style::properties::declaration_block::parse_style_attribute;
 use style::values::computed::url::ComputedUrl;
 use style::values::computed::{Blend, CSSPixelLength, Rotate, Scale, Translate};
 use style::values::generics::color::GenericColor;
 use style::values::generics::svg::{SVGPaintKind, SVGOpacity};
-use style::context::QuirksMode;
-use style::stylesheets::{CssRuleType, UrlExtraData};
 use style_traits::ToCss as _;
 use usvg::roxmltree;
 use wave_dom::element::{ElementData, NamespaceId, SvgSnapshot};
 use wave_dom::{Document, NodeId, NodeKind, Viewport};
 use wave_paint::style_extract::{current_color, resolve_color};
 use wave_paint::Rgba8;
+
+use crate::style::values::{parse_computed_color, parse_length_token};
 
 mod relative;
 mod shared;
@@ -1346,26 +1345,10 @@ fn normalize_color_attr(value: &str) -> String {
 }
 
 fn parse_css_color(value: &str) -> Option<String> {
-    use style::properties::PropertyDeclaration;
-    let url = UrlExtraData::from(url::Url::parse("about:kitesurf-svg").ok()?);
-    let block = parse_style_attribute(
-        &format!("color: {value}"),
-        &url,
-        None,
-        QuirksMode::NoQuirks,
-        CssRuleType::Style,
-    );
-    for (declaration, _) in block.declaration_importance_iter() {
-        let PropertyDeclaration::Color(color) = declaration else {
-            continue;
-        };
-        let computed = color.0.to_computed_color(None).ok()?;
-        return match computed {
-            GenericColor::Absolute(abs) => Some(srgb_color_attr(&abs)),
-            _ => None,
-        };
+    match parse_computed_color(value)? {
+        GenericColor::Absolute(abs) => Some(srgb_color_attr(&abs)),
+        _ => None,
     }
-    None
 }
 
 #[inline(never)]
@@ -1533,35 +1516,9 @@ impl DeclaredLength {
 }
 
 fn parse_length(raw: &str) -> Option<DeclaredLength> {
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    let bytes = raw.as_bytes();
-    let mut index = 0;
-    if index < bytes.len() && (bytes[index] == b'+' || bytes[index] == b'-') {
-        index += 1;
-    }
-    while index < bytes.len() && (bytes[index].is_ascii_digit() || bytes[index] == b'.') {
-        index += 1;
-    }
-    if index < bytes.len() && (bytes[index] == b'e' || bytes[index] == b'E') {
-        let mut exponent = index + 1;
-        if exponent < bytes.len() && (bytes[exponent] == b'+' || bytes[exponent] == b'-') {
-            exponent += 1;
-        }
-        if exponent < bytes.len() && bytes[exponent].is_ascii_digit() {
-            index = exponent;
-            while index < bytes.len() && bytes[index].is_ascii_digit() {
-                index += 1;
-            }
-        }
-    }
-    let number: f32 = raw[..index].parse().ok()?;
-    if !number.is_finite() {
-        return None;
-    }
-    let unit = match raw[index..].trim().to_ascii_lowercase().as_str() {
+    let lower = raw.to_ascii_lowercase();
+    let (number, unit) = parse_length_token(&lower)?;
+    let unit = match unit {
         "" | "px" => LengthUnit::Px,
         "in" => LengthUnit::In,
         "cm" => LengthUnit::Cm,

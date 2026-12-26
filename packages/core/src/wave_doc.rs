@@ -4235,25 +4235,17 @@ fn parse_css_length_px_depth(token: &str, viewport_width: f32, depth: u32) -> Op
     {
         return eval_simple_calc_px(inner, viewport_width, depth + 1);
     }
+    if trimmed.bytes().any(|byte| byte.is_ascii_whitespace()) {
+        return None;
+    }
     let lower = trimmed.to_ascii_lowercase();
-    if let Some(num) = lower.strip_suffix("px") {
-        let value = num.trim().parse::<f32>().ok()?;
-        return value.is_finite().then_some(value);
+    let (number, unit) = crate::style::values::parse_length_token(&lower)?;
+    match unit {
+        "px" => Some(number),
+        "vw" => Some(viewport_width * (number / 100.0)),
+        "rem" | "em" => Some(number * 16.0),
+        _ => None,
     }
-    if let Some(num) = lower.strip_suffix("vw") {
-        let value = num.trim().parse::<f32>().ok()?;
-        return value
-            .is_finite()
-            .then_some(viewport_width * (value / 100.0));
-    }
-    if let Some(num) = lower
-        .strip_suffix("rem")
-        .or_else(|| lower.strip_suffix("em"))
-    {
-        let value = num.trim().parse::<f32>().ok()?;
-        return value.is_finite().then_some(value * 16.0);
-    }
-    None
 }
 
 fn eval_simple_calc_px(expr: &str, viewport_width: f32, depth: u32) -> Option<f32> {

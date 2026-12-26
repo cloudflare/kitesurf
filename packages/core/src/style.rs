@@ -9,6 +9,7 @@ mod inline_style;
 pub(crate) mod transitions;
 pub(crate) mod waapi;
 pub(crate) mod computed;
+pub(crate) mod values;
 pub(crate) mod animation;
 
 #[cfg(test)]
