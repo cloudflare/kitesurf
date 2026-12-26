@@ -5,6 +5,7 @@
 //! Compact single-threaded string interner shared across CSS parsing and DOM traits.
 
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rustc_hash::FxHasher;
 
@@ -33,6 +34,22 @@ fn hash_str(value: &str) -> u32 {
     let mut hasher = FxHasher::default();
     value.hash(&mut hasher);
     hasher.finish() as u32
+}
+
+static NEXT_SEED: AtomicU64 = AtomicU64::new(0);
+
+/// Per-instance hash seed from a process-local counter, SplitMix64-mixed.
+pub(crate) fn next_hash_seed() -> u64 {
+    let count = NEXT_SEED.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    let mut seed = count.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    seed ^= seed >> 30;
+    seed = seed.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    seed ^ (seed >> 31)
+}
+
+/// Fold the table seed into a string hash, so two tables never share probe keys.
+pub(crate) fn seeded_hash(seed: u64, value: &str) -> u32 {
+    hash_str(value) ^ ((seed ^ (seed >> 32)) as u32)
 }
 
 const STACK_LOWER_LEN: usize = 64;
@@ -80,6 +97,7 @@ fn match_byte(word: u64, byte: u8) -> u64 {
 /// Per-document single-threaded string interner backed by one UTF-8 slab.
 #[derive(Clone, Debug)]
 pub struct AtomTable {
+    seed: u64,
     buf: String,
     offsets: Vec<u32>,
     ctrl: Vec<u8>,
@@ -97,6 +115,7 @@ impl AtomTable {
     /// Create a table with AtomId::EMPTY reserved at index 0.
     pub fn new() -> Self {
         let mut table = Self {
+            seed: next_hash_seed(),
             buf: String::new(),
             offsets: vec![0, 0],
             ctrl: Vec::new(),
@@ -109,14 +128,16 @@ impl AtomTable {
 
     /// Create a table pre-sized for `strings` entries totaling `bytes` UTF-8 bytes.
     pub fn with_capacity(strings: usize, bytes: usize) -> Self {
+        let seed = next_hash_seed();
         let mut offsets = Vec::with_capacity(strings.saturating_add(1));
         offsets.extend_from_slice(&[0, 0]);
         let cap = table_capacity(strings.saturating_add(1));
         let (mut ctrl, mut slot_ids) = Self::empty_slots(cap);
-        Self::place(&mut ctrl, &mut slot_ids, hash_str(""), 1);
+        Self::place(&mut ctrl, &mut slot_ids, seeded_hash(seed, ""), 1);
         let mut ci_hashes = Vec::with_capacity(strings.saturating_add(1));
         ci_hashes.push(hash_ascii_lower_64(""));
         Self {
+            seed,
             buf: String::with_capacity(bytes),
             offsets,
             ctrl,
@@ -130,7 +151,7 @@ impl AtomTable {
         if self.slot_ids.is_empty() {
             self.fill_slots(table_capacity(self.count()));
         }
-        let hash = hash_str(value);
+        let hash = seeded_hash(self.seed, value);
         if let Some(stored) = self.find_stored(hash, value) {
             return AtomId(stored.saturating_sub(1));
         }
@@ -164,7 +185,7 @@ impl AtomTable {
         if self.slot_ids.is_empty() {
             return self.scan(value);
         }
-        let hash = hash_str(value);
+        let hash = seeded_hash(self.seed, value);
         self.find_stored(hash, value)
             .map(|stored| AtomId(stored.saturating_sub(1)))
     }
@@ -323,7 +344,7 @@ impl AtomTable {
         let cap = cap.max(8);
         let (mut ctrl, mut slot_ids) = Self::empty_slots(cap);
         for index in 0..self.count() {
-            let hash = hash_str(self.entry(index));
+            let hash = seeded_hash(self.seed, self.entry(index));
             Self::place(&mut ctrl, &mut slot_ids, hash, index as u32 + 1);
         }
         self.ctrl = ctrl;
@@ -465,13 +486,14 @@ mod tests {
         let cap = table.slot_ids.len();
         let tail_start = cap - 2;
         let mask = cap - 1;
+        let seed = table.seed;
         let late = (0u32..10_000)
             .map(|i| format!("late-{i}"))
-            .find(|s| hash_str(s) as usize & mask == tail_start)
+            .find(|s| seeded_hash(seed, s) as usize & mask == tail_start)
             .expect("tail key");
         let head = (0u32..10_000)
             .map(|i| format!("head-{i}"))
-            .find(|s| hash_str(s) as usize & mask == 0)
+            .find(|s| seeded_hash(seed, s) as usize & mask == 0)
             .expect("head key");
         let late_id = table.intern(&late);
         let head_id = table.intern(&head);
@@ -486,7 +508,7 @@ mod tests {
             .expect("head slot");
         let lane = (head_slot + cap - tail_start) % cap;
         let word = AtomTable::load_word(&table.ctrl, tail_start).expect("word");
-        let hits = match_byte(word, h2_tag(hash_str(&head)));
+        let hits = match_byte(word, h2_tag(seeded_hash(seed, &head)));
         assert_ne!(hits & (0x80u64 << (lane * 8)), 0);
     }
 
@@ -542,6 +564,31 @@ mod tests {
         assert_eq!(match_byte(word, 0), 0);
         assert_eq!(h2_tag(0), 0x80);
         assert_eq!(h2_tag(u32::MAX), 0xff);
+    }
+
+    #[test]
+    fn distinct_seeds_keep_case_parity() {
+        let mut first = AtomTable::new();
+        let mut second = AtomTable::new();
+        let third = AtomTable::with_capacity(4, 16);
+        assert_ne!(first.seed, second.seed);
+        assert_ne!(first.seed, third.seed);
+        assert_ne!(second.seed, third.seed);
+        for value in ["div", "DIV", "Span", "font-family"] {
+            let a = first.intern(value);
+            let b = second.intern(value);
+            assert_eq!(a, b);
+            assert_eq!(first.resolve(a), value);
+            assert_eq!(second.resolve(b), value);
+            assert_eq!(first.get(value), Some(a));
+            assert_eq!(second.get(value), Some(b));
+            let lower = first.intern_ascii_lowercase(value);
+            assert_eq!(second.intern_ascii_lowercase(value), lower);
+            assert_eq!(first.get_ascii_lower(value), Some(lower));
+            assert_eq!(second.get_ascii_lower(value), Some(lower));
+        }
+        assert_eq!(first.get("missing"), None);
+        assert_eq!(second.get("missing"), None);
     }
 
     #[test]

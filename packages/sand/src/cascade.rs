@@ -929,32 +929,10 @@ impl<'a, D: DomView> Resolver<'a, D> {
             frame.table_has_cellpadding,
         );
         if !self.dom.is_element(node) {
-            if let Some(slot) = styles.node_styles.get_mut(node.as_usize()) {
-                *slot = StyleId::INITIAL;
-            }
-            if let Some(child) = self.dom.first_child(node) {
-                let undo_len = self.scope_undo.len();
-                push_frame(
-                    stack,
-                    parent_style,
-                    parent_equiv,
-                    parent_flex_grid,
-                    filter,
-                    child,
-                    depth + 1,
-                    undo_len,
-                    self.container_stack.len(),
-                    anc_structural,
-                    table_has_cellpadding,
-                    false,
-                    count_element_siblings(self.dom, child),
-                );
-            }
-            return AncestorFilter::new();
+            return self.visit_non_element(node, stack, styles);
         }
         if self.has_scopes {
-            self.current_depth = depth;
-            self.set_path_node(node, depth);
+            self.begin_scoped_node(node, depth);
         }
         let node_state = self.dom.element_state(node);
         let first_child = self.dom.first_child(node);
@@ -970,14 +948,10 @@ impl<'a, D: DomView> Resolver<'a, D> {
             table_has_cellpadding,
             is_table,
         );
-        let is_document_root = parent_style == StyleId::INITIAL
-            && !self
-                .dom
-                .parent(node)
-                .is_some_and(|p| self.dom.is_element(p));
+        let is_document_root = parent_style == StyleId::INITIAL && self.is_document_root(node);
         let pos_bits = self.position_bits(node);
         let lang_hash = if self.index.has_lang_rules {
-            hash_optional_text(self.dom.lang_value(node))
+            self.node_lang_hash(node)
         } else {
             0
         };
@@ -1042,35 +1016,136 @@ impl<'a, D: DomView> Resolver<'a, D> {
         }
         self.push_container(node, &styles.pool, style);
         if let Some(child) = first_child {
-            let child_filter = filter.union(class_scan.bloom);
-            let child_anc_structural = anc_structural
-                || class_scan.triggers_anc_structural
-                || (!self.index.structural_ancestor_masks.is_empty()
-                    && self.ancestor_triggers_structural(child_filter));
-            let child_table_has_cellpadding = if is_table {
-                attr_scan.has_cellpadding
-            } else {
-                table_has_cellpadding
-            };
-            let undo_len = self.scope_undo.len();
-            let child_flex_grid = flex_grid_for_child(&styles.pool, style, parent_flex_grid);
-            push_frame(
+            self.push_child_frame(
                 stack,
+                styles,
                 style,
                 child_equiv,
-                child_flex_grid,
-                child_filter,
+                child,
+                is_table,
+                &class_scan,
+                &attr_scan,
+            );
+        }
+        class_scan.bloom
+    }
+
+    /// Handles a non-element node: records its initial style and descends into its child.
+    #[inline(never)]
+    fn visit_non_element(
+        &mut self,
+        node: NodeId,
+        stack: &mut Vec<Frame>,
+        styles: &mut DocumentStyles,
+    ) -> AncestorFilter {
+        let Some(frame) = stack.last() else {
+            return AncestorFilter::new();
+        };
+        let (parent_style, parent_equiv, parent_flex_grid, filter, depth) = (
+            frame.parent_style,
+            frame.parent_equiv,
+            frame.parent_flex_grid,
+            frame.filter,
+            frame.depth,
+        );
+        let (anc_structural, table_has_cellpadding) =
+            (frame.anc_structural, frame.table_has_cellpadding);
+        if let Some(slot) = styles.node_styles.get_mut(node.as_usize()) {
+            *slot = StyleId::INITIAL;
+        }
+        if let Some(child) = self.dom.first_child(node) {
+            let undo_len = self.scope_undo.len();
+            push_frame(
+                stack,
+                parent_style,
+                parent_equiv,
+                parent_flex_grid,
+                filter,
                 child,
                 depth + 1,
                 undo_len,
                 self.container_stack.len(),
-                child_anc_structural,
-                child_table_has_cellpadding,
-                class_scan.triggers_parent_structural,
+                anc_structural,
+                table_has_cellpadding,
+                false,
                 count_element_siblings(self.dom, child),
             );
         }
-        class_scan.bloom
+        AncestorFilter::new()
+    }
+
+    /// Pushes the first child frame of a resolved element; outlined for register pressure.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn push_child_frame(
+        &mut self,
+        stack: &mut Vec<Frame>,
+        styles: &mut DocumentStyles,
+        style: StyleId,
+        child_equiv: u32,
+        child: NodeId,
+        is_table: bool,
+        class_scan: &NodeClassScan,
+        attr_scan: &NodeAttrScan,
+    ) {
+        let Some(frame) = stack.last() else {
+            return;
+        };
+        let (parent_flex_grid, filter, depth) = (frame.parent_flex_grid, frame.filter, frame.depth);
+        let (anc_structural, table_has_cellpadding) =
+            (frame.anc_structural, frame.table_has_cellpadding);
+        let child_filter = filter.union(class_scan.bloom);
+        let child_anc_structural = anc_structural
+            || class_scan.triggers_anc_structural
+            || (!self.index.structural_ancestor_masks.is_empty()
+                && self.ancestor_triggers_structural(child_filter));
+        let child_table_has_cellpadding = if is_table {
+            attr_scan.has_cellpadding
+        } else {
+            table_has_cellpadding
+        };
+        let undo_len = self.scope_undo.len();
+        let child_flex_grid = flex_grid_for_child(&styles.pool, style, parent_flex_grid);
+        push_frame(
+            stack,
+            style,
+            child_equiv,
+            child_flex_grid,
+            child_filter,
+            child,
+            depth + 1,
+            undo_len,
+            self.container_stack.len(),
+            child_anc_structural,
+            child_table_has_cellpadding,
+            class_scan.triggers_parent_structural,
+            count_element_siblings(self.dom, child),
+        );
+    }
+
+    /// Starts scope tracking for an element; cold, scoped rules are rare.
+    #[cold]
+    #[inline(never)]
+    fn begin_scoped_node(&mut self, node: NodeId, depth: u32) {
+        self.current_depth = depth;
+        self.set_path_node(node, depth);
+    }
+
+    /// Language hash for `:lang()` matching; called only when a sheet uses it.
+    #[cold]
+    #[inline(never)]
+    fn node_lang_hash(&self, node: NodeId) -> u64 {
+        hash_optional_text(self.dom.lang_value(node))
+    }
+
+    /// True for the document root element, whose resolve resets the root caches.
+    #[cold]
+    #[inline(never)]
+    fn is_document_root(&self, node: NodeId) -> bool {
+        !self
+            .dom
+            .parent(node)
+            .is_some_and(|p| self.dom.is_element(p))
     }
 
     #[inline(never)]
@@ -1802,8 +1877,11 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 property: *property,
             });
         }
+        let saved_names = self.lazy_custom_names.len();
+        let saved_arena = self.decl_arena.len();
+        let mut inline_overflow = false;
         let inline = dom.inline_style(node).map(|style_text| {
-            inline_decls(
+            let (decls, overflow) = inline_decls(
                 style_text,
                 limits,
                 &mut self.inline_cache,
@@ -1811,7 +1889,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 &mut self.lazy_custom_names,
                 &mut self.decl_arena,
                 index.custom_names.len() as u32,
-            )
+            );
+            inline_overflow = overflow;
+            decls
         });
         if let Some(decls) = inline {
             for (order, decl) in decls.iter().enumerate() {
@@ -1847,6 +1927,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
             },
             &mut self.custom_atoms,
         );
+        if inline_overflow {
+            self.rollback_inline_arena(saved_names, saved_arena);
+        }
         if self.winners.capacity() > WINNERS_CAP {
             self.winners = Vec::with_capacity(WINNERS_INITIAL_CAP);
         }
@@ -1854,6 +1937,15 @@ impl<'a, D: DomView> Resolver<'a, D> {
             self.expanded = Vec::new();
         }
         resolved
+    }
+
+    /// Drops the arena text and name spans of an uncached inline style; cold.
+    #[cold]
+    #[inline(never)]
+    fn rollback_inline_arena(&mut self, names_len: usize, arena_len: usize) {
+        self.lazy_custom_names.truncate(names_len);
+        self.decl_arena.truncate(arena_len);
+        self.custom_atoms = CustomAtoms::default();
     }
 
     #[inline(never)]
@@ -2451,6 +2543,12 @@ fn parse_inline_decls(
     decls
 }
 
+/// Unique inline style texts kept in the per-pass parse cache.
+const INLINE_CACHE_SLOTS: usize = 128;
+/// Byte cap on inline style text kept in the shared declaration arena.
+const INLINE_ARENA_CAP: usize = 64 * 1024;
+
+/// Parses and caches an inline style; the flag marks a parse that must be rolled back.
 fn inline_decls<'c>(
     style_text: &str,
     limits: &StyleLimits,
@@ -2459,17 +2557,20 @@ fn inline_decls<'c>(
     names: &mut Vec<TextSpan>,
     arena: &mut String,
     base: u32,
-) -> &'c [IndexedDecl] {
+) -> (&'c [IndexedDecl], bool) {
     if !cache.contains_key(style_text) {
         let mut custom = CustomNameSink::new(names, base, arena);
         let decls = parse_inline_decls(style_text, limits, &mut custom);
-        if cache.len() >= 128 {
+        let full = cache.len() >= INLINE_CACHE_SLOTS
+            || style_text.len() > INLINE_ARENA_CAP
+            || arena.len() > INLINE_ARENA_CAP;
+        if full {
             *overflow = decls;
-            return overflow.as_slice();
+            return (overflow.as_slice(), true);
         }
         cache.insert(style_text.to_owned(), decls);
     }
-    cache.get(style_text).map_or(&[], Vec::as_slice)
+    (cache.get(style_text).map_or(&[], Vec::as_slice), false)
 }
 
 #[inline(never)]
@@ -4136,6 +4237,33 @@ mod tests {
         assert_eq!(pool.get_custom_prop(pb, bg), Some("red"));
         assert_eq!(pool.get_custom_prop(pb, accent), Some("blue"));
         assert_eq!(pool.get_custom_prop(pb, pad), Some("4px"));
+    }
+
+    #[test]
+    fn uncached_inline_styles_keep_the_decl_arena_bounded() {
+        const COUNT: usize = 400;
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let html = element(&mut dom, root, "html", &[]);
+        let mut last = html;
+        for i in 0..COUNT {
+            let style = format!("--v{i}: {i}; color: rgb(255, 0, 0)");
+            last = element(&mut dom, html, "div", &[("style", &style)]);
+        }
+        let media = DefaultMediaEnv::default();
+        let index = index_of("");
+        let limits = StyleLimits::default();
+        let env = resolve_env(&media, &DefaultFontMetrics);
+        let presence = scan_doc_presence(&dom);
+        let mut resolver = Resolver::new_with_presence(&dom, &index, &limits, env, false, presence);
+        let styles = resolver.resolve_whole_document(dom.node_count(), dom.root());
+        assert_eq!(color_of(&styles, last), Rgba8([255, 0, 0, 255]));
+        let atom = styles.pool.lookup_atom("--v399").expect("custom atom");
+        let custom = computed(&styles, last).custom_props;
+        assert_eq!(styles.pool.get_custom_prop(custom, atom), Some("399"));
+        assert!(resolver.inline_cache.len() <= INLINE_CACHE_SLOTS);
+        assert!(resolver.lazy_custom_names.len() <= INLINE_CACHE_SLOTS);
+        assert!(resolver.decl_arena.len() <= INLINE_ARENA_CAP);
     }
 
     #[test]

@@ -968,8 +968,7 @@ fn lex_ident(input: &str, start: usize) -> Option<(Tok, usize)> {
 fn lex(input: &str, limits: &StyleLimits) -> Option<SmallVec<[Tok; 8]>> {
     let bytes = input.as_bytes();
     let len = bytes.len();
-    let cap = (len / 2).clamp(8, limits.max_tokens.clamp(8, 4096));
-    let mut toks: SmallVec<[Tok; 8]> = SmallVec::with_capacity(cap);
+    let mut toks: SmallVec<[Tok; 8]> = SmallVec::new();
     let mut i = 0;
     while i < len {
         let Some(&c) = bytes.get(i) else {

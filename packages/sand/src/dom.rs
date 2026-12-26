@@ -729,34 +729,42 @@ impl DomView for TestDom {
         visit_state: &mut dyn FnMut(ElementState),
     ) -> bool {
         // Tags, ids and attribute names are deduplicated so each atom hashes once.
-        let mut seen = vec![0u64; self.atoms.len().div_ceil(64)];
+        let atoms = &self.atoms;
+        let mut seen = vec![0u64; atoms.len().div_ceil(64)];
+        let hot_all = self.hot.as_slice();
+        let links_all = self.links.as_slice();
+        let classes_all = self.classes.as_slice();
+        let attrs_all = self.attrs.as_slice();
         // Depth-first order keeps the pending stack at tree depth, not tree width.
         let mut stack = Vec::with_capacity(self.node_count().clamp(8, 256));
         stack.push(self.root());
         while let Some(node) = stack.pop() {
             let index = node.as_usize();
-            if let Some(hot) = self.hot.get(index).filter(|hot| hot.is_element()) {
-                visit_state(hot.state);
+            if let Some(hot) = hot_all.get(index).filter(|hot| hot.is_element()) {
+                if !hot.state.is_empty() {
+                    visit_state(hot.state);
+                }
                 if mark_atom_seen(&mut seen, hot.tag_atom) {
-                    visit_token(self.atoms.ci_hash(hot.tag_atom));
+                    visit_token(atoms.ci_hash(hot.tag_atom));
                 }
                 if let Some(id) = hot.id_atom {
                     if mark_atom_seen(&mut seen, id) {
-                        visit_token(self.atoms.ci_hash(id));
+                        visit_token(atoms.ci_hash(id));
                     }
                 }
-                if let Some(classes) = self.classes.get(index) {
-                    for class in classes {
-                        visit_class(self.atoms.ci_hash(*class));
+                if let Some(classes) = classes_all.get(index) {
+                    for &class in classes.as_slice() {
+                        visit_class(atoms.ci_hash(class));
                     }
                 }
-                for (name, _) in self.attrs.get(index).map_or(&[][..], |a| a.as_slice()) {
-                    if mark_atom_seen(&mut seen, *name) {
-                        visit_token(self.atoms.ci_hash(*name));
+                let attrs = attrs_all.get(index).map_or(&[][..], |a| a.as_slice());
+                for &(name, _) in attrs {
+                    if mark_atom_seen(&mut seen, name) {
+                        visit_token(atoms.ci_hash(name));
                     }
                 }
             }
-            if let Some(links) = self.links.get(index) {
+            if let Some(links) = links_all.get(index) {
                 if let Some(sibling) = slot_node(links.next_sibling) {
                     stack.push(sibling);
                 }

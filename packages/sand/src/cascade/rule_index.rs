@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
-use crate::atom::{AtomId, AtomTable};
+use crate::atom::{next_hash_seed, seeded_hash, AtomId, AtomTable};
 use crate::conditional::{eval_media_query_list, eval_supports_condition};
 use crate::cssom::container::{compile_container_query, CompiledContainerQuery};
 use crate::cssom::PropertyRegistry;
@@ -340,16 +340,23 @@ struct BucketEntry {
 }
 
 /// String-keyed ranges into `RuleBuckets::bucket_rules`, one hash probe per lookup.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct BucketRanges {
+    seed: u64,
     entries: Vec<BucketEntry>,
     slots: Vec<u32>,
     ctrl: Vec<u8>,
     end: u32,
 }
 
+impl Default for BucketRanges {
+    fn default() -> Self {
+        Self::new(Vec::new(), 0, next_hash_seed())
+    }
+}
+
 impl BucketRanges {
-    fn new(entries: Vec<BucketEntry>, end: u32) -> Self {
+    fn new(entries: Vec<BucketEntry>, end: u32, seed: u64) -> Self {
         let mut slots = Vec::new();
         let mut ctrl = Vec::new();
         if !entries.is_empty() {
@@ -369,6 +376,7 @@ impl BucketRanges {
             }
         }
         Self {
+            seed,
             entries,
             slots,
             ctrl,
@@ -458,7 +466,7 @@ impl BucketRanges {
         if self.slots.is_empty() {
             return (0, 0);
         }
-        let hash = hash_str(key);
+        let hash = seeded_hash(self.seed, key);
         let mask = self.slots.len() - 1;
         let h2 = Self::h2_tag(hash);
         let mut pos = hash as usize & mask;
@@ -2820,6 +2828,7 @@ fn pack_buckets(
     bucket_rules: &mut Vec<u32>,
     scratch: &mut Vec<u32>,
 ) -> BucketRanges {
+    let seed = next_hash_seed();
     let mut entries = Vec::with_capacity(pending.len());
     for (atom, head) in pending {
         scratch.clear();
@@ -2834,12 +2843,12 @@ fn pack_buckets(
         let start = bucket_rules.len() as u32;
         bucket_rules.extend(scratch.iter().rev().copied());
         entries.push(BucketEntry {
-            hash: hash_str(atoms.resolve(atom)),
+            hash: seeded_hash(seed, atoms.resolve(atom)),
             atom,
             start,
         });
     }
-    BucketRanges::new(entries, bucket_rules.len() as u32)
+    BucketRanges::new(entries, bucket_rules.len() as u32, seed)
 }
 
 #[inline(never)]
@@ -3810,13 +3819,13 @@ mod bucket_ranges_tests {
             let start = rules.len() as u32;
             rules.push(i as u32 + 1);
             entries.push(BucketEntry {
-                hash: hash_str(key),
+                hash: seeded_hash(0, key),
                 atom: atoms.intern(key),
                 start,
             });
         }
         let end = rules.len() as u32;
-        (atoms, BucketRanges::new(entries, end), rules)
+        (atoms, BucketRanges::new(entries, end, 0), rules)
     }
 
     fn keys_with_low_bits(count: usize, bits: usize, want: usize) -> Vec<String> {
@@ -3825,7 +3834,7 @@ mod bucket_ranges_tests {
         let mut i = 0usize;
         while keys.len() < count {
             let key = format!("wrap{i}");
-            if hash_str(&key) as usize & mask == want {
+            if seeded_hash(0, &key) as usize & mask == want {
                 keys.push(key);
             }
             i += 1;
@@ -3836,7 +3845,7 @@ mod bucket_ranges_tests {
     #[test]
     fn empty_table_misses() {
         let atoms = AtomTable::new();
-        let ranges = BucketRanges::new(Vec::new(), 0);
+        let ranges = BucketRanges::new(Vec::new(), 0, 0);
         assert!(ranges.is_empty());
         assert!(ranges.ctrl.is_empty());
         assert!(ranges.lookup(&atoms, "missing", &[]).is_empty());
