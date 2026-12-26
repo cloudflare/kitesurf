@@ -7,6 +7,7 @@
 pub mod builtins;
 pub mod codegen;
 pub mod extensions;
+pub mod gale;
 pub mod glsl;
 pub mod ir;
 pub mod lex;
@@ -15,6 +16,7 @@ pub mod opt;
 pub mod preprocess;
 pub mod vm;
 pub mod vs_fast;
+pub mod wasm_emit;
 
 use ir::{CompiledShader, GlApi, ShaderStage};
 use link::{LinkedAttrib, LinkedUniform, LinkedVarying};

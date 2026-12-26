@@ -488,6 +488,34 @@ impl GlContext {
         self.programs.get(&prog).is_some_and(|p| p.linked)
     }
 
+    /// Deterministic digest of the linked fragment program, for WASM cache keys.
+    pub fn program_digest(&self, prog: u32) -> Option<[u8; 32]> {
+        let compiled = self.programs.get(&prog)?.compiled.as_ref()?;
+        Some(crate::shader::gale::program_digest(compiled))
+    }
+
+    /// Emits the linked fragment program as a standalone WASM module.
+    pub fn emit_program_wasm(&self, prog: u32) -> Option<crate::shader::gale::EmittedShaderModule> {
+        let compiled = self.programs.get(&prog)?.compiled.as_ref()?;
+        crate::shader::gale::emit_frag_wasm(compiled)
+    }
+
+    /// Installs a compiled WASM fragment kernel on a linked program.
+    pub fn attach_compiled_fs(
+        &mut self,
+        prog: u32,
+        shader: crate::shader::gale::CompiledFragShader,
+    ) -> bool {
+        let Some(program) = self.programs.get_mut(&prog) else {
+            return false;
+        };
+        if !program.linked || program.compiled.is_none() {
+            return false;
+        }
+        program.fast_kernel = Some(Box::new(NativeFragKernel::CompiledWasm(shader)));
+        true
+    }
+
     /// `glGetProgramParameter`: status flags, attached shader count, and active counts.
     pub fn get_program_parameter(&self, prog: u32, pname: u32) -> Option<i32> {
         let program = self.programs.get(&prog)?;

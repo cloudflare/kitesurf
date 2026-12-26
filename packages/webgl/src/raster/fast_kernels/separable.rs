@@ -1887,7 +1887,7 @@ pub(crate) fn try_run_separable_bound(
 /// Derives the fullscreen-quad screen rect and UV affine for a fullscreen draw (one
 /// collapsed rect, one oversized fullscreen triangle, or a coplanar two-triangle quad),
 /// or `None` when the geometry does not cover the viewport/scissor rectangle.
-pub(crate) fn separable_quad_from_tris(
+pub(in crate::raster) fn separable_quad_from_tris(
     tris: &[super::super::PreparedTri],
     vary: &[f32],
     vary_stride: usize,

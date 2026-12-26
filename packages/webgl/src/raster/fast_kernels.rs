@@ -26,7 +26,7 @@ pub(crate) use self::recognize::{recognize, recognize_opts};
 
 /// Fragment builtins and derivative scale for a tape that reads screen-space ops.
 #[derive(Clone, Copy)]
-pub(crate) struct TapeAux<'a> {
+pub struct TapeAux<'a> {
     /// `gl_FragCoord.x` per quad, matching the batch layout.
     pub frag_x: &'a [Lane4; 4],
     /// `gl_FragCoord.y` per quad, matching the batch layout.
@@ -87,6 +87,8 @@ pub(crate) enum NativeFragKernel {
     },
     /// Runs a recognized straight-line body as native SIMD micro-ops.
     Micro(MicroTape),
+    /// Runs a fragment body compiled ahead of time to a Gale WASM kernel.
+    CompiledWasm(crate::shader::gale::CompiledFragShader),
 }
 
 impl NativeFragKernel {
@@ -95,9 +97,21 @@ impl NativeFragKernel {
         !matches!(self, Self::DepthOnly)
     }
 
-    /// True when a micro tape reads fragment builtins or screen-space derivatives.
+    /// True when a micro tape or compiled kernel reads builtins or screen-space derivatives.
     pub(crate) fn needs_aux(&self) -> bool {
-        matches!(self, Self::Micro(tape) if tape.uses_aux())
+        match self {
+            Self::Micro(tape) => tape.uses_aux(),
+            Self::CompiledWasm(shader) => shader.uses_aux,
+            _ => false,
+        }
+    }
+
+    /// The recognized micro tape when the kernel runs one.
+    pub(crate) fn micro_tape(&self) -> Option<&MicroTape> {
+        match self {
+            Self::Micro(tape) => Some(tape),
+            _ => None,
+        }
     }
 
     /// Evaluates the kernel for one 16-lane batch into `outs[0]`. `inputs` are the
@@ -174,6 +188,9 @@ impl NativeFragKernel {
                     tape, inputs, uniforms, samplers, &active, outs, None, tape_regs, None,
                 )
             }
+            Self::CompiledWasm(shader) => crate::shader::gale::eval_compiled_frag(
+                *shader, inputs, uniforms, samplers, active, outs, None, None,
+            ),
         }
     }
 
@@ -198,6 +215,9 @@ impl NativeFragKernel {
                     tape, inputs, uniforms, samplers, &active, outs, None, tape_regs, aux,
                 )
             }
+            Self::CompiledWasm(shader) => crate::shader::gale::eval_compiled_frag(
+                *shader, inputs, uniforms, samplers, active, outs, None, aux,
+            ),
             _ => self.eval_color(inputs, uniforms, samplers, active, outs, tape_regs),
         }
     }
@@ -205,7 +225,11 @@ impl NativeFragKernel {
     /// True when the kernel retires lanes through a tape discard op.
     #[allow(dead_code)]
     pub(crate) fn uses_discard(&self) -> bool {
-        matches!(self, Self::Micro(tape) if tape.has_discard())
+        match self {
+            Self::Micro(tape) => tape.has_discard(),
+            Self::CompiledWasm(shader) => shader.has_discard,
+            _ => false,
+        }
     }
 
     /// Evaluates the kernel and reports the active lanes retired by `discard` in `discard_mask`,
@@ -265,6 +289,16 @@ impl NativeFragKernel {
                     aux,
                 )
             }
+            Self::CompiledWasm(shader) => crate::shader::gale::eval_compiled_frag(
+                *shader,
+                inputs,
+                uniforms,
+                samplers,
+                active,
+                outs,
+                Some(discard_mask),
+                aux,
+            ),
             _ => self.eval_color(inputs, uniforms, samplers, active, outs, tape_regs),
         }
     }
@@ -279,13 +313,13 @@ pub(crate) enum Leaf {
 }
 
 /// Operand source kinds, stored in the top two bits of an operand byte.
-const SRC_TEMP: u8 = 0;
-const SRC_INPUT: u8 = 1;
-const SRC_UNIFORM: u8 = 2;
-const SRC_CONST: u8 = 3;
+pub(crate) const SRC_TEMP: u8 = 0;
+pub(crate) const SRC_INPUT: u8 = 1;
+pub(crate) const SRC_UNIFORM: u8 = 2;
+pub(crate) const SRC_CONST: u8 = 3;
 
 /// Tape temporary count; operand indices mask with it so no bounds check runs.
-const MAX_TEMPS: usize = 32;
+pub(crate) const MAX_TEMPS: usize = 32;
 /// Fixed 32-lane temporary file shared by every tape kernel.
 type TapeRegs = [Lane16; MAX_TEMPS];
 /// Longest tape a kernel stores; covers the 23-tap UnrealBloom Gaussian blur.
@@ -294,7 +328,7 @@ const MAX_TAPE_OPS: usize = 109;
 const MAX_TAPE_SAMPLES: u8 = 24;
 /// Largest window of literal constants a tape can address. Power of two so the operand
 /// decoder masks a six-bit constant slot with `MAX_TAPE_CONSTS - 1`.
-const MAX_TAPE_CONSTS: usize = 32;
+pub(crate) const MAX_TAPE_CONSTS: usize = 32;
 /// Most outlined ops an unfused ALU tape may carry before the VM's packed path is faster;
 /// keeps heavy vector shaders like MSDF UI on `fast_op::run`. Sample tapes are exempt.
 const MAX_WIDE_UNFUSED_OPS: usize = 48;
@@ -320,103 +354,103 @@ const FLAG_USES_AUX: u8 = 4;
 /// `Fast2DUnit` amortizes its lookup across taps.
 const FLAG_MULTI_SAMPLE: u8 = 8;
 
-const K_MOV: u8 = 0;
-const K_NEG: u8 = 1;
-const K_ADD: u8 = 2;
-const K_SUB: u8 = 3;
-const K_MUL: u8 = 4;
-const K_MULADD: u8 = 5;
-const K_DIV: u8 = 6;
-const K_MAX: u8 = 7;
-const K_MIN: u8 = 8;
-const K_CMP: u8 = 9;
-const K_SELECT: u8 = 10;
-const K_CLAMP: u8 = 11;
-const K_POW: u8 = 12;
-const K_DOT3: u8 = 13;
-const K_NORM3: u8 = 14;
-const K_VADD: u8 = 15;
-const K_VSUB: u8 = 16;
-const K_VMUL: u8 = 17;
-const K_VMULS: u8 = 18;
-const K_VFMADD: u8 = 19;
-const K_VFMADDS: u8 = 20;
-const K_SAMPLE2D: u8 = 21;
-const K_AND: u8 = 22;
-const K_DISCARD_IF: u8 = 23;
-const K_DISCARD_CMP: u8 = 24;
-const K_SQRT: u8 = 25;
-const K_RSQRT: u8 = 26;
+pub(crate) const K_MOV: u8 = 0;
+pub(crate) const K_NEG: u8 = 1;
+pub(crate) const K_ADD: u8 = 2;
+pub(crate) const K_SUB: u8 = 3;
+pub(crate) const K_MUL: u8 = 4;
+pub(crate) const K_MULADD: u8 = 5;
+pub(crate) const K_DIV: u8 = 6;
+pub(crate) const K_MAX: u8 = 7;
+pub(crate) const K_MIN: u8 = 8;
+pub(crate) const K_CMP: u8 = 9;
+pub(crate) const K_SELECT: u8 = 10;
+pub(crate) const K_CLAMP: u8 = 11;
+pub(crate) const K_POW: u8 = 12;
+pub(crate) const K_DOT3: u8 = 13;
+pub(crate) const K_NORM3: u8 = 14;
+pub(crate) const K_VADD: u8 = 15;
+pub(crate) const K_VSUB: u8 = 16;
+pub(crate) const K_VMUL: u8 = 17;
+pub(crate) const K_VMULS: u8 = 18;
+pub(crate) const K_VFMADD: u8 = 19;
+pub(crate) const K_VFMADDS: u8 = 20;
+pub(crate) const K_SAMPLE2D: u8 = 21;
+pub(crate) const K_AND: u8 = 22;
+pub(crate) const K_DISCARD_IF: u8 = 23;
+pub(crate) const K_DISCARD_CMP: u8 = 24;
+pub(crate) const K_SQRT: u8 = 25;
+pub(crate) const K_RSQRT: u8 = 26;
 /// Loads a contiguous input, uniform or literal run into temporaries.
-const K_LOAD: u8 = 27;
+pub(crate) const K_LOAD: u8 = 27;
 /// Samples 2D and multiplies the sampled channels by a scalar weight.
-const K_SAMPLE2D_MULS: u8 = 28;
+pub(crate) const K_SAMPLE2D_MULS: u8 = 28;
 /// Samples 2D and accumulates `sample * weight` into the destination run in place.
-const K_SAMPLE2D_MADD: u8 = 29;
+pub(crate) const K_SAMPLE2D_MADD: u8 = 29;
 /// Adds or subtracts two 3-lane runs and normalizes the result; `c` holds the sub flag.
-const K_NORM3_BIN: u8 = 30;
+pub(crate) const K_NORM3_BIN: u8 = 30;
 /// Computes a 3-component dot product and takes its maximum with a scalar operand.
-const K_DOT3_MAX: u8 = 31;
+pub(crate) const K_DOT3_MAX: u8 = 31;
 /// Extension ops share `K_DOT3_MAX`'s low five bits and set bit 7; `c` selects the op.
-const K_EXT: u8 = 0x80 | K_DOT3_MAX;
+pub(crate) const K_EXT: u8 = 0x80 | K_DOT3_MAX;
 /// `K_EXT` discriminators stored in the encoded `c` byte.
-const EXT_SIN: u8 = 0;
-const EXT_DFDX: u8 = 1;
-const EXT_DFDY: u8 = 2;
-const EXT_FWIDTH: u8 = 3;
-const EXT_FRAG_X: u8 = 4;
-const EXT_FRAG_Y: u8 = 5;
-const EXT_VADDS: u8 = 6;
-const EXT_VSUBS: u8 = 7;
-const EXT_VSUBR: u8 = 8;
-const EXT_COS: u8 = 9;
-const EXT_ABS: u8 = 10;
-const EXT_MUL_SIN: u8 = 11;
-const EXT_MUL_COS: u8 = 12;
-const EXT_FLOOR: u8 = 13;
-const EXT_FRACT: u8 = 14;
-const EXT_EXP: u8 = 15;
-const EXT_EXP2: u8 = 16;
-const EXT_LOG: u8 = 17;
-const EXT_LOG2: u8 = 18;
-const EXT_VNEG: u8 = 19;
-const EXT_VABS: u8 = 20;
-const EXT_VSQRT: u8 = 21;
-const EXT_VFLOOR: u8 = 22;
-const EXT_VFRACT: u8 = 23;
-const EXT_VEXP: u8 = 24;
-const EXT_VEXP2: u8 = 25;
-const EXT_VSIN: u8 = 26;
-const EXT_VCOS: u8 = 27;
-const EXT_VMAXS: u8 = 28;
-const EXT_VMINS: u8 = 29;
-const EXT_VDIVS: u8 = 30;
-const EXT_VSTEPS: u8 = 31;
-const EXT_VSTEPR: u8 = 32;
-const EXT_VDIVR: u8 = 33;
-const EXT_REFLECT3: u8 = 34;
-const EXT_SINCOS: u8 = 35;
-const EXT_SAMPLE2D_LOD: u8 = 36;
-const EXT_SAMPLE_CUBE: u8 = 37;
-const EXT_SAMPLE_CUBE_LOD: u8 = 38;
-const EXT_SAMPLE2D_SHADOW: u8 = 39;
+pub(crate) const EXT_SIN: u8 = 0;
+pub(crate) const EXT_DFDX: u8 = 1;
+pub(crate) const EXT_DFDY: u8 = 2;
+pub(crate) const EXT_FWIDTH: u8 = 3;
+pub(crate) const EXT_FRAG_X: u8 = 4;
+pub(crate) const EXT_FRAG_Y: u8 = 5;
+pub(crate) const EXT_VADDS: u8 = 6;
+pub(crate) const EXT_VSUBS: u8 = 7;
+pub(crate) const EXT_VSUBR: u8 = 8;
+pub(crate) const EXT_COS: u8 = 9;
+pub(crate) const EXT_ABS: u8 = 10;
+pub(crate) const EXT_MUL_SIN: u8 = 11;
+pub(crate) const EXT_MUL_COS: u8 = 12;
+pub(crate) const EXT_FLOOR: u8 = 13;
+pub(crate) const EXT_FRACT: u8 = 14;
+pub(crate) const EXT_EXP: u8 = 15;
+pub(crate) const EXT_EXP2: u8 = 16;
+pub(crate) const EXT_LOG: u8 = 17;
+pub(crate) const EXT_LOG2: u8 = 18;
+pub(crate) const EXT_VNEG: u8 = 19;
+pub(crate) const EXT_VABS: u8 = 20;
+pub(crate) const EXT_VSQRT: u8 = 21;
+pub(crate) const EXT_VFLOOR: u8 = 22;
+pub(crate) const EXT_VFRACT: u8 = 23;
+pub(crate) const EXT_VEXP: u8 = 24;
+pub(crate) const EXT_VEXP2: u8 = 25;
+pub(crate) const EXT_VSIN: u8 = 26;
+pub(crate) const EXT_VCOS: u8 = 27;
+pub(crate) const EXT_VMAXS: u8 = 28;
+pub(crate) const EXT_VMINS: u8 = 29;
+pub(crate) const EXT_VDIVS: u8 = 30;
+pub(crate) const EXT_VSTEPS: u8 = 31;
+pub(crate) const EXT_VSTEPR: u8 = 32;
+pub(crate) const EXT_VDIVR: u8 = 33;
+pub(crate) const EXT_REFLECT3: u8 = 34;
+pub(crate) const EXT_SINCOS: u8 = 35;
+pub(crate) const EXT_SAMPLE2D_LOD: u8 = 36;
+pub(crate) const EXT_SAMPLE_CUBE: u8 = 37;
+pub(crate) const EXT_SAMPLE_CUBE_LOD: u8 = 38;
+pub(crate) const EXT_SAMPLE2D_SHADOW: u8 = 39;
 
 /// Fused micro-op kinds that reuse a base opcode with bit 7 set. Each keeps the operands
 /// needed to reproduce the unfused pair or triple bit for bit.
-const K_VMUL_ADD: u8 = 0x80 | K_VADD;
-const K_VMUL_SUB: u8 = 0x80 | K_VSUB;
-const K_VMUL_MUL: u8 = 0x80 | K_VMUL;
-const K_VMUL_SUBR: u8 = 0x80 | K_VMULS;
-const K_SUB_DIV_CLAMP: u8 = 0x80 | K_CLAMP;
-const K_LEN2: u8 = 0x80 | K_SQRT;
-const K_MULADD_SIN: u8 = 0x80 | K_MULADD;
-const K_VSELECT: u8 = 0x80 | K_SELECT;
-const K_VFMSUB_S: u8 = 0x80 | K_VFMADDS;
-const K_SMOOTHSTEP: u8 = 0x80 | K_MUL;
-const K_SMOOTHSTEP_PRE: u8 = 0x80 | K_DIV;
-const K_NOT: u8 = 0x80 | K_NEG;
-const K_VMIXS: u8 = 0x80 | K_POW;
-const K_VCLAMPS: u8 = 0x80 | K_MIN;
+pub(crate) const K_VMUL_ADD: u8 = 0x80 | K_VADD;
+pub(crate) const K_VMUL_SUB: u8 = 0x80 | K_VSUB;
+pub(crate) const K_VMUL_MUL: u8 = 0x80 | K_VMUL;
+pub(crate) const K_VMUL_SUBR: u8 = 0x80 | K_VMULS;
+pub(crate) const K_SUB_DIV_CLAMP: u8 = 0x80 | K_CLAMP;
+pub(crate) const K_LEN2: u8 = 0x80 | K_SQRT;
+pub(crate) const K_MULADD_SIN: u8 = 0x80 | K_MULADD;
+pub(crate) const K_VSELECT: u8 = 0x80 | K_SELECT;
+pub(crate) const K_VFMSUB_S: u8 = 0x80 | K_VFMADDS;
+pub(crate) const K_SMOOTHSTEP: u8 = 0x80 | K_MUL;
+pub(crate) const K_SMOOTHSTEP_PRE: u8 = 0x80 | K_DIV;
+pub(crate) const K_NOT: u8 = 0x80 | K_NEG;
+pub(crate) const K_VMIXS: u8 = 0x80 | K_POW;
+pub(crate) const K_VCLAMPS: u8 = 0x80 | K_MIN;
 
 /// One native SIMD micro-op. The packed head holds `kind` in its low byte (opcode in its low
 /// five bits, `width - 1` in bits 5-6), `dst` next, then operands `a` and `b`; `c` holds the
@@ -453,27 +487,27 @@ impl MicroOp {
     }
 
     #[inline(always)]
-    fn kind(&self) -> u8 {
+    pub(crate) fn kind(&self) -> u8 {
         self.head as u8
     }
 
     #[inline(always)]
-    fn dst(&self) -> u8 {
+    pub(crate) fn dst(&self) -> u8 {
         (self.head >> 8) as u8
     }
 
     #[inline(always)]
-    fn a(&self) -> u8 {
+    pub(crate) fn a(&self) -> u8 {
         (self.head >> 16) as u8
     }
 
     #[inline(always)]
-    fn b(&self) -> u8 {
+    pub(crate) fn b(&self) -> u8 {
         (self.head >> 24) as u8
     }
 
     #[inline(always)]
-    fn c(&self) -> u8 {
+    pub(crate) fn c(&self) -> u8 {
         self.c
     }
 
@@ -511,7 +545,7 @@ pub(crate) struct MicroTape {
 }
 
 impl MicroTape {
-    fn has_discard(&self) -> bool {
+    pub(crate) fn has_discard(&self) -> bool {
         self.discard
     }
 
@@ -523,7 +557,7 @@ impl MicroTape {
         self.flags & FLAG_HAS_FUSED != 0
     }
 
-    fn uses_aux(&self) -> bool {
+    pub(crate) fn uses_aux(&self) -> bool {
         self.flags & FLAG_USES_AUX != 0
     }
 
@@ -531,5 +565,40 @@ impl MicroTape {
     /// lookup can amortize across taps instead of running once per single-tap batch.
     fn multi_sample(&self) -> bool {
         self.flags & FLAG_MULTI_SAMPLE != 0
+    }
+
+    /// The tape's ops, without the unused tail of the fixed-size table.
+    pub(crate) fn ops(&self) -> &[MicroOp] {
+        &self.ops[..usize::from(self.len)]
+    }
+
+    /// The tape's literal constant table.
+    pub(crate) fn consts(&self) -> &[f32] {
+        &self.consts
+    }
+
+    /// Highest varying slot read plus one.
+    pub(crate) fn inputs(&self) -> u8 {
+        self.inputs
+    }
+
+    /// Highest uniform index read plus one.
+    pub(crate) fn uniforms(&self) -> u8 {
+        self.uniforms
+    }
+
+    /// Highest temporary index written plus one.
+    pub(crate) fn num_temps(&self) -> u8 {
+        self.num_temps
+    }
+
+    /// The four color output operands.
+    pub(crate) fn out(&self) -> [u8; 4] {
+        self.out
+    }
+
+    /// Number of entries used in the scalar UV delta table.
+    pub(crate) fn uv_delta_count(&self) -> u8 {
+        self.uv_delta_count
     }
 }

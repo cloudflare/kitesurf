@@ -42,6 +42,7 @@ mod layout;
 mod paint;
 mod resources;
 mod style;
+pub mod webgl_gale;
 #[cfg(test)]
 mod test_assets;
 #[cfg(test)]
