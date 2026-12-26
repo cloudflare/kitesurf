@@ -352,7 +352,10 @@ fn active_corner(
         _ => near(x0, cx0) && near(y1, cy1),
     };
     if active {
-        clip.radii[corner]
+        clip.radii
+            .get(corner)
+            .copied()
+            .unwrap_or(CornerRadius::ZERO)
     } else {
         CornerRadius::ZERO
     }
@@ -475,23 +478,42 @@ impl PlanScratch {
 
     fn alloc_group(&mut self) -> usize {
         if let Some(index) = self.free_groups.pop() {
-            self.groups[index].clear();
-            index
-        } else {
-            let index = self.groups.len();
-            self.groups.push(ContextBuckets::default());
-            index
+            if let Some(group) = self.groups.get_mut(index) {
+                group.clear();
+            }
+            return index;
         }
+        let index = self.groups.len();
+        self.groups.push(ContextBuckets::default());
+        index
     }
 
     fn take_group(&mut self, index: usize) -> ContextBuckets {
-        std::mem::take(&mut self.groups[index])
+        self.groups
+            .get_mut(index)
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
 
     fn return_group(&mut self, index: usize, mut buckets: ContextBuckets) {
         buckets.clear();
-        self.groups[index] = buckets;
+        let Some(group) = self.groups.get_mut(index) else {
+            return;
+        };
+        *group = buckets;
         self.free_groups.push(index);
+    }
+
+    /// A group's buckets, or the context's own buckets when the group is gone.
+    fn group_bucket<'m>(
+        &'m mut self,
+        group: Option<usize>,
+        main: &'m mut ContextBuckets,
+    ) -> &'m mut ContextBuckets {
+        match group {
+            Some(index) => self.groups.get_mut(index).unwrap_or(main),
+            None => main,
+        }
     }
 
     /// Drop large retained buffers so one huge page does not pin memory for the thread.
@@ -738,22 +760,24 @@ impl FragmentState {
         (slot.stamp == self.epoch).then_some(slot)
     }
 
-    fn slot(&mut self, id: Piece) -> &mut FragmentSlot {
+    fn slot(&mut self, id: Piece) -> Option<&mut FragmentSlot> {
         let index = id.index() as usize;
         let page_index = index / SLOT_PAGE_LEN;
         if self.pages.len() <= page_index {
             self.pages.resize_with(page_index + 1, || None);
         }
-        let page = self.pages[page_index]
+        let page = self
+            .pages
+            .get_mut(page_index)?
             .get_or_insert_with(|| vec![FragmentSlot::default(); SLOT_PAGE_LEN].into_boxed_slice());
-        let slot = &mut page[index % SLOT_PAGE_LEN];
+        let slot = page.get_mut(index % SLOT_PAGE_LEN)?;
         if slot.stamp != self.epoch {
             *slot = FragmentSlot {
                 stamp: self.epoch,
                 ..Default::default()
             };
         }
-        slot
+        Some(slot)
     }
 
     fn origin(&self, id: Piece) -> Option<PhysicalPoint> {
@@ -768,9 +792,10 @@ impl FragmentState {
     }
 
     fn set_origin(&mut self, id: Piece, origin: PhysicalPoint) {
-        let slot = self.slot(id);
-        slot.origin = origin;
-        slot.flags |= ORIGIN_SET;
+        if let Some(slot) = self.slot(id) {
+            slot.origin = origin;
+            slot.flags |= ORIGIN_SET;
+        }
     }
 
     fn clip_info(&self, id: Piece) -> Option<ClipInfo> {
@@ -786,8 +811,10 @@ impl FragmentState {
             return;
         }
         self.clip_infos.push(info);
-        let slot = self.clip_infos.len() as u32;
-        self.slot(id).clip_info = slot;
+        let slot_index = self.clip_infos.len() as u32;
+        if let Some(slot) = self.slot(id) {
+            slot.clip_info = slot_index;
+        }
     }
 
     fn legacy_clip_state(&self, id: Piece) -> u8 {
@@ -801,10 +828,16 @@ impl FragmentState {
     fn set_legacy_clip(&mut self, id: Piece, rect: Option<PhysicalRect>) {
         match rect {
             Some(rect) => {
-                self.slot(id).legacy = LEGACY_PRESENT;
+                if let Some(slot) = self.slot(id) {
+                    slot.legacy = LEGACY_PRESENT;
+                }
                 self.legacy_rects.insert(id, rect);
             }
-            None => self.slot(id).legacy = LEGACY_ABSENT,
+            None => {
+                if let Some(slot) = self.slot(id) {
+                    slot.legacy = LEGACY_ABSENT;
+                }
+            }
         }
     }
 
@@ -813,7 +846,9 @@ impl FragmentState {
     }
 
     fn set_clip_parent(&mut self, id: Piece, parent: Option<Piece>) {
-        self.slot(id).clip_parent = parent;
+        if let Some(slot) = self.slot(id) {
+            slot.clip_parent = parent;
+        }
     }
 
     fn flags(&self, id: Piece) -> Option<(bool, bool)> {
@@ -826,8 +861,9 @@ impl FragmentState {
 
     fn set_flags(&mut self, id: Piece, flags: (bool, bool)) {
         let raw = FLAG_RECORDED | u8::from(flags.0) | (u8::from(flags.1) << 1);
-        let slot = self.slot(id);
-        slot.flags = (slot.flags & ORIGIN_SET) | raw;
+        if let Some(slot) = self.slot(id) {
+            slot.flags = (slot.flags & ORIGIN_SET) | raw;
+        }
     }
 
     fn style_facts(&self, id: Piece) -> Option<u16> {
@@ -836,7 +872,9 @@ impl FragmentState {
     }
 
     fn set_style_facts(&mut self, id: Piece, facts: u16) {
-        self.slot(id).style_facts = facts;
+        if let Some(slot) = self.slot(id) {
+            slot.style_facts = facts;
+        }
     }
 
     fn pseudo_origin(&self, id: Piece) -> Option<Option<NodeId>> {
@@ -852,7 +890,9 @@ impl FragmentState {
             Some(node) => node.raw(),
             None => PSEUDO_NONE,
         };
-        self.slot(id).pseudo_origin = raw;
+        if let Some(slot) = self.slot(id) {
+            slot.pseudo_origin = raw;
+        }
     }
 
     fn base_head(&self, id: Piece) -> Option<FrameHead> {
@@ -868,7 +908,9 @@ impl FragmentState {
             None => BASE_NONE,
             Some(index) => index.saturating_add(BASE_FIRST),
         };
-        self.slot(id).base_head = raw;
+        if let Some(slot) = self.slot(id) {
+            slot.base_head = raw;
+        }
     }
 
     fn head_without_own_effect(&self, head: Option<u32>, id: Piece) -> Option<u32> {
@@ -1254,13 +1296,18 @@ impl<'a> PlanBuilder<'a> {
         compute: impl FnOnce() -> u16,
     ) -> u16 {
         if let Some(cache) = self.cache.as_deref_mut() {
-            let slot = dense_slot(&mut cache.entries, id.index() as usize);
-            if slot.key == key && key != StyleKey::default() {
-                return slot.facts;
+            let index = id.index() as usize;
+            if cache.entries.len() <= index {
+                cache.entries.resize(index + 1, StyleCacheEntry::default());
             }
-            let facts = compute();
-            *slot = StyleCacheEntry { key, facts };
-            return facts;
+            if let Some(slot) = cache.entries.get_mut(index) {
+                if slot.key == key && key != StyleKey::default() {
+                    return slot.facts;
+                }
+                let facts = compute();
+                *slot = StyleCacheEntry { key, facts };
+                return facts;
+            }
         }
         if let Some(facts) = state.local_style_facts(key) {
             return facts;
@@ -1889,13 +1936,13 @@ impl<'a> PlanBuilder<'a> {
                     if let Some(index) = group_index {
                         item.pseudo_group = index as u32;
                     }
-                    match pending.group {
-                        Some(index) => scratch.groups[index].foreground.push(item),
-                        None => main.foreground.push(item),
-                    }
+                    let bucket = scratch.group_bucket(pending.group, main);
+                    bucket.foreground.push(item);
                 }
                 if let (Some(index), Some(lines)) = (group_index, lines) {
-                    scratch.groups[index].foreground.push(lines);
+                    if let Some(bucket) = scratch.groups.get_mut(index) {
+                        bucket.foreground.push(lines);
+                    }
                 }
                 group_index.or(pending.group)
             } else {
@@ -1979,7 +2026,9 @@ impl<'a> PlanBuilder<'a> {
             if positioned {
                 main.zero.push(item);
             } else if let Some(group) = parent_group {
-                scratch.groups[group].floats.push(item);
+                if let Some(bucket) = scratch.groups.get_mut(group) {
+                    bucket.floats.push(item);
+                }
             } else {
                 main.floats.push(item);
             }
@@ -1989,17 +2038,19 @@ impl<'a> PlanBuilder<'a> {
         };
         if visible && !skips_contents && self.has_lines(id) {
             let fg_clip = self.foreground_clip(clip, id, origin, scratch);
-            scratch.groups[group_index].foreground.push(ContextItem {
-                id,
-                origin,
-                clip: fg_clip,
-                z_index: 0,
-                phase: PaintPhase::ForegroundAndLines,
-                is_stacking_context: false,
-                pseudo_group: NO_PSEUDO_GROUP,
-                visible: true,
-                transformed,
-            });
+            if let Some(bucket) = scratch.groups.get_mut(group_index) {
+                bucket.foreground.push(ContextItem {
+                    id,
+                    origin,
+                    clip: fg_clip,
+                    z_index: 0,
+                    phase: PaintPhase::ForegroundAndLines,
+                    is_stacking_context: false,
+                    pseudo_group: NO_PSEUDO_GROUP,
+                    visible: true,
+                    transformed,
+                });
+            }
         }
         if let Some(first_child) = self.view.children(id).next().filter(|_| !skips_contents) {
             let clips_overflow = self.view.clips_overflow(id);
@@ -2060,10 +2111,7 @@ impl<'a> PlanBuilder<'a> {
         background: ContextItem,
         lines: Option<ContextItem>,
     ) {
-        let bucket = match group {
-            Some(index) => &mut scratch.groups[index],
-            None => main,
-        };
+        let bucket = scratch.group_bucket(group, main);
         if inline_level {
             bucket.foreground.push(background);
         } else {
@@ -2159,15 +2207,17 @@ impl<'a> PlanBuilder<'a> {
         let desired_len = scratch.frames_scratch.len() + usize::from(extra_clip);
         let common = self.common_frame_prefix(&scratch.frames_scratch, id, extra_clip, desired_len);
         while self.active_frames.len() > common {
-            let frame = self.active_frames.pop().expect("active frame");
+            let Some(frame) = self.active_frames.pop() else {
+                break;
+            };
             self.emit_end_marker(plan, frame);
         }
         for index in common..desired_len {
-            let frame = if index < scratch.frames_scratch.len() {
-                scratch.frames_scratch[index]
-            } else {
-                FrameSpec::Clip(id)
-            };
+            let frame = scratch
+                .frames_scratch
+                .get(index)
+                .copied()
+                .unwrap_or(FrameSpec::Clip(id));
             self.emit_begin_marker(plan, frame, scratch);
             self.active_frames.push(frame);
         }
@@ -2279,6 +2329,9 @@ impl<'a> PlanBuilder<'a> {
     }
 
     fn flush_outlines(&mut self, plan: &mut StackingPlan, scratch: &mut PlanScratch, base: usize) {
+        if base > scratch.outline_entries.len() {
+            return;
+        }
         let scheduled: Vec<ScheduledOutline> = scratch.outline_entries.drain(base..).collect();
         for outline in scheduled {
             self.push_paint_entry_with_head(plan, outline.entry, outline.base_head, false, scratch);
@@ -2330,14 +2383,12 @@ impl<'a> PlanBuilder<'a> {
     ) -> usize {
         let mut common = 0;
         while common < self.active_frames.len() && common < desired_len {
-            let desired = if common < base.len() {
-                base[common]
-            } else if extra_clip {
-                FrameSpec::Clip(id)
-            } else {
-                break;
+            let desired = match base.get(common) {
+                Some(frame) => *frame,
+                None if extra_clip => FrameSpec::Clip(id),
+                None => break,
             };
-            if self.active_frames[common] != desired {
+            if self.active_frames.get(common) != Some(&desired) {
                 break;
             }
             common += 1;
