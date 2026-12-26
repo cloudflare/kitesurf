@@ -950,17 +950,17 @@ impl<'a> Raster<'a> {
             .add(bc2.mul(Lane4::splat_f32(zt[2] - zt[0])))
             .add(Lane4::splat_f32(tri.depth_bias));
         self.batch.vrs_stage_len = 0;
+        let (triples, _) = src.as_chunks::<3>();
         if lo == 0 && len == 4 {
             if let Some((u_slot, v_slot)) = self.vrs_uv_slots {
                 write_vrs_uv_grad_slot(
                     self.batch, tri, src, u_slot, v_slot, slot, pw1, pw2, inv_inv_w, None,
                 );
             }
-            for (v, out) in src.chunks_exact(3).zip(self.batch.fs_in.iter_mut()) {
-                let [a, d1, d2] = v else { continue };
-                out.0[slot] = Lane4::splat_f32(*a)
-                    .add(Lane4::splat_f32(*d1).mul(pw1))
-                    .add(Lane4::splat_f32(*d2).mul(pw2));
+            for (out, &[a, d1, d2]) in self.batch.fs_in.iter_mut().zip(triples) {
+                out.0[slot] = Lane4::splat_f32(a)
+                    .add(Lane4::splat_f32(d1).mul(pw1))
+                    .add(Lane4::splat_f32(d2).mul(pw2));
             }
             self.batch.depth[slot] = depth;
             return;
@@ -985,11 +985,10 @@ impl<'a> Raster<'a> {
                 Some(keep),
             );
         }
-        for (v, out) in src.chunks_exact(3).zip(self.batch.fs_in.iter_mut()) {
-            let [a, d1, d2] = v else { continue };
-            let val = Lane4::splat_f32(*a)
-                .add(Lane4::splat_f32(*d1).mul(pw1))
-                .add(Lane4::splat_f32(*d2).mul(pw2));
+        for (out, &[a, d1, d2]) in self.batch.fs_in.iter_mut().zip(triples) {
+            let val = Lane4::splat_f32(a)
+                .add(Lane4::splat_f32(d1).mul(pw1))
+                .add(Lane4::splat_f32(d2).mul(pw2));
             out.0[slot] = Lane4::select(keep, val, out.0[slot]);
         }
         self.batch.depth[slot] = Lane4::select(keep, depth, self.batch.depth[slot]);
@@ -1042,24 +1041,20 @@ impl<'a> Raster<'a> {
             .add(Lane4::splat_f32(tri.depth_bias));
         self.batch.vrs_stage_len = 0;
         let flat_mask = self.ctx.flat_mask;
+        let (triples, _) = src.as_chunks::<3>();
         if lo == 0 && len == 4 {
             if let Some((u_slot, v_slot)) = self.vrs_uv_slots {
                 write_vrs_uv_grad_slot(
                     self.batch, tri, src, u_slot, v_slot, slot, pw1, pw2, inv_inv_w, None,
                 );
             }
-            for (i, (v, out)) in src
-                .chunks_exact(3)
-                .zip(self.batch.fs_in.iter_mut())
-                .enumerate()
-            {
-                let [a, d1, d2] = v else { continue };
+            for (i, (out, &[a, d1, d2])) in self.batch.fs_in.iter_mut().zip(triples).enumerate() {
                 out.0[slot] = if (flat_mask >> i) & 1 != 0 {
                     Lane4::splat_bits(a.to_bits())
                 } else {
-                    Lane4::splat_f32(*a)
-                        .add(Lane4::splat_f32(*d1).mul(pw1))
-                        .add(Lane4::splat_f32(*d2).mul(pw2))
+                    Lane4::splat_f32(a)
+                        .add(Lane4::splat_f32(d1).mul(pw1))
+                        .add(Lane4::splat_f32(d2).mul(pw2))
                 };
             }
             self.batch.depth[slot] = depth;
@@ -1085,18 +1080,13 @@ impl<'a> Raster<'a> {
                 Some(keep),
             );
         }
-        for (i, (v, out)) in src
-            .chunks_exact(3)
-            .zip(self.batch.fs_in.iter_mut())
-            .enumerate()
-        {
-            let [a, d1, d2] = v else { continue };
+        for (i, (out, &[a, d1, d2])) in self.batch.fs_in.iter_mut().zip(triples).enumerate() {
             let val = if (flat_mask >> i) & 1 != 0 {
                 Lane4::splat_bits(a.to_bits())
             } else {
-                Lane4::splat_f32(*a)
-                    .add(Lane4::splat_f32(*d1).mul(pw1))
-                    .add(Lane4::splat_f32(*d2).mul(pw2))
+                Lane4::splat_f32(a)
+                    .add(Lane4::splat_f32(d1).mul(pw1))
+                    .add(Lane4::splat_f32(d2).mul(pw2))
             };
             out.0[slot] = Lane4::select(keep, val, out.0[slot]);
         }

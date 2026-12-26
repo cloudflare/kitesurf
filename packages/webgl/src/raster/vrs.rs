@@ -1160,15 +1160,16 @@ fn flush_vrs_opaque_general_impl<const WRITE_DEPTH: bool, const TRACK: bool>(
     let mut tainted = false;
     let mut lo = 0u64;
     let mut hi = 0u64;
+    let outs = &batch.outs[0];
     for q in 0..n {
         let lane = q & 3;
         if lane == 0 {
             let slot = (q >> 2) & QUAD_MASK;
             let [w0, w1, w2, w3] = pack_rgba8_quad_or_words(
-                batch.outs[0][0].0[slot],
-                batch.outs[0][1].0[slot],
-                batch.outs[0][2].0[slot],
-                batch.outs[0][3].0[slot],
+                outs[0].0[slot],
+                outs[1].0[slot],
+                outs[2].0[slot],
+                outs[3].0[slot],
                 alpha_or,
             );
             lo = u64::from(w0) | (u64::from(w1) << 32);
@@ -1201,8 +1202,10 @@ fn flush_vrs_opaque_general_impl<const WRITE_DEPTH: bool, const TRACK: bool>(
             let dup = u64::from(word) | (u64::from(word) << 32);
             let bytes = dup.to_le_bytes();
             let (color_pairs, _) = color.as_flattened_mut().as_chunks_mut::<8>();
-            let p0 = (at0 >> 1) & 511;
-            let p2 = (at2 >> 1) & 511;
+            // `at0`/`at2` are already masked to `TILE_MASK`, so halving them stays in
+            // `0..512` and the extra mask only added a foldable bounds-check branch.
+            let p0 = at0 >> 1;
+            let p2 = at2 >> 1;
             color_pairs[p0] = bytes;
             color_pairs[p2] = bytes;
             if WRITE_DEPTH {

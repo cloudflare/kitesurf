@@ -1356,25 +1356,36 @@ impl Lane4 {
     #[inline(always)]
     pub fn mul_add(self, b: Self, c: Self) -> Self {
         let (a, b, c) = (self.to_f32s(), b.to_f32s(), c.to_f32s());
-        Self(core::array::from_fn(|i| a[i].mul_add(b[i], c[i]).to_bits()))
+        Self([
+            a[0].mul_add(b[0], c[0]).to_bits(),
+            a[1].mul_add(b[1], c[1]).to_bits(),
+            a[2].mul_add(b[2], c[2]).to_bits(),
+            a[3].mul_add(b[3], c[3]).to_bits(),
+        ])
     }
 
     /// `c - self * b` with one rounding, matching `f32x4.relaxed_nmadd` on `+relaxed-simd`.
     #[inline(always)]
     pub fn neg_mul_add(self, b: Self, c: Self) -> Self {
         let (a, b, c) = (self.to_f32s(), b.to_f32s(), c.to_f32s());
-        Self(core::array::from_fn(|i| {
-            (-a[i]).mul_add(b[i], c[i]).to_bits()
-        }))
+        Self([
+            (-a[0]).mul_add(b[0], c[0]).to_bits(),
+            (-a[1]).mul_add(b[1], c[1]).to_bits(),
+            (-a[2]).mul_add(b[2], c[2]).to_bits(),
+            (-a[3]).mul_add(b[3], c[3]).to_bits(),
+        ])
     }
 
     /// `self * b - c` with one rounding, matching the `+relaxed-simd` lane path.
     #[inline(always)]
     pub fn mul_sub(self, b: Self, c: Self) -> Self {
         let (a, b, c) = (self.to_f32s(), b.to_f32s(), c.to_f32s());
-        Self(core::array::from_fn(|i| {
-            a[i].mul_add(b[i], -c[i]).to_bits()
-        }))
+        Self([
+            a[0].mul_add(b[0], -c[0]).to_bits(),
+            a[1].mul_add(b[1], -c[1]).to_bits(),
+            a[2].mul_add(b[2], -c[2]).to_bits(),
+            a[3].mul_add(b[3], -c[3]).to_bits(),
+        ])
     }
 
     #[inline(always)]
@@ -1597,9 +1608,12 @@ impl Lane4 {
         let x = self.to_f32s();
         let horiz = [x[1], x[0], x[3], x[2]];
         let vert = [x[2], x[3], x[0], x[1]];
-        Self(core::array::from_fn(|i| {
-            ((x[i] - horiz[i]).abs() + (x[i] - vert[i]).abs()).to_bits()
-        }))
+        Self([
+            ((x[0] - horiz[0]).abs() + (x[0] - vert[0]).abs()).to_bits(),
+            ((x[1] - horiz[1]).abs() + (x[1] - vert[1]).abs()).to_bits(),
+            ((x[2] - horiz[2]).abs() + (x[2] - vert[2]).abs()).to_bits(),
+            ((x[3] - horiz[3]).abs() + (x[3] - vert[3]).abs()).to_bits(),
+        ])
     }
 
     /// Lane mask of the IEEE sign bit: true for `-0.0` and every value with bit 31 set.
@@ -1829,14 +1843,22 @@ impl Lane4 {
 
     #[inline(always)]
     pub fn i32_to_f32(self) -> Self {
-        Self(core::array::from_fn(|i| {
-            (self.0[i] as i32 as f32).to_bits()
-        }))
+        Self([
+            (self.0[0] as i32 as f32).to_bits(),
+            (self.0[1] as i32 as f32).to_bits(),
+            (self.0[2] as i32 as f32).to_bits(),
+            (self.0[3] as i32 as f32).to_bits(),
+        ])
     }
 
     #[inline(always)]
     pub fn u32_to_f32(self) -> Self {
-        Self(core::array::from_fn(|i| (self.0[i] as f32).to_bits()))
+        Self([
+            (self.0[0] as f32).to_bits(),
+            (self.0[1] as f32).to_bits(),
+            (self.0[2] as f32).to_bits(),
+            (self.0[3] as f32).to_bits(),
+        ])
     }
 
     #[inline(always)]

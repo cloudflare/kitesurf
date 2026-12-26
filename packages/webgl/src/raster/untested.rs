@@ -920,6 +920,10 @@ impl<'a> Raster<'a> {
             return;
         };
         let vrs = self.vrs;
+        let center_weights = self.ctx.state.sample_offset != [0.0, 0.0] && !self.quad_skip_weights;
+        if self.batch.quads == 0 {
+            self.batch.front = tri.front_facing;
+        }
         let x_start = x0 & !1;
         let mut qy = y0 & !1;
         let mut rows = ((y1 - qy + 1) / 2) as u32;
@@ -946,8 +950,13 @@ impl<'a> Raster<'a> {
                     };
                     if vrs {
                         self.push_vrs_quad(tri, qx, qy, cov_bits, cov_bits, w1, w2, z, src);
-                    } else {
+                    } else if center_weights {
                         self.queue_fine_quad(tri, qx, qy, cov_bits, cov_bits, w1, w2, z, src);
+                    } else {
+                        let rows = quad_row_mask(qy, self.tile.y, cov_bits);
+                        self.queue_fine_quad_inline(
+                            tri, qx, qy, cov_bits, cov_bits, w1, w2, z, rows, src,
+                        );
                     }
                 }
                 qx += 2;
@@ -2263,7 +2272,15 @@ impl<'a> Raster<'a> {
         } else {
             self.zless.zero
         };
-        self.queue_fine_quad(tri, qx, qy, cov_bits, cov_bits, w1, w2, z, src);
+        if self.ctx.state.sample_offset != [0.0, 0.0] && !self.quad_skip_weights {
+            self.queue_fine_quad(tri, qx, qy, cov_bits, cov_bits, w1, w2, z, src);
+            return;
+        }
+        if self.batch.quads == 0 {
+            self.batch.front = tri.front_facing;
+        }
+        let rows = quad_row_mask(qy, self.tile.y, cov_bits);
+        self.queue_fine_quad_inline(tri, qx, qy, cov_bits, cov_bits, w1, w2, z, rows, src);
     }
 
     /// Full-tile untested: all 1024 pixels are covered, so each quad is 0xF. Opaque
