@@ -235,6 +235,13 @@ fn push_construct_miss_slot(vm: &mut Vm, callee: ObjectId, site: u64) -> PackedR
         if Some(callee) == vm.intrinsics.array_ctor && argc <= 1 {
             return construct_array_fast(vm, a, argc, resume_pc);
         }
+        if argc == 1
+            && Some(callee) == vm.intrinsics.date_ctor
+            && vm.fuel > 1
+            && vm.heap.call_limit() != 0
+        {
+            return construct_date_arg_fast(vm, a, resume_pc);
+        }
         if argc == 0 && vm.fuel > 1 && vm.heap.call_limit() != 0 {
             if Some(callee) == vm.intrinsics.map_ctor {
                 return construct_collection_fast(
@@ -501,6 +508,39 @@ fn construct_collection_fast(
     let mut header = crate::heap::ObjHeader::new(kind);
     header.proto = Some(proto);
     let id = vm.rooted_alloc_object(SlabClass::Class0, header);
+    store_reg(vm, slot, Value::from_object(id));
+    PackedResume::same_frame(vm, caller_base, resume_pc)
+}
+
+/// Constructs `new Date(ms | date | undefined)` inside the interpreter loop.
+/// Strings and non-Date objects fall back to `date_ctor` for parsing and `ToPrimitive`.
+#[inline(never)]
+fn construct_date_arg_fast(vm: &mut Vm, a: u8, resume_pc: u32) -> PackedResume {
+    let Some(proto) = vm.intrinsics.date_proto else {
+        return PackedResume::NONE;
+    };
+    let Some(caller) = vm.frames.last() else {
+        return PackedResume::NONE;
+    };
+    let caller_base = caller.reg_base() as usize;
+    let slot = caller_base + usize::from(a);
+    let Some(&arg0) = vm.regs.get(slot + 1) else {
+        return PackedResume::NONE;
+    };
+    let time_bits = if let Some(int) = arg0.as_i32() {
+        f64::from(int).to_bits()
+    } else if arg0.is_f64() {
+        crate::builtins::date_math::time_clip(arg0.as_f64_unchecked()).to_bits()
+    } else if arg0.is_undefined() {
+        f64::NAN.to_bits()
+    } else if let Some(id) = arg0.as_object()
+        && vm.heap.kind_of(id) == ObjectKind::Date
+    {
+        vm.heap.header(id).payload
+    } else {
+        return PackedResume::NONE;
+    };
+    let id = crate::builtins::date::alloc_date_object(vm, proto, time_bits);
     store_reg(vm, slot, Value::from_object(id));
     PackedResume::same_frame(vm, caller_base, resume_pc)
 }

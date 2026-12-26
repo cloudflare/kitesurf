@@ -197,6 +197,7 @@ pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 24] = [
         Owner::Prototype("Date"),
         &[
             ("getTime", Shortcut::DATE_GET_TIME),
+            ("valueOf", Shortcut::DATE_GET_TIME),
             ("setTime", Shortcut::DATE_SET_TIME),
             ("getFullYear", Shortcut::DATE_GET_FULL_YEAR),
             ("getMonth", Shortcut::DATE_GET_MONTH),

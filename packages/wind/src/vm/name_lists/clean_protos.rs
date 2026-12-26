@@ -221,3 +221,44 @@ fn clean_to_primitive_protos_slow(vm: &mut Vm) -> bool {
     vm.name_lists.tables_mut().clean_to_primitive_protos = Some(epoch);
     true
 }
+
+/// Reports whether `Date.prototype` keeps its original `[Symbol.toPrimitive]` and `valueOf`.
+/// Guards with `proto_write_epoch` because the Date intrinsics stay permanently rooted.
+#[inline(always)]
+pub(crate) fn clean_date_to_primitive_proto(vm: &mut Vm) -> bool {
+    let epoch = vm.heap.shapes.proto_write_epoch();
+    if vm
+        .name_lists
+        .tables()
+        .is_some_and(|t| t.clean_date_to_primitive_proto == Some(epoch))
+    {
+        return true;
+    }
+    clean_date_to_primitive_proto_slow(vm)
+}
+
+#[cold]
+#[inline(never)]
+fn clean_date_to_primitive_proto_slow(vm: &mut Vm) -> bool {
+    let (Some(date_proto), Some(date_to_prim), Some(date_val_of)) = (
+        vm.intrinsics.date_proto,
+        vm.intrinsics.date_to_primitive,
+        vm.intrinsics.date_value_of,
+    ) else {
+        return false;
+    };
+    let prim_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_PRIMITIVE);
+    let h = vm.heap.header(date_proto);
+    let clean = !matches!(h.kind, ObjectKind::Host | ObjectKind::Proxy)
+        && h.shape != ShapeId::PROXY
+        && vm.global_object != Some(date_proto)
+        && has_data_object(vm, date_proto, prim_atom, date_to_prim)
+        && has_data_object(vm, date_proto, Atom::VALUE_OF, date_val_of);
+    if !clean {
+        return false;
+    }
+    watch(vm, date_proto, Some(date_proto));
+    let epoch = vm.heap.shapes.proto_write_epoch();
+    vm.name_lists.tables_mut().clean_date_to_primitive_proto = Some(epoch);
+    true
+}

@@ -182,3 +182,37 @@ impl ObjHeader {
         HostHandle::new(self.payload as u32)
     }
 }
+
+impl super::Heap {
+    /// Allocates a `Date` cell directly from `free_heads[0]` with `time_bits` in `payload`.
+    /// Callers must keep `proto` rooted because the cold fallback can grow slab pages.
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(always)]
+    pub(crate) fn alloc_date_fast(&mut self, proto: ObjectId, time_bits: u64) -> ObjectId {
+        let head = self.free_heads[0];
+        if let Some(id) = ObjectId::from_raw(head)
+            && let Some([g0, g1]) = self.cells.get_mut(head as usize..head as usize + 2)
+        {
+            let word0 = u64::from(ShapeId::EMPTY.0) | (u64::from(proto.raw()) << 32);
+            let word3 = u64::from(FLAG_EXTENSIBLE) | (u64::from(ObjectKind::Date.as_u8()) << 16);
+            self.free_heads[0] = g0[0] as u32;
+            *g0 = [word0, 0];
+            *g1 = [time_bits, word3];
+            self.live_bytes += super::SlabClass::Class0.cell_bytes() as usize;
+            self.alloc_count += 1;
+            self.allocs_since_gc[0] = self.allocs_since_gc[0].saturating_add(1);
+            return id;
+        }
+        self.alloc_date_slow(proto, time_bits)
+    }
+
+    #[cfg(not(feature = "gc_zeal"))]
+    #[cold]
+    #[inline(never)]
+    fn alloc_date_slow(&mut self, proto: ObjectId, time_bits: u64) -> ObjectId {
+        let mut header = ObjHeader::new(ObjectKind::Date);
+        header.proto = Some(proto);
+        header.payload = time_bits;
+        self.alloc_object(super::SlabClass::Class0, header)
+    }
+}

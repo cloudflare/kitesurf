@@ -21,8 +21,8 @@ use super::property_cold::atom_index;
 mod clean_protos;
 
 pub(crate) use clean_protos::{
-    clean_to_primitive_protos, clean_to_string_protos, is_known_empty_for_in_proto,
-    json_plain_protos, proto_is_empty_for_in,
+    clean_date_to_primitive_proto, clean_to_primitive_protos, clean_to_string_protos,
+    is_known_empty_for_in_proto, json_plain_protos, proto_is_empty_for_in,
 };
 
 const INDEX_BITS: u32 = 6;
@@ -248,6 +248,7 @@ struct Tables {
     empty_fn_proto: Option<(ObjectId, u32)>,
     clean_to_string_protos: Option<u32>,
     clean_to_primitive_protos: Option<u32>,
+    clean_date_to_primitive_proto: Option<u32>,
     hint: ForInHint,
 }
 
@@ -266,6 +267,7 @@ impl Tables {
             empty_fn_proto: None,
             clean_to_string_protos: None,
             clean_to_primitive_protos: None,
+            clean_date_to_primitive_proto: None,
             hint: ForInHint::EMPTY,
         }
     }
