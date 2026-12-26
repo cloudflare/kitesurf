@@ -14,7 +14,7 @@ use super::page_cut::{collect_landmarks, same_place, shared_cut, Landmark};
 use super::{
     collect_band_breaks_at, collect_break_intents, document_height, evict_outside_page,
     max_printed_height, merge_break_intervals, safe_break_above, select_band_end, settled_band_end,
-    walk_band, walk_fragments, BandClips, EVICT_PAGES, MAX_PAGES,
+    walk_band, walk_fragments, BandClips, BreakIndex, EVICT_PAGES, MAX_PAGES,
 };
 use crate::wave_doc::WaveDoc;
 
@@ -268,6 +268,7 @@ pub(crate) struct BandPlanner {
     y: f64,
     planned: usize,
     clips: BandClips,
+    breaks: BreakIndex,
 }
 
 impl BandPlanner {
@@ -278,6 +279,7 @@ impl BandPlanner {
             y: 0.0,
             planned: 0,
             clips: BandClips::collect(doc),
+            breaks: BreakIndex::default(),
         }
     }
 
@@ -317,10 +319,19 @@ impl BandPlanner {
             .filter(|&(top, bottom)| top < band.1 as f32 && bottom > band.0 as f32)
             .collect();
         let (headers, header_height) = self.layout.headers_from(self.y, page_height);
+        let covered = (band.0 as f32 - SPAN_BAND, band.1 as f32 + SPAN_BAND);
+        self.breaks.clear();
+        shape_rows(doc, covered.0 as f64, covered.1 as f64);
+        let view = doc.layout.view();
+        self.breaks.collect(view, covered, &self.clips);
         let layout = &self.layout;
-        let clips = &self.clips;
-        let mut band_end =
-            |y: f64, room: f64| band_end_near(doc, layout, clips, y, room, &table_guards);
+        let mut query = BreakQuery {
+            clips: &self.clips,
+            breaks: &mut self.breaks,
+            covered,
+            table_guards: &table_guards,
+        };
+        let mut band_end = |y: f64, room: f64| band_end_near(doc, layout, &mut query, y, room);
         let (end, footers) =
             layout.end_and_footers(self.y, page_height, header_height, &mut band_end);
         let mut page = assemble_page(size, self.y, end, header_height, headers, footers);
@@ -352,24 +363,37 @@ const SPAN_BAND: f32 = 0.5;
 /// Same overlap epsilon as `merge_break_intervals`.
 const MERGE_EPS: f32 = 0.25;
 
-/// Shapes and collects the unbreakable ranges or orphan guards near row `p`.
+/// One page's collected break candidates and the clips and table guards they pair with.
+struct BreakQuery<'a> {
+    clips: &'a BandClips,
+    breaks: &'a mut BreakIndex,
+    covered: (f32, f32),
+    table_guards: &'a [(f32, f32)],
+}
+
+/// Returns the unbreakable ranges or orphan guards near row `p`, shaping only outside coverage.
 fn spans_around(
     doc: &mut WaveDoc,
     p: f32,
     guards: bool,
-    clips: &BandClips,
-    table_guards: &[(f32, f32)],
+    query: &mut BreakQuery<'_>,
     out: &mut SmallVec<[(f32, f32); 8]>,
 ) {
-    out.clear();
     let band = (p - SPAN_BAND, p + SPAN_BAND);
-    shape_rows(doc, band.0 as f64, band.1 as f64);
-    let (ranges, found_guards) = collect_band_breaks_at(doc, band, clips);
-    if guards {
-        out.extend_from_slice(&found_guards);
-        out.extend_from_slice(table_guards);
+    if band.0 >= query.covered.0 && band.1 <= query.covered.1 {
+        query.breaks.query(band, guards, out);
     } else {
-        out.extend_from_slice(&ranges);
+        out.clear();
+        shape_rows(doc, band.0 as f64, band.1 as f64);
+        let (ranges, found_guards) = collect_band_breaks_at(doc, band, query.clips);
+        if guards {
+            out.extend_from_slice(&found_guards);
+        } else {
+            out.extend_from_slice(&ranges);
+        }
+    }
+    if guards {
+        out.extend_from_slice(query.table_guards);
     }
 }
 
@@ -378,11 +402,10 @@ fn merged_span_containing(
     doc: &mut WaveDoc,
     y: f32,
     guards: bool,
-    clips: &BandClips,
-    table_guards: &[(f32, f32)],
+    query: &mut BreakQuery<'_>,
     spans: &mut SmallVec<[(f32, f32); 8]>,
 ) -> Option<(f32, f32)> {
-    spans_around(doc, y, guards, clips, table_guards, spans);
+    spans_around(doc, y, guards, query, spans);
     let holds = |t: f32, b: f32| {
         if guards {
             t < y && y <= b
@@ -403,7 +426,7 @@ fn merged_span_containing(
     loop {
         let before = (lo, hi);
         for p in [lo, hi] {
-            spans_around(doc, p, guards, clips, table_guards, spans);
+            spans_around(doc, p, guards, query, spans);
             for &(t, b) in spans.iter() {
                 if !holds(t, b) && !(t < hi - MERGE_EPS && b > lo + MERGE_EPS) {
                     continue;
@@ -448,10 +471,9 @@ fn assemble_page(
 fn band_end_near(
     doc: &mut WaveDoc,
     layout: &PageLayout,
-    clips: &BandClips,
+    query: &mut BreakQuery<'_>,
     y_cur: f64,
     room: f64,
-    table_guards: &[(f32, f32)],
 ) -> f64 {
     let y_ideal = (y_cur + room).min(layout.total_height);
     if let Some(settled) = settled_band_end(y_cur, y_ideal, layout.total_height, &layout.forced) {
@@ -460,27 +482,25 @@ fn band_end_near(
     let floor = (y_cur + 1.0) as f32;
     let mut spans: SmallVec<[(f32, f32); 8]> = SmallVec::new();
     let y1 = safe_break_above(&layout.avoided, y_ideal as f32, floor);
-    let y2 = near_break(doc, clips, table_guards, y1, floor, false, &mut spans);
+    let y2 = near_break(doc, query, y1, floor, false, &mut spans);
     let y3 = if y2 < y1 {
         safe_break_above(&layout.avoided, y2, floor)
     } else {
         y2
     };
-    let y4 = near_break(doc, clips, table_guards, y3, floor, true, &mut spans);
+    let y4 = near_break(doc, query, y3, floor, true, &mut spans);
     (y4 as f64).max(y_cur + 1.0)
 }
 
 fn near_break(
     doc: &mut WaveDoc,
-    clips: &BandClips,
-    table_guards: &[(f32, f32)],
+    query: &mut BreakQuery<'_>,
     ideal: f32,
     floor: f32,
     guards: bool,
     spans: &mut SmallVec<[(f32, f32); 8]>,
 ) -> f32 {
-    let Some((t, _)) = merged_span_containing(doc, ideal, guards, clips, table_guards, spans)
-    else {
+    let Some((t, _)) = merged_span_containing(doc, ideal, guards, query, spans) else {
         return ideal;
     };
     if t > floor && t.is_finite() {

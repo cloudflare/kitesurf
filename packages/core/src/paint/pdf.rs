@@ -565,6 +565,59 @@ fn walk_band(
     }
 }
 
+fn push_piece_breaks(
+    view: LayoutView<'_>,
+    piece: Piece,
+    rect: PhysicalRect,
+    band: (f32, f32),
+    clips: &BandClips,
+    ranges: &mut Vec<(f32, f32)>,
+    guards: &mut Vec<(f32, f32)>,
+) {
+    let abs_y = rect.y;
+    if !abs_y.is_finite() {
+        return;
+    }
+    let style = view.box_style(piece);
+    let monolithic = matches!(
+        view.box_kind(piece),
+        Some(BoxKind::Replaced | BoxKind::InlineBlock)
+    ) || matches!(
+        style.map(|style| style.display),
+        Some(DisplayMode::InlineFlex | DisplayMode::InlineGrid | DisplayMode::InlineTable)
+    );
+    let height = rect.height;
+    if monolithic && height > 0.5 && abs_y < band.1 && abs_y + height > band.0 {
+        ranges.push((abs_y, abs_y + height));
+    }
+    let orphans = style.map_or(0, |style| usize::from(style.orphans().max(1)));
+    clips.with_line_facts(view, piece, |facts| {
+        let Some(facts) = facts else {
+            return;
+        };
+        let band_top = band.0 - abs_y;
+        let band_bottom = band.1 - abs_y;
+        let lo = facts
+            .lines
+            .partition_point(|&(top, _)| top < band_top - facts.max_height);
+        let hi = facts.lines.partition_point(|&(top, _)| top < band_bottom);
+        for &(top, height) in &facts.lines[lo..hi] {
+            let l_top = abs_y + top;
+            let l_bot = l_top + height;
+            let valid = l_top.is_finite() && l_bot.is_finite() && l_bot > l_top;
+            if valid && l_top < band.1 && l_bot > band.0 {
+                ranges.push((l_top, l_bot));
+            }
+        }
+        if orphans >= 2 && facts.sorted_tops.len() >= orphans {
+            let guard_end = abs_y + facts.sorted_tops[orphans - 1];
+            if guard_end > abs_y + 0.5 && abs_y < band.1 && guard_end > band.0 {
+                guards.push((abs_y, guard_end));
+            }
+        }
+    });
+}
+
 /// Break ranges and orphan guards of one page band, from a band-pruned walk.
 pub(crate) fn collect_band_breaks_at(
     doc: &WaveDoc,
@@ -576,50 +629,101 @@ pub(crate) fn collect_band_breaks_at(
     let mut guards = Vec::new();
     let view = doc.layout.view();
     walk_band(view, band, clips, &mut |piece, rect| {
-        let abs_y = rect.y;
-        if !abs_y.is_finite() {
-            return;
-        }
-        let style = view.box_style(piece);
-        let monolithic = matches!(
-            view.box_kind(piece),
-            Some(BoxKind::Replaced | BoxKind::InlineBlock)
-        ) || matches!(
-            style.map(|style| style.display),
-            Some(DisplayMode::InlineFlex | DisplayMode::InlineGrid | DisplayMode::InlineTable)
-        );
-        let height = rect.height;
-        if monolithic && height > 0.5 && abs_y < band.1 && abs_y + height > band.0 {
-            ranges.push((abs_y, abs_y + height));
-        }
-        let orphans = style.map_or(0, |style| usize::from(style.orphans().max(1)));
-        clips.with_line_facts(view, piece, |facts| {
-            let Some(facts) = facts else {
-                return;
-            };
-            let band_top = band.0 - abs_y;
-            let band_bottom = band.1 - abs_y;
-            let lo = facts
-                .lines
-                .partition_point(|&(top, _)| top < band_top - facts.max_height);
-            let hi = facts.lines.partition_point(|&(top, _)| top < band_bottom);
-            for &(top, height) in &facts.lines[lo..hi] {
-                let l_top = abs_y + top;
-                let l_bot = l_top + height;
-                let valid = l_top.is_finite() && l_bot.is_finite() && l_bot > l_top;
-                if valid && l_top < band.1 && l_bot > band.0 {
-                    ranges.push((l_top, l_bot));
-                }
-            }
-            if orphans >= 2 && facts.sorted_tops.len() >= orphans {
-                let guard_end = abs_y + facts.sorted_tops[orphans - 1];
-                if guard_end > abs_y + 0.5 && abs_y < band.1 && guard_end > band.0 {
-                    guards.push((abs_y, guard_end));
-                }
-            }
-        });
+        push_piece_breaks(view, piece, rect, band, clips, &mut ranges, &mut guards);
     });
     (ranges, guards)
+}
+
+/// Y-sorted break ranges and guards collected once for several band queries.
+#[derive(Default)]
+pub(crate) struct BreakIndex {
+    ranges: Vec<(f32, f32)>,
+    range_max: Vec<f32>,
+    guards: Vec<(f32, f32)>,
+    guard_max: Vec<f32>,
+    sorted: bool,
+}
+
+fn prefix_max_bottom(items: &[(f32, f32)], maxes: &mut Vec<f32>) {
+    maxes.clear();
+    maxes.reserve(items.len());
+    let mut max_bottom = f32::NEG_INFINITY;
+    for &(_, bottom) in items {
+        max_bottom = max_bottom.max(bottom);
+        maxes.push(max_bottom);
+    }
+}
+
+impl BreakIndex {
+    /// Drop the collected candidates, keeping their capacity.
+    pub(crate) fn clear(&mut self) {
+        self.ranges.clear();
+        self.range_max.clear();
+        self.guards.clear();
+        self.guard_max.clear();
+        self.sorted = true;
+    }
+
+    /// Add the candidates of one band from a band-pruned walk.
+    pub(crate) fn collect(&mut self, view: LayoutView<'_>, band: (f32, f32), clips: &BandClips) {
+        walk_band(view, band, clips, &mut |piece, rect| {
+            push_piece_breaks(
+                view,
+                piece,
+                rect,
+                band,
+                clips,
+                &mut self.ranges,
+                &mut self.guards,
+            );
+        });
+        self.sorted = false;
+    }
+
+    fn finish(&mut self) {
+        if self.sorted {
+            return;
+        }
+        let sort = |items: &mut Vec<(f32, f32)>| {
+            stable_by(items, &mut |a: &(f32, f32), b: &(f32, f32)| {
+                a.0.partial_cmp(&b.0).unwrap_or(core::cmp::Ordering::Equal)
+            });
+        };
+        sort(&mut self.ranges);
+        sort(&mut self.guards);
+        prefix_max_bottom(&self.ranges, &mut self.range_max);
+        prefix_max_bottom(&self.guards, &mut self.guard_max);
+        self.sorted = true;
+    }
+
+    /// Fill `out` with the ranges or guards that meet `band`, in ascending order.
+    pub(crate) fn query(
+        &mut self,
+        band: (f32, f32),
+        guards: bool,
+        out: &mut smallvec::SmallVec<[(f32, f32); 8]>,
+    ) {
+        self.finish();
+        out.clear();
+        let (items, maxes) = if guards {
+            (&self.guards, &self.guard_max)
+        } else {
+            (&self.ranges, &self.range_max)
+        };
+        let end = items.partition_point(|&(top, _)| top < band.1);
+        let mut index = end;
+        while index > 0 {
+            index -= 1;
+            if maxes.get(index).is_none_or(|&max| max <= band.0) {
+                break;
+            }
+            let (top, bottom) = items[index];
+            if bottom > band.0 && top < band.1 {
+                out.push((top, bottom));
+            }
+        }
+        out.reverse();
+    }
 }
 
 fn document_height(doc: &WaveDoc) -> f64 {
@@ -806,7 +910,9 @@ fn orphan_break_above(guards: &[(f32, f32)], ideal: f32, lower_bound: f32) -> f3
 
 #[cfg(test)]
 mod band_tests {
-    use super::{max_printed_height, merge_break_intervals, select_band_end, MAX_PAGES};
+    use smallvec::SmallVec;
+
+    use super::{max_printed_height, merge_break_intervals, select_band_end, BreakIndex, MAX_PAGES};
 
     const PAGE: f64 = 1000.0;
     const TOTAL: f64 = 5000.0;
@@ -908,5 +1014,47 @@ mod band_tests {
             &[],
         );
         assert!(y > 0.0);
+    }
+
+    #[test]
+    fn break_index_query_returns_meeting_ranges_in_top_order() {
+        let mut index = BreakIndex {
+            ranges: vec![
+                (30.0, 40.0),
+                (0.0, 10.0),
+                (9.5, 20.0),
+                (5.0, 6.0),
+                (5.0, 7.0),
+                (50.0, 60.0),
+            ],
+            ..BreakIndex::default()
+        };
+        let mut out = SmallVec::new();
+        index.query((15.0, 32.0), false, &mut out);
+        assert_eq!(out.as_slice(), [(9.5, 20.0), (30.0, 40.0)]);
+        index.query((4.0, 11.0), false, &mut out);
+        assert_eq!(
+            out.as_slice(),
+            [(0.0, 10.0), (5.0, 6.0), (5.0, 7.0), (9.5, 20.0)]
+        );
+        index.query((20.0, 30.0), false, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn break_index_query_separates_guards() {
+        let mut index = BreakIndex {
+            guards: vec![(10.0, 12.0), (0.0, 5.0)],
+            ranges: vec![(1.0, 9.0)],
+            ..BreakIndex::default()
+        };
+        let mut out = SmallVec::new();
+        index.query((4.0, 11.0), true, &mut out);
+        assert_eq!(out.as_slice(), [(0.0, 5.0), (10.0, 12.0)]);
+        index.query((4.0, 11.0), false, &mut out);
+        assert_eq!(out.as_slice(), [(1.0, 9.0)]);
+        index.clear();
+        index.query((0.0, 20.0), true, &mut out);
+        assert!(out.is_empty());
     }
 }
