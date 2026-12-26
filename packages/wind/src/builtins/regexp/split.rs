@@ -70,7 +70,7 @@ fn split_plain(vm: &mut Vm, plain: PlainRx, input: Sid) -> R<V> {
 }
 
 /// Whether a plain RegExp makes its copy with the built-in constructor.
-fn species_is_builtin(vm: &mut Vm) -> bool {
+pub(super) fn species_is_builtin(vm: &mut Vm) -> bool {
     let constructor = vm.atoms.intern("constructor");
     let Some(proto) = vm.intrinsics.regexp_proto else {
         return false;

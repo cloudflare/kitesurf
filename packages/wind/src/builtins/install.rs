@@ -233,6 +233,7 @@ pub fn install_all(
     super::string::install_string_builtins(vm, &mut intrinsics);
     super::regexp::install_regexp_builtins_core(vm);
     intrinsics.regexp_ctor = vm.intrinsics.regexp_ctor;
+    intrinsics.regexp_iterator = vm.intrinsics.regexp_iterator;
     super::proxy::install_proxy_builtins(vm, host);
     super::reflect::install_reflect_builtins(vm, host);
     super::generator::capture_iterator_helpers(vm, host).expect("iterator helper intrinsics");

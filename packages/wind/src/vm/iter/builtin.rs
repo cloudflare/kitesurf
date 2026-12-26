@@ -189,6 +189,7 @@ pub(super) const ARRAY_ITER_SELF_INTACT: u16 = 512;
 pub(super) const MAP_ITER_SELF_INTACT: u16 = 1024;
 pub(super) const SET_ITER_SELF_INTACT: u16 = 2048;
 pub(super) const TYPED_ARRAY_INTACT: u16 = 4096;
+pub(super) const REGEXP_ITER_SELF_INTACT: u16 = 8192;
 
 /// Cached epoch and bitmask for unchanged built-in iteration prototypes. Any write to a
 /// watched prototype bumps the epoch and invalidates this entry.
@@ -304,6 +305,11 @@ pub(super) fn map_iter_self_intact(vm: &mut Vm) -> bool {
 #[inline]
 pub(super) fn set_iter_self_intact(vm: &mut Vm) -> bool {
     iteration_flags(vm) & SET_ITER_SELF_INTACT != 0
+}
+
+#[inline]
+pub(crate) fn regexp_iter_self_intact(vm: &mut Vm) -> bool {
+    iteration_flags(vm) & REGEXP_ITER_SELF_INTACT != 0
 }
 
 /// Whether strings still iterate the built-in way, with no `return` to call on an early end.
@@ -431,6 +437,19 @@ fn check(vm: &mut Vm) -> u16 {
             flags |= ASYNC_GENERATOR_INTACT;
         }
         ic::watch(vm, async_gen_proto, None);
+    }
+    if let Some(regexp_iter) = vm.intrinsics.regexp_iterator.proto {
+        if holds_method(
+            vm,
+            regexp_iter,
+            Atom::NEXT,
+            vm.intrinsics.regexp_iterator.next,
+        ) && inherits_iterator_self(vm, regexp_iter)
+            && inherits_no_return(vm, Some(regexp_iter))
+        {
+            flags |= REGEXP_ITER_SELF_INTACT;
+        }
+        ic::watch(vm, regexp_iter, None);
     }
     let epoch = vm.heap.shapes.global_proto_epoch();
     vm.array_iteration = Some((epoch, arrays, flags));
@@ -732,6 +751,9 @@ pub(crate) fn advance_builtin(
         id if id == intrinsics.array_iterator.next => array::iterator_step(vm, host, iterator)?,
         id if id == intrinsics.map_iterator.next => collections::map_iterator_step(vm, iterator)?,
         id if id == intrinsics.set_iterator.next => collections::set_iterator_step(vm, iterator)?,
+        id if id == intrinsics.regexp_iterator.next => {
+            crate::builtins::regexp::match_all_iter_step(vm, host, iterator)?
+        }
         Some(_) => {
             let Some(generator) = resume::original(vm, iterator, next) else {
                 return Ok(None);

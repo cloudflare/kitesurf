@@ -420,6 +420,7 @@ impl RegExpProtocol {
     pub(crate) const SEARCH: u8 = 1 << 3;
     pub(crate) const SPLIT: u8 = 1 << 4;
     pub(crate) const TEST: u8 = 1 << 5;
+    pub(crate) const MATCH_ALL: u8 = 1 << 6;
 
     pub(crate) const fn from_bits(bits: u8) -> Self {
         Self(bits)

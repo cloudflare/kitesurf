@@ -507,10 +507,10 @@ fn flatten_plain(
             if let Some((target, kind, index)) = plain_array_iterator(vm, id) {
                 return flatten_array_iterator(vm, id, target, kind, index, root_items, out);
             }
-            if flatten_plain_map(vm, host, id, root_items, out)? {
-                return Ok(true);
-            }
-            if flatten_plain_set_iter(vm, id, root_items, out)? {
+            if flatten_plain_map(vm, host, id, root_items, out)?
+                || flatten_plain_set_iter(vm, id, root_items, out)?
+                || crate::builtins::regexp::flatten_match_all_iter(vm, host, id, out)?
+            {
                 return Ok(true);
             }
             let Some(len) = builtin::plain_array_like_len(vm, id) else {
@@ -581,6 +581,8 @@ pub(crate) fn collect_plain(
                     vm.heap.set_inline_primitive(id, 1, Value::UNDEFINED);
                     return Ok(Some(array));
                 }
+                let rx_iter = crate::builtins::regexp::collect_match_all_iter(vm, host, id)?;
+                if rx_iter.is_some() { return Ok(rx_iter); }
             }
             ObjectKind::Generator => {
                 if let Some(next) = builtin::plain_generator_next(vm, id) {

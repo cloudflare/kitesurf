@@ -101,9 +101,7 @@ fn protocol_slow(vm: &mut Vm, proto: Oid, epoch: u32) -> RegExpProtocol {
         bits |= RegExpProtocol::TEST;
     }
     let match_sym = has_symbol(proto, SYMBOL_MATCH, regexp_match);
-    if match_sym {
-        bits |= RegExpProtocol::MATCH;
-    }
+    bits |= u8::from(match_sym) * RegExpProtocol::MATCH;
     if match_sym && has_symbol(proto, SYMBOL_REPLACE, regexp_replace) {
         bits |= RegExpProtocol::REPLACE;
     }
@@ -112,6 +110,9 @@ fn protocol_slow(vm: &mut Vm, proto: Oid, epoch: u32) -> RegExpProtocol {
     }
     if has_symbol(proto, SYMBOL_SPLIT, regexp_split) {
         bits |= RegExpProtocol::SPLIT;
+    }
+    if has_symbol(proto, SYMBOL_MATCH_ALL, regexp_match_all) {
+        bits |= RegExpProtocol::MATCH_ALL;
     }
     let verdict = RegExpProtocol::from_bits(bits);
     vm.heap.regexp_lookups.protocol = Some((epoch, proto, verdict));
@@ -134,7 +135,7 @@ pub(super) struct PlainRx {
     pub(super) flags: Flags,
     pub(super) place: LastIndex,
     pub(super) last_index_raw: V,
-    last_index: f64,
+    pub(super) last_index: f64,
     pub(super) protocol: RegExpProtocol,
 }
 

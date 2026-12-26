@@ -92,6 +92,21 @@ fn open_ordinary_fast(
     {
         return Some((source, Value::from_object(vm.intrinsics.set_iterator.next?)));
     }
+    if header.shape == ShapeId::DICT
+        && header.proto == vm.intrinsics.regexp_iterator.proto
+        && header.aux_u32 == crate::builtins::regexp::REGEXP_STRING_ITER
+        && iteration_flags(vm) & REGEXP_ITER_SELF_INTACT != 0
+        && vm
+            .heap
+            .dicts
+            .get_raw(header.aux)
+            .is_some_and(|d| d.is_empty())
+    {
+        return Some((
+            source,
+            Value::from_object(vm.intrinsics.regexp_iterator.next?),
+        ));
+    }
     if header.proto == vm.intrinsics.object_proto
         && header.inline_cap >= 3
         && is_sloppy_arguments_shape(vm, header.shape)
