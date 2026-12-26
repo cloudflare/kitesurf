@@ -69,7 +69,13 @@ class FakeDom {
   droppedIds: number[] = [];
 
   constructor() {
-    this.nodes.push(this.node(DOCUMENT_NODE, "#document", ""));
+    this.reset();
+  }
+
+  reset(): void {
+    this.nodes = [this.node(DOCUMENT_NODE, "#document", "")];
+    this.setInnerHtmlCalls = [];
+    this.droppedIds = [];
   }
 
   private node(
@@ -433,7 +439,10 @@ function nodeFor(id: number): NodeBase | null {
 
 beforeEach(() => {
   resetRegistries();
-  dom = new FakeDom();
+  // One FakeDom per file: the shim binds dom.setAttribute on first use, so a fresh
+  // instance per test would leave later tests writing attributes to the first one.
+  dom ??= new FakeDom();
+  dom.reset();
   holder.dom = dom;
   wrappers = new Map();
   setNodeFor(nodeFor);
@@ -674,6 +683,7 @@ it("reads annotation-xml encoding in no namespace through the Element intrinsic"
   const annotation = page.createElementNS(MATHML_NS, "annotation-xml");
   annotation.setAttributeNS("urn:other", "encoding", "text/html");
   Object.defineProperty(annotation, "getAttribute", { value: () => "text/html" });
+  Object.defineProperty(annotation, "getAttributeNS", { value: () => "text/html" });
   math.appendChild(annotation);
   const child = page.createElementNS(MATHML_NS, "mi");
   annotation.appendChild(child);
@@ -681,4 +691,19 @@ it("reads annotation-xml encoding in no namespace through the Element intrinsic"
   child.outerHTML = "<mn>1</mn>";
 
   expect(dom.setInnerHtmlCalls[0]).toMatchObject({ contextNs: MATHML_NS });
+
+  const htmlAnnotation = page.createElementNS(MATHML_NS, "annotation-xml");
+  htmlAnnotation.setAttribute("encoding", "text/html");
+  const fail = () => {
+    throw new Error("page override called");
+  };
+  Object.defineProperty(htmlAnnotation, "getAttribute", { value: fail });
+  Object.defineProperty(htmlAnnotation, "getAttributeNS", { value: fail });
+  math.appendChild(htmlAnnotation);
+  const htmlChild = page.createElementNS(MATHML_NS, "mi");
+  htmlAnnotation.appendChild(htmlChild);
+
+  htmlChild.outerHTML = "<x-foo>1</x-foo>";
+
+  expect(dom.setInnerHtmlCalls[1]).toMatchObject({ contextNs: HTML_NS });
 });
