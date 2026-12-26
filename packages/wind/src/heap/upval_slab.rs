@@ -49,6 +49,7 @@ pub(crate) struct UpvalSlab {
     chunks: Vec<Option<Box<[UpvalId; CHUNK_LEN]>>>,
     chunk_live: Vec<u16>,
     chunk_kind: Vec<u8>,
+    free_chunks: Vec<u32>,
     free_head: [u32; 5],
     bump_chunk: [u32; 5],
     bump_off: [u16; 5],
@@ -63,6 +64,7 @@ impl Default for UpvalSlab {
             chunks: Vec::new(),
             chunk_live: Vec::new(),
             chunk_kind: Vec::new(),
+            free_chunks: Vec::new(),
             free_head: [EMPTY_HEAD; 5],
             bump_chunk: [0; 5],
             bump_off: [CHUNK_LEN as u16; 5],
@@ -171,7 +173,8 @@ impl UpvalSlab {
     #[inline(never)]
     fn open_chunk(&mut self, k: usize) -> (usize, usize) {
         let fresh = Self::alloc_chunk();
-        let c = if let Some(c) = self.chunks.iter().position(Option::is_none) {
+        let c = if let Some(slot) = self.free_chunks.pop() {
+            let c = slot as usize;
             self.chunks[c] = Some(fresh);
             c
         } else {
@@ -314,10 +317,22 @@ impl UpvalSlab {
                 self.chunks = Vec::new();
                 self.chunk_live = Vec::new();
                 self.chunk_kind = Vec::new();
-            } else if self.chunks.capacity() > self.chunks.len() * 2 + 16 {
-                self.chunks.shrink_to_fit();
-                self.chunk_live.shrink_to_fit();
-                self.chunk_kind.shrink_to_fit();
+                self.free_chunks = Vec::new();
+            } else {
+                if self.chunks.capacity() > self.chunks.len() * 2 + 16 {
+                    self.chunks.shrink_to_fit();
+                    self.chunk_live.shrink_to_fit();
+                    self.chunk_kind.shrink_to_fit();
+                }
+                self.free_chunks.clear();
+                for c in (0..self.chunks.len()).rev() {
+                    if self.chunks[c].is_none() {
+                        self.free_chunks.push(c as u32);
+                    }
+                }
+                if self.free_chunks.capacity() > self.free_chunks.len() * 2 + 16 {
+                    self.free_chunks.shrink_to_fit();
+                }
             }
         }
         while self.large.last().is_some_and(Option::is_none) {
@@ -340,6 +355,7 @@ impl UpvalSlab {
         self.chunks.capacity() * size_of::<Option<Box<[UpvalId; CHUNK_LEN]>>>()
             + self.chunk_live.capacity() * size_of::<u16>()
             + self.chunk_kind.capacity()
+            + self.free_chunks.capacity() * size_of::<u32>()
             + live_chunks * CHUNK_LEN * size_of::<UpvalId>()
             + self.large.capacity() * size_of::<Option<Box<[UpvalId]>>>()
             + self.large_free.capacity() * size_of::<u32>()
@@ -445,5 +461,55 @@ mod tests {
         assert_eq!(slab.slice(three), &vals[..3]);
         assert_eq!(slab.slice(seven), &vals[..7]);
         assert_eq!(slab.held_bytes(), held);
+    }
+
+    #[test]
+    fn open_chunk_reuses_lowest_free_chunk_and_clears_on_trim() {
+        let one = upval(1);
+        let mut slab = UpvalSlab::default();
+        let mut groups: [Vec<UpvalListId>; 4] = Default::default();
+        for group in &mut groups {
+            for _ in 0..CHUNK_LEN {
+                group.push(slab.alloc_one(one));
+            }
+        }
+        assert_eq!(slab.chunks.len(), 4);
+        let [g0, g1, g2, g3] = &mut groups;
+
+        for id in g0.drain(..).chain(g2.drain(..)) {
+            slab.free(id);
+        }
+        slab.trim(true);
+        assert_eq!(slab.chunks.len(), 4);
+        assert!(slab.chunks[0].is_none());
+        assert!(slab.chunks[2].is_none());
+        assert_eq!(slab.free_chunks, vec![2, 0]);
+
+        for _ in 0..CHUNK_LEN {
+            g0.push(slab.alloc_one(one));
+        }
+        assert!(slab.chunks[0].is_some());
+        assert!(slab.chunks[2].is_none());
+        assert_eq!(slab.free_chunks, vec![2]);
+
+        g2.push(slab.alloc_one(one));
+        assert!(slab.chunks[2].is_some());
+        assert!(slab.free_chunks.is_empty());
+
+        for id in g2.drain(..).chain(g3.drain(..)) {
+            slab.free(id);
+        }
+        slab.trim(true);
+        assert_eq!(slab.chunks.len(), 2);
+        assert!(slab.free_chunks.is_empty());
+
+        for id in g0.drain(..).chain(g1.drain(..)) {
+            slab.free(id);
+        }
+        slab.trim(true);
+        assert!(slab.chunks.is_empty());
+        assert!(slab.free_chunks.is_empty());
+        assert_eq!(slab.held_bytes(), 0);
+        assert_eq!(slab.capacity_bytes(), 0);
     }
 }
