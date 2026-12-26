@@ -15,6 +15,7 @@ use wave_dom::{Document, NodeId};
 use wave_layout::fragment::{FragmentTree, LineItem};
 use wave_layout::geometry::{snap_to_pixel, PhysicalPoint, PhysicalRect};
 use wave_layout::query::ScrollState;
+use wave_layout::sort::{ordered_i32, sort_keyed};
 use wave_layout::view::{LayoutView, Piece, PieceFacts, Rounded, ViewItem};
 use wave_layout::{BoxId, FragmentId};
 
@@ -2129,13 +2130,17 @@ impl<'a> PlanBuilder<'a> {
         scratch: &mut PlanScratch,
         outline_base: usize,
     ) {
-        buckets.negative.sort_by_key(|item| item.z_index);
+        sort_keyed(&mut buckets.negative, &mut |item| {
+            (ordered_i32(item.z_index), 0)
+        });
         self.emit_items(&mut buckets.negative, plan, scratch, outline_base);
         self.emit_items(&mut buckets.blocks, plan, scratch, outline_base);
         self.emit_items(&mut buckets.floats, plan, scratch, outline_base);
         self.emit_items(&mut buckets.foreground, plan, scratch, outline_base);
         self.emit_items(&mut buckets.zero, plan, scratch, outline_base);
-        buckets.positive.sort_by_key(|item| item.z_index);
+        sort_keyed(&mut buckets.positive, &mut |item| {
+            (ordered_i32(item.z_index), 0)
+        });
         self.emit_items(&mut buckets.positive, plan, scratch, outline_base);
         scratch.return_buckets(buckets);
     }

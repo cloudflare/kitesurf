@@ -928,7 +928,7 @@ fn collect_frame_items(frame: &SubgridFrame, frame_style: &BoxStyle, boxes: &Box
             },
         ));
     }
-    raw.sort_by_key(|entry| (entry.0, entry.1));
+    sort_keyed(&mut raw, &mut |entry| (ordered_i32(entry.0), entry.1));
     raw.into_iter().map(|entry| entry.2).collect()
 }
 

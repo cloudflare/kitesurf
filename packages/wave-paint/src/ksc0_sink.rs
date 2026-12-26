@@ -6,6 +6,7 @@
 
 use wave_dom::NodeId;
 use wave_layout::geometry::PhysicalRect;
+use wave_layout::sort::sort_keyed;
 use kurbo::{BezPath, PathEl};
 
 use crate::style_extract::MAX_GRADIENT_STOPS;
@@ -336,7 +337,10 @@ impl Ksc0Sink {
         let count = self.resources.len() as u32;
         self.push_u32(count);
         let mut entries: Vec<usize> = (0..self.resources.len()).collect();
-        entries.sort_unstable_by_key(|&index| self.resources[index].hash);
+        sort_keyed(&mut entries, &mut |&index| {
+            let hash = self.resources[index].hash;
+            ((hash >> 32) as usize, hash as u32 as usize)
+        });
         for index in entries {
             let entry = &self.resources[index];
             self.buf.extend_from_slice(&entry.hash.to_le_bytes());

@@ -10,6 +10,7 @@ use crate::box_tree::{BoxKind, BoxTree};
 use crate::context::OofCandidate;
 use crate::fragment::{ColumnInfo, FragmentPayload, FragmentTree};
 use crate::geometry::{Direction, WritingMode};
+use crate::sort::sort_keyed;
 use crate::style_extract::{BoxStyle, BreakValue, ColumnFill, ColumnWrap, FloatSide, PositionKind};
 use crate::{BoxId, FragmentId};
 
@@ -205,10 +206,9 @@ impl RowSpec {
 
     /// Where the outer column ends that holds the place `at` of this box.
     fn outer_end(&self, at: f32) -> f32 {
-        self.outer_column
-            .map_or(f32::INFINITY, |(block, offset)| {
-                (((at + offset + EPS) / block).floor() + 1.0) * block - offset
-            })
+        self.outer_column.map_or(f32::INFINITY, |(block, offset)| {
+            (((at + offset + EPS) / block).floor() + 1.0) * block - offset
+        })
     }
 
     /// Where the next row starts after one of `height` at `start` of this box. A row that does not
@@ -663,7 +663,7 @@ fn place_segment_columns(
         at.x_center = at.x_center.map(|center| center + inline_shift);
         at.y_center = at.y_center.map(|center| center + block_shift);
     }
-    ordered.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    sort_keyed(&mut ordered, &mut |&(a, b, _)| (a, b));
     let ordered_ids = ordered.into_iter().map(|(_, _, id)| id).collect();
     let mut last = places.last().copied().unwrap_or_default();
     last.restarted |= restarted;

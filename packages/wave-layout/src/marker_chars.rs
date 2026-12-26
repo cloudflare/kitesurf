@@ -108,6 +108,7 @@ fn add_quotes(quotes: &Quotes, chars: &mut FxHashSet<char>) {
 #[cfg(test)]
 mod tests {
     use super::MarkerChars;
+    use crate::sort::sort_keyed;
     use crate::style_extract::extract_box_style;
     use rustc_hash::FxHashSet;
     use style::selector_parser::PseudoElement;
@@ -128,7 +129,7 @@ mod tests {
         let mut chars = FxHashSet::default();
         MarkerChars::new(&doc).add(item, &style, &marker, &content, &mut chars);
         let mut shown: Vec<char> = chars.into_iter().collect();
-        shown.sort_unstable();
+        sort_keyed(&mut shown, &mut |&c| (c as usize, 0));
         shown.into_iter().collect()
     }
 

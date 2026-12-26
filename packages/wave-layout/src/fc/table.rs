@@ -15,6 +15,7 @@ use crate::geometry::{
     Direction, IntrinsicSizes, LogicalRect, LogicalSize, PhysicalEdges, PhysicalRect, PhysicalSize,
     WritingMode,
 };
+use crate::sort::sort_keyed;
 use crate::style_extract::{
     AlignValue, BorderCollapse, BoxSizing, BoxStyle, CaptionSide, DisplayMode, FloatSide,
     LengthPctAuto, OverflowMode, PositionKind, TableLayoutMode, VerticalAlign,
@@ -424,7 +425,8 @@ impl CellPlan {
     fn baseline(&self) -> Option<f32> {
         let end = self.padding[2] + self.border[2];
         let edges = self.padding[0] + self.border[0] + end;
-        self.line.or_else(|| (self.content > edges + 1e-4).then_some(self.content - end))
+        self.line
+            .or_else(|| (self.content > edges + 1e-4).then_some(self.content - end))
     }
 }
 #[derive(Clone, Copy)]
@@ -581,7 +583,7 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
         }
         // A cell shares its width between columns by what the cells over fewer of them ask for.
         let mut spanning: Vec<usize> = (0..st.cells.len()).filter(|&idx| st.cells[idx].col_span > 1).collect();
-        spanning.sort_by_key(|&idx| st.cells[idx].col_span);
+        sort_keyed(&mut spanning, &mut |&idx| (st.cells[idx].col_span, 0));
         let single = (0..st.cells.len()).filter(|&idx| st.cells[idx].col_span == 1);
         {
             for idx in single.chain(spanning) {
@@ -2013,7 +2015,7 @@ pub(crate) fn collect_structure(boxes: &BoxTree, doc: Option<&Document>, table: 
             _ => {}
         }
     }
-    ordered.sort_by_key(|&(k, _)| k);
+    sort_keyed(&mut ordered, &mut |&(k, _)| (k as usize, 0));
     let mut placements: Vec<(usize, BoxId, usize)> = Vec::new();
     let mut idx = 0;
     while idx < ordered.len() {
@@ -2466,7 +2468,12 @@ fn specs_of(st: &Structure, index: usize) -> &[(usize, BoxId)] {
     &own[..own.partition_point(|&(col, _)| col == index)]
 }
 /// The first length or percentage that a column's `<col>` or `<colgroup>` sets.
-pub(crate) fn column_width(boxes: &BoxTree, st: &Structure, index: usize, vertical: bool) -> LengthPctAuto {
+pub(crate) fn column_width(
+    boxes: &BoxTree,
+    st: &Structure,
+    index: usize,
+    vertical: bool,
+) -> LengthPctAuto {
     let own = specs_of(st, index).iter();
     own.filter_map(|(_, id)| style_of(boxes, *id))
         .map(|style| if vertical { style.height } else { style.width })

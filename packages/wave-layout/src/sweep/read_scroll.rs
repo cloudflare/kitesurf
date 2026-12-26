@@ -27,6 +27,7 @@ use crate::fc::ScrollEnd;
 use crate::fragment::FragmentTree;
 use crate::geometry::{Direction, PhysicalEdges, PhysicalRect, PhysicalSize, WritingMode};
 use crate::query;
+use crate::sort::sort_keyed;
 use crate::style_extract::{
     BoxStyle, DisplayMode, FlexDirection, FlexWrap, LengthPctAuto, OverflowMode, PositionKind,
 };
@@ -116,7 +117,9 @@ impl<'a, 't> ScrollView<'a, 't> {
                 .enumerate()
                 .map(|(at, paragraph)| (paragraph.block, at as u32))
                 .collect();
-            index.sort_unstable();
+            sort_keyed(&mut index, &mut |&(block, at)| {
+                (block as usize, at as usize)
+            });
             index
         })
     }

@@ -33,6 +33,7 @@ use wave_layout::geometry::{
     snap_to_pixel, Direction, LogicalEdges, PhysicalEdges, PhysicalPoint, PhysicalRect,
     PhysicalSize, WritingMode,
 };
+use wave_layout::sort::sort_keyed;
 use wave_layout::view::{LayoutView, LineCache, Piece, Rounded, ViewItem};
 use wave_layout::BoxId;
 
@@ -1312,7 +1313,7 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
         }
         // The tuple is already the sort key and `index` is unique.
         if decorations.len() > 1 {
-            decorations.sort_unstable();
+            sort_keyed(&mut decorations, &mut |&(depth, index)| (depth, index));
         }
         for &(_, index) in &decorations {
             if let LineItem::InlineBoxDecoration {

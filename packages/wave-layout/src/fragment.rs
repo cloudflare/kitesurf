@@ -25,6 +25,7 @@ use crate::fc::block_flow::BlockFlow;
 use crate::fc::replay::{copy_pending, renumber_pending, LeftFloats};
 use crate::field_text::FieldText;
 use crate::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
+use crate::sort::sort_keyed;
 use crate::{BoxId, FragmentId};
 
 pub use layout_cache::LayoutCache;
@@ -1939,7 +1940,7 @@ impl FragmentTree {
             let slices = src.slices.get(old).into_iter().flatten();
             copies.extend(slices.map(|&(place, node)| (place, node, *new)));
         }
-        copies.sort_unstable_by_key(|&(place, ..)| place);
+        sort_keyed(&mut copies, &mut |&(place, ..)| (place, 0));
         for (_, node, new) in copies {
             self.register_inline_node_extra(node, new);
         }

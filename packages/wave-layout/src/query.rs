@@ -9,7 +9,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use crate::fragment::{Fragment, FragmentPayload, FragmentTree, LineItem, StickyConstraint};
 use crate::geometry::{PhysicalPoint, PhysicalRect, PhysicalSize};
-use crate::sort::stable_by;
+use crate::sort::{sort_keyed, stable_by};
 use crate::style_extract::{mul_mat4, translate_mat4, LengthPctAuto};
 use crate::FragmentId;
 
@@ -1125,7 +1125,7 @@ pub(crate) fn collect_stacking_order<W: StackingWalk>(
         collect_stacking_order(tree, walk, id, context, out);
     }
     flow.extend_into(out);
-    buckets.pos0.sort_by_key(|(order, _)| *order);
+    sort_keyed(&mut buckets.pos0, &mut |(order, _)| (*order, 0));
     for (_, entry) in buckets.pos0 {
         match entry {
             ZeroEntry::Stack(id, context) => collect_stacking_order(tree, walk, id, context, out),

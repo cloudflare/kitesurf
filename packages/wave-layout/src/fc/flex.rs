@@ -15,6 +15,7 @@ use crate::geometry::{
     Direction, IntrinsicSizes, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, PhysicalEdges,
     PhysicalRect, PhysicalSize, WritingMode,
 };
+use crate::sort::{ordered_i32, sort_keyed};
 use crate::style_extract::{
     AlignValue, BoxSizing, BoxStyle, FlexDirection, FlexWrap, FloatSide, LengthPctAuto,
     OverflowMode, PositionKind,
@@ -472,7 +473,9 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
             oof_entries.push((index, child));
         } else { child_ids.push(child); }
     }
-    child_ids.sort_by_key(|&id| boxes.style(id).map_or(0, |s| s.order()));
+    sort_keyed(child_ids, &mut |&id| {
+        (ordered_i32(boxes.style(id).map_or(0, |s| s.order())), 0)
+    });
     items.reserve(child_ids.len());
     let mut running_col_y = 0.0f32;
     for child in child_ids.iter().copied() { resolve_item(ctx, child, &cfg, &mut running_col_y, items); }

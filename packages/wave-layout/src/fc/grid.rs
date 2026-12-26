@@ -26,6 +26,7 @@ use crate::geometry::{
     Direction, IntrinsicSizes, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, PhysicalEdges,
     PhysicalRect, PhysicalSize, WritingMode,
 };
+use crate::sort::{ordered_i32, sort_keyed, stable_by};
 use crate::style_extract::{
     layout_length, percent_of, AlignValue, BoxSizing, BoxStyle, DisplayMode, GridLine,
     GridLineNameList, GridRareStyle, GridTrackList, LengthPct, LengthPctAuto, NamedGridLine,
@@ -1632,14 +1633,13 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         .collect();
     let placed = space.fragmentainer_block_size.is_some() || space.keep_inline_extent.is_some();
     if placed {
-        trial_order.sort_by_key(|&index| (items[index].y, index));
+        sort_keyed(&mut trial_order, &mut |&index| (items[index].y, index));
     } else {
-        trial_order.sort_by_key(|&index| {
-            (
-                std::cmp::Reverse(ctx.boxes_inside(items[index].id)),
-                items[index].y,
-                index,
-            )
+        stable_by(&mut trial_order, &mut |&a, &b| {
+            ctx.boxes_inside(items[b].id)
+                .cmp(&ctx.boxes_inside(items[a].id))
+                .then(items[a].y.cmp(&items[b].y))
+                .then(a.cmp(&b))
         });
     }
     let mut dry_laid: Vec<Option<Laid>> = (0..items.len()).map(|_| None).collect();
@@ -2058,7 +2058,7 @@ fn collect(
         };
         all.push((child_style.order(), order, oof, item));
     }
-    all.sort_by_key(|entry| (entry.0, entry.1));
+    sort_keyed(&mut all, &mut |entry| (ordered_i32(entry.0), entry.1));
     let (mut flow, mut oof) = (Vec::new(), Vec::new());
     for (_, _, out, item) in all {
         if out {
@@ -4767,14 +4767,13 @@ fn measure_auto_row_heights(
     let placed = space.fragmentainer_block_size.is_some() || space.keep_inline_extent.is_some();
     let mut order: Vec<usize> = (0..items.len()).collect();
     if placed {
-        order.sort_by_key(|&idx| (items[idx].y, idx));
+        sort_keyed(&mut order, &mut |&idx| (items[idx].y, idx));
     } else {
-        order.sort_by_key(|&idx| {
-            (
-                std::cmp::Reverse(ctx.boxes_inside(items[idx].id)),
-                items[idx].y,
-                idx,
-            )
+        stable_by(&mut order, &mut |&a, &b| {
+            ctx.boxes_inside(items[b].id)
+                .cmp(&ctx.boxes_inside(items[a].id))
+                .then(items[a].y.cmp(&items[b].y))
+                .then(a.cmp(&b))
         });
     }
     let mut guess = RowGuess::new(rows);
