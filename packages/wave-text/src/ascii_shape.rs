@@ -18,7 +18,8 @@ pub(crate) const ASCII_MIN: u8 = 0x20;
 pub(crate) const ASCII_MAX: u8 = 0x7E;
 pub(crate) const PAIR_NEW: i16 = i16::MIN;
 pub(crate) const PAIR_SLOW: i16 = i16::MAX;
-const KERN_LEN: usize = 128 * 128;
+const ASCII_COUNT: usize = (ASCII_MAX - ASCII_MIN + 1) as usize;
+const KERN_LEN: usize = ASCII_COUNT * ASCII_COUNT;
 
 /// Cache key for one face instance: id, generation, face index and variation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -31,8 +32,8 @@ pub(crate) struct AsciiKey {
 
 /// Per-face ASCII glyph ids, advances and lazy pair kerning.
 pub(crate) struct AsciiTable {
-    glyphs: [u16; 128],
-    advances: [i16; 128],
+    glyphs: [u16; ASCII_COUNT],
+    advances: [i16; ASCII_COUNT],
     slow: [u64; 2],
     kern: Option<Box<[i16]>>,
 }
@@ -41,11 +42,11 @@ impl AsciiTable {
     /// Build a table for a face, or None when its layout rules can touch ASCII.
     pub(crate) fn build(font: &Font, bytes: &[u8], face_index: u32) -> Option<Self> {
         let shaper = ShaperFont::new(font);
-        let mut glyphs = [0u16; 128];
-        let mut advances = [0i16; 128];
+        let mut glyphs = [0u16; ASCII_COUNT];
+        let mut advances = [0i16; ASCII_COUNT];
         for byte in ASCII_MIN..=ASCII_MAX {
             let glyph = shaper.nominal_glyph(u32::from(byte))?;
-            let index = usize::from(byte);
+            let index = ascii_index(byte);
             advances[index] = i16::try_from(shaper.glyph_h_advance(glyph)).ok()?;
             glyphs[index] = u16::try_from(glyph.to_u32()).ok()?;
         }
@@ -67,12 +68,55 @@ impl AsciiTable {
 
     #[inline]
     pub(crate) fn glyph(&self, byte: u8) -> u16 {
-        self.glyphs[usize::from(byte)]
+        self.glyphs[ascii_index(byte)]
     }
 
     #[inline]
     pub(crate) fn advance(&self, byte: u8) -> i32 {
-        i32::from(self.advances[usize::from(byte)])
+        i32::from(self.advances[ascii_index(byte)])
+    }
+
+    /// Sum the advances of the bytes, scaled once unless scaled_per_glyph, and trailing.
+    pub(crate) fn measure_ascii(
+        &self,
+        bytes: &[u8],
+        source_offset: u32,
+        trim_local_offset: usize,
+        unit_scale: f32,
+        scale: f32,
+        scaled_per_glyph: bool,
+    ) -> (f32, f32) {
+        let mut advance = 0.0;
+        let mut trailing = 0.0;
+        let trailing_active = trim_local_offset < bytes.len();
+        let trim_abs =
+            source_offset.saturating_add(u32::try_from(trim_local_offset).unwrap_or(u32::MAX));
+        let kern = self.kern_slice().unwrap_or(&[]);
+        for (index, &byte) in bytes.iter().enumerate() {
+            let mut units = self.advance(byte);
+            if let Some(&next) = bytes.get(index + 1) {
+                units += i32::from(pair_at(kern, byte, next));
+            }
+            let unit_advance = units as f32 * unit_scale;
+            let x_advance = if scaled_per_glyph {
+                unit_advance * scale
+            } else {
+                unit_advance
+            };
+            advance += x_advance;
+            if trailing_active {
+                let cluster =
+                    source_offset.saturating_add(u32::try_from(index).unwrap_or(u32::MAX));
+                if cluster >= trim_abs {
+                    trailing += x_advance;
+                }
+            }
+        }
+        if scaled_per_glyph {
+            (advance, trailing)
+        } else {
+            (advance * scale, trailing * scale)
+        }
     }
 
     #[inline]
@@ -81,6 +125,11 @@ impl AsciiTable {
             Some(kern) => kern[pair_index(first, second)],
             None => PAIR_NEW,
         }
+    }
+
+    #[inline]
+    pub(crate) fn kern_slice(&self) -> Option<&[i16]> {
+        self.kern.as_deref()
     }
 
     pub(crate) fn set_pair(&mut self, first: u8, second: u8, value: i16) {
@@ -97,8 +146,18 @@ impl AsciiTable {
 }
 
 #[inline]
+fn ascii_index(byte: u8) -> usize {
+    usize::from(byte - ASCII_MIN)
+}
+
+#[inline]
 fn pair_index(first: u8, second: u8) -> usize {
-    (usize::from(first) << 7) | usize::from(second)
+    ascii_index(first) * ASCII_COUNT + ascii_index(second)
+}
+
+#[inline]
+pub(crate) fn pair_at(kern: &[i16], first: u8, second: u8) -> i16 {
+    kern[pair_index(first, second)]
 }
 
 fn study_ascii(bytes: &[u8], face_index: u32, table: &mut AsciiTable) -> Option<()> {
@@ -111,11 +170,11 @@ fn study_ascii(bytes: &[u8], face_index: u32, table: &mut AsciiTable) -> Option<
     let glyphs = table.glyphs;
     let mut ascii = IntSet::<GlyphId>::empty();
     for byte in ASCII_MIN..=ASCII_MAX {
-        ascii.insert(GlyphId::new(u32::from(glyphs[usize::from(byte)])));
+        ascii.insert(GlyphId::new(u32::from(glyphs[ascii_index(byte)])));
     }
     if let Some(Ok(class_def)) = font.gdef().ok().and_then(|gdef| gdef.glyph_class_def()) {
         for byte in ASCII_MIN..=ASCII_MAX {
-            let gid = GlyphId::new(u32::from(glyphs[usize::from(byte)]));
+            let gid = GlyphId::new(u32::from(glyphs[ascii_index(byte)]));
             if class_def.get(gid) > 1 {
                 return None;
             }
@@ -205,7 +264,10 @@ fn study_ascii(bytes: &[u8], face_index: u32, table: &mut AsciiTable) -> Option<
     Some(())
 }
 
-fn check_gpos_subtables(subtables: PositionSubtables<'_>, glyphs: &[u16; 128]) -> Option<()> {
+fn check_gpos_subtables(
+    subtables: PositionSubtables<'_>,
+    glyphs: &[u16; ASCII_COUNT],
+) -> Option<()> {
     match subtables {
         PositionSubtables::Pair(tables) => {
             for sub in tables.iter() {
@@ -273,9 +335,9 @@ fn alternate_coverage(table: AlternateSubst<'_>) -> Option<CoverageTable<'_>> {
     }
 }
 
-fn mark_coverage(coverage: &CoverageTable<'_>, glyphs: &[u16; 128], slow: &mut [u64; 2]) {
+fn mark_coverage(coverage: &CoverageTable<'_>, glyphs: &[u16; ASCII_COUNT], slow: &mut [u64; 2]) {
     for byte in ASCII_MIN..=ASCII_MAX {
-        let gid = GlyphId::new(u32::from(glyphs[usize::from(byte)]));
+        let gid = GlyphId::new(u32::from(glyphs[ascii_index(byte)]));
         if coverage.get(gid).is_some() {
             let index = usize::from(byte);
             slow[index >> 6] |= 1u64 << (index & 63);
@@ -283,21 +345,21 @@ fn mark_coverage(coverage: &CoverageTable<'_>, glyphs: &[u16; 128], slow: &mut [
     }
 }
 
-fn coverage_touches_ascii(coverage: &CoverageTable<'_>, glyphs: &[u16; 128]) -> bool {
+fn coverage_touches_ascii(coverage: &CoverageTable<'_>, glyphs: &[u16; ASCII_COUNT]) -> bool {
     (ASCII_MIN..=ASCII_MAX).any(|byte| {
-        let gid = GlyphId::new(u32::from(glyphs[usize::from(byte)]));
+        let gid = GlyphId::new(u32::from(glyphs[ascii_index(byte)]));
         coverage.get(gid).is_some()
     })
 }
 
-fn ascii_byte_for_glyph(glyphs: &[u16; 128], gid: GlyphId) -> Option<u8> {
+fn ascii_byte_for_glyph(glyphs: &[u16; ASCII_COUNT], gid: GlyphId) -> Option<u8> {
     let target = u16::try_from(gid.to_u32()).ok()?;
-    (ASCII_MIN..=ASCII_MAX).find(|&byte| glyphs[usize::from(byte)] == target)
+    (ASCII_MIN..=ASCII_MAX).find(|&byte| glyphs[ascii_index(byte)] == target)
 }
 
 fn mark_ligature_pairs(
     table: LigatureSubst<'_>,
-    glyphs: &[u16; 128],
+    glyphs: &[u16; ASCII_COUNT],
     ascii_table: &mut AsciiTable,
 ) -> Option<()> {
     let LigatureSubst::Format1(inner) = table else {
@@ -321,7 +383,7 @@ fn mark_ligature_pairs(
 fn mark_one_ligature(
     ligature: &Ligature<'_>,
     first_byte: u8,
-    glyphs: &[u16; 128],
+    glyphs: &[u16; ASCII_COUNT],
     ascii_table: &mut AsciiTable,
 ) {
     let Some(second) = ligature.component_glyph_ids().first() else {

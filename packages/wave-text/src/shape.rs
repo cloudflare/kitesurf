@@ -7,7 +7,7 @@
 use std::collections::VecDeque;
 use std::mem::size_of;
 
-use crate::ascii_shape::{AsciiKey, AsciiTable, ASCII_MAX, ASCII_MIN, PAIR_NEW, PAIR_SLOW};
+use crate::ascii_shape::{pair_at, AsciiKey, AsciiTable, ASCII_MAX, ASCII_MIN, PAIR_NEW, PAIR_SLOW};
 use crate::bidi_segment::grapheme_boundaries;
 use harfrust::{
     shape, Buffer, Direction, Feature, Font, GlyphInfo, GlyphPosition, Language, ShapeOptions,
@@ -263,7 +263,14 @@ pub struct ShapeRunParams<'a> {
 }
 
 type WordShapeKey = u64;
+type FontKey = (u32, u32, u32, u64);
 type PlanKey = (u32, u32, u32, u8, Option<u32>, u8, u64, u64);
+
+/// One per-face ASCII table slot, keyed by font identity and variation.
+struct AsciiSlot {
+    key: AsciiKey,
+    table: Option<AsciiTable>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct PairKey {
@@ -429,25 +436,38 @@ impl WordShapeCache {
         let start = entry.glyph_start as usize;
         let end = start.saturating_add(entry.glyph_len());
         let (scale, offset) = (params.font_size_px, params.source_offset);
+        let vertical = params.is_vertical;
         let mut advance = 0.0;
         if entry.is_full() {
-            for glyph in self.full_glyphs.get(start..end).unwrap_or(&[]) {
+            let slice = self.full_glyphs.get(start..end).unwrap_or(&[]);
+            out.glyphs.reserve(slice.len());
+            for glyph in slice {
                 let mut copy = *glyph;
                 copy.cluster = copy.cluster.saturating_add(offset);
                 copy.x_advance *= scale;
                 copy.y_advance *= scale;
                 copy.x_offset *= scale;
                 copy.y_offset *= scale;
-                advance += primary_advance(&copy, params.is_vertical);
+                advance += if vertical {
+                    copy.y_advance
+                } else {
+                    copy.x_advance
+                };
                 out.glyphs.push(copy);
             }
             return advance;
         }
-        for glyph in self.glyph_buf.get(start..end).unwrap_or(&[]) {
+        let slice = self.glyph_buf.get(start..end).unwrap_or(&[]);
+        out.glyphs.reserve(slice.len());
+        for glyph in slice {
             let mut copy = glyph.to_glyph();
             copy.cluster = copy.cluster.saturating_add(offset);
             copy.x_advance *= scale;
-            advance += primary_advance(&copy, params.is_vertical);
+            advance += if vertical {
+                copy.y_advance
+            } else {
+                copy.x_advance
+            };
             out.glyphs.push(copy);
         }
         advance
@@ -735,14 +755,15 @@ pub struct Shaper {
     buffer: Buffer,
     base_font_cache: FxHashMap<(u32, u32, u32), BaseFontEntry>,
     /// Variation axes of the last base font asked for, with the key they belong to.
-    base_axes: Option<((u32, u32, u32), bool, bool)>,
-    font_cache: FxHashMap<(u32, u32, u32, u64), Font>,
+    base_axes: Option<((u32, u32, u32), bool, bool, bool)>,
+    font_cache: FxHashMap<FontKey, Font>,
+    last_font: Option<(FontKey, u16)>,
     plan_cache: FxHashMap<PlanKey, ShapePlan>,
     pair_cache: FxHashMap<PairKey, bool>,
-    ascii_tables: FxHashMap<AsciiKey, Option<AsciiTable>>,
+    ascii_tables: Vec<AsciiSlot>,
+    ascii_last_slot: usize,
     #[cfg(test)]
     ascii_disabled: bool,
-    #[cfg(test)]
     ascii_hits: u64,
     context_text: String,
     context_runs: u64,
@@ -779,12 +800,13 @@ impl Shaper {
             base_font_cache: FxHashMap::default(),
             base_axes: None,
             font_cache: FxHashMap::default(),
+            last_font: None,
             plan_cache: FxHashMap::default(),
             pair_cache: FxHashMap::default(),
-            ascii_tables: FxHashMap::default(),
+            ascii_tables: Vec::new(),
+            ascii_last_slot: 0,
             #[cfg(test)]
             ascii_disabled: false,
-            #[cfg(test)]
             ascii_hits: 0,
             context_text: String::new(),
             context_runs: 0,
@@ -856,6 +878,10 @@ impl Shaper {
         let Ok(glyph_start) = u32::try_from(out.glyphs.len()) else {
             return;
         };
+        if let Some(advance) = self.shape_ascii_run(params, features, out, false) {
+            out.runs.push(build_run(params, glyph_start, advance, out));
+            return;
+        }
         let cache_entry = self.cache_entry_params(&params, features, false);
         if let Some((key, variation)) = cache_entry {
             if let Some(entry) = self.cache.lookup(key, &params, variation) {
@@ -1470,6 +1496,11 @@ impl Shaper {
         if !has_font_data(&params) {
             return measure_fallback_advance(&params, trim_local_offset);
         }
+        if let Some(measured) =
+            self.measure_ascii_direct(&params, features, trim_local_offset, known_single_word)
+        {
+            return measured;
+        }
         let Some((key, variation)) = self.cache_entry_params(&params, features, known_single_word)
         else {
             return self.measure_uncached_advance(params, features, trim_local_offset, scratch);
@@ -1560,11 +1591,13 @@ impl Shaper {
         self.advance_cache.clear();
         self.plan_cache.clear();
         self.font_cache.clear();
+        self.last_font = None;
         self.base_font_cache.clear();
         self.base_axes = None;
         self.buffer = Buffer::new();
         self.pair_cache = FxHashMap::default();
         self.ascii_tables.clear();
+        self.ascii_last_slot = 0;
         self.context_text = String::new();
     }
 
@@ -1572,9 +1605,12 @@ impl Shaper {
     pub fn cache_len(&self) -> usize {
         self.cache.entries.len() + self.advance_cache.entries.len()
     }
-    /// Return the number of word-shape cache hits.
+    /// Return the number of word-shape cache hits and ASCII fast-path hits.
     pub fn cache_hits(&self) -> u64 {
-        self.cache.hits.saturating_add(self.advance_cache.hits)
+        self.cache
+            .hits
+            .saturating_add(self.advance_cache.hits)
+            .saturating_add(self.ascii_hits)
     }
     /// Return the number of word-shape cache misses.
     pub fn cache_misses(&self) -> u64 {
@@ -1646,6 +1682,7 @@ impl Shaper {
                 self.base_font_cache.clear();
                 self.base_axes = None;
                 self.font_cache.clear();
+                self.last_font = None;
             }
             let source: harfrust::font::Source = match params.font_blob {
                 Some(blob) => {
@@ -1684,15 +1721,65 @@ impl Shaper {
         }
         let key = (params.font_id, params.font_generation, params.face_index);
         let (has_wght, has_opsz) = match self.base_axes {
-            Some((last, has_wght, has_opsz)) if last == key => (has_wght, has_opsz),
+            Some((last, has_wght, has_opsz, _)) if last == key => (has_wght, has_opsz),
             _ => {
                 let entry = self.base_font_for(params);
                 let axes = (entry.has_wght, entry.has_opsz);
-                self.base_axes = Some((key, axes.0, axes.1));
+                let has_base = entry.font.is_some();
+                self.base_axes = Some((key, axes.0, axes.1, has_base));
                 axes
             }
         };
         variation_key_for(params, has_wght, has_opsz)
+    }
+
+    /// Resolve the varied font instance for the run and its units per em.
+    fn font_instance(&mut self, params: &ShapeRunParams<'_>) -> Option<(FontKey, u16)> {
+        if !has_font_data(params) {
+            return None;
+        }
+        let base_key = (params.font_id, params.font_generation, params.face_index);
+        let (has_wght, has_opsz, has_base) = match self.base_axes {
+            Some((last, has_wght, has_opsz, has_base)) if last == base_key => {
+                (has_wght, has_opsz, has_base)
+            }
+            _ => {
+                let entry = self.base_font_for(params);
+                let axes = (entry.has_wght, entry.has_opsz, entry.font.is_some());
+                self.base_axes = Some((base_key, axes.0, axes.1, axes.2));
+                axes
+            }
+        };
+        if !has_base {
+            return None;
+        }
+        let variation = variation_key_for(params, has_wght, has_opsz);
+        let font_key: FontKey = (
+            params.font_id,
+            params.font_generation,
+            params.face_index,
+            variation,
+        );
+        if let Some((last, units)) = self.last_font {
+            if last == font_key {
+                return Some((font_key, units));
+            }
+        }
+        if !self.font_cache.contains_key(&font_key) {
+            if self.font_cache.len() >= 16 {
+                self.font_cache.clear();
+                self.last_font = None;
+            }
+            let base = self
+                .base_font_cache
+                .get(&base_key)
+                .and_then(|entry| entry.font.as_ref())?;
+            let instance = apply_variations(base, params, has_wght, has_opsz);
+            self.font_cache.insert(font_key, instance);
+        }
+        let units = self.font_cache.get(&font_key).map_or(0, Font::units_per_em);
+        self.last_font = Some((font_key, units));
+        Some((font_key, units))
     }
 
     fn shape_unit_glyphs(
@@ -1701,47 +1788,29 @@ impl Shaper {
         features: &ShapeFeatures,
         out: &mut ShapedBuffer,
     ) -> f32 {
-        if !has_font_data(params) {
+        let Some((font_key, units_per_em)) = self.font_instance(params) else {
             return shape_fallback_units(params, out);
-        }
-        let base_key = (params.font_id, params.font_generation, params.face_index);
-        let (has_wght, has_opsz, has_base) = {
-            let entry = self.base_font_for(params);
-            (entry.has_wght, entry.has_opsz, entry.font.is_some())
         };
-        if !has_base {
-            return shape_fallback_units(params, out);
-        }
-        let variation = variation_key_for(params, has_wght, has_opsz);
-        let font_key = (
-            params.font_id,
-            params.font_generation,
-            params.face_index,
-            variation,
-        );
-        if !self.font_cache.contains_key(&font_key) {
-            if self.font_cache.len() >= 16 {
-                self.font_cache.clear();
-            }
-            let Some(base) = self
-                .base_font_cache
-                .get(&base_key)
-                .and_then(|entry| entry.font.as_ref())
-            else {
-                return shape_fallback_units(params, out);
-            };
-            let instance = apply_variations(base, params, has_wght, has_opsz);
-            self.font_cache.insert(font_key, instance);
-        }
-        let units_per_em = self.font_cache.get(&font_key).map_or(0, Font::units_per_em);
         if units_per_em == 0 {
             return shape_fallback_units(params, out);
         }
-        if let Some(advance) =
-            self.shape_ascii_fast(*params, features, font_key, variation, units_per_em, out)
-        {
+        if let Some(advance) = self.shape_ascii_run(*params, features, out, true) {
             return advance;
         }
+        self.shape_harfrust_units(params, features, font_key, units_per_em, out)
+    }
+
+    /// Shape with HarfRust when the ASCII table does not cover the run.
+    #[inline(never)]
+    fn shape_harfrust_units(
+        &mut self,
+        params: &ShapeRunParams<'_>,
+        features: &ShapeFeatures,
+        font_key: FontKey,
+        units_per_em: u16,
+        out: &mut ShapedBuffer,
+    ) -> f32 {
+        let variation = font_key.3;
         let Some(font) = self.font_cache.get(&font_key) else {
             return shape_fallback_units(params, out);
         };
@@ -1772,73 +1841,94 @@ impl Shaper {
         advance
     }
 
-    /// Shape a pure ASCII horizontal run from the lazy per-face table when it is safe.
-    fn shape_ascii_fast(
-        &mut self,
-        params: ShapeRunParams<'_>,
-        features: &ShapeFeatures,
-        font_key: (u32, u32, u32, u64),
-        variation: u64,
-        units_per_em: u16,
-        out: &mut ShapedBuffer,
-    ) -> Option<f32> {
-        #[cfg(test)]
-        if self.ascii_disabled {
-            return None;
-        }
+    #[inline]
+    fn ascii_eligible(params: &ShapeRunParams<'_>, features: &ShapeFeatures) -> bool {
         if params.is_rtl
             || params.is_vertical
             || !params.options.kerning
             || *features != ShapeFeatures::default()
+            || !has_font_data(params)
         {
-            return None;
+            return false;
         }
         let bytes = params.text.as_bytes();
-        if bytes.is_empty()
-            || bytes
+        !bytes.is_empty()
+            && bytes
                 .iter()
-                .any(|&byte| byte < ASCII_MIN || byte > ASCII_MAX)
-        {
-            return None;
+                .all(|&byte| byte >= ASCII_MIN && byte <= ASCII_MAX)
+    }
+
+    #[inline]
+    fn ascii_slot_for(&mut self, key: AsciiKey) -> Option<usize> {
+        if let Some(slot) = self.ascii_tables.get(self.ascii_last_slot) {
+            if slot.key == key {
+                return Some(self.ascii_last_slot);
+            }
         }
-        let table_key = AsciiKey {
+        let index = self.ascii_tables.iter().position(|slot| slot.key == key)?;
+        self.ascii_last_slot = index;
+        Some(index)
+    }
+
+    fn ascii_table_ready(
+        &mut self,
+        params: &ShapeRunParams<'_>,
+        features: &ShapeFeatures,
+        font_key: FontKey,
+    ) -> Option<usize> {
+        let key = AsciiKey {
             font_id: params.font_id,
             font_generation: params.font_generation,
             face_index: params.face_index,
-            variation,
+            variation: font_key.3,
         };
-        if !self.ascii_tables.contains_key(&table_key) {
-            let data = if params.font_bytes.is_empty() {
-                params.font_blob.map_or(&[][..], |blob| blob.data())
-            } else {
-                params.font_bytes
-            };
-            let table = self
-                .font_cache
-                .get(&font_key)
-                .and_then(|font| AsciiTable::build(font, data, params.face_index));
-            if self.ascii_tables.len() >= ASCII_TABLE_CACHE_MAX {
-                self.ascii_tables.clear();
+        let slot = match self.ascii_slot_for(key) {
+            Some(slot) => slot,
+            None => {
+                let data = if params.font_bytes.is_empty() {
+                    params.font_blob.map_or(&[][..], |blob| blob.data())
+                } else {
+                    params.font_bytes
+                };
+                let table = self
+                    .font_cache
+                    .get(&font_key)
+                    .and_then(|font| AsciiTable::build(font, data, params.face_index));
+                if self.ascii_tables.len() >= ASCII_TABLE_CACHE_MAX {
+                    self.ascii_tables.clear();
+                    self.ascii_last_slot = 0;
+                }
+                let index = self.ascii_tables.len();
+                self.ascii_tables.push(AsciiSlot { key, table });
+                self.ascii_last_slot = index;
+                index
             }
-            self.ascii_tables.insert(table_key, table);
-        }
-        let font = self.font_cache.get(&font_key)?;
-        let table = self.ascii_tables.get_mut(&table_key)?.as_mut()?;
-        if bytes.iter().any(|&byte| table.is_slow(byte)) {
-            return None;
-        }
-        let buffer = &mut self.buffer;
-        let plan_cache = &mut self.plan_cache;
-        for index in 0..bytes.len().saturating_sub(1) {
+        };
+        let Self {
+            ascii_tables,
+            font_cache,
+            buffer,
+            plan_cache,
+            ..
+        } = self;
+        let table = ascii_tables.get_mut(slot)?.table.as_mut()?;
+        let bytes = params.text.as_bytes();
+        for index in 0..bytes.len() {
             let first = bytes[index];
-            let second = bytes[index + 1];
+            if table.is_slow(first) {
+                return None;
+            }
+            let Some(&second) = bytes.get(index + 1) else {
+                break;
+            };
             let mut value = table.pair(first, second);
             if value == PAIR_SLOW {
                 return None;
             }
             if value == PAIR_NEW {
+                let font = font_cache.get(&font_key)?;
                 value = ascii_pair_value(
-                    font, buffer, plan_cache, &params, features, variation, table, index,
+                    font, buffer, plan_cache, params, features, font_key.3, table, index,
                 )?;
                 table.set_pair(first, second, value);
                 if value == PAIR_SLOW {
@@ -1846,36 +1936,131 @@ impl Shaper {
                 }
             }
         }
+        Some(slot)
+    }
+
+    #[inline]
+    fn ascii_prepare(
+        &mut self,
+        params: &ShapeRunParams<'_>,
+        features: &ShapeFeatures,
+    ) -> Option<(usize, u16)> {
+        #[cfg(test)]
+        if self.ascii_disabled {
+            return None;
+        }
+        if !Self::ascii_eligible(params, features) {
+            return None;
+        }
+        let (font_key, units_per_em) = self.font_instance(params)?;
+        if units_per_em == 0 {
+            return None;
+        }
+        let slot = self.ascii_table_ready(params, features, font_key)?;
+        Some((slot, units_per_em))
+    }
+
+    /// Shape a pure ASCII horizontal run, scaled and spaced unless unit_only.
+    fn shape_ascii_run(
+        &mut self,
+        params: ShapeRunParams<'_>,
+        features: &ShapeFeatures,
+        out: &mut ShapedBuffer,
+        unit_only: bool,
+    ) -> Option<f32> {
+        let (slot, units_per_em) = self.ascii_prepare(&params, features)?;
+        let table = self.ascii_tables.get(slot)?.table.as_ref()?;
+        let bytes = params.text.as_bytes();
         let unit_scale = 1.0 / f32::from(units_per_em);
+        let scale = if unit_only { 1.0 } else { params.font_size_px };
+        let source_offset = params.source_offset;
+        let spacing_active =
+            !unit_only && (params.letter_spacing != 0.0 || params.word_spacing != 0.0);
+        let check_grapheme = params.letter_spacing != 0.0;
+        let y_advance = 0.0_f32 * scale;
+        let x_offset = 0.0_f32 * scale;
+        let y_offset = -0.0_f32 * scale;
+        let kern = table.kern_slice().unwrap_or(&[]);
+        out.glyphs.reserve(bytes.len());
         let mut advance = 0.0;
+        let mut last_cluster: Option<u32> = None;
+        let mut prev_pair = 0i16;
         for (index, &byte) in bytes.iter().enumerate() {
-            let mut units = table.advance(byte);
-            if let Some(&next) = bytes.get(index + 1) {
-                units += i32::from(table.pair(byte, next));
+            let next_pair = bytes
+                .get(index + 1)
+                .map_or(0, |&next| pair_at(kern, byte, next));
+            let units = table.advance(byte) + i32::from(next_pair);
+            let flags = u8::from(prev_pair != 0) * FLAG_UNSAFE_TO_BREAK;
+            prev_pair = next_pair;
+            let cluster = source_offset.saturating_add(u32::try_from(index).unwrap_or(u32::MAX));
+            let unit_advance = units as f32 * unit_scale;
+            let mut x_advance = unit_advance * scale;
+            if spacing_active {
+                let is_new_cluster = last_cluster != Some(cluster);
+                if is_new_cluster {
+                    last_cluster = Some(cluster);
+                }
+                let local_cluster = cluster.saturating_sub(source_offset);
+                let is_grapheme_start = !check_grapheme
+                    || usize::try_from(local_cluster).is_ok_and(|local| local <= bytes.len());
+                if is_new_cluster && is_grapheme_start {
+                    let ch_byte = usize::try_from(local_cluster)
+                        .ok()
+                        .and_then(|local| bytes.get(local).copied());
+                    let mut spacing = params.letter_spacing;
+                    if ch_byte == Some(b' ') {
+                        spacing += params.word_spacing;
+                    }
+                    x_advance += spacing;
+                }
             }
-            let mut flags = 0;
-            if index > 0 && table.pair(bytes[index - 1], byte) != 0 {
-                flags = FLAG_UNSAFE_TO_BREAK;
-            }
-            let x_advance = units as f32 * unit_scale;
             advance += x_advance;
             out.glyphs.push(ShapedGlyph {
                 glyph_id: u32::from(table.glyph(byte)),
-                cluster: params
-                    .source_offset
-                    .saturating_add(u32::try_from(index).unwrap_or(u32::MAX)),
+                cluster,
                 x_advance,
-                y_advance: 0.0,
-                x_offset: 0.0,
-                y_offset: -0.0,
+                y_advance,
+                x_offset,
+                y_offset,
                 flags,
             });
         }
-        #[cfg(test)]
-        {
-            self.ascii_hits = self.ascii_hits.saturating_add(1);
-        }
+        self.ascii_hits = self.ascii_hits.saturating_add(1);
         Some(advance)
+    }
+
+    /// Measure a pure ASCII horizontal run without touching the word caches.
+    fn measure_ascii_direct(
+        &mut self,
+        params: &ShapeRunParams<'_>,
+        features: &ShapeFeatures,
+        trim_local_offset: usize,
+        known_single_word: bool,
+    ) -> Option<(f32, f32)> {
+        if params.letter_spacing != 0.0 || params.word_spacing != 0.0 {
+            return None;
+        }
+        let (slot, units_per_em) = self.ascii_prepare(params, features)?;
+        let unit_scale = 1.0 / f32::from(units_per_em);
+        let cacheable = self.cache.max_entries != 0
+            && params.text.len() <= CACHEABLE_WORD_MAX_BYTES
+            && (known_single_word || {
+                let body = params.text.strip_suffix(' ').unwrap_or(params.text);
+                !contains_whitespace(body)
+            });
+        let measured = {
+            let table = self.ascii_tables.get(slot)?.table.as_ref()?;
+            table.measure_ascii(
+                params.text.as_bytes(),
+                params.source_offset,
+                trim_local_offset,
+                unit_scale,
+                params.font_size_px,
+                !cacheable,
+            )
+        };
+        self.ascii_hits = self.ascii_hits.saturating_add(1);
+        Some(measured)
     }
 
     /// Shape `joined` and keep the unit glyphs of the `params.text` slice at `before_len`.
@@ -3028,7 +3213,7 @@ mod tests {
     fn measure_run_advance_matches_real_font_shaping_and_caches() {
         let font_bytes = real_font_bytes("NotoSans.ttf");
         let mut shaper = Shaper::new();
-        let mut p = params("hello ");
+        let mut p = params("caf\u{e9} ");
         p.font_id = 7;
         p.font_bytes = &font_bytes;
         p.font_size_px = 16.0;
@@ -3193,7 +3378,7 @@ mod tests {
         assert!(out.total_advance() > 0.0 && out.glyphs.iter().all(|g| g.x_advance > 0.0));
         assert_ne!(out.glyphs[0].glyph_id, u32::from('a'));
         shape_one(&mut shaper, p);
-        assert_eq!(shaper.cache_hits(), 1);
+        assert!(shaper.cache_hits() > 0);
     }
     #[test]
     fn real_font_word_cache_is_font_size_independent() {
@@ -3201,7 +3386,7 @@ mod tests {
         let mut shaper = Shaper::new();
         let mut sized = Vec::new();
         for size in [12.0_f32, 16.0, 24.0] {
-            let mut p = params("hello");
+            let mut p = params("h\u{e9}llo");
             p.font_id = 7;
             p.font_bytes = &font_bytes;
             p.font_size_px = size;
@@ -3799,6 +3984,7 @@ mod tests {
     fn latin_words_are_stored_compact_and_vertical_ones_at_full_size() {
         let latin = real_font_bytes("NotoSans.ttf");
         let mut shaper = Shaper::new();
+        shaper.ascii_disabled = true;
         let mut p = params("AV");
         p.font_id = 7;
         p.font_bytes = &latin;
@@ -3980,8 +4166,8 @@ mod tests {
         assert_eq!(shaper.ascii_hits, 1);
         let table = shaper
             .ascii_tables
-            .values()
-            .find_map(|table| table.as_ref())
+            .iter()
+            .find_map(|slot| slot.table.as_ref())
             .expect("ASCII table");
         assert!(table.kern_allocated());
         assert_eq!(table.pair(b'f', b'i'), crate::ascii_shape::PAIR_SLOW);
@@ -3992,8 +4178,8 @@ mod tests {
         assert_eq!(shaper.ascii_hits, 2);
         assert!(shaper
             .ascii_tables
-            .values()
-            .any(|table| table.as_ref().is_some_and(|t| t.kern_allocated())));
+            .iter()
+            .any(|slot| slot.table.as_ref().is_some_and(|t| t.kern_allocated())));
         let mut reference = Shaper::new();
         reference.ascii_disabled = true;
         let expected = shape_one(&mut reference, pair);
@@ -4075,6 +4261,36 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn ascii_measure_matches_reference_bit_for_bit() {
+        let bytes = real_font_bytes("NotoSans.ttf");
+        let cases = [
+            ("hello", 0.0, 0.0, 0, 5, false),
+            ("hello world", 0.0, 0.0, 0, 5, false),
+            ("hello world", 0.0, 0.0, 7, 11, true),
+            ("a b", 0.5, 1.25, 3, 2, false),
+            ("The quick brown fox", 1.5, 2.0, 40, 10, false),
+            ("AV", 0.0, 0.0, 0, 0, false),
+        ];
+        for (text, letter, word, offset, trim, single) in cases {
+            let mut p = params(text);
+            p.font_id = 7;
+            p.font_bytes = &bytes;
+            p.font_size_px = 23.5;
+            p.source_offset = offset;
+            p.letter_spacing = letter;
+            p.word_spacing = word;
+            let mut fast = Shaper::new();
+            let mut reference = Shaper::new();
+            reference.ascii_disabled = true;
+            let mut scratch = ShapedBuffer::default();
+            let got = fast.measure_run_advance_split(p, trim, single, &mut scratch);
+            let want = reference.measure_run_advance_split(p, trim, single, &mut scratch);
+            assert_eq!(got.0.to_bits(), want.0.to_bits(), "{text} total");
+            assert_eq!(got.1.to_bits(), want.1.to_bits(), "{text} trailing");
         }
     }
 
