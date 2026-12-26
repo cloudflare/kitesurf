@@ -19,7 +19,10 @@ use super::dispatch_cold::{
     fast_sub, fast_write_upval, mod_numbers, strict_eq_fast,
 };
 pub(super) use super::dispatch_cold::bool_value;
-use super::call::{FastCall, FastReturn, call_known_hint, fast_return, pack_call_one};
+use super::call::{
+    FastCall, FastReturn, call_known_hint, call_leaf_hint, call_map_hint, fast_return,
+    pack_call_one,
+};
 use super::cold_ops;
 use super::frame::METHOD_GET_DST;
 use super::compare_jumps::{
@@ -35,6 +38,24 @@ use super::packed::{self, Packed};
 use super::{ReturnOutcome, RunStep, Vm};
 /// Ends the loop. If something was thrown, the VM holds it, and otherwise the code is damaged.
 const ENDED: Option<RunStep> = Some(RunStep::Return(Value::UNDEFINED));
+
+#[inline(always)]
+fn leaf_direct(vm: &mut Vm, pin: &Pin, a: u8, argc: u8, shortcut: u32) -> Option<Value> {
+    let leaf = shortcut.wrapping_sub(2) <= 9;
+    let map = !leaf && shortcut.wrapping_sub(22) <= 6;
+    if !leaf && !map {
+        return None;
+    }
+    let window =
+        ((pin.regs as usize).wrapping_sub(vm.regs.as_ptr() as usize) >> 3) as u32 + u32::from(a);
+    let packed = u32::from(argc) | (shortcut << 8);
+    let value = if leaf {
+        call_leaf_hint(vm, window, packed)
+    } else {
+        call_map_hint(vm, window, packed)
+    };
+    (!value.is_empty()).then_some(value)
+}
 
 #[macro_use]
 mod macros;
@@ -564,7 +585,13 @@ impl Vm {
                     let next = pin.index(pc);
                     let (callee, shortcut) =
                         match fast_method_get(self, view, cache, cache.slot_aux, receiver) {
-                            MethodHit::Direct(callee, shortcut) => (callee, shortcut),
+                            MethodHit::Direct(callee, shortcut) => {
+                                if let Some(value) = leaf_direct(self, &pin, a, argc, shortcut) {
+                                    pin.set_reg(usize::from(a), value);
+                                    continue;
+                                }
+                                (callee, shortcut)
+                            }
                             MethodHit::Callee(callee) => {
                                 let shortcut = match super::call::push_closure_fast::<true>(
                                     self, callee, receiver, a, argc, next,

@@ -587,40 +587,38 @@ pub(crate) fn call_known(
     site_bits: u64,
 ) -> Ran {
     if core::ptr::eq(vm, super::slot::addr()) {
-        call_known_via_slot(vm, host, callee, site_bits)
+        known::call_known_via_slot(vm, host, callee, site_bits)
     } else {
         call_known_slow(vm, host, callee, site_bits)
     }
 }
 
-/// Dispatches cold `call_known` callers on the active VM slot through `call_known_slot`.
-/// Ensures IC-miss first calls take shortcuts without giving shortcut helpers a second caller.
-#[cold]
-#[inline(never)]
-fn call_known_via_slot(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    callee: Value,
-    site_bits: u64,
-) -> Ran {
-    let Some(caller) = vm.frames.last() else {
-        return Ran::Unhandled;
-    };
-    let slot = caller.reg_base() as usize + usize::from(site_bits as u8);
-    let sc = callee
-        .as_object()
-        .and_then(|id| Native::find(vm, id))
-        .map_or(0, Native::shortcut_id);
-    let win_sc = u64::from(slot as u32) | (u64::from(sc) << 32);
-    let packed = call_known_slot(vm, host, callee, site_bits, win_sc);
-    if packed.is_value() {
-        set_reg(vm, slot, packed.value());
-        Ran::Done
-    } else if packed.is_caught() {
-        Ran::Caught
+#[inline(always)]
+pub(super) fn call_leaf_hint(vm: &Vm, window: u32, argc_sc: u32) -> Value {
+    if core::ptr::eq(vm, super::slot::addr()) {
+        call_leaf_slot(vm, window, argc_sc)
     } else {
-        Ran::Unhandled
+        Value::EMPTY
     }
+}
+
+#[inline(never)]
+pub(super) fn call_leaf_slot(vm: &Vm, window: u32, argc_sc: u32) -> Value {
+    native::run_leaf(vm, window, argc_sc)
+}
+
+#[inline(always)]
+pub(super) fn call_map_hint(vm: &mut Vm, window: u32, argc_sc: u32) -> Value {
+    if core::ptr::eq(vm, super::slot::addr()) {
+        call_map_slot(vm, window, argc_sc)
+    } else {
+        Value::EMPTY
+    }
+}
+
+#[inline(never)]
+pub(super) fn call_map_slot(vm: &mut Vm, window: u32, argc_sc: u32) -> Value {
+    native::run_map(vm, window, argc_sc)
 }
 
 #[inline(always)]
@@ -646,25 +644,11 @@ fn call_known_slot(
     site_bits: u64,
     win_sc: u64,
 ) -> Packed {
-    let window = win_sc as u32 as usize;
-    let mut arg_window = window;
-    let mut shortcut = native::Shortcut((win_sc >> 32) as u32);
-    let mut eff_site = site_bits;
-    if shortcut == native::Shortcut::FORWARD
-        && let Some((target_sc, shifted)) =
-            forward::try_unwrap_shortcut(vm, callee, window, site_bits)
-    {
-        shortcut = target_sc;
-        arg_window = window + 1;
-        eff_site = shifted;
+    match native::run_hot(vm, host, callee, site_bits, win_sc) {
+        native::HotOutcome::Done(packed) => packed,
+        native::HotOutcome::Fallback => known::call_known_fallback(vm, host, callee, site_bits),
+        native::HotOutcome::Rest => native::run_rest(vm, host, callee, site_bits, win_sc),
     }
-    if shortcut.0 >= 2 {
-        let packed = native::run_shortcut(vm, host, shortcut, window, arg_window, eff_site);
-        if packed != Value::EMPTY.to_bits() {
-            return Packed::from_bits(packed);
-        }
-    }
-    known::call_known_fallback(vm, host, callee, site_bits)
 }
 
 /// Cold fallback when a second nested VM runs outside the static slot.
