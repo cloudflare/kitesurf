@@ -258,12 +258,12 @@ fn create_iterator(vm: &mut Vm, target: Value, kind: u32) -> Value {
     Value::from_object(id)
 }
 
-fn map_keys(vm: &mut Vm, _h: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
+pub(crate) fn map_keys(vm: &mut Vm, _h: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
     this_payload(vm, this, ObjectKind::Map, "Map.prototype.keys")?;
     Ok(create_iterator(vm, this, MAP_KEYS))
 }
 
-fn map_values(vm: &mut Vm, _h: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
+pub(crate) fn map_values(vm: &mut Vm, _h: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
     this_payload(vm, this, ObjectKind::Map, "Map.prototype.values")?;
     Ok(create_iterator(vm, this, MAP_VALUES))
 }
@@ -278,7 +278,7 @@ fn set_values(vm: &mut Vm, _h: Host<'_>, this: Value, _a: &[Value]) -> R<Value> 
     Ok(create_iterator(vm, this, SET_VALUES))
 }
 
-fn set_entries(vm: &mut Vm, _h: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
+pub(crate) fn set_entries(vm: &mut Vm, _h: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
     this_payload(vm, this, ObjectKind::Set, "Set.prototype.entries")?;
     Ok(create_iterator(vm, this, SET_ENTRIES))
 }
