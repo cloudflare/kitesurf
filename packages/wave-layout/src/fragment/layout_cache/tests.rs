@@ -158,6 +158,16 @@ fn layouts_of_freed_fragments_go() {
 }
 
 #[test]
+fn layouts_made_without_a_pass_give_their_table_back() {
+    let mut cache = LayoutCache::new();
+    cache.begin_pass();
+    cache.insert(box_id(1), entry(7, 3));
+    cache.keep_new_layouts();
+    assert_eq!(chunks(&cache.current), 0);
+    assert_eq!(found(&cache, 1, 7), Some(fragment(3)));
+}
+
+#[test]
 fn only_boxes_with_a_layout_take_memory() {
     let far = 100 * CHUNK_LEN as u32;
     let mut cache = cache_of(&[(1, 7, 3), (far, 7, 4)]);

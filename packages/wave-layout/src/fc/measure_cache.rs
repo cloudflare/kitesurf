@@ -175,17 +175,25 @@ impl MeasureCache {
     }
 
     pub(crate) fn insert_intrinsic(&mut self, box_id: BoxId, hash: u64, value: IntrinsicSizes) {
+        if valid_from_at(&self.valid_from, box_id) > self.pass {
+            return;
+        }
         self.intrinsic.insert(box_id, hash, value, self.pass);
     }
 
     pub(crate) fn get_probed(&mut self, box_id: BoxId, hash: u64) -> Option<Probed> {
         let pass = self.pass;
-        self.probed_boxes.set(box_id, pass);
+        if valid_from_at(&self.valid_from, box_id) <= pass {
+            self.probed_boxes.set(box_id);
+        }
         let at = self.probed.get(box_id, hash, pass, &self.valid_from)?;
         Some(self.probed_values.get(at))
     }
 
     pub(crate) fn insert_probed(&mut self, box_id: BoxId, hash: u64, value: Probed) {
+        if valid_from_at(&self.valid_from, box_id) > self.pass {
+            return;
+        }
         let at = self.probed_values.intern(value);
         self.probed.insert(box_id, hash, at, self.pass);
     }
@@ -197,56 +205,48 @@ impl MeasureCache {
     }
 
     pub(crate) fn note(&mut self, box_id: BoxId, question: Question, space: ConstraintSpace) {
-        let from = valid_from_at(&self.valid_from, box_id);
-        self.requests.note(box_id, question, space, self.pass, from);
+        if valid_from_at(&self.valid_from, box_id) > self.pass {
+            return;
+        }
+        self.requests.note(box_id, question, space);
     }
 
     /// Tell that something was read of a box without a note of what it was. An edit in it cannot
     /// know then whether that is still the same.
     pub(crate) fn lose_requests(&mut self, box_id: BoxId) {
-        self.requests.lose(box_id, self.pass);
+        self.requests.lose(box_id);
     }
 
     pub(crate) fn has_lost_requests(&self, box_id: BoxId) -> bool {
-        let from = valid_from_at(&self.valid_from, box_id);
-        self.requests.has_lost(box_id, from)
+        self.requests.has_lost(box_id)
     }
 
     /// Tell that a trial layout read a height that follows from what is in the box. If that
     /// changes, whatever the trial was for can change too.
     pub(crate) fn note_open_trial(&mut self, box_id: BoxId) {
-        self.open_trials.set(box_id, self.pass);
+        if valid_from_at(&self.valid_from, box_id) <= self.pass {
+            self.open_trials.set(box_id);
+        }
     }
 
     pub(crate) fn has_open_trial(&self, box_id: BoxId) -> bool {
-        let from = valid_from_at(&self.valid_from, box_id);
-        self.open_trials.is_set(box_id, from)
+        self.open_trials.is_set(box_id)
     }
 
     /// Whether a container read a trial layout of the box itself, and not only of one around it.
     /// The result is in the cache for as long as the box is clean.
     pub(crate) fn was_probed(&self, box_id: BoxId) -> bool {
-        let from = valid_from_at(&self.valid_from, box_id);
-        self.probed_boxes.is_set(box_id, from)
+        self.probed_boxes.is_set(box_id)
     }
 
     pub(crate) fn requests_of(&self, box_id: BoxId) -> Vec<Request> {
-        let from = valid_from_at(&self.valid_from, box_id);
-        self.requests.of(box_id, from)
+        self.requests.of(box_id)
     }
 
     pub(crate) fn invalidate(&mut self, box_id: BoxId) {
         // A box can get another opacity without a pass, and then nobody asks about it again.
         // What was not known about it before that still is not.
-        if self.has_lost_requests(box_id) {
-            self.requests.lose(box_id, self.pass + 1);
-        }
-        if self.has_open_trial(box_id) {
-            self.open_trials.set(box_id, self.pass + 1);
-        }
-        if self.was_probed(box_id) {
-            self.probed_boxes.set(box_id, self.pass + 1);
-        }
+        self.requests.drop_box(box_id);
         let index = box_id.index() as usize;
         if self.valid_from.len() <= index {
             self.valid_from.resize(index + 1, 0);
@@ -257,10 +257,9 @@ impl MeasureCache {
     /// Move the measurements of boxes to their new ids and drop the others.
     pub(crate) fn keep_boxes(&mut self, new_id: impl Fn(BoxId) -> Option<BoxId>) {
         let valid_from = std::mem::take(&mut self.valid_from);
-        let from = |box_id: BoxId| valid_from_at(&valid_from, box_id);
-        self.requests.keep_boxes(&new_id, from);
-        self.open_trials.keep_boxes(&new_id, from);
-        self.probed_boxes.keep_boxes(&new_id, from);
+        self.requests.keep_boxes(&new_id);
+        self.open_trials.keep_boxes(&new_id);
+        self.probed_boxes.keep_boxes(&new_id);
         self.intrinsic.keep_boxes(&new_id, &valid_from);
         self.probed.keep_boxes(&new_id, &valid_from);
     }
@@ -280,8 +279,7 @@ impl MeasureCache {
         if laid_out < self.requests.len() / 4 {
             return;
         }
-        let from = |id: BoxId| valid_from_at(&self.valid_from, id);
-        self.requests.finish_pass(from);
+        self.requests.finish_pass();
         self.shrink_probed_values();
         self.intrinsic.shrink();
         self.probed.shrink();
@@ -320,10 +318,6 @@ impl MeasureCache {
             let dirty = parent_invalid || node_id.is_some_and(|n| doc.is_layout_dirty(n));
             let below = node_id.is_some_and(|n| doc.has_dirty_layout_descendants(n));
             if dirty || below {
-                // A restyle carries these over to this pass, which asks everything again.
-                self.requests.forget_lost(box_id);
-                self.open_trials.clear(box_id);
-                self.probed_boxes.clear(box_id);
                 self.mark_valid(boxes, box_id);
             }
             if dirty || below || node_id.is_none() {
@@ -348,13 +342,15 @@ impl MeasureCache {
                 break;
             }
             self.valid_from[index] = pass;
+            self.requests.drop_box(id);
+            self.requests.forget_lost(id);
+            self.open_trials.clear(id);
+            self.probed_boxes.clear(id);
             current = boxes.get(id).and_then(|node| node.parent);
         }
     }
 
     fn prune(&mut self) {
-        let from = |box_id: BoxId| valid_from_at(&self.valid_from, box_id);
-        self.requests.prune(from);
         let total = self.intrinsic.len() + self.probed.len();
         if total <= 2 * self.kept + 1024 {
             return;

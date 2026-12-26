@@ -226,6 +226,7 @@ impl LayoutCache {
             let entry = self.current.take(box_id);
             self.keep_layout(box_id, entry);
         }
+        self.current = LayoutTable::default();
         self.trial_copies.clear();
     }
 

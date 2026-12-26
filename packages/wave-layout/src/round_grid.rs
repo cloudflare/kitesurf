@@ -57,6 +57,24 @@ impl IdBits {
     fn clear(&mut self) {
         self.words.clear();
     }
+
+    /// One more than the highest id that was rounded, or zero when none was.
+    fn last_set(&self) -> usize {
+        for (at, &word) in self.words.iter().enumerate().rev() {
+            if word != 0 {
+                return at * 64 + 64 - word.leading_zeros() as usize;
+            }
+        }
+        0
+    }
+
+    fn trim_to(&mut self, slots: usize) {
+        let needed = slots.div_ceil(64);
+        if self.words.len() > needed + needed / 2 + 2 {
+            self.words.truncate(needed);
+            self.words.shrink_to_fit();
+        }
+    }
 }
 
 fn same_bits(a: PhysicalRect, b: PhysicalRect) -> bool {
@@ -103,15 +121,6 @@ fn saved<T: Copy>(slots: &[Option<T>]) -> impl Iterator<Item = (FragmentId, T)> 
 }
 
 impl RoundBackup {
-    /// Size the id tables to the fragments given out so far, without doubling.
-    pub(crate) fn prepare(&mut self, slots: usize) {
-        self.present.ensure(slots);
-        if self.slots.len() < slots {
-            self.slots.reserve_exact(slots - self.slots.len());
-            self.slots.resize(slots, 0);
-        }
-    }
-
     fn grow_slots(&mut self, len: usize) {
         if self.slots.len() < len {
             let target = len.max(self.slots.len() + self.slots.len() / 8 + 16);
@@ -126,6 +135,12 @@ impl RoundBackup {
             self.rects.shrink_to_fit();
             self.ids.shrink_to_fit();
         }
+        let live = self.present.last_set();
+        if self.slots.len() > live + live / 2 + 64 {
+            self.slots.truncate(live);
+            self.slots.shrink_to_fit();
+        }
+        self.present.trim_to(live);
     }
 
     fn remove_slot(&mut self, at: usize) {
@@ -542,7 +557,6 @@ pub(crate) fn round_tree(
     let Some(root) = tree.root() else {
         return;
     };
-    backup.prepare(tree.slot_count());
     round_walk(
         tree,
         boxes,
@@ -591,6 +605,24 @@ pub(crate) fn round_moved(
             Some((child, rect, origins))
         });
         stack.extend(children);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::IdBits;
+
+    #[test]
+    fn id_bits_trim_to_the_ids_that_were_set() {
+        let mut bits = IdBits::default();
+        bits.set(3);
+        bits.set(1000);
+        assert_eq!(bits.last_set(), 1001);
+        bits.clear_bit(1000);
+        assert_eq!(bits.last_set(), 4);
+        bits.trim_to(4);
+        assert!(!bits.contains(1000));
+        assert!(bits.contains(3));
     }
 }
 
