@@ -710,6 +710,7 @@ pub(crate) fn insert_own_keys(vm: &mut Vm, shape: ShapeId, list: ObjectId, eleme
 
 /// Returns a cached split array when the input, separator, limit and GC count still match.
 /// A collection bumps `gc_count`, so stale `StringId` reuse cannot false-hit here.
+#[inline]
 pub(crate) fn find_split(
     vm: &Vm,
     input: StringId,

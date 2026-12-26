@@ -335,21 +335,47 @@ impl Heap {
         header.proto = p;
         self.alloc_object(SlabClass::Class0, header)
     }
-    /// Allocates a `Class0` array sharing `elements` with `owner` without decoding `ObjHeader`.
+    /// Allocates a `Class0` array sharing `elements` with `owner` from `free_heads[0]`.
     /// Callers must ensure `elements` is already marked shared and `owner` stays live.
     #[cfg(not(feature = "gc_zeal"))]
-    #[inline]
+    #[inline(always)]
     pub(crate) fn alloc_shared_class0(
         &mut self,
         owner: ObjectId,
         elements: ElementsId,
         proto: Option<ObjectId>,
     ) -> Value {
-        let granule = self.take_granule(SlabClass::Class0);
         let proto_raw = proto.map_or(0, ObjectId::raw);
         let word0 = u64::from(ShapeId::DENSE_ARRAY.0) | (u64::from(proto_raw) << 32);
         let word3 = u64::from(FLAG_EXTENSIBLE | FLAG_SHARED_ELEMENTS)
             | (u64::from(ObjectKind::Array.as_u8()) << 16);
+        let head = self.free_heads[0];
+        if let Some(id) = ObjectId::from_raw(head) {
+            let start = head as usize;
+            if let Some([g0, g1]) = self.cells.get_mut(start..start + 2) {
+                self.free_heads[0] = g0[0] as u32;
+                *g0 = [word0, u64::from(elements.raw())];
+                *g1 = [u64::from(owner.raw()), word3];
+                self.live_bytes += SlabClass::Class0.cell_bytes() as usize;
+                self.alloc_count += 1;
+                self.allocs_since_gc[0] = self.allocs_since_gc[0].saturating_add(1);
+                return Value::from_object(id);
+            }
+        }
+        self.alloc_shared_class0_slow(owner, elements, word0, word3)
+    }
+
+    #[cfg(not(feature = "gc_zeal"))]
+    #[cold]
+    #[inline(never)]
+    fn alloc_shared_class0_slow(
+        &mut self,
+        owner: ObjectId,
+        elements: ElementsId,
+        word0: u64,
+        word3: u64,
+    ) -> Value {
+        let granule = self.take_granule(SlabClass::Class0);
         let start = granule as usize;
         self.cells[start] = [word0, u64::from(elements.raw())];
         self.cells[start + 1] = [u64::from(owner.raw()), word3];
