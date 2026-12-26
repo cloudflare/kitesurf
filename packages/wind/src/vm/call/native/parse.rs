@@ -227,6 +227,47 @@ fn parse_int_non_string(first: Value, radix: i32) -> Value {
     Value::EMPTY
 }
 
+/// Pure zero-call `parseInt` fast path for `run_hot` on `i32` and flat decimal ASCII.
+/// Leaves whitespace, signs, hex prefixes, other radices, and coercions to `parse_int_shortcut`.
+#[inline(always)]
+pub(super) fn parse_int_leaf(vm: &Vm, argc: u8, first: Value, second: Value) -> Value {
+    let radix = if argc < 2 || second.is_undefined() {
+        0
+    } else {
+        let Some(r) = second.as_i32() else {
+            return Value::EMPTY;
+        };
+        r
+    };
+    if radix != 0 && radix != 10 {
+        return Value::EMPTY;
+    }
+    if first.is_i32() {
+        return first;
+    }
+    let Some(id) = first.as_string() else {
+        return Value::EMPTY;
+    };
+    if !id.is_gc_managed() {
+        if id.0 == 0 {
+            return Value::from_f64(f64::NAN);
+        }
+        let d = ((id.0 - 1) as u8).wrapping_sub(b'0');
+        return if d <= 9 {
+            Value::from_i32(i32::from(d))
+        } else {
+            Value::from_f64(f64::NAN)
+        };
+    }
+    let Some(data) = vm.heap.strings.get(id) else {
+        return Value::EMPTY;
+    };
+    let Some(bytes) = data.ascii_bytes() else {
+        return Value::EMPTY;
+    };
+    parse_ascii_digits(bytes, radix)
+}
+
 /// Fast path for `parseInt` / `Number.parseInt` on decimal ASCII strings without
 /// entering `extended_shortcut` or pulling `with_text` drop glue into the hot frame.
 #[inline(never)]
