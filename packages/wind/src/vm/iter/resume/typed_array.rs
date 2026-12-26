@@ -89,7 +89,7 @@ pub(super) fn step(
     if fast == 0 || (fast & 0xF) as u8 > crate::realm::TYPED_FLOAT64 {
         return -1;
     }
-    let Some(bytes) = vm.heap.array_buffers.bytes_raw(fast >> 4) else {
+    let Some(bytes) = vm.heap.array_buffers.full_bytes_raw(fast >> 4) else {
         return -1;
     };
     let base_delta = 2 + sign_extend_24(payload) as i32;
@@ -241,7 +241,7 @@ pub(in crate::vm::iter) fn clone_plain_typed(
         return Ok(None);
     }
     let elem_size = typed_elem_size(kind);
-    let Some(bytes) = vm.heap.array_buffers.bytes_raw(fast >> 4) else {
+    let Some(bytes) = vm.heap.array_buffers.full_bytes_raw(fast >> 4) else {
         return Ok(None);
     };
     let len = bytes.len() / elem_size;
@@ -249,7 +249,7 @@ pub(in crate::vm::iter) fn clone_plain_typed(
         return Ok(None);
     }
     super::super::charge_dense_spread(vm, len)?;
-    let Some(bytes) = vm.heap.array_buffers.bytes_raw(fast >> 4) else {
+    let Some(bytes) = vm.heap.array_buffers.full_bytes_raw(fast >> 4) else {
         return Ok(None);
     };
     let elem_kind = dense_typed_elements(bytes, kind, len);
@@ -258,13 +258,13 @@ pub(in crate::vm::iter) fn clone_plain_typed(
 
 fn try_flatten_dense_typed(vm: &mut Vm, fast: u32, out: &mut Vec<Value>) -> Result<bool, JsError> {
     let kind = (fast & 0xF) as u8;
-    let Some(bytes) = vm.heap.array_buffers.bytes_raw(fast >> 4) else {
+    let Some(bytes) = vm.heap.array_buffers.full_bytes_raw(fast >> 4) else {
         return Ok(false);
     };
     let len = bytes.len() / typed_elem_size(kind);
     super::super::iter_gen::reserve_spread(out, len)?;
     super::super::charge_dense_spread(vm, len)?;
-    let Some(bytes) = vm.heap.array_buffers.bytes_raw(fast >> 4) else {
+    let Some(bytes) = vm.heap.array_buffers.full_bytes_raw(fast >> 4) else {
         return Ok(false);
     };
     for i in 0..len {

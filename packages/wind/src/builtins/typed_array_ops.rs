@@ -6,8 +6,6 @@
 
 pub mod data_view;
 
-use memchr::{memchr, memrchr};
-
 use data_view::{f16_to_f64, f64_to_f16, to_uint8_clamp};
 
 use crate::builtins::number_ops::to_int32;
@@ -269,8 +267,11 @@ pub fn get_elem(buffer: &Buf, view: &View, index: u32) -> Res<Option<TypedElemen
     }
     let size = kind.elem_size() as usize;
     let start = offset + index as usize * size;
-    let bytes = buffer.owned().ok_or_else(|| type_error(OOB))?;
-    let raw = read_le(&bytes[start..start + size]);
+    let mut bytes = [0u8; 8];
+    if !buffer.read_bytes(start, &mut bytes[..size]) {
+        return Err(type_error(OOB));
+    }
+    let raw = read_le(&bytes[..size]);
     Ok(Some(element_from_bits(kind, raw)))
 }
 
@@ -283,8 +284,15 @@ pub fn set_elem(buffer: &mut Buf, view: &View, index: u32, value: TypedElement) 
     let size = kind.elem_size() as usize;
     let start = offset + index as usize * size;
     let raw = element_to_bits(kind, value)?;
-    let bytes = buffer.owned_mut().ok_or_else(|| type_error(OOB))?;
-    write_le(&mut bytes[start..start + size], raw);
+    let mut bytes = [0u8; 8];
+    write_le(&mut bytes[..size], raw);
+    let need = buffer
+        .write_need_end(start, &bytes[..size])
+        .ok_or_else(|| type_error(OOB))?;
+    if need > 0 && !buffer.ensure_committed_local(need) {
+        return Err(range_error("ArrayBuffer allocation failed"));
+    }
+    buffer.write_into_committed(start, &bytes[..size]);
     Ok(true)
 }
 
@@ -296,10 +304,26 @@ pub fn fill(buffer: &mut Buf, view: &View, start: u32, end: u32, value: TypedEle
     if start >= end {
         return Ok(());
     }
+    if !buffer.is_local() {
+        return Err(type_error(OOB));
+    }
     let size = kind.elem_size() as usize;
     let raw = element_to_bits(kind, value)?;
-    let bytes = buffer.owned_mut().ok_or_else(|| type_error(OOB))?;
-    let span = &mut bytes[offset + start * size..offset + end * size];
+    let byte_start = offset + start * size;
+    let byte_end = offset + end * size;
+    if raw == 0 {
+        let committed = buffer.committed_len();
+        if byte_start < byte_end.min(committed) {
+            let bytes = buffer.committed_mut().ok_or_else(|| type_error(OOB))?;
+            bytes[byte_start..byte_end.min(committed)].fill(0);
+        }
+        return Ok(());
+    }
+    if !buffer.ensure_committed_local(byte_end) {
+        return Err(range_error("ArrayBuffer allocation failed"));
+    }
+    let bytes = buffer.committed_mut().ok_or_else(|| type_error(OOB))?;
+    let span = &mut bytes[byte_start..byte_end];
     match size {
         1 => span.fill(raw as u8),
         2 => fill_chunks(span, (raw as u16).to_le_bytes()),
@@ -327,12 +351,20 @@ pub fn copy_within(buffer: &mut Buf, view: &View, from: u32, to: u32, count: u32
     if from_end > view.length || to_end > view.length {
         return Err(range_error("copyWithin range is out of bounds"));
     }
+    if !buffer.is_local() {
+        return Err(type_error(OOB));
+    }
     let size = kind.elem_size() as usize;
     let source = offset + from as usize * size;
     let target = offset + to as usize * size;
     let bytes = count as usize * size;
-    let owned = buffer.owned_mut().ok_or_else(|| type_error(OOB))?;
-    owned.copy_within(source..source + bytes, target);
+    let need = buffer
+        .copy_within_need_end(source, target, bytes)
+        .ok_or_else(|| type_error(OOB))?;
+    if need > 0 && !buffer.ensure_committed_local(need) {
+        return Err(range_error("ArrayBuffer allocation failed"));
+    }
+    buffer.copy_within_committed(source, target, bytes);
     Ok(())
 }
 
@@ -349,8 +381,16 @@ pub fn set_from_slice(buffer: &mut Buf, view: &View, offset: u32, source: &[u8])
         return Err(range_error("source elements exceed the TypedArray bounds"));
     }
     let target = start + target_elem * size;
-    let bytes = buffer.owned_mut().ok_or_else(|| type_error(OOB))?;
-    bytes[target..target + source.len()].copy_from_slice(source);
+    if !buffer.is_local() {
+        return Err(type_error(OOB));
+    }
+    let need = buffer
+        .write_need_end(target, source)
+        .ok_or_else(|| type_error(OOB))?;
+    if need > 0 && !buffer.ensure_committed_local(need) {
+        return Err(range_error("ArrayBuffer allocation failed"));
+    }
+    buffer.write_into_committed(target, source);
     Ok(())
 }
 
@@ -359,7 +399,16 @@ pub fn reverse(buffer: &mut Buf, view: &View) -> Res<()> {
     let (kind, offset, _) = checked_view(buffer, view)?;
     let size = kind.elem_size() as usize;
     let length = view.length as usize;
-    let bytes = buffer.owned_mut().ok_or_else(|| type_error(OOB))?;
+    if !buffer.is_local() {
+        return Err(type_error(OOB));
+    }
+    if offset >= buffer.committed_len() {
+        return Ok(());
+    }
+    if !buffer.ensure_committed_local(offset + length * size) {
+        return Err(range_error("ArrayBuffer allocation failed"));
+    }
+    let bytes = buffer.committed_mut().ok_or_else(|| type_error(OOB))?;
     for index in 0..length / 2 {
         let left = offset + index * size;
         let right = offset + (length - 1 - index) * size;
@@ -402,28 +451,7 @@ fn search(
     from: u32,
     same_value_zero: bool,
 ) -> Res<Option<u32>> {
-    let (kind, offset, _) = checked_view(buffer, view)?;
-    if from >= view.length {
-        return Ok(None);
-    }
-    let bytes = buffer.owned().ok_or_else(|| type_error(OOB))?;
-    if kind.elem_size() == 1 {
-        let Some(byte) = search_byte(kind, value) else {
-            return Ok(None);
-        };
-        let start = offset + from as usize;
-        let end = offset + view.length as usize;
-        return Ok(memchr(byte, &bytes[start..end]).map(|rel| from + rel as u32));
-    }
-    let size = kind.elem_size() as usize;
-    for index in from as usize..view.length as usize {
-        let start = offset + index * size;
-        let element = element_from_bits(kind, read_le(&bytes[start..start + size]));
-        if element_equal(element, value, same_value_zero) {
-            return Ok(Some(index as u32));
-        }
-    }
-    Ok(None)
+    data_view::search(buffer, view, value, from, same_value_zero)
 }
 
 fn reverse_search(
@@ -433,58 +461,7 @@ fn reverse_search(
     from: u32,
     same_value_zero: bool,
 ) -> Res<Option<u32>> {
-    let (kind, offset, _) = checked_view(buffer, view)?;
-    if view.length == 0 {
-        return Ok(None);
-    }
-    let last = from.min(view.length - 1);
-    let bytes = buffer.owned().ok_or_else(|| type_error(OOB))?;
-    if kind.elem_size() == 1 {
-        let Some(byte) = search_byte(kind, value) else {
-            return Ok(None);
-        };
-        let end = offset + last as usize + 1;
-        return Ok(memrchr(byte, &bytes[offset..end]).map(|rel| rel as u32));
-    }
-    let size = kind.elem_size() as usize;
-    for index in (0..=last as usize).rev() {
-        let start = offset + index * size;
-        let element = element_from_bits(kind, read_le(&bytes[start..start + size]));
-        if element_equal(element, value, same_value_zero) {
-            return Ok(Some(index as u32));
-        }
-    }
-    Ok(None)
-}
-
-fn search_byte(kind: TypedArrayKind, target: TypedElement) -> Option<u8> {
-    let TypedElement::Number(value) = target else {
-        return None;
-    };
-    match kind {
-        TypedArrayKind::Int8 if (-128.0..=127.0).contains(&value) && value.fract() == 0.0 => {
-            Some(value as i8 as u8)
-        }
-        TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped
-            if (0.0..=255.0).contains(&value) && value.fract() == 0.0 =>
-        {
-            Some(value as u8)
-        }
-        _ => None,
-    }
-}
-
-fn element_equal(left: TypedElement, right: TypedElement, same_value_zero: bool) -> bool {
-    match (left, right) {
-        (TypedElement::Number(a), TypedElement::Number(b)) => {
-            a == b || (same_value_zero && a.is_nan() && b.is_nan())
-        }
-        (TypedElement::BigInt(a), TypedElement::BigInt(b)) => a == b,
-        (TypedElement::BigUint(a), TypedElement::BigUint(b)) => a == b,
-        (TypedElement::BigInt(a), TypedElement::BigUint(b)) => a >= 0 && a as u64 == b,
-        (TypedElement::BigUint(a), TypedElement::BigInt(b)) => b >= 0 && a == b as u64,
-        _ => false,
-    }
+    data_view::reverse_search(buffer, view, value, from, same_value_zero)
 }
 
 /// Sorts elements ascending with `-0.0 < +0.0` and all `NaN` values last.
@@ -495,7 +472,16 @@ pub fn sort_numeric(buffer: &mut Buf, view: &View) -> Res<()> {
     if length < 2 {
         return Ok(());
     }
-    let owned = buffer.owned_mut().ok_or_else(|| type_error(OOB))?;
+    if !buffer.is_local() {
+        return Err(type_error(OOB));
+    }
+    if offset >= buffer.committed_len() {
+        return Ok(());
+    }
+    if !buffer.ensure_committed_local(offset + length * size) {
+        return Err(range_error("ArrayBuffer allocation failed"));
+    }
+    let owned = buffer.committed_mut().ok_or_else(|| type_error(OOB))?;
     let span = owned
         .get_mut(offset..offset + length * size)
         .ok_or_else(|| type_error(OOB))?;

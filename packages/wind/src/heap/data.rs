@@ -4,6 +4,8 @@
 
 //! Kind-specific payload structs owned by the heap's typed arenas.
 
+use core::sync::atomic::{AtomicU16, Ordering};
+
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
@@ -112,6 +114,11 @@ impl UpvalueCell {
     }
 }
 
+pub(crate) const LAZY_BUFFER_MIN: usize = 256 * 1024;
+pub(crate) const LAZY_COMMIT_STEP: usize = 256 * 1024;
+pub(crate) const LAZY_MISS_COMMIT: u16 = 1024;
+pub(crate) const MAX_ARRAY_BUFFER_BYTES: u32 = i32::MAX as u32;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 enum BufferKind {
@@ -119,35 +126,75 @@ enum BufferKind {
     Owned = 0,
     Host = 1,
     Detached = 2,
+    LazyZero = 3,
 }
 
 /// Backing storage of an ArrayBuffer with a 16-byte stride on wasm32.
 /// Hot TypedArray accesses borrow `bytes` at offset 0 without checking `kind`.
 #[repr(C, align(16))]
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct ArrayBufferData {
     pub(crate) bytes: Box<[u8]>,
-    host_len: u32,
+    logical_len: u32,
     kind: BufferKind,
+    lazy_misses: AtomicU16,
 }
 
 #[cfg(target_pointer_width = "32")]
 const _: () = assert!(core::mem::size_of::<ArrayBufferData>() == 16);
 
+impl Clone for ArrayBufferData {
+    fn clone(&self) -> Self {
+        Self {
+            bytes: self.bytes.clone(),
+            logical_len: self.logical_len,
+            kind: self.kind,
+            lazy_misses: AtomicU16::new(self.lazy_misses.load(Ordering::Relaxed)),
+        }
+    }
+}
+
 impl ArrayBufferData {
     pub fn new(bytes: Vec<u8>) -> Self {
         Self {
             bytes: bytes.into_boxed_slice(),
-            host_len: 0,
+            logical_len: 0,
             kind: BufferKind::Owned,
+            lazy_misses: AtomicU16::new(0),
         }
     }
 
     pub fn host(len: u32) -> Self {
         Self {
             bytes: Box::default(),
-            host_len: len,
+            logical_len: len,
             kind: BufferKind::Host,
+            lazy_misses: AtomicU16::new(0),
+        }
+    }
+
+    pub fn lazy_zero(len: u32) -> Self {
+        if len == 0 {
+            return Self::new(Vec::new());
+        }
+        Self {
+            bytes: Box::default(),
+            logical_len: len,
+            kind: BufferKind::LazyZero,
+            lazy_misses: AtomicU16::new(0),
+        }
+    }
+
+    pub fn lazy_zero_with_prefix(mut prefix: Vec<u8>, logical_len: u32) -> Self {
+        if prefix.len() >= logical_len as usize {
+            prefix.truncate(logical_len as usize);
+            return Self::new(prefix);
+        }
+        Self {
+            bytes: prefix.into_boxed_slice(),
+            logical_len,
+            kind: BufferKind::LazyZero,
+            lazy_misses: AtomicU16::new(0),
         }
     }
 
@@ -155,7 +202,7 @@ impl ArrayBufferData {
     pub fn len(&self) -> usize {
         match self.kind {
             BufferKind::Owned => self.bytes.len(),
-            BufferKind::Host => self.host_len as usize,
+            BufferKind::Host | BufferKind::LazyZero => self.logical_len as usize,
             BufferKind::Detached => 0,
         }
     }
@@ -170,6 +217,57 @@ impl ArrayBufferData {
     }
 
     #[inline(always)]
+    pub fn is_owned(&self) -> bool {
+        self.kind == BufferKind::Owned
+    }
+
+    #[inline(always)]
+    pub fn is_local(&self) -> bool {
+        matches!(self.kind, BufferKind::Owned | BufferKind::LazyZero)
+    }
+
+    #[inline(always)]
+    pub fn is_lazy(&self) -> bool {
+        self.kind == BufferKind::LazyZero
+    }
+
+    #[inline(always)]
+    pub fn lazy_logical_bytes(&self) -> u64 {
+        if self.kind == BufferKind::LazyZero {
+            u64::from(self.logical_len)
+        } else {
+            0
+        }
+    }
+
+    /// Advances the miss counter on fast miss paths and saturates at `LAZY_MISS_COMMIT`.
+    /// Returning `true` at 1,024 hands off once to the slow path, which resets and commits.
+    #[inline(always)]
+    pub fn bump_lazy_miss(&self) -> bool {
+        let next = self.lazy_misses.load(Ordering::Relaxed).saturating_add(1);
+        self.lazy_misses
+            .store(next.min(LAZY_MISS_COMMIT), Ordering::Relaxed);
+        next >= LAZY_MISS_COMMIT
+    }
+
+    /// Advances and resets the miss counter on slow paths, returning `true` at `LAZY_MISS_COMMIT`.
+    /// Covers fast-miss handoffs (already at 1,024) and direct slow accesses (`Float16`, `BigInt`).
+    #[inline(always)]
+    pub fn take_lazy_miss(&self) -> bool {
+        if self.kind != BufferKind::LazyZero {
+            return false;
+        }
+        let next = self.lazy_misses.load(Ordering::Relaxed).saturating_add(1);
+        if next >= LAZY_MISS_COMMIT {
+            self.lazy_misses.store(0, Ordering::Relaxed);
+            true
+        } else {
+            self.lazy_misses.store(next, Ordering::Relaxed);
+            false
+        }
+    }
+
+    #[inline(always)]
     pub fn owned(&self) -> Option<&[u8]> {
         (self.kind == BufferKind::Owned).then_some(&self.bytes)
     }
@@ -179,14 +277,191 @@ impl ArrayBufferData {
         (self.kind == BufferKind::Owned).then_some(&mut self.bytes)
     }
 
+    #[inline(always)]
+    pub fn committed(&self) -> Option<&[u8]> {
+        self.is_local().then_some(&self.bytes)
+    }
+
+    #[inline(always)]
+    pub fn committed_mut(&mut self) -> Option<&mut [u8]> {
+        self.is_local().then_some(&mut self.bytes)
+    }
+
+    #[inline(always)]
+    pub fn committed_len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    pub fn read_bytes(&self, start: usize, out: &mut [u8]) -> bool {
+        if !self.is_local() || start.checked_add(out.len()) > Some(self.len()) {
+            return false;
+        }
+        let take = self.bytes.len().saturating_sub(start).min(out.len());
+        if take > 0 {
+            out[..take].copy_from_slice(&self.bytes[start..start + take]);
+        }
+        out[take..].fill(0);
+        true
+    }
+
+    pub fn commit_plan(&self, need_end: usize) -> Option<(usize, usize, usize)> {
+        if self.kind != BufferKind::LazyZero
+            || need_end <= self.bytes.len()
+            || need_end > self.logical_len as usize
+        {
+            return None;
+        }
+        let old_len = self.bytes.len();
+        let logical = self.logical_len as usize;
+        let need_aligned = need_end.next_multiple_of(LAZY_COMMIT_STEP);
+        let mut target = if old_len == 0 {
+            need_aligned.min(logical)
+        } else {
+            let step = (old_len / 2).max(LAZY_COMMIT_STEP);
+            let grown = old_len
+                .saturating_add(step)
+                .next_multiple_of(LAZY_COMMIT_STEP);
+            grown.max(need_aligned).min(logical)
+        };
+        if logical.saturating_sub(target) < LAZY_COMMIT_STEP {
+            target = logical;
+        }
+        Some((self.bytes.as_ptr() as usize, old_len, target))
+    }
+
+    pub fn commit_to(&mut self, new_len: usize) -> bool {
+        if self.kind != BufferKind::LazyZero || new_len <= self.bytes.len() {
+            return true;
+        }
+        if new_len > self.logical_len as usize {
+            return false;
+        }
+        if self.bytes.is_empty() {
+            let Some(bytes) = crate::heap::try_alloc_zeroed_bytes(new_len) else {
+                return false;
+            };
+            self.bytes = bytes.into_boxed_slice();
+        } else {
+            let mut vec = core::mem::take(&mut self.bytes).into_vec();
+            if vec.try_reserve_exact(new_len - vec.len()).is_err() {
+                self.bytes = vec.into_boxed_slice();
+                return false;
+            }
+            vec.resize(new_len, 0);
+            self.bytes = vec.into_boxed_slice();
+        }
+        self.lazy_misses.store(0, Ordering::Relaxed);
+        if new_len == self.logical_len as usize {
+            self.kind = BufferKind::Owned;
+            self.logical_len = 0;
+        }
+        true
+    }
+
+    pub fn ensure_committed_local(&mut self, need_end: usize) -> bool {
+        if let Some((_, _, target)) = self.commit_plan(need_end) {
+            let min_end = need_end.next_multiple_of(8).min(self.len());
+            self.commit_to(target)
+                || (min_end != target && self.commit_to(min_end))
+                || (min_end > need_end && self.commit_to(need_end))
+        } else {
+            true
+        }
+    }
+
+    pub fn write_need_end(&self, start: usize, src: &[u8]) -> Option<usize> {
+        let end = start.checked_add(src.len())?;
+        if !self.is_local() || end > self.len() {
+            return None;
+        }
+        if end <= self.bytes.len() {
+            return Some(0);
+        }
+        let tail_offset = self.bytes.len().saturating_sub(start);
+        let need = src[tail_offset..]
+            .iter()
+            .rposition(|&b| b != 0)
+            .map_or(0, |i| start + tail_offset + i + 1);
+        Some(need)
+    }
+
+    pub fn write_into_committed(&mut self, start: usize, src: &[u8]) {
+        let copy_len = src.len().min(self.bytes.len().saturating_sub(start));
+        if copy_len > 0 {
+            self.bytes[start..start + copy_len].copy_from_slice(&src[..copy_len]);
+        }
+    }
+
+    pub fn copy_within_need_end(&self, src: usize, dst: usize, len: usize) -> Option<usize> {
+        if !self.is_local()
+            || src.checked_add(len) > Some(self.len())
+            || dst.checked_add(len) > Some(self.len())
+        {
+            return None;
+        }
+        if src >= self.bytes.len() {
+            return Some(0);
+        }
+        let active = (self.bytes.len() - src).min(len);
+        let need = dst + active;
+        Some(if need > self.bytes.len() { need } else { 0 })
+    }
+
+    pub fn copy_within_committed(&mut self, src: usize, dst: usize, len: usize) {
+        if src >= self.bytes.len() {
+            let end = (dst + len).min(self.bytes.len());
+            if dst < self.bytes.len() {
+                self.bytes[dst..end].fill(0);
+            }
+            return;
+        }
+        let active = (self.bytes.len() - src).min(len);
+        self.bytes.copy_within(src..src + active, dst);
+        let zero_start = (dst + active).min(self.bytes.len());
+        let zero_end = (dst + len).min(self.bytes.len());
+        if zero_start < zero_end {
+            self.bytes[zero_start..zero_end].fill(0);
+        }
+    }
+
     /// Resizes owned storage in place, zero-filling growth and preserving bytes on OOM.
     /// Only resizable and growable ArrayBuffers reach this cold path.
     pub fn resize_owned(&mut self, new_len: usize) -> bool {
-        if self.kind != BufferKind::Owned {
+        if !self.is_local() || new_len > MAX_ARRAY_BUFFER_BYTES as usize {
             return false;
         }
+        if self.kind == BufferKind::LazyZero {
+            if new_len == 0 {
+                self.bytes = Box::default();
+                self.logical_len = 0;
+                self.kind = BufferKind::Owned;
+                self.lazy_misses.store(0, Ordering::Relaxed);
+                return true;
+            }
+            if new_len <= self.bytes.len() {
+                let mut vec = core::mem::take(&mut self.bytes).into_vec();
+                vec.truncate(new_len);
+                self.bytes = vec.into_boxed_slice();
+                self.logical_len = 0;
+                self.kind = BufferKind::Owned;
+                self.lazy_misses.store(0, Ordering::Relaxed);
+                return true;
+            }
+            if new_len >= LAZY_BUFFER_MIN {
+                self.logical_len = new_len as u32;
+                return true;
+            }
+            self.logical_len = new_len as u32;
+            return self.commit_to(new_len);
+        }
+        let current = self.bytes.len();
+        if new_len > current && new_len >= LAZY_BUFFER_MIN && new_len - current >= LAZY_BUFFER_MIN {
+            self.logical_len = new_len as u32;
+            self.kind = BufferKind::LazyZero;
+            self.lazy_misses.store(0, Ordering::Relaxed);
+            return true;
+        }
         let mut vec = core::mem::take(&mut self.bytes).into_vec();
-        let current = vec.len();
         if new_len > current && vec.try_reserve_exact(new_len - current).is_err() {
             self.bytes = vec.into_boxed_slice();
             return false;
@@ -198,10 +473,10 @@ impl ArrayBufferData {
 
     pub fn set_host_len(&mut self, len: u32) -> bool {
         if self.kind == BufferKind::Host {
-            if self.host_len == len {
+            if self.logical_len == len {
                 return false;
             }
-            self.host_len = len;
+            self.logical_len = len;
             return true;
         }
         false
@@ -209,8 +484,9 @@ impl ArrayBufferData {
 
     pub fn detach(&mut self) {
         self.bytes = Box::default();
-        self.host_len = 0;
+        self.logical_len = 0;
         self.kind = BufferKind::Detached;
+        self.lazy_misses.store(0, Ordering::Relaxed);
     }
 }
 

@@ -374,7 +374,7 @@ fn make_typed_array_with(
         vm.root_temp(Value::from_object(proto));
         with_roots(vm, |vm| {
             let ab_proto = vm.intrinsics.array_buffer_proto;
-            let buf = alloc_buffer(vm, byte_len, byte_len, false, false, false, ab_proto)?;
+            let buf = alloc_buffer(vm, host, byte_len, byte_len, false, false, false, ab_proto)?;
             vm.root_temp(Value::from_object(buf));
             let view = alloc_view(vm, buf, 0, len, kind.code(), Some(proto));
             Ok(Value::from_object(view))

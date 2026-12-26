@@ -117,7 +117,10 @@ fn dv_f64_slow(
         let Some(mut data) = vm.heap.array_buffers.get_raw_mut_same_bytes(payload) else {
             return Value::EMPTY;
         };
-        let Some(slot) = data.owned_mut().and_then(|bytes| bytes.get_mut(at..end)) else {
+        let Some(slot) = data
+            .committed_mut()
+            .and_then(|bytes| bytes.get_mut(at..end))
+        else {
             return Value::EMPTY;
         };
         slot.copy_from_slice(&bytes);
@@ -128,7 +131,7 @@ fn dv_f64_slow(
         return Value::EMPTY;
     };
     let Some(bytes) = data
-        .owned()
+        .committed()
         .and_then(|bytes| bytes.get(at..end))
         .and_then(|bytes| bytes.try_into().ok())
     else {
@@ -172,11 +175,14 @@ pub(super) fn dv_get_f64(
     if end > length {
         return Value::EMPTY;
     }
-    let Some(bytes) = vm
-        .heap
-        .array_buffers
-        .bytes_raw(data_slot)
-        .and_then(|bytes| bytes.get(offset..end))
+    let Some(bytes) = vm.heap.array_buffers.bytes_raw(data_slot) else {
+        return Value::EMPTY;
+    };
+    if offset >= bytes.len() && vm.heap.array_buffers.lazy_miss_ok(data_slot) {
+        return Value::ZERO;
+    }
+    let Some(bytes) = bytes
+        .get(offset..end)
         .and_then(|bytes| bytes.try_into().ok())
     else {
         return Value::EMPTY;
@@ -226,6 +232,14 @@ pub(super) fn dv_set_f64(
         return Value::EMPTY;
     }
     let raw = value.to_bits();
+    let committed = vm
+        .heap
+        .array_buffers
+        .bytes_raw(data_slot)
+        .map_or(0, |bytes| bytes.len());
+    if offset >= committed && raw == 0 && vm.heap.array_buffers.lazy_miss_ok(data_slot) {
+        return Value::UNDEFINED;
+    }
     let bytes = if little {
         raw.to_le_bytes()
     } else {
@@ -304,12 +318,13 @@ pub(super) fn dv_get_small(
     if end > length {
         return Value::EMPTY;
     }
-    let Some(slice) = vm
-        .heap
-        .array_buffers
-        .bytes_raw(data_slot)
-        .and_then(|bytes| bytes.get(offset..end))
-    else {
+    let Some(bytes) = vm.heap.array_buffers.bytes_raw(data_slot) else {
+        return Value::EMPTY;
+    };
+    if offset >= bytes.len() && vm.heap.array_buffers.lazy_miss_ok(data_slot) {
+        return Value::ZERO;
+    }
+    let Some(slice) = bytes.get(offset..end) else {
         return Value::EMPTY;
     };
     match kind {
@@ -417,6 +432,19 @@ pub(super) fn dv_set_small(
     };
     if end > length {
         return Value::EMPTY;
+    }
+    let zero = match kind {
+        DV_W8 => bits as u8 == 0,
+        DV_W16 => bits as u16 == 0,
+        _ => bits == 0,
+    };
+    let committed = vm
+        .heap
+        .array_buffers
+        .bytes_raw(data_slot)
+        .map_or(0, |bytes| bytes.len());
+    if offset >= committed && zero && vm.heap.array_buffers.lazy_miss_ok(data_slot) {
+        return Value::UNDEFINED;
     }
     let Some(slot) = vm
         .heap

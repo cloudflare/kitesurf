@@ -302,10 +302,20 @@ pub fn view_parts(vm: &Vm, id: ObjectId) -> Option<ViewParts> {
     })
 }
 
-/// Returns a copy of the owned bytes of an internal ArrayBuffer.
+/// Returns a full copy of an internal ArrayBuffer, zero-filling uncommitted lazy tail.
+/// Committed bytes are copied directly and the rest stays zero without extra work.
 pub fn buffer_bytes(vm: &Vm, id: ObjectId) -> Option<Vec<u8>> {
     let data = buffer_ref(vm, id).ok()?;
-    Some(data.owned()?.to_vec())
+    let committed = data.committed()?;
+    let mut out = crate::heap::try_alloc_zeroed_bytes(data.len())?;
+    out[..committed.len()].copy_from_slice(committed);
+    Some(out)
+}
+
+/// Returns the committed prefix of an internal ArrayBuffer without copying.
+/// Host exports copy only this prefix into an already zeroed V8 buffer.
+pub fn buffer_committed_bytes(vm: &Vm, id: ObjectId) -> Option<&[u8]> {
+    buffer_ref(vm, id).ok()?.committed()
 }
 
 /// Returns whether an external view tracks buffer length changes.

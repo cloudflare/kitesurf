@@ -867,8 +867,8 @@ fn wind_buffer_info_to_v8(
         let args = intrinsics.args(&[JsValue::from_f64(0.0)])?;
         return intrinsics.construct(&intrinsics.ab_ctor, &args).ok();
     }
-    let bytes = wind_buffer::buffer_bytes(vm, id)?;
-    let byte_len = u32::try_from(bytes.len()).ok()?;
+    let prefix_len = wind_buffer::buffer_committed_bytes(vm, id)?.len();
+    let byte_len = info.len;
     let (ctor, use_options) = if info.shared {
         (intrinsics.sab_ctor.as_ref()?.clone(), info.growable)
     } else {
@@ -882,15 +882,16 @@ fn wind_buffer_info_to_v8(
         let args = intrinsics.args(&[JsValue::from_f64(f64::from(byte_len))])?;
         intrinsics.construct(&ctor, &args).ok()?
     };
-    if !bytes.is_empty() {
+    if prefix_len > 0 {
         let u8_ctor = intrinsics.typed_ctors[1].as_ref()?;
         let view_args = intrinsics.args(&[
             buffer_js.clone(),
             JsValue::from_f64(0.0),
-            JsValue::from_f64(f64::from(byte_len)),
+            JsValue::from_f64(prefix_len as f64),
         ])?;
         let view = intrinsics.construct(u8_ctor, &view_args).ok()?;
-        if !copy_rust_to_view(intrinsics, &bytes, &view) {
+        let prefix = wind_buffer::buffer_committed_bytes(vm, id)?;
+        if !copy_rust_to_view(intrinsics, prefix, &view) {
             return None;
         }
     }

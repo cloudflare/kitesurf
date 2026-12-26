@@ -5,16 +5,18 @@
 //! Copies bytes in and out of a buffer, whose bytes are in the heap or belong to the host.
 
 use crate::builtins::typed_array_ops::{
-    TypedArrayKind as Kind, TypedElement, element_from_bits, element_to_bits, read_le, write_le,
+    TypedArrayKind as Kind, TypedElement, element_from_bits, element_to_bits, read_le,
+    write_element_bytes, write_le,
 };
 use crate::builtins::{R, with_roots};
+use crate::heap::ArrayBufferData;
 use crate::host::HostHooks;
 use crate::value::{ObjectId, Value};
 use crate::vm::Vm;
 
 use super::view::{
-    ResolvedView, alloc_buffer_parts, alloc_view, buffer_mut, buffer_ref, external_buffer_handle,
-    re, te,
+    ResolvedView, alloc_buffer_parts, alloc_view, buffer_is_immutable, buffer_mut, buffer_ref,
+    external_buffer_handle, re, te,
 };
 
 type HostRef<'a> = &'a mut dyn HostHooks<Vm>;
@@ -40,10 +42,19 @@ pub(super) fn copy_bytes(
         return Ok(out);
     }
     let data = buffer_ref(vm, buffer)?;
-    let bytes = data.owned().ok_or_else(|| te(OUT_OF_BOUNDS))?;
+    if !data.is_local() {
+        return Err(te(OUT_OF_BOUNDS));
+    }
     let end = start.checked_add(len).ok_or_else(|| te(OUT_OF_BOUNDS))?;
-    let slice = bytes.get(start..end).ok_or_else(|| te(OUT_OF_BOUNDS))?;
-    out.extend_from_slice(slice);
+    if end > data.len() {
+        return Err(te(OUT_OF_BOUNDS));
+    }
+    let take = data.committed_len().saturating_sub(start).min(len);
+    if take > 0 {
+        let committed = data.committed().ok_or_else(|| te(OUT_OF_BOUNDS))?;
+        out.extend_from_slice(&committed[start..start + take]);
+    }
+    out.resize(len, 0);
     Ok(out)
 }
 
@@ -54,6 +65,9 @@ pub(super) fn store_bytes(
     start: usize,
     bytes: &[u8],
 ) -> R<()> {
+    if buffer_is_immutable(vm, buffer) {
+        return Err(te("immutable ArrayBuffer"));
+    }
     if let Some(handle) = external_buffer_handle(vm, buffer) {
         let offset = u32::try_from(start).map_err(|_| te(OUT_OF_BOUNDS))?;
         if !host.host_buffer_write(vm, handle, offset, bytes) {
@@ -61,14 +75,13 @@ pub(super) fn store_bytes(
         }
         return Ok(());
     }
-    let mut data = buffer_mut(vm, buffer)?;
-    let owned = data.owned_mut().ok_or_else(|| te(OUT_OF_BOUNDS))?;
-    let end = start
-        .checked_add(bytes.len())
-        .ok_or_else(|| te(OUT_OF_BOUNDS))?;
-    let target = owned.get_mut(start..end).ok_or_else(|| te(OUT_OF_BOUNDS))?;
-    target.copy_from_slice(bytes);
-    Ok(())
+    buffer_ref(vm, buffer)?;
+    let slot = vm.heap.header(buffer).payload as u32;
+    match vm.heap.write_array_buffer_bytes(slot, start, bytes) {
+        Some(true) => Ok(()),
+        Some(false) => Err(re("ArrayBuffer allocation failed")),
+        None => Err(te(OUT_OF_BOUNDS)),
+    }
 }
 
 /// Copies the elements of a view, converted to `kind`, as the bytes of a view of that kind.
@@ -109,6 +122,46 @@ pub(super) fn copy_between(
     len: usize,
 ) -> R<()> {
     const CHUNK: usize = 8 * 1024;
+    if from != to
+        && external_buffer_handle(vm, from).is_none()
+        && external_buffer_handle(vm, to).is_none()
+    {
+        if len > 0 && buffer_is_immutable(vm, to) {
+            return Err(te("immutable ArrayBuffer"));
+        }
+        let active = {
+            let src = buffer_ref(vm, from)?;
+            let dst = buffer_ref(vm, to)?;
+            if !src.is_local() || !dst.is_local() {
+                return Err(te(OUT_OF_BOUNDS));
+            }
+            let from_end = from_start
+                .checked_add(len)
+                .ok_or_else(|| te(OUT_OF_BOUNDS))?;
+            let to_end = to_start.checked_add(len).ok_or_else(|| te(OUT_OF_BOUNDS))?;
+            if from_end > src.len() || to_end > dst.len() {
+                return Err(te(OUT_OF_BOUNDS));
+            }
+            src.committed_len().saturating_sub(from_start).min(len)
+        };
+        let mut offset = 0;
+        while offset < active {
+            let step = (active - offset).min(CHUNK);
+            let bytes = copy_bytes(vm, host, from, from_start + offset, step)?;
+            store_bytes(vm, host, to, to_start + offset, &bytes)?;
+            offset += step;
+        }
+        let to_committed = buffer_ref(vm, to)?.committed_len();
+        let zero_start = to_start + active;
+        let zero_end = (to_start + len).min(to_committed);
+        if zero_start < zero_end {
+            let mut data = buffer_mut(vm, to)?;
+            if let Some(bytes) = data.committed_mut() {
+                bytes[zero_start..zero_end].fill(0);
+            }
+        }
+        return Ok(());
+    }
     let backward = from == to && to_start > from_start;
     if backward {
         let mut remaining = len;
@@ -129,6 +182,97 @@ pub(super) fn copy_between(
         offset += step;
     }
     Ok(())
+}
+
+/// Reads one element from a local buffer and counts misses past the committed prefix.
+/// Promotion after enough misses moves sweeps to the fast path while OOM still yields zero.
+pub(crate) fn read_typed_element_local(
+    vm: &mut Vm,
+    slot: u32,
+    view: &crate::heap::TypedArrayData,
+    index: u32,
+) -> Option<TypedElement> {
+    let (element, end, committed) = {
+        let data = vm.heap.array_buffers.get_raw(slot)?;
+        let element = crate::builtins::typed_array_ops::get_elem(data, view, index).ok()??;
+        let end = Kind::from_code(view.kind).map(|kind| {
+            view.byte_offset as usize + (index as usize + 1) * kind.elem_size() as usize
+        });
+        (element, end, data.committed_len())
+    };
+    if let Some(end) = end
+        && end > committed
+    {
+        let _ = vm.heap.note_lazy_miss(slot, end);
+    }
+    Some(element)
+}
+
+/// Writes one element to a local buffer, committing on nonzero bytes and promoting zero sweeps.
+/// Zero misses count toward the threshold without throwing on OOM.
+pub(crate) fn write_typed_element_local(
+    vm: &mut Vm,
+    slot: u32,
+    view: &crate::heap::TypedArrayData,
+    index: u32,
+    element: TypedElement,
+) -> R<()> {
+    let size = Kind::from_code(view.kind)
+        .map(|kind| kind.elem_size() as usize)
+        .ok_or_else(|| te(OUT_OF_BOUNDS))?;
+    let mut raw = [0u8; 8];
+    if !write_element_bytes(view.kind, element, &mut raw[..size]) {
+        return Err(te("typed array element type mismatch"));
+    }
+    let start = view.byte_offset as usize + index as usize * size;
+    match vm
+        .heap
+        .write_array_buffer_element(slot, start, &raw[..size])
+    {
+        Some(false) => Err(re("ArrayBuffer allocation failed")),
+        Some(true) => Ok(()),
+        None => Err(te(OUT_OF_BOUNDS)),
+    }
+}
+
+pub(super) fn reserve_lazy_budget(
+    vm: &mut Vm,
+    host: HostRef<'_>,
+    delta: u64,
+    root: Option<ObjectId>,
+    shared: bool,
+) -> R<()> {
+    if delta > 0 && !vm.heap.array_buffers.can_add_lazy(delta) {
+        with_roots(vm, |vm| {
+            if let Some(root) = root {
+                vm.root_temp(Value::from_object(root));
+            }
+            vm.collect_garbage(host);
+            Ok(())
+        })?;
+        if !vm.heap.array_buffers.can_add_lazy(delta) {
+            return Err(re(if shared {
+                "SharedArrayBuffer allocation failed"
+            } else {
+                "Array buffer allocation failed"
+            }));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn alloc_lazy_buffer_slot(
+    vm: &mut Vm,
+    host: HostRef<'_>,
+    len: u32,
+    shared: bool,
+    proto: Option<ObjectId>,
+) -> R<u32> {
+    reserve_lazy_budget(vm, host, u64::from(len), proto, shared)?;
+    Ok(vm
+        .heap
+        .array_buffers
+        .alloc_raw(ArrayBufferData::lazy_zero(len)))
 }
 
 pub(super) fn load_element(
@@ -178,3 +322,7 @@ pub(super) fn alloc_ta_from_bytes(
 #[cfg(test)]
 #[path = "harden_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "lazy_tests.rs"]
+mod lazy_tests;

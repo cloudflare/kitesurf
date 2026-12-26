@@ -386,6 +386,24 @@ pub(super) fn ta_set(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]
             return Err(re("source is too large"));
         }
         let offset = offset_int as u32;
+        if src_parts.kind == target.kind {
+            let size = target.kind.elem_size() as usize;
+            let byte_len = (source_len as usize)
+                .checked_mul(size)
+                .ok_or_else(|| re("source is too large"))?;
+            let src_start = src_parts.view.byte_offset as usize;
+            let dst_start = target.view.byte_offset as usize + offset as usize * size;
+            super::bytes::copy_between(
+                vm,
+                host,
+                src_parts.buf,
+                src_start,
+                target.buf,
+                dst_start,
+                byte_len,
+            )?;
+            return Ok(Value::UNDEFINED);
+        }
         let start = target.view.byte_offset + offset * target.kind.elem_size();
         let bytes = copy_view_as(vm, host, &src_parts, target.kind)?;
         store_bytes(vm, host, target.buf, start as usize, &bytes)?;
@@ -485,8 +503,32 @@ pub(super) fn ta_copyin(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Val
                 .min(view_len - target);
             if count > 0 {
                 vm.charge_work(u64::from(count))?;
-                let mut data = buffer_mut(vm, current.buf)?;
-                typed_array_ops::copy_within(&mut data, &current.view, start, target, count)?;
+                let (kind, offset) = {
+                    let data = buffer_ref(vm, current.buf)?;
+                    let (kind, offset, _) = typed_array_ops::checked_view(data, &current.view)?;
+                    (kind, offset)
+                };
+                let from_end = start
+                    .checked_add(count)
+                    .ok_or_else(|| re("copyWithin overflow"))?;
+                let to_end = target
+                    .checked_add(count)
+                    .ok_or_else(|| re("copyWithin overflow"))?;
+                if from_end > current.view.length || to_end > current.view.length {
+                    return Err(re("copyWithin range is out of bounds"));
+                }
+                let size = kind.elem_size() as usize;
+                let source = offset + start as usize * size;
+                let dst = offset + target as usize * size;
+                let bytes = count as usize * size;
+                let need = buffer_ref(vm, current.buf)?
+                    .copy_within_need_end(source, dst, bytes)
+                    .ok_or_else(|| te("TypedArray view is out of bounds"))?;
+                let slot = vm.heap.header(current.buf).payload as u32;
+                if need > 0 && !vm.heap.commit_array_buffer(slot, need) {
+                    return Err(re("ArrayBuffer allocation failed"));
+                }
+                buffer_mut(vm, current.buf)?.copy_within_committed(source, dst, bytes);
             }
         }
     }
@@ -532,6 +574,15 @@ fn sort_typed(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<
         return Err(te("immutable ArrayBuffer"));
     }
     if comparator.is_undefined() {
+        let offset = parts.view.byte_offset as usize;
+        let committed = buffer_ref(vm, parts.buf)?.committed_len();
+        if offset < committed {
+            let byte_end = offset + parts.view.length as usize * parts.kind.elem_size() as usize;
+            let slot = vm.heap.header(parts.buf).payload as u32;
+            if !vm.heap.commit_array_buffer(slot, byte_end) {
+                return Err(re("ArrayBuffer allocation failed"));
+            }
+        }
         typed_array_ops::sort_numeric(&mut *buffer_mut(vm, parts.buf)?, &parts.view)?;
         return Ok(this);
     }

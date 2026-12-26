@@ -7,7 +7,7 @@
 pub mod view;
 
 mod buffer;
-mod bytes;
+pub(crate) mod bytes;
 mod construct;
 mod external;
 mod methods;

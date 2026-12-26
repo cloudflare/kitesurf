@@ -43,10 +43,10 @@ pub(crate) const AB_SHARED: u16 = 1 << 9;
 pub(crate) const AB_GROWABLE: u16 = 1 << 10;
 pub(crate) const VIEW_TRACKING: u16 = 1 << 11;
 pub(crate) const VIEW_OOB: u16 = 1 << 12;
-const AB_IMMUTABLE: u16 = 1 << 13;
+pub(super) const AB_IMMUTABLE: u16 = 1 << 13;
 
 pub use super::external::*;
-use super::bytes::{alloc_ta_from_bytes, copy_bytes, load_element, store_bytes};
+use super::bytes::{alloc_ta_from_bytes, copy_bytes, load_element};
 pub(super) use super::external::{external_buffer_call, external_typed_call};
 pub(crate) use super::external::{external_atomic_read, external_atomic_write, sync_view_buffer};
 
@@ -95,7 +95,7 @@ pub(crate) fn buffer_ref(vm: &Vm, id: ObjectId) -> R<&ArrayBufferData> {
 pub(crate) fn buffer_mut(
     vm: &mut Vm,
     id: ObjectId,
-) -> R<crate::heap::ArenaMut<'_, ArrayBufferData>> {
+) -> R<impl core::ops::DerefMut<Target = ArrayBufferData> + '_> {
     if vm.heap.kind_of(id) != ObjectKind::ArrayBuffer {
         return Err(te("receiver has no ArrayBuffer data"));
     }
@@ -166,8 +166,10 @@ pub(super) fn alloc_immutable_buffer_parts(
 }
 /// Allocates a zero-filled ArrayBuffer object via fallible zeroed allocation so fresh Wasm
 /// pages skip redundant clearing while OOM still throws a JavaScript `RangeError`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn alloc_buffer(
     vm: &mut Vm,
+    host: HostRef<'_>,
     len: u32,
     max: u32,
     resizable: bool,
@@ -175,6 +177,18 @@ pub(super) fn alloc_buffer(
     growable: bool,
     proto: Option<ObjectId>,
 ) -> R<ObjectId> {
+    if len > crate::heap::data::MAX_ARRAY_BUFFER_BYTES {
+        return Err(re("ArrayBuffer allocation failed"));
+    }
+    if (len as usize) >= crate::heap::data::LAZY_BUFFER_MIN {
+        let raw = super::bytes::alloc_lazy_buffer_slot(vm, host, len, shared, proto)?;
+        return Ok(alloc_buffer_header(
+            vm, raw, max, resizable, shared, growable, proto,
+        ));
+    }
+    if (len as usize) >= 128 * 1024 {
+        vm.heap.ensure_room_below(len as usize);
+    }
     let bytes = crate::heap::try_alloc_zeroed_bytes(len as usize)
         .ok_or_else(|| re("ArrayBuffer allocation failed"))?;
     debug_assert!(bytes.iter().all(|&byte| byte == 0));
@@ -193,7 +207,6 @@ pub(super) fn alloc_view(
 ) -> ObjectId {
     alloc_view_flags(vm, buf, byte_offset, length, kind, proto, 0)
 }
-
 /// Packs the arena slot in the low 32 bits and `(data << 4) | tag` in the high 32 bits for
 /// fixed, mutable, zero-offset full-buffer local views so hot accesses need one bounds check.
 pub(crate) fn pack_typed_payload(
@@ -267,7 +280,6 @@ pub(super) fn alloc_view_flags(
     super::external::register_buffer_view(vm, buf, view);
     view
 }
-
 /// Allocates a length-tracking TypedArray view over a resizable buffer.
 #[cfg(test)]
 pub(super) fn alloc_view_tracked(
@@ -280,7 +292,6 @@ pub(super) fn alloc_view_tracked(
 ) -> ObjectId {
     alloc_view_flags(vm, buf, byte_offset, length, kind, proto, VIEW_TRACKING)
 }
-
 /// Updates `view.length` and bounds flags for every view of `buf`.
 pub(super) fn sync_buffer_views(vm: &mut Vm, buf: ObjectId) {
     super::external::sync_buffer_views(vm, buf);
@@ -345,7 +356,6 @@ pub(crate) fn resolve_ta(vm: &Vm, this: Value) -> R<ResolvedView> {
         tracking: flags & VIEW_TRACKING != 0,
     })
 }
-
 pub(super) fn super_proto_for(vm: &Vm, this: Value, base_proto: ObjectId) -> Option<ObjectId> {
     let id = this.as_object()?;
     let header = vm.heap.header(id);
@@ -365,7 +375,6 @@ pub(super) fn super_proto_for(vm: &Vm, this: Value, base_proto: ObjectId) -> Opt
     }
     None
 }
-
 pub(super) fn ctor_or_super_proto(
     vm: &mut Vm,
     host: HostRef<'_>,
@@ -864,7 +873,7 @@ pub(super) fn ta_slice(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Valu
             current.buf == result_parts.buf && src_start < dst_start && dst_start < src_end;
         if copies_forward {
             let mut data = buffer_mut(vm, result_parts.buf)?;
-            if let Some(bytes) = data.owned_mut()
+            if let Some(bytes) = data.committed_mut()
                 && src_end <= bytes.len()
                 && dst_start + byte_len <= bytes.len()
             {
@@ -874,8 +883,15 @@ pub(super) fn ta_slice(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Valu
                 return Ok(result);
             }
         } else {
-            let bytes = copy_bytes(vm, host, current.buf, src_start, byte_len)?;
-            store_bytes(vm, host, result_parts.buf, dst_start, &bytes)?;
+            super::bytes::copy_between(
+                vm,
+                host,
+                current.buf,
+                src_start,
+                result_parts.buf,
+                dst_start,
+                byte_len,
+            )?;
             return Ok(result);
         }
     }
@@ -916,6 +932,19 @@ pub(super) fn ta_fill(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value
         return Ok(this);
     }
     vm.charge_work(u64::from(end - start))?;
+    let (kind, offset) = {
+        let data = buffer_ref(vm, current.buf)?;
+        let (kind, offset, _) = ops::checked_view(data, &current.view)?;
+        (kind, offset)
+    };
+    let raw = ops::element_to_bits(kind, element)?;
+    if raw != 0 {
+        let byte_end = offset + end as usize * kind.elem_size() as usize;
+        let slot = vm.heap.header(current.buf).payload as u32;
+        if !vm.heap.commit_array_buffer(slot, byte_end) {
+            return Err(re("ArrayBuffer allocation failed"));
+        }
+    }
     let mut data = buffer_mut(vm, current.buf)?;
     ops::fill(&mut data, &current.view, start, end, element)?;
     Ok(this)
@@ -924,6 +953,15 @@ pub(super) fn ta_fill(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value
 pub(super) fn ta_reverse(vm: &mut Vm, _: HostRef<'_>, this: Value, _: &[Value]) -> R<Value> {
     let parts = ta_checked_write(vm, this)?;
     vm.charge_work(u64::from(parts.view.length))?;
+    let offset = parts.view.byte_offset as usize;
+    let committed = buffer_ref(vm, parts.buf)?.committed_len();
+    if offset < committed {
+        let byte_end = offset + parts.view.length as usize * parts.kind.elem_size() as usize;
+        let slot = vm.heap.header(parts.buf).payload as u32;
+        if !vm.heap.commit_array_buffer(slot, byte_end) {
+            return Err(re("ArrayBuffer allocation failed"));
+        }
+    }
     ops::reverse(&mut *buffer_mut(vm, parts.buf)?, &parts.view)?;
     Ok(this)
 }

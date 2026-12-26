@@ -5,9 +5,9 @@
 //! One-based slot arena for `ArrayBufferData` whose free entries hold empty slices.
 //! Hot TypedArray accesses borrow bytes directly without checking an `Option` discriminant.
 
-use super::arena::{ArenaMut, ArenaMutFixed, BufferBytes, UNNOTICED_BYTES};
+use super::arena::{ArenaMutFixed, BufferBytes, UNNOTICED_BYTES};
 use super::bits::BitSet;
-use super::data::ArrayBufferData;
+use super::data::{ArrayBufferData, TypedArrayData};
 use super::trim::MIN_TRIM_BYTES;
 
 /// Non-`Option` storage for `ArrayBufferData` slots with separate occupancy tracking.
@@ -18,8 +18,64 @@ pub(crate) struct BufferArena {
     occupied: BitSet,
     free: Vec<u32>,
     bytes: usize,
+    lazy_logical_bytes: u64,
     notice_at: usize,
     needed: usize,
+}
+
+pub(crate) const MAX_LIVE_LAZY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+pub struct BufferMut<'a> {
+    slot: &'a mut ArrayBufferData,
+    bytes: &'a mut usize,
+    lazy_bytes: &'a mut u64,
+    before_bytes: usize,
+    before_lazy: u64,
+}
+
+impl<'a> BufferMut<'a> {
+    #[inline(always)]
+    fn new(slot: &'a mut ArrayBufferData, bytes: &'a mut usize, lazy_bytes: &'a mut u64) -> Self {
+        let before_bytes = slot.buffer_bytes();
+        let before_lazy = slot.lazy_logical_bytes();
+        Self {
+            slot,
+            bytes,
+            lazy_bytes,
+            before_bytes,
+            before_lazy,
+        }
+    }
+}
+
+impl core::ops::Deref for BufferMut<'_> {
+    type Target = ArrayBufferData;
+
+    #[inline(always)]
+    fn deref(&self) -> &ArrayBufferData {
+        self.slot
+    }
+}
+
+impl core::ops::DerefMut for BufferMut<'_> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut ArrayBufferData {
+        self.slot
+    }
+}
+
+impl Drop for BufferMut<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        let after_bytes = self.slot.buffer_bytes();
+        if after_bytes != self.before_bytes {
+            *self.bytes = self.bytes.saturating_sub(self.before_bytes) + after_bytes;
+        }
+        let after_lazy = self.slot.lazy_logical_bytes();
+        if after_lazy != self.before_lazy {
+            *self.lazy_bytes = self.lazy_bytes.saturating_sub(self.before_lazy) + after_lazy;
+        }
+    }
 }
 
 impl Clone for BufferArena {
@@ -31,10 +87,12 @@ impl Clone for BufferArena {
             occupied: self.occupied.clone(),
             free: self.free.clone(),
             bytes: 0,
+            lazy_logical_bytes: 0,
             notice_at: 0,
             needed: 0,
         };
         copy.bytes = copy.recompute_bytes() + copy.live_len() * Self::SLOT_BYTES;
+        copy.lazy_logical_bytes = copy.recompute_lazy_logical_bytes();
         copy
     }
 }
@@ -54,6 +112,7 @@ impl BufferArena {
             occupied: BitSet::with_len(1),
             free: Vec::new(),
             bytes: 0,
+            lazy_logical_bytes: 0,
             notice_at: 0,
             needed: 0,
         }
@@ -68,6 +127,7 @@ impl BufferArena {
             occupied: BitSet::default(),
             free: Vec::new(),
             bytes: 0,
+            lazy_logical_bytes: 0,
             notice_at: 0,
             needed: 0,
         }
@@ -76,6 +136,7 @@ impl BufferArena {
     #[inline(always)]
     pub fn alloc_raw(&mut self, value: ArrayBufferData) -> u32 {
         self.bytes += value.buffer_bytes() + Self::SLOT_BYTES;
+        self.lazy_logical_bytes += value.lazy_logical_bytes();
         if let Some(raw) = self.free.pop()
             && let Some(slot) = self.slots.get_mut(raw as usize)
         {
@@ -112,6 +173,133 @@ impl BufferArena {
             .map(|slot| &mut *slot.bytes)
     }
 
+    #[inline(always)]
+    pub(crate) fn full_bytes_raw(&self, raw: u32) -> Option<&[u8]> {
+        self.slots
+            .get(raw as usize)
+            .and_then(ArrayBufferData::owned)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn get_miss_raw(&self, fast: u32, index: u32) -> crate::value::Value {
+        let Some(buf) = self.slots.get((fast >> 4) as usize) else {
+            return crate::value::Value::EMPTY;
+        };
+        if buf.is_owned() {
+            return crate::value::Value::UNDEFINED;
+        }
+        if !buf.is_lazy() {
+            return crate::value::Value::EMPTY;
+        }
+        let shift = elem_shift((fast & 0xF) as u8);
+        if index >= (buf.len() as u32 >> shift) {
+            return crate::value::Value::UNDEFINED;
+        }
+        if ((index as usize) << shift) < buf.committed_len() || buf.bump_lazy_miss() {
+            return crate::value::Value::EMPTY;
+        }
+        crate::value::Value::ZERO
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn set_miss_raw(&self, fast: u32, index: u32, value: crate::value::Value) -> bool {
+        let Some(buf) = self.slots.get((fast >> 4) as usize) else {
+            return false;
+        };
+        if buf.is_owned() {
+            return true;
+        }
+        if !buf.is_lazy() {
+            return false;
+        }
+        let kind = (fast & 0xF) as u8;
+        let shift = elem_shift(kind);
+        if index >= (buf.len() as u32 >> shift) {
+            return true;
+        }
+        if ((index as usize) << shift) < buf.committed_len() || !is_zero_store(kind, value) {
+            return false;
+        }
+        !buf.bump_lazy_miss()
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn get_view_miss(&self, view: &TypedArrayData, index: u32) -> crate::value::Value {
+        if view.kind > crate::realm::TYPED_FLOAT64 || index >= view.length {
+            return crate::value::Value::EMPTY;
+        }
+        let Some(buf) = self.slots.get(view.data as usize) else {
+            return crate::value::Value::EMPTY;
+        };
+        if !buf.is_lazy() {
+            return crate::value::Value::EMPTY;
+        }
+        let shift = elem_shift(view.kind);
+        let start = view.byte_offset as usize + ((index as usize) << shift);
+        if start < buf.committed_len() || start + (1 << shift) > buf.len() {
+            return crate::value::Value::EMPTY;
+        }
+        if buf.bump_lazy_miss() {
+            return crate::value::Value::EMPTY;
+        }
+        crate::value::Value::ZERO
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn set_view_miss(
+        &self,
+        view: &TypedArrayData,
+        index: u32,
+        value: crate::value::Value,
+    ) -> bool {
+        if view.kind > crate::realm::TYPED_FLOAT64 || index >= view.length {
+            return false;
+        }
+        let Some(buf) = self.slots.get(view.data as usize) else {
+            return false;
+        };
+        if !buf.is_lazy() {
+            return false;
+        }
+        let shift = elem_shift(view.kind);
+        let start = view.byte_offset as usize + ((index as usize) << shift);
+        if start < buf.committed_len() || start + (1 << shift) > buf.len() {
+            return false;
+        }
+        if !is_zero_store(view.kind, value) {
+            return false;
+        }
+        !buf.bump_lazy_miss()
+    }
+
+    #[inline(always)]
+    pub(crate) fn lazy_miss_ok(&self, raw: u32) -> bool {
+        self.slots
+            .get(raw as usize)
+            .is_some_and(|buf| buf.is_lazy() && !buf.bump_lazy_miss())
+    }
+
+    #[inline]
+    pub fn can_add_lazy(&self, delta: u64) -> bool {
+        self.lazy_logical_bytes().saturating_add(delta) <= MAX_LIVE_LAZY_BYTES
+    }
+
+    #[inline]
+    pub fn lazy_logical_bytes(&self) -> u64 {
+        self.lazy_logical_bytes
+    }
+
+    pub fn recompute_lazy_logical_bytes(&self) -> u64 {
+        self.slots
+            .iter()
+            .map(ArrayBufferData::lazy_logical_bytes)
+            .sum()
+    }
+
     /// Copies `len` bytes between two owned buffer slots without a temporary allocation.
     /// Uses `copy_within` on a single slot so overlapping ranges match a temporary copy.
     #[inline]
@@ -126,7 +314,7 @@ impl BufferArena {
         let src_idx = src_slot as usize;
         let dst_idx = dst_slot as usize;
         if src_idx == dst_idx {
-            let Some(bytes) = self.slots.get_mut(dst_idx).and_then(|s| s.owned_mut()) else {
+            let Some(bytes) = self.slots.get_mut(dst_idx).and_then(|s| s.committed_mut()) else {
                 return false;
             };
             let (Some(src_end), Some(dst_end)) =
@@ -150,7 +338,7 @@ impl BufferArena {
             let (lo, hi) = self.slots.split_at_mut(src_idx);
             (&hi[0], &mut lo[dst_idx])
         };
-        let (Some(src_bytes), Some(dst_bytes)) = (src.owned(), dst.owned_mut()) else {
+        let (Some(src_bytes), Some(dst_bytes)) = (src.committed(), dst.committed_mut()) else {
             return false;
         };
         let Some(src_slice) = src_start
@@ -178,13 +366,18 @@ impl BufferArena {
     }
 
     #[inline]
-    pub fn get_raw_mut(&mut self, raw: u32) -> Option<ArenaMut<'_, ArrayBufferData>> {
+    pub fn get_raw_mut(&mut self, raw: u32) -> Option<BufferMut<'_>> {
         if !self.occupied.contains(raw) {
             return None;
         }
-        let Self { slots, bytes, .. } = self;
+        let Self {
+            slots,
+            bytes,
+            lazy_logical_bytes,
+            ..
+        } = self;
         let slot = slots.get_mut(raw as usize)?;
-        Some(ArenaMut::new(slot, bytes))
+        Some(BufferMut::new(slot, bytes, lazy_logical_bytes))
     }
 
     #[inline(always)]
@@ -208,6 +401,9 @@ impl BufferArena {
         self.occupied.remove(raw);
         let bytes = value.buffer_bytes() + Self::SLOT_BYTES;
         self.bytes = self.bytes.saturating_sub(bytes);
+        self.lazy_logical_bytes = self
+            .lazy_logical_bytes
+            .saturating_sub(value.lazy_logical_bytes());
         self.free.push(raw);
         Some(value)
     }
@@ -291,6 +487,47 @@ impl BufferArena {
 
     pub fn recompute_bytes(&self) -> usize {
         self.slots.iter().map(BufferBytes::buffer_bytes).sum()
+    }
+}
+
+#[inline(always)]
+fn elem_shift(kind: u8) -> u32 {
+    match kind {
+        crate::realm::TYPED_INT8
+        | crate::realm::TYPED_UINT8
+        | crate::realm::TYPED_UINT8_CLAMPED => 0,
+        crate::realm::TYPED_INT16 | crate::realm::TYPED_UINT16 | crate::realm::TYPED_FLOAT16 => 1,
+        crate::realm::TYPED_INT32 | crate::realm::TYPED_UINT32 | crate::realm::TYPED_FLOAT32 => 2,
+        _ => 3,
+    }
+}
+
+#[inline(always)]
+fn is_zero_store(kind: u8, value: crate::value::Value) -> bool {
+    match kind {
+        crate::realm::TYPED_INT8 | crate::realm::TYPED_UINT8 => {
+            (value.as_i32_unchecked() as u8) == 0
+        }
+        crate::realm::TYPED_UINT8_CLAMPED => value.as_i32_unchecked() <= 0,
+        crate::realm::TYPED_INT16 | crate::realm::TYPED_UINT16 => {
+            (value.as_i32_unchecked() as u16) == 0
+        }
+        crate::realm::TYPED_INT32 | crate::realm::TYPED_UINT32 => value.as_i32_unchecked() == 0,
+        crate::realm::TYPED_FLOAT32 => {
+            if value.is_i32() {
+                value.as_i32_unchecked() == 0
+            } else {
+                (value.as_f64_unchecked() as f32).to_bits() == 0
+            }
+        }
+        crate::realm::TYPED_FLOAT64 => {
+            if value.is_i32() {
+                value.as_i32_unchecked() == 0
+            } else {
+                value.as_f64_unchecked().to_bits() == 0
+            }
+        }
+        _ => false,
     }
 }
 

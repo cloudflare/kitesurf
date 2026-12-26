@@ -268,6 +268,90 @@ impl Heap {
         self.make_room_below_table(due);
     }
 
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn commit_array_buffer(&mut self, slot: u32, need_end: usize) -> bool {
+        let Some((ptr, old_len, new_len)) = self
+            .array_buffers
+            .get_raw(slot)
+            .and_then(|buf| buf.commit_plan(need_end))
+        else {
+            return true;
+        };
+        if new_len >= 128 * 1024 {
+            if old_len == 0 {
+                self.ensure_room_below(new_len);
+            } else {
+                self.ensure_growth_room_below(ptr, old_len, new_len);
+            }
+        }
+        let ok = self.array_buffers.get_raw_mut(slot).is_some_and(|mut buf| {
+            let min_end = need_end.next_multiple_of(8).min(buf.len());
+            buf.commit_to(new_len)
+                || (min_end != new_len && buf.commit_to(min_end))
+                || (min_end > need_end && buf.commit_to(need_end))
+        });
+        if ok {
+            self.notice_buffers();
+        }
+        ok
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn note_lazy_miss(&mut self, slot: u32, need_end: usize) -> bool {
+        let should_commit = self
+            .array_buffers
+            .get_raw(slot)
+            .is_some_and(super::data::ArrayBufferData::take_lazy_miss);
+        if should_commit {
+            return self.commit_array_buffer(slot, need_end);
+        }
+        true
+    }
+
+    pub(crate) fn write_array_buffer_element(
+        &mut self,
+        slot: u32,
+        start: usize,
+        src: &[u8],
+    ) -> Option<bool> {
+        let (need_end, committed) = {
+            let buf = self.array_buffers.get_raw(slot)?;
+            (buf.write_need_end(start, src)?, buf.committed_len())
+        };
+        if need_end > 0 {
+            if !self.commit_array_buffer(slot, need_end) {
+                return Some(false);
+            }
+        } else if start + src.len() > committed {
+            let _ = self.note_lazy_miss(slot, start + src.len());
+        }
+        self.array_buffers
+            .get_raw_mut_same_bytes(slot)?
+            .write_into_committed(start, src);
+        Some(true)
+    }
+
+    pub(crate) fn write_array_buffer_bytes(
+        &mut self,
+        slot: u32,
+        start: usize,
+        src: &[u8],
+    ) -> Option<bool> {
+        let need_end = self
+            .array_buffers
+            .get_raw(slot)?
+            .write_need_end(start, src)?;
+        if need_end > 0 && !self.commit_array_buffer(slot, need_end) {
+            return Some(false);
+        }
+        self.array_buffers
+            .get_raw_mut_same_bytes(slot)?
+            .write_into_committed(start, src);
+        Some(true)
+    }
+
     #[cfg(all(test, not(target_arch = "wasm32"), not(feature = "gc_zeal")))]
     pub(crate) fn reset_room_request(&mut self) {
         self.last_room_request = (0, 0);

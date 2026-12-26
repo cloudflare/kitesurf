@@ -203,13 +203,14 @@ fn read_raw(vm: &mut Vm, host: Host<'_>, target: &Target, index: usize) -> R<u64
     if data.is_detached() {
         return Err(type_error("cannot use Atomics on a detached buffer"));
     }
-    let owned = data
-        .owned()
-        .ok_or_else(|| type_error("TypedArray view is out of bounds"))?;
-    let bytes = owned
-        .get(start..start + size)
-        .ok_or_else(|| type_error(OOB))?;
-    Ok(read_le(bytes))
+    if !data.is_local() {
+        return Err(type_error("TypedArray view is out of bounds"));
+    }
+    let mut raw = [0u8; 8];
+    if !data.read_bytes(start, &mut raw[..size]) {
+        return Err(type_error(OOB));
+    }
+    Ok(read_le(&raw[..size]))
 }
 
 #[optimize(size)]
@@ -219,18 +220,29 @@ fn write_raw(vm: &mut Vm, host: Host<'_>, target: &Target, index: usize, raw: u6
     if let Some(result) = view::external_atomic_write(vm, host, target.buffer, start, size, raw) {
         return result;
     }
-    let mut data = view::buffer_mut(vm, target.buffer)?;
-    if data.is_detached() {
-        return Err(type_error("cannot use Atomics on a detached buffer"));
+    {
+        let data = view::buffer_ref(vm, target.buffer)?;
+        if data.is_detached() {
+            return Err(type_error("cannot use Atomics on a detached buffer"));
+        }
+        if !data.is_local() {
+            return Err(type_error("TypedArray view is out of bounds"));
+        }
     }
-    let owned = data
-        .owned_mut()
-        .ok_or_else(|| type_error("TypedArray view is out of bounds"))?;
-    let bytes = owned
-        .get_mut(start..start + size)
-        .ok_or_else(|| type_error(OOB))?;
-    write_le(bytes, raw);
-    Ok(())
+    if view::buffer_is_immutable(vm, target.buffer) {
+        return Err(type_error("immutable ArrayBuffer"));
+    }
+    let mut bytes = [0u8; 8];
+    write_le(&mut bytes[..size], raw);
+    let slot = vm.heap.header(target.buffer).payload as u32;
+    match vm
+        .heap
+        .write_array_buffer_bytes(slot, start, &bytes[..size])
+    {
+        Some(true) => Ok(()),
+        Some(false) => Err(range_error("ArrayBuffer allocation failed")),
+        None => Err(type_error(OOB)),
+    }
 }
 
 fn element_value(vm: &mut Vm, kind: TypedArrayKind, raw: u64) -> R<Value> {

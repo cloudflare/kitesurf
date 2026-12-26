@@ -271,23 +271,14 @@ fn store_element<const N: usize>(
 fn load_chunk<const N: usize>(bytes: &[u8], index: u32) -> Option<[u8; N]> {
     bytes.as_chunks::<N>().0.get(index as usize).copied()
 }
-
 #[inline(always)]
-fn store_chunk<const N: usize>(bytes: &mut [u8], index: u32, element: [u8; N]) {
-    if let Some(slot) = bytes.as_chunks_mut::<N>().0.get_mut(index as usize) {
-        *slot = element;
-    }
-}
-
-macro_rules! chunk_or_undef {
-    ($bytes:expr, $index:expr) => {
-        match load_chunk($bytes, $index) {
-            Some(raw) => raw,
-            None => return Some(Value::UNDEFINED),
-        }
+fn store_chunk<const N: usize>(bytes: &mut [u8], index: u32, element: [u8; N]) -> bool {
+    let Some(slot) = bytes.as_chunks_mut::<N>().0.get_mut(index as usize) else {
+        return false;
     };
+    *slot = element;
+    true
 }
-
 #[inline(always)]
 fn typed_get_fast(vm: &Vm, payload_word: u64, index: u32) -> Option<Value> {
     let fast = (payload_word >> 32) as u32;
@@ -296,29 +287,35 @@ fn typed_get_fast(vm: &Vm, payload_word: u64, index: u32) -> Option<Value> {
         return (!value.is_empty()).then_some(value);
     }
     let bytes = vm.heap.array_buffers.bytes_raw(fast >> 4)?;
-    Some(match (fast & 0xF) as u8 {
-        realm::TYPED_INT8 => {
-            Value::from_i32(i32::from(i8::from_le_bytes(chunk_or_undef!(bytes, index))))
-        }
-        realm::TYPED_UINT8 | realm::TYPED_UINT8_CLAMPED => {
-            Value::from_i32(i32::from(u8::from_le_bytes(chunk_or_undef!(bytes, index))))
-        }
-        realm::TYPED_INT16 => {
-            Value::from_i32(i32::from(i16::from_le_bytes(chunk_or_undef!(bytes, index))))
-        }
-        realm::TYPED_UINT16 => {
-            Value::from_i32(i32::from(u16::from_le_bytes(chunk_or_undef!(bytes, index))))
-        }
-        realm::TYPED_INT32 => Value::from_i32(i32::from_le_bytes(chunk_or_undef!(bytes, index))),
-        realm::TYPED_UINT32 => Value::from_u32(u32::from_le_bytes(chunk_or_undef!(bytes, index))),
-        realm::TYPED_FLOAT32 => {
-            Value::from_number(f64::from(f32::from_le_bytes(chunk_or_undef!(bytes, index))))
-        }
-        realm::TYPED_FLOAT64 => Value::from_f64(f64::from_le_bytes(chunk_or_undef!(bytes, index))),
-        _ => return None,
-    })
+    let value =
+        match (fast & 0xF) as u8 {
+            realm::TYPED_INT8 => load_chunk(bytes, index)
+                .map(|raw| Value::from_i32(i32::from(i8::from_le_bytes(raw)))),
+            realm::TYPED_UINT8 | realm::TYPED_UINT8_CLAMPED => load_chunk(bytes, index)
+                .map(|raw| Value::from_i32(i32::from(u8::from_le_bytes(raw)))),
+            realm::TYPED_INT16 => load_chunk(bytes, index)
+                .map(|raw| Value::from_i32(i32::from(i16::from_le_bytes(raw)))),
+            realm::TYPED_UINT16 => load_chunk(bytes, index)
+                .map(|raw| Value::from_i32(i32::from(u16::from_le_bytes(raw)))),
+            realm::TYPED_INT32 => {
+                load_chunk(bytes, index).map(|raw| Value::from_i32(i32::from_le_bytes(raw)))
+            }
+            realm::TYPED_UINT32 => {
+                load_chunk(bytes, index).map(|raw| Value::from_u32(u32::from_le_bytes(raw)))
+            }
+            realm::TYPED_FLOAT32 => load_chunk(bytes, index)
+                .map(|raw| Value::from_number(f64::from(f32::from_le_bytes(raw)))),
+            realm::TYPED_FLOAT64 => {
+                load_chunk(bytes, index).map(|raw| Value::from_f64(f64::from_le_bytes(raw)))
+            }
+            _ => return None,
+        };
+    if let Some(value) = value {
+        return Some(value);
+    }
+    let miss = vm.heap.array_buffers.get_miss_raw(fast, index);
+    (!miss.is_empty()).then_some(miss)
 }
-
 #[inline(always)]
 fn typed_set_fast(vm: &mut Vm, payload_word: u64, index: u32, value: Value) -> Option<bool> {
     let fast = (payload_word >> 32) as u32;
@@ -335,36 +332,40 @@ fn typed_set_fast(vm: &mut Vm, payload_word: u64, index: u32, value: Value) -> O
         return None;
     }
     let bytes = vm.heap.array_buffers.bytes_raw_mut(fast >> 4)?;
-    match kind {
+    let stored = match kind {
         realm::TYPED_INT8 | realm::TYPED_UINT8 => {
-            store_chunk(bytes, index, (value.as_i32_unchecked() as u8).to_le_bytes());
+            store_chunk(bytes, index, (value.as_i32_unchecked() as u8).to_le_bytes())
         }
         realm::TYPED_UINT8_CLAMPED => {
             let clamped = value.as_i32_unchecked().clamp(0, 255) as u8;
-            store_chunk(bytes, index, clamped.to_le_bytes());
+            store_chunk(bytes, index, clamped.to_le_bytes())
         }
         realm::TYPED_INT16 | realm::TYPED_UINT16 => {
             let raw = (value.as_i32_unchecked() as u16).to_le_bytes();
-            store_chunk(bytes, index, raw);
+            store_chunk(bytes, index, raw)
         }
         realm::TYPED_INT32 | realm::TYPED_UINT32 => {
-            store_chunk(bytes, index, value.as_i32_unchecked().to_le_bytes());
+            store_chunk(bytes, index, value.as_i32_unchecked().to_le_bytes())
         }
-        realm::TYPED_FLOAT32 => {
-            store_chunk(
-                bytes,
-                index,
-                (value.as_number_unchecked() as f32).to_le_bytes(),
-            );
-        }
+        realm::TYPED_FLOAT32 => store_chunk(
+            bytes,
+            index,
+            (value.as_number_unchecked() as f32).to_le_bytes(),
+        ),
         realm::TYPED_FLOAT64 => {
-            store_chunk(bytes, index, value.as_number_unchecked().to_le_bytes());
+            store_chunk(bytes, index, value.as_number_unchecked().to_le_bytes())
         }
         _ => return None,
+    };
+    if stored {
+        Some(true)
+    } else {
+        vm.heap
+            .array_buffers
+            .set_miss_raw(fast, index, value)
+            .then_some(true)
     }
-    Some(true)
 }
-
 #[inline(always)]
 fn typed_get_view_inner(vm: &Vm, payload: u32, index: u32) -> Option<Value> {
     let view = vm.heap.typed_arrays.get_raw(payload)?;
@@ -376,41 +377,35 @@ fn typed_get_view_inner(vm: &Vm, payload: u32, index: u32) -> Option<Value> {
     if index >= view.length {
         return Some(Value::UNDEFINED);
     }
-    let bytes = vm.heap.array_buffers.get_raw(view.data)?.owned()?;
-    Some(match view.kind {
-        realm::TYPED_INT8 => {
-            let raw = i8::from_le_bytes(load_element(bytes, view, index)?);
-            Value::from_i32(i32::from(raw))
-        }
-        realm::TYPED_UINT8 | realm::TYPED_UINT8_CLAMPED => {
-            let raw = u8::from_le_bytes(load_element(bytes, view, index)?);
-            Value::from_i32(i32::from(raw))
-        }
-        realm::TYPED_INT16 => {
-            let raw = i16::from_le_bytes(load_element(bytes, view, index)?);
-            Value::from_i32(i32::from(raw))
-        }
-        realm::TYPED_UINT16 => {
-            let raw = u16::from_le_bytes(load_element(bytes, view, index)?);
-            Value::from_i32(i32::from(raw))
-        }
+    let bytes = vm.heap.array_buffers.get_raw(view.data)?.committed()?;
+    let value = match view.kind {
+        realm::TYPED_INT8 => load_element(bytes, view, index)
+            .map(|raw| Value::from_i32(i32::from(i8::from_le_bytes(raw)))),
+        realm::TYPED_UINT8 | realm::TYPED_UINT8_CLAMPED => load_element(bytes, view, index)
+            .map(|raw| Value::from_i32(i32::from(u8::from_le_bytes(raw)))),
+        realm::TYPED_INT16 => load_element(bytes, view, index)
+            .map(|raw| Value::from_i32(i32::from(i16::from_le_bytes(raw)))),
+        realm::TYPED_UINT16 => load_element(bytes, view, index)
+            .map(|raw| Value::from_i32(i32::from(u16::from_le_bytes(raw)))),
         realm::TYPED_INT32 => {
-            Value::from_i32(i32::from_le_bytes(load_element(bytes, view, index)?))
+            load_element(bytes, view, index).map(|raw| Value::from_i32(i32::from_le_bytes(raw)))
         }
         realm::TYPED_UINT32 => {
-            Value::from_u32(u32::from_le_bytes(load_element(bytes, view, index)?))
+            load_element(bytes, view, index).map(|raw| Value::from_u32(u32::from_le_bytes(raw)))
         }
-        realm::TYPED_FLOAT32 => {
-            let raw = f32::from_le_bytes(load_element(bytes, view, index)?);
-            Value::from_number(f64::from(raw))
-        }
+        realm::TYPED_FLOAT32 => load_element(bytes, view, index)
+            .map(|raw| Value::from_number(f64::from(f32::from_le_bytes(raw)))),
         realm::TYPED_FLOAT64 => {
-            Value::from_f64(f64::from_le_bytes(load_element(bytes, view, index)?))
+            load_element(bytes, view, index).map(|raw| Value::from_f64(f64::from_le_bytes(raw)))
         }
         _ => return None,
-    })
+    };
+    if let Some(value) = value {
+        return Some(value);
+    }
+    let miss = vm.heap.array_buffers.get_view_miss(view, index);
+    (!miss.is_empty()).then_some(miss)
 }
-
 #[inline(always)]
 fn typed_set_view_inner(vm: &mut Vm, payload: u32, index: u32, value: Value) -> Option<bool> {
     let view = *vm.heap.typed_arrays.get_raw(payload)?;
@@ -424,33 +419,42 @@ fn typed_set_view_inner(vm: &mut Vm, payload: u32, index: u32, value: Value) -> 
     if index >= view.length {
         return Some(true);
     }
-    let mut data = vm.heap.array_buffers.get_raw_mut_same_bytes(view.data)?;
-    let bytes = data.owned_mut()?;
-    let int = value.as_i32().unwrap_or(0);
-    match view.kind {
-        realm::TYPED_INT8 | realm::TYPED_UINT8 => {
-            store_element(bytes, &view, index, (int as u8).to_le_bytes())?;
+    let stored = {
+        let mut data = vm.heap.array_buffers.get_raw_mut_same_bytes(view.data)?;
+        let bytes = data.committed_mut()?;
+        let int = value.as_i32().unwrap_or(0);
+        match view.kind {
+            realm::TYPED_INT8 | realm::TYPED_UINT8 => {
+                store_element(bytes, &view, index, (int as u8).to_le_bytes())
+            }
+            realm::TYPED_UINT8_CLAMPED => {
+                store_element(bytes, &view, index, (int.clamp(0, 255) as u8).to_le_bytes())
+            }
+            realm::TYPED_INT16 | realm::TYPED_UINT16 => {
+                store_element(bytes, &view, index, (int as u16).to_le_bytes())
+            }
+            realm::TYPED_INT32 | realm::TYPED_UINT32 => {
+                store_element(bytes, &view, index, int.to_le_bytes())
+            }
+            realm::TYPED_FLOAT32 => {
+                let number = value.as_number_unchecked();
+                store_element(bytes, &view, index, (number as f32).to_le_bytes())
+            }
+            realm::TYPED_FLOAT64 => {
+                let number = value.as_number_unchecked();
+                store_element(bytes, &view, index, number.to_le_bytes())
+            }
+            _ => return None,
         }
-        realm::TYPED_UINT8_CLAMPED => {
-            store_element(bytes, &view, index, (int.clamp(0, 255) as u8).to_le_bytes())?;
-        }
-        realm::TYPED_INT16 | realm::TYPED_UINT16 => {
-            store_element(bytes, &view, index, (int as u16).to_le_bytes())?;
-        }
-        realm::TYPED_INT32 | realm::TYPED_UINT32 => {
-            store_element(bytes, &view, index, int.to_le_bytes())?;
-        }
-        realm::TYPED_FLOAT32 => {
-            let number = value.as_number_unchecked();
-            store_element(bytes, &view, index, (number as f32).to_le_bytes())?;
-        }
-        realm::TYPED_FLOAT64 => {
-            let number = value.as_number_unchecked();
-            store_element(bytes, &view, index, number.to_le_bytes())?;
-        }
-        _ => return None,
+    };
+    if stored.is_some() {
+        Some(true)
+    } else {
+        vm.heap
+            .array_buffers
+            .set_view_miss(&view, index, value)
+            .then_some(true)
     }
-    Some(true)
 }
 
 /// Handles non-zero offsets and non-plain views out of line with a single-word return

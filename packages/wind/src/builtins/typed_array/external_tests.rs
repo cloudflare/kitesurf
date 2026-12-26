@@ -168,8 +168,17 @@ fn external_buffer_syncs_length_detach_and_view_bounds() {
 #[test]
 fn externalize_buffer_clears_bytes_and_keeps_length_and_views() {
     let mut vm = Vm::new();
-    let buf =
-        super::super::view::alloc_buffer(&mut vm, 4, 4, false, false, false, None).expect("buffer");
+    let buf = super::super::view::alloc_buffer(
+        &mut vm,
+        &mut crate::DefaultHost,
+        4,
+        4,
+        false,
+        false,
+        false,
+        None,
+    )
+    .expect("buffer");
     keep(&mut vm, buf);
     let view = super::super::view::alloc_view(&mut vm, buf, 0, 4, Kind::Uint8.code(), None);
     keep(&mut vm, view);

@@ -30,6 +30,16 @@ const SOURCE = `(async () => {
   out.transfer = [moved.length, clone.byteLength];
   const list = new Set([clone]);
   out.transferSet = structuredClone(clone, { transfer: list }).byteLength + clone.byteLength;
+  const lazyPartial = new Uint8Array(1 << 20);
+  lazyPartial[0] = 42;
+  lazyPartial[10] = 7;
+  const pClone = new Uint8Array(structuredClone(lazyPartial.buffer));
+  out.lazyPartial = [pClone.byteLength, pClone[0], pClone[10], pClone[500000], pClone[1048575]];
+  const lazyEnds = new Uint8Array(1 << 20);
+  lazyEnds[0] = 65;
+  lazyEnds[1048575] = 99;
+  const eClone = new Uint8Array(structuredClone(lazyEnds.buffer));
+  out.lazyEnds = [eClone.byteLength, eClone[0], eClone[500000], eClone[1048575], new TextDecoder().decode(new Uint8Array(lazyEnds.buffer, 0, 1))];
   return JSON.stringify(out);
 })()`;
 
@@ -46,5 +56,7 @@ test("a script in Wind reads and transfers the bytes of V8", async ({ page }) =>
     subclass: [3, 7, 15],
     transfer: [0, 3],
     transferSet: 3,
+    lazyPartial: [1048576, 42, 7, 0, 0],
+    lazyEnds: [1048576, 65, 0, 99, "A"],
   });
 });

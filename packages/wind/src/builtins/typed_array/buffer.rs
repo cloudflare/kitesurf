@@ -6,12 +6,12 @@
 
 use super::bytes::{copy_between, copy_bytes};
 use super::view::{
-    TAG_AB, TAG_DV, TAG_SAB, VIEW_KIND, VIEW_TRACKING, alloc_buffer, alloc_buffer_parts,
-    alloc_immutable_buffer_parts, alloc_view_flags, bounded_trunc, buffer_byte_len,
-    buffer_is_immutable, buffer_is_shared, buffer_meta, buffer_mut, buffer_ref, buffer_state,
-    ctor_or_super_proto, dv_bounds, element_to_value, external_buffer_call, external_buffer_handle,
-    norm_rel, re, require_ctor_context, species_constructor, sync_buffer_views,
-    sync_external_buffer, te, to_index, value_to_element,
+    AB_IMMUTABLE, TAG_AB, TAG_DV, TAG_SAB, VIEW_KIND, VIEW_TRACKING, alloc_buffer,
+    alloc_buffer_header, alloc_immutable_buffer_parts, alloc_view_flags, bounded_trunc,
+    buffer_byte_len, buffer_is_immutable, buffer_is_shared, buffer_meta, buffer_mut, buffer_ref,
+    buffer_state, ctor_or_super_proto, dv_bounds, element_to_value, external_buffer_call,
+    external_buffer_handle, norm_rel, re, require_ctor_context, species_constructor,
+    sync_buffer_views, sync_external_buffer, te, to_index, value_to_element,
 };
 use crate::builtins::meta::{MethodSpec, install_methods};
 use crate::builtins::object::b;
@@ -201,14 +201,30 @@ fn dv_access(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value], magic:
     }
     match op {
         DvOp::Get => {
-            let data = buffer_ref(vm, buf)?;
-            let element = data_view::get_value_at(data, start, size, kind, little)?;
+            let (element, committed) = {
+                let data = buffer_ref(vm, buf)?;
+                let element = data_view::get_value_at(data, start, size, kind, little)?;
+                (element, data.committed_len())
+            };
+            let end = start + size;
+            if end > committed {
+                let slot = vm.heap.header(buf).payload as u32;
+                let _ = vm.heap.note_lazy_miss(slot, end);
+            }
             element_to_value(vm, kind, element)
         }
         DvOp::Set(element) => {
-            let mut data = buffer_mut(vm, buf)?;
-            data_view::set_value_at(&mut data, start, size, kind, little, element)?;
-            Ok(Value::UNDEFINED)
+            let mut raw = [0u8; 8];
+            data_view::set_value_bytes(kind, element, &mut raw[..size], little)?;
+            let slot = vm.heap.header(buf).payload as u32;
+            match vm
+                .heap
+                .write_array_buffer_element(slot, start, &raw[..size])
+            {
+                Some(true) => Ok(Value::UNDEFINED),
+                Some(false) => Err(re("ArrayBuffer allocation failed")),
+                None => Err(te(OFFSET_OOB)),
+            }
         }
     }
 }
@@ -319,10 +335,15 @@ fn buffer_ctor(
         .map(u32::try_from)
         .transpose()
         .map_err(|_| re(message))?;
+    let limit = crate::heap::data::MAX_ARRAY_BUFFER_BYTES;
+    if len > limit || max.is_some_and(|m| m > limit) {
+        return Err(re(message));
+    }
     let resizable = !shared && max.is_some();
     let growable = shared && max.is_some();
     let id = alloc_buffer(
         vm,
+        host,
         len,
         max.unwrap_or(len),
         resizable,
@@ -526,6 +547,58 @@ pub(super) fn ab_slice_to_immutable(
     Ok(Value::from_object(id))
 }
 
+fn reserve_resize_lazy(
+    vm: &mut Vm,
+    host: HostRef<'_>,
+    id: ObjectId,
+    new_len: u32,
+    shared: bool,
+) -> R<()> {
+    let slot = vm.heap.header(id).payload as u32;
+    let Some(data) = vm.heap.array_buffers.get_raw(slot) else {
+        return Ok(());
+    };
+    if !data.is_local() {
+        return Ok(());
+    }
+    let old_lazy = data.lazy_logical_bytes();
+    let old_committed = data.committed_len();
+    let new = new_len as usize;
+    let min = crate::heap::data::LAZY_BUFFER_MIN;
+    let lazy = if data.is_lazy() {
+        new >= min && new > old_committed
+    } else {
+        new > old_committed && new >= min && new - old_committed >= min
+    };
+    let new_lazy = if lazy { u64::from(new_len) } else { 0 };
+    if new_lazy > old_lazy {
+        super::bytes::reserve_lazy_budget(vm, host, new_lazy - old_lazy, Some(id), shared)?;
+    }
+    Ok(())
+}
+
+fn ensure_resize_room(vm: &mut Vm, id: ObjectId, new_len: u32) {
+    let slot = vm.heap.header(id).payload as u32;
+    let Some(data) = vm.heap.array_buffers.get_raw(slot) else {
+        return;
+    };
+    if !data.is_owned() {
+        return;
+    }
+    let old_len = data.len();
+    let new_len = new_len as usize;
+    let min = crate::heap::data::LAZY_BUFFER_MIN;
+    let stays_owned = !(new_len > old_len && new_len >= min && new_len - old_len >= min);
+    let plan = if stays_owned && new_len > old_len && new_len >= 128 * 1024 {
+        Some((data.bytes.as_ptr() as usize, old_len))
+    } else {
+        None
+    };
+    if let Some((ptr, old_len)) = plan {
+        vm.heap.ensure_growth_room_below(ptr, old_len, new_len);
+    }
+}
+
 pub(super) fn ab_resize(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
     let id = buffer_receiver(vm, this, false)?;
     if external_buffer_handle(vm, id).is_some() {
@@ -539,6 +612,11 @@ pub(super) fn ab_resize(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Val
         return Err(te("ArrayBuffer is not resizable"));
     }
     let new_len = to_index(vm, host, arg(args, 0))?;
+    if new_len > crate::heap::data::MAX_ARRAY_BUFFER_BYTES {
+        return Err(re("new ArrayBuffer length exceeds maxByteLength"));
+    }
+    reserve_resize_lazy(vm, host, id, new_len, false)?;
+    ensure_resize_room(vm, id, new_len);
     data_view::resize(&mut *buffer_mut(vm, id)?, new_len, Some(max))?;
     sync_buffer_views(vm, id);
     Ok(Value::UNDEFINED)
@@ -596,17 +674,39 @@ fn transfer_builtin(
         return Err(te("host cannot transfer ArrayBuffer"));
     }
     let (id, new_len) = transfer_state(vm, host, this, args)?;
+    if new_len > crate::heap::data::MAX_ARRAY_BUFFER_BYTES {
+        return Err(re("ArrayBuffer allocation failed"));
+    }
+    let (old_lazy, old_committed) = {
+        let data = buffer_ref(vm, id)?;
+        (data.lazy_logical_bytes(), data.committed_len())
+    };
+    let min = crate::heap::data::LAZY_BUFFER_MIN;
+    let new_lazy = if new_len as usize >= min && new_len as usize > old_committed {
+        u64::from(new_len)
+    } else {
+        0
+    };
+    if new_lazy > old_lazy {
+        super::bytes::reserve_lazy_budget(vm, host, new_lazy - old_lazy, Some(id), false)?;
+    }
+    if buffer_ref(vm, id)?.is_detached() {
+        return Err(te("detached ArrayBuffer"));
+    }
     let (resizable, _, _, max) = buffer_meta(vm, id);
     let keep = matches!(mode, TransferMode::Resizable) && resizable;
-    let moved = data_view::transfer(&mut *buffer_mut(vm, id)?, new_len, keep.then_some(max))?;
+    let moved = data_view::transfer_data(&mut *buffer_mut(vm, id)?, new_len, keep.then_some(max))?;
     sync_buffer_views(vm, id);
+    let raw = vm.heap.array_buffers.alloc_raw(moved);
+    vm.heap.notice_buffers();
     let proto = vm.intrinsics.array_buffer_proto;
-    let next = if matches!(mode, TransferMode::Immutable) {
-        alloc_immutable_buffer_parts(vm, moved, new_len, proto)
-    } else {
-        let (out_max, out_resizable) = if keep { (max, true) } else { (new_len, false) };
-        alloc_buffer_parts(vm, moved, out_max, out_resizable, false, false, proto)
-    };
+    let (out_max, out_resizable) = if keep { (max, true) } else { (new_len, false) };
+    let next = alloc_buffer_header(vm, raw, out_max, out_resizable, false, false, proto);
+    if matches!(mode, TransferMode::Immutable) {
+        let mut header = vm.heap.header(next);
+        header.flags |= AB_IMMUTABLE;
+        vm.heap.set_header(next, &header);
+    }
     Ok(Value::from_object(next))
 }
 
@@ -647,10 +747,15 @@ pub(super) fn sab_grow(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Valu
         return Err(te("SharedArrayBuffer is not growable"));
     }
     let new_len = to_index(vm, host, arg(args, 0))?;
+    if new_len > crate::heap::data::MAX_ARRAY_BUFFER_BYTES {
+        return Err(re("invalid SharedArrayBuffer length"));
+    }
     let current = buffer_byte_len(vm, id) as u32;
     if new_len < current || new_len > max {
         return Err(re("invalid SharedArrayBuffer length"));
     }
+    reserve_resize_lazy(vm, host, id, new_len, true)?;
+    ensure_resize_room(vm, id, new_len);
     data_view::resize(&mut *buffer_mut(vm, id)?, new_len, Some(max))?;
     sync_buffer_views(vm, id);
     Ok(Value::UNDEFINED)

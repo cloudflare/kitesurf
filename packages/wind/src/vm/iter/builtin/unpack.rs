@@ -144,7 +144,7 @@ fn unpack_typed_array(
     let fast = (header.payload >> 32) as u32;
     if fast != 0
         && (fast & 0xF) as u8 <= crate::realm::TYPED_FLOAT64
-        && let Some(bytes) = vm.heap.array_buffers.bytes_raw(fast >> 4)
+        && let Some(bytes) = vm.heap.array_buffers.full_bytes_raw(fast >> 4)
     {
         let kind = (fast & 0xF) as u8;
         for i in 0..count {
@@ -559,7 +559,7 @@ fn dense_typed_len(vm: &Vm, header: ObjHeader) -> Option<usize> {
     if fast == 0 || (fast & 0xF) as u8 > crate::realm::TYPED_FLOAT64 {
         return None;
     }
-    vm.heap.array_buffers.bytes_raw(fast >> 4)?;
+    vm.heap.array_buffers.full_bytes_raw(fast >> 4)?;
     Some(header.aux_u32 as usize)
 }
 
@@ -588,7 +588,7 @@ fn array_iter_item(
 fn read_typed_elem(vm: &Vm, target: ObjectId, pos: usize) -> Value {
     let header = vm.heap.header(target);
     let fast = (header.payload >> 32) as u32;
-    let Some(bytes) = vm.heap.array_buffers.bytes_raw(fast >> 4) else {
+    let Some(bytes) = vm.heap.array_buffers.full_bytes_raw(fast >> 4) else {
         return Value::UNDEFINED;
     };
     super::resume::typed_array::read_dense_typed_elem(bytes, (fast & 0xF) as u8, pos)
