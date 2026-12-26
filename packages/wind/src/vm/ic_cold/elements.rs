@@ -41,10 +41,16 @@ pub(crate) fn get_elem_by_name(vm: &mut Vm, object: Value, key: Value) -> Value 
 /// false and has changed nothing. A write to the global object also has to reach its binding.
 #[inline(never)]
 pub(crate) fn set_elem_by_name(vm: &mut Vm, object: Value, key: Value, value: Value) -> bool {
-    let id = object
+    let Some(id) = object
         .as_object()
-        .filter(|&id| vm.global_object != Some(id));
-    id.is_some_and(|id| crate::vm::keyed::write(vm, id, key, value))
+        .filter(|&id| vm.global_object != Some(id))
+    else {
+        return false;
+    };
+    if let Some(symbol) = key.as_symbol() {
+        return super::symbol::write_symbol(vm, id, symbol, value);
+    }
+    crate::vm::keyed::write(vm, id, key, value)
 }
 
 #[inline]

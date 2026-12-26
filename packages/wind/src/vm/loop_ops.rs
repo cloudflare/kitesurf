@@ -90,6 +90,9 @@ pub(super) fn run(
             .then_some(STEP_TWO);
     }
     if op == ExtOp::In as u8 {
+        if pin.reg(usize::from(payload as u8)).is_symbol() {
+            return super::ic_cold::in_symbol_in_loop(vm, pin, word, payload);
+        }
         return super::keyed::in_op_in_loop(vm, pin, word, payload);
     }
     if op == ExtOp::DeleteElem as u8 {
