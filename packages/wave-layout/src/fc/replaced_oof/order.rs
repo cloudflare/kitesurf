@@ -6,6 +6,7 @@ use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
 use crate::box_tree::{BoxChildren, BoxTree};
 use crate::fc::LayoutCtx;
+use crate::sort::sort_keyed;
 use crate::style_extract::PositionKind;
 use crate::{BoxId, FragmentId};
 
@@ -109,7 +110,7 @@ pub(crate) fn attach_in_tree_order(
         }
         inserts.push((index, position, oof.fragment));
     }
-    inserts.sort_by_key(|&(index, position, _)| (index, position));
+    sort_keyed(&mut inserts, &mut |insert| (insert.0, insert.1 as usize));
     let mut inserts = inserts.into_iter().peekable();
     let mut children = Vec::with_capacity(end + placed.len());
     for (index, sibling) in siblings.iter().enumerate() {

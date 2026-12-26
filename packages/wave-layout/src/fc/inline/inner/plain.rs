@@ -11,6 +11,7 @@ use wave_text::TextContext;
 
 use super::*;
 use crate::fragment::{FragmentTree, LayoutCache};
+use crate::sort::{reverse_u32, sort_keyed};
 use std::fmt::Write as _;
 
 pub(crate) use super::atomic::AtomicLayout;
@@ -197,7 +198,9 @@ impl<'t> LineFinder<'t> {
             self.shaper_misses,
         );
         let mut order: Vec<usize> = (0..quick::REASON_COUNT).collect();
-        order.sort_by_key(|&index| std::cmp::Reverse(quick.reasons[index]));
+        sort_keyed(&mut order, &mut |&index| {
+            (reverse_u32(quick.reasons[index]), 0)
+        });
         out.push_str(",\"reasons\":[");
         let mut position = 0usize;
         for index in order {

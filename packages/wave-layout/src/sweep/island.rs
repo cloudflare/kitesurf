@@ -476,7 +476,7 @@ impl ColumnIslands {
 
 /// The copies of a subtree in the order of the ids they replace, for a lookup without a scan.
 fn ordered_mapping(mut mapping: Vec<(FragmentId, FragmentId)>) -> Vec<(FragmentId, FragmentId)> {
-    mapping.sort_unstable_by_key(|&(old, _)| old);
+    crate::sort::sort_keyed(&mut mapping, &mut |entry| (entry.0.index() as usize, 0));
     mapping
 }
 

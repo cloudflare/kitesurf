@@ -9,6 +9,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use crate::fragment::{FragmentPayload, FragmentTree, LineItem, StickyConstraint};
 use crate::geometry::{PhysicalPoint, PhysicalRect, PhysicalSize};
+use crate::sort::{ordered_i32, sort_keyed};
 use crate::style_extract::{mul_mat4, translate_mat4, LengthPctAuto};
 use crate::FragmentId;
 
@@ -1006,19 +1007,19 @@ pub(crate) fn collect_stacking(tree: &FragmentTree, root: FragmentId, out: &mut 
     let mut flow = Vec::new();
     let mut counter = 0usize;
     collect_participants(tree, root, &mut counter, &mut flow, &mut buckets);
-    buckets.neg.sort_by_key(|(z, order, _)| (*z, *order));
+    sort_keyed(&mut buckets.neg, &mut |a| (ordered_i32(a.0), a.1));
     for (_, _, id) in buckets.neg {
         collect_stacking(tree, id, out);
     }
     out.extend(flow);
-    buckets.pos0.sort_by_key(|(order, _)| *order);
+    sort_keyed(&mut buckets.pos0, &mut |a| (a.0, 0));
     for (_, entry) in buckets.pos0 {
         match entry {
             ZeroEntry::Stack(id) => collect_stacking(tree, id, out),
             ZeroEntry::Auto(flow) => out.extend(flow),
         }
     }
-    buckets.pos.sort_by_key(|(z, order, _)| (*z, *order));
+    sort_keyed(&mut buckets.pos, &mut |a| (ordered_i32(a.0), a.1));
     for (_, _, id) in buckets.pos {
         collect_stacking(tree, id, out);
     }

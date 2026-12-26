@@ -63,6 +63,7 @@ use crate::fragment::{
 };
 use crate::geometry::{Direction, PhysicalPoint, PhysicalRect, PhysicalSize, WritingMode};
 use crate::query::{Places, ScrollState};
+use crate::sort::{ordered_f32, sort_keyed};
 use crate::style_extract::FLAG_SKIPS_CONTENTS;
 use crate::sweep::read::{NodeIndex, ReadStyles};
 
@@ -2720,7 +2721,7 @@ impl LayoutEngine {
         let mut ranges = [(0usize, 0usize); 2];
         let range_count = if use_bands {
             if *unsorted {
-                entries.sort_by(|a, b| a.y.total_cmp(&b.y));
+                sort_keyed(entries, &mut |entry| (ordered_f32(entry.y), 0));
                 *unsorted = false;
             }
             let mut count = 0usize;

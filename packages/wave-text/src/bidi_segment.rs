@@ -1092,11 +1092,16 @@ fn starts_with_newline(text: &str, offset: usize) -> bool {
         .is_some_and(|ch| matches!(ch, '\n' | '\r'))
 }
 
+fn by_byte_offset(a: &BreakOpportunity, b: &BreakOpportunity) -> std::cmp::Ordering {
+    a.byte_offset.cmp(&b.byte_offset)
+}
+
 fn merge_breaks(out: &mut Vec<BreakOpportunity>, mut extras: Vec<BreakOpportunity>) {
     if extras.is_empty() {
         return;
     }
-    extras.sort_unstable_by_key(|item| item.byte_offset);
+    let compare: fn(&BreakOpportunity, &BreakOpportunity) -> std::cmp::Ordering = by_byte_offset;
+    extras.sort_unstable_by(compare);
     let base_len = out.len();
     let extra_len = extras.len();
     let total = base_len + extra_len;

@@ -19,6 +19,7 @@ use crate::fragment::{
 };
 use crate::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
 use crate::query::{self, RunText, ScrollState};
+use crate::sort::{ordered_i32, sort_keyed};
 use crate::sweep::read::{NodeIndex, ReadStyles, RecordChildren, RecordPiece, RecordView};
 use crate::sweep::read_lines::LinesRef;
 
@@ -1874,19 +1875,19 @@ fn record_hit_order(view: LayoutView<'_>, root: Piece, out: &mut Vec<Piece>) {
     let mut flow = RecordFlowOrder::default();
     let mut counter = 0usize;
     record_hit_participants(view, root, &mut counter, &mut flow, &mut buckets);
-    buckets.neg.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    sort_keyed(&mut buckets.neg, &mut |a| (ordered_i32(a.0), a.1));
     for (_, _, piece) in buckets.neg {
         record_hit_order(view, piece, out);
     }
     flow.extend_into(out);
-    buckets.pos0.sort_by_key(|(order, _)| *order);
+    sort_keyed(&mut buckets.pos0, &mut |a| (a.0, 0));
     for (_, entry) in buckets.pos0 {
         match entry {
             RecordZeroOrder::Stack(piece) => record_hit_order(view, piece, out),
             RecordZeroOrder::Auto(local) => out.extend(local),
         }
     }
-    buckets.pos.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    sort_keyed(&mut buckets.pos, &mut |a| (ordered_i32(a.0), a.1));
     for (_, _, piece) in buckets.pos {
         record_hit_order(view, piece, out);
     }
@@ -1958,19 +1959,19 @@ fn record_stacking_order(view: LayoutView<'_>, root: Piece, out: &mut Vec<Piece>
         &mut pos0,
         &mut pos,
     );
-    neg.sort_by_key(|(z, order, _)| (*z, *order));
+    sort_keyed(&mut neg, &mut |a| (ordered_i32(a.0), a.1));
     for (_, _, piece) in neg {
         record_stacking_order(view, piece, out);
     }
     out.extend(flow);
-    pos0.sort_by_key(|(order, _)| *order);
+    sort_keyed(&mut pos0, &mut |a| (a.0, 0));
     for (_, entry) in pos0 {
         match entry {
             RecordZeroEntry::Stack(piece) => record_stacking_order(view, piece, out),
             RecordZeroEntry::Auto(local) => out.extend(local),
         }
     }
-    pos.sort_by_key(|(z, order, _)| (*z, *order));
+    sort_keyed(&mut pos, &mut |a| (ordered_i32(a.0), a.1));
     for (_, _, piece) in pos {
         record_stacking_order(view, piece, out);
     }

@@ -43,6 +43,7 @@ use crate::fragment::{Fragment, FragmentInit, FragmentPayload, FragmentTree};
 use crate::geometry::{Direction, PhysicalEdges, PhysicalRect, PhysicalSize};
 use crate::restyle::LayoutInputs;
 use crate::round_grid::{self, LAYOUT_UNIT};
+use crate::sort::sort_keyed;
 use crate::style_extract::{extract_box_style, BoxStyle, DisplayMode, OverflowMode, PositionKind};
 use crate::{BoxId, FragmentId, LayoutEngine};
 
@@ -1369,10 +1370,10 @@ fn order_children(ctx: &mut LayoutCtx<'_>, scratch: &mut FragScratch) {
     for parent in scratch.parents.iter().copied() {
         children.clear();
         children.extend(ctx.fragments.children(parent));
-        children.sort_by_key(|&child| {
+        sort_keyed(&mut children, &mut |&child| {
             let fragment = ctx.fragments.get(child);
             let positioned = fragment.is_some_and(Fragment::is_positioned);
-            (positioned, child.index())
+            (usize::from(positioned), child.index() as usize)
         });
         ctx.fragments.set_children(parent, &children);
     }
@@ -1969,7 +1970,7 @@ fn build_leaf_boxes(
             .count() as u32;
         candidates.push((depth, target));
     }
-    candidates.sort_unstable_by_key(|&(depth, _)| depth);
+    sort_keyed(&mut candidates, &mut |candidate| (candidate.0 as usize, 0));
     box_ids.reserve(doc.node_count());
     for (_, node) in candidates {
         if box_ids.get(node).is_some() {

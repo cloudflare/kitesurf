@@ -2843,6 +2843,10 @@ fn push_fallback_unit_glyph(
     ratio
 }
 
+fn by_span_cluster(a: &(u32, f32, f32), b: &(u32, f32, f32)) -> std::cmp::Ordering {
+    a.0.cmp(&b.0)
+}
+
 /// Return the UTF-8 byte offset nearest `target_x` in a shaped run.
 pub fn byte_offset_at_x(glyphs: &[ShapedGlyph], text: &str, target_x: f32, is_rtl: bool) -> usize {
     if glyphs.is_empty() || text.is_empty() {
@@ -2861,7 +2865,8 @@ pub fn byte_offset_at_x(glyphs: &[ShapedGlyph], text: &str, target_x: f32, is_rt
         }
         spans.push((glyph.cluster, x0, x1));
     }
-    spans.sort_by_key(|span| span.0);
+    let compare: fn(&(u32, f32, f32), &(u32, f32, f32)) -> std::cmp::Ordering = by_span_cluster;
+    spans.sort_by(compare);
     let start_x = |span: &(u32, f32, f32)| if is_rtl { span.2 } else { span.1 };
     let end_x = |span: &(u32, f32, f32)| if is_rtl { span.1 } else { span.2 };
     let last = spans.last().copied();

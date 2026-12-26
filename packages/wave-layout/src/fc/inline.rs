@@ -54,6 +54,7 @@ use crate::fc::block::{align_content_shift, cell_block_sizing, clear_flags, logi
 use crate::fc::inline_block_baseline::inline_block_baseline;
 use crate::fc::LayoutCtx;
 use crate::fragment::{FragmentInit, FragmentPayload, LineBox, LineItem};
+use crate::sort::sort_keyed;
 use crate::geometry::{ceil_to_layout_unit, Direction, IntrinsicSizes, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, PhysicalEdges, PhysicalRect, PhysicalSize, WritingMode};
 use crate::style_extract::{extract_box_style, is_filtered_inline, is_relative_inline, BoxSizing, BoxStyle, ClearSide, DisplayMode, FloatSide, FontFamilyEntry, FontVariantCapsMode, LengthPct, LengthPctAuto, ListStyleType, OverflowMode, OverflowWrap, PositionKind, TextAlign, TextWrapStyle, VerticalAlign};
 use crate::{BoxId, FragmentId};
@@ -5542,7 +5543,7 @@ fn reorder_inline_edges_for_bidi(items: &[Item], pool: &[Part], visuals: &[Visua
         edges.push((hi.saturating_sub(lo), item_idx, visual_idx, lo, hi, edge.is_line_left()));
     }
     if edges.is_empty() { return; }
-    edges.sort_by_key(|&(span_len, item_idx, _, _, _, _)| (span_len, item_idx));
+    sort_keyed(&mut edges, &mut |edge| (edge.0, edge.1));
     if edges.len() <= SMALL_EDGE_REORDER {
         reorder_small(items, pool, visuals, order, &edges);
     } else {
@@ -7816,7 +7817,7 @@ mod tests {
                 let (lo, hi) = old_range(items, item_idx, edge);
                 edges.push((hi.saturating_sub(lo), item_idx, visual_idx, lo, hi, edge.is_line_left()));
             }
-            edges.sort_by_key(|&(span_len, item_idx, _, _, _, _)| (span_len, item_idx));
+            crate::sort::sort_keyed(&mut edges, &mut |edge| (edge.0, edge.1));
             for (_, item_idx, visual_idx, lo, hi, line_left) in edges {
                 let Some((min_pos, max_pos)) = inner_visual_span(items, &[], visuals, order, lo, hi) else {
                     let partner = if item_idx == lo { hi } else { lo };

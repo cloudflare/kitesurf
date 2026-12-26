@@ -15,6 +15,7 @@ use super::record::CounterPieces;
 use super::styles::Styles;
 use super::walk::Records;
 use crate::dirty_nodes::DirtyNodes;
+use crate::sort::sort_keyed;
 
 /// The element's own style or the style around a box without one changed.
 pub(super) const DIRTY: u8 = 1;
@@ -161,8 +162,9 @@ impl Marks {
     fn finish(&mut self, doc: &Document, index_of: &impl Fn(NodeId) -> Option<u32>) {
         self.roots.clear();
         // Deepest first, then by record, so a root always comes before the roots below it.
-        self.candidates
-            .sort_unstable_by_key(|&(index, _, depth)| (u32::MAX - depth, index));
+        sort_keyed(&mut self.candidates, &mut |candidate| {
+            ((u32::MAX - candidate.2) as usize, candidate.0 as usize)
+        });
         for at in 0..self.candidates.len() {
             let (index, node, _) = self.candidates[at];
             if !self.has_marked_ancestor(doc, node, index, index_of) {

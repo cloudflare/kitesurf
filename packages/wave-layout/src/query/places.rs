@@ -5,14 +5,13 @@
 //! Where the fragments of a page are, sorted by their tops. A caret is in one place, and a walk
 //! through the whole page for each step would take longer the longer the page is.
 
-use std::cmp::Reverse;
-
 use rustc_hash::FxHashMap;
 
 use super::{collect_stacking, fragment_to_viewport, is_sticky, ScrollState};
 use crate::box_tree::BoxTree;
 use crate::fragment::{Fragment, FragmentPayload, FragmentTree};
 use crate::query_ext::has_vertical_lines;
+use crate::sort::{ordered_f32, reverse_u32, sort_keyed};
 use crate::FragmentId;
 
 #[cfg(test)]
@@ -51,7 +50,7 @@ struct Layer {
 
 impl Layer {
     fn sort(&mut self) {
-        self.rows.sort_by(|a, b| a.top.total_cmp(&b.top));
+        sort_keyed(&mut self.rows, &mut |row| (ordered_f32(row.top), 0));
         self.reach = vec![0.0; self.rows.len()];
         self.measure(0, self.rows.len());
     }
@@ -261,7 +260,7 @@ impl Places {
             (y, y)
         };
         let mut placed = self.in_rows(tree, scroll, rows, &[]);
-        placed.sort_unstable_by_key(|placed| Reverse(placed.rank));
+        sort_keyed(&mut placed, &mut |placed| (reverse_u32(placed.rank), 0));
         placed.into_iter().map(|placed| placed.id).collect()
     }
 }

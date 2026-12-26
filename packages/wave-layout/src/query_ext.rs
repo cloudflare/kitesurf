@@ -14,7 +14,7 @@ use crate::query::{
     raw_fragment_to_viewport, rect, rect_contains, sticky_offset, transform_local_rect,
     union_rects, HitTestResult, Places, Run, RunText, ScrollState, IDENTITY,
 };
-use crate::sort::stable_by;
+use crate::sort::{ordered_i32, sort_keyed};
 use crate::FragmentId;
 
 pub(crate) fn walk_fragments(tree: &FragmentTree, visit: &mut impl FnMut(FragmentId, &Fragment)) {
@@ -263,19 +263,19 @@ fn collect_hit_order(walk: &HitWalk<'_>, context: HitContext, out: &mut Vec<Frag
     let mut flow = FlowOrder::default();
     let mut counter = 0usize;
     collect_hit_participants(walk, root, offset, &mut counter, &mut flow, &mut buckets);
-    stable_by(&mut buckets.neg, &mut |a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    sort_keyed(&mut buckets.neg, &mut |a| (ordered_i32(a.0), a.1));
     for (_, _, context) in buckets.neg {
         collect_hit_order(walk, context, out);
     }
     flow.extend_into(out);
-    buckets.pos0.sort_by_key(|(order, _)| *order);
+    sort_keyed(&mut buckets.pos0, &mut |a| (a.0, 0));
     for (_, entry) in buckets.pos0 {
         match entry {
             ZeroOrder::Stack(context) => collect_hit_order(walk, context, out),
             ZeroOrder::Auto(local) => local.extend_into(out),
         }
     }
-    stable_by(&mut buckets.pos, &mut |a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    sort_keyed(&mut buckets.pos, &mut |a| (ordered_i32(a.0), a.1));
     for (_, _, context) in buckets.pos {
         collect_hit_order(walk, context, out);
     }
