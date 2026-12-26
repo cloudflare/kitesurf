@@ -65,10 +65,6 @@ impl<V> Default for IdMap<V> {
 }
 
 impl<V> IdMap<V> {
-    pub(super) fn new() -> Self {
-        Self::default()
-    }
-
     #[inline(always)]
     pub(super) fn get(&self, id: &u32) -> Option<&V> {
         match flat_index(*id) {
@@ -2549,7 +2545,7 @@ mod tests {
 
     #[test]
     fn flat_ids_round_trip_and_sparse_ids_overflow() {
-        let mut map: IdMap<u32> = IdMap::new();
+        let mut map: IdMap<u32> = IdMap::default();
         for id in 1..=64 {
             assert_eq!(map.insert(id, id * 10), None);
         }
