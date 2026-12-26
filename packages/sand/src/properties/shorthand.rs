@@ -149,6 +149,25 @@ fn decl(property: PropertyId, value: &str) -> ExpandedDecl {
     }
 }
 
+#[inline(never)]
+fn push_decl(out: &mut Vec<ExpandedDecl>, property: PropertyId, value: &str) {
+    out.push(ExpandedDecl {
+        property,
+        value: value.to_owned(),
+    });
+}
+
+#[inline(never)]
+fn push_decls(out: &mut Vec<ExpandedDecl>, items: &[(PropertyId, &str)]) {
+    out.reserve(items.len());
+    for &(property, value) in items {
+        out.push(ExpandedDecl {
+            property,
+            value: value.to_owned(),
+        });
+    }
+}
+
 /// True when a trimmed value has the length and first byte of a CSS-wide keyword.
 fn css_wide_candidate(trimmed: &str) -> bool {
     let Some(&first) = trimmed.as_bytes().first() else {
@@ -616,10 +635,10 @@ fn box4<'a>(tokens: &[&'a str]) -> Option<[&'a str; 4]> {
 fn box_sides(tokens: &[&str], props: [PropertyId; 4], out: &mut Vec<ExpandedDecl>) -> Option<()> {
     let values = box4(tokens)?;
     out.reserve(4);
-    out.push(decl(props[0], values[0]));
-    out.push(decl(props[1], values[1]));
-    out.push(decl(props[2], values[2]));
-    out.push(decl(props[3], values[3]));
+    push_decl(out, props[0], values[0]);
+    push_decl(out, props[1], values[1]);
+    push_decl(out, props[2], values[2]);
+    push_decl(out, props[3], values[3]);
     Some(())
 }
 
@@ -707,9 +726,9 @@ fn expand_border_all(
         (BorderLeftWidth, BorderLeftStyle, BorderLeftColor),
     ];
     for (w, s, c) in sides {
-        out.push(decl(w, width));
-        out.push(decl(s, style));
-        out.push(decl(c, color));
+        push_decl(out, w, width);
+        push_decl(out, s, style);
+        push_decl(out, c, color);
     }
     Some(())
 }
@@ -729,9 +748,9 @@ fn expand_border_sides(
         color.unwrap_or("initial"),
     ];
     for chunk in sides.chunks_exact(3) {
-        out.push(decl(chunk[0], values[0]));
-        out.push(decl(chunk[1], values[1]));
-        out.push(decl(chunk[2], values[2]));
+        push_decl(out, chunk[0], values[0]);
+        push_decl(out, chunk[1], values[1]);
+        push_decl(out, chunk[2], values[2]);
     }
     Some(())
 }
@@ -905,6 +924,7 @@ fn split_pos_layer(
     }
 }
 
+#[inline(never)]
 fn expand_pos_shorthand(
     tokens: &[&str],
     prop_x: PropertyId,
@@ -941,10 +961,11 @@ fn expand_pos_shorthand(
         xs.push(x);
         ys.push(y);
     }
-    out.extend([decl(prop_x, &xs.join(", ")), decl(prop_y, &ys.join(", "))]);
+    push_decls(out, &[(prop_x, &xs.join(", ")), (prop_y, &ys.join(", "))]);
     Some(())
 }
 
+#[inline(never)]
 fn expand_contain_intrinsic_size(
     tokens: &[&str],
     limits: &StyleLimits,
@@ -972,13 +993,14 @@ fn expand_contain_intrinsic_size(
     {
         return None;
     }
-    out.extend([
-        decl(ContainIntrinsicWidth, w),
-        decl(ContainIntrinsicHeight, h),
-    ]);
+    push_decls(
+        out,
+        &[(ContainIntrinsicWidth, w), (ContainIntrinsicHeight, h)],
+    );
     Some(())
 }
 
+#[inline(never)]
 fn expand_position_try(
     tokens: &[&str],
     limits: &StyleLimits,
@@ -1008,10 +1030,13 @@ fn expand_position_try(
     if !longhand_accepts(PositionTryFallbacks, &fallbacks, limits) {
         return None;
     }
-    out.extend([
-        decl(PositionTryOrder, order),
-        decl(PositionTryFallbacks, &fallbacks),
-    ]);
+    push_decls(
+        out,
+        &[
+            (PositionTryOrder, order),
+            (PositionTryFallbacks, &fallbacks),
+        ],
+    );
     Some(())
 }
 
@@ -1058,6 +1083,7 @@ fn parse_transition_layer<'a>(layer: &'a str, limits: &StyleLimits) -> Option<Tr
     })
 }
 
+#[inline(never)]
 fn expand_transition(
     tokens: &[&str],
     limits: &StyleLimits,
@@ -1080,13 +1106,16 @@ fn expand_transition(
     let join = |f: for<'a> fn(&TransLayer<'a>) -> &'a str| -> String {
         layers.iter().map(f).collect::<Vec<_>>().join(", ")
     };
-    out.extend([
-        decl(TransitionProperty, &join(|l| l.prop)),
-        decl(TransitionDuration, &join(|l| l.dur)),
-        decl(TransitionTimingFunction, &join(|l| l.timing)),
-        decl(TransitionDelay, &join(|l| l.delay)),
-        decl(TransitionBehavior, &join(|l| l.behavior)),
-    ]);
+    push_decls(
+        out,
+        &[
+            (TransitionProperty, &join(|l| l.prop)),
+            (TransitionDuration, &join(|l| l.dur)),
+            (TransitionTimingFunction, &join(|l| l.timing)),
+            (TransitionDelay, &join(|l| l.delay)),
+            (TransitionBehavior, &join(|l| l.behavior)),
+        ],
+    );
     Some(())
 }
 
@@ -1111,6 +1140,7 @@ fn collect_bi_group<'a>(
     }
 }
 
+#[inline(never)]
 fn expand_two_corner_radius(
     tokens: &[&str],
     first: PropertyId,
@@ -1133,7 +1163,7 @@ fn expand_two_corner_radius(
     }
     let (h1, h2) = (h[0], *h.get(1).unwrap_or(&h[0]));
     match v {
-        None => out.extend([decl(first, h1), decl(second, h2)]),
+        None => push_decls(out, &[(first, h1), (second, h2)]),
         Some(vt) => {
             if !(1..=2).contains(&vt.len()) {
                 return None;
@@ -1141,12 +1171,13 @@ fn expand_two_corner_radius(
             let (v1, v2) = (vt[0], *vt.get(1).unwrap_or(&vt[0]));
             let c1 = format!("{h1} {v1}");
             let c2 = format!("{h2} {v2}");
-            out.extend([decl(first, &c1), decl(second, &c2)]);
+            push_decls(out, &[(first, &c1), (second, &c2)]);
         }
     }
     Some(())
 }
 
+#[inline(never)]
 fn expand_columns(
     tokens: &[&str],
     limits: &StyleLimits,
@@ -1194,12 +1225,15 @@ fn expand_columns(
     if non_wrap > 2 || (non_wrap == 0 && wrap.is_none()) {
         return None;
     }
-    out.extend([
-        decl(ColumnWidth, width.unwrap_or("auto")),
-        decl(ColumnCount, count.unwrap_or("auto")),
-        decl(ColumnHeight, height),
-        decl(ColumnWrap, wrap.unwrap_or("auto")),
-    ]);
+    push_decls(
+        out,
+        &[
+            (ColumnWidth, width.unwrap_or("auto")),
+            (ColumnCount, count.unwrap_or("auto")),
+            (ColumnHeight, height),
+            (ColumnWrap, wrap.unwrap_or("auto")),
+        ],
+    );
     Some(())
 }
 
@@ -1264,6 +1298,7 @@ fn parse_animation_layer<'a>(layer: &'a str, limits: &StyleLimits) -> Option<Ani
     })
 }
 
+#[inline(never)]
 fn expand_animation(
     tokens: &[&str],
     limits: &StyleLimits,
@@ -1286,26 +1321,30 @@ fn expand_animation(
     let join = |f: for<'a> fn(&AnimLayer<'a>) -> &'a str| -> String {
         layers.iter().map(f).collect::<Vec<_>>().join(", ")
     };
-    out.extend([
-        decl(AnimationName, &join(|l| l.name)),
-        decl(AnimationDuration, &join(|l| l.dur)),
-        decl(AnimationTimingFunction, &join(|l| l.timing)),
-        decl(AnimationDelay, &join(|l| l.delay)),
-        decl(AnimationIterationCount, &join(|l| l.iter)),
-        decl(AnimationDirection, &join(|l| l.dir)),
-        decl(AnimationFillMode, &join(|l| l.fill)),
-        decl(AnimationPlayState, &join(|l| l.state)),
-    ]);
+    push_decls(
+        out,
+        &[
+            (AnimationName, &join(|l| l.name)),
+            (AnimationDuration, &join(|l| l.dur)),
+            (AnimationTimingFunction, &join(|l| l.timing)),
+            (AnimationDelay, &join(|l| l.delay)),
+            (AnimationIterationCount, &join(|l| l.iter)),
+            (AnimationDirection, &join(|l| l.dir)),
+            (AnimationFillMode, &join(|l| l.fill)),
+            (AnimationPlayState, &join(|l| l.state)),
+        ],
+    );
     Some(())
 }
 
+#[inline(never)]
 fn expand_text_box(
     tokens: &[&str],
     limits: &StyleLimits,
     out: &mut Vec<ExpandedDecl>,
 ) -> Option<()> {
     if tokens.len() == 1 && tokens[0].eq_ignore_ascii_case("normal") {
-        out.extend([decl(TextBoxTrim, "none"), decl(TextBoxEdge, "auto")]);
+        push_decls(out, &[(TextBoxTrim, "none"), (TextBoxEdge, "auto")]);
         return Some(());
     }
     if tokens.is_empty() || tokens.len() > 3 {
@@ -1327,10 +1366,11 @@ fn expand_text_box(
     if !longhand_accepts(TextBoxEdge, &edge, limits) {
         return None;
     }
-    out.extend([decl(TextBoxTrim, trim), decl(TextBoxEdge, &edge)]);
+    push_decls(out, &[(TextBoxTrim, trim), (TextBoxEdge, &edge)]);
     Some(())
 }
 
+#[inline(never)]
 fn expand_text_emphasis(
     tokens: &[&str],
     limits: &StyleLimits,
@@ -1355,13 +1395,17 @@ fn expand_text_emphasis(
     if !longhand_accepts(TextEmphasisStyle, &style_s, limits) {
         return None;
     }
-    out.extend([
-        decl(TextEmphasisStyle, &style_s),
-        decl(TextEmphasisColor, color.unwrap_or("currentcolor")),
-    ]);
+    push_decls(
+        out,
+        &[
+            (TextEmphasisStyle, &style_s),
+            (TextEmphasisColor, color.unwrap_or("currentcolor")),
+        ],
+    );
     Some(())
 }
 
+#[inline(never)]
 fn expand_border_image(
     tokens: &[&str],
     limits: &StyleLimits,
@@ -1442,16 +1486,20 @@ fn expand_border_image(
     {
         return None;
     }
-    out.extend([
-        decl(BorderImageOutset, &outset_s),
-        decl(BorderImageRepeat, &repeat_s),
-        decl(BorderImageSlice, &slice_s),
-        decl(BorderImageSource, source_s),
-        decl(BorderImageWidth, &width_s),
-    ]);
+    push_decls(
+        out,
+        &[
+            (BorderImageOutset, &outset_s),
+            (BorderImageRepeat, &repeat_s),
+            (BorderImageSlice, &slice_s),
+            (BorderImageSource, source_s),
+            (BorderImageWidth, &width_s),
+        ],
+    );
     Some(())
 }
 
+#[inline(never)]
 fn expand_block_step(
     tokens: &[&str],
     limits: &StyleLimits,
@@ -1474,23 +1522,30 @@ fn expand_block_step(
             return None;
         }
     }
-    out.extend([
-        decl(BlockStepSize, size.unwrap_or("none")),
-        decl(BlockStepInsert, insert.unwrap_or("margin-box")),
-        decl(BlockStepAlign, align.unwrap_or("auto")),
-        decl(BlockStepRound, round.unwrap_or("up")),
-    ]);
+    push_decls(
+        out,
+        &[
+            (BlockStepSize, size.unwrap_or("none")),
+            (BlockStepInsert, insert.unwrap_or("margin-box")),
+            (BlockStepAlign, align.unwrap_or("auto")),
+            (BlockStepRound, round.unwrap_or("up")),
+        ],
+    );
     Some(())
 }
 
+#[inline(never)]
 fn expand_font_synthesis(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
     if tokens.len() == 1 && tokens[0].eq_ignore_ascii_case("none") {
-        out.extend([
-            decl(FontSynthesisWeight, "none"),
-            decl(FontSynthesisStyle, "none"),
-            decl(FontSynthesisSmallCaps, "none"),
-            decl(FontSynthesisPosition, "none"),
-        ]);
+        push_decls(
+            out,
+            &[
+                (FontSynthesisWeight, "none"),
+                (FontSynthesisStyle, "none"),
+                (FontSynthesisSmallCaps, "none"),
+                (FontSynthesisPosition, "none"),
+            ],
+        );
         return Some(());
     }
     if tokens.is_empty() || tokens.len() > 4 {
@@ -1512,15 +1567,19 @@ fn expand_font_synthesis(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option
             return None;
         }
     }
-    out.extend([
-        decl(FontSynthesisWeight, weight.unwrap_or("none")),
-        decl(FontSynthesisStyle, style.unwrap_or("none")),
-        decl(FontSynthesisSmallCaps, caps.unwrap_or("none")),
-        decl(FontSynthesisPosition, pos.unwrap_or("none")),
-    ]);
+    push_decls(
+        out,
+        &[
+            (FontSynthesisWeight, weight.unwrap_or("none")),
+            (FontSynthesisStyle, style.unwrap_or("none")),
+            (FontSynthesisSmallCaps, caps.unwrap_or("none")),
+            (FontSynthesisPosition, pos.unwrap_or("none")),
+        ],
+    );
     Some(())
 }
 
+#[inline(never)]
 fn expand_font_variant(
     tokens: &[&str],
     limits: &StyleLimits,
@@ -1528,20 +1587,23 @@ fn expand_font_variant(
 ) -> Option<()> {
     if tokens.len() == 1 && tokens[0].eq_ignore_ascii_case("normal") {
         for p in longhands_for(FontVariant) {
-            out.push(decl(*p, "normal"));
+            push_decl(out, *p, "normal");
         }
         return Some(());
     }
     if tokens.len() == 1 && tokens[0].eq_ignore_ascii_case("none") {
-        out.extend([
-            decl(FontVariantAlternates, "normal"),
-            decl(FontVariantCaps, "normal"),
-            decl(FontVariantEastAsian, "normal"),
-            decl(FontVariantLigatures, "none"),
-            decl(FontVariantNumeric, "normal"),
-            decl(FontVariantPosition, "normal"),
-            decl(FontVariantEmoji, "normal"),
-        ]);
+        push_decls(
+            out,
+            &[
+                (FontVariantAlternates, "normal"),
+                (FontVariantCaps, "normal"),
+                (FontVariantEastAsian, "normal"),
+                (FontVariantLigatures, "none"),
+                (FontVariantNumeric, "normal"),
+                (FontVariantPosition, "normal"),
+                (FontVariantEmoji, "normal"),
+            ],
+        );
         return Some(());
     }
     if tokens.is_empty() {
@@ -1603,15 +1665,18 @@ fn expand_font_variant(
     {
         return None;
     }
-    out.extend([
-        decl(FontVariantAlternates, &alt_s),
-        decl(FontVariantCaps, caps.unwrap_or("normal")),
-        decl(FontVariantEastAsian, &ea_s),
-        decl(FontVariantLigatures, &lig_s),
-        decl(FontVariantNumeric, &num_s),
-        decl(FontVariantPosition, pos.unwrap_or("normal")),
-        decl(FontVariantEmoji, emoji.unwrap_or("normal")),
-    ]);
+    push_decls(
+        out,
+        &[
+            (FontVariantAlternates, &alt_s),
+            (FontVariantCaps, caps.unwrap_or("normal")),
+            (FontVariantEastAsian, &ea_s),
+            (FontVariantLigatures, &lig_s),
+            (FontVariantNumeric, &num_s),
+            (FontVariantPosition, pos.unwrap_or("normal")),
+            (FontVariantEmoji, emoji.unwrap_or("normal")),
+        ],
+    );
     Some(())
 }
 
@@ -1773,6 +1838,7 @@ fn parse_mask_layer(layer: &str, limits: &StyleLimits) -> Option<MaskLayer> {
     })
 }
 
+#[inline(never)]
 fn expand_mask(tokens: &[&str], limits: &StyleLimits, out: &mut Vec<ExpandedDecl>) -> Option<()> {
     let joined = tokens.join(" ");
     let raw_layers = crate::computed::shapes::split_tokens(
@@ -1791,20 +1857,24 @@ fn expand_mask(tokens: &[&str], limits: &StyleLimits, out: &mut Vec<ExpandedDecl
     let join = |f: fn(&MaskLayer) -> &str| -> String {
         layers.iter().map(f).collect::<Vec<_>>().join(", ")
     };
-    out.extend([
-        decl(MaskMode, &join(|l| &l.mode)),
-        decl(MaskRepeat, &join(|l| &l.repeat)),
-        decl(MaskClip, &join(|l| &l.clip)),
-        decl(MaskOrigin, &join(|l| &l.origin)),
-        decl(MaskComposite, &join(|l| &l.composite)),
-        decl(MaskPositionX, &join(|l| &l.pos_x)),
-        decl(MaskPositionY, &join(|l| &l.pos_y)),
-        decl(MaskSize, &join(|l| &l.size)),
-        decl(MaskImage, &join(|l| &l.image)),
-    ]);
+    push_decls(
+        out,
+        &[
+            (MaskMode, &join(|l| &l.mode)),
+            (MaskRepeat, &join(|l| &l.repeat)),
+            (MaskClip, &join(|l| &l.clip)),
+            (MaskOrigin, &join(|l| &l.origin)),
+            (MaskComposite, &join(|l| &l.composite)),
+            (MaskPositionX, &join(|l| &l.pos_x)),
+            (MaskPositionY, &join(|l| &l.pos_y)),
+            (MaskSize, &join(|l| &l.size)),
+            (MaskImage, &join(|l| &l.image)),
+        ],
+    );
     Some(())
 }
 
+#[inline(never)]
 fn expand_background(
     tokens: &[&str],
     limits: &StyleLimits,
@@ -1831,10 +1901,13 @@ fn expand_background(
         images.push(image);
     }
     let image_val = images.join(", ");
-    out.extend([
-        decl(BackgroundColor, final_color.unwrap_or("initial")),
-        decl(BackgroundImage, &image_val),
-    ]);
+    push_decls(
+        out,
+        &[
+            (BackgroundColor, final_color.unwrap_or("initial")),
+            (BackgroundImage, &image_val),
+        ],
+    );
     Some(())
 }
 
@@ -1851,6 +1924,7 @@ fn split_slash_parts(tokens: &[&str]) -> Option<Vec<String>> {
     Some(parts)
 }
 
+#[inline(never)]
 fn expand_container(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
     let parts = split_slash_parts(tokens)?;
     let (names, kind) = match parts.as_slice() {
@@ -1867,8 +1941,8 @@ fn expand_container(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> 
     if none && names.contains(' ') {
         return None;
     }
-    out.push(decl(ContainerName, names));
-    out.push(decl(ContainerType, kind));
+    push_decl(out, ContainerName, names);
+    push_decl(out, ContainerType, kind);
     Some(())
 }
 
@@ -1905,10 +1979,13 @@ fn expand_grid_line(
         Some(p) => grid::parse_grid_line(p)?,
         None => auto_line(&start),
     };
-    out.extend([
-        decl(props[0], &grid_line_text(&start)),
-        decl(props[1], &grid_line_text(&end)),
-    ]);
+    push_decls(
+        out,
+        &[
+            (props[0], &grid_line_text(&start)),
+            (props[1], &grid_line_text(&end)),
+        ],
+    );
     Some(())
 }
 #[cold]
@@ -1953,7 +2030,7 @@ fn expand_grid_area(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> 
         .into_iter()
         .zip(values)
     {
-        out.push(decl(p, &v));
+        push_decl(out, p, &v);
     }
     Some(())
 }
@@ -1977,11 +2054,14 @@ fn expand_grid_template_into(
     }
     if let Some(k) = parse_css_wide(raw) {
         let t = css_wide_text(k);
-        out.extend([
-            decl(GridTemplateRows, t),
-            decl(GridTemplateColumns, t),
-            decl(GridTemplateAreas, t),
-        ]);
+        push_decls(
+            out,
+            &[
+                (GridTemplateRows, t),
+                (GridTemplateColumns, t),
+                (GridTemplateAreas, t),
+            ],
+        );
         return Some(());
     }
     let tokens = split_components(raw, limits)?;
@@ -2008,11 +2088,14 @@ fn expand_grid(raw_value: &str, limits: &StyleLimits, out: &mut Vec<ExpandedDecl
     let pieces = flatten_grid_pieces(&tokens, limits)?;
     if let Some(parts) = parse_grid_template_pieces(&pieces, limits) {
         grid_template_decls(parts.areas.as_deref(), &parts.rows, &parts.columns, out);
-        out.extend([
-            decl(GridAutoFlow, "row"),
-            decl(GridAutoRows, "initial"),
-            decl(GridAutoColumns, "initial"),
-        ]);
+        push_decls(
+            out,
+            &[
+                (GridAutoFlow, "row"),
+                (GridAutoRows, "initial"),
+                (GridAutoColumns, "initial"),
+            ],
+        );
         return Some(());
     }
     expand_grid_auto_flow(&pieces, limits, out)
@@ -2376,32 +2459,35 @@ fn expand_font(tokens: &[&str], limits: &StyleLimits, out: &mut Vec<ExpandedDecl
         None => "normal".to_owned(),
     };
     let caps_text = if caps { "small-caps" } else { "normal" };
-    out.extend([
-        decl(FontStyle, &style_text),
-        decl(FontVariantAlternates, "normal"),
-        decl(FontVariantCaps, caps_text),
-        decl(FontVariantEastAsian, "normal"),
-        decl(FontVariantLigatures, "normal"),
-        decl(FontVariantNumeric, "normal"),
-        decl(FontVariantPosition, "normal"),
-        decl(FontWeight, weight.unwrap_or("normal")),
-        decl(FontWidth, width.unwrap_or("normal")),
-        decl(FontSize, size),
-        decl(LineHeight, line_height),
-        decl(FontFamily, &family_text),
-        decl(FontOpticalSizing, "auto"),
-        decl(FontVariationSettings, "normal"),
-        decl(FontKerning, "auto"),
-        decl(FontFeatureSettings, "normal"),
-        decl(FontLanguageOverride, "normal"),
-        decl(FontSizeAdjust, "none"),
-        decl(FontVariantEmoji, "normal"),
-    ]);
+    push_decls(
+        out,
+        &[
+            (FontStyle, &style_text),
+            (FontVariantAlternates, "normal"),
+            (FontVariantCaps, caps_text),
+            (FontVariantEastAsian, "normal"),
+            (FontVariantLigatures, "normal"),
+            (FontVariantNumeric, "normal"),
+            (FontVariantPosition, "normal"),
+            (FontWeight, weight.unwrap_or("normal")),
+            (FontWidth, width.unwrap_or("normal")),
+            (FontSize, size),
+            (LineHeight, line_height),
+            (FontFamily, &family_text),
+            (FontOpticalSizing, "auto"),
+            (FontVariationSettings, "normal"),
+            (FontKerning, "auto"),
+            (FontFeatureSettings, "normal"),
+            (FontLanguageOverride, "normal"),
+            (FontSizeAdjust, "none"),
+            (FontVariantEmoji, "normal"),
+        ],
+    );
     Some(())
 }
 
 fn flex_decls(g: &str, s: &str, b: &str, out: &mut Vec<ExpandedDecl>) {
-    out.extend([decl(FlexGrow, g), decl(FlexShrink, s), decl(FlexBasis, b)]);
+    push_decls(out, &[(FlexGrow, g), (FlexShrink, s), (FlexBasis, b)]);
 }
 #[cold]
 #[inline(never)]
@@ -2491,10 +2577,13 @@ fn expand_flex_flow(
     if i != tokens.len() || (direction.is_none() && wrap.is_none()) {
         return None;
     }
-    out.extend([
-        decl(FlexDirection, direction.unwrap_or("row")),
-        decl(FlexWrap, wrap.as_deref().unwrap_or("nowrap")),
-    ]);
+    push_decls(
+        out,
+        &[
+            (FlexDirection, direction.unwrap_or("row")),
+            (FlexWrap, wrap.as_deref().unwrap_or("nowrap")),
+        ],
+    );
     Some(())
 }
 
@@ -2505,7 +2594,7 @@ fn expand_gap(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
         [a, b] => (*a, *b),
         _ => return None,
     };
-    out.extend([decl(RowGap, row), decl(ColumnGap, column)]);
+    push_decls(out, &[(RowGap, row), (ColumnGap, column)]);
     Some(())
 }
 
@@ -2520,7 +2609,7 @@ fn expand_overflow(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
     if !keyword_in(x, KEYWORDS) || !keyword_in(y, KEYWORDS) {
         return None;
     }
-    out.extend([decl(OverflowX, x), decl(OverflowY, y)]);
+    push_decls(out, &[(OverflowX, x), (OverflowY, y)]);
     Some(())
 }
 
@@ -2537,7 +2626,7 @@ fn expand_place(
         [first, second] => (*first, *second),
         _ => return None,
     };
-    out.extend([decl(align, a), decl(justify, j)]);
+    push_decls(out, &[(align, a), (justify, j)]);
     Some(())
 }
 
@@ -2595,7 +2684,7 @@ fn expand_place_align(
         return None;
     }
     let (a, j) = (normalize_alignment(a), normalize_alignment(j));
-    out.extend([decl(align, &a), decl(justify, &j)]);
+    push_decls(out, &[(align, &a), (justify, &j)]);
     Some(())
 }
 
@@ -2642,15 +2731,19 @@ fn expand_text_decoration(
         }
         return None;
     }
-    out.extend([
-        decl(TextDecorationLine, lines.as_deref().unwrap_or("initial")),
-        decl(TextDecorationStyle, style.unwrap_or("initial")),
-        decl(TextDecorationColor, color.unwrap_or("initial")),
-        decl(TextDecorationThickness, thickness.unwrap_or("initial")),
-    ]);
+    push_decls(
+        out,
+        &[
+            (TextDecorationLine, lines.as_deref().unwrap_or("initial")),
+            (TextDecorationStyle, style.unwrap_or("initial")),
+            (TextDecorationColor, color.unwrap_or("initial")),
+            (TextDecorationThickness, thickness.unwrap_or("initial")),
+        ],
+    );
     Some(())
 }
 
+#[inline(never)]
 fn expand_text_wrap(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
     let mut mode = None;
     let mut style = None;
@@ -2664,8 +2757,8 @@ fn expand_text_wrap(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> 
         }
     }
     (mode.is_some() || style.is_some()).then_some(())?;
-    out.push(decl(TextWrapMode, mode.unwrap_or("initial")));
-    out.push(decl(TextWrapStyle, style.unwrap_or("initial")));
+    push_decl(out, TextWrapMode, mode.unwrap_or("initial"));
+    push_decl(out, TextWrapStyle, style.unwrap_or("initial"));
     Some(())
 }
 
@@ -2682,6 +2775,7 @@ fn is_collapse_keyword(tok: &str) -> bool {
     )
 }
 
+#[inline(never)]
 fn expand_white_space(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
     let legacy = match tokens {
         [only] if keyword_in(only, &["normal"]) => Some(("collapse", "wrap")),
@@ -2693,8 +2787,8 @@ fn expand_white_space(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()
         _ => None,
     };
     if let Some((collapse, mode)) = legacy {
-        out.push(decl(TextWrapMode, mode));
-        out.push(decl(WhiteSpaceCollapse, collapse));
+        push_decl(out, TextWrapMode, mode);
+        push_decl(out, WhiteSpaceCollapse, collapse);
         return Some(());
     }
     let (collapse, mode) = match tokens {
@@ -2704,8 +2798,8 @@ fn expand_white_space(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()
         [a, b] if keyword_in(a, &["wrap", "nowrap"]) && is_collapse_keyword(b) => (*b, *a),
         _ => return None,
     };
-    out.push(decl(TextWrapMode, mode));
-    out.push(decl(WhiteSpaceCollapse, collapse));
+    push_decl(out, TextWrapMode, mode);
+    push_decl(out, WhiteSpaceCollapse, collapse);
     Some(())
 }
 
@@ -2749,11 +2843,14 @@ fn expand_list_style(
         (0, t, i) => (i.unwrap_or("initial"), t.unwrap_or("initial")),
         _ => return None,
     };
-    out.extend([
-        decl(ListStyleType, ty),
-        decl(ListStylePosition, pos),
-        decl(ListStyleImage, image),
-    ]);
+    push_decls(
+        out,
+        &[
+            (ListStyleType, ty),
+            (ListStylePosition, pos),
+            (ListStyleImage, image),
+        ],
+    );
     Some(())
 }
 

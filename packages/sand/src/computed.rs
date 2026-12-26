@@ -312,15 +312,6 @@ impl<T: Clone + Eq + Hash, Id: PoolIndex> InheritedInterner<T, Id> {
         self.intern_new(value, hash, project)
     }
 
-    fn intern_ref<F: Fn(T) -> T>(&mut self, value: &T, project: F) -> Id {
-        self.inner.ensure_slots();
-        let hash = hash_item(value);
-        if let Some(id) = self.inner.lookup_id(hash, value) {
-            return id;
-        }
-        self.intern_new(value.clone(), hash, project)
-    }
-
     #[cold]
     #[inline(never)]
     fn intern_new<F: Fn(T) -> T>(&mut self, value: T, hash: u32, project: F) -> Id {
@@ -564,19 +555,21 @@ impl StylePool {
     }
 
     pub fn intern_rare_layout(&mut self, rare: RareLayout) -> RareLayoutId {
-        let project = RareLayout::inherited_projection;
-        if rare.is_canonical() {
-            return self.rares.intern_ref(&rare, project);
-        }
-        self.rares.intern(rare.canonical(), project)
+        let rare = if rare.is_canonical() {
+            rare
+        } else {
+            rare.canonical()
+        };
+        self.rares.intern(rare, RareLayout::inherited_projection)
     }
 
     pub fn intern_paint(&mut self, paint: PaintStyle) -> PaintStyleId {
-        let project = PaintStyle::inherited_projection;
-        if paint.is_canonical() {
-            return self.paints.intern_ref(&paint, project);
-        }
-        self.paints.intern(paint.canonical(), project)
+        let paint = if paint.is_canonical() {
+            paint
+        } else {
+            paint.canonical()
+        };
+        self.paints.intern(paint, PaintStyle::inherited_projection)
     }
 
     pub fn intern_ext(&mut self, style: ExtStyle) -> ExtId {

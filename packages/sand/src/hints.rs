@@ -154,7 +154,22 @@ fn collect_html_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
     }
 }
 
+#[inline(never)]
+fn push_hint(out: &mut Hints, prop: PropertyId, value: &str) {
+    out.push((prop, value.to_owned()));
+}
+
+#[inline(never)]
+fn push_hints(out: &mut Hints, items: &[(PropertyId, &str)]) {
+    out.reserve(items.len());
+    for &(prop, value) in items {
+        out.push((prop, value.to_owned()));
+    }
+}
+
+#[inline(never)]
 fn push_all(out: &mut Hints, props: &[PropertyId], value: &str) {
+    out.reserve(props.len());
     for &prop in props {
         out.push((prop, value.to_owned()));
     }
@@ -359,7 +374,7 @@ fn alignment<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
             .map(str::trim_ascii)
             .and_then(|raw| ci_pick(raw, &["top", "middle", "bottom", "baseline"]));
         if let Some(value) = value {
-            out.push((VerticalAlign, value.to_owned()));
+            push_hint(out, VerticalAlign, value);
         }
     }
     let replaced =
@@ -386,27 +401,29 @@ fn alignment<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
     ];
     let align = ci_pick(raw.trim_ascii(), &options);
     match (tag, align) {
-        ("table", Some(side @ ("left" | "right"))) => out.push((Float, side.to_owned())),
+        ("table", Some(side @ ("left" | "right"))) => push_hint(out, Float, side),
         ("table", Some("center" | "middle")) => push_all(out, &MARGIN_X, "auto"),
-        ("caption", Some(side @ ("top" | "bottom"))) => out.push((CaptionSide, side.to_owned())),
+        ("caption", Some(side @ ("top" | "bottom"))) => push_hint(out, CaptionSide, side),
         ("hr", Some("left")) => push_margin_x(out, "0", "auto"),
         ("hr", Some("right")) => push_margin_x(out, "auto", "0"),
         ("hr", Some("center" | "middle")) => push_all(out, &MARGIN_X, "auto"),
-        (_, Some(side)) => out.extend(align_value(side).map(|value| (TextAlign, value.to_owned()))),
+        (_, Some(side)) => {
+            if let Some(value) = align_value(side) {
+                push_hint(out, TextAlign, value);
+            }
+        }
         (_, None) => {}
     }
 }
 
 fn push_margin_x(out: &mut Hints, left: &str, right: &str) {
-    out.push((MarginLeft, left.to_owned()));
-    out.push((MarginRight, right.to_owned()));
+    push_hints(out, &[(MarginLeft, left), (MarginRight, right)]);
 }
 
 fn push_replaced_align(raw: &str, out: &mut Hints) {
     let value = raw.trim_ascii();
     if let Some(side) = ci_pick(value, &["left", "right"]) {
-        out.push((Float, side.to_owned()));
-        out.push((VerticalAlign, "top".to_owned()));
+        push_hints(out, &[(Float, side), (VerticalAlign, "top")]);
         return;
     }
     let options = [
@@ -428,7 +445,7 @@ fn push_replaced_align(raw: &str, out: &mut Hints) {
         Some("absbottom") => "bottom",
         _ => return,
     };
-    out.push((VerticalAlign, mapped.to_owned()));
+    push_hint(out, VerticalAlign, mapped);
 }
 
 fn direction<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
@@ -436,7 +453,7 @@ fn direction<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
         return;
     };
     if let Some(value) = ci_pick(raw.trim_ascii(), &["ltr", "rtl"]) {
-        out.push((Direction, value.to_owned()));
+        push_hint(out, Direction, value);
     }
 }
 
@@ -480,7 +497,7 @@ fn push_frame(out: &mut Hints, raw: &str) -> bool {
     push_all(out, &BORDER_WIDTHS, "1px");
     for (&prop, shown) in BORDER_STYLES.iter().zip(sides) {
         let style = if shown { "solid" } else { "hidden" };
-        out.push((prop, style.to_owned()));
+        push_hint(out, prop, style);
     }
     true
 }
@@ -501,8 +518,7 @@ fn parse_border_width(raw: &str) -> u32 {
 }
 
 fn push_white_space(out: &mut Hints, collapse: &str, mode: &str) {
-    out.push((WhiteSpaceCollapse, collapse.to_owned()));
-    out.push((TextWrapMode, mode.to_owned()));
+    push_hints(out, &[(WhiteSpaceCollapse, collapse), (TextWrapMode, mode)]);
 }
 
 fn cell_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
@@ -538,7 +554,7 @@ fn font_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
         out.push((FontFamily, face));
     }
     if let Some(size) = dom.attr_value(node, "size").and_then(font_size) {
-        out.push((FontSize, size.to_owned()));
+        push_hint(out, FontSize, size);
     }
 }
 
@@ -581,7 +597,7 @@ fn rule_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
     }
     if let Some(size) = dom.attr_value(node, "size").map(parse_leading_integer) {
         if size <= 1 {
-            out.push((BorderBottomWidth, "0px".to_owned()));
+            push_hint(out, BorderBottomWidth, "0px");
         } else {
             out.push((Height, format!("{}px", size - 2)));
         }
@@ -594,9 +610,9 @@ fn line_break_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
     };
     let value = raw.trim_ascii();
     if let Some(side) = ci_pick(value, &["left", "right"]) {
-        out.push((Clear, side.to_owned()));
+        push_hint(out, Clear, side);
     } else if ci_pick(value, &["all", "both"]).is_some() {
-        out.push((Clear, "both".to_owned()));
+        push_hint(out, Clear, "both");
     }
 }
 
@@ -621,7 +637,7 @@ fn list_hints<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
         _ => numbering.or(bullet),
     };
     if let Some(style) = style {
-        out.push((ListStyleType, style.to_owned()));
+        push_hint(out, ListStyleType, style);
     }
 }
 
@@ -665,7 +681,7 @@ fn collect_svg_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b' ');
         if valid {
-            out.push((Display, value.to_owned()));
+            push_hint(out, Display, value);
         }
     }
 }

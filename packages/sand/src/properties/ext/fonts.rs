@@ -273,13 +273,12 @@ fn feature_switch(value: ExtValue) -> Option<ExtValue> {
 }
 
 /// Sort settings by tag and keep the last value of each repeated tag.
-fn dedup_settings(mut entries: Vec<(Box<str>, ExtValue)>) -> Vec<(Box<str>, ExtValue)> {
-    entries.sort_by_cached_key(|entry| entry.0.clone());
+fn dedup_settings(entries: Vec<(Box<str>, ExtValue)>) -> Vec<(Box<str>, ExtValue)> {
     let mut out: Vec<(Box<str>, ExtValue)> = Vec::with_capacity(entries.len());
     for entry in entries {
-        match out.last_mut() {
-            Some(last) if last.0 == entry.0 => *last = entry,
-            _ => out.push(entry),
+        match out.binary_search_by(|item| item.0.as_ref().cmp(entry.0.as_ref())) {
+            Ok(idx) => out[idx] = entry,
+            Err(idx) => out.insert(idx, entry),
         }
     }
     out
