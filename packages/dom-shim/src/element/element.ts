@@ -1967,8 +1967,12 @@ class Element extends NodeBase implements Idl.Element {
     }
     const prevSibling = this.previousSibling || null;
     const nextSibling = this.nextSibling || null;
-    const contextNs = isElementNode(parent) ? parent.namespaceURI : HTML_NS;
-    const contextLocalName = isElementNode(parent) ? parent.localName || "div" : "body";
+    // An XML document keeps the neutral HTML <div> context: the HTML fragment parser would
+    // apply raw-text, foreign-content and table rules from an XML parent's name.
+    const xml = isXmlDocument(this);
+    const useParent = !xml && isElementNode(parent);
+    const contextNs = useParent ? parent.namespaceURI : HTML_NS;
+    const contextLocalName = useParent ? parent.localName || "div" : xml ? "div" : "body";
     const scriptingOff = inScriptlessDocument(this);
     demandSvgTextOutlines(htmlText, contextNs);
     // Verbatim keeps a colon in the local name: createElementNS would split a

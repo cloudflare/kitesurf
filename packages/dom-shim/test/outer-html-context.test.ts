@@ -618,3 +618,18 @@ it("keeps a colon in a parsed SVG parent's local name for the scratch context", 
   });
   expect(parent?.firstElementChild?.namespaceURI).toBe(SVG_NS);
 });
+
+it("keeps the neutral HTML div context in an XML document", () => {
+  const doc = page.implementation.createDocument(null, "root", null);
+  const parent = doc.createElementNS(HTML_NS, "title");
+  doc.documentElement?.appendChild(parent);
+  const child = doc.createElementNS(HTML_NS, "span");
+  parent.appendChild(child);
+
+  child.outerHTML = "<wrap><p>hi</p></wrap>";
+
+  expect(dom.setInnerHtmlCalls[0]).toMatchObject({
+    contextNs: HTML_NS,
+    contextLocalName: "div",
+  });
+});
