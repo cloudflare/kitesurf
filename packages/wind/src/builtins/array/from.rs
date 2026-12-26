@@ -166,7 +166,7 @@ fn from_plain_set_mapped(
                 ) else {
                     return Ok(());
                 };
-                let mapped = match mapper.call(vm, host, [value, index_key(index)]) {
+                let mapped = match mapper.call(vm, host, &[value, index_key(index)]) {
                     Ok(mapped) => mapped,
                     Err(error) => {
                         close_plain_set_on_error(vm, host, items, cursor, &error);
@@ -401,7 +401,7 @@ fn store_mapped(
     value: Value,
 ) -> R<()> {
     let mapped = match mapper {
-        Some(mapper) => mapper.call(vm, host, [value, index_key(index)])?,
+        Some(mapper) => mapper.call(vm, host, &[value, index_key(index)])?,
         None => value,
     };
     vm.root_temp(mapped);

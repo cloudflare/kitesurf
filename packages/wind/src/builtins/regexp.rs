@@ -15,7 +15,7 @@ use super::regexp_cache::{
     RegExpMatch, advance_string_index, alloc_regexp, escape_regexp_pattern, escape_regexp_source,
     parse_regexp_flags_from_heap,
 };
-use plain::{Part, Replacement, parts_of};
+use plain::{Part, Replacement, Units, parts_of};
 use super::{
     FALSE, R, TRUE, alloc_proto, arg, err, fresh_object, make_array, make_array_owned, sval,
     to_bool, to_num, to_str, with_roots,
@@ -749,7 +749,11 @@ fn substitute(
     captures: &[Option<Vec<u16>>],
     named: V,
 ) -> R<Vec<u16>> {
-    let parts = parts_of(&job.template, captures.len(), !named.is_undefined());
+    let parts = parts_of(
+        Units::Wide(&job.template),
+        captures.len(),
+        !named.is_undefined(),
+    );
     let input = &job.input_units;
     let end = pos.saturating_add(matched.len()).min(input.len());
     let mut out = Vec::with_capacity(job.template.len());

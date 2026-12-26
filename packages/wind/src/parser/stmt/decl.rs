@@ -275,7 +275,7 @@ impl Parser<'_> {
         kind: VarKind,
         in_for_head: bool,
     ) -> Result<Range, JsError> {
-        let mut decls: SmallVec<[VarDeclarator; 4]> = SmallVec::new();
+        let mut decls: Vec<VarDeclarator> = Vec::new();
         let mut lexical_names: SmallVec<[BoundName; 8]> = SmallVec::new();
         loop {
             let pat = self.parse_binding_pattern(kind != VarKind::Var)?;

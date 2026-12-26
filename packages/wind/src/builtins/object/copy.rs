@@ -372,7 +372,7 @@ fn from_entries_map_fast(vm: &mut Vm, iterable: Value, id: ObjectId) -> Option<V
     if len > usize::from(MAX_SHAPE_PROPS) {
         return None;
     }
-    let mut pairs: SmallVec<[(Atom, Value); 16]> = SmallVec::with_capacity(len);
+    let mut pairs: SmallVec<[(Atom, Value); 8]> = SmallVec::with_capacity(len);
     if !collect_map_atom_entries(vm, payload, &mut pairs) {
         return None;
     }
@@ -393,7 +393,7 @@ fn from_entries_map_fast(vm: &mut Vm, iterable: Value, id: ObjectId) -> Option<V
 fn collect_map_atom_entries(
     vm: &mut Vm,
     payload: u32,
-    out: &mut SmallVec<[(Atom, Value); 16]>,
+    out: &mut SmallVec<[(Atom, Value); 8]>,
 ) -> bool {
     let Heap { maps, strings, .. } = &mut vm.heap;
     let atoms = &mut vm.atoms;

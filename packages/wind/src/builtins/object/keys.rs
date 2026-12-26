@@ -150,7 +150,7 @@ struct KeyCollector<'a> {
     filter: KeyFilter,
     enumerable: bool,
     names: SmallVec<[Atom; 8]>,
-    symbols: SmallVec<[Atom; 4]>,
+    symbols: SmallVec<[Atom; 8]>,
     listed: SmallVec<[u32; 8]>,
     scanned: u64,
 }
@@ -189,7 +189,7 @@ fn try_plain_ordinary(
 ) -> R<bool> {
     let start = out.mark();
     let include_symbols = filter == KeyFilter::All && !enumerable;
-    let mut symbols: Option<SmallVec<[Atom; 4]>> = None;
+    let mut symbols: Option<SmallVec<[Atom; 8]>> = None;
     let mut scanned = 0u64;
     let mut cursor = header.shape;
     while cursor.is_dynamic() {

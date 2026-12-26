@@ -11,8 +11,6 @@ compile_error!("Date parsing needs local-date-parse or host-delegation");
 use std::borrow::Cow;
 
 #[cfg(feature = "local-date-parse")]
-use smallvec::SmallVec;
-
 #[cfg(feature = "local-date-parse")]
 use super::super::date_math::{MS_PER_MINUTE, make_date, make_day, make_time, time_clip};
 
@@ -355,7 +353,7 @@ struct LegacyFields {
     millis: Option<u32>,
     offset_min: Option<i32>,
     ampm: Option<bool>,
-    numbers: SmallVec<[(u32, usize); 4]>,
+    numbers: Vec<(u32, usize)>,
     saw_date: bool,
     saw_number: bool,
 }

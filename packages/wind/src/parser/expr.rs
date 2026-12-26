@@ -20,7 +20,7 @@ use crate::error::Span;
 
 /// The test and value of each `a ? b :` in a row. Nearly all have only one, and a vector would
 /// allocate for it.
-type ConditionalArms = smallvec::SmallVec<[(ExprId, ExprId); 1]>;
+type ConditionalArms = smallvec::SmallVec<[(ExprId, ExprId); 8]>;
 
 #[derive(Clone, Copy)]
 enum PrefixOp {
@@ -31,7 +31,7 @@ enum PrefixOp {
 }
 
 /// The prefix operators before one operand. A vector would allocate for the usual one.
-type PrefixOps = smallvec::SmallVec<[PrefixOp; 4]>;
+type PrefixOps = Vec<PrefixOp>;
 
 impl Parser<'_> {
     /// Brackets lift the `for` head's ban on `in`.
@@ -63,7 +63,7 @@ impl Parser<'_> {
             return Ok(first);
         }
         let start = self.arena.expr(first).span.start;
-        let mut items: smallvec::SmallVec<[ExprId; 4]> = smallvec::SmallVec::new();
+        let mut items: smallvec::SmallVec<[ExprId; 8]> = smallvec::SmallVec::new();
         items.push(first);
         while self.eat_punct(Punct::Comma)? {
             let next = self.parse_assignment_expression()?;
@@ -289,7 +289,7 @@ impl Parser<'_> {
         info: BinInfo,
         allow_in: bool,
     ) -> Result<ExprId, JsError> {
-        let mut operands: smallvec::SmallVec<[ExprId; 4]> = smallvec::SmallVec::new();
+        let mut operands: smallvec::SmallVec<[ExprId; 8]> = smallvec::SmallVec::new();
         operands.push(first);
         let mut links = 0u32;
         loop {
@@ -423,7 +423,7 @@ impl Parser<'_> {
     /// Parses an operand with one or more prefix operators, outermost first.
     #[inline(never)]
     fn parse_unary_expression_inner(&mut self) -> Result<ExprId, JsError> {
-        let mut ops: PrefixOps = smallvec::SmallVec::new();
+        let mut ops: PrefixOps = Vec::new();
         loop {
             let start = self.cur.span.start;
             let Some(op) = self.prefix_op() else {

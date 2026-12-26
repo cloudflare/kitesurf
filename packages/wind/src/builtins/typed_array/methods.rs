@@ -512,8 +512,8 @@ pub(super) fn convert_values(
     host: HostRef<'_>,
     kind: Kind,
     values: &[Value],
-) -> R<SmallVec<[TypedElement; 8]>> {
-    let mut out: SmallVec<[TypedElement; 8]> = SmallVec::new();
+) -> R<Vec<TypedElement>> {
+    let mut out: Vec<TypedElement> = Vec::new();
     out.try_reserve_exact(values.len())
         .map_err(|_| re("ArrayBuffer allocation failed"))?;
     for &value in values {

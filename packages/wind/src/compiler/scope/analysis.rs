@@ -381,32 +381,17 @@ impl BodyScanner<'_> {
 
 /// Shows `visitor` the parameters and the body of a function.
 /// The function itself does not count as a closure.
-pub(crate) fn visit_function(
-    arena: &AstArena,
-    id: FnId,
-    eval_atom: Atom,
-    visitor: &mut dyn Visit,
-) {
+pub(crate) fn visit_function(arena: &AstArena, id: FnId, eval_atom: Atom, visitor: &mut dyn Visit) {
     let mut scanner = BodyScanner::new(visitor, u32::MAX, eval_atom);
     walk_function(&mut scanner, arena, id);
 }
 
-pub(crate) fn visit_expr(
-    arena: &AstArena,
-    expr: ExprId,
-    eval_atom: Atom,
-    visitor: &mut dyn Visit,
-) {
+pub(crate) fn visit_expr(arena: &AstArena, expr: ExprId, eval_atom: Atom, visitor: &mut dyn Visit) {
     let mut scanner = BodyScanner::new(visitor, u32::MAX, eval_atom);
     scanner.visit_expr(arena, expr);
 }
 
-pub(crate) fn visit_stmt(
-    arena: &AstArena,
-    stmt: StmtId,
-    eval_atom: Atom,
-    visitor: &mut dyn Visit,
-) {
+pub(crate) fn visit_stmt(arena: &AstArena, stmt: StmtId, eval_atom: Atom, visitor: &mut dyn Visit) {
     let mut scanner = BodyScanner::new(visitor, u32::MAX, eval_atom);
     scanner.visit_stmt(arena, stmt);
 }
@@ -425,7 +410,7 @@ pub(crate) struct Facts {
 pub(crate) struct Collector {
     pub(crate) facts: FxHashMap<Atom, Fact>,
     pub(crate) writes: Vec<(Atom, ExprId)>,
-    pub(crate) unknown: SmallVec<[Atom; 4]>,
+    pub(crate) unknown: SmallVec<[Atom; 8]>,
     pub(crate) has_with: bool,
 }
 

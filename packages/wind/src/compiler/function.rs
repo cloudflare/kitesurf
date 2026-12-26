@@ -388,7 +388,7 @@ impl<'a> Compiler<'a> {
         }
         self.ctx_mut().param_count = param_count;
         let plain_params = h.simple_params && !spill_params;
-        let mut plans: SmallVec<[ParamPlan; 8]> = SmallVec::new();
+        let mut plans: Vec<ParamPlan> = Vec::new();
         if plain_params && !h.uses_arguments {
             for &pat_id in h.param_pats {
                 let PatKind::Ident(atom) = self.arena.pat(pat_id).kind else {
@@ -505,7 +505,7 @@ impl<'a> Compiler<'a> {
             h.span,
         )?;
         drop(plans);
-        let mut func_decls: SmallVec<[(Atom, FnId); 4]> = SmallVec::new();
+        let mut func_decls: SmallVec<[(Atom, FnId); 8]> = SmallVec::new();
         if h.func_has_var {
             for &stmt in h.body_stmts {
                 if let StmtKind::FunctionDecl { func } = &arena.stmt(stmt).kind
@@ -594,7 +594,7 @@ impl<'a> Compiler<'a> {
         if tuning::MANY_LOCALS && variables > usize::from(MAX_FAST_LOCAL) {
             self.order_by_use(fn_id, &mut hoisted);
         }
-        let mut undefined_vars: SmallVec<[(Atom, u8, Option<u16>); 4]> = SmallVec::new();
+        let mut undefined_vars: Vec<(Atom, u8, Option<u16>)> = Vec::new();
         let mut resets: Vec<(u8, Option<u16>)> = Vec::new();
         let mut lexicals = if body_stmts.is_empty() || !has_block_lexical_decls(arena, body_stmts) {
             SmallVec::new()

@@ -2,8 +2,6 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use smallvec::SmallVec;
-
 use super::{Find, MatchStarts, SIMD_THRESHOLD, Starts, find_byte, find_bytes, find_units};
 use crate::heap::Heap;
 use crate::string::{SHORT_ASCII, Text};
@@ -88,7 +86,7 @@ enum SplitPiece {
 
 #[inline(always)]
 fn stage_flat_piece(
-    staged: &mut SmallVec<[SplitPiece; 8]>,
+    staged: &mut Vec<SplitPiece>,
     hay: &[u8],
     ascii: bool,
     start: usize,
@@ -116,7 +114,7 @@ fn scan_flat_byte(
     ascii: bool,
     needle: u8,
     limit: usize,
-    staged: &mut SmallVec<[SplitPiece; 8]>,
+    staged: &mut Vec<SplitPiece>,
 ) -> bool {
     let mut start = 0usize;
     if hay.len() >= SIMD_THRESHOLD {
@@ -157,7 +155,7 @@ pub fn split_flat_byte(heap: &mut Heap, id: StringId, needle: u8, limit: usize) 
     if limit == 0 {
         return Vec::new();
     }
-    let mut staged: SmallVec<[SplitPiece; 8]> = SmallVec::new();
+    let mut staged: Vec<SplitPiece> = Vec::new();
     let single = {
         let Some(Text::Latin1(hay)) = heap.strings.text(id) else {
             return Vec::new();

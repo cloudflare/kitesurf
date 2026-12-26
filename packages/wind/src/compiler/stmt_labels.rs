@@ -25,7 +25,7 @@ impl<'a> Compiler<'a> {
         span: Span,
         ctx: &mut Ctx,
     ) -> R {
-        let mut labels: SmallVec<[Atom; 4]> = SmallVec::new();
+        let mut labels: SmallVec<[Atom; 8]> = SmallVec::new();
         labels.push(label);
         let mut target = body;
         while let StmtKind::Labeled {

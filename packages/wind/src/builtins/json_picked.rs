@@ -26,8 +26,8 @@ pub(super) struct PickedKey {
 }
 
 pub(super) struct PickedList {
-    pub(super) keys: SmallVec<[PickedKey; 8]>,
-    pub(super) bytes: SmallVec<[u8; 64]>,
+    pub(super) keys: Vec<PickedKey>,
+    pub(super) bytes: SmallVec<[u8; 32]>,
 }
 
 pub(super) struct PickedState<'a> {
@@ -39,13 +39,13 @@ pub(super) struct PickedState<'a> {
     pub(super) date_proto_plain: bool,
     pub(super) picked: &'a PickedList,
     pub(super) last_shape: ShapeId,
-    pub(super) last_slots: SmallVec<[u16; 8]>,
+    pub(super) last_slots: SmallVec<[u16; 32]>,
     pub(super) other_plain_protos: SmallVec<[ObjectId; 8]>,
 }
 
 fn empty_picked() -> PickedList {
     PickedList {
-        keys: SmallVec::new(),
+        keys: Vec::new(),
         bytes: SmallVec::new(),
     }
 }

@@ -592,7 +592,7 @@ fn push_replace_frame(
 ) -> Result<(), JsError> {
     direct.push(
         vm,
-        [
+        &[
             Value::UNDEFINED,
             Value::from_i32(start as i32),
             Value::from_string(input),

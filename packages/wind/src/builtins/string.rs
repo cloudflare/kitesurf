@@ -137,14 +137,14 @@ fn s_from_chars(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<
         let unit = to_i32(vm, host, value)? as u16;
         return Ok(Value::from_string(vm.heap.strings.unit_text(unit)));
     }
-    let mut units: SmallVec<[u16; 16]> = SmallVec::with_capacity(args.len());
+    let mut units: SmallVec<[u16; 32]> = SmallVec::with_capacity(args.len());
     for &value in args {
         units.push(to_i32(vm, host, value)? as u16);
     }
     Ok(Value::from_string(vm.heap.strings.intern_utf16(&units)))
 }
 fn s_from_cp(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
-    let mut units: SmallVec<[u16; 16]> = SmallVec::with_capacity(args.len());
+    let mut units: SmallVec<[u16; 32]> = SmallVec::with_capacity(args.len());
     for &value in args {
         let number = to_num(vm, host, value)?;
         let valid =
@@ -745,7 +745,7 @@ pub fn install_string_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
 }
 #[cfg(feature = "annex-b")]
 mod annex;
-pub(crate) type Starts = SmallVec<[u32; 16]>;
+pub(crate) type Starts = SmallVec<[u32; 8]>;
 
 /// The positions of non-overlapping matches; an empty pattern yields every position lazily.
 pub(crate) struct MatchStarts {

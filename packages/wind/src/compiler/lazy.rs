@@ -22,7 +22,7 @@ pub(crate) struct LazyParentSnapshot {
     pub(crate) dynamic_scopes: Vec<crate::compiler::dynamic_scope::DynamicScope>,
     pub(crate) eval: crate::compiler::dynamic_scope::EvalState,
     pub(crate) const_regs: rustc_hash::FxHashMap<u8, crate::value::Value>,
-    pub(crate) const_atoms: smallvec::SmallVec<[Atom; 4]>,
+    pub(crate) const_atoms: smallvec::SmallVec<[Atom; 8]>,
     pub(crate) const_scan_done: bool,
     pub(crate) func_scope: usize,
     pub(crate) checks_uninitialized_this: bool,

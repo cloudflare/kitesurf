@@ -311,7 +311,7 @@ impl Parser<'_> {
         start: u32,
         is_lexical: bool,
     ) -> Result<PatId, JsError> {
-        let mut elems: SmallVec<[PatId; 8]> = SmallVec::new();
+        let mut elems: Vec<PatId> = Vec::new();
         while !self.at_punct(Punct::RBracket) {
             if self.at_punct(Punct::Comma) {
                 self.bump()?;
@@ -352,7 +352,7 @@ impl Parser<'_> {
         start: u32,
         is_lexical: bool,
     ) -> Result<PatId, JsError> {
-        let mut props: SmallVec<[PatProp; 4]> = SmallVec::new();
+        let mut props: Vec<PatProp> = Vec::new();
         while !self.at_punct(Punct::RBrace) {
             if self.at_punct(Punct::Ellipsis) {
                 self.bump()?;
@@ -391,7 +391,7 @@ impl Parser<'_> {
     #[optimize(size)]
     fn parse_shorthand_binding(
         &mut self,
-        props: &mut SmallVec<[PatProp; 4]>,
+        props: &mut Vec<PatProp>,
         parsed: &super::expr::ParsedKey,
         is_lexical: bool,
     ) -> Result<(), JsError> {
@@ -423,7 +423,7 @@ impl Parser<'_> {
     #[optimize(size)]
     fn parse_formal_parameters_inner(&mut self) -> Result<FormalParams, JsError> {
         let start = self.expect_punct(Punct::LParen)?.start;
-        let mut params: SmallVec<[PatId; 8]> = SmallVec::new();
+        let mut params: Vec<PatId> = Vec::new();
         let mut simple = true;
         while !self.at_punct(Punct::RParen) {
             if self.at_punct(Punct::Ellipsis) {

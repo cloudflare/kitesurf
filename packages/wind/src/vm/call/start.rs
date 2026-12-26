@@ -427,13 +427,13 @@ pub(super) fn rewind_known(vm: &mut Vm, argc: usize, params: usize) {
 /// Fills in the receiver and the arguments of the frame at `base`. Their number has to be known
 /// here, because a copy of any length leaves the compiled Wasm code and outlasts short functions.
 #[inline(always)]
-pub(super) fn pass<const N: usize>(vm: &mut Vm, base: usize, this: Value, args: [Value; N]) {
+pub(super) fn pass(vm: &mut Vm, base: usize, this: Value, args: &[Value]) {
     let registers = vm.regs.get_mut(base..).unwrap_or_default();
     if let Some((receiver, rest)) = registers.split_first_mut()
-        && let Some(slots) = rest.first_chunk_mut()
+        && let Some(slots) = rest.get_mut(..args.len())
     {
         *receiver = this;
-        *slots = args;
+        slots.copy_from_slice(args);
     }
 }
 

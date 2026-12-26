@@ -33,7 +33,6 @@ pub(crate) use lazy_state::{
 };
 use lexer::{Kw, Lexer, LexerState, Punct, Token, TokenKind};
 use rustc_hash::FxHashSet;
-use smallvec::SmallVec;
 use stmt::FunctionSpec;
 
 /// Base of a private-use range that carries lone surrogates through parser input.
@@ -192,7 +191,7 @@ impl ScopeEnter {
 pub(crate) struct SavedContext {
     strict: bool,
     ctx: FuncContext,
-    labels: SmallVec<[(Atom, bool); 4]>,
+    labels: Vec<(Atom, bool)>,
     label_names: FxHashSet<Atom>,
     allow_in: bool,
     module_top_level: bool,
@@ -245,7 +244,7 @@ pub(crate) struct Parser<'a> {
     pub(crate) safe_depth: u32,
     pub(crate) floor: u32,
     pub(crate) initial_safe: u32,
-    pub(crate) labels: SmallVec<[(Atom, bool); 4]>,
+    pub(crate) labels: Vec<(Atom, bool)>,
     pub(crate) label_names: FxHashSet<Atom>,
     pub(crate) mentions_arguments: bool,
     pub(crate) mentions_new_target: bool,
@@ -646,7 +645,7 @@ impl<'a> Parser<'a> {
     }
     fn snapshot(
         &self,
-        labels: SmallVec<[(Atom, bool); 4]>,
+        labels: Vec<(Atom, bool)>,
         label_names: FxHashSet<Atom>,
         inner_is_arrow: bool,
     ) -> SavedContext {

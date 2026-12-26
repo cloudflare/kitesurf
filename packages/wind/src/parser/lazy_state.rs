@@ -171,7 +171,7 @@ impl<'a> Parser<'a> {
             safe_depth: floor,
             floor,
             initial_safe,
-            labels: SmallVec::new(),
+            labels: Vec::new(),
             label_names: FxHashSet::default(),
             mentions_arguments: false,
             mentions_new_target: false,
@@ -759,7 +759,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn mark_immediate_callee(&mut self, mut callee: ExprId) -> bool {
-        let mut bind_args: SmallVec<[Range; 2]> = SmallVec::new();
+        let mut bind_args: Vec<Range> = Vec::new();
         loop {
             match self.arena.expr(callee).kind {
                 ExprKind::Paren { inner } => callee = inner,

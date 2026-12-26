@@ -25,7 +25,7 @@ impl<'a> Compiler<'a> {
     ) -> LazyParentSnapshot {
         let ctx = &self.funcs[index];
         let mut const_regs: rustc_hash::FxHashMap<u8, crate::value::Value> = Default::default();
-        let mut const_atoms: SmallVec<[Atom; 4]> = SmallVec::new();
+        let mut const_atoms: SmallVec<[Atom; 8]> = SmallVec::new();
         if !ctx.const_regs.is_empty() {
             for scope in &scopes {
                 for binding in scope.bindings.iter() {

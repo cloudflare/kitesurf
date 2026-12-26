@@ -366,7 +366,7 @@ pub struct Vm {
     pub(crate) active_sort: Option<Box<crate::builtins::sort::machine::ActiveSort>>,
     pub(crate) active_replace: Option<Box<crate::vm::call::ActiveReplace>>,
     pub(crate) active_revive: Option<Box<crate::vm::call::ActiveRevive>>,
-    pub(crate) active_joins: smallvec::SmallVec<[ObjectId; 4]>,
+    pub(crate) active_joins: smallvec::SmallVec<[ObjectId; 8]>,
     pub intrinsics: Intrinsics,
     pub(crate) atom_prototype: Atom,
     pub(crate) atom_constructor: Atom,

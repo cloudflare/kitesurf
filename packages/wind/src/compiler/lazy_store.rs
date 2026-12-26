@@ -766,8 +766,8 @@ impl<'a> Compiler<'a> {
         u16::try_from(params.len).map_err(|_| internal("too many function parameters"))?;
         let chunk_flags =
             extra_flags | (parse_flags & (FLAG_STRICT | FLAG_ARROW | FLAG_GENERATOR | FLAG_ASYNC));
-        let mut binding_ids: SmallVec<[u32; 4]> = SmallVec::new();
-        let mut descs: SmallVec<[UpvalueDesc; 4]> = SmallVec::new();
+        let mut binding_ids: SmallVec<[u32; 8]> = SmallVec::new();
+        let mut descs: Vec<UpvalueDesc> = Vec::new();
         for &atom in refs.as_ref() {
             if atom == Atom::INVALID {
                 continue;
@@ -806,7 +806,7 @@ impl<'a> Compiler<'a> {
             binding_ids.is_empty(),
         );
         drop(refs);
-        let privates: SmallVec<[Atom; 4]> =
+        let privates: SmallVec<[Atom; 8]> =
             if self.private_scopes.iter().any(|frame| !frame.is_empty()) {
                 self.private_scopes
                     .iter()

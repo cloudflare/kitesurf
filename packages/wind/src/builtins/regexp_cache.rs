@@ -653,7 +653,7 @@ pub(crate) fn add_steps_spent(used: u64) {
 thread_local! {
     /// Literals without errors. The same code is often parsed again, when a function is called
     /// for the first time or a script runs twice, and checking a pattern is slow.
-    static VALID_LITERALS: RefCell<FxHashMap<Box<str>, SmallVec<[u16; 4]>>> = RefCell::default();
+    static VALID_LITERALS: RefCell<FxHashMap<Box<str>, SmallVec<[u16; 32]>>> = RefCell::default();
 }
 
 const MAX_VALID_LITERALS: usize = 1024;

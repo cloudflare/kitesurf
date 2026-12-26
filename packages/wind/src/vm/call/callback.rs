@@ -99,12 +99,7 @@ impl Direct {
     /// Pushes a frame, and looks the function up again for each. That also finds out about code
     /// that is gone before there is a frame to clean up.
     #[inline(always)]
-    pub(super) fn push<const N: usize>(
-        &self,
-        vm: &mut Vm,
-        args: [Value; N],
-        purpose: u16,
-    ) -> Result<(), JsError> {
+    pub(super) fn push(&self, vm: &mut Vm, args: &[Value], purpose: u16) -> Result<(), JsError> {
         if vm.frames.len() >= MAX_CALL_DEPTH {
             return Err(JsError::new(ErrorKind::RangeError, ERR_MAX_STACK));
         }
@@ -114,7 +109,7 @@ impl Direct {
         let base = vm.register_top();
         let place = Place {
             flags: FRAME_IS_INVOKE | FRAME_IS_GUARDED | purpose,
-            ..Place::new(base, N)
+            ..Place::new(base, args.len())
         };
         push(vm, &target, place);
         pass(vm, base, self.this, args);
@@ -135,31 +130,31 @@ impl Callback {
     /// Calls the function, for the same part of the budget as in `rounds`. Only what the caller
     /// still uses afterwards needs a root, because the function may drop the last reference.
     #[inline]
-    pub(crate) fn call<const N: usize>(
+    pub(crate) fn call(
         &self,
         vm: &mut Vm,
         host: &mut dyn HostHooks<Vm>,
-        args: [Value; N],
+        args: &[Value],
     ) -> Result<Value, JsError> {
         vm.charge_work(NATIVE_WORK_PER_STEP)?;
         self.invoke(vm, host, args)
     }
 
     #[inline]
-    fn invoke<const N: usize>(
+    fn invoke(
         &self,
         vm: &mut Vm,
         host: &mut dyn HostHooks<Vm>,
-        args: [Value; N],
+        args: &[Value],
     ) -> Result<Value, JsError> {
         let Some(direct) = &self.direct else {
-            return vm.call_value(self.callee, self.this, &args, host);
+            return vm.call_value(self.callee, self.this, args, host);
         };
         vm.clear_pending_thrown();
         if direct.bound.is_empty() {
             direct.push(vm, args, 0)?;
         } else {
-            direct.push_list(vm, &args)?;
+            direct.push_list(vm, args)?;
         }
         run(vm, host)
     }
@@ -173,9 +168,9 @@ impl Callback {
         args: &[Value],
     ) -> Result<Value, JsError> {
         match *args {
-            [text, at, input] => self.call(vm, host, [text, at, input]),
-            [text, one, at, input] => self.call(vm, host, [text, one, at, input]),
-            [text, one, two, at, input] => self.call(vm, host, [text, one, two, at, input]),
+            [text, at, input] => self.call(vm, host, &[text, at, input]),
+            [text, one, at, input] => self.call(vm, host, &[text, one, at, input]),
+            [text, one, two, at, input] => self.call(vm, host, &[text, one, two, at, input]),
             _ => self.call_long(vm, host, args),
         }
     }
@@ -213,7 +208,7 @@ impl Callback {
             *error = Some(err);
             return OrderStep::Error;
         }
-        let value = match self.invoke(vm, host, [left, right]) {
+        let value = match self.invoke(vm, host, &[left, right]) {
             Ok(value) => value,
             Err(err) => {
                 *error = Some(err);
@@ -371,7 +366,7 @@ pub(crate) fn call_reaction_handler(
         };
         let callers = vm.frames.len();
         push(vm, &target, place);
-        pass(vm, base, this, [arg0]);
+        pass(vm, base, this, &[arg0]);
         return run_reaction_frame(vm, host, callers);
     }
     call_reaction_slow(vm, host, handler, arg0)
@@ -431,7 +426,7 @@ pub(crate) fn call_reaction_handler_slot(
         };
         let callers = vm.frames.len();
         push(vm, &target, place);
-        pass(vm, base, this, [arg0]);
+        pass(vm, base, this, &[arg0]);
         return run_reaction_frame_slot(vm, host, callers);
     }
     call_reaction_slow(vm, host, handler, arg0)
@@ -678,7 +673,7 @@ fn run_sort_driver(
     if guard.vm.fuel != u64::MAX {
         charge_order_work(guard.vm)?;
     }
-    direct.push(guard.vm, [first_left, first_right], FRAME_IS_ROUND)?;
+    direct.push(guard.vm, &[first_left, first_right], FRAME_IS_ROUND)?;
     sync_sort_frame(guard.vm);
 
     let roots = guard.vm.heap.roots.len();
@@ -726,7 +721,7 @@ fn run_sort_driver(
                 *b = next_right;
             }
         } else {
-            direct.push(guard.vm, [next_left, next_right], FRAME_IS_ROUND)?;
+            direct.push(guard.vm, &[next_left, next_right], FRAME_IS_ROUND)?;
             sync_sort_frame(guard.vm);
         }
     }
@@ -817,7 +812,7 @@ fn collect_js_loop(
             super::super::iter::spill_parked(vm);
         }
         let first = vm.handle_stack.len();
-        direct.push(vm, [], FRAME_COLLECTS)?;
+        direct.push(vm, &[], FRAME_COLLECTS)?;
         let step = match run(vm, host) {
             Ok(step) => step,
             Err(err) => {

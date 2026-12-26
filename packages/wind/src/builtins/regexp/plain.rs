@@ -578,15 +578,39 @@ impl Part {
 
 pub(super) type Parts = SmallVec<[Part; 4]>;
 
+#[derive(Clone, Copy)]
+pub(super) enum Units<'a> {
+    Bytes(&'a [u8]),
+    Wide(&'a [u16]),
+}
+
+impl Units<'_> {
+    fn len(self) -> usize {
+        match self {
+            Self::Bytes(bytes) => bytes.len(),
+            Self::Wide(units) => units.len(),
+        }
+    }
+
+    fn get(self, at: usize) -> Option<u16> {
+        match self {
+            Self::Bytes(bytes) => bytes.get(at).copied().map(u16::from),
+            Self::Wide(units) => units.get(at).copied(),
+        }
+    }
+
+    fn dollar_from(self, at: usize) -> Option<usize> {
+        match self {
+            Self::Bytes(bytes) => bytes[at..].iter().position(|&unit| unit == DOLLAR as u8),
+            Self::Wide(units) => units[at..].iter().position(|&unit| unit == DOLLAR),
+        }
+    }
+}
+
 /// Reads the `$` reference at `dollar` and where the template goes on after it. `None` means the
 /// dollar sign stands for itself.
-fn reference<T: Copy + Into<u16>>(
-    t: &[T],
-    dollar: usize,
-    groups: usize,
-    named: bool,
-) -> Option<(Part, usize)> {
-    let unit = |at: usize| t.get(at).map(|&unit| -> u16 { unit.into() });
+fn reference(t: Units<'_>, dollar: usize, groups: usize, named: bool) -> Option<(Part, usize)> {
+    let unit = |at: usize| t.get(at);
     let digit = |at: usize| {
         let unit = unit(at).filter(|unit| (0x30..=0x39).contains(unit))?;
         Some(usize::from(unit - 0x30))
@@ -598,11 +622,18 @@ fn reference<T: Copy + Into<u16>>(
         0x60 => Some((Part::Before, after)),
         0x27 => Some((Part::After, after)),
         0x3C if named => {
-            let rest = t[after..].iter().map(|&unit| -> u16 { unit.into() });
-            let len = rest.clone().position(|unit| unit == 0x3E)?;
-            let units = rest.take(len).collect::<Vec<_>>();
+            let mut units = Vec::new();
+            let mut next = after;
+            loop {
+                let unit = t.get(next)?;
+                if unit == 0x3E {
+                    break;
+                }
+                units.push(unit);
+                next += 1;
+            }
             let name = crate::names::from_units(&units);
-            Some((Part::Named(name), after + len + 1))
+            Some((Part::Named(name), next + 1))
         }
         _ => {
             let first = digit(dollar + 1)?;
@@ -615,11 +646,10 @@ fn reference<T: Copy + Into<u16>>(
     }
 }
 
-pub(super) fn parts_of<T: Copy + Into<u16>>(template: &[T], groups: usize, named: bool) -> Parts {
+pub(super) fn parts_of(template: Units<'_>, groups: usize, named: bool) -> Parts {
     let mut parts = Parts::new();
     let (mut copied, mut at) = (0usize, 0usize);
-    let is_dollar = |&unit: &T| unit.into() == DOLLAR;
-    while let Some(offset) = template[at..].iter().position(is_dollar) {
+    while let Some(offset) = template.dollar_from(at) {
         let dollar = at + offset;
         at = dollar + 1;
         let Some((part, next)) = reference(template, dollar, groups, named) else {
@@ -795,7 +825,7 @@ fn call_replacer_ranges_fallback(
                     let slice_val = sv(slice);
                     vm.root_temp(slice_val);
                     let value =
-                        replacer.call(vm, host, [slice_val, num(range.start), sv(input)])?;
+                        replacer.call(vm, host, &[slice_val, num(range.start), sv(input)])?;
                     vm.root_temp(value);
                     out.keep(vm.heap.strings.read(input), range)?;
                     out.push_value(vm, host, value)?;
@@ -814,9 +844,9 @@ fn expand(vm: &mut Vm, input: Sid, template: Sid, found: &[RegExpMatch]) -> R<V>
     let named = first.is_some_and(|first| !first.named_groups.is_empty());
     let (text, template) = vm.heap.strings.read_pair(input, template);
     let parts = match template {
-        Text::Latin1(bytes) => parts_of(bytes, groups, named),
-        Text::Utf16(units) => parts_of(units, groups, named),
-        Text::Wide(wide) => parts_of(&wide.to_vec(), groups, named),
+        Text::Latin1(bytes) => parts_of(Units::Bytes(bytes), groups, named),
+        Text::Utf16(units) => parts_of(Units::Wide(units), groups, named),
+        Text::Wide(wide) => parts_of(Units::Wide(&wide.to_vec()), groups, named),
     };
     let mut out = Output::for_input(text);
     for matched in found {
@@ -884,9 +914,9 @@ fn expand_plain_ranges(vm: &mut Vm, input: Sid, template: Sid, ranges: &[Range<u
 fn expand_ranges(vm: &mut Vm, input: Sid, template: Sid, ranges: &[Range<u32>]) -> R<V> {
     let (text, template) = vm.heap.strings.read_pair(input, template);
     let parts = match template {
-        Text::Latin1(bytes) => parts_of(bytes, 0, false),
-        Text::Utf16(units) => parts_of(units, 0, false),
-        Text::Wide(wide) => parts_of(&wide.to_vec(), 0, false),
+        Text::Latin1(bytes) => parts_of(Units::Bytes(bytes), 0, false),
+        Text::Utf16(units) => parts_of(Units::Wide(units), 0, false),
+        Text::Wide(wide) => parts_of(Units::Wide(&wide.to_vec()), 0, false),
     };
     let mut out = Output::for_input(text);
     for matched in ranges {

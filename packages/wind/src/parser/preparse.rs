@@ -187,8 +187,8 @@ enum BindMode {
 }
 
 struct PpState {
-    vars: SmallVec<[Atom; 16]>,
-    labels: SmallVec<[(Atom, bool); 4]>,
+    vars: SmallVec<[Atom; 8]>,
+    labels: Vec<(Atom, bool)>,
     label_base: usize,
     depth_exceeded: bool,
     error: Option<PError>,
@@ -497,7 +497,7 @@ impl Parser<'_> {
         let open = self.bump()?;
         let mut pp = PpState {
             vars: SmallVec::new(),
-            labels: SmallVec::new(),
+            labels: Vec::new(),
             label_base: 0,
             depth_exceeded: false,
             error: None,

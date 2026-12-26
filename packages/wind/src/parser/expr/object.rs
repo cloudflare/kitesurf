@@ -4,8 +4,6 @@
 
 //! Object literal and property-name parsing.
 
-use smallvec::SmallVec;
-
 use super::super::ast::{ExprId, ExprKind, MethodKind, PropAst, PropId, PropKey};
 use super::super::lexer::{Punct, TokenKind};
 use super::super::stmt::{MethodOptions, ParamArity};
@@ -173,7 +171,7 @@ impl Parser<'_> {
     }
 
     fn parse_object_properties(&mut self, start: u32) -> Result<ExprId, JsError> {
-        let mut props: SmallVec<[PropId; 8]> = SmallVec::new();
+        let mut props: Vec<PropId> = Vec::new();
         let mut has_proto = false;
         let mut early: Option<ObjEarlyError> = None;
         while !self.at_punct(Punct::RBrace) {

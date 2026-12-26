@@ -54,8 +54,8 @@ struct ClassSnapshot {
     flags: u8,
     proto_shape: ShapeId,
     ctor_shape: ShapeId,
-    proto_members: SmallVec<[ResolvedMember; 8]>,
-    static_members: SmallVec<[ResolvedMember; 8]>,
+    proto_members: Vec<ResolvedMember>,
+    static_members: Vec<ResolvedMember>,
 }
 
 #[derive(Clone, Copy)]
@@ -86,8 +86,8 @@ fn internal_error(message: &'static str) -> JsError {
 fn resolve_members(
     body: &ChunkBody,
     members: &[ClassMember],
-) -> Result<SmallVec<[ResolvedMember; 8]>, JsError> {
-    let mut out = SmallVec::new();
+) -> Result<Vec<ResolvedMember>, JsError> {
+    let mut out = Vec::new();
     for member in members {
         let flags = member.kind.property_flags();
         let kind = match member.kind {
@@ -367,7 +367,7 @@ fn finish_proto_dict(
     members: &[ResolvedMember],
 ) {
     let flags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
-    let mut fixed: SmallVec<[FixedSlot; 2]> = SmallVec::new();
+    let mut fixed: Vec<FixedSlot> = Vec::new();
     fixed.push(FixedSlot {
         atom: Atom::CONSTRUCTOR,
         flags,
@@ -476,7 +476,7 @@ fn define_class_rooted(
     vm.heap.set_header(ctor_id, &ctor_header);
     let ctor_value = Value::from_object(ctor_id);
     vm.root_temp(ctor_value);
-    let mut proto_values: SmallVec<[Value; 16]> = SmallVec::new();
+    let mut proto_values: SmallVec<[Value; 8]> = SmallVec::new();
     proto_values.push(ctor_value);
     if let Some(fields_chunk) = snap.fields_chunk {
         let home = (snap.flags & CLASS_DEF_FIELDS_HOME != 0).then_some(proto_id);
@@ -487,7 +487,7 @@ fn define_class_rooted(
         let value = member_value(vm, reg_base, parent_closure, member, proto_id)?;
         proto_values.push(value);
     }
-    let mut ctor_values: SmallVec<[Value; 16]> = SmallVec::new();
+    let mut ctor_values: SmallVec<[Value; 8]> = SmallVec::new();
     ctor_values.push(Value::from_i32(i32::from(snap.ctor_length)));
     ctor_values.push(snap.name_val);
     ctor_values.push(proto_value);

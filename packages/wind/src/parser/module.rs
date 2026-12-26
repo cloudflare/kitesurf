@@ -18,10 +18,8 @@ use crate::parser::PError as JsError;
 use crate::error::Span;
 
 impl Parser<'_> {
-    pub(crate) fn parse_module_statement_list(
-        &mut self,
-    ) -> Result<SmallVec<[ModuleItemId; 16]>, JsError> {
-        let mut items: SmallVec<[ModuleItemId; 16]> = SmallVec::new();
+    pub(crate) fn parse_module_statement_list(&mut self) -> Result<Vec<ModuleItemId>, JsError> {
+        let mut items: Vec<ModuleItemId> = Vec::new();
         while !self.at_eof() {
             let item = self.parse_module_item()?;
             items.push(item);

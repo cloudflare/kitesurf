@@ -163,7 +163,7 @@ fn push<const N: usize>(
     if let Some(saved) = vm.regs[below..].first_chunk_mut::<NOTE>() {
         *saved = note;
     }
-    start::pass(vm, base, data.handler, args);
+    start::pass(vm, base, data.handler, &args);
     Some(OpResult::Caught)
 }
 
@@ -560,7 +560,7 @@ fn invoke_trap_fast<const N: usize>(
         ..Place::new(base, N)
     };
     start::push(vm, target, place);
-    start::pass(vm, base, handler, args);
+    start::pass(vm, base, handler, &args);
     let mut run_guard = VmRunGuard::new(vm, callers);
     let outcome = run_guard.vm.run_top_frame(host);
     run_guard.armed = false;

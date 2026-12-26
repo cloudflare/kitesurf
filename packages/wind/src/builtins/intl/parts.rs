@@ -7,8 +7,6 @@
 
 use core::ops::Range;
 
-use smallvec::SmallVec;
-
 use crate::atom::Atom;
 use crate::builtins::number_ops::{INT_DIGITS, int_digits};
 use crate::builtins::{R, make_array_owned, with_roots};
@@ -47,7 +45,7 @@ fn localize(ch: char, digits: &Digits) -> char {
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct Parts {
     text: String,
-    ends: SmallVec<[(&'static str, u32); 8]>,
+    ends: Vec<(&'static str, u32)>,
 }
 
 impl Parts {
@@ -56,7 +54,7 @@ impl Parts {
     pub(super) fn roomy() -> Self {
         Self {
             text: String::with_capacity(32),
-            ends: SmallVec::new(),
+            ends: Vec::with_capacity(8),
         }
     }
 
@@ -150,7 +148,7 @@ impl Parts {
 #[derive(Debug, Default)]
 pub(super) struct TaggedParts {
     parts: Parts,
-    tags: SmallVec<[Option<&'static str>; 8]>,
+    tags: Vec<Option<&'static str>>,
 }
 
 impl TaggedParts {

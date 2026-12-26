@@ -227,7 +227,7 @@ fn collection_for_each(
                 let Some((key, value)) = entry else {
                     return Ok(());
                 };
-                callback.call(vm, host, [value, key, this])?;
+                callback.call(vm, host, &[value, key, this])?;
             }
         },
     )?;

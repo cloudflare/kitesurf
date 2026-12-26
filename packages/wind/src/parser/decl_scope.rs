@@ -52,7 +52,7 @@ const FEW_NAMES: usize = 16;
 /// Vars declared in one open scope. Small scopes avoid a hash table and an empty one is free.
 pub(crate) enum VarBucket {
     Empty,
-    Small(SmallVec<[(Atom, Span); 4]>),
+    Small(SmallVec<[(Atom, Span); 8]>),
     Map(FxHashMap<Atom, Span>),
 }
 
@@ -165,12 +165,12 @@ impl VarBucket {
 
 /// Stack of open var scopes. Inner scopes merge into their parent as they close.
 pub(crate) struct VarScopeTracker {
-    frames: SmallVec<[VarBucket; 4]>,
+    frames: Vec<VarBucket>,
 }
 
 impl Default for VarScopeTracker {
     fn default() -> Self {
-        let mut frames = SmallVec::new();
+        let mut frames = Vec::new();
         frames.push(VarBucket::Empty);
         Self { frames }
     }
@@ -283,7 +283,7 @@ fn collect_declarator_names(arena: &AstArena, decls: Range, out: &mut SmallVec<[
 }
 
 #[optimize(size)]
-fn collect_direct_lexical(arena: &AstArena, stmts: &[StmtId], out: &mut SmallVec<[LexName; 8]>) {
+fn collect_direct_lexical(arena: &AstArena, stmts: &[StmtId], out: &mut Vec<LexName>) {
     let mut names: SmallVec<[BoundName; 8]> = SmallVec::new();
     for &stmt in stmts {
         let node = arena.stmt(stmt);
@@ -342,7 +342,7 @@ pub(crate) fn check_scope_list(
     if extra_lexical.is_empty() && !has_direct_lexical(arena, stmts, kind != ScopeKind::TopLevel) {
         return Ok(());
     }
-    let mut lexical: SmallVec<[LexName; 8]> = SmallVec::new();
+    let mut lexical: Vec<LexName> = Vec::new();
     collect_direct_lexical(arena, stmts, &mut lexical);
     if kind == ScopeKind::TopLevel {
         lexical.retain(|entry| !entry.is_function);
@@ -450,7 +450,7 @@ pub(crate) fn check_catch_body(
         ));
     }
     if let StmtKind::Block { body: stmts } = &arena.stmt(body).kind {
-        let mut lexical: SmallVec<[LexName; 8]> = SmallVec::new();
+        let mut lexical: Vec<LexName> = Vec::new();
         collect_direct_lexical(arena, arena.stmt_items(*stmts), &mut lexical);
         for entry in &lexical {
             if names.iter().any(|&(name, _)| name == entry.atom) {
@@ -566,7 +566,7 @@ impl Parser<'_> {
         expr_error: Option<PError>,
     ) -> Result<(), PError> {
         let mut import_names: SmallVec<[(Atom, Span); 8]> = SmallVec::new();
-        let mut stmts: SmallVec<[StmtId; 16]> = SmallVec::new();
+        let mut stmts: SmallVec<[StmtId; 8]> = SmallVec::new();
         for &item_id in items {
             match &self.arena.module_items[item_id.0 as usize] {
                 ModuleItem::Import(import) => {

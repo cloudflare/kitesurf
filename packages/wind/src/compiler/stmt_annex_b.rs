@@ -158,7 +158,7 @@ impl Compiler<'_> {
             .iter()
             .map(|case| (case.test, case.consequent))
             .collect();
-        let mut flat: SmallVec<[StmtId; 16]> = SmallVec::new();
+        let mut flat: SmallVec<[StmtId; 8]> = SmallVec::new();
         for &(_, consequent) in &case_items {
             flat.extend(arena.stmt_items(consequent).iter().copied());
         }

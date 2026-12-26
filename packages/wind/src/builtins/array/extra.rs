@@ -106,19 +106,19 @@ impl Elements<'_> {
         value: Value,
     ) -> R<Value> {
         let args = [value, index_key(index), self.source];
-        self.callback.call(vm, host, args)
+        self.callback.call(vm, host, &args)
     }
 }
 
 #[inline]
-fn with_elements<T>(
+fn with_elements(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
     this_arg: Value,
-    body: impl FnOnce(&mut Vm, &mut dyn HostHooks<Vm>, Elements<'_>) -> R<T>,
-) -> R<T> {
+    body: &mut dyn FnMut(&mut Vm, &mut dyn HostHooks<Vm>, Elements<'_>) -> R<Value>,
+) -> R<Value> {
     let source = to_object(vm, host, this)?;
     let callback = arg(args, 0);
     with_roots(vm, |vm| {
@@ -127,7 +127,6 @@ fn with_elements<T>(
         vm.root_temp(this_arg);
         let len = length_of(vm, host, source)?;
         require_callable(vm, callback)?;
-        let mut body = Some(body);
         let mut out = None;
         with_callback_dyn(vm, host, callback, this_arg, &mut |vm, host, callback| {
             let list = Elements {
@@ -135,9 +134,7 @@ fn with_elements<T>(
                 len,
                 callback,
             };
-            if let Some(run) = body.take() {
-                out = Some(run(vm, host, list)?);
-            }
+            out = Some(body(vm, host, list)?);
             Ok(())
         })?;
         out.ok_or_else(|| err(ErrorKind::InternalError, "callback body did not run"))
@@ -179,7 +176,7 @@ fn search_elements(
         this,
         args,
         this_arg,
-        |vm, host, list| match kind {
+        &mut |vm, host, list| match kind {
             Search::ForEach => {
                 for index in 0..list.len {
                     if let Some(value) = present_at(vm, host, list.source, index)? {
@@ -404,7 +401,7 @@ fn build_elements(
         this,
         args,
         this_arg,
-        |vm, host, list| match kind {
+        &mut |vm, host, list| match kind {
             Build::Map => map_elements(vm, host, list),
             Build::Filter => filter_elements(vm, host, list),
             Build::FlatMap => flat_map_elements(vm, host, list),
@@ -468,7 +465,7 @@ fn reduce_impl(
     reverse: bool,
 ) -> R<Value> {
     let this_arg = Value::UNDEFINED;
-    with_elements(vm, host, this, args, this_arg, |vm, host, list| {
+    with_elements(vm, host, this, args, this_arg, &mut |vm, host, list| {
         let (mut acc, start) = reduce_initial(vm, host, list.source, args, list.len, reverse)?;
         let roots = vm.heap.roots.len();
         let end = if reverse { 0 } else { list.len };
@@ -480,7 +477,7 @@ fn reduce_impl(
             vm.root_temp(acc);
             if let Some(value) = present_at(vm, host, list.source, index)? {
                 let args = [acc, value, index_key(index), list.source];
-                acc = list.callback.call(vm, host, args)?;
+                acc = list.callback.call(vm, host, &args)?;
             }
         }
         Ok(acc)

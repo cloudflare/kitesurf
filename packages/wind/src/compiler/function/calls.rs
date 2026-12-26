@@ -4,8 +4,6 @@
 
 //! Call and super-call lowering.
 
-use smallvec::SmallVec;
-
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::Compiler;
@@ -654,7 +652,7 @@ impl<'a> Compiler<'a> {
         args: Range,
         span: Span,
     ) -> Result<bool, JsError> {
-        let mut steps: SmallVec<[(ExprId, Range); 4]> = SmallVec::new();
+        let mut steps: Vec<(ExprId, Range)> = Vec::new();
         let mut method_callee = callee;
         let mut method_args = args;
         let base_expr;

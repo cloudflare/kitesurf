@@ -111,7 +111,7 @@ pub(crate) struct FuncCtx {
     pub has_shared_scopes: bool,
     pub upvalues: Vec<UpvalueDesc>,
     pub upvalue_cache: UpvalueCache,
-    pub dynamic_scopes: SmallVec<[crate::compiler::dynamic_scope::DynamicScope; 1]>,
+    pub dynamic_scopes: Vec<crate::compiler::dynamic_scope::DynamicScope>,
     pub handlers_pending: Vec<PendingHandler>,
     pub(super) yield_cleanups: Vec<super::stmt::YieldCleanup>,
     pub child_chunks: Vec<ChunkId>,
@@ -125,7 +125,7 @@ pub(crate) struct FuncCtx {
     pub wide_locals_next: u16,
     pub temp_live: u16,
     pub max_regs: u16,
-    pub scopes: SmallVec<[ScopeFrame; 1]>,
+    pub scopes: Vec<ScopeFrame>,
     pub func_scope: usize,
     pub locals: crate::compiler::local_facts::LocalFacts,
     pub name: Atom,
@@ -149,7 +149,7 @@ pub(crate) struct FuncCtx {
     /// `(label atom, break label, continue label)` for enclosing breakable statements.
     pub break_stack: SmallVec<[(Option<Atom>, usize, usize); 4]>,
     /// `scopes.len()` at each entry of `break_stack`.
-    pub break_depths: SmallVec<[usize; 4]>,
+    pub break_depths: SmallVec<[usize; 8]>,
     /// Incremented each time a binding of this function is captured by a child chunk.
     pub capture_events: u32,
     /// Leading immutable primitive constants keyed by local register.
@@ -200,7 +200,7 @@ impl FuncCtx {
             has_shared_scopes: false,
             upvalues: Vec::new(),
             upvalue_cache: UpvalueCache::default(),
-            dynamic_scopes: SmallVec::new(),
+            dynamic_scopes: Vec::new(),
             handlers_pending: Vec::new(),
             yield_cleanups: Vec::new(),
             child_chunks: Vec::new(),
@@ -214,7 +214,7 @@ impl FuncCtx {
             wide_locals_next: WIDE_SLOT_BASE,
             temp_live: 0,
             max_regs: 1,
-            scopes: SmallVec::new(),
+            scopes: Vec::new(),
             func_scope: 0,
             locals: Default::default(),
             name,

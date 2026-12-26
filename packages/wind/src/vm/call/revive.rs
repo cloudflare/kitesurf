@@ -701,7 +701,7 @@ fn push_revive_frame(
     key_val: Value,
     val: Value,
 ) -> Result<(), JsError> {
-    direct.push(vm, [key_val, val], FRAME_IS_ROUND)?;
+    direct.push(vm, &[key_val, val], FRAME_IS_ROUND)?;
     let base = vm.top_reg_base();
     if let Some(slots) = vm.regs.get_mut(base..base + 3) {
         slots[0] = Value::from_object(holder);

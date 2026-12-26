@@ -26,7 +26,7 @@ use crate::vm::name_lists::{JsonLayoutEntry, JsonPlainLayout, JsonShapePlan};
 use crate::vm::name_lists::{NameLists, JSON_LAYOUTS};
 
 pub(super) enum ShapeWalk {
-    Inline(SmallVec<[(Atom, u16); 16]>),
+    Inline(SmallVec<[(Atom, u16); 8]>),
     Indexed,
 }
 
@@ -537,8 +537,8 @@ fn collect_shape_slots(
     heap: &Heap,
     shape: ShapeId,
     direct: bool,
-) -> Result<SmallVec<[(Atom, u16); 16]>, FastError> {
-    let mut slots: SmallVec<[(Atom, u16); 16]> = SmallVec::new();
+) -> Result<SmallVec<[(Atom, u16); 8]>, FastError> {
+    let mut slots: SmallVec<[(Atom, u16); 8]> = SmallVec::new();
     let mut cursor = shape;
     while cursor.is_dynamic()
         && let Some(data) = heap.shapes.shape(cursor)

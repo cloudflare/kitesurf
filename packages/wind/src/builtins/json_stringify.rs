@@ -73,7 +73,7 @@ pub(super) struct Serializer<'a> {
     pub(super) out: JsonBuf,
     pub(super) gap: &'a str,
     pub(super) indent: Option<&'a AsciiIndent>,
-    pub(super) stack: SmallVec<[ObjectId; 16]>,
+    pub(super) stack: SmallVec<[ObjectId; 8]>,
     pub(super) mode: Mode<'a>,
 }
 

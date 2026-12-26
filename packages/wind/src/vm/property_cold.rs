@@ -53,7 +53,7 @@ fn dense_element(vm: &Vm, header: ObjHeader, atom: Atom) -> Option<Value> {
     let value = vm.heap.elements.get_elem(elements, index)?;
     (!value.is_empty()).then_some(value)
 }
-type ShapeProps = smallvec::SmallVec<[(Atom, u16, PropertyFlags); 16]>;
+type ShapeProps = Vec<(Atom, u16, PropertyFlags)>;
 pub(crate) fn shape_props(vm: &Vm, shape: ShapeId) -> ShapeProps {
     let mut entries = ShapeProps::new();
     let mut cursor = shape;

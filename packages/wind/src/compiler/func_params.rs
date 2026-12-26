@@ -594,7 +594,7 @@ impl<'a> Compiler<'a> {
         &mut self,
         plans: &[ParamPlan],
         span: Span,
-    ) -> Result<SmallVec<[u8; 4]>, JsError> {
+    ) -> Result<SmallVec<[u8; 32]>, JsError> {
         let mut decls = LexDecls::new();
         for plan in plans {
             declare_param_names(self.arena, plan.pat, BindingKind::Param, &mut decls);

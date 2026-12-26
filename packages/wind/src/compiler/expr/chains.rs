@@ -100,7 +100,7 @@ impl<'a> Compiler<'a> {
         ) {
             return Ok(false);
         }
-        let mut links: SmallVec<[(ExprId, ExprId); 16]> = SmallVec::new();
+        let mut links: SmallVec<[(ExprId, ExprId); 8]> = SmallVec::new();
         let mut cur = root;
         while let ExprKind::Binary {
             op: BinaryOp::Add,
@@ -112,7 +112,7 @@ impl<'a> Compiler<'a> {
             cur = unwrap_paren(self.arena, left);
         }
         links.reverse();
-        let mut parts: SmallVec<[ExprId; 16]> = SmallVec::new();
+        let mut parts: SmallVec<[ExprId; 8]> = SmallVec::new();
         parts.push(cur);
         for &(_, right) in &links {
             parts.push(right);
@@ -124,13 +124,13 @@ impl<'a> Compiler<'a> {
         }) else {
             return Ok(false);
         };
-        let items: SmallVec<[ExprId; 16]> = if first_str <= 1 {
+        let items: SmallVec<[ExprId; 8]> = if first_str <= 1 {
             parts
         } else {
             if 1 + (m - first_str) < 3 {
                 return Ok(false);
             }
-            let mut items: SmallVec<[ExprId; 16]> = SmallVec::new();
+            let mut items: SmallVec<[ExprId; 8]> = SmallVec::new();
             items.push(links[first_str - 1].0);
             items.extend_from_slice(&parts[first_str..]);
             items

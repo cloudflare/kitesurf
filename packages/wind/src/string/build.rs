@@ -327,7 +327,7 @@ impl TextBuilder {
         if let Some(text) = strings.text(id) {
             return self.push_text(text);
         }
-        let mut pending: SmallVec<[StringId; 16]> = smallvec![id];
+        let mut pending: SmallVec<[StringId; 32]> = smallvec![id];
         while let Some(id) = pending.pop() {
             if let Pending::Rope(left, right) = strings.pending_of(id) {
                 pending.push(right);

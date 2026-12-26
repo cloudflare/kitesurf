@@ -465,7 +465,7 @@ impl<'a> Compiler<'a> {
         self.emit_require_object_coercible(value_reg, first, span);
         // A nested pattern has no text of its own in the script. See `KnownError::NullPattern`.
         let nested = span.point();
-        let mut excluded: SmallVec<[ExcludedKey; 4]> = SmallVec::new();
+        let mut excluded: Vec<ExcludedKey> = Vec::new();
         for prop in entries {
             let saved_locals = self.ctx().locals_next;
             let saved_wide = self.ctx().wide_locals_next;
@@ -598,7 +598,7 @@ impl<'a> Compiler<'a> {
             _ => None,
         };
         self.emit_require_object_coercible(value_reg, first, span);
-        let mut excluded: SmallVec<[ExcludedKey; 4]> = SmallVec::new();
+        let mut excluded: Vec<ExcludedKey> = Vec::new();
         let saved_locals = self.ctx().locals_next;
         let saved_wide = self.ctx().wide_locals_next;
         for &prop_id in entries {
@@ -615,7 +615,7 @@ impl<'a> Compiler<'a> {
         &mut self,
         prop_id: PropId,
         value_reg: u8,
-        excluded: &mut SmallVec<[ExcludedKey; 4]>,
+        excluded: &mut Vec<ExcludedKey>,
         span: Span,
     ) -> Result<(), JsError> {
         let arena = self.arena;

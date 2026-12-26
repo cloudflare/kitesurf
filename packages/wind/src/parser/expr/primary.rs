@@ -276,7 +276,7 @@ impl Parser<'_> {
 
     #[optimize(size)]
     fn parse_array_elements(&mut self, start: u32) -> Result<ExprId, JsError> {
-        let mut elems: SmallVec<[ArrayElem; 8]> = SmallVec::new();
+        let mut elems: Vec<ArrayElem> = Vec::new();
         while !self.at_punct(Punct::RBracket) {
             if self.at_punct(Punct::Comma) {
                 self.bump()?;
@@ -331,7 +331,7 @@ impl Parser<'_> {
         if no_sub {
             self.bump()?;
         }
-        let mut parts: SmallVec<[TemplatePart; 8]> = SmallVec::new();
+        let mut parts: Vec<TemplatePart> = Vec::new();
         let head = if no_sub { first.span } else { self.bump()? };
         parts.push(TemplatePart::Quasi(self.decode_quasi(head, tagged)?));
         if no_sub {
@@ -431,7 +431,7 @@ impl Parser<'_> {
         if self.at_punct(Punct::RParen) {
             return Err(JsError::syntax("Unexpected token ')'", self.cur.span));
         }
-        let mut args: SmallVec<[ExprId; 2]> = SmallVec::new();
+        let mut args: SmallVec<[ExprId; 8]> = SmallVec::new();
         self.parse_import_arg(&mut args)?;
         if self.eat_punct(Punct::Comma)? && !self.at_punct(Punct::RParen) {
             self.parse_import_arg(&mut args)?;
@@ -452,7 +452,7 @@ impl Parser<'_> {
     }
 
     #[optimize(size)]
-    fn parse_import_arg(&mut self, args: &mut SmallVec<[ExprId; 2]>) -> Result<(), JsError> {
+    fn parse_import_arg(&mut self, args: &mut SmallVec<[ExprId; 8]>) -> Result<(), JsError> {
         if self.at_punct(Punct::Ellipsis) {
             return Err(JsError::syntax(
                 "Spread syntax is not allowed in dynamic import",
