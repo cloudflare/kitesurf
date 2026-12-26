@@ -152,6 +152,20 @@ impl Slabs {
         self.chunk_bytes
     }
 
+    /// Reports an upcoming permanent slab chunk when free pages are empty and at most two pages
+    /// remain in the current chunk, so `Heap::ensure_arena_room` reserves room below `Heap::cells`.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn imminent_chunk_room(&self) -> Option<(usize, usize)> {
+        if self.free_pages.is_some() {
+            return None;
+        }
+        let remaining = (self.chunk_end as usize).saturating_sub(self.chunk_next as usize);
+        if remaining > 2 * PAGE {
+            return None;
+        }
+        Some((self.chunk_bytes | 2, self.next_chunk + PAGE))
+    }
+
     #[cfg(test)]
     // SAFETY: `self` must not be used concurrently.
     // Returns a slot of `class`, or null when no page can be had.

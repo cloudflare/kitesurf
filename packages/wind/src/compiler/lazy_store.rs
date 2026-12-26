@@ -101,6 +101,13 @@ fn compile_script_with(
         source_text,
         ..Default::default()
     };
+    if source.len() >= 32 * 1024 && crate::heap::cell_table_hint() != 0 {
+        let need = source
+            .len()
+            .saturating_mul(3)
+            .clamp(256 * 1024, 1536 * 1024);
+        vm.heap.make_room_now(Some((0, 0, need)));
+    }
     let program = crate::parser::parse_script_rules(source, &mut vm.atoms, false, rules)?;
     with_vm_store(vm, |vm, store| {
         store.proposals = vm.proposals;

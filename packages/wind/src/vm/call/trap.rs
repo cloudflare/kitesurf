@@ -416,7 +416,7 @@ pub(super) fn reflect_set_dense_array(
     if index <= vm.heap.elements.len(elements)
         && index < crate::builtins::MAX_DENSE_ARRAY_LEN
         && super::super::inherits_no_index(vm, header.proto)
-        && vm.heap.elements.fill_or_append(elements, index, value) == Some(true)
+        && vm.heap.fill_or_append_elem(elements, index, value) == Some(true)
     {
         return Some(Value::TRUE);
     }

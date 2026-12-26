@@ -72,11 +72,22 @@ unsafe impl Sync for HeapCell {}
 
 static HEAP: HeapCell = HeapCell(UnsafeCell::new(TalcHeap::new(WasmPages)));
 
+static SLAB_PROBE_SET: AtomicBool = AtomicBool::new(false);
+
+fn slab_imminent_room() -> Option<(usize, usize)> {
+    // SAFETY: called from `Heap::ensure_arena_room` between allocator calls on one thread.
+    // `imminent_chunk_room` only reads `Slabs` pointers and counters without allocating.
+    unsafe { (*SLABS.0.get()).imminent_chunk_room() }
+}
+
 #[cold]
 #[inline(never)]
 // SAFETY: called on the single wasm32 thread between allocator operations.
 // The heap is not reentered by slab page allocation.
 unsafe fn alloc_slab_chunk(bytes: usize) -> *mut u8 {
+    if !SLAB_PROBE_SET.swap(true, Relaxed) {
+        wind::heap::set_slab_room_probe(slab_imminent_room);
+    }
     // SAFETY: `HEAP` is the single allocator instance and is not borrowed elsewhere.
     // The returned chunk stays live until this allocator is torn down.
     unsafe { (*HEAP.0.get()).alloc(chunk_layout(bytes), false) }

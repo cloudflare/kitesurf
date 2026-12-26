@@ -762,7 +762,7 @@ fn append_heap(heap: &mut Heap, list: Value, value: Value) {
         return;
     };
     if let Some(elements) = heap.elements_of(id) {
-        heap.elements.push_one(elements, value);
+        heap.push_one_elem(elements, value);
     } else {
         heap.attach_first_element(id, value);
     }

@@ -68,7 +68,7 @@ pub(super) fn append_array_element(
     if word0 != expected && !append_proto_clear(vm, word0, index) {
         return None;
     }
-    vm.heap.elements.fill_or_append(elements, index, value)
+    vm.heap.fill_or_append_elem(elements, index, value)
 }
 
 /// Keeps shared-element array overwrites off the full `set_elem_slow` path so no-op writes stay
@@ -121,7 +121,7 @@ pub(super) fn push_array_element(vm: &mut Vm, id: ObjectId, value: Value) -> Val
     if word0 != expected {
         return push_array_element_slow(vm, word0, elements, value);
     }
-    vm.heap.elements.push_one(elements, value)
+    vm.heap.push_one_elem(elements, value)
 }
 
 #[cold]
@@ -134,7 +134,7 @@ fn push_array_element_slow(vm: &mut Vm, word0: u64, elements: ElementsId, value:
     if !super::ic::inherits_no_index_push(vm, proto, elements) {
         return Value::EMPTY;
     }
-    vm.heap.elements.push_one(elements, value)
+    vm.heap.push_one_elem(elements, value)
 }
 
 /// Appends two or more arguments to a plain dense array without entering `array_push`.
@@ -181,7 +181,7 @@ pub(super) fn push_array_many(vm: &mut Vm, id: ObjectId, window: usize, count: u
     let mut len = Value::EMPTY;
     for offset in start..count {
         let value = vm.regs[window + 2 + offset];
-        len = vm.heap.elements.push_one(elements, value);
+        len = vm.heap.push_one_elem(elements, value);
     }
     len
 }
@@ -232,7 +232,7 @@ pub(super) fn set_lone_element(
     if !exists && !super::ic::inherits_no_index_at(vm, header.proto, index) {
         return None;
     }
-    Some(vm.heap.elements.set_elem(elements, index, value))
+    Some(vm.heap.set_elem_with_room(elements, index, value))
 }
 
 /// Removes the last element as `pop` does, returning `Value::EMPTY` for holes or special arrays.

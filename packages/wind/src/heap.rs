@@ -47,8 +47,8 @@ pub(crate) use promise::{
 };
 pub use promise::{PromiseData, PromiseState};
 pub use room::{
-    CELL_TABLE, cell_table_hint, clear_cell_table_hint, set_room_request, set_zeroed_bytes_alloc,
-    take_room_request,
+    CELL_TABLE, cell_table_hint, clear_cell_table_hint, set_room_request, set_slab_room_probe,
+    set_zeroed_bytes_alloc, take_room_request,
 };
 pub(crate) use room::try_alloc_zeroed_bytes;
 pub(crate) use trace::{Edges, Trace};
@@ -786,16 +786,6 @@ impl Heap {
             self.allocs_since_gc[index] = self.allocs_since_gc[index].saturating_add(1);
             ObjectId::from_raw(granule).expect("granted slab granule is nonzero")
         }
-    }
-
-    /// Allocates an elements buffer.
-    #[inline]
-    pub fn alloc_elements(&mut self, kind: ElementsKind) -> ElementsId {
-        let id = self.elements.alloc(kind);
-        if self.elements.slots.has_grown() {
-            self.ask_for_look();
-        }
-        id
     }
 
     /// Allocates a dictionary object.

@@ -796,7 +796,7 @@ fn set_ordinary_index(
             return Ok(true);
         }
         if let Some(owned) = vm.heap.own_elements(id) {
-            vm.heap.elements.set_elem(owned, index, value);
+            vm.heap.set_elem_with_room(owned, index, value);
         }
         bump_proto_if_needed(vm, id);
         return Ok(true);
@@ -834,7 +834,7 @@ pub(super) fn store_element(vm: &mut Vm, id: ObjectId, index: u32, value: Value)
     let stored = vm
         .heap
         .own_elements(id)
-        .is_some_and(|elements| vm.heap.elements.set_elem(elements, index, value));
+        .is_some_and(|elements| vm.heap.set_elem_with_room(elements, index, value));
     if !stored {
         let mut kind = crate::heap::ElementsKind::Empty;
         kind.set(index, value);

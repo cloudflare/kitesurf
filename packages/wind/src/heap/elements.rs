@@ -677,7 +677,7 @@ impl ElementsArena {
 
     /// Appends one dense value in place when the current buffer has spare capacity and matches its
     /// representation. Growth, promotion and `Empty` fall back to `get_mut_at` for byte accounting.
-    #[inline(always)]
+    #[cfg(test)]
     pub(crate) fn push_one(&mut self, id: ElementsId, value: Value) -> Value {
         self.assert_mutable(id);
         let raw = id.raw();
@@ -716,7 +716,7 @@ impl ElementsArena {
     }
 
     #[inline(never)]
-    fn push_one_grow(&mut self, id: ElementsId, value: Value) -> Value {
+    pub(super) fn push_one_grow(&mut self, id: ElementsId, value: Value) -> Value {
         let len = self.len(id);
         if len >= MAX_DENSE_ARRAY_LEN {
             return Value::EMPTY;
@@ -852,16 +852,16 @@ impl ElementsArena {
         true
     }
     #[inline(never)]
-    fn fill_or_append_slow(&mut self, id: ElementsId, index: u32, value: Value) -> Option<bool> {
+    pub(super) fn fill_or_append_slow(&mut self, id: ElementsId, i: u32, v: Value) -> Option<bool> {
         let len = self.len(id);
-        if index > len {
+        if i > len {
             return None;
         }
-        if index == len {
-            let pushed = self.push_one_grow(id, value);
+        if i == len {
+            let pushed = self.push_one_grow(id, v);
             return (!pushed.is_empty()).then_some(true);
         }
-        Some(self.set_elem(id, index, value))
+        Some(self.set_elem(id, i, v))
     }
 
     /// Frees the elements buffer at `id`.

@@ -5,9 +5,10 @@
 //! Room requests and cell-table growth helpers for the Wasm allocator.
 //! Kept apart from `heap.rs` so the heap module stays within its line budget.
 
+use super::elements::{DENSE_MAX_GAP, ElementsArena, ElementsKind};
 use super::trim::for_arenas;
 use super::{GRANULE_BYTES, Heap, PAGE_GRANULES};
-use crate::value::ObjectId;
+use crate::value::{ElementsId, ObjectId, Value};
 
 /// Minimum growth step once the cell slab reaches twice this size (256 KiB), keeping small
 /// programs from doubling to 2 MiB when they only need a few pages above 1 MiB.
@@ -58,6 +59,15 @@ static ZEROED_BYTES: std::sync::OnceLock<ZeroedBytesAlloc> = std::sync::OnceLock
 /// stores so Wasm builds route through `alloc_zeroed` without aborting on OOM.
 pub fn set_zeroed_bytes_alloc(alloc: fn(usize) -> Option<Vec<u8>>) {
     let _ = ZEROED_BYTES.set(alloc);
+}
+
+type SlabRoomProbe = fn() -> Option<(usize, usize)>;
+static SLAB_ROOM: std::sync::OnceLock<SlabRoomProbe> = std::sync::OnceLock::new();
+
+/// Registers the embedder's read-only slab chunk lookahead probe so `Heap::ensure_arena_room`
+/// slides `Heap::cells` before a permanent slab chunk lands above the table.
+pub fn set_slab_room_probe(probe: SlabRoomProbe) {
+    let _ = SLAB_ROOM.set(probe);
 }
 
 /// Allocates a zeroed `Vec<u8>` of length `len`, returning `None` on OOM so JS throws
@@ -156,6 +166,73 @@ pub(super) fn written_growth(written: &Vec<ObjectId>) -> Option<(usize, usize, u
     Some((written.as_ptr() as usize, old_bytes, new_bytes))
 }
 
+const ELEM_ROOM_MIN: usize = 256 * 1024;
+
+fn elem_growth_request(
+    elements: &ElementsArena,
+    id: ElementsId,
+    index: u32,
+    value: Value,
+) -> Option<(usize, usize, usize)> {
+    let pos = index as usize;
+    if pos >= crate::builtins::MAX_DENSE_ARRAY_LEN as usize {
+        return None;
+    }
+    match elements.slots.get_raw(id.raw())? {
+        ElementsKind::PackedValues(data) => {
+            let cap = data.capacity();
+            if pos < cap || pos > data.len() + DENSE_MAX_GAP as usize {
+                return None;
+            }
+            let old = cap.saturating_mul(core::mem::size_of::<Value>());
+            let new_cap = (pos + 1).max(cap.saturating_mul(2));
+            let new = new_cap.saturating_mul(core::mem::size_of::<Value>());
+            (new >= ELEM_ROOM_MIN).then_some((data.as_ptr() as usize, old, new))
+        }
+        ElementsKind::PackedF64(data) => {
+            let cap = data.capacity();
+            if value.is_number() && pos <= data.len() {
+                if pos < cap {
+                    return None;
+                }
+                let old = cap.saturating_mul(core::mem::size_of::<f64>());
+                let new_cap = (pos + 1).max(cap.saturating_mul(2));
+                let new = new_cap.saturating_mul(core::mem::size_of::<f64>());
+                return (new >= ELEM_ROOM_MIN).then_some((data.as_ptr() as usize, old, new));
+            }
+            if pos > data.len() + DENSE_MAX_GAP as usize {
+                return None;
+            }
+            let new = data
+                .len()
+                .max(pos + 1)
+                .saturating_mul(core::mem::size_of::<Value>());
+            (new >= ELEM_ROOM_MIN).then_some((0, 0, new))
+        }
+        ElementsKind::PackedI32(data) => {
+            let cap = data.capacity();
+            if value.is_i32() && pos <= data.len() {
+                if pos < cap {
+                    return None;
+                }
+                let old = cap.saturating_mul(core::mem::size_of::<i32>());
+                let new_cap = (pos + 1).max(cap.saturating_mul(2));
+                let new = new_cap.saturating_mul(core::mem::size_of::<i32>());
+                return (new >= ELEM_ROOM_MIN).then_some((data.as_ptr() as usize, old, new));
+            }
+            if pos > data.len() + DENSE_MAX_GAP as usize {
+                return None;
+            }
+            let new = data
+                .len()
+                .max(pos + 1)
+                .saturating_mul(core::mem::size_of::<Value>());
+            (new >= ELEM_ROOM_MIN).then_some((0, 0, new))
+        }
+        _ => None,
+    }
+}
+
 impl Heap {
     pub(super) fn reserve_granules(&mut self, additional: usize) {
         let len = self.cells.len();
@@ -205,7 +282,150 @@ impl Heap {
             }
         );
         let _ = max_old;
+        if let Some((key, need)) = SLAB_ROOM.get().and_then(|probe| probe()) {
+            due = Some(match due {
+                Some((first, _, sum)) => (first, 0, sum.saturating_add(need)),
+                None => (key, 0, need),
+            });
+        }
         self.make_room_below_table(due);
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn make_room_now(&mut self, req: Option<(usize, usize, usize)>) {
+        self.strings.clear_large_view();
+        self.last_room_request = (0, 0);
+        self.make_room_below_table(req);
+    }
+
+    #[inline(always)]
+    pub(crate) fn ensure_elements_slot_room(&mut self) {
+        if self.elements.slots.at_capacity_for_room() {
+            let req = self.elements.slots.exact_growth_request();
+            self.make_room_now(req);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn push_one_elem(&mut self, id: ElementsId, value: Value) -> Value {
+        self.elements.assert_mutable(id);
+        let raw = id.raw();
+        let max = crate::builtins::MAX_DENSE_ARRAY_LEN as usize;
+        let Some(slot) = self.elements.slots.slot_mut(raw) else {
+            return Value::EMPTY;
+        };
+        match slot {
+            ElementsKind::PackedI32(data)
+                if value.is_i32() && data.len() < data.capacity() && data.len() < max =>
+            {
+                data.push(value.as_i32_unchecked());
+                return Value::from_i32(data.len() as i32);
+            }
+            ElementsKind::PackedF64(data)
+                if value.is_number() && data.len() < data.capacity() && data.len() < max =>
+            {
+                data.push(value.as_f64().unwrap_or(f64::NAN));
+                return Value::from_i32(data.len() as i32);
+            }
+            ElementsKind::PackedValues(data)
+                if data.len() < data.capacity() && data.len() < max =>
+            {
+                let at = data.len();
+                data.push(value);
+                let len = data.len() as i32;
+                if value.is_gc_managed() {
+                    self.elements.slots.note_write_at(raw, at);
+                }
+                return Value::from_i32(len);
+            }
+            ElementsKind::Sparse(_) => return Value::EMPTY,
+            _ => {}
+        }
+        self.push_one_elem_slow(id, value)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_one_elem_slow(&mut self, id: ElementsId, value: Value) -> Value {
+        let len = self.elements.len(id);
+        if let Some(req) = elem_growth_request(&self.elements, id, len, value) {
+            self.make_room_now(Some(req));
+        }
+        self.elements.push_one_grow(id, value)
+    }
+
+    #[inline(always)]
+    pub(crate) fn fill_or_append_elem(
+        &mut self,
+        id: ElementsId,
+        index: u32,
+        value: Value,
+    ) -> Option<bool> {
+        self.elements.assert_mutable(id);
+        let raw = id.raw();
+        let pos = index as usize;
+        let max = crate::builtins::MAX_DENSE_ARRAY_LEN as usize;
+        match self.elements.slots.slot_mut(raw)? {
+            ElementsKind::PackedValues(data) if pos < data.len() => {
+                data[pos] = value;
+                if value.is_gc_managed() {
+                    self.elements.slots.note_write_at(raw, pos);
+                }
+                return Some(true);
+            }
+            ElementsKind::PackedValues(data)
+                if pos == data.len() && data.len() < data.capacity() && data.len() < max =>
+            {
+                data.push(value);
+                if value.is_gc_managed() {
+                    self.elements.slots.note_write_at(raw, pos);
+                }
+                return Some(true);
+            }
+            ElementsKind::PackedI32(data)
+                if pos == data.len()
+                    && value.is_i32()
+                    && data.len() < data.capacity()
+                    && data.len() < max =>
+            {
+                data.push(value.as_i32_unchecked());
+                return Some(true);
+            }
+            ElementsKind::PackedF64(data)
+                if pos == data.len()
+                    && value.is_number()
+                    && data.len() < data.capacity()
+                    && data.len() < max =>
+            {
+                data.push(value.as_f64().unwrap_or(f64::NAN));
+                return Some(true);
+            }
+            _ => {}
+        }
+        self.fill_or_append_elem_slow(id, index, value)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fill_or_append_elem_slow(
+        &mut self,
+        id: ElementsId,
+        index: u32,
+        value: Value,
+    ) -> Option<bool> {
+        if let Some(req) = elem_growth_request(&self.elements, id, index, value) {
+            self.make_room_now(Some(req));
+        }
+        self.elements.fill_or_append_slow(id, index, value)
+    }
+
+    #[inline]
+    pub(crate) fn set_elem_with_room(&mut self, id: ElementsId, index: u32, value: Value) -> bool {
+        if let Some(req) = elem_growth_request(&self.elements, id, index, value) {
+            self.make_room_now(Some(req));
+        }
+        self.elements.set_elem(id, index, value)
     }
 
     #[cfg(all(test, not(target_arch = "wasm32"), not(feature = "gc_zeal")))]

@@ -491,6 +491,18 @@ impl ElementsArena {
 }
 
 impl super::Heap {
+    /// Allocates an elements buffer, reserving room below the cell table for slot growth.
+    /// Keeps `has_values` and `has_grown` accounting identical to `Heap::alloc_elements`.
+    #[inline]
+    pub fn alloc_elements(&mut self, kind: ElementsKind) -> ElementsId {
+        self.ensure_elements_slot_room();
+        let id = self.elements.alloc(kind);
+        if self.elements.slots.has_grown() {
+            self.ask_for_look();
+        }
+        id
+    }
+
     /// Returns an exclusively owned `ElementsId` for `id`, copying shared storage on first write.
     /// Never allocates an object, so callers need no extra roots even under `gc_zeal`.
     #[inline]
@@ -538,7 +550,7 @@ impl super::Heap {
         }
         let header = self.header(id);
         let owned = self.unshare_elements(id, header, elements);
-        self.elements.set_elem(owned, index, value);
+        self.set_elem_with_room(owned, index, value);
         Some(true)
     }
 
@@ -669,6 +681,7 @@ impl super::Heap {
     #[cold]
     #[inline(never)]
     fn alloc_inline_i32_slot_slow(&mut self, len: u8, d0: i32, d1: i32, d2: i32) -> u32 {
+        self.ensure_elements_slot_room();
         let raw = self.elements.slots.alloc_raw_with_bytes(
             ElementsKind::InlineI32 {
                 len,
@@ -720,6 +733,7 @@ impl super::Heap {
     #[cold]
     #[inline(never)]
     fn alloc_inline_value_slot_slow(&mut self, value: Value) -> u32 {
+        self.ensure_elements_slot_room();
         let raw = self
             .elements
             .slots
@@ -750,6 +764,7 @@ impl super::Heap {
     #[cold]
     #[inline(never)]
     fn alloc_packed_values_slot_slow(&mut self, kind: ElementsKind, bytes: usize) -> u32 {
+        self.ensure_elements_slot_room();
         let raw = self.elements.slots.alloc_raw_with_bytes(kind, bytes);
         if !self.elements.has_values.contains(raw) {
             self.elements.note_has_values(raw, true);
@@ -777,6 +792,7 @@ impl super::Heap {
     #[cold]
     #[inline(never)]
     fn alloc_packed_i32_slot_slow(&mut self, kind: ElementsKind, bytes: usize) -> u32 {
+        self.ensure_elements_slot_room();
         let raw = self.elements.slots.alloc_raw_with_bytes(kind, bytes);
         if self.elements.has_values.contains(raw) {
             self.elements.note_has_values(raw, false);
