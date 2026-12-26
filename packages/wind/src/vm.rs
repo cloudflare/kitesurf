@@ -45,7 +45,7 @@ mod host_class;
 mod host_roots;
 pub use host_roots::HostRoots;
 mod ic;
-pub(crate) use ic::lookup as lookup_data;
+pub(crate) use ic::{lookup as lookup_data, place, probe_place};
 mod ic_cold;
 mod inherited_set;
 mod iter;
@@ -367,6 +367,7 @@ pub struct Vm {
     kept_targets: FxHashSet<Value>,
     job_epoch: u64,
     pub global_object: Option<ObjectId>,
+    pub(crate) symbol_registry: Option<ObjectId>,
     pub globals: Vec<GlobalBinding>,
     pub global_index: FxHashMap<Atom, u32>,
     /// Engine-internal globals (`__ks*`) are kept out of the global object and page lookup.
@@ -461,6 +462,7 @@ impl Vm {
             kept_targets: FxHashSet::default(),
             job_epoch: 0,
             global_object: None,
+            symbol_registry: None,
             globals: Vec::new(),
             global_index: FxHashMap::default(),
             hidden_globals: FxHashMap::default(),

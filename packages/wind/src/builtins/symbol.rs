@@ -78,10 +78,14 @@ const REGISTRY_KEY: &str = "\u{0}ks_symbol_registry";
 
 #[optimize(size)]
 fn registry_object(vm: &mut Vm) -> ObjectId {
+    if let Some(id) = vm.symbol_registry {
+        return id;
+    }
     let atom = vm.atoms.intern(REGISTRY_KEY);
     if let Some(binding) = vm.global_binding(atom)
         && let Some(id) = binding.value.as_object()
     {
+        vm.symbol_registry = Some(id);
         return id;
     }
     let id = fresh_object(
@@ -92,6 +96,7 @@ fn registry_object(vm: &mut Vm) -> ObjectId {
         None,
     );
     vm.declare_hidden(atom, Value::from_object(id));
+    vm.symbol_registry = Some(id);
     id
 }
 
@@ -213,6 +218,44 @@ fn symbol_for(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[V
         crate::vm::property::add_property(vm, registry, atom, PropertyFlags::DEFAULT, symbol)?;
         Ok(symbol)
     })
+}
+
+/// Looks up an already-registered string key in the global symbol registry without call setup.
+/// Missing keys and non-string arguments return `Value::EMPTY` so `symbol_for` handles them.
+#[inline(never)]
+pub(crate) fn symbol_for_shortcut(vm: &mut Vm, argc: u8, first: Value) -> Value {
+    if argc == 0 {
+        return Value::EMPTY;
+    }
+    let Some(str_id) = first.as_string() else {
+        return Value::EMPTY;
+    };
+    let Some(registry) = vm.symbol_registry else {
+        return Value::EMPTY;
+    };
+    let Some(atom) = crate::vm::ops::find_string_atom(vm, str_id) else {
+        return Value::EMPTY;
+    };
+    let header = vm.heap.header(registry);
+    if header.shape == ShapeId::EMPTY {
+        return Value::EMPTY;
+    }
+    if header.shape == ShapeId::DICT {
+        return vm
+            .heap
+            .dicts
+            .get_raw(header.aux)
+            .and_then(|dict| dict.get(atom))
+            .map_or(Value::EMPTY, |entry| entry.value);
+    }
+    let slot = match crate::vm::probe_place(vm, header.shape, atom) {
+        Some(cached) => cached,
+        None => crate::vm::place(vm, header.shape, atom),
+    };
+    match slot {
+        Some(slot) => crate::vm::property::read_own_slot(vm, registry, header, slot.offset),
+        None => Value::EMPTY,
+    }
 }
 
 #[optimize(size)]
@@ -484,5 +527,140 @@ mod tests {
             .expect("symbol");
         let plain = plain.as_symbol().expect("symbol");
         assert_eq!(key_for_symbol(&mut realm.vm, plain).as_deref(), Some("ab"));
+    }
+
+    #[test]
+    fn symbol_for_shortcut_handles_hits_bailouts_and_dict_mode() {
+        let source = r#"(() => {
+          const out = [];
+          const s1 = Symbol.for("app.key");
+          const s2 = Symbol.for("app.key");
+          const dyn = Symbol.for("app." + "key");
+          const extra = Symbol.for("app.key", 123);
+          const detached = Symbol.for;
+          const viaCall = Symbol.for.call(null, "app.key");
+          const viaDetached = detached("app.key");
+          out.push([
+            s1 === s2, s1 === dyn, s1 === extra, s1 === viaCall, s1 === viaDetached,
+            Symbol.keyFor(s1),
+          ].join(","));
+
+          const special = [
+            "", "a", "0", "42", "__proto__", "toString", "constructor",
+            "caf\u00e9", "\u03b1\u03b2", "\uD800",
+          ];
+          const okSpecial = special.every((k) => {
+            const a = Symbol.for(k);
+            const b = Symbol.for(k);
+            const c = Symbol.for(k.slice(0));
+            return a === b && a === c && Symbol.keyFor(a) === k;
+          });
+          out.push(String(okSpecial));
+
+          const ropeSrc = "prefix_0123456789_" + "suffix_0123456789";
+          const r1 = Symbol.for(ropeSrc);
+          const r2 = Symbol.for("prefix_0123456789_" + "suffix_0123456789");
+          const r3 = Symbol.for(("xx" + ropeSrc + "yy").slice(2, 2 + ropeSrc.length));
+          out.push([r1 === r2, r1 === r3, Symbol.keyFor(r1) === ropeSrc].join(","));
+
+          const u0 = Symbol.for();
+          const u1 = Symbol.for(undefined);
+          const u2 = Symbol.for("undefined");
+          const n1 = Symbol.for(123);
+          const n2 = Symbol.for("123");
+          const log = [];
+          const objKey = { toString() { log.push("toString"); return "fromObj"; } };
+          const o1 = Symbol.for(objKey);
+          const o2 = Symbol.for("fromObj");
+          out.push([u0 === u1, u1 === u2, n1 === n2, o1 === o2, log.join("")].join(","));
+
+          const errs = [];
+          for (const fn of [
+            () => Symbol.for(Symbol("x")),
+            () => Symbol.for(Object.create(null)),
+            () => new Symbol.for("app.key"),
+          ]) {
+            try { fn(); errs.push("ok"); } catch (e) { errs.push(e.name); }
+          }
+          out.push(errs.join(","));
+
+          const many = [];
+          for (let i = 0; i < 80; i++) many.push(Symbol.for("dict_key_" + i));
+          let dictHits = 0;
+          for (let i = 0; i < 80; i++) {
+            if (Symbol.for("dict_key_" + i) === many[i]) dictHits++;
+          }
+          out.push(String(dictHits));
+
+          const saved = Symbol.for;
+          Symbol.for = () => "replaced";
+          const rep = Symbol.for("app.key");
+          const origHit = saved("app.key") === s1;
+          Symbol.for = saved;
+          out.push(rep + "," + origHit);
+
+          return out.join("|");
+        })()"#;
+        assert_eq!(
+            eval(source),
+            "true,true,true,true,true,app.key|true|true,true,true|\
+             true,true,true,true,toString|TypeError,TypeError,TypeError|80|replaced,true",
+        );
+        if !cfg!(feature = "gc_zeal") {
+            let mut engine = crate::Engine::new().expect("engine");
+            engine
+                .eval_script("var baseSym = Symbol.for('app.key');")
+                .expect("register");
+            let before = crate::counters::total(crate::counters::Event::BuiltinCall);
+            let hits = engine
+                .eval_script(
+                    "(() => { let n = 0; \
+                     for (let i = 0; i < 32; i++) { \
+                       if (Symbol.for('app.key') === baseSym) n++; \
+                       if (Symbol.for.call(null, 'app.key') === baseSym) n++; \
+                     } return n; })()",
+                )
+                .expect("shortcut loop");
+            assert_eq!(hits, "64");
+            assert_eq!(
+                crate::counters::total(crate::counters::Event::BuiltinCall) - before,
+                0,
+            );
+        }
+    }
+
+    #[test]
+    fn symbol_for_shortcut_survives_gc_and_atom_reclaim() {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "var keep = Symbol.for('keep.key'); \
+                 for (let i = 0; i < 40; i++) Symbol.for('bulk_' + i); \
+                 var bulk39 = Symbol.for('bulk_39'); 0;",
+            )
+            .expect("setup");
+        engine
+            .eval_script(
+                "(() => { for (let i = 0; i < 200; i++) { \
+                  const tmp = 'ephemeral_' + i; ({ [tmp]: i }); \
+                } })()",
+            )
+            .expect("ephemeral");
+        let mut host = DefaultHost;
+        engine.realm_mut().vm.collect_garbage(&mut host);
+        let _ = engine.realm_mut().vm.reclaim_atoms(0);
+        let result = engine
+            .eval_script(
+                "(() => { \
+                  const h1 = Symbol.for('keep.key') === keep; \
+                  const h2 = Symbol.for('keep.' + 'key') === keep; \
+                  const h3 = Symbol.for('bulk_39') === bulk39; \
+                  const fresh = Symbol.for('never.seen'); \
+                  return [h1, h2, h3, fresh !== keep, \
+                    Symbol.keyFor(keep), Symbol.keyFor(fresh)].join('|'); \
+                })()",
+            )
+            .expect("verify");
+        assert_eq!(result, "true|true|true|true|keep.key|never.seen");
     }
 }

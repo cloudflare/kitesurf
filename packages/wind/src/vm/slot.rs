@@ -204,6 +204,7 @@ fn empty_placeholder() -> Vm {
         kept_targets: FxHashSet::default(),
         job_epoch: 0,
         global_object: None,
+        symbol_registry: None,
         globals: Vec::new(),
         global_index: FxHashMap::default(),
         hidden_globals: FxHashMap::default(),

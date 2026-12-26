@@ -446,6 +446,9 @@ pub(super) fn run_shortcut(
                 vm, window, site_bits, first, second,
             );
         }
+        if shortcut == Shortcut::SYMBOL_FOR {
+            return crate::builtins::symbol::symbol_for_shortcut(vm, argc, first).to_bits();
+        }
         return date_string::extended_shortcut(
             vm, host, shortcut, arg_window, argc, this, first, second,
         );
