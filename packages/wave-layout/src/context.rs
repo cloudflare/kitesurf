@@ -4,6 +4,7 @@
 
 mod float_index;
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
@@ -107,8 +108,63 @@ pub struct FloatExclusion {
     pub side: FloatBandSide,
 }
 
+/// Cached band and the vertical window where it still holds.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CachedBand {
+    valid_start: f32,
+    valid_end: f32,
+    own_start: f32,
+    own_end: f32,
+    avail_start: f32,
+    avail_end: f32,
+    epoch: u32,
+}
+
+impl CachedBand {
+    /// Return the cached band and window end when the query lies inside them.
+    pub(crate) fn hit(
+        &self,
+        epoch: u32,
+        offset: f32,
+        height: f32,
+        own_band: (f32, f32),
+    ) -> Option<((f32, f32), f32)> {
+        if self.epoch != epoch || epoch == 0 || !(height > 0.0) {
+            return None;
+        }
+        if self.own_start.to_bits() != own_band.0.to_bits()
+            || self.own_end.to_bits() != own_band.1.to_bits()
+        {
+            return None;
+        }
+        let end = offset + height;
+        if offset >= self.valid_start && end > offset && end <= self.valid_end {
+            return Some(((self.avail_start, self.avail_end), self.valid_end));
+        }
+        None
+    }
+    pub(crate) fn store(
+        &mut self,
+        epoch: u32,
+        offset: f32,
+        own_band: (f32, f32),
+        band: (f32, f32),
+        valid_end: f32,
+    ) {
+        *self = Self {
+            valid_start: offset,
+            valid_end,
+            own_start: own_band.0,
+            own_end: own_band.1,
+            avail_start: band.0,
+            avail_end: band.1,
+            epoch,
+        };
+    }
+}
+
 /// Float shelf tracker threaded down and returned up through layout.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct ExclusionSpace {
     floats: FloatIndex,
     /// Floats from this index on sit in blocks whose top margins can still collapse and move them.
@@ -124,6 +180,20 @@ pub struct ExclusionSpace {
     /// Where offsets in the mirrored view start, counting back from there. It lies past the
     /// context's end edge when the mirrored block overflows it.
     mirror: Option<f32>,
+    pub(crate) epoch: u32,
+    cached_band: Cell<CachedBand>,
+}
+
+impl PartialEq for ExclusionSpace {
+    fn eq(&self, other: &Self) -> bool {
+        self.floats == other.floats
+            && self.open_from == other.open_from
+            && self.open_margin == other.open_margin
+            && self.max_block_start == other.max_block_start
+            && self.closed_max_block_start == other.closed_max_block_start
+            && self.open_max_block_start == other.open_max_block_start
+            && self.mirror == other.mirror
+    }
 }
 
 /// The state of an [`ExclusionSpace`] before some floats were added.
@@ -147,11 +217,20 @@ impl Default for ExclusionSpace {
             closed_max_block_start: f32::NEG_INFINITY,
             open_max_block_start: f32::NEG_INFINITY,
             mirror: None,
+            epoch: 1,
+            cached_band: Cell::new(CachedBand::default()),
         }
     }
 }
 
 impl ExclusionSpace {
+    fn bump_epoch(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.epoch = 1;
+            self.cached_band.set(CachedBand::default());
+        }
+    }
     /// Create an empty exclusion space.
     pub fn new() -> Self {
         Self::default()
@@ -177,6 +256,7 @@ impl ExclusionSpace {
             Some(_) => None,
             None => Some(axis),
         };
+        self.bump_epoch();
     }
     pub(crate) fn is_mirrored(&self) -> bool {
         self.mirror.is_some()
@@ -226,6 +306,7 @@ impl ExclusionSpace {
     pub fn add_float(&mut self, exclusion: FloatExclusion) {
         let exclusion = self.unmirror_float(exclusion);
         self.floats.push(exclusion);
+        self.bump_epoch();
         self.open_from = self.floats.len();
         self.closed_max_block_start = self.max_block_start.max(exclusion.rect.origin.block);
         self.max_block_start = self.closed_max_block_start;
@@ -236,6 +317,7 @@ impl ExclusionSpace {
         self.move_open_floats(margin);
         let exclusion = self.unmirror_float(exclusion);
         self.floats.push(exclusion);
+        self.bump_epoch();
         self.open_max_block_start = self.open_max_block_start.max(exclusion.rect.origin.block);
         self.max_block_start = self.closed_max_block_start.max(self.open_max_block_start);
     }
@@ -261,6 +343,9 @@ impl ExclusionSpace {
     }
     /// Forget the floats added since `snapshot`. None may have moved in the meantime.
     pub fn restore(&mut self, snapshot: ExclusionSnapshot) {
+        if snapshot.len < self.floats.len() {
+            self.bump_epoch();
+        }
         self.floats.truncate(snapshot.len);
         self.open_from = snapshot.open_from;
         self.open_margin = snapshot.open_margin;
@@ -283,6 +368,9 @@ impl ExclusionSpace {
     /// Move the open floats to where they sit if their block's top margin sums to `margin`.
     pub fn move_open_floats(&mut self, margin: f32) {
         let delta = margin - self.open_margin;
+        if delta != 0.0 && self.open_from < self.floats.len() {
+            self.bump_epoch();
+        }
         self.floats.shift(self.open_from, delta);
         self.open_max_block_start += delta;
         self.max_block_start = self.closed_max_block_start.max(self.open_max_block_start);
@@ -296,11 +384,33 @@ impl ExclusionSpace {
         block_size: f32,
         within: (f32, f32),
     ) -> (f32, f32) {
-        let to = within.1.max(within.0);
-        let (inline_start, inline_end) = self.band_edges(block_start, block_size, within);
-        let start = inline_start.min(to);
-        let end = inline_end.clamp(start, to);
-        (start, end)
+        self.band_with_window(block_start, block_size, within).0
+    }
+    /// Return the band and the block end of the window where it still holds.
+    pub(crate) fn band_with_window(
+        &self,
+        block_start: f32,
+        block_size: f32,
+        within: (f32, f32),
+    ) -> ((f32, f32), f32) {
+        let epoch = self.epoch;
+        if let Some(hit) = self
+            .cached_band
+            .get()
+            .hit(epoch, block_start, block_size, within)
+        {
+            return hit;
+        }
+        let ((inline_start, inline_end), win_end) =
+            self.band_edges_with_window(block_start, block_size, within);
+        let band = clamp_band(inline_start, inline_end, within);
+        let band_end = block_start + block_size;
+        if block_size > 0.0 && band_end > block_start && win_end > band_end {
+            let mut cached = self.cached_band.get();
+            cached.store(epoch, block_start, within, band, win_end);
+            self.cached_band.set(cached);
+        }
+        (band, win_end)
     }
     /// The edges of that band. The end is before the start where floats of both sides overlap.
     pub(crate) fn band_edges(
@@ -309,13 +419,24 @@ impl ExclusionSpace {
         block_size: f32,
         within: (f32, f32),
     ) -> (f32, f32) {
+        self.band_edges_with_window(block_start, block_size, within)
+            .0
+    }
+    fn band_edges_with_window(
+        &self,
+        block_start: f32,
+        block_size: f32,
+        within: (f32, f32),
+    ) -> ((f32, f32), f32) {
         let (from, to) = (within.0, within.1.max(within.0));
         let band_end = block_start + block_size;
         let (mut inline_start, mut inline_end) = (from, to);
+        let mut win_end = f32::INFINITY;
         for exclusion in self.floats.candidates(block_start, band_end) {
             if !overlaps_band(exclusion, block_start, band_end) {
                 continue;
             }
+            win_end = win_end.min(block_end(exclusion));
             let start = exclusion.rect.origin.inline;
             let end = start + exclusion.rect.size.inline;
             match (exclusion.side, self.mirror) {
@@ -325,7 +446,8 @@ impl ExclusionSpace {
                 (FloatBandSide::Right, Some(axis)) => inline_start = inline_start.max(axis - start),
             }
         }
-        (inline_start, inline_end)
+        win_end = win_end.min(self.floats.min_start_above(block_start));
+        ((inline_start, inline_end), win_end)
     }
     /// Find the first band of `within` at or below `min_block_start` that fits the box. One that is
     /// too wide for all of `within` goes below every float.
@@ -413,6 +535,13 @@ impl ExclusionSpace {
         }
         hasher.finish()
     }
+}
+
+pub(crate) fn clamp_band(inline_start: f32, inline_end: f32, within: (f32, f32)) -> (f32, f32) {
+    let to = within.1.max(within.0);
+    let start = inline_start.min(to);
+    let end = inline_end.clamp(start, to);
+    (start, end)
 }
 
 pub(crate) fn overlaps_band(exclusion: &FloatExclusion, band_start: f32, band_end: f32) -> bool {
@@ -1176,7 +1305,7 @@ impl std::hash::Hasher for KeyHasher {
 mod tests {
     use super::{
         ConstraintSpace, ExclusionSpace, FloatBandSide, FloatExclusion, KeyHasher, MarginStrut,
-        OofStaticPosition, OuterHeights, Rc, SharedSpaces, SubgridGaps, SubgridTracks,
+        OofStaticPosition, OuterHeights, Rc, SharedSpaces, SubgridGaps, SubgridTracks, clamp_band,
     };
     use crate::geometry::{
         Direction, LogicalPoint, LogicalRect, LogicalSize, PhysicalSize, WritingMode,
@@ -1570,5 +1699,100 @@ mod tests {
             assert!(keys.insert(key), "{value}");
         }
         assert!(high_halves.len() > 1);
+    }
+
+    fn assert_band_matches(space: &ExclusionSpace, offset: f32, height: f32, within: (f32, f32)) {
+        let cached = space.available_band(offset, height, within);
+        let (start, end) = space.band_edges(offset, height, within);
+        let uncached = clamp_band(start, end, within);
+        assert_eq!(
+            (cached.0.to_bits(), cached.1.to_bits()),
+            (uncached.0.to_bits(), uncached.1.to_bits()),
+            "offset {offset} height {height} within {within:?}"
+        );
+    }
+
+    #[test]
+    fn cached_band_matches_uncached_through_queries_and_mutations() {
+        let mut space = ExclusionSpace::new();
+        space.add_float(exclusion(0.0, 0.0, 60.0, 40.0, FloatBandSide::Left));
+        space.add_float(exclusion(220.0, 10.0, 70.0, 50.0, FloatBandSide::Right));
+        space.add_float(exclusion(30.0, 15.0, 40.0, 20.0, FloatBandSide::Left));
+        let within = (0.0, 300.0);
+        for step in 0..80 {
+            let offset = step as f32 * 1.5;
+            for height in [0.0, 1.0, 12.0, 60.0] {
+                assert_band_matches(&space, offset, height, within);
+            }
+        }
+        let snapshot = space.snapshot();
+        space.add_float(exclusion(10.0, 5.0, 50.0, 90.0, FloatBandSide::Left));
+        assert_band_matches(&space, 20.0, 30.0, within);
+        space.restore(snapshot);
+        assert_band_matches(&space, 20.0, 30.0, within);
+        space.add_open_float(exclusion(250.0, 0.0, 40.0, 25.0, FloatBandSide::Right), 0.0);
+        assert_band_matches(&space, 5.0, 10.0, within);
+        space.move_open_floats(15.0);
+        assert_band_matches(&space, 5.0, 10.0, within);
+        space.settle(15.0);
+        assert_band_matches(&space, 5.0, 10.0, within);
+        space.toggle_mirror(300.0);
+        assert_band_matches(&space, 5.0, 10.0, within);
+        assert_band_matches(&space, 45.0, 20.0, within);
+    }
+
+    #[test]
+    fn cached_band_is_exact_for_many_floats_and_lines() {
+        let mut space = ExclusionSpace::new();
+        for index in 0..500 {
+            let side = [FloatBandSide::Left, FloatBandSide::Right][index % 2];
+            let block = (index % 37) as f32 * 2.5;
+            let block_size = 8.0 + (index % 11) as f32 * 3.0;
+            let inline = if index % 2 == 0 {
+                0.0
+            } else {
+                240.0 - (index % 5) as f32
+            };
+            let inline_size = 30.0 + (index % 9) as f32 * 2.0;
+            space.add_float(exclusion(inline, block, inline_size, block_size, side));
+        }
+        let within = (0.0, 300.0);
+        for line in 0..2000 {
+            let offset = line as f32 * 1.25;
+            let height = if line % 13 == 0 {
+                0.0
+            } else {
+                1.0 + (line % 7) as f32
+            };
+            assert_band_matches(&space, offset, height, within);
+        }
+    }
+
+    #[test]
+    fn cached_band_matches_uncached_for_nan_and_infinity() {
+        let (left, right) = (FloatBandSide::Left, FloatBandSide::Right);
+        let mut space = ExclusionSpace::new();
+        space.add_float(exclusion(0.0, f32::NAN, 40.0, 30.0, left));
+        space.add_float(exclusion(10.0, 5.0, 40.0, f32::NAN, right));
+        space.add_float(exclusion(f32::NAN, 8.0, 40.0, 30.0, left));
+        space.add_float(exclusion(200.0, f32::INFINITY, 40.0, 30.0, right));
+        space.add_float(exclusion(0.0, f32::NEG_INFINITY, 40.0, f32::INFINITY, left));
+        space.add_float(exclusion(50.0, 0.0, 30.0, 40.0, left));
+        space.add_float(exclusion(250.0, 0.0, 30.0, 40.0, right));
+        let offsets = [0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+        let heights = [0.0, 10.0, f32::NAN, f32::INFINITY];
+        let bands = [(0.0, 300.0), (-10.0, 310.0), (50.0, 20.0)];
+        for &offset in &offsets {
+            for &height in &heights {
+                for within in bands {
+                    assert_band_matches(&space, offset, height, within);
+                }
+            }
+        }
+        let infinite = (f32::NEG_INFINITY, f32::INFINITY);
+        assert_band_matches(&space, 10.0, 20.0, infinite);
+        for step in 0..40 {
+            assert_band_matches(&space, step as f32 * 0.5, 4.0, (0.0, 300.0));
+        }
     }
 }

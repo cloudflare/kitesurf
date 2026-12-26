@@ -6,7 +6,9 @@
 //! arithmetic follows `fc/block.rs` and `fc/inline/floats.rs`, because the results have to be
 //! equal to the last bit.
 
-use crate::context::{ExclusionSpace, FloatBandSide, FloatExclusion};
+use std::cell::Cell;
+
+use crate::context::{CachedBand, ExclusionSpace, FloatBandSide, FloatExclusion};
 use crate::fc::block::clear_flags;
 use crate::geometry::{Direction, LogicalPoint, LogicalRect, LogicalSize};
 use crate::style_extract::{BoxStyle, ClearSide, FloatSide};
@@ -39,6 +41,7 @@ pub struct Floats {
     direction: Direction,
     /// The old engine placed some floats of this context, so their ends are unknown.
     old: bool,
+    cached: Cell<CachedBand>,
 }
 
 impl Floats {
@@ -48,7 +51,23 @@ impl Floats {
             band,
             direction,
             old: false,
+            cached: Cell::new(CachedBand::default()),
         }
+    }
+
+    fn available_band(&self, y: f32, height: f32, within: (f32, f32)) -> (f32, f32) {
+        let epoch = self.space.epoch;
+        if let Some((band, _)) = self.cached.get().hit(epoch, y, height, within) {
+            return band;
+        }
+        let (band, win_end) = self.space.band_with_window(y, height, within);
+        let end = y + height;
+        if height > 0.0 && end > y && win_end > end {
+            let mut cached = self.cached.get();
+            cached.store(epoch, y, within, band, win_end);
+            self.cached.set(cached);
+        }
+        band
     }
 
     /// Note that the old engine laid out floats that this space does not hold.
@@ -72,12 +91,14 @@ impl Floats {
 
     /// Take the exclusion space out, leaving an empty one, for a layout that returns it.
     pub(super) fn take_exclusions(&mut self) -> ExclusionSpace {
+        self.cached.set(CachedBand::default());
         std::mem::replace(&mut self.space, ExclusionSpace::new())
     }
 
     /// Replace the exclusion space with one the old engine laid the same context out with.
     pub(super) fn replace_exclusions(&mut self, space: ExclusionSpace) {
         self.space = space;
+        self.cached.set(CachedBand::default());
     }
 
     /// Whether the first `count` floats end at or above `y`, so a box there meets none.
@@ -91,6 +112,7 @@ impl Floats {
     /// Take the exclusions the old engine placed for a block the sweep left to it.
     pub fn adopt(&mut self, exclusions: ExclusionSpace) {
         self.space = exclusions;
+        self.cached.set(CachedBand::default());
     }
 
     /// The band of the block whose children are about to be laid out.
@@ -117,7 +139,7 @@ impl Floats {
             return (0.0, self.band.inline);
         }
         let within = (self.band.origin, self.band.origin + self.band.inline);
-        let free = self.space.available_band(y, height, within);
+        let free = self.available_band(y, height, within);
         local_band(free, self.band.origin, self.band.inline)
     }
 
@@ -137,8 +159,7 @@ impl Floats {
             return false;
         }
         let within = (self.band.origin, self.band.origin + self.band.inline);
-        self.space.available_band(y, 1.0, within)
-            != self.space.available_band(y, f32::INFINITY, within)
+        self.available_band(y, 1.0, within) != self.available_band(y, f32::INFINITY, within)
     }
 
     /// Where a box with a context of its own fits beside the floats: its block position and its
@@ -184,7 +205,7 @@ impl Floats {
                 let (fallback, _, _) = self
                     .space
                     .find_band_for_box(max_end, inline, needed, within);
-                let (fg_s, fg_e) = self.space.available_band(fallback, block, within);
+                let (fg_s, fg_e) = self.available_band(fallback, block, within);
                 let (fs, fe) = self.margin_band(fg_s, fg_e, margins);
                 return (fallback, fs, fe);
             }
@@ -377,4 +398,90 @@ fn local_band(band: (f32, f32), origin: f32, inline: f32) -> (f32, f32) {
         inline
     };
     (start, end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Band, Floats, local_band};
+    use crate::context::{FloatBandSide, FloatExclusion, clamp_band};
+    use crate::geometry::{Direction, LogicalPoint, LogicalRect, LogicalSize};
+
+    fn exclusion(
+        inline: f32,
+        block: f32,
+        inline_size: f32,
+        block_size: f32,
+        side: FloatBandSide,
+    ) -> FloatExclusion {
+        let rect = LogicalRect {
+            origin: LogicalPoint { inline, block },
+            size: LogicalSize {
+                inline: inline_size,
+                block: block_size,
+            },
+        };
+        FloatExclusion { rect, side }
+    }
+
+    fn assert_band(floats: &Floats, y: f32, height: f32) {
+        let within = (floats.band.origin, floats.band.origin + floats.band.inline);
+        let (start, end) = floats.space.band_edges(y, height, within);
+        let free = clamp_band(start, end, within);
+        let expected = local_band(free, floats.band.origin, floats.band.inline);
+        let actual = floats.band(y, height);
+        let actual = (actual.0.to_bits(), actual.1.to_bits());
+        let expected = (expected.0.to_bits(), expected.1.to_bits());
+        assert_eq!(actual, expected, "y {y} height {height}");
+    }
+
+    #[test]
+    fn floats_band_cache_matches_uncached_and_invalidates() {
+        let mut floats = Floats::new(
+            Band {
+                origin: 10.0,
+                inline: 300.0,
+            },
+            Direction::Ltr,
+        );
+        floats
+            .space_mut()
+            .add_float(exclusion(0.0, 0.0, 60.0, 40.0, FloatBandSide::Left));
+        floats
+            .space_mut()
+            .add_float(exclusion(240.0, 10.0, 60.0, 50.0, FloatBandSide::Right));
+        for step in 0..200 {
+            let y = 10.0 + step as f32 * 0.75;
+            let height = if step % 9 == 0 {
+                0.0
+            } else {
+                1.0 + (step % 5) as f32
+            };
+            assert_band(&floats, y, height);
+        }
+        let snapshot = floats.snapshot();
+        floats
+            .space_mut()
+            .add_float(exclusion(20.0, 5.0, 50.0, 80.0, FloatBandSide::Left));
+        assert_band(&floats, 20.0, 15.0);
+        floats.restore(snapshot);
+        assert_band(&floats, 20.0, 15.0);
+        floats
+            .space_mut()
+            .add_open_float(exclusion(250.0, 0.0, 40.0, 30.0, FloatBandSide::Right), 0.0);
+        assert_band(&floats, 15.0, 10.0);
+        floats.move_open_floats(12.0);
+        assert_band(&floats, 15.0, 10.0);
+        floats.settle(12.0);
+        assert_band(&floats, 15.0, 10.0);
+        floats.space_mut().toggle_mirror(310.0);
+        assert_band(&floats, 15.0, 10.0);
+        floats.set_band(Band {
+            origin: 5.0,
+            inline: 280.0,
+        });
+        assert_band(&floats, 15.0, 10.0);
+        for step in 0..100 {
+            assert_band(&floats, 5.0 + step as f32, 3.0);
+        }
+    }
 }

@@ -64,6 +64,28 @@ impl FloatIndex {
             len => self.ends[len - 1],
         }
     }
+    /// Smallest block start above `offset` among the floats in the index.
+    pub(super) fn min_start_above(&self, offset: f32) -> f32 {
+        let mut best = f32::INFINITY;
+        for (index, run) in self.runs.iter().enumerate() {
+            if run.end <= offset {
+                continue;
+            }
+            if run.start > offset {
+                best = best.min(run.start);
+                continue;
+            }
+            let from = index * RUN;
+            let to = (from + RUN).min(self.floats.len());
+            for exclusion in &self.floats[from..to] {
+                let start = exclusion.rect.origin.block;
+                if start > offset {
+                    best = best.min(start);
+                }
+            }
+        }
+        best
+    }
     /// The floats that may end below `offset` and start above `limit`. Callers still test each.
     pub(super) fn candidates(
         &self,
