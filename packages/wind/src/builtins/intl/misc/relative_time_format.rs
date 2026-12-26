@@ -11,14 +11,13 @@ use super::super::number_format::NumberFormatter;
 use super::super::number_format::decimal::{Decimal, Limits, Rounded};
 use super::super::parts::TaggedParts;
 use super::super::{
-    BRAND_RELATIVE_TIME_FORMAT, DEFAULT_LOCALE, Host, NUMBERING_SYSTEMS, add_method,
-    canonicalize_locale_list, canonicalize_tag, finish_instance, get_option_string,
-    install_constructor, new_object, object_proto, options_object, receiver_for_call,
-    set_data_prop, tables,
+    BRAND_RELATIVE_TIME_FORMAT, DEFAULT_LOCALE, Host, NUMBERING_SYSTEMS, ResolvedOptions,
+    add_method, canonicalize_locale_list, canonicalize_tag, finish_instance, get_option_string,
+    install_intl_class, options_object, receiver_for_call, tables,
 };
 use super::plural_operands::category;
-use super::{resolved_with_numbering, supported_locales_of_common, valid_numbering};
-use crate::builtins::{R, arg, err, sval, to_num, to_str, with_roots};
+use super::{resolved_with_numbering, valid_numbering};
+use crate::builtins::{R, arg, err, to_num, to_str, with_roots};
 use crate::error::ErrorKind;
 use crate::value::Value;
 use crate::vm::Vm;
@@ -304,36 +303,25 @@ fn relative_format_to_parts(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Va
 fn relative_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     let formatter = RelativeFormatter::of(vm, host, this)?;
     with_roots(vm, |vm| {
-        let id = new_object(vm, object_proto(vm));
-        let object = Value::from_object(id);
-        vm.root_temp(object);
-        let put = |vm: &mut Vm, name: &str, text: &str| -> R<()> {
-            let value = sval(vm, text);
-            vm.root_temp(value);
-            set_data_prop(vm, object, name, value)
-        };
-        put(vm, "locale", &formatter.locale)?;
-        put(vm, "style", formatter.style)?;
-        put(vm, "numeric", formatter.numeric)?;
-        put(vm, "numberingSystem", &formatter.numbering_system)?;
-        Ok(object)
+        let out = ResolvedOptions::new(vm);
+        out.text(vm, "locale", &formatter.locale)?;
+        out.text(vm, "style", formatter.style)?;
+        out.text(vm, "numeric", formatter.numeric)?;
+        out.text(vm, "numberingSystem", &formatter.numbering_system)?;
+        Ok(out.finish())
     })
 }
 pub(in super::super) fn install_relative_time_format(vm: &mut Vm, intl: Value) {
-    let proto = crate::builtins::alloc_proto(vm, object_proto(vm));
-    vm.root_temp(Value::from_object(proto));
-    let ctor = install_constructor(vm, intl, "RelativeTimeFormat", relative_time_ctor, proto, 0);
-    super::super::define_proto_constructor(vm, proto, ctor);
-    let pv = Value::from_object(proto);
-    add_method(vm, pv, "format", relative_format, 2);
-    add_method(vm, pv, "formatToParts", relative_format_to_parts, 2);
-    add_method(vm, pv, "resolvedOptions", relative_resolved, 0);
-    add_method(
+    install_intl_class(
         vm,
-        ctor,
-        "supportedLocalesOf",
-        supported_locales_of_common,
-        1,
+        intl,
+        "RelativeTimeFormat",
+        relative_time_ctor,
+        0,
+        |vm, pv| {
+            add_method(vm, pv, "format", relative_format, 2);
+            add_method(vm, pv, "formatToParts", relative_format_to_parts, 2);
+            add_method(vm, pv, "resolvedOptions", relative_resolved, 0);
+        },
     );
-    super::super::define_to_string_tag(vm, proto, "Intl.RelativeTimeFormat");
 }

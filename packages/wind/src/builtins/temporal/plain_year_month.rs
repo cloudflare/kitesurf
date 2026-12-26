@@ -21,7 +21,7 @@ use super::convert::{
 };
 use super::error::temporal_error;
 use super::options::{calendar_name_option, difference_settings, options_object, overflow_option};
-use super::plain::{bool_value, i32_arg, install_type, text_value, u8_arg, value_of};
+use super::plain::{bool_value, getter, i32_arg, install_type, text_value, u8_arg, value_of};
 use super::{TAG_YEAR_MONTH, create_instance};
 
 fn finish(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, state: &str) -> R<Value> {
@@ -82,81 +82,43 @@ fn year_month_compare(
     Ok(Value::from_i32(one.compare_iso(&two) as i32))
 }
 
-fn get_year(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    Ok(Value::from_i32(read_year_month(vm, this)?.year()))
-}
-
-fn get_month(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    Ok(Value::from_i32(i32::from(
-        read_year_month(vm, this)?.month(),
-    )))
-}
-
-fn get_month_code(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    let code = read_year_month(vm, this)?.month_code();
+getter!(get_year, read_year_month, |vm, ym| {
+    Ok(Value::from_i32(ym.year()))
+});
+getter!(get_month, read_year_month, |vm, ym| {
+    Ok(Value::from_i32(i32::from(ym.month())))
+});
+getter!(get_month_code, read_year_month, |vm, ym| {
+    let code = ym.month_code();
     Ok(text_value(vm, code.as_str()))
-}
-
-fn get_days_in_month(
-    vm: &mut Vm,
-    _h: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _a: &[Value],
-) -> R<Value> {
-    Ok(Value::from_i32(i32::from(
-        read_year_month(vm, this)?.days_in_month(),
-    )))
-}
-
-fn get_days_in_year(
-    vm: &mut Vm,
-    _h: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _a: &[Value],
-) -> R<Value> {
-    Ok(Value::from_i32(i32::from(
-        read_year_month(vm, this)?.days_in_year(),
-    )))
-}
-
-fn get_months_in_year(
-    vm: &mut Vm,
-    _h: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _a: &[Value],
-) -> R<Value> {
-    Ok(Value::from_i32(i32::from(
-        read_year_month(vm, this)?.months_in_year(),
-    )))
-}
-
-fn get_in_leap_year(
-    vm: &mut Vm,
-    _h: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _a: &[Value],
-) -> R<Value> {
-    Ok(bool_value(read_year_month(vm, this)?.in_leap_year()))
-}
-
-fn get_era(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    Ok(match read_year_month(vm, this)?.era() {
+});
+getter!(get_days_in_month, read_year_month, |vm, ym| {
+    Ok(Value::from_i32(i32::from(ym.days_in_month())))
+});
+getter!(get_days_in_year, read_year_month, |vm, ym| {
+    Ok(Value::from_i32(i32::from(ym.days_in_year())))
+});
+getter!(get_months_in_year, read_year_month, |vm, ym| {
+    Ok(Value::from_i32(i32::from(ym.months_in_year())))
+});
+getter!(get_in_leap_year, read_year_month, |vm, ym| {
+    Ok(bool_value(ym.in_leap_year()))
+});
+getter!(get_era, read_year_month, |vm, ym| {
+    Ok(match ym.era() {
         Some(value) => text_value(vm, value.as_str()),
         None => Value::UNDEFINED,
     })
-}
-
-fn get_era_year(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    Ok(match read_year_month(vm, this)?.era_year() {
+});
+getter!(get_era_year, read_year_month, |vm, ym| {
+    Ok(match ym.era_year() {
         Some(value) => Value::from_i32(value),
         None => Value::UNDEFINED,
     })
-}
-
-fn get_calendar_id(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    let ym = read_year_month(vm, this)?;
+});
+getter!(get_calendar_id, read_year_month, |vm, ym| {
     Ok(text_value(vm, ym.calendar_id()))
-}
+});
 
 fn year_month_with(
     vm: &mut Vm,
@@ -279,16 +241,6 @@ fn year_month_to_string(
     Ok(text_value(vm, &ym.to_ixdtf_string(display)))
 }
 
-fn year_month_to_locale_string(
-    vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _args: &[Value],
-) -> R<Value> {
-    let ym = read_year_month(vm, this)?;
-    Ok(text_value(vm, &ym.to_ixdtf_string(DisplayCalendar::Auto)))
-}
-
 fn year_month_to_json(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -318,7 +270,7 @@ pub(crate) fn install(vm: &mut Vm, temporal: ObjectId) {
             ("equals", year_month_equals, 1),
             ("toPlainDate", year_month_to_plain_date, 1),
             ("toString", year_month_to_string, 0),
-            ("toLocaleString", year_month_to_locale_string, 0),
+            ("toLocaleString", year_month_to_json, 0),
             ("toJSON", year_month_to_json, 0),
             ("valueOf", value_of, 0),
         ],

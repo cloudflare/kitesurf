@@ -329,15 +329,6 @@ fn duration_to_json(
     Ok(text_value(vm, &string))
 }
 
-fn duration_to_locale_string(
-    vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _args: &[Value],
-) -> R<Value> {
-    duration_to_json(vm, _host, this, _args)
-}
-
 pub(crate) fn install(vm: &mut Vm, temporal: ObjectId) {
     let base = vm.enter_roots();
     install_type(
@@ -354,7 +345,7 @@ pub(crate) fn install(vm: &mut Vm, temporal: ObjectId) {
             ("round", duration_round, 1),
             ("total", duration_total, 1),
             ("toString", duration_to_string, 0),
-            ("toLocaleString", duration_to_locale_string, 0),
+            ("toLocaleString", duration_to_json, 0),
             ("toJSON", duration_to_json, 0),
             ("valueOf", value_of, 0),
         ],

@@ -13,6 +13,17 @@ use crate::vm::{NativeFnPtr, Vm};
 use super::convert::finite_f64;
 use super::{add_constructor, add_getter, add_method_len};
 
+/// Generates a prototype getter that reads a temporal receiver.
+macro_rules! getter {
+    ($name:ident, $read:path, |$vm:ident, $value:ident| $body:block) => {
+        fn $name($vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
+            let $value = $read($vm, this)?;
+            $body
+        }
+    };
+}
+pub(crate) use getter;
+
 /// Converts a constructor argument with `ToIntegerWithTruncation`.
 pub(crate) fn integer_arg(
     vm: &mut Vm,

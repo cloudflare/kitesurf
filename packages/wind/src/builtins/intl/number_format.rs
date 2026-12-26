@@ -17,13 +17,12 @@ use std::rc::Rc;
 use super::formatter::{self, choice, word};
 use super::parts::{Parts, TaggedParts};
 use super::{
-    BRAND_NUMBER_FORMAT, DEFAULT_LOCALE, Host, add_method, alloc_intl_instance,
-    canonicalize_locale_list, canonicalize_tag, default_proto, finish_instance, get_option_enum,
-    get_option_number, get_option_string, get_prop, install_constructor, make_array_owned,
-    make_bound_function, new_object, object_proto, option_get, options_object, receiver_for_call,
-    tables, to_bool, to_text,
+    BRAND_NUMBER_FORMAT, DEFAULT_LOCALE, Host, ResolvedOptions, add_method, alloc_intl_instance,
+    canonicalize_locale_list, canonicalize_tag, default_proto, finish_instance, get_option_number,
+    get_option_string, get_prop, install_intl_class, make_bound_function, option_get,
+    options_object, receiver_for_call, tables, to_bool, to_text,
 };
-use crate::builtins::{FALSE, R, arg, err, sval, with_roots};
+use crate::builtins::{R, arg, err, with_roots};
 use crate::error::ErrorKind;
 use crate::value::Value;
 use crate::vm::Vm;
@@ -415,80 +414,43 @@ fn resolved_options(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -
     let config = &formatter.config;
     let limits = &config.limits;
     with_roots(vm, |vm| {
-        let id = new_object(vm, object_proto(vm));
-        let value = Value::from_object(id);
-        vm.root_temp(value);
-        let put = |vm: &mut Vm, name: &str, text: &str| -> R<()> {
-            let item = sval(vm, text);
-            vm.root_temp(item);
-            super::set_data_prop(vm, value, name, item)
-        };
-        put(vm, "locale", &config.locale)?;
-        put(vm, "numberingSystem", &config.numbering_system)?;
-        put(vm, "style", config.style)?;
+        let out = ResolvedOptions::new(vm);
+        out.text(vm, "locale", &config.locale)?;
+        out.text(vm, "numberingSystem", &config.numbering_system)?;
+        out.text(vm, "style", config.style)?;
         if config.style == "currency" {
-            put(vm, "currency", &config.currency)?;
-            put(vm, "currencyDisplay", config.currency_display)?;
-            put(vm, "currencySign", config.currency_sign)?;
+            out.text(vm, "currency", &config.currency)?;
+            out.text(vm, "currencyDisplay", config.currency_display)?;
+            out.text(vm, "currencySign", config.currency_sign)?;
         }
         if config.style == "unit" {
-            put(vm, "unit", &config.unit)?;
-            put(vm, "unitDisplay", config.unit_display)?;
+            out.text(vm, "unit", &config.unit)?;
+            out.text(vm, "unitDisplay", config.unit_display)?;
         }
-        super::set_data_prop(
-            vm,
-            value,
-            "minimumIntegerDigits",
-            Value::from_i32(limits.min_int as i32),
-        )?;
+        out.number(vm, "minimumIntegerDigits", limits.min_int)?;
         if limits.priority != "auto" || limits.max_sig == 0 {
-            super::set_data_prop(
-                vm,
-                value,
-                "minimumFractionDigits",
-                Value::from_i32(limits.min_frac as i32),
-            )?;
-            super::set_data_prop(
-                vm,
-                value,
-                "maximumFractionDigits",
-                Value::from_i32(limits.max_frac as i32),
-            )?;
+            out.number(vm, "minimumFractionDigits", limits.min_frac)?;
+            out.number(vm, "maximumFractionDigits", limits.max_frac)?;
         }
         if limits.max_sig > 0 {
-            super::set_data_prop(
-                vm,
-                value,
-                "minimumSignificantDigits",
-                Value::from_i32(limits.min_sig as i32),
-            )?;
-            super::set_data_prop(
-                vm,
-                value,
-                "maximumSignificantDigits",
-                Value::from_i32(limits.max_sig as i32),
-            )?;
+            out.number(vm, "minimumSignificantDigits", limits.min_sig)?;
+            out.number(vm, "maximumSignificantDigits", limits.max_sig)?;
         }
         if config.use_grouping == "false" {
-            super::set_data_prop(vm, value, "useGrouping", FALSE)?;
+            out.boolean(vm, "useGrouping", false)?;
         } else {
-            put(vm, "useGrouping", config.use_grouping)?;
+            out.text(vm, "useGrouping", config.use_grouping)?;
         }
-        put(vm, "notation", config.notation)?;
+        out.text(vm, "notation", config.notation)?;
         if config.notation == "compact" {
-            put(vm, "compactDisplay", config.compact_display)?;
+            out.text(vm, "compactDisplay", config.compact_display)?;
         }
-        put(vm, "signDisplay", config.sign_display)?;
-        super::set_data_prop(
-            vm,
-            value,
-            "roundingIncrement",
-            Value::from_i32(limits.increment as i32),
-        )?;
-        put(vm, "roundingMode", limits.mode)?;
-        put(vm, "roundingPriority", limits.priority)?;
-        put(vm, "trailingZeroDisplay", limits.trailing_zero)?;
-        Ok(value)
+        out.text(vm, "signDisplay", config.sign_display)?;
+        out.number(vm, "roundingIncrement", limits.increment)?;
+        out.text(vm, "roundingMode", limits.mode)?;
+        out.text(vm, "roundingPriority", limits.priority)?;
+        out.text(vm, "trailingZeroDisplay", limits.trailing_zero)?;
+        Ok(out.finish())
     })
 }
 fn format_to_parts(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
@@ -587,38 +549,14 @@ fn format_range(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<V
 fn format_range_to_parts(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     range_parts(vm, host, this, args, "formatRangeToParts")?.to_array(vm, "source")
 }
-fn supported_locales_of(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
-    let requested = canonicalize_locale_list(vm, host, arg(args, 0))?;
-    let options = options_object(vm, arg(args, 1))?;
-    let _matcher = get_option_enum(vm, host, options, "localeMatcher", &["lookup", "best fit"])?;
-    let supported: Vec<String> = requested
-        .into_iter()
-        .filter(|tag| tag.split('-').next() != Some("zxx"))
-        .collect();
-    with_roots(vm, |vm| {
-        let mut values = Vec::with_capacity(supported.len());
-        for tag in supported {
-            let value = sval(vm, &tag);
-            vm.root_temp(value);
-            values.push(value);
-        }
-        make_array_owned(vm, values)
-    })
-}
 pub(super) fn install(vm: &mut Vm, intl: Value) {
-    let proto = crate::builtins::alloc_proto(vm, object_proto(vm));
-    let proto_value = Value::from_object(proto);
-    vm.root_temp(proto_value);
-    let ctor = install_constructor(vm, intl, "NumberFormat", number_format_ctor, proto, 0);
-    super::define_proto_constructor(vm, proto, ctor);
-    let pv = Value::from_object(proto);
-    add_method(vm, pv, "resolvedOptions", resolved_options, 0);
-    add_method(vm, pv, "formatToParts", format_to_parts, 1);
-    add_method(vm, pv, "formatRange", format_range, 2);
-    add_method(vm, pv, "formatRangeToParts", format_range_to_parts, 2);
-    crate::builtins::object::add_accessor(vm, proto_value, "format", Some(format_getter), None);
-    add_method(vm, ctor, "supportedLocalesOf", supported_locales_of, 1);
-    super::define_to_string_tag(vm, proto, "Intl.NumberFormat");
+    install_intl_class(vm, intl, "NumberFormat", number_format_ctor, 0, |vm, pv| {
+        add_method(vm, pv, "resolvedOptions", resolved_options, 0);
+        add_method(vm, pv, "formatToParts", format_to_parts, 1);
+        add_method(vm, pv, "formatRange", format_range, 2);
+        add_method(vm, pv, "formatRangeToParts", format_range_to_parts, 2);
+        crate::builtins::object::add_accessor(vm, pv, "format", Some(format_getter), None);
+    });
 }
 
 #[cfg(test)]

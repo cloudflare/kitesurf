@@ -5,13 +5,13 @@
 //! `Intl.Collator` construction, comparison, and resolved options.
 
 use super::super::{
-    BRAND_COLLATOR, DEFAULT_LOCALE, Host, add_method, alloc_intl_instance, brand_state,
-    canonicalize_locale_list, canonicalize_tag, get_option_bool, get_option_enum,
-    get_option_string, install_constructor, join_fields, make_bound_function, new_object,
-    object_proto, options_object, proto_for_call, set_data_prop, to_text,
+    BRAND_COLLATOR, DEFAULT_LOCALE, Host, ResolvedOptions, add_method, alloc_intl_instance,
+    brand_state, canonicalize_locale_list, canonicalize_tag, field, get_option_bool,
+    get_option_enum, get_option_string, install_intl_class, join_fields, make_bound_function,
+    options_object, proto_for_call, to_text,
 };
-use super::{split_state, supported_locales_of_common};
-use crate::builtins::{FALSE, R, TRUE, arg, sval, with_roots};
+use super::split_state;
+use crate::builtins::{R, arg, with_roots};
 use crate::value::Value;
 use crate::vm::Vm;
 
@@ -300,88 +300,32 @@ fn collator_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) 
     let (_, state) = brand_state(vm, host, this, BRAND_COLLATOR)?;
     let config = split_state(&state);
     with_roots(vm, |vm| {
-        let id = new_object(vm, object_proto(vm));
-        let object = Value::from_object(id);
-        vm.root_temp(object);
-        let put = |vm: &mut Vm, name: &str, text: &str| -> R<()> {
-            let value = sval(vm, text);
-            vm.root_temp(value);
-            set_data_prop(vm, object, name, value)
+        let out = ResolvedOptions::new(vm);
+        out.text_or(vm, "locale", &config, 0, "")?;
+        out.text_or(vm, "usage", &config, 4, "sort")?;
+        out.text_or(vm, "sensitivity", &config, 1, "variant")?;
+        out.boolean(vm, "ignorePunctuation", field(&config, 2, "") == "true")?;
+        out.text_or(vm, "collation", &config, 3, "default")?;
+        out.boolean(vm, "numeric", field(&config, 5, "") == "true")?;
+        let case_first = field(&config, 7, "");
+        let case_first = if case_first.is_empty() {
+            "false"
+        } else {
+            case_first
         };
-        put(
-            vm,
-            "locale",
-            config.first().map(String::as_str).unwrap_or(""),
-        )?;
-        put(
-            vm,
-            "usage",
-            config.get(4).map(String::as_str).unwrap_or("sort"),
-        )?;
-        put(
-            vm,
-            "sensitivity",
-            config.get(1).map(String::as_str).unwrap_or("variant"),
-        )?;
-        set_data_prop(
-            vm,
-            object,
-            "ignorePunctuation",
-            if config.get(2).map(String::as_str) == Some("true") {
-                TRUE
-            } else {
-                FALSE
-            },
-        )?;
-        put(
-            vm,
-            "collation",
-            config.get(3).map(String::as_str).unwrap_or("default"),
-        )?;
-        set_data_prop(
-            vm,
-            object,
-            "numeric",
-            if config.get(5).map(String::as_str) == Some("true") {
-                TRUE
-            } else {
-                FALSE
-            },
-        )?;
-        let case_first = config
-            .get(7)
-            .map(String::as_str)
-            .filter(|value| !value.is_empty())
-            .unwrap_or("false");
-        put(vm, "caseFirst", case_first)?;
-        Ok(object)
+        out.text(vm, "caseFirst", case_first)?;
+        Ok(out.finish())
     })
 }
 pub(in super::super) fn install_collator(vm: &mut Vm, intl: Value) {
-    let proto = crate::builtins::alloc_proto(vm, object_proto(vm));
-    vm.root_temp(Value::from_object(proto));
-    let ctor = install_constructor(vm, intl, "Collator", collator_ctor, proto, 0);
-    super::super::define_proto_constructor(vm, proto, ctor);
-    add_method(
-        vm,
-        Value::from_object(proto),
-        "resolvedOptions",
-        collator_resolved,
-        0,
-    );
-    crate::builtins::object::add_accessor(
-        vm,
-        Value::from_object(proto),
-        "compare",
-        Some(collator_compare_getter),
-        None,
-    );
-    add_method(
-        vm,
-        ctor,
-        "supportedLocalesOf",
-        supported_locales_of_common,
-        1,
-    );
-    super::super::define_to_string_tag(vm, proto, "Intl.Collator");
+    install_intl_class(vm, intl, "Collator", collator_ctor, 0, |vm, pv| {
+        add_method(vm, pv, "resolvedOptions", collator_resolved, 0);
+        crate::builtins::object::add_accessor(
+            vm,
+            pv,
+            "compare",
+            Some(collator_compare_getter),
+            None,
+        );
+    });
 }

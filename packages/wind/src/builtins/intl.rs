@@ -201,6 +201,114 @@ pub(super) fn make_bound_function(
 #[rustfmt::skip] pub(super) fn define_proto_constructor(vm: &mut Vm, proto: ObjectId, ctor: Value) { let atom = crate::atom::Atom::CONSTRUCTOR; let _ = define_data(vm, proto, atom, ctor, PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE)); }
 #[rustfmt::skip] pub(super) fn define_to_string_tag(vm: &mut Vm, proto: ObjectId, tag: &str) { let value = sval(vm, tag); let _ = define_data(vm, proto, Atom::from_symbol(SYMBOL_TO_STRING_TAG), value, PropertyFlags::CONFIGURABLE); }
 #[rustfmt::skip] pub(super) fn set_data_prop(vm: &mut Vm, target: Value, name: &str, value: Value) -> R<()> { let atom = vm.atoms.intern(name); if let Some(id) = target.as_object() { define_data(vm, id, atom, value, PropertyFlags::DEFAULT)?; } Ok(()) }
+
+/// Creates the prototype and constructor of an `Intl` class.
+pub(super) fn install_intl_proto_ctor(
+    vm: &mut Vm,
+    intl: Value,
+    name: &str,
+    func: NativeFnPtr,
+    length: u32,
+) -> (ObjectId, Value) {
+    let proto = crate::builtins::alloc_proto(vm, object_proto(vm));
+    vm.root_temp(Value::from_object(proto));
+    let ctor = install_constructor(vm, intl, name, func, proto, length);
+    define_proto_constructor(vm, proto, ctor);
+    (proto, ctor)
+}
+
+/// Creates an `Intl` class, adds prototype members, then its static `supportedLocalesOf`
+/// and `@@toStringTag`.
+pub(super) fn install_intl_class(
+    vm: &mut Vm,
+    intl: Value,
+    name: &str,
+    func: NativeFnPtr,
+    length: u32,
+    members: impl FnOnce(&mut Vm, Value),
+) -> ObjectId {
+    let (proto, ctor) = install_intl_proto_ctor(vm, intl, name, func, length);
+    members(vm, Value::from_object(proto));
+    add_method(vm, ctor, "supportedLocalesOf", supported_locales_of, 1);
+    define_to_string_tag(vm, proto, &format!("Intl.{name}"));
+    proto
+}
+
+pub(super) fn supported_locales_of(
+    vm: &mut Vm,
+    host: Host<'_>,
+    _this: Value,
+    args: &[Value],
+) -> R<Value> {
+    let requested = canonicalize_locale_list(vm, host, arg(args, 0))?;
+    let options = options_object(vm, arg(args, 1))?;
+    let _matcher = get_option_enum(vm, host, options, "localeMatcher", &["lookup", "best fit"])?;
+    let supported: Vec<String> = requested
+        .into_iter()
+        .filter(|tag| tag.split('-').next() != Some("zxx"))
+        .collect();
+    with_roots(vm, |vm| {
+        let mut values = Vec::with_capacity(supported.len());
+        for tag in supported {
+            let value = sval(vm, &tag);
+            vm.root_temp(value);
+            values.push(value);
+        }
+        make_array_owned(vm, values)
+    })
+}
+
+/// Returns a field of a formatter state, or the default when it is missing.
+pub(super) fn field<'a>(fields: &'a [String], index: usize, default: &'a str) -> &'a str {
+    fields.get(index).map(String::as_str).unwrap_or(default)
+}
+
+/// Builds the object that `resolvedOptions` returns, in property insertion order.
+pub(super) struct ResolvedOptions {
+    object: Value,
+}
+
+impl ResolvedOptions {
+    pub(super) fn new(vm: &mut Vm) -> Self {
+        let id = new_object(vm, object_proto(vm));
+        let object = Value::from_object(id);
+        vm.root_temp(object);
+        Self { object }
+    }
+    pub(super) fn text(&self, vm: &mut Vm, name: &str, text: &str) -> R<()> {
+        let value = sval(vm, text);
+        vm.root_temp(value);
+        set_data_prop(vm, self.object, name, value)
+    }
+    pub(super) fn text_nonempty(&self, vm: &mut Vm, name: &str, text: &str) -> R<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        self.text(vm, name, text)
+    }
+    pub(super) fn text_or(
+        &self,
+        vm: &mut Vm,
+        name: &str,
+        fields: &[String],
+        index: usize,
+        default: &str,
+    ) -> R<()> {
+        self.text(vm, name, field(fields, index, default))
+    }
+    pub(super) fn value(&self, vm: &mut Vm, name: &str, value: Value) -> R<()> {
+        set_data_prop(vm, self.object, name, value)
+    }
+    pub(super) fn number(&self, vm: &mut Vm, name: &str, number: u32) -> R<()> {
+        self.value(vm, name, Value::from_i32(number as i32))
+    }
+    pub(super) fn boolean(&self, vm: &mut Vm, name: &str, flag: bool) -> R<()> {
+        self.value(vm, name, if flag { TRUE } else { FALSE })
+    }
+    pub(super) fn finish(self) -> Value {
+        self.object
+    }
+}
 #[rustfmt::skip] pub(super) fn to_object(vm: &mut Vm, value: Value) -> R<Value> {
     if value.is_object() { return Ok(value) }
     if value.is_nullish() { return Err(err(ErrorKind::TypeError, "cannot convert undefined or null to object")) }
@@ -905,9 +1013,7 @@ const OPTION_KEYS: &[&str] = &[
         MethodSpec::named("supportedValuesOf", supported_values_of, 1),
     ]);
     define_to_string_tag(vm, intl_id, "Intl");
-    let locale_proto = super::alloc_proto(vm, object_proto(vm)); vm.root_temp(Value::from_object(locale_proto));
-    let locale_ctor_value = install_constructor(vm, intl, "Locale", locale_ctor, locale_proto, 1);
-    define_proto_constructor(vm, locale_proto, locale_ctor_value);
+    let (locale_proto, _) = install_intl_proto_ctor(vm, intl, "Locale", locale_ctor, 1);
     let proto_value = Value::from_object(locale_proto);
     install_methods(vm, &mut crate::DefaultHost, proto_value, &[
         MethodSpec::named("toString", locale_to_string, 0),

@@ -10,13 +10,12 @@ use super::super::formatter::{self, choice, word};
 use super::super::number_format::decimal::Limits;
 use super::super::parts::constant;
 use super::super::{
-    BRAND_PLURAL_RULES, DEFAULT_LOCALE, Host, LocaleId, add_method, canonicalize_locale_list,
-    canonicalize_tag, finish_instance, get_option_number, install_constructor, make_array_owned,
-    new_object, object_proto, options_object, parsed_locale, receiver_for_call, set_data_prop,
+    BRAND_PLURAL_RULES, DEFAULT_LOCALE, Host, LocaleId, ResolvedOptions, add_method,
+    canonicalize_locale_list, canonicalize_tag, finish_instance, get_option_number,
+    install_intl_class, make_array_owned, options_object, parsed_locale, receiver_for_call,
 };
 use super::plural_data::{Rules, range_table, select_range};
 use super::plural_operands::PluralOptions;
-use super::supported_locales_of_common;
 use crate::builtins::{R, arg, err, sval, to_num, with_roots};
 use crate::error::ErrorKind;
 use crate::value::Value;
@@ -223,30 +222,20 @@ fn plural_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) ->
     let config = &plural.config;
     let limits = &config.options.limits;
     with_roots(vm, |vm| {
-        let id = new_object(vm, object_proto(vm));
-        let object = Value::from_object(id);
-        vm.root_temp(object);
-        let put = |vm: &mut Vm, name: &str, text: &str| -> R<()> {
-            let value = sval(vm, text);
-            vm.root_temp(value);
-            set_data_prop(vm, object, name, value)
-        };
-        let put_number = |vm: &mut Vm, name: &str, number: u32| -> R<()> {
-            set_data_prop(vm, object, name, Value::from_i32(number as i32))
-        };
-        put(vm, "locale", &config.locale)?;
-        put(vm, "type", config.kind)?;
-        put(vm, "notation", config.options.notation)?;
+        let out = ResolvedOptions::new(vm);
+        out.text(vm, "locale", &config.locale)?;
+        out.text(vm, "type", config.kind)?;
+        out.text(vm, "notation", config.options.notation)?;
         if !config.compact_display.is_empty() {
-            put(vm, "compactDisplay", config.compact_display)?;
+            out.text(vm, "compactDisplay", config.compact_display)?;
         }
-        put_number(vm, "minimumIntegerDigits", limits.min_int)?;
+        out.number(vm, "minimumIntegerDigits", limits.min_int)?;
         if limits.min_sig > 0 {
-            put_number(vm, "minimumSignificantDigits", limits.min_sig)?;
-            put_number(vm, "maximumSignificantDigits", limits.max_sig)?;
+            out.number(vm, "minimumSignificantDigits", limits.min_sig)?;
+            out.number(vm, "maximumSignificantDigits", limits.max_sig)?;
         } else {
-            put_number(vm, "minimumFractionDigits", limits.min_frac)?;
-            put_number(vm, "maximumFractionDigits", limits.max_frac)?;
+            out.number(vm, "minimumFractionDigits", limits.min_frac)?;
+            out.number(vm, "maximumFractionDigits", limits.max_frac)?;
         }
         let mut values = Vec::new();
         for category in plural.rules.categories() {
@@ -256,31 +245,20 @@ fn plural_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) ->
         }
         let array = make_array_owned(vm, values)?;
         vm.root_temp(array);
-        set_data_prop(vm, object, "pluralCategories", array)?;
-        put_number(vm, "roundingIncrement", limits.increment)?;
-        put(vm, "roundingMode", limits.mode)?;
-        put(vm, "roundingPriority", limits.priority)?;
-        put(vm, "trailingZeroDisplay", limits.trailing_zero)?;
-        Ok(object)
+        out.value(vm, "pluralCategories", array)?;
+        out.number(vm, "roundingIncrement", limits.increment)?;
+        out.text(vm, "roundingMode", limits.mode)?;
+        out.text(vm, "roundingPriority", limits.priority)?;
+        out.text(vm, "trailingZeroDisplay", limits.trailing_zero)?;
+        Ok(out.finish())
     })
 }
 pub(in super::super) fn install_plural_rules(vm: &mut Vm, intl: Value) {
-    let proto = crate::builtins::alloc_proto(vm, object_proto(vm));
-    vm.root_temp(Value::from_object(proto));
-    let ctor = install_constructor(vm, intl, "PluralRules", plural_rules_ctor, proto, 0);
-    super::super::define_proto_constructor(vm, proto, ctor);
-    let pv = Value::from_object(proto);
-    add_method(vm, pv, "select", plural_select_method, 1);
-    add_method(vm, pv, "selectRange", plural_select_range, 2);
-    add_method(vm, pv, "resolvedOptions", plural_resolved, 0);
-    add_method(
-        vm,
-        ctor,
-        "supportedLocalesOf",
-        supported_locales_of_common,
-        1,
-    );
-    super::super::define_to_string_tag(vm, proto, "Intl.PluralRules");
+    install_intl_class(vm, intl, "PluralRules", plural_rules_ctor, 0, |vm, pv| {
+        add_method(vm, pv, "select", plural_select_method, 1);
+        add_method(vm, pv, "selectRange", plural_select_range, 2);
+        add_method(vm, pv, "resolvedOptions", plural_resolved, 0);
+    });
 }
 
 #[cfg(test)]

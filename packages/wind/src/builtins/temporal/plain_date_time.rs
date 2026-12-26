@@ -28,7 +28,7 @@ use super::options::{
     precision_option, precision_smallest_unit, rounding_mode_option, rounding_options,
     shorthand_object, to_string_options,
 };
-use super::plain::{bool_value, i32_arg, install_type, text_value, u16_arg, u8_arg, value_of};
+use super::plain::{bool_value, getter, i32_arg, install_type, text_value, u16_arg, u8_arg, value_of};
 use super::{TAG_DATETIME, create_instance};
 
 fn finish(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, state: &str) -> R<Value> {
@@ -146,62 +146,40 @@ int_getter!(get_days_in_month, |dt| i64::from(dt.days_in_month()));
 int_getter!(get_days_in_year, |dt| i64::from(dt.days_in_year()));
 int_getter!(get_months_in_year, |dt| i64::from(dt.months_in_year()));
 
-fn get_month_code(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    let code = read_datetime(vm, this)?.month_code();
+getter!(get_month_code, read_datetime, |vm, dt| {
+    let code = dt.month_code();
     Ok(text_value(vm, code.as_str()))
-}
-
-fn get_week_of_year(
-    vm: &mut Vm,
-    _h: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _a: &[Value],
-) -> R<Value> {
-    Ok(match read_datetime(vm, this)?.week_of_year() {
+});
+getter!(get_week_of_year, read_datetime, |vm, dt| {
+    Ok(match dt.week_of_year() {
         Some(value) => Value::from_i32(i32::from(value)),
         None => Value::UNDEFINED,
     })
-}
-
-fn get_year_of_week(
-    vm: &mut Vm,
-    _h: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _a: &[Value],
-) -> R<Value> {
-    Ok(match read_datetime(vm, this)?.year_of_week() {
+});
+getter!(get_year_of_week, read_datetime, |vm, dt| {
+    Ok(match dt.year_of_week() {
         Some(value) => Value::from_i32(value),
         None => Value::UNDEFINED,
     })
-}
-
-fn get_in_leap_year(
-    vm: &mut Vm,
-    _h: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _a: &[Value],
-) -> R<Value> {
-    Ok(bool_value(read_datetime(vm, this)?.in_leap_year()))
-}
-
-fn get_era(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    Ok(match read_datetime(vm, this)?.era() {
+});
+getter!(get_in_leap_year, read_datetime, |vm, dt| {
+    Ok(bool_value(dt.in_leap_year()))
+});
+getter!(get_era, read_datetime, |vm, dt| {
+    Ok(match dt.era() {
         Some(value) => text_value(vm, value.as_str()),
         None => Value::UNDEFINED,
     })
-}
-
-fn get_era_year(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    Ok(match read_datetime(vm, this)?.era_year() {
+});
+getter!(get_era_year, read_datetime, |vm, dt| {
+    Ok(match dt.era_year() {
         Some(value) => Value::from_i32(value),
         None => Value::UNDEFINED,
     })
-}
-
-fn get_calendar_id(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    let dt = read_datetime(vm, this)?;
+});
+getter!(get_calendar_id, read_datetime, |vm, dt| {
     Ok(text_value(vm, dt.calendar().identifier()))
-}
+});
 
 fn datetime_with(
     vm: &mut Vm,
@@ -409,19 +387,6 @@ fn datetime_to_string(
     Ok(text_value(vm, &string))
 }
 
-fn datetime_to_locale_string(
-    vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _args: &[Value],
-) -> R<Value> {
-    let dt = read_datetime(vm, this)?;
-    let string = dt
-        .to_ixdtf_string(Default::default(), DisplayCalendar::Auto)
-        .map_err(temporal_error)?;
-    Ok(text_value(vm, &string))
-}
-
 fn datetime_to_json(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -456,7 +421,7 @@ pub(crate) fn install(vm: &mut Vm, temporal: ObjectId) {
             ("toPlainTime", datetime_to_plain_time, 0),
             ("toZonedDateTime", datetime_to_zoned_date_time, 1),
             ("toString", datetime_to_string, 0),
-            ("toLocaleString", datetime_to_locale_string, 0),
+            ("toLocaleString", datetime_to_json, 0),
             ("toJSON", datetime_to_json, 0),
             ("valueOf", value_of, 0),
         ],

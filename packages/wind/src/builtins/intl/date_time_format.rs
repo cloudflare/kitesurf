@@ -12,13 +12,12 @@ use self::format::{date_digits, zone_offset_minutes};
 pub(super) use self::methods::to_locale_string;
 use self::methods::{
     format_getter, format_range, format_range_to_parts, format_to_parts, resolved_options,
-    supported_locales_of,
 };
 use super::{
     BRAND_DATE_TIME_FORMAT, CALENDARS, DEFAULT_LOCALE, Host, NUMBERING_SYSTEMS, add_method,
     canonicalize_locale_list, canonicalize_tag, canonicalize_uvalue, finish_instance,
-    get_option_bool, get_option_enum, get_option_number, get_option_string, install_constructor,
-    join_fields, object_proto, options_object, receiver_for_call, split_fields, tables,
+    get_option_bool, get_option_enum, get_option_number, get_option_string, install_intl_class,
+    join_fields, options_object, receiver_for_call, split_fields, tables,
 };
 use super::parts::Digits;
 use crate::builtins::date_math;
@@ -568,19 +567,20 @@ fn date_for_format(vm: &mut Vm, host: Host<'_>, value: Value) -> R<f64> {
 }
 
 pub(super) fn install(vm: &mut Vm, intl: Value) {
-    let proto = crate::builtins::alloc_proto(vm, object_proto(vm));
-    let proto_value = Value::from_object(proto);
-    vm.root_temp(proto_value);
-    let ctor = install_constructor(vm, intl, "DateTimeFormat", date_time_format_ctor, proto, 0);
-    super::define_proto_constructor(vm, proto, ctor);
-    let pv = Value::from_object(proto);
-    add_method(vm, pv, "resolvedOptions", resolved_options, 0);
-    add_method(vm, pv, "formatToParts", format_to_parts, 1);
-    add_method(vm, pv, "formatRange", format_range, 2);
-    add_method(vm, pv, "formatRangeToParts", format_range_to_parts, 2);
-    crate::builtins::object::add_accessor(vm, proto_value, "format", Some(format_getter), None);
-    add_method(vm, ctor, "supportedLocalesOf", supported_locales_of, 1);
-    super::define_to_string_tag(vm, proto, "Intl.DateTimeFormat");
+    install_intl_class(
+        vm,
+        intl,
+        "DateTimeFormat",
+        date_time_format_ctor,
+        0,
+        |vm, pv| {
+            add_method(vm, pv, "resolvedOptions", resolved_options, 0);
+            add_method(vm, pv, "formatToParts", format_to_parts, 1);
+            add_method(vm, pv, "formatRange", format_range, 2);
+            add_method(vm, pv, "formatRangeToParts", format_range_to_parts, 2);
+            crate::builtins::object::add_accessor(vm, pv, "format", Some(format_getter), None);
+        },
+    );
     #[cfg(feature = "temporal")]
     temporal::install_temporal_locale_string_overrides(vm);
 }

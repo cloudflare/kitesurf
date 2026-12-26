@@ -22,7 +22,7 @@ use super::options::{
     rounding_options, shorthand_object, to_string_options,
 };
 use super::options::difference_settings;
-use super::plain::{bool_value, install_type, text_value, value_of};
+use super::plain::{bool_value, getter, install_type, text_value, value_of};
 use super::{TAG_INSTANT, create_instance};
 
 pub(crate) fn create_instant_value(vm: &mut Vm, ns: i128) -> R<Value> {
@@ -93,27 +93,13 @@ fn instant_compare(
     Ok(Value::from_i32(one.as_i128().cmp(&two.as_i128()) as i32))
 }
 
-fn get_epoch_milliseconds(
-    vm: &mut Vm,
-    _h: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _a: &[Value],
-) -> R<Value> {
-    Ok(Value::from_number(
-        read_instant(vm, this)?.epoch_milliseconds() as f64,
-    ))
-}
-
-fn get_epoch_nanoseconds(
-    vm: &mut Vm,
-    _h: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _a: &[Value],
-) -> R<Value> {
-    let ns = read_instant(vm, this)?.as_i128();
-    let big = crate::bigint::BigInt::from(ns);
+getter!(get_epoch_milliseconds, read_instant, |vm, instant| {
+    Ok(Value::from_number(instant.epoch_milliseconds() as f64))
+});
+getter!(get_epoch_nanoseconds, read_instant, |vm, instant| {
+    let big = crate::bigint::BigInt::from(instant.as_i128());
     Ok(Value::from_bigint(vm.heap.alloc_bigint(big)))
-}
+});
 
 fn instant_add_impl(
     vm: &mut Vm,
@@ -255,15 +241,6 @@ fn instant_to_json(
     Ok(text_value(vm, &string))
 }
 
-fn instant_to_locale_string(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
-    instant_to_json(vm, host, this, args)
-}
-
 pub(crate) fn install(vm: &mut Vm, temporal: ObjectId) {
     let base = vm.enter_roots();
     install_type(
@@ -285,7 +262,7 @@ pub(crate) fn install(vm: &mut Vm, temporal: ObjectId) {
             ("equals", instant_equals, 1),
             ("toZonedDateTimeISO", instant_to_zoned_date_time_iso, 1),
             ("toString", instant_to_string, 0),
-            ("toLocaleString", instant_to_locale_string, 0),
+            ("toLocaleString", instant_to_json, 0),
             ("toJSON", instant_to_json, 0),
             ("valueOf", value_of, 0),
         ],

@@ -5,12 +5,12 @@
 //! `Intl.Segmenter` segmentation, iterators, and resolved options.
 
 use super::super::{
-    BRAND_SEGMENTER, DEFAULT_LOCALE, Host, INPUT_SLOT, STATE_SLOT, add_method, brand_state,
-    canonicalize_locale_list, canonicalize_tag, finish_instance, get_option_enum, hidden_value,
-    install_constructor, join_fields, make_array_owned, new_object, object_proto,
+    BRAND_SEGMENTER, DEFAULT_LOCALE, Host, INPUT_SLOT, ResolvedOptions, STATE_SLOT, add_method,
+    brand_state, canonicalize_locale_list, canonicalize_tag, finish_instance, get_option_enum,
+    hidden_value, install_intl_class, join_fields, make_array_owned, new_object, object_proto,
     options_object_strict, receiver_for_call, set_data_prop,
 };
-use super::{split_state, supported_locales_of_common};
+use super::split_state;
 use crate::atom::Atom;
 use crate::builtins::symbol::SYMBOL_ITERATOR;
 use crate::builtins::{FALSE, R, TRUE, arg, err, sval, to_num, to_str, with_roots};
@@ -362,41 +362,15 @@ fn segmenter_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value])
     let (_, state) = brand_state(vm, host, this, BRAND_SEGMENTER)?;
     let fields = split_state(&state);
     with_roots(vm, |vm| {
-        let id = new_object(vm, object_proto(vm));
-        let object = Value::from_object(id);
-        vm.root_temp(object);
-        let put = |vm: &mut Vm, name: &str, text: &str| -> R<()> {
-            let value = sval(vm, text);
-            vm.root_temp(value);
-            set_data_prop(vm, object, name, value)
-        };
-        put(
-            vm,
-            "locale",
-            fields.first().map(String::as_str).unwrap_or("en"),
-        )?;
-        put(
-            vm,
-            "granularity",
-            fields.get(1).map(String::as_str).unwrap_or("grapheme"),
-        )?;
-        Ok(object)
+        let out = ResolvedOptions::new(vm);
+        out.text_or(vm, "locale", &fields, 0, "en")?;
+        out.text_or(vm, "granularity", &fields, 1, "grapheme")?;
+        Ok(out.finish())
     })
 }
 pub(in super::super) fn install_segmenter(vm: &mut Vm, intl: Value) {
-    let proto = crate::builtins::alloc_proto(vm, object_proto(vm));
-    vm.root_temp(Value::from_object(proto));
-    let ctor = install_constructor(vm, intl, "Segmenter", segmenter_ctor, proto, 0);
-    super::super::define_proto_constructor(vm, proto, ctor);
-    let pv = Value::from_object(proto);
-    add_method(vm, pv, "segment", segment_method, 1);
-    add_method(vm, pv, "resolvedOptions", segmenter_resolved, 0);
-    add_method(
-        vm,
-        ctor,
-        "supportedLocalesOf",
-        supported_locales_of_common,
-        1,
-    );
-    super::super::define_to_string_tag(vm, proto, "Intl.Segmenter");
+    install_intl_class(vm, intl, "Segmenter", segmenter_ctor, 0, |vm, pv| {
+        add_method(vm, pv, "segment", segment_method, 1);
+        add_method(vm, pv, "resolvedOptions", segmenter_resolved, 0);
+    });
 }

@@ -17,7 +17,7 @@ use crate::vm::Vm;
 use super::error::temporal_error;
 use super::{TAG_DURATION, TAG_INSTANT, TAG_ZONED, instance_state};
 
-fn state_of(vm: &Vm, value: Value, tag: u32, name: &str) -> R<String> {
+pub(crate) fn state_of(vm: &Vm, value: Value, tag: u32, name: &str) -> R<String> {
     instance_state(vm, value, tag)
         .ok_or_else(|| err(ErrorKind::TypeError, &format!("not a Temporal.{name}")))
 }

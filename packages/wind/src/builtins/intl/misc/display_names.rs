@@ -6,12 +6,11 @@
 
 use super::super::formatter::fields;
 use super::super::{
-    BRAND_DISPLAY_NAMES, CALENDARS, CURRENCIES, DEFAULT_LOCALE, Host, add_method,
+    BRAND_DISPLAY_NAMES, CALENDARS, CURRENCIES, DEFAULT_LOCALE, Host, ResolvedOptions, add_method,
     canonicalize_locale_list, canonicalize_tag, finish_instance, get_option_enum,
-    install_constructor, join_fields, new_object, object_proto, options_object_strict,
-    receiver_for_call, set_data_prop, tables,
+    install_intl_class, join_fields, options_object_strict, receiver_for_call, tables,
 };
-use super::{supported_locales_of_common, valid_numbering};
+use super::valid_numbering;
 use crate::builtins::{R, arg, err, sval, to_text, with_roots};
 use crate::error::ErrorKind;
 use crate::value::Value;
@@ -206,56 +205,22 @@ fn display_names_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) ->
 fn display_names_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     let fields = fields(vm, host, this, BRAND_DISPLAY_NAMES)?;
     with_roots(vm, |vm| {
-        let id = new_object(vm, object_proto(vm));
-        let object = Value::from_object(id);
-        vm.root_temp(object);
-        let put = |vm: &mut Vm, name: &str, text: &str| -> R<()> {
-            let value = sval(vm, text);
-            vm.root_temp(value);
-            set_data_prop(vm, object, name, value)
-        };
-        put(
-            vm,
-            "locale",
-            fields.first().map(String::as_str).unwrap_or("en"),
-        )?;
-        put(
-            vm,
-            "style",
-            fields.get(1).map(String::as_str).unwrap_or("long"),
-        )?;
-        put(
-            vm,
-            "type",
-            fields.get(2).map(String::as_str).unwrap_or("language"),
-        )?;
-        put(
-            vm,
-            "fallback",
-            fields.get(3).map(String::as_str).unwrap_or("code"),
-        )?;
+        let out = ResolvedOptions::new(vm);
+        out.text_or(vm, "locale", &fields, 0, "en")?;
+        out.text_or(vm, "style", &fields, 1, "long")?;
+        out.text_or(vm, "type", &fields, 2, "language")?;
+        out.text_or(vm, "fallback", &fields, 3, "code")?;
         if let Some(display) = fields.get(4)
             && !display.is_empty()
         {
-            put(vm, "languageDisplay", display)?;
+            out.text(vm, "languageDisplay", display)?;
         }
-        Ok(object)
+        Ok(out.finish())
     })
 }
 pub(in super::super) fn install_display_names(vm: &mut Vm, intl: Value) {
-    let proto = crate::builtins::alloc_proto(vm, object_proto(vm));
-    vm.root_temp(Value::from_object(proto));
-    let ctor = install_constructor(vm, intl, "DisplayNames", display_names_ctor, proto, 2);
-    super::super::define_proto_constructor(vm, proto, ctor);
-    let pv = Value::from_object(proto);
-    add_method(vm, pv, "of", display_names_of, 1);
-    add_method(vm, pv, "resolvedOptions", display_names_resolved, 0);
-    add_method(
-        vm,
-        ctor,
-        "supportedLocalesOf",
-        supported_locales_of_common,
-        1,
-    );
-    super::super::define_to_string_tag(vm, proto, "Intl.DisplayNames");
+    install_intl_class(vm, intl, "DisplayNames", display_names_ctor, 2, |vm, pv| {
+        add_method(vm, pv, "of", display_names_of, 1);
+        add_method(vm, pv, "resolvedOptions", display_names_resolved, 0);
+    });
 }

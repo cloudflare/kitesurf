@@ -21,7 +21,7 @@ use super::options::{
     precision_smallest_unit, rounding_mode_option, rounding_options, shorthand_object,
     to_string_options,
 };
-use super::plain::{bool_value, install_type, u16_arg, u8_arg, value_of};
+use super::plain::{bool_value, getter, install_type, u16_arg, u8_arg, value_of};
 use super::{TAG_TIME, create_instance};
 
 fn finish(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, state: &str) -> R<Value> {
@@ -86,35 +86,24 @@ fn time_compare(
     Ok(Value::from_i32(one.cmp(&two) as i32))
 }
 
-fn get_hour(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    Ok(Value::from_i32(i32::from(read_time(vm, this)?.hour())))
-}
-
-fn get_minute(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    Ok(Value::from_i32(i32::from(read_time(vm, this)?.minute())))
-}
-
-fn get_second(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    Ok(Value::from_i32(i32::from(read_time(vm, this)?.second())))
-}
-
-fn get_millisecond(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    Ok(Value::from_i32(i32::from(
-        read_time(vm, this)?.millisecond(),
-    )))
-}
-
-fn get_microsecond(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    Ok(Value::from_i32(i32::from(
-        read_time(vm, this)?.microsecond(),
-    )))
-}
-
-fn get_nanosecond(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    Ok(Value::from_i32(i32::from(
-        read_time(vm, this)?.nanosecond(),
-    )))
-}
+getter!(get_hour, read_time, |vm, time| {
+    Ok(Value::from_i32(i32::from(time.hour())))
+});
+getter!(get_minute, read_time, |vm, time| {
+    Ok(Value::from_i32(i32::from(time.minute())))
+});
+getter!(get_second, read_time, |vm, time| {
+    Ok(Value::from_i32(i32::from(time.second())))
+});
+getter!(get_millisecond, read_time, |vm, time| {
+    Ok(Value::from_i32(i32::from(time.millisecond())))
+});
+getter!(get_microsecond, read_time, |vm, time| {
+    Ok(Value::from_i32(i32::from(time.microsecond())))
+});
+getter!(get_nanosecond, read_time, |vm, time| {
+    Ok(Value::from_i32(i32::from(time.nanosecond())))
+});
 
 fn time_with(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     let time = read_time(vm, this)?;
@@ -211,19 +200,6 @@ fn time_to_string(
     Ok(super::plain::text_value(vm, &string))
 }
 
-fn time_to_locale_string(
-    vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _args: &[Value],
-) -> R<Value> {
-    let time = read_time(vm, this)?;
-    let string = time
-        .to_ixdtf_string(Default::default())
-        .map_err(temporal_error)?;
-    Ok(super::plain::text_value(vm, &string))
-}
-
 fn time_to_json(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -253,7 +229,7 @@ pub(crate) fn install(vm: &mut Vm, temporal: ObjectId) {
             ("round", time_round, 1),
             ("equals", time_equals, 1),
             ("toString", time_to_string, 0),
-            ("toLocaleString", time_to_locale_string, 0),
+            ("toLocaleString", time_to_json, 0),
             ("toJSON", time_to_json, 0),
             ("valueOf", value_of, 0),
         ],

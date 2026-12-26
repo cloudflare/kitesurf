@@ -35,17 +35,11 @@ use super::error::temporal_error;
 use super::options::{enum_option, options_object, overflow_option, property};
 use super::{
     TAG_DATE, TAG_DATETIME, TAG_DURATION, TAG_INSTANT, TAG_MONTH_DAY, TAG_TIME, TAG_YEAR_MONTH,
-    TAG_ZONED, instance_state, make_temporal, value_tag,
+    TAG_ZONED, make_temporal, value_tag,
 };
 pub(crate) use super::state::{
-    bigint_arg_i128, duration_state, read_duration, read_instant, read_zoned, zoned_state,
+    bigint_arg_i128, duration_state, read_duration, read_instant, read_zoned, state_of, zoned_state,
 };
-
-/// Reads and checks a temporal receiver state string.
-fn state_of(vm: &Vm, value: Value, tag: u32, name: &str) -> R<String> {
-    instance_state(vm, value, tag)
-        .ok_or_else(|| err(ErrorKind::TypeError, &format!("not a Temporal.{name}")))
-}
 
 /// Implements `ToIntegerWithTruncation` and returns the truncated finite value.
 pub(crate) fn finite_f64(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<f64> {

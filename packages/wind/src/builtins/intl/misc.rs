@@ -31,38 +31,12 @@ pub(super) use plural_rules::install_plural_rules;
 pub(super) use relative_time_format::install_relative_time_format;
 pub(super) use segmenter::install_segmenter;
 
-use super::{
-    Host, canonicalize_locale_list, get_option_enum, make_array_owned, options_object, split_fields,
-};
-use crate::builtins::{R, arg, sval, with_roots};
+use super::split_fields;
 use crate::value::Value;
 use crate::vm::Vm;
 
 fn split_state(text: &str) -> Vec<String> {
     split_fields(text)
-}
-fn supported_locales_of_common(
-    vm: &mut Vm,
-    host: Host<'_>,
-    _this: Value,
-    args: &[Value],
-) -> R<Value> {
-    let requested = canonicalize_locale_list(vm, host, arg(args, 0))?;
-    let options = options_object(vm, arg(args, 1))?;
-    let _matcher = get_option_enum(vm, host, options, "localeMatcher", &["lookup", "best fit"])?;
-    let supported: Vec<String> = requested
-        .into_iter()
-        .filter(|tag| tag.split('-').next() != Some("zxx"))
-        .collect();
-    with_roots(vm, |vm| {
-        let mut values = Vec::with_capacity(supported.len());
-        for tag in supported {
-            let value = sval(vm, &tag);
-            vm.root_temp(value);
-            values.push(value);
-        }
-        make_array_owned(vm, values)
-    })
 }
 fn valid_numbering(value: &str) -> bool {
     !value.is_empty()
