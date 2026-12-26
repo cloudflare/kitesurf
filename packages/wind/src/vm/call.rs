@@ -263,6 +263,9 @@ fn push_js_frame(
         if !super::call_cold::closure_is_constructor(vm, callee) {
             return fail_constructor(vm, instr_pc, Value::from_object(callee));
         }
+        if header.flags & crate::builtins::function::FLAG_BOUND != 0 {
+            return super_call::construct_bound_slow(vm, host, callee, site);
+        }
     } else if header.flags & FLAG_CTOR != 0 {
         let error = call_text::class_without_new(vm, callee, chunk);
         return fail_call(vm, instr_pc, error);
@@ -760,14 +763,10 @@ fn construct_any(
     let Some((site, _)) = current_site(vm, a, argc, instr_pc, resume_pc) else {
         return Ran::Unhandled;
     };
-    let callee_slot = site.caller_base + usize::from(a);
-    let callee = vm
-        .regs
-        .get(callee_slot)
-        .copied()
-        .unwrap_or(Value::UNDEFINED);
+    let slot = site.caller_base + usize::from(a);
+    let callee = vm.regs.get(slot).copied().unwrap_or(Value::UNDEFINED);
     let Some(callee_id) = callee.as_object() else {
-        return settle_outcome(fail_constructor(vm, instr_pc, callee), vm, callee_slot);
+        return settle_outcome(fail_constructor(vm, instr_pc, callee), vm, slot);
     };
     vm.safe_point(host);
     // Direct `new Array(n)` cannot throw for non-negative i32 lengths and uses the fixed
@@ -777,13 +776,13 @@ fn construct_any(
             Some(0u32)
         } else {
             vm.regs
-                .get(callee_slot + 1)
+                .get(slot + 1)
                 .and_then(|v| v.as_i32())
                 .and_then(|n| u32::try_from(n).ok())
         };
         if let Some(len) = len {
             let value = crate::builtins::array_with_len_proto(vm, len, vm.intrinsics.array_proto);
-            set_reg(vm, callee_slot, value);
+            set_reg(vm, slot, value);
             return Ran::Done;
         }
     }
@@ -795,18 +794,18 @@ fn construct_any(
         #[cfg(test)]
         crate::counters::count(crate::counters::Event::SlowCall);
         let outcome = push_js_frame(vm, host, callee_id, site, true);
-        return settle_outcome(outcome, vm, callee_slot);
+        return settle_outcome(outcome, vm, slot);
     }
     store_pc(vm, resume_pc);
     let args = read_call_args(vm, site.caller_base + usize::from(a) + 1, argc);
     let result = match header.kind {
         ObjectKind::NativeFn => {
             if header.flags & FLAG_CTOR == 0 || header.flags & FLAG_NON_CONSTRUCTIBLE != 0 {
-                return settle_outcome(fail_constructor(vm, instr_pc, callee), vm, callee_slot);
+                return settle_outcome(fail_constructor(vm, instr_pc, callee), vm, slot);
             }
             let Some(native) = vm.natives.get(header.aux_u32 as usize).copied() else {
                 let outcome = fail_kind(vm, instr_pc, ErrorKind::InternalError, ERR_NATIVE_MISSING);
-                return settle_outcome(outcome, vm, callee_slot);
+                return settle_outcome(outcome, vm, slot);
             };
             native.invoke(vm, host, callee, &args)
         }
@@ -816,14 +815,14 @@ fn construct_any(
         ObjectKind::Proxy => {
             crate::builtins::proxy::proxy_construct(vm, host, callee_id, &args, callee)
         }
-        _ => return settle_outcome(fail_constructor(vm, instr_pc, callee), vm, callee_slot),
+        _ => return settle_outcome(fail_constructor(vm, instr_pc, callee), vm, slot),
     };
     match result {
         Ok(value) => {
-            set_reg(vm, callee_slot, value);
+            set_reg(vm, slot, value);
             Ran::Done
         }
-        Err(error) => settle_outcome(fail_call(vm, instr_pc, error), vm, callee_slot),
+        Err(error) => settle_outcome(fail_call(vm, instr_pc, error), vm, slot),
     }
 }
 /// Calls a host object method in one crossing; `None` falls back to get+call.

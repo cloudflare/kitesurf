@@ -216,3 +216,205 @@ fn default_derived_ctor_chain_charges_fuel_in_inherited_and_super_calls() {
         assert_eq!(engine.realm().vm.fuel, 0);
     }
 }
+
+#[test]
+fn bound_construct_reads_new_target_prototype_once() {
+    let all_targets = "(() => { \
+        const out = []; \
+        function run(name, C, args) { \
+          const seen = []; \
+          function N() {} \
+          const NT = new Proxy(N, { \
+            get(t, k) { seen.push(String(k)); return t[k]; } \
+          }); \
+          try { Reflect.construct(C, args, NT); } catch (e) { \
+            seen.push(e.name); \
+          } \
+          out.push(name + ':' + seen.join()); \
+        } \
+        function F(a) { this.s = a; } \
+        class K { constructor(a) { this.a = a; } } \
+        class D extends K {} \
+        run('plain', F, [1]); \
+        run('bound0', F.bind(null), [1]); \
+        run('bound1', F.bind(null, 1), []); \
+        run('class', K, [1]); \
+        run('classbound0', K.bind(null), [1]); \
+        run('classbound1', K.bind(null, 1), []); \
+        run('derived', D, [1]); \
+        run('derivedbound', D.bind(null, 1), []); \
+        run('nested', F.bind(null, 1).bind(null, 2), []); \
+        run('proxyF', new Proxy(F, {}), [1]); \
+        run('Array', Array, [1]); \
+        run('ArrayBound', Array.bind(null, 1), []); \
+        run('Map', Map, []); \
+        run('MapBound', Map.bind(null, []), []); \
+        run('Date', Date.bind(null, 1), []); \
+        run('Err', Error.bind(null, 'x'), []); \
+        run('Fn', Function.bind(null, 'a'), ['return a']); \
+        return out.join('|'); \
+    })()";
+    assert_eq!(
+        eval(all_targets),
+        "plain:prototype|bound0:prototype|bound1:prototype|class:prototype|\
+         classbound0:prototype|classbound1:prototype|derived:prototype|\
+         derivedbound:prototype|nested:prototype|proxyF:prototype|Array:prototype|\
+         ArrayBound:prototype|Map:prototype|MapBound:prototype,TypeError|\
+         Date:prototype|Err:prototype|Fn:prototype"
+    );
+    let derived_over_bound = "(() => { \
+        const seen = []; \
+        function F(a, b) { this.a = a; this.b = b; this.nt = new.target; } \
+        const NT = new Proxy(function() {}, { \
+          get(t, k) { seen.push(String(k)); return t[k]; } \
+        }); \
+        const EB1 = F.bind(null, 1); EB1.prototype = {}; \
+        const EB2 = EB1.bind(null, 2); EB2.prototype = {}; \
+        class D1 extends EB1 {} \
+        class D2 extends EB2 {} \
+        class D3 extends EB1 { constructor(x) { super(x); } } \
+        const out = []; \
+        for (const [name, C] of [['D1', D1], ['D2', D2], ['D3', D3]]) { \
+          seen.length = 0; \
+          const d = Reflect.construct(C, [9], NT); \
+          out.push([name, d.a, d.b, d.nt === NT, seen.join()].join(',')); \
+        } \
+        return out.join('|'); \
+    })()";
+    assert_eq!(
+        eval(derived_over_bound),
+        "D1,1,9,true,prototype|D2,1,2,true,prototype|D3,1,9,true,prototype"
+    );
+}
+
+#[test]
+fn bound_construct_chains_preserve_arguments_and_new_target() {
+    let source = "(() => { \
+        function F(a, b, c, d) { \
+          this.v = [a, b, c, d].join(':'); this.nt = new.target; \
+        } \
+        const B1 = F.bind(null, 1); \
+        const B2 = B1.bind(null, 2); \
+        const B3 = B2.bind(null, 3); \
+        const B4 = B3.bind(null); \
+        function NT() {} \
+        const r1 = new B1(10, 20, 30); \
+        const r2 = new B2(20, 30); \
+        const r3 = new B3(30); \
+        const r4 = new B4(...[40]); \
+        const r5 = Reflect.construct(B3, [30], B2); \
+        const r6 = Reflect.construct(B3, [30], B1); \
+        const r7 = Reflect.construct(B4, [30], NT); \
+        return [ \
+          r1.v, r1.nt === F, \
+          r2.v, r2.nt === F, \
+          r3.v, r3.nt === F, \
+          r4.v, r4.nt === F, \
+          r5.v, r5.nt === F, \
+          r6.v, r6.nt === F, \
+          r7.v, r7.nt === NT, Object.getPrototypeOf(r7) === NT.prototype \
+        ].join('|'); \
+    })()";
+    assert_eq!(
+        eval(source),
+        "1:10:20:30|true|1:2:20:30|true|1:2:3:30|true|1:2:3:40|true|\
+         1:2:3:30|true|1:2:3:30|true|1:2:3:30|true|true"
+    );
+}
+
+#[test]
+fn bound_construct_prototype_getter_throws_once() {
+    let source = "(() => { \
+        const log = []; \
+        function F(a = (log.push('F-def'), 1)) { log.push('F:' + a); } \
+        class K { constructor(a = (log.push('K-def'), 1)) { log.push('K:' + a); } } \
+        class D extends K { \
+          constructor(a = (log.push('D-def'), 1)) { log.push('D-pre'); super(a); } \
+        } \
+        const NT = new Proxy(function() {}, { \
+          get(t, k) { \
+            log.push('NT:' + String(k)); \
+            if (k === 'prototype') throw new RangeError('boom'); \
+            return t[k]; \
+          } \
+        }); \
+        const out = []; \
+        for (const [name, fn] of [ \
+          ['F0', F.bind(null)], \
+          ['F1', F.bind(null, undefined)], \
+          ['K0', K.bind(null)], \
+          ['D0', D.bind(null)], \
+          ['Arr', Array.bind(null, 1)], \
+          ['Err', Error.bind(null, { toString() { log.push('eArg'); return 'm'; } })], \
+          ['Date', Date.bind(null, { valueOf() { log.push('dArg'); return 1; } })], \
+          ['Map', Map.bind(null, { \
+            [Symbol.iterator]() { \
+              log.push('mIter'); \
+              return { next() { return { done: true }; } }; \
+            } \
+          })] \
+        ]) { \
+          log.length = 0; \
+          try { Reflect.construct(fn, [], NT); } catch (e) { \
+            log.push(e.name + ':' + e.message); \
+          } \
+          out.push(name + '=' + log.join()); \
+        } \
+        log.length = 0; \
+        function H(x) { log.push('H:' + x + ':' + (new.target === H)); } \
+        const BH = H.bind(null, 7); \
+        Object.defineProperty(BH, 'prototype', { \
+          get() { log.push('BH.proto'); return {}; } \
+        }); \
+        new BH(8); \
+        out.push('BH=' + log.join()); \
+        return out.join('|'); \
+    })()";
+    assert_eq!(
+        eval(source),
+        "F0=NT:prototype,RangeError:boom|F1=NT:prototype,RangeError:boom|\
+         K0=NT:prototype,RangeError:boom|D0=D-def,D-pre,NT:prototype,RangeError:boom|\
+         Arr=NT:prototype,RangeError:boom|Err=NT:prototype,RangeError:boom|\
+         Date=dArg,NT:prototype,RangeError:boom|Map=NT:prototype,RangeError:boom|\
+         BH=H:7:true"
+    );
+}
+
+#[test]
+fn bound_construct_non_constructor_targets_match_v8_errors() {
+    let source = "(() => { \
+        const arrow = () => {}; \
+        const BA = arrow.bind(null); \
+        const BA2 = BA.bind(null); \
+        const BM = ({ m() {} }).m.bind(null); \
+        const mathB = Math.abs.bind(null); \
+        const out = []; \
+        for (const [name, fn] of [ \
+          ['BA', () => new BA()], \
+          ['inline', () => new (arrow.bind(null))()], \
+          ['BA2', () => new BA2()], \
+          ['BM', () => new BM()], \
+          ['mathB', () => new mathB()], \
+          ['symB', () => new (Symbol.bind(null))()], \
+          ['refBA', () => Reflect.construct(BA, [])], \
+          ['refBA2', () => Reflect.construct(BA2, [])], \
+          ['refMath', () => Reflect.construct(mathB, [])] \
+        ]) { \
+          try { fn(); out.push(name + ':ok'); } catch (e) { \
+            const msg = name.startsWith('ref') ? e.name : e.name + ': ' + e.message; \
+            out.push(name + ':' + msg); \
+          } \
+        } \
+        return out.join('|'); \
+    })()";
+    assert_eq!(
+        eval(source),
+        "BA:TypeError: BA is not a constructor|\
+         inline:TypeError: arrow.bind(...) is not a constructor|\
+         BA2:TypeError: BA2 is not a constructor|\
+         BM:TypeError: BM is not a constructor|\
+         mathB:TypeError: mathB is not a constructor|\
+         symB:TypeError: Symbol is not a constructor|\
+         refBA:TypeError|refBA2:TypeError|refMath:TypeError"
+    );
+}

@@ -3,6 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 //! Cold class creation, super-call, Rust-invoked construct, and unwind helpers.
 use crate::atom::Atom;
+use crate::builtins::function::{FLAG_BOUND, FLAG_BOUND_ARGS};
 use crate::builtins::{FLAG_NON_CONSTRUCTIBLE, generator::iterator_proto, with_roots};
 use crate::compiler::bytecode::ChunkFlags;
 use crate::error::{ErrorKind, JsError};
@@ -86,16 +87,16 @@ pub(crate) fn value_is_constructor(vm: &Vm, value: Value) -> bool {
                 if header.flags & FLAG_NON_CONSTRUCTIBLE != 0 {
                     return false;
                 }
-                let Some(flags) = closure_flags(vm, header) else {
-                    return false;
-                };
-                if flags.0 & BOUND_CHUNK_FLAG != 0 {
+                if header.flags & FLAG_BOUND != 0 {
                     let Some(target) = bound_target(vm, header) else {
                         return false;
                     };
                     current = target;
                     continue;
                 }
+                let Some(flags) = closure_flags(vm, header) else {
+                    return false;
+                };
                 const NON_CTOR: u16 = ChunkFlags::ARROW
                     | ChunkFlags::GENERATOR
                     | ChunkFlags::ASYNC
@@ -361,29 +362,6 @@ pub(crate) fn construct_value_with_target(
     } else {
         new_target
     };
-    if let Some(id) = callee.as_object()
-        && is_bound_value(vm, callee)
-        && bound_target(vm, vm.heap.header(id)).is_some_and(|target| is_bound_value(vm, target))
-    {
-        let Some(first) = bound_function(vm, id) else {
-            return Err(JsError::new(
-                ErrorKind::InternalError,
-                "bound function is missing",
-            ));
-        };
-        let unwound = unwind_bound_chain(vm, first, id, new_target, args.len(), |_vm, out| {
-            out.extend_from_slice(args);
-            Ok(())
-        })?;
-        return rooted_construct(
-            vm,
-            host,
-            unwound.target,
-            &unwound.args,
-            unwound.new_target,
-            None,
-        );
-    }
     rooted_construct(vm, host, callee, args, new_target, None)
 }
 impl Vm {
@@ -440,6 +418,9 @@ fn construct_with_target(
             if !closure_is_constructor(vm, id) {
                 return Err(super::call_text::not_constructible(vm, callee));
             }
+            if header.flags & FLAG_BOUND != 0 {
+                return construct_bound(vm, host, id, args, new_target, existing);
+            }
             construct_closure(vm, host, id, args, new_target, existing)
         }
         ObjectKind::NativeFn => construct_native(vm, host, callee, header, args, new_target),
@@ -451,6 +432,59 @@ fn construct_with_target(
         }
         _ => Err(super::call_text::not_constructible(vm, callee)),
     }
+}
+/// Unwinds one or more bound functions before constructing the underlying target.
+/// Avoids allocating a throwaway instance or reading `new_target.prototype` twice.
+fn construct_bound(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    id: ObjectId,
+    args: &[Value],
+    new_target: Value,
+    existing: Option<Value>,
+) -> Result<Value, JsError> {
+    let header = vm.heap.header(id);
+    if header.flags & FLAG_BOUND_ARGS == 0
+        && let Some(target) = bound_target(vm, header)
+        && !is_bound_value(vm, target)
+    {
+        vm.charge_work(1)?;
+        let effective = if new_target.as_object() == Some(id) {
+            target
+        } else {
+            new_target
+        };
+        return with_roots(vm, |vm| {
+            vm.root_temp(target);
+            vm.root_temp(effective);
+            construct_with_target(vm, host, target, args, effective, existing)
+        });
+    }
+    let Some(first) = bound_function(vm, id) else {
+        return Err(JsError::new(
+            ErrorKind::InternalError,
+            "bound function is missing",
+        ));
+    };
+    let unwound = unwind_bound_chain(vm, first, id, new_target, args.len(), |_vm, out| {
+        out.extend_from_slice(args);
+        Ok(())
+    })?;
+    with_roots(vm, |vm| {
+        vm.root_temp(unwound.target);
+        vm.root_temp(unwound.new_target);
+        for &arg in &unwound.args {
+            vm.root_temp(arg);
+        }
+        construct_with_target(
+            vm,
+            host,
+            unwound.target,
+            &unwound.args,
+            unwound.new_target,
+            existing,
+        )
+    })
 }
 /// Reading `prototype` can revoke a Proxy. The default prototype then has no realm to come from.
 fn check_function_realm(vm: &Vm, mut function: Value) -> Result<(), JsError> {
@@ -678,7 +712,8 @@ fn construct_closure(
             return Err(JsError::new(ErrorKind::TypeError, "no super constructor"));
         };
         let parent = Value::from_object(parent_id);
-        if vm.heap.header(parent_id).kind != ObjectKind::Closure {
+        let parent_header = vm.heap.header(parent_id);
+        if parent_header.kind != ObjectKind::Closure || parent_header.flags & FLAG_BOUND != 0 {
             return construct_with_target(vm, host, parent, args, new_target, existing);
         }
         if !closure_is_constructor(vm, parent_id) {
@@ -780,7 +815,6 @@ pub(super) fn call_unusual(
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
