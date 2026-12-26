@@ -231,3 +231,34 @@ fn all_functions_of_a_script_share_its_url() {
         assert_eq!(&**urls[0], url);
     }
 }
+
+#[test]
+fn reused_compiler_and_parser_scratch_survives_errors_classes_and_gc() {
+    let mut engine = crate::Engine::new().expect("engine");
+    assert_eq!(
+        engine
+            .eval_script("(function () { var a = 1; return a + 1; })()")
+            .expect("small eval"),
+        "2"
+    );
+    assert!(engine.eval_script("var = ;").is_err());
+    let class_source = "var C = class { m() { return 1; } \u{e9}() { return 2; } }; new C().m() + ',' + new C().\u{e9}()";
+    assert_eq!(engine.eval_script(class_source).expect("class"), "1,2");
+    assert_eq!(
+        engine
+            .eval_script("new Function('a', 'return a * 2')(4)")
+            .expect("new Function"),
+        "8"
+    );
+    engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+    assert_eq!(
+        engine
+            .eval_script("(function () { var a = 2; return a + 3; })()")
+            .expect("small eval again"),
+        "5"
+    );
+    assert_eq!(
+        engine.eval_script(class_source).expect("class again"),
+        "1,2"
+    );
+}

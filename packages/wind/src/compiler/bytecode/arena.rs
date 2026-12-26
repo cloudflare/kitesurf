@@ -14,10 +14,14 @@ use super::{
 };
 use super::source_text::is_function_text;
 use crate::atom::Atom;
+use crate::compiler::buffers::BufferPool;
+use crate::compiler::emit::{CompilerScratch, FuncCtx, ScratchSlot};
 use crate::compiler::lazy_store::LazyStore;
 use crate::error::Span;
 use crate::gc::ReachedCode;
 use crate::host::CodeStore;
+use crate::parser::LazyRefs;
+use crate::parser::ast::AstArena;
 use crate::value::{ChunkId, Value};
 
 pub(crate) fn trim_list<T>(list: &mut Vec<T>) {
@@ -69,12 +73,82 @@ pub struct ChunkArena {
     /// Texts counted in `text_bytes`, kept weak so sweep subtracts each once. A living JS string
     /// counts the text it shares itself, so that one gets in here only when code outlives it.
     counted_texts: Vec<(WeakSourceText, usize)>,
+    scratch: ScratchSlot,
 }
 
 impl ChunkArena {
     /// Creates an empty chunk arena.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn take_compiler_scratch(
+        &mut self,
+    ) -> (Vec<FuncCtx>, BufferPool, Vec<FuncCtx>, Vec<bool>) {
+        if let Some(scratch) = self.scratch.0.as_deref_mut() {
+            return (
+                core::mem::take(&mut scratch.funcs),
+                core::mem::take(&mut scratch.buffers),
+                core::mem::take(&mut scratch.spare_funcs),
+                core::mem::take(&mut scratch.scratch_jump),
+            );
+        }
+        (Vec::new(), BufferPool::default(), Vec::new(), Vec::new())
+    }
+
+    pub(crate) fn return_compiler_scratch(
+        &mut self,
+        mut funcs: Vec<FuncCtx>,
+        mut buffers: BufferPool,
+        mut spare_funcs: Vec<FuncCtx>,
+        mut scratch_jump: Vec<bool>,
+    ) {
+        if funcs.capacity() > 8 {
+            funcs = Vec::new();
+        }
+        buffers.trim_for_reuse();
+        spare_funcs.truncate(2);
+        if spare_funcs.capacity() > 4 {
+            spare_funcs = Vec::new();
+        }
+        scratch_jump.clear();
+        if scratch_jump.capacity() > 4096 {
+            scratch_jump = Vec::new();
+        }
+        let scratch: &mut CompilerScratch = self.scratch.0.get_or_insert_with(Default::default);
+        scratch.funcs = funcs;
+        scratch.buffers = buffers;
+        scratch.spare_funcs = spare_funcs;
+        scratch.scratch_jump = scratch_jump;
+    }
+
+    pub(crate) fn take_parser_scratch(
+        &mut self,
+        source_len: usize,
+    ) -> (Option<AstArena>, Option<Box<LazyRefs>>) {
+        let (mut arena, lazy_refs) = match self.scratch.0.as_deref_mut() {
+            Some(scratch) => (scratch.ast_arena.take(), scratch.lazy_refs.take()),
+            None => (None, None),
+        };
+        if let Some(arena) = arena.as_mut() {
+            arena.reserve_for_source(source_len);
+        }
+        (arena, lazy_refs)
+    }
+
+    pub(crate) fn return_lazy_refs(&mut self, lazy_refs: Option<Box<LazyRefs>>) {
+        if let Some(mut lazy_refs) = lazy_refs {
+            lazy_refs.clear_for_reuse();
+            let scratch = self.scratch.0.get_or_insert_with(Default::default);
+            scratch.lazy_refs = Some(lazy_refs);
+        }
+    }
+
+    pub(crate) fn return_ast_arena(&mut self, mut arena: AstArena) {
+        if arena.clear_for_reuse() {
+            let scratch = self.scratch.0.get_or_insert_with(Default::default);
+            scratch.ast_arena = Some(arena);
+        }
     }
 
     /// Inserts a resident `ChunkBody` and returns its `ChunkId`.
@@ -225,6 +299,7 @@ impl ChunkArena {
     /// the trace still has to count lines.
     pub(crate) fn sweep(&mut self, reached: &ReachedCode, lazy: &mut LazyStore) -> usize {
         self.free.clear();
+        self.scratch.0 = None;
         // This is only needed while something is being compiled, and it never is during a
         // collection. The first compilation of a page would leave a lot of memory in it.
         self.constants_are_marked();
